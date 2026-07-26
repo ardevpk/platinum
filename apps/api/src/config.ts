@@ -108,6 +108,51 @@ export function validateOrgIdList(v: unknown): string | null {
   return null;
 }
 
+/** billing.tier_upgrade_mode — exactly "observe" or "enforce" (nothing else). */
+export function validateTierMode(v: unknown): string | null {
+  if (v !== 'observe' && v !== 'enforce') return `must be exactly "observe" or "enforce", got ${j(v)}`;
+  return null;
+}
+
+/** billing.tier_eligibility_started_at — "" (no cutoff) or an ISO-8601 timestamp. */
+export function validateEligibilityStartedAt(v: unknown): string | null {
+  if (typeof v !== 'string') return `must be a string ("" for no cutoff, else an ISO-8601 timestamp), got ${j(v)}`;
+  if (v.trim() === '') return null;
+  if (!Number.isFinite(Date.parse(v))) return `must be "" or a valid ISO-8601 timestamp, got ${j(v)}`;
+  return null;
+}
+
+/** billing.tier_ladder — ordered rungs [{tier,rank,requires}]; fail closed on any malformation. */
+export function validateTierLadder(v: unknown): string | null {
+  if (!Array.isArray(v)) return `must be an ARRAY of rungs [{"tier":"t1","rank":1,"requires":{...}}], got ${j(v)}`;
+  const tiers = new Set<string>();
+  const ranks = new Set<number>();
+  for (let i = 0; i < v.length; i++) {
+    const r = v[i] as any;
+    const at = `tier_ladder[${i}]`;
+    if (r === null || typeof r !== 'object' || Array.isArray(r)) return `${at} must be an object, got ${j(r)}`;
+    if (typeof r.tier !== 'string' || r.tier.trim() === '') return `${at}.tier must be a non-empty string, got ${j(r.tier)}`;
+    if (tiers.has(r.tier)) return `${at}.tier ${j(r.tier)} is a DUPLICATE — tier names must be unique`;
+    tiers.add(r.tier);
+    if (!Number.isInteger(r.rank)) return `${at}.rank must be a finite INTEGER, got ${j(r.rank)}`;
+    if (ranks.has(r.rank)) return `${at}.rank ${r.rank} is a DUPLICATE — ranks order the ladder and must be unique`;
+    ranks.add(r.rank);
+    const req = r.requires;
+    if (req !== undefined) {
+      if (req === null || typeof req !== 'object' || Array.isArray(req)) return `${at}.requires must be an object, got ${j(req)}`;
+      if ('emailVerified' in req && typeof req.emailVerified !== 'boolean') return `${at}.requires.emailVerified must be a boolean`;
+      if ('savedCard' in req && typeof req.savedCard !== 'boolean') return `${at}.requires.savedCard must be a boolean`;
+      if (req.cashPaidCents !== undefined && (!Number.isSafeInteger(req.cashPaidCents) || req.cashPaidCents < 0)) {
+        return `${at}.requires.cashPaidCents must be a non-negative safe integer (cents), got ${j(req.cashPaidCents)}`;
+      }
+      if (req.window !== undefined && req.window !== 'cumulative' && req.window !== 'rolling30d') {
+        return `${at}.requires.window must be "cumulative" or "rolling30d", got ${j(req.window)}`;
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * pricing.*_micros — must be a WHOLE, non-negative µ$ amount.
  *
@@ -353,7 +398,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // enforce = the evaluator mutates limits.org_overrides. observe = it only logs
   // the decision to billing_tier_grants (a dry-run). Anything != 'observe' is
   // treated as enforce (default-safe).
-  'billing.tier_upgrade_mode': { type: 'string', default: 'enforce', category: 'billing', description: 'How auto tier-upgrades apply: "enforce" (default) changes the org\'s limits; "observe" only records the decision to billing_tier_grants without changing limits (dry-run). Ignored while flags.tier_auto_upgrade is off.' },
+  'billing.tier_upgrade_mode': { type: 'string', default: 'enforce', category: 'billing', description: 'How auto tier-upgrades apply: "enforce" (default) changes the org\'s limits; "observe" only records the decision to billing_tier_grants without changing limits (dry-run). Ignored while flags.tier_auto_upgrade is off.', validate: validateTierMode },
   // Reconcile-to-qualification vs strict upgrades-only. true (default, SECURE) =
   // an org is always set to the highest rung it CURRENTLY qualifies for, so a
   // refund / chargeback / card-removal that revokes a condition re-qualifies its
@@ -362,6 +407,13 @@ export const REGISTRY: Record<string, CfgDef> = {
   // that bought it is clawed back — simpler, but a pay-then-refund keeps the tier
   // for free, so only set false if you accept that.
   'billing.tier_reclaim': { type: 'boolean', default: true, category: 'billing', description: 'true (default) = auto tiers reconcile to current qualification (a clawback / removed card can lower an AUTO tier, never below free, never a manual tier). false = upgrades-only (earned tiers never lowered — but pay-then-refund keeps the tier for free). Ignored while flags.tier_auto_upgrade is off.' },
+  // Rollout cutoff for PAID qualification. Automatic tiers deliberately do NOT count
+  // historical spend: only cash paid at/after this timestamp counts toward the paid
+  // rungs (t2+). "" = no cutoff (count all cash — dev/test only). Set it to the
+  // rollout instant in prod so existing orgs stay on their current limits until they
+  // pay NEW money. Milestone bonuses are likewise only granted on new post-rollout
+  // events, never for legacy verified-email / old-card state.
+  'billing.tier_eligibility_started_at': { type: 'string', default: '', category: 'billing', description: 'ISO-8601 timestamp: only credit_ledger cash rows created at/after this count toward paid tier qualification (t2+). "" = no cutoff (all cash counts — use only in dev). Set to the rollout instant so historical purchases never auto-promote existing orgs. Ignored while flags.tier_auto_upgrade is off.', validate: validateEligibilityStartedAt },
   // The upgrade ladder. rank orders the rungs (higher = better); tier names a key
   // in limits.tiers. requires: emailVerified (owner), savedCard (card on file),
   // cashPaidCents (net REAL cash in cents), window 'cumulative' (all-time) |
@@ -372,7 +424,7 @@ export const REGISTRY: Record<string, CfgDef> = {
     { tier: 't2',   rank: 2, requires: { emailVerified: true, savedCard: true, cashPaidCents: 2500,   window: 'cumulative' } },
     { tier: 't3',   rank: 3, requires: { cashPaidCents: 50000,  window: 'cumulative' } },
     { tier: 't4',   rank: 4, requires: { cashPaidCents: 200000, window: 'rolling30d' } },
-  ], category: 'billing', description: 'Automatic tier-upgrade ladder: [{tier,rank,requires:{emailVerified?,savedCard?,cashPaidCents?,window?}}]. tier must be a key in limits.tiers. An org receives the highest rank whose requires are all satisfied (net real cash only — promo/bonus never counts). window: cumulative | rolling30d. Upgrades-only; never lowers. Ignored while flags.tier_auto_upgrade is off.' },
+  ], category: 'billing', description: 'Automatic tier-upgrade ladder: [{tier,rank,requires:{emailVerified?,savedCard?,cashPaidCents?,window?}}]. tier must be a key in limits.tiers (a rung with no bundle is safely skipped). An org receives the highest rank whose requires are all satisfied (net real cash only — promo/bonus never counts). window: cumulative | rolling30d. Ignored while flags.tier_auto_upgrade is off. Validated: unique tiers, unique integer ranks, non-negative cash, valid window.', validate: validateTierLadder },
   // Dashboard warning threshold. The banner is only shown when enforcement is
   // on — with it off a "low credits" warning would threaten consequences that
   // don't exist.
@@ -481,6 +533,7 @@ export const K = {
   TIER_UPGRADE_MODE:        'billing.tier_upgrade_mode',
   TIER_LADDER:              'billing.tier_ladder',
   TIER_RECLAIM:             'billing.tier_reclaim',
+  TIER_ELIGIBILITY_STARTED_AT: 'billing.tier_eligibility_started_at',
   NEGATIVE_GRACE_MINUTES: 'billing.negative_grace_minutes',
   ENFORCE_ORG_ALLOWLIST: 'billing.enforce_org_allowlist',
   AUTO_TOPUP:            'flags.auto_topup',

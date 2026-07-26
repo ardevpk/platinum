@@ -164,60 +164,64 @@ describe('readLadder', () => {
     for (let i = 1; i < ladder.length; i++) expect(ladder[i].rank).toBeGreaterThan(ladder[i - 1].rank);
   });
 
-  test('a non-array JSON value (an operator typo: {} instead of []) → []', async () => {
-    // {} passes the coarse "is a JSON object" check at the config-load layer —
-    // only readLadder itself distinguishes object-vs-array — so this is the
-    // one malformed shape reachable through the real config-load path.
+  // NOTE: config.ts now ships a dedicated REGISTRY validator for this key
+  // (validateTierLadder), run by loadConfig() on every load — not just on
+  // write. It fails CLOSED on the whole array (any one malformed rung rejects
+  // the lot; the row is ignored and the code default is used), so a malformed
+  // value never reaches the cache at all. readLadder()'s own per-rung
+  // defensive parsing below is therefore a second line of defense — belt and
+  // suspenders behind config.ts's own fail-safe — rather than the only guard,
+  // as it was before validateTierLadder existed. These tests assert what
+  // readLadder() actually sees today: either a validator-approved array, or
+  // the untouched default.
+
+  test('a non-array JSON value (an operator typo: {} instead of []) is rejected by validateTierLadder at config-load — readLadder() falls back to the default ladder', async () => {
     await seed([{ key: K.TIER_LADDER, value: {} }]);
-    expect(readLadder()).toEqual([]);
+    expect(readLadder().map((r) => r.tier)).toEqual(['free', 't1', 't2', 't3', 't4']);
   });
 
-  test('an explicit empty array → []', async () => {
+  test('an explicit empty array → [] (a trivially valid ladder — zero rungs, zero violations)', async () => {
     await seed([{ key: K.TIER_LADDER, value: [] }]);
     expect(readLadder()).toEqual([]);
   });
 
-  test('malformed rungs are DROPPED; well-formed ones are defensively filled and sorted by rank', async () => {
+  test('a rung that legitimately omits `requires` is defensively filled with all-false/zero/cumulative defaults', async () => {
+    // validateTierLadder only inspects `requires` when the key is PRESENT, so a
+    // rung that omits it entirely (or omits individual fields inside it) is a
+    // validator-approved shape — this is the coercion readLadder() still
+    // performs on every real load.
+    await seed([{
+      key: K.TIER_LADDER,
+      value: [
+        { tier: 'free', rank: 0 },                                    // requires omitted entirely
+        { tier: 'paid', rank: 1, requires: { cashPaidCents: 1000 } },  // window omitted → defaults cumulative
+      ],
+    }]);
+    const ladder = readLadder();
+    expect(ladder.map((r) => r.tier)).toEqual(['free', 'paid']);
+    expect(ladder[0].requires).toEqual({ emailVerified: false, savedCard: false, cashPaidCents: 0, window: 'cumulative' });
+    expect(ladder[1].requires).toEqual({ emailVerified: false, savedCard: false, cashPaidCents: 1000, window: 'cumulative' });
+  });
+
+  test('one malformed rung invalidates the WHOLE array (fail-closed) — readLadder() falls back to the default, never a partial/garbage ladder', async () => {
     await seed([{
       key: K.TIER_LADDER,
       value: [
         { tier: 'good', rank: 5, requires: { emailVerified: true } },
-        null,
-        42,
-        'not-an-object',
-        { rank: 1 },                                                                // missing tier
-        { tier: 123, rank: 1 },                                                     // non-string tier
-        { tier: '', rank: 1 },                                                      // empty-string tier
-        { tier: 'bad-rank', rank: 'oops' },                                         // non-numeric rank
-        { tier: 'coerced-rank', rank: '7' },                                        // numeric STRING rank → coerced
-        { tier: 'no-requires', rank: 2 },                                           // requires missing → defaults {}
-        { tier: 'weird-window', rank: 3, requires: { window: 'WEEKLY' } },          // unknown window → cumulative
-        { tier: 'roll', rank: 6, requires: { window: 'rolling30d', cashPaidCents: '9900' } }, // string cash → coerced
-        { tier: 'truthy-bools', rank: 4, requires: { emailVerified: 'yes', savedCard: 1 } },  // truthy-not-true → false
+        { tier: 'bad-rank', rank: 'oops' },  // one non-numeric rank...
       ],
     }]);
-    const ladder = readLadder();
-
-    expect(ladder.map((r) => r.tier)).toEqual([
-      'no-requires', 'weird-window', 'truthy-bools', 'good', 'roll', 'coerced-rank',
-    ]);
-    expect(ladder.map((r) => r.rank)).toEqual([2, 3, 4, 5, 6, 7]);
-
-    const byTier = new Map(ladder.map((r) => [r.tier, r] as [string, Rung]));
-    expect(byTier.get('no-requires')!.requires).toEqual({ emailVerified: false, savedCard: false, cashPaidCents: 0, window: 'cumulative' });
-    expect(byTier.get('weird-window')!.requires.window).toBe('cumulative');
-    expect(byTier.get('roll')!.requires.window).toBe('rolling30d');
-    expect(byTier.get('roll')!.requires.cashPaidCents).toBe(9900);          // coerced from the string '9900'
-    expect(byTier.get('coerced-rank')!.rank).toBe(7);                       // coerced from the string '7'
-    expect(byTier.get('truthy-bools')!.requires.emailVerified).toBe(false); // only === true counts
-    expect(byTier.get('truthy-bools')!.requires.savedCard).toBe(false);
+    // ...taints the whole array: validateTierLadder rejects it wholesale rather
+    // than dropping just the bad rung, so 'good' is lost too.
+    expect(readLadder().map((r) => r.tier)).toEqual(['free', 't1', 't2', 't3', 't4']);
   });
 
-  test('a parsing exception anywhere → [] (never throws, never a partial/garbage ladder)', async () => {
+  test('a value that makes the validator itself throw is rejected, never propagates, never a partial/garbage ladder', async () => {
     // A hostile shape that throws when read (well past what real jsonb could
-    // round-trip, but it proves the outer try/catch is a genuine fail-safe,
-    // not just a formality around code that can never actually throw).
+    // round-trip). configValidationError's own try/catch around the validator
+    // call catches this — proving the fail-safe holds even when the validator
+    // itself misbehaves, not just when it returns a normal rejection.
     await seed([{ key: K.TIER_LADDER, value: [{ tier: 'x', get rank() { throw new Error('boom'); } }] }]);
-    expect(readLadder()).toEqual([]);
+    expect(readLadder().map((r) => r.tier)).toEqual(['free', 't1', 't2', 't3', 't4']);
   });
 });

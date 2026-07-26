@@ -5,23 +5,28 @@
 // Everything here is gated by flags.tier_auto_upgrade (OFF ships inert) and driven
 // by billing.tier_ladder / limits.tiers, all live-tunable.
 //
-// Hard invariants (each maps to a red-team finding this design closes):
-//   - RECLAIM-TO-QUALIFICATION (F1): an org is set to the highest rung it CURRENTLY
-//     qualifies for. A refund/chargeback/card-removal that revokes a condition can
-//     lower an AUTO tier back down — never below the free floor, never a manual
-//     tier. billing.tier_reclaim=false reverts to literal upgrades-only.
+// Hard invariants:
+//   - NO HISTORICAL SPEND: paid rungs count only cash AT/AFTER
+//     billing.tier_eligibility_started_at, and milestones fire only on genuine NEW
+//     events (verification callback / new card / new signup) — existing orgs stay put
+//     until they do something new post-rollout. We NEVER infer cash from wallet credit.
 //   - REAL CASH ONLY (anti-gaming): spend rungs sum credit_ledger.cash_delta_cents,
 //     which is NULL for promo/trial/bonus/admin credit. Bonus credit can't climb.
-//   - MILESTONES DEDUPE PER USER (F2): key milestone:<m>:u:<userId>, so one verified
-//     user can't farm the bonus across N orgs (parity with trial credit).
-//   - DEDICATED STATE (F3/F7): the current auto tier lives in org_auto_tier (one row
-//     per org), never in the admin-editable limits.org_overrides blob. Manual always
-//     wins (config.ts resolveOrgEntry); an org with a manual tier/limit is skipped.
-//   - EXPLICIT RANK, FAIL-SAFE (F4/F6/F11): rank comes from the ladder; a malformed
-//     ladder, a missing limits.tiers bundle, or any read error → no change (never a
-//     downgrade-by-accident).
-//   - DRY-RUN IS DRY (F8): in observe mode nothing moves — no limit change AND no
-//     milestone credit; the decision is only logged to billing_tier_grants.
+//   - RECLAIM-TO-QUALIFICATION: an org is set to the highest rung it CURRENTLY
+//     qualifies for. A refund/chargeback/card-removal that revokes a condition can
+//     lower an AUTO tier — never below the free floor, never a manual tier.
+//     billing.tier_reclaim=false reverts to literal upgrades-only.
+//   - DECIDE UNDER LOCK: read-signals → compute-target → write all happen in one tx
+//     holding a per-org advisory lock, so a stale evaluator can't overwrite a fresher
+//     one or restore a just-reclaimed tier.
+//   - MILESTONES ONCE PER ORG *AND* PER USER: billing_milestone_claims carries two
+//     unique constraints, so neither owner rotation nor org rotation can farm a bonus.
+//   - DEDICATED STATE: the current auto tier lives in org_auto_tier (one row per org),
+//     never in the admin-editable limits.org_overrides blob. Manual always wins; an
+//     org with a manual tier/limit, or an internal/tombstoned org, is skipped. The
+//     feature flag is a TRUE kill switch (config.ts stops applying auto tiers when off).
+//   - FAIL-SAFE: a malformed ladder, a missing limits.tiers bundle, or any read error
+//     → no change. Observe mode moves nothing (no tier change AND no credit).
 
 import { db } from './db/client';
 import { sql } from 'drizzle-orm';
@@ -31,7 +36,7 @@ import {
   refreshAutoTierOrg, orgIsAutoManaged,
   orgLimits, orgSpecLimits, orgPoolLimits,
 } from './config';
-import { addCredits } from './credits';
+import { applyCreditAdjustment, type CreditExecutor } from './credits';
 
 export type TierWindow = 'cumulative' | 'rolling30d';
 export interface Rung {
@@ -85,8 +90,17 @@ function baseRank(ladder: Rung[]): number {
   return free ? free.rank : 0;
 }
 
+// Fail CLOSED: only the exact string 'enforce' enforces; anything else (including a
+// typo that slipped past validation) is treated as the safe 'observe'.
 function upgradeMode(): 'enforce' | 'observe' {
-  return cfgString(K.TIER_UPGRADE_MODE) === 'observe' ? 'observe' : 'enforce';
+  return cfgString(K.TIER_UPGRADE_MODE) === 'enforce' ? 'enforce' : 'observe';
+}
+
+// Rollout cutoff for PAID qualification (billing.tier_eligibility_started_at).
+// null = no cutoff (count all cash — dev only). Only cash at/after this counts.
+function eligibilityCutoff(): string | null {
+  const s = cfgString(K.TIER_ELIGIBILITY_STARTED_AT);
+  return (s && s.trim() !== '' && Number.isFinite(Date.parse(s))) ? s : null;
 }
 
 // ── pure qualification (unit-tested) ───────────────────────────────────────
@@ -113,9 +127,11 @@ export function pickTier(ladder: Rung[], sig: Signals): Rung | null {
 
 // ── signal reads (fail-safe: null ⇒ skip this org) ─────────────────────────
 
-async function readSignals(orgId: string): Promise<Signals | null> {
+// Reads run through the given executor so the evaluator can take them UNDER its
+// per-org advisory lock (a stale pre-lock read is how two evaluators fight).
+async function readSignals(exec: CreditExecutor, orgId: string): Promise<Signals | null> {
   // Exists, not internal, not tombstoned.
-  const org = await db.execute(sql`
+  const org = await exec.execute(sql`
     SELECT COALESCE(o.metadata->>'internal','') AS internal,
            (tb.org_id IS NOT NULL) AS tombstoned
       FROM bauth_organization o
@@ -127,9 +143,8 @@ async function readSignals(orgId: string): Promise<Signals | null> {
   if (org[0].internal === 'true') return null;        // internal/exempt — never auto-tiered
   if (org[0].tombstoned) return null;                 // soft-deleted
 
-  // Email verification — prefer the OWNER's, else any member's. owner_user_id is
-  // the id the milestone grant dedupes on (owner first, then earliest member).
-  const em = await db.execute(sql`
+  // Email verification — prefer the OWNER's, else any member's.
+  const em = await exec.execute(sql`
     SELECT COALESCE(bool_or(bu.email_verified) FILTER (WHERE bm.role = 'owner'),
                     bool_or(bu.email_verified)) AS verified,
            (array_agg(bu.id ORDER BY (bm.role = 'owner') DESC, bm.created_at ASC))[1] AS owner_user_id
@@ -140,20 +155,23 @@ async function readSignals(orgId: string): Promise<Signals | null> {
   const emailVerified = em[0]?.verified === true;
   const ownerUserId = (em[0]?.owner_user_id as string | null) ?? null;
 
-  const card = await db.execute(sql`
+  const card = await exec.execute(sql`
     SELECT EXISTS(
       SELECT 1 FROM billing_payment_methods WHERE org_id = ${orgId} AND detached_at IS NULL
     ) AS has_card
   `) as any[];
   const hasCard = card[0]?.has_card === true;
 
-  // Net REAL cash (cash_delta_cents already excludes bonus/promo/trial). Cumulative
-  // and trailing-30d; the partial index credit_ledger_cash_org_idx makes both cheap.
-  const cash = await db.execute(sql`
+  // Net REAL cash (cash_delta_cents already excludes bonus/promo/trial). Only cash
+  // AT/AFTER the rollout cutoff counts — historical spend never auto-promotes an
+  // existing org. The partial index credit_ledger_cash_org_idx makes both sums cheap.
+  const cutoff = eligibilityCutoff();
+  const cash = await exec.execute(sql`
     SELECT COALESCE(SUM(cash_delta_cents), 0) AS cum,
            COALESCE(SUM(cash_delta_cents) FILTER (WHERE created_at >= now() - interval '30 days'), 0) AS rolling
       FROM credit_ledger
      WHERE org_id = ${orgId} AND cash_delta_cents IS NOT NULL
+       AND created_at >= COALESCE(${cutoff}::timestamptz, '-infinity'::timestamptz)
   `) as any[];
 
   return {
@@ -165,152 +183,179 @@ async function readSignals(orgId: string): Promise<Signals | null> {
   };
 }
 
-async function currentAutoRank(orgId: string, ladder: Rung[]): Promise<{ tier: string | null; rank: number }> {
-  const rows = await db.execute(sql`SELECT tier, rank FROM org_auto_tier WHERE org_id = ${orgId}`) as any[];
+async function currentAutoRank(exec: CreditExecutor, orgId: string, ladder: Rung[]): Promise<{ tier: string | null; rank: number }> {
+  const rows = await exec.execute(sql`SELECT tier, rank FROM org_auto_tier WHERE org_id = ${orgId}`) as any[];
   if (rows.length) return { tier: rows[0].tier as string, rank: Number(rows[0].rank) };
   return { tier: null, rank: baseRank(ladder) };       // no row ⇒ on the free floor
 }
 
-// ── milestone credit ───────────────────────────────────────────────────────
+// ── milestone credit (granted ONLY on genuine post-rollout events) ──────────
 
-async function grantMilestone(orgId: string, ownerUserId: string | null, m: Milestone, usd: number, mode: 'enforce' | 'observe'): Promise<void> {
-  if (!(usd > 0) || !ownerUserId) return;
-  if (mode !== 'enforce') {                             // dry-run: log, move nothing
-    console.log(`[tier] observe: WOULD grant ${m} $${usd} to org=${orgId} user=${ownerUserId}`);
-    return;
-  }
-  // Dedupe on the OWNER's user id (not the org) so one verified user can't farm the
-  // bonus across many orgs — parity with trial credit's signup-only scope.
-  const res = await addCredits({
-    orgId,
-    amountMicros: Math.round(usd * 1_000_000),
-    type: 'grant',                                      // bonus → cash_delta_cents stays NULL
-    description: m === 'email_verified' ? 'Email verified bonus' : 'Card linked bonus',
-    idempotencyKey: `milestone:${m}:u:${ownerUserId}`,
-    metadata: { milestone: m, org_id: orgId },
+// The org's owner user id (owner first, then earliest member), for milestone dedup.
+async function ownerUserId(orgId: string): Promise<string | null> {
+  const rows = await db.execute(sql`
+    SELECT (array_agg(user_id ORDER BY (role = 'owner') DESC, created_at ASC))[1] AS uid
+      FROM bauth_member WHERE organization_id = ${orgId}
+  `) as any[];
+  return (rows[0]?.uid as string | null) ?? null;
+}
+
+// Atomic claim + grant. The claim row's TWO unique constraints (milestone+org,
+// milestone+user) make this once-per-org AND once-per-user, so neither owner
+// rotation nor org rotation can farm the bonus. Claim and wallet credit commit in
+// ONE transaction. No-op when the amount is 0, there's no user, or it's a replay.
+async function claimAndGrantMilestone(orgId: string, userId: string | null, m: Milestone, usd: number): Promise<boolean> {
+  if (!(usd > 0) || !userId) return false;
+  const micros = Math.round(usd * 1_000_000);
+  let granted = false;
+  await db.transaction(async (tx) => {
+    const claimed = await tx.execute(sql`
+      INSERT INTO billing_milestone_claims (id, milestone, org_id, user_id, amount_micros, created_at)
+      VALUES (${'mc_' + ulid()}, ${m}, ${orgId}, ${userId}, ${micros}, now())
+      ON CONFLICT DO NOTHING
+      RETURNING id
+    `) as any[];
+    if (!claimed.length) return;                        // already claimed by this org or this user
+    await applyCreditAdjustment({
+      orgId,
+      amountMicros: micros,
+      type: 'grant',                                    // bonus → cash_delta_cents stays NULL
+      description: m === 'email_verified' ? 'Email verified bonus' : 'Card linked bonus',
+      idempotencyKey: `milestone:${m}:${orgId}`,
+      metadata: { milestone: m, org_id: orgId, user_id: userId },
+      tx,
+    });
+    granted = true;
   });
-  if (res.applied) console.log(`[tier] milestone ${m} +$${usd} org=${orgId} user=${ownerUserId}`);
+  if (granted) console.log(`[tier] milestone ${m} +$${usd} org=${orgId} user=${userId}`);
+  return granted;
+}
+
+// Public event entry points — called by the triggers, NOT by the general sweep, so
+// milestones fire only on NEW post-rollout events and never for legacy state.
+// Flag-gated + enforce-only (observe grants nothing) + skip manual/internal orgs.
+async function milestonesActive(orgId: string): Promise<boolean> {
+  return cfgBool(K.TIER_AUTO_UPGRADE) && upgradeMode() === 'enforce' && orgIsAutoManaged(orgId);
+}
+
+// Grant the email milestone for a user who just verified (hook) or a verified
+// new-signup owner. Verifies the user is actually email-verified first.
+export async function grantEmailMilestone(orgId: string, userId: string): Promise<void> {
+  try {
+    if (!orgId || !userId || !(await milestonesActive(orgId))) return;
+    const v = await db.execute(sql`SELECT email_verified FROM bauth_user WHERE id = ${userId}`) as any[];
+    if (v[0]?.email_verified !== true) return;
+    await claimAndGrantMilestone(orgId, userId, 'email_verified', cfgNumber(K.GRANT_EMAIL_VERIFIED_USD));
+  } catch (e: any) { console.warn(`[tier] email milestone org=${orgId} failed: ${e?.message ?? e}`); }
+}
+
+// Grant the card milestone right after an org saves a NEW card.
+export async function grantCardMilestone(orgId: string): Promise<void> {
+  try {
+    if (!orgId || !(await milestonesActive(orgId))) return;
+    const owner = await ownerUserId(orgId);
+    if (!owner) return;
+    await claimAndGrantMilestone(orgId, owner, 'card_linked', cfgNumber(K.GRANT_CARD_LINKED_USD));
+  } catch (e: any) { console.warn(`[tier] card milestone org=${orgId} failed: ${e?.message ?? e}`); }
 }
 
 // ── the tier write (dedicated table; manual is untouched elsewhere) ─────────
 
-async function recordGrant(orgId: string, fromTier: string | null, toTier: string, rank: number, mode: 'enforce' | 'observe', snapshot: Record<string, unknown>, exec: { execute: (q: any) => Promise<any> } = db): Promise<void> {
-  // Observe would otherwise log the same "would move" every sweep — dedupe it to
-  // one row per (org, target, observe). Enforce rows are real transitions; keep all
-  // (a reclaim cycle legitimately revisits a to_tier, so no unique constraint).
-  if (mode === 'observe') {
-    await exec.execute(sql`
-      INSERT INTO billing_tier_grants (id, org_id, from_tier, to_tier, rank, mode, snapshot, actor_type, created_at)
-      SELECT ${'tg_' + ulid()}, ${orgId}, ${fromTier}, ${toTier}, ${rank}, 'observe', ${JSON.stringify(snapshot)}::jsonb, 'system', now()
-       WHERE NOT EXISTS (
-         SELECT 1 FROM billing_tier_grants WHERE org_id = ${orgId} AND to_tier = ${toTier} AND mode = 'observe'
-       )
-    `);
-    return;
-  }
+async function recordGrant(orgId: string, fromTier: string | null, toTier: string, rank: number, mode: 'enforce' | 'observe', snapshot: Record<string, unknown>, exec: CreditExecutor = db): Promise<void> {
+  // ON CONFLICT DO NOTHING is a no-op for enforce rows (no matching unique) and, for
+  // observe rows, collides on the partial unique billing_tier_grants_observe_once —
+  // so concurrent observers dedup to one row per (org, target) without a race.
   await exec.execute(sql`
     INSERT INTO billing_tier_grants (id, org_id, from_tier, to_tier, rank, mode, snapshot, actor_type, created_at)
-    VALUES (${'tg_' + ulid()}, ${orgId}, ${fromTier}, ${toTier}, ${rank}, 'enforce', ${JSON.stringify(snapshot)}::jsonb, 'system', now())
+    VALUES (${'tg_' + ulid()}, ${orgId}, ${fromTier}, ${toTier}, ${rank}, ${mode}, ${JSON.stringify(snapshot)}::jsonb, 'system', now())
+    ON CONFLICT DO NOTHING
   `);
 }
 
-// Move an org to `target` if that differs from its current auto rank. Returns
-// whether state changed. In observe mode it never mutates limits, only logs.
-async function applyTier(orgId: string, target: Rung, cur: { tier: string | null; rank: number }, ladder: Rung[], sig: Signals, mode: 'enforce' | 'observe'): Promise<boolean> {
-  // F6: refuse to stamp a rung that has no bundle in limits.tiers (it would silently
-  // resolve to the free floor). 'free' is always valid (it IS the floor/default).
-  if (target.tier !== 'free') {
-    const tiers = cfgJson<Record<string, unknown>>(K.TIERS) || {};
-    if (!tiers[target.tier]) {
-      console.warn(`[tier] org=${orgId}: ladder rung '${target.tier}' has no limits.tiers bundle — skipping`);
-      return false;
-    }
-  }
+// ── the evaluator (every decision made UNDER a per-org lock) ────────────────
 
-  const delta = target.rank - cur.rank;
-  if (delta === 0) return false;                        // already there
-  if (delta < 0 && !cfgBool(K.TIER_RECLAIM)) return false;  // upgrades-only: don't lower
+export type EvalStatus = 'changed' | 'unchanged' | 'skipped' | 'failed';
+export interface EvalResult { status: EvalStatus; reason?: string; tier?: string }
 
-  const snapshot = {
-    emailVerified: sig.emailVerified, hasCard: sig.hasCard,
-    cashCumCents: sig.cashCumCents, cashRolling30dCents: sig.cashRolling30dCents,
-    direction: delta > 0 ? 'upgrade' : 'reclaim',
-  };
-
-  if (mode !== 'enforce') {                             // observe: log the decision only
-    await recordGrant(orgId, cur.tier, target.tier, target.rank, 'observe', snapshot);
-    console.log(`[tier] observe: WOULD ${snapshot.direction} org=${orgId} ${cur.tier ?? 'free'} → ${target.tier}`);
-    return false;
-  }
-
-  const floor = baseRank(ladder);
-  // One transaction: serialize concurrent evaluations of THIS org (advisory lock),
-  // re-read the current rank UNDER the lock so a stale evaluator can't overwrite a
-  // fresher decision, then write the tier row AND its audit row together (atomic).
-  let changed = false;
-  await db.transaction(async (tx) => {
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'tier:' + orgId}))`);
-    const rows = await tx.execute(sql`SELECT rank FROM org_auto_tier WHERE org_id = ${orgId}`) as any[];
-    const lockedRank = rows.length ? Number(rows[0].rank) : floor;
-    if (lockedRank === target.rank) return;                       // already there
-    if (target.rank < lockedRank && !cfgBool(K.TIER_RECLAIM)) return;  // upgrades-only: don't lower
-    if (target.rank <= floor) {
-      await tx.execute(sql`DELETE FROM org_auto_tier WHERE org_id = ${orgId}`);
-    } else {
-      await tx.execute(sql`
-        INSERT INTO org_auto_tier (org_id, tier, rank, updated_at)
-        VALUES (${orgId}, ${target.tier}, ${target.rank}, now())
-        ON CONFLICT (org_id) DO UPDATE SET tier = ${target.tier}, rank = ${target.rank}, updated_at = now()
-      `);
-    }
-    await recordGrant(orgId, cur.tier, target.tier, target.rank, 'enforce', snapshot, tx);
-    changed = true;
-  });
-  if (changed) {
-    await refreshAutoTierOrg(orgId);                    // resolvers see this org's new tier at once
-    console.log(`[tier] ${snapshot.direction} org=${orgId} ${cur.tier ?? 'free'} → ${target.tier} (rank ${target.rank})`);
-  }
-  return changed;
-}
-
-// ── the evaluator ──────────────────────────────────────────────────────────
-
-// Evaluate one org: grant any due milestone credit, then reconcile its tier to
-// what it currently qualifies for. Fail-safe: any error skips the org. A no-op
-// when the flag is off, the org is manual, or the org is internal/tombstoned.
-export async function evaluateOrg(orgId: string): Promise<boolean> {
+// Reconcile ONE org's TIER to what it currently qualifies for. Milestones are NOT
+// granted here (they're event-driven; see grantEmail/CardMilestone). The whole
+// decision — read signals, read current tier, compute target, write tier + audit —
+// runs in ONE transaction holding a per-org advisory lock, so a stale evaluator can
+// never overwrite a fresher one (nor restore a just-reclaimed tier). Never throws;
+// returns a structured result the admin surface can report accurately.
+export async function evaluateOrgDetailed(orgId: string): Promise<EvalResult> {
   try {
-    if (!orgId || !cfgBool(K.TIER_AUTO_UPGRADE)) return false;
-    if (!orgIsAutoManaged(orgId)) return false;          // manual/enterprise/explicit — sacred
-    const sig = await readSignals(orgId);
-    if (!sig) return false;                              // missing / internal / tombstoned
+    if (!orgId) return { status: 'skipped', reason: 'no org id' };
+    if (!cfgBool(K.TIER_AUTO_UPGRADE)) return { status: 'skipped', reason: 'feature disabled' };
+    if (!orgIsAutoManaged(orgId)) return { status: 'skipped', reason: 'manual override / internal' };
     const mode = upgradeMode();
-
-    if (sig.emailVerified) await grantMilestone(orgId, sig.ownerUserId, 'email_verified', cfgNumber(K.GRANT_EMAIL_VERIFIED_USD), mode);
-    if (sig.hasCard)       await grantMilestone(orgId, sig.ownerUserId, 'card_linked',    cfgNumber(K.GRANT_CARD_LINKED_USD),    mode);
-
     const ladder = readLadder();
-    // Only consider rungs that actually have a limits.tiers bundle (free is always
-    // valid — it's the floor/default). Otherwise a single bundle-less TOP rung would
-    // stall the WHOLE upgrade, stranding an org at free instead of the best rung it
-    // earned that DOES have a bundle.
+    if (!ladder.length) return { status: 'skipped', reason: 'no ladder configured' };
+    // Only rungs with a real limits.tiers bundle (free is the floor/default). A
+    // bundle-less TOP rung must not stall the best BUNDLED rung the org earned.
     const tiers = cfgJson<Record<string, unknown>>(K.TIERS) || {};
     const bundled = ladder.filter((r) => r.tier === 'free' || !!tiers[r.tier]);
-    const target = pickTier(bundled, sig);
-    if (!target) return false;                           // empty/malformed ladder ⇒ no change
-    const cur = await currentAutoRank(orgId, ladder);
-    return await applyTier(orgId, target, cur, ladder, sig, mode);
+    const floor = baseRank(ladder);
+
+    let result: EvalResult = { status: 'unchanged' };
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'tier:' + orgId}))`);
+      const sig = await readSignals(tx, orgId);
+      if (!sig) { result = { status: 'skipped', reason: 'org missing / internal / tombstoned' }; return; }
+      const target = pickTier(bundled, sig);
+      if (!target) { result = { status: 'unchanged', reason: 'no qualifying rung' }; return; }
+      const cur = await currentAutoRank(tx, orgId, ladder);
+      const delta = target.rank - cur.rank;
+      if (delta === 0) { result = { status: 'unchanged', tier: cur.tier ?? 'free' }; return; }
+      if (delta < 0 && !cfgBool(K.TIER_RECLAIM)) { result = { status: 'unchanged', reason: 'reclaim disabled', tier: cur.tier ?? 'free' }; return; }
+      const snapshot = {
+        emailVerified: sig.emailVerified, hasCard: sig.hasCard,
+        cashCumCents: sig.cashCumCents, cashRolling30dCents: sig.cashRolling30dCents,
+        direction: delta > 0 ? 'upgrade' : 'reclaim',
+      };
+      if (mode !== 'enforce') {                          // observe: log the decision, change nothing
+        await recordGrant(orgId, cur.tier, target.tier, target.rank, 'observe', snapshot, tx);
+        console.log(`[tier] observe: WOULD ${snapshot.direction} org=${orgId} ${cur.tier ?? 'free'} → ${target.tier}`);
+        result = { status: 'unchanged', reason: 'observe mode', tier: cur.tier ?? 'free' };
+        return;
+      }
+      if (target.rank <= floor) {
+        await tx.execute(sql`DELETE FROM org_auto_tier WHERE org_id = ${orgId}`);
+      } else {
+        await tx.execute(sql`
+          INSERT INTO org_auto_tier (org_id, tier, rank, updated_at)
+          VALUES (${orgId}, ${target.tier}, ${target.rank}, now())
+          ON CONFLICT (org_id) DO UPDATE SET tier = ${target.tier}, rank = ${target.rank}, updated_at = now()
+        `);
+      }
+      await recordGrant(orgId, cur.tier, target.tier, target.rank, 'enforce', snapshot, tx);
+      console.log(`[tier] ${snapshot.direction} org=${orgId} ${cur.tier ?? 'free'} → ${target.tier} (rank ${target.rank})`);
+      result = { status: 'changed', tier: target.tier };
+    });
+    if (result.status === 'changed') await refreshAutoTierOrg(orgId);  // resolvers see it at once
+    return result;
   } catch (e: any) {
     console.warn(`[tier] evaluate org=${orgId} failed: ${e?.message ?? e}`);
-    return false;
+    return { status: 'failed', reason: e?.message ?? String(e) };
   }
 }
 
-// Fire-and-forget entry point for event triggers (checkout, topup, card-link,
-// email-verify). Never throws — a tier hiccup must not break the webhook/hook.
-export async function maybeEvaluateOrg(orgId: string): Promise<void> {
-  try { await evaluateOrg(orgId); } catch { /* evaluateOrg already swallows */ }
+// Boolean convenience for the sweep + triggers: did the tier change?
+export async function evaluateOrg(orgId: string): Promise<boolean> {
+  return (await evaluateOrgDetailed(orgId)).status === 'changed';
 }
+
+// Fire-and-forget entry point for event triggers (checkout, topup, card link/unlink,
+// refund/dispute, email-verify). Never throws — a tier hiccup must not break a webhook.
+export async function maybeEvaluateOrg(orgId: string): Promise<void> {
+  try { await evaluateOrgDetailed(orgId); } catch { /* already swallowed */ }
+}
+
+// Rotating cursor so a candidate set larger than one cycle's cap can't permanently
+// starve its tail: each cycle resumes AFTER the last org processed and wraps to the
+// start once it runs short. In-memory (per CP process) is enough — the goal is that
+// EVERY candidate is eventually reached, and a restart just re-starts the rotation.
+let sweepCursor = '';
 
 // Periodic reconcile. Scopes to a DIRTY SET (F7), not the whole fleet: every
 // already-tiered org (to catch reclaim / rolling-30d expiry) plus orgs with a
@@ -331,14 +376,15 @@ export async function sweepTierUpgrades(): Promise<{ evaluated: number; upgraded
         SELECT org_id FROM billing_payment_methods
           WHERE created_at >= now() - interval '2 days'
       ) u
+      WHERE org_id > ${sweepCursor}
       ORDER BY org_id
       LIMIT ${CAP}
     `) as any[];
     ids = rows.map((r) => r.org_id as string);
-    // No silent truncation: if the dirty set is bigger than the cap, say so — some
-    // orgs won't be reconciled this cycle (deterministic order, so it's the same
-    // tail; a rotating cursor is the follow-up if a fleet ever gets this large).
-    if (ids.length >= CAP) console.warn(`[tier] sweep candidate set hit cap ${CAP} — tail deferred to a later cycle`);
+    // Advance the cursor to the last org seen; wrap when the page didn't fill (so
+    // the next cycle starts over and no org is skipped forever).
+    sweepCursor = ids.length >= CAP ? (ids[ids.length - 1] ?? '') : '';
+    if (ids.length >= CAP) console.warn(`[tier] sweep hit cap ${CAP}; resuming after ${ids[ids.length - 1]} next cycle`);
   } catch (e: any) {
     console.warn(`[tier] sweep candidate query failed: ${e?.message ?? e}`);
     return { evaluated: 0, upgraded: 0 };
@@ -412,7 +458,7 @@ export async function getTierStatus(orgId: string): Promise<TierStatus> {
     return { enabled, managed: eff.managed, currentTier: current, limits };
   }
 
-  const sig = await readSignals(orgId);
+  const sig = await readSignals(db, orgId);
   if (!sig) return { enabled, managed: false, currentTier: eff.tier, limits };  // internal/tombstoned
 
   const ladder = readLadder();

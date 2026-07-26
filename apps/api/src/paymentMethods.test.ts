@@ -48,6 +48,7 @@ mock.module('./db/client', () => ({
 // engine (which imports addCredits from the mocked ./credits below) isn't loaded.
 mock.module('./tierUpgrade', () => ({
   maybeEvaluateOrg: async () => {},
+  grantCardMilestone: async () => {},
 }));
 
 mock.module('./credits', () => ({

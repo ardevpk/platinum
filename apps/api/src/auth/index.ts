@@ -20,7 +20,7 @@ import { db } from '../db/client';
 import { auditRaw } from '../audit';
 import { grantTrialCredits } from '../credits';
 import { clientIpFromHeaders } from '../rateLimit';
-import { maybeEvaluateOrg } from '../tierUpgrade';
+import { maybeEvaluateOrg, grantEmailMilestone } from '../tierUpgrade';
 import {
   OAUTH_SUPPORTED_SCOPES,
   oauthIssuer,
@@ -217,7 +217,11 @@ export const auth = betterAuth({
         const rows = await db.execute(sql`
           SELECT organization_id FROM bauth_member WHERE user_id = ${user.id} AND role = 'owner'
         `) as any[];
-        for (const row of rows) void maybeEvaluateOrg(row.organization_id as string);
+        for (const row of rows) {
+          const orgId = row.organization_id as string;
+          void grantEmailMilestone(orgId, user.id);   // one-time email-verified bonus (new event)
+          void maybeEvaluateOrg(orgId);                // email verification unlocks t1
+        }
       } catch (e: any) {
         console.warn('[bauth] tier eval on email verification failed:', e?.message);
       }
@@ -322,6 +326,12 @@ export const auth = betterAuth({
             // One-time trial credit so the first spawn isn't 402'd when
             // billing enforcement is on. Idempotent per org; never throws.
             await grantTrialCredits(orgId);
+            // Enroll the brand-new org into the tier engine. Covers OAuth sign-ins
+            // that arrive already email-verified (no later verification event fires):
+            // grant the one-time email bonus if verified, and evaluate for t1. Both
+            // are flag-gated no-ops and never throw.
+            void grantEmailMilestone(orgId, user.id);
+            void maybeEvaluateOrg(orgId);
             // This databaseHook is the ONLY real signup path (email/password
             // AND OAuth first-sign-in both land here) — audit account + org
             // creation from it, not from route-path switching.

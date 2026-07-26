@@ -55,6 +55,7 @@ import { db } from './db/client';
 import { sql } from 'drizzle-orm';
 import { getStripe } from './stripe';
 import { applyCreditAdjustment } from './credits';
+import { maybeEvaluateOrg } from './tierUpgrade';
 import { billingAudit, getOrderBySession, markOrderState, type BillingOrder } from './billingOrders';
 
 /**
@@ -432,6 +433,7 @@ export async function handleRefund(event: any): Promise<void> {
     `[refunds] ${event.type} ${refundId} org=${res.orgId} −${clawback}µ$ (cash ${refund.amount}¢) ` +
     `applied=${adj.applied} balance=${adj.balanceMicros}µ$ via=${res.via}/${basis.via}`,
   );
+  void maybeEvaluateOrg(res.orgId);   // net cash dropped — reclaim the tier if it no longer qualifies
 }
 
 /**
@@ -664,6 +666,7 @@ async function withdrawDisputedFunds(event: any, d: any, disputeId: string): Pro
     `[refunds] dispute withdrawn ${disputeId} org=${res.orgId} −${clawback}µ$ (cash ${d.amount}¢) ` +
     `applied=${adj.applied} balance=${adj.balanceMicros}µ$ via=${res.via}/${basis.via}`,
   );
+  void maybeEvaluateOrg(res.orgId);   // chargeback pulled cash — reclaim the tier if warranted
 }
 
 /**
@@ -784,6 +787,7 @@ async function reinstateDisputedFunds(event: any, d: any, disputeId: string): Pr
     `(replaying the ${num(row.amount_micros)}µ$ withdrawal; event claimed ${d.amount}¢) ` +
     `applied=${adj.applied} balance=${adj.balanceMicros}µ$`,
   );
+  void maybeEvaluateOrg(orgId);   // cash restored — re-qualify the tier if warranted
 }
 
 /** `charge.dispute.closed` — audit only. The money already moved via the
