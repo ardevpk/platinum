@@ -37,6 +37,12 @@ const state: any = {
   setPmCalls: [] as any[],
   recoverCalls: [] as string[],
   detachCalls: [] as any[],
+  defaultCalls: [] as any[],
+  syncCalls: [] as any[],
+  claimCalls: [] as any[],
+  claimCard: null as any,
+  claimAlready: false,
+  pageCalls: [] as any[],
   billingConfigured: true,
   orderBySession: {} as Record<string, any>,
 };
@@ -57,6 +63,13 @@ mock.module('../config', () => ({
 }));
 
 mock.module('../billingGate', () => ({ billingEnforcedFor: async () => false }));
+
+// The real allowlist is read from PT_DASHBOARD_ORIGINS at import time, which a
+// test cannot set after the fact. Pin one dashboard origin instead.
+mock.module('../dashboardOrigins', () => ({
+  DASHBOARD_ORIGINS: ['https://dash.example'],
+  isDashboardOrigin: (o: string) => o === 'https://dash.example',
+}));
 
 mock.module('../stripe', () => ({
   billingConfigured: () => state.billingConfigured,
@@ -137,11 +150,28 @@ mock.module('../billingOrders', () => ({
 
 mock.module('../paymentMethods', () => ({
   listPaymentMethods: async () => state.cards,
+  listPaymentMethodsPage: async (_org: string, o: { limit: number; offset: number }) => {
+    state.pageCalls.push(o);
+    return { cards: state.cards.slice(o.offset, o.offset + o.limit), total: state.cards.length };
+  },
   getPaymentMethod: async (org: string, id: string) => state.cards.find((k: any) => k.id === id) ?? null,
   getPaymentMethodById: async (id: string) => state.cards.find((k: any) => k.id === id) ?? null,
   detachPaymentMethod: async (org: string, card: any) => {
     state.detachCalls.push([org, card.id]);
     return { card, autoTopupDisabled: true, reason: 'auto top-up was turned off because it was funded by this card', alreadyGoneAtStripe: false };
+  },
+  setDefaultPaymentMethod: async (org: string, id: string) => {
+    state.defaultCalls.push([org, id]);
+    const card = state.cards.find((k: any) => k.id === id && !k.detachedAt);
+    return card ? { ...card, isDefault: true } : null;
+  },
+  syncPaymentMethodsFromStripe: async (org: string, cus: string) => {
+    state.syncCalls.push([org, cus]);
+    return { cards: state.cards, duplicatesRemoved: 2, prunedRows: 0 };
+  },
+  claimCardFromSetupSession: async (session: any) => {
+    state.claimCalls.push(session.id);
+    return { card: state.claimCard, alreadyOnFile: state.claimAlready };
   },
   cardPublic: (c: any) => (c ? { id: c.id, brand: c.brand, last4: c.last4, exp_month: c.expMonth, exp_year: c.expYear, is_default: c.isDefault, created_at: c.createdAt } : null),
 }));
@@ -172,7 +202,8 @@ const MEMBER_A = { orgId: 'org_a', userId: 'u_member', role: 'org', orgRole: 'me
 
 const as = (a: any) => { currentAuth = a; };
 const get = (p: string) => app.request(p);
-const post = (p: string, b: any) => app.request(p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(b) });
+const post = (p: string, b: any, headers: Record<string, string> = {}) =>
+  app.request(p, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(b) });
 const del = (p: string) => app.request(p, { method: 'DELETE' });
 
 const CARD = {
@@ -201,6 +232,12 @@ beforeEach(() => {
   state.setPmCalls = [];
   state.recoverCalls = [];
   state.detachCalls = [];
+  state.defaultCalls = [];
+  state.syncCalls = [];
+  state.claimCalls = [];
+  state.claimCard = null;
+  state.claimAlready = false;
+  state.pageCalls = [];
   state.billingConfigured = true;
   state.orderBySession = {};
 });
@@ -319,15 +356,18 @@ test('the quote is frozen BEFORE the Stripe session is created', async () => {
   expect(seq).toEqual(['order', 'session']);
 });
 
-test('the session carries order_id AND setup_future_usage:off_session (auto top-up needs the saved card)', async () => {
+test('the session carries order_id and NEVER asks Stripe to keep the card', async () => {
   const r = await post('/checkout', { pack_id: 'starter' });
   expect(r.status).toBe(200);
   const s = state.sessionCreate[0];
   expect(s.metadata.order_id).toBe('bo_new');
   expect(s.metadata.org_id).toBe('org_a');
   expect(s.metadata.credit_micros).toBe('10000000');       // kept for in-flight legacy sessions
-  expect(s.payment_intent_data.setup_future_usage).toBe('off_session');
   expect(s.payment_intent_data.metadata.order_id).toBe('bo_new');
+  // Buying credits once must not put a card on file. A card is stored only via
+  // the explicit add-card flow (mode:'setup') below.
+  expect(s.payment_intent_data.setup_future_usage).toBeUndefined();
+  expect(s.mode).toBe('payment');
   expect(s.line_items[0].price_data.unit_amount).toBe(1000);
   expect((await r.json() as any).order_id).toBe('bo_new');
 });
@@ -512,6 +552,146 @@ test('GET /payment-methods is member-readable and never leaks the Stripe pm_ han
   expect(JSON.stringify(b)).not.toContain('cus_1');
 });
 
+test('GET /payment-methods paginates and reports the total', async () => {
+  state.cards = Array.from({ length: 7 }, (_, i) => ({ ...CARD, id: 'pm_row' + i }));
+  const r = await get('/payment-methods?limit=2&offset=4');
+  const b: any = await r.json();
+  expect(state.pageCalls[0]).toEqual({ limit: 2, offset: 4 });
+  expect(b.payment_methods.map((k: any) => k.id)).toEqual(['pm_row4', 'pm_row5']);
+  expect(b).toMatchObject({ total: 7, limit: 2, offset: 4 });
+});
+
+test('GET /payment-methods defaults to a bounded page, never the whole list', async () => {
+  state.cards = Array.from({ length: 40 }, (_, i) => ({ ...CARD, id: 'pm_row' + i }));
+  const b: any = await (await get('/payment-methods')).json();
+  expect(b.payment_methods).toHaveLength(5);
+  expect(b.total).toBe(40);
+  // Garbage paging params fall back instead of reaching Postgres as NaN.
+  const junk: any = await (await get('/payment-methods?limit=abc&offset=-9')).json();
+  expect(junk.limit).toBe(5);
+  expect(junk.offset).toBe(0);
+});
+
+test('POST /payment-methods/setup opens a mode:setup session and is owner/admin only', async () => {
+  as(MEMBER_A);
+  expect((await post('/payment-methods/setup', {})).status).toBe(403);
+  expect(state.sessionCreate).toHaveLength(0);
+
+  as(OWNER_A);
+  const r = await post('/payment-methods/setup', {});
+  expect(r.status).toBe(200);
+  const s = state.sessionCreate[0];
+  expect(s.mode).toBe('setup');
+  expect(s.customer).toBe('cus_1');
+  expect(s.payment_method_types).toEqual(['card']);
+  expect(s.metadata.org_id).toBe('org_a');
+  // No line items and no amount: adding a card must never charge anyone.
+  expect(s.line_items).toBeUndefined();
+  expect((await r.json() as any).url).toContain('checkout.stripe.com');
+  // The return params must NOT be `billing`/`cs`: the purchase watcher strips
+  // those on mount, which swallowed the add-card return before the dashboard
+  // could claim the card or say anything to the customer.
+  expect(s.success_url).toContain('card=saved');
+  expect(s.success_url).toContain('card_cs={CHECKOUT_SESSION_ID}');
+  expect(s.success_url).not.toContain('billing=');
+  expect(s.cancel_url).not.toContain('billing=');
+});
+
+test('the return URL points at the DASHBOARD, never at the API host', async () => {
+  // The dashboard proxies /v1/* server-side, so the request origin is the control
+  // plane. Guessing it sent customers back to an API host that answers
+  // `{"error":"no such route"}` in JSON after they pressed Save card at Stripe.
+  delete process.env.PT_PUBLIC_APP_ORIGIN;
+  await post('/payment-methods/setup', {}, { origin: 'https://dash.example' });
+  expect(state.sessionCreate.at(-1).success_url).toStartWith('https://dash.example/dashboard');
+  expect(state.sessionCreate.at(-1).cancel_url).toStartWith('https://dash.example/dashboard');
+
+  // An origin that is NOT on the dashboard allowlist is ignored: a redirect
+  // target taken from an unvetted header is an open redirect carrying a session id.
+  await post('/payment-methods/setup', {}, { origin: 'https://evil.example' });
+  expect(state.sessionCreate.at(-1).success_url).not.toContain('evil.example');
+
+  // Explicit config always wins.
+  process.env.PT_PUBLIC_APP_ORIGIN = 'https://platinum.example';
+  await post('/payment-methods/setup', {}, { origin: 'https://dash.example' });
+  expect(state.sessionCreate.at(-1).success_url).toStartWith('https://platinum.example/dashboard');
+  delete process.env.PT_PUBLIC_APP_ORIGIN;
+});
+
+test('POST /payment-methods/setup 503s when Stripe is not configured', async () => {
+  state.billingConfigured = false;
+  const r = await post('/payment-methods/setup', {});
+  expect(r.status).toBe(503);
+  expect(state.sessionCreate).toHaveLength(0);
+});
+
+test('POST /payment-methods/:id/default is owner/admin only and 404s on an unknown card', async () => {
+  state.cards = [CARD];
+  as(MEMBER_A);
+  expect((await post('/payment-methods/pm_row1/default', {})).status).toBe(403);
+  expect(state.defaultCalls).toHaveLength(0);
+
+  as(OWNER_A);
+  expect((await post('/payment-methods/pm_nope/default', {})).status).toBe(404);
+  const r = await post('/payment-methods/pm_row1/default', {});
+  expect(r.status).toBe(200);
+  expect(state.defaultCalls.at(-1)).toEqual(['org_a', 'pm_row1']);
+  const b: any = await r.json();
+  expect(b.payment_method.is_default).toBe(true);
+  expect(JSON.stringify(b)).not.toContain('pm_s1');       // still no Stripe handle
+});
+
+test('POST /payment-methods/claim says when the card was ALREADY on file', async () => {
+  state.claimCard = CARD;
+  state.claimAlready = true;
+  state.sessionRetrieve = async (id: string) => ({ id, mode: 'setup', status: 'complete', metadata: { org_id: 'org_a' } });
+  const r = await post('/payment-methods/claim', { session_id: 'cs_test_abcdefgh' });
+  expect(r.status).toBe(200);
+  const b: any = await r.json();
+  expect(b.already_on_file).toBe(true);
+  expect(b.payment_method.id).toBe('pm_row1');
+  expect(JSON.stringify(b)).not.toContain('pm_s1');
+});
+
+test('POST /payment-methods/claim REFUSES a session belonging to another org', async () => {
+  // Claiming a foreign session would attach THEIR card to THIS org.
+  state.claimCard = CARD;
+  state.sessionRetrieve = async (id: string) => ({ id, mode: 'setup', status: 'complete', metadata: { org_id: 'org_b' } });
+  const r = await post('/payment-methods/claim', { session_id: 'cs_test_abcdefgh' });
+  expect(r.status).toBe(404);
+  expect(state.claimCalls).toHaveLength(0);
+});
+
+test('POST /payment-methods/claim rejects a non-setup session and a malformed id', async () => {
+  state.sessionRetrieve = async (id: string) => ({ id, mode: 'payment', status: 'complete', metadata: { org_id: 'org_a' } });
+  expect((await post('/payment-methods/claim', { session_id: 'cs_test_abcdefgh' })).status).toBe(400);
+  // A junk id must not cost an upstream call at all.
+  const before = state.retrieveCount;
+  expect((await post('/payment-methods/claim', { session_id: 'not-a-session' })).status).toBe(400);
+  expect(state.retrieveCount).toBe(before);
+});
+
+test('POST /payment-methods/claim is owner/admin only', async () => {
+  as(MEMBER_A);
+  expect((await post('/payment-methods/claim', { session_id: 'cs_test_abcdefgh' })).status).toBe(403);
+  expect(state.claimCalls).toHaveLength(0);
+});
+
+test('POST /payment-methods/sync is owner/admin only and reports what it collapsed', async () => {
+  state.cards = [CARD];
+  as(MEMBER_A);
+  expect((await post('/payment-methods/sync', {})).status).toBe(403);
+  expect(state.syncCalls).toHaveLength(0);
+
+  as(OWNER_A);
+  const r = await post('/payment-methods/sync', {});
+  expect(r.status).toBe(200);
+  expect(state.syncCalls).toEqual([['org_a', 'cus_1']]);
+  const b: any = await r.json();
+  expect(b.duplicates_removed).toBe(2);
+  expect(b.payment_methods[0].id).toBe('pm_row1');
+});
+
 test('DELETE /payment-methods/:id is owner/admin only', async () => {
   state.cards = [CARD];
   as(MEMBER_A);
@@ -557,7 +737,8 @@ test('enabling WITHOUT a saved card → 409 with an actionable message', async (
   expect(r.status).toBe(409);
   const b: any = await r.json();
   expect(b.code).toBe('conflict');
-  expect(b.error).toContain('add a payment card');
+  // Names the surface that actually adds one now — buying credits no longer does.
+  expect(b.error).toContain('add a card under Payment methods');
   expect(state.setAutoTopupCalls).toHaveLength(0);
 });
 
