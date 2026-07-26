@@ -35,7 +35,7 @@ import {
 import { recoverAutoTopup, topupBoundsUsd } from '../autoTopup';
 import { getTierStatus } from '../tierUpgrade';
 import { err } from '../apiError';
-import { auditRaw } from '../audit';
+import { audit } from '../audit';
 import { rateAllow, clientIpFromHeaders } from '../rateLimit';
 import { ulid } from 'ulid';
 import type { AuthCtx } from '../auth';
@@ -315,10 +315,8 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         cancel_url: `${origin}/dashboard?card=cancel#billing`,
       });
       if (!session.url) throw new Error('Stripe returned no setup URL');
-      void auditRaw({
-        orgId: auth.orgId, action: 'billing.card_setup_started', resourceType: 'checkout_session',
-        resourceId: session.id, actorType: 'user', actorUserId: auth.userId ?? null, status: 'ok',
-        metadata: { mode: 'setup' },
+      void audit(c, 'billing.card_setup_started', {
+        resourceType: 'checkout_session', resourceId: session.id, metadata: { mode: 'setup' },
       });
       return c.json({ url: session.url });
     } catch (e: any) {
@@ -973,6 +971,16 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (conflict) return err(c, 400, 'bad_request', conflict);
     // Refresh the gate outside the transaction, for the same reason as above.
     await refreshOrgOverLimit(auth.orgId);
+    // Named action: "who changed this org's spend limit, and to what" is a
+    // question the money trail has to answer by action, not by grepping
+    // unaudited_mutation rows for a path.
+    void audit(c, 'billing.spend_limit_updated', {
+      resourceType: 'org', resourceId: auth.orgId,
+      metadata: {
+        usage_limit_usd: limitMicros == null ? null : limitMicros / 1_000_000,
+        usage_alert_usd: alertMicros == null ? null : alertMicros / 1_000_000,
+      },
+    });
     return c.json({
       usage_limit_usd: limitMicros == null ? null : limitMicros / 1_000_000,
       usage_alert_usd: alertMicros == null ? null : alertMicros / 1_000_000,
@@ -1084,6 +1092,10 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // connection and the advisory lock.
     await refreshUserOverLimit(auth.orgId, targetUserId, newMicros);
     const ul = await getUserLimit(auth.orgId, targetUserId);
+    void audit(c, 'billing.member_cap_updated', {
+      resourceType: 'user', resourceId: targetUserId,
+      metadata: { limit_usd: newMicros == null ? null : newMicros / 1_000_000 },
+    });
     return c.json({
       user_id: targetUserId,
       limit_usd: ul.usageLimitMicros == null ? null : ul.usageLimitMicros / 1_000_000,
@@ -1119,9 +1131,8 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { redeemPromotion, PromotionUnavailableError, BillingNotReadyError } = await import('../promotions');
     try {
       const res = await redeemPromotion({ code: body.data.code, orgId: auth.orgId, actorUserId: auth.userId ?? null });
-      void auditRaw({
-        orgId: auth.orgId, action: 'promotion.redeemed', resourceType: 'promotion',
-        resourceId: res.promotionCode, actorType: 'user', actorUserId: auth.userId ?? null, status: 'ok',
+      void audit(c, 'promotion.redeemed', {
+        resourceType: 'promotion', resourceId: res.promotionCode,
         metadata: { code: res.promotionCode, campaign: res.campaignName, credit_usd: res.creditMicros / 1_000_000 },
       });
       return c.json({
