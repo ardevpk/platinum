@@ -18,7 +18,11 @@ import { Hono } from 'hono';
 
 mock.module('../db/client', () => {
   const chain: any = { from() { return this; }, where() { return this; }, limit() { return Promise.resolve([]); } };
-  return { db: { select: () => chain, execute: async () => [] }, sql: (s: any) => s, url: '' };
+  const tx: any = { execute: async () => [] };
+  return {
+    db: { select: () => chain, execute: async () => [], transaction: async (fn: any) => fn(tx) },
+    sql: (s: any) => s, url: '',
+  };
 });
 
 let setAutoTopupCalls = 0;
@@ -49,6 +53,8 @@ mock.module('../billing', () => ({
 }));
 
 mock.module('../spendLimits', () => ({
+  // the routes refresh the gate AFTER their transaction commits
+  refreshOrgOverLimit: async () => {},
   getUsageLimits: async () => ({ usageLimitMicros: null, usageAlertMicros: null, periodSpendMicros: 0, periodStart: '2026-06-01' }),
   setUsageLimits: async () => { setUsageLimitsCalls++; },
   // Re-exported for ../userSpendLimits (pulled in via billing.ts) — the mock

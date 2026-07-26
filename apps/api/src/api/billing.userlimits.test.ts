@@ -12,10 +12,17 @@ import { Hono } from 'hono';
 
 // db.execute drives the members list (GET) + the member-existence check (PUT).
 // Tests flip `dbRows` to simulate "not a member" (empty) for the 404 case.
-let dbRows: any[] = [{ user_id: 'u_member', role: 'member', name: 'Mem', email: 'mem@x.io' }];
+let dbRows: any[] = [{ user_id: 'u_member', role: 'member', name: 'Mem', email: 'mem@x.io', usage_limit_micros: 500_000_000 }];
 mock.module('../db/client', () => {
   const chain: any = { from() { return this; }, where() { return this; }, limit() { return Promise.resolve([]); } };
-  return { db: { select: () => chain, execute: async () => dbRows }, sql: (s: any) => s, url: '' };
+  // transaction(): the spend-cap routes now do their Sigma check and their write
+  // inside one advisory-locked transaction, so the mock has to hand back an
+  // executor. Same execute() the outer handle uses.
+  const tx: any = { execute: async () => dbRows };
+  return {
+    db: { select: () => chain, execute: async () => dbRows, transaction: async (fn: any) => fn(tx) },
+    sql: (s: any) => s, url: '',
+  };
 });
 
 mock.module('../credits', () => ({
@@ -44,6 +51,8 @@ mock.module('../billing', () => ({
 
 // Org cap = $500 (500e6 µ$). Used for the validation math.
 mock.module('../spendLimits', () => ({
+  // the routes refresh the gate AFTER their transaction commits
+  refreshOrgOverLimit: async () => {},
   getUsageLimits: async () => ({ usageLimitMicros: 500_000_000, usageAlertMicros: null, periodSpendMicros: 0, periodStart: '2026-06-01' }),
   setUsageLimits: async () => {},
 }));
@@ -53,6 +62,7 @@ let otherCapsMicros = 0;        // Σ of OTHER members' caps, for /user-limits v
 let allCapsMicros = 0;          // Σ of ALL members' caps, for /limits validation
 let setUserLimitCalls: any[] = [];
 mock.module('../userSpendLimits', () => ({
+  refreshUserOverLimit: async () => {},
   getUserLimit: async (_o: string, userId: string) => ({
     usageLimitMicros: userId === 'u_capped' ? 50_000_000 : null,
     periodSpendMicros: 12_340_000,
@@ -127,7 +137,9 @@ test('owner GET /user-limits returns members + org cap', async () => {
 
 test('owner PUT within org cap succeeds', async () => {
   as(owner);
-  dbRows = [{ role: 'member' }];          // member-exists check passes
+  // carries the org cap too: the route reads usage_limit_micros on the SAME
+  // transaction now, instead of through getUsageLimits on the outer pool.
+  dbRows = [{ role: 'member', usage_limit_micros: 500_000_000 }];          // member-exists check passes
   otherCapsMicros = 400_000_000; // others use $400 of the $500 org cap
   const before = setUserLimitCalls.length;
   const r = await put('/user-limits/u_member', { limit_usd: 50 }); // 400 + 50 = 450 <= 500 ✓
@@ -139,7 +151,9 @@ test('owner PUT within org cap succeeds', async () => {
 // ── validation: sum of caps must not exceed the org cap ──────────────────────
 test('owner PUT that over-allocates the org cap is rejected (400)', async () => {
   as(owner);
-  dbRows = [{ role: 'member' }];
+  // carries the org cap too: the route reads usage_limit_micros on the SAME
+  // transaction now, instead of through getUsageLimits on the outer pool.
+  dbRows = [{ role: 'member', usage_limit_micros: 500_000_000 }];
   otherCapsMicros = 400_000_000; // others already $400
   const before = setUserLimitCalls.length;
   const r = await put('/user-limits/u_member', { limit_usd: 200 }); // 400 + 200 = 600 > 500 ✗
@@ -157,7 +171,9 @@ test('owner PUT for a non-member is 404', async () => {
 
 test('clearing a cap (null) skips org-cap validation', async () => {
   as(owner);
-  dbRows = [{ role: 'member' }];
+  // carries the org cap too: the route reads usage_limit_micros on the SAME
+  // transaction now, instead of through getUsageLimits on the outer pool.
+  dbRows = [{ role: 'member', usage_limit_micros: 500_000_000 }];
   otherCapsMicros = 999_000_000; // even wildly over — null should bypass the check
   const before = setUserLimitCalls.length;
   const r = await put('/user-limits/u_member', { limit_usd: null });
@@ -187,7 +203,9 @@ test('clearing a cap on an owner (null) is allowed', async () => {
 // ── input bounds ─────────────────────────────────────────────────────────────
 test('PUT cap of 0 is rejected (must be positive; use null to clear)', async () => {
   as(owner);
-  dbRows = [{ role: 'member' }];
+  // carries the org cap too: the route reads usage_limit_micros on the SAME
+  // transaction now, instead of through getUsageLimits on the outer pool.
+  dbRows = [{ role: 'member', usage_limit_micros: 500_000_000 }];
   expect((await put('/user-limits/u_member', { limit_usd: 0 })).status).toBe(400);
 });
 
