@@ -1057,6 +1057,14 @@ export const billingPromotionRedemptions = pgTable('billing_promotion_redemption
   redeemedAt:   timestamp('redeemed_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   oncePerOrg: unique('billing_promo_redemption_once').on(t.promotionId, t.orgId),
+  // Once per USER as well as once per org. Orgs are free and uncapped, so
+  // (promotion, org) alone priced a campaign at "credit × however many orgs one
+  // person cares to create" — measured at $425 from a single $25 code before
+  // this existed. Same two-key shape billing_milestone_claims already uses for
+  // exactly this reason. actor_user_id is nullable and Postgres treats NULLs as
+  // distinct, so this does not bind a system/ADMIN_TOKEN redemption — that
+  // credential can already move credit directly, so it is not an escalation.
+  oncePerUser: unique('billing_promo_redemption_user').on(t.promotionId, t.actorUserId),
   orgIdx:     index('billing_promo_redemption_org_idx').on(t.orgId),
 }));
 
