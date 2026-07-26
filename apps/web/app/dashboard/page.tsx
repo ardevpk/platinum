@@ -5022,14 +5022,13 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged }) {
       // Same conservative detection as everywhere else (`noCards`): /account says
       // no card AND the list came back empty, so a transient failure of either
       // never walls off a customer who does have one.
+      // Notice only, no button: Payment methods sits directly above with its own
+      // Add card, and two identical CTAs a few rows apart is just noise. This
+      // says why the section is inert and points at the one already on screen.
       noCards
         ? h('div', { className: 'mt-3 frame border-amber-900/60 bg-amber-950/15 px-3 py-2.5 max-w-[520px]' },
             h('div', { className: 'text-[12px] text-amber-300' },
               'Add a card to activate automatic top-ups.'),
-            h('button', {
-              type: 'button', onClick: addCard, disabled: addCardBusy,
-              className: 'btn-primary mt-2.5',
-            }, addCardBusy ? 'opening Stripe…' : 'Add card'),
           )
         : h(React.Fragment, null,
             h('div', { className: 'mt-3 flex flex-wrap items-end gap-3' },
