@@ -40,7 +40,7 @@ import { applyCreditAdjustment } from '../credits';
 import {
   billingAudit, getOrderById, getOrderBySession, markOrderState, type BillingOrder,
 } from '../billingOrders';
-import { captureCardFromCheckoutSession } from '../paymentMethods';
+import { captureCardFromCheckoutSession, captureCardFromSetupSession } from '../paymentMethods';
 import { reconcileTopupFailed, reconcileTopupSucceeded } from '../autoTopup';
 import { maybeEvaluateOrg } from '../tierUpgrade';
 import {
@@ -355,7 +355,11 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
 }
 
 /** Card capture is best-effort AFTER the grant: a failure here must not turn a
- *  webhook whose credit already landed into an endless Stripe retry. */
+ *  webhook whose credit already landed into an endless Stripe retry.
+ *
+ *  Only sessions from an older deploy can still yield a card here — a purchase no
+ *  longer asks Stripe to keep the payment method (the capture itself re-checks
+ *  setup_future_usage and bails when it is absent). */
 async function captureCardBestEffort(session: any): Promise<void> {
   try {
     await captureCardFromCheckoutSession(session);
@@ -399,11 +403,21 @@ export async function stripeWebhookHandler(c: Context): Promise<Response> {
       // is a different event with its own id.
       case 'checkout.session.completed': {
         const s = event.data.object as any;
+        // mode:'setup' is the explicit "add a card" flow — no money moved, so
+        // there is nothing to grant. The SetupIntent has attached a reusable
+        // PaymentMethod to the Customer; record it. (The dashboard also syncs on
+        // return, so a slow webhook costs visibility, not correctness.)
+        if (s.mode === 'setup') {
+          try {
+            await captureCardFromSetupSession(s);
+          } catch (e: any) {
+            console.warn(`[stripe] setup capture failed for session ${s?.id}: ${e?.message ?? e}`);
+          }
+          break;
+        }
         if (s.payment_status === 'paid') {
           await grantFromCheckoutSession(event);
-          // Only now: a reusable PaymentMethod exists because the session carried
-          // setup_future_usage='off_session'. This is what makes auto top-up
-          // possible at all.
+          // Legacy only: sessions created before purchases stopped saving cards.
           await captureCardBestEffort(s);
         }
         break;
