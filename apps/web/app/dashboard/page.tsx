@@ -5512,13 +5512,19 @@ function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
     || me?.user?.emailVerified === false);
   if (!showCard && !showEmail) return null;
 
+  // Amber, not neutral: both strips are an unfinished setup step, which is the
+  // same "needs attention, nothing is broken" tone the rest of the dashboard
+  // already paints amber (failed starts, the auto-top-up no-card notice, host
+  // warnings). Red stays reserved for consequences that have already landed,
+  // like the low-credit banner. The amber-* scale is inverted under .pt-light in
+  // globals.css, so these exact classes carry both themes.
   const strip = (key, headline, detail, cta) => h('div', {
     key,
-    className: 'frame border-zinc-800 bg-zinc-950/40 px-3 py-2 mb-2 flex flex-wrap items-center justify-between gap-3',
+    className: 'frame border-amber-900/60 bg-amber-950/15 px-3 py-2 mb-2 flex flex-wrap items-center justify-between gap-3',
   },
-    h('span', { className: 'text-[12px] text-zinc-300' },
+    h('span', { className: 'text-[12px] text-amber-300' },
       h('strong', { className: 'font-medium' }, headline),
-      h('span', { className: 'text-zinc-500 ml-2' }, detail),
+      h('span', { className: 'text-amber-400/90 ml-2' }, detail),
     ),
     cta,
   );
@@ -5527,25 +5533,25 @@ function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
     // No promise of a credit amount here. The milestone grants are config-driven
     // (default 0) and never reach the browser, so "get $X" would be a number this
     // page cannot know.
-    showCard && strip('card', 'No payment method on file.',
-      'Add a card to switch on automatic top-ups. Plan tiers check for a card on file too.',
+    showCard && strip('card', 'No card on file.',
+      'Add one to turn on automatic top-ups. Nothing is charged when you add it.',
       h('button', {
         type: 'button', onClick: addCard, disabled: addBusy,
-        className: 'text-[12px] px-2.5 py-1 frame frame-hover text-zinc-200 hover:text-zinc-100 whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed',
+        className: 'text-[12px] px-2.5 py-1 frame frame-hover text-amber-200 hover:text-amber-100 whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed',
       }, addBusy ? 'opening Stripe…' : 'Add card')),
-    showEmail && strip('email', 'Email not verified.',
+    showEmail && strip('email', 'Verify your email address.',
       // Kept short on purpose: the strip is one flex row that wraps, and a longer
       // sentence pushes the button onto its own line at ordinary widths.
-      'Confirm ' + (me?.user?.email || 'your address') + '. Plan tiers check for a verified email.',
+      'We’ll send a link to ' + (me?.user?.email || 'your address') + '. One click confirms it.',
       // No mail provider on this deployment means the button would return 200 and
       // deliver nothing, which is exactly the CTA-you-cannot-complete this
       // component refuses to render. State the reason instead of offering it.
       emailEnabled === false
-        ? h('span', { className: 'text-[11px] text-zinc-500 whitespace-nowrap' },
+        ? h('span', { className: 'text-[11px] text-amber-400/80 whitespace-nowrap' },
             'Email delivery is not configured here')
         : h('button', {
             type: 'button', onClick: sendVerification, disabled: sendBusy || cooldown > 0,
-            className: 'text-[12px] px-2.5 py-1 frame frame-hover text-zinc-200 hover:text-zinc-100 whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed',
+            className: 'text-[12px] px-2.5 py-1 frame frame-hover text-amber-200 hover:text-amber-100 whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed',
           }, sendBusy ? 'sending…' : cooldown > 0 ? `Sent, resend in ${cooldown}s` : 'Send verification email')),
   );
 }

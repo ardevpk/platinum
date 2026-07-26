@@ -331,6 +331,18 @@ export function PlanPanel({ api, canManage, authedAt }: PlanPanelProps) {
         </div>
       )}
 
+      {/* Automatic upgrades switched off deployment-wide: the server sends no
+          ladder at all, so the tier table below cannot render. Say so instead of
+          showing nothing, which reads as a missing feature rather than an
+          operator setting. Deliberately no upgrade language: with the flag off,
+          nothing here would ever fire. */}
+      {managed && !enabled && (
+        <div className="text-[12px] text-zinc-500 mt-3 pt-3 border-t border-zinc-900">
+          Automatic tier upgrades are switched off on this deployment, so this plan does not
+          change on its own and there is no tier ladder to show.
+        </div>
+      )}
+
       {showProgress && (
         <>
           {rungs.length > 0 && (
