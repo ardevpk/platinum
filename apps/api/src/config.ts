@@ -221,7 +221,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // milestone credits (billing.grant_*_usd) are granted once each. Upgrades-only:
   // the engine never lowers a tier. Internal orgs and orgs on a manual/non-ladder
   // tier (pro/enterprise/explicit numbers) are never touched.
-  'flags.tier_auto_upgrade': { type: 'boolean', default: false, category: 'flags', description: 'Automatic tier upgrades + milestone credit grants. OFF = evaluator never runs; no tier changes, no milestone grants, no upgrade CTAs in the dashboard. ON = orgs auto-advance free→t1→t2→t3→t4 on email-verify / card-on-file / real cash paid (billing.tier_ladder), and one-time email-verify/card-link credits (billing.grant_email_verified_usd, billing.grant_card_linked_usd) are granted. Upgrades-only (never lowers). Internal + manual-tier (pro/enterprise/explicit) orgs are exempt.' },
+  'flags.tier_auto_upgrade': { type: 'boolean', default: false, category: 'flags', description: 'Automatic tier upgrades + milestone credit grants. OFF = a TRUE KILL SWITCH: the evaluator never runs (no tier changes, no milestone grants, no upgrade CTAs) AND previously-granted auto-tiers are no longer applied — every org reverts to its manual/base limits, so flipping off is a clean rollback. ON = orgs auto-advance free→t1→t2→t3→t4 on email-verify / card-on-file / real cash paid (billing.tier_ladder), reconciling DOWN if a clawback revokes cash (billing.tier_reclaim), and one-time email-verify/card-link credits (billing.grant_*_usd) are granted. Internal + manual-tier (pro/enterprise/explicit) orgs are exempt.' },
   // Vendor-compatibility endpoints — let an unmodified third-party sandbox SDK
   // talk to Platinum by pointing it at us. OFF by default → the compat routes
   // 404 and no compat code runs. Each vendor gates independently. See
@@ -523,6 +523,19 @@ async function loadAutoTiers(): Promise<void> {
 // upserts org_auto_tier, so a just-upgraded org sees its new limits at once).
 export async function refreshAutoTierCache(): Promise<void> { await loadAutoTiers(); }
 
+// Refresh ONE org's auto-tier cache entry (single-row read), so an upgrade doesn't
+// reload the whole fleet's table — avoids O(N^2) reads when many orgs upgrade in a
+// burst (e.g. the first sweep after the flag is flipped on). Never throws.
+export async function refreshAutoTierOrg(orgId: string): Promise<void> {
+  try {
+    const rows = await db.select().from(orgAutoTier).where(eq(orgAutoTier.orgId, orgId));
+    if (rows.length) autoTierCache.set(orgId, { tier: rows[0].tier, rank: Number(rows[0].rank) });
+    else autoTierCache.delete(orgId);
+  } catch (e: any) {
+    console.warn(`[config] auto-tier org refresh failed org=${orgId}: ${e?.message ?? e}`);
+  }
+}
+
 /**
  * The single validation choke point. Returns null when the value may be stored,
  * else an operator-readable reason. Coarse type + bounds first, then the key's
@@ -634,8 +647,13 @@ function resolveOrgEntry(orgId: string): any {
   let manual: any;
   try { manual = (cfgJson<Record<string, any>>(K.ORG_OVERRIDES) || {})?.[orgId]; } catch { manual = undefined; }
   if (manualExpressesTier(manual)) return manual;              // admin-managed: manual wins outright
-  const auto = autoTierCache.get(orgId);
-  if (auto) return { ...(manual && typeof manual === 'object' ? manual : {}), tier: auto.tier };
+  // TRUE KILL SWITCH: auto tiers are applied ONLY while the feature is on. Flipping
+  // flags.tier_auto_upgrade off reverts every org to its manual/base limits (and
+  // closes the "a clawback while off keeps the tier" gap, since nothing applies it).
+  if (cfgBool(K.TIER_AUTO_UPGRADE)) {
+    const auto = autoTierCache.get(orgId);
+    if (auto) return { ...(manual && typeof manual === 'object' ? manual : {}), tier: auto.tier };
+  }
   return manual;                                               // orthogonal-only manual, or nothing
 }
 

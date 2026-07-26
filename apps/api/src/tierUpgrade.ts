@@ -28,7 +28,7 @@ import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import {
   cfgBool, cfgNumber, cfgString, cfgJson, K,
-  refreshAutoTierCache, orgIsAutoManaged,
+  refreshAutoTierOrg, orgIsAutoManaged,
   orgLimits, orgSpecLimits, orgPoolLimits,
 } from './config';
 import { addCredits } from './credits';
@@ -194,11 +194,12 @@ async function grantMilestone(orgId: string, ownerUserId: string | null, m: Mile
 
 // ── the tier write (dedicated table; manual is untouched elsewhere) ─────────
 
-async function recordGrant(orgId: string, fromTier: string | null, toTier: string, rank: number, mode: 'enforce' | 'observe', snapshot: Record<string, unknown>): Promise<void> {
+async function recordGrant(orgId: string, fromTier: string | null, toTier: string, rank: number, mode: 'enforce' | 'observe', snapshot: Record<string, unknown>, exec: { execute: (q: any) => Promise<any> } = db): Promise<void> {
   // Observe would otherwise log the same "would move" every sweep — dedupe it to
-  // one row per (org, target, observe). Enforce rows are real transitions; keep all.
+  // one row per (org, target, observe). Enforce rows are real transitions; keep all
+  // (a reclaim cycle legitimately revisits a to_tier, so no unique constraint).
   if (mode === 'observe') {
-    await db.execute(sql`
+    await exec.execute(sql`
       INSERT INTO billing_tier_grants (id, org_id, from_tier, to_tier, rank, mode, snapshot, actor_type, created_at)
       SELECT ${'tg_' + ulid()}, ${orgId}, ${fromTier}, ${toTier}, ${rank}, 'observe', ${JSON.stringify(snapshot)}::jsonb, 'system', now()
        WHERE NOT EXISTS (
@@ -207,7 +208,7 @@ async function recordGrant(orgId: string, fromTier: string | null, toTier: strin
     `);
     return;
   }
-  await db.execute(sql`
+  await exec.execute(sql`
     INSERT INTO billing_tier_grants (id, org_id, from_tier, to_tier, rank, mode, snapshot, actor_type, created_at)
     VALUES (${'tg_' + ulid()}, ${orgId}, ${fromTier}, ${toTier}, ${rank}, 'enforce', ${JSON.stringify(snapshot)}::jsonb, 'system', now())
   `);
@@ -242,20 +243,34 @@ async function applyTier(orgId: string, target: Rung, cur: { tier: string | null
     return false;
   }
 
-  if (target.rank <= baseRank(ladder)) {
-    // Reconciled back to the free floor — remove the auto row entirely.
-    await db.execute(sql`DELETE FROM org_auto_tier WHERE org_id = ${orgId}`);
-  } else {
-    await db.execute(sql`
-      INSERT INTO org_auto_tier (org_id, tier, rank, updated_at)
-      VALUES (${orgId}, ${target.tier}, ${target.rank}, now())
-      ON CONFLICT (org_id) DO UPDATE SET tier = ${target.tier}, rank = ${target.rank}, updated_at = now()
-    `);
+  const floor = baseRank(ladder);
+  // One transaction: serialize concurrent evaluations of THIS org (advisory lock),
+  // re-read the current rank UNDER the lock so a stale evaluator can't overwrite a
+  // fresher decision, then write the tier row AND its audit row together (atomic).
+  let changed = false;
+  await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'tier:' + orgId}))`);
+    const rows = await tx.execute(sql`SELECT rank FROM org_auto_tier WHERE org_id = ${orgId}`) as any[];
+    const lockedRank = rows.length ? Number(rows[0].rank) : floor;
+    if (lockedRank === target.rank) return;                       // already there
+    if (target.rank < lockedRank && !cfgBool(K.TIER_RECLAIM)) return;  // upgrades-only: don't lower
+    if (target.rank <= floor) {
+      await tx.execute(sql`DELETE FROM org_auto_tier WHERE org_id = ${orgId}`);
+    } else {
+      await tx.execute(sql`
+        INSERT INTO org_auto_tier (org_id, tier, rank, updated_at)
+        VALUES (${orgId}, ${target.tier}, ${target.rank}, now())
+        ON CONFLICT (org_id) DO UPDATE SET tier = ${target.tier}, rank = ${target.rank}, updated_at = now()
+      `);
+    }
+    await recordGrant(orgId, cur.tier, target.tier, target.rank, 'enforce', snapshot, tx);
+    changed = true;
+  });
+  if (changed) {
+    await refreshAutoTierOrg(orgId);                    // resolvers see this org's new tier at once
+    console.log(`[tier] ${snapshot.direction} org=${orgId} ${cur.tier ?? 'free'} → ${target.tier} (rank ${target.rank})`);
   }
-  await refreshAutoTierCache();                         // resolvers see the new tier immediately
-  await recordGrant(orgId, cur.tier, target.tier, target.rank, 'enforce', snapshot);
-  console.log(`[tier] ${snapshot.direction} org=${orgId} ${cur.tier ?? 'free'} → ${target.tier} (rank ${target.rank})`);
-  return true;
+  return changed;
 }
 
 // ── the evaluator ──────────────────────────────────────────────────────────
@@ -275,7 +290,13 @@ export async function evaluateOrg(orgId: string): Promise<boolean> {
     if (sig.hasCard)       await grantMilestone(orgId, sig.ownerUserId, 'card_linked',    cfgNumber(K.GRANT_CARD_LINKED_USD),    mode);
 
     const ladder = readLadder();
-    const target = pickTier(ladder, sig);
+    // Only consider rungs that actually have a limits.tiers bundle (free is always
+    // valid — it's the floor/default). Otherwise a single bundle-less TOP rung would
+    // stall the WHOLE upgrade, stranding an org at free instead of the best rung it
+    // earned that DOES have a bundle.
+    const tiers = cfgJson<Record<string, unknown>>(K.TIERS) || {};
+    const bundled = ladder.filter((r) => r.tier === 'free' || !!tiers[r.tier]);
+    const target = pickTier(bundled, sig);
     if (!target) return false;                           // empty/malformed ladder ⇒ no change
     const cur = await currentAutoRank(orgId, ladder);
     return await applyTier(orgId, target, cur, ladder, sig, mode);
@@ -297,19 +318,27 @@ export async function maybeEvaluateOrg(orgId: string): Promise<void> {
 // event hook. Never throws.
 export async function sweepTierUpgrades(): Promise<{ evaluated: number; upgraded: number }> {
   if (!cfgBool(K.TIER_AUTO_UPGRADE)) return { evaluated: 0, upgraded: 0 };
+  const CAP = 5000;
   let ids: string[] = [];
   try {
     const rows = await db.execute(sql`
-      SELECT org_id FROM org_auto_tier
-      UNION
-      SELECT DISTINCT org_id FROM credit_ledger
-        WHERE cash_delta_cents IS NOT NULL AND created_at >= now() - interval '2 days'
-      UNION
-      SELECT DISTINCT org_id FROM billing_payment_methods
-        WHERE created_at >= now() - interval '2 days'
-      LIMIT 5000
+      SELECT org_id FROM (
+        SELECT org_id FROM org_auto_tier
+        UNION
+        SELECT org_id FROM credit_ledger
+          WHERE cash_delta_cents IS NOT NULL AND created_at >= now() - interval '2 days'
+        UNION
+        SELECT org_id FROM billing_payment_methods
+          WHERE created_at >= now() - interval '2 days'
+      ) u
+      ORDER BY org_id
+      LIMIT ${CAP}
     `) as any[];
     ids = rows.map((r) => r.org_id as string);
+    // No silent truncation: if the dirty set is bigger than the cap, say so — some
+    // orgs won't be reconciled this cycle (deterministic order, so it's the same
+    // tail; a rotating cursor is the follow-up if a fleet ever gets this large).
+    if (ids.length >= CAP) console.warn(`[tier] sweep candidate set hit cap ${CAP} — tail deferred to a later cycle`);
   } catch (e: any) {
     console.warn(`[tier] sweep candidate query failed: ${e?.message ?? e}`);
     return { evaluated: 0, upgraded: 0 };
@@ -376,8 +405,10 @@ export async function getTierStatus(orgId: string): Promise<TierStatus> {
 
   // Flag off, or a manual/internal org: current plan + limits only, no progression.
   if (!enabled || !eff.managed) {
-    // effectiveTier reports 'free' for managed orgs; surface the actual resolved tier.
-    const current = eff.managed ? await resolvedManagedTier(orgId) : eff.tier;
+    // Manual/internal → its own tier. Managed but flag off → 'free': the kill switch
+    // stops applying the dormant auto-tier, so the reported tier matches the base
+    // limits above (both revert together — no "T2 label over free limits" mismatch).
+    const current = !eff.managed ? eff.tier : 'free';
     return { enabled, managed: eff.managed, currentTier: current, limits };
   }
 
