@@ -4318,6 +4318,140 @@ const cardExpired = (pm) => {
   return e.y < now.getUTCFullYear() || (e.y === now.getUTCFullYear() && e.m < now.getUTCMonth() + 1);
 };
 
+// Automatic tier upgrades — /v1/billing/tier serves RAM in MB (matching
+// limits.tiers config), the card shows GiB since that's how people think about it.
+const fmtGiB = (mb) => {
+  const n = Number(mb);
+  return Number.isFinite(n) ? (n / 1024).toLocaleString(undefined, { maximumFractionDigits: 1 }) : '—';
+};
+// A ladder rung's `requires` is booleans + cents, not prose. The server phrases
+// missing requirements for the NEXT rung (next.missing); every OTHER rung only
+// carries the raw requirement, so render that the same way by hand here.
+const rungRequires = (r) => {
+  const req = r?.requires || {};
+  const parts = [];
+  if (req.emailVerified) parts.push('verified email');
+  if (req.savedCard) parts.push('a card on file');
+  const cents = Number(req.cashPaidCents) || 0;
+  if (cents > 0) parts.push('$' + (cents / 100).toLocaleString(undefined, { maximumFractionDigits: 2 }) + (req.window === 'rolling30d' ? ' paid (30d)' : ' paid'));
+  return parts.length ? parts.join(' + ') : 'no requirements';
+};
+
+// ── plan / automatic tier ────────────────────────────────────────────────
+// GET /v1/billing/tier is owner/admin only on the server (403 for members —
+// same posture as every other billing read here), so this never fires the
+// request for a member; there is no partial view the server would give them
+// anyway. getTierStatus is flag-safe on its own: when the tier_auto_upgrade
+// flag is off, OR the org is manually/enterprise-managed, the response is
+// trimmed to { enabled, managed, currentTier, limits } — no ladder, no next,
+// no signals — and this renders ONLY the plan + limits in that case. Nothing
+// below implies an upgrade is coming; that would be a promise this org's
+// config doesn't back.
+//
+// Note on the ladder rungs: the `ladder` array carries {tier, rank, requires,
+// met, current} — NOT each rung's resource bundle. The only real limits figures
+// this component has are for the org's OWN current tier (the `limits` block
+// above), so that's the only place a number is shown; other rungs show what
+// unlocks them (rungRequires) instead of a fabricated resource figure.
+function TierPanel({ api, authedAt, canManage }) {
+  const [status, setStatus] = useState(null);
+  const [err, setErr] = useState('');
+
+  const load = () => api.get('/v1/billing/tier', { quiet: true })
+    .then((s) => { setStatus(s); setErr(''); })
+    .catch((e) => setErr(String(e?.message || e) || 'unavailable'));
+  useEffect(() => { if (canManage) load(); }, [api, authedAt, canManage]);
+
+  if (!canManage) return h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
+    h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1.5' }, 'plan'),
+    h('div', { className: 'text-[12px] text-zinc-500' }, 'Only owners and admins can view plan details.'));
+
+  if (err) return h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
+    h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1.5' }, 'plan'),
+    h('div', { className: 'text-[12px] text-amber-400/90' },
+      'Plan details unavailable right now. ',
+      h('button', { type: 'button', onClick: load, className: 'underline text-amber-300' }, 'retry')));
+
+  if (!status) return h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4 fade-in' },
+    SkelLine(40, { height: '0.6rem', marginBottom: '0.6rem' }),
+    h('span', { className: 'skeleton skel-value block', style: { width: '90px', marginBottom: '0.9rem' } }),
+    h('div', { className: 'grid grid-cols-3 gap-px bg-zinc-900 frame mb-1.5' },
+      [0, 1, 2].map(i => h('div', { key: i, className: 'bg-black px-3 py-2.5' },
+        SkelLine(60, { height: '0.55rem', marginBottom: '0.4rem', opacity: 0.7 }),
+        SkelLine(40, { height: '0.9rem' })))));
+
+  const { enabled, managed, currentTier, limits, ladder, next, signals } = status;
+  const showProgress = enabled && managed && Array.isArray(ladder);
+
+  const tile = (label, value) => h('div', { className: 'bg-black px-3 py-2.5' },
+    h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-500' }, label),
+    h('div', { className: 'text-[14px] text-zinc-100 mt-0.5 tabular-nums' }, value));
+
+  return h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
+    h('div', { className: 'mb-3' },
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'plan'),
+      h('div', { className: 'text-2xl text-zinc-100 capitalize leading-none' }, currentTier || 'free'),
+    ),
+
+    h('div', { className: 'grid grid-cols-3 gap-px bg-zinc-900 frame mb-1.5' },
+      tile('pool vcpu', Number(limits.poolCpu).toLocaleString()),
+      tile('pool ram', fmtGiB(limits.poolRamMb) + ' GiB'),
+      tile('pool disk', Number(limits.poolDiskGb).toLocaleString() + ' GB'),
+    ),
+    h('div', { className: 'grid grid-cols-3 gap-px bg-zinc-900 frame mb-2' },
+      tile('max vcpu / box', Number(limits.maxCpu).toLocaleString()),
+      tile('max ram / box', fmtGiB(limits.maxRamMb) + ' GiB'),
+      tile('max disk / box', Number(limits.maxDiskGb).toLocaleString() + ' GB'),
+    ),
+    h('div', { className: 'text-[11px] text-zinc-600' },
+      Number(limits.inflight).toLocaleString() + ' sandboxes in flight · ' + Number(limits.templates).toLocaleString() + ' templates'),
+
+    // Manual/enterprise/internal org — tier doesn't move on its own. Say so,
+    // not "unlock the next tier": nothing here would ever fire for this org.
+    !managed && h('div', { className: 'text-[12px] text-zinc-500 mt-3 pt-3 border-t border-zinc-900' },
+      'This plan is managed directly and does not change automatically.'),
+
+    showProgress && h(React.Fragment, null,
+      h('div', { className: 'mt-4 pt-4 border-t border-zinc-900' },
+        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'tiers'),
+        h('div', { className: 'space-y-1' },
+          ladder.map((r) => h('div', {
+            key: r.tier,
+            className: 'flex items-center gap-2.5 px-2.5 py-1.5 border ' +
+              (r.current ? 'border-brand-500/40 bg-brand-500/[0.06]' : 'border-zinc-900'),
+          },
+            h('span', { className: 'w-3 text-center ' + (r.met ? 'text-emerald-400' : 'text-zinc-700') }, r.met ? '✓' : '·'),
+            h('span', { className: 'text-[12px] capitalize ' + (r.current ? 'text-zinc-100' : r.met ? 'text-zinc-400' : 'text-zinc-600') }, r.tier),
+            r.current && h('span', { className: 'badge b-run text-[9px]' }, 'current'),
+            h('span', { className: 'ml-auto text-[11px] text-zinc-600' }, rungRequires(r)),
+          )),
+        ),
+      ),
+
+      h('div', { className: 'mt-4' },
+        next
+          ? h(React.Fragment, null,
+              h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'unlock ' + next.tier),
+              next.missing.length
+                ? h('div', { className: 'space-y-1' },
+                    next.missing.map((m, i) => h('div', { key: i, className: 'flex items-center gap-2 text-[12px] text-zinc-400' },
+                      h('span', { className: 'text-zinc-600' }, '○'), m)))
+                : h('div', { className: 'text-[12px] text-emerald-400' },
+                    'You qualify for ' + next.tier + ' — this applies on the next sync.'))
+          : h('div', { className: 'text-[12px] text-zinc-500' }, 'You are on the highest tier.'),
+      ),
+
+      signals && h('div', { className: 'flex flex-wrap items-center gap-x-4 gap-y-1 mt-3 text-[11px]' },
+        h('span', { className: signals.emailVerified ? 'text-emerald-400' : 'text-zinc-600' },
+          (signals.emailVerified ? '✓' : '✗') + ' email verified'),
+        h('span', { className: signals.hasCard ? 'text-emerald-400' : 'text-zinc-600' },
+          (signals.hasCard ? '✓' : '✗') + ' card on file'),
+        h('span', { className: 'text-zinc-500' }, '$' + Number(signals.cashPaidUsd || 0).toFixed(2) + ' paid to date'),
+      ),
+    ),
+  );
+}
+
 function CreditsPanel({ api, authedAt, canManage, orgId }) {
   const [account, setAccount] = useState(null);
   const [acctErr, setAcctErr] = useState('');   // /account failed — say so, don't render blanks
@@ -5122,6 +5256,7 @@ function Billing({ api, authedAt, canManage, initialSub, orgId }) {
     return h(React.Fragment, null,
       tabBar,
       h(CreditsPanel, { api, authedAt, canManage, orgId }),
+      h(TierPanel, { api, authedAt, canManage }),
       h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4 flex items-baseline gap-4' },
         h('div', null,
           // This figure is a ROLLING 30 days; the Limits panel counts the

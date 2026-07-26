@@ -42,6 +42,7 @@ import {
 } from '../billingOrders';
 import { captureCardFromCheckoutSession } from '../paymentMethods';
 import { reconcileTopupFailed, reconcileTopupSucceeded } from '../autoTopup';
+import { maybeEvaluateOrg } from '../tierUpgrade';
 import {
   handleDisputeClosed, handleDisputeCreated, handleDisputeFundsReinstated,
   handleDisputeFundsWithdrawn, handleRefund,
@@ -275,6 +276,7 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
       },
     });
     await markOrderState(order.id, 'granted');
+    void maybeEvaluateOrg(order.orgId);
     console.log(
       `[stripe] ${event.type} org=${order.orgId} order=${order.id} +${order.quotedCreditMicros}µ$ ` +
       `(charged ${order.quotedChargeCents}¢) applied=${res.applied} balance=${res.balanceMicros}µ$`,
@@ -338,6 +340,7 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
       source_event: event.type, legacy_metadata_grant: true,
     },
   });
+  void maybeEvaluateOrg(orgId);
   console.warn(
     `[stripe] LEGACY PATH ${event.type} org=${orgId} +${creditMicros}µ$ applied=${res.applied} ` +
     `balance=${res.balanceMicros}µ$ — no billing_orders row for session ${s.id}`,

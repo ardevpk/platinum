@@ -48,6 +48,7 @@ import { cfgBool, cfgNumber, cfgJson, orgLimits, K } from './config';
 import { auditRaw } from './audit';
 import { finalizeInterval, isComputeState } from './billingFinalize';
 import type { GateFlags } from './billingGate';
+import { sweepTierUpgrades } from './tierUpgrade';
 
 const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast under churn —
                             // 30s left a 503 window between bursts in the burst-e2e test.
@@ -1056,6 +1057,16 @@ async function cycle(): Promise<void> {
   // and step 4 capacity self-heal run every cycle no matter what.
   try { await reapNegativeBalances(); }
   catch (e: any) { console.warn(`[reconciler] negative-balance reap err: ${e.message}`); }
+
+  // 3.52b) Tier-upgrade safety-net sweep. The event hooks (checkout grant,
+  // auto-topup settle, card capture, email verification) cover the moment
+  // qualification changes, but this catches what they can't: reclaim (a
+  // refund/chargeback/card-removal revoking a condition) and rolling-30d
+  // window expiry. Flag-gated and never throws on its own; try/catch here
+  // only mirrors the guard every other sweep in this cycle already uses, so
+  // a defensive bug in it can't starve the steps after it.
+  try { await sweepTierUpgrades(); }
+  catch (e: any) { console.warn(`[reconciler] tier-upgrade sweep err: ${e.message}`); }
 
   // 3.53) FINALIZE the metering watermark for soft-deleted sandboxes. This is the
   // net under every terminal path the reconciler owns (host-loss failover,

@@ -20,6 +20,7 @@ import { db } from '../db/client';
 import { auditRaw } from '../audit';
 import { grantTrialCredits } from '../credits';
 import { clientIpFromHeaders } from '../rateLimit';
+import { maybeEvaluateOrg } from '../tierUpgrade';
 import {
   OAUTH_SUPPORTED_SCOPES,
   oauthIssuer,
@@ -201,6 +202,25 @@ export const auth = betterAuth({
       hash:   async (pw: string)            => Bun.password.hash(pw, { algorithm: 'argon2id', timeCost: 2, memoryCost: 19 * 1024 }),
       // @ts-ignore — Bun-only API
       verify: async ({ password, hash }: { password: string; hash: string }) => Bun.password.verify(password, hash),
+    },
+  },
+
+  // Tier-upgrade event hook: email verification is one of the ladder's rungs
+  // (billing.tier_ladder requires.emailVerified). afterEmailVerification fires
+  // once better-auth flips emailVerified=true (send-verification-email flow,
+  // requireEmailVerification is false above so this is opt-in today). Nudge
+  // every org this user OWNS — maybeEvaluateOrg is itself flag-gated and never
+  // throws; the SELECT is wrapped so a query hiccup can't break verification.
+  emailVerification: {
+    afterEmailVerification: async (user) => {
+      try {
+        const rows = await db.execute(sql`
+          SELECT organization_id FROM bauth_member WHERE user_id = ${user.id} AND role = 'owner'
+        `) as any[];
+        for (const row of rows) void maybeEvaluateOrg(row.organization_id as string);
+      } catch (e: any) {
+        console.warn('[bauth] tier eval on email verification failed:', e?.message);
+      }
     },
   },
 

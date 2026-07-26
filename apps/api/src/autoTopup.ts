@@ -62,6 +62,7 @@ import {
 } from './credits';
 import { getPaymentMethodById, markPaymentMethodGone } from './paymentMethods';
 import { billingAudit } from './billingOrders';
+import { maybeEvaluateOrg } from './tierUpgrade';
 
 export type AttemptState = 'pending' | 'processing' | 'succeeded' | 'failed' | 'requires_action' | 'canceled';
 
@@ -608,6 +609,7 @@ async function settleSucceeded(
     `[topup] org=${orgId} attempt=${attemptId} CHARGED ${chargeCents}¢ → +${creditMicros}µ$ ` +
     `applied=${res.applied} balance=${res.balanceMicros}µ$ pi=${piId}`,
   );
+  void maybeEvaluateOrg(orgId);
 }
 
 async function settleRequiresAction(orgId: string, attemptId: string, piId: string | null, status: string): Promise<void> {
