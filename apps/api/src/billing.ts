@@ -439,7 +439,7 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
     // Per-sandbox CAS tuples: (id, observed watermark, new watermark, new storage
     // watermark). Only sandboxes whose observed value still matches at UPDATE time
     // get their rows written.
-    const claims: Array<{ id: string; observed: string; next: string; nextStorage: string; orgId: string }> = [];
+    const claims: Array<{ id: string; observed: string; storageObserved: string; next: string; nextStorage: string; orgId: string }> = [];
     const rowsBySandbox = new Map<string, SampleRow[]>();
     for (const r of found) {
       const built = buildSampleRows({
@@ -463,14 +463,20 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
       // bills storage alone, so the two watermarks legitimately diverge.
       const billedCompute = built.rows.some((x) => x.sizeClass === 'cpu' || x.sizeClass === 'ram_gib');
       const billedStorage = built.rows.some((x) => x.sizeClass === 'storage');
+      // The storage watermark we READ, under the same COALESCE the SET uses. It
+      // has to be part of the CAS: for a stopped box nothing compute-side was
+      // billed, so `next === observed` and a predicate on billed_through alone
+      // stays true after the winning UPDATE — both samplers would match and both
+      // would debit the same GiB-hours. Fencing on the storage watermark too
+      // makes the compare-and-swap actually swap something in that case.
+      const storageObserved = r.storage_anchor_txt ? String(r.storage_anchor_txt) : observed;
       claims.push({
         id: r.id,
         orgId: r.org_id,
         observed,
+        storageObserved,
         next: billedCompute ? sampledIso : observed,
-        nextStorage: billedStorage
-          ? sampledIso
-          : (r.storage_anchor_txt ? String(r.storage_anchor_txt) : observed),
+        nextStorage: billedStorage ? sampledIso : storageObserved,
       });
     }
 
@@ -502,7 +508,7 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
           const parts: string[] = [];
           for (const c of claims) {
             try {
-              parts.push(`(${lit(c.id)},${lit(c.observed)}::timestamptz,${lit(c.next)}::timestamptz,${lit(c.nextStorage)}::timestamptz)`);
+              parts.push(`(${lit(c.id)},${lit(c.observed)}::timestamptz,${lit(c.storageObserved)}::timestamptz,${lit(c.next)}::timestamptz,${lit(c.nextStorage)}::timestamptz)`);
               usable.push(c);
             } catch (e: any) {
               console.warn(`[billing] skipping ${c.id} this cycle: ${e.message}`);
@@ -516,9 +522,10 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
                SET billed_through = GREATEST(w.billed_through, v.next),
                    storage_billed_through = GREATEST(COALESCE(w.storage_billed_through, w.billed_through), v.next_storage),
                    updated_at = now()
-              FROM (VALUES ${sql.raw(values)}) AS v(sandbox_id, observed, next, next_storage)
+              FROM (VALUES ${sql.raw(values)}) AS v(sandbox_id, observed, storage_observed, next, next_storage)
              WHERE w.sandbox_id = v.sandbox_id
                AND w.billed_through = v.observed
+               AND COALESCE(w.storage_billed_through, w.billed_through) = v.storage_observed
                AND w.finalized_at IS NULL
             RETURNING w.sandbox_id
           `) as any[];
