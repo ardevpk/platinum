@@ -190,6 +190,13 @@ export function DitherClouds() {
   const prefs = usePrefs();
   const ref = useRef<HTMLCanvasElement | null>(null);
   const light = prefs.theme === 'light';
+  // The GL context is created ONCE for the canvas's lifetime. Theme changes only swap
+  // uniforms + redraw — tearing the effect down on theme flip called loseContext() and
+  // the re-setup got the SAME (now dead) context back: the background vanished forever
+  // on every theme switch.
+  const lightRef = useRef(light);
+  lightRef.current = light;
+  const themeHook = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     const cv = ref.current;
@@ -224,9 +231,12 @@ export function DitherClouds() {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
       gl.uniform1i(U('uFlow'), 1);
 
-      const ink = INK[light ? 'light' : 'dark'];
-      gl.uniform3f(U('uInk'), ink[0] / 255, ink[1] / 255, ink[2] / 255);
-      gl.uniform1f(U('uLight'), light ? 1 : 0);
+      const applyTheme = () => {
+        const ink = INK[lightRef.current ? 'light' : 'dark'];
+        gl.uniform3f(U('uInk'), ink[0] / 255, ink[1] / 255, ink[2] / 255);
+        gl.uniform1f(U('uLight'), lightRef.current ? 1 : 0);
+      };
+      applyTheme();
 
       loadPhoto().then((img) => {
         if (gone) return;
@@ -239,7 +249,13 @@ export function DitherClouds() {
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
         gl.uniform1i(U('uPhoto'), 0);
 
+        // NOTHING may draw before the first sizeAndRender: with uRes/uPScale still at
+        // their zero defaults the shader divides by zero → NaN UVs → the GPU samples
+        // arbitrary photo texels, and the un-dithered photo smears across the pane for
+        // a frame or two at load.
+        let sized = false;
         const draw = (t: number) => {
+          if (!sized) return;
           gl.uniform1f(U('uT'), t);
           gl.drawArrays(gl.TRIANGLES, 0, 3);
         };
@@ -254,13 +270,16 @@ export function DitherClouds() {
           const sx = w / dw, offx = -((w - dw) / 2) / dw;
           gl.uniform2f(U('uPScale'), -sx, h / dh);  // mirrored
           gl.uniform2f(U('uPOff'), 1 - offx, TOP);
+          sized = true;
           draw(performance.now() / 1000);
         };
+        themeHook.current = () => { applyTheme(); draw(performance.now() / 1000); };
         ro.observe(parent);
+        sizeAndRender(); // RO's initial callback lands a frame late — size NOW
         let last = 0;
         const loop = (ms: number) => {
           // skip frames while the pane is display:none — resume when it returns
-          if (ms - last > FRAME_MS && cv.width > 1 && parent.clientWidth) {
+          if (ms - last > FRAME_MS && parent.clientWidth) {
             last = ms; draw(ms / 1000);
           }
           raf = requestAnimationFrame(loop);
@@ -272,6 +291,7 @@ export function DitherClouds() {
         gone = true;
         cancelAnimationFrame(raf);
         ro.disconnect();
+        themeHook.current = null;
         gl.getExtension('WEBGL_lose_context')?.loseContext();
       };
     }
@@ -283,12 +303,16 @@ export function DitherClouds() {
         const w = parent.clientWidth, h = parent.clientHeight;
         if (!w || !h) return;
         cv.width = Math.ceil(w / DOT); cv.height = Math.ceil(h / DOT);
-        renderStatic(cv, img, light);
+        renderStatic(cv, img, lightRef.current);
       };
+      themeHook.current = () => sizeAndRender();
       ro.observe(parent);
+      sizeAndRender();
     }).catch(() => {});
-    return () => { gone = true; ro.disconnect(); };
-  }, [light]);
+    return () => { gone = true; ro.disconnect(); themeHook.current = null; };
+  }, []);
+
+  useEffect(() => { themeHook.current?.(); }, [light]);
 
   return (
     <canvas ref={ref} aria-hidden
@@ -302,7 +326,7 @@ export function DitherClouds() {
 export function CloudScrim() {
   return (
     <div aria-hidden className="pointer-events-none absolute inset-0" style={{
-      background: 'linear-gradient(180deg, color-mix(in srgb, var(--tb-bg, #0a0a0c) 52%, transparent) 0%, color-mix(in srgb, var(--tb-bg, #0a0a0c) 26%, transparent) 30%, transparent 58%)',
+      background: 'linear-gradient(180deg, color-mix(in srgb, var(--tb-bg, #0a0a0c) 60%, transparent) 0%, color-mix(in srgb, var(--tb-bg, #0a0a0c) 30%, transparent) 30%, transparent 58%)',
     }} />
   );
 }
