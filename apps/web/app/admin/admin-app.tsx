@@ -3296,8 +3296,14 @@ const PaymentDetail = ({ id, token, onClose, onMutated }) => {
                 <div class=${result.applied ? 'text-emerald-300' : 'text-amber-300'}>
                   ${result.applied
                     ? `${centsUsd(result.amount_cents)} refunded${result.state === 'pending' ? ' — Stripe has not settled it yet' : ''}.`
-                    : 'Already requested with this key — no second refund was issued.'}
+                    // The server distinguishes "already issued" from "failed,
+                    // use a new key", so show ITS message rather than a single
+                    // catch-all that would be wrong for one of them.
+                    : (result.message || 'No second refund was issued.')}
                 </div>
+                ${result.resumed && html`<div class="text-[10px] text-amber-300/80 mt-0.5">
+                  finished an earlier attempt that was claimed but never completed — no duplicate was created
+                </div>`}
                 <div class="text-zinc-500 mt-0.5">
                   ${result.refund_id ? html`<span class="font-mono">${result.refund_id}</span> · ` : null}
                   ${result.clawback?.applied ? 'credit clawed back' : result.state === 'pending'
