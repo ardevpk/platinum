@@ -21,6 +21,7 @@ import { createInvite, sendInviteEmail } from '../invites';
 import { appBaseUrl } from '../email/client';
 import { applyCreditAdjustment, getAccount, getLedger, grantLegacyTrialCredits } from '../credits';
 import { billingEnforcedFor } from '../billingGate';
+import { invalidateOrgSuspension } from '../orgSuspension';
 
 // db.execute(sql`SELECT *`) returns rows with raw snake_case column names. The
 // React panel expects camelCase (matches drizzle's .select() shape). camelize
@@ -925,8 +926,17 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              COALESCE((o.metadata->>'internal')::boolean, false) AS internal,
              o.created_at,
              COALESCE(s.active, 0)::int AS active_sandboxes,
-             COALESCE(s.gpus_in_use, 0)::int AS gpus_in_use
+             COALESCE(s.gpus_in_use, 0)::int AS gpus_in_use,
+             -- Suspension, joined on the SAME expires_at > now() predicate the
+             -- request path uses, so the admin list can never show a tenant as
+             -- frozen after the freeze has already lapsed.
+             (sus.org_id IS NOT NULL) AS suspended,
+             sus.reason AS suspension_reason,
+             sus.expires_at AS suspension_expires_at,
+             sus.cleanup_grace_hours AS suspension_cleanup_grace_hours
         FROM bauth_organization o
+   LEFT JOIN org_suspensions sus
+          ON sus.org_id = o.id AND sus.expires_at > now()
    LEFT JOIN (
               SELECT org_id,
                      COUNT(*) FILTER (WHERE deleted_at IS NULL AND state NOT IN ('stopped','archived','failed-start','deleted')) AS active,
@@ -1002,6 +1012,102 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       metadata: { enabled: body.enabled, actor_role: auth?.role ?? 'unknown' },
     }, { sync: true });
     return c.json({ ok: true, org: camelize(row) });
+  })
+
+  // ── Org suspension ──────────────────────────────────────────────────────────
+  // A reversible freeze: the tenant keeps its data and its running sandboxes but
+  // starts no new spend and mutates nothing until it lifts. The lever that was
+  // missing between "do nothing" and "delete the org forever".
+  //
+  //   POST /internal/admin/orgs/:id/suspend
+  //     { reason, expiresAt, cleanupGraceHours? }
+  //   POST /internal/admin/orgs/:id/unsuspend
+  //
+  // expiresAt is REQUIRED and must be in the future: every read predicate carries
+  // `expires_at > now()`, so the suspension lifts itself. There is deliberately
+  // no indefinite suspension — an org you never intend to unfreeze should be
+  // deleted, which is a different (and audited, and irreversible) operation.
+  .post('/orgs/:id/suspend', async (c) => {
+    const id = c.req.param('id');
+    let raw: any;
+    try { raw = await c.req.json(); }
+    catch { return c.json({ error: 'invalid JSON body' }, 400); }
+    const parsed = z.object({
+      reason: z.string().trim().min(1).max(500),
+      expiresAt: z.string().datetime({ offset: true }),
+      // 0 is meaningful (stop this org's sandboxes immediately), which is why
+      // this is `.optional()` and not a falsy-defaulted number: `?? null` on a
+      // 0 would silently turn "clean up now" into "never clean up".
+      cleanupGraceHours: z.number().int().min(0).max(8760).optional(),
+    }).safeParse(raw);
+    if (!parsed.success) {
+      return c.json({ error: 'invalid body', detail: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`) }, 400);
+    }
+    const { reason, expiresAt, cleanupGraceHours } = parsed.data;
+    const expires = new Date(expiresAt);
+    if (expires.getTime() <= Date.now()) {
+      return c.json({ error: 'expiresAt must be in the future', code: 'invalid_expiry' }, 400);
+    }
+
+    // Check the org exists FIRST. The insert would fail on the FK anyway, but as
+    // a raw 23503 rather than something an operator can read.
+    const [org] = await db.select({ id: bauthOrganization.id, name: bauthOrganization.name })
+      .from(bauthOrganization).where(eq(bauthOrganization.id, id)).limit(1);
+    if (!org) return c.json({ error: 'org not found', org_id: id }, 404);
+
+    const auth = c.get('auth');
+    // Upsert: re-suspending an already-suspended org extends/edits it rather
+    // than 409ing, which is what an operator adjusting a reason or a window
+    // actually wants. suspended_at is left alone on conflict — the cleanup grace
+    // clock runs from the ORIGINAL suspension, so editing the reason can't
+    // silently hand the org a fresh grace window.
+    await db.execute(sql`
+      INSERT INTO org_suspensions (org_id, reason, suspended_by, expires_at, cleanup_grace_hours)
+      VALUES (${id}, ${reason}, ${auth?.userId ?? 'admin_token'}, ${expires.toISOString()}::timestamptz,
+              ${cleanupGraceHours ?? null})
+      ON CONFLICT (org_id) DO UPDATE
+        SET reason = EXCLUDED.reason,
+            suspended_by = EXCLUDED.suspended_by,
+            expires_at = EXCLUDED.expires_at,
+            cleanup_grace_hours = EXCLUDED.cleanup_grace_hours
+    `);
+    invalidateOrgSuspension(id);
+    await auditRaw({
+      orgId: id, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'org.suspended', resourceType: 'org', resourceId: id,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: {
+        reason, expires_at: expires.toISOString(),
+        cleanup_grace_hours: cleanupGraceHours ?? null,
+        actor_role: auth?.role ?? 'unknown',
+      },
+    }, { sync: true });
+    return c.json({
+      ok: true,
+      org: { id: org.id, name: org.name },
+      suspension: { reason, expiresAt: expires.toISOString(), cleanupGraceHours: cleanupGraceHours ?? null },
+    });
+  })
+
+  .post('/orgs/:id/unsuspend', async (c) => {
+    const id = c.req.param('id');
+    // Idempotent by design: an operator hitting this twice, or lifting a
+    // suspension that already expired on its own, is a success, not a 404.
+    const r = await db.execute(sql`
+      DELETE FROM org_suspensions WHERE org_id = ${id} RETURNING org_id
+    `);
+    const wasSuspended = (r as any[]).length > 0;
+    invalidateOrgSuspension(id);
+    if (wasSuspended) {
+      const auth = c.get('auth');
+      await auditRaw({
+        orgId: id, apiKeyId: auth?.apiKeyId ?? null,
+        action: 'org.unsuspended', resourceType: 'org', resourceId: id,
+        actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+        metadata: { actor_role: auth?.role ?? 'unknown' },
+      }, { sync: true });
+    }
+    return c.json({ ok: true, wasSuspended });
   })
 
   // ── Per-org storage purge ───────────────────────────────────────────────────
