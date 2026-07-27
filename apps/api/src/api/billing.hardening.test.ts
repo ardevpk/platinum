@@ -128,6 +128,8 @@ mock.module('../billing', () => ({
 }));
 
 mock.module('../spendLimits', () => ({
+  // the routes refresh the gate AFTER their transaction commits
+  refreshOrgOverLimit: async () => {},
   getUsageLimits: async () => ({ usageLimitMicros: null, usageAlertMicros: null, periodSpendMicros: 0, periodStart: '2026-07-01' }),
   setUsageLimits: async () => {},
   monthStartMs: (now = Date.now()) => { const d = new Date(now); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1); },

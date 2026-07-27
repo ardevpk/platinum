@@ -6,12 +6,13 @@
 // bauth_* tables; nothing here touches a legacy users/orgs/etc. table.
 
 import { Hono } from 'hono';
+import { isOrgTombstoned } from '../orgTombstone';
 import { z } from 'zod';
 import { db } from '../db/client';
 import { apiKeys } from '../db/schema';
 import { audit, auditRaw, ctxActor } from '../audit';
 import { bauthMember, bauthOrganization, bauthUser, bauthInvitation, bauthSession, bauthUserAvatar } from '../auth/schema';
-import { eq, and, desc, sql } from 'drizzle-orm';
+import { eq, and, desc, isNull, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
@@ -393,12 +394,24 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         return c.json({ error: "can't remove the last owner — transfer ownership first" }, 409);
       }
     }
-    await db.delete(bauthMember).where(and(
-      eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, target),
-    ));
+    // Revoke every active user-attributed key for this org in the same
+    // transaction that removes membership. authenticate() independently
+    // fail-closes on missing membership, covering legacy/orphaned rows and
+    // races, while this eagerly makes the revocation explicit and auditable.
+    const revokedKeyCount = await db.transaction(async (tx) => {
+      const revoked = await tx.update(apiKeys).set({ revokedAt: new Date() }).where(and(
+        eq(apiKeys.orgId, auth.orgId),
+        eq(apiKeys.userId, target),
+        isNull(apiKeys.revokedAt),
+      )).returning({ id: apiKeys.id });
+      await tx.delete(bauthMember).where(and(
+        eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, target),
+      ));
+      return revoked.length;
+    });
     await audit(c, 'org.member_removed', {
       resourceType: 'user', resourceId: target, sync: true,
-      metadata: { removed_role: m.role },
+      metadata: { removed_role: m.role, revoked_api_keys: revokedKeyCount },
     });
     return c.json({ ok: true });
   })
@@ -560,6 +573,14 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!inv) return c.json({ error: 'invite not found — check the link/code' }, 404);
     if (inv.status !== 'pending') return c.json({ error: `invite already ${inv.status}` }, 409);
     if (inv.expiresAt.getTime() < Date.now()) return c.json({ error: 'invite expired — ask for a new one' }, 410);
+    // The org this invite grants access to, not the one the accepter is
+    // currently in. The write gate keys on the caller's ACTIVE org, which for an
+    // outsider accepting an invite is some other tenant entirely — so a pending
+    // invite into a soft-deleted org was still acceptable, handing out fresh
+    // membership and read access to a tenant that refuses everything else.
+    if (await isOrgTombstoned(inv.organizationId)) {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
     // Invites are email-targeted: only the addressed user may accept, so a
     // leaked link can't walk an arbitrary account into the org. The client
     // uses the `invitedEmail` field to render a helpful "sign out and back in

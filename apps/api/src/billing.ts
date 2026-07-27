@@ -35,6 +35,70 @@ import { isComputeState, debitEnabledFor } from './billingFinalize';
 // never retroactively (already-written rows keep their unit_price_micros).
 
 let started = false;
+let refresherStarted = false;
+
+// How often a non-leader process recomputes the spend-limit gate caches.
+//
+// Matched to the billing cycle on purpose. Spend only moves when the leader's
+// sampler debits, and that runs every 60s, so a follower cannot be more than one
+// debit-cycle stale no matter how often it refreshes — polling faster buys no
+// enforcement latency and just multiplies the load. This pass issues one
+// month-to-date billing_events aggregate per opted-in org and per capped user,
+// so it is not free: at 20s on a three-process fleet it was nine times the
+// original query volume against the hottest table in the system.
+const SPEND_LIMIT_REFRESH_MS = 60_000;
+// Spread the fleet out so N processes don't all hit these aggregates in the same
+// instant after a synchronised restart.
+const SPEND_LIMIT_REFRESH_JITTER_MS = 12_000;
+
+/**
+ * Refresh the org + per-user spend-limit gate caches on EVERY control-plane
+ * process, leader or not.
+ *
+ * startBillingSampler runs under runAsLeader because debits, top-ups and
+ * threshold emails must happen once per fleet. The spend-limit evaluators were
+ * bundled into it, but they are also the ONLY populators of the in-process
+ * overLimitCache / userOverLimitCache that the request gate reads. On every
+ * non-leader process those maps therefore stayed empty for the life of the
+ * process, and an empty map means fail-open: a standby, or either half of a
+ * blue-green overlap, served over-limit traffic while the leader 402'd it and
+ * mailed the customer that they had been blocked.
+ *
+ * This pass is refresh-only (notify:false) — no emails, no alerted_mask writes,
+ * no period rollover — so running it everywhere adds no duplicate side effects.
+ * It no-ops on the leader, whose full sweep already refreshes the same caches.
+ *
+ * The leadership predicate is INJECTED rather than imported: leader.ts pulls in
+ * the dedicated control pool (sqlControl), and importing it here would drag that
+ * into the module graph of everything that touches billing, breaking any test
+ * that stubs db/client without it. The caller already holds the lease object.
+ */
+export function startSpendLimitRefresher(
+  isLeader: () => boolean = () => false,
+  // The pool the scans run on, injected for the same reason as isLeader: this
+  // module must not grow imports of infrastructure singletons. Every partial
+  // db/client mock in the test suite would have to learn about each new export,
+  // and three sandbox test files broke twice doing exactly that.
+  scanPool: { execute: (q: any) => Promise<any> } = db,
+): void {
+  if (refresherStarted) return;
+  refresherStarted = true;
+  console.log(`[spend-limits] gate refresher starting (cycle=${SPEND_LIMIT_REFRESH_MS / 1000}s, followers only)`);
+  (async () => {
+    while (true) {
+      // The leader already refreshes its own cache as a side effect of the full
+      // sweep in startBillingSampler, so skip there rather than run the same two
+      // aggregates twice on the busiest process in the fleet.
+      if (!isLeader()) {
+        try { await evaluateSpendLimits(undefined, { notify: false, ex: scanPool }); }
+        catch (e: any) { console.warn(`[spend-limits] refresh err: ${e.message}`); }
+        try { await evaluateUserSpendLimits({ notify: false, ex: scanPool }); }
+        catch (e: any) { console.warn(`[user-spend-limits] refresh err: ${e.message}`); }
+      }
+      await Bun.sleep(SPEND_LIMIT_REFRESH_MS + Math.floor(Math.random() * SPEND_LIMIT_REFRESH_JITTER_MS));
+    }
+  })();
+}
 
 export function startBillingSampler(): void {
   if (started) return;
@@ -375,7 +439,7 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
     // Per-sandbox CAS tuples: (id, observed watermark, new watermark, new storage
     // watermark). Only sandboxes whose observed value still matches at UPDATE time
     // get their rows written.
-    const claims: Array<{ id: string; observed: string; next: string; nextStorage: string; orgId: string }> = [];
+    const claims: Array<{ id: string; observed: string; storageObserved: string; next: string; nextStorage: string; orgId: string }> = [];
     const rowsBySandbox = new Map<string, SampleRow[]>();
     for (const r of found) {
       const built = buildSampleRows({
@@ -399,14 +463,20 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
       // bills storage alone, so the two watermarks legitimately diverge.
       const billedCompute = built.rows.some((x) => x.sizeClass === 'cpu' || x.sizeClass === 'ram_gib');
       const billedStorage = built.rows.some((x) => x.sizeClass === 'storage');
+      // The storage watermark we READ, under the same COALESCE the SET uses. It
+      // has to be part of the CAS: for a stopped box nothing compute-side was
+      // billed, so `next === observed` and a predicate on billed_through alone
+      // stays true after the winning UPDATE — both samplers would match and both
+      // would debit the same GiB-hours. Fencing on the storage watermark too
+      // makes the compare-and-swap actually swap something in that case.
+      const storageObserved = r.storage_anchor_txt ? String(r.storage_anchor_txt) : observed;
       claims.push({
         id: r.id,
         orgId: r.org_id,
         observed,
+        storageObserved,
         next: billedCompute ? sampledIso : observed,
-        nextStorage: billedStorage
-          ? sampledIso
-          : (r.storage_anchor_txt ? String(r.storage_anchor_txt) : observed),
+        nextStorage: billedStorage ? sampledIso : storageObserved,
       });
     }
 
@@ -438,7 +508,7 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
           const parts: string[] = [];
           for (const c of claims) {
             try {
-              parts.push(`(${lit(c.id)},${lit(c.observed)}::timestamptz,${lit(c.next)}::timestamptz,${lit(c.nextStorage)}::timestamptz)`);
+              parts.push(`(${lit(c.id)},${lit(c.observed)}::timestamptz,${lit(c.storageObserved)}::timestamptz,${lit(c.next)}::timestamptz,${lit(c.nextStorage)}::timestamptz)`);
               usable.push(c);
             } catch (e: any) {
               console.warn(`[billing] skipping ${c.id} this cycle: ${e.message}`);
@@ -452,9 +522,10 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
                SET billed_through = GREATEST(w.billed_through, v.next),
                    storage_billed_through = GREATEST(COALESCE(w.storage_billed_through, w.billed_through), v.next_storage),
                    updated_at = now()
-              FROM (VALUES ${sql.raw(values)}) AS v(sandbox_id, observed, next, next_storage)
+              FROM (VALUES ${sql.raw(values)}) AS v(sandbox_id, observed, storage_observed, next, next_storage)
              WHERE w.sandbox_id = v.sandbox_id
                AND w.billed_through = v.observed
+               AND COALESCE(w.storage_billed_through, w.billed_through) = v.storage_observed
                AND w.finalized_at IS NULL
             RETURNING w.sandbox_id
           `) as any[];
@@ -550,9 +621,13 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
 }
 
 // GET handler — returns this org's usage for an optional time window.
-export async function getOrgUsage(orgId: string, sinceMs?: number): Promise<any> {
+// `ex` lets a background scan run on the CONTROL pool instead of the request
+// pool. db/client.ts reserves that second pool precisely so timer loops cannot
+// starve request traffic, and the follower gate refresh is a timer loop issuing
+// one month-to-date aggregate per opted-in org.
+export async function getOrgUsage(orgId: string, sinceMs?: number, ex: { execute: (q: any) => Promise<any> } = db): Promise<any> {
   const since = sinceMs ? new Date(sinceMs) : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000); // default 30d
-  const rows = await db.execute(sql`
+  const rows = await ex.execute(sql`
     SELECT
       event_type,
       size_class,
@@ -581,9 +656,9 @@ export async function getOrgUsage(orgId: string, sinceMs?: number): Promise<any>
 // formula as getOrgUsage (storage rows are GiB-seconds × per-GiB-HOUR price, so
 // /3600), filtered to billing_events.user_id. Powers per-user spend limits
 // (userSpendLimits.ts). Returns 0 when the user has no attributed events.
-export async function getUserSpendMicros(orgId: string, userId: string, sinceMs: number): Promise<number> {
+export async function getUserSpendMicros(orgId: string, userId: string, sinceMs: number, ex: { execute: (q: any) => Promise<any> } = db): Promise<number> {
   const since = new Date(sinceMs);
-  const rows = await db.execute(sql`
+  const rows = await ex.execute(sql`
     SELECT COALESCE(SUM(
       CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
            ELSE quantity * unit_price_micros END

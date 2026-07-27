@@ -526,21 +526,40 @@ export async function syncPaymentMethodsFromStripe(orgId: string, customerId: st
     const pick = cards.find((c) => c.id === acct.autoTopupPaymentMethodId) ?? cards[0];
     await setDefaultPaymentMethod(orgId, pick.id);
   }
-  // The funding pointer may have named a row that just got pruned. Re-point it at
-  // the default rather than leaving the sweep aimed at a detached card.
+  // The funding pointer may have named a row that just got pruned. Clear it and
+  // switch auto top-up OFF, exactly as detachPaymentMethod does when the same
+  // card is removed through our own UI.
+  //
+  // This used to silently re-point at whatever card happened to be default and
+  // leave auto top-up ENABLED, so the next sweep charged a card the customer had
+  // never nominated for recurring use — the precise outcome detachPaymentMethod
+  // documents as unacceptable thirty lines below. Which policy applied depended
+  // only on WHERE the card was removed: our UI disabled and said so, Stripe's
+  // dashboard re-armed in silence. Threshold and amount are preserved either
+  // way, so re-adding a card restores the previous configuration.
   const live = await listPaymentMethods(orgId);
+  let autoTopupDisabled = false;
   const fundingGone = acct.autoTopupPaymentMethodId
     && !live.some((c) => c.id === acct.autoTopupPaymentMethodId);
   if (fundingGone) {
-    await setAutoTopupPaymentMethod(orgId, live.find((c) => c.isDefault)?.id ?? live[0]?.id ?? null);
+    await setAutoTopupPaymentMethod(orgId, null);
+    if (acct.autoTopupEnabled) {
+      await setAutoTopup(orgId, false, acct.autoTopupThresholdMicros, acct.autoTopupAmountMicros);
+      autoTopupDisabled = true;
+    }
   }
-  if (duplicatesRemoved || prunedRows) {
+  if (duplicatesRemoved || prunedRows || autoTopupDisabled) {
     await billingAudit({
       orgId,
       action: 'billing.payment_methods_synced',
       resourceType: 'stripe_customer',
       resourceId: customerId,
-      metadata: { duplicates_removed: duplicatesRemoved, rows_pruned: prunedRows, truncated },
+      metadata: {
+        duplicates_removed: duplicatesRemoved, rows_pruned: prunedRows, truncated,
+        // The funding change was previously invisible in the audit trail.
+        auto_topup_disabled: autoTopupDisabled,
+        auto_topup_funding_cleared: !!fundingGone,
+      },
     });
   }
   return { cards: live, duplicatesRemoved, prunedRows };
