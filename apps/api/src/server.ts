@@ -95,7 +95,25 @@ app.use('*', async (c: any, next: any) => {
   // tears down existing connections too and we 502 in-flight requests
   // we were about to drain cleanly.
   const path = (() => { try { return new URL(c.req.url).pathname; } catch { return c.req.path ?? '/'; } })();
-  if (shuttingDown && path !== '/health') {
+  // Host HEARTBEATS must keep being served while we drain, or the drain makes the
+  // whole FLEET look dead and the next CP refuses to place anything.
+  //
+  // The scheduler requires last_heartbeat < 30 s (scheduler.ts). A drain runs up to
+  // 30 s, and during it every host poll/heartbeat got 503 shutting_down — hosts hold
+  // keep-alive connections, so they stay pinned to the dying instance instead of
+  // being re-balanced onto the new color by SO_REUSEPORT. 29 s of rejected
+  // heartbeats (2026-07-27 14:12:05→14:12:34, 60 rejections across both prod hosts)
+  // pushed last_heartbeat past 30 s, so POST /v1/sandboxes found zero eligible hosts
+  // and returned `no capacity` — with both hosts idle at 12-15% CPU. Two real user
+  // creates failed at 14:12:36 and 14:12:37, in the gap between the old instance
+  // exiting and the new one taking over.
+  //
+  // Serving it is safe: the handler only stamps liveness + capacity counters, it
+  // starts nothing and owns no lease. Refusing it is what costs us. /health is
+  // exempt for the same shape of reason (the LB must see us as alive while
+  // draining).
+  const drainExempt = path === '/health' || /^\/internal\/hosts\/[^/]+\/heartbeat$/.test(path);
+  if (shuttingDown && !drainExempt) {
     c.header('Retry-After', '5');
     return c.json({ error: 'shutting down', code: 'shutting_down' }, 503);
   }
