@@ -96,7 +96,25 @@ app.use('*', async (c: any, next: any) => {
   // tears down existing connections too and we 502 in-flight requests
   // we were about to drain cleanly.
   const path = (() => { try { return new URL(c.req.url).pathname; } catch { return c.req.path ?? '/'; } })();
-  if (shuttingDown && path !== '/health') {
+  // Host HEARTBEATS must keep being served while we drain, or the drain makes the
+  // whole FLEET look dead and the next CP refuses to place anything.
+  //
+  // The scheduler requires last_heartbeat < 30 s (scheduler.ts). A drain runs up to
+  // 30 s, and during it every host poll/heartbeat got 503 shutting_down — hosts hold
+  // keep-alive connections, so they stay pinned to the dying instance instead of
+  // being re-balanced onto the new color by SO_REUSEPORT. 29 s of rejected
+  // heartbeats (2026-07-27 14:12:05→14:12:34, 60 rejections across both prod hosts)
+  // pushed last_heartbeat past 30 s, so POST /v1/sandboxes found zero eligible hosts
+  // and returned `no capacity` — with both hosts idle at 12-15% CPU. Two real user
+  // creates failed at 14:12:36 and 14:12:37, in the gap between the old instance
+  // exiting and the new one taking over.
+  //
+  // Serving it is safe: the handler only stamps liveness + capacity counters, it
+  // starts nothing and owns no lease. Refusing it is what costs us. /health is
+  // exempt for the same shape of reason (the LB must see us as alive while
+  // draining).
+  const drainExempt = path === '/health' || /^\/internal\/hosts\/[^/]+\/heartbeat$/.test(path);
+  if (shuttingDown && !drainExempt) {
     c.header('Retry-After', '5');
     return c.json({ error: 'shutting down', code: 'shutting_down' }, 503);
   }
@@ -1996,6 +2014,23 @@ const server = Bun.serve({
         openSandboxProxyUpstream(ws as any);
         return;
       }
+      // KEEPALIVE. Bun.serve's idleTimeout (60 s, above) applies to WebSockets, and
+      // an interactive terminal is legitimately silent for minutes: a TUI like Claude
+      // Code sitting at its prompt sends nothing and receives nothing. The socket was
+      // therefore being closed mid-session; the client reconnected, and the fresh
+      // `bash -l` printed its prompt + the echoed init line into an xterm that was
+      // still showing tmux's ALTERNATE screen — so a shell prompt appeared painted
+      // through the middle of the running TUI, and only a manual refresh (clean
+      // attach + full redraw) cleared it. Reported 2026-07-27.
+      //
+      // A ping is the right keepalive: it resets the idle timer without putting a
+      // single byte into the PTY (anything sent as data would be typed into the
+      // user's shell). Browsers cannot send pings from JS, so this has to be the
+      // server's job. Interval is well under the timeout so one dropped ping is
+      // harmless. Cleared in close() — see the paired clearInterval there.
+      (ws.data as any).keepAlive = setInterval(() => {
+        try { ws.ping(); } catch { /* socket already going away */ }
+      }, 25_000);
       const { sandboxId, authRole, authOrgId } = (ws.data as any);
       // Buffer keystrokes that arrive before the in-VM TCP socket is ready.
       // Without this, the user types as soon as they see "connected" (WS handshake
@@ -2141,6 +2176,11 @@ const server = Bun.serve({
     },
     close(ws, code, reason) {
       liveWS.delete(ws);
+      // Paired with the keepalive interval started in open(). Must run for EVERY
+      // kind (including the early-return sandbox-proxy path) — a surviving timer
+      // pins its ws forever and leaks one interval per closed connection.
+      const ka = (ws.data as any)?.keepAlive;
+      if (ka) { clearInterval(ka); (ws.data as any).keepAlive = null; }
       if ((ws.data as any)?.kind === 'sandbox-proxy') {
         closeSandboxProxyUpstream(ws as any, code, reason);
         return;

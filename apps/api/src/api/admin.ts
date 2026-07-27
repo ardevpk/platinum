@@ -129,10 +129,27 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const q = (c.req.query('q') ?? '').trim().toLowerCase();
     const statusFilter = c.req.query('status');   // pending/in_progress/done/failed
     const filters = sql`true
-      ${statusFilter ? sql`AND status = ${statusFilter}` : sql``}
-      ${q ? sql`AND (lower(op) LIKE ${'%' + q + '%'} OR lower(coalesce(sandbox_id,'')) LIKE ${'%' + q + '%'} OR lower(coalesce(host_id,'')) LIKE ${'%' + q + '%'} OR lower(coalesce(error_message,'')) LIKE ${'%' + q + '%'})` : sql``}`;
-    const rows = await db.execute(sql`SELECT * FROM host_commands WHERE ${filters} ORDER BY created_at DESC LIMIT ${limit} OFFSET ${offset}`);
-    const cnt  = await db.execute(sql`SELECT count(*)::int AS count FROM host_commands WHERE ${filters}`);
+      ${statusFilter ? sql`AND c.status = ${statusFilter}` : sql``}
+      ${q ? sql`AND (lower(c.op) LIKE ${'%' + q + '%'} OR lower(coalesce(c.sandbox_id,'')) LIKE ${'%' + q + '%'} OR lower(coalesce(c.host_id,'')) LIKE ${'%' + q + '%'} OR lower(coalesce(c.error_message,'')) LIKE ${'%' + q + '%'})` : sql``}`;
+    // Progress for build commands. An `in_progress` row shows elapsed time and
+    // nothing else, so a perfectly healthy 6-minute template build is visually
+    // IDENTICAL to a wedged one — asked about three of them today, the only way
+    // to tell was a hand-written query. The signal already exists, just on the
+    // templates row: build_phase and build_last_output_at (what the #217 stall
+    // detector watches). Surface it so "working" and "stuck" are distinguishable
+    // at a glance: a live build's idle counter sits near zero, a wedged one climbs.
+    // LEFT JOIN, so every non-build command is unaffected and both columns are null.
+    const rows = await db.execute(sql`
+      SELECT c.*,
+             t.build_phase AS progress_phase,
+             CASE WHEN t.build_last_output_at IS NOT NULL
+                  THEN round(extract(epoch from now() - t.build_last_output_at))::int
+             END AS progress_idle_s
+        FROM host_commands c
+        LEFT JOIN templates t
+          ON c.op LIKE 'template.build%' AND t.id = c.payload->>'templateId'
+       WHERE ${filters} ORDER BY c.created_at DESC LIMIT ${limit} OFFSET ${offset}`);
+    const cnt  = await db.execute(sql`SELECT count(*)::int AS count FROM host_commands c WHERE ${filters}`);
     const total = Number((cnt as any[])[0]?.count ?? 0);
     return c.json({ rows: camelizeAll(rows as any[]), total, offset, limit, has_more: offset + (rows as any[]).length < total });
   })
