@@ -52,6 +52,8 @@ import { startReconciler } from './reconciler';
 import { startBillingSampler, startSpendLimitRefresher } from './billing';
 import { isOverLimit } from './spendLimits';
 import { isOrgTombstoned, invalidateOrgTombstone } from './orgTombstone';
+import { getOrgSuspension } from './orgSuspension';
+import { tombstoneAllows, suspensionAllows } from './writeGatePolicy';
 import { isUserOverLimit } from './userSpendLimits';
 import { MAX_REQUEST_BODY_BYTES } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
@@ -1064,6 +1066,20 @@ app.use('/api/auth/organization/*', async (c: any, next: any) => {
     if (await isOrgTombstoned(id)) {
       return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
     }
+    // Suspension is resolved over the SAME candidate set, which is what makes
+    // the invitation case work: /api/auth/organization/* is mounted outside the
+    // /v1 middleware, and accept-invitation names an invitation rather than an
+    // org, so without the lookup above a pending invite would still walk a new
+    // member into a frozen tenant.
+    const susp = await getOrgSuspension(id);
+    if (susp) {
+      return c.json({
+        error: `this organization is suspended: ${susp.reason}`,
+        code: 'organization_suspended',
+        reason: susp.reason,
+        expiresAt: susp.expiresAt.toISOString(),
+      }, 403);
+    }
   }
   return next();
 });
@@ -1122,13 +1138,8 @@ const SPEND_GATE_OPEN_PREFIXES = ['/v1/billing/', '/v1/auth/'];
 // route, so listing only the canonical spelling meant the documented alias —
 // the one an SDK or a script is most likely to reach for — 410'd and stranded
 // exactly the member this allowlist exists to rescue.
-const TOMBSTONE_WRITE_ALLOW = new Set([
-  '/v1/auth/orgs', '/v1/auth/orgs/switch',
-  '/v1/orgs', '/v1/orgs/switch',
-]);
-// Trailing slash is equivalent for routing, so normalise rather than enumerate.
-const tombstoneAllows = (pth: string): boolean =>
-  TOMBSTONE_WRITE_ALLOW.has(pth.length > 1 && pth.endsWith('/') ? pth.slice(0, -1) : pth);
+// Both allowlists live in writeGatePolicy.ts so they can be asserted without
+// booting the control plane. See that module for why each entry is there.
 app.use('/v1/*', async (c: any, next: any) => {
   const method = c.req.method;
   const auth = c.get('auth') as AuthCtx | undefined;
@@ -1147,6 +1158,31 @@ app.use('/v1/*', async (c: any, next: any) => {
       }, 429);
     }
   }
+  // Suspension is evaluated for DELETE too, which is the one place it must NOT
+  // copy the tombstone's shape. A deleted tenant is winding down, so letting it
+  // shed resources is a kindness. A SUSPENDED tenant is coming back, and the
+  // whole promise of the freeze — nothing archived, nothing deleted, unsuspend
+  // restores it intact — is only true if the tenant cannot delete either. It is
+  // also what the in-product banner already claims ("no new sandboxes or
+  // changes"), and a freeze that a suspended-for-abuse org can answer by
+  // deleting its sandboxes, keys and members is not a freeze.
+  //
+  // Runs before the GET/HEAD/DELETE early-return below, so the two gates
+  // deliberately diverge here rather than sharing one predicate.
+  if (method !== 'GET' && method !== 'HEAD' && auth && auth.role !== 'admin') {
+    const p = new URL(c.req.url).pathname;
+    if (!suspensionAllows(p)) {
+      const susp = await getOrgSuspension(auth.orgId);
+      if (susp) {
+        return c.json({
+          error: `this organization is suspended: ${susp.reason}`,
+          code: 'organization_suspended',
+          reason: susp.reason,
+          expiresAt: susp.expiresAt.toISOString(),
+        }, 403);
+      }
+    }
+  }
   if (method === 'GET' || method === 'HEAD' || method === 'DELETE') return next();
   if (!auth || auth.role === 'admin') return next();
   const path = new URL(c.req.url).pathname;
@@ -1159,6 +1195,7 @@ app.use('/v1/*', async (c: any, next: any) => {
   if (!tombstoneAllows(path) && await isOrgTombstoned(auth.orgId)) {
     return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
   }
+  // (Suspension was already resolved above, before the DELETE early-return.)
   if (SPEND_GATE_OPEN_PREFIXES.some((p) => path.startsWith(p))) return next();
   if (isOverLimit(auth.orgId)) {
     return c.json({
@@ -1308,6 +1345,20 @@ const compatTombstoneGate = (vendor: 'e2b' | 'daytona') => async (c: any, next: 
   try { auth = await authenticateCompat(c.req.raw, vendor); } catch { return next(); }
   if (auth && auth.role !== 'admin' && await isOrgTombstoned(auth.orgId)) {
     return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+  }
+  // Suspension rides along for the same reason the tombstone does: this plane
+  // routes around the /v1 middleware entirely, so a freeze that only lived there
+  // would be a freeze any tenant could step around by switching SDKs.
+  if (auth && auth.role !== 'admin') {
+    const susp = await getOrgSuspension(auth.orgId);
+    if (susp) {
+      return c.json({
+        error: `this organization is suspended: ${susp.reason}`,
+        code: 'organization_suspended',
+        reason: susp.reason,
+        expiresAt: susp.expiresAt.toISOString(),
+      }, 403);
+    }
   }
   return next();
 };
