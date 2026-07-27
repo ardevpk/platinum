@@ -843,6 +843,12 @@ func main() {
 			// dir that predates the delete-time RemoveAll fix). Fail-closed on
 			// any CP error; see snapshot_orphan_sweep.go for the safety proof.
 			snapshotOrphanSweep()
+			// Stale archive staging: reclaim archive/<id>.tar.zst left behind when
+			// the agent died mid-archive (the 2026-07-21 storm left 167 GB across
+			// the prod hosts). Only removes a tarball whose bytes are provably safe
+			// elsewhere — see archive_staging_sweep.go, which explains why an
+			// age-based cleaner here would have destroyed 16 production sandboxes.
+			archiveStagingSweep()
 		}
 	}()
 	// Disk self-heal safety valve. Every 90s, if the data disk is at/over the
