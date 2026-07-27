@@ -142,6 +142,17 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
     ws.binaryType = 'arraybuffer';
     wsRef.current = ws;
     ws.onopen = () => {
+      // RECONNECT: wipe the pane before the new session writes a byte.
+      // The xterm is still parked on tmux's ALTERNATE screen from the previous
+      // attach, showing the running TUI. The fresh PTY opens with a login shell
+      // that prints its prompt and echoes our init line — straight into that alt
+      // buffer, so a `root@box:/#` prompt appears painted through the middle of
+      // Claude Code, and only a manual refresh cleared it. reset() (RIS) drops us
+      // back to a clean primary buffer, so the init noise lands on blank screen
+      // and tmux's attach redraws the real pane over it.
+      // Safe on scrollback: history lives in the tmux session server-side, and
+      // attach repaints the whole window.
+      if (reconnectRef.current.tries > 0) { try { termRef.current?.reset(); } catch {} }
       reconnectRef.current.tries = 0; setStatus('open'); setNote(null);
       // cover the pane until tmux's alt-screen arrives (hides the init echo). Fall
       // open after 1.8s so a tmux-less box (or a missed sequence) still reveals.

@@ -1990,6 +1990,23 @@ const server = Bun.serve({
         openSandboxProxyUpstream(ws as any);
         return;
       }
+      // KEEPALIVE. Bun.serve's idleTimeout (60 s, above) applies to WebSockets, and
+      // an interactive terminal is legitimately silent for minutes: a TUI like Claude
+      // Code sitting at its prompt sends nothing and receives nothing. The socket was
+      // therefore being closed mid-session; the client reconnected, and the fresh
+      // `bash -l` printed its prompt + the echoed init line into an xterm that was
+      // still showing tmux's ALTERNATE screen — so a shell prompt appeared painted
+      // through the middle of the running TUI, and only a manual refresh (clean
+      // attach + full redraw) cleared it. Reported 2026-07-27.
+      //
+      // A ping is the right keepalive: it resets the idle timer without putting a
+      // single byte into the PTY (anything sent as data would be typed into the
+      // user's shell). Browsers cannot send pings from JS, so this has to be the
+      // server's job. Interval is well under the timeout so one dropped ping is
+      // harmless. Cleared in close() — see the paired clearInterval there.
+      (ws.data as any).keepAlive = setInterval(() => {
+        try { ws.ping(); } catch { /* socket already going away */ }
+      }, 25_000);
       const { sandboxId, authRole, authOrgId } = (ws.data as any);
       // Buffer keystrokes that arrive before the in-VM TCP socket is ready.
       // Without this, the user types as soon as they see "connected" (WS handshake
@@ -2135,6 +2152,11 @@ const server = Bun.serve({
     },
     close(ws, code, reason) {
       liveWS.delete(ws);
+      // Paired with the keepalive interval started in open(). Must run for EVERY
+      // kind (including the early-return sandbox-proxy path) — a surviving timer
+      // pins its ws forever and leaks one interval per closed connection.
+      const ka = (ws.data as any)?.keepAlive;
+      if (ka) { clearInterval(ka); (ws.data as any).keepAlive = null; }
       if ((ws.data as any)?.kind === 'sandbox-proxy') {
         closeSandboxProxyUpstream(ws as any, code, reason);
         return;
