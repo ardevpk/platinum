@@ -102,8 +102,9 @@ export interface DatePickerProps {
   weekStartsOn?: 0 | 1;
   /**
    * Inline variant for table-row editors: drops the weekday tail and tightens
-   * the icon so the control fits a cell. Pair with the same height/padding
-   * overrides the sibling controls use, e.g. '!h-auto py-0 px-1 text-[11px]'.
+   * the icon so the control fits a narrow cell. Height still floors at --ctl-h
+   * (see .dp-trigger), matching what a native date input does in the same row —
+   * so pass the caller's font/padding classes via className, not a height.
    */
   compact?: boolean;
   /** Applied to the trigger, which stands in for the &lt;input&gt; being replaced. */

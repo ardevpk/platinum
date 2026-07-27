@@ -10,6 +10,7 @@
 // it stays decoupled from that file.
 
 import React, { useCallback, useEffect, useState } from 'react';
+import { DatePicker } from '@/components/date-picker';
 import { Avatar } from './Avatar';
 import { PlanPanel } from './PlanPanel';
 
@@ -229,9 +230,17 @@ function ResourceRow({ label, used, cap, unit, has }: {
 
 // A small framed chip — neutral by default, accent for the caller's own role.
 // Inline editor for a pending invite: role and expiry, saved with one PATCH.
-// The date input is bounded to [today, today + 7d] because the server caps a new
+// The picker is bounded to [today, today + 7d] because the server caps a new
 // expiry at the same TTL a fresh invite gets — better to make the out-of-range
 // date unpickable than to explain a 400 afterwards.
+//
+// `iso()` is UTC-based (toISOString) ON PURPOSE here, unlike the local-time
+// formatting in lib/date-value.ts: save() sends `${date}T23:59:59.000Z`, so the
+// bound has to be measured on the same UTC axis as the payload. Formatting it
+// locally would let a user west of UTC pick a date whose 23:59:59Z has already
+// passed, which the server rejects as a non-future expiry. <DatePicker> treats
+// min/max as opaque YYYY-MM-DD strings and compares them lexically, so passing
+// these through changes nothing.
 function InviteEditor({ invite, busy, onSave, onCancel }: {
   invite: OrgInvite;
   busy: boolean;
@@ -268,14 +277,18 @@ function InviteEditor({ invite, busy, onSave, onCancel }: {
         <option value="member">member</option>
         <option value="admin">admin</option>
       </select>
-      <input
-        type="date"
+      {/* clearable={false}: an expiry is required here — save() would build
+          `new Date('T23:59:59.000Z')` from an empty value and throw on
+          .toISOString(). Nothing else in this editor offers a "no expiry". */}
+      <DatePicker
+        compact
+        clearable={false}
         value={date}
         min={iso(today)}
         max={iso(maxDate)}
-        onChange={(e) => setDate(e.target.value)}
+        onChange={setDate}
         aria-label="Invite expiry"
-        className="input !h-auto py-0 px-1 text-[11px]"
+        className="!h-auto py-0 px-1 text-[11px]"
       />
       <button onClick={save} disabled={busy} className="btn-primary text-[11px] py-0 px-1.5 disabled:opacity-40">
         {busy ? '…' : 'save'}
