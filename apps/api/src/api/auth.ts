@@ -23,6 +23,28 @@ import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS } from '../invite
 import { getOrgSuspension } from '../orgSuspension';
 import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, cfgJson, K, appsEnabled, volumesEnabled } from '../config';
 
+/**
+ * Count an org's owners while holding a row lock on every owner row, inside the
+ * caller's transaction.
+ *
+ * The plain `SELECT count(*)` this replaces is only correct single-threaded:
+ * two owners leaving (or being removed, or demoting each other) at the same
+ * moment each read a count of 2, each conclude they are not the last, and each
+ * commit — leaving an org with zero owners, which nothing in the product can
+ * undo. `FOR UPDATE` serializes those transactions on the owner rows, so the
+ * second one re-reads after the first commits and sees the truth.
+ *
+ * Must be called inside a transaction: outside one, the lock is released the
+ * moment the statement returns and the race is exactly as wide as before.
+ */
+async function lockOwnersAndCount(tx: any, orgId: string): Promise<number> {
+  const rows = await tx.execute(sql`
+    SELECT id FROM bauth_member
+     WHERE organization_id = ${orgId} AND role = 'owner'
+     FOR UPDATE`);
+  return (rows as any[]).length;
+}
+
 export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // Public — drives the login form's signup gating + OAuth button rendering.
@@ -427,17 +449,19 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Only an owner may remove another owner — an admin must not be able to
       // evict owners (privilege escalation: admin clears owners to seize the org).
       if (auth.orgRole !== 'owner') return c.json({ error: 'only an owner can remove an owner' }, 403);
-      const owners = await db.execute<any>(/* sql */ require('drizzle-orm').sql`
-        SELECT count(*)::int AS n FROM bauth_member WHERE organization_id = ${auth.orgId} AND role = 'owner'`);
-      if (Number((owners as any[])[0]?.n ?? 0) <= 1) {
-        return c.json({ error: "can't remove the last owner — transfer ownership first" }, 409);
-      }
     }
     // Revoke every active user-attributed key for this org in the same
     // transaction that removes membership. authenticate() independently
     // fail-closes on missing membership, covering legacy/orphaned rows and
     // races, while this eagerly makes the revocation explicit and auditable.
-    const revokedKeyCount = await db.transaction(async (tx) => {
+    //
+    // The last-owner count moved INSIDE this transaction, behind the same row
+    // lock POST /orgs/leave uses: two owners removing each other concurrently
+    // could each read a count of 2 and each commit, orphaning the org.
+    const outcome = await db.transaction(async (tx) => {
+      if (m.role === 'owner' && await lockOwnersAndCount(tx, auth.orgId) <= 1) {
+        return { blocked: true as const };
+      }
       const revoked = await tx.update(apiKeys).set({ revokedAt: new Date() }).where(and(
         eq(apiKeys.orgId, auth.orgId),
         eq(apiKeys.userId, target),
@@ -446,8 +470,12 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await tx.delete(bauthMember).where(and(
         eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, target),
       ));
-      return revoked.length;
+      return { blocked: false as const, revokedKeyCount: revoked.length };
     });
+    if (outcome.blocked) {
+      return c.json({ error: "can't remove the last owner — transfer ownership first" }, 409);
+    }
+    const revokedKeyCount = outcome.revokedKeyCount;
     await audit(c, 'org.member_removed', {
       resourceType: 'user', resourceId: target, sync: true,
       metadata: { removed_role: m.role, revoked_api_keys: revokedKeyCount },
@@ -464,21 +492,23 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Don't let the last owner demote themselves (or the only other owner) to a
     // non-owner role — that orphans the org with zero owners and no one can
     // ever manage roles/members/billing again. Mirror the DELETE last-owner guard.
-    if (body.role !== 'owner') {
-      const [cur] = await db.select({ role: bauthMember.role }).from(bauthMember).where(and(
-        eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, target),
-      )).limit(1);
-      if (cur?.role === 'owner') {
-        const owners = await db.execute<any>(/* sql */ require('drizzle-orm').sql`
-          SELECT count(*)::int AS n FROM bauth_member WHERE organization_id = ${auth.orgId} AND role = 'owner'`);
-        if (Number((owners as any[])[0]?.n ?? 0) <= 1) {
-          return c.json({ error: "can't demote the last owner — transfer ownership first" }, 409);
-        }
+    // Count + write in ONE transaction behind the shared owner-row lock, so two
+    // owners demoting each other at the same moment can't both pass the guard.
+    const demotedLastOwner = await db.transaction(async (tx) => {
+      if (body.role !== 'owner') {
+        const [cur] = await tx.select({ role: bauthMember.role }).from(bauthMember).where(and(
+          eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, target),
+        )).limit(1);
+        if (cur?.role === 'owner' && await lockOwnersAndCount(tx, auth.orgId) <= 1) return true;
       }
+      await tx.update(bauthMember).set({ role: body.role }).where(and(
+        eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, target),
+      ));
+      return false;
+    });
+    if (demotedLastOwner) {
+      return c.json({ error: "can't demote the last owner — transfer ownership first" }, 409);
     }
-    await db.update(bauthMember).set({ role: body.role }).where(and(
-      eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, target),
-    ));
     await audit(c, 'org.member_role_updated', {
       resourceType: 'user', resourceId: target, sync: true,
       metadata: { role: body.role },
@@ -503,25 +533,23 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, me),
     )).limit(1);
     if (!m) return c.json({ error: 'not a member of this organization' }, 404);
-    // Last-owner guard, same predicate and same 409 as remove/demote above.
-    // This is also what stops you leaving your personal org: you are its only
-    // owner, so no separate "is this the personal org" heuristic is needed (and
-    // the slug-shape heuristic the UI once used for that matched real team orgs
-    // too — see the note in OrganizationTab).
-    if (m.role === 'owner') {
-      const owners = await db.execute<any>(/* sql */ require('drizzle-orm').sql`
-        SELECT count(*)::int AS n FROM bauth_member WHERE organization_id = ${auth.orgId} AND role = 'owner'`);
-      if (Number((owners as any[])[0]?.n ?? 0) <= 1) {
-        return c.json({
-          error: "can't leave as the last owner — transfer ownership or delete the organization first",
-          code: 'last_owner',
-        }, 409);
+    // Last-owner guard, same 409 as remove/demote above. This is also what stops
+    // you leaving your personal org: you are its only owner, so no separate "is
+    // this the personal org" heuristic is needed (and the slug-shape heuristic
+    // the UI once used for that matched real team orgs too — see the note in
+    // OrganizationTab).
+    //
+    // The count is taken INSIDE the transaction, behind a row lock on the org's
+    // owner rows (lockOwners). Read outside it, two owners leaving at the same
+    // instant both see a count of 2, both pass, and both delete — orphaning the
+    // org with zero owners, which is the exact state the guard exists to
+    // prevent and one nobody can undo from inside the product. The lock
+    // serializes them: the loser re-reads after the winner commits, sees 1, and
+    // gets the 409.
+    const outcome = await db.transaction(async (tx) => {
+      if (m.role === 'owner' && await lockOwnersAndCount(tx, auth.orgId) <= 1) {
+        return { blocked: true as const };
       }
-    }
-    // Identical transaction to the removal path: revoke this user's live keys
-    // for the org in the same commit that drops the membership, so a departing
-    // member's credentials die with their access rather than one sweep later.
-    const revokedKeyCount = await db.transaction(async (tx) => {
       const revoked = await tx.update(apiKeys).set({ revokedAt: new Date() }).where(and(
         eq(apiKeys.orgId, auth.orgId),
         eq(apiKeys.userId, me),
@@ -530,8 +558,15 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await tx.delete(bauthMember).where(and(
         eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, me),
       ));
-      return revoked.length;
+      return { blocked: false as const, revokedKeyCount: revoked.length };
     });
+    if (outcome.blocked) {
+      return c.json({
+        error: "can't leave as the last owner — transfer ownership or delete the organization first",
+        code: 'last_owner',
+      }, 409);
+    }
+    const revokedKeyCount = outcome.revokedKeyCount;
     // Repoint the session at some org the user is still in. Leaving this to the
     // resolver in auth/index.ts would also work (it self-heals an active org the
     // user is no longer a member of), but doing it here means the response can
@@ -711,13 +746,24 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
-    await db.update(bauthInvitation).set({
+    // Conditional on status, not just id + org. The SELECT above already
+    // rejected a non-pending invite, but between that read and this write the
+    // recipient may have accepted: an unconditional UPDATE then rewrites the
+    // role of an invite that has already been consumed, leaving a member whose
+    // granted role and whose invite record disagree — and the record is what an
+    // audit reads. Losing that race is not an error, it just means the edit
+    // arrived too late, so it reports the same 409 as an up-front non-pending.
+    const updated = await db.update(bauthInvitation).set({
       ...(body.role !== undefined ? { role: body.role } : {}),
       ...(expiresAt ? { expiresAt } : {}),
     }).where(and(
       eq(bauthInvitation.id, id),
       eq(bauthInvitation.organizationId, auth.orgId),
-    ));
+      eq(bauthInvitation.status, 'pending'),
+    )).returning({ id: bauthInvitation.id });
+    if (updated.length === 0) {
+      return c.json({ error: 'invite is no longer pending', code: 'invite_not_pending' }, 409);
+    }
     await audit(c, 'org.invite_updated', {
       resourceType: 'invite', resourceId: id, sync: true,
       metadata: {
@@ -783,6 +829,20 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // membership and read access to a tenant that refuses everything else.
     if (await isOrgTombstoned(inv.organizationId)) {
       return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    // Suspension needs its own check here for the SAME reason as the tombstone
+    // above, and the reason is worth restating: the write gate keys on the
+    // caller's ACTIVE org, and an outsider accepting an invite is sitting in a
+    // different tenant entirely. Without this, a frozen org keeps growing —
+    // every invite it sent before the freeze still lets someone in.
+    const invSusp = await getOrgSuspension(inv.organizationId);
+    if (invSusp) {
+      return c.json({
+        error: `this organization is suspended: ${invSusp.reason}`,
+        code: 'organization_suspended',
+        reason: invSusp.reason,
+        expiresAt: invSusp.expiresAt.toISOString(),
+      }, 403);
     }
     // Invites are email-targeted: only the addressed user may accept, so a
     // leaked link can't walk an arbitrary account into the org. The client

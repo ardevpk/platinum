@@ -1,5 +1,6 @@
 import { create, fromBinary, fromJson, toBinary, toJson, type DescMessage } from '@bufbuild/protobuf';
 import { isOrgTombstoned } from '../../orgTombstone';
+import { getOrgSuspension } from '../../orgSuspension';
 import { exec } from '../core/execService';
 import * as files from '../core/fileService';
 import type { NeutralFileEntry } from '../core/types';
@@ -221,6 +222,16 @@ export async function handleEnvdRequest(
   // open so a tenant can still retrieve files while winding down.
   if (req.method !== 'GET' && req.method !== 'HEAD' && await isOrgTombstoned(auth.orgId)) {
     return envdError(410, 'this organization has been deleted');
+  }
+  // Suspension rides along for exactly the reasons above: this function is
+  // reached both from a path route registered BEFORE the mount middleware and
+  // from the canonical vendor host handler in server.ts, so an outer gate never
+  // sees these requests. Without it, a frozen tenant keeps a working exec and
+  // file-write channel into every sandbox it already has — which is most of
+  // what a freeze is supposed to stop.
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    const susp = await getOrgSuspension(auth.orgId);
+    if (susp) return envdError(403, `this organization is suspended: ${susp.reason}`);
   }
   try {
     await getSandbox(auth, shortId);
