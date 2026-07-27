@@ -28,6 +28,7 @@ import { Terminal } from 'xterm';
 import { FitAddon } from 'xterm-addon-fit';
 import 'xterm/css/xterm.css';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
+import { DateTimePicker } from '@/components/date-picker';
 
 // Re-publish xterm as globals so the original `new window.Terminal({...})` and
 // `new window.FitAddon.FitAddon()` code paths in TerminalModal still resolve.
@@ -3782,10 +3783,12 @@ const CreatePromotionModal = ({ token, onClose, onCreated }) => {
         <//>
         <div class="grid grid-cols-2 gap-3">
           <${Field} label="starts">
-            <${Input} type="datetime-local" value=${startsAt} onChange=${(e) => setStartsAt(e.target.value)} />
+            <${DateTimePicker} value=${startsAt} onChange=${setStartsAt}
+              placeholder="pick a start" aria-label="promotion start" />
           <//>
           <${Field} label="expires">
-            <${Input} type="datetime-local" value=${endsAt} onChange=${(e) => setEndsAt(e.target.value)} />
+            <${DateTimePicker} value=${endsAt} onChange=${setEndsAt}
+              placeholder="pick an expiry" aria-label="promotion expiry" align="end" />
           <//>
         </div>
         <${Field} label="max total redemptions">
