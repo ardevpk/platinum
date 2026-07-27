@@ -404,6 +404,19 @@ export const REGISTRY: Record<string, CfgDef> = {
   'limits.org_max_cpu':     { type: 'number', default: parseInt(process.env.PT_ORG_MAX_CPU ?? '2'),      min: 1,   max: 16,     category: 'limits', description: 'Default (free-tier) max vCPU per SINGLE sandbox for an unassigned org. Per-tier via limits.tiers[tier].maxCpu, per-org via limits.org_overrides[org].maxCpu.' },
   'limits.org_max_ram_mb':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_RAM_MB ?? '2048'), min: 128, max: 32768,  category: 'limits', description: 'Default (free-tier) max RAM (MB) per SINGLE sandbox. Per-tier via limits.tiers[tier].maxRamMb.' },
   'limits.org_max_disk_gb': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_DISK_GB ?? '10'),  min: 1,   max: 100,    category: 'limits', description: 'Default (free-tier) max disk (GB) per SINGLE sandbox. Per-tier via limits.tiers[tier].maxDiskGb.' },
+  // How many LIVE organizations one user may own. Counts orgs where the user is
+  // `owner` and the org is not tombstoned, so deleting an org frees a slot and a
+  // user is never permanently stuck at the ceiling by their own cleanup.
+  //
+  // This is the ONLY enforcement of that ceiling. Better Auth's organization
+  // plugin carries an `organizationLimit: 5` (src/auth/index.ts), but it guards
+  // its own POST /api/auth/organization/create, and nothing in this product calls
+  // that route — the dashboard posts to POST /v1/auth/orgs. So the plugin's cap
+  // guarded a door nobody walks through and org creation was unbounded: one
+  // account could loop the endpoint and mint orgs indefinitely, each landing on
+  // the default free-tier allowance. Kept at 5 to match the intent already
+  // written there; raise per deployment rather than per user.
+  'limits.max_orgs_per_user': { type: 'number', default: parseInt(process.env.PT_MAX_ORGS_PER_USER ?? '5'), min: 1, max: 1000, category: 'limits', description: 'Max LIVE organizations a single user may OWN (deleted orgs do not count, so deleting one frees a slot). Enforced on POST /v1/auth/orgs; platform admins are exempt. Orgs a user merely belongs to are never counted.' },
   // Per-ORG AGGREGATE resource pool — the TOTAL vCPU / RAM summed across all of an
   // org's currently-allocated (running/starting/provisioning) sandboxes, the Daytona
   // model. 0 = UNLIMITED (the default, so this is a no-op until a tier/override sets a
@@ -612,6 +625,7 @@ export const K = {
   ORG_MAX_CPU:      'limits.org_max_cpu',
   ORG_MAX_RAM_MB:   'limits.org_max_ram_mb',
   ORG_MAX_DISK_GB:  'limits.org_max_disk_gb',
+  MAX_ORGS_PER_USER: 'limits.max_orgs_per_user',
   ORG_MAX_TOTAL_CPU:     'limits.org_max_total_cpu',
   ORG_MAX_TOTAL_RAM_MB:  'limits.org_max_total_ram_mb',
   ORG_MAX_TOTAL_DISK_GB: 'limits.org_max_total_disk_gb',

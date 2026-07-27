@@ -21,7 +21,7 @@ import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS } from '../invites';
 import { getOrgSuspension } from '../orgSuspension';
-import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, cfgJson, K, appsEnabled, volumesEnabled } from '../config';
+import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, cfgJson, cfgNumber, K, appsEnabled, volumesEnabled } from '../config';
 
 /**
  * Count an org's owners while holding a row lock on every owner row, inside the
@@ -43,6 +43,28 @@ async function lockOwnersAndCount(tx: any, orgId: string): Promise<number> {
      WHERE organization_id = ${orgId} AND role = 'owner'
      FOR UPDATE`);
   return (rows as any[]).length;
+}
+
+/**
+ * How many LIVE organizations this user OWNS, and the ceiling that applies.
+ *
+ * ONE definition of "owned", used by both the enforcement in POST /orgs and the
+ * `orgLimit` block on GET /me that the sidebar disables its button from. If the
+ * two ever counted differently the UI would either block a legal create or offer
+ * one the server refuses, and the second is the worse failure: the user types a
+ * name, hits Create, and eats a 409.
+ *
+ * Tombstoned orgs are excluded, so deleting an org frees a slot. Orgs the user
+ * merely belongs to never count — a member invited into ten teams still gets
+ * their full allowance of their own.
+ */
+async function ownedOrgCount(userId: string, ex: { execute: (q: any) => Promise<any> } = db): Promise<number> {
+  const rows = await ex.execute(sql`
+    SELECT count(*)::int AS n
+      FROM bauth_member m
+      LEFT JOIN org_tombstones t ON t.org_id = m.organization_id
+     WHERE m.user_id = ${userId} AND m.role = 'owner' AND t.org_id IS NULL`);
+  return Number((rows as any[])[0]?.n ?? 0);
 }
 
 export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
@@ -156,6 +178,15 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Persistent volumes (flags.volumes_enabled) — gates the dashboard Volumes tab.
       volumesEnabled: volumesEnabled(auth.orgId, auth.role === 'admin'),
     };
+    // Org-creation allowance, so the sidebar can disable "+ Create organization"
+    // BEFORE the click instead of letting the user name an org and then eat a
+    // 409. Computed from the same helper POST /orgs enforces with, so the button
+    // state and the server's answer cannot drift apart. Admins are exempt there,
+    // and report as exempt here. API-key callers (no userId) can't create orgs at
+    // all, so they get null rather than a meaningless zero.
+    const orgLimit = auth.userId
+      ? { owned: await ownedOrgCount(auth.userId), cap: cfgNumber(K.MAX_ORGS_PER_USER), exempt: auth.role === 'admin' }
+      : null;
     return c.json({
       userId:       auth.userId ?? null,
       orgId:        auth.orgId,
@@ -168,6 +199,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       hasPassword,
       activeOrg,
       orgs,
+      orgLimit,
       features,
     });
   })
@@ -290,10 +322,36 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({ name: z.string().min(2).max(80) }).parse(await c.req.json());
     const id = `org_${ulid()}`;
     const slug = body.name.toLowerCase().replace(/[^a-z0-9-]+/g, '-').slice(0, 32) + '-' + ulid().slice(-6).toLowerCase();
-    await db.insert(bauthOrganization).values({ id, name: body.name, slug });
-    await db.insert(bauthMember).values({
-      id: `mem_${ulid()}`, organizationId: id, userId: auth.userId, role: 'owner',
+    // Per-user ceiling on LIVE owned orgs. Platform admins are exempt, matching
+    // every other limit gate in the product (spec caps, credit gate, spend gate).
+    //
+    // Count and insert share ONE transaction under an advisory lock keyed on the
+    // USER. Read-then-write on separate connections lets two concurrent creates
+    // each observe count = cap - 1, each conclude there is room, and both commit
+    // — which is exactly how a cap gets stepped past by a client that fires two
+    // requests, never mind a script. The lock key is the user id because the
+    // invariant is per-user; it does not contend with the per-ORG spend-cap lock.
+    const cap = cfgNumber(K.MAX_ORGS_PER_USER);
+    const exempt = auth.role === 'admin';
+    const overCap = await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'org-create:' + auth.userId}))`);
+      if (!exempt) {
+        const owned = await ownedOrgCount(auth.userId!, tx as any);
+        if (owned >= cap) return { owned, cap };
+      }
+      await tx.insert(bauthOrganization).values({ id, name: body.name, slug });
+      await tx.insert(bauthMember).values({
+        id: `mem_${ulid()}`, organizationId: id, userId: auth.userId!, role: 'owner',
+      });
+      return null;
     });
+    if (overCap) {
+      return c.json({
+        error: `You can have up to ${overCap.cap} organizations. Delete one to create another.`,
+        code: 'org_limit_reached',
+        owned: overCap.owned, cap: overCap.cap,
+      }, 409);
+    }
     // NO trial credit here, deliberately. The trial is granted once per
     // SIGNUP (the personal org, auth/index.ts user.create.after) — granting
     // on every created org would let one account farm $10 × N by looping
