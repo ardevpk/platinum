@@ -1001,23 +1001,7 @@ async function cycle(): Promise<void> {
   // run for weeks; see the function).
   await enforceIdleStop();
 
-  const archRows = await db.execute(sql`
-    UPDATE ${sandboxes}
-       SET state = 'archiving'
-     WHERE state = 'stopped'
-       AND deleted_at IS NULL
-       AND auto_archive_days > 0
-       AND COALESCE(stopped_at, created_at) < NOW() - (auto_archive_days || ' days')::INTERVAL
-     RETURNING id, host_id
-  `);
-  for (const row of (archRows as any[])) {
-    if (!row.host_id) continue;
-    await enqueueHostCommand({
-      hostId: row.host_id, sandboxId: row.id, op: 'sandbox.archive',
-      payload: { sandboxId: row.id },
-    });
-    console.log(`[reconciler] auto-archive: ${row.id}`);
-  }
+  await enforceAutoArchive();
 
   const delRows = await db.execute(sql`
     UPDATE ${sandboxes}
@@ -2015,6 +1999,64 @@ async function reconcileProvisioningRows(): Promise<void> {
 //   for > 3 min) gate that backstop so we never race an in-flight stateUpdate
 //   or a transient CP↔host blip.
 // Exported for the live restore-reaper repro harness (verify/restore-reaper-repro.ts).
+// Auto-archive sweep: stopped for auto_archive_days → queue sandbox.archive.
+// Extracted from cycle() for the same reason enforceIdleStop() was — the fence
+// that matters here is a SQL predicate (the per-host cap), and a source-only
+// check can't verify it. See reconciler.archivebackpressure.int.test.ts.
+export async function enforceAutoArchive(): Promise<void> {
+  // Bounded per host. The host executes at most 2 archives concurrently
+  // (archiveGate, the 2026-07-21 archive-storm fix), so an unbounded sweep just
+  // builds a queue the host can't drain: enqueue 250 and the tail waits ~2.5 h,
+  // blows sandbox.archive's 1800 s visibility timeout, gets re-enqueued by the
+  // stuck-command reaper, and burns max_attempts until it's marked failed. Every
+  // one of those is a healthy box that lands back in 'stopped' having done
+  // nothing — and the whole fleet's archive throughput goes to retry churn.
+  // Nothing capped this: the sweep flipped EVERY eligible row in one tick.
+  // Reproduced 2026-07-27 (254 enqueued at once) and throttled by hand.
+  //
+  // 4 = twice the gate, so a host always has the next archive ready the instant
+  // one finishes, and never a backlog deeper than a few minutes. Oldest-idle
+  // first, so a box can't starve behind newer ones; the rest are simply picked up
+  // on a later tick. Idle boxes are not urgent — steady drain beats a thundering
+  // herd. Hardcoded on purpose (no env knob for something with one right answer).
+  const archRows = await db.execute(sql`
+    WITH inflight AS (
+      SELECT host_id, COUNT(*) AS n
+        FROM ${hostCommands}
+       WHERE op = 'sandbox.archive'
+         AND status IN ('pending', 'in_progress')
+       GROUP BY host_id
+    ), eligible AS (
+      SELECT id, host_id,
+             ROW_NUMBER() OVER (
+               PARTITION BY host_id
+               ORDER BY COALESCE(stopped_at, created_at) ASC
+             ) AS rn
+        FROM ${sandboxes}
+       WHERE state = 'stopped'
+         AND deleted_at IS NULL
+         AND host_id IS NOT NULL
+         AND auto_archive_days > 0
+         AND COALESCE(stopped_at, created_at) < NOW() - (auto_archive_days || ' days')::INTERVAL
+    )
+    UPDATE ${sandboxes} s
+       SET state = 'archiving'
+      FROM eligible e
+      LEFT JOIN inflight i ON i.host_id = e.host_id
+     WHERE s.id = e.id
+       AND e.rn <= GREATEST(0, 4 - COALESCE(i.n, 0))
+     RETURNING s.id, s.host_id
+  `);
+  for (const row of (archRows as any[])) {
+    if (!row.host_id) continue;
+    await enqueueHostCommand({
+      hostId: row.host_id, sandboxId: row.id, op: 'sandbox.archive',
+      payload: { sandboxId: row.id },
+    });
+    console.log(`[reconciler] auto-archive: ${row.id}`);
+  }
+}
+
 export async function reconcileStuckTransitions(): Promise<void> {
   const rows = await db.execute(sql`
     WITH latest AS (
