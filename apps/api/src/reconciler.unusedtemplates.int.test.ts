@@ -25,7 +25,9 @@ const sbxIds: string[] = [];
 
 /** A template in `state`, created `daysOld` ago, optionally already used. */
 async function tpl(opts: { state?: string; daysOld?: number; usedAt?: boolean } = {}): Promise<string> {
-  const id = await makeTemplate(pg!, { orgId: ORG });
+  // No org needed: the sweep is org-agnostic (a never-used template is dead
+  // weight for every tenant), and the fixtures are cleaned up by id.
+  const id = await makeTemplate(pg!);
   tplIds.push(id);
   await pg!`UPDATE templates
                SET state = ${opts.state ?? 'ready'},
