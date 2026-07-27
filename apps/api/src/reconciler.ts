@@ -1002,6 +1002,7 @@ async function cycle(): Promise<void> {
   await enforceIdleStop();
 
   await enforceAutoArchive();
+  await reapNeverUsedTemplates();
 
   const delRows = await db.execute(sql`
     UPDATE ${sandboxes}
@@ -2054,6 +2055,53 @@ export async function enforceAutoArchive(): Promise<void> {
       payload: { sandboxId: row.id },
     });
     console.log(`[reconciler] auto-archive: ${row.id}`);
+  }
+}
+
+// Reap templates that were built and then never once used.
+//
+// Nothing did this. sweepUnusedSnapshotTemplates evicts SNAPSHOT templates from
+// host disk; the template rows themselves accumulated forever. On 2026-07-27 prod
+// held 253 ready templates of which 162 had NEVER booted a sandbox — 142 of them
+// `kortix-ppwarm-*`, from a prebake that bakes per project whether or not the
+// project ever runs here. Deleting 137 by hand reclaimed 1.1 TB, and three more
+// were queued within minutes of the cleanup. A manual sweep is not a fix when the
+// source keeps producing; without this the disk simply refills and we walk back
+// into the ENOSPC that started all of it.
+//
+// SAFETY — "never used" is deliberately strict, and this only ever deprecates:
+//   - last_used_at IS NULL: not "idle", NEVER used, not once.
+//   - AND no sandbox row has ever referenced it — belt and braces, since a very
+//     old row could predate last_used_at being written.
+//   - AND ready for > 7 days. Someone who builds a template and boots it a week
+//     later is untouched; someone who never boots it at all is not.
+//   - state='ready' only: never touch building (a live build) or failed.
+// It sets state='deprecated' and frees the name — the SAME transition
+// DELETE /v1/templates/:id performs, so disk reclaim runs through the proven
+// host-eviction + cas-gc path rather than anything new. The row survives for
+// billing/audit, and the template can simply be rebuilt under its old name.
+//
+// BOUNDED per tick, for the reason today taught us the hard way: an unbounded
+// sweep enqueued 254 archives against a gate of 2 and turned healthy work into
+// retry churn. 20 per tick drains a large backlog within minutes at a 10 s cycle
+// while never handing the hosts more eviction than they can absorb.
+export async function reapNeverUsedTemplates(): Promise<void> {
+  const rows = await db.execute(sql`
+    UPDATE templates t
+       SET state = 'deprecated',
+           name  = t.name || '__unused_' || substr(t.id, 5, 8)
+     WHERE t.id IN (
+       SELECT id FROM templates
+        WHERE state = 'ready'
+          AND last_used_at IS NULL
+          AND created_at < NOW() - INTERVAL '7 days'
+          AND NOT EXISTS (SELECT 1 FROM ${sandboxes} s WHERE s.template_id = templates.id)
+        ORDER BY created_at ASC
+        LIMIT 20)
+    RETURNING t.id, t.name, t.org_id`) as any[];
+  if (rows.length) {
+    console.log(`[reconciler] reaped ${rows.length} never-used template(s) (ready >7d, never booted): ` +
+      rows.map(r => r.name).join(', '));
   }
 }
 
