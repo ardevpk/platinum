@@ -56,7 +56,7 @@ import { sql } from 'drizzle-orm';
 import { getStripe } from './stripe';
 import { applyCreditAdjustment } from './credits';
 import { maybeEvaluateOrg } from './tierUpgrade';
-import { billingAudit, getOrderBySession, markOrderState, type BillingOrder } from './billingOrders';
+import { billingAudit, getOrderBySession, markOrderState, markRefundRequestState, type BillingOrder } from './billingOrders';
 
 /**
  * Thrown when a refund/dispute cannot be attributed to an org. The webhook lets
@@ -302,6 +302,16 @@ export async function handleRefund(event: any): Promise<void> {
   // must not move the balance — a failed refund the customer never received
   // would otherwise be clawed back from them.
   if (refund.status !== 'succeeded') {
+    // Bookkeeping only, never money: if an operator issued this refund from the
+    // panel, its request row is still sitting at 'pending' from claim time.
+    // A refund that Stripe went on to FAIL or CANCEL has to stop reading as
+    // in-flight, or the panel shows a refund that will never arrive.
+    if (refund.status === 'failed' || refund.status === 'canceled') {
+      await markRefundRequestState(refundId, 'failed', {
+        code: typeof refund.status === 'string' ? refund.status : null,
+        message: typeof refund.failure_reason === 'string' ? refund.failure_reason : null,
+      });
+    }
     console.log(`[refunds] ${event.type} ${refundId} status=${refund.status} — no clawback yet`);
     return;
   }
@@ -429,6 +439,12 @@ export async function handleRefund(event: any): Promise<void> {
     },
     status: adj.applied ? 'ok' : 'denied',
   });
+  // The refund has settled and its credit is clawed back. If this refund was
+  // issued from the admin panel, close its request row out — this is the ONLY
+  // path that runs for a refund created 'pending' on a slow rail and settled by
+  // Stripe hours later, so without it that row reads 'pending' forever.
+  await markRefundRequestState(refundId, 'succeeded');
+
   console.log(
     `[refunds] ${event.type} ${refundId} org=${res.orgId} −${clawback}µ$ (cash ${refund.amount}¢) ` +
     `applied=${adj.applied} balance=${adj.balanceMicros}µ$ via=${res.via}/${basis.via}`,
