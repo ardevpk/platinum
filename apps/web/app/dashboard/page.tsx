@@ -4457,7 +4457,14 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged }) {
             else toast.success('Card added.');
           })
       : api.post('/v1/billing/payment-methods/sync', {}, { quiet: true })
-          .then(() => toast.success('Card added.'));
+          // Without a session id we reconcile the whole customer, so we cannot
+          // name which card is new — but we can at least not claim success when
+          // the org still has none. The webhook may yet land, so this reads as a
+          // delay rather than a failure.
+          .then((r) => {
+            if (!Number(r?.total)) toast.info('Card saved. It will appear here shortly.');
+            else toast.success('Card added.');
+          });
     done
       // The webhook records the card either way, so a failure here is a display
       // delay, not a lost card. Say that instead of claiming failure.
@@ -4653,8 +4660,14 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged }) {
     if (!id) return;
     const ok = await confirm({
       title: 'Remove this card?',
+      // Warn ONLY when removing this card really would switch auto top-up off:
+      // it is the card auto top-up charges, or it is the org's LAST card — and
+      // auto top-up is actually on. `cardRows.length` was the wrong count here:
+      // it is the current PAGE, so an org with six cards sitting on page two was
+      // told every removal would disable auto top-up. And with auto top-up off
+      // there is nothing to switch off, so the sentence was simply untrue.
       body: cardLabel(pm) + ' is removed from this organization.'
-        + (isAtCard(pm) || cardRows.length === 1
+        + (atCfg?.enabled && (isAtCard(pm) || cardTotal === 1)
           ? '\n\nAuto top-up charges this card, so removing it switches auto top-up OFF. Add another card and turn it back on.'
           : ''),
       confirmWord: 'remove', confirmLabel: 'Remove card', danger: true,
