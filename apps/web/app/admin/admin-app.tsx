@@ -1397,7 +1397,22 @@ const CommandsTab = ({ token }) => {
               <td class="text-zinc-200 font-mono">${c.op}</td>
               <td class="text-zinc-400 font-mono">${c.sandboxId?.slice(0, 22) || '—'}</td>
               <td class="text-zinc-400 font-mono">${c.hostId?.slice(0, 12) || '—'}</td>
-              <td><${Badge} state=${c.status} /></td>
+              <td>
+                <${Badge} state=${c.status} />
+                ${/* A build's elapsed time alone can't tell "working" from "wedged" —
+                      a healthy template build runs ~5 min (p50 292s, max 497s). The
+                      phase plus seconds-since-last-output does tell you: a live build
+                      sits near 0s and a stalled one climbs. Only rendered when the
+                      join produced something, so non-build rows are untouched. */
+                  c.progressPhase && c.status === 'in_progress' ? html`
+                  <div class="text-[10px] text-zinc-500 mt-0.5 whitespace-nowrap">
+                    ${c.progressPhase}
+                    ${typeof c.progressIdleS === 'number' ? html`
+                      <span class=${c.progressIdleS > 120 ? 'text-amber-400' : 'text-zinc-600'}>
+                        · ${c.progressIdleS > 120 ? `silent ${c.progressIdleS}s` : `live ${c.progressIdleS}s`}
+                      </span>` : ''}
+                  </div>` : ''}
+              </td>
               <td class="text-red-400">${c.errorMessage || ''}</td>
             </tr>`)}</tbody>
         </table></div>`}
