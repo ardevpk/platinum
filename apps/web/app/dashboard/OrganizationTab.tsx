@@ -16,7 +16,9 @@ import { PlanPanel } from './PlanPanel';
 // ── shared shapes (mirror what page.tsx already provides) ──────────────────
 export type OrgApi = {
   get: (path: string, opts?: unknown) => Promise<any>;
-  post: (path: string, body?: unknown) => Promise<any>;
+  // The third arg is page.tsx's per-call options (e.g. `{ quiet: true }` to
+  // suppress the automatic error toast); it was missing from this signature.
+  post: (path: string, body?: unknown, opts?: unknown) => Promise<any>;
   patch: (path: string, body?: unknown) => Promise<any>;
   put: (path: string, raw?: unknown) => Promise<any>;
   del: (path: string) => Promise<any>;
@@ -730,6 +732,70 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
   // Create org now lives in the sidebar org-switcher; joining is via a shared
   // invite link handled on load — so the old createOrg/joinOrg handlers are gone.
 
+  // ── rename / delete (owner only) ──────────────────────────────────────────
+  // Both go through the better-auth organization plugin rather than a /v1 route:
+  // the plugin already carries the guards we want (permission check, the
+  // reserved-metadata assertion, and the soft-delete hook that writes the
+  // tombstone instead of dropping the row).
+  const [renaming, setRenaming] = useState(false);
+  const [draftName, setDraftName] = useState('');
+  const [renameBusy, setRenameBusy] = useState(false);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+
+  const startRename = useCallback(() => {
+    setDraftName(activeOrg?.name ?? '');
+    setRenaming(true);
+  }, [activeOrg?.name]);
+
+  const submitRename = useCallback(async () => {
+    const name = draftName.trim();
+    if (!activeOrg || !name || name === activeOrg.name) { setRenaming(false); return; }
+    setRenameBusy(true);
+    try {
+      await api.post('/api/auth/organization/update', {
+        organizationId: activeOrg.id,
+        data: { name },
+      });
+      setRenaming(false);
+      toast.success('Organization renamed');
+      onRefreshMe?.();          // sidebar + header read the name from /me
+    } catch (e: any) {
+      toast.error(String(e?.message || e));
+    } finally { setRenameBusy(false); }
+  }, [api, activeOrg, draftName, toast, onRefreshMe]);
+
+  const deleteOrg = useCallback(async () => {
+    if (!activeOrg) return;
+    // Deleting the only org would strand the session with nowhere to land, so
+    // the button is disabled in that case and this is just belt-and-braces.
+    const others = orgs.filter((o) => o.id !== activeOrg.id);
+    if (others.length === 0) {
+      toast.error('You need at least one other organization before deleting this one');
+      return;
+    }
+    if (!await confirm({
+      title: `Delete ${activeOrg.name}?`,
+      body: 'The organization is deactivated immediately: it stops billing and no one can use it or its sandboxes again. Its billing and audit records are retained, so this is not an erasure. You cannot undo this.',
+      confirmLabel: 'Delete organization',
+      danger: true,
+    })) return;
+    setDeleteBusy(true);
+    try {
+      // 200 + { archived: true } is the documented success shape — the plugin's
+      // delete hook throws APIError('OK') to stop the hard row delete, so this
+      // resolves rather than rejecting.
+      await api.post('/api/auth/organization/delete', { organizationId: activeOrg.id });
+      // The session still points at the org we just archived, where every write
+      // 410s. Move to another one before refreshing, or the dashboard comes back
+      // up inside a dead tenant.
+      await api.post('/v1/auth/orgs/switch', { orgId: others[0].id }, { quiet: true });
+      toast.success(`${activeOrg.name} deleted`);
+      onAuthedAtBump?.();
+    } catch (e: any) {
+      toast.error(String(e?.message || e));
+    } finally { setDeleteBusy(false); }
+  }, [api, activeOrg, orgs, confirm, toast, onAuthedAtBump]);
+
   return (
     <>
       {/* Glowing invitations banner — appears whenever the current user has
@@ -770,17 +836,42 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
         </div>
       )}
 
-      {/* Header — active org + your access + quota. Read-only on purpose:
-          switching orgs happens in the sidebar account dropdown only. */}
+      {/* Header — active org + your access + quota. Switching orgs still happens
+          in the sidebar account dropdown only; renaming, leaving and deleting the
+          active org live here. */}
       {showOrg && (
       <Card>
         <div className="flex items-start justify-between gap-4">
           <div className="min-w-0">
             <div className="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">Active organization</div>
-            <div className="flex items-center gap-2">
-              <span className="text-[16px] text-zinc-100 truncate max-w-[18rem]">{activeOrg?.name ?? '—'}</span>
-              {activeOrg?.personal && <span className="text-[10px] text-zinc-600 uppercase tracking-wider">personal</span>}
-            </div>
+            {renaming ? (
+              <form
+                className="flex items-center gap-2"
+                onSubmit={(e) => { e.preventDefault(); void submitRename(); }}
+              >
+                <input
+                  autoFocus
+                  value={draftName}
+                  onChange={(e) => setDraftName(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Escape') setRenaming(false); }}
+                  maxLength={80}
+                  aria-label="Organization name"
+                  className="input text-[15px] py-0.5 max-w-[18rem]"
+                />
+                <button type="submit" disabled={renameBusy || !draftName.trim()} className="btn-primary text-[12px]">
+                  {renameBusy ? 'Saving…' : 'Save'}
+                </button>
+                <button type="button" onClick={() => setRenaming(false)} className="btn-ghost text-[12px]">Cancel</button>
+              </form>
+            ) : (
+              <div className="flex items-center gap-2">
+                <span className="text-[16px] text-zinc-100 truncate max-w-[18rem]">{activeOrg?.name ?? '—'}</span>
+                {activeOrg?.personal && <span className="text-[10px] text-zinc-600 uppercase tracking-wider">personal</span>}
+                {isOwner && activeOrg && (
+                  <button onClick={startRename} className="btn-ghost text-[12px] text-zinc-400 hover:text-zinc-200">rename</button>
+                )}
+              </div>
+            )}
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <span className="text-[10px] uppercase tracking-wider text-zinc-600">your access</span>
@@ -834,7 +925,11 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
         {/* Leave — available to everyone, because being unable to walk out of an
             org without asking its owner is not a state anyone should be in. The
             last owner is blocked (it would orphan the org), and that is also
-            what keeps you inside your own personal org. */}
+            what keeps you inside your own personal org.
+
+            Sits above Delete deliberately: leaving is the far commoner intent,
+            and the two read as a pair — leave takes you out, delete takes the
+            org out for everyone. */}
         {activeOrg && (
           <div className="mt-4 pt-4 border-t border-zinc-900 flex items-center justify-between gap-4">
             <div className="min-w-0">
@@ -851,6 +946,28 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
               className="btn-ghost text-[12px] text-red-400 hover:text-red-300 shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               {leaveBusy ? 'Leaving…' : 'Leave'}
+            </button>
+          </div>
+        )}
+
+        {/* Delete — owner only, and never the last org: archiving the one org
+            you're left in would park the session somewhere every write 410s. */}
+        {isOwner && activeOrg && (
+          <div className="mt-4 pt-4 border-t border-zinc-900 flex items-center justify-between gap-4">
+            <div className="min-w-0">
+              <div className="text-[11px] uppercase tracking-wider text-zinc-500">Delete organization</div>
+              <div className="text-[11px] text-zinc-600 mt-0.5">
+                {orgs.length <= 1
+                  ? 'You need at least one other organization before deleting this one.'
+                  : 'Deactivates it for everyone. Billing and audit records are retained.'}
+              </div>
+            </div>
+            <button
+              onClick={deleteOrg}
+              disabled={deleteBusy || orgs.length <= 1}
+              className="btn-ghost text-[12px] text-red-400 hover:text-red-300 shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              {deleteBusy ? 'Deleting…' : 'Delete'}
             </button>
           </div>
         )}
