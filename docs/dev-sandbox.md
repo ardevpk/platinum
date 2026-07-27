@@ -15,6 +15,34 @@ This is the inverse of [AI agents](agents.md). There, an agent on your laptop dr
 - A coding agent that can spawn **child sandboxes** for heavy work.
 - One scoped credential, so the agent cannot touch anything else you own.
 
+## Build the template
+
+Do this once. `debian-dev` is **not** built in — templates are private to the
+organization that built them, so a name someone else used is not a name you have.
+Skipping this step is why `-t debian-dev` comes back as "template not found".
+
+It carries what the rest of this page assumes: `tmux` (Tabs needs it for
+terminals that survive a browser close), git, a couple of language runtimes, and
+Claude Code.
+
+```bash
+pt api POST /v1/templates/from-spec -d '{
+  "name": "debian-dev",
+  "base_image": "docker.io/library/debian:12",
+  "default_cpu": 2, "default_ram_mb": 6144, "default_disk_gb": 20,
+  "size_mb": 5120,
+  "steps": [{"op": "run", "cmd": "export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y --no-install-recommends tmux git curl ca-certificates less nano ripgrep openssh-client python3 nodejs npm && (npm install -g @anthropic-ai/claude-code || true) && apt-get clean && rm -rf /var/lib/apt/lists/*"}]
+}'
+```
+
+The build runs in the background — `building` → `ready`, a few minutes on a cold
+base image. Watch it with `pt template list`, and boot nothing until it is
+`ready`.
+
+Change the step list to taste; it is an ordinary template. Add a Rust toolchain,
+swap `nodejs` for a specific version, whatever your work needs. Just keep `tmux`
+if you want Tabs.
+
 ## Create the sandbox
 
 Give it real resources. A coding agent plus a language toolchain needs headroom.
