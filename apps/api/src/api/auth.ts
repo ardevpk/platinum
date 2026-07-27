@@ -104,12 +104,15 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       providers = [...new Set((accts as any[]).map(r => r.provider_id).filter(Boolean))];
       hasPassword = (accts as any[]).some(r => r.provider_id === 'credential' && r.has_pw);
       // Every org the caller is a member of — one round-trip so the sidebar
-      // dropdown populates without N+1.
+      // dropdown populates without N+1. Archived orgs are excluded here for the
+      // same reason as GET /orgs above: the row outlives the delete on purpose,
+      // so it has to be filtered out or it never leaves the switcher.
       const rows = await db.execute<any>(sql`
         SELECT o.id, o.name, o.slug, m.role
           FROM bauth_organization o
           JOIN bauth_member m ON m.organization_id = o.id
-         WHERE m.user_id = ${auth.userId}
+          LEFT JOIN org_tombstones t ON t.org_id = o.id
+         WHERE m.user_id = ${auth.userId} AND t.org_id IS NULL
          ORDER BY o.created_at`);
       orgs = (rows as any[]).map(r => ({
         id: r.id, name: r.name, slug: r.slug, role: r.role,
@@ -244,11 +247,16 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/orgs', async (c) => {
     const auth = c.get('auth');
     if (!auth.userId) return c.json([]);  // API-key callers get no org list
+    // Archived orgs are filtered out. Deletion is a soft delete (the row must
+    // survive for org_tombstones' FK and the retained billing/audit trail), so
+    // without this join a deleted org stays in the sidebar forever, still
+    // switchable, answering 410 to every write.
     const rows = await db.execute<any>(/* eslint-disable */ /* sql */ require('drizzle-orm').sql`
       SELECT o.id, o.name, o.slug, m.role AS my_role, o.created_at
         FROM bauth_organization o
         JOIN bauth_member m ON m.organization_id = o.id
-       WHERE m.user_id = ${auth.userId}
+        LEFT JOIN org_tombstones t ON t.org_id = o.id
+       WHERE m.user_id = ${auth.userId} AND t.org_id IS NULL
        ORDER BY o.created_at`);
     return c.json(rows as any[]);
   })
@@ -302,6 +310,12 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       eq(bauthMember.userId, auth.userId!),
     )).limit(1);
     if (!m) return c.json({ error: 'not a member of that org' }, 403);
+    // Membership survives a soft delete, so the check above still passes for an
+    // archived org. Refuse it explicitly: landing there parks the session in a
+    // tenant that reads fine but 410s every write, with no clear way back.
+    if (await isOrgTombstoned(body.orgId)) {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
     await db.update(bauthSession).set({ activeOrganizationId: body.orgId })
       .where(eq(bauthSession.id, auth.sessionId));
     return c.json({ ok: true, orgId: body.orgId });
