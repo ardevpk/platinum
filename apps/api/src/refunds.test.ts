@@ -37,6 +37,8 @@ const state: any = {
   audits: [] as any[],
   order: null as any,
   markCalls: [] as any[],
+  // [refundId, state, failureCode] for every markRefundRequestState call.
+  refundRequestStates: [] as any[],
   chargeRetrieve: null as null | ((id: string) => Promise<any>),
   piRetrieve: null as null | ((id: string) => Promise<any>),
   sessionList: null as null | ((args: any) => Promise<any>),
@@ -113,6 +115,13 @@ mock.module('./billingOrders', () => ({
   billingAudit: async (row: any) => { state.audits.push(row); },
   getOrderBySession: async (id: string) => (state.order?.stripeSessionId === id ? state.order : null),
   markOrderState: async (id: string, s: string) => { state.markCalls.push([id, s]); return true; },
+  // Bookkeeping only — it closes out an operator-issued refund's request row so
+  // a slow-rail refund settled by webhook stops reading 'pending'. Captured
+  // rather than ignored so the assertions below can pin WHEN it fires: a refund
+  // that did not succeed must never mark its request row done.
+  markRefundRequestState: async (id: string, s: string, failure?: any) => {
+    state.refundRequestStates.push([id, s, failure?.code ?? null]);
+  },
 }));
 
 mock.module('./stripe', () => ({
@@ -135,6 +144,7 @@ beforeEach(() => {
   state.audits = [];
   state.order = null;
   state.markCalls = [];
+  state.refundRequestStates = [];
   state.chargeRetrieve = null;
   state.piRetrieve = null;
   state.sessionList = null;
@@ -218,6 +228,31 @@ test('pending / failed / canceled refunds move NO money', async () => {
     await handleRefund(refundEvent({ status }));
     expect(state.adjustCalls).toHaveLength(0);
   }
+});
+
+// An operator-issued refund's request row is written 'pending' at claim time and
+// is only ever advanced by whoever learns the terminal status. For a refund on a
+// slow rail that is the WEBHOOK, hours later — so these two assertions are what
+// stop the panel showing an in-flight refund that has already resolved.
+test('a SETTLED refund closes out its request row', async () => {
+  resolvableViaLedger();
+  await handleRefund(refundEvent({ id: 're_slow' }));
+  expect(state.refundRequestStates).toEqual([['re_slow', 'succeeded', null]]);
+});
+
+test('a FAILED refund marks the request row failed, and still moves no money', async () => {
+  resolvableViaLedger();
+  await handleRefund(refundEvent({ id: 're_bad', status: 'failed', failure_reason: 'expired_or_canceled_card' }));
+  expect(state.adjustCalls).toHaveLength(0);
+  expect(state.refundRequestStates).toEqual([['re_bad', 'failed', 'failed']]);
+});
+
+test('a still-PENDING refund leaves its request row alone', async () => {
+  resolvableViaLedger();
+  await handleRefund(refundEvent({ id: 're_wait', status: 'pending' }));
+  // Neither settled nor dead: writing anything here would be a guess, and
+  // 'pending' is already what the row says.
+  expect(state.refundRequestStates).toHaveLength(0);
 });
 
 test('a refund with no id is ignored', async () => {

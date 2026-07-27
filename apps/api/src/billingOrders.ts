@@ -259,3 +259,48 @@ export async function billingAudit(row: {
     console.warn(`[billing-audit] write failed for ${row.action}: ${e?.message ?? e}`);
   }
 }
+
+/**
+ * Advance an operator-issued refund request to what Stripe now says about it.
+ *
+ * WHY THIS LIVES HERE AND NOT IN payments.ts: the caller that most needs it is
+ * the WEBHOOK path in refunds.ts, and payments.ts already imports refunds.ts —
+ * putting it there would close an import cycle. This module is already the
+ * shared writer both sides depend on.
+ *
+ * The gap it closes: billing_refund_requests used to be written once at claim
+ * time and updated only by the same in-process call that wrote it. So a refund
+ * on a slow rail (created 'pending', settled by Stripe hours later) left its row
+ * reading 'pending' FOREVER, and a clawback that only landed via webhook was
+ * invisible in the panel. Anything that learns a refund's terminal status now
+ * reports it back here, whichever path got there first.
+ *
+ * Keyed on stripe_refund_id, so it is a no-op for refunds issued outside this
+ * panel (dashboard refunds have no request row) and for a row that never reached
+ * Stripe. Never throws: a bookkeeping update must not turn a settled refund into
+ * a Stripe retry.
+ */
+export async function markRefundRequestState(
+  stripeRefundId: string,
+  state: 'succeeded' | 'failed' | 'pending',
+  failure?: { code?: string | null; message?: string | null },
+): Promise<void> {
+  if (!stripeRefundId) return;
+  try {
+    await db.execute(sql`
+      UPDATE billing_refund_requests
+         SET state = ${state},
+             failure_code    = ${failure?.code ?? null},
+             failure_message = ${failure?.message ? String(failure.message).slice(0, 1000) : null},
+             updated_at = now()
+       WHERE stripe_refund_id = ${stripeRefundId}
+         -- Never drag a row BACKWARDS out of a terminal state. Stripe can
+         -- redeliver an older event after a newer one, and a redelivered
+         -- 'pending' must not un-settle a refund we already recorded as done.
+         AND state <> ${state}
+         AND NOT (state IN ('succeeded', 'failed') AND ${state} = 'pending')
+    `);
+  } catch (e: any) {
+    console.warn(`[billing] refund-request state sync failed for ${stripeRefundId}: ${e?.message ?? e}`);
+  }
+}

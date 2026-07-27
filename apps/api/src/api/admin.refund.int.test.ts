@@ -44,6 +44,13 @@ const stripeState = {
   // refund instead of creating a second one. Modelled here because the endpoint
   // depends on it as its second line of defence.
   byKey: new Map<string, any>(),
+  // Every refund Stripe holds, keyed by PaymentIntent — what refunds.list sees.
+  // The resume path reads this to answer "did my stalled attempt actually go
+  // through?", so it has to reflect what create() did.
+  byPi: new Map<string, any[]>(),
+  // Set to simulate Stripe being unreadable during a resume: the code must
+  // REFUSE to re-drive rather than risk a duplicate refund.
+  listThrows: null as null | string,
 };
 
 let refundSeq = 0;
@@ -72,7 +79,10 @@ mock.module('../stripe', () => ({
     },
     checkout: { sessions: { list: async () => ({ data: [] }), retrieve: async (id: string) => ({ id }) } },
     refunds: {
-      list: async () => ({ data: [] }),
+      list: async (a: any) => {
+        if (stripeState.listThrows) throw new Error(stripeState.listThrows);
+        return { data: stripeState.byPi.get(a?.payment_intent) ?? [] };
+      },
       create: async (params: any, options: any) => {
         if (stripeState.createThrows) {
           const e: any = new Error(stripeState.createThrows.message);
@@ -94,6 +104,9 @@ mock.module('../stripe', () => ({
           metadata: params.metadata ?? {},
         };
         if (key) stripeState.byKey.set(key, refund);
+        const held = stripeState.byPi.get(params.payment_intent) ?? [];
+        held.push(refund);
+        stripeState.byPi.set(params.payment_intent, held);
         stripeState.amountRefunded += params.amount;
         return refund;
       },
@@ -145,6 +158,8 @@ beforeEach(() => {
   stripeState.refundStatus = 'succeeded';
   stripeState.refundsCreated = [];
   stripeState.byKey.clear();
+  stripeState.byPi.clear();
+  stripeState.listThrows = null;
 });
 
 /** An org holding one $500 purchase that granted $600 of credit. */
@@ -295,7 +310,10 @@ dbTest('the same key twice issues exactly ONE refund and one clawback', async ()
   // applied:false means the claim row already existed — this call did NOT reach
   // Stripe and did NOT move the ledger.
   expect(b2.applied).toBe(false);
-  expect(b2.message).toContain('already requested');
+  // "already ISSUED", not "already requested": a claim that was requested but
+  // never issued is now a resumable case, so the two must not share wording.
+  expect(b2.message).toContain('already issued');
+  expect(b2.resumed).toBeUndefined();
 
   expect(stripeState.refundsCreated.length).toBe(1);
   expect((await requests(pi)).length).toBe(1);
@@ -322,6 +340,174 @@ dbTest('an Idempotency-Key header is accepted and beats the body field', async (
   });
   expect(r.status).toBe(200);
   expect(stripeState.refundsCreated[0].options.idempotencyKey).toBe(`refund:${pi}:from-header`);
+});
+
+// ── the crash window: a claim written, then the process died ──────────────
+//
+// The claim row is written BEFORE the Stripe call — that ordering is what stops
+// two operators racing into two real refunds. It also opens a window: if the
+// process dies in it, the row sits 'pending' with no refund id, and from the row
+// alone there is no way to tell whether Stripe was never called, answered into a
+// dropped connection, or answered fine before we could record it. Those three
+// differ by whether the CUSTOMER HAS THEIR MONEY, so the retry must ask Stripe
+// rather than guess.
+
+/** A claim row exactly as a process that died before the Stripe call left it. */
+async function stallClaim(org: string, pi: string, key: string, amountCents = 10_000) {
+  const id = 'rr_stall_' + Math.random().toString(36).slice(2, 10);
+  await pg!`INSERT INTO billing_refund_requests
+      (id, org_id, payment_intent_id, amount_cents, currency, state, reason,
+       stripe_reason, idempotency_key, actor_id, actor_type, created_at, updated_at)
+    VALUES (${id}, ${org}, ${pi}, ${amountCents}, 'usd', 'pending', 'stalled attempt',
+            'requested_by_customer', ${`refund:${pi}:${key}`}, 'usr_admin_test', 'admin', now(), now())`;
+  return id;
+}
+
+dbTest('a claim that never reached Stripe is RESUMED, not reported as done', async () => {
+  const { org, pi } = await seedPurchase();
+  const stalled = await stallClaim(org, pi, 'stalled-1');
+
+  // Stripe holds nothing for this payment: the first attempt died before the
+  // call. The old behaviour returned "already requested — no second refund was
+  // issued", which left the customer unrefunded while telling the operator it
+  // was handled, and the row permanently blocked the refund it existed to guard.
+  const r = await post(admin, `/internal/admin/payments/${pi}/refund`,
+    { amount_usd: 100, reason: 'retry after crash', idempotency_key: 'stalled-1' });
+  expect(r.status).toBe(200);
+  const body = await r.json() as any;
+  expect(body.applied).toBe(true);
+  expect(body.resumed).toBe(true);
+  expect(body.state).toBe('succeeded');
+  expect(body.clawback.applied).toBe(true);
+
+  // Exactly ONE refund exists, and it finished the ORIGINAL claim row rather
+  // than opening a second one.
+  expect(stripeState.refundsCreated.length).toBe(1);
+  const rows = await requests(pi);
+  expect(rows.length).toBe(1);
+  expect(rows[0].id).toBe(stalled);
+  expect(rows[0].state).toBe('succeeded');
+  expect(rows[0].stripe_refund_id).toBe(body.refund_id);
+  // The credit moved: $100 of a $500/$600 pack is $120 of credit.
+  expect(await balance(org)).toBe(600_000_000 - 120_000_000);
+});
+
+dbTest('a claim whose refund DID reach Stripe is adopted, never duplicated', async () => {
+  const { org, pi } = await seedPurchase();
+  const stalled = await stallClaim(org, pi, 'stalled-2');
+  // The first attempt reached Stripe and the answer was lost on the way back.
+  // Stripe therefore already holds a refund stamped with our request id.
+  stripeState.byPi.set(pi, [{
+    id: 're_already_there', status: 'succeeded', amount: 10_000, currency: 'usd',
+    charge: 'ch_' + pi, payment_intent: pi, reason: 'requested_by_customer',
+    metadata: { platinum_request_id: stalled },
+  }]);
+
+  const r = await post(admin, `/internal/admin/payments/${pi}/refund`,
+    { amount_usd: 100, reason: 'retry after crash', idempotency_key: 'stalled-2' });
+  expect(r.status).toBe(200);
+  const body = await r.json() as any;
+  expect(body.resumed).toBe(true);
+  expect(body.refund_id).toBe('re_already_there');
+  // THE assertion. Adoption is what keeps this safe once Stripe's ~24h
+  // idempotency-key window has closed: re-driving the create then would issue a
+  // SECOND real refund, which is the exact failure the claim row exists to stop.
+  expect(stripeState.refundsCreated.length).toBe(0);
+  // …and the clawback for the money that really did move now lands.
+  expect(body.clawback.applied).toBe(true);
+  expect(await balance(org)).toBe(600_000_000 - 120_000_000);
+  expect((await requests(pi))[0].state).toBe('succeeded');
+});
+
+dbTest('a resume REFUSES to re-drive when Stripe cannot be read', async () => {
+  const { org, pi } = await seedPurchase();
+  await stallClaim(org, pi, 'stalled-3');
+  stripeState.listThrows = 'connection reset';
+
+  const r = await post(admin, `/internal/admin/payments/${pi}/refund`,
+    { amount_usd: 100, reason: 'retry during outage', idempotency_key: 'stalled-3' });
+  // Guessing here means either stranding the customer or double-refunding them.
+  expect(r.status).toBe(502);
+  expect((await r.json() as any).code).toBe('stripe_unavailable');
+  expect(stripeState.refundsCreated.length).toBe(0);
+  expect(await balance(org)).toBe(600_000_000);
+  expect((await requests(pi))[0].state).toBe('pending');   // still resumable
+});
+
+dbTest('a resume replays the ORIGINAL terms, not the retry caller’s', async () => {
+  const { org, pi } = await seedPurchase();
+  await stallClaim(org, pi, 'stalled-4', 25_000);          // the claim was for $250
+
+  // The retry asks for $10. One idempotency key must always mean one refund, so
+  // the stored claim wins — otherwise the same key would name two different
+  // refunds depending on who retried.
+  const r = await post(admin, `/internal/admin/payments/${pi}/refund`,
+    { amount_usd: 10, reason: 'different amount on retry', idempotency_key: 'stalled-4' });
+  expect(r.status).toBe(200);
+  const body = await r.json() as any;
+  expect(body.amount_cents).toBe(25_000);
+  expect(stripeState.refundsCreated[0].params.amount).toBe(25_000);
+});
+
+dbTest('a FAILED attempt says to use a new key instead of silently doing nothing', async () => {
+  const { pi } = await seedPurchase();
+  stripeState.createThrows = { message: 'insufficient funds', code: 'balance_insufficient' };
+  const first = await post(admin, `/internal/admin/payments/${pi}/refund`,
+    { amount_usd: 100, reason: 'will fail', idempotency_key: 'failed-retry' });
+  expect(first.status).toBe(502);
+
+  // Retrying under the SAME key cannot work — Stripe replays the original
+  // response for a key it has seen — so the operator is told to mint a new one
+  // rather than being left clicking a button that can never succeed.
+  stripeState.createThrows = null;
+  const second = await post(admin, `/internal/admin/payments/${pi}/refund`,
+    { amount_usd: 100, reason: 'will fail', idempotency_key: 'failed-retry' });
+  expect(second.status).toBe(200);
+  const body = await second.json() as any;
+  expect(body.applied).toBe(false);
+  expect(body.state).toBe('failed');
+  expect(body.message).toContain('NEW idempotency key');
+  expect(stripeState.refundsCreated.length).toBe(0);
+});
+
+dbTest('a settled webhook closes out a request row left PENDING on a slow rail', async () => {
+  const { org, pi } = await seedPurchase();
+  stripeState.refundStatus = 'pending';
+  const r = await post(admin, `/internal/admin/payments/${pi}/refund`,
+    { amount_usd: 100, reason: 'slow rail', idempotency_key: 'slowrail-1' });
+  const body = await r.json() as any;
+  expect(body.state).toBe('pending');
+  expect((await requests(pi))[0].state).toBe('pending');
+  expect(await balance(org)).toBe(600_000_000);            // no money moved yet
+
+  // Hours later Stripe settles it and sends refund.updated. Before this fix the
+  // clawback landed but the request row read 'pending' forever, so the panel
+  // showed an in-flight refund that had already completed.
+  const { handleRefund } = await import('../refunds');
+  await handleRefund({
+    id: 'evt_slowrail', type: 'refund.updated',
+    data: { object: { ...stripeState.byKey.get(`refund:${pi}:slowrail-1`), status: 'succeeded' } },
+  });
+  expect((await requests(pi))[0].state).toBe('succeeded');
+  expect(await balance(org)).toBe(600_000_000 - 120_000_000);
+});
+
+dbTest('a webhook-FAILED refund stops the row reading as in-flight', async () => {
+  const { org, pi } = await seedPurchase();
+  stripeState.refundStatus = 'pending';
+  await post(admin, `/internal/admin/payments/${pi}/refund`,
+    { amount_usd: 100, reason: 'rail rejects it later', idempotency_key: 'slowrail-2' });
+
+  const { handleRefund } = await import('../refunds');
+  await handleRefund({
+    id: 'evt_slowfail', type: 'refund.updated',
+    data: { object: { ...stripeState.byKey.get(`refund:${pi}:slowrail-2`), status: 'failed', failure_reason: 'expired_or_canceled_card' } },
+  });
+  const [row] = await requests(pi);
+  expect(row.state).toBe('failed');
+  expect(row.failure_message).toBe('expired_or_canceled_card');
+  // A refund the customer never received must never be clawed back from them.
+  expect(await balance(org)).toBe(600_000_000);
 });
 
 // ── failure handling ──────────────────────────────────────────────────────

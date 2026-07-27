@@ -573,6 +573,8 @@ export interface IssueRefundResult {
   org_id: string;
   /** Whether the clawback landed inline, and what it did. */
   clawback: { applied: boolean; error: string | null };
+  /** True when this finished a claim a previous attempt left stalled. */
+  resumed?: boolean;
   message?: string;
 }
 
@@ -660,58 +662,134 @@ export async function issueRefund(args: IssueRefundArgs): Promise<IssueRefundRes
   `) as any[];
 
   if (!claimed.length) {
-    // Someone (or some retry) already asked for exactly this. Report what that
-    // request did instead of issuing a second refund.
+    // This exact key was already claimed. What that means depends ENTIRELY on how
+    // far the first attempt got, and the two cases need opposite responses.
     const [prior] = await db.execute(sql`
-      SELECT id, state, amount_cents, stripe_refund_id, org_id, failure_message
+      SELECT id, state, amount_cents, stripe_refund_id, org_id, reason, stripe_reason, failure_message
         FROM billing_refund_requests WHERE idempotency_key = ${args.idempotencyKey} LIMIT 1
     `) as any[];
-    return {
-      applied: false,
-      request_id: prior?.id ?? '',
-      state: prior?.state ?? 'unknown',
-      refund_id: prior?.stripe_refund_id ?? null,
-      amount_cents: num(prior?.amount_cents),
-      amount_usd: num(prior?.amount_cents) / 100,
-      org_id: prior?.org_id ?? payment.org_id,
-      clawback: { applied: false, error: null },
-      message: 'this refund was already requested with the same idempotency key — no second refund was issued',
-    };
+    if (!prior) {
+      // The row lost the INSERT race and then vanished — only reachable if
+      // something deleted it mid-flight. Refuse rather than guess.
+      throw new RefundError('claim_vanished',
+        'the refund claim for this idempotency key disappeared mid-request — retry with a new key', 409);
+    }
+
+    // TERMINAL: the first attempt reached Stripe and got an answer. Report it;
+    // issuing a second refund here would be a duplicate.
+    if (prior.stripe_refund_id || prior.state === 'succeeded' || prior.state === 'failed') {
+      return {
+        applied: false,
+        request_id: prior.id,
+        state: prior.state,
+        refund_id: prior.stripe_refund_id ?? null,
+        amount_cents: num(prior.amount_cents),
+        amount_usd: num(prior.amount_cents) / 100,
+        org_id: prior.org_id ?? payment.org_id,
+        clawback: { applied: false, error: null },
+        message: prior.state === 'failed'
+          // A failed attempt is NOT retryable under the same key: Stripe replays
+          // the original response for an idempotency key it has already seen, so
+          // the retry would just re-read the failure. Say so, instead of leaving
+          // an operator clicking a button that can never work.
+          ? `an earlier attempt with this idempotency key FAILED (${prior.failure_message ?? 'no detail recorded'}) — retry with a NEW idempotency key`
+          : 'this refund was already issued with the same idempotency key — no second refund was issued',
+      };
+    }
+
+    // NON-TERMINAL: 'pending' with no refund id. The first attempt claimed the
+    // row and then died — before the Stripe call, during it, or after it but
+    // before we could record the answer. We CANNOT tell which from here, and the
+    // three have completely different meanings for the customer.
+    //
+    // THE BUG THIS REPLACES: this used to return "already requested — no second
+    // refund was issued", which is a guess dressed as a fact. In the
+    // died-before-Stripe case nothing was ever refunded, so the row became a
+    // tombstone that permanently blocked the refund it existed to protect: the
+    // customer never got their money and the operator was told it was handled.
+    //
+    // So resume instead of reporting. resumeRefund() asks Stripe what actually
+    // happened and finishes the job either way.
+    console.warn(`[payments] resuming stalled refund request ${prior.id} (pi=${pi}) — claimed but never settled`);
+    return resumeRefund(prior, payment, args);
   }
 
   // 4. Stripe. Same key, so a retry that never saw our response cannot double-refund.
-  let refund: any;
+  const refund = await createStripeRefund({
+    requestId, payment, pi, requested,
+    stripeReason: args.stripeReason ?? null,
+    reason: args.reason,
+    idempotencyKey: args.idempotencyKey,
+    actorId: args.actorId,
+  });
+
+  return settleRefund({ requestId, refund, payment, pi, requested, args });
+}
+
+/**
+ * The Stripe call, plus the failure bookkeeping that must survive it.
+ *
+ * `platinum_request_id` on the refund's metadata is not decoration: it is the
+ * identity resumeRefund() uses to ask "did my earlier attempt actually create
+ * this?" long after Stripe's ~24h idempotency-key window has closed.
+ */
+async function createStripeRefund(a: {
+  requestId: string;
+  payment: PaymentRow;
+  pi: string;
+  requested: number;
+  stripeReason: string | null;
+  reason: string;
+  idempotencyKey: string;
+  actorId: string | null;
+}): Promise<any> {
   try {
-    refund = await getStripe().refunds.create({
-      payment_intent: pi,
-      amount: requested,
-      ...(args.stripeReason ? { reason: args.stripeReason } : {}),
+    return await getStripe().refunds.create({
+      payment_intent: a.pi,
+      amount: a.requested,
+      ...(a.stripeReason ? { reason: a.stripeReason as any } : {}),
       metadata: {
         // org_id is recorded for a human reading the Stripe dashboard. The
         // clawback path deliberately REFUSES to attribute off this field
         // (allowMetadataFallback: false) — it is documentation, not authority.
-        org_id: payment.org_id,
-        platinum_request_id: requestId,
-        platinum_reason: args.reason.slice(0, 400),
+        org_id: a.payment.org_id,
+        platinum_request_id: a.requestId,
+        platinum_reason: a.reason.slice(0, 400),
       },
-    }, { idempotencyKey: args.idempotencyKey });
+    }, { idempotencyKey: a.idempotencyKey });
   } catch (e: any) {
     const code = str(e?.code) ?? str(e?.type) ?? 'stripe_error';
     const message = e?.message ?? String(e);
     await db.execute(sql`
       UPDATE billing_refund_requests
          SET state = 'failed', failure_code = ${code}, failure_message = ${String(message).slice(0, 1000)}, updated_at = now()
-       WHERE id = ${requestId}
+       WHERE id = ${a.requestId}
     `);
     await billingAudit({
-      orgId: payment.org_id, action: 'billing.admin_refund_failed', resourceType: 'payment_intent',
-      resourceId: pi,
-      metadata: { request_id: requestId, amount_cents: requested, code, message, actor_id: args.actorId },
+      orgId: a.payment.org_id, action: 'billing.admin_refund_failed', resourceType: 'payment_intent',
+      resourceId: a.pi,
+      metadata: { request_id: a.requestId, amount_cents: a.requested, code, message, actor_id: a.actorId },
       status: 'error',
     });
     throw new RefundError('stripe_refund_failed', `Stripe refused the refund: ${message}`, 502);
   }
+}
 
+/**
+ * Record what Stripe returned, then move the money. Shared by the first attempt
+ * and by resumeRefund(), so a resumed request settles through exactly the same
+ * steps — there is no second, subtly-different completion path to drift.
+ */
+async function settleRefund(a: {
+  requestId: string;
+  refund: any;
+  payment: PaymentRow;
+  pi: string;
+  requested: number;
+  args: { stripeReason?: string | null; reason: string; actorId: string | null };
+  resumed?: boolean;
+}): Promise<IssueRefundResult> {
+  const { requestId, refund, payment, pi, requested } = a;
   const refundId = str(refund?.id);
   const status = String(refund?.status ?? 'unknown');
   // 'succeeded' and 'pending' are both non-failures. A card refund settles
@@ -757,8 +835,9 @@ export async function issueRefund(args: IssueRefundArgs): Promise<IssueRefundRes
     metadata: {
       request_id: requestId, payment_intent: pi, checkout_session: payment.checkout_session,
       order_id: payment.order_id, amount_cents: num(refund?.amount) || requested,
-      stripe_status: status, stripe_reason: args.stripeReason ?? null, reason: args.reason,
-      actor_id: args.actorId, clawback_applied: clawback.applied, clawback_error: clawback.error,
+      stripe_status: status, stripe_reason: a.args.stripeReason ?? null, reason: a.args.reason,
+      actor_id: a.args.actorId, clawback_applied: clawback.applied, clawback_error: clawback.error,
+      resumed: a.resumed === true,
     },
     status: state === 'failed' ? 'error' : 'ok',
   });
@@ -775,5 +854,77 @@ export async function issueRefund(args: IssueRefundArgs): Promise<IssueRefundRes
     ...(state === 'pending'
       ? { message: 'Stripe accepted the refund but has not settled it yet — the credit clawback lands when it does' }
       : {}),
+    ...(a.resumed ? { resumed: true } : {}),
   };
+}
+
+/**
+ * Finish a refund request that was claimed but never settled.
+ *
+ * The window: we write the claim row BEFORE calling Stripe (that ordering is what
+ * stops two operators racing into two real refunds). If the process dies in that
+ * window the row sits at 'pending' with no refund id, and from the row alone
+ * there is no way to tell whether Stripe was never called, was called and
+ * answered into a dropped connection, or answered fine and we died before the
+ * UPDATE. Those three differ by whether the customer has their money.
+ *
+ * So ask Stripe, in this order:
+ *
+ *   1. IS THERE ALREADY A REFUND CARRYING THIS REQUEST ID? Every refund we create
+ *      stamps `metadata.platinum_request_id`, so this identifies our own work
+ *      with no dependence on Stripe's idempotency-key window — which matters,
+ *      because that window is ~24h and a stalled row can be found much later.
+ *      Found ⇒ adopt it: the money already moved, we just never recorded it.
+ *
+ *   2. OTHERWISE RE-DRIVE THE CREATE, under the SAME idempotency key. This is
+ *      precisely what the key is for: if the original request did reach Stripe,
+ *      Stripe replays that refund instead of making a second one; if it never
+ *      arrived, this is the first real attempt.
+ *
+ * Step 1 is what makes step 2 safe once the key has expired. With step 2 alone, a
+ * resume after 24h of a request that HAD reached Stripe would issue a duplicate
+ * refund — the exact failure the claim row exists to prevent.
+ */
+async function resumeRefund(
+  prior: any,
+  payment: PaymentRow,
+  args: IssueRefundArgs,
+): Promise<IssueRefundResult> {
+  const pi = payment.payment_intent as string;
+  const requestId = prior.id as string;
+  const requested = num(prior.amount_cents);
+  // Replay the ORIGINAL request's terms, not the current caller's: the same
+  // idempotency key must always mean the same refund. A retry that quietly
+  // changed the amount would be a different refund wearing the same name.
+  const settleArgs = {
+    stripeReason: (str(prior.stripe_reason) as any) ?? null,
+    reason: str(prior.reason) ?? args.reason,
+    actorId: args.actorId,
+  };
+
+  let adopted: any = null;
+  try {
+    const list: any = await getStripe().refunds.list({ payment_intent: pi, limit: 100 });
+    adopted = (list?.data ?? []).find((r: any) => r?.metadata?.platinum_request_id === requestId) ?? null;
+  } catch (e: any) {
+    // Without this answer we cannot safely re-drive: a re-create past the key
+    // window would double-refund. Refuse and let the operator retry.
+    throw new RefundError('stripe_unavailable',
+      `a previous attempt for this idempotency key stalled, and Stripe could not be read to find out whether it went through (${e?.message ?? e}) — retry shortly`, 502);
+  }
+
+  if (adopted) {
+    console.warn(`[payments] resume ${requestId}: adopting refund ${adopted.id} that Stripe already had`);
+    return settleRefund({ requestId, refund: adopted, payment, pi, requested, args: settleArgs, resumed: true });
+  }
+
+  const refund = await createStripeRefund({
+    requestId, payment, pi, requested,
+    stripeReason: settleArgs.stripeReason,
+    reason: settleArgs.reason,
+    idempotencyKey: args.idempotencyKey,
+    actorId: args.actorId,
+  });
+  console.warn(`[payments] resume ${requestId}: no prior refund at Stripe — issued ${refund?.id}`);
+  return settleRefund({ requestId, refund, payment, pi, requested, args: settleArgs, resumed: true });
 }
