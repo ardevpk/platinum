@@ -1068,6 +1068,34 @@ export const orgTombstones = pgTable('org_tombstones', {
   reason:     text('reason'),
 });
 
+// ── Org suspensions ───────────────────────────────────────────────────────
+// A REVERSIBLE freeze, as opposed to the permanent archival above. A suspended
+// org keeps its data and its running sandboxes; it just cannot start new spend
+// or mutate anything until the suspension lifts. Deletion is the wrong tool for
+// "stop this tenant for now" and there was previously nothing between the two.
+//
+// Its own table rather than a bauth_organization.metadata flag (where gpuEnabled
+// and internal live) for one reason: that jsonb is writable BY THE TENANT via
+// better-auth's /api/auth/organization/update, which guards only the reserved
+// `system` key — an org could clear its own suspension. A row here is reachable
+// solely through the admin surface.
+//
+// expires_at is REQUIRED and load-bearing: every read predicate carries
+// `expires_at > now()`, so a suspension lifts itself with no sweep and no
+// operator action. There is deliberately no "suspend forever" — that is what
+// deletion is for.
+export const orgSuspensions = pgTable('org_suspensions', {
+  orgId:       text('org_id').primaryKey().references(() => bauthOrganization.id),
+  reason:      text('reason').notNull(),
+  suspendedAt: timestamp('suspended_at', { withTimezone: true }).defaultNow().notNull(),
+  suspendedBy: text('suspended_by'),
+  expiresAt:   timestamp('expires_at', { withTimezone: true }).notNull(),
+  // NULL = never clean up (the default). When set, the reconciler stops — never
+  // deletes or archives — this org's running sandboxes once the org has been
+  // suspended for this many hours, so an unsuspend restores the tenant intact.
+  cleanupGraceHours: integer('cleanup_grace_hours'),
+});
+
 // ── Promotions / coupons ──────────────────────────────────────────────────
 // A promo code grants a FIXED amount of prepaid wallet credit, redeemed through
 // the same applyCreditAdjustment primitive every other grant uses (atomic,
