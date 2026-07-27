@@ -839,7 +839,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              AND deleted_at IS NULL
              AND (
                -- normal case: dir belongs to a sandbox assigned to this host
-               (host_id = ${id} AND state NOT IN ('deleted'))
+               (host_id = ${id} AND state NOT IN ('deleted')
+                -- ...EXCEPT an 'archived' row whose master copy is in S3. Its
+                -- jaildir is supposed to be gone (sandbox.archive removes it
+                -- after a successful upload), so one that still exists is a
+                -- leak: a restore extracted the ~40 GB dir, the boot failed,
+                -- the row fell back to 'archived', and nothing ever cleaned
+                -- up (3 such dirs on prod .121, 2026-07-25). Reaping is safe
+                -- and self-healing — a later /start re-fetches from S3, which
+                -- is exactly what an archived box does anyway. Gated on the
+                -- key actually existing, so a local-only archive is untouched.
+                AND NOT (state = 'archived' AND archive_s3_key IS NOT NULL))
                -- migration in flight: keep the partial transfer alive on the
                -- receiving host. host_id flips to target only AFTER step 3 of
                -- migrateSandbox; without this clause the target's heartbeat
@@ -873,6 +883,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            WHERE sandbox_id = ANY(${arrLit}::text[])
              AND host_id    = ${id}
              AND op         = 'sandbox.warm_chunks'
+             AND status     IN ('pending', 'in_progress')
+           UNION
+          -- Unarchive in flight: tar is writing vms/<id>/ RIGHT NOW (p50 111 s,
+          -- max 1985 s on prod — several heartbeats wide). The archived-row
+          -- clause above would otherwise reap a half-extracted rootfs mid-write,
+          -- turning a slow restore into a corrupt one. Belt-and-braces: /start
+          -- flips the row to 'unarchiving' first, so this only matters if that
+          -- update is lost or rolled back.
+          SELECT sandbox_id AS id FROM ${hostCommands}
+           WHERE sandbox_id = ANY(${arrLit}::text[])
+             AND host_id    = ${id}
+             AND op         = 'sandbox.unarchive'
              AND status     IN ('pending', 'in_progress')
         `);
         const keep = new Set((keepRows as any[]).map(r => r.id));
