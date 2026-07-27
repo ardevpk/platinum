@@ -170,15 +170,16 @@ export const paymentsAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (headerKey && !IDEMPOTENCY_KEY_RE.test(headerKey)) {
       return c.json({ error: 'Idempotency-Key may only contain A-Z a-z 0-9 : _ . - (max 200 chars)', code: 'bad_request' }, 400);
     }
-    // Namespace by PAYMENT, so the same raw key against two different payments is
-    // two different refunds rather than a collision that silently no-ops the
-    // second one. Strip a caller-supplied prefix first so a key that already
-    // looks namespaced does not become refund:<pi>:refund:<key>.
+    // Strip a caller-supplied prefix so a key that already looks namespaced does
+    // not become refund:<pi>:refund:<key>. The NAMESPACING ITSELF is deliberately
+    // NOT done here: `:pi` is whatever id the caller addressed the payment by
+    // (ledger id, cs_…, pi_…), and keying on that made one payment refundable
+    // three times under three different keys. issueRefund() namespaces on the
+    // RESOLVED PaymentIntent instead.
     const rawKey = suppliedKey.replace(/^refund:/, '');
     if (!rawKey) {
       return c.json({ error: 'idempotency_key must contain characters other than the refund: prefix', code: 'bad_request' }, 400);
     }
-    const idempotencyKey = `refund:${pi}:${rawKey}`;
 
     let res: Awaited<ReturnType<typeof issueRefund>>;
     try {
@@ -187,7 +188,7 @@ export const paymentsAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         amountCents: body.amount_usd == null ? null : Math.round(body.amount_usd * 100),
         reason: body.reason,
         stripeReason: body.stripe_reason ?? null,
-        idempotencyKey,
+        idempotencyKey: rawKey,
         actorId: actorOf(auth),
       });
     } catch (e: any) {
@@ -220,7 +221,7 @@ export const paymentsAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         request_id: res.request_id, refund_id: res.refund_id, state: res.state,
         amount_usd: res.amount_usd, amount_cents: res.amount_cents,
         reason: body.reason, stripe_reason: body.stripe_reason ?? null,
-        idempotency_key: idempotencyKey, applied: res.applied,
+        idempotency_key_raw: rawKey, applied: res.applied,
         clawback_applied: res.clawback.applied, clawback_error: res.clawback.error,
         auto_topup_suspended: autoTopupSuspended,
         actor_id: actorOf(auth), actor_role: auth.role ?? null,

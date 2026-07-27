@@ -3152,7 +3152,20 @@ const RefundForm = ({ payment, stripe, token, onDone, onCancel }) => {
       });
       onDone(res);
     } catch (e) {
-      await uiAlert({ title: 'Refund failed', subtitle: payment.payment_intent, body: String(e?.message || e), tone: 'danger' });
+      // An INDETERMINATE failure is not a failure — the refund may well have gone
+      // through. Retrying is the right move, but ONLY under the same key: a new
+      // one would issue a second real refund. The form keeps its key as long as
+      // the fields are untouched, so "try again" is literally correct here.
+      const msg = String(e?.message || e);
+      const indeterminate = msg.includes('stripe_indeterminate') || msg.includes('did not complete');
+      await uiAlert({
+        title: indeterminate ? 'Refund outcome unknown' : 'Refund failed',
+        subtitle: payment.payment_intent,
+        body: indeterminate
+          ? `${msg}\n\nPress Refund again WITHOUT editing any field — that reuses the same key, checks Stripe, and finishes the job either way.`
+          : msg,
+        tone: indeterminate ? 'warn' : 'danger',
+      });
     } finally { setBusy(false); }
   };
 

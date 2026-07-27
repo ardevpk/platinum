@@ -143,6 +143,30 @@ const topupLateral = sql`
   ) ta ON TRUE
 `;
 
+/**
+ * The payment's state, derived IN SQL so it can be filtered and counted there.
+ *
+ * It used to be computed in JS after the fact, which meant a state filter had to
+ * over-fetch a bounded window (2000 rows) and count the matches inside it — so on
+ * a busy cluster a filtered view silently hid older matches AND reported a wrong
+ * total. Deriving it here makes the filter exact at any depth. This is the ONE
+ * definition; shapeRow() reads the column rather than recomputing it, so the two
+ * cannot drift.
+ *
+ * 'disputed' outranks the refund states deliberately: a chargeback is the fact an
+ * operator must see first, and the order row is the only place its history
+ * survives once a won dispute has netted the ledger back to zero.
+ */
+const paymentStateSql = sql`
+  CASE
+    WHEN cb.dispute_rows > 0 OR bo.order_state = 'disputed' THEN 'disputed'
+    WHEN p.cash_delta_cents IS NOT NULL AND p.cash_delta_cents > 0
+         AND GREATEST(cb.refunded_cents, 0) >= p.cash_delta_cents THEN 'refunded'
+    WHEN GREATEST(cb.refunded_cents, 0) > 0 THEN 'partially_refunded'
+    ELSE 'settled'
+  END AS payment_state
+`;
+
 /** Refunds issued from this panel, so a row can show "you already refunded this". */
 const requestLateral = sql`
   LEFT JOIN LATERAL (
@@ -190,15 +214,11 @@ function shapeRow(r: any): PaymentRow {
   const refundedCents = Math.max(0, num(r.refunded_cents));
   const clawed = Math.max(0, num(r.clawed_micros));
   const credit = num(r.credit_micros);
-  // 'disputed' outranks the refund states: a chargeback is the fact an operator
-  // must see first, and the order row is the only place its history survives once
-  // a won dispute has netted the ledger back to zero.
-  const disputed = num(r.dispute_rows) > 0 || r.order_state === 'disputed';
-  const state: PaymentState = disputed
-    ? 'disputed'
-    : cash != null && cash > 0 && refundedCents >= cash ? 'refunded'
-    : refundedCents > 0 ? 'partially_refunded'
-    : 'settled';
+  // Read, never re-derive: paymentStateSql is the single definition, so the
+  // state a row DISPLAYS is by construction the one the filter and the count
+  // agreed on. Recomputing it here is how a filtered page ends up showing rows
+  // that do not match the filter.
+  const state = r.payment_state as PaymentState;
   return {
     ledger_id: r.id,
     org_id: r.org_id,
@@ -248,6 +268,10 @@ export async function listPayments(args: ListPaymentsArgs): Promise<{ rows: Paym
   const typeFilter = args.type ? sql`AND l.type = ${args.type}` : sql``;
   const orgFilter = args.orgId ? sql`AND l.org_id = ${args.orgId}` : sql``;
 
+  // The state filter is applied OUTSIDE the join, against the derived column, so
+  // it reaches every matching row rather than only those inside a fetch window.
+  const stateFilter = args.state ? sql`WHERE s.payment_state = ${args.state}` : sql``;
+
   const base = sql`
     WITH pay AS (
       SELECT l.id, l.org_id, l.created_at, l.type,
@@ -258,44 +282,34 @@ export async function listPayments(args: ListPaymentsArgs): Promise<{ rows: Paym
          ${typeFilter}
          ${orgFilter}
     )
-    SELECT p.*, o.name AS org_name, bo.*, ta.*, cb.*, rr.*
-      FROM pay p
-      LEFT JOIN bauth_organization o ON o.id = p.org_id
-      ${orderLateral}
-      ${topupLateral}
-      ${clawbackLateral}
-      ${requestLateral}
-     WHERE ${q
-       ? sql`(lower(p.org_id) LIKE ${like}
-              OR lower(COALESCE(o.name, '')) LIKE ${like}
-              OR lower(COALESCE(p.payment_intent, '')) LIKE ${like}
-              OR lower(COALESCE(p.checkout_session, '')) LIKE ${like}
-              OR lower(COALESCE(p.order_id, '')) LIKE ${like}
-              OR lower(p.id) LIKE ${like})`
-       : sql`TRUE`}
+    SELECT * FROM (
+      SELECT p.*, o.name AS org_name, bo.*, ta.*, cb.*, rr.*, ${paymentStateSql}
+        FROM pay p
+        LEFT JOIN bauth_organization o ON o.id = p.org_id
+        ${orderLateral}
+        ${topupLateral}
+        ${clawbackLateral}
+        ${requestLateral}
+       WHERE ${q
+         ? sql`(lower(p.org_id) LIKE ${like}
+                OR lower(COALESCE(o.name, '')) LIKE ${like}
+                OR lower(COALESCE(p.payment_intent, '')) LIKE ${like}
+                OR lower(COALESCE(p.checkout_session, '')) LIKE ${like}
+                OR lower(COALESCE(p.order_id, '')) LIKE ${like}
+                OR lower(p.id) LIKE ${like})`
+         : sql`TRUE`}
+    ) s
+    ${stateFilter}
   `;
 
-  // `state` is derived in JS from the signed clawback sums, so filtering on it
-  // has to happen after shaping. Over-fetch a bounded window rather than push a
-  // duplicate of the derivation into SQL, where the two definitions would drift.
-  const wantState = args.state ?? null;
-  const fetchLimit = wantState ? Math.min(2000, (args.limit + args.offset) * 8 + 200) : args.limit;
-  const fetchOffset = wantState ? 0 : args.offset;
-
-  const rows = await db.execute(sql`
-    ${base} ORDER BY p.created_at DESC LIMIT ${fetchLimit} OFFSET ${fetchOffset}
-  `) as any[];
-  let shaped = rows.map(shapeRow);
-  let total: number;
-  if (wantState) {
-    shaped = shaped.filter((r) => r.state === wantState);
-    total = shaped.length;
-    shaped = shaped.slice(args.offset, args.offset + args.limit);
-  } else {
-    const cnt = await db.execute(sql`SELECT count(*)::int AS count FROM (${base}) s`) as any[];
-    total = num(cnt[0]?.count);
-  }
-  return { rows: shaped, total };
+  // Rows and total run the SAME predicate, so the pager can never disagree with
+  // the table under it — including under a state filter, which used to count only
+  // the matches inside an over-fetched 2000-row window and silently hide the rest.
+  const [rows, cnt] = await Promise.all([
+    db.execute(sql`${base} ORDER BY created_at DESC LIMIT ${args.limit} OFFSET ${args.offset}`) as Promise<any>,
+    db.execute(sql`SELECT count(*)::int AS count FROM (${base}) c`) as Promise<any>,
+  ]);
+  return { rows: (rows as any[]).map(shapeRow), total: num((cnt as any[])[0]?.count) };
 }
 
 /** One payment by ledger id or by PaymentIntent id. */
@@ -312,7 +326,7 @@ export async function getPayment(idOrPi: string): Promise<PaymentRow | null> {
               OR l.metadata->>'payment_intent' = ${idOrPi}
               OR l.metadata->>'checkout_session' = ${idOrPi})
     )
-    SELECT p.*, o.name AS org_name, bo.*, ta.*, cb.*, rr.*
+    SELECT p.*, o.name AS org_name, bo.*, ta.*, cb.*, rr.*, ${paymentStateSql}
       FROM pay p
       LEFT JOIN bauth_organization o ON o.id = p.org_id
       ${orderLateral}
@@ -622,7 +636,26 @@ export async function issueRefund(args: IssueRefundArgs): Promise<IssueRefundRes
   }
   const pi = payment.payment_intent;
 
-  // 2. What Stripe says is refundable RIGHT NOW.
+  // 2. Namespace the key on the RESOLVED PaymentIntent, never on whatever id the
+  // caller addressed the payment by.
+  //
+  // getPayment() accepts a ledger id, a `cs_…` and a `pi_…` for the same payment,
+  // so namespacing on the caller's string made one payment reachable under three
+  // different keys. Neither idempotency layer could see across them: the claim
+  // row's UNIQUE never collided, and each alias produced a different Stripe
+  // idempotency key too — three real refunds for one intended refund.
+  const idempotencyKey = `refund:${pi}:${args.idempotencyKey}`;
+
+  // 3. IS THIS A RETRY? Asked BEFORE any check that depends on how much is still
+  // refundable, because those checks are exactly what a completed-but-unrecorded
+  // refund fails: attempt 1 refunds the payment in full, its answer is lost, and
+  // the retry now reads `refundable_cents = 0` and 409s `nothing_refundable` —
+  // never reaching the recovery path written for it. The stalled claim could then
+  // only ever be resolved by a webhook. Retry handling comes first.
+  const prior = await findClaim(idempotencyKey);
+  if (prior) return handlePriorClaim(prior, payment, args, idempotencyKey);
+
+  // ── from here this is a FRESH refund, so validate it against live Stripe ──
   const view = await fetchStripeView(pi);
   if (!view.ok || view.refundable_cents == null) {
     throw new RefundError('stripe_unavailable',
@@ -655,75 +688,91 @@ export async function issueRefund(args: IssueRefundArgs): Promise<IssueRefundRes
     ) VALUES (
       ${requestId}, ${payment.org_id}, ${pi}, ${payment.checkout_session}, ${payment.order_id},
       ${requested}, ${(view.currency ?? 'usd').toLowerCase()}, 'pending', ${args.stripeReason ?? null},
-      ${args.reason}, ${args.idempotencyKey}, ${args.actorId}, 'admin', now(), now()
+      ${args.reason}, ${idempotencyKey}, ${args.actorId}, 'admin', now(), now()
     )
     ON CONFLICT (idempotency_key) DO NOTHING
     RETURNING id
   `) as any[];
 
   if (!claimed.length) {
-    // This exact key was already claimed. What that means depends ENTIRELY on how
-    // far the first attempt got, and the two cases need opposite responses.
-    const [prior] = await db.execute(sql`
-      SELECT id, state, amount_cents, stripe_refund_id, org_id, reason, stripe_reason, failure_message
-        FROM billing_refund_requests WHERE idempotency_key = ${args.idempotencyKey} LIMIT 1
-    `) as any[];
-    if (!prior) {
-      // The row lost the INSERT race and then vanished — only reachable if
-      // something deleted it mid-flight. Refuse rather than guess.
+    // Lost the INSERT race against a CONCURRENT request for the same key — the
+    // pre-check above already handles the sequential retry, so reaching here
+    // means someone else claimed it in the last few milliseconds. Same handling.
+    const raced = await findClaim(idempotencyKey);
+    if (!raced) {
+      // Claimed and then deleted mid-flight. Refuse rather than guess.
       throw new RefundError('claim_vanished',
         'the refund claim for this idempotency key disappeared mid-request — retry with a new key', 409);
     }
-
-    // TERMINAL: the first attempt reached Stripe and got an answer. Report it;
-    // issuing a second refund here would be a duplicate.
-    if (prior.stripe_refund_id || prior.state === 'succeeded' || prior.state === 'failed') {
-      return {
-        applied: false,
-        request_id: prior.id,
-        state: prior.state,
-        refund_id: prior.stripe_refund_id ?? null,
-        amount_cents: num(prior.amount_cents),
-        amount_usd: num(prior.amount_cents) / 100,
-        org_id: prior.org_id ?? payment.org_id,
-        clawback: { applied: false, error: null },
-        message: prior.state === 'failed'
-          // A failed attempt is NOT retryable under the same key: Stripe replays
-          // the original response for an idempotency key it has already seen, so
-          // the retry would just re-read the failure. Say so, instead of leaving
-          // an operator clicking a button that can never work.
-          ? `an earlier attempt with this idempotency key FAILED (${prior.failure_message ?? 'no detail recorded'}) — retry with a NEW idempotency key`
-          : 'this refund was already issued with the same idempotency key — no second refund was issued',
-      };
-    }
-
-    // NON-TERMINAL: 'pending' with no refund id. The first attempt claimed the
-    // row and then died — before the Stripe call, during it, or after it but
-    // before we could record the answer. We CANNOT tell which from here, and the
-    // three have completely different meanings for the customer.
-    //
-    // THE BUG THIS REPLACES: this used to return "already requested — no second
-    // refund was issued", which is a guess dressed as a fact. In the
-    // died-before-Stripe case nothing was ever refunded, so the row became a
-    // tombstone that permanently blocked the refund it existed to protect: the
-    // customer never got their money and the operator was told it was handled.
-    //
-    // So resume instead of reporting. resumeRefund() asks Stripe what actually
-    // happened and finishes the job either way.
-    console.warn(`[payments] resuming stalled refund request ${prior.id} (pi=${pi}) — claimed but never settled`);
-    return resumeRefund(prior, payment, args);
+    return handlePriorClaim(raced, payment, args, idempotencyKey);
   }
 
-  // 4. Stripe. Same key, so a retry that never saw our response cannot double-refund.
+  // 5. Stripe. Same key, so a retry that never saw our response cannot double-refund.
   const refund = await createStripeRefund({
     requestId, payment, pi, requested,
     stripeReason: args.stripeReason ?? null,
     reason: args.reason,
-    idempotencyKey: args.idempotencyKey,
+    idempotencyKey,
     actorId: args.actorId,
   });
 
   return settleRefund({ requestId, refund, payment, pi, requested, args });
+}
+
+/** The claim row for a namespaced key, or null. */
+async function findClaim(idempotencyKey: string): Promise<any | null> {
+  const [row] = await db.execute(sql`
+    SELECT id, state, amount_cents, stripe_refund_id, org_id, reason, stripe_reason, failure_message
+      FROM billing_refund_requests WHERE idempotency_key = ${idempotencyKey} LIMIT 1
+  `) as any[];
+  return row ?? null;
+}
+
+/**
+ * A claim for this key already exists. What that means depends ENTIRELY on how
+ * far the earlier attempt got, and the two cases need opposite responses.
+ */
+async function handlePriorClaim(
+  prior: any,
+  payment: PaymentRow,
+  args: IssueRefundArgs,
+  idempotencyKey: string,
+): Promise<IssueRefundResult> {
+  // TERMINAL: the earlier attempt reached Stripe and got an answer. Report it;
+  // issuing a second refund here would be a duplicate.
+  if (prior.stripe_refund_id || prior.state === 'succeeded' || prior.state === 'failed') {
+    return {
+      applied: false,
+      request_id: prior.id,
+      state: prior.state,
+      refund_id: prior.stripe_refund_id ?? null,
+      amount_cents: num(prior.amount_cents),
+      amount_usd: num(prior.amount_cents) / 100,
+      org_id: prior.org_id ?? payment.org_id,
+      clawback: { applied: false, error: null },
+      message: prior.state === 'failed'
+        // A DEFINITIVELY refused attempt is not retryable under the same key:
+        // Stripe replays the original response for a key it has already seen, so
+        // the retry would just re-read the refusal. Say so, instead of leaving an
+        // operator clicking a button that can never work. (An INDETERMINATE
+        // failure never reaches here — it stays 'pending' and resumes below.)
+        ? `an earlier attempt with this idempotency key FAILED (${prior.failure_message ?? 'no detail recorded'}) — retry with a NEW idempotency key`
+        : 'this refund was already issued with the same idempotency key — no second refund was issued',
+    };
+  }
+
+  // NON-TERMINAL: 'pending' with no refund id. The earlier attempt claimed the
+  // row and then died — before the Stripe call, during it, or after it but before
+  // we could record the answer. We CANNOT tell which from here, and the three
+  // have completely different meanings for the customer.
+  //
+  // THE BUG THIS REPLACES: this used to return "already requested — no second
+  // refund was issued", which is a guess dressed as a fact. In the
+  // died-before-Stripe case nothing was ever refunded, so the row became a
+  // tombstone that permanently blocked the refund it existed to protect: the
+  // customer never got their money and the operator was told it was handled.
+  console.warn(`[payments] resuming stalled refund request ${prior.id} (key=${idempotencyKey}) — claimed but never settled`);
+  return resumeRefund(prior, payment, args, idempotencyKey);
 }
 
 /**
@@ -760,6 +809,36 @@ async function createStripeRefund(a: {
   } catch (e: any) {
     const code = str(e?.code) ?? str(e?.type) ?? 'stripe_error';
     const message = e?.message ?? String(e);
+
+    // A THROW IS NOT THE SAME AS A REJECTION. If Stripe decided (bad amount,
+    // already refunded, dead card) no refund exists and the claim is genuinely
+    // dead. If the call merely FAILED to complete — connection reset, timeout,
+    // 5xx, rate limit — Stripe may well have created the refund before we lost
+    // the answer, and we cannot tell from here.
+    //
+    // Marking that second case 'failed' is the tombstone bug in a new costume: a
+    // terminal row is not resumable, so the retry falls through to "retry with a
+    // NEW key" — and a new key against a refund that DID land issues a second
+    // real one. Indeterminate failures therefore stay 'pending' (resumable), and
+    // the resume path asks Stripe what actually happened.
+    if (!stripeRejectedDefinitively(e)) {
+      await db.execute(sql`
+        UPDATE billing_refund_requests
+           SET failure_code = ${code}, failure_message = ${String(message).slice(0, 1000)}, updated_at = now()
+         WHERE id = ${a.requestId}
+      `);   // state deliberately untouched — the row must stay resumable
+      await billingAudit({
+        orgId: a.payment.org_id, action: 'billing.admin_refund_indeterminate', resourceType: 'payment_intent',
+        resourceId: a.pi,
+        metadata: { request_id: a.requestId, amount_cents: a.requested, code, message, actor_id: a.actorId },
+        status: 'error',
+      });
+      throw new RefundError('stripe_indeterminate',
+        `the refund call to Stripe did not complete (${message}). It MAY have gone through — ` +
+        'retry with the SAME idempotency key and it will check Stripe and finish the job either way. ' +
+        'Do not retry with a new key.', 502);
+    }
+
     await db.execute(sql`
       UPDATE billing_refund_requests
          SET state = 'failed', failure_code = ${code}, failure_message = ${String(message).slice(0, 1000)}, updated_at = now()
@@ -773,6 +852,32 @@ async function createStripeRefund(a: {
     });
     throw new RefundError('stripe_refund_failed', `Stripe refused the refund: ${message}`, 502);
   }
+}
+
+/**
+ * Did Stripe REFUSE this refund, or did the call just fail to complete?
+ *
+ * Only the first means "no refund exists". The distinction decides whether the
+ * claim row may go terminal, so it is deliberately biased: anything we cannot
+ * positively classify as a refusal is treated as indeterminate. The costs are not
+ * symmetric — a wrongly-terminal row leads to a DUPLICATE REFUND, while a
+ * wrongly-resumable one just means the operator retries and the resume path finds
+ * nothing at Stripe and issues the refund once.
+ */
+function stripeRejectedDefinitively(e: any): boolean {
+  // Stripe's own taxonomy. These are all "the request was understood and
+  // rejected"; idempotency_error is a refusal too (same key, different params).
+  const type = str(e?.type) ?? str(e?.rawType);
+  if (type && ['card_error', 'invalid_request_error', 'authentication_error',
+               'permission_error', 'idempotency_error'].includes(type)) {
+    return true;
+  }
+  // Any other 4xx that is not a rate limit: Stripe answered, and said no.
+  // 429 and every 5xx are retryable/unknown, so they fall through as
+  // indeterminate along with connection errors and anything unrecognised.
+  const status = Number(e?.statusCode ?? e?.status);
+  if (Number.isFinite(status) && status >= 400 && status < 500 && status !== 429) return true;
+  return false;
 }
 
 /**
@@ -889,6 +994,7 @@ async function resumeRefund(
   prior: any,
   payment: PaymentRow,
   args: IssueRefundArgs,
+  idempotencyKey: string,
 ): Promise<IssueRefundResult> {
   const pi = payment.payment_intent as string;
   const requestId = prior.id as string;
@@ -922,7 +1028,7 @@ async function resumeRefund(
     requestId, payment, pi, requested,
     stripeReason: settleArgs.stripeReason,
     reason: settleArgs.reason,
-    idempotencyKey: args.idempotencyKey,
+    idempotencyKey,
     actorId: args.actorId,
   });
   console.warn(`[payments] resume ${requestId}: no prior refund at Stripe — issued ${refund?.id}`);

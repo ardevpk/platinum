@@ -30,6 +30,8 @@ import { listPayments, getPayment, getPaymentClawbacks } from './payments';
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '';
 let OTHER = '';
+// Orgs created inside a test rather than in beforeAll; torn down alongside the rest.
+const BURIED: string[] = [];
 
 let seq = 0;
 const lid = () => `cl_pay_${process.pid}_${Date.now().toString(36)}_${seq++}`;
@@ -155,6 +157,7 @@ afterAll(async () => {
   if (!pg) return;
   await cleanupOrg(pg, ORG);
   await cleanupOrg(pg, OTHER);
+  for (const id of BURIED) await cleanupOrg(pg, id);
   await pg.end();
 });
 
@@ -244,6 +247,63 @@ dbTest('the state filter agrees with the state each row displays', async () => {
   expect(rows.length).toBe(1);
   expect(rows[0].payment_intent).toBe(PI_BONUS);
   expect(rows.every((r: any) => r.state === 'partially_refunded')).toBe(true);
+});
+
+dbTest('the state filter reaches rows OLDER than any fetch window, and totals them', async () => {
+  // The filter used to be applied in JS over an over-fetched window of
+  // `min(2000, (limit + offset) * 8 + 200)` rows, so anything past it was
+  // silently invisible AND the reported total was the count of matches inside
+  // the window rather than the real one.
+  //
+  // The numbers here are chosen to land BEYOND that window rather than merely
+  // look like a lot: at limit=5/offset=0 the old window was 5*8+200 = 240 rows,
+  // so the needle is buried under 300 newer non-matching payments. A smaller
+  // fixture would have passed under the old code too and proved nothing.
+  const BURY = 300;
+  const buried = await makeOrg(pg!);
+  BURIED.push(buried);
+  // Bulk-inserted: 600 round trips would dominate the suite's runtime.
+  await pg!`
+    INSERT INTO credit_ledger (id, org_id, amount_micros, balance_after_micros, type,
+                               description, idempotency_key, external_ref, cash_delta_cents,
+                               metadata, created_at)
+    SELECT 'cl_bury_p_' || i, ${buried}, 1000000, 0, 'purchase', 'purchase',
+           'bury:' || i, 'pi_bury_' || i, 100,
+           jsonb_build_object('payment_intent', 'pi_bury_' || i),
+           now() - make_interval(mins => i)
+      FROM generate_series(1, ${BURY}) AS i`;
+  await pg!`
+    INSERT INTO credit_ledger (id, org_id, amount_micros, balance_after_micros, type,
+                               description, idempotency_key, external_ref, cash_delta_cents,
+                               metadata, created_at)
+    SELECT 'cl_bury_r_' || i, ${buried}, -1000000, 0, 'refund', 'refund',
+           'bury:re:' || i, 're_bury_' || i, -100,
+           jsonb_build_object('payment_intent', 'pi_bury_' || i),
+           now() - make_interval(mins => i)
+      FROM generate_series(1, ${BURY}) AS i`;
+  // The needle: the OLDEST payment, and the only untouched one.
+  await ledger({
+    org: buried, type: 'purchase', micros: 9_000_000, cashCents: 900,
+    externalRef: 'pi_bury_needle', key: 'bury:needle',
+    metadata: { payment_intent: 'pi_bury_needle' }, ageMinutes: 60_000,
+  });
+
+  const res = await listPayments({ limit: 5, offset: 0, orgId: buried, state: 'settled' });
+  expect(res.total).toBe(1);                       // the REAL count, not a window's
+  expect(res.rows.length).toBe(1);
+  expect(res.rows[0].payment_intent).toBe('pi_bury_needle');
+  expect(res.rows[0].state).toBe('settled');
+
+  // …and the complementary filter pages correctly over all 300, including the
+  // last page — which the old shape could not reach either.
+  const refunded = await listPayments({ limit: 5, offset: 0, orgId: buried, state: 'refunded' });
+  expect(refunded.total).toBe(BURY);
+  expect(refunded.rows.length).toBe(5);
+  expect(refunded.rows.every((r: any) => r.state === 'refunded')).toBe(true);
+  const last = await listPayments({ limit: 5, offset: BURY - 5, orgId: buried, state: 'refunded' });
+  expect(last.rows.length).toBe(5);
+  expect(last.total).toBe(BURY);
+  expect(last.rows.every((r: any) => r.state === 'refunded')).toBe(true);
 });
 
 dbTest('getPayment resolves by ledger id, PI, and session id alike', async () => {
