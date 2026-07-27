@@ -261,13 +261,13 @@ export async function grantCardMilestone(orgId: string): Promise<void> {
 
 // ── the tier write (dedicated table; manual is untouched elsewhere) ─────────
 
-async function recordGrant(orgId: string, fromTier: string | null, toTier: string, rank: number, mode: 'enforce' | 'observe', snapshot: Record<string, unknown>, exec: CreditExecutor = db): Promise<void> {
+async function recordGrant(orgId: string, fromTier: string | null, toTier: string, rank: number, mode: 'enforce' | 'observe', snapshot: Record<string, unknown>, exec: CreditExecutor = db, actorType: 'system' | 'admin' = 'system'): Promise<void> {
   // ON CONFLICT DO NOTHING is a no-op for enforce rows (no matching unique) and, for
   // observe rows, collides on the partial unique billing_tier_grants_observe_once —
   // so concurrent observers dedup to one row per (org, target) without a race.
   await exec.execute(sql`
     INSERT INTO billing_tier_grants (id, org_id, from_tier, to_tier, rank, mode, snapshot, actor_type, created_at)
-    VALUES (${'tg_' + ulid()}, ${orgId}, ${fromTier}, ${toTier}, ${rank}, ${mode}, ${JSON.stringify(snapshot)}::jsonb, 'system', now())
+    VALUES (${'tg_' + ulid()}, ${orgId}, ${fromTier}, ${toTier}, ${rank}, ${mode}, ${JSON.stringify(snapshot)}::jsonb, ${actorType}, now())
     ON CONFLICT DO NOTHING
   `);
 }
@@ -349,6 +349,163 @@ export async function evaluateOrg(orgId: string): Promise<boolean> {
 // refund/dispute, email-verify). Never throws — a tier hiccup must not break a webhook.
 export async function maybeEvaluateOrg(orgId: string): Promise<void> {
   try { await evaluateOrgDetailed(orgId); } catch { /* already swallowed */ }
+}
+
+// ── reclaim: read the gap, then close it on an operator's say-so ───────────
+//
+// Why this exists separately from the evaluator. A refund removes the cash that
+// bought a rung, and evaluateOrgDetailed() reclaims it automatically — but ONLY
+// through three gates that are all independently switchable:
+// flags.tier_auto_upgrade, upgrade mode 'enforce', and billing.tier_reclaim. With
+// any of them off (which is how this ships, and how a cautious rollout runs for
+// months) a refunded org silently keeps a tier it no longer pays for, and nothing
+// in the product says so. previewOrgTier() makes that gap visible and
+// reclaimOrgTier() lets a human close it.
+
+export interface TierPreview {
+  /** flags.tier_auto_upgrade — the fleet-wide kill switch. */
+  enabled: boolean;
+  mode: 'enforce' | 'observe';
+  /** billing.tier_reclaim — whether the engine is allowed to move an org DOWN. */
+  reclaimEnabled: boolean;
+  /** false ⇒ manual override / internal / tombstoned: the engine never touches it. */
+  managed: boolean;
+  currentTier: string;
+  currentRank: number;
+  qualifiesTier: string | null;
+  qualifiesRank: number | null;
+  /** The org sits ABOVE what its signals currently earn. */
+  overTier: boolean;
+  /** overTier AND every gate is open ⇒ the engine will fix this without a human. */
+  wouldAutoReclaim: boolean;
+  signals: { emailVerified: boolean; hasCard: boolean; cashPaidUsd: number; cashRolling30dUsd: number } | null;
+  reason?: string;
+}
+
+/**
+ * What the tier engine WOULD say about this org right now, without writing
+ * anything. Reads the same signals, ladder and current rank the evaluator does,
+ * so the answer cannot drift from the decision it predicts.
+ */
+export async function previewOrgTier(orgId: string): Promise<TierPreview> {
+  const enabled = cfgBool(K.TIER_AUTO_UPGRADE);
+  const mode = upgradeMode();
+  const reclaimEnabled = cfgBool(K.TIER_RECLAIM);
+  const base: TierPreview = {
+    enabled, mode, reclaimEnabled, managed: false,
+    currentTier: 'free', currentRank: 0,
+    qualifiesTier: null, qualifiesRank: null,
+    overTier: false, wouldAutoReclaim: false, signals: null,
+  };
+  try {
+    if (!orgIsAutoManaged(orgId)) return { ...base, reason: 'manual override / internal' };
+    const ladder = readLadder();
+    if (!ladder.length) return { ...base, managed: true, reason: 'no ladder configured' };
+    const tiers = cfgJson<Record<string, unknown>>(K.TIERS) || {};
+    const bundled = ladder.filter((r) => r.tier === 'free' || !!tiers[r.tier]);
+    const sig = await readSignals(db, orgId);
+    if (!sig) return { ...base, reason: 'org missing / internal / tombstoned' };
+    const cur = await currentAutoRank(db, orgId, ladder);
+    const target = pickTier(bundled, sig);
+    const overTier = !!target && target.rank < cur.rank;
+    return {
+      enabled, mode, reclaimEnabled, managed: true,
+      currentTier: cur.tier ?? 'free',
+      currentRank: cur.rank,
+      qualifiesTier: target?.tier ?? null,
+      qualifiesRank: target?.rank ?? null,
+      overTier,
+      wouldAutoReclaim: overTier && enabled && mode === 'enforce' && reclaimEnabled,
+      signals: {
+        emailVerified: sig.emailVerified, hasCard: sig.hasCard,
+        cashPaidUsd: sig.cashCumCents / 100, cashRolling30dUsd: sig.cashRolling30dCents / 100,
+      },
+      ...(target ? {} : { reason: 'no qualifying rung' }),
+    };
+  } catch (e: any) {
+    return { ...base, reason: e?.message ?? String(e) };
+  }
+}
+
+export interface ReclaimResult {
+  status: 'reclaimed' | 'nothing_to_reclaim' | 'skipped' | 'failed';
+  fromTier?: string;
+  toTier?: string;
+  rank?: number;
+  reason?: string;
+}
+
+/**
+ * Force an org down to the tier it currently qualifies for. The operator lever
+ * behind a refund: the cash that bought the rung went back, so the rung goes back.
+ *
+ * ONE-WAY BY CONSTRUCTION. This can only ever LOWER a tier — if the org still
+ * qualifies for what it holds (or for more), it is a no-op and reports so. That
+ * is the property that makes it safe to expose as a button: no combination of
+ * inputs turns it into a way to GRANT a tier, so it cannot be used to hand out
+ * limits the signals do not support. Everything else the evaluator refuses, this
+ * refuses too — a manual override, an internal org, a tombstoned org.
+ *
+ * It deliberately IGNORES billing.tier_reclaim and the observe/enforce mode: both
+ * describe how much autonomy the ENGINE has, and a human clicking reclaim has
+ * already supplied the judgement those flags withhold. It runs even with
+ * flags.tier_auto_upgrade off, because an inert org_auto_tier row left standing is
+ * exactly what re-grants an unearned tier the day the flag is switched back on.
+ *
+ * Same per-org advisory lock and same single transaction as the evaluator, so a
+ * concurrent sweep cannot interleave and restore what this just removed.
+ */
+export async function reclaimOrgTier(
+  orgId: string,
+  actor: { id: string | null; reason: string },
+): Promise<ReclaimResult> {
+  try {
+    if (!orgId) return { status: 'skipped', reason: 'no org id' };
+    if (!orgIsAutoManaged(orgId)) return { status: 'skipped', reason: 'manual override / internal' };
+    const ladder = readLadder();
+    if (!ladder.length) return { status: 'skipped', reason: 'no ladder configured' };
+    const tiers = cfgJson<Record<string, unknown>>(K.TIERS) || {};
+    const bundled = ladder.filter((r) => r.tier === 'free' || !!tiers[r.tier]);
+    const floor = baseRank(ladder);
+
+    let result: ReclaimResult = { status: 'nothing_to_reclaim' };
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'tier:' + orgId}))`);
+      const sig = await readSignals(tx, orgId);
+      if (!sig) { result = { status: 'skipped', reason: 'org missing / internal / tombstoned' }; return; }
+      const target = pickTier(bundled, sig);
+      if (!target) { result = { status: 'skipped', reason: 'no qualifying rung' }; return; }
+      const cur = await currentAutoRank(tx, orgId, ladder);
+      // THE one-way gate. Everything below this line only ever removes.
+      if (target.rank >= cur.rank) {
+        result = { status: 'nothing_to_reclaim', fromTier: cur.tier ?? 'free', toTier: cur.tier ?? 'free', rank: cur.rank };
+        return;
+      }
+      if (target.rank <= floor) {
+        await tx.execute(sql`DELETE FROM org_auto_tier WHERE org_id = ${orgId}`);
+      } else {
+        await tx.execute(sql`
+          INSERT INTO org_auto_tier (org_id, tier, rank, updated_at)
+          VALUES (${orgId}, ${target.tier}, ${target.rank}, now())
+          ON CONFLICT (org_id) DO UPDATE SET tier = ${target.tier}, rank = ${target.rank}, updated_at = now()
+        `);
+      }
+      await recordGrant(orgId, cur.tier, target.tier, target.rank, 'enforce', {
+        emailVerified: sig.emailVerified, hasCard: sig.hasCard,
+        cashCumCents: sig.cashCumCents, cashRolling30dCents: sig.cashRolling30dCents,
+        direction: 'reclaim', trigger: 'admin', actor_id: actor.id, reason: actor.reason,
+      }, tx, 'admin');
+      result = { status: 'reclaimed', fromTier: cur.tier ?? 'free', toTier: target.tier, rank: target.rank };
+    });
+    if (result.status === 'reclaimed') {
+      await refreshAutoTierOrg(orgId);   // resolvers stop granting the old rung at once
+      console.warn(`[tier] ADMIN reclaim org=${orgId} ${result.fromTier} → ${result.toTier} (${actor.reason})`);
+    }
+    return result;
+  } catch (e: any) {
+    console.warn(`[tier] admin reclaim org=${orgId} failed: ${e?.message ?? e}`);
+    return { status: 'failed', reason: e?.message ?? String(e) };
+  }
 }
 
 // Rotating cursor so a candidate set larger than one cycle's cap can't permanently
