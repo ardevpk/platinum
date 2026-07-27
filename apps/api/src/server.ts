@@ -52,6 +52,7 @@ import { startReconciler } from './reconciler';
 import { startBillingSampler, startSpendLimitRefresher } from './billing';
 import { isOverLimit } from './spendLimits';
 import { isOrgTombstoned, invalidateOrgTombstone } from './orgTombstone';
+import { getOrgSuspension } from './orgSuspension';
 import { isUserOverLimit } from './userSpendLimits';
 import { MAX_REQUEST_BODY_BYTES } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
@@ -1123,12 +1124,19 @@ const SPEND_GATE_OPEN_PREFIXES = ['/v1/billing/', '/v1/auth/'];
 // the one an SDK or a script is most likely to reach for — 410'd and stranded
 // exactly the member this allowlist exists to rescue.
 const TOMBSTONE_WRITE_ALLOW = new Set([
-  '/v1/auth/orgs', '/v1/auth/orgs/switch',
-  '/v1/orgs', '/v1/orgs/switch',
+  '/v1/auth/orgs', '/v1/auth/orgs/switch', '/v1/auth/orgs/leave',
+  '/v1/orgs', '/v1/orgs/switch', '/v1/orgs/leave',
 ]);
 // Trailing slash is equivalent for routing, so normalise rather than enumerate.
-const tombstoneAllows = (pth: string): boolean =>
-  TOMBSTONE_WRITE_ALLOW.has(pth.length > 1 && pth.endsWith('/') ? pth.slice(0, -1) : pth);
+const norm = (pth: string): string => (pth.length > 1 && pth.endsWith('/') ? pth.slice(0, -1) : pth);
+const tombstoneAllows = (pth: string): boolean => TOMBSTONE_WRITE_ALLOW.has(norm(pth));
+// Suspension is a REVERSIBLE freeze, so its allowlist is wider than the
+// tombstone's: on top of the same three escape hatches, a suspended org keeps
+// the whole billing surface so it can pay, top up, or raise a limit and get
+// itself unblocked. A deleted org has nothing to buy its way back from; a
+// suspended one usually does.
+const suspensionAllows = (pth: string): boolean =>
+  tombstoneAllows(pth) || norm(pth).startsWith('/v1/billing/');
 app.use('/v1/*', async (c: any, next: any) => {
   const method = c.req.method;
   const auth = c.get('auth') as AuthCtx | undefined;
@@ -1158,6 +1166,23 @@ app.use('/v1/*', async (c: any, next: any) => {
   // reads still settle, and the two escape hatches below let them move on.
   if (!tombstoneAllows(path) && await isOrgTombstoned(auth.orgId)) {
     return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+  }
+  // Suspended org: refuse writes, same placement and for the same reason as the
+  // tombstone check above — /v1/auth/* is where invites and API keys are minted,
+  // so a suspension that ran after the spend-gate's open prefixes would freeze
+  // nothing that matters. 403 rather than 410: the org still exists and this
+  // ends on its own at expires_at, which the body states so the caller can see
+  // when without asking anyone.
+  if (!suspensionAllows(path)) {
+    const susp = await getOrgSuspension(auth.orgId);
+    if (susp) {
+      return c.json({
+        error: `this organization is suspended: ${susp.reason}`,
+        code: 'organization_suspended',
+        reason: susp.reason,
+        expiresAt: susp.expiresAt.toISOString(),
+      }, 403);
+    }
   }
   if (SPEND_GATE_OPEN_PREFIXES.some((p) => path.startsWith(p))) return next();
   if (isOverLimit(auth.orgId)) {
@@ -1308,6 +1333,20 @@ const compatTombstoneGate = (vendor: 'e2b' | 'daytona') => async (c: any, next: 
   try { auth = await authenticateCompat(c.req.raw, vendor); } catch { return next(); }
   if (auth && auth.role !== 'admin' && await isOrgTombstoned(auth.orgId)) {
     return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+  }
+  // Suspension rides along for the same reason the tombstone does: this plane
+  // routes around the /v1 middleware entirely, so a freeze that only lived there
+  // would be a freeze any tenant could step around by switching SDKs.
+  if (auth && auth.role !== 'admin') {
+    const susp = await getOrgSuspension(auth.orgId);
+    if (susp) {
+      return c.json({
+        error: `this organization is suspended: ${susp.reason}`,
+        code: 'organization_suspended',
+        reason: susp.reason,
+        expiresAt: susp.expiresAt.toISOString(),
+      }, 403);
+    }
   }
   return next();
 };

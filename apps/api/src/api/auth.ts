@@ -19,7 +19,8 @@ import type { AuthCtx } from '../auth';
 import { normalizeScopes, SCOPE_RESOURCES, SCOPE_PRESETS } from '../scopes';
 import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
-import { createInvite } from '../invites';
+import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS } from '../invites';
+import { getOrgSuspension } from '../orgSuspension';
 import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, cfgJson, K, appsEnabled, volumesEnabled } from '../config';
 
 export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
@@ -358,10 +359,18 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const spec = orgSpecLimits(auth.orgId);
     const pool = orgPoolLimits(auth.orgId);
     const used = await poolUsed;
+    // Suspension state rides along here rather than getting an endpoint of its
+    // own: this is already fetched on the org page, it is read-only, and a
+    // suspended tenant hitting a 403 on every write deserves to be told why
+    // in-product rather than having to read an error body.
+    const suspension = await getOrgSuspension(auth.orgId);
     // Sandbox count cap is DERIVED (pool ÷ per-sandbox min), not a standalone knob.
     // null = unlimited (pool unlimited on every dimension, e.g. enterprise).
     return c.json({
       tier,
+      suspended: suspension
+        ? { reason: suspension.reason, expiresAt: suspension.expiresAt.toISOString() }
+        : null,
       sandboxes: { used: sandboxesUsed, cap: orgMaxSandboxes(auth.orgId) },
       inflight:  { used: inflightUsed,  cap: caps.inflight },
       templates: { used: templatesUsed, cap: caps.templates },
@@ -463,6 +472,82 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ok: true });
   })
 
+  // Leave the active org under your own steam. The counterpart to DELETE
+  // /orgs/members/:userId above: that one is someone else evicting you, this is
+  // you walking out. Without it the only way out of an org was to ask an
+  // owner/admin to remove you, which is not a thing a departing contractor or a
+  // mis-clicked invite acceptance should have to negotiate.
+  //
+  // Not folded into the DELETE handler as a `userId === me` special case: that
+  // route is owner/admin-gated, and threading a self-exemption through a
+  // privilege check is exactly how privilege checks acquire holes.
+  .post('/orgs/leave', async (c) => {
+    const auth = c.get('auth');
+    if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
+    const me = auth.userId;
+    const [m] = await db.select().from(bauthMember).where(and(
+      eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, me),
+    )).limit(1);
+    if (!m) return c.json({ error: 'not a member of this organization' }, 404);
+    // Last-owner guard, same predicate and same 409 as remove/demote above.
+    // This is also what stops you leaving your personal org: you are its only
+    // owner, so no separate "is this the personal org" heuristic is needed (and
+    // the slug-shape heuristic the UI once used for that matched real team orgs
+    // too — see the note in OrganizationTab).
+    if (m.role === 'owner') {
+      const owners = await db.execute<any>(/* sql */ require('drizzle-orm').sql`
+        SELECT count(*)::int AS n FROM bauth_member WHERE organization_id = ${auth.orgId} AND role = 'owner'`);
+      if (Number((owners as any[])[0]?.n ?? 0) <= 1) {
+        return c.json({
+          error: "can't leave as the last owner — transfer ownership or delete the organization first",
+          code: 'last_owner',
+        }, 409);
+      }
+    }
+    // Identical transaction to the removal path: revoke this user's live keys
+    // for the org in the same commit that drops the membership, so a departing
+    // member's credentials die with their access rather than one sweep later.
+    const revokedKeyCount = await db.transaction(async (tx) => {
+      const revoked = await tx.update(apiKeys).set({ revokedAt: new Date() }).where(and(
+        eq(apiKeys.orgId, auth.orgId),
+        eq(apiKeys.userId, me),
+        isNull(apiKeys.revokedAt),
+      )).returning({ id: apiKeys.id });
+      await tx.delete(bauthMember).where(and(
+        eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, me),
+      ));
+      return revoked.length;
+    });
+    // Repoint the session at some org the user is still in. Leaving this to the
+    // resolver in auth/index.ts would also work (it self-heals an active org the
+    // user is no longer a member of), but doing it here means the response can
+    // tell the client where it landed instead of making it guess and refetch.
+    let activeOrgId: string | null = null;
+    const [next] = await db.select({ organizationId: bauthMember.organizationId })
+      .from(bauthMember).where(eq(bauthMember.userId, me)).limit(1);
+    activeOrgId = next?.organizationId ?? null;
+    if (auth.sessionId && activeOrgId) {
+      await db.update(bauthSession).set({ activeOrganizationId: activeOrgId })
+        .where(eq(bauthSession.id, auth.sessionId));
+    }
+    // Audit against the org being LEFT — audit(c,…) would stamp auth.orgId,
+    // which happens to be the same org here, but stating it explicitly keeps
+    // this correct if the active-org semantics ever change underneath it.
+    (c as any).set('audited', true);
+    const a = ctxActor(c);
+    await auditRaw({
+      orgId: auth.orgId, apiKeyId: a.apiKeyId, action: 'org.member_left',
+      resourceType: 'user', resourceId: me,
+      actorUserId: a.actorUserId, actorType: a.actorType, status: 'ok',
+      source: a.source, ip: a.ip,
+      metadata: {
+        left_role: m.role, revoked_api_keys: revokedKeyCount,
+        ...(a.impersonatedBy ? { impersonated_by: a.impersonatedBy } : {}),
+      },
+    }, { sync: true });
+    return c.json({ ok: true, orgId: auth.orgId, activeOrgId, revokedApiKeys: revokedKeyCount });
+  })
+
   // All invites for the active org (pending AND accepted) so the dashboard can
   // render the "pending / past" list. Revoked ones are deleted, so they drop off.
   .get('/orgs/invites', async (c) => {
@@ -500,15 +585,28 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         FROM bauth_invitation i
         JOIN bauth_organization o ON o.id = i.organization_id
         LEFT JOIN bauth_user iu   ON iu.id = i.inviter_id
-       WHERE lower(i.email) = ${u.email.toLowerCase()}
-         AND i.status = 'pending'
-         AND i.expires_at > now()
-         AND NOT EXISTS (
-           SELECT 1 FROM bauth_member m
-            WHERE m.organization_id = i.organization_id
-              AND m.user_id = ${auth.userId})
+       WHERE ${receivedInvitesPredicate(u.email, auth.userId)}
        ORDER BY i.expires_at DESC`);
     return c.json(rows as any[]);
+  })
+
+  // Just the NUMBER of live invitations addressed to me. Same predicate as the
+  // list above, shared rather than repeated, so the two can never disagree.
+  //
+  // Exists because the dashboard badge only ever needed a count, and was paying
+  // for the full joined list (org names, inviter identities) on every session
+  // refresh to render one integer.
+  .get('/orgs/invites/received/count', async (c) => {
+    const auth = c.get('auth');
+    if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
+    const [u] = await db.select({ email: bauthUser.email })
+      .from(bauthUser).where(eq(bauthUser.id, auth.userId)).limit(1);
+    if (!u) return c.json({ count: 0 });
+    const rows = await db.execute<any>(sql`
+      SELECT count(*)::int AS n
+        FROM bauth_invitation i
+       WHERE ${receivedInvitesPredicate(u.email, auth.userId)}`);
+    return c.json({ count: Number((rows as any[])[0]?.n ?? 0) });
   })
 
   .post('/orgs/members/invite', async (c) => {
@@ -546,6 +644,81 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     ));
     await audit(c, 'org.invite_revoked', { resourceType: 'invite', resourceId: c.req.param('id'), sync: true });
     return c.json({ ok: true });
+  })
+
+  // Edit a still-pending invite: change the role it grants, extend (or shorten)
+  // its expiry, or both. Previously the only way to fix a wrong role was to
+  // revoke and re-send, which invalidates a link the recipient may already have
+  // open and re-triggers an email for what is really a correction.
+  //
+  // The accept URL is unchanged by an edit, so nothing is re-sent here. An admin
+  // who does want the recipient re-notified has /internal/admin/invites/:id/resend.
+  .patch('/orgs/invites/:id', async (c) => {
+    const auth = c.get('auth');
+    if (auth.orgRole !== 'owner' && auth.orgRole !== 'admin') return c.json({ error: 'owner/admin only' }, 403);
+    const id = c.req.param('id');
+    const body = z.object({
+      role: z.enum(['admin', 'member']).optional(),
+      expiresAt: z.string().datetime({ offset: true }).optional(),
+    }).parse(await c.req.json());
+    if (body.role === undefined && body.expiresAt === undefined) {
+      return c.json({ error: 'nothing to update — supply role and/or expiresAt' }, 400);
+    }
+    // Scoped to the caller's own org: an invite id from another tenant reads as
+    // absent rather than forbidden, so this can't be used to probe for ids.
+    const [inv] = await db.select().from(bauthInvitation).where(and(
+      eq(bauthInvitation.id, id),
+      eq(bauthInvitation.organizationId, auth.orgId),
+    )).limit(1);
+    if (!inv) return c.json({ error: 'invite not found' }, 404);
+    // Only pending invites are editable. Re-roling an already-ACCEPTED invite
+    // would change nothing about the membership it produced, so silently
+    // accepting the edit would be a lie; role changes for a member who has
+    // already joined go through PATCH /orgs/members/:userId.
+    if (inv.status !== 'pending') {
+      return c.json({ error: `invite already ${inv.status}`, code: 'invite_not_pending' }, 409);
+    }
+
+    let expiresAt: Date | undefined;
+    if (body.expiresAt !== undefined) {
+      expiresAt = new Date(body.expiresAt);
+      const now = Date.now();
+      if (expiresAt.getTime() <= now) {
+        return c.json({ error: 'expiresAt must be in the future', code: 'invalid_expiry' }, 400);
+      }
+      // Ceiling is the same TTL a fresh invite gets. Without it this endpoint is
+      // a way to mint a permanent org-access link, which is a strictly worse
+      // credential than an API key and one nobody would think to go looking for.
+      if (expiresAt.getTime() > now + INVITE_TTL_MS) {
+        return c.json({
+          error: `expiresAt is too far out — at most ${INVITE_TTL_MS / 86_400_000} days from now`,
+          code: 'expiry_too_far',
+        }, 400);
+      }
+    }
+
+    await db.update(bauthInvitation).set({
+      ...(body.role !== undefined ? { role: body.role } : {}),
+      ...(expiresAt ? { expiresAt } : {}),
+    }).where(and(
+      eq(bauthInvitation.id, id),
+      eq(bauthInvitation.organizationId, auth.orgId),
+    ));
+    await audit(c, 'org.invite_updated', {
+      resourceType: 'invite', resourceId: id, sync: true,
+      metadata: {
+        email: inv.email,
+        ...(body.role !== undefined ? { role: body.role, previous_role: inv.role } : {}),
+        ...(expiresAt ? { expires_at: expiresAt.toISOString(), previous_expires_at: inv.expiresAt.toISOString() } : {}),
+      },
+    });
+    return c.json({
+      id,
+      email: inv.email,
+      role: body.role ?? inv.role ?? 'member',
+      status: inv.status,
+      expiresAt: expiresAt ?? inv.expiresAt,
+    });
   })
 
   // Public preview — the login page shows "You were invited to <orgName>. Sign

@@ -204,6 +204,7 @@ const uiConfirm = (props) => _dlgOpen('confirm', props); // → Promise<boolean>
 const uiAlert   = (props) => _dlgOpen('alert', props);   // → Promise<void>
 const uiPrompt  = (props) => _dlgOpen('prompt', props);  // → Promise<string|null>
 const uiDrain   = (props) => _dlgOpen('drain', props);   // → Promise<object|null>
+const uiSuspend = (props) => _dlgOpen('suspend', props); // → Promise<object|null>
 
 // "1440" → "1d", "90" → "1h 30m" — humanises the drain restart deadline.
 const fmtMins = (m) => {
@@ -339,6 +340,82 @@ const DrainDialog = ({ label, onClose }) => {
     <//>`;
 };
 
+// Suspending an org: a reversible freeze (no new spend, no mutations) with a
+// mandatory reason and a mandatory end date. Modelled on DrainDialog rather than
+// a uiPrompt chain because three stacked prompts for one action is exactly the
+// off-brand flow those helpers were introduced to replace.
+//
+// There is no "forever" option on purpose: the API requires an expiry so a
+// suspension always lifts itself, and an org you never intend to unfreeze should
+// be deleted instead.
+const SUSPEND_WINDOWS = [
+  { id: '1',  title: '24 hours',  blurb: 'A pause to get attention. Lifts itself tomorrow.' },
+  { id: '7',  title: '7 days',    blurb: 'A real freeze while something gets resolved.' },
+  { id: '30', title: '30 days',   blurb: 'Long hold. Consider deletion if it will not come back.' },
+];
+const SuspendDialog = ({ label, onClose }) => {
+  const [days, setDays] = useState('7');
+  const [reason, setReason] = useState('');
+  const [grace, setGrace] = useState('');
+  const submit = () => {
+    const r = reason.trim();
+    if (!r) return;                                  // reason is required server-side
+    const expiresAt = new Date(Date.now() + (parseInt(days, 10) || 7) * 86400000).toISOString();
+    // Empty grace means "leave running sandboxes alone", which is the default and
+    // the safe answer. A typed 0 is a real value (stop them on the next cycle).
+    const g = grace.trim() === '' ? undefined : parseInt(grace, 10);
+    onClose({ reason: r, expiresAt, ...(g === undefined || Number.isNaN(g) ? {} : { cleanupGraceHours: g }) });
+  };
+  const footer = html`<${React.Fragment}>
+    <button class="btn-secondary" onClick=${() => onClose(null)}>Cancel</button>
+    <button class="btn-danger-solid" disabled=${!reason.trim()} onClick=${submit}>Suspend org</button>
+  <//>`;
+  return html`
+    <${DialogShell} onClose=${() => onClose(null)} icon=${AlertTriangle} tone="danger" wide=${true}
+      title="Suspend organization" subtitle=${label} footer=${footer}>
+      <${React.Fragment}>
+      <div class="text-[12px] text-zinc-400 mb-3">
+        Blocks new sandboxes and every change for this org. Data is kept and running sandboxes keep running.
+      </div>
+      <div class="space-y-2">
+        ${SUSPEND_WINDOWS.map((w) => {
+          const active = days === w.id;
+          return html`
+            <button key=${w.id} type="button" onClick=${() => setDays(w.id)}
+              class=${`w-full text-left flex items-start gap-3 px-3 py-2.5 border transition-colors ${active ? 'border-red-500/50 bg-red-500/[0.07]' : 'border-zinc-800 hover:border-zinc-700 bg-black/[0.02]'}`}>
+              <div class=${`shrink-0 mt-0.5 w-5 h-5 inline-flex items-center justify-center border ${active ? 'border-red-400 text-red-400' : 'border-zinc-700 text-zinc-600'}`}>
+                <${AlertTriangle} className="w-3 h-3" strokeWidth=${1.5} />
+              </div>
+              <div class="min-w-0">
+                <div class=${`text-[12px] ${active ? 'text-red-300' : 'text-zinc-200'}`}>${w.title}</div>
+                <div class="text-[11px] text-zinc-500 leading-snug mt-0.5">${w.blurb}</div>
+              </div>
+            </button>`;
+        })}
+      </div>
+      <div class="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3 border-t border-zinc-900 pt-3">
+        <div>
+          <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">Reason (required, shown to the org)</div>
+          <input autoFocus value=${reason} placeholder="payment dispute under review"
+            onInput=${(e) => setReason(e.target.value)}
+            class="w-full bg-black border border-zinc-800 focus:border-zinc-300 px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-zinc-200/30" />
+        </div>
+        <div>
+          <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">Cleanup grace (hours, optional)</div>
+          <input value=${grace} inputMode="numeric" placeholder="leave blank"
+            onInput=${(e) => setGrace(e.target.value.replace(/[^0-9]/g, ''))}
+            class="w-full bg-black border border-zinc-800 focus:border-zinc-300 px-2.5 py-1.5 text-xs font-mono text-right outline-none focus:ring-1 focus:ring-zinc-200/30" />
+          <div class="text-[10px] text-zinc-600 mt-1">
+            ${grace.trim() === ''
+              ? 'Running sandboxes are left alone.'
+              : `Running sandboxes are STOPPED after ${grace}h suspended. Never deleted.`}
+          </div>
+        </div>
+      </div>
+      <//>
+    <//>`;
+};
+
 // Shared confirm/alert layout (icon + message + buttons). `requireType` adds a
 // type-to-confirm gate for destructive actions: the primary button stays
 // disabled until the operator types the exact phrase (e.g. "delete"), so a
@@ -391,6 +468,7 @@ const DialogHost = () => {
   if (!d) return null;
   const close = (v) => _dlgResolve(d.id, v);
   if (d.kind === 'drain')  return html`<${DrainDialog}  key=${d.id} ...${d.props} onClose=${close} />`;
+  if (d.kind === 'suspend') return html`<${SuspendDialog} key=${d.id} ...${d.props} onClose=${close} />`;
   if (d.kind === 'prompt') return html`<${PromptDialog} key=${d.id} ...${d.props} onClose=${close} />`;
   return html`<${ConfirmDialog} key=${d.id} kind=${d.kind} props=${d.props} onClose=${close} />`;
 };
@@ -1878,6 +1956,35 @@ const OrgsView = ({ token }) => {
     }
   };
 
+  // Suspend / unsuspend. Suspending collects a reason + window (and an optional
+  // cleanup grace) in one dialog; lifting is a single confirm, because it is the
+  // safe direction and an operator undoing a mistake shouldn't have to fill in a
+  // form to do it.
+  const setSuspended = async (org, suspend) => {
+    let body = null;
+    if (suspend) {
+      body = await uiSuspend({ label: org.name || org.id });
+      if (!body) return;
+    } else if (!(await uiConfirm({
+      title: 'Lift suspension?',
+      subtitle: org.name || org.id,
+      body: 'The org can create sandboxes and make changes again immediately.',
+    }))) return;
+    setBusyOrgId(org.id + ':suspend');
+    try {
+      const r = await apiFetch('/internal/admin/orgs/' + org.id + '/' + (suspend ? 'suspend' : 'unsuspend'), token, {
+        method: 'POST',
+        body: JSON.stringify(body ?? {}),
+      });
+      if (!r.ok) throw new Error('HTTP ' + r.status + ' ' + (await r.text()).slice(0, 200));
+      reload?.();
+    } catch (e) {
+      await uiAlert({ title: suspend ? 'Suspend failed' : 'Unsuspend failed', subtitle: org.id, body: e.message, tone: 'danger' });
+    } finally {
+      setBusyOrgId(null);
+    }
+  };
+
   // Purge an org's storage: DRY-RUN first (shows the plan), then confirm →
   // real run. Frees disk on the hosts (template.evict + sandbox.delete + cas.gc),
   // not just the slow deprecate→hourly-reaper path. includeRunning is off — only
@@ -1936,7 +2043,7 @@ const OrgsView = ({ token }) => {
       setBusyOrgId(null);
     }
   };
-  if (loading && !data) return html`<${SkelTable} heads=${['org', 'name', 'kind', 'active', 'gpus in use', 'gpu access', 'billable', 'purge']} cols=${[{ w: 120, cls: 'font-mono' }, { w: 150 }, { w: 80 }, { w: 50, num: true }, { w: 60, num: true }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }]} n=${8} />`;
+  if (loading && !data) return html`<${SkelTable} heads=${['org', 'name', 'kind', 'active', 'gpus in use', 'gpu access', 'billable', 'access', 'purge']} cols=${[{ w: 120, cls: 'font-mono' }, { w: 150 }, { w: 80 }, { w: 50, num: true }, { w: 60, num: true }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }]} n=${8} />`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   if (!data?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no orgs</div>`;
   return html`
@@ -1947,7 +2054,7 @@ const OrgsView = ({ token }) => {
            neither what they show nor what clicking them does. -->
       <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
         <th>org</th><th>name</th><th>kind</th>
-        <th>active</th><th>gpus in use</th><th>gpu access</th><th>billable</th><th>purge</th>
+        <th>active</th><th>gpus in use</th><th>gpu access</th><th>billable</th><th>access</th><th>purge</th>
       </tr></thead>
       <tbody class="divide-y divide-zinc-900">${data.map(o => html`
         <tr key=${o.id}>
@@ -1972,6 +2079,17 @@ const OrgsView = ({ token }) => {
               onClick=${() => toggle(o, 'internal', !o.internal)}
               title="internal orgs are excluded from finance revenue and shown as internal spend"
             >${busyOrgId === o.id + ':internal' ? '…' : (o.internal ? 'internal · make billable' : 'billable · make internal')}</button>
+          </td>
+          <td>
+            <button
+              class=${'badge ' + (o.suspended ? 'b-err' : 'b-mut')}
+              style=${{ cursor: 'pointer', opacity: busyOrgId === o.id + ':suspend' ? 0.5 : 1 }}
+              disabled=${busyOrgId === o.id + ':suspend'}
+              onClick=${() => setSuspended(o, !o.suspended)}
+              title=${o.suspended
+                ? `suspended: ${o.suspensionReason || '—'} · lifts ${o.suspensionExpiresAt ? new Date(o.suspensionExpiresAt).toLocaleString() : '—'}`
+                : 'freeze this org: no new sandboxes and no changes, reversibly. data and running sandboxes are kept'}
+            >${busyOrgId === o.id + ':suspend' ? '…' : (o.suspended ? 'suspended · lift' : 'active · suspend')}</button>
           </td>
           <td>
             <button
