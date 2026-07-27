@@ -12,6 +12,7 @@
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
+import { DatePicker } from '@/components/date-picker';
 import PtLogo from '@/components/pt-logo';
 import { PaneTabs } from '@/components/pane-tabs';
 import { useIsMobile } from '@/lib/use-is-mobile';
@@ -6923,7 +6924,11 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated }) {
         onChange: e => setName(e.target.value), onKeyDown: e => { if (e.key === 'Enter') submit(); },
       })),
     h(Field, { label: 'Expires', hint: 'Leave empty for a key that never expires.' },
-      h('input', { type: 'date', className: 'input w-full', value: expires, min: tomorrow, onChange: e => setExpires(e.target.value) })),
+      h(DatePicker, {
+        value: expires, min: tomorrow, onChange: setExpires,
+        placeholder: 'Never expires', 'aria-label': 'Expiry date',
+        presets: [{ label: '30 days', days: 30 }, { label: '90 days', days: 90 }, { label: '1 year', days: 365 }],
+      })),
     h(Field, { label: 'Access', className: 'mb-0' },
       h(Segmented, {
         full: true, value: mode, onChange: setMode, ariaLabel: 'Access level',
