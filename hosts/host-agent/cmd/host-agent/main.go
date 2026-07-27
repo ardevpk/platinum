@@ -1984,6 +1984,38 @@ func handle(ctx context.Context, c hostCommand) {
 		if s3Client != nil {
 			defer os.Remove(archPath)
 		}
+		// IDEMPOTENCE: source gone, but S3 already holds this sandbox's archive →
+		// this is a REDELIVERY of an archive that already succeeded, not data loss.
+		//
+		// Without this, the retry runs tar against a directory the first (successful)
+		// attempt already removed, fails "Cannot stat: No such file", and
+		// reconcileStuckArchive reads that exact string as source-gone and
+		// TERMINALIZES the sandbox — deleted_at + "data lost" — while a perfectly
+		// good tarball sits in S3. 8 sandboxes were deleted that way (2026-07-14 and
+		// 07-27) and had to be restored by hand.
+		//
+		// Redelivery is normal here: sandbox.archive has maxAttempts 3 and a 1800 s
+		// visibility timeout, and an archive queued behind the concurrency gate can
+		// exceed it. Reporting success is the truthful answer — the bytes ARE in
+		// object storage under this key.
+		if _, serr := os.Stat(src); os.IsNotExist(serr) && s3Client != nil {
+			key := s3Client.Key("archives", p.SandboxID+".tar.zst")
+			ctx3, cancel3 := context.WithTimeout(context.Background(), 30*time.Second)
+			size, etag, exists, herr := s3Client.Stat(ctx3, key)
+			cancel3()
+			if herr == nil && exists && size > 0 {
+				log.Printf("[host-agent] sandbox %s archive already in s3://%s/%s (%d bytes) and source is gone — treating redelivery as done",
+					p.SandboxID, s3Client.Bucket(), key, size)
+				result = map[string]any{
+					"ok": true, "path": archPath, "sizeBytes": size,
+					"s3Bucket": s3Client.Bucket(), "s3Key": key, "s3ETag": etag,
+				}
+				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "archived"}
+				break
+			}
+			// No object either → genuinely gone. Fall through so tar produces the
+			// "Cannot stat" the CP terminalizes on; that path is still correct.
+		}
 		// nice + idle-ionice + bounded zstd threads so archiving a stopped box can't
 		// CPU-starve serving VMs co-resident on the host (see backup path / RC-4).
 		out, err := exec.Command("nice", "-n", "19", "ionice", "-c", "3", "tar", "-I", "zstd -T2", "-cf", archPath, "-C", filepath.Join(dataRoot, "vms"), p.SandboxID).CombinedOutput()
