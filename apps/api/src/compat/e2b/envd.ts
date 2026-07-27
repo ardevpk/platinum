@@ -1,4 +1,5 @@
 import { create, fromBinary, fromJson, toBinary, toJson, type DescMessage } from '@bufbuild/protobuf';
+import { isOrgTombstoned } from '../../orgTombstone';
 import { exec } from '../core/execService';
 import * as files from '../core/fileService';
 import type { NeutralFileEntry } from '../core/types';
@@ -213,6 +214,14 @@ export async function handleEnvdRequest(
   // live DB so a revoked key stops working immediately. Same 401 message/shape
   // as a bad token — no oracle that distinguishes "revoked" from "forged".
   if (!(await revalidateEnvdAuth(auth))) return envdError(401, 'Invalid sandbox access token');
+  // Soft-deleted org: no writes, no execution. Enforced HERE rather than at the
+  // Hono mount because the canonical vendor host routes call this function
+  // directly from the Bun fetch handler, and the path-based route is registered
+  // before the mount middleware — neither reaches an outer gate. Reads stay
+  // open so a tenant can still retrieve files while winding down.
+  if (req.method !== 'GET' && req.method !== 'HEAD' && await isOrgTombstoned(auth.orgId)) {
+    return envdError(410, 'this organization has been deleted');
+  }
   try {
     await getSandbox(auth, shortId);
     const url = new URL(req.url);

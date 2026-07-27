@@ -7,6 +7,7 @@
 
 import { Hono } from 'hono';
 import { authenticateCompat } from '../core/auth';
+import { isOrgTombstoned } from '../../orgTombstone';
 import { AuthOverloadedError } from '../../authSemaphore';
 import { CompatError } from '../core/sandboxService';
 import * as svc from '../core/sandboxService';
@@ -38,6 +39,19 @@ e2bControlPlane.onError((err: any, c: any) => {
     return c.json(e2bError(503, 'overloaded, retry'), 503);
   }
   return fail(c, err);
+});
+
+// Soft-delete gate on the app itself. The canonical vendor host dispatches
+// e2bControlPlane.fetch() straight from the Bun fetch handler, so a middleware
+// registered on the /api/e2b mount in server.ts never runs for it.
+e2bControlPlane.use('*', async (c, next) => {
+  const m = c.req.method;
+  if (m === 'GET' || m === 'HEAD') return next();
+  const auth = await authenticateCompat(c.req.raw, 'e2b');
+  if (auth && auth.role !== 'admin' && await isOrgTombstoned(auth.orgId)) {
+    return c.json({ code: 410, message: 'this organization has been deleted' }, 410);
+  }
+  return next();
 });
 
 e2bControlPlane.use('*', async (c, next) => {
