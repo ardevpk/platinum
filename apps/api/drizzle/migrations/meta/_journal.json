@@ -225,6 +225,13 @@
       "when": 1785093741038,
       "tag": "0031_late_captain_britain",
       "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1785118876920,
+      "tag": "0032_supreme_kronos",
+      "breakpoints": true
     }
   ]
 }

@@ -1502,13 +1502,20 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
         ),
       ),
       // Org switcher — popover, no page reload. Click-outside / Escape close.
-      activeOrg && h('div', { className: 'relative', ref: orgMenuRef },
+      // Gated on the SESSION, not on activeOrg resolving inside orgs[]: the
+      // active org can legitimately be missing from that list (it was deleted
+      // out from under you by another owner — the list drops archived orgs, the
+      // session still points at one). Hiding the switcher there would take the
+      // only way out — switching org, and "+ Create organization" — with it.
+      me?.user && h('div', { className: 'relative', ref: orgMenuRef },
         h('button', {
           onClick: () => setOrgMenuOpen(v => !v),
           className: 'w-full text-left frame frame-hover px-2 py-1.5 flex items-center justify-between text-[12px]',
         },
           h('span', { className: 'truncate' },
-            h('span', { className: 'text-zinc-200' }, activeOrg.name),
+            activeOrg
+              ? h('span', { className: 'text-zinc-200' }, activeOrg.name)
+              : h('span', { className: 'text-zinc-500' }, 'No organization'),
           ),
           h('span', { className: 'text-zinc-500 ml-2' }, orgMenuOpen ? '▾' : '▸'),
         ),
