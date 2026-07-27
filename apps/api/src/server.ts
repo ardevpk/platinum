@@ -29,6 +29,7 @@ import { templatesRoute } from './api/templates';
 import { adminRoute } from './api/admin';
 import { promotionsAdminRoute } from './api/promotionsAdmin';
 import { tierAdminRoute } from './api/tierAdmin';
+import { paymentsAdminRoute } from './api/paymentsAdmin';
 import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { providersRoute } from './api/providers';
 import { volumesRoute } from './api/volumes';
@@ -1615,6 +1616,11 @@ app.route('/internal/admin', adminRoute);
 app.route('/internal/admin', providersRoute);
 app.route('/internal/admin/promotions', promotionsAdminRoute);
 app.route('/internal/admin/tiers', tierAdminRoute);
+// Payments + operator-issued refunds. Mounted at the same prefix as adminRoute
+// (Hono falls through to the next router when the first does not match), so the
+// org-scoped levers here read as /internal/admin/orgs/:id/… alongside the
+// credit adjustment adminRoute already owns.
+app.route('/internal/admin', paymentsAdminRoute);
 
 // The browser-facing UI (landing, /dashboard, /_admin, /docs, /llms.txt) lives
 // on platinum.dev — Vercel, served from apps/web (Next.js). The control plane
