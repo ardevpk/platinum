@@ -37,7 +37,7 @@ import { makeOrg, cleanupOrg } from '../test/factories';
 const stripeState = {
   amountReceived: 50_000,
   amountRefunded: 0,
-  createThrows: null as null | { message: string; code?: string },
+  createThrows: null as null | { message: string; code?: string; type?: string; statusCode?: number },
   refundStatus: 'succeeded' as string,
   refundsCreated: [] as Array<{ params: any; options: any }>,
   // Stripe's own idempotency behaviour: the same key returns the ORIGINAL
@@ -87,6 +87,11 @@ mock.module('../stripe', () => ({
         if (stripeState.createThrows) {
           const e: any = new Error(stripeState.createThrows.message);
           e.code = stripeState.createThrows.code ?? 'card_error';
+          // `type` and `statusCode` are what the SDK actually carries, and what
+          // decides refusal-vs-indeterminate. Default to a definitive refusal so
+          // pre-existing cases keep their old meaning.
+          e.type = stripeState.createThrows.type ?? 'invalid_request_error';
+          if (stripeState.createThrows.statusCode != null) e.statusCode = stripeState.createThrows.statusCode;
           throw e;
         }
         const key = options?.idempotencyKey;
@@ -508,6 +513,155 @@ dbTest('a webhook-FAILED refund stops the row reading as in-flight', async () =>
   expect(row.failure_message).toBe('expired_or_canceled_card');
   // A refund the customer never received must never be clawed back from them.
   expect(await balance(org)).toBe(600_000_000);
+});
+
+// ── a throw is not a rejection ────────────────────────────────────────────
+//
+// If Stripe DECIDED (bad amount, dead card, already refunded) no refund exists
+// and the claim is genuinely dead. If the call merely failed to COMPLETE
+// (connection reset, timeout, 5xx, 429) Stripe may well have created the refund
+// before the answer was lost. Marking that second case 'failed' makes the row
+// terminal, which makes it unresumable, which sends the operator to "retry with
+// a NEW key" — and a new key against a refund that DID land issues a second real
+// one. The classification is what stands between a blip and a double refund.
+
+const INDETERMINATE = [
+  { label: 'connection error', throws: { message: 'socket hang up', code: 'ECONNRESET', type: 'api_connection_error' } },
+  { label: 'Stripe 5xx',       throws: { message: 'internal error', code: 'api_error', type: 'api_error', statusCode: 500 } },
+  { label: 'rate limit',       throws: { message: 'too many requests', code: 'rate_limit', type: 'rate_limit_error', statusCode: 429 } },
+  { label: 'unclassifiable',   throws: { message: 'boom', code: 'weird', type: 'something_new' } },
+];
+
+for (const c of INDETERMINATE) {
+  dbTest(`a ${c.label} leaves the claim RESUMABLE, never terminal`, async () => {
+    const { org, pi } = await seedPurchase();
+    stripeState.createThrows = c.throws as any;
+
+    const r = await post(admin, `/internal/admin/payments/${pi}/refund`,
+      { amount_usd: 100, reason: 'network trouble', idempotency_key: `indet-${c.label.replace(/\W/g, '')}` });
+    expect(r.status).toBe(502);
+    const body = await r.json() as any;
+    expect(body.code).toBe('stripe_indeterminate');
+    // The operator must be steered to the SAME key — a new one is what duplicates.
+    expect(body.error).toContain('SAME idempotency key');
+    expect(body.error).toContain('Do not retry with a new key');
+
+    const [row] = await requests(pi);
+    expect(row.state).toBe('pending');                 // resumable, NOT 'failed'
+    expect(row.failure_message).toBe(c.throws.message);
+    expect(await balance(org)).toBe(600_000_000);
+  });
+}
+
+dbTest('an indeterminate failure whose refund DID land is adopted on retry, not duplicated', async () => {
+  const { org, pi } = await seedPurchase();
+  // The call reached Stripe and created the refund; the answer was lost on the
+  // way back. This is the case that used to end in two refunds.
+  stripeState.createThrows = { message: 'socket hang up', code: 'ECONNRESET', type: 'api_connection_error' } as any;
+  const first = await post(admin, `/internal/admin/payments/${pi}/refund`,
+    { amount_usd: 100, reason: 'lost answer', idempotency_key: 'lost-1' });
+  expect(first.status).toBe(502);
+
+  const [row] = await requests(pi);
+  stripeState.byPi.set(pi, [{
+    id: 're_landed_anyway', status: 'succeeded', amount: 10_000, currency: 'usd',
+    charge: 'ch_' + pi, payment_intent: pi, reason: 'requested_by_customer',
+    metadata: { platinum_request_id: row.id },
+  }]);
+  stripeState.createThrows = null;
+
+  const second = await post(admin, `/internal/admin/payments/${pi}/refund`,
+    { amount_usd: 100, reason: 'lost answer', idempotency_key: 'lost-1' });
+  expect(second.status).toBe(200);
+  const body = await second.json() as any;
+  expect(body.resumed).toBe(true);
+  expect(body.refund_id).toBe('re_landed_anyway');
+  expect(stripeState.refundsCreated.length).toBe(0);   // nothing new was created
+  expect(await balance(org)).toBe(600_000_000 - 120_000_000);
+});
+
+dbTest('a definitive refusal still goes terminal', async () => {
+  const { pi } = await seedPurchase();
+  stripeState.createThrows = { message: 'charge already refunded', code: 'charge_already_refunded', type: 'invalid_request_error', statusCode: 400 } as any;
+  const r = await post(admin, `/internal/admin/payments/${pi}/refund`,
+    { amount_usd: 100, reason: 'definitive', idempotency_key: 'definitive-1' });
+  expect(r.status).toBe(502);
+  expect((await r.json() as any).code).toBe('stripe_refund_failed');
+  expect((await requests(pi))[0].state).toBe('failed');
+});
+
+// ── a completed refund must not block its own recovery ────────────────────
+
+dbTest('a stalled FULL refund resumes even though nothing is refundable any more', async () => {
+  const { org, pi } = await seedPurchase();
+  const stalled = await stallClaim(org, pi, 'fullstall', 50_000);
+  // Attempt 1 refunded the payment IN FULL and its answer was lost, so Stripe now
+  // reports 0 refundable. The retry used to 409 `nothing_refundable` on the
+  // pre-check and never reach the recovery path written for exactly this case,
+  // leaving the clawback stranded on a webhook that may never come.
+  stripeState.amountRefunded = 50_000;
+  stripeState.byPi.set(pi, [{
+    id: 're_full_landed', status: 'succeeded', amount: 50_000, currency: 'usd',
+    charge: 'ch_' + pi, payment_intent: pi, metadata: { platinum_request_id: stalled },
+  }]);
+
+  const r = await post(admin, `/internal/admin/payments/${pi}/refund`,
+    { reason: 'retry the full refund', idempotency_key: 'fullstall' });
+  expect(r.status).toBe(200);
+  const body = await r.json() as any;
+  expect(body.resumed).toBe(true);
+  expect(body.refund_id).toBe('re_full_landed');
+  expect(stripeState.refundsCreated.length).toBe(0);
+  // The whole $600 grant comes back for the whole $500 charge.
+  expect(await balance(org)).toBe(0);
+  expect((await requests(pi))[0].state).toBe('succeeded');
+});
+
+dbTest('a FRESH refund is still refused when nothing is refundable', async () => {
+  const { pi } = await seedPurchase();
+  stripeState.amountRefunded = 50_000;
+  // No prior claim ⇒ the validation must still bite. Moving the retry check
+  // earlier must not have disabled the guard for genuinely new refunds.
+  const r = await post(admin, `/internal/admin/payments/${pi}/refund`,
+    { reason: 'nothing left', idempotency_key: 'fresh-nothing' });
+  expect(r.status).toBe(409);
+  expect((await r.json() as any).code).toBe('nothing_refundable');
+});
+
+// ── one payment, many names ───────────────────────────────────────────────
+
+dbTest('the same key under a DIFFERENT url alias is the same refund', async () => {
+  const { org } = await seedPurchase();
+  // Give this payment a checkout session as well, so it is addressable by both
+  // `pi_…` and `cs_…` — getPayment() resolves either to the same row.
+  const [led] = await pg!`SELECT id, external_ref FROM credit_ledger WHERE org_id = ${org} AND type = 'purchase'`;
+  const pi = led.external_ref as string;
+  const cs = 'cs_alias_' + pi;
+  await pg!`UPDATE credit_ledger SET metadata = ${pg!.json({ payment_intent: pi, checkout_session: cs })}
+             WHERE id = ${led.id}`;
+
+  const a = await post(admin, `/internal/admin/payments/${pi}/refund`,
+    { amount_usd: 100, reason: 'alias test', idempotency_key: 'alias-1' });
+  expect(a.status).toBe(200);
+  expect((await a.json() as any).applied).toBe(true);
+
+  // THE assertion. The key used to be namespaced on the URL string, so the same
+  // payment addressed as cs_… produced a different key, collided with nothing,
+  // and issued a SECOND real refund.
+  const b = await post(admin, `/internal/admin/payments/${cs}/refund`,
+    { amount_usd: 100, reason: 'alias test', idempotency_key: 'alias-1' });
+  expect(b.status).toBe(200);
+  const body = await b.json() as any;
+  expect(body.applied).toBe(false);
+  expect(body.message).toContain('already issued');
+  expect(stripeState.refundsCreated.length).toBe(1);
+  expect((await requests(pi)).length).toBe(1);
+  // And via the ledger id — the third name for the same payment.
+  const cRes = await post(admin, `/internal/admin/payments/${led.id}/refund`,
+    { amount_usd: 100, reason: 'alias test', idempotency_key: 'alias-1' });
+  expect((await cRes.json() as any).applied).toBe(false);
+  expect(stripeState.refundsCreated.length).toBe(1);
+  expect(await balance(org)).toBe(600_000_000 - 120_000_000);
 });
 
 // ── failure handling ──────────────────────────────────────────────────────
