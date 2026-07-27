@@ -1025,7 +1025,23 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Org-scoped: by-name resolves to the CALLER's own-org row or a global one —
     // never a different org's same-named template (per-org names, #88).
     const tpl = await lookupTemplate(raw.template, auth);
-    if (!tpl) return c.json({ error: 'template not found', template: raw.template }, 404);
+    if (!tpl) {
+      // AUDIT IT. This 404 used to be silent: no audit row, no host event, no
+      // sandbox row — so it was invisible to every dashboard and alert we have.
+      // On 2026-07-27 that cost a real conclusion: asked whether anyone hits the
+      // documented `pt-base` default (which exists in no org), the only evidence
+      // available was "no template audit events" and "no creates with an
+      // unresolvable template" — both vacuous, because a failed create writes
+      // NOTHING.
+      //
+      // Recorded for MEASUREMENT, not paging: the action name deliberately does
+      // not match the user_denied alert's patterns, because a mistyped template
+      // is user error and paging on it would be noise — the same call already
+      // made for auth.sign_in_failed. It makes "is anyone actually hitting the
+      // documented default?" a query instead of a guess.
+      fireForget('audit', audit(auth, 'sandbox.create.template_not_found', String(raw.template ?? ''), c));
+      return c.json({ error: 'template not found', template: raw.template }, 404);
+    }
     if (tpl.state !== 'ready') return c.json({ error: 'template not ready', state: tpl.state }, 409);
     // Org isolation (defense-in-depth, mainly for the by-id path): users can only
     // spawn from their own templates or globals (org_id IS NULL). Admins can spawn
