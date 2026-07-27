@@ -820,6 +820,12 @@ export const creditLedger = pgTable('credit_ledger', {
   orgTimeIdx: index('credit_ledger_org_time_idx').on(t.orgId, t.createdAt.desc().nullsFirst()),
   // Reconciliation lookups: "what did we already do about this Stripe object".
   extRefIdx: index('credit_ledger_ext_ref_idx').on(t.externalRef),
+  // NOTE: credit_ledger_payments_idx (the admin payments list's scan index) is
+  // deliberately NOT declared here. credit_ledger is a hot table, and a plain
+  // CREATE INDEX inside the transactional migrator blocks writers for the whole
+  // build — so like every other index on this table it lives in
+  // apps/api/migrations/ and is built CONCURRENTLY outside a transaction.
+  // See 2026-07-27-credit-ledger-payments-index.sql.
 }));
 
 // DEPRECATED — no longer written to. Used to be a pre-INSERT dedup layer, but
@@ -943,6 +949,61 @@ export const topupAttempts = pgTable('topup_attempts', {
 }, (t) => ({
   orgTimeIdx: index('topup_attempts_org_time_idx').on(t.orgId, t.createdAt.desc().nullsFirst()),
   stateIdx:   index('topup_attempts_state_idx').on(t.state),
+}));
+
+// ── Operator-issued refunds ───────────────────────────────────────────────
+// One row per refund an admin issues from the panel. The row is the CLAIM: it is
+// inserted BEFORE the Stripe call, under a UNIQUE on the namespaced idempotency
+// key, so two operators (or one double-click, or a proxy replaying the POST)
+// cannot put two refunds on the same charge.
+//
+// WHY THIS TABLE AND NOT JUST STRIPE'S IDEMPOTENCY KEY. Both are needed and they
+// stop different failures. Stripe's key collapses a RETRY after a lost response —
+// but only for ~24h, and only once the request has reached Stripe. This row
+// collapses a CONCURRENT double-submit at our own DB, before any network call,
+// and it survives forever as the record of who asked for what and why. Neither
+// alone is sufficient: without the Stripe key a retry after a timeout issues a
+// second real refund; without this row two parallel requests both pass their
+// pre-checks and race into Stripe with different keys.
+//
+// It is deliberately NOT the money record — credit_ledger is, written by the
+// shared refund handler off the `refund:<id>` key. This table records the
+// INTENT and its outcome, which is what an operator triaging "did my refund go
+// through?" actually needs to see.
+export const billingRefundRequests = pgTable('billing_refund_requests', {
+  id:              text('id').primaryKey(),
+  orgId:           text('org_id').notNull().references(() => bauthOrganization.id),
+  // The charge being reversed, by both of its names (see refunds.ts: a purchase
+  // is a Checkout Session wrapped around a PaymentIntent, and a refund only ever
+  // names the PI).
+  paymentIntentId: text('payment_intent_id').notNull(),
+  checkoutSessionId: text('checkout_session_id'),
+  orderId:         text('order_id'),
+  // What was asked for, in Stripe's unit. NULL amount == "refund whatever is
+  // still refundable", resolved to a number before the call and stored here.
+  amountCents:     integer('amount_cents').notNull(),
+  currency:        text('currency').notNull().default('usd'),
+  // 'pending' → 'succeeded' | 'failed'. 'pending' also covers the window where
+  // Stripe accepted the refund but has not settled it (ACH-style rails), and the
+  // crash window between the claim and the API call — an operator seeing a stuck
+  // 'pending' row knows to check Stripe before re-issuing.
+  state:           text('state').notNull().default('pending'),
+  stripeRefundId:  text('stripe_refund_id').unique('billing_refund_requests_refund_key'),
+  stripeReason:    text('stripe_reason'),           // duplicate|fraudulent|requested_by_customer
+  // WHY, in the operator's words. Required by the API, mirrored into the audit
+  // row and the customer-visible ledger line.
+  reason:          text('reason').notNull(),
+  failureCode:     text('failure_code'),
+  failureMessage:  text('failure_message'),
+  // The namespaced business key. UNIQUE is the whole point of this row.
+  idempotencyKey:  text('idempotency_key').notNull().unique('billing_refund_requests_idem_key'),
+  actorId:         text('actor_id'),
+  actorType:       text('actor_type').notNull().default('admin'),
+  createdAt:       timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt:       timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  orgTimeIdx: index('billing_refund_requests_org_time_idx').on(t.orgId, t.createdAt.desc().nullsFirst()),
+  piIdx:      index('billing_refund_requests_pi_idx').on(t.paymentIntentId),
 }));
 
 // ── Fenced per-sandbox metering watermark ─────────────────────────────────
