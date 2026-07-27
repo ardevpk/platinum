@@ -200,4 +200,47 @@ describe('POST /v1/auth/orgs/leave', () => {
     const res = await leave({ orgId, apiKeyId: 'key_x' });
     expect(res.status).toBe(403);
   });
+
+  // The guard is only worth anything if it survives two owners hitting it at the
+  // same instant. Read outside a transaction, both see a count of 2, both pass,
+  // and the org is left with zero owners — unrecoverable from inside the
+  // product. Exactly one of these must win.
+  dbTest('two owners leaving concurrently cannot both succeed', async () => {
+    const orgId = await org();
+    const a = await user();
+    const b = await user();
+    await addMember(orgId, a.id, 'owner');
+    await addMember(orgId, b.id, 'owner');
+
+    const [r1, r2] = await Promise.all([
+      leave({ orgId, userId: a.id, orgRole: 'owner' }),
+      leave({ orgId, userId: b.id, orgRole: 'owner' }),
+    ]);
+    const codes = [r1.status, r2.status].sort();
+    expect(codes).toEqual([200, 409]);
+
+    // The real assertion: an owner is still standing.
+    const [owners] = await pg`SELECT count(*)::int AS n FROM bauth_member
+                               WHERE organization_id = ${orgId} AND role = 'owner'`;
+    expect(owners.n).toBe(1);
+  });
+
+  // Same race through the eviction door rather than the exit door.
+  dbTest('two owners removing each other concurrently cannot both succeed', async () => {
+    const orgId = await org();
+    const a = await user();
+    const b = await user();
+    await addMember(orgId, a.id, 'owner');
+    await addMember(orgId, b.id, 'owner');
+
+    const remove = (actor: string, target: string) =>
+      appAs({ orgId, userId: actor, orgRole: 'owner' })
+        .request(`/v1/auth/orgs/members/${target}`, { method: 'DELETE' });
+
+    const [r1, r2] = await Promise.all([remove(a.id, b.id), remove(b.id, a.id)]);
+    expect([r1.status, r2.status].sort()).toEqual([200, 409]);
+    const [owners] = await pg`SELECT count(*)::int AS n FROM bauth_member
+                               WHERE organization_id = ${orgId} AND role = 'owner'`;
+    expect(owners.n).toBe(1);
+  });
 });
