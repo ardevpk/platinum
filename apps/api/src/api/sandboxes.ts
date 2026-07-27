@@ -41,7 +41,7 @@ import { enqueueHostCommand } from '../hostCommandPolicy';
 import { creditGateBlockReason } from '../billingGate';
 import { err } from '../apiError';
 import { eq, and, sql as sqlExpr } from 'drizzle-orm';
-import { orgScope, isCrossOrgActor, waitForCommand } from './_helpers';
+import { orgScope, isCrossOrgActor, waitForCommand, UNARCHIVE_INLINE_WAIT_MS } from './_helpers';
 import type { AuthCtx } from '../auth';
 
 // CreateBody accepts BOTH Platinum-native fields AND the E2B SDK shape so the e2b-code-interpreter
@@ -482,6 +482,38 @@ function bumpActivity(sandboxId: string): void {
 // — silent swallow was hiding broken audit logging + missed webhook deliveries.
 function fireForget(label: string, p: Promise<unknown>): void {
   p.catch((e) => console.warn(`[${label}] failed:`, e?.message ?? e));
+}
+
+// The unarchive hasn't finished, so we must NOT boot the VM. 202 + Retry-After,
+// row left in 'unarchiving'.
+//
+// This exists because both /start and /resume used to fall straight through to
+// the start when the wait elapsed: waitForCommand returns NULL on timeout, and
+// the only guard was `cmd?.status === 'failed'`, which null does not match. So
+// a timeout — the *expected* outcome for any real archive — was treated as
+// success. CH then opened a rootfs.ext4 that tar had not written yet and died
+//   Fatal error: VmRestore(... Cannot open disk path ... No such file or
+//   directory (os error 2))
+// leaving the row in failed-start AND stranding the multi-GB extract on disk
+// forever (nothing reconciles 'archived' against a jaildir that exists — 3 such
+// dirs found on prod .121, 2026-07-25).
+//
+// This was the COMMON path, not an edge case: 23 of 29 prod unarchives ran
+// longer than the old 60 s wait (p50 111 s, p90 167 s, max 1985 s).
+//
+// Leaving the row in 'unarchiving' is what makes the retry work — the state is
+// already reconciled: reconcileStuckArchive flips 'unarchiving' + cmd done →
+// 'stopped' (and + cmd failed → 'archived'), so the caller's next /start finds
+// the bytes local and boots in seconds. Callers already drive off `state`; the
+// dashboard and edge-proxy auto-resume both poll it.
+function stillUnarchiving(c: any, id: string, hostId: string, commandId: string) {
+  return c.json({
+    id,
+    state: 'unarchiving',
+    host_id: hostId,
+    command_id: commandId,
+    message: 'restoring from archive — poll state or retry shortly',
+  }, 202, { 'Retry-After': '20' });
 }
 
 // Shared expose logic. Called both from POST /v1/sandboxes (when caller
@@ -2611,8 +2643,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         hostId: targetHostId, sandboxId: id, op: 'sandbox.unarchive',
         payload: { sandboxId: id, s3Key: sbx.archiveS3Key ?? undefined },
       });
-      const cmd = await waitForCommand(unCmd, 60_000);
+      const cmd = await waitForCommand(unCmd, UNARCHIVE_INLINE_WAIT_MS);
       if (cmd?.status === 'failed') return c.json({ error: 'unarchive failed', commandId: unCmd }, 500);
+      if (cmd?.status !== 'done') return stillUnarchiving(c, id, targetHostId, unCmd);
     }
 
     // Re-load to pick up any host_id rebind from the unarchive branch above.
@@ -3329,8 +3362,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         hostId: targetHostId, sandboxId: id, op: 'sandbox.unarchive',
         payload: { sandboxId: id, s3Key: sbx.archiveS3Key ?? undefined },
       });
-      const cmd = await waitForCommand(unCmd, 60_000);
+      const cmd = await waitForCommand(unCmd, UNARCHIVE_INLINE_WAIT_MS);
       if (cmd?.status === 'failed') return c.json({ error: 'unarchive failed' }, 500);
+      if (cmd?.status !== 'done') return stillUnarchiving(c, id, targetHostId, unCmd);
     } else {
       // stopped — if source host can't take the start (lost or out of
       // capacity), kick off async migrate+start on an alternate host and
