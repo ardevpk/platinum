@@ -818,6 +818,15 @@ html.pt-boot-light body { background: #ffffff; }
 .dp-trigger {
   display: flex; align-items: center; justify-content: space-between; gap: .5rem;
   text-align: left; line-height: 1; cursor: pointer;
+  /* Floor the height at the control baseline. `.input` already sets `height`,
+   * but call sites that shrink an inline control pass Tailwind's `!h-auto`
+   * (`height: auto !important`) — which a native <input type="date"> and a
+   * <select> both IGNORE, since browsers give those an intrinsic height, so
+   * they still rendered at 36px next to their siblings. A <button> honours it
+   * and collapsed to text height, leaving the field visibly shorter than the
+   * select and the save button beside it. min-height reproduces the native
+   * floor so those rows keep lining up. */
+  min-height: var(--ctl-h);
   /* Same reason `select.input` strips it: while `appearance` is the native
    * widget value, Chrome paints its own button face for `:disabled` and the
    * declared `background: #000` is ignored — the field flashed light grey on
