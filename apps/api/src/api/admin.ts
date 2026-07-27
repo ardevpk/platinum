@@ -832,12 +832,42 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Stuck / hung host-commands — anything `pending` or `in_progress` for too
   // long is usually a sign of a host-agent hiccup. Two minutes is the
   // poll interval × a couple of failed attempts. Operator can clear by hand.
+  // "Stuck" must mean NOT PROGRESSING, not merely old.
+  //
+  // This was a flat `older than 2 minutes` over every op. Template builds
+  // legitimately take 5-8 minutes (measured over the last 20 completions: p50
+  // 292 s, max 497 s), so EVERY build was flagged stuck for roughly two-thirds
+  // of its normal life and the badge never cleared. An alarm that is always on
+  // is not an alarm — it trained us to ignore it, and healthy builds got
+  // reported as incidents three separate times in one day.
+  //
+  // Builds carry a liveness signal the age check ignores: templates
+  // .build_last_output_at, the same field the #217 stall detector watches. A
+  // build writing output one second ago is not stuck at ANY age; one that has
+  // gone silent is stuck at any age. So builds are judged on silence and every
+  // other op keeps the age rule (an exec or a stop really should be done in
+  // 2 minutes).
+  //
+  // Fail-CLOSED on a missing template row (t.id IS NULL): we cannot prove
+  // liveness, so it stays visible rather than vanishing from the operator's list.
   .get('/stuck.json', async (c) => {
     const rows = await db.execute(sql`
-      SELECT * FROM host_commands
-       WHERE status IN ('pending', 'in_progress')
-         AND created_at < NOW() - INTERVAL '2 minutes'
-       ORDER BY created_at ASC
+      SELECT c.*,
+             t.build_phase AS progress_phase,
+             CASE WHEN t.build_last_output_at IS NOT NULL
+                  THEN round(extract(epoch from now() - t.build_last_output_at))::int
+             END AS progress_idle_s
+        FROM host_commands c
+        LEFT JOIN templates t
+          ON c.op LIKE 'template.build%' AND t.id = c.payload->>'templateId'
+       WHERE c.status IN ('pending', 'in_progress')
+         AND c.created_at < NOW() - INTERVAL '2 minutes'
+         AND (
+           c.op NOT LIKE 'template.build%'
+           OR t.id IS NULL
+           OR COALESCE(t.build_last_output_at, t.created_at) < NOW() - INTERVAL '2 minutes'
+         )
+       ORDER BY c.created_at ASC
        LIMIT 100
     `);
     return c.json(camelizeAll(rows as any[]));
