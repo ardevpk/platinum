@@ -39,6 +39,8 @@ export interface Config {
   failedCountThreshold: number;
   diskFullPct: number;
   recurringFailureCount: number;
+  denialWindowMin: number;
+  denialCountThreshold: number;
   webhookUrl: string;
 }
 
@@ -61,6 +63,12 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     // of transient build retries) and far below the ~14/hour × 48h bleeds that
     // went unseen — those trip it inside the first two hours.
     recurringFailureCount: num('PT_ALERT_RECURRING_FAILURE_COUNT', 20),
+    // The cron runs every 2 min; a 10 min window means a short burst is still
+    // reported on the next few runs rather than vanishing between ticks.
+    denialWindowMin:      num('PT_ALERT_DENIAL_WINDOW_MIN', 10),
+    // 1, on purpose. This counts requests a CUSTOMER was refused, so the first
+    // one already matters — the 2026-07-27 incident produced exactly two.
+    denialCountThreshold: num('PT_ALERT_DENIAL_COUNT', 1),
     webhookUrl:           env.PT_ALERT_WEBHOOK_URL ?? '',
   };
 }
@@ -83,6 +91,16 @@ export interface Metrics {
   // Same window caught 813 archive-upload deadline failures. Counts the LARGEST
   // single repeated error class over a full hour, fleet-wide.
   recurringFailure: number;
+  // Added 2026-07-27. Every check above watches INFRASTRUCTURE — hosts, queues,
+  // commands, disk. None watched whether users were being turned away, and those
+  // are different events: a refused create writes an audit_events row and nothing
+  // else. No host_event, no failed command, no stuck row.
+  //
+  // So when two real creates got `no capacity` at 14:12:36-37 (a deploy drain
+  // blanked every host heartbeat past the scheduler's 30 s freshness gate, on a
+  // fleet at 12% CPU), the alerting was structurally blind and the USER reported
+  // it to us. Counts API-level refusals — the shape a customer actually feels.
+  userFacingDenials: number;
 }
 
 // A DB-liveness probe that is deliberately NOT one of the 7 checks: it is the
@@ -168,8 +186,20 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
           AND ((metadata->>'cordoned') = 'true'
                OR COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
                               / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) > 92)`],
+    // User-facing refusals. Deliberately keyed on the ACTION PREFIX, not an
+    // enumerated list: every `*.no_capacity` / `*.denied` / `*.rejected` audit
+    // action counts, so a refusal added later is covered on the day it ships
+    // instead of the day someone remembers to extend this query. Excludes
+    // auth.sign_in_failed — a wrong password is a user error, not our outage.
+    ['userFacingDenials', sql`SELECT count(*)::int AS n FROM audit_events
+        WHERE created_at > now() - make_interval(mins => ${cfg.denialWindowMin})
+          AND status IN ('error', 'denied')
+          AND action <> 'auth.sign_in_failed'
+          AND (action LIKE '%no_capacity%' OR action LIKE '%denied%'
+               OR action LIKE '%rejected%' OR action LIKE '%exhausted%'
+               OR action LIKE '%_limit%')`],
   ];
-  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0 };
+  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0 };
   const failed: (keyof Metrics)[] = [];
   const settled = await Promise.allSettled(checks.map(([, q]) => q));
   settled.forEach((r, i) => {
@@ -219,6 +249,13 @@ export function evaluate(m: Metrics, cfg: Config): Alert[] {
   if (m.cordonedOrDiskCrit > 0)
     alerts.push({ key: 'host_cordoned', severity: 'critical', count: m.cordonedOrDiskCrit,
       message: `${m.cordonedOrDiskCrit} host(s) auto-cordoned or >92% disk-used — cannot safely take new work` });
+  // CRITICAL at >0, and the threshold is deliberately 1: unlike the host metrics,
+  // this counts requests a CUSTOMER was refused. One is already a bad session, and
+  // on 2026-07-27 the total was exactly two — a threshold of 5 would have stayed
+  // silent through the very incident this check exists for.
+  if (m.userFacingDenials >= cfg.denialCountThreshold)
+    alerts.push({ key: 'user_denied', severity: 'critical', count: m.userFacingDenials,
+      message: `${m.userFacingDenials} user request(s) REFUSED in the last ${cfg.denialWindowMin}m (capacity / limits / denials) — customers are seeing failures; run: SELECT action, count(*) FROM audit_events WHERE status IN ('error','denied') AND created_at > now() - interval '${cfg.denialWindowMin} minutes' GROUP BY 1 ORDER BY 2 DESC` });
   return alerts;
 }
 

@@ -6,9 +6,10 @@ import {
 
 const cfg: Config = {
   stuckProvisioningMin: 3, hostSilentMin: 3, queueBacklogMin: 2,
-  failedWindowMin: 5, failedCountThreshold: 5, diskFullPct: 90, recurringFailureCount: 20, webhookUrl: '',
+  failedWindowMin: 5, failedCountThreshold: 5, diskFullPct: 90, recurringFailureCount: 20,
+  denialWindowMin: 10, denialCountThreshold: 1, webhookUrl: '',
 };
-const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0 };
+const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0 };
 
 describe('evaluate', () => {
   test('all-clear → no alerts', () => {
@@ -59,6 +60,33 @@ describe('evaluate', () => {
     const a = evaluate({ ...zero, cordonedOrDiskCrit: 1 }, cfg);
     expect(a[0].key).toBe('host_cordoned');
     expect(a[0].severity).toBe('critical');
+  });
+
+  // 2026-07-27: two real creates were refused `no capacity` (a deploy drain
+  // blanked host heartbeats past the scheduler's freshness gate) on a fleet at
+  // 12% CPU. Every existing check watches infrastructure, so all eight read
+  // healthy and the USER reported the outage to us. These lock the gap shut.
+  test('a SINGLE refused user request is critical', () => {
+    const a = evaluate({ ...zero, userFacingDenials: 1 }, cfg);
+    expect(a).toHaveLength(1);
+    expect(a[0].key).toBe('user_denied');
+    expect(a[0].severity).toBe('critical');
+  });
+
+  test('the real incident count (2) fires — a count-of-5 threshold would not have', () => {
+    expect(evaluate({ ...zero, userFacingDenials: 2 }, cfg)).toHaveLength(1);
+  });
+
+  test('zero denials stays silent', () => {
+    expect(evaluate({ ...zero, userFacingDenials: 0 }, cfg)).toHaveLength(0);
+  });
+
+  test('denials fire even when every infrastructure metric is healthy', () => {
+    // The whole point: hosts idle, queues empty, disk fine — and users still
+    // being turned away. Nothing else in this file would have said a word.
+    const a = evaluate({ ...zero, userFacingDenials: 2 }, cfg);
+    expect(a.map(x => x.key)).toEqual(['user_denied']);
+    expect(a[0].message).toContain('REFUSED');
   });
 });
 
@@ -130,12 +158,14 @@ describe('probeDb / probeDbWithRetry', () => {
 
 describe('gather', () => {
   test('reports which checks failed without killing the run', async () => {
-    const sql = makeSql(['fail', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', { rows: [{ n: 4 }] }]);
+    // Order mirrors the checks array in gather(); userFacingDenials is last.
+    const sql = makeSql(['fail', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', { rows: [{ n: 4 }] }, { rows: [{ n: 7 }] }]);
     const g = await gather(sql, cfg);
-    expect(g.total).toBe(8);
+    expect(g.total).toBe(9);
     expect(g.failed).toEqual(['stuckProvisioning']);
     expect(g.metrics.stuckProvisioning).toBe(0);
     expect(g.metrics.cordonedOrDiskCrit).toBe(4);
+    expect(g.metrics.userFacingDenials).toBe(7);
   });
 
   test('a fulfilled-but-empty rowset marks the key failed instead of throwing', async () => {
