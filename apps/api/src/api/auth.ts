@@ -31,9 +31,25 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const oauthProviders: string[] = [];
     if (process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET) oauthProviders.push('google');
     if (process.env.GITHUB_CLIENT_ID && process.env.GITHUB_CLIENT_SECRET) oauthProviders.push('github');
+    // The domain allowlist is part of the answer, not a footnote. The signup gate
+    // (auth/index.ts user.create.before) throws for ANY address outside
+    // PT_SIGNUP_DOMAIN_ALLOWLIST even when the mode is 'open' — so with
+    // PT_SIGNUP_MODE=open + PT_SIGNUP_DOMAIN_ALLOWLIST=kortix.ai, which is
+    // EXACTLY prod on 2026-07-27, this endpoint was telling every visitor
+    // `signupsOpen: true` while the form rejected all of them. The dashboard
+    // renders its signup UI off this response, so the lie is what users hit.
+    //
+    // signupsOpen now means what it says: a stranger can sign up. The allowlisted
+    // domains are published alongside it so the form can say who may.
+    const signupDomains = (process.env.PT_SIGNUP_DOMAIN_ALLOWLIST ?? '')
+      .split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+    const modeAllows = mode === 'open' || mode === 'allowlist';
     return c.json({
       signupMode: mode,
-      signupsOpen: mode === 'open' || mode === 'allowlist',
+      signupsOpen: modeAllows && signupDomains.length === 0,
+      // Empty = anyone. Non-empty = only these email domains are accepted, and
+      // signupsOpen is false because it is not open to the public.
+      signupDomains,
       // No SMTP wired → no password reset codes can be delivered. Dashboard
       // hides "Forgot password?" when this is false.
       passwordResetEnabled: !!process.env.PT_SMTP_URL,
