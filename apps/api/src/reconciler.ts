@@ -1043,6 +1043,15 @@ async function cycle(): Promise<void> {
   try { await reapNegativeBalances(); }
   catch (e: any) { console.warn(`[reconciler] negative-balance reap err: ${e.message}`); }
 
+  // 3.52a) Suspension cleanup. A suspended org whose optional cleanup grace has
+  // elapsed gets its running sandboxes STOPPED, on exactly the same terms as the
+  // negative-balance reaper above: stopped, never archived and never deleted, so
+  // unsuspending and starting restores the tenant intact. Orgs suspended without
+  // a grace (the default) are untouched — their boxes keep running, they just
+  // can't start new ones. Own try/catch for the same starvation reason.
+  try { await reapSuspendedOrgs(); }
+  catch (e: any) { console.warn(`[reconciler] suspension cleanup reap err: ${e.message}`); }
+
   // 3.52b) Tier-upgrade safety-net sweep. The event hooks (checkout grant,
   // auto-topup settle, card capture, email verification) cover the moment
   // qualification changes, but this catches what they can't: reclaim (a
@@ -1731,6 +1740,59 @@ export async function reapNegativeBalances(flags: ReapFlags = liveReapFlags()): 
       resourceType: 'sandbox', resourceId: row.id,
       actorType: 'system', status: 'ok',
       metadata: { grace_minutes: graceMin },
+    });
+  }
+}
+
+// Suspension cleanup reaper — see the call site in cycle() step 3.52a. Deliberately
+// a near-twin of reapNegativeBalances above: same claim-then-enqueue shape, same
+// exemptions, same per-row isolation. The differences are the selection predicate
+// and, more importantly, what it does NOT do — it never archives and never
+// deletes, so lifting the suspension and starting the box gives the tenant back
+// exactly what they had.
+//
+// Only orgs with a non-NULL cleanup_grace_hours are touched. NULL (the default)
+// means "freeze new spend but leave what's running alone", which is the right
+// default for a reversible action: a suspension applied by mistake should cost
+// the tenant nothing but time.
+//
+// The grace clock runs from suspended_at, which the suspend upsert deliberately
+// does NOT bump on conflict — otherwise an operator editing the reason would
+// silently hand the org a fresh grace window every time.
+export async function reapSuspendedOrgs(): Promise<void> {
+  const rows = await db.execute(sql`
+    UPDATE ${sandboxes} SET state = 'stopping'
+     WHERE state = 'running'
+       AND deleted_at IS NULL
+       AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
+       AND org_id <> ${BUILDER_ORG_ID}
+       AND org_id IN (
+         SELECT s.org_id
+           FROM org_suspensions s
+          WHERE s.cleanup_grace_hours IS NOT NULL
+            AND s.expires_at > now()
+            AND s.suspended_at < NOW() - (s.cleanup_grace_hours || ' hours')::INTERVAL
+       )
+     RETURNING id, host_id, org_id
+  `);
+  for (const row of (rows as any[])) {
+    // Per-row isolation, same reasoning as the reaper above: one dead or foreign
+    // host row must not abort the remaining stops.
+    try {
+      if (row.host_id) {
+        await enqueueHostCommand({
+          hostId: row.host_id, sandboxId: row.id, op: 'sandbox.stop',
+          payload: { sandboxId: row.id },
+        });
+      }
+    } catch (e: any) {
+      console.warn(`[reconciler] suspension-cleanup stop enqueue failed for ${row.id}: ${e.message}`);
+    }
+    console.log(`[reconciler] suspension-cleanup stop: ${row.id} org=${row.org_id}`);
+    void auditRaw({
+      orgId: row.org_id, action: 'org.suspension_cleanup_stop',
+      resourceType: 'sandbox', resourceId: row.id,
+      actorType: 'system', status: 'ok',
     });
   }
 }

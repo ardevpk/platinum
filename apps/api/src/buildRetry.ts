@@ -75,6 +75,37 @@ export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?:
   );
 }
 
+/**
+ * Is this failed command a BENIGN RACE rather than something an operator should
+ * be paged about?
+ *
+ * A backup is scheduled only for a sandbox that is `running` and not deleted
+ * (reconciler.ts §backup: `WHERE state='running' AND deleted_at IS NULL`), but
+ * the host executes it moments later — and the box may have been stopped or
+ * deleted in between. The host then correctly answers "not running on this
+ * host". Nothing is broken: the backup simply has nothing to copy, and the next
+ * cycle skips the row entirely because it is no longer running.
+ *
+ * Measured on prod over 7 days: 26 such failures, and of the sandboxes involved
+ * 20 were `deleted` and 5 `stopped` by the time the command ran. So 25 of 26
+ * were this race — each one raising a Better Stack error. That is the same
+ * disease as the always-on "stuck" badge: an alert that fires on healthy
+ * behaviour trains people to ignore the channel.
+ *
+ * Deliberately NARROW. It matches the backup/stop-shaped "not running" answer
+ * only. A failed exec, a failed archive, or a build failure stays an error —
+ * those mean a user's request did not happen. This one means a scheduled
+ * background copy found its subject already gone, which is the expected end of
+ * a sandbox's life.
+ */
+export function isBenignCommandFailure(op?: string | null, errorMessage?: string | null): boolean {
+  if (!op || !errorMessage) return false;
+  const msg = errorMessage.toLowerCase();
+  // Only the background-copy ops: a user never waits on these.
+  if (op !== 'sandbox.backup') return false;
+  return /not running on this host|no api\.sock|sandbox .* not running/.test(msg);
+}
+
 // What a template's build_logs column must contain after a build COMPLETES.
 //
 // `templates` has no error_message column, so build_logs is the ONLY channel the
