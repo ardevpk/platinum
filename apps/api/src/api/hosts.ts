@@ -9,7 +9,7 @@ import { eq, and, sql, ne, inArray } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
 import { enqueueHostCommand } from '../hostCommandPolicy';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion } from '../buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, isBenignCommandFailure } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames } from '../seedBaker';
 import { sha256Hex, b32 } from '../crypto';
@@ -1404,13 +1404,19 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // when applicable. Non-blocking — never delays the response.
     if (origCmd && body.status === 'failed') {
       const { recordHostEvent } = await import('../hostEvents');
+      // A backup that found its sandbox already stopped/deleted is a benign race,
+      // not an incident — it is still RECORDED on the timeline, just at 'warn' so
+      // it never pages. Only 'error' reaches Better Stack (hostEvents.shouldCapture).
+      // 25 of 26 such failures in 7 days were this race; alerting on healthy
+      // behaviour is how a channel gets ignored. See isBenignCommandFailure.
+      const benign = isBenignCommandFailure(origCmd.op, body.errorMessage);
       recordHostEvent({
         hostId,
         sandboxId: origCmd.sandboxId,
-        kind: 'cmd_failed',
-        severity: 'error',
+        kind: benign ? 'cmd_failed_benign' : 'cmd_failed',
+        severity: benign ? 'warn' : 'error',
         message: `${origCmd.op}: ${body.errorMessage ?? 'no error message'}`,
-        context: { commandId: origCmd.id, op: origCmd.op, attempts: attemptsAfter, errorMessage: body.errorMessage },
+        context: { commandId: origCmd.id, op: origCmd.op, attempts: attemptsAfter, errorMessage: body.errorMessage, benign },
       });
     }
     if (body.sandboxStateUpdate?.state === 'failed-start') {
