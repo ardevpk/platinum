@@ -21,6 +21,10 @@ import { captureException } from './observability';
 
 export type HostEventKind =
   | 'cmd_failed'              // host_command status=failed → captures op + error
+  | 'cmd_failed_benign'       // a failed command that is an expected race, not an incident:
+                              // a scheduled backup whose sandbox stopped/was deleted between
+                              // queueing and execution. Recorded at 'warn' so the timeline
+                              // keeps it but it never pages (25 of 26 in 7 days were this).
   | 'failed_start'            // sandbox.create/restore_clone → failed-start
   | 'ch_died'                 // CH process exited unexpectedly
   | 'self_test_fail'          // host-agent's 11-check self-test refused state=ready

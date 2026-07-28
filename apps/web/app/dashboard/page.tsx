@@ -12,6 +12,7 @@
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
+import { DatePicker } from '@/components/date-picker';
 import PtLogo from '@/components/pt-logo';
 import { PaneTabs } from '@/components/pane-tabs';
 import { useIsMobile } from '@/lib/use-is-mobile';
@@ -1419,6 +1420,16 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
   // users (even admin ones) don't need to think about which host their sandbox
   // lands on; that's the scheduler's job.
   // Each item is [hashKey, label, iconKey] — iconKey resolves against `Ico`.
+  // Same predicate the AuditLog panel and the server's audit gate use.
+  const canViewAudit = me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin';
+  // Org-creation allowance, straight from GET /v1/auth/me (`orgLimit`), which
+  // computes it with the same helper POST /v1/auth/orgs enforces with. Never
+  // recount `me.orgs` here: that list is every org the user BELONGS to, while
+  // the cap counts only the ones they OWN, so a member of several teams would be
+  // wrongly locked out. Absent field (older CP) → no cap, never block the button.
+  const orgCap = me?.orgLimit?.cap ?? null;
+  const orgOwned = me?.orgLimit?.owned ?? 0;
+  const orgCapReached = !!me?.orgLimit && !me.orgLimit.exempt && orgCap != null && orgOwned >= orgCap;
   const groups = [
     ['Compute', [
       ['sandboxes', 'Sandboxes', 'box'],
@@ -1438,7 +1449,11 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
     ]],
     ['Team', [
       ['organization', 'Organization', 'building'],
-      ['audit',        'Audit log',    'scroll'],
+      // Audit log is owner/admin only on the server (GET /v1/audit 403s a
+      // member). Listing it for everyone made it a dead nav item: a member
+      // clicked into a page whose entire content was a refusal notice. Hide the
+      // entry instead — the notice still exists for anyone who deep-links.
+      ...(canViewAudit ? [['audit', 'Audit log', 'scroll']] : []),
     ]],
     ['Billing', [
       ['billing', 'Billing', 'card'],
@@ -1539,14 +1554,36 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
           // page has no create/join; joining is via a shared invite link).
           // Opens the standard Modal — never an inline input crammed into the
           // popover (user-rejected).
+          // At the ceiling the button is disabled rather than hidden: a control
+          // that vanishes reads as a missing feature, while a disabled one that
+          // says why reads as a limit — and the limit is the thing we want
+          // understood. `title` carries the reason on hover; aria-disabled keeps
+          // it reachable by screen readers, which a bare `disabled` would mute.
           h('div', { className: 'border-t border-zinc-900 mt-1 pt-1' },
             h('button', {
-              onClick: (e) => { e.stopPropagation(); setOrgMenuOpen(false); setCreatingOrg(true); },
-              className: 'w-full text-left px-3 py-1.5 flex items-center gap-2 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100',
+              onClick: (e) => {
+                e.stopPropagation();
+                if (orgCapReached) return;
+                setOrgMenuOpen(false); setCreatingOrg(true);
+              },
+              disabled: orgCapReached,
+              'aria-disabled': orgCapReached || undefined,
+              title: orgCapReached
+                ? `Organization limit reached (${orgCap}). Delete one to create another.`
+                : undefined,
+              className: 'w-full text-left px-3 py-1.5 flex items-center gap-2 '
+                + (orgCapReached
+                  ? 'text-zinc-600 cursor-not-allowed'
+                  : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100'),
             },
               h('span', { className: 'w-3 text-center text-[14px] leading-none' }, '+'),
               h('span', null, 'Create organization'),
+              orgCapReached && h('span', { className: 'ml-auto text-[10px] tabular-nums text-zinc-700' }, `${orgOwned}/${orgCap}`),
             ),
+            // The tooltip alone is not enough: it needs a hover, which is a
+            // no-op on touch. State the limit inline too, once, in one line.
+            orgCapReached && h('div', { className: 'px-3 pb-1 pt-0.5 text-[10.5px] text-zinc-600 leading-snug' },
+              `Limit of ${orgCap} reached. Delete one to create another.`),
           ),
         ),
         // modal lives OUTSIDE the orgMenuOpen conditional — closing the
@@ -4420,7 +4457,14 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged }) {
             else toast.success('Card added.');
           })
       : api.post('/v1/billing/payment-methods/sync', {}, { quiet: true })
-          .then(() => toast.success('Card added.'));
+          // Without a session id we reconcile the whole customer, so we cannot
+          // name which card is new — but we can at least not claim success when
+          // the org still has none. The webhook may yet land, so this reads as a
+          // delay rather than a failure.
+          .then((r) => {
+            if (!Number(r?.total)) toast.info('Card saved. It will appear here shortly.');
+            else toast.success('Card added.');
+          });
     done
       // The webhook records the card either way, so a failure here is a display
       // delay, not a lost card. Say that instead of claiming failure.
@@ -4616,8 +4660,14 @@ function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged }) {
     if (!id) return;
     const ok = await confirm({
       title: 'Remove this card?',
+      // Warn ONLY when removing this card really would switch auto top-up off:
+      // it is the card auto top-up charges, or it is the org's LAST card — and
+      // auto top-up is actually on. `cardRows.length` was the wrong count here:
+      // it is the current PAGE, so an org with six cards sitting on page two was
+      // told every removal would disable auto top-up. And with auto top-up off
+      // there is nothing to switch off, so the sentence was simply untrue.
       body: cardLabel(pm) + ' is removed from this organization.'
-        + (isAtCard(pm) || cardRows.length === 1
+        + (atCfg?.enabled && (isAtCard(pm) || cardTotal === 1)
           ? '\n\nAuto top-up charges this card, so removing it switches auto top-up OFF. Add another card and turn it back on.'
           : ''),
       confirmWord: 'remove', confirmLabel: 'Remove card', danger: true,
@@ -5261,6 +5311,81 @@ function LimitsPanel({ api, authedAt, canManage }) {
   );
 }
 
+// ── member-facing billing ──────────────────────────────────────────────────
+// The WHOLE Billing tab for a plain member. Deliberately not a trimmed-down
+// version of the owner view: a member has no relationship with the org wallet.
+// They cannot fund it, spend it freely, or influence it, so leading with a
+// four-digit balance and the org's purchase history told them someone else's
+// money story and buried the only number that governs them.
+//
+// A per-user cap is NOT a wallet — it reserves no credits (Sigma(caps) is
+// validated against the org's usage LIMIT, never its balance). So this says
+// "spend against your cap", never "your balance", and it states the org wallet
+// as a separate precondition rather than folding the two into one figure.
+function MemberSpendPanel({ api, authedAt }) {
+  const [data, setData] = useState(null);
+  const [err, setErr] = useState('');
+  useEffect(() => {
+    setData(null); setErr('');
+    api.get('/v1/billing/limits', { quiet: true })
+      .then(setData)
+      .catch(e => setErr(String(e?.message || e)));
+  }, [api, authedAt]);
+
+  const spend = data ? Number(data.my_period_spend_usd || 0) : 0;
+  const cap   = data && data.my_limit_usd != null ? Number(data.my_limit_usd) : null;
+  const pct   = cap && cap > 0 ? Math.min(100, Math.round((spend / cap) * 100)) : null;
+  const remaining = cap != null ? Math.max(0, cap - spend) : null;
+  const pctTone = pct == null ? '' : pct >= 100 ? 'text-red-400' : pct >= 90 ? 'text-amber-400' : 'text-zinc-500';
+  const barTone = pct == null ? '' : pct >= 100 ? 'bg-red-500' : pct >= 90 ? 'bg-amber-500' : 'bg-brand-500';
+
+  return h(React.Fragment, null,
+    h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1.5' },
+        cap != null ? 'your spend this period' : 'your spend'),
+      !data && !err
+        ? h('div', { className: 'text-4xl' },
+            h('span', { className: 'skeleton', style: { display: 'inline-block', width: '170px', height: '1em', verticalAlign: 'middle' } }))
+        : h('div', { className: 'flex flex-wrap items-baseline gap-2.5' },
+            h('div', { className: 'text-4xl tabular-nums leading-none ' + (pct != null && pct >= 100 ? 'text-red-400' : 'text-brand-500') },
+              '$' + spend.toFixed(2)),
+            cap != null && h('div', { className: 'text-[13px] text-zinc-500 tabular-nums' },
+              'of $' + cap.toFixed(2) + ' cap',
+              pct != null && h('span', { className: pctTone }, ` · ${pct}%`)),
+          ),
+      err && h('div', { className: 'text-[12px] text-amber-400/90 mt-2' }, 'Could not load your spend right now.'),
+      data && h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' },
+        'Calendar month, UTC',
+        data.period_start ? ' · since ' + String(data.period_start).slice(0, 10) : '',
+        '. Resets at the start of next month.'),
+      // Gauge only when a cap actually exists — a bar with no ceiling is noise.
+      pct != null && h('div', { className: 'mt-3 max-w-[420px]' },
+        h('div', { className: 'h-1.5 bg-zinc-900 overflow-hidden' },
+          h('div', { className: 'h-full ' + barTone, style: { width: Math.max(1, pct) + '%' } })),
+        pct >= 100
+          ? h('div', { className: 'text-[12px] text-red-400 mt-1.5' },
+              'Cap reached. Creating or starting sandboxes is blocked until an owner raises your cap, or the month rolls over.')
+          : h('div', { className: 'text-[12px] text-zinc-500 mt-1.5' },
+              '$' + remaining.toFixed(2) + ' left before new sandboxes are blocked.'),
+      ),
+      data && cap == null && h('div', { className: 'text-[12px] text-zinc-500 mt-2' },
+        'No personal spend cap is set for you.'),
+    ),
+    // Says the quiet part out loud: a cap is not money, and the org wallet can
+    // still stop them even at 0% of their cap. Without this the member reads a
+    // healthy gauge and cannot explain an insufficient_credits 402.
+    h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1.5' }, 'billing'),
+      h('div', { className: 'text-[13px] text-zinc-300' },
+        'This organization’s credits, payment methods and invoices are managed by its owners and admins.'),
+      h('div', { className: 'text-[12px] text-zinc-500 mt-1.5' },
+        cap != null
+          ? 'Your cap limits how much you can spend. It does not reserve credits — if the organization runs out, new sandboxes are blocked for everyone regardless of your remaining cap.'
+          : 'If the organization runs out of credits, new sandboxes are blocked until an owner adds more.'),
+    ),
+  );
+}
+
 // Per-member spend caps (owner/admin only). Each member gets a hard monthly
 // cap; over it their spend-increasing calls 402. Caps are allocated against the
 // org usage limit — the server enforces Σ(caps) ≤ org limit and refuses to cap
@@ -5269,6 +5394,11 @@ function MemberCapsPanel({ api, authedAt }) {
   const [data, setData] = useState(null);
   const [inputs, setInputs] = useState({});   // user_id -> string
   const [busy, setBusy] = useState('');        // user_id being saved
+  // user_id -> ts of the last successful save. The ONLY feedback used to be a
+  // toast, and the row itself never changed, so a save that worked looked
+  // identical to one that did nothing — the audit trail shows a real operator
+  // clicking Set four times in 1.3s, writing the same cap four times over.
+  const [saved, setSaved] = useState({});
 
   const refresh = () => {
     api.get('/v1/billing/user-limits').then(d => {
@@ -5279,6 +5409,13 @@ function MemberCapsPanel({ api, authedAt }) {
     }).catch(() => {});
   };
   useEffect(() => { setData(null); refresh(); }, [api, authedAt]);
+  // Expire the per-row "saved" flash. Without a timer the flag is only re-read
+  // on the next unrelated render, so it would linger or never clear at all.
+  useEffect(() => {
+    if (!Object.keys(saved).length) return;
+    const t = setTimeout(() => setSaved({}), 2600);
+    return () => clearTimeout(t);
+  }, [saved]);
 
   const save = async (m) => {
     const raw = String(inputs[m.user_id] ?? '').trim();
@@ -5287,7 +5424,10 @@ function MemberCapsPanel({ api, authedAt }) {
     setBusy(m.user_id);
     try {
       await api.put('/v1/billing/user-limits/' + m.user_id, JSON.stringify({ limit_usd: value }));
-      toast.success(value == null ? 'Cap cleared' : 'Cap set');
+      toast.success(value == null
+        ? `Cap cleared for ${m.name || m.email || 'member'}`
+        : `Cap set to $${Number(value).toFixed(2)} for ${m.name || m.email || 'member'}`);
+      setSaved(s => ({ ...s, [m.user_id]: Date.now() }));
       refresh();
     } catch { /* useApi toasted the server message (e.g. exceeds org cap) */ }
     finally { setBusy(''); }
@@ -5322,13 +5462,20 @@ function MemberCapsPanel({ api, authedAt }) {
           h('div', { className: 'frame divide-y divide-zinc-900' },
             pg.slice.map(m => {
               const isOwner = m.role === 'owner';
+              // The CURRENT stored cap, stated on the row. The input alone could
+              // not confirm a save (it holds whatever was typed), so the row now
+              // reports what the server actually has.
+              const capLabel = m.limit_usd == null ? 'no cap' : '$' + Number(m.limit_usd).toFixed(2) + ' cap';
+              const justSaved = saved[m.user_id] && Date.now() - saved[m.user_id] < 2500;
               return h('div', { key: m.user_id, className: 'flex items-center gap-3 px-3 py-2.5' },
                 h('div', { className: 'min-w-0 flex-1' },
                   h('div', { className: 'text-[13px] text-zinc-200 truncate' }, m.name || m.email || m.user_id),
                   h('div', { className: 'text-[11px] text-zinc-500 truncate' },
                     (m.name && m.email ? m.email + ' · ' : '') + m.role +
-                    ' · $' + Number(m.period_spend_usd || 0).toFixed(2) + ' this period'),
+                    ' · $' + Number(m.period_spend_usd || 0).toFixed(2) + ' this period' +
+                    (isOwner ? '' : ' · ' + capLabel)),
                 ),
+                justSaved && h('span', { className: 'text-[11px] text-brand-400 shrink-0' }, 'saved'),
                 isOwner
                   ? h('div', { className: 'text-[12px] text-zinc-600 shrink-0' }, 'uncapped')
                   : h('div', { className: 'flex items-center gap-2 shrink-0' },
@@ -5572,15 +5719,38 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
   // Usage (stat grid) — fetch on open. The per-sandbox breakdown (up to 200 rows)
   // is only shown on the Usage sub-tab, so fetch it LAZILY the first time that tab
   // is opened rather than on every Billing open — that's what made billing slow.
+  // Skipped entirely for a member: this is the ORG-wide cost roll-up and the
+  // member view renders none of it, so fetching it would be pulling org money
+  // data for a page that has no place to put it.
   useEffect(() => {
     setUsage(null);
     setBySandbox(null);
+    if (!canManage) return;
     api.get('/v1/billing/usage').then(setUsage).catch(e => setErr(String(e?.message || e)));
-  }, [api, authedAt]);
+  }, [api, authedAt, canManage]);
   useEffect(() => {
     if (sub !== 'usage' || bySandbox) return;
     api.get('/v1/billing/usage?group=sandbox&limit=200').then(setBySandbox).catch(() => {});
   }, [api, authedAt, sub, bySandbox]);
+
+  // A plain member gets ONE page, not a trimmed copy of the owner's three.
+  // Every surface behind these sub-tabs is org money: Overview is the wallet +
+  // the purchase ledger, Usage is the org-wide cost roll-up, Limits is the org
+  // cap. None of it is theirs, none of it is actionable for them, and the
+  // balance in particular reads as spendable when it is not. Their own cap and
+  // spend is the whole story, so that is the whole page.
+  //
+  // BillingBanners is inlined rather than reusing the `banners` const below,
+  // which is declared after this branch. With canManage false it renders only
+  // the verify-your-email strip (the add-a-card strip is owner/admin gated) —
+  // which is correct here: email verification is per-user, so it is the one
+  // billing nudge a member can actually act on.
+  if (!canManage) {
+    return h(React.Fragment, null,
+      h(BillingBanners, { api, me, canManage, authedAt, reloadKey: cardSignal }),
+      h(MemberSpendPanel, { api, authedAt }),
+    );
+  }
 
   // Sub-tabs — same look as the sandbox detail panel's right-pane tabs. Only one
   // section shows at a time so Billing isn't an overwhelming stack.
@@ -6923,7 +7093,11 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated }) {
         onChange: e => setName(e.target.value), onKeyDown: e => { if (e.key === 'Enter') submit(); },
       })),
     h(Field, { label: 'Expires', hint: 'Leave empty for a key that never expires.' },
-      h('input', { type: 'date', className: 'input w-full', value: expires, min: tomorrow, onChange: e => setExpires(e.target.value) })),
+      h(DatePicker, {
+        value: expires, min: tomorrow, onChange: setExpires,
+        placeholder: 'Never expires', 'aria-label': 'Expiry date',
+        presets: [{ label: '30 days', days: 30 }, { label: '90 days', days: 90 }, { label: '1 year', days: 365 }],
+      })),
     h(Field, { label: 'Access', className: 'mb-0' },
       h(Segmented, {
         full: true, value: mode, onChange: setMode, ariaLabel: 'Access level',
