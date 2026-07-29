@@ -5,6 +5,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { egressCidrList } from './egressCidr';
+import { createHash } from 'node:crypto';
 import {
   normalizeNetwork, policyFromLegacy, toHostPayload, toPublicView,
   storedPolicy, egressPayload, type NetworkPolicy,
@@ -2375,6 +2376,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const keys = body.keys.join('\n') + '\n';
     try {
       await writeFile(sbx.id, '/root/.ssh/authorized_keys', new TextEncoder().encode(keys), 0o600);
+      // An authorized_keys write grants shell into a customer box — a grant, not
+      // a file op, so it audits despite living on the data-plane path. Key
+      // fingerprints only: the log records WHICH key was trusted, not the key.
+      await writeAudit(c, 'sandbox.ssh_keys_set', {
+        resourceType: 'sandbox', resourceId: sbx.id,
+        metadata: {
+          count: body.keys.length,
+          fingerprints: body.keys.map((k) =>
+            createHash('sha256').update((k.trim().split(/\s+/)[1] ?? k).trim()).digest('base64').slice(0, 43)),
+        },
+      });
       return c.json({ ok: true, count: body.keys.length });
     } catch (e: any) { return c.json({ error: e.message }, 500); }
   })
