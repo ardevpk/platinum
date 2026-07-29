@@ -361,6 +361,8 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ ok: false, pending: true, already_on_file: false, payment_method: null });
     }
     const acct = await getAccount(auth.orgId);
+    await audit(c, 'billing.card_claimed', { resourceType: 'billing',
+      metadata: { payment_method_id: res.card.id, already_on_file: res.alreadyOnFile } });
     return c.json({
       ok: true,
       already_on_file: res.alreadyOnFile,
@@ -392,6 +394,8 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return upstreamFail(c, `payment method sync for org=${auth.orgId}`, e);
     }
     const acct = await getAccount(auth.orgId);
+    await audit(c, 'billing.cards_synced', { resourceType: 'billing',
+      metadata: { total: res.cards.length, duplicates_removed: res.duplicatesRemoved ?? 0 } });
     return c.json({
       payment_methods: res.cards.slice(0, PM_PAGE_DEFAULT).map((k) => ({
         ...cardPublic(k)!,
@@ -415,6 +419,8 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return upstreamFail(c, `set default payment method ${id}`, e);
     }
     if (!card) return err(c, 404, 'not_found', 'unknown payment method');
+    await audit(c, 'billing.default_card_set', { resourceType: 'billing',
+      metadata: { payment_method_id: id } });
     return c.json({ ok: true, payment_method: cardPublic(card) });
   })
 
@@ -430,6 +436,8 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     } catch (e: any) {
       return upstreamFail(c, `payment method detach ${id}`, e);
     }
+    await audit(c, 'billing.card_deleted', { resourceType: 'billing',
+      metadata: { payment_method_id: id, auto_topup_disabled: res.autoTopupDisabled, reason: res.reason } });
     return c.json({
       deleted: true,
       id: card.id,
@@ -620,6 +628,8 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return upstreamFail(c, `checkout for org=${auth.orgId}`, e);
     }
     if (!url) return upstreamFail(c, `checkout for org=${auth.orgId}`, new Error('Stripe returned no checkout URL'));
+    await audit(c, 'billing.checkout_created', { resourceType: 'billing',
+      metadata: { order_id: orderId } });
     return c.json({ url, order_id: orderId });
   })
 
@@ -799,6 +809,8 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (zeroedOff) {
       await setAutoTopup(auth.orgId, false, null, null);
       const off = await getAccount(auth.orgId);
+      await audit(c, 'billing.auto_topup_changed', { resourceType: 'billing',
+        metadata: { enabled: false, cleared: true } });
       return c.json({
         ok: true,
         auto_topup: {
@@ -886,6 +898,8 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const card = after.autoTopupPaymentMethodId
       ? await getPaymentMethodById(after.autoTopupPaymentMethodId)
       : null;
+    await audit(c, 'billing.auto_topup_changed', { resourceType: 'billing',
+      metadata: { enabled: after.autoTopupEnabled, threshold_micros: after.autoTopupThresholdMicros, amount_micros: after.autoTopupAmountMicros, payment_method_id: after.autoTopupPaymentMethodId } });
     return c.json({
       ok: true,
       auto_topup: {
