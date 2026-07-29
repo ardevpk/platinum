@@ -432,23 +432,40 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		if pinnedHost == "" {
 			headers = ent.policy.RuleFor(host)
 		}
+		// A transform rule is written onto the connection to the ORIGIN, and on
+		// :80 that connection is plaintext: anything Set here would leave the
+		// header value in the clear. There is no marker in the data model for
+		// "this header is a credential" -- every value is opaque bytes from a
+		// Rule -- so the only safe test is port, not content: refuse the whole
+		// transform rather than guess at which values are sensitive and fail
+		// open on the ones a classifier didn't recognise. handleTLS is the only
+		// caller that ever passes port 443, so this can never fire on a
+		// connection that actually terminated TLS.
+		if len(headers) > 0 && port != 443 {
+			proxyLog(ent, "transform-refused-plaintext", host, dst, req.Method+" "+req.URL.Path)
+			writeProxyError(bw, http.StatusUpgradeRequired,
+				fmt.Sprintf("egress to %q is blocked: this sandbox's policy configures a request transform for this host, and transforms require HTTPS", host))
+			// Keep the connection open, same as a policy deny: a later request on
+			// this connection may target a host with no transform at all.
+			if !drainAndContinue(req) {
+				return
+			}
+			continue
+		}
 		egresspolicy.ApplyTransform(req.Header, headers)
 
 		key := fmt.Sprintf("%d|%s|%s", verdict, host, dst)
 		if upKey != key {
 			closeUp()
-			nc, err := dialUpstream(verdict, host, dst, port)
+			nc, err := dialUpstreamFn(verdict, host, dst, port)
 			if err != nil {
 				proxyLog(ent, "dial-fail", host, dst, err.Error())
 				writeProxyError(bw, http.StatusBadGateway, "upstream connect failed: "+err.Error())
 				return
 			}
 			if port == 443 {
-				// Re-originate TLS. The origin's certificate is verified against
-				// the host's system roots — terminating the guest's TLS must not
-				// become an excuse to stop checking the far end.
-				tc := tls.Client(nc, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
-				if err := tc.Handshake(); err != nil {
+				tc, err := reoriginateTLSFn(nc, host)
+				if err != nil {
 					nc.Close()
 					proxyLog(ent, "upstream-tls-fail", host, dst, err.Error())
 					writeProxyError(bw, http.StatusBadGateway, "upstream TLS failed: "+err.Error())
@@ -524,6 +541,16 @@ func writeProxyError(bw *bufio.Writer, code int, msg string) {
 
 // ── dialing ─────────────────────────────────────────────────────────────────
 
+// dialUpstreamFn and reoriginateTLSFn exist so pumpHTTP's tests can run
+// entirely off-network: they substitute a fake upstream and a TLS config that
+// trusts a test certificate, without either seam being reachable from the
+// production configuration below (both vars default to the real functions
+// and nothing outside a _test.go file ever reassigns them).
+var (
+	dialUpstreamFn   = dialUpstream
+	reoriginateTLSFn = reoriginateTLS
+)
+
 // dialUpstream connects to the real destination.
 //
 // VerdictAllowByDomain re-resolves the hostname and dials THAT, deliberately
@@ -564,6 +591,19 @@ func dialUpstream(v egresspolicy.Verdict, host string, dst netip.AddrPort, port 
 		return nil, err
 	}
 	return d.Dial("tcp4", dst.String())
+}
+
+// reoriginateTLS wraps an already-dialed upstream connection in a fresh TLS
+// client handshake toward host. Used for :443 once a transform has terminated
+// the guest's own TLS: the origin's certificate is verified against the
+// host's system roots, because terminating the guest's TLS must not become an
+// excuse to stop checking the far end.
+func reoriginateTLS(nc net.Conn, host string) (net.Conn, error) {
+	tc := tls.Client(nc, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+	if err := tc.Handshake(); err != nil {
+		return nil, err
+	}
+	return tc, nil
 }
 
 // splice copies in both directions until either side is done.
