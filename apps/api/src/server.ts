@@ -5,7 +5,7 @@ import { db, dbControl, sql, preflightDB } from './db/client';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx } from './auth';
-import { requiredScope, scopeAllows, terminalScopeAllowed } from './scopes';
+import { requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
 import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
 import { hostConfinementDenial } from './hostConfinement';
 import { preAuthGate, rateLimitCounters, rateAllow } from './rateLimit';
@@ -18,6 +18,7 @@ import {
   oauthProviderOpenIdConfigMetadata,
 } from '@better-auth/oauth-provider';
 import {
+  OAUTH_RESOURCE_SCOPES,
   oauthAgentAuthMetadata,
   renderOAuthConsentHtml,
   renderOAuthLoginHtml,
@@ -898,13 +899,10 @@ app.get('/.well-known/oauth-protected-resource', (c) => c.json({
   resource: 'https://api.platinum.dev',
   authorization_servers: ['https://api.platinum.dev'],
   bearer_methods_supported: ['header'],
-  scopes_supported: [
-    '*',
-    'sandboxes:read', 'sandboxes:write',
-    'templates:read', 'templates:write',
-    'volumes:read', 'volumes:write',
-    'apps:read', 'apps:write',
-  ],
+  // Was a hand-copied duplicate of OAUTH_RESOURCE_SCOPES that had to be edited
+  // in lockstep with it, silently, or this document would advertise a scope the
+  // authorization server refuses (or omit one it grants). One list now.
+  scopes_supported: [...OAUTH_RESOURCE_SCOPES],
   resource_name: 'Platinum API',
   resource_documentation: 'https://www.platinum.dev/auth.md',
   'https://platinum.dev/authentication_methods': ['oauth2', 'api_key'],
@@ -1227,6 +1225,20 @@ app.use('/v1/*', async (c: any, next: any) => {
   if (!auth || auth.role === 'admin' || !Array.isArray(auth.scopes) || auth.scopes.includes('*')) return next();
   const method = c.req.method;
   const path = new URL(c.req.url).pathname;
+  // Refuse a path this gate and Hono's router could read differently, BEFORE
+  // grading it. The two read different strings (raw pathname here, percent-
+  // decoded `getPath` there), so `/v1/sandboxes/sbx_A/%73ecrets` reaches the
+  // `/secrets` handler while every per-route override below misses. See
+  // suspiciousScopePath() in scopes.ts for the full reasoning and why this
+  // rejects rather than decodes. Scoped keys only: unscoped credentials
+  // returned above and make no path→scope decision, so there is nothing to
+  // split for them and no behaviour change for sessions or legacy '*' keys.
+  if (suspiciousScopePath(path)) {
+    return c.json({
+      error: 'request path must not contain percent-encoding or dot segments',
+      code: 'bad_request',
+    }, 400);
+  }
   if (method === 'GET' && (path === '/v1/auth/me' || path === '/v1/auth/whoami')) return next();
   const { resource, action } = requiredScope(method, path);
   if (resource && scopeAllows(auth.scopes, resource, action)) {
