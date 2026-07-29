@@ -1,0 +1,947 @@
+package main
+
+// Org-secret substitution and response hygiene: the EGRESS DATAPATH half of
+// the feature. The store half — sealed-bundle opening, the mlock'd arena, lease
+// TTLs, zeroization and the six-condition health gate — is secretlease.go, and
+// this file reaches it only through the three accessors that file documents as
+// the contract: secretsArmed, secretBindingsFor and secretLookup.
+//
+// ── The model: transform-only ───────────────────────────────────────────────
+// A credential NEVER enters the guest. Not in /etc/pt-env, not in a snapshot,
+// not in a CAS chunk, not in a clone. What the sandbox's egress policy carries
+// is a PLACEHOLDER — `pt_secret_` + 26 Crockford base32 chars, exactly 36
+// bytes — sitting in a transform rule's header value:
+//
+//	rule  api.stripe.com   Authorization: "Bearer pt_secret_9K3…"
+//
+// The proxy writes that header onto the request itself (ApplyTransform, h.Set)
+// and this file swaps the placeholder for the credential on the way out. The
+// guest chooses neither the header nor the destination; there is no body
+// substitution and no query substitution, so there is no way for it to
+// relocate the credential to somewhere it can read back.
+//
+// ── The residual, stated plainly ────────────────────────────────────────────
+// The guest can still USE the credential in-band against any host on the
+// binding's allow-list. An allow-listed host the attacker controls — or one
+// that stores request headers and serves them back off-box — defeats
+// everything here. That is why the allow-list is EXACT hostnames with no
+// wildcards, and why editing one is documented as disclosure.
+//
+// ── Four properties this file has to hold ───────────────────────────────────
+//  1. ONE left-to-right pass over the input, writing to a separate output
+//     buffer. Output is never rescanned. Rescanning would let a credential
+//     whose bytes happen to contain another sandbox's placeholder chain into a
+//     second substitution, and it is quadratic on input an attacker picks.
+//  2. Keyed (sandboxID, placeholder), never placeholder alone. A placeholder is
+//     a bearer capability for ITS sandbox; sandboxes share this host and this
+//     process, so B replaying A's placeholder must forward unchanged.
+//  3. Bounds are checked at ARM time, never per request. A per-request refusal
+//     keyed on a value's content or length is an oracle for that content or
+//     length, readable from inside the box.
+//  4. Nothing derived from a value is ever logged, counted into an error
+//     message, or handed to the guest. Errors name the SHAPE of the problem.
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/textproto"
+	"sort"
+	"strings"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
+)
+
+// ── the placeholder ─────────────────────────────────────────────────────────
+
+const (
+	placeholderPrefix = "pt_secret_"
+	placeholderBody   = 26
+	// placeholderLen is 36. FIXED length is what makes the token
+	// self-delimiting: the substitution pass needs no word-boundary rule and no
+	// lookahead, because a match is 36 bytes or it is not a match.
+	placeholderLen = len(placeholderPrefix) + placeholderBody
+)
+
+// crockfordByte is Crockford base32 with I, L, O and U removed. Matching is
+// byte-exact and CASE-SENSITIVE with no normalization: Crockford's decode
+// aliases (I/L→1, O→0, lowercase) are deliberately NOT honoured, because "two
+// spellings of one placeholder" is exactly the ambiguity that turns into a
+// substitution bug. Mirrors apps/api/src/orgSecrets/placeholder.ts.
+var crockfordByte = func() (t [256]bool) {
+	for _, c := range []byte("0123456789ABCDEFGHJKMNPQRSTVWXYZ") {
+		t[c] = true
+	}
+	return t
+}()
+
+// isPlaceholder reports whether s is EXACTLY one placeholder.
+func isPlaceholder(s string) bool {
+	if len(s) != placeholderLen || !strings.HasPrefix(s, placeholderPrefix) {
+		return false
+	}
+	for i := len(placeholderPrefix); i < len(s); i++ {
+		if !crockfordByte[s[i]] {
+			return false
+		}
+	}
+	return true
+}
+
+// containsPlaceholderShape reports whether s embeds a placeholder-shaped token
+// anywhere. Pure function of its input: it consults no table, so it is not an
+// existence oracle for a live placeholder.
+func containsPlaceholderShape(s string) bool {
+	for i := 0; i+placeholderLen <= len(s); {
+		j := strings.Index(s[i:], placeholderPrefix)
+		if j < 0 {
+			return false
+		}
+		i += j
+		if i+placeholderLen > len(s) {
+			return false
+		}
+		if isPlaceholder(s[i : i+placeholderLen]) {
+			return true
+		}
+		i++
+	}
+	return false
+}
+
+// transformCarriesPlaceholder reports whether the transform rule about to be
+// applied would put a placeholder on the wire. It is what turns the health gate
+// on for a sandbox whose lease has not arrived yet: the rule is in the policy,
+// so the request WOULD have carried a credential, so forwarding it bare is the
+// exact failure the gate exists to prevent.
+func transformCarriesPlaceholder(headers map[string]string) bool {
+	for _, v := range headers {
+		if containsPlaceholderShape(v) {
+			return true
+		}
+	}
+	return false
+}
+
+// ── bounds ──────────────────────────────────────────────────────────────────
+
+const (
+	// maxBindingsPerSandbox and maxSecretValueLen are the feature's two size
+	// caps, defined here because this file is where they are load-bearing.
+	// secretlease.go asserts at compile time that the arena's slot is at least
+	// maxSecretValueLen, so a value the datapath would accept can never be one
+	// the pinned pool cannot hold.
+	//
+	// Both are checked at STORE and LEASE time, never per request: a
+	// per-request refusal keyed on a value's length is a length oracle readable
+	// from inside the box, and any size limit is evaluated PRE-substitution for
+	// the same reason.
+	maxBindingsPerSandbox = 16
+	maxSecretValueLen     = 4096
+
+	// scrubCarry is CONSTANT, not max(len(value))-1. A data-dependent carry
+	// leaks the length of the longest armed value through chunk framing — and
+	// the guest reads raw chunk sizes, because it terminated TLS against a
+	// certificate this proxy minted.
+	//
+	// It is exactly maxSecretValueLen-1, so a match straddling a release
+	// boundary always STARTS inside the carry and is always found on the next
+	// sweep. That equality is load-bearing: if the value cap grows, this grows
+	// with it.
+	scrubCarry = maxSecretValueLen - 1
+
+	// occurrencesPerBinding is 1. It was 64 in an earlier draft; 64 × 4096 is a
+	// 256 KiB length amplifier, measurable end to end from inside the sandbox.
+	occurrencesPerBinding = 1
+
+	// scrubChunk / scrubMinFill bound the scrubber's work. Reading at least
+	// scrubMinFill bytes per fill keeps the re-scan of the carry amortized to
+	// O(1) per input byte; without it an origin dribbling one byte at a time
+	// would cost a 4 KiB re-scan per byte, a host CPU DoS the ORIGIN gets to
+	// trigger. Nothing is lost by waiting: the constant carry already means no
+	// byte is released until 4095 more follow it.
+	scrubChunk   = 32 << 10
+	scrubMinFill = 4096
+)
+
+// scrubToken replaces a credential found in a response. CONSTANT length: a
+// token sized to the value would publish the value's length directly.
+const scrubToken = "[pt-secret-redacted]"
+
+// errEchoBlocked ends a response that echoed a credential from a binding whose
+// onEcho is "block". Never shown to the guest verbatim.
+var errEchoBlocked = errors.New("response echoed an injected credential and the binding's onEcho is block")
+
+// ── the per-request armed view ──────────────────────────────────────────────
+
+type armedBinding struct {
+	placeholder string
+	value       []byte
+	allow       []string        // exact, normalized (no wildcards)
+	headers     map[string]bool // canonical MIME keys
+	blockOnEcho bool
+}
+
+func (b *armedBinding) matches(normalizedHost string) bool {
+	for _, a := range b.allow {
+		// egresspolicy.MatchOne, not a second matcher written here: ONE
+		// definition of "this host is on that list" for the whole host-agent,
+		// so the two cannot drift.
+		if egresspolicy.MatchOne(a, normalizedHost) {
+			return true
+		}
+	}
+	return false
+}
+
+// armedSet is a snapshot of one sandbox's armed credentials, taken once per
+// request and thrown away with it.
+//
+// ── On holding plaintext here ───────────────────────────────────────────────
+// secretlease.go keeps values in an mlock'd, KSM-excluded arena and hands them
+// out only inside a secretLookup callback, under the store's read lock, with a
+// documented "do not retain". This snapshot COPIES them onto the Go heap, and
+// that is a deliberate, bounded exception with two reasons:
+//
+//   - the substitution writes the value into an http.Header string, which is
+//     already a heap copy with the same lifetime, so the request side gains
+//     nothing by being clever; and
+//   - the response scrubber must hold the bytes for as long as the body
+//     streams, which is strictly longer than any lock may be held.
+//
+// The exception is bounded to one request/response exchange and the snapshot
+// is unreachable afterwards. It is NOT zeroized — Go's GC can and does copy
+// heap objects, so a wipe here would be a comforting lie.
+type armedSet struct {
+	sandboxID     string
+	byPlaceholder map[string]*armedBinding
+	// values / blockMask feed the response scrubber. blockMask has a bit set
+	// for each value whose binding said onEcho=block.
+	values    [][]byte
+	blockMask uint64
+	maxLen    int
+}
+
+// armedFor snapshots a sandbox's armed credentials, or returns nil when the
+// sandbox has none (the overwhelmingly common case: one map read).
+func armedFor(sandboxID string) *armedSet {
+	views := secretBindingsFor(sandboxID)
+	if len(views) == 0 {
+		return nil
+	}
+	set := &armedSet{sandboxID: sandboxID, byPlaceholder: make(map[string]*armedBinding, len(views))}
+	valueSeen := map[string]int{}
+	for _, v := range views {
+		if !isPlaceholder(v.Placeholder) {
+			// The lease path validates this; a malformed one reaching here
+			// would be a placeholder that can never match anyway, and skipping
+			// it keeps the substitution table free of entries the pass cannot
+			// produce.
+			continue
+		}
+		var value []byte
+		ok := secretLookup(sandboxID, v.Placeholder, func(_ SecretBindingView, b []byte) {
+			// Copied INSIDE the callback: the slice aliases arena memory and is
+			// only valid while the store's read lock is held.
+			value = append([]byte(nil), b...)
+		})
+		if !ok || len(value) == 0 {
+			continue
+		}
+		ab := &armedBinding{
+			placeholder: v.Placeholder,
+			value:       value,
+			blockOnEcho: v.OnEcho == "block",
+			headers:     make(map[string]bool, len(v.Headers)),
+		}
+		for _, h := range v.Headers {
+			ab.headers[textproto.CanonicalMIMEHeaderKey(h)] = true
+		}
+		for _, a := range v.Allow {
+			// Wildcards are refused at the CP and again at lease-open; refused
+			// a third time here because `allow` decides where the plaintext
+			// goes, and "*.r2.dev" is a destination the attacker owns.
+			if strings.HasPrefix(a, "*.") {
+				continue
+			}
+			ab.allow = append(ab.allow, egresspolicy.NormalizeHost(a))
+		}
+		if len(ab.allow) > 0 && len(ab.headers) > 0 {
+			set.byPlaceholder[v.Placeholder] = ab
+		}
+		// A binding that can never FIRE — no allow-list left after the wildcard
+		// filter, or no header names — is not put in the substitution table.
+		// Its value still joins the SCRUB set: this host holds the credential,
+		// so a response carrying it is a leak regardless of whether this
+		// process is the one that put it there.
+
+		if idx, seen := valueSeen[string(value)]; seen {
+			if ab.blockOnEcho {
+				set.blockMask |= 1 << uint(idx)
+			}
+			continue
+		}
+		idx := len(set.values)
+		if idx < 64 {
+			valueSeen[string(value)] = idx
+			set.values = append(set.values, value)
+			if ab.blockOnEcho {
+				set.blockMask |= 1 << uint(idx)
+			}
+			if len(value) > set.maxLen {
+				set.maxLen = len(value)
+			}
+		}
+	}
+	if len(set.byPlaceholder) == 0 && len(set.values) == 0 {
+		return nil
+	}
+	return set
+}
+
+// ── arm-time policy compatibility (the BLOCKING check) ──────────────────────
+
+// secretsPolicySupportsArming reports whether a sandbox's applied egress policy
+// can actually protect the bindings in `views`, and says why not when it
+// cannot. The lease path must refuse to arm on an error; proxyRegister calls it
+// again on every re-apply.
+//
+// ── Why forcing Policy.Proxy=true was never enough ──────────────────────────
+// handleTLS decides to splice on `len(RuleFor(sni)) == 0 || ca == nil`.
+// RuleFor is PER-SNI; Policy.NeedsCA() — the thing that decides whether a CA
+// exists at all — is `len(p.Rules) > 0`, a GLOBAL property. So an allow-listed
+// host with no transform rule of its own fell into the splice, and the request
+// went out unsubstituted, unscrubbed, with no error anywhere in the datapath.
+//
+// The datapath now closes that by terminating every :443 connection on an armed
+// sandbox (handleTLS). This function is the other half: refuse to arm a binding
+// whose hosts the policy cannot express, so an operator sees a loud refusal
+// instead of a credential quietly protected by the second mechanism only.
+func secretsPolicySupportsArming(views []SecretBindingView, ent *proxyEntry) error {
+	if len(views) == 0 {
+		return nil
+	}
+	if ent == nil || ent.policy == nil {
+		return errors.New("sandbox has no egress policy registered")
+	}
+	pol := ent.policy
+	if !pol.Proxy {
+		return errors.New("policy does not arm the egress proxy")
+	}
+	// A binding on a policy with no domain list and no default-deny is a
+	// default-ALLOW proxy: :80/:443 are redirected, and every other port leaves
+	// the box without passing through anything in this file.
+	if len(pol.Domains) == 0 {
+		return errors.New("policy has no domain allow-list")
+	}
+	if !pol.DefaultDeny() {
+		return fmt.Errorf("policy does not deny %s by default", egresspolicy.AllTraffic)
+	}
+	// No authority means no leaf certificate, means handleTLS cannot terminate,
+	// means nothing can be substituted OR scrubbed.
+	if ent.ca == nil {
+		return errors.New("sandbox has no egress certificate authority")
+	}
+	for _, v := range views {
+		if len(v.Allow) == 0 {
+			return errors.New("binding has an empty allow-list")
+		}
+		headers := map[string]bool{}
+		for _, h := range v.Headers {
+			headers[textproto.CanonicalMIMEHeaderKey(h)] = true
+		}
+		if len(headers) == 0 {
+			return errors.New("binding names no headers")
+		}
+		for _, raw := range v.Allow {
+			if strings.HasPrefix(strings.TrimSpace(raw), "*.") {
+				return fmt.Errorf("allow %q: wildcards are not accepted", raw)
+			}
+			host := egresspolicy.NormalizeHost(raw)
+			if !pol.MatchDomain(host) {
+				return fmt.Errorf("allow %q is not on the sandbox's domain allow-list", host)
+			}
+			rule := pol.RuleFor(host)
+			if len(rule) == 0 {
+				return fmt.Errorf("allow %q has no transform rule, so TLS would not be terminated for it", host)
+			}
+			placed := false
+			for name, val := range rule {
+				if headers[textproto.CanonicalMIMEHeaderKey(name)] && strings.Contains(val, v.Placeholder) {
+					placed = true
+					break
+				}
+			}
+			if !placed {
+				return fmt.Errorf("allow %q: no transform header carries this binding's placeholder", host)
+			}
+		}
+	}
+	return nil
+}
+
+// reviewArmedSecrets re-checks a sandbox's armed bindings against a policy that
+// has just been (re)applied, and zeroizes them if the new policy no longer
+// supports them. Called from proxyRegister: an operator narrowing the domain
+// list or dropping a transform rule must not leave a credential armed against a
+// datapath that has stopped expressing it.
+func reviewArmedSecrets(sandboxID string, ent *proxyEntry) {
+	views := secretBindingsFor(sandboxID)
+	if len(views) == 0 {
+		return
+	}
+	if err := secretsPolicySupportsArming(views, ent); err != nil {
+		zeroizeSandbox(sandboxID, "the applied egress policy no longer supports it: "+err.Error())
+	}
+}
+
+// ── substitution ────────────────────────────────────────────────────────────
+
+// substituteRequest writes armed credentials into req's headers and returns how
+// many it wrote.
+//
+// Every guard below is load-bearing:
+//
+//   - port 443 only. On :80 the header goes out in the clear. pumpHTTP already
+//     refuses a transform there with a 426; this is the same reasoning applied
+//     to the thing the transform carries.
+//   - pinnedHost != "". ParseSNI returns ("", nil) as SUCCESS for a hello with
+//     no server_name. Once termination is triggered by "this sandbox has an
+//     armed binding" rather than by "this SNI has a rule", an empty SNI means
+//     pinnedHost == "" and the Host↔SNI pin is skipped entirely.
+//   - the SNI must satisfy the BINDING's own allow-list. Being on the sandbox's
+//     `domains` list is NOT sufficient — that list is where the sandbox may
+//     talk, not where this credential may go.
+//   - the header must be one THIS binding named. A policy edit that moves the
+//     placeholder into some other header must not relocate the credential.
+func (a *armedSet) substituteRequest(req *http.Request, applied map[string]string, host string, port int, pinnedHost string) int {
+	if a == nil || port != 443 || pinnedHost == "" || len(applied) == 0 {
+		return 0
+	}
+	h := egresspolicy.NormalizeHost(host)
+	if h == "" || h != egresspolicy.NormalizeHost(pinnedHost) {
+		return 0
+	}
+	// Walk the TRANSFORM RULE, not the request's header block, and only touch a
+	// header whose current value is byte-for-byte the one ApplyTransform just
+	// Set. Two things fall out of that, and both matter:
+	//
+	//   - the guest cannot choose which header receives the credential. It could
+	//     otherwise put a placeholder into a second header the binding names but
+	//     the rule does not set, and — since the cap is one per binding — race
+	//     the rule's own header for it.
+	//   - a placeholder the GUEST supplied is never a substitution candidate at
+	//     all. Cross-sandbox replay is therefore not a table lookup that happens
+	//     to miss; it is a value the pass never even asks about.
+	//
+	// Sorted so that when one placeholder appears in two rule headers, the
+	// header that wins the cap is the same one on every request. A cap whose
+	// winner is decided by Go's map iteration order is a coin flip in the
+	// datapath, and coin flips are how "it worked in staging" happens.
+	names := make([]string, 0, len(applied))
+	for raw := range applied {
+		names = append(names, raw)
+	}
+	sort.Strings(names)
+
+	used := make(map[string]int, len(a.byPlaceholder))
+	total := 0
+	for _, raw := range names {
+		name := textproto.CanonicalMIMEHeaderKey(raw)
+		vals := req.Header[name]
+		if len(vals) != 1 || vals[0] != applied[raw] || len(vals[0]) < placeholderLen {
+			continue
+		}
+		nv, n := substitutePass(vals[0], func(ph string) ([]byte, bool) {
+			b := a.byPlaceholder[ph]
+			switch {
+			case b == nil:
+				return nil, false // not armed for THIS sandbox
+			case !b.headers[name]:
+				return nil, false // not a header this binding may occupy
+			case !b.matches(h):
+				return nil, false // not on this binding's own allow-list
+			case used[ph] >= occurrencesPerBinding:
+				return nil, false // the per-request cap
+			}
+			used[ph]++
+			return b.value, true
+		})
+		if n > 0 {
+			vals[0] = nv
+			total += n
+		}
+	}
+	return total
+}
+
+// substitutePass walks `in` exactly once, left to right, writing to a separate
+// output buffer.
+//
+// `i` indexes `in` and only ever increases; nothing appended to `out` is ever
+// read again. That is what makes this immune to placeholder chaining — a
+// credential whose bytes happen to spell another sandbox's placeholder is
+// emitted as opaque output and never re-examined — and it is what keeps the
+// pass linear, where a rescan-after-substitute loop is quadratic on input an
+// attacker chooses.
+//
+// A placeholder resolve() declines (another sandbox's, a header it may not
+// occupy, or one already spent this request) is forwarded VERBATIM. Deliberate:
+// the placeholder itself discloses nothing, and stripping it would make the
+// proxy's observable behaviour depend on the table's contents, which is a
+// membership oracle the guest could probe with 36 bytes at a time.
+func substitutePass(in string, resolve func(placeholder string) ([]byte, bool)) (string, int) {
+	if len(in) < placeholderLen {
+		return in, 0
+	}
+	var out []byte
+	hits, start, i := 0, 0, 0
+	for i+placeholderLen <= len(in) {
+		j := strings.Index(in[i:], placeholderPrefix)
+		if j < 0 {
+			break
+		}
+		i += j
+		if i+placeholderLen > len(in) {
+			break
+		}
+		cand := in[i : i+placeholderLen]
+		if !isPlaceholder(cand) {
+			i++
+			continue
+		}
+		v, ok := resolve(cand)
+		if !ok {
+			i += placeholderLen
+			continue
+		}
+		if out == nil {
+			out = make([]byte, 0, len(in)+len(v))
+		}
+		out = append(out, in[start:i]...)
+		out = append(out, v...)
+		i += placeholderLen
+		start = i
+		hits++
+	}
+	if out == nil {
+		return in, 0
+	}
+	out = append(out, in[start:]...)
+	return string(out), hits
+}
+
+// ── request hygiene on an armed connection ──────────────────────────────────
+
+// sanitizeArmedRequest strips everything that would let a response escape the
+// scrubber, and reports whether the guest asked for a 100-continue (which the
+// caller must answer itself, since the Expect is not forwarded).
+//
+// Applied to EVERY request on a sandbox with an armed binding, not only to
+// requests that substitute: an unarmed follow-up read is exactly how a guest
+// would retrieve what an armed write stored.
+func sanitizeArmedRequest(req *http.Request) (wantsContinue bool) {
+	// Conditional requests. An ETag the guest GUESSES turns a 304 into a
+	// one-bit oracle for a body it was never shown — which is why stripping the
+	// response's ETag is not enough on its own, and why 304 is refused as hard
+	// as 206 is.
+	req.Header.Del("If-None-Match")
+	req.Header.Del("If-Match")
+	req.Header.Del("If-Range")
+	// Ranged reads defeat any streaming scrubber: two requests, each returning
+	// one half of the credential, neither half matching anything. Stripping
+	// Range costs a resumable download; leaving it costs the whole control. A
+	// 206 that arrives anyway is still refused.
+	req.Header.Del("Range")
+	// A compressed body cannot be scrubbed without decompressing it, and
+	// decompressing origin-chosen bytes inside the proxy is a zip bomb.
+	req.Header.Set("Accept-Encoding", "identity")
+	// A protocol switch leaves HTTP framing behind entirely; nothing after a
+	// 101 could be scrubbed, so nothing may ask for one.
+	req.Header.Del("Upgrade")
+	req.Header.Del("TE")
+	if c := req.Header.Get("Connection"); c != "" {
+		var keep []string
+		for _, tok := range strings.Split(c, ",") {
+			t := strings.TrimSpace(tok)
+			if t == "" || strings.EqualFold(t, "upgrade") {
+				continue
+			}
+			keep = append(keep, t)
+		}
+		if len(keep) == 0 {
+			req.Header.Del("Connection")
+		} else {
+			req.Header.Set("Connection", strings.Join(keep, ", "))
+		}
+	}
+	// 1xx is hard-failed on an armed connection, so an Expect that would draw a
+	// 100 out of the origin must not be forwarded. RFC 9110 §10.1.1 lets a
+	// proxy answer the 100 itself in exactly the case where it did not forward
+	// the Expect, which is what the caller does with this return value.
+	for _, v := range req.Header.Values("Expect") {
+		if strings.Contains(strings.ToLower(v), "100-continue") {
+			wantsContinue = true
+		}
+	}
+	if wantsContinue {
+		req.Header.Del("Expect")
+	}
+	return wantsContinue
+}
+
+// ── response hygiene ────────────────────────────────────────────────────────
+
+// armedStripHeaders hash, sign or measure the PRE-scrub bytes. Handing one to
+// the guest hands it an offline brute-force oracle for the credential the
+// scrubber just removed: an ETag is frequently MD5 of the stored object, and
+// under transform-only that object may be a request header this proxy wrote.
+//
+// Names are in http.Header canonical form because that is how they are keyed.
+var armedStripHeaders = []string{
+	"Etag",
+	"Digest", "Content-Digest", "Repr-Digest", "Want-Digest",
+	"Content-Md5",
+	"X-Amz-Content-Sha256", "X-Amz-Checksum-Crc32", "X-Amz-Checksum-Crc32c",
+	"X-Amz-Checksum-Sha1", "X-Amz-Checksum-Sha256",
+	"X-Goog-Hash",
+	// Trailers arrive AFTER the body, which is past the point where framing can
+	// still be decided. Discarded rather than scrubbed.
+	"Trailer",
+}
+
+// armedResponseGuard refuses the response shapes that cannot be made safe.
+// Each one fails the exchange rather than degrading it: the failure mode in
+// every case is "the credential leaves in a form the scrubber cannot see", and
+// there is nothing to degrade to.
+//
+// Error text names the SHAPE, never anything derived from a value.
+func armedResponseGuard(resp *http.Response) error {
+	switch {
+	case resp.StatusCode == http.StatusSwitchingProtocols:
+		return errors.New("the origin switched protocols (101); everything after that is opaque bytes")
+	case resp.StatusCode/100 == 1:
+		return fmt.Errorf("the origin sent an informational response (%d) on a connection carrying an injected credential", resp.StatusCode)
+	case resp.StatusCode == http.StatusPartialContent:
+		return errors.New("the origin returned partial content (206); a ranged read can split a credential across two responses")
+	case resp.StatusCode == http.StatusNotModified:
+		return errors.New("the origin returned not-modified (304); a conditional response is a one-bit oracle for a body that was never shown")
+	}
+	for _, ce := range resp.Header.Values("Content-Encoding") {
+		for _, tok := range strings.Split(ce, ",") {
+			if t := strings.ToLower(strings.TrimSpace(tok)); t != "" && t != "identity" {
+				return fmt.Errorf("the origin returned a %q-coded body after an identity-only request", t)
+			}
+		}
+	}
+	return nil
+}
+
+// scrubResponse rewrites resp in place so it can be handed to the guest, and
+// returns an error only when a header echoed a credential from a binding whose
+// onEcho is "block".
+//
+// Applied to EVERY response on a sandbox with an armed binding — not only to
+// responses to armed requests. An unarmed follow-up read is how a guest
+// retrieves what an armed write stored, and it would arrive with no
+// substitution of its own to notice.
+//
+// It does NOT stop the OFF-box read: an allow-listed host the attacker can read
+// from elsewhere still holds the plaintext. That residual is the price of the
+// model; it is documented, not fixed.
+func (a *armedSet) scrubResponse(resp *http.Response, req *http.Request) error {
+	var mask uint64
+	// A hostile origin can put bytes in the reason phrase too.
+	if s, _, m := a.scrubString(resp.Status); m != 0 {
+		resp.Status, mask = s, mask|m
+	}
+	// Location, Set-Cookie, WWW-Authenticate, and every X-* an origin invents:
+	// a header value is as good a channel as a body, and a redirect is the
+	// cheapest one to build.
+	for _, vals := range resp.Header {
+		for i, v := range vals {
+			if nv, n, m := a.scrubString(v); n > 0 {
+				vals[i], mask = nv, mask|m
+			}
+		}
+	}
+	for _, name := range armedStripHeaders {
+		resp.Header.Del(name)
+	}
+	resp.Trailer = nil
+	if mask&a.blockMask != 0 {
+		return errEchoBlocked
+	}
+
+	// Guest-facing HTTP is pinned to 1.1 (handleTLS offers only http/1.1 in
+	// ALPN), so chunked is always legal — which matters because length parity
+	// is impossible once bytes change, and a stale Content-Length in front of a
+	// body of a different size is a desync, which is request smuggling.
+	resp.Proto, resp.ProtoMajor, resp.ProtoMinor = "HTTP/1.1", 1, 1
+
+	if !armedBodyExpected(resp, req) {
+		// Nothing to scrub. Content-Length still describes an ENTITY though,
+		// and on a HEAD of a stored object that entity may be a request header
+		// this proxy wrote — the exact-length half of the ETag oracle §0 names.
+		// Drop it. (Framing stays unambiguous: Go writes Content-Length: 0 and
+		// no body, which is what a HEAD response is.)
+		resp.ContentLength = 0
+		resp.TransferEncoding = nil
+		if resp.Body != nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+		}
+		return nil
+	}
+
+	resp.Body = a.scrubBody(resp.Body)
+	resp.ContentLength = -1
+	if req.ProtoAtLeast(1, 1) {
+		// Set chunked EXPLICITLY. http.Response.Write's own handling of a -1
+		// ContentLength is to set Close on its internal copy and frame by
+		// connection close — which leaves resp.Close false out here, so
+		// pumpHTTP would loop for another request while the guest waited for an
+		// EOF that never came. Naming the encoding is both the correct framing
+		// and the one that does not depend on that copy.
+		resp.TransferEncoding = []string{"chunked"}
+	} else {
+		// An HTTP/1.0 guest cannot parse chunked. Frame by connection close
+		// instead; pumpHTTP returns on resp.Close, so the socket actually does.
+		resp.TransferEncoding = nil
+		resp.Close = true
+	}
+	return nil
+}
+
+// armedBodyExpected reports whether the guest will read a body for this
+// response. Mirrors RFC 9110 §6.4.1 — a HEAD, a 204/205, a 304 and every 1xx
+// carry none, whatever the origin's framing headers claimed.
+func armedBodyExpected(resp *http.Response, req *http.Request) bool {
+	if req != nil && req.Method == http.MethodHead {
+		return false
+	}
+	switch resp.StatusCode {
+	case http.StatusNoContent, http.StatusResetContent, http.StatusNotModified:
+		return false
+	}
+	return resp.StatusCode/100 != 1
+}
+
+// scrubString removes every credential occurrence from a short, complete string
+// (a header value, a status line). One left-to-right pass, same as the request
+// side and for the same reason.
+func (a *armedSet) scrubString(s string) (string, int, uint64) {
+	if a == nil || len(s) < 1 {
+		return s, 0, 0
+	}
+	res, hits := scrubBufInto(nil, []byte(s), 0, a.values, make([]int, len(a.values)))
+	if hits == 0 {
+		return s, 0, 0
+	}
+	return string(append(res.buf, s[res.consumed:]...)), hits, res.mask
+}
+
+// ── streaming body scrubber ─────────────────────────────────────────────────
+
+// scrubBody wraps a response body so no credential can pass through it, whole
+// or split across any read boundary.
+func (a *armedSet) scrubBody(src io.ReadCloser) io.ReadCloser {
+	if src == nil {
+		return src
+	}
+	return &bodyScrubber{
+		src:       src,
+		values:    a.values,
+		blockMask: a.blockMask,
+		maxLen:    a.maxLen,
+		buf:       make([]byte, scrubChunk),
+		cur:       make([]int, len(a.values)),
+	}
+}
+
+type bodyScrubber struct {
+	src       io.ReadCloser
+	values    [][]byte
+	blockMask uint64
+	maxLen    int
+
+	buf     []byte // read scratch
+	pending []byte // read, scanned in part, NOT yet released
+	scanned int    // index in pending below which no match can start
+	out     []byte // scrubbed bytes ready for the guest
+	outOff  int
+	cur     []int // per-value cursor, reused across sweeps
+	err     error
+	hits    int
+}
+
+func (s *bodyScrubber) Read(p []byte) (int, error) {
+	for {
+		if s.outOff < len(s.out) {
+			n := copy(p, s.out[s.outOff:])
+			s.outOff += n
+			if s.outOff == len(s.out) {
+				s.out, s.outOff = s.out[:0], 0
+			}
+			return n, nil
+		}
+		if s.err != nil {
+			return 0, s.err
+		}
+		s.fill()
+	}
+}
+
+func (s *bodyScrubber) Close() error { return s.src.Close() }
+
+func (s *bodyScrubber) fill() {
+	minRead := scrubMinFill
+	if minRead > len(s.buf) {
+		minRead = len(s.buf)
+	}
+	n, err := io.ReadAtLeast(s.src, s.buf, minRead)
+	if n > 0 {
+		s.pending = append(s.pending, s.buf[:n]...)
+	}
+	if err != nil {
+		// EOF, a short final read, or a real failure: everything held is final,
+		// so scan it whole and release all of it.
+		s.sweep(true)
+		switch {
+		case s.err != nil: // a blocked echo wins over a clean EOF
+		case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+			s.err = io.EOF
+		default:
+			s.err = err
+		}
+		return
+	}
+	s.sweep(false)
+}
+
+// sweep replaces every complete occurrence in pending, then releases everything
+// except the CONSTANT carry.
+func (s *bodyScrubber) sweep(final bool) {
+	res, hits := scrubBufInto(s.out, s.pending, s.scanned, s.values, s.cur)
+	s.out = res.buf
+	s.hits += hits
+	if res.consumed > 0 {
+		s.pending = append(s.pending[:0], s.pending[res.consumed:]...)
+		s.scanned = 0
+	} else {
+		s.scanned = res.scanned
+	}
+	if res.mask&s.blockMask != 0 {
+		// onEcho=block. Drop everything held and end the stream: resp.Write
+		// returns the error without a chunked terminator, so the guest gets a
+		// truncated, unusable response and pumpHTTP closes the connection.
+		s.out, s.outOff, s.pending = s.out[:0], 0, s.pending[:0]
+		s.err = errEchoBlocked
+		return
+	}
+	if final {
+		s.out = append(s.out, s.pending...)
+		s.pending, s.scanned = s.pending[:0], 0
+		return
+	}
+	// Everything below is bookkeeping the guest can observe only as "bytes
+	// arrive 4095 behind", which is data-INDEPENDENT — that is the whole point
+	// of a constant carry.
+	if k := len(s.pending) - s.maxLen + 1; k > s.scanned {
+		s.scanned = k
+	}
+	if s.scanned < 0 {
+		s.scanned = 0
+	}
+	if e := len(s.pending) - scrubCarry; e > 0 {
+		s.out = append(s.out, s.pending[:e]...)
+		s.pending = append(s.pending[:0], s.pending[e:]...)
+		if s.scanned -= e; s.scanned < 0 {
+			s.scanned = 0
+		}
+	}
+}
+
+// scrubResult carries what one sweep did to the input buffer.
+type scrubResult struct {
+	buf      []byte // output, appended to the caller's
+	consumed int    // bytes of `in` already copied into buf
+	scanned  int    // index in `in` below which no match can start
+	mask     uint64 // bit i set if values[i] matched
+}
+
+// scrubBufInto is the shared one-pass matcher.
+//
+// It walks `in` from `from` to the end exactly once. Per-value cursors mean
+// each value is searched FORWARD ONLY, so a sweep costs O(len(in)) per value no
+// matter how many hits it contains — a naive "find the earliest, restart from
+// the top" loop is quadratic, and the number of hits is chosen by the origin.
+//
+// Nothing already appended to `dst` is ever re-read.
+func scrubBufInto(dst, in []byte, from int, values [][]byte, cur []int) (scrubResult, int) {
+	res := scrubResult{buf: dst, scanned: from}
+	if len(values) == 0 || from >= len(in) {
+		return res, 0
+	}
+	if len(cur) < len(values) {
+		cur = make([]int, len(values))
+	}
+	for i, v := range values {
+		cur[i] = indexFrom(in, v, from)
+	}
+	hits, emitted, pos := 0, 0, from
+	for {
+		best, bestLen, bestIdx := -1, 0, -1
+		for i, v := range values {
+			c := cur[i]
+			if c < 0 {
+				continue
+			}
+			if best < 0 || c < best || (c == best && len(v) > bestLen) {
+				best, bestLen, bestIdx = c, len(v), i
+			}
+		}
+		if best < 0 {
+			break
+		}
+		res.buf = append(res.buf, in[emitted:best]...)
+		res.buf = append(res.buf, scrubToken...)
+		if bestIdx < 64 {
+			res.mask |= 1 << uint(bestIdx)
+		}
+		hits++
+		emitted = best + bestLen
+		pos = emitted
+		for i, v := range values {
+			if cur[i] >= 0 && cur[i] < pos {
+				cur[i] = indexFrom(in, v, pos)
+			}
+		}
+	}
+	res.consumed = emitted
+	res.scanned = pos
+	return res, hits
+}
+
+func indexFrom(hay, needle []byte, from int) int {
+	if len(needle) == 0 || from > len(hay) {
+		return -1
+	}
+	i := bytes.Index(hay[from:], needle)
+	if i < 0 {
+		return -1
+	}
+	return i + from
+}
+
+// ── logging ─────────────────────────────────────────────────────────────────
+
+// secretLog is the ONLY logger this file uses. Every call site passes counts,
+// header names, hostnames and reasons — never a value, never a placeholder→
+// value mapping, and never Policy.Fingerprint() (which embeds header values
+// verbatim; FingerprintHash is the loggable form).
+func secretLog(format string, args ...any) {
+	log.Printf("[egress-secrets] "+format, args...)
+}

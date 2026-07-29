@@ -25,6 +25,14 @@ package main
 // is the difference between "the platform can see which host you called" and
 // "the platform can see what you sent", and it is worth keeping sharp.
 //
+// The ONE exception is a sandbox with an armed org-secret binding
+// (egresssecrets.go). There every :443 connection is terminated, including
+// hosts with no rule of their own, because the response scrubber cannot see
+// through a splice and a credential written to one allow-listed host comes
+// back from wherever that host chooses to serve it. Arming a credential is
+// therefore also a decision to decrypt that sandbox's HTTPS, and the arming
+// path refuses outright when it cannot (no authority, no default-deny).
+//
 // ── The two properties that make it safe ────────────────────────────────────
 //  1. A hostile guest controls BOTH the address it dials and the name it
 //     claims, so an SNI is a request, not evidence. For a domain-allowed
@@ -117,18 +125,34 @@ type proxyEntry struct {
 
 func proxyRegister(ip, tap, sandboxID string, p *egresspolicy.Policy, ca *sandboxCA) {
 	proxyReg.Lock()
-	defer proxyReg.Unlock()
-	proxyReg.byIP[ip] = &proxyEntry{sandboxID: sandboxID, tap: tap, policy: p, ca: ca}
+	ent := &proxyEntry{sandboxID: sandboxID, tap: tap, policy: p, ca: ca}
+	proxyReg.byIP[ip] = ent
 	proxyReg.byTap[tap] = ip
+	proxyReg.Unlock()
+	// A policy re-apply can narrow the domain list or drop a transform rule out
+	// from under a credential that is already armed. Re-validate here rather
+	// than at the next request: an armed binding whose host no longer forces
+	// TLS termination would be spliced through unsubstituted AND unscrubbed,
+	// which is silent in the datapath and loud only here.
+	reviewArmedSecrets(sandboxID, ent)
 }
 
 func proxyUnregister(ip string) {
 	proxyReg.Lock()
-	defer proxyReg.Unlock()
+	sandboxID := ""
 	if e := proxyReg.byIP[ip]; e != nil {
 		delete(proxyReg.byTap, e.tap)
+		sandboxID = e.sandboxID
 	}
 	delete(proxyReg.byIP, ip)
+	proxyReg.Unlock()
+	// No proxy entry means no termination, so nothing could be substituted or
+	// scrubbed. Leaving a credential armed past that point is a credential with
+	// no datapath to protect it. (secretsHealthy would also catch this on the
+	// next sweep; doing it here makes the window zero.)
+	if sandboxID != "" {
+		zeroizeSandbox(sandboxID, "egress proxy registry entry removed")
+	}
 }
 
 func proxyLookup(ip string) *proxyEntry {
@@ -280,10 +304,37 @@ func handleTLS(c net.Conn, ent *proxyEntry, dst netip.AddrPort) {
 		headers = ent.policy.RuleFor(sni)
 	}
 
+	// ── Forced termination for a sandbox carrying an armed credential ───────
+	//
+	// `headers` is per-SNI; Policy.NeedsCA() (which decides whether a CA exists
+	// at all) is a global property of the policy. Splicing on "this SNI has no
+	// rule" would therefore let an allow-listed host with no rule of its own
+	// carry an unsubstituted, UNSCRUBBED response — and a response is exactly
+	// where a credential written to one host comes back from another. So for an
+	// armed sandbox every :443 connection is terminated, not only the ones that
+	// will substitute.
+	//
+	// Both refusals below are fail-closed by construction. ParseSNI returns
+	// ("", nil) as SUCCESS for a hello with no server_name, so an armed
+	// sandbox reaching here with sni == "" would otherwise be spliced with no
+	// Host↔SNI pin at all; and with no authority there is no leaf, so there is
+	// nothing to terminate with.
+	armed := armedFor(ent.sandboxID)
+	if armed != nil {
+		if sni == "" {
+			proxyLog(ent, "armed-refuse-no-sni", "", dst, "a credential is armed for this sandbox and this hello carries no server_name")
+			return
+		}
+		if ent.ca == nil {
+			proxyLog(ent, "armed-refuse-no-ca", sni, dst, "a credential is armed for this sandbox but it has no egress certificate authority")
+			return
+		}
+	}
+
 	// No transform for this host → splice. The bytes we already read are
 	// replayed first; nothing is decrypted, and the guest's TLS session is with
 	// the real origin, verified by the guest's own trust store.
-	if len(headers) == 0 || ent.ca == nil {
+	if armed == nil && (len(headers) == 0 || ent.ca == nil) {
 		up, err := dialUpstream(verdict, sni, dst, 443)
 		if err != nil {
 			proxyLog(ent, "dial-fail", sni, dst, err.Error())
@@ -320,7 +371,7 @@ func handleTLS(c net.Conn, ent *proxyEntry, dst netip.AddrPort) {
 	_ = client.SetDeadline(time.Time{})
 	defer client.Close()
 
-	proxyLog(ent, "transform", sni, dst, fmt.Sprintf("%d header(s)", len(headers)))
+	proxyLog(ent, "transform", sni, dst, fmt.Sprintf("%d header(s) armed=%v", len(headers), armed != nil))
 	pumpHTTP(client, ent, verdict, sni, dst, 443, headers)
 }
 
@@ -391,6 +442,17 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		up    net.Conn
 		upBr  *bufio.Reader
 		upKey string
+		// sticky is the last armed credential set seen on this connection. It
+		// is never cleared: revoking a lease mid-connection must stop INJECTION
+		// (which reads the registry fresh, below) without ever turning the
+		// response scrubber off, because the responses still in flight are
+		// exactly the ones that might carry what was already injected.
+		sticky *armedSet
+		// forcedByName pins this connection to resolve-the-name dialing once
+		// any request on it has substituted a credential. Monotonic on purpose:
+		// a key that flipped with each request would tear down and re-handshake
+		// the upstream TLS session on every alternation.
+		forcedByName bool
 	)
 	closeUp := func() {
 		if up != nil {
@@ -465,10 +527,61 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		}
 		egresspolicy.ApplyTransform(req.Header, headers)
 
-		key := fmt.Sprintf("%d|%s|%s", verdict, host, dst)
+		// ── org secrets ─────────────────────────────────────────────────────
+		// The transform above wrote the PLACEHOLDER into the header. This is
+		// where it becomes the credential.
+		//
+		// The health gate runs first and fails CLOSED. It covers two states:
+		// a sandbox recovered from disk whose lease has not arrived yet, and an
+		// armed sandbox where one of the six conditions in secretsHealthy has
+		// stopped holding (an expired lease, a superseded epoch, anti-spoof
+		// gone — the last of which means proxyLookup(srcIP) can no longer tell
+		// tenants apart at all). The alternative to refusing is forwarding the
+		// request bare, i.e. sending everything about it to a destination that
+		// will log the credential-less failure.
+		//
+		// `why` is for THIS host's log only. "your lease expired" and "your host
+		// is still rehydrating" are different facts about the platform, and a
+		// guest that can tell them apart can time an attack against the window.
+		if headerCarries := transformCarriesPlaceholder(headers); headerCarries || secretsArmed(ent.sandboxID) {
+			if blocked, why := secretsBlocked(ent.sandboxID); blocked {
+				secretLog("refusing %s %s: %s", ent.sandboxID, host, why)
+				proxyLog(ent, "secret-unavailable", host, dst, req.Method+" "+req.URL.Path)
+				writeProxyError(bw, http.StatusServiceUnavailable,
+					fmt.Sprintf("egress to %q is temporarily unavailable for this sandbox", host))
+				if !drainAndContinue(req) {
+					return
+				}
+				continue
+			}
+		}
+		cur := armedFor(ent.sandboxID)
+		if cur != nil {
+			sticky = cur
+		}
+		wantsContinue := false
+		if sticky != nil {
+			wantsContinue = sanitizeArmedRequest(req)
+		}
+		if n := cur.substituteRequest(req, headers, host, port, pinnedHost); n > 0 {
+			// Dial the NAME from here on, whatever verdict admitted this
+			// connection. A guest that points an allow-listed hostname at an
+			// address it controls gets in on a CIDR allow — and then the
+			// credential is written onto a request delivered to the attacker.
+			// The name is what the allow-list and the binding were granted to,
+			// so the name is what must be contacted.
+			forcedByName = true
+			proxyLog(ent, "secret-substituted", host, dst, fmt.Sprintf("%d header(s)", n))
+		}
+
+		dialVerdict := verdict
+		if forcedByName {
+			dialVerdict = egresspolicy.VerdictAllowByDomain
+		}
+		key := fmt.Sprintf("%d|%s|%s", dialVerdict, host, dst)
 		if upKey != key {
 			closeUp()
-			nc, err := dialUpstreamFn(verdict, host, dst, port)
+			nc, err := dialUpstreamFn(dialVerdict, host, dst, port)
 			if err != nil {
 				proxyLog(ent, "dial-fail", host, dst, err.Error())
 				writeProxyError(bw, http.StatusBadGateway, "upstream connect failed: "+err.Error())
@@ -490,11 +603,26 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		// Hop-by-hop headers are ours to manage, not the guest's to forward.
 		req.Header.Del("Proxy-Connection")
 		req.RequestURI = ""
+		if wantsContinue && req.ProtoAtLeast(1, 1) {
+			// sanitizeArmedRequest removed the guest's Expect, because a 1xx on
+			// an armed connection is a hard failure. RFC 9110 §10.1.1 lets a
+			// proxy generate the 100 itself in exactly that case; without it a
+			// guest that sent Expect: 100-continue would stall on its own
+			// timeout before sending a body we are perfectly willing to relay.
+			if _, err := bw.WriteString("HTTP/1.1 100 Continue\r\n\r\n"); err != nil {
+				closeUp()
+				return
+			}
+			if err := bw.Flush(); err != nil {
+				closeUp()
+				return
+			}
+		}
 		if err := req.Write(up); err != nil {
 			closeUp()
 			return
 		}
-		resp, err := readFinalResponse(bw, upBr, req)
+		resp, err := readFinalResponse(bw, upBr, req, sticky != nil)
 		if err != nil {
 			closeUp()
 			// If the failure was writing to the GUEST, this 502 goes nowhere —
@@ -502,6 +630,31 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 			// not branching for.
 			writeProxyError(bw, http.StatusBadGateway, "upstream read failed: "+err.Error())
 			return
+		}
+		if sticky != nil {
+			if gerr := armedResponseGuard(resp); gerr != nil {
+				// The body may be arbitrarily large and we are refusing before
+				// reading it, so this connection cannot be reused in either
+				// direction: close upstream and let the deferred close take the
+				// guest side. Continuing the loop over an undrained body is a
+				// guaranteed desync.
+				resp.Body.Close()
+				closeUp()
+				proxyLog(ent, "armed-response-refused", host, dst, gerr.Error())
+				writeProxyError(bw, http.StatusBadGateway,
+					"this sandbox carries a platform-injected credential, so the response was refused: "+gerr.Error())
+				return
+			}
+			if serr := sticky.scrubResponse(resp, req); serr != nil {
+				// onEcho=block, caught in a header. Nothing has been written to
+				// the guest yet, so this can still be a clean refusal.
+				resp.Body.Close()
+				closeUp()
+				proxyLog(ent, "armed-response-blocked", host, dst, "")
+				writeProxyError(bw, http.StatusBadGateway,
+					"this sandbox carries a platform-injected credential and the response echoed it")
+				return
+			}
 		}
 		if err := resp.Write(bw); err != nil {
 			resp.Body.Close()
@@ -562,7 +715,17 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 //
 // 101 is NOT skipped: it is 1xx by number only. It is terminal, it hands the
 // connection to another protocol, and pumpHTTP splices on it.
-func readFinalResponse(bw *bufio.Writer, upBr *bufio.Reader, req *http.Request) (*http.Response, error) {
+//
+// ── armed ───────────────────────────────────────────────────────────────────
+// On a connection carrying an injected credential the loop does not run at
+// all: any 1xx is a hard failure. Relaying one is a correctness bug on an
+// ordinary connection (both messages belong to the same guest) but on an armed
+// one it is a leak — an off-by-one hands the response to an armed request back
+// as the answer to an unarmed one, past the guard and past the scrubber. The
+// guest cannot provoke it either way, because sanitizeArmedRequest strips the
+// Expect that would draw a 100 out of an origin, and pumpHTTP answers the
+// guest's 100-continue itself.
+func readFinalResponse(bw *bufio.Writer, upBr *bufio.Reader, req *http.Request, armed bool) (*http.Response, error) {
 	for n := 0; ; n++ {
 		resp, err := http.ReadResponse(upBr, req)
 		if err != nil {
@@ -575,6 +738,9 @@ func readFinalResponse(bw *bufio.Writer, upBr *bufio.Reader, req *http.Request) 
 		// what the origin claimed, so upBr is already positioned at the start of
 		// the next message.
 		resp.Body.Close()
+		if armed {
+			return nil, fmt.Errorf("upstream sent an informational (%d) response on a connection carrying an injected credential", resp.StatusCode)
+		}
 		if n >= maxInformationalResponses {
 			return nil, fmt.Errorf("upstream sent more than %d informational (1xx) responses", maxInformationalResponses)
 		}
@@ -751,11 +917,14 @@ var proxyVerbose = strings.EqualFold(strings.TrimSpace(os.Getenv("PT_EGRESS_PROX
 
 func proxyLog(ent *proxyEntry, event, host string, dst netip.AddrPort, detail string) {
 	switch event {
-	case "splice", "transform":
+	case "splice", "transform", "secret-substituted":
 		if !proxyVerbose {
 			return
 		}
 	}
+	// detail is a SHAPE — a count, a reason, a host — never anything derived
+	// from a credential. armedResponseGuard and the secret code paths are
+	// written to that rule; see egresssecrets.go.
 	if detail != "" {
 		detail = " " + detail
 	}
