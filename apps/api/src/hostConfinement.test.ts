@@ -37,12 +37,33 @@ describe('allowlist — every endpoint the host-agent actually calls', () => {
     ['POST', '/internal/hosts/host_1/build-logs'],
     ['POST', '/internal/hosts/host_1/sandboxes/sbx_1/snap-refs'],
     ['POST', '/internal/hosts/host_1/sandboxes/sbx_1/replica-arrived'],
+    // Org secrets. Missing entries here are not a soft failure: the global
+    // middleware 403s the call and the whole feature is silently dead.
+    ['POST', '/internal/hosts/host_1/sealing-key'],
+    ['POST', '/internal/hosts/host_1/secrets/lease'],
     ['POST', '/internal/gc/chunk-manifests'],
   ];
   for (const [method, path] of ALLOWED) {
     test(`${method} ${path} → allowed`, () => {
       expect(isHostRouteAllowed(method, path)).toBe(true);
       expect(hostConfinementDenial(hostAuth(), method, path)).toBeNull();
+    });
+  }
+
+  // The secrets routes are POST-only and exact. A GET would be a different
+  // handler (there isn't one) and a near-miss path must not be admitted by the
+  // segment matcher.
+  const NEAR_MISSES: [string, string][] = [
+    ['GET',  '/internal/hosts/host_1/sealing-key'],
+    ['GET',  '/internal/hosts/host_1/secrets/lease'],
+    ['POST', '/internal/hosts/host_1/secrets'],
+    ['POST', '/internal/hosts/host_1/secrets/lease/extra'],
+    ['POST', '/internal/hosts/sealing-key'],
+    ['POST', '/internal/hosts/host_1/secrets/%6cease'],
+  ];
+  for (const [method, path] of NEAR_MISSES) {
+    test(`${method} ${path} → denied`, () => {
+      expect(isHostRouteAllowed(method, path)).toBe(false);
     });
   }
 });

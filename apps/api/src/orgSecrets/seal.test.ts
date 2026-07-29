@@ -1,0 +1,206 @@
+// Sealed-bundle tests (design v2 §2).
+//
+// Pure crypto — no DB, no HTTP, no mock.module. Run per-file:
+//   bun test src/orgSecrets/seal.test.ts
+
+import { describe, test, expect } from 'bun:test';
+import { generateKeyPairSync, createPublicKey } from 'node:crypto';
+import {
+  SEAL_ALG, SEAL_VERSION, SealError, openBundle, sealAad, sealBundle, sealLeaseItems,
+  type SealCtx, type SealedBundle,
+} from './seal';
+import { rawFromX25519PublicKey } from './sealing';
+import type { PlannedItem } from './lease';
+
+function hostKeypair(): { pub: Buffer; priv: Buffer } {
+  const kp = generateKeyPairSync('x25519');
+  const der = kp.privateKey.export({ format: 'der', type: 'pkcs8' }) as Buffer;
+  return {
+    pub: rawFromX25519PublicKey(createPublicKey(kp.privateKey)),
+    priv: Buffer.from(der.subarray(der.length - 32)),
+  };
+}
+
+const CTX: SealCtx = {
+  hostId: 'host_A',
+  sandboxId: 'sbx_1',
+  epoch: 7,
+  notAfter: '2026-07-29T12:00:00.000Z',
+  ttlSeconds: 300,
+};
+
+describe('sealed bundle round trip', () => {
+  test('seals and opens under the host key', () => {
+    const { pub, priv } = hostKeypair();
+    const b = sealBundle('super-secret-value', CTX, pub);
+    expect(b.v).toBe(SEAL_VERSION);
+    expect(b.alg).toBe(SEAL_ALG);
+    expect(Buffer.from(b.epk, 'base64').length).toBe(32);
+    expect(Buffer.from(b.n, 'base64').length).toBe(12);
+    expect(Buffer.from(b.commit, 'base64').length).toBe(32);
+    expect(openBundle(b, { hostId: CTX.hostId, sandboxId: CTX.sandboxId }, priv)).toBe('super-secret-value');
+  });
+
+  test('the plaintext never appears in the serialized bundle', () => {
+    const { pub } = hostKeypair();
+    const b = sealBundle('canary-value-xyzzy', CTX, pub);
+    expect(JSON.stringify(b)).not.toContain('canary-value-xyzzy');
+  });
+
+  test('a different host key cannot open it', () => {
+    const { pub } = hostKeypair();
+    const other = hostKeypair();
+    const b = sealBundle('v', CTX, pub);
+    // Wrong recipient fails at the key COMMITMENT, before any ciphertext is
+    // touched — that is the CMT-1 property, not just a tag failure.
+    expect(() => openBundle(b, { hostId: CTX.hostId, sandboxId: CTX.sandboxId }, other.priv))
+      .toThrow(/key commitment/);
+  });
+
+  test('a tampered commitment is refused', () => {
+    const { pub, priv } = hostKeypair();
+    const b = sealBundle('v', CTX, pub);
+    const bad = { ...b, commit: Buffer.alloc(32, 9).toString('base64') };
+    expect(() => openBundle(bad, { hostId: CTX.hostId, sandboxId: CTX.sandboxId }, priv))
+      .toThrow(/key commitment/);
+  });
+
+  test('a tampered ciphertext fails the GCM tag', () => {
+    const { pub, priv } = hostKeypair();
+    const b = sealBundle('value', CTX, pub);
+    const raw = Buffer.from(b.c, 'base64');
+    raw[0] ^= 0xff;
+    const bad = { ...b, c: raw.toString('base64') };
+    expect(() => openBundle(bad, { hostId: CTX.hostId, sandboxId: CTX.sandboxId }, priv))
+      .toThrow(/failed authentication/);
+  });
+});
+
+describe('AAD binds every routing/expiry fact', () => {
+  // Each mutation is applied to the OPENER's view of one bound field. Failing
+  // any one of these means that field could be edited in flight.
+  const mutations: Array<{ name: string; mutate: (b: SealedBundle) => { bundle: SealedBundle; hostId: string; sandboxId: string } }> = [
+    {
+      name: 'hostId', mutate: (b) => ({ bundle: b, hostId: 'host_B', sandboxId: CTX.sandboxId }),
+    },
+    {
+      name: 'sandboxId', mutate: (b) => ({ bundle: b, hostId: CTX.hostId, sandboxId: 'sbx_2' }),
+    },
+    {
+      name: 'epoch', mutate: (b) => ({ bundle: { ...b, epoch: b.epoch + 1 }, hostId: CTX.hostId, sandboxId: CTX.sandboxId }),
+    },
+    {
+      name: 'notAfter', mutate: (b) => ({ bundle: { ...b, notAfter: '2099-01-01T00:00:00.000Z' }, hostId: CTX.hostId, sandboxId: CTX.sandboxId }),
+    },
+    {
+      name: 'ttlSeconds', mutate: (b) => ({ bundle: { ...b, ttlSeconds: b.ttlSeconds + 1 }, hostId: CTX.hostId, sandboxId: CTX.sandboxId }),
+    },
+  ];
+
+  for (const m of mutations) {
+    test(`mutating ${m.name} fails the open`, () => {
+      const { pub, priv } = hostKeypair();
+      const b = sealBundle('v', CTX, pub);
+      const { bundle, hostId, sandboxId } = m.mutate(b);
+      expect(() => openBundle(bundle, { hostId, sandboxId }, priv)).toThrow(SealError);
+    });
+  }
+
+  test('alg is bound: a swapped alg is refused outright', () => {
+    const { pub, priv } = hostKeypair();
+    const b = sealBundle('v', CTX, pub);
+    const bad = { ...b, alg: 'AES-256-GCM' } as unknown as SealedBundle;
+    expect(() => openBundle(bad, { hostId: CTX.hostId, sandboxId: CTX.sandboxId }, priv))
+      .toThrow(/unsupported sealed-bundle alg/);
+  });
+
+  test('version selects the scheme; there is no fallback branch', () => {
+    const { pub, priv } = hostKeypair();
+    const b = sealBundle('v', CTX, pub);
+    const bad = { ...b, v: 2 } as unknown as SealedBundle;
+    expect(() => openBundle(bad, { hostId: CTX.hostId, sandboxId: CTX.sandboxId }, priv))
+      .toThrow(/unsupported sealed-bundle version/);
+  });
+
+  test('kid_h is NOT bound — editing it does not brick a legitimate open', () => {
+    const { pub, priv } = hostKeypair();
+    const b = sealBundle('v', CTX, pub);
+    const edited = { ...b, kid_h: 'f'.repeat(64) };
+    expect(openBundle(edited, { hostId: CTX.hostId, sandboxId: CTX.sandboxId }, priv)).toBe('v');
+  });
+
+  test('two contexts that differ in one field produce different AAD', () => {
+    expect(sealAad(CTX).equals(sealAad({ ...CTX, epoch: CTX.epoch + 1 }))).toBe(false);
+    expect(sealAad(CTX).equals(sealAad({ ...CTX, ttlSeconds: 301 }))).toBe(false);
+    expect(sealAad(CTX).equals(sealAad({ ...CTX, hostId: 'host_B' }))).toBe(false);
+  });
+
+  test('AAD is length-prefixed, so field boundaries cannot be shifted', () => {
+    // 'ab' + 'c' vs 'a' + 'bc' must not collide. A delimiter-joined AAD would.
+    const a = sealAad({ ...CTX, hostId: 'ab', sandboxId: 'c' });
+    const b = sealAad({ ...CTX, hostId: 'a', sandboxId: 'bc' });
+    expect(a.equals(b)).toBe(false);
+  });
+});
+
+describe('fresh ephemeral per BUNDLE', () => {
+  test('a multi-sandbox response uses a DISTINCT epk for every bundle', () => {
+    const { pub } = hostKeypair();
+    const items: PlannedItem[] = Array.from({ length: 8 }, (_, i) => ({
+      sandboxId: `sbx_${i}`,
+      status: 'ok' as const,
+      epoch: i,
+      payload: { sandboxId: `sbx_${i}`, epoch: i, bindings: [] },
+    }));
+    const out = sealLeaseItems(items, { hostId: 'host_A', notAfter: CTX.notAfter, ttlSeconds: 300 }, pub);
+    const epks = out.map((o) => (o as { bundle: SealedBundle }).bundle.epk);
+    expect(new Set(epks).size).toBe(items.length);
+    // And the nonces, for the same reason.
+    const nonces = out.map((o) => (o as { bundle: SealedBundle }).bundle.n);
+    expect(new Set(nonces).size).toBe(items.length);
+  });
+
+  test('two seals of identical input under the same key differ', () => {
+    const { pub } = hostKeypair();
+    const a = sealBundle('same', CTX, pub);
+    const b = sealBundle('same', CTX, pub);
+    expect(a.epk).not.toBe(b.epk);
+    expect(a.c).not.toBe(b.c);
+    expect(a.commit).not.toBe(b.commit);
+  });
+
+  test('non-ok items pass through sealLeaseItems untouched', () => {
+    const { pub } = hostKeypair();
+    const items: PlannedItem[] = [
+      { sandboxId: 'sbx_denied', status: 'denied', reason: 'not-entitled' },
+      { sandboxId: 'sbx_same', status: 'unchanged', epoch: 3 },
+    ];
+    const out = sealLeaseItems(items, { hostId: 'host_A', notAfter: CTX.notAfter, ttlSeconds: 300 }, pub);
+    expect(out).toEqual(items as never);
+  });
+});
+
+describe('input validation', () => {
+  test('refuses a non-32-byte host key', () => {
+    expect(() => sealBundle('v', CTX, Buffer.alloc(16))).toThrow(/32 bytes/);
+  });
+  test('refuses an empty plaintext', () => {
+    const { pub } = hostKeypair();
+    expect(() => sealBundle('', CTX, pub)).toThrow(/non-empty/);
+  });
+  test('refuses a zero or negative ttl', () => {
+    const { pub } = hostKeypair();
+    expect(() => sealBundle('v', { ...CTX, ttlSeconds: 0 }, pub)).toThrow(/ttlSeconds/);
+    expect(() => sealBundle('v', { ...CTX, ttlSeconds: -1 }, pub)).toThrow(/ttlSeconds/);
+  });
+  test('refuses a negative epoch', () => {
+    const { pub } = hostKeypair();
+    expect(() => sealBundle('v', { ...CTX, epoch: -1 }, pub)).toThrow(/epoch/);
+  });
+  test('refuses a malformed epk on open', () => {
+    const { pub, priv } = hostKeypair();
+    const b = sealBundle('v', CTX, pub);
+    const bad = { ...b, epk: Buffer.alloc(31).toString('base64') };
+    expect(() => openBundle(bad, { hostId: CTX.hostId, sandboxId: CTX.sandboxId }, priv)).toThrow(/epk must be 32 bytes/);
+  });
+});

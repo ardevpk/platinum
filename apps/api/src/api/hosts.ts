@@ -4,8 +4,8 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
-import { hosts, hosts as hostsTable, hostCommands, sandboxes, auditEvents, apiKeys } from '../db/schema';
-import { eq, and, or, sql, ne, isNull, inArray } from 'drizzle-orm';
+import { hosts, hosts as hostsTable, hostCommands, sandboxes, auditEvents, apiKeys, orgSuspensions, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
+import { eq, and, or, sql, ne, isNull, inArray, gt } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -16,6 +16,20 @@ import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
 import { cgroupIsolationCordon } from './cgroupIsolation';
 import { getAdminOrgId } from '../auth';
+import { audit } from '../audit';
+import { recordHostEvent } from '../hostEvents';
+import { rateAllow } from '../rateLimit';
+import {
+  advertTimeAcceptable, anchorsForHost, decodeSealingPubkey, sealingAdvertTuple,
+  sealingKidFor, verifyAdvertSignature, advertSeqAcceptable, SEALING_SOAK_MS,
+} from '../orgSecrets/sealing';
+import { sealLeaseItems } from '../orgSecrets/seal';
+import {
+  hostLeaseGate, leaseAuditMetadata, planLease, LEASE_MAX_IDS, LEASE_MIN_IDS,
+  type BindingRow as LeaseBindingRow, type SandboxRow as LeaseSandboxRow,
+  type SecretRow as LeaseSecretRow,
+} from '../orgSecrets/lease';
+import { keyringConfigured, openSecret } from '../orgSecrets/crypto';
 
 const RegisterBody = z.object({
   id: z.string().optional(),
@@ -57,6 +71,51 @@ const RegisterBody = z.object({
   // see what step the install is on rather than just "installing for 4 min".
   installStage: z.string().max(120).optional(),
 });
+
+// ── Org-secrets bodies (design v2 §2) ──────────────────────────────────────
+
+// `seq` and `notBefore` are not metadata: both are INSIDE the signed tuple, and
+// they are the only thing standing between a captured advertisement and a
+// forever-valid authorization. See orgSecrets/sealing.ts.
+const SealingKeyBody = z.object({
+  /** base64 of exactly 32 X25519 bytes. Canonicality + small-order are checked in the handler. */
+  pub:       z.string().min(1).max(128),
+  /** base64 signature over sealingAdvertTuple(), made with the host's vsock TLS key. */
+  sig:       z.string().min(1).max(2048),
+  /** Strictly increasing per host. Bounded to a safe integer so bigint math stays exact. */
+  seq:       z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  /** Unix SECONDS. Must land within ±5 min of CP time. */
+  notBefore: z.number().int(),
+});
+
+const LeaseBody = z.object({
+  sandboxIds: z.array(z.string().min(1).max(128)).min(LEASE_MIN_IDS).max(LEASE_MAX_IDS),
+  /**
+   * The epoch the host believes it already holds per sandbox. Purely a
+   * bandwidth optimisation — it is consulted only AFTER the full authz chain
+   * has passed for that sandbox, so asserting an epoch can never be a way to
+   * skip a check.
+   */
+  have: z.record(z.number().int().nonnegative())
+    // Bounded for the same reason sandboxIds is: an unbounded map is free CP
+    // memory and free JSON parsing for an authenticated machine credential.
+    .refine((h) => Object.keys(h).length <= LEASE_MAX_IDS, { message: `have may name at most ${LEASE_MAX_IDS} sandboxes` })
+    .optional(),
+});
+
+/** Incident dials, read PER CALL so an operator never has to restart the CP to retune one. */
+function envInt(name: string, dflt: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return dflt;
+  const n = parseInt(raw, 10);
+  return Number.isFinite(n) && n >= 0 ? n : dflt;
+}
+function envFloat(name: string, dflt: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return dflt;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : dflt;
+}
 
 const HeartbeatBody = z.object({
   cpuAllocated: z.number().int().optional(),
@@ -2056,4 +2115,293 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                       warmed_at    = NOW()
     `);
     return c.json({ ok: true });
+  })
+
+  // ── Org secrets: sealing-key advertisement (design v2 §2) ─────────────
+  //
+  // The host publishes the X25519 public key every sealed credential bundle
+  // will be encrypted to. Authorized by a signature over a length-prefixed
+  // tuple made with the host's EXISTING vsock TLS key, verified against the
+  // anchors already pinned in the CP's trust bundle whose SAN IPs identify
+  // this host. No new credential is introduced by this endpoint.
+  //
+  // Anti-replay is the whole design (orgSecrets/sealing.ts): `seq` must
+  // strictly increase and `notBefore` must sit within ±5 min. Without both, a
+  // captured {pub, sig} is a forever-valid authorization AND a lever to hold
+  // the host at 423 indefinitely by alternating two valid advertisements.
+  //
+  // MUST be listed in hostConfinement.ts ALLOWED or the global middleware
+  // 403s it and the entire feature is silently dead.
+  .post('/:id/sealing-key', async (c) => {
+    const auth = c.get('auth');
+    // HOST ONLY, not admin. A leaked ADMIN_TOKEN must not be able to name the
+    // key credentials get encrypted to; hostSelfGuard would refuse it anyway
+    // (admin tokens carry no hostId), but the role check says so explicitly.
+    if (auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    const hostId = c.req.param('id');
+    const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+
+    // Signature verification is CPU work an authenticated-but-compromised host
+    // could spin. Bounded before we parse anything.
+    if (!rateAllow(`sealing-advert:${hostId}`, envFloat('PT_SEALING_ADVERT_RATE_PER_S', 0.2), envInt('PT_SEALING_ADVERT_BURST', 5))) {
+      return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
+    }
+
+    const body = SealingKeyBody.parse(await c.req.json());
+
+    let pub: Buffer;
+    try { pub = decodeSealingPubkey(body.pub); }
+    catch (e: any) { return c.json({ error: e?.message ?? 'invalid sealing pubkey' }, 400); }
+    if (!advertTimeAcceptable(body.notBefore)) {
+      return c.json({ error: 'notBefore is outside the accepted ±5 min window' }, 400);
+    }
+    const sig = Buffer.from(body.sig, 'base64');
+    if (sig.length === 0 || sig.toString('base64') !== body.sig) {
+      return c.json({ error: 'sig must be canonical standard base64' }, 400);
+    }
+
+    const [host] = await db.select({
+      publicIp: hosts.publicIp, internalIp: hosts.internalIp,
+      sealingPubkey: hosts.sealingPubkey, sealingSeq: hosts.sealingSeq,
+      sealingTrustedAt: hosts.sealingTrustedAt,
+    }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
+    if (!host) return c.json({ error: 'unknown host id' }, 404);
+
+    // STRICTLY increasing. Equal is a replay, not an idempotent retry: the
+    // signed tuple is identical, so accepting equality re-opens the exact
+    // window seq exists to close. A host that needs to re-advertise increments.
+    if (!advertSeqAcceptable(body.seq, Number(host.sealingSeq ?? 0))) {
+      return c.json({ error: 'seq must strictly exceed the stored sealing_seq' }, 409);
+    }
+
+    const caPath = process.env.PT_VSOCK_PROXY_CA;
+    if (!caPath) return c.json({ error: 'CP has no PT_VSOCK_PROXY_CA configured' }, 503);
+    const fsp = await import('node:fs/promises');
+    const bundlePem = await fsp.readFile(caPath, 'utf8').catch(() => '');
+    const anchors = anchorsForHost(
+      bundlePem,
+      [host.publicIp, host.internalIp, '127.0.0.1'].filter(Boolean) as string[],
+      [host.publicIp, host.internalIp].filter(Boolean) as string[],
+    );
+    if (anchors.length === 0) {
+      return c.json({ error: 'no pinned vsock trust anchor identifies this host — publish the host cert via /vsock-cert first' }, 409);
+    }
+    const tuple = sealingAdvertTuple({ hostId, pub, seq: body.seq, notBefore: body.notBefore });
+    if (!verifyAdvertSignature(tuple, sig, anchors)) {
+      console.warn(`[sealing] host ${hostId} advertisement signature did not verify against ${anchors.length} anchor(s) — 403`);
+      return c.json({ error: 'sealing advertisement signature did not verify' }, 403);
+    }
+
+    const kid = sealingKidFor(pub);
+    const pubB64 = pub.toString('base64');
+
+    // One conditional UPDATE carries both the anti-replay fence and the
+    // quarantine. The seq guard is re-evaluated inside the statement so two
+    // concurrent advertisements cannot both win, and sealing_trusted_at is
+    // reset by the DB's own comparison of the stored pubkey — never by the
+    // value we read a moment ago — so the 900s quarantine cannot be raced away.
+    const updated = await db.execute(sql`
+      WITH prev AS (
+        SELECT id, sealing_pubkey AS old_pub FROM hosts WHERE id = ${hostId} FOR UPDATE
+      )
+      UPDATE hosts
+         SET sealing_pubkey = ${pubB64},
+             sealing_kid    = ${kid},
+             sealing_state  = 'trusted',
+             sealing_seq    = ${body.seq},
+             sealing_trusted_at = CASE
+               WHEN hosts.sealing_pubkey IS DISTINCT FROM ${pubB64} OR hosts.sealing_trusted_at IS NULL
+               THEN NOW() ELSE hosts.sealing_trusted_at END
+        FROM prev
+       WHERE hosts.id = prev.id AND hosts.sealing_seq < ${body.seq}
+      RETURNING hosts.sealing_trusted_at AS trusted_at, prev.old_pub AS old_pub`);
+    const rows = updated as unknown as Array<{ trusted_at: string; old_pub: string | null }>;
+    if (!rows.length) {
+      return c.json({ error: 'seq must strictly exceed the stored sealing_seq' }, 409);
+    }
+    const trustedAt = new Date(rows[0].trusted_at);
+    // Read the PRE-UPDATE pubkey out of the same statement rather than trusting
+    // the SELECT above: the row is locked for the duration, so this is the
+    // actual value the CASE compared against and the alert can never disagree
+    // with the quarantine it is reporting.
+    const rotated = rows[0].old_pub !== null && rows[0].old_pub !== pubB64;
+
+    if (rotated) {
+      // An error-severity event, not a warning. For an already-trusted host
+      // this means the key credentials are encrypted to just changed, which is
+      // either a deliberate rotation someone should be able to point at, or the
+      // first observable symptom of a stolen vsock TLS key. The 900s soak
+      // exists to give this alert time to be read.
+      recordHostEvent({
+        hostId, kind: 'sealing_key_rotated', severity: 'error',
+        message: `host ${hostId} advertised a NEW sealing pubkey — credentials quarantined for the trust soak`,
+        context: { kid, seq: body.seq, quarantined_until: new Date(trustedAt.getTime() + SEALING_SOAK_MS).toISOString() },
+      });
+    }
+    // sync: a credential-delivery trust change must not sit in the lossy buffer.
+    await audit(c, rotated ? 'host.sealing_key.rotated' : 'host.sealing_key.set', {
+      resourceType: 'host', resourceId: hostId, sync: true,
+      metadata: { kid, seq: body.seq, rotation: rotated },
+    });
+
+    return c.json({
+      hostId, kid, seq: body.seq, state: 'trusted',
+      trustedAt: trustedAt.toISOString(),
+      // When leases will start succeeding. Lets the agent back off instead of
+      // hot-looping the lease endpoint through the whole soak.
+      usableAt: new Date(trustedAt.getTime() + SEALING_SOAK_MS).toISOString(),
+    });
+  })
+
+  // ── Org secrets: sealed credential lease (design v2 §2) ───────────────
+  //
+  // PER-ITEM RESULTS. There is no 403 for a non-entitled sandbox id: a batch is
+  // up to 64 ids, and failing the batch would strip credentials from every
+  // innocent sandbox in it the moment one migrates away. Every non-entitled
+  // case answers the SAME reason string — a per-case reason is a fleet-wide
+  // existence and placement oracle for a machine credential that lives on
+  // hardware running untrusted guests.
+  //
+  // The decision itself is pure and lives in orgSecrets/lease.ts; this handler
+  // is the queries, the sealing, and the audit.
+  //
+  // MUST be listed in hostConfinement.ts ALLOWED (see above).
+  .post('/:id/secrets/lease', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    const hostId = c.req.param('id');
+    const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+
+    // DELIBERATE ORDERING NOTE: design v2 lists the rate limit near the END of
+    // the chain. It is applied HERE instead — after the caller is authenticated
+    // and pinned to its own host id, before any DB work. A limiter placed after
+    // the per-sandbox queries and the X25519 work bounds nothing, since the cost
+    // it is meant to bound has already been paid. No authz check is skipped or
+    // reordered by this: everything below still runs before a single byte is
+    // sealed.
+    if (!rateAllow(`secrets-lease:${hostId}`, envFloat('PT_SECRET_LEASE_RATE_PER_S', 2), envInt('PT_SECRET_LEASE_BURST', 10))) {
+      return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
+    }
+
+    const body = LeaseBody.parse(await c.req.json());
+    // No keyring ⇒ nothing can be opened. Fail closed and loudly rather than
+    // returning a response full of silently-dropped bindings.
+    if (!keyringConfigured()) {
+      return c.json({ error: 'CP has no org-secret keyring configured (PT_SECRETS_ACTIVE_KID)' }, 503);
+    }
+
+    const now = new Date();
+    const [host] = await db.select({
+      id: hosts.id, state: hosts.state, lastHeartbeat: hosts.lastHeartbeat,
+      sealingState: hosts.sealingState, sealingPubkey: hosts.sealingPubkey,
+      sealingKid: hosts.sealingKid, sealingTrustedAt: hosts.sealingTrustedAt,
+    }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
+    const denial = hostLeaseGate(host, now, SEALING_SOAK_MS);
+    if (denial) return c.json({ error: denial.error }, denial.status);
+    const hostPub = Buffer.from(host!.sealingPubkey!, 'base64');
+
+    const ids = Array.from(new Set(body.sandboxIds));
+
+    // Scoped to this host in SQL as well as in sandboxEntitled. The in-code
+    // check is what the unit tests exercise and what stays correct if this
+    // query is ever widened; the SQL predicate means a foreign sandbox's row
+    // never enters CP memory in the first place.
+    const sbxRows = ids.length ? await db.select({
+      id: sandboxes.id, hostId: sandboxes.hostId, orgId: sandboxes.orgId,
+      state: sandboxes.state, deletedAt: sandboxes.deletedAt, secretsEpoch: sandboxes.secretsEpoch,
+    }).from(sandboxes).where(and(eq(sandboxes.hostId, hostId), inArray(sandboxes.id, ids))) : [];
+    const sbxMap = new Map<string, LeaseSandboxRow>(sbxRows.map((r) => [r.id, {
+      id: r.id, hostId: r.hostId, orgId: r.orgId, state: r.state,
+      deletedAt: r.deletedAt, secretsEpoch: Number(r.secretsEpoch ?? 0),
+    }]));
+
+    // Org suspension is a per-ITEM denial, not a request-level one: a host can
+    // legitimately hold sandboxes from many orgs and one frozen tenant must not
+    // cost the others their credentials.
+    const orgIds = Array.from(new Set(sbxRows.map((r) => r.orgId)));
+    const suspended = new Set<string>(
+      orgIds.length
+        ? (await db.select({ orgId: orgSuspensions.orgId }).from(orgSuspensions)
+            .where(and(inArray(orgSuspensions.orgId, orgIds), gt(orgSuspensions.expiresAt, now)))).map((r) => r.orgId)
+        : [],
+    );
+
+    const liveIds = Array.from(sbxMap.keys());
+    const bindingRows = liveIds.length ? await db.select({
+      id: sandboxSecretBindings.id, sandboxId: sandboxSecretBindings.sandboxId,
+      orgId: sandboxSecretBindings.orgId, secretId: sandboxSecretBindings.secretId,
+      envName: sandboxSecretBindings.envName, placeholder: sandboxSecretBindings.placeholder,
+      revokedAt: sandboxSecretBindings.revokedAt,
+    }).from(sandboxSecretBindings)
+      .where(and(inArray(sandboxSecretBindings.sandboxId, liveIds), isNull(sandboxSecretBindings.revokedAt))) : [];
+    const bindingMap = new Map<string, LeaseBindingRow[]>();
+    for (const b of bindingRows) {
+      const list = bindingMap.get(b.sandboxId) ?? [];
+      list.push(b);
+      bindingMap.set(b.sandboxId, list);
+    }
+
+    const secretIds = Array.from(new Set(bindingRows.map((b) => b.secretId)));
+    const secretRows = secretIds.length ? await db.select({
+      id: orgSecrets.id, orgId: orgSecrets.orgId, currentGen: orgSecrets.currentGen,
+      allow: orgSecrets.allow, headers: orgSecrets.headers, onEcho: orgSecrets.onEcho,
+      deletedAt: orgSecrets.deletedAt, valueEnc: orgSecretVersions.valueEnc,
+    }).from(orgSecrets)
+      .innerJoin(orgSecretVersions, and(
+        eq(orgSecretVersions.secretId, orgSecrets.id),
+        eq(orgSecretVersions.gen, orgSecrets.currentGen),
+      ))
+      .where(inArray(orgSecrets.id, secretIds)) : [];
+    const secretMap = new Map<string, LeaseSecretRow>();
+    const envelopes = new Map<string, (typeof secretRows)[number]['valueEnc']>();
+    for (const s of secretRows) {
+      secretMap.set(s.id, {
+        id: s.id, orgId: s.orgId, currentGen: s.currentGen,
+        allow: s.allow ?? [], headers: s.headers ?? [], onEcho: s.onEcho, deletedAt: s.deletedAt,
+      });
+      envelopes.set(s.id, s.valueEnc);
+    }
+
+    const items = planLease({
+      hostId, sandboxIds: ids, have: body.have ?? {},
+      sandboxes: sbxMap, bindings: bindingMap, secrets: secretMap, suspendedOrgs: suspended,
+      open: (secret) => {
+        const env = envelopes.get(secret.id);
+        if (!env) return null;
+        try {
+          return openSecret(env, {
+            purpose: 'org_secret.value', orgId: secret.orgId, secretId: secret.id,
+            gen: secret.currentGen, allow: secret.allow, headers: secret.headers, onEcho: secret.onEcho,
+          });
+        } catch (e: any) {
+          // NEVER log the value or the placeholder. The message from
+          // openSecret is deliberately uniform and carries neither.
+          console.warn(`[secrets] lease could not open secret ${secret.id} gen ${secret.currentGen}: ${e?.message}`);
+          return null;
+        }
+      },
+    });
+
+    const ttlSeconds = Math.max(30, Math.min(3600, envInt('PT_SECRET_LEASE_TTL_S', 300)));
+    const notAfter = new Date(now.getTime() + ttlSeconds * 1000).toISOString();
+
+    // FRESH EPHEMERAL PER BUNDLE — sealLeaseItems mints one inside the loop on
+    // every item. It is a shared function, not four inline lines, so the
+    // distinct-epk test covers the code that actually runs in production.
+    const out = sealLeaseItems(items, { hostId, notAfter, ttlSeconds }, hostPub);
+
+    // Binding ids and gens ONLY — never a value, a placeholder or a secret
+    // name. See leaseAuditMetadata. Skipped when nothing was sealed so a
+    // steady-state 30s poll does not drown the org's audit retention.
+    if (items.some((i) => i.status === 'ok' && i.payload.bindings.length > 0)) {
+      await audit(c, 'secrets.lease', {
+        resourceType: 'host', resourceId: hostId,
+        metadata: leaseAuditMetadata(hostId, items),
+      });
+    }
+
+    return c.json({
+      hostId, kid: host!.sealingKid, issuedAt: now.toISOString(),
+      ttlSeconds, notAfter, items: out,
+    });
   });
