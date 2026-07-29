@@ -134,3 +134,52 @@ describe('git source failures', () => {
     expect(isTerminalBuildFailure(null, 'error: RPC failed; HTTP 503 curl 22')).toBe(false);
   });
 });
+
+// ── Deterministic Dockerfile failures must not be retried ──────────────────
+//
+// 2026-07-29: a customer's meta-template build failed on a heredoc COPY —
+//
+//   Error: building at STEP "COPY --chown=kortix:kortix <<'KORTIX_META_AGENT_GUIDE' /workspace/AGENTS.md":
+//   checking on sources under "…/ctx": copier: stat: "/<<KORTIX_META_AGENT_GUIDE": no such file or directory
+//
+// buildah 1.33 cannot parse heredocs, so it looked for a literal file named
+// `<<TAG`. Identical on every attempt, but `podman build: exit status 125` fell
+// through to the retry default: three ~9-minute attempts, then "build failed"
+// with no reason. Heredocs are expanded before the build now (heredoc.go); this
+// makes sure the whole missing-COPY-source CLASS costs one attempt, not three.
+
+describe('deterministic Dockerfile failures are terminal', () => {
+  const PROD_HEREDOC_LOG =
+    `Error: building at STEP "COPY --chown=kortix:kortix <<'KORTIX_META_AGENT_GUIDE' /workspace/AGENTS.md": ` +
+    `checking on sources under "/var/platinum/data/build-tmp/aec-ctx-2414825949/ctx": ` +
+    `copier: stat: "/<<KORTIX_META_AGENT_GUIDE": no such file or directory`;
+
+  test('THE PROD CASE: the heredoc COPY failure is terminal', () => {
+    expect(isTerminalBuildFailure('podman build: exit status 125', PROD_HEREDOC_LOG)).toBe(true);
+  });
+
+  test('any missing COPY source is terminal — same context every attempt', () => {
+    expect(isTerminalBuildFailure(null,
+      'copier: stat: "/app/missing.txt": no such file or directory')).toBe(true);
+  });
+
+  test('unparseable Containerfile syntax is terminal', () => {
+    expect(isTerminalBuildFailure(null, 'Error: dockerfile parse error line 4: unknown instruction: COPYY')).toBe(true);
+    expect(isTerminalBuildFailure(null, 'Error: unknown flag: --chmodd')).toBe(true);
+  });
+
+  // The narrow anchor matters: "no such file or directory" on its own is common
+  // inside RUN steps, where a rerun genuinely can help (a mirror that dropped a
+  // file, a partially-fetched cache). Broadening it would turn transient build
+  // failures terminal and remove the retry that #217 added.
+  test('a bare no-such-file inside a RUN step still RETRIES', () => {
+    expect(isTerminalBuildFailure('podman build: exit status 1',
+      'STEP 5/9: RUN ./configure\n./configure: line 2: ./deps.sh: No such file or directory')).toBe(false);
+  });
+
+  test('exit 125 on its own is still transient — it is a podman-level code', () => {
+    // 125 means "podman itself failed", which covers genuinely transient causes
+    // (cgroup EBUSY, netavark races). Only the LOG makes it terminal.
+    expect(isTerminalBuildFailure('podman build: exit status 125', 'STEP 3/9: RUN apt-get update\nConnection reset by peer')).toBe(false);
+  });
+});
