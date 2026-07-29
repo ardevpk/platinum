@@ -407,6 +407,56 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		snapDir = patchSnapDir
 	}
 
+	// Network policy for the restored / cloned guest, applied to the fresh TAP
+	// BEFORE cloud-hypervisor is launched.
+	//
+	// restoreVM ALWAYS hands the guest a new TAP — teardownTAP + setupTAP on
+	// the restore path, a freshly allocated one on the clone path — and
+	// teardownTAP takes the per-sandbox nft chain with it. Without this replay a
+	// locked-down sandbox comes back from /restore, and a clone or fork of one
+	// is born, with fully open egress while the control plane still reports the
+	// policy. Both branches converge here, so there is one apply point rather
+	// than one per branch.
+	//
+	// Fail the restore, don't downgrade to open: a caller who asked for a locked
+	// sandbox and got an open one is strictly worse off than one who got an
+	// error. Same rule as the cold-boot path in startVM.
+	//
+	// RESIDUAL WINDOW, clone path only: the chain is hooked in by `ip saddr
+	// <newIP>`, and a clone comes up holding the SNAPSHOT's baked address until
+	// the reconfigure_net below lands (tens of ms, serialized per source). While
+	// it still sources from the baked IP its packets miss this chain. The
+	// cross-tenant drops (table bridge pt_l2_v1, chain pt_xtenant at forward
+	// priority -20) are unaffected, so the exposure is "can reach the internet
+	// for that window", not "can reach a neighbour". Closing it properly means
+	// bringing the clone up on a DETACHED tap the way restoreClone does, which
+	// is a change to the clone boot sequence (verifyGuestOnIP provokes ARP over
+	// the bridge) and wants a host with KVM to prove out.
+	if w, ok := takePendingEgress(sandboxID); ok {
+		cleanupTap := func() {
+			if tapName != "" {
+				teardownTAP(tapName)
+				releaseIP(ipOct)
+			}
+		}
+		if tapName == "" {
+			// The snapshot carries no net device, so the guest comes up with no
+			// interface at all and there is no egress to filter. Log it: a policy
+			// arriving for a NIC-less guest means the control plane and this
+			// snapshot disagree about the sandbox's shape.
+			log.Printf("[host-agent] WARN restore %s: egress policy supplied but the snapshot has no net device; nothing to apply", sandboxID)
+		} else if ip == "" {
+			// The per-sandbox chain is hooked in by `ip saddr <vmIP>`; with no
+			// address there is nothing to match on and the policy would be
+			// installed but never consulted. Refuse rather than pretend.
+			cleanupTap()
+			return "", fmt.Errorf("cannot apply network policy: MAC %q does not decode to a pool IP", mac)
+		} else if err := applyEgressPolicyToTap(sandboxID, tapName, ip, w); err != nil {
+			cleanupTap()
+			return "", fmt.Errorf("apply network policy: %w", err)
+		}
+	}
+
 	// Start virtio-fs daemon at a fresh per-restart socket path, then
 	// rewrite the patched config we just wrote so fs[*].socket points at
 	// it. Doing it after patchSnapshotConfig means a single rewrite hits

@@ -353,8 +353,43 @@ export function storedPolicy(sbx: { metadata?: unknown } | null | undefined): Ne
  * policy. Carried inside the start command rather than sent after it, because
  * the host applies it before cloud-hypervisor runs and a follow-up command
  * would leave the guest unfiltered for the width of its own boot.
+ *
+ * Call sites do NOT reach for this directly: `enqueueHostCommand` applies it to
+ * every op classified fresh-TAP in hostCommandPolicy.ts, so a new fresh-TAP op
+ * cannot be added without the replay.
  */
 export function egressPayload(sandboxId: string, sbx: { metadata?: unknown } | null | undefined) {
   const p = storedPolicy(sbx);
   return p ? { egress: toHostPayload(sandboxId, p) } : {};
+}
+
+/**
+ * The `metadata` fragment a CHILD sandbox (clone / fork) must carry.
+ *
+ * A clone/fork mints a NEW sandbox row with its own metadata, so unlike every
+ * other fresh-TAP transition there is no policy on the row to replay — it has
+ * to be copied from the parent at insert time.
+ *
+ * DECISION: a child INHERITS its parent's egress policy.
+ *   - A locked-down parent must not be able to produce an open child. The child
+ *     boots from the parent's memory image: same processes, same credentials in
+ *     RAM, same assumptions about what is reachable. "Snapshot it, clone it,
+ *     now it can talk to the internet" is a one-request bypass of the control.
+ *   - Inheritance is written to the ROW, not just spliced into the clone
+ *     command, so the child is honest in both directions: GET /:id/network
+ *     reports what is enforced, and every LATER transition of the child (its
+ *     own stop→start, migration, restore) replays it from its own metadata via
+ *     the normal path. Carrying it only on the wire would reproduce the exact
+ *     bug this fixes, one generation down.
+ *   - Copied verbatim rather than re-derived, so the replay stays byte-identical
+ *     (see NetworkPolicy). A parent on the legacy {mode,cidrs} shape is
+ *     normalized to the canonical v2 policy by storedPolicy on the way through.
+ * A child is never LESS restricted than its parent; loosening it is an explicit
+ * POST /:id/network on the child.
+ */
+export function inheritedNetworkMetadata(
+  parent: { metadata?: unknown } | null | undefined,
+): { network: NetworkPolicy } | Record<string, never> {
+  const p = storedPolicy(parent);
+  return p ? { network: p } : {};
 }

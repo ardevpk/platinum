@@ -1937,8 +1937,17 @@ func handle(ctx context.Context, c hostCommand) {
 			VsockCid   uint32 `json:"vsockCid"`
 			KernelPath string `json:"kernelPath"`
 			RootfsPath string `json:"rootfsPath"`
+			// restoreVM tears the old TAP down and builds a new one, taking the
+			// per-sandbox nft chain with it — same replay contract as
+			// sandbox.start. Without this an in-place restore returns a
+			// locked-down sandbox to open egress.
+			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		if p.Egress != nil {
+			setPendingEgress(p.SandboxID, *p.Egress)
+			defer clearPendingEgress(p.SandboxID)
+		}
 		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, false, "", p.KernelPath, p.RootfsPath)
 		if err != nil {
 			errMsg = err.Error()
@@ -1963,8 +1972,16 @@ func handle(ctx context.Context, c hostCommand) {
 			VsockCid        uint32 `json:"vsockCid"`
 			KernelPath      string `json:"kernelPath"`
 			RootfsPath      string `json:"rootfsPath"`
+			// The CLONE's own policy (a clone/fork inherits its parent's), keyed
+			// on the new sandbox id — the clone gets a brand-new TAP on a freshly
+			// allocated IP, so nothing about the parent's chain carries over.
+			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		if p.Egress != nil {
+			setPendingEgress(p.SandboxID, *p.Egress)
+			defer clearPendingEgress(p.SandboxID)
+		}
 		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, true, p.SourceSandboxID, p.KernelPath, p.RootfsPath)
 		if err != nil {
 			errMsg = err.Error()
@@ -2241,8 +2258,16 @@ func handle(ctx context.Context, c hostCommand) {
 			RamMb      int    `json:"ramMb"`
 			Gpus       int    `json:"gpus"`
 			KernelPath string `json:"kernelPath"`
+			// Cold boot via startVM → a brand-new TAP, usually on a DIFFERENT
+			// host (this is the host-loss failover path), so there is no chain
+			// anywhere to inherit. Replayed by the control plane.
+			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		if p.Egress != nil {
+			setPendingEgress(p.SandboxID, *p.Egress)
+			defer clearPendingEgress(p.SandboxID)
+		}
 		if s3Client == nil || p.S3Key == "" {
 			errMsg = "restore_from_backup needs PT_S3_* configured AND a backup s3Key on the sandbox"
 			break
@@ -2563,8 +2588,16 @@ func handle(ctx context.Context, c hostCommand) {
 				BackingPath string `json:"backingPath"`
 				MountPath   string `json:"mountPath"`
 			} `json:"volumes"`
+			// A resize is a cold RESTART: startVM builds a new TAP, so the nft
+			// chain the sandbox had before its /stop is long gone. Replayed by
+			// the control plane like every other fresh-TAP op.
+			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		if p.Egress != nil {
+			setPendingEgress(p.SandboxID, *p.Egress)
+			defer clearPendingEgress(p.SandboxID)
+		}
 		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
 		overlay := filepath.Join(jailDir, "rootfs.ext4")
 		if _, statErr := os.Stat(overlay); statErr != nil {
