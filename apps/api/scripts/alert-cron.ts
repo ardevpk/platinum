@@ -43,6 +43,8 @@ export interface Config {
   denialCountThreshold: number;
   ramAllocRatio: number;
   ramTightFreeMb: number;
+  buildWindowMin: number;
+  buildFailThreshold: number;
   webhookUrl: string;
 }
 
@@ -77,6 +79,9 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     // One typical sandbox (2c/4096m is 62 of the 71 refusals). A host that cannot
     // fit one more is out of the placement pool for practical purposes.
     ramTightFreeMb: num('PT_ALERT_RAM_TIGHT_FREE_MB', 4096),
+    buildWindowMin: num('PT_ALERT_BUILD_WINDOW_MIN', 30),
+    // 1, for the same reason as denials: a failed build is a customer blocked.
+    buildFailThreshold: num('PT_ALERT_BUILD_FAIL_COUNT', 1),
     webhookUrl:           env.PT_ALERT_WEBHOOK_URL ?? '',
   };
 }
@@ -113,6 +118,10 @@ export interface Metrics {
   // allocatable ceiling. Leading indicator for the capacity refusals that
   // userFacingDenials only reports after the fact.
   ramTightHosts: number;
+  // Customer BUILD failures. Everything else here watches hosts and queues; a
+  // template build can fail every attempt and no check would notice, because no
+  // host is unhealthy and no command is stuck.
+  failedBuilds: number;
 }
 
 // A DB-liveness probe that is deliberately NOT one of the 7 checks: it is the
@@ -215,6 +224,13 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     // action counts, so a refusal added later is covered on the day it ships
     // instead of the day someone remembers to extend this query. Excludes
     // auth.sign_in_failed — a wrong password is a user error, not our outage.
+    // A build that reached 'failed' has already exhausted its retries, so this
+    // is a customer holding a broken template, not a blip. 2026-07-29: three
+    // ~9-minute attempts died on a Dockerfile heredoc buildah cannot parse and
+    // nothing paged — we found out when the customer said "why.. all fails".
+    ['failedBuilds', sql`SELECT count(*)::int AS n FROM templates
+        WHERE state = 'failed'
+          AND created_at > now() - (${cfg.buildWindowMin}::int * interval '1 minute')`],
     ['userFacingDenials', sql`SELECT count(*)::int AS n FROM audit_events
         WHERE created_at > now() - make_interval(mins => ${cfg.denialWindowMin})
           AND status IN ('error', 'denied')
@@ -223,7 +239,7 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
                OR action LIKE '%rejected%' OR action LIKE '%exhausted%'
                OR action LIKE '%_limit%')`],
   ];
-  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, ramTightHosts: 0 };
+  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, ramTightHosts: 0, failedBuilds: 0 };
   const failed: (keyof Metrics)[] = [];
   const settled = await Promise.allSettled(checks.map(([, q]) => q));
   settled.forEach((r, i) => {
@@ -280,6 +296,9 @@ export function evaluate(m: Metrics, cfg: Config): Alert[] {
   if (m.ramTightHosts > 0)
     alerts.push({ key: 'host_ram_tight', severity: 'warning', count: m.ramTightHosts,
       message: `${m.ramTightHosts} ready host(s) cannot fit another ${cfg.ramTightFreeMb} MiB sandbox (RAM allocation at/over the ${cfg.ramAllocRatio} reserve) — placement capacity is shrinking; the next burst gets refused` });
+  if (m.failedBuilds >= cfg.buildFailThreshold)
+    alerts.push({ key: 'build_failed', severity: 'critical', count: m.failedBuilds,
+      message: `${m.failedBuilds} template build(s) FAILED in the last ${cfg.buildWindowMin}m — check templates.build_logs for the reason` });
   if (m.userFacingDenials >= cfg.denialCountThreshold)
     alerts.push({ key: 'user_denied', severity: 'critical', count: m.userFacingDenials,
       message: `${m.userFacingDenials} user request(s) REFUSED in the last ${cfg.denialWindowMin}m (capacity / limits / denials) — customers are seeing failures; run: SELECT action, count(*) FROM audit_events WHERE status IN ('error','denied') AND created_at > now() - interval '${cfg.denialWindowMin} minutes' GROUP BY 1 ORDER BY 2 DESC` });
