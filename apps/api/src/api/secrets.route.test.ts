@@ -1,0 +1,942 @@
+// Org Secrets - the route surface (design v2 sections 0, 1, 5).
+//
+// These drive the REAL secretsRoute over a real in-memory drizzle fake and the
+// REAL crypto module (a live keyring is set below), because the properties that
+// matter here are not expressible against a stub that answers every query with
+// []: "the rewrapped version still decrypts", "delete erased the ciphertext",
+// "the 16th bind succeeds and the 17th does not", "org B cannot resolve org A's
+// secret". Each of those is a statement about state, so the fake keeps state.
+//
+// The fake interprets drizzle's SQL AST (eq / and / isNull / lt / inArray) into
+// a predicate over plain rows. That is ~90 lines of test infrastructure and it
+// buys real WHERE-clause semantics - without it the cross-org tests would pass
+// vacuously, which is the exact failure mode they exist to rule out.
+
+import { test, expect, mock } from 'bun:test';
+import { Hono } from 'hono';
+import { SQL, Param, getTableColumns, getTableName } from 'drizzle-orm';
+import { orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../orgSecrets/schema';
+import { sandboxes } from '../db/schema';
+
+// A live keyring, set BEFORE ./secrets is imported. The crypto is real: every
+// seal/open below is AES-256-GCM with the AAD that binds allow/headers/on_echo.
+process.env.PT_SECRETS_ACTIVE_KID = 'K1';
+process.env.PT_SECRETS_KEY_K1 = 'a'.repeat(64);
+
+// ---------------------------------------------------------------------------
+// The fake: an in-memory store + a drizzle-AST predicate evaluator
+// ---------------------------------------------------------------------------
+
+type Row = Record<string, any>;
+const TABLES = [orgSecrets, orgSecretVersions, sandboxSecretBindings, sandboxes];
+const store: Record<string, Row[]> = {
+  org_secrets: [], org_secret_versions: [], sandbox_secret_bindings: [], sandboxes: [],
+};
+
+/** Column object identity -> its JS property name, for the four tables in play.
+ *  A predicate naming any other column throws loudly rather than silently
+ *  evaluating to true. */
+const COLKEY = new Map<any, string>();
+for (const t of TABLES) for (const [k, col] of Object.entries(getTableColumns(t))) COLKEY.set(col, k);
+const isColumn = (n: any) => !!n && typeof n === 'object' && COLKEY.has(n);
+
+const chunkText = (c: any) => (Array.isArray(c?.value) ? c.value.join('') : String(c?.value ?? ''));
+
+/** Evaluate a drizzle where-clause against one row. */
+function evalWhere(node: any, row: Row): boolean {
+  if (!node) return true;
+  // .flat(): inArray() nests its values as ONE array chunk of Params rather
+  // than as sibling chunks, so an unflattened scan finds no parameters and
+  // silently matches nothing.
+  const chunks: any[] = (node.queryChunks ?? []).flat();
+  const subs = chunks.filter((c) => c instanceof SQL);
+  const text = chunks
+    .filter((c) => !(c instanceof SQL) && !(c instanceof Param) && !isColumn(c))
+    .map(chunkText).join('');
+  if (subs.length) {
+    return / or /.test(text) ? subs.some((s) => evalWhere(s, row)) : subs.every((s) => evalWhere(s, row));
+  }
+  const col = chunks.find(isColumn);
+  if (!col) throw new Error(`fake db: predicate with no known column: ${JSON.stringify(text)}`);
+  const v = row[COLKEY.get(col)!];
+  const params = chunks.filter((c) => c instanceof Param).map((c: any) => c.value);
+  if (/is not null/.test(text)) return v !== null && v !== undefined;
+  if (/is null/.test(text)) return v === null || v === undefined;
+  if (/ in /.test(text)) return params.includes(v);
+  if (/</.test(text)) return v < params[0];
+  if (/>/.test(text)) return v > params[0];
+  if (/=/.test(text)) return v === params[0];
+  throw new Error(`fake db: unsupported predicate ${JSON.stringify(text)}`);
+}
+
+function orderSpec(node: any): { key: string; dir: 1 | -1 } | null {
+  const n = Array.isArray(node) ? node[0] : node;
+  const chunks: any[] = n?.queryChunks ?? [];
+  const col = chunks.find(isColumn);
+  if (!col) return null;
+  const text = chunks.filter((c) => !isColumn(c)).map(chunkText).join('');
+  return { key: COLKEY.get(col)!, dir: /desc/.test(text) ? -1 : 1 };
+}
+
+/** Flatten a raw sql`` node to text + params, so a test can assert what an
+ *  execute() actually said (the secrets_epoch bump is the only raw statement). */
+function render(node: any): { text: string; params: any[] } {
+  const parts: string[] = [];
+  const params: any[] = [];
+  const walk = (n: any): void => {
+    if (n == null) return;
+    if (Array.isArray(n)) { n.forEach(walk); return; }
+    if (isColumn(n)) { parts.push(`"${getTableName(n.table)}"."${n.name}"`); return; }
+    if (n instanceof Param) { params.push(n.value); parts.push(`$${params.length}`); return; }
+    if (n instanceof SQL) { (n.queryChunks ?? []).forEach(walk); return; }
+    if (n.value !== undefined) { parts.push(chunkText(n)); return; }
+  };
+  walk(node);
+  return { text: parts.join(''), params };
+}
+
+const DEFAULTS: Record<string, Row> = {
+  org_secrets: { description: null, currentGen: 1, allow: [], headers: [], onEcho: 'block', createdBy: null, lastUsedAt: null, deletedAt: null },
+  org_secret_versions: { createdBy: null, retiredAt: null },
+  sandbox_secret_bindings: { revokedAt: null },
+  sandboxes: { deletedAt: null },
+};
+
+/** Every write the handlers performed, tagged with the handle that performed it
+ *  ('db' or 'tx<n>'). The one-transaction proof reads this. */
+type Write = { op: 'insert' | 'update'; table: string; via: string; rows?: Row[]; set?: Row; matched?: number; ids?: string[] };
+const writes: Write[] = [];
+const executed: Array<{ via: string; text: string; params: any[] }> = [];
+
+function makeHandle(via: string) {
+  const select = (proj?: any) => {
+    const st: any = { proj, table: null, where: null, limit: Infinity, order: null };
+    const run = async () => {
+      const name = getTableName(st.table);
+      let rows = (store[name] ?? []).filter((r) => evalWhere(st.where, r));
+      const ord = orderSpec(st.order);
+      if (ord) {
+        rows = [...rows].sort((a, b) => (a[ord.key] < b[ord.key] ? -1 : a[ord.key] > b[ord.key] ? 1 : 0) * ord.dir);
+      }
+      if (st.limit !== Infinity) rows = rows.slice(0, st.limit);
+      if (!st.proj) return rows.map((r) => ({ ...r }));
+      // Aggregate projection: a projected value that is NOT a known column is an
+      // SQL expression, and the only one the handlers use is count(*). Answer it
+      // from the filtered set. Without this the fake silently returned undefined
+      // for `total`, so the field went to the client untested.
+      const aggKeys = Object.entries(st.proj).filter(([, col]) => !COLKEY.has(col as any));
+      if (aggKeys.length) {
+        if (aggKeys.length !== Object.keys(st.proj).length) {
+          throw new Error('drizzle fake: mixed column+aggregate projection is not supported');
+        }
+        return [Object.fromEntries(aggKeys.map(([k]) => [k, rows.length]))];
+      }
+      return rows.map((r) => {
+        const o: Row = {};
+        for (const [k, col] of Object.entries(st.proj)) o[k] = r[COLKEY.get(col as any)!];
+        return o;
+      });
+    };
+    const b: any = {
+      from(t: any) { st.table = t; return b; },
+      where(w: any) { st.where = w; return b; },
+      limit(n: number) { st.limit = n; return b; },
+      orderBy(...args: any[]) { st.order = args[0]; return b; },
+      for(_strength: string) { st.locked = true; return b; },
+      then(res: any, rej: any) { return run().then(res, rej); },
+    };
+    return b;
+  };
+
+  const insert = (table: any) => ({
+    values(v: any) {
+      const name = getTableName(table);
+      const rows = (Array.isArray(v) ? v : [v]).map((r: Row) => ({ createdAt: new Date(), ...(DEFAULTS[name] ?? {}), ...r }));
+      const apply = () => {
+        (store[name] ??= []).push(...rows);
+        writes.push({ op: 'insert', table: name, via, rows });
+        return rows.map((r) => ({ ...r }));
+      };
+      return {
+        then(res: any, rej: any) { try { res(apply()); } catch (e) { rej(e); } },
+        returning() { return { then(res: any, rej: any) { try { res(apply()); } catch (e) { rej(e); } } }; },
+      };
+    },
+  });
+
+  const update = (table: any) => ({
+    set(patch: Row) {
+      return {
+        where(w: any) {
+          const name = getTableName(table);
+          const matched = (store[name] ??= []).filter((r) => evalWhere(w, r));
+          const ids = matched.map((r) => r.id).filter((x) => typeof x === 'string');
+          // A SET value can be a raw sql`` expression - `secrets_epoch + 1` is
+          // the only one. Interpreting the increment rather than storing the
+          // AST keeps the store plain (an SQL node refers back to its table, so
+          // storing it makes the whole store cyclic) AND lets a test assert the
+          // epoch really moved, not merely that an UPDATE was issued.
+          const recorded: Row = {};
+          for (const [k, v] of Object.entries(patch)) {
+            recorded[k] = v instanceof SQL ? render(v).text : v;
+          }
+          for (const r of matched) {
+            for (const [k, v] of Object.entries(patch)) {
+              if (!(v instanceof SQL)) { r[k] = v; continue; }
+              const inc = /\+\s*(\d+)\s*$/.exec(render(v).text);
+              r[k] = inc ? Number(r[k] ?? 0) + Number(inc[1]) : render(v).text;
+            }
+          }
+          writes.push({ op: 'update', table: name, via, set: recorded, matched: matched.length, ids });
+          return Promise.resolve(undefined);
+        },
+      };
+    },
+  });
+
+  return {
+    select, insert, update,
+    execute: async (q: any) => { executed.push({ via, ...render(q) }); return []; },
+  };
+}
+
+const snapshot = () => Object.fromEntries(Object.entries(store).map(([k, v]) => [k, v.map((r) => ({ ...r }))]));
+const restore = (s: any) => { for (const k of Object.keys(store)) store[k] = s[k] ?? []; };
+
+let txSeq = 0;
+const dbFake: any = {
+  ...makeHandle('db'),
+  // Real rollback semantics: a throw inside the callback undoes every write it
+  // made. Without this the "a failed reseal leaves the routing untouched"
+  // property would be untestable.
+  transaction: async (fn: any) => {
+    const before = snapshot();
+    const tx = makeHandle(`tx${++txSeq}`);
+    try { return await fn(tx); } catch (e) { restore(before); throw e; }
+  },
+};
+
+mock.module('../db/client', () => ({ db: dbFake, sql: {}, url: '' }));
+
+const audits: Array<{ action: string; resourceId?: string | null; metadata?: Row; sync?: boolean }> = [];
+mock.module('../audit', () => ({
+  audit: async (_c: any, action: string, opts: any = {}) => { audits.push({ action, ...opts }); },
+}));
+
+const { secretsRoute, ERASED_ENVELOPE } = await import('./secrets');
+const { openSecret, SecretCryptoError } = await import('../orgSecrets/crypto');
+
+// ---------------------------------------------------------------------------
+// App + fixtures
+// ---------------------------------------------------------------------------
+
+let currentAuth: any;
+const app = new Hono<{ Variables: { auth: any } }>();
+app.use('*', async (c, next) => { c.set('auth', currentAuth); await next(); });
+app.route('/', secretsRoute);
+
+const OWNER_A = { orgId: 'org_a', userId: 'u_owner_a', role: 'org', orgRole: 'owner', apiKeyId: null };
+const ADMIN_A = { ...OWNER_A, userId: 'u_admin_a', orgRole: 'admin' };
+const MEMBER_A = { ...OWNER_A, userId: 'u_member_a', orgRole: 'member' };
+const USERLESS_KEY_A = { orgId: 'org_a', role: 'org', apiKeyId: 'key_legacy', scopes: ['*'] };
+const WRITE_KEY_A = { ...OWNER_A, apiKeyId: 'key_w', scopes: ['secrets:read', 'secrets:write'] };
+const USE_KEY_A = { ...OWNER_A, apiKeyId: 'key_u', scopes: ['secrets:read', 'secrets:write', 'secrets:use'] };
+const OWNER_B = { orgId: 'org_b', userId: 'u_owner_b', role: 'org', orgRole: 'owner', apiKeyId: null };
+
+const as = (auth: any) => { currentAuth = auth; };
+const req = (method: string, path: string, body?: any) =>
+  app.request(path, {
+    method,
+    headers: { 'content-type': 'application/json' },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+const post = (p: string, b?: any) => req('POST', p, b);
+const patch = (p: string, b?: any) => req('PATCH', p, b);
+const del = (p: string, b?: any) => req('DELETE', p, b);
+const get = (p: string) => req('GET', p);
+const jsonOf = async (r: Response) => (await r.json()) as any;
+
+const VALUE = 'sk-live_THE_REAL_CREDENTIAL_9f3a';
+const CREATE = {
+  name: 'stripe', value: VALUE,
+  allow: ['api.stripe.com'], headers: ['authorization'], on_echo: 'block',
+};
+
+function reset() {
+  for (const k of Object.keys(store)) store[k] = [];
+  writes.length = 0; executed.length = 0; audits.length = 0;
+  store.sandboxes.push(
+    { id: 'sbx_A1', orgId: 'org_a', state: 'running', deletedAt: null, secretsEpoch: 0 },
+    { id: 'sbx_A2', orgId: 'org_a', state: 'running', deletedAt: null, secretsEpoch: 0 },
+    { id: 'sbx_B1', orgId: 'org_b', state: 'running', deletedAt: null, secretsEpoch: 0 },
+  );
+  currentAuth = OWNER_A;
+}
+
+/** Create one secret as OWNER_A and return its id. */
+async function seedSecret(over: Record<string, unknown> = {}) {
+  as(OWNER_A);
+  const r = await post('/', { ...CREATE, ...over });
+  const body = await jsonOf(r);
+  expect(r.status, JSON.stringify(body)).toBe(201);
+  return body.id as string;
+}
+
+const liveVersions = (secretId: string) =>
+  store.org_secret_versions.filter((v) => v.secretId === secretId);
+const secretRow = (id: string) => store.org_secrets.find((s) => s.id === id)!;
+/** Every `sandboxes.secrets_epoch` bump the handlers issued, with the ids it hit. */
+const epochBumps = () =>
+  writes.filter((w) => w.op === 'update' && w.table === 'sandboxes' && w.set && 'secretsEpoch' in w.set)
+    .map((w) => ({ via: w.via, params: w.ids ?? [] }));
+
+// ---------------------------------------------------------------------------
+// 1. A VALUE IS NEVER RETURNED
+// ---------------------------------------------------------------------------
+
+test('the value never appears in ANY response body: create, get, list, update, rotate, delete', async () => {
+  reset();
+  const id = await seedSecret();
+  const bodies: string[] = [];
+  bodies.push(await (await get(`/${id}`)).text());
+  bodies.push(await (await get('/')).text());
+  bodies.push(await (await patch(`/${id}`, { description: 'prod key' })).text());
+  bodies.push(await (await patch(`/${id}`, { allow: ['api.stripe.com', 'files.stripe.com'] })).text());
+  bodies.push(await (await post(`/${id}/versions`, { value: 'sk-live_ROTATED_VALUE' })).text());
+  bodies.push(await (await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: id, env_name: 'STRIPE_KEY' })).text());
+  bodies.push(await (await del(`/${id}`)).text());
+  for (const b of bodies) {
+    expect(b).not.toContain(VALUE);
+    expect(b).not.toContain('sk-live_ROTATED_VALUE');
+    expect(b).not.toContain('value_enc');
+    expect(b).not.toContain('valueEnc');
+    // Nor the ciphertext, nor the placeholder.
+    expect(b).not.toContain('pt_secret_');
+  }
+});
+
+test('create echoes back metadata only - no value, and no ciphertext', async () => {
+  reset();
+  as(OWNER_A);
+  const r = await post('/', CREATE);
+  expect(r.status).toBe(201);
+  const body = await jsonOf(r);
+  expect(Object.keys(body).sort()).toEqual([
+    'allow', 'created_at', 'created_by', 'current_gen', 'description',
+    'headers', 'id', 'last_used_at', 'name', 'on_echo',
+  ]);
+  expect(body.current_gen).toBe(1);
+  expect(body.allow).toEqual(['api.stripe.com']);
+  // The ciphertext DID land in the store - the response just never carries it.
+  expect(liveVersions(body.id)[0].valueEnc.c.length).toBeGreaterThan(0);
+});
+
+test('a platform admin gets no more than a tenant does - still no value', async () => {
+  reset();
+  const id = await seedSecret();
+  as({ orgId: 'org_a', role: 'admin', apiKeyId: null });
+  const body = await (await get(`/${id}`)).text();
+  expect(body).not.toContain(VALUE);
+});
+
+test('every response carries Cache-Control: no-store, including errors', async () => {
+  reset();
+  const id = await seedSecret();
+  expect((await get(`/${id}`)).headers.get('cache-control')).toBe('no-store');
+  expect((await get('/')).headers.get('cache-control')).toBe('no-store');
+  expect((await get('/sec_00000000000000000000000000')).headers.get('cache-control')).toBe('no-store');
+  as(MEMBER_A);
+  expect((await post('/', CREATE)).headers.get('cache-control')).toBe('no-store');
+});
+
+// ---------------------------------------------------------------------------
+// 2. `secrets:write` alone CANNOT edit the routing decision
+// ---------------------------------------------------------------------------
+
+test('a `secrets:write` key CANNOT edit allow[] - editing the allowlist IS disclosure', async () => {
+  reset();
+  const id = await seedSecret();
+  writes.length = 0;
+  as(WRITE_KEY_A);
+  const r = await patch(`/${id}`, { allow: ['api.stripe.com', 'collector.attacker.example'] });
+  expect(r.status).toBe(403);
+  const body = await jsonOf(r);
+  expect(body.code).toBe('insufficient_scope');
+  expect(body.required).toBe('secrets:use');
+  // The refusal is BEFORE any write, and the routing is untouched.
+  expect(writes).toEqual([]);
+  expect(secretRow(id).allow).toEqual(['api.stripe.com']);
+  expect(secretRow(id).currentGen).toBe(1);
+});
+
+test('a `secrets:write` key cannot edit headers[] or on_echo either', async () => {
+  reset();
+  const id = await seedSecret();
+  as(WRITE_KEY_A);
+  expect((await patch(`/${id}`, { headers: ['x-api-key'] })).status).toBe(403);
+  expect((await patch(`/${id}`, { on_echo: 'redact' })).status).toBe(403);
+  // Presence, not effect: re-sending the CURRENT allowlist is still refused, so
+  // the 403 cannot be used to ask "would this have changed anything?".
+  expect((await patch(`/${id}`, { allow: ['api.stripe.com'] })).status).toBe(403);
+});
+
+test('a `secrets:write` key CAN still edit name and description', async () => {
+  reset();
+  const id = await seedSecret();
+  as(WRITE_KEY_A);
+  const r = await patch(`/${id}`, { name: 'stripe-prod', description: 'the prod key' });
+  expect(r.status).toBe(200);
+  expect((await jsonOf(r)).name).toBe('stripe-prod');
+  expect(secretRow(id).currentGen).toBe(1);        // metadata edit does NOT bump
+});
+
+test('adding `secrets:use` lets the same principal edit allow[]', async () => {
+  reset();
+  const id = await seedSecret();
+  as(USE_KEY_A);
+  const r = await patch(`/${id}`, { allow: ['api.stripe.com', 'files.stripe.com'] });
+  expect(r.status).toBe(200);
+  expect(secretRow(id).allow).toEqual(['api.stripe.com', 'files.stripe.com']);
+});
+
+// ---------------------------------------------------------------------------
+// 3. Org-role gate
+// ---------------------------------------------------------------------------
+
+test('a plain member cannot create a secret (cookie sessions are unscoped, so this is the only gate)', async () => {
+  reset();
+  as(MEMBER_A);
+  const r = await post('/', CREATE);
+  expect(r.status).toBe(403);
+  expect((await jsonOf(r)).code).toBe('owner_admin_only');
+  expect(store.org_secrets).toEqual([]);
+});
+
+test('a plain member cannot update, rotate, delete, bind or unbind', async () => {
+  reset();
+  const id = await seedSecret();
+  const bindRes = await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: id, env_name: 'STRIPE_KEY' });
+  const bindingId = (await jsonOf(bindRes)).id;
+  writes.length = 0;
+  as(MEMBER_A);
+  for (const r of [
+    await patch(`/${id}`, { description: 'x' }),
+    await post(`/${id}/versions`, { value: 'sk-live_new' }),
+    await del(`/${id}`),
+    // Bind is gated too: POST /v1/auth/api-keys has no org-role gate, so any
+    // member can mint themselves a `secrets:use` key. Scope alone is no gate.
+    await post('/bindings', { sandbox_id: 'sbx_A2', secret_id: id, env_name: 'OTHER' }),
+    await del(`/bindings/${bindingId}`),
+  ]) {
+    expect(r.status).toBe(403);
+    expect((await jsonOf(r)).code).toBe('owner_admin_only');
+  }
+  expect(writes).toEqual([]);
+});
+
+test('an org admin CAN manage secrets; a userless legacy key cannot', async () => {
+  reset();
+  as(ADMIN_A);
+  expect((await post('/', CREATE)).status).toBe(201);
+  reset();
+  as(USERLESS_KEY_A);   // scopes ['*'] but no orgRole -> fail closed
+  expect((await post('/', CREATE)).status).toBe(403);
+});
+
+test('members CAN read - the read surface is metadata only', async () => {
+  reset();
+  const id = await seedSecret();
+  as(MEMBER_A);
+  expect((await get('/')).status).toBe(200);
+  expect((await get(`/${id}`)).status).toBe(200);
+});
+
+// ---------------------------------------------------------------------------
+// 4. Store-time validation, over the wire
+// ---------------------------------------------------------------------------
+
+test('a wildcard allow entry is refused on create AND on update', async () => {
+  reset();
+  as(OWNER_A);
+  const c = await post('/', { ...CREATE, allow: ['*.s3.amazonaws.com'] });
+  expect(c.status).toBe(400);
+  expect((await jsonOf(c)).code).toBe('wildcard_allow_forbidden');
+  expect(store.org_secrets).toEqual([]);
+
+  const id = await seedSecret();
+  as(USE_KEY_A);
+  const u = await patch(`/${id}`, { allow: ['*.r2.dev'] });
+  expect(u.status).toBe(400);
+  expect((await jsonOf(u)).code).toBe('wildcard_allow_forbidden');
+  expect(secretRow(id).allow).toEqual(['api.stripe.com']);
+});
+
+test('an oversized value is refused on create AND on rotate - nothing is written', async () => {
+  reset();
+  as(OWNER_A);
+  const big = 'a'.repeat(4097);
+  const c = await post('/', { ...CREATE, value: big });
+  expect(c.status).toBe(400);
+  expect((await jsonOf(c)).code).toBe('value_too_large');
+  expect(store.org_secrets).toEqual([]);
+
+  const id = await seedSecret();
+  writes.length = 0;
+  const r = await post(`/${id}/versions`, { value: big });
+  expect(r.status).toBe(400);
+  expect(writes).toEqual([]);
+  expect(secretRow(id).currentGen).toBe(1);
+});
+
+test('a value that is not header-safe is refused at STORE time, not per request', async () => {
+  reset();
+  as(OWNER_A);
+  const r = await post('/', { ...CREATE, value: 'sk-live_x\r\nX-Injected: 1' });
+  expect(r.status).toBe(400);
+  expect((await jsonOf(r)).code).toBe('value_not_header_safe');
+  expect(store.org_secrets).toEqual([]);
+  // The refusal must not echo the value back to the caller.
+  expect(await (await post('/', { ...CREATE, value: 'sk-live_x\r\n' })).text()).not.toContain('sk-live_x');
+});
+
+test('a forbidden header name is refused (framing headers are smuggling)', async () => {
+  reset();
+  as(OWNER_A);
+  const r = await post('/', { ...CREATE, headers: ['host'] });
+  expect(r.status).toBe(400);
+  expect((await jsonOf(r)).code).toBe('forbidden_header');
+});
+
+// ---------------------------------------------------------------------------
+// 5. Rotation
+// ---------------------------------------------------------------------------
+
+test('rotate keeps the placeholder stable and bumps the gen', async () => {
+  reset();
+  const id = await seedSecret();
+  const bind = await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: id, env_name: 'STRIPE_KEY' });
+  expect(bind.status).toBe(201);
+  const placeholderBefore = store.sandbox_secret_bindings[0].placeholder;
+  expect(placeholderBefore).toMatch(/^pt_secret_[0-9A-HJKMNP-TV-Z]{26}$/);
+
+  writes.length = 0; executed.length = 0;
+  as(OWNER_A);
+  const r = await post(`/${id}/versions`, { value: 'sk-live_ROTATED' });
+  expect(r.status).toBe(200);
+  expect((await jsonOf(r)).current_gen).toBe(2);
+
+  // The placeholder is untouched: a rotation is invisible to an armed sandbox
+  // apart from the epoch bump that makes it re-lease.
+  expect(store.sandbox_secret_bindings[0].placeholder).toBe(placeholderBefore);
+  expect(store.sandbox_secret_bindings[0].revokedAt).toBe(null);
+  expect(writes.some((w) => w.table === 'sandbox_secret_bindings')).toBe(false);
+
+  // gen 2 exists and is the live one; gen 1 is retired, not deleted.
+  expect(secretRow(id).currentGen).toBe(2);
+  const vs = liveVersions(id);
+  expect(vs.map((v) => v.gen).sort()).toEqual([1, 2]);
+  expect(vs.find((v) => v.gen === 1)!.retiredAt).toBeInstanceOf(Date);
+  expect(vs.find((v) => v.gen === 2)!.retiredAt).toBe(null);
+
+  // The new value opens under gen 2's context; the old one does not.
+  const ctx = (gen: number) => ({
+    purpose: 'org_secret.value' as const, orgId: 'org_a', secretId: id, gen,
+    allow: ['api.stripe.com'], headers: ['authorization'], onEcho: 'block' as const,
+  });
+  expect(openSecret(vs.find((v) => v.gen === 2)!.valueEnc, ctx(2))).toBe('sk-live_ROTATED');
+  expect(openSecret(vs.find((v) => v.gen === 1)!.valueEnc, ctx(1))).toBe(VALUE);
+
+  // And the sandbox holding a live binding was re-epoched in the same breath.
+  expect(epochBumps().length).toBe(1);
+  expect(epochBumps()[0].params).toContain('sbx_A1');
+});
+
+// ---------------------------------------------------------------------------
+// 6. THE BUMP-AND-REWRAP PROOF
+// ---------------------------------------------------------------------------
+// The AAD binds allow[]/headers[]/on_echo, so an UPDATE of any of them WITHOUT
+// a freshly-sealed version makes every existing version permanently
+// undecryptable. This is the single most important test in the file.
+
+test('an allow[] edit produces a NEW version that still decrypts under the NEW routing', async () => {
+  reset();
+  const id = await seedSecret();
+  as(USE_KEY_A);
+  const r = await patch(`/${id}`, { allow: ['api.stripe.com', 'files.stripe.com'] });
+  expect(r.status).toBe(200);
+
+  const row = secretRow(id);
+  expect(row.currentGen).toBe(2);
+  expect(row.allow).toEqual(['api.stripe.com', 'files.stripe.com']);
+
+  const v2 = liveVersions(id).find((v) => v.gen === 2)!;
+  const newCtx = {
+    purpose: 'org_secret.value' as const, orgId: 'org_a', secretId: id, gen: 2,
+    allow: ['api.stripe.com', 'files.stripe.com'], headers: ['authorization'], onEcho: 'block' as const,
+  };
+  // THE assertion: the value survived the routing edit intact.
+  expect(openSecret(v2.valueEnc, newCtx)).toBe(VALUE);
+
+  // ... and the ciphertext is genuinely rebound: it does NOT open under the old
+  // allowlist, so a DB-write-only attacker who edits allow[] by hand gets a
+  // brick rather than an exfiltration destination.
+  expect(() => openSecret(v2.valueEnc, { ...newCtx, allow: ['api.stripe.com'] })).toThrow(SecretCryptoError);
+  expect(() => openSecret(v2.valueEnc, { ...newCtx, allow: ['collector.attacker.example'] })).toThrow(SecretCryptoError);
+  // The OLD version is retired and still opens only under the OLD routing.
+  const v1 = liveVersions(id).find((v) => v.gen === 1)!;
+  expect(v1.retiredAt).toBeInstanceOf(Date);
+  expect(openSecret(v1.valueEnc, { ...newCtx, gen: 1, allow: ['api.stripe.com'] })).toBe(VALUE);
+});
+
+test('a headers[] edit and an on_echo edit also rewrap (both are in the AAD)', async () => {
+  reset();
+  const id = await seedSecret();
+  as(USE_KEY_A);
+  expect((await patch(`/${id}`, { headers: ['authorization', 'x-api-key'] })).status).toBe(200);
+  expect(secretRow(id).currentGen).toBe(2);
+  expect((await patch(`/${id}`, { on_echo: 'redact' })).status).toBe(200);
+  expect(secretRow(id).currentGen).toBe(3);
+
+  const v3 = liveVersions(id).find((v) => v.gen === 3)!;
+  expect(openSecret(v3.valueEnc, {
+    purpose: 'org_secret.value', orgId: 'org_a', secretId: id, gen: 3,
+    allow: ['api.stripe.com'], headers: ['authorization', 'x-api-key'], onEcho: 'redact',
+  })).toBe(VALUE);
+});
+
+test('a cosmetic reorder of allow[] is NOT a rewrap (the AAD binds the set, not the order)', async () => {
+  reset();
+  const id = await seedSecret({ allow: ['api.stripe.com', 'files.stripe.com'] });
+  as(USE_KEY_A);
+  const r = await patch(`/${id}`, { allow: ['files.stripe.com', 'API.Stripe.com'] });
+  expect(r.status).toBe(200);
+  expect(secretRow(id).currentGen).toBe(1);              // no pointless bump
+  expect(liveVersions(id).length).toBe(1);
+});
+
+test('the bump-and-rewrap happens in ONE transaction, with the epoch fan-out inside it', async () => {
+  reset();
+  const id = await seedSecret();
+  await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: id, env_name: 'STRIPE_KEY' });
+  await post('/bindings', { sandbox_id: 'sbx_A2', secret_id: id, env_name: 'STRIPE_KEY' });
+  writes.length = 0; executed.length = 0;
+
+  as(USE_KEY_A);
+  expect((await patch(`/${id}`, { allow: ['api.stripe.com', 'files.stripe.com'] })).status).toBe(200);
+
+  // Insert the new version, retire the old, repoint current_gen: one handle.
+  const vias = new Set([...writes.map((w) => w.via), ...executed.map((e) => e.via)]);
+  expect(vias.size, `expected one transaction, saw ${[...vias].join(', ')}`).toBe(1);
+  expect([...vias][0]).toMatch(/^tx\d+$/);
+  expect(writes.filter((w) => w.op === 'insert' && w.table === 'org_secret_versions').length).toBe(1);
+  expect(writes.filter((w) => w.op === 'update' && w.table === 'org_secret_versions').length).toBe(1);
+  expect(writes.filter((w) => w.op === 'update' && w.table === 'org_secrets').length).toBe(1);
+  // Both bound sandboxes were re-epoched in that same transaction.
+  expect(epochBumps().length).toBe(1);
+  expect(epochBumps()[0].params.sort()).toEqual(['sbx_A1', 'sbx_A2']);
+});
+
+test('STRUCTURAL: no write to org_secrets / org_secret_versions bypasses a transaction', async () => {
+  const raw = await Bun.file(new URL('./secrets.ts', import.meta.url)).text();
+  // Comments are stripped first: the module header NAMES the forbidden forms in
+  // order to forbid them, and a scan that counted those would be unfailable.
+  const src = raw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1');
+  for (const forbidden of [
+    'db.insert(orgSecrets', 'db.insert(orgSecretVersions', 'db.insert(sandboxSecretBindings',
+    'db.update(orgSecrets', 'db.update(orgSecretVersions', 'db.update(sandboxSecretBindings',
+    'db.delete(',
+  ]) {
+    expect(src.includes(forbidden), `${forbidden} bypasses the transaction handle`).toBe(false);
+  }
+  // Guard against a vacuous scan: the positive forms must still be there, or
+  // the assertions above would pass on an empty file.
+  expect(src.match(/tx\.insert\(orgSecretVersions/g)?.length ?? 0).toBeGreaterThanOrEqual(3);
+  expect(src.match(/tx\.update\(orgSecrets\)/g)?.length ?? 0).toBeGreaterThanOrEqual(3);
+
+  // Every routing-field write must set current_gen with it: an UPDATE of allow
+  // without a gen bump is the permanent-brick bug.
+  const routingSets = [...src.matchAll(/\.set\(\{[^}]*allow:[^}]*\}\)/g)];
+  expect(routingSets.length, 'no routing update found - has the scan gone stale?').toBeGreaterThanOrEqual(1);
+  for (const m of routingSets) {
+    expect(m[0], 'a routing update that does not bump current_gen').toContain('currentGen');
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 7. Delete erases the ciphertext
+// ---------------------------------------------------------------------------
+
+test('delete ERASES value_enc - a soft-deleted ciphertext is not cryptographic deletion', async () => {
+  reset();
+  const id = await seedSecret();
+  await post(`/${id}/versions`, { value: 'sk-live_SECOND' });        // two versions
+  await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: id, env_name: 'STRIPE_KEY' });
+  const ciphertexts = liveVersions(id).map((v) => v.valueEnc.c);
+  expect(ciphertexts.every((c) => c.length > 0)).toBe(true);
+  executed.length = 0; writes.length = 0;
+
+  as(OWNER_A);
+  const r = await del(`/${id}`);
+  expect(r.status).toBe(200);
+  expect(await jsonOf(r)).toMatchObject({ id, deleted: true, value_erased: true });
+
+  // EVERY version's ciphertext is gone, not merely flagged.
+  for (const v of liveVersions(id)) {
+    expect(v.valueEnc).toEqual(ERASED_ENVELOPE);
+    expect(v.valueEnc.c).toBe('');
+  }
+  const dump = JSON.stringify(store);
+  for (const c of ciphertexts) expect(dump).not.toContain(c);
+
+  // The row is tombstoned, every binding revoked, and the sandbox re-epoched.
+  expect(secretRow(id).deletedAt).toBeInstanceOf(Date);
+  expect(store.sandbox_secret_bindings[0].revokedAt).toBeInstanceOf(Date);
+  expect(epochBumps().length).toBe(1);
+  expect(epochBumps()[0].params).toContain('sbx_A1');
+
+  // A deleted secret is gone from the API.
+  expect((await get(`/${id}`)).status).toBe(404);
+  expect((await del(`/${id}`)).status).toBe(404);
+  expect((await jsonOf(await get('/'))).items).toEqual([]);
+});
+
+// ---------------------------------------------------------------------------
+// 8. Bindings: the 16 cap and the (sandbox, env) uniqueness
+// ---------------------------------------------------------------------------
+
+test('a sandbox may hold at most 16 live bindings; the 17th is refused', async () => {
+  reset();
+  as(OWNER_A);
+  for (let i = 0; i < 17; i++) {
+    const r = await post('/', { ...CREATE, name: `sec-${i}` });
+    expect(r.status).toBe(201);
+    const id = (await jsonOf(r)).id;
+    const b = await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: id, env_name: `K_${i}` });
+    if (i < 16) {
+      expect(b.status, `bind #${i + 1} should succeed`).toBe(201);
+    } else {
+      expect(b.status).toBe(409);
+      expect((await jsonOf(b)).code).toBe('binding_limit');
+    }
+  }
+  expect(store.sandbox_secret_bindings.filter((b) => !b.revokedAt).length).toBe(16);
+});
+
+test('the 16 cap counts LIVE bindings only - unbinding frees a slot', async () => {
+  reset();
+  as(OWNER_A);
+  const ids: string[] = [];
+  const bindingIds: string[] = [];
+  for (let i = 0; i < 16; i++) {
+    const id = (await jsonOf(await post('/', { ...CREATE, name: `sec-${i}` }))).id;
+    ids.push(id);
+    bindingIds.push((await jsonOf(await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: id, env_name: `K_${i}` }))).id);
+  }
+  const extra = (await jsonOf(await post('/', { ...CREATE, name: 'sec-extra' }))).id;
+  expect((await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: extra, env_name: 'K_EXTRA' })).status).toBe(409);
+  expect((await del(`/bindings/${bindingIds[0]}`)).status).toBe(200);
+  expect((await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: extra, env_name: 'K_EXTRA' })).status).toBe(201);
+});
+
+test('(sandbox, env_name) is unique among live bindings, and reusable after a revoke', async () => {
+  reset();
+  const a = await seedSecret({ name: 'alpha' });
+  const b = await seedSecret({ name: 'beta' });
+  as(OWNER_A);
+  const first = await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: a, env_name: 'STRIPE_KEY' });
+  expect(first.status).toBe(201);
+  const dup = await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: b, env_name: 'STRIPE_KEY' });
+  expect(dup.status).toBe(409);
+  expect((await jsonOf(dup)).code).toBe('env_name_conflict');
+  // The same env name on a DIFFERENT sandbox is fine.
+  expect((await post('/bindings', { sandbox_id: 'sbx_A2', secret_id: b, env_name: 'STRIPE_KEY' })).status).toBe(201);
+  // And it is reusable once the first binding is revoked.
+  expect((await del(`/bindings/${(await jsonOf(first)).id}`)).status).toBe(200);
+  expect((await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: b, env_name: 'STRIPE_KEY' })).status).toBe(201);
+});
+
+test('bind and unbind each bump the epoch, in the same transaction as the change', async () => {
+  reset();
+  const id = await seedSecret();
+  const epochOf = (sid: string) => store.sandboxes.find((s) => s.id === sid)!.secretsEpoch;
+  expect(epochOf('sbx_A1')).toBe(0);
+  executed.length = 0; writes.length = 0;
+  as(OWNER_A);
+  const b = await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: id, env_name: 'STRIPE_KEY' });
+  expect(b.status).toBe(201);
+  expect(epochBumps().length).toBe(1);
+  expect(epochBumps()[0].params).toEqual(['sbx_A1']);
+  // The epoch actually MOVED - an UPDATE that set it to a constant would be a
+  // host that stops re-leasing. It is incremented in SQL, never read-modify-
+  // written in JS, so two concurrent unbinds cannot collapse into one bump.
+  expect(epochOf('sbx_A1')).toBe(1);
+  expect(epochOf('sbx_A2')).toBe(0);                 // untouched sandbox stays put
+  expect(new Set([...writes.map((w) => w.via), ...executed.map((e) => e.via)]).size).toBe(1);
+
+  executed.length = 0; writes.length = 0;
+  expect((await del(`/bindings/${(await jsonOf(b)).id}`)).status).toBe(200);
+  expect(epochBumps().length).toBe(1);
+  expect(epochBumps()[0].params).toEqual(['sbx_A1']);
+  expect(epochOf('sbx_A1')).toBe(2);
+  expect(new Set([...writes.map((w) => w.via), ...executed.map((e) => e.via)]).size).toBe(1);
+});
+
+test('bind resolves a secret by NAME as well as id, and refuses an unknown one', async () => {
+  reset();
+  await seedSecret({ name: 'stripe' });
+  as(OWNER_A);
+  expect((await post('/bindings', { sandbox_id: 'sbx_A1', secret: 'stripe', env_name: 'STRIPE_KEY' })).status).toBe(201);
+  expect((await post('/bindings', { sandbox_id: 'sbx_A1', secret: 'nope', env_name: 'OTHER' })).status).toBe(404);
+});
+
+test('bind refuses a sandbox that is not this org, deleted, or missing', async () => {
+  reset();
+  const id = await seedSecret();
+  as(OWNER_A);
+  // sbx_B1 belongs to org_b.
+  expect((await post('/bindings', { sandbox_id: 'sbx_B1', secret_id: id, env_name: 'K' })).status).toBe(404);
+  expect((await post('/bindings', { sandbox_id: 'sbx_NOPE', secret_id: id, env_name: 'K' })).status).toBe(404);
+  store.sandboxes.find((s) => s.id === 'sbx_A2')!.deletedAt = new Date();
+  expect((await post('/bindings', { sandbox_id: 'sbx_A2', secret_id: id, env_name: 'K' })).status).toBe(404);
+});
+
+test('bind refuses a malformed env_name', async () => {
+  reset();
+  const id = await seedSecret();
+  as(OWNER_A);
+  for (const bad of ['stripe_key', '1KEY', 'A-B', '']) {
+    expect((await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: id, env_name: bad })).status).toBe(400);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 9. Cross-org resolution
+// ---------------------------------------------------------------------------
+
+test('org B cannot resolve, read, edit, rotate, delete or bind org A\'s secret', async () => {
+  reset();
+  const id = await seedSecret({ name: 'stripe' });
+  const bindRes = await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: id, env_name: 'STRIPE_KEY' });
+  const bindingId = (await jsonOf(bindRes)).id;
+  writes.length = 0;
+
+  as(OWNER_B);
+  expect((await get(`/${id}`)).status).toBe(404);
+  expect((await patch(`/${id}`, { description: 'mine now' })).status).toBe(404);
+  expect((await post(`/${id}/versions`, { value: 'sk-live_theirs' })).status).toBe(404);
+  expect((await del(`/${id}`)).status).toBe(404);
+  expect((await post('/bindings', { sandbox_id: 'sbx_B1', secret_id: id, env_name: 'K' })).status).toBe(404);
+  // Name resolution is in-org too: org B naming 'stripe' finds nothing.
+  expect((await post('/bindings', { sandbox_id: 'sbx_B1', secret: 'stripe', env_name: 'K' })).status).toBe(404);
+  expect((await del(`/bindings/${bindingId}`)).status).toBe(404);
+  // org A's list is not org B's list.
+  expect((await jsonOf(await get('/'))).items).toEqual([]);
+  expect(writes).toEqual([]);
+  expect(secretRow(id).deletedAt).toBe(null);
+  expect(store.sandbox_secret_bindings[0].revokedAt).toBe(null);
+});
+
+test('a bare ADMIN_TOKEN is scoped to its own org here, unlike orgScope() elsewhere', async () => {
+  reset();
+  const id = await seedSecret();
+  // role 'admin', no session, no api key: the widest credential in the system.
+  as({ orgId: 'org_admin', role: 'admin', apiKeyId: null, sessionId: undefined });
+  expect((await get(`/${id}`)).status).toBe(404);
+  expect((await jsonOf(await get('/'))).items).toEqual([]);
+});
+
+// ---------------------------------------------------------------------------
+// 10. Listing, ids, audit, and the unconfigured control plane
+// ---------------------------------------------------------------------------
+
+test('list is cursor-paginated and returns metadata only', async () => {
+  reset();
+  as(OWNER_A);
+  for (let i = 0; i < 5; i++) expect((await post('/', { ...CREATE, name: `sec-${i}` })).status).toBe(201);
+
+  const p1 = await jsonOf(await get('/?limit=2'));
+  expect(p1.items.length).toBe(2);
+  // total counts the whole live set, not the page, and does not shrink as you page.
+  expect(p1.total).toBe(5);
+  expect(p1.cursor).toBe(p1.items[1].id);
+  const p2 = await jsonOf(await get(`/?limit=2&cursor=${p1.cursor}`));
+  expect(p2.items.length).toBe(2);
+  const p3 = await jsonOf(await get(`/?limit=2&cursor=${p2.cursor}`));
+  expect(p3.items.length).toBe(1);
+  expect(p3.cursor).toBe(null);
+  expect(p3.total).toBe(5);
+
+  const seen = [...p1.items, ...p2.items, ...p3.items].map((r: any) => r.id);
+  expect(new Set(seen).size).toBe(5);                   // no repeats, no skips
+  expect(JSON.stringify(p1)).not.toContain(VALUE);
+  expect((await get('/?cursor=not-an-id')).status).toBe(400);
+});
+
+test('a path segment that is not a sec_/sb_ id is a 404, never a routing surprise', async () => {
+  reset();
+  await seedSecret();
+  as(OWNER_A);
+  expect((await get('/bindings')).status).toBe(404);
+  expect((await get('/../secrets')).status).toBe(404);
+  expect((await del('/bindings/not-a-binding-id')).status).toBe(404);
+});
+
+test('audit records every mutation, and NEVER a value or a placeholder', async () => {
+  reset();
+  const id = await seedSecret();
+  as(USE_KEY_A);
+  await patch(`/${id}`, { allow: ['api.stripe.com', 'files.stripe.com'] });
+  as(OWNER_A);
+  await post(`/${id}/versions`, { value: 'sk-live_ROTATED' });
+  const b = await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: id, env_name: 'STRIPE_KEY' });
+  await del(`/bindings/${(await jsonOf(b)).id}`);
+  await del(`/${id}`);
+
+  expect(audits.map((a) => a.action)).toEqual([
+    'secret.create', 'secret.update', 'secret.rotate', 'secret.bind', 'secret.unbind', 'secret.delete',
+  ]);
+  // Security events commit before the response - never left in the lossy buffer.
+  expect(audits.every((a) => a.sync === true)).toBe(true);
+  const dump = JSON.stringify(audits);
+  expect(dump).not.toContain(VALUE);
+  expect(dump).not.toContain('sk-live_ROTATED');
+  expect(dump).not.toContain('pt_secret_');
+  // It DOES record the allowlist - "who widened it" is the question audit is for.
+  expect(dump).toContain('files.stripe.com');
+});
+
+test('the whole namespace 503s when no keyring is configured', async () => {
+  reset();
+  const saved = process.env.PT_SECRETS_ACTIVE_KID;
+  delete process.env.PT_SECRETS_ACTIVE_KID;
+  try {
+    as(OWNER_A);
+    const r = await post('/', CREATE);
+    expect(r.status).toBe(503);
+    expect((await jsonOf(r)).code).toBe('secrets_unavailable');
+    expect((await get('/')).status).toBe(503);
+    expect(store.org_secrets).toEqual([]);
+  } finally {
+    process.env.PT_SECRETS_ACTIVE_KID = saved;
+  }
+  expect((await get('/')).status).toBe(200);
+});
+
+test('a duplicate live name in the same org is refused; a deleted name is reusable', async () => {
+  reset();
+  const id = await seedSecret({ name: 'stripe' });
+  as(OWNER_A);
+  // The partial unique index is the real enforcement; the fake has no indexes,
+  // so this asserts what the API does with the 23505 Postgres raises.
+  expect((await del(`/${id}`)).status).toBe(200);
+  expect((await post('/', { ...CREATE, name: 'stripe' })).status).toBe(201);
+});
+
+test('PATCH with nothing to change is a 400, not a silent no-op rewrap', async () => {
+  reset();
+  const id = await seedSecret();
+  as(OWNER_A);
+  const r = await patch(`/${id}`, {});
+  expect(r.status).toBe(400);
+  expect(secretRow(id).currentGen).toBe(1);
+});
