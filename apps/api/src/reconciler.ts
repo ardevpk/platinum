@@ -3111,6 +3111,14 @@ async function reconcileSnapshotBuilderRows(): Promise<void> {
 // undefined — clamp to a sane bounded ms value.
 export const PT_BUILD_STALL_TIMEOUT_MS = safeIntEnv('PT_BUILD_STALL_TIMEOUT_MS', 600_000, { min: 60_000, max: 6 * 3600_000 });
 
+// Case (B) above: how long a build may go with NO heartbeat at all on a live
+// host before it is considered abandoned. Deliberately 2x the wedged-child
+// grace — losing the heartbeat is a stronger signal than losing output (the
+// supervisor is gone, not just quiet), but a host-agent restart is a normal,
+// frequent event (32 in 8 days on prod), so give a restart room to resume
+// before declaring the build dead.
+export const PT_BUILD_ABANDON_TIMEOUT_MS = safeIntEnv('PT_BUILD_ABANDON_TIMEOUT_MS', 1_200_000, { min: 120_000, max: 12 * 3600_000 });
+
 // ENFORCEMENT GATE for the stall-detector (Phase-5 rollout control, 2026-07-23).
 // The redesigned detector distinguishes PROGRESS (build_last_output_at — stamped
 // only on defensible work: real output, cpu/io movement, or a legitimate paused-
@@ -3201,10 +3209,25 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
       JOIN ${hosts} h ON h.id = hc.host_id
      WHERE t.state = 'building'
        AND h.state <> 'lost'
-       AND t.build_last_heartbeat_at IS NOT NULL
-       AND t.build_last_heartbeat_at > NOW() - (${PT_BUILD_STALL_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL
        AND t.build_last_output_at IS NOT NULL
-       AND t.build_last_output_at < NOW() - (${PT_BUILD_STALL_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL
+       AND t.build_last_heartbeat_at IS NOT NULL
+       AND (
+         -- (A) WEDGED CHILD, LIVE SUPERVISOR. The agent is still heartbeating
+         -- for this build but the build itself has produced nothing: a hung
+         -- fetch, a runaway RUN. The original case.
+         (    t.build_last_heartbeat_at > NOW() - (${PT_BUILD_STALL_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL
+          AND t.build_last_output_at    < NOW() - (${PT_BUILD_STALL_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL)
+         -- (B) SUPERVISOR GONE, HOST ALIVE. The heartbeat itself stopped while
+         -- the host kept running — a host-agent restart (deploy, roll, crash)
+         -- killed the goroutine supervising this build. Case (A) skips it
+         -- because the heartbeat is not fresh; the host-loss reaper skips it
+         -- because the host is not lost. Nothing owned it, so a template sat in
+         -- 'building' indefinitely (measured 2026-07-29: 84 min and climbing,
+         -- and the matching host-side podman orphans were 4.0-6.3 DAYS old).
+         -- A longer grace than (A) so a brief restart blip cannot terminalize a
+         -- build that was about to resume reporting.
+         OR   t.build_last_heartbeat_at < NOW() - (${PT_BUILD_ABANDON_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL
+       )
        AND ${regionScope(sql`h.region`)}
      LIMIT 50
   `);
