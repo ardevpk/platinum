@@ -7,9 +7,10 @@ import {
 const cfg: Config = {
   stuckProvisioningMin: 3, hostSilentMin: 3, queueBacklogMin: 2,
   failedWindowMin: 5, failedCountThreshold: 5, diskFullPct: 90, recurringFailureCount: 20,
-  denialWindowMin: 10, denialCountThreshold: 1, webhookUrl: '',
+  denialWindowMin: 10, denialCountThreshold: 1,
+  ramAllocRatio: 0.8, ramTightFreeMb: 4096, webhookUrl: '',
 };
-const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0 };
+const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, ramTightHosts: 0 };
 
 describe('evaluate', () => {
   test('all-clear → no alerts', () => {
@@ -66,6 +67,26 @@ describe('evaluate', () => {
   // blanked host heartbeats past the scheduler's freshness gate) on a fleet at
   // 12% CPU. Every existing check watches infrastructure, so all eight read
   // healthy and the USER reported the outage to us. These lock the gap shut.
+  // 2026-07-28: a host sat past the RAM reserve for 260 minutes contributing zero
+  // placement capacity, and nothing paged until 71 customers had been refused —
+  // fullHosts only ever measured DISK. This is the leading indicator.
+  test('a host with no RAM headroom warns BEFORE anyone is refused', () => {
+    const a = evaluate({ ...zero, ramTightHosts: 1 }, cfg);
+    expect(a).toHaveLength(1);
+    expect(a[0].key).toBe('host_ram_tight');
+    expect(a[0].severity).toBe('warning');
+  });
+
+  test('RAM headroom is independent of the disk metric', () => {
+    // fullHosts (disk) stays 0 in the exact scenario that refused customers.
+    const a = evaluate({ ...zero, ramTightHosts: 2, fullHosts: 0 }, cfg);
+    expect(a.map(x => x.key)).toEqual(['host_ram_tight']);
+  });
+
+  test('ample RAM headroom stays silent', () => {
+    expect(evaluate({ ...zero, ramTightHosts: 0 }, cfg)).toHaveLength(0);
+  });
+
   test('a SINGLE refused user request is critical', () => {
     const a = evaluate({ ...zero, userFacingDenials: 1 }, cfg);
     expect(a).toHaveLength(1);
@@ -159,13 +180,14 @@ describe('probeDb / probeDbWithRetry', () => {
 describe('gather', () => {
   test('reports which checks failed without killing the run', async () => {
     // Order mirrors the checks array in gather(); userFacingDenials is last.
-    const sql = makeSql(['fail', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', { rows: [{ n: 4 }] }, { rows: [{ n: 7 }] }]);
+    const sql = makeSql(['fail', 'ok', 'ok', 'ok', 'ok', { rows: [{ n: 2 }] }, 'ok', 'ok', { rows: [{ n: 4 }] }, { rows: [{ n: 7 }] }]);
     const g = await gather(sql, cfg);
-    expect(g.total).toBe(9);
+    expect(g.total).toBe(10);
     expect(g.failed).toEqual(['stuckProvisioning']);
     expect(g.metrics.stuckProvisioning).toBe(0);
     expect(g.metrics.cordonedOrDiskCrit).toBe(4);
     expect(g.metrics.userFacingDenials).toBe(7);
+    expect(g.metrics.ramTightHosts).toBe(2);
   });
 
   test('a fulfilled-but-empty rowset marks the key failed instead of throwing', async () => {
