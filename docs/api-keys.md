@@ -94,7 +94,7 @@ Scopes limit what a key can touch. Only user-minted keys carry scopes. Dashboard
 | `templates` | Build and version templates — [templates](templates.md) | `read`, `write` |
 | `volumes` | Persistent disks to mount — [volumes](volumes.md) | `read`, `write` |
 | `apps` | Long-running deployments | `read`, `write` |
-| `secrets` | Organization secrets the egress proxy injects | `read`, `write`, `use` |
+| `secrets` | Organization secrets the egress proxy injects — [secrets](secrets.md) | `read`, `write`, `use` |
 
 | Scope token | Grants |
 |---|---|

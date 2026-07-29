@@ -33,6 +33,14 @@ from . import (
     serialize_network,
     _error_from_response,
     _DEFAULT_TIMEOUT,
+    # org secrets — one definition of the projections, shared with the sync
+    # client, so the two can never disagree about what is (never) returned.
+    _check_allow,
+    _secret_path,
+    _str,
+    _to_binding,
+    _to_secret,
+    _to_secret_page,
 )
 
 __all__ = ["AsyncPlatinum", "AsyncSandbox"]
@@ -58,6 +66,7 @@ class AsyncPlatinum:
         self.health = _AsyncHealth(self)
         self.webhooks = _AsyncWebhooks(self)
         self.volumes = _AsyncVolumes(self)
+        self.secrets = _AsyncSecrets(self)
 
     async def __aenter__(self) -> "AsyncPlatinum":
         return self
@@ -265,6 +274,73 @@ class _AsyncTemplates:
             {"id": tid, "name": name, "state": "building"},
             f"templates.build: template {tid} still building after {wait_ms}ms "
             f"(build continues server-side; poll templates.get('{tid}'))")
+
+
+class _AsyncSecrets:
+    """Org secrets — async twin of Platinum.secrets. Same contracts: the value
+    goes in once and is never returned, ``allow`` is exact hostnames only and
+    IS the security boundary, and editing the routing decision needs
+    ``secrets:use`` on top of ``secrets:write``."""
+
+    def __init__(self, client: "AsyncPlatinum"):
+        self._c = client
+
+    async def create(self, name: str, value: str, *, allow: List[str], headers: List[str],
+                     description: Optional[str] = None,
+                     on_echo: Optional[str] = None) -> dict[str, Any]:
+        body: Dict[str, Any] = {"name": name, "value": value,
+                                "allow": _check_allow(allow), "headers": headers}
+        if description is not None:
+            body["description"] = description
+        if on_echo is not None:
+            body["on_echo"] = on_echo
+        return _to_secret(await self._c.request("POST", "/v1/secrets", json=body))
+
+    async def list(self, *, limit: Optional[int] = None,
+                   cursor: Optional[str] = None) -> dict[str, Any]:
+        return _to_secret_page(await self._c.request("GET", "/v1/secrets",
+                                                     query={"limit": limit, "cursor": cursor}))
+
+    async def get(self, secret_id: str) -> dict[str, Any]:
+        raw = await self._c.request("GET", f"/v1/secrets/{_secret_path(secret_id)}")
+        out = _to_secret(raw)
+        bindings = (raw or {}).get("bindings") if isinstance(raw, dict) else None
+        out["bindings"] = [_to_binding(b) for b in bindings] if isinstance(bindings, list) else []
+        return out
+
+    async def update(self, secret_id: str, *, description: Optional[str] = None,
+                     allow: Optional[List[str]] = None, headers: Optional[List[str]] = None,
+                     on_echo: Optional[str] = None) -> dict[str, Any]:
+        body: Dict[str, Any] = {}
+        if description is not None:
+            body["description"] = description
+        if allow is not None:
+            body["allow"] = _check_allow(allow)
+        if headers is not None:
+            body["headers"] = headers
+        if on_echo is not None:
+            body["on_echo"] = on_echo
+        return _to_secret(await self._c.request(
+            "PATCH", f"/v1/secrets/{_secret_path(secret_id)}", json=body))
+
+    async def rotate(self, secret_id: str, value: str) -> dict[str, Any]:
+        return _to_secret(await self._c.request(
+            "POST", f"/v1/secrets/{_secret_path(secret_id)}/versions", json={"value": value}))
+
+    async def delete(self, secret_id: str) -> dict[str, Any]:
+        r = await self._c.request("DELETE", f"/v1/secrets/{_secret_path(secret_id)}")
+        r = r if isinstance(r, dict) else {}
+        return {"id": _str(r.get("id")) or secret_id, "name": _str(r.get("name")),
+                "deleted": r.get("deleted") is not False,
+                "value_erased": r.get("value_erased") is True}
+
+    async def bind(self, sandbox_id: str, secret: str, env_name: str) -> dict[str, Any]:
+        return _to_binding(await self._c.request("POST", "/v1/secrets/bindings", json={
+            "sandbox_id": sandbox_id, "secret": secret, "env_name": env_name}))
+
+    async def unbind(self, binding_id: str) -> dict[str, Any]:
+        return _to_binding(await self._c.request(
+            "DELETE", f"/v1/secrets/bindings/{_secret_path(binding_id)}"))
 
 
 class _AsyncRegions:

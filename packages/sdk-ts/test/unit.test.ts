@@ -475,3 +475,149 @@ describe('signal / timeout ownership (C3)', () => {
     expect(Date.now() - started).toBeLessThan(2000);
   });
 });
+
+describe('secrets', () => {
+  const SECRET = {
+    id: 'sec_01J', name: 'stripe', description: 'live key', current_gen: 3,
+    allow: ['api.stripe.com'], headers: ['authorization'], on_echo: 'block',
+    created_at: '2026-07-29T00:00:00.000Z', created_by: 'usr_1', last_used_at: null,
+  };
+  const BINDING = {
+    id: 'sb_01J', sandbox_id: 'sbx_1', secret_id: 'sec_01J', env_name: 'STRIPE',
+    created_at: '2026-07-29T00:00:00.000Z', revoked_at: null,
+  };
+
+  test('create posts name/value/allow/headers and returns metadata', async () => {
+    const { dn, calls } = client(() => json(201, SECRET));
+    const s = await dn.secrets.create({
+      name: 'stripe', value: 'sk_live_x', allow: ['api.stripe.com'], headers: ['authorization'],
+    });
+    expect(calls[0].method).toBe('POST');
+    expect(calls[0].url.pathname).toBe('/v1/secrets');
+    expect(JSON.parse(calls[0].body!)).toEqual({
+      name: 'stripe', value: 'sk_live_x', allow: ['api.stripe.com'], headers: ['authorization'],
+    });
+    expect(s.name).toBe('stripe');
+    expect(s.current_gen).toBe(3);
+  });
+
+  test('optional create fields are omitted when unset', async () => {
+    const { dn, calls } = client(() => json(201, SECRET));
+    await dn.secrets.create({ name: 'a', value: 'v', allow: ['h.example.com'], headers: ['x-key'] });
+    const body = JSON.parse(calls[0].body!);
+    expect('description' in body).toBe(false);
+    expect('on_echo' in body).toBe(false);
+  });
+
+  test('a wildcard allow entry is refused before the request goes out', async () => {
+    const { dn, calls } = client(() => json(201, SECRET));
+    for (const bad of ['*.s3.amazonaws.com', '*', 'api.*.com']) {
+      let err: unknown;
+      try { await dn.secrets.create({ name: 'a', value: 'v', allow: [bad], headers: ['x'] }); } catch (e) { err = e; }
+      expect(err).toBeInstanceOf(PlatinumError);
+      expect((err as PlatinumError).code).toBe('wildcard_allow_forbidden');
+    }
+    // update() guards the same field for the same reason
+    let err: unknown;
+    try { await dn.secrets.update('sec_01J', { allow: ['*.r2.dev'] }); } catch (e) { err = e; }
+    expect((err as PlatinumError).code).toBe('wildcard_allow_forbidden');
+    expect(calls.length).toBe(0);                       // nothing ever hit the wire
+  });
+
+  test('an empty allow list is refused (a secret with no destination is unspendable)', async () => {
+    const { dn, calls } = client(() => json(201, SECRET));
+    let err: unknown;
+    try { await dn.secrets.create({ name: 'a', value: 'v', allow: [], headers: ['x'] }); } catch (e) { err = e; }
+    expect((err as PlatinumError).code).toBe('invalid_allow');
+    expect(calls.length).toBe(0);
+  });
+
+  test('list normalizes both page shapes to { items, total, cursor }', async () => {
+    const wire = client(() => json(200, { rows: [SECRET], next_cursor: 'sec_01H', limit: 50 }));
+    const a = await wire.dn.secrets.list({ limit: 2, cursor: 'sec_01K' });
+    expect(wire.calls[0].url.searchParams.get('limit')).toBe('2');
+    expect(wire.calls[0].url.searchParams.get('cursor')).toBe('sec_01K');
+    expect(a.items.map((s) => s.id)).toEqual(['sec_01J']);
+    expect(a.cursor).toBe('sec_01H');
+
+    const contract = client(() => json(200, { items: [SECRET], total: 1, cursor: null }));
+    const b = await contract.dn.secrets.list();
+    expect(b.items.length).toBe(1);
+    expect(b.total).toBe(1);
+    expect(b.cursor).toBeNull();
+  });
+
+  test('get returns metadata plus bindings; rotate/update/delete/bind/unbind hit the right routes', async () => {
+    const { dn, calls } = client((c) => {
+      if (c.url.pathname === '/v1/secrets/sec_01J' && c.method === 'GET') return json(200, { ...SECRET, bindings: [BINDING] });
+      if (c.url.pathname === '/v1/secrets/sec_01J' && c.method === 'DELETE') return json(200, { id: 'sec_01J', name: 'stripe', deleted: true, value_erased: true });
+      if (c.url.pathname === '/v1/secrets/bindings') return json(201, BINDING);
+      if (c.url.pathname === '/v1/secrets/bindings/sb_01J') return json(200, { ...BINDING, revoked_at: '2026-07-29T01:00:00.000Z' });
+      return json(200, SECRET);
+    });
+
+    const detail = await dn.secrets.get('sec_01J');
+    expect(detail.bindings.map((b) => b.env_name)).toEqual(['STRIPE']);
+
+    await dn.secrets.rotate('sec_01J', 'sk_live_new');
+    expect(calls[1].method).toBe('POST');
+    expect(calls[1].url.pathname).toBe('/v1/secrets/sec_01J/versions');
+    expect(JSON.parse(calls[1].body!)).toEqual({ value: 'sk_live_new' });
+
+    await dn.secrets.update('sec_01J', { description: 'd', headers: ['x-api-key'] });
+    expect(calls[2].method).toBe('PATCH');
+    expect(JSON.parse(calls[2].body!)).toEqual({ description: 'd', headers: ['x-api-key'] });
+
+    const del = await dn.secrets.delete('sec_01J');
+    expect(del.value_erased).toBe(true);
+
+    const b = await dn.secrets.bind({ sandbox_id: 'sbx_1', secret: 'stripe', env_name: 'STRIPE' });
+    expect(JSON.parse(calls[4].body!)).toEqual({ sandbox_id: 'sbx_1', secret: 'stripe', env_name: 'STRIPE' });
+    expect(b.id).toBe('sb_01J');
+
+    const u = await dn.secrets.unbind('sb_01J');
+    expect(calls[5].method).toBe('DELETE');
+    expect(u.revoked_at).toBe('2026-07-29T01:00:00.000Z');
+  });
+
+  test('ids are encoded into ONE path segment', async () => {
+    const { dn, calls } = client(() => json(200, SECRET));
+    await dn.secrets.get('sec_x/../sandboxes');
+    expect(calls[0].url.pathname).toBe('/v1/secrets/sec_x%2F..%2Fsandboxes');
+  });
+
+  // The product guarantee, pinned at the client boundary: no method on this
+  // SDK can hand a caller a secret value, even when the response body carries
+  // one. Any new secrets method must appear here.
+  test('NO method returns a value, a placeholder, or a ciphertext — even if the API sends one', async () => {
+    const POISON = {
+      value: 'sk_live_LEAKED', secret_value: 'sk_live_LEAKED', plaintext: 'sk_live_LEAKED',
+      placeholder: 'pt_secret_0123456789ABCDEFGHJKMNPQRS', value_enc: { v: 2, c: 'sk_live_LEAKED' },
+    };
+    const { dn } = client((c) => {
+      if (c.url.pathname === '/v1/secrets' && c.method === 'GET') return json(200, { rows: [{ ...SECRET, ...POISON }], next_cursor: null });
+      if (c.url.pathname.startsWith('/v1/secrets/bindings')) return json(200, { ...BINDING, ...POISON });
+      if (c.method === 'GET') return json(200, { ...SECRET, ...POISON, bindings: [{ ...BINDING, ...POISON }] });
+      return json(200, { ...SECRET, ...POISON });
+    });
+
+    const results: unknown[] = [
+      await dn.secrets.create({ name: 'a', value: 'sk_live_LEAKED', allow: ['h.example.com'], headers: ['x'] }),
+      await dn.secrets.list(),
+      await dn.secrets.get('sec_01J'),
+      await dn.secrets.update('sec_01J', { description: 'd' }),
+      await dn.secrets.rotate('sec_01J', 'sk_live_LEAKED'),
+      await dn.secrets.delete('sec_01J'),
+      await dn.secrets.bind({ sandbox_id: 'sbx_1', secret: 'stripe', env_name: 'STRIPE' }),
+      await dn.secrets.unbind('sb_01J'),
+    ];
+    for (const r of results) {
+      const dump = JSON.stringify(r);
+      expect(dump).not.toContain('sk_live_LEAKED');
+      expect(dump).not.toContain('pt_secret_');
+      for (const k of ['value', 'secret_value', 'plaintext', 'placeholder', 'value_enc']) {
+        expect(Object.keys(r as object)).not.toContain(k);
+      }
+    }
+  });
+});
