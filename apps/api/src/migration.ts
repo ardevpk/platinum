@@ -17,7 +17,6 @@ import { db } from './db/client';
 import { sandboxes, hosts, hostCommands, volumes } from './db/schema';
 import { eq, sql, and, isNull } from 'drizzle-orm';
 import { enqueueHostCommand } from './hostCommandPolicy';
-import { storedPolicy, toHostPayload } from './api/network';
 import { publicRegionForDatacenter } from './regions';
 
 export type MigrateOpts = { targetHostId: string; keepStopped?: boolean };
@@ -328,16 +327,16 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, sandboxId));
     // FMEA G5 (security): the target VM gets a FRESH TAP, which defaults to
     // ALLOW-all egress. A sandbox with a locked-down policy must NOT silently
-    // regain open egress across a host move.
-    //
-    // Carried IN the start command rather than sent after it: the host applies
-    // the policy to the TAP before cloud-hypervisor runs, so the migrated guest
-    // never has a moment of unfiltered egress. The previous follow-up command
-    // left exactly that window open, and swallowed its own failures.
-    const netPolicy = storedPolicy(sbx);
+    // regain open egress across a host move. enqueueHostCommand splices the
+    // stored policy into every fresh-TAP op (hostCommandPolicy.ts), so it is
+    // carried IN this start command rather than sent after it: the host applies
+    // it to the TAP before cloud-hypervisor runs and the migrated guest never
+    // has a moment of unfiltered egress. A follow-up command would leave exactly
+    // that window open — and the ROLLBACK start below, which had no such
+    // follow-up at all, brought the sandbox back on the source wide open.
     await enqueueHostCommand({
       hostId: tgt.id, sandboxId, op: 'sandbox.start',
-      payload: { sandboxId, ...(netPolicy ? { egress: toHostPayload(sandboxId, netPolicy) } : {}) },
+      payload: { sandboxId },
     });
     if (!await waitState(sandboxId, 'running', 30000)) throw new Error('start on target did not complete');
   } else if (!startedRunning) {

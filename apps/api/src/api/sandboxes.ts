@@ -8,7 +8,7 @@ import { egressCidrList } from './egressCidr';
 import { createHash } from 'node:crypto';
 import {
   normalizeNetwork, policyFromLegacy, toHostPayload, toPublicView,
-  storedPolicy, egressPayload, type NetworkPolicy,
+  storedPolicy, inheritedNetworkMetadata, type NetworkPolicy,
 } from './network';
 import { db } from '../db/client';
 import { sandboxes, templates, hosts, snapshots, volumes, sandboxIdempotencyKeys } from '../db/schema';
@@ -2724,11 +2724,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       sidecarS3Key:      fresh!.snapRefsSidecarKey ?? '',
       s3Bucket:          fresh!.snapRefsBucket ?? '',
     } : null;
+    // The stored egress policy is spliced in by enqueueHostCommand — sandbox.start
+    // is classified fresh-TAP (hostCommandPolicy.ts). The host rebuilds the TAP
+    // from scratch here, taking the per-sandbox nft chain with it.
     await enqueueHostCommand({
       hostId: fresh!.hostId!,
       sandboxId: id,
       op: 'sandbox.start',
-      payload: { sandboxId: id, ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}), ...egressPayload(id, fresh!) },
+      payload: { sandboxId: id, ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
     });
     await audit(auth, 'sandbox.start', id, c);
     const finalState = await maybeWait(c, id, 'starting');
@@ -3127,7 +3130,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       state: 'resuming',
       cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
       vsockCid: cid,
-      metadata: { clonedFrom: id, snapshotId: snapId },
+      // A clone INHERITS the parent's egress policy — see inheritedNetworkMetadata.
+      // Written to the child's own row (not just the clone command) so the child is
+      // honest to GET /:id/network and replays it on every later transition of its
+      // own. sandbox.clone is fresh-TAP, so enqueueHostCommand reads it back off
+      // this row and carries it to the host.
+      metadata: { clonedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },
     }));
 
     const [tpl2] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
@@ -3229,7 +3237,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       language: sbx.language ?? null,
       envVars: (sbx as any).envVars ?? {},
       lastActivityAt: new Date(),
-      metadata: { forkedFrom: id, snapshotId: snapId },
+      // A fork INHERITS the parent's egress policy, same rule and same reasons as
+      // /clone above (the fork boots from the parent's memory image, so a
+      // locked-down parent must not be able to mint an open child).
+      metadata: { forkedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },
     }));
     const [tpl3] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
     await enqueueHostCommand({
@@ -3479,7 +3490,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             try {
               await migrateSandbox(id, { targetHostId: sched.hostId, keepStopped: true });
               await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, id));
-              await enqueueHostCommand({ hostId: sched.hostId, sandboxId: id, op: 'sandbox.start', payload: { sandboxId: id, ...egressPayload(id, sbx) } });
+              await enqueueHostCommand({ hostId: sched.hostId, sandboxId: id, op: 'sandbox.start', payload: { sandboxId: id } });
             } catch (e: any) {
               console.warn(`[resume] async migrate+start ${id}: ${e?.message ?? e}`);
               await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id)).catch(() => {});
@@ -3505,9 +3516,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       sidecarS3Key:      fresh!.snapRefsSidecarKey ?? '',
       s3Bucket:          fresh!.snapRefsBucket ?? '',
     } : null;
+    // Egress policy replay: spliced in by enqueueHostCommand (fresh-TAP op).
     await enqueueHostCommand({
       hostId: fresh!.hostId!, sandboxId: id, op: 'sandbox.start',
-      payload: { sandboxId: id, ...(snapRefs ? { snapRefs } : {}), ...egressPayload(id, fresh!) },
+      payload: { sandboxId: id, ...(snapRefs ? { snapRefs } : {}) },
     });
     await audit(auth, 'sandbox.resume', id, c);
     const finalState = await maybeWait(c, id, 'starting');

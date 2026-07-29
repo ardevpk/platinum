@@ -1,0 +1,278 @@
+// Egress-policy replay on every fresh-TAP host command.
+//
+// THE BUG THIS FENCES: a per-sandbox egress policy lives in
+// `sandboxes.metadata.network` and is enforced by a per-sandbox nft chain keyed
+// on the sandbox's TAP. The host's teardownTAP deletes that chain along with
+// the interface, so every transition that hands the sandbox a NEW TAP has to
+// carry the policy in the command payload. Any that doesn't returns a
+// locked-down sandbox to fully open egress — silently, while the control plane
+// keeps reporting the restrictive policy.
+//
+// It was carried by hand at three call sites out of a dozen. /restore, /clone,
+// /fork, /resize, restore-from-backup, the migration ROLLBACK, and the
+// reconciler's failover + restore-retry all shipped without it.
+//
+// The fix is structural, so the tests are too. Rather than assert "these N call
+// sites remember", they assert the two properties that make forgetting
+// impossible:
+//   1. enqueueHostCommand splices the policy in itself, for every op classified
+//      fresh-TAP. No call site has to know.
+//   2. OP_TAP_CLASS is exhaustive over every op the CP enqueues, checked by
+//      scanning the source — a new op is a test failure until it is classified
+//      — and an unclassified op is treated as fresh-TAP anyway (fail closed).
+//
+// Run: cd apps/api && bun test src/hostCommandPolicy.freshtap.test.ts
+import { test, expect, describe, mock, beforeEach } from 'bun:test';
+import { readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+
+// ── stub DB ─────────────────────────────────────────────────────────────────
+// `execute` answers the sandbox-row lookup; `insert().values()` captures the
+// row that would have gone into host_commands.
+let sbxRow: { metadata: unknown } | null = null;
+let lookups = 0;
+let enqueued: any = null;
+
+const stubDb = {
+  execute: async (_q: unknown) => { lookups++; return sbxRow ? [sbxRow] : []; },
+  insert: (_t: unknown) => ({ values: async (v: any) => { enqueued = v; } }),
+};
+mock.module('./db/client', () => ({ db: stubDb }));
+
+const { enqueueHostCommand, OP_TAP_CLASS, isFreshTapOp, policyFor } = await import('./hostCommandPolicy');
+const { normalizeNetwork, toHostPayload, ALL_TRAFFIC } = await import('./api/network');
+
+const LOCKED = normalizeNetwork({ allowInternetAccess: false })!;
+const WIRE = toHostPayload('sbx_1', LOCKED);
+
+beforeEach(() => { sbxRow = { metadata: { network: LOCKED } }; lookups = 0; enqueued = null; });
+
+const enqueue = async (op: string, payload: any = { sandboxId: 'sbx_1' }, tx?: any) =>
+  enqueueHostCommand({ hostId: 'h1', sandboxId: 'sbx_1', op, payload }, tx);
+
+// ── 1. the replay itself ────────────────────────────────────────────────────
+
+const FRESH_TAP_OPS = Object.entries(OP_TAP_CLASS)
+  .filter(([, k]) => k === 'fresh-tap').map(([op]) => op);
+
+describe('every fresh-TAP op carries the stored policy', () => {
+  // One test per op, named after it, so a regression names the broken path.
+  for (const op of FRESH_TAP_OPS) {
+    test(op, async () => {
+      await enqueue(op);
+      expect(enqueued.payload.egress).toEqual(WIRE);
+      // Deny-all really made it onto the wire — not just "some egress key".
+      expect(enqueued.payload.egress.deny).toEqual([ALL_TRAFFIC]);
+      expect(enqueued.payload.egress.mode).toBe('deny'); // legacy view for un-rolled hosts
+    });
+  }
+
+  test('the ops the audit found bare are all covered', () => {
+    // The concrete paths that shipped without a policy, by the op each enqueues:
+    //   POST /:id/restore              → sandbox.restore
+    //   POST /:id/clone                → sandbox.clone
+    //   POST /:id/fork                 → sandbox.clone
+    //   POST /:id/resize (cold boot)   → sandbox.resize_boot
+    //   POST /:id/restore-from-backup  → sandbox.restore_from_backup
+    //   migrateSandbox rollback        → sandbox.start
+    //   reconciler failover + retries  → sandbox.restore_from_backup / sandbox.create
+    for (const op of ['sandbox.restore', 'sandbox.clone', 'sandbox.resize_boot',
+                      'sandbox.restore_from_backup', 'sandbox.start', 'sandbox.create']) {
+      expect(isFreshTapOp(op), `${op} must be classified fresh-TAP`).toBe(true);
+    }
+  });
+
+  test('the payload the caller built is preserved alongside the policy', async () => {
+    await enqueue('sandbox.start', { sandboxId: 'sbx_1', snapRefs: { memManifestKey: 'k' } });
+    expect(enqueued.payload.snapRefs).toEqual({ memManifestKey: 'k' });
+    expect(enqueued.payload.sandboxId).toBe('sbx_1');
+    expect(enqueued.payload.egress).toEqual(WIRE);
+  });
+
+  test('a legacy {mode,cidrs} row is replayed as the canonical policy', async () => {
+    sbxRow = { metadata: { egress: { mode: 'deny', cidrs: ['1.1.1.1/32'] } } };
+    await enqueue('sandbox.restore');
+    expect(enqueued.payload.egress.deny).toEqual([ALL_TRAFFIC]);
+    expect(enqueued.payload.egress.allow).toEqual(['1.1.1.1/32']);
+  });
+
+  test('a sandbox with NO policy gets no egress key at all', async () => {
+    // Not an empty policy: an `egress` carrying empty lists would flush the
+    // chain on the host, which is a different (and wrong) instruction.
+    sbxRow = { metadata: { clonedFrom: 'sbx_0' } };
+    await enqueue('sandbox.start');
+    expect(enqueued.payload).toEqual({ sandboxId: 'sbx_1' });
+    expect('egress' in enqueued.payload).toBe(false);
+  });
+
+  test('a row that has vanished mid-flight enqueues without inventing a policy', async () => {
+    sbxRow = null;
+    await enqueue('sandbox.start');
+    expect(enqueued.payload).toEqual({ sandboxId: 'sbx_1' });
+  });
+
+  test('an explicit caller-supplied policy is left untouched', async () => {
+    // POST /v1/sandboxes applies the REQUEST's policy at create time; its bytes
+    // are authoritative and must not be second-guessed from the row.
+    const mine = toHostPayload('sbx_1', normalizeNetwork({ network: { denyOut: ['9.9.9.9/32'] } })!);
+    await enqueue('sandbox.create', { sandboxId: 'sbx_1', egress: mine });
+    expect(enqueued.payload.egress).toEqual(mine);
+    expect(lookups).toBe(0); // and no pointless read
+  });
+
+  test('the lookup runs on the caller\'s transaction, not a second connection', async () => {
+    // POST /v1/sandboxes inserts the sandbox row and enqueues in ONE tx: reading
+    // off `db` would miss the policy it just wrote.
+    let txLookups = 0;
+    const tx = {
+      execute: async () => { txLookups++; return [{ metadata: { network: LOCKED } }]; },
+      insert: () => ({ values: async (v: any) => { enqueued = v; } }),
+    };
+    await enqueue('sandbox.create', { sandboxId: 'sbx_1' }, tx);
+    expect(txLookups).toBe(1);
+    expect(lookups).toBe(0);
+    expect(enqueued.payload.egress).toEqual(WIRE);
+  });
+
+  test('a DB failure fails the enqueue instead of booting the sandbox open', async () => {
+    const boom = {
+      execute: async () => { throw new Error('connection reset'); },
+      insert: () => ({ values: async () => { enqueued = 'INSERTED'; } }),
+    };
+    await expect(enqueue('sandbox.start', { sandboxId: 'sbx_1' }, boom)).rejects.toThrow('connection reset');
+    expect(enqueued).toBeNull(); // nothing queued — a start that can't prove the policy doesn't run
+  });
+});
+
+describe('no-TAP ops are left alone', () => {
+  for (const op of ['sandbox.stop', 'sandbox.delete', 'sandbox.exec', 'sandbox.snapshot',
+                    'sandbox.archive', 'sandbox.unarchive', 'sandbox.backup', 'sandbox.egress_policy']) {
+    test(op, async () => {
+      await enqueue(op);
+      expect('egress' in enqueued.payload).toBe(false);
+      // No sandbox lookup either: sandbox.exec is a hot path and must not grow
+      // a query per call.
+      expect(lookups).toBe(0);
+    });
+  }
+
+  test('host-scoped commands (sandboxId null) never look a sandbox up', async () => {
+    await enqueueHostCommand({ hostId: 'h1', sandboxId: null, op: 'template.build_from_spec', payload: { name: 't' } });
+    expect(lookups).toBe(0);
+    expect(enqueued.payload).toEqual({ name: 't' });
+  });
+});
+
+// ── 2. the guarantee: a new op cannot silently forget ───────────────────────
+
+describe('OP_TAP_CLASS is exhaustive and fails closed', () => {
+  test('an UNCLASSIFIED op is treated as fresh-TAP and gets the policy', async () => {
+    // The fail-closed default. A superfluous `egress` field is inert on the
+    // host (its payload structs ignore unknown JSON keys); a missing one is a
+    // live security hole. So the unknown case picks the harmless mistake.
+    expect(OP_TAP_CLASS['sandbox.teleport']).toBeUndefined();
+    expect(isFreshTapOp('sandbox.teleport')).toBe(true);
+    await enqueue('sandbox.teleport');
+    expect(enqueued.payload.egress).toEqual(WIRE);
+  });
+
+  test('every op with a queue policy is also classified for TAP', () => {
+    // policyFor's table and this one describe the same op universe; drift
+    // between them is how an op gets half-registered.
+    const POLICY_OPS = Object.keys(
+      (readFileSync(join(import.meta.dir, 'hostCommandPolicy.ts'), 'utf8')
+        .match(/'[a-z0-9_.\-]+':\s*\{ visibilityTimeoutS/g) ?? [])
+        .reduce((acc: any, s: string) => (acc[s.split("'")[1]] = 1, acc), {}),
+    );
+    expect(POLICY_OPS.length).toBeGreaterThan(30); // the scan found the table
+    for (const op of POLICY_OPS) {
+      expect(OP_TAP_CLASS[op], `${op} has a queue policy but no TAP classification`).toBeDefined();
+    }
+    expect(policyFor('sandbox.start').visibilityTimeoutS).toBe(180); // scan sanity
+  });
+
+  test('every op enqueued anywhere in the source is classified', () => {
+    // THE GUARD. Scans every enqueueHostCommand call site in apps/api/src and
+    // requires its op to be listed in OP_TAP_CLASS. Adding a new host op — a
+    // fresh-TAP one above all — fails here until somebody has decided, in
+    // writing, whether it needs the policy.
+    const found = new Set<string>();
+    for (const file of sources()) {
+      const src = readFileSync(file, 'utf8');
+      for (let i = src.indexOf('enqueueHostCommand('); i !== -1; i = src.indexOf('enqueueHostCommand(', i + 1)) {
+        const m = /\bop:\s*([^\n]+)/.exec(src.slice(i, i + 900));
+        if (!m) continue;
+        // Handles `op: 'x'` and the ternary form `op: cond ? 'a' : 'b'`.
+        // A computed op (`op: row.op as string`) yields no literal and is
+        // skipped — it re-enqueues an op that was classified when first queued.
+        for (const lit of m[1].match(/'[^']+'|"[^"]+"/g) ?? []) found.add(lit.slice(1, -1));
+      }
+    }
+    // The scanner works (a broken one would pass this test vacuously).
+    expect(found.size).toBeGreaterThan(20);
+    for (const op of ['sandbox.create', 'sandbox.restore_clone', 'sandbox.start', 'sandbox.restore',
+                      'sandbox.clone', 'sandbox.resize_boot', 'sandbox.restore_from_backup', 'sandbox.stop']) {
+      expect(found.has(op), `scanner missed ${op}`).toBe(true);
+    }
+    for (const op of [...found]) {
+      expect(OP_TAP_CLASS[op],
+        `host op '${op}' is enqueued but not classified in OP_TAP_CLASS (hostCommandPolicy.ts). ` +
+        `If it boots a guest it is fresh-TAP and MUST replay the egress policy.`).toBeDefined();
+    }
+  });
+
+  test('the replay has exactly one implementation', () => {
+    // egressPayload is the splice. If a call site starts hand-rolling it again
+    // the centralization has been undone and the next op will forget.
+    const callers = sources()
+      .filter((f) => /egressPayload/.test(readFileSync(f, 'utf8')))
+      .map((f) => f.slice(API_ROOT.length + 1));
+    expect(callers.sort()).toEqual(['src/api/network.ts', 'src/hostCommandPolicy.ts']);
+  });
+});
+
+// ── 3. clone / fork inherit the parent's policy ─────────────────────────────
+
+describe('clone and fork inherit the parent policy at row-insert time', () => {
+  // A clone/fork mints a NEW row with NEW metadata, so there is nothing on it
+  // to replay — the policy has to be copied from the parent when the row is
+  // written. Written to the ROW (not just the clone command) so the child is
+  // honest to GET /:id/network and replays it on its own later transitions.
+  // The semantics are unit-tested in api/network.test.ts; here: the wiring.
+  const SBX = readFileSync(join(import.meta.dir, 'api', 'sandboxes.ts'), 'utf8');
+
+  test('the clone row copies the parent policy', () => {
+    expect(/metadata:\s*\{\s*clonedFrom:[^}]*inheritedNetworkMetadata\(sbx\)/.test(SBX),
+      'the /clone insert must spread inheritedNetworkMetadata(sbx) into the child metadata').toBe(true);
+  });
+
+  test('the fork row copies the parent policy', () => {
+    expect(/metadata:\s*\{\s*forkedFrom:[^}]*inheritedNetworkMetadata\(sbx\)/.test(SBX),
+      'the /fork insert must spread inheritedNetworkMetadata(sbx) into the child metadata').toBe(true);
+  });
+
+  test('a child row then replays it like any other sandbox', async () => {
+    // End-to-end of the two halves: parent policy → child metadata → the
+    // sandbox.clone command the child boots from.
+    const { inheritedNetworkMetadata } = await import('./api/network');
+    sbxRow = { metadata: { clonedFrom: 'sbx_0', snapshotId: 'snap_0', ...inheritedNetworkMetadata({ metadata: { network: LOCKED } }) } };
+    await enqueue('sandbox.clone', { sourceSandboxId: 'sbx_0', sandboxId: 'sbx_1' });
+    expect(enqueued.payload.egress).toEqual(WIRE);
+  });
+});
+
+/** Every non-test .ts the control plane ships — the same two roots CI's test
+ *  globs use (tests.yml api-unit / api-int), so a host command enqueued from a
+ *  cron script is scanned too. */
+const API_ROOT = join(import.meta.dir, '..');
+const sources = () => ['src', 'scripts'].flatMap((r) => walk(join(API_ROOT, r)));
+
+function walk(dir: string): string[] {
+  const out: string[] = [];
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const p = join(dir, e.name);
+    if (e.isDirectory()) { if (e.name !== 'node_modules') out.push(...walk(p)); }
+    else if (e.name.endsWith('.ts') && !e.name.includes('.test.')) out.push(p);
+  }
+  return out;
+}
