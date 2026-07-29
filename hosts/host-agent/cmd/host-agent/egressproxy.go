@@ -71,6 +71,17 @@ const (
 	idleTimeout = 120 * time.Second
 )
 
+// maxInformationalResponses bounds how many 1xx responses the proxy will read
+// past while waiting for the final response to one request.
+//
+// Real traffic sends at most a couple: a 100 Continue answering an Expect:,
+// and/or one or two 103 Early Hints from a CDN. Eight is several times that,
+// and it is the difference between "an origin that never sends a final
+// response ties up one request" and "it ties up the connection for as long as
+// it cares to keep talking". Nothing is retained across an iteration, so the
+// bound is on time, not memory.
+const maxInformationalResponses = 8
+
 // ── policy registry ─────────────────────────────────────────────────────────
 
 // proxyReg maps a sandbox's guest IP to the policy in force for it. Written by
@@ -483,9 +494,12 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 			closeUp()
 			return
 		}
-		resp, err := http.ReadResponse(upBr, req)
+		resp, err := readFinalResponse(bw, upBr, req)
 		if err != nil {
 			closeUp()
+			// If the failure was writing to the GUEST, this 502 goes nowhere —
+			// bw's error is sticky and the flush is a no-op. Harmless, and worth
+			// not branching for.
 			writeProxyError(bw, http.StatusBadGateway, "upstream read failed: "+err.Error())
 			return
 		}
@@ -509,6 +523,109 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 			return
 		}
 	}
+}
+
+// readFinalResponse reads the response to req, reading PAST any 1xx
+// informational responses that precede the final one.
+//
+// ── Why this loop has to exist here ─────────────────────────────────────────
+// http.ReadResponse returns whatever message is next on the wire, 1xx
+// included: the loop that hides informational responses from ordinary Go
+// clients lives in net/http.Transport, not in ReadResponse. Without this, a
+// `100 Continue` (an origin answering a guest's Expect:) or a `103 Early
+// Hints` (ordinary CDN traffic) would be handed back as THE response while
+// the real one stayed queued on upBr — and every later response on this
+// kept-alive connection would be off by one, answering request N with the
+// response to request N-1. Both requests belong to the same guest, so today
+// that is a correctness bug rather than a leak; it stops being only that the
+// moment responses are handled differently from one another.
+//
+// ── Forwarded, not swallowed ────────────────────────────────────────────────
+// Each 1xx is written through to the guest. Three reasons, in order of weight:
+//
+//  1. It is what the guest would see anyway. handleTLS splices a connection
+//     with no transform rule, byte for byte, with nothing parsed — so the same
+//     guest talking to the same origin gets the raw 1xx on that path. A guest
+//     cannot tell which path it is on, so the two must not disagree.
+//  2. 100-continue means something. A guest that sent Expect: 100-continue is
+//     waiting for the 100 before it sends its body; swallowing it strands that
+//     request until the client's own expect timeout fires.
+//  3. RFC 9110 §15.2: a proxy MUST forward a 1xx unless it generated the
+//     Expect itself. This proxy never adds one — it only relays the guest's.
+//
+// Two things are deliberately NOT relayed verbatim. The framing headers are
+// stripped, because a 1xx carries no body and this loop consumes none, so
+// passing on a Content-Length or Transfer-Encoding from one would hand the
+// guest's parser exactly the desync this function exists to prevent. And
+// nothing is forwarded to an HTTP/1.0 guest, which has no way to parse a
+// non-final response (§15.2 again).
+//
+// 101 is NOT skipped: it is 1xx by number only. It is terminal, it hands the
+// connection to another protocol, and pumpHTTP splices on it.
+func readFinalResponse(bw *bufio.Writer, upBr *bufio.Reader, req *http.Request) (*http.Response, error) {
+	for n := 0; ; n++ {
+		resp, err := http.ReadResponse(upBr, req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode/100 != 1 || resp.StatusCode == http.StatusSwitchingProtocols {
+			return resp, nil
+		}
+		// A 1xx has no body; ReadResponse gives it http.NoBody regardless of
+		// what the origin claimed, so upBr is already positioned at the start of
+		// the next message.
+		resp.Body.Close()
+		if n >= maxInformationalResponses {
+			return nil, fmt.Errorf("upstream sent more than %d informational (1xx) responses", maxInformationalResponses)
+		}
+		if !req.ProtoAtLeast(1, 1) {
+			continue
+		}
+		if err := writeInformational(bw, resp); err != nil {
+			return nil, err
+		}
+	}
+}
+
+// writeInformational relays one 1xx to the guest.
+//
+// Written by hand rather than through resp.Write, which is built for final
+// responses: on a request whose method was POST/PUT/PATCH it synthesises a
+// `Content-Length: 0` onto the message, which is precisely the framing claim
+// a 1xx must not carry. Flushed immediately — an early hint or a continue that
+// arrives batched behind the final response is worth nothing.
+func writeInformational(bw *bufio.Writer, resp *http.Response) error {
+	status := resp.Status // ReadResponse keeps the code in it: "103 Early Hints"
+	if strings.TrimSpace(status) == "" {
+		status = strconv.Itoa(resp.StatusCode)
+	}
+	if !strings.Contains(status, " ") {
+		// ReadResponse accepts a status line with no reason phrase; RFC 9112 §4
+		// makes the phrase optional but not the space before it. Relaying what
+		// arrived would hand a stricter guest a malformed status line.
+		status += " "
+	}
+	if _, err := fmt.Fprintf(bw, "HTTP/1.1 %s\r\n", status); err != nil {
+		return err
+	}
+	h := resp.Header.Clone()
+	if h == nil {
+		h = http.Header{}
+	}
+	h.Del("Content-Length")
+	h.Del("Transfer-Encoding")
+	// Hop-by-hop, and it is this proxy — not the origin — that owns the guest
+	// socket's lifetime.
+	h.Del("Connection")
+	// Header.Write collapses CR/LF in values, so a hostile origin cannot inject
+	// a second message into the guest's stream through an early hint.
+	if err := h.Write(bw); err != nil {
+		return err
+	}
+	if _, err := bw.WriteString("\r\n"); err != nil {
+		return err
+	}
+	return bw.Flush()
 }
 
 // drainAndContinue consumes a rejected request's body so the next request on
