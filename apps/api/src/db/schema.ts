@@ -134,6 +134,45 @@ export const hosts = pgTable('hosts', {
   // receiving sandboxes.
   proxyReachable: boolean('proxy_reachable'),
   proxyCheckedAt: timestamp('proxy_checked_at', { withTimezone: true }),
+  // ── Sealed secret delivery (design v2 §2) ────────────────────────────
+  // The host's X25519 recipient identity for sealed credential bundles.
+  // DEDICATED COLUMNS, never `hosts.metadata`: that jsonb is written by the
+  // heartbeat every 5s from a host-asserted payload, so a malformed (or
+  // hostile) heartbeat could clobber or forge the key the CP encrypts
+  // credentials to. These columns are written ONLY by
+  // POST /internal/hosts/:hostId/sealing-key, which verifies a signature over
+  // the advertisement with the host's pinned vsock TLS key.
+  //
+  // base64 of exactly 32 bytes. NULL until the host advertises one.
+  sealingPubkey: text('sealing_pubkey'),
+  // sha256(pub), hex. A routing hint carried in the bundle header so a host
+  // mid-rotation can pick the right private key. Deliberately NOT bound into
+  // the bundle AAD: it is a pure function of the pubkey, which IS bound.
+  sealingKid: text('sealing_kid'),
+  // none | trusted. 'none' is the pre-advertisement state and the only value
+  // a host that has never posted a sealing key can have; the lease endpoint
+  // requires 'trusted' AND a soak (see sealingTrustedAt).
+  sealingState: text('sealing_state').notNull().default('none'),
+  // When the CURRENT pubkey was first accepted. The lease refuses any key
+  // younger than the soak window (default 15 min), which is what makes a
+  // key swap a 900-second quarantine rather than an instant takeover: an
+  // attacker who briefly holds the vsock TLS key cannot turn it into
+  // credential delivery before the operator alert fires. Re-advertising the
+  // SAME pubkey does not touch this (an agent restart must not cost the
+  // fleet a 15-minute credential outage); a CHANGED pubkey resets it to now.
+  sealingTrustedAt: timestamp('sealing_trusted_at', { withTimezone: true }),
+  // Strictly-monotonic anti-replay counter, signed into the advertisement
+  // tuple. A recorded {pub, sig} pair is otherwise a forever-valid
+  // authorization, and alternating two valid advertisements would let anyone
+  // who ever saw them force an endless 900s quarantine (a pure DoS).
+  sealingSeq: bigint('sealing_seq', { mode: 'number' }).notNull().default(0),
+  // CP-OWNED secrets capability level for this host. Deliberately NOT in
+  // `metadata` alongside the host-asserted netPolicyV: a host must not be able
+  // to assert its own datapath capability for a feature whose whole point is
+  // that the host is the thing being constrained. Written by the CP from the
+  // registration / upgrade path only, NEVER by the heartbeat. 0 = the host
+  // predates the secrets datapath.
+  secretPolicyV: integer('secret_policy_v').notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   stateIdx: index('hosts_state_idx').on(t.state, t.region),
@@ -451,6 +490,15 @@ export const sandboxes = pgTable('sandboxes', {
   // recorded snap_version matches sandboxes.snap_version so we never
   // restore from a stale warm copy when a newer one exists.
   snapVersion: bigint('snap_version', { mode: 'number' }).notNull().default(0),
+  // Org-secrets binding-set counter (design v2 §2). Bumped in the SAME
+  // transaction as any bind / unbind / revoke / rotate / secret-delete /
+  // org-suspend that changes what this sandbox may spend. NEVER derived from a
+  // COUNT and never reset — it is the anti-rollback signal the sealed lease
+  // binds into its AAD, so a host holding an old bundle for epoch N cannot
+  // present it as current once the CP has moved to N+1. Default 0 = "no
+  // bindings have ever existed", which is also the correct value for every
+  // sandbox that predates the feature.
+  secretsEpoch: bigint('secrets_epoch', { mode: 'number' }).notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   startedAt: timestamp('started_at', { withTimezone: true }),
   stoppedAt: timestamp('stopped_at', { withTimezone: true }),
@@ -1282,3 +1330,13 @@ export const leaderLease = pgTable('leader_lease', {
 // contained module — re-exported here so drizzle-kit + migrate.ts see the
 // tables. Delete this line + the apps/ dir + the 00NN_apps migration to remove.
 export { apps, appDeployments } from '../apps/schema';
+
+// Org secrets (design v2). Same self-contained shape as apps/schema.ts above.
+//
+// THIS LINE IS LOAD-BEARING AND SILENT WHEN MISSING. drizzle.config.ts names
+// exactly two schema files (./src/db/schema.ts, ./src/auth/schema.ts); a table
+// defined anywhere else is invisible to `drizzle-kit generate` unless it is
+// re-exported from one of them. Without this re-export drizzle-kit emits an
+// EMPTY migration and reports no error at all, so the feature ships with no
+// tables and the first INSERT is the thing that tells you.
+export { orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../orgSecrets/schema';

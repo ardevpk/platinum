@@ -1,0 +1,312 @@
+// Lease authz-chain tests (design v2 §2).
+//
+// Pure — no DB, no HTTP, no mock.module. Run per-file:
+//   bun test src/orgSecrets/lease.test.ts
+
+import { describe, test, expect } from 'bun:test';
+import {
+  HEARTBEAT_MAX_AGE_MS, LEASEABLE_HOST_STATES, LEASEABLE_SANDBOX_STATES,
+  LEASE_DENY_REASON, LEASE_MAX_IDS, LEASE_MIN_IDS,
+  bindingEntitled, hostLeaseGate, leaseAuditMetadata, planLease, sandboxEntitled,
+  type BindingRow, type HostGateRow, type PlanInput, type SandboxRow, type SecretRow,
+} from './lease';
+import { SEALING_SOAK_MS } from './sealing';
+
+const NOW = new Date('2026-07-29T12:00:00.000Z');
+const ago = (ms: number) => new Date(NOW.getTime() - ms);
+
+const HOST: HostGateRow = {
+  id: 'host_A',
+  state: 'ready',
+  lastHeartbeat: ago(5_000),
+  sealingState: 'trusted',
+  sealingPubkey: Buffer.alloc(32, 1).toString('base64'),
+  sealingTrustedAt: ago(SEALING_SOAK_MS + 60_000),
+};
+
+const SBX: SandboxRow = {
+  id: 'sbx_1', hostId: 'host_A', orgId: 'org_1', state: 'running',
+  deletedAt: null, secretsEpoch: 4,
+};
+
+const SECRET: SecretRow = {
+  id: 'sec_1', orgId: 'org_1', currentGen: 3,
+  allow: ['api.example.com'], headers: ['authorization'], onEcho: 'block', deletedAt: null,
+};
+
+const BINDING: BindingRow = {
+  id: 'sb_1', sandboxId: 'sbx_1', orgId: 'org_1', secretId: 'sec_1',
+  envName: 'API_KEY', placeholder: 'pt_secret_00000000000000000000000000', revokedAt: null,
+};
+
+function plan(over: Partial<PlanInput> = {}) {
+  const base: PlanInput = {
+    hostId: 'host_A',
+    sandboxIds: ['sbx_1'],
+    have: {},
+    sandboxes: new Map([[SBX.id, SBX]]),
+    bindings: new Map([[SBX.id, [BINDING]]]),
+    secrets: new Map([[SECRET.id, SECRET]]),
+    suspendedOrgs: new Set<string>(),
+    open: () => 'the-credential',
+  };
+  return planLease({ ...base, ...over });
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// Host-level gate — each step fails CLOSED
+// ───────────────────────────────────────────────────────────────────────────
+
+describe('hostLeaseGate', () => {
+  test('passes a ready, fresh, soaked, trusted host', () => {
+    expect(hostLeaseGate(HOST, NOW, SEALING_SOAK_MS)).toBeNull();
+  });
+
+  test('an unknown host is refused', () => {
+    expect(hostLeaseGate(undefined, NOW, SEALING_SOAK_MS)?.status).toBe(403);
+  });
+
+  test('only ready and draining may hold leases', () => {
+    expect([...LEASEABLE_HOST_STATES].sort()).toEqual(['draining', 'ready']);
+    // draining is IN on purpose: a draining host still runs every VM it holds,
+    // and cutting their credentials is an outage, not a safety measure.
+    expect(hostLeaseGate({ ...HOST, state: 'draining' }, NOW, SEALING_SOAK_MS)).toBeNull();
+    for (const bad of ['quarantined', 'lost', 'gone', 'installing', 'verifying', 'anything-new']) {
+      expect(hostLeaseGate({ ...HOST, state: bad }, NOW, SEALING_SOAK_MS)?.status).toBe(503);
+    }
+  });
+
+  test('a stale heartbeat is refused', () => {
+    expect(hostLeaseGate({ ...HOST, lastHeartbeat: ago(HEARTBEAT_MAX_AGE_MS - 1) }, NOW, SEALING_SOAK_MS)).toBeNull();
+    expect(hostLeaseGate({ ...HOST, lastHeartbeat: ago(HEARTBEAT_MAX_AGE_MS + 1) }, NOW, SEALING_SOAK_MS)?.status).toBe(503);
+    expect(hostLeaseGate({ ...HOST, lastHeartbeat: null }, NOW, SEALING_SOAK_MS)?.status).toBe(503);
+  });
+
+  test('an untrusted or keyless sealing state is 423', () => {
+    for (const st of ['none', 'pending', 'quarantined', '']) {
+      expect(hostLeaseGate({ ...HOST, sealingState: st }, NOW, SEALING_SOAK_MS)?.status).toBe(423);
+    }
+    expect(hostLeaseGate({ ...HOST, sealingPubkey: null }, NOW, SEALING_SOAK_MS)?.status).toBe(423);
+    expect(hostLeaseGate({ ...HOST, sealingTrustedAt: null }, NOW, SEALING_SOAK_MS)?.status).toBe(423);
+  });
+
+  test('a key inside its trust soak is 423 — this IS the 900s quarantine', () => {
+    expect(hostLeaseGate({ ...HOST, sealingTrustedAt: ago(SEALING_SOAK_MS - 1) }, NOW, SEALING_SOAK_MS)?.status).toBe(423);
+    expect(hostLeaseGate({ ...HOST, sealingTrustedAt: NOW }, NOW, SEALING_SOAK_MS)?.status).toBe(423);
+    expect(hostLeaseGate({ ...HOST, sealingTrustedAt: ago(SEALING_SOAK_MS) }, NOW, SEALING_SOAK_MS)).toBeNull();
+  });
+
+  test('423 is distinguishable from 503 so a host can back off instead of alarming', () => {
+    expect(hostLeaseGate({ ...HOST, sealingState: 'none' }, NOW, SEALING_SOAK_MS)?.status).toBe(423);
+    expect(hostLeaseGate({ ...HOST, state: 'quarantined' }, NOW, SEALING_SOAK_MS)?.status).toBe(503);
+  });
+});
+
+// ───────────────────────────────────────────────────────────────────────────
+// Per-sandbox entitlement
+// ───────────────────────────────────────────────────────────────────────────
+
+describe('sandboxEntitled', () => {
+  const none = new Set<string>();
+
+  test('entitled for a live sandbox on this host', () => {
+    expect(sandboxEntitled('host_A', SBX, none)).toBe(true);
+  });
+
+  test('the leaseable state set matches design v2 §2 exactly', () => {
+    expect([...LEASEABLE_SANDBOX_STATES].sort()).toEqual(
+      ['provisioning', 'restoring', 'resuming', 'running', 'starting', 'stopping'],
+    );
+  });
+
+  test('stopping is IN — /pause sets it before the VM is down', () => {
+    expect(sandboxEntitled('host_A', { ...SBX, state: 'stopping' }, none)).toBe(true);
+  });
+
+  test('provisioning is IN — the binding must be armed before the first packet', () => {
+    expect(sandboxEntitled('host_A', { ...SBX, state: 'provisioning' }, none)).toBe(true);
+  });
+
+  test('every other state is out, including states that do not exist yet', () => {
+    for (const bad of ['stopped', 'archived', 'failed-start', 'deleted', 'paused', 'brand-new-state']) {
+      expect(sandboxEntitled('host_A', { ...SBX, state: bad }, none)).toBe(false);
+    }
+  });
+
+  test('an unknown id is refused', () => {
+    expect(sandboxEntitled('host_A', undefined, none)).toBe(false);
+  });
+
+  test('a soft-deleted sandbox is refused', () => {
+    expect(sandboxEntitled('host_A', { ...SBX, deletedAt: NOW }, none)).toBe(false);
+  });
+
+  test('a sandbox on another host (or on none) is refused', () => {
+    expect(sandboxEntitled('host_A', { ...SBX, hostId: 'host_B' }, none)).toBe(false);
+    expect(sandboxEntitled('host_A', { ...SBX, hostId: null }, none)).toBe(false);
+  });
+
+  test('a suspended org is refused', () => {
+    expect(sandboxEntitled('host_A', SBX, new Set(['org_1']))).toBe(false);
+  });
+});
+
+describe('bindingEntitled — the org triple-assert', () => {
+  test('entitled when all three orgs agree', () => {
+    expect(bindingEntitled(BINDING, SECRET, SBX)).toBe(true);
+  });
+
+  test('a revoked binding is refused', () => {
+    expect(bindingEntitled({ ...BINDING, revokedAt: NOW }, SECRET, SBX)).toBe(false);
+  });
+
+  test('a deleted or missing secret is refused', () => {
+    expect(bindingEntitled(BINDING, { ...SECRET, deletedAt: NOW }, SBX)).toBe(false);
+    expect(bindingEntitled(BINDING, undefined, SBX)).toBe(false);
+  });
+
+  test('binding.org != secret.org is refused', () => {
+    expect(bindingEntitled(BINDING, { ...SECRET, orgId: 'org_2' }, SBX)).toBe(false);
+  });
+
+  test('binding.org != sandbox.org is refused', () => {
+    expect(bindingEntitled(BINDING, SECRET, { ...SBX, orgId: 'org_2' })).toBe(false);
+  });
+
+  test("ANOTHER ORG'S SECRET on a sandbox placed on this host is refused", () => {
+    // The exact shape a single bad INSERT into sandbox_secret_bindings would
+    // produce: correct host, live sandbox, live secret, wrong tenant. Every
+    // other gate in the chain passes; only this one stops it.
+    const foreign: SecretRow = { ...SECRET, id: 'sec_other', orgId: 'org_victim' };
+    const b: BindingRow = { ...BINDING, secretId: 'sec_other', orgId: 'org_victim' };
+    expect(sandboxEntitled('host_A', SBX, new Set())).toBe(true);   // placement is fine
+    expect(bindingEntitled(b, foreign, SBX)).toBe(false);            // the credential is not
+  });
+});
+
+// ───────────────────────────────────────────────────────────────────────────
+// planLease — per-item results, uniform denial
+// ───────────────────────────────────────────────────────────────────────────
+
+describe('planLease', () => {
+  test('seals an entitled sandbox with its live bindings', () => {
+    const [item] = plan();
+    expect(item.status).toBe('ok');
+    if (item.status !== 'ok') throw new Error('unreachable');
+    expect(item.epoch).toBe(4);
+    expect(item.payload.bindings).toHaveLength(1);
+    expect(item.payload.bindings[0]).toMatchObject({
+      bindingId: 'sb_1', gen: 3, envName: 'API_KEY', value: 'the-credential',
+      allow: ['api.example.com'], headers: ['authorization'], onEcho: 'block',
+    });
+  });
+
+  test('ONE non-entitled id does NOT fail the batch — 63 innocent siblings survive', () => {
+    const ids = Array.from({ length: 64 }, (_, i) => `sbx_${i}`);
+    const sandboxes = new Map(ids.map((id) => [id, { ...SBX, id }]));
+    sandboxes.delete('sbx_7');                 // this one migrated away a second ago
+    const items = plan({ sandboxIds: ids, sandboxes, bindings: new Map() });
+    expect(items).toHaveLength(64);
+    expect(items.filter((i) => i.status === 'ok')).toHaveLength(63);
+    expect(items.find((i) => i.sandboxId === 'sbx_7')?.status).toBe('denied');
+  });
+
+  test('EVERY denial path answers the SAME reason string', () => {
+    const cases: Record<string, Partial<PlanInput>> = {
+      unknown:        { sandboxes: new Map() },
+      deleted:        { sandboxes: new Map([[SBX.id, { ...SBX, deletedAt: NOW }]]) },
+      'other host':   { sandboxes: new Map([[SBX.id, { ...SBX, hostId: 'host_B' }]]) },
+      unplaced:       { sandboxes: new Map([[SBX.id, { ...SBX, hostId: null }]]) },
+      'bad state':    { sandboxes: new Map([[SBX.id, { ...SBX, state: 'stopped' }]]) },
+      suspended:      { suspendedOrgs: new Set(['org_1']) },
+    };
+    const reasons = new Set<string>();
+    for (const [label, over] of Object.entries(cases)) {
+      const [item] = plan(over);
+      expect(item.status, label).toBe('denied');
+      if (item.status !== 'denied') throw new Error('unreachable');
+      reasons.add(item.reason);
+      // The item carries NOTHING else — no epoch, no bindings, no hint.
+      expect(Object.keys(item).sort()).toEqual(['reason', 'sandboxId', 'status']);
+    }
+    // A per-case reason would be a fleet-wide existence and placement oracle.
+    expect(reasons.size).toBe(1);
+    expect([...reasons]).toEqual([LEASE_DENY_REASON]);
+  });
+
+  test('per-binding refusals are invisible — no per-binding reason leaks out', () => {
+    const cases: Array<Partial<PlanInput>> = [
+      { bindings: new Map([[SBX.id, [{ ...BINDING, revokedAt: NOW }]]]) },
+      { secrets: new Map([[SECRET.id, { ...SECRET, deletedAt: NOW }]]) },
+      { secrets: new Map() },
+      { secrets: new Map([[SECRET.id, { ...SECRET, orgId: 'org_2' }]]) },
+      { open: () => null },   // envelope will not open
+    ];
+    for (const over of cases) {
+      const [item] = plan(over);
+      // The sandbox is still ok — it is entitled. Its binding set is simply
+      // empty, which is what tells the host to zeroize.
+      expect(item.status).toBe('ok');
+      if (item.status !== 'ok') throw new Error('unreachable');
+      expect(item.payload.bindings).toHaveLength(0);
+    }
+  });
+
+  test('an entitled sandbox with zero bindings is ok, not denied', () => {
+    const [item] = plan({ bindings: new Map() });
+    expect(item.status).toBe('ok');
+  });
+
+  test('the `have` shortcut is applied AFTER entitlement, never before', () => {
+    // Matching epoch on an entitled sandbox → unchanged.
+    const [same] = plan({ have: { sbx_1: 4 } });
+    expect(same.status).toBe('unchanged');
+    // Matching epoch on a NON-entitled sandbox → still denied. Asserting an
+    // epoch must never be a way to skip the authz chain.
+    const [denied] = plan({ have: { sbx_1: 4 }, sandboxes: new Map([[SBX.id, { ...SBX, hostId: 'host_B' }]]) });
+    expect(denied.status).toBe('denied');
+  });
+
+  test('a stale `have` epoch re-seals', () => {
+    const [item] = plan({ have: { sbx_1: 3 } });
+    expect(item.status).toBe('ok');
+  });
+
+  test('duplicate ids are collapsed, first-seen order preserved', () => {
+    const items = plan({ sandboxIds: ['sbx_1', 'sbx_1', 'sbx_1'] });
+    expect(items).toHaveLength(1);
+  });
+
+  test('an empty batch produces an empty plan', () => {
+    expect(plan({ sandboxIds: [] })).toHaveLength(0);
+  });
+
+  test('batch bounds are 1..64', () => {
+    expect(LEASE_MIN_IDS).toBe(1);
+    expect(LEASE_MAX_IDS).toBe(64);
+  });
+});
+
+describe('leaseAuditMetadata', () => {
+  test('records binding ids and gens ONLY — no value, no placeholder', () => {
+    const items = plan();
+    const md = leaseAuditMetadata('host_A', items);
+    const json = JSON.stringify(md);
+    expect(md).toMatchObject({ host_id: 'host_A', requested: 1, denied: 0, unchanged: 0, sealed: 1 });
+    expect(md.bindings).toEqual([{ b: 'sb_1', g: 3 }]);
+    // A placeholder is a BEARER CAPABILITY for its sandbox. An audit row
+    // carrying one turns the audit log into a credential store.
+    expect(json).not.toContain('the-credential');
+    expect(json).not.toContain('pt_secret_');
+    expect(json).not.toContain('API_KEY');
+    expect(json).not.toContain('api.example.com');
+  });
+
+  test('counts denied and unchanged without naming why', () => {
+    const md = leaseAuditMetadata('host_A', [
+      { sandboxId: 'a', status: 'denied', reason: LEASE_DENY_REASON },
+      { sandboxId: 'b', status: 'unchanged', epoch: 2 },
+    ]);
+    expect(md).toMatchObject({ requested: 2, denied: 1, unchanged: 1, sealed: 0, bindings: [] });
+  });
+});
