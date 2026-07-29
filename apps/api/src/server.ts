@@ -34,6 +34,7 @@ import { paymentsAdminRoute } from './api/paymentsAdmin';
 import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { providersRoute } from './api/providers';
 import { volumesRoute } from './api/volumes';
+import { secretsRoute } from './api/secrets';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
@@ -1324,6 +1325,16 @@ app.route('/v1/templates', templatesRoute);
 app.use('/v1/volumes', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/v1/volumes/*', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.route('/v1/volumes', volumesRoute);
+// Org secrets — a TOP-LEVEL namespace on purpose, never a subtree of
+// /v1/sandboxes. sandboxesRoute is mounted by four dispatch planes and two of
+// them (the apps rollout loopback and the apps route loopback) run no scope
+// gate at all, so bind/unbind living under it would be reachable with no
+// `secrets:use` check. requiredScope() (scopes.ts) already grades
+// /v1/secrets/bindings as `use` on this exact path. No feature flag: the
+// router 503s as a whole until a keyring (PT_SECRETS_ACTIVE_KID +
+// PT_SECRETS_KEY_<KID>) is configured, which is a louder and more debuggable
+// "off" than a 404 for a credential surface.
+app.route('/v1/secrets', secretsRoute);
 // EXPERIMENTAL on-demand apps (flags.apps_enabled). When the master flag is OFF
 // the whole namespace 404s BEFORE any apps handler/service/DB query runs —
 // feature invisible, not fingerprintable. Sits after authMiddleware +

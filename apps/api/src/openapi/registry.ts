@@ -144,6 +144,45 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: { status: { type: 'string' }, ts: { type: 'string' } },
     required: ['status', 'ts'],
   },
+  // Org secrets. NOTE what is absent and must stay absent: there is no `value`
+  // field on any response schema here, and no `placeholder` on Binding. The
+  // value is never returned by any endpoint, to any caller, at any privilege —
+  // and this spec is what SDK codegen reads, so a field added here would mint a
+  // client that expects one.
+  Secret: {
+    type: 'object',
+    properties: {
+      id: { type: 'string' },
+      name: { type: 'string', description: 'Org-unique, lowercase: ^[a-z][a-z0-9_-]{0,63}$' },
+      description: { type: ['string', 'null'] },
+      current_gen: { type: 'integer', description: 'Version counter. Bumped by a rotation AND by any allow/headers/on_echo edit.' },
+      allow: {
+        type: 'array', items: { type: 'string' }, maxItems: 32,
+        description: 'EXACT destination hostnames. Wildcards (*.example.com) are rejected.',
+      },
+      headers: {
+        type: 'array', items: { type: 'string' }, maxItems: 16,
+        description: 'Request header names the proxy may write the value into. Framing headers are rejected.',
+      },
+      on_echo: { type: 'string', enum: ['block', 'redact'] },
+      created_at: { type: 'string' },
+      created_by: { type: ['string', 'null'] },
+      last_used_at: { type: ['string', 'null'] },
+    },
+    required: ['id', 'name', 'current_gen', 'allow', 'headers', 'on_echo', 'created_at'],
+  },
+  SecretBinding: {
+    type: 'object',
+    properties: {
+      id: { type: 'string' },
+      sandbox_id: { type: 'string' },
+      secret_id: { type: 'string' },
+      env_name: { type: 'string', description: 'Identity key for the binding: ^[A-Z_][A-Z0-9_]{0,63}$. NOT exported into the guest environment.' },
+      created_at: { type: 'string' },
+      revoked_at: { type: ['string', 'null'] },
+    },
+    required: ['id', 'sandbox_id', 'secret_id', 'env_name', 'created_at'],
+  },
 };
 
 // Curated create request — one canonical key per option (no dual aliases). The
@@ -214,6 +253,51 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     type: 'object',
     properties: { port: { type: 'integer', minimum: 1, maximum: 65535 } },
     required: ['port'],
+  },
+  'POST /v1/secrets': {
+    type: 'object',
+    properties: {
+      name: { type: 'string' },
+      description: { type: 'string', maxLength: 500 },
+      value: {
+        type: 'string', maxLength: 4096,
+        description: 'The credential. Write-only: no endpoint ever returns it. Printable ASCII, space or tab only (it is written verbatim into a request header).',
+      },
+      allow: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 32, description: 'Exact hostnames. No wildcards.' },
+      headers: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 16 },
+      on_echo: { type: 'string', enum: ['block', 'redact'], default: 'block' },
+    },
+    required: ['name', 'value', 'allow', 'headers'],
+  },
+  'PATCH /v1/secrets/{id}': {
+    type: 'object',
+    description:
+      'name/description are metadata. Editing allow/headers/on_echo requires the `secrets:use` scope IN ADDITION to `secrets:write` ' +
+      '(widening the allowlist to a destination you control discloses the value) and transparently mints a new version.',
+    properties: {
+      name: { type: 'string' },
+      description: { type: ['string', 'null'] },
+      allow: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 32 },
+      headers: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 16 },
+      on_echo: { type: 'string', enum: ['block', 'redact'] },
+    },
+  },
+  'POST /v1/secrets/{id}/versions': {
+    type: 'object',
+    description: 'Rotate: a new value at gen+1. Routing and bindings are untouched.',
+    properties: { value: { type: 'string', maxLength: 4096 } },
+    required: ['value'],
+  },
+  'POST /v1/secrets/bindings': {
+    type: 'object',
+    description: 'Authorize one sandbox to spend one secret. Requires the `secrets:use` scope.',
+    properties: {
+      sandbox_id: { type: 'string' },
+      secret_id: { type: 'string', description: 'Secret id, or pass `secret` with the name instead.' },
+      secret: { type: 'string' },
+      env_name: { type: 'string' },
+    },
+    required: ['sandbox_id', 'env_name'],
   },
 };
 
@@ -287,6 +371,38 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       required: ['ok'],
     },
   },
+  'POST /v1/secrets': { '201': ref('Secret') },
+  'GET /v1/secrets': {
+    '200': {
+      type: 'object',
+      properties: {
+        rows: { type: 'array', items: ref('Secret') },
+        next_cursor: { type: ['string', 'null'], description: 'Pass as ?cursor= for the next page. null on the last page.' },
+        limit: { type: 'integer' },
+      },
+      required: ['rows', 'next_cursor'],
+    },
+  },
+  'GET /v1/secrets/{id}': {
+    '200': {
+      allOf: [ref('Secret'), { type: 'object', properties: { bindings: { type: 'array', items: ref('SecretBinding') } } }],
+    },
+  },
+  'PATCH /v1/secrets/{id}': { '200': ref('Secret') },
+  'POST /v1/secrets/{id}/versions': { '200': ref('Secret') },
+  'DELETE /v1/secrets/{id}': {
+    '200': {
+      type: 'object',
+      properties: {
+        id: { type: 'string' }, name: { type: 'string' },
+        deleted: { type: 'boolean' },
+        value_erased: { type: 'boolean', description: 'Always true: delete overwrites the stored ciphertext, it does not merely flag the row.' },
+      },
+      required: ['id', 'deleted', 'value_erased'],
+    },
+  },
+  'POST /v1/secrets/bindings': { '201': ref('SecretBinding') },
+  'DELETE /v1/secrets/bindings/{id}': { '200': ref('SecretBinding') },
   'GET /v1/templates': { '200': { type: 'array', items: ref('TemplateInfo') } },
   'GET /v1/regions': { '200': { type: 'array', items: ref('Region') } },
   'GET /v1/me': { '200': ref('Identity') },
@@ -312,4 +428,5 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'POST /v1/sandboxes/{id}/files/mkdir': [q('path', 'string', true), q('mode')],
   'GET /v1/sandboxes/{id}/files/find': [q('path'), q('pattern'), q('max', 'integer')],
   'GET /v1/sandboxes/{id}/files/grep': [q('path'), q('pattern'), q('max', 'integer')],
+  'GET /v1/secrets': [q('limit', 'integer'), q('cursor')],
 };
