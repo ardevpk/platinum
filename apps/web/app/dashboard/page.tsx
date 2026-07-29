@@ -7000,12 +7000,17 @@ function AuditLog({ api, me, authedAt }) {
 
 // Fallback scope resources (mirrors backend SCOPE_RESOURCES). The live list is
 // fetched from GET /v1/auth/scopes so the UI never drifts from what's enforced.
+// `actions` and `presetable` are load-bearing, not decoration: the drawer builds
+// the token set from them, so a stale fallback here must not claim a resource
+// has an action it does not (or omit `use`, which would hide the toggle).
 const DEFAULT_SCOPE_RESOURCES = [
-  { key: 'sandboxes', label: 'Sandboxes', blurb: 'Spin up and drive microVMs.' },
-  { key: 'templates', label: 'Templates', blurb: 'Build and version images.' },
-  { key: 'volumes',   label: 'Volumes',   blurb: 'Persistent disks to mount.' },
-  { key: 'apps',      label: 'Apps',      blurb: 'Long-running deployments.' },
+  { key: 'sandboxes', label: 'Sandboxes', blurb: 'Spin up and drive microVMs.',  actions: ['read', 'write'], presetable: true },
+  { key: 'templates', label: 'Templates', blurb: 'Build and version images.',    actions: ['read', 'write'], presetable: true },
+  { key: 'volumes',   label: 'Volumes',   blurb: 'Persistent disks to mount.',   actions: ['read', 'write'], presetable: true },
+  { key: 'apps',      label: 'Apps',      blurb: 'Long-running deployments.',    actions: ['read', 'write'], presetable: true },
+  { key: 'secrets',   label: 'Secrets',   blurb: 'Org credentials the proxy injects.', actions: ['read', 'write', 'use'], presetable: false },
 ];
+const resourceActions = (r) => (Array.isArray(r?.actions) && r.actions.length ? r.actions : ['read', 'write']);
 // Human label for a scope token: '*' → Full Access, 'sandboxes:*' → sandboxes,
 // 'sandboxes:read' → sandboxes: read.
 function scopeLabel(s) {
@@ -7030,21 +7035,35 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated }) {
   const [expires, setExpires] = useState('');
   const [mode, setMode] = useState('full');    // 'full' | 'read' | 'custom'
   const [matrix, setMatrix] = useState({});      // { [resKey]: 'none' | 'read' | 'write' }
+  const [extra, setExtra] = useState({});        // { [resKey]: { use: bool } } — actions off the ladder
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const [created, setCreated] = useState(null);
 
+  // Resources the auto-derived presets cover. `presetable: false` (secrets)
+  // stays out of "Read-only" for the same reason it has no one-click preset on
+  // the backend — see SCOPE_PRESETS in scopes.ts. Keep this filter in step with
+  // it or the drawer will mint a scope set the preset list does not describe.
+  const presetable = useMemo(() => resources.filter(r => r.presetable !== false), [resources]);
+
   const scopes = useMemo(() => {
     if (mode === 'full') return ['*'];
-    if (mode === 'read') return resources.map(r => `${r.key}:read`);
+    if (mode === 'read') return presetable.map(r => `${r.key}:read`);
     const out = [];
     for (const r of resources) {
       const lvl = matrix[r.key] || 'none';
+      // Emit the EXACT action, never `${r.key}:*`. The wildcard means "every
+      // action this resource declares", so the old `write` rung silently picked
+      // up any action added later — it would have handed `secrets:use` (write
+      // the credential onto outbound requests) to anyone who dragged the
+      // Secrets slider to "Read + Write". `use` is a separate toggle below, not
+      // a rung on this ladder.
       if (lvl === 'read') out.push(`${r.key}:read`);
-      else if (lvl === 'write') out.push(`${r.key}:*`);
+      else if (lvl === 'write') out.push(`${r.key}:write`);
+      if (extra[r.key]?.use && resourceActions(r).includes('use')) out.push(`${r.key}:use`);
     }
     return out;
-  }, [mode, matrix, resources]);
+  }, [mode, matrix, extra, resources, presetable]);
   const valid = name.trim() && (mode !== 'custom' || scopes.length > 0);
 
   const submit = async () => {
@@ -7104,7 +7123,7 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated }) {
         options: [{ key: 'full', label: 'Full access' }, { key: 'read', label: 'Read-only' }, { key: 'custom', label: 'Custom' }],
       }),
       mode === 'full' && h('div', { className: 'text-[12px] text-zinc-500 mt-2.5' }, 'Everything — read and write on all resources, the same reach as your own session.'),
-      mode === 'read' && h('div', { className: 'text-[12px] text-zinc-500 mt-2.5' }, 'Read every resource, change nothing. Good for dashboards, monitors, and CI checks.'),
+      mode === 'read' && h('div', { className: 'text-[12px] text-zinc-500 mt-2.5' }, 'Read every resource except secrets, change nothing. Good for dashboards, monitors, and CI checks.'),
       mode === 'custom' && h('div', { className: 'mt-3 space-y-2' },
         resources.map(r => h('div', { key: r.key, className: 'frame p-3 bg-zinc-950/40' },
           h('div', { className: 'flex items-baseline justify-between gap-2 mb-2' },
@@ -7115,6 +7134,24 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated }) {
             full: true, value: matrix[r.key] || 'none', ariaLabel: r.label + ' access', options: LEVELS,
             onChange: v => setMatrix(m => ({ ...m, [r.key]: v })),
           }),
+          // `use` is off the none|read|write ladder on purpose: it is not "more
+          // than write", it is a different capability. For secrets it lets the
+          // key bind a credential onto a sandbox, so the plaintext leaves the
+          // network on that sandbox's requests — grant it on its own.
+          resourceActions(r).includes('use') && h('label', {
+            className: 'flex items-start gap-2 mt-2.5 cursor-pointer select-none',
+          },
+            h('input', {
+              type: 'checkbox', className: 'mt-0.5',
+              checked: !!extra[r.key]?.use,
+              onChange: e => { const on = e.target.checked; setExtra(x => ({ ...x, [r.key]: { ...x[r.key], use: on } })); },
+            }),
+            h('span', { className: 'text-[12px] text-zinc-400' },
+              'Use — bind a secret to a sandbox',
+              h('span', { className: 'block text-[11px] text-zinc-600' },
+                'The proxy then writes the value onto that sandbox’s outbound requests. Anyone holding this can read the secret through the sandbox.'),
+            ),
+          ),
         )),
       ),
     ),
