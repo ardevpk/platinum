@@ -539,6 +539,16 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 		df = "Dockerfile"
 	}
 
+	// buildah 1.33 (podman 4.9.3, newest on noble) cannot parse Dockerfile
+	// heredocs; expand them into real context files first. No-op when the
+	// Dockerfile has none. See heredoc.go.
+	if n, e := expandHeredocs(filepath.Join(ctxDir, df), ctxDir); e != nil {
+		return "", fmt.Errorf("dockerfile heredoc: %w", e)
+	} else if n {
+		log.Printf("[host-agent] context-build: expanded Dockerfile heredocs for %s", templateID)
+		sink([]byte("\x1b[36m\u25b6\x1b[0m Expanded Dockerfile heredocs (podman 4.9 lacks native support)\n"))
+	}
+
 	// 3. podman build.
 	localTag := "aec-build/" + name + ":" + ulidShort()
 	log.Printf("[host-agent] context-build: podman build -t %s -f %s (ctx %s)", localTag, df, ctxDir)
@@ -697,6 +707,15 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 		if _, e := os.Stat(dfPath); e != nil {
 			return logs, fmt.Errorf("nixpacks produced no Dockerfile")
 		}
+	}
+
+	// Same heredoc expansion as the context build — a cloned repo's Dockerfile
+	// is just as likely to use them. See heredoc.go.
+	if n, e := expandHeredocs(dfPath, buildCtx); e != nil {
+		return logs, fmt.Errorf("dockerfile heredoc: %w", e)
+	} else if n {
+		log.Printf("[host-agent] git-build: expanded Dockerfile heredocs for %s", templateID)
+		sink([]byte("\x1b[36m\u25b6\x1b[0m Expanded Dockerfile heredocs (podman 4.9 lacks native support)\n"))
 	}
 
 	// 3. podman build — context per the note above (repo root for a Dockerfile).

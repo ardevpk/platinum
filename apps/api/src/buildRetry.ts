@@ -71,7 +71,19 @@ export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?:
     // Deliberately anchored on git's own wording so a NETWORK blip against the
     // same endpoint ("Could not resolve host", "Connection timed out", 503)
     // still retries: those are transient, a 404 is not.
-    /repository not found|could not read username|authentication failed|access denied|permission denied \(publickey\)|invalid username or password/.test(s)
+    /repository not found|could not read username|authentication failed|access denied|permission denied \(publickey\)|invalid username or password/.test(s) ||
+    // A COPY/ADD source that isn't in the build context. The context is the SAME
+    // tarball on every attempt, so a missing source is missing on attempt 3 too.
+    // Anchored on buildah's own `copier: stat:` wording rather than the bare
+    // "no such file or directory", which also shows up inside RUN steps where a
+    // rerun genuinely can help. Measured 2026-07-29: a Dockerfile heredoc
+    // (`COPY <<'TAG' /dst`) makes buildah 1.33 look for a literal file named
+    // `<<TAG`, and that burned three ~9-minute attempts before reporting only
+    // "build failed". Heredocs are now expanded before the build (heredoc.go);
+    // this keeps any OTHER missing-source from costing 27 minutes to learn.
+    /copier: stat:[^\n]*no such file or directory/.test(s) ||
+    // Containerfile syntax the builder cannot parse — deterministic by nature.
+    /dockerfile parse error|unknown instruction|unknown flag:/.test(s)
   );
 }
 
