@@ -17,6 +17,7 @@ import { sha256Hex } from '../crypto';
 import { migrationCompatReason } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import type { AuthCtx } from '../auth';
+import { audit } from '../audit';
 
 // Bootstrap token TTLs. Default was 1h; bumped to 24h after a real user
 // case where Scaleway Elastic Metal provisioning took ~45 min, the 1h
@@ -110,6 +111,8 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await db.update(sandboxes).set({ metadata: sql`${sandboxes.metadata} - 'maintenance'` })
         .where(sql`${sandboxes.hostId} = ${id} AND jsonb_exists(${sandboxes.metadata}, 'maintenance')`);
     }
+    await audit(c, 'host.state_changed', { resourceType: 'host', resourceId: id,
+      metadata: { state: body.state } });
     return c.json(r[0]);
   })
 
@@ -198,6 +201,8 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
+    await audit(c, 'host.drain', { resourceType: 'host', resourceId: id,
+      metadata: { mode, stopped_evacuating: stopped.length, running_remaining: running.length, force_stopped: forced } });
     return c.json({
       host: id, state: 'draining', mode,
       compatible_targets: targets.map((h) => h.id),
@@ -268,6 +273,8 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const auth = c.get('auth');
     console.log(`[cluster] host-roll dispatched host=${id} target=${target} by=${auth?.userId ?? 'admin-token'}`);
+    await audit(c, 'host.roll', { resourceType: 'host', resourceId: id,
+      metadata: { target, ref: 'main' } });
     return c.json({
       ok: true, host: id, target, ref: 'main', runs_url: runsUrl,
       note: 'deploy-hosts workflow dispatched (builds latest, rolls this host health-gated + 0-downtime). Watch the run for status.',
@@ -301,6 +308,8 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       providerSku: hosts.providerSku, lifetimeCostCents: hosts.lifetimeCostCents,
     });
     if (!r[0]) return c.json({ error: 'host not found' }, 404);
+    await audit(c, 'host.pricing_changed', { resourceType: 'host', resourceId: c.req.param('id'),
+      metadata: { fields: Object.keys(updates) } });
     return c.json(r[0]);
   })
 
@@ -330,6 +339,8 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     try {
       const r = await db.delete(hosts).where(eq(hosts.id, id)).returning({ id: hosts.id });
       if (!r[0]) return c.json({ error: 'host not found' }, 404);
+      await audit(c, 'host.deleted', { resourceType: 'host', resourceId: id,
+        metadata: {} });
       return c.json({ ok: true, id });
     } catch (e: any) {
       // FK violation from a table we didn't account for — surface the
@@ -375,6 +386,8 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       ? ` ${body.region} ${body.region}` // zone defaults to region name (e.g. waw-3 → waw-3 if no separate zone in scaleway's flat naming)
       : '';
     const installCmd = `curl -fsSL -H 'Authorization: Bearer ${secret}' ${apiUrl}/install.sh | sudo bash -s -- ${secret} ${apiUrl}${rgnSuffix}`;
+    await audit(c, 'host.bootstrap_token_created', { resourceType: 'host', resourceId: id,
+      metadata: { label: body.label ?? null, region: body.region ?? null, expires_at: expiresAt.toISOString() } });
     return c.json({
       id, expires_at: expiresAt.toISOString(),
       label: body.label ?? null, region: body.region ?? null,
@@ -403,6 +416,8 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const denied = requireAdmin(c); if (denied) return denied;
     const r = await db.delete(hostBootstrapTokens).where(eq(hostBootstrapTokens.id, c.req.param('id'))).returning({ id: hostBootstrapTokens.id });
     if (!r[0]) return c.json({ error: 'token not found' }, 404);
+    await audit(c, 'host.bootstrap_token_deleted', { resourceType: 'host', resourceId: c.req.param('id'),
+      metadata: {} });
     return c.json({ ok: true });
   })
 

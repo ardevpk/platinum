@@ -61,6 +61,7 @@ const EXEMPT: Record<string, string> = {
   // ── Unauthenticated public form: no AuthCtx to attribute, and org_id-NULL
   // rows from anonymous spam are worse than no rows (audit.ts agrees).
   'contact.ts:POST:/': 'unauthenticated public form — nothing to attribute',
+  'cluster.ts:POST:/hosts/providers/scaleway/provision': 'design-stage stub — returns 501/planned-shape, mutates nothing',
 };
 
 /** The remaining gap, as it stood on 2026-07-29 — a RATCHET, not a licence.
@@ -74,22 +75,7 @@ const EXEMPT: Record<string, string> = {
  *  Ordered by what it costs to be blind to it: money, then host state, then
  *  identity, then delivery config. */
 const BASELINE = new Set<string>([
-  // Money. "who enabled auto-topup / changed the default card" is unanswerable.
-  'billing.ts:POST:/checkout',
-  'billing.ts:POST:/auto-topup',
-  'billing.ts:POST:/payment-methods/claim',
-  'billing.ts:POST:/payment-methods/sync',
-  'billing.ts:POST:/payment-methods/:id/default',
-  'billing.ts:DELETE:/payment-methods/:id',
   // Fleet mutations — draining or deleting a host moves customer workloads.
-  'cluster.ts:POST:/hosts/:id/state',
-  'cluster.ts:POST:/hosts/:id/drain',
-  'cluster.ts:POST:/hosts/:id/roll',
-  'cluster.ts:PATCH:/hosts/:id/pricing',
-  'cluster.ts:DELETE:/hosts/:id',
-  'cluster.ts:POST:/hosts/bootstrap-tokens',
-  'cluster.ts:DELETE:/hosts/bootstrap-tokens/:id',
-  'cluster.ts:POST:/hosts/providers/scaleway/provision',
   'providers.ts:POST:/providers',
   'providers.ts:DELETE:/providers/:id',
   'providers.ts:POST:/providers/:id/provision-host',
@@ -98,8 +84,6 @@ const BASELINE = new Set<string>([
   'auth.ts:POST:/orgs/switch',
   'auth.ts:POST:/orgs/members/invite',
   'auth.ts:POST:/orgs/invites/:id/decline',
-  // Access: an SSH key grants shell into a customer box.
-  'sandboxes.ts:POST:/:id/ssh-keys',
   // Where our events get delivered, and app lifecycle.
   'webhooks.ts:POST:/',
   'webhooks.ts:PATCH:/:id',
@@ -162,7 +146,7 @@ test('every mutating route audits itself', () => {
     for (const h of handlers(readFileSync(join(DIR, f), 'utf8'))) {
       const key = `${f}:${h.method}:${h.path}`;
       if (EXEMPT[key]) continue;
-      if (/\baudit(Raw)?\s*\(/.test(h.body)) continue;
+      if (/\b(audit|auditRaw|writeAudit)\s*\(/.test(h.body)) continue;
       if (BASELINE.has(key)) continue;   // known gap, tracked below
       missing.push(key);
     }
@@ -183,7 +167,7 @@ test('the baseline only shrinks — a fixed route must be removed from it', () =
   const stillMissing = new Set<string>();
   for (const f of FILES) {
     for (const h of handlers(readFileSync(join(DIR, f), 'utf8'))) {
-      if (!/\baudit(Raw)?\s*\(/.test(h.body)) stillMissing.add(`${f}:${h.method}:${h.path}`);
+      if (!/\b(audit|auditRaw|writeAudit)\s*\(/.test(h.body)) stillMissing.add(`${f}:${h.method}:${h.path}`);
     }
   }
   // Left in the baseline after it started auditing: delete the line, so the
