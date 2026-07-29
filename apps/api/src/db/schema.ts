@@ -19,12 +19,35 @@ export const apiKeys = pgTable('api_keys', {
   hash: text('hash').notNull(),
   scopes: jsonb('scopes').notNull().$type<string[]>(),
   name: text('name'),
+  // Host binding for machine credentials, set at mint time by
+  // /internal/hosts/register. NULL for every ordinary org key.
+  //
+  // This used to be derived in authenticate() by regexing `name` for
+  // `^host:(.+)$`. `name` is a free-text, user-writable label with no format
+  // constraint, so the identity that hostSelfGuard pins a host key to was
+  // whatever string happened to sit in a mutable display field — one UPDATE
+  // (or one `name` chosen at mint time) away from a host key claiming to be a
+  // different host. A dedicated column makes the binding structural: it is
+  // written exactly once, by the register handler, and nothing renames it.
+  //
+  // Expand-only rollout: nullable, backfilled from the old name shape by the
+  // migration, and authenticate() still falls back to the regex for any row
+  // that predates the backfill. No FK to hosts.id on purpose — a host row can
+  // be deleted while its key is still on disk on the box, and we want that key
+  // to keep resolving to a host id (so the confinement checks still bind it)
+  // rather than blocking the delete or nulling the binding out.
+  hostId: text('host_id'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
   revokedAt: timestamp('revoked_at', { withTimezone: true }),
   // Optional expiry — NULL means never expires. Enforced in authenticate().
   expiresAt: timestamp('expires_at', { withTimezone: true }),
-});
+}, (t) => ({
+  // Bootstrap-register + /vsock-cert ask "does this host already hold a live
+  // minted credential?" on a cold path. Partial: only host keys are ever
+  // looked up this way, and they are a rounding error of the table.
+  hostIdIdx: index('api_keys_host_id_idx').on(t.hostId).where(sql`${t.hostId} is not null`),
+}));
 
 // One-time bootstrap tokens minted by a super-admin to authorise a new
 // host's first `POST /internal/hosts/register` call. Without this, every
