@@ -5,7 +5,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
 import { hosts, hosts as hostsTable, hostCommands, sandboxes, auditEvents, apiKeys } from '../db/schema';
-import { eq, and, sql, ne, inArray } from 'drizzle-orm';
+import { eq, and, or, sql, ne, isNull, inArray } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -293,6 +293,85 @@ function hostSelfGuard(c: any, id: string): Response | null {
   return null;
 }
 
+// Shape of a client-supplied host id, enforced ONLY on the bootstrap path (the
+// one place an untrusted caller names the row it wants to write). Deliberately
+// permissive on charset — the live fleet contains both `host_<26 base32>` ids
+// from the installers and short hand-picked ones like `h1`/`h2`, and a
+// re-registering host must never be locked out by a format we tightened after
+// it was named. It exists to bound the length and to keep whitespace, control
+// characters, `/` and `:` out of a value that becomes part of a credential
+// name, a log line and a URL path segment.
+const HOST_ID_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/**
+ * May a bootstrap token (`htok_`) claim this host id?
+ *
+ * A bootstrap token is the weakest credential in the system by design: it rides
+ * in `curl … | bash` command lines and in `?token=` query strings, which
+ * hostBootstrapAuth.ts notes land in Cloudflare/Caddy/access logs. Any holder
+ * also names the id it registers — RegisterBody.id is client-supplied. So a
+ * leaked-but-unused token used to be enough to re-register an EXISTING host:
+ * the upsert rewrites public_ip/internal_ip (repointing that host's preview and
+ * app traffic at an attacker box), the register then mints a fresh `pt_live_`
+ * key scoped ['host:*'] for the victim id, and that key passes /vsock-cert —
+ * whose SAN-IP validation checks the cert against the very IPs the register
+ * just rewrote — planting a CA:TRUE anchor in the CP's pinned trust bundle.
+ *
+ * Reinstall vs. hijack — the distinction this function draws:
+ *
+ *  - Every legitimate bootstrap register is either a brand-new id, or a host
+ *    that has not finished its FIRST install. The one-command installer
+ *    pre-allocates the id and POSTs phase='installing' before doing any work,
+ *    so by the time the host-agent registers post-reboot the row already
+ *    exists at state='installing'. A retried install sits at 'installing' or
+ *    (agent registered, self-test never passed) 'verifying'.
+ *
+ *  - A genuine re-install of an already-registered host does NOT reach here.
+ *    The host-agent prefers its persisted per-host key
+ *    (/var/lib/platinum/host-api-key — loadHostKey() in main.go) over whatever
+ *    ADMIN_TOKEN the freshly-rewritten host.env holds, so it re-registers as
+ *    ITSELF and this path never runs. Legacy shared-ADMIN_TOKEN fleets are
+ *    likewise unaffected. Both installers are idempotent for that reason and
+ *    stay idempotent.
+ *
+ * Hence: new id → allow. Mid-install id that has never been handed a
+ * credential → allow. Anything else → refuse.
+ *
+ * The one legitimate case this closes is "host id survived, key file did not".
+ * That is a credential RE-ISSUE, and it should cost one operator action —
+ * revoke the host's key (or delete the host row) — rather than being something
+ * a leaked token can do on its own. The 409 body says exactly that.
+ *
+ * Deliberately NOT keyed on liveness (heartbeat age, state='lost'): those are
+ * attacker-influenceable. A host that goes quiet for five minutes must not
+ * become re-bootstrappable.
+ */
+async function bootstrapClaimDenied(id: string): Promise<{ status: 409 | 400; error: string } | null> {
+  if (!HOST_ID_SHAPE.test(id)) {
+    return { status: 400, error: 'invalid host id: expected 1-64 chars of [A-Za-z0-9._-] starting alphanumeric' };
+  }
+  const [existing] = await db.select({ state: hosts.state }).from(hosts).where(eq(hosts.id, id)).limit(1);
+  if (!existing) return null;                       // fresh id — the normal first install
+  // A minted host key means this id has already completed a bootstrap. Matched
+  // on the structural api_keys.host_id binding; the legacy `host:<id>` name is
+  // still consulted for keys minted before that column existed, but only when
+  // the key actually carries a host scope, so an ordinary org key that happens
+  // to be NAMED "host:…" cannot be used to block a real install.
+  const [liveKey] = await db.select({ id: apiKeys.id }).from(apiKeys).where(and(
+    isNull(apiKeys.revokedAt),
+    or(
+      eq(apiKeys.hostId, id),
+      and(eq(apiKeys.name, `host:${id}`), sql`${apiKeys.scopes} @> '["host:*"]'::jsonb`),
+    ),
+  )).limit(1);
+  const midInstall = existing.state === 'installing' || existing.state === 'verifying';
+  if (midInstall && !liveKey) return null;
+  return {
+    status: 409,
+    error: `host ${id} is already registered (state=${existing.state}${liveKey ? ', holds a host key' : ''}) — a bootstrap token can only register a new host or finish an in-progress install. To re-issue this host's credential, revoke its api key (or delete the host) first, then re-run the installer.`,
+  };
+}
+
 export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/register', async (c) => {
@@ -311,6 +390,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!bs && auth?.role === 'host' && auth.hostId !== id) {
       console.warn(`[host-auth] ${auth.hostId ?? 'unbound'} tried to register host id ${id} — 403`);
       return c.json({ error: 'host credential not authorized for this host id' }, 403);
+    }
+    // …and the other half: the guard above was skipped ENTIRELY when a
+    // bootstrap token was presented, which left `bs` as the one credential that
+    // could name any id at all. See bootstrapClaimDenied for the full chain and
+    // for why a real re-install never lands here.
+    if (bs) {
+      const denied = await bootstrapClaimDenied(id);
+      if (denied) {
+        console.warn(`[host-auth] bootstrap token ${bs} refused for host id ${id} — ${denied.status}`);
+        return c.json({ error: denied.error }, denied.status);
+      }
     }
 
     // ── Early-install ping ──────────────────────────────────────────────
@@ -452,6 +542,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         prefix, hash,
         scopes: ['host:*'],
         name: `host:${id}`,
+        // The structural binding authenticate() reads to populate AuthCtx.hostId
+        // (and hence everything hostSelfGuard pins). `name` is kept only so
+        // existing dashboards/queries that display it are unchanged.
+        hostId: id,
       });
       return c.json({ id, api_key: token });
     }
@@ -472,6 +566,27 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const isBootstrap = auth?.apiKeyId?.startsWith('bootstrap:');
     if (!isBootstrap) { const g = hostSelfGuard(c, id); if (g) return g; } // bootstrap OR the host's own key
+    else {
+      // A bootstrap token may only plant a trust anchor for a host it could
+      // also register — i.e. one still mid-install with no credential of its
+      // own. Without this, the register-hijack chain had a second entrance:
+      // even with /register locked down, a leaked token could post a CA:TRUE
+      // cert for an ESTABLISHED host, and the SAN-IP check below would pass
+      // for anything on that host's registered IPs.
+      //
+      // The install-time POST (setup-vsock-rpc.sh, stage 5c) runs while the row
+      // is state='installing' — created by the installer's phase='installing'
+      // announce moments earlier — so the normal path is untouched. Every
+      // later publish is the host-agent's own republishVsockCert(), which
+      // authenticates with the host's key and takes the hostSelfGuard branch
+      // above; that is also what re-establishes trust on a re-install, so a
+      // refusal here self-heals on the next agent boot.
+      const denied = await bootstrapClaimDenied(id);
+      if (denied) {
+        console.warn(`[host-auth] bootstrap token refused vsock-cert for host id ${id} — ${denied.status}`);
+        return c.json({ error: denied.error }, denied.status);
+      }
+    }
     const caPath = process.env.PT_VSOCK_PROXY_CA;
     if (!caPath) return c.json({ error: 'CP has no PT_VSOCK_PROXY_CA configured' }, 503);
     const pem = (await c.req.text()).trim();

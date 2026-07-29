@@ -513,6 +513,17 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // fail-closes on missing membership, covering legacy/orphaned rows and
     // races, while this eagerly makes the revocation explicit and auditable.
     //
+    // Cookie sessions get the same treatment. Revoking the keys alone left the
+    // BROWSER session of a removed member working: better-auth's cookie cache
+    // serves a signed session payload for up to 30 s without touching the DB,
+    // and the session's active_organization_id still names the org they were
+    // just evicted from. Deleting the rows inside the same transaction means
+    // "removed" is true at commit for every credential type, not just for
+    // API keys. Scoped to sessions actually pointed at THIS org (plus any with
+    // no active org, which resolve by falling back to a membership this
+    // transaction is deleting) — a member of several orgs keeps the sessions
+    // they are using elsewhere.
+    //
     // The last-owner count moved INSIDE this transaction, behind the same row
     // lock POST /orgs/leave uses: two owners removing each other concurrently
     // could each read a count of 2 and each commit, orphaning the org.
@@ -528,7 +539,11 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await tx.delete(bauthMember).where(and(
         eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, target),
       ));
-      return { blocked: false as const, revokedKeyCount: revoked.length };
+      const killed = await tx.delete(bauthSession).where(and(
+        eq(bauthSession.userId, target),
+        sql`(${bauthSession.activeOrganizationId} = ${auth.orgId} OR ${bauthSession.activeOrganizationId} IS NULL)`,
+      )).returning({ id: bauthSession.id });
+      return { blocked: false as const, revokedKeyCount: revoked.length, killedSessionCount: killed.length };
     });
     if (outcome.blocked) {
       return c.json({ error: "can't remove the last owner — transfer ownership first" }, 409);
@@ -536,7 +551,11 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const revokedKeyCount = outcome.revokedKeyCount;
     await audit(c, 'org.member_removed', {
       resourceType: 'user', resourceId: target, sync: true,
-      metadata: { removed_role: m.role, revoked_api_keys: revokedKeyCount },
+      metadata: {
+        removed_role: m.role,
+        revoked_api_keys: revokedKeyCount,
+        killed_sessions: outcome.killedSessionCount,
+      },
     });
     return c.json({ ok: true });
   })
