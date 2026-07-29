@@ -41,6 +41,8 @@ export interface Config {
   recurringFailureCount: number;
   denialWindowMin: number;
   denialCountThreshold: number;
+  ramAllocRatio: number;
+  ramTightFreeMb: number;
   webhookUrl: string;
 }
 
@@ -69,6 +71,12 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     // 1, on purpose. This counts requests a CUSTOMER was refused, so the first
     // one already matters — the 2026-07-27 incident produced exactly two.
     denialCountThreshold: num('PT_ALERT_DENIAL_COUNT', 1),
+    // Mirrors overcommit.ram_alloc_ratio. Kept as its own knob because the cron
+    // runs out-of-process from the API and must not import the config registry.
+    ramAllocRatio: Number(env.PT_ALERT_RAM_ALLOC_RATIO ?? 0.8) || 0.8,
+    // One typical sandbox (2c/4096m is 62 of the 71 refusals). A host that cannot
+    // fit one more is out of the placement pool for practical purposes.
+    ramTightFreeMb: num('PT_ALERT_RAM_TIGHT_FREE_MB', 4096),
     webhookUrl:           env.PT_ALERT_WEBHOOK_URL ?? '',
   };
 }
@@ -101,6 +109,10 @@ export interface Metrics {
   // fleet at 12% CPU), the alerting was structurally blind and the USER reported
   // it to us. Counts API-level refusals — the shape a customer actually feels.
   userFacingDenials: number;
+  // Ready hosts with no room left for a typical sandbox, measured against the
+  // allocatable ceiling. Leading indicator for the capacity refusals that
+  // userFacingDenials only reports after the fact.
+  ramTightHosts: number;
 }
 
 // A DB-liveness probe that is deliberately NOT one of the 7 checks: it is the
@@ -163,6 +175,17 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     ['fullHosts', sql`SELECT count(*)::int AS n FROM hosts
         WHERE state = 'ready' AND disk_total_gb > 0
           AND disk_allocated_gb::float / disk_total_gb >= ${cfg.diskFullPct} / 100.0`],
+    // RAM headroom against the ALLOCATABLE ceiling — the line placement is
+    // actually judged against (ram_total_mb x overcommit.ram_alloc_ratio), not
+    // physical. fullHosts above only ever measured DISK, so a host at 95% of
+    // physical RAM never tripped anything: on 2026-07-28 a host sat past the
+    // reserve for 260 minutes, contributing zero placement capacity, while the
+    // only page that fired was userFacingDenials — i.e. AFTER 71 customer
+    // requests had already been refused. This is the leading indicator that was
+    // missing. Counts ready hosts that can no longer take a typical 4 GiB box.
+    ['ramTightHosts', sql`SELECT count(*)::int AS n FROM hosts
+        WHERE state = 'ready' AND ram_total_mb > 0
+          AND (ram_total_mb * ${cfg.ramAllocRatio} - ram_allocated_mb) < ${cfg.ramTightFreeMb}`],
     // A per-host error-event spike is the fingerprint of a host melting down
     // (the 2026-07-21 storm emitted 362 cmd_failed on one host). max-over-hosts
     // so ONE bad host trips it regardless of how healthy the rest are.
@@ -199,7 +222,7 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
                OR action LIKE '%rejected%' OR action LIKE '%exhausted%'
                OR action LIKE '%_limit%')`],
   ];
-  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0 };
+  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, ramTightHosts: 0 };
   const failed: (keyof Metrics)[] = [];
   const settled = await Promise.allSettled(checks.map(([, q]) => q));
   settled.forEach((r, i) => {
@@ -253,6 +276,9 @@ export function evaluate(m: Metrics, cfg: Config): Alert[] {
   // this counts requests a CUSTOMER was refused. One is already a bad session, and
   // on 2026-07-27 the total was exactly two — a threshold of 5 would have stayed
   // silent through the very incident this check exists for.
+  if (m.ramTightHosts > 0)
+    alerts.push({ key: 'host_ram_tight', severity: 'warning', count: m.ramTightHosts,
+      message: `${m.ramTightHosts} ready host(s) cannot fit another ${cfg.ramTightFreeMb} MiB sandbox (RAM allocation at/over the ${cfg.ramAllocRatio} reserve) — placement capacity is shrinking; the next burst gets refused` });
   if (m.userFacingDenials >= cfg.denialCountThreshold)
     alerts.push({ key: 'user_denied', severity: 'critical', count: m.userFacingDenials,
       message: `${m.userFacingDenials} user request(s) REFUSED in the last ${cfg.denialWindowMin}m (capacity / limits / denials) — customers are seeing failures; run: SELECT action, count(*) FROM audit_events WHERE status IN ('error','denied') AND created_at > now() - interval '${cfg.denialWindowMin} minutes' GROUP BY 1 ORDER BY 2 DESC` });
