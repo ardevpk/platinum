@@ -7,7 +7,7 @@
 
 import { Hono } from 'hono';
 import { db } from '../db/client';
-import { hosts } from '../db/schema';
+import { hosts, sandboxes } from '../db/schema';
 import { bauthInvitation, bauthMember, bauthOrganization } from '../auth/schema';
 import { auditRaw } from '../audit';
 import { sql, eq } from 'drizzle-orm';
@@ -568,7 +568,54 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     `)) as any[];
     const burnUsdHr = Number(cap.priced_cents_hr) / 100 + Number(cap.hosts_unpriced) * fallbackHostUsd;
     const capCpu = Number(cap.cpu_total);
-    const costPerVcpuHr = capCpu > 0 ? burnUsdHr / capCpu : 0;   // marginal $/vCPU-h at full util (CPU = binding constraint)
+    const costPerVcpuHr = capCpu > 0 ? burnUsdHr / capCpu : 0;   // marginal $/vCPU-h at NOMINAL capacity (see shape model below)
+    // ── BINDING-CONSTRAINT / STRANDED-CAPACITY model ────────────────────────
+    // costPerVcpuHr divides burn by every vCPU we own, which silently assumes all
+    // of them are sellable. Real traffic says otherwise: a host runs out of the
+    // resource its WORKLOAD is hungriest for, and everything else on the box is
+    // paid for but unsellable.
+    //
+    // Measured on prod 2026-07-29: demand is ~2048 MB per vCPU (989 sandboxes at
+    // 2c/4096m, 131 at 6c/12288m) while a host supplies 1610 MB per vCPU — and
+    // only 0.8 of that is offered for new placement. RAM therefore exhausts while
+    // CPU sits at ~24-30%, which is exactly what the 71 no_capacity rejections in
+    // 24h were: refusals on a fleet with most of its CPU idle.
+    //
+    // So the honest unit cost divides burn by the vCPU we can actually SELL. Both
+    // numbers are reported — nominal for continuity, effective for decisions —
+    // because the gap between them is the whole point: it is the fraction of the
+    // machine the current host shape wastes on this workload.
+    const ramRatio = cfgNumber(K.RAM_ALLOC_RATIO);
+    const [dem] = (await db.execute(sql`
+      SELECT COALESCE(AVG(ram_mb::numeric / NULLIF(cpu, 0)), 0)::float AS mb_per_vcpu,
+             COUNT(*)::int AS n
+        FROM ${sandboxes}
+       WHERE created_at > NOW() - (${hours} || ' hours')::INTERVAL AND cpu > 0
+    `)) as any[];
+    const demandMbPerVcpu = Number(dem?.mb_per_vcpu ?? 0);
+    const capRamMb = Number(cap.ram_total_mb ?? 0);
+    // What one vCPU can actually be paired with, after the placement reserve.
+    const supplyMbPerVcpu = capCpu > 0 ? (capRamMb * ramRatio) / capCpu : 0;
+    // <1 ⇒ RAM binds and that fraction of CPU is sellable. ≥1 ⇒ CPU binds; RAM is
+    // the stranded side. Guarded so a fleet with no demand sample reports 1 (no
+    // claim) rather than dividing by zero and inventing a number.
+    const sellableCpuFrac = demandMbPerVcpu > 0 && supplyMbPerVcpu > 0
+      ? Math.min(1, supplyMbPerVcpu / demandMbPerVcpu) : 1;
+    const bindingResource = sellableCpuFrac < 0.995 ? 'ram' : 'cpu';
+    const capacityShape = {
+      demand_mb_per_vcpu: demandMbPerVcpu,
+      demand_sample_n: Number(dem?.n ?? 0),
+      supply_mb_per_vcpu_raw: capCpu > 0 ? capRamMb / capCpu : 0,
+      supply_mb_per_vcpu_sellable: supplyMbPerVcpu,
+      ram_alloc_ratio: ramRatio,
+      binding_resource: bindingResource,
+      sellable_cpu_frac: sellableCpuFrac,
+      stranded_cpu_pct: (1 - sellableCpuFrac) * 100,
+      stranded_vcpu: capCpu * (1 - sellableCpuFrac),
+      // The burn attributable to CPU we can never sell at this workload mix.
+      stranded_cost_usd_hr: burnUsdHr * (1 - sellableCpuFrac),
+      cost_per_sellable_vcpu_hr: sellableCpuFrac > 0 ? costPerVcpuHr / sellableCpuFrac : 0,
+    };
     // revenue/usage over the window. Units: cpu rows = vCPU-seconds, ram_gib =
     // GiB-seconds (legacy ram_mb ×10/1024), storage = GiB-seconds. Orgs flagged
     // internal (bauth_organization.metadata.internal) plus the warm pool are
@@ -655,6 +702,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         burn_usd_per_hour: burnUsdHr, burn_usd_per_day: burnUsdHr * 24, burn_usd_per_month: burnUsdHr * 730,
         capacity: { vcpu: capCpu, ram_gib: Number(cap.ram_total_mb) / 1024, disk_gb: Number(cap.disk_total_gb) },
         cost_per_vcpu_hour_usd: costPerVcpuHr,
+        // What the fleet can actually SELL, vs what it owns. See the
+        // binding-constraint model above — this is the number that explains
+        // capacity rejections on a fleet whose CPU looks idle.
+        capacity_shape: capacityShape,
       },
       usage: { cpu_hours: cpuS / 3600, ram_gib_hours: ramGibS / 3600, storage_gb_hours: storGibS / 3600 },
       internal: {
