@@ -49,6 +49,11 @@ const ALLOWED: Route[] = [
   // the feature is silently dead in production.
   'POST /internal/hosts/:hostId/sealing-key',
   'POST /internal/hosts/:hostId/secrets/lease',
+  // Restart recovery: the canonical egress policy for the sandboxes this host
+  // just recovered from disk. Omitting this line 403s the recovery call, which
+  // does NOT fail loudly — the host leaves every recovered sandbox marked
+  // unhydrated and every substituting request for it fails closed, forever.
+  'POST /internal/hosts/:hostId/egress-policies',
   // CAS garbage collection: the fleet-wide live chunk-manifest set.
   'POST /internal/gc/chunk-manifests',
 ].map((spec) => {

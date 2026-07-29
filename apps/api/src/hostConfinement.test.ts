@@ -41,6 +41,10 @@ describe('allowlist — every endpoint the host-agent actually calls', () => {
     // middleware 403s the call and the whole feature is silently dead.
     ['POST', '/internal/hosts/host_1/sealing-key'],
     ['POST', '/internal/hosts/host_1/secrets/lease'],
+    // Restart recovery. Missing here, the global middleware 403s the call and
+    // the agent leaves every recovered sandbox unhydrated — permanently, and on
+    // a host that otherwise looks healthy.
+    ['POST', '/internal/hosts/host_1/egress-policies'],
     ['POST', '/internal/gc/chunk-manifests'],
   ];
   for (const [method, path] of ALLOWED) {
@@ -60,6 +64,14 @@ describe('allowlist — every endpoint the host-agent actually calls', () => {
     ['POST', '/internal/hosts/host_1/secrets/lease/extra'],
     ['POST', '/internal/hosts/sealing-key'],
     ['POST', '/internal/hosts/host_1/secrets/%6cease'],
+    ['GET',  '/internal/hosts/host_1/egress-policies'],
+    ['POST', '/internal/hosts/host_1/egress-policies/extra'],
+    ['POST', '/internal/hosts/egress-policies'],
+    // The per-sandbox tenant route, which is NOT a host endpoint: a host
+    // credential may READ the canonical policy for the boxes it holds, never
+    // write one for an arbitrary sandbox.
+    ['POST', '/v1/sandboxes/sbx_1/egress-policy'],
+    ['POST', '/internal/hosts/host_1/egress-policy'],
   ];
   for (const [method, path] of NEAR_MISSES) {
     test(`${method} ${path} → denied`, () => {

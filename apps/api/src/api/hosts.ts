@@ -25,10 +25,12 @@ import {
 } from '../orgSecrets/sealing';
 import { sealLeaseItems } from '../orgSecrets/seal';
 import {
-  hostLeaseGate, leaseAuditMetadata, planLease, LEASE_MAX_IDS, LEASE_MIN_IDS,
+  hostLeaseGate, leaseAuditMetadata, planLease, epochFeed, LEASE_MAX_IDS, LEASE_MIN_IDS,
+  SECRETS_EPOCH_FEED_MAX,
   type BindingRow as LeaseBindingRow, type SandboxRow as LeaseSandboxRow,
   type SecretRow as LeaseSecretRow,
 } from '../orgSecrets/lease';
+import { egressPayload } from './network';
 import { keyringConfigured, openSecret } from '../orgSecrets/crypto';
 
 const RegisterBody = z.object({
@@ -101,6 +103,22 @@ const LeaseBody = z.object({
     // memory and free JSON parsing for an authenticated machine credential.
     .refine((h) => Object.keys(h).length <= LEASE_MAX_IDS, { message: `have may name at most ${LEASE_MAX_IDS} sandboxes` })
     .optional(),
+});
+
+/**
+ * Batch bound on the restart-recovery policy fetch.
+ *
+ * Matches `egressPolicyBatchMax` in hosts/host-agent/cmd/host-agent/egress.go —
+ * the host pages at exactly this size, so a smaller value here turns every
+ * recovery batch on a busy host into a 400 and leaves it permanently
+ * unhydrated. Larger than the lease batch on purpose: this answer carries no
+ * credential and does no asymmetric crypto, and a host coming back from a
+ * reboot wants its whole VM set re-armed in as few round trips as possible.
+ */
+const EGRESS_POLICY_MAX_IDS = 256;
+
+const EgressPoliciesBody = z.object({
+  sandboxIds: z.array(z.string().min(1).max(128)).min(1).max(EGRESS_POLICY_MAX_IDS),
 });
 
 /** Incident dials, read PER CALL so an operator never has to restart the CP to retune one. */
@@ -1265,7 +1283,78 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     } catch { templateManifests = []; }
 
-    return c.json({ ok: true, stale, reapDisk, reapTemplates, warm, keepSnapshots, templateManifests });
+    // Org-secrets epoch feed (design v2). Per sandbox on THIS host that has at
+    // least one live binding, the current sandboxes.secrets_epoch.
+    //
+    // Two jobs, and only the first is why it exists:
+    //   1. It narrows the host's 15s lease reconcile. Without it the host asks
+    //      the CP about EVERY sandbox it holds every 15s — a full authz chain
+    //      and a binding lookup per sandbox, forever, on a fleet where almost
+    //      nothing has a credential bound.
+    //   2. It is the FASTER revocation signal. The heartbeat is a 5s loop
+    //      against the lease loop's 15s, so an epoch here that disagrees with
+    //      the one a lease was armed under zeroizes the credential up to 10s
+    //      earlier than the lease would have.
+    //
+    // ADVISORY ONLY. It is never an authorization input — entitlement is
+    // decided per request by the lease chain — so every failure mode here is
+    // fail-OPEN by construction: omit the field and the host asks about
+    // everything, which costs load and nothing else. That is why the whole
+    // block is in a try/catch and why an older host-agent that ignores the
+    // field is unaffected.
+    //
+    // Scoped to `ownedSandboxes` first (so the work is bounded by what the host
+    // actually holds, not by the fleet), then to live bindings (so the common
+    // no-secrets host does exactly one indexed probe and stops), then filtered
+    // by host_id + deleted_at in SQL. The host filter is what keeps another
+    // host's sandbox out of the answer even when this host names it, and it
+    // runs BEFORE the cap so a foreign id can never displace a real one.
+    let secretsEpochs: Record<string, number> | undefined;
+    let secretsEpochsTruncated = false;
+    if (body.ownedSandboxes !== undefined) {
+      try {
+        const ownedIds = (body.ownedSandboxes || []).slice(0, 2000)
+          .filter(s => /^sbx_[A-Za-z0-9_-]+$/.test(s));
+        secretsEpochs = {};
+        if (ownedIds.length) {
+          const boundRows = await db.select({ sandboxId: sandboxSecretBindings.sandboxId })
+            .from(sandboxSecretBindings)
+            .where(and(
+              inArray(sandboxSecretBindings.sandboxId, ownedIds),
+              isNull(sandboxSecretBindings.revokedAt),
+            ));
+          const boundIds = Array.from(new Set(boundRows.map(r => r.sandboxId)));
+          if (boundIds.length) {
+            const epochRows = await db.select({ id: sandboxes.id, secretsEpoch: sandboxes.secretsEpoch })
+              .from(sandboxes)
+              .where(and(
+                eq(sandboxes.hostId, id),
+                isNull(sandboxes.deletedAt),
+                inArray(sandboxes.id, boundIds),
+              ));
+            const feed = epochFeed(
+              epochRows.map(r => ({ id: r.id, secretsEpoch: Number(r.secretsEpoch ?? 0) })),
+              SECRETS_EPOCH_FEED_MAX,
+            );
+            secretsEpochs = feed.epochs;
+            secretsEpochsTruncated = feed.truncated;
+          }
+        }
+      } catch (e: any) {
+        // Fail open: no field ⇒ the host reconciles everything it holds.
+        console.warn(`[secrets] heartbeat epoch feed failed for host ${id}: ${e?.message}`);
+        secretsEpochs = undefined;
+        secretsEpochsTruncated = false;
+      }
+    }
+
+    return c.json({
+      ok: true, stale, reapDisk, reapTemplates, warm, keepSnapshots, templateManifests,
+      // Omitted entirely (not `{}`) when we could not compute it: an empty map
+      // is a POSITIVE assertion that nothing on this host has a binding, and
+      // the host narrows its reconcile on it. Absent means "no opinion".
+      ...(secretsEpochs === undefined ? {} : { secretsEpochs, secretsEpochsTruncated }),
+    });
   })
 
   // Long-poll-style: returns up to N pending commands for this host. Marks them in_progress.
@@ -2402,6 +2491,95 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     return c.json({
       hostId, kid: host!.sealingKid, issuedAt: now.toISOString(),
+      // Response-level default for the whole batch. The host reads the ITEM
+      // first and falls back to these, so an item may shorten its own window
+      // without the batch changing (sealLeaseItems). Both levels are emitted so
+      // a host that reads only one of them still arms something: an `unchanged`
+      // item with no window anywhere is a host told "your set is current" with
+      // nothing to re-arm against, and its lease just expires.
       ttlSeconds, notAfter, items: out,
     });
+  })
+
+  // ── Restart recovery: canonical egress policy for a batch of sandboxes ────
+  //
+  // The host-agent calls this at boot (egress.go, step 1.51) to re-apply the
+  // nft chain of every VM it recovered from disk. A sandbox stays UNHYDRATED
+  // until it is answered for, and while unhydrated every substituting request
+  // for it fails closed — so this route missing, 403ing on the confinement
+  // allowlist, or answering the wrong shape does not fail loudly. It leaves
+  // recovered sandboxes permanently unhydrated on a host that looks healthy.
+  //
+  // THREE OUTCOMES, and the host does something different for each. They are
+  // not interchangeable:
+  //   egress: <Wire>   apply this policy to the TAP
+  //   egress: null     this sandbox has NO policy — clear whatever is there
+  //   id absent        not yours / unknown — do not touch it
+  // `null` and absent are the pair that matters: teardownTAP deletes the
+  // per-sandbox chain, so "no policy" must be an explicit instruction to leave
+  // it clear, while "we have nothing to say about this id" must leave the
+  // host's own fail-closed marker in place rather than being read as "open".
+  //
+  // An unentitled id is OMITTED. Not an error, not a per-id reason, not a
+  // status. Everything else in this feature answers one uniform denial for the
+  // same reason (see orgSecrets/lease.ts): a per-id reason tells a machine
+  // credential — sitting on hardware that runs untrusted guests — whether a
+  // sandbox id exists elsewhere in the fleet. Omission carries the same
+  // instruction with no bit attached, and a 403 on the batch would strip the
+  // policy from every innocent sandbox in it.
+  //
+  // The `egress` value is `egressPayload()` VERBATIM: the exact fragment
+  // enqueueHostCommand splices into every fresh-TAP command. Re-deriving the
+  // shape here is precisely how the two drift, and a drift means recovery
+  // re-applies something subtly different from what start/resume/migrate
+  // applied — the failure this endpoint exists to prevent, reintroduced one
+  // layer up. There is a test that compares the two byte for byte.
+  //
+  // MUST be listed in hostConfinement.ts ALLOWED (see the lease route).
+  .post('/:id/egress-policies', async (c) => {
+    const auth = c.get('auth');
+    // HOST ONLY, and pinned to its own id, in the same fail-closed order as the
+    // lease route: role → (confinement allowlist, in the global middleware) →
+    // hostSelfGuard → per-sandbox placement in the SQL predicate below.
+    if (auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    const hostId = c.req.param('id');
+    const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+
+    // Bounded after authentication and self-pinning, before any DB work. The
+    // budget is deliberately generous: the host pages a whole recovered fleet
+    // through here in one burst at boot, and a 429 here delays hydration, which
+    // is the state where sandboxes fail closed.
+    if (!rateAllow(`egress-policies:${hostId}`, envFloat('PT_EGRESS_POLICY_RATE_PER_S', 4), envInt('PT_EGRESS_POLICY_BURST', 32))) {
+      return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
+    }
+
+    const body = EgressPoliciesBody.parse(await c.req.json());
+    const ids = Array.from(new Set(body.sandboxIds));
+
+    // Placement and liveness are in the SQL, so a sandbox that is not this
+    // host's never enters CP memory and can never be answered for by accident.
+    const rows = ids.length ? await db.select({ id: sandboxes.id, metadata: sandboxes.metadata })
+      .from(sandboxes)
+      .where(and(
+        eq(sandboxes.hostId, hostId),
+        isNull(sandboxes.deletedAt),
+        inArray(sandboxes.id, ids),
+      )) : [];
+    const byId = new Map(rows.map((r) => [r.id, r]));
+
+    // Request order (deduped) so a host can correlate the answer positionally
+    // during an incident. Ids with no row are skipped — that is the "absent"
+    // outcome above.
+    const policies: Array<{ sandboxId: string; egress: unknown }> = [];
+    for (const sandboxId of ids) {
+      const row = byId.get(sandboxId);
+      if (!row) continue;
+      // egressPayload returns {} for "no policy" and {egress: Wire} otherwise.
+      // The `?? null` is what turns the absent key into the explicit CLEAR
+      // instruction; dropping it would emit `egress: undefined`, which JSON
+      // erases, and the host would read the item as "no policy field at all".
+      policies.push({ sandboxId, egress: egressPayload(sandboxId, row).egress ?? null });
+    }
+
+    return c.json({ policies });
   });

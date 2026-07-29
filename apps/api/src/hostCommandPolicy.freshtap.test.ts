@@ -224,10 +224,21 @@ describe('OP_TAP_CLASS is exhaustive and fails closed', () => {
   test('the replay has exactly one implementation', () => {
     // egressPayload is the splice. If a call site starts hand-rolling it again
     // the centralization has been undone and the next op will forget.
+    //
+    // Three files may name it, and only three:
+    //   network.ts           defines it
+    //   hostCommandPolicy.ts splices it into every fresh-TAP command
+    //   hosts.ts             ANSWERS it, verbatim, to the host-agent's restart
+    //                        recovery fetch (POST /:id/egress-policies). That
+    //                        endpoint re-applies the same nft chain the splice
+    //                        applies, so it must emit the same bytes — calling
+    //                        egressPayload is exactly what this fence wants,
+    //                        and re-deriving the shape there is precisely the
+    //                        drift it exists to catch.
     const callers = sources()
       .filter((f) => /egressPayload/.test(readFileSync(f, 'utf8')))
       .map((f) => f.slice(API_ROOT.length + 1));
-    expect(callers.sort()).toEqual(['src/api/network.ts', 'src/hostCommandPolicy.ts']);
+    expect(callers.sort()).toEqual(['src/api/hosts.ts', 'src/api/network.ts', 'src/hostCommandPolicy.ts']);
   });
 });
 
