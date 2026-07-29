@@ -122,6 +122,23 @@ export type LeasePayload = {
 };
 
 /**
+ * How long a host may keep one lease armed.
+ *
+ * BOTH halves are mandatory and neither is redundant. The host arms
+ * `min(monotonic_now + ttlSeconds, wallclock notAfter)` and refuses a window
+ * whose two expiries disagree by more than 60s, because the CP does not control
+ * the host's clock: a host 10 minutes FAST reads every absolute expiry as
+ * already past and hot-loops the lease endpoint, and a host 10 minutes SLOW
+ * serves credentials ~15 minutes past a revocation. See seal.ts.
+ */
+export type LeaseWindow = {
+  /** Absolute expiry, ISO-8601 UTC. Compared as the exact STRING it is sent as. */
+  notAfter: string;
+  /** Relative expiry in seconds, for the host's monotonic clock. */
+  ttlSeconds: number;
+};
+
+/**
  * Per-item outcome. Three statuses, and the host's obligation for each:
  *
  *   denied     zeroize everything held for this sandbox, now.
@@ -304,6 +321,49 @@ export function planLease(input: PlanInput): PlannedItem[] {
     out.push({ sandboxId: rawId, status: 'ok', epoch, payload });
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// The heartbeat epoch feed
+// ---------------------------------------------------------------------------
+
+/**
+ * Ceiling on `secretsEpochs` in one heartbeat response.
+ *
+ * The feed is an OPTIMISATION, never an authorization input: it lets the host
+ * narrow its 15s lease reconcile to the sandboxes that actually have a binding
+ * instead of asking about every VM it holds, forever, on a fleet where almost
+ * nothing has a secret bound. Entitlement is still decided per request by the
+ * lease chain, so a wrong or missing feed costs load and nothing else.
+ *
+ * It is capped because the heartbeat is a 5s loop and an uncapped map is one
+ * more thing that grows with the biggest host in the fleet. Past the cap the CP
+ * says so (`secretsEpochsTruncated`) rather than silently shipping a partial
+ * map: a host that treated a truncated map as complete would stop asking about
+ * every sandbox that fell off the end, and a binding added to one of those
+ * would never be armed. Truncated ⇒ the host must fall back to asking about
+ * everything, which is exactly what it does when the field is absent.
+ */
+export const SECRETS_EPOCH_FEED_MAX = 512;
+
+/**
+ * Shape the heartbeat's epoch feed: sorted, deduped, capped.
+ *
+ * Sorted by id so the cap is deterministic — the same over-cap host gets the
+ * same 512 sandboxes on every beat rather than a query-order lottery that would
+ * make "which sandboxes are being fed" unreproducible during an incident.
+ */
+export function epochFeed(
+  rows: readonly { id: string; secretsEpoch: number }[],
+  max: number = SECRETS_EPOCH_FEED_MAX,
+): { epochs: Record<string, number>; truncated: boolean } {
+  const byId = new Map<string, number>();
+  for (const r of rows) byId.set(r.id, Number(r.secretsEpoch ?? 0));
+  const ids = Array.from(byId.keys()).sort();
+  const kept = ids.slice(0, Math.max(0, max));
+  const epochs: Record<string, number> = {};
+  for (const id of kept) epochs[id] = byId.get(id)!;
+  return { epochs, truncated: kept.length < ids.length };
 }
 
 /**

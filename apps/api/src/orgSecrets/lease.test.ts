@@ -7,7 +7,8 @@ import { describe, test, expect } from 'bun:test';
 import {
   HEARTBEAT_MAX_AGE_MS, LEASEABLE_HOST_STATES, LEASEABLE_SANDBOX_STATES,
   LEASE_DENY_REASON, LEASE_MAX_IDS, LEASE_MIN_IDS,
-  bindingEntitled, hostLeaseGate, leaseAuditMetadata, planLease, sandboxEntitled,
+  SECRETS_EPOCH_FEED_MAX,
+  bindingEntitled, epochFeed, hostLeaseGate, leaseAuditMetadata, planLease, sandboxEntitled,
   type BindingRow, type HostGateRow, type PlanInput, type SandboxRow, type SecretRow,
 } from './lease';
 import { SEALING_SOAK_MS } from './sealing';
@@ -308,5 +309,54 @@ describe('leaseAuditMetadata', () => {
       { sandboxId: 'b', status: 'unchanged', epoch: 2 },
     ]);
     expect(md).toMatchObject({ requested: 2, denied: 1, unchanged: 1, sealed: 0, bindings: [] });
+  });
+});
+
+// ── The heartbeat epoch feed ───────────────────────────────────────────────
+describe('epochFeed', () => {
+  const rows = (n: number, from = 0) =>
+    Array.from({ length: n }, (_, i) => ({ id: `sbx_${String(from + i).padStart(5, '0')}`, secretsEpoch: i }));
+
+  test('the cap is 512', () => {
+    expect(SECRETS_EPOCH_FEED_MAX).toBe(512);
+  });
+
+  test('under the cap: every row, no truncation flag', () => {
+    const { epochs, truncated } = epochFeed(rows(3));
+    expect(epochs).toEqual({ sbx_00000: 0, sbx_00001: 1, sbx_00002: 2 });
+    expect(truncated).toBe(false);
+  });
+
+  test('exactly at the cap is NOT truncated (the boundary is closed the safe way)', () => {
+    const { epochs, truncated } = epochFeed(rows(SECRETS_EPOCH_FEED_MAX));
+    expect(Object.keys(epochs).length).toBe(SECRETS_EPOCH_FEED_MAX);
+    expect(truncated).toBe(false);
+  });
+
+  test('over the cap: capped AND flagged', () => {
+    const { epochs, truncated } = epochFeed(rows(SECRETS_EPOCH_FEED_MAX + 1));
+    expect(Object.keys(epochs).length).toBe(SECRETS_EPOCH_FEED_MAX);
+    expect(truncated).toBe(true);
+  });
+
+  test('the cap is deterministic — sorted by id, not by query order', () => {
+    const shuffled = [...rows(10)].reverse();
+    const a = epochFeed(shuffled, 4);
+    const b = epochFeed(rows(10), 4);
+    expect(Object.keys(a.epochs)).toEqual(['sbx_00000', 'sbx_00001', 'sbx_00002', 'sbx_00003']);
+    expect(a.epochs).toEqual(b.epochs);
+    expect(a.truncated).toBe(true);
+  });
+
+  test('an empty feed is an empty map, not a truncation', () => {
+    expect(epochFeed([])).toEqual({ epochs: {}, truncated: false });
+  });
+
+  test('duplicate ids collapse and do not inflate the count', () => {
+    const { epochs, truncated } = epochFeed(
+      [{ id: 'sbx_1', secretsEpoch: 1 }, { id: 'sbx_1', secretsEpoch: 2 }], 1,
+    );
+    expect(epochs).toEqual({ sbx_1: 2 });
+    expect(truncated).toBe(false);
   });
 });

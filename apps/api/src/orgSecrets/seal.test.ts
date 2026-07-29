@@ -169,14 +169,89 @@ describe('fresh ephemeral per BUNDLE', () => {
     expect(a.commit).not.toBe(b.commit);
   });
 
-  test('non-ok items pass through sealLeaseItems untouched', () => {
+  test('a denied item passes through untouched — no window on something being zeroized', () => {
     const { pub } = hostKeypair();
-    const items: PlannedItem[] = [
-      { sandboxId: 'sbx_denied', status: 'denied', reason: 'not-entitled' },
-      { sandboxId: 'sbx_same', status: 'unchanged', epoch: 3 },
-    ];
-    const out = sealLeaseItems(items, { hostId: 'host_A', notAfter: CTX.notAfter, ttlSeconds: 300 }, pub);
-    expect(out).toEqual(items as never);
+    const denied: PlannedItem = { sandboxId: 'sbx_denied', status: 'denied', reason: 'not-entitled' };
+    const out = sealLeaseItems([denied], { hostId: 'host_A', notAfter: CTX.notAfter, ttlSeconds: 300 }, pub);
+    expect(out).toEqual([denied] as never);
+  });
+});
+
+// ── The re-arm window ──────────────────────────────────────────────────────
+//
+// An `unchanged` item is the host being told "the binding set you hold is still
+// current". Without an expiry on the wire it has nothing to re-arm against and
+// the lease it holds simply runs out, which is a credential silently going away
+// on a sandbox nothing changed about. The window is therefore carried at BOTH
+// levels — response-wide (the route) and per item (here) — so a host reading
+// either level alone still arms something.
+describe('the re-arm window', () => {
+  const WINDOW = { notAfter: CTX.notAfter, ttlSeconds: 300 };
+
+  test('an unchanged item carries the batch window', () => {
+    const { pub } = hostKeypair();
+    const out = sealLeaseItems(
+      [{ sandboxId: 'sbx_same', status: 'unchanged', epoch: 3 }],
+      { hostId: 'host_A', ...WINDOW }, pub,
+    );
+    expect(out[0]).toEqual({
+      sandboxId: 'sbx_same', status: 'unchanged', epoch: 3,
+      notAfter: WINDOW.notAfter, ttlSeconds: 300,
+    } as never);
+  });
+
+  test('an item-level override WINS over the batch window, on unchanged', () => {
+    const { pub } = hostKeypair();
+    const short = { notAfter: '2026-07-29T11:00:30.000Z', ttlSeconds: 30 };
+    const out = sealLeaseItems(
+      [
+        { sandboxId: 'sbx_short', status: 'unchanged', epoch: 1 },
+        { sandboxId: 'sbx_default', status: 'unchanged', epoch: 2 },
+      ],
+      {
+        hostId: 'host_A', ...WINDOW,
+        windowFor: (it) => (it.sandboxId === 'sbx_short' ? short : undefined),
+      },
+      pub,
+    );
+    expect(out[0]).toMatchObject({ notAfter: short.notAfter, ttlSeconds: 30 });
+    // The override is per ITEM: the sibling keeps the batch default. This is
+    // the property that makes shortening one sandbox's window not an outage
+    // for the other 63 in the batch.
+    expect(out[1]).toMatchObject({ notAfter: WINDOW.notAfter, ttlSeconds: 300 });
+  });
+
+  test('an item-level override on an `ok` item lands INSIDE the AAD', () => {
+    const { pub, priv } = hostKeypair();
+    const short = { notAfter: '2026-07-29T11:00:30.000Z', ttlSeconds: 30 };
+    const item: PlannedItem = {
+      sandboxId: 'sbx_1', status: 'ok', epoch: 7,
+      payload: { sandboxId: 'sbx_1', epoch: 7, bindings: [] },
+    };
+    const out = sealLeaseItems([item], { hostId: 'host_A', ...WINDOW, windowFor: () => short }, pub);
+    const bundle = (out[0] as { bundle: SealedBundle }).bundle;
+    expect(bundle.notAfter).toBe(short.notAfter);
+    expect(bundle.ttlSeconds).toBe(30);
+    // Authenticated, not decorative: the opener derives its key and AAD from
+    // the header's own window, so editing either field in flight breaks the
+    // commitment/tag rather than lengthening the window.
+    expect(openBundle(bundle, { hostId: 'host_A', sandboxId: 'sbx_1' }, priv)).toContain('"epoch":7');
+    expect(() => openBundle({ ...bundle, ttlSeconds: 3600 }, { hostId: 'host_A', sandboxId: 'sbx_1' }, priv))
+      .toThrow(/key commitment|authentication/);
+  });
+
+  test('with no override every item shares the batch window', () => {
+    const { pub } = hostKeypair();
+    const out = sealLeaseItems(
+      [
+        { sandboxId: 'sbx_1', status: 'ok', epoch: 1, payload: { sandboxId: 'sbx_1', epoch: 1, bindings: [] } },
+        { sandboxId: 'sbx_2', status: 'unchanged', epoch: 2 },
+      ],
+      { hostId: 'host_A', ...WINDOW }, pub,
+    );
+    expect((out[0] as { bundle: SealedBundle }).bundle.notAfter).toBe(WINDOW.notAfter);
+    expect((out[0] as { bundle: SealedBundle }).bundle.ttlSeconds).toBe(300);
+    expect(out[1]).toMatchObject({ notAfter: WINDOW.notAfter, ttlSeconds: 300 });
   });
 });
 

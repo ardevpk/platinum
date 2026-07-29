@@ -56,7 +56,7 @@
 
 import { createCipheriv, createDecipheriv, createHash, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes, timingSafeEqual } from 'node:crypto';
 import { rawFromX25519PublicKey, x25519PrivateKeyFromRaw, x25519PublicKeyFromRaw, X25519_KEY_BYTES } from './sealing';
-import type { PlannedItem } from './lease';
+import type { LeaseWindow, PlannedItem } from './lease';
 
 export const SEAL_AAD_DOMAIN = 'pt.secret.seal.v1';
 export const SEAL_ALG = 'X25519-HKDF-SHA256-AES-256-GCM';
@@ -272,14 +272,29 @@ export function openBundle(b: SealedBundle, expect: { hostId: string; sandboxId:
 // Response assembly
 // ---------------------------------------------------------------------------
 
-/** One item as it appears on the wire. `denied` and `unchanged` pass through unchanged. */
+/**
+ * One item as it appears on the wire.
+ *
+ * `unchanged` carries the re-arm WINDOW and `denied` does not, and that split is
+ * the whole point of the shape. An `ok` item's window lives inside the bundle,
+ * where the AAD authenticates it. An `unchanged` item has no bundle — the host
+ * is re-arming plaintext it already holds — so without an explicit window it is
+ * told "your set is still current" with nothing to arm against, and the lease it
+ * holds simply runs out. A `denied` item is being zeroized; a window on it would
+ * be a contradiction.
+ *
+ * Both fields are ALSO emitted at response level (see the route). The host reads
+ * the item first and falls back to the response, so an item-level value is an
+ * override and the response-level pair is the batch default. Emitting both means
+ * a host that reads only one of the two levels still works.
+ */
 export type LeaseResponseItem =
   | Extract<PlannedItem, { status: 'denied' }>
-  | Extract<PlannedItem, { status: 'unchanged' }>
+  | (Extract<PlannedItem, { status: 'unchanged' }> & LeaseWindow)
   | { sandboxId: string; status: 'ok'; epoch: number; bundle: SealedBundle };
 
 /**
- * Seal every `ok` item in a lease plan.
+ * Seal every `ok` item in a lease plan, and stamp the re-arm window on the rest.
  *
  * THIS is the loop the "fresh ephemeral per bundle" rule is about, and it is a
  * function rather than four inline lines in the route precisely so a test can
@@ -287,17 +302,26 @@ export type LeaseResponseItem =
  * on every call; there is deliberately nothing hoistable here. If a future
  * optimisation moves a keypair above this loop, the distinct-epk test fails —
  * that is the test's entire job.
+ *
+ * `windowFor` is the per-item override hook: return a window for one item and it
+ * wins over the batch default, for `ok` items INSIDE the AAD (so a shortened
+ * window on a sealed bundle cannot be edited back out in flight) and for
+ * `unchanged` items on the item itself. It exists so a single sandbox can be
+ * given a shorter re-arm window without failing the batch — the same reason
+ * every other decision in this feature is per item rather than per request.
  */
 export function sealLeaseItems(
   items: readonly PlannedItem[],
-  ctx: { hostId: string; notAfter: string; ttlSeconds: number },
+  ctx: { hostId: string } & LeaseWindow & { windowFor?: (item: PlannedItem) => LeaseWindow | undefined },
   hostPub: Buffer,
 ): LeaseResponseItem[] {
   return items.map((it) => {
-    if (it.status !== 'ok') return it;
+    if (it.status === 'denied') return it;
+    const w = ctx.windowFor?.(it) ?? { notAfter: ctx.notAfter, ttlSeconds: ctx.ttlSeconds };
+    if (it.status === 'unchanged') return { ...it, notAfter: w.notAfter, ttlSeconds: w.ttlSeconds };
     const bundle = sealBundle(JSON.stringify(it.payload), {
       hostId: ctx.hostId, sandboxId: it.sandboxId, epoch: it.epoch,
-      notAfter: ctx.notAfter, ttlSeconds: ctx.ttlSeconds,
+      notAfter: w.notAfter, ttlSeconds: w.ttlSeconds,
     }, hostPub);
     return { sandboxId: it.sandboxId, status: 'ok' as const, epoch: it.epoch, bundle };
   });

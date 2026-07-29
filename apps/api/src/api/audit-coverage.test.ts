@@ -46,6 +46,11 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/vsock-cert': 'machine channel — per-VM cert issue',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/snap-refs': 'machine channel — snapshot bookkeeping',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/replica-arrived': 'machine channel — replication callback',
+  // POST only because it carries a batch of ids in the body. It reads the
+  // canonical egress policy for sandboxes the calling host already runs and
+  // mutates nothing; a row per recovery batch would bury the log for a
+  // credentialless read the host could equally have made 256 times as a GET.
+  'hosts.ts:POST:/:id/egress-policies': 'machine channel — read-only batch fetch, mutates nothing',
 
   // ── Per-operation data-plane I/O inside a sandbox. A busy box does thousands
   // of file ops; auditing each would bury the control-plane events. This is the
