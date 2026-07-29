@@ -185,7 +185,8 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     // missing. Counts ready hosts that can no longer take a typical 4 GiB box.
     ['ramTightHosts', sql`SELECT count(*)::int AS n FROM hosts
         WHERE state = 'ready' AND ram_total_mb > 0
-          AND (ram_total_mb * ${cfg.ramAllocRatio} - ram_allocated_mb) < ${cfg.ramTightFreeMb}`],
+          AND (ram_total_mb::float8 * ${cfg.ramAllocRatio}::float8 - ram_allocated_mb::float8)
+              < ${cfg.ramTightFreeMb}::float8`],
     // A per-host error-event spike is the fingerprint of a host melting down
     // (the 2026-07-21 storm emitted 362 cmd_failed on one host). max-over-hosts
     // so ONE bad host trips it regardless of how healthy the rest are.
