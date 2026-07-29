@@ -11,6 +11,7 @@ import { orgLimits } from '../config';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { isCrossOrgActor } from './_helpers';
+import { audit } from '../audit';
 import { createHash } from 'node:crypto';
 import { open } from 'node:fs/promises';
 
@@ -521,6 +522,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       captureCondition: body.captureCondition ?? null,
       captureEnv: body.captureEnv ?? null,
     }).onConflictDoUpdate({ target: templates.id, set: { state: 'ready' } });
+    await audit(c, 'template.create', { resourceType: 'template', resourceId: id,
+      metadata: { name: body.name, version: body.version, source: 'register', global: scope.orgId === null } });
     return c.json({ id, name: body.name, content_hash: body.contentHash ?? actualHash }, 201);
   })
   // Derive a STATEFUL child template from a ready parent — same rootfs/kernel/
@@ -606,6 +609,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       captureEnv: body.capture_env ?? null,
       buildSpec: { derived_from: parent.id },
     });
+    await audit(c, 'template.derive', { resourceType: 'template', resourceId: id,
+      metadata: { name: body.name, parent_id: parent.id, capture: 'stateful' } });
     return c.json({ id, name: body.name, parent_id: parent.id, state: 'ready' }, 201);
   })
   // Build a template from a Docker / OCI image. The control plane inserts a
@@ -711,6 +716,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       },
     });
 
+    await audit(c, 'template.build', { resourceType: 'template', resourceId: tplId,
+      metadata: { name: body.name, source: 'image', image: body.image } });
     return c.json({
       id: tplId,
       name: body.name,
@@ -802,6 +809,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         maxSizeMb: auth.role === 'admin' ? 0 : ORG_MAX_SIZE_MB,
       },
     });
+    await audit(c, 'template.build', { resourceType: 'template', resourceId: tplId,
+      metadata: { name: body.name, source: 'spec', base_image: body.base_image, steps: body.steps.length } });
     return c.json({
       id: tplId, name: body.name, base_image: body.base_image, steps: body.steps.length, state: 'building',
       message: 'build queued — poll GET /v1/templates for state=ready/failed',
@@ -827,6 +836,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
     // 1h to upload — generous for a multi-100MB context over a slow link.
     const uploadUrl = s3.presign(contextS3Key, { method: 'PUT', expiresIn: 3600 });
+    await audit(c, 'template.upload_presigned', { resourceType: 'template',
+      metadata: { context_s3_key: contextS3Key } });
     return c.json({ context_s3_key: contextS3Key, upload_url: uploadUrl });
   })
 
@@ -906,6 +917,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         rootfsPath: expectedRootfs,
       },
     });
+    await audit(c, 'template.build', { resourceType: 'template', resourceId: tplId,
+      metadata: { name: body.name, source: 'context', context_s3_key: body.context_s3_key, dockerfile: body.dockerfile } });
     return c.json({
       id: tplId, name: body.name, state: 'building',
       message: 'build queued — poll GET /v1/templates for state=ready (or failed with build_logs)',
@@ -973,6 +986,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         rootfsPath: expectedRootfs,
       },
     });
+    await audit(c, 'template.build', { resourceType: 'template', resourceId: tplId,
+      metadata: { name: body.name, source: 'git', repo: body.repo, ref: body.ref ?? null } });
     return c.json({
       id: tplId, name: body.name, state: 'building',
       message: 'build queued — poll GET /v1/templates for state=ready (or failed with build_logs)',
@@ -1056,6 +1071,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         files: body.files.map((f) => ({ s3Key: f.s3_key, guestPath: f.guest_path, mode: f.mode ?? 0 })),
       },
     });
+    await audit(c, 'template.patch', { resourceType: 'template', resourceId: tplId,
+      metadata: { name: body.name, source_template_id: src.id, files: body.files.length } });
     return c.json({
       id: tplId, name: body.name, state: 'building', source: src.name,
       message: 'template-patch queued — poll GET /v1/templates for state=ready',
@@ -1116,6 +1133,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (Object.keys(set).length === 0) return c.json({ error: 'nothing to update' }, 400);
     await db.update(templates).set(set).where(eq(templates.id, id));
     const [updated] = await db.select().from(templates).where(eq(templates.id, id)).limit(1);
+    await audit(c, 'template.update', { resourceType: 'template', resourceId: id,
+      metadata: { fields: Object.keys(set) } });
     return c.json(updated);
   })
 
@@ -1194,6 +1213,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       buildPhase: 'cancelled',
     }).where(and(eq(templates.id, id), eq(templates.state, 'building')))
       .returning({ id: templates.id });
+    await audit(c, 'template.build_cancelled', { resourceType: 'template', resourceId: id,
+      metadata: { cancelled: flipped.length > 0, killed_command: !!cmd } });
     return c.json({ id, state: 'failed', cancelled: flipped.length > 0, killedCommand: !!cmd });
   })
 
@@ -1312,6 +1333,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     };
     await evictRootfs();
+    await audit(c, 'template.delete', { resourceType: 'template', resourceId: id,
+      metadata: { derived_deprecated: children.length } });
     return c.json({ id, state: 'deprecated', derived_deprecated: children.length });
   })
 
@@ -1335,5 +1358,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       defaultCpu: 1, defaultRamMb: 512, defaultDiskGb: 2,
       state: 'ready',
     });
+    await audit(c, 'template.create', { resourceType: 'template', resourceId: tplId,
+      metadata: { name: body.name, source: 'snapshot', snapshot_id: body.snapshot_id } });
     return c.json({ id: tplId, name: body.name, fromSnapshot: body.snapshot_id }, 201);
   });
