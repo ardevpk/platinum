@@ -572,6 +572,15 @@ func main() {
 		}
 	}
 	acquireSingletonLock()
+	// Process-wide memory hygiene, BEFORE anything else runs: PR_SET_DUMPABLE=0
+	// (a dumpable process can be core-dumped into whatever core_pattern names,
+	// and its /proc/PID/mem is readable by the real uid — either is a complete
+	// read of the credential arena), the RLIMIT_CORE assertion, and the mlock'd
+	// arena itself. Memoized, so the later call from hydrateSecretLeases is
+	// free. A failure here disables org secrets and nothing else.
+	if err := secretsBootHardening(); err != nil {
+		log.Printf("[secrets] process hardening incomplete: %v — org secrets will not be armed on this host", err)
+	}
 	if publicIP == "" {
 		publicIP = detectPublicIP()
 	}
@@ -648,6 +657,10 @@ func main() {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+	// Graceful shutdown wipes every credential. secretLeaseLoop does the same on
+	// ctx.Done, but this covers the paths where the loop never started (secrets
+	// disabled, an early fatal) and costs nothing when there is nothing armed.
+	defer zeroizeAllSecrets("graceful shutdown")
 
 	// 1. Register (reuse persisted host id if any). If we have a persisted
 	// host api key from a prior register, prefer it over the env-provided
@@ -688,6 +701,21 @@ func main() {
 	// 1.5. Recover in-memory vms map for any CH process still alive on disk.
 	// Lets stop/exec/file ops keep working across host-agent restarts.
 	recoverRunningVMs()
+	// 1.51. Re-apply the canonical egress policy to every VM we just recovered.
+	//
+	// nft rules are KERNEL state and survive an agent restart; proxyReg and the
+	// lazy proxy listener do not. The control plane only replays a policy on a
+	// FRESH TAP (start/resume/migrate), and a restart creates no TAP — so
+	// without this a proxied sandbox comes back with its :80/:443 still
+	// redirected into a proxy port that has no listener and no registry entry,
+	// and its traffic blackholes silently. See the header block above
+	// recoverEgressPolicies in egress.go for the full story and the tradeoff
+	// (this makes the CP a hard dependency for boot recovery).
+	//
+	// ORDERING: must be AFTER recoverRunningVMs — it needs vms[] for each
+	// sandbox's TAP name and address — and BEFORE pollLoop (1.9), which starts
+	// running commands against these same sandboxes.
+	recoverEgressPolicies()
 	// 1.52. PHASE B of cross-tenant isolation: seed the per-TAP anti-spoof sets
 	// from the VMs we just recovered, then arm the anti-spoof rules. This can
 	// only run HERE, never in the capability check: the check runs before
@@ -703,6 +731,18 @@ func main() {
 			ensureAntispoof()
 		}
 	}()
+	// 1.53. Org-secrets: prove the process is safe to hold plaintext in, publish
+	// the sealing identity, take one lease pass for the recovered sandboxes, and
+	// start the renewal loop.
+	//
+	// ORDERING: must be AFTER recoverEgressPolicies (1.51) and ensureAntispoof
+	// (1.52). The secrets health gate requires a proxy registry entry, a bound
+	// listener, AND antispoofInstalled && l2Mode()==enforce — none of which
+	// exist until those two have run, so a lease armed earlier would be
+	// zeroized by its own first health check. Also before pollLoop (1.9): every
+	// recovered sandbox fails closed until its first lease answer lands, and
+	// commands start arriving the moment the poll loop starts.
+	hydrateSecretLeases(ctx)
 	// 1.55. Reconcile orphaned in-flight commands. A restart (deploy host-roll)
 	// SIGKILLs any template build / archive / backup this agent was running — the
 	// subprocess dies (its agent-owned stdout pipe breaks → SIGPIPE) but nothing
@@ -1428,10 +1468,19 @@ func heartbeatLoop(ctx context.Context) {
 					Name          string `json:"name"`
 					ManifestS3Key string `json:"manifestS3Key"`
 				} `json:"templateManifests"`
+				// Org-secrets epoch per sandbox. The heartbeat runs every 5 s
+				// against the lease loop's 15 s, so this is the FASTER
+				// revocation signal: an epoch here that disagrees with the one
+				// a lease was armed under fails condition 4 of the health gate
+				// and the credential is zeroized on the next sweep. Absent on a
+				// CP that predates the feature → nil → the gate falls back to
+				// the epoch the lease itself carried.
+				SecretsEpochs map[string]int64 `json:"secretsEpochs"`
 			}
 			if err := postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil {
 				continue
 			}
+			noteCPEpochFeed(resp.SecretsEpochs)
 			// Refresh the evictor's keep-list + manifest map. Only overwrite when
 			// the CP actually sent the field (nil = old CP / transient omission),
 			// so a single fieldless response can't blank a good keep-set.
@@ -2505,6 +2554,12 @@ func handle(ctx context.Context, c hostCommand) {
 			SandboxID string `json:"sandboxId"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		// Zeroize BEFORE the stop, not after. pauseAndSave writes a memory
+		// snapshot; a credential still armed at that point is a credential the
+		// host is holding while the bytes that reference it are being persisted,
+		// and a failed stop that leaves the box running just gets its lease back
+		// on the next reconcile tick (≤15 s) — the fail-closed direction.
+		zeroizeSandbox(p.SandboxID, "sandbox.stop")
 		if err := pauseAndSave(p.SandboxID); err != nil {
 			if errors.Is(err, errAlreadyStopped) {
 				// Already stopped / deleted / never on this host → idempotent no-op
@@ -3938,6 +3993,11 @@ func recoverOneFromDisk(sandboxID string) (*vmEntry, error) {
 // Map deletion happens BEFORE the kill so a concurrent op can't find the
 // half-destroyed entry and try to act on it.
 func teardownVM(sandboxID string, keepDisk bool) {
+	// Credentials go first, unconditionally and before the early return: a
+	// sandbox that is no longer in vms[] is a sandbox nothing on this host is
+	// entitled to hold a credential for, and the "not in the map" path is
+	// exactly the one a stopped-then-deleted box takes.
+	zeroizeSandbox(sandboxID, "vm teardown")
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	delete(vms, sandboxID)
