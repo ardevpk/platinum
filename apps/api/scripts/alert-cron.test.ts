@@ -9,6 +9,7 @@ const cfg: Config = {
   failedWindowMin: 5, failedCountThreshold: 5, diskFullPct: 90, recurringFailureCount: 20,
   denialWindowMin: 10, denialCountThreshold: 1,
   ramAllocRatio: 0.8, ramTightFreeMb: 4096, webhookUrl: '',
+  buildWindowMin: 30, buildFailThreshold: 1,
 };
 const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, ramTightHosts: 0 };
 
@@ -179,15 +180,17 @@ describe('probeDb / probeDbWithRetry', () => {
 
 describe('gather', () => {
   test('reports which checks failed without killing the run', async () => {
-    // Order mirrors the checks array in gather(); userFacingDenials is last.
-    const sql = makeSql(['fail', 'ok', 'ok', 'ok', 'ok', { rows: [{ n: 2 }] }, 'ok', 'ok', { rows: [{ n: 4 }] }, { rows: [{ n: 7 }] }]);
+    // Order mirrors the checks array in gather(); userFacingDenials is last and
+    // failedBuilds sits immediately before it.
+    const sql = makeSql(['fail', 'ok', 'ok', 'ok', 'ok', { rows: [{ n: 2 }] }, 'ok', 'ok', { rows: [{ n: 4 }] }, { rows: [{ n: 3 }] }, { rows: [{ n: 7 }] }]);
     const g = await gather(sql, cfg);
-    expect(g.total).toBe(10);
+    expect(g.total).toBe(11);
     expect(g.failed).toEqual(['stuckProvisioning']);
     expect(g.metrics.stuckProvisioning).toBe(0);
     expect(g.metrics.cordonedOrDiskCrit).toBe(4);
     expect(g.metrics.userFacingDenials).toBe(7);
     expect(g.metrics.ramTightHosts).toBe(2);
+    expect(g.metrics.failedBuilds).toBe(3);
   });
 
   test('a fulfilled-but-empty rowset marks the key failed instead of throwing', async () => {
@@ -382,4 +385,48 @@ describe('Better Stack delivery', () => {
     });
     expect(posts).toHaveLength(1);
   });
+});
+
+
+// ── Customer build failures must page ────────────────────────────────────────
+//
+// 2026-07-29: a customer's template build failed three times over ~27 minutes on
+// a Dockerfile heredoc buildah 1.33 cannot parse. Every host was healthy, no
+// command was stuck, no queue was backed up — so all ten existing checks read
+// green and nothing paged. We learned about it when the customer wrote
+// "why.. all fails users complain wtf". That is the gap this closes.
+
+describe('failed builds', () => {
+  const m = (over: Partial<Metrics> = {}): Metrics => ({
+    stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0,
+    fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0,
+    userFacingDenials: 0, ramTightHosts: 0, failedBuilds: 0, ...over,
+  });
+
+  test('ONE failed build pages — a build that reached failed already spent its retries', () => {
+    const a = evaluate(m({ failedBuilds: 1 }), cfg);
+    expect(a.map(x => x.key)).toContain('build_failed');
+    expect(a.find(x => x.key === 'build_failed')!.severity).toBe('critical');
+  });
+
+  test('the message points at where the reason actually is', () => {
+    // The customer-visible error is just "build failed"; the operator needs to
+    // be sent to build_logs or the page is as useless as the error was.
+    const a = evaluate(m({ failedBuilds: 2 }), cfg);
+    expect(a.find(x => x.key === 'build_failed')!.message).toContain('build_logs');
+  });
+
+  test('no failed builds, no page', () => {
+    expect(evaluate(m(), cfg).map(x => x.key)).not.toContain('build_failed');
+  });
+});
+
+// The literal `cfg` above must carry every key readConfig produces. When
+// failedBuilds was added, cfg lacked buildFailThreshold, so `1 >= undefined`
+// was false and the new check quietly evaluated to nothing — green tests for a
+// dead alert. That is the same failure mode as the ramTightHosts cast bug: the
+// test passed because it was not really exercising the thing.
+test('the test config covers every key readConfig produces', () => {
+  const missing = Object.keys(readConfig({})).filter(k => !(k in cfg));
+  expect(missing).toEqual([]);
 });
