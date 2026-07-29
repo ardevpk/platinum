@@ -27,7 +27,15 @@
     { "op": "volumes.get",     "ts": "volumes.get",     "py": "volumes.get" },
     { "op": "volumes.delete",  "ts": "volumes.delete",  "py": "volumes.delete" },
     { "op": "volumes.attach",  "ts": "volumes.attach",  "py": "volumes.attach" },
-    { "op": "volumes.detach",  "ts": "volumes.detach",  "py": "volumes.detach" }
+    { "op": "volumes.detach",  "ts": "volumes.detach",  "py": "volumes.detach" },
+    { "op": "secrets.create",  "ts": "secrets.create",  "py": "secrets.create" },
+    { "op": "secrets.list",    "ts": "secrets.list",    "py": "secrets.list" },
+    { "op": "secrets.get",     "ts": "secrets.get",     "py": "secrets.get" },
+    { "op": "secrets.update",  "ts": "secrets.update",  "py": "secrets.update" },
+    { "op": "secrets.rotate",  "ts": "secrets.rotate",  "py": "secrets.rotate" },
+    { "op": "secrets.delete",  "ts": "secrets.delete",  "py": "secrets.delete" },
+    { "op": "secrets.bind",    "ts": "secrets.bind",    "py": "secrets.bind" },
+    { "op": "secrets.unbind",  "ts": "secrets.unbind",  "py": "secrets.unbind" }
   ],
   "sandbox": [
     { "op": "exposed_url", "ts": "exposedUrl",  "py": "exposed_url" },

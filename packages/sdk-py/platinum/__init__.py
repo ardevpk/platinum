@@ -197,6 +197,7 @@ class Platinum:
         self.health = _Health(self)
         self.webhooks = _Webhooks(self)
         self.volumes = _Volumes(self)
+        self.secrets = _Secrets(self)
 
     def __enter__(self) -> "Platinum":
         return self
@@ -498,6 +499,211 @@ class _Volumes:
 
     def detach(self, volume_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/detach", json={}))
+
+
+# ───────────────────────── org secrets ─────────────────────────
+#
+# A secret is an org-scoped credential the sandbox NEVER holds. There is no
+# env var, no file and no placeholder inside the guest. The host's egress proxy
+# writes the value into the request headers named in ``headers``, on HTTPS
+# only, for the exact hostnames in ``allow``, on its way out.
+#
+# Two things the shapes below cannot express, so read them here:
+#   * ``allow`` IS the security boundary. A sandbox can spend the credential
+#     against any host on that list without limit. A host it can write to and
+#     read back from is equivalent to publishing the credential.
+#   * The value is never returned by any endpoint at any scope. Nothing in
+#     this module can hand it back — see ``_to_secret``.
+
+
+def _check_allow(allow: List[str]) -> List[str]:
+    """Refuse a wildcard before it reaches the wire.
+
+    The API refuses it too; doing it here means the error names the real
+    problem at the call site. A wildcard hands the holder every subdomain,
+    including ones an attacker can register or write to, which collapses the
+    boundary the allowlist exists to draw.
+    """
+    if not isinstance(allow, (list, tuple)) or len(allow) == 0:
+        raise PlatinumError(0, None, "secrets: allow must name at least one exact hostname",
+                            "invalid_allow")
+    for entry in allow:
+        if isinstance(entry, str) and "*" in entry:
+            raise PlatinumError(
+                0, None,
+                f"secrets: wildcard allow entry {entry!r} is not permitted — list exact hostnames",
+                "wildcard_allow_forbidden")
+    return list(allow)
+
+
+def _secret_path(secret_id: str) -> str:
+    """Encode an id into one path segment. A malformed id then 404s instead of
+    reaching a different route — and the scope gate refuses ``%`` outright, so
+    a smuggled path can never be graded as a weaker scope than it deserves."""
+    from urllib.parse import quote
+    return quote(str(secret_id or ""), safe="")
+
+
+# Explicit projections, mirroring the API's own rule: a raw response body is
+# never handed back to the caller. If a future server (or a proxy in the
+# middle) ever put a `value` in a secrets response, it would stop here rather
+# than land in a caller's log line. The cost is that a genuinely new metadata
+# field needs an SDK bump to become visible.
+def _str(v: Any) -> str:
+    return v if isinstance(v, str) else ""
+
+
+def _str_or_none(v: Any) -> Optional[str]:
+    return v if isinstance(v, str) else None
+
+
+def _str_list(v: Any) -> List[str]:
+    return [x for x in v if isinstance(x, str)] if isinstance(v, list) else []
+
+
+def _to_secret(raw: Any) -> dict[str, Any]:
+    r = raw if isinstance(raw, dict) else {}
+    return {
+        "id": _str(r.get("id")),
+        "name": _str(r.get("name")),
+        "description": _str_or_none(r.get("description")),
+        "current_gen": r.get("current_gen") if isinstance(r.get("current_gen"), int) else 0,
+        "allow": _str_list(r.get("allow")),
+        "headers": _str_list(r.get("headers")),
+        "on_echo": "redact" if r.get("on_echo") == "redact" else "block",
+        "created_at": _str_or_none(r.get("created_at")),
+        "created_by": _str_or_none(r.get("created_by")),
+        "last_used_at": _str_or_none(r.get("last_used_at")),
+    }
+
+
+def _to_binding(raw: Any) -> dict[str, Any]:
+    r = raw if isinstance(raw, dict) else {}
+    return {
+        "id": _str(r.get("id")),
+        "sandbox_id": _str(r.get("sandbox_id")),
+        "secret_id": _str(r.get("secret_id")),
+        "env_name": _str(r.get("env_name")),
+        "created_at": _str_or_none(r.get("created_at")),
+        "revoked_at": _str_or_none(r.get("revoked_at")),
+    }
+
+
+def _to_secret_page(raw: Any) -> dict[str, Any]:
+    r = raw if isinstance(raw, dict) else {}
+    # `rows`/`next_cursor` is what the API answers today; `items`/`cursor` is
+    # the documented contract. Accept both so a rename on either side is not an
+    # outage.
+    rows = r.get("items") if isinstance(r.get("items"), list) else r.get("rows")
+    cursor = r.get("cursor") if r.get("cursor") is not None else r.get("next_cursor")
+    return {
+        "items": [_to_secret(x) for x in rows] if isinstance(rows, list) else [],
+        "total": r.get("total") if isinstance(r.get("total"), int) else None,
+        "cursor": cursor if isinstance(cursor, str) and cursor != "" else None,
+    }
+
+
+class _Secrets:
+    """Org secrets — a credential the sandbox can spend but never holds.
+
+    The value goes in once and is never returned by any call at any scope.
+    The host's egress proxy writes it into the headers named in ``headers``,
+    over HTTPS only, for the exact hostnames in ``allow``. Plain HTTP is
+    refused, not passed through unarmed.
+
+        s = dn.secrets.create("stripe-live", os.environ["STRIPE_KEY"],
+                              allow=["api.stripe.com"], headers=["authorization"])
+        dn.secrets.bind(sandbox_id=sbx.id, secret=s["name"], env_name="STRIPE")
+
+    ``allow`` IS the security boundary: a sandbox can spend the credential
+    against any host on that list, so only list hosts that consume it.
+
+    Scopes: ``secrets:read`` on the reads, ``secrets:write`` on create/rotate/
+    delete, ``secrets:use`` on bind/unbind. Editing ``allow``/``headers``/
+    ``on_echo`` needs write AND use — widening an allowlist is disclosure.
+    """
+
+    def __init__(self, client: "Platinum"):
+        self._c = client
+
+    def create(self, name: str, value: str, *, allow: List[str], headers: List[str],
+               description: Optional[str] = None,
+               on_echo: Optional[str] = None) -> dict[str, Any]:
+        """POST /v1/secrets — store a credential. Returns metadata, never the value.
+
+        ``allow`` is EXACT hostnames (no wildcards) and ``headers`` is the
+        request headers the proxy may write the value into. Both are required
+        and non-empty: a secret with no destination, or nowhere to land, can
+        never be spent.
+        """
+        body: Dict[str, Any] = {"name": name, "value": value,
+                                "allow": _check_allow(allow), "headers": headers}
+        if description is not None:
+            body["description"] = description
+        if on_echo is not None:
+            body["on_echo"] = on_echo
+        return _to_secret(self._c.request("POST", "/v1/secrets", json=body))
+
+    def list(self, *, limit: Optional[int] = None,
+             cursor: Optional[str] = None) -> dict[str, Any]:
+        """GET /v1/secrets — one cursor page ``{items, total, cursor}``. Pass the
+        returned ``cursor`` back for the next page; ``None`` is the last page."""
+        return _to_secret_page(self._c.request("GET", "/v1/secrets",
+                                               query={"limit": limit, "cursor": cursor}))
+
+    def get(self, secret_id: str) -> dict[str, Any]:
+        """GET /v1/secrets/:id — metadata plus this secret's live bindings."""
+        raw = self._c.request("GET", f"/v1/secrets/{_secret_path(secret_id)}")
+        out = _to_secret(raw)
+        bindings = (raw or {}).get("bindings") if isinstance(raw, dict) else None
+        out["bindings"] = [_to_binding(b) for b in bindings] if isinstance(bindings, list) else []
+        return out
+
+    def update(self, secret_id: str, *, description: Optional[str] = None,
+               allow: Optional[List[str]] = None, headers: Optional[List[str]] = None,
+               on_echo: Optional[str] = None) -> dict[str, Any]:
+        """PATCH /v1/secrets/:id — edit description or the routing decision.
+
+        Editing ``allow``/``headers``/``on_echo`` reseals the value at a new
+        generation and needs ``secrets:use`` on top of ``secrets:write``.
+        """
+        body: Dict[str, Any] = {}
+        if description is not None:
+            body["description"] = description
+        if allow is not None:
+            body["allow"] = _check_allow(allow)
+        if headers is not None:
+            body["headers"] = headers
+        if on_echo is not None:
+            body["on_echo"] = on_echo
+        return _to_secret(self._c.request("PATCH", f"/v1/secrets/{_secret_path(secret_id)}", json=body))
+
+    def rotate(self, secret_id: str, value: str) -> dict[str, Any]:
+        """POST /v1/secrets/:id/versions — store a new value at gen+1. Bindings
+        and their placeholders are untouched, so every bound sandbox picks the
+        new value up without being recreated."""
+        return _to_secret(self._c.request(
+            "POST", f"/v1/secrets/{_secret_path(secret_id)}/versions", json={"value": value}))
+
+    def delete(self, secret_id: str) -> dict[str, Any]:
+        """DELETE /v1/secrets/:id — revoke every binding and erase the ciphertext."""
+        r = self._c.request("DELETE", f"/v1/secrets/{_secret_path(secret_id)}")
+        r = r if isinstance(r, dict) else {}
+        return {"id": _str(r.get("id")) or secret_id, "name": _str(r.get("name")),
+                "deleted": r.get("deleted") is not False,
+                "value_erased": r.get("value_erased") is True}
+
+    def bind(self, sandbox_id: str, secret: str, env_name: str) -> dict[str, Any]:
+        """POST /v1/secrets/bindings — let one sandbox spend one secret.
+        ``secret`` is the secret's id or its name. Needs ``secrets:use``."""
+        return _to_binding(self._c.request("POST", "/v1/secrets/bindings", json={
+            "sandbox_id": sandbox_id, "secret": secret, "env_name": env_name}))
+
+    def unbind(self, binding_id: str) -> dict[str, Any]:
+        """DELETE /v1/secrets/bindings/:id — revoke one binding. The host
+        zeroizes the credential on its next lease."""
+        return _to_binding(self._c.request(
+            "DELETE", f"/v1/secrets/bindings/{_secret_path(binding_id)}"))
 
 
 class _Regions:

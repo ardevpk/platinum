@@ -189,6 +189,177 @@ export interface NetworkView {
   warning?: string;
 }
 
+// ───────────────────────── org secrets ─────────────────────────
+//
+// A secret is an org-scoped credential the sandbox NEVER holds. There is no
+// env var, no file and no placeholder inside the guest. The host's egress
+// proxy writes the value into the request headers named in `headers`, on
+// HTTPS only, for the exact hostnames in `allow`, on its way out.
+//
+// Two consequences the types above cannot express, so read them here:
+//   * `allow` IS the security boundary. A sandbox can spend the credential
+//     against any host on that list without limit. A host it can write to and
+//     read back from is equivalent to publishing the credential.
+//   * The value is never returned by any endpoint at any scope. Nothing on
+//     this client can hand it back — see toSecret().
+
+/** What the proxy does when the credential's own bytes appear in a response
+ *  on the way back to the guest. `block` (the default) kills the response;
+ *  `redact` replaces the bytes, which leaks their length. Both are tripwires
+ *  for an origin that echoes by accident, not defences against a hostile one. */
+export type SecretOnEcho = 'block' | 'redact';
+
+export interface SecretSpec {
+  /** Org-unique label: lowercase, starts with a letter, ≤64 chars. */
+  name:         string;
+  /** The credential. Sent once, on this call, and never returned by anything. */
+  value:        string;
+  description?: string;
+  /** EXACT hostnames the value may be spent against. No wildcards — `*.x.com`
+   *  is refused client-side and server-side. Required and non-empty: a secret
+   *  with no destination can never be spent. */
+  allow:        string[];
+  /** Request headers the proxy may write the value into (e.g. `authorization`).
+   *  Required and non-empty. Header names only — there is no body or query
+   *  substitution. */
+  headers:      string[];
+  on_echo?:     SecretOnEcho;
+}
+
+/** PATCH body. `value` is deliberately absent: a new value is a rotation
+ *  (`rotate()`), which keeps the placeholder stable. */
+export interface SecretPatch {
+  description?: string;
+  allow?:       string[];
+  headers?:     string[];
+  on_echo?:     SecretOnEcho;
+}
+
+/** Metadata for one secret. There is no `value` field on this type, on the
+ *  wire, or anywhere else. */
+export interface Secret {
+  id:           string;
+  name:         string;
+  description:  string | null;
+  /** Version counter. A rotation or a routing edit bumps it; never reused. */
+  current_gen:  number;
+  allow:        string[];
+  headers:      string[];
+  on_echo:      SecretOnEcho;
+  created_at:   string | null;
+  created_by:   string | null;
+  last_used_at: string | null;
+}
+
+/** GET /v1/secrets/:id — metadata plus this secret's live bindings. */
+export interface SecretDetail extends Secret {
+  bindings: SecretBinding[];
+}
+
+/** "This sandbox may spend this secret." The binding's placeholder is not
+ *  part of this shape — the API never returns it and nothing outside the
+ *  control plane and the host proxy has a use for it. */
+export interface SecretBinding {
+  id:         string;
+  sandbox_id: string;
+  secret_id:  string;
+  env_name:   string;
+  created_at: string | null;
+  revoked_at: string | null;
+}
+
+export interface SecretPage {
+  items:  Secret[];
+  /** Total live secrets in the org, when the API reports one. */
+  total:  number | null;
+  /** Pass back as `cursor` for the next page; null on the last page. */
+  cursor: string | null;
+}
+
+export interface SecretDeleted {
+  id: string;
+  name: string;
+  deleted: boolean;
+  /** True when the ciphertext was erased, not merely flagged deleted. */
+  value_erased: boolean;
+}
+
+/** Refuse a wildcard before it reaches the wire. The API refuses it too; doing
+ *  it here means the error names the real problem at the call site. A wildcard
+ *  hands the holder every subdomain, including ones an attacker can register
+ *  or write to, which collapses the boundary the allowlist exists to draw. */
+function checkAllow(allow: string[]): string[] {
+  if (!Array.isArray(allow) || allow.length === 0) {
+    throw new PlatinumError(0, undefined, 'secrets: allow must name at least one exact hostname', 'invalid_allow');
+  }
+  for (const entry of allow) {
+    if (typeof entry === 'string' && entry.includes('*')) {
+      throw new PlatinumError(0, undefined,
+        `secrets: wildcard allow entry ${JSON.stringify(entry)} is not permitted — list exact hostnames`,
+        'wildcard_allow_forbidden');
+    }
+  }
+  return allow;
+}
+
+// Explicit projections, mirroring the API's own rule: a raw response body is
+// never handed back to the caller. If a future server (or a proxy in the
+// middle) ever put a `value` in a secrets response, it would stop here rather
+// than land in a caller's log line. The cost is that a genuinely new metadata
+// field needs an SDK bump to become visible.
+const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+const strOrNull = (v: unknown): string | null => (typeof v === 'string' ? v : null);
+const strList = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+
+function toSecret(raw: unknown): Secret {
+  const r = (raw ?? {}) as Record<string, unknown>;
+  return {
+    id:           str(r.id),
+    name:         str(r.name),
+    description:  strOrNull(r.description),
+    current_gen:  typeof r.current_gen === 'number' ? r.current_gen : 0,
+    allow:        strList(r.allow),
+    headers:      strList(r.headers),
+    on_echo:      r.on_echo === 'redact' ? 'redact' : 'block',
+    created_at:   strOrNull(r.created_at),
+    created_by:   strOrNull(r.created_by),
+    last_used_at: strOrNull(r.last_used_at),
+  };
+}
+
+function toBinding(raw: unknown): SecretBinding {
+  const r = (raw ?? {}) as Record<string, unknown>;
+  return {
+    id:         str(r.id),
+    sandbox_id: str(r.sandbox_id),
+    secret_id:  str(r.secret_id),
+    env_name:   str(r.env_name),
+    created_at: strOrNull(r.created_at),
+    revoked_at: strOrNull(r.revoked_at),
+  };
+}
+
+/** Encode an id into one path segment. A malformed id then 404s instead of
+ *  reaching a different route — and the scope gate refuses `%` outright, so a
+ *  smuggled path can never be graded as a weaker scope than it deserves. */
+function secretPath(id: string): string {
+  return encodeURIComponent(String(id ?? ''));
+}
+
+function toSecretPage(raw: unknown): SecretPage {
+  const r = (raw ?? {}) as Record<string, unknown>;
+  // `rows`/`next_cursor` is what the API answers today; `items`/`cursor` is the
+  // documented contract. Accept both so a rename on either side is not an
+  // outage.
+  const rows = Array.isArray(r.items) ? r.items : (Array.isArray(r.rows) ? r.rows : []);
+  const cursor = r.cursor ?? r.next_cursor;
+  return {
+    items:  rows.map(toSecret),
+    total:  typeof r.total === 'number' ? r.total : null,
+    cursor: typeof cursor === 'string' && cursor !== '' ? cursor : null,
+  };
+}
+
 export interface SandboxState {
   id: string;
   /** Display label, or null when none was set (fall back to `id`). */
@@ -608,6 +779,88 @@ export class Platinum {
       this.request('POST', `/v1/volumes/${id}/attach`, { sandbox_id: sandboxId, ...(opts?.mountPath ? { mount_path: opts.mountPath } : {}) }),
     detach: async (id: string): Promise<Record<string, unknown>> =>
       this.request('POST', `/v1/volumes/${id}/detach`, {}),
+  };
+
+  /**
+   * Org secrets — a credential the sandbox can spend but never holds.
+   *
+   * The value goes in once and is never returned by any call at any scope.
+   * The host's egress proxy writes it into the headers named in `headers`,
+   * over HTTPS only, for the exact hostnames in `allow`. Plain HTTP is
+   * refused, not passed through unarmed.
+   *
+   *     const s = await client.secrets.create({
+   *       name: 'stripe-live', value: process.env.STRIPE_KEY!,
+   *       allow: ['api.stripe.com'], headers: ['authorization'],
+   *     });
+   *     await client.secrets.bind({ sandbox_id: sbx.id, secret: s.name, env_name: 'STRIPE' });
+   *
+   * `allow` IS the security boundary: a sandbox can spend the credential
+   * against any host on that list, so only list hosts that consume it. See
+   * the secrets guide in the docs before widening one.
+   *
+   * Scopes: `secrets:read` on the reads, `secrets:write` on create/rotate/
+   * delete, `secrets:use` on bind/unbind. Editing `allow`/`headers`/`on_echo`
+   * needs write AND use — widening an allowlist is disclosure.
+   */
+  readonly secrets = {
+    /** POST /v1/secrets — store a credential. Returns metadata, never the value. */
+    create: async (spec: SecretSpec): Promise<Secret> => {
+      const body: Record<string, unknown> = {
+        name:    spec.name,
+        value:   spec.value,
+        allow:   checkAllow(spec.allow),
+        headers: spec.headers,
+      };
+      if (spec.description !== undefined) body.description = spec.description;
+      if (spec.on_echo !== undefined) body.on_echo = spec.on_echo;
+      return toSecret(await this.request('POST', '/v1/secrets', body));
+    },
+    /** GET /v1/secrets — one cursor page. Pass the returned `cursor` back for
+     *  the next one; a null cursor is the last page. */
+    list: async (opts?: { limit?: number; cursor?: string }): Promise<SecretPage> =>
+      toSecretPage(await this.request('GET', '/v1/secrets', undefined,
+        { query: { limit: opts?.limit, cursor: opts?.cursor } })),
+    /** GET /v1/secrets/:id — metadata plus this secret's live bindings. */
+    get: async (id: string): Promise<SecretDetail> => {
+      const raw = await this.request<Record<string, unknown>>('GET', `/v1/secrets/${secretPath(id)}`);
+      const bindings = Array.isArray(raw?.bindings) ? raw.bindings.map(toBinding) : [];
+      return { ...toSecret(raw), bindings };
+    },
+    /** PATCH /v1/secrets/:id — edit description or the routing decision.
+     *  Editing `allow`/`headers`/`on_echo` reseals the value at a new
+     *  generation and needs `secrets:use` on top of `secrets:write`. */
+    update: async (id: string, patch: SecretPatch): Promise<Secret> => {
+      const body: Record<string, unknown> = {};
+      if (patch.description !== undefined) body.description = patch.description;
+      if (patch.allow !== undefined) body.allow = checkAllow(patch.allow);
+      if (patch.headers !== undefined) body.headers = patch.headers;
+      if (patch.on_echo !== undefined) body.on_echo = patch.on_echo;
+      return toSecret(await this.request('PATCH', `/v1/secrets/${secretPath(id)}`, body));
+    },
+    /** POST /v1/secrets/:id/versions — store a new value at gen+1. Bindings and
+     *  their placeholders are untouched, so every bound sandbox picks the new
+     *  value up without being recreated. */
+    rotate: async (id: string, value: string): Promise<Secret> =>
+      toSecret(await this.request('POST', `/v1/secrets/${secretPath(id)}/versions`, { value })),
+    /** DELETE /v1/secrets/:id — revoke every binding and erase the ciphertext. */
+    delete: async (id: string): Promise<SecretDeleted> => {
+      const r = await this.request<Record<string, unknown>>('DELETE', `/v1/secrets/${secretPath(id)}`);
+      return {
+        id: str(r?.id) || id, name: str(r?.name),
+        deleted: r?.deleted !== false, value_erased: r?.value_erased === true,
+      };
+    },
+    /** POST /v1/secrets/bindings — let one sandbox spend one secret. `secret`
+     *  is the secret's id or its name. Needs `secrets:use`. */
+    bind: async (spec: { sandbox_id: string; secret: string; env_name: string }): Promise<SecretBinding> =>
+      toBinding(await this.request('POST', '/v1/secrets/bindings', {
+        sandbox_id: spec.sandbox_id, secret: spec.secret, env_name: spec.env_name,
+      })),
+    /** DELETE /v1/secrets/bindings/:id — revoke one binding. The host zeroizes
+     *  the credential on its next lease. */
+    unbind: async (bindingId: string): Promise<SecretBinding> =>
+      toBinding(await this.request('DELETE', `/v1/secrets/bindings/${secretPath(bindingId)}`)),
   };
 
   readonly regions = {

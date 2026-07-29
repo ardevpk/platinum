@@ -194,6 +194,34 @@ const sbx = await client.sandboxes.create(
 
 Start from `fromImage()`, or a shortcut for Python, Node, Bun, Ubuntu, Debian, and Alpine. Chain steps to set env vars, the workdir, the user, and the entrypoint. Other steps install packages with pip, npm, or apt, and copy in local files. Finish with `build()`. Full guide: [declarative builder](../declarative-builder.md).
 
+## Spend a secret without holding it
+
+`client.secrets` stores an organization credential the sandbox never receives. The egress proxy writes it into the headers you name, for the exact hosts you allow. The value is never returned by any method.
+
+```ts
+const secret = await client.secrets.create({
+  name: "stripe-live",
+  value: process.env.STRIPE_KEY!,
+  allow: ["api.stripe.com"],          // exact hostnames, no wildcards
+  headers: ["authorization"],
+});
+await client.secrets.bind({ sandbox_id: sbx.id, secret: secret.name, env_name: "STRIPE" });
+await sbx.sh("curl -sS https://api.stripe.com/v1/charges");   // the proxy adds the header
+```
+
+| `client.secrets` | |
+|---|---|
+| `create({ name, value, allow, headers, description?, on_echo? })` | Store a credential; returns metadata |
+| `list({ limit?, cursor? })` | `{ items, total, cursor }` |
+| `get(id)` | Metadata plus this secret's live bindings |
+| `update(id, { description?, allow?, headers?, on_echo? })` | Edit metadata or the routing decision |
+| `rotate(id, value)` | New value, same bindings — bound sandboxes are not recreated |
+| `delete(id)` | Revoke every binding and erase the value |
+| `bind({ sandbox_id, secret, env_name })` | Let one sandbox spend it |
+| `unbind(bindingId)` | Revoke one binding |
+
+The allowlist is the security boundary: a sandbox can spend the credential against any host on it. Read [secrets](../secrets.md) before you widen one.
+
 ## Other client methods
 
 | Method | |

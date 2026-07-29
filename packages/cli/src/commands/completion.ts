@@ -4,7 +4,7 @@
 import { defineCommand } from 'citty';
 import { fail } from '../util';
 
-const TOP = ['login', 'logout', 'configure', 'whoami', 'sandbox', 'template', 'volume', 'app', 'key', 'webhook', 'api', 'completion'];
+const TOP = ['login', 'logout', 'configure', 'whoami', 'sandbox', 'template', 'volume', 'app', 'key', 'secret', 'webhook', 'api', 'completion'];
 
 export const completionCommand = defineCommand({
   meta: { name: 'completion', description: 'Output a shell completion script (bash | zsh | fish).' },

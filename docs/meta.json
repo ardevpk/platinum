@@ -20,6 +20,7 @@
     "webhooks",
     "billing",
     "audit",
+    "secrets",
     "api-keys",
     "---Clients---",
     "sdk",

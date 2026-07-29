@@ -360,6 +360,212 @@ def test_async_iter_and_watch():
     run(main())
 
 
+# ── org secrets ────────────────────────────────────────────────────────────
+
+SECRET = {
+    "id": "sec_01J", "name": "stripe", "description": "live key", "current_gen": 3,
+    "allow": ["api.stripe.com"], "headers": ["authorization"], "on_echo": "block",
+    "created_at": "2026-07-29T00:00:00.000Z", "created_by": "usr_1", "last_used_at": None,
+}
+BINDING = {
+    "id": "sb_01J", "sandbox_id": "sbx_1", "secret_id": "sec_01J", "env_name": "STRIPE",
+    "created_at": "2026-07-29T00:00:00.000Z", "revoked_at": None,
+}
+
+
+def test_secrets_create_body_and_projection():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, json.loads(req.content)))
+        return httpx.Response(201, json=SECRET)
+
+    dn = make_client(handler)
+    s = dn.secrets.create("stripe", "sk_live_x", allow=["api.stripe.com"], headers=["authorization"])
+    assert seen[0][:2] == ("POST", "/v1/secrets")
+    assert seen[0][2] == {"name": "stripe", "value": "sk_live_x",
+                          "allow": ["api.stripe.com"], "headers": ["authorization"]}
+    assert s["name"] == "stripe" and s["current_gen"] == 3
+    # unset optionals are ABSENT, not null
+    assert "description" not in seen[0][2] and "on_echo" not in seen[0][2]
+
+
+@pytest.mark.parametrize("bad", ["*.s3.amazonaws.com", "*", "api.*.com"])
+def test_secrets_wildcard_allow_refused_before_the_wire(bad):
+    calls = []
+
+    def handler(req):
+        calls.append(req.url.path)
+        return httpx.Response(201, json=SECRET)
+
+    dn = make_client(handler)
+    with pytest.raises(PlatinumError) as ei:
+        dn.secrets.create("a", "v", allow=[bad], headers=["x"])
+    assert ei.value.code == "wildcard_allow_forbidden"
+    # update() guards the same field for the same reason
+    with pytest.raises(PlatinumError) as ei2:
+        dn.secrets.update("sec_01J", allow=[bad])
+    assert ei2.value.code == "wildcard_allow_forbidden"
+    assert calls == []
+
+
+def test_secrets_empty_allow_refused():
+    dn = make_client(lambda req: httpx.Response(201, json=SECRET))
+    with pytest.raises(PlatinumError) as ei:
+        dn.secrets.create("a", "v", allow=[], headers=["x"])
+    assert ei.value.code == "invalid_allow"
+
+
+def test_secrets_list_normalizes_both_page_shapes():
+    wire = make_client(lambda req: httpx.Response(
+        200, json={"rows": [SECRET], "next_cursor": "sec_01H", "limit": 50}))
+    a = wire.secrets.list(limit=2, cursor="sec_01K")
+    assert [x["id"] for x in a["items"]] == ["sec_01J"]
+    assert a["cursor"] == "sec_01H"
+
+    contract = make_client(lambda req: httpx.Response(
+        200, json={"items": [SECRET], "total": 1, "cursor": None}))
+    b = contract.secrets.list()
+    assert b["total"] == 1 and b["cursor"] is None
+
+
+def test_secrets_routes_and_bindings():
+    seen = []
+
+    def handler(req):
+        body = json.loads(req.content) if req.content else None
+        seen.append((req.method, req.url.path, body))
+        if req.url.path == "/v1/secrets/sec_01J" and req.method == "GET":
+            return httpx.Response(200, json={**SECRET, "bindings": [BINDING]})
+        if req.url.path == "/v1/secrets/sec_01J" and req.method == "DELETE":
+            return httpx.Response(200, json={"id": "sec_01J", "name": "stripe",
+                                             "deleted": True, "value_erased": True})
+        if req.url.path == "/v1/secrets/bindings":
+            return httpx.Response(201, json=BINDING)
+        if req.url.path.startswith("/v1/secrets/bindings/"):
+            return httpx.Response(200, json={**BINDING, "revoked_at": "2026-07-29T01:00:00.000Z"})
+        return httpx.Response(200, json=SECRET)
+
+    dn = make_client(handler)
+
+    detail = dn.secrets.get("sec_01J")
+    assert [b["env_name"] for b in detail["bindings"]] == ["STRIPE"]
+
+    dn.secrets.rotate("sec_01J", "sk_live_new")
+    assert seen[1][:2] == ("POST", "/v1/secrets/sec_01J/versions")
+    assert seen[1][2] == {"value": "sk_live_new"}
+
+    dn.secrets.update("sec_01J", description="d", headers=["x-api-key"])
+    assert seen[2][0] == "PATCH" and seen[2][2] == {"description": "d", "headers": ["x-api-key"]}
+
+    assert dn.secrets.delete("sec_01J")["value_erased"] is True
+
+    b = dn.secrets.bind(sandbox_id="sbx_1", secret="stripe", env_name="STRIPE")
+    assert seen[4][2] == {"sandbox_id": "sbx_1", "secret": "stripe", "env_name": "STRIPE"}
+    assert b["id"] == "sb_01J"
+
+    u = dn.secrets.unbind("sb_01J")
+    assert seen[5][0] == "DELETE"
+    assert u["revoked_at"] == "2026-07-29T01:00:00.000Z"
+
+
+def test_secrets_id_is_one_path_segment():
+    seen = []
+
+    def handler(req):
+        # raw_path, not path: httpx's .path gives the DECODED form, which would
+        # hide the very escaping this test exists to pin.
+        seen.append(req.url.raw_path.decode())
+        return httpx.Response(200, json=SECRET)
+
+    make_client(handler).secrets.get("sec_x/../sandboxes")
+    assert seen[0] == "/v1/secrets/sec_x%2F..%2Fsandboxes"
+
+
+POISON = {
+    "value": "sk_live_LEAKED", "secret_value": "sk_live_LEAKED", "plaintext": "sk_live_LEAKED",
+    "placeholder": "pt_secret_0123456789ABCDEFGHJKMNPQRS",
+    "value_enc": {"v": 2, "c": "sk_live_LEAKED"},
+}
+
+
+def _poison_handler(req):
+    if req.url.path == "/v1/secrets" and req.method == "GET":
+        return httpx.Response(200, json={"rows": [{**SECRET, **POISON}], "next_cursor": None})
+    if req.url.path.startswith("/v1/secrets/bindings"):
+        return httpx.Response(200, json={**BINDING, **POISON})
+    if req.method == "GET":
+        return httpx.Response(200, json={**SECRET, **POISON,
+                                         "bindings": [{**BINDING, **POISON}]})
+    return httpx.Response(200, json={**SECRET, **POISON})
+
+
+def _assert_no_value(results):
+    for r in results:
+        dump = json.dumps(r)
+        assert "sk_live_LEAKED" not in dump
+        assert "pt_secret_" not in dump
+        for k in ("value", "secret_value", "plaintext", "placeholder", "value_enc"):
+            assert k not in r
+
+
+def test_no_sync_method_returns_a_value_even_if_the_api_sends_one():
+    """The product guarantee, pinned at the client boundary. Any new secrets
+    method must be added here."""
+    dn = make_client(_poison_handler)
+    _assert_no_value([
+        dn.secrets.create("a", "sk_live_LEAKED", allow=["h.example.com"], headers=["x"]),
+        dn.secrets.list(),
+        dn.secrets.get("sec_01J"),
+        dn.secrets.update("sec_01J", description="d"),
+        dn.secrets.rotate("sec_01J", "sk_live_LEAKED"),
+        dn.secrets.delete("sec_01J"),
+        dn.secrets.bind(sandbox_id="sbx_1", secret="stripe", env_name="STRIPE"),
+        dn.secrets.unbind("sb_01J"),
+    ])
+
+
+def test_no_async_method_returns_a_value_either():
+    async def main():
+        async with make_async_client(_poison_handler) as dn:
+            _assert_no_value([
+                await dn.secrets.create("a", "sk_live_LEAKED", allow=["h.example.com"], headers=["x"]),
+                await dn.secrets.list(),
+                await dn.secrets.get("sec_01J"),
+                await dn.secrets.update("sec_01J", description="d"),
+                await dn.secrets.rotate("sec_01J", "sk_live_LEAKED"),
+                await dn.secrets.delete("sec_01J"),
+                await dn.secrets.bind(sandbox_id="sbx_1", secret="stripe", env_name="STRIPE"),
+                await dn.secrets.unbind("sb_01J"),
+            ])
+    run(main())
+
+
+def test_async_secrets_mirror_the_sync_bodies():
+    """Same route, same body, awaited — the mirror rule, checked not assumed."""
+    sync_seen, async_seen = [], []
+
+    def rec(sink):
+        def handler(req):
+            sink.append((req.method, req.url.path, json.loads(req.content) if req.content else None))
+            return httpx.Response(200, json=SECRET)
+        return handler
+
+    dn = make_client(rec(sync_seen))
+    dn.secrets.create("stripe", "v", allow=["api.stripe.com"], headers=["authorization"],
+                      description="d", on_echo="redact")
+    dn.secrets.rotate("sec_01J", "v2")
+
+    async def main():
+        async with make_async_client(rec(async_seen)) as adn:
+            await adn.secrets.create("stripe", "v", allow=["api.stripe.com"],
+                                     headers=["authorization"], description="d", on_echo="redact")
+            await adn.secrets.rotate("sec_01J", "v2")
+    run(main())
+
+    assert sync_seen == async_seen
+
+
 def test_async_mirrors_sync_surface():
     """Every sync method in the parity manifest must exist on the async client
     with the same (python) name — keeps platinum.aio from drifting."""
