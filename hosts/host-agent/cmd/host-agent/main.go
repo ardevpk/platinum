@@ -790,6 +790,23 @@ func main() {
 			sweepOrphanTaps()
 		}
 	}()
+	// 1.72. Reap build processes orphaned by a PREVIOUS agent incarnation. The
+	// 45m/90m build ceilings are enforced by a goroutine inside THIS process, so
+	// a systemd restart (deploy, roll, crash) kills the supervisor while the
+	// podman child keeps running, reparented to init. Measured on prod
+	// 2026-07-29: five such builds across two hosts, aged 4.0-6.3 days, each
+	// holding a build slot and CPU. 32 agent restarts in the preceding 8 days.
+	// The restart IS the event that creates them, so reap at boot — then every
+	// 5 min so one created by a crash between deploys can't sit for days.
+	// See buildorphan.go for why ppid==1 AND pt-builds.slice, never age.
+	reapOrphanedBuilds("startup")
+	go func() {
+		defer guard("reapOrphanedBuilds")
+		t := time.NewTicker(5 * time.Minute)
+		for range t.C {
+			reapOrphanedBuilds("periodic")
+		}
+	}()
 	// 1.75. Runtime capability watcher. The self-test proves every boot-critical
 	// capability (kvm + tun/TAP + CH/virtiofsd/invm-agent/kernel + data root) at
 	// register-time and heals it; this keeps re-proving + healing them on a
