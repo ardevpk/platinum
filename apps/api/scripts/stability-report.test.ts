@@ -132,3 +132,38 @@ describe('fallback-only operations', () => {
     for (const op of FALLBACK_ONLY) expect(CUSTOMER_FACING.has(op)).toBe(false);
   });
 });
+
+describe('benign races reuse the ingest classifier', () => {
+  // hosts.ts already decides these must not page (cmd_failed_benign), but that
+  // verdict only reached the host_events timeline — host_commands.status stays
+  // 'failed', so every SLI over the queue still counted them. 13 of these in 7
+  // days held sandbox.backup at 99.65%.
+  test('a backup whose sandbox already stopped is not a product failure', () => {
+    expect(classifyFailure('sandbox sbx_01ABC not running on this host', 'sandbox.backup')).toBe('benign');
+    expect(classifyFailure('no api.sock for sbx_01ABC', 'sandbox.backup')).toBe('benign');
+  });
+
+  test('the SAME message on a user-facing op is NOT excused', () => {
+    // The predicate is op-scoped on purpose: a user waiting on start/exec who is
+    // told the sandbox is not running has really been failed.
+    expect(classifyFailure('sandbox sbx_01ABC not running on this host', 'sandbox.start')).toBe('customer');
+    expect(classifyFailure('sandbox sbx_01ABC not running on this host', 'sandbox.exec')).toBe('customer');
+  });
+
+  test('a real backup failure still counts', () => {
+    expect(classifyFailure(
+      'backup pause: exit status 1: ERROR ch_remote Error opening HTTP socket: Connection refused',
+      'sandbox.backup')).toBe('customer');
+  });
+
+  test('benign rows leave the rate but stay visible in the total', () => {
+    const rows = [
+      ...Array(9).fill(0).map(() => ({ op: 'sandbox.backup', status: 'done', error_message: null, dur: 1 })),
+      { op: 'sandbox.backup', status: 'failed', error_message: 'sandbox sbx_1 not running on this host', dur: 1 },
+    ];
+    const [s] = summarize(rows);
+    expect(s.successPct).toBe(100);   // 9 / (9+0)
+    expect(s.benign).toBe(1);
+    expect(s.total).toBe(10);         // nothing vanished
+  });
+});
