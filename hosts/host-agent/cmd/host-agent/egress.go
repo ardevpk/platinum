@@ -236,40 +236,38 @@ func applyEgressPolicy(sandboxID string, w egresspolicy.Wire) error {
 	return applyEgressPolicyToTap(sandboxID, v.tapName, v.ip, w)
 }
 
-// pendingEgress holds a create-time policy between the command handler reading
-// it off the wire and startVM applying it to the freshly-created TAP.
+// ─────────── how a create-time policy reaches the TAP that needs it ─────────
 //
-// The same shape as pendingEnvVars, and for the same reason: startVM's
-// signature is already long, and a create that never reaches startVM must not
-// leave the value behind.
-var (
-	pendingEgressMu sync.Mutex
-	pendingEgress   = map[string]egresspolicy.Wire{}
-)
-
-func setPendingEgress(sandboxID string, w egresspolicy.Wire) {
-	pendingEgressMu.Lock()
-	pendingEgress[sandboxID] = w
-	pendingEgressMu.Unlock()
-}
-
-// takePendingEgress reads the create-time policy WITHOUT consuming it: the
-// cold-boot path retries the whole VM bring-up up to four times, each with a
-// fresh TAP, and a policy consumed by the first attempt would leave every later
-// attempt unprotected. clearPendingEgress runs once the command completes.
-func takePendingEgress(sandboxID string) (egresspolicy.Wire, bool) {
-	pendingEgressMu.Lock()
-	defer pendingEgressMu.Unlock()
-	w, ok := pendingEgress[sandboxID]
-	return w, ok
-}
-
-func clearPendingEgress(sandboxID string) {
-	pendingEgressMu.Lock()
-	delete(pendingEgress, sandboxID)
-	pendingEgressMu.Unlock()
-}
-
+// AS AN ARGUMENT. Every function that hands a guest a fresh TAP — startVM,
+// loadAndResume, restoreVM, restoreClone — takes the sandbox's policy as a
+// trailing `egress *egresspolicy.Wire` parameter, nil meaning "the control plane
+// sent none", and applies it to the interface before the guest can reach the
+// network. The command handler passes the field it just unmarshalled straight
+// down. There is no intermediate storage.
+//
+// THIS WAS A MAP, KEYED BY SANDBOX ID, AND THAT WAS A FAIL-OPEN. The handler
+// stored the policy, the TAP-creating function read it, and a `defer` deleted it
+// when the command finished. The dispatcher runs one goroutine per command and
+// dedupes by command ID alone, so two fresh-TAP commands for the SAME sandbox
+// overlap freely — a reconciler-enqueued sandbox.start racing a sandbox.restore
+// is the ordinary case — and whichever finished first deleted the entry the
+// other was still going to read. The loser booted its guest with NO nft chain,
+// silently, with the control plane still reporting the policy.
+//
+// Making the delete compare-and-swap on a generation counter narrows that and
+// does not close it: A stages gen1, B stages gen2, B fails early and deletes
+// gen2 — its own, so the CAS matches — and A's read now misses entirely. Any
+// scheme where the writer and the reader are separated by shared mutable state
+// has this shape, because the lifetime of the value is being inferred rather
+// than stated. A parameter states it: the value lives exactly as long as the
+// call, and nothing else can reach it.
+//
+// The parameter also gives the NON-CONSUMING read for free, which the map had to
+// be careful about: sandbox.create retries the whole VM bring-up up to four
+// times, each attempt with a freshly created TAP, and a policy consumed by the
+// first attempt would leave the rest unprotected. A pointer argument re-read on
+// every attempt cannot be consumed.
+//
 // applyEgressPolicyToTap is the real implementation. It takes the interface and
 // address explicitly so it can run BEFORE the vms[] entry exists — which is
 // what lets a create-time policy be in force from the guest's first packet.

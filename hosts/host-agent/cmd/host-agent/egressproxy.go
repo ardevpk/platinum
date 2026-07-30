@@ -531,20 +531,27 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		// The transform above wrote the PLACEHOLDER into the header. This is
 		// where it becomes the credential.
 		//
-		// The health gate runs first and fails CLOSED. It covers two states:
-		// a sandbox recovered from disk whose lease has not arrived yet, and an
+		// The health gate runs first and fails CLOSED. It covers three states:
+		// a sandbox recovered from disk whose lease has not arrived yet; an
 		// armed sandbox where one of the six conditions in secretsHealthy has
 		// stopped holding (an expired lease, a superseded epoch, anti-spoof
 		// gone — the last of which means proxyLookup(srcIP) can no longer tell
-		// tenants apart at all). The alternative to refusing is forwarding the
+		// tenants apart at all); and a policy that still carries a placeholder
+		// with NOTHING armed, which is where an expired lease lands the moment
+		// secretSweep deletes it. The alternative to refusing is forwarding the
 		// request bare, i.e. sending everything about it to a destination that
 		// will log the credential-less failure.
+		//
+		// headerCarries is passed IN rather than re-derived inside
+		// secretsBlocked: it is a property of the rule for THIS request, and the
+		// store knows nothing about it.
 		//
 		// `why` is for THIS host's log only. "your lease expired" and "your host
 		// is still rehydrating" are different facts about the platform, and a
 		// guest that can tell them apart can time an attack against the window.
-		if headerCarries := transformCarriesPlaceholder(headers); headerCarries || secretsArmed(ent.sandboxID) {
-			if blocked, why := secretsBlocked(ent.sandboxID); blocked {
+		headerCarries := transformCarriesPlaceholder(headers)
+		if headerCarries || secretsArmed(ent.sandboxID) {
+			if blocked, why := secretsBlocked(ent.sandboxID, headerCarries); blocked {
 				secretLog("refusing %s %s: %s", ent.sandboxID, host, why)
 				proxyLog(ent, "secret-unavailable", host, dst, req.Method+" "+req.URL.Path)
 				writeProxyError(bw, http.StatusServiceUnavailable,
@@ -563,7 +570,8 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		if sticky != nil {
 			wantsContinue = sanitizeArmedRequest(req)
 		}
-		if n := cur.substituteRequest(req, headers, host, port, pinnedHost); n > 0 {
+		substituted, unresolved := cur.substituteRequest(req, headers, host, port, pinnedHost)
+		if substituted > 0 {
 			// Dial the NAME from here on, whatever verdict admitted this
 			// connection. A guest that points an allow-listed hostname at an
 			// address it controls gets in on a CIDR allow — and then the
@@ -571,7 +579,32 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 			// The name is what the allow-list and the binding were granted to,
 			// so the name is what must be contacted.
 			forcedByName = true
-			proxyLog(ent, "secret-substituted", host, dst, fmt.Sprintf("%d header(s)", n))
+			proxyLog(ent, "secret-substituted", host, dst, fmt.Sprintf("%d header(s)", substituted))
+		}
+		// The BACKSTOP. The gate above covers the whole-sandbox states; this
+		// covers the per-request ones it cannot see, which are reachable with the
+		// sandbox armed AND healthy — a rule carrying a placeholder for a host
+		// that is not on that binding's allow-list, a rule putting it in a header
+		// the binding never named, an occurrence past the per-request cap. Every
+		// one of them left a literal pt_secret_… on the wire to the origin.
+		//
+		// `unresolved` is the pass's own count of tokens it declined, not a
+		// re-scan of the finished header: a credential whose bytes spell a
+		// placeholder must not be mistaken for one that was never substituted.
+		// `cur == nil` with a placeholder in the rule is the same failure reached
+		// by a different route — nothing armed to resolve it — and the gate above
+		// catches all but the sliver where a lease exists whose bindings all fail
+		// validation. See the note above substituteRequest in egresssecrets.go.
+		if unresolved > 0 || (headerCarries && cur == nil) {
+			secretLog("refusing %s %s: %d placeholder(s) in the transform rule could not be resolved",
+				ent.sandboxID, host, unresolved)
+			proxyLog(ent, "secret-unsubstituted", host, dst, req.Method+" "+req.URL.Path)
+			writeProxyError(bw, http.StatusServiceUnavailable,
+				fmt.Sprintf("egress to %q is temporarily unavailable for this sandbox", host))
+			if !drainAndContinue(req) {
+				return
+			}
+			continue
 		}
 
 		dialVerdict := verdict

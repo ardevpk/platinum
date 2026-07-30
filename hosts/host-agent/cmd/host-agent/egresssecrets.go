@@ -114,9 +114,12 @@ func containsPlaceholderShape(s string) bool {
 
 // transformCarriesPlaceholder reports whether the transform rule about to be
 // applied would put a placeholder on the wire. It is what turns the health gate
-// on for a sandbox whose lease has not arrived yet: the rule is in the policy,
-// so the request WOULD have carried a credential, so forwarding it bare is the
-// exact failure the gate exists to prevent.
+// on for a sandbox whose lease has not arrived yet, AND for one whose lease was
+// deleted by secretSweep: the rule is in the policy, so the request WOULD have
+// carried a credential, so forwarding it bare is the exact failure the gate
+// exists to prevent. secretsBlocked takes this as an argument for that reason —
+// the store cannot see it, because it is a property of the rule rather than of
+// the sandbox.
 func transformCarriesPlaceholder(headers map[string]string) bool {
 	for _, v := range headers {
 		if containsPlaceholderShape(v) {
@@ -125,6 +128,36 @@ func transformCarriesPlaceholder(headers map[string]string) bool {
 	}
 	return false
 }
+
+// ── why "unresolved" is counted and not detected ────────────────────────────
+//
+// The property is that a placeholder the transform wrote never reaches an
+// origin. The obvious implementation — re-scan the finished header values for a
+// placeholder shape — is WRONG, and wrong in a way that costs a delivery: a
+// credential's bytes may themselves spell a placeholder (the control plane
+// refuses to store one, but the datapath does not get to rely on that), and a
+// scan of the output cannot tell that substituted value apart from a token that
+// was never substituted at all. It would refuse the request that worked.
+//
+// So the count comes from the PASS, which knows exactly which tokens it declined
+// to resolve and never looks at its own output. Every reason substituteRequest
+// declines is a reason the request must not go out:
+//
+//   - the rule for this host carries binding B's placeholder while B's own
+//     allow-list does not name this host (the arming check verifies the forward
+//     direction only), so resolve() refuses on !b.matches(h);
+//   - the rule puts the placeholder in a header the binding never named;
+//   - a second occurrence past the per-request cap.
+//
+// Each is a policy the control plane should not have emitted, and each used to
+// end with a literal pt_secret_… on the wire to the origin.
+//
+// The guest cannot provoke any of it. substituteRequest walks the TRANSFORM
+// RULE's header names, not the request's header block, and ApplyTransform Set()
+// those — so a placeholder the guest planted in a header of its own is never
+// passed to the pass, is never counted, and is still forwarded verbatim. That is
+// what keeps the refusal from becoming the membership oracle substitutePass is
+// careful not to be.
 
 // ── bounds ──────────────────────────────────────────────────────────────────
 
@@ -401,7 +434,9 @@ func reviewArmedSecrets(sandboxID string, ent *proxyEntry) {
 // ── substitution ────────────────────────────────────────────────────────────
 
 // substituteRequest writes armed credentials into req's headers and returns how
-// many it wrote.
+// many it wrote, plus how many placeholders it declined to resolve. A non-zero
+// second value means the request must NOT be forwarded — see the note above on
+// why that is counted here rather than detected afterwards.
 //
 // Every guard below is load-bearing:
 //
@@ -417,13 +452,13 @@ func reviewArmedSecrets(sandboxID string, ent *proxyEntry) {
 //     talk, not where this credential may go.
 //   - the header must be one THIS binding named. A policy edit that moves the
 //     placeholder into some other header must not relocate the credential.
-func (a *armedSet) substituteRequest(req *http.Request, applied map[string]string, host string, port int, pinnedHost string) int {
+func (a *armedSet) substituteRequest(req *http.Request, applied map[string]string, host string, port int, pinnedHost string) (substituted, unresolved int) {
 	if a == nil || port != 443 || pinnedHost == "" || len(applied) == 0 {
-		return 0
+		return 0, 0
 	}
 	h := egresspolicy.NormalizeHost(host)
 	if h == "" || h != egresspolicy.NormalizeHost(pinnedHost) {
-		return 0
+		return 0, 0
 	}
 	// Walk the TRANSFORM RULE, not the request's header block, and only touch a
 	// header whose current value is byte-for-byte the one ApplyTransform just
@@ -448,14 +483,16 @@ func (a *armedSet) substituteRequest(req *http.Request, applied map[string]strin
 	sort.Strings(names)
 
 	used := make(map[string]int, len(a.byPlaceholder))
-	total := 0
 	for _, raw := range names {
 		name := textproto.CanonicalMIMEHeaderKey(raw)
 		vals := req.Header[name]
 		if len(vals) != 1 || vals[0] != applied[raw] || len(vals[0]) < placeholderLen {
+			// The rule's header is not on the request in the exact form
+			// ApplyTransform Set() it, so this pass owns nothing here. A value
+			// too short to hold a placeholder cannot be carrying one either.
 			continue
 		}
-		nv, n := substitutePass(vals[0], func(ph string) ([]byte, bool) {
+		nv, n, skipped := substitutePass(vals[0], func(ph string) ([]byte, bool) {
 			b := a.byPlaceholder[ph]
 			switch {
 			case b == nil:
@@ -472,10 +509,11 @@ func (a *armedSet) substituteRequest(req *http.Request, applied map[string]strin
 		})
 		if n > 0 {
 			vals[0] = nv
-			total += n
+			substituted += n
 		}
+		unresolved += skipped
 	}
-	return total
+	return substituted, unresolved
 }
 
 // substitutePass walks `in` exactly once, left to right, writing to a separate
@@ -489,16 +527,17 @@ func (a *armedSet) substituteRequest(req *http.Request, applied map[string]strin
 // attacker chooses.
 //
 // A placeholder resolve() declines (another sandbox's, a header it may not
-// occupy, or one already spent this request) is forwarded VERBATIM. Deliberate:
-// the placeholder itself discloses nothing, and stripping it would make the
-// proxy's observable behaviour depend on the table's contents, which is a
-// membership oracle the guest could probe with 36 bytes at a time.
-func substitutePass(in string, resolve func(placeholder string) ([]byte, bool)) (string, int) {
+// occupy, or one already spent this request) is forwarded VERBATIM, and COUNTED
+// as the third return value. Not stripped: the proxy's output must not depend on
+// the table's contents, which is a membership oracle the guest could probe with
+// 36 bytes at a time. The count is how the caller learns it must refuse the whole
+// request instead — a decision about the request, not an edit to it.
+func substitutePass(in string, resolve func(placeholder string) ([]byte, bool)) (string, int, int) {
 	if len(in) < placeholderLen {
-		return in, 0
+		return in, 0, 0
 	}
 	var out []byte
-	hits, start, i := 0, 0, 0
+	hits, declined, start, i := 0, 0, 0, 0
 	for i+placeholderLen <= len(in) {
 		j := strings.Index(in[i:], placeholderPrefix)
 		if j < 0 {
@@ -515,6 +554,7 @@ func substitutePass(in string, resolve func(placeholder string) ([]byte, bool)) 
 		}
 		v, ok := resolve(cand)
 		if !ok {
+			declined++
 			i += placeholderLen
 			continue
 		}
@@ -528,10 +568,10 @@ func substitutePass(in string, resolve func(placeholder string) ([]byte, bool)) 
 		hits++
 	}
 	if out == nil {
-		return in, 0
+		return in, 0, declined
 	}
 	out = append(out, in[start:]...)
-	return string(out), hits
+	return string(out), hits, declined
 }
 
 // ── request hygiene on an armed connection ──────────────────────────────────
@@ -600,6 +640,15 @@ func sanitizeArmedRequest(req *http.Request) (wantsContinue bool) {
 // scrubber just removed: an ETag is frequently MD5 of the stored object, and
 // under transform-only that object may be a request header this proxy wrote.
 //
+// THIS IS A DENYLIST, AND DENYLISTS LOSE. Every entry below was added because
+// somebody happened to know that particular vendor spelling; the next object
+// store to invent a checksum header ships an oracle here by default, and nothing
+// in the datapath will notice. It is kept because the alternative — strip every
+// response header not on an allow-list — breaks ordinary HTTP for every armed
+// sandbox, and because the streaming scrubber is the control that actually has
+// to hold. Read this list as defence in depth with a known hole, not as a
+// boundary. Adding a name is cheap; do it on sight.
+//
 // Names are in http.Header canonical form because that is how they are keyed.
 var armedStripHeaders = []string{
 	"Etag",
@@ -607,6 +656,14 @@ var armedStripHeaders = []string{
 	"Content-Md5",
 	"X-Amz-Content-Sha256", "X-Amz-Checksum-Crc32", "X-Amz-Checksum-Crc32c",
 	"X-Amz-Checksum-Sha1", "X-Amz-Checksum-Sha256",
+	// S3's newer default algorithm, and the Azure/OCI equivalents. Same
+	// property as every line above: a digest over bytes the guest never saw.
+	"X-Amz-Checksum-Crc64nvme",
+	"X-Ms-Content-Crc64",
+	// A registry's content-addressable digest of the manifest or layer it just
+	// served — and an armed sandbox pulling from a private registry is exactly
+	// the traffic this feature exists for.
+	"Docker-Content-Digest",
 	"X-Goog-Hash",
 	// Trailers arrive AFTER the body, which is past the point where framing can
 	// still be decided. Discarded rather than scrubbed.

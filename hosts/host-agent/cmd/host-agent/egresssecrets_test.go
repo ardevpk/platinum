@@ -251,7 +251,7 @@ func TestSubstitutePassDoesNotChain(t *testing.T) {
 	table := map[string]string{phA: phB, phB: secCred}
 
 	calls := 0
-	out, hits := substitutePass("Bearer "+phA, func(ph string) ([]byte, bool) {
+	out, hits, declined := substitutePass("Bearer "+phA, func(ph string) ([]byte, bool) {
 		calls++
 		v, ok := table[ph]
 		return []byte(v), ok
@@ -259,6 +259,13 @@ func TestSubstitutePassDoesNotChain(t *testing.T) {
 
 	if hits != 1 {
 		t.Fatalf("hits = %d, want 1 — exactly one substitution should have happened", hits)
+	}
+	// Nothing was DECLINED. A's value happening to be a live placeholder is a
+	// successful delivery, and the caller must not read it as an unsubstituted
+	// token and refuse the request — which is precisely why the count comes from
+	// the pass and not from a re-scan of the output.
+	if declined != 0 {
+		t.Fatalf("declined = %d, want 0 — the substituted value must not be counted as unresolved", declined)
 	}
 	if out != "Bearer "+phB {
 		t.Fatalf("out = %q, want %q — the substituted value must be emitted verbatim, not rescanned", out, "Bearer "+phB)
@@ -278,7 +285,7 @@ func TestSubstitutePassOccurrenceCap(t *testing.T) {
 	ph := secPlaceholder("cap")
 	used := 0
 	in := ph + " " + ph + " " + ph
-	out, hits := substitutePass(in, func(string) ([]byte, bool) {
+	out, hits, declined := substitutePass(in, func(string) ([]byte, bool) {
 		if used >= occurrencesPerBinding {
 			return nil, false
 		}
@@ -292,6 +299,11 @@ func TestSubstitutePassOccurrenceCap(t *testing.T) {
 	if out != want {
 		t.Fatalf("out = %q, want %q — occurrences past the cap must be forwarded verbatim", out, want)
 	}
+	// The pass forwards them; the CALLER refuses the request over them. Splitting
+	// it that way is what keeps the output independent of the table's contents.
+	if declined != 2 {
+		t.Fatalf("declined = %d, want 2 — the caller has to be told the token went out unresolved", declined)
+	}
 }
 
 // TestSubstitutePassLeavesNonPlaceholdersAlone covers the shapes that look
@@ -302,17 +314,17 @@ func TestSubstitutePassLeavesNonPlaceholdersAlone(t *testing.T) {
 	for _, in := range []string{
 		"",
 		"Bearer nothing-here",
-		placeholderPrefix,                                   // prefix with no body
-		placeholderPrefix + strings.Repeat("I", 26),         // body outside the alphabet
-		strings.ToLower(ph),                                 // case matters
+		placeholderPrefix, // prefix with no body
+		placeholderPrefix + strings.Repeat("I", 26),          // body outside the alphabet
+		strings.ToLower(ph),                                  // case matters
 		placeholderPrefix + ph[len(placeholderPrefix):][:25], // one byte short
 	} {
-		out, hits := substitutePass(in, func(string) ([]byte, bool) {
+		out, hits, declined := substitutePass(in, func(string) ([]byte, bool) {
 			t.Fatalf("resolve called for %q — nothing in it is a placeholder", in)
 			return nil, false
 		})
-		if hits != 0 || out != in {
-			t.Fatalf("substitutePass(%q) = (%q, %d), want the input unchanged", in, out, hits)
+		if hits != 0 || declined != 0 || out != in {
+			t.Fatalf("substitutePass(%q) = (%q, %d, %d), want the input unchanged and nothing counted", in, out, hits, declined)
 		}
 	}
 }
@@ -904,12 +916,23 @@ func TestArmedValueThatIsItselfAPlaceholderDoesNotChain(t *testing.T) {
 // sandbox's `domains` list is not sufficient. `domains` says where the sandbox
 // may talk; `allow` says where THIS credential may go, and only the second one
 // authorizes a substitution.
+//
+// The DISPOSITION changed: the request used to be forwarded with the placeholder
+// unsubstituted, and is now refused. Forwarding it was never a disclosure of the
+// credential — the assertion below still proves that — but it put a literal
+// pt_secret_… in the origin's logs on a request that could not possibly succeed,
+// and the tenant read the resulting 401 as a bad key. The policy that produces
+// this state (a rule carrying a binding's placeholder for a host the binding does
+// not allow) is one the control plane should never emit; failing closed on it is
+// the same rule the rest of this datapath follows.
 func TestSubstitutionRequiresTheBindingsOwnAllowList(t *testing.T) {
 	ph := secPlaceholder("scoped")
 	secArena(t)
 	secHealthy(t)
 	// The policy carries a rule for BOTH hosts with the same placeholder, but
-	// the binding's allow-list names only secHostA.
+	// the binding's allow-list names only secHostA. secretsPolicySupportsArming
+	// checks the forward direction only (every host the binding may reach has a
+	// rule that carries its placeholder), so this arms cleanly.
 	pol := secPolicy(t, []egresspolicy.Rule{
 		{Host: secHostA, Headers: map[string]string{secAuthHeader: "Bearer " + ph}},
 		{Host: secHostB, Headers: map[string]string{secAuthHeader: "Bearer " + ph}},
@@ -918,23 +941,43 @@ func TestSubstitutionRequiresTheBindingsOwnAllowList(t *testing.T) {
 	secArm(t, "sbx_scoped",
 		[]SecretBindingView{secView(ph, []string{secHostA}, []string{"authorization"})},
 		[]string{secCred})
+	// Armed AND healthy: this is a state the whole-sandbox health gate passes,
+	// which is why the refusal has to come from the per-request path.
+	if ok, why := secretsHealthy("sbx_scoped"); !ok {
+		t.Fatalf("fixture is not healthy (%s)", why)
+	}
 
 	origin := echoOrigin(t, nil, "ok")
 	rig := startArmedRig(t, ent, secHostB, origin, egresspolicy.VerdictAllowByDomain)
 
 	req := rig.send(t, http.MethodGet, "/", secHostB, nil)
-	_ = readBody(t, rig.read(t, req))
+	resp := rig.read(t, req)
 
 	if got := origin.lastAuth(); strings.Contains(got, secCred) {
 		t.Fatalf("the credential was sent to %s, which is not on the binding's allow-list: %q", secHostB, got)
-	} else if got != "Bearer "+ph {
-		t.Fatalf("origin saw Authorization = %q, want the placeholder forwarded unchanged", got)
 	}
+	if got := origin.lastAuth(); got != "" {
+		t.Errorf("origin saw Authorization = %q — a placeholder reached an origin", got)
+	}
+	if n := len(origin.requests()); n != 0 {
+		t.Errorf("the origin saw %d request(s), want 0", n)
+	}
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 — a placeholder nothing may substitute must not be forwarded", resp.StatusCode)
+	}
+	_ = readBody(t, resp)
 }
 
 // TestSubstitutionRequiresTheBindingsOwnHeader proves the header allow-list is
-// enforced too: a policy edit that moves the placeholder into another header
-// must not relocate the credential.
+// enforced too: a policy edit that moves the placeholder into another header must
+// not relocate the credential.
+//
+// Same disposition change as the allow-list case above, and for the same reason.
+// The rule names two headers and the binding authorizes one, so Authorization
+// resolves and X-Api-Key does not — a partial substitution, which used to go out
+// with the credential in one header and a bare placeholder in the other. The
+// per-request refusal is now whole-request: there is no half of this exchange
+// worth delivering.
 func TestSubstitutionRequiresTheBindingsOwnHeader(t *testing.T) {
 	ph := secPlaceholder("hdrscope")
 	secArena(t)
@@ -952,14 +995,18 @@ func TestSubstitutionRequiresTheBindingsOwnHeader(t *testing.T) {
 	}, "ok")
 	rig := startArmedRig(t, ent, secHostA, origin, egresspolicy.VerdictAllowByDomain)
 	req := rig.send(t, http.MethodGet, "/", secHostA, nil)
-	_ = readBody(t, rig.read(t, req))
+	resp := rig.read(t, req)
 
-	if got := origin.lastAuth(); got != "Bearer "+secCred {
-		t.Fatalf("origin saw Authorization = %q, want the credential", got)
-	}
 	if got := origin.lastHeader("X-Api-Key"); strings.Contains(got, secCred) {
 		t.Fatalf("the credential was written into X-Api-Key, which the binding never named: %q", got)
 	}
+	if n := len(origin.requests()); n != 0 {
+		t.Errorf("the origin saw %d request(s), want 0 — the unnamed header would have carried a bare placeholder", n)
+	}
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", resp.StatusCode)
+	}
+	_ = readBody(t, resp)
 }
 
 // TestSubstitutionNeverOnPlaintext proves the port guard. :80 already refuses
@@ -1114,6 +1161,9 @@ func TestArmedResponseStripsDigestHeaders(t *testing.T) {
 			"Repr-Digest: sha-256=:X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=:\r\n" +
 			"Content-MD5: nDMCLNAEmVqCZR8bMFbAdA==\r\n" +
 			"X-Amz-Content-Sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\r\n" +
+			"X-Amz-Checksum-Crc64nvme: uD8VOgSU4Fc=\r\n" +
+			"X-Ms-Content-Crc64: bkzMBs0AVCE=\r\n" +
+			"Docker-Content-Digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\r\n" +
 			"X-Goog-Hash: crc32c=n03x6A==\r\n" +
 			"Trailer: X-Late\r\n"
 	}, "body")
@@ -1123,9 +1173,17 @@ func TestArmedResponseStripsDigestHeaders(t *testing.T) {
 	resp := rig.read(t, req)
 	defer resp.Body.Close()
 	for _, name := range []string{"ETag", "Digest", "Content-Digest", "Repr-Digest", "Content-MD5",
-		"X-Amz-Content-Sha256", "X-Goog-Hash", "Trailer"} {
+		"X-Amz-Content-Sha256", "X-Amz-Checksum-Crc64nvme", "X-Ms-Content-Crc64",
+		"Docker-Content-Digest", "X-Goog-Hash", "Trailer"} {
 		if v := resp.Header.Get(name); v != "" {
 			t.Errorf("%s survived to the guest (%q) — it hashes the pre-scrub bytes", name, v)
+		}
+	}
+	// Every name above must be spelled the way http.Header keys it, or the Del
+	// in scrubResponse is a no-op that no test would ever catch.
+	for _, name := range armedStripHeaders {
+		if got := textproto.CanonicalMIMEHeaderKey(name); got != name {
+			t.Errorf("armedStripHeaders has %q; http.Header keys it as %q, so the Del silently does nothing", name, got)
 		}
 	}
 }
@@ -1389,6 +1447,12 @@ func TestUnarmedRequestOnArmedSandboxIsStillScrubbed(t *testing.T) {
 // the anti-spoof rules gone, an attacker who forges the victim's IP and MAC
 // gets the victim's credential written onto HIS request — no placeholder, no
 // binding of his own, nothing for the substitution table to key on.
+//
+// It runs the SWEEP after the flip, which is what makes the guarantee permanent
+// rather than good for one tick. secretSweep's health check deletes the lease, so
+// a second later the armed-but-unhealthy branch of the gate has nothing left to
+// fire on; the refusal has to come from the policy still carrying a placeholder.
+// Without the sweep this test passes on a datapath that reopens 15 seconds later.
 func TestArmedRequestFailsClosedWhenUnhealthy(t *testing.T) {
 	ph := secPlaceholder("unhealthy")
 	ent := secArmedSandbox(t, "sbx_unhealthy", "10.42.7.16",
@@ -1398,6 +1462,10 @@ func TestArmedRequestFailsClosedWhenUnhealthy(t *testing.T) {
 	l2Mu.Lock()
 	antispoofInstalled = false
 	l2Mu.Unlock()
+	secretSweep()
+	if secretsArmed("sbx_unhealthy") {
+		t.Fatalf("the sweep did not zeroize an unhealthy lease")
+	}
 
 	origin := echoOrigin(t, nil, "ok")
 	rig := startArmedRig(t, ent, secHostA, origin, egresspolicy.VerdictAllowByDomain)
@@ -1415,6 +1483,99 @@ func TestArmedRequestFailsClosedWhenUnhealthy(t *testing.T) {
 	}
 	if n := len(origin.requests()); n != 0 {
 		t.Fatalf("the origin saw %d requests, want 0 — nothing may go out bare", n)
+	}
+}
+
+// TestPlaceholderNeverReachesTheOriginBare pins the state the health gate was
+// written for and did not cover: the policy still carries a placeholder in a
+// transform rule and NOTHING is armed.
+//
+// secretsBlocked was true in exactly two situations — unhydrated, or
+// armed-but-unhealthy — so the `transformCarriesPlaceholder(headers) ||` half of
+// pumpHTTP's gate could never make it fire. The state is ordinary, not exotic:
+// secretSweep deletes an expired lease (or the health flip zeroizes one), after
+// which secretsArmed is false, hydration finished long ago, and nothing blocks.
+// zeroizeSandbox is what every one of those paths ends in, so it is what this
+// test uses.
+//
+// The bare forward is not a disclosure of the credential. It is worse than a
+// refusal all the same: the request that was supposed to carry one goes out
+// unauthenticated with a literal pt_secret_… in Authorization, that lands in the
+// origin's logs, and the tenant reads the resulting 401 as a bad key.
+func TestPlaceholderNeverReachesTheOriginBare(t *testing.T) {
+	ph := secPlaceholder("swept")
+	ent := secArmedSandbox(t, "sbx_x", "10.42.7.30",
+		[]SecretBindingView{secView(ph, []string{secHostA}, []string{"authorization"})},
+		[]string{secCred}, nil, nil)
+
+	// Exactly what secretSweep does to an expired lease or a failed health
+	// check. The POLICY is untouched, so ApplyTransform still writes the
+	// placeholder onto every request to secHostA.
+	zeroizeSandbox("sbx_x", "test")
+	if secretsArmed("sbx_x") {
+		t.Fatalf("the fixture is still armed; this test needs the disarmed state")
+	}
+
+	origin := echoOrigin(t, nil, "ok")
+	rig := startArmedRig(t, ent, secHostA, origin, egresspolicy.VerdictAllowByDomain)
+
+	req := rig.send(t, http.MethodGet, "/", secHostA, nil)
+	resp := rig.read(t, req)
+	// The property, asserted at the ORIGIN first: that is the difference between
+	// "a branch was taken" and "these bytes were on a socket".
+	if got := origin.lastAuth(); got != "" {
+		t.Errorf("the origin saw %s = %q — a placeholder reached an origin", secAuthHeader, got)
+	}
+	if n := len(origin.requests()); n != 0 {
+		t.Errorf("the origin saw %d request(s), want 0 — nothing may go out bare", n)
+	}
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 — a policy that still carries a placeholder with nothing armed must fail closed", resp.StatusCode)
+	}
+	body := readBody(t, resp)
+	for _, leak := range []string{"anti-spoof", "lease", "epoch", "placeholder", placeholderPrefix} {
+		if strings.Contains(strings.ToLower(body), strings.ToLower(leak)) {
+			t.Errorf("the guest was told WHY (%q contains %q); that is a fact about the platform it can time an attack against", body, leak)
+		}
+	}
+}
+
+// TestGuestPlaceholderInItsOwnHeaderIsStillForwarded is the boundary on the
+// unresolved-placeholder refusal. A placeholder the GUEST plants in a header the transform does
+// not set is forwarded verbatim: it discloses nothing, and refusing on it would
+// make the proxy's behaviour depend on whether that placeholder is in the
+// substitution table — a membership oracle the guest could probe 36 bytes at a
+// time. The check is scoped to the transform's own header names for exactly this.
+func TestGuestPlaceholderInItsOwnHeaderIsStillForwarded(t *testing.T) {
+	ph := secPlaceholder("guestplanted")
+	ent := secArmedSandbox(t, "sbx_planted", "10.42.7.32",
+		[]SecretBindingView{secView(ph, []string{secHostA}, []string{"authorization"})},
+		[]string{secCred}, nil, nil)
+
+	origin := echoOrigin(t, nil, "ok")
+	rig := startArmedRig(t, ent, secHostA, origin, egresspolicy.VerdictAllowByDomain)
+
+	// A live placeholder (its own) and a well-formed one that is nobody's, both
+	// in a header no rule sets.
+	other := secPlaceholder("nobodys")
+	req := rig.send(t, http.MethodGet, "/", secHostA, http.Header{
+		"X-Guest-Says":  []string{ph},
+		"X-Guest-Says2": []string{other},
+	})
+	resp := rig.read(t, req)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 — a guest-planted placeholder must not fail its own request", resp.StatusCode)
+	}
+	_ = readBody(t, resp)
+	if got := origin.lastHeader("X-Guest-Says"); got != ph {
+		t.Errorf("X-Guest-Says = %q, want the placeholder forwarded verbatim (%q)", got, ph)
+	}
+	if got := origin.lastHeader("X-Guest-Says2"); got != other {
+		t.Errorf("X-Guest-Says2 = %q, want %q", got, other)
+	}
+	// The transform's own header still got the real credential.
+	if got := origin.lastAuth(); !strings.Contains(got, secCred) {
+		t.Errorf("the transform header did not carry the credential: %q", got)
 	}
 }
 

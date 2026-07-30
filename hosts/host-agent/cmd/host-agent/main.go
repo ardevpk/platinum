@@ -1763,10 +1763,6 @@ func handle(ctx context.Context, c hostCommand) {
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		if p.Egress != nil {
-			setPendingEgress(p.SandboxID, *p.Egress)
-			defer clearPendingEgress(p.SandboxID)
-		}
 		// Mark a cold boot in progress for the WHOLE spawn (materialize → clone →
 		// boot-ready loop). While set, the cas-warmer pauses and new build heavy-
 		// phases hold off so the booting guest's virtio-blk reads aren't starved off
@@ -1843,7 +1839,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// have a retry left; the handler publishes the authoritative final state.
 		setBootRetrying(p.SandboxID, true)
 		for attempt := 1; attempt <= guestBootAttempts; attempt++ {
-			ip, err = startVM(p.SandboxID, p.CPU, p.RamMb, p.Gpus, p.DiskGb, p.KernelPath, p.RootfsPath, p.VsockCid, vols)
+			ip, err = startVM(p.SandboxID, p.CPU, p.RamMb, p.Gpus, p.DiskGb, p.KernelPath, p.RootfsPath, p.VsockCid, vols, p.Egress)
 			log.Printf("[perf] %s startVM=%dms (attempt %d/%d)", p.SandboxID, time.Since(t0).Milliseconds(), attempt, guestBootAttempts)
 			if err != nil {
 				// startVM itself failed (bad rootfs/kernel/TAP) — not a vsock stall.
@@ -1993,11 +1989,7 @@ func handle(ctx context.Context, c hostCommand) {
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		if p.Egress != nil {
-			setPendingEgress(p.SandboxID, *p.Egress)
-			defer clearPendingEgress(p.SandboxID)
-		}
-		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, false, "", p.KernelPath, p.RootfsPath)
+		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, false, "", p.KernelPath, p.RootfsPath, p.Egress)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
@@ -2027,11 +2019,7 @@ func handle(ctx context.Context, c hostCommand) {
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		if p.Egress != nil {
-			setPendingEgress(p.SandboxID, *p.Egress)
-			defer clearPendingEgress(p.SandboxID)
-		}
-		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, true, p.SourceSandboxID, p.KernelPath, p.RootfsPath)
+		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, true, p.SourceSandboxID, p.KernelPath, p.RootfsPath, p.Egress)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
@@ -2313,10 +2301,6 @@ func handle(ctx context.Context, c hostCommand) {
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		if p.Egress != nil {
-			setPendingEgress(p.SandboxID, *p.Egress)
-			defer clearPendingEgress(p.SandboxID)
-		}
 		if s3Client == nil || p.S3Key == "" {
 			errMsg = "restore_from_backup needs PT_S3_* configured AND a backup s3Key on the sandbox"
 			break
@@ -2374,7 +2358,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// staged file path AS the templateRootfsPath so startVM clones from
 		// IT instead of the template's pristine image.
 		stopVM(p.SandboxID) // safe even if not running
-		ip, err := startVM(p.SandboxID, p.Cpu, p.RamMb, p.Gpus, 0, p.KernelPath, stagedRootfs, p.VsockCid, nil)
+		ip, err := startVM(p.SandboxID, p.Cpu, p.RamMb, p.Gpus, 0, p.KernelPath, stagedRootfs, p.VsockCid, nil, p.Egress)
 		if err != nil {
 			_ = os.RemoveAll(stageDir)
 			errMsg = err.Error()
@@ -2589,10 +2573,6 @@ func handle(ctx context.Context, c hostCommand) {
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		if p.Egress != nil {
-			setPendingEgress(p.SandboxID, *p.Egress)
-			defer clearPendingEgress(p.SandboxID)
-		}
 		// If the local stop-snap is missing (host crash, manual cleanup,
 		// or cross-host resume to a host that never held the sandbox),
 		// fetch the bytes from S3 first using the snap_refs the CP
@@ -2611,7 +2591,7 @@ func handle(ctx context.Context, c hostCommand) {
 				break
 			}
 		}
-		ip, err := loadAndResume(p.SandboxID)
+		ip, err := loadAndResume(p.SandboxID, p.Egress)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
@@ -2649,10 +2629,6 @@ func handle(ctx context.Context, c hostCommand) {
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		if p.Egress != nil {
-			setPendingEgress(p.SandboxID, *p.Egress)
-			defer clearPendingEgress(p.SandboxID)
-		}
 		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
 		overlay := filepath.Join(jailDir, "rootfs.ext4")
 		if _, statErr := os.Stat(overlay); statErr != nil {
@@ -2664,7 +2640,7 @@ func handle(ctx context.Context, c hostCommand) {
 		for _, v := range p.Volumes {
 			rbVols = append(rbVols, volumeAttach{ID: v.ID, BackingPath: v.BackingPath, MountPath: v.MountPath})
 		}
-		ipR, errR := startVM(p.SandboxID, p.CPU, p.RamMb, p.Gpus, p.DiskGb, p.KernelPath, overlay, p.VsockCid, rbVols)
+		ipR, errR := startVM(p.SandboxID, p.CPU, p.RamMb, p.Gpus, p.DiskGb, p.KernelPath, overlay, p.VsockCid, rbVols, p.Egress)
 		if errR != nil {
 			// Boot failed: KEEP the stop-snap so the sandbox can still recover via a
 			// resume — deleting it up-front would make a failed resize strictly worse
@@ -3108,11 +3084,7 @@ func handle(ctx context.Context, c hostCommand) {
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		if p.Egress != nil {
-			setPendingEgress(p.SandboxID, *p.Egress)
-			defer clearPendingEgress(p.SandboxID)
-		}
-		ip, err := restoreClone(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars)
+		ip, err := restoreClone(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
@@ -3262,7 +3234,12 @@ func httpStatusForFsErr(err error) int {
 // per-host RAM for read throughput.
 // startVirtiofsd moved to share.go
 
-func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsPath string, vsockCid uint32, vols []volumeAttach) (string, error) {
+// egress is the sandbox's network policy as the control plane replayed it, nil
+// when it sent none. It is a PARAMETER rather than a lookup because the caller
+// may invoke this several times for one command (the boot retry loop below gets a
+// fresh TAP each attempt) while a concurrent command for the same sandbox is
+// running its own bring-up — see the note above applyEgressPolicyToTap.
+func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsPath string, vsockCid uint32, vols []volumeAttach, egress *egresspolicy.Wire) (string, error) {
 	// Defense-in-depth: the control plane picks vsockCid via Math.random and
 	// has no per-host collision check. If two new sandboxes ever land on the
 	// same host with the same CID, the second CH would either fail to bind
@@ -3380,8 +3357,8 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// Fail the START, don't downgrade to open: a caller who asked for a locked
 	// sandbox and got an open one is strictly worse off than one who got an
 	// error.
-	if w, ok := takePendingEgress(sandboxID); ok {
-		if err := applyEgressPolicyToTap(sandboxID, tapName, ip, w); err != nil {
+	if egress != nil {
+		if err := applyEgressPolicyToTap(sandboxID, tapName, ip, *egress); err != nil {
 			teardownTAP(tapName)
 			releaseIP(ipOct)
 			return "", fmt.Errorf("apply create-time network policy: %w", err)
