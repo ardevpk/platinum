@@ -65,6 +65,7 @@ mock.module('../auth/schema', () => ({
 mock.module('../audit', () => ({
   auditRaw:  async () => undefined,
   ctxActor:  () => ({ actorUserId: null, actorType: 'admin_token', source: null, ip: '127.0.0.1', apiKeyId: null }),
+  audit:     async () => undefined,
 }));
 
 // Deterministic email path — helper never actually calls Mailtrap.
