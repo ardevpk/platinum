@@ -23,6 +23,9 @@ const HOST: HostGateRow = {
   sealingState: 'trusted',
   sealingPubkey: Buffer.alloc(32, 1).toString('base64'),
   sealingTrustedAt: ago(SEALING_SOAK_MS + 60_000),
+  // null = no soak. Only a pubkey CHANGE sets it, so the default fixture is a
+  // host whose key was accepted normally and is usable.
+  sealingSoakUntil: null,
 };
 
 const SBX: SandboxRow = {
@@ -60,46 +63,57 @@ function plan(over: Partial<PlanInput> = {}) {
 
 describe('hostLeaseGate', () => {
   test('passes a ready, fresh, soaked, trusted host', () => {
-    expect(hostLeaseGate(HOST, NOW, SEALING_SOAK_MS)).toBeNull();
+    expect(hostLeaseGate(HOST, NOW)).toBeNull();
   });
 
   test('an unknown host is refused', () => {
-    expect(hostLeaseGate(undefined, NOW, SEALING_SOAK_MS)?.status).toBe(403);
+    expect(hostLeaseGate(undefined, NOW)?.status).toBe(403);
   });
 
   test('only ready and draining may hold leases', () => {
     expect([...LEASEABLE_HOST_STATES].sort()).toEqual(['draining', 'ready']);
     // draining is IN on purpose: a draining host still runs every VM it holds,
     // and cutting their credentials is an outage, not a safety measure.
-    expect(hostLeaseGate({ ...HOST, state: 'draining' }, NOW, SEALING_SOAK_MS)).toBeNull();
+    expect(hostLeaseGate({ ...HOST, state: 'draining' }, NOW)).toBeNull();
     for (const bad of ['quarantined', 'lost', 'gone', 'installing', 'verifying', 'anything-new']) {
-      expect(hostLeaseGate({ ...HOST, state: bad }, NOW, SEALING_SOAK_MS)?.status).toBe(503);
+      expect(hostLeaseGate({ ...HOST, state: bad }, NOW)?.status).toBe(503);
     }
   });
 
   test('a stale heartbeat is refused', () => {
-    expect(hostLeaseGate({ ...HOST, lastHeartbeat: ago(HEARTBEAT_MAX_AGE_MS - 1) }, NOW, SEALING_SOAK_MS)).toBeNull();
-    expect(hostLeaseGate({ ...HOST, lastHeartbeat: ago(HEARTBEAT_MAX_AGE_MS + 1) }, NOW, SEALING_SOAK_MS)?.status).toBe(503);
-    expect(hostLeaseGate({ ...HOST, lastHeartbeat: null }, NOW, SEALING_SOAK_MS)?.status).toBe(503);
+    expect(hostLeaseGate({ ...HOST, lastHeartbeat: ago(HEARTBEAT_MAX_AGE_MS - 1) }, NOW)).toBeNull();
+    expect(hostLeaseGate({ ...HOST, lastHeartbeat: ago(HEARTBEAT_MAX_AGE_MS + 1) }, NOW)?.status).toBe(503);
+    expect(hostLeaseGate({ ...HOST, lastHeartbeat: null }, NOW)?.status).toBe(503);
   });
 
   test('an untrusted or keyless sealing state is 423', () => {
     for (const st of ['none', 'pending', 'quarantined', '']) {
-      expect(hostLeaseGate({ ...HOST, sealingState: st }, NOW, SEALING_SOAK_MS)?.status).toBe(423);
+      expect(hostLeaseGate({ ...HOST, sealingState: st }, NOW)?.status).toBe(423);
     }
-    expect(hostLeaseGate({ ...HOST, sealingPubkey: null }, NOW, SEALING_SOAK_MS)?.status).toBe(423);
-    expect(hostLeaseGate({ ...HOST, sealingTrustedAt: null }, NOW, SEALING_SOAK_MS)?.status).toBe(423);
+    expect(hostLeaseGate({ ...HOST, sealingPubkey: null }, NOW)?.status).toBe(423);
+    expect(hostLeaseGate({ ...HOST, sealingTrustedAt: null }, NOW)?.status).toBe(423);
   });
 
-  test('a key inside its trust soak is 423 — this IS the 900s quarantine', () => {
-    expect(hostLeaseGate({ ...HOST, sealingTrustedAt: ago(SEALING_SOAK_MS - 1) }, NOW, SEALING_SOAK_MS)?.status).toBe(423);
-    expect(hostLeaseGate({ ...HOST, sealingTrustedAt: NOW }, NOW, SEALING_SOAK_MS)?.status).toBe(423);
-    expect(hostLeaseGate({ ...HOST, sealingTrustedAt: ago(SEALING_SOAK_MS) }, NOW, SEALING_SOAK_MS)).toBeNull();
+  test('the soak is set only by a pubkey CHANGE — a first key is usable at once', () => {
+    // First-ever key: soak column is null, so it leases immediately. A soak here
+    // would strand every newly installed host for the whole window with no prior
+    // key to protect and nothing for an operator to react to.
+    expect(hostLeaseGate({ ...HOST, sealingTrustedAt: NOW, sealingSoakUntil: null }, NOW)).toBeNull();
+
+    // A rotation sets the column, and the gate refuses for its duration.
+    const until = new Date(NOW.getTime() + SEALING_SOAK_MS);
+    expect(hostLeaseGate({ ...HOST, sealingSoakUntil: until }, NOW)?.status).toBe(423);
+    expect(hostLeaseGate({ ...HOST, sealingSoakUntil: new Date(NOW.getTime() + 1) }, NOW)?.status).toBe(423);
+
+    // The boundary instant is usable, which is what makes the usableAt promised
+    // by the advertisement response one the gate actually keeps.
+    expect(hostLeaseGate({ ...HOST, sealingSoakUntil: NOW }, NOW)).toBeNull();
+    expect(hostLeaseGate({ ...HOST, sealingSoakUntil: ago(1) }, NOW)).toBeNull();
   });
 
   test('423 is distinguishable from 503 so a host can back off instead of alarming', () => {
-    expect(hostLeaseGate({ ...HOST, sealingState: 'none' }, NOW, SEALING_SOAK_MS)?.status).toBe(423);
-    expect(hostLeaseGate({ ...HOST, state: 'quarantined' }, NOW, SEALING_SOAK_MS)?.status).toBe(503);
+    expect(hostLeaseGate({ ...HOST, sealingState: 'none' }, NOW)?.status).toBe(423);
+    expect(hostLeaseGate({ ...HOST, state: 'quarantined' }, NOW)?.status).toBe(503);
   });
 });
 

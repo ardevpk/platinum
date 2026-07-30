@@ -1,10 +1,22 @@
-// Test fixtures for orgSecrets/sealing.test.ts — DISPOSABLE, generated once
-// with `openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256` to mirror
-// exactly what infra/scripts/setup-vsock-rpc.sh puts on a real host. The private
-// keys here are throwaway test material and authorize nothing: they are not in
-// any CA bundle, on any host, or in any env. Embedded rather than shelled out to
-// openssl at test time so the suite is hermetic and does not depend on a system
-// binary's flags.
+// Test fixtures for orgSecrets/sealing.test.ts — DISPOSABLE, minted at test time.
+//
+// These four certs/keys are generated on import by shelling out to `openssl`
+// with the SAME flags infra/scripts/setup-vsock-rpc.sh uses on a real host
+// (`req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256`, CA:TRUE, IP SANs,
+// -days 825), into a mode-0700 temp dir that is deleted before this module
+// finishes loading. Nothing is written inside the repo and no private key
+// material is committed.
+//
+// This file used to embed the four PEMs inline, on the reasoning that a
+// hermetic suite should not depend on a system binary's flags. That trade is
+// not worth it: embedding puts four PEM private-key blocks in
+// git forever, which the blocking secret scan flags and which no allowlist
+// entry actually makes safer. Generating instead is also a fidelity *gain* —
+// the fixtures are now produced by the exact command that provisions a host,
+// so a flag change there surfaces here. openssl is present on macOS, on the CI
+// runner, and on the hosts; if it is ever missing, generation throws (see
+// below) and the suite fails loudly rather than skipping the tests that prove
+// the loopback-anchor hardening.
 //
 //   hostA    CA:TRUE,  SAN IP:10.0.0.1, IP:127.0.0.1   — the legitimate anchor
 //   hostB    CA:TRUE,  SAN IP:10.0.0.2, IP:127.0.0.1   — another host in the fleet
@@ -13,83 +25,77 @@
 //                                                        EVERY host
 //   notCa    CA:FALSE, SAN IP:10.0.0.1, IP:127.0.0.1   — not a pinned anchor shape
 
-export const hostA_CERT = `-----BEGIN CERTIFICATE-----
-MIIBjDCCATKgAwIBAgIUDpPnGs45LthuVxiKfG0jDtbyJmIwCgYIKoZIzj0EAwIw
-EDEOMAwGA1UEAwwFaG9zdEEwHhcNMjYwNzI5MTgyMDQxWhcNMjgxMDMxMTgyMDQx
-WjAQMQ4wDAYDVQQDDAVob3N0QTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABKO1
-TSVdE3eD3czcotUumPKHoK/dxkVhVHwSL+KxzGFJZQjJt/mEHAZWQwlEk1VCH7d9
-2gDHwZlUBwhEBdua5OCjajBoMB0GA1UdDgQWBBS6k4YAYVEStffFx0R5X+yTcfK2
-0jAfBgNVHSMEGDAWgBS6k4YAYVEStffFx0R5X+yTcfK20jAPBgNVHRMBAf8EBTAD
-AQH/MBUGA1UdEQQOMAyHBAoAAAGHBH8AAAEwCgYIKoZIzj0EAwIDSAAwRQIhAJH3
-E3rM9wIqm1IP2pZhzZSFPIXzFtdPvgsh8ReUE2xiAiBvZynYVcprNuRLyBMhQjEL
-S6pDUT/c6Y9x/SGGEemHjw==
------END CERTIFICATE-----
-`;
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
-export const hostA_KEY = `-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgV1o3cP7NRAehRZwJ
-XVOqHDgGc4ywKVjp1kB+kSp37gGhRANCAASjtU0lXRN3g93M3KLVLpjyh6Cv3cZF
-YVR8Ei/iscxhSWUIybf5hBwGVkMJRJNVQh+3fdoAx8GZVAcIRAXbmuTg
------END PRIVATE KEY-----
-`;
+type Shape = { name: string; ca: boolean; san: string };
 
-export const hostB_CERT = `-----BEGIN CERTIFICATE-----
-MIIBjDCCATKgAwIBAgIUGZRLfzcfUoatLJVU4yp1tpGONmEwCgYIKoZIzj0EAwIw
-EDEOMAwGA1UEAwwFaG9zdEIwHhcNMjYwNzI5MTgyMDQxWhcNMjgxMDMxMTgyMDQx
-WjAQMQ4wDAYDVQQDDAVob3N0QjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABJvZ
-V0ww8c6qmDMc8XLiR1mKzn7t7tHIoEz4kqwfFV4daJuoYSCTF2xXJDzTGsBeU5Hl
-qw5YIHwnPZcCc+aGvlOjajBoMB0GA1UdDgQWBBQEIQR0Kva0vcNbcKF6eTMdpJfp
-iDAfBgNVHSMEGDAWgBQEIQR0Kva0vcNbcKF6eTMdpJfpiDAPBgNVHRMBAf8EBTAD
-AQH/MBUGA1UdEQQOMAyHBAoAAAKHBH8AAAEwCgYIKoZIzj0EAwIDSAAwRQIhAOke
-lfAdXti2ItGp1OwDYiMemyDF0LczdgnjXSYALea+AiA7cP1G4OsfI1cr/J+F83Mq
-8+BqjTkU4M814Jrxu3n5+A==
------END CERTIFICATE-----
-`;
+const SHAPES: readonly Shape[] = [
+  { name: 'hostA', ca: true, san: 'IP:10.0.0.1,IP:127.0.0.1' },
+  { name: 'hostB', ca: true, san: 'IP:10.0.0.2,IP:127.0.0.1' },
+  { name: 'loopOnly', ca: true, san: 'IP:127.0.0.1' },
+  { name: 'notCa', ca: false, san: 'IP:10.0.0.1,IP:127.0.0.1' },
+];
 
-export const hostB_KEY = `-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgokAWV3tGj3Xnt5Oq
-8Cp59z1jtpRH+2uEZx7YPDm49fihRANCAASb2VdMMPHOqpgzHPFy4kdZis5+7e7R
-yKBM+JKsHxVeHWibqGEgkxdsVyQ80xrAXlOR5asOWCB8Jz2XAnPmhr5T
------END PRIVATE KEY-----
-`;
+/**
+ * Mint every fixture in one pass. Called exactly once — the module-level
+ * `const`s below hold the result for the whole suite run, so a file that
+ * imports several fixtures still pays for a single generation.
+ */
+function mintFixtures(): Record<string, { cert: string; key: string }> {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-sealing-fixtures-'));
+  try {
+    const out: Record<string, { cert: string; key: string }> = {};
+    for (const { name, ca, san } of SHAPES) {
+      const certPath = join(dir, `${name}.crt`);
+      const keyPath = join(dir, `${name}.key`);
+      try {
+        execFileSync(
+          'openssl',
+          [
+            'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes',
+            '-keyout', keyPath,
+            '-out', certPath,
+            '-subj', `/CN=${name}`,
+            '-addext', `basicConstraints=critical,CA:${ca ? 'TRUE' : 'FALSE'}`,
+            '-addext', `subjectAltName=${san}`,
+            '-days', '825',
+          ],
+          { stdio: ['ignore', 'ignore', 'pipe'] },
+        );
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        const stderr = (err as { stderr?: Buffer | string } | null)?.stderr?.toString().trim();
+        throw new Error(
+          `sealing test fixtures: could not generate the "${name}" cert with openssl.\n` +
+          'These tests prove the host sealing-identity hardening (notably that a loopback-only\n' +
+          'anchor is refused) and must not be skipped. Install openssl and re-run.\n' +
+          `openssl: ${detail}${stderr ? `\nstderr: ${stderr}` : ''}`,
+          { cause: err },
+        );
+      }
+      out[name] = { cert: readFileSync(certPath, 'utf8'), key: readFileSync(keyPath, 'utf8') };
+    }
+    return out;
+  } finally {
+    // The private keys exist on disk only for the few ms between openssl
+    // writing them and the read above.
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
-export const loopOnly_CERT = `-----BEGIN CERTIFICATE-----
-MIIBjDCCATKgAwIBAgIUQ9XWwcz/iz877xILJFhKQ/s3+aUwCgYIKoZIzj0EAwIw
-EzERMA8GA1UEAwwIbG9vcE9ubHkwHhcNMjYwNzI5MTgyMDQxWhcNMjgxMDMxMTgy
-MDQxWjATMREwDwYDVQQDDAhsb29wT25seTBZMBMGByqGSM49AgEGCCqGSM49AwEH
-A0IABEpx0Pn9bWGVt8i3+TE9vGG1+LuxXDwYB7PshJUrhhyr2Zt4gJS//7pnJif0
-oP1uB+9pOIZwuUD+ycY6FBOush+jZDBiMB0GA1UdDgQWBBRL1zPZh0nhUe2eYOv2
-bna/0ivkGjAfBgNVHSMEGDAWgBRL1zPZh0nhUe2eYOv2bna/0ivkGjAPBgNVHRMB
-Af8EBTADAQH/MA8GA1UdEQQIMAaHBH8AAAEwCgYIKoZIzj0EAwIDSAAwRQIgXwYb
-WH0qSnuBAKFKHAn2IFzfLOVOVJyXiXmK983BNsECIQDwh+jREtEhN8X4KK2MRBxl
-bmWV25YGMZIZZMPko9R1Jg==
------END CERTIFICATE-----
-`;
+const FIXTURES = mintFixtures();
 
-export const loopOnly_KEY = `-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgMdGfnz0mRtOzzp6d
-s0Om5/U+NvY6mSJ9Xp+NhTGe6sqhRANCAARKcdD5/W1hlbfIt/kxPbxhtfi7sVw8
-GAez7ISVK4Ycq9mbeICUv/+6ZyYn9KD9bgfvaTiGcLlA/snGOhQTrrIf
------END PRIVATE KEY-----
-`;
+export const hostA_CERT = FIXTURES.hostA!.cert;
+export const hostA_KEY = FIXTURES.hostA!.key;
 
-export const notCa_CERT = `-----BEGIN CERTIFICATE-----
-MIIBiTCCAS+gAwIBAgIUJ1vl8YAPqa46HSSCcq9Jq5oOpRIwCgYIKoZIzj0EAwIw
-EDEOMAwGA1UEAwwFbm90Q2EwHhcNMjYwNzI5MTgyMDQxWhcNMjgxMDMxMTgyMDQx
-WjAQMQ4wDAYDVQQDDAVub3RDYTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABCyS
-mc+XoYngHGwQ39y4uxZbmp7oboVqQQywQ1WfQ5DF6i7S6hzKNouvtaAvqYoshkTK
-VF7VEETzlCZLCutsBEujZzBlMB0GA1UdDgQWBBQXjidLhziGuWUTx9IZGrSUqZK+
-qzAfBgNVHSMEGDAWgBQXjidLhziGuWUTx9IZGrSUqZK+qzAMBgNVHRMBAf8EAjAA
-MBUGA1UdEQQOMAyHBAoAAAGHBH8AAAEwCgYIKoZIzj0EAwIDSAAwRQIhALU95Lcj
-cL2vF3vFLWMjHjEExWxEa+1KrYz75zJSC9HSAiAEt9VYzKHBCE2X3lVipJSTmbt3
-N0zlWe6+k8eXbig7Ig==
------END CERTIFICATE-----
-`;
+export const hostB_CERT = FIXTURES.hostB!.cert;
+export const hostB_KEY = FIXTURES.hostB!.key;
 
-export const notCa_KEY = `-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg1zrHMGtyGbe8cMQ6
-ZM14VbIdX9wqzkudWn/1fv7j9i+hRANCAAQskpnPl6GJ4BxsEN/cuLsWW5qe6G6F
-akEMsENVn0OQxeou0uocyjaLr7WgL6mKLIZEylRe1RBE85QmSwrrbARL
------END PRIVATE KEY-----
-`;
+export const loopOnly_CERT = FIXTURES.loopOnly!.cert;
+export const loopOnly_KEY = FIXTURES.loopOnly!.key;
 
+export const notCa_CERT = FIXTURES.notCa!.cert;
+export const notCa_KEY = FIXTURES.notCa!.key;

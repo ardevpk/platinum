@@ -45,6 +45,16 @@
 //     refusal keyed on the value's content (too long, not header-safe) is a
 //     value oracle readable from inside the sandbox by anyone who can watch
 //     which requests fail.
+//  6. A BIND EITHER ARMS THE DATAPATH OR IS REFUSED — never neither. The host
+//     refuses to arm a credential on a sandbox whose egress policy cannot
+//     protect it (secretsPolicySupportsArming, hosts/host-agent/cmd/host-agent/
+//     egresssecrets.go), and that refusal used to arrive as a 503 at request
+//     time with nothing connecting it back to the bind. So bind now evaluates
+//     the sandbox's stored policy up front, refuses with an actionable 409 when
+//     it cannot carry a credential, and WRITES the transform rule itself when it
+//     can. The CP writes it because it must: the placeholder is never returned
+//     by this API, so no caller can author that rule. See the bind handler for
+//     the ordering, and for what happens to a sandbox that is not running.
 //
 // ── Org-role gate, and why `secrets:use` alone is not enough ───────────────
 // `POST /v1/auth/api-keys` has NO org-role gate: any plain member can mint
@@ -76,7 +86,9 @@ import {
   type SecretCtx, type SecretEnvelopeV2, type SecretOnEcho,
 } from '../orgSecrets/crypto';
 import { mint } from '../orgSecrets/placeholder';
-import { normalizeDomain } from './network';
+import { ALL_TRAFFIC, normalizeDomain, storedPolicy, toHostPayload, type NetworkPolicy } from './network';
+import { enqueueHostCommand } from '../hostCommandPolicy';
+import { waitForCommand } from './_helpers';
 import { audit } from '../audit';
 import { scopeAllows } from '../scopes';
 import type { AuthCtx } from '../auth';
@@ -113,6 +125,12 @@ const FORBIDDEN_HEADERS = new Set([
 
 export const MAX_ALLOW_ENTRIES = 32;
 export const MAX_HEADER_NAMES = 16;
+/** Ceilings the HOST re-validates (egresspolicy.Parse: maxRuleHosts,
+ *  maxHeadersPerHost). A policy that exceeds either is rejected wholesale on
+ *  apply, so a bind that would push it over is refused here with a message that
+ *  names the cap instead of failing as an opaque apply error. */
+export const MAX_POLICY_RULE_HOSTS = 32;
+export const MAX_POLICY_HEADERS_PER_HOST = 16;
 /** ≤16 bindings per sandbox — v2 §0 caps the substitution work at ≤1
  *  occurrence per binding per request, i.e. ≤16 total. */
 export const MAX_BINDINGS_PER_SANDBOX = 16;
@@ -399,6 +417,61 @@ async function liveBindingSandboxIds(tx: any, secretId: string): Promise<string[
  * concurrent unbinds on the same sandbox would otherwise both read N and both
  * write N+1, and a host that already saw N+1 would never re-lease.
  */
+/**
+ * What is missing from `pol` before it can carry a credential for `allow`?
+ *
+ * Mirrors secretsPolicySupportsArming in
+ * hosts/host-agent/cmd/host-agent/egresssecrets.go. The host re-checks all of
+ * this and refuses to arm if it disagrees — that stays, because a validator
+ * that only exists on one side of an RPC is one bug from being no validator.
+ * This copy exists so the caller finds out at bind time, in words.
+ *
+ * `proxy` and the certificate authority are deliberately NOT listed: writing
+ * the transform rule turns both on by itself, so demanding them up front would
+ * refuse a bind we are about to make valid.
+ */
+export function policyGapsForBinding(pol: NetworkPolicy | null, allow: string[]): string[] {
+  if (!pol) {
+    return ['this sandbox has no egress policy — set one with POST /v1/sandboxes/:id/network'];
+  }
+  const gaps: string[] = [];
+  if (!pol.deny.includes(ALL_TRAFFIC)) {
+    // Without this the policy is default-ALLOW, so the credential's host is
+    // reachable but so is everywhere else, and a domain allow-list means
+    // nothing. The host treats it the same way.
+    gaps.push(`the policy must deny '${ALL_TRAFFIC}' by default (add it to deny_out)`);
+  }
+  const domains = new Set(pol.domains.map((d) => d.toLowerCase()));
+  const absent = allow.filter((h) => !domains.has(h.toLowerCase()));
+  if (absent.length) {
+    // Reachability is the caller's to decide. Adding these silently would open
+    // egress they never asked us to open.
+    gaps.push(`add ${absent.join(', ')} to allow_out so the sandbox may reach ${absent.length > 1 ? 'them' : 'it'}`);
+  }
+  return gaps;
+}
+
+/**
+ * Return `pol` with a transform rule for every host in `allow`, setting each
+ * named header to `placeholder`.
+ *
+ * Merges into any rule the caller already authored for the same host rather
+ * than replacing it, and forces `proxy` on because substitution cannot happen
+ * without terminating TLS.
+ */
+export function withBindingRules(
+  pol: NetworkPolicy, allow: string[], headers: string[], placeholder: string,
+): NetworkPolicy {
+  const rules = pol.rules.map((r) => ({ host: r.host, headers: { ...r.headers } }));
+  for (const rawHost of allow) {
+    const host = rawHost.toLowerCase();
+    let rule = rules.find((r) => r.host === host);
+    if (!rule) { rule = { host, headers: {} }; rules.push(rule); }
+    for (const h of headers) rule.headers[h] = placeholder;
+  }
+  return { ...pol, rules, proxy: true };
+}
+
 async function bumpSecretsEpoch(tx: any, sandboxIds: string[]): Promise<void> {
   if (sandboxIds.length === 0) return;
   await tx.update(sandboxes)
@@ -504,6 +577,20 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // ARMS the proxy to write the plaintext onto a sandbox's requests — the one
   // action whose misuse discloses a credential and cannot be undone by
   // revoking the key.
+  // A bind either arms the datapath or is refused. See rule 6 in the header.
+  //
+  // The host will not arm a credential on a sandbox whose egress policy cannot
+  // protect it: it needs the proxy in the path, a domain allow-list, a
+  // default-deny, and a transform rule naming the header. Left to itself that
+  // refusal surfaces minutes later as a 503 on an unrelated request, with
+  // nothing pointing back at the bind that caused it — which is exactly how a
+  // live run of this feature failed.
+  //
+  // So the policy is evaluated here. What the CALLER must have set is the part
+  // that changes the sandbox's own reachability, because silently imposing
+  // default-deny on bind would cut off traffic they never asked us to touch.
+  // What the CP writes is the transform rule, because it must: the placeholder
+  // is never returned by this API, so no caller can author that rule.
   .post('/bindings', handle(async (c) => {
     const auth = c.get('auth');
     const deny = denyUnlessManager(c, auth);
@@ -534,12 +621,22 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Lock the sandbox row too: it serializes concurrent binds for the same
       // sandbox, which is what makes the cap check and the (sandbox, env)
       // uniqueness check below race-free rather than merely usually-right.
-      const [sbx] = await tx.select({ id: sandboxes.id, state: sandboxes.state })
+      const [sbx] = await tx.select({
+        id: sandboxes.id, state: sandboxes.state,
+        hostId: sandboxes.hostId, metadata: sandboxes.metadata,
+      })
         .from(sandboxes)
         .where(and(eq(sandboxes.id, sandboxId), eq(sandboxes.orgId, auth.orgId), isNull(sandboxes.deletedAt)))
         .limit(1).for('update');
       if (!sbx) return { kind: 'no_sandbox' as const };
       if (sbx.state === 'deleted') return { kind: 'no_sandbox' as const };
+
+      // Can this sandbox's policy carry a credential at all? Refuse now, with
+      // the missing piece named, rather than let the host refuse later.
+      const pol = storedPolicy(sbx as { metadata?: unknown });
+      const secAllow = (sec.allow ?? []) as string[];
+      const missing = policyGapsForBinding(pol, secAllow);
+      if (missing.length) return { kind: 'policy' as const, missing, allow: secAllow };
 
       const live = await tx.select({ id: sandboxSecretBindings.id, envName: sandboxSecretBindings.envName })
         .from(sandboxSecretBindings)
@@ -552,7 +649,23 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         placeholder: mint(),
       }).returning();
       await bumpSecretsEpoch(tx, [sandboxId]);
-      return { kind: 'ok' as const, secret: sec, binding: created as BindingRow };
+
+      // Write the transform rule for this binding, one per allowed host, into
+      // every header the secret names. The rule carries the PLACEHOLDER, never
+      // the value: the policy is readable through GET /:id/network and is
+      // rendered verbatim by the host's fingerprint helper, so a value here
+      // would defeat the whole point.
+      const nextPol = withBindingRules(pol!, secAllow, (sec.headers ?? []) as string[], created.placeholder);
+      const meta = { ...((sbx.metadata ?? {}) as Record<string, unknown>) };
+      meta.network = { ...nextPol, applied_at: new Date().toISOString() };
+      delete (meta as Record<string, unknown>).egress;
+      await tx.update(sandboxes).set({ metadata: meta }).where(eq(sandboxes.id, sandboxId));
+
+      return {
+        kind: 'ok' as const, secret: sec, binding: created as BindingRow,
+        policy: nextPol, hostId: sbx.hostId, state: sbx.state,
+        priorMeta: (sbx.metadata ?? {}) as Record<string, unknown>,
+      };
     });
 
     if (out.kind === 'no_secret') return notFound(c);
@@ -565,6 +678,51 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         error: `a sandbox may hold at most ${MAX_BINDINGS_PER_SANDBOX} secret bindings (it has ${out.count})`,
         code: 'binding_limit',
       }, 409);
+    }
+    if (out.kind === 'policy') {
+      return c.json({
+        error: `this sandbox's egress policy cannot carry a credential: ${out.missing.join('; ')}`,
+        code: 'policy_cannot_carry_secret',
+        required: out.missing,
+        secret_allow: out.allow,
+      }, 409);
+    }
+
+    // Push the rule to the host. A running sandbox must be enforcing it before
+    // the bind is reported as done; otherwise the caller is told a credential is
+    // attached while the datapath still knows nothing about it.
+    //
+    // A sandbox that is not running has nothing to push to — the policy is in
+    // its row, and every fresh-TAP path replays it from there on the way back up
+    // (hostCommandPolicy.withEgressReplay).
+    if (out.state === 'running' && out.hostId) {
+      let applied = false;
+      try {
+        const cmdId = await enqueueHostCommand({
+          hostId: out.hostId, sandboxId,
+          op: 'sandbox.egress_policy',
+          payload: toHostPayload(sandboxId, out.policy),
+        });
+        const cmd = await waitForCommand(cmdId, 15_000, 25);
+        applied = !!cmd && cmd.status !== 'failed';
+      } catch { applied = false; }
+
+      if (!applied) {
+        // Undo, so a caller never holds a binding the datapath is not carrying.
+        // Revoking rather than deleting keeps the row as evidence, and the
+        // epoch bump on the way out makes the host re-lease and drop it.
+        await db.transaction(async (tx) => {
+          await tx.update(sandboxSecretBindings)
+            .set({ revokedAt: new Date() })
+            .where(eq(sandboxSecretBindings.id, out.binding.id));
+          await tx.update(sandboxes).set({ metadata: out.priorMeta }).where(eq(sandboxes.id, sandboxId));
+          await bumpSecretsEpoch(tx, [sandboxId]);
+        }).catch(() => {});
+        return c.json({
+          error: 'the host did not accept the policy this binding needs; nothing was attached',
+          code: 'policy_apply_failed',
+        }, 503);
+      }
     }
 
     await audit(c, 'secret.bind', {

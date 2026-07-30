@@ -17,6 +17,7 @@ import { Hono } from 'hono';
 import { SQL, Param, getTableColumns, getTableName } from 'drizzle-orm';
 import { orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../orgSecrets/schema';
 import { sandboxes } from '../db/schema';
+import { ALL_TRAFFIC } from './network';
 
 // A live keyring, set BEFORE ./secrets is imported. The crypto is real: every
 // seal/open below is AES-256-GCM with the AAD that binds allow/headers/on_echo.
@@ -265,10 +266,26 @@ const CREATE = {
 function reset() {
   for (const k of Object.keys(store)) store[k] = [];
   writes.length = 0; executed.length = 0; audits.length = 0;
+  // A policy that CAN carry a credential: default-deny, with the seeded
+  // secret's allow host reachable. Bind refuses anything weaker (see
+  // policyGapsForBinding), so a fixture without this would 409 everywhere and
+  // the bind tests would be testing the refusal instead of the bind.
+  const carrying = {
+    network: {
+      v: 2, allow: [], deny: [ALL_TRAFFIC], domains: ['api.stripe.com', 'files.stripe.com'],
+      allowDns: [], rules: [], proxy: false,
+    },
+  };
   store.sandboxes.push(
-    { id: 'sbx_A1', orgId: 'org_a', state: 'running', deletedAt: null, secretsEpoch: 0 },
-    { id: 'sbx_A2', orgId: 'org_a', state: 'running', deletedAt: null, secretsEpoch: 0 },
-    { id: 'sbx_B1', orgId: 'org_b', state: 'running', deletedAt: null, secretsEpoch: 0 },
+    { id: 'sbx_A1', orgId: 'org_a', state: 'running', deletedAt: null, secretsEpoch: 0, hostId: null, metadata: structuredClone(carrying) },
+    { id: 'sbx_A2', orgId: 'org_a', state: 'running', deletedAt: null, secretsEpoch: 0, hostId: null, metadata: structuredClone(carrying) },
+    { id: 'sbx_B1', orgId: 'org_b', state: 'running', deletedAt: null, secretsEpoch: 0, hostId: null, metadata: structuredClone(carrying) },
+    // No policy at all. Binding here must be refused.
+    { id: 'sbx_OPEN', orgId: 'org_a', state: 'running', deletedAt: null, secretsEpoch: 0, hostId: null, metadata: {} },
+    // A policy that EXISTS but is default-ALLOW with no domains — the subtler
+    // refusal, and the one a caller is most likely to hit by accident.
+    { id: 'sbx_ALLOWALL', orgId: 'org_a', state: 'running', deletedAt: null, secretsEpoch: 0, hostId: null,
+      metadata: { network: { v: 2, allow: [], deny: [], domains: [], allowDns: [], rules: [], proxy: false } } },
   );
   currentAuth = OWNER_A;
 }
@@ -939,4 +956,85 @@ test('PATCH with nothing to change is a 400, not a silent no-op rewrap', async (
   const r = await patch(`/${id}`, {});
   expect(r.status).toBe(400);
   expect(secretRow(id).currentGen).toBe(1);
+});
+
+// ---------------------------------------------------------------------------
+// A bind either arms the datapath or is refused (design v2 rule 6). These pin
+// the gap a LIVE run found: bind used to return 201 on a sandbox whose policy
+// could not carry a credential, and wrote no transform rule, so the host
+// refused to arm minutes later with nothing pointing back at the bind.
+// ---------------------------------------------------------------------------
+
+test('bind is REFUSED on a policy that cannot carry a credential, and says what is missing', async () => {
+  reset();
+  const id = await seedSecret();
+  // No policy at all: the message must tell them where to set one.
+  const r0 = await post('/bindings', { sandbox_id: 'sbx_OPEN', secret_id: id, env_name: 'STRIPE_KEY' });
+  expect(r0.status).toBe(409);
+  const b0 = await jsonOf(r0);
+  expect(b0.code).toBe('policy_cannot_carry_secret');
+  expect(b0.required.join(' ')).toContain('/network');
+
+  // A policy that exists but is default-ALLOW: name the deny AND the host, so a
+  // caller can fix it in one step instead of discovering the second problem
+  // after fixing the first.
+  const r = await post('/bindings', { sandbox_id: 'sbx_ALLOWALL', secret_id: id, env_name: 'STRIPE_KEY' });
+  expect(r.status).toBe(409);
+  const body = await jsonOf(r);
+  expect(body.code).toBe('policy_cannot_carry_secret');
+  expect(body.required.join(' ')).toContain('0.0.0.0/0');
+  expect(body.required.join(' ')).toContain('api.stripe.com');
+  // And nothing was attached, by either attempt.
+  expect(store.sandbox_secret_bindings.length).toBe(0);
+});
+
+test('a refused bind leaves NO binding row, NO rule and NO epoch bump', async () => {
+  reset();
+  const id = await seedSecret();
+  const before = store.sandboxes.find((s) => s.id === 'sbx_OPEN')!.secretsEpoch;
+  await post('/bindings', { sandbox_id: 'sbx_OPEN', secret_id: id, env_name: 'K' });
+  const after = store.sandboxes.find((s) => s.id === 'sbx_OPEN')!;
+  expect(after.secretsEpoch).toBe(before);
+  expect(after.metadata?.network?.rules ?? []).toEqual([]);
+  expect(store.sandbox_secret_bindings.length).toBe(0);
+});
+
+test('an accepted bind writes the transform rule ITSELF, carrying the placeholder', async () => {
+  reset();
+  const id = await seedSecret();
+  const r = await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: id, env_name: 'STRIPE_KEY' });
+  expect(r.status).toBe(201);
+
+  const sbx = store.sandboxes.find((s) => s.id === 'sbx_A1')!;
+  const rules = sbx.metadata.network.rules as Array<{ host: string; headers: Record<string, string> }>;
+  const rule = rules.find((x) => x.host === 'api.stripe.com');
+  expect(rule, JSON.stringify(rules)).toBeTruthy();
+
+  // The caller CANNOT author this rule: no endpoint returns a placeholder. So
+  // the value here must be the binding's placeholder, and never the secret.
+  const ph = store.sandbox_secret_bindings[0].placeholder;
+  expect(rule!.headers.authorization).toBe(ph);
+  expect(ph).toMatch(/^pt_secret_/);
+  expect(JSON.stringify(sbx.metadata)).not.toContain(VALUE);
+
+  // Substitution cannot happen without terminating TLS, so proxy must be armed.
+  expect(sbx.metadata.network.proxy).toBe(true);
+});
+
+test('binding a second secret merges into the same host rule rather than replacing it', async () => {
+  reset();
+  const a = await seedSecret();
+  const b = await seedSecret({ name: 'stripe2', headers: ['x-api-key'] });
+  expect((await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: a, env_name: 'K1' })).status).toBe(201);
+  expect((await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: b, env_name: 'K2' })).status).toBe(201);
+
+  const rules = store.sandboxes.find((s) => s.id === 'sbx_A1')!.metadata.network.rules;
+  const rule = rules.find((x: any) => x.host === 'api.stripe.com');
+  // One rule per host, both headers on it — not two rules, and not one clobbering
+  // the other, which would silently disarm the first binding.
+  expect(rules.filter((x: any) => x.host === 'api.stripe.com').length).toBe(1);
+  expect(Object.keys(rule.headers).sort()).toEqual(['authorization', 'x-api-key']);
+  const phs = store.sandbox_secret_bindings.map((x: any) => x.placeholder);
+  expect(new Set(Object.values(rule.headers)).size).toBe(2);
+  for (const v of Object.values(rule.headers)) expect(phs).toContain(v);
 });
