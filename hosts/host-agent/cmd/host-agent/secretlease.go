@@ -366,7 +366,12 @@ var secretsDatapathUp atomic.Bool
 // secretsCapability is what /register and every heartbeat advertise as
 // `secretsV`.
 func secretsCapability() int {
-	if secretsDatapathUp.Load() {
+	// Source-address anti-spoofing is part of the datapath capability, not just
+	// a per-request health check. proxyLookup identifies a tenant by source IP,
+	// so a host in the default L2 audit mode cannot safely carry credentials.
+	// Read this live on every heartbeat: if reconciliation disarms anti-spoof,
+	// the advertised capability must fall on that beat and stop new placements.
+	if secretsDatapathUp.Load() && antispoofEnforcing() {
 		return secretsWireVersion
 	}
 	return 0

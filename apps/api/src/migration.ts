@@ -18,6 +18,7 @@ import { sandboxes, hosts, hostCommands, volumes } from './db/schema';
 import { eq, sql, and, isNull } from 'drizzle-orm';
 import { enqueueHostCommand } from './hostCommandPolicy';
 import { publicRegionForDatacenter } from './regions';
+import { requiredSecretPolicyVForSandbox } from './scheduler';
 
 export type MigrateOpts = { targetHostId: string; keepStopped?: boolean };
 
@@ -104,6 +105,13 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   const [tgt] = await db.select().from(hosts).where(eq(hosts.id, opts.targetHostId)).limit(1);
   if (!src) throw new Error('source host row missing');
   if (!tgt) throw new Error('target host not found');
+  const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sandboxId);
+  if (Number(tgt.secretPolicyV ?? 0) < minSecretPolicyV) {
+    throw new Error(
+      `target host ${tgt.id} cannot carry this sandbox's org secrets `
+      + `(requires secret_policy_v >= ${minSecretPolicyV}, advertises ${tgt.secretPolicyV ?? 0})`,
+    );
+  }
   // Cross-region gate. The stop-snap rootfs + memory CAS refs live in the
   // region-local S3 bucket (PT_S3_* is per-CP/region), so a target in another
   // PUBLIC region could never fetch them — the restore would 404 on a foreign
@@ -315,7 +323,22 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     if (!await waitCommand(xferCmd, 600000)) throw new Error('transfer to target did not complete');
   }
 
-  // Step 3: flip the host_id pointer.
+  // Step 3: revalidate immediately before the irreversible placement flip.
+  // Heartbeats can withdraw a capability after target selection (for example
+  // when anti-spoof enforcement drops), and a binding can be added while the
+  // bytes are in flight. Either event must abort back to the source instead of
+  // booting a sandbox whose credential transform cannot be enforced.
+  const requiredNow = await requiredSecretPolicyVForSandbox(sandboxId);
+  const [targetNow] = await db.select({ secretPolicyV: hosts.secretPolicyV })
+    .from(hosts).where(eq(hosts.id, tgt.id)).limit(1);
+  if (Number(targetNow?.secretPolicyV ?? 0) < requiredNow) {
+    throw new Error(
+      `target host ${tgt.id} lost required secrets capability during migration `
+      + `(requires secret_policy_v >= ${requiredNow}, advertises ${targetNow?.secretPolicyV ?? 0})`,
+    );
+  }
+
+  // Flip the host_id pointer.
   await db.update(sandboxes).set({ hostId: tgt.id }).where(eq(sandboxes.id, sandboxId));
   flipped = true;
 

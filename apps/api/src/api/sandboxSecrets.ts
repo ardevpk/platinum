@@ -47,7 +47,7 @@
 
 import { Hono } from 'hono';
 import { ulid } from 'ulid';
-import { and, eq, inArray, isNull } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { sandboxes, hosts } from '../db/schema';
 import { orgSecrets, sandboxSecretBindings } from '../orgSecrets/schema';
@@ -600,18 +600,28 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
 
       const now = new Date();
+      let revokedByThisRequest: Array<{ id: string }> = [];
       if (revoke.length) {
-        await tx.update(sandboxSecretBindings).set({ revokedAt: now })
-          .where(inArray(sandboxSecretBindings.id, revoke));
+        revokedByThisRequest = await tx.update(sandboxSecretBindings).set({ revokedAt: now })
+          .where(and(
+            inArray(sandboxSecretBindings.id, revoke),
+            isNull(sandboxSecretBindings.revokedAt),
+          ))
+          .returning({ id: sandboxSecretBindings.id });
       }
+      const insertedBindingIds: string[] = [];
       for (const r of insert) {
+        const bindingId = `sb_${ulid()}`;
         await tx.insert(sandboxSecretBindings).values({
-          id: `sb_${ulid()}`, sandboxId: id, orgId: row.orgId, secretId: r.secret.id,
+          id: bindingId, sandboxId: id, orgId: row.orgId, secretId: r.secret.id,
           envName: r.alias, headerName: r.header, placeholder: mint(),
         });
+        insertedBindingIds.push(bindingId);
       }
       // ONE bump for the whole replace.
       await bumpSecretsEpoch(tx, [id]);
+      const [epochRow] = await tx.select({ secretsEpoch: sandboxes.secretsEpoch })
+        .from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
 
       // Would the resulting set actually arm? Derived on `tx`, so it reads the
       // rows just written. Throwing is what rolls the whole replace back — a set
@@ -640,8 +650,11 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
       return {
         kind: 'ok' as const, id, row, derived,
-        revoked: revoke, inserted: insert.map((r) => r.secret.id),
-        previous: live as Array<{ id: string }>,
+        revoked: revokedByThisRequest.map((b) => b.id),
+        revokedAt: now,
+        inserted: insert.map((r) => r.secret.id),
+        insertedBindingIds,
+        appliedEpoch: Number(epochRow?.secretsEpoch ?? 0),
       };
     });
 
@@ -699,19 +712,47 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         let restored = true;
         try {
           await db.transaction(async (tx) => {
-            const inserted = await tx.select({ id: sandboxSecretBindings.id })
-              .from(sandboxSecretBindings)
-              .where(and(eq(sandboxSecretBindings.sandboxId, id), isNull(sandboxSecretBindings.revokedAt)));
-            const previousIds = new Set(out.previous.map((b) => b.id));
-            const undoIds = (inserted as Array<{ id: string }>)
-              .filter((b) => !previousIds.has(b.id)).map((b) => b.id);
-            if (undoIds.length) {
-              await tx.update(sandboxSecretBindings).set({ revokedAt: new Date() })
-                .where(inArray(sandboxSecretBindings.id, undoIds));
+            await lockSandboxPolicy(tx, id);
+            const [current] = await tx.select({ secretsEpoch: sandboxes.secretsEpoch })
+              .from(sandboxes).where(eq(sandboxes.id, id)).limit(1).for('update');
+            if (!current || Number(current.secretsEpoch) !== out.appliedEpoch) {
+              throw new Error('sandbox secret bindings changed after this replace; refusing a stale rollback');
             }
+
+            let undoneInsertCount = 0;
+            if (out.insertedBindingIds.length) {
+              const undone = await tx.update(sandboxSecretBindings).set({ revokedAt: new Date() })
+                .where(and(
+                  inArray(sandboxSecretBindings.id, out.insertedBindingIds),
+                  isNull(sandboxSecretBindings.revokedAt),
+                ))
+                .returning({ id: sandboxSecretBindings.id });
+              undoneInsertCount = undone.length;
+            }
+
+            let restoredRevokeCount = 0;
             if (out.revoked.length) {
-              await tx.update(sandboxSecretBindings).set({ revokedAt: null })
-                .where(inArray(sandboxSecretBindings.id, out.revoked));
+              const restoredRows = await tx.update(sandboxSecretBindings).set({ revokedAt: null })
+                .where(and(
+                  inArray(sandboxSecretBindings.id, out.revoked),
+                  eq(sandboxSecretBindings.revokedAt, out.revokedAt),
+                  // A concurrent secret deletion can erase an already-revoked
+                  // secret without touching this binding's timestamp. Never
+                  // resurrect a binding whose credential no longer exists.
+                  sql`EXISTS (
+                    SELECT 1 FROM ${orgSecrets}
+                     WHERE ${orgSecrets.id} = ${sandboxSecretBindings.secretId}
+                       AND ${orgSecrets.deletedAt} IS NULL
+                  )`,
+                ))
+                .returning({ id: sandboxSecretBindings.id });
+              restoredRevokeCount = restoredRows.length;
+            }
+            if (
+              undoneInsertCount !== out.insertedBindingIds.length
+              || restoredRevokeCount !== out.revoked.length
+            ) {
+              throw new Error('replace rollback lost its mutation fence; refusing a partial restore');
             }
             await bumpSecretsEpoch(tx, [id]);
           });
