@@ -819,7 +819,33 @@ export function policyGapsForBinding(pol: NetworkPolicy | null, allow: string[])
  * extra wait.
  */
 export async function lockSandboxPolicy(tx: any, sandboxId: string): Promise<void> {
-  await tx.execute(sqlExpr`select pg_advisory_xact_lock(hashtext(${'sbx-policy:' + sandboxId}))`);
+  // Bounded, because the holder waits on a host round trip before it commits.
+  // Without a timeout a second pusher for the same sandbox blocks for as long
+  // as that takes, holding its own connection the whole time — which is how a
+  // slow host turns into pool pressure on an endpoint any tenant can call. A
+  // caller that loses the race gets a clean error instead of an open-ended
+  // wait. SET LOCAL, so it reverts with the transaction.
+  await tx.execute(sqlExpr`set local lock_timeout = '20s'`);
+  try {
+    await tx.execute(sqlExpr`select pg_advisory_xact_lock(hashtext(${'sbx-policy:' + sandboxId}))`);
+  } catch (e: any) {
+    // 55P03 lock_not_available. The lock is held by another policy change for
+    // this same sandbox that is still waiting on its host. That is a busy
+    // resource, not a server fault, so it must not surface as a 500 — the
+    // caller can simply try again once the other apply lands.
+    if (String(e?.code ?? '') === '55P03' || /lock timeout/i.test(String(e?.message ?? ''))) {
+      throw new PolicyLockBusyError(sandboxId);
+    }
+    throw e;
+  }
+}
+
+/** Another policy change for this sandbox holds the serializer. Retryable. */
+export class PolicyLockBusyError extends Error {
+  constructor(public readonly sandboxId: string) {
+    super('another network policy change for this sandbox is still being applied — retry shortly');
+    this.name = 'PolicyLockBusyError';
+  }
 }
 
 /**
