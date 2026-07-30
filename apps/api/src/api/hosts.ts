@@ -28,7 +28,7 @@ import { captureMessage } from '../observability';
 import { sealLeaseItems } from '../orgSecrets/seal';
 import {
   hostLeaseGate, leaseAuditMetadata, planLease, epochFeed, LEASE_MAX_IDS, LEASE_MIN_IDS,
-  SECRETS_EPOCH_FEED_MAX,
+  SECRETS_EPOCH_FEED_MAX, leaseAcknowledgements,
   type BindingRow as LeaseBindingRow, type SandboxRow as LeaseSandboxRow,
   type SecretRow as LeaseSecretRow,
 } from '../orgSecrets/lease';
@@ -55,6 +55,12 @@ const RegisterBody = z.object({
   // host-agents older than this column — those keep no-cross-host-
   // migration legacy behaviour.
   family: z.string().max(64).optional(),
+  // Org-secret DELIVERY wire version this agent implements and has running.
+  // Absent = an agent that predates the datapath ⇒ 0 ⇒ no credential-carrying
+  // sandbox is ever placed here. A register always writes it (0 included), so a
+  // ROLLED-BACK agent drops its capability the moment it restarts rather than
+  // waiting for the first heartbeat. See hosts.secret_policy_v in db/schema.ts.
+  secretsV: z.number().int().min(0).max(1_000_000).optional(),
   // Provider provenance — host-agent sets these from its env when booted
   // via the unified host-install.sh. Empty for manually-deployed hosts.
   provider:           z.string().optional(),
@@ -350,6 +356,22 @@ const HeartbeatBody = z.object({
   // CH's --restore requires to match (family/microarch alone is too coarse:
   // same-microarch SKUs with different clocks die at resume on SetTscKhz).
   cpuModel: z.string().max(128).optional(),
+  // Org-secret DELIVERY wire version this agent implements AND has running.
+  // The agent reports 0 until hydrateSecretLeases has cleared boot hardening
+  // and loaded a sealing identity, because until then it cannot arm anything.
+  //
+  // Sent on EVERY beat, not once at register, and that is deliberate: the
+  // capability has to be able to go back DOWN. A host rolled back to a binary
+  // without the datapath re-registers with no `secretsV` at all, and a value
+  // latched at registration would keep the fleet placing credentials on it. The
+  // heartbeat is the only signal that is always fresh, so it is the one that
+  // owns the field — absent here means 0, and 0 is written.
+  //
+  // ABSENT is 0 and not UNKNOWN. Every other tri-state field in this body reads
+  // absent as "an older agent, do not hold it against them"; this one is a
+  // security control, and "an older agent" is precisely the host that would
+  // write a literal pt_secret_… placeholder onto a tenant's outbound request.
+  secretsV: z.number().int().min(0).max(1_000_000).optional(),
 });
 
 const CompleteBody = z.object({
@@ -595,6 +617,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       lastHeartbeat: new Date(),
       agentVersion: body.agentVersion,
       metadata: body.metadata as any,
+      secretPolicyV:      body.secretsV           ?? 0,
       provider:           body.provider           ?? '',
       providerInstanceId: body.providerInstanceId ?? '',
       providerRegion:     body.providerRegion     ?? '',
@@ -624,6 +647,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // the stop/start gate's restart-survival test). jsonb || keeps
         // body keys authoritative while preserving heartbeat-owned keys.
         metadata: sql`COALESCE(${hosts.metadata}, '{}'::jsonb) || ${JSON.stringify(body.metadata ?? {})}::jsonb`,
+        // REPLACED, never merged, and written even when absent (⇒ 0). This is
+        // the one field on this row that has to be able to fall: a host rolled
+        // back to a binary without the org-secret datapath re-registers on
+        // restart, and anything that preserved the old value would keep the
+        // scheduler placing credentials on a host that will put the literal
+        // placeholder on the wire. The heartbeat refreshes it every 5 s from
+        // the same field.
+        secretPolicyV: body.secretsV ?? 0,
         // Family only overwrites on register when the new value is
         // non-empty. A host-agent that fails to classify its CPU sends
         // '' — we don't want that to wipe a previously-stored family
@@ -803,6 +834,24 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.family && body.family !== '') {
       upd.family = sql`CASE WHEN family = '' THEN ${body.family}::text ELSE family END`;
     }
+    // ── Org-secret datapath capability ───────────────────────────────────────
+    //
+    // hosts.secret_policy_v, written from the beat itself, on EVERY beat.
+    //
+    // It is a column and not a metadata key, unlike netPolicyV, for two reasons
+    // that only apply to this field. First, it must be able to go DOWN: a host
+    // rolled back to a binary without the datapath sends no `secretsV`, and a
+    // value that only ever merges upward (which is what jsonb || and the
+    // read-modify-write below both do) would keep the fleet placing credentials
+    // on it. `?? 0` here is the rollback path, and it lands within one beat.
+    // Second, hosts.metadata has two concurrent writers on this handler alone,
+    // so a key there can be resurrected by a racing merge; a scalar column in
+    // the same UPDATE as last_heartbeat cannot.
+    //
+    // Unconditional and outside the metadata branch below, so a beat that
+    // carries nothing else still refreshes it.
+    upd.secretPolicyV = body.secretsV ?? 0;
+
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
@@ -2488,9 +2537,16 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       sealingState: hosts.sealingState, sealingPubkey: hosts.sealingPubkey,
       sealingKid: hosts.sealingKid, sealingTrustedAt: hosts.sealingTrustedAt,
       sealingSoakUntil: hosts.sealingSoakUntil,
+      // hostLeaseGate refuses to seal anything to a host that does not
+      // advertise the delivery datapath. Selected here rather than defaulted in
+      // the gate so a forgotten column is a type error, not a silently open
+      // gate.
+      secretPolicyV: hosts.secretPolicyV,
     }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
     const denial = hostLeaseGate(host, now);
-    if (denial) return c.json({ error: denial.error }, denial.status);
+    if (denial) {
+      return c.json({ error: denial.error, ...(denial.code ? { code: denial.code } : {}) }, denial.status);
+    }
 
     // ── RE-VALIDATE THE RECIPIENT KEY ON READ ────────────────────────────
     //
@@ -2742,11 +2798,24 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // could only ever say "the control plane thinks so", which is the same
     // answer it would give for a sandbox whose host died an hour ago.
     //
-    // Stamped for BOTH terminal verdicts. `unchanged` is not a no-op here: it
-    // means the host asserted the epoch it already holds and we agreed, which is
-    // exactly the acknowledgement being recorded — and it is the steady state,
-    // so excluding it would leave the column stuck one epoch behind forever.
-    // `denied` is excluded: nothing was handed over.
+    // ── SENDING A BUNDLE IS NOT AN ACKNOWLEDGEMENT ──────────────────────────
+    // This used to stamp on `ok`, i.e. on the CP having SEALED something. The
+    // host still has to open the bundle, verify its key commitment, refuse it on
+    // clock skew, prove its applied egress policy can carry every placeholder,
+    // install it and drop the pre-arm connections — and it can fail, or die, at
+    // any of those. The endpoint therefore reported `armed` while the credential
+    // was still answering 503 (hit twice in live testing, at +5 s and +8 s).
+    //
+    // The acknowledgement is the host's OWN assertion that it holds an epoch —
+    // `have`, built on the agent from the leases it has actually armed, carried
+    // on a request authenticated by the host credential and pinned to this host
+    // id. leaseAcknowledgements turns that into the per-sandbox mark, drops an
+    // assertion above the epoch we planned (a set the host cannot be holding,
+    // because it is being handed it in this very response), and keeps the
+    // steady state honest: the tick after a bind answers `ok` and acknowledges
+    // nothing, the next tick asserts the new epoch and records it.
+    //
+    // `denied` is excluded: the host is being told to zeroize.
     //
     // ONLY WHEN IT CHANGES. A host re-leases every sandbox it holds roughly every
     // 15s; an unconditional write would be a per-sandbox UPDATE storm on the hot
@@ -2754,8 +2823,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // state issues ZERO statements, and the `<` in the WHERE keeps the mark
     // monotone (never walked backwards by a stale or reordered lease) rather
     // than trusting the read that produced the filter.
-    const advanced = items
-      .flatMap((i) => (i.status === 'denied' ? [] : [{ sandboxId: i.sandboxId, epoch: i.epoch }]))
+    const advanced = leaseAcknowledgements(items, body.have ?? {})
       .filter((i) => (leasedEpochBefore.get(i.sandboxId) ?? 0) < i.epoch);
     if (advanced.length > 0) {
       // Grouped by target epoch — in practice one group, because a batch that

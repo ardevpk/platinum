@@ -50,8 +50,9 @@ import {
   sandboxSecretsRoute, parseAttachSpecs, resolveAttachSet, sandboxSecretsState,
   denySecretsMutation, type AttachSpec, type ResolvedAttach,
 } from './sandboxSecrets';
-import { SecretInputError } from './secrets';
+import { SecretInputError, bumpSecretsEpoch } from './secrets';
 import { mint as mintPlaceholder } from '../orgSecrets/placeholder';
+import { hostSupportsSecrets } from '../orgSecrets/lease';
 import { sandboxSecretBindings } from '../orgSecrets/schema';
 import {
   boundSecretHosts, deriveRules, policyGapsForBinding, unplacedBindings, withDerivedRules, ALL_TRAFFIC,
@@ -317,6 +318,56 @@ const ExecBody = z.object({
  * always understood and which the payload still carries — so those place
  * anywhere and are enforced identically.
  */
+/**
+ * Would placing this sandbox here strand a credential it is bound to?
+ *
+ * A secret rides an ordinary v2 transform rule, so netPolicyV cannot answer
+ * this: every host in the fleet satisfies netPolicyV >= 2, including one whose
+ * binary has no substitution layer. Such a host applies the rule verbatim and
+ * puts the literal `pt_secret_…` placeholder on the tenant's outbound request.
+ *
+ * The create path gates before the sandbox exists. This covers every path that
+ * re-places an EXISTING one — start, resume, failover, replica pin — because a
+ * stopped sandbox keeps its bindings, so resuming onto an un-upgraded host is
+ * the identical mistake.
+ */
+async function placementStrandsSecrets(sbxId: string, hostId: string): Promise<boolean> {
+  const [binding] = await db.select({ id: sandboxSecretBindings.id })
+    .from(sandboxSecretBindings)
+    .where(and(
+      eq(sandboxSecretBindings.sandboxId, sbxId),
+      sqlExpr`${sandboxSecretBindings.revokedAt} is null`,
+    ))
+    .limit(1);
+  if (!binding) return false;   // no credential to strand
+  const [host] = await db.select({ secretPolicyV: hosts.secretPolicyV })
+    .from(hosts).where(eq(hosts.id, hostId)).limit(1);
+  return !hostSupportsSecrets(host);
+}
+
+/**
+ * Decline a placement that would strand a credential, handing the allocation
+ * back.
+ *
+ * `schedule()`/`scheduleOnHost()` ALLOCATE on the chosen host before returning,
+ * so a placement we walk away from must be released or that host carries a
+ * phantom reservation until the reconciler recomputes it.
+ */
+async function declinePlacementIfStrands(
+  sbx: { id: string; cpu: number; ramMb: number; diskGb: number; gpus: number | null },
+  hostId: string,
+): Promise<boolean> {
+  if (!(await placementStrandsSecrets(sbx.id, hostId))) return false;
+  await releaseCapacity(hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+  return true;
+}
+
+const SECRETS_UNSUPPORTED_BODY = {
+  error: 'no host available that can carry this sandbox\'s org secret(s) — refusing to '
+    + 'place it where the credential would not be applied',
+  code: 'secrets_unsupported_host',
+} as const;
+
 function hostSupportsPolicy(hostMetadata: unknown, policy: NetworkPolicy): boolean {
   if (policy.domains.length === 0 && policy.rules.length === 0) return true;
   const v = Number((hostMetadata as any)?.netPolicyV ?? 0);
@@ -1028,6 +1079,53 @@ async function spawnThrottled(c: any, auth: AuthCtx): Promise<Response | null> {
   );
 }
 
+/**
+ * Would the `secrets:` set of a create actually arm, on this policy, with these
+ * placeholders?
+ *
+ * The same derivation the push will run, on the same rows, in memory — so a
+ * header collision or an over-cap merge is a refusal on the create instead of a
+ * policy `egresspolicy.Parse` rejects wholesale (which fails every subsequent
+ * start of the sandbox, not just the credential).
+ *
+ * ONE definition, because the create path has to ask this question TWICE and the
+ * two answers must be the same answer: once cheaply, before a template is built
+ * or capacity is reserved, and again inside the binding transaction on secret
+ * rows it holds FOR UPDATE. Two hand-written copies of a check that must agree
+ * is how they stop agreeing.
+ *
+ * `placeholders` is passed in rather than minted here for the same reason: the
+ * set that is VALIDATED has to be byte-identical to the set that is INSERTED,
+ * and the derive's first-come header claim is decided by binding-id order, so
+ * the synthetic ids ascend in the order the rows are written.
+ *
+ * Throws SecretInputError(409) or PolicyCapError — never returns a verdict a
+ * caller could forget to read.
+ */
+function assertAttachSetPlaceable(
+  policy: NetworkPolicy | null,
+  resolved: readonly ResolvedAttach[],
+  placeholders: readonly string[],
+): void {
+  if (resolved.length === 0) return;
+  const bindings = resolved.map((r, i) => ({
+    id: `sb_${String(i).padStart(26, '0')}`, secretId: r.secret.id,
+    placeholder: placeholders[i], headerName: r.header,
+  }));
+  const secrets = resolved.map((r) => ({ id: r.secret.id, allow: r.secret.allow, headers: r.secret.headers }));
+  const derived = { rules: deriveRules(bindings, secrets), bindings, secrets };
+  withDerivedRules(policy, derived.rules, boundSecretHosts(derived));   // throws PolicyCapError
+  const unplaced = unplacedBindings(derived);
+  if (unplaced.length) {
+    const hosts = [...new Set(unplaced.map((u) => u.host))];
+    throw new SecretInputError(
+      `two of the requested secrets compete for the same header on ${hosts.join(', ')} — one header on one host `
+      + 'carries one credential. Give them explicit, different `header` values.',
+      'header_already_bound', 409, { hosts },
+    );
+  }
+}
+
 export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/', async (c) => {
@@ -1205,38 +1303,24 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
 
       try {
+        // The CHEAP path, and deliberately not the decision. It runs unlocked so
+        // a bad request is refused before a template is built or capacity is
+        // reserved; the authoritative resolve happens inside the binding
+        // transaction below, on rows held FOR UPDATE. Between the two, a
+        // concurrent DELETE /v1/secrets/:id or routing PATCH can land — and a
+        // billed, running sandbox bound to an erased or now-unplaceable
+        // credential is precisely what attach-at-create exists to prevent.
         attachSet = await resolveAttachSet(db, auth.orgId, attachSpecs);
         // Placeholders are minted NOW, before the transaction, so the set that
         // is VALIDATED is byte-identical to the set that is INSERTED. Deriving
         // the check from one set of tokens and the rows from another is how a
         // collision passes validation and then fails on the host.
         attachPlaceholders = attachSet.map(() => mintPlaceholder());
-        // Same derivation the push will run, on the same rows, in memory — so a
-        // header collision or an over-cap merge is a 409 on the create instead
-        // of a policy egresspolicy.Parse rejects wholesale (which would fail
-        // every subsequent start of the sandbox, not just the credential). The
-        // synthetic binding ids are ASCENDING because the derive's first-come
-        // claim is decided by binding-id order, and the rows inserted below are
-        // created in this same order.
-        const bindings = attachSet.map((r, i) => ({
-          id: `sb_${String(i).padStart(26, '0')}`, secretId: r.secret.id,
-          placeholder: attachPlaceholders[i], headerName: r.header,
-        }));
-        const secretRows = attachSet.map((r) => ({ id: r.secret.id, allow: r.secret.allow, headers: r.secret.headers }));
-        const derived = { rules: deriveRules(bindings, secretRows), bindings, secrets: secretRows };
-        withDerivedRules(netPolicy, derived.rules, boundSecretHosts(derived));
-        const unplaced = unplacedBindings(derived);
-        if (unplaced.length) {
-          return c.json({
-            error: `two of the requested secrets compete for the same header on `
-              + `${[...new Set(unplaced.map((u) => u.host))].join(', ')} — one header on one host carries one `
-              + 'credential. Give them explicit, different `header` values.',
-            code: 'header_already_bound',
-            hosts: [...new Set(unplaced.map((u) => u.host))],
-          }, 409);
-        }
+        assertAttachSetPlaceable(netPolicy, attachSet, attachPlaceholders);
       } catch (e: any) {
-        if (e instanceof SecretInputError) return c.json({ error: e.message, code: e.code }, e.status);
+        if (e instanceof SecretInputError) {
+          return c.json({ error: e.message, code: e.code, ...(e.detail ?? {}) }, e.status);
+        }
         if (e instanceof PolicyCapError) {
           return c.json({ error: e.message, code: policyCapCode(e.cap), cap: e.cap, limit: e.limit, host: e.host ?? null }, 409);
         }
@@ -1487,6 +1571,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       | { kind: 'volume_multihost' }
       | { kind: 'no_capacity'; pinnedHostId: string | null }
       | { kind: 'policy_unsupported'; hostId: string }
+      | { kind: 'secrets_unsupported'; hostId: string }
       | { kind: 'name_taken';        name: string }
       // Idempotency-Key hit resolved INSIDE the tx (concurrent duplicate). The
       // replay body is built post-tx: it runs maybeWait, which must never poll
@@ -1624,9 +1709,25 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         : await schedule({ cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus, region: effectiveRegion, preferTemplateDir, preferSnapshotName }, tx);
       if (!placement) { outcome = { kind: 'no_capacity', pinnedHostId }; return; }
 
-      const [hostRow] = await tx.select({ region: hosts.region, metadata: hosts.metadata })
+      const [hostRow] = await tx.select({ region: hosts.region, metadata: hosts.metadata, secretPolicyV: hosts.secretPolicyV })
         .from(hosts).where(eq(hosts.id, placement.hostId)).limit(1);
       const sbxRegion = hostRow?.region ?? null;
+
+      // FAIL CLOSED on a host with no credential substitution layer.
+      //
+      // This is NOT covered by the netPolicyV check below. A secret rides an
+      // ordinary v2 transform rule, so EVERY host in the fleet satisfies
+      // netPolicyV >= 2 — including one whose binary predates the secrets
+      // datapath entirely. Such a host applies the rule verbatim and puts the
+      // literal `pt_secret_…` placeholder on the tenant's outbound request:
+      // the call goes out unarmed, to a real third party, carrying a token
+      // that names an internal credential. The lease path already refuses
+      // (423), but refusing there means booting a box that can never work;
+      // refusing here means never placing it wrong in the first place.
+      if (attachSet.length && !hostSupportsSecrets(hostRow)) {
+        outcome = { kind: 'secrets_unsupported', hostId: placement.hostId };
+        return;
+      }
 
       // FAIL CLOSED on a host that cannot enforce the requested policy.
       //
@@ -1711,9 +1812,30 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // path always sets one (the request's policy is authoritative at create).
       // So create computes the EFFECTIVE policy itself, which is why the rows
       // have to exist first.
+      //
+      // ── AND RE-RESOLVED, UNDER FOR UPDATE, BEFORE THEY ARE WRITTEN ──────────
+      // The pre-check above ran unlocked and possibly seconds ago (a template
+      // build can sit between them). DELETE /v1/secrets/:id erases the
+      // ciphertext and PATCH /v1/secrets/:id rewrites allow[]/headers[] and
+      // rewraps — either can commit in that window, and the binding INSERT would
+      // then attach a credential that no longer exists or one whose routing no
+      // longer places it. The result is a sandbox that is billed, running, and
+      // cannot spend what it was created with, which is the single failure this
+      // whole surface exists to make impossible.
+      //
+      // So the set is resolved AGAIN here, on `tx`, with the secret rows held
+      // FOR UPDATE (the same lock the delete and the routing edit take), and the
+      // placeability check re-runs against those rows. A refusal THROWS: that
+      // rolls back the sandbox row, the watermark, the idempotency key and the
+      // capacity claim together, so a create that cannot honour its `secrets:`
+      // leaves nothing behind. The catch around the transaction turns it into
+      // the same 404/409 the pre-check would have produced.
       if (attachSet.length) {
-        for (let i = 0; i < attachSet.length; i++) {
-          const r = attachSet[i];
+        const locked = await resolveAttachSet(tx, auth.orgId, attachSpecs, { forUpdate: true });
+        assertAttachSetPlaceable(netPolicy, locked, attachPlaceholders);
+        attachSet = locked;
+        for (let i = 0; i < locked.length; i++) {
+          const r = locked[i];
           await tx.insert(sandboxSecretBindings).values({
             id: `sb_${ulid()}`, sandboxId: sbxId, orgId: auth.orgId, secretId: r.secret.id,
             envName: r.alias, headerName: r.header,
@@ -1882,6 +2004,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       outcome = { kind: 'cold', sbxId, placement, useRestore, vols };
     }), { alsoRetry: isVsockCidCollision });
     } catch (e: any) {
+      // The in-transaction secrets re-check refusing (see the binding INSERTs).
+      // Answered with the SAME status and code the unlocked pre-check produces,
+      // because to the caller they are the same refusal — the only difference is
+      // that this one lost a race with a delete or a routing edit. The
+      // transaction has already rolled back, so nothing was created.
+      if (e instanceof SecretInputError) {
+        return c.json({ error: e.message, code: e.code, ...(e.detail ?? {}) }, e.status);
+      }
+      if (e instanceof PolicyCapError) {
+        return c.json({ error: e.message, code: policyCapCode(e.cap), cap: e.cap, limit: e.limit, host: e.host ?? null }, 409);
+      }
       // Idempotency-Key race backstop. In practice this is the ADMIN path:
       // admins skip the per-org advisory lock, so two concurrent admin spawns
       // with the same key can both pass the lookups and collide on
@@ -1972,6 +2105,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         error: 'no host available that can enforce the requested network policy — '
           + 'this sandbox was NOT created rather than started without it',
         code: 'network_policy_unsupported',
+        host_id: outcome.hostId,
+        region: effectiveRegion,
+      }, 503);
+    }
+    if (outcome.kind === 'secrets_unsupported') {
+      // 503 for the same reason as policy_unsupported: the request is valid and
+      // succeeds once the fleet is rolled. Named separately so an operator sees
+      // "roll the host agents" rather than "buy more capacity".
+      fireForget('audit', audit(auth, 'sandbox.create.no_capacity', `secrets_unsupported@host=${outcome.hostId}`, c));
+      return c.json({
+        error: 'no host available that can carry an org secret — this sandbox was NOT '
+          + 'created rather than started with a credential it could not use',
+        code: 'secrets_unsupported_host',
         host_id: outcome.hostId,
         region: effectiveRegion,
       }, 503);
@@ -2795,6 +2941,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // 404). Single-region → sbx.region is a local DC → scheduler unaffected.
     const sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, region: normalizeToPublicRegion(sbx.region) ?? undefined, family });
     if (!sched) return c.json({ error: 'no capacity' }, 503);
+    if (await declinePlacementIfStrands(sbx, sched.hostId)) return c.json(SECRETS_UNSUPPORTED_BODY, 503);
     const [tpl] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
     if (!tpl) return c.json({ error: 'template missing' }, 500);
 
@@ -2974,7 +3121,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             // Restore stays in-region — the S3 archive is region-local (see
             // /restore-from-backup). No-op on a single-region fleet.
             const sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, region: normalizeToPublicRegion(sbx.region) ?? undefined, family: origHost?.family || null });
-            if (sched) targetHostId = sched.hostId;
+            // Don't migrate a credential-bearing sandbox onto a host that would
+            // strand it; staying on the current host is always safe.
+            if (sched && !(await declinePlacementIfStrands(sbx, sched.hostId))) targetHostId = sched.hostId;
           } catch { /* keep original host id and let it fail loudly */ }
         }
       }
@@ -3718,7 +3867,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // Restore stays in-region — the S3 archive is region-local. No-op on
           // a single-region fleet.
           const sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, region: normalizeToPublicRegion(sbx.region) ?? undefined, family });
-          if (sched) targetHostId = sched.hostId;
+          // Don't migrate a credential-bearing sandbox onto a host that would
+          // strand it; staying on the current host is always safe.
+          if (sched && !(await declinePlacementIfStrands(sbx, sched.hostId))) targetHostId = sched.hostId;
         } catch {}
         if (targetHostId !== sbx.hostId) {
           await db.update(sandboxes).set({ hostId: targetHostId, state: 'unarchiving' }).where(eq(sandboxes.id, id));
@@ -3800,7 +3951,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             const placement = await scheduleOnHost(replicas[0].hostId, {
               cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0,
             });
-            if (placement) {
+            if (placement && await declinePlacementIfStrands(sbx, placement.hostId)) {
+              console.log(`[resume] ${id}: replica-warm host=${placement.hostId} cannot carry org secrets — falling back to the scheduler`);
+            } else if (placement) {
               sched = placement;
               console.log(`[resume] ${id}: replica-warm hit on host=${placement.hostId} family=${family}`);
             }
@@ -3808,6 +3961,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         }
         if (!sched) {
           sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, region: normalizeToPublicRegion(sbx.region) ?? undefined, family });
+          // Never migrate a credential-bearing sandbox onto a host with no
+          // substitution layer. Dropping the placement resumes it in place,
+          // which is where it already worked.
+          if (sched && await declinePlacementIfStrands(sbx, sched.hostId)) sched = null;
         }
         if (sched && sched.hostId !== sbx.hostId) {
           await db.update(sandboxes).set({ state: 'migrating' }).where(eq(sandboxes.id, id));
@@ -4140,16 +4297,57 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // billed to now() — charging a box that had been stopped for weeks at full
     // running rates. The CTE snapshots state/stopped_at as they were, and the
     // flush is told those facts rather than re-deriving them.
-    const [prev] = await db.execute(sqlExpr`
-      WITH prev AS (
-        SELECT state, stopped_at FROM ${sandboxes} WHERE id = ${id}
-      )
-      UPDATE ${sandboxes}
-         SET state = 'stopping', deleted_at = now()
-       WHERE id = ${id}
-      RETURNING (SELECT state      FROM prev) AS prev_state,
-                (SELECT stopped_at FROM prev) AS prev_stopped_at
-    `) as any[];
+    //
+    // ── AND THE SECRET BINDINGS GO WITH IT, IN THE SAME TRANSACTION ──────────
+    // A binding is "this sandbox may spend this secret". A deleted sandbox may
+    // spend nothing, so leaving the rows live is not merely untidy: they are the
+    // set every other query treats as reality. `liveBindingSandboxIds` (the
+    // epoch fan-out for a rotation, a routing edit or a secret delete) hands back
+    // dead ids and bumps epochs nobody will ever read; the inventory on
+    // GET /v1/secrets/:id lists a credential as attached to a box that no longer
+    // exists; and the (sandbox, env_name) uniqueness index keeps the alias
+    // claimed forever. The schema comment on sandbox_secret_bindings already
+    // asserts a "revoke-on-delete path" carries this integrity — this is that
+    // path, which did not exist.
+    //
+    // The epoch bump rides along for the same reason every other revoke bumps
+    // it: revoke and epoch in one transaction is the invariant that stops a host
+    // serving a credential the control plane has withdrawn. The lease side
+    // already refuses a deleted sandbox, so this is belt-and-braces rather than
+    // the security boundary — which is why the delete is not failed if it were
+    // to be the only thing to go wrong (it cannot: it is the same transaction).
+    //
+    // The bindings are revoked FIRST and the sandbox row moves LAST, so the row
+    // write stays the final statement of the transaction and the invalidateSbx
+    // that has to follow it stays adjacent to it — the 2026-07-30 stale-cache
+    // path is pinned by a source lint (sandboxes.cache-invalidation.test.ts)
+    // precisely because that adjacency is what nobody remembers to preserve.
+    const [prev] = await db.transaction(async (tx) => {
+      const live = await tx.select({ id: sandboxSecretBindings.id })
+        .from(sandboxSecretBindings)
+        .where(and(
+          eq(sandboxSecretBindings.sandboxId, id),
+          sqlExpr`${sandboxSecretBindings.revokedAt} is null`,
+        ));
+      if (live.length) {
+        await tx.update(sandboxSecretBindings).set({ revokedAt: new Date() })
+          .where(and(
+            eq(sandboxSecretBindings.sandboxId, id),
+            sqlExpr`${sandboxSecretBindings.revokedAt} is null`,
+          ));
+        await bumpSecretsEpoch(tx, [id]);
+      }
+      return await tx.execute(sqlExpr`
+        WITH prev AS (
+          SELECT state, stopped_at FROM ${sandboxes} WHERE id = ${id}
+        )
+        UPDATE ${sandboxes}
+           SET state = 'stopping', deleted_at = now()
+         WHERE id = ${id}
+        RETURNING (SELECT state      FROM prev) AS prev_state,
+                  (SELECT stopped_at FROM prev) AS prev_stopped_at
+      `) as any[];
+    });
     invalidateSbx(id);   // the 2026-07-30 case — see invalidateSbx()
     await audit(auth, 'sandbox.delete', id, c);
     // Terminal flush: bills the outstanding interval and stamps the watermark

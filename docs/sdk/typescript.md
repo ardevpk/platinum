@@ -198,6 +198,8 @@ Start from `fromImage()`, or a shortcut for Python, Node, Bun, Ubuntu, Debian, a
 
 `client.secrets` stores an organization credential the sandbox never receives. The egress proxy writes it into the headers you name, for the exact hosts you allow. The value is never returned by any method.
 
+A binding grants the authority to make those requests, not access to the credential. It is not a claim that the sandbox can never read the value: a host you allow that echoes it back discloses it. Allow only hosts that consume the credential — see [secrets](../secrets.md#choose-the-allowed-hosts).
+
 ```ts
 const secret = await client.secrets.create({
   name: "stripe-live",

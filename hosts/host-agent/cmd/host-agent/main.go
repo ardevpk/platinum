@@ -1128,6 +1128,17 @@ func register() (string, error) {
 		"gpuTotal":     len(gpuPCIs),
 		"agentVersion": agentVersion,
 		"family":       hostFamily,
+		// Org-secret DELIVERY wire version — see secretsWireVersion in
+		// secretlease.go for why this is separate from netPolicyV below, and
+		// why it is 0 here on a cold boot (register runs before
+		// hydrateSecretLeases, so the datapath is not up yet; the heartbeat
+		// raises it within 5 s).
+		//
+		// Sent even when 0, and top-level rather than inside `metadata`,
+		// because the control plane REPLACES hosts.secret_policy_v from it
+		// while it MERGES metadata. A rolled-back agent has to be able to lose
+		// the capability, and a merged key never falls.
+		"secretsV": secretsCapability(),
 		"metadata": map[string]any{
 			"dataRoot": dataRoot, "gpuPCIs": gpuPCIs, "cpuModel": hostCpuModel,
 			// Network-policy wire version this agent enforces. The control plane
@@ -1276,6 +1287,16 @@ func heartbeatLoop(ctx context.Context) {
 			// are both non-nil (both are set together in main() when the
 			// PT_S3_* env vars are populated).
 			body["s3Configured"] = s3Client != nil && casMat != nil
+			// Org-secret DELIVERY capability. Every beat, because this is the
+			// one advertisement that must be able to go DOWN: the CP writes
+			// hosts.secret_policy_v from it verbatim (absent ⇒ 0), so a host
+			// that loses the datapath — rolled back binary, or a restart where
+			// boot hardening now fails — stops attracting credential-bearing
+			// sandboxes within one beat instead of keeping a latched value that
+			// no longer describes it. One small int; sent unconditionally so
+			// that "the field is missing" only ever means "the agent predates
+			// it", never "this beat happened to omit it".
+			body["secretsV"] = secretsCapability()
 			// Same idea for the OTHER cross-host path: whether this host can ssh
 			// to a peer, which is what the rsync transfer fallback needs. The
 			// agent has no peer list to probe unprompted, so this reports the

@@ -1371,3 +1371,97 @@ func TestFirstSeenMapTracksTheRunningSet(t *testing.T) {
 		t.Fatal("a still-running sandbox was dropped from the first-seen map")
 	}
 }
+
+// ---------------------------------------------------------------------------
+// advertised capability (`secretsV`)
+// ---------------------------------------------------------------------------
+//
+// REGRESSION. There was no secrets capability on the wire at all: the only host
+// gate on the placement path was netPolicyV >= 2, which every host in the fleet
+// already satisfies because a transform rule is a v2 network-policy feature. So
+// a sandbox carrying a credential could be placed on an agent that predates
+// this file entirely — one that accepts the placeholder-bearing transform rule,
+// applies it, reports success, and writes the LITERAL pt_secret_… into the
+// outbound header, because it has no substitution layer and no unresolved-
+// placeholder refusal. The credential silently does not work and a bearer
+// capability for the sandbox goes to the origin.
+
+// The advertisement is not a compile-time constant on the wire: a host whose
+// boot hardening failed, or whose sealing identity will not load, runs this
+// same binary and cannot arm anything. It must advertise 0 so the control plane
+// places credential-bearing sandboxes elsewhere.
+func TestSecretsCapabilityIsZeroUntilTheDatapathIsActuallyUp(t *testing.T) {
+	prev := secretsDatapathUp.Load()
+	t.Cleanup(func() { secretsDatapathUp.Store(prev) })
+
+	secretsDatapathUp.Store(false)
+	if got := secretsCapability(); got != 0 {
+		t.Fatalf("secretsCapability() = %d before the datapath is up, want 0 — the CP would place credentials on a host that cannot arm them", got)
+	}
+	secretsDatapathUp.Store(true)
+	if got := secretsCapability(); got != secretsWireVersion {
+		t.Fatalf("secretsCapability() = %d with the datapath up, want %d", got, secretsWireVersion)
+	}
+}
+
+// The flag must be set AFTER both DISABLED returns, not before: a host that
+// advertises a datapath it does not have is the exact failure the capability
+// exists to prevent.
+func TestCapabilityIsRaisedOnlyAfterTheDisabledReturns(t *testing.T) {
+	fn := funcBody(t, srcOf(t, "secretlease.go"), "func hydrateSecretLeases(ctx context.Context) {")
+	set := strings.Index(fn, "secretsDatapathUp.Store(true)")
+	if set < 0 {
+		t.Fatal("hydrateSecretLeases never raises secretsDatapathUp — the host would advertise secretsV=0 forever and never be placed a credential")
+	}
+	for _, gate := range []string{"secretsBootHardening()", "sealingIdentity()"} {
+		if i := strings.Index(fn, gate); i < 0 || i > set {
+			t.Fatalf("secretsDatapathUp is raised before the %s gate — a host with no working credential path would advertise one", gate)
+		}
+	}
+	if lease := strings.Index(fn, "secretLeaseLoop(ctx)"); lease > 0 && lease < set {
+		t.Fatal("secretsDatapathUp is raised after the lease loop starts")
+	}
+}
+
+// Both advertisement paths carry it, and the heartbeat carries it on EVERY
+// beat. The heartbeat is the only one that can take the capability back DOWN
+// (the CP writes hosts.secret_policy_v from it verbatim, absent ⇒ 0), which is
+// what makes a rollback to a binary without the datapath safe.
+func TestRegisterAndHeartbeatAdvertiseTheCapability(t *testing.T) {
+	src := srcOf(t, "main.go")
+
+	reg := funcBody(t, src, "func register() (string, error) {")
+	if !strings.Contains(reg, `"secretsV": secretsCapability()`) {
+		t.Fatal("register() does not advertise secretsV — a freshly registered host would look un-upgraded until its first heartbeat")
+	}
+
+	hb := funcBody(t, src, "func heartbeatLoop(ctx context.Context) {")
+	i := strings.Index(hb, `body["secretsV"] = secretsCapability()`)
+	if i < 0 {
+		t.Fatal("the heartbeat does not advertise secretsV — the capability could never fall, so a rolled-back host would keep attracting credentials")
+	}
+	// Unconditional: inside no `if tick%… == 0` branch and behind no `if`, so
+	// "the field is missing" only ever means "this agent predates it".
+	line := hb[strings.LastIndex(hb[:i], "\n")+1 : i]
+	if strings.TrimSpace(line) != "" {
+		t.Fatalf("secretsV is advertised behind a condition (%q) — an omitted beat reads as a downgrade", strings.TrimSpace(line))
+	}
+	if before := hb[:i]; strings.Count(before, "if tick%") > 0 && strings.LastIndex(before, "if tick%") > strings.LastIndex(before, "\n\t\t\t}") {
+		t.Fatal("secretsV is advertised inside a periodic tick branch — most beats would omit it")
+	}
+}
+
+// The two halves of the contract must agree on the number. A CP that speaks a
+// version the fleet does not advertise refuses every placement; the reverse
+// hands credentials to a host whose datapath does not match the wire.
+func TestWireVersionMatchesTheControlPlane(t *testing.T) {
+	b, err := os.ReadFile("../../../../apps/api/src/orgSecrets/lease.ts")
+	if err != nil {
+		t.Skipf("control-plane source not available: %v", err)
+	}
+	want := fmt.Sprintf("export const SECRETS_WIRE_VERSION = %d;", secretsWireVersion)
+	if !strings.Contains(string(b), want) {
+		t.Fatalf("orgSecrets/lease.ts does not declare %q — the host advertises secretsV=%d and the CP gates on a different number",
+			want, secretsWireVersion)
+	}
+}

@@ -85,6 +85,8 @@ function evalWhere(node: any, row: Row): boolean {
 /** Every builder SELECT the handlers issued, so a test can prove which table
  *  was consulted (and, for the epoch feed, that the cheap path short-circuits). */
 const selects: Array<{ table: string }> = [];
+/** Every db.update() a request issues, in order. Cleared per test. */
+const updates: Array<{ table: any; values: any; clause: any }> = [];
 
 function makeHandle() {
   const select = (proj?: any) => {
@@ -114,7 +116,12 @@ function makeHandle() {
   return {
     select,
     insert: () => ({ values: () => Promise.resolve(undefined) }),
-    update: () => ({ set: () => ({ where: async () => undefined }) }),
+    // Records rather than swallowing: the ONE thing a heartbeat has to get
+    // right for org secrets is the value it writes to hosts.secret_policy_v,
+    // and the only way to see it is to capture the call.
+    update: (table: any) => ({
+      set: (values: any) => ({ where: async (clause: any) => { updates.push({ table, values, clause }); } }),
+    }),
     // Everything raw in the heartbeat (stale / phantoms / reapDisk / template
     // feeds) answers empty. None of it is under test here and none of it can
     // reach the epoch feed, which is builder-only on purpose.
@@ -181,10 +188,16 @@ function sbx(over: Row = {}): Row {
 function reset() {
   for (const k of Object.keys(store)) store[k] = [];
   selects.length = 0;
+  updates.length = 0;
   store.hosts.push({
     id: 'host_A', state: 'ready', region: 'eu-west', metadata: {},
     lastHeartbeat: new Date(), sealingState: 'trusted',
     sealingPubkey: null, sealingKid: null, sealingTrustedAt: null,
+    // The org-secret datapath version the agent advertises (`secretsV` on every
+    // heartbeat). The lease gate refuses a host that advertises less than the
+    // CP's own wire version, so a fixture without it answers 423 and never
+    // reaches the window assertions below.
+    secretPolicyV: 1,
   });
   currentAuth = HOST_A;
 }
@@ -503,6 +516,49 @@ describe('lease: the response carries a re-arm window', () => {
 // ===========================================================================
 
 const heartbeat = (hostId: string, body: any) => post(`/${hostId}/heartbeat`, body);
+
+// ===========================================================================
+// 2b. the heartbeat records the org-secret datapath capability
+// ===========================================================================
+//
+// hosts.secret_policy_v is what every gate reads to decide whether a
+// credential-bearing sandbox may live on a host. netPolicyV cannot answer that
+// question: a transform rule is a v2 policy feature, so every host in the fleet
+// already advertises netPolicyV >= 2 — including one whose binary has no
+// substitution layer and would put the literal `pt_secret_…` on the wire.
+//
+// The property that makes it a COLUMN and not a metadata key is that it must be
+// able to FALL. A host rolled back to a binary without the datapath sends no
+// `secretsV` at all, and every merging write (jsonb ||, read-modify-write)
+// would preserve the stale value and keep the scheduler placing credentials on
+// it. So: written on EVERY beat, absent ⇒ 0, one beat to take it away.
+describe('heartbeat: the secrets capability', () => {
+  const capWrites = () => updates
+    .filter((u) => getTableName(u.table) === getTableName(hosts))
+    .map((u) => u.values.secretPolicyV);
+
+  test('an advertising beat records the version', async () => {
+    expect((await heartbeat('host_A', { ownedSandboxes: [], secretsV: 1 })).status).toBe(200);
+    expect(capWrites()).toEqual([1]);
+  });
+
+  test('ROLLBACK: a beat with no secretsV takes the capability away, on that beat', async () => {
+    // The host row starts at 1 (reset()). One beat from a binary that does not
+    // know the field is enough to make the fleet stop placing credentials here.
+    expect((await heartbeat('host_A', { ownedSandboxes: [] })).status).toBe(200);
+    expect(capWrites()).toEqual([0]);
+  });
+
+  test('every beat carries it, not just the ones that also carry metadata', async () => {
+    // The metadata read-modify-write below it is conditional (cpuUsedPct,
+    // templatePresence, …). If the capability rode along inside that branch, a
+    // beat that carried nothing else would leave a rolled-back host advertising
+    // a datapath it no longer has.
+    await heartbeat('host_A', {});
+    await heartbeat('host_A', { ownedSandboxes: [], cpuUsedPct: 12.5, secretsV: 1 });
+    expect(capWrites()).toEqual([0, 1]);
+  });
+});
 
 describe('heartbeat: the secrets epoch feed', () => {
   test('only sandboxes with a LIVE binding appear', async () => {

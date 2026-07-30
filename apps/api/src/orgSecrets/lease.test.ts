@@ -7,9 +7,11 @@ import { describe, test, expect } from 'bun:test';
 import {
   HEARTBEAT_MAX_AGE_MS, LEASEABLE_HOST_STATES, LEASEABLE_SANDBOX_STATES,
   LEASE_DENY_REASON, LEASE_MAX_IDS, LEASE_MIN_IDS,
-  SECRETS_EPOCH_FEED_MAX,
-  bindingEntitled, epochFeed, hostLeaseGate, leaseAuditMetadata, planLease, sandboxEntitled,
-  type BindingRow, type HostGateRow, type PlanInput, type SandboxRow, type SecretRow,
+  SECRETS_EPOCH_FEED_MAX, SECRETS_WIRE_VERSION, SECRETS_UNSUPPORTED_HOST,
+  bindingEntitled, epochFeed, hostLeaseGate, hostSecretsWireV, hostSupportsSecrets,
+  leaseAcknowledgements, leaseAuditMetadata, planLease, sandboxEntitled,
+  type BindingRow, type HostGateRow, type PlanInput, type PlannedItem,
+  type SandboxRow, type SecretRow,
 } from './lease';
 import { SEALING_SOAK_MS } from './sealing';
 import { canonicalAllow, secretAad } from './crypto';
@@ -27,6 +29,9 @@ const HOST: HostGateRow = {
   // null = no soak. Only a pubkey CHANGE sets it, so the default fixture is a
   // host whose key was accepted normally and is usable.
   sealingSoakUntil: null,
+  // An agent that advertises the delivery datapath. 0/null is an un-upgraded
+  // one — see the capability describe below.
+  secretPolicyV: SECRETS_WIRE_VERSION,
 };
 
 const SBX: SandboxRow = {
@@ -115,6 +120,130 @@ describe('hostLeaseGate', () => {
   test('423 is distinguishable from 503 so a host can back off instead of alarming', () => {
     expect(hostLeaseGate({ ...HOST, sealingState: 'none' }, NOW)?.status).toBe(423);
     expect(hostLeaseGate({ ...HOST, state: 'quarantined' }, NOW)?.status).toBe(503);
+  });
+});
+
+// ───────────────────────────────────────────────────────────────────────────
+// Host CAPABILITY — the gate netPolicyV cannot be
+// ───────────────────────────────────────────────────────────────────────────
+//
+// REGRESSION (bug 1). There was no capability gate for secrets at all: the only
+// host check on the placement path was netPolicyV >= 2, which EVERY host in the
+// fleet already satisfies because a transform rule is a v2 policy feature. So a
+// sandbox carrying a credential could be placed on a host whose binary has no
+// substitution layer; it applies the placeholder-bearing rule, reports success,
+// and puts the literal `pt_secret_…` on the wire.
+//
+// Against the old code every assertion below is unreachable — the functions did
+// not exist, and hostLeaseGate had nothing to say about capability.
+
+describe('host secrets capability', () => {
+  test('a missing advertisement is ZERO, not unknown', () => {
+    // This is what an un-upgraded agent looks like, and it is the only case that
+    // matters. Every ambiguity resolves to "cannot".
+    for (const bad of [null, undefined, 0, -1, NaN, Infinity, '' as any, 'yes' as any]) {
+      expect(hostSecretsWireV({ secretPolicyV: bad as any })).toBe(0);
+      expect(hostSupportsSecrets({ secretPolicyV: bad as any })).toBe(false);
+    }
+    expect(hostSecretsWireV(null)).toBe(0);
+    expect(hostSecretsWireV(undefined)).toBe(0);
+    expect(hostSupportsSecrets(undefined)).toBe(false);
+  });
+
+  test('the advertised version must reach the CP wire version', () => {
+    expect(hostSupportsSecrets({ secretPolicyV: SECRETS_WIRE_VERSION })).toBe(true);
+    expect(hostSupportsSecrets({ secretPolicyV: SECRETS_WIRE_VERSION + 5 })).toBe(true);
+    expect(hostSupportsSecrets({ secretPolicyV: SECRETS_WIRE_VERSION - 1 })).toBe(false);
+  });
+
+  test('the lease gate refuses a host that does not advertise the datapath', () => {
+    const denial = hostLeaseGate({ ...HOST, secretPolicyV: 0 }, NOW);
+    expect(denial?.status).toBe(423);
+    expect(denial?.error).toMatch(/secretsV/);
+    // One code across all three surfaces (create, bind, lease) so "this host
+    // cannot carry a credential" is greppable as one thing.
+    expect(denial?.code).toBe(SECRETS_UNSUPPORTED_HOST);
+    expect(hostLeaseGate({ ...HOST, secretPolicyV: null }, NOW)?.status).toBe(423);
+  });
+
+  test('the refusal is 423 (retryable), NEVER 403/410 — those zeroize the whole host', () => {
+    // leaseOnce in secretlease.go zeroizes every credential on the host for 403
+    // and 410. Grading a capability mismatch that way would strip live
+    // credentials from every armed sandbox in the fleet the moment a CP that
+    // knows about secretsV meets hosts that do not yet advertise it.
+    const denial = hostLeaseGate({ ...HOST, secretPolicyV: 0 }, NOW)!;
+    expect(denial.status).not.toBe(403);
+    expect(denial.status).not.toBe(503);
+    expect(denial.status).toBe(423);
+  });
+
+  test('a host inside its sealing soak is NOT a capability failure', () => {
+    // The soak clears within ~15 min. Reporting it as "cannot carry credentials"
+    // would drop fleet capacity after every rotation; it is `arming`, and the
+    // 423 it already answers is what says so.
+    const soaking = { ...HOST, sealingSoakUntil: new Date(NOW.getTime() + SEALING_SOAK_MS) };
+    expect(hostSupportsSecrets(soaking)).toBe(true);
+    expect(hostLeaseGate(soaking, NOW)?.error).toMatch(/soak/);
+  });
+});
+
+// ───────────────────────────────────────────────────────────────────────────
+// Acknowledgement — what the DATAPATH holds
+// ───────────────────────────────────────────────────────────────────────────
+//
+// REGRESSION (bug 2). secrets_leased_epoch was advanced for every non-denied
+// item, i.e. the moment the CP SEALED a bundle. Sending is not holding — the
+// host still has to open it, refuse it on skew, prove its egress policy carries
+// every placeholder, and install it — so GET /v1/sandboxes/:id/secrets reported
+// `armed` for a credential that answered 503 for several more seconds.
+
+describe('leaseAcknowledgements', () => {
+  const ok = (id: string, epoch: number): PlannedItem =>
+    ({ sandboxId: id, status: 'ok', epoch, payload: { sandboxId: id, epoch, bindings: [] } });
+  const unchanged = (id: string, epoch: number): PlannedItem => ({ sandboxId: id, status: 'unchanged', epoch });
+  const denied = (id: string): PlannedItem => ({ sandboxId: id, status: 'denied', reason: LEASE_DENY_REASON });
+
+  test('an ISSUED bundle acknowledges nothing — this is the bug', () => {
+    // The old rule was "not denied ⇒ stamp the epoch we planned", which is
+    // exactly this case and is precisely the lie.
+    expect(leaseAcknowledgements([ok('sbx_1', 7)], {})).toEqual([]);
+  });
+
+  test('`unchanged` acknowledges: the host asserted the epoch it holds and we agreed', () => {
+    expect(leaseAcknowledgements([unchanged('sbx_1', 7)], { sbx_1: 7 })).toEqual([{ sandboxId: 'sbx_1', epoch: 7 }]);
+  });
+
+  test('the steady state does not freeze one epoch behind', () => {
+    // Bind moves the epoch 7 → 8. Tick 1: the host still holds 7, so it is sent
+    // the 8 bundle and acknowledges only the 7 it actually has (arming). Tick 2:
+    // it has armed 8 and says so (armed). Nothing is stuck.
+    expect(leaseAcknowledgements([ok('sbx_1', 8)], { sbx_1: 7 })).toEqual([{ sandboxId: 'sbx_1', epoch: 7 }]);
+    expect(leaseAcknowledgements([unchanged('sbx_1', 8)], { sbx_1: 8 })).toEqual([{ sandboxId: 'sbx_1', epoch: 8 }]);
+  });
+
+  test('an assertion ABOVE the planned epoch is dropped, not clamped', () => {
+    // A host claiming an epoch the CP never issued gets `ok` (planLease only
+    // answers `unchanged` on an exact match). Clamping to the planned epoch
+    // would re-create the lie: the host does not hold that set, it is being
+    // handed it in this very response.
+    expect(leaseAcknowledgements([ok('sbx_1', 4)], { sbx_1: 999 })).toEqual([]);
+    expect(leaseAcknowledgements([ok('sbx_1', 4)], { sbx_1: 5 })).toEqual([]);
+  });
+
+  test('a denied sandbox acknowledges nothing, whatever it claims', () => {
+    expect(leaseAcknowledgements([denied('sbx_1')], { sbx_1: 4 })).toEqual([]);
+  });
+
+  test('junk in `have` is ignored rather than written', () => {
+    for (const junk of [0, -3, NaN, Infinity, 'four' as any, null as any, undefined as any]) {
+      expect(leaseAcknowledgements([ok('sbx_1', 4)], { sbx_1: junk })).toEqual([]);
+    }
+  });
+
+  test('mixed batch: only the sandboxes that asserted are acknowledged', () => {
+    const items = [ok('sbx_1', 4), unchanged('sbx_2', 9), denied('sbx_3'), ok('sbx_4', 2)];
+    expect(leaseAcknowledgements(items, { sbx_2: 9, sbx_3: 1, sbx_4: 1 }))
+      .toEqual([{ sandboxId: 'sbx_2', epoch: 9 }, { sandboxId: 'sbx_4', epoch: 1 }]);
   });
 });
 

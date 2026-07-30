@@ -49,11 +49,11 @@ import { Hono } from 'hono';
 import { ulid } from 'ulid';
 import { and, eq, inArray, isNull } from 'drizzle-orm';
 import { db } from '../db/client';
-import { sandboxes } from '../db/schema';
+import { sandboxes, hosts } from '../db/schema';
 import { orgSecrets, sandboxSecretBindings } from '../orgSecrets/schema';
 import { keyringConfigured } from '../orgSecrets/crypto';
 import { mint } from '../orgSecrets/placeholder';
-import { LEASEABLE_SANDBOX_STATES } from '../orgSecrets/lease';
+import { LEASEABLE_SANDBOX_STATES, hostSupportsSecrets } from '../orgSecrets/lease';
 import {
   boundSecretHosts, derivedForSandbox, lockSandboxPolicy, policyGapsForBinding,
   storedPolicy, unplacedBindings, withDerivedRules, PolicyCapError, policyCapCode,
@@ -61,9 +61,9 @@ import {
 } from './network';
 import {
   MAX_BINDINGS_PER_SANDBOX, SecretInputError, armWhenRunning, bumpSecretsEpoch,
-  canManageSecrets, denyUnlessManager, handle, hasSecretsUse, isSecretId,
-  jsonBody, parseAlias, policyTarget, pushEffectivePolicy, POLICY_APPLY_WAIT_MS,
-  readAlias,
+  canManageSecrets, confirmRestoredPolicy, denyUnlessManager, handle, hasSecretsUse,
+  isSecretId, jsonBody, parseAlias, policyTarget, pushEffectivePolicy,
+  POLICY_APPLY_WAIT_MS, readAlias, UNKNOWN_POLICY_STATE_MESSAGE,
 } from './secrets';
 import { orgScope } from './_helpers';
 import { audit } from '../audit';
@@ -163,11 +163,27 @@ export function parseAttachSpecs(raw: unknown, field = 'secrets'): AttachSpec[] 
  * sandbox that exists but cannot spend the credential it was created with is the
  * exact failure this whole surface is meant to kill — so an unresolvable name
  * fails the create rather than producing a box with a silently-missing secret.
+ *
+ * ── `forUpdate`: WHY THE BINDING PATH MUST LOCK ────────────────────────────
+ * With no lock this is a read, and a read cannot carry a decision across the
+ * write that acts on it. DELETE /v1/secrets/:id (which revokes and ERASES) and
+ * PATCH /v1/secrets/:id (which rewrites allow[]/headers[] and rewraps) both take
+ * the secret row FOR UPDATE, so a resolve that does not can be overtaken by
+ * either one between "this secret exists and its headers permit this" and the
+ * INSERT that binds it. The sandbox is then billed, running, and attached to a
+ * credential that was erased, or one whose routing no longer places it — which
+ * is the exact failure attach-at-create exists to prevent, arriving through the
+ * one door it left open. Every caller that is about to WRITE a binding from this
+ * result passes `forUpdate`; the cheap pre-checks (which only decide whether to
+ * keep building) do not, and must not, because a pre-check holding a row lock
+ * across a template build is its own outage.
  */
 export async function resolveAttachSet(
   dbOrTx: any, orgId: string, specs: readonly AttachSpec[],
+  opts: { forUpdate?: boolean } = {},
 ): Promise<ResolvedAttach[]> {
   if (specs.length === 0) return [];
+  const lock = (q: any): any => (opts.forUpdate ? q.for('update') : q);
   const refs: string[] = [...new Set(specs.map((s) => s.ref))];
   // Ids and names share one namespace at the API (`isSecretId` decides which a
   // ref is), so both columns are searched and matched back in memory. Each half
@@ -177,18 +193,18 @@ export async function resolveAttachSet(
   const refIds = refs.filter((r) => isSecretId(r));
   const refNames = refs.filter((r) => !isSecretId(r));
   const byIdRows: Array<typeof orgSecrets.$inferSelect> = refIds.length
-    ? await dbOrTx.select().from(orgSecrets).where(and(
+    ? await lock(dbOrTx.select().from(orgSecrets).where(and(
         eq(orgSecrets.orgId, orgId),               // resolution is ALWAYS in-org
         isNull(orgSecrets.deletedAt),
         inArray(orgSecrets.id, refIds),
-      ))
+      )))
     : [];
   const byNameRows: Array<typeof orgSecrets.$inferSelect> = refNames.length
-    ? await dbOrTx.select().from(orgSecrets).where(and(
+    ? await lock(dbOrTx.select().from(orgSecrets).where(and(
         eq(orgSecrets.orgId, orgId),
         isNull(orgSecrets.deletedAt),
         inArray(orgSecrets.name, refNames),
-      ))
+      )))
     : [];
   const idMap = new Map(byIdRows.map((r) => [r.id, r]));
   const nameMap = new Map(byNameRows.map((r) => [r.name, r]));
@@ -519,9 +535,35 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const specs = parseAttachSpecs(Array.isArray(body.secrets) ? body.secrets : body.secrets ?? [], 'secrets');
 
     const out = await db.transaction(async (tx) => {
-      // The policy lock FIRST, before the row lock, so the acquisition order is
+      // The policy lock FIRST, before any row lock, so the acquisition order is
       // identical to bind's and no pair of these can deadlock.
       await lockSandboxPolicy(tx, c.req.param('id'));
+
+      // ── THE SECRET ROWS BEFORE THE SANDBOX ROW ─────────────────────────────
+      // FOR UPDATE, because what follows this read WRITES bindings against it: a
+      // concurrent DELETE /v1/secrets/:id or a routing PATCH landing between the
+      // resolve and the INSERT would attach a credential that has been erased, or
+      // one whose new routing no longer places it. See resolveAttachSet.
+      //
+      // And in THIS order, matching POST /v1/secrets/bindings exactly, because
+      // the order is what keeps it deadlock-free rather than merely usually
+      // fine: DELETE /v1/secrets/:id takes the secret row and THEN updates every
+      // sandbox bound to it (the epoch fan-out), so a transaction holding the
+      // sandbox row while it waits for the secret closes a cycle Postgres can
+      // only break by killing one of the two.
+      //
+      // The org the refs resolve in comes from an UNLOCKED peek: a sandbox's
+      // org_id is immutable, and the authoritative load (org-scoped, FOR UPDATE,
+      // below) is still what decides whether this caller may touch the box —
+      // this read decides nothing. Skipped entirely for `secrets: []`, which
+      // resolves no refs and so takes no secret locks.
+      let resolved: ResolvedAttach[] = [];
+      if (specs.length > 0) {
+        const peek = await loadTarget(tx, c);
+        if (!peek.row || peek.row.deletedAt || peek.row.state === 'deleted') return { kind: 'no_sandbox' as const };
+        resolved = await resolveAttachSet(tx, peek.row.orgId, specs, { forUpdate: true });
+      }
+
       const { id, row } = await loadTarget(tx, c, true);
       if (!row || row.deletedAt || row.state === 'deleted') return { kind: 'no_sandbox' as const };
 
@@ -531,7 +573,16 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const gaps = policyGapsForBinding(pol);
       if (specs.length > 0 && gaps.length) return { kind: 'policy' as const, missing: gaps };
 
-      const resolved = await resolveAttachSet(tx, row.orgId, specs);
+      // Can the HOST carry one? A binding derives a transform rule that this
+      // sandbox's host will apply; a host with no substitution layer applies it
+      // verbatim and puts the literal placeholder on the wire. Refuse the bind
+      // rather than accept it and quietly never arm.
+      if (specs.length > 0 && row.hostId) {
+        const [h] = await tx.select({ secretPolicyV: hosts.secretPolicyV })
+          .from(hosts).where(eq(hosts.id, row.hostId)).limit(1);
+        if (!hostSupportsSecrets(h)) return { kind: 'host_unsupported' as const, hostId: row.hostId };
+      }
+
       const { bindings: live } = await liveSet(tx, id);
 
       const want = new Map(resolved.map((r) => [attachKey(r.secret.id, r.alias, r.header), r]));
@@ -602,6 +653,16 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         required: out.missing,
       }, 409);
     }
+    if (out.kind === 'host_unsupported') {
+      // 409, not 503: unlike create, there is no other host to try — this
+      // sandbox already lives on that one. Roll the host agent, then re-bind.
+      return c.json({
+        error: 'the host this sandbox runs on cannot carry an org secret — '
+          + 'upgrade its host agent, then bind again',
+        code: 'secrets_unsupported_host',
+        host_id: out.hostId,
+      }, 409);
+    }
 
     const id = out.id;
     if (out.kind === 'nochange') {
@@ -623,30 +684,56 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // Undo, so a caller never holds a set the datapath is not carrying. The
         // inverse of the diff: un-revoke what was revoked, revoke what was
         // inserted, and bump again so the host re-leases the restored set.
-        await db.transaction(async (tx) => {
-          const inserted = await tx.select({ id: sandboxSecretBindings.id })
-            .from(sandboxSecretBindings)
-            .where(and(eq(sandboxSecretBindings.sandboxId, id), isNull(sandboxSecretBindings.revokedAt)));
-          const previousIds = new Set(out.previous.map((b) => b.id));
-          const undoIds = (inserted as Array<{ id: string }>)
-            .filter((b) => !previousIds.has(b.id)).map((b) => b.id);
-          if (undoIds.length) {
-            await tx.update(sandboxSecretBindings).set({ revokedAt: new Date() })
-              .where(inArray(sandboxSecretBindings.id, undoIds));
-          }
-          if (out.revoked.length) {
-            await tx.update(sandboxSecretBindings).set({ revokedAt: null })
-              .where(inArray(sandboxSecretBindings.id, out.revoked));
-          }
-          await bumpSecretsEpoch(tx, [id]);
-        }).catch(() => {});
+        //
+        // ── AND THEN PUSH IT, BECAUSE A FAILED APPLY MAY BE A TIMEOUT ────────
+        // `pushEffectivePolicy` answers false both when the host REFUSED the
+        // policy and when the control plane simply stopped waiting for it
+        // (waitForCommand returns null on timeout while the command stays
+        // queued). In the second case the host can install the new policy
+        // seconds after this response is written, and restoring only the ROWS
+        // leaves it enforcing transform rules whose placeholders belong to
+        // bindings that no longer exist — which the proxy reads as "this request
+        // WOULD have carried a credential" and fails CLOSED. So the rows are
+        // restored AND re-pushed, and "the previous set is still in force" is
+        // only claimed when that push is confirmed. See confirmRestoredPolicy.
+        let restored = true;
+        try {
+          await db.transaction(async (tx) => {
+            const inserted = await tx.select({ id: sandboxSecretBindings.id })
+              .from(sandboxSecretBindings)
+              .where(and(eq(sandboxSecretBindings.sandboxId, id), isNull(sandboxSecretBindings.revokedAt)));
+            const previousIds = new Set(out.previous.map((b) => b.id));
+            const undoIds = (inserted as Array<{ id: string }>)
+              .filter((b) => !previousIds.has(b.id)).map((b) => b.id);
+            if (undoIds.length) {
+              await tx.update(sandboxSecretBindings).set({ revokedAt: new Date() })
+                .where(inArray(sandboxSecretBindings.id, undoIds));
+            }
+            if (out.revoked.length) {
+              await tx.update(sandboxSecretBindings).set({ revokedAt: null })
+                .where(inArray(sandboxSecretBindings.id, out.revoked));
+            }
+            await bumpSecretsEpoch(tx, [id]);
+          });
+        } catch (e: any) {
+          // NOT swallowed. A rollback that failed is the one case where the rows
+          // themselves disagree with what this response is about to say, and the
+          // old `.catch(() => {})` made it indistinguishable from a clean undo.
+          restored = false;
+          console.error(`[secrets] rolling back the set-replace on ${id} FAILED: ${e?.message ?? e}`);
+        }
+        if (restored) restored = await confirmRestoredPolicy(id);
+
         await audit(c, 'sandbox.secrets.replace', {
           resourceType: 'sandbox', resourceId: id, status: 'error', sync: true,
-          metadata: { changed: false, reason: 'policy_apply_failed' },
+          metadata: { changed: false, reason: 'policy_apply_failed', restored },
         });
         return c.json({
-          error: 'the host did not accept the policy this set needs; the previous set is still in force',
+          error: restored
+            ? 'the host did not accept the policy this set needs; the previous set is still in force'
+            : `the host did not accept the policy this set needs. ${UNKNOWN_POLICY_STATE_MESSAGE}`,
           code: 'policy_apply_failed',
+          restored,
         }, 503);
       }
     } else if (out.row.hostId && LEASEABLE_SANDBOX_STATES.has(out.row.state)) {

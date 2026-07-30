@@ -202,11 +202,23 @@ export const ERASED_ENVELOPE: SecretEnvelopeV2 = { v: 2, kid: 'ERASED', n: '', c
 export class SecretInputError extends Error {
   status: 400 | 403 | 404 | 409;
   code: string;
-  constructor(message: string, code = 'bad_request', status: 400 | 403 | 404 | 409 = 400) {
+  /** Extra machine-readable fields merged into the JSON body by every translator
+   *  of this error (`handle` below, and the create path's two catches).
+   *
+   *  Exists so a refusal that is raised in a shared checker can still answer with
+   *  the fields the hand-written 409 it replaced carried (`hosts` on
+   *  header_already_bound). Never carries anything derived from a secret VALUE —
+   *  every field here is routing metadata the caller already sent us. */
+  detail?: Record<string, unknown>;
+  constructor(
+    message: string, code = 'bad_request', status: 400 | 403 | 404 | 409 = 400,
+    detail?: Record<string, unknown>,
+  ) {
     super(message);
     this.name = 'SecretInputError';
     this.code = code;
     this.status = status;
+    this.detail = detail;
   }
 }
 
@@ -583,7 +595,16 @@ export async function pushEffectivePolicy(sandboxId: string, waitMs: number): Pr
       hostId: t.hostId, sandboxId, op: 'sandbox.egress_policy', payload: toHostPayload(sandboxId, wire),
     });
     if (waitMs <= 0) return true;
-    const cmd = await waitForCommand(cmdId, waitMs, 25);
+    // Polled on `tx`, NOT on the shared pool. This transaction already holds one
+    // connection for its whole life, and waiting on `db` here would ask for a
+    // SECOND one while the first is still held — so once as many pushes are in
+    // flight as the pool has connections, every connection belongs to a
+    // transaction that cannot finish without acquiring another. That is a
+    // circular wait no statement_timeout can break (between polls no statement
+    // is running), and it takes out every handler on the pool, not just this
+    // endpoint. See waitForCommand's own comment for the READ COMMITTED
+    // argument that makes polling on the open transaction correct.
+    const cmd = await waitForCommand(cmdId, waitMs, 25, tx);
     return !!cmd && cmd.status !== 'failed';
   });
 }
@@ -608,6 +629,48 @@ export async function policyTarget(dbOrTx: any, sandboxId: string): Promise<
  *  budget the request-path applies use: nftables ops are sub-50ms, but a
  *  transform policy also mints a CA and imports it into the guest over vsock. */
 export const POLICY_APPLY_WAIT_MS = 15_000;
+
+/**
+ * After a failed apply has been rolled back in the DB, converge the HOST onto the
+ * policy the DB now holds — and answer whether that is confirmed.
+ *
+ * ── WHY A ROW-ONLY ROLLBACK IS NOT A ROLLBACK ──────────────────────────────
+ * `pushEffectivePolicy` returning false covers two completely different worlds.
+ * The host may have REFUSED the policy, in which case it is still enforcing the
+ * old one and restoring the rows is enough. Or the wait may simply have ELAPSED —
+ * `waitForCommand` returns null on timeout — in which case the command is still
+ * queued and the host can apply the new policy seconds after the control plane
+ * gave up. That is an UNKNOWN OUTCOME, not a refusal, and a caller told "the
+ * previous set is still in force" on the strength of it has been told something
+ * nobody checked.
+ *
+ * The consequence is not cosmetic. The applied policy would keep transform rules
+ * whose placeholders belong to bindings that no longer exist, and the proxy reads
+ * a placeholder-shaped header value as "this request WOULD have carried a
+ * credential" — so with nothing left to resolve it against, every request to
+ * those destinations fails CLOSED (egressproxy.go), on a sandbox whose caller was
+ * told nothing changed.
+ *
+ * So the rollback pushes too, and the answer is only `true` when the host is
+ * KNOWN to hold the restored policy. A sandbox with no live TAP counts as
+ * converged: there is no applied policy to carry a stale placeholder, and the
+ * next fresh-TAP transition replays the restored rows like any other.
+ */
+export async function confirmRestoredPolicy(sandboxId: string): Promise<boolean> {
+  const t = await policyTarget(db, sandboxId).catch(() => null);
+  if (!t || t.deleted || t.state !== 'running' || !t.hostId || !t.pol) return true;
+  return await pushEffectivePolicy(sandboxId, POLICY_APPLY_WAIT_MS).catch(() => false);
+}
+
+/** What a caller is told when the compensating push could NOT be confirmed —
+ *  i.e. the sandbox's applied egress policy is in an unknown state and may still
+ *  carry a placeholder for a credential that no longer exists. Named once so the
+ *  bind path and the set-replace path say the same true thing. */
+export const UNKNOWN_POLICY_STATE_MESSAGE =
+  "the control plane could not confirm what egress policy this sandbox's host is enforcing — it may still be "
+  + 'carrying a transform rule for a credential that no longer exists, in which case requests to that destination '
+  + 'fail closed. Converge it by re-issuing this request, by re-applying the policy '
+  + '(POST /v1/sandboxes/:id/network), or by restarting the sandbox.';
 
 /**
  * How long, and how often, the arm-on-boot watcher waits for a sandbox to reach
@@ -777,7 +840,7 @@ export const handle = (fn: (c: any) => Promise<Response>) => async (c: any): Pro
   try {
     return await fn(c);
   } catch (e: any) {
-    if (e instanceof SecretInputError) return c.json({ error: e.message, code: e.code }, e.status);
+    if (e instanceof SecretInputError) return c.json({ error: e.message, code: e.code, ...(e.detail ?? {}) }, e.status);
     const dup = uniqueViolation(e);
     if (dup) return c.json(dup, 409);
     throw e;
@@ -1026,17 +1089,40 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!applied) {
         // Undo, so a caller never holds a binding the datapath is not carrying.
         // Revoking rather than deleting keeps the row as evidence, and the epoch
-        // bump on the way out makes the host re-lease and drop it. There is no
-        // policy to un-write: removing the row removes the rule.
-        await db.transaction(async (tx) => {
-          await tx.update(sandboxSecretBindings)
-            .set({ revokedAt: new Date() })
-            .where(eq(sandboxSecretBindings.id, out.binding.id));
-          await bumpSecretsEpoch(tx, [sandboxId]);
-        }).catch(() => {});
+        // bump on the way out makes the host re-lease and drop it.
+        //
+        // Removing the row does remove the RULE — from the next derivation. It
+        // does not remove it from whatever the host is enforcing right now: a
+        // failed push is as likely to be a TIMEOUT as a refusal, and a command
+        // the control plane stopped waiting for still runs. So the row rollback
+        // is followed by a compensating push, and the answer distinguishes "the
+        // sandbox is as it was" from "we do not know what it is" rather than
+        // asserting the first. See confirmRestoredPolicy.
+        //
+        // The rollback error is NOT swallowed: a rollback that itself failed is
+        // the one case where the caller holds a binding nothing agreed to, and
+        // silently reporting it as "nothing was attached" is how it stays
+        // invisible.
+        let restored = true;
+        try {
+          await db.transaction(async (tx) => {
+            await tx.update(sandboxSecretBindings)
+              .set({ revokedAt: new Date() })
+              .where(eq(sandboxSecretBindings.id, out.binding.id));
+            await bumpSecretsEpoch(tx, [sandboxId]);
+          });
+        } catch (e: any) {
+          restored = false;
+          console.error(`[secrets] rolling back bind ${out.binding.id} on ${sandboxId} FAILED: ${e?.message ?? e}`);
+        }
+        if (restored) restored = await confirmRestoredPolicy(sandboxId);
+
         return c.json({
-          error: 'the host did not accept the policy this binding needs; nothing was attached',
+          error: restored
+            ? 'the host did not accept the policy this binding needs; nothing was attached'
+            : `the host did not accept the policy this binding needs. ${UNKNOWN_POLICY_STATE_MESSAGE}`,
           code: 'policy_apply_failed',
+          restored,
         }, 503);
       }
     } else if (out.hostId && LEASEABLE_SANDBOX_STATES.has(out.state)) {
