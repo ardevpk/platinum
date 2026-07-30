@@ -42,6 +42,7 @@ const FOREIGN_CALLS: Record<string, Record<string, unknown>> = {
   sandbox_unexpose: { sandbox_id: B, port: 8080 },
   sandbox_revoke_exposure: { sandbox_id: B, token: 'tok' },
   sandbox_set_egress: { sandbox_id: B, policy: { action: 'block_all' } },
+  secret_bind: { sandbox_id: B, secret: 'stripe', env_name: 'STRIPE' },
 };
 
 describe('T2 confinement', () => {
@@ -121,8 +122,9 @@ describe('T2 confinement', () => {
     expect(names).toContain('sandbox_unexpose');
     expect(names).toContain('sandbox_revoke_exposure');
     expect(names).toContain('sandbox_set_egress');
-    // Confined = 17 minus create/delete = 15.
-    expect(names.length).toBe(15);
+    expect(names).not.toContain('secret_delete'); // revokes bindings org-wide → escapes the scope
+    // Confined = 22 minus create/delete/secret_delete = 19.
+    expect(names.length).toBe(19);
     await close();
   });
 

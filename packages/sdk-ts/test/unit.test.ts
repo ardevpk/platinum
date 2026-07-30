@@ -580,6 +580,38 @@ describe('secrets', () => {
     expect(u.revoked_at).toBe('2026-07-29T01:00:00.000Z');
   });
 
+  test('update sends name — a rename is reachable through the SDK', async () => {
+    const { dn, calls } = client(() => json(200, { ...SECRET, name: 'stripe-live' }));
+    const s = await dn.secrets.update('sec_01J', { name: 'stripe-live', description: 'd' });
+    expect(calls[0].method).toBe('PATCH');
+    expect(JSON.parse(calls[0].body!)).toEqual({ name: 'stripe-live', description: 'd' });
+    expect(s.name).toBe('stripe-live');
+  });
+
+  // The unbind `warning` is the ONLY signal that the revoke left the sandbox's
+  // datapath failing closed. A projection that drops it turns a broken egress
+  // policy into a silent success.
+  test('unbind carries `warning` through, and omits the key when there is none', async () => {
+    const WARNING = 'the credential is revoked, but the host did not accept the updated egress policy — '
+      + 'requests from this sandbox to that hostname will fail closed until the policy is re-applied';
+    const warned = client(() => json(200, { ...BINDING, revoked_at: '2026-07-29T01:00:00.000Z', warning: WARNING }));
+    const u = await warned.dn.secrets.unbind('sb_01J');
+    expect(u.warning).toBe(WARNING);
+
+    const clean = client(() => json(200, { ...BINDING, revoked_at: '2026-07-29T01:00:00.000Z' }));
+    const c = await clean.dn.secrets.unbind('sb_01J');
+    expect(c.warning).toBeUndefined();
+    expect('warning' in c).toBe(false);
+
+    // An empty string is not a warning — it must not read as truthy-adjacent.
+    const blank = client(() => json(200, { ...BINDING, warning: '' }));
+    expect('warning' in (await blank.dn.secrets.unbind('sb_01J'))).toBe(false);
+
+    // bind() shares the projection and simply never sees the field.
+    const bound = client(() => json(201, BINDING));
+    expect('warning' in (await bound.dn.secrets.bind({ sandbox_id: 'sbx_1', secret: 'a', env_name: 'A' }))).toBe(false);
+  });
+
   test('ids are encoded into ONE path segment', async () => {
     const { dn, calls } = client(() => json(200, SECRET));
     await dn.secrets.get('sec_x/../sandboxes');

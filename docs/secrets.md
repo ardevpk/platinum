@@ -99,7 +99,7 @@ client.secrets.update(secret["id"], allow=["api.stripe.com", "files.stripe.com"]
 ```
 
 ```bash
-pt api PATCH /v1/secrets/$SEC -d '{"allow":["api.stripe.com","files.stripe.com"]}'
+pt secret update $SEC --allow api.stripe.com,files.stripe.com
 ```
 
 ## Rotate a value
@@ -139,6 +139,8 @@ pt secret rm $SEC
 
 Both bump the sandbox's secret generation, and the host drops the credential on its next lease.
 
+> **An unbind can carry a `warning`.** The revoke always lands. Re-pushing the sandbox's egress policy afterwards is best effort, and when the host rejects it the dead transform rule stays in the applied policy: every request from that sandbox to the allowed hostname then fails closed. The clients surface it — `warning` on the returned binding, printed as a warning by `pt secret unbind`. Re-apply the policy (`POST /v1/sandboxes/:id/network`, or restart the sandbox) to clear it.
+
 ## From the dashboard
 
 The **Secrets** panel, under Developers, performs every operation on this page. It cannot show you a value, because no surface can.
@@ -166,7 +168,7 @@ The guest cannot read the value. Everything below follows from that being the on
 | HTTPS only | A transform on port 80 is refused with `426 Upgrade Required`. The request is never sent unarmed, and the value never crosses a plaintext connection. |
 | Headers only | The value goes into the headers you name. There is no substitution in a request body, a query string, or a URL path. |
 | Unlimited use | A bound sandbox can spend the credential as often as it likes against any allowed host. That is what binding means, and no quota changes it. |
-| Response scrubbing | Responses on a bound sandbox are scanned for the value. `on_echo: block` (the default) refuses the response with `502`; `redact` replaces the bytes. |
+| Response scrubbing | Responses on a bound sandbox are scanned for the value, in the status line, the headers and the body. `on_echo: block` (the default) refuses the response with `502` when the echo is in the **status line or a header** — nothing has reached the guest yet, so it can still be a clean refusal. An echo in the **body** cannot be a `502`: the headers are already on the wire. The proxy drops the buffered output and ends the stream with no chunked terminator, so the guest gets a truncated, unusable response and a closed connection. `redact` replaces the bytes with the literal token `[pt-secret-redacted]` — a constant length, so it does not publish the value's length. |
 | Allowlist edits | Anyone who can edit `allow` or `headers` can read the value. Both need `secrets:use` as well as `secrets:write`. |
 | Audit | Create, update, rotate, bind, unbind and delete are all in the [audit log](audit.md). The value is not, anywhere. |
 
@@ -180,7 +182,7 @@ A sandbox with a binding also runs under stricter proxy rules, because a respons
 | `Accept-Encoding` | Forced to `identity`; compressed responses are not available. |
 | `Upgrade`, `TE` | Dropped. No WebSocket or protocol switch to an allowed host. |
 | `ETag`, `Content-MD5`, `Digest`, cloud checksum headers | Stripped from the response. Each is a hash of bytes taken before scrubbing. |
-| `1xx` responses | Refused. |
+| `1xx` responses **from the origin** | Refused: an informational response on a connection carrying a credential is a hard failure, not something to relay. This is about the ORIGIN. The guest still gets a `100 Continue` when it sends `Expect: 100-continue` — the proxy strips the `Expect` (so no origin can be drawn into sending a `1xx`) and generates the `100` itself, so the guest never stalls waiting for one. |
 
 ## Use Basic Auth
 
@@ -234,7 +236,7 @@ Managing secrets is owner and admin only. Members with `secrets:read` can list m
 | `create({ name, value, allow, headers, description?, on_echo? })` | Store a credential; returns metadata |
 | `list({ limit?, cursor? })` | `{ items, total, cursor }` |
 | `get(id)` | Metadata plus this secret's live bindings |
-| `update(id, { description?, allow?, headers?, on_echo? })` | Edit metadata or the routing decision |
+| `update(id, { name?, description?, allow?, headers?, on_echo? })` | Rename, edit the description, or change the routing decision |
 | `rotate(id, value)` | New value, same bindings |
 | `delete(id)` | Revoke every binding and erase the value |
 | `bind({ sandbox_id, secret, env_name })` | Let one sandbox spend it |
@@ -245,11 +247,10 @@ Managing secrets is owner and admin only. Members with `secrets:read` can list m
 | `pt secret create <name> --allow h1,h2 --header a,b [--description d] [--on-echo block\|redact]` | Store a secret. The value comes from a hidden prompt or stdin, never a flag. |
 | `pt secret list [--limit n] [--cursor c]` | List secrets (metadata only). |
 | `pt secret get <id>` | One secret and its live bindings. |
+| `pt secret update <id> [--name n] [--description d] [--allow h1,h2] [--header a,b] [--on-echo block\|redact]` | Edit metadata or the routing decision. Takes no value — a new value is `rotate`. |
 | `pt secret rotate <id>` | New value from a hidden prompt or stdin. |
 | `pt secret rm <id>` | Delete: revokes every binding, erases the value. |
 | `pt secret bind <secret> --sandbox <id> --env-name <NAME>` | Bind a secret to a sandbox. |
-| `pt secret unbind <bindingId>` | Revoke one binding. |
-
-Editing `allow` or `headers` has no dedicated command. Use `pt api PATCH /v1/secrets/<id>`.
+| `pt secret unbind <bindingId>` | Revoke one binding. Prints a warning if the host refused the updated policy. |
 
 The Python client mirrors this surface with snake_case names, and `platinum.aio` mirrors it again with `await`. See the [TypeScript SDK](sdk/typescript.md) and [Python SDK](sdk/python.md).

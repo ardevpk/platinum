@@ -288,17 +288,33 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: { value: { type: 'string', maxLength: 4096 } },
     required: ['value'],
   },
-  'POST /v1/secrets/bindings': {
-    type: 'object',
-    description: 'Authorize one sandbox to spend one secret. Requires the `secrets:use` scope.',
-    properties: {
-      sandbox_id: { type: 'string' },
-      secret_id: { type: 'string', description: 'Secret id, or pass `secret` with the name instead.' },
-      secret: { type: 'string' },
-      env_name: { type: 'string' },
-    },
-    required: ['sandbox_id', 'env_name'],
-  },
+  // Naming the secret is a real one-of, expressed as a two-variant body rather
+  // than left to prose: `secret_id` (the id) or `secret` (the name). Written as
+  // two WHOLE variants so codegen emits a usable union — sibling `properties` +
+  // a bare `anyOf: [{required:[…]}]` degrades to `unknown` in the generated TS.
+  //
+  // `anyOf`, not `oneOf`: the handler resolves `secret_id ?? secret`, so a body
+  // carrying both is accepted (the id wins) and `oneOf` — exactly one variant —
+  // would reject a request the server honours. What is actually required is that
+  // AT LEAST one of the two is present.
+  'POST /v1/secrets/bindings': (() => {
+    const base = (secretKey: 'secret_id' | 'secret'): JSON => ({
+      type: 'object',
+      properties: {
+        sandbox_id: { type: 'string' },
+        env_name: { type: 'string', description: 'Uppercase identity for this binding: ^[A-Z_][A-Z0-9_]{0,63}$.' },
+        [secretKey]: secretKey === 'secret_id'
+          ? { type: 'string', description: 'Secret id (sec_…). Wins if `secret` is sent too.' }
+          : { type: 'string', description: 'Secret NAME — the alternative to `secret_id`.' },
+      },
+      required: ['sandbox_id', 'env_name', secretKey],
+    });
+    return {
+      description: 'Authorize one sandbox to spend one secret. Requires the `secrets:use` scope. '
+        + 'Name the secret with EITHER `secret_id` (its id) OR `secret` (its name); at least one is required.',
+      anyOf: [base('secret_id'), base('secret')],
+    };
+  })(),
 };
 
 // ── responses: "METHOD path" -> { status -> schema } ──
@@ -376,11 +392,11 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     '200': {
       type: 'object',
       properties: {
-        rows: { type: 'array', items: ref('Secret') },
-        next_cursor: { type: ['string', 'null'], description: 'Pass as ?cursor= for the next page. null on the last page.' },
-        limit: { type: 'integer' },
+        items: { type: 'array', items: ref('Secret') },
+        total: { type: 'integer', description: 'Live secrets in the whole org, NOT the page — it does not count down as you page.' },
+        cursor: { type: ['string', 'null'], description: 'Pass as ?cursor= for the next page. null on the last page.' },
       },
-      required: ['rows', 'next_cursor'],
+      required: ['items', 'total', 'cursor'],
     },
   },
   'GET /v1/secrets/{id}': {
@@ -402,7 +418,29 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
   },
   'POST /v1/secrets/bindings': { '201': ref('SecretBinding') },
-  'DELETE /v1/secrets/bindings/{id}': { '200': ref('SecretBinding') },
+  // The revoke ALWAYS succeeds when this returns 200; `warning` says the host
+  // refused the re-pushed egress policy, which leaves the sandbox's requests to
+  // the allowed hostname failing CLOSED (503) until it is re-applied. It is on
+  // the response schema so generated clients keep it — a client that drops it
+  // reports a broken datapath as a clean success.
+  'DELETE /v1/secrets/bindings/{id}': {
+    '200': {
+      allOf: [
+        ref('SecretBinding'),
+        {
+          type: 'object',
+          properties: {
+            warning: {
+              type: 'string',
+              description: 'Present ONLY when the binding was revoked but the host rejected the updated egress policy. '
+                + 'Requests from that sandbox to the allowed hostname fail closed until the policy is re-applied '
+                + '(POST /v1/sandboxes/{id}/network, or the next start).',
+            },
+          },
+        },
+      ],
+    },
+  },
   'GET /v1/templates': { '200': { type: 'array', items: ref('TemplateInfo') } },
   'GET /v1/regions': { '200': { type: 'array', items: ref('Region') } },
   'GET /v1/me': { '200': ref('Identity') },

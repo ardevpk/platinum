@@ -757,7 +757,20 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SecretBinding"
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SecretBinding"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "warning": {
+                          "type": "string",
+                          "description": "Present ONLY when the binding was revoked but the host rejected the updated egress policy. Requests from that sandbox to the allowed hostname fail closed until the policy is re-applied (POST /v1/sandboxes/{id}/network, or the next start)."
+                        }
+                      }
+                    }
+                  ]
                 }
               }
             }
@@ -1576,26 +1589,28 @@
                 "schema": {
                   "type": "object",
                   "properties": {
-                    "rows": {
+                    "items": {
                       "type": "array",
                       "items": {
                         "$ref": "#/components/schemas/Secret"
                       }
                     },
-                    "next_cursor": {
+                    "total": {
+                      "type": "integer",
+                      "description": "Live secrets in the whole org, NOT the page — it does not count down as you page."
+                    },
+                    "cursor": {
                       "type": [
                         "string",
                         "null"
                       ],
                       "description": "Pass as ?cursor= for the next page. null on the last page."
-                    },
-                    "limit": {
-                      "type": "integer"
                     }
                   },
                   "required": [
-                    "rows",
-                    "next_cursor"
+                    "items",
+                    "total",
+                    "cursor"
                   ]
                 }
               }
@@ -2004,26 +2019,50 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object",
-                "description": "Authorize one sandbox to spend one secret. Requires the `secrets:use` scope.",
-                "properties": {
-                  "sandbox_id": {
-                    "type": "string"
+                "description": "Authorize one sandbox to spend one secret. Requires the `secrets:use` scope. Name the secret with EITHER `secret_id` (its id) OR `secret` (its name); at least one is required.",
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "sandbox_id": {
+                        "type": "string"
+                      },
+                      "env_name": {
+                        "type": "string",
+                        "description": "Uppercase identity for this binding: ^[A-Z_][A-Z0-9_]{0,63}$."
+                      },
+                      "secret_id": {
+                        "type": "string",
+                        "description": "Secret id (sec_…). Wins if `secret` is sent too."
+                      }
+                    },
+                    "required": [
+                      "sandbox_id",
+                      "env_name",
+                      "secret_id"
+                    ]
                   },
-                  "secret_id": {
-                    "type": "string",
-                    "description": "Secret id, or pass `secret` with the name instead."
-                  },
-                  "secret": {
-                    "type": "string"
-                  },
-                  "env_name": {
-                    "type": "string"
+                  {
+                    "type": "object",
+                    "properties": {
+                      "sandbox_id": {
+                        "type": "string"
+                      },
+                      "env_name": {
+                        "type": "string",
+                        "description": "Uppercase identity for this binding: ^[A-Z_][A-Z0-9_]{0,63}$."
+                      },
+                      "secret": {
+                        "type": "string",
+                        "description": "Secret NAME — the alternative to `secret_id`."
+                      }
+                    },
+                    "required": [
+                      "sandbox_id",
+                      "env_name",
+                      "secret"
+                    ]
                   }
-                },
-                "required": [
-                  "sandbox_id",
-                  "env_name"
                 ]
               }
             }

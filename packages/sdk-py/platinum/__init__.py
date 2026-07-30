@@ -579,7 +579,7 @@ def _to_secret(raw: Any) -> dict[str, Any]:
 
 def _to_binding(raw: Any) -> dict[str, Any]:
     r = raw if isinstance(raw, dict) else {}
-    return {
+    out = {
         "id": _str(r.get("id")),
         "sandbox_id": _str(r.get("sandbox_id")),
         "secret_id": _str(r.get("secret_id")),
@@ -587,13 +587,20 @@ def _to_binding(raw: Any) -> dict[str, Any]:
         "created_at": _str_or_none(r.get("created_at")),
         "revoked_at": _str_or_none(r.get("revoked_at")),
     }
+    # Carried through, not dropped: an unbind's ``warning`` is the ONLY signal
+    # that the datapath was left failing closed. Absent on a clean call, so the
+    # key stays off the dict rather than becoming an empty string nobody checks.
+    warning = r.get("warning")
+    if isinstance(warning, str) and warning:
+        out["warning"] = warning
+    return out
 
 
 def _to_secret_page(raw: Any) -> dict[str, Any]:
     r = raw if isinstance(raw, dict) else {}
-    # `rows`/`next_cursor` is what the API answers today; `items`/`cursor` is
-    # the documented contract. Accept both so a rename on either side is not an
-    # outage.
+    # `items`/`total`/`cursor` is what the API answers and what the spec
+    # documents. `rows`/`next_cursor` is accepted as a legacy alias so an older
+    # control plane (or a rename on either side) is not an outage.
     rows = r.get("items") if isinstance(r.get("items"), list) else r.get("rows")
     cursor = r.get("cursor") if r.get("cursor") is not None else r.get("next_cursor")
     return {
@@ -659,15 +666,20 @@ class _Secrets:
         out["bindings"] = [_to_binding(b) for b in bindings] if isinstance(bindings, list) else []
         return out
 
-    def update(self, secret_id: str, *, description: Optional[str] = None,
+    def update(self, secret_id: str, *, name: Optional[str] = None,
+               description: Optional[str] = None,
                allow: Optional[List[str]] = None, headers: Optional[List[str]] = None,
                on_echo: Optional[str] = None) -> dict[str, Any]:
-        """PATCH /v1/secrets/:id — edit description or the routing decision.
+        """PATCH /v1/secrets/:id — rename, edit the description, or change the
+        routing decision.
 
-        Editing ``allow``/``headers``/``on_echo`` reseals the value at a new
-        generation and needs ``secrets:use`` on top of ``secrets:write``.
+        ``name``/``description`` are plain metadata. Editing ``allow``/
+        ``headers``/``on_echo`` reseals the value at a new generation and needs
+        ``secrets:use`` on top of ``secrets:write``.
         """
         body: Dict[str, Any] = {}
+        if name is not None:
+            body["name"] = name
         if description is not None:
             body["description"] = description
         if allow is not None:
@@ -701,7 +713,13 @@ class _Secrets:
 
     def unbind(self, binding_id: str) -> dict[str, Any]:
         """DELETE /v1/secrets/bindings/:id — revoke one binding. The host
-        zeroizes the credential on its next lease."""
+        zeroizes the credential on its next lease.
+
+        CHECK ``["warning"]`` ON THE RESULT. It is present when the revoke
+        landed but the host rejected the re-pushed egress policy: the sandbox's
+        requests to the allowed hostname then fail closed until the policy is
+        re-applied. A binding dict carrying ``warning`` was NOT a clean unbind.
+        """
         return _to_binding(self._c.request(
             "DELETE", f"/v1/secrets/bindings/{_secret_path(binding_id)}"))
 

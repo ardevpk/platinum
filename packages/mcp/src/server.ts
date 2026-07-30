@@ -6,8 +6,12 @@
 // mount each call buildServer() for a fresh instance over shared tool code.
 //
 // Design rules (see MCP-BUILDOUT.md):
-// - Task-shaped tools, 11 total, three groups (sandbox / fs / exec). No git.
-// - Every API call goes through @platinum-dev/sdk — no raw fetch in here.
+// - Task-shaped tools, grouped (sandbox / fs / exec / secrets). No git.
+// - Every API call goes through @platinum-dev/sdk — no raw fetch in here. For
+//   the secrets tools that is load-bearing, not stylistic: the SDK's projection
+//   is what guarantees a credential can never come back out (see the block
+//   comment above the secrets group, which also says what is deliberately
+//   NOT exposed there and why).
 // - Every text payload is capped with SIGNPOSTED truncation (output.ts).
 // - Errors are prescriptive (errors.ts); 429/402 explicitly say "do not retry".
 // - sandbox_id is optional on exec tools (reuse-or-create, defaultSandbox.ts)
@@ -46,7 +50,7 @@ export const DEFAULT_PERMISSIONS: Permission[] = ['read', 'exec', 'write'];
 export const SANDBOX_BOUND_TOOLS: string[] = [
   'run_command', 'run_code', 'fs_read', 'fs_write', 'fs_list', 'fs_search', 'fs_stat',
   'fs_mkdir', 'fs_delete', 'sandbox_expose', 'sandbox_unexpose', 'sandbox_revoke_exposure',
-  'sandbox_set_egress',
+  'sandbox_set_egress', 'secret_bind',
 ];
 
 export interface BuildServerOpts {
@@ -231,9 +235,12 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   const pinned = confined ?? opts.pinnedSandboxId;
   /** manage tools register only when granted AND (for create/delete) when NOT
    *  confined: creation escapes the scope, and deleting the confined box bricks
-   *  the session — both belong to the operator, not the agent. */
+   *  the session — both belong to the operator, not the agent. secret_delete is
+   *  in the same class: it revokes EVERY binding org-wide, so it reaches boxes
+   *  the confined session is not allowed to touch. */
+  const CONFINEMENT_EXCLUDED = new Set(['sandbox_create', 'sandbox_delete', 'secret_delete']);
   const canRegister = (p: Permission, tool: string) =>
-    enabled(p) && !(confined && (tool === 'sandbox_create' || tool === 'sandbox_delete'));
+    enabled(p) && !(confined && CONFINEMENT_EXCLUDED.has(tool));
 
   // ── target resolution ────────────────────────────────────────────────────
   // ONE centralized resolver every sandbox-bound tool calls as its FIRST await.
@@ -1242,6 +1249,285 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       };
     } catch (e) {
       return toolError(e, sandbox_id);
+    }
+  });
+
+  // ═══ Org secrets ═════════════════════════════════════════════════════════
+  //
+  // A secret is an org credential the sandbox NEVER holds: the host's egress
+  // proxy writes the value into the headers you named, on HTTPS only, for the
+  // exact hostnames on the allowlist. Nothing in the guest can read it, and no
+  // endpoint returns it. These tools go through client.secrets, so the SDK's
+  // explicit projection ("a raw response body is never handed back") is
+  // INHERITED here rather than reimplemented — if a future server ever put a
+  // `value` in a secrets response, it would stop in toSecret()/toBinding()
+  // instead of landing in the model's context.
+  //
+  // WHAT IS DELIBERATELY NOT EXPOSED, and why — do not "complete the API" here:
+  //
+  //   secret_create, secret_rotate — both take the PLAINTEXT VALUE as a tool
+  //     argument. A tool argument is not a private channel: it lands in the
+  //     model's context, in the conversation transcript, in the MCP client's
+  //     request log, and in whatever telemetry that client ships. That is the
+  //     exact disclosure the CLI's stdin-only rule (no --value, ever: shell
+  //     history, `ps`, CI logs) exists to prevent, and an agent tool is a
+  //     strictly worse channel than a shell. Storing a value stays a human
+  //     action: `printf %s "$KEY" | pt secret create …`.
+  //
+  //   secret_update — editing `allow` / `headers` IS disclosure by design:
+  //     add a host you control, spend the credential against it once, and you
+  //     have read it out. The control plane says so structurally by demanding
+  //     `secrets:use` ON TOP OF `secrets:write` for exactly those fields. An
+  //     agent that can widen an allowlist can exfiltrate every secret bound to
+  //     any box it can run code in, so this belongs to a human with the panel
+  //     or the CLI, not to a tool call.
+  //
+  // What IS exposed is the metadata + wiring surface an agent legitimately
+  // needs: see what exists (secret_list / secret_get, metadata only), attach
+  // and detach one from a sandbox (secret_bind / secret_unbind), and remove one
+  // entirely (secret_delete). Reads are `read`; the three mutations are `manage`
+  // (opt-in), matching the sandbox lifecycle tools.
+
+  /** Metadata row for one secret. No `value`, no `placeholder` — not here, not
+   *  on the wire, not anywhere. */
+  const secretRowShape = {
+    id: z.string(), name: z.string(), description: z.string().nullable(),
+    current_gen: z.number().int(), allow: z.array(z.string()), headers: z.array(z.string()),
+    on_echo: z.string(), created_at: z.string().nullable(), last_used_at: z.string().nullable(),
+  };
+  type SecretRowOut = {
+    id: string; name: string; description: string | null; current_gen: number;
+    allow: string[]; headers: string[]; on_echo: string;
+    created_at: string | null; last_used_at: string | null;
+  };
+  const secretRow = (s: {
+    id: string; name: string; description: string | null; current_gen: number;
+    allow: string[]; headers: string[]; on_echo: string;
+    created_at: string | null; last_used_at: string | null;
+  }): SecretRowOut => ({
+    id: s.id, name: s.name, description: s.description, current_gen: s.current_gen,
+    allow: s.allow, headers: s.headers, on_echo: s.on_echo,
+    created_at: s.created_at, last_used_at: s.last_used_at,
+  });
+  const secretLine = (s: SecretRowOut) =>
+    `${s.name.padEnd(24)} ${s.id}  gen ${s.current_gen}  →${s.allow.join(',') || '-'}  `
+    + `hdr:${s.headers.join(',') || '-'}  on_echo:${s.on_echo}`;
+
+  if (enabled('read')) server.registerTool('secret_list', {
+    title: 'List org secrets',
+    description:
+      "List your org's secrets — METADATA ONLY. A secret's value is never returned by any endpoint "
+      + 'to anyone, so this shows names, ids, the exact hostnames the value may be sent to (allow), '
+      + 'the request headers it is written into, and the current generation. Use it to find the '
+      + 'secret id/name to pass to secret_bind. Cursor-paginated: pass the returned cursor back for '
+      + 'the next page. To CREATE or ROTATE a secret, a human runs the CLI '
+      + "(`printf %s \"$KEY\" | pt secret create …`) — the value must never travel as a tool argument.",
+    inputSchema: {
+      limit: z.number().int().min(1).max(200).default(50).describe('Page size (server caps at 200).'),
+      cursor: z.string().min(1).max(128).optional().describe('Cursor from a previous secret_list result.'),
+    },
+    outputSchema: {
+      secrets: z.array(z.object(secretRowShape)),
+      shown: z.number().int(),
+      total: z.number().int().nullable().describe('Live secrets in the whole org, not this page.'),
+      cursor: z.string().nullable(),
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ limit, cursor }) => {
+    try {
+      const page = await client.secrets.list({ limit, cursor });
+      const capped = capList(page.items.map(secretRow), 200);
+      const head: string[] = [];
+      if (capped.truncated) head.push(`[showing 200 of ${capped.total} returned rows]`);
+      if (page.cursor) head.push(`[more pages — re-call with cursor="${page.cursor}"]`);
+      const lines = capped.items.map(secretLine);
+      return {
+        content: [text([...head, ...(lines.length ? lines : ['(no secrets)'])].join('\n'))],
+        structuredContent: {
+          secrets: capped.items, shown: capped.items.length,
+          total: page.total, cursor: page.cursor,
+        },
+      };
+    } catch (e) {
+      return errResult(e);
+    }
+  });
+
+  if (enabled('read')) server.registerTool('secret_get', {
+    title: 'Get one secret',
+    description:
+      'Show one secret by id — METADATA plus its live bindings (which sandboxes may spend it, and '
+      + 'under which env_name). The value is NOT part of this result and cannot be obtained through '
+      + 'any tool. Use it to find the binding_id that secret_unbind takes, and to check the allowlist '
+      + 'before binding a sandbox to it.',
+    inputSchema: {
+      secret_id: z.string().min(1).max(128).describe('Secret id (sec_…) from secret_list.'),
+    },
+    outputSchema: {
+      ...secretRowShape,
+      bindings: z.array(z.object({
+        binding_id: z.string(), sandbox_id: z.string(), env_name: z.string(),
+        created_at: z.string().nullable(),
+      })),
+      bindings_shown: z.number().int(),
+      bindings_total: z.number().int(),
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ secret_id }) => {
+    try {
+      const s = await client.secrets.get(secret_id);
+      const notes: string[] = [];
+      // Confinement: sandbox_list already refuses to enumerate the org, and a
+      // binding list is an enumeration of OTHER sandboxes by another name. Show
+      // only the confined box's bindings so a confined session cannot discover
+      // (and then secret_unbind) a binding that belongs to somebody else's box.
+      let bindings = s.bindings;
+      if (confined) {
+        const mine = bindings.filter((b) => b.sandbox_id === confined);
+        if (mine.length !== bindings.length) {
+          notes.push(`confined to sandbox ${confined} — bindings for other sandboxes are hidden`);
+        }
+        bindings = mine;
+      }
+      const capped = capList(bindings.map((b) => ({
+        binding_id: b.id, sandbox_id: b.sandbox_id, env_name: b.env_name, created_at: b.created_at,
+      })), 200);
+      const head = notes.map((n) => `[${n}]`);
+      if (capped.truncated) head.push(`[showing 200 of ${capped.total} bindings]`);
+      const lines = capped.items.map((b) => `  ${b.binding_id}  ${b.sandbox_id}  ${b.env_name}`);
+      return {
+        content: [text([
+          ...head,
+          secretLine(secretRow(s)),
+          s.description ? `  ${s.description}` : '',
+          capped.items.length ? 'bindings (binding_id / sandbox / env_name):' : '(no live bindings)',
+          ...lines,
+        ].filter(Boolean).join('\n'))],
+        structuredContent: {
+          ...secretRow(s),
+          bindings: capped.items,
+          bindings_shown: capped.items.length,
+          bindings_total: capped.total,
+        },
+      };
+    } catch (e) {
+      return errResult(e);
+    }
+  });
+
+  if (enabled('manage')) server.registerTool('secret_bind', {
+    title: 'Bind a secret to a sandbox',
+    description:
+      'Authorize ONE sandbox to spend ONE secret. The sandbox still holds nothing: the host proxy '
+      + 'writes the value into the named headers on its outbound HTTPS requests to the allowed '
+      + 'hostnames. There is no env var and no placeholder inside the guest, so nothing in the '
+      + 'sandbox can read the credential — but anything running in it can SPEND the credential '
+      + 'against every host on the allowlist. Check that list with secret_get first.',
+    inputSchema: {
+      sandbox_id: z.string().min(1).max(128).describe('Sandbox that will be allowed to spend the secret.'),
+      secret: z.string().min(1).max(128).describe('Secret id (sec_…) or its name — from secret_list.'),
+      env_name: z.string().regex(/^[A-Z_][A-Z0-9_]{0,63}$/, 'uppercase identifier, e.g. STRIPE')
+        .describe('Identity for this binding (uppercase, e.g. STRIPE). NOT exported into the guest environment.'),
+    },
+    outputSchema: {
+      binding_id: z.string(), sandbox_id: z.string(), secret_id: z.string(), env_name: z.string(),
+    },
+    // Grants a real credential to a real VM that talks to the internet.
+    annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ sandbox_id, secret, env_name }) => {
+    const notes: string[] = [];
+    try {
+      // Confinement gate FIRST, before any SDK call: binding a credential to a
+      // foreign box is exactly the escape confinement exists to stop.
+      const { id } = await resolveSandbox(sandbox_id, 'net', notes);
+      const b = await client.secrets.bind({ sandbox_id: id, secret, env_name });
+      const head = notes.map((n) => `[${n}]`);
+      return {
+        content: [text([...head,
+          `bound secret ${b.secret_id} to sandbox ${b.sandbox_id} as ${b.env_name} (binding ${b.id})`,
+          'the sandbox holds nothing — the proxy writes the value onto its outbound requests to the allowed hosts',
+        ].join('\n'))],
+        structuredContent: {
+          binding_id: b.id, sandbox_id: b.sandbox_id, secret_id: b.secret_id, env_name: b.env_name,
+        },
+      };
+    } catch (e) {
+      return toolError(e, sandbox_id);
+    }
+  });
+
+  if (enabled('manage')) server.registerTool('secret_unbind', {
+    title: 'Revoke a secret binding',
+    description:
+      'Revoke ONE binding by binding_id (from secret_get): the sandbox can no longer spend that '
+      + 'secret and the host zeroizes the credential on its next lease. IMPORTANT: the result may '
+      + 'carry a warning — the revoke always lands, but if the host rejects the updated egress '
+      + 'policy, every request from that sandbox to the allowed hostname then FAILS CLOSED until the '
+      + 'policy is re-applied (sandbox_set_egress, or a restart). Treat a warning as work still to do.',
+    inputSchema: {
+      binding_id: z.string().min(1).max(128).describe('Binding id (sb_…) — from secret_get.'),
+    },
+    outputSchema: {
+      binding_id: z.string(), sandbox_id: z.string(), env_name: z.string(),
+      revoked: z.boolean(),
+      warning: z.string().nullable().describe('Non-null = the sandbox is now failing closed to the allowed hostname.'),
+    },
+    annotations: { destructiveHint: true, idempotentHint: false },
+  }, async ({ binding_id }) => {
+    try {
+      const b = await client.secrets.unbind(binding_id);
+      const lines: string[] = [];
+      // Lead with it. A warning here means a live datapath is broken; reporting
+      // it after the success line is how it gets skimmed past.
+      if (b.warning) lines.push(`[WARNING — the sandbox is now failing closed: ${b.warning}]`);
+      lines.push(`revoked binding ${b.id || binding_id}${b.sandbox_id ? ` on sandbox ${b.sandbox_id}` : ''}`
+        + ' — the credential is gone on the host\'s next lease');
+      return {
+        content: [text(lines.join('\n'))],
+        structuredContent: {
+          binding_id: b.id || binding_id, sandbox_id: b.sandbox_id, env_name: b.env_name,
+          revoked: true, warning: b.warning ?? null,
+        },
+      };
+    } catch (e) {
+      return errResult(e);
+    }
+  });
+
+  if (canRegister('manage', 'secret_delete')) server.registerTool('secret_delete', {
+    title: 'Delete a secret',
+    description:
+      'Delete one secret: revokes EVERY binding across the org and erases the stored value (the '
+      + 'ciphertext is overwritten, not merely flagged). Irreversible — the value cannot be read '
+      + 'back before or after, so a delete by mistake means the credential has to be re-supplied by '
+      + 'a human. Every sandbox that was spending it stops being able to. Use secret_get first to '
+      + 'see who is bound.',
+    inputSchema: {
+      secret_id: z.string().min(1).max(128).describe('Secret id (sec_…) from secret_list.'),
+    },
+    outputSchema: {
+      secret_id: z.string(), name: z.string(), deleted: z.boolean(), value_erased: z.boolean(),
+    },
+    annotations: { destructiveHint: true, idempotentHint: true },
+  }, async ({ secret_id }) => {
+    try {
+      const r = await client.secrets.delete(secret_id);
+      return {
+        content: [text(`deleted secret ${r.name || r.id} (${r.id}) — every binding revoked, `
+          + `stored value ${r.value_erased ? 'erased' : 'NOT reported as erased'}`)],
+        structuredContent: {
+          secret_id: r.id, name: r.name, deleted: r.deleted, value_erased: r.value_erased,
+        },
+      };
+    } catch (e) {
+      // An already-deleted secret is idempotent success, mirroring sandbox_delete.
+      if (e instanceof NotFoundError) {
+        return {
+          content: [text(`[already gone]\ndeleted secret ${secret_id}`)],
+          structuredContent: { secret_id, name: '', deleted: true, value_erased: true },
+        };
+      }
+      return errResult(e);
     }
   });
 

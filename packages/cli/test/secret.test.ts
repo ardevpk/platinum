@@ -31,6 +31,12 @@ const BINDING = {
   id: 'sb_01JQXY7Z8Q0000000000000000', sandbox_id: 'sbx_1', secret_id: SECRET.id,
   env_name: 'STRIPE', created_at: '2026-07-29T00:00:00.000Z', revoked_at: null,
 };
+// An unbind whose revoke landed but whose policy re-push the host REFUSED. The
+// server sends this on the 200; a client that drops it reports a datapath that
+// now fails closed as a clean success.
+const WARN_BINDING_ID = 'sb_01JQXY7Z8Q000000000000WARN';
+const WARNING = 'the credential is revoked, but the host did not accept the updated egress policy — '
+  + 'requests from this sandbox to that hostname will fail closed until the policy is re-applied';
 
 let server: ReturnType<typeof Bun.serve>;
 let apiUrl = '';
@@ -40,9 +46,16 @@ beforeAll(() => {
     port: 0,
     fetch(req) {
       const p = new URL(req.url).pathname;
-      if (p.startsWith('/v1/secrets/bindings')) return Response.json({ ...BINDING, ...POISON });
+      if (p.startsWith('/v1/secrets/bindings')) {
+        const warn = p.endsWith(WARN_BINDING_ID) ? { warning: WARNING } : {};
+        return Response.json({ ...BINDING, ...POISON, ...warn });
+      }
+      if (req.method === 'PATCH') return Response.json({ ...SECRET, ...POISON, current_gen: 2 });
       if (p === '/v1/secrets' && req.method === 'GET') {
-        return Response.json({ rows: [{ ...SECRET, ...POISON }], next_cursor: null, limit: 50 });
+        // The REAL list shape the control plane sends: {items, total, cursor}.
+        // Serving the old {rows, next_cursor} double meant `pt secret list` was
+        // only ever exercised against a shape the server does not produce.
+        return Response.json({ items: [{ ...SECRET, ...POISON }], total: 1, cursor: null });
       }
       if (req.method === 'GET') {
         return Response.json({ ...SECRET, ...POISON, bindings: [{ ...BINDING, ...POISON }] });
@@ -134,6 +147,7 @@ describe('pt secret — a value can never come back out', () => {
     ['create', ['secret', 'create', 'stripe', '--allow', 'api.stripe.com', '--header', 'authorization'], 'sk_x\n'],
     ['list',   ['secret', 'list'], ''],
     ['get',    ['secret', 'get', SECRET.id], ''],
+    ['update', ['secret', 'update', SECRET.id, '--description', 'billing'], ''],
     ['rotate', ['secret', 'rotate', SECRET.id], 'sk_y\n'],
     ['rm',     ['secret', 'rm', SECRET.id], ''],
     ['bind',   ['secret', 'bind', 'stripe', '--sandbox', 'sbx_1', '--env-name', 'STRIPE'], ''],
@@ -152,6 +166,86 @@ describe('pt secret — a value can never come back out', () => {
       }
     });
   }
+});
+
+describe('pt secret unbind — a fail-closed datapath is not a success', () => {
+  test('a `warning` on the 200 is printed prominently and not as the ✓ line', async () => {
+    const r = await pt(['secret', 'unbind', WARN_BINDING_ID]);
+    expect(r.code).toBe(0);                       // the revoke DID land
+    expect(r.err).toContain('failing closed');    // ...but it is called out
+    expect(r.err).toContain('did not accept the updated egress policy');
+    expect(r.err).not.toContain('✓');             // never dressed up as clean
+  });
+
+  test('a clean unbind still prints the ✓ line and no warning', async () => {
+    const r = await pt(['secret', 'unbind', BINDING.id]);
+    expect(r.code).toBe(0);
+    expect(r.err).toContain('✓');
+    expect(r.err).not.toContain('failing closed');
+  });
+
+  test('the warning survives into -o json (the SDK does not project it away)', async () => {
+    const r = await pt(['secret', 'unbind', WARN_BINDING_ID, '-o', 'json']);
+    expect(r.code).toBe(0);
+    expect(JSON.parse(r.out).warning).toContain('fail closed');
+  });
+});
+
+describe('pt secret update — reachable, and still valueless', () => {
+  test('the subcommand exists and declares no value argument', () => {
+    const paths = leaves(secretCommand).map((l) => l.path);
+    expect(paths).toContain('secret update');
+    const args = Object.keys(leaves(secretCommand).find((l) => l.path === 'secret update')!.args);
+    expect(args).toContain('name');
+    expect(args).toContain('allow');
+    expect(args.some((a) => /^(value|val|secret[-_]?value)$/i.test(a))).toBe(false);
+  });
+
+  test('--value is refused here too', async () => {
+    const r = await pt(['secret', 'update', SECRET.id, '--value', LEAK]);
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain('is not a flag');
+    expect(r.err + r.out).not.toContain(LEAK);
+  });
+
+  test('an empty patch is refused rather than sent', async () => {
+    const r = await pt(['secret', 'update', SECRET.id]);
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain('nothing to update');
+  });
+
+  test('a wildcard --allow is refused before anything is sent', async () => {
+    const r = await pt(['secret', 'update', SECRET.id, '--allow', '*.stripe.com']);
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain('wildcard host');
+  });
+
+  test('--name reaches the wire as a rename', async () => {
+    const r = await pt(['secret', 'update', SECRET.id, '--name', 'stripe-live', '-o', 'json']);
+    expect(r.code).toBe(0);
+    expect(JSON.parse(r.out).id).toBe(SECRET.id);
+  });
+});
+
+describe('pt secret list — a bad --limit is refused, not silently defaulted', () => {
+  test('--limit abc errors instead of quietly asking for the default page', async () => {
+    const r = await pt(['secret', 'list', '--limit', 'abc']);
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain('--limit must be a positive whole number');
+  });
+
+  test('--limit 0 and a negative limit are refused too', async () => {
+    for (const bad of ['0', '-5', '1.5']) {
+      const r = await pt(['secret', 'list', '--limit', bad]);
+      expect(r.code, `--limit ${bad}`).not.toBe(0);
+    }
+  });
+
+  test('a good --limit still works and the real {items,total,cursor} shape renders', async () => {
+    const r = await pt(['secret', 'list', '--limit', '10']);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain('stripe');
+  });
 });
 
 describe('pt secret — allowlist hygiene', () => {

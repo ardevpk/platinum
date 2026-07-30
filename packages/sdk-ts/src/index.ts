@@ -229,6 +229,9 @@ export interface SecretSpec {
 /** PATCH body. `value` is deliberately absent: a new value is a rotation
  *  (`rotate()`), which keeps the placeholder stable. */
 export interface SecretPatch {
+  /** Rename. Org-unique, same rules as `SecretSpec.name`. Metadata only — a
+   *  rename does not reseal the value or bump the generation. */
+  name?:        string;
   description?: string;
   allow?:       string[];
   headers?:     string[];
@@ -266,6 +269,12 @@ export interface SecretBinding {
   env_name:   string;
   created_at: string | null;
   revoked_at: string | null;
+  /** Set by `unbind()` when the revoke SUCCEEDED but the host refused the
+   *  updated egress policy. The credential is gone either way; the dead
+   *  transform rule that stays behind makes every request from that sandbox to
+   *  the allowed hostname fail CLOSED (503) until the policy is re-applied.
+   *  Surface it — an unbind that returns this is not a clean success. */
+  warning?:   string;
 }
 
 export interface SecretPage {
@@ -336,6 +345,10 @@ function toBinding(raw: unknown): SecretBinding {
     env_name:   str(r.env_name),
     created_at: strOrNull(r.created_at),
     revoked_at: strOrNull(r.revoked_at),
+    // Carried through, not dropped: this is the ONLY signal that the datapath
+    // was left failing closed. Absent on a clean call, so the key stays off the
+    // object rather than becoming an empty string nobody checks.
+    ...(typeof r.warning === 'string' && r.warning !== '' ? { warning: r.warning } : {}),
   };
 }
 
@@ -348,9 +361,9 @@ function secretPath(id: string): string {
 
 function toSecretPage(raw: unknown): SecretPage {
   const r = (raw ?? {}) as Record<string, unknown>;
-  // `rows`/`next_cursor` is what the API answers today; `items`/`cursor` is the
-  // documented contract. Accept both so a rename on either side is not an
-  // outage.
+  // `items`/`total`/`cursor` is what the API answers and what the spec
+  // documents. `rows`/`next_cursor` is accepted as a legacy alias so an older
+  // control plane (or a rename on either side) is not an outage.
   const rows = Array.isArray(r.items) ? r.items : (Array.isArray(r.rows) ? r.rows : []);
   const cursor = r.cursor ?? r.next_cursor;
   return {
@@ -827,11 +840,13 @@ export class Platinum {
       const bindings = Array.isArray(raw?.bindings) ? raw.bindings.map(toBinding) : [];
       return { ...toSecret(raw), bindings };
     },
-    /** PATCH /v1/secrets/:id — edit description or the routing decision.
-     *  Editing `allow`/`headers`/`on_echo` reseals the value at a new
-     *  generation and needs `secrets:use` on top of `secrets:write`. */
+    /** PATCH /v1/secrets/:id — rename, edit the description, or change the
+     *  routing decision. Editing `allow`/`headers`/`on_echo` reseals the value
+     *  at a new generation and needs `secrets:use` on top of `secrets:write`;
+     *  `name`/`description` are plain metadata and need neither. */
     update: async (id: string, patch: SecretPatch): Promise<Secret> => {
       const body: Record<string, unknown> = {};
+      if (patch.name !== undefined) body.name = patch.name;
       if (patch.description !== undefined) body.description = patch.description;
       if (patch.allow !== undefined) body.allow = checkAllow(patch.allow);
       if (patch.headers !== undefined) body.headers = patch.headers;
@@ -858,7 +873,13 @@ export class Platinum {
         sandbox_id: spec.sandbox_id, secret: spec.secret, env_name: spec.env_name,
       })),
     /** DELETE /v1/secrets/bindings/:id — revoke one binding. The host zeroizes
-     *  the credential on its next lease. */
+     *  the credential on its next lease.
+     *
+     *  CHECK `.warning` ON THE RESULT. It is set when the revoke landed but the
+     *  host rejected the re-pushed egress policy: the sandbox's requests to the
+     *  allowed hostname then fail closed until the policy is re-applied
+     *  (`sandboxes.setEgressPolicy` / a restart). A truthy `warning` means the
+     *  unbind was NOT a clean success. */
     unbind: async (bindingId: string): Promise<SecretBinding> =>
       toBinding(await this.request('DELETE', `/v1/secrets/bindings/${secretPath(bindingId)}`)),
   };

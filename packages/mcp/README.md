@@ -1,6 +1,6 @@
 # @platinum-dev/mcp
 
-The Platinum MCP server — 17 task-shaped tools that let any MCP-capable agent
+The Platinum MCP server — 22 task-shaped tools that let any MCP-capable agent
 (Claude Code, Cursor, Windsurf, Claude Desktop) drive Platinum sandbox microVMs.
 Built on the official `@modelcontextprotocol/sdk` (pinned) over
 `@platinum-dev/sdk` — every call goes through the typed SDK client.
@@ -29,17 +29,40 @@ pt mcp init claude          # or: cursor | windsurf
 | `--confine-sandbox <id>` | HARD-lock every tool to one box: a foreign `sandbox_id` is rejected, `sandbox_create`/`sandbox_delete` are not registered (env: `PT_MCP_CONFINE_SANDBOX`) |
 | `--sandbox <id>` | Pin all default-sandbox tools to one box; never auto-creates (env: `PT_MCP_SANDBOX`) |
 
-## Tools (17)
+## Tools (22)
 
-Grouped by permission; a fresh `pt mcp init` grants `read,exec,write` (11 tools) and `manage` is opt-in.
+Grouped by permission; a fresh `pt mcp init` grants `read,exec,write` (13 tools) and `manage` is opt-in.
 
 **read** — `sandbox_list`, `template_list`, `fs_read` (offset/limit paging, `utf8`/`base64`),
-`fs_list`, `fs_search` (`mode: name` glob / `mode: content` regex), `fs_stat`
+`fs_list`, `fs_search` (`mode: name` glob / `mode: content` regex), `fs_stat`,
+`secret_list`, `secret_get` (both METADATA ONLY)
 **exec** — `run_command`, `run_code` (`python | node | bash | sh`)
 **write** — `fs_write` (5 MB cap), `fs_mkdir` (`mkdir -p`), `fs_delete` (`recurse` for non-empty)
 **manage** (opt-in) — `sandbox_create`, `sandbox_delete` (batch, 404 = already gone),
 `sandbox_expose` (returns the full preview URL), `sandbox_unexpose`, `sandbox_revoke_exposure`,
-`sandbox_set_egress` (`block_all`/`allow_only`/`block`/`allow_all`)
+`sandbox_set_egress` (`block_all`/`allow_only`/`block`/`allow_all`),
+`secret_bind`, `secret_unbind`, `secret_delete`
+
+### Org secrets: what is exposed, and what is not
+
+A secret is an org credential the sandbox never holds — the host's egress proxy writes it
+into the headers you named, on HTTPS only, for the exact hostnames on its allowlist. The
+value is not returned by any endpoint, and these tools go through `@platinum-dev/sdk`, so
+the SDK's "a raw response body is never handed back" projection is inherited here.
+
+Three operations are **deliberately absent**, and should stay absent:
+
+| Not a tool | Why |
+|---|---|
+| `secret_create`, `secret_rotate` | Both take the PLAINTEXT VALUE as an argument. A tool argument lands in the model's context, the transcript, and every MCP client log — a strictly worse channel than the shell history the CLI's stdin-only rule already refuses. Store a value as a human: `printf %s "$KEY" \| pt secret create …` |
+| `secret_update` | Editing `allow`/`headers` IS disclosure: add a host you control, spend the credential against it once, and you have read it out. The control plane says so by requiring `secrets:use` on top of `secrets:write` for exactly those fields. |
+
+`secret_unbind` can return a **warning**: the revoke always lands, but if the host rejects the
+updated egress policy the sandbox's requests to that hostname fail closed until it is
+re-applied. The tool leads with that warning rather than reporting a clean success.
+
+Under `--confine-sandbox`, `secret_delete` is not registered (it revokes bindings org-wide)
+and `secret_get` shows only the confined sandbox's bindings.
 
 Behavior agents get for free:
 
