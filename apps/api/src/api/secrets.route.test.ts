@@ -1148,6 +1148,45 @@ test('B3: unbind removes the placeholder from the next pushed payload', async ()
   expect(lastPush().proxy).toBe(false);   // nothing left needs TLS terminated
 });
 
+test('B3: DELETING the secret re-pushes too — the dead placeholder must leave the applied policy', async () => {
+  reset();
+  const id = await seedSecret();
+  const bind = await post('/bindings', { sandbox_id: 'sbx_H1', secret_id: id, env_name: 'STRIPE_KEY' });
+  expect(bind.status).toBe(201);
+  const ph = store.sandbox_secret_bindings[0].placeholder;
+  expect(pushedRule('api.stripe.com')!.headers.authorization).toBe(ph);
+
+  const before = pushes().length;
+  as(OWNER_A);
+  expect((await del(`/${id}`)).status).toBe(200);
+
+  // Delete revokes the bindings, erases the ciphertext and bumps the epoch — but
+  // it was the ONE mutation path that never re-pushed. The lease is gone while
+  // the APPLIED policy still carries the placeholder, and the proxy reads a
+  // placeholder-shaped header value as "this request WOULD have carried a
+  // credential": with nothing left to resolve it, every HTTPS request to that
+  // hostname fails CLOSED until the sandbox restarts. Unlike unbind there is no
+  // remaining binding anyone could remove to clear it.
+  //
+  // The re-push is unawaited (the deletion is done either way), so poll for it.
+  for (let i = 0; i < 60 && pushes().length === before; i++) await Bun.sleep(25);
+  expect(pushes().length, 'delete must re-push the effective policy').toBeGreaterThan(before);
+  expect(JSON.stringify(lastPush())).not.toContain(ph);
+  expect(pushedRule('api.stripe.com')).toBeUndefined();
+  expect(lastPush().proxy).toBe(false);        // nothing left needs TLS terminated
+  expect(lastPush().sandboxId).toBe('sbx_H1');
+});
+
+test('deleting a secret bound to a sandbox with no host pushes nothing (and does not hang)', async () => {
+  reset();
+  const id = await seedSecret();
+  expect((await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: id, env_name: 'K' })).status).toBe(201);
+  as(OWNER_A);
+  expect((await del(`/${id}`)).status).toBe(200);
+  await Bun.sleep(50);
+  expect(pushes().length).toBe(0);
+});
+
 test('B6: a tenant policy edit that clears rules cannot disarm a binding', async () => {
   reset();
   const a = await seedSecret({ name: 'stripe-a' });

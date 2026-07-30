@@ -1,7 +1,8 @@
 import { z } from 'zod';
-import { and, eq, inArray, isNull } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql as sqlExpr } from 'drizzle-orm';
 import { egressCidr } from './egressCidr';
 import { orgSecrets, sandboxSecretBindings } from '../orgSecrets/schema';
+import { isPlaceholder } from '../orgSecrets/placeholder';
 
 // Per-sandbox network policy — the E2B-shaped surface (allow_out / deny_out /
 // rules / allow_internet_access) normalized into ONE canonical wire shape the
@@ -317,13 +318,53 @@ export function toHostPayload(sandboxId: string, p: NetworkPolicy) {
   return { sandboxId, ...legacyView(p), ...p };
 }
 
-/** Read-back shape for GET /:id/network — E2B's vocabulary, not nft's. */
+/** What a CP-derived transform header reads as on the way out of the API. */
+export const REDACTED_SECRET_HEADER = '<org-secret>';
+
+/**
+ * One rule's headers, with any org-secret placeholder replaced by a marker.
+ *
+ * A placeholder is a BEARER CAPABILITY for its sandbox (orgSecrets/placeholder.ts):
+ * whatever can put bytes on that sandbox's egress can spend the credential it
+ * stands for. Every other surface already withholds it — `publicBinding` omits
+ * it because there is "no legitimate consumer", and orgSecrets/lease.ts refuses
+ * to put one in an audit row — but the read-back path rendered `r.headers`
+ * verbatim, so a `sandboxes:read` key could ask GET /:id/network for it. That
+ * includes the `sandbox:<id>`-scoped key handed to the agent INSIDE the box,
+ * which is the one principal the whole transform-only design exists to keep the
+ * credential away from.
+ *
+ * The host and the header NAME stay visible. The rule genuinely is in force, and
+ * a read-back that hid it would report a policy the sandbox is not running —
+ * which is the failure the derived rules were added to the read path to avoid.
+ * What is withheld is only the token itself, which no caller can author, replay
+ * or usefully hold.
+ *
+ * Returns the SAME object when nothing needed redacting, so the overwhelmingly
+ * common case (a sandbox with no binding) allocates nothing.
+ */
+function publicHeaders(headers: Record<string, string>): Record<string, string> {
+  let out: Record<string, string> | null = null;
+  for (const [name, value] of Object.entries(headers)) {
+    if (!isPlaceholder(value)) continue;
+    if (!out) out = { ...headers };
+    out[name] = REDACTED_SECRET_HEADER;
+  }
+  return out ?? headers;
+}
+
+/** Read-back shape for GET /:id/network — E2B's vocabulary, not nft's.
+ *
+ *  THE redaction point for CP-derived header values: both /:id/network call
+ *  sites (the GET, including its over-cap warning branch, and the POST's
+ *  answer-with-what-was-applied) go through here, so a third reader cannot be
+ *  added that forgets. */
 export function toPublicView(p: NetworkPolicy, appliedAt?: string) {
   return {
     allow_internet_access: !p.deny.includes(ALL_TRAFFIC),
     allow_out: [...p.allow, ...p.domains],
     deny_out: p.deny,
-    rules: Object.fromEntries(p.rules.map((r) => [r.host, [{ transform: { headers: r.headers } }]])),
+    rules: Object.fromEntries(p.rules.map((r) => [r.host, [{ transform: { headers: publicHeaders(r.headers) } }]])),
     proxy: p.proxy,
     applied_at: appliedAt,
   };
@@ -634,6 +675,92 @@ export function unplacedBindings(d: DerivedForSandbox): Array<{ bindingId: strin
 }
 
 /**
+ * Every hostname the live bindings on this sandbox need the policy to reach.
+ *
+ * The union across bindings, not one list per binding: the policy has to carry
+ * ALL of them, and the host's answer to one unreachable credential is to refuse
+ * the sandbox's whole lease anyway. Deduped and lowercased so the caller's
+ * message names each host once.
+ */
+export function boundSecretHosts(d: DerivedForSandbox): string[] {
+  const bound = new Set(d.bindings.map((b) => b.secretId));
+  const out = new Set<string>();
+  for (const s of d.secrets) {
+    if (!bound.has(s.id)) continue;
+    for (const h of s.allow ?? []) out.add(h.toLowerCase());
+  }
+  return [...out];
+}
+
+/**
+ * What is missing from `pol` before it can carry a credential for `allow`?
+ *
+ * Mirrors secretsPolicySupportsArming in
+ * hosts/host-agent/cmd/host-agent/egresssecrets.go. The host re-checks all of
+ * this and refuses to arm if it disagrees — that stays, because a validator
+ * that only exists on one side of an RPC is one bug from being no validator.
+ * This copy exists so the caller finds out at bind time, in words.
+ *
+ * `proxy` and the certificate authority are deliberately NOT listed: writing
+ * the transform rule turns both on by itself, so demanding them up front would
+ * refuse a bind we are about to make valid.
+ *
+ * Lives here rather than next to the bind handler because it has TWO callers
+ * that must ask the same question: bind (may this credential be attached?) and
+ * POST /v1/sandboxes/:id/network (may this policy edit stand while credentials
+ * are attached?). Only the first used to exist, and a policy edit could
+ * therefore disarm — permanently and silently — a credential only an org
+ * owner/admin could have armed.
+ */
+export function policyGapsForBinding(pol: NetworkPolicy | null, allow: string[]): string[] {
+  if (!pol) {
+    return ['this sandbox has no egress policy — set one with POST /v1/sandboxes/:id/network'];
+  }
+  const gaps: string[] = [];
+  if (!pol.deny.includes(ALL_TRAFFIC)) {
+    // Without this the policy is default-ALLOW, so the credential's host is
+    // reachable but so is everywhere else, and a domain allow-list means
+    // nothing. The host treats it the same way.
+    gaps.push(`the policy must deny '${ALL_TRAFFIC}' by default (add it to deny_out)`);
+  }
+  const domains = new Set(pol.domains.map((d) => d.toLowerCase()));
+  const absent = allow.filter((h) => !domains.has(h.toLowerCase()));
+  if (absent.length) {
+    // Reachability is the caller's to decide. Adding these silently would open
+    // egress they never asked us to open.
+    gaps.push(`add ${absent.join(', ')} to allow_out so the sandbox may reach ${absent.length > 1 ? 'them' : 'it'}`);
+  }
+  return gaps;
+}
+
+/**
+ * Serialize everything that computes and pushes one sandbox's egress policy.
+ *
+ * Take this FIRST in any transaction that will read the policy inputs
+ * (`sandboxes.metadata` + the live bindings) and then hand the result to a host,
+ * and hold it until that host has confirmed. Every such path is a
+ * read-modify-write across a host round trip, and without a common serializer
+ * they fail OPEN: POST /:id/network reads the old policy, pushes the new one,
+ * waits ~15s for the host and only then writes the row — so any pusher that
+ * read `metadata` inside that window (a bind's post-commit push, an unbind, the
+ * arm-on-boot watcher, a routing-edit re-push) re-derives from the OLD policy
+ * and hands the host the LOOSER one, after the new one was applied. The tenant
+ * is told 200 {ok:true}, the row stores the lockdown, and the datapath is still
+ * open. A row lock cannot close it, because the pushes that matter happen AFTER
+ * their transaction has committed and released one.
+ *
+ * Advisory rather than a row lock on purpose: it blocks only the other policy
+ * pushers for THIS sandbox. The heartbeat writer, the reconciler, billing and
+ * every reader of the row are untouched, so holding it across the host's apply
+ * costs one pooled connection per in-flight policy change and nothing else.
+ * hashtext collides only across unrelated sandboxes, and a collision costs one
+ * extra wait.
+ */
+export async function lockSandboxPolicy(tx: any, sandboxId: string): Promise<void> {
+  await tx.execute(sqlExpr`select pg_advisory_xact_lock(hashtext(${'sbx-policy:' + sandboxId}))`);
+}
+
+/**
  * The policy actually in force for `sandboxId`: `pol` with its binding-derived
  * transform rules merged in.
  *
@@ -648,6 +775,50 @@ export async function effectivePolicy(
 ): Promise<NetworkPolicy | null> {
   if (!pol) return null;                                   // nothing to merge onto
   return withDerivedRules(pol, await derivedRulesFor(dbOrTx, sandboxId));
+}
+
+/**
+ * The same composition, for the path that is about to REPLACE the tenant policy:
+ * the merged wire policy, or the reason the sandbox's live bindings will not
+ * survive `pol`.
+ *
+ * Separate from `effectivePolicy` because a replace has one more question to
+ * ask. `effectivePolicy` answers "what is in force?", which is a read; POST
+ * /v1/sandboxes/:id/network answers "may this become what is in force?", and a
+ * policy that no longer carries an attached credential is one the host will
+ * refuse to arm — while the derived rule still writes the placeholder, so every
+ * request to that hostname fails closed with nothing pointing back at the edit.
+ * Both questions are answered from ONE derive, so the caller pays the same two
+ * reads (one, when there is no binding) either way.
+ *
+ * Gaps are reported BEFORE the merge is attempted: "your policy stopped
+ * reaching api.stripe.com" is something a caller can act on, and it is the
+ * likelier cause when both that and a host ceiling are wrong at once.
+ *
+ * Throws PolicyCapError when the merge exceeds a host ceiling.
+ */
+export async function effectivePolicyForApply(
+  dbOrTx: any, sandboxId: string, pol: NetworkPolicy,
+): Promise<
+  { ok: true; wire: NetworkPolicy }
+  | { ok: false; bindings: number; hosts: string[]; missing: string[] }
+> {
+  const derived = (await derivedRulesForMany(dbOrTx, [sandboxId])).get(sandboxId)!;
+  // Keyed on the HOSTS, not on the binding count: a binding whose secret has
+  // been deleted contributes no host, because the lease chain drops it for the
+  // same reason (bindingEntitled) and the host will never ask the policy to
+  // carry it. Gating on the row count instead would refuse a perfectly legal
+  // policy edit on the strength of a binding that no longer resolves.
+  const hosts = boundSecretHosts(derived);
+  if (hosts.length > 0) {
+    const missing = policyGapsForBinding(pol, hosts);
+    if (missing.length) {
+      const live = new Set(derived.secrets.map((s) => s.id));
+      const bindings = derived.bindings.filter((b) => live.has(b.secretId)).length;
+      return { ok: false, bindings, hosts, missing };
+    }
+  }
+  return { ok: true, wire: withDerivedRules(pol, derived.rules) ?? pol };
 }
 
 /**
