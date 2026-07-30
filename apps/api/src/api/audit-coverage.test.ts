@@ -64,38 +64,28 @@ const EXEMPT: Record<string, string> = {
   'cluster.ts:POST:/hosts/providers/scaleway/provision': 'design-stage stub — returns 501/planned-shape, mutates nothing',
 };
 
-/** The remaining gap, as it stood on 2026-07-29 — a RATCHET, not a licence.
+/** apps.ts start/stop/restart are ONE-LINE DELEGATING handlers:
  *
- *  These routes should audit and do not. Fixing all of them in one change would
- *  be a large untested diff across billing, cluster and auth, so the list is
- *  recorded instead: the test fails if anything NEW joins it, and fails again
- *  once an entry starts auditing until it is deleted from here. The list may
- *  only shrink.
+ *      .post('/:id/stop', (c) => appSbxOp(c, 'stop'))
  *
- *  Ordered by what it costs to be blind to it: money, then host state, then
- *  identity, then delivery config. */
-const BASELINE = new Set<string>([
-  // Fleet mutations — draining or deleting a host moves customer workloads.
-  'providers.ts:POST:/providers',
-  'providers.ts:DELETE:/providers/:id',
-  'providers.ts:POST:/providers/:id/provision-host',
-  // Identity and membership.
-  'auth.ts:PATCH:/profile',
-  'auth.ts:POST:/orgs/switch',
-  'auth.ts:POST:/orgs/members/invite',
-  'auth.ts:POST:/orgs/invites/:id/decline',
-  // Where our events get delivered, and app lifecycle.
-  'webhooks.ts:POST:/',
-  'webhooks.ts:PATCH:/:id',
-  'webhooks.ts:DELETE:/:id',
-  'webhooks.ts:POST:/:id/test',
-  'webhooks.ts:POST:/:id/deliveries/:dlvId/retry',
-  'apps.ts:POST:/:id/start',
-  'apps.ts:POST:/:id/stop',
-  'apps.ts:POST:/:id/restart',
-  'admin.ts:POST:/templates/:id/capture',
-  'admin.ts:POST:/templates/:id/chunkify',
-]);
+ *  and appSbxOp audits `app.${op}` for all three. The scan reads a handler's own
+ *  body, so it cannot see through the delegation and reported them as gaps. They
+ *  are audited — listing them here records WHERE, so the next reader does not
+ *  re-investigate and does not "fix" them by adding a second audit call. */
+const AUDITED_VIA_HELPER: Record<string, string> = {
+  'apps.ts:POST:/:id/start': 'appSbxOp → audit(app.start)',
+  'apps.ts:POST:/:id/stop': 'appSbxOp → audit(app.stop)',
+  'apps.ts:POST:/:id/restart': 'appSbxOp → audit(app.restart)',
+};
+
+/** The remaining gap. EMPTY as of 2026-07-30 — every mutating route in this
+ *  directory now audits, or is listed above with the reason it does not need to.
+ *
+ *  It stays here on purpose. The ratchet reads "nothing may join this list",
+ *  which is a stronger and clearer statement than deleting the mechanism, and a
+ *  future route that cannot audit yet has an obvious place to be recorded
+ *  rather than quietly skipped. */
+const BASELINE = new Set<string>([]);
 
 /** Split a route file into (method, path, body) per mutating handler.
  *  Paren-matched from the route call itself, so it handles BOTH a block body
@@ -147,7 +137,8 @@ test('every mutating route audits itself', () => {
       const key = `${f}:${h.method}:${h.path}`;
       if (EXEMPT[key]) continue;
       if (/\b(audit|auditRaw|writeAudit)\s*\(/.test(h.body)) continue;
-      if (BASELINE.has(key)) continue;   // known gap, tracked below
+      if (AUDITED_VIA_HELPER[key]) continue;   // audited by a shared helper
+      if (BASELINE.has(key)) continue;         // known gap, tracked above
       missing.push(key);
     }
   }
@@ -174,6 +165,11 @@ test('the baseline only shrinks — a fixed route must be removed from it', () =
   // list keeps measuring the real remaining gap instead of drifting into
   // decoration.
   expect([...BASELINE].filter((k) => !stillMissing.has(k))).toEqual([]);
+  // And the helper list must stay honest the other way: if one of those
+  // handlers stops delegating, it is a real gap again.
+  for (const k of Object.keys(AUDITED_VIA_HELPER)) {
+    expect(stillMissing.has(k), `${k} no longer delegates — it must audit inline now`).toBe(true);
+  }
 });
 
 test('no exemption is stale — every key still names a real route', () => {
@@ -185,6 +181,7 @@ test('no exemption is stale — every key still names a real route', () => {
   // route to be added back under the same path.
   expect(Object.keys(EXEMPT).filter((k) => !live.has(k))).toEqual([]);
   expect([...BASELINE].filter((k) => !live.has(k))).toEqual([]);
+  expect(Object.keys(AUDITED_VIA_HELPER).filter((k) => !live.has(k))).toEqual([]);
 });
 
 test('the private-repo token never reaches the audit log', () => {

@@ -239,6 +239,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!dataUrl) {
       await db.delete(bauthUserAvatar).where(eq(bauthUserAvatar.userId, auth.userId));
       await db.update(bauthUser).set({ image: null, updatedAt: now }).where(eq(bauthUser.id, auth.userId));
+      await audit(c, 'auth.profile_updated', { resourceType: 'user', resourceId: auth.userId,
+        metadata: { field: 'image', cleared: true } });
       return c.json({ ok: true, image: null });
     }
 
@@ -262,6 +264,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       .onConflictDoUpdate({ target: bauthUserAvatar.userId, set: { contentType, data: bytes, updatedAt: now } });
     const url = `/v1/auth/users/${auth.userId}/avatar?v=${now.getTime()}`;
     await db.update(bauthUser).set({ image: url, updatedAt: now }).where(eq(bauthUser.id, auth.userId));
+    await audit(c, 'auth.profile_updated', { resourceType: 'user', resourceId: auth.userId,
+      metadata: { field: 'image', cleared: false } });
     return c.json({ ok: true, image: url });
   })
 
@@ -399,6 +403,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     await db.update(bauthSession).set({ activeOrganizationId: body.orgId })
       .where(eq(bauthSession.id, auth.sessionId));
+    await audit(c, 'auth.org_switched', { resourceType: 'org', resourceId: body.orgId,
+      metadata: { from: auth.orgId } });
     return c.json({ ok: true, orgId: body.orgId });
   })
 
@@ -735,6 +741,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // cap_reached
       return c.json({ error: `too many pending invites (max ${res.cap}) — revoke some first`, code: 'invite_cap_reached' }, 429);
     }
+    await audit(c, 'org.member_invited', { resourceType: 'invite', resourceId: res.id,
+      metadata: { email: res.email, role: res.role, deduped: !!res.deduped, emailed: res.emailed } });
     return c.json({
       id: res.id, email: res.email, role: res.role, expiresAt: res.expiresAt,
       acceptUrl: res.acceptUrl, emailed: res.emailed, emailSkipped: res.emailSkipped,
@@ -965,6 +973,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: `this invite is for ${inv.email} — sign in as that user to decline` }, 403);
     }
     await db.update(bauthInvitation).set({ status: 'rejected' }).where(eq(bauthInvitation.id, inv.id));
+    await audit(c, 'org.invite_declined', { resourceType: 'invite', resourceId: inv.id,
+      metadata: { email: inv.email, role: inv.role } });
     return c.json({ ok: true });
   })
 
