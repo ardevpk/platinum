@@ -691,6 +691,33 @@ async function lookupTemplate(key: string, auth: AuthCtx) {
   return row;
 }
 
+/**
+ * Drop every cached row for this sandbox, across org buckets.
+ *
+ * loadSbxCached serves a row for up to CACHE_TTL_MS, and NOTHING used to clear
+ * it on a write — the only sbxCache.delete was the size-bound eviction of
+ * already-expired entries. Prod 2026-07-30, sbx_01KYS327HKNPY1EVQZ8AJP2PY5:
+ *
+ *   08:47:21.633  sandbox.delete enqueued, row marked deleted
+ *   08:47:21.729  exec accepted 96ms later — read a STALE cached row that still
+ *                 said state='running', deleted_at=null, so the 404 guard passed
+ *   08:47:26.909  vsock dial fails, 5s burned:
+ *                 "connect: no such file or directory" — paged as an error
+ *
+ * The caller deserved an immediate 404; instead they got a 5s hang and an
+ * alert fired for a sandbox that was correctly deleted.
+ *
+ * Keys are org-scoped (see loadSbxCached — that scoping is a cross-tenant
+ * security property), so this sweeps by id suffix rather than guessing the
+ * bucket: a delete by an admin must also drop the owner's cached row. O(cache)
+ * per call, but writes are rare and exec is the hot path, so the cost lands on
+ * the right side.
+ */
+export function invalidateSbx(id: string): void {
+  const suffix = `:${id}`;
+  for (const k of sbxCache.keys()) if (k.endsWith(suffix)) sbxCache.delete(k);
+}
+
 async function loadSbxCached(c: any) {
   const auth = c.get('auth');
   const id = c.req.param('id');
@@ -2399,6 +2426,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'stopped') return c.json({ error: 'sandbox must be stopped to archive', state: sbx.state }, 409);
     await db.update(sandboxes).set({ state: 'archiving' }).where(eq(sandboxes.id, id));
+    invalidateSbx(id);
     await enqueueHostCommand({
       hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.archive',
       payload: { sandboxId: id },
@@ -2506,6 +2534,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       state: 'restoring',
       errorMessage: null,
     }).where(eq(sandboxes.id, id)));
+    invalidateSbx(id);
 
     await enqueueHostCommand({
       hostId: sched.hostId, sandboxId: id, op: 'sandbox.restore_from_backup',
@@ -2559,6 +2588,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // + N capacity releases on a single sandbox). Loser sees non-running → 409.
     const stopClaim = await db.execute(sqlExpr`UPDATE ${sandboxes} SET state='stopping' WHERE id=${id} AND state='running' RETURNING id`);
     if (!(stopClaim as any[]).length) return c.json({ error: 'stop already in progress', code: 'in_progress' }, 409);
+    invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
     await enqueueHostCommand({
       hostId: sbx.hostId!,
       sandboxId: id,
@@ -2617,6 +2647,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               OR (state = 'failed-start' AND started_at IS NOT NULL))
        RETURNING id`);
     if (!(claimed as any[]).length) return c.json({ error: 'start already in progress', code: 'in_progress' }, 409);
+    invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
 
     // If the sandbox's bytes live in S3 and no live LOCAL snapshot is trustworthy,
     // queue an unarchive first; chain start after.
@@ -2668,8 +2699,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
       if (targetHostId !== sbx.hostId) {
         await db.update(sandboxes).set({ hostId: targetHostId, state: 'unarchiving' }).where(eq(sandboxes.id, id));
+        invalidateSbx(id);
       } else {
         await db.update(sandboxes).set({ state: 'unarchiving' }).where(eq(sandboxes.id, id));
+        invalidateSbx(id);
       }
       const unCmd = await enqueueHostCommand({
         hostId: targetHostId, sandboxId: id, op: 'sandbox.unarchive',
@@ -2690,6 +2723,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const pv = await poolViolation(db, auth.orgId, fresh!.cpu, fresh!.ramMb, fresh!.diskGb, id);
       if (pv) {
         await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
+        invalidateSbx(id);
         return c.json({ error: `org resource pool exhausted — ${pv.used}/${pv.cap} ${pv.resource === 'cpu' ? 'vCPU' : pv.resource === 'disk_gb' ? 'GB disk' : 'MB RAM'} in use, starting this needs ${pv.adding} more. Stop some sandboxes or ask the operator to raise your tier.`, code: 'pool_exceeded', resource: pv.resource, used: pv.used, adding: pv.adding, cap: pv.cap }, 429);
       }
     }
@@ -2707,10 +2741,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // failed-start has intact disk and is startable, and an archived
         // sandbox that got here already unarchived successfully.
         await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
+        invalidateSbx(id);
         return c.json({ error: 'host saturated — cannot start sandbox right now', code: 'capacity', state: 'stopped' }, 503);
       }
     }
     await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, id));
+    invalidateSbx(id);
     // Carry snap_refs (CAS chunk manifests) so the host can fetch the rootfs +
     // memory snapshot from S3 when the local stop-snap dir is missing (host
     // restart lost the jaildir, a cleanup reaped it, or a cross-host land). Same
@@ -2830,6 +2866,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const ok = await reserveCapacity(sbx.hostId!, { cpu: newCpu, ramMb: newRam, diskGb: newDisk, gpus: sbx.gpus ?? 0 });
     if (!ok) {
       await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
+      invalidateSbx(id);
       return err(c, 503, 'capacity', `host saturated — cannot resize to ${newCpu}c/${newRam}m right now`);
     }
     // Persist the new size, then enqueue the cold boot. If anything here throws
@@ -2860,6 +2897,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     } catch (e: any) {
       await releaseCapacity(sbx.hostId!, newCpu, newRam, newDisk, sbx.gpus ?? 0).catch(() => {});
       await db.update(sandboxes).set({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, state: 'stopped' }).where(eq(sandboxes.id, id)).catch(() => {});
+      invalidateSbx(id);
       return err(c, 500, 'resize_failed', `could not enqueue resize: ${String(e?.message ?? e).slice(0, 200)}`);
     }
     await audit(auth, 'sandbox.resize', `${id} ${sbx.cpu}c/${sbx.ramMb}m/${sbx.diskGb}g -> ${newCpu}c/${newRam}m/${newDisk}g`, c);
@@ -3066,6 +3104,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!tpl) return c.json({ error: 'template missing' }, 500);
 
     await db.update(sandboxes).set({ state: 'resuming' }).where(eq(sandboxes.id, id));
+    invalidateSbx(id);
     await enqueueHostCommand({
       hostId: sbx.hostId!,
       sandboxId: id,
@@ -3327,6 +3366,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if ((sbx.metadata as any)?.pool) return c.json({ error: 'cannot pause pool VM' }, 409);
     const pauseClaim = await db.execute(sqlExpr`UPDATE ${sandboxes} SET state='stopping' WHERE id=${id} AND state='running' RETURNING id`);
     if (!(pauseClaim as any[]).length) return c.json({ error: 'pause already in progress', code: 'in_progress' }, 409);
+    invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
     await enqueueHostCommand({
       hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.stop',
       payload: { sandboxId: id },
@@ -3367,6 +3407,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        WHERE id = ${id} AND state IN ('stopped', 'archived') AND deleted_at IS NULL
        RETURNING id`);
     if (!(resumeClaim as any[]).length) return c.json({ error: 'resume already in progress', code: 'in_progress' }, 409);
+    invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
     if (sbx.state === 'archived') {
       // Same cross-host logic as /start above — re-pick a host via the
       // scheduler when the archive lives in S3, fall back to the original
@@ -3389,11 +3430,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         } catch {}
         if (targetHostId !== sbx.hostId) {
           await db.update(sandboxes).set({ hostId: targetHostId, state: 'unarchiving' }).where(eq(sandboxes.id, id));
+          invalidateSbx(id);
         } else {
           await db.update(sandboxes).set({ state: 'unarchiving' }).where(eq(sandboxes.id, id));
+          invalidateSbx(id);
         }
       } else {
         await db.update(sandboxes).set({ state: 'unarchiving' }).where(eq(sandboxes.id, id));
+        invalidateSbx(id);
       }
       const unCmd = await enqueueHostCommand({
         hostId: targetHostId, sandboxId: id, op: 'sandbox.unarchive',
@@ -3475,14 +3519,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         }
         if (sched && sched.hostId !== sbx.hostId) {
           await db.update(sandboxes).set({ state: 'migrating' }).where(eq(sandboxes.id, id));
+          invalidateSbx(id);
           (async () => {
             try {
               await migrateSandbox(id, { targetHostId: sched.hostId, keepStopped: true });
               await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, id));
+              invalidateSbx(id);
               await enqueueHostCommand({ hostId: sched.hostId, sandboxId: id, op: 'sandbox.start', payload: { sandboxId: id, ...egressPayload(id, sbx) } });
             } catch (e: any) {
               console.warn(`[resume] async migrate+start ${id}: ${e?.message ?? e}`);
               await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id)).catch(() => {});
+              invalidateSbx(id);
             }
           })();
           await audit(auth, 'sandbox.resume', id, c);
@@ -3492,6 +3539,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const [fresh] = await db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
     await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, id));
+    invalidateSbx(id);
     // Carry snap_refs into the start command. Lets the host-agent
     // fetch the rootfs + memory snapshot from S3 if the local
     // stop-snap dir is missing (e.g. after a host restart that lost
@@ -3746,6 +3794,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       RETURNING (SELECT state      FROM prev) AS prev_state,
                 (SELECT stopped_at FROM prev) AS prev_stopped_at
     `) as any[];
+    invalidateSbx(id);   // the 2026-07-30 case — see invalidateSbx()
     await audit(auth, 'sandbox.delete', id, c);
     // Terminal flush: bills the outstanding interval and stamps the watermark
     // finalized, so no later sampler cycle can bill this sandbox again. A box that
