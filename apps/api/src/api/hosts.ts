@@ -2561,7 +2561,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const sbxRows = ids.length ? await db.select({
       id: sandboxes.id, hostId: sandboxes.hostId, orgId: sandboxes.orgId,
       state: sandboxes.state, deletedAt: sandboxes.deletedAt, secretsEpoch: sandboxes.secretsEpoch,
+      secretsLeasedEpoch: sandboxes.secretsLeasedEpoch,
     }).from(sandboxes).where(and(eq(sandboxes.hostId, hostId), inArray(sandboxes.id, ids))) : [];
+    // Read alongside the row rather than folded into LeaseSandboxRow: planLease
+    // must not see it. The high-water mark is a REPORT of what the datapath
+    // holds, and letting the planner read it would turn an observation into an
+    // input to the decision it is observing.
+    const leasedEpochBefore = new Map<string, number>(
+      sbxRows.map((r) => [r.id, Number(r.secretsLeasedEpoch ?? 0)]),
+    );
     const sbxMap = new Map<string, LeaseSandboxRow>(sbxRows.map((r) => [r.id, {
       id: r.id, hostId: r.hostId, orgId: r.orgId, state: r.state,
       deletedAt: r.deletedAt, secretsEpoch: Number(r.secretsEpoch ?? 0),
@@ -2723,6 +2731,49 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           or(isNull(orgSecrets.lastUsedAt), lt(orgSecrets.lastUsedAt, staleBefore)),
         ))
         .catch((e: any) => console.warn(`[secrets] last_used_at stamp failed: ${e?.message ?? e}`));
+    }
+
+    // ── secrets_leased_epoch: what the DATAPATH holds, not what we want ──────
+    //
+    // sandboxes.secrets_epoch is the control plane's intent. This column is the
+    // acknowledgement, and the gap between them is the only honest answer to the
+    // question a developer actually has after attaching a credential — "is it
+    // live yet?". GET /v1/sandboxes/:id/secrets reports both; without this it
+    // could only ever say "the control plane thinks so", which is the same
+    // answer it would give for a sandbox whose host died an hour ago.
+    //
+    // Stamped for BOTH terminal verdicts. `unchanged` is not a no-op here: it
+    // means the host asserted the epoch it already holds and we agreed, which is
+    // exactly the acknowledgement being recorded — and it is the steady state,
+    // so excluding it would leave the column stuck one epoch behind forever.
+    // `denied` is excluded: nothing was handed over.
+    //
+    // ONLY WHEN IT CHANGES. A host re-leases every sandbox it holds roughly every
+    // 15s; an unconditional write would be a per-sandbox UPDATE storm on the hot
+    // path for a column that moves once per bind. The JS filter means the steady
+    // state issues ZERO statements, and the `<` in the WHERE keeps the mark
+    // monotone (never walked backwards by a stale or reordered lease) rather
+    // than trusting the read that produced the filter.
+    const advanced = items
+      .flatMap((i) => (i.status === 'denied' ? [] : [{ sandboxId: i.sandboxId, epoch: i.epoch }]))
+      .filter((i) => (leasedEpochBefore.get(i.sandboxId) ?? 0) < i.epoch);
+    if (advanced.length > 0) {
+      // Grouped by target epoch — in practice one group, because a batch that
+      // moved at all almost always moved one sandbox.
+      const byEpoch = new Map<number, string[]>();
+      for (const i of advanced) {
+        const list = byEpoch.get(i.epoch);
+        if (list) list.push(i.sandboxId); else byEpoch.set(i.epoch, [i.sandboxId]);
+      }
+      for (const [epoch, sbxIds] of byEpoch) {
+        await db.update(sandboxes)
+          .set({ secretsLeasedEpoch: epoch })
+          .where(and(inArray(sandboxes.id, sbxIds), lt(sandboxes.secretsLeasedEpoch, epoch)))
+          // Swallowed for the same reason last_used_at is: this is a reporting
+          // signal, and losing it must never cost a host the credentials it has
+          // already been handed.
+          .catch((e: any) => console.warn(`[secrets] leased-epoch stamp failed: ${e?.message ?? e}`));
+      }
     }
 
     // Binding ids and gens ONLY — never a value, a placeholder or a secret

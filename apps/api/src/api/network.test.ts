@@ -13,7 +13,7 @@ import {
   toPublicView, ALL_TRAFFIC, GUEST_RESOLVERS,
   storedPolicy, egressPayload, inheritedNetworkMetadata, toHostPayload,
   deriveRules, withDerivedRules, freeHeaderFor, unplacedBindings, PolicyCapError,
-  MAX_HEADERS_PER_HOST, MAX_RULE_HOSTS,
+  MAX_HEADERS_PER_HOST, MAX_RULE_HOSTS, MAX_DOMAINS, policyCapCode,
   REDACTED_SECRET_HEADER, boundSecretHosts, policyGapsForBinding, effectivePolicyForApply,
 } from './network';
 
@@ -350,6 +350,91 @@ describe('read-back view', () => {
     const p = ok({ network: { rules: { 'a.com': [{ transform: { headers: { 'X-H': 'v' } } }] } } });
     expect((toPublicView(p).rules as any)['a.com'][0].transform.headers).toBe(p.rules[0].headers);
   });
+
+  // ── owned / managed: the dashboard round trip ─────────────────────────────
+  //
+  // The top level reports what is IN FORCE, which now includes CP-derived
+  // domains AND CP-derived headers. A client that hydrated a form from those and
+  // POSTed them back froze the derived half into the tenant's own policy: the
+  // `<org-secret>` marker becomes a literal header value forever, and the
+  // secret's hostname stays reachable after the unbind. `owned` is the exact
+  // subset POST replaces, so hydrate-from-owned is a no-op by construction.
+  describe('owned / managed', () => {
+    const TENANT = ok({ network: {
+      allowOut: ['api.openai.com'], denyOut: [ALL_TRAFFIC],
+      rules: { 'api.openai.com': [{ transform: { headers: { 'X-Trace': 'on' } } }] },
+    } });
+    const EFF = withDerivedRules(TENANT, [{ host: 'api.stripe.com', headers: { authorization: PH } }], ['api.stripe.com'])!;
+
+    test('`owned` is exactly the tenant policy, with no derived domain and no derived header', () => {
+      const v = toPublicView(EFF, undefined, TENANT);
+      expect(v.owned).toEqual({
+        allow_internet_access: false,
+        allow_out: ['api.openai.com'],
+        deny_out: [ALL_TRAFFIC],
+        rules: { 'api.openai.com': [{ transform: { headers: { 'X-Trace': 'on' } } }] },
+      });
+      // The marker must NOT be in the writable half: the input schema refuses
+      // it, so a client that re-posted `owned` would get a 400 it cannot fix.
+      expect(JSON.stringify(v.owned)).not.toContain(REDACTED_SECRET_HEADER);
+      expect(JSON.stringify(v.owned)).not.toContain('pt_secret_');
+      expect(JSON.stringify(v.owned)).not.toContain('api.stripe.com');
+    });
+
+    test('re-posting `owned` reproduces the tenant policy byte-for-byte', () => {
+      const v = toPublicView(EFF, undefined, TENANT);
+      expect(normalizeNetwork({ network: {
+        allow_out: v.owned.allow_out, deny_out: v.owned.deny_out, rules: v.owned.rules as any,
+      } })).toEqual(TENANT);
+    });
+
+    test('`managed` names the derived delta and counts the credentials, never the rules', () => {
+      const v = toPublicView(EFF, undefined, TENANT);
+      expect(v.managed.allow_out).toEqual(['api.stripe.com']);
+      expect(v.managed.rules).toEqual({
+        'api.stripe.com': [{ transform: { headers: { authorization: REDACTED_SECRET_HEADER } } }],
+      });
+      expect(v.managed.bindings).toBe(1);
+      expect(JSON.stringify(v.managed)).not.toContain('pt_secret_');
+    });
+
+    test('one binding on two hosts is ONE credential, not two', () => {
+      const two = withDerivedRules(TENANT, [
+        { host: 'api.stripe.com', headers: { authorization: PH } },
+        { host: 'files.stripe.com', headers: { authorization: PH } },
+      ], ['api.stripe.com', 'files.stripe.com'])!;
+      const v = toPublicView(two, undefined, TENANT);
+      expect(v.managed.bindings).toBe(1);
+      expect(Object.keys(v.managed.rules)).toEqual(['api.stripe.com', 'files.stripe.com']);
+    });
+
+    test('a derived header that OVERRODE a tenant header leaves the tenant value in `owned`', () => {
+      const clashing = ok({ network: {
+        allowOut: ['api.stripe.com'], denyOut: [ALL_TRAFFIC],
+        rules: { 'api.stripe.com': [{ transform: { headers: { authorization: 'tenant-value' } } }] },
+      } });
+      const eff = withDerivedRules(clashing, [{ host: 'api.stripe.com', headers: { authorization: PH } }], ['api.stripe.com'])!;
+      const v = toPublicView(eff, undefined, clashing);
+      expect((v.owned.rules as any)['api.stripe.com'][0].transform.headers).toEqual({ authorization: 'tenant-value' });
+      expect((v.managed.rules as any)['api.stripe.com'][0].transform.headers)
+        .toEqual({ authorization: REDACTED_SECRET_HEADER });
+    });
+
+    test('no `owned` argument ⇒ the policy IS the tenant\'s, and `managed` is empty', () => {
+      const v = toPublicView(TENANT);
+      expect(v.owned.allow_out).toEqual(['api.openai.com']);
+      expect(v.managed).toEqual({
+        allow_out: [], rules: {}, reason: v.managed.reason, bindings: 0,
+      });
+    });
+
+    test('an old row still carrying a literal <org-secret> is stripped from `owned`, not echoed', () => {
+      // Written before the input schema refused the marker. Echoing it back into
+      // the writable half is how the corruption became permanent.
+      const dirty: any = { ...TENANT, rules: [{ host: 'a.com', headers: { authorization: REDACTED_SECRET_HEADER } }] };
+      expect(toPublicView(dirty, undefined, dirty).owned.rules).toEqual({});
+    });
+  });
 });
 
 // ── a policy REPLACE must not disarm an attached credential ─────────────────
@@ -390,17 +475,22 @@ describe('effectivePolicyForApply', () => {
     expect(r.ok).toBe(false);
     const bad = r as Exclude<typeof r, { ok: true }>;
     expect(bad.bindings).toBe(1);
+    // The hostname is still REPORTED (it is what the caller needs to know is at
+    // stake) but it is no longer one of the things they have to fix: the merge
+    // would have supplied it. The only remaining gap is the default verdict.
     expect(bad.hosts).toEqual(['api.stripe.com']);
     expect(bad.missing.join(' ')).toContain(ALL_TRAFFIC);
-    expect(bad.missing.join(' ')).toContain('api.stripe.com');
+    expect(bad.missing.length).toBe(1);
   });
 
-  test('keeping the deny but dropping the hostname is refused too', async () => {
+  test('keeping the deny but dropping the hostname is now ACCEPTED and merged', async () => {
+    // This was a refusal ("add api.stripe.com to allow_out"). Asking the caller
+    // to type a hostname the control plane already knows was the single worst
+    // thing about using this feature, so the merge supplies it instead.
     const elsewhere = ok({ network: { allowOut: ['api.openai.com'], denyOut: [ALL_TRAFFIC] } });
     const r = await effectivePolicyForApply(fakeDb(BINDING, SECRET), 'sbx_1', elsewhere);
-    expect(r.ok).toBe(false);
-    expect((r as any).missing.join(' ')).toContain('api.stripe.com');
-    expect((r as any).missing.join(' ')).not.toContain(ALL_TRAFFIC);
+    expect(r.ok).toBe(true);
+    expect((r as any).wire.domains).toEqual(['api.openai.com', 'api.stripe.com']);
   });
 
   test('a binding whose secret is deleted imposes nothing (the lease drops it too)', async () => {
@@ -420,8 +510,107 @@ describe('effectivePolicyForApply', () => {
   });
 
   test('policyGapsForBinding names the missing piece, and nothing when there is none', () => {
-    expect(policyGapsForBinding(CARRYING, ['api.stripe.com'])).toEqual([]);
-    expect(policyGapsForBinding(null, ['api.stripe.com'])[0]).toContain('/network');
+    expect(policyGapsForBinding(CARRYING)).toEqual([]);
+    expect(policyGapsForBinding(null)[0]).toContain('/network');
+  });
+
+  // ── the domains gap is GONE: the CP derives it ────────────────────────────
+  // It used to be the second half of policyGapsForBinding, and it meant a bind
+  // was refused until the caller had separately typed the hostname the control
+  // plane already knew. Now the merge adds it, so the only refusable state left
+  // is the default verdict.
+  test('a default-deny policy that does NOT name the host is no longer a gap', () => {
+    const elsewhere = ok({ network: { allowOut: ['api.openai.com'], denyOut: [ALL_TRAFFIC] } });
+    expect(policyGapsForBinding(elsewhere)).toEqual([]);
+  });
+
+  test('a policy naming a different host now MERGES the bound host in instead of being refused', async () => {
+    const elsewhere = ok({ network: { allowOut: ['api.openai.com'], denyOut: [ALL_TRAFFIC] } });
+    const r = await effectivePolicyForApply(fakeDb(BINDING, SECRET), 'sbx_1', elsewhere);
+    expect(r.ok).toBe(true);
+    const wire = (r as any).wire;
+    expect(wire.domains).toEqual(['api.openai.com', 'api.stripe.com']);
+    expect(wire.rules).toEqual([{ host: 'api.stripe.com', headers: { authorization: 'pt_secret_A' } }]);
+    // The tenant's stored policy is NOT mutated — only the wire copy carries it.
+    expect(elsewhere.domains).toEqual(['api.openai.com']);
+  });
+
+  test('dropping the default-deny is still REFUSED (the CP never cuts egress on its own)', async () => {
+    const open = ok({ allowInternetAccess: true });
+    const r = await effectivePolicyForApply(fakeDb(BINDING, SECRET), 'sbx_1', open);
+    expect(r.ok).toBe(false);
+    expect((r as any).missing.join(' ')).toContain(ALL_TRAFFIC);
+  });
+});
+
+// ── the derived-domain half, and the resolver that must ride with it ────────
+
+describe('derived domains', () => {
+  const LOCKED_NO_DOMAINS = normalizeNetwork({ allowInternetAccess: false })!;
+  const RULE = { host: 'api.stripe.com', headers: { authorization: 'pt_secret_A' } };
+
+  test('a bound host is merged into `domains` even when the tenant never named it', () => {
+    const p = withDerivedRules(LOCKED_NO_DOMAINS, [RULE], ['api.stripe.com'])!;
+    expect(p.domains).toEqual(['api.stripe.com']);
+    expect(p.deny).toEqual([ALL_TRAFFIC]);         // the tenant's verdict, untouched
+  });
+
+  test('THE silent failure: domains without resolvers deny :53, so allowDns is forced on', () => {
+    // A policy with domains and an empty allowDns is a default-deny chain with
+    // port 53 closed. The guest cannot resolve api.stripe.com, the request never
+    // leaves, the proxy never sees it, and the symptom is indistinguishable from
+    // "the secret does not work".
+    expect(LOCKED_NO_DOMAINS.allowDns).toEqual([]);            // the input state
+    const p = withDerivedRules(LOCKED_NO_DOMAINS, [RULE], ['api.stripe.com'])!;
+    expect(p.allowDns.length).toBeGreaterThan(0);
+    expect(p.allowDns).toEqual(GUEST_RESOLVERS);
+  });
+
+  test('a tenant that set its OWN resolvers keeps them (split-horizon DNS survives)', () => {
+    const own = { ...LOCKED_NO_DOMAINS, allowDns: ['10.0.0.53/32'] };
+    expect(withDerivedRules(own, [RULE], ['api.stripe.com'])!.allowDns).toEqual(['10.0.0.53/32']);
+  });
+
+  test('a host the tenant already allows is not duplicated', () => {
+    const both = ok({ network: { allowOut: ['api.stripe.com'], denyOut: [ALL_TRAFFIC] } });
+    expect(withDerivedRules(both, [RULE], ['API.Stripe.com'])!.domains).toEqual(['api.stripe.com']);
+  });
+
+  test('a bound host with no free header still gets its DOMAIN (unarmable beats unreachable)', () => {
+    // deriveRules drops a host whose headers are all claimed, so there is no
+    // rule — but the reachability half is still granted, because "unarmable" is
+    // a far cheaper thing to debug than "unarmable AND unreachable".
+    const p = withDerivedRules(LOCKED_NO_DOMAINS, [], ['api.stripe.com'])!;
+    expect(p.domains).toEqual(['api.stripe.com']);
+    expect(p.rules).toEqual([]);
+  });
+
+  test('over the domain ceiling it THROWS rather than shipping a policy the host rejects wholesale', () => {
+    const many = Array.from({ length: MAX_DOMAINS }, (_, i) => `d${i}.example.com`);
+    const full = ok({ network: { allowOut: many, denyOut: [ALL_TRAFFIC] } });
+    let err: any = null;
+    try { withDerivedRules(full, [RULE], ['api.stripe.com']); } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(PolicyCapError);
+    expect(err.cap).toBe('domains');
+    expect(err.limit).toBe(MAX_DOMAINS);
+    // Exactly at the ceiling is fine.
+    const nearly = ok({ network: { allowOut: many.slice(0, MAX_DOMAINS - 1), denyOut: [ALL_TRAFFIC] } });
+    expect(withDerivedRules(nearly, [RULE], ['api.stripe.com'])!.domains.length).toBe(MAX_DOMAINS);
+  });
+
+  test('a merge that would add domains under default-ALLOW throws (the host would refuse to arm)', () => {
+    const open = ok({ allowInternetAccess: true });
+    let err: any = null;
+    try { withDerivedRules(open, [RULE], ['api.stripe.com']); } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(PolicyCapError);
+    expect(err.cap).toBe('default_allow');
+    // Caught by every existing PolicyCapError handler rather than 500ing out of
+    // a read — that is why it is not its own class.
+    expect(policyCapCode(err.cap)).toBe('policy_cannot_carry_secret');
+  });
+
+  test('no bindings and no hosts ⇒ identity, so the replay stays byte-identical', () => {
+    expect(withDerivedRules(LOCKED_NO_DOMAINS, [], [])).toBe(LOCKED_NO_DOMAINS);
   });
 });
 

@@ -701,3 +701,75 @@ describe('last_used_at', () => {
     expect(stamps().length).toBe(0);
   });
 });
+
+// ===========================================================================
+// 6. a lease ACKNOWLEDGES the epoch it was handed — sandboxes.secrets_leased_epoch
+// ===========================================================================
+//
+// secrets_epoch is what the control plane WANTS armed. This column is what the
+// DATAPATH last asked for, and the gap between them is the only honest answer to
+// the question a developer has after attaching a credential: "is it live yet?".
+// Without it GET /v1/sandboxes/:id/secrets can only say "the control plane
+// thinks so" — which is the same answer it would give for a sandbox whose host
+// died an hour ago.
+describe('secrets_leased_epoch', () => {
+  const marks = () => updates.filter((u) => getTableName(u.table) === getTableName(sandboxes));
+
+  test('a lease records the epoch the host now holds', async () => {
+    armSealing();
+    bindOneSecret();
+    expect((await lease()).status).toBe(200);
+    const m = marks();
+    expect(m.length).toBe(1);
+    expect(m[0].values.secretsLeasedEpoch).toBe(4);      // bindOneSecret seeds secretsEpoch 4
+  });
+
+  test('a steady-state re-lease writes NOTHING — the mark only moves when it changes', async () => {
+    armSealing();
+    bindOneSecret();
+    store.sandboxes[0].secretsLeasedEpoch = 4;           // already acknowledged
+    expect((await lease()).status).toBe(200);
+    // A host re-leases every sandbox it holds roughly every 15s. An
+    // unconditional write here is a per-sandbox UPDATE storm on the hot path for
+    // a column that moves once per bind.
+    expect(marks().length).toBe(0);
+  });
+
+  test('`unchanged` acknowledges too — it is the steady state, not a no-op', async () => {
+    armSealing();
+    bindOneSecret();
+    // The host asserts the epoch it already holds and the CP agrees. That IS the
+    // acknowledgement; excluding it would leave the column one epoch behind
+    // forever, because the very next poll is `unchanged`.
+    expect((await lease({ sandboxIds: ['sbx_1'], have: { sbx_1: 4 } })).status).toBe(200);
+    expect(marks()[0]?.values.secretsLeasedEpoch).toBe(4);
+  });
+
+  test('a denied sandbox acknowledges nothing', async () => {
+    armSealing();
+    bindOneSecret();
+    store.sandboxes[0].hostId = 'host_OTHER';
+    expect((await lease()).status).toBe(200);
+    expect(marks().length).toBe(0);
+  });
+
+  test('the WHERE keeps the mark monotone, so a stale lease cannot walk it backwards', async () => {
+    armSealing();
+    bindOneSecret();
+    await lease();
+    const params: any[] = [];
+    const seen = new Set<any>();
+    const walk = (n: any) => {
+      if (!n || typeof n !== 'object' || seen.has(n)) return;
+      seen.add(n);
+      if (n instanceof Param) { params.push(n.value); return; }
+      for (const v of Object.values(n)) Array.isArray(v) ? v.forEach(walk) : walk(v);
+    };
+    walk(marks()[0].clause);
+    // The `<` predicate is in the statement, not only in the JS filter that
+    // produced it: the filter read a snapshot, the predicate is evaluated by the
+    // database at write time.
+    expect(params).toContain('sbx_1');
+    expect(params).toContain(4);
+  });
+});

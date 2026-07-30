@@ -513,6 +513,24 @@ export const sandboxes = pgTable('sandboxes', {
   // bindings have ever existed", which is also the correct value for every
   // sandbox that predates the feature.
   secretsEpoch: bigint('secrets_epoch', { mode: 'number' }).notNull().default(0),
+  // The HIGHEST secrets_epoch a host has actually leased for this sandbox.
+  //
+  // secretsEpoch above is what the control plane WANTS armed; this is what the
+  // datapath last asked for. They differ for exactly as long as it takes the
+  // holding host to notice — one lease cycle, ~15s — and the difference is the
+  // only honest answer to the question a developer actually has after attaching
+  // a credential: "is it live yet?". Without it GET /:id/secrets could only ever
+  // say "the control plane thinks so", which is the same answer it would give
+  // for a sandbox whose host has been unreachable for an hour.
+  //
+  // Written by the lease handler (api/hosts.ts) alongside the throttled
+  // last_used_at stamp, and ONLY when it moves — a host re-leases every sandbox
+  // roughly every 15s, so an unconditional write would be an UPDATE storm on the
+  // hot path. Never decremented: it is a high-water mark, so a host that briefly
+  // reports an older epoch cannot walk the reported state backwards.
+  // Default 0 matches secrets_epoch's default, so a sandbox that predates the
+  // feature reads as "nothing wanted, nothing leased" rather than as stale.
+  secretsLeasedEpoch: bigint('secrets_leased_epoch', { mode: 'number' }).notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   startedAt: timestamp('started_at', { withTimezone: true }),
   stoppedAt: timestamp('stopped_at', { withTimezone: true }),

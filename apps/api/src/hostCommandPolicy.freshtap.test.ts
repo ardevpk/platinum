@@ -367,16 +367,29 @@ describe('OP_TAP_CLASS is exhaustive and fails closed', () => {
       .filter((f) => needle.test(readFileSync(f, 'utf8')))
       .map((f) => f.slice(API_ROOT.length + 1)).sort();
 
-    // Defined in ONE file. secrets.ts is the only other caller, and it calls it
-    // to VALIDATE — a routing edit changes the derived rules of every sandbox the
-    // secret is bound to at once, and that whole fan-out has to be checked
-    // against the host ceilings before the edit commits. Anyone else wanting a
-    // merged policy asks for the composition (`effectivePolicy`) instead.
-    expect(namers(/withDerivedRules/)).toEqual(['src/api/network.ts', 'src/api/secrets.ts']);
-    // The composition (`effectivePolicy`) and the raw row read (`derivedRulesFor`)
-    // are the only sanctioned entry points, and only these files may use them.
+    // Defined in ONE file. Every other namer calls it to VALIDATE a change
+    // before it commits, never to compose a policy for pushing — anyone wanting
+    // the merged policy asks for the composition (`effectivePolicy`) instead:
+    //   secrets.ts        a routing edit changes the derived rules of EVERY
+    //                     sandbox the secret is bound to at once, and that whole
+    //                     fan-out has to be checked against the host ceilings
+    //                     before the edit commits.
+    //   sandboxSecrets.ts the declarative set-replace: the diff has to be proved
+    //                     expressible inside the transaction that wrote it, so a
+    //                     refusal rolls the whole replace back.
+    //   sandboxes.ts      create-with-secrets: the same proof, but BEFORE any
+    //                     row exists — a sandbox that boots holding a policy the
+    //                     host rejects wholesale fails every later start of that
+    //                     sandbox, not just the credential.
+    expect(namers(/withDerivedRules/)).toEqual([
+      'src/api/network.ts', 'src/api/sandboxSecrets.ts', 'src/api/sandboxes.ts', 'src/api/secrets.ts',
+    ]);
+    // The composition (`effectivePolicy`) and the raw row reads
+    // (`derivedRulesFor` / `derivedForSandbox`) are the only sanctioned entry
+    // points, and only these files may use them.
     expect(namers(/effectivePolicy/)).toEqual(['src/api/network.ts', 'src/api/sandboxes.ts', 'src/api/secrets.ts']);
-    expect(namers(/derivedRulesFor/)).toEqual(['src/api/network.ts', 'src/api/secrets.ts']);
+    expect(namers(/derivedRulesFor\b/)).toEqual(['src/api/network.ts', 'src/api/secrets.ts']);
+    expect(namers(/derivedForSandbox/)).toEqual(['src/api/network.ts', 'src/api/sandboxSecrets.ts']);
     // And nothing writes a CP-authored rule into a sandbox row any more: the
     // storing path is gone, so there is no second source of truth to drift.
     expect(namers(/withBindingRules/)).toEqual([]);

@@ -1,0 +1,759 @@
+// Org Secrets, addressed BY SANDBOX — the discovery + declarative-set surface.
+//
+// /v1/secrets owns the credential inventory (create, rotate, edit routing,
+// delete) and a pair of imperative bind/unbind calls keyed on a binding id.
+// Those stay exactly as they are: SDKs ship them, and this file adds nothing to
+// them and removes nothing from them.
+//
+// What lives HERE is the other half of the question, the one an agent runtime
+// actually asks:
+//
+//     GET    /v1/sandboxes/:id/secrets          what can this box spend, and is it live?
+//     PUT    /v1/sandboxes/:id/secrets          make the set be exactly this
+//     DELETE /v1/sandboxes/:id/secrets/:alias   drop one, by the name I gave it
+//
+// ── WHY A DECLARATIVE SET AND NOT MORE VERBS ───────────────────────────────
+// Attaching credentials is configuration, and configuration converges. A caller
+// that redeploys with three secrets should not have to diff against whatever the
+// box happens to hold, work out which two to bind and which one to unbind, and
+// get the ORDER right (unbind-then-bind and bind-then-unbind differ, because the
+// header a secret lands in is claimed first-come). PUT computes that diff from
+// the rows, in one transaction, with one epoch bump — so re-sending the same set
+// is genuinely a no-op rather than a re-mint that forces every armed host to
+// re-lease.
+//
+// ── THE AUTHORIZATION TRAP THIS FILE EXISTS INSIDE ─────────────────────────
+// api/secrets.ts is mounted at TOP-LEVEL /v1/secrets on purpose: sandboxesRoute
+// is mounted by four dispatch planes and two of them (the apps rollout loopback
+// and the apps route loopback) run NO scope gate at all, and requiredScope()
+// grades everything under /v1/sandboxes/… as `sandboxes:read|write`. So these
+// routes are reachable:
+//   * by a `sandbox:<id>` key — the credential handed to the agent INSIDE the
+//     box, which is the one principal the whole transform-only design exists to
+//     keep the credential away from, and
+//   * through a loopback that grades nothing at all.
+// Neither can be fixed by a path override (see requiredScope's own comment).
+// Therefore EVERY MUTATING HANDLER HERE re-runs the three checks api/secrets.ts
+// applies, in the same order and with the same bodies: keyringConfigured (503),
+// canManageSecrets (403 owner_admin_only), hasSecretsUse (403
+// insufficient_scope). A `sandbox:<id>` key fails the third — `secrets:use` is
+// implied by nothing except '*' and 'secrets:*' — so a box can never arm itself.
+//
+// The GET is deliberately NOT gated that way. It returns DESCRIPTORS ONLY: no
+// value, no placeholder, not even a redaction marker standing in for one. That
+// is the whole point of it — an agent that cannot find out whether its
+// credential is armed, and for which host, debugs a 503 from inside the box with
+// no information at all.
+
+import { Hono } from 'hono';
+import { ulid } from 'ulid';
+import { and, eq, inArray, isNull } from 'drizzle-orm';
+import { db } from '../db/client';
+import { sandboxes } from '../db/schema';
+import { orgSecrets, sandboxSecretBindings } from '../orgSecrets/schema';
+import { keyringConfigured } from '../orgSecrets/crypto';
+import { mint } from '../orgSecrets/placeholder';
+import { LEASEABLE_SANDBOX_STATES } from '../orgSecrets/lease';
+import {
+  boundSecretHosts, derivedForSandbox, lockSandboxPolicy, policyGapsForBinding,
+  storedPolicy, unplacedBindings, withDerivedRules, PolicyCapError, policyCapCode,
+  type DerivedForSandbox, type NetworkPolicy,
+} from './network';
+import {
+  MAX_BINDINGS_PER_SANDBOX, SecretInputError, armWhenRunning, bumpSecretsEpoch,
+  canManageSecrets, denyUnlessManager, handle, hasSecretsUse, isSecretId,
+  jsonBody, parseAlias, policyTarget, pushEffectivePolicy, POLICY_APPLY_WAIT_MS,
+  readAlias,
+} from './secrets';
+import { orgScope } from './_helpers';
+import { audit } from '../audit';
+import type { AuthCtx } from '../auth';
+
+// ---------------------------------------------------------------------------
+// The attach spec — ONE parser, shared with POST /v1/sandboxes
+// ---------------------------------------------------------------------------
+
+/** One requested attachment, after syntax validation but before the secret it
+ *  names has been resolved. `ref` is a secret id OR a secret name. */
+export type AttachSpec = {
+  ref: string;
+  /** Absent ⇒ default to the secret's own name once it is resolved. */
+  alias: string | null;
+  header: string | null;
+};
+
+/** A spec whose `ref` resolved to a live secret in the caller's org. */
+export type ResolvedAttach = {
+  spec: AttachSpec;
+  alias: string;
+  header: string | null;
+  secret: { id: string; name: string; allow: string[]; headers: string[]; currentGen: number; onEcho: string };
+};
+
+/**
+ * Parse the `secrets:` array both this file's PUT and POST /v1/sandboxes accept.
+ *
+ * Pure, and exported, because it is the whole of the request-shape contract and
+ * every one of its refusals is something a caller has to be able to hit in a
+ * test without a database.
+ *
+ * A bare string is the common case (`"secrets": ["stripe"]`) and means "this
+ * secret, under its own name, in whichever header it permits". The object form
+ * exists for the two things that cannot be defaulted: a second binding of the
+ * same secret shape under a different key, and an explicit header when two
+ * secrets compete for the same one on the same host.
+ *
+ * Refusals are ordered so the message names the first thing wrong with the
+ * REQUEST rather than the first thing wrong with the database — a duplicate
+ * alias is a typo the caller can see, while an unresolvable ref needs a query.
+ */
+export function parseAttachSpecs(raw: unknown, field = 'secrets'): AttachSpec[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw new SecretInputError(`${field} must be an array`);
+  if (raw.length > MAX_BINDINGS_PER_SANDBOX) {
+    throw new SecretInputError(
+      `a sandbox may hold at most ${MAX_BINDINGS_PER_SANDBOX} secret bindings (got ${raw.length})`,
+      'binding_limit',
+    );
+  }
+  const out: AttachSpec[] = [];
+  for (const entry of raw) {
+    if (typeof entry === 'string') {
+      if (entry.trim() === '') throw new SecretInputError(`${field}: empty entry`);
+      out.push({ ref: entry.trim(), alias: null, header: null });
+      continue;
+    }
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new SecretInputError(`${field}: every entry must be a secret id/name or an object`);
+    }
+    const e = entry as Record<string, unknown>;
+    const ref = e.secret ?? e.secret_id ?? e.secretId ?? e.name;
+    if (typeof ref !== 'string' || ref.trim() === '') {
+      throw new SecretInputError(`${field}: every entry needs a secret id or name`);
+    }
+    // readAlias is what makes `alias` / `env_name` / `envName` one field with
+    // three spellings — and makes two of them DISAGREEING a 400 rather than a
+    // silent precedence rule.
+    const aliasRaw = readAlias(e);
+    const header = e.header ?? e.header_name ?? e.headerName;
+    if (header !== undefined && header !== null && typeof header !== 'string') {
+      throw new SecretInputError(`${field}: header must be a string`);
+    }
+    out.push({
+      ref: ref.trim(),
+      alias: aliasRaw === undefined ? null : parseAlias(aliasRaw),
+      // Lowercased because HTTP field names are case-insensitive and the
+      // secret's `headers[]` is stored lowercased — comparing the two without
+      // normalizing would refuse `Authorization` as "not permitted".
+      header: header === undefined || header === null ? null : String(header).trim().toLowerCase(),
+    });
+  }
+  return out;
+}
+
+/**
+ * Resolve every spec against the org's live secrets in ONE query, then settle
+ * the rest in memory.
+ *
+ * One query rather than one per entry: a 16-entry set inside a create
+ * transaction is 16 round trips that all have to succeed before any capacity is
+ * reserved, and each of them is a lock-holding read on the hot path.
+ *
+ * Every refusal here is SYNCHRONOUS and fatal to the request that carried it. A
+ * sandbox that exists but cannot spend the credential it was created with is the
+ * exact failure this whole surface is meant to kill — so an unresolvable name
+ * fails the create rather than producing a box with a silently-missing secret.
+ */
+export async function resolveAttachSet(
+  dbOrTx: any, orgId: string, specs: readonly AttachSpec[],
+): Promise<ResolvedAttach[]> {
+  if (specs.length === 0) return [];
+  const refs: string[] = [...new Set(specs.map((s) => s.ref))];
+  // Ids and names share one namespace at the API (`isSecretId` decides which a
+  // ref is), so both columns are searched and matched back in memory. Each half
+  // is SKIPPED when its list is empty rather than padded with a sentinel: an
+  // empty ANY() binding is a version-dependent footgun (matches nothing, or
+  // errors) and every other query here guards it the same way.
+  const refIds = refs.filter((r) => isSecretId(r));
+  const refNames = refs.filter((r) => !isSecretId(r));
+  const byIdRows: Array<typeof orgSecrets.$inferSelect> = refIds.length
+    ? await dbOrTx.select().from(orgSecrets).where(and(
+        eq(orgSecrets.orgId, orgId),               // resolution is ALWAYS in-org
+        isNull(orgSecrets.deletedAt),
+        inArray(orgSecrets.id, refIds),
+      ))
+    : [];
+  const byNameRows: Array<typeof orgSecrets.$inferSelect> = refNames.length
+    ? await dbOrTx.select().from(orgSecrets).where(and(
+        eq(orgSecrets.orgId, orgId),
+        isNull(orgSecrets.deletedAt),
+        inArray(orgSecrets.name, refNames),
+      ))
+    : [];
+  const idMap = new Map(byIdRows.map((r) => [r.id, r]));
+  const nameMap = new Map(byNameRows.map((r) => [r.name, r]));
+
+  const out: ResolvedAttach[] = [];
+  const seenSecret = new Set<string>();
+  const seenAlias = new Set<string>();
+  for (const spec of specs) {
+    const row = isSecretId(spec.ref) ? idMap.get(spec.ref) : nameMap.get(spec.ref);
+    if (!row) {
+      throw new SecretInputError(`no such secret in this organization: ${JSON.stringify(spec.ref)}`, 'secret_not_found', 404);
+    }
+    if (seenSecret.has(row.id)) {
+      // Two bindings of ONE secret on one sandbox is never what the caller
+      // meant: the host substitutes each binding at most once per request, so
+      // the second one lands in a second header on the same hosts and every
+      // origin sees two copies of the same credential.
+      throw new SecretInputError(`secret ${JSON.stringify(spec.ref)} is listed twice`, 'duplicate_secret');
+    }
+    seenSecret.add(row.id);
+    const alias = spec.alias ?? row.name;
+    if (seenAlias.has(alias)) {
+      throw new SecretInputError(
+        `two entries resolve to the alias ${JSON.stringify(alias)} — give one of them an explicit alias`,
+        'alias_conflict',
+      );
+    }
+    seenAlias.add(alias);
+    const headers = (row.headers ?? []) as string[];
+    if (spec.header && !headers.includes(spec.header)) {
+      // The AAD binds `headers[]`, so a header outside it is a destination the
+      // ciphertext does not authorize. Refused here rather than at the derive,
+      // where it would silently read as "this binding has nowhere to land".
+      throw new SecretInputError(
+        `secret ${JSON.stringify(row.name)} may not be written into ${JSON.stringify(spec.header)} — it permits ${headers.join(', ')}`,
+        'header_not_permitted',
+      );
+    }
+    out.push({
+      spec, alias, header: spec.header,
+      secret: {
+        id: row.id, name: row.name, allow: (row.allow ?? []) as string[],
+        headers, currentGen: row.currentGen, onEcho: row.onEcho,
+      },
+    });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// The read model
+// ---------------------------------------------------------------------------
+
+/** Is this credential in force on the datapath, on its way, or not going to be? */
+export type BindingState = 'armed' | 'arming' | 'unavailable';
+
+/** Sandbox states in which a credential can be armed at all. Anything else means
+ *  there is no live TAP and no proxy, so nothing is or will shortly be carrying
+ *  it — which is `unavailable`, not `arming`. */
+const ARMABLE_STATES = new Set(['running', ...LEASEABLE_SANDBOX_STATES]);
+
+/**
+ * The per-binding verdict, and the ONE definition of it.
+ *
+ * `armed`      the host has leased this sandbox's set at the epoch the control
+ *              plane wants, the policy carries this binding's placeholder, and
+ *              the sandbox is up. This is the only value that means "spend it".
+ * `arming`     everything is consistent but the datapath has not caught up:
+ *              still booting, or the lease cycle (~15s) has not run since the
+ *              last change. Retry, do not reconfigure.
+ * `unavailable` the host will refuse this credential and waiting will not help:
+ *              the secret was deleted, the header it needs is taken by another
+ *              binding, or the sandbox's egress policy cannot carry a credential
+ *              at all. Something has to change before it can ever arm.
+ *
+ * The distinction is the entire value of this endpoint. "It isn't working" is
+ * three completely different problems with three completely different fixes, and
+ * from inside the box all three look like an HTTP 503.
+ */
+function bindingStateFor(args: {
+  sandboxState: string;
+  policyGaps: number;
+  secretMissing: boolean;
+  unplaced: boolean;
+  epoch: number;
+  leasedEpoch: number;
+}): BindingState {
+  if (args.secretMissing || args.unplaced || args.policyGaps > 0) return 'unavailable';
+  if (!ARMABLE_STATES.has(args.sandboxState)) return 'unavailable';
+  if (args.sandboxState !== 'running') return 'arming';
+  return args.leasedEpoch >= args.epoch ? 'armed' : 'arming';
+}
+
+/** Worst-case roll-up. Zero bindings is `armed`: the datapath carries exactly
+ *  what the control plane wants it to, which is nothing. */
+function rollUp(states: readonly BindingState[]): BindingState {
+  if (states.includes('unavailable')) return 'unavailable';
+  if (states.includes('arming')) return 'arming';
+  return 'armed';
+}
+
+/**
+ * Everything GET /:id/secrets answers, built from rows the caller already has.
+ *
+ * Split out from the handler so the create path can reuse it verbatim for its
+ * 201 body — a caller must not have to learn two shapes for the same fact, and
+ * a second projection is how the two drift into disagreeing.
+ *
+ * NOTHING SECRET CROSSES THIS BOUNDARY. Not the value (which never leaves the
+ * control plane at all), not the placeholder (a bearer capability for this
+ * sandbox — whatever can put bytes on its egress can spend the credential), and
+ * not a redaction marker standing in for one. `implied_egress` reports the
+ * DOMAINS and the header NAMES, which are the two facts a developer needs to
+ * understand why a request is or is not being intercepted, and which the
+ * read-back of /:id/network already exposes.
+ */
+export function describeSandboxSecrets(args: {
+  sandboxId: string;
+  sandboxState: string;
+  epoch: number;
+  leasedEpoch: number;
+  policy: NetworkPolicy | null;
+  derived: DerivedForSandbox;
+  bindings: Array<{ id: string; secretId: string; envName: string; headerName: string | null; placeholder: string }>;
+  secrets: Map<string, { name: string; allow: string[]; headers: string[]; currentGen: number; onEcho: string }>;
+}): Record<string, unknown> {
+  const gaps = policyGapsForBinding(args.policy);
+  const unplacedIds = new Set(unplacedBindings(args.derived).map((u) => u.bindingId));
+  const items = args.bindings.map((b) => {
+    const s = args.secrets.get(b.secretId);
+    const state = bindingStateFor({
+      sandboxState: args.sandboxState,
+      policyGaps: gaps.length,
+      secretMissing: !s,
+      unplaced: unplacedIds.has(b.id),
+      epoch: args.epoch,
+      leasedEpoch: args.leasedEpoch,
+    });
+    // The header actually resolved by the derive, not the one requested: with no
+    // explicit claim the derive picks the first free one, and reporting the
+    // request instead of the outcome is how a caller ends up debugging a header
+    // that was never written.
+    const resolved = args.derived.rules
+      .map((r) => Object.entries(r.headers).find(([, v]) => v === b.placeholder)?.[0])
+      .find((h) => h !== undefined) ?? null;
+    return {
+      binding_id: b.id,
+      secret_id: b.secretId,
+      secret_name: s?.name ?? null,
+      alias: b.envName,
+      env_name: b.envName,              // same field, the spelling SDKs ship
+      hosts: s?.allow ?? [],
+      header: resolved ?? b.headerName ?? null,
+      on_echo: s?.onEcho ?? null,
+      gen: s?.currentGen ?? null,
+      state,
+    };
+  });
+  return {
+    sandbox_id: args.sandboxId,
+    epoch: args.epoch,
+    leased_epoch: args.leasedEpoch,
+    state: rollUp(items.map((i) => i.state as BindingState)),
+    ...(gaps.length ? { policy_blocked: gaps } : {}),
+    // What the bindings ADD to this sandbox's egress. Named `implied` because
+    // none of it is stored: it is recomputed from the rows on every push, and a
+    // caller who wants to know why api.stripe.com is reachable should be able to
+    // see that it is reachable BECAUSE of a binding.
+    implied_egress: {
+      domains: boundSecretHosts(args.derived),
+      rules: Object.fromEntries(args.derived.rules.map((r) => [r.host, Object.keys(r.headers).sort()])),
+      proxy: args.derived.rules.length > 0,
+    },
+    secrets: items,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Shared handler plumbing
+// ---------------------------------------------------------------------------
+
+/** The three checks a MUTATING route here has to make for itself, because
+ *  requiredScope() grades this path as `sandboxes:write` and cannot see that it
+ *  is really a secrets operation. Same order and same bodies as api/secrets.ts,
+ *  so the two surfaces refuse identically. */
+function denyMutation(c: any, auth: AuthCtx): Response | null {
+  if (!keyringConfigured()) {
+    return c.json({
+      error: 'org secrets are not configured on this control plane — set PT_SECRETS_ACTIVE_KID and PT_SECRETS_KEY_<KID>',
+      code: 'secrets_unavailable',
+    }, 503);
+  }
+  const deny = denyUnlessManager(c, auth);
+  if (deny) return deny;
+  if (!hasSecretsUse(auth)) {
+    // The check that stops the `sandbox:<id>` key handed to the agent INSIDE the
+    // box from arming itself: `secrets:use` is implied by nothing except '*' and
+    // 'secrets:*', and a sandbox-scoped key carries neither.
+    return c.json({
+      error: "attaching an org secret requires the 'secrets:use' scope — it authorizes the egress proxy to "
+        + 'write the credential onto this sandbox\'s outbound requests',
+      code: 'insufficient_scope',
+      required: 'secrets:use',
+    }, 403);
+  }
+  return null;
+}
+
+/** Load the sandbox this route is about, org-scoped exactly as every other
+ *  /v1/sandboxes/:id route is. `forUpdate` for the mutating paths, which need it
+ *  to serialize two concurrent set-replaces on the same box. */
+async function loadTarget(dbOrTx: any, c: any, forUpdate = false) {
+  const auth = c.get('auth') as AuthCtx;
+  const id = c.req.param('id');
+  const q = dbOrTx.select({
+    id: sandboxes.id, orgId: sandboxes.orgId, state: sandboxes.state, hostId: sandboxes.hostId,
+    metadata: sandboxes.metadata, deletedAt: sandboxes.deletedAt,
+    secretsEpoch: sandboxes.secretsEpoch, secretsLeasedEpoch: sandboxes.secretsLeasedEpoch,
+  }).from(sandboxes).where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1);
+  const [row] = forUpdate ? await q.for('update') : await q;
+  return { id, auth, row };
+}
+
+const noSandbox = (c: any) => c.json({ error: 'sandbox not found', code: 'sandbox_not_found' }, 404);
+
+/** The live binding rows + the secrets they name, for one sandbox. */
+async function liveSet(dbOrTx: any, sandboxId: string) {
+  const bindings = await dbOrTx.select({
+    id: sandboxSecretBindings.id, secretId: sandboxSecretBindings.secretId,
+    envName: sandboxSecretBindings.envName, headerName: sandboxSecretBindings.headerName,
+    placeholder: sandboxSecretBindings.placeholder,
+  }).from(sandboxSecretBindings)
+    .where(and(eq(sandboxSecretBindings.sandboxId, sandboxId), isNull(sandboxSecretBindings.revokedAt)));
+  const ids: string[] = [...new Set(bindings.map((b: { secretId: string }) => b.secretId))] as string[];
+  const rows = ids.length
+    ? await dbOrTx.select({
+        id: orgSecrets.id, name: orgSecrets.name, allow: orgSecrets.allow,
+        headers: orgSecrets.headers, currentGen: orgSecrets.currentGen, onEcho: orgSecrets.onEcho,
+      }).from(orgSecrets).where(and(inArray(orgSecrets.id, ids), isNull(orgSecrets.deletedAt)))
+    : [];
+  const secrets = new Map<string, { name: string; allow: string[]; headers: string[]; currentGen: number; onEcho: string }>(
+    rows.map((r: any) => [r.id, {
+      name: r.name, allow: (r.allow ?? []) as string[], headers: (r.headers ?? []) as string[],
+      currentGen: r.currentGen, onEcho: r.onEcho,
+    }]),
+  );
+  return { bindings, secrets };
+}
+
+/** The diff key. Two entries are THE SAME BINDING iff all three agree — the
+ *  secret (what is spent), the alias (how it is addressed) and the header (where
+ *  it lands). Any difference is a different attachment and gets a fresh row and
+ *  a fresh placeholder.
+ *
+ *  NUL separated, not space or colon separated: alias accepts '-' and '_' and
+ *  header accepts every RFC 7230 token character, so a printable separator can
+ *  be produced by the fields themselves and two different triples would collide
+ *  onto one key — which in a set-replace means silently keeping the wrong row. */
+const attachKey = (secretId: string, alias: string, header: string | null) =>
+  `${secretId}\u0000${alias}\u0000${header ?? ''}`;
+
+// ---------------------------------------------------------------------------
+// Routes
+// ---------------------------------------------------------------------------
+
+export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+
+  // Credential-adjacent responses are never cached, exactly as /v1/secrets does
+  // it, and on errors too.
+  .use('/:id/secrets', async (c, next) => {
+    await next();
+    try { c.res.headers.set('Cache-Control', 'no-store'); } catch { /* already sent */ }
+  })
+  .use('/:id/secrets/*', async (c, next) => {
+    await next();
+    try { c.res.headers.set('Cache-Control', 'no-store'); } catch { /* already sent */ }
+  })
+
+  // ── GET: the discovery answer ────────────────────────────────────────────
+  //
+  // Graded `sandboxes:read`, and deliberately readable by the `sandbox:<id>` key
+  // inside the box. That key can already reach every other read on this sandbox,
+  // and what it gets here is strictly less than GET /:id/network already gives
+  // it: host names and header names, with no value and no placeholder.
+  //
+  // NOT gated on keyringConfigured. A control plane whose keyring was removed
+  // still has binding rows, and "what is attached to this box" is exactly the
+  // question an operator has in that situation.
+  .get('/:id/secrets', handle(async (c) => {
+    const { id, row } = await loadTarget(db, c);
+    if (!row || row.deletedAt) return noSandbox(c);
+    const [{ bindings, secrets }, derived] = await Promise.all([
+      liveSet(db, id),
+      derivedForSandbox(db, id),
+    ]);
+    return c.json(describeSandboxSecrets({
+      sandboxId: id,
+      sandboxState: row.state,
+      epoch: Number(row.secretsEpoch ?? 0),
+      leasedEpoch: Number(row.secretsLeasedEpoch ?? 0),
+      policy: storedPolicy(row as { metadata?: unknown }),
+      derived, bindings, secrets,
+    }));
+  }))
+
+  // ── PUT: make the set be exactly this ────────────────────────────────────
+  //
+  // ── WHY AN UNCHANGED ENTRY KEEPS ITS ROW ──────────────────────────────────
+  // The lazy implementation is revoke-everything-then-insert-everything, and it
+  // is wrong in a way that is invisible in a test and expensive in production: a
+  // new row means a new placeholder, a new placeholder means a different applied
+  // policy, and the epoch bump makes every host holding this sandbox drop its
+  // sealed bundle and re-lease. Re-sending a config that has not changed would
+  // therefore disarm and re-arm every credential on the box — a multi-second
+  // window on every deploy, for a request that changed nothing. So the diff is
+  // computed on (secret, alias, header) and an unchanged entry is left strictly
+  // alone.
+  //
+  // ONE transaction for the whole diff, and ONE epoch bump for the whole set.
+  // Per-change bumps would make an N-change replace look like N separate
+  // configurations to the host, each of which it would try to arm.
+  .put('/:id/secrets', handle(async (c) => {
+    const auth = c.get('auth');
+    const deny = denyMutation(c, auth);
+    if (deny) return deny;
+
+    const body = await jsonBody(c);
+    const specs = parseAttachSpecs(Array.isArray(body.secrets) ? body.secrets : body.secrets ?? [], 'secrets');
+
+    const out = await db.transaction(async (tx) => {
+      // The policy lock FIRST, before the row lock, so the acquisition order is
+      // identical to bind's and no pair of these can deadlock.
+      await lockSandboxPolicy(tx, c.req.param('id'));
+      const { id, row } = await loadTarget(tx, c, true);
+      if (!row || row.deletedAt || row.state === 'deleted') return { kind: 'no_sandbox' as const };
+
+      // Can this sandbox's policy carry a credential at all? Only the default
+      // verdict is asked about — the hostnames are derived (see network.ts).
+      const pol = storedPolicy(row as { metadata?: unknown });
+      const gaps = policyGapsForBinding(pol);
+      if (specs.length > 0 && gaps.length) return { kind: 'policy' as const, missing: gaps };
+
+      const resolved = await resolveAttachSet(tx, row.orgId, specs);
+      const { bindings: live } = await liveSet(tx, id);
+
+      const want = new Map(resolved.map((r) => [attachKey(r.secret.id, r.alias, r.header), r]));
+      const keep = new Map<string, { id: string; placeholder: string }>();
+      const revoke: string[] = [];
+      for (const b of live as Array<{ id: string; secretId: string; envName: string; headerName: string | null; placeholder: string }>) {
+        const k = attachKey(b.secretId, b.envName, b.headerName ?? null);
+        if (want.has(k) && !keep.has(k)) keep.set(k, { id: b.id, placeholder: b.placeholder });
+        else revoke.push(b.id);
+      }
+      const insert = resolved.filter((r) => !keep.has(attachKey(r.secret.id, r.alias, r.header)));
+
+      if (revoke.length === 0 && insert.length === 0) {
+        return { kind: 'nochange' as const, id, row };
+      }
+
+      const now = new Date();
+      if (revoke.length) {
+        await tx.update(sandboxSecretBindings).set({ revokedAt: now })
+          .where(inArray(sandboxSecretBindings.id, revoke));
+      }
+      for (const r of insert) {
+        await tx.insert(sandboxSecretBindings).values({
+          id: `sb_${ulid()}`, sandboxId: id, orgId: row.orgId, secretId: r.secret.id,
+          envName: r.alias, headerName: r.header, placeholder: mint(),
+        });
+      }
+      // ONE bump for the whole replace.
+      await bumpSecretsEpoch(tx, [id]);
+
+      // Would the resulting set actually arm? Derived on `tx`, so it reads the
+      // rows just written. Throwing is what rolls the whole replace back — a set
+      // that produces a policy egresspolicy.Parse rejects must leave no row
+      // behind, because that policy failing to apply fails every subsequent
+      // start of the sandbox, not just the credential.
+      const derived = await derivedForSandbox(tx, id);
+      try {
+        withDerivedRules(pol, derived.rules, boundSecretHosts(derived));
+      } catch (e: any) {
+        if (e instanceof PolicyCapError) {
+          throw new SecretInputError(e.message, policyCapCode(e.cap), 409);
+        }
+        throw e;
+      }
+      const unplaced = unplacedBindings(derived);
+      if (unplaced.length) {
+        throw new SecretInputError(
+          `this set leaves ${unplaced.length} binding(s) with no header of their own on `
+          + `${[...new Set(unplaced.map((u) => u.host))].join(', ')}. One header on one host carries one credential, `
+          + 'and the host refuses the whole sandbox\'s lease when any binding is unarmable — give the competing '
+          + 'secrets explicit, different `header` values.',
+          'header_already_bound', 409,
+        );
+      }
+
+      return {
+        kind: 'ok' as const, id, row, derived,
+        revoked: revoke, inserted: insert.map((r) => r.secret.id),
+        previous: live as Array<{ id: string }>,
+      };
+    });
+
+    if (out.kind === 'no_sandbox') return noSandbox(c);
+    if (out.kind === 'policy') {
+      return c.json({
+        error: `this sandbox's egress policy cannot carry a credential: ${out.missing.join('; ')}`,
+        code: 'policy_cannot_carry_secret',
+        required: out.missing,
+      }, 409);
+    }
+
+    const id = out.id;
+    if (out.kind === 'nochange') {
+      // Identical set: no rows written, no epoch bump, NO push. Re-sending a
+      // config must not cost every armed credential on the box a re-lease.
+      await audit(c, 'sandbox.secrets.replace', {
+        resourceType: 'sandbox', resourceId: id, sync: true,
+        metadata: { changed: false, count: specs.length },
+      });
+      return c.json(await readState(id, out.row));
+    }
+
+    // Push the merged policy, exactly as bind does and through the same helper —
+    // which re-reads under the policy lock on COMMITTED rows, so a concurrent
+    // lockdown cannot be reverted by this push.
+    if (out.row.state === 'running' && out.row.hostId) {
+      const applied = await pushEffectivePolicy(id, POLICY_APPLY_WAIT_MS).catch(() => false);
+      if (!applied) {
+        // Undo, so a caller never holds a set the datapath is not carrying. The
+        // inverse of the diff: un-revoke what was revoked, revoke what was
+        // inserted, and bump again so the host re-leases the restored set.
+        await db.transaction(async (tx) => {
+          const inserted = await tx.select({ id: sandboxSecretBindings.id })
+            .from(sandboxSecretBindings)
+            .where(and(eq(sandboxSecretBindings.sandboxId, id), isNull(sandboxSecretBindings.revokedAt)));
+          const previousIds = new Set(out.previous.map((b) => b.id));
+          const undoIds = (inserted as Array<{ id: string }>)
+            .filter((b) => !previousIds.has(b.id)).map((b) => b.id);
+          if (undoIds.length) {
+            await tx.update(sandboxSecretBindings).set({ revokedAt: new Date() })
+              .where(inArray(sandboxSecretBindings.id, undoIds));
+          }
+          if (out.revoked.length) {
+            await tx.update(sandboxSecretBindings).set({ revokedAt: null })
+              .where(inArray(sandboxSecretBindings.id, out.revoked));
+          }
+          await bumpSecretsEpoch(tx, [id]);
+        }).catch(() => {});
+        await audit(c, 'sandbox.secrets.replace', {
+          resourceType: 'sandbox', resourceId: id, status: 'error', sync: true,
+          metadata: { changed: false, reason: 'policy_apply_failed' },
+        });
+        return c.json({
+          error: 'the host did not accept the policy this set needs; the previous set is still in force',
+          code: 'policy_apply_failed',
+        }, 503);
+      }
+    } else if (out.row.hostId && LEASEABLE_SANDBOX_STATES.has(out.row.state)) {
+      // Placed but not up: the boot command already in flight was enqueued
+      // before these rows existed, so its frozen payload cannot carry them.
+      armWhenRunning(id);
+    }
+
+    await audit(c, 'sandbox.secrets.replace', {
+      resourceType: 'sandbox', resourceId: id, sync: true,
+      metadata: { changed: true, attached: out.inserted, revoked: out.revoked.length, count: specs.length },
+    });
+    return c.json(await readState(id, out.row));
+  }))
+
+  // ── DELETE one, by the alias the caller chose ────────────────────────────
+  //
+  // The imperative unbind (DELETE /v1/secrets/bindings/:id) needs a binding id
+  // the caller has to have kept. This one is addressable from the same
+  // vocabulary the attach used, which is the only identifier a declarative
+  // caller ever held.
+  .delete('/:id/secrets/:alias', handle(async (c) => {
+    const auth = c.get('auth');
+    const deny = denyMutation(c, auth);
+    if (deny) return deny;
+    const alias = c.req.param('alias');
+
+    const out = await db.transaction(async (tx) => {
+      const { id, row } = await loadTarget(tx, c, true);
+      if (!row || row.deletedAt) return { kind: 'no_sandbox' as const };
+      const [b] = await tx.select().from(sandboxSecretBindings).where(and(
+        eq(sandboxSecretBindings.sandboxId, id),
+        eq(sandboxSecretBindings.envName, alias),
+        isNull(sandboxSecretBindings.revokedAt),
+      )).limit(1).for('update');
+      if (!b) return { kind: 'not_found' as const };
+      await tx.update(sandboxSecretBindings).set({ revokedAt: new Date() })
+        .where(eq(sandboxSecretBindings.id, b.id));
+      // Same transaction as the revoke: an epoch that lags it is a window in
+      // which the host keeps serving the credential.
+      await bumpSecretsEpoch(tx, [id]);
+      return { kind: 'ok' as const, id, row, binding: b };
+    });
+
+    if (out.kind === 'no_sandbox') return noSandbox(c);
+    if (out.kind === 'not_found') {
+      return c.json({ error: `no live secret is attached to this sandbox as ${JSON.stringify(alias)}`, code: 'not_found' }, 404);
+    }
+
+    // Re-push so the placeholder LEAVES the applied policy. The epoch bump is
+    // what strips the credential; the dead rule is not merely untidy, because the
+    // host reads a placeholder-shaped header value as "this request WOULD have
+    // carried a credential" and fails it CLOSED with nothing left to resolve it.
+    // Best-effort: the revoke has already happened and the security-relevant half
+    // is done.
+    let warning: string | undefined;
+    const t = await policyTarget(db, out.id);
+    if (t && !t.deleted && t.state === 'running' && t.hostId && t.pol) {
+      const ok = await pushEffectivePolicy(out.id, POLICY_APPLY_WAIT_MS).catch(() => false);
+      if (!ok) {
+        warning = 'the credential is revoked, but the host did not accept the updated egress policy — '
+          + 'requests from this sandbox to that hostname will fail closed until the policy is re-applied '
+          + '(POST /v1/sandboxes/:id/network, or the next start)';
+      }
+    }
+
+    await audit(c, 'sandbox.secrets.detach', {
+      resourceType: 'sandbox', resourceId: out.id, sync: true,
+      metadata: { binding_id: out.binding.id, secret_id: out.binding.secretId, alias },
+    });
+    return c.json({ ...(await readState(out.id, out.row)), ...(warning ? { warning } : {}) });
+  }));
+
+/**
+ * The GET body, recomputed from committed rows.
+ *
+ * Re-read rather than assembled from what a transaction believed, so the answer
+ * describes what is actually stored — including the epoch, which the bump moved,
+ * and the sandbox state, which a boot may have advanced in the meantime.
+ *
+ * Exported because POST /v1/sandboxes answers with this exact block: a caller
+ * that attaches a credential at create and one that attaches it afterwards must
+ * not have to learn two shapes for the same fact, and a second projection is how
+ * the two drift into disagreeing about what `armed` means.
+ */
+export async function sandboxSecretsState(
+  sandboxId: string, row?: any,
+): Promise<Record<string, unknown>> {
+  const [fresh] = await db.select({
+    state: sandboxes.state, secretsEpoch: sandboxes.secretsEpoch,
+    secretsLeasedEpoch: sandboxes.secretsLeasedEpoch, metadata: sandboxes.metadata,
+  }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+  const [{ bindings, secrets }, derived] = await Promise.all([
+    liveSet(db, sandboxId),
+    derivedForSandbox(db, sandboxId),
+  ]);
+  return describeSandboxSecrets({
+    sandboxId,
+    sandboxState: fresh?.state ?? row?.state ?? 'unknown',
+    epoch: Number(fresh?.secretsEpoch ?? row?.secretsEpoch ?? 0),
+    leasedEpoch: Number(fresh?.secretsLeasedEpoch ?? row?.secretsLeasedEpoch ?? 0),
+    policy: storedPolicy((fresh ?? row) as { metadata?: unknown }),
+    derived, bindings, secrets,
+  });
+}
+const readState = sandboxSecretsState;
+
+/** Re-exported so the create path can refuse a body carrying `secrets:` without
+ *  the scope that authorizes it, using the same three checks. */
+export { denyMutation as denySecretsMutation, canManageSecrets };

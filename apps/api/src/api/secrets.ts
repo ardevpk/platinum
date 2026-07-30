@@ -102,10 +102,11 @@ import {
 } from '../orgSecrets/crypto';
 import { mint } from '../orgSecrets/placeholder';
 import {
-  MAX_HEADERS_PER_HOST, MAX_RULE_HOSTS, PolicyCapError,
+  MAX_HEADERS_PER_HOST, MAX_RULE_HOSTS, PolicyCapError, policyCapCode,
   derivedRulesFor, derivedRulesForMany, effectivePolicy, freeHeaderFor,
   lockSandboxPolicy, normalizeDomain, policyGapsForBinding,
   storedPolicy, toHostPayload, unplacedBindings, withDerivedRules,
+  boundSecretHosts,
   type NetworkPolicy,
 } from './network';
 import { LEASEABLE_SANDBOX_STATES } from '../orgSecrets/lease';
@@ -119,11 +120,30 @@ import type { AuthCtx } from '../auth';
 // Limits + charsets. All of them are STORE-time (design v2 §3, §5).
 // ---------------------------------------------------------------------------
 
-/** Env-var-shaped identity key for a binding. Uppercase only, so it can never
- *  collide with the lowercase secret-name space and can never be mistaken for
- *  one in a log line. Not exported into the guest under this or any name — see
- *  the `envName` comment on sandbox_secret_bindings. */
-export const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]{0,63}$/;
+/**
+ * The per-sandbox identity key for a binding — `alias` at the API, `env_name` in
+ * the column and on the host wire.
+ *
+ * ── WHY IT WIDENED, AND WHY THAT IS SAFE ───────────────────────────────────
+ * It was `/^[A-Z_][A-Z0-9_]{0,63}$/`: uppercase only, on the reasoning that an
+ * env-var-shaped key could never be confused with the lowercase secret-name
+ * space. Nothing is exported into the guest's environment under this or any name
+ * (see the `envName` comment on sandbox_secret_bindings), so that separation
+ * bought nothing — while it made the obvious default impossible: `alias`
+ * defaults to the SECRET'S NAME, which is lowercase by construction
+ * (SECRET_NAME_RE), so every attach that did not spell out an alias would have
+ * been a 400.
+ *
+ * This is a strict SUPERSET of both the old rule and SECRET_NAME_RE, so every
+ * alias that was valid before is still valid, every stored row still matches,
+ * and no existing caller can be broken by the change. It is still anchored,
+ * still length-capped, and still excludes everything that would make it unsafe
+ * to echo (no spaces, no control bytes, no separators).
+ */
+export const ALIAS_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
+/** The pre-alias name for the same rule. Kept exported so nothing that imported
+ *  it has to change; the two are the same regex, never two that can drift. */
+export const ENV_NAME_RE = ALIAS_RE;
 
 /** Visible ASCII + SP/HTAB — the exact set network.ts allows in a header value
  *  a transform writes. CR and LF are excluded: the proxy `Set`s this value into
@@ -289,11 +309,45 @@ export function parseSecretName(raw: unknown): string {
   return raw;
 }
 
-export function parseEnvName(raw: unknown): string {
-  if (typeof raw !== 'string' || !ENV_NAME_RE.test(raw)) {
-    throw new SecretInputError(`env_name must match ${ENV_NAME_RE} (uppercase, starts with a letter or underscore, ≤64 chars)`);
+export function parseAlias(raw: unknown, field = 'alias'): string {
+  if (typeof raw !== 'string' || !ALIAS_RE.test(raw)) {
+    throw new SecretInputError(
+      `${field} must match ${ALIAS_RE} (letters, digits, '_' and '-', starting with a letter or underscore, ≤64 chars)`,
+    );
   }
   return raw;
+}
+
+/** The pre-alias spelling. Same function, kept so existing importers and the
+ *  `env_name` half of the request vocabulary keep naming the right field in
+ *  their error messages. */
+export function parseEnvName(raw: unknown): string {
+  return parseAlias(raw, 'env_name');
+}
+
+/**
+ * Read the binding's identity key out of a request body, in every spelling.
+ *
+ * `alias` is the name the API uses now; `env_name` / `envName` are what shipped
+ * first and what every existing SDK sends. All three are accepted PERMANENTLY —
+ * this is a rename at the vocabulary layer only, and the column and the host
+ * wire field both stay `env_name`/`envName`, because renaming those is ~200
+ * edits and a migration for zero user-visible benefit.
+ *
+ * Two spellings that DISAGREE is a 400 rather than a precedence rule. A caller
+ * who sends `{alias: "stripe", env_name: "STRIPE"}` has two different intentions
+ * in one request, and silently honouring one of them attaches the credential
+ * under a key they will then fail to find.
+ */
+export function readAlias(body: Record<string, unknown>): unknown {
+  const given = [body.alias, body.env_name, body.envName].filter((v) => v !== undefined);
+  if (given.length > 1 && given.some((v) => v !== given[0])) {
+    throw new SecretInputError(
+      'alias and env_name are the same field and were given different values — send one of them',
+      'alias_conflict',
+    );
+  }
+  return given[0];
 }
 
 function parseDescription(raw: unknown): string | null {
@@ -390,7 +444,12 @@ export function publicBinding(b: BindingRow): Record<string, unknown> {
     id: b.id,
     sandbox_id: b.sandboxId,
     secret_id: b.secretId,
+    // BOTH spellings, always equal. `env_name` is what every shipped SDK reads,
+    // so dropping it would be a breaking change for zero benefit; `alias` is the
+    // name the rest of the surface uses now.
+    alias: b.envName,
     env_name: b.envName,
+    header: b.headerName ?? null,
     created_at: iso(b.createdAt),
     revoked_at: iso(b.revokedAt),
   };
@@ -455,19 +514,31 @@ async function liveBindingSandboxIds(tx: any, secretId: string): Promise<string[
 export function headerCollision(
   derived: readonly { host: string; headers: Record<string, string> }[],
   allow: readonly string[], headers: readonly string[],
+  /** The binding's explicit `header_name`, when it has one: then the question is
+   *  narrower ("is THAT header free?") and the answer names only that header,
+   *  because falling back to another one is exactly what an explicit claim
+   *  forbids. */
+  claim?: string | null,
 ): { host: string; headers: readonly string[] } | null {
   for (const rawHost of allow) {
     const host = rawHost.toLowerCase();
-    if (freeHeaderFor(derived, host, headers) === null) return { host, headers };
+    if (freeHeaderFor(derived, host, headers, claim) === null) {
+      return { host, headers: claim ? [claim] : headers };
+    }
   }
   return null;
 }
 
-/** A merged policy the host would reject, as the 409 a caller can act on. */
+/** A merged policy the host would reject, as the 409 a caller can act on.
+ *
+ *  `cap` picks the code: a `default_allow` refusal is not a budget problem and
+ *  must not read as one, since the fix (set a default-deny) is completely
+ *  different from the fix for a header ceiling (unbind, or move a transform). */
 function capRefusal(e: PolicyCapError): SecretInputError {
+  if (e.cap === 'default_allow') return new SecretInputError(e.message, policyCapCode(e.cap), 409);
   return new SecretInputError(
     `${e.message} — this sandbox's existing transform rules and bindings already claim that budget`,
-    'policy_header_limit', 409,
+    policyCapCode(e.cap), 409,
   );
 }
 
@@ -495,7 +566,7 @@ function capRefusal(e: PolicyCapError): SecretInputError {
  * the ones left installed. Held, the next pusher cannot even read until this
  * one's command has reached a terminal state.
  */
-async function pushEffectivePolicy(sandboxId: string, waitMs: number): Promise<boolean> {
+export async function pushEffectivePolicy(sandboxId: string, waitMs: number): Promise<boolean> {
   return db.transaction(async (tx): Promise<boolean> => {
     await lockSandboxPolicy(tx, sandboxId);
     const t = await policyTarget(tx, sandboxId);
@@ -519,7 +590,7 @@ async function pushEffectivePolicy(sandboxId: string, waitMs: number): Promise<b
 
 /** Fetch just enough of a sandbox row to push its policy. Runs on the CALLER's
  *  handle so the authoritative read can happen under the policy lock. */
-async function policyTarget(dbOrTx: any, sandboxId: string): Promise<
+export async function policyTarget(dbOrTx: any, sandboxId: string): Promise<
   { state: string; hostId: string | null; pol: NetworkPolicy | null; deleted: boolean } | null
 > {
   const [row] = await dbOrTx.select({
@@ -536,7 +607,7 @@ async function policyTarget(dbOrTx: any, sandboxId: string): Promise<
 /** How long a push holds the policy lock waiting for the host to confirm. Same
  *  budget the request-path applies use: nftables ops are sub-50ms, but a
  *  transform policy also mints a CA and imports it into the guest over vsock. */
-const POLICY_APPLY_WAIT_MS = 15_000;
+export const POLICY_APPLY_WAIT_MS = 15_000;
 
 /**
  * How long, and how often, the arm-on-boot watcher waits for a sandbox to reach
@@ -569,7 +640,7 @@ const ARM_GIVE_UP_STATES = new Set(['stopped', 'archived', 'failed-start', 'fail
  * restart drops it. That is acceptable because it is a LATENCY optimisation over
  * the durable path (the fresh-TAP replay), never the only one.
  */
-function armWhenRunning(sandboxId: string): void {
+export function armWhenRunning(sandboxId: string): void {
   (async () => {
     const deadline = Date.now() + ARM_WATCH_MS;
     while (Date.now() < deadline) {
@@ -622,7 +693,10 @@ async function assertBoundSandboxesStayArmable(
     const d = derived.get(sandboxId);
     if (!d) continue;
     try {
-      withDerivedRules(polById.get(sandboxId) ?? null, d.rules);
+      // `boundSecretHosts` too, not just the rules: widening `allow` adds
+      // DOMAINS to every bound sandbox's merged policy as well as rules, and the
+      // domain list has its own ceiling the host rejects the whole policy over.
+      withDerivedRules(polById.get(sandboxId) ?? null, d.rules, boundSecretHosts(d));
     } catch (e: any) {
       if (e instanceof PolicyCapError) throw capRefusal(e);
       throw e;
@@ -668,7 +742,7 @@ function repushBoundSandboxes(sandboxIds: readonly string[]): void {
  * concurrent unbinds on the same sandbox would otherwise both read N and both
  * write N+1, and a host that already saw N+1 would never re-lease.
  */
-async function bumpSecretsEpoch(tx: any, sandboxIds: string[]): Promise<void> {
+export async function bumpSecretsEpoch(tx: any, sandboxIds: string[]): Promise<void> {
   if (sandboxIds.length === 0) return;
   await tx.update(sandboxes)
     .set({ secretsEpoch: sqlExpr`${sandboxes.secretsEpoch} + 1` })
@@ -699,7 +773,7 @@ function uniqueViolation(e: any): { error: string; code: string } | null {
 }
 
 /** Wrap a handler so a validation refusal is a clean 4xx instead of a 500. */
-const handle = (fn: (c: any) => Promise<Response>) => async (c: any): Promise<Response> => {
+export const handle = (fn: (c: any) => Promise<Response>) => async (c: any): Promise<Response> => {
   try {
     return await fn(c);
   } catch (e: any) {
@@ -710,20 +784,20 @@ const handle = (fn: (c: any) => Promise<Response>) => async (c: any): Promise<Re
   }
 };
 
-async function jsonBody(c: any): Promise<Record<string, unknown>> {
+export async function jsonBody(c: any): Promise<Record<string, unknown>> {
   const raw = await c.req.json().catch(() => null);
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return {};
   return raw as Record<string, unknown>;
 }
 
-const forbidden = (c: any, message: string, code = 'forbidden') => c.json({ error: message, code }, 403);
+export const forbidden = (c: any, message: string, code = 'forbidden') => c.json({ error: message, code }, 403);
 const notFound = (c: any) => c.json({ error: 'secret not found', code: 'not_found' }, 404);
 
-const isSecretId = (id: string): boolean => /^sec_[0-9A-HJKMNP-TV-Z]{26}$/.test(id);
+export const isSecretId = (id: string): boolean => /^sec_[0-9A-HJKMNP-TV-Z]{26}$/.test(id);
 const isBindingId = (id: string): boolean => /^sb_[0-9A-HJKMNP-TV-Z]{26}$/.test(id);
 
 /** Owner/admin gate, phrased identically everywhere it is applied. */
-function denyUnlessManager(c: any, auth: AuthCtx): Response | null {
+export function denyUnlessManager(c: any, auth: AuthCtx): Response | null {
   if (canManageSecrets(auth)) return null;
   return forbidden(c, 'org owners and admins only — managing org secrets is not a member capability', 'owner_admin_only');
 }
@@ -807,7 +881,11 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const sandboxId = typeof body.sandbox_id === 'string' ? body.sandbox_id
       : (typeof body.sandboxId === 'string' ? body.sandboxId : '');
     if (!sandboxId) throw new SecretInputError('sandbox_id is required');
-    const envName = parseEnvName(body.env_name ?? body.envName);
+    // `alias` is accepted here too, so one vocabulary works on both surfaces.
+    // The default is deliberately NOT applied on this route: POST /v1/secrets/
+    // bindings has always required the key explicitly and SDKs ship that
+    // contract, so making it optional here would change a documented shape.
+    const envName = parseEnvName(readAlias(body));
     const secretRef = body.secret_id ?? body.secretId ?? body.secret ?? body.name;
     if (typeof secretRef !== 'string' || secretRef.length === 0) {
       throw new SecretInputError('secret_id (or secret name) is required');
@@ -848,9 +926,15 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
       // Can this sandbox's policy carry a credential at all? Refuse now, with
       // the missing piece named, rather than let the host refuse later.
+      //
+      // "Reachable" is no longer part of that question: the secret's hostnames
+      // are DERIVED into the pushed policy (network.ts withDerivedRules), so a
+      // bind can no longer be refused for a domain the control plane could have
+      // added itself. What remains is the default verdict, which is the tenant's
+      // to set — see policyGapsForBinding.
       const pol = storedPolicy(sbx as { metadata?: unknown });
       const secAllow = (sec.allow ?? []) as string[];
-      const missing = policyGapsForBinding(pol, secAllow);
+      const missing = policyGapsForBinding(pol);
       if (missing.length) return { kind: 'policy' as const, missing, allow: secAllow };
 
       const live = await tx.select({ id: sandboxSecretBindings.id, envName: sandboxSecretBindings.envName })
