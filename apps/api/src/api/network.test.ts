@@ -780,3 +780,30 @@ describe('CP-owned transform values are not tenant-writable', () => {
     expect(storedPolicy({ metadata: { network: net } })).toBe(net);
   });
 });
+
+// egresspolicy.Parse (hosts/host-agent/internal/egresspolicy/policy.go:272)
+// requires Proxy == (domains>0 || rules>0) EXACTLY and rejects the whole policy
+// otherwise, which fails every later start/resume/restore. So a heal that drops
+// the last rule has to drop `proxy` with it.
+describe('healing keeps the host-side proxy invariant', () => {
+  const poisoned = (domains: string[]) => ({
+    metadata: { network: {
+      v: 2 as const, deny: ['0.0.0.0/0'], allow: [], domains, allowDns: [], proxy: true,
+      rules: [{ host: 'api.github.com', headers: { authorization: REDACTED_SECRET_HEADER } }],
+    } },
+  });
+
+  test('last rule dropped and no domains left -> proxy goes false', () => {
+    const p = storedPolicy(poisoned([]))!;
+    expect(p.rules).toEqual([]);
+    expect(p.proxy).toBe(false);
+    expect(p.proxy).toBe(p.domains.length > 0 || p.rules.length > 0);
+  });
+
+  test('domains still present -> proxy stays true', () => {
+    const p = storedPolicy(poisoned(['api.github.com']))!;
+    expect(p.rules).toEqual([]);
+    expect(p.proxy).toBe(true);
+    expect(p.proxy).toBe(p.domains.length > 0 || p.rules.length > 0);
+  });
+});

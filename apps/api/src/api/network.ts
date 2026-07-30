@@ -450,7 +450,13 @@ function healStoredRules(p: NetworkPolicy): NetworkPolicy {
       ),
     }))
     .filter((r) => Object.keys(r.headers).length > 0);
-  return { ...p, rules };
+  // `proxy` is RECOMPUTED, never carried through. egresspolicy.Parse enforces
+  // `Proxy == (len(Domains) > 0 || len(Rules) > 0)` exactly and rejects the
+  // WHOLE policy on a mismatch, which fails every later start, resume and
+  // restore of that sandbox — not just the transform. Dropping the last rule
+  // here while leaving `proxy` true is precisely that mismatch, so a repair
+  // meant to unbrick a row would have bricked it instead.
+  return { ...p, rules, proxy: p.domains.length > 0 || rules.length > 0 };
 }
 
 // ── Org-secret transform rules: DERIVED, never stored ───────────────────────
