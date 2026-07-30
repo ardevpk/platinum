@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import {
   normalizeNetwork, policyFromLegacy, toHostPayload, toPublicView,
   storedPolicy, inheritedNetworkMetadata, effectivePolicy, effectivePolicyForApply,
-  lockSandboxPolicy, PolicyCapError,
+  lockSandboxPolicy, PolicyCapError, PolicyLockBusyError,
   type NetworkPolicy,
 } from './network';
 import { db } from '../db/client';
@@ -349,6 +349,8 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
   { ok: true; wire: NetworkPolicy; warning?: string } | { ok: false; response: Response }
 > {
   const auth = c.get('auth');
+  // A lost race for the per-sandbox serializer is a 409, not a 500: the caller
+  // did nothing wrong and the operation is safe to repeat.
   return db.transaction(async (tx): Promise<
     { ok: true; wire: NetworkPolicy; warning?: string } | { ok: false; response: Response }
   > => {
@@ -418,7 +420,11 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
     });
     // nftables ops are sub-50ms; the extra budget covers a transform policy, which
     // also mints a certificate authority and imports it into the guest over vsock.
-    const cmd = await waitForCommand(cmdId, 15_000, 25);
+    // `tx`, NOT the pool: this wait happens with the advisory lock and this
+    // transaction's connection already held, so polling the pool would need a
+    // second connection per in-flight apply and deadlock the CP at pool size.
+    // See waitForCommand.
+    const cmd = await waitForCommand(cmdId, 15_000, 25, tx);
     if (!cmd) return { ok: false, response: c.json({ error: 'apply timed out', code: 'network_apply_timeout' }, 504) };
     if (cmd.status === 'failed') {
       return { ok: false, response: c.json({ error: 'apply failed', code: 'network_apply_failed', detail: cmd.errorMessage }, 500) };
@@ -446,6 +452,11 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
       .set({ metadata: sqlExpr`(coalesce(${sandboxes.metadata}, '{}'::jsonb) - 'egress') || ${stored}::jsonb` })
       .where(eq(sandboxes.id, id));
     return { ok: true, wire, warning };
+  }).catch((e: any) => {
+    if (e instanceof PolicyLockBusyError) {
+      return { ok: false as const, response: c.json({ error: e.message, code: 'policy_apply_busy' }, 409) };
+    }
+    throw e;
   });
 }
 
