@@ -112,7 +112,7 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     )).returning({ id: webhooks.id, url: webhooks.url, events: webhooks.events, enabled: webhooks.enabled });
     if (!updated) return c.json({ error: 'webhook not found' }, 404);
     await audit(c, 'webhook.updated', { resourceType: 'webhook', resourceId: c.req.param('id'),
-      metadata: { fields: Object.keys(set) } });
+      metadata: { fields: Object.keys(patch) } });
     return c.json(updated);
   })
 
