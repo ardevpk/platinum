@@ -48,6 +48,17 @@ const (
 	// for this exact string, so it must not appear anywhere by accident.
 	secCred      = "sk_live_ZZ_CREDENTIAL_MUST_NOT_ESCAPE_ZZ"
 	secOtherCred = "sk_live_YY_SECOND_SANDBOX_CREDENTIAL_YY"
+	// secFoldedCred is a credential whose bytes survive the two case-folding
+	// transformations the datapath applies to things it did not write: Go's
+	// header-NAME canonicalization (which upper-cases the first letter and
+	// after each hyphen) and the strings.ToLower armedResponseGuard used to run
+	// over a Content-Encoding token. All lowercase, leading digit, no
+	// separators, so both are the identity on it.
+	//
+	// Two of the leaks below pass the credential through one of those, and a
+	// mixed-case fixture would report a pass because the case changed rather
+	// than because the bytes were stopped.
+	secFoldedCred = "0123456789abcdef0123456789abcdef"
 )
 
 // secPlaceholder mints a deterministic, structurally valid placeholder: the
@@ -536,6 +547,43 @@ func TestScrubManyOccurrences(t *testing.T) {
 	}
 }
 
+// TestScrubOverlappingValuesLeaveNoTail pins the overlap rule in scrubBufInto.
+//
+// The matcher takes the earliest match and then advances every other cursor, and
+// it used to advance them to the END of what it had just replaced. An
+// occurrence that STARTS inside the replaced region and RUNS PAST it was
+// therefore skipped, and its tail came out as raw bytes: with these two values
+// the body below produced "xxx" + token + "CDEFGH_REAL_SECRETyyy", 18 of the 20
+// bytes of the second credential intact.
+//
+// It needs one armed value to be a suffix-overlap of another, which is rare —
+// but the property this file states is "no credential passes through, whole or
+// split", and 90% of one is not a rounding error.
+func TestScrubOverlappingValuesLeaveNoTail(t *testing.T) {
+	const shortV = "ZZAB"
+	const longV = "ABCDEFGH_REAL_SECRET"
+	// "ZZ" + longV: shortV occurs at index 3, longV at index 5, and the two
+	// overlap by the two bytes "AB".
+	body := "xxxZZ" + longV + "yyy"
+
+	set := secScrubber(shortV, longV)
+	got := secReadAll(t, set, []byte(body))
+
+	if strings.Contains(got, longV) {
+		t.Fatalf("the longer credential survived whole: %q", got)
+	}
+	if strings.Contains(got, longV[len(shortV)-2:]) {
+		t.Fatalf("the tail of the longer credential was emitted raw: %q", got)
+	}
+	if want := "xxx" + scrubToken + scrubToken + "yyy"; got != want {
+		t.Fatalf("scrubbed body = %q, want %q", got, want)
+	}
+	// The same input through the header/status path, which shares the matcher.
+	if s, _, _ := set.scrubString(body); strings.Contains(s, longV[len(shortV)-2:]) {
+		t.Fatalf("scrubString emitted the overlapping credential's tail: %q", s)
+	}
+}
+
 func min(a, b int) int {
 	if a < b {
 		return a
@@ -609,6 +657,45 @@ func TestSecretsPolicySupportsArming(t *testing.T) {
 				Rules: []egresspolicy.Rule{{Host: secHostA, Headers: map[string]string{"X-Api-Key": ph}}}},
 			view:    view,
 			wantErr: "no transform header carries",
+		},
+		{
+			// One placeholder, two of the rule's headers. substituteRequest
+			// spends ONE shared per-request budget across the whole rule, so
+			// the second header is declined, counted as unresolved, and turns
+			// into a 503 for this host on every request for as long as the
+			// policy stands. Arming it was worse than refusing it: the sandbox
+			// looked armed and could never make a request.
+			name: "one placeholder in two of the rule's headers",
+			wire: egresspolicy.Wire{V: 2, Proxy: true, Domains: []string{secHostA}, Deny: []string{egresspolicy.AllTraffic},
+				Rules: []egresspolicy.Rule{{Host: secHostA, Headers: map[string]string{
+					secAuthHeader: "Bearer " + ph,
+					"X-Api-Key":   ph,
+				}}}},
+			view:    secView(ph, []string{secHostA}, []string{"authorization", "x-api-key"}),
+			wantErr: "placeholder 2 times",
+		},
+		{
+			// Same budget, same 503, reached through one header value instead
+			// of two headers — which is why the check counts OCCURRENCES.
+			name: "one placeholder twice in a single header value",
+			wire: egresspolicy.Wire{V: 2, Proxy: true, Domains: []string{secHostA}, Deny: []string{egresspolicy.AllTraffic},
+				Rules: []egresspolicy.Rule{{Host: secHostA, Headers: map[string]string{secAuthHeader: ph + " " + ph}}}},
+			view:    view,
+			wantErr: "placeholder 2 times",
+		},
+		{
+			// The second occurrence sits in a header the binding never named,
+			// so resolve() declines it on the header check instead of on the
+			// cap — same unresolved count, same permanent 503. Counting only
+			// the headers the binding named would have missed this one.
+			name: "a second occurrence in a header the binding did not name",
+			wire: egresspolicy.Wire{V: 2, Proxy: true, Domains: []string{secHostA}, Deny: []string{egresspolicy.AllTraffic},
+				Rules: []egresspolicy.Rule{{Host: secHostA, Headers: map[string]string{
+					secAuthHeader: "Bearer " + ph,
+					"X-Copy":      ph,
+				}}}},
+			view:    view,
+			wantErr: "placeholder 2 times",
 		},
 		{
 			name: "wildcard allow entry",
@@ -1745,6 +1832,590 @@ func TestArmedSandboxRefusesEmptySNI(t *testing.T) {
 	case <-dialed:
 		t.Fatalf("the proxy dialed upstream for an SNI-less hello on an armed sandbox")
 	default:
+	}
+}
+
+// TestConnectionOpenedBeforeArmingIsStillTerminated is the regression test for
+// the grandfathered splice.
+//
+// handleTLS took its "is this sandbox armed?" reading ONCE, at connect time,
+// and a spliced connection is never looked at again — proxyReg held no
+// connection list, and splice() had no deadline, no idle timeout and no
+// lifetime bound. Every sandbox is unarmed at boot and re-enters unarmed on any
+// lease hiccup, so the attack was: at guest boot open connections to a host on
+// the sandbox's `domains` list that has no transform rule of its own (so
+// RuleFor is empty and the connection splices), hold them, wait for the lease
+// to arm, write the credential to the vendor over a NEW connection, and read
+// the stored value back through a grandfathered one — where pumpHTTP,
+// armedResponseGuard and scrubResponse have never run and cannot be made to.
+//
+// The fix is that the refusal to splice is keyed on a STATIC property of the
+// applied policy rather than on a live lease, so it is already true at the
+// moment the first connection arrives.
+func TestConnectionOpenedBeforeArmingIsStillTerminated(t *testing.T) {
+	ph := secPlaceholder("beforearm")
+	secArena(t)
+	secHealthy(t)
+	// secHostA carries the rule (and therefore the placeholder); secHostB is
+	// allow-listed with no rule at all, which is the host the attack picks.
+	pol := secPolicy(t, []egresspolicy.Rule{
+		{Host: secHostA, Headers: map[string]string{secAuthHeader: "Bearer " + ph}},
+	}, []string{secHostA, secHostB}, nil)
+	ent := secEntry(t, "sbx_beforearm", "10.42.7.30", pol)
+
+	// NOTHING is armed. This is the state every sandbox is in at boot and the
+	// one it returns to whenever secretsHealthy or secretSweep drops a lease.
+	if secretsArmed("sbx_beforearm") {
+		t.Fatalf("the fixture armed before the connection was opened, which is the case the OLD code already handled")
+	}
+
+	origin := echoOrigin(t, nil, "stored: "+secCred)
+	prevDial, prevReorig := dialUpstreamFn, reoriginateTLSFn
+	dialUpstreamFn = func(egresspolicy.Verdict, string, netip.AddrPort, int) (net.Conn, error) {
+		return net.Dial("tcp", origin.addr)
+	}
+	reoriginateTLSFn = func(nc net.Conn, _ string) (net.Conn, error) { return nc, nil }
+	t.Cleanup(func() { dialUpstreamFn, reoriginateTLSFn = prevDial, prevReorig })
+
+	guestSide, proxySide := net.Pipe()
+	dst := netip.AddrPortFrom(netip.MustParseAddr("203.0.113.10"), 443)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handleTLS(proxySide, ent, dst)
+	}()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(ent.ca.cert)
+	tc := tls.Client(guestSide, &tls.Config{
+		ServerName: secHostB, RootCAs: pool, MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"http/1.1"},
+	})
+	if err := tc.Handshake(); err != nil {
+		t.Fatalf("an UNARMED sandbox whose policy carries a placeholder must still terminate :443 — otherwise a connection opened now is opaque for the life of the sandbox: %v", err)
+	}
+	if got := tc.ConnectionState().PeerCertificates[0].Subject.CommonName; got != secHostB {
+		t.Fatalf("served leaf CN = %q, want %q — the connection was spliced, not terminated", got, secHostB)
+	}
+
+	// The lease arrives while the connection is already open.
+	secArm(t, "sbx_beforearm",
+		[]SecretBindingView{secView(ph, []string{secHostA}, []string{"authorization"})},
+		[]string{secCred})
+	if !secretsArmed("sbx_beforearm") {
+		t.Fatalf("the lease did not arm")
+	}
+
+	// The read-back, over the connection that predates the credential.
+	req, _ := http.NewRequest(http.MethodGet, "/what-was-stored", nil)
+	req.Host = secHostB
+	if err := req.Write(tc); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(tc), req)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	if body := readBody(t, resp); strings.Contains(body, secCred) {
+		t.Fatalf("a connection opened before the credential was armed read it back unscrubbed: %q", body)
+	}
+	_ = tc.Close()
+	_ = guestSide.Close()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("handleTLS did not return")
+	}
+}
+
+// TestPolicyReapplyClosesSplicedConnections covers the one ordering the static
+// flag cannot cover on its own.
+//
+// Arming REQUIRES a policy that already carries the binding's placeholder
+// (secretsPolicySupportsArming), so the flag is always set before any lease can
+// be, and a connection opened while a placeholder-carrying policy is in force
+// was never spliced in the first place. The exception is a policy RE-APPLY that
+// introduces a placeholder where the previous policy had none: connections
+// spliced under the old policy are still running, cannot be scrubbed, and are
+// exactly what the credential about to be armed would come back through.
+func TestPolicyReapplyClosesSplicedConnections(t *testing.T) {
+	const sbx, ip = "sbx_resplice", "10.42.7.31"
+	// A domain allow-list with NO transform rule: the only remaining shape that
+	// still reaches splice on :443.
+	pol := secPolicy(t, nil, []string{secHostB}, nil)
+	ent := secEntry(t, sbx, ip, pol)
+
+	// An "origin" that accepts and then says nothing, so the splice stays up
+	// until something tears it down rather than ending on its own.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	accepted := make(chan net.Conn, 8)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
+	t.Cleanup(func() {
+		// Close the listener first (which ends the accept loop), then drain
+		// without closing the channel — closing it would race the send the
+		// accept goroutine may already be inside.
+		_ = ln.Close()
+		for {
+			select {
+			case c := <-accepted:
+				_ = c.Close()
+			default:
+				return
+			}
+		}
+	})
+
+	prevDial := dialUpstreamFn
+	dialUpstreamFn = func(egresspolicy.Verdict, string, netip.AddrPort, int) (net.Conn, error) {
+		return net.Dial("tcp", ln.Addr().String())
+	}
+	t.Cleanup(func() { dialUpstreamFn = prevDial })
+
+	guestSide, proxySide := net.Pipe()
+	dst := netip.AddrPortFrom(netip.MustParseAddr("203.0.113.10"), 443)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handleTLS(proxySide, ent, dst)
+	}()
+	// A real ClientHello so peekClientHello sees the SNI. The handshake never
+	// completes — the far end is not a TLS server — but the hello is all it
+	// takes to put the connection into the splice.
+	tc := tls.Client(guestSide, &tls.Config{ServerName: secHostB, InsecureSkipVerify: true, MinVersion: tls.VersionTLS12})
+	hs := make(chan error, 1)
+	go func() { hs <- tc.Handshake() }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for ent.live.count() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the connection was never registered as spliced — this test would prove nothing")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case <-done:
+		t.Fatalf("handleTLS returned before the re-apply; the fixture never held a live splice")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// The re-apply: same sandbox, a policy that now carries a placeholder.
+	ph := secPlaceholder("resplice")
+	armedPol := secPolicy(t, []egresspolicy.Rule{
+		{Host: secHostA, Headers: map[string]string{secAuthHeader: "Bearer " + ph}},
+	}, []string{secHostA, secHostB}, nil)
+	proxyRegister(ip, "pt-test-"+sbx, sbx, armedPol, ent.ca)
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("a spliced connection outlived a policy that started carrying a credential placeholder")
+	}
+	select {
+	case <-hs:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the guest's handshake neither completed nor failed after the splice was closed")
+	}
+}
+
+// ── what the guest is told about a failure ──────────────────────────────────
+
+// captureLog redirects the standard logger into a buffer for the rest of the
+// test and returns an accessor for everything written to it.
+func captureLog(t *testing.T) func() string {
+	t.Helper()
+	var mu sync.Mutex
+	var buf bytes.Buffer
+	prevOut, prevFlags := log.Writer(), log.Flags()
+	log.SetOutput(&lockedWriter{mu: &mu, w: &buf})
+	log.SetFlags(0)
+	t.Cleanup(func() {
+		log.SetOutput(prevOut)
+		log.SetFlags(prevFlags)
+	})
+	return func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return buf.String()
+	}
+}
+
+// TestUpstreamFailureTextNeverReachesTheGuest pins the rule that an error built
+// out of the ORIGIN's bytes is never relayed.
+//
+// Both refusals here are written INSTEAD OF the response, so neither passes
+// through scrubResponse — the scrubber only ever sees a response the proxy
+// decided to deliver. That made two 502 bodies a clean reflector for any origin
+// willing to echo a request header back:
+//
+//   - "upstream read failed: " + err, where err is http.ReadResponse quoting
+//     the origin's own status line / Content-Length / Transfer-Encoding; and
+//   - "…the response was refused: " + gerr, where armedResponseGuard quoted the
+//     origin's Content-Encoding token. That one is the worse of the two: it
+//     needs only a reflecting origin, and it fires on an ARMED connection where
+//     the credential has just been injected.
+func TestUpstreamFailureTextNeverReachesTheGuest(t *testing.T) {
+	logged := captureLog(t)
+	phA, phB := secPlaceholder("errtextA"), secPlaceholder("errtextB")
+	// Two bindings so both credential shapes are in the armed set: secCred for
+	// the paths that quote raw bytes, secFoldedCred for the one that lowercases
+	// what it quotes.
+	ent := secArmedSandbox(t, "sbx_errtext", "10.42.7.32",
+		[]SecretBindingView{
+			secView(phA, []string{secHostA}, []string{"authorization"}),
+			secView(phB, []string{secHostB}, []string{"authorization"}),
+		},
+		[]string{secCred, secFoldedCred}, nil, nil)
+
+	cases := []struct {
+		name  string
+		cred  string
+		reply string
+	}{
+		{
+			// http.ReadResponse fails with `malformed HTTP status code "…"`,
+			// quoting the origin's bytes verbatim.
+			name:  "malformed status line",
+			cred:  secCred,
+			reply: "HTTP/1.1 " + secCred + "\r\nContent-Length: 0\r\n\r\n",
+		},
+		{
+			// armedResponseGuard's own refusal, on an armed connection, against
+			// an origin that does nothing but reflect.
+			name:  "content-coding token",
+			cred:  secFoldedCred,
+			reply: "HTTP/1.1 200 OK\r\nContent-Encoding: " + secFoldedCred + "\r\nContent-Length: 2\r\n\r\nok",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reply := tc.reply
+			origin := newSecOrigin(t, func(_ int, _ *http.Request, _ *bufio.Reader, c net.Conn) bool {
+				_, _ = io.WriteString(c, reply)
+				return false
+			})
+			rig := startArmedRig(t, ent, secHostA, origin, egresspolicy.VerdictAllowByDomain)
+			req := rig.send(t, http.MethodGet, "/", secHostA, nil)
+			resp := rig.read(t, req)
+			if resp.StatusCode != http.StatusBadGateway {
+				t.Fatalf("status = %d, want 502", resp.StatusCode)
+			}
+			body := readBody(t, resp)
+			if strings.Contains(body, tc.cred) {
+				t.Fatalf("the 502 body relayed the origin's bytes to the guest: %q", body)
+			}
+		})
+	}
+	// The host log is the other sink these errors reach, and it is held to the
+	// same rule: the shape is loggable, the origin's data is not.
+	if all := logged(); strings.Contains(all, secCred) || strings.Contains(all, secFoldedCred) {
+		for _, line := range strings.Split(all, "\n") {
+			if strings.Contains(line, secCred) || strings.Contains(line, secFoldedCred) {
+				t.Errorf("a log line carries the credential: %q", line)
+			}
+		}
+		t.FailNow()
+	}
+}
+
+// TestArmedResponseScrubsHeaderNames: scrubResponse iterated `for _, vals :=
+// range resp.Header` and never looked at the map KEY, so an origin replying
+// with a header whose NAME was the credential handed it straight to the guest
+// while the identical bytes in a header VALUE were correctly redacted.
+//
+// Go canonicalizes the key, which folds alphabetic case — so this costs a
+// mixed-case credential a little entropy and a lowercase-hex or digit-bearing
+// one none at all. resp.Status is scrubbed for exactly this reason already; the
+// name is the same channel with a different parser in front of it.
+func TestArmedResponseScrubsHeaderNames(t *testing.T) {
+	ph := secPlaceholder("hdrname")
+	ent := secArmedSandbox(t, "sbx_hdrname", "10.42.7.33",
+		[]SecretBindingView{secView(ph, []string{secHostA}, []string{"authorization"})},
+		[]string{secFoldedCred}, nil, nil)
+
+	origin := newSecOrigin(t, func(_ int, _ *http.Request, _ *bufio.Reader, c net.Conn) bool {
+		_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\n"+
+			secFoldedCred+": 1\r\n"+
+			"X-Echo: "+secFoldedCred+"\r\n"+
+			"Content-Length: 2\r\n\r\nok")
+		return true
+	})
+	rig := startArmedRig(t, ent, secHostA, origin, egresspolicy.VerdictAllowByDomain)
+	req := rig.send(t, http.MethodGet, "/", secHostA, nil)
+	resp := rig.read(t, req)
+
+	// The control. If this fails the fixture is wrong — the credential is not
+	// in the scrub set at all — and the assertion below would pass vacuously.
+	if got := resp.Header.Get("X-Echo"); strings.Contains(got, secFoldedCred) {
+		t.Fatalf("X-Echo = %q: the fixture's credential is not being scrubbed at all", got)
+	}
+	for name := range resp.Header {
+		if strings.Contains(name, secFoldedCred) {
+			t.Fatalf("a response header NAME carried the credential to the guest: %q", name)
+		}
+	}
+	_ = readBody(t, resp)
+}
+
+// ── bounds on a proxied connection ──────────────────────────────────────────
+
+// TestUpstreamStallEndsTheExchange: nothing ever called SetDeadline on the
+// upstream connection. dialUpstream set a Dialer.Timeout, which covers the
+// connect and nothing after it, so an origin that accepted a request and then
+// went silent held a host goroutine, a guest fd and an upstream fd for as long
+// as it liked — and the guest that opened it was free to open more.
+func TestUpstreamStallEndsTheExchange(t *testing.T) {
+	prev := upstreamIdleTimeout
+	upstreamIdleTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { upstreamIdleTimeout = prev })
+
+	ph := secPlaceholder("stall")
+	ent := secArmedSandbox(t, "sbx_stall", "10.42.7.34",
+		[]SecretBindingView{secView(ph, []string{secHostA}, []string{"authorization"})},
+		[]string{secCred}, nil, nil)
+
+	// Reads the request, answers nothing, holds the connection open.
+	origin := newSecOrigin(t, func(_ int, _ *http.Request, _ *bufio.Reader, _ net.Conn) bool {
+		return true
+	})
+	rig := startArmedRig(t, ent, secHostA, origin, egresspolicy.VerdictAllowByDomain)
+	req := rig.send(t, http.MethodGet, "/", secHostA, nil)
+
+	start := time.Now()
+	resp := rig.read(t, req)
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("the stalled exchange took %s to end", elapsed.Round(time.Millisecond))
+	}
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", resp.StatusCode)
+	}
+	_ = readBody(t, resp)
+}
+
+// TestRefusedResponseIsNotDrainedFirst pins the close ORDER on the guard's
+// refusal path.
+//
+// resp.Body.Close() does not merely release the body — net/http reads it to the
+// end so the connection can be reused. Calling it before closing the upstream
+// meant an origin that claimed a 1 TiB body got the host to read a 1 TiB body,
+// with no deadline, AFTER the proxy had already decided the response was
+// undeliverable.
+func TestRefusedResponseIsNotDrainedFirst(t *testing.T) {
+	ph := secPlaceholder("drain")
+	ent := secArmedSandbox(t, "sbx_drain", "10.42.7.35",
+		[]SecretBindingView{secView(ph, []string{secHostA}, []string{"authorization"})},
+		[]string{secCred}, nil, nil)
+
+	// A refused shape (a coded body) in front of an enormous one, delivered as
+	// fast as the socket will take it.
+	origin := newSecOrigin(t, func(_ int, _ *http.Request, _ *bufio.Reader, c net.Conn) bool {
+		_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 1099511627776\r\n\r\n")
+		chunk := make([]byte, 64<<10)
+		for {
+			if _, err := c.Write(chunk); err != nil {
+				return false
+			}
+		}
+	})
+	rig := startArmedRig(t, ent, secHostA, origin, egresspolicy.VerdictAllowByDomain)
+	req := rig.send(t, http.MethodGet, "/", secHostA, nil)
+
+	start := time.Now()
+	resp := rig.read(t, req)
+	elapsed := time.Since(start)
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", resp.StatusCode)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("the refusal took %s: the host drained the body it had just refused", elapsed.Round(time.Millisecond))
+	}
+	_ = readBody(t, resp)
+}
+
+// TestSpliceIsBounded: splice was two bare io.Copy calls with the read deadline
+// explicitly cleared beforehand. A connection that went quiet, or one that
+// stayed busy forever, was a permanent host resource — and the guest chooses
+// how many of those it opens.
+func TestSpliceIsBounded(t *testing.T) {
+	t.Run("idle", func(t *testing.T) {
+		guest, proxyA := net.Pipe()
+		proxyB, origin := net.Pipe()
+		defer func() { _ = guest.Close(); _ = origin.Close() }()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			spliceWithin(proxyA, proxyB, 100*time.Millisecond, time.Now().Add(time.Minute))
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("a spliced connection with no traffic in either direction never ended")
+		}
+	})
+
+	t.Run("lifetime", func(t *testing.T) {
+		guest, proxyA := net.Pipe()
+		proxyB, origin := net.Pipe()
+		defer func() { _ = guest.Close(); _ = origin.Close() }()
+
+		// Traffic the whole time, so only the absolute bound can end this.
+		go func() {
+			for {
+				if _, err := guest.Write([]byte("x")); err != nil {
+					return
+				}
+			}
+		}()
+		go func() { _, _ = io.Copy(io.Discard, origin) }()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			spliceWithin(proxyA, proxyB, time.Minute, time.Now().Add(300*time.Millisecond))
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("a busy spliced connection ignored its absolute lifetime bound")
+		}
+	})
+}
+
+// TestPerSandboxConnectionCap: acceptLoop accepted without limit and the
+// listener is SHARED by every sandbox on the host, so one guest opening
+// descriptors until the process ran out took every other tenant's egress with
+// it. That is the cross-tenant half of an otherwise ordinary resource bug.
+func TestPerSandboxConnectionCap(t *testing.T) {
+	const sbx, other = "sbx_cap", "sbx_cap_neighbour"
+	t.Cleanup(func() {
+		proxyConns.Lock()
+		delete(proxyConns.n, sbx)
+		delete(proxyConns.n, other)
+		delete(proxyConns.lastLog, sbx)
+		delete(proxyConns.lastLog, other)
+		proxyConns.Unlock()
+	})
+
+	for i := 0; i < maxConnsPerSandbox; i++ {
+		if ok, _ := proxyConnAcquire(sbx); !ok {
+			t.Fatalf("connection %d of %d was refused below the cap", i, maxConnsPerSandbox)
+		}
+	}
+	ok, report := proxyConnAcquire(sbx)
+	if ok {
+		t.Fatalf("the cap did not hold at %d connections", maxConnsPerSandbox)
+	}
+	if !report {
+		t.Fatalf("the first over-cap refusal was not reported")
+	}
+	if _, report := proxyConnAcquire(sbx); report {
+		t.Fatalf("every over-cap refusal is reported: a guest parked at the cap writes the log flood itself")
+	}
+	// One sandbox at its cap must not be another sandbox's problem.
+	if ok, _ := proxyConnAcquire(other); !ok {
+		t.Fatalf("a neighbouring sandbox was refused because this one is at its cap")
+	}
+	proxyConnRelease(other)
+
+	proxyConnRelease(sbx)
+	if ok, _ := proxyConnAcquire(sbx); !ok {
+		t.Fatalf("a released slot was not reusable")
+	}
+	for i := 0; i < maxConnsPerSandbox; i++ {
+		proxyConnRelease(sbx)
+	}
+	proxyConns.Lock()
+	_, still := proxyConns.n[sbx]
+	proxyConns.Unlock()
+	if still {
+		t.Fatalf("a sandbox with no connections left an entry behind — the map grows with every sandbox the host ever ran")
+	}
+}
+
+// TestHandleProxyConnTakesTheConnectionCap is a source fence. The cap is worth
+// nothing unless the ACCEPT path takes it, and it has to be taken before the
+// connection costs anything — there is no runtime moment at which "this was
+// checked first" can be observed.
+func TestHandleProxyConnTakesTheConnectionCap(t *testing.T) {
+	src, err := os.ReadFile("egressproxy.go")
+	if err != nil {
+		t.Fatalf("read egressproxy.go: %v", err)
+	}
+	body := funcBody(t, string(src), "func handleProxyConn(")
+	if !strings.Contains(body, "proxyConnAcquire(") {
+		t.Fatalf("handleProxyConn does not take a connection slot; the cap is unreachable")
+	}
+	if !strings.Contains(body, "defer proxyConnRelease(") {
+		t.Fatalf("handleProxyConn does not release its slot on every exit path")
+	}
+	if i, j := strings.Index(body, "proxyConnAcquire("), strings.Index(body, "originalDst("); i < 0 || j < 0 || i > j {
+		t.Fatalf("the cap must be taken before the connection is worked on, not after")
+	}
+}
+
+// TestConnectIsRefused: RequestHost normalizes `CONNECT host:443` perfectly
+// happily, so a CONNECT that reached pumpHTTP was policy-checked and then
+// forwarded to the origin as an ordinary request. Nothing routes one here today
+// (guest traffic is redirected, so it addresses the origin rather than a
+// proxy), but what a CONNECT asks for is an opaque guest-chosen tunnel, which
+// is the one shape this file can neither substitute into nor scrub.
+func TestConnectIsRefused(t *testing.T) {
+	pol := secPolicy(t, nil, []string{secHostA}, nil)
+	ent := &proxyEntry{sandboxID: "sbx_connect", policy: pol}
+
+	dialed := make(chan struct{}, 1)
+	prevDial := dialUpstreamFn
+	dialUpstreamFn = func(egresspolicy.Verdict, string, netip.AddrPort, int) (net.Conn, error) {
+		select {
+		case dialed <- struct{}{}:
+		default:
+		}
+		return nil, fmt.Errorf("must not dial")
+	}
+	t.Cleanup(func() { dialUpstreamFn = prevDial })
+
+	guestSide, proxySide := net.Pipe()
+	dst := netip.AddrPortFrom(netip.MustParseAddr("203.0.113.10"), 80)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pumpHTTP(proxySide, ent, egresspolicy.VerdictAllowByCIDR, "", dst, 80, nil)
+	}()
+	_ = guestSide.SetDeadline(time.Now().Add(10 * time.Second))
+	go func() {
+		_, _ = io.WriteString(guestSide,
+			"CONNECT "+secHostA+":443 HTTP/1.1\r\nHost: "+secHostA+":443\r\n\r\n")
+	}()
+
+	resp, err := http.ReadResponse(bufio.NewReader(guestSide), nil)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("status = %d, want 405 — CONNECT must be refused by method, not policy-checked and forwarded", resp.StatusCode)
+	}
+	_ = readBody(t, resp)
+	select {
+	case <-dialed:
+		t.Fatalf("the proxy dialed upstream for a CONNECT")
+	default:
+	}
+	_ = guestSide.Close()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("pumpHTTP did not return")
 	}
 }
 

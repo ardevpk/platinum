@@ -129,6 +129,30 @@ func transformCarriesPlaceholder(headers map[string]string) bool {
 	return false
 }
 
+// policyCarriesPlaceholder reports whether ANY transform rule in the policy
+// would put a placeholder on the wire. It is the whole-policy form of the
+// question transformCarriesPlaceholder asks about one host's rule, and it is
+// what proxyEntry.carriesPlaceholder is computed from at registration.
+//
+// The distinction that matters is that this is STATIC. It is a property of the
+// bytes the control plane sent, fixed for the lifetime of the applied policy,
+// so a decision made from it at connect time stays true for the life of the
+// connection — which "is a credential armed right now?" does not. See the note
+// on proxyEntry.carriesPlaceholder for what that bought.
+func policyCarriesPlaceholder(p *egresspolicy.Policy) bool {
+	if p == nil {
+		return false
+	}
+	for _, r := range p.Rules {
+		for _, v := range r.Headers {
+			if containsPlaceholderShape(v) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ── why "unresolved" is counted and not detected ────────────────────────────
 //
 // The property is that a placeholder the transform wrote never reaches an
@@ -401,15 +425,41 @@ func secretsPolicySupportsArming(views []SecretBindingView, ent *proxyEntry) err
 			if len(rule) == 0 {
 				return fmt.Errorf("allow %q has no transform rule, so TLS would not be terminated for it", host)
 			}
-			placed := false
+			// Occurrences, not headers, and counted across the WHOLE rule for
+			// this host rather than only across the headers the binding named.
+			//
+			// substituteRequest spends one shared per-request budget of
+			// occurrencesPerBinding (=1) across every header of the rule. A
+			// second occurrence anywhere — a placeholder the control plane put
+			// in two headers, or twice in one value — is therefore declined by
+			// resolve(), counted as unresolved, and turns into a 503 for that
+			// host on EVERY request, forever. An occurrence in a header the
+			// binding did not name reaches the same 503 by the other branch of
+			// resolve(), which is why it is counted here too.
+			//
+			// Refused at ARM time rather than repaired in the datapath, and
+			// refused loudly. Making the pass silently resolve a second
+			// occurrence would raise the request's length amplification above
+			// the bound occurrencesPerBinding exists to set; making it drop one
+			// would send a request the operator did not write. Both are guesses
+			// about a policy the control plane should not have emitted — and
+			// the control plane already 409s this at bind time, so a policy
+			// that reaches here with it is a bug worth surfacing rather than
+			// smoothing over.
+			occurrences, named := 0, 0
 			for name, val := range rule {
-				if headers[textproto.CanonicalMIMEHeaderKey(name)] && strings.Contains(val, v.Placeholder) {
-					placed = true
-					break
+				n := strings.Count(val, v.Placeholder)
+				occurrences += n
+				if headers[textproto.CanonicalMIMEHeaderKey(name)] {
+					named += n
 				}
 			}
-			if !placed {
+			if named == 0 {
 				return fmt.Errorf("allow %q: no transform header carries this binding's placeholder", host)
+			}
+			if occurrences > occurrencesPerBinding {
+				return fmt.Errorf("allow %q: the transform rule carries this binding's placeholder %d times, but only %d occurrence(s) per request can be resolved",
+					host, occurrences, occurrencesPerBinding)
 			}
 		}
 	}
@@ -675,22 +725,35 @@ var armedStripHeaders = []string{
 // every case is "the credential leaves in a form the scrubber cannot see", and
 // there is nothing to degrade to.
 //
-// Error text names the SHAPE, never anything derived from a value.
+// Error text names the SHAPE, never anything derived from a value — and, since
+// this error is the one refusal message built out of the RESPONSE rather than
+// out of the request, never anything derived from the origin's bytes either.
+// The content-coding branch used to quote the offending token: on an ARMED
+// connection, against an origin that reflects a request header into
+// Content-Encoding, that put the credential into the error, into the host log,
+// and into a 502 body that pumpHTTP writes INSTEAD OF the response and so
+// never runs through the scrubber. A reflecting origin was the whole
+// requirement. The shape is "a coded body"; which coding it claimed is the
+// origin's data and is worth nothing to anyone reading either sink.
 func armedResponseGuard(resp *http.Response) error {
+	// safeErrf, not fmt.Errorf: pumpHTTP relays this text to the guest, and the
+	// type is what says it may. Every argument below is a status code this
+	// proxy read out of a fixed set — nothing here is origin bytes, and that is
+	// the property the type is standing in for.
 	switch {
 	case resp.StatusCode == http.StatusSwitchingProtocols:
-		return errors.New("the origin switched protocols (101); everything after that is opaque bytes")
+		return safeErrf("the origin switched protocols (101); everything after that is opaque bytes")
 	case resp.StatusCode/100 == 1:
-		return fmt.Errorf("the origin sent an informational response (%d) on a connection carrying an injected credential", resp.StatusCode)
+		return safeErrf("the origin sent an informational response (%d) on a connection carrying an injected credential", resp.StatusCode)
 	case resp.StatusCode == http.StatusPartialContent:
-		return errors.New("the origin returned partial content (206); a ranged read can split a credential across two responses")
+		return safeErrf("the origin returned partial content (206); a ranged read can split a credential across two responses")
 	case resp.StatusCode == http.StatusNotModified:
-		return errors.New("the origin returned not-modified (304); a conditional response is a one-bit oracle for a body that was never shown")
+		return safeErrf("the origin returned not-modified (304); a conditional response is a one-bit oracle for a body that was never shown")
 	}
 	for _, ce := range resp.Header.Values("Content-Encoding") {
 		for _, tok := range strings.Split(ce, ",") {
 			if t := strings.ToLower(strings.TrimSpace(tok)); t != "" && t != "identity" {
-				return fmt.Errorf("the origin returned a %q-coded body after an identity-only request", t)
+				return safeErrf("the origin returned a content-coded body after an identity-only request")
 			}
 		}
 	}
@@ -718,7 +781,30 @@ func (a *armedSet) scrubResponse(resp *http.Response, req *http.Request) error {
 	// Location, Set-Cookie, WWW-Authenticate, and every X-* an origin invents:
 	// a header value is as good a channel as a body, and a redirect is the
 	// cheapest one to build.
-	for _, vals := range resp.Header {
+	//
+	// The NAME is scanned too, and a header whose name carries a credential is
+	// DROPPED rather than renamed. This loop used to read `for _, vals :=
+	// range` — the map key was never looked at — so an origin replying with
+	//
+	//	sk-live-0123456789abcdef: 1
+	//
+	// handed the whole value straight to the guest while the identical bytes in
+	// X-Echo were correctly redacted. Go's canonicalization folds alphabetic
+	// case, which costs an attacker a little entropy in a mixed-case
+	// credential and none at all in a lowercase-hex or digit-bearing one.
+	//
+	// Dropped rather than re-keyed under a safe name because a header name is a
+	// protocol token, not a datum: there is no reading of "the origin named a
+	// field after the credential it was just sent" under which the field is
+	// worth relaying, and re-keying would only move the same bytes into a
+	// value. resp.Status is scrubbed two lines up for the same reason — a
+	// hostile origin puts bytes wherever the parser will accept them.
+	for name, vals := range resp.Header {
+		if _, n, m := a.scrubString(name); n > 0 {
+			mask |= m
+			delete(resp.Header, name)
+			continue
+		}
 		for i, v := range vals {
 			if nv, n, m := a.scrubString(v); n > 0 {
 				vals[i], mask = nv, mask|m
@@ -937,6 +1023,30 @@ type scrubResult struct {
 // the top" loop is quadratic, and the number of hits is chosen by the origin.
 //
 // Nothing already appended to `dst` is ever re-read.
+//
+// ── overlapping occurrences ─────────────────────────────────────────────────
+// After replacing a match at [best, pos) every other cursor is advanced, and
+// where it is advanced TO is the subtle part. Advancing to `pos` — which is
+// what this did — skips any occurrence that STARTS inside the replaced region
+// and RUNS PAST it, and skipping it means the caller emits its tail as raw
+// bytes. With values "ZZAB" and "ABCDEFGH_REAL_SECRET", the body
+// "xxxZZABCDEFGH_REAL_SECRETyyy" came out as "xxx" + token +
+// "CDEFGH_REAL_SECRETyyy": 18 of the 20 bytes of the second value survived,
+// which is not what "no credential passes through, whole or split" says.
+//
+// The rule below is that a cursor moves to the earliest occurrence that both
+// starts after `best` and ENDS after `pos`, and an occurrence ends after `pos`
+// exactly when it starts at or after pos-len(v)+1. So one bounded search per
+// value per match, as before; occurrences wholly buried inside what was just
+// replaced fall out for free (their tail is empty, so they cannot satisfy the
+// second condition), and an occurrence with a visible tail is selected on the
+// next iteration and redacted with a token of its own rather than emitted.
+//
+// The cost is that a match can now advance `emitted` by as little as one byte,
+// where before it advanced by len(v). That needs a value with a border nearly
+// its own length — "AAAA…" and nothing a real credential looks like — and the
+// value is the operator's, not the origin's, so it is not a lever the origin
+// can pull.
 func scrubBufInto(dst, in []byte, from int, values [][]byte, cur []int) (scrubResult, int) {
 	res := scrubResult{buf: dst, scanned: from}
 	if len(values) == 0 || from >= len(in) {
@@ -963,18 +1073,34 @@ func scrubBufInto(dst, in []byte, from int, values [][]byte, cur []int) (scrubRe
 		if best < 0 {
 			break
 		}
-		res.buf = append(res.buf, in[emitted:best]...)
+		// best < emitted is the overlapping case: the bytes up to `emitted`
+		// are already replaced, and only this occurrence's tail is left to
+		// account for. It gets its own token — constant length, so the two
+		// tokens say nothing about how far the values overlapped.
+		if best > emitted {
+			res.buf = append(res.buf, in[emitted:best]...)
+		}
 		res.buf = append(res.buf, scrubToken...)
 		if bestIdx < 64 {
 			res.mask |= 1 << uint(bestIdx)
 		}
 		hits++
-		emitted = best + bestLen
+		if e := best + bestLen; e > emitted {
+			emitted = e
+		}
 		pos = emitted
 		for i, v := range values {
-			if cur[i] >= 0 && cur[i] < pos {
-				cur[i] = indexFrom(in, v, pos)
+			if cur[i] < 0 || cur[i] >= pos {
+				continue
 			}
+			// Earliest occurrence starting after `best` that still ends after
+			// `pos`; anything ending at or before `pos` is entirely inside
+			// bytes the guest will never see.
+			start := pos - len(v) + 1
+			if start < best+1 {
+				start = best + 1
+			}
+			cur[i] = indexFrom(in, v, start)
 		}
 	}
 	res.consumed = emitted
