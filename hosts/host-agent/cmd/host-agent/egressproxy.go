@@ -79,6 +79,65 @@ const (
 	idleTimeout = 120 * time.Second
 )
 
+// ── bounds on a proxied connection ──────────────────────────────────────────
+//
+// Every connection here is paid for by the HOST: two file descriptors, two
+// goroutines, and on a terminated connection a reader and a writer besides.
+// The listener is SHARED by every sandbox on the box, so an unbounded version
+// of any of these is not a per-tenant problem — the tenant that exhausts the
+// process's descriptors takes every other tenant's egress down with it.
+//
+// Before these existed the only deadline in the datapath was helloTimeout, and
+// it was explicitly CLEARED (twice) the moment the hello had been read. A guest
+// that opened a connection, sent a request head and then dribbled its body one
+// byte at a time held a host goroutine and an upstream socket for as long as it
+// cared to; a guest that asked for a large object and then stopped reading held
+// both AND blocked the proxy inside a write, where no read deadline can reach
+// it. Neither needed a hostile origin, and neither ever ended on its own.
+//
+// These are `var` rather than `const` for ONE reason: the tests shrink them so
+// a timeout is observable inside a test's own deadline. Nothing outside a
+// _test.go file assigns them — the same seam discipline as dialUpstreamFn.
+var (
+	// exchangeTimeout is the absolute ceiling on ONE request/response exchange.
+	// Applied to both legs and re-armed per request, so a kept-alive connection
+	// never inherits an expired deadline from the request before it. Generous
+	// on purpose: it is the bound on a legitimately large transfer, and the
+	// cheap failures are caught by upstreamIdleTimeout long before it.
+	exchangeTimeout = 30 * time.Minute
+	// upstreamIdleTimeout is how long the origin may go completely silent
+	// mid-exchange. "No progress at all" is a different and far cheaper failure
+	// than "a long transfer", and it is the one an origin can inflict for free.
+	upstreamIdleTimeout = 120 * time.Second
+	// spliceIdleTimeout and spliceMaxLifetime bound a connection that is passed
+	// through byte for byte. A splice parses nothing, so there is no message
+	// boundary at which anything can be re-decided about it — how long it may
+	// exist is the only control left over one.
+	//
+	// The idle bound is enforced by re-arming a read deadline around io.Copy,
+	// so detection lands somewhere between one and two idle windows after the
+	// last byte. That imprecision buys the kernel-side splice(2) fast path,
+	// which a per-read copy loop would give up.
+	spliceIdleTimeout = 10 * time.Minute
+	spliceMaxLifetime = 6 * time.Hour
+)
+
+const (
+	// maxConnsPerSandbox caps how many connections one sandbox may have in
+	// flight through the proxy at once. Two descriptors each, against a
+	// process-wide limit shared with every other tenant and with the host
+	// agent's own work (CH supervision, CP polling, S3), so the cap is what
+	// turns "a guest opened 60k sockets" from a host outage into that guest's
+	// own problem. 256 is far above any real workload's concurrency — a package
+	// install or a container pull runs tens — and far below anything that
+	// threatens the process.
+	maxConnsPerSandbox = 256
+	// proxyConnLogEvery throttles the over-cap log line. Without it a guest
+	// sitting at the cap writes one line per connect attempt, which is a log
+	// flood it gets for free.
+	proxyConnLogEvery = 30 * time.Second
+)
+
 // maxInformationalResponses bounds how many 1xx responses the proxy will read
 // past while waiting for the final response to one request.
 //
@@ -121,20 +180,168 @@ type proxyEntry struct {
 	// installed (a create-time apply runs before the in-VM agent answers), so
 	// syncGuestCA finishes the job at guest-ready.
 	caPending bool
+	// carriesPlaceholder reports that this sandbox's APPLIED POLICY would put a
+	// credential placeholder on the wire for some host. It is a STATIC property
+	// of the policy, computed once here, and it is what handleTLS refuses to
+	// splice on.
+	//
+	// ── Why the armed check was not enough ──────────────────────────────────
+	// The invariant is "a sandbox that carries a credential never holds an
+	// opaque :443 connection". armedFor() is a LIVE reading taken once, at
+	// connect time, and a spliced connection has no message boundary at which
+	// to take it again — so the invariant was only ever enforced against
+	// connections that arrived AFTER the credential was armed. Every sandbox is
+	// unarmed at boot and re-enters unarmed on any lease hiccup (the <30s
+	// condition in secretsHealthy, an anti-spoof flap, the window secretSweep
+	// opens ahead of leaseOnce). Opening connections early to an allow-listed
+	// host with no rule of its own, and holding them, therefore bought a
+	// permanently spliced socket: a later armed request writes the credential
+	// to that host, and the stored value is read back through the grandfathered
+	// connection, which pumpHTTP, armedResponseGuard and scrubResponse never
+	// touch.
+	//
+	// A static flag closes it because of the ORDERING. The policy is applied
+	// before the guest has a network at all, and arming REQUIRES a policy that
+	// already carries the binding's placeholder in a transform rule for every
+	// host on its allow-list (secretsPolicySupportsArming, which the lease path
+	// and secretsHealthy both gate on). So this flag is necessarily set earlier
+	// than any credential can be armed, and there is no window in which a
+	// connection is spliced and only later becomes one that has to be scrubbed.
+	// The single exception is a policy RE-APPLY that introduces a placeholder
+	// where the previous policy had none, which is why proxyRegister tears down
+	// whatever the previous entry left open.
+	carriesPlaceholder bool
+	// live tracks the connections this sandbox currently holds OPAQUE, so a
+	// re-apply has something to tear down. Only spliced connections are in it:
+	// a terminated one re-reads the registry on every request and needs no
+	// external nudge.
+	live liveSplices
+}
+
+// liveSplices is the set of teardowns for one sandbox's opaque connections.
+//
+// Keyed by a serial rather than by net.Conn so a handler removes exactly its
+// own entry, and holding a closure rather than a conn so both ends of a splice
+// go down together — closing only the guest side leaves the upstream copy
+// goroutine parked until its idle deadline.
+type liveSplices struct {
+	mu sync.Mutex
+	m  map[uint64]func()
+	n  uint64
+}
+
+func (l *liveSplices) add(closeBoth func()) uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.m == nil {
+		l.m = map[uint64]func(){}
+	}
+	l.n++
+	l.m[l.n] = closeBoth
+	return l.n
+}
+
+func (l *liveSplices) remove(id uint64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.m, id)
+}
+
+func (l *liveSplices) count() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.m)
+}
+
+// closeAll tears down every registered connection and returns how many there
+// were. The closures run OUTSIDE the lock: a handler removing itself as it
+// unwinds would otherwise deadlock against the caller that just closed it.
+func (l *liveSplices) closeAll() int {
+	l.mu.Lock()
+	fns := make([]func(), 0, len(l.m))
+	for id, fn := range l.m {
+		fns = append(fns, fn)
+		delete(l.m, id)
+	}
+	l.mu.Unlock()
+	for _, fn := range fns {
+		fn()
+	}
+	return len(fns)
 }
 
 func proxyRegister(ip, tap, sandboxID string, p *egresspolicy.Policy, ca *sandboxCA) {
+	ent := &proxyEntry{sandboxID: sandboxID, tap: tap, policy: p, ca: ca,
+		carriesPlaceholder: policyCarriesPlaceholder(p)}
 	proxyReg.Lock()
-	ent := &proxyEntry{sandboxID: sandboxID, tap: tap, policy: p, ca: ca}
+	prev := proxyReg.byIP[ip]
 	proxyReg.byIP[ip] = ent
 	proxyReg.byTap[tap] = ip
 	proxyReg.Unlock()
+	// A policy that has STARTED carrying a placeholder must not leave the
+	// sandbox's already-open opaque connections running. They were spliced
+	// under a policy that had no credential to protect, they cannot be scrubbed
+	// now, and the credential about to be armed is exactly what would come back
+	// through one. On every ordinary path this closes nothing: a policy that
+	// already carried a placeholder never spliced anything, so the set is
+	// empty.
+	if ent.carriesPlaceholder && prev != nil {
+		if n := prev.live.closeAll(); n > 0 {
+			secretLog("closed %d spliced connection(s) for %s: the applied policy now carries a credential placeholder", n, sandboxID)
+		}
+	}
 	// A policy re-apply can narrow the domain list or drop a transform rule out
 	// from under a credential that is already armed. Re-validate here rather
 	// than at the next request: an armed binding whose host no longer forces
 	// TLS termination would be spliced through unsubstituted AND unscrubbed,
 	// which is silent in the datapath and loud only here.
 	reviewArmedSecrets(sandboxID, ent)
+}
+
+// ── per-sandbox connection cap ──────────────────────────────────────────────
+
+// proxyConns counts each sandbox's in-flight proxied connections.
+//
+// Deliberately NOT a field on proxyEntry: a policy re-apply replaces the entry
+// while its connections are still running, and a counter that moved with the
+// entry would leak one slot per connection that outlived one — which an
+// attacker reaches by doing nothing at all, since the leak is in the accounting
+// rather than in the traffic.
+var proxyConns = struct {
+	sync.Mutex
+	n       map[string]int
+	lastLog map[string]time.Time
+}{n: map[string]int{}, lastLog: map[string]time.Time{}}
+
+// proxyConnAcquire takes one of the sandbox's slots. The second return value is
+// the log throttle: report is true at most once per proxyConnLogEvery, so a
+// guest parked at the cap cannot turn the refusal into a log flood.
+func proxyConnAcquire(sandboxID string) (ok, report bool) {
+	now := time.Now()
+	proxyConns.Lock()
+	defer proxyConns.Unlock()
+	if proxyConns.n[sandboxID] < maxConnsPerSandbox {
+		proxyConns.n[sandboxID]++
+		return true, false
+	}
+	if now.Sub(proxyConns.lastLog[sandboxID]) < proxyConnLogEvery {
+		return false, false
+	}
+	proxyConns.lastLog[sandboxID] = now
+	return false, true
+}
+
+func proxyConnRelease(sandboxID string) {
+	proxyConns.Lock()
+	defer proxyConns.Unlock()
+	if k := proxyConns.n[sandboxID] - 1; k > 0 {
+		proxyConns.n[sandboxID] = k
+		return
+	}
+	// Deleted rather than left at zero: sandbox ids are unbounded over the life
+	// of the process.
+	delete(proxyConns.n, sandboxID)
+	delete(proxyConns.lastLog, sandboxID)
 }
 
 func proxyUnregister(ip string) {
@@ -251,6 +458,18 @@ func handleProxyConn(c net.Conn) {
 		log.Printf("[egress-proxy] refusing %s: no policy registered", srcIP)
 		return
 	}
+	// The cap is taken here, before anything is read or dialed, because every
+	// step below costs the host something. Refused by closing the socket: there
+	// is no HTTP response yet to carry a status, and the guest is meant to
+	// experience its own cap as connection pressure rather than as a message it
+	// can distinguish from the origin's.
+	if ok, report := proxyConnAcquire(ent.sandboxID); !ok {
+		if report {
+			log.Printf("[egress-proxy] %s: refusing connection, %d already in flight", ent.sandboxID, maxConnsPerSandbox)
+		}
+		return
+	}
+	defer proxyConnRelease(ent.sandboxID)
 
 	dst, err := originalDst(c)
 	if err != nil {
@@ -304,29 +523,38 @@ func handleTLS(c net.Conn, ent *proxyEntry, dst netip.AddrPort) {
 		headers = ent.policy.RuleFor(sni)
 	}
 
-	// ── Forced termination for a sandbox carrying an armed credential ───────
+	// ── Forced termination for a sandbox that carries a credential ──────────
 	//
 	// `headers` is per-SNI; Policy.NeedsCA() (which decides whether a CA exists
 	// at all) is a global property of the policy. Splicing on "this SNI has no
 	// rule" would therefore let an allow-listed host with no rule of its own
 	// carry an unsubstituted, UNSCRUBBED response — and a response is exactly
-	// where a credential written to one host comes back from another. So for an
-	// armed sandbox every :443 connection is terminated, not only the ones that
-	// will substitute.
+	// where a credential written to one host comes back from another. So for a
+	// sandbox in the secrets datapath every :443 connection is terminated, not
+	// only the ones that will substitute.
+	//
+	// The test is ent.carriesPlaceholder — a STATIC property of the applied
+	// policy — OR'd with the live armed reading, and the static half is the one
+	// that carries the weight. armedFor() is read once, here, and a spliced
+	// connection is never re-examined: gating only on it enforced the invariant
+	// against connections that arrived after arming and grandfathered every
+	// connection that arrived before, which is a window the guest opens by
+	// connecting at boot and waiting. See proxyEntry.carriesPlaceholder.
 	//
 	// Both refusals below are fail-closed by construction. ParseSNI returns
-	// ("", nil) as SUCCESS for a hello with no server_name, so an armed
-	// sandbox reaching here with sni == "" would otherwise be spliced with no
-	// Host↔SNI pin at all; and with no authority there is no leaf, so there is
-	// nothing to terminate with.
+	// ("", nil) as SUCCESS for a hello with no server_name, so a sandbox
+	// reaching here with sni == "" would otherwise be spliced with no Host↔SNI
+	// pin at all; and with no authority there is no leaf, so there is nothing
+	// to terminate with.
 	armed := armedFor(ent.sandboxID)
-	if armed != nil {
+	mustTerminate := armed != nil || ent.carriesPlaceholder
+	if mustTerminate {
 		if sni == "" {
-			proxyLog(ent, "armed-refuse-no-sni", "", dst, "a credential is armed for this sandbox and this hello carries no server_name")
+			proxyLog(ent, "armed-refuse-no-sni", "", dst, "this sandbox is in the credential datapath and this hello carries no server_name")
 			return
 		}
 		if ent.ca == nil {
-			proxyLog(ent, "armed-refuse-no-ca", sni, dst, "a credential is armed for this sandbox but it has no egress certificate authority")
+			proxyLog(ent, "armed-refuse-no-ca", sni, dst, "this sandbox is in the credential datapath but has no egress certificate authority")
 			return
 		}
 	}
@@ -334,18 +562,30 @@ func handleTLS(c net.Conn, ent *proxyEntry, dst netip.AddrPort) {
 	// No transform for this host → splice. The bytes we already read are
 	// replayed first; nothing is decrypted, and the guest's TLS session is with
 	// the real origin, verified by the guest's own trust store.
-	if armed == nil && (len(headers) == 0 || ent.ca == nil) {
-		up, err := dialUpstream(verdict, sni, dst, 443)
+	if !mustTerminate && (len(headers) == 0 || ent.ca == nil) {
+		// Through the same seam pumpHTTP uses. It defaults to dialUpstream and
+		// only a test reassigns it; the splice branch calling the function
+		// directly meant this path — the one the whole invariant above is about
+		// — was the one path a test could not stand in front of.
+		up, err := dialUpstreamFn(verdict, sni, dst, 443)
 		if err != nil {
 			proxyLog(ent, "dial-fail", sni, dst, err.Error())
 			return
 		}
 		defer up.Close()
+		// The hello is host-originated bytes on a socket that has never had a
+		// deadline; splice arms its own below, but this write precedes it.
+		_ = up.SetWriteDeadline(time.Now().Add(dialTimeout))
 		if _, err := up.Write(hello); err != nil {
 			return
 		}
 		proxyLog(ent, "splice", sni, dst, "")
+		// Registered so a policy re-apply that starts carrying a placeholder
+		// can tear this down; see proxyRegister. Both ends, because closing one
+		// leaves the other copy direction parked until its idle deadline.
+		id := ent.live.add(func() { _ = c.Close(); _ = up.Close() })
 		splice(c, up)
+		ent.live.remove(id)
 		return
 	}
 
@@ -439,7 +679,15 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 	bw := bufio.NewWriter(client)
 
 	var (
-		up    net.Conn
+		up net.Conn
+		// upDL is the same connection as `up`, kept separately because on :443
+		// `up` is the TLS client wrapped AROUND it. Everything that reads the
+		// upstream — the response head, the body streaming through the
+		// scrubber, the drain inside resp.Body.Close() — goes through it, which
+		// is why one wrapper is used instead of a SetDeadline at each of those
+		// call sites (three of which are inside net/http, where there is no
+		// call site to reach).
+		upDL  *deadlineConn
 		upBr  *bufio.Reader
 		upKey string
 		// sticky is the last armed credential set seen on this connection. It
@@ -457,7 +705,7 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 	closeUp := func() {
 		if up != nil {
 			up.Close()
-			up, upBr, upKey = nil, nil, ""
+			up, upDL, upBr, upKey = nil, nil, nil, ""
 		}
 	}
 	defer closeUp()
@@ -468,7 +716,31 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		if err != nil {
 			return // EOF, idle timeout, or a malformed request head
 		}
-		_ = client.SetReadDeadline(time.Time{})
+		// The head is in. Everything left in this iteration is bounded from
+		// here: req.Write below READS the guest's body, and resp.Write WRITES
+		// the response back to it. This used to clear the deadline outright,
+		// which left both unbounded — a body dribbled a byte at a time, or a
+		// guest that requests a large object and then stops reading, pinned a
+		// goroutine and two descriptors indefinitely, and the second of those
+		// blocks the proxy inside a write where no read deadline can reach it.
+		// Re-armed per request so a kept-alive connection never inherits an
+		// already-expired deadline from the exchange before it.
+		exchangeDeadline := time.Now().Add(exchangeTimeout)
+		_ = client.SetReadDeadline(exchangeDeadline)
+		_ = client.SetWriteDeadline(exchangeDeadline)
+
+		// CONNECT is refused explicitly. Nothing routes one here today — guest
+		// traffic is REDIRECTED, so it addresses the origin rather than a proxy
+		// — but RequestHost normalizes `CONNECT host:443` perfectly happily,
+		// and what a CONNECT asks for is precisely the shape this file cannot
+		// substitute into or scrub: an opaque tunnel, chosen by the guest,
+		// carrying whatever it likes. The refusal is written down rather than
+		// left resting on the absence of a caller.
+		if req.Method == http.MethodConnect {
+			proxyLog(ent, "connect-refused", req.Host, dst, "")
+			writeProxyError(bw, http.StatusMethodNotAllowed, "this proxy does not accept CONNECT")
+			return
+		}
 
 		host := egresspolicy.RequestHost(req)
 		if host == "" {
@@ -611,26 +883,48 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		if forcedByName {
 			dialVerdict = egresspolicy.VerdictAllowByDomain
 		}
+		// ── what the guest is told about an upstream failure ────────────────
+		//
+		// The SHAPE, and nothing else. Every error below is built partly out of
+		// bytes somebody other than this proxy chose — a resolver's answer, an
+		// origin's certificate, an origin's status line — and relaying one into
+		// the 502 body hands an armed sandbox's guest a reflector: an origin
+		// that echoes the credential it was just sent into any field these
+		// errors quote gets it back through a body that is written INSTEAD OF
+		// the response, and so never passes the scrubber. The host log keeps
+		// the detail, run through the armed set first for the same reason.
 		key := fmt.Sprintf("%d|%s|%s", dialVerdict, host, dst)
 		if upKey != key {
 			closeUp()
 			nc, err := dialUpstreamFn(dialVerdict, host, dst, port)
 			if err != nil {
-				proxyLog(ent, "dial-fail", host, dst, err.Error())
-				writeProxyError(bw, http.StatusBadGateway, "upstream connect failed: "+err.Error())
+				detail, _, _ := sticky.scrubString(err.Error())
+				proxyLog(ent, "dial-fail", host, dst, detail)
+				writeProxyError(bw, http.StatusBadGateway, "upstream connect failed")
 				return
 			}
+			dl := &deadlineConn{Conn: nc, idle: upstreamIdleTimeout}
+			nc = dl
 			if port == 443 {
 				tc, err := reoriginateTLSFn(nc, host)
 				if err != nil {
 					nc.Close()
-					proxyLog(ent, "upstream-tls-fail", host, dst, err.Error())
-					writeProxyError(bw, http.StatusBadGateway, "upstream TLS failed: "+err.Error())
+					// x509 error text quotes the names in the certificate the
+					// ORIGIN served, which is the origin's choice of bytes.
+					detail, _, _ := sticky.scrubString(err.Error())
+					proxyLog(ent, "upstream-tls-fail", host, dst, detail)
+					writeProxyError(bw, http.StatusBadGateway, "upstream TLS failed")
 					return
 				}
 				nc = tc
 			}
-			up, upBr, upKey = nc, bufio.NewReader(nc), key
+			up, upDL, upBr, upKey = nc, dl, bufio.NewReader(nc), key
+		}
+		// Re-armed for every exchange, on a fresh connection and a reused one
+		// alike: the ceiling is per request/response, not per connection, so a
+		// kept-alive upstream does not accumulate one request's spent budget.
+		if upDL != nil {
+			upDL.renew(exchangeTimeout)
 		}
 
 		// Hop-by-hop headers are ours to manage, not the guest's to forward.
@@ -658,10 +952,22 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		resp, err := readFinalResponse(bw, upBr, req, sticky != nil)
 		if err != nil {
 			closeUp()
+			// Fixed text, for the reason above the dial: http.ReadResponse
+			// quotes the origin's own bytes into its error — a status line, a
+			// Content-Length, a Transfer-Encoding token — and an origin that
+			// puts the credential in one of those fields would otherwise have
+			// it copied verbatim into a body the scrubber never sees.
+			//
 			// If the failure was writing to the GUEST, this 502 goes nowhere —
 			// bw's error is sticky and the flush is a no-op. Harmless, and worth
 			// not branching for.
-			writeProxyError(bw, http.StatusBadGateway, "upstream read failed: "+err.Error())
+			detail, _, _ := sticky.scrubString(err.Error())
+			proxyLog(ent, "upstream-read-fail", host, dst, detail)
+			msg := "upstream response was unreadable"
+			if safe := guestSafeText(err); safe != "" {
+				msg = safe
+			}
+			writeProxyError(bw, http.StatusBadGateway, msg)
 			return
 		}
 		if sticky != nil {
@@ -671,18 +977,30 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 				// direction: close upstream and let the deferred close take the
 				// guest side. Continuing the loop over an undrained body is a
 				// guaranteed desync.
-				resp.Body.Close()
+				//
+				// closeUp() runs FIRST, and the order is load-bearing.
+				// resp.Body.Close() DRAINS the body to the end (net/http does
+				// that so a connection can be reused), so on the one path where
+				// the proxy has already decided the response is undeliverable,
+				// closing the other way round let an origin claiming a 1 TiB
+				// body make the host read a 1 TiB body. Closing the socket
+				// first makes the drain fail immediately.
 				closeUp()
+				resp.Body.Close()
 				proxyLog(ent, "armed-response-refused", host, dst, gerr.Error())
-				writeProxyError(bw, http.StatusBadGateway,
-					"this sandbox carries a platform-injected credential, so the response was refused: "+gerr.Error())
+				msg := "this sandbox carries a platform-injected credential, so the response was refused"
+				if safe := guestSafeText(gerr); safe != "" {
+					msg += ": " + safe
+				}
+				writeProxyError(bw, http.StatusBadGateway, msg)
 				return
 			}
 			if serr := sticky.scrubResponse(resp, req); serr != nil {
 				// onEcho=block, caught in a header. Nothing has been written to
-				// the guest yet, so this can still be a clean refusal.
-				resp.Body.Close()
+				// the guest yet, so this can still be a clean refusal. Same
+				// close order, same reason.
 				closeUp()
+				resp.Body.Close()
 				proxyLog(ent, "armed-response-blocked", host, dst, "")
 				writeProxyError(bw, http.StatusBadGateway,
 					"this sandbox carries a platform-injected credential and the response echoed it")
@@ -701,8 +1019,15 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 
 		// A protocol switch (websocket) leaves HTTP framing behind entirely;
 		// everything after it is an opaque byte stream in both directions.
+		// Unreachable on an armed connection — armedResponseGuard refuses a 101
+		// outright — but a sandbox whose policy carries a placeholder and whose
+		// lease has not arrived yet reaches it, so the connection is registered
+		// for teardown exactly as a spliced :443 connection is.
 		if resp.StatusCode == http.StatusSwitchingProtocols {
-			splice(client, up)
+			u := up
+			id := ent.live.add(func() { _ = client.Close(); _ = u.Close() })
+			splice(client, u)
+			ent.live.remove(id)
 			return
 		}
 		if resp.Close || req.Close {
@@ -772,10 +1097,10 @@ func readFinalResponse(bw *bufio.Writer, upBr *bufio.Reader, req *http.Request, 
 		// the next message.
 		resp.Body.Close()
 		if armed {
-			return nil, fmt.Errorf("upstream sent an informational (%d) response on a connection carrying an injected credential", resp.StatusCode)
+			return nil, safeErrf("upstream sent an informational (%d) response on a connection carrying an injected credential", resp.StatusCode)
 		}
 		if n >= maxInformationalResponses {
-			return nil, fmt.Errorf("upstream sent more than %d informational (1xx) responses", maxInformationalResponses)
+			return nil, safeErrf("upstream sent more than %d informational (1xx) responses", maxInformationalResponses)
 		}
 		if !req.ProtoAtLeast(1, 1) {
 			continue
@@ -840,6 +1165,52 @@ func drainAndContinue(req *http.Request) bool {
 	}
 	_, err := io.Copy(io.Discard, io.LimitReader(req.Body, 1<<20))
 	return err == nil
+}
+
+// ── which failures may be described to the guest ────────────────────────────
+//
+// A refusal the guest cannot attribute is a bad refusal: "the platform blocked
+// this" and "the origin returned 403" are different facts, and a tenant
+// debugging its own sandbox needs to tell them apart. So the proxy explains
+// itself — and that is exactly how origin-chosen bytes got a free ride out.
+//
+// Both 502 bodies on the response path were built as prefix + err.Error(), and
+// both are written INSTEAD OF the response, so neither passes through
+// scrubResponse (which only ever sees a response the proxy decided to
+// deliver). http.ReadResponse quotes the origin's status line, Content-Length
+// and Transfer-Encoding into its error verbatim; armedResponseGuard quoted the
+// origin's Content-Encoding token. An origin that reflects a request header
+// back in any of those fields — which is all it takes — got the injected
+// credential returned to the guest through a 502 body.
+//
+// guestSafeError is the distinction made checkable. It marks an error whose
+// text THIS PROXY authored out of shape alone: a status class, a count, a
+// protocol condition. Only those are relayed; anything else is logged here and
+// answered with a fixed string. It is a type rather than a convention because
+// at the call site the difference is invisible — the err from http.ReadResponse
+// and the err from the loop above it have the same static type, and one of them
+// is the origin's bytes.
+type guestSafeError struct{ msg string }
+
+func (e guestSafeError) Error() string { return e.msg }
+
+// safeErrf builds an error the guest may be shown. Every call site owes the
+// same check: nothing in `format` OR in `args` may come from the origin, the
+// resolver, or a certificate. Counts, status codes and fixed prose only.
+func safeErrf(format string, args ...any) error {
+	return guestSafeError{msg: fmt.Sprintf(format, args...)}
+}
+
+// guestSafeText returns the relayable text of err, or "" when err is anything
+// this proxy did not author. Fail-closed by construction: an error that grows
+// an origin-derived detail later stops being a guestSafeError and silently
+// degrades to the fixed string rather than silently starting to leak.
+func guestSafeText(err error) string {
+	var g guestSafeError
+	if errors.As(err, &g) {
+		return g.msg
+	}
+	return ""
 }
 
 func writeProxyError(bw *bufio.Writer, code int, msg string) {
@@ -922,13 +1293,106 @@ func reoriginateTLS(nc net.Conn, host string) (net.Conn, error) {
 	return tc, nil
 }
 
-// splice copies in both directions until either side is done.
+// deadlineConn re-arms the socket deadline before every read and write, so a
+// connection is bounded by an idle timeout and an absolute per-exchange ceiling
+// without any caller having to remember to set one.
+//
+// A wrapper rather than a SetDeadline at each call site because most of the
+// call sites are not ours: the response head, every read of the body as it
+// streams through the scrubber, and the drain net/http performs inside
+// resp.Body.Close() all read this connection from inside net/http, long after
+// the function that dialed it has moved on.
+type deadlineConn struct {
+	net.Conn
+	idle time.Duration
+	// hardStop is written only by renew, between exchanges, on the same
+	// goroutine that drives them; the splice goroutines that read it afterwards
+	// are started after the last write.
+	hardStop time.Time
+}
+
+func (c *deadlineConn) renew(d time.Duration) { c.hardStop = time.Now().Add(d) }
+
+func (c *deadlineConn) deadline() time.Time {
+	t := time.Now().Add(c.idle)
+	if !c.hardStop.IsZero() && c.hardStop.Before(t) {
+		return c.hardStop
+	}
+	return t
+}
+
+func (c *deadlineConn) Read(p []byte) (int, error) {
+	_ = c.Conn.SetReadDeadline(c.deadline())
+	return c.Conn.Read(p)
+}
+
+func (c *deadlineConn) Write(p []byte) (int, error) {
+	_ = c.Conn.SetWriteDeadline(c.deadline())
+	return c.Conn.Write(p)
+}
+
+// CloseWrite keeps the half-close splice performs reachable through the
+// wrapper. Without it the type assertion there misses and the peer waits out a
+// timeout instead of seeing EOF.
+func (c *deadlineConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return c.Conn.Close()
+}
+
+// splice copies in both directions until either side is done, until neither
+// side has moved a byte for spliceIdleTimeout, or until spliceMaxLifetime has
+// elapsed.
+//
+// The bounds are the whole reason this is not a bare io.Copy pair. A spliced
+// connection is opaque — nothing is parsed, so there is no message boundary at
+// which anything about it can be re-decided — and without a deadline it lives
+// as long as the process does. handleTLS refusing to splice at all for a
+// sandbox in the credential datapath is what makes that safe rather than
+// merely bounded; these are what keep an ordinary domain-filtered connection
+// from being a free, permanent host resource for a guest that opens thousands.
 func splice(a, b net.Conn) {
+	spliceWithin(a, b, spliceIdleTimeout, time.Now().Add(spliceMaxLifetime))
+}
+
+// spliceWithin is splice with its bounds passed in, so a test can observe them
+// inside its own deadline.
+//
+// io.Copy is kept in the loop deliberately: on two TCP connections it reaches
+// the kernel's splice(2), and a hand-rolled read/write loop would give that up
+// on exactly the path where throughput is the point. The cost is that progress
+// is only observable when io.Copy RETURNS, so the read deadline is re-armed
+// each time it comes back having moved bytes, and an idle connection is
+// detected somewhere between one and two idle windows after its last byte.
+//
+// Only the READ deadline moves. The write deadline is set once, to the hard
+// stop: re-arming it would mean retrying io.Copy after a write that may have
+// partially completed, which loses bytes out of the middle of a stream that
+// nothing here can re-frame.
+func spliceWithin(a, b net.Conn, idle time.Duration, hardStop time.Time) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 	cp := func(dst, src net.Conn) {
 		defer wg.Done()
-		_, _ = io.Copy(dst, src)
+		_ = dst.SetWriteDeadline(hardStop)
+		for {
+			d := time.Now().Add(idle)
+			if d.After(hardStop) {
+				d = hardStop
+			}
+			_ = src.SetReadDeadline(d)
+			n, err := io.Copy(dst, src)
+			if err == nil {
+				break // clean EOF from src
+			}
+			var ne net.Error
+			if n == 0 || !errors.As(err, &ne) || !ne.Timeout() || !time.Now().Before(hardStop) {
+				break
+			}
+			// Bytes moved before the deadline fired, so this direction is alive
+			// and the deadline was a checkpoint rather than a verdict.
+		}
 		// Half-close so the peer sees EOF instead of waiting out a timeout.
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
