@@ -9,7 +9,7 @@ import { Hono } from 'hono';
 import { db } from '../db/client';
 import { hosts, sandboxes } from '../db/schema';
 import { bauthInvitation, bauthMember, bauthOrganization } from '../auth/schema';
-import { auditRaw } from '../audit';
+import { auditRaw, audit } from '../audit';
 import { sql, eq } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { z } from 'zod';
@@ -73,6 +73,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       (ok) => console.log(`[stateful-capture] ${id}: ${ok ? 'snapshot built' : 'failed / not eligible'}`),
       (e: any) => console.warn(`[stateful-capture] ${id}: ${e?.message ?? e}`),
     );
+    await audit(c, 'template.capture_requested', { resourceType: 'template', resourceId: id,
+      metadata: { snapshot: `stateful-${id}` } });
     return c.json({ template_id: id, snapshot_name: `stateful-${id}`, status: 'capture started — poll host metadata.snapshotTemplates' }, 202);
   })
 
@@ -1621,6 +1623,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       payload: { templateId: tpl.id, rootfsPath: tpl.rootfsPath },
     });
 
+    await audit(c, 'template.chunkified', { resourceType: 'template', resourceId: c.req.param('id'),
+      metadata: {} });
     return c.json({
       id: tpl.id,
       name: tpl.name,
