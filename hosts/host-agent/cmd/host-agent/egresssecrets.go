@@ -214,14 +214,29 @@ const (
 	// 256 KiB length amplifier, measurable end to end from inside the sandbox.
 	occurrencesPerBinding = 1
 
-	// scrubChunk / scrubMinFill bound the scrubber's work. Reading at least
-	// scrubMinFill bytes per fill keeps the re-scan of the carry amortized to
-	// O(1) per input byte; without it an origin dribbling one byte at a time
-	// would cost a 4 KiB re-scan per byte, a host CPU DoS the ORIGIN gets to
-	// trigger. Nothing is lost by waiting: the constant carry already means no
-	// byte is released until 4095 more follow it.
+	// scrubChunk is the read scratch. scrubMinFill is the LARGEST fill the
+	// scrubber will ever WAIT for, and it is scrubCarry+1 by construction: one
+	// byte past the carry is the first byte that may be released, so blocking
+	// for more than that is blocking for bytes the scrubber is not allowed to
+	// hand over yet anyway.
+	//
+	// This used to be an unconditional io.ReadAtLeast(buf, 4096) on EVERY fill,
+	// and that was a latency bug with teeth. ReadAtLeast BLOCKS until the
+	// quantum arrives, and the sweep that follows still withholds the carry —
+	// so after the first release the guest saw nothing until 4096 MORE bytes had
+	// accumulated, whatever the origin's write pattern. Server-Sent Events are
+	// ~50-100 bytes per event, so an LLM token stream (the workload this
+	// platform exists to run) arrived in ~4 KiB bursts seconds apart, and any
+	// stream shorter than that was delivered entirely at EOF. The old comment
+	// here claimed "nothing is lost by waiting"; that was true of the carry and
+	// false of the quantum on top of it.
+	//
+	// fill() now waits only for `scrubMinFill - len(pending)` bytes, which is
+	// exactly the number that makes ONE more byte releasable, and is 1 in steady
+	// state (pending sits at scrubCarry after every release). See fill() for why
+	// releasing per read cannot be used to sneak a value past the carry.
 	scrubChunk   = 32 << 10
-	scrubMinFill = 4096
+	scrubMinFill = scrubCarry + 1
 )
 
 // scrubToken replaces a credential found in a response. CONSTANT length: a
@@ -939,8 +954,55 @@ func (s *bodyScrubber) Read(p []byte) (int, error) {
 
 func (s *bodyScrubber) Close() error { return s.src.Close() }
 
+// fill reads the next slice of origin output and releases whatever the carry
+// allows. It waits for the fewest bytes that can produce a release and not one
+// more.
+//
+// ── Why releasing on every short read is still safe ─────────────────────────
+// The property is "no credential passes through, whole or split", and it comes
+// from the RETAINED TAIL, not from the read size. After every sweep(false)
+// pending holds exactly the last scrubCarry (=maxSecretValueLen-1) bytes, and
+// s.scanned is left at scrubMinFill-maxLen — i.e. the earliest position in that
+// tail at which a value could start and still be completed by bytes that have
+// not arrived yet. Append N≥1 new bytes and the sweep re-scans from there to
+// the end, so EVERY start position of every value that the new bytes could
+// complete is examined. A value of the maximum length ending on the very last
+// byte of the buffer starts at index N-1 ≥ 0 — inside the retained tail, at or
+// above s.scanned, and therefore found.
+//
+// That argument does not mention how many bytes arrived, when they arrived, or
+// how many sweeps the value straddled. So a slow-trickle origin — one byte per
+// segment, arbitrary pauses, right up to a byte per second — cannot use the
+// release schedule to walk a credential across a boundary: every byte it sends
+// is scanned in the context of the 4095 bytes before it, exactly as if it had
+// arrived in one 32 KiB read. What a trickle DOES change is the CPU cost, below.
+//
+// ── What the trickle costs, and why it is bounded ───────────────────────────
+// The re-scan window is maxLen-1 bytes per sweep, so a 1-byte read costs
+// O(maxLen × len(values)) instead of O(1) — the amplification the old quantum
+// was there to cap. It is bounded by the transport rather than by this code:
+// Read returns whatever is in the socket buffer, so an origin that sends faster
+// than the scrubber consumes gets its bytes COALESCED by the kernel into large
+// reads, and an origin that keeps reads at one byte must pace itself down to
+// this loop's own rate. The work an origin can force is therefore capped at
+// roughly one core per connection, and maxConnsPerSandbox is what caps the
+// number of connections. A quantum here cannot be the answer regardless: it is
+// paid by every well-behaved stream, and the origin picking the pathological
+// pattern is the one it would not stop.
 func (s *bodyScrubber) fill() {
-	minRead := scrubMinFill
+	// The fewest bytes that make one more byte releasable. In steady state
+	// len(pending) == scrubCarry, so this is 1 and ReadAtLeast degenerates to a
+	// single Read that returns the moment the origin says anything. During the
+	// initial ramp it is whatever is still missing before the carry is covered,
+	// which is time the guest would have spent waiting either way.
+	//
+	// ReadAtLeast rather than a bare Read even at minRead=1 because it retries
+	// the (0, nil) an io.Reader is permitted to return; a bare Read would spin
+	// on it in the caller's loop.
+	minRead := scrubMinFill - len(s.pending)
+	if minRead < 1 {
+		minRead = 1
+	}
 	if minRead > len(s.buf) {
 		minRead = len(s.buf)
 	}
