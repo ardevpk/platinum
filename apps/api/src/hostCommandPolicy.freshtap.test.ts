@@ -30,7 +30,11 @@ import { join } from 'node:path';
 // `execute` answers the sandbox-row lookup; `select` answers the binding /
 // secret lookups the derived transform rules come from; `insert().values()`
 // captures the row that would have gone into host_commands.
-let sbxRow: { metadata: unknown } | null = null;
+let sbxRow: {
+  metadata: unknown;
+  hasLiveSecrets?: boolean;
+  secretPolicyV?: number;
+} | null = null;
 let lookups = 0;
 let enqueued: any = null;
 /** Live bindings + their secrets for the sandbox under test. Empty by default,
@@ -60,7 +64,14 @@ const stubSelect = () => {
 };
 
 const stubDb = {
-  execute: async (_q: unknown) => { lookups++; return sbxRow ? [sbxRow] : []; },
+  execute: async (_q: unknown) => {
+    lookups++;
+    return sbxRow ? [{
+      hasLiveSecrets: bindingRows.length > 0,
+      secretPolicyV: 1,
+      ...sbxRow,
+    }] : [];
+  },
   select: stubSelect,
   insert: (_t: unknown) => ({ values: async (v: any) => { enqueued = v; } }),
 };
@@ -148,7 +159,34 @@ describe('every fresh-TAP op carries the stored policy', () => {
     const mine = toHostPayload('sbx_1', normalizeNetwork({ network: { denyOut: ['9.9.9.9/32'] } })!);
     await enqueue('sandbox.create', { sandboxId: 'sbx_1', egress: mine });
     expect(enqueued.payload.egress).toEqual(mine);
-    expect(lookups).toBe(0); // and no pointless read
+    expect(lookups).toBe(1); // capability still has to be proven
+  });
+
+  test('a fresh-TAP command is refused when its host cannot carry live secrets', async () => {
+    bindingRows = [{
+      id: 'sb_1', secretId: 'sec_1',
+      placeholder: 'pt_secret_ABCDEFGHJKMNPQRSTVWXYZ0123',
+    }];
+    sbxRow = {
+      metadata: { network: LOCKED },
+      hasLiveSecrets: true,
+      secretPolicyV: 0,
+    };
+    await expect(enqueue('sandbox.start')).rejects.toThrow('secret_policy_v');
+    expect(enqueued).toBeNull();
+  });
+
+  test('an explicit create policy cannot bypass the fresh-TAP secrets gate', async () => {
+    sbxRow = {
+      metadata: { network: LOCKED },
+      hasLiveSecrets: true,
+      secretPolicyV: 0,
+    };
+    await expect(enqueue('sandbox.create', {
+      sandboxId: 'sbx_1',
+      egress: WIRE,
+    })).rejects.toThrow('secret_policy_v');
+    expect(enqueued).toBeNull();
   });
 
   test('the lookup runs on the caller\'s transaction, not a second connection', async () => {

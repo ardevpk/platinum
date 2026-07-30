@@ -36,6 +36,7 @@ test('scheduler candidate gate keeps every load-bearing exclusion', () => {
     [/COALESCE\(proxy_reachable, true\)/, 'reachability gate'],
     [/cpu_total \* \$\{cpuAllocRatio\(\)\} - cpu_allocated/, 'CPU overcommit via cpu_alloc_ratio'],
     [/AND \$\{diskOverProvisionGate\(\)\}/, 'thin-provision over-provision guard (ENOSPC fix)'],
+    [/\$\{hosts\.secretPolicyV\}\s*>=\s*\$\{minSecretPolicyV\}/, 'minimum secrets datapath version'],
   ];
   for (const [re, why] of need) expect(re.test(SRC), `scheduler.ts must keep: ${why}`).toBe(true);
 });

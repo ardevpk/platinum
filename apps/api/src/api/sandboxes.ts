@@ -27,7 +27,11 @@ import { finalizeInterval, isComputeState, ensureWatermark } from '../billingFin
 import { migrateSandbox } from '../migration';
 import { rateAllow } from '../rateLimit';
 import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
-import { schedule, scheduleOnHost, reserveCapacity, releaseCapacity, writeWithVsockCid, isVsockCidCollision, hostCpuRefusePct } from '../scheduler';
+import {
+  schedule, scheduleOnHost, reserveCapacity, releaseCapacity,
+  requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
+  hostCpuRefusePct,
+} from '../scheduler';
 import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter } from '../regions';
@@ -52,7 +56,7 @@ import {
 } from './sandboxSecrets';
 import { SecretInputError, bumpSecretsEpoch } from './secrets';
 import { mint as mintPlaceholder } from '../orgSecrets/placeholder';
-import { hostSupportsSecrets } from '../orgSecrets/lease';
+import { hostSupportsSecrets, SECRETS_WIRE_VERSION } from '../orgSecrets/lease';
 import { sandboxSecretBindings } from '../orgSecrets/schema';
 import {
   boundSecretHosts, deriveRules, policyGapsForBinding, unplacedBindings, withDerivedRules, ALL_TRAFFIC,
@@ -318,50 +322,6 @@ const ExecBody = z.object({
  * always understood and which the payload still carries — so those place
  * anywhere and are enforced identically.
  */
-/**
- * Would placing this sandbox here strand a credential it is bound to?
- *
- * A secret rides an ordinary v2 transform rule, so netPolicyV cannot answer
- * this: every host in the fleet satisfies netPolicyV >= 2, including one whose
- * binary has no substitution layer. Such a host applies the rule verbatim and
- * puts the literal `pt_secret_…` placeholder on the tenant's outbound request.
- *
- * The create path gates before the sandbox exists. This covers every path that
- * re-places an EXISTING one — start, resume, failover, replica pin — because a
- * stopped sandbox keeps its bindings, so resuming onto an un-upgraded host is
- * the identical mistake.
- */
-async function placementStrandsSecrets(sbxId: string, hostId: string): Promise<boolean> {
-  const [binding] = await db.select({ id: sandboxSecretBindings.id })
-    .from(sandboxSecretBindings)
-    .where(and(
-      eq(sandboxSecretBindings.sandboxId, sbxId),
-      sqlExpr`${sandboxSecretBindings.revokedAt} is null`,
-    ))
-    .limit(1);
-  if (!binding) return false;   // no credential to strand
-  const [host] = await db.select({ secretPolicyV: hosts.secretPolicyV })
-    .from(hosts).where(eq(hosts.id, hostId)).limit(1);
-  return !hostSupportsSecrets(host);
-}
-
-/**
- * Decline a placement that would strand a credential, handing the allocation
- * back.
- *
- * `schedule()`/`scheduleOnHost()` ALLOCATE on the chosen host before returning,
- * so a placement we walk away from must be released or that host carries a
- * phantom reservation until the reconciler recomputes it.
- */
-async function declinePlacementIfStrands(
-  sbx: { id: string; cpu: number; ramMb: number; diskGb: number; gpus: number | null },
-  hostId: string,
-): Promise<boolean> {
-  if (!(await placementStrandsSecrets(sbx.id, hostId))) return false;
-  await releaseCapacity(hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
-  return true;
-}
-
 const SECRETS_UNSUPPORTED_BODY = {
   error: 'no host available that can carry this sandbox\'s org secret(s) — refusing to '
     + 'place it where the credential would not be applied',
@@ -1704,9 +1664,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         poolPref?.stateful && cfgBool(K.STATEFUL_TEMPLATES)
           && poolPref.cpu === body.cpu && poolPref.ramMb === body.ram_mb && poolPref.diskGb === body.disk_gb
           ? poolPref.snapshotName : null;
+      const minSecretPolicyV = attachSet.length ? SECRETS_WIRE_VERSION : 0;
       const placement = pinnedHostId
-        ? await scheduleOnHost(pinnedHostId, { cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus }, tx)
-        : await schedule({ cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus, region: effectiveRegion, preferTemplateDir, preferSnapshotName }, tx);
+        ? await scheduleOnHost(pinnedHostId, {
+            cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
+            gpus: body.gpus, minSecretPolicyV,
+          }, tx)
+        : await schedule({
+            cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
+            gpus: body.gpus, region: effectiveRegion, preferTemplateDir,
+            preferSnapshotName, minSecretPolicyV,
+          }, tx);
       if (!placement) { outcome = { kind: 'no_capacity', pinnedHostId }; return; }
 
       const [hostRow] = await tx.select({ region: hosts.region, metadata: hosts.metadata, secretPolicyV: hosts.secretPolicyV })
@@ -1725,6 +1693,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // (423), but refusing there means booting a box that can never work;
       // refusing here means never placing it wrong in the first place.
       if (attachSet.length && !hostSupportsSecrets(hostRow)) {
+        await releaseCapacity(
+          placement.hostId, body.cpu, body.ram_mb, body.disk_gb, body.gpus, tx,
+        );
         outcome = { kind: 'secrets_unsupported', hostId: placement.hostId };
         return;
       }
@@ -1739,6 +1710,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // had been rolled. Agents advertise `metadata.netPolicyV`; anything less
       // than the version this policy needs means "do not place here".
       if (netPolicy && !hostSupportsPolicy(hostRow?.metadata, netPolicy)) {
+        await releaseCapacity(
+          placement.hostId, body.cpu, body.ram_mb, body.disk_gb, body.gpus, tx,
+        );
         outcome = { kind: 'policy_unsupported', hostId: placement.hostId };
         return;
       }
@@ -2936,12 +2910,20 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const [origHost] = await db.select({ family: hosts.family })
       .from(hosts).where(eq(hosts.id, sbx.hostId!)).limit(1);
     const family = origHost?.family || null;
+    const minSecretPolicyV = await requiredSecretPolicyVForSandbox(id);
     // Stay in the sandbox's region: the backup lives in the region-local S3 CAS
     // bucket, so a cross-region host could never fetch it (silent foreign-bucket
     // 404). Single-region → sbx.region is a local DC → scheduler unaffected.
-    const sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, region: normalizeToPublicRegion(sbx.region) ?? undefined, family });
-    if (!sched) return c.json({ error: 'no capacity' }, 503);
-    if (await declinePlacementIfStrands(sbx, sched.hostId)) return c.json(SECRETS_UNSUPPORTED_BODY, 503);
+    const sched = await schedule({
+      cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
+      gpus: sbx.gpus ?? 0, region: normalizeToPublicRegion(sbx.region) ?? undefined,
+      family, minSecretPolicyV,
+    });
+    if (!sched) {
+      return minSecretPolicyV
+        ? c.json(SECRETS_UNSUPPORTED_BODY, 503)
+        : c.json({ error: 'no capacity' }, 503);
+    }
     const [tpl] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
     if (!tpl) return c.json({ error: 'template missing' }, 500);
 
@@ -3076,6 +3058,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        RETURNING id`);
     if (!(claimed as any[]).length) return c.json({ error: 'start already in progress', code: 'in_progress' }, 409);
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
+    const minSecretPolicyV = await requiredSecretPolicyVForSandbox(id);
 
     // If the sandbox's bytes live in S3 and no live LOCAL snapshot is trustworthy,
     // queue an unarchive first; chain start after.
@@ -3109,7 +3092,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const [origHost] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
         const origAlive = origHost && origHost.state === 'ready'
           && origHost.lastHeartbeat
-          && (Date.now() - new Date(origHost.lastHeartbeat).getTime() < 60_000);
+          && (Date.now() - new Date(origHost.lastHeartbeat).getTime() < 60_000)
+          && Number(origHost.secretPolicyV ?? 0) >= minSecretPolicyV;
         if (!origAlive) {
           try {
             // MUST pin to the source CPU family: the archive carries a CH
@@ -3120,10 +3104,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             // host and fails-start. null family (legacy host) = no pin.
             // Restore stays in-region — the S3 archive is region-local (see
             // /restore-from-backup). No-op on a single-region fleet.
-            const sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, region: normalizeToPublicRegion(sbx.region) ?? undefined, family: origHost?.family || null });
-            // Don't migrate a credential-bearing sandbox onto a host that would
-            // strand it; staying on the current host is always safe.
-            if (sched && !(await declinePlacementIfStrands(sbx, sched.hostId))) targetHostId = sched.hostId;
+            const sched = await schedule({
+              cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
+              gpus: sbx.gpus ?? 0,
+              region: normalizeToPublicRegion(sbx.region) ?? undefined,
+              family: origHost?.family || null,
+              minSecretPolicyV,
+            });
+            if (sched) targetHostId = sched.hostId;
           } catch { /* keep original host id and let it fail loudly */ }
         }
       }
@@ -3162,7 +3150,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // archived sandbox was rescheduled cross-host above: schedule() already
     // reserved on the new host (fresh.hostId != sbx.hostId means that happened).
     if (fresh!.hostId === sbx.hostId) {
-      const ok = await reserveCapacity(fresh!.hostId!, { cpu: fresh!.cpu, ramMb: fresh!.ramMb, diskGb: fresh!.diskGb, gpus: fresh!.gpus ?? 0 });
+      const ok = await reserveCapacity(fresh!.hostId!, {
+        cpu: fresh!.cpu, ramMb: fresh!.ramMb, diskGb: fresh!.diskGb,
+        gpus: fresh!.gpus ?? 0, minSecretPolicyV,
+      });
       if (!ok) {
         // Roll the state claim back before 503ing. Returning with the row
         // left in 'starting' stranded the sandbox: no host command was ever
@@ -3296,7 +3287,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!(claimed as any[]).length) return err(c, 409, 'operation_in_progress', 'sandbox is no longer stopped/failed-start (concurrent start/resize?)');
     // Reserve the NEW capacity on the sandbox's host. Fail-closed: revert to
     // stopped so the user can pick a smaller size or another time.
-    const ok = await reserveCapacity(sbx.hostId!, { cpu: newCpu, ramMb: newRam, diskGb: newDisk, gpus: sbx.gpus ?? 0 });
+    const minSecretPolicyV = await requiredSecretPolicyVForSandbox(id);
+    const ok = await reserveCapacity(sbx.hostId!, {
+      cpu: newCpu, ramMb: newRam, diskGb: newDisk,
+      gpus: sbx.gpus ?? 0, minSecretPolicyV,
+    });
     if (!ok) {
       await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
       invalidateSbx(id);
@@ -3849,6 +3844,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        RETURNING id`);
     if (!(resumeClaim as any[]).length) return c.json({ error: 'resume already in progress', code: 'in_progress' }, 409);
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
+    const minSecretPolicyV = await requiredSecretPolicyVForSandbox(id);
     if (sbx.state === 'archived') {
       // Same cross-host logic as /start above — re-pick a host via the
       // scheduler when the archive lives in S3, fall back to the original
@@ -3866,10 +3862,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           const family = srcHostForFamily?.family || null;
           // Restore stays in-region — the S3 archive is region-local. No-op on
           // a single-region fleet.
-          const sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, region: normalizeToPublicRegion(sbx.region) ?? undefined, family });
-          // Don't migrate a credential-bearing sandbox onto a host that would
-          // strand it; staying on the current host is always safe.
-          if (sched && !(await declinePlacementIfStrands(sbx, sched.hostId))) targetHostId = sched.hostId;
+          const sched = await schedule({
+            cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
+            gpus: sbx.gpus ?? 0,
+            region: normalizeToPublicRegion(sbx.region) ?? undefined,
+            family, minSecretPolicyV,
+          });
+          if (sched) targetHostId = sched.hostId;
         } catch {}
         if (targetHostId !== sbx.hostId) {
           await db.update(sandboxes).set({ hostId: targetHostId, state: 'unarchiving' }).where(eq(sandboxes.id, id));
@@ -3881,6 +3880,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       } else {
         await db.update(sandboxes).set({ state: 'unarchiving' }).where(eq(sandboxes.id, id));
         invalidateSbx(id);
+      }
+      if (minSecretPolicyV) {
+        const [targetHost] = await db.select({ secretPolicyV: hosts.secretPolicyV })
+          .from(hosts).where(eq(hosts.id, targetHostId)).limit(1);
+        if (Number(targetHost?.secretPolicyV ?? 0) < minSecretPolicyV) {
+          await db.update(sandboxes).set({ state: 'archived' }).where(eq(sandboxes.id, id));
+          invalidateSbx(id);
+          return c.json(SECRETS_UNSUPPORTED_BODY, 503);
+        }
       }
       const unCmd = await enqueueHostCommand({
         hostId: targetHostId, sandboxId: id, op: 'sandbox.unarchive',
@@ -3906,7 +3914,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         || cpuPct >= hostCpuRefusePct()
         // CP can't reach this host's data plane → resuming here is a black hole
         // (exec/files would fail). Force a migrate to a reachable host instead.
-        || srcHost.proxyReachable === false;
+        || srcHost.proxyReachable === false
+        || Number(srcHost.secretPolicyV ?? 0) < minSecretPolicyV;
       if (cantStartHere) {
         // Pin the auto-migrate target to the source's snapshot-compatibility
         // family. Without this, /resume on a saturated source could re-home
@@ -3949,22 +3958,22 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             // pool view stays consistent — same accounting the generic
             // schedule() path performs.
             const placement = await scheduleOnHost(replicas[0].hostId, {
-              cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0,
+              cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
+              gpus: sbx.gpus ?? 0, minSecretPolicyV,
             });
-            if (placement && await declinePlacementIfStrands(sbx, placement.hostId)) {
-              console.log(`[resume] ${id}: replica-warm host=${placement.hostId} cannot carry org secrets — falling back to the scheduler`);
-            } else if (placement) {
+            if (placement) {
               sched = placement;
               console.log(`[resume] ${id}: replica-warm hit on host=${placement.hostId} family=${family}`);
             }
           }
         }
         if (!sched) {
-          sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, region: normalizeToPublicRegion(sbx.region) ?? undefined, family });
-          // Never migrate a credential-bearing sandbox onto a host with no
-          // substitution layer. Dropping the placement resumes it in place,
-          // which is where it already worked.
-          if (sched && await declinePlacementIfStrands(sbx, sched.hostId)) sched = null;
+          sched = await schedule({
+            cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
+            gpus: sbx.gpus ?? 0,
+            region: normalizeToPublicRegion(sbx.region) ?? undefined,
+            family, minSecretPolicyV,
+          });
         }
         if (sched && sched.hostId !== sbx.hostId) {
           await db.update(sandboxes).set({ state: 'migrating' }).where(eq(sandboxes.id, id));
@@ -3988,9 +3997,23 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           await audit(auth, 'sandbox.resume', id, c);
           return c.json({ id, state: 'migrating', host_id: sched.hostId });
         }
+        if (minSecretPolicyV && Number(srcHost?.secretPolicyV ?? 0) < minSecretPolicyV) {
+          await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
+          invalidateSbx(id);
+          return c.json(SECRETS_UNSUPPORTED_BODY, 503);
+        }
       }
     }
     const [fresh] = await db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+    if (minSecretPolicyV) {
+      const [freshHost] = await db.select({ secretPolicyV: hosts.secretPolicyV })
+        .from(hosts).where(eq(hosts.id, fresh!.hostId!)).limit(1);
+      if (Number(freshHost?.secretPolicyV ?? 0) < minSecretPolicyV) {
+        await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
+        invalidateSbx(id);
+        return c.json(SECRETS_UNSUPPORTED_BODY, 503);
+      }
+    }
     await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, id));
     invalidateSbx(id);
     // Carry snap_refs into the start command. Lets the host-agent

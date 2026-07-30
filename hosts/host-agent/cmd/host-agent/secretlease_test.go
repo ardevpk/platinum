@@ -1393,14 +1393,39 @@ func TestFirstSeenMapTracksTheRunningSet(t *testing.T) {
 func TestSecretsCapabilityIsZeroUntilTheDatapathIsActuallyUp(t *testing.T) {
 	prev := secretsDatapathUp.Load()
 	t.Cleanup(func() { secretsDatapathUp.Store(prev) })
+	oldMode := os.Getenv("PT_L2_ISOLATION")
+	t.Cleanup(func() { _ = os.Setenv("PT_L2_ISOLATION", oldMode) })
+	l2Mu.Lock()
+	oldAntispoof := antispoofInstalled
+	antispoofInstalled = true
+	l2Mu.Unlock()
+	t.Cleanup(func() {
+		l2Mu.Lock()
+		antispoofInstalled = oldAntispoof
+		l2Mu.Unlock()
+	})
 
 	secretsDatapathUp.Store(false)
 	if got := secretsCapability(); got != 0 {
 		t.Fatalf("secretsCapability() = %d before the datapath is up, want 0 — the CP would place credentials on a host that cannot arm them", got)
 	}
 	secretsDatapathUp.Store(true)
+	_ = os.Setenv("PT_L2_ISOLATION", "enforce")
 	if got := secretsCapability(); got != secretsWireVersion {
 		t.Fatalf("secretsCapability() = %d with the datapath up, want %d", got, secretsWireVersion)
+	}
+
+	_ = os.Setenv("PT_L2_ISOLATION", "audit")
+	if got := secretsCapability(); got != 0 {
+		t.Fatalf("secretsCapability() = %d in audit mode, want 0 — source-address identity is not trustworthy", got)
+	}
+
+	_ = os.Setenv("PT_L2_ISOLATION", "enforce")
+	l2Mu.Lock()
+	antispoofInstalled = false
+	l2Mu.Unlock()
+	if got := secretsCapability(); got != 0 {
+		t.Fatalf("secretsCapability() = %d after anti-spoof disarmed, want 0", got)
 	}
 }
 

@@ -58,6 +58,10 @@ function evalWhere(node: any, row: Row): boolean {
   if (subs.length) {
     return / or /.test(text) ? subs.some((s) => evalWhere(s, row)) : subs.every((s) => evalWhere(s, row));
   }
+  // The production rollback uses EXISTS(org_secrets live) as a deletion fence.
+  // These unit fixtures only exercise live secrets; cross-table evaluation is
+  // outside this row-local fake, so treat that guard as satisfied here.
+  if (/exists/i.test(text)) return true;
   const col = chunks.find(isColumn);
   // A raw predicate with no column reference (`deleted_at IS NULL` written as
   // literal SQL in the name pre-check) — treat as satisfied rather than throwing;
@@ -103,6 +107,9 @@ let applyFails = false;
  *  a test fail the FIRST push and let the compensating one land — the only way
  *  to tell "the previous set was restored" apart from "we said so". */
 let failNextApplies = 0;
+/** Runs immediately before a failed apply returns to the handler, i.e. in the
+ * committed-write → compensating-transaction window. */
+let beforeFailedApplyReturn: (() => void) | null = null;
 /** Every SELECT … FOR UPDATE the handlers issued: {table, via}. A resolve that
  *  a binding INSERT is about to act on must hold the row, and "did it lock?" is
  *  not observable from the rows themselves. */
@@ -157,14 +164,33 @@ function makeHandle(via: string) {
         where(w: any) {
           const name = getTableName(table);
           const matched = (store[name] ??= []).filter((r) => evalWhere(w, r));
-          for (const r of matched) {
-            for (const [k, val] of Object.entries(patch)) {
-              if (!(val instanceof SQL)) { r[k] = val; continue; }
-              const inc = /\+\s*(\d+)\s*$/.exec(render(val).text);
-              r[k] = inc ? Number(r[k] ?? 0) + Number(inc[1]) : render(val).text;
+          let applied = false;
+          const apply = () => {
+            if (!applied) {
+              for (const r of matched) {
+                for (const [k, val] of Object.entries(patch)) {
+                  if (!(val instanceof SQL)) { r[k] = val; continue; }
+                  const inc = /\+\s*(\d+)\s*$/.exec(render(val).text);
+                  r[k] = inc ? Number(r[k] ?? 0) + Number(inc[1]) : render(val).text;
+                }
+              }
+              applied = true;
             }
-          }
-          return Promise.resolve(undefined);
+            return matched;
+          };
+          const b: any = {
+            then(res: any, rej: any) {
+              try { return Promise.resolve(res(apply())); } catch (e) { return Promise.resolve(rej(e)); }
+            },
+            returning(proj?: any) {
+              const rows = apply();
+              if (!proj) return Promise.resolve(rows.map((r) => ({ ...r })));
+              return Promise.resolve(rows.map((r) => Object.fromEntries(
+                Object.entries(proj).map(([k, col]) => [k, r[COLKEY.get(col as any)!]]),
+              )));
+            },
+          };
+          return b;
         },
       };
     },
@@ -221,8 +247,16 @@ const actualHelpers = await import('./_helpers');
 mock.module('./_helpers', () => ({
   ...actualHelpers,                       // orgScope must stay REAL: it is the tenant boundary
   waitForCommand: async () => {
-    if (failNextApplies > 0) { failNextApplies--; return { status: 'failed' }; }
-    return applyFails ? { status: 'failed' } : { status: 'succeeded', result: { v: 2 } };
+    if (failNextApplies > 0) {
+      failNextApplies--;
+      const hook = beforeFailedApplyReturn; beforeFailedApplyReturn = null; hook?.();
+      return { status: 'failed' };
+    }
+    if (applyFails) {
+      const hook = beforeFailedApplyReturn; beforeFailedApplyReturn = null; hook?.();
+      return { status: 'failed' };
+    }
+    return { status: 'succeeded', result: { v: 2 } };
   },
 }));
 mock.module('../billingGate', () => ({
@@ -287,7 +321,8 @@ const SEC = (over: Row = {}) => ({
 function reset() {
   for (const k of Object.keys(store)) store[k] = [];
   enqueued.length = 0; audits.length = 0; applyFails = false;
-  failNextApplies = 0; locks.length = 0; beforeNextTx = null;
+  failNextApplies = 0; beforeFailedApplyReturn = null;
+  locks.length = 0; beforeNextTx = null;
   // The raw execute()s the create path runs, in order. Advisory locks are
   // answered by the fake itself and never consume the queue.
   execQueue = [[{ inflight: 0 }], [{ cpu: 0, ram_mb: 0, disk_gb: 0 }], [{ present: false }]];
@@ -483,6 +518,48 @@ test('when the compensating push also fails, the 503 says the policy state is UN
   // Actionable: the operator is the only one who can converge it from here.
   expect(body.error).toContain('POST /v1/sandboxes/:id/network');
   expect(audits.filter((a) => a.action === 'sandbox.secrets.replace').pop()!.metadata!.restored).toBe(false);
+});
+
+test('a failed replace never revokes a binding committed concurrently', async () => {
+  as(OWNER);
+  await req('PUT', '/sbx_A/secrets', { secrets: ['stripe'] });
+  store.org_secrets.push(SEC({
+    id: 'sec_00000000000000000000000002', name: 'openai', allow: ['api.openai.com'],
+  }));
+
+  failNextApplies = 1;
+  beforeFailedApplyReturn = () => {
+    store.sandbox_secret_bindings.push({
+      id: 'sb_concurrent', sandboxId: 'sbx_A', orgId: ORG,
+      secretId: 'sec_concurrent', envName: 'concurrent', headerName: null,
+      placeholder: 'pt_secret_concurrent', revokedAt: null,
+    });
+    sbxA().secretsEpoch += 1;
+  };
+
+  const body = await jsonOf(await req('PUT', '/sbx_A/secrets', { secrets: ['openai'] }));
+  expect(body.restored).toBe(false);
+  expect(store.sandbox_secret_bindings.find((b) => b.id === 'sb_concurrent')!.revokedAt).toBeNull();
+});
+
+test('a failed replace never resurrects a binding revoked concurrently', async () => {
+  as(OWNER);
+  await req('PUT', '/sbx_A/secrets', { secrets: ['stripe'] });
+  const openaiId = 'sec_00000000000000000000000002';
+  store.org_secrets.push(SEC({ id: openaiId, name: 'openai', allow: ['api.openai.com'] }));
+
+  failNextApplies = 1;
+  beforeFailedApplyReturn = () => {
+    const inserted = store.sandbox_secret_bindings.find(
+      (b) => b.secretId === openaiId && b.revokedAt == null,
+    )!;
+    inserted.revokedAt = new Date();
+    sbxA().secretsEpoch += 1;
+  };
+
+  const body = await jsonOf(await req('PUT', '/sbx_A/secrets', { secrets: ['openai'] }));
+  expect(body.restored).toBe(false);
+  expect(store.sandbox_secret_bindings.find((b) => b.secretId === openaiId)!.revokedAt).not.toBeNull();
 });
 
 test('PUT resolves the secrets it is about to bind under FOR UPDATE', async () => {

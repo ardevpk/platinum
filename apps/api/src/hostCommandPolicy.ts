@@ -246,6 +246,7 @@ import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { hostCommands } from './db/schema';
 import { egressPayload } from './api/network';
+import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
 
 // Centralised host_command enqueuer. Use this instead of direct
 // db.insert(hostCommands).values({...}) so the per-op visibility/retry
@@ -296,11 +297,27 @@ async function withEgressReplay(dbOrTx: any, args: EnqueueArgs): Promise<unknown
   if (!args.sandboxId) return payload;                                  // host-scoped op
   if (!isFreshTapOp(args.op)) return payload;
   if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  const rows = await dbOrTx.execute(sql`
+    SELECT s.metadata,
+           h.secret_policy_v AS "secretPolicyV",
+           EXISTS (
+             SELECT 1 FROM sandbox_secret_bindings b
+              WHERE b.sandbox_id = s.id AND b.revoked_at IS NULL
+           ) AS "hasLiveSecrets"
+      FROM sandboxes s
+      LEFT JOIN hosts h ON h.id = ${args.hostId}
+     WHERE s.id = ${args.sandboxId}
+     LIMIT 1
+  `);
+  const target = (rows as any[])[0];
+  if (target?.hasLiveSecrets && Number(target.secretPolicyV ?? 0) < SECRETS_WIRE_VERSION) {
+    throw new Error(
+      `refusing ${args.op} for ${args.sandboxId} on host ${args.hostId}: `
+      + `live org-secret bindings require secret_policy_v >= ${SECRETS_WIRE_VERSION}`,
+    );
+  }
   if ((payload as Record<string, unknown>).egress != null) return payload; // caller was explicit
-  const rows = await dbOrTx.execute(
-    sql`SELECT metadata FROM sandboxes WHERE id = ${args.sandboxId} LIMIT 1`,
-  );
-  const meta = (rows as any[])[0]?.metadata;
+  const meta = target?.metadata;
   const eg = await egressPayload(args.sandboxId, { metadata: meta }, dbOrTx);
   return Object.keys(eg).length ? { ...(payload as Record<string, unknown>), ...eg } : payload;
 }

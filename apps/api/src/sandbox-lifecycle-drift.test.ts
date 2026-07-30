@@ -15,6 +15,11 @@ import { join } from 'node:path';
 const SANDBOXES = readFileSync(join(import.meta.dir, 'api', 'sandboxes.ts'), 'utf8');
 const HOSTS = readFileSync(join(import.meta.dir, 'api', 'hosts.ts'), 'utf8');
 const RECON = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
+const startRoute = () => {
+  const start = SANDBOXES.indexOf("post('/:id/start'");
+  const end = SANDBOXES.indexOf("post('/:id/resize'", start);
+  return SANDBOXES.slice(start, end > start ? end : start + 14000);
+};
 
 // ── Fix #1: unarchive-on-start keys on archive_s3_key, not state==='archived' ──
 
@@ -25,7 +30,7 @@ test('#1 /start triggers unarchive on archive_s3_key + a snap-untrustworthy stat
   // and did a local-snap start → 'read stop-meta: no such file').
   const i = SANDBOXES.indexOf("post('/:id/start'");
   expect(i, "/start route must exist").toBeGreaterThan(-1);
-  const seg = SANDBOXES.slice(i, i + 11000);
+  const seg = startRoute();
   expect(/const needsUnarchive =\s*!!sbx\.archiveS3Key/.test(seg),
     'needsUnarchive must gate on sbx.archiveS3Key').toBe(true);
   expect(/needsUnarchive[\s\S]*sbx\.state === 'archived'[\s\S]*sbx\.state === 'failed-start'/.test(seg),
@@ -35,8 +40,7 @@ test('#1 /start triggers unarchive on archive_s3_key + a snap-untrustworthy stat
 });
 
 test('#1 /start still prefers the original host + chains a start after unarchive', () => {
-  const i = SANDBOXES.indexOf("post('/:id/start'");
-  const seg = SANDBOXES.slice(i, i + 11000);
+  const seg = startRoute();
   // original-host preference: reschedule only when the orig host is not alive.
   expect(seg.includes('const origAlive'), 'keeps original-host preference').toBe(true);
   // chains start: enqueues sandbox.unarchive, then a sandbox.start after.
@@ -51,12 +55,7 @@ test('#1 /start carries snap_refs so a missing local stop-snap self-heals from S
   // Even when NOT unarchiving, a plain /start on a box whose local stop-snap was
   // reaped must let the host fetch CAS chunks from S3 (same self-heal /resume had),
   // instead of hitting 'read stop-meta: ENOENT' → failed-start.
-  const i = SANDBOXES.indexOf("post('/:id/start'");
-  // Window must reach the FINAL enqueue (past the long unarchive comment blocks +
-  // the aggregate-pool re-check + capacity reserve). Grew when the org resource-pool
-  // gate was added to /start (2026-07-23), and again when the org-secret placement
-  // gate was added (2026-07-30); delta to the start payload ~11.1k chars.
-  const seg = SANDBOXES.slice(i, i + 13000);
+  const seg = startRoute();
   expect(/const startSnapRefs =[\s\S]*snapRefsRootfsKey/.test(seg),
     '/start must build snapRefs from snap_refs columns').toBe(true);
   expect(/op: 'sandbox\.start',[\s\S]*startSnapRefs \? \{ snapRefs: startSnapRefs \}/.test(seg),
