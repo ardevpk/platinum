@@ -3276,6 +3276,64 @@ const XTERM_LIGHT = {
   brightBlue: '#0b5cad', brightMagenta: '#8250df', brightCyan: '#0e7490', brightWhite: '#24292f',
 };
 
+// The in-VM agent creates every PTY at a FIXED 80×24 (invm-agent's pty.Setsize)
+// and the terminal WebSocket is a raw byte pipe in both directions — there is no
+// resize frame the browser can send, and any bytes we did send would be typed
+// straight into the user's shell. So 80×24 is not a default we can negotiate
+// away: it is the geometry every program on the other end formats its output for.
+//
+// This pane used to hand xterm to the fit addon, which sizes the grid to whatever
+// the container happens to be — ~128 columns in the sandbox detail drawer. The
+// renderer then read a byte stream that bash had laid out for 80 columns as if it
+// were 128 wide. readline decides where to wrap, how many rows a line occupies
+// and how far to move the cursor back up using ITS width, so once a prompt plus
+// command ran past 80 columns every following prompt redraw landed on top of
+// output already on screen: "baseline: 200se", "bound: 200r:/#", and whole result
+// lines painted over before they could be read. A swallowed line reads as a pass,
+// which is how this was found — during a security check.
+//
+// So the renderer is pinned to the guest's geometry and the FONT is what flexes
+// to fill the pane. Nothing is negotiated, nothing is typed into the shell, and a
+// window resize can no longer desynchronise the two ends — it only rescales.
+const PTY_COLS = 80;
+const PTY_ROWS = 24;
+const TERM_FONT = 'JetBrains Mono, ui-monospace, Menlo, monospace';
+// Cell box of one character per 1px of font-size, measured off a throwaway span.
+// xterm derives its own cell box from the real font exactly this way (a span
+// holding a 'W'), and both metrics scale linearly with font-size — so measuring
+// once answers "what size makes an 80×24 grid fit this pane" in a single pass.
+// Reading it back off xterm's rendered grid instead would need a frame per step,
+// and the pane can be opened in a document that is not producing any.
+const CELL_REF_PX = 20;
+function refCell() {
+  const probe = document.createElement('span');
+  probe.textContent = 'W';
+  probe.style.cssText = `position:absolute;visibility:hidden;white-space:pre;line-height:normal;font:${CELL_REF_PX}px ${TERM_FONT}`;
+  document.body.appendChild(probe);
+  const r = probe.getBoundingClientRect();
+  probe.remove();
+  if (!r.width || !r.height) return null;
+  return { w: r.width / CELL_REF_PX, h: r.height / CELL_REF_PX };
+}
+function fitFixedGrid(term, host) {
+  if (!term || !host) return;
+  // The grid is pinned FIRST and unconditionally: if the pane can't be measured
+  // (not laid out yet, zero-size tab) we skip the cosmetic rescale, never the fix.
+  try { term.resize(PTY_COLS, PTY_ROWS); } catch { return; }
+  const cs = getComputedStyle(host);
+  const availW = host.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+  const availH = host.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
+  const cell = refCell();
+  if (!cell || !(availW > 40 && availH > 40)) return;
+  // The row box is a ceil() of the char height, so it can run up to a pixel per
+  // row over what this arithmetic predicts — hold back that pixel, or the last
+  // row lands under the fold on the panes where height is the binding limit.
+  const size = Math.min((availW - 2) / (cell.w * PTY_COLS), (availH - PTY_ROWS) / (cell.h * PTY_ROWS));
+  const next = Math.max(8, Math.min(20, Math.floor(size)));
+  if (next === term.options.fontSize) return;
+  try { term.options.fontSize = next; term.resize(PTY_COLS, PTY_ROWS); } catch {}
+}
+
 function TerminalPane({ sandbox, bare }) {
   const theme = React.useContext(ChartThemeCtx);
   const containerRef = React.useRef(null);
@@ -3291,12 +3349,15 @@ function TerminalPane({ sandbox, bare }) {
 
   useEffect(() => {
     if (!sandbox || !containerRef.current) return;
-    let term, fit, ws;
+    let term, ws;
     let cancelled = false;
 
     (async () => {
       try {
-        // Load xterm + addon from CDN on demand (keep first-render cheap)
+        // Load xterm from CDN on demand (keep first-render cheap). The fit addon
+        // used to be loaded alongside it; it is gone because the grid is pinned to
+        // the guest PTY's fixed 80×24 (see fitFixedGrid) and must never be fitted
+        // to the container.
         if (!window.Terminal) {
           await new Promise((res, rej) => {
             const css = document.createElement('link');
@@ -3305,13 +3366,7 @@ function TerminalPane({ sandbox, bare }) {
             document.head.appendChild(css);
             const s1 = document.createElement('script');
             s1.src = 'https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js';
-            s1.onload = () => {
-              const s2 = document.createElement('script');
-              s2.src = 'https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js';
-              s2.onload = res;
-              s2.onerror = rej;
-              document.head.appendChild(s2);
-            };
+            s1.onload = res;
             s1.onerror = rej;
             document.head.appendChild(s1);
           });
@@ -3324,11 +3379,11 @@ function TerminalPane({ sandbox, bare }) {
           theme: theme === 'light' ? XTERM_LIGHT : XTERM_DARK,
           cursorBlink: true,
           scrollback: 5000,
+          cols: PTY_COLS,
+          rows: PTY_ROWS,
         });
-        fit = new window.FitAddon.FitAddon();
-        term.loadAddon(fit);
         term.open(containerRef.current);
-        fit.fit();
+        fitFixedGrid(term, containerRef.current);
         termRef.current = term;
 
         // The dashboard is served by the Vercel frontend (platinum.dev /
@@ -3342,7 +3397,15 @@ function TerminalPane({ sandbox, bare }) {
         const wsUrl = `${wsBase}/v1/sandboxes/${sandbox.id}/terminal`;
         ws = new WebSocket(wsUrl);
         ws.binaryType = 'arraybuffer';
-        ws.onopen    = () => { setStatus('connected'); term.write('\x1b[36m✓ connected — ' + sandbox.id + '\x1b[0m\r\n'); term.focus(); };
+        ws.onopen    = () => {
+          setStatus('connected');
+          // Second fit pass, for the panes that mount before they have a size —
+          // the first ran the instant term.open() returned. Cheap and idempotent:
+          // it no-ops once the measured font size stops changing.
+          fitFixedGrid(term, containerRef.current);
+          term.write('\x1b[36m✓ connected — ' + sandbox.id + '\x1b[0m\r\n');
+          term.focus();
+        };
         ws.onclose   = () => { setStatus('disconnected'); term.write('\r\n\x1b[33m✗ disconnected\x1b[0m\r\n'); };
         ws.onerror   = () => { setStatus('error'); };
         ws.onmessage = (e) => {
@@ -3357,7 +3420,9 @@ function TerminalPane({ sandbox, bare }) {
         term.focus();
         const onContainerClick = () => term.focus();
         containerRef.current?.addEventListener('click', onContainerClick);
-        const onResize = () => { try { fit.fit(); } catch {} };
+        // A window resize only rescales the font — the 80×24 grid is fixed, so
+        // the two ends can never drift apart the way a fitted grid would.
+        const onResize = () => { try { fitFixedGrid(term, containerRef.current); } catch {} };
         window.addEventListener('resize', onResize);
         // Hand listener handles up so the OUTER cleanup can remove them. The
         // previous code returned them from inside the async IIFE — which is
