@@ -2,9 +2,11 @@
 // a ctx-resolving `handler` wrapper, uniform error rendering, a tiny dependency-
 // free spinner, and readline prompts.
 import { createInterface } from 'node:readline';
+import { Platinum, PlatinumError } from '@platinum-dev/sdk';
 import { CliError, resolveCtx, pickGlobalFrom, type Ctx } from './context';
 import { ApiError } from './client';
 import { paint } from './output';
+import { VERSION } from './version';
 
 // citty arg definitions shared by all commands (spread with ...GLOBAL_ARGS).
 export const GLOBAL_ARGS = {
@@ -111,4 +113,37 @@ export async function confirm(question: string, def = false): Promise<boolean> {
 // non-error status line to stderr, silenced by --quiet
 export function note(ctx: Ctx, msg: string): void {
   if (!ctx.quiet) process.stderr.write(msg + '\n');
+}
+
+// ── going through the SDK instead of the raw HTTP client ────────────────────
+//
+// Credential-adjacent commands route through @platinum-dev/sdk (the CLI bundles
+// it — see tsup.config.ts `noExternal`) rather than ctx.client, because the SDK
+// projects every secrets response onto known metadata fields. That gives ONE
+// implementation of "a value never comes back out", shared by both clients: a
+// command built this way cannot print a credential even if something upstream
+// starts returning one. `pt api` is still there for whoever wants the raw body.
+
+/** SDK client for this run context, tagged with the CLI's user-agent so these
+ *  calls are still attributable server-side. */
+export function sdk(ctx: Ctx): Platinum {
+  const tagged: typeof fetch = (url: any, init: any = {}) =>
+    fetch(url, { ...init, headers: { ...(init.headers ?? {}), 'user-agent': `platinum-cli/${VERSION}` } });
+  return new Platinum({ url: ctx.apiUrl, token: ctx.token, fetch: tagged });
+}
+
+/** Re-shape an HTTP failure from the SDK into the CLI's ApiError, so these
+ *  commands print the same `✗ (403) message [code]` line as every other
+ *  command. Client-side refusals (status 0 — e.g. a wildcard host) pass
+ *  through untouched and print as a plain message. */
+export async function viaSdk<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (e) {
+    if (e instanceof PlatinumError && e.status > 0) {
+      const body = e.body as { error?: string; message?: string } | undefined;
+      throw new ApiError(e.status, String(body?.error ?? body?.message ?? e.message), e.code, e.body);
+    }
+    throw e;
+  }
 }

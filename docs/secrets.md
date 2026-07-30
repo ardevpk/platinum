@@ -4,16 +4,61 @@ title: Secrets
 description: Store a credential once and let a sandbox spend it against named hosts, without the sandbox ever holding it.
 ---
 
-A secret is an organization credential a sandbox can spend but never holds. You store the value once. The host's egress proxy writes it into the request headers you name, on the way out to the hosts you allow. Nothing inside the guest holds the value: no environment variable, no file, no token to find.
+A secret is an organization credential a sandbox can spend but never holds. You store the value once. The host's egress proxy writes it into the request headers you name, on the way out to the hosts you allow. Nothing inside the guest holds the value: no environment variable, no file, no placeholder, nothing to find.
+
+Attach one when you create the sandbox, and the egress it needs is applied before the VM boots:
+
+```ts
+const sbx = await client.sandboxes.create({ template: "pt-base", secrets: ["stripe-live"] });
+```
+
+```python
+sbx = client.sandboxes.create(template="pt-base", secrets=["stripe-live"])
+```
+
+```bash
+pt sandbox create -t pt-base --secret stripe-live
+```
+
+Code in that sandbox then calls `api.stripe.com` normally and sends no credential of its own.
+
+## What a header transform can and cannot carry
+
+The mechanism is exactly one thing: the proxy writes a stored string into a named request header, over HTTPS, on port 443, to an exact hostname. Read this before you design around it, because the boundary is sharp and it is not a roadmap item.
+
+It carries a **static, pre-formatted credential presented in a header**:
+
+| Works | Examples |
+|---|---|
+| `Authorization: Bearer <token>` | OpenAI, Anthropic, Stripe, Linear, GitHub personal access tokens, most REST APIs |
+| `x-api-key: <key>` and other bare-value headers | Anthropic, SendGrid, Resend, Brave Search |
+| `Authorization: Basic <base64>` | anything with a fixed user:password — [encode it before you store it](#use-basic-auth) |
+
+It cannot carry a credential the client **computes over**, and no future version will:
+
+| Does not work | Why not |
+|---|---|
+| AWS SigV4 (S3, Bedrock, DynamoDB, anything `aws-sdk`) | the client derives a per-request signature from the secret key, the canonical request, a payload hash and a timestamp. The key itself never appears in a header. A proxy that sets a header cannot produce a signature over a request it did not build. |
+| HMAC body signing (Shopify, Slack, most outbound webhooks) | the signature covers the request body, which is built inside the guest. |
+| S3 / GCS presigned URLs | the credential is computed into a query string, often minutes before the request is made, sometimes on a different machine. |
+| GCP service-account JSON | the client signs a JWT with a private key and exchanges it for an access token. Two round trips and a signature, none of them a static header. |
+| OAuth2 `client_secret` in a token request | it is a form-body parameter. There is no body or query substitution — headers only. |
+| Database connections (Postgres, MySQL, Mongo, Redis) | not HTTP. The proxy never sees the protocol. |
+| SSH, and git over SSH | not HTTP, and the credential is a private key used in a handshake. |
+| mTLS client certificates | the private key is used in the TLS handshake the guest performs. |
+
+**If your credential is on the second table, do not force it.** The honest alternative is to give the sandbox a credential you are willing to lose: a short-lived STS session token with a tight policy, a deploy key scoped to one repository, a PAT scoped to one resource. Put that in `env` and treat the sandbox as holding it, because it does. Putting the long-lived root credential in an environment variable to work around this page is strictly worse than either design.
 
 ## Store a secret
 
 `allow` is the exact hostnames the value may be sent to. `headers` is the request headers it may be written into.
 
+**Store the finished header value.** The proxy writes `value` into the header verbatim: it does not add a scheme, a prefix or a space. A key stored bare and written into `authorization` produces `Authorization: sk_live_…`, which every API rejects. Store `Bearer sk_live_…` for `authorization`, and the bare key for `x-api-key`.
+
 ```ts
 const secret = await client.secrets.create({
   name: "stripe-live",
-  value: process.env.STRIPE_KEY!,
+  value: `Bearer ${process.env.STRIPE_KEY!}`,   // the FINISHED header value
   allow: ["api.stripe.com"],
   headers: ["authorization"],
 });
@@ -22,19 +67,19 @@ const secret = await client.secrets.create({
 ```python
 secret = client.secrets.create(
     "stripe-live",
-    os.environ["STRIPE_KEY"],
+    f"Bearer {os.environ['STRIPE_KEY']}",   # the FINISHED header value
     allow=["api.stripe.com"],
     headers=["authorization"],
 )
 ```
 
 ```bash
-printf %s "$STRIPE_KEY" | pt secret create stripe-live \
+printf 'Bearer %s' "$STRIPE_KEY" | pt secret create stripe-live \
   --allow api.stripe.com --header authorization
 ```
 
 ```curl
-jq -n --arg v "$STRIPE_KEY" \
+jq -n --arg v "Bearer $STRIPE_KEY" \
   '{name:"stripe-live",value:$v,allow:["api.stripe.com"],headers:["authorization"]}' |
 curl -X POST $PT_API_URL/v1/secrets \
   -H "Authorization: Bearer $PT_TOKEN" -H 'Content-Type: application/json' -d @-
@@ -44,29 +89,73 @@ The CLI has no `--value` flag, and the examples above pipe the value rather than
 
 > **The value is never returned.** No endpoint, SDK method, or CLI command gives it back, at any scope, including a platform admin's. Reads return metadata only. If you lose the value, [rotate](#rotate-a-value) it.
 
-## Bind it to a sandbox
+## Attach it at create
 
-A binding is what lets one sandbox spend one secret. Nothing reaches the guest.
+This is the primary flow. Each entry is a secret id or a secret name; up to 16 per sandbox.
 
 ```ts
-await client.secrets.bind({ sandbox_id: sbx.id, secret: "stripe-live", env_name: "STRIPE" });
+const sbx = await client.sandboxes.create({
+  template: "pt-base",
+  secrets: ["stripe-live", { secret: "openai", header: "authorization" }],
+});
 ```
 
 ```python
-client.secrets.bind(sandbox_id=sbx.id, secret="stripe-live", env_name="STRIPE")
+sbx = client.sandboxes.create(
+    template="pt-base",
+    secrets=["stripe-live", {"secret": "openai", "header": "authorization"}],
+)
 ```
 
 ```bash
-pt secret bind stripe-live --sandbox $SBX --env-name STRIPE
+pt sandbox create -t pt-base --secret stripe-live --secret openai
 ```
 
 ```curl
-curl -X POST $PT_API_URL/v1/secrets/bindings \
+curl -X POST $PT_API_URL/v1/sandboxes \
   -H "Authorization: Bearer $PT_TOKEN" -H 'Content-Type: application/json' \
-  -d '{"sandbox_id":"'$SBX'","secret":"stripe-live","env_name":"STRIPE"}'
+  -d '{"template":"pt-base","secrets":["stripe-live",{"secret":"openai","header":"authorization"}]}'
 ```
 
-Code in the sandbox then calls the host normally, and sends no credential of its own:
+Two things happen that attaching afterwards cannot do. The egress each secret needs — its allowed hostnames, and the header the value lands in — is derived and applied to the VM's interface **before first boot**, so the sandbox is never up with the destination reachable and the credential absent. And an entry that does not resolve fails the create: you never get a sandbox that exists but cannot spend what it was created with.
+
+The object form covers the two things that cannot be defaulted:
+
+| Field | Meaning |
+|---|---|
+| `secret` | Secret id (`sec_…`) or name. A bare string entry is this field. |
+| `alias` | The key this binding is addressed by. Defaults to the secret's own name. Use it to attach the same shape twice under different keys. |
+| `header` | Which of that secret's own `headers[]` the value lands in. Must be one of them. Use it when two secrets compete for one header on one host. |
+
+## Attach to a sandbox that already exists
+
+`bind` adds one binding. `secrets.set` replaces the whole set declaratively, which is what you want on a redeploy: it diffs against what is attached, leaves unchanged entries alone, and re-sending the same set is a genuine no-op rather than a re-mint that disarms every credential on the box.
+
+```ts
+await client.secrets.bind({ sandbox_id: sbx.id, secret: "stripe-live", alias: "stripe" });
+await sbx.secrets.set(["stripe-live", "openai"]);   // make the set be exactly this
+```
+
+```python
+client.secrets.bind(sandbox_id=sbx.id, secret="stripe-live", alias="stripe")
+sbx.secrets.set(["stripe-live", "openai"])          # make the set be exactly this
+```
+
+```bash
+pt secret bind stripe-live --sandbox $SBX --alias stripe
+```
+
+```curl
+curl -X PUT $PT_API_URL/v1/sandboxes/$SBX/secrets \
+  -H "Authorization: Bearer $PT_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"secrets":["stripe-live","openai"]}'
+```
+
+`alias` is an identity for the API, the audit log and the detach call. It is **not** an export: no variable of that name exists in the guest. `env_name` is the same field under the name it shipped with, still accepted everywhere and still returned alongside `alias`; the two are always equal, and sending two that disagree is a `400`.
+
+## Call the API from inside the sandbox
+
+Nothing changes in your code except that you stop supplying the credential:
 
 ```ts
 await sbx.sh("curl -sS https://api.stripe.com/v1/charges");   // the proxy adds Authorization
@@ -80,7 +169,60 @@ sbx.sh("curl -sS https://api.stripe.com/v1/charges")          # the proxy adds A
 pt sandbox exec $SBX 'curl -sS https://api.stripe.com/v1/charges'
 ```
 
-`env_name` names the binding for the API and the audit log. It is an identity, not an export: no variable of that name exists in the guest.
+### Client libraries that refuse to start without a key
+
+Most vendor SDKs raise at construction time if no API key is present, which looks like a wall: there is no key to give them, and there never will be one inside the guest.
+
+Pass a dummy. **The proxy sets the header, it does not append one** — whatever the guest put there is overwritten on the way out.
+
+```ts
+const openai = new OpenAI({ apiKey: "unused" });   // overwritten by the proxy
+```
+
+```python
+client = OpenAI(api_key="unused")   # overwritten by the proxy
+```
+
+```bash
+# proof, from inside the box: a junk credential still gets a 200
+pt sandbox exec $SBX 'curl -so /dev/null -w "%{http_code}\n" \
+  -H "authorization: Bearer junk" https://api.openai.com/v1/models'
+```
+
+The same holds for any client that sets the header itself, including one that reads `OPENAI_API_KEY` from an env var you set to a placeholder. Use an obviously-fake value so nobody later mistakes it for a real one.
+
+## See what a sandbox carries
+
+Nothing appears inside the guest, so the control plane is the only place that can answer "is this credential live?". It returns descriptors only: hostnames, header names, and a state. No value, no placeholder, not even a redaction marker.
+
+```ts
+const s = await sbx.secrets.list();
+if (s.state !== "armed") console.log(s.state, s.secrets.map((x) => `${x.alias}=${x.state}`));
+```
+
+```python
+s = sbx.secrets.list()
+if s["state"] != "armed":
+    print(s["state"], [(x["alias"], x["state"]) for x in s["secrets"]])
+```
+
+```bash
+pt sandbox secrets $SBX
+```
+
+```curl
+curl $PT_API_URL/v1/sandboxes/$SBX/secrets -H "Authorization: Bearer $PT_TOKEN"
+```
+
+`state` is the field worth reading, per binding and rolled up for the sandbox. "It isn't working" is three different problems with three different fixes, and from inside the box all three look like an HTTP failure:
+
+| State | What it means | What to do |
+|---|---|---|
+| `armed` | The host has the credential and the sandbox is up. The request **will** carry it. | Spend it. A `401` from the origin is the origin's answer, not a wiring problem. |
+| `arming` | Attached and consistent, but the datapath has not caught up: still booting, or the ~15 s lease cycle has not run since the last change. | Wait and retry. Do not reconfigure. |
+| `unavailable` | Waiting will not help: the secret was deleted, its header is claimed by another binding, or this sandbox's egress policy cannot carry a credential at all. | Change something. `policy_blocked` names the missing rules when it is the policy. |
+
+`implied_egress` in the same response lists the hostnames that are reachable **because** of these bindings. None of it is stored: it is recomputed from the bindings on every push, and it also appears as `managed` on `GET /v1/sandboxes/:id/network`, next to the `owned` half that is yours to POST back.
 
 ## Choose the allowed hosts
 
@@ -107,28 +249,30 @@ pt secret update $SEC --allow api.stripe.com,files.stripe.com
 Rotation stores a new value at the next generation. Bindings do not change, so every bound sandbox uses the new value on its next request. Nothing is recreated and nothing restarts.
 
 ```ts
-await client.secrets.rotate(secret.id, process.env.NEW_STRIPE_KEY!);
+await client.secrets.rotate(secret.id, `Bearer ${process.env.NEW_STRIPE_KEY!}`);
 ```
 
 ```python
-client.secrets.rotate(secret["id"], os.environ["NEW_STRIPE_KEY"])
+client.secrets.rotate(secret["id"], f"Bearer {os.environ['NEW_STRIPE_KEY']}")
 ```
 
 ```bash
-printf %s "$NEW_STRIPE_KEY" | pt secret rotate $SEC
+printf 'Bearer %s' "$NEW_STRIPE_KEY" | pt secret rotate $SEC
 ```
 
 ## Revoke and delete
 
-Unbinding revokes one sandbox's use of a secret. Deleting the secret revokes every binding and erases the stored ciphertext.
+Detaching removes one credential from one sandbox: by alias if you attached declaratively, by binding id if you used `bind`. Deleting the secret revokes every binding and erases the stored ciphertext.
 
 ```ts
-await client.secrets.unbind(binding.id);
+await sbx.secrets.detach("stripe");      // by the key you gave it
+await client.secrets.unbind(binding.id); // or by binding id
 await client.secrets.delete(secret.id);
 ```
 
 ```python
-client.secrets.unbind(binding["id"])
+sbx.secrets.detach("stripe")             # by the key you gave it
+client.secrets.unbind(binding["id"])     # or by binding id
 client.secrets.delete(secret["id"])
 ```
 
@@ -139,7 +283,7 @@ pt secret rm $SEC
 
 Both bump the sandbox's secret generation, and the host drops the credential on its next lease.
 
-> **An unbind can carry a `warning`.** The revoke always lands. Re-pushing the sandbox's egress policy afterwards is best effort, and when the host rejects it the dead transform rule stays in the applied policy: every request from that sandbox to the allowed hostname then fails closed. The clients surface it — `warning` on the returned binding, printed as a warning by `pt secret unbind`. Re-apply the policy (`POST /v1/sandboxes/:id/network`, or restart the sandbox) to clear it.
+> **A detach or unbind can carry a `warning`.** The revoke always lands. Re-pushing the sandbox's egress policy afterwards is best effort, and when the host rejects it the dead transform rule stays in the applied policy: every request from that sandbox to the allowed hostname then fails closed. The clients surface it — `warning` on the result, printed as a warning by `pt secret unbind`. Re-apply the policy (`POST /v1/sandboxes/:id/network`, or restart the sandbox) to clear it.
 
 ## From the dashboard
 
@@ -167,10 +311,12 @@ The guest cannot read the value. Everything below follows from that being the on
 |---|---|
 | HTTPS only | A transform on port 80 is refused with `426 Upgrade Required`. The request is never sent unarmed, and the value never crosses a plaintext connection. |
 | Headers only | The value goes into the headers you name. There is no substitution in a request body, a query string, or a URL path. |
+| Set, not appended | A header the guest already set is overwritten on the way out. That is what makes the dummy-key idiom work, and it means a guest cannot smuggle a second value into the same header. |
 | Unlimited use | A bound sandbox can spend the credential as often as it likes against any allowed host. That is what binding means, and no quota changes it. |
 | Response scrubbing | Responses on a bound sandbox are scanned for the value, in the status line, the headers and the body. `on_echo: block` (the default) refuses the response with `502` when the echo is in the **status line or a header** — nothing has reached the guest yet, so it can still be a clean refusal. An echo in the **body** cannot be a `502`: the headers are already on the wire. The proxy drops the buffered output and ends the stream with no chunked terminator, so the guest gets a truncated, unusable response and a closed connection. `redact` replaces the bytes with the literal token `[pt-secret-redacted]` — a constant length, so it does not publish the value's length. |
 | Allowlist edits | Anyone who can edit `allow` or `headers` can read the value. Both need `secrets:use` as well as `secrets:write`. |
-| Audit | Create, update, rotate, bind, unbind and delete are all in the [audit log](audit.md). The value is not, anywhere. |
+| Self-arming | A `sandbox:<id>` key — the credential handed to an agent inside the box — can READ what is attached and cannot change it. Attaching needs `secrets:use`, which that key never carries. |
+| Audit | Create, update, rotate, bind, unbind, attach, detach and delete are all in the [audit log](audit.md). The value is not, anywhere. |
 
 > **Response scrubbing is a tripwire, not a defence.** It catches an origin that echoes the credential back by accident. It does not stop a hostile one: any encoding (base64, a hex dump, one byte per response) defeats a byte-for-byte scan. Treat an echo alarm as a signal that the host is not the one you meant to allow.
 
@@ -223,8 +369,8 @@ A client-side helper that encodes at request time produces a header the proxy ne
 | `headers` | 1–16 names. Framing and proxy-hop headers are refused: `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `Keep-Alive`, `TE`, `Trailer`, `Expect`, `Proxy-*`. |
 | `on_echo` | `block` (default) or `redact`. |
 | `description` | ≤500 chars. |
-| `env_name` | Uppercase, starts with a letter or underscore, ≤64 chars. Unique per sandbox among live bindings. |
-| Bindings | ≤16 per sandbox. |
+| `alias` | `^[A-Za-z_][A-Za-z0-9_-]{0,63}$`. Defaults to the secret's name. Unique per sandbox among live bindings. `env_name` is the same field. |
+| Bindings | ≤16 per sandbox, and ≤16 entries in one `secrets:` array. |
 | Listing | Cursor-paginated, 50 per page by default, 200 maximum. |
 
 Managing secrets is owner and admin only. Members with `secrets:read` can list metadata. Every route answers `503` when the control plane has no secrets keyring configured.
@@ -239,8 +385,15 @@ Managing secrets is owner and admin only. Members with `secrets:read` can list m
 | `update(id, { name?, description?, allow?, headers?, on_echo? })` | Rename, edit the description, or change the routing decision |
 | `rotate(id, value)` | New value, same bindings |
 | `delete(id)` | Revoke every binding and erase the value |
-| `bind({ sandbox_id, secret, env_name })` | Let one sandbox spend it |
+| `bind({ sandbox_id, secret, alias })` | Let one sandbox spend it (`env_name` still accepted) |
 | `unbind(bindingId)` | Revoke one binding |
+
+| On a sandbox handle | |
+|---|---|
+| `sandboxes.create({ …, secrets: [...] })` | Attach at create; the egress is applied before first boot |
+| `sbx.secrets.list()` | What this box carries, and whether it is armed |
+| `sbx.secrets.set([...])` | Make the attached set be exactly this |
+| `sbx.secrets.detach(alias)` | Drop one, by the key you gave it |
 
 | Command | What it does |
 |---|---|
@@ -250,7 +403,9 @@ Managing secrets is owner and admin only. Members with `secrets:read` can list m
 | `pt secret update <id> [--name n] [--description d] [--allow h1,h2] [--header a,b] [--on-echo block\|redact]` | Edit metadata or the routing decision. Takes no value — a new value is `rotate`. |
 | `pt secret rotate <id>` | New value from a hidden prompt or stdin. |
 | `pt secret rm <id>` | Delete: revokes every binding, erases the value. |
-| `pt secret bind <secret> --sandbox <id> --env-name <NAME>` | Bind a secret to a sandbox. |
+| `pt secret bind <secret> --sandbox <id> --alias <name>` | Bind a secret to a sandbox. |
 | `pt secret unbind <bindingId>` | Revoke one binding. Prints a warning if the host refused the updated policy. |
+| `pt sandbox create --secret <name>` | Attach at create. Repeatable. |
+| `pt sandbox secrets <id>` | What that sandbox carries, and whether it is armed. |
 
 The Python client mirrors this surface with snake_case names, and `platinum.aio` mirrors it again with `await`. See the [TypeScript SDK](sdk/typescript.md) and [Python SDK](sdk/python.md).

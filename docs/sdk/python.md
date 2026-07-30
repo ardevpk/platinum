@@ -206,13 +206,16 @@ Start from `from_image()`, or a shortcut for Python, Node, Bun, Ubuntu, Debian, 
 ```python
 secret = client.secrets.create(
     "stripe-live",
-    os.environ["STRIPE_KEY"],
+    f"Bearer {os.environ['STRIPE_KEY']}",   # the FINISHED header value
     allow=["api.stripe.com"],          # exact hostnames, no wildcards
     headers=["authorization"],
 )
-client.secrets.bind(sandbox_id=sbx.id, secret=secret["name"], env_name="STRIPE")
+# attach at create — the egress it needs is applied before the VM boots
+sbx = client.sandboxes.create(template="pt-base", secrets=["stripe-live"])
 sbx.sh("curl -sS https://api.stripe.com/v1/charges")   # the proxy adds the header
 ```
+
+Store the finished header value, scheme prefix and all: the proxy writes it verbatim. A client library that refuses to construct without a key takes any placeholder (`OpenAI(api_key="unused")`) — the proxy overwrites the header the guest set.
 
 | `client.secrets` | |
 |---|---|
@@ -222,10 +225,17 @@ sbx.sh("curl -sS https://api.stripe.com/v1/charges")   # the proxy adds the head
 | `update(id, description?, allow?, headers?, on_echo?)` | Edit metadata or the routing decision |
 | `rotate(id, value)` | New value, same bindings — bound sandboxes are not recreated |
 | `delete(id)` | Revoke every binding and erase the value |
-| `bind(sandbox_id, secret, env_name)` | Let one sandbox spend it |
+| `bind(sandbox_id, secret, alias=…)` | Let one sandbox spend it (`env_name` is the same field, still accepted positionally) |
 | `unbind(binding_id)` | Revoke one binding |
 
-The allowlist is the security boundary: a sandbox can spend the credential against any host on it. Read [secrets](../secrets.md) before you widen one.
+| On a sandbox | |
+|---|---|
+| `sandboxes.create(…, secrets=[...])` | Attach at create (≤16). Entries are `"name"` or `{"secret": …, "alias": …, "header": …}` |
+| `sbx.secrets.list()` | What this box carries, and whether it is `armed` / `arming` / `unavailable` |
+| `sbx.secrets.set([...])` | Make the attached set be exactly this — re-sending an unchanged set is a no-op |
+| `sbx.secrets.detach(alias)` | Drop one, by the key you gave it |
+
+The allowlist is the security boundary: a sandbox can spend the credential against any host on it. A header transform carries a static, pre-formatted credential and cannot carry anything the client computes over (AWS SigV4, HMAC body signing, presigned URLs). Read [secrets](../secrets.md) before you widen an allowlist or design around the boundary.
 
 ## Other client methods
 

@@ -29,6 +29,11 @@ from platinum import (
     ServerError,
     Template,
     ValidationError,
+    # private, but the projections' fallback behavior (only alias, only
+    # env_name, neither) is easiest to pin directly rather than through a
+    # route that always sends both.
+    _to_binding,
+    _to_sandbox_secrets,
 )
 
 
@@ -461,7 +466,9 @@ def test_secrets_routes_and_bindings():
     assert dn.secrets.delete("sec_01J")["value_erased"] is True
 
     b = dn.secrets.bind(sandbox_id="sbx_1", secret="stripe", env_name="STRIPE")
-    assert seen[4][2] == {"sandbox_id": "sbx_1", "secret": "stripe", "env_name": "STRIPE"}
+    # BOTH spellings on the wire, always equal, so a control plane that only
+    # knows one of them still understands the request.
+    assert seen[4][2] == {"sandbox_id": "sbx_1", "secret": "stripe", "alias": "STRIPE", "env_name": "STRIPE"}
     assert b["id"] == "sb_01J"
 
     u = dn.secrets.unbind("sb_01J")
@@ -538,6 +545,248 @@ def test_secrets_id_is_one_path_segment():
     assert seen[0] == "/v1/secrets/sec_x%2F..%2Fsandboxes"
 
 
+# ── bind(): alias / env_name, one field with two spellings ─────────────────
+
+def test_secrets_bind_alias_and_env_name_equivalence():
+    """env_name (positional, the original spelling) and alias (keyword) name
+    the same field. Both must reach the wire, always equal, and a positional
+    call — the shape that ships today — must still work unchanged."""
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, json.loads(req.content)))
+        return httpx.Response(201, json=BINDING)
+
+    dn = make_client(handler)
+    want = {"sandbox_id": "sbx_1", "secret": "stripe", "alias": "STRIPE", "env_name": "STRIPE"}
+
+    dn.secrets.bind("sbx_1", "stripe", "STRIPE")           # positional, pre-alias call shape
+    assert seen[-1][2] == want
+
+    dn.secrets.bind("sbx_1", "stripe", alias="STRIPE")     # new keyword spelling
+    assert seen[-1][2] == want
+
+    dn.secrets.bind("sbx_1", "stripe", env_name="STRIPE", alias="STRIPE")  # agreeing is fine
+    assert seen[-1][2] == want
+
+
+def test_secrets_bind_alias_conflict_and_required_refused_client_side():
+    calls = []
+
+    def handler(req):
+        calls.append(req.url.path)
+        return httpx.Response(201, json=BINDING)
+
+    dn = make_client(handler)
+
+    with pytest.raises(PlatinumError) as ei:
+        dn.secrets.bind("sbx_1", "stripe", env_name="STRIPE", alias="OTHER")
+    assert ei.value.code == "alias_conflict"
+
+    with pytest.raises(PlatinumError) as ei2:
+        dn.secrets.bind("sbx_1", "stripe")
+    assert ei2.value.code == "alias_required"
+
+    # Both refusals are client-side — neither ever reached the transport.
+    assert calls == []
+
+
+def test_async_secrets_bind_alias_conflict():
+    async def main():
+        seen = []
+
+        def handler(req):
+            seen.append((req.method, req.url.path, json.loads(req.content)))
+            return httpx.Response(201, json=BINDING)
+
+        async with make_async_client(handler) as adn:
+            await adn.secrets.bind("sbx_1", "stripe", "STRIPE")
+            assert seen[-1][2] == {"sandbox_id": "sbx_1", "secret": "stripe",
+                                   "alias": "STRIPE", "env_name": "STRIPE"}
+            with pytest.raises(PlatinumError) as ei:
+                await adn.secrets.bind("sbx_1", "stripe", env_name="A", alias="B")
+            assert ei.value.code == "alias_conflict"
+    run(main())
+
+
+# ── _to_binding / _to_sandbox_secrets projections ───────────────────────────
+
+def test_to_binding_carries_both_alias_spellings_and_header():
+    # only env_name on the wire -> alias falls back to it
+    b1 = _to_binding({**BINDING, "header": "authorization"})
+    assert b1["alias"] == "STRIPE" and b1["env_name"] == "STRIPE" and b1["header"] == "authorization"
+
+    # only alias on the wire (a control plane that only knows the new spelling)
+    b2 = _to_binding({"id": "sb_1", "alias": "OPENAI"})
+    assert b2["alias"] == "OPENAI" and b2["env_name"] == "OPENAI"
+
+    # neither -> both empty, never one populated and the other missing
+    b3 = _to_binding({"id": "sb_1"})
+    assert b3["alias"] == "" and b3["env_name"] == ""
+    # no header on the wire -> None, not absent and not ""
+    assert b3["header"] is None
+
+
+SANDBOX_SECRETS_BODY = {
+    "sandbox_id": "sbx_1", "epoch": 3, "leased_epoch": 3, "state": "armed",
+    "implied_egress": {
+        "domains": ["api.stripe.com"],
+        "rules": {"api.stripe.com": ["authorization"]},
+        "proxy": True,
+    },
+    "secrets": [{
+        "binding_id": "sb_01J", "secret_id": "sec_01J", "secret_name": "stripe",
+        "env_name": "STRIPE", "hosts": ["api.stripe.com"], "header": "authorization",
+        "on_echo": "block", "gen": 1, "state": "armed",
+    }],
+}
+
+
+def test_to_sandbox_secrets_projection():
+    out = _to_sandbox_secrets(SANDBOX_SECRETS_BODY)
+    assert out["sandbox_id"] == "sbx_1" and out["epoch"] == 3 and out["leased_epoch"] == 3
+    assert out["state"] == "armed"
+    assert out["implied_egress"] == {
+        "domains": ["api.stripe.com"], "rules": {"api.stripe.com": ["authorization"]}, "proxy": True,
+    }
+    item = out["secrets"][0]
+    # alias/env_name fall back to each other exactly like a binding does.
+    assert item["alias"] == "STRIPE" and item["env_name"] == "STRIPE"
+    assert item["header"] == "authorization" and item["hosts"] == ["api.stripe.com"]
+    # policy_blocked/warning are ABSENT, not padded to []/"" — a caller must be
+    # able to check `"policy_blocked" in result` rather than a falsy value.
+    assert "policy_blocked" not in out and "warning" not in out
+
+    blocked = _to_sandbox_secrets({**SANDBOX_SECRETS_BODY, "state": "unavailable",
+                                   "policy_blocked": ["proxy_required"], "warning": "w"})
+    assert blocked["policy_blocked"] == ["proxy_required"] and blocked["warning"] == "w"
+    assert blocked["state"] == "unavailable"
+
+    # an unrecognized state string never leaks through as-is
+    assert _to_sandbox_secrets({**SANDBOX_SECRETS_BODY, "state": "bogus"})["state"] == "unavailable"
+
+    # garbage input never raises — same defensive-default rule as _to_secret
+    assert _to_sandbox_secrets(None)["secrets"] == []
+    assert _to_sandbox_secrets(None)["state"] == "unavailable"
+
+
+# ── sandbox-scoped secrets: sbx.secrets.{list,set,detach} ──────────────────
+
+def test_sandbox_secrets_list_hits_the_right_route():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path))
+        return httpx.Response(200, json=SANDBOX_SECRETS_BODY)
+
+    dn = make_client(handler)
+    got = Sandbox(dn, "sbx_1").secrets.list()
+    assert seen[0] == ("GET", "/v1/sandboxes/sbx_1/secrets")
+    assert got["sandbox_id"] == "sbx_1" and got["secrets"][0]["alias"] == "STRIPE"
+
+
+def test_sandbox_secrets_set_serializes_entries_and_hits_put():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, json.loads(req.content)))
+        return httpx.Response(200, json=SANDBOX_SECRETS_BODY)
+
+    dn = make_client(handler)
+    sbx = Sandbox(dn, "sbx_1")
+    sbx.secrets.set(["stripe-live",
+                    {"secret": "openai", "alias": "OPENAI", "header": "authorization"},
+                    {"secret_id": "sec_02K"}])
+    assert seen[0][:2] == ("PUT", "/v1/sandboxes/sbx_1/secrets")
+    assert seen[0][2] == {"secrets": [
+        "stripe-live",
+        {"secret": "openai", "alias": "OPENAI", "header": "authorization"},
+        {"secret": "sec_02K"},
+    ]}
+    # set([]) is a real request that detaches everything, not a no-op skip.
+    sbx.secrets.set([])
+    assert seen[1][2] == {"secrets": []}
+
+
+def test_sandbox_secrets_detach_quotes_the_alias():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.raw_path.decode()))
+        return httpx.Response(200, json=SANDBOX_SECRETS_BODY)
+
+    dn = make_client(handler)
+    Sandbox(dn, "sbx_1").secrets.detach("weird/../alias")
+    assert seen[0] == ("DELETE", "/v1/sandboxes/sbx_1/secrets/weird%2F..%2Falias")
+
+
+def test_async_sandbox_secrets_mirror_sync_routes():
+    async def main():
+        seen = []
+
+        def handler(req):
+            seen.append((req.method, req.url.path, json.loads(req.content) if req.content else None))
+            return httpx.Response(200, json=SANDBOX_SECRETS_BODY)
+
+        async with make_async_client(handler) as adn:
+            from platinum.aio import AsyncSandbox
+            sbx = AsyncSandbox(adn, "sbx_1")
+            got = await sbx.secrets.list()
+            assert seen[-1][:2] == ("GET", "/v1/sandboxes/sbx_1/secrets")
+            assert got["secrets"][0]["env_name"] == "STRIPE"
+
+            await sbx.secrets.set(["stripe-live"])
+            assert seen[-1][:2] == ("PUT", "/v1/sandboxes/sbx_1/secrets")
+            assert seen[-1][2] == {"secrets": ["stripe-live"]}
+
+            await sbx.secrets.detach("stripe-live")
+            assert seen[-1][:2] == ("DELETE", "/v1/sandboxes/sbx_1/secrets/stripe-live")
+    run(main())
+
+
+# ── sandboxes.create(secrets=...) ───────────────────────────────────────────
+
+def test_create_secrets_param_reaches_the_body_serialized():
+    """The kwarg whitelist in create() builds `body` key by key — a new kwarg
+    not added there is silently dropped. This pins that `secrets=` survives,
+    serialized through the same normalizer PUT /:id/secrets uses."""
+    bodies = []
+
+    def handler(req):
+        bodies.append(json.loads(req.content))
+        return httpx.Response(200, json={"id": "sbx_1", "state": "provisioning"})
+
+    dn = make_client(handler)
+    dn.sandboxes.create(template="pt-base", secrets=[
+        "stripe-live",
+        {"secret": "openai", "alias": "OPENAI", "header": "authorization"},
+        {"secret_id": "sec_02K", "name": "ignored-once-secret_id-is-present"},
+    ])
+    assert bodies[0]["secrets"] == [
+        "stripe-live",
+        {"secret": "openai", "alias": "OPENAI", "header": "authorization"},
+        {"secret": "sec_02K"},
+    ]
+
+    # omitted entirely when not given — never a stray `"secrets": null`.
+    dn.sandboxes.create(template="pt-base")
+    assert "secrets" not in bodies[1]
+
+
+def test_async_create_secrets_param_reaches_the_body():
+    async def main():
+        bodies = []
+
+        def handler(req):
+            bodies.append(json.loads(req.content))
+            return httpx.Response(200, json={"id": "sbx_1", "state": "provisioning"})
+
+        async with make_async_client(handler) as adn:
+            await adn.sandboxes.create(template="pt-base", secrets=["stripe-live"])
+            assert bodies[0]["secrets"] == ["stripe-live"]
+    run(main())
+
+
 POISON = {
     "value": "sk_live_LEAKED", "secret_value": "sk_live_LEAKED", "plaintext": "sk_live_LEAKED",
     "placeholder": "pt_secret_0123456789ABCDEFGHJKMNPQRS",
@@ -550,6 +799,12 @@ def _poison_handler(req):
         return httpx.Response(200, json={"rows": [{**SECRET, **POISON}], "next_cursor": None})
     if req.url.path.startswith("/v1/secrets/bindings"):
         return httpx.Response(200, json={**BINDING, **POISON})
+    if req.url.path.startswith("/v1/sandboxes/") and "/secrets" in req.url.path:
+        # GET/PUT/DELETE /:id/secrets — same guarantee, one level down.
+        return httpx.Response(200, json={
+            **SANDBOX_SECRETS_BODY, **POISON,
+            "secrets": [{**SANDBOX_SECRETS_BODY["secrets"][0], **POISON}],
+        })
     if req.method == "GET":
         return httpx.Response(200, json={**SECRET, **POISON,
                                          "bindings": [{**BINDING, **POISON}]})
@@ -578,6 +833,9 @@ def test_no_sync_method_returns_a_value_even_if_the_api_sends_one():
         dn.secrets.delete("sec_01J"),
         dn.secrets.bind(sandbox_id="sbx_1", secret="stripe", env_name="STRIPE"),
         dn.secrets.unbind("sb_01J"),
+        Sandbox(dn, "sbx_1").secrets.list(),
+        Sandbox(dn, "sbx_1").secrets.set(["stripe-live"]),
+        Sandbox(dn, "sbx_1").secrets.detach("stripe-live"),
     ])
 
 
@@ -593,6 +851,9 @@ def test_no_async_method_returns_a_value_either():
                 await dn.secrets.delete("sec_01J"),
                 await dn.secrets.bind(sandbox_id="sbx_1", secret="stripe", env_name="STRIPE"),
                 await dn.secrets.unbind("sb_01J"),
+                await AsyncSandbox(dn, "sbx_1").secrets.list(),
+                await AsyncSandbox(dn, "sbx_1").secrets.set(["stripe-live"]),
+                await AsyncSandbox(dn, "sbx_1").secrets.detach("stripe-live"),
             ])
     run(main())
 

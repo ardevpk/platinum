@@ -187,9 +187,12 @@ See [API keys](api-keys.md) and [Webhooks](webhooks.md).
 **The value is never a command-line flag.** There is no `--value`. It is read from a hidden prompt when you have a terminal, and from stdin when you do not, so it never reaches your shell history, `ps`, or a CI log.
 
 ```bash
-printf %s "$STRIPE_KEY" | pt secret create stripe-live --allow api.stripe.com --header authorization
-pt secret bind stripe-live --sandbox $SBX --env-name STRIPE
+printf 'Bearer %s' "$STRIPE_KEY" | pt secret create stripe-live --allow api.stripe.com --header authorization
+pt sandbox create -t pt-base --secret stripe-live      # attach at create
+pt sandbox secrets $SBX                                # what does this box carry?
 ```
+
+Store the finished header value, scheme prefix and all: the proxy writes it verbatim.
 
 | Command | What it does |
 |---|---|
@@ -198,8 +201,10 @@ pt secret bind stripe-live --sandbox $SBX --env-name STRIPE
 | `pt secret get <id>` | One secret and its live bindings. |
 | `pt secret rotate <id>` | Store a new value. Bindings are unchanged, so no sandbox is recreated. |
 | `pt secret rm <id>` | Delete: revokes every binding and erases the stored value. |
-| `pt secret bind <secret> --sandbox <id> --env-name <NAME>` | Let one sandbox spend a secret. |
+| `pt secret bind <secret> --sandbox <id> --alias <name>` | Let one sandbox spend a secret. (`--env-name` is the same flag, still accepted.) |
 | `pt secret unbind <bindingId>` | Revoke one binding. |
+| `pt sandbox create --secret <name>` | Attach a secret at create. Repeatable; the egress it needs is applied before the VM boots. |
+| `pt sandbox secrets <id>` | What that sandbox carries, and whether each credential is `armed` / `arming` / `unavailable`. |
 
 Editing a secret's allowed hosts has no dedicated command, and needs the `secrets:use` scope as well as `secrets:write`: `pt api PATCH /v1/secrets/<id> -d '{"allow":["api.stripe.com"]}'`.
 

@@ -29,13 +29,13 @@ pt mcp init claude          # or: cursor | windsurf
 | `--confine-sandbox <id>` | HARD-lock every tool to one box: a foreign `sandbox_id` is rejected, `sandbox_create`/`sandbox_delete` are not registered (env: `PT_MCP_CONFINE_SANDBOX`) |
 | `--sandbox <id>` | Pin all default-sandbox tools to one box; never auto-creates (env: `PT_MCP_SANDBOX`) |
 
-## Tools (22)
+## Tools (23)
 
-Grouped by permission; a fresh `pt mcp init` grants `read,exec,write` (13 tools) and `manage` is opt-in.
+Grouped by permission; a fresh `pt mcp init` grants `read,exec,write` (14 tools) and `manage` is opt-in.
 
 **read** — `sandbox_list`, `template_list`, `fs_read` (offset/limit paging, `utf8`/`base64`),
 `fs_list`, `fs_search` (`mode: name` glob / `mode: content` regex), `fs_stat`,
-`secret_list`, `secret_get` (both METADATA ONLY)
+`secret_list`, `secret_get`, `sandbox_secrets_list` (all three METADATA ONLY)
 **exec** — `run_command`, `run_code` (`python | node | bash | sh`)
 **write** — `fs_write` (5 MB cap), `fs_mkdir` (`mkdir -p`), `fs_delete` (`recurse` for non-empty)
 **manage** (opt-in) — `sandbox_create`, `sandbox_delete` (batch, 404 = already gone),
@@ -50,12 +50,20 @@ into the headers you named, on HTTPS only, for the exact hostnames on its allowl
 value is not returned by any endpoint, and these tools go through `@platinum-dev/sdk`, so
 the SDK's "a raw response body is never handed back" projection is inherited here.
 
-Three operations are **deliberately absent**, and should stay absent:
+`sandbox_create` takes `secrets: ['stripe-live']` (id or name, or `{secret, alias?, header?}`,
+max 16) — the same authority `secret_bind` needs, in the same `manage` group, but applied
+before the box boots, so the sandbox is never up with the destination reachable and the
+credential absent. `sandbox_secrets_list` answers the question an agent inside the loop
+actually has: is this credential `armed` (spend it), `arming` (wait and retry) or
+`unavailable` (something has to change first)?
+
+These are **deliberately absent**, and should stay absent:
 
 | Not a tool | Why |
 |---|---|
 | `secret_create`, `secret_rotate` | Both take the PLAINTEXT VALUE as an argument. A tool argument lands in the model's context, the transcript, and every MCP client log — a strictly worse channel than the shell history the CLI's stdin-only rule already refuses. Store a value as a human: `printf %s "$KEY" \| pt secret create …` |
 | `secret_update` | Editing `allow`/`headers` IS disclosure: add a host you control, spend the credential against it once, and you have read it out. The control plane says so by requiring `secrets:use` on top of `secrets:write` for exactly those fields. |
+| the declarative set-replace (`PUT /:id/secrets`) and detach-by-alias | Whole-set operations. A replace sent with a partial list silently revokes every credential the caller forgot, and an agent rebuilding a set from context is the caller most likely to forget one. `secret_bind` / `secret_unbind` express the same power one binding at a time. |
 
 `secret_unbind` can return a **warning**: the revoke always lands, but if the host rejects the
 updated egress policy the sandbox's requests to that hostname fail closed until it is

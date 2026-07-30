@@ -36,6 +36,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sandboxes/{id}/secrets/{alias}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1SandboxesIdSecretsAlias"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/secrets/bindings/{id}": {
         parameters: {
             query?: never;
@@ -189,6 +205,22 @@ export interface paths {
         };
         get: operations["getV1SandboxesIdFilesStat"];
         put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/secrets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1SandboxesIdSecrets"];
+        put: operations["putV1SandboxesIdSecrets"];
         post?: never;
         delete?: never;
         options?: never;
@@ -451,10 +483,68 @@ export interface components {
             id: string;
             sandbox_id: string;
             secret_id: string;
-            /** @description Identity key for the binding: ^[A-Z_][A-Z0-9_]{0,63}$. NOT exported into the guest environment. */
+            /** @description Identity key for the binding: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. NOT exported into the guest environment — nothing of this name exists inside the sandbox. */
+            alias: string;
+            /** @description The pre-`alias` spelling of the SAME field, always equal to it. Both are returned permanently; both are accepted on input, and two that disagree are a 400. */
             env_name: string;
+            /** @description Request header this binding lands in. null until the derive has placed it. */
+            header?: string | null;
             created_at: string;
             revoked_at?: string | null;
+        };
+        SecretAttach: string | {
+            /** @description Secret id (sec_…) or name. `secret_id` and `name` are accepted spellings of this field. */
+            secret: string;
+            /** @description Key this binding is addressed by: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. Defaults to the secret’s own name. `env_name` is accepted as the older spelling. */
+            alias?: string;
+            /** @description Which of the secret’s own headers[] the value is written into. A header outside that list is refused: the ciphertext does not authorize it. */
+            header?: string;
+        };
+        AttachedSecret: {
+            binding_id: string;
+            secret_id: string;
+            /** @description null when the secret was deleted out from under the binding. */
+            secret_name?: string | null;
+            alias: string;
+            /** @description Always equal to `alias`. */
+            env_name: string;
+            /** @description EXACT hostnames this credential may be spent against. */
+            hosts: string[];
+            /** @description Header the derive actually placed it in — the outcome, not the request. */
+            header?: string | null;
+            /** @enum {string|null} */
+            on_echo?: "block" | "redact" | null;
+            gen?: number | null;
+            /**
+             * @description armed = the host has it and the box is up (spend it). arming = consistent but the datapath has not caught up (still booting, or the ~15s lease cycle has not run) — retry, do not reconfigure. unavailable = waiting will not help (secret deleted, header taken, or the egress policy cannot carry a credential at all).
+             * @enum {string}
+             */
+            state: "armed" | "arming" | "unavailable";
+        };
+        /** @description What one sandbox may spend, and whether the datapath is carrying it. Descriptors only — no value and no placeholder cross this boundary. */
+        SandboxSecrets: {
+            sandbox_id: string;
+            /** @description Configuration version the control plane wants the host to carry. */
+            epoch: number;
+            /** @description What the host last leased. Behind `epoch` on a running sandbox means still arming. */
+            leased_epoch: number;
+            /**
+             * @description Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.
+             * @enum {string}
+             */
+            state: "armed" | "arming" | "unavailable";
+            /** @description Present only when this sandbox's egress policy cannot carry a credential at all; each entry names a rule it is missing. */
+            policy_blocked?: string[];
+            /** @description What the bindings ADD to this sandbox’s egress. Nothing here is stored: it is recomputed from the bindings on every push. */
+            implied_egress: {
+                domains: string[];
+                /** @description host → the header NAMES written on requests to it. Never the values. */
+                rules: {
+                    [key: string]: string[];
+                };
+                proxy: boolean;
+            };
+            secrets: components["schemas"]["AttachedSecret"][];
         };
     };
     responses: never;
@@ -641,6 +731,39 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1SandboxesIdSecretsAlias: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                alias: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxSecrets"] & {
+                        /** @description Present ONLY when the binding was revoked but the host rejected the updated egress policy. Requests from that sandbox to the allowed hostname fail closed until the policy is re-applied (POST /v1/sandboxes/{id}/network, or the next start). */
+                        warning?: string;
+                    };
+                };
             };
             /** @description Unauthorized */
             401: {
@@ -954,6 +1077,8 @@ export interface operations {
                         public?: boolean;
                         ttl_seconds?: number;
                     }[];
+                    /** @description Org secrets this sandbox may spend. Nothing lands in the guest: no env var, no file, no placeholder. Read back with GET /v1/sandboxes/{id}/secrets. */
+                    secrets?: components["schemas"]["SecretAttach"][];
                 };
             };
         };
@@ -1104,6 +1229,70 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1SandboxesIdSecrets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxSecrets"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    putV1SandboxesIdSecrets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    secrets: components["schemas"]["SecretAttach"][];
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxSecrets"];
+                };
             };
             /** @description Unauthorized */
             401: {
@@ -1405,14 +1594,14 @@ export interface operations {
             content: {
                 "application/json": {
                     sandbox_id: string;
-                    /** @description Uppercase identity for this binding: ^[A-Z_][A-Z0-9_]{0,63}$. */
-                    env_name: string;
+                    /** @description Key this binding is addressed by: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. `env_name` is the same field under its older spelling — send either; two that disagree are a 400. */
+                    alias: string;
                     /** @description Secret id (sec_…). Wins if `secret` is sent too. */
                     secret_id: string;
                 } | {
                     sandbox_id: string;
-                    /** @description Uppercase identity for this binding: ^[A-Z_][A-Z0-9_]{0,63}$. */
-                    env_name: string;
+                    /** @description Key this binding is addressed by: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. `env_name` is the same field under its older spelling — send either; two that disagree are a 400. */
+                    alias: string;
                     /** @description Secret NAME — the alternative to `secret_id`. */
                     secret: string;
                 };

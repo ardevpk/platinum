@@ -571,9 +571,11 @@ describe('secrets', () => {
     const del = await dn.secrets.delete('sec_01J');
     expect(del.value_erased).toBe(true);
 
+    // The pre-`alias` spelling still works, and both go on the wire, equal.
     const b = await dn.secrets.bind({ sandbox_id: 'sbx_1', secret: 'stripe', env_name: 'STRIPE' });
-    expect(JSON.parse(calls[4].body!)).toEqual({ sandbox_id: 'sbx_1', secret: 'stripe', env_name: 'STRIPE' });
+    expect(JSON.parse(calls[4].body!)).toEqual({ sandbox_id: 'sbx_1', secret: 'stripe', alias: 'STRIPE', env_name: 'STRIPE' });
     expect(b.id).toBe('sb_01J');
+    expect(b.alias).toBe('STRIPE');
 
     const u = await dn.secrets.unbind('sb_01J');
     expect(calls[5].method).toBe('DELETE');
@@ -612,6 +614,117 @@ describe('secrets', () => {
     expect('warning' in (await bound.dn.secrets.bind({ sandbox_id: 'sbx_1', secret: 'a', env_name: 'A' }))).toBe(false);
   });
 
+  // ── attach at create, and the per-sandbox set ───────────────────────────
+
+  test('create serializes `secrets` entry by entry — a stray key never rides along', async () => {
+    const { dn, calls } = client(() => json(201, { id: 'sbx_1', state: 'provisioning', host_id: 'h1' }));
+    await dn.sandboxes.create({
+      template: 'pt-base',
+      secrets: ['stripe-live', { secret: 'openai', alias: 'oa', header: 'authorization' },
+        { secret: 'anthropic', extra: 'ignored' } as never],
+    });
+    expect(JSON.parse(calls[0].body!).secrets).toEqual([
+      'stripe-live',
+      { secret: 'openai', alias: 'oa', header: 'authorization' },
+      { secret: 'anthropic' },
+    ]);
+  });
+
+  test('create omits `secrets` entirely when none are asked for', async () => {
+    const { dn, calls } = client(() => json(201, { id: 'sbx_1', state: 'provisioning', host_id: 'h1' }));
+    await dn.sandboxes.create({ template: 'pt-base' });
+    expect('secrets' in JSON.parse(calls[0].body!)).toBe(false);
+  });
+
+  test('sbx.secrets list/set/detach hit the three routes and project the read model', async () => {
+    const STATE = {
+      sandbox_id: 'sbx_1', epoch: 4, leased_epoch: 3, state: 'arming',
+      implied_egress: { domains: ['api.stripe.com'], rules: { 'api.stripe.com': ['authorization'] }, proxy: true },
+      secrets: [{
+        binding_id: 'sb_01J', secret_id: 'sec_01J', secret_name: 'stripe', alias: 'stripe',
+        env_name: 'stripe', hosts: ['api.stripe.com'], header: 'authorization',
+        on_echo: 'block', gen: 3, state: 'arming',
+      }],
+    };
+    const { dn, calls } = client(() => json(200, STATE));
+    const sbx = new Sandbox(dn, 'sbx_1');
+
+    const got = await sbx.secrets.list();
+    expect(calls[0].method).toBe('GET');
+    expect(calls[0].url.pathname).toBe('/v1/sandboxes/sbx_1/secrets');
+    expect(got.state).toBe('arming');
+    expect(got.epoch).toBe(4);
+    expect(got.leased_epoch).toBe(3);
+    expect(got.implied_egress.domains).toEqual(['api.stripe.com']);
+    expect(got.secrets[0].alias).toBe('stripe');
+    expect(got.secrets[0].env_name).toBe('stripe');      // one field, both spellings
+    expect(got.secrets[0].header).toBe('authorization');
+
+    await sbx.secrets.set(['stripe-live', { secret: 'openai', header: 'authorization' }]);
+    expect(calls[1].method).toBe('PUT');
+    expect(calls[1].url.pathname).toBe('/v1/sandboxes/sbx_1/secrets');
+    expect(JSON.parse(calls[1].body!)).toEqual({
+      secrets: ['stripe-live', { secret: 'openai', header: 'authorization' }],
+    });
+
+    // The empty set is a real instruction (detach everything), not a no-op that
+    // gets dropped for being falsy.
+    await sbx.secrets.set([]);
+    expect(JSON.parse(calls[2].body!)).toEqual({ secrets: [] });
+
+    await sbx.secrets.detach('stripe');
+    expect(calls[3].method).toBe('DELETE');
+    expect(calls[3].url.pathname).toBe('/v1/sandboxes/sbx_1/secrets/stripe');
+  });
+
+  test('detach encodes the alias into ONE path segment, and carries `warning`', async () => {
+    const WARNING = 'the credential is revoked, but the host did not accept the updated egress policy';
+    const { dn, calls } = client(() => json(200, {
+      sandbox_id: 'sbx_1', epoch: 5, leased_epoch: 4, state: 'armed',
+      implied_egress: { domains: [], rules: {}, proxy: false }, secrets: [], warning: WARNING,
+    }));
+    const sbx = new Sandbox(dn, 'sbx_1');
+    const r = await sbx.secrets.detach('a/../../secrets');
+    expect(calls[0].url.pathname).toBe('/v1/sandboxes/sbx_1/secrets/a%2F..%2F..%2Fsecrets');
+    expect(r.warning).toBe(WARNING);
+
+    const clean = client(() => json(200, {
+      sandbox_id: 'sbx_1', epoch: 5, leased_epoch: 5, state: 'armed',
+      implied_egress: { domains: [], rules: {}, proxy: false }, secrets: [],
+    }));
+    expect('warning' in (await new Sandbox(clean.dn, 'sbx_1').secrets.detach('a'))).toBe(false);
+  });
+
+  test('an unknown `state` degrades to unavailable, never to armed', async () => {
+    // Fail closed on a value this client does not understand: reading a
+    // future/garbled state as "spend it" is the one wrong direction.
+    const { dn } = client(() => json(200, {
+      sandbox_id: 'sbx_1', epoch: 1, leased_epoch: 1, state: 'who-knows',
+      implied_egress: {}, secrets: [{ binding_id: 'b', secret_id: 's', alias: 'a', state: 'nonsense' }],
+    }));
+    const r = await new Sandbox(dn, 'sbx_1').secrets.list();
+    expect(r.state).toBe('unavailable');
+    expect(r.secrets[0].state).toBe('unavailable');
+    expect(r.implied_egress.proxy).toBe(false);
+  });
+
+  test('bind takes `alias`, still takes `env_name`, and refuses a disagreement or neither', async () => {
+    const { dn, calls } = client(() => json(201, { ...BINDING, alias: 'stripe', env_name: 'stripe', header: 'authorization' }));
+    const b = await dn.secrets.bind({ sandbox_id: 'sbx_1', secret: 'stripe', alias: 'stripe' });
+    expect(JSON.parse(calls[0].body!)).toEqual({ sandbox_id: 'sbx_1', secret: 'stripe', alias: 'stripe', env_name: 'stripe' });
+    expect(b.alias).toBe('stripe');
+    expect(b.header).toBe('authorization');
+
+    let clash: unknown;
+    try { await dn.secrets.bind({ sandbox_id: 'sbx_1', secret: 'stripe', alias: 'a', env_name: 'b' }); } catch (e) { clash = e; }
+    expect((clash as PlatinumError).code).toBe('alias_conflict');
+
+    let missing: unknown;
+    try { await dn.secrets.bind({ sandbox_id: 'sbx_1', secret: 'stripe' }); } catch (e) { missing = e; }
+    expect((missing as PlatinumError).code).toBe('alias_required');
+    expect(calls.length).toBe(1);        // neither refusal reached the wire
+  });
+
   test('ids are encoded into ONE path segment', async () => {
     const { dn, calls } = client(() => json(200, SECRET));
     await dn.secrets.get('sec_x/../sandboxes');
@@ -643,6 +756,30 @@ describe('secrets', () => {
       await dn.secrets.bind({ sandbox_id: 'sbx_1', secret: 'stripe', env_name: 'STRIPE' }),
       await dn.secrets.unbind('sb_01J'),
     ];
+    // The per-sandbox surface answers with its own shape, from its own routes —
+    // it inherits nothing from the projections above, so it is poisoned
+    // separately rather than assumed clean.
+    const sbxPoison = client((c) => {
+      if (c.url.pathname === '/v1/sandboxes/sbx_1/secrets' || c.url.pathname.startsWith('/v1/sandboxes/sbx_1/secrets/')) {
+        return json(200, {
+          sandbox_id: 'sbx_1', epoch: 2, leased_epoch: 2, state: 'armed', ...POISON,
+          implied_egress: { domains: ['api.stripe.com'], rules: { 'api.stripe.com': ['authorization'] }, proxy: true },
+          secrets: [{ binding_id: 'sb_01J', secret_id: 'sec_01J', secret_name: 'stripe', alias: 'stripe',
+            env_name: 'stripe', hosts: ['api.stripe.com'], header: 'authorization', on_echo: 'block',
+            gen: 3, state: 'armed', ...POISON }],
+        });
+      }
+      return json(200, {});
+    });
+    const sbxHandle = new Sandbox(sbxPoison.dn, 'sbx_1');
+    for (const r of [await sbxHandle.secrets.list(), await sbxHandle.secrets.set(['stripe']), await sbxHandle.secrets.detach('stripe')]) {
+      const dump = JSON.stringify(r);
+      expect(dump).not.toContain('sk_live_LEAKED');
+      expect(dump).not.toContain('pt_secret_');
+      expect(Object.keys(r)).not.toContain('value');
+      expect(Object.keys(r.secrets[0])).not.toContain('value');
+      expect(Object.keys(r.secrets[0])).not.toContain('placeholder');
+    }
     for (const r of results) {
       const dump = JSON.stringify(r);
       expect(dump).not.toContain('sk_live_LEAKED');

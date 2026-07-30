@@ -11,19 +11,18 @@
 // Allow only hosts that consume the credential.
 //
 // These commands go through @platinum-dev/sdk rather than the CLI's raw HTTP
-// client (the CLI bundles the SDK — see tsup.config.ts `noExternal`). The SDK
-// projects every secrets response onto known metadata fields, so there is ONE
-// implementation of "a value never comes back out", shared by both clients,
-// and `pt secret` cannot print a credential even if something upstream started
-// returning one. Raw response shapes are still reachable with `pt api`.
+// client (util.ts `sdk`/`viaSdk`, and the CLI bundles the SDK — see
+// tsup.config.ts `noExternal`). The SDK projects every secrets response onto
+// known metadata fields, so there is ONE implementation of "a value never comes
+// back out", shared by both clients, and `pt secret` cannot print a credential
+// even if something upstream started returning one. Raw response shapes are
+// still reachable with `pt api`.
 import { defineCommand } from 'citty';
 import { readFileSync } from 'node:fs';
-import { Platinum, PlatinumError, type SecretPatch } from '@platinum-dev/sdk';
-import { GLOBAL_ARGS, handler, note, promptHidden } from '../util';
+import { type SecretPatch } from '@platinum-dev/sdk';
+import { GLOBAL_ARGS, handler, note, promptHidden, sdk, viaSdk as call } from '../util';
 import { CliError, type Ctx } from '../context';
-import { ApiError } from '../client';
 import { render, paint, type Column } from '../output';
-import { VERSION } from '../version';
 
 const COLS: Column[] = [
   { key: 'name' },
@@ -38,33 +37,12 @@ const COLS: Column[] = [
 const BINDING_COLS: Column[] = [
   { key: 'id' },
   { key: 'sandbox_id', header: 'sandbox' },
-  { key: 'env_name', header: 'name' },
+  // `alias` is the same field `env_name` always was, under the name the rest of
+  // the surface uses. The SDK fills both and keeps them equal.
+  { key: 'alias' },
+  { key: 'header', get: (r) => r.header || '-' },
   { key: 'created', get: (r) => (r.created_at ? String(r.created_at).slice(0, 10) : '-') },
 ];
-
-/** SDK client for this run context, tagged with the CLI's user-agent so these
- *  calls are still attributable server-side. */
-function sdk(ctx: Ctx): Platinum {
-  const tagged: typeof fetch = (url: any, init: any = {}) =>
-    fetch(url, { ...init, headers: { ...(init.headers ?? {}), 'user-agent': `platinum-cli/${VERSION}` } });
-  return new Platinum({ url: ctx.apiUrl, token: ctx.token, fetch: tagged });
-}
-
-/** Re-shape an HTTP failure from the SDK into the CLI's ApiError, so these
- *  commands print the same `✗ (403) message [code]` line as every other
- *  command. Client-side refusals (status 0 — e.g. a wildcard host) pass
- *  through untouched and print as a plain message. */
-async function call<T>(fn: () => Promise<T>): Promise<T> {
-  try {
-    return await fn();
-  } catch (e) {
-    if (e instanceof PlatinumError && e.status > 0) {
-      const body = e.body as { error?: string; message?: string } | undefined;
-      throw new ApiError(e.status, String(body?.error ?? body?.message ?? e.message), e.code, e.body);
-    }
-    throw e;
-  }
-}
 
 // ── the value never rides on the command line ───────────────────────────────
 //
@@ -176,8 +154,13 @@ const create = defineCommand({
     }));
     if (ctx.output !== 'table') return render(r, ctx.output);
     render(r, 'table');
-    note(ctx, paint.dim('  stored — the value is never returned by any command. Bind it: ')
-      + paint.cyan(`pt secret bind ${r.name} --sandbox <id> --env-name ${r.name.toUpperCase().replace(/-/g, '_')}`));
+    // Attach-at-create first: it is one call instead of two, and the egress the
+    // credential needs is applied before the VM's first boot rather than after
+    // it is already up.
+    note(ctx, paint.dim('  stored — the value is never returned by any command. Spend it: ')
+      + paint.cyan(`pt sandbox create --secret ${r.name}`));
+    note(ctx, paint.dim('  or attach it to a box that already exists: ')
+      + paint.cyan(`pt secret bind ${r.name} --sandbox <id> --alias ${r.name}`));
   }),
 });
 
@@ -284,21 +267,53 @@ const rm = defineCommand({
   }),
 });
 
+// `--alias` is the name the API uses now. `--env-name` is the spelling this
+// command shipped with and stays accepted FOREVER — it is deliberately not
+// declared in `args`, so it parses (citty hands undeclared flags through) and
+// keeps working in every script that already uses it, without occupying a line
+// in `--help` that would teach a second name for one field to someone reading
+// it for the first time.
+//
+// Both, disagreeing, is a refusal rather than a precedence rule: a caller who
+// sends two different values has two intentions in one command, and honouring
+// either silently attaches the credential under a key they will then fail to
+// find. Neither is a refusal too, since the alias is what `pt sandbox secrets`
+// lists it under and what a detach takes.
+export function readBindAlias(args: Record<string, unknown>): string {
+  const given = [args.alias, args['env-name'], args.envName]
+    .filter((v) => v !== undefined && v !== '')
+    .map((v) => String(v));
+  const uniq = [...new Set(given)];
+  if (uniq.length > 1) {
+    throw new CliError(
+      '--alias and --env-name are the same flag and were given different values',
+      `send one of them: --alias ${uniq[0]}`,
+    );
+  }
+  if (!uniq.length) {
+    throw new CliError('--alias is required',
+      'it is the key this binding is addressed by, e.g. --alias stripe — NOT an env var: nothing of that name exists in the guest');
+  }
+  return uniq[0];
+}
+
 const bind = defineCommand({
   meta: { name: 'bind', description: 'Let one sandbox spend one secret.' },
   args: {
     ...GLOBAL_ARGS,
     secret: { type: 'positional', required: true, description: 'Secret name or id' },
     sandbox: { type: 'string', required: true, description: 'Sandbox id' },
-    'env-name': { type: 'string', required: true, description: 'Identity for this binding (uppercase, e.g. STRIPE)' },
+    alias: { type: 'string', description: "Key this binding is addressed by, e.g. stripe (not an env var: nothing of this name exists in the guest)" },
   },
   run: handler(async (ctx, args) => {
+    const alias = readBindAlias(args);
     const r = await call(() => sdk(ctx).secrets.bind({
-      sandbox_id: String(args.sandbox), secret: String(args.secret), env_name: String(args['env-name']),
+      sandbox_id: String(args.sandbox), secret: String(args.secret), alias,
     }));
     if (ctx.output !== 'table') return render(r, ctx.output);
     render(r, 'table');
     note(ctx, paint.dim('  the sandbox holds nothing — the proxy writes the value onto its outbound requests to the allowed hosts'));
+    note(ctx, paint.dim('  see what this box carries: ') + paint.cyan(`pt sandbox secrets ${args.sandbox}`));
   }),
 });
 

@@ -12,7 +12,7 @@ const pt = (f: typeof fetch) => new Platinum({ token: 'x', apiUrl: 'http://mock'
 
 // The complete tool set by group (current scope).
 const READ = ['fs_list', 'fs_read', 'fs_search', 'fs_stat', 'sandbox_list', 'template_list',
-  'secret_list', 'secret_get'];
+  'secret_list', 'secret_get', 'sandbox_secrets_list'];
 const EXEC = ['run_command', 'run_code'];
 const WRITE = ['fs_write', 'fs_mkdir', 'fs_delete'];
 const MANAGE = ['sandbox_create', 'sandbox_delete', 'sandbox_expose',
@@ -38,12 +38,12 @@ describe('T1 permission defaults', () => {
     await close();
   });
 
-  it('T1.3 ALL_PERMISSIONS registers all 22 tools', async () => {
+  it('T1.3 ALL_PERMISSIONS registers all 23 tools', async () => {
     const m = routeMock([]);
     const { client, close } = await connectServer(pt(m.fetch), { permissions: ALL_PERMISSIONS });
     const names = (await client.listTools()).tools.map((t) => t.name).sort();
     expect(names).toEqual([...READ, ...EXEC, ...WRITE, ...MANAGE].sort());
-    expect(names.length).toBe(22);
+    expect(names.length).toBe(23);
     await close();
   });
 
