@@ -1,0 +1,67 @@
+kortix_version: 2
+default_agent: engineer
+project:
+  name: platinum
+  description: "Platinum — hardware-isolated sandboxes for developers and AI agents. Bare-metal, self-hosted, Cloud Hypervisor microVMs per sandbox."
+env:
+  required:
+    - AGENT_KORTIX_GITHUB_TOKEN
+  optional:
+    - DOTENV_ARMOR_TOKEN
+    - SCALEWAY_ACCESS_KEY
+    - SCALEWAY_SECRET_KEY
+    - SCALEWAY_PROJECT_ID
+    - SCALEWAY_ORGANIZATION_ID
+    - SCALEWAY_DEFAULT_REGION
+    - SCALEWAY_DEFAULT_ZONE
+    - POSTGRES_HOST
+    - POSTGRES_PORT
+    - POSTGRES_DB
+    - POSTGRES_USER
+    - POSTGRES_PASSWORD
+    - POSTGRES_SSL_MODE
+    - AEC_S3_ENDPOINT
+    - AEC_S3_REGION
+    - AEC_S3_BUCKET
+    - AEC_S3_ACCESS_KEY
+    - AEC_S3_SECRET_KEY
+    - DOMAIN
+    - SANDBOX_DOMAIN
+    - CLOUDFLARE_API_TOKEN
+    - CLOUDFLARE_ZONE_ID
+    - CLOUDFLARE_ACCOUNT_ID
+    - CONTROL_PLANE_API_URL
+    - CONTROL_PLANE_INTERNAL_TOKEN
+    - JWT_SECRET
+    - STRIPE_SECRET_KEY
+    - B2_ACCESS_KEY
+    - B2_SECRET_KEY
+    - B2_BUCKET_DR
+    - B2_REGION
+sandbox:
+  default: suna-dev
+  templates:
+    - slug: suna-dev
+      name: suna-dev golden image (node22 + pnpm + warm store)
+      dockerfile: .kortix/Dockerfile.dev
+      cpu: 6
+      memory: 12
+      disk: 40
+opencode:
+  config_dir: .kortix/opencode
+agents:
+  engineer:
+    connectors: all
+    secrets: all
+    kortix_cli: all
+    skills: all
+  kortix:
+    connectors: all
+    secrets: all
+    kortix_cli: all
+    skills: all
+  qa:
+    connectors: all
+    secrets: all
+    kortix_cli: all
+    skills: all
