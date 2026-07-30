@@ -10,7 +10,7 @@ import { describe, test, expect, beforeEach, afterAll } from 'bun:test';
 import { createDecipheriv } from 'node:crypto';
 import {
   sealSecret, openSecret, rewrapSecret, secretAad, secretEquals,
-  parseKeyring, loadKeyring, assertKeyringValid, keyringConfigured, resetKeyringCache,
+  parseKeyring, loadKeyring, assertKeyringValid, keyringConfigured, keyringAbsent, resetKeyringCache,
   canonicalAllow, canonicalHeaders,
   SECRET_AAD_DOMAIN, SECRET_ALG, MAX_SECRET_BYTES,
   type SecretCtx, type SecretEnvelopeV2,
@@ -543,6 +543,147 @@ describe('keyring boot validation', () => {
     expect(loadKeyring().activeKid).toBe('K1');   // still cached
     resetKeyringCache();
     expect(loadKeyring().activeKid).toBe('K2');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The unconfigured-keyring error must not BE a key
+// ---------------------------------------------------------------------------
+
+describe('the "keyring is required" error never mints key material', () => {
+  // It used to interpolate randomBytes(32).toString('hex') into the message and
+  // tell the operator to paste it into the env file. That error is thrown from
+  // parseKeyring on EVERY keyringConfigured() call while unconfigured — every
+  // /v1/secrets request, every host lease — so it lands in stderr, in journald
+  // and in any attached error reporter. Any key an operator copied out of it
+  // had already been written to two persistent logs before it was ever used.
+  function messageOf(env: Record<string, string | undefined>): string {
+    try { parseKeyring(env); return ''; } catch (e) { return (e as Error).message; }
+  }
+
+  test('the message carries NO 64-hex string', () => {
+    const msg = messageOf({});
+    expect(msg).toMatch(/PT_SECRETS_ACTIVE_KID is required/);
+    expect(msg).not.toMatch(/[0-9a-fA-F]{64}/);
+  });
+
+  test('two calls produce the SAME message — nothing per-call is generated', () => {
+    // The generative version differed on every throw, which is the tell.
+    expect(messageOf({})).toBe(messageOf({}));
+    // ...including across a thousand of them, which is a quiet afternoon on the
+    // lease endpoint.
+    const first = messageOf({});
+    for (let i = 0; i < 1000; i++) expect(messageOf({})).toBe(first);
+  });
+
+  test('it tells the operator how to GENERATE one instead, like line 181 already did', () => {
+    expect(messageOf({})).toContain('openssl rand -hex 32');
+    // Same wording as the 64-hex validation error, so there is one instruction.
+    expect(messageOf({ PT_SECRETS_ACTIVE_KID: 'K1', PT_SECRETS_KEY_K1: 'nope' }))
+      .toContain('openssl rand -hex 32');
+  });
+
+  test('no other keyring error leaks a key either', () => {
+    for (const env of [
+      {},
+      { PT_SECRETS_ACTIVE_KID: 'K9', PT_SECRETS_KEY_K1: K1 },
+      { PT_SECRETS_ACTIVE_KID: 'K1', PT_SECRETS_KEY_K1: K1, PT_SECRETS_KEY_K2: K1 },
+      { PT_SECRETS_ACTIVE_KID: 'k1', PT_SECRETS_KEY_K1: K1 },
+      { PT_SECRETS_ACTIVE_KID: 'LEGACY', PT_SECRETS_KEY_LEGACY: K1 },
+    ]) {
+      const msg = messageOf(env);
+      expect(msg.length).toBeGreaterThan(0);
+      expect(msg).not.toMatch(/[0-9a-fA-F]{64}/);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The boot hook + the swallowed diagnostic
+// ---------------------------------------------------------------------------
+
+describe('a broken keyring is REPORTED, not silently 503d', () => {
+  test('keyringConfigured logs the SecretKeyringError message', () => {
+    // The bare `catch { return false }` is how a 63-hex typo became an
+    // invisible outage: this runs on every /v1/secrets request and every host
+    // lease, so the sentence naming the wrong env var was built and discarded
+    // thousands of times a day.
+    const warns: string[] = [];
+    const real = console.warn;
+    console.warn = (...a: unknown[]) => { warns.push(a.join(' ')); };
+    try {
+      resetKeyringCache();
+      expect(keyringConfigured({ PT_SECRETS_ACTIVE_KID: 'K1', PT_SECRETS_KEY_K1: '11'.repeat(16) })).toBe(false);
+    } finally { console.warn = real; }
+    expect(warns.length).toBe(1);
+    expect(warns[0]).toContain('must be 64 hex chars');
+    expect(warns[0]).toContain('PT_SECRETS_KEY_K1');
+    // ...and never the bytes.
+    expect(warns[0]).not.toMatch(/[0-9a-fA-F]{64}/);
+  });
+
+  test('it logs ONCE, not per request — the lease endpoint is a 15s poll', () => {
+    const warns: string[] = [];
+    const real = console.warn;
+    console.warn = (...a: unknown[]) => { warns.push(a.join(' ')); };
+    try {
+      resetKeyringCache();
+      for (let i = 0; i < 50; i++) keyringConfigured({});
+    } finally { console.warn = real; }
+    expect(warns.length).toBe(1);
+  });
+
+  test('a DIFFERENT failure after the first is reported again', () => {
+    // Latching on a boolean would mask the second mistake behind the first.
+    const warns: string[] = [];
+    const real = console.warn;
+    console.warn = (...a: unknown[]) => { warns.push(a.join(' ')); };
+    try {
+      resetKeyringCache();
+      keyringConfigured({});
+      keyringConfigured({});
+      keyringConfigured({ PT_SECRETS_ACTIVE_KID: 'K1', PT_SECRETS_KEY_K1: K1, PT_SECRETS_KEY_K2: K1 });
+    } finally { console.warn = real; }
+    expect(warns.length).toBe(2);
+    expect(warns[1]).toContain('same key material as');
+  });
+
+  test('a healthy keyring logs nothing and re-arms the latch', () => {
+    const warns: string[] = [];
+    const real = console.warn;
+    console.warn = (...a: unknown[]) => { warns.push(a.join(' ')); };
+    try {
+      resetKeyringCache();
+      keyringConfigured({});                                                        // 1 warn
+      keyringConfigured({ PT_SECRETS_ACTIVE_KID: 'K1', PT_SECRETS_KEY_K1: K1 });    // healthy
+      keyringConfigured({});                                                        // reported again
+    } finally { console.warn = real; }
+    expect(warns.length).toBe(2);
+  });
+
+  test('keyringAbsent separates "feature off" from "config wrong"', () => {
+    // The boot gate must refuse to start on the second and not on the first, so
+    // this distinction is load-bearing rather than cosmetic.
+    expect(keyringAbsent({})).toBe(true);
+    expect(keyringAbsent({ DATABASE_URL: 'x', PT_SECRETS_KEY: K1 })).toBe(true);  // the v1 key is not this ring
+    expect(keyringAbsent({ PT_SECRETS_ACTIVE_KID: 'K1' })).toBe(false);           // half-applied ⇒ BROKEN
+    expect(keyringAbsent({ PT_SECRETS_KEY_K1: K1 })).toBe(false);                 // half-applied ⇒ BROKEN
+    expect(keyringAbsent({ PT_SECRETS_ACTIVE_KID: 'K1', PT_SECRETS_KEY_K1: K1 })).toBe(false);
+  });
+
+  test('every half-applied config that keyringAbsent calls BROKEN actually fails assertKeyringValid', () => {
+    // Otherwise the boot gate would exit(1) on a config that works, or wave
+    // through one that does not.
+    for (const env of [
+      { PT_SECRETS_ACTIVE_KID: 'K1' },
+      { PT_SECRETS_KEY_K1: K1 },
+      { PT_SECRETS_ACTIVE_KID: 'K1', PT_SECRETS_KEY_K2: K2 },
+      { PT_SECRETS_ACTIVE_KID: 'K1', PT_SECRETS_KEY_K1: '11'.repeat(16) },
+      { PT_SECRETS_ACTIVE_KID: 'K1', PT_SECRETS_KEY_K1: K1, PT_SECRETS_KEY_K2: K1 },
+    ]) {
+      expect(keyringAbsent(env)).toBe(false);
+      expect(() => assertKeyringValid(env)).toThrow();
+    }
   });
 });
 

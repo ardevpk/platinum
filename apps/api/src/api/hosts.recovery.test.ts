@@ -434,12 +434,16 @@ describe('lease: the response carries a re-arm window', () => {
   // real 32-byte X25519 public key.
   function armSealing() {
     const { generateKeyPairSync, createPublicKey } = require('node:crypto');
-    const { rawFromX25519PublicKey } = require('../orgSecrets/sealing');
+    const { rawFromX25519PublicKey, sealingKidFor } = require('../orgSecrets/sealing');
     const kp = generateKeyPairSync('x25519');
     const pub = rawFromX25519PublicKey(createPublicKey(kp.privateKey)) as Buffer;
     const h = store.hosts[0];
     h.sealingPubkey = pub.toString('base64');
-    h.sealingKid = 'kid_test';
+    // The REAL kid, not a label. The lease route re-derives sha256(pub) and
+    // refuses a row whose two sealing columns disagree, because that row is
+    // either a partially applied UPDATE or a partially restored backup — see
+    // the re-validation block in hosts.ts.
+    h.sealingKid = sealingKidFor(pub);
     h.sealingState = 'trusted';
     h.sealingTrustedAt = new Date(Date.now() - 24 * 3600 * 1000);
     h.lastHeartbeat = new Date();

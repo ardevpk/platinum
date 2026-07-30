@@ -21,6 +21,16 @@ import { Hono } from 'hono';
 import { hosts, apiKeys } from '../db/schema';
 import { bauthOrganization } from '../auth/schema';
 
+// The /vsock-cert cases below assert 503 to mean "the gate let the request
+// through and it reached the CA handling". That is only true while the CP has
+// no trust bundle configured — and `bun test` loads apps/api/.env, where a real
+// developer machine has PT_VSOCK_PROXY_CA pointing at a real file. With it set
+// the handler gets past the 503, parses the one-line fake PEM and answers 400,
+// so the assertions fail on a machine that happens to run a vsock proxy and
+// pass on one that does not. Unset here, same idiom as the S3 feed in
+// hosts.recovery.test.ts, so the file is hermetic either way.
+delete process.env.PT_VSOCK_PROXY_CA;
+
 // The hosts row /register is aimed at. null = no such host yet.
 let hostRow: any;
 // A live (non-revoked) minted host key for that id, if any.

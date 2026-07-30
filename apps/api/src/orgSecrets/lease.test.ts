@@ -12,6 +12,7 @@ import {
   type BindingRow, type HostGateRow, type PlanInput, type SandboxRow, type SecretRow,
 } from './lease';
 import { SEALING_SOAK_MS } from './sealing';
+import { canonicalAllow, secretAad } from './crypto';
 
 const NOW = new Date('2026-07-29T12:00:00.000Z');
 const ago = (ms: number) => new Date(NOW.getTime() - ms);
@@ -299,6 +300,83 @@ describe('planLease', () => {
   test('batch bounds are 1..64', () => {
     expect(LEASE_MIN_IDS).toBe(1);
     expect(LEASE_MAX_IDS).toBe(64);
+  });
+});
+
+// ───────────────────────────────────────────────────────────────────────────
+// The lease ships the bytes the AAD AUTHENTICATED, not the bytes stored
+//
+// The payload used to carry `s.allow` / `s.headers` verbatim while the AAD
+// authenticates canonList(allow) / canonList(headers). The two normalizations
+// are not the same on both sides of the wire: JS String.trim strips U+FEFF,
+// Go's unicode.IsSpace (behind egresspolicy.NormalizeHost) does not. So a
+// stored value that differs from its own canonical form opens cleanly, raises
+// no alert, and then makes the host enforce something else.
+// ───────────────────────────────────────────────────────────────────────────
+
+describe('allow[] / headers[] on the wire are the CANONICAL form', () => {
+  const canon = (over: Partial<SecretRow>) => {
+    const secret = { ...SECRET, ...over };
+    const [item] = plan({ secrets: new Map([[secret.id, secret]]) });
+    if (item.status !== 'ok') throw new Error('unreachable');
+    return item.payload.bindings[0]!;
+  };
+
+  test('a BOM-prefixed stored allow entry still reaches the host canonicalized', () => {
+    // The concrete attack:
+    //   UPDATE org_secrets SET allow='["﻿api.stripe.com"]'::jsonb
+    // canonList trims the BOM, so the AAD is byte-identical and openSecret
+    // SUCCEEDS — the tamper detection this feature is built on does not fire.
+    // Shipping the raw column then hands the host "﻿api.stripe.com",
+    // MatchDomain answers false for api.stripe.com, the binding counts as
+    // unresolved, and EVERY credentialed request from that sandbox 503s. A
+    // silent, un-diagnosable denial produced by exactly the DB edit the AAD
+    // exists to catch.
+    const b = canon({ allow: ['﻿api.stripe.com'] });
+    expect(b.allow).toEqual(['api.stripe.com']);
+    expect(b.allow[0]!.charCodeAt(0)).not.toBe(0xfeff);
+    expect(JSON.stringify(b.allow)).not.toContain('﻿');
+  });
+
+  test('the same for headers[] — a BOM there kills the substitution, not the route', () => {
+    const b = canon({ headers: ['﻿Authorization'] });
+    expect(b.headers).toEqual(['authorization']);
+  });
+
+  test('case, trailing dots, surrounding space and duplicates are all collapsed on the wire', () => {
+    const b = canon({
+      allow: ['API.Stripe.COM.', ' api.stripe.com ', 'api.openai.com'],
+      headers: ['Authorization', 'authorization', ' X-Api-Key'],
+    });
+    expect(b.allow).toEqual(['api.openai.com', 'api.stripe.com']);
+    expect(b.headers).toEqual(['authorization', 'x-api-key']);
+  });
+
+  test('the shipped SET is exactly the set the AAD authenticated', () => {
+    // The load-bearing statement: whatever is stored, what goes out is what
+    // secretAad() bound, so "stored == enforced" cannot drift.
+    for (const stored of [
+      ['﻿api.stripe.com'],
+      ['API.STRIPE.COM.'],
+      [' api.stripe.com', 'api.stripe.com '],
+      ['api.stripe.com'],
+    ]) {
+      const b = canon({ allow: stored });
+      expect(new Set(b.allow)).toEqual(new Set(canonicalAllow(stored)));
+      // ...and the AAD built from the STORED form and from the SHIPPED form are
+      // the same bytes, which is what makes the two interchangeable.
+      const ctx = {
+        purpose: 'org_secret.value' as const, orgId: 'org_1', secretId: 'sec_1', gen: 3,
+        headers: ['authorization'], onEcho: 'block' as const,
+      };
+      expect(secretAad('K1', { ...ctx, allow: stored }).equals(secretAad('K1', { ...ctx, allow: b.allow }))).toBe(true);
+    }
+  });
+
+  test('a well-formed row is untouched — canonicalization is idempotent, not lossy', () => {
+    const b = canon({ allow: ['api.example.com'], headers: ['authorization'] });
+    expect(b.allow).toEqual(['api.example.com']);
+    expect(b.headers).toEqual(['authorization']);
   });
 });
 

@@ -33,7 +33,16 @@
 //   4  purpose          one constant per logical column — closes cross-column paste
 //   5  orgId            closes cross-tenant paste
 //   6  secretId         closes intra-tenant row swap
-//   7  gen (decimal)    closes rollback (gen 3 ciphertext pasted into the gen 7 row)
+//   7  gen (decimal)    closes the ciphertext SPLICE (gen 3 ciphertext pasted
+//                       into the gen 7 row). It does NOT close a POINTER
+//                       rollback: `UPDATE org_secrets SET current_gen = 3` makes
+//                       the CP read the gen-3 row and build ctx with gen:3, so
+//                       the tag verifies and a rotated-out credential is re-
+//                       leased. What closes that is the reader refusing a
+//                       version row with `retired_at` set — see the lease join
+//                       in api/hosts.ts. Two different attacks, two different
+//                       controls; conflating them is how the second one got
+//                       left out.
 //   8  canon(allow[])   ┐
 //   9  canon(headers[]) ├ THE ROUTING DECISION. See below.
 //  10  onEcho           ┘
@@ -147,11 +156,18 @@ export class SecretCryptoError extends Error {
 export function parseKeyring(env: Record<string, string | undefined> = process.env): Keyring {
   const activeKid = env.PT_SECRETS_ACTIVE_KID;
   if (!activeKid) {
-    const sample = randomBytes(32).toString('hex');
+    // NEVER mint a key here. This error is thrown from parseKeyring on EVERY
+    // keyringConfigured() call while unconfigured — i.e. on every /v1/secrets
+    // request and every host lease — so anything interpolated into it lands in
+    // stderr, in journald, and in whatever error reporter is attached. An
+    // example key printed here is a key that was written to two persistent logs
+    // before the operator ever pasted it into the env file, which is worse than
+    // no example at all. Print the COMMAND, exactly as the 64-hex check below
+    // already does.
     throw new SecretKeyringError(
       'PT_SECRETS_ACTIVE_KID is required for org-secret encryption. Add to /etc/platinum.env:\n' +
       '  PT_SECRETS_ACTIVE_KID=K1\n' +
-      `  PT_SECRETS_KEY_K1=${sample}\n` +
+      '  PT_SECRETS_KEY_K1=<64 hex chars>   # Generate with: openssl rand -hex 32\n' +
       'and restart the control plane.'
     );
   }
@@ -206,17 +222,78 @@ let cached: Keyring | null = null;
 /** Cached process-wide keyring. Throws (loudly, once) if the env is wrong. */
 export function loadKeyring(): Keyring { return cached ??= parseKeyring(); }
 
-/** Boot hook: validate the keyring early so a bad env fails at start, not at first write. */
+/**
+ * Boot hook: validate the keyring early so a bad env fails at start, not at
+ * first write. CALL IT — see server.ts.
+ *
+ * Without a boot call the only consumer of parseKeyring's diagnostics is
+ * keyringConfigured(), whose whole contract is to swallow them and answer
+ * false. A single typo (63 hex chars, two kids sharing bytes, a path pasted
+ * where a key goes) then presents as /v1/secrets/* and the host lease answering
+ * 503 forever, with the sentence that names the actual mistake never reaching
+ * an operator.
+ */
 export function assertKeyringValid(env: Record<string, string | undefined> = process.env): void {
   parseKeyring(env);
 }
 
-/** Test-only: drop the cache so a test can re-point the env. */
-export function resetKeyringCache(): void { cached = null; }
+/**
+ * Is the keyring ABSENT rather than BROKEN?
+ *
+ * These are two different operator situations and the boot gate must not
+ * conflate them. Absent = org secrets are simply not enabled on this control
+ * plane, which is a supported configuration and must not refuse to boot. Broken
+ * = someone meant to enable them and got it wrong, which must. The test is
+ * "does the env mention the feature at all", so a half-applied config (an
+ * active kid with no key, or keys with no active kid) counts as BROKEN and
+ * reaches assertKeyringValid.
+ *
+ * `PT_SECRETS_KEY` (the v1 context-free key) does not start with
+ * `PT_SECRETS_KEY_`, so its presence alone does not claim the v2 feature.
+ */
+export function keyringAbsent(env: Record<string, string | undefined> = process.env): boolean {
+  if (env.PT_SECRETS_ACTIVE_KID) return false;
+  for (const name of Object.keys(env)) if (name.startsWith(KEY_ENV_PREFIX)) return false;
+  return true;
+}
 
-/** True when a keyring is configured at all — for a feature gate, never for a fallback. */
+/** Test-only: drop the cache so a test can re-point the env. */
+export function resetKeyringCache(): void { cached = null; loggedKeyringError = null; }
+
+// The last SecretKeyringError message keyringConfigured() has already reported.
+// Keyed on the MESSAGE, not on a boolean, so a config that is fixed and then
+// broken differently is reported again rather than being masked by the first
+// failure's latch.
+let loggedKeyringError: string | null = null;
+
+/**
+ * True when a keyring is configured at all — for a feature gate, never for a
+ * fallback.
+ *
+ * The `catch` here used to be bare, and that is how a keyring typo became an
+ * invisible outage: this is called on every /v1/secrets request and every host
+ * lease, so the one sentence that says WHICH env var is wrong was constructed
+ * thousands of times a day and discarded every time. It is now logged, and
+ * logged ONCE per distinct message — per-request logging on a path a host polls
+ * every 15s is its own outage, and a diagnostic nobody can find in the noise is
+ * the same as no diagnostic.
+ */
 export function keyringConfigured(env: Record<string, string | undefined> = process.env): boolean {
-  try { parseKeyring(env); return true; } catch { return false; }
+  try {
+    parseKeyring(env);
+    loggedKeyringError = null;   // re-arm, so a later regression is reported
+    return true;
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (msg !== loggedKeyringError) {
+      loggedKeyringError = msg;
+      console.warn(
+        '[secrets] org-secret keyring is NOT usable — /v1/secrets/* and every sealed host ' +
+        `lease will answer 503 until this is fixed:\n${msg}`,
+      );
+    }
+    return false;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -279,7 +356,20 @@ export function normalizeHeaderName(h: string): string {
   return h.trim().toLowerCase();
 }
 
-/** Canonical `allow[]` / `headers[]` as they should be STORED, so the row and the AAD agree. */
+/**
+ * Canonical `allow[]` / `headers[]` as they should be STORED — and, just as
+ * importantly, as they must be SENT.
+ *
+ * Same normalize → dedupe → sort as canonList, so these produce exactly the set
+ * canonList feeds the AAD. Anything that ships allow/headers to a host must
+ * ship THIS, not the raw stored column: the AAD authenticates the canonical
+ * form, so a stored row that differs from its own canonical form (a BOM, a
+ * stray space, mixed case) opens cleanly and then enforces different bytes than
+ * the ones that were authenticated. The normalizations are not identical on
+ * both sides of the wire — JS `String.trim` strips U+FEFF and Go's
+ * `unicode.IsSpace` does not — so "stored == enforced" only holds if the CP
+ * canonicalizes before sending. See planLease in lease.ts.
+ */
 export function canonicalAllow(allow: readonly string[]): string[] {
   return Array.from(new Set(allow.map(normalizeAllowHost))).sort();
 }
@@ -432,9 +522,23 @@ export function openSecret(envelope: SecretEnvelopeV2, ctx: SecretCtx): string {
 
 /**
  * Re-wrap an existing envelope under the CURRENT active kid, same ctx.
- * Used by key rotation, behind the optimistic fence documented on
- * org_secret_versions (WHERE value_enc->>'c' = $oldC), so a concurrent write is
- * never clobbered. Returns null when the row is already on the active kid.
+ * Returns null when the row is already on the active kid.
+ *
+ * ── NO WALKER EXISTS. KEY ROTATION IS NOT DEPLOYABLE TODAY. ────────────────
+ * This function has no call site outside its own test. The design it belongs to
+ * is a batch that walks org_secret_versions behind the optimistic fence
+ * documented on that table (`WHERE secret_id=$1 AND gen=$2 AND
+ * value_enc->>'c' = $oldC`, so a concurrent write is never clobbered) — and
+ * that batch has not been written.
+ *
+ * The consequence is stated here rather than left implied, because the failure
+ * mode is silent and fleet-wide: an operator who "rotates" by setting a new
+ * active kid and REMOVING the old key gets openSecret throwing for every row
+ * still on the old kid, the lease dropping those bindings, and every bound
+ * sandbox 503ing on its next credentialed request. Until a walker ships, the
+ * only safe rotation is ADDITIVE — add the new key, point
+ * PT_SECRETS_ACTIVE_KID at it, and KEEP every old key in the ring, because
+ * every old ciphertext still needs it.
  */
 export function rewrapSecret(envelope: SecretEnvelopeV2, ctx: SecretCtx): SecretEnvelopeV2 | null {
   const { activeKid } = loadKeyring();

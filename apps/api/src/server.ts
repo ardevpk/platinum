@@ -35,6 +35,7 @@ import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { providersRoute } from './api/providers';
 import { volumesRoute } from './api/volumes';
 import { secretsRoute } from './api/secrets';
+import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
@@ -1807,6 +1808,37 @@ if (import.meta.main) await preflightDB();
 // Bootstrap platform admins from PT_ADMIN_EMAILS (idempotent, config-driven —
 // replaces manual `UPDATE bauth_user SET role='admin'` on fresh clusters).
 if (import.meta.main) await reconcileAdminEmails();
+
+// Org-secret keyring: validated ONCE, here, for the same reason preflightDB is.
+//
+// Every other consumer of the keyring reaches it through keyringConfigured(),
+// whose contract is to answer a boolean and swallow the diagnostic. So without
+// a boot check, one typo in one PT_SECRETS_KEY_* — 63 hex chars, a path pasted
+// where a key goes, two kids sharing bytes (which silently defeats rotation) —
+// does not fail anything at start. It fails LATER, as /v1/secrets/* and every
+// host lease answering 503, with the sentence naming the actual mistake
+// constructed and discarded on every request. That is a config error presenting
+// as an outage, and it is exactly the shape of failure a boot gate exists for.
+//
+// ABSENT is not BROKEN. A control plane with no org-secret keyring is a
+// supported configuration (the feature is simply off), so it logs and carries
+// on. Anything that mentions the feature at all — including a half-applied
+// config — must be correct or the process refuses to start.
+if (import.meta.main) {
+  if (keyringAbsent()) {
+    console.log('[secrets] no org-secret keyring configured (PT_SECRETS_ACTIVE_KID unset) — /v1/secrets/* and sealed host leases are disabled.');
+  } else {
+    try {
+      assertKeyringValid();
+      console.log(`[secrets] org-secret keyring ok — active kid ${process.env.PT_SECRETS_ACTIVE_KID}`);
+    } catch (e: any) {
+      console.error(
+        `[secrets] CRITICAL: the org-secret keyring is configured but invalid — refusing to start.\n${e?.message ?? e}`,
+      );
+      process.exit(1);
+    }
+  }
+}
 
 console.log(`[control-plane] listening on :${port}`);
 

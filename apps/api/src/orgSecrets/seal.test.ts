@@ -6,7 +6,8 @@
 import { describe, test, expect } from 'bun:test';
 import { generateKeyPairSync, createPublicKey } from 'node:crypto';
 import {
-  SEAL_ALG, SEAL_VERSION, SealError, openBundle, sealAad, sealBundle, sealLeaseItems,
+  SEAL_ALG, SEAL_VERSION, SealError, UNCHANGED_AUTH_PLAINTEXT,
+  openBundle, openUnchangedAuth, sealAad, sealBundle, sealLeaseItems, sealUnchangedAuth,
   type SealCtx, type SealedBundle,
 } from './seal';
 import { rawFromX25519PublicKey } from './sealing';
@@ -194,10 +195,13 @@ describe('the re-arm window', () => {
       [{ sandboxId: 'sbx_same', status: 'unchanged', epoch: 3 }],
       { hostId: 'host_A', ...WINDOW }, pub,
     );
-    expect(out[0]).toEqual({
+    const { auth, ...rest } = out[0] as { auth: SealedBundle } & Record<string, unknown>;
+    expect(rest).toEqual({
       sandboxId: 'sbx_same', status: 'unchanged', epoch: 3,
       notAfter: WINDOW.notAfter, ttlSeconds: 300,
     } as never);
+    // ...plus the authenticator, which the section below is about.
+    expect(auth.v).toBe(SEAL_VERSION);
   });
 
   test('an item-level override WINS over the batch window, on unchanged', () => {
@@ -252,6 +256,182 @@ describe('the re-arm window', () => {
     expect((out[0] as { bundle: SealedBundle }).bundle.notAfter).toBe(WINDOW.notAfter);
     expect((out[0] as { bundle: SealedBundle }).bundle.ttlSeconds).toBe(300);
     expect(out[1]).toMatchObject({ notAfter: WINDOW.notAfter, ttlSeconds: 300 });
+  });
+});
+
+// ── The recipient key is validated, not assumed ────────────────────────────
+//
+// sealBundle used to document that it does NOT re-check hostPub, on the
+// grounds that hosts.sealing_pubkey is only ever written by the validating
+// advertisement path. The threat model this whole feature is built for is an
+// attacker with WRITE access to Postgres, for whom "only written by" is not a
+// property of the value he is about to overwrite.
+describe('sealBundle validates its recipient key', () => {
+  // All twelve entries of the known-bad list, including the +p / +2p
+  // re-encodings — a list that omits those is bypassed by re-spelling the same
+  // point. Each of these forces the X25519 shared secret to a value anyone can
+  // predict, so the HKDF output (key AND commitment) is public and the bundle
+  // decrypts for the whole world while looking perfectly well-formed.
+  const SMALL_ORDER = [
+    '0000000000000000000000000000000000000000000000000000000000000000',
+    '0100000000000000000000000000000000000000000000000000000000000000',
+    'e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800',
+    '5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f11d7',
+    'ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f',
+    'edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f',
+    'eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f',
+    'cdeb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b880',
+    '4c9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157',
+    'd9ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff',
+    'daffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff',
+    'dbffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff',
+  ];
+
+  for (const hex of SMALL_ORDER) {
+    test(`refuses the small-order recipient ${hex.slice(0, 8)}…`, () => {
+      expect(() => sealBundle('v', CTX, Buffer.from(hex, 'hex'))).toThrow(/small-order/);
+    });
+  }
+
+  test('the refusal reaches the real response path, not just the primitive', () => {
+    // sealLeaseItems is what the lease route calls. A recipient the CP should
+    // never have accepted must fail the whole response rather than producing a
+    // bundle every observer can open.
+    const item: PlannedItem = {
+      sandboxId: 'sbx_1', status: 'ok', epoch: 1,
+      payload: { sandboxId: 'sbx_1', epoch: 1, bindings: [] },
+    };
+    expect(() => sealLeaseItems(item ? [item] : [], { hostId: 'host_A', notAfter: CTX.notAfter, ttlSeconds: 300 }, Buffer.alloc(32)))
+      .toThrow(/small-order/);
+  });
+
+  test('a legitimate key is unaffected', () => {
+    const { pub, priv } = hostKeypair();
+    expect(openBundle(sealBundle('v', CTX, pub), { hostId: CTX.hostId, sandboxId: CTX.sandboxId }, priv)).toBe('v');
+  });
+});
+
+// ── The `unchanged` verdict is authenticated ───────────────────────────────
+//
+// `ok` is authenticated by its bundle and `denied` fails safe. `unchanged` was
+// plain JSON that the host re-arms a held lease from, which made it the one
+// verdict a party who can rewrite the CP→host response (a TLS-terminating proxy
+// in front of the CP) could forge: turn an `ok` that would have stripped a
+// revoked credential into `unchanged` and the host holds that credential
+// indefinitely, 15 seconds at a time.
+describe('the unchanged authenticator', () => {
+  const W = { notAfter: CTX.notAfter, ttlSeconds: 300 };
+  const expectFor = (b: SealedBundle, over: Partial<SealCtx> = {}) => ({
+    hostId: 'host_A', sandboxId: 'sbx_same', epoch: 3,
+    notAfter: b.notAfter, ttlSeconds: b.ttlSeconds, ...over,
+  });
+
+  function unchangedItem(pub: Buffer) {
+    const out = sealLeaseItems(
+      [{ sandboxId: 'sbx_same', status: 'unchanged', epoch: 3 }],
+      { hostId: 'host_A', ...W }, pub,
+    );
+    return out[0] as { sandboxId: string; epoch: number; notAfter: string; ttlSeconds: number; auth: SealedBundle };
+  }
+
+  test('every unchanged item on the real response path carries one, and it verifies', () => {
+    const { pub, priv } = hostKeypair();
+    const it = unchangedItem(pub);
+    expect(it.auth).toBeTruthy();
+    expect(() => openUnchangedAuth(it.auth, expectFor(it.auth), priv)).not.toThrow();
+  });
+
+  test('a FORGED unchanged item cannot be authenticated — the whole point', () => {
+    // The attack, verbatim: the response is rewritten into an `unchanged` that
+    // re-arms whatever the host already holds, for a fresh window. With no
+    // authenticator this is indistinguishable from a real verdict.
+    const { priv } = hostKeypair();
+    const forged = {
+      sandboxId: 'sbx_same', status: 'unchanged', epoch: 3,
+      notAfter: W.notAfter, ttlSeconds: 300,
+    } as { auth?: SealedBundle } & Record<string, unknown>;
+    expect(() => openUnchangedAuth(forged.auth as SealedBundle, expectFor({ notAfter: W.notAfter, ttlSeconds: 300 } as SealedBundle), priv))
+      .toThrow(/missing/);
+  });
+
+  test('an authenticator minted for ANOTHER sandbox does not transfer', () => {
+    const { pub, priv } = hostKeypair();
+    const it = unchangedItem(pub);
+    expect(() => openUnchangedAuth(it.auth, expectFor(it.auth, { sandboxId: 'sbx_other' } as never), priv))
+      .toThrow(SealError);
+  });
+
+  test('an authenticator minted for ANOTHER host does not transfer', () => {
+    const { pub, priv } = hostKeypair();
+    const it = unchangedItem(pub);
+    expect(() => openUnchangedAuth(it.auth, expectFor(it.auth, { hostId: 'host_B' } as never), priv))
+      .toThrow(SealError);
+  });
+
+  test('only the real host can verify it — an interceptor cannot', () => {
+    // Recipient binding is what makes this work at all: the CP holds only the
+    // host's PUBLIC half, so a party that fully controls the response still
+    // cannot mint an authenticator the host will accept, and cannot verify
+    // (hence cannot usefully re-target) one it observes.
+    const { pub } = hostKeypair();
+    const attacker = hostKeypair();
+    const it = unchangedItem(pub);
+    expect(() => openUnchangedAuth(it.auth, expectFor(it.auth), attacker.priv)).toThrow(/key commitment/);
+  });
+
+  test('lengthening the window is refused at BOTH layers', () => {
+    const { pub, priv } = hostKeypair();
+    const it = unchangedItem(pub);
+    // 1. Edit the item but not the authenticator: the header/item comparison
+    //    catches it without any crypto.
+    expect(() => openUnchangedAuth(it.auth, expectFor(it.auth, { ttlSeconds: 3600 } as never), priv))
+      .toThrow(/does not cover the item/);
+    expect(() => openUnchangedAuth(it.auth, expectFor(it.auth, { notAfter: '2099-01-01T00:00:00.000Z' } as never), priv))
+      .toThrow(/does not cover the item/);
+    // 2. Edit both, so the two agree: now the AAD fails, because the window is
+    //    inside it.
+    const both = { ...it.auth, ttlSeconds: 3600 };
+    expect(() => openUnchangedAuth(both, expectFor(both), priv)).toThrow(/key commitment|authentication/);
+  });
+
+  test('rolling the epoch back is refused at both layers too', () => {
+    const { pub, priv } = hostKeypair();
+    const it = unchangedItem(pub);
+    expect(() => openUnchangedAuth(it.auth, expectFor(it.auth, { epoch: 2 } as never), priv))
+      .toThrow(/does not cover the item/);
+    const rolled = { ...it.auth, epoch: 2 };
+    expect(() => openUnchangedAuth(rolled, expectFor(rolled, { epoch: 2 } as never), priv))
+      .toThrow(/key commitment|authentication/);
+  });
+
+  test('a credential bundle cannot be re-labelled as an unchanged authenticator', () => {
+    // The plaintext check is the domain separator between the two uses of the
+    // same envelope. An `ok` bundle for the same (host, sandbox, window) opens
+    // fine — and is still refused, because its plaintext is a lease payload.
+    const { pub, priv } = hostKeypair();
+    const payloadBundle = sealBundle(JSON.stringify({ sandboxId: 'sbx_same', epoch: 3, bindings: [] }), {
+      hostId: 'host_A', sandboxId: 'sbx_same', epoch: 3, ...W,
+    }, pub);
+    expect(() => openUnchangedAuth(payloadBundle, expectFor(payloadBundle), priv))
+      .toThrow(/wrong plaintext/);
+  });
+
+  test('the authenticator carries no credential and a fresh ephemeral each time', () => {
+    const { pub } = hostKeypair();
+    const a = sealUnchangedAuth({ hostId: 'host_A', sandboxId: 'sbx_1', epoch: 1, ...W }, pub);
+    const b = sealUnchangedAuth({ hostId: 'host_A', sandboxId: 'sbx_1', epoch: 1, ...W }, pub);
+    expect(a.epk).not.toBe(b.epk);
+    expect(a.n).not.toBe(b.n);
+    // Constant plaintext, so there is nothing tenant-specific in it at all.
+    expect(UNCHANGED_AUTH_PLAINTEXT).toBe('pt.secret.lease.unchanged.v1');
+    expect(JSON.stringify(a)).not.toContain('pt.secret.lease.unchanged');
+  });
+
+  test('a denied item still carries no authenticator — it fails safe by construction', () => {
+    const { pub } = hostKeypair();
+    const denied: PlannedItem = { sandboxId: 'sbx_d', status: 'denied', reason: 'not-entitled' };
+    const out = sealLeaseItems([denied], { hostId: 'host_A', ...W }, pub);
+    expect(out[0]).toEqual(denied as never);
   });
 });
 
