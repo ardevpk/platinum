@@ -366,3 +366,35 @@ export function advertSeqAcceptable(seq: number, storedSeq: number): boolean {
   if (!Number.isSafeInteger(storedSeq) || storedSeq < 0) return false;
   return seq > storedSeq;
 }
+
+/**
+ * How far into the future a `seq` may sit before it is refused as absurd.
+ *
+ * The real host derives seq from `time.Now().UnixMilli()`, so a legitimate
+ * value is within milliseconds of CP time; a year of slack costs nothing and
+ * survives any clock a host might plausibly have.
+ */
+export const ADVERT_MAX_SEQ_AHEAD_MS = 365 * 24 * 60 * 60_000;
+
+/**
+ * Is `seq` a plausible counter value, as opposed to a ceiling grab?
+ *
+ * The strict-increase rule (advertSeqAcceptable) is what closes replay, and it
+ * has an ugly corollary: the counter is a RATCHET with no upper stop. One
+ * accepted advertisement at Number.MAX_SAFE_INTEGER — a rogue agent, a
+ * misconfigured test harness, a fuzzer that found the endpoint — stores 2^53-1
+ * in hosts.sealing_seq, and from that moment every legitimate advertisement the
+ * host will ever produce (a millisecond timestamp, ~1.78e12) is refused 409
+ * FOREVER. The host cannot rotate its sealing key, cannot re-advertise after an
+ * agent restart, and the only exit is manual UPDATE on the hosts table.
+ *
+ * Note what this is NOT: it is not an authentication check and it does not
+ * weaken one. The advertisement is still signed, and the strict `>` comparison
+ * is untouched — this only refuses values that no honest host can produce, so
+ * the space a captured advert can burn is bounded by real time instead of by
+ * the integer range.
+ */
+export function advertSeqPlausible(seq: number, now: number = Date.now()): boolean {
+  if (!Number.isSafeInteger(seq) || seq < 0) return false;
+  return seq <= now + ADVERT_MAX_SEQ_AHEAD_MS;
+}

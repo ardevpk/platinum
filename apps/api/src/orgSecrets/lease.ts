@@ -25,6 +25,7 @@
 // obtain. It is one constant, `LEASE_DENY_REASON`, and there is a test that
 // walks every denial path and asserts they are indistinguishable.
 
+import { canonicalAllow, canonicalHeaders } from './crypto';
 import type { SecretOnEcho } from './crypto';
 
 /** The ONLY reason string a denied item ever carries. See header. */
@@ -323,8 +324,28 @@ export function planLease(input: PlanInput): PlannedItem[] {
         envName: b.envName,
         secretId: s.id,
         gen: s.currentGen,
-        allow: s.allow,
-        headers: s.headers,
+        // CANONICALIZED, never the raw stored column. The AAD authenticates
+        // canonList(allow) / canonList(headers) — the normalized, deduped set —
+        // so shipping `s.allow` verbatim means the bytes the host ENFORCES are
+        // not the bytes the tag AUTHENTICATED, and the gap is exactly the size
+        // of the difference between the two sides' notions of whitespace.
+        //
+        // Concretely: `UPDATE org_secrets SET allow='["﻿api.stripe.com"]'`.
+        // JS String.trim strips U+FEFF, so canonList sees "api.stripe.com", the
+        // AAD is byte-identical, and openSecret SUCCEEDS with no alert. Go's
+        // egresspolicy.NormalizeHost trims by unicode.IsSpace, which does not
+        // include U+FEFF — so the host would receive "﻿api.stripe.com",
+        // match nothing, count the binding unresolved, and fail every
+        // credentialed request closed. A silent, un-diagnosable denial produced
+        // by precisely the DB edit the AAD exists to catch.
+        //
+        // Sending the canonical form makes enforced == authenticated by
+        // construction, so there is no second normalization to keep in sync.
+        // (The two implementations still sort differently above U+FFFF —
+        // Buffer.compare vs UTF-16 code units — which is immaterial: allow and
+        // headers are SETS to the matcher, and the set is identical.)
+        allow: canonicalAllow(s.allow),
+        headers: canonicalHeaders(s.headers),
         onEcho: s.onEcho,
         value,
       });

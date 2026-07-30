@@ -21,9 +21,10 @@ import { recordHostEvent } from '../hostEvents';
 import { rateAllow } from '../rateLimit';
 import {
   advertTimeAcceptable, anchorsForHost, decodeSealingPubkey, sealingAdvertTuple,
-  sealingKidFor, verifyAdvertSignature, advertSeqAcceptable, SEALING_SOAK_MS,
-  sealingUsableAt,
+  sealingKidFor, verifyAdvertSignature, advertSeqAcceptable, advertSeqPlausible,
+  ADVERT_MAX_SEQ_AHEAD_MS, SEALING_SOAK_MS, sealingUsableAt,
 } from '../orgSecrets/sealing';
+import { captureMessage } from '../observability';
 import { sealLeaseItems } from '../orgSecrets/seal';
 import {
   hostLeaseGate, leaseAuditMetadata, planLease, epochFeed, LEASE_MAX_IDS, LEASE_MIN_IDS,
@@ -134,6 +135,52 @@ function envFloat(name: string, dflt: number): number {
   if (raw === undefined || raw === '') return dflt;
   const n = Number(raw);
   return Number.isFinite(n) && n >= 0 ? n : dflt;
+}
+
+// ── A dropped lease binding is an OUTAGE, and must sound like one ──────────
+//
+// planLease drops a binding whose value will not open, deliberately: a broken
+// ciphertext must not fail the sandbox and must never surface a reason to a
+// host. The problem was the CP-side volume. A `console.warn` was the entire
+// signal for a state in which the host receives a SHORT armed set while the
+// egress transform rule still carries the binding's placeholder — so every
+// credentialed request from that sandbox 503s, on every host, until someone
+// notices. The two ways to get there are both one operator action away:
+//
+//   * a key rotation that set a new PT_SECRETS_ACTIVE_KID and REMOVED the old
+//     key (no rewrap walker exists — see rewrapSecret), so every row still on
+//     the old kid stops opening at once, fleet-wide;
+//   * a hand-edited org_secrets row whose allow/headers/on_echo no longer match
+//     the AAD, which is the tamper case the AAD exists to catch.
+//
+// So: error level, an error-tracker event, and the KID in the message — that is
+// the field that tells the two apart. Never the value, never the placeholder.
+//
+// Throttled per (secret, gen, kid) because the host polls this route every 15s
+// and an unthrottled emergency is indistinguishable from noise by lunchtime.
+// First occurrence is always immediate; the throttle only suppresses repeats.
+const DROP_REPORT_INTERVAL_MS = 60_000;
+const droppedBindingLastReport = new Map<string, number>();
+
+function reportDroppedBinding(hostId: string, secretId: string, gen: number, kid: string | null, detail: string): void {
+  const key = `${secretId}:${gen}:${kid ?? '-'}`;
+  const now = Date.now();
+  const last = droppedBindingLastReport.get(key);
+  if (last !== undefined && now - last < DROP_REPORT_INTERVAL_MS) return;
+  droppedBindingLastReport.set(key, now);
+  // Bounded: one entry per (secret, gen, kid) actually failing. If that set is
+  // ever big enough to matter, the fleet has a much louder problem than a map.
+  if (droppedBindingLastReport.size > 4096) droppedBindingLastReport.clear();
+  const kidPart = kid ? `kid ${kid}` : 'no envelope';
+  console.error(
+    `[secrets] CRITICAL: lease DROPPED a binding — secret ${secretId} gen ${gen} (${kidPart}) will not open, so ` +
+    `host ${hostId} receives a short armed set while the egress transform still carries the placeholder: ` +
+    `every credentialed request from every sandbox bound to this secret fails closed. ${detail}`,
+  );
+  captureMessage('org-secret lease dropped a binding: the stored value will not open', 'error', {
+    alertKey: `secrets.lease_binding_dropped:${secretId}`,
+    hostId, secretId, gen, kid: kid ?? null, detail,
+  });
 }
 
 const HeartbeatBody = z.object({
@@ -2245,6 +2292,20 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!advertTimeAcceptable(body.notBefore)) {
       return c.json({ error: 'notBefore is outside the accepted ±5 min window' }, 400);
     }
+    // A CEILING on seq, refused BEFORE the row is read or the counter is
+    // advanced. sealing_seq is a strictly-increasing ratchet with no upper stop,
+    // so one accepted advertisement at Number.MAX_SAFE_INTEGER permanently locks
+    // the host out: the real agent derives seq from time.Now().UnixMilli()
+    // (~1.78e12), every subsequent advert 409s forever, the host can never
+    // rotate its sealing key or re-advertise after a restart, and the only exit
+    // is a hand-written UPDATE. The signature check is untouched by this and so
+    // is the strict `>` comparison — this refuses only values no honest host can
+    // produce. Placed before the DB read so the absurd case costs nothing.
+    if (!advertSeqPlausible(body.seq)) {
+      return c.json({
+        error: `seq is implausibly far in the future (more than ${ADVERT_MAX_SEQ_AHEAD_MS / 86_400_000} days ahead) — it must be a unix-millis counter`,
+      }, 400);
+    }
     const sig = Buffer.from(body.sig, 'base64');
     if (sig.length === 0 || sig.toString('base64') !== body.sig) {
       return c.json({ error: 'sig must be canonical standard base64' }, 400);
@@ -2421,7 +2482,66 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
     const denial = hostLeaseGate(host, now);
     if (denial) return c.json({ error: denial.error }, denial.status);
-    const hostPub = Buffer.from(host!.sealingPubkey!, 'base64');
+
+    // ── RE-VALIDATE THE RECIPIENT KEY ON READ ────────────────────────────
+    //
+    // This was `Buffer.from(host.sealingPubkey, 'base64')` with no checking at
+    // all, on the theory that the column is written exclusively by the
+    // validating advertisement path above. That theory is exactly the one
+    // orgSecrets/crypto.ts refuses to hold about the rows next to it: its whole
+    // AAD design exists because the threat model is "an attacker with WRITE
+    // access to Postgres and no key". A validating WRITE path says nothing
+    // about what an UPDATE did afterwards, and this column is the single value
+    // that decides who can read every credential this host is about to be sent.
+    //
+    // One statement was the whole attack:
+    //   UPDATE hosts SET sealing_pubkey='<attacker pub>', sealing_state='trusted',
+    //                    sealing_soak_until=NULL, sealing_seq=<n> WHERE id=…;
+    // and the CP would seal every credential on that host to a key the attacker
+    // holds — a guaranteed outage (the agent refuses a bundle addressed to a
+    // key it does not have, so every armed sandbox fails closed) plus full
+    // credential disclosure to anyone who also observes one lease response.
+    //
+    // Re-running decodeSealingPubkey costs one base64 round-trip, one list
+    // comparison and one throwaway scalarmult per lease, and it re-imposes the
+    // three properties the write path checked: canonical encoding, not a known
+    // small-order point, and a live X25519 derive that does not degenerate.
+    //
+    // The kid cross-check is the second half. sealing_kid is sha256(pub) and is
+    // written in the same statement, so a disagreement means the row is
+    // internally inconsistent — a partially applied UPDATE, or a restore that
+    // put two columns back from different points in time. It does not stop a
+    // careful attacker (who would rewrite both), and it is not claimed to: it
+    // catches the incoherent-row case cheaply, and the CP would otherwise
+    // answer `kid` from one column while sealing to the other, which the agent
+    // reads as "addressed to a different sealing key" for reasons no one could
+    // reconstruct from the response.
+    //
+    // 503, not 423: this is not a state the host can wait out. It is a CP-side
+    // data-integrity failure, and it is escalated as one.
+    let hostPub: Buffer;
+    try {
+      hostPub = decodeSealingPubkey(host!.sealingPubkey!);
+      const kid = sealingKidFor(hostPub);
+      if (host!.sealingKid && host!.sealingKid !== kid) {
+        throw new Error(`stored sealing_kid does not match sha256(sealing_pubkey) (row says ${host!.sealingKid}, key hashes to ${kid})`);
+      }
+    } catch (e: any) {
+      const msg = `host ${hostId} has an unusable stored sealing pubkey — refusing to seal credentials to it: ${e?.message ?? e}`;
+      console.error(`[secrets] ${msg}`);
+      // Fingerprinted per host so this is one issue per affected host rather
+      // than one per 15s poll.
+      captureMessage('org-secret lease: stored host sealing pubkey failed re-validation', 'error', {
+        alertKey: `secrets.sealing_pubkey_invalid:${hostId}`, hostId, detail: String(e?.message ?? e),
+      });
+      recordHostEvent({
+        hostId, kind: 'sealing_key_rotated', severity: 'error',
+        message: msg,
+        // dedupe so a 15s poll does not write 5760 rows a day per host.
+        context: { reason: 'stored_pubkey_failed_revalidation' }, dedupeWithinMinutes: 60,
+      });
+      return c.json({ error: 'host sealing key failed validation' }, 503);
+    }
 
     const ids = Array.from(new Set(body.sandboxIds));
 
@@ -2473,6 +2593,25 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       .innerJoin(orgSecretVersions, and(
         eq(orgSecretVersions.secretId, orgSecrets.id),
         eq(orgSecretVersions.gen, orgSecrets.currentGen),
+        // `retired_at IS NULL` is not decoration, and its absence made the
+        // column write-only — nothing in the repo read it.
+        //
+        // The AAD's `gen` field closes a ciphertext SPLICE: an old gen's bytes
+        // pasted into the current gen's row will not authenticate. It does NOT
+        // close a POINTER rollback. `UPDATE org_secrets SET current_gen = 3`
+        // makes this join select the gen-3 row, and the CP then builds its ctx
+        // with gen:3 from that same column — so the tag verifies perfectly and a
+        // rotated-out, presumed-compromised credential is re-leased to every
+        // sandbox bound to the secret. One UPDATE, no key, no forgery.
+        //
+        // Rotation stamps retired_at on the superseded version in the same
+        // transaction that advances current_gen, so requiring it to be NULL
+        // makes the two facts have to agree. A pointer rolled back to a retired
+        // gen now selects nothing, the binding is dropped, and the drop is
+        // reported loudly below — the fail-CLOSED direction. It also covers the
+        // half-applied rotation (retire committed, pointer not advanced), where
+        // serving the retired value would be equally wrong.
+        isNull(orgSecretVersions.retiredAt),
       ))
       .where(inArray(orgSecrets.id, secretIds)) : [];
     const secretMap = new Map<string, LeaseSecretRow>();
@@ -2490,7 +2629,16 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       sandboxes: sbxMap, bindings: bindingMap, secrets: secretMap, suspendedOrgs: suspended,
       open: (secret) => {
         const env = envelopes.get(secret.id);
-        if (!env) return null;
+        // No live version row for the CURRENT gen. Either the pointer names a
+        // gen that does not exist, or the row it names is retired (see the
+        // join). Both are the rotation being half-applied or rolled back, and
+        // both drop the binding — which is an outage for that sandbox, so it is
+        // reported at the same volume as a decrypt failure.
+        if (!env) {
+          reportDroppedBinding(hostId, secret.id, secret.currentGen, null,
+            'no live org_secret_versions row for current_gen (missing or retired)');
+          return null;
+        }
         try {
           return openSecret(env, {
             purpose: 'org_secret.value', orgId: secret.orgId, secretId: secret.id,
@@ -2498,8 +2646,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           });
         } catch (e: any) {
           // NEVER log the value or the placeholder. The message from
-          // openSecret is deliberately uniform and carries neither.
-          console.warn(`[secrets] lease could not open secret ${secret.id} gen ${secret.currentGen}: ${e?.message}`);
+          // openSecret is deliberately uniform and carries neither. The KID is
+          // named because it is the one fact that separates the two causes an
+          // operator has to act on differently: a kid the ring no longer holds
+          // is a botched key rotation (put the key back), while a kid that IS
+          // loaded and still fails the tag is a tampered or corrupted row.
+          reportDroppedBinding(hostId, secret.id, secret.currentGen, (env as { kid?: string })?.kid ?? null,
+            String(e?.message ?? e));
           return null;
         }
       },

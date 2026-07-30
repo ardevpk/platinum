@@ -6,8 +6,8 @@
 import { describe, test, expect } from 'bun:test';
 import { createPrivateKey, generateKeyPairSync, sign as cryptoSign, createPublicKey } from 'node:crypto';
 import {
-  ADVERT_SKEW_MS, SEALING_ADVERT_DOMAIN, SEALING_SOAK_MS, X25519_KEY_BYTES,
-  advertSeqAcceptable, advertTimeAcceptable, anchorsForHost, decodeSealingPubkey,
+  ADVERT_MAX_SEQ_AHEAD_MS, ADVERT_SKEW_MS, SEALING_ADVERT_DOMAIN, SEALING_SOAK_MS, X25519_KEY_BYTES,
+  advertSeqAcceptable, advertSeqPlausible, advertTimeAcceptable, anchorsForHost, decodeSealingPubkey,
   isSmallOrderX25519, pemBlocks, rawFromX25519PublicKey, sealingAdvertTuple,
   sealingKidFor, verifyAdvertSignature,
 } from './sealing';
@@ -163,6 +163,56 @@ describe('anti-replay windows', () => {
 
   test('the soak is 900 seconds', () => {
     expect(SEALING_SOAK_MS).toBe(900_000);
+  });
+
+  // ── The ratchet has an upper stop ────────────────────────────────────────
+  //
+  // The strict-increase rule is what closes replay, and its corollary is that
+  // sealing_seq only ever goes up. One accepted advertisement at
+  // Number.MAX_SAFE_INTEGER therefore locks the host out of advertising
+  // FOREVER: the real agent derives seq from time.Now().UnixMilli() (~1.78e12),
+  // so every later advert 409s, the host can never rotate its sealing key or
+  // re-advertise after a restart, and the only exit is DB surgery.
+  describe('advertSeqPlausible', () => {
+    const NOW = 1_785_000_000_000;   // a realistic UnixMilli
+
+    test('MAX_SAFE_INTEGER — the value that bricks the host — is refused', () => {
+      expect(advertSeqPlausible(Number.MAX_SAFE_INTEGER, NOW)).toBe(false);
+      // ...and it is exactly what the old zod bound allowed through.
+      expect(advertSeqAcceptable(Number.MAX_SAFE_INTEGER, 1_784_999_999_999)).toBe(true);
+    });
+
+    test('a real host clock passes, in both directions', () => {
+      expect(advertSeqPlausible(NOW, NOW)).toBe(true);
+      expect(advertSeqPlausible(NOW - 10 * 365 * 86_400_000, NOW)).toBe(true);  // an old but honest counter
+      expect(advertSeqPlausible(0, NOW)).toBe(true);
+      expect(advertSeqPlausible(1, NOW)).toBe(true);
+    });
+
+    test('the boundary is inclusive at exactly one year ahead', () => {
+      expect(ADVERT_MAX_SEQ_AHEAD_MS).toBe(365 * 24 * 60 * 60_000);
+      expect(advertSeqPlausible(NOW + ADVERT_MAX_SEQ_AHEAD_MS, NOW)).toBe(true);
+      expect(advertSeqPlausible(NOW + ADVERT_MAX_SEQ_AHEAD_MS + 1, NOW)).toBe(false);
+    });
+
+    test('non-integers and negatives are refused, same as the ordering check', () => {
+      expect(advertSeqPlausible(1.5, NOW)).toBe(false);
+      expect(advertSeqPlausible(NaN, NOW)).toBe(false);
+      expect(advertSeqPlausible(Infinity, NOW)).toBe(false);
+      expect(advertSeqPlausible(-1, NOW)).toBe(false);
+    });
+
+    test('the STRICT-increase replay property is untouched by the ceiling', () => {
+      // The ceiling refuses absurd values; it must not soften the ordering rule
+      // that is doing the actual anti-replay work.
+      expect(advertSeqAcceptable(6, 5)).toBe(true);
+      expect(advertSeqAcceptable(5, 5)).toBe(false);
+      expect(advertSeqAcceptable(4, 5)).toBe(false);
+      // A plausible seq that does not increase is still refused, and an
+      // increasing seq that is implausible is still refused. Both gates apply.
+      expect(advertSeqPlausible(5, NOW) && advertSeqAcceptable(5, 5)).toBe(false);
+      expect(advertSeqPlausible(Number.MAX_SAFE_INTEGER, NOW) && advertSeqAcceptable(Number.MAX_SAFE_INTEGER, 5)).toBe(false);
+    });
   });
 });
 
