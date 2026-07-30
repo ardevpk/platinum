@@ -322,7 +322,7 @@ func pendingRetryOnce() {
 			trackVM(id, v)
 			dropPending(id)
 			if pid > 0 {
-				go watchCHByPid(id, pid)
+				go watchCHByPid(id, pid, v.epoch)
 			}
 			log.Printf("[recover-retry] %s adopted after %d attempts (ip=%s tap=%s)", id, p.attempts+1, v.ip, v.tapName)
 			continue
