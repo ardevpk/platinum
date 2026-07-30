@@ -3285,6 +3285,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       UPDATE ${sandboxes} SET state = 'starting'
        WHERE id = ${id} AND state IN ('stopped','failed-start') AND deleted_at IS NULL RETURNING id`);
     if (!(claimed as any[]).length) return err(c, 409, 'operation_in_progress', 'sandbox is no longer stopped/failed-start (concurrent start/resize?)');
+    // The claim moved stopped → starting, so the cached row is stale from here
+    // on. Every other branch of this handler invalidates, but they are all
+    // FAILURE branches: on the path where the resize actually succeeds nothing
+    // did, and /exec kept serving a 'stopped' row (and the pre-resize cpu/ram)
+    // until some unrelated write happened to evict it.
+    invalidateSbx(id);
     // Reserve the NEW capacity on the sandbox's host. Fail-closed: revert to
     // stopped so the user can pick a smaller size or another time.
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(id);
