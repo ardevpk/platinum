@@ -502,14 +502,15 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		return "", fmt.Errorf("ch restore start: %w", err)
 	}
 
+	epoch := bootEpochCounter.Add(1)
 	vmsMu.Lock()
 	vms[sandboxID] = &vmEntry{
 		cmd: cmd, virtiofsdCmd: vfsdCmd, jailDir: jailDir, apiSock: apiSock,
 		vsockCid: vsockCid, tapName: tapName, ip: ip, mac: mac,
-		cpu: snapCpu, ramMb: snapRamMb,
+		cpu: snapCpu, ramMb: snapRamMb, epoch: epoch,
 	}
 	vmsMu.Unlock()
-	go watchCHExit(sandboxID, cmd)
+	go watchCHExit(sandboxID, cmd, epoch)
 
 	// Wait for apiSock so we can talk to CH.
 	for i := 0; i < 200; i++ {
@@ -886,14 +887,15 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// during the api.sock-wait + template-mutex + resume window below (can be
 	// hundreds of ms for 8 GB Kortix snapshots). watchCHExit also needs this
 	// entry to publish failed-start if CH dies during setup.
+	epoch := bootEpochCounter.Add(1)
 	vmsMu.Lock()
 	vms[sandboxID] = &vmEntry{
 		cmd: cmd, jailDir: jailDir, apiSock: apiSock,
 		vsockCid: 0, tapName: tapName, ip: meta.GuestIP, mac: newMac,
-		cpu: cpu, ramMb: ramMb,
+		cpu: cpu, ramMb: ramMb, epoch: epoch,
 	}
 	vmsMu.Unlock()
-	go watchCHExit(sandboxID, cmd)
+	go watchCHExit(sandboxID, cmd, epoch)
 	tCh := time.Now()
 
 	// Wait for api.sock to exist (CH writes it once it's ready).

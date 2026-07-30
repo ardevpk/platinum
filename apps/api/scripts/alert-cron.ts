@@ -43,6 +43,10 @@ export interface Config {
   denialCountThreshold: number;
   ramAllocRatio: number;
   ramTightFreeMb: number;
+  fleetSlotsWarn: number;
+  fleetSlotsCrit: number;
+  fleetBreachTicks: number;
+  fleetCheckEnabled: boolean;
   buildWindowMin: number;
   buildFailThreshold: number;
   webhookUrl: string;
@@ -76,9 +80,31 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     // Mirrors overcommit.ram_alloc_ratio. Kept as its own knob because the cron
     // runs out-of-process from the API and must not import the config registry.
     ramAllocRatio: Number(env.PT_ALERT_RAM_ALLOC_RATIO ?? 0.8) || 0.8,
-    // One typical sandbox (2c/4096m is 62 of the 71 refusals). A host that cannot
-    // fit one more is out of the placement pool for practical purposes.
+    // One typical sandbox (4096m is 472 of the last 521 creates). The SLOT the
+    // fleet-capacity check counts in.
     ramTightFreeMb: num('PT_ALERT_RAM_TIGHT_FREE_MB', 4096),
+    // Fleet-wide placeable-slot thresholds. Sized against reality: normal
+    // operation shows ~39 slots; the 2026-07-28 exhaustion (71 refusals)
+    // walked through 12 well before the first refusal. Warning leaves time to
+    // add a host (the 1-command install takes ~15 min); critical means the
+    // next real burst is refusals.
+    fleetSlotsWarn: num('PT_ALERT_FLEET_SLOTS_WARN', 12),
+    fleetSlotsCrit: num('PT_ALERT_FLEET_SLOTS_CRIT', 4),
+    // The workload is a create/delete SAWTOOTH (ephemeral sandboxes): headroom
+    // legitimately dips for a couple of minutes and recovers (2026-07-29: 35 →
+    // 11 → 31 slots inside twenty minutes; the dip paged and was noise). A real
+    // exhaustion PERSISTS — 07-28 stayed depleted for hours. Require the breach
+    // on this many CONSECUTIVE 2-min cron ticks before the capacity alert
+    // fires. userFacingDenials still pages on the FIRST actual refusal, so this
+    // persistence gate cannot hide a real outage.
+    fleetBreachTicks: num('PT_ALERT_FLEET_BREACH_TICKS', 3),
+    // Capacity is a PRODUCTION concern. The dev/staging CPs run this same cron
+    // against their toy fleets (two dev hosts packed with test junk read as
+    // "0 slots — add a host NOW") and spammed the shared channel with criticals
+    // the evening the check shipped. Same env resolution as observability.
+    fleetCheckEnabled:
+      (env.PT_SENTRY_ENV || env.PT_ENV || env.NODE_ENV || 'dev') === 'production'
+      || env.PT_ALERT_FLEET_FORCE === '1',
     buildWindowMin: num('PT_ALERT_BUILD_WINDOW_MIN', 30),
     // 1, for the same reason as denials: a failed build is a customer blocked.
     buildFailThreshold: num('PT_ALERT_BUILD_FAIL_COUNT', 1),
@@ -114,10 +140,12 @@ export interface Metrics {
   // fleet at 12% CPU), the alerting was structurally blind and the USER reported
   // it to us. Counts API-level refusals — the shape a customer actually feels.
   userFacingDenials: number;
-  // Ready hosts with no room left for a typical sandbox, measured against the
-  // allocatable ceiling. Leading indicator for the capacity refusals that
-  // userFacingDenials only reports after the fact.
-  ramTightHosts: number;
+  // How many more typical sandboxes the FLEET can place (sum over ready,
+  // uncordoned, fresh-heartbeat hosts of their slot headroom against the
+  // allocatable ceiling). Leading indicator for the capacity refusals that
+  // userFacingDenials only reports after the fact. INVERTED: smaller = worse,
+  // so its no-data default is Infinity, not 0.
+  fleetSlots: number;
   // Customer BUILD failures. Everything else here watches hosts and queues; a
   // template build can fail every attempt and no check would notice, because no
   // host is unhealthy and no command is stuck.
@@ -184,18 +212,23 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     ['fullHosts', sql`SELECT count(*)::int AS n FROM hosts
         WHERE state = 'ready' AND disk_total_gb > 0
           AND disk_allocated_gb::float / disk_total_gb >= ${cfg.diskFullPct} / 100.0`],
-    // RAM headroom against the ALLOCATABLE ceiling — the line placement is
-    // actually judged against (ram_total_mb x overcommit.ram_alloc_ratio), not
-    // physical. fullHosts above only ever measured DISK, so a host at 95% of
-    // physical RAM never tripped anything: on 2026-07-28 a host sat past the
-    // reserve for 260 minutes, contributing zero placement capacity, while the
-    // only page that fired was userFacingDenials — i.e. AFTER 71 customer
-    // requests had already been refused. This is the leading indicator that was
-    // missing. Counts ready hosts that can no longer take a typical 4 GiB box.
-    ['ramTightHosts', sql`SELECT count(*)::int AS n FROM hosts
+    // FLEET placement headroom in typical-sandbox slots, against the same
+    // allocatable ceiling the scheduler judges (ram_total_mb × ram_alloc_ratio).
+    // This replaced a per-host "any host tight" count: template/warm-snapshot
+    // locality DELIBERATELY packs the dominant template's host toward the
+    // reserve while the rest of the fleet has room, so one tight host is the
+    // designed steady state and alerting on it cried wolf (2026-07-29: paged
+    // while the other host had 160 GiB / 39 slots free). What actually precedes
+    // refusals is THIS number walking to zero — on 2026-07-28 it did exactly
+    // that and 71 customers were refused with no earlier page. Counts only
+    // hosts placement would consider: ready, not cordoned, fresh heartbeat.
+    ['fleetSlots', sql`SELECT COALESCE(SUM(FLOOR(
+            GREATEST(ram_total_mb::float8 * ${cfg.ramAllocRatio}::float8 - ram_allocated_mb::float8, 0)
+            / ${cfg.ramTightFreeMb}::float8)), 0)::int AS n
+        FROM hosts
         WHERE state = 'ready' AND ram_total_mb > 0
-          AND (ram_total_mb::float8 * ${cfg.ramAllocRatio}::float8 - ram_allocated_mb::float8)
-              < ${cfg.ramTightFreeMb}::float8`],
+          AND (metadata->>'cordoned') IS DISTINCT FROM 'true'
+          AND last_heartbeat > now() - interval '2 minutes'`],
     // A per-host error-event spike is the fingerprint of a host melting down
     // (the 2026-07-21 storm emitted 362 cmd_failed on one host). max-over-hosts
     // so ONE bad host trips it regardless of how healthy the rest are.
@@ -239,7 +272,9 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
                OR action LIKE '%rejected%' OR action LIKE '%exhausted%'
                OR action LIKE '%_limit%')`],
   ];
-  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, ramTightHosts: 0, failedBuilds: 0 };
+  // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
+  // must degrade to "no capacity alert", never to a false critical.
+  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0 };
   const failed: (keyof Metrics)[] = [];
   const settled = await Promise.allSettled(checks.map(([, q]) => q));
   settled.forEach((r, i) => {
@@ -259,8 +294,32 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
   return { metrics: m, failed, total: checks.length };
 }
 
-// Pure: metrics + config → the alerts that should fire.
-export function evaluate(m: Metrics, cfg: Config): Alert[] {
+// The fleet-capacity breach streak, persisted in app_config so it survives the
+// stateless 2-min cron runs (and any future second CP). One upsert computes the
+// new streak atomically: breached → +1, recovered → 0. On a state failure we
+// return the tick threshold (fail toward alerting): a broken state row must
+// degrade to the pre-persistence behavior, never to silence.
+export async function bumpFleetStreak(sql: postgres.Sql, breached: boolean, cfg: Config): Promise<number> {
+  try {
+    const rows = await sql`INSERT INTO app_config (key, value, updated_by)
+      VALUES ('alert.fleet_breach_streak', jsonb_build_object('streak', ${breached ? 1 : 0}::int), 'alert-cron')
+      ON CONFLICT (key) DO UPDATE
+        SET value = jsonb_build_object('streak',
+              CASE WHEN ${breached} THEN COALESCE((app_config.value->>'streak')::int, 0) + 1 ELSE 0 END),
+            updated_at = now(), updated_by = 'alert-cron'
+      RETURNING (value->>'streak')::int AS n`;
+    const n = (rows as any)?.[0]?.n;
+    return typeof n === 'number' ? n : cfg.fleetBreachTicks;
+  } catch (e) {
+    console.error('[alert-cron] fleet streak state failed:', (e as any)?.message ?? e);
+    return cfg.fleetBreachTicks;
+  }
+}
+
+// Pure: metrics + config → the alerts that should fire. fleetStreak = how many
+// consecutive ticks the fleet-capacity breach has persisted (see bumpFleetStreak);
+// defaults to "long enough" so callers without state keep threshold semantics.
+export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.MAX_SAFE_INTEGER): Alert[] {
   const alerts: Alert[] = [];
   if (m.stuckProvisioning > 0)
     alerts.push({ key: 'stuck_provisioning', severity: 'critical', count: m.stuckProvisioning,
@@ -289,13 +348,14 @@ export function evaluate(m: Metrics, cfg: Config): Alert[] {
   if (m.cordonedOrDiskCrit > 0)
     alerts.push({ key: 'host_cordoned', severity: 'critical', count: m.cordonedOrDiskCrit,
       message: `${m.cordonedOrDiskCrit} host(s) auto-cordoned or >92% disk-used — cannot safely take new work` });
-  // CRITICAL at >0, and the threshold is deliberately 1: unlike the host metrics,
-  // this counts requests a CUSTOMER was refused. One is already a bad session, and
-  // on 2026-07-27 the total was exactly two — a threshold of 5 would have stayed
-  // silent through the very incident this check exists for.
-  if (m.ramTightHosts > 0)
-    alerts.push({ key: 'host_ram_tight', severity: 'warning', count: m.ramTightHosts,
-      message: `${m.ramTightHosts} ready host(s) cannot fit another ${cfg.ramTightFreeMb} MiB sandbox (RAM allocation at/over the ${cfg.ramAllocRatio} reserve) — placement capacity is shrinking; the next burst gets refused` });
+  // INVERTED metric (smaller = worse). A failed query leaves it at the Infinity
+  // default rather than 0, so a broken check can never fire a false critical.
+  if (cfg.fleetCheckEnabled && m.fleetSlots < cfg.fleetSlotsCrit && fleetStreak >= cfg.fleetBreachTicks)
+    alerts.push({ key: 'fleet_capacity_low', severity: 'critical', count: m.fleetSlots,
+      message: `fleet can place only ${m.fleetSlots} more ${cfg.ramTightFreeMb} MiB sandbox(es) (ready+uncordoned hosts, ${cfg.ramAllocRatio} RAM reserve) — the next burst gets refused; add a host NOW (infra/host-install.sh)` });
+  else if (cfg.fleetCheckEnabled && m.fleetSlots < cfg.fleetSlotsWarn && fleetStreak >= cfg.fleetBreachTicks)
+    alerts.push({ key: 'fleet_capacity_low', severity: 'warning', count: m.fleetSlots,
+      message: `fleet placement headroom is down to ${m.fleetSlots} × ${cfg.ramTightFreeMb} MiB sandboxes (warn <${cfg.fleetSlotsWarn}) — capacity is thinning; plan a host add before the next burst` });
   if (m.failedBuilds >= cfg.buildFailThreshold)
     alerts.push({ key: 'build_failed', severity: 'critical', count: m.failedBuilds,
       message: `${m.failedBuilds} template build(s) FAILED in the last ${cfg.buildWindowMin}m — check templates.build_logs for the reason` });
@@ -374,7 +434,8 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       // "all 7 failed" test would misclassify this as a partial degrade.
       alerts = [dbUnreachableAlert(`${failed.length}/${total} checks rejected and the DB is no longer answering`)];
     } else {
-      alerts = evaluate(metrics, cfg);
+      const streak = await bumpFleetStreak(sql, metrics.fleetSlots < cfg.fleetSlotsWarn, cfg);
+      alerts = evaluate(metrics, cfg, streak);
     }
   }
   if (alerts.length === 0) return alerts;
