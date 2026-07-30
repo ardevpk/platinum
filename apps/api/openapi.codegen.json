@@ -448,9 +448,20 @@
           "secret_id": {
             "type": "string"
           },
+          "alias": {
+            "type": "string",
+            "description": "Identity key for the binding: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. NOT exported into the guest environment — nothing of this name exists inside the sandbox."
+          },
           "env_name": {
             "type": "string",
-            "description": "Identity key for the binding: ^[A-Z_][A-Z0-9_]{0,63}$. NOT exported into the guest environment."
+            "description": "The pre-`alias` spelling of the SAME field, always equal to it. Both are returned permanently; both are accepted on input, and two that disagree are a 400."
+          },
+          "header": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Request header this binding lands in. null until the derive has placed it."
           },
           "created_at": {
             "type": "string"
@@ -466,8 +477,187 @@
           "id",
           "sandbox_id",
           "secret_id",
+          "alias",
           "env_name",
           "created_at"
+        ]
+      },
+      "SecretAttach": {
+        "oneOf": [
+          {
+            "type": "string",
+            "description": "Secret id (sec_…) or name. The alias defaults to the secret’s name."
+          },
+          {
+            "type": "object",
+            "properties": {
+              "secret": {
+                "type": "string",
+                "description": "Secret id (sec_…) or name. `secret_id` and `name` are accepted spellings of this field."
+              },
+              "alias": {
+                "type": "string",
+                "description": "Key this binding is addressed by: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. Defaults to the secret’s own name. `env_name` is accepted as the older spelling."
+              },
+              "header": {
+                "type": "string",
+                "description": "Which of the secret’s own headers[] the value is written into. A header outside that list is refused: the ciphertext does not authorize it."
+              }
+            },
+            "required": [
+              "secret"
+            ]
+          }
+        ]
+      },
+      "AttachedSecret": {
+        "type": "object",
+        "properties": {
+          "binding_id": {
+            "type": "string"
+          },
+          "secret_id": {
+            "type": "string"
+          },
+          "secret_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "null when the secret was deleted out from under the binding."
+          },
+          "alias": {
+            "type": "string"
+          },
+          "env_name": {
+            "type": "string",
+            "description": "Always equal to `alias`."
+          },
+          "hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "EXACT hostnames this credential may be spent against."
+          },
+          "header": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Header the derive actually placed it in — the outcome, not the request."
+          },
+          "on_echo": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "block",
+              "redact",
+              null
+            ]
+          },
+          "gen": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "armed",
+              "arming",
+              "unavailable"
+            ],
+            "description": "armed = the host has it and the box is up (spend it). arming = consistent but the datapath has not caught up (still booting, or the ~15s lease cycle has not run) — retry, do not reconfigure. unavailable = waiting will not help (secret deleted, header taken, or the egress policy cannot carry a credential at all)."
+          }
+        },
+        "required": [
+          "binding_id",
+          "secret_id",
+          "alias",
+          "env_name",
+          "hosts",
+          "state"
+        ]
+      },
+      "SandboxSecrets": {
+        "type": "object",
+        "description": "What one sandbox may spend, and whether the datapath is carrying it. Descriptors only — no value and no placeholder cross this boundary.",
+        "properties": {
+          "sandbox_id": {
+            "type": "string"
+          },
+          "epoch": {
+            "type": "integer",
+            "description": "Configuration version the control plane wants the host to carry."
+          },
+          "leased_epoch": {
+            "type": "integer",
+            "description": "What the host last leased. Behind `epoch` on a running sandbox means still arming."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "armed",
+              "arming",
+              "unavailable"
+            ],
+            "description": "Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing."
+          },
+          "policy_blocked": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Present only when this sandbox's egress policy cannot carry a credential at all; each entry names a rule it is missing."
+          },
+          "implied_egress": {
+            "type": "object",
+            "description": "What the bindings ADD to this sandbox’s egress. Nothing here is stored: it is recomputed from the bindings on every push.",
+            "properties": {
+              "domains": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "rules": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "description": "host → the header NAMES written on requests to it. Never the values."
+              },
+              "proxy": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "domains",
+              "rules",
+              "proxy"
+            ]
+          },
+          "secrets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AttachedSecret"
+            }
+          }
+        },
+        "required": [
+          "sandbox_id",
+          "epoch",
+          "leased_epoch",
+          "state",
+          "implied_egress",
+          "secrets"
         ]
       }
     }
@@ -726,6 +916,62 @@
         "responses": {
           "200": {
             "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/secrets/{alias}": {
+      "delete": {
+        "operationId": "deleteV1SandboxesIdSecretsAlias",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "alias",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/SandboxSecrets"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "warning": {
+                          "type": "string",
+                          "description": "Present ONLY when the binding was revoked but the host rejected the updated egress policy. Requests from that sandbox to the allowed hostname fail closed until the policy is re-applied (POST /v1/sandboxes/{id}/network, or the next start)."
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
           },
           "401": {
             "description": "Unauthorized"
@@ -1277,6 +1523,14 @@
                         "port"
                       ]
                     }
+                  },
+                  "secrets": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": {
+                      "$ref": "#/components/schemas/SecretAttach"
+                    },
+                    "description": "Org secrets this sandbox may spend. Nothing lands in the guest: no env var, no file, no placeholder. Read back with GET /v1/sandboxes/{id}/secrets."
                   }
                 }
               }
@@ -1548,6 +1802,96 @@
         "responses": {
           "200": {
             "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/secrets": {
+      "get": {
+        "operationId": "getV1SandboxesIdSecrets",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxSecrets"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "put": {
+        "operationId": "putV1SandboxesIdSecrets",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Make the attached set be exactly this. Requires the `secrets:use` scope — a `sandbox:<id>` key (the credential handed to the agent INSIDE the box) carries neither `*` nor `secrets:*`, so a sandbox can never arm itself.",
+                "properties": {
+                  "secrets": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": {
+                      "$ref": "#/components/schemas/SecretAttach"
+                    }
+                  }
+                },
+                "required": [
+                  "secrets"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxSecrets"
+                }
+              }
+            }
           },
           "401": {
             "description": "Unauthorized"
@@ -2019,7 +2363,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "description": "Authorize one sandbox to spend one secret. Requires the `secrets:use` scope. Name the secret with EITHER `secret_id` (its id) OR `secret` (its name); at least one is required.",
+                "description": "Authorize one sandbox to spend one secret. Requires the `secrets:use` scope. Name the secret with EITHER `secret_id` (its id) OR `secret` (its name); at least one is required. For a set you re-send on every deploy, prefer PUT /v1/sandboxes/{id}/secrets: it diffs against what is attached instead of making the caller compute the difference.",
                 "anyOf": [
                   {
                     "type": "object",
@@ -2027,9 +2371,9 @@
                       "sandbox_id": {
                         "type": "string"
                       },
-                      "env_name": {
+                      "alias": {
                         "type": "string",
-                        "description": "Uppercase identity for this binding: ^[A-Z_][A-Z0-9_]{0,63}$."
+                        "description": "Key this binding is addressed by: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. `env_name` is the same field under its older spelling — send either; two that disagree are a 400."
                       },
                       "secret_id": {
                         "type": "string",
@@ -2038,7 +2382,7 @@
                     },
                     "required": [
                       "sandbox_id",
-                      "env_name",
+                      "alias",
                       "secret_id"
                     ]
                   },
@@ -2048,9 +2392,9 @@
                       "sandbox_id": {
                         "type": "string"
                       },
-                      "env_name": {
+                      "alias": {
                         "type": "string",
-                        "description": "Uppercase identity for this binding: ^[A-Z_][A-Z0-9_]{0,63}$."
+                        "description": "Key this binding is addressed by: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. `env_name` is the same field under its older spelling — send either; two that disagree are a 400."
                       },
                       "secret": {
                         "type": "string",
@@ -2059,7 +2403,7 @@
                     },
                     "required": [
                       "sandbox_id",
-                      "env_name",
+                      "alias",
                       "secret"
                     ]
                   }

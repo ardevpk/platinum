@@ -50,7 +50,7 @@ export const DEFAULT_PERMISSIONS: Permission[] = ['read', 'exec', 'write'];
 export const SANDBOX_BOUND_TOOLS: string[] = [
   'run_command', 'run_code', 'fs_read', 'fs_write', 'fs_list', 'fs_search', 'fs_stat',
   'fs_mkdir', 'fs_delete', 'sandbox_expose', 'sandbox_unexpose', 'sandbox_revoke_exposure',
-  'sandbox_set_egress', 'secret_bind',
+  'sandbox_set_egress', 'sandbox_secrets_list', 'secret_bind',
 ];
 
 export interface BuildServerOpts {
@@ -928,10 +928,30 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         .optional().describe('Env vars set in the guest (≤64 vars; key ≤128, value ≤4096 chars).'),
       language: z.enum(['python', 'bash', 'node', 'sh']).optional().describe('Default language for run_code.'),
       auto_stop_minutes: z.number().int().min(0).default(15).describe('Auto-stop after N idle minutes. 0 disables.'),
+      // Attaching a credential at create is the same authority secret_bind
+      // needs, and sandbox_create is already `manage`, so this adds no reach a
+      // granted session did not have. It just does it in one call, before the
+      // box boots — which is also the only ordering in which the sandbox is
+      // never up with the destination reachable and the credential absent.
+      secrets: z.array(z.union([
+        z.string().min(1).max(128),
+        z.object({
+          secret: z.string().min(1).max(128).describe('Secret id (sec_…) or name.'),
+          alias: z.string().max(64).optional().describe("Key this binding is addressed by. Defaults to the secret's name."),
+          header: z.string().max(64).optional().describe("Which of the secret's own headers[] the value is written into."),
+        }),
+      ])).max(16).optional().describe(
+        'Org secrets this sandbox may spend, from secret_list. A bare string is a secret id or name. '
+        + 'The sandbox holds NOTHING: the host proxy writes each value into the named header on outbound '
+        + 'HTTPS to that secret\'s allowed hostnames, and the egress those hostnames need is derived and '
+        + 'applied before first boot. No env var, no placeholder, nothing readable from inside. An entry '
+        + 'that does not resolve fails the create. Check what landed with sandbox_secrets_list.'),
     },
     outputSchema: {
       sandbox_id: z.string(), name: z.string().nullable(), state: z.string(), type: z.string(),
       template: z.string(), auto_stop_minutes: z.number().int(), region: z.string().nullable(),
+      secrets: z.array(z.object({ alias: z.string(), state: z.string() })).optional()
+        .describe('Only when secrets were attached: what landed, and whether the datapath carries it yet.'),
     },
     // Not destructive (creates, doesn't mutate/destroy) but spends money and
     // provisions real infra reachable beyond this process.
@@ -946,17 +966,35 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         template: a.template, name: a.name, type: a.type, region: a.region,
         cpu: a.cpu, ram_mb: a.ram_mb, disk_gb: a.disk_gb,
         env: a.env, language: a.language, auto_stop_minutes: a.auto_stop_minutes,
+        secrets: a.secrets,
       }, { waitForRunning: true, waitTimeoutMs: 60_000, signal: extra.signal });
       const st = await client.sandboxes.get(sbx.id);
       const lifecycle = a.type === 'ephemeral'
         ? `ephemeral: auto-stops after ${a.auto_stop_minutes}m idle, archives after ~7d, self-deletes after ~30d`
         : `persistent: auto-stops after ${a.auto_stop_minutes}m idle${a.auto_stop_minutes === 0 ? ' (disabled)' : ''}, never auto-deletes — delete it when done`;
       const region = st.region ?? a.region ?? null;
+      // Attached credentials are reported back by ALIAS and STATE, never by
+      // value (there is none to report). Best effort: the box exists either
+      // way, and a failed read-back must not turn a good create into an error —
+      // sandbox_secrets_list answers the same question on its own.
+      let attached: Array<{ alias: string; state: string }> | undefined;
+      if (a.secrets?.length) {
+        attached = await new Sandbox(client, sbx.id).secrets.list()
+          .then((s) => s.secrets.map((x) => ({ alias: x.alias, state: x.state })))
+          .catch(() => undefined);
+      }
+      const lines = [`created sandbox ${sbx.id} (${st.state}) from template ${a.template}${region ? ` in ${region}` : ''}`,
+        `[${lifecycle}]`];
+      if (attached?.length) {
+        lines.push(`[secrets: ${attached.map((x) => `${x.alias}=${x.state}`).join(', ')} — the guest holds none of them; `
+          + `'arming' means the host has not leased them yet, retry the request rather than reconfiguring]`);
+      }
       return {
-        content: [text(`created sandbox ${sbx.id} (${st.state}) from template ${a.template}${region ? ` in ${region}` : ''}\n[${lifecycle}]`)],
+        content: [text(lines.join('\n'))],
         structuredContent: {
           sandbox_id: sbx.id, name: st.name ?? null, state: st.state, type: a.type,
           template: a.template, auto_stop_minutes: a.auto_stop_minutes, region,
+          ...(attached ? { secrets: attached } : {}),
         },
       };
     } catch (e) {
@@ -1282,11 +1320,24 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   //     any box it can run code in, so this belongs to a human with the panel
   //     or the CLI, not to a tool call.
   //
+  //   PUT /:id/secrets (the declarative set-REPLACE) and DELETE
+  //     /:id/secrets/:alias — deliberately no tool either, for a different
+  //     reason: they are whole-set operations. A set-replace sent with a
+  //     partial list silently REVOKES every credential the caller forgot to
+  //     include, and an agent reconstructing a set from context is exactly the
+  //     caller most likely to forget one. secret_bind adds one binding and
+  //     secret_unbind removes one binding, which is the same power expressed so
+  //     that a mistake costs one credential rather than all of them. A human
+  //     redeploying a set uses the SDK or `pt`.
+  //
   // What IS exposed is the metadata + wiring surface an agent legitimately
-  // needs: see what exists (secret_list / secret_get, metadata only), attach
+  // needs: see what exists (secret_list / secret_get, metadata only), see what
+  // ONE SANDBOX carries and whether it is live (sandbox_secrets_list), attach
   // and detach one from a sandbox (secret_bind / secret_unbind), and remove one
-  // entirely (secret_delete). Reads are `read`; the three mutations are `manage`
-  // (opt-in), matching the sandbox lifecycle tools.
+  // entirely (secret_delete). Attaching AT CREATE (sandbox_create's `secrets`)
+  // is the same authority as secret_bind, in the same `manage` group.
+  // Reads are `read`; the mutations are `manage` (opt-in), matching the sandbox
+  // lifecycle tools.
 
   /** Metadata row for one secret. No `value`, no `placeholder` — not here, not
    *  on the wire, not anywhere. */
@@ -1357,7 +1408,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     title: 'Get one secret',
     description:
       'Show one secret by id — METADATA plus its live bindings (which sandboxes may spend it, and '
-      + 'under which env_name). The value is NOT part of this result and cannot be obtained through '
+      + 'under which alias). The value is NOT part of this result and cannot be obtained through '
       + 'any tool. Use it to find the binding_id that secret_unbind takes, and to check the allowlist '
       + 'before binding a sandbox to it.',
     inputSchema: {
@@ -1366,7 +1417,10 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     outputSchema: {
       ...secretRowShape,
       bindings: z.array(z.object({
-        binding_id: z.string(), sandbox_id: z.string(), env_name: z.string(),
+        binding_id: z.string(), sandbox_id: z.string(),
+        // Both spellings, always equal — see the SDK's SecretBinding.
+        alias: z.string(), env_name: z.string(),
+        header: z.string().nullable(),
         created_at: z.string().nullable(),
       })),
       bindings_shown: z.number().int(),
@@ -1390,17 +1444,18 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         bindings = mine;
       }
       const capped = capList(bindings.map((b) => ({
-        binding_id: b.id, sandbox_id: b.sandbox_id, env_name: b.env_name, created_at: b.created_at,
+        binding_id: b.id, sandbox_id: b.sandbox_id, alias: b.alias, env_name: b.env_name,
+        header: b.header, created_at: b.created_at,
       })), 200);
       const head = notes.map((n) => `[${n}]`);
       if (capped.truncated) head.push(`[showing 200 of ${capped.total} bindings]`);
-      const lines = capped.items.map((b) => `  ${b.binding_id}  ${b.sandbox_id}  ${b.env_name}`);
+      const lines = capped.items.map((b) => `  ${b.binding_id}  ${b.sandbox_id}  ${b.alias}`);
       return {
         content: [text([
           ...head,
           secretLine(secretRow(s)),
           s.description ? `  ${s.description}` : '',
-          capped.items.length ? 'bindings (binding_id / sandbox / env_name):' : '(no live bindings)',
+          capped.items.length ? 'bindings (binding_id / sandbox / alias):' : '(no live bindings)',
           ...lines,
         ].filter(Boolean).join('\n'))],
         structuredContent: {
@@ -1415,6 +1470,81 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     }
   });
 
+  // The one question an agent inside the loop actually has: can THIS box spend
+  // that credential right now, and if not, is that a wait or a fix?
+  //
+  // A `read` tool, and safe as one: it returns descriptors only — no value, no
+  // placeholder, not even a redaction marker standing in for one. That is a
+  // property of the endpoint, not a filter applied here. Without it, "the API
+  // call 401'd" is indistinguishable from "the credential is attached but the
+  // host has not leased it yet", and the agent's next move (retry vs. tell the
+  // human to fix something) is a coin flip.
+  if (enabled('read')) server.registerTool('sandbox_secrets_list', {
+    title: 'List the secrets attached to a sandbox',
+    description:
+      'Show which org secrets ONE sandbox may spend, and whether the datapath is carrying them yet. '
+      + 'METADATA ONLY: no value, no placeholder, nothing that could be spent from this result — the '
+      + 'credential never exists inside the sandbox either, so this is the only way to see what is '
+      + 'attached. Read `state` before debugging an HTTP failure from inside the box: '
+      + "'armed' = the host has it, the request WILL carry it (a 401 from the origin is then the "
+      + "origin's answer, not a wiring problem); 'arming' = attached and consistent but the host has "
+      + 'not leased it yet (still booting, or the ~15s lease cycle has not run) — WAIT AND RETRY, do '
+      + "not reconfigure; 'unavailable' = waiting will not help (the secret was deleted, its header is "
+      + "taken by another binding, or this sandbox's egress policy cannot carry a credential at all). "
+      + 'Also reports the hostnames that are reachable BECAUSE of these bindings.',
+    inputSchema: {
+      sandbox_id: z.string().min(1).max(128).optional()
+        .describe('Sandbox to inspect — from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
+    },
+    outputSchema: {
+      sandbox_id: z.string(),
+      state: z.string().describe("Worst case over the bindings: armed | arming | unavailable. No bindings = 'armed' (the host carries exactly what it should, which is nothing)."),
+      epoch: z.number().int().describe('Configuration version the control plane wants the host to carry.'),
+      leased_epoch: z.number().int().describe('What the host last leased. Behind `epoch` = still arming.'),
+      secrets: z.array(z.object({
+        alias: z.string(), secret_id: z.string(), secret_name: z.string().nullable(),
+        header: z.string().nullable().describe('Request header the value is written into, once placed.'),
+        hosts: z.array(z.string()).describe('EXACT hostnames this credential may be spent against.'),
+        gen: z.number().int().nullable(), state: z.string(), binding_id: z.string(),
+      })),
+      egress_domains: z.array(z.string()).describe('Hostnames reachable because of these bindings (not stored: derived from them).'),
+      policy_blocked: z.array(z.string()).nullable()
+        .describe("Non-null = this sandbox's egress policy cannot carry a credential at all; each entry names a rule it is missing."),
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ sandbox_id }) => {
+    const notes: string[] = [];
+    try {
+      // Confinement gate FIRST, and 'fs-read' access: a read never spawns a
+      // billable VM, and never starts a stopped one — the binding rows live in
+      // the control plane, so this answers on a stopped box too.
+      const { id } = await resolveSandbox(sandbox_id, 'fs-read', notes);
+      const s = await new Sandbox(client, id).secrets.list();
+      const rows = s.secrets.map((x) => ({
+        alias: x.alias, secret_id: x.secret_id, secret_name: x.secret_name,
+        header: x.header, hosts: x.hosts, gen: x.gen, state: x.state, binding_id: x.binding_id,
+      }));
+      const head = notes.map((n) => `[${n}]`);
+      const lines = rows.map((r) =>
+        `${r.alias.padEnd(20)} ${r.state.padEnd(12)} ${r.secret_name ?? '(deleted)'}  `
+        + `→${r.hosts.join(',') || '-'}  hdr:${r.header ?? '-'}`);
+      const tail: string[] = [`set: ${s.state} (epoch ${s.epoch}, host leased ${s.leased_epoch})`];
+      if (s.policy_blocked?.length) {
+        tail.push(`this sandbox's egress policy cannot carry a credential: ${s.policy_blocked.join('; ')}`);
+      }
+      return {
+        content: [text([...head, ...(lines.length ? lines : ['(no secrets attached)']), ...tail].join('\n'))],
+        structuredContent: {
+          sandbox_id: id, state: s.state, epoch: s.epoch, leased_epoch: s.leased_epoch,
+          secrets: rows, egress_domains: s.implied_egress.domains,
+          policy_blocked: s.policy_blocked?.length ? s.policy_blocked : null,
+        },
+      };
+    } catch (e) {
+      return toolError(e, sandbox_id);
+    }
+  });
+
   if (enabled('manage')) server.registerTool('secret_bind', {
     title: 'Bind a secret to a sandbox',
     description:
@@ -1426,29 +1556,48 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     inputSchema: {
       sandbox_id: z.string().min(1).max(128).describe('Sandbox that will be allowed to spend the secret.'),
       secret: z.string().min(1).max(128).describe('Secret id (sec_…) or its name — from secret_list.'),
-      env_name: z.string().regex(/^[A-Z_][A-Z0-9_]{0,63}$/, 'uppercase identifier, e.g. STRIPE')
-        .describe('Identity for this binding (uppercase, e.g. STRIPE). NOT exported into the guest environment.'),
+      // `alias` is the name the API uses; `env_name` is the spelling this tool
+      // shipped with and still answers to, so a session holding the old schema
+      // keeps working. One field, two spellings: give either.
+      alias: z.string().regex(/^[A-Za-z_][A-Za-z0-9_-]{0,63}$/, "letters, digits, '_' and '-'")
+        .optional()
+        .describe("Key this binding is addressed by (e.g. 'stripe'). NOT an env var: nothing of this name exists inside the guest. Defaults to nothing — give this or env_name."),
+      env_name: z.string().regex(/^[A-Za-z_][A-Za-z0-9_-]{0,63}$/, "letters, digits, '_' and '-'")
+        .optional()
+        .describe('Deprecated spelling of `alias`. Same field; send one of the two.'),
     },
     outputSchema: {
-      binding_id: z.string(), sandbox_id: z.string(), secret_id: z.string(), env_name: z.string(),
+      binding_id: z.string(), sandbox_id: z.string(), secret_id: z.string(),
+      alias: z.string(), env_name: z.string().describe('Always equal to `alias`.'),
+      header: z.string().nullable(),
     },
     // Grants a real credential to a real VM that talks to the internet.
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ sandbox_id, secret, env_name }) => {
+  }, async ({ sandbox_id, secret, alias, env_name }) => {
     const notes: string[] = [];
     try {
       // Confinement gate FIRST, before any SDK call: binding a credential to a
       // foreign box is exactly the escape confinement exists to stop.
       const { id } = await resolveSandbox(sandbox_id, 'net', notes);
-      const b = await client.secrets.bind({ sandbox_id: id, secret, env_name });
+      // Two spellings that DISAGREE are two intentions in one call; honouring
+      // either attaches the credential under a key the caller will then fail to
+      // find. Refused here with the same message the API uses.
+      if (alias !== undefined && env_name !== undefined && alias !== env_name) {
+        return errText('alias and env_name are the same field and were given different values — send one of them');
+      }
+      const key = alias ?? env_name;
+      if (!key) return errText("give an alias — the key this binding is addressed by, e.g. alias: 'stripe'");
+      const b = await client.secrets.bind({ sandbox_id: id, secret, alias: key });
       const head = notes.map((n) => `[${n}]`);
       return {
         content: [text([...head,
-          `bound secret ${b.secret_id} to sandbox ${b.sandbox_id} as ${b.env_name} (binding ${b.id})`,
+          `bound secret ${b.secret_id} to sandbox ${b.sandbox_id} as ${b.alias} (binding ${b.id})`,
           'the sandbox holds nothing — the proxy writes the value onto its outbound requests to the allowed hosts',
+          'check it is actually live with sandbox_secrets_list (a fresh binding reads `arming` until the host leases it)',
         ].join('\n'))],
         structuredContent: {
-          binding_id: b.id, sandbox_id: b.sandbox_id, secret_id: b.secret_id, env_name: b.env_name,
+          binding_id: b.id, sandbox_id: b.sandbox_id, secret_id: b.secret_id,
+          alias: b.alias, env_name: b.env_name, header: b.header,
         },
       };
     } catch (e) {
@@ -1468,7 +1617,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       binding_id: z.string().min(1).max(128).describe('Binding id (sb_…) — from secret_get.'),
     },
     outputSchema: {
-      binding_id: z.string(), sandbox_id: z.string(), env_name: z.string(),
+      binding_id: z.string(), sandbox_id: z.string(),
+      alias: z.string(), env_name: z.string().describe('Always equal to `alias`.'),
       revoked: z.boolean(),
       warning: z.string().nullable().describe('Non-null = the sandbox is now failing closed to the allowed hostname.'),
     },
@@ -1485,7 +1635,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       return {
         content: [text(lines.join('\n'))],
         structuredContent: {
-          binding_id: b.id || binding_id, sandbox_id: b.sandbox_id, env_name: b.env_name,
+          binding_id: b.id || binding_id, sandbox_id: b.sandbox_id,
+          alias: b.alias, env_name: b.env_name,
           revoked: true, warning: b.warning ?? null,
         },
       };

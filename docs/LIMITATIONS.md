@@ -123,7 +123,19 @@ read/write path only.
   `ADMIN_PANEL_ALLOW=<CIDR>` before exposing port 3000.
 - **Secret spend is not rate-limited or metered**: a bound sandbox can use a
   credential as often as it likes against any host in its allowlist. That is
-  inherent to binding — the allowlist, not a quota, is the boundary.
+  inherent to binding — the allowlist, not a quota, is the boundary. A
+  per-binding rate limit and a spend counter are a follow-up; today there is no
+  number to look at and nothing to cap, so a runaway loop in a sandbox is a
+  runaway bill at the origin.
+- **Transform-only carries a static header credential, and nothing else**: the
+  proxy writes a stored string into a named header, on HTTPS, to an exact host.
+  Anything where the client COMPUTES over the secret is outside the mechanism
+  and always will be: AWS SigV4, HMAC body signing, S3/GCS presigned URLs, GCP
+  service-account JWTs, an OAuth2 `client_secret` in a form body, database
+  connections, SSH, mTLS. A proxy that sets a header cannot produce a signature
+  over a request it did not build. `docs/secrets.md` states the boundary at the
+  top of the page, because a user who hits it without being told puts the raw
+  key in an env var — which is worse than either design.
 - **An allowlisted host that echoes back publishes the credential**: allow an
   object store the sandbox can write to and read from, and the guest can
   round-trip the value out. The response scrubber (`on_echo`) is a tripwire for an

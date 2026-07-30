@@ -177,11 +177,87 @@ export const COMPONENTS: Record<string, JSON> = {
       id: { type: 'string' },
       sandbox_id: { type: 'string' },
       secret_id: { type: 'string' },
-      env_name: { type: 'string', description: 'Identity key for the binding: ^[A-Z_][A-Z0-9_]{0,63}$. NOT exported into the guest environment.' },
+      alias: { type: 'string', description: 'Identity key for the binding: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. NOT exported into the guest environment — nothing of this name exists inside the sandbox.' },
+      env_name: { type: 'string', description: 'The pre-`alias` spelling of the SAME field, always equal to it. Both are returned permanently; both are accepted on input, and two that disagree are a 400.' },
+      header: { type: ['string', 'null'], description: 'Request header this binding lands in. null until the derive has placed it.' },
       created_at: { type: 'string' },
       revoked_at: { type: ['string', 'null'] },
     },
-    required: ['id', 'sandbox_id', 'secret_id', 'env_name', 'created_at'],
+    required: ['id', 'sandbox_id', 'secret_id', 'alias', 'env_name', 'created_at'],
+  },
+  // One requested attachment, as POST /v1/sandboxes and PUT /:id/secrets take
+  // it. A bare string is the common case and reads as a secret id OR a secret
+  // name; the object form exists for the two things that cannot be defaulted —
+  // a second key for the same secret, and an explicit header when two secrets
+  // compete for one header on one host.
+  SecretAttach: {
+    oneOf: [
+      { type: 'string', description: 'Secret id (sec_…) or name. The alias defaults to the secret’s name.' },
+      {
+        type: 'object',
+        properties: {
+          secret: { type: 'string', description: 'Secret id (sec_…) or name. `secret_id` and `name` are accepted spellings of this field.' },
+          alias: { type: 'string', description: 'Key this binding is addressed by: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. Defaults to the secret’s own name. `env_name` is accepted as the older spelling.' },
+          header: { type: 'string', description: 'Which of the secret’s own headers[] the value is written into. A header outside that list is refused: the ciphertext does not authorize it.' },
+        },
+        required: ['secret'],
+      },
+    ],
+  },
+  // One credential attached to one sandbox. NOTE what is absent and must stay
+  // absent: no value, no placeholder, not even a redaction marker standing in
+  // for one. The whole surface exists to answer "can this box spend it, and is
+  // it live" without handing anything spendable to the asker.
+  AttachedSecret: {
+    type: 'object',
+    properties: {
+      binding_id: { type: 'string' },
+      secret_id: { type: 'string' },
+      secret_name: { type: ['string', 'null'], description: 'null when the secret was deleted out from under the binding.' },
+      alias: { type: 'string' },
+      env_name: { type: 'string', description: 'Always equal to `alias`.' },
+      hosts: { type: 'array', items: { type: 'string' }, description: 'EXACT hostnames this credential may be spent against.' },
+      header: { type: ['string', 'null'], description: 'Header the derive actually placed it in — the outcome, not the request.' },
+      on_echo: { type: ['string', 'null'], enum: ['block', 'redact', null] },
+      gen: { type: ['integer', 'null'] },
+      state: {
+        type: 'string', enum: ['armed', 'arming', 'unavailable'],
+        description: 'armed = the host has it and the box is up (spend it). arming = consistent but the datapath has not caught up (still booting, or the ~15s lease cycle has not run) — retry, do not reconfigure. unavailable = waiting will not help (secret deleted, header taken, or the egress policy cannot carry a credential at all).',
+      },
+    },
+    required: ['binding_id', 'secret_id', 'alias', 'env_name', 'hosts', 'state'],
+  },
+  SandboxSecrets: {
+    type: 'object',
+    description: 'What one sandbox may spend, and whether the datapath is carrying it. Descriptors only — no value and no placeholder cross this boundary.',
+    properties: {
+      sandbox_id: { type: 'string' },
+      epoch: { type: 'integer', description: 'Configuration version the control plane wants the host to carry.' },
+      leased_epoch: { type: 'integer', description: 'What the host last leased. Behind `epoch` on a running sandbox means still arming.' },
+      state: {
+        type: 'string', enum: ['armed', 'arming', 'unavailable'],
+        description: 'Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.',
+      },
+      policy_blocked: {
+        type: 'array', items: { type: 'string' },
+        description: "Present only when this sandbox's egress policy cannot carry a credential at all; each entry names a rule it is missing.",
+      },
+      implied_egress: {
+        type: 'object',
+        description: 'What the bindings ADD to this sandbox’s egress. Nothing here is stored: it is recomputed from the bindings on every push.',
+        properties: {
+          domains: { type: 'array', items: { type: 'string' } },
+          rules: {
+            type: 'object', additionalProperties: { type: 'array', items: { type: 'string' } },
+            description: 'host → the header NAMES written on requests to it. Never the values.',
+          },
+          proxy: { type: 'boolean' },
+        },
+        required: ['domains', 'rules', 'proxy'],
+      },
+      secrets: { type: 'array', items: ref('AttachedSecret') },
+    },
+    required: ['sandbox_id', 'epoch', 'leased_epoch', 'state', 'implied_egress', 'secrets'],
   },
 };
 
@@ -219,6 +295,17 @@ const CreateRequest: JSON = {
         required: ['port'],
       },
     },
+    // Attach org secrets BEFORE the sandbox boots. The egress each one needs
+    // (its allowed hostnames, and the header the value lands in) is derived and
+    // applied to the interface before first boot, so the box is never up with
+    // the destination reachable and the credential absent. An entry that cannot
+    // be resolved fails the create rather than producing a sandbox that cannot
+    // spend what it was created with. Requires `secrets:use`, exactly as
+    // POST /v1/secrets/bindings does.
+    secrets: {
+      type: 'array', maxItems: 16, items: ref('SecretAttach'),
+      description: 'Org secrets this sandbox may spend. Nothing lands in the guest: no env var, no file, no placeholder. Read back with GET /v1/sandboxes/{id}/secrets.',
+    },
   },
 };
 
@@ -253,6 +340,19 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     type: 'object',
     properties: { port: { type: 'integer', minimum: 1, maximum: 65535 } },
     required: ['port'],
+  },
+  // Declarative set-REPLACE, not a merge: the body is the complete new set, and
+  // `{"secrets": []}` detaches everything. The diff is computed server-side on
+  // (secret, alias, header) in ONE transaction with ONE epoch bump, so
+  // re-sending an unchanged set is a genuine no-op rather than a re-mint that
+  // forces every armed host to re-lease.
+  'PUT /v1/sandboxes/{id}/secrets': {
+    type: 'object',
+    description: 'Make the attached set be exactly this. Requires the `secrets:use` scope — a `sandbox:<id>` key (the credential handed to the agent INSIDE the box) carries neither `*` nor `secrets:*`, so a sandbox can never arm itself.',
+    properties: {
+      secrets: { type: 'array', maxItems: 16, items: ref('SecretAttach') },
+    },
+    required: ['secrets'],
   },
   'POST /v1/secrets': {
     type: 'object',
@@ -302,16 +402,18 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       type: 'object',
       properties: {
         sandbox_id: { type: 'string' },
-        env_name: { type: 'string', description: 'Uppercase identity for this binding: ^[A-Z_][A-Z0-9_]{0,63}$.' },
+        alias: { type: 'string', description: 'Key this binding is addressed by: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. `env_name` is the same field under its older spelling — send either; two that disagree are a 400.' },
         [secretKey]: secretKey === 'secret_id'
           ? { type: 'string', description: 'Secret id (sec_…). Wins if `secret` is sent too.' }
           : { type: 'string', description: 'Secret NAME — the alternative to `secret_id`.' },
       },
-      required: ['sandbox_id', 'env_name', secretKey],
+      required: ['sandbox_id', 'alias', secretKey],
     });
     return {
       description: 'Authorize one sandbox to spend one secret. Requires the `secrets:use` scope. '
-        + 'Name the secret with EITHER `secret_id` (its id) OR `secret` (its name); at least one is required.',
+        + 'Name the secret with EITHER `secret_id` (its id) OR `secret` (its name); at least one is required. '
+        + 'For a set you re-send on every deploy, prefer PUT /v1/sandboxes/{id}/secrets: it diffs against '
+        + 'what is attached instead of making the caller compute the difference.',
       anyOf: [base('secret_id'), base('secret')],
     };
   })(),
@@ -415,6 +517,30 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
         value_erased: { type: 'boolean', description: 'Always true: delete overwrites the stored ciphertext, it does not merely flag the row.' },
       },
       required: ['id', 'deleted', 'value_erased'],
+    },
+  },
+  'GET /v1/sandboxes/{id}/secrets': { '200': ref('SandboxSecrets') },
+  'PUT /v1/sandboxes/{id}/secrets': { '200': ref('SandboxSecrets') },
+  // The revoke ALWAYS lands when this returns 200. `warning` says the host
+  // refused the re-pushed egress policy afterwards, which leaves this sandbox's
+  // requests to that hostname failing CLOSED — same contract as the imperative
+  // unbind below, and on the schema for the same reason.
+  'DELETE /v1/sandboxes/{id}/secrets/{alias}': {
+    '200': {
+      allOf: [
+        ref('SandboxSecrets'),
+        {
+          type: 'object',
+          properties: {
+            warning: {
+              type: 'string',
+              description: 'Present ONLY when the binding was revoked but the host rejected the updated egress policy. '
+                + 'Requests from that sandbox to the allowed hostname fail closed until the policy is re-applied '
+                + '(POST /v1/sandboxes/{id}/network, or the next start).',
+            },
+          },
+        },
+      ],
     },
   },
   'POST /v1/secrets/bindings': { '201': ref('SecretBinding') },

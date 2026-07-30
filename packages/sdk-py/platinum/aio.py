@@ -37,8 +37,10 @@ from . import (
     # client, so the two can never disagree about what is (never) returned.
     _check_allow,
     _secret_path,
+    _serialize_secret_attach,
     _str,
     _to_binding,
+    _to_sandbox_secrets,
     _to_secret,
     _to_secret_page,
 )
@@ -150,9 +152,17 @@ class _AsyncSandboxes:
                      expose: Optional[list[dict[str, Any]]] = None,
                      allow_internet_access: Optional[bool] = None,
                      network: Optional[dict[str, Any]] = None,
+                     secrets: Optional[List[Any]] = None,
                      wait_for_running: bool = False,
                      wait_timeout_ms: Optional[int] = None) -> "AsyncSandbox":
-        """Async twin of sandboxes.create — same params and wait semantics."""
+        """Async twin of sandboxes.create — same params and wait semantics.
+
+        ``secrets``: org secrets this sandbox may spend, attached before it
+        boots (max 16). See ``Platinum.sandboxes.create`` for the full
+        contract — the egress a credential needs is derived and applied
+        before first boot, nothing lands in the guest, and an unresolvable
+        entry fails the create.
+        """
         body: Dict[str, Any] = {}
         if template is not None:
             body["template"] = template
@@ -174,6 +184,8 @@ class _AsyncSandboxes:
                 body[k] = v
         if network is not None:
             body["network"] = serialize_network(network)
+        if secrets is not None:
+            body["secrets"] = [_serialize_secret_attach(e) for e in secrets]
 
         query = None
         rpc_timeout = None
@@ -339,9 +351,23 @@ class _AsyncSecrets:
                 "deleted": r.get("deleted") is not False,
                 "value_erased": r.get("value_erased") is True}
 
-    async def bind(self, sandbox_id: str, secret: str, env_name: str) -> dict[str, Any]:
+    async def bind(self, sandbox_id: str, secret: str, env_name: Optional[str] = None, *,
+                   alias: Optional[str] = None) -> dict[str, Any]:
+        """Give exactly one of ``env_name`` (positional) or ``alias``
+        (keyword) — same contract as ``Platinum.secrets.bind``, mirrored."""
+        if alias is not None and env_name is not None and alias != env_name:
+            raise PlatinumError(
+                0, None,
+                "secrets.bind: alias and env_name are the same field and were given different "
+                "values — send one of them", "alias_conflict")
+        resolved = alias if alias is not None else env_name
+        if resolved is None or resolved == "":
+            raise PlatinumError(
+                0, None,
+                'secrets.bind: give an alias — the key this binding is addressed by (e.g. alias="stripe")',
+                "alias_required")
         return _to_binding(await self._c.request("POST", "/v1/secrets/bindings", json={
-            "sandbox_id": sandbox_id, "secret": secret, "env_name": env_name}))
+            "sandbox_id": sandbox_id, "secret": secret, "alias": resolved, "env_name": resolved}))
 
     async def unbind(self, binding_id: str) -> dict[str, Any]:
         """CHECK ``["warning"]`` ON THE RESULT — present when the revoke landed
@@ -446,6 +472,7 @@ class AsyncSandbox:
         self.host_id = host_id
         self.exposed: list[dict[str, Any]] = exposed or []
         self.files = _AsyncSandboxFiles(self)
+        self.secrets = _AsyncSandboxSecrets(self)
         # share (virtio-fs) disabled 2026-07-15 — see sync _SandboxShare in __init__.py
 
     def exposed_url(self, port: int) -> Optional[str]:
@@ -724,3 +751,32 @@ class _AsyncSandboxFiles:
             raise PlatinumTimeoutError(None, f"GET {route} timed out client-side") from e
         except httpx.HTTPError as e:
             raise PlatinumConnectionError(None, f"GET {route} failed: {e}") from e
+
+
+class _AsyncSandboxSecrets:
+    """Org secrets attached to THIS sandbox — async twin of the sync
+    ``_SandboxSecrets``. Same contract: keyed on the alias you chose, not a
+    binding id, and distinct from ``client.secrets`` (the org's credential
+    inventory)."""
+
+    def __init__(self, sbx: "AsyncSandbox"):
+        self._c = sbx._c
+        self._id = sbx.id
+
+    async def list(self) -> dict[str, Any]:
+        """GET /:id/secrets — what this box can spend, and whether it is live
+        yet. Descriptors only: no value, no placeholder."""
+        return _to_sandbox_secrets(await self._c.request("GET", f"/v1/sandboxes/{self._id}/secrets"))
+
+    async def set(self, secrets: List[Any]) -> dict[str, Any]:
+        """PUT /:id/secrets — make the attached set be EXACTLY this. See
+        ``Sandbox.secrets.set`` for the declarative-diff contract."""
+        body = {"secrets": [_serialize_secret_attach(e) for e in secrets]}
+        return _to_sandbox_secrets(await self._c.request(
+            "PUT", f"/v1/sandboxes/{self._id}/secrets", json=body))
+
+    async def detach(self, alias: str) -> dict[str, Any]:
+        """DELETE /:id/secrets/:alias — drop one, by the key you gave it.
+        CHECK ``["warning"]`` ON THE RESULT — see ``Sandbox.secrets.detach``."""
+        return _to_sandbox_secrets(await self._c.request(
+            "DELETE", f"/v1/sandboxes/{self._id}/secrets/{_secret_path(alias)}"))
