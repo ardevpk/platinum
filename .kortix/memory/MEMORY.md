@@ -54,6 +54,37 @@ Prod: CP `root@51.158.243.127`, hosts `ubuntu@51.158.248.121` and `.119`
   (`apps/api/.env.{dev,prod}`) by `infra/env.sh`; keys live only in `.env.keys`
   and GH secrets.
 
+## Credentials in this project
+
+Secrets are injected into the session sandbox as env vars at boot.
+
+**Env values are NOT duplicated here.** `apps/api/.env.{dev,prod}` are committed
+dotenvx CIPHERTEXT; the project holds only the decryption keys, so values can
+never drift from the repo:
+
+```sh
+cd apps/api
+DOTENV_PRIVATE_KEY_PROD=$DOTENV_PRIVATE_KEY_PROD \
+  npx @dotenvx/dotenvx get --env-file=.env.prod          # 38 keys, JSON
+# ...or _DEV against .env.dev. Package is @dotenvx/dotenvx — plain `dotenvx` 404s.
+```
+
+**SSH keys** are base64 (a PEM does not survive env injection):
+
+```sh
+umask 077; printf %s "$PLATINUM_PROD_SSH_KEY_B64" | base64 -d > /tmp/k; chmod 600 /tmp/k
+ssh -i /tmp/k root@51.158.243.127        # prod CP
+ssh -i /tmp/k ubuntu@51.158.248.121      # prod host   (.119 is the other)
+```
+
+`PLATINUM_DEV_SSH_KEY_B64` is the dev-host key.
+
+**These are production credentials.** `PLATINUM_PROD_SSH_KEY_B64` is root on the
+CP and both hosts; `DOTENV_PRIVATE_KEY_PROD` unlocks the prod DATABASE_URL,
+ADMIN_TOKEN and S3 keys. Every agent gets them (`secrets: all` in kortix.yaml).
+Read prod freely; think before you write, and never run a destructive statement
+against it without being asked to.
+
 ## Concurrency limits that exist for a reason
 
 Three gates bound host byte-movers, each added after a real incident:
