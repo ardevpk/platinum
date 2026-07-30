@@ -215,7 +215,7 @@ type proxyEntry struct {
 	// re-apply has something to tear down. Only spliced connections are in it:
 	// a terminated one re-reads the registry on every request and needs no
 	// external nudge.
-	live liveSplices
+	live *liveSplices
 }
 
 // liveSplices is the set of teardowns for one sandbox's opaque connections.
@@ -228,20 +228,52 @@ type liveSplices struct {
 	mu sync.Mutex
 	m  map[uint64]func()
 	n  uint64
+	// Bumped by every closeAll. A caller decides to splice, then DIALS — DNS
+	// plus connect(2), up to dialTimeout, and the guest picks the destination —
+	// and only registers afterwards. A sweep inside that window would find an
+	// empty set and the handler would go on to splice a connection nothing can
+	// reach. Capturing the generation before the dial and refusing the add if
+	// it moved closes that hole without holding a lock across the dial.
+	gen uint64
 }
 
-func (l *liveSplices) add(closeBoth func()) uint64 {
+// gen reports the current sweep generation, to be captured BEFORE a dial and
+// handed back to add.
+func (l *liveSplices) gen0() uint64 {
+	if l == nil {
+		return 0
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.gen
+}
+
+// add registers a splice teardown. It reports false when a sweep ran since
+// atGen was taken, in which case the caller must close rather than splice: the
+// sweep was the signal that this connection is no longer allowed to be raw.
+func (l *liveSplices) add(closeBoth func(), atGen uint64) (uint64, bool) {
+	// A nil set cannot be swept, so nothing can have invalidated atGen; admit
+	// the connection rather than refusing traffic over a missing field.
+	if l == nil {
+		return 0, true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.gen != atGen {
+		return 0, false
+	}
 	if l.m == nil {
 		l.m = map[uint64]func(){}
 	}
 	l.n++
 	l.m[l.n] = closeBoth
-	return l.n
+	return l.n, true
 }
 
 func (l *liveSplices) remove(id uint64) {
+	if l == nil {
+		return
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	delete(l.m, id)
@@ -257,7 +289,11 @@ func (l *liveSplices) count() int {
 // were. The closures run OUTSIDE the lock: a handler removing itself as it
 // unwinds would otherwise deadlock against the caller that just closed it.
 func (l *liveSplices) closeAll() int {
+	if l == nil {
+		return 0
+	}
 	l.mu.Lock()
+	l.gen++
 	fns := make([]func(), 0, len(l.m))
 	for id, fn := range l.m {
 		fns = append(fns, fn)
@@ -270,11 +306,28 @@ func (l *liveSplices) closeAll() int {
 	return len(fns)
 }
 
+// liveSet returns the entry's splice set, or a fresh one when there is no
+// previous entry. Nil-safe so proxyRegister can carry the set forward without
+// branching on first registration.
+func (e *proxyEntry) liveSet() *liveSplices {
+	if e == nil || e.live == nil {
+		return &liveSplices{}
+	}
+	return e.live
+}
+
 func proxyRegister(ip, tap, sandboxID string, p *egresspolicy.Policy, ca *sandboxCA) {
-	ent := &proxyEntry{sandboxID: sandboxID, tap: tap, policy: p, ca: ca,
-		carriesPlaceholder: policyCarriesPlaceholder(p)}
 	proxyReg.Lock()
 	prev := proxyReg.byIP[ip]
+	// The set is CARRIED FORWARD, not rebuilt. It used to be a value field, so
+	// each apply started empty and only `prev` was ever swept — one generation
+	// of lookback. A sandbox that is applied twice before it gains a
+	// placeholder (create, resume, restore and boot rehydrate all apply) left
+	// the older generation's splices running with nothing holding a handle to
+	// them.
+	live := prev.liveSet()
+	ent := &proxyEntry{sandboxID: sandboxID, tap: tap, policy: p, ca: ca,
+		carriesPlaceholder: policyCarriesPlaceholder(p), live: live}
 	proxyReg.byIP[ip] = ent
 	proxyReg.byTap[tap] = ip
 	proxyReg.Unlock()
@@ -286,7 +339,7 @@ func proxyRegister(ip, tap, sandboxID string, p *egresspolicy.Policy, ca *sandbo
 	// already carried a placeholder never spliced anything, so the set is
 	// empty.
 	if ent.carriesPlaceholder && prev != nil {
-		if n := prev.live.closeAll(); n > 0 {
+		if n := live.closeAll(); n > 0 {
 			secretLog("closed %d spliced connection(s) for %s: the applied policy now carries a credential placeholder", n, sandboxID)
 		}
 	}
@@ -567,6 +620,11 @@ func handleTLS(c net.Conn, ent *proxyEntry, dst netip.AddrPort) {
 		// only a test reassigns it; the splice branch calling the function
 		// directly meant this path — the one the whole invariant above is about
 		// — was the one path a test could not stand in front of.
+		// Captured BEFORE the dial. The dial is DNS plus connect(2) to a
+		// destination the guest chose, so it is long and attacker-influenceable;
+		// a sweep landing inside it would find an empty set and this handler
+		// would splice anyway. add() refuses if the generation moved.
+		spliceGen := ent.live.gen0()
 		up, err := dialUpstreamFn(verdict, sni, dst, 443)
 		if err != nil {
 			proxyLog(ent, "dial-fail", sni, dst, err.Error())
@@ -583,7 +641,14 @@ func handleTLS(c net.Conn, ent *proxyEntry, dst netip.AddrPort) {
 		// Registered so a policy re-apply that starts carrying a placeholder
 		// can tear this down; see proxyRegister. Both ends, because closing one
 		// leaves the other copy direction parked until its idle deadline.
-		id := ent.live.add(func() { _ = c.Close(); _ = up.Close() })
+		id, ok := ent.live.add(func() { _ = c.Close(); _ = up.Close() }, spliceGen)
+		if !ok {
+			// Swept mid-dial: the policy or the lease changed under us and this
+			// connection is no longer allowed to be raw. Drop it; the guest
+			// reconnects and re-decides against the current policy.
+			proxyLog(ent, "splice-refused", sni, dst, "policy changed during dial")
+			return
+		}
 		splice(c, up)
 		ent.live.remove(id)
 		return
@@ -1032,13 +1097,18 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 
 		// A protocol switch (websocket) leaves HTTP framing behind entirely;
 		// everything after it is an opaque byte stream in both directions.
-		// Unreachable on an armed connection — armedResponseGuard refuses a 101
-		// outright — but a sandbox whose policy carries a placeholder and whose
-		// lease has not arrived yet reaches it, so the connection is registered
-		// for teardown exactly as a spliced :443 connection is.
+		// Unreachable for any sandbox whose policy carries a placeholder:
+		// armedResponseGuard refuses a 101 and now runs on the policy rather
+		// than on the live lease, so the pre-arm window is covered too. A
+		// sandbox with no placeholder still upgrades, and is registered for
+		// teardown exactly as a spliced :443 connection is, so that a later
+		// apply which starts carrying one takes this connection with it.
 		if resp.StatusCode == http.StatusSwitchingProtocols {
 			u := up
-			id := ent.live.add(func() { _ = client.Close(); _ = u.Close() })
+			id, ok := ent.live.add(func() { _ = client.Close(); _ = u.Close() }, ent.live.gen0())
+			if !ok {
+				return
+			}
 			splice(client, u)
 			ent.live.remove(id)
 			return
