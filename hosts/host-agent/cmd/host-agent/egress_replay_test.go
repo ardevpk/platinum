@@ -1,6 +1,7 @@
 package main
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -44,7 +45,9 @@ func caseBody(t *testing.T, src, op string) string {
 }
 
 // A fresh-TAP handler that ignores the `egress` field silently downgrades a
-// locked-down sandbox to open egress on that transition.
+// locked-down sandbox to open egress on that transition. Parsing it is not
+// enough — it has to reach the call that creates the TAP, which is why the
+// second assertion is about the ARGUMENT and not about the field existing.
 func TestEveryFreshTapHandlerAcceptsTheEgressPolicy(t *testing.T) {
 	src := srcOf(t, "main.go")
 	for _, op := range freshTapOps {
@@ -53,11 +56,44 @@ func TestEveryFreshTapHandlerAcceptsTheEgressPolicy(t *testing.T) {
 			t.Errorf("%s hands the guest a fresh TAP but its payload struct has no egress field — "+
 				"a sandbox with a locked-down policy comes back on this path with OPEN egress", op)
 		}
-		if !strings.Contains(body, "setPendingEgress(p.SandboxID, *p.Egress)") {
-			t.Errorf("%s parses the policy but never stages it; the TAP-creating call reads it via takePendingEgress", op)
+		if !strings.Contains(body, "p.Egress)") {
+			t.Errorf("%s parses the policy but never hands it to the TAP-creating call; "+
+				"the guest boots with no per-sandbox nft chain and the control plane still reports the policy", op)
 		}
-		if !strings.Contains(body, "defer clearPendingEgress(p.SandboxID)") {
-			t.Errorf("%s must clear its staged policy when the command completes, or it leaks into a later op", op)
+	}
+}
+
+// The policy must travel as an ARGUMENT, never through storage keyed by sandbox
+// id.
+//
+// This was a package-level map: the handler wrote it, the TAP-creating function
+// read it, a defer deleted it. The dispatcher runs one goroutine per command and
+// dedupes by command ID alone, so two fresh-TAP commands for one sandbox overlap
+// (a reconciler-enqueued sandbox.start racing a sandbox.restore) and whichever
+// returned first deleted the entry the other had not read yet — that guest booted
+// with no nft chain, silently. A generation-guarded compare-and-delete does not
+// fix it either: A stages gen1, B stages gen2, B fails early and deletes gen2,
+// A's read misses. Any side channel has that shape, because it infers the value's
+// lifetime instead of stating it. Fenced here rather than left to review, since
+// the reintroduced version would look like a reasonable refactor.
+func TestTheEgressPolicyTravelsAsAnArgumentNotASideChannel(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatalf("glob: %v", err)
+	}
+	if len(files) == 0 {
+		t.Fatal("no sources found — this fence would pass vacuously")
+	}
+	for _, f := range files {
+		if f == "egress_replay_test.go" {
+			continue // this file names them to ban them
+		}
+		src := srcOf(t, f)
+		for _, banned := range []string{"pendingEgress", "PendingEgress"} {
+			if strings.Contains(src, banned) {
+				t.Errorf("%s reintroduces %s: a create-time policy stored per sandbox id is lost "+
+					"whenever two fresh-TAP commands for that sandbox overlap. Pass it down as a parameter.", f, banned)
+			}
 		}
 	}
 }
@@ -77,10 +113,10 @@ func funcBody(t *testing.T, src, decl string) string {
 	return body
 }
 
-// Every function that creates a TAP must consume the staged policy, and must do
-// it before the guest has a live path to the network. A policy installed after
-// that has already lost: the guest had unfiltered egress for the width of its
-// own boot.
+// Every function that creates a TAP must accept the policy as a parameter and
+// apply it before the guest has a live path to the network. A policy installed
+// after that has already lost: the guest had unfiltered egress for the width of
+// its own boot.
 //
 // The gate differs by path. The cold/restore paths install the policy before
 // cloud-hypervisor is even launched. The warm-fork path (restoreClone) launches
@@ -95,12 +131,21 @@ func TestTapCreatingPathsApplyThePolicyBeforeTheGuestCanReachTheNetwork(t *testi
 		{"snapshot.go", "func restoreClone(", "attachTAPBridge("},
 	} {
 		fn := funcBody(t, srcOf(t, tc.file), tc.decl)
-		take := strings.Index(fn, "takePendingEgress(")
-		apply := strings.Index(fn, "applyEgressPolicyToTap(")
+		// The parameter, not a lookup: nothing else can be raced out from under
+		// the call, and it survives being read once per boot-retry attempt.
+		if !strings.Contains(fn, "egress *egresspolicy.Wire") {
+			t.Errorf("%s %s creates a TAP but does not take the policy as a parameter", tc.file, tc.decl)
+			continue
+		}
+		take := strings.Index(fn, "if egress != nil {")
+		apply := strings.Index(fn, "applyEgressPolicyToTap(sandboxID,")
 		if take < 0 || apply < 0 {
-			t.Errorf("%s %s creates a TAP but never applies the staged egress policy (take=%d apply=%d)",
+			t.Errorf("%s %s creates a TAP but never applies the policy it was handed (guard=%d apply=%d)",
 				tc.file, tc.decl, take, apply)
 			continue
+		}
+		if apply < take {
+			t.Errorf("%s %s applies the policy outside its nil guard", tc.file, tc.decl)
 		}
 		gate := strings.Index(fn, tc.gate)
 		if gate < 0 {

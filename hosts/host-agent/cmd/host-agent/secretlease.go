@@ -502,19 +502,36 @@ func secretsArmed(sandboxID string) bool {
 // different facts about the platform, and a guest that can tell them apart can
 // time an attack against the window.
 //
-// True in exactly two situations:
+// True in exactly three situations:
 //   - the sandbox is still UNHYDRATED after an agent restart, so this host does
-//     not yet know the canonical egress policy or lease for it; and
+//     not yet know the canonical egress policy or lease for it;
 //   - the sandbox is armed but one of the six health conditions has stopped
-//     holding.
+//     holding; and
+//   - `carriesPlaceholder`: the transform rule about to be applied to THIS
+//     request would put a placeholder on the wire and the sandbox is not armed
+//     at all.
 //
-// A sandbox that simply has no secrets is NOT blocked — it never enters either
-// map, and its traffic is none of this file's business.
-func secretsBlocked(sandboxID string) (bool, string) {
+// The third one is the state the other two cannot see, and it is not exotic. A
+// lease that expires, or fails its health check once, is DELETED by secretSweep
+// — so a sandbox arrives here armed=false, hydrated, and holding a policy that
+// still carries a placeholder in a transform rule. Without this case the request
+// is forwarded bare: it goes to the origin unauthenticated with a literal
+// pt_secret_… in the header, which lands in the origin's logs and presents to
+// the tenant as a bad key. The placeholder is not itself a credential, so this
+// is not a disclosure — it is the silent-failure mode the gate was written to
+// prevent, and the caller cannot distinguish it from a working request.
+//
+// A sandbox that simply has no secrets and no placeholder in its policy is NOT
+// blocked — it never enters either map, and its traffic is none of this file's
+// business.
+func secretsBlocked(sandboxID string, carriesPlaceholder bool) (bool, string) {
 	if unhydrated, why := hydrationPending(sandboxID); unhydrated {
 		return true, why
 	}
 	if !secretsArmed(sandboxID) {
+		if carriesPlaceholder {
+			return true, "the applied policy still carries a placeholder in a transform rule but no credential is armed"
+		}
 		return false, ""
 	}
 	if ok, why := secretsHealthy(sandboxID); !ok {

@@ -564,7 +564,7 @@ func TestArmedLeaseIsHealthyAndLookupIsKeyedOnTheSandbox(t *testing.T) {
 	if ok, why := secretsHealthy("sbx_h"); !ok {
 		t.Fatalf("a freshly armed lease is not healthy: %s", why)
 	}
-	if blocked, why := secretsBlocked("sbx_h"); blocked {
+	if blocked, why := secretsBlocked("sbx_h", false); blocked {
 		t.Fatalf("a healthy sandbox is blocked: %s", why)
 	}
 
@@ -615,7 +615,7 @@ func TestAntispoofFlipZeroizes(t *testing.T) {
 				tc.undo()
 				t.Fatalf("%s did not make the sandbox unhealthy", tc.name)
 			}
-			if blocked, _ := secretsBlocked("sbx_a"); !blocked {
+			if blocked, _ := secretsBlocked("sbx_a", false); !blocked {
 				tc.undo()
 				t.Fatalf("%s did not fail the sandbox closed", tc.name)
 			}
@@ -1027,7 +1027,7 @@ func TestUnhydratedSandboxFailsClosed(t *testing.T) {
 	markHydrationPending([]string{"sbx_hy"})
 	defer func() { markPolicyHydrated("sbx_hy"); markLeaseHydrated("sbx_hy") }()
 
-	blocked, why := secretsBlocked("sbx_hy")
+	blocked, why := secretsBlocked("sbx_hy", false)
 	if !blocked {
 		t.Fatal("a sandbox recovered after a restart must fail closed until BOTH halves are back")
 	}
@@ -1036,11 +1036,11 @@ func TestUnhydratedSandboxFailsClosed(t *testing.T) {
 	}
 
 	markPolicyHydrated("sbx_hy")
-	if blocked, why = secretsBlocked("sbx_hy"); !blocked || !strings.Contains(why, "lease") {
+	if blocked, why = secretsBlocked("sbx_hy", false); !blocked || !strings.Contains(why, "lease") {
 		t.Fatalf("policy alone must not clear the gate (blocked=%v why=%q)", blocked, why)
 	}
 	markLeaseHydrated("sbx_hy")
-	if blocked, _ = secretsBlocked("sbx_hy"); blocked {
+	if blocked, _ = secretsBlocked("sbx_hy", false); blocked {
 		t.Fatal("both halves hydrated but the sandbox still fails closed")
 	}
 	if len(pendingHydrationIDs()) != 0 {
@@ -1048,10 +1048,17 @@ func TestUnhydratedSandboxFailsClosed(t *testing.T) {
 	}
 }
 
-// A sandbox that never had secrets is not in the map and must not be blocked.
+// A sandbox that never had secrets is not in the map and must not be blocked —
+// unless the rule for the request in hand carries a placeholder, which means the
+// request WOULD have carried a credential and nothing is armed to supply it.
+// That third state is where an expired lease lands once secretSweep deletes it,
+// and the two map lookups cannot see it.
 func TestAnOrdinarySandboxIsNeverBlocked(t *testing.T) {
-	if blocked, why := secretsBlocked("sbx_ordinary"); blocked {
+	if blocked, why := secretsBlocked("sbx_ordinary", false); blocked {
 		t.Fatalf("a sandbox with no secrets was blocked: %s", why)
+	}
+	if blocked, _ := secretsBlocked("sbx_ordinary", true); !blocked {
+		t.Fatal("a policy that still carries a placeholder with nothing armed must fail closed, not forward bare")
 	}
 }
 

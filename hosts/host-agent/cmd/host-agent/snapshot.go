@@ -42,6 +42,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
 
@@ -176,7 +177,10 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 //     2) The TAP from the snapshot's net config must exist (we re-create with same name+MAC)
 //   - For SAME-sandbox restore, the snapshot's paths are exactly what we'd use anyway.
 //   - For clone (different sandbox id), this approach won't work — needs separate handling.
-func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, sourceSandboxID, kernelPath, rootfsPath string) (string, error) {
+//   - egress is the policy the control plane replayed into this command (the
+//     CLONE's own on the clone path), nil when it sent none. A parameter, not a
+//     lookup: see the note above applyEgressPolicyToTap.
+func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, sourceSandboxID, kernelPath, rootfsPath string, egress *egresspolicy.Wire) (string, error) {
 	stopVM(sandboxID) // safe even if not running
 
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
@@ -219,7 +223,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		_ = json.Unmarshal(mb, &snapMeta)
 	}
 	if snapMeta.DiskOnly {
-		ip, err := startVM(sandboxID, snapMeta.Cpu, snapMeta.RamMb, 0, 0, kernelPath, rootfsPath, vsockCid, nil)
+		ip, err := startVM(sandboxID, snapMeta.Cpu, snapMeta.RamMb, 0, 0, kernelPath, rootfsPath, vsockCid, nil, egress)
 		if err != nil {
 			return "", fmt.Errorf("disk-only snapshot boot: %w", err)
 		}
@@ -432,7 +436,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	// bringing the clone up on a DETACHED tap the way restoreClone does, which
 	// is a change to the clone boot sequence (verifyGuestOnIP provokes ARP over
 	// the bridge) and wants a host with KVM to prove out.
-	if w, ok := takePendingEgress(sandboxID); ok {
+	if egress != nil {
 		cleanupTap := func() {
 			if tapName != "" {
 				teardownTAP(tapName)
@@ -451,7 +455,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 			// installed but never consulted. Refuse rather than pretend.
 			cleanupTap()
 			return "", fmt.Errorf("cannot apply network policy: MAC %q does not decode to a pool IP", mac)
-		} else if err := applyEgressPolicyToTap(sandboxID, tapName, ip, w); err != nil {
+		} else if err := applyEgressPolicyToTap(sandboxID, tapName, ip, *egress); err != nil {
 			cleanupTap()
 			return "", fmt.Errorf("apply network policy: %w", err)
 		}
@@ -773,7 +777,11 @@ func verifyGuestOnIP(sandboxID, newIP, newMac string, deadline time.Duration) er
 	return fmt.Errorf("guest never reachable at %s (mac %s) on %s after %s — last neigh: %q", newIP, newMac, bridgeName, deadline, last)
 }
 
-func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string) (string, error) {
+// egress is the create-time network policy from the sandbox.restore_clone
+// command, nil when the control plane sent none. Applied while the TAP is still
+// off the bridge. A parameter, not a lookup: see the note above
+// applyEgressPolicyToTap.
+func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire) (string, error) {
 	tStart := time.Now()
 	snapDir := filepath.Join(dataRoot, "snapshot-templates", templateName)
 	metaBytes, err := os.ReadFile(filepath.Join(snapDir, "meta.json"))
@@ -962,8 +970,8 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// sandbox never has a route out. The policy is keyed on newIP, which the
 	// guest is in the middle of moving onto, so it has to be installed before
 	// the interface joins the segment rather than after.
-	if w, ok := takePendingEgress(sandboxID); ok {
-		if err := applyEgressPolicyToTap(sandboxID, tapName, newIP, w); err != nil {
+	if egress != nil {
+		if err := applyEgressPolicyToTap(sandboxID, tapName, newIP, *egress); err != nil {
 			stopVM(sandboxID)
 			return "", fmt.Errorf("apply create-time network policy: %w", err)
 		}
