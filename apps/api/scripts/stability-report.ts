@@ -37,8 +37,9 @@
 // so this can gate a release or run as a cron.
 
 import postgres from 'postgres';
+import { isBenignCommandFailure } from '../src/buildRetry';
 
-export type Bucket = 'customer' | 'operator' | 'test';
+export type Bucket = 'customer' | 'operator' | 'test' | 'benign';
 
 /** Rows whose failure was DELIBERATE. Anchored on wording we ourselves emit, so
  *  a genuine host error can never land here — the default is always `customer`,
@@ -55,11 +56,21 @@ const TEST = [
 
 /** Classify one failed command. Pure, so it is testable without a database —
  *  and it is the only place a failure can be excused from the SLI. */
-export function classifyFailure(errorMessage: string | null | undefined): Bucket {
+export function classifyFailure(errorMessage: string | null | undefined, op?: string | null): Bucket {
   const s = (errorMessage ?? '').toLowerCase();
   if (!s) return 'customer';                       // no evidence ⇒ counts against us
   if (TEST.some((m) => s.includes(m))) return 'test';
   if (OPERATOR.some((m) => s.includes(m))) return 'operator';
+  // Known-benign races, using the SAME predicate the ingest path uses to decide
+  // this must not page (hosts.ts → cmd_failed_benign). That classification was
+  // only ever applied to the host_events timeline; host_commands.status stays
+  // 'failed', so every SLI computed from the queue still counted them. A backup
+  // whose sandbox stopped before the host got to it is not a product failure —
+  // 13 of these in 7 days were dragging sandbox.backup to 99.65%.
+  //
+  // Imported, never re-implemented: two copies of a rule like this drift, and
+  // the copy that drifts is the one that quietly starts excusing real failures.
+  if (isBenignCommandFailure(op, errorMessage)) return 'benign';
   return 'customer';
 }
 
@@ -85,7 +96,7 @@ export const FALLBACK_ONLY = new Set(['sandbox.exec']);
 
 export type OpStat = {
   op: string; total: number; ok: number;
-  customer: number; operator: number; test: number;
+  customer: number; operator: number; test: number; benign: number;
   successPct: number; p50: number; p95: number;
 };
 
@@ -95,13 +106,16 @@ export type OpStat = {
 export function summarize(
   rows: Array<{ op: string; status: string; error_message: string | null; dur: number | null }>,
 ): OpStat[] {
-  const by = new Map<string, { ok: number; c: number; o: number; t: number; d: number[] }>();
+  const by = new Map<string, { ok: number; c: number; o: number; t: number; b: number; d: number[] }>();
   for (const r of rows) {
-    const e = by.get(r.op) ?? { ok: 0, c: 0, o: 0, t: 0, d: [] };
+    const e = by.get(r.op) ?? { ok: 0, c: 0, o: 0, t: 0, b: 0, d: [] };
     if (r.status === 'done') e.ok++;
     else {
-      const b = classifyFailure(r.error_message);
-      if (b === 'customer') e.c++; else if (b === 'operator') e.o++; else e.t++;
+      const k = classifyFailure(r.error_message, r.op);
+      if (k === 'customer') e.c++;
+      else if (k === 'operator') e.o++;
+      else if (k === 'benign') e.b++;
+      else e.t++;
     }
     if (r.dur != null && Number.isFinite(r.dur)) e.d.push(r.dur);
     by.set(r.op, e);
@@ -117,8 +131,8 @@ export function summarize(
     // badly as hiding real failures would overstate it.
     const attempts = e.ok + e.c;
     return {
-      op, total: e.ok + e.c + e.o + e.t, ok: e.ok,
-      customer: e.c, operator: e.o, test: e.t,
+      op, total: e.ok + e.c + e.o + e.t + e.b, ok: e.ok,
+      customer: e.c, operator: e.o, test: e.t, benign: e.b,
       successPct: attempts ? (100 * e.ok) / attempts : 100,
       p50: pct(e.d, 0.5), p95: pct(e.d, 0.95),
     };
@@ -162,8 +176,12 @@ export async function main() {
     console.log(JSON.stringify({ days, stats, worstCustomerSuccessPct: worst, daily }, null, 2));
   } else {
     const line = (s: OpStat) => {
-      const noise = s.operator + s.test
-        ? `  (excluded: ${s.operator} operator, ${s.test} test)` : '';
+      const bits = [
+        s.operator ? `${s.operator} operator` : '',
+        s.test ? `${s.test} test` : '',
+        s.benign ? `${s.benign} benign race` : '',
+      ].filter(Boolean);
+      const noise = bits.length ? `  (excluded: ${bits.join(', ')})` : '';
       return `  ${s.op.padEnd(28)} ${s.successPct.toFixed(3).padStart(8)}%  ` +
         `${String(s.ok).padStart(5)} ok  ${String(s.customer).padStart(4)} failed  ` +
         `p50 ${s.p50.toFixed(2)}s  p95 ${s.p95.toFixed(2)}s${noise}`;
@@ -179,9 +197,9 @@ export async function main() {
     console.log('\nBACKGROUND');
     stats.filter((s) => !CUSTOMER_FACING.has(s.op) && !FALLBACK_ONLY.has(s.op))
       .forEach((s) => console.log(line(s)));
-    const excluded = stats.reduce((a, s) => a + s.operator + s.test, 0);
+    const excluded = stats.reduce((a, s) => a + s.operator + s.test + s.benign, 0);
     if (excluded) {
-      console.log(`\n${excluded} failure(s) excluded as operator/test noise — shown per-op above, never hidden.`);
+      console.log(`\n${excluded} failure(s) excluded as operator/test/benign-race noise — shown per-op above, never hidden.`);
     }
     console.log(`\nWorst customer-facing success rate: ${worst.toFixed(3)}%`);
   }
