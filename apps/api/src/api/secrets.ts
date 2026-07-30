@@ -102,8 +102,9 @@ import {
 } from '../orgSecrets/crypto';
 import { mint } from '../orgSecrets/placeholder';
 import {
-  ALL_TRAFFIC, MAX_HEADERS_PER_HOST, MAX_RULE_HOSTS, PolicyCapError,
-  derivedRulesFor, derivedRulesForMany, effectivePolicy, freeHeaderFor, normalizeDomain,
+  MAX_HEADERS_PER_HOST, MAX_RULE_HOSTS, PolicyCapError,
+  derivedRulesFor, derivedRulesForMany, effectivePolicy, freeHeaderFor,
+  lockSandboxPolicy, normalizeDomain, policyGapsForBinding,
   storedPolicy, toHostPayload, unplacedBindings, withDerivedRules,
   type NetworkPolicy,
 } from './network';
@@ -428,50 +429,6 @@ async function liveBindingSandboxIds(tx: any, secretId: string): Promise<string[
 }
 
 /**
- * Bump `sandboxes.secrets_epoch` for every affected sandbox, in the SAME
- * transaction as the change that affected it. The host zeroizes and re-leases
- * on the next epoch it sees, so a revoked or rotated credential cannot survive
- * in an armed proxy.
- *
- * Incremented in SQL (`secrets_epoch + 1`), never read-modify-written in JS: two
- * concurrent unbinds on the same sandbox would otherwise both read N and both
- * write N+1, and a host that already saw N+1 would never re-lease.
- */
-/**
- * What is missing from `pol` before it can carry a credential for `allow`?
- *
- * Mirrors secretsPolicySupportsArming in
- * hosts/host-agent/cmd/host-agent/egresssecrets.go. The host re-checks all of
- * this and refuses to arm if it disagrees — that stays, because a validator
- * that only exists on one side of an RPC is one bug from being no validator.
- * This copy exists so the caller finds out at bind time, in words.
- *
- * `proxy` and the certificate authority are deliberately NOT listed: writing
- * the transform rule turns both on by itself, so demanding them up front would
- * refuse a bind we are about to make valid.
- */
-export function policyGapsForBinding(pol: NetworkPolicy | null, allow: string[]): string[] {
-  if (!pol) {
-    return ['this sandbox has no egress policy — set one with POST /v1/sandboxes/:id/network'];
-  }
-  const gaps: string[] = [];
-  if (!pol.deny.includes(ALL_TRAFFIC)) {
-    // Without this the policy is default-ALLOW, so the credential's host is
-    // reachable but so is everywhere else, and a domain allow-list means
-    // nothing. The host treats it the same way.
-    gaps.push(`the policy must deny '${ALL_TRAFFIC}' by default (add it to deny_out)`);
-  }
-  const domains = new Set(pol.domains.map((d) => d.toLowerCase()));
-  const absent = allow.filter((h) => !domains.has(h.toLowerCase()));
-  if (absent.length) {
-    // Reachability is the caller's to decide. Adding these silently would open
-    // egress they never asked us to open.
-    gaps.push(`add ${absent.join(', ')} to allow_out so the sandbox may reach ${absent.length > 1 ? 'them' : 'it'}`);
-  }
-  return gaps;
-}
-
-/**
  * The first host on `allow` where every one of this secret's `headers` is already
  * carrying another binding's placeholder — i.e. where this credential has nowhere
  * to land — or null when all of them have room.
@@ -521,25 +478,51 @@ function capRefusal(e: PolicyCapError): SecretInputError {
  * The ONE push helper for this file, used by bind, unbind and the arm-on-boot
  * path below, so all three ship the same bytes as the fresh-TAP replay does.
  * Returns false when the host did not accept it (or there was nothing to push).
+ *
+ * ── WHY THE READ IS INSIDE A LOCKED TRANSACTION ────────────────────────────
+ * The policy is NOT passed in. It is re-read here, under
+ * lockSandboxPolicy, together with the bindings it merges with — because every
+ * caller reaches this after its own transaction has already committed, and
+ * `sandboxes.metadata` can have changed since. A bind that pushed the policy it
+ * computed inside its transaction would hand the host a snapshot that a
+ * concurrent POST /v1/sandboxes/:id/network had already replaced, reverting the
+ * tenant's lockdown moments after the API reported it applied. Re-reading under
+ * the lock means whatever is pushed is what is committed.
+ *
+ * The lock is held across the host's apply, not just the read. Releasing it at
+ * the enqueue would only order the READS: two pushers could still have their
+ * commands executed by the host in the other order, and the loser's bytes are
+ * the ones left installed. Held, the next pusher cannot even read until this
+ * one's command has reached a terminal state.
  */
-async function pushEffectivePolicy(
-  sandboxId: string, hostId: string, pol: NetworkPolicy, waitMs: number,
-): Promise<boolean> {
-  const wire = await effectivePolicy(db, sandboxId, pol);
-  if (!wire) return false;
-  const cmdId = await enqueueHostCommand({
-    hostId, sandboxId, op: 'sandbox.egress_policy', payload: toHostPayload(sandboxId, wire),
+async function pushEffectivePolicy(sandboxId: string, waitMs: number): Promise<boolean> {
+  return db.transaction(async (tx): Promise<boolean> => {
+    await lockSandboxPolicy(tx, sandboxId);
+    const t = await policyTarget(tx, sandboxId);
+    // Re-checked under the lock: the pre-check every caller does is a cheap way
+    // to avoid opening a transaction for a sandbox that plainly has nothing to
+    // push, not a decision. A stop that landed in between must not be pushed to.
+    if (!t || t.deleted || t.state !== 'running' || !t.hostId || !t.pol) return false;
+    const wire = await effectivePolicy(tx, sandboxId, t.pol);
+    if (!wire) return false;
+    // Enqueued on `db`, NOT on `tx`: the host reads host_commands from its own
+    // connection, so a command inserted inside this transaction would be
+    // invisible until commit — and commit is what waits for it to run.
+    const cmdId = await enqueueHostCommand({
+      hostId: t.hostId, sandboxId, op: 'sandbox.egress_policy', payload: toHostPayload(sandboxId, wire),
+    });
+    if (waitMs <= 0) return true;
+    const cmd = await waitForCommand(cmdId, waitMs, 25);
+    return !!cmd && cmd.status !== 'failed';
   });
-  if (waitMs <= 0) return true;
-  const cmd = await waitForCommand(cmdId, waitMs, 25);
-  return !!cmd && cmd.status !== 'failed';
 }
 
-/** Fetch just enough of a sandbox row to push its policy. */
-async function policyTarget(sandboxId: string): Promise<
+/** Fetch just enough of a sandbox row to push its policy. Runs on the CALLER's
+ *  handle so the authoritative read can happen under the policy lock. */
+async function policyTarget(dbOrTx: any, sandboxId: string): Promise<
   { state: string; hostId: string | null; pol: NetworkPolicy | null; deleted: boolean } | null
 > {
-  const [row] = await db.select({
+  const [row] = await dbOrTx.select({
     state: sandboxes.state, hostId: sandboxes.hostId,
     metadata: sandboxes.metadata, deletedAt: sandboxes.deletedAt,
   }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
@@ -549,6 +532,11 @@ async function policyTarget(sandboxId: string): Promise<
     pol: storedPolicy(row as { metadata?: unknown }),
   };
 }
+
+/** How long a push holds the policy lock waiting for the host to confirm. Same
+ *  budget the request-path applies use: nftables ops are sub-50ms, but a
+ *  transform policy also mints a CA and imports it into the guest over vsock. */
+const POLICY_APPLY_WAIT_MS = 15_000;
 
 /**
  * How long, and how often, the arm-on-boot watcher waits for a sandbox to reach
@@ -585,12 +573,14 @@ function armWhenRunning(sandboxId: string): void {
   (async () => {
     const deadline = Date.now() + ARM_WATCH_MS;
     while (Date.now() < deadline) {
-      const t = await policyTarget(sandboxId);
+      const t = await policyTarget(db, sandboxId);
       if (!t || t.deleted || ARM_GIVE_UP_STATES.has(t.state)) return;
       if (t.state === 'running' && t.hostId && t.pol) {
-        // No wait: nobody is holding a request open on this, and the host
-        // re-checks arming on every policy apply anyway.
-        await pushEffectivePolicy(sandboxId, t.hostId, t.pol, 0);
+        // Waits for the host even though nobody is holding a request open on
+        // this: the wait is what keeps the policy lock held until the command
+        // has run, and releasing it at the enqueue would let a request-path
+        // apply overtake this one on the host and lose to it.
+        await pushEffectivePolicy(sandboxId, POLICY_APPLY_WAIT_MS);
         return;
       }
       await Bun.sleep(ARM_POLL_MS);
@@ -660,14 +650,24 @@ function repushBoundSandboxes(sandboxIds: readonly string[]): void {
   if (sandboxIds.length === 0) return;
   (async () => {
     for (const sandboxId of sandboxIds) {
-      const t = await policyTarget(sandboxId);
+      const t = await policyTarget(db, sandboxId);
       if (!t || t.deleted || t.state !== 'running' || !t.hostId || !t.pol) continue;
-      await pushEffectivePolicy(sandboxId, t.hostId, t.pol, 0)
+      await pushEffectivePolicy(sandboxId, POLICY_APPLY_WAIT_MS)
         .catch((e) => console.warn(`[secrets] re-push after a routing edit failed for ${sandboxId}: ${e?.message ?? e}`));
     }
   })().catch(() => {});
 }
 
+/**
+ * Bump `sandboxes.secrets_epoch` for every affected sandbox, in the SAME
+ * transaction as the change that affected it. The host zeroizes and re-leases
+ * on the next epoch it sees, so a revoked or rotated credential cannot survive
+ * in an armed proxy.
+ *
+ * Incremented in SQL (`secrets_epoch + 1`), never read-modify-written in JS: two
+ * concurrent unbinds on the same sandbox would otherwise both read N and both
+ * write N+1, and a host that already saw N+1 would never re-lease.
+ */
 async function bumpSecretsEpoch(tx: any, sandboxIds: string[]): Promise<void> {
   if (sandboxIds.length === 0) return;
   await tx.update(sandboxes)
@@ -814,6 +814,14 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
 
     const out = await db.transaction(async (tx) => {
+      // The policy lock FIRST, before any row lock, so the acquisition order is
+      // the same everywhere and no pair of these transactions can deadlock.
+      // Without it the gap check below reads `metadata` outside the serializer
+      // that POST /v1/sandboxes/:id/network holds: a policy edit committing in
+      // that window makes this bind pass a check against a policy that no longer
+      // exists, and the credential is attached to a sandbox the host will refuse
+      // to arm it on.
+      await lockSandboxPolicy(tx, sandboxId);
       // Lock the secret so a concurrent DELETE cannot land between the
       // existence check and the binding insert — a binding to an erased secret
       // is a lease request the host can never satisfy.
@@ -870,13 +878,14 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // point: there is one derivation, and this is a use of it, so the policy the
       // host is about to enforce is the same policy the next start will replay.
       //
-      // Throwing on an over-cap merge (rather than returning a kind) is what rolls
-      // the insert back — a bind that would produce a policy egresspolicy.Parse
+      // The result is DISCARDED — the push below re-derives it under the policy
+      // lock, on committed rows. What this call is for is the refusal: throwing
+      // on an over-cap merge (rather than returning a kind) is what rolls the
+      // insert back, and a bind that would produce a policy egresspolicy.Parse
       // rejects must leave no row behind, because that policy failing to apply
       // fails every subsequent start of the sandbox.
-      let nextPol: NetworkPolicy;
       try {
-        nextPol = (await effectivePolicy(tx, sandboxId, pol))!;
+        await effectivePolicy(tx, sandboxId, pol);
       } catch (e: any) {
         if (e instanceof PolicyCapError) throw capRefusal(e);
         throw e;
@@ -884,7 +893,7 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
       return {
         kind: 'ok' as const, secret: sec, binding: created as BindingRow,
-        policy: nextPol, hostId: sbx.hostId, state: sbx.state,
+        hostId: sbx.hostId, state: sbx.state,
       };
     });
 
@@ -920,17 +929,15 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Push the merged policy to the host. A running sandbox must be enforcing it
     // before the bind is reported as done; otherwise the caller is told a
     // credential is attached while the datapath still knows nothing about it.
+    //
+    // Through the shared helper rather than pushing `out.policy` (the merge
+    // computed inside the transaction above): the transaction has COMMITTED by
+    // now, so the tenant half of that snapshot may already be stale. The helper
+    // re-reads the stored policy under the policy lock and merges the same
+    // derived rules onto whatever is committed, so a bind can never re-install a
+    // policy a concurrent lockdown has replaced.
     if (out.state === 'running' && out.hostId) {
-      let applied = false;
-      try {
-        const cmdId = await enqueueHostCommand({
-          hostId: out.hostId, sandboxId,
-          op: 'sandbox.egress_policy',
-          payload: toHostPayload(sandboxId, out.policy),
-        });
-        const cmd = await waitForCommand(cmdId, 15_000, 25);
-        applied = !!cmd && cmd.status !== 'failed';
-      } catch { applied = false; }
+      const applied = await pushEffectivePolicy(sandboxId, POLICY_APPLY_WAIT_MS).catch(() => false);
 
       if (!applied) {
         // Undo, so a caller never holds a binding the datapath is not carrying.
@@ -1000,9 +1007,9 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Best-effort, and not a reason to fail the unbind: the revoke has already
     // happened and the security-relevant half (the credential is gone) is done.
     let warning: string | undefined;
-    const t = await policyTarget(out.sandboxId);
+    const t = await policyTarget(db, out.sandboxId);
     if (t && !t.deleted && t.state === 'running' && t.hostId && t.pol) {
-      const ok = await pushEffectivePolicy(out.sandboxId, t.hostId, t.pol, 15_000)
+      const ok = await pushEffectivePolicy(out.sandboxId, POLICY_APPLY_WAIT_MS)
         .catch(() => false);
       if (!ok) {
         warning = 'the credential is revoked, but the host did not accept the updated egress policy — '
@@ -1316,6 +1323,22 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return { sec, affected };
     });
     if (!out) return notFound(c);
+
+    // Delete needs the re-push exactly as much as unbind does, and for exactly
+    // the same reason: the epoch bump revokes the LEASE, but the applied policy
+    // on the host still carries this secret's `pt_secret_…` placeholder in a
+    // transform rule. The proxy reads a placeholder-shaped header value as "this
+    // request WOULD have carried a credential" and, with nothing left to resolve
+    // it against, fails the request CLOSED (egressproxy.go). So a delete that
+    // does not re-push 503s every HTTPS request from every bound sandbox to that
+    // hostname until the sandbox restarts — and unlike unbind, there is no
+    // remaining binding anyone could remove to clear it.
+    //
+    // Placed here for the same reason as the routing edit's re-push: after the
+    // transaction commits, so the derive reads the revoked rows, and unawaited,
+    // because the deletion is done either way and every fresh-TAP transition
+    // replays the same derivation for a host that is unreachable right now.
+    repushBoundSandboxes(out.affected);
 
     await audit(c, 'secret.delete', {
       resourceType: 'secret', resourceId: id, sync: true,

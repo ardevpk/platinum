@@ -8,7 +8,8 @@ import { egressCidrList } from './egressCidr';
 import { createHash } from 'node:crypto';
 import {
   normalizeNetwork, policyFromLegacy, toHostPayload, toPublicView,
-  storedPolicy, inheritedNetworkMetadata, effectivePolicy, PolicyCapError,
+  storedPolicy, inheritedNetworkMetadata, effectivePolicy, effectivePolicyForApply,
+  lockSandboxPolicy, PolicyCapError,
   type NetworkPolicy,
 } from './network';
 import { db } from '../db/client';
@@ -323,64 +324,129 @@ function hostSupportsPolicy(hostMetadata: unknown, policy: NetworkPolicy): boole
  * CIDRs cannot silently disarm a bound credential — which it did, permanently,
  * with no way for the caller to restore it: the placeholder is never returned by
  * any endpoint, so nobody outside the control plane can author that rule.
+ *
+ * ── THE WHOLE SEQUENCE RUNS UNDER ONE POLICY LOCK ──────────────────────────
+ * Read, push, wait, write. It used to run unlocked, which made the ordering
+ * paragraph above true only of THIS request and false of the system: any other
+ * pusher that read `sandboxes.metadata` during the ~15s host round trip
+ * (a bind's post-commit push, an unbind, the arm-on-boot watcher, a routing
+ * edit's re-push) re-derived from the policy this call was in the middle of
+ * REPLACING, and handed the host the older, looser one — after the new one had
+ * been applied. The caller got 200 {ok:true}, the row stored the lockdown, and
+ * the datapath stayed open. That is a security control failing OPEN while
+ * reporting success, so the lock is held all the way through the host's confirm
+ * rather than released at the enqueue: see lockSandboxPolicy for why ordering
+ * the reads alone is not enough.
+ *
+ * The metadata write is a jsonb MERGE, not a whole-object overwrite. The object
+ * being written was read at the top of this function; storing it wholesale
+ * silently reverted anything else committed to that row in between, and
+ * `metadata.revoked_generations` — bumped by DELETE /:id/expose/:port to kill a
+ * leaked preview-URL token — is one of them. Losing that bump makes a revoked
+ * token valid again.
  */
 async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Promise<
   { ok: true; wire: NetworkPolicy; warning?: string } | { ok: false; response: Response }
 > {
-  const { sbx } = await loadSbx(c);
-  if (!sbx || sbx.deletedAt) {
-    return { ok: false, response: err(c, 404, 'sandbox_not_found', 'sandbox not found') };
-  }
-  if (sbx.state !== 'running') {
-    return { ok: false, response: c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409) };
-  }
-  // Refuse rather than clamp: a policy over a host ceiling is rejected wholesale
-  // by egresspolicy.Parse, which would take the sandbox's entire nft chain with
-  // it. Naming the cap here is the only place a caller can act on it.
-  let wire: NetworkPolicy;
-  try {
-    wire = (await effectivePolicy(db, id, policy)) ?? policy;
-  } catch (e: any) {
-    if (e instanceof PolicyCapError) {
-      return { ok: false, response: c.json({
-        error: `${e.message} — unbind a secret from this sandbox, or move the transform to another host`,
-        code: 'policy_header_limit', cap: e.cap, limit: e.limit, host: e.host ?? null,
-      }, 409) };
+  const auth = c.get('auth');
+  return db.transaction(async (tx): Promise<
+    { ok: true; wire: NetworkPolicy; warning?: string } | { ok: false; response: Response }
+  > => {
+    await lockSandboxPolicy(tx, id);
+
+    // Re-read on the locked handle rather than through loadSbx: loadSbx is a
+    // plain autocommit SELECT, and `metadata` is the exact field a concurrent
+    // pusher is racing us for. Same predicate, so the org scoping is identical.
+    const [sbx] = await tx.select().from(sandboxes)
+      .where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1);
+    if (!sbx || sbx.deletedAt) {
+      return { ok: false, response: err(c, 404, 'sandbox_not_found', 'sandbox not found') };
     }
-    throw e;
-  }
-  const cmdId = await enqueueHostCommand({
-    hostId: sbx.hostId!, sandboxId: id,
-    op: 'sandbox.egress_policy',
-    payload: toHostPayload(id, wire),
+    if (sbx.state !== 'running') {
+      return { ok: false, response: c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409) };
+    }
+
+    // The wire policy, and the answer to a question a REPLACE has to ask that a
+    // read does not: would this policy leave an already-attached credential
+    // unarmable? The host's arming condition is the same one bind checks (a
+    // default-deny, and the secret's hostnames reachable), and its answer to a
+    // policy that fails it is to refuse the sandbox's WHOLE lease — while the
+    // derived transform rule still writes the placeholder, so every HTTPS
+    // request to that hostname 503s indefinitely with nothing pointing back at
+    // the edit that did it.
+    //
+    // Bind checked this; neither policy surface did. So a principal holding only
+    // `sandboxes:write` — a plain org member, or the `sandbox:<id>`-scoped key
+    // handed to the agent INSIDE the box — could POST
+    // {"allow_internet_access": true} and permanently disarm a credential that
+    // only an org owner or admin was allowed to attach. Refused, with the same
+    // actionable body bind returns.
+    //
+    // Refuse rather than clamp on the cap for the same reason: a policy over a
+    // host ceiling is rejected wholesale by egresspolicy.Parse, which would take
+    // the sandbox's entire nft chain with it. Naming the cap here is the only
+    // place a caller can act on it.
+    let wire: NetworkPolicy;
+    try {
+      const merged = await effectivePolicyForApply(tx, id, policy);
+      if (!merged.ok) {
+        return { ok: false, response: c.json({
+          error: `this sandbox holds ${merged.bindings} org-secret binding(s) and this policy cannot carry `
+            + `${merged.bindings > 1 ? 'them' : 'it'}: ${merged.missing.join('; ')}. Unbind first if that is what you meant.`,
+          code: 'policy_cannot_carry_secret',
+          required: merged.missing,
+          secret_allow: merged.hosts,
+        }, 409) };
+      }
+      wire = merged.wire;
+    } catch (e: any) {
+      if (e instanceof PolicyCapError) {
+        return { ok: false, response: c.json({
+          error: `${e.message} — unbind a secret from this sandbox, or move the transform to another host`,
+          code: 'policy_header_limit', cap: e.cap, limit: e.limit, host: e.host ?? null,
+        }, 409) };
+      }
+      throw e;
+    }
+    // Enqueued on `db`, NOT on `tx`: the host reads host_commands from its own
+    // connection, so a command inserted inside this transaction stays invisible
+    // until commit — and the commit is what waits for the command to run.
+    const cmdId = await enqueueHostCommand({
+      hostId: sbx.hostId!, sandboxId: id,
+      op: 'sandbox.egress_policy',
+      payload: toHostPayload(id, wire),
+    });
+    // nftables ops are sub-50ms; the extra budget covers a transform policy, which
+    // also mints a certificate authority and imports it into the guest over vsock.
+    const cmd = await waitForCommand(cmdId, 15_000, 25);
+    if (!cmd) return { ok: false, response: c.json({ error: 'apply timed out', code: 'network_apply_timeout' }, 504) };
+    if (cmd.status === 'failed') {
+      return { ok: false, response: c.json({ error: 'apply failed', code: 'network_apply_failed', detail: cmd.errorMessage }, 500) };
+    }
+    // The host echoes the wire version it actually enforced. A host-agent that
+    // predates domain filtering understands only {mode, cidrs} and applies the
+    // conservative approximation — never weaker, but a caller who asked for
+    // hostname rules deserves to be told they did not land rather than believe
+    // they did.
+    let warning: string | undefined;
+    const appliedV = Number((cmd.result as any)?.v ?? 1);
+    // Judged on the WIRE policy, not the stored one: a derived transform rule needs
+    // a v2 host exactly as much as a tenant-authored one does.
+    if (appliedV < 2 && (wire.domains.length > 0 || wire.rules.length > 0)) {
+      warning = "this sandbox's host has not been upgraded for domain rules or transforms; "
+        + 'the CIDR part of the policy is in force and everything else is denied';
+    }
+    // `metadata || {"network": …}` rather than a whole-object SET: the merge is
+    // evaluated by Postgres against the row as it is NOW, so every key this
+    // request never looked at survives. The pre-existing `egress` shape is still
+    // dropped — keeping a stale metadata.egress next to a fresh metadata.network
+    // would give storedPolicy() two answers.
+    const stored = JSON.stringify({ network: { ...policy, applied_at: new Date().toISOString() } });
+    await tx.update(sandboxes)
+      .set({ metadata: sqlExpr`(coalesce(${sandboxes.metadata}, '{}'::jsonb) - 'egress') || ${stored}::jsonb` })
+      .where(eq(sandboxes.id, id));
+    return { ok: true, wire, warning };
   });
-  // nftables ops are sub-50ms; the extra budget covers a transform policy, which
-  // also mints a certificate authority and imports it into the guest over vsock.
-  const cmd = await waitForCommand(cmdId, 15_000, 25);
-  if (!cmd) return { ok: false, response: c.json({ error: 'apply timed out', code: 'network_apply_timeout' }, 504) };
-  if (cmd.status === 'failed') {
-    return { ok: false, response: c.json({ error: 'apply failed', code: 'network_apply_failed', detail: cmd.errorMessage }, 500) };
-  }
-  // The host echoes the wire version it actually enforced. A host-agent that
-  // predates domain filtering understands only {mode, cidrs} and applies the
-  // conservative approximation — never weaker, but a caller who asked for
-  // hostname rules deserves to be told they did not land rather than believe
-  // they did.
-  let warning: string | undefined;
-  const appliedV = Number((cmd.result as any)?.v ?? 1);
-  // Judged on the WIRE policy, not the stored one: a derived transform rule needs
-  // a v2 host exactly as much as a tenant-authored one does.
-  if (appliedV < 2 && (wire.domains.length > 0 || wire.rules.length > 0)) {
-    warning = "this sandbox's host has not been upgraded for domain rules or transforms; "
-      + 'the CIDR part of the policy is in force and everything else is denied';
-  }
-  const meta = { ...((sbx.metadata ?? {}) as Record<string, unknown>) };
-  meta.network = { ...policy, applied_at: new Date().toISOString() };
-  // The pre-existing shape is dropped: keeping a stale metadata.egress next to a
-  // fresh metadata.network would give storedPolicy() two answers.
-  delete (meta as any).egress;
-  await db.update(sandboxes).set({ metadata: meta }).where(eq(sandboxes.id, id));
-  return { ok: true, wire, warning };
 }
 
 // Shell-escape a string into single-quoted bash form. Used by /files/find,
@@ -3695,16 +3761,40 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     const ports = (sbx.exposedPorts ?? []).filter((p: number) => p !== port);
-    const meta = (sbx.metadata ?? {}) as any;
     // Bump the generation BEFORE deleting so a future re-expose carries the
     // incremented value forward — that's how we make leaked tokens 401 even
     // after the user re-exposes the same port. Stash it in a sibling
     // structure so the metadata.exposures lookup-by-port still finds it.
-    meta.revoked_generations = meta.revoked_generations ?? {};
-    const prevGen = meta.exposures?.[String(port)]?.generation ?? 0;
-    meta.revoked_generations[String(port)] = prevGen + 1;
-    if (meta.exposures) delete meta.exposures[String(port)];
-    await db.update(sandboxes).set({ exposedPorts: ports, metadata: meta }).where(eq(sandboxes.id, id));
+    //
+    // Computed in SQL against the row as it is NOW, and merged with `||` instead
+    // of writing back the whole `metadata` object this handler loaded. A
+    // read-modify-write here reverts anything else committed to the row in the
+    // meantime — POST /:id/network's `network` key most of all, since that one
+    // holds the row open for a ~15s host round trip — and a revocation that
+    // loses its own bump is a leaked preview-URL token that starts working
+    // again. GREATEST keeps the counter monotonic, so two concurrent revokes of
+    // the same port cannot lower it either.
+    //
+    // EVERY occurrence of the port key carries an explicit ::text cast.
+    // jsonb_build_object is variadic "any" and `#-` / `#>>` take text[], so an
+    // uncast bind parameter leaves Postgres nothing to infer from and the
+    // statement dies at PARSE time with "could not determine data type of
+    // parameter $n" — i.e. every revocation 500s. A test that inspects the
+    // rendered SQL cannot see that; only executing it can.
+    const key = String(port);
+    await db.update(sandboxes).set({
+      exposedPorts: ports,
+      metadata: sqlExpr`
+        (coalesce(${sandboxes.metadata}, '{}'::jsonb) #- ARRAY['exposures', ${key}::text])
+        || jsonb_build_object(
+             'revoked_generations',
+             coalesce(${sandboxes.metadata} -> 'revoked_generations', '{}'::jsonb)
+               || jsonb_build_object(${key}::text, greatest(
+                    coalesce((${sandboxes.metadata} #>> ARRAY['revoked_generations', ${key}::text])::int, 0),
+                    coalesce((${sandboxes.metadata} #>> ARRAY['exposures', ${key}::text, 'generation'])::int, 0) + 1
+                  ))
+           )`,
+    }).where(eq(sandboxes.id, id));
     await audit(auth, 'sandbox.unexpose', id, c);
     return c.json({ ok: true, id, port, remaining: ports });
   })

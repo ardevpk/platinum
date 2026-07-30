@@ -14,6 +14,7 @@ import {
   storedPolicy, egressPayload, inheritedNetworkMetadata, toHostPayload,
   deriveRules, withDerivedRules, freeHeaderFor, unplacedBindings, PolicyCapError,
   MAX_HEADERS_PER_HOST, MAX_RULE_HOSTS,
+  REDACTED_SECRET_HEADER, boundSecretHosts, policyGapsForBinding, effectivePolicyForApply,
 } from './network';
 
 /** A db handle that answers the two selects the derive issues. `bindings` are
@@ -298,6 +299,129 @@ describe('read-back view', () => {
     expect(view.allow_out).toEqual(['1.1.1.1/32', 'api.example.com']);
     expect(view.deny_out).toEqual([ALL_TRAFFIC]);
     expect(view.rules).toEqual({ 'api.example.com': [{ transform: { headers: { 'X-H': 'v' } } }] });
+  });
+
+  // ── the placeholder never leaves through the read path ────────────────────
+  // A placeholder is a BEARER CAPABILITY for its sandbox. Every other surface
+  // already withholds it (publicBinding omits it, orgSecrets/lease.ts refuses to
+  // put one in an audit row); the read-back rendered r.headers verbatim, so a
+  // `sandboxes:read` key — including the sandbox-scoped key inside the guest —
+  // could read which credential lands in which header on which host.
+  const PH = 'pt_secret_ABCDEFGHJKMNPQRSTVWXYZ0123';
+
+  test('a CP-derived header value is REDACTED, host and header name kept', () => {
+    const p = withDerivedRules(
+      ok({ network: { allowOut: ['api.stripe.com'], denyOut: [ALL_TRAFFIC] } }),
+      [{ host: 'api.stripe.com', headers: { authorization: PH } }],
+    )!;
+    const view = toPublicView(p);
+    expect(JSON.stringify(view)).not.toContain('pt_secret_');
+    expect(view.rules).toEqual({
+      // The rule genuinely IS in force, so hiding it entirely would report a
+      // policy the sandbox is not running. Only the token is withheld.
+      'api.stripe.com': [{ transform: { headers: { authorization: REDACTED_SECRET_HEADER } } }],
+    });
+    expect(view.proxy).toBe(true);
+  });
+
+  test('a tenant header on the same host is untouched, and only the placeholder goes', () => {
+    const p = withDerivedRules(
+      ok({ network: {
+        allowOut: ['api.stripe.com'], denyOut: [ALL_TRAFFIC],
+        rules: { 'api.stripe.com': [{ transform: { headers: { 'X-Trace': 'on' } } }] },
+      } }),
+      [{ host: 'api.stripe.com', headers: { authorization: PH } }],
+    )!;
+    const headers = (toPublicView(p).rules as any)['api.stripe.com'][0].transform.headers;
+    expect(headers).toEqual({ 'X-Trace': 'on', authorization: REDACTED_SECRET_HEADER });
+  });
+
+  test('a value that merely LOOKS like a token is left alone (the match is exact)', () => {
+    const p = ok({ network: { rules: { 'a.com': [{ transform: { headers: {
+      'X-A': 'pt_secret_TOO_SHORT', 'X-B': `${PH}x`, 'X-C': `bearer ${PH}`,
+    } } }] } } });
+    const headers = (toPublicView(p).rules as any)['a.com'][0].transform.headers;
+    expect(headers).toEqual({ 'X-A': 'pt_secret_TOO_SHORT', 'X-B': `${PH}x`, 'X-C': `bearer ${PH}` });
+  });
+
+  test('a policy with no placeholder anywhere renders its headers by identity', () => {
+    // The common case allocates nothing: redaction must not become a per-read
+    // copy of every rule on every sandbox.
+    const p = ok({ network: { rules: { 'a.com': [{ transform: { headers: { 'X-H': 'v' } } }] } } });
+    expect((toPublicView(p).rules as any)['a.com'][0].transform.headers).toBe(p.rules[0].headers);
+  });
+});
+
+// ── a policy REPLACE must not disarm an attached credential ─────────────────
+//
+// policyGapsForBinding is the host's own arming condition
+// (secretsPolicySupportsArming). It had exactly one caller — bind — so a policy
+// edit could silently take the default-deny or the hostname away from a live
+// binding: the host then refuses the sandbox's whole lease while the derived
+// rule still writes the placeholder, and every request to that host 503s
+// forever.
+
+describe('effectivePolicyForApply', () => {
+  const CARRYING = ok({ network: { allowOut: ['api.stripe.com'], denyOut: [ALL_TRAFFIC] } });
+  const BINDING = [{ id: 'sb_1', sandboxId: 'sbx_1', secretId: 'sec_1', placeholder: 'pt_secret_A' }];
+  const SECRET = [{ id: 'sec_1', allow: ['api.stripe.com'], headers: ['authorization'] }];
+
+  test('no bindings: the policy passes through and costs ONE read', async () => {
+    let asked = 0;
+    const counting = { select: () => { asked++; return fakeDb().select(); } };
+    const r = await effectivePolicyForApply(counting, 'sbx_1', CARRYING);
+    expect(r.ok).toBe(true);
+    expect((r as any).wire).toBe(CARRYING);       // by identity: nothing to merge
+    // The bindings read short-circuits the secrets read, exactly as
+    // effectivePolicy does — the gate must not cost the 99% case a query.
+    expect(asked).toBe(1);
+  });
+
+  test('a carrying policy merges the derived rule in', async () => {
+    const r = await effectivePolicyForApply(fakeDb(BINDING, SECRET), 'sbx_1', CARRYING);
+    expect(r.ok).toBe(true);
+    expect((r as any).wire.rules).toEqual([{ host: 'api.stripe.com', headers: { authorization: 'pt_secret_A' } }]);
+  });
+
+  test('dropping the default-deny is REFUSED while a binding is attached', async () => {
+    // Exactly what POST /:id/network {"allow_internet_access": true} produces.
+    const open = ok({ allowInternetAccess: true });
+    const r = await effectivePolicyForApply(fakeDb(BINDING, SECRET), 'sbx_1', open);
+    expect(r.ok).toBe(false);
+    const bad = r as Exclude<typeof r, { ok: true }>;
+    expect(bad.bindings).toBe(1);
+    expect(bad.hosts).toEqual(['api.stripe.com']);
+    expect(bad.missing.join(' ')).toContain(ALL_TRAFFIC);
+    expect(bad.missing.join(' ')).toContain('api.stripe.com');
+  });
+
+  test('keeping the deny but dropping the hostname is refused too', async () => {
+    const elsewhere = ok({ network: { allowOut: ['api.openai.com'], denyOut: [ALL_TRAFFIC] } });
+    const r = await effectivePolicyForApply(fakeDb(BINDING, SECRET), 'sbx_1', elsewhere);
+    expect(r.ok).toBe(false);
+    expect((r as any).missing.join(' ')).toContain('api.stripe.com');
+    expect((r as any).missing.join(' ')).not.toContain(ALL_TRAFFIC);
+  });
+
+  test('a binding whose secret is deleted imposes nothing (the lease drops it too)', async () => {
+    const r = await effectivePolicyForApply(fakeDb(BINDING, []), 'sbx_1', ok({ allowInternetAccess: true }));
+    expect(r.ok).toBe(true);
+  });
+
+  test('boundSecretHosts unions and lowercases, and ignores unbound secrets', () => {
+    expect(boundSecretHosts({
+      rules: [],
+      bindings: [{ id: 'sb_1', secretId: 'sec_1', placeholder: 'pt_secret_A' }],
+      secrets: [
+        { id: 'sec_1', allow: ['API.Stripe.com', 'files.stripe.com'], headers: ['authorization'] },
+        { id: 'sec_other', allow: ['nope.example.com'], headers: ['authorization'] },
+      ],
+    })).toEqual(['api.stripe.com', 'files.stripe.com']);
+  });
+
+  test('policyGapsForBinding names the missing piece, and nothing when there is none', () => {
+    expect(policyGapsForBinding(CARRYING, ['api.stripe.com'])).toEqual([]);
+    expect(policyGapsForBinding(null, ['api.stripe.com'])[0]).toContain('/network');
   });
 });
 
