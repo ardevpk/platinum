@@ -755,7 +755,7 @@ describe('CP-owned transform values are not tenant-writable', () => {
   test('a row poisoned before the input gate heals on read', () => {
     const poisoned = {
       metadata: { network: {
-        v: 2, deny: ['0.0.0.0/0'], allow: [], domains: ['api.github.com'], allowDns: [], proxy: true,
+        v: 2 as const, deny: ['0.0.0.0/0'], allow: [], domains: ['api.github.com'], allowDns: [], proxy: true,
         rules: [{ host: 'api.github.com', headers: { authorization: REDACTED_SECRET_HEADER, 'x-trace': 'on' } }],
       } },
     };
@@ -765,7 +765,7 @@ describe('CP-owned transform values are not tenant-writable', () => {
   test('a rule left with no headers is dropped, not pushed as an empty transform', () => {
     const poisoned = {
       metadata: { network: {
-        v: 2, deny: ['0.0.0.0/0'], allow: [], domains: ['api.github.com'], allowDns: [], proxy: true,
+        v: 2 as const, deny: ['0.0.0.0/0'], allow: [], domains: ['api.github.com'], allowDns: [], proxy: true,
         rules: [{ host: 'api.github.com', headers: { authorization: REDACTED_SECRET_HEADER } }],
       } },
     };
@@ -774,7 +774,7 @@ describe('CP-owned transform values are not tenant-writable', () => {
 
   test('a clean stored policy is returned by identity (no allocation)', () => {
     const net = {
-      v: 2, deny: ['0.0.0.0/0'], allow: [], domains: [], allowDns: [], proxy: false,
+      v: 2 as const, deny: ['0.0.0.0/0'], allow: [], domains: [], allowDns: [], proxy: false,
       rules: [{ host: 'a.com', headers: { 'x-trace': 'on' } }],
     };
     expect(storedPolicy({ metadata: { network: net } })).toBe(net);
