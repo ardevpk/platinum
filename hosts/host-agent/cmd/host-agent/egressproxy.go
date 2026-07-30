@@ -838,8 +838,18 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		if cur != nil {
 			sticky = cur
 		}
+		// Request/response hygiene keys off the APPLIED POLICY, not off the live
+		// armed set. Gating it on `sticky != nil` left a window on every boot,
+		// every rotation and every anti-spoof flap in which a sandbox whose
+		// policy carries a placeholder ran with Upgrade un-stripped, 1xx/101
+		// un-refused and the response guard off — and a 101 taken there is
+		// handed to splice() for its whole lifetime, so it outlives the arming
+		// that was supposed to start protecting it. handleTLS already decides
+		// TERMINATION from this same static flag; these three have to agree
+		// with it or termination buys nothing.
+		hygiene := sticky != nil || ent.carriesPlaceholder
 		wantsContinue := false
-		if sticky != nil {
+		if hygiene {
 			wantsContinue = sanitizeArmedRequest(req)
 		}
 		substituted, unresolved := cur.substituteRequest(req, headers, host, port, pinnedHost)
@@ -949,7 +959,7 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 			closeUp()
 			return
 		}
-		resp, err := readFinalResponse(bw, upBr, req, sticky != nil)
+		resp, err := readFinalResponse(bw, upBr, req, hygiene)
 		if err != nil {
 			closeUp()
 			// Fixed text, for the reason above the dial: http.ReadResponse
@@ -970,7 +980,7 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 			writeProxyError(bw, http.StatusBadGateway, msg)
 			return
 		}
-		if sticky != nil {
+		if hygiene {
 			if gerr := armedResponseGuard(resp); gerr != nil {
 				// The body may be arbitrarily large and we are refusing before
 				// reading it, so this connection cannot be reused in either
@@ -995,7 +1005,10 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 				writeProxyError(bw, http.StatusBadGateway, msg)
 				return
 			}
-			if serr := sticky.scrubResponse(resp, req); serr != nil {
+			// Guarded on `sticky`, unlike the checks above: scrubbing needs
+			// values to scrub, and pre-arm there are none. The guard and the
+			// request sanitiser are refusals and apply either way.
+			if serr := scrubIfArmed(sticky, resp, req); serr != nil {
 				// onEcho=block, caught in a header. Nothing has been written to
 				// the guest yet, so this can still be a clean refusal. Same
 				// close order, same reason.
@@ -1411,6 +1424,39 @@ func spliceWithin(a, b net.Conn, idle time.Duration, hardStop time.Time) {
 // mismatches always log: they are the ones an operator needs to see, and they
 // are rare by construction.
 var proxyVerbose = strings.EqualFold(strings.TrimSpace(os.Getenv("PT_EGRESS_PROXY_LOG")), "all")
+
+// scrubIfArmed applies response scrubbing when a lease is actually armed. A
+// sandbox whose policy carries a placeholder but whose lease has not arrived
+// still gets every REFUSAL (Upgrade stripped, 1xx/101/206/304 and non-identity
+// encodings refused) — there is simply no credential in memory to scrub for
+// yet, and calling through a nil armed set would panic.
+// closeSplicesFor drops every connection this sandbox currently holds open
+// through splice(), returning how many. Used by the arming path: a connection
+// admitted before the sandbox had a credential was never HTTP-parsed, so it can
+// neither be scrubbed nor upgraded in place — the only way to bring it under
+// the armed rules is to end it.
+func closeSplicesFor(sandboxID string) int {
+	proxyReg.RLock()
+	var ent *proxyEntry
+	for _, e := range proxyReg.byIP {
+		if e.sandboxID == sandboxID {
+			ent = e
+			break
+		}
+	}
+	proxyReg.RUnlock()
+	if ent == nil {
+		return 0
+	}
+	return ent.live.closeAll()
+}
+
+func scrubIfArmed(a *armedSet, resp *http.Response, req *http.Request) error {
+	if a == nil {
+		return nil
+	}
+	return a.scrubResponse(resp, req)
+}
 
 func proxyLog(ent *proxyEntry, event, host string, dst netip.AddrPort, detail string) {
 	switch event {
