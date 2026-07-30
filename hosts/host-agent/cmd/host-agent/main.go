@@ -2094,6 +2094,31 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = fmt.Sprintf("archive tar: %v: %s", err, string(out))
 			break
 		}
+		// The source jaildir is deleted below, so this tarball becomes the ONLY
+		// copy of a customer's sandbox. Prove it is readable BEFORE that.
+		//
+		// tar's exit code is not enough, and neither is `zstd -t`: zstd verifies
+		// the COMPRESSED FRAME, not the tar inside it. A short tar compressed
+		// faithfully passes `zstd -t` and fails only years later, on restore.
+		// That is not hypothetical — prod 2026-07-27, a Kortix sandbox:
+		//     unarchive tar: exit status 2: tar: Unexpected EOF in archive
+		// The S3 object was intact (8.5 GB, 127-part multipart, no upload error);
+		// the tar inside it was short. The source was long gone, so the customer's
+		// data went with it.
+		//
+		// Listing the archive is the cheapest check that actually reads the tar
+		// structure and so sees a missing end-of-archive marker. Measured on this
+		// hardware with 2 GiB of incompressible data: create 1.79s, `zstd -t`
+		// 0.54s, this 1.32s. Paying ~74% of the create cost to never silently
+		// destroy a sandbox is not a close call.
+		if verr := verifyArchiveReadable(archPath); verr != nil {
+			errMsg = fmt.Sprintf("archive verify: %v", verr)
+			// Deliberately NOT removing archPath: a corrupt tarball is still
+			// evidence, and the staging sweep only reclaims one whose bytes are
+			// provably safe elsewhere. The source jaildir is untouched, so the
+			// sandbox is recoverable — a retry re-tars it.
+			break
+		}
 		fi, _ := os.Stat(archPath)
 		var s3Key string
 		var s3ETag string
@@ -2103,6 +2128,12 @@ func handle(ctx context.Context, c hostCommand) {
 			etag, n, uerr := s3Client.Upload(context.Background(), archPath, s3Key)
 			if uerr != nil {
 				errMsg = fmt.Sprintf("archive s3 upload: %v", uerr)
+				break
+			}
+			// A short PUT that still returns 200 would leave S3 holding less than
+			// we verified. Compare against the file we actually checked.
+			if fi != nil && n != fi.Size() {
+				errMsg = fmt.Sprintf("archive s3 upload: wrote %d bytes, local archive is %d", n, fi.Size())
 				break
 			}
 			s3ETag = etag
@@ -3669,6 +3700,22 @@ func watchCHByPid(sandboxID string, pid int, epoch uint64) {
 func findCHPidForSock(apiSock string) int {
 	pid, _ := chPidForSock(apiSock)
 	return pid
+}
+
+// verifyArchiveReadable streams the archive through tar's lister. It reads the
+// tar structure end to end, so a truncated member or a missing end-of-archive
+// marker fails here rather than on a customer's restore months later.
+//
+// Nothing is extracted and nothing is buffered: `tar -t` discards names to
+// /dev/null, so cost is one decompress pass at idle priority.
+func verifyArchiveReadable(archPath string) error {
+	cmd := exec.Command("nice", "-n", "19", "ionice", "-c", "3",
+		"sh", "-c", "zstd -dc -- \"$1\" | tar -tf - > /dev/null", "sh", archPath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 // releaseDeadVM — shared cleanup when a CH dies unexpectedly (child OR recovered).
