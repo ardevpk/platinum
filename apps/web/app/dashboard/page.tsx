@@ -278,21 +278,20 @@ function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
   );
 }
 // Right-side sliding drawer — the standard surface for create/edit flows.
-// Slides in on the iOS/Vaul sheet curve (see .drawer-* in globals.css). Handles
-// its own enter (next-frame) + exit (slide out, THEN unmount) so the parent just
-// mounts/unmounts <Drawer> on an `open` flag; `onClose` fires after the slide-out
-// finishes. Esc + backdrop-click close; body scroll is locked while open.
+// Slides in on the iOS/Vaul sheet curve (see .drawer-* in globals.css). The enter
+// is entirely CSS's; this handles the exit (slide out, THEN unmount) so the parent
+// just mounts/unmounts <Drawer> on an `open` flag; `onClose` fires after the
+// slide-out finishes. Esc + backdrop-click close; body scroll locked while open.
 function Drawer({ title, subtitle, onClose, children, footer, width, flush }) {
-  const [shown, setShown] = useState(false);
-  const closing = useRef(false);
-  useEffect(() => {
-    const id = requestAnimationFrame(() => setShown(true));
-    return () => cancelAnimationFrame(id);
-  }, []);
+  // Only the EXIT is state-driven. A mounted panel is already in its open
+  // position (see .drawer-panel in globals.css) and animates itself in, so
+  // nothing about reaching the drawer depends on a frame being scheduled.
+  const [closing, setClosing] = useState(false);
+  const closed = useRef(false);
   const close = useCallback(() => {
-    if (closing.current) return;
-    closing.current = true;
-    setShown(false);
+    if (closed.current) return;
+    closed.current = true;
+    setClosing(true);
     setTimeout(() => onClose?.(), 480);   // matches the .drawer-* transition
   }, [onClose]);
   useEffect(() => {
@@ -303,9 +302,9 @@ function Drawer({ title, subtitle, onClose, children, footer, width, flush }) {
     return () => { document.removeEventListener('keydown', onKey); document.body.style.overflow = prev; };
   }, [close]);
   return h(React.Fragment, null,
-    h('div', { className: `drawer-backdrop ${shown ? 'drawer-in' : ''}`, onClick: close }),
+    h('div', { className: `drawer-backdrop ${closing ? 'drawer-out' : ''}`, onClick: close }),
     h('div', {
-      className: `drawer-panel ${shown ? 'drawer-in' : ''}`,
+      className: `drawer-panel ${closing ? 'drawer-out' : ''}`,
       style: width ? { maxWidth: width } : {},
       role: 'dialog', 'aria-modal': 'true', 'aria-label': typeof title === 'string' ? title : undefined,
     },

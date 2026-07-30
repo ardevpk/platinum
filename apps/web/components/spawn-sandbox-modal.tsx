@@ -59,13 +59,14 @@ export interface SpawnSandboxModalProps {
 // surface across the app is a slide-in panel, not a centered modal. Uses the
 // global .drawer-* classes; slides in on mount, out on close (Esc/backdrop/×).
 function Modal({ title, subtitle, onClose, children, footer, wide, panel }: any) {
-  const [shown, setShown] = useState(false);
-  const closing = React.useRef(false);
-  useEffect(() => { const id = requestAnimationFrame(() => setShown(true)); return () => cancelAnimationFrame(id); }, []);
+  // Only the EXIT is state-driven — a mounted panel is already open and animates
+  // itself in (see .drawer-panel in globals.css for why that matters).
+  const [closing, setClosing] = useState(false);
+  const closed = React.useRef(false);
   const close = () => {
-    if (closing.current) return;
-    closing.current = true;
-    setShown(false);
+    if (closed.current) return;
+    closed.current = true;
+    setClosing(true);
     setTimeout(() => onClose?.(), 480);   // matches the .drawer-* transition
   };
   useEffect(() => {
@@ -76,9 +77,9 @@ function Modal({ title, subtitle, onClose, children, footer, wide, panel }: any)
     return () => { document.removeEventListener('keydown', onKey); document.body.style.overflow = prev; };
   }, []);
   return h(React.Fragment, null,
-    h('div', { className: `drawer-backdrop ${shown ? 'drawer-in' : ''}`, onClick: close }),
+    h('div', { className: `drawer-backdrop ${closing ? 'drawer-out' : ''}`, onClick: close }),
     h('div', {
-      className: `drawer-panel ${shown ? 'drawer-in' : ''}`,
+      className: `drawer-panel ${closing ? 'drawer-out' : ''}`,
       style: { maxWidth: panel ? 'min(1000px, 94vw)' : wide ? '560px' : '440px' },
       role: 'dialog', 'aria-modal': 'true',
     },
