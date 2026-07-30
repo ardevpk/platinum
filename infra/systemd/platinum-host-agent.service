@@ -25,6 +25,13 @@ KillMode=process
 #   PT_S3_SECRET_KEY=…
 #   PT_S3_REGION=fr-par
 #   PT_S3_PREFIX=prod
+#   PT_L2_ISOLATION=enforce                  (audit|enforce, default audit)
+#     Layer-2 anti-spoof on the sandbox bridge. In `audit` it reports and does
+#     not drop, so a guest can forge another guest's source address. The egress
+#     proxy identifies tenants BY SOURCE ADDRESS and by nothing else, so a host
+#     left in `audit` will not arm org secrets at all — every request needing a
+#     credential is refused rather than risk writing one onto a forged request.
+#     Set `enforce` on any host that should carry secrets.
 #   PT_VSOCK_RPC_LISTEN=:18048               (optional, split-box deploy only)
 #   PT_VSOCK_RPC_TLS_CERT=/etc/platinum/host-vsock.crt
 #   PT_VSOCK_RPC_TLS_KEY=/etc/platinum/host-vsock.key

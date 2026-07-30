@@ -139,6 +139,24 @@ pt secret rm $SEC
 
 Both bump the sandbox's secret generation, and the host drops the credential on its next lease.
 
+## From the dashboard
+
+The **Secrets** panel, under Developers, performs every operation on this page. It cannot show you a value, because no surface can.
+
+One row describes one secret. It names the allowed hosts, the headers, the echo handling, the generation, and the last lease. A dash under **last used** means no lease is recorded. That is not the same as unused.
+
+**New secret** takes the value once. The form refuses a wildcard hostname before it submits. Your browser drops the value on submit.
+
+**bindings** lists the sandboxes that may spend the secret, and binds another one. A refused bind names every rule the sandbox's egress policy is missing. Add those rules to that sandbox, then bind again.
+
+**Editing the allowed hosts or headers discloses the value.** Add a host you control, run one command in a bound sandbox, and you read the credential. The panel states this at the field. The edit also needs the `secrets:use` scope, so a `403` there is expected.
+
+**rotate** stores a new value at the next generation. Every binding keeps its placeholder. No sandbox needs rebinding.
+
+Reading the inventory is open to every member. Creating, editing, rotating, deleting and binding need owner or admin. The panel hides an action a member cannot take.
+
+The panel reports a control plane that has no secrets keyring. Every route answers `503` until an operator configures one.
+
 ## Know what is and isn't protected
 
 The guest cannot read the value. Everything below follows from that being the only claim.
