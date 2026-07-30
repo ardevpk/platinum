@@ -27,14 +27,41 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 // ── stub DB ─────────────────────────────────────────────────────────────────
-// `execute` answers the sandbox-row lookup; `insert().values()` captures the
-// row that would have gone into host_commands.
+// `execute` answers the sandbox-row lookup; `select` answers the binding /
+// secret lookups the derived transform rules come from; `insert().values()`
+// captures the row that would have gone into host_commands.
 let sbxRow: { metadata: unknown } | null = null;
 let lookups = 0;
 let enqueued: any = null;
+/** Live bindings + their secrets for the sandbox under test. Empty by default,
+ *  so every pre-existing assertion below is about a sandbox with no credentials
+ *  and the replay must be byte-identical to the stored policy. */
+let bindingRows: Array<{ id: string; secretId: string; placeholder: string }> = [];
+let secretRows: Array<{ id: string; allow: string[]; headers: string[] }> = [];
+
+/** Which table a select() is against, from the drizzle table object. */
+const tableOf = (t: any) => t?.[Symbol.for('drizzle:Name')] ?? t?._?.name ?? '';
+
+const stubSelect = () => {
+  const st: any = { table: null };
+  const run = async () => {
+    const name = tableOf(st.table);
+    if (name === 'sandbox_secret_bindings') return bindingRows;
+    if (name === 'org_secrets') return secretRows;
+    throw new Error(`freshtap stub: unexpected select from ${JSON.stringify(name)}`);
+  };
+  const b: any = {
+    from(t: any) { st.table = t; return b; },
+    where(_w: any) { return b; },
+    limit(_n: number) { return b; },
+    then(res: any, rej: any) { return run().then(res, rej); },
+  };
+  return b;
+};
 
 const stubDb = {
   execute: async (_q: unknown) => { lookups++; return sbxRow ? [sbxRow] : []; },
+  select: stubSelect,
   insert: (_t: unknown) => ({ values: async (v: any) => { enqueued = v; } }),
 };
 mock.module('./db/client', () => ({ db: stubDb }));
@@ -45,7 +72,11 @@ const { normalizeNetwork, toHostPayload, ALL_TRAFFIC } = await import('./api/net
 const LOCKED = normalizeNetwork({ allowInternetAccess: false })!;
 const WIRE = toHostPayload('sbx_1', LOCKED);
 
-beforeEach(() => { sbxRow = { metadata: { network: LOCKED } }; lookups = 0; enqueued = null; });
+beforeEach(() => {
+  sbxRow = { metadata: { network: LOCKED } };
+  lookups = 0; enqueued = null;
+  bindingRows = []; secretRows = [];
+});
 
 const enqueue = async (op: string, payload: any = { sandboxId: 'sbx_1' }, tx?: any) =>
   enqueueHostCommand({ hostId: 'h1', sandboxId: 'sbx_1', op, payload }, tx);
@@ -126,6 +157,7 @@ describe('every fresh-TAP op carries the stored policy', () => {
     let txLookups = 0;
     const tx = {
       execute: async () => { txLookups++; return [{ metadata: { network: LOCKED } }]; },
+      select: stubSelect,
       insert: () => ({ values: async (v: any) => { enqueued = v; } }),
     };
     await enqueue('sandbox.create', { sandboxId: 'sbx_1' }, tx);
@@ -137,6 +169,7 @@ describe('every fresh-TAP op carries the stored policy', () => {
   test('a DB failure fails the enqueue instead of booting the sandbox open', async () => {
     const boom = {
       execute: async () => { throw new Error('connection reset'); },
+      select: stubSelect,
       insert: () => ({ values: async () => { enqueued = 'INSERTED'; } }),
     };
     await expect(enqueue('sandbox.start', { sandboxId: 'sbx_1' }, boom)).rejects.toThrow('connection reset');
@@ -160,6 +193,89 @@ describe('no-TAP ops are left alone', () => {
     await enqueueHostCommand({ hostId: 'h1', sandboxId: null, op: 'template.build_from_spec', payload: { name: 't' } });
     expect(lookups).toBe(0);
     expect(enqueued.payload).toEqual({ name: 't' });
+  });
+});
+
+// ── 1b. org-secret transform rules ride along, DERIVED from the live rows ────
+//
+// The control plane is not a writer of `metadata.network.rules`: that field is
+// the TENANT's, and POST /v1/sandboxes/:id/network replaces it wholesale. The
+// rules that carry a binding's placeholder are derived from
+// sandbox_secret_bindings ⋈ org_secrets at PUSH time, which is what makes them
+// survive a tenant policy edit, disappear on unbind, and be present on the very
+// first boot of a sandbox that was bound while it was still provisioning.
+
+describe('binding-derived transform rules are merged into every fresh-TAP replay', () => {
+  const BOUND = () => {
+    bindingRows = [{ id: 'sb_1', secretId: 'sec_1', placeholder: 'pt_secret_ABCDEFGHJKMNPQRSTVWXYZ0123' }];
+    secretRows = [{ id: 'sec_1', allow: ['api.stripe.com'], headers: ['authorization'] }];
+  };
+  /** A tenant policy with NO rules of its own — exactly what a POST /:id/network
+   *  that edits only CIDRs leaves on the row. */
+  const TENANT_ONLY = normalizeNetwork({
+    network: { allowOut: ['api.stripe.com', '9.9.9.9'], denyOut: [ALL_TRAFFIC] },
+  })!;
+
+  test('the placeholder is on the wire even though the stored policy has no rules', async () => {
+    sbxRow = { metadata: { network: TENANT_ONLY } };
+    BOUND();
+    await enqueue('sandbox.start');
+    const rules = enqueued.payload.egress.rules as Array<{ host: string; headers: Record<string, string> }>;
+    expect(rules).toEqual([{ host: 'api.stripe.com', headers: { authorization: 'pt_secret_ABCDEFGHJKMNPQRSTVWXYZ0123' } }]);
+    // Substitution needs TLS terminated, so the proxy is forced on regardless of
+    // what the tenant's own policy said.
+    expect(enqueued.payload.egress.proxy).toBe(true);
+    // ...and the tenant's own fields are carried through untouched.
+    expect(enqueued.payload.egress.deny).toEqual([ALL_TRAFFIC]);
+    expect(enqueued.payload.egress.allow).toEqual(['9.9.9.9/32']);
+    expect(enqueued.payload.egress.domains).toEqual(['api.stripe.com']);
+  });
+
+  test('a bind made while the sandbox was provisioning is armed by its FIRST boot', async () => {
+    sbxRow = { metadata: { network: TENANT_ONLY } };
+    BOUND();
+    await enqueue('sandbox.create');
+    expect(JSON.stringify(enqueued.payload.egress.rules)).toContain('pt_secret_ABCDEFGHJKMNPQRSTVWXYZ0123');
+  });
+
+  test('a revoked binding contributes nothing — the replay is the stored policy verbatim', async () => {
+    sbxRow = { metadata: { network: TENANT_ONLY } };
+    bindingRows = []; secretRows = [];      // revoked ⇒ not selected
+    await enqueue('sandbox.start');
+    // Byte-identical to the stored policy, which is the property the whole
+    // replay rests on: an unbound sandbox must not pay for this feature.
+    expect(enqueued.payload.egress).toEqual(toHostPayload('sbx_1', TENANT_ONLY));
+    expect(enqueued.payload.egress.rules).toEqual([]);
+  });
+
+  test('a derived rule MERGES with a tenant rule for the same host instead of replacing it', async () => {
+    sbxRow = { metadata: { network: normalizeNetwork({ network: {
+      allowOut: ['api.stripe.com'], denyOut: [ALL_TRAFFIC],
+      rules: { 'api.stripe.com': [{ transform: { headers: { 'x-tenant': 'v' } } }] },
+    } })! } };
+    BOUND();
+    await enqueue('sandbox.start');
+    const rule = (enqueued.payload.egress.rules as any[]).find((r) => r.host === 'api.stripe.com');
+    expect(Object.keys(rule.headers).sort()).toEqual(['authorization', 'x-tenant']);
+  });
+
+  test('a sandbox with no stored policy is not given one by a binding', async () => {
+    // A bind is refused on a sandbox with no policy, so this state is
+    // unreachable through the API. If it is reached anyway, the answer is the
+    // same "no egress key at all" — inventing a policy here would apply an nft
+    // chain nobody asked for, and the host refuses to arm a credential it cannot
+    // protect, which is the correct fail-closed direction.
+    sbxRow = { metadata: {} };
+    BOUND();
+    await enqueue('sandbox.start');
+    expect('egress' in enqueued.payload).toBe(false);
+  });
+
+  test('no-TAP ops still cost no queries at all, bindings or not', async () => {
+    BOUND();
+    await enqueue('sandbox.exec');
+    expect(lookups).toBe(0);
+    expect('egress' in enqueued.payload).toBe(false);
   });
 });
 
@@ -239,6 +355,31 @@ describe('OP_TAP_CLASS is exhaustive and fails closed', () => {
       .filter((f) => /egressPayload/.test(readFileSync(f, 'utf8')))
       .map((f) => f.slice(API_ROOT.length + 1));
     expect(callers.sort()).toEqual(['src/api/hosts.ts', 'src/api/network.ts', 'src/hostCommandPolicy.ts']);
+  });
+
+  test('the binding-rule MERGE has exactly one implementation', () => {
+    // Same discipline, one layer in. `withDerivedRules` is where a binding's
+    // transform rule is composed onto the tenant's policy AND where the host
+    // parser's per-host caps are enforced. A second copy is how the caps drift,
+    // and a caller that hand-rolls the merge is how a placeholder gets clobbered
+    // — the exact defect derive-at-push-time removed.
+    const namers = (needle: RegExp) => sources()
+      .filter((f) => needle.test(readFileSync(f, 'utf8')))
+      .map((f) => f.slice(API_ROOT.length + 1)).sort();
+
+    // Defined in ONE file. secrets.ts is the only other caller, and it calls it
+    // to VALIDATE — a routing edit changes the derived rules of every sandbox the
+    // secret is bound to at once, and that whole fan-out has to be checked
+    // against the host ceilings before the edit commits. Anyone else wanting a
+    // merged policy asks for the composition (`effectivePolicy`) instead.
+    expect(namers(/withDerivedRules/)).toEqual(['src/api/network.ts', 'src/api/secrets.ts']);
+    // The composition (`effectivePolicy`) and the raw row read (`derivedRulesFor`)
+    // are the only sanctioned entry points, and only these files may use them.
+    expect(namers(/effectivePolicy/)).toEqual(['src/api/network.ts', 'src/api/sandboxes.ts', 'src/api/secrets.ts']);
+    expect(namers(/derivedRulesFor/)).toEqual(['src/api/network.ts', 'src/api/secrets.ts']);
+    // And nothing writes a CP-authored rule into a sandbox row any more: the
+    // storing path is gone, so there is no second source of truth to drift.
+    expect(namers(/withBindingRules/)).toEqual([]);
   });
 });
 

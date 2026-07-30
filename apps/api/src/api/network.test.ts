@@ -12,7 +12,20 @@ import {
   normalizeNetwork, normalizeDomain, policyFromLegacy, legacyView,
   toPublicView, ALL_TRAFFIC, GUEST_RESOLVERS,
   storedPolicy, egressPayload, inheritedNetworkMetadata, toHostPayload,
+  deriveRules, withDerivedRules, freeHeaderFor, unplacedBindings, PolicyCapError,
+  MAX_HEADERS_PER_HOST, MAX_RULE_HOSTS,
 } from './network';
+
+/** A db handle that answers the two selects the derive issues. `bindings` are
+ *  read first; `secrets` only if there was at least one. */
+const fakeDb = (bindings: any[] = [], secrets: any[] = []) => {
+  let nth = 0;
+  const b: any = {
+    from() { return b; }, where() { return b; }, limit() { return b; },
+    then(res: any, rej: any) { return Promise.resolve(nth++ === 0 ? bindings : secrets).then(res, rej); },
+  };
+  return { select: () => b };
+};
 
 const ok = (input: unknown) => normalizeNetwork(input)!;
 const bad = (input: unknown) => expect(() => normalizeNetwork(input)).toThrow();
@@ -320,20 +333,237 @@ describe('storedPolicy', () => {
 });
 
 describe('egressPayload', () => {
-  test('carries the stored policy keyed on the sandbox it is for', () => {
-    const eg = egressPayload('sbx_1', { metadata: LOCKED }) as any;
+  test('carries the stored policy keyed on the sandbox it is for', async () => {
+    const eg = await egressPayload('sbx_1', { metadata: LOCKED }, fakeDb()) as any;
     expect(eg.egress).toEqual(toHostPayload('sbx_1', LOCKED.network));
     expect(eg.egress.sandboxId).toBe('sbx_1');
     expect(eg.egress.deny).toEqual([ALL_TRAFFIC]);
     expect(eg.egress.mode).toBe('deny'); // legacy view rides along for old hosts
   });
 
-  test('adds NOTHING when the sandbox has no policy (never an empty policy)', () => {
+  test('adds NOTHING when the sandbox has no policy (never an empty policy)', async () => {
     // An `egress` key carrying an empty policy would FLUSH the chain on the
     // host — "no policy" and "a policy that allows everything" must not be the
     // same bytes.
-    expect(egressPayload('sbx_1', { metadata: {} })).toEqual({});
-    expect(egressPayload('sbx_1', null)).toEqual({});
+    expect(await egressPayload('sbx_1', { metadata: {} }, fakeDb())).toEqual({});
+    expect(await egressPayload('sbx_1', null, fakeDb())).toEqual({});
+  });
+
+  test('never asks about bindings for a sandbox with no policy', async () => {
+    // The short-circuit is what keeps the replay's cost unchanged for the
+    // overwhelming majority of sandboxes, which have no credential bound.
+    let asked = 0;
+    const counting = { select: () => { asked++; return fakeDb().select(); } };
+    await egressPayload('sbx_1', { metadata: {} }, counting);
+    expect(asked).toBe(0);
+  });
+
+  test('merges the binding-derived transform rules in', async () => {
+    const db = fakeDb(
+      [{ id: 'sb_1', secretId: 'sec_1', placeholder: 'pt_secret_A' }],
+      [{ id: 'sec_1', allow: ['api.stripe.com'], headers: ['authorization'] }],
+    );
+    const eg = await egressPayload('sbx_1', { metadata: LOCKED }, db) as any;
+    expect(eg.egress.rules).toEqual([{ host: 'api.stripe.com', headers: { authorization: 'pt_secret_A' } }]);
+    expect(eg.egress.proxy).toBe(true);
+  });
+});
+
+// ── org-secret transform rules: derived, never stored ────────────────────────
+
+describe('deriveRules', () => {
+  const S = (id: string, allow: string[], headers: string[]) => ({ id, allow, headers });
+
+  test('one rule per host, one entry per (host, header)', () => {
+    expect(deriveRules(
+      [{ id: 'sb_1', secretId: 'sec_1', placeholder: 'pt_secret_A' }],
+      [S('sec_1', ['API.Stripe.com', 'files.stripe.com'], ['authorization'])],
+    )).toEqual([
+      { host: 'api.stripe.com', headers: { authorization: 'pt_secret_A' } },
+      { host: 'files.stripe.com', headers: { authorization: 'pt_secret_A' } },
+    ]);
+  });
+
+  test('two secrets on one host with different headers merge into ONE rule', () => {
+    // Never two array entries for the same host: the host-agent's RuleFor returns
+    // the FIRST exact match, so a duplicate is a rule that is silently never
+    // applied — and its binding then has no header carrying its placeholder.
+    const rules = deriveRules(
+      [{ id: 'sb_1', secretId: 'sec_1', placeholder: 'pt_secret_A' },
+       { id: 'sb_2', secretId: 'sec_2', placeholder: 'pt_secret_B' }],
+      [S('sec_1', ['api.stripe.com'], ['authorization']), S('sec_2', ['api.stripe.com'], ['x-api-key'])],
+    );
+    expect(rules.length).toBe(1);
+    expect(rules[0].headers).toEqual({ authorization: 'pt_secret_A', 'x-api-key': 'pt_secret_B' });
+  });
+
+  test('ONE header per binding per host, even when the secret names several', () => {
+    // `headers` is a permission list, not an instruction to fill all of them. The
+    // host resolves a binding at most ONCE per request and refuses a request that
+    // still carries an unresolved placeholder, so writing the same placeholder
+    // into two headers 503s every HTTPS call to that hostname.
+    const rules = deriveRules(
+      [{ id: 'sb_1', secretId: 'sec_1', placeholder: 'pt_secret_A' }],
+      [S('sec_1', ['api.stripe.com'], ['authorization', 'x-api-key'])],
+    );
+    expect(rules).toEqual([{ host: 'api.stripe.com', headers: { authorization: 'pt_secret_A' } }]);
+  });
+
+  test('a second binding takes the next free header the secret names', () => {
+    const rules = deriveRules(
+      [{ id: 'sb_1', secretId: 'sec_1', placeholder: 'pt_secret_A' },
+       { id: 'sb_2', secretId: 'sec_2', placeholder: 'pt_secret_B' }],
+      [S('sec_1', ['api.stripe.com'], ['authorization', 'x-api-key']),
+       S('sec_2', ['api.stripe.com'], ['authorization', 'x-api-key'])],
+    );
+    expect(rules[0].headers).toEqual({ authorization: 'pt_secret_A', 'x-api-key': 'pt_secret_B' });
+  });
+
+  test('a binding with no free header left gets no rule, and an empty host is not emitted', () => {
+    // Bind and the routing edit both refuse this state; the derive must still be
+    // total, and a rule with no headers is dropped by the host-agent anyway.
+    expect(deriveRules(
+      [{ id: 'sb_1', secretId: 'sec_1', placeholder: 'pt_secret_A' },
+       { id: 'sb_2', secretId: 'sec_2', placeholder: 'pt_secret_B' }],
+      [S('sec_1', ['api.stripe.com'], ['authorization']), S('sec_2', ['api.stripe.com'], ['authorization'])],
+    )).toEqual([{ host: 'api.stripe.com', headers: { authorization: 'pt_secret_A' } }]);
+    expect(deriveRules(
+      [{ id: 'sb_1', secretId: 'sec_1', placeholder: 'pt_secret_A' },
+       { id: 'sb_2', secretId: 'sec_2', placeholder: 'pt_secret_B' }],
+      [S('sec_1', ['a.example.com'], ['authorization']), S('sec_2', ['a.example.com', 'b.example.com'], ['authorization'])],
+    ).map((r) => r.host)).toEqual(['a.example.com', 'b.example.com']);
+  });
+
+  test('freeHeaderFor answers the first unclaimed name, case-insensitively on the host', () => {
+    const derived = [{ host: 'api.stripe.com', headers: { authorization: 'pt_secret_A' } }];
+    expect(freeHeaderFor(derived, 'API.Stripe.com', ['authorization', 'x-api-key'])).toBe('x-api-key');
+    expect(freeHeaderFor(derived, 'api.stripe.com', ['authorization'])).toBeNull();
+    expect(freeHeaderFor(derived, 'files.stripe.com', ['authorization'])).toBe('authorization');
+  });
+
+  test('a (host, header) collision resolves to the OLDER binding, deterministically', () => {
+    // Bind refuses this pair outright; this is the tie-break for a routing edit
+    // that creates one. Sorted by binding id (ULID = creation order), NOT by row
+    // order, so two pushes that should be identical are.
+    const rows = [
+      { id: 'sb_2', secretId: 'sec_2', placeholder: 'pt_secret_B' },
+      { id: 'sb_1', secretId: 'sec_1', placeholder: 'pt_secret_A' },
+    ];
+    const secrets = [S('sec_1', ['api.stripe.com'], ['authorization']), S('sec_2', ['api.stripe.com'], ['authorization'])];
+    expect(deriveRules(rows, secrets)[0].headers.authorization).toBe('pt_secret_A');
+    expect(deriveRules([...rows].reverse(), secrets)[0].headers.authorization).toBe('pt_secret_A');
+  });
+
+  test('a binding whose secret is deleted contributes nothing', () => {
+    expect(deriveRules([{ id: 'sb_1', secretId: 'sec_gone', placeholder: 'pt_secret_A' }], [])).toEqual([]);
+  });
+});
+
+describe('unplacedBindings', () => {
+  const D = (bindings: any[], secrets: any[]) => ({ bindings, secrets, rules: deriveRules(bindings, secrets) });
+
+  test('every binding placed ⇒ nothing unplaced', () => {
+    expect(unplacedBindings(D(
+      [{ id: 'sb_1', secretId: 'sec_1', placeholder: 'pt_secret_A' }],
+      [{ id: 'sec_1', allow: ['api.stripe.com'], headers: ['authorization'] }],
+    ))).toEqual([]);
+  });
+
+  test('the DISPLACED binding is reported, whichever one it is', () => {
+    // Two bindings claiming the one header a host can give them. This is the
+    // host's own arming condition, and its answer to one unarmable binding is to
+    // refuse the sandbox's WHOLE lease — so the loser has to be findable no matter
+    // which of the two it is.
+    const b1 = { id: 'sb_1', secretId: 'sec_1', placeholder: 'pt_secret_A' };
+    const b2 = { id: 'sb_2', secretId: 'sec_2', placeholder: 'pt_secret_B' };
+    const secrets = [
+      { id: 'sec_1', allow: ['api.stripe.com'], headers: ['authorization'] },
+      { id: 'sec_2', allow: ['api.stripe.com'], headers: ['authorization'] },
+    ];
+    expect(unplacedBindings(D([b1, b2], secrets))).toEqual([{ bindingId: 'sb_2', host: 'api.stripe.com' }]);
+    // Reversed row order changes nothing: the derive sorts by binding id.
+    expect(unplacedBindings(D([b2, b1], secrets))).toEqual([{ bindingId: 'sb_2', host: 'api.stripe.com' }]);
+  });
+
+  test('a binding placed on one host but not another reports only the unplaced host', () => {
+    const out = unplacedBindings(D(
+      [{ id: 'sb_1', secretId: 'sec_1', placeholder: 'pt_secret_A' },
+       { id: 'sb_2', secretId: 'sec_2', placeholder: 'pt_secret_B' }],
+      [{ id: 'sec_1', allow: ['a.example.com'], headers: ['authorization'] },
+       { id: 'sec_2', allow: ['a.example.com', 'b.example.com'], headers: ['authorization'] }],
+    ));
+    expect(out).toEqual([{ bindingId: 'sb_2', host: 'a.example.com' }]);
+  });
+});
+
+describe('withDerivedRules', () => {
+  const TENANT = normalizeNetwork({ network: { allowOut: ['api.stripe.com'], denyOut: [ALL_TRAFFIC] } })!;
+  const RULE = { host: 'api.stripe.com', headers: { authorization: 'pt_secret_A' } };
+
+  test('no bindings ⇒ the stored policy back BY IDENTITY (the replay stays byte-identical)', () => {
+    expect(withDerivedRules(TENANT, [])).toBe(TENANT);
+  });
+
+  test('a derived rule forces the proxy on — substitution needs TLS terminated', () => {
+    const p = withDerivedRules(TENANT, [RULE])!;
+    expect(p.proxy).toBe(true);
+    expect(p.rules).toEqual([RULE]);
+    // The tenant's own fields are untouched.
+    expect(p.deny).toEqual(TENANT.deny);
+    expect(p.domains).toEqual(TENANT.domains);
+  });
+
+  test('a derived header WINS over a tenant header of the same name on the same host', () => {
+    const withTenantRule = normalizeNetwork({ network: {
+      allowOut: ['api.stripe.com'], denyOut: [ALL_TRAFFIC],
+      rules: { 'api.stripe.com': [{ transform: { headers: { authorization: 'tenant', 'x-t': 'keep' } } }] },
+    } })!;
+    const p = withDerivedRules(withTenantRule, [RULE])!;
+    // Losing the placeholder means the host refuses to arm and drops the WHOLE
+    // lease — a worse answer to the conflict than overriding one header value.
+    expect(p.rules[0].headers).toEqual({ authorization: 'pt_secret_A', 'x-t': 'keep' });
+  });
+
+  test('no stored policy stays null even with bindings (fail closed, never invent a chain)', () => {
+    expect(withDerivedRules(null, [RULE])).toBeNull();
+  });
+
+  test('over the per-host header ceiling it THROWS, naming the cap and the host', () => {
+    const many = Object.fromEntries(
+      Array.from({ length: MAX_HEADERS_PER_HOST + 1 }, (_, i) => [`x-h${i}`, 'pt_secret_A']),
+    );
+    let err: any = null;
+    try { withDerivedRules(TENANT, [{ host: 'api.stripe.com', headers: many }]); } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(PolicyCapError);
+    expect(err.cap).toBe('headers_per_host');
+    expect(err.limit).toBe(MAX_HEADERS_PER_HOST);
+    expect(err.host).toBe('api.stripe.com');
+    // Exactly at the ceiling is fine — the refusal is for what a host REJECTS,
+    // not a safety margin of its own invention.
+    const { [`x-h${MAX_HEADERS_PER_HOST}`]: _drop, ...atCap } = many;
+    expect(withDerivedRules(TENANT, [{ host: 'api.stripe.com', headers: atCap }])!.rules[0].headers).toEqual(atCap);
+  });
+
+  test('over the rule-host ceiling it throws too', () => {
+    const rules = Array.from({ length: MAX_RULE_HOSTS + 1 }, (_, i) => ({
+      host: `h${i}.example.com`, headers: { authorization: 'pt_secret_A' },
+    }));
+    let err: any = null;
+    try { withDerivedRules(TENANT, rules); } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(PolicyCapError);
+    expect(err.cap).toBe('rule_hosts');
+  });
+
+  test('the tenant\'s OWN rules count toward the ceiling — the cap is on the MERGE', () => {
+    const tenantHeaders = Object.fromEntries(Array.from({ length: 15 }, (_, i) => [`x-t${i}`, 'v']));
+    const busy = normalizeNetwork({ network: {
+      allowOut: ['api.stripe.com'], denyOut: [ALL_TRAFFIC],
+      rules: { 'api.stripe.com': [{ transform: { headers: tenantHeaders } }] },
+    } })!;
+    expect(withDerivedRules(busy, [RULE])!.rules[0].headers.authorization).toBe('pt_secret_A');  // 16, exactly
+    expect(() => withDerivedRules(busy, [{
+      host: 'api.stripe.com', headers: { authorization: 'pt_secret_A', 'x-api-key': 'pt_secret_B' },
+    }])).toThrow(PolicyCapError);                                                                 // 17
   });
 });
 

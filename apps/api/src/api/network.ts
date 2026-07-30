@@ -1,5 +1,7 @@
 import { z } from 'zod';
+import { and, eq, inArray, isNull } from 'drizzle-orm';
 import { egressCidr } from './egressCidr';
+import { orgSecrets, sandboxSecretBindings } from '../orgSecrets/schema';
 
 // Per-sandbox network policy — the E2B-shaped surface (allow_out / deny_out /
 // rules / allow_internet_access) normalized into ONE canonical wire shape the
@@ -80,8 +82,13 @@ const FORBIDDEN_HEADERS = new Set([
   'proxy-authorization', 'proxy-connection',
 ]);
 
-const MAX_HEADERS_PER_HOST = 16;
-const MAX_RULE_HOSTS = 32;
+/** Ceilings the HOST re-validates on apply (egresspolicy.Parse: maxHeadersPerHost,
+ *  maxRuleHosts). A policy over either is rejected WHOLESALE, which fails every
+ *  subsequent start of the sandbox — so anything that composes a policy has to
+ *  check them against these exact numbers. Exported rather than re-declared next
+ *  to each caller: a second copy is how the two drift apart. */
+export const MAX_HEADERS_PER_HOST = 16;
+export const MAX_RULE_HOSTS = 32;
 const MAX_HEADER_NAME = 64;
 const MAX_HEADER_VALUE = 1024;
 const MAX_LIST = 64;
@@ -343,6 +350,306 @@ export function storedPolicy(sbx: { metadata?: unknown } | null | undefined): Ne
   return null;
 }
 
+// ── Org-secret transform rules: DERIVED, never stored ───────────────────────
+//
+// ── WHO OWNS WHICH FIELD ────────────────────────────────────────────────────
+// TENANT-OWNED. Stored verbatim in `sandboxes.metadata.network`, and REPLACED
+// wholesale by POST /v1/sandboxes/:id/network (that surface is documented as
+// replace-not-merge, and it must stay that way — "lock this down" cannot depend
+// on what was there before):
+//     v, allow, deny, domains, allowDns, rules, proxy
+// CP-DERIVED. Computed from `sandbox_secret_bindings ⋈ org_secrets` every time a
+// policy is pushed, and stored NOWHERE:
+//     the transform rule that carries each live binding's placeholder, plus the
+//     `proxy` flag those rules force on.
+//
+// The control plane used to WRITE its rules into `metadata.network.rules`, i.e.
+// into the tenant's field, with no ownership marker and no merge discipline.
+// Four defects fell straight out of that and all four are answered here by
+// construction:
+//   * a second bind cannot clobber the first — both rules come from rows, and a
+//     genuine (host, header) collision is refused at bind time instead;
+//   * unbind removes the row, so the rule disappears from the next push;
+//   * a tenant policy edit cannot wipe what is not stored;
+//   * the merged policy exists in ONE place, which is where the host parser's
+//     per-host caps can be — and are — enforced.
+
+/** One host's request transforms. Same shape as `NetworkPolicy['rules'][n]`. */
+export type TransformRule = { host: string; headers: Record<string, string> };
+
+/**
+ * A merged policy the HOST would reject. Thrown rather than clamped: silently
+ * dropping a rule to fit disarms a credential, and silently shipping the
+ * oversized policy makes egresspolicy.Parse fail wholesale, which takes the
+ * sandbox's whole nft chain — and every later start — with it.
+ */
+export class PolicyCapError extends Error {
+  cap: 'headers_per_host' | 'rule_hosts';
+  limit: number;
+  host?: string;
+  constructor(cap: 'headers_per_host' | 'rule_hosts', limit: number, message: string, host?: string) {
+    super(message);
+    this.name = 'PolicyCapError';
+    this.cap = cap;
+    this.limit = limit;
+    this.host = host;
+  }
+}
+
+/**
+ * THE merge. `pol` (tenant-owned) + `derived` (CP-owned) → the policy that goes
+ * on the wire. One implementation, and hostCommandPolicy.freshtap.test.ts fails
+ * if a second one appears.
+ *
+ * Three decisions worth stating:
+ *
+ *  - `derived.length === 0` returns `pol` UNCHANGED, by identity. The overwhelming
+ *    majority of sandboxes have no binding, and their replay must stay
+ *    byte-identical to what is stored (see NetworkPolicy).
+ *  - A derived header WINS over a tenant header of the same name on the same
+ *    host. They cannot both be Set, and the tenant asked for the binding: losing
+ *    the placeholder means the host refuses to arm and drops the WHOLE lease,
+ *    which is a worse answer to a conflict than overriding one header value.
+ *  - `pol === null` (no policy on the row) stays null even with bindings. Bind
+ *    refuses that state up front so it is unreachable through the API, and
+ *    inventing a policy here would install an nft chain nobody asked for. The
+ *    host independently refuses to arm a credential on a sandbox with no
+ *    registered policy, so null fails closed.
+ *
+ * Matching is on the EXACT host string, so a derived rule for `api.stripe.com`
+ * does not merge into a tenant rule for `*.stripe.com` — it becomes its own
+ * entry. That is the right shape (a secret's allow-list is exact hostnames only,
+ * never wildcards) with one consequence worth knowing: the host's RuleFor prefers
+ * an exact rule over a wildcard one and returns only that map, so the wildcard's
+ * other headers stop applying to that one host. The alternative — folding the
+ * placeholder into the wildcard rule — would spray the credential across every
+ * subdomain the wildcard covers, which is exactly what the no-wildcards rule on
+ * allow[] exists to prevent.
+ */
+export function withDerivedRules(
+  pol: NetworkPolicy | null, derived: readonly TransformRule[],
+): NetworkPolicy | null {
+  if (!pol) return null;
+  if (derived.length === 0) return pol;
+  const rules: NetworkPolicy['rules'] = pol.rules.map((r) => ({ host: r.host, headers: { ...r.headers } }));
+  for (const d of derived) {
+    let rule = rules.find((r) => r.host === d.host);
+    // One entry per host, never two: the host's RuleFor returns the FIRST exact
+    // match, so a duplicate host entry is a rule that is silently never applied.
+    if (!rule) { rule = { host: d.host, headers: {} }; rules.push(rule); }
+    for (const [name, value] of Object.entries(d.headers)) rule.headers[name] = value;
+  }
+  if (rules.length > MAX_RULE_HOSTS) {
+    throw new PolicyCapError('rule_hosts', MAX_RULE_HOSTS,
+      `the merged egress policy would carry transform rules for ${rules.length} hosts, and a host enforces at most ${MAX_RULE_HOSTS}`);
+  }
+  for (const r of rules) {
+    const n = Object.keys(r.headers).length;
+    if (n > MAX_HEADERS_PER_HOST) {
+      throw new PolicyCapError('headers_per_host', MAX_HEADERS_PER_HOST,
+        `the merged egress policy would set ${n} headers on ${r.host}, and a host enforces at most ${MAX_HEADERS_PER_HOST} per host`,
+        r.host);
+    }
+  }
+  // Substitution requires terminating TLS, which requires the proxy in the path.
+  return { ...pol, rules, proxy: true };
+}
+
+/** The two row shapes the derivation reads. Exactly the columns it needs. */
+export type BindingRuleRow = { id: string; secretId: string; placeholder: string };
+export type SecretRuleRow = { id: string; allow: string[] | null; headers: string[] | null };
+
+/**
+ * The first of `headers` that nothing has claimed yet on `host`, or null when
+ * they are all taken.
+ *
+ * `headers` arrives canonically sorted (crypto.canonicalHeaders), so "first" is
+ * lexicographic and stable — and it is the same one the host-agent's
+ * substitution pass would pick, since that walks the rule's header names sorted.
+ */
+export function freeHeaderFor(
+  derived: readonly TransformRule[], host: string, headers: readonly string[],
+): string | null {
+  const taken = derived.find((r) => r.host === host.toLowerCase())?.headers ?? {};
+  return headers.find((h) => taken[h] === undefined) ?? null;
+}
+
+/**
+ * THE derivation, as a pure function of the rows: one sandbox's live bindings +
+ * the secrets they point at → the transform rules they imply.
+ *
+ * ── EXACTLY ONE HEADER PER BINDING PER HOST ────────────────────────────────
+ * A secret's `headers` is a PERMISSION list — the header names the proxy may Set
+ * this value into — not an instruction to fill all of them. Filling all of them
+ * is a live break: the host substitutes a binding's placeholder at most ONCE per
+ * request (occurrencesPerBinding = 1, egresssecrets.go), counts every further
+ * occurrence as unresolved, and REFUSES a request that still carries one. So a
+ * two-header secret written into both headers 503s every HTTPS request to its own
+ * allow-listed hosts. One header, chosen as the first free one, is also exactly
+ * what the host's own pass would have resolved.
+ *
+ * A binding whose secret is missing (deleted) contributes nothing — the lease
+ * chain drops it for the same reason (orgSecrets/lease.ts, bindingEntitled), so
+ * the applied policy and the leased set agree about what exists.
+ *
+ * A binding with NO free header left on a host gets no rule there, and the host
+ * then refuses to arm it. Bind and the routing edit both refuse that state up
+ * front (secrets.ts, `header_already_bound`), so this is the tie-break of last
+ * resort rather than a state the API can produce.
+ */
+export function deriveRules(
+  bindings: readonly BindingRuleRow[], secrets: readonly SecretRuleRow[],
+): TransformRule[] {
+  const byId = new Map(secrets.map((s) => [s.id, s]));
+  // Binding id order — ULIDs, so creation order. Deterministic on purpose: the
+  // claim below is first-come, and a claim decided by whatever order the database
+  // happened to return would make two pushes that are supposed to be identical
+  // differ.
+  const ordered = [...bindings].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const byHost = new Map<string, Record<string, string>>();
+  for (const b of ordered) {
+    const s = byId.get(b.secretId);
+    if (!s) continue;
+    for (const rawHost of s.allow ?? []) {
+      const host = rawHost.toLowerCase();
+      let headers = byHost.get(host);
+      if (!headers) { headers = {}; byHost.set(host, headers); }
+      const free = (s.headers ?? []).find((h) => headers![h] === undefined);
+      if (free === undefined) continue;
+      headers[free] = b.placeholder;
+    }
+  }
+  return [...byHost.entries()]
+    // A host every one of whose claimants was unplaceable leaves an empty map;
+    // the host-agent drops a rule with no headers, so do not emit one.
+    .filter(([, headers]) => Object.keys(headers).length > 0)
+    .map(([host, headers]) => ({ host, headers }))
+    .sort((a, b) => (a.host < b.host ? -1 : a.host > b.host ? 1 : 0));
+}
+
+/** The live binding rows for a set of sandboxes, plus the secrets they name. */
+async function bindingRows(dbOrTx: any, sandboxIds: readonly string[]): Promise<{
+  bindings: Array<BindingRuleRow & { sandboxId: string }>; secrets: SecretRuleRow[];
+}> {
+  if (sandboxIds.length === 0) return { bindings: [], secrets: [] };
+  const bindings: Array<BindingRuleRow & { sandboxId: string }> = await dbOrTx
+    .select({
+      id: sandboxSecretBindings.id,
+      sandboxId: sandboxSecretBindings.sandboxId,
+      secretId: sandboxSecretBindings.secretId,
+      placeholder: sandboxSecretBindings.placeholder,
+    })
+    .from(sandboxSecretBindings)
+    .where(and(
+      sandboxIds.length === 1
+        ? eq(sandboxSecretBindings.sandboxId, sandboxIds[0])
+        : inArray(sandboxSecretBindings.sandboxId, sandboxIds as string[]),
+      isNull(sandboxSecretBindings.revokedAt),
+    ));
+  // inArray is never handed an empty list — an empty ANY() binding is a
+  // version-dependent footgun (matches nothing, or errors).
+  if (bindings.length === 0) return { bindings, secrets: [] };
+  const secretIds = [...new Set(bindings.map((b) => b.secretId))];
+  const secrets: SecretRuleRow[] = await dbOrTx
+    .select({ id: orgSecrets.id, allow: orgSecrets.allow, headers: orgSecrets.headers })
+    .from(orgSecrets)
+    .where(and(inArray(orgSecrets.id, secretIds), isNull(orgSecrets.deletedAt)));
+  return { bindings, secrets };
+}
+
+/**
+ * The transform rules one sandbox's LIVE bindings imply, read straight from the
+ * rows. Two plain selects rather than a join: the org_secrets read is keyed on a
+ * small id set, and staying inside the query builder keeps this exercisable
+ * against the same fake the route tests already drive.
+ *
+ * Runs on the CALLER's handle, so a bind that inserted its row moments earlier
+ * in the same transaction sees it.
+ */
+export async function derivedRulesFor(dbOrTx: any, sandboxId: string): Promise<TransformRule[]> {
+  const { bindings, secrets } = await bindingRows(dbOrTx, [sandboxId]);
+  return deriveRules(bindings, secrets);
+}
+
+/** One sandbox's derived rules, WITH the rows they came from — so a caller can
+ *  also ask whether every binding actually got a place. */
+export type DerivedForSandbox = {
+  rules: TransformRule[];
+  bindings: BindingRuleRow[];
+  secrets: readonly SecretRuleRow[];
+};
+
+/**
+ * Same derivation, for a SET of sandboxes, in a fixed two queries.
+ *
+ * Exists for the routing-edit path: changing a secret's allow[]/headers[] changes
+ * the derived rules of every sandbox it is bound to at once, and that fan-out has
+ * to be checked inside the same transaction as the rewrap. A per-sandbox loop
+ * there would put two queries per bound sandbox inside one transaction.
+ */
+export async function derivedRulesForMany(
+  dbOrTx: any, sandboxIds: readonly string[],
+): Promise<Map<string, DerivedForSandbox>> {
+  const { bindings, secrets } = await bindingRows(dbOrTx, sandboxIds);
+  const bySandbox = new Map<string, Array<BindingRuleRow & { sandboxId: string }>>();
+  for (const b of bindings) {
+    const list = bySandbox.get(b.sandboxId);
+    if (list) list.push(b); else bySandbox.set(b.sandboxId, [b]);
+  }
+  const out = new Map<string, DerivedForSandbox>();
+  for (const id of sandboxIds) {
+    const rows = bySandbox.get(id) ?? [];
+    out.set(id, { rules: deriveRules(rows, secrets), bindings: rows, secrets });
+  }
+  return out;
+}
+
+/**
+ * Which live bindings the derived rules left with no header of their own, and on
+ * which host.
+ *
+ * This is the host's own arming condition (secretsPolicySupportsArming: for every
+ * allowed host, SOME header this binding named must carry ITS placeholder), and it
+ * is checked for EVERY binding on the sandbox rather than only the one being
+ * edited — because the host's answer to one unarmable binding is to refuse the
+ * sandbox's WHOLE lease, which takes every other credential on it down too. So a
+ * routing edit that displaces a co-tenant is exactly as fatal as one that
+ * displaces itself.
+ */
+export function unplacedBindings(d: DerivedForSandbox): Array<{ bindingId: string; host: string }> {
+  const byId = new Map(d.secrets.map((s) => [s.id, s]));
+  const out: Array<{ bindingId: string; host: string }> = [];
+  for (const b of d.bindings) {
+    const s = byId.get(b.secretId);
+    if (!s) continue;                                    // deleted: the lease drops it too
+    for (const rawHost of s.allow ?? []) {
+      const host = rawHost.toLowerCase();
+      const headers = d.rules.find((r) => r.host === host)?.headers ?? {};
+      if (!(s.headers ?? []).some((h) => headers[h] === b.placeholder)) {
+        out.push({ bindingId: b.id, host });
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * The policy actually in force for `sandboxId`: `pol` with its binding-derived
+ * transform rules merged in.
+ *
+ * `pol` is passed in rather than read here because the two callers differ: a
+ * push replays the STORED policy, while POST /:id/network has to merge onto the
+ * policy the request is about to store, before it is stored.
+ *
+ * Throws PolicyCapError when the merge exceeds a host ceiling.
+ */
+export async function effectivePolicy(
+  dbOrTx: any, sandboxId: string, pol: NetworkPolicy | null,
+): Promise<NetworkPolicy | null> {
+  if (!pol) return null;                                   // nothing to merge onto
+  return withDerivedRules(pol, await derivedRulesFor(dbOrTx, sandboxId));
+}
+
 /**
  * The `egress` fragment to splice into a host command payload.
  *
@@ -354,12 +661,22 @@ export function storedPolicy(sbx: { metadata?: unknown } | null | undefined): Ne
  * the host applies it before cloud-hypervisor runs and a follow-up command
  * would leave the guest unfiltered for the width of its own boot.
  *
+ * It carries the EFFECTIVE policy (stored + derived binding rules), so a
+ * sandbox that was bound while it was still provisioning comes up armed, and a
+ * host recovering its fleet after a restart re-applies the same bytes a fresh
+ * TAP would get. `dbOrTx` is required, not defaulted: the read has to run on the
+ * caller's transaction when the enqueue is transactional.
+ *
  * Call sites do NOT reach for this directly: `enqueueHostCommand` applies it to
  * every op classified fresh-TAP in hostCommandPolicy.ts, so a new fresh-TAP op
  * cannot be added without the replay.
  */
-export function egressPayload(sandboxId: string, sbx: { metadata?: unknown } | null | undefined) {
-  const p = storedPolicy(sbx);
+export async function egressPayload(
+  sandboxId: string, sbx: { metadata?: unknown } | null | undefined, dbOrTx: any,
+): Promise<{ egress?: ReturnType<typeof toHostPayload> }> {
+  const stored = storedPolicy(sbx);
+  if (!stored) return {};
+  const p = await effectivePolicy(dbOrTx, sandboxId, stored);
   return p ? { egress: toHostPayload(sandboxId, p) } : {};
 }
 
@@ -384,6 +701,13 @@ export function egressPayload(sandboxId: string, sbx: { metadata?: unknown } | n
  *   - Copied verbatim rather than re-derived, so the replay stays byte-identical
  *     (see NetworkPolicy). A parent on the legacy {mode,cidrs} shape is
  *     normalized to the canonical v2 policy by storedPolicy on the way through.
+ *   - It copies the TENANT's policy and nothing else, because that is all the row
+ *     holds. Org-secret transform rules are derived per sandbox from its own
+ *     bindings, and a clone has none — so a child cannot inherit its parent's
+ *     placeholder. It must not: a placeholder is a bearer capability for ONE
+ *     sandbox, and a rule carrying one with no binding behind it makes the host
+ *     read every request to that host as "this would have carried a credential"
+ *     and fail it closed, forever.
  * A child is never LESS restricted than its parent; loosening it is an explicit
  * POST /:id/network on the child.
  */

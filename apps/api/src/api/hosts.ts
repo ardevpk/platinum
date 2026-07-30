@@ -2612,7 +2612,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // The `?? null` is what turns the absent key into the explicit CLEAR
       // instruction; dropping it would emit `egress: undefined`, which JSON
       // erases, and the host would read the item as "no policy field at all".
-      policies.push({ sandboxId, egress: egressPayload(sandboxId, row).egress ?? null });
+      //
+      // Awaited because the Wire carries the org-secret transform rules DERIVED
+      // from this sandbox's live bindings (api/network.ts). Answering the stored
+      // policy alone would hand a recovering host a policy with no rule for a
+      // bound credential, and it refuses to arm one its policy cannot express —
+      // so every credential on the host would go dark after a restart.
+      policies.push({ sandboxId, egress: (await egressPayload(sandboxId, row, db)).egress ?? null });
     }
 
     return c.json({ policies });

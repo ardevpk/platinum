@@ -49,12 +49,27 @@
 //     refuses to arm a credential on a sandbox whose egress policy cannot
 //     protect it (secretsPolicySupportsArming, hosts/host-agent/cmd/host-agent/
 //     egresssecrets.go), and that refusal used to arrive as a 503 at request
-//     time with nothing connecting it back to the bind. So bind now evaluates
-//     the sandbox's stored policy up front, refuses with an actionable 409 when
-//     it cannot carry a credential, and WRITES the transform rule itself when it
-//     can. The CP writes it because it must: the placeholder is never returned
-//     by this API, so no caller can author that rule. See the bind handler for
-//     the ordering, and for what happens to a sandbox that is not running.
+//     time with nothing connecting it back to the bind. So bind evaluates the
+//     sandbox's stored policy up front and refuses with an actionable 409 when
+//     it cannot carry a credential. See the bind handler for the ordering, and
+//     for what happens to a sandbox that is not running yet.
+//  7. THE TRANSFORM RULE IS DERIVED, NEVER STORED. The rule that carries a
+//     binding's placeholder is computed from `sandbox_secret_bindings ⋈
+//     org_secrets` every time a policy is pushed to a host, and written nowhere.
+//     This file briefly did the opposite — it wrote the rule into
+//     `sandboxes.metadata.network.rules`, which is the TENANT's field and is
+//     REPLACED wholesale by POST /v1/sandboxes/:id/network. Shared mutable state
+//     with no ownership marker, and four defects fell out of it: a second bind
+//     naming the same header clobbered the first (and the host then refused the
+//     WHOLE lease, so both went unarmed after two 201s); unbind left the dead
+//     placeholder behind forever; any tenant policy edit silently disarmed every
+//     binding, unrecoverably, because no caller can author the rule back; and the
+//     aggregate per-host header count was never checked against what the host
+//     parser accepts, so two secrets each inside the per-secret cap could
+//     together produce a policy the host rejects wholesale — failing every
+//     subsequent start of the sandbox. api/network.ts owns the derivation and the
+//     ownership note; this file's job is to refuse a bind that cannot be
+//     expressed, and to push after every change.
 //
 // ── Org-role gate, and why `secrets:use` alone is not enough ───────────────
 // `POST /v1/auth/api-keys` has NO org-role gate: any plain member can mint
@@ -86,7 +101,13 @@ import {
   type SecretCtx, type SecretEnvelopeV2, type SecretOnEcho,
 } from '../orgSecrets/crypto';
 import { mint } from '../orgSecrets/placeholder';
-import { ALL_TRAFFIC, normalizeDomain, storedPolicy, toHostPayload, type NetworkPolicy } from './network';
+import {
+  ALL_TRAFFIC, MAX_HEADERS_PER_HOST, MAX_RULE_HOSTS, PolicyCapError,
+  derivedRulesFor, derivedRulesForMany, effectivePolicy, freeHeaderFor, normalizeDomain,
+  storedPolicy, toHostPayload, unplacedBindings, withDerivedRules,
+  type NetworkPolicy,
+} from './network';
+import { LEASEABLE_SANDBOX_STATES } from '../orgSecrets/lease';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { waitForCommand } from './_helpers';
 import { audit } from '../audit';
@@ -123,14 +144,13 @@ const FORBIDDEN_HEADERS = new Set([
   'proxy-authorization', 'proxy-connection',
 ]);
 
-export const MAX_ALLOW_ENTRIES = 32;
-export const MAX_HEADER_NAMES = 16;
-/** Ceilings the HOST re-validates (egresspolicy.Parse: maxRuleHosts,
- *  maxHeadersPerHost). A policy that exceeds either is rejected wholesale on
- *  apply, so a bind that would push it over is refused here with a message that
- *  names the cap instead of failing as an opaque apply error. */
-export const MAX_POLICY_RULE_HOSTS = 32;
-export const MAX_POLICY_HEADERS_PER_HOST = 16;
+/** Per-SECRET ceilings, aliased to the per-HOST ceilings the host parser enforces
+ *  (network.ts, mirroring egresspolicy.Parse) rather than re-declared: one secret
+ *  can never on its own exceed what one host will accept. They are NOT the whole
+ *  story — the cap that actually bites is the AGGREGATE across every binding on a
+ *  sandbox, which only the derive can see (see network.ts withDerivedRules). */
+export const MAX_ALLOW_ENTRIES = MAX_RULE_HOSTS;
+export const MAX_HEADER_NAMES = MAX_HEADERS_PER_HOST;
 /** ≤16 bindings per sandbox — v2 §0 caps the substitution work at ≤1
  *  occurrence per binding per request, i.e. ≤16 total. */
 export const MAX_BINDINGS_PER_SANDBOX = 16;
@@ -452,24 +472,200 @@ export function policyGapsForBinding(pol: NetworkPolicy | null, allow: string[])
 }
 
 /**
- * Return `pol` with a transform rule for every host in `allow`, setting each
- * named header to `placeholder`.
+ * The first host on `allow` where every one of this secret's `headers` is already
+ * carrying another binding's placeholder — i.e. where this credential has nowhere
+ * to land — or null when all of them have room.
  *
- * Merges into any rule the caller already authored for the same host rather
- * than replacing it, and forces `proxy` on because substitution cannot happen
- * without terminating TLS.
+ * A transform Sets ONE value into ONE header for ONE host, and the host
+ * substitutes each binding at most once per request. The guest chooses neither
+ * the header nor the destination, so there is no request in which a second
+ * credential occupying the same pair could be the right one. Every way of
+ * accepting it is worse than refusing:
+ *   * overwrite   → the first binding is orphaned, the host cannot match it, and
+ *                   it refuses the WHOLE lease. Both credentials go unarmed after
+ *                   two 201s, with nothing pointing back at the bind that did it.
+ *                   This is what the storing implementation did.
+ *   * concatenate → both placeholders in one header value. Both resolve (the cap
+ *                   is one per BINDING), so the request goes out carrying
+ *                   `credA credB` in Authorization: armed, and rejected by every
+ *                   origin.
+ *   * duplicate   → the same placeholder in two headers. The second occurrence is
+ *                   past the per-binding cap, the host counts it unresolved and
+ *                   REFUSES the request (egressproxy.go), so every HTTPS call to
+ *                   that hostname 503s.
+ * So it is a 409 at bind time, naming the host and the headers with no room.
  */
-export function withBindingRules(
-  pol: NetworkPolicy, allow: string[], headers: string[], placeholder: string,
-): NetworkPolicy {
-  const rules = pol.rules.map((r) => ({ host: r.host, headers: { ...r.headers } }));
+export function headerCollision(
+  derived: readonly { host: string; headers: Record<string, string> }[],
+  allow: readonly string[], headers: readonly string[],
+): { host: string; headers: readonly string[] } | null {
   for (const rawHost of allow) {
     const host = rawHost.toLowerCase();
-    let rule = rules.find((r) => r.host === host);
-    if (!rule) { rule = { host, headers: {} }; rules.push(rule); }
-    for (const h of headers) rule.headers[h] = placeholder;
+    if (freeHeaderFor(derived, host, headers) === null) return { host, headers };
   }
-  return { ...pol, rules, proxy: true };
+  return null;
+}
+
+/** A merged policy the host would reject, as the 409 a caller can act on. */
+function capRefusal(e: PolicyCapError): SecretInputError {
+  return new SecretInputError(
+    `${e.message} — this sandbox's existing transform rules and bindings already claim that budget`,
+    'policy_header_limit', 409,
+  );
+}
+
+/**
+ * Push the sandbox's EFFECTIVE egress policy (its stored tenant policy with the
+ * transform rules of its live bindings merged in) to the host that holds it.
+ *
+ * The ONE push helper for this file, used by bind, unbind and the arm-on-boot
+ * path below, so all three ship the same bytes as the fresh-TAP replay does.
+ * Returns false when the host did not accept it (or there was nothing to push).
+ */
+async function pushEffectivePolicy(
+  sandboxId: string, hostId: string, pol: NetworkPolicy, waitMs: number,
+): Promise<boolean> {
+  const wire = await effectivePolicy(db, sandboxId, pol);
+  if (!wire) return false;
+  const cmdId = await enqueueHostCommand({
+    hostId, sandboxId, op: 'sandbox.egress_policy', payload: toHostPayload(sandboxId, wire),
+  });
+  if (waitMs <= 0) return true;
+  const cmd = await waitForCommand(cmdId, waitMs, 25);
+  return !!cmd && cmd.status !== 'failed';
+}
+
+/** Fetch just enough of a sandbox row to push its policy. */
+async function policyTarget(sandboxId: string): Promise<
+  { state: string; hostId: string | null; pol: NetworkPolicy | null; deleted: boolean } | null
+> {
+  const [row] = await db.select({
+    state: sandboxes.state, hostId: sandboxes.hostId,
+    metadata: sandboxes.metadata, deletedAt: sandboxes.deletedAt,
+  }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+  if (!row) return null;
+  return {
+    state: row.state, hostId: row.hostId, deleted: row.deletedAt != null,
+    pol: storedPolicy(row as { metadata?: unknown }),
+  };
+}
+
+/**
+ * How long, and how often, the arm-on-boot watcher waits for a sandbox to reach
+ * `running`.
+ *
+ * A bind is legal on `provisioning` / `starting` / `resuming` / `restoring`
+ * (LEASEABLE_SANDBOX_STATES) — the credential must be armed before the guest's
+ * first outbound packet, not after. But there is nothing to push to yet: the
+ * host's applyEgressPolicy needs a live TAP and answers "not running on this
+ * host" otherwise. The boot command that IS in flight was enqueued before this
+ * bind existed, so its payload cannot carry the new rule.
+ *
+ * So: watch, then push once it is up. 3 minutes at 250 ms is ~720 primary-key
+ * reads, the same shape as the create path's ssh-key injector. A boot slower
+ * than that (a multi-GiB chunked template materializing from S3 can run minutes)
+ * falls back to the next fresh-TAP transition, which replays the derived rules
+ * like any other — the credential is late, never wrong.
+ */
+const ARM_WATCH_MS = 180_000;
+const ARM_POLL_MS = 250;
+
+/** States from which the sandbox will never reach `running` on its own. */
+const ARM_GIVE_UP_STATES = new Set(['stopped', 'archived', 'failed-start', 'failed', 'deleted']);
+
+/**
+ * Fire-and-forget: arm this sandbox's bindings as soon as it is running.
+ *
+ * Deliberately not awaited — the bind response must not block on a cold boot —
+ * and deliberately best-effort: it lives in this process, so a control-plane
+ * restart drops it. That is acceptable because it is a LATENCY optimisation over
+ * the durable path (the fresh-TAP replay), never the only one.
+ */
+function armWhenRunning(sandboxId: string): void {
+  (async () => {
+    const deadline = Date.now() + ARM_WATCH_MS;
+    while (Date.now() < deadline) {
+      const t = await policyTarget(sandboxId);
+      if (!t || t.deleted || ARM_GIVE_UP_STATES.has(t.state)) return;
+      if (t.state === 'running' && t.hostId && t.pol) {
+        // No wait: nobody is holding a request open on this, and the host
+        // re-checks arming on every policy apply anyway.
+        await pushEffectivePolicy(sandboxId, t.hostId, t.pol, 0);
+        return;
+      }
+      await Bun.sleep(ARM_POLL_MS);
+    }
+    console.warn(`[secrets] gave up waiting for ${sandboxId} to boot before arming; the next start will replay the rules`);
+  })().catch((e) => console.warn(`[secrets] arm-on-boot for ${sandboxId} failed: ${e?.message ?? e}`));
+}
+
+/**
+ * After a routing edit, is every sandbox this secret is bound to still (a) inside
+ * the host's per-host ceilings and (b) able to arm EVERY binding it holds?
+ *
+ * (a) is the aggregate cap. Widening `allow` onto a host whose header budget is
+ *     already spent — by the tenant's own transforms, or by co-tenant bindings —
+ *     produces a policy egresspolicy.Parse rejects wholesale, which fails every
+ *     subsequent start of the sandbox. Refused, never clamped.
+ * (b) is the host's arming condition, and it is checked for every binding on the
+ *     sandbox, not just this secret's. One header on one host carries one
+ *     credential, so moving this secret onto an occupied header displaces somebody
+ *     — and the host answers ONE unarmable binding by refusing the sandbox's WHOLE
+ *     lease. Checking only the edited secret would let it break its neighbours.
+ *
+ * Throws SecretInputError(409) so the caller's transaction rolls the rewrap back.
+ * Two reads, regardless of how many sandboxes are bound.
+ */
+async function assertBoundSandboxesStayArmable(
+  tx: any, sandboxIds: readonly string[], secretId: string,
+): Promise<void> {
+  if (sandboxIds.length === 0) return;
+  const [derived, rows] = await Promise.all([
+    derivedRulesForMany(tx, sandboxIds),
+    tx.select({ id: sandboxes.id, metadata: sandboxes.metadata }).from(sandboxes)
+      .where(inArray(sandboxes.id, sandboxIds as string[])),
+  ]);
+  const polById = new Map<string, NetworkPolicy | null>(
+    (rows as Array<{ id: string; metadata: unknown }>).map((r) => [r.id, storedPolicy(r)]),
+  );
+  for (const sandboxId of sandboxIds) {
+    const d = derived.get(sandboxId);
+    if (!d) continue;
+    try {
+      withDerivedRules(polById.get(sandboxId) ?? null, d.rules);
+    } catch (e: any) {
+      if (e instanceof PolicyCapError) throw capRefusal(e);
+      throw e;
+    }
+    const unplaced = unplacedBindings(d);
+    if (unplaced.length) {
+      const own = unplaced.some((u) => d.bindings.some((b) => b.id === u.bindingId && b.secretId === secretId));
+      throw new SecretInputError(
+        `this routing leaves ${unplaced.length} binding(s) on ${sandboxId} with no header of their own `
+        + `(${[...new Set(unplaced.map((u) => u.host))].join(', ')})`
+        + (own ? '' : ' — including one belonging to ANOTHER secret')
+        + '. One header on one host carries one credential, and the host refuses the whole sandbox\'s lease when any '
+        + 'binding is unarmable, so the edit is refused instead.',
+        'header_already_bound', 409,
+      );
+    }
+  }
+}
+
+/**
+ * Re-apply the effective policy to every RUNNING sandbox in `sandboxIds`.
+ * Fire-and-forget: see the call site for why this is not allowed to fail an edit.
+ */
+function repushBoundSandboxes(sandboxIds: readonly string[]): void {
+  if (sandboxIds.length === 0) return;
+  (async () => {
+    for (const sandboxId of sandboxIds) {
+      const t = await policyTarget(sandboxId);
+      if (!t || t.deleted || t.state !== 'running' || !t.hostId || !t.pol) continue;
+      await pushEffectivePolicy(sandboxId, t.hostId, t.pol, 0)
+        .catch((e) => console.warn(`[secrets] re-push after a routing edit failed for ${sandboxId}: ${e?.message ?? e}`));
+    }
+  })().catch(() => {});
 }
 
 async function bumpSecretsEpoch(tx: any, sandboxIds: string[]): Promise<void> {
@@ -589,8 +785,19 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // So the policy is evaluated here. What the CALLER must have set is the part
   // that changes the sandbox's own reachability, because silently imposing
   // default-deny on bind would cut off traffic they never asked us to touch.
-  // What the CP writes is the transform rule, because it must: the placeholder
-  // is never returned by this API, so no caller can author that rule.
+  // The transform rule is the CP's, because it must be: the placeholder is never
+  // returned by this API, so no caller can author it. It is DERIVED from the rows
+  // rather than written into the tenant's policy — see rule 7 in the header.
+  //
+  // Four refusals, in this order, and the order is what makes them race-free
+  // (they all sit under the sandbox row's FOR UPDATE lock):
+  //   env_name_conflict    — this env name is already live on the sandbox
+  //   binding_limit        — 16 bindings per sandbox
+  //   header_already_bound — on some allowed host, every header this secret may use
+  //                          is already carrying another binding's credential.
+  //                          One header on one host carries exactly one value.
+  //   policy_header_limit  — the MERGED policy would exceed a host ceiling, which
+  //                          the host rejects wholesale (so: never produce it)
   .post('/bindings', handle(async (c) => {
     const auth = c.get('auth');
     const deny = denyUnlessManager(c, auth);
@@ -644,27 +851,40 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (live.some((b: { envName: string }) => b.envName === envName)) return { kind: 'env_taken' as const };
       if (live.length >= MAX_BINDINGS_PER_SANDBOX) return { kind: 'cap' as const, count: live.length };
 
+      // Would this credential land where another one already is? Checked from the
+      // rows the datapath is derived from, under the same row lock as the insert,
+      // so two concurrent binds cannot both see the pair free.
+      const secHeaders = (sec.headers ?? []) as string[];
+      const clash = headerCollision(await derivedRulesFor(tx, sandboxId), secAllow, secHeaders);
+      if (clash) return { kind: 'header_taken' as const, ...clash };
+
       const [created] = await tx.insert(sandboxSecretBindings).values({
         id: `sb_${ulid()}`, sandboxId, orgId: auth.orgId, secretId: sec.id, envName,
         placeholder: mint(),
       }).returning();
       await bumpSecretsEpoch(tx, [sandboxId]);
 
-      // Write the transform rule for this binding, one per allowed host, into
-      // every header the secret names. The rule carries the PLACEHOLDER, never
-      // the value: the policy is readable through GET /:id/network and is
-      // rendered verbatim by the host's fingerprint helper, so a value here
-      // would defeat the whole point.
-      const nextPol = withBindingRules(pol!, secAllow, (sec.headers ?? []) as string[], created.placeholder);
-      const meta = { ...((sbx.metadata ?? {}) as Record<string, unknown>) };
-      meta.network = { ...nextPol, applied_at: new Date().toISOString() };
-      delete (meta as Record<string, unknown>).egress;
-      await tx.update(sandboxes).set({ metadata: meta }).where(eq(sandboxes.id, sandboxId));
+      // The transform rule is NOT written to the sandbox row. It is derived from
+      // the row that was just inserted, here and on every later push. Re-reading
+      // through derivedRulesFor rather than composing the new rule by hand is the
+      // point: there is one derivation, and this is a use of it, so the policy the
+      // host is about to enforce is the same policy the next start will replay.
+      //
+      // Throwing on an over-cap merge (rather than returning a kind) is what rolls
+      // the insert back — a bind that would produce a policy egresspolicy.Parse
+      // rejects must leave no row behind, because that policy failing to apply
+      // fails every subsequent start of the sandbox.
+      let nextPol: NetworkPolicy;
+      try {
+        nextPol = (await effectivePolicy(tx, sandboxId, pol))!;
+      } catch (e: any) {
+        if (e instanceof PolicyCapError) throw capRefusal(e);
+        throw e;
+      }
 
       return {
         kind: 'ok' as const, secret: sec, binding: created as BindingRow,
         policy: nextPol, hostId: sbx.hostId, state: sbx.state,
-        priorMeta: (sbx.metadata ?? {}) as Record<string, unknown>,
       };
     });
 
@@ -672,6 +892,15 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (out.kind === 'no_sandbox') return c.json({ error: 'sandbox not found', code: 'not_found' }, 404);
     if (out.kind === 'env_taken') {
       return c.json({ error: `this sandbox already has a live binding named ${envName}`, code: 'env_name_conflict' }, 409);
+    }
+    if (out.kind === 'header_taken') {
+      return c.json({
+        error: `every header this secret may use (${out.headers.join(', ')}) is already carrying another binding's `
+          + `credential for ${out.host} — one header on one host can carry one credential. Unbind that one first, or `
+          + 'give this secret a header of its own.',
+        code: 'header_already_bound',
+        host: out.host, headers: out.headers,
+      }, 409);
     }
     if (out.kind === 'cap') {
       return c.json({
@@ -688,13 +917,9 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }, 409);
     }
 
-    // Push the rule to the host. A running sandbox must be enforcing it before
-    // the bind is reported as done; otherwise the caller is told a credential is
-    // attached while the datapath still knows nothing about it.
-    //
-    // A sandbox that is not running has nothing to push to — the policy is in
-    // its row, and every fresh-TAP path replays it from there on the way back up
-    // (hostCommandPolicy.withEgressReplay).
+    // Push the merged policy to the host. A running sandbox must be enforcing it
+    // before the bind is reported as done; otherwise the caller is told a
+    // credential is attached while the datapath still knows nothing about it.
     if (out.state === 'running' && out.hostId) {
       let applied = false;
       try {
@@ -709,13 +934,13 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
       if (!applied) {
         // Undo, so a caller never holds a binding the datapath is not carrying.
-        // Revoking rather than deleting keeps the row as evidence, and the
-        // epoch bump on the way out makes the host re-lease and drop it.
+        // Revoking rather than deleting keeps the row as evidence, and the epoch
+        // bump on the way out makes the host re-lease and drop it. There is no
+        // policy to un-write: removing the row removes the rule.
         await db.transaction(async (tx) => {
           await tx.update(sandboxSecretBindings)
             .set({ revokedAt: new Date() })
             .where(eq(sandboxSecretBindings.id, out.binding.id));
-          await tx.update(sandboxes).set({ metadata: out.priorMeta }).where(eq(sandboxes.id, sandboxId));
           await bumpSecretsEpoch(tx, [sandboxId]);
         }).catch(() => {});
         return c.json({
@@ -723,6 +948,14 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           code: 'policy_apply_failed',
         }, 503);
       }
+    } else if (out.hostId && LEASEABLE_SANDBOX_STATES.has(out.state)) {
+      // Placed, leaseable, but not up yet: `provisioning` / `starting` /
+      // `resuming` / `restoring`. The host will ask for this credential on its
+      // next reconcile and refuses to arm one whose applied policy carries no
+      // matching transform rule — and the boot command already in flight was
+      // enqueued before this binding existed, so its frozen payload cannot carry
+      // the rule. Watch for `running` and push then. See armWhenRunning.
+      armWhenRunning(sandboxId);
     }
 
     await audit(c, 'secret.bind', {
@@ -757,11 +990,32 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
     if (!out) return c.json({ error: 'binding not found', code: 'not_found' }, 404);
 
+    // Re-push, so the placeholder LEAVES the applied policy. The epoch bump above
+    // is what strips the credential (the host zeroizes on the next lease), but the
+    // dead rule is not merely untidy: the host reads a transform rule whose value
+    // is placeholder-shaped as "this request WOULD have carried a credential", so
+    // with nothing armed behind it every request to that host fails CLOSED. The
+    // storing implementation left it there forever.
+    //
+    // Best-effort, and not a reason to fail the unbind: the revoke has already
+    // happened and the security-relevant half (the credential is gone) is done.
+    let warning: string | undefined;
+    const t = await policyTarget(out.sandboxId);
+    if (t && !t.deleted && t.state === 'running' && t.hostId && t.pol) {
+      const ok = await pushEffectivePolicy(out.sandboxId, t.hostId, t.pol, 15_000)
+        .catch(() => false);
+      if (!ok) {
+        warning = 'the credential is revoked, but the host did not accept the updated egress policy — '
+          + 'requests from this sandbox to that hostname will fail closed until the policy is re-applied '
+          + '(POST /v1/sandboxes/:id/network, or the next start)';
+      }
+    }
+
     await audit(c, 'secret.unbind', {
       resourceType: 'secret', resourceId: out.secretId, sync: true,
       metadata: { binding_id: out.id, sandbox_id: out.sandboxId, env_name: out.envName },
     });
-    return c.json(publicBinding(out));
+    return c.json({ ...publicBinding(out), ...(warning ? { warning } : {}) });
   }))
 
   // ── create ───────────────────────────────────────────────────────────────
@@ -913,7 +1167,10 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (Object.keys(meta).length > 0) {
           await tx.update(orgSecrets).set(meta).where(eq(orgSecrets.id, sec.id));
         }
-        return { kind: 'ok' as const, row: { ...sec, ...meta } as SecretRow, gen: sec.currentGen, rewrapped: false };
+        return {
+          kind: 'ok' as const, row: { ...sec, ...meta } as SecretRow,
+          gen: sec.currentGen, rewrapped: false, affected: [] as string[],
+        };
       }
 
       // BUMP AND REWRAP — the whole reason this is a transaction.
@@ -941,13 +1198,22 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await tx.update(orgSecrets)
         .set({ ...meta, allow: nextAllow, headers: nextHeaders, onEcho: nextOnEcho, currentGen: newGen })
         .where(eq(orgSecrets.id, sec.id));
-      await bumpSecretsEpoch(tx, await liveBindingSandboxIds(tx, sec.id));
+      const affected = await liveBindingSandboxIds(tx, sec.id);
+      await bumpSecretsEpoch(tx, affected);
+
+      // A routing edit changes the DERIVED rules of every sandbox this secret is
+      // bound to, all at once — so it is the other way to produce a policy the
+      // host would reject wholesale, and it has to be checked here, after the
+      // UPDATE (so the derive reads the new routing) and inside this transaction
+      // (so a refusal rolls the rewrap back with it). Throwing is what does that.
+      await assertBoundSandboxesStayArmable(tx, affected, sec.id);
 
       return {
         kind: 'ok' as const,
         row: { ...sec, ...meta, allow: nextAllow, headers: nextHeaders, onEcho: nextOnEcho, currentGen: newGen } as SecretRow,
         gen: newGen,
         rewrapped: true,
+        affected,
       };
     });
 
@@ -955,6 +1221,14 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (out.kind === 'no_version') {
       return c.json({ error: 'secret has no live version — it cannot be edited', code: 'no_live_version' }, 409);
     }
+
+    // A routing edit changes what the datapath must carry, so re-push it. The
+    // epoch bump above only makes the host re-lease; the transform rules for a
+    // newly-allowed host, or a newly-named header, come from here. Best-effort and
+    // unawaited: the edit is committed either way, and every fresh-TAP transition
+    // replays the same derivation, so an unreachable host self-heals on its next
+    // start rather than blocking a metadata write on a fleet round-trip.
+    if (out.rewrapped) repushBoundSandboxes(out.affected);
 
     await audit(c, 'secret.update', {
       resourceType: 'secret', resourceId: id, sync: true,

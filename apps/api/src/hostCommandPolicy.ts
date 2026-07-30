@@ -279,6 +279,14 @@ export interface EnqueueArgs {
  * in the payload is left alone: POST /v1/sandboxes applies the request's policy
  * at create time and its bytes are authoritative.
  *
+ * What travels is the EFFECTIVE policy — the stored (tenant) policy with the
+ * transform rules of the sandbox's live org-secret bindings merged in. Those
+ * rules are derived here, at push time, and are stored nowhere; see the
+ * ownership note in api/network.ts. That is what makes a bind survive a tenant
+ * policy edit, and what arms a sandbox that was bound while it was still coming
+ * up. Only sandboxes that HAVE a stored policy pay the extra read: egressPayload
+ * short-circuits on null before it asks about bindings.
+ *
  * Failures propagate. A start that cannot prove what policy to re-apply must
  * not proceed as if there were none — the whole failure mode being fixed here
  * is "came back open, and nothing said so".
@@ -293,7 +301,7 @@ async function withEgressReplay(dbOrTx: any, args: EnqueueArgs): Promise<unknown
     sql`SELECT metadata FROM sandboxes WHERE id = ${args.sandboxId} LIMIT 1`,
   );
   const meta = (rows as any[])[0]?.metadata;
-  const eg = egressPayload(args.sandboxId, { metadata: meta });
+  const eg = await egressPayload(args.sandboxId, { metadata: meta }, dbOrTx);
   return Object.keys(eg).length ? { ...(payload as Record<string, unknown>), ...eg } : payload;
 }
 

@@ -8,7 +8,8 @@ import { egressCidrList } from './egressCidr';
 import { createHash } from 'node:crypto';
 import {
   normalizeNetwork, policyFromLegacy, toHostPayload, toPublicView,
-  storedPolicy, inheritedNetworkMetadata, type NetworkPolicy,
+  storedPolicy, inheritedNetworkMetadata, effectivePolicy, PolicyCapError,
+  type NetworkPolicy,
 } from './network';
 import { db } from '../db/client';
 import { sandboxes, templates, hosts, snapshots, volumes, sandboxIdempotencyKeys } from '../db/schema';
@@ -312,9 +313,19 @@ function hostSupportsPolicy(hostMetadata: unknown, policy: NetworkPolicy): boole
  * confirms. Persisting optimistically would leave `metadata.network` claiming a
  * restrictive policy the datapath never installed — and that stored value is
  * what every later start/migration replays, so the lie would become permanent.
+ *
+ * WHAT IS PUSHED IS NOT WHAT IS STORED, and the difference is deliberate. The
+ * row gets `policy` — the TENANT's policy, verbatim, because POST /:id/network
+ * has replace semantics and this field is theirs. The HOST gets the EFFECTIVE
+ * policy: the same thing with the transform rules of the sandbox's live
+ * org-secret bindings merged in (api/network.ts owns that merge). Because those
+ * rules are derived here rather than stored, a tenant edit that changes only
+ * CIDRs cannot silently disarm a bound credential — which it did, permanently,
+ * with no way for the caller to restore it: the placeholder is never returned by
+ * any endpoint, so nobody outside the control plane can author that rule.
  */
 async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Promise<
-  { ok: true; warning?: string } | { ok: false; response: Response }
+  { ok: true; wire: NetworkPolicy; warning?: string } | { ok: false; response: Response }
 > {
   const { sbx } = await loadSbx(c);
   if (!sbx || sbx.deletedAt) {
@@ -323,10 +334,25 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
   if (sbx.state !== 'running') {
     return { ok: false, response: c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409) };
   }
+  // Refuse rather than clamp: a policy over a host ceiling is rejected wholesale
+  // by egresspolicy.Parse, which would take the sandbox's entire nft chain with
+  // it. Naming the cap here is the only place a caller can act on it.
+  let wire: NetworkPolicy;
+  try {
+    wire = (await effectivePolicy(db, id, policy)) ?? policy;
+  } catch (e: any) {
+    if (e instanceof PolicyCapError) {
+      return { ok: false, response: c.json({
+        error: `${e.message} — unbind a secret from this sandbox, or move the transform to another host`,
+        code: 'policy_header_limit', cap: e.cap, limit: e.limit, host: e.host ?? null,
+      }, 409) };
+    }
+    throw e;
+  }
   const cmdId = await enqueueHostCommand({
     hostId: sbx.hostId!, sandboxId: id,
     op: 'sandbox.egress_policy',
-    payload: toHostPayload(id, policy),
+    payload: toHostPayload(id, wire),
   });
   // nftables ops are sub-50ms; the extra budget covers a transform policy, which
   // also mints a certificate authority and imports it into the guest over vsock.
@@ -342,7 +368,9 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
   // they did.
   let warning: string | undefined;
   const appliedV = Number((cmd.result as any)?.v ?? 1);
-  if (appliedV < 2 && (policy.domains.length > 0 || policy.rules.length > 0)) {
+  // Judged on the WIRE policy, not the stored one: a derived transform rule needs
+  // a v2 host exactly as much as a tenant-authored one does.
+  if (appliedV < 2 && (wire.domains.length > 0 || wire.rules.length > 0)) {
     warning = "this sandbox's host has not been upgraded for domain rules or transforms; "
       + 'the CIDR part of the policy is in force and everything else is denied';
   }
@@ -352,7 +380,7 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
   // fresh metadata.network would give storedPolicy() two answers.
   delete (meta as any).egress;
   await db.update(sandboxes).set({ metadata: meta }).where(eq(sandboxes.id, id));
-  return { ok: true, warning };
+  return { ok: true, wire, warning };
 }
 
 // Shell-escape a string into single-quoted bash form. Used by /files/find,
@@ -3569,7 +3597,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ok: true, mode: body.mode, cidrs });
   })
 
-  // GET /:id/network — read back the policy in force, in E2B's vocabulary.
+  // GET /:id/network — read back the policy IN FORCE, in E2B's vocabulary.
+  //
+  // "In force" includes the transform rules derived from this sandbox's live
+  // org-secret bindings, because those are genuinely applied to the datapath and
+  // a read-back that omitted them would report a policy the sandbox is not
+  // running. They are reflected but not WRITABLE: POST below replaces only the
+  // tenant's own fields (see applyNetworkPolicy), and the header values here are
+  // placeholders — bearer capabilities for this sandbox, never the credential.
   .get('/:id/network', async (c) => {
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
@@ -3577,13 +3612,31 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const p = storedPolicy(sbx);
     // No policy was ever set: egress is open, which is the documented default.
     if (!p) return c.json({ allow_internet_access: true, allow_out: [], deny_out: [], rules: {}, proxy: false });
-    return c.json(toPublicView(p, (sbx.metadata as any)?.network?.applied_at));
+    const appliedAt = (sbx.metadata as any)?.network?.applied_at;
+    try {
+      return c.json(toPublicView((await effectivePolicy(db, id, p)) ?? p, appliedAt));
+    } catch (e: any) {
+      // Unreachable through the API — bind and POST both refuse an over-cap
+      // merge — so this is a hand-edited row, and a read is the wrong place to
+      // 500 over it. Report the tenant's policy and say what is wrong with the
+      // rest rather than inventing a rule set.
+      if (e instanceof PolicyCapError) {
+        return c.json({ ...toPublicView(p, appliedAt), warning: `${e.message}; secret transform rules are not being applied` });
+      }
+      throw e;
+    }
   })
 
   // POST /:id/network — E2B's updateNetwork. REPLACE semantics, not merge: the
   // body is the complete new policy, and `{}` clears every rule. Merging would
   // make "lock this down" depend on what was there before, which is the wrong
   // default for a security control.
+  //
+  // "The body is the complete new policy" is scoped to the fields the TENANT
+  // owns (v/allow/deny/domains/allowDns/rules/proxy). The transform rules that
+  // carry an org secret's placeholder are not among them: they are derived from
+  // sandbox_secret_bindings on every push and are neither read from nor written
+  // to this body. So an edit here cannot clear them, and cannot set them either.
   //
   //   { "allow_internet_access": false }
   //   { "deny_out": ["0.0.0.0/0"], "allow_out": ["api.example.com"] }
@@ -3608,7 +3661,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const res = await applyNetworkPolicy(c, id, policy);
     if (!res.ok) return res.response;
     await audit(auth, 'sandbox.network', id, c);
-    return c.json({ ok: true, ...toPublicView(policy, new Date().toISOString()), ...(res.warning ? { warning: res.warning } : {}) });
+    // Answered with the policy that was actually APPLIED — the tenant's fields
+    // plus the derived binding rules — not just the half the request supplied.
+    return c.json({ ok: true, ...toPublicView(res.wire, new Date().toISOString()), ...(res.warning ? { warning: res.warning } : {}) });
   })
 
   .post('/:id/expose', async (c) => {

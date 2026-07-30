@@ -24,7 +24,7 @@ import { test, expect, mock, describe, beforeEach } from 'bun:test';
 import { Hono } from 'hono';
 import { SQL, Param, getTableColumns, getTableName } from 'drizzle-orm';
 import { sandboxes, hosts, orgSuspensions } from '../db/schema';
-import { sandboxSecretBindings } from '../orgSecrets/schema';
+import { orgSecrets, sandboxSecretBindings } from '../orgSecrets/schema';
 
 // A live keyring, set BEFORE ./hosts is imported: the lease route 503s without
 // one and the window assertions below would never be reached.
@@ -44,9 +44,9 @@ process.env.PT_EGRESS_POLICY_BURST = '100000';
 // ---------------------------------------------------------------------------
 
 type Row = Record<string, any>;
-const TABLES = [sandboxes, hosts, orgSuspensions, sandboxSecretBindings];
+const TABLES = [sandboxes, hosts, orgSuspensions, sandboxSecretBindings, orgSecrets];
 const store: Record<string, Row[]> = {
-  sandboxes: [], hosts: [], org_suspensions: [], sandbox_secret_bindings: [],
+  sandboxes: [], hosts: [], org_suspensions: [], sandbox_secret_bindings: [], org_secrets: [],
 };
 
 const COLKEY = new Map<any, string>();
@@ -123,7 +123,8 @@ function makeHandle() {
   };
 }
 
-mock.module('../db/client', () => ({ db: makeHandle(), sql: {}, url: '' }));
+const dbFake = makeHandle();
+mock.module('../db/client', () => ({ db: dbFake, sql: {}, url: '' }));
 mock.module('../audit', () => ({ audit: async () => undefined }));
 
 const { hostsRoute } = await import('./hosts');
@@ -319,7 +320,7 @@ describe('egress-policies: ANTI-DRIFT — the payload is egressPayload() verbati
       store.sandboxes.push(row);
       as(HOST_A);
       const body = await jsonOf(await post('/host_A/egress-policies', { sandboxIds: ['sbx_drift'] }));
-      const wantFragment = egressPayload('sbx_drift', row);
+      const wantFragment = await egressPayload('sbx_drift', row, dbFake);
       const want = wantFragment.egress ?? null;
       // Byte-for-byte, INCLUDING key order — a re-derived object with the same
       // keys in a different order is exactly the kind of drift that reads as
@@ -327,6 +328,34 @@ describe('egress-policies: ANTI-DRIFT — the payload is egressPayload() verbati
       expect(JSON.stringify(body.policies[0].egress)).toBe(JSON.stringify(want));
     });
   }
+
+  test('a bound sandbox recovers WITH its binding-derived transform rule', async () => {
+    // The rules that carry an org secret's placeholder are derived from the rows
+    // at push time and stored nowhere (api/network.ts). This endpoint is one of
+    // the three push paths, and the one that is easiest to forget: a host that
+    // recovered its fleet and got the STORED policy back would have no rule for
+    // a bound credential, refuse to arm it (secretsPolicySupportsArming), and
+    // every credential on that host would go dark after a restart — silently,
+    // because the sandboxes keep running.
+    store.sandboxes.push(sbx({
+      id: 'sbx_bound',
+      metadata: { network: { ...DENY_ALL_WITH_DOMAINS, rules: [], proxy: false } },
+    }));
+    store.sandbox_secret_bindings.push({
+      id: 'sb_1', sandboxId: 'sbx_bound', orgId: 'org_1', secretId: 'sec_1',
+      envName: 'STRIPE_KEY', placeholder: 'pt_secret_ABCDEFGHJKMNPQRSTVWXYZ0123', revokedAt: null,
+    });
+    store.org_secrets.push({
+      id: 'sec_1', orgId: 'org_1', name: 'stripe', currentGen: 1,
+      allow: ['api.stripe.com'], headers: ['authorization'], onEcho: 'block', deletedAt: null,
+    });
+    as(HOST_A);
+    const body = await jsonOf(await post('/host_A/egress-policies', { sandboxIds: ['sbx_bound'] }));
+    expect(body.policies[0].egress.rules).toEqual([
+      { host: 'api.stripe.com', headers: { authorization: 'pt_secret_ABCDEFGHJKMNPQRSTVWXYZ0123' } },
+    ]);
+    expect(body.policies[0].egress.proxy).toBe(true);
+  });
 
   test('the wire shape is the full fresh-TAP fragment (legacy view + v2 policy + sandboxId)', async () => {
     store.sandboxes.push(sbx({ id: 'sbx_shape', metadata: { network: DENY_ALL_WITH_DOMAINS } }));
