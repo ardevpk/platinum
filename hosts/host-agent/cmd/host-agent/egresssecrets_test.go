@@ -441,10 +441,11 @@ func TestScrubSplitAtMaxValueLength(t *testing.T) {
 
 // TestScrubSplitAcrossThreeReads delivers the credential in three pieces.
 //
-// Note what this can and cannot show. scrubMinFill == maxSecretValueLen, so a
-// value can straddle at most TWO sweeps by construction; three source reads
-// are coalesced by io.ReadAtLeast into one or two sweeps. That is a property
-// worth having a test hold still, not a gap.
+// The three reads may land in one sweep or in three: fill() waits only for the
+// bytes that make a release possible, so once the carry is covered every read
+// sweeps. Either way the retained tail is scrubCarry, which is what the split
+// has to survive — see TestScrubCatchesACredentialTrickledOneByteAtATime for
+// the degenerate end of the same property.
 func TestScrubSplitAcrossThreeReads(t *testing.T) {
 	filler := bytes.Repeat([]byte("f"), 5000)
 	set := secScrubber(secCred)
@@ -496,6 +497,123 @@ func TestScrubCarryIsConstant(t *testing.T) {
 			t.Fatalf("a %d-byte value released %d of %d bytes, want %d — the carry is data-dependent and leaks the value's length",
 				vl, got, produced, want)
 		}
+	}
+}
+
+// sseSource stands in for an origin streaming Server-Sent Events: one small
+// write per Read, and NO EOF — a token stream stays open for as long as the
+// model is talking, so nothing downstream may depend on the close to flush.
+type sseSource struct {
+	events chan []byte
+	stall  chan struct{}
+	cur    []byte
+}
+
+func (s *sseSource) Read(p []byte) (int, error) {
+	if len(s.cur) == 0 {
+		b, ok := <-s.events
+		if !ok {
+			// Out of events but still connected: block exactly as a live origin
+			// between tokens does, until Close.
+			<-s.stall
+			return 0, io.EOF
+		}
+		s.cur = b
+	}
+	n := copy(p, s.cur)
+	s.cur = s.cur[n:]
+	return n, nil
+}
+
+func (s *sseSource) Close() error { close(s.stall); return nil }
+
+// TestScrubStreamsWithoutWaitingForAFullBuffer is the SSE regression.
+//
+// fill() used to be io.ReadAtLeast(buf, 4096) on every pass, which BLOCKS until
+// the quantum arrives. The sweep after it still withheld the carry, so once the
+// ramp was over the guest got nothing until 4096 MORE bytes of origin output
+// had piled up — in ~4 KiB bursts, from a source that emits ~100 bytes at a
+// time and then goes quiet. An LLM token stream is exactly that source, and a
+// stream that never reaches the next quantum was delivered only at EOF.
+//
+// The source here produces the ramp, then 40 events, then STALLS without
+// closing. Everything the carry permits — produced minus scrubCarry — has to
+// reach the reader anyway, incrementally. Against the old fill() the reader
+// gets one byte and then blocks forever, so this test hangs to its deadline.
+func TestScrubStreamsWithoutWaitingForAFullBuffer(t *testing.T) {
+	const (
+		ramp   = scrubCarry + 1 // no byte can be released before this arrives
+		events = 40
+		event  = 100
+	)
+	src := &sseSource{events: make(chan []byte, events+1), stall: make(chan struct{})}
+	src.events <- bytes.Repeat([]byte("w"), ramp)
+	for i := 0; i < events; i++ {
+		src.events <- []byte("data: " + strings.Repeat("t", event-8) + "\n\n")
+	}
+	close(src.events)
+	defer src.Close()
+
+	want := ramp + events*event - scrubCarry
+	type result struct{ bytes, reads int }
+	done := make(chan result, 1)
+	go func() {
+		r := secScrubber(secCred).scrubBody(src)
+		buf := make([]byte, scrubChunk)
+		var got result
+		for got.bytes < want {
+			n, err := r.Read(buf)
+			if n > 0 {
+				got.bytes += n
+				got.reads++
+			}
+			if err != nil {
+				break
+			}
+		}
+		done <- got
+	}()
+
+	select {
+	case got := <-done:
+		if got.bytes != want {
+			t.Fatalf("the guest received %d of the %d bytes the carry allows", got.bytes, want)
+		}
+		// One read for the ramp's overhang plus one per event. A scrubber that
+		// batches to a quantum would deliver the same total in a handful of
+		// reads, which for a token stream is the whole complaint.
+		if got.reads < events {
+			t.Fatalf("%d bytes arrived in %d reads, want at least %d — the stream is being batched, not streamed",
+				got.bytes, got.reads, events)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("the scrubber withheld a live stream waiting for a full buffer — time-to-first-token is unbounded for any origin that pauses")
+	}
+}
+
+// TestScrubCatchesACredentialTrickledOneByteAtATime is the security half of the
+// change above: releasing on every short read must not open a boundary a slow
+// origin can walk a credential across.
+//
+// One byte per Read is the degenerate case — every single byte is its own sweep
+// and its own release decision. The retained tail is what has to carry the
+// property, and it is scrubCarry regardless of read size.
+func TestScrubCatchesACredentialTrickledOneByteAtATime(t *testing.T) {
+	const filler = 3000
+	body := strings.Repeat("f", filler) + secCred + strings.Repeat("f", filler)
+	chunks := make([][]byte, 0, len(body))
+	for i := 0; i < len(body); i++ {
+		chunks = append(chunks, []byte{body[i]})
+	}
+	got := secReadAll(t, secScrubber(secCred), chunks...)
+	if strings.Contains(got, secCred) {
+		t.Fatal("a credential trickled one byte at a time survived the scrubber")
+	}
+	if n := strings.Count(got, scrubToken); n != 1 {
+		t.Fatalf("%d redaction tokens, want 1", n)
+	}
+	if want := 2*filler + len(scrubToken); len(got) != want {
+		t.Fatalf("output is %d bytes, want %d", len(got), want)
 	}
 }
 
@@ -1490,40 +1608,19 @@ func TestArmedHeadResponseDropsContentLength(t *testing.T) {
 	}
 }
 
-// TestUnarmedRequestOnArmedSandboxIsStillScrubbed is the property that makes
-// the write-then-read-unarmed attack fail on-box: the follow-up read carries
-// no placeholder and substitutes nothing, so scrubbing keyed on "this request
-// substituted" would miss it entirely.
-func TestUnarmedRequestOnArmedSandboxIsStillScrubbed(t *testing.T) {
-	ph := secPlaceholder("followup")
-	secArena(t)
-	secHealthy(t)
-	// secHostB is allow-listed for the SANDBOX but carries no binding of its
-	// own, so nothing substitutes on it. It still has a transform rule, which
-	// is what the arming check requires for termination — but the rule is for
-	// an unrelated header with no placeholder in it.
-	pol := secPolicy(t, []egresspolicy.Rule{
-		{Host: secHostA, Headers: map[string]string{secAuthHeader: "Bearer " + ph}},
-		{Host: secHostB, Headers: map[string]string{"X-Tenant": "acme"}},
-	}, []string{secHostA, secHostB}, nil)
-	ent := secEntry(t, "sbx_followup", "10.42.7.15", pol)
-	secArm(t, "sbx_followup",
-		[]SecretBindingView{secView(ph, []string{secHostA}, []string{"authorization"})},
-		[]string{secCred})
-
-	origin := echoOrigin(t, nil, "stored: "+secCred)
-	rig := startArmedRig(t, ent, secHostB, origin, egresspolicy.VerdictAllowByDomain)
-
-	req := rig.send(t, http.MethodGet, "/what-was-stored", secHostB, nil)
-	resp := rig.read(t, req)
-	got := readBody(t, resp)
-	if strings.Contains(got, secCred) {
-		t.Fatalf("an unarmed read on an armed sandbox returned the credential: %q", got)
-	}
-	if got != "stored: "+scrubToken {
-		t.Fatalf("body = %q, want the credential redacted", got)
-	}
-}
+// TestUnarmedRequestOnArmedSandboxIsStillScrubbed used to live here. It read
+// back a stored credential over secHostB — a host allow-listed for the SANDBOX,
+// with a transform rule of its own but no placeholder in it — and required the
+// response to be scrubbed.
+//
+// Scrubbing is now applied per destination, so that response is delivered
+// verbatim. The read-back-from-elsewhere shape it modelled was never actually
+// closed (scrubResponse's own comment says so: the same host can be read
+// off-box), which is what reclassified scrubbing as an accidental-echo tripwire
+// rather than a boundary. On a CREDENTIAL destination every control it asserted
+// is unchanged. The inverse is now pinned by
+// TestTerminatedNonCredentialHostIsNotHygieneChecked in
+// egressproxy_scope_test.go, together with the reasoning.
 
 // ── the health gate ─────────────────────────────────────────────────────────
 
@@ -1694,77 +1791,19 @@ func TestPolicyReapplyDisarms(t *testing.T) {
 
 // ── forced termination at the TLS layer ─────────────────────────────────────
 
-// TestArmedSandboxTerminatesEvenWithoutARule is the regression test for the
-// blocking bug. handleTLS spliced on `len(RuleFor(sni)) == 0 || ca == nil`;
-// RuleFor is PER-SNI while NeedsCA() is GLOBAL, so an allow-listed host with no
-// rule of its own went out spliced — no substitution, no scrubbing, and no
-// error. A spliced connection cannot be scrubbed at all, which is what makes
-// this the load-bearing half of the write-then-read-unarmed defence.
-func TestArmedSandboxTerminatesEvenWithoutARule(t *testing.T) {
-	ph := secPlaceholder("terminate")
-	secArena(t)
-	secHealthy(t)
-	// secHostB is on the sandbox's domain list with NO transform rule at all.
-	pol := secPolicy(t, []egresspolicy.Rule{
-		{Host: secHostA, Headers: map[string]string{secAuthHeader: "Bearer " + ph}},
-	}, []string{secHostA, secHostB}, nil)
-	ent := secEntry(t, "sbx_terminate", "10.42.7.18", pol)
-	secArm(t, "sbx_terminate",
-		[]SecretBindingView{secView(ph, []string{secHostA}, []string{"authorization"})},
-		[]string{secCred})
-
-	origin := echoOrigin(t, nil, "leaked: "+secCred)
-	prevDial, prevReorig := dialUpstreamFn, reoriginateTLSFn
-	dialUpstreamFn = func(egresspolicy.Verdict, string, netip.AddrPort, int) (net.Conn, error) {
-		return net.Dial("tcp", origin.addr)
-	}
-	reoriginateTLSFn = func(nc net.Conn, _ string) (net.Conn, error) { return nc, nil }
-	t.Cleanup(func() { dialUpstreamFn, reoriginateTLSFn = prevDial, prevReorig })
-
-	guestSide, proxySide := net.Pipe()
-	dst := netip.AddrPortFrom(netip.MustParseAddr("203.0.113.10"), 443)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		handleTLS(proxySide, ent, dst)
-	}()
-
-	pool := x509.NewCertPool()
-	pool.AddCert(ent.ca.cert)
-	tc := tls.Client(guestSide, &tls.Config{
-		ServerName: secHostB, RootCAs: pool, MinVersion: tls.VersionTLS12,
-		NextProtos: []string{"http/1.1"},
-	})
-	if err := tc.Handshake(); err != nil {
-		t.Fatalf("the proxy did not terminate TLS for an armed sandbox's rule-less host: %v", err)
-	}
-	// The certificate the guest was served is the sandbox's own MITM leaf, not
-	// the origin's — that IS the termination.
-	if got := tc.ConnectionState().PeerCertificates[0].Subject.CommonName; got != secHostB {
-		t.Fatalf("served leaf CN = %q, want %q", got, secHostB)
-	}
-
-	req, _ := http.NewRequest(http.MethodGet, "/what-was-stored", nil)
-	req.Host = secHostB
-	if err := req.Write(tc); err != nil {
-		t.Fatalf("write request: %v", err)
-	}
-	resp, err := http.ReadResponse(bufio.NewReader(tc), req)
-	if err != nil {
-		t.Fatalf("read response: %v", err)
-	}
-	body := readBody(t, resp)
-	if strings.Contains(body, secCred) {
-		t.Fatalf("the response was spliced through unscrubbed: %q", body)
-	}
-	_ = tc.Close()
-	_ = guestSide.Close()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("handleTLS did not return")
-	}
-}
+// TestArmedSandboxTerminatesEvenWithoutARule used to live here. It pinned the
+// rule that an allow-listed host with NO transform rule of its own was still
+// terminated on a sandbox holding a credential, so that the response scrubber
+// could see it.
+//
+// Termination is now decided per destination (credentialDest in
+// egressproxy.go), and that host is spliced. The reversal is deliberate:
+// scrubbing is an accidental-echo tripwire rather than a boundary — it cannot
+// hold against an origin cooperating with the guest — and buying it cost every
+// other destination its HTTP/2, certificate pinning, mTLS, WebSockets, ranged
+// reads and compression. The replacement is
+// TestNonCredentialHostIsSplicedIntact in egressproxy_scope_test.go, which
+// asserts the inverse and carries the reasoning.
 
 // TestArmedSandboxRefusesEmptySNI: ParseSNI returns ("", nil) as SUCCESS for a
 // hello with no server_name. Once termination is triggered by "this sandbox has
@@ -1842,22 +1881,25 @@ func TestArmedSandboxRefusesEmptySNI(t *testing.T) {
 // and a spliced connection is never looked at again — proxyReg held no
 // connection list, and splice() had no deadline, no idle timeout and no
 // lifetime bound. Every sandbox is unarmed at boot and re-enters unarmed on any
-// lease hiccup, so the attack was: at guest boot open connections to a host on
-// the sandbox's `domains` list that has no transform rule of its own (so
-// RuleFor is empty and the connection splices), hold them, wait for the lease
-// to arm, write the credential to the vendor over a NEW connection, and read
-// the stored value back through a grandfathered one — where pumpHTTP,
-// armedResponseGuard and scrubResponse have never run and cannot be made to.
+// lease hiccup, so the attack was: at guest boot, open a connection to the host
+// the sandbox's credential is for (nothing is armed yet, so a live-lease gate
+// splices it), hold it, wait for the lease to arm, write the credential to that
+// vendor over a NEW connection, and read the stored value back through the
+// grandfathered one — where pumpHTTP, armedResponseGuard and scrubResponse have
+// never run and cannot be made to.
 //
 // The fix is that the refusal to splice is keyed on a STATIC property of the
 // applied policy rather than on a live lease, so it is already true at the
-// moment the first connection arrives.
+// moment the first connection arrives. That is unchanged by termination
+// becoming per destination: the destination is a credential destination because
+// the POLICY carries the placeholder for it, which is true before the guest has
+// a network at all.
 func TestConnectionOpenedBeforeArmingIsStillTerminated(t *testing.T) {
 	ph := secPlaceholder("beforearm")
 	secArena(t)
 	secHealthy(t)
-	// secHostA carries the rule (and therefore the placeholder); secHostB is
-	// allow-listed with no rule at all, which is the host the attack picks.
+	// secHostA carries the rule, and therefore the placeholder: it is the host
+	// the credential is for, and the one the attack has to reach.
 	pol := secPolicy(t, []egresspolicy.Rule{
 		{Host: secHostA, Headers: map[string]string{secAuthHeader: "Bearer " + ph}},
 	}, []string{secHostA, secHostB}, nil)
@@ -1888,14 +1930,14 @@ func TestConnectionOpenedBeforeArmingIsStillTerminated(t *testing.T) {
 	pool := x509.NewCertPool()
 	pool.AddCert(ent.ca.cert)
 	tc := tls.Client(guestSide, &tls.Config{
-		ServerName: secHostB, RootCAs: pool, MinVersion: tls.VersionTLS12,
+		ServerName: secHostA, RootCAs: pool, MinVersion: tls.VersionTLS12,
 		NextProtos: []string{"http/1.1"},
 	})
 	if err := tc.Handshake(); err != nil {
-		t.Fatalf("an UNARMED sandbox whose policy carries a placeholder must still terminate :443 — otherwise a connection opened now is opaque for the life of the sandbox: %v", err)
+		t.Fatalf("an UNARMED sandbox whose policy carries a placeholder for this host must still terminate it — otherwise a connection opened now is opaque for the life of the sandbox: %v", err)
 	}
-	if got := tc.ConnectionState().PeerCertificates[0].Subject.CommonName; got != secHostB {
-		t.Fatalf("served leaf CN = %q, want %q — the connection was spliced, not terminated", got, secHostB)
+	if got := tc.ConnectionState().PeerCertificates[0].Subject.CommonName; got != secHostA {
+		t.Fatalf("served leaf CN = %q, want %q — the connection was spliced, not terminated", got, secHostA)
 	}
 
 	// The lease arrives while the connection is already open.
@@ -1908,7 +1950,7 @@ func TestConnectionOpenedBeforeArmingIsStillTerminated(t *testing.T) {
 
 	// The read-back, over the connection that predates the credential.
 	req, _ := http.NewRequest(http.MethodGet, "/what-was-stored", nil)
-	req.Host = secHostB
+	req.Host = secHostA
 	if err := req.Write(tc); err != nil {
 		t.Fatalf("write request: %v", err)
 	}
