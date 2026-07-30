@@ -100,6 +100,10 @@ function evalWhere(node: any, rec: Rec): boolean {
   throw new Error(`fake db: unsupported predicate ${JSON.stringify(text)}`);
 }
 
+// Every db.update() the route issues during one test, in order. Cleared in the
+// shared beforeEach alongside `store`.
+const updates: Array<{ table: any; values: any; clause: any }> = [];
+
 function makeHandle() {
   const select = (proj?: any) => {
     const st: any = { proj, table: null, joins: [], where: null, limit: Infinity };
@@ -140,7 +144,15 @@ function makeHandle() {
   return {
     select,
     insert: () => ({ values: () => Promise.resolve(undefined) }),
-    update: () => ({ set: () => ({ where: async () => undefined }) }),
+    // Records instead of swallowing: `last_used_at` is written through this
+    // path and the only way to prove it fires — and that it binds the id list
+    // as a real array rather than through a `sql`any(...)`` that matches
+    // nothing — is to capture the call and inspect it.
+    update: (table: any) => ({
+      set: (values: any) => ({
+        where: async (clause: any) => { updates.push({ table, values, clause }); },
+      }),
+    }),
     execute: async () => [],
     transaction: async (fn: any) => fn(makeHandle()),
   };
@@ -234,6 +246,7 @@ function bindOneSecret(opts: { gen?: number; retiredAt?: Date | null; allow?: st
 
 function reset() {
   for (const k of Object.keys(store)) store[k] = [];
+  updates.length = 0;
   store.hosts.push({
     id: 'host_A', state: 'ready', region: 'eu-west', metadata: {},
     publicIp: '10.0.0.1', internalIp: null,
@@ -629,4 +642,62 @@ test('the decoder the read path uses is the same one the write path uses', () =>
   // and the tuple encoder is still reachable (the advertisement path's contract
   // with the Go half).
   expect(sealingAdvertTuple({ hostId: 'h', pub, seq: 1, notBefore: 2 }).length).toBeGreaterThan(32);
+});
+
+// ===========================================================================
+// 5. a lease STAMPS org_secrets.last_used_at
+// ===========================================================================
+//
+// The column was declared in the schema, projected by publicSecret, documented
+// in the OpenAPI spec and rendered in the dashboard under a tooltip promising
+// "stamped when a host leases the credential" — and written by nothing at all,
+// so it read as a permanent dash however heavily a secret was used. It is the
+// field an operator sorts by to find a credential nobody spends any more and
+// retire it, so a dead one silently removes the rotation signal.
+//
+// These assert the write happens AND the shape of it, because the first attempt
+// used `sql`id = any(${ids})``, which runs, matches nothing and reports success
+// — indistinguishable from working unless the binding is inspected.
+describe('last_used_at', () => {
+  const stamps = () => updates.filter((u) => getTableName(u.table) === getTableName(orgSecrets));
+
+  test('a lease that hands over a binding stamps the secret', async () => {
+    armSealing();
+    bindOneSecret();
+    const res = await lease();
+    expect(res.status).toBe(200);
+    const s = stamps();
+    expect(s.length).toBe(1);
+    expect(s[0].values.lastUsedAt).toBeInstanceOf(Date);
+  });
+
+  test('the id list binds as a real array, not a sql any() that matches nothing', async () => {
+    armSealing();
+    bindOneSecret();
+    await lease();
+    // inArray renders the ids as bound Params. A `sql`any(${jsArray})` would put
+    // the whole array in ONE param and silently match zero rows.
+    const params: any[] = [];
+    const seen = new Set<any>();               // the AST self-references; without this it never terminates
+    const walk = (n: any) => {
+      if (!n || typeof n !== 'object' || seen.has(n)) return;
+      seen.add(n);
+      if (n instanceof Param) { params.push(n.value); return; }
+      for (const v of Object.values(n)) Array.isArray(v) ? v.forEach(walk) : walk(v);
+    };
+    walk(stamps()[0].clause);
+    expect(params).toContain('sec_1');
+    expect(params.some((p) => Array.isArray(p))).toBe(false);
+  });
+
+  test('a denied sandbox stamps nothing', async () => {
+    armSealing();
+    bindOneSecret();
+    // Another host's sandbox: sandboxEntitled refuses it, so nothing is handed
+    // over and nothing may be recorded as used.
+    store.sandboxes[0].hostId = 'host_OTHER';
+    const res = await lease();
+    expect(res.status).toBe(200);
+    expect(stamps().length).toBe(0);
+  });
 });

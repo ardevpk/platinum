@@ -5,7 +5,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
 import { hosts, hosts as hostsTable, hostCommands, sandboxes, auditEvents, apiKeys, orgSuspensions, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
-import { eq, and, or, sql, ne, isNull, inArray, gt } from 'drizzle-orm';
+import { eq, and, or, sql, ne, isNull, inArray, gt, lt } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -2674,6 +2674,56 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // every item. It is a shared function, not four inline lines, so the
     // distinct-epk test covers the code that actually runs in production.
     const out = sealLeaseItems(items, { hostId, notAfter, ttlSeconds }, hostPub);
+
+    // How stale a stamp may get before the next lease refreshes it. Well under
+    // the dashboard's "recently vs months ago" resolution, and far above the
+    // ~15s lease cadence, so the write is rare.
+    const LAST_USED_STAMP_INTERVAL_MS = 5 * 60_000;
+    // `last_used_at` is stamped HERE, on the one path that actually hands a
+    // credential to a host, because that is the only moment the column's stated
+    // meaning is true. It was declared, projected by publicSecret, documented in
+    // the OpenAPI spec and rendered in the dashboard under a tooltip promising
+    // "stamped when a host leases the credential" — and written by nothing, so
+    // it read as a permanent dash no matter how heavily a secret was used. The
+    // column is what an operator sorts by to find a credential nobody spends any
+    // more and retire it, so a dead one quietly removes the rotation signal.
+    //
+    // THROTTLED, and it has to be: a host re-leases every sandbox roughly every
+    // 15s, so an unconditional write would be a per-secret UPDATE storm on the
+    // hot path for a field whose whole purpose is answering "recently, or not in
+    // months". The predicate keeps it to at most one write per secret per
+    // window, decided by the database rather than by a read-then-write here, so
+    // concurrent hosts leasing the same secret cannot both fire. Failure is
+    // swallowed: this is a UX hint, and losing it must never cost a host the
+    // credentials it just asked for.
+    //
+    // Built with drizzle's inArray, NOT `sql\`id = any(${ids})\``. A JS array
+    // does not bind to a Postgres array through the sql template — the statement
+    // runs, matches nothing, and reports success, so the column stays null while
+    // every log line says the lease worked. That is exactly how this shipped
+    // silently in the first place.
+    // `unchanged` counts, and reading the ids off the sealed payload would miss
+    // it. A host that already holds the current epoch re-asserts it every cycle
+    // and gets `unchanged` back with no payload, so a steady-state lease — the
+    // overwhelmingly common case, and precisely the one that means "this
+    // credential is in active use" — would never stamp anything. The ids come
+    // from the bindings the request RESOLVED, which exist for both verdicts.
+    // `denied` is excluded: nothing was handed over, so nothing was used.
+    const leasedSecretIds = [...new Set(
+      items.flatMap((i) => (i.status === 'denied'
+        ? []
+        : (bindingMap.get(i.sandboxId) ?? []).map((b) => b.secretId))),
+    )];
+    if (leasedSecretIds.length > 0) {
+      const staleBefore = new Date(now.getTime() - LAST_USED_STAMP_INTERVAL_MS);
+      await db.update(orgSecrets)
+        .set({ lastUsedAt: now })
+        .where(and(
+          inArray(orgSecrets.id, leasedSecretIds),
+          or(isNull(orgSecrets.lastUsedAt), lt(orgSecrets.lastUsedAt, staleBefore)),
+        ))
+        .catch((e: any) => console.warn(`[secrets] last_used_at stamp failed: ${e?.message ?? e}`));
+    }
 
     // Binding ids and gens ONLY — never a value, a placeholder or a secret
     // name. See leaseAuditMetadata. Skipped when nothing was sealed so a
