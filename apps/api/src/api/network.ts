@@ -96,6 +96,35 @@ const MAX_LIST = 64;
 /** Whole-object ceiling, checked on the RAW body before anything is expanded. */
 const MAX_NETWORK_BYTES = 8 * 1024;
 
+/**
+ * What a CP-derived transform header reads as on the way out of the API.
+ *
+ * Declared here rather than next to `publicHeaders` because the INPUT schema
+ * below has to refuse it, and a zod refinement runs at module load.
+ */
+export const REDACTED_SECRET_HEADER = '<org-secret>';
+
+/**
+ * Is this header value one the CONTROL PLANE owns rather than the tenant?
+ *
+ * Two shapes, and neither is authorable by a caller:
+ *   - a live placeholder (`pt_secret_…`), which is a bearer capability, and
+ *   - the marker the read-back substitutes for one.
+ *
+ * The second is the one that bites. GET /:id/network reports the EFFECTIVE
+ * policy, so a dashboard that reads the policy, lets the user edit a CIDR and
+ * POSTs the whole object back — which is exactly what replace-semantics invites
+ * — round-trips the marker into `rules` and stores the literal string
+ * `<org-secret>` as a TENANT rule. It survives an unbind (nothing derived it, so
+ * nothing removes it), and the proxy then writes those bytes into the header on
+ * every request to that host: the origin sees `Authorization: <org-secret>`
+ * forever. Refusing it here is what keeps "derived rules are not writable" true
+ * of the round trip and not just of the derive.
+ */
+function isControlPlaneOwnedHeaderValue(v: string): boolean {
+  return v === REDACTED_SECRET_HEADER || isPlaceholder(v);
+}
+
 const HeadersZ = z.record(z.string(), z.string()).superRefine((h, ctx) => {
   const names = Object.keys(h);
   if (names.length > MAX_HEADERS_PER_HOST) {
@@ -120,6 +149,14 @@ const HeadersZ = z.record(z.string(), z.string()).superRefine((h, ctx) => {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: `header ${JSON.stringify(name)} value contains a control character (CR/LF are never allowed)`,
+      });
+    }
+    if (isControlPlaneOwnedHeaderValue(v)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `header ${JSON.stringify(name)} carries a control-plane value (${JSON.stringify(v)}) that this endpoint does not accept. `
+          + 'Transform rules for an org secret are derived from the sandbox\'s bindings on every push and are not part of the policy you own — '
+          + 'drop the rule from your request and bind or unbind the secret instead.',
       });
     }
   }
@@ -318,9 +355,6 @@ export function toHostPayload(sandboxId: string, p: NetworkPolicy) {
   return { sandboxId, ...legacyView(p), ...p };
 }
 
-/** What a CP-derived transform header reads as on the way out of the API. */
-export const REDACTED_SECRET_HEADER = '<org-secret>';
-
 /**
  * One rule's headers, with any org-secret placeholder replaced by a marker.
  *
@@ -384,11 +418,39 @@ export function samePolicy(a: NetworkPolicy | null, b: NetworkPolicy | null): bo
  */
 export function storedPolicy(sbx: { metadata?: unknown } | null | undefined): NetworkPolicy | null {
   const m = (sbx?.metadata ?? {}) as Record<string, any>;
-  if (m.network && m.network.v === 2) return m.network as NetworkPolicy;
+  if (m.network && m.network.v === 2) return healStoredRules(m.network as NetworkPolicy);
   if (m.egress?.mode === 'allow' || m.egress?.mode === 'deny') {
     return policyFromLegacy(m.egress.mode, m.egress.cidrs ?? []);
   }
   return null;
+}
+
+/**
+ * Drop control-plane-owned header values from a STORED tenant policy.
+ *
+ * The input schema refuses these now, but rows written before it did still hold
+ * a literal `<org-secret>` that a read-modify-write of GET /:id/network stored
+ * as a tenant rule. Reading it back unchanged would keep pushing a transform
+ * that writes those bytes to the origin on every request, and unbinding cannot
+ * clear it because nothing derived it. So the repair happens on READ: the row is
+ * left alone, the next push writes the healed shape, and a sandbox that never
+ * had a binding is untouched.
+ *
+ * A rule left with no headers at all is dropped entirely rather than pushed as
+ * an empty transform, which the host would treat as a rule that matches and
+ * changes nothing — a needless MITM of that host.
+ */
+function healStoredRules(p: NetworkPolicy): NetworkPolicy {
+  if (!p.rules?.some((r) => Object.values(r.headers ?? {}).some(isControlPlaneOwnedHeaderValue))) return p;
+  const rules = p.rules
+    .map((r) => ({
+      ...r,
+      headers: Object.fromEntries(
+        Object.entries(r.headers ?? {}).filter(([, v]) => !isControlPlaneOwnedHeaderValue(v)),
+      ),
+    }))
+    .filter((r) => Object.keys(r.headers).length > 0);
+  return { ...p, rules };
 }
 
 // ── Org-secret transform rules: DERIVED, never stored ───────────────────────
