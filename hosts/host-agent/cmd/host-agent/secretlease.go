@@ -1337,6 +1337,18 @@ func applyLeaseItems(items []leaseItem, now time.Time) {
 			secretStore.leases[it.SandboxID] = l
 			secretStore.Unlock()
 			markLeaseHydrated(it.SandboxID)
+			// Drop connections spliced BEFORE this lease existed. Termination is
+			// decided from the applied policy, so a placeholder-carrying policy
+			// already forces every :443 connection through the proxy — but a
+			// sandbox can be registered before its policy carries anything, and
+			// a connection admitted in that window is raw for its whole life
+			// (up to spliceMaxLifetime). Arming is the moment that stops being
+			// acceptable: from here there is a credential to protect, so the
+			// grandfathered ones have to go and be re-made under the terminating
+			// path. The guest sees a dropped connection and reconnects.
+			if n := closeSplicesFor(it.SandboxID); n > 0 {
+				secretLog("closed %d pre-arm spliced connection(s) for %s", n, it.SandboxID)
+			}
 			log.Printf("[secrets] armed %d credential(s) for %s (epoch=%d, %s)",
 				len(l.bindings), it.SandboxID, l.epoch, time.Until(l.expiry).Round(time.Second))
 		default:
