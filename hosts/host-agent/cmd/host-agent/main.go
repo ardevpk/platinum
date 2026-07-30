@@ -3522,7 +3522,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 
 	// Watch for CH death (kill -9, panic, OOM) and publish failed-start so the
 	// control plane releases capacity + the user sees the truth on /sandboxes/:id.
-	go watchCHExit(sandboxID, cmd)
+	go watchCHExit(sandboxID, cmd, epoch)
 
 	// The virtio-fs share is attached AFTER the guest reaches ready, via
 	// attachShareHotplug (called by the create/resize caller once waitForGuestReady
@@ -3559,12 +3559,12 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 // and any VFIO GPUs. Before this code released only the in-memory vms[] entry;
 // the actual TAP got swept by sweepOrphanTaps within 5 min, but the IP slot
 // (usedIPs map) and the GPU assignments leaked until host-agent restart.
-func watchCHExit(sandboxID string, cmd *exec.Cmd) {
+func watchCHExit(sandboxID string, cmd *exec.Cmd, epoch uint64) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
 	_ = cmd.Wait()
-	releaseDeadVM(sandboxID, fmt.Sprintf("pid=%d", cmd.Process.Pid))
+	releaseDeadVM(sandboxID, fmt.Sprintf("pid=%d", cmd.Process.Pid), epoch)
 }
 
 // watchCHByPid watches a RE-ADOPTED CH — one recovered from disk after a
@@ -3574,21 +3574,22 @@ func watchCHExit(sandboxID string, cmd *exec.Cmd) {
 // 5-min orphan sweep — the leak most likely to bite DURING the rolling updates
 // this subsystem exists to serve. PID reuse in a 5s window is rare and the
 // orphan sweep remains the ultimate backstop.
-func watchCHByPid(sandboxID string, pid int) {
+func watchCHByPid(sandboxID string, pid int, epoch uint64) {
 	if pid <= 0 {
 		return
 	}
 	for {
 		time.Sleep(5 * time.Second)
 		if syscall.Kill(pid, 0) != nil { // ESRCH (gone) or EPERM — treat as gone
-			releaseDeadVM(sandboxID, fmt.Sprintf("recovered pid=%d", pid))
+			releaseDeadVM(sandboxID, fmt.Sprintf("recovered pid=%d", pid), epoch)
 			return
 		}
 		vmsMu.Lock()
-		_, tracked := vms[sandboxID]
+		v, tracked := vms[sandboxID]
+		stale := tracked && v != nil && v.epoch != epoch
 		vmsMu.Unlock()
-		if !tracked {
-			return // a deliberate stop/delete already handled cleanup
+		if !tracked || stale {
+			return // deliberate stop/delete, or this boot was replaced by a newer one
 		}
 	}
 }
@@ -3607,9 +3608,26 @@ func findCHPidForSock(apiSock string) int {
 
 // releaseDeadVM — shared cleanup when a CH dies unexpectedly (child OR recovered).
 // Idempotent: only the first caller that finds the entry still tracked acts.
-func releaseDeadVM(sandboxID, who string) {
+func releaseDeadVM(sandboxID, who string, epoch uint64) {
 	vmsMu.Lock()
 	v, stillTracked := vms[sandboxID]
+	// The vms map is keyed by sandbox id, which a stop→start reuses for a BRAND
+	// NEW VM. Without this check a watcher whose own CH was killed by a
+	// deliberate stop would wake, find the sandbox "still tracked" — the
+	// REPLACEMENT — and tear it down as if it had crashed.
+	//
+	// Prod 2026-07-30, sbx_01KYKQF4NX4PJ614APG6ZGDEYP on node-1:
+	//   12:21:36  sandbox.stop            → paused, ip released
+	//   12:21:39  sandbox.start           → resume: ch-spawned, ch-resumed
+	//   12:21:39  CH died unexpectedly (recovered pid=682696) → failed-start
+	//   12:21:40  resumed from stop-snap in 826ms      ← the NEW VM was fine
+	// The release dropped the healthy replacement out of ownedSandboxes, so 60s
+	// later the control plane's phantom reaper marked a running customer box
+	// failed-start. Same guard the boot-watchdog and virtiofsd supervisor use.
+	if stillTracked && v != nil && v.epoch != epoch {
+		vmsMu.Unlock()
+		return
+	}
 	if stillTracked {
 		delete(vms, sandboxID)
 	}
@@ -3801,6 +3819,13 @@ func entryFromDiskT(sandboxID string, timeout time.Duration) (*vmEntry, error) {
 // slot. Pulled out of the recovery helpers so both paths share the same
 // commit step.
 func trackVM(sandboxID string, v *vmEntry) {
+	// entryFromDisk rebuilds an entry from ch-remote and cannot know the boot it
+	// belongs to, so it leaves epoch 0. Stamp one here — the death-watcher below
+	// uses it to tell ITS boot from a later one, and 0 == 0 would match every
+	// re-adopted VM on the host.
+	if v.epoch == 0 {
+		v.epoch = bootEpochCounter.Add(1)
+	}
 	vmsMu.Lock()
 	vms[sandboxID] = v
 	vmsMu.Unlock()
@@ -3868,7 +3893,7 @@ func recoverRunningVMs() {
 		// FMEA G8: attach a death-watcher so a recovered CH that later dies
 		// releases its TAP/IP/GPU promptly (it's not our child → PID-poll).
 		if pid := findCHPidForSock(r.v.apiSock); pid > 0 {
-			go watchCHByPid(r.name, pid)
+			go watchCHByPid(r.name, pid, r.v.epoch)
 		}
 		recovered++
 	}
@@ -3889,7 +3914,7 @@ func recoverOneFromDisk(sandboxID string) (*vmEntry, error) {
 	}
 	trackVM(sandboxID, v)
 	if pid := findCHPidForSock(v.apiSock); pid > 0 {
-		go watchCHByPid(sandboxID, pid) // FMEA G8: death-watcher for the re-adopted CH
+		go watchCHByPid(sandboxID, pid, v.epoch) // FMEA G8: death-watcher for the re-adopted CH
 	}
 	log.Printf("[recover-on-demand] %s reconstructed from disk (ip=%s tap=%s)", sandboxID, v.ip, v.tapName)
 	return v, nil
