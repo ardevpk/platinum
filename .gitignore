@@ -47,6 +47,9 @@ build/
 __pycache__/
 .venv/
 
+# Kortix workspace — opencode runtime deps
+.kortix/opencode/node_modules/
+
 # Editor / OS
 .DS_Store
 .idea/
