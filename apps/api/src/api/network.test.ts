@@ -716,3 +716,67 @@ describe('clone/fork policy inheritance', () => {
     expect(inheritedNetworkMetadata(null)).toEqual({});
   });
 });
+
+// ── the read-back round trip ────────────────────────────────────────────────
+//
+// GET /:id/network reports the EFFECTIVE policy, so a caller that reads it,
+// edits one field and POSTs the whole object back — which replace-semantics
+// invites, and which the dashboard does — used to store the redaction marker as
+// a TENANT rule. It survived an unbind (nothing derived it, so nothing removed
+// it) and the proxy wrote the literal bytes to the origin on every request.
+describe('CP-owned transform values are not tenant-writable', () => {
+  const withRule = (value: string) => ({
+    network: {
+      deny_out: ['0.0.0.0/0'], allow_out: ['api.github.com'],
+      rules: { 'api.github.com': [{ transform: { headers: { authorization: value } } }] },
+    },
+  });
+
+  test('POSTing back the redaction marker is refused, not stored', () => {
+    expect(() => normalizeNetwork(withRule(REDACTED_SECRET_HEADER))).toThrow();
+  });
+
+  test('POSTing back a live placeholder is refused too', () => {
+    expect(() => normalizeNetwork(withRule('pt_secret_ABCDEFGHJKMNPQRSTVWXYZ0123'))).toThrow();
+  });
+
+  test('the refusal names the field and says what to do instead', () => {
+    let msg = '';
+    try { normalizeNetwork(withRule(REDACTED_SECRET_HEADER)); } catch (e: any) { msg = String(e?.message ?? e); }
+    expect(msg).toContain('control-plane value');
+    expect(msg).toMatch(/bind or unbind/);
+  });
+
+  test('an ordinary tenant transform still round-trips', () => {
+    const p = normalizeNetwork(withRule('static-value'))!;
+    expect(p.rules).toEqual([{ host: 'api.github.com', headers: { authorization: 'static-value' } }]);
+  });
+
+  test('a row poisoned before the input gate heals on read', () => {
+    const poisoned = {
+      metadata: { network: {
+        v: 2, deny: ['0.0.0.0/0'], allow: [], domains: ['api.github.com'], allowDns: [], proxy: true,
+        rules: [{ host: 'api.github.com', headers: { authorization: REDACTED_SECRET_HEADER, 'x-trace': 'on' } }],
+      } },
+    };
+    expect(storedPolicy(poisoned)!.rules).toEqual([{ host: 'api.github.com', headers: { 'x-trace': 'on' } }]);
+  });
+
+  test('a rule left with no headers is dropped, not pushed as an empty transform', () => {
+    const poisoned = {
+      metadata: { network: {
+        v: 2, deny: ['0.0.0.0/0'], allow: [], domains: ['api.github.com'], allowDns: [], proxy: true,
+        rules: [{ host: 'api.github.com', headers: { authorization: REDACTED_SECRET_HEADER } }],
+      } },
+    };
+    expect(storedPolicy(poisoned)!.rules).toEqual([]);
+  });
+
+  test('a clean stored policy is returned by identity (no allocation)', () => {
+    const net = {
+      v: 2, deny: ['0.0.0.0/0'], allow: [], domains: [], allowDns: [], proxy: false,
+      rules: [{ host: 'a.com', headers: { 'x-trace': 'on' } }],
+    };
+    expect(storedPolicy({ metadata: { network: net } })).toBe(net);
+  });
+});
