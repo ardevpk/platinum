@@ -1745,6 +1745,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   const [tplsLoaded, setTplsLoaded] = useState(false);   // false while /v1/templates is in flight → modal shows "loading" vs "no templates"
   const [regions,  setRegions]    = useState([]);
   const [vols,     setVols]       = useState([]);
+  const [secrets,  setSecrets]    = useState([]);
   const gpuEnabled = !!me?.features?.gpuEnabled;
 
   const [query, setQuery]     = useState('');
@@ -1764,6 +1765,12 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     // Only when volumes is enabled — otherwise /v1/volumes 404s and the api
     // wrapper pops a "no such route" toast even on the sandboxes page.
     if (me?.features?.volumesEnabled) api.get('/v1/volumes').then(rows => setVols((rows || []).filter(v => v.state === 'available'))).catch(() => {});
+    // Org secrets, for the Secrets block in the New-sandbox drawer. `quiet`
+    // because a control plane with no keyring 503s every route here — that is a
+    // deployment state, not a page failure, and the block simply doesn't render.
+    api.get('/v1/secrets?limit=200', { quiet: true })
+      .then(r => setSecrets(r?.items || []))
+      .catch(() => setSecrets([]));
   }, [api, authedAt, me?.features?.volumesEnabled]);
 
   // Reset to page 1 when filters change.
@@ -1951,6 +1958,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     templatesLoaded: tplsLoaded,
     regions,
     volumes: vols,
+    secrets,
     gpuEnabled,
   });
 
@@ -2889,6 +2897,83 @@ function EntryChips({ items, onChange, placeholder, allow, disabled }) {
   );
 }
 
+// What a control-plane-derived transform header reads as on the way out of the
+// API (REDACTED_SECRET_HEADER in apps/api/src/api/network.ts). A MARKER, not a
+// value: the write path refuses it, because a rule derived from an org-secret
+// binding is not part of the policy the tenant owns.
+const ORG_SECRET_MARKER = '<org-secret>';
+
+// A read-back `rules` map → the flat [{host, name, value}] row shape.
+const netRuleRows = (rules) => {
+  const rs = [];
+  for (const [host, list] of Object.entries(rules || {}))
+    for (const [name, value] of Object.entries(list?.[0]?.transform?.headers || {})) rs.push({ host, name, value });
+  return rs;
+};
+
+// Keep or drop each header of a `rules` map by its VALUE, dropping any host left
+// with no header at all (an empty rule is not a rule).
+const netFilterRules = (rules, keep) => {
+  const out = {};
+  for (const [host, list] of Object.entries(rules || {})) {
+    const headers = Object.fromEntries(Object.entries(list?.[0]?.transform?.headers || {}).filter(([, v]) => keep(v)));
+    if (Object.keys(headers).length) out[host] = [{ transform: { headers } }];
+  }
+  return out;
+};
+
+// THE half of the read-back that POST replaces — the tenant's own fields.
+//
+// GET /:id/network reports the policy IN FORCE, which includes the transform
+// rules derived from this sandbox's live org-secret bindings. Those are not
+// writable: their values come back as the marker above, and the write path
+// refuses one. Editable state built from the in-force view therefore posted a
+// derived rule straight back, and EVERY Apply on a sandbox with a binding
+// failed — including an Apply that changed nothing.
+//
+// A current control plane answers with `owned`, which is exactly that half.
+// Against one that does not, fall back to the top-level fields with the derived
+// headers dropped: the same set, minus what this panel cannot author.
+const netOwnedView = (v) => v?.owned ?? {
+  allow_out: v?.allow_out || [],
+  deny_out:  v?.deny_out  || [],
+  rules:     netFilterRules(v?.rules, x => x !== ORG_SECRET_MARKER),
+};
+
+// The other half: what the control plane derived. Only rules and domains are
+// ever derived, so the fallback is the complement of the one above.
+const netManagedView = (v) => v?.managed ?? {
+  allow_out: [],
+  rules: netFilterRules(v?.rules, x => x === ORG_SECRET_MARKER),
+  bindings: 0,
+};
+
+// One actionable line out of a policy refusal.
+//
+// The write path answers a schema failure with `String(zodError.message)`, and a
+// ZodError's message is a pretty-printed JSON array of issues. Rendering that
+// raw puts a JSON blob in the red banner where one sentence belongs — and for a
+// derived-rule refusal that sentence is the whole value of the answer.
+function networkErrorText(e) {
+  const body = e?.body;
+  const raw = String(body?.error ?? e?.message ?? e ?? '');
+  const pick = (issues) => {
+    const lines = [];
+    for (const it of issues) if (it && typeof it.message === 'string') lines.push(it.message);
+    return [...new Set(lines)].slice(0, 3).join(' · ');
+  };
+  if (Array.isArray(body?.issues)) { const s = pick(body.issues); if (s) return s; }
+  const t = raw.trim();
+  if (t.startsWith('[') || t.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(t);
+      const s = pick(Array.isArray(parsed) ? parsed : [parsed]);
+      if (s) return s;
+    } catch { /* not a serialized issue list — the raw string is the message */ }
+  }
+  return apiErrorSummary(body) || raw;
+}
+
 function NetworkSection({ api, sandboxId, onApplied }) {
   const [loaded, setLoaded]   = useState(null);   // policy as the server has it
   const [allow, setAllow]     = useState([]);
@@ -2899,22 +2984,30 @@ function NetworkSection({ api, sandboxId, onApplied }) {
   const [warn, setWarn]       = useState('');
   const [ok, setOk]           = useState(false);
 
+  // Editable state comes from the OWNED half only. Everything the control plane
+  // derived is shown read-only below and never enters allow/deny/rules.
   const hydrate = (v) => {
-    setAllow(v.allow_out || []);
-    setDeny(v.deny_out || []);
-    const rs = [];
-    for (const [host, list] of Object.entries(v.rules || {}))
-      for (const [name, value] of Object.entries(list?.[0]?.transform?.headers || {})) rs.push({ host, name, value });
-    setRules(rs);
+    const own = netOwnedView(v);
+    setAllow(own.allow_out || []);
+    setDeny(own.deny_out || []);
+    setRules(netRuleRows(own.rules));
     setLoaded(v);
   };
   useEffect(() => {
     let alive = true;
     api.get(`/v1/sandboxes/${sandboxId}/network`)
-      .then(v => { if (alive) hydrate(v); })
-      .catch(e => { if (alive) setErr(String(e?.message || e)); });
+      // The GET carries a `warning` of its own (an over-cap merge the read cannot
+      // apply). Only the POST's was ever read, so a policy that was already
+      // broken on arrival looked healthy until you touched it.
+      .then(v => { if (alive) { hydrate(v); setWarn(v?.warning || ''); } })
+      .catch(e => { if (alive) setErr(networkErrorText(e)); });
     return () => { alive = false; };
   }, [sandboxId]);
+
+  const owned          = loaded ? netOwnedView(loaded) : null;
+  const managed        = loaded ? netManagedView(loaded) : null;
+  const managedRows    = netRuleRows(managed?.rules);
+  const managedDomains = managed?.allow_out || [];
 
   const ALL = '0.0.0.0/0';
   const denyAll   = deny.includes(ALL);
@@ -2922,15 +3015,19 @@ function NetworkSection({ api, sandboxId, onApplied }) {
   const addresses = allow.filter(a => classifyEntry(a).kind === 'cidr');
   const liveRules = rules.filter(r => r.host && r.name && r.value);
 
-  // The whole point of the panel: what this policy DOES, in one sentence.
+  // The whole point of the panel: what this policy DOES, in one sentence. The
+  // derived domains count as reachable — they are in force whether or not this
+  // panel authored them, and a sentence that omitted them would be wrong.
+  const reachable = [...domains, ...addresses, ...managedDomains];
+
   const effect = (() => {
-    if (denyAll && !allow.length) return 'No outbound traffic. The sandbox cannot reach anything.';
+    if (denyAll && !reachable.length) return 'No outbound traffic. The sandbox cannot reach anything.';
     // Name the destinations rather than counting them — "2 hostnames" tells you
     // nothing you can act on, and at these list sizes the names always fit.
     const list = (xs) => xs.length <= 3
       ? xs.slice(0, -1).join(', ') + (xs.length > 1 ? ' and ' : '') + xs[xs.length - 1]
       : `${xs.slice(0, 2).join(', ')} and ${xs.length - 2} more`;
-    if (denyAll) return `Only ${list([...domains, ...addresses])} reachable. Everything else is blocked.`;
+    if (denyAll) return `Only ${list(reachable)} reachable. Everything else is blocked.`;
     if (deny.length) return `Everything reachable except ${list(deny)}.`;
     return 'Full outbound internet access.';
   })();
@@ -2946,15 +3043,13 @@ function NetworkSection({ api, sandboxId, onApplied }) {
   // The one non-obvious rule in the whole model, surfaced with its fix attached.
   const needsDenyAll = domains.length > 0 && !denyAll;
 
+  // Measured against the OWNED half, which is what hydrate seeded the editor
+  // from. Against the in-force view a fresh load read as dirty on any sandbox
+  // with a binding, because the derived rules are in one and not the other.
   const dirty = loaded && (
-    JSON.stringify([...allow].sort()) !== JSON.stringify([...(loaded.allow_out || [])].sort()) ||
-    JSON.stringify([...deny].sort())  !== JSON.stringify([...(loaded.deny_out || [])].sort()) ||
-    JSON.stringify(liveRules) !== JSON.stringify((() => {
-      const rs = [];
-      for (const [host, list] of Object.entries(loaded.rules || {}))
-        for (const [name, value] of Object.entries(list?.[0]?.transform?.headers || {})) rs.push({ host, name, value });
-      return rs;
-    })())
+    JSON.stringify([...allow].sort()) !== JSON.stringify([...(owned.allow_out || [])].sort()) ||
+    JSON.stringify([...deny].sort())  !== JSON.stringify([...(owned.deny_out || [])].sort()) ||
+    JSON.stringify(liveRules) !== JSON.stringify(netRuleRows(owned.rules))
   );
 
   const apply = async (over) => {
@@ -2972,16 +3067,16 @@ function NetworkSection({ api, sandboxId, onApplied }) {
       if (res.warning) setWarn(res.warning);
       setOk(true); setTimeout(() => setOk(false), 1800);
       onApplied?.();
-    } catch (e) { setErr(String(e?.message || e)); }
+    } catch (e) { setErr(networkErrorText(e)); }
     finally { setBusy(false); }
   };
 
   const statusTone = !loaded ? 'text-zinc-600'
-    : (denyAll && !allow.length) ? 'text-red-400'
+    : (denyAll && !reachable.length) ? 'text-red-400'
     : (denyAll || deny.length) ? 'text-amber-300' : 'text-zinc-500';
   const statusText = !loaded ? 'loading…'
-    : (denyAll && !allow.length) ? 'no egress'
-    : denyAll ? `allow-list · ${allow.length}`
+    : (denyAll && !reachable.length) ? 'no egress'
+    : denyAll ? `allow-list · ${reachable.length}`
     : deny.length ? `block-list · ${deny.length}` : 'open';
 
   const rowLabel = (t, hint) => h('div', { className: 'flex items-baseline gap-2 mb-1.5' },
@@ -3019,6 +3114,12 @@ function NetworkSection({ api, sandboxId, onApplied }) {
 
     rowLabel('Reachable', 'addresses, hostnames or *.wildcards'),
     h(EntryChips, { items: allow, onChange: setAllow, disabled: busy, placeholder: 'api.example.com, *.github.com, 8.8.8.8' }),
+    // Hostnames the control plane opened for a bound secret. In force, but not
+    // this panel's to edit — so they show without the × and never enter `allow`.
+    managedDomains.length > 0 && h('div', { className: 'mt-1.5' },
+      h(EntryChips, { items: managedDomains, onChange: () => {}, disabled: true }),
+      h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'from a secret binding'),
+    ),
     needsDenyAll && h('div', { className: 'flex items-center gap-2 mt-1.5 text-[11px] text-amber-300/90' },
       h('span', null, 'Hostname rules only apply once everything else is blocked.'),
       h('button', {
@@ -3034,6 +3135,25 @@ function NetworkSection({ api, sandboxId, onApplied }) {
 
     h('div', { className: 'mt-3' },
       rowLabel('Request headers', 'injected on outbound calls to a host'),
+      // Rules the control plane derived from this sandbox's secret bindings.
+      // They are genuinely in force, so hiding them would report a policy the
+      // sandbox is not running — but they are not yours to edit, and the value
+      // is a marker, never the credential. Same columns as the editable grid
+      // below so the two read as one table.
+      managedRows.length > 0 && h('div', { className: 'mb-2' },
+        h('div', { className: 'grid gap-1.5', style: { gridTemplateColumns: 'minmax(0,1.2fr) minmax(0,1fr) minmax(0,1.4fr) auto' } },
+          ...managedRows.flatMap((r, i) => [
+            h('div', { key: `mh${i}`, className: 'frame bg-black/20 px-2 h-[var(--ctl-h)] flex items-center font-mono text-[12px] text-zinc-400 truncate', title: r.host }, r.host),
+            h('div', { key: `mn${i}`, className: 'frame bg-black/20 px-2 h-[var(--ctl-h)] flex items-center font-mono text-[12px] text-zinc-400 truncate', title: r.name }, r.name),
+            h('div', {
+              key: `mv${i}`, className: 'frame bg-black/20 px-2 h-[var(--ctl-h)] flex items-center font-mono text-[12px] text-zinc-600 truncate',
+              title: 'the credential is never returned — the proxy substitutes it on the way out',
+            }, r.value),
+            h('span', { key: `mt${i}`, className: 'flex items-center text-[11px] text-zinc-600 px-1' }, 'managed'),
+          ]),
+        ),
+        h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'from a secret binding'),
+      ),
       rules.length > 0 && h('div', { className: 'grid gap-1.5 mb-1.5', style: { gridTemplateColumns: 'minmax(0,1.2fr) minmax(0,1fr) minmax(0,1.4fr) auto' } },
         ...rules.flatMap((r, i) => [
           h('input', {
@@ -3063,11 +3183,12 @@ function NetworkSection({ api, sandboxId, onApplied }) {
         onClick: () => setRules([...rules, { host: '', name: '', value: '' }]),
       }, '+ add header'),
       // Honest about what a header on an HTTPS host costs: the platform has to
-      // terminate TLS for that host to write into the request.
-      liveRules.length > 0 && h('div', { className: 'text-[11px] text-zinc-600 mt-2 leading-relaxed' },
-        'To add headers over HTTPS, Platinum terminates TLS for ',
-        h('span', { className: 'text-zinc-400' }, [...new Set(liveRules.map(r => r.host))].join(', ')),
-        ' using a certificate authority generated for this sandbox alone. Every other host is passed through untouched.'),
+      // terminate TLS for that host to write into the request. A binding's host
+      // is terminated on exactly the same terms, so it is named here too.
+      (liveRules.length + managedRows.length) > 0 && h('div', { className: 'text-[11px] text-zinc-600 mt-2 leading-relaxed' },
+        'TLS is terminated for ',
+        h('span', { className: 'text-zinc-400' }, [...new Set([...liveRules, ...managedRows].map(r => r.host))].join(', ')),
+        ' under a CA minted for this sandbox alone; every other host passes through untouched.'),
     ),
 
     problems.length > 0 && h('div', { className: 'frame border-red-900/50 bg-red-950/15 text-red-300/90 text-[11px] px-3 py-2 mt-3 space-y-0.5' },
@@ -7943,10 +8064,11 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
   const [err, setErr] = useState('');
   const [sbxs, setSbxs] = useState(null);
   const [target, setTarget] = useState('');
-  const [envName, setEnvName] = useState('');
+  const [alias, setAlias] = useState('');
   const [busy, setBusy] = useState(false);
   const [bindErr, setBindErr] = useState('');
   const [gaps, setGaps] = useState([]);            // 409 `required[]`, verbatim
+  const [live, setLive] = useState({});            // binding_id → { state, header }
 
   const load = useCallback(async () => {
     try { setDetail(await api.get(`/v1/secrets/${secret.id}`, { quiet: true })); setErr(''); }
@@ -7962,17 +8084,17 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
       .catch(() => setSbxs([]));
   }, [api]);
 
-  const envProblem = envName && !SECRET_ENV_NAME_RE.test(envName)
+  const aliasProblem = alias && !SECRET_ENV_NAME_RE.test(alias)
     ? 'uppercase, starts with a letter or underscore, then letters, digits or _ (64 max)' : null;
-  const canBind = canManage && target && SECRET_ENV_NAME_RE.test(envName) && !busy;
+  const canBind = canManage && target && SECRET_ENV_NAME_RE.test(alias) && !busy;
 
   const bind = async () => {
     if (!canBind) return;
     setBusy(true); setBindErr(''); setGaps([]);
     try {
-      await api.post('/v1/secrets/bindings', { sandbox_id: target, secret: secret.id, env_name: envName }, { quiet: true });
-      toast.success(`${secret.name} bound to ${target.slice(0, 22)} as ${envName}`);
-      setEnvName('');
+      await api.post('/v1/secrets/bindings', { sandbox_id: target, secret: secret.id, alias }, { quiet: true });
+      toast.success(`${secret.name} bound to ${target.slice(0, 22)} as ${alias}`);
+      setAlias('');
       await load();
     } catch (e) {
       if (e?.status === 409 && e?.body?.code === 'policy_cannot_carry_secret' && Array.isArray(e.body.required)) {
@@ -7981,21 +8103,66 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
     } finally { setBusy(false); }
   };
 
+  // `alias` is the name a binding carries now; `env_name` is the same field
+  // under the spelling shipped SDKs read. Both are returned and always equal —
+  // read either so the drawer cannot render "undefined" for a live binding.
+  const bindingAlias = (b) => b?.alias ?? b?.env_name ?? b?.id;
+
   const unbind = async (b) => {
     if (!await confirm({
-      title: `Revoke ${b.env_name}?`,
+      title: `Revoke ${bindingAlias(b)}?`,
       body: `That sandbox stops being able to spend ${secret.name} on the host’s next lease, within seconds. `
           + 'The secret itself and every other binding are untouched.',
       confirmLabel: 'Revoke', danger: true,
     })) return;
     try {
       await api.del(`/v1/secrets/bindings/${b.id}`);
-      toast.success(`${b.env_name} revoked · the host drops the credential on its next lease`);
+      toast.success(`${bindingAlias(b)} revoked · the host drops the credential on its next lease`);
       await load();
     } catch { /* toasted */ }
   };
 
   const rows = detail?.bindings || [];
+
+  // Is each binding actually in force, and in which header? A binding row says a
+  // credential was attached; only GET /v1/sandboxes/:id/secrets says whether the
+  // datapath is carrying it, and which header the derive actually resolved —
+  // `bindings.header` is the REQUESTED one, null whenever it was left to the
+  // derive to pick. Discovery is per-sandbox, so one call per distinct sandbox:
+  // quiet, capped, best-effort. A failure just leaves the chip off.
+  const bindingSandboxKey = rows.map(b => b.sandbox_id).join(',');
+  const [recheck, setRecheck] = useState(0);
+  useEffect(() => {
+    const ids = [...new Set(rows.map(b => b.sandbox_id))].slice(0, 20);
+    if (!ids.length) return;
+    let alive = true;
+    let timer;
+    Promise.all(ids.map(sid => api.get(`/v1/sandboxes/${sid}/secrets`, { quiet: true }).catch(() => null)))
+      .then(res => {
+        if (!alive) return;
+        const next = {};
+        for (const r of res) for (const s of (r?.secrets || [])) next[s.binding_id] = { state: s.state, header: s.header };
+        setLive(next);
+        // `arming` is the one state that resolves on its own — the lease cycle
+        // is ~15s. Re-ask a few times rather than leaving a chip that says
+        // "catching up" long after it caught up. `armed` and `unavailable` are
+        // both settled, so neither costs a second request.
+        if (recheck < 4 && Object.values(next).some(v => v.state === 'arming')) {
+          timer = setTimeout(() => { if (alive) setRecheck(n => n + 1); }, 6000);
+        }
+      });
+    return () => { alive = false; clearTimeout(timer); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api, bindingSandboxKey, recheck]);
+
+  // armed is the only value that means "spend it"; arming resolves on its own;
+  // unavailable needs something changed. A chip, not a sentence.
+  const stateChip = (st) => st && h('span', {
+    className: 'text-[10px] uppercase tracking-wider px-1.5 py-0.5 frame ' + (
+      st === 'armed' ? 'text-emerald-300 border-emerald-900/60'
+        : st === 'arming' ? 'text-amber-300 border-amber-900/60'
+        : 'text-red-300 border-red-900/60'),
+  }, st);
   const meta = (label, value, title) => h('div', null,
     h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, label),
     h('div', { className: 'text-[12px] text-zinc-300 break-words', title }, value),
@@ -8027,43 +8194,46 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
             key: b.id, className: 'frame bg-zinc-950/40 p-3 flex items-start justify-between gap-3',
           },
             h('div', { className: 'min-w-0' },
-              h('div', { className: 'text-[13px] text-zinc-100 font-mono' }, b.env_name),
+              h('div', { className: 'flex items-center gap-2' },
+                h('span', { className: 'text-[13px] text-zinc-100 font-mono' }, bindingAlias(b)),
+                stateChip(live[b.id]?.state),
+              ),
               h('div', { className: 'text-[11px] text-zinc-500 font-mono truncate' }, b.sandbox_id),
-              h('div', { className: 'text-[11px] text-zinc-600 mt-0.5' }, 'bound ' + fmtDate(b.created_at)),
+              // Which header name this binding landed in. The proxy fills exactly
+              // one per binding per host, so two bindings on one sandbox never
+              // share a header — this is where you see which one is yours.
+              h('div', { className: 'text-[11px] text-zinc-600 mt-0.5' },
+                (live[b.id]?.header || b.header) && h('span', { className: 'font-mono text-zinc-500' },
+                  (live[b.id]?.header || b.header) + ' · '),
+                'bound ' + fmtDate(b.created_at)),
             ),
             canManage && h('button', {
               onClick: () => unbind(b),
               className: 'text-[12px] text-red-400 hover:text-red-300 px-2 py-1 frame frame-hover shrink-0',
             }, 'revoke'),
           ))),
-    rows.length > 0 && h('div', { className: 'text-[11px] text-zinc-600 mt-2 leading-relaxed' },
-      'A rotation keeps every placeholder above, so these bindings carry the new value without being recreated. ',
-      'Rebinding after a rotation changes nothing.'),
+    rows.length > 0 && h('div', { className: 'text-[11px] text-zinc-600 mt-2' },
+      'A rotation carries through every binding above — nothing needs rebinding.'),
 
     canManage && h('div', { className: 'mt-6 pt-5 border-t border-zinc-900' },
       h('div', { className: 'label mb-3' }, 'bind to a sandbox'),
 
-      // Verbatim from the server. Each line names one thing the sandbox's egress
-      // policy is missing before it can carry a credential at all.
+      // The secret's hostnames are added by the bind itself now, so the only gap
+      // left is the one nothing can add for you: a policy that lets everything
+      // out. One line, then the server's own words verbatim.
       gaps.length > 0 && h('div', { className: 'frame border-amber-900/60 bg-amber-950/20 px-3 py-2.5 mb-3' },
         h('div', { className: 'text-[12px] text-amber-300 mb-1.5' },
-          'Nothing was attached. This sandbox’s egress policy cannot carry a credential until:'),
+          'Nothing attached — put 0.0.0.0/0 in Blocked on that sandbox’s Network tab, then bind again.'),
         h('ul', { className: 'text-[12px] text-amber-200/90 leading-relaxed list-disc pl-4 space-y-0.5' },
           gaps.map((g, i) => h('li', { key: i }, g))),
-        h('div', { className: 'text-[11px] text-zinc-500 mt-2 leading-relaxed' },
-          'Fix it on Sandboxes → that sandbox → Network: put the hostnames in Reachable, and 0.0.0.0/0 in Blocked. ',
-          'A domain allowlist means nothing until everything else is blocked, which is why the refusal asks for both.'),
       ),
       bindErr && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3 leading-relaxed' }, bindErr),
 
       h(Field, {
         label: 'Sandbox',
-        // Sets the expectation without duplicating the server's check. The
-        // refusal below names exactly what is missing, so the honest thing here
-        // is to say a refusal is possible, not to guess at it.
-        hint: 'The sandbox must already block everything outbound by default and allow this secret’s hosts. '
-            + 'If it does not, the bind is refused and lists what to add — nothing gets half-attached. '
-            + 'A stopped sandbox can be bound: the rule is replayed when it comes back up.',
+        // The refusal below names exactly what is missing, so this only has to
+        // set the expectation — not restate the server's check.
+        hint: 'Must block all outbound by default. Stopped is fine.',
       },
         h('select', {
           value: target, onChange: e => { setTarget(e.target.value); setGaps([]); setBindErr(''); },
@@ -8078,21 +8248,17 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
                   `${s.id.slice(0, 22)} · ${s.state}${s.name ? ' · ' + s.name : ''}`)),
         )),
 
-      h(Field, { label: 'Binding name', hint: 'Names the binding for the API and the audit log. It is an identity, not an export — no variable of this name exists in the guest.' },
+      h(Field, { label: 'Alias', hint: 'Names the binding. No env var of this name exists in the guest.' },
         h('input', {
-          className: 'input w-full font-mono' + (envProblem ? ' input-error' : ''),
-          value: envName, placeholder: 'STRIPE', spellCheck: false,
-          onChange: e => setEnvName(e.target.value.toUpperCase().trim()),
+          className: 'input w-full font-mono' + (aliasProblem ? ' input-error' : ''),
+          value: alias, placeholder: 'STRIPE', spellCheck: false,
+          onChange: e => setAlias(e.target.value.toUpperCase().trim()),
           onKeyDown: e => { if (e.key === 'Enter') bind(); },
         }),
-        envProblem && h('div', { className: 'text-[12px] text-red-400 mt-1.5' }, envProblem),
+        aliasProblem && h('div', { className: 'text-[12px] text-red-400 mt-1.5' }, aliasProblem),
       ),
 
-      h('div', { className: 'flex items-center gap-3' },
-        h('button', { onClick: bind, disabled: !canBind, className: 'btn-primary' }, busy ? 'binding…' : 'Bind'),
-        h('div', { className: 'text-[11px] text-zinc-600 leading-relaxed' },
-          'A bind either arms the datapath or is refused — never neither.'),
-      ),
+      h('button', { onClick: bind, disabled: !canBind, className: 'btn-primary' }, busy ? 'binding…' : 'Bind'),
     ),
   );
 }
