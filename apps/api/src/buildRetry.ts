@@ -83,7 +83,23 @@ export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?:
     // this keeps any OTHER missing-source from costing 27 minutes to learn.
     /copier: stat:[^\n]*no such file or directory/.test(s) ||
     // Containerfile syntax the builder cannot parse — deterministic by nature.
-    /dockerfile parse error|unknown instruction|unknown flag:/.test(s)
+    /dockerfile parse error|unknown instruction|unknown flag:/.test(s) ||
+    // The BASE IMAGE reference itself is unusable. Measured on the prod failure
+    // corpus 2026-07-30 (48 failures, 21 days) — both of these burned three
+    // ~6-9 minute attempts to re-learn something the input settled:
+    //   FROM python312            → short-name never resolves; registries.conf
+    //                               is identical on the next attempt.
+    //   FROM docker.io/ai/qwen3   → an AI-model OCI artifact, not a runnable
+    //                               image; its media type will not change.
+    /did not resolve to an alias|unsupported image-specific operation on artifact/.test(s) ||
+    // An ESM binding that the resolved package genuinely does not export. Both
+    // versions are PINNED in the Dockerfile, so every attempt resolves the same
+    // two packages and fails identically (prod: pi-coding-agent@0.80.6 importing
+    // getOAuthApiKey from pi-ai@0.80.6).
+    /does not provide an export named/.test(s) ||
+    // pip asked to replace a package the DISTRO installed, so there is no RECORD
+    // to uninstall. The base image is the same next attempt.
+    /record file not found/.test(s)
   );
 }
 
