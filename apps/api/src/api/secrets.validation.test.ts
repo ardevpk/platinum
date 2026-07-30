@@ -22,9 +22,10 @@ mock.module('../audit', () => ({ audit: async () => {} }));
 
 const {
   parseAllow, parseHeaderNames, parseOnEcho, parseSecretValue, parseSecretName, parseEnvName,
+  parseAlias, readAlias,
   canManageSecrets, hasSecretsUse, touchesRouting, publicSecret, publicBinding,
   SecretInputError, ERASED_ENVELOPE,
-  MAX_ALLOW_ENTRIES, MAX_HEADER_NAMES, MAX_BINDINGS_PER_SANDBOX, HEADER_SAFE_RE, ENV_NAME_RE,
+  MAX_ALLOW_ENTRIES, MAX_HEADER_NAMES, MAX_BINDINGS_PER_SANDBOX, HEADER_SAFE_RE, ENV_NAME_RE, ALIAS_RE,
 } = await import('./secrets');
 const { MAX_SECRET_BYTES, openSecret } = await import('../orgSecrets/crypto');
 
@@ -159,13 +160,34 @@ test('secret name: lowercase DNS-ish label, anchored, <= 64', () => {
   }
 });
 
-test('env name: uppercase identifier, anchored, <= 64', () => {
+test('alias / env name: anchored identifier, <= 64, a SUPERSET of what shipped', () => {
+  // Everything the old uppercase-only rule accepted still passes — a widening
+  // cannot break a stored row or an existing caller.
   expect(parseEnvName('STRIPE_KEY')).toBe('STRIPE_KEY');
   expect(parseEnvName('_X')).toBe('_X');
-  for (const bad of ['stripe_key', '1KEY', 'A-B', 'A B', 'A'.repeat(65), '', 'A\nB']) {
-    refuses(() => parseEnvName(bad));
+  // And the shapes it has to accept now: `alias` defaults to the SECRET'S NAME,
+  // which is lowercase and may carry '-' by construction (SECRET_NAME_RE), so
+  // the old rule would have 400'd every attach that did not spell one out.
+  expect(parseAlias('stripe')).toBe('stripe');
+  expect(parseAlias('stripe-live')).toBe('stripe-live');
+  for (const bad of ['1KEY', 'A B', '-lead', 'A'.repeat(65), '', 'A\nB', 'A.B', 'A/B']) {
+    refuses(() => parseAlias(bad));
   }
-  expect(ENV_NAME_RE.test('STRIPE_KEY')).toBe(true);
+  expect(ENV_NAME_RE).toBe(ALIAS_RE);      // one regex, never two that can drift
+});
+
+test('alias and env_name are the same field, and disagreeing is a 400', () => {
+  expect(readAlias({ alias: 'stripe' })).toBe('stripe');
+  expect(readAlias({ env_name: 'STRIPE' })).toBe('STRIPE');
+  expect(readAlias({ envName: 'STRIPE' })).toBe('STRIPE');
+  expect(readAlias({})).toBeUndefined();
+  // Same value in two spellings is fine; two DIFFERENT values is two intentions
+  // in one request, and honouring either silently attaches under a key the
+  // caller will then fail to find.
+  expect(readAlias({ alias: 'x', env_name: 'x' })).toBe('x');
+  let err: any = null;
+  try { readAlias({ alias: 'x', env_name: 'y' }); } catch (e) { err = e; }
+  expect(err?.code).toBe('alias_conflict');
 });
 
 test('on_echo: block | redact only (block is the default the create route applies)', () => {
@@ -239,7 +261,13 @@ test('publicBinding never returns the placeholder (a bearer capability with no c
     createdAt: new Date(0), revokedAt: null,
   } as any);
   expect(JSON.stringify(out)).not.toContain('pt_secret_');
-  expect(Object.keys(out).sort()).toEqual(['created_at', 'env_name', 'id', 'revoked_at', 'sandbox_id', 'secret_id']);
+  expect(Object.keys(out).sort()).toEqual([
+    // `alias` and `env_name` are the same field in two spellings and are always
+    // equal — `env_name` stays because every shipped SDK reads it.
+    'alias', 'created_at', 'env_name', 'header', 'id', 'revoked_at', 'sandbox_id', 'secret_id',
+  ]);
+  expect(out.alias).toBe(out.env_name);
+  expect(out.header).toBeNull();          // NULL = the derive picks the first free header
 });
 
 // -- the delete tombstone ----------------------------------------------------

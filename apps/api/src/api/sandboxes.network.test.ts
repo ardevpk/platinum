@@ -312,7 +312,9 @@ test('POST /:id/network that drops the default-deny is REFUSED while a secret is
   const body = await jsonOf(r);
   expect(body.code).toBe('policy_cannot_carry_secret');
   expect(body.required.join(' ')).toContain(ALL_TRAFFIC);
-  expect(body.required.join(' ')).toContain('api.stripe.com');
+  // The hostname is REPORTED (it is what is at stake) but is no longer one of
+  // the things the caller has to fix — the merge derives it.
+  expect(body.required.length).toBe(1);
   expect(body.secret_allow).toEqual(['api.stripe.com']);
   // Refused BEFORE the host is touched and before anything is stored: the old
   // behaviour was 200 {ok:true} plus an indefinite 503 on every HTTPS request to
@@ -321,15 +323,45 @@ test('POST /:id/network that drops the default-deny is REFUSED while a secret is
   expect(metaUpdate()).toBeUndefined();
 });
 
-test('the same refusal covers a policy that keeps deny-all but drops the hostname', async () => {
+// A policy that keeps deny-all but never names the secret's host used to be
+// refused with "add api.stripe.com to allow_out". It is now ACCEPTED, and the
+// hostname (plus the resolvers needed to look it up) is merged into the pushed
+// policy — the tenant's stored policy is left exactly as they wrote it.
+test('a policy that keeps deny-all but drops the hostname is merged, not refused', async () => {
   seedSandbox();
   seedBinding();
   const r = await req('POST', `/${ID}/network`, {
     network: { deny_out: [ALL_TRAFFIC], allow_out: ['api.openai.com'] },
   });
-  expect(r.status).toBe(409);
-  expect((await jsonOf(r)).required.join(' ')).toContain('api.stripe.com');
-  expect(enqueued).toEqual([]);
+  expect(r.status, JSON.stringify(await r.clone().json())).toBe(200);
+  const payload = enqueued[0].payload;
+  expect(payload.domains).toEqual(['api.openai.com', 'api.stripe.com']);
+  // Without resolvers a default-deny chain has :53 closed and the guest can
+  // never resolve the host it was just granted.
+  expect(payload.allowDns.length).toBeGreaterThan(0);
+  expect(payload.rules).toEqual([{ host: 'api.stripe.com', headers: { authorization: PLACEHOLDER } }]);
+  // The ROW keeps only what the tenant wrote.
+  const written = JSON.parse(metaUpdate()!.sql.metadata.params[0]);
+  expect(written.network.domains).toEqual(['api.openai.com']);
+});
+
+// The read-back's split: `owned` is the exact subset POST replaces, so a
+// dashboard that hydrates from it and re-posts does not freeze the derived
+// hostname (or the `<org-secret>` marker) into the tenant's own policy.
+test('the response separates the tenant policy (`owned`) from the derived half (`managed`)', async () => {
+  seedSandbox();
+  seedBinding();
+  const r = await req('POST', `/${ID}/network`, {
+    network: { deny_out: [ALL_TRAFFIC], allow_out: ['api.openai.com'] },
+  });
+  const body = await jsonOf(r);
+  expect(body.owned.allow_out).toEqual(['api.openai.com']);
+  expect(body.owned.rules).toEqual({});
+  expect(body.managed.allow_out).toEqual(['api.stripe.com']);
+  expect(body.managed.bindings).toBe(1);
+  // In force: both. Writable: only `owned`.
+  expect(body.allow_out).toEqual(['api.openai.com', 'api.stripe.com']);
+  expect(JSON.stringify(body)).not.toContain(PLACEHOLDER);
 });
 
 test('the LEGACY /egress-policy surface is gated too (one write path, one gate)', async () => {

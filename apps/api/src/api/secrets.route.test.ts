@@ -868,9 +868,31 @@ test('bind refuses a malformed env_name', async () => {
   reset();
   const id = await seedSecret();
   as(OWNER_A);
-  for (const bad of ['stripe_key', '1KEY', 'A-B', '']) {
+  for (const bad of ['1KEY', 'A B', '-lead', 'A.B', '']) {
     expect((await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: id, env_name: bad })).status).toBe(400);
   }
+  // Lowercase and '-' are ACCEPTED now: the alias defaults to the secret's own
+  // name, which is lowercase and may carry '-' by construction, so the old
+  // uppercase-only rule would have refused every defaulted attach. The widening
+  // is a strict superset, so nothing that was valid before became invalid.
+  expect((await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: id, env_name: 'stripe-key' })).status).toBe(201);
+});
+
+test('bind accepts `alias` as a spelling of env_name, and refuses two that disagree', async () => {
+  reset();
+  const id = await seedSecret();
+  as(OWNER_A);
+  const ok = await post('/bindings', { sandbox_id: 'sbx_A1', secret_id: id, alias: 'stripe' });
+  expect(ok.status, JSON.stringify(await ok.clone().json())).toBe(201);
+  const body = await jsonOf(ok);
+  // Both spellings come BACK, always equal: `env_name` is what every shipped SDK
+  // reads and dropping it would break them.
+  expect(body.alias).toBe('stripe');
+  expect(body.env_name).toBe('stripe');
+
+  const clash = await post('/bindings', { sandbox_id: 'sbx_A2', secret_id: id, alias: 'x', env_name: 'y' });
+  expect(clash.status).toBe(400);
+  expect((await jsonOf(clash)).code).toBe('alias_conflict');
 });
 
 // ---------------------------------------------------------------------------
@@ -1022,17 +1044,44 @@ test('bind is REFUSED on a policy that cannot carry a credential, and says what 
   expect(b0.code).toBe('policy_cannot_carry_secret');
   expect(b0.required.join(' ')).toContain('/network');
 
-  // A policy that exists but is default-ALLOW: name the deny AND the host, so a
-  // caller can fix it in one step instead of discovering the second problem
-  // after fixing the first.
+  // A policy that exists but is default-ALLOW. This is the ONE refusal left:
+  // forcing a default-deny onto a sandbox that never asked for one would cut
+  // egress the tenant never asked us to cut. The hostname is no longer part of
+  // the message because it is no longer part of the problem — the merge derives
+  // it (see network.ts withDerivedRules).
   const r = await post('/bindings', { sandbox_id: 'sbx_ALLOWALL', secret_id: id, env_name: 'STRIPE_KEY' });
   expect(r.status).toBe(409);
   const body = await jsonOf(r);
   expect(body.code).toBe('policy_cannot_carry_secret');
   expect(body.required.join(' ')).toContain('0.0.0.0/0');
-  expect(body.required.join(' ')).toContain('api.stripe.com');
+  expect(body.secret_allow).toEqual(['api.stripe.com']);   // still reported, not demanded
   // And nothing was attached, by either attempt.
   expect(store.sandbox_secret_bindings.length).toBe(0);
+});
+
+// ── the domains refusal is GONE ────────────────────────────────────────────
+// A default-deny policy that does not name the secret's host used to 409 with
+// "add api.stripe.com to allow_out". It now binds, and the pushed policy carries
+// both the hostname and the resolvers the guest needs to look it up — without
+// which the credential is armed on a host the guest can never resolve, which
+// looks exactly like the credential not working.
+test('bind on a default-deny policy that never named the host SUCCEEDS and derives it', async () => {
+  reset();
+  const id = await seedSecret();
+  const sbx = store.sandboxes.find((s) => s.id === 'sbx_H1')!;
+  sbx.metadata = { network: { v: 2, allow: [], deny: [ALL_TRAFFIC], domains: [], allowDns: [], rules: [], proxy: false } };
+
+  const r = await post('/bindings', { sandbox_id: 'sbx_H1', secret_id: id, env_name: 'STRIPE_KEY' });
+  expect(r.status, JSON.stringify(await r.clone().json())).toBe(201);
+
+  const push = lastPush();
+  expect(push.domains).toEqual(['api.stripe.com']);
+  // Domains with an empty allowDns is a default-deny chain with :53 closed.
+  expect(push.allowDns.length).toBeGreaterThan(0);
+  expect(push.rules).toEqual([{ host: 'api.stripe.com', headers: { authorization: placeholders()[0] } }]);
+  expect(push.proxy).toBe(true);
+  // The TENANT's stored policy is untouched — the derive is not written back.
+  expect(sbx.metadata.network.domains).toEqual([]);
 });
 
 test('a refused bind leaves NO binding row, NO rule and NO epoch bump', async () => {

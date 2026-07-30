@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import {
   normalizeNetwork, policyFromLegacy, toHostPayload, toPublicView,
   storedPolicy, inheritedNetworkMetadata, effectivePolicy, effectivePolicyForApply,
-  lockSandboxPolicy, PolicyCapError, PolicyLockBusyError,
+  lockSandboxPolicy, PolicyCapError, PolicyLockBusyError, policyCapCode,
   type NetworkPolicy,
 } from './network';
 import { db } from '../db/client';
@@ -46,6 +46,16 @@ import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
 import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { orgScope, isCrossOrgActor, waitForCommand, UNARCHIVE_INLINE_WAIT_MS } from './_helpers';
+import {
+  sandboxSecretsRoute, parseAttachSpecs, resolveAttachSet, sandboxSecretsState,
+  denySecretsMutation, type AttachSpec, type ResolvedAttach,
+} from './sandboxSecrets';
+import { SecretInputError } from './secrets';
+import { mint as mintPlaceholder } from '../orgSecrets/placeholder';
+import { sandboxSecretBindings } from '../orgSecrets/schema';
+import {
+  boundSecretHosts, deriveRules, policyGapsForBinding, unplacedBindings, withDerivedRules, ALL_TRAFFIC,
+} from './network';
 import type { AuthCtx } from '../auth';
 
 // CreateBody accepts BOTH Platinum-native fields AND the E2B SDK shape so the e2b-code-interpreter
@@ -240,6 +250,16 @@ const CreateBody = z.object({
   network: z.unknown().optional(),
   allow_internet_access: z.boolean().optional(),
   allowInternetAccess:   z.boolean().optional(),
+  // Org secrets attached in the SAME request that creates the sandbox. Entries
+  // are a secret id/name, or an object naming the alias and header — see
+  // parseAttachSpecs in ./sandboxSecrets, which is the only definition of the
+  // shape and is shared with PUT /v1/sandboxes/:id/secrets.
+  //
+  // Kept `unknown` here for the same reason `network` is: its refusals are
+  // human sentences a caller can act on ("secret X is listed twice", "secret X
+  // may not be written into Y — it permits Z"), and running them through zod
+  // would collapse every one of them into a generic path error.
+  secrets: z.unknown().optional(),
 }).transform((b) => {
   // Default lifecycle when a field is omitted: never auto-stop, auto-ARCHIVE 7d
   // after stop (offload to S3, local disk freed, resumable on start — never a
@@ -404,8 +424,11 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
     } catch (e: any) {
       if (e instanceof PolicyCapError) {
         return { ok: false, response: c.json({
-          error: `${e.message} — unbind a secret from this sandbox, or move the transform to another host`,
-          code: 'policy_header_limit', cap: e.cap, limit: e.limit, host: e.host ?? null,
+          // `default_allow` is not a budget problem and its message already
+          // names its own fix, so it does not get the unbind-or-move advice.
+          error: e.cap === 'default_allow' ? e.message
+            : `${e.message} — unbind a secret from this sandbox, or move the transform to another host`,
+          code: policyCapCode(e.cap), cap: e.cap, limit: e.limit, host: e.host ?? null,
         }, 409) };
       }
       throw e;
@@ -1124,6 +1147,103 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'sandbox creation is temporarily disabled', code: 'creation_disabled' }, 503);
     }
 
+    // ── org secrets, attached in the same request that creates the box ───────
+    //
+    // ── WHY THIS IS VALIDATED HERE, SYNCHRONOUSLY, AND FAILS THE CREATE ──────
+    // Placed with normalizeNetwork's validation and BEFORE capacity, credit,
+    // template resolution and scheduling, for exactly the reason the network
+    // policy is: the failure this design exists to kill is a sandbox that EXISTS
+    // but cannot spend the credential it was created with. That box bills, holds
+    // capacity, looks healthy, and 503s every request to the one host it was
+    // created to reach — with nothing pointing back at the create. So every
+    // refusal below happens before a row, a reservation or a build exists.
+    //
+    // ── AND WHY THE AUTHORIZATION CHECK CANNOT LIVE IN requiredScope() ───────
+    // This route is graded `sandboxes:write`. `secrets:use` is the scope that
+    // authorizes arming the egress proxy to write a credential onto a sandbox's
+    // requests, and requiredScope() answers with ONE action and cannot see the
+    // body — so adding `secrets:` to a create body would otherwise BYPASS the
+    // secrets scope entirely, on a route every sandbox-writer already holds. The
+    // check is therefore here, keyed on the body, and it is the same three-part
+    // chain /v1/secrets applies (keyring → owner/admin → secrets:use).
+    let attachSpecs: AttachSpec[] = [];
+    let attachSet: ResolvedAttach[] = [];
+    let attachPlaceholders: string[] = [];
+    try {
+      attachSpecs = parseAttachSpecs((raw as Record<string, unknown>).secrets);
+    } catch (e: any) {
+      if (e instanceof SecretInputError) return c.json({ error: e.message, code: e.code }, e.status);
+      throw e;
+    }
+    if (attachSpecs.length > 0) {
+      const denied = denySecretsMutation(c, auth);
+      if (denied) return denied;
+
+      // POLICY SYNTHESIS. The caller expressed both instructions in ONE atomic
+      // request, so there is no prior policy to clobber and no ambiguity about
+      // what they meant: "give me a box that can spend this credential" is
+      // "default-deny, plus wherever the credential goes". The hostnames are
+      // derived (network.ts), so the authored policy is just the verdict.
+      //
+      // An EXPLICIT default-allow alongside secrets is refused rather than
+      // silently overridden. The two instructions genuinely contradict — the
+      // host refuses to arm a credential without a default-deny — and picking a
+      // winner would either cut egress they asked for or ship a credential they
+      // were told was armed and is not.
+      if (!netPolicy) {
+        netPolicy = normalizeNetwork({ network: { deny_out: [ALL_TRAFFIC] } });
+      } else {
+        const gaps = policyGapsForBinding(netPolicy);
+        if (gaps.length) {
+          return c.json({
+            error: `this request asks for a sandbox with an org secret attached and a network policy that cannot `
+              + `carry one: ${gaps.join('; ')}`,
+            code: 'policy_cannot_carry_secret',
+            required: gaps,
+          }, 409);
+        }
+      }
+
+      try {
+        attachSet = await resolveAttachSet(db, auth.orgId, attachSpecs);
+        // Placeholders are minted NOW, before the transaction, so the set that
+        // is VALIDATED is byte-identical to the set that is INSERTED. Deriving
+        // the check from one set of tokens and the rows from another is how a
+        // collision passes validation and then fails on the host.
+        attachPlaceholders = attachSet.map(() => mintPlaceholder());
+        // Same derivation the push will run, on the same rows, in memory — so a
+        // header collision or an over-cap merge is a 409 on the create instead
+        // of a policy egresspolicy.Parse rejects wholesale (which would fail
+        // every subsequent start of the sandbox, not just the credential). The
+        // synthetic binding ids are ASCENDING because the derive's first-come
+        // claim is decided by binding-id order, and the rows inserted below are
+        // created in this same order.
+        const bindings = attachSet.map((r, i) => ({
+          id: `sb_${String(i).padStart(26, '0')}`, secretId: r.secret.id,
+          placeholder: attachPlaceholders[i], headerName: r.header,
+        }));
+        const secretRows = attachSet.map((r) => ({ id: r.secret.id, allow: r.secret.allow, headers: r.secret.headers }));
+        const derived = { rules: deriveRules(bindings, secretRows), bindings, secrets: secretRows };
+        withDerivedRules(netPolicy, derived.rules, boundSecretHosts(derived));
+        const unplaced = unplacedBindings(derived);
+        if (unplaced.length) {
+          return c.json({
+            error: `two of the requested secrets compete for the same header on `
+              + `${[...new Set(unplaced.map((u) => u.host))].join(', ')} — one header on one host carries one `
+              + 'credential. Give them explicit, different `header` values.',
+            code: 'header_already_bound',
+            hosts: [...new Set(unplaced.map((u) => u.host))],
+          }, 409);
+        }
+      } catch (e: any) {
+        if (e instanceof SecretInputError) return c.json({ error: e.message, code: e.code }, e.status);
+        if (e instanceof PolicyCapError) {
+          return c.json({ error: e.message, code: policyCapCode(e.cap), cap: e.cap, limit: e.limit, host: e.host ?? null }, 409);
+        }
+        throw e;
+      }
+    }
+
     // Runtime/base-layer contract. Validate against the registry; refuse a
     // registered-but-unimplemented runtime (fail-closed — never boot it as a
     // microVM). Default 'microvm'. Logic for other kinds is intentionally absent.
@@ -1558,6 +1678,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         lastActivityAt:   new Date(),
         language:         body.language ?? null,
         envVars:          body.envVars,
+        // A sandbox created WITH bindings starts at epoch 1, not 0. 0 means "no
+        // binding has ever existed" and is what a host reads as "nothing to
+        // lease"; shipping the rows at 0 would leave the first lease cycle with
+        // an epoch it already believes it holds.
+        ...(attachSet.length ? { secretsEpoch: 1 } : {}),
         // Stash ssh_keys in metadata so the post-running poller (outside tx) can inject them.
         metadata: {
           ...body.metadata,
@@ -1569,6 +1694,35 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           ...(netPolicy ? { network: { ...netPolicy, applied_at: new Date().toISOString() } } : {}),
         },
       });
+
+      // ── THE BINDING ROWS, BEFORE THE COMMAND ────────────────────────────────
+      //
+      // ORDER IS LOAD-BEARING AND FAILS SILENTLY IF IT IS WRONG. The `egress`
+      // fragment spliced into the create command below is computed from
+      // effectivePolicy() on `tx`, which reads THESE ROWS. Insert them after the
+      // enqueue and the sandbox boots with the tenant policy only: the guest
+      // comes up, starts making requests, and the credential arrives later
+      // through a separate push — a raw window in which the box is running and
+      // its own transform rule is not installed. Nothing errors; the requests
+      // just go out unadorned until something else re-pushes.
+      //
+      // It cannot be left to enqueueHostCommand's replay either: withEgressReplay
+      // bails when the payload already carries an explicit `egress` key, and this
+      // path always sets one (the request's policy is authoritative at create).
+      // So create computes the EFFECTIVE policy itself, which is why the rows
+      // have to exist first.
+      if (attachSet.length) {
+        for (let i = 0; i < attachSet.length; i++) {
+          const r = attachSet[i];
+          await tx.insert(sandboxSecretBindings).values({
+            id: `sb_${ulid()}`, sandboxId: sbxId, orgId: auth.orgId, secretId: r.secret.id,
+            envName: r.alias, headerName: r.header,
+            // The placeholders minted during validation, so the set that was
+            // checked is byte-identical to the set that is stored.
+            placeholder: attachPlaceholders[i],
+          });
+        }
+      }
 
       // The billing anchor, in the SAME transaction as the sandbox row. The
       // sampler INNER JOINs this table, so a sandbox without a watermark is
@@ -1686,6 +1840,20 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const estS = 60 + Math.ceil(sizeBytes / (5 * 1024 * 1024));
         createVisTimeoutS = Math.max(180, estS);
       }
+      // The `egress` bytes the host applies to the TAP before the VM starts.
+      //
+      // The EFFECTIVE policy, not the tenant's: the transform rules and domains
+      // of the bindings inserted moments ago, merged in. Read on `tx`, so it
+      // sees rows this transaction has not committed yet — which is the whole
+      // reason the inserts are above and not below. Without the merge the box
+      // boots enforcing the tenant policy alone and the credential's own rule
+      // arrives later, out of band.
+      //
+      // Gated on there being bindings at all: a create with no secrets must not
+      // pay an extra read, and `netPolicy` alone is already byte-exact for it.
+      const egressWire = netPolicy && attachSet.length
+        ? (await effectivePolicy(tx, sbxId, netPolicy)) ?? netPolicy
+        : netPolicy;
       await enqueueHostCommand({
         hostId: placement.hostId,
         sandboxId: sbxId,
@@ -1693,12 +1861,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(createVisTimeoutS !== undefined ? { visibilityTimeoutS: createVisTimeoutS } : {}),
         payload: useRestore
           ? { sandboxId: sbxId, templateName: cfg!.snapshotName, cpu: body.cpu, ramMb: body.ram_mb, envVars: body.envVars,
-              ...(netPolicy ? { egress: toHostPayload(sbxId, netPolicy) } : {}) }
+              ...(egressWire ? { egress: toHostPayload(sbxId, egressWire) } : {}) }
           : { sandboxId: sbxId, cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus,
               // Applied to the TAP before the VM starts — see startVM in the
               // host-agent. A failure there fails the START rather than
               // downgrading to open egress.
-              ...(netPolicy ? { egress: toHostPayload(sbxId, netPolicy) } : {}),
+              ...(egressWire ? { egress: toHostPayload(sbxId, egressWire) } : {}),
               vsockCid: placement.vsockCid, kernelPath: tpl.kernelPath, rootfsPath: tpl.rootfsPath,
               envVars: body.envVars, volumes: vols,
               // Chunked-template materialization. When the template was
@@ -1894,7 +2062,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         eq(sandboxIdempotencyKeys.key, idemKey),
       )).then(() => undefined));
     }
-    return c.json({ ...created, ...(exposed ? { exposed } : {}) }, 201);
+    // The attached set, in the SAME shape GET /:id/secrets returns. Descriptors
+    // only — no value, no placeholder. Read back from the committed rows rather
+    // than echoed from the request, so `state` is the real answer ("arming"
+    // while the box boots) instead of an optimistic one, and so a caller never
+    // has to learn two shapes for the same fact. Deliberately NOT stored on the
+    // idempotency record: a replay re-reads it, which is the only way it can be
+    // current.
+    const attached = attachSet.length ? await sandboxSecretsState(sbxId) : undefined;
+    return c.json({ ...created, ...(exposed ? { exposed } : {}), ...(attached ? { secrets: attached } : {}) }, 201);
   })
 
   // GET /v1/sandboxes — list, scoped by org (admins see all if ?org_id= passed; otherwise own).
@@ -3740,10 +3916,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     const p = storedPolicy(sbx);
     // No policy was ever set: egress is open, which is the documented default.
-    if (!p) return c.json({ allow_internet_access: true, allow_out: [], deny_out: [], rules: {}, proxy: false });
+    // Rendered through the same projection rather than as a hand-written literal
+    // so `owned`/`managed` are present here too — a dashboard that hydrates its
+    // form from `owned` must not have to special-case the commonest sandbox.
+    if (!p) return c.json(toPublicView(policyFromLegacy('allow', [])));
     const appliedAt = (sbx.metadata as any)?.network?.applied_at;
     try {
-      return c.json(toPublicView((await effectivePolicy(db, id, p)) ?? p, appliedAt));
+      // `p` is passed as `owned` so the read-back can separate what the tenant
+      // wrote from what the bindings added — see toPublicView.
+      return c.json(toPublicView((await effectivePolicy(db, id, p)) ?? p, appliedAt, p));
     } catch (e: any) {
       // Unreachable through the API — bind and POST both refuse an over-cap
       // merge — so this is a hand-edited row, and a read is the wrong place to
@@ -3791,8 +3972,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!res.ok) return res.response;
     await audit(auth, 'sandbox.network', id, c);
     // Answered with the policy that was actually APPLIED — the tenant's fields
-    // plus the derived binding rules — not just the half the request supplied.
-    return c.json({ ok: true, ...toPublicView(res.wire, new Date().toISOString()), ...(res.warning ? { warning: res.warning } : {}) });
+    // plus the derived binding rules and domains — not just the half the request
+    // supplied. `policy` (what was STORED) rides along as `owned`, so a client
+    // that re-POSTs the response's `owned` block sends back exactly what it just
+    // set instead of freezing the derived half into its own policy.
+    return c.json({ ok: true, ...toPublicView(res.wire, new Date().toISOString(), policy), ...(res.warning ? { warning: res.warning } : {}) });
   })
 
   .post('/:id/expose', async (c) => {
@@ -4032,7 +4216,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const ids = (Array.isArray(r) ? r : r.rows ?? []).map((x: any) => x.id);
     await audit(auth, 'sandbox.sweep_failed', `count=${ids.length}`, c);
     return c.json({ ok: true, swept: ids.length, ids });
-  });
+  })
+
+  // GET/PUT /:id/secrets and DELETE /:id/secrets/:alias. Defined in
+  // ./sandboxSecrets.ts rather than inline, because those handlers must re-run
+  // the whole `secrets:*` authorization chain for themselves — requiredScope()
+  // grades everything under this router as `sandboxes:*` and two of this
+  // router's four mounts run no scope gate at all — and keeping that chain next
+  // to the routes it protects is the only way it stays reviewable. Mounted at
+  // '/' so the paths are relative to /v1/sandboxes exactly like every route
+  // above.
+  .route('/', sandboxSecretsRoute);
 
 // Thin shim over the central helper so ~28 call-sites keep their shape.
 // Hot-path events (exec/run_code/rename — the ones already fireForget'd

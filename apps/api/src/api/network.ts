@@ -90,6 +90,14 @@ const FORBIDDEN_HEADERS = new Set([
  *  to each caller: a second copy is how the two drift apart. */
 export const MAX_HEADERS_PER_HOST = 16;
 export const MAX_RULE_HOSTS = 32;
+/** `domains` is capped by the SAME `maxList` the host applies to allow_out /
+ *  deny_out (egresspolicy.Parse). It matters here and not only in
+ *  normalizeNetwork because the merge below ADDS domains the caller never wrote:
+ *  a tenant sitting at 60 domains who binds five secrets on five hosts produces
+ *  a 65-entry list the host rejects WHOLESALE, which fails every subsequent
+ *  start of that sandbox rather than just the credential. Same number, named
+ *  once. */
+export const MAX_DOMAINS = 64;
 const MAX_HEADER_NAME = 64;
 const MAX_HEADER_VALUE = 1024;
 const MAX_LIST = 64;
@@ -387,20 +395,110 @@ function publicHeaders(headers: Record<string, string>): Record<string, string> 
   return out ?? headers;
 }
 
+/** E2B-shaped `rules` from the canonical list, with CP-owned values redacted. */
+function rulesView(rules: NetworkPolicy['rules']): Record<string, unknown> {
+  return Object.fromEntries(rules.map((r) => [r.host, [{ transform: { headers: publicHeaders(r.headers) } }]]));
+}
+
+/**
+ * The tenant's own policy, in exactly the vocabulary POST /:id/network accepts.
+ *
+ * THIS IS A ROUND-TRIP CONTRACT, not a convenience projection. The read-back's
+ * top-level fields report what is IN FORCE, which now includes CP-derived
+ * domains and CP-derived transform headers — and a dashboard that hydrates its
+ * form from those and POSTs them back would store the derived parts as TENANT
+ * state. Two concrete breakages, both permanent:
+ *   * the `<org-secret>` marker round-trips into `rules` as a literal header
+ *     value nothing derived and nothing removes (the input schema now refuses
+ *     it, which turns the silent corruption into a 400 the user cannot fix from
+ *     the UI), and
+ *   * the derived hostnames get frozen into the tenant's `allow_out`, so
+ *     unbinding the secret leaves its destination reachable forever.
+ * So `owned` is emitted with every CP-owned header STRIPPED (not redacted — a
+ * redaction marker is exactly what must not survive a round trip) and with only
+ * the tenant's own domains, which makes "hydrate from `owned`, POST it back" a
+ * no-op by construction.
+ *
+ * `proxy` is omitted on purpose: it is computed, never accepted, so listing it
+ * among the writable fields would misrepresent what a POST does with it.
+ */
+function ownedView(t: NetworkPolicy) {
+  const rules: NetworkPolicy['rules'] = [];
+  for (const r of t.rules) {
+    const headers = Object.fromEntries(
+      Object.entries(r.headers).filter(([, v]) => !isControlPlaneOwnedHeaderValue(v)),
+    );
+    if (Object.keys(headers).length > 0) rules.push({ host: r.host, headers });
+  }
+  return {
+    allow_internet_access: !t.deny.includes(ALL_TRAFFIC),
+    allow_out: [...t.allow, ...t.domains],
+    deny_out: t.deny,
+    rules: rulesView(rules),
+  };
+}
+
+/**
+ * The delta the control plane added on the tenant's behalf, so a UI can render
+ * "these entries are here because a secret is bound" instead of showing the user
+ * rules they did not write and cannot delete.
+ *
+ * Computed from the two policies rather than from the binding rows, so this stays
+ * a pure function of what is actually being enforced: a header is CP-owned iff
+ * its value is a placeholder, and a domain is CP-owned iff the tenant's policy
+ * does not carry it. `bindings` counts DISTINCT placeholders, which is the number
+ * of credentials the applied policy is carrying — not the number of rules, since
+ * one binding lands on every hostname its secret allows.
+ */
+function managedView(t: NetworkPolicy, eff: NetworkPolicy) {
+  const tenantDomains = new Set(t.domains.map((d) => d.toLowerCase()));
+  const rules: NetworkPolicy['rules'] = [];
+  const credentials = new Set<string>();
+  for (const r of eff.rules) {
+    const headers: Record<string, string> = {};
+    for (const [name, v] of Object.entries(r.headers)) {
+      if (!isPlaceholder(v)) continue;
+      credentials.add(v);
+      headers[name] = v;
+    }
+    if (Object.keys(headers).length > 0) rules.push({ host: r.host, headers });
+  }
+  return {
+    allow_out: eff.domains.filter((d) => !tenantDomains.has(d.toLowerCase())),
+    rules: rulesView(rules),
+    reason: 'derived from this sandbox\'s live org-secret bindings — bind or unbind to change it',
+    bindings: credentials.size,
+  };
+}
+
 /** Read-back shape for GET /:id/network — E2B's vocabulary, not nft's.
  *
  *  THE redaction point for CP-derived header values: both /:id/network call
  *  sites (the GET, including its over-cap warning branch, and the POST's
  *  answer-with-what-was-applied) go through here, so a third reader cannot be
- *  added that forgets. */
-export function toPublicView(p: NetworkPolicy, appliedAt?: string) {
+ *  added that forgets.
+ *
+ *  The top level is the policy IN FORCE (unchanged, so no existing client
+ *  breaks). `owned` and `managed` split it into who authored which half —
+ *  see ownedView for why that split is load-bearing rather than cosmetic.
+ *  `managed` is READ-ONLY: no endpoint accepts it, and the input schema refuses
+ *  the values it contains. */
+export function toPublicView(p: NetworkPolicy, appliedAt?: string, owned?: NetworkPolicy | null) {
+  // Omitted ⇒ the caller has no separate tenant policy to show, which means the
+  // policy IS the tenant's (the no-binding case, and the over-cap read-back that
+  // reports the stored policy alone). Defaulting to `p` keeps `owned` present and
+  // correct on every response instead of sometimes-absent, which is the one thing
+  // a hydrate-from-`owned` client cannot handle.
+  const tenant = owned ?? p;
   return {
     allow_internet_access: !p.deny.includes(ALL_TRAFFIC),
     allow_out: [...p.allow, ...p.domains],
     deny_out: p.deny,
-    rules: Object.fromEntries(p.rules.map((r) => [r.host, [{ transform: { headers: publicHeaders(r.headers) } }]])),
+    rules: rulesView(p.rules),
     proxy: p.proxy,
     applied_at: appliedAt,
+    owned: ownedView(tenant),
+    managed: managedView(tenant, p),
   };
 }
 
@@ -469,8 +567,29 @@ function healStoredRules(p: NetworkPolicy): NetworkPolicy {
 //     v, allow, deny, domains, allowDns, rules, proxy
 // CP-DERIVED. Computed from `sandbox_secret_bindings ⋈ org_secrets` every time a
 // policy is pushed, and stored NOWHERE:
-//     the transform rule that carries each live binding's placeholder, plus the
-//     `proxy` flag those rules force on.
+//     the transform rule that carries each live binding's placeholder, the
+//     DOMAIN entry that makes the secret's host reachable at all, the resolver
+//     allowance that lets the guest resolve that host, and the `proxy` flag
+//     those rules force on.
+//
+// ── WHY `domains` MOVED INTO THE DERIVED SET ────────────────────────────────
+// It used to be purely tenant-owned, and binding a secret REFUSED unless the
+// tenant had already written every one of that secret's hostnames into
+// `allow_out` themselves. The reasoning was "reachability is the caller's to
+// decide" — but it does not survive contact with what a bind actually means.
+// Attaching a credential for api.stripe.com IS the instruction to let this
+// sandbox reach api.stripe.com; there is no coherent state in which the
+// credential is attached and the host is unreachable, because the host refuses
+// to arm the binding in exactly that case and then drops the sandbox's WHOLE
+// lease. So the old model could only ever produce a 409 telling the caller to go
+// and type the hostname the control plane already knew. Deriving it makes "host
+// not reachable" unconstructible rather than refused.
+//
+// What did NOT move is the DEFAULT VERDICT. Forcing `deny 0.0.0.0/0` onto a
+// sandbox whose tenant policy is default-allow would cut egress nobody asked us
+// to cut — a far worse failure than a refusal, and one the caller cannot undo
+// without noticing it happened. Bind, PUT /v1/sandboxes/:id/secrets and
+// create-with-secrets all still refuse that case with the same actionable body.
 //
 // The control plane used to WRITE its rules into `metadata.network.rules`, i.e.
 // into the tenant's field, with no ownership marker and no merge discipline.
@@ -492,17 +611,34 @@ export type TransformRule = { host: string; headers: Record<string, string> };
  * oversized policy makes egresspolicy.Parse fail wholesale, which takes the
  * sandbox's whole nft chain — and every later start — with it.
  */
+export type PolicyCap = 'headers_per_host' | 'rule_hosts' | 'domains' | 'default_allow';
+
 export class PolicyCapError extends Error {
-  cap: 'headers_per_host' | 'rule_hosts';
+  cap: PolicyCap;
   limit: number;
   host?: string;
-  constructor(cap: 'headers_per_host' | 'rule_hosts', limit: number, message: string, host?: string) {
+  constructor(cap: PolicyCap, limit: number, message: string, host?: string) {
     super(message);
     this.name = 'PolicyCapError';
     this.cap = cap;
     this.limit = limit;
     this.host = host;
   }
+}
+
+/**
+ * `default_allow` rides on this type rather than getting a class of its own, and
+ * that is a deliberate blast-radius decision, not laziness.
+ *
+ * Every caller that composes a merged policy already catches PolicyCapError and
+ * answers it as "this merge cannot be expressed" — bind, the routing edit, POST
+ * /:id/network, and GET /:id/network's read-back-with-a-warning branch. A new
+ * error class would sail past all four and surface as a 500 from a read, which
+ * is the wrong answer for a state no API path can produce. The refusal code the
+ * 4xx sites use is picked from `cap` instead.
+ */
+export function policyCapCode(cap: PolicyCap): string {
+  return cap === 'default_allow' ? 'policy_cannot_carry_secret' : 'policy_header_limit';
 }
 
 /**
@@ -536,10 +672,18 @@ export class PolicyCapError extends Error {
  * allow[] exists to prevent.
  */
 export function withDerivedRules(
-  pol: NetworkPolicy | null, derived: readonly TransformRule[],
+  pol: NetworkPolicy | null,
+  derived: readonly TransformRule[],
+  /** The hostnames the live bindings need REACHABLE — `boundSecretHosts(d)`.
+   *  Defaults to the derived rules' own hosts, which is the same set except for
+   *  a binding that found no free header (it contributes a host but no rule).
+   *  Passed separately rather than read off `derived` so that case still opens
+   *  the domain: the host will refuse to arm it, and "unarmable" is a far
+   *  cheaper thing to debug than "unarmable AND unreachable". */
+  hosts: readonly string[] = derived.map((r) => r.host),
 ): NetworkPolicy | null {
   if (!pol) return null;
-  if (derived.length === 0) return pol;
+  if (derived.length === 0 && hosts.length === 0) return pol;
   const rules: NetworkPolicy['rules'] = pol.rules.map((r) => ({ host: r.host, headers: { ...r.headers } }));
   for (const d of derived) {
     let rule = rules.find((r) => r.host === d.host);
@@ -560,26 +704,88 @@ export function withDerivedRules(
         r.host);
     }
   }
+
+  // ── the DOMAIN half of the derive ─────────────────────────────────────────
+  const have = new Set(pol.domains.map((d) => d.toLowerCase()));
+  const domains = [...pol.domains];
+  for (const h of hosts) {
+    const host = h.toLowerCase();
+    // An exact host already covered by a tenant WILDCARD (`*.stripe.com`) is
+    // still added as its own entry. The host's matcher prefers the exact rule,
+    // and adding the exact name is what makes the merged `domains` agree with
+    // the merged `rules`, which are exact by construction (a secret's allow[]
+    // never holds a wildcard). A duplicate is harmless; a disagreement is a
+    // policy the host arms for one list and not the other.
+    if (have.has(host)) continue;
+    have.add(host);
+    domains.push(host);
+  }
+  if (domains.length > MAX_DOMAINS) {
+    throw new PolicyCapError('domains', MAX_DOMAINS,
+      `the merged egress policy would allow ${domains.length} domains, and a host enforces at most ${MAX_DOMAINS}`);
+  }
+  if (domains.length > 0 && !pol.deny.includes(ALL_TRAFFIC)) {
+    // BACKSTOP, not a gate. Every path that can attach a binding refuses a
+    // default-allow policy up front with a message naming the fix, so reaching
+    // here means a hand-edited row. Throwing beats shipping it: the host refuses
+    // to arm a credential without a default-deny anyway (secretsPolicySupport-
+    // sArming), and a domain list under default-allow is the "I locked it down"
+    // illusion normalizeNetwork refuses for tenant input for the same reason.
+    throw new PolicyCapError('default_allow', 0,
+      `this sandbox's egress policy allows all traffic by default, so the ${domains.length} domain(s) a `
+      + `credential needs cannot be enforced — deny '${ALL_TRAFFIC}' by default (POST /v1/sandboxes/:id/network `
+      + `with {"allow_internet_access": false}) or unbind the secret`);
+  }
+
+  // ── the RESOLVER half, and the silent failure it exists to prevent ────────
+  // normalizeNetwork sets allowDns from domains.length, so a policy that had no
+  // domains has an EMPTY allowDns — and a merge that adds domains without
+  // touching it hands the host a default-deny chain with :53 closed. The guest
+  // then cannot resolve api.stripe.com at all, and the symptom is indis-
+  // tinguishable from "the credential does not work": the request never leaves,
+  // the proxy never sees it, nothing logs a policy decision. Whenever the merged
+  // policy carries domains, resolvers are non-empty.
+  //
+  // The tenant's own resolvers win when they set any — they may be running a
+  // split-horizon resolver that is the ONLY thing that can answer for their
+  // hosts, and overwriting it with the public pair would break the lookup it was
+  // added to make work.
+  const allowDns = domains.length > 0 && pol.allowDns.length === 0
+    ? [...GUEST_RESOLVERS] : pol.allowDns;
+
   // Substitution requires terminating TLS, which requires the proxy in the path.
-  return { ...pol, rules, proxy: true };
+  return { ...pol, domains, allowDns, rules, proxy: true };
 }
 
-/** The two row shapes the derivation reads. Exactly the columns it needs. */
-export type BindingRuleRow = { id: string; secretId: string; placeholder: string };
+/** The two row shapes the derivation reads. Exactly the columns it needs.
+ *  `headerName` is optional so the many literals in the tests (and any caller
+ *  that predates the column) keep meaning "no explicit claim". */
+export type BindingRuleRow = { id: string; secretId: string; placeholder: string; headerName?: string | null };
 export type SecretRuleRow = { id: string; allow: string[] | null; headers: string[] | null };
 
 /**
- * The first of `headers` that nothing has claimed yet on `host`, or null when
- * they are all taken.
+ * Which header this binding lands in on `host`, or null when it has nowhere to
+ * go.
  *
+ * Without a `claim` this is the first of `headers` nothing has taken yet.
  * `headers` arrives canonically sorted (crypto.canonicalHeaders), so "first" is
  * lexicographic and stable — and it is the same one the host-agent's
  * substitution pass would pick, since that walks the rule's header names sorted.
+ *
+ * With a `claim` (the binding's `header_name`) it is that header or NOTHING.
+ * Falling back to first-free would silently move the credential to a header the
+ * caller did not ask for, which defeats the only reason the override exists: a
+ * declarative set has to mean the same thing whichever order it is written in,
+ * and first-free is decided by binding-id order. A claim naming a header the
+ * secret does not permit is likewise nothing — the AAD authorizes a fixed header
+ * list and a later routing edit can shrink it out from under a binding.
  */
 export function freeHeaderFor(
   derived: readonly TransformRule[], host: string, headers: readonly string[],
+  claim?: string | null,
 ): string | null {
   const taken = derived.find((r) => r.host === host.toLowerCase())?.headers ?? {};
+  if (claim) return headers.includes(claim) && taken[claim] === undefined ? claim : null;
   return headers.find((h) => taken[h] === undefined) ?? null;
 }
 
@@ -623,8 +829,14 @@ export function deriveRules(
       const host = rawHost.toLowerCase();
       let headers = byHost.get(host);
       if (!headers) { headers = {}; byHost.set(host, headers); }
-      const free = (s.headers ?? []).find((h) => headers![h] === undefined);
-      if (free === undefined) continue;
+      // An explicit `header_name` is a claim on THAT header or nothing — see
+      // freeHeaderFor. Expressed through the same helper the bind-time collision
+      // check uses, so the refusal and the derive can never disagree about which
+      // header a binding would land in.
+      const free = freeHeaderFor(
+        [{ host, headers }], host, s.headers ?? [], b.headerName ?? null,
+      );
+      if (free === null) continue;
       headers[free] = b.placeholder;
     }
   }
@@ -647,6 +859,7 @@ async function bindingRows(dbOrTx: any, sandboxIds: readonly string[]): Promise<
       sandboxId: sandboxSecretBindings.sandboxId,
       secretId: sandboxSecretBindings.secretId,
       placeholder: sandboxSecretBindings.placeholder,
+      headerName: sandboxSecretBindings.headerName,
     })
     .from(sandboxSecretBindings)
     .where(and(
@@ -678,6 +891,18 @@ async function bindingRows(dbOrTx: any, sandboxIds: readonly string[]): Promise<
 export async function derivedRulesFor(dbOrTx: any, sandboxId: string): Promise<TransformRule[]> {
   const { bindings, secrets } = await bindingRows(dbOrTx, [sandboxId]);
   return deriveRules(bindings, secrets);
+}
+
+/**
+ * The same two reads, keeping the ROWS as well as the rules — which is what a
+ * caller needs to ask for `boundSecretHosts` (the domain half of the derive) and
+ * `unplacedBindings` (the arming half). Same cost as `derivedRulesFor`: the
+ * bindings read short-circuits the secrets read when there is nothing bound, so
+ * the overwhelmingly common no-binding sandbox still pays exactly one query.
+ */
+export async function derivedForSandbox(dbOrTx: any, sandboxId: string): Promise<DerivedForSandbox> {
+  const { bindings, secrets } = await bindingRows(dbOrTx, [sandboxId]);
+  return { rules: deriveRules(bindings, secrets), bindings, secrets };
 }
 
 /** One sandbox's derived rules, WITH the rows they came from — so a caller can
@@ -769,36 +994,38 @@ export function boundSecretHosts(d: DerivedForSandbox): string[] {
  * that only exists on one side of an RPC is one bug from being no validator.
  * This copy exists so the caller finds out at bind time, in words.
  *
- * `proxy` and the certificate authority are deliberately NOT listed: writing
- * the transform rule turns both on by itself, so demanding them up front would
- * refuse a bind we are about to make valid.
+ * `proxy`, the certificate authority, the DOMAIN entry for each of the secret's
+ * hostnames and the resolver allowance that makes it resolvable are all
+ * deliberately NOT listed: writing the derived rule now supplies every one of
+ * them (see withDerivedRules), so demanding them up front would refuse a bind we
+ * are about to make valid. That domains branch used to be here, and it was the
+ * single worst thing about this feature to use — it turned "attach this
+ * credential" into "attach this credential, after you have separately told us
+ * the hostname we already know".
  *
- * Lives here rather than next to the bind handler because it has TWO callers
- * that must ask the same question: bind (may this credential be attached?) and
- * POST /v1/sandboxes/:id/network (may this policy edit stand while credentials
- * are attached?). Only the first used to exist, and a policy edit could
- * therefore disarm — permanently and silently — a credential only an org
- * owner/admin could have armed.
+ * WHAT REMAINS is only what the control plane must not decide on the tenant's
+ * behalf: the DEFAULT VERDICT. Forcing default-deny onto a sandbox that is
+ * default-allow would cut egress they never asked us to cut, silently, on a
+ * request that was about a credential.
+ *
+ * Lives here rather than next to the bind handler because it has several callers
+ * that must ask the same question: bind, PUT /v1/sandboxes/:id/secrets,
+ * create-with-secrets, and POST /v1/sandboxes/:id/network (may this policy edit
+ * stand while credentials are attached?). Only the first used to exist, and a
+ * policy edit could therefore disarm — permanently and silently — a credential
+ * only an org owner/admin could have armed.
  */
-export function policyGapsForBinding(pol: NetworkPolicy | null, allow: string[]): string[] {
+export function policyGapsForBinding(pol: NetworkPolicy | null): string[] {
   if (!pol) {
     return ['this sandbox has no egress policy — set one with POST /v1/sandboxes/:id/network'];
   }
-  const gaps: string[] = [];
   if (!pol.deny.includes(ALL_TRAFFIC)) {
     // Without this the policy is default-ALLOW, so the credential's host is
     // reachable but so is everywhere else, and a domain allow-list means
     // nothing. The host treats it the same way.
-    gaps.push(`the policy must deny '${ALL_TRAFFIC}' by default (add it to deny_out)`);
+    return [`the policy must deny '${ALL_TRAFFIC}' by default (add it to deny_out, or set allow_internet_access:false)`];
   }
-  const domains = new Set(pol.domains.map((d) => d.toLowerCase()));
-  const absent = allow.filter((h) => !domains.has(h.toLowerCase()));
-  if (absent.length) {
-    // Reachability is the caller's to decide. Adding these silently would open
-    // egress they never asked us to open.
-    gaps.push(`add ${absent.join(', ')} to allow_out so the sandbox may reach ${absent.length > 1 ? 'them' : 'it'}`);
-  }
-  return gaps;
+  return [];
 }
 
 /**
@@ -868,7 +1095,8 @@ export async function effectivePolicy(
   dbOrTx: any, sandboxId: string, pol: NetworkPolicy | null,
 ): Promise<NetworkPolicy | null> {
   if (!pol) return null;                                   // nothing to merge onto
-  return withDerivedRules(pol, await derivedRulesFor(dbOrTx, sandboxId));
+  const d = await derivedForSandbox(dbOrTx, sandboxId);
+  return withDerivedRules(pol, d.rules, boundSecretHosts(d));
 }
 
 /**
@@ -905,14 +1133,14 @@ export async function effectivePolicyForApply(
   // policy edit on the strength of a binding that no longer resolves.
   const hosts = boundSecretHosts(derived);
   if (hosts.length > 0) {
-    const missing = policyGapsForBinding(pol, hosts);
+    const missing = policyGapsForBinding(pol);
     if (missing.length) {
       const live = new Set(derived.secrets.map((s) => s.id));
       const bindings = derived.bindings.filter((b) => live.has(b.secretId)).length;
       return { ok: false, bindings, hosts, missing };
     }
   }
-  return { ok: true, wire: withDerivedRules(pol, derived.rules) ?? pol };
+  return { ok: true, wire: withDerivedRules(pol, derived.rules, hosts) ?? pol };
 }
 
 /**

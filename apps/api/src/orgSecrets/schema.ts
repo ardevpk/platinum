@@ -155,6 +155,24 @@ export const sandboxSecretBindings = pgTable('sandbox_secret_bindings', {
   // unique, matched byte-exact and case-sensitive with no normalization; the
   // fixed length makes it self-delimiting. See placeholder.ts.
   placeholder: text('placeholder').notNull().unique('sandbox_secret_bindings_placeholder_key'),
+  // WHICH of the secret's `headers[]` this binding claims, or NULL for "the
+  // first one still free on each host" — which is what every binding written
+  // before this column existed did, and what the derive still does when the
+  // column is NULL. So NULL is not "unset pending a backfill", it is a real and
+  // permanent choice, and no migration has to invent a value for old rows.
+  //
+  // An override exists because `headers` is a PERMISSION list, and two bindings
+  // of DIFFERENT secrets onto the same host must be able to say which of them
+  // gets `authorization` and which gets `x-api-key`. Left to first-free, that is
+  // decided by binding-id order (i.e. by which one was created first), which is
+  // not something a declarative set-replace can express at all: PUT
+  // /v1/sandboxes/:id/secrets sends a SET, and the set has to mean the same
+  // thing whichever order it is written in.
+  //
+  // Validated against the secret's `headers[]` at the API (a header the secret
+  // does not permit is a 400), so the column can never name a destination the
+  // AAD did not authorize.
+  headerName: text('header_name'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   // Revoke is a soft delete: the row is retained so audit can explain a lease
   // that was live at revoke time. Revoking bumps the sandbox's secrets_epoch in
