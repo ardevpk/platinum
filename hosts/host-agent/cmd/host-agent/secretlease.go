@@ -38,12 +38,26 @@ package main
 // comes back `denied`. If either of those ever stops being true, extending on
 // `unchanged` becomes an indefinite hold on a revoked credential.
 //
-// The re-armed TTL is not authenticated by anything except TLS to the control
-// plane, unlike a bundle's, which is bound into the AAD. That is a real
-// asymmetry and it is the price of not re-sealing every lease every 180 s: an
-// attacker who can rewrite CP responses can hold a credential alive, but that
-// same attacker can replay the last response forever anyway, so the property
-// lost is one the channel never had.
+// The re-armed window is NOT taken on the strength of TLS alone. An
+// `unchanged` item carries `auth`, a detached authenticator sealed over the
+// same five facts an `ok` bundle binds (host, sandbox, epoch, notAfter,
+// ttlSeconds), and verifyUnchangedAuth here is the mirror of sealUnchangedAuth
+// in apps/api/src/orgSecrets/seal.ts. Without it this verdict was the one path
+// in the response that failed OPEN: anyone who could rewrite a CP response
+// could extend a credential indefinitely by re-stating `unchanged` with a
+// notAfter of his choosing, and the host would take it.
+//
+// What the authenticator does NOT stop is replay of a previously issued
+// `unchanged` for the same (host, sandbox, epoch) — the bytes are identical. It
+// does not need to: notAfter is absolute and inside the authenticated set, so a
+// captured item is refused by armExpiry the moment its window passes. The hold
+// is bounded by one lease window, the same bound an `ok` bundle has.
+//
+// An item with no `auth` (an older CP) is REFUSED, not honoured: the host
+// declines to extend, the held lease runs down on the schedule it was armed
+// with, and the next tick drops `have` and asks for a real sealed bundle. So
+// rollout order does not matter in either direction — an old CP loses the
+// re-arm optimisation and nothing else.
 //
 // ── What is NOT protected, stated plainly ──────────────────────────────────
 // The sealed bundle's PLAINTEXT is produced by encoding/json, which means the
@@ -93,6 +107,11 @@ const (
 	sealTagBytes    = 16
 	sealKeyBytes    = 32
 	sealCommitBytes = 32
+	// unchangedAuthPlaintext is what an `unchanged` item's authenticator seals.
+	// A constant: everything worth binding is already in the AAD, and a
+	// plaintext carrying a second copy of it would be a second place for the two
+	// to disagree. Mirrors UNCHANGED_AUTH_PLAINTEXT in seal.ts.
+	unchangedAuthPlaintext = "pt.secret.lease.unchanged.v1"
 )
 
 // Tunables. None of these is an env knob: every one of them is a security
@@ -113,8 +132,28 @@ const (
 	// maxLeaseSkew — the largest disagreement between the bundle's two
 	// expiries the host will tolerate.
 	maxLeaseSkew = 60 * time.Second
+	// maxLeaseWindow — the longest window this host will arm from ANY response,
+	// sealed or not.
+	//
+	// The skew check alone does not bound it. It compares notAfter against
+	// ttlSeconds, so a party who can set BOTH — which is anyone who can rewrite
+	// a CP response, and was anyone at all on the `unchanged` path before it
+	// carried an authenticator — sends notAfter=+10y with ttlSeconds=10y, agrees
+	// with itself perfectly, and pins a revoked credential in the arena until
+	// the process restarts. Revocation latency is the whole product here, so
+	// there has to be a ceiling that no field in the response can raise.
+	//
+	// 1 h is the CP's own maximum: PT_SECRET_LEASE_TTL_S defaults to 300 s and
+	// is clamped to 3600 (apps/api/src/api/hosts.ts). Anything past it is not a
+	// window this fleet issues.
+	maxLeaseWindow = time.Hour
 	// leaseBatchMax mirrors LEASE_MAX_IDS on the CP.
 	leaseBatchMax = 64
+	// secretsEpochFeedMax mirrors SECRETS_EPOCH_FEED_MAX in
+	// apps/api/src/orgSecrets/lease.ts — the ceiling on how many entries the
+	// heartbeat's epoch feed carries. See noteSecretsEpochFeed for why the host
+	// needs to know the number and not just read the truncation flag.
+	secretsEpochFeedMax = 512
 )
 
 // The per-sandbox binding cap and the per-value length cap are owned by
@@ -423,6 +462,10 @@ var secretStore = struct {
 	// heartbeat's map is complete — a lease response speaks about the batch it
 	// was asked about and nothing else. See secretSweep for what it unlocks.
 	cpEpochFeed bool
+	// cpEpochFeedPartial says the last feed was TRUNCATED, i.e. it is a subset
+	// and silence in it means nothing. It cancels the narrowing that
+	// cpEpochFeed unlocks. See noteSecretsEpochFeed.
+	cpEpochFeedPartial bool
 }{leases: map[string]*secretLease{}, cpEpoch: map[string]int64{}}
 
 // ───────────── the accessors the egress proxy calls (the contract) ─────────
@@ -740,7 +783,13 @@ func sealAad(hostID, sandboxID string, epoch int64, notAfter string, ttlSeconds 
 }
 
 // armExpiry turns the bundle's two expiries into one deadline, and refuses the
-// bundle when they disagree by more than maxLeaseSkew.
+// bundle when they disagree by more than maxLeaseSkew or when they agree on a
+// window longer than maxLeaseWindow.
+//
+// The two refusals catch different things and neither subsumes the other. Skew
+// catches a host whose clock disagrees with the CP's. The ceiling catches a
+// RESPONSE that is internally consistent and still absurd — see maxLeaseWindow
+// for why "the two fields agree" is not evidence about a party that writes both.
 //
 // `now` must carry a monotonic reading (i.e. come from time.Now()); the
 // returned deadline inherits it, so a later wall-clock step — ntp, an operator,
@@ -761,6 +810,9 @@ func armExpiry(now time.Time, notAfter time.Time, ttl time.Duration) (time.Time,
 	}
 	if d <= 0 {
 		return time.Time{}, fmt.Errorf("bundle is already expired (%s left)", d.Round(time.Second))
+	}
+	if d > maxLeaseWindow {
+		return time.Time{}, fmt.Errorf("bundle window is %s, over the %s ceiling this host will arm", d.Round(time.Second), maxLeaseWindow)
 	}
 	return now.Add(d), nil
 }
@@ -1146,6 +1198,125 @@ type leaseItem struct {
 	// response-level pair is used.
 	NotAfter   string `json:"notAfter,omitempty"`
 	TTLSeconds int64  `json:"ttlSeconds,omitempty"`
+	// Auth is the detached authenticator over an `unchanged` item's window and
+	// epoch. Same seal, same AAD, same key-commitment as a bundle; the plaintext
+	// is the fixed unchangedAuthPlaintext, because everything worth binding is
+	// already in the AAD.
+	//
+	// It is the reason this verdict is not the response's one fail-open path,
+	// and it has to be DECLARED to be read: encoding/json silently discards a
+	// field the struct does not name, so a host missing it verifies the epoch
+	// and arms whatever window the response asked for. `ok` items carry no
+	// `auth` (the bundle IS the authenticator) and `denied` items need none
+	// (they fail safe), so it belongs on the item rather than on the response.
+	Auth *sealedBundle `json:"auth,omitempty"`
+}
+
+// verifyUnchangedAuth checks an `unchanged` item's detached authenticator. The
+// mirror of openUnchangedAuth in apps/api/src/orgSecrets/seal.ts, and it runs
+// the SAME steps in the same order as openLeaseBundle — version/alg, shapes,
+// X25519, HKDF, key commitment (constant time), AES-GCM with the AAD — because
+// two different implementations of one scheme in one file is how the two drift.
+//
+// The header-covers-the-item check comes first and is not optional. The
+// authenticator is a bearer proof about ONE (host, sandbox, epoch, notAfter,
+// ttlSeconds) tuple; without comparing its header against the item it is
+// attached to, an attacker re-states a genuine authenticator next to a forged
+// item body and the host arms the forged window.
+//
+// Failures are uniform: nothing here says WHICH check failed to anyone but the
+// host's own log, and the caller turns every one of them into "do not extend".
+func verifyUnchangedAuth(b *sealedBundle, sandboxID string, epoch int64, notAfter string, ttlSeconds int64) error {
+	if b == nil {
+		return errors.New("item carries no authenticator")
+	}
+	if b.Epoch != epoch || b.NotAfter != notAfter || b.TTLSeconds != ttlSeconds {
+		return errors.New("authenticator does not cover the item it is attached to")
+	}
+	if b.V != sealVersion {
+		return fmt.Errorf("unsupported authenticator version %d", b.V)
+	}
+	if b.Alg != sealAlg {
+		return fmt.Errorf("unsupported authenticator alg %q", b.Alg)
+	}
+	if sandboxID == "" {
+		return errors.New("no sandbox id")
+	}
+	epk, err := base64.StdEncoding.DecodeString(b.Epk)
+	if err != nil || len(epk) != x25519KeyBytes {
+		return fmt.Errorf("authenticator epk must be base64 of %d bytes", x25519KeyBytes)
+	}
+	nonce, err := base64.StdEncoding.DecodeString(b.N)
+	if err != nil || len(nonce) != sealNonceBytes {
+		return fmt.Errorf("authenticator nonce must be base64 of %d bytes", sealNonceBytes)
+	}
+	ct, err := base64.StdEncoding.DecodeString(b.C)
+	// EXACT length, not a lower bound: the plaintext is a compile-time constant,
+	// so anything else is not this scheme and there is no reason to hand it to
+	// gcm.Open. It also means the buffer below is sized by this file and never
+	// by the response.
+	if err != nil || len(ct) != sealTagBytes+len(unchangedAuthPlaintext) {
+		return errors.New("authenticator ciphertext is the wrong length")
+	}
+	claimedCommit, err := base64.StdEncoding.DecodeString(b.Commit)
+	if err != nil || len(claimedCommit) != sealCommitBytes {
+		return fmt.Errorf("authenticator commitment must be base64 of %d bytes", sealCommitBytes)
+	}
+
+	priv, err := sealingIdentity()
+	if err != nil {
+		return err
+	}
+	// Derive our own public half rather than trusting kid_h: the HKDF salt must
+	// be the REAL recipient key, and kid_h is an unauthenticated header hint.
+	hostPub := priv.PublicKey().Bytes()
+	if b.KidH != "" && !strings.EqualFold(b.KidH, sealingKid(priv)) {
+		return errors.New("authenticator is addressed to a different sealing key")
+	}
+	epkPub, err := ecdh.X25519().NewPublicKey(epk)
+	if err != nil {
+		return fmt.Errorf("authenticator epk is not a usable X25519 point: %w", err)
+	}
+	shared, err := priv.ECDH(epkPub)
+	if err != nil {
+		return fmt.Errorf("authenticator epk is not a usable X25519 point: %w", err)
+	}
+	defer zeroBytes(shared)
+
+	aad := sealAad(hostID, sandboxID, epoch, notAfter, ttlSeconds)
+	salt := append(append([]byte{}, epk...), hostPub...)
+	okm := make([]byte, sealKeyBytes+sealCommitBytes)
+	if _, err := io.ReadFull(hkdf.New(sha256.New, shared, salt, aad), okm); err != nil {
+		return fmt.Errorf("hkdf: %w", err)
+	}
+	defer zeroBytes(okm)
+	if subtle.ConstantTimeCompare(okm[sealKeyBytes:], claimedCommit) != 1 {
+		return errors.New("authenticator failed key commitment")
+	}
+
+	block, err := aes.NewCipher(okm[:sealKeyBytes])
+	if err != nil {
+		return err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return err
+	}
+	// A plain heap buffer, not an arena scratch slot. The arena exists to keep
+	// CREDENTIALS off the collectable heap; this plaintext is a public constant
+	// that is in this file's source, and taking a scratch slot here would let a
+	// burst of `unchanged` items fail with "scratch is busy" on a path whose
+	// failure mode is dropping every lease it touches.
+	pt, err := gcm.Open(make([]byte, 0, len(unchangedAuthPlaintext)), nonce, ct, aad)
+	if err != nil {
+		return errors.New("authenticator failed authentication")
+	}
+	if subtle.ConstantTimeCompare(pt, []byte(unchangedAuthPlaintext)) != 1 {
+		// Reachable only if some other bundle sealed under this exact AAD is
+		// pasted in as an authenticator — domain separation, cheap to keep.
+		return errors.New("authenticator carries the wrong plaintext")
+	}
+	return nil
 }
 
 // leaseResponse accepts BOTH shapes the contract has been described in: a flat
@@ -1255,19 +1426,45 @@ func noteCPEpochs(m map[string]int64) {
 	secretStore.Unlock()
 }
 
-// noteCPEpochFeed is the HEARTBEAT's entry point. A non-nil map — even an empty
-// one — is the CP saying "here is every sandbox on you that has secrets", which
-// is a stronger statement than any lease response can make, and it is what lets
-// secretSweep stop asking about sandboxes that have none.
+// noteCPEpochFeed is the pre-truncation-flag entry point, kept so the host-agent
+// builds against a main.go that has not learned to read `secretsEpochsTruncated`
+// yet. It relies entirely on the cap fence in noteSecretsEpochFeed; the call
+// site should pass the CP's own flag.
+func noteCPEpochFeed(m map[string]int64) { noteSecretsEpochFeed(m, false) }
+
+// noteSecretsEpochFeed is the HEARTBEAT's entry point. A non-nil map — even an
+// empty one — is the CP saying "here is every sandbox on you that has secrets",
+// which is a stronger statement than any lease response can make, and it is
+// what lets secretSweep stop asking about sandboxes that have none.
 //
 // nil means the CP predates the field. The host then keeps asking about every
 // sandbox it runs, which is correct and merely wasteful.
-func noteCPEpochFeed(m map[string]int64) {
+//
+// ── truncated is not a hint ─────────────────────────────────────────────────
+// The CP caps the feed at SECRETS_EPOCH_FEED_MAX (512, sorted by id so the same
+// 512 win every beat) and sets `secretsEpochsTruncated` when it drops any. A
+// host that took a truncated map as complete would stop asking about every
+// sandbox past the 512th FOREVER — deterministically the same ones — so a
+// binding added to one of them is never leased and its egress fails closed with
+// no signal anywhere. Not a slow-fleet edge case either: 512 micro-VMs is one
+// busy bare-metal box.
+//
+// The cap fence (len(m) >= secretsEpochFeedMax) is checked as well as the flag,
+// and is the one that does not depend on a field arriving. A feed sitting
+// exactly ON the cap is either truncated or a coincidence, and the cost of
+// treating the coincidence as truncated is that the host asks about everything
+// for one tick — which is the fail-open direction this whole feed already
+// documents itself as taking. The flag makes it exact; the fence makes it
+// correct without it.
+func noteSecretsEpochFeed(m map[string]int64, truncated bool) {
 	if m == nil {
 		return
 	}
 	secretStore.Lock()
 	secretStore.cpEpochFeed = true
+	// Assigned, not OR'd: the flag describes the LAST feed. A host that grew
+	// past the cap and then shrank back under it must get its narrowing back.
+	secretStore.cpEpochFeedPartial = truncated || len(m) >= secretsEpochFeedMax
 	for k, v := range m {
 		secretStore.cpEpoch[k] = v
 	}
@@ -1367,9 +1564,21 @@ func applyLeaseItems(items []leaseItem, now time.Time) {
 // epoch the host asserted in `have`, and re-arming a lease whose epoch the CP
 // has already moved past would be exactly the anti-rollback failure the epoch
 // exists to prevent.
+//
+// The window is AUTHENTICATED before any of that. An item whose `auth` is
+// missing or does not verify is refused here and nowhere else: the lease is
+// left exactly as it was, NOT zeroized. That is the self-healing direction —
+// the credential the guest is using keeps working until its armed window runs
+// out, and once it enters the renewal window leaseOnce stops asserting `have`,
+// so the CP answers with a real sealed bundle instead. Zeroizing on a refused
+// extension would turn "the CP is one version behind" into a fleet-wide outage
+// for every armed sandbox.
 func rearmLease(it *leaseItem, now time.Time) error {
 	if it.NotAfter == "" || it.TTLSeconds <= 0 {
 		return nil
+	}
+	if err := verifyUnchangedAuth(it.Auth, it.SandboxID, it.Epoch, it.NotAfter, it.TTLSeconds); err != nil {
+		return fmt.Errorf("re-arm window is not authenticated: %w", err)
 	}
 	notAfter, err := time.Parse(time.RFC3339, it.NotAfter)
 	if err != nil {
@@ -1521,6 +1730,10 @@ func secretSweep() []string {
 	}
 	vmsMu.Unlock()
 	sort.Strings(ids)
+	// Stamp before anything narrows the set: leaseWorthAsking gives a sandbox
+	// its first two ticks unconditionally, and that grace can only start from a
+	// sweep that has actually seen it.
+	noteRunningSandboxes(ids, time.Now())
 
 	secretStore.RLock()
 	held := make([]string, 0, len(secretStore.leases))
@@ -1559,28 +1772,93 @@ func secretSweep() []string {
 	return leaseWorthAsking(ids)
 }
 
+// sandboxFirstSeen records when each sandbox running on this host first turned
+// up in a sweep. It is the host-local stand-in for "when was this vmEntry
+// created": vmEntry carries no timestamp, and first-seen is never EARLIER than
+// creation, so a grace measured from it is never shorter than intended.
+//
+// Its own mutex, never secretStore's, so leaseWorthAsking can consult it while
+// holding secretStore — the same arrangement as hydrationPendingLocked, and for
+// the same reason. Nothing takes these two in the other order.
+var sandboxFirstSeen = struct {
+	sync.Mutex
+	m map[string]time.Time
+}{m: map[string]time.Time{}}
+
+// noteRunningSandboxes stamps the sandboxes currently running on this host and
+// drops the ones that are gone, so the map tracks vms[] rather than growing for
+// the life of the process.
+func noteRunningSandboxes(ids []string, now time.Time) {
+	sandboxFirstSeen.Lock()
+	defer sandboxFirstSeen.Unlock()
+	for _, id := range ids {
+		if _, ok := sandboxFirstSeen.m[id]; !ok {
+			sandboxFirstSeen.m[id] = now
+		}
+	}
+	if len(sandboxFirstSeen.m) > len(ids) {
+		live := make(map[string]struct{}, len(ids))
+		for _, id := range ids {
+			live[id] = struct{}{}
+		}
+		for id := range sandboxFirstSeen.m {
+			if _, ok := live[id]; !ok {
+				delete(sandboxFirstSeen.m, id)
+			}
+		}
+	}
+}
+
+// sandboxAwaitingFirstLease reports that a sandbox is new enough that the
+// heartbeat feed cannot yet be trusted to speak about it. A sandbox this file
+// has never stamped is NOT new — absence means "not running here", not "brand
+// new" — so the grace applies only to ids a sweep has actually seen.
+func sandboxAwaitingFirstLease(id string, now time.Time) bool {
+	sandboxFirstSeen.Lock()
+	defer sandboxFirstSeen.Unlock()
+	t, ok := sandboxFirstSeen.m[id]
+	return ok && now.Sub(t) < 2*secretLeaseTick
+}
+
 // leaseWorthAsking narrows the reconcile set.
 //
 // Asking the CP about every sandbox on the host every tick means a full authz
 // chain plus a binding lookup per sandbox per 15 s, forever, for a fleet where
 // almost nothing has a secret bound. Once the heartbeat has told us which
 // sandboxes have a non-zero secrets_epoch, ask about those — plus anything we
-// currently hold a lease for (so a revocation is still seen) and anything still
-// unhydrated (so a restart still resolves).
+// currently hold a lease for (so a revocation is still seen), anything still
+// unhydrated (so a restart still resolves), and anything created within the
+// last couple of ticks (so a brand-new sandbox is not filtered out of its own
+// FIRST lease).
 //
-// Fail-open on the ADVISORY side, deliberately: with no heartbeat feed the set
-// is everything, so an older CP loses efficiency and nothing else. The set is
-// never used to decide entitlement — that is the CP's job on every request.
+// That last one is a race, not a nicety. The feed is built from a snapshot the
+// CP took when the heartbeat arrived; a sandbox created after it, or one whose
+// first binding lands between two beats, is simply absent from the map. Without
+// the grace the host reads that absence as "has no secrets" and skips it, and
+// since a sandbox with no lease also has no `have` to assert, nothing forces a
+// retry until the next feed happens to include it. A create followed
+// immediately by a bind would sit unarmed and failing closed for no reason the
+// operator can see.
+//
+// Fail-open on the ADVISORY side, deliberately: with no feed, a TRUNCATED feed,
+// or a sandbox too new to be in one, the set is everything. An older or
+// overloaded CP loses efficiency and nothing else. The set is never used to
+// decide entitlement — that is the CP's job on every request.
 func leaseWorthAsking(ids []string) []string {
+	now := time.Now()
 	secretStore.RLock()
-	fed := secretStore.cpEpochFeed
-	if !fed {
+	fed, partial := secretStore.cpEpochFeed, secretStore.cpEpochFeedPartial
+	if !fed || partial {
 		secretStore.RUnlock()
 		return ids
 	}
 	keep := make([]string, 0, len(ids))
 	for _, id := range ids {
 		if secretStore.cpEpoch[id] > 0 || secretStore.leases[id] != nil {
+			keep = append(keep, id)
+			continue
+		}
+		if sandboxAwaitingFirstLease(id, now) {
 			keep = append(keep, id)
 			continue
 		}
