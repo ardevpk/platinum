@@ -25,13 +25,40 @@ package main
 // is the difference between "the platform can see which host you called" and
 // "the platform can see what you sent", and it is worth keeping sharp.
 //
-// The ONE exception is a sandbox with an armed org-secret binding
-// (egresssecrets.go). There every :443 connection is terminated, including
-// hosts with no rule of their own, because the response scrubber cannot see
-// through a splice and a credential written to one allow-listed host comes
-// back from wherever that host chooses to serve it. Arming a credential is
-// therefore also a decision to decrypt that sandbox's HTTPS, and the arming
-// path refuses outright when it cannot (no authority, no default-deny).
+// A sandbox holding an org-secret binding (egresssecrets.go) is no exception,
+// and the exception it used to be is worth writing down. That design terminated
+// EVERY :443 connection such a sandbox opened — including hosts with no rule of
+// their own — on the reasoning that a credential written to one allow-listed
+// host can be read back from wherever that host chooses to serve it, and the
+// response scrubber cannot see through a splice. The reasoning is correct. The
+// conclusion was still wrong, for the reason in the next paragraph, and the
+// price was steep: binding one credential downgraded the sandbox's HTTPS to
+// EVERY host. Certificate-pinning clients broke, HTTP/2 and gRPC became
+// impossible (the MITM leg offers only http/1.1), mTLS became impossible,
+// WebSocket upgrades were refused, Range and conditional requests were stripped
+// so resumable downloads and registry digest checks broke, Accept-Encoding was
+// forced to identity, and every byte of every response was copied through the
+// scrubber. That collateral is the single best reason a tenant would unbind the
+// credential and paste the raw key back into an environment variable, which is
+// a strictly worse outcome than anything it was buying.
+//
+// ── The scrubber is a tripwire, not a boundary ──────────────────────────────
+// Response scrubbing cannot be a boundary against an origin that COOPERATES
+// with the guest: the guest asks for the credential back re-encoded, split
+// across two bodies, in a field the scrubber does not model, or simply reads it
+// from that origin off-box — and every one of those works no matter how many
+// connections are terminated. What scrubbing genuinely catches is the ACCIDENTAL
+// echo: a debug endpoint reflecting the request headers, an error page quoting
+// the Authorization it rejected. That is worth having and it is worth exactly
+// what it is worth. Buying it at the cost above, for a guarantee we never had,
+// was the wrong trade.
+//
+// So termination is decided PER DESTINATION: a connection is terminated when
+// the applied policy's transform rule for THAT SNI carries a credential
+// placeholder (or an armed binding names that SNI). A sandbox holding a
+// credential for api.stripe.com splices github.com exactly as an unbound
+// sandbox does — no MITM, no hygiene, no scrubber, h2 and pinning and
+// WebSocket intact. See credentialDest.
 //
 // ── The two properties that make it safe ────────────────────────────────────
 //  1. A hostile guest controls BOTH the address it dials and the name it
@@ -181,40 +208,47 @@ type proxyEntry struct {
 	// syncGuestCA finishes the job at guest-ready.
 	caPending bool
 	// carriesPlaceholder reports that this sandbox's APPLIED POLICY would put a
-	// credential placeholder on the wire for some host. It is a STATIC property
-	// of the policy, computed once here, and it is what handleTLS refuses to
-	// splice on.
+	// credential placeholder on the wire for SOME host. It is a STATIC property
+	// of the policy, computed once here.
 	//
-	// ── Why the armed check was not enough ──────────────────────────────────
-	// The invariant is "a sandbox that carries a credential never holds an
-	// opaque :443 connection". armedFor() is a LIVE reading taken once, at
-	// connect time, and a spliced connection has no message boundary at which
-	// to take it again — so the invariant was only ever enforced against
-	// connections that arrived AFTER the credential was armed. Every sandbox is
-	// unarmed at boot and re-enters unarmed on any lease hiccup (the <30s
-	// condition in secretsHealthy, an anti-spoof flap, the window secretSweep
-	// opens ahead of leaseOnce). Opening connections early to an allow-listed
-	// host with no rule of its own, and holding them, therefore bought a
-	// permanently spliced socket: a later armed request writes the credential
-	// to that host, and the stored value is read back through the grandfathered
-	// connection, which pumpHTTP, armedResponseGuard and scrubResponse never
-	// touch.
+	// It is deliberately whole-sandbox, and since termination became a
+	// per-destination decision (credentialDest) it has exactly two jobs left:
 	//
-	// A static flag closes it because of the ORDERING. The policy is applied
+	//   - proxyRegister tears down this sandbox's open splices when a re-apply
+	//     starts carrying a placeholder. Which destination gained it is not
+	//     knowable from a splice — nothing about one is parsed — so the sweep is
+	//     over all of them; and
+	//   - a :443 hello with no server_name is refused. That is the one case with
+	//     no destination to decide about (see handleTLS).
+	//
+	// ── Why a STATIC flag, and not a live armed reading ─────────────────────
+	// This is the property the pre-arm window rests on, and it is the one thing
+	// here not to weaken. armedFor() is a LIVE reading taken once, at connect
+	// time, and a spliced connection has no message boundary at which to take it
+	// again. Every sandbox is unarmed at boot and re-enters unarmed on any lease
+	// hiccup (the <30s condition in secretsHealthy, an anti-spoof flap, the
+	// window secretSweep opens ahead of leaseOnce), so a gate keyed on the live
+	// reading enforces nothing during exactly the window a guest can arrange to
+	// be in: connect early, hold the socket, wait for the lease.
+	//
+	// The ORDERING is what makes the static form airtight. The policy is applied
 	// before the guest has a network at all, and arming REQUIRES a policy that
 	// already carries the binding's placeholder in a transform rule for every
 	// host on its allow-list (secretsPolicySupportsArming, which the lease path
-	// and secretsHealthy both gate on). So this flag is necessarily set earlier
-	// than any credential can be armed, and there is no window in which a
-	// connection is spliced and only later becomes one that has to be scrubbed.
-	// The single exception is a policy RE-APPLY that introduces a placeholder
-	// where the previous policy had none, which is why proxyRegister tears down
-	// whatever the previous entry left open.
+	// and secretsHealthy both gate on). A destination therefore becomes a
+	// credential destination in the POLICY strictly before it can become one in
+	// the lease — so there is no window in which a connection is spliced and
+	// only later has to be scrubbed. The single exception is a policy RE-APPLY
+	// that introduces a placeholder where the previous policy had none, which is
+	// why proxyRegister tears down whatever the previous entry left open.
 	carriesPlaceholder bool
 	// live tracks the connections this sandbox currently holds OPAQUE, so a
-	// re-apply has something to tear down. Only spliced connections are in it:
-	// a terminated one re-reads the registry on every request and needs no
-	// external nudge.
+	// re-apply has something to tear down. Only spliced connections are in it —
+	// plus a :443 connection that upgraded to 101, which is a splice by another
+	// route. A terminated connection is left out because it re-reads the LEASE
+	// on every request (armedFor/secretsBlocked), which is what a credential
+	// change needs it to see; note that it does NOT re-read the policy, since it
+	// holds the *proxyEntry it was dispatched with.
 	live *liveSplices
 }
 
@@ -331,13 +365,22 @@ func proxyRegister(ip, tap, sandboxID string, p *egresspolicy.Policy, ca *sandbo
 	proxyReg.byIP[ip] = ent
 	proxyReg.byTap[tap] = ip
 	proxyReg.Unlock()
-	// A policy that has STARTED carrying a placeholder must not leave the
-	// sandbox's already-open opaque connections running. They were spliced
-	// under a policy that had no credential to protect, they cannot be scrubbed
-	// now, and the credential about to be armed is exactly what would come back
-	// through one. On every ordinary path this closes nothing: a policy that
-	// already carried a placeholder never spliced anything, so the set is
-	// empty.
+	// A policy that carries a placeholder must not leave the sandbox's
+	// already-open opaque connections running. Each was spliced against a
+	// SPECIFIC destination, decided under the PREVIOUS policy, and the new one
+	// may have grown a transform rule for exactly that destination — at which
+	// point it is a credential destination being served over a socket nothing
+	// can substitute into, refuse on, or scrub. Which destination a splice was
+	// for is not recoverable (a splice parses nothing and is deliberately not
+	// indexed by name), so the sweep is over all of them.
+	//
+	// This used to close nothing in practice, because a placeholder-carrying
+	// policy spliced nothing at all. Under per-destination termination it does:
+	// a sandbox with a credential for one host holds ordinary splices to every
+	// other host, and a re-apply now ends them. That is the intended cost —
+	// re-applies are rare (create, resume, restore, boot rehydrate, an operator
+	// network change) and the guest reconnects — but it is a real one, so do not
+	// move policy re-application onto any hot path.
 	if ent.carriesPlaceholder && prev != nil {
 		if n := live.closeAll(); n > 0 {
 			secretLog("closed %d spliced connection(s) for %s: the applied policy now carries a credential placeholder", n, sandboxID)
@@ -550,6 +593,67 @@ func handleProxyConn(c net.Conn) {
 	}
 }
 
+// ── which destinations carry a credential ───────────────────────────────────
+
+// credentialDest reports whether a credential can be written on a connection to
+// THIS destination. It is the single predicate behind two decisions that have
+// to agree exactly — handleTLS terminating, and pumpHTTP applying request and
+// response hygiene — because termination without hygiene protects nothing and
+// hygiene without termination is unreachable.
+//
+// ── the static half ─────────────────────────────────────────────────────────
+// ruleCarriesPlaceholder comes from the APPLIED POLICY's transform rule for
+// this host, not from the live lease. That is what covers the pre-arm window:
+// every sandbox is unarmed at boot and re-enters unarmed on any lease hiccup,
+// and a gate that went quiet there would terminate nothing, strip no Upgrade
+// and refuse no 101 — and a 101 taken in that window is handed to splice() for
+// its whole lifetime, so it outlives the arming that was meant to protect it.
+// The static reading is true before the guest has a network at all. Do not
+// replace it with an armed check; that regression has been made once already.
+//
+// ── the live half ───────────────────────────────────────────────────────────
+// armedCoversHost is belt and braces. secretsPolicySupportsArming refuses to
+// arm a binding unless the policy already carries that binding's placeholder in
+// a transform rule for every host on its allow-list, so a host this returns
+// true for has already returned true from the static half. It is kept so that
+// if that arm-time check is ever loosened, the datapath does not silently
+// splice a host it is actively writing a credential to.
+//
+// ── port ────────────────────────────────────────────────────────────────────
+// Only :443. substituteRequest refuses to resolve a placeholder on any other
+// port and pumpHTTP answers a transform on :80 with a 426, so no credential can
+// reach a plaintext destination — which makes hygiene there pure collateral
+// damage. host == "" is the unnamed destination handleTLS refuses outright.
+func credentialDest(ruleCarriesPlaceholder bool, armed *armedSet, host string, port int) bool {
+	if port != 443 || host == "" {
+		return false
+	}
+	return ruleCarriesPlaceholder || armedCoversHost(armed, host)
+}
+
+// armedCoversHost reports whether any binding in the armed set names host on
+// its OWN allow-list — which is the list that decides where that credential may
+// go, and is narrower than the sandbox's domain allow-list.
+//
+// A free function rather than a method so this file owns the predicate it gates
+// on; armedBinding.matches is the shared definition of "on that list" and is
+// reused rather than re-implemented.
+func armedCoversHost(armed *armedSet, host string) bool {
+	if armed == nil {
+		return false
+	}
+	h := egresspolicy.NormalizeHost(host)
+	if h == "" {
+		return false
+	}
+	for _, b := range armed.byPlaceholder {
+		if b.matches(h) {
+			return true
+		}
+	}
+	return false
+}
+
 // ── :443 ────────────────────────────────────────────────────────────────────
 
 func handleTLS(c net.Conn, ent *proxyEntry, dst netip.AddrPort) {
@@ -576,45 +680,57 @@ func handleTLS(c net.Conn, ent *proxyEntry, dst netip.AddrPort) {
 		headers = ent.policy.RuleFor(sni)
 	}
 
-	// ── Forced termination for a sandbox that carries a credential ──────────
-	//
-	// `headers` is per-SNI; Policy.NeedsCA() (which decides whether a CA exists
-	// at all) is a global property of the policy. Splicing on "this SNI has no
-	// rule" would therefore let an allow-listed host with no rule of its own
-	// carry an unsubstituted, UNSCRUBBED response — and a response is exactly
-	// where a credential written to one host comes back from another. So for a
-	// sandbox in the secrets datapath every :443 connection is terminated, not
-	// only the ones that will substitute.
-	//
-	// The test is ent.carriesPlaceholder — a STATIC property of the applied
-	// policy — OR'd with the live armed reading, and the static half is the one
-	// that carries the weight. armedFor() is read once, here, and a spliced
-	// connection is never re-examined: gating only on it enforced the invariant
-	// against connections that arrived after arming and grandfathered every
-	// connection that arrived before, which is a window the guest opens by
-	// connecting at boot and waiting. See proxyEntry.carriesPlaceholder.
-	//
-	// Both refusals below are fail-closed by construction. ParseSNI returns
-	// ("", nil) as SUCCESS for a hello with no server_name, so a sandbox
-	// reaching here with sni == "" would otherwise be spliced with no Host↔SNI
-	// pin at all; and with no authority there is no leaf, so there is nothing
-	// to terminate with.
 	armed := armedFor(ent.sandboxID)
-	mustTerminate := armed != nil || ent.carriesPlaceholder
-	if mustTerminate {
-		if sni == "" {
-			proxyLog(ent, "armed-refuse-no-sni", "", dst, "this sandbox is in the credential datapath and this hello carries no server_name")
-			return
-		}
-		if ent.ca == nil {
-			proxyLog(ent, "armed-refuse-no-ca", sni, dst, "this sandbox is in the credential datapath but has no egress certificate authority")
-			return
-		}
+
+	// ── The unnamed destination ─────────────────────────────────────────────
+	//
+	// ParseSNI returns ("", nil) as SUCCESS for a hello with no server_name, so
+	// an unnamed connection would otherwise fall through the gate below as "a
+	// destination whose transform rule carries no placeholder". That is a
+	// different statement from "a destination we could not identify", and only
+	// the first of the two is safe to reason about per destination.
+	//
+	// Refused for any sandbox in the credential datapath. Nothing downstream
+	// could actually leak the credential over such a connection — a splice
+	// substitutes nothing, and substituteRequest refuses outright when
+	// pinnedHost is empty — but this is the one shape the per-destination model
+	// has no destination for, and every real client sends SNI, so the refusal
+	// costs a sandbox nothing it will miss.
+	if sni == "" && (ent.carriesPlaceholder || armed != nil) {
+		proxyLog(ent, "armed-refuse-no-sni", "", dst, "this sandbox is in the credential datapath and this hello carries no server_name")
+		return
+	}
+
+	// ── Termination, decided per destination ────────────────────────────────
+	//
+	// `headers` is the applied policy's transform rule for THIS SNI, so this
+	// asks the narrow question: would a request to this host carry a credential?
+	// A host with no rule of its own is spliced even on a sandbox that holds a
+	// credential for some other host — that is the whole point, and the header
+	// of this file has the reasoning and the residual it accepts.
+	//
+	// Not knowable from a splice, and therefore not defended here: a response
+	// from a NON-credential host that echoes the credential. Getting one
+	// requires an origin cooperating with the guest, against which scrubbing was
+	// never a boundary anyway (it can be re-encoded, split across two bodies, or
+	// simply read off-box), so terminating every host bought a guarantee we did
+	// not have at a cost the header spells out. This is deliberate. Do not
+	// "fix" it by widening the gate back to the sandbox.
+	mustTerminate := credentialDest(transformCarriesPlaceholder(headers), armed, sni, 443)
+	// Fail closed: with no authority there is no leaf, so there is nothing to
+	// terminate a credential destination with, and splicing it is precisely what
+	// must not happen.
+	if mustTerminate && ent.ca == nil {
+		proxyLog(ent, "armed-refuse-no-ca", sni, dst, "this destination carries a credential for this sandbox, which has no egress certificate authority")
+		return
 	}
 
 	// No transform for this host → splice. The bytes we already read are
-	// replayed first; nothing is decrypted, and the guest's TLS session is with
-	// the real origin, verified by the guest's own trust store.
+	// replayed first; nothing is decrypted, the guest's TLS session is with the
+	// real origin and is verified by the guest's own trust store, and whatever
+	// the two of them negotiate — h2, mTLS, a pinned certificate, a WebSocket —
+	// is between them. This is the branch a sandbox holding a credential now
+	// reaches for every host that is not a destination for it.
 	if !mustTerminate && (len(headers) == 0 || ent.ca == nil) {
 		// Through the same seam pumpHTTP uses. It defaults to dialUpstream and
 		// only a test reassigns it; the splice branch calling the function
@@ -654,7 +770,9 @@ func handleTLS(c net.Conn, ent *proxyEntry, dst netip.AddrPort) {
 		return
 	}
 
-	// Transform on HTTPS: the only path that terminates TLS.
+	// Transform on HTTPS: the only path that terminates TLS. Reached for a host
+	// with a transform rule of any kind, and for a credential destination
+	// whatever its rule looks like.
 	leaf, err := ent.ca.leafFor(sni)
 	if err != nil {
 		proxyLog(ent, "cert-fail", sni, dst, err.Error())
@@ -676,7 +794,7 @@ func handleTLS(c net.Conn, ent *proxyEntry, dst netip.AddrPort) {
 	_ = client.SetDeadline(time.Time{})
 	defer client.Close()
 
-	proxyLog(ent, "transform", sni, dst, fmt.Sprintf("%d header(s) armed=%v", len(headers), armed != nil))
+	proxyLog(ent, "transform", sni, dst, fmt.Sprintf("%d header(s) credential=%v", len(headers), mustTerminate))
 	pumpHTTP(client, ent, verdict, sni, dst, 443, headers)
 }
 
@@ -793,6 +911,16 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		exchangeDeadline := time.Now().Add(exchangeTimeout)
 		_ = client.SetReadDeadline(exchangeDeadline)
 		_ = client.SetWriteDeadline(exchangeDeadline)
+		// Captured HERE, at the top of the exchange, for the 101 handoff at the
+		// bottom of it. A terminated connection needs no teardown entry while it
+		// is still HTTP — it re-reads the lease every request — but a 101 turns
+		// it into an opaque tunnel that nothing re-decides, so it joins the
+		// splice set. Reading the generation at the point of the add() would
+		// make the check vacuous: everything between this request going out and
+		// the upgrade coming back (an exchange bounded only by exchangeTimeout)
+		// is exactly the window in which a sweep must win. add() refuses if the
+		// generation moved, and the connection is dropped instead of tunnelled.
+		spliceGen := ent.live.gen0()
 
 		// CONNECT is refused explicitly. Nothing routes one here today — guest
 		// traffic is REDIRECTED, so it addresses the origin rather than a proxy
@@ -903,16 +1031,32 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		if cur != nil {
 			sticky = cur
 		}
-		// Request/response hygiene keys off the APPLIED POLICY, not off the live
-		// armed set. Gating it on `sticky != nil` left a window on every boot,
-		// every rotation and every anti-spoof flap in which a sandbox whose
-		// policy carries a placeholder ran with Upgrade un-stripped, 1xx/101
-		// un-refused and the response guard off — and a 101 taken there is
-		// handed to splice() for its whole lifetime, so it outlives the arming
-		// that was supposed to start protecting it. handleTLS already decides
-		// TERMINATION from this same static flag; these three have to agree
-		// with it or termination buys nothing.
-		hygiene := sticky != nil || ent.carriesPlaceholder
+		// ── request/response hygiene ────────────────────────────────────────
+		//
+		// The SAME predicate handleTLS terminated on, evaluated against this
+		// request's host. The two have to agree exactly in both directions:
+		// termination without hygiene protects nothing, and hygiene on a
+		// destination that carries no credential is pure collateral damage —
+		// a refused WebSocket, a stripped Range, a lost content coding, and a
+		// whole response copied through the scrubber, for a host the credential
+		// never goes to.
+		//
+		// `headerCarries` is the STATIC half and it is load-bearing. Gating on
+		// `sticky != nil` left a window on every boot, every rotation and every
+		// anti-spoof flap in which a credential destination ran with Upgrade
+		// un-stripped, 1xx/101 un-refused and the response guard off — and a 101
+		// taken there is handed to splice() for its whole lifetime, so it
+		// outlives the arming that was supposed to start protecting it. The
+		// refusals further down happen to close that same window a second time
+		// today (a placeholder with nothing armed is a 503 before the request is
+		// written), which is a reason to keep both, not a reason to drop this.
+		//
+		// Monotonic per connection by construction: `headers` is fixed for a
+		// terminated :443 connection, `host` is pinned to the SNI, and `sticky`
+		// is never cleared. So hygiene can only ever turn ON mid-connection,
+		// never off — which matters because the responses still in flight when a
+		// lease is revoked are exactly the ones that may carry what was injected.
+		hygiene := credentialDest(headerCarries, sticky, host, port)
 		wantsContinue := false
 		if hygiene {
 			wantsContinue = sanitizeArmedRequest(req)
@@ -1097,15 +1241,17 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 
 		// A protocol switch (websocket) leaves HTTP framing behind entirely;
 		// everything after it is an opaque byte stream in both directions.
-		// Unreachable for any sandbox whose policy carries a placeholder:
-		// armedResponseGuard refuses a 101 and now runs on the policy rather
-		// than on the live lease, so the pre-arm window is covered too. A
-		// sandbox with no placeholder still upgrades, and is registered for
-		// teardown exactly as a spliced :443 connection is, so that a later
-		// apply which starts carrying one takes this connection with it.
+		// Unreachable on a CREDENTIAL DESTINATION: armedResponseGuard refuses a
+		// 101, and it is gated on the static policy property rather than on the
+		// live lease, so the pre-arm window is covered too. Every other
+		// destination still upgrades — including on a sandbox that holds a
+		// credential for somewhere else, which is the point of deciding this per
+		// destination — and is registered for teardown exactly as a spliced :443
+		// connection is, so that a later apply which starts carrying a
+		// placeholder takes this connection with it.
 		if resp.StatusCode == http.StatusSwitchingProtocols {
 			u := up
-			id, ok := ent.live.add(func() { _ = client.Close(); _ = u.Close() }, ent.live.gen0())
+			id, ok := ent.live.add(func() { _ = client.Close(); _ = u.Close() }, spliceGen)
 			if !ok {
 				return
 			}
@@ -1158,14 +1304,14 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 // connection to another protocol, and pumpHTTP splices on it.
 //
 // ── armed ───────────────────────────────────────────────────────────────────
-// On a connection carrying an injected credential the loop does not run at
-// all: any 1xx is a hard failure. Relaying one is a correctness bug on an
-// ordinary connection (both messages belong to the same guest) but on an armed
-// one it is a leak — an off-by-one hands the response to an armed request back
-// as the answer to an unarmed one, past the guard and past the scrubber. The
-// guest cannot provoke it either way, because sanitizeArmedRequest strips the
-// Expect that would draw a 100 out of an origin, and pumpHTTP answers the
-// guest's 100-continue itself.
+// On a connection to a CREDENTIAL DESTINATION the loop does not run at all: any
+// 1xx is a hard failure. Relaying one is a correctness bug on an ordinary
+// connection (both messages belong to the same guest) but there it is a leak —
+// an off-by-one hands the response to a substituting request back as the answer
+// to a non-substituting one, past the guard and past the scrubber. The guest
+// cannot provoke it either way, because sanitizeArmedRequest strips the Expect
+// that would draw a 100 out of an origin, and pumpHTTP answers the guest's
+// 100-continue itself.
 func readFinalResponse(bw *bufio.Writer, upBr *bufio.Reader, req *http.Request, armed bool) (*http.Response, error) {
 	for n := 0; ; n++ {
 		resp, err := http.ReadResponse(upBr, req)
@@ -1431,10 +1577,11 @@ func (c *deadlineConn) CloseWrite() error {
 // The bounds are the whole reason this is not a bare io.Copy pair. A spliced
 // connection is opaque — nothing is parsed, so there is no message boundary at
 // which anything about it can be re-decided — and without a deadline it lives
-// as long as the process does. handleTLS refusing to splice at all for a
-// sandbox in the credential datapath is what makes that safe rather than
-// merely bounded; these are what keep an ordinary domain-filtered connection
-// from being a free, permanent host resource for a guest that opens thousands.
+// as long as the process does. handleTLS refusing to splice a CREDENTIAL
+// DESTINATION is what makes that safe rather than merely bounded, and the
+// liveSplices entry is what lets a policy change reach one; these bounds are
+// what keep an ordinary domain-filtered connection from being a free, permanent
+// host resource for a guest that opens thousands.
 func splice(a, b net.Conn) {
 	spliceWithin(a, b, spliceIdleTimeout, time.Now().Add(spliceMaxLifetime))
 }
@@ -1495,16 +1642,20 @@ func spliceWithin(a, b net.Conn, idle time.Duration, hardStop time.Time) {
 // are rare by construction.
 var proxyVerbose = strings.EqualFold(strings.TrimSpace(os.Getenv("PT_EGRESS_PROXY_LOG")), "all")
 
-// scrubIfArmed applies response scrubbing when a lease is actually armed. A
-// sandbox whose policy carries a placeholder but whose lease has not arrived
-// still gets every REFUSAL (Upgrade stripped, 1xx/101/206/304 and non-identity
-// encodings refused) — there is simply no credential in memory to scrub for
-// yet, and calling through a nil armed set would panic.
 // closeSplicesFor drops every connection this sandbox currently holds open
 // through splice(), returning how many. Used by the arming path: a connection
 // admitted before the sandbox had a credential was never HTTP-parsed, so it can
 // neither be scrubbed nor upgraded in place — the only way to bring it under
 // the armed rules is to end it.
+//
+// Under per-destination termination this is a blunter instrument than it was:
+// an armed sandbox holds ordinary splices to every host that is NOT a
+// credential destination, and this ends those too. It is kept blunt because a
+// splice carries no record of the destination it was opened for, and because
+// arming is rare. The invariant it backstops is narrow — a destination cannot
+// become a credential destination without the POLICY saying so first
+// (secretsPolicySupportsArming), and a policy change already sweeps through
+// proxyRegister — so this is defence in depth rather than the primary control.
 func closeSplicesFor(sandboxID string) int {
 	proxyReg.RLock()
 	var ent *proxyEntry
@@ -1521,6 +1672,12 @@ func closeSplicesFor(sandboxID string) int {
 	return ent.live.closeAll()
 }
 
+// scrubIfArmed applies response scrubbing when a lease is actually armed. Its
+// caller has already established that this is a credential destination; a
+// sandbox whose policy carries a placeholder but whose lease has not arrived
+// still gets every REFUSAL there (Upgrade stripped, 1xx/101/206/304 and
+// non-identity encodings refused) — there is simply no credential in memory to
+// scrub for yet, and calling through a nil armed set would panic.
 func scrubIfArmed(a *armedSet, resp *http.Response, req *http.Request) error {
 	if a == nil {
 		return nil
