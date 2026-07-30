@@ -353,6 +353,14 @@ func ptyShellCmd() *exec.Cmd {
 //     (negative pgid) on both exit and timeout, so no grandchild lingers.
 //
 // Either way we ALWAYS return a structured resp — never an empty body.
+// outputDrainGrace bounds how long finish() waits for the command's output
+// pipes to reach EOF after the command itself is done. The foreground command
+// has already exited by then, so no further legitimate output is being
+// produced and anything already written drains in microseconds; this only ever
+// elapses when a setsid(2)-detached process is still holding the write end,
+// where the alternative is blocking until that process exits. See finish().
+const outputDrainGrace = 1 * time.Second
+
 func doExec(args []string, timeoutMs int) resp {
 	if len(args) == 0 {
 		return resp{OK: false, Error: "empty cmd"}
@@ -407,7 +415,36 @@ func doExec(args []string, timeoutMs int) resp {
 
 	finish := func(st *os.ProcessState, timedOut bool) resp {
 		killGroup() // reap backgrounded grandchildren so they can't linger/leak the pipe
-		cw.Wait()   // group dead → read ends EOF → copy goroutines drain + exit
+		// kill(-pgid) canNOT reach a child that called setsid(2) — it left the
+		// process group, which is the entire point of setsid. Such a process
+		// keeps the pipe write end open, so waiting unconditionally for EOF
+		// blocks until IT exits.
+		//
+		// Prod 2026-07-30, sbx_01KYS7ERCGSJK6K6SCP2VJ3VSG: a customer ran
+		// `setsid nohup env … sh -c "cargo test … > /tmp/T.log 2>&1"` on a
+		// perfectly healthy box. The command finished; this wait did not. The
+		// reply never came and the host's read deadline fired 30s later, so the
+		// customer saw `read unix @->…/vsock.sock: i/o timeout` — a hang
+		// reported as a broken sandbox. Both this path and the timeout path go
+		// through finish(), so both wedged.
+		//
+		// Drain what the command actually wrote, then stop waiting: closing the
+		// read ends unblocks the copy goroutines. `setsid nohup … &` is how you
+		// start a long-running server, so the detached process is deliberate and
+		// must be left alone — we return when the COMMAND finishes, not when the
+		// last fd-holder does.
+		drained := make(chan struct{})
+		go func() { cw.Wait(); close(drained) }()
+		select {
+		case <-drained:
+			// Everything closed the pipe: the normal path, no added latency.
+		case <-time.After(outputDrainGrace):
+			outR.Close()
+			errR.Close()
+			// Only read so/se AFTER the copies have returned — otherwise this
+			// races the goroutines still appending to those buffers.
+			<-drained
+		}
 		outR.Close()
 		errR.Close()
 		exit := 0
