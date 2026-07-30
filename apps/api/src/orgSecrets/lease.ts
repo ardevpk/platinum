@@ -73,6 +73,9 @@ export type HostGateRow = {
   sealingState: string;
   sealingPubkey: string | null;
   sealingTrustedAt: Date | null;
+  /** End of the current key's trust soak, or null when there is none to serve
+   *  (a host's FIRST key). See hosts.sealing_soak_until in db/schema.ts. */
+  sealingSoakUntil: Date | null;
 };
 
 export type SandboxRow = {
@@ -181,8 +184,15 @@ export type HostGateDenial = { status: 403 | 423 | 503; error: string };
  * 423 for the sealing gate specifically, so a host can tell "you are not
  * trusted yet, come back later" (retryable, expected during the soak) from
  * "you are not in a state to hold credentials at all" (503).
+ *
+ * The soak is read from `sealingSoakUntil` and NOT computed from
+ * `sealingTrustedAt`. A window inferred from the trust timestamp applies to
+ * every key a host ever advertises, including its FIRST — where there is no
+ * prior key to protect, no rotation alert to beat, and therefore nothing the
+ * delay buys except a freshly installed host that cannot serve a credential for
+ * 15 minutes. The soak is a property of a key CHANGE, so it is stored as one.
  */
-export function hostLeaseGate(host: HostGateRow | undefined, now: Date, soakMs: number): HostGateDenial | null {
+export function hostLeaseGate(host: HostGateRow | undefined, now: Date): HostGateDenial | null {
   if (!host) return { status: 403, error: 'unknown host' };
   if (!LEASEABLE_HOST_STATES.has(host.state)) {
     return { status: 503, error: `host state ${host.state} may not hold secret leases` };
@@ -194,10 +204,11 @@ export function hostLeaseGate(host: HostGateRow | undefined, now: Date, soakMs: 
   if (host.sealingState !== 'trusted' || !host.sealingPubkey || !host.sealingTrustedAt) {
     return { status: 423, error: 'host has no trusted sealing key' };
   }
-  // The soak. A key accepted less than soakMs ago cannot receive credentials —
-  // this is the 900s quarantine a pubkey CHANGE enters, and equally the initial
-  // enrolment delay. Strictly older-than, so the boundary is closed.
-  if (now.getTime() - host.sealingTrustedAt.getTime() < soakMs) {
+  // The soak. Set only by a pubkey CHANGE, so a first-time key passes straight
+  // through and a rotation is quarantined for the whole window. `> now` and not
+  // `>=`: the boundary instant is usable, which is what makes `usableAt` in the
+  // advertisement response a promise the gate actually keeps.
+  if (host.sealingSoakUntil && host.sealingSoakUntil.getTime() > now.getTime()) {
     return { status: 423, error: 'host sealing key is within its trust soak' };
   }
   return null;

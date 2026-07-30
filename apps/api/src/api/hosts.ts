@@ -22,6 +22,7 @@ import { rateAllow } from '../rateLimit';
 import {
   advertTimeAcceptable, anchorsForHost, decodeSealingPubkey, sealingAdvertTuple,
   sealingKidFor, verifyAdvertSignature, advertSeqAcceptable, SEALING_SOAK_MS,
+  sealingUsableAt,
 } from '../orgSecrets/sealing';
 import { sealLeaseItems } from '../orgSecrets/seal';
 import {
@@ -2286,9 +2287,28 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // One conditional UPDATE carries both the anti-replay fence and the
     // quarantine. The seq guard is re-evaluated inside the statement so two
-    // concurrent advertisements cannot both win, and sealing_trusted_at is
-    // reset by the DB's own comparison of the stored pubkey — never by the
-    // value we read a moment ago — so the 900s quarantine cannot be raced away.
+    // concurrent advertisements cannot both win, and both sealing_trusted_at and
+    // sealing_soak_until are decided by the DB's own comparison of the stored
+    // pubkey — never by the value we read a moment ago — so the quarantine
+    // cannot be raced away.
+    //
+    // ── The soak is set ONLY by a ROTATION ────────────────────────────────
+    // `sealing_pubkey IS NOT NULL AND IS DISTINCT FROM <new>` is exactly the
+    // condition `rotated` reports below, evaluated against the locked row. A
+    // host's FIRST key leaves sealing_soak_until NULL and can serve credentials
+    // immediately: the window exists to give a human time to react to a key
+    // CHANGE (deliberate rotation, or the first symptom of a stolen vsock TLS
+    // key), and on a first key there is no prior key to protect and no alert to
+    // beat — only a freshly installed host that cannot serve a credential for 15
+    // minutes. Re-advertising the SAME key (an agent restart, higher seq) keeps
+    // whatever soak is already running rather than clearing it, so a restart is
+    // not a way out of a quarantine.
+    //
+    // Note what this does NOT do: it does not backdate sealing_trusted_at to
+    // simulate "no soak". That column answers "since when is this the key we
+    // seal to" and must stay true; the soak is a separate fact and is stored as
+    // one. make_interval(secs => …) rather than `$n * interval '1 ms'` so the
+    // parameter has an unambiguous type.
     const updated = await db.execute(sql`
       WITH prev AS (
         SELECT id, sealing_pubkey AS old_pub FROM hosts WHERE id = ${hostId} FOR UPDATE
@@ -2300,45 +2320,58 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              sealing_seq    = ${body.seq},
              sealing_trusted_at = CASE
                WHEN hosts.sealing_pubkey IS DISTINCT FROM ${pubB64} OR hosts.sealing_trusted_at IS NULL
-               THEN NOW() ELSE hosts.sealing_trusted_at END
+               THEN NOW() ELSE hosts.sealing_trusted_at END,
+             sealing_soak_until = CASE
+               WHEN hosts.sealing_pubkey IS NOT NULL AND hosts.sealing_pubkey IS DISTINCT FROM ${pubB64}
+               THEN NOW() + make_interval(secs => ${SEALING_SOAK_MS / 1000})
+               ELSE hosts.sealing_soak_until END
         FROM prev
        WHERE hosts.id = prev.id AND hosts.sealing_seq < ${body.seq}
-      RETURNING hosts.sealing_trusted_at AS trusted_at, prev.old_pub AS old_pub`);
-    const rows = updated as unknown as Array<{ trusted_at: string; old_pub: string | null }>;
+      RETURNING hosts.sealing_trusted_at AS trusted_at,
+                hosts.sealing_soak_until AS soak_until,
+                prev.old_pub AS old_pub`);
+    const rows = updated as unknown as Array<{ trusted_at: string; soak_until: string | null; old_pub: string | null }>;
     if (!rows.length) {
       return c.json({ error: 'seq must strictly exceed the stored sealing_seq' }, 409);
     }
     const trustedAt = new Date(rows[0].trusted_at);
+    const soakUntil = rows[0].soak_until ? new Date(rows[0].soak_until) : null;
     // Read the PRE-UPDATE pubkey out of the same statement rather than trusting
     // the SELECT above: the row is locked for the duration, so this is the
     // actual value the CASE compared against and the alert can never disagree
     // with the quarantine it is reporting.
     const rotated = rows[0].old_pub !== null && rows[0].old_pub !== pubB64;
+    const usableAt = sealingUsableAt(trustedAt, soakUntil);
 
     if (rotated) {
       // An error-severity event, not a warning. For an already-trusted host
       // this means the key credentials are encrypted to just changed, which is
       // either a deliberate rotation someone should be able to point at, or the
-      // first observable symptom of a stolen vsock TLS key. The 900s soak
-      // exists to give this alert time to be read.
+      // first observable symptom of a stolen vsock TLS key. The soak exists to
+      // give this alert time to be read.
       recordHostEvent({
         hostId, kind: 'sealing_key_rotated', severity: 'error',
         message: `host ${hostId} advertised a NEW sealing pubkey — credentials quarantined for the trust soak`,
-        context: { kid, seq: body.seq, quarantined_until: new Date(trustedAt.getTime() + SEALING_SOAK_MS).toISOString() },
+        context: { kid, seq: body.seq, quarantined_until: usableAt.toISOString() },
       });
     }
     // sync: a credential-delivery trust change must not sit in the lossy buffer.
     await audit(c, rotated ? 'host.sealing_key.rotated' : 'host.sealing_key.set', {
       resourceType: 'host', resourceId: hostId, sync: true,
-      metadata: { kid, seq: body.seq, rotation: rotated },
+      metadata: { kid, seq: body.seq, rotation: rotated, soak_until: soakUntil?.toISOString() ?? null },
     });
 
     return c.json({
       hostId, kid, seq: body.seq, state: 'trusted',
       trustedAt: trustedAt.toISOString(),
       // When leases will start succeeding. Lets the agent back off instead of
-      // hot-looping the lease endpoint through the whole soak.
-      usableAt: new Date(trustedAt.getTime() + SEALING_SOAK_MS).toISOString(),
+      // hot-looping the lease endpoint through a soak — and, on a first key,
+      // tells it there is nothing to wait for.
+      usableAt: usableAt.toISOString(),
+      // The soak itself, so an operator reading this response can tell "no
+      // quarantine" (null) from "quarantined until T" without re-deriving it
+      // from two timestamps and a constant.
+      soakUntil: soakUntil?.toISOString() ?? null,
     });
   })
 
@@ -2384,8 +2417,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       id: hosts.id, state: hosts.state, lastHeartbeat: hosts.lastHeartbeat,
       sealingState: hosts.sealingState, sealingPubkey: hosts.sealingPubkey,
       sealingKid: hosts.sealingKid, sealingTrustedAt: hosts.sealingTrustedAt,
+      sealingSoakUntil: hosts.sealingSoakUntil,
     }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
-    const denial = hostLeaseGate(host, now, SEALING_SOAK_MS);
+    const denial = hostLeaseGate(host, now);
     if (denial) return c.json({ error: denial.error }, denial.status);
     const hostPub = Buffer.from(host!.sealingPubkey!, 'base64');
 

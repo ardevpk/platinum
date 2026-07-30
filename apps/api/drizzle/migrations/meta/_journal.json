@@ -253,6 +253,13 @@
       "when": 1785348459778,
       "tag": "0035_kind_maverick",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1785361133801,
+      "tag": "0036_sticky_falcon",
+      "breakpoints": true
     }
   ]
 }

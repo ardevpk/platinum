@@ -67,8 +67,8 @@ export const X25519_KEY_BYTES = 32;
 export const ADVERT_SKEW_MS = 5 * 60_000;
 
 /**
- * Trust soak for a NEWLY-ACCEPTED sealing pubkey. Until a key is this old the
- * lease endpoint answers 423 for every sandbox on the host.
+ * Trust soak for a ROTATED sealing pubkey. While a rotation's soak is running
+ * the lease endpoint answers 423 for every sandbox on the host.
  *
  * This is the control that makes a key swap survivable. An attacker who briefly
  * holds the vsock TLS key can advertise his own X25519 key — nothing here stops
@@ -76,8 +76,31 @@ export const ADVERT_SKEW_MS = 5 * 60_000;
  * minutes, during which the rotation has raised an error-severity host event
  * and an audit row. Re-advertising the SAME key does not restart the soak: an
  * agent restart must not cost the fleet a 15-minute credential outage.
+ *
+ * A host's FIRST key gets NO soak at all (hosts.sealing_soak_until stays NULL).
+ * The window exists to give a human time to react to a CHANGE; on a first key
+ * there is no prior key to protect and no alert to beat, so the only thing it
+ * buys is a newly installed host that cannot serve credentials for 15 minutes.
  */
 export const SEALING_SOAK_MS = 15 * 60_000;
+
+/**
+ * When leases for this host will start succeeding, given the two facts the
+ * advertisement UPDATE returns.
+ *
+ * `soakUntil` is NULL for a first key (usable from the moment trust landed) and
+ * a future instant for a rotation. A soak that has already elapsed — the normal
+ * state of any host that rotated more than 15 minutes ago — must NOT be reported
+ * as the usable-from time, hence the max(): the honest answer there is "since
+ * the key was trusted".
+ *
+ * Pure so the two callers (the response body and the operator-facing host event)
+ * cannot drift, and so it is testable without a Postgres.
+ */
+export function sealingUsableAt(trustedAt: Date, soakUntil: Date | null): Date {
+  if (soakUntil && soakUntil.getTime() > trustedAt.getTime()) return soakUntil;
+  return trustedAt;
+}
 
 // ---------------------------------------------------------------------------
 // Length-prefixed encoding

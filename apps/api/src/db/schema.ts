@@ -151,16 +151,30 @@ export const hosts = pgTable('hosts', {
   sealingKid: text('sealing_kid'),
   // none | trusted. 'none' is the pre-advertisement state and the only value
   // a host that has never posted a sealing key can have; the lease endpoint
-  // requires 'trusted' AND a soak (see sealingTrustedAt).
+  // requires 'trusted' AND that any soak has passed (see sealingSoakUntil).
   sealingState: text('sealing_state').notNull().default('none'),
-  // When the CURRENT pubkey was first accepted. The lease refuses any key
-  // younger than the soak window (default 15 min), which is what makes a
-  // key swap a 900-second quarantine rather than an instant takeover: an
-  // attacker who briefly holds the vsock TLS key cannot turn it into
-  // credential delivery before the operator alert fires. Re-advertising the
-  // SAME pubkey does not touch this (an agent restart must not cost the
-  // fleet a 15-minute credential outage); a CHANGED pubkey resets it to now.
+  // When the CURRENT pubkey was first accepted. A pure FACT about trust, and
+  // deliberately NOT the soak clock: the lease gate reads sealingSoakUntil, so
+  // this column is never backdated to buy a host an earlier lease and it always
+  // answers "since when has this key been the one we seal to" honestly.
+  // Re-advertising the SAME pubkey does not touch it (an agent restart must not
+  // cost the fleet a credential outage); a CHANGED pubkey resets it to now.
   sealingTrustedAt: timestamp('sealing_trusted_at', { withTimezone: true }),
+  // When the current key's trust soak ENDS, or NULL when there is no soak to
+  // serve. The lease gate refuses (423) only while this is in the future.
+  //
+  // NULL on a host's FIRST key, and that is the whole point of the column. The
+  // soak exists to give a human time to react to a key CHANGE — a rotation is
+  // either deliberate or the first symptom of a stolen vsock TLS key — and on a
+  // first key there is no prior key to protect and no alert to beat, so a soak
+  // there buys nothing and makes every freshly installed host unable to serve
+  // credentials for 15 minutes. A ROTATION sets it to now + SEALING_SOAK_MS.
+  //
+  // Explicit rather than inferred from sealingTrustedAt because "is this host
+  // quarantined" and "when did we start trusting this key" are two different
+  // facts, and the only way to express the first with the second is to lie
+  // about the second.
+  sealingSoakUntil: timestamp('sealing_soak_until', { withTimezone: true }),
   // Strictly-monotonic anti-replay counter, signed into the advertisement
   // tuple. A recorded {pub, sig} pair is otherwise a forever-valid
   // authorization, and alternating two valid advertisements would let anyone
