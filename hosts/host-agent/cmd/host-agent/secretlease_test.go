@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -908,6 +909,14 @@ func TestHaveIsAssertedUntilTheLeaseIsCloseToExpiry(t *testing.T) {
 	}
 }
 
+// unchangedAuth seals the authenticator the CP attaches to an `unchanged` item,
+// over the window the item will actually be re-armed against. The Go mirror of
+// sealUnchangedAuth in apps/api/src/orgSecrets/seal.ts.
+func unchangedAuth(t *testing.T, pub []byte, sandboxID string, epoch int64, notAfter string, ttl int64) *sealedBundle {
+	t.Helper()
+	return sealForTest(t, pub, hostID, sandboxID, epoch, notAfter, ttl, []byte(unchangedAuthPlaintext))
+}
+
 // `unchanged` re-arms the plaintext already held, through the same skew check.
 func TestUnchangedReArmsThroughTheSameSkewCheck(t *testing.T) {
 	useTestArena(t)
@@ -922,9 +931,13 @@ func TestUnchangedReArmsThroughTheSameSkewCheck(t *testing.T) {
 	before := secretStore.leases["sbx_un"].expiry
 	secretStore.RUnlock()
 
+	// The window arrives at RESPONSE level and the authenticator on the ITEM, so
+	// this also holds normalize()'s push-down still: the auth is sealed over the
+	// window the item ends up with, not over the one it was sent with.
+	notAfter := time.Now().Add(900 * time.Second).UTC().Format(time.RFC3339)
 	resp := leaseResponse{
-		Unchanged:  []leaseItem{{SandboxID: "sbx_un", Epoch: 3}},
-		NotAfter:   time.Now().Add(900 * time.Second).UTC().Format(time.RFC3339),
+		Unchanged:  []leaseItem{{SandboxID: "sbx_un", Epoch: 3, Auth: unchangedAuth(t, pub, "sbx_un", 3, notAfter, 900)}},
+		NotAfter:   notAfter,
 		TTLSeconds: 900,
 	}
 	applyLeaseItems(resp.normalize(), time.Now())
@@ -935,9 +948,11 @@ func TestUnchangedReArmsThroughTheSameSkewCheck(t *testing.T) {
 		t.Fatalf("unchanged did not extend the lease (%s → %s)", before, after)
 	}
 
-	// A skewed window must be refused, not silently taken.
+	// A skewed window must be refused, not silently taken. Authenticated, so
+	// what refuses it is the skew check and not the missing signature.
 	resp.NotAfter = time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339)
 	resp.TTLSeconds = 900
+	resp.Unchanged[0].Auth = unchangedAuth(t, pub, "sbx_un", 3, resp.NotAfter, 900)
 	applyLeaseItems(resp.normalize(), time.Now())
 	secretStore.RLock()
 	third := secretStore.leases["sbx_un"].expiry
@@ -946,10 +961,12 @@ func TestUnchangedReArmsThroughTheSameSkewCheck(t *testing.T) {
 		t.Fatal("a window implying >60s of skew was accepted on the unchanged path — the skew refusal must apply to both paths")
 	}
 
-	// An epoch the host does not hold must not re-arm anything.
+	// An epoch the host does not hold must not re-arm anything — again with a
+	// valid authenticator, so the epoch check is what does the refusing.
+	notAfter = time.Now().Add(1800 * time.Second).UTC().Format(time.RFC3339)
 	resp = leaseResponse{
-		Unchanged:  []leaseItem{{SandboxID: "sbx_un", Epoch: 99}},
-		NotAfter:   time.Now().Add(1800 * time.Second).UTC().Format(time.RFC3339),
+		Unchanged:  []leaseItem{{SandboxID: "sbx_un", Epoch: 99, Auth: unchangedAuth(t, pub, "sbx_un", 99, notAfter, 1800)}},
+		NotAfter:   notAfter,
 		TTLSeconds: 1800,
 	}
 	applyLeaseItems(resp.normalize(), time.Now())
@@ -958,6 +975,118 @@ func TestUnchangedReArmsThroughTheSameSkewCheck(t *testing.T) {
 	secretStore.RUnlock()
 	if fourth.After(third) {
 		t.Fatal("an unchanged for an epoch the host does not hold extended the lease")
+	}
+}
+
+// The `unchanged` verdict is an INSTRUCTION the host acts on, and it used to be
+// the one instruction in the response that nothing authenticated: the Go
+// leaseItem had no `auth` field, so encoding/json dropped what the CP sealed and
+// rearmLease checked the epoch and nothing else. Anyone who could rewrite a CP
+// response could then extend a credential for as long as he liked.
+//
+// Every case below is a rewrite of an item the host would otherwise have armed.
+func TestUnchangedWindowMustBeAuthenticated(t *testing.T) {
+	useTestArena(t)
+	pub := sealingForBundleTests(t)
+	oldID := hostID
+	hostID = "host_auth"
+	defer func() { hostID = oldID }()
+	defer armableSandbox(t, "sbx_auth", "10.42.9.21")()
+	installTestLease(t, pub, "sbx_auth", 7, 300)
+
+	expiry := func() time.Time {
+		secretStore.RLock()
+		defer secretStore.RUnlock()
+		return secretStore.leases["sbx_auth"].expiry
+	}
+	// A window a rewriter would love: legal, self-consistent, and 40 minutes
+	// longer than the one the host is holding.
+	notAfter := time.Now().Add(2400 * time.Second).UTC().Format(time.RFC3339)
+	const ttl = 2400
+
+	for _, tc := range []struct {
+		name string
+		auth *sealedBundle
+	}{
+		{"no authenticator at all", nil},
+		{"authenticator for another sandbox", unchangedAuth(t, pub, "sbx_other", 7, notAfter, ttl)},
+		{"authenticator for another epoch", unchangedAuth(t, pub, "sbx_auth", 8, notAfter, ttl)},
+		{"authenticator for a shorter window", unchangedAuth(t, pub, "sbx_auth", 7, notAfter, 300)},
+		{"authenticator sealed to another host", func() *sealedBundle {
+			return sealForTest(t, pub, "host_elsewhere", "sbx_auth", 7, notAfter, ttl, []byte(unchangedAuthPlaintext))
+		}()},
+		{"authenticator sealed to another key", func() *sealedBundle {
+			other, err := ecdh.X25519().GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return sealForTest(t, other.PublicKey().Bytes(), hostID, "sbx_auth", 7, notAfter, ttl, []byte(unchangedAuthPlaintext))
+		}()},
+		// Correct AAD, correct key, correct length — only the sealed constant is
+		// wrong. Nothing but the plaintext comparison catches this one.
+		{"authenticator carrying some other plaintext", sealForTest(t, pub, hostID, "sbx_auth", 7, notAfter, ttl, []byte("pt.secret.lease.unchanged.v2"))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := expiry()
+			it := leaseItem{SandboxID: "sbx_auth", Status: "unchanged", Epoch: 7, NotAfter: notAfter, TTLSeconds: ttl, Auth: tc.auth}
+			// The header is re-stated to match the item in every case, which is
+			// exactly what a rewriter would do: the check has to be the crypto,
+			// not the JSON agreeing with itself.
+			if it.Auth != nil {
+				it.Auth.Epoch, it.Auth.NotAfter, it.Auth.TTLSeconds = 7, notAfter, ttl
+			}
+			if err := rearmLease(&it, time.Now()); err == nil {
+				t.Fatal("an unauthenticated re-arm window was accepted")
+			}
+			if after := expiry(); after.After(before) {
+				t.Fatalf("the lease was extended anyway (%s → %s)", before, after)
+			}
+			// Fail-closed, not fail-destroyed: refusing the extension must leave
+			// the credential the guest is already using alone, or a CP one
+			// version behind takes out every armed sandbox on the fleet.
+			if !secretsArmed("sbx_auth") {
+				t.Fatal("refusing the extension zeroized the held lease")
+			}
+		})
+	}
+
+	// And the genuine article still works.
+	before := expiry()
+	it := leaseItem{
+		SandboxID: "sbx_auth", Status: "unchanged", Epoch: 7, NotAfter: notAfter, TTLSeconds: ttl,
+		Auth: unchangedAuth(t, pub, "sbx_auth", 7, notAfter, ttl),
+	}
+	if err := rearmLease(&it, time.Now()); err != nil {
+		t.Fatalf("a properly sealed re-arm window was refused: %v", err)
+	}
+	if !expiry().After(before) {
+		t.Fatal("a verified window did not extend the lease")
+	}
+}
+
+// armExpiry used to bound only the DISAGREEMENT between notAfter and
+// ttlSeconds. A party that writes both agrees with itself, so notAfter=+10y with
+// ttlSeconds=10y sailed through and pinned a credential in the arena until the
+// process restarted — revocation latency, which is the product, gone.
+func TestArmExpiryRefusesAWindowNoControlPlaneIssues(t *testing.T) {
+	now := time.Now()
+
+	// Self-consistent and absurd.
+	if _, err := armExpiry(now, now.Add(10*365*24*time.Hour), 10*365*24*time.Hour); err == nil {
+		t.Fatal("a ten-year window was armed — the skew check does not bound a response whose two fields are both attacker-chosen")
+	}
+	// Just over the ceiling.
+	if _, err := armExpiry(now, now.Add(maxLeaseWindow+2*time.Minute), maxLeaseWindow+2*time.Minute); err == nil {
+		t.Fatalf("a window %s past the %s ceiling was armed", 2*time.Minute, maxLeaseWindow)
+	}
+	// The CP's own maximum (PT_SECRET_LEASE_TTL_S is clamped to 3600) must
+	// still arm, or the ceiling is an outage rather than a bound.
+	if _, err := armExpiry(now, now.Add(maxLeaseWindow), maxLeaseWindow); err != nil {
+		t.Fatalf("the control plane's own maximum window was refused: %v", err)
+	}
+	// The default is nowhere near it.
+	if _, err := armExpiry(now, now.Add(300*time.Second), 300*time.Second); err != nil {
+		t.Fatalf("the default 300s window was refused: %v", err)
 	}
 }
 
@@ -1102,5 +1231,143 @@ func TestLeaseSetNarrowsOnceTheHeartbeatFeedsEpochs(t *testing.T) {
 	defer func() { markPolicyHydrated("sbx_without"); markLeaseHydrated("sbx_without") }()
 	if got := leaseWorthAsking(all); len(got) != 2 {
 		t.Fatalf("an unhydrated sandbox was dropped from the reconcile set: %v", got)
+	}
+}
+
+// resetEpochFeed puts the feed flags back the way the test found them. They are
+// process-global and sticky, so a test that arms the narrowing has to disarm it
+// or it decides the outcome of whatever runs next.
+func resetEpochFeed(t *testing.T, ids ...string) {
+	t.Helper()
+	secretStore.Lock()
+	fed, partial := secretStore.cpEpochFeed, secretStore.cpEpochFeedPartial
+	secretStore.cpEpochFeed, secretStore.cpEpochFeedPartial = false, false
+	for _, id := range ids {
+		delete(secretStore.cpEpoch, id)
+	}
+	secretStore.Unlock()
+	t.Cleanup(func() {
+		secretStore.Lock()
+		secretStore.cpEpochFeed, secretStore.cpEpochFeedPartial = fed, partial
+		for _, id := range ids {
+			delete(secretStore.cpEpoch, id)
+		}
+		secretStore.Unlock()
+	})
+}
+
+// The CP caps the epoch feed at SECRETS_EPOCH_FEED_MAX and says so. A host that
+// narrowed on a TRUNCATED map would stop asking about every sandbox past the
+// cap — the same ones every beat, since the CP sorts by id before it slices —
+// so a binding added to one of them would never be leased and its egress would
+// fail closed forever, on a box with more than 512 sandboxes and no other
+// symptom.
+func TestATruncatedEpochFeedIsNotAuthoritative(t *testing.T) {
+	resetEpochFeed(t, "sbx_fed", "sbx_notfed")
+	all := []string{"sbx_fed", "sbx_notfed"}
+
+	noteSecretsEpochFeed(map[string]int64{"sbx_fed": 4}, true)
+	if got := leaseWorthAsking(all); len(got) != 2 {
+		t.Fatalf("a truncated feed narrowed the reconcile set to %v — everything past the CP's cap would never be asked about again", got)
+	}
+	// The same map, no longer truncated, narrows as before.
+	noteSecretsEpochFeed(map[string]int64{"sbx_fed": 4}, false)
+	if got := leaseWorthAsking(all); len(got) != 1 || got[0] != "sbx_fed" {
+		t.Fatalf("a complete feed did not narrow: %v", got)
+	}
+	// Truncation is a property of the LAST feed, not a latch: a host that grew
+	// past the cap and shrank back must get its narrowing back.
+	noteSecretsEpochFeed(map[string]int64{"sbx_fed": 4}, true)
+	noteSecretsEpochFeed(map[string]int64{"sbx_fed": 4}, false)
+	if got := leaseWorthAsking(all); len(got) != 1 {
+		t.Fatalf("the truncation flag latched: %v", got)
+	}
+}
+
+// The flag rides on a heartbeat field, and a field can be missing (an older CP,
+// a decoder that never learned it). A feed sitting exactly on the cap is the
+// tell that does not depend on anyone sending anything.
+func TestAFeedOnTheCapIsTreatedAsTruncated(t *testing.T) {
+	resetEpochFeed(t, "sbx_capped")
+	feed := make(map[string]int64, secretsEpochFeedMax)
+	for i := 0; i < secretsEpochFeedMax-1; i++ {
+		feed[fmt.Sprintf("sbx_feed_%04d", i)] = 1
+	}
+	t.Cleanup(func() {
+		secretStore.Lock()
+		for id := range feed {
+			delete(secretStore.cpEpoch, id)
+		}
+		secretStore.Unlock()
+	})
+
+	// Both notes go through the entry point that carries NO flag — the one
+	// main.go calls before it learns to read secretsEpochsTruncated.
+	noteCPEpochFeed(feed)
+	if got := leaseWorthAsking([]string{"sbx_capped"}); len(got) != 0 {
+		t.Fatalf("a feed one under the cap did not narrow: %v", got)
+	}
+	feed[fmt.Sprintf("sbx_feed_%04d", secretsEpochFeedMax)] = 1
+	noteCPEpochFeed(feed)
+	if got := leaseWorthAsking([]string{"sbx_capped"}); len(got) != 1 {
+		t.Fatalf("a feed exactly on the CP's cap was treated as complete: %v", got)
+	}
+}
+
+// A sandbox created between two heartbeats is simply absent from the feed the
+// CP built before it existed. Reading that absence as "has no secrets" drops it
+// from its own FIRST lease — and a sandbox with no lease asserts no `have`, so
+// nothing forces a retry until some later feed happens to include it. Create
+// then bind, and the box sits unarmed and failing closed.
+func TestABrandNewSandboxIsNotFilteredOutOfItsFirstLease(t *testing.T) {
+	resetEpochFeed(t, "sbx_fresh", "sbx_settled")
+	noteSecretsEpochFeed(map[string]int64{}, false)
+
+	all := []string{"sbx_fresh", "sbx_settled"}
+	// sbx_settled has been running for a while; sbx_fresh has just appeared.
+	noteRunningSandboxes(all, time.Now())
+	sandboxFirstSeen.Lock()
+	sandboxFirstSeen.m["sbx_settled"] = time.Now().Add(-10 * secretLeaseTick)
+	sandboxFirstSeen.Unlock()
+	t.Cleanup(func() { noteRunningSandboxes(nil, time.Now()) })
+
+	got := leaseWorthAsking(all)
+	if len(got) != 1 || got[0] != "sbx_fresh" {
+		t.Fatalf("reconcile set = %v, want [sbx_fresh] — a sandbox younger than %s must be asked about whatever the feed says",
+			got, 2*secretLeaseTick)
+	}
+
+	// The grace is a grace, not a permanent exemption: past it the feed decides
+	// again, or the narrowing buys nothing on a long-lived host.
+	sandboxFirstSeen.Lock()
+	sandboxFirstSeen.m["sbx_fresh"] = time.Now().Add(-2*secretLeaseTick - time.Second)
+	sandboxFirstSeen.Unlock()
+	if got := leaseWorthAsking(all); len(got) != 0 {
+		t.Fatalf("reconcile set = %v, want empty once both sandboxes are past the grace", got)
+	}
+
+	// And an id this host is not running is never "new": absence from the map
+	// means it is not here, not that it just arrived.
+	if got := leaseWorthAsking([]string{"sbx_elsewhere"}); len(got) != 0 {
+		t.Fatalf("an unknown sandbox id was treated as brand new: %v", got)
+	}
+}
+
+// noteRunningSandboxes tracks vms[], so the map cannot grow for the life of the
+// process on a host that churns sandboxes.
+func TestFirstSeenMapTracksTheRunningSet(t *testing.T) {
+	noteRunningSandboxes([]string{"sbx_a", "sbx_b"}, time.Now())
+	noteRunningSandboxes([]string{"sbx_b"}, time.Now())
+	t.Cleanup(func() { noteRunningSandboxes(nil, time.Now()) })
+
+	sandboxFirstSeen.Lock()
+	_, keptGone := sandboxFirstSeen.m["sbx_a"]
+	_, keptLive := sandboxFirstSeen.m["sbx_b"]
+	sandboxFirstSeen.Unlock()
+	if keptGone {
+		t.Fatal("a sandbox that stopped running was left in the first-seen map")
+	}
+	if !keptLive {
+		t.Fatal("a still-running sandbox was dropped from the first-seen map")
 	}
 }

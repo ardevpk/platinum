@@ -1476,11 +1476,16 @@ func heartbeatLoop(ctx context.Context) {
 				// CP that predates the feature → nil → the gate falls back to
 				// the epoch the lease itself carried.
 				SecretsEpochs map[string]int64 `json:"secretsEpochs"`
+				// Set when the CP had to cut the feed short. A partial map must not
+				// be read as "these are the only sandboxes with secrets" — past the
+				// cap the same ids fall off every time, so the ones that dropped
+				// would never be leased again.
+				SecretsEpochsTruncated bool `json:"secretsEpochsTruncated"`
 			}
 			if err := postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil {
 				continue
 			}
-			noteCPEpochFeed(resp.SecretsEpochs)
+			noteSecretsEpochFeed(resp.SecretsEpochs, resp.SecretsEpochsTruncated)
 			// Refresh the evictor's keep-list + manifest map. Only overwrite when
 			// the CP actually sent the field (nil = old CP / transient omission),
 			// so a single fieldless response can't blank a good keep-set.
