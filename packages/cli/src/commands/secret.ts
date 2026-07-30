@@ -18,7 +18,7 @@
 // returning one. Raw response shapes are still reachable with `pt api`.
 import { defineCommand } from 'citty';
 import { readFileSync } from 'node:fs';
-import { Platinum, PlatinumError } from '@platinum-dev/sdk';
+import { Platinum, PlatinumError, type SecretPatch } from '@platinum-dev/sdk';
 import { GLOBAL_ARGS, handler, note, promptHidden } from '../util';
 import { CliError, type Ctx } from '../context';
 import { ApiError } from '../client';
@@ -120,6 +120,19 @@ export async function readSecretValue(ctx: Ctx, label: string): Promise<string> 
 const csv = (v: unknown): string[] =>
   String(v ?? '').split(',').map((s) => s.trim()).filter(Boolean);
 
+/** `--limit` is a string flag, so a typo reaches Number() as NaN. Serialized,
+ *  NaN becomes the literal "NaN", which the API discards for its default — the
+ *  caller silently gets 50 rows and no hint that the flag did nothing. Refuse
+ *  it instead. */
+function parseLimit(v: unknown): number {
+  const n = Number(String(v).trim());
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 1) {
+    throw new CliError(`--limit must be a positive whole number (got ${JSON.stringify(String(v))})`,
+      'e.g. --limit 100 (the API caps it at 200)');
+  }
+  return n;
+}
+
 /** Exact hostnames only. The SDK and the API refuse wildcards too; refusing
  *  here names the real problem, with a hint, before anything is sent. A
  *  wildcard hands the holder every subdomain, including ones an attacker can
@@ -177,7 +190,7 @@ const list = defineCommand({
   },
   run: handler(async (ctx, args) => {
     const page = await call(() => sdk(ctx).secrets.list({
-      limit: args.limit ? Number(args.limit) : undefined,
+      limit: args.limit !== undefined ? parseLimit(args.limit) : undefined,
       cursor: args.cursor ? String(args.cursor) : undefined,
     }));
     if (ctx.output !== 'table') return render(page, ctx.output);
@@ -197,6 +210,53 @@ const get = defineCommand({
     if (bindings.length) {
       process.stdout.write('\n');
       render(bindings, 'table', BINDING_COLS);
+    }
+  }),
+});
+
+// `update` edits metadata and routing. It takes NO value, by construction: a new
+// value is a rotation, which is a different command with a different input
+// route (stdin). rejectValueFlag is still called so `--value` here fails the
+// same loud way it does on create/rotate rather than being quietly ignored.
+//
+// Editing --allow/--header/--on-echo needs `secrets:use` on top of
+// `secrets:write` and mints a new generation server-side: widening the
+// allowlist to a host you control is how you read the credential out.
+const update = defineCommand({
+  meta: { name: 'update', description: 'Edit a secret’s name, description or routing. Never its value — that is `rotate`.' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true, description: 'Secret id (sec_…)' },
+    name: { type: 'string', description: 'Rename (lowercase, starts with a letter)' },
+    description: { type: 'string', description: 'What this credential is for' },
+    allow: { type: 'string', description: 'REPLACE the allowed EXACT hostnames (comma-separated, no wildcards)' },
+    header: { type: 'string', description: 'REPLACE the request headers the value is written into (comma-separated)' },
+    'on-echo': { type: 'string', description: 'block | redact — if a response echoes the value' },
+  },
+  run: handler(async (ctx, args) => {
+    rejectValueFlag(args);
+    const patch: SecretPatch = {};
+    if (args.name !== undefined) patch.name = String(args.name);
+    if (args.description !== undefined) patch.description = String(args.description);
+    if (args.allow !== undefined) patch.allow = assertExactHosts(csv(args.allow));
+    if (args.header !== undefined) {
+      const headers = csv(args.header);
+      if (!headers.length) {
+        throw new CliError('--header must name at least one request header',
+          'e.g. --header authorization — a secret with nowhere to land can never be spent');
+      }
+      patch.headers = headers;
+    }
+    if (args['on-echo'] !== undefined) patch.on_echo = String(args['on-echo']) as 'block' | 'redact';
+    if (!Object.keys(patch).length) {
+      throw new CliError('nothing to update',
+        'pass --name, --description, --allow, --header or --on-echo (a new VALUE is `pt secret rotate`)');
+    }
+    const r = await call(() => sdk(ctx).secrets.update(String(args.id), patch));
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    render(r, 'table');
+    if (patch.allow || patch.headers || patch.on_echo) {
+      note(ctx, paint.dim(`  routing edited — now at generation ${r.current_gen}; bindings are unchanged`));
     }
   }),
 });
@@ -247,12 +307,26 @@ const unbind = defineCommand({
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Binding id (sb_…)' } },
   run: handler(async (ctx, args) => {
     const r = await call(() => sdk(ctx).secrets.unbind(String(args.id)));
+    // The revoke landed either way, but `warning` means the host REFUSED the
+    // re-pushed policy: the dead transform rule is still in the applied policy,
+    // so every HTTPS request from that sandbox to the allowed hostname now
+    // fails CLOSED. Straight to stderr rather than through note(), because
+    // --quiet must not swallow "your datapath is broken", and never in the
+    // shape of the ✓ line — this is not a clean success.
+    if (r.warning) {
+      process.stderr.write(paint.yellow('! ') + paint.bold('unbind left the sandbox failing closed') + '\n');
+      process.stderr.write(paint.yellow('  ') + r.warning + '\n');
+    }
     if (ctx.output !== 'table') return render(r, ctx.output);
-    note(ctx, paint.green('✓') + ` revoked ${r.id || args.id} — the host drops the credential on its next lease`);
+    if (!r.warning) {
+      note(ctx, paint.green('✓') + ` revoked ${r.id || args.id} — the host drops the credential on its next lease`);
+    } else {
+      note(ctx, paint.dim(`  revoked ${r.id || args.id} — the credential is gone; re-apply the egress policy to clear the failure`));
+    }
   }),
 });
 
 export const secretCommand = defineCommand({
   meta: { name: 'secret', description: 'Manage org secrets the egress proxy spends on a sandbox’s behalf.' },
-  subCommands: { create, list, ls: list, get, rotate, rm, delete: rm, bind, unbind },
+  subCommands: { create, list, ls: list, get, update, rotate, rm, delete: rm, bind, unbind },
 });

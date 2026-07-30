@@ -36,6 +36,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/secrets/bindings/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1SecretsBindingsId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/secrets/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1SecretsId"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1SecretsId"];
+        options?: never;
+        head?: never;
+        patch: operations["patchV1SecretsId"];
+        trace?: never;
+    };
     "/health": {
         parameters: {
             query?: never;
@@ -164,6 +196,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/secrets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1Secrets"];
+        put?: never;
+        post: operations["postV1Secrets"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/templates": {
         parameters: {
             query?: never;
@@ -260,6 +308,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/secrets/bindings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1SecretsBindings"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/secrets/{id}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1SecretsIdVersions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -349,6 +429,32 @@ export interface components {
         Health: {
             status: string;
             ts: string;
+        };
+        Secret: {
+            id: string;
+            /** @description Org-unique, lowercase: ^[a-z][a-z0-9_-]{0,63}$ */
+            name: string;
+            description?: string | null;
+            /** @description Version counter. Bumped by a rotation AND by any allow/headers/on_echo edit. */
+            current_gen: number;
+            /** @description EXACT destination hostnames. Wildcards (*.example.com) are rejected. */
+            allow: string[];
+            /** @description Request header names the proxy may write the value into. Framing headers are rejected. */
+            headers: string[];
+            /** @enum {string} */
+            on_echo: "block" | "redact";
+            created_at: string;
+            created_by?: string | null;
+            last_used_at?: string | null;
+        };
+        SecretBinding: {
+            id: string;
+            sandbox_id: string;
+            secret_id: string;
+            /** @description Identity key for the binding: ^[A-Z_][A-Z0-9_]{0,63}$. NOT exported into the guest environment. */
+            env_name: string;
+            created_at: string;
+            revoked_at?: string | null;
         };
     };
     responses: never;
@@ -535,6 +641,144 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1SecretsBindingsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecretBinding"] & {
+                        /** @description Present ONLY when the binding was revoked but the host rejected the updated egress policy. Requests from that sandbox to the allowed hostname fail closed until the policy is re-applied (POST /v1/sandboxes/{id}/network, or the next start). */
+                        warning?: string;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1SecretsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Secret"] & {
+                        bindings?: components["schemas"]["SecretBinding"][];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1SecretsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        name?: string;
+                        deleted: boolean;
+                        /** @description Always true: delete overwrites the stored ciphertext, it does not merely flag the row. */
+                        value_erased: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    patchV1SecretsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    name?: string;
+                    description?: string | null;
+                    allow?: string[];
+                    headers?: string[];
+                    /** @enum {string} */
+                    on_echo?: "block" | "redact";
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Secret"];
+                };
             };
             /** @description Unauthorized */
             401: {
@@ -870,6 +1114,86 @@ export interface operations {
             };
         };
     };
+    getV1Secrets: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["Secret"][];
+                        /** @description Live secrets in the whole org, NOT the page — it does not count down as you page. */
+                        total: number;
+                        /** @description Pass as ?cursor= for the next page. null on the last page. */
+                        cursor: string | null;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1Secrets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    name: string;
+                    description?: string;
+                    /** @description The credential. Write-only: no endpoint ever returns it. Printable ASCII, space or tab only (it is written verbatim into a request header). */
+                    value: string;
+                    /** @description Exact hostnames. No wildcards. */
+                    allow: string[];
+                    headers: string[];
+                    /**
+                     * @default block
+                     * @enum {string}
+                     */
+                    on_echo?: "block" | "redact";
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Secret"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1Templates: {
         parameters: {
             query?: never;
@@ -1059,6 +1383,84 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ExecResult"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1SecretsBindings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    sandbox_id: string;
+                    /** @description Uppercase identity for this binding: ^[A-Z_][A-Z0-9_]{0,63}$. */
+                    env_name: string;
+                    /** @description Secret id (sec_…). Wins if `secret` is sent too. */
+                    secret_id: string;
+                } | {
+                    sandbox_id: string;
+                    /** @description Uppercase identity for this binding: ^[A-Z_][A-Z0-9_]{0,63}$. */
+                    env_name: string;
+                    /** @description Secret NAME — the alternative to `secret_id`. */
+                    secret: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SecretBinding"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1SecretsIdVersions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    value: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Secret"];
                 };
             };
             /** @description Unauthorized */

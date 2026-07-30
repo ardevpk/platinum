@@ -126,3 +126,30 @@ class Identity(BaseModel):
 class Health(BaseModel):
     status: str
     ts: str
+
+
+class OnEcho(Enum):
+    block = 'block'
+    redact = 'redact'
+
+
+class Secret(BaseModel):
+    id: str
+    name: str = Field(..., description='Org-unique, lowercase: ^[a-z][a-z0-9_-]{0,63}$')
+    description: str | None = None
+    current_gen: int = Field(..., description='Version counter. Bumped by a rotation AND by any allow/headers/on_echo edit.')
+    allow: list[str] = Field(..., description='EXACT destination hostnames. Wildcards (*.example.com) are rejected.', max_length=32)
+    headers: list[str] = Field(..., description='Request header names the proxy may write the value into. Framing headers are rejected.', max_length=16)
+    on_echo: OnEcho
+    created_at: str
+    created_by: str | None = None
+    last_used_at: str | None = None
+
+
+class SecretBinding(BaseModel):
+    id: str
+    sandbox_id: str
+    secret_id: str
+    env_name: str = Field(..., description='Identity key for the binding: ^[A-Z_][A-Z0-9_]{0,63}$. NOT exported into the guest environment.')
+    created_at: str
+    revoked_at: str | None = None

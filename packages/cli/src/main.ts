@@ -118,6 +118,7 @@ const EXAMPLES: Record<string, [string, string][]> = {
     ['printf %s "$KEY" | pt secret create stripe --allow api.stripe.com --header authorization', 'store a credential (value on stdin, never a flag)'],
     ['pt secret bind stripe --sandbox <id> --env-name STRIPE', 'let one sandbox spend it'],
     ['pt secret rotate <sec_id>', 'new value, same bindings — no sandbox is recreated'],
+    ['pt secret update <sec_id> --allow api.stripe.com,files.stripe.com', 'edit name/description/routing (never the value)'],
   ],
   'pt webhook': [
     ['pt webhook create --url https://example.com/hook', 'add an endpoint (secret shown once)'],

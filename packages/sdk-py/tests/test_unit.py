@@ -469,6 +469,62 @@ def test_secrets_routes_and_bindings():
     assert u["revoked_at"] == "2026-07-29T01:00:00.000Z"
 
 
+def test_secrets_update_sends_name():
+    """A rename is reachable through the SDK, sync and async alike."""
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, json.loads(req.content)))
+        return httpx.Response(200, json={**SECRET, "name": "stripe-live"})
+
+    dn = make_client(handler)
+    s = dn.secrets.update("sec_01J", name="stripe-live", description="d")
+    assert seen[0][0] == "PATCH"
+    assert seen[0][2] == {"name": "stripe-live", "description": "d"}
+    assert s["name"] == "stripe-live"
+
+    async def main():
+        async with make_async_client(handler) as adn:
+            await adn.secrets.update("sec_01J", name="stripe-live", description="d")
+    run(main())
+    assert seen[1] == seen[0]
+
+
+WARNING = ("the credential is revoked, but the host did not accept the updated egress policy — "
+           "requests from this sandbox to that hostname will fail closed until the policy "
+           "is re-applied")
+
+
+def test_unbind_carries_the_warning_through():
+    """The ONLY signal that a revoke left the sandbox's datapath failing closed.
+    A projection that drops it turns a broken egress policy into a success."""
+    warned = make_client(lambda req: httpx.Response(
+        200, json={**BINDING, "revoked_at": "2026-07-29T01:00:00.000Z", "warning": WARNING}))
+    assert warned.secrets.unbind("sb_01J")["warning"] == WARNING
+
+    clean = make_client(lambda req: httpx.Response(
+        200, json={**BINDING, "revoked_at": "2026-07-29T01:00:00.000Z"}))
+    assert "warning" not in clean.secrets.unbind("sb_01J")
+
+    # An empty string is not a warning.
+    blank = make_client(lambda req: httpx.Response(200, json={**BINDING, "warning": ""}))
+    assert "warning" not in blank.secrets.unbind("sb_01J")
+
+    # bind() shares the projection and simply never sees the field.
+    bound = make_client(lambda req: httpx.Response(201, json=BINDING))
+    assert "warning" not in bound.secrets.bind(sandbox_id="sbx_1", secret="a", env_name="A")
+
+
+def test_async_unbind_carries_the_warning_too():
+    """aio reuses _to_binding, so this pins the shared projection, not a copy."""
+    async def main():
+        handler = (lambda req: httpx.Response(
+            200, json={**BINDING, "revoked_at": "2026-07-29T01:00:00.000Z", "warning": WARNING}))
+        async with make_async_client(handler) as adn:
+            assert (await adn.secrets.unbind("sb_01J"))["warning"] == WARNING
+    run(main())
+
+
 def test_secrets_id_is_one_path_segment():
     seen = []
 

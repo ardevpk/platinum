@@ -308,10 +308,15 @@ class _AsyncSecrets:
         out["bindings"] = [_to_binding(b) for b in bindings] if isinstance(bindings, list) else []
         return out
 
-    async def update(self, secret_id: str, *, description: Optional[str] = None,
+    async def update(self, secret_id: str, *, name: Optional[str] = None,
+                     description: Optional[str] = None,
                      allow: Optional[List[str]] = None, headers: Optional[List[str]] = None,
                      on_echo: Optional[str] = None) -> dict[str, Any]:
+        """``name``/``description`` are plain metadata; editing ``allow``/
+        ``headers``/``on_echo`` reseals the value at a new generation."""
         body: Dict[str, Any] = {}
+        if name is not None:
+            body["name"] = name
         if description is not None:
             body["description"] = description
         if allow is not None:
@@ -339,6 +344,10 @@ class _AsyncSecrets:
             "sandbox_id": sandbox_id, "secret": secret, "env_name": env_name}))
 
     async def unbind(self, binding_id: str) -> dict[str, Any]:
+        """CHECK ``["warning"]`` ON THE RESULT — present when the revoke landed
+        but the host rejected the re-pushed egress policy, which leaves the
+        sandbox's requests to the allowed hostname failing closed. Shared
+        projection with the sync client (``_to_binding``)."""
         return _to_binding(await self._c.request(
             "DELETE", f"/v1/secrets/bindings/{_secret_path(binding_id)}"))
 
