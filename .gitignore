@@ -47,6 +47,14 @@ build/
 __pycache__/
 .venv/
 
+# Kortix workspace — opencode runtime deps
+.kortix/opencode/node_modules/
+# Local agent-run artifacts. `kortix ship` does `git add -A`, so without these
+# a local run's output — metrics, tool logs, and a whole nested git WORKTREE —
+# gets committed into the repo on the next ship.
+.kortix/runs/
+.kortix/queue.jsonl
+
 # Editor / OS
 .DS_Store
 .idea/

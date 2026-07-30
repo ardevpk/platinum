@@ -280,6 +280,38 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 // timeout; the parent ctx (the 30-min snap→S3 budget) still bounds the total.
 // One transient stall on any single object must not fail the whole snapshot
 // upload and demote cross-host migration to the (cross-DC-broken) rsync path.
+// hostInflight bounds S3 PUTs IN FLIGHT ACROSS THE WHOLE HOST, not per upload.
+//
+// UploadOptions.Parallelism (64) bounds one ChunkAndUpload call. Nothing bounded
+// the number of CONCURRENT calls, so the fan-out multiplied. Prod .119,
+// 2026-07-29 20:59 — nine stop-snapshot uploads landing together:
+//
+//	uploaded id=sbx_…YXQ chunks=40960 new=14 bytes_new=14680064 elapsed=1m0.937s
+//	uploaded id=sbx_…HZ3 chunks=40960 new=16 bytes_new=16777216 elapsed=1m0.636s
+//	…7 more, all ~1m0.x
+//
+// Nine × 64 = ~576 requests at once. Each upload moved only ~15 MB of new data —
+// work that takes about a second — yet every one took just over 60 s, because
+// individual PUTs starved and tripped their 60 s per-try deadline before the
+// retry succeeded. Over that day: 1216 first-attempt timeouts, 26 second, ZERO
+// third. Nothing failed; the host just spent minutes waiting on connections it
+// had oversubscribed itself.
+//
+// This is the 2026-07-21 archive-storm shape (see archiveGate) in a path that
+// fix missed: pauseAndSave ships the stop-snapshot from a bare `go func()` with
+// no gate at all, so every concurrent /stop multiplied the fan-out again.
+//
+// Capping the NUMBER OF UPLOADS would be the wrong lever — these are ~15 MB of
+// deduped delta each, so serialising them behind a slot makes eight of them WAIT
+// on work worth about a second. The contended resource is in-flight requests, so
+// that is what is bounded: one upload alone still gets its full 64 and behaves
+// exactly as before, while nine now share 64 instead of demanding 576.
+//
+// Sized to the previous single-upload default, deliberately: it was tuned
+// against this NIC and endpoint (see defaultParallelism) and one upload's
+// behaviour must not change.
+var hostInflight = make(chan struct{}, defaultParallelism)
+
 func putWithRetry(ctx context.Context, s3 S3Uploader, bucket, key string, body []byte, contentType string, perTry time.Duration, tries int) error {
 	var last error
 	for a := 0; a < tries; a++ {
@@ -290,11 +322,23 @@ func putWithRetry(ctx context.Context, s3 S3Uploader, bucket, key string, body [
 			case <-time.After(time.Duration(a) * 500 * time.Millisecond):
 			}
 		}
+		// Take a host-wide slot for THIS attempt only. Acquired here, after the
+		// backoff above, so a sleeping retry never occupies capacity another
+		// uploader could be using. See hostInflight.
+		select {
+		case hostInflight <- struct{}{}:
+		case <-ctx.Done():
+			if last != nil {
+				return last
+			}
+			return ctx.Err()
+		}
 		pctx, cancel := context.WithTimeout(ctx, perTry)
 		_, err := s3.Mc().PutObject(pctx, bucket, key,
 			bytes.NewReader(body), int64(len(body)),
 			minio.PutObjectOptions{ContentType: contentType})
 		cancel()
+		<-hostInflight
 		if err == nil {
 			return nil
 		}
