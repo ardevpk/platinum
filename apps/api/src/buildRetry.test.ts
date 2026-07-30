@@ -183,3 +183,97 @@ describe('deterministic Dockerfile failures are terminal', () => {
     expect(isTerminalBuildFailure('podman build: exit status 125', 'STEP 3/9: RUN apt-get update\nConnection reset by peer')).toBe(false);
   });
 });
+
+// ── Deterministic build failures measured on prod, not invented ──────────────
+//
+// Every string below is a VERBATIM line from a real failed build on prod,
+// pulled from templates.build_logs across 21 days (48 failures). Of those, 30
+// were retried three times; classifying the whole corpus by true cause gave:
+//
+//     18  already terminal
+//     11  cgroup-kill — the #189 bug, last seen 07-23, correctly retried
+//      7  unclassified (5 had EMPTY logs — wedged builds; 2 generic npm/node)
+//      6  DETERMINISTIC but retried  ← this block
+//      6  genuinely transient (network, agent roll) — must KEEP retrying
+//
+// Six failures burned three ~6-9 minute attempts each to re-learn a fact that
+// could not change between attempts: a customer waited ~20 minutes to be told
+// their image name was a typo. Nothing here is a guess about what MIGHT be
+// deterministic — each pattern is anchored on wording that only appears when
+// the input itself is wrong.
+
+describe('deterministic failures measured on the prod corpus', () => {
+  test('an unqualified image name cannot resolve on a retry', () => {
+    // `FROM python312` — no registry, no tag. The registries.conf on the host
+    // is identical next attempt, so this is settled on the first try.
+    expect(isTerminalBuildFailure(null,
+      'Error: creating build container: short-name "python312" did not resolve to an alias and no unqualified-search registries are defined in "/etc/containers/registries.conf"'
+    )).toBe(true);
+  });
+
+  test('an OCI artifact that is not a runnable image stays not-an-image', () => {
+    // `FROM docker.io/ai/qwen3` — an AI model artifact, not a container image.
+    expect(isTerminalBuildFailure(null,
+      'Error: parsing image configuration: unsupported image-specific operation on artifact with type "application/vnd.docker.ai.model.config.v0.1+json"'
+    )).toBe(true);
+  });
+
+  test('an ESM export mismatch is a property of the pinned versions', () => {
+    // pi-coding-agent@0.80.6 importing a binding pi-ai@0.80.6 does not export.
+    // Both versions are pinned in the Dockerfile, so every attempt re-resolves
+    // to the same two packages and fails identically.
+    expect(isTerminalBuildFailure(null,
+      "SyntaxError: The requested module '@earendil-works/pi-ai/oauth' does not provide an export named 'getOAuthApiKey'"
+    )).toBe(true);
+  });
+
+  test('pip cannot uninstall a distro-managed package on any attempt', () => {
+    // The base image ships numpy via apt, so pip has no RECORD to remove. The
+    // base image is the same next attempt.
+    expect(isTerminalBuildFailure(null,
+      'ERROR: Cannot uninstall numpy 1.26.4, RECORD file not found. Hint: The package was installed by debian.'
+    )).toBe(true);
+  });
+
+  // ── The other half of the job: these MUST still retry ──────────────────────
+  //
+  // Every one of these is also a verbatim prod line. Turning any of them
+  // terminal would undo #217 and make a customer re-run a build that would
+  // have succeeded on its own.
+
+  test('a killed container still retries — that was #189, not user error', () => {
+    // 11 of the 48 failures. A cgroup-v2 placement bug on our side, fixed in
+    // #189 and unseen since 07-23. Retrying was the right behaviour.
+    expect(isTerminalBuildFailure(null,
+      'Building format(s) --all.\nThis may take some time... container exited on killed'
+    )).toBe(false);
+  });
+
+  test('a failed download still retries — the network can differ next attempt', () => {
+    expect(isTerminalBuildFailure(null,
+      'error: Failed to download bun from "https://github.com/oven-sh/bun/releases/latest/download/bun-linux-x64.zip"'
+    )).toBe(false);
+  });
+
+  test('a build interrupted by our own deploy still retries', () => {
+    expect(isTerminalBuildFailure(null,
+      '[build interrupted: host-agent restarted (deploy roll) mid-build — retry]'
+    )).toBe(false);
+  });
+
+  test('a generic npm failure still retries — registry flakes are real', () => {
+    // Deliberately NOT classified: `npm ERR!` covers both a 503 from the
+    // registry and a genuine version conflict, and we cannot tell them apart
+    // from the log. Retrying the ambiguous case is the safe direction.
+    expect(isTerminalBuildFailure(null,
+      'npm ERR! A complete log of this run can be found in:\nnpm ERR!     /root/.npm/_logs/2026-07-23T22_16_04_920Z-debug-0.log'
+    )).toBe(false);
+  });
+
+  test('an empty log never classifies as terminal', () => {
+    // 5 of the 48 had no logs at all (wedged builds terminalized by the
+    // reconciler). Guessing from nothing would be the worst kind of wrong.
+    expect(isTerminalBuildFailure(null, '')).toBe(false);
+    expect(isTerminalBuildFailure(null, null)).toBe(false);
+  });
+});
