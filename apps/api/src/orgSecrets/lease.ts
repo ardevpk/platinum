@@ -77,7 +77,78 @@ export type HostGateRow = {
   /** End of the current key's trust soak, or null when there is none to serve
    *  (a host's FIRST key). See hosts.sealing_soak_until in db/schema.ts. */
   sealingSoakUntil: Date | null;
+  /** hosts.secret_policy_v — see hostSupportsSecrets. NOT optional: an optional
+   *  field is one a caller forgets to select, and a forgotten capability read
+   *  fails OPEN. */
+  secretPolicyV: number | null;
 };
+
+/** The columns any capability decision needs, and nothing else. Every gate —
+ *  placement, bind, lease — takes exactly this. */
+export type HostCapabilityRow = { secretPolicyV: number | null };
+
+// ---------------------------------------------------------------------------
+// Host capability — can this host DELIVER a credential at all?
+// ---------------------------------------------------------------------------
+
+/**
+ * The org-secret delivery wire version this control plane speaks.
+ *
+ * Mirrors `secretsWireVersion` in hosts/host-agent/cmd/host-agent/secretlease.go.
+ * Bump BOTH when the lease/seal/substitute contract changes shape, and bump the
+ * host first: the gate below refuses placement on anything that advertises less
+ * than this, so the CP is always the last thing rolled.
+ */
+export const SECRETS_WIRE_VERSION = 1;
+
+/** The one code every "this host cannot carry a credential" refusal answers. */
+export const SECRETS_UNSUPPORTED_HOST = 'secrets_unsupported_host';
+
+/**
+ * The delivery version a host has been observed to advertise, floored at 0.
+ *
+ * Read from hosts.secret_policy_v, which the heartbeat rewrites from the beat's
+ * `secretsV` on every tick (api/hosts.ts). The agent advertises the version it
+ * implements AND has running — it reports 0 until its boot hardening and
+ * sealing identity are in place, because until then it cannot arm anything.
+ *
+ * MISSING IS ZERO, and that is the entire point: null/absent is exactly what an
+ * un-upgraded agent looks like, and an un-upgraded agent is the case this
+ * function exists to catch. Anything unparseable (NaN, negative, a hand-edited
+ * row) reads as 0 for the same reason — every ambiguity resolves to "cannot",
+ * never to "probably can".
+ */
+export function hostSecretsWireV(host: HostCapabilityRow | null | undefined): number {
+  const v = Number(host?.secretPolicyV ?? 0);
+  return Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
+}
+
+/**
+ * May a sandbox that carries a credential live on this host?
+ *
+ * The gap this closes is not theoretical, and `netPolicyV` does not close it.
+ * A transform rule is a v2 network-policy feature, so EVERY host in the fleet
+ * already satisfies `netPolicyV >= 2` — including one whose binary predates the
+ * secrets datapath entirely. Such a host accepts the placeholder-bearing rule,
+ * applies it, reports success, and then writes the LITERAL PLACEHOLDER into the
+ * outbound header, because the layer that would substitute the credential (and
+ * the layer that would fail the request closed when it cannot) does not exist in
+ * that binary. The credential silently does not work and `pt_secret_…` — a
+ * bearer capability for the sandbox — goes to the origin.
+ *
+ * So the capability is advertised SEPARATELY from the policy version, and it is
+ * advertised by the half of the system that would have to implement it.
+ *
+ * Soak is deliberately NOT part of this. A host whose sealing key is inside its
+ * trust soak is fully capable and will be serving credentials in under 15
+ * minutes; refusing placement on it would drop a slice of fleet capacity after
+ * every rotation, and the honest report for that state is `arming` (the lease
+ * gate answers 423 and the state derivation reads it as not-yet-armed), not a
+ * placement failure.
+ */
+export function hostSupportsSecrets(host: HostCapabilityRow | null | undefined): boolean {
+  return hostSecretsWireV(host) >= SECRETS_WIRE_VERSION;
+}
 
 export type SandboxRow = {
   id: string;
@@ -166,7 +237,15 @@ export type PlannedItem =
 // Host-level gate
 // ---------------------------------------------------------------------------
 
-export type HostGateDenial = { status: 403 | 423 | 503; error: string };
+export type HostGateDenial = {
+  status: 403 | 423 | 503;
+  error: string;
+  /** Machine-readable reason, where one exists. Only the capability refusal has
+   *  one: it is the single denial an OPERATOR fixes (roll the agent) rather
+   *  than waits out, and the same code answers a create or a bind that names a
+   *  host with no datapath, so the three surfaces are greppable as one thing. */
+  code?: typeof SECRETS_UNSUPPORTED_HOST;
+};
 
 /**
  * The host-level half of the chain, applied BEFORE any per-sandbox work.
@@ -201,6 +280,21 @@ export function hostLeaseGate(host: HostGateRow | undefined, now: Date): HostGat
   const hb = host.lastHeartbeat?.getTime();
   if (hb === undefined || Number.isNaN(hb) || now.getTime() - hb > HEARTBEAT_MAX_AGE_MS) {
     return { status: 503, error: 'host heartbeat is stale' };
+  }
+  // The capability gate, and 423 rather than 403/410 on purpose. The agent
+  // treats 403/410 as "you may not hold credentials at all" and zeroizes
+  // EVERYTHING on the host (leaseOnce), so grading a capability mismatch that
+  // way would strip live credentials from every armed sandbox the moment a CP
+  // that knows about `secretsV` meets a fleet that does not yet advertise it.
+  // 423 is the retryable "not yet" the sealing soak already uses: no new bundle
+  // is sealed, nothing armed is torn down, and what is held expires on its own
+  // window if the host really has lost the datapath (a rollback).
+  if (!hostSupportsSecrets(host)) {
+    return {
+      status: 423,
+      error: `host does not advertise the org-secret datapath (secretsV ${hostSecretsWireV(host)} < ${SECRETS_WIRE_VERSION}) — upgrade the host agent`,
+      code: SECRETS_UNSUPPORTED_HOST,
+    };
   }
   if (host.sealingState !== 'trusted' || !host.sealingPubkey || !host.sealingTrustedAt) {
     return { status: 423, error: 'host has no trusted sealing key' };
@@ -351,6 +445,71 @@ export function planLease(input: PlanInput): PlannedItem[] {
       });
     }
     out.push({ sandboxId: rawId, status: 'ok', epoch, payload });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// What the host ACKNOWLEDGES holding
+// ---------------------------------------------------------------------------
+
+/**
+ * The epoch each sandbox's host asserts it currently HOLDS, from this request.
+ *
+ * ── Why this is not "the epoch we just sent" ────────────────────────────────
+ * sandboxes.secrets_leased_epoch used to be advanced whenever the CP SEALED a
+ * bundle. Sending is not holding. Between the two the host still has to decrypt
+ * the bundle, verify the key commitment, refuse it on clock skew, prove its
+ * applied egress policy can actually carry every placeholder, install it in the
+ * arena and drop the connections that predate it — and it can fail, or die, at
+ * any of those. So GET /v1/sandboxes/:id/secrets reported `armed` for a
+ * credential that answered 503 for several more seconds (observed twice in live
+ * testing, probed 5 s and 8 s after the CP said `armed`).
+ *
+ * `have` is the host's own statement that it HOLDS an epoch: the agent builds
+ * it from `secretStore.leases`, which is populated only after an arm fully
+ * succeeds, and the request carrying it is authenticated by the host
+ * credential and pinned to this host id. That makes it the acknowledgement the
+ * column was always supposed to record.
+ *
+ * ── It does not freeze one epoch behind ─────────────────────────────────────
+ * The agent re-asserts `have` on every 15 s tick for as long as it holds the
+ * lease, so the steady state after a bind at epoch N is: tick 1 answers `ok`
+ * with the N bundle and acknowledges nothing (the box reports `arming`); the
+ * host arms it; tick 2 asserts have=N, gets `unchanged`, and N is recorded (the
+ * box reports `armed`). The truthful cost is up to one tick of `arming` after a
+ * bind, which is what was actually happening all along.
+ *
+ * ── An assertion ABOVE the planned epoch is dropped, not clamped ────────────
+ * A host that asserts an epoch the CP never issued gets `ok` (planLease only
+ * answers `unchanged` on an exact match), and stamping the planned epoch for it
+ * would re-create the exact lie this function removes — the host does not hold
+ * that set, it is being handed it right now. An assertion BELOW the planned
+ * epoch is recorded as asserted: it is true, and it is the honest "the datapath
+ * holds N-1 while we want N" reading that makes `arming` mean something.
+ *
+ * `denied` is excluded: the host is being told to zeroize, whatever it claims.
+ *
+ * One consequence worth naming: a sandbox whose LAST binding was removed is
+ * answered `ok` with an empty bundle forever, and the agent's health gate calls
+ * a zero-binding lease unhealthy, so it never asserts `have` for it and its
+ * leased epoch stops advancing. That is not a lie — there is nothing armed to
+ * acknowledge — and the reported `state` is unaffected: with no bindings the
+ * roll-up is `armed` (the datapath carries exactly what we want it to, which is
+ * nothing) rather than something derived from this number.
+ */
+export function leaseAcknowledgements(
+  items: readonly PlannedItem[],
+  have: Readonly<Record<string, number>>,
+): Array<{ sandboxId: string; epoch: number }> {
+  const out: Array<{ sandboxId: string; epoch: number }> = [];
+  for (const it of items) {
+    if (it.status === 'denied') continue;
+    if (!Object.prototype.hasOwnProperty.call(have, it.sandboxId)) continue;
+    const asserted = Number(have[it.sandboxId]);
+    if (!Number.isFinite(asserted) || asserted <= 0) continue;
+    if (asserted > it.epoch) continue;           // never issued — see header
+    out.push({ sandboxId: it.sandboxId, epoch: Math.floor(asserted) });
   }
   return out;
 }

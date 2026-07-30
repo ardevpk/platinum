@@ -89,6 +89,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -328,6 +329,47 @@ func arenaFreeScratch(i int) {
 	if arena.ready {
 		arena.scratch.put(i)
 	}
+}
+
+// ───────────────────────── advertised capability ───────────────────────────
+
+// secretsWireVersion is the org-secret DELIVERY wire version this agent
+// implements: the lease protocol, the seal format, the arena, and the egress
+// substitution that turns a placeholder into a credential.
+//
+// Mirrors SECRETS_WIRE_VERSION in apps/api/src/orgSecrets/lease.ts. It is NOT
+// netPolicyVersion, and the difference is the whole reason it exists. A
+// transform rule is a v2 network-policy feature, so every host in the fleet
+// already advertises netPolicyV >= 2 — including one whose binary predates this
+// file. Place a credential-bearing sandbox there and the agent accepts the
+// placeholder-bearing rule, applies it, reports success, and writes the LITERAL
+// `pt_secret_…` into the outbound header, because nothing in that binary
+// substitutes it and nothing in that binary fails the request closed when it
+// cannot. The credential silently does not work and a bearer capability for the
+// sandbox goes to the origin.
+//
+// So the control plane refuses to place a credential on any host advertising
+// less than its own SECRETS_WIRE_VERSION, and a MISSING value is 0.
+const secretsWireVersion = 1
+
+// secretsDatapathUp is set once the credential path is actually running:
+// hardening passed, a sealing identity exists, and the lease loop is starting.
+// Until then this agent CANNOT arm anything, so it advertises 0 and the CP
+// places credential-bearing sandboxes elsewhere.
+//
+// This is why the capability is not a compile-time constant on the wire. A host
+// whose LimitCORE is wrong, or whose sealing key will not load, runs the same
+// binary as a healthy one and would otherwise attract sandboxes whose every
+// credentialed request then fails closed for the life of the box.
+var secretsDatapathUp atomic.Bool
+
+// secretsCapability is what /register and every heartbeat advertise as
+// `secretsV`.
+func secretsCapability() int {
+	if secretsDatapathUp.Load() {
+		return secretsWireVersion
+	}
+	return 0
 }
 
 // ───────────────────────── boot-time hardening gate ────────────────────────
@@ -1976,6 +2018,12 @@ func hydrateSecretLeases(ctx context.Context) {
 		log.Printf("[secrets] DISABLED: %v — no credential will be delivered on this host", err)
 		return
 	}
+	// Everything the datapath needs is in place, so start ADVERTISING the
+	// capability. Set here and nowhere else: before this line the two DISABLED
+	// returns above are still reachable, and a host that advertises a datapath
+	// it does not have is exactly the failure the capability exists to prevent.
+	// The CP sees it on the next heartbeat (≤5 s).
+	secretsDatapathUp.Store(true)
 	startSealingAdvertiser()
 
 	ids := secretSweep()

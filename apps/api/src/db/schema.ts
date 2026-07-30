@@ -180,12 +180,33 @@ export const hosts = pgTable('hosts', {
   // authorization, and alternating two valid advertisements would let anyone
   // who ever saw them force an endless 900s quarantine (a pure DoS).
   sealingSeq: bigint('sealing_seq', { mode: 'number' }).notNull().default(0),
-  // CP-OWNED secrets capability level for this host. Deliberately NOT in
-  // `metadata` alongside the host-asserted netPolicyV: a host must not be able
-  // to assert its own datapath capability for a feature whose whole point is
-  // that the host is the thing being constrained. Written by the CP from the
-  // registration / upgrade path only, NEVER by the heartbeat. 0 = the host
-  // predates the secrets datapath.
+  // Org-secret DELIVERY capability: the wire version the agent reports it
+  // implements AND has running (`secretsV` on /register and on every
+  // heartbeat), recorded by the CP. 0 = this host cannot carry a credential —
+  // either its binary predates the datapath, or the datapath refused to start
+  // (boot hardening, no sealing identity).
+  //
+  // Read by every gate that decides whether a credential-bearing sandbox may
+  // live here: placement, bind, and the lease itself (orgSecrets/lease.ts,
+  // hostSupportsSecrets). netPolicyV cannot answer that question — a transform
+  // rule is a v2 network-policy feature, so EVERY host in the fleet already
+  // satisfies netPolicyV >= 2, including one with no substitution layer at all,
+  // which would apply the rule, report success, and put the literal
+  // `pt_secret_…` placeholder on the tenant's outbound request.
+  //
+  // A COLUMN and not a `metadata` key, unlike netPolicyV, because this value
+  // has to be able to FALL. An agent rolled back to a binary without the
+  // datapath sends nothing, and both ways metadata is written (jsonb || on
+  // register, read-modify-write on heartbeat) merge upward — the stale key
+  // would survive and keep the fleet placing credentials on it. Written on
+  // every register and every heartbeat, absent ⇒ 0, so a rollback is visible
+  // within one beat.
+  //
+  // Host-ASSERTED, and that is not a hole: this is a compatibility signal, not
+  // a trust boundary. A host lying `secretsV: 1` gains nothing it does not
+  // already have — it is authenticated by its own credential and is already the
+  // machine those sandboxes' bundles are sealed to. What decides whether a host
+  // may hold a credential at all is the sealing key and its trust soak.
   secretPolicyV: integer('secret_policy_v').notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({

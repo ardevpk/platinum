@@ -196,6 +196,11 @@ function makeHandle(via: string) {
   });
 
   return {
+    // Which handle this is, so a test can assert WHICH connection a query ran
+    // on. The pool-exhaustion property (a wait inside a transaction must poll the
+    // transaction's own connection, never the shared pool) is a statement about
+    // exactly that and is not observable any other way.
+    __via: via,
     select, insert, update,
     execute: async (q: any) => { executed.push({ via, ...render(q) }); return []; },
   };
@@ -235,8 +240,18 @@ let applyFails = false;
 mock.module('../hostCommandPolicy', () => ({
   enqueueHostCommand: async (args: Enqueued) => { enqueued.push(args); return `cmd_${enqueued.length}`; },
 }));
+/** The handle every waitForCommand() call was told to poll on, in order. */
+const waitHandles: any[] = [];
+/** How many of the next applies answer 'failed' regardless of `applyFails` — so a
+ *  test can fail the FIRST push and let the compensating one land, which is the
+ *  only way to tell "the previous set was restored" apart from "we said so". */
+let failNextApplies = 0;
 mock.module('./_helpers', () => ({
-  waitForCommand: async () => (applyFails ? { status: 'failed' } : { status: 'succeeded' }),
+  waitForCommand: async (_id: string, _ms: number, _poll?: number, handle?: any) => {
+    waitHandles.push(handle);
+    if (failNextApplies > 0) { failNextApplies--; return { status: 'failed' }; }
+    return applyFails ? { status: 'failed' } : { status: 'succeeded' };
+  },
 }));
 
 /** Every `sandbox.egress_policy` payload pushed, in order. */
@@ -291,6 +306,7 @@ function reset() {
   for (const k of Object.keys(store)) store[k] = [];
   writes.length = 0; executed.length = 0; audits.length = 0;
   enqueued.length = 0; applyFails = false;
+  waitHandles.length = 0; failNextApplies = 0;
   // A policy that CAN carry a credential: default-deny, with the seeded
   // secret's allow host reachable. Bind refuses anything weaker (see
   // policyGapsForBinding), so a fixture without this would 409 everywhere and
@@ -1372,4 +1388,61 @@ test('a bind the host will not accept attaches nothing, and leaves no dead rule 
   const sbx = store.sandboxes.find((s) => s.id === 'sbx_H1')!;
   expect(sbx.metadata.network.rules).toEqual([]);
   expect(sbx.secretsEpoch).toBe(2);   // bind + undo
+});
+
+// ---------------------------------------------------------------------------
+// The two properties of a FAILED apply that are not about the rows
+// ---------------------------------------------------------------------------
+
+test('a push WAITS on its own transaction, never on the shared pool', async () => {
+  reset();
+  const id = await seedSecret();
+  const r = await post('/bindings', { sandbox_id: 'sbx_H1', secret_id: id, env_name: 'STRIPE_KEY' });
+  expect(r.status).toBe(201);
+
+  // pushEffectivePolicy holds a transaction (it takes the sandbox's policy lock
+  // and keeps it across the host's apply). Polling host_commands on the shared
+  // pool from in there asks for a SECOND connection while the first is still
+  // checked out — so at pool size every connection belongs to a transaction that
+  // cannot finish without acquiring another. That is a circular wait no
+  // statement_timeout can break, and it takes out every handler on the pool.
+  expect(waitHandles.length).toBeGreaterThan(0);
+  for (const h of waitHandles) {
+    expect(h, 'waitForCommand was given no handle — it polled the shared pool').toBeDefined();
+    expect(h.__via).toStartWith('tx');
+  }
+});
+
+test('a bind the host did not answer PUSHES the sandbox back to its previous policy before claiming nothing changed', async () => {
+  reset();
+  const id = await seedSecret();
+  // Only the bind's own apply fails. A failed apply is as likely to be a TIMEOUT
+  // as a refusal — waitForCommand returns null when the CP gives up while the
+  // command stays queued — so the host may install the policy carrying this
+  // binding's placeholder a moment later. Revoking the ROW then leaves the
+  // applied policy pointing at a credential that no longer exists, and the proxy
+  // fails every request to that host CLOSED. The undo therefore re-pushes.
+  failNextApplies = 1;
+  const r = await post('/bindings', { sandbox_id: 'sbx_H1', secret_id: id, env_name: 'STRIPE_KEY' });
+  expect(r.status).toBe(503);
+  const body = await jsonOf(r);
+  expect(body.code).toBe('policy_apply_failed');
+  expect(body.restored).toBe(true);
+
+  // TWO pushes: the bind's, and the compensating one that carries no transform
+  // rule at all because the binding is revoked.
+  expect(pushes().length).toBe(2);
+  expect(lastPush().rules).toEqual([]);
+});
+
+test('when the compensating push ALSO fails, the answer says the policy state is unknown instead of "nothing was attached"', async () => {
+  reset();
+  const id = await seedSecret();
+  applyFails = true;                        // both the apply and the undo's push
+  const r = await post('/bindings', { sandbox_id: 'sbx_H1', secret_id: id, env_name: 'STRIPE_KEY' });
+  expect(r.status).toBe(503);
+  const body = await jsonOf(r);
+  expect(body.restored).toBe(false);
+  // Actionable, because the operator is the only one who can converge it now.
+  expect(body.error).toContain('POST /v1/sandboxes/:id/network');
 });

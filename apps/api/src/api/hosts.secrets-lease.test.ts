@@ -28,6 +28,7 @@ import { SQL, Param, getTableColumns, getTableName } from 'drizzle-orm';
 import { generateKeyPairSync, createPublicKey } from 'node:crypto';
 import { sandboxes, hosts, orgSuspensions } from '../db/schema';
 import { orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../orgSecrets/schema';
+import { SECRETS_UNSUPPORTED_HOST } from '../orgSecrets/lease';
 
 // A live keyring, set BEFORE ./hosts is imported: the lease route 503s without
 // one and nothing below would be reached.
@@ -253,6 +254,10 @@ function reset() {
     lastHeartbeat: new Date(), sealingState: 'none',
     sealingPubkey: null, sealingKid: null, sealingTrustedAt: null,
     sealingSoakUntil: null, sealingSeq: 0,
+    // An agent that advertises the delivery datapath. The heartbeat writes this
+    // column from `secretsV` on every beat; 0 is an un-upgraded host, and the
+    // capability describe below is what proves the gate reads it.
+    secretPolicyV: 1,
   });
   currentAuth = HOST_A;
 }
@@ -712,51 +717,85 @@ describe('last_used_at', () => {
 // Without it GET /v1/sandboxes/:id/secrets can only say "the control plane
 // thinks so" — which is the same answer it would give for a sandbox whose host
 // died an hour ago.
+// It is the HOST'S acknowledgement, not ours. The column used to be advanced
+// for every non-denied item — i.e. the moment the CP sealed a bundle. Sending is
+// not holding: the host still has to open the bundle, verify its key
+// commitment, refuse it on clock skew, prove its applied egress policy carries
+// every placeholder, install it and drop the pre-arm connections, and it can
+// fail or die at any of those. The endpoint reported `armed` while the
+// credential was still answering 503 (observed live at +5 s and +8 s).
 describe('secrets_leased_epoch', () => {
   const marks = () => updates.filter((u) => getTableName(u.table) === getTableName(sandboxes));
 
-  test('a lease records the epoch the host now holds', async () => {
+  test('REGRESSION: sealing a bundle acknowledges NOTHING', async () => {
+    armSealing();
+    bindOneSecret();                                     // secretsEpoch 4, host holds nothing
+    const r = await lease();
+    expect(r.status).toBe(200);
+    // The bundle really was issued...
+    expect((await jsonOf(r)).items[0].status).toBe('ok');
+    // ...and the box is still `arming`, because nothing has said it is armed.
+    // The old code wrote secretsLeasedEpoch=4 right here.
+    expect(marks().length).toBe(0);
+  });
+
+  test('the host asserting the epoch it holds is what records it', async () => {
     armSealing();
     bindOneSecret();
-    expect((await lease()).status).toBe(200);
-    const m = marks();
-    expect(m.length).toBe(1);
-    expect(m[0].values.secretsLeasedEpoch).toBe(4);      // bindOneSecret seeds secretsEpoch 4
+    // `have` is built on the agent from the leases it has actually ARMED, and
+    // the request carrying it is authenticated by the host credential and pinned
+    // to this host id. That is the acknowledgement.
+    expect((await lease({ sandboxIds: ['sbx_1'], have: { sbx_1: 4 } })).status).toBe(200);
+    expect(marks()[0]?.values.secretsLeasedEpoch).toBe(4);
+  });
+
+  test('the steady state does not freeze one epoch behind', async () => {
+    armSealing();
+    bindOneSecret();
+    store.sandboxes[0].secretsEpoch = 5;                 // a bind moved it
+    store.sandboxes[0].secretsLeasedEpoch = 4;
+    // Tick 1: the host still holds 4, so it is handed the 5 bundle and
+    // acknowledges only the 4 it has. Nothing is written (4 is already the mark).
+    expect((await lease({ sandboxIds: ['sbx_1'], have: { sbx_1: 4 } })).status).toBe(200);
+    expect(marks().length).toBe(0);
+    // Tick 2: it has armed 5 and says so.
+    updates.length = 0;
+    expect((await lease({ sandboxIds: ['sbx_1'], have: { sbx_1: 5 } })).status).toBe(200);
+    expect(marks()[0]?.values.secretsLeasedEpoch).toBe(5);
+  });
+
+  test('a host cannot assert an epoch the control plane never issued', async () => {
+    armSealing();
+    bindOneSecret();                                     // secretsEpoch 4
+    // Clamping this to 4 would report `armed` for a set the host does not hold —
+    // it is being handed it in this very response.
+    expect((await lease({ sandboxIds: ['sbx_1'], have: { sbx_1: 99 } })).status).toBe(200);
+    expect(marks().length).toBe(0);
   });
 
   test('a steady-state re-lease writes NOTHING — the mark only moves when it changes', async () => {
     armSealing();
     bindOneSecret();
     store.sandboxes[0].secretsLeasedEpoch = 4;           // already acknowledged
-    expect((await lease()).status).toBe(200);
+    expect((await lease({ sandboxIds: ['sbx_1'], have: { sbx_1: 4 } })).status).toBe(200);
     // A host re-leases every sandbox it holds roughly every 15s. An
     // unconditional write here is a per-sandbox UPDATE storm on the hot path for
     // a column that moves once per bind.
     expect(marks().length).toBe(0);
   });
 
-  test('`unchanged` acknowledges too — it is the steady state, not a no-op', async () => {
-    armSealing();
-    bindOneSecret();
-    // The host asserts the epoch it already holds and the CP agrees. That IS the
-    // acknowledgement; excluding it would leave the column one epoch behind
-    // forever, because the very next poll is `unchanged`.
-    expect((await lease({ sandboxIds: ['sbx_1'], have: { sbx_1: 4 } })).status).toBe(200);
-    expect(marks()[0]?.values.secretsLeasedEpoch).toBe(4);
-  });
-
   test('a denied sandbox acknowledges nothing', async () => {
     armSealing();
     bindOneSecret();
     store.sandboxes[0].hostId = 'host_OTHER';
-    expect((await lease()).status).toBe(200);
+    expect((await lease({ sandboxIds: ['sbx_1'], have: { sbx_1: 4 } })).status).toBe(200);
     expect(marks().length).toBe(0);
   });
 
   test('the WHERE keeps the mark monotone, so a stale lease cannot walk it backwards', async () => {
     armSealing();
     bindOneSecret();
-    await lease();
+    await lease({ sandboxIds: ['sbx_1'], have: { sbx_1: 4 } });
     const params: any[] = [];
     const seen = new Set<any>();
     const walk = (n: any) => {
@@ -771,5 +810,48 @@ describe('secrets_leased_epoch', () => {
     // database at write time.
     expect(params).toContain('sbx_1');
     expect(params).toContain(4);
+  });
+});
+
+// ===========================================================================
+// 7. a host that cannot DELIVER a credential is never sealed one
+// ===========================================================================
+//
+// The placement gate was netPolicyV >= 2 and nothing else, which every host in
+// the fleet satisfies — a transform rule is a v2 policy feature. A host whose
+// binary predates the secrets datapath therefore accepted a placeholder-bearing
+// rule, applied it, reported success, and put the literal `pt_secret_…` on the
+// wire. hosts.secret_policy_v is the separate advertisement that answers "can
+// this host substitute at all", and the lease route is its last line.
+describe('secrets capability', () => {
+  test('an un-upgraded host is refused before anything is sealed', async () => {
+    armSealing();
+    bindOneSecret();
+    store.hosts[0].secretPolicyV = 0;                    // an agent with no datapath
+    const r = await lease();
+    expect(r.status).toBe(423);
+    const body = await jsonOf(r);
+    expect(body.error).toMatch(/secretsV/);
+    expect(body.code).toBe(SECRETS_UNSUPPORTED_HOST);    // the same code a refused create/bind answers
+    expect(body.items).toBeUndefined();                  // no bundle, no unchanged, nothing
+  });
+
+  test('423 and not 403/410 — the agent zeroizes the whole host on those', async () => {
+    armSealing();
+    bindOneSecret();
+    for (const v of [undefined, null, 0]) {
+      store.hosts[0].secretPolicyV = v;
+      const r = await lease();
+      expect(r.status).toBe(423);
+    }
+  });
+
+  test('an advertising host still leases — the gate is not a blanket refusal', async () => {
+    armSealing();
+    bindOneSecret();
+    store.hosts[0].secretPolicyV = 1;
+    const r = await lease();
+    expect(r.status).toBe(200);
+    expect((await jsonOf(r)).items[0].status).toBe('ok');
   });
 });

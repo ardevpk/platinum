@@ -226,7 +226,7 @@ curl $PT_API_URL/v1/sandboxes/$SBX/secrets -H "Authorization: Bearer $PT_TOKEN"
 
 ## Choose the allowed hosts
 
-> **The allowlist is the security boundary.** A sandbox can use a secret against any host in `allow`, and cannot read it — but a host that the sandbox can both write to and read back is equivalent to publishing the credential. Code in the sandbox can send the credential to an allowlisted object store and retrieve it from outside. Allowlist only hosts that consume the credential.
+> **The allowlist is the security boundary.** A sandbox can use a secret against any host in `allow`, and is never given the value — but a host that the sandbox can both write to and read back is equivalent to publishing the credential. Code in the sandbox can send the credential to an allowlisted object store and retrieve it from outside. Allowlist only hosts that consume the credential.
 
 Wildcards are refused. `*.s3.amazonaws.com`, `*.r2.dev` and `*.pages.dev` each name a space of hosts an attacker can register in or write to, so `allow` takes exact names only.
 
@@ -305,11 +305,13 @@ The panel reports a control plane that has no secrets keyring. Every route answe
 
 ## Know what is and isn't protected
 
-The guest cannot read the value. Everything below follows from that being the only claim.
+Platinum never provisions the credential into the sandbox. No environment variable, no file, no placeholder — nothing in the guest holds it, and no endpoint returns it at any scope. A binding grants narrowly scoped authority to make approved requests; it does not grant access to the credential itself. That is the guarantee, and it is worth stating plainly.
+
+It is not the stronger claim that the sandbox can never read the value. A host you allowlist that will echo the value back can still reveal it, and code in the sandbox can ask it to. That is why the allowlist is the security boundary and response scrubbing is only a tripwire. Everything below follows from that being the claim.
 
 | Property | What actually happens |
 |---|---|
-| HTTPS only | A transform on port 80 is refused with `426 Upgrade Required`. The request is never sent unarmed, and the value never crosses a plaintext connection. |
+| HTTPS only | The value is written on port 443 only. A transform rule carrying a secret is refused on port 80 with `426 Upgrade Required`: the request is not sent, and the value never crosses a plaintext connection. A [rule of your own static header values](networking.md#add-headers-to-outbound-requests), carrying no secret, still applies on either port. |
 | Headers only | The value goes into the headers you name. There is no substitution in a request body, a query string, or a URL path. |
 | Set, not appended | A header the guest already set is overwritten on the way out. That is what makes the dummy-key idiom work, and it means a guest cannot smuggle a second value into the same header. |
 | Unlimited use | A bound sandbox can spend the credential as often as it likes against any allowed host. That is what binding means, and no quota changes it. |

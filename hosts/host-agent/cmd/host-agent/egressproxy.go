@@ -621,9 +621,12 @@ func handleProxyConn(c net.Conn) {
 //
 // ── port ────────────────────────────────────────────────────────────────────
 // Only :443. substituteRequest refuses to resolve a placeholder on any other
-// port and pumpHTTP answers a transform on :80 with a 426, so no credential can
-// reach a plaintext destination — which makes hygiene there pure collateral
-// damage. host == "" is the unnamed destination handleTLS refuses outright.
+// port, and pumpHTTP answers a PLACEHOLDER-CARRYING transform on :80 with a 426
+// before it applies anything, so no credential can reach a plaintext
+// destination — which makes hygiene there pure collateral damage. (A transform
+// of ordinary static values on :80 still applies, as it always has; it carries
+// no credential, so it is none of this predicate's business.) host == "" is the
+// unnamed destination handleTLS refuses outright.
 func credentialDest(ruleCarriesPlaceholder bool, armed *armedSet, host string, port int) bool {
 	if port != 443 || host == "" {
 		return false
@@ -970,19 +973,52 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		if pinnedHost == "" {
 			headers = ent.policy.RuleFor(host)
 		}
+		// headerCarries is the marker for "a credential would go out on this
+		// request". Hoisted above the plaintext guard because that guard is the
+		// first of the three decisions taken off it — the 426 here, the health
+		// gate below, and hygiene — and all three have to read the same bit from
+		// the same rule.
+		headerCarries := transformCarriesPlaceholder(headers)
 		// A transform rule is written onto the connection to the ORIGIN, and on
-		// :80 that connection is plaintext: anything Set here would leave the
-		// header value in the clear. There is no marker in the data model for
-		// "this header is a credential" -- every value is opaque bytes from a
-		// Rule -- so the only safe test is port, not content: refuse the whole
-		// transform rather than guess at which values are sensitive and fail
-		// open on the ones a classifier didn't recognise. handleTLS is the only
-		// caller that ever passes port 443, so this can never fire on a
+		// :80 that connection is plaintext: anything Set here leaves the header
+		// value in the clear. What must not leave that way is a CREDENTIAL, and
+		// the data model now says which values are one — a placeholder in the
+		// rule is the control plane's own statement that this header resolves to
+		// a secret. So the test is the marker, not "is there a rule at all".
+		//
+		// Refusing EVERY rule on :80 was the wrong shape of caution. Applying a
+		// tenant's transform of ordinary static header values on a plaintext
+		// connection is a feature this proxy has always had; those values are
+		// already readable back from GET /v1/sandboxes/$ID/network, the tenant
+		// chose both the value and the port, and org secrets arriving is no
+		// reason to withdraw it from the rules that carry none. A blanket refusal
+		// broke working sandboxes to protect a credential that, by the marker,
+		// was not there.
+		//
+		// The direction that must not soften: a PLACEHOLDER-carrying rule on :80
+		// stays refused. That is a real credential and a cleartext wire, and the
+		// guest gets a coherent 426 instead of a request delivered bare to an
+		// origin that will log the credential-less failure. Note this is defence
+		// in depth and not the only gate — substituteRequest independently
+		// returns (0,0) on `port != 443` (and again on the empty pinnedHost that
+		// every non-443 caller passes), so no credential can be resolved onto a
+		// plaintext request even if this branch were deleted. What the 426 adds
+		// is keeping the placeholder itself off the clear wire and refusing
+		// rather than silently sending a request that cannot work. handleTLS is
+		// the only caller that ever passes port 443, so this can never fire on a
 		// connection that actually terminated TLS.
-		if len(headers) > 0 && port != 443 {
+		//
+		// The status code now distinguishes "this host has a secret" from "this
+		// host has a plain rule", and the message says so in as many words. That
+		// is not a new disclosure: the guest's own `sandbox:<id>` key may list
+		// what is attached, and on :443 a credential destination is terminated
+		// while every other host is spliced — a far louder signal than a 426.
+		// Naming it is worth more to the tenant debugging a rule than the bit is
+		// worth to a guest that already has it.
+		if headerCarries && port != 443 {
 			proxyLog(ent, "transform-refused-plaintext", host, dst, req.Method+" "+req.URL.Path)
 			writeProxyError(bw, http.StatusUpgradeRequired,
-				fmt.Sprintf("egress to %q is blocked: this sandbox's policy configures a request transform for this host, and transforms require HTTPS", host))
+				fmt.Sprintf("egress to %q is blocked: this sandbox's policy puts a secret in a request header for this host, and that requires HTTPS", host))
 			// Keep the connection open, same as a policy deny: a later request on
 			// this connection may target a host with no transform at all.
 			if !drainAndContinue(req) {
@@ -1007,14 +1043,14 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		// request bare, i.e. sending everything about it to a destination that
 		// will log the credential-less failure.
 		//
-		// headerCarries is passed IN rather than re-derived inside
-		// secretsBlocked: it is a property of the rule for THIS request, and the
-		// store knows nothing about it.
+		// headerCarries (computed above the plaintext guard, which reads the same
+		// bit) is passed IN rather than re-derived inside secretsBlocked: it is a
+		// property of the rule for THIS request, and the store knows nothing
+		// about it.
 		//
 		// `why` is for THIS host's log only. "your lease expired" and "your host
 		// is still rehydrating" are different facts about the platform, and a
 		// guest that can tell them apart can time an attack against the window.
-		headerCarries := transformCarriesPlaceholder(headers)
 		if headerCarries || secretsArmed(ent.sandboxID) {
 			if blocked, why := secretsBlocked(ent.sandboxID, headerCarries); blocked {
 				secretLog("refusing %s %s: %s", ent.sandboxID, host, why)

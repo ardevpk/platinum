@@ -524,21 +524,16 @@ export function openSecret(envelope: SecretEnvelopeV2, ctx: SecretCtx): string {
  * Re-wrap an existing envelope under the CURRENT active kid, same ctx.
  * Returns null when the row is already on the active kid.
  *
- * ── NO WALKER EXISTS. KEY ROTATION IS NOT DEPLOYABLE TODAY. ────────────────
- * This function has no call site outside its own test. The design it belongs to
- * is a batch that walks org_secret_versions behind the optimistic fence
+ * ── The walker ────────────────────────────────────────────────────────────
+ * ./rewrap.ts drives this over org_secret_versions behind the optimistic fence
  * documented on that table (`WHERE secret_id=$1 AND gen=$2 AND
- * value_enc->>'c' = $oldC`, so a concurrent write is never clobbered) — and
- * that batch has not been written.
+ * value_enc->>'c' = $oldC`, so a concurrent write is never clobbered), resumably
+ * and in batches. `bun scripts/rewrap-secrets.ts --status` reports how many
+ * stored values are still on a non-active kid: while that is above zero,
+ * removing that kid breaks exactly that many secrets.
  *
- * The consequence is stated here rather than left implied, because the failure
- * mode is silent and fleet-wide: an operator who "rotates" by setting a new
- * active kid and REMOVING the old key gets openSecret throwing for every row
- * still on the old kid, the lease dropping those bindings, and every bound
- * sandbox 503ing on its next credentialed request. Until a walker ships, the
- * only safe rotation is ADDITIVE — add the new key, point
- * PT_SECRETS_ACTIVE_KID at it, and KEEP every old key in the ring, because
- * every old ciphertext still needs it.
+ * A rewrap is invisible to a host — same plaintext, same gen, same routing,
+ * same placeholder — so it runs against a live fleet without re-leasing.
  */
 export function rewrapSecret(envelope: SecretEnvelopeV2, ctx: SecretCtx): SecretEnvelopeV2 | null {
   const { activeKid } = loadKeyring();

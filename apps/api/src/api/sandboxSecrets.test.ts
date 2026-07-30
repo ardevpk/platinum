@@ -99,12 +99,21 @@ const DEFAULTS: Record<string, Row> = {
 let execQueue: any[][] = [];
 const enqueued: Array<{ hostId: string; sandboxId?: string | null; op: string; payload: any }> = [];
 let applyFails = false;
+/** How many of the next applies answer 'failed' regardless of `applyFails`. Lets
+ *  a test fail the FIRST push and let the compensating one land — the only way
+ *  to tell "the previous set was restored" apart from "we said so". */
+let failNextApplies = 0;
+/** Every SELECT … FOR UPDATE the handlers issued: {table, via}. A resolve that
+ *  a binding INSERT is about to act on must hold the row, and "did it lock?" is
+ *  not observable from the rows themselves. */
+const locks: Array<{ table: string; via: string }> = [];
 
 function makeHandle(via: string) {
   const select = (proj?: any) => {
     const st: any = { proj, table: null, where: null, limit: Infinity, order: null };
     const run = async () => {
       const name = getTableName(st.table);
+      if (st.locked) locks.push({ table: name, via });
       let rows = (store[name] ?? []).filter((r) => evalWhere(st.where, r));
       if (st.limit !== Infinity) rows = rows.slice(0, st.limit);
       if (!st.proj) return rows.map((r) => ({ ...r }));
@@ -122,7 +131,7 @@ function makeHandle(via: string) {
       limit(n: number) { st.limit = n; return b; },
       orderBy(...a: any[]) { st.order = a[0]; return b; },
       offset() { return b; },
-      for() { return b; },
+      for(strength?: string) { st.locked = strength ?? 'update'; return b; },
       then(res: any, rej: any) { return run().then(res, rej); },
       catch(rej: any) { return run().catch(rej); },
     };
@@ -176,9 +185,19 @@ const snapshot = () => Object.fromEntries(Object.entries(store).map(([k, v]) => 
 const restore = (s: any) => { for (const k of Object.keys(store)) store[k] = s[k] ?? []; };
 
 let txSeq = 0;
+/** Runs ONCE, at the start of the next transaction, and then clears itself.
+ *
+ *  That instant is exactly the window this file has to be able to reach: the
+ *  create path validates its `secrets:` set BEFORE the transaction opens (so a
+ *  bad request never builds a template or reserves capacity), and binds INSIDE
+ *  it. A concurrent DELETE /v1/secrets/:id or routing PATCH committing in
+ *  between is what produces a billed, running sandbox bound to a credential that
+ *  is gone — and it is not reachable from a test any other way. */
+let beforeNextTx: (() => void) | null = null;
 const dbFake: any = {
   ...makeHandle('db'),
   transaction: async (fn: any) => {
+    const hook = beforeNextTx; beforeNextTx = null; hook?.();
     const before = snapshot();
     try { return await fn(makeHandle(`tx${++txSeq}`)); } catch (e) { restore(before); throw e; }
   },
@@ -201,7 +220,10 @@ mock.module('../hostCommandPolicy', () => ({
 const actualHelpers = await import('./_helpers');
 mock.module('./_helpers', () => ({
   ...actualHelpers,                       // orgScope must stay REAL: it is the tenant boundary
-  waitForCommand: async () => (applyFails ? { status: 'failed' } : { status: 'succeeded', result: { v: 2 } }),
+  waitForCommand: async () => {
+    if (failNextApplies > 0) { failNextApplies--; return { status: 'failed' }; }
+    return applyFails ? { status: 'failed' } : { status: 'succeeded', result: { v: 2 } };
+  },
 }));
 mock.module('../billingGate', () => ({
   creditGateBlockReason: async () => null, creditGateBlocked: async () => false, billingEnforcedFor: async () => false,
@@ -265,6 +287,7 @@ const SEC = (over: Row = {}) => ({
 function reset() {
   for (const k of Object.keys(store)) store[k] = [];
   enqueued.length = 0; audits.length = 0; applyFails = false;
+  failNextApplies = 0; locks.length = 0; beforeNextTx = null;
   // The raw execute()s the create path runs, in order. Advisory locks are
   // answered by the fake itself and never consume the queue.
   execQueue = [[{ inflight: 0 }], [{ cpu: 0, ram_mb: 0, disk_gb: 0 }], [{ present: false }]];
@@ -274,7 +297,10 @@ function reset() {
     hostId: null, manifestS3Key: null, totalSizeBytes: null, region: null,
     defaultCpu: null, defaultRamMb: null, defaultDiskGb: null, lastUsedAt: null,
   });
-  store.hosts.push({ id: 'host_1', region: 'fr-par', metadata: { netPolicyV: 2 } });
+  // secretPolicyV: 1 is REQUIRED, not decoration. netPolicyV 2 alone describes a
+  // host that understands transform rules but has no substitution layer — it
+  // would apply the rule verbatim and put the literal placeholder on the wire.
+  store.hosts.push({ id: 'host_1', region: 'fr-par', metadata: { netPolicyV: 2 }, secretPolicyV: 1 });
   store.sandboxes.push({
     id: 'sbx_A', orgId: ORG, name: null, state: 'running', hostId: 'host_1', deletedAt: null,
     secretsEpoch: 0, secretsLeasedEpoch: 0, metadata: { network: structuredClone(CARRYING) },
@@ -417,6 +443,56 @@ test('a host that REFUSES the policy restores the previous set and answers 503',
   // A caller must never hold a set the datapath is not carrying.
   expect(bindings().length).toBe(1);
   expect(bindings()[0].id).toBe(kept);
+});
+
+test('an apply the host did not answer re-PUSHES the restored set, and only then says it is still in force', async () => {
+  as(OWNER);
+  await req('PUT', '/sbx_A/secrets', { secrets: ['stripe'] });
+  const keptPlaceholder = bindings()[0].placeholder;
+  store.org_secrets.push(SEC({ id: 'sec_00000000000000000000000002', name: 'openai', allow: ['api.openai.com'] }));
+  enqueued.length = 0;
+
+  // ONLY the new set's apply fails. A failed apply is as likely to be a TIMEOUT
+  // as a refusal (waitForCommand returns null when the CP gives up, while the
+  // command stays queued), so the host may install the new policy a moment
+  // later — carrying placeholders for bindings this rollback has just revoked,
+  // which the proxy answers by failing every request to those hosts CLOSED.
+  // Restoring the ROWS is therefore only half a rollback.
+  failNextApplies = 1;
+  const r = await req('PUT', '/sbx_A/secrets', { secrets: ['openai'] });
+  expect(r.status).toBe(503);
+  const body = await jsonOf(r);
+  expect(body.code).toBe('policy_apply_failed');
+  expect(body.restored).toBe(true);
+
+  const pushes = enqueued.filter((e) => e.op === 'sandbox.egress_policy');
+  expect(pushes.length).toBe(2);                       // the failed one, then the compensating one
+  expect(pushes[1].payload.rules).toEqual([
+    { host: 'api.stripe.com', headers: { authorization: keptPlaceholder } },
+  ]);
+});
+
+test('when the compensating push also fails, the 503 says the policy state is UNKNOWN rather than claiming a rollback', async () => {
+  as(OWNER);
+  await req('PUT', '/sbx_A/secrets', { secrets: ['stripe'] });
+  store.org_secrets.push(SEC({ id: 'sec_00000000000000000000000002', name: 'openai', allow: ['api.openai.com'] }));
+
+  applyFails = true;
+  const body = await jsonOf(await req('PUT', '/sbx_A/secrets', { secrets: ['openai'] }));
+  expect(body.restored).toBe(false);
+  // Actionable: the operator is the only one who can converge it from here.
+  expect(body.error).toContain('POST /v1/sandboxes/:id/network');
+  expect(audits.filter((a) => a.action === 'sandbox.secrets.replace').pop()!.metadata!.restored).toBe(false);
+});
+
+test('PUT resolves the secrets it is about to bind under FOR UPDATE', async () => {
+  as(OWNER);
+  await req('PUT', '/sbx_A/secrets', { secrets: ['stripe'] });
+  // Without the row lock, a DELETE /v1/secrets/:id (which erases the ciphertext)
+  // or a routing PATCH (which rewraps) can commit between this resolve and the
+  // INSERT that binds it, and the sandbox ends up attached to a credential that
+  // cannot be leased.
+  expect(locks.some((l) => l.table === 'org_secrets' && l.via.startsWith('tx'))).toBe(true);
 });
 
 // ---------------------------------------------------------------------------
@@ -674,11 +750,103 @@ test('create refuses a set with a duplicate secret or a duplicate alias', async 
   expect(store.sandbox_secret_bindings.length).toBe(0);
 });
 
+// ---------------------------------------------------------------------------
+// 6. DELETE /v1/sandboxes/:id — the box goes, its bindings go with it
+// ---------------------------------------------------------------------------
+
+test('deleting a sandbox revokes its live bindings and bumps the epoch, in the delete transaction', async () => {
+  as(OWNER);
+  await req('PUT', '/sbx_A/secrets', { secrets: ['stripe'] });
+  expect(bindings().length).toBe(1);
+  const epoch = sbxA().secretsEpoch;
+
+  const r = await req('DELETE', '/sbx_A');
+  expect(r.status, JSON.stringify(await r.clone().json())).toBe(200);
+
+  // A binding is "this sandbox may spend this secret", and a deleted sandbox may
+  // spend nothing. Left live, the rows stay the set every other query treats as
+  // reality: the epoch fan-out for a rotation or a secret delete
+  // (liveBindingSandboxIds) hands back dead ids, the inventory on
+  // GET /v1/secrets/:id lists the credential as attached to a box that does not
+  // exist, and the (sandbox, env_name) unique index keeps the alias claimed.
+  expect(bindings().length).toBe(0);
+  expect(store.sandbox_secret_bindings[0].revokedAt).toBeInstanceOf(Date);
+  // Revoke and epoch move together, exactly as every other revoke path does it.
+  expect(sbxA().secretsEpoch).toBe(epoch + 1);
+});
+
+test('deleting a sandbox that never held a binding writes nothing extra', async () => {
+  as(OWNER);
+  const epoch = sbxA().secretsEpoch;
+  expect((await req('DELETE', '/sbx_A')).status).toBe(200);
+  expect(store.sandbox_secret_bindings.length).toBe(0);
+  // No bindings, no bump: the epoch is what makes a host re-lease, and moving it
+  // for a box that has nothing to lease is work every host would do for nothing.
+  expect(sbxA().secretsEpoch).toBe(epoch);
+});
+
 test('create refuses more than the per-sandbox binding cap', async () => {
   as(OWNER);
   const r = await create({ secrets: Array.from({ length: 17 }, (_, i) => `s${i}`) });
   expect(r.status).toBe(400);
   expect((await jsonOf(r)).code).toBe('binding_limit');
+});
+
+// ── THE WINDOW BETWEEN VALIDATION AND THE BINDING INSERT ────────────────────
+// The pre-check runs before the transaction (so a bad request never builds a
+// template or reserves capacity), and it CANNOT be the decision: a delete or a
+// routing edit committing after it produces a billed, running sandbox bound to a
+// credential that is gone or that the derive can no longer place — the exact
+// failure attach-at-create exists to prevent. `beforeNextTx` fires in that gap.
+
+test('a secret DELETED between the create pre-check and the binding INSERT fails the create outright', async () => {
+  as(OWNER);
+  const before = store.sandboxes.length;
+  beforeNextTx = () => { store.org_secrets.find((s) => s.name === 'stripe')!.deletedAt = new Date(); };
+
+  const r = await create({ secrets: ['stripe'] });
+  expect(r.status).toBe(404);
+  expect((await jsonOf(r)).code).toBe('secret_not_found');
+  // Nothing survives: the refusal throws inside the transaction, so the sandbox
+  // row, its bindings and the create command all roll back together.
+  expect(store.sandbox_secret_bindings.length).toBe(0);
+  expect(store.sandboxes.length).toBe(before);
+  expect(createCmd()).toBeUndefined();
+  // And the authoritative resolve held the row while it decided.
+  expect(locks.some((l) => l.table === 'org_secrets' && l.via.startsWith('tx'))).toBe(true);
+});
+
+test('a ROUTING EDIT in the same window fails the create too — the header it was validated against is gone', async () => {
+  as(OWNER);
+  beforeNextTx = () => { store.org_secrets.find((s) => s.name === 'stripe')!.headers = ['authorization']; };
+
+  // `x-api-key` is permitted when the pre-check reads the row and is not by the
+  // time the binding is written. Binding it anyway would attach a credential
+  // whose AAD does not authorize the header the transform would write it into.
+  const r = await create({ secrets: [{ secret: 'stripe', header: 'x-api-key' }] });
+  expect(r.status).toBe(400);
+  expect((await jsonOf(r)).code).toBe('header_not_permitted');
+  expect(store.sandbox_secret_bindings.length).toBe(0);
+  expect(createCmd()).toBeUndefined();
+});
+
+test('a routing edit that makes two requested secrets COLLIDE in the window fails the create', async () => {
+  store.org_secrets.push(SEC({
+    id: 'sec_00000000000000000000000002', name: 'other',
+    allow: ['api.openai.com'], headers: ['authorization'],
+  }));
+  store.org_secrets.find((s) => s.name === 'stripe')!.headers = ['authorization'];
+  as(OWNER);
+  // Different hosts at validation time, so both are placeable. Then `other` is
+  // widened onto api.stripe.com, where `authorization` is already claimed — a
+  // policy the host would refuse WHOLESALE, failing every later start of the box.
+  beforeNextTx = () => { store.org_secrets.find((s) => s.name === 'other')!.allow = ['api.stripe.com']; };
+
+  const r = await create({ secrets: ['stripe', 'other'] });
+  expect(r.status).toBe(409);
+  expect((await jsonOf(r)).code).toBe('header_already_bound');
+  expect(store.sandbox_secret_bindings.length).toBe(0);
+  expect(createCmd()).toBeUndefined();
 });
 
 test('create refuses two secrets that would compete for the same header on the same host', async () => {
@@ -693,4 +861,60 @@ test('create refuses two secrets that would compete for the same header on the s
   expect((await jsonOf(r)).code).toBe('header_already_bound');
   expect(store.sandbox_secret_bindings.length).toBe(0);
   expect(enqueued).toEqual([]);
+});
+
+// ── the host capability gate ─────────────────────────────────────────────────
+//
+// netPolicyV cannot answer "may this host hold a credential". A secret rides an
+// ordinary v2 transform rule, so a host that predates the secrets datapath
+// still satisfies netPolicyV >= 2 — and applies the rule verbatim, putting the
+// literal `pt_secret_…` placeholder on the tenant's outbound request. These pin
+// the separate signal that stops it.
+
+test('binding is REFUSED on a host that has no credential substitution layer', async () => {
+  as(OWNER);
+  // Same host, same netPolicyV — only the secrets datapath is missing.
+  store.hosts[0].secretPolicyV = 0;
+
+  const r = await req('PUT', '/sbx_A/secrets', { secrets: ['stripe'] });
+  expect(r.status).toBe(409);
+  const body = await r.json() as any;
+  expect(body.code).toBe('secrets_unsupported_host');
+  expect(body.host_id).toBe('host_1');
+
+  // and nothing was written: no binding, no epoch bump
+  expect(bindings()).toHaveLength(0);
+});
+
+test('a host that dropped back to secretPolicyV 0 cannot be bound to again', async () => {
+  as(OWNER);
+  store.org_secrets.push(SEC({ id: 'sec_00000000000000000000000002', name: 'openai', allow: ['api.openai.com'] }));
+  expect((await req('PUT', '/sbx_A/secrets', { secrets: ['stripe'] })).status).toBe(200);
+
+  // Rollback: the agent is downgraded, the heartbeat rewrites the column to 0.
+  store.hosts[0].secretPolicyV = 0;
+
+  const r = await req('PUT', '/sbx_A/secrets', { secrets: ['stripe', 'openai'] });
+  expect(r.status).toBe(409);
+  expect((await r.json() as any).code).toBe('secrets_unsupported_host');
+});
+
+test('DETACHING is always allowed, even on a host that cannot carry secrets', async () => {
+  as(OWNER);
+  expect((await req('PUT', '/sbx_A/secrets', { secrets: ['stripe'] })).status).toBe(200);
+  store.hosts[0].secretPolicyV = 0;
+
+  // Removing a credential from an incapable host must never be blocked — that
+  // would strand the very binding the gate exists to prevent.
+  const r = await req('DELETE', '/sbx_A/secrets/stripe');
+  expect(r.status).toBe(200);
+  expect(bindings()).toHaveLength(0);
+});
+
+test('an unbound sandbox on an incapable host is untouched (PUT [] still works)', async () => {
+  as(OWNER);
+  store.hosts[0].secretPolicyV = 0;
+  // No specs → nothing to strand → the gate must not fire.
+  const r = await req('PUT', '/sbx_A/secrets', { secrets: [] });
+  expect(r.status).toBe(200);
 });

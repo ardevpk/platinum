@@ -7642,14 +7642,7 @@ function Secrets({ api, me, authedAt }) {
   };
 
   return h(React.Fragment, null,
-    h('div', { className: 'flex items-center justify-between gap-4 mb-4' },
-      // Permanent, not a tooltip and not buried in a drawer: this is the single
-      // most consequential fact about the feature, and the one a user will
-      // otherwise discover during an incident.
-      h('div', { className: 'text-[12px] text-zinc-500' },
-        'A stored value is never shown again — not by this page, the API, the SDK or the CLI. ',
-        h('span', { className: 'text-zinc-400' }, 'Lost a value? Rotate it.'),
-      ),
+    h('div', { className: 'flex items-center justify-end gap-4 mb-4' },
       canManage && !unavailable && h('button', {
         onClick: () => setCreateOpen(true),
         className: 'btn-primary shrink-0',
@@ -7725,13 +7718,11 @@ function Secrets({ api, me, authedAt }) {
       ),
     ),
 
-    // What the two columns people misread actually mean.
-    rows != null && rows.length > 0 && h('div', { className: 'text-[11px] text-zinc-600 mt-2 leading-relaxed' },
-      h('div', null, 'gen is the generation of the stored value — a rotation or a routing edit bumps it, and bindings follow it without being recreated.'),
-      h('div', null, 'last used is stamped when a host leases the credential. A dash means no lease has been recorded, which is not the same as unused.'),
-      truncated && h('div', { className: 'text-zinc-500 mt-1' },
-        `Showing the newest ${rows.length} of ${total}. Page the rest with GET /v1/secrets?cursor=…`),
-    ),
+    // Only the pagination note survives here: it is the one line that tells the
+    // reader something the table cannot show them. Column meanings belong in
+    // the column, not in a paragraph underneath it.
+    truncated && h('div', { className: 'text-[11px] text-zinc-600 mt-2' },
+      `Newest ${rows?.length ?? 0} of ${total}.`),
     !canManage && rows != null && !unavailable && h('div', { className: 'text-[11px] text-zinc-600 mt-2' },
       'You can read this inventory. Creating, editing, rotating, deleting and binding are owner/admin only.'),
 
@@ -7802,7 +7793,7 @@ function SecretCreateDrawer({ api, onClose, onDone }) {
       h('button', { className: 'btn-primary', onClick: submit, disabled: !ready || busy }, busy ? 'Storing…' : 'Store secret'),
     ),
   },
-    h(Field, { label: 'Name', hint: 'Lowercase, unique in this organization. The name is how the SDK and CLI refer to the secret; it is reusable after a delete.' },
+    h(Field, { label: 'Name', hint: 'Lowercase, unique in your org.' },
       h('input', {
         className: 'input w-full font-mono' + (nameProblem ? ' input-error' : ''),
         value: name, autoFocus: true, placeholder: 'stripe-live', spellCheck: false,
@@ -7814,9 +7805,8 @@ function SecretCreateDrawer({ api, onClose, onDone }) {
     ),
 
     h(Callout, { tone: 'warn', title: 'Stored once, never returned' },
-      'No endpoint, SDK method, CLI command or page in this dashboard gives this value back — at any role, including a platform admin’s. ',
-      'Reads return metadata only. If you lose it, rotate the secret with a new one.'),
-    h(Field, { label: 'Value', className: 'mt-5', hint: 'Paste the finished header value. For Basic auth store "Basic " + base64(user:pass) — the proxy matches bytes, so a value assembled at request time is never the value that goes out.' },
+      'Nothing reads it back — rotate if you lose it.'),
+    h(Field, { label: 'Value', className: 'mt-5', hint: 'The finished header value, e.g. Bearer sk_live_… — for Basic, "Basic " + base64(user:pass).' },
       h('input', {
         // No reveal toggle, deliberately: this field exists to accept a value,
         // never to display one, and a control that unmasks it here teaches the
@@ -7829,19 +7819,17 @@ function SecretCreateDrawer({ api, onClose, onDone }) {
       valueProblem && h('div', { className: 'text-[12px] text-red-400 mt-1.5' }, valueProblem),
     ),
 
-    h(Field, { label: 'Sent to', hint: 'Exact hostnames the value may be sent to. Wildcards are refused.' },
+    h(Field, { label: 'Sent to', hint: 'Exact hostnames. No wildcards.' },
       h(EntryChips, { items: allow, onChange: setAllow, allow: 'host', disabled: busy, placeholder: 'api.stripe.com' }),
       allowProblems.length > 0 && h('div', { className: 'text-[12px] text-red-400 mt-1.5 space-y-0.5' },
         allowProblems.slice(0, 4).map((p, i) => h('div', { key: i }, p))),
-      // The allowlist IS the boundary, so the trap gets said out loud where the
-      // list is typed rather than in a doc the user may never open.
-      h('div', { className: 'text-[12px] text-zinc-500 mt-2 leading-relaxed' },
-        'A sandbox cannot read this value, but it can send it anywhere on this list. ',
-        'A host the sandbox can both write to and read back — an object store, a paste service, anything you control — is the credential published. ',
-        'List only hosts that consume it.'),
+      // The allowlist IS the boundary, so the trap gets a line where the list is
+      // typed rather than in a doc nobody opens. One sentence, not three.
+      h('div', { className: 'text-[12px] text-zinc-500 mt-2' },
+        'List only hosts that consume it — anything the sandbox can also read back publishes the credential.'),
     ),
 
-    h(Field, { label: 'In header', hint: 'Request headers the value may be written into. Nothing is substituted in a body, a query string or a path.' },
+    h(Field, { label: 'In header', hint: 'Headers only — never a body, query or path.' },
       h(EntryChips, { items: headers, onChange: setHeaders, allow: 'header', disabled: busy, placeholder: 'authorization' }),
       headerProblems.length > 0 && h('div', { className: 'text-[12px] text-red-400 mt-1.5 space-y-0.5' },
         headerProblems.slice(0, 4).map((p, i) => h('div', { key: i }, p))),
@@ -7856,11 +7844,10 @@ function SecretCreateDrawer({ api, onClose, onDone }) {
         onEcho === 'block'
           ? 'A response on a bound sandbox containing the value is refused with 502.'
           : 'A response on a bound sandbox has the matching bytes replaced before the guest sees them.',
-        ' Either way this is a tripwire, not a defence: any encoding defeats a byte-for-byte scan. ',
-        'Treat an echo alarm as a sign the host is not the one you meant to allow.'),
+        ' A tripwire, not a defence — any encoding defeats a byte scan.'),
     ),
 
-    h(Field, { label: 'Description', className: 'mb-0', hint: 'Optional. Who owns this credential, and where it came from.' },
+    h(Field, { label: 'Description', className: 'mb-0', hint: 'Optional.' },
       h('input', {
         className: 'input w-full', value: description, maxLength: SECRET_MAX_DESC,
         placeholder: 'Live Stripe key — owned by payments',
@@ -8033,7 +8020,7 @@ function SecretRotateDrawer({ api, secret, onClose, onDone }) {
       n == null ? 'each bound sandbox' : (n === 1 ? 'the 1 bound sandbox' : `all ${n} bound sandboxes`),
       ' picks the new value up on its next request. Nothing is recreated and nothing restarts.'),
 
-    h(Field, { label: 'New value', className: 'mt-5', hint: 'The old value stops being served as soon as each host re-leases, within seconds. Revoke it at its provider too.' },
+    h(Field, { label: 'New value', className: 'mt-5', hint: 'Live within seconds. Revoke the old one at its provider too.' },
       h('input', {
         type: 'password', className: 'input w-full' + (valueProblem ? ' input-error' : ''),
         value, autoFocus: true, placeholder: 'sk_live_…', spellCheck: false,

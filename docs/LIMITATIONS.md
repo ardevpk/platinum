@@ -105,8 +105,11 @@ read/write path only.
 - **Org secrets are never handed to the guest**: the value is stored encrypted
   and returned by no endpoint at any scope, including a platform admin's. The
   host's egress proxy writes it into an allowlisted request header on port 443
-  only; a transform on port 80 is refused (`426`), never sent in the clear.
-  Nothing in the guest — env, file, or placeholder — holds it.
+  only; a rule carrying a secret is refused on port 80 (`426`), never sent in
+  the clear. Nothing in the guest — env, file, or placeholder — holds it. The
+  claim is "never provisioned into the guest", NOT "the sandbox can never read
+  it": an allowlisted host that echoes the value back discloses it, so the
+  allowlist is the boundary and response scrubbing is a tripwire.
 
 ### What's *not* enforced
 

@@ -54,8 +54,9 @@ test('#1 /start carries snap_refs so a missing local stop-snap self-heals from S
   const i = SANDBOXES.indexOf("post('/:id/start'");
   // Window must reach the FINAL enqueue (past the long unarchive comment blocks +
   // the aggregate-pool re-check + capacity reserve). Grew when the org resource-pool
-  // gate was added to /start (2026-07-23); delta to the start payload ~9.6k chars.
-  const seg = SANDBOXES.slice(i, i + 11000);
+  // gate was added to /start (2026-07-23), and again when the org-secret placement
+  // gate was added (2026-07-30); delta to the start payload ~11.1k chars.
+  const seg = SANDBOXES.slice(i, i + 13000);
   expect(/const startSnapRefs =[\s\S]*snapRefsRootfsKey/.test(seg),
     '/start must build snapRefs from snap_refs columns').toBe(true);
   expect(/op: 'sandbox\.start',[\s\S]*startSnapRefs \? \{ snapRefs: startSnapRefs \}/.test(seg),
