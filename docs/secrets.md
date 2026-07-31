@@ -132,6 +132,21 @@ and `CURL_CA_BUNDLE` for the platform trust bundle. A create or new attachment
 that also defines one of those environment variables is rejected with
 `secret_tls_env_conflict`.
 
+Trust reaches the guest through those variables, not by rewriting the system
+trust store. A client that reads only the system store, and honours none of
+them, will reject the proxy certificate. GNU `wget` is the common case:
+
+```bash
+wget https://api.example.com/v1/me
+# ERROR: The certificate of 'api.example.com' is not trusted.
+
+# works — point it at the bundle
+wget --ca-certificate=$SSL_CERT_FILE https://api.example.com/v1/me
+```
+
+`curl`, Python (`requests` and `urllib`), Node and anything using OpenSSL's
+`SSL_CERT_FILE` need no change. Prefer those inside a secret-attached sandbox.
+
 The object form covers the two things that cannot be defaulted:
 
 | Field | Meaning |
