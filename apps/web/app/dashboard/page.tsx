@@ -685,6 +685,16 @@ const Ico = {
     h('path', { d: 'M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16' }),
     h('path', { d: 'M8 16H3v5' }),
   ]),
+  // rotate-cw wrapped around a keyhole — secret rotation, not a generic reload.
+  // The ring is Lucide "RotateCw" verbatim; the keyhole inside is ours, and it
+  // echoes the closed padlock this tab is filed under so the row action reads
+  // as "turn the key over", never "refresh the table".
+  rotate: () => _icoSvg([
+    h('path',   { d: 'M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8' }),
+    h('path',   { d: 'M21 3v5h-5' }),
+    h('circle', { cx: 12, cy: 10.6, r: 1.6 }),
+    h('path',   { d: 'M12 12.2v2.6' }),
+  ]),
   // copy
   copy: () => _icoSvg([
     h('rect', { width: 14, height: 14, x: 8, y: 8, rx: 2, ry: 2 }),
@@ -7707,11 +7717,17 @@ function Secrets({ api, me, authedAt }) {
                 title: s.last_used_at || 'no lease of this credential has been recorded',
               }, s.last_used_at ? fmtDate(s.last_used_at) : '—'),
               h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap', title: s.created_at || '' }, fmtDate(s.created_at)),
+              // Bindings stays a word: it opens a list, and it is the one action
+              // a reader without manage rights can still take — a glyph would
+              // hide it. The three mutations are icons, same 28px control and
+              // danger tone the templates and files tables already use.
               h('td', { className: 'text-right whitespace-nowrap' },
-                h('button', { onClick: () => setBindFor(s), className: 'btn-ghost text-[11px] mr-1' }, 'bindings'),
-                canManage && h('button', { onClick: () => setRotateFor(s), className: 'btn-ghost text-[11px] mr-1' }, 'rotate'),
-                canManage && h('button', { onClick: () => setEditFor(s), className: 'btn-ghost text-[11px] mr-1' }, 'edit'),
-                canManage && h('button', { onClick: () => del(s), className: 'btn-ghost text-[11px] text-red-400' }, 'delete'),
+                h('div', { className: 'inline-flex items-center justify-end gap-0.5' },
+                  h('button', { onClick: () => setBindFor(s), className: 'btn-ghost text-[11px] mr-1' }, 'bindings'),
+                  canManage && h(IconBtn, { icon: 'rotate', label: 'rotate to a new value',       onClick: () => setRotateFor(s) }),
+                  canManage && h(IconBtn, { icon: 'edit',   label: 'edit routing / description',  onClick: () => setEditFor(s) }),
+                  canManage && h(IconBtn, { icon: 'trash',  label: 'delete secret',               onClick: () => del(s), danger: true }),
+                ),
               ),
             )),
         ),
