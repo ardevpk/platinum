@@ -47,6 +47,11 @@ It cannot carry a credential the client **computes over**, and no future version
 | SSH, and git over SSH | not HTTP, and the credential is a private key used in a handshake. |
 | mTLS client certificates | the private key is used in the TLS handshake the guest performs. |
 
+The credential destination is HTTP/1.1 over TLS. Clients that require end-to-end
+HTTP/2 or gRPC, certificate pinning, a custom client trust implementation,
+WebSocket upgrade, or mTLS are not compatible with the transform path. Ordinary
+traffic to other destinations is spliced through without TLS termination.
+
 **If your credential is on the second table, do not force it.** The honest alternative is to give the sandbox a credential you are willing to lose: a short-lived STS session token with a tight policy, a deploy key scoped to one repository, a PAT scoped to one resource. Put that in `env` and treat the sandbox as holding it, because it does. Putting the long-lived root credential in an environment variable to work around this page is strictly worse than either design.
 
 ## Store a secret
@@ -117,7 +122,15 @@ curl -X POST $PT_API_URL/v1/sandboxes \
   -d '{"template":"pt-base","secrets":["stripe-live",{"secret":"openai","header":"authorization"}]}'
 ```
 
-Two things happen that attaching afterwards cannot do. The egress each secret needs — its allowed hostnames, and the header the value lands in — is derived and applied to the VM's interface **before first boot**, so the sandbox is never up with the destination reachable and the credential absent. And an entry that does not resolve fails the create: you never get a sandbox that exists but cannot spend what it was created with.
+Two things happen that attaching afterwards cannot do. The egress each secret needs — its allowed hostnames, and the header the value lands in — is derived and applied to the VM's interface **before first boot**, so the sandbox is never up with the destination reachable and the credential absent. The sandbox's public proxy certificate and trust settings are written into its root filesystem before the VM starts; the private signing key remains on the host. This preparation does not make a guest call and does not add a second readiness wait. And an entry that does not resolve fails the create: you never get a sandbox that exists but cannot spend what it was created with.
+
+The template must contain one of the supported system CA bundle layouts. A
+minimal custom image with no CA bundle fails the secret-attached create closed;
+it does not boot with a half-armed credential path. Also, secret-attached
+sandboxes reserve `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `SSL_CERT_FILE`
+and `CURL_CA_BUNDLE` for the platform trust bundle. A create or new attachment
+that also defines one of those environment variables is rejected with
+`secret_tls_env_conflict`.
 
 The object form covers the two things that cannot be defaulted:
 
@@ -219,7 +232,7 @@ curl $PT_API_URL/v1/sandboxes/$SBX/secrets -H "Authorization: Bearer $PT_TOKEN"
 | State | What it means | What to do |
 |---|---|---|
 | `armed` | The host has the credential and the sandbox is up. The request **will** carry it. | Spend it. A `401` from the origin is the origin's answer, not a wiring problem. |
-| `arming` | Attached and consistent, but the datapath has not caught up: still booting, or the ~15 s lease cycle has not run since the last change. | Wait and retry. Do not reconfigure. |
+| `arming` | Attached and consistent, but the datapath has not caught up: still booting, applying trust, or recovering from a control-plane/host interruption. | Wait and retry. Do not reconfigure. |
 | `unavailable` | Waiting will not help: the secret was deleted, its header is claimed by another binding, or this sandbox's egress policy cannot carry a credential at all. | Change something. `policy_blocked` names the missing rules when it is the policy. |
 
 `implied_egress` in the same response lists the hostnames that are reachable **because** of these bindings. None of it is stored: it is recomputed from the bindings on every push, and it also appears as `managed` on `GET /v1/sandboxes/:id/network`, next to the `owned` half that is yours to POST back.
@@ -281,7 +294,9 @@ pt secret unbind $BINDING
 pt secret rm $SEC
 ```
 
-Both bump the sandbox's secret generation, and the host drops the credential on its next lease.
+Both bump the sandbox's secret generation and wake the host's serialized lease reconciler immediately. A periodic reconcile remains as a lost-event and outage fallback; it is not the normal propagation path.
+
+If the sandbox was created with `secrets` and no explicit network policy, Platinum temporarily authored the required default-deny policy for you. Removing the final binding restores ordinary default-open networking after the host confirms that policy was applied. A network policy you supplied explicitly is never removed by detach.
 
 > **A detach or unbind can carry a `warning`.** The revoke always lands. Re-pushing the sandbox's egress policy afterwards is best effort, and when the host rejects it the dead transform rule stays in the applied policy: every request from that sandbox to the allowed hostname then fails closed. The clients surface it — `warning` on the result, printed as a warning by `pt secret unbind`. Re-apply the policy (`POST /v1/sandboxes/:id/network`, or restart the sandbox) to clear it.
 

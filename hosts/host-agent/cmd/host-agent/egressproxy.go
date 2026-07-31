@@ -207,6 +207,11 @@ type proxyEntry struct {
 	// installed (a create-time apply runs before the in-VM agent answers), so
 	// syncGuestCA finishes the job at guest-ready.
 	caPending bool
+	// caSyncing coalesces the recovery/ready callbacks that may both notice a
+	// pending authority. caPending deliberately remains true while this is
+	// true: clearing it before the guest operation succeeds would let the
+	// lease loop arm credentials against trust the guest has not acknowledged.
+	caSyncing bool
 	// carriesPlaceholder reports that this sandbox's APPLIED POLICY would put a
 	// credential placeholder on the wire for SOME host. It is a STATIC property
 	// of the policy, computed once here.
@@ -350,7 +355,7 @@ func (e *proxyEntry) liveSet() *liveSplices {
 	return e.live
 }
 
-func proxyRegister(ip, tap, sandboxID string, p *egresspolicy.Policy, ca *sandboxCA) {
+func proxyRegister(ip, tap, sandboxID string, p *egresspolicy.Policy, ca *sandboxCA, caReady bool) {
 	proxyReg.Lock()
 	prev := proxyReg.byIP[ip]
 	// The set is CARRIED FORWARD, not rebuilt. It used to be a value field, so
@@ -361,6 +366,7 @@ func proxyRegister(ip, tap, sandboxID string, p *egresspolicy.Policy, ca *sandbo
 	// them.
 	live := prev.liveSet()
 	ent := &proxyEntry{sandboxID: sandboxID, tap: tap, policy: p, ca: ca,
+		caPending:          ca != nil && !caReady,
 		carriesPlaceholder: policyCarriesPlaceholder(p), live: live}
 	proxyReg.byIP[ip] = ent
 	proxyReg.byTap[tap] = ip

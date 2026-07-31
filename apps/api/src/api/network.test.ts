@@ -15,6 +15,8 @@ import {
   deriveRules, withDerivedRules, freeHeaderFor, unplacedBindings, PolicyCapError,
   MAX_HEADERS_PER_HOST, MAX_RULE_HOSTS, MAX_DOMAINS, policyCapCode,
   REDACTED_SECRET_HEADER, boundSecretHosts, policyGapsForBinding, effectivePolicyForApply,
+  isSecretBootstrapPolicy, SECRET_BOOTSTRAP_NETWORK_SOURCE, unrestrictedNetworkPolicy,
+  secretTrustEnvConflicts,
 } from './network';
 
 /** A db handle that answers the two selects the derive issues. `bindings` are
@@ -30,6 +32,16 @@ const fakeDb = (bindings: any[] = [], secrets: any[] = []) => {
 
 const ok = (input: unknown) => normalizeNetwork(input)!;
 const bad = (input: unknown) => expect(() => normalizeNetwork(input)).toThrow();
+
+test('secret trust env conflicts are exact and do not reject unrelated env', () => {
+  expect(secretTrustEnvConflicts({
+    FOO: 'bar',
+    SSL_CERT_FILE: '/caller/ca.pem',
+    NODE_EXTRA_CA_CERTS: '',
+  })).toEqual(['NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE']);
+  expect(secretTrustEnvConflicts({ PATH: '/bin', SSL_CERT_DIR: '/custom' })).toEqual([]);
+  expect(secretTrustEnvConflicts(null)).toEqual([]);
+});
 
 describe('shape', () => {
   test('no network + no allowInternetAccess → null (nothing to apply)', () => {
@@ -662,6 +674,19 @@ describe('egressPayload', () => {
     expect(await egressPayload('sbx_1', null, fakeDb())).toEqual({});
   });
 
+  test('a stale secret-bootstrap marker with no binding can never replay deny-all on a fresh TAP', async () => {
+    const bootstrap = {
+      metadata: {
+        network: { ...LOCKED.network, source: SECRET_BOOTSTRAP_NETWORK_SOURCE },
+      },
+    };
+    expect(await egressPayload('sbx_1', bootstrap, fakeDb())).toEqual({});
+    // The same default-deny without the ownership marker is tenant-authored and
+    // remains authoritative.
+    expect((await egressPayload('sbx_1', { metadata: LOCKED }, fakeDb()) as any).egress.deny)
+      .toEqual([ALL_TRAFFIC]);
+  });
+
   test('never asks about bindings for a sandbox with no policy', async () => {
     // The short-circuit is what keeps the replay's cost unchanged for the
     // overwhelming majority of sandboxes, which have no credential bound.
@@ -904,6 +929,29 @@ describe('clone/fork policy inheritance', () => {
     expect(inheritedNetworkMetadata({ metadata: { foo: 1 } })).toEqual({});
     expect(inheritedNetworkMetadata(null)).toEqual({});
   });
+
+  test('a child inherits the lockdown but not the parent-only secret bootstrap ownership marker', () => {
+    const parent = { metadata: { network: {
+      v: 2, allow: [], deny: [ALL_TRAFFIC], domains: [], allowDns: [], rules: [], proxy: false,
+      source: SECRET_BOOTSTRAP_NETWORK_SOURCE,
+    } } };
+    expect(isSecretBootstrapPolicy(parent)).toBe(true);
+    const child = inheritedNetworkMetadata(parent) as any;
+    expect(child.network.deny).toEqual([ALL_TRAFFIC]);
+    expect(child.network.source).toBeUndefined();
+    expect(isSecretBootstrapPolicy({ metadata: child })).toBe(false);
+  });
+});
+
+test('bootstrap marker is accepted only on the exact synthesized policy', () => {
+  const base = {
+    ...unrestrictedNetworkPolicy(),
+    deny: [ALL_TRAFFIC],
+    source: SECRET_BOOTSTRAP_NETWORK_SOURCE,
+  };
+  expect(isSecretBootstrapPolicy({ metadata: { network: base } })).toBe(true);
+  expect(isSecretBootstrapPolicy({ metadata: { network: { ...base, allow: ['1.1.1.1/32'] } } })).toBe(false);
+  expect(isSecretBootstrapPolicy({ metadata: { network: { ...base, source: 'tenant' } } })).toBe(false);
 });
 
 // ── the read-back round trip ────────────────────────────────────────────────

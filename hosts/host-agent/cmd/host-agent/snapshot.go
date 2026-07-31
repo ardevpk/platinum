@@ -802,6 +802,25 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	if err := os.MkdirAll(jailDir, 0755); err != nil {
 		return "", err
 	}
+	// A warm restore cannot modify the mounted rootfs offline, but it can mint
+	// the host-only key before CH starts and overlap the public trust import
+	// with network reconfiguration/IP verification once the guest answers.
+	// Parse here so a malformed create-time policy fails before a VM is launched.
+	var guestCA *sandboxCA
+	if egress != nil {
+		pol, parseErr := egresspolicy.Parse(*egress)
+		if parseErr != nil {
+			_ = os.RemoveAll(jailDir)
+			return "", fmt.Errorf("parse create-time network policy: %w", parseErr)
+		}
+		if pol.NeedsCA() {
+			guestCA, err = loadOrCreateSandboxCA(sandboxID, jailDir)
+			if err != nil {
+				_ = os.RemoveAll(jailDir)
+				return "", fmt.Errorf("egress CA: %w", err)
+			}
+		}
+	}
 	apiSock := filepath.Join(jailDir, "api.sock")
 	cloneRootfs := filepath.Join(jailDir, "rootfs.ext4")
 	cloneSnapDir := filepath.Join(jailDir, "snap")
@@ -944,6 +963,16 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	conn.Close()
 	tReady := time.Now()
 
+	// Trust installation is necessary before the credential can arm, but it is
+	// independent of the mandatory MAC/IP move and reachability gate below.
+	// Run both at once so the CA does not become a second readiness phase.
+	var caInstall <-chan error
+	if guestCA != nil && !caPreparedForBoot(sandboxID, guestCA) {
+		done := make(chan error, 1)
+		go func() { done <- installCAInGuest(sandboxID, guestCA) }()
+		caInstall = done
+	}
+
 	// Stamp the unique per-clone MAC BEFORE reconfigure_net (so the IP lands on it).
 	// Stateful clones share the snapshot's baked MAC otherwise → bridge can only
 	// unicast to one of them and the rest stall on inbound. Synchronous + idempotent.
@@ -1015,6 +1044,13 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// guest desyncs its page cache (verified: 77s ready + crawling probes).
 	if err := writeGuestEnv(sandboxID, envVars); err != nil {
 		log.Printf("[host-agent] %s restoreClone env write: %v (CP post-push will cover)", sandboxID, err)
+	}
+	if caInstall != nil {
+		if err := <-caInstall; err != nil {
+			stopVM(sandboxID)
+			return "", fmt.Errorf("install egress CA during restore: %w", err)
+		}
+		markGuestCAReady(sandboxID, guestCA)
 	}
 
 	// Fix the frozen guest clock on every warm-pool restore (see guestSyncClock)

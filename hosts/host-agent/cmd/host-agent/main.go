@@ -985,6 +985,12 @@ func main() {
 	go func() { defer guard("buildPauseWatcher"); runBuildPauseWatcher() }()
 
 	// 5. Command poll loop
+	go func() {
+		defer guard("egressPolicyCommands")
+		serialHostCommandLoop(ctx, egressPolicyCommandQueue, func(c hostCommand) {
+			executeHostCommand(ctx, c)
+		})
+	}()
 	pollLoop(ctx)
 }
 
@@ -1706,13 +1712,46 @@ func pollLoop(ctx context.Context) {
 			}
 		}(ids)
 		for _, c := range fresh {
+			if c.Op == "sandbox.egress_policy" {
+				// Policy pushes and their timeout compensations are ordered by
+				// the CP while it holds the sandbox policy lock. Executing every
+				// command in an independent goroutine destroyed that order: a
+				// slow earlier apply could finish after its rollback and leave
+				// the stale policy installed. Serialize this rare operation;
+				// lifecycle/spawn commands keep their existing parallelism.
+				select {
+				case egressPolicyCommandQueue <- c:
+				case <-ctx.Done():
+					return
+				}
+				continue
+			}
 			go func(c hostCommand) {
-				// Keep the id in the dedupe map for a grace period after the
-				// completion lands — a redelivery already in flight when we
-				// completed must still be recognized as a duplicate.
-				defer time.AfterFunc(30*time.Second, func() { inflightCmds.Delete(c.ID) })
-				handle(ctx, c)
+				executeHostCommand(ctx, c)
 			}(c)
+		}
+	}
+}
+
+var egressPolicyCommandQueue = make(chan hostCommand, 128)
+
+func executeHostCommand(ctx context.Context, c hostCommand) {
+	// Keep the id in the dedupe map for a grace period after the completion
+	// lands — a redelivery already in flight when we completed must still be
+	// recognized as a duplicate.
+	defer time.AfterFunc(30*time.Second, func() { inflightCmds.Delete(c.ID) })
+	handle(ctx, c)
+}
+
+// serialHostCommandLoop is split from the production handler so ordering is a
+// directly testable invariant rather than a comment beside a goroutine.
+func serialHostCommandLoop(ctx context.Context, commands <-chan hostCommand, run func(hostCommand)) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case c := <-commands:
+			run(c)
 		}
 	}
 }
@@ -3146,10 +3185,8 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else {
-			// The guest is up by the time restoreClone returns, so a transform
-			// policy's trust-store import completes before the sandbox is
-			// reported running.
-			syncGuestCA(p.SandboxID)
+			// restoreClone overlaps any public-trust import with its mandatory
+			// network/IP readiness work and returns only after both are done.
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		}
 
@@ -3374,13 +3411,38 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 			log.Printf("[host-agent] %s rootfs grown to %s", sandboxID, target)
 		}
 	}
-	// Inject user env into the freshly-cloned overlay BEFORE CH boots — see
-	// writeEnvIntoOverlay docs for the why. ~10ms on a fresh ext4 via debugfs.
+	// Inject user env and, for a transform policy, the PUBLIC per-sandbox CA
+	// trust into the freshly-cloned overlay BEFORE CH boots. This ordering is
+	// load-bearing: Node reads NODE_EXTRA_CA_CERTS only at process startup, and
+	// a pre-boot vsock call cannot succeed because CH does not exist yet.
+	// Everything here is offline debugfs work (normally a few milliseconds);
+	// the CA private key and real credentials never enter the image.
 	// PEEK (non-draining): the boot retry re-clones a fresh overlay each attempt,
 	// so every attempt must re-write /etc/pt-env. Cleared once after the boot loop.
-	if env := peekPendingEnv(sandboxID); env != nil {
-		if err := writeEnvIntoOverlay(overlayPath, env, jailDir); err != nil {
-			log.Printf("[env] %s failed to inject env into overlay (continuing with empty env): %v", sandboxID, err)
+	bootEnv := map[string]string{}
+	for k, v := range peekPendingEnv(sandboxID) {
+		bootEnv[k] = v
+	}
+	if egress != nil {
+		if pol, parseErr := egresspolicy.Parse(*egress); parseErr != nil {
+			return "", fmt.Errorf("invalid create-time egress policy: %w", parseErr)
+		} else if pol.NeedsCA() {
+			ca, caErr := loadOrCreateSandboxCA(sandboxID, jailDir)
+			if caErr != nil {
+				return "", fmt.Errorf("prepare create-time egress CA: %w", caErr)
+			}
+			caEnv, prepErr := prepareCAInOverlay(overlayPath, jailDir, ca)
+			if prepErr != nil {
+				return "", fmt.Errorf("prepare create-time guest trust: %w", prepErr)
+			}
+			for k, v := range caEnv {
+				bootEnv[k] = v // platform trust settings override caller values
+			}
+		}
+	}
+	if len(bootEnv) > 0 {
+		if err := writeEnvIntoOverlay(overlayPath, bootEnv, jailDir); err != nil {
+			return "", fmt.Errorf("inject boot environment: %w", err)
 		}
 	}
 	log.Printf("[perf] %s cloneRootfs=%dms", sandboxID, time.Since(tSV).Milliseconds())
@@ -3641,6 +3703,11 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		wantShare: wantShare,
 	}
 	vmsMu.Unlock()
+	// Coalesced and non-blocking. For an ordinary sandbox secretSweep returns
+	// an empty set and makes no CP call; for a placeholder policy this starts
+	// the first sealed lease while the guest is booting instead of up to 15 s
+	// after it is already usable.
+	wakeSecretLeaseReconcile()
 
 	// Watch for CH death (kill -9, panic, OOM) and publish failed-start so the
 	// control plane releases capacity + the user sees the truth on /sandboxes/:id.
@@ -4441,11 +4508,19 @@ func bootWatchdog(sandboxID string, epoch uint64) {
 // current entry is always correct without an epoch check — any one success is
 // enough to exempt the box.
 func markBootReady(sandboxID string) {
+	becameReady := false
 	vmsMu.Lock()
 	if v, ok := vms[sandboxID]; ok {
+		becameReady = !v.bootReady
 		v.bootReady = true
 	}
 	vmsMu.Unlock()
+	if becameReady {
+		// Recovery/resume can apply policy before the recovered guest has
+		// answered. Finish that deferred public-trust install after readiness;
+		// secretsHealthy keeps the lease fail-closed while caPending is true.
+		go syncGuestCA(sandboxID)
+	}
 }
 
 // publishSandboxFailed reports a failed-start (with a custom diagnostic) to the

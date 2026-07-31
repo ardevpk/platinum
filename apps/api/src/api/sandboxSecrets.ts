@@ -56,14 +56,16 @@ import { mint } from '../orgSecrets/placeholder';
 import { LEASEABLE_SANDBOX_STATES, hostSupportsSecrets } from '../orgSecrets/lease';
 import {
   boundSecretHosts, derivedForSandbox, lockSandboxPolicy, policyGapsForBinding,
-  storedPolicy, unplacedBindings, withDerivedRules, PolicyCapError, policyCapCode,
+  secretTrustEnvConflicts, storedPolicy, unplacedBindings, withDerivedRules,
+  PolicyCapError, policyCapCode,
   type DerivedForSandbox, type NetworkPolicy,
 } from './network';
 import {
   MAX_BINDINGS_PER_SANDBOX, SecretInputError, armWhenRunning, bumpSecretsEpoch,
   canManageSecrets, confirmRestoredPolicy, denyUnlessManager, handle, hasSecretsUse,
   isSecretId, jsonBody, parseAlias, policyTarget, pushEffectivePolicy,
-  POLICY_APPLY_WAIT_MS, readAlias, UNKNOWN_POLICY_STATE_MESSAGE,
+  POLICY_APPLY_WAIT_MS, readAlias, releaseSecretBootstrapPolicyWithoutLiveTap,
+  releaseSecretBootstrapPolicyAfterStop, UNKNOWN_POLICY_STATE_MESSAGE,
 } from './secrets';
 import { orgScope } from './_helpers';
 import { audit } from '../audit';
@@ -368,7 +370,11 @@ export function describeSandboxSecrets(args: {
     epoch: args.epoch,
     leased_epoch: args.leasedEpoch,
     state: rollUp(items.map((i) => i.state as BindingState)),
-    ...(gaps.length ? { policy_blocked: gaps } : {}),
+    // With no requested bindings there is nothing for the policy to block.
+    // This matters after final detach: the CP may deliberately remove its
+    // synthesized bootstrap policy, and reporting that ordinary open sandbox
+    // as "policy_blocked" would contradict the armed empty-set state.
+    ...(items.length > 0 && gaps.length ? { policy_blocked: gaps } : {}),
     // What the bindings ADD to this sandbox's egress. Named `implied` because
     // none of it is stored: it is recomputed from the rows on every push, and a
     // caller who wants to know why api.stripe.com is reachable should be able to
@@ -421,7 +427,7 @@ async function loadTarget(dbOrTx: any, c: any, forUpdate = false) {
   const id = c.req.param('id');
   const q = dbOrTx.select({
     id: sandboxes.id, orgId: sandboxes.orgId, state: sandboxes.state, hostId: sandboxes.hostId,
-    metadata: sandboxes.metadata, deletedAt: sandboxes.deletedAt,
+    metadata: sandboxes.metadata, envVars: sandboxes.envVars, deletedAt: sandboxes.deletedAt,
     secretsEpoch: sandboxes.secretsEpoch, secretsLeasedEpoch: sandboxes.secretsLeasedEpoch,
   }).from(sandboxes).where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1);
   const [row] = forUpdate ? await q.for('update') : await q;
@@ -595,6 +601,15 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
       const insert = resolved.filter((r) => !keep.has(attachKey(r.secret.id, r.alias, r.header)));
 
+      // Existing bindings remain operable for backwards compatibility, but a
+      // new attachment may not enter a guest whose user env overrides the
+      // platform-managed CA bundle. Otherwise the proxy can be armed while the
+      // caller's TLS stack rejects every transformed connection.
+      const trustEnvConflicts = insert.length ? secretTrustEnvConflicts(row.envVars) : [];
+      if (trustEnvConflicts.length) {
+        return { kind: 'trust_env' as const, conflicts: trustEnvConflicts };
+      }
+
       if (revoke.length === 0 && insert.length === 0) {
         return { kind: 'nochange' as const, id, row };
       }
@@ -674,6 +689,13 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           + 'upgrade its host agent, then bind again',
         code: 'secrets_unsupported_host',
         host_id: out.hostId,
+      }, 409);
+    }
+    if (out.kind === 'trust_env') {
+      return c.json({
+        error: 'a sandbox with org secrets cannot override the host-managed TLS trust environment',
+        code: 'secret_tls_env_conflict',
+        conflicts: out.conflicts,
       }, 409);
     }
 
@@ -782,6 +804,11 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // before these rows existed, so its frozen payload cannot carry them.
       armWhenRunning(id);
     }
+    if (['stopped', 'archived', 'failed-start'].includes(out.row.state)) {
+      await releaseSecretBootstrapPolicyWithoutLiveTap(id).catch(() => false);
+    } else if (out.row.state === 'stopping') {
+      releaseSecretBootstrapPolicyAfterStop(id);
+    }
 
     await audit(c, 'sandbox.secrets.replace', {
       resourceType: 'sandbox', resourceId: id, sync: true,
@@ -839,6 +866,11 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           + 'requests from this sandbox to that hostname will fail closed until the policy is re-applied '
           + '(POST /v1/sandboxes/:id/network, or the next start)';
       }
+    }
+    if (['stopped', 'archived', 'failed-start'].includes(out.row.state)) {
+      await releaseSecretBootstrapPolicyWithoutLiveTap(out.id).catch(() => false);
+    } else if (out.row.state === 'stopping') {
+      releaseSecretBootstrapPolicyAfterStop(out.id);
     }
 
     await audit(c, 'sandbox.secrets.detach', {

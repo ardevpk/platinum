@@ -417,6 +417,9 @@ func secretsPolicySupportsArming(views []SecretBindingView, ent *proxyEntry) err
 	if ent.ca == nil {
 		return errors.New("sandbox has no egress certificate authority")
 	}
+	if ent.caPending {
+		return errors.New("guest has not acknowledged the egress certificate authority")
+	}
 	for _, v := range views {
 		if len(v.Allow) == 0 {
 			return errors.New("binding has an empty allow-list")

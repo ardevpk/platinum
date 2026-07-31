@@ -10,6 +10,7 @@ import {
   normalizeNetwork, policyFromLegacy, toHostPayload, toPublicView,
   storedPolicy, inheritedNetworkMetadata, effectivePolicy, effectivePolicyForApply,
   lockSandboxPolicy, PolicyCapError, PolicyLockBusyError, policyCapCode,
+  SECRET_BOOTSTRAP_NETWORK_SOURCE,
   type NetworkPolicy,
 } from './network';
 import { db } from '../db/client';
@@ -59,7 +60,8 @@ import { mint as mintPlaceholder } from '../orgSecrets/placeholder';
 import { hostSupportsSecrets, SECRETS_WIRE_VERSION } from '../orgSecrets/lease';
 import { sandboxSecretBindings } from '../orgSecrets/schema';
 import {
-  boundSecretHosts, deriveRules, policyGapsForBinding, unplacedBindings, withDerivedRules, ALL_TRAFFIC,
+  boundSecretHosts, deriveRules, policyGapsForBinding, secretTrustEnvConflicts,
+  unplacedBindings, withDerivedRules, ALL_TRAFFIC,
 } from './network';
 import type { AuthCtx } from '../auth';
 
@@ -1138,6 +1140,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // scheduled. Failing late would leave a running sandbox whose policy never
     // applied — the exact "I asked for locked-down and got open" outcome.
     let netPolicy: NetworkPolicy | null = null;
+    let secretBootstrapNetwork = false;
     try {
       netPolicy = normalizeNetwork(raw);
     } catch (e: any) {
@@ -1237,6 +1240,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const denied = denySecretsMutation(c, auth);
       if (denied) return denied;
 
+      const trustEnvConflicts = secretTrustEnvConflicts(raw.envVars);
+      if (trustEnvConflicts.length) {
+        return c.json({
+          error: 'a sandbox with org secrets cannot override the host-managed TLS trust environment',
+          code: 'secret_tls_env_conflict',
+          conflicts: trustEnvConflicts,
+        }, 409);
+      }
+
       // POLICY SYNTHESIS. The caller expressed both instructions in ONE atomic
       // request, so there is no prior policy to clobber and no ambiguity about
       // what they meant: "give me a box that can spend this credential" is
@@ -1250,6 +1262,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // were told was armed and is not.
       if (!netPolicy) {
         netPolicy = normalizeNetwork({ network: { deny_out: [ALL_TRAFFIC] } });
+        secretBootstrapNetwork = true;
       } else {
         const gaps = policyGapsForBinding(netPolicy);
         if (gaps.length) {
@@ -1766,7 +1779,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // later transition that hands the sandbox a fresh TAP (start, resume,
           // unarchive, host migration). Without this a stop→start silently
           // returns a locked-down sandbox to open egress.
-          ...(netPolicy ? { network: { ...netPolicy, applied_at: new Date().toISOString() } } : {}),
+          ...(netPolicy ? {
+            network: {
+              ...netPolicy,
+              applied_at: new Date().toISOString(),
+              ...(secretBootstrapNetwork ? { source: SECRET_BOOTSTRAP_NETWORK_SOURCE } : {}),
+            },
+          } : {}),
         },
       });
 
