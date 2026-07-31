@@ -7681,12 +7681,12 @@ function Secrets({ api, me, authedAt }) {
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
             h('th', null, 'name'), h('th', null, 'sent to'), h('th', null, 'in header'),
-            h('th', null, 'on echo'), h('th', null, 'gen'), h('th', null, 'last used'),
+            h('th', null, 'on echo'), h('th', null, 'last used'),
             h('th', null, 'created'), h('th', { className: 'text-right' }, 'actions'),
           )),
         h('tbody', { className: 'divide-y divide-zinc-900' },
-          rows == null ? SkelRows([{ w: 130 }, { w: 150, cls: 'font-mono' }, { w: 110, cls: 'font-mono' }, { type: 'badge' }, { w: 24 }, { w: 70 }, { w: 70 }, { type: 'btns', n: 4, cls: 'text-right' }], 5)
-          : rows.length === 0 ? h('tr', null, h('td', { colSpan: 8, className: 'py-10 text-center' },
+          rows == null ? SkelRows([{ w: 130 }, { w: 150, cls: 'font-mono' }, { w: 110, cls: 'font-mono' }, { type: 'badge' }, { w: 70 }, { w: 70 }, { type: 'btns', n: 4, cls: 'text-right' }], 5)
+          : rows.length === 0 ? h('tr', null, h('td', { colSpan: 7, className: 'py-10 text-center' },
               h(EmptyState, {
                 art: EaArt.lock(), delay: -0.9,
                 title: 'No secrets yet.',
@@ -7695,8 +7695,16 @@ function Secrets({ api, me, authedAt }) {
                   : 'an owner or admin stores these',
               })))
           : rows.map(s => h('tr', { key: s.id },
+              // The generation rides next to the name instead of holding a
+              // column. It is a re-seal counter, not a rotation count — a
+              // routing edit bumps it too — so it answers a question about one
+              // secret and never one you ask by scanning down the table.
               h('td', { className: 'text-zinc-200 text-[13px]' },
-                h('div', { className: 'font-mono' }, s.name),
+                h('div', { className: 'font-mono' }, s.name,
+                  h('span', {
+                    className: 'text-zinc-600 text-[11px] ml-1.5 tabular-nums',
+                    title: 'generation of the stored value — bumped by a rotation or a routing edit, never reused',
+                  }, `gen ${s.current_gen ?? 1}`)),
                 s.description && h('div', { className: 'text-[11px] text-zinc-600 max-w-[280px] truncate', title: s.description }, s.description),
               ),
               h('td', { className: 'text-zinc-400 text-[12px] font-mono max-w-[220px] truncate', title: (s.allow || []).join(', ') }, listCell(s.allow)),
@@ -7707,9 +7715,6 @@ function Secrets({ api, me, authedAt }) {
                   ? 'A response echoing the value has those bytes replaced.'
                   : 'A response echoing the value is refused with 502.',
               }, s.on_echo || 'block')),
-              // The generation. Rotation and any routing edit bump it; it is
-              // never reused, so it is the version an armed host is serving.
-              h('td', { className: 'text-zinc-400 text-[13px] tabular-nums', title: 'generation of the stored value' }, s.current_gen ?? 1),
               // NULL is "no use recorded", NOT "unused". Saying "never" here
               // would invite deleting a live credential.
               h('td', {
