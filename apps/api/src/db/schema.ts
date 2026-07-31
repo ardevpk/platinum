@@ -19,12 +19,35 @@ export const apiKeys = pgTable('api_keys', {
   hash: text('hash').notNull(),
   scopes: jsonb('scopes').notNull().$type<string[]>(),
   name: text('name'),
+  // Host binding for machine credentials, set at mint time by
+  // /internal/hosts/register. NULL for every ordinary org key.
+  //
+  // This used to be derived in authenticate() by regexing `name` for
+  // `^host:(.+)$`. `name` is a free-text, user-writable label with no format
+  // constraint, so the identity that hostSelfGuard pins a host key to was
+  // whatever string happened to sit in a mutable display field — one UPDATE
+  // (or one `name` chosen at mint time) away from a host key claiming to be a
+  // different host. A dedicated column makes the binding structural: it is
+  // written exactly once, by the register handler, and nothing renames it.
+  //
+  // Expand-only rollout: nullable, backfilled from the old name shape by the
+  // migration, and authenticate() still falls back to the regex for any row
+  // that predates the backfill. No FK to hosts.id on purpose — a host row can
+  // be deleted while its key is still on disk on the box, and we want that key
+  // to keep resolving to a host id (so the confinement checks still bind it)
+  // rather than blocking the delete or nulling the binding out.
+  hostId: text('host_id'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
   revokedAt: timestamp('revoked_at', { withTimezone: true }),
   // Optional expiry — NULL means never expires. Enforced in authenticate().
   expiresAt: timestamp('expires_at', { withTimezone: true }),
-});
+}, (t) => ({
+  // Bootstrap-register + /vsock-cert ask "does this host already hold a live
+  // minted credential?" on a cold path. Partial: only host keys are ever
+  // looked up this way, and they are a rounding error of the table.
+  hostIdIdx: index('api_keys_host_id_idx').on(t.hostId).where(sql`${t.hostId} is not null`),
+}));
 
 // One-time bootstrap tokens minted by a super-admin to authorise a new
 // host's first `POST /internal/hosts/register` call. Without this, every
@@ -111,6 +134,80 @@ export const hosts = pgTable('hosts', {
   // receiving sandboxes.
   proxyReachable: boolean('proxy_reachable'),
   proxyCheckedAt: timestamp('proxy_checked_at', { withTimezone: true }),
+  // ── Sealed secret delivery (design v2 §2) ────────────────────────────
+  // The host's X25519 recipient identity for sealed credential bundles.
+  // DEDICATED COLUMNS, never `hosts.metadata`: that jsonb is written by the
+  // heartbeat every 5s from a host-asserted payload, so a malformed (or
+  // hostile) heartbeat could clobber or forge the key the CP encrypts
+  // credentials to. These columns are written ONLY by
+  // POST /internal/hosts/:hostId/sealing-key, which verifies a signature over
+  // the advertisement with the host's pinned vsock TLS key.
+  //
+  // base64 of exactly 32 bytes. NULL until the host advertises one.
+  sealingPubkey: text('sealing_pubkey'),
+  // sha256(pub), hex. A routing hint carried in the bundle header so a host
+  // mid-rotation can pick the right private key. Deliberately NOT bound into
+  // the bundle AAD: it is a pure function of the pubkey, which IS bound.
+  sealingKid: text('sealing_kid'),
+  // none | trusted. 'none' is the pre-advertisement state and the only value
+  // a host that has never posted a sealing key can have; the lease endpoint
+  // requires 'trusted' AND that any soak has passed (see sealingSoakUntil).
+  sealingState: text('sealing_state').notNull().default('none'),
+  // When the CURRENT pubkey was first accepted. A pure FACT about trust, and
+  // deliberately NOT the soak clock: the lease gate reads sealingSoakUntil, so
+  // this column is never backdated to buy a host an earlier lease and it always
+  // answers "since when has this key been the one we seal to" honestly.
+  // Re-advertising the SAME pubkey does not touch it (an agent restart must not
+  // cost the fleet a credential outage); a CHANGED pubkey resets it to now.
+  sealingTrustedAt: timestamp('sealing_trusted_at', { withTimezone: true }),
+  // When the current key's trust soak ENDS, or NULL when there is no soak to
+  // serve. The lease gate refuses (423) only while this is in the future.
+  //
+  // NULL on a host's FIRST key, and that is the whole point of the column. The
+  // soak exists to give a human time to react to a key CHANGE — a rotation is
+  // either deliberate or the first symptom of a stolen vsock TLS key — and on a
+  // first key there is no prior key to protect and no alert to beat, so a soak
+  // there buys nothing and makes every freshly installed host unable to serve
+  // credentials for 15 minutes. A ROTATION sets it to now + SEALING_SOAK_MS.
+  //
+  // Explicit rather than inferred from sealingTrustedAt because "is this host
+  // quarantined" and "when did we start trusting this key" are two different
+  // facts, and the only way to express the first with the second is to lie
+  // about the second.
+  sealingSoakUntil: timestamp('sealing_soak_until', { withTimezone: true }),
+  // Strictly-monotonic anti-replay counter, signed into the advertisement
+  // tuple. A recorded {pub, sig} pair is otherwise a forever-valid
+  // authorization, and alternating two valid advertisements would let anyone
+  // who ever saw them force an endless 900s quarantine (a pure DoS).
+  sealingSeq: bigint('sealing_seq', { mode: 'number' }).notNull().default(0),
+  // Org-secret DELIVERY capability: the wire version the agent reports it
+  // implements AND has running (`secretsV` on /register and on every
+  // heartbeat), recorded by the CP. 0 = this host cannot carry a credential —
+  // either its binary predates the datapath, or the datapath refused to start
+  // (boot hardening, no sealing identity).
+  //
+  // Read by every gate that decides whether a credential-bearing sandbox may
+  // live here: placement, bind, and the lease itself (orgSecrets/lease.ts,
+  // hostSupportsSecrets). netPolicyV cannot answer that question — a transform
+  // rule is a v2 network-policy feature, so EVERY host in the fleet already
+  // satisfies netPolicyV >= 2, including one with no substitution layer at all,
+  // which would apply the rule, report success, and put the literal
+  // `pt_secret_…` placeholder on the tenant's outbound request.
+  //
+  // A COLUMN and not a `metadata` key, unlike netPolicyV, because this value
+  // has to be able to FALL. An agent rolled back to a binary without the
+  // datapath sends nothing, and both ways metadata is written (jsonb || on
+  // register, read-modify-write on heartbeat) merge upward — the stale key
+  // would survive and keep the fleet placing credentials on it. Written on
+  // every register and every heartbeat, absent ⇒ 0, so a rollback is visible
+  // within one beat.
+  //
+  // Host-ASSERTED, and that is not a hole: this is a compatibility signal, not
+  // a trust boundary. A host lying `secretsV: 1` gains nothing it does not
+  // already have — it is authenticated by its own credential and is already the
+  // machine those sandboxes' bundles are sealed to. What decides whether a host
+  // may hold a credential at all is the sealing key and its trust soak.
+  secretPolicyV: integer('secret_policy_v').notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   stateIdx: index('hosts_state_idx').on(t.state, t.region),
@@ -428,6 +525,33 @@ export const sandboxes = pgTable('sandboxes', {
   // recorded snap_version matches sandboxes.snap_version so we never
   // restore from a stale warm copy when a newer one exists.
   snapVersion: bigint('snap_version', { mode: 'number' }).notNull().default(0),
+  // Org-secrets binding-set counter (design v2 §2). Bumped in the SAME
+  // transaction as any bind / unbind / revoke / rotate / secret-delete /
+  // org-suspend that changes what this sandbox may spend. NEVER derived from a
+  // COUNT and never reset — it is the anti-rollback signal the sealed lease
+  // binds into its AAD, so a host holding an old bundle for epoch N cannot
+  // present it as current once the CP has moved to N+1. Default 0 = "no
+  // bindings have ever existed", which is also the correct value for every
+  // sandbox that predates the feature.
+  secretsEpoch: bigint('secrets_epoch', { mode: 'number' }).notNull().default(0),
+  // The HIGHEST secrets_epoch a host has actually leased for this sandbox.
+  //
+  // secretsEpoch above is what the control plane WANTS armed; this is what the
+  // datapath last asked for. They differ for exactly as long as it takes the
+  // holding host to notice — one lease cycle, ~15s — and the difference is the
+  // only honest answer to the question a developer actually has after attaching
+  // a credential: "is it live yet?". Without it GET /:id/secrets could only ever
+  // say "the control plane thinks so", which is the same answer it would give
+  // for a sandbox whose host has been unreachable for an hour.
+  //
+  // Written by the lease handler (api/hosts.ts) alongside the throttled
+  // last_used_at stamp, and ONLY when it moves — a host re-leases every sandbox
+  // roughly every 15s, so an unconditional write would be an UPDATE storm on the
+  // hot path. Never decremented: it is a high-water mark, so a host that briefly
+  // reports an older epoch cannot walk the reported state backwards.
+  // Default 0 matches secrets_epoch's default, so a sandbox that predates the
+  // feature reads as "nothing wanted, nothing leased" rather than as stale.
+  secretsLeasedEpoch: bigint('secrets_leased_epoch', { mode: 'number' }).notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   startedAt: timestamp('started_at', { withTimezone: true }),
   stoppedAt: timestamp('stopped_at', { withTimezone: true }),
@@ -1259,3 +1383,13 @@ export const leaderLease = pgTable('leader_lease', {
 // contained module — re-exported here so drizzle-kit + migrate.ts see the
 // tables. Delete this line + the apps/ dir + the 00NN_apps migration to remove.
 export { apps, appDeployments } from '../apps/schema';
+
+// Org secrets (design v2). Same self-contained shape as apps/schema.ts above.
+//
+// THIS LINE IS LOAD-BEARING AND SILENT WHEN MISSING. drizzle.config.ts names
+// exactly two schema files (./src/db/schema.ts, ./src/auth/schema.ts); a table
+// defined anywhere else is invisible to `drizzle-kit generate` unless it is
+// re-exported from one of them. Without this re-export drizzle-kit emits an
+// EMPTY migration and reports no error at all, so the feature ships with no
+// tables and the first INSERT is the thing that tells you.
+export { orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../orgSecrets/schema';

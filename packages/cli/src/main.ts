@@ -24,6 +24,7 @@ import { volumeCommand } from './commands/volume';
 import { regionsCommand } from './commands/regions';
 import { appCommand } from './commands/app';
 import { keyCommand } from './commands/key';
+import { secretCommand } from './commands/secret';
 import { webhookCommand } from './commands/webhook';
 import { billingCommand } from './commands/billing';
 import { auditCommand } from './commands/audit';
@@ -48,6 +49,7 @@ const main = defineCommand({
     regions: regionsCommand,
     app: appCommand,
     key: keyCommand,
+    secret: secretCommand,
     webhook: webhookCommand,
     billing: billingCommand,
     audit: auditCommand,
@@ -111,6 +113,12 @@ const EXAMPLES: Record<string, [string, string][]> = {
   'pt key': [
     ['pt key create --name ci --scope sandboxes:read --expires-in 30', 'mint a scoped key (shown once)'],
     ['pt key scopes', 'list available scopes + presets'],
+  ],
+  'pt secret': [
+    ['printf %s "$KEY" | pt secret create stripe --allow api.stripe.com --header authorization', 'store a credential (value on stdin, never a flag)'],
+    ['pt secret bind stripe --sandbox <id> --env-name STRIPE', 'let one sandbox spend it'],
+    ['pt secret rotate <sec_id>', 'new value, same bindings — no sandbox is recreated'],
+    ['pt secret update <sec_id> --allow api.stripe.com,files.stripe.com', 'edit name/description/routing (never the value)'],
   ],
   'pt webhook': [
     ['pt webhook create --url https://example.com/hook', 'add an endpoint (secret shown once)'],

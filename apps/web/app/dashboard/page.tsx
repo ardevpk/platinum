@@ -97,7 +97,10 @@ function fmtDate(d) {
   if (!d) return '';
   const t = new Date(d);
   const now = Date.now();
-  const dt = (now - t) / 1000;
+  // Floor at 0. A timestamp can legitimately land in the future: last_used_at
+  // is stamped by the HOST that leased the credential, and a host clock a few
+  // seconds ahead of the viewer's browser would otherwise render "-4s ago".
+  const dt = Math.max(0, (now - t) / 1000);
   if (dt < 60)  return Math.floor(dt) + 's ago';
   if (dt < 3600) return Math.floor(dt/60) + 'm ago';
   if (dt < 86400) return Math.floor(dt/3600) + 'h ago';
@@ -278,21 +281,20 @@ function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
   );
 }
 // Right-side sliding drawer — the standard surface for create/edit flows.
-// Slides in on the iOS/Vaul sheet curve (see .drawer-* in globals.css). Handles
-// its own enter (next-frame) + exit (slide out, THEN unmount) so the parent just
-// mounts/unmounts <Drawer> on an `open` flag; `onClose` fires after the slide-out
-// finishes. Esc + backdrop-click close; body scroll is locked while open.
+// Slides in on the iOS/Vaul sheet curve (see .drawer-* in globals.css). The enter
+// is entirely CSS's; this handles the exit (slide out, THEN unmount) so the parent
+// just mounts/unmounts <Drawer> on an `open` flag; `onClose` fires after the
+// slide-out finishes. Esc + backdrop-click close; body scroll locked while open.
 function Drawer({ title, subtitle, onClose, children, footer, width, flush }) {
-  const [shown, setShown] = useState(false);
-  const closing = useRef(false);
-  useEffect(() => {
-    const id = requestAnimationFrame(() => setShown(true));
-    return () => cancelAnimationFrame(id);
-  }, []);
+  // Only the EXIT is state-driven. A mounted panel is already in its open
+  // position (see .drawer-panel in globals.css) and animates itself in, so
+  // nothing about reaching the drawer depends on a frame being scheduled.
+  const [closing, setClosing] = useState(false);
+  const closed = useRef(false);
   const close = useCallback(() => {
-    if (closing.current) return;
-    closing.current = true;
-    setShown(false);
+    if (closed.current) return;
+    closed.current = true;
+    setClosing(true);
     setTimeout(() => onClose?.(), 480);   // matches the .drawer-* transition
   }, [onClose]);
   useEffect(() => {
@@ -303,9 +305,9 @@ function Drawer({ title, subtitle, onClose, children, footer, width, flush }) {
     return () => { document.removeEventListener('keydown', onKey); document.body.style.overflow = prev; };
   }, [close]);
   return h(React.Fragment, null,
-    h('div', { className: `drawer-backdrop ${shown ? 'drawer-in' : ''}`, onClick: close }),
+    h('div', { className: `drawer-backdrop ${closing ? 'drawer-out' : ''}`, onClick: close }),
     h('div', {
-      className: `drawer-panel ${shown ? 'drawer-in' : ''}`,
+      className: `drawer-panel ${closing ? 'drawer-out' : ''}`,
       style: width ? { maxWidth: width } : {},
       role: 'dialog', 'aria-modal': 'true', 'aria-label': typeof title === 'string' ? title : undefined,
     },
@@ -686,6 +688,16 @@ const Ico = {
     h('path', { d: 'M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16' }),
     h('path', { d: 'M8 16H3v5' }),
   ]),
+  // rotate-cw wrapped around a keyhole — secret rotation, not a generic reload.
+  // The ring is Lucide "RotateCw" verbatim; the keyhole inside is ours, and it
+  // echoes the closed padlock this tab is filed under so the row action reads
+  // as "turn the key over", never "refresh the table".
+  rotate: () => _icoSvg([
+    h('path',   { d: 'M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8' }),
+    h('path',   { d: 'M21 3v5h-5' }),
+    h('circle', { cx: 12, cy: 10.6, r: 1.6 }),
+    h('path',   { d: 'M12 12.2v2.6' }),
+  ]),
   // copy
   copy: () => _icoSvg([
     h('rect', { width: 14, height: 14, x: 8, y: 8, rx: 2, ry: 2 }),
@@ -786,6 +798,12 @@ const Ico = {
   key: () => _icoSvg([
     h('path',   { d: 'M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z' }),
     h('circle', { cx: 16.5, cy: 7.5, r: 0.5, fill: 'currentColor' }),
+  ]),
+  // lock (Lucide "Lock") — Secrets. Deliberately a CLOSED padlock and not the
+  // open "unlock" glyph: the value behind it is never returned to anyone.
+  lock: () => _icoSvg([
+    h('rect',  { width: 18, height: 11, x: 3, y: 11, rx: 2, ry: 2 }),
+    h('path',  { d: 'M7 11V7a5 5 0 0 1 10 0v4' }),
   ]),
   // webhook (Lucide "Webhook") — Webhooks
   webhook: () => _icoSvg([
@@ -939,6 +957,18 @@ const EaArt = {
       h('circle', { cx: 98, cy: 33, r: 3, style: _eaStyle('--ea-accent') }),
     ),
   ),
+  // secrets — a shut padlock on an isometric plinth. Its face carries a
+  // redaction bar instead of a keyhole on purpose: a keyhole is an invitation to
+  // open, and there is nothing here to open. No endpoint returns the value.
+  lock: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
+    h('polygon', { points: '70,63 100,74 70,85 40,74', style: _eaStyle('--ea-left', '--ea-line') }),
+    h('path', { d: 'M58 38 V30 A12 12 0 0 1 82 30 V38', strokeLinecap: 'round', style: _eaStyle(null, '--ea-p-line', 3) }),
+    h('rect', { x: 50, y: 36, width: 40, height: 34, rx: 4, style: _eaStyle('--ea-mid', '--ea-line', 1.5) }),
+    // The redaction bar. `--ea-line` as a FILL on purpose: it is the one tone
+    // that stays legible against --ea-mid in both the dark and the light ramp.
+    h('rect', { x: 58, y: 48, width: 24, height: 7, rx: 3.5, style: _eaStyle('--ea-line') }),
+    h('circle', { cx: 70, cy: 62, r: 3, style: _eaStyle('--ea-accent') }),
+  ),
 };
 
 // Shared empty-state block: floating art over a pulsing ground shadow, then
@@ -1076,7 +1106,9 @@ function useApi(onAuthFail) {
     return {
       get:   (p, o)    => call(p, o),
       post:  (p, b, o) => call(p, { method: 'POST',   headers: { 'content-type': 'application/json' }, body: JSON.stringify(b || {}), ...o }),
-      patch: (p, b)    => call(p, { method: 'PATCH',  headers: { 'content-type': 'application/json' }, body: JSON.stringify(b || {}) }),
+      // Third arg mirrors post's: it exists so a caller that renders the error
+      // inline can pass { quiet: true } and not get a duplicate toast.
+      patch: (p, b, o) => call(p, { method: 'PATCH',  headers: { 'content-type': 'application/json' }, body: JSON.stringify(b || {}), ...o }),
       put:   (p, raw)  => call(p, { method: 'PUT',    body: raw }),
       del:   (p)       => call(p, { method: 'DELETE' }),
     };
@@ -1445,6 +1477,11 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
     ...(me?.features?.appsEnabled ? [['Apps', [['apps', 'Apps', 'rocket']]]] : []),
     ['Developers', [
       ['apikeys',  'API Keys',  'key'],
+      // Org secrets. NOT flag-gated: the feature switch is the control plane's
+      // secrets keyring, which this page cannot see from here. A CP without one
+      // answers 503 on every /v1/secrets route and the tab renders that as the
+      // deployment state it is, rather than as an error.
+      ['secrets',  'Secrets',   'lock'],
       ['webhooks', 'Webhooks',  'webhook'],
     ]],
     ['Team', [
@@ -1721,6 +1758,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   const [tplsLoaded, setTplsLoaded] = useState(false);   // false while /v1/templates is in flight → modal shows "loading" vs "no templates"
   const [regions,  setRegions]    = useState([]);
   const [vols,     setVols]       = useState([]);
+  const [secrets,  setSecrets]    = useState([]);
   const gpuEnabled = !!me?.features?.gpuEnabled;
 
   const [query, setQuery]     = useState('');
@@ -1740,6 +1778,12 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     // Only when volumes is enabled — otherwise /v1/volumes 404s and the api
     // wrapper pops a "no such route" toast even on the sandboxes page.
     if (me?.features?.volumesEnabled) api.get('/v1/volumes').then(rows => setVols((rows || []).filter(v => v.state === 'available'))).catch(() => {});
+    // Org secrets, for the Secrets block in the New-sandbox drawer. `quiet`
+    // because a control plane with no keyring 503s every route here — that is a
+    // deployment state, not a page failure, and the block simply doesn't render.
+    api.get('/v1/secrets?limit=200', { quiet: true })
+      .then(r => setSecrets(r?.items || []))
+      .catch(() => setSecrets([]));
   }, [api, authedAt, me?.features?.volumesEnabled]);
 
   // Reset to page 1 when filters change.
@@ -1927,6 +1971,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     templatesLoaded: tplsLoaded,
     regions,
     volumes: vols,
+    secrets,
     gpuEnabled,
   });
 
@@ -2829,7 +2874,14 @@ function EntryChips({ items, onChange, placeholder, allow, disabled }) {
   return h('div', { className: 'frame bg-black/20 px-2 py-2 flex flex-wrap gap-1.5 items-center min-h-[var(--ctl-h)]' },
     items.map((it, i) => {
       const c = classifyEntry(it);
-      const rejected = c.kind === 'bad' ? c.error
+      // 'host' / 'header' are the Secrets tab's modes: `allow` takes EXACT
+      // hostnames (never a wildcard, never an address) and `headers` takes
+      // header names. Both delegate to the very validators that tab gates its
+      // submit button on, so a red chip and a disabled button cannot disagree.
+      const rejected =
+          allow === 'host'   ? secretAllowEntryProblem(it)
+        : allow === 'header' ? secretHeaderEntryProblem(it)
+        : c.kind === 'bad'   ? c.error
         : (allow === 'cidr' && c.kind === 'domain') ? 'the block list takes addresses only — put hostnames in Reachable'
         : null;
       return h('span', {
@@ -2858,6 +2910,83 @@ function EntryChips({ items, onChange, placeholder, allow, disabled }) {
   );
 }
 
+// What a control-plane-derived transform header reads as on the way out of the
+// API (REDACTED_SECRET_HEADER in apps/api/src/api/network.ts). A MARKER, not a
+// value: the write path refuses it, because a rule derived from an org-secret
+// binding is not part of the policy the tenant owns.
+const ORG_SECRET_MARKER = '<org-secret>';
+
+// A read-back `rules` map → the flat [{host, name, value}] row shape.
+const netRuleRows = (rules) => {
+  const rs = [];
+  for (const [host, list] of Object.entries(rules || {}))
+    for (const [name, value] of Object.entries(list?.[0]?.transform?.headers || {})) rs.push({ host, name, value });
+  return rs;
+};
+
+// Keep or drop each header of a `rules` map by its VALUE, dropping any host left
+// with no header at all (an empty rule is not a rule).
+const netFilterRules = (rules, keep) => {
+  const out = {};
+  for (const [host, list] of Object.entries(rules || {})) {
+    const headers = Object.fromEntries(Object.entries(list?.[0]?.transform?.headers || {}).filter(([, v]) => keep(v)));
+    if (Object.keys(headers).length) out[host] = [{ transform: { headers } }];
+  }
+  return out;
+};
+
+// THE half of the read-back that POST replaces — the tenant's own fields.
+//
+// GET /:id/network reports the policy IN FORCE, which includes the transform
+// rules derived from this sandbox's live org-secret bindings. Those are not
+// writable: their values come back as the marker above, and the write path
+// refuses one. Editable state built from the in-force view therefore posted a
+// derived rule straight back, and EVERY Apply on a sandbox with a binding
+// failed — including an Apply that changed nothing.
+//
+// A current control plane answers with `owned`, which is exactly that half.
+// Against one that does not, fall back to the top-level fields with the derived
+// headers dropped: the same set, minus what this panel cannot author.
+const netOwnedView = (v) => v?.owned ?? {
+  allow_out: v?.allow_out || [],
+  deny_out:  v?.deny_out  || [],
+  rules:     netFilterRules(v?.rules, x => x !== ORG_SECRET_MARKER),
+};
+
+// The other half: what the control plane derived. Only rules and domains are
+// ever derived, so the fallback is the complement of the one above.
+const netManagedView = (v) => v?.managed ?? {
+  allow_out: [],
+  rules: netFilterRules(v?.rules, x => x === ORG_SECRET_MARKER),
+  bindings: 0,
+};
+
+// One actionable line out of a policy refusal.
+//
+// The write path answers a schema failure with `String(zodError.message)`, and a
+// ZodError's message is a pretty-printed JSON array of issues. Rendering that
+// raw puts a JSON blob in the red banner where one sentence belongs — and for a
+// derived-rule refusal that sentence is the whole value of the answer.
+function networkErrorText(e) {
+  const body = e?.body;
+  const raw = String(body?.error ?? e?.message ?? e ?? '');
+  const pick = (issues) => {
+    const lines = [];
+    for (const it of issues) if (it && typeof it.message === 'string') lines.push(it.message);
+    return [...new Set(lines)].slice(0, 3).join(' · ');
+  };
+  if (Array.isArray(body?.issues)) { const s = pick(body.issues); if (s) return s; }
+  const t = raw.trim();
+  if (t.startsWith('[') || t.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(t);
+      const s = pick(Array.isArray(parsed) ? parsed : [parsed]);
+      if (s) return s;
+    } catch { /* not a serialized issue list — the raw string is the message */ }
+  }
+  return apiErrorSummary(body) || raw;
+}
+
 function NetworkSection({ api, sandboxId, onApplied }) {
   const [loaded, setLoaded]   = useState(null);   // policy as the server has it
   const [allow, setAllow]     = useState([]);
@@ -2868,22 +2997,30 @@ function NetworkSection({ api, sandboxId, onApplied }) {
   const [warn, setWarn]       = useState('');
   const [ok, setOk]           = useState(false);
 
+  // Editable state comes from the OWNED half only. Everything the control plane
+  // derived is shown read-only below and never enters allow/deny/rules.
   const hydrate = (v) => {
-    setAllow(v.allow_out || []);
-    setDeny(v.deny_out || []);
-    const rs = [];
-    for (const [host, list] of Object.entries(v.rules || {}))
-      for (const [name, value] of Object.entries(list?.[0]?.transform?.headers || {})) rs.push({ host, name, value });
-    setRules(rs);
+    const own = netOwnedView(v);
+    setAllow(own.allow_out || []);
+    setDeny(own.deny_out || []);
+    setRules(netRuleRows(own.rules));
     setLoaded(v);
   };
   useEffect(() => {
     let alive = true;
     api.get(`/v1/sandboxes/${sandboxId}/network`)
-      .then(v => { if (alive) hydrate(v); })
-      .catch(e => { if (alive) setErr(String(e?.message || e)); });
+      // The GET carries a `warning` of its own (an over-cap merge the read cannot
+      // apply). Only the POST's was ever read, so a policy that was already
+      // broken on arrival looked healthy until you touched it.
+      .then(v => { if (alive) { hydrate(v); setWarn(v?.warning || ''); } })
+      .catch(e => { if (alive) setErr(networkErrorText(e)); });
     return () => { alive = false; };
   }, [sandboxId]);
+
+  const owned          = loaded ? netOwnedView(loaded) : null;
+  const managed        = loaded ? netManagedView(loaded) : null;
+  const managedRows    = netRuleRows(managed?.rules);
+  const managedDomains = managed?.allow_out || [];
 
   const ALL = '0.0.0.0/0';
   const denyAll   = deny.includes(ALL);
@@ -2891,15 +3028,19 @@ function NetworkSection({ api, sandboxId, onApplied }) {
   const addresses = allow.filter(a => classifyEntry(a).kind === 'cidr');
   const liveRules = rules.filter(r => r.host && r.name && r.value);
 
-  // The whole point of the panel: what this policy DOES, in one sentence.
+  // The whole point of the panel: what this policy DOES, in one sentence. The
+  // derived domains count as reachable — they are in force whether or not this
+  // panel authored them, and a sentence that omitted them would be wrong.
+  const reachable = [...domains, ...addresses, ...managedDomains];
+
   const effect = (() => {
-    if (denyAll && !allow.length) return 'No outbound traffic. The sandbox cannot reach anything.';
+    if (denyAll && !reachable.length) return 'No outbound traffic. The sandbox cannot reach anything.';
     // Name the destinations rather than counting them — "2 hostnames" tells you
     // nothing you can act on, and at these list sizes the names always fit.
     const list = (xs) => xs.length <= 3
       ? xs.slice(0, -1).join(', ') + (xs.length > 1 ? ' and ' : '') + xs[xs.length - 1]
       : `${xs.slice(0, 2).join(', ')} and ${xs.length - 2} more`;
-    if (denyAll) return `Only ${list([...domains, ...addresses])} reachable. Everything else is blocked.`;
+    if (denyAll) return `Only ${list(reachable)} reachable. Everything else is blocked.`;
     if (deny.length) return `Everything reachable except ${list(deny)}.`;
     return 'Full outbound internet access.';
   })();
@@ -2915,15 +3056,13 @@ function NetworkSection({ api, sandboxId, onApplied }) {
   // The one non-obvious rule in the whole model, surfaced with its fix attached.
   const needsDenyAll = domains.length > 0 && !denyAll;
 
+  // Measured against the OWNED half, which is what hydrate seeded the editor
+  // from. Against the in-force view a fresh load read as dirty on any sandbox
+  // with a binding, because the derived rules are in one and not the other.
   const dirty = loaded && (
-    JSON.stringify([...allow].sort()) !== JSON.stringify([...(loaded.allow_out || [])].sort()) ||
-    JSON.stringify([...deny].sort())  !== JSON.stringify([...(loaded.deny_out || [])].sort()) ||
-    JSON.stringify(liveRules) !== JSON.stringify((() => {
-      const rs = [];
-      for (const [host, list] of Object.entries(loaded.rules || {}))
-        for (const [name, value] of Object.entries(list?.[0]?.transform?.headers || {})) rs.push({ host, name, value });
-      return rs;
-    })())
+    JSON.stringify([...allow].sort()) !== JSON.stringify([...(owned.allow_out || [])].sort()) ||
+    JSON.stringify([...deny].sort())  !== JSON.stringify([...(owned.deny_out || [])].sort()) ||
+    JSON.stringify(liveRules) !== JSON.stringify(netRuleRows(owned.rules))
   );
 
   const apply = async (over) => {
@@ -2941,16 +3080,16 @@ function NetworkSection({ api, sandboxId, onApplied }) {
       if (res.warning) setWarn(res.warning);
       setOk(true); setTimeout(() => setOk(false), 1800);
       onApplied?.();
-    } catch (e) { setErr(String(e?.message || e)); }
+    } catch (e) { setErr(networkErrorText(e)); }
     finally { setBusy(false); }
   };
 
   const statusTone = !loaded ? 'text-zinc-600'
-    : (denyAll && !allow.length) ? 'text-red-400'
+    : (denyAll && !reachable.length) ? 'text-red-400'
     : (denyAll || deny.length) ? 'text-amber-300' : 'text-zinc-500';
   const statusText = !loaded ? 'loading…'
-    : (denyAll && !allow.length) ? 'no egress'
-    : denyAll ? `allow-list · ${allow.length}`
+    : (denyAll && !reachable.length) ? 'no egress'
+    : denyAll ? `allow-list · ${reachable.length}`
     : deny.length ? `block-list · ${deny.length}` : 'open';
 
   const rowLabel = (t, hint) => h('div', { className: 'flex items-baseline gap-2 mb-1.5' },
@@ -2988,6 +3127,12 @@ function NetworkSection({ api, sandboxId, onApplied }) {
 
     rowLabel('Reachable', 'addresses, hostnames or *.wildcards'),
     h(EntryChips, { items: allow, onChange: setAllow, disabled: busy, placeholder: 'api.example.com, *.github.com, 8.8.8.8' }),
+    // Hostnames the control plane opened for a bound secret. In force, but not
+    // this panel's to edit — so they show without the × and never enter `allow`.
+    managedDomains.length > 0 && h('div', { className: 'mt-1.5' },
+      h(EntryChips, { items: managedDomains, onChange: () => {}, disabled: true }),
+      h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'from a secret binding'),
+    ),
     needsDenyAll && h('div', { className: 'flex items-center gap-2 mt-1.5 text-[11px] text-amber-300/90' },
       h('span', null, 'Hostname rules only apply once everything else is blocked.'),
       h('button', {
@@ -3003,6 +3148,25 @@ function NetworkSection({ api, sandboxId, onApplied }) {
 
     h('div', { className: 'mt-3' },
       rowLabel('Request headers', 'injected on outbound calls to a host'),
+      // Rules the control plane derived from this sandbox's secret bindings.
+      // They are genuinely in force, so hiding them would report a policy the
+      // sandbox is not running — but they are not yours to edit, and the value
+      // is a marker, never the credential. Same columns as the editable grid
+      // below so the two read as one table.
+      managedRows.length > 0 && h('div', { className: 'mb-2' },
+        h('div', { className: 'grid gap-1.5', style: { gridTemplateColumns: 'minmax(0,1.2fr) minmax(0,1fr) minmax(0,1.4fr) auto' } },
+          ...managedRows.flatMap((r, i) => [
+            h('div', { key: `mh${i}`, className: 'frame bg-black/20 px-2 h-[var(--ctl-h)] flex items-center font-mono text-[12px] text-zinc-400 truncate', title: r.host }, r.host),
+            h('div', { key: `mn${i}`, className: 'frame bg-black/20 px-2 h-[var(--ctl-h)] flex items-center font-mono text-[12px] text-zinc-400 truncate', title: r.name }, r.name),
+            h('div', {
+              key: `mv${i}`, className: 'frame bg-black/20 px-2 h-[var(--ctl-h)] flex items-center font-mono text-[12px] text-zinc-600 truncate',
+              title: 'the credential is never returned — the proxy substitutes it on the way out',
+            }, r.value),
+            h('span', { key: `mt${i}`, className: 'flex items-center text-[11px] text-zinc-600 px-1' }, 'managed'),
+          ]),
+        ),
+        h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'from a secret binding'),
+      ),
       rules.length > 0 && h('div', { className: 'grid gap-1.5 mb-1.5', style: { gridTemplateColumns: 'minmax(0,1.2fr) minmax(0,1fr) minmax(0,1.4fr) auto' } },
         ...rules.flatMap((r, i) => [
           h('input', {
@@ -3032,11 +3196,12 @@ function NetworkSection({ api, sandboxId, onApplied }) {
         onClick: () => setRules([...rules, { host: '', name: '', value: '' }]),
       }, '+ add header'),
       // Honest about what a header on an HTTPS host costs: the platform has to
-      // terminate TLS for that host to write into the request.
-      liveRules.length > 0 && h('div', { className: 'text-[11px] text-zinc-600 mt-2 leading-relaxed' },
-        'To add headers over HTTPS, Platinum terminates TLS for ',
-        h('span', { className: 'text-zinc-400' }, [...new Set(liveRules.map(r => r.host))].join(', ')),
-        ' using a certificate authority generated for this sandbox alone. Every other host is passed through untouched.'),
+      // terminate TLS for that host to write into the request. A binding's host
+      // is terminated on exactly the same terms, so it is named here too.
+      (liveRules.length + managedRows.length) > 0 && h('div', { className: 'text-[11px] text-zinc-600 mt-2 leading-relaxed' },
+        'TLS is terminated for ',
+        h('span', { className: 'text-zinc-400' }, [...new Set([...liveRules, ...managedRows].map(r => r.host))].join(', ')),
+        ' under a CA minted for this sandbox alone; every other host passes through untouched.'),
     ),
 
     problems.length > 0 && h('div', { className: 'frame border-red-900/50 bg-red-950/15 text-red-300/90 text-[11px] px-3 py-2 mt-3 space-y-0.5' },
@@ -3245,6 +3410,64 @@ const XTERM_LIGHT = {
   brightBlue: '#0b5cad', brightMagenta: '#8250df', brightCyan: '#0e7490', brightWhite: '#24292f',
 };
 
+// The in-VM agent creates every PTY at a FIXED 80×24 (invm-agent's pty.Setsize)
+// and the terminal WebSocket is a raw byte pipe in both directions — there is no
+// resize frame the browser can send, and any bytes we did send would be typed
+// straight into the user's shell. So 80×24 is not a default we can negotiate
+// away: it is the geometry every program on the other end formats its output for.
+//
+// This pane used to hand xterm to the fit addon, which sizes the grid to whatever
+// the container happens to be — ~128 columns in the sandbox detail drawer. The
+// renderer then read a byte stream that bash had laid out for 80 columns as if it
+// were 128 wide. readline decides where to wrap, how many rows a line occupies
+// and how far to move the cursor back up using ITS width, so once a prompt plus
+// command ran past 80 columns every following prompt redraw landed on top of
+// output already on screen: "baseline: 200se", "bound: 200r:/#", and whole result
+// lines painted over before they could be read. A swallowed line reads as a pass,
+// which is how this was found — during a security check.
+//
+// So the renderer is pinned to the guest's geometry and the FONT is what flexes
+// to fill the pane. Nothing is negotiated, nothing is typed into the shell, and a
+// window resize can no longer desynchronise the two ends — it only rescales.
+const PTY_COLS = 80;
+const PTY_ROWS = 24;
+const TERM_FONT = 'JetBrains Mono, ui-monospace, Menlo, monospace';
+// Cell box of one character per 1px of font-size, measured off a throwaway span.
+// xterm derives its own cell box from the real font exactly this way (a span
+// holding a 'W'), and both metrics scale linearly with font-size — so measuring
+// once answers "what size makes an 80×24 grid fit this pane" in a single pass.
+// Reading it back off xterm's rendered grid instead would need a frame per step,
+// and the pane can be opened in a document that is not producing any.
+const CELL_REF_PX = 20;
+function refCell() {
+  const probe = document.createElement('span');
+  probe.textContent = 'W';
+  probe.style.cssText = `position:absolute;visibility:hidden;white-space:pre;line-height:normal;font:${CELL_REF_PX}px ${TERM_FONT}`;
+  document.body.appendChild(probe);
+  const r = probe.getBoundingClientRect();
+  probe.remove();
+  if (!r.width || !r.height) return null;
+  return { w: r.width / CELL_REF_PX, h: r.height / CELL_REF_PX };
+}
+function fitFixedGrid(term, host) {
+  if (!term || !host) return;
+  // The grid is pinned FIRST and unconditionally: if the pane can't be measured
+  // (not laid out yet, zero-size tab) we skip the cosmetic rescale, never the fix.
+  try { term.resize(PTY_COLS, PTY_ROWS); } catch { return; }
+  const cs = getComputedStyle(host);
+  const availW = host.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+  const availH = host.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
+  const cell = refCell();
+  if (!cell || !(availW > 40 && availH > 40)) return;
+  // The row box is a ceil() of the char height, so it can run up to a pixel per
+  // row over what this arithmetic predicts — hold back that pixel, or the last
+  // row lands under the fold on the panes where height is the binding limit.
+  const size = Math.min((availW - 2) / (cell.w * PTY_COLS), (availH - PTY_ROWS) / (cell.h * PTY_ROWS));
+  const next = Math.max(8, Math.min(20, Math.floor(size)));
+  if (next === term.options.fontSize) return;
+  try { term.options.fontSize = next; term.resize(PTY_COLS, PTY_ROWS); } catch {}
+}
+
 function TerminalPane({ sandbox, bare }) {
   const theme = React.useContext(ChartThemeCtx);
   const containerRef = React.useRef(null);
@@ -3260,12 +3483,15 @@ function TerminalPane({ sandbox, bare }) {
 
   useEffect(() => {
     if (!sandbox || !containerRef.current) return;
-    let term, fit, ws;
+    let term, ws;
     let cancelled = false;
 
     (async () => {
       try {
-        // Load xterm + addon from CDN on demand (keep first-render cheap)
+        // Load xterm from CDN on demand (keep first-render cheap). The fit addon
+        // used to be loaded alongside it; it is gone because the grid is pinned to
+        // the guest PTY's fixed 80×24 (see fitFixedGrid) and must never be fitted
+        // to the container.
         if (!window.Terminal) {
           await new Promise((res, rej) => {
             const css = document.createElement('link');
@@ -3274,13 +3500,7 @@ function TerminalPane({ sandbox, bare }) {
             document.head.appendChild(css);
             const s1 = document.createElement('script');
             s1.src = 'https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js';
-            s1.onload = () => {
-              const s2 = document.createElement('script');
-              s2.src = 'https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js';
-              s2.onload = res;
-              s2.onerror = rej;
-              document.head.appendChild(s2);
-            };
+            s1.onload = res;
             s1.onerror = rej;
             document.head.appendChild(s1);
           });
@@ -3293,11 +3513,11 @@ function TerminalPane({ sandbox, bare }) {
           theme: theme === 'light' ? XTERM_LIGHT : XTERM_DARK,
           cursorBlink: true,
           scrollback: 5000,
+          cols: PTY_COLS,
+          rows: PTY_ROWS,
         });
-        fit = new window.FitAddon.FitAddon();
-        term.loadAddon(fit);
         term.open(containerRef.current);
-        fit.fit();
+        fitFixedGrid(term, containerRef.current);
         termRef.current = term;
 
         // The dashboard is served by the Vercel frontend (platinum.dev /
@@ -3311,7 +3531,15 @@ function TerminalPane({ sandbox, bare }) {
         const wsUrl = `${wsBase}/v1/sandboxes/${sandbox.id}/terminal`;
         ws = new WebSocket(wsUrl);
         ws.binaryType = 'arraybuffer';
-        ws.onopen    = () => { setStatus('connected'); term.write('\x1b[36m✓ connected — ' + sandbox.id + '\x1b[0m\r\n'); term.focus(); };
+        ws.onopen    = () => {
+          setStatus('connected');
+          // Second fit pass, for the panes that mount before they have a size —
+          // the first ran the instant term.open() returned. Cheap and idempotent:
+          // it no-ops once the measured font size stops changing.
+          fitFixedGrid(term, containerRef.current);
+          term.write('\x1b[36m✓ connected — ' + sandbox.id + '\x1b[0m\r\n');
+          term.focus();
+        };
         ws.onclose   = () => { setStatus('disconnected'); term.write('\r\n\x1b[33m✗ disconnected\x1b[0m\r\n'); };
         ws.onerror   = () => { setStatus('error'); };
         ws.onmessage = (e) => {
@@ -3326,7 +3554,9 @@ function TerminalPane({ sandbox, bare }) {
         term.focus();
         const onContainerClick = () => term.focus();
         containerRef.current?.addEventListener('click', onContainerClick);
-        const onResize = () => { try { fit.fit(); } catch {} };
+        // A window resize only rescales the font — the 80×24 grid is fixed, so
+        // the two ends can never drift apart the way a fitted grid would.
+        const onResize = () => { try { fitFixedGrid(term, containerRef.current); } catch {} };
         window.addEventListener('resize', onResize);
         // Hand listener handles up so the OUTER cleanup can remove them. The
         // previous code returned them from inside the async IIFE — which is
@@ -7000,12 +7230,17 @@ function AuditLog({ api, me, authedAt }) {
 
 // Fallback scope resources (mirrors backend SCOPE_RESOURCES). The live list is
 // fetched from GET /v1/auth/scopes so the UI never drifts from what's enforced.
+// `actions` and `presetable` are load-bearing, not decoration: the drawer builds
+// the token set from them, so a stale fallback here must not claim a resource
+// has an action it does not (or omit `use`, which would hide the toggle).
 const DEFAULT_SCOPE_RESOURCES = [
-  { key: 'sandboxes', label: 'Sandboxes', blurb: 'Spin up and drive microVMs.' },
-  { key: 'templates', label: 'Templates', blurb: 'Build and version images.' },
-  { key: 'volumes',   label: 'Volumes',   blurb: 'Persistent disks to mount.' },
-  { key: 'apps',      label: 'Apps',      blurb: 'Long-running deployments.' },
+  { key: 'sandboxes', label: 'Sandboxes', blurb: 'Spin up and drive microVMs.',  actions: ['read', 'write'], presetable: true },
+  { key: 'templates', label: 'Templates', blurb: 'Build and version images.',    actions: ['read', 'write'], presetable: true },
+  { key: 'volumes',   label: 'Volumes',   blurb: 'Persistent disks to mount.',   actions: ['read', 'write'], presetable: true },
+  { key: 'apps',      label: 'Apps',      blurb: 'Long-running deployments.',    actions: ['read', 'write'], presetable: true },
+  { key: 'secrets',   label: 'Secrets',   blurb: 'Org credentials the proxy injects.', actions: ['read', 'write', 'use'], presetable: false },
 ];
+const resourceActions = (r) => (Array.isArray(r?.actions) && r.actions.length ? r.actions : ['read', 'write']);
 // Human label for a scope token: '*' → Full Access, 'sandboxes:*' → sandboxes,
 // 'sandboxes:read' → sandboxes: read.
 function scopeLabel(s) {
@@ -7030,21 +7265,35 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated }) {
   const [expires, setExpires] = useState('');
   const [mode, setMode] = useState('full');    // 'full' | 'read' | 'custom'
   const [matrix, setMatrix] = useState({});      // { [resKey]: 'none' | 'read' | 'write' }
+  const [extra, setExtra] = useState({});        // { [resKey]: { use: bool } } — actions off the ladder
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const [created, setCreated] = useState(null);
 
+  // Resources the auto-derived presets cover. `presetable: false` (secrets)
+  // stays out of "Read-only" for the same reason it has no one-click preset on
+  // the backend — see SCOPE_PRESETS in scopes.ts. Keep this filter in step with
+  // it or the drawer will mint a scope set the preset list does not describe.
+  const presetable = useMemo(() => resources.filter(r => r.presetable !== false), [resources]);
+
   const scopes = useMemo(() => {
     if (mode === 'full') return ['*'];
-    if (mode === 'read') return resources.map(r => `${r.key}:read`);
+    if (mode === 'read') return presetable.map(r => `${r.key}:read`);
     const out = [];
     for (const r of resources) {
       const lvl = matrix[r.key] || 'none';
+      // Emit the EXACT action, never `${r.key}:*`. The wildcard means "every
+      // action this resource declares", so the old `write` rung silently picked
+      // up any action added later — it would have handed `secrets:use` (write
+      // the credential onto outbound requests) to anyone who dragged the
+      // Secrets slider to "Read + Write". `use` is a separate toggle below, not
+      // a rung on this ladder.
       if (lvl === 'read') out.push(`${r.key}:read`);
-      else if (lvl === 'write') out.push(`${r.key}:*`);
+      else if (lvl === 'write') out.push(`${r.key}:write`);
+      if (extra[r.key]?.use && resourceActions(r).includes('use')) out.push(`${r.key}:use`);
     }
     return out;
-  }, [mode, matrix, resources]);
+  }, [mode, matrix, extra, resources, presetable]);
   const valid = name.trim() && (mode !== 'custom' || scopes.length > 0);
 
   const submit = async () => {
@@ -7104,7 +7353,7 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated }) {
         options: [{ key: 'full', label: 'Full access' }, { key: 'read', label: 'Read-only' }, { key: 'custom', label: 'Custom' }],
       }),
       mode === 'full' && h('div', { className: 'text-[12px] text-zinc-500 mt-2.5' }, 'Everything — read and write on all resources, the same reach as your own session.'),
-      mode === 'read' && h('div', { className: 'text-[12px] text-zinc-500 mt-2.5' }, 'Read every resource, change nothing. Good for dashboards, monitors, and CI checks.'),
+      mode === 'read' && h('div', { className: 'text-[12px] text-zinc-500 mt-2.5' }, 'Read every resource except secrets, change nothing. Good for dashboards, monitors, and CI checks.'),
       mode === 'custom' && h('div', { className: 'mt-3 space-y-2' },
         resources.map(r => h('div', { key: r.key, className: 'frame p-3 bg-zinc-950/40' },
           h('div', { className: 'flex items-baseline justify-between gap-2 mb-2' },
@@ -7115,6 +7364,24 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated }) {
             full: true, value: matrix[r.key] || 'none', ariaLabel: r.label + ' access', options: LEVELS,
             onChange: v => setMatrix(m => ({ ...m, [r.key]: v })),
           }),
+          // `use` is off the none|read|write ladder on purpose: it is not "more
+          // than write", it is a different capability. For secrets it lets the
+          // key bind a credential onto a sandbox, so the plaintext leaves the
+          // network on that sandbox's requests — grant it on its own.
+          resourceActions(r).includes('use') && h('label', {
+            className: 'flex items-start gap-2 mt-2.5 cursor-pointer select-none',
+          },
+            h('input', {
+              type: 'checkbox', className: 'mt-0.5',
+              checked: !!extra[r.key]?.use,
+              onChange: e => { const on = e.target.checked; setExtra(x => ({ ...x, [r.key]: { ...x[r.key], use: on } })); },
+            }),
+            h('span', { className: 'text-[12px] text-zinc-400' },
+              'Use — bind a secret to a sandbox',
+              h('span', { className: 'block text-[11px] text-zinc-600' },
+                'The proxy then writes the value onto that sandbox’s outbound requests. Anyone holding this can read the secret through the sandbox.'),
+            ),
+          ),
         )),
       ),
     ),
@@ -7213,6 +7480,783 @@ function ApiKeys({ api, me, authedAt }) {
     ),
 
     drawerOpen && h(CreateKeyDrawer, { api, resources, onClose: () => setDrawerOpen(false), onCreated: refreshKeys }),
+  );
+}
+
+// ── secrets tab ────────────────────────────────────────────────────
+// Org credentials a sandbox SPENDS but never HOLDS. The value is stored once,
+// encrypted, in the control plane. The host's egress proxy writes it into the
+// request headers the secret names, on its way out to the hosts the secret
+// allows. Nothing inside the guest ever holds it: no environment variable, no
+// file, no token to find.
+//
+// THE RULE THIS WHOLE PANEL IS BUILT AROUND: there is no value to show. No
+// endpoint returns one, at any role, including a platform admin's (rule 1 in
+// apps/api/src/api/secrets.ts). So this UI has no reveal, no copy-value, and no
+// masked field that unmasks. An affordance implying otherwise would be a lie
+// about the product's only claim — and the first thing someone would reach for
+// in an incident, learning the hard way that it was never true.
+//
+// Everything else here follows from that:
+//   - create and rotate take a value and drop it from client state on submit;
+//   - `allow` is EXACT hostnames, and a leading `*.` is refused inline (the
+//     server refuses it too — the inline check is a courtesy, not the control);
+//   - editing allow/headers IS disclosure, and the edit form says so in the
+//     open, at the field, not in a tooltip;
+//   - a bind the sandbox's egress policy cannot carry comes back naming what is
+//     missing, and those lines are rendered VERBATIM — they are the whole value
+//     of that refusal;
+//   - rotation keeps every binding's placeholder, so nothing needs rebinding.
+
+// Mirrors the server validators (apps/api/src/api/secrets.ts). The API is
+// authoritative; these exist so the mistakes people actually make are answered
+// before a round trip — and, for the value, so a bad paste never leaves the tab.
+const SECRET_NAME_RE      = /^[a-z][a-z0-9_-]{0,63}$/;
+const SECRET_ENV_NAME_RE  = /^[A-Z_][A-Z0-9_]{0,63}$/;
+// Visible ASCII + SP/HTAB. A CR or LF in a value the proxy writes into a header
+// terminates the header block early, which is request smuggling.
+const SECRET_VALUE_SAFE_RE = /^[\t\x20-\x7e]*$/;
+const SECRET_MAX_VALUE_BYTES = 4096;
+const SECRET_MAX_ALLOW    = 32;
+const SECRET_MAX_HEADERS  = 16;
+const SECRET_MAX_DESC     = 500;
+
+// One bare message for one `allow` entry, or null. EXACT hostnames only: a
+// wildcard names a whole space of hosts, including ones an attacker can register
+// in, and a host the sandbox can both write to and read back IS the credential
+// published. Called from EntryChips (mode 'host') as well as the submit gates.
+function secretAllowEntryProblem(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return 'empty';
+  if (s.startsWith('*')) return 'wildcards are refused — name the exact hostname';
+  const c = classifyEntry(s);
+  if (c.kind === 'bad') return c.error;
+  if (c.kind === 'cidr') return 'a secret is allowed to hostnames, not addresses';
+  return null;
+}
+
+// One bare message for one `headers` entry, or null. Framing and proxy-hop
+// headers are refused: overriding them desynchronizes the proxy↔origin stream.
+function secretHeaderEntryProblem(raw) {
+  const n = String(raw || '').trim().toLowerCase();
+  if (!n) return 'empty';
+  if (!HEADER_NAME_RE.test(n)) return 'not a valid header name';
+  if (FORBIDDEN_HEADERS.has(n)) return 'controls message framing or the proxy hop — it cannot carry a secret';
+  return null;
+}
+
+// Prefixed problem lines for a whole list, plus the count cap.
+function secretListProblems(items, per, cap, noun) {
+  const out = [];
+  for (const it of items) { const p = per(it); if (p) out.push(`${it}: ${p}`); }
+  if (items.length > cap) out.push(`at most ${cap} ${noun} (got ${items.length})`);
+  return out;
+}
+const secretAllowProblems   = (xs) => secretListProblems(xs, secretAllowEntryProblem,  SECRET_MAX_ALLOW,   'hostnames');
+const secretHeaderProblems  = (xs) => secretListProblems(xs, secretHeaderEntryProblem, SECRET_MAX_HEADERS, 'header names');
+
+// The value's own check. It never echoes the value, its length, or which byte
+// offended — for the same reason the server's message doesn't: an error shaped
+// by the value is an oracle for anyone who can watch which writes fail.
+function secretValueProblem(v) {
+  if (!v) return 'a value is required';
+  if (!SECRET_VALUE_SAFE_RE.test(v)) {
+    return 'printable ASCII, space or tab only — the value is written verbatim into a request header, and a line break there is request smuggling';
+  }
+  // Safe to measure in code units: the check above already excluded every
+  // non-ASCII byte, so length === byte length here.
+  if (v.length > SECRET_MAX_VALUE_BYTES) return `at most ${SECRET_MAX_VALUE_BYTES} bytes`;
+  return null;
+}
+
+// Sorted-lowercase compare — the server canonicalizes both lists (normalize,
+// dedupe, sort) before storing, so this is the comparison that decides whether
+// an edit actually touches the routing decision.
+const secretSameList = (a, b) =>
+  JSON.stringify([...(a || [])].map(x => String(x).toLowerCase()).sort()) ===
+  JSON.stringify([...(b || [])].map(x => String(x).toLowerCase()).sort());
+
+// The message a 403 on this surface deserves. `secrets:use` is not "more than
+// write": it is the capability that discloses the value, so a key holding only
+// `secrets:write` failing here is EXPECTED, and must read as an explanation
+// rather than as a generic failure.
+function secretForbiddenMessage(body) {
+  if (body?.code === 'insufficient_scope') {
+    // Keep the WHY to one clause: widening an allowlist is a disclosure, which
+    // is the whole reason these are separate grants and not one. Then say what
+    // to do — a 403 that does not end in a fix just strands the reader.
+    return 'Editing routing needs secrets:use as well as secrets:write — widening an allowlist discloses the value. '
+      + 'Use an owner/admin session, or a key with Use enabled.';
+  }
+  if (body?.code === 'owner_admin_only') {
+    return 'Owners and admins only. Members can read this inventory, not change it.';
+  }
+  return String(body?.error || 'Not permitted.');
+}
+
+// One error string out of any failure on this surface, with the two refusals
+// that are not failures spelled out.
+const secretErr = (e) => {
+  if (e?.status === 403) return secretForbiddenMessage(e?.body);
+  return String(e?.body?.error || e?.message || e);
+};
+
+function Secrets({ api, me, authedAt }) {
+  const [rows, setRows] = useState(null);
+  const [total, setTotal] = useState(0);
+  const [truncated, setTruncated] = useState(false);   // >1 page: the API cursors further
+  const [err, setErr] = useState('');
+  const [unavailable, setUnavailable] = useState('');  // 503 — no keyring on this control plane
+  const [createOpen, setCreateOpen] = useState(false);
+  const [editFor, setEditFor] = useState(null);
+  const [rotateFor, setRotateFor] = useState(null);
+  const [bindFor, setBindFor] = useState(null);
+  // Mirrors canManageSecrets (apps/api/src/api/secrets.ts): a platform admin, or
+  // an org owner/admin. Reads stay open to any member because they return
+  // metadata only, so a member gets the inventory and none of the buttons that
+  // would 403 — rather than buttons that look live and aren't.
+  const canManage = me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin';
+
+  const refresh = useCallback(async () => {
+    try {
+      // `quiet` because this polls: a control plane with no keyring 503s every
+      // route here, and an un-quiet poll would stack a toast every 5 seconds.
+      const r = await api.get('/v1/secrets?limit=200', { quiet: true });
+      setRows(r?.items ?? []); setTotal(r?.total ?? 0); setTruncated(!!r?.cursor);
+      setErr(''); setUnavailable('');
+    } catch (e) {
+      if (e?.status === 503) { setUnavailable(String(e?.body?.error || e?.message || e)); setRows([]); setErr(''); }
+      else { setErr(secretErr(e)); }
+    }
+  }, [api]);
+  useEffect(() => { setRows(null); refresh(); }, [api, authedAt, refresh]);
+  usePolling(refresh, 5000, [refresh]);
+
+  const del = async (s) => {
+    if (!await confirm({
+      title: `Delete ${s.name}?`,
+      // Two sentences, like every other delete confirm here. The typed-name gate
+      // below is what actually prevents the accident; the body only has to carry
+      // the two things a reader cannot undo by clicking again — nothing to
+      // restore from, and the credential outlives us at its provider.
+      body: 'Bindings are revoked and the value is erased. Nothing can restore it — revoke it at its provider too.',
+      confirmWord: s.name,
+      confirmLabel: 'Delete', danger: true,
+    })) return;
+    try {
+      await api.del(`/v1/secrets/${s.id}`);
+      toast.success(`${s.name} deleted · value erased`);
+      await refresh();
+    } catch { /* toasted */ }
+  };
+
+  // Two names, then a count. Naming them is what makes an allowlist reviewable
+  // at a glance; the full list rides in the title for the rest.
+  const listCell = (xs) => {
+    const a = xs || [];
+    if (!a.length) return '—';
+    return a.length <= 2 ? a.join(', ') : `${a.slice(0, 2).join(', ')} +${a.length - 2}`;
+  };
+
+  return h(React.Fragment, null,
+    h('div', { className: 'flex items-center justify-end gap-4 mb-4' },
+      canManage && !unavailable && h('button', {
+        onClick: () => setCreateOpen(true),
+        className: 'btn-primary shrink-0',
+      }, '+ New secret'),
+    ),
+
+    // A CP with no secrets keyring answers 503 on every route here. That is a
+    // deployment state, not a page failure — name the env vars an operator sets
+    // instead of dropping a red strip over an empty table.
+    unavailable && h('div', { className: 'frame border-amber-900/60 bg-amber-950/20 px-3 py-2.5 mb-4' },
+      h('div', { className: 'text-[13px] text-amber-300 mb-1' }, 'Secrets are not enabled on this control plane.'),
+      h('div', { className: 'text-[12px] text-zinc-400 leading-relaxed' },
+        'There is no encryption keyring configured, so nothing here can seal or open a value. ',
+        'An operator turns the feature on by setting ',
+        h('code', { className: 'text-zinc-300' }, 'PT_SECRETS_ACTIVE_KID'), ' and ',
+        h('code', { className: 'text-zinc-300' }, 'PT_SECRETS_KEY_<KID>'), '.'),
+      h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' }, unavailable),
+    ),
+    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
+
+    // The table is skipped entirely when the feature is off: an empty inventory
+    // is not a fact about this org, and rendering one under the notice above
+    // would state it as if it were.
+    !unavailable && h('div', { className: 'frame overflow-x-auto' },
+      h('table', { className: 'w-full data-table' },
+        h('thead', { className: 'bg-zinc-950 text-zinc-500' },
+          h('tr', null,
+            h('th', null, 'name'), h('th', null, 'sent to'), h('th', null, 'in header'),
+            h('th', null, 'on echo'), h('th', null, 'last used'),
+            h('th', null, 'created'), h('th', { className: 'text-right' }, 'actions'),
+          )),
+        h('tbody', { className: 'divide-y divide-zinc-900' },
+          rows == null ? SkelRows([{ w: 130 }, { w: 150, cls: 'font-mono' }, { w: 110, cls: 'font-mono' }, { type: 'badge' }, { w: 70 }, { w: 70 }, { type: 'btns', n: 4, cls: 'text-right' }], 5)
+          : rows.length === 0 ? h('tr', null, h('td', { colSpan: 7, className: 'py-10 text-center' },
+              h(EmptyState, {
+                art: EaArt.lock(), delay: -0.9,
+                title: 'No secrets yet.',
+                hint: canManage
+                  ? 'store a credential your sandboxes can spend without holding it'
+                  : 'an owner or admin stores these',
+              })))
+          : rows.map(s => h('tr', { key: s.id },
+              // Name only. The generation and the description are per-secret
+              // facts you read once, not columns you scan down — both are in
+              // the bindings drawer.
+              h('td', { className: 'text-zinc-200 text-[13px]' },
+                h('div', { className: 'font-mono' }, s.name),
+              ),
+              h('td', { className: 'text-zinc-400 text-[12px] font-mono max-w-[220px] truncate', title: (s.allow || []).join(', ') }, listCell(s.allow)),
+              h('td', { className: 'text-zinc-500 text-[12px] font-mono max-w-[160px] truncate', title: (s.headers || []).join(', ') }, listCell(s.headers)),
+              h('td', null, h('span', {
+                className: 'badge ' + (s.on_echo === 'redact' ? 'border-amber-700 text-amber-400' : 'border-zinc-700 text-zinc-400'),
+                title: s.on_echo === 'redact'
+                  ? 'A response echoing the value has those bytes replaced.'
+                  : 'A response echoing the value is refused with 502.',
+              }, s.on_echo || 'block')),
+              // NULL is "no use recorded", NOT "unused". Saying "never" here
+              // would invite deleting a live credential.
+              h('td', {
+                className: 'text-zinc-500 text-[12px] whitespace-nowrap',
+                title: s.last_used_at || 'no lease of this credential has been recorded',
+              }, s.last_used_at ? fmtDate(s.last_used_at) : '—'),
+              h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap', title: s.created_at || '' }, fmtDate(s.created_at)),
+              // Bindings stays a word: it opens a list, and it is the one action
+              // a reader without manage rights can still take — a glyph would
+              // hide it. The three mutations are icons, same 28px control and
+              // danger tone the templates and files tables already use.
+              h('td', { className: 'text-right whitespace-nowrap' },
+                h('div', { className: 'inline-flex items-center justify-end gap-0.5' },
+                  h('button', { onClick: () => setBindFor(s), className: 'btn-ghost text-[11px] mr-1' }, 'bindings'),
+                  canManage && h(IconBtn, { icon: 'rotate', label: 'rotate to a new value',       onClick: () => setRotateFor(s) }),
+                  canManage && h(IconBtn, { icon: 'edit',   label: 'edit routing / description',  onClick: () => setEditFor(s) }),
+                  canManage && h(IconBtn, { icon: 'trash',  label: 'delete secret',               onClick: () => del(s), danger: true }),
+                ),
+              ),
+            )),
+        ),
+      ),
+    ),
+
+    // Only the pagination note survives here: it is the one line that tells the
+    // reader something the table cannot show them. Column meanings belong in
+    // the column, not in a paragraph underneath it.
+    truncated && h('div', { className: 'text-[11px] text-zinc-600 mt-2' },
+      `Newest ${rows?.length ?? 0} of ${total}.`),
+    !canManage && rows != null && !unavailable && h('div', { className: 'text-[11px] text-zinc-600 mt-2' },
+      'You can read this inventory. Creating, editing, rotating, deleting and binding are owner/admin only.'),
+
+    createOpen && h(SecretCreateDrawer, {
+      api, onClose: () => setCreateOpen(false),
+      onDone: () => { setCreateOpen(false); refresh(); },
+    }),
+    editFor && h(SecretEditDrawer, {
+      api, secret: editFor, onClose: () => setEditFor(null),
+      onDone: () => { setEditFor(null); refresh(); },
+    }),
+    rotateFor && h(SecretRotateDrawer, {
+      api, secret: rotateFor, onClose: () => setRotateFor(null),
+      onDone: () => { setRotateFor(null); refresh(); },
+    }),
+    bindFor && h(SecretBindingsDrawer, {
+      api, secret: bindFor, canManage, onClose: () => setBindFor(null),
+    }),
+  );
+}
+
+// Store a credential. The value goes in once and is never handed back, so this
+// form is the only moment it exists on the client — and it stops existing the
+// moment the request lands.
+function SecretCreateDrawer({ api, onClose, onDone }) {
+  const [name, setName] = useState('');
+  const [value, setValue] = useState('');
+  const [allow, setAllow] = useState([]);
+  const [headers, setHeaders] = useState(['authorization']);
+  const [onEcho, setOnEcho] = useState('block');
+  const [description, setDescription] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+
+  const nameProblem = name && !SECRET_NAME_RE.test(name)
+    ? 'lowercase, starts with a letter, then letters, digits, _ or - (64 max)' : null;
+  const valueProblem = value ? secretValueProblem(value) : null;
+  const allowProblems = secretAllowProblems(allow);
+  const headerProblems = secretHeaderProblems(headers);
+  const ready = SECRET_NAME_RE.test(name) && !secretValueProblem(value)
+    && allow.length > 0 && headers.length > 0
+    && !allowProblems.length && !headerProblems.length
+    && description.length <= SECRET_MAX_DESC;
+
+  const submit = async () => {
+    if (!ready || busy) return;
+    setBusy(true); setErr('');
+    try {
+      const body = { name, value, allow, headers, on_echo: onEcho };
+      if (description.trim()) body.description = description.trim();
+      const r = await api.post('/v1/secrets', body, { quiet: true });
+      // Drop the plaintext the instant the request lands. Nothing in this tab
+      // reads it back, and leaving it in state means it survives every later
+      // re-render of a form the user thinks they are done with.
+      setValue('');
+      toast.success(`${r?.name || name} stored at gen ${r?.current_gen ?? 1} · the value is not retrievable`);
+      onDone();
+    } catch (e) { setErr(secretErr(e)); }
+    finally { setBusy(false); }
+  };
+
+  return h(Drawer, {
+    title: 'New secret',
+    subtitle: 'A credential your sandboxes spend without ever holding it.',
+    onClose: () => !busy && onClose(),
+    footer: h(React.Fragment, null,
+      h('button', { className: 'btn-secondary', onClick: onClose, disabled: busy }, 'Cancel'),
+      h('button', { className: 'btn-primary', onClick: submit, disabled: !ready || busy }, busy ? 'Storing…' : 'Store secret'),
+    ),
+  },
+    h(Field, { label: 'Name', hint: 'Lowercase, unique in your org.' },
+      h('input', {
+        className: 'input w-full font-mono' + (nameProblem ? ' input-error' : ''),
+        value: name, autoFocus: true, placeholder: 'stripe-live', spellCheck: false,
+        // Lowercased as you type, the same kindness the binding-name field does
+        // in reverse. The rest of the rule still answers inline.
+        onChange: e => setName(e.target.value.trim().toLowerCase()),
+      }),
+      nameProblem && h('div', { className: 'text-[12px] text-red-400 mt-1.5' }, nameProblem),
+    ),
+
+    h(Callout, { tone: 'warn', title: 'Stored once, never returned' },
+      'Nothing reads it back — rotate if you lose it.'),
+    h(Field, { label: 'Value', className: 'mt-5', hint: 'The finished header value, e.g. Bearer sk_live_… — for Basic, "Basic " + base64(user:pass).' },
+      h('input', {
+        // No reveal toggle, deliberately: this field exists to accept a value,
+        // never to display one, and a control that unmasks it here teaches the
+        // wrong expectation about a stored secret.
+        type: 'password', className: 'input w-full' + (valueProblem ? ' input-error' : ''),
+        value, placeholder: 'sk_live_…', spellCheck: false,
+        autoComplete: 'off', autoCorrect: 'off', autoCapitalize: 'off',
+        onChange: e => setValue(e.target.value),
+      }),
+      valueProblem && h('div', { className: 'text-[12px] text-red-400 mt-1.5' }, valueProblem),
+    ),
+
+    h(Field, { label: 'Sent to', hint: 'Exact hostnames. No wildcards.' },
+      h(EntryChips, { items: allow, onChange: setAllow, allow: 'host', disabled: busy, placeholder: 'api.stripe.com' }),
+      allowProblems.length > 0 && h('div', { className: 'text-[12px] text-red-400 mt-1.5 space-y-0.5' },
+        allowProblems.slice(0, 4).map((p, i) => h('div', { key: i }, p))),
+      // The allowlist IS the boundary, so the trap gets a line where the list is
+      // typed rather than in a doc nobody opens. One sentence, not three.
+      h('div', { className: 'text-[12px] text-zinc-500 mt-2' },
+        'List only hosts that consume it — anything the sandbox can also read back publishes the credential.'),
+    ),
+
+    h(Field, { label: 'In header', hint: 'Headers only — never a body, query or path.' },
+      h(EntryChips, { items: headers, onChange: setHeaders, allow: 'header', disabled: busy, placeholder: 'authorization' }),
+      headerProblems.length > 0 && h('div', { className: 'text-[12px] text-red-400 mt-1.5 space-y-0.5' },
+        headerProblems.slice(0, 4).map((p, i) => h('div', { key: i }, p))),
+    ),
+
+    h(Field, { label: 'If a response echoes the value' },
+      h(Segmented, {
+        full: true, value: onEcho, onChange: setOnEcho, ariaLabel: 'Echo handling',
+        options: [{ key: 'block', label: 'Refuse the response' }, { key: 'redact', label: 'Replace the bytes' }],
+      }),
+      h('div', { className: 'text-[12px] text-zinc-500 mt-2 leading-relaxed' },
+        onEcho === 'block'
+          ? 'A response on a bound sandbox containing the value is refused with 502.'
+          : 'A response on a bound sandbox has the matching bytes replaced before the guest sees them.',
+        ' A tripwire, not a defence — any encoding defeats a byte scan.'),
+    ),
+
+    h(Field, { label: 'Description', className: 'mb-0', hint: 'Optional.' },
+      h('input', {
+        className: 'input w-full', value: description, maxLength: SECRET_MAX_DESC,
+        placeholder: 'Live Stripe key — owned by payments',
+        onChange: e => setDescription(e.target.value),
+      })),
+
+    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mt-4 leading-relaxed' }, err),
+  );
+}
+
+// Edit the routing decision. This form hands out the credential to anyone who
+// can also run a command in a bound sandbox, and it says so — first line, in
+// the open. The server enforces the same thing by demanding `secrets:use`.
+function SecretEditDrawer({ api, secret, onClose, onDone }) {
+  const [description, setDescription] = useState(secret.description || '');
+  const [allow, setAllow] = useState(secret.allow || []);
+  const [headers, setHeaders] = useState(secret.headers || []);
+  const [onEcho, setOnEcho] = useState(secret.on_echo || 'block');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+
+  const allowProblems = secretAllowProblems(allow);
+  const headerProblems = secretHeaderProblems(headers);
+  const allowChanged = !secretSameList(allow, secret.allow);
+  const headersChanged = !secretSameList(headers, secret.headers);
+  const echoChanged = onEcho !== (secret.on_echo || 'block');
+  const descChanged = description.trim() !== (secret.description || '');
+  // Presence, not difference, is what the server keys the extra scope check on —
+  // so only the fields that actually changed are sent. A description fix must
+  // not demand `secrets:use`.
+  const routingEdit = allowChanged || headersChanged || echoChanged;
+  const dirty = routingEdit || descChanged;
+  const widened = (allow || []).filter(hst => !(secret.allow || []).some(o => String(o).toLowerCase() === String(hst).toLowerCase()));
+  const ready = dirty && allow.length > 0 && headers.length > 0
+    && !allowProblems.length && !headerProblems.length && description.length <= SECRET_MAX_DESC;
+
+  const submit = async () => {
+    if (!ready || busy) return;
+    if (routingEdit && !await confirm({
+      title: 'Change what this credential is sent to?',
+      body: `Anyone who can exec in a sandbox bound to ${secret.name} can read the value `
+          + 'out through any host on the new list.',
+      confirmLabel: 'Save the change', danger: true,
+    })) return;
+    setBusy(true); setErr('');
+    try {
+      const body = {};
+      if (descChanged) body.description = description.trim();
+      if (allowChanged) body.allow = allow;
+      if (headersChanged) body.headers = headers;
+      if (echoChanged) body.on_echo = onEcho;
+      const r = await api.patch(`/v1/secrets/${secret.id}`, body, { quiet: true });
+      toast.success(routingEdit
+        ? `${secret.name} updated · re-sealed at gen ${r?.current_gen ?? '?'} · bindings unchanged`
+        : `${secret.name} updated`);
+      onDone();
+    } catch (e) { setErr(secretErr(e)); }
+    finally { setBusy(false); }
+  };
+
+  return h(Drawer, {
+    title: `Edit ${secret.name}`,
+    subtitle: `gen ${secret.current_gen ?? 1} · the value itself is not editable, and not readable`,
+    onClose: () => !busy && onClose(),
+    footer: h(React.Fragment, null,
+      h('button', { className: 'btn-secondary', onClick: onClose, disabled: busy }, 'Cancel'),
+      h('button', { className: 'btn-primary', onClick: submit, disabled: !ready || busy },
+        busy ? 'Saving…' : (routingEdit ? 'Save — this discloses the value' : 'Save')),
+    ),
+  },
+    // One line, at the top, every time. The scope mechanics are not here: a 403
+    // gets the full explanation from secretForbiddenMessage, at the moment it
+    // actually happens, and the widened-host warning is on the field itself.
+    h(Callout, { tone: 'warn', title: 'Editing the hosts or headers hands out the value' },
+      'Add a host you control, exec in a bound sandbox, and the credential is readable there.'),
+
+    h(Field, { label: 'Sent to', className: 'mt-5', hint: 'Exact hostnames. Wildcards are refused.' },
+      h(EntryChips, { items: allow, onChange: setAllow, allow: 'host', disabled: busy, placeholder: 'api.stripe.com' }),
+      allowProblems.length > 0 && h('div', { className: 'text-[12px] text-red-400 mt-1.5 space-y-0.5' },
+        allowProblems.slice(0, 4).map((p, i) => h('div', { key: i }, p))),
+      widened.length > 0 && h('div', { className: 'text-[12px] text-amber-300/90 mt-1.5 leading-relaxed' },
+        `Every bound sandbox will be able to spend ${secret.name} against `,
+        h('span', { className: 'font-mono' }, widened.join(', ')),
+        '. Anyone who can exec in one of them can read the value there.'),
+    ),
+
+    h(Field, { label: 'In header', hint: 'Headers the value may be written into. Framing and proxy-hop headers are refused.' },
+      h(EntryChips, { items: headers, onChange: setHeaders, allow: 'header', disabled: busy, placeholder: 'authorization' }),
+      headerProblems.length > 0 && h('div', { className: 'text-[12px] text-red-400 mt-1.5 space-y-0.5' },
+        headerProblems.slice(0, 4).map((p, i) => h('div', { key: i }, p))),
+    ),
+
+    h(Field, { label: 'If a response echoes the value' },
+      h(Segmented, {
+        full: true, value: onEcho, onChange: setOnEcho, ariaLabel: 'Echo handling',
+        options: [{ key: 'block', label: 'Refuse the response' }, { key: 'redact', label: 'Replace the bytes' }],
+      }),
+      h('div', { className: 'text-[12px] text-zinc-500 mt-2 leading-relaxed' },
+        onEcho === 'block'
+          ? 'A response on a bound sandbox containing the value is refused with 502.'
+          : 'A response on a bound sandbox has the matching bytes replaced before the guest sees them.'),
+    ),
+
+    h(Field, { label: 'Description', className: 'mb-0' },
+      h('input', {
+        className: 'input w-full', value: description, maxLength: SECRET_MAX_DESC,
+        onChange: e => setDescription(e.target.value), placeholder: 'Optional',
+      })),
+
+    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mt-4 leading-relaxed' }, err),
+  );
+}
+
+// Rotate — a new value at the next generation, same routing, same bindings.
+// The drawer's whole job is making the "same bindings" part visible, because the
+// instinct after a rotation is to go rebind everything, and that is wasted work
+// on a datapath that already picked the new value up.
+function SecretRotateDrawer({ api, secret, onClose, onDone }) {
+  const [value, setValue] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const [bindings, setBindings] = useState(null);   // null = still loading
+  useEffect(() => {
+    let alive = true;
+    api.get(`/v1/secrets/${secret.id}`, { quiet: true })
+      .then(r => { if (alive) setBindings(r?.bindings || []); })
+      .catch(() => { if (alive) setBindings([]); });
+    return () => { alive = false; };
+  }, [api, secret.id]);
+
+  const valueProblem = value ? secretValueProblem(value) : null;
+  const nextGen = (secret.current_gen ?? 1) + 1;
+  const submit = async () => {
+    if (secretValueProblem(value) || busy) return;
+    setBusy(true); setErr('');
+    try {
+      const r = await api.post(`/v1/secrets/${secret.id}/versions`, { value }, { quiet: true });
+      setValue('');   // same reason as create: it stops existing here immediately
+      toast.success(`${secret.name} rotated to gen ${r?.current_gen ?? nextGen} · bindings unchanged`);
+      onDone();
+    } catch (e) { setErr(secretErr(e)); }
+    finally { setBusy(false); }
+  };
+
+  const n = bindings == null ? null : bindings.length;
+  return h(Drawer, {
+    title: `Rotate ${secret.name}`,
+    subtitle: `gen ${secret.current_gen ?? 1} → gen ${nextGen}`,
+    onClose: () => !busy && onClose(),
+    width: '480px',
+    footer: h(React.Fragment, null,
+      h('button', { className: 'btn-secondary', onClick: onClose, disabled: busy }, 'Cancel'),
+      h('button', { className: 'btn-primary', onClick: submit, disabled: !!secretValueProblem(value) || busy },
+        busy ? 'Rotating…' : 'Store new value'),
+    ),
+  },
+    // The subtitle already carries gen N → gen N+1; this answers the only
+    // other question a rotation raises.
+    h(Callout, { tone: 'info', title: 'Nothing needs rebinding' },
+      n == null ? 'Each bound sandbox' : (n === 1 ? 'The 1 bound sandbox' : `All ${n} bound sandboxes`),
+      ' picks the new value up on the next request.'),
+
+    h(Field, { label: 'New value', className: 'mt-5', hint: 'Live within seconds. Revoke the old one at its provider too.' },
+      h('input', {
+        type: 'password', className: 'input w-full' + (valueProblem ? ' input-error' : ''),
+        value, autoFocus: true, placeholder: 'sk_live_…', spellCheck: false,
+        autoComplete: 'off', autoCorrect: 'off', autoCapitalize: 'off',
+        onChange: e => setValue(e.target.value),
+        onKeyDown: e => { if (e.key === 'Enter') submit(); },
+      }),
+      valueProblem && h('div', { className: 'text-[12px] text-red-400 mt-1.5' }, valueProblem),
+    ),
+
+    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mt-4 leading-relaxed' }, err),
+  );
+}
+
+// Bindings — the list of sandboxes allowed to spend this secret, plus the form
+// that adds one.
+//
+// A bind can legitimately be REFUSED: the host will not arm a credential on a
+// sandbox whose egress policy cannot protect it, so the control plane checks the
+// policy up front and answers 409 with `required[]` naming each missing piece.
+// Those lines are the actionable part of the whole exchange and are rendered
+// verbatim — rewording them into "bind failed" throws the work away.
+function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
+  const [detail, setDetail] = useState(null);      // secret + bindings
+  const [err, setErr] = useState('');
+  const [sbxs, setSbxs] = useState(null);
+  const [target, setTarget] = useState('');
+  const [alias, setAlias] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [bindErr, setBindErr] = useState('');
+  const [gaps, setGaps] = useState([]);            // 409 `required[]`, verbatim
+  const [live, setLive] = useState({});            // binding_id → { state, header }
+
+  const load = useCallback(async () => {
+    try { setDetail(await api.get(`/v1/secrets/${secret.id}`, { quiet: true })); setErr(''); }
+    catch (e) { setErr(secretErr(e)); }
+  }, [api, secret.id]);
+  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    // Every live sandbox, not only the running ones: a bind on a stopped sandbox
+    // is legitimate — the policy lands in its row and every fresh-TAP path
+    // replays it on the way back up.
+    api.get('/v1/sandboxes?limit=200', { quiet: true })
+      .then(r => setSbxs(((r?.rows ?? r) || []).filter(s => s.state !== 'deleted' && !s.deletedAt)))
+      .catch(() => setSbxs([]));
+  }, [api]);
+
+  const aliasProblem = alias && !SECRET_ENV_NAME_RE.test(alias)
+    ? 'uppercase, starts with a letter or underscore, then letters, digits or _ (64 max)' : null;
+  const canBind = canManage && target && SECRET_ENV_NAME_RE.test(alias) && !busy;
+
+  const bind = async () => {
+    if (!canBind) return;
+    setBusy(true); setBindErr(''); setGaps([]);
+    try {
+      await api.post('/v1/secrets/bindings', { sandbox_id: target, secret: secret.id, alias }, { quiet: true });
+      toast.success(`${secret.name} bound to ${target.slice(0, 22)} as ${alias}`);
+      setAlias('');
+      await load();
+    } catch (e) {
+      if (e?.status === 409 && e?.body?.code === 'policy_cannot_carry_secret' && Array.isArray(e.body.required)) {
+        setGaps(e.body.required);
+      } else { setBindErr(secretErr(e)); }
+    } finally { setBusy(false); }
+  };
+
+  // `alias` is the name a binding carries now; `env_name` is the same field
+  // under the spelling shipped SDKs read. Both are returned and always equal —
+  // read either so the drawer cannot render "undefined" for a live binding.
+  const bindingAlias = (b) => b?.alias ?? b?.env_name ?? b?.id;
+
+  const unbind = async (b) => {
+    if (!await confirm({
+      title: `Revoke ${bindingAlias(b)}?`,
+      body: `That sandbox stops being able to spend ${secret.name} on the host’s next lease, within seconds. `
+          + 'The secret itself and every other binding are untouched.',
+      confirmLabel: 'Revoke', danger: true,
+    })) return;
+    try {
+      await api.del(`/v1/secrets/bindings/${b.id}`);
+      toast.success(`${bindingAlias(b)} revoked · the host drops the credential on its next lease`);
+      await load();
+    } catch { /* toasted */ }
+  };
+
+  const rows = detail?.bindings || [];
+
+  // Is each binding actually in force, and in which header? A binding row says a
+  // credential was attached; only GET /v1/sandboxes/:id/secrets says whether the
+  // datapath is carrying it, and which header the derive actually resolved —
+  // `bindings.header` is the REQUESTED one, null whenever it was left to the
+  // derive to pick. Discovery is per-sandbox, so one call per distinct sandbox:
+  // quiet, capped, best-effort. A failure just leaves the chip off.
+  const bindingSandboxKey = rows.map(b => b.sandbox_id).join(',');
+  const [recheck, setRecheck] = useState(0);
+  useEffect(() => {
+    const ids = [...new Set(rows.map(b => b.sandbox_id))].slice(0, 20);
+    if (!ids.length) return;
+    let alive = true;
+    let timer;
+    Promise.all(ids.map(sid => api.get(`/v1/sandboxes/${sid}/secrets`, { quiet: true }).catch(() => null)))
+      .then(res => {
+        if (!alive) return;
+        const next = {};
+        for (const r of res) for (const s of (r?.secrets || [])) next[s.binding_id] = { state: s.state, header: s.header };
+        setLive(next);
+        // `arming` is the one state that resolves on its own — the lease cycle
+        // is ~15s. Re-ask a few times rather than leaving a chip that says
+        // "catching up" long after it caught up. `armed` and `unavailable` are
+        // both settled, so neither costs a second request.
+        if (recheck < 4 && Object.values(next).some(v => v.state === 'arming')) {
+          timer = setTimeout(() => { if (alive) setRecheck(n => n + 1); }, 6000);
+        }
+      });
+    return () => { alive = false; clearTimeout(timer); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api, bindingSandboxKey, recheck]);
+
+  // armed is the only value that means "spend it"; arming resolves on its own;
+  // unavailable needs something changed. A chip, not a sentence.
+  const stateChip = (st) => st && h('span', {
+    className: 'text-[10px] uppercase tracking-wider px-1.5 py-0.5 frame ' + (
+      st === 'armed' ? 'text-emerald-300 border-emerald-900/60'
+        : st === 'arming' ? 'text-amber-300 border-amber-900/60'
+        : 'text-red-300 border-red-900/60'),
+  }, st);
+  const meta = (label, value, title, cls) => h('div', cls ? { className: cls } : null,
+    h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, label),
+    h('div', { className: 'text-[12px] text-zinc-300 break-words', title }, value),
+  );
+
+  return h(Drawer, {
+    title: `${secret.name} · bindings`,
+    subtitle: 'A binding is what lets one sandbox spend one secret. Nothing reaches the guest.',
+    onClose,
+    footer: h('button', { className: 'btn-primary', onClick: onClose }, 'Done'),
+  },
+    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-4 leading-relaxed' }, err),
+
+    h('div', { className: 'frame bg-zinc-950/40 p-3 mb-5 grid grid-cols-2 gap-3' },
+      meta('generation', String(detail?.current_gen ?? secret.current_gen ?? 1)),
+      meta('last used',
+        (detail?.last_used_at ?? secret.last_used_at) ? fmtDate(detail?.last_used_at ?? secret.last_used_at) : 'no lease recorded',
+        detail?.last_used_at ?? secret.last_used_at ?? 'no lease of this credential has been recorded'),
+      meta('sent to', ((detail?.allow ?? secret.allow) || []).join(', ') || '—'),
+      meta('in header', ((detail?.headers ?? secret.headers) || []).join(', ') || '—'),
+      // The description came off the table row; this is the only place left
+      // that reads it back, so it lands here rather than being write-only.
+      (detail?.description ?? secret.description)
+        && meta('description', detail?.description ?? secret.description, undefined, 'col-span-2'),
+    ),
+
+    h('div', { className: 'label mb-2' }, `live bindings${detail ? ' · ' + rows.length : ''}`),
+    detail == null
+      ? h('div', { className: 'text-[12px] text-zinc-500' }, 'loading…')
+      : rows.length === 0
+        ? h('div', { className: 'text-[12px] text-zinc-500 mb-1' }, 'No sandbox can spend this secret yet.')
+        : h('div', { className: 'space-y-2' }, rows.map(b => h('div', {
+            key: b.id, className: 'frame bg-zinc-950/40 p-3 flex items-start justify-between gap-3',
+          },
+            h('div', { className: 'min-w-0' },
+              h('div', { className: 'flex items-center gap-2' },
+                h('span', { className: 'text-[13px] text-zinc-100 font-mono' }, bindingAlias(b)),
+                stateChip(live[b.id]?.state),
+              ),
+              h('div', { className: 'text-[11px] text-zinc-500 font-mono truncate' }, b.sandbox_id),
+              // Which header name this binding landed in. The proxy fills exactly
+              // one per binding per host, so two bindings on one sandbox never
+              // share a header — this is where you see which one is yours.
+              h('div', { className: 'text-[11px] text-zinc-600 mt-0.5' },
+                (live[b.id]?.header || b.header) && h('span', { className: 'font-mono text-zinc-500' },
+                  (live[b.id]?.header || b.header) + ' · '),
+                'bound ' + fmtDate(b.created_at)),
+            ),
+            canManage && h('button', {
+              onClick: () => unbind(b),
+              className: 'text-[12px] text-red-400 hover:text-red-300 px-2 py-1 frame frame-hover shrink-0',
+            }, 'revoke'),
+          ))),
+    canManage && h('div', { className: 'mt-6 pt-5 border-t border-zinc-900' },
+      h('div', { className: 'label mb-3' }, 'bind to a sandbox'),
+
+      // The secret's hostnames are added by the bind itself now, so the only gap
+      // left is the one nothing can add for you: a policy that lets everything
+      // out. One line, then the server's own words verbatim.
+      gaps.length > 0 && h('div', { className: 'frame border-amber-900/60 bg-amber-950/20 px-3 py-2.5 mb-3' },
+        h('div', { className: 'text-[12px] text-amber-300 mb-1.5' },
+          'Nothing attached — put 0.0.0.0/0 in Blocked on that sandbox’s Network tab, then bind again.'),
+        h('ul', { className: 'text-[12px] text-amber-200/90 leading-relaxed list-disc pl-4 space-y-0.5' },
+          gaps.map((g, i) => h('li', { key: i }, g))),
+      ),
+      bindErr && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3 leading-relaxed' }, bindErr),
+
+      h(Field, {
+        label: 'Sandbox',
+        // The refusal below names exactly what is missing, so this only has to
+        // set the expectation — not restate the server's check.
+        hint: 'Must block all outbound by default. Stopped is fine.',
+      },
+        h('select', {
+          value: target, onChange: e => { setTarget(e.target.value); setGaps([]); setBindErr(''); },
+          className: 'input w-full',
+        },
+          h('option', { value: '' }, 'select a sandbox…'),
+          sbxs == null
+            ? h('option', { value: '', disabled: true }, 'loading…')
+            : sbxs.length === 0
+              ? h('option', { value: '', disabled: true }, '— no sandboxes —')
+              : sbxs.map(s => h('option', { key: s.id, value: s.id },
+                  `${s.id.slice(0, 22)} · ${s.state}${s.name ? ' · ' + s.name : ''}`)),
+        )),
+
+      h(Field, { label: 'Alias', hint: 'Names the binding. No env var of this name exists in the guest.' },
+        h('input', {
+          className: 'input w-full font-mono' + (aliasProblem ? ' input-error' : ''),
+          value: alias, placeholder: 'STRIPE', spellCheck: false,
+          onChange: e => setAlias(e.target.value.toUpperCase().trim()),
+          onKeyDown: e => { if (e.key === 'Enter') bind(); },
+        }),
+        aliasProblem && h('div', { className: 'text-[12px] text-red-400 mt-1.5' }, aliasProblem),
+      ),
+
+      h('button', { onClick: bind, disabled: !canBind, className: 'btn-primary' }, busy ? 'binding…' : 'Bind'),
+    ),
   );
 }
 
@@ -7451,6 +8495,7 @@ const TAB_META = {
   apps:         ['Apps',         'Long-running services on a stable URL, deployed from an image or build.'],
   volumes:      ['Volumes',      'Persistent storage you can attach to any running sandbox.'],
   apikeys:      ['API Keys',     'Credentials for the SDK, CLI, and REST API.'],
+  secrets:      ['Secrets',      'Credentials your sandboxes spend without ever holding them.'],
   webhooks:     ['Webhooks',     'Get notified when your sandboxes change state.'],
   organization: ['Organization', 'Settings for this organization.'],
   members:      ['Members',      'People with access to this organization.'],
@@ -8007,6 +9052,11 @@ function App() {
   else if (tab === 'billing')   body = h(Billing,   { api, me, authedAt, orgId: me?.orgId, canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin' });
   else if (tab === 'limits')    body = h(Billing,   { api, me, authedAt, orgId: me?.orgId, canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin', initialSub: 'limits' });   // Limits folded into Billing's sub-tabs; deep-link lands on it
   else if (tab === 'apikeys')   body = h(ApiKeys,  { api, me, authedAt });
+  // Not flag-gated. The feature switch is the control plane's secrets keyring,
+  // which /v1/auth/me does not report, so the tab asks and renders the 503 as
+  // the deployment state it is. Reads are open to members; every mutation is
+  // owner/admin, and the panel hides what would 403 rather than faking it.
+  else if (tab === 'secrets')   body = h(Secrets,  { api, me, authedAt });
   else if (tab === 'webhooks')  body = h(Webhooks,  { api, authedAt });
   else if (tab === 'audit')     body = h(AuditLog,  { api, me, authedAt });
   // `platformAdmin` is the PLATFORM role (me.role), not the org role — the plan

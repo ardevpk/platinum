@@ -2,10 +2,11 @@
 // Reference: BUILD.md §10.1.
 
 import { db } from './db/client';
-import { hosts, sandboxes } from './db/schema';
-import { sql } from 'drizzle-orm';
+import { hosts, sandboxes, sandboxSecretBindings } from './db/schema';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { cfgNumber, K } from './config';
 import { resolveRegionToDatacenters } from './regions';
+import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
 
 export type Placement = { hostId: string; vsockCid: number };
 
@@ -18,6 +19,28 @@ export type Placement = { hostId: string; vsockCid: number };
 // Type as `any` — Drizzle's PgTransaction generic is verbose and these
 // .execute() calls are interface-compatible with `db`.
 type DBOrTx = typeof db | any;
+
+/**
+ * Minimum host datapath version required to run an existing sandbox.
+ *
+ * Keep this query next to the scheduler instead of duplicating "does it have a
+ * live binding?" checks in every lifecycle path. A sandbox without bindings
+ * keeps the legacy placement behaviour; one with any live binding can only be
+ * placed on a host that advertises the secrets datapath version it needs.
+ */
+export async function requiredSecretPolicyVForSandbox(
+  sandboxId: string,
+  dbOrTx: DBOrTx = db,
+): Promise<number> {
+  const [binding] = await dbOrTx.select({ id: sandboxSecretBindings.id })
+    .from(sandboxSecretBindings)
+    .where(and(
+      eq(sandboxSecretBindings.sandboxId, sandboxId),
+      isNull(sandboxSecretBindings.revokedAt),
+    ))
+    .limit(1);
+  return binding ? SECRETS_WIRE_VERSION : 0;
+}
 
 // Inline capacity recompute — when the scheduler is about to 503, run this first to
 // drop any leaked allocations from the host row, then retry. The reconciler does the
@@ -184,6 +207,7 @@ async function tryAllocateOnAnyHost(
   excludeHostIds: string[] | null = null,
   family: string | null = null,
   preferSnapshotName: string | null = null,
+  minSecretPolicyV = 0,
 ): Promise<{ id: string } | undefined> {
   const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
   const result = await dbOrTx.execute(sql`
@@ -201,6 +225,7 @@ async function tryAllocateOnAnyHost(
         AND (ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb) >= ${req.ramMb}
         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
         AND (gpu_total - gpu_allocated) >= ${gpus}
+        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
         AND ${datacenters ? sql`region = ANY(ARRAY[${sql.join(datacenters.map((d) => sql`${d}`), sql`, `)}]::text[])` : sql`true`}
         AND ${exclude ? sql`id <> ALL(ARRAY[${sql.join(exclude.map((e) => sql`${e}`), sql`, `)}]::text[])` : sql`true`}
         -- Snapshot-compatibility gate. When the caller pins a family
@@ -319,6 +344,7 @@ async function tryAllocateOnAnyHost(
        AND (ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb) >= ${req.ramMb}
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated)         >= ${gpus}
+       AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
      RETURNING id
   `);
   return (result as any[])[0];
@@ -348,6 +374,9 @@ export async function schedule(
     // heartbeat'd snapshotTemplates already include this snapshot, so the
     // spawn forks warm instead of cold-booting. Outranks preferTemplateDir.
     preferSnapshotName?: string | null;
+    // A sandbox carrying bound org secrets must only land on a host whose
+    // heartbeat advertises an enforced, live secrets datapath.
+    minSecretPolicyV?: number;
   },
   tx?: DBOrTx,
 ): Promise<Placement | null> {
@@ -361,8 +390,11 @@ export async function schedule(
   const exclude = req.excludeHostIds && req.excludeHostIds.length ? req.excludeHostIds : null;
   const family = req.family && req.family.length ? req.family : null;
   const preferSnap = req.preferSnapshotName && req.preferSnapshotName.length ? req.preferSnapshotName : null;
+  const minSecretPolicyV = Math.max(0, req.minSecretPolicyV ?? 0);
 
-  let row = await tryAllocateOnAnyHost(dbOrTx, req, gpus, datacenters, preferTpl, exclude, family, preferSnap);
+  let row = await tryAllocateOnAnyHost(
+    dbOrTx, req, gpus, datacenters, preferTpl, exclude, family, preferSnap, minSecretPolicyV,
+  );
   if (!row) {
     // Catch the burst case where capacity was just released but
     // cpu_allocated hadn't been zeroed yet — reconcile, then retry the SAME
@@ -371,7 +403,9 @@ export async function schedule(
     // reconcileHostCapacity uses the global db (committed reads); running
     // it inside a tx would just lock the hosts table for ourselves.
     await reconcileHostCapacity().catch(() => {});
-    row = await tryAllocateOnAnyHost(dbOrTx, req, gpus, datacenters, preferTpl, exclude, family, preferSnap);
+    row = await tryAllocateOnAnyHost(
+      dbOrTx, req, gpus, datacenters, preferTpl, exclude, family, preferSnap, minSecretPolicyV,
+    );
     if (!row) return null;
   }
   const vsockCid = await allocVsockCid(row.id, tx);
@@ -382,9 +416,17 @@ export async function schedule(
 // pool to build its snapshot template on every ready host, not just whichever
 // the scheduler happened to pick. Returns null if the host can't fit the
 // request (caller will fall back / skip).
-export async function scheduleOnHost(hostId: string, req: { cpu: number; ramMb: number; diskGb: number; gpus?: number }, tx?: DBOrTx): Promise<Placement | null> {
+export async function scheduleOnHost(
+  hostId: string,
+  req: {
+    cpu: number; ramMb: number; diskGb: number; gpus?: number;
+    minSecretPolicyV?: number;
+  },
+  tx?: DBOrTx,
+): Promise<Placement | null> {
   const dbOrTx = tx ?? db;
   const gpus = req.gpus ?? 0;
+  const minSecretPolicyV = Math.max(0, req.minSecretPolicyV ?? 0);
   const upd = await dbOrTx.execute(sql`
     UPDATE ${hosts}
        SET cpu_allocated      = cpu_allocated + ${req.cpu},
@@ -402,6 +444,7 @@ export async function scheduleOnHost(hostId: string, req: { cpu: number; ramMb: 
        AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
+       AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
        AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
        AND COALESCE(proxy_reachable, true)
      RETURNING id
@@ -419,9 +462,17 @@ export async function scheduleOnHost(hostId: string, req: { cpu: number; ramMb: 
 // two concurrent callers can't both slip past a host that only fits one.
 // Returns true if the reservation was taken, false if the host can't fit it
 // (caller should 503 rather than overcommit). gpus defaults to 0.
-export async function reserveCapacity(hostId: string, req: { cpu: number; ramMb: number; diskGb: number; gpus?: number }, tx?: DBOrTx): Promise<boolean> {
+export async function reserveCapacity(
+  hostId: string,
+  req: {
+    cpu: number; ramMb: number; diskGb: number; gpus?: number;
+    minSecretPolicyV?: number;
+  },
+  tx?: DBOrTx,
+): Promise<boolean> {
   const dbOrTx = tx ?? db;
   const gpus = req.gpus ?? 0;
+  const minSecretPolicyV = Math.max(0, req.minSecretPolicyV ?? 0);
   const upd = await dbOrTx.execute(sql`
     UPDATE ${hosts}
        SET cpu_allocated      = cpu_allocated + ${req.cpu},
@@ -441,6 +492,7 @@ export async function reserveCapacity(hostId: string, req: { cpu: number; ramMb:
        AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
+       AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
        AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
        AND COALESCE(proxy_reachable, true)
      RETURNING id
