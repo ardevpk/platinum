@@ -320,12 +320,32 @@ select.input {
  * create/edit flows (heavier than a centered modal). The panel AND the backdrop
  * share ONE easing + duration so they move as a single unit; the curve is the
  * iOS / Vaul sheet curve, cubic-bezier(0.32, 0.72, 0, 1) @ 480ms. Lifecycle:
- * mount → next frame add `.drawer-in` (slides in); on close remove `.drawer-in`
- * and unmount on transitionend (slides out). prefers-reduced-motion: no slide. */
+ * mount = OPEN (the entrance is a CSS animation that runs itself); on close the
+ * owner adds `.drawer-out` and unmounts 480ms later. reduced-motion: no slide.
+ *
+ * The resting state of a MOUNTED panel is deliberately the on-screen one. It
+ * used to be the opposite — the panel rested off-screen at translateX(100%) and
+ * JS added a `.drawer-in` class from a requestAnimationFrame callback to bring
+ * it in — which made the drawer's usable position depend on that callback
+ * firing. requestAnimationFrame is not a timer: the browser runs it only when it
+ * performs a rendering update for the document, and it performs none at all
+ * while the window is occluded, minimised or backgrounded. The callback then sat
+ * queued indefinitely, `.drawer-in` was never applied, and the panel stayed
+ * parked off the right edge of the viewport with its fields and its submit
+ * button unreachable — while every OTHER part of the drawer (backdrop clicks,
+ * Esc, the data it had already fetched) behaved as if it were open. The next
+ * window resize forced a rendering update, the stale callback finally ran, and
+ * the drawer "snapped" into place, which is what made this look like a layout
+ * bug rather than a scheduling one. Declaring the open state in CSS removes the
+ * dependency entirely: a mounted panel is in the right place even if not one
+ * frame of the entrance is ever drawn. The exit stays class-driven because it is
+ * safe — it is followed by an unmount on a setTimeout, which does fire whether
+ * or not the document is rendering. */
 .drawer-backdrop {
   position: fixed; inset: 0; z-index: 60;
   background: rgba(0, 0, 0, .55);
-  opacity: 0;
+  opacity: 1;
+  animation: drawer-backdrop-in 480ms cubic-bezier(0.32, 0.72, 0, 1);
   transition: opacity 480ms cubic-bezier(0.32, 0.72, 0, 1);
   -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px);
 }
@@ -334,12 +354,18 @@ select.input {
   width: 100%; max-width: 440px;
   background: #0a0a0a; border-left: 1px solid #27272a;
   display: flex; flex-direction: column;
-  transform: translateX(100%);
+  transform: translateX(0);
+  animation: drawer-panel-in 480ms cubic-bezier(0.32, 0.72, 0, 1);
   transition: transform 480ms cubic-bezier(0.32, 0.72, 0, 1);
   will-change: transform;
 }
-.drawer-backdrop.drawer-in { opacity: 1; }
-.drawer-panel.drawer-in { transform: translateX(0); }
+@keyframes drawer-backdrop-in { from { opacity: 0; } }
+@keyframes drawer-panel-in { from { transform: translateX(100%); } }
+/* Exit. `animation: none` is load-bearing: a running animation outranks both the
+ * declared value and any transition, so closing during the first 480ms would
+ * otherwise keep sliding the panel IN while the owner unmounts it. */
+.drawer-backdrop.drawer-out { animation: none; opacity: 0; }
+.drawer-panel.drawer-out { animation: none; transform: translateX(100%); }
 .drawer-head {
   padding: 1.15rem 1.35rem; border-bottom: 1px solid #18181b;
   display: flex; align-items: center; justify-content: space-between; gap: 1rem;
@@ -353,7 +379,7 @@ select.input {
   display: flex; align-items: center; justify-content: flex-end; gap: .65rem;
 }
 @media (prefers-reduced-motion: reduce) {
-  .drawer-backdrop, .drawer-panel { transition-duration: 1ms; }
+  .drawer-backdrop, .drawer-panel { transition-duration: 1ms; animation-duration: 1ms; }
 }
 /* Close (×) — a real hit target, not a bare glyph. It is the ONLY way out of a
  * full-screen mobile sheet (no backdrop left to tap), so it grows to 44px there. */
