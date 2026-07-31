@@ -445,14 +445,33 @@ function sanitiseGuestPath(p: string | undefined, fallback = '/'): string {
   return s;
 }
 
-// Wrap execInvm with one retry on transport failure. The first call into a
-// freshly-warm-claimed sandbox can race the invm-agent's vsock listener
-// rebinding after a pause/resume or host-agent restart. Returns null when
-// both attempts fail so the caller can return a structured 5xx instead of
-// letting the handler throw.
+// Exec is NOT idempotent, so the retry below may only fire when the request
+// provably never reached the guest: a dial/connect failure while invm-agent's
+// vsock listener rebinds after a pause/resume or host-agent restart (the race
+// this wrapper exists for). A TIMEOUT is the opposite — the request WAS
+// delivered and the command may still be running — so re-sending it executes
+// the payload a second time. Prod, 2026-07-30: one `setsid nohup cargo test &`
+// exec hung on its pipe, timed out, was retried here, and became two live
+// builds. Timeouts now surface to the caller instead.
+const EXEC_RETRY_NEVER = /timeout|timed out|deadline|abort/i;
+const EXEC_RETRY_TRANSPORT = /ECONNREFUSED|ECONNRESET|EPIPE|ENOENT|connection refused|connection reset|socket hang up|unreachable|not ready/i;
+
+/** Exported for tests: the classification is pure, the transport is not. */
+export function isRetryableExecFailure(err: unknown): boolean {
+  const e = err as any;
+  const text = `${e?.name ?? ''} ${e?.code ?? ''} ${e?.message ?? (typeof err === 'string' ? err : '')}`;
+  if (EXEC_RETRY_NEVER.test(text)) return false;
+  return EXEC_RETRY_TRANSPORT.test(text);
+}
+
+// Wrap execInvm with one retry, but ONLY for the never-delivered case above.
+// Still returns null (never throws) on failure — every caller turns null into a
+// structured 502, and throwing here would instead surface a 500 AND raise a
+// fresh alert for the very timeouts this change exists to stop duplicating.
 async function execInvmRetry(sandboxId: string, cmd: string[], timeoutMs: number): Promise<Awaited<ReturnType<typeof execInvm>> | null> {
   try { return await execInvm(sandboxId, cmd, timeoutMs); }
-  catch {
+  catch (err) {
+    if (!isRetryableExecFailure(err)) return null;
     await new Promise(r => setTimeout(r, 250));
     try { return await execInvm(sandboxId, cmd, timeoutMs); }
     catch { return null; }
