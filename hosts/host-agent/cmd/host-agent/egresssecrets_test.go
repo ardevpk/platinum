@@ -169,7 +169,7 @@ func secEntry(t *testing.T, sandboxID, ip string, pol *egresspolicy.Policy) *pro
 	if err != nil {
 		t.Fatalf("sandbox CA: %v", err)
 	}
-	proxyRegister(ip, "pt-test-"+sandboxID, sandboxID, pol, ca)
+	proxyRegister(ip, "pt-test-"+sandboxID, sandboxID, pol, ca, true)
 	t.Cleanup(func() {
 		proxyUnregister(ip)
 		forgetSandboxCA(sandboxID)
@@ -728,6 +728,7 @@ func TestSecretsPolicySupportsArming(t *testing.T) {
 		wire    egresspolicy.Wire
 		view    SecretBindingView
 		noCA    bool
+		pending bool
 		wantErr string
 	}{
 		{
@@ -741,6 +742,13 @@ func TestSecretsPolicySupportsArming(t *testing.T) {
 			view:    view,
 			noCA:    true,
 			wantErr: "certificate authority",
+		},
+		{
+			name:    "guest CA trust is pending",
+			wire:    egresspolicy.Wire{V: 2, Proxy: true, Domains: []string{secHostA}, Deny: []string{egresspolicy.AllTraffic}, Rules: []egresspolicy.Rule{goodRule}},
+			view:    view,
+			pending: true,
+			wantErr: "not acknowledged",
 		},
 		{
 			name:    "no default deny",
@@ -838,6 +846,7 @@ func TestSecretsPolicySupportsArming(t *testing.T) {
 				}
 				ent.ca = ca
 			}
+			ent.caPending = tc.pending
 			err = secretsPolicySupportsArming([]SecretBindingView{tc.view}, ent)
 			if tc.wantErr == "" {
 				if err != nil {
@@ -1782,7 +1791,7 @@ func TestPolicyReapplyDisarms(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CA: %v", err)
 	}
-	proxyRegister("10.42.7.17", "pt-test-sbx_reapply", "sbx_reapply", narrowed, ca)
+	proxyRegister("10.42.7.17", "pt-test-sbx_reapply", "sbx_reapply", narrowed, ca, true)
 
 	if secretsArmed("sbx_reapply") {
 		t.Fatalf("the credential is still armed after the transform rule was removed")
@@ -2056,7 +2065,7 @@ func TestPolicyReapplyClosesSplicedConnections(t *testing.T) {
 	armedPol := secPolicy(t, []egresspolicy.Rule{
 		{Host: secHostA, Headers: map[string]string{secAuthHeader: "Bearer " + ph}},
 	}, []string{secHostA, secHostB}, nil)
-	proxyRegister(ip, "pt-test-"+sbx, sbx, armedPol, ent.ca)
+	proxyRegister(ip, "pt-test-"+sbx, sbx, armedPol, ent.ca, true)
 
 	select {
 	case <-done:

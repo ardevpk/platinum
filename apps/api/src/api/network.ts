@@ -105,6 +105,29 @@ const MAX_LIST = 64;
 const MAX_NETWORK_BYTES = 8 * 1024;
 
 /**
+ * The host-managed trust bundle must win for a secret-carrying sandbox.
+ *
+ * These variables are written into the guest's platform environment so common
+ * TLS clients trust the per-sandbox public CA. Letting a caller set one at the
+ * same time makes the result runtime-dependent: `/exec` can overwrite the
+ * platform value and the proxy then remains armed while that client rejects its
+ * certificate. Refuse the combination up front rather than create a sandbox
+ * whose credential works in some processes and mysteriously fails in others.
+ */
+export const SECRET_TRUST_ENV_KEYS = Object.freeze([
+  'NODE_EXTRA_CA_CERTS',
+  'REQUESTS_CA_BUNDLE',
+  'SSL_CERT_FILE',
+  'CURL_CA_BUNDLE',
+] as const);
+
+export function secretTrustEnvConflicts(env: unknown): string[] {
+  if (!env || typeof env !== 'object' || Array.isArray(env)) return [];
+  const values = env as Record<string, unknown>;
+  return SECRET_TRUST_ENV_KEYS.filter((key) => Object.prototype.hasOwnProperty.call(values, key));
+}
+
+/**
  * What a CP-derived transform header reads as on the way out of the API.
  *
  * Declared here rather than next to `publicHeaders` because the INPUT schema
@@ -221,6 +244,42 @@ export interface NetworkPolicy {
 export const GUEST_RESOLVERS = ['1.1.1.1/32', '8.8.8.8/32'];
 
 export const ALL_TRAFFIC = '0.0.0.0/0';
+
+// A create request that supplies `secrets:` but no network policy needs a
+// temporary default-deny tenant half so the credential's exact host allow-list
+// has a meaningful boundary. The marker distinguishes that CP-authored
+// bootstrap policy from an identical lockdown the tenant explicitly authored.
+// When the final binding leaves, pushEffectivePolicy restores default-open and
+// removes only a policy carrying this marker; explicit policies are untouched.
+export const SECRET_BOOTSTRAP_NETWORK_SOURCE = 'org-secrets-create-v1';
+
+export function unrestrictedNetworkPolicy(): NetworkPolicy {
+  return {
+    v: 2,
+    allow: [],
+    deny: [],
+    domains: [],
+    allowDns: [],
+    rules: [],
+    proxy: false,
+  };
+}
+
+export function isSecretBootstrapPolicy(
+  sbx: { metadata?: unknown } | null | undefined,
+): boolean {
+  const n = ((sbx?.metadata ?? {}) as Record<string, any>).network;
+  if (n?.source !== SECRET_BOOTSTRAP_NETWORK_SOURCE) return false;
+  // The marker is necessary but not sufficient: a later edit that somehow
+  // retained it must never cause a tenant policy to disappear on detach.
+  return n.v === 2
+    && Array.isArray(n.allow) && n.allow.length === 0
+    && Array.isArray(n.deny) && n.deny.length === 1 && n.deny[0] === ALL_TRAFFIC
+    && Array.isArray(n.domains) && n.domains.length === 0
+    && Array.isArray(n.allowDns) && n.allowDns.length === 0
+    && Array.isArray(n.rules) && n.rules.length === 0
+    && n.proxy === false;
+}
 
 function parseEntry(raw: string, field: string): { cidr?: string; domain?: string } {
   const s = raw.trim();
@@ -1169,7 +1228,14 @@ export async function egressPayload(
 ): Promise<{ egress?: ReturnType<typeof toHostPayload> }> {
   const stored = storedPolicy(sbx);
   if (!stored) return {};
-  const p = await effectivePolicy(dbOrTx, sandboxId, stored);
+  const derived = await derivedForSandbox(dbOrTx, sandboxId);
+  // Durable safety net for detach racing stop/CP restart: the synthetic
+  // default-deny belongs to the secret set, not the tenant. If no live binding
+  // remains, a fresh TAP must be ordinary/open even if the asynchronous metadata
+  // cleanup has not landed yet. Explicit tenant policies have no source marker
+  // and are never affected.
+  if (isSecretBootstrapPolicy(sbx) && derived.bindings.length === 0) return {};
+  const p = withDerivedRules(stored, derived.rules, boundSecretHosts(derived));
   return p ? { egress: toHostPayload(sandboxId, p) } : {};
 }
 
@@ -1208,5 +1274,11 @@ export function inheritedNetworkMetadata(
   parent: { metadata?: unknown } | null | undefined,
 ): { network: NetworkPolicy } | Record<string, never> {
   const p = storedPolicy(parent);
-  return p ? { network: p } : {};
+  if (!p) return {};
+  // Ownership does not transfer with a clone. The child inherits the enforced
+  // lockdown byte-for-byte, but it was not itself created by the atomic
+  // `secrets:` synthesis and therefore must not auto-delete that policy after a
+  // later attach/detach cycle.
+  const { source: _source, ...network } = p as NetworkPolicy & { source?: string };
+  return { network };
 }

@@ -620,7 +620,7 @@ func TestArmedSandboxSplicesAreStillSwept(t *testing.T) {
 		{Host: secHostA, Headers: map[string]string{secAuthHeader: "Bearer " + ph}},
 		{Host: secHostB, Headers: map[string]string{secAuthHeader: "Bearer " + ph}},
 	}, []string{secHostA, secHostB}, nil)
-	proxyRegister(ip, "pt-test-"+sbx, sbx, widened, ent.ca)
+	proxyRegister(ip, "pt-test-"+sbx, sbx, widened, ent.ca, true)
 
 	select {
 	case <-done:
@@ -631,6 +631,27 @@ func TestArmedSandboxSplicesAreStillSwept(t *testing.T) {
 	case <-hs:
 	case <-time.After(5 * time.Second):
 		t.Fatalf("the guest's handshake neither completed nor failed after the splice was closed")
+	}
+}
+
+func TestProxyRegisterPublishesCAAsPendingUntilGuestTrustIsReady(t *testing.T) {
+	const (
+		ip  = "10.42.254.17"
+		tap = "pt-test-ca-pending"
+		sbx = "sbx_ca_pending"
+	)
+	ca := &sandboxCA{sandboxID: sbx}
+	proxyRegister(ip, tap, sbx, &egresspolicy.Policy{}, ca, false)
+	t.Cleanup(func() { proxyUnregister(ip) })
+
+	proxyReg.RLock()
+	ent := proxyReg.byIP[ip]
+	proxyReg.RUnlock()
+	if ent == nil || ent.ca != ca {
+		t.Fatalf("registered entry = %#v, want the sandbox CA", ent)
+	}
+	if !ent.caPending {
+		t.Fatal("CA-backed policy was visible as ready before guest trust was installed")
 	}
 }
 

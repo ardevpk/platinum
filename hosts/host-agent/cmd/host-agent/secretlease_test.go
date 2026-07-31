@@ -553,6 +553,40 @@ func installTestLease(t *testing.T, pub []byte, sandboxID string, epoch int64, t
 	}
 }
 
+func TestEmptyLeaseHydratesWithoutRetainingIdleState(t *testing.T) {
+	useTestArena(t)
+	pub := sealingForBundleTests(t)
+	oldID := hostID
+	hostID = "host_empty"
+	defer func() { hostID = oldID }()
+
+	const sandboxID = "sbx_empty"
+	markHydrationPending([]string{sandboxID})
+	markPolicyHydrated(sandboxID)
+	notAfter := time.Now().Add(5 * time.Minute).UTC().Format(time.RFC3339)
+	bundle := sealForTest(t, pub, hostID, sandboxID, 0, notAfter, 300,
+		testPayload(sandboxID, 0, map[string]string{}))
+	applyLeaseItems([]leaseItem{{
+		SandboxID: sandboxID,
+		Status:    "ok",
+		Epoch:     0,
+		Bundle:    bundle,
+	}}, time.Now())
+
+	secretStore.RLock()
+	lease := secretStore.leases[sandboxID]
+	secretStore.RUnlock()
+	if lease != nil {
+		t.Fatal("an empty CP answer was retained as a lease — the ordinary sandbox would poll forever")
+	}
+	if pending, why := hydrationPending(sandboxID); pending {
+		t.Fatalf("an empty authoritative answer did not finish lease hydration: %s", why)
+	}
+	if got := leaseWorthAsking([]string{sandboxID}); len(got) != 0 {
+		t.Fatalf("ordinary sandbox remains a lease candidate after empty hydration: %v", got)
+	}
+}
+
 func TestArmedLeaseIsHealthyAndLookupIsKeyedOnTheSandbox(t *testing.T) {
 	useTestArena(t)
 	pub := sealingForBundleTests(t)
@@ -1211,13 +1245,13 @@ func TestLeaseSetNarrowsOnceTheHeartbeatFeedsEpochs(t *testing.T) {
 	}()
 
 	all := []string{"sbx_with", "sbx_without"}
-	if got := leaseWorthAsking(all); len(got) != 2 {
-		t.Fatalf("with no heartbeat feed the set must stay complete, got %v", got)
+	if got := leaseWorthAsking(all); len(got) != 0 {
+		t.Fatalf("ordinary sandboxes must not be leased merely because the feed is absent, got %v", got)
 	}
-	// A nil map is "this CP has no such field" and must NOT arm the narrowing.
+	// A nil map is "this CP has no such field"; local policy still narrows.
 	noteCPEpochFeed(nil)
-	if got := leaseWorthAsking(all); len(got) != 2 {
-		t.Fatalf("a nil heartbeat field narrowed the set, got %v", got)
+	if got := leaseWorthAsking(all); len(got) != 0 {
+		t.Fatalf("a nil heartbeat field caused ordinary lease traffic, got %v", got)
 	}
 
 	noteCPEpochFeed(map[string]int64{"sbx_with": 3})
@@ -1241,6 +1275,11 @@ func resetEpochFeed(t *testing.T, ids ...string) {
 	t.Helper()
 	secretStore.Lock()
 	fed, partial := secretStore.cpEpochFeed, secretStore.cpEpochFeedPartial
+	oldEpochs := secretStore.cpEpoch
+	secretStore.cpEpoch = make(map[string]int64, len(oldEpochs))
+	for id, epoch := range oldEpochs {
+		secretStore.cpEpoch[id] = epoch
+	}
 	secretStore.cpEpochFeed, secretStore.cpEpochFeedPartial = false, false
 	for _, id := range ids {
 		delete(secretStore.cpEpoch, id)
@@ -1249,11 +1288,76 @@ func resetEpochFeed(t *testing.T, ids ...string) {
 	t.Cleanup(func() {
 		secretStore.Lock()
 		secretStore.cpEpochFeed, secretStore.cpEpochFeedPartial = fed, partial
-		for _, id := range ids {
-			delete(secretStore.cpEpoch, id)
-		}
+		secretStore.cpEpoch = oldEpochs
 		secretStore.Unlock()
 	})
+}
+
+func registerLeaseCandidate(t *testing.T, sandboxID, ip string) {
+	t.Helper()
+	pol, err := egresspolicy.Parse(egresspolicy.Wire{
+		V:       2,
+		Deny:    []string{egresspolicy.AllTraffic},
+		Domains: []string{"api.example.com"},
+		Rules: []egresspolicy.Rule{{
+			Host:    "api.example.com",
+			Headers: map[string]string{"authorization": "Bearer " + testPlaceholder},
+		}},
+		Proxy: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyReg.Lock()
+	proxyReg.byIP[ip] = &proxyEntry{sandboxID: sandboxID, policy: pol, carriesPlaceholder: true}
+	proxyReg.Unlock()
+	t.Cleanup(func() {
+		proxyReg.Lock()
+		delete(proxyReg.byIP, ip)
+		proxyReg.Unlock()
+	})
+}
+
+func drainSecretLeaseWake() {
+	for {
+		select {
+		case <-secretLeaseWake:
+		default:
+			return
+		}
+	}
+}
+
+func requireSecretLeaseWake(t *testing.T, want bool) {
+	t.Helper()
+	select {
+	case <-secretLeaseWake:
+		if !want {
+			t.Fatal("unchanged epoch feed spuriously woke the lease loop")
+		}
+	default:
+		if want {
+			t.Fatal("changed epoch feed did not immediately wake the lease loop")
+		}
+	}
+}
+
+func TestEpochFeedWakesOnFirstChangeRotationAndDetachOnly(t *testing.T) {
+	resetEpochFeed(t, "sbx_epoch_wake")
+	drainSecretLeaseWake()
+	t.Cleanup(drainSecretLeaseWake)
+
+	noteSecretsEpochFeed(map[string]int64{"sbx_epoch_wake": 1}, false)
+	requireSecretLeaseWake(t, true)
+
+	noteSecretsEpochFeed(map[string]int64{"sbx_epoch_wake": 1}, false)
+	requireSecretLeaseWake(t, false)
+
+	noteSecretsEpochFeed(map[string]int64{"sbx_epoch_wake": 2}, false)
+	requireSecretLeaseWake(t, true)
+
+	noteSecretsEpochFeed(map[string]int64{}, false)
+	requireSecretLeaseWake(t, true)
 }
 
 // The CP caps the epoch feed at SECRETS_EPOCH_FEED_MAX and says so. A host that
@@ -1267,9 +1371,16 @@ func TestATruncatedEpochFeedIsNotAuthoritative(t *testing.T) {
 	all := []string{"sbx_fed", "sbx_notfed"}
 
 	noteSecretsEpochFeed(map[string]int64{"sbx_fed": 4}, true)
-	if got := leaseWorthAsking(all); len(got) != 2 {
-		t.Fatalf("a truncated feed narrowed the reconcile set to %v — everything past the CP's cap would never be asked about again", got)
+	if got := leaseWorthAsking(all); len(got) != 1 || got[0] != "sbx_fed" {
+		t.Fatalf("truncated feed plus local policy produced %v", got)
 	}
+	registerLeaseCandidate(t, "sbx_notfed", "10.42.250.1")
+	if got := leaseWorthAsking(all); len(got) != 2 {
+		t.Fatalf("a local placeholder missing from a truncated feed was filtered out: %v", got)
+	}
+	proxyReg.Lock()
+	delete(proxyReg.byIP, "10.42.250.1")
+	proxyReg.Unlock()
 	// The same map, no longer truncated, narrows as before.
 	noteSecretsEpochFeed(map[string]int64{"sbx_fed": 4}, false)
 	if got := leaseWorthAsking(all); len(got) != 1 || got[0] != "sbx_fed" {
@@ -1309,66 +1420,39 @@ func TestAFeedOnTheCapIsTreatedAsTruncated(t *testing.T) {
 	}
 	feed[fmt.Sprintf("sbx_feed_%04d", secretsEpochFeedMax)] = 1
 	noteCPEpochFeed(feed)
+	if got := leaseWorthAsking([]string{"sbx_capped"}); len(got) != 0 {
+		t.Fatalf("a capped feed caused an ordinary sandbox lease: %v", got)
+	}
+	registerLeaseCandidate(t, "sbx_capped", "10.42.250.2")
 	if got := leaseWorthAsking([]string{"sbx_capped"}); len(got) != 1 {
-		t.Fatalf("a feed exactly on the CP's cap was treated as complete: %v", got)
+		t.Fatalf("local policy was lost behind a capped feed: %v", got)
 	}
 }
 
-// A sandbox created between two heartbeats is simply absent from the feed the
-// CP built before it existed. Reading that absence as "has no secrets" drops it
-// from its own FIRST lease — and a sandbox with no lease asserts no `have`, so
-// nothing forces a retry until some later feed happens to include it. Create
-// then bind, and the box sits unarmed and failing closed.
-func TestABrandNewSandboxIsNotFilteredOutOfItsFirstLease(t *testing.T) {
-	resetEpochFeed(t, "sbx_fresh", "sbx_settled")
+// Policy registration is the race-free local signal for a first lease. It
+// works before the next heartbeat and does not make every newly-created,
+// zero-secret sandbox hit the lease endpoint for 30 seconds.
+func TestAppliedPlaceholderRequestsFirstLeaseWithoutHeartbeat(t *testing.T) {
+	resetEpochFeed(t, "sbx_fresh", "sbx_ordinary")
 	noteSecretsEpochFeed(map[string]int64{}, false)
-
-	all := []string{"sbx_fresh", "sbx_settled"}
-	// sbx_settled has been running for a while; sbx_fresh has just appeared.
-	noteRunningSandboxes(all, time.Now())
-	sandboxFirstSeen.Lock()
-	sandboxFirstSeen.m["sbx_settled"] = time.Now().Add(-10 * secretLeaseTick)
-	sandboxFirstSeen.Unlock()
-	t.Cleanup(func() { noteRunningSandboxes(nil, time.Now()) })
-
+	registerLeaseCandidate(t, "sbx_fresh", "10.42.250.3")
+	all := []string{"sbx_fresh", "sbx_ordinary"}
 	got := leaseWorthAsking(all)
 	if len(got) != 1 || got[0] != "sbx_fresh" {
-		t.Fatalf("reconcile set = %v, want [sbx_fresh] — a sandbox younger than %s must be asked about whatever the feed says",
-			got, 2*secretLeaseTick)
-	}
-
-	// The grace is a grace, not a permanent exemption: past it the feed decides
-	// again, or the narrowing buys nothing on a long-lived host.
-	sandboxFirstSeen.Lock()
-	sandboxFirstSeen.m["sbx_fresh"] = time.Now().Add(-2*secretLeaseTick - time.Second)
-	sandboxFirstSeen.Unlock()
-	if got := leaseWorthAsking(all); len(got) != 0 {
-		t.Fatalf("reconcile set = %v, want empty once both sandboxes are past the grace", got)
-	}
-
-	// And an id this host is not running is never "new": absence from the map
-	// means it is not here, not that it just arrived.
-	if got := leaseWorthAsking([]string{"sbx_elsewhere"}); len(got) != 0 {
-		t.Fatalf("an unknown sandbox id was treated as brand new: %v", got)
+		t.Fatalf("reconcile set = %v, want only the locally credential-bearing sandbox", got)
 	}
 }
 
-// noteRunningSandboxes tracks vms[], so the map cannot grow for the life of the
-// process on a host that churns sandboxes.
-func TestFirstSeenMapTracksTheRunningSet(t *testing.T) {
-	noteRunningSandboxes([]string{"sbx_a", "sbx_b"}, time.Now())
-	noteRunningSandboxes([]string{"sbx_b"}, time.Now())
-	t.Cleanup(func() { noteRunningSandboxes(nil, time.Now()) })
-
-	sandboxFirstSeen.Lock()
-	_, keptGone := sandboxFirstSeen.m["sbx_a"]
-	_, keptLive := sandboxFirstSeen.m["sbx_b"]
-	sandboxFirstSeen.Unlock()
-	if keptGone {
-		t.Fatal("a sandbox that stopped running was left in the first-seen map")
-	}
-	if !keptLive {
-		t.Fatal("a still-running sandbox was dropped from the first-seen map")
+func TestCompleteEpochFeedReplacesDetachedMembership(t *testing.T) {
+	resetEpochFeed(t, "sbx_detached", "sbx_live")
+	noteSecretsEpochFeed(map[string]int64{"sbx_detached": 3, "sbx_live": 4}, false)
+	noteSecretsEpochFeed(map[string]int64{"sbx_live": 4}, false)
+	secretStore.RLock()
+	_, stale := secretStore.cpEpoch["sbx_detached"]
+	live := secretStore.cpEpoch["sbx_live"]
+	secretStore.RUnlock()
+	if stale || live != 4 {
+		t.Fatalf("complete feed did not replace membership: stale=%v live=%d", stale, live)
 	}
 }
 
@@ -1473,6 +1557,71 @@ func TestRegisterAndHeartbeatAdvertiseTheCapability(t *testing.T) {
 	}
 	if before := hb[:i]; strings.Count(before, "if tick%") > 0 && strings.LastIndex(before, "if tick%") > strings.LastIndex(before, "\n\t\t\t}") {
 		t.Fatal("secretsV is advertised inside a periodic tick branch — most beats would omit it")
+	}
+}
+
+func TestImmediateCapabilityHeartbeatPrecedesRecoveredLease(t *testing.T) {
+	oldID, oldURL := hostID, cpURL
+	oldMode := os.Getenv("PT_L2_ISOLATION")
+	oldUp := secretsDatapathUp.Load()
+	l2Mu.Lock()
+	oldAnti := antispoofInstalled
+	antispoofInstalled = true
+	l2Mu.Unlock()
+	hostID = "host_fast_recover"
+	_ = os.Setenv("PT_L2_ISOLATION", "enforce")
+	secretsDatapathUp.Store(true)
+	defer func() {
+		hostID, cpURL = oldID, oldURL
+		_ = os.Setenv("PT_L2_ISOLATION", oldMode)
+		secretsDatapathUp.Store(oldUp)
+		l2Mu.Lock()
+		antispoofInstalled = oldAnti
+		l2Mu.Unlock()
+		vmsMu.Lock()
+		delete(vms, "sbx_fast_recover")
+		vmsMu.Unlock()
+	}()
+
+	vmsMu.Lock()
+	vms["sbx_fast_recover"] = &vmEntry{}
+	vmsMu.Unlock()
+
+	var body struct {
+		Owned    []string `json:"ownedSandboxes"`
+		SecretsV int      `json:"secretsV"`
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/internal/hosts/host_fast_recover/heartbeat" {
+			t.Errorf("path = %q", r.URL.Path)
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		_, _ = w.Write([]byte(`{"secretsEpochs":{"sbx_fast_recover":7}}`))
+	}))
+	defer srv.Close()
+	cpURL = srv.URL
+
+	if err := publishSecretsCapability(); err != nil {
+		t.Fatal(err)
+	}
+	if body.SecretsV != secretsWireVersion {
+		t.Fatalf("immediate heartbeat advertised secretsV=%d, want %d", body.SecretsV, secretsWireVersion)
+	}
+	if len(body.Owned) != 1 || body.Owned[0] != "sbx_fast_recover" {
+		t.Fatalf("immediate heartbeat did not preserve the authoritative owned set: %v", body.Owned)
+	}
+	secretStore.RLock()
+	epoch := secretStore.cpEpoch["sbx_fast_recover"]
+	secretStore.RUnlock()
+	if epoch != 7 {
+		t.Fatalf("immediate heartbeat did not consume the epoch feed: %d", epoch)
+	}
+
+	fn := funcBody(t, srcOf(t, "secretlease.go"), "func hydrateSecretLeases(ctx context.Context) {")
+	publish := strings.Index(fn, "publishSecretsCapability()")
+	lease := strings.Index(fn, "leaseOnce(hctx, ids)")
+	if publish < 0 || lease < 0 || publish > lease {
+		t.Fatal("recovered lease pass runs before the synchronous capability heartbeat — it will deterministically 423")
 	}
 }
 

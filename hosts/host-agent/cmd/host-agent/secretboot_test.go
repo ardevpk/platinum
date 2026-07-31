@@ -201,17 +201,69 @@ func TestRehydrationOnlyActsOnIdsTheControlPlaneAnsweredFor(t *testing.T) {
 	if !strings.Contains(fn, "t, ok := targets[it.SandboxID]") || !strings.Contains(fn, "continue // the CP answered for something this host is not running") {
 		t.Fatal("rehydrateEgressFor must ignore ids this host is not running")
 	}
-	if !strings.Contains(fn, "if it.Egress != nil {") || !strings.Contains(fn, "applyEgressPolicyToTap(") {
-		t.Fatal("an explicit `egress: null` must still be applied, as an empty policy — otherwise a policy removed while the agent was down stays enforced forever")
+	if !strings.Contains(fn, "if it.Egress == nil {") || !strings.Contains(fn, "clearEgressPolicyFromTap(") ||
+		!strings.Contains(fn, "applyEgressPolicyToTap(") {
+		t.Fatal("an explicit `egress: null` must clear the TAP instead of parsing an invalid empty Wire — otherwise ordinary recovered VMs stay unhydrated forever")
 	}
 	if !strings.Contains(fn, "markPolicyHydrated(it.SandboxID)") {
 		t.Fatal("a re-applied policy must clear its half of the hydration gate, or the sandbox fails closed forever")
+	}
+	if !strings.Contains(fn, "go syncGuestCA(it.SandboxID)") {
+		t.Fatal("recovered secret sandboxes wait for the slow liveness heartbeat instead of acknowledging their persisted CA immediately")
 	}
 	// A failed apply must NOT mark the sandbox hydrated.
 	failIdx := strings.Index(fn, "failed++")
 	markIdx := strings.Index(fn, "markPolicyHydrated(")
 	if failIdx < 0 || markIdx < 0 || failIdx > markIdx {
 		t.Fatal("a failed apply must count as unresolved and skip markPolicyHydrated (fail closed)")
+	}
+}
+
+func TestGuestCATrustStaysPendingUntilTheGuestOperationSucceeds(t *testing.T) {
+	fn := funcBody(t, srcOf(t, "egress.go"), "func syncGuestCA(sandboxID string) {")
+	install := strings.Index(fn, "err := installCAInGuest(sandboxID, ca)")
+	clear := strings.Index(fn, "current.caPending = false")
+	if install < 0 || clear < 0 || clear < install {
+		t.Fatal("syncGuestCA clears caPending before installCAInGuest succeeds — the lease can arm against unacknowledged trust")
+	}
+	if !strings.Contains(fn, "e.caSyncing = true") || !strings.Contains(fn, "current.caSyncing = false") {
+		t.Fatal("concurrent recovery/ready callbacks can run duplicate CA sync operations")
+	}
+}
+
+func TestWarmRestoreOverlapsCATrustWithMandatoryNetworkReadiness(t *testing.T) {
+	fn := funcBody(t, srcOf(t, "snapshot.go"), "func restoreClone(")
+	start := strings.Index(fn, "go func() { done <- installCAInGuest(sandboxID, guestCA) }()")
+	reconfigure := strings.Index(fn, "setGuestMAC(sandboxID, newMac)")
+	verify := strings.Index(fn, "verifyGuestOnIP(")
+	wait := strings.Index(fn, "if err := <-caInstall; err != nil")
+	ready := strings.Index(fn, "markGuestCAReady(sandboxID, guestCA)")
+	if start < 0 || reconfigure < 0 || verify < 0 || wait < 0 || ready < 0 {
+		t.Fatal("warm restore is missing the concurrent CA install/readiness join")
+	}
+	if start > reconfigure {
+		t.Fatal("warm restore starts CA installation after network reconfiguration, recreating a serial readiness phase")
+	}
+	if wait < verify {
+		t.Fatal("warm restore waits for CA before mandatory IP verification instead of overlapping them")
+	}
+	if ready < wait {
+		t.Fatal("warm restore publishes CA readiness before the guest install completed")
+	}
+
+	restoreCase := caseBody(t, srcOf(t, "main.go"), "sandbox.restore_clone")
+	if strings.Contains(restoreCase, "syncGuestCA(") {
+		t.Fatal("restore_clone performs a second synchronous CA install after restoreClone already joined it")
+	}
+}
+
+func TestTapTeardownPreservesDurableCATrustProofForResume(t *testing.T) {
+	fn := funcBody(t, srcOf(t, "egress.go"), "func releaseEgressProxyStateByTap(")
+	if !strings.Contains(fn, "releaseSandboxCAHandle(sandboxID)") {
+		t.Fatal("TAP teardown forgets the durable CA marker, so every stop→start repeats a live guest trust install")
+	}
+	if strings.Contains(fn, "forgetSandboxCA(sandboxID)") {
+		t.Fatal("TAP teardown removes the durable CA marker needed by stop→start")
 	}
 }
 

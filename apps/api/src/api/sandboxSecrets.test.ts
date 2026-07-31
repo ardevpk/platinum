@@ -170,8 +170,15 @@ function makeHandle(via: string) {
               for (const r of matched) {
                 for (const [k, val] of Object.entries(patch)) {
                   if (!(val instanceof SQL)) { r[k] = val; continue; }
-                  const inc = /\+\s*(\d+)\s*$/.exec(render(val).text);
-                  r[k] = inc ? Number(r[k] ?? 0) + Number(inc[1]) : render(val).text;
+                  const text = render(val).text;
+                  const inc = /\+\s*(\d+)\s*$/.exec(text);
+                  if (k === 'metadata' && /-\s*'network'/.test(text)) {
+                    const next = { ...(r.metadata ?? {}) };
+                    delete next.network;
+                    r.metadata = next;
+                  } else {
+                    r[k] = inc ? Number(r[k] ?? 0) + Number(inc[1]) : text;
+                  }
                 }
               }
               applied = true;
@@ -338,7 +345,7 @@ function reset() {
   store.hosts.push({ id: 'host_1', region: 'fr-par', metadata: { netPolicyV: 2 }, secretPolicyV: 1 });
   store.sandboxes.push({
     id: 'sbx_A', orgId: ORG, name: null, state: 'running', hostId: 'host_1', deletedAt: null,
-    secretsEpoch: 0, secretsLeasedEpoch: 0, metadata: { network: structuredClone(CARRYING) },
+    secretsEpoch: 0, secretsLeasedEpoch: 0, envVars: {}, metadata: { network: structuredClone(CARRYING) },
   });
 }
 beforeEach(reset);
@@ -628,6 +635,7 @@ test('a sandbox with no bindings reads as armed with an empty set (nothing wante
   expect(body.state).toBe('armed');
   expect(body.epoch).toBe(0);
   expect(body.leased_epoch).toBe(0);
+  expect(body.policy_blocked).toBeUndefined();
 });
 
 test('an egress policy that cannot carry a credential is reported, not hidden', async () => {
@@ -743,6 +751,97 @@ test('create with secrets and NO network policy authors a default-deny by itself
   // derived on every push.
   expect(stored.deny).toEqual([ALL_TRAFFIC]);
   expect(stored.domains).toEqual([]);
+  expect(stored.source).toBe('org-secrets-create-v1');
+});
+
+test('create with secrets refuses user env that overrides host-managed TLS trust', async () => {
+  as(OWNER);
+  const before = store.sandboxes.length;
+  const r = await create({
+    secrets: ['stripe'],
+    envVars: { SSL_CERT_FILE: '/tmp/caller.pem', APP_MODE: 'test' },
+  });
+  expect(r.status).toBe(409);
+  expect(await jsonOf(r)).toMatchObject({
+    code: 'secret_tls_env_conflict',
+    conflicts: ['SSL_CERT_FILE'],
+  });
+  expect(store.sandboxes.length).toBe(before);
+  expect(bindings()).toEqual([]);
+  expect(enqueued).toEqual([]);
+});
+
+test('live attach refuses a sandbox whose user env overrides host-managed TLS trust', async () => {
+  as(OWNER);
+  sbxA().envVars = { NODE_EXTRA_CA_CERTS: '/tmp/caller.pem' };
+  const r = await req('PUT', '/sbx_A/secrets', { secrets: ['stripe'] });
+  expect(r.status).toBe(409);
+  expect(await jsonOf(r)).toMatchObject({
+    code: 'secret_tls_env_conflict',
+    conflicts: ['NODE_EXTRA_CA_CERTS'],
+  });
+  expect(bindings()).toEqual([]);
+  expect(enqueued).toEqual([]);
+});
+
+test('detaching the final create-time secret restores ordinary open networking', async () => {
+  as(OWNER);
+  const created = await jsonOf(await create({ secrets: ['stripe'] }));
+  const row = store.sandboxes.find((s) => s.id === created.id)!;
+  row.state = 'running';
+  row.hostId = 'host_1';
+  enqueued.length = 0;
+
+  const r = await req('PUT', `/${created.id}/secrets`, { secrets: [] });
+  expect(r.status, JSON.stringify(await r.clone().json())).toBe(200);
+  const push = enqueued.filter((e) => e.op === 'sandbox.egress_policy').pop()!.payload;
+  expect(push).toMatchObject({
+    allow: [], deny: [], domains: [], allowDns: [], rules: [], proxy: false,
+  });
+  expect(row.metadata.network).toBeUndefined();
+  const body = await jsonOf(await req('GET', `/${created.id}/secrets`));
+  expect(body.state).toBe('armed');
+  expect(body.policy_blocked).toBeUndefined();
+});
+
+test('detaching the final create-time secret while stopped removes bootstrap deny before next start', async () => {
+  as(OWNER);
+  const created = await jsonOf(await create({ secrets: ['stripe'] }));
+  const row = store.sandboxes.find((s) => s.id === created.id)!;
+  row.state = 'stopped';
+  enqueued.length = 0;
+
+  const r = await req('PUT', `/${created.id}/secrets`, { secrets: [] });
+  expect(r.status, JSON.stringify(await r.clone().json())).toBe(200);
+  expect(enqueued.filter((e) => e.op === 'sandbox.egress_policy')).toEqual([]);
+  expect(row.metadata.network).toBeUndefined();
+});
+
+test('detaching while stop is in flight removes bootstrap deny once the TAP is gone', async () => {
+  as(OWNER);
+  const created = await jsonOf(await create({ secrets: ['stripe'] }));
+  const row = store.sandboxes.find((s) => s.id === created.id)!;
+  row.state = 'stopping';
+  enqueued.length = 0;
+
+  const r = await req('PUT', `/${created.id}/secrets`, { secrets: [] });
+  expect(r.status).toBe(200);
+  expect(row.metadata.network.source).toBe('org-secrets-create-v1');
+  row.state = 'stopped';
+  await Bun.sleep(300);
+  expect(row.metadata.network).toBeUndefined();
+});
+
+test('detaching from an explicit tenant default-deny preserves the tenant policy', async () => {
+  as(OWNER);
+  await req('PUT', '/sbx_A/secrets', { secrets: ['stripe'] });
+  enqueued.length = 0;
+
+  const r = await req('PUT', '/sbx_A/secrets', { secrets: [] });
+  expect(r.status).toBe(200);
+  const push = enqueued.filter((e) => e.op === 'sandbox.egress_policy').pop()!.payload;
+  expect(push.deny).toEqual([ALL_TRAFFIC]);
+  expect(sbxA().metadata.network.deny).toEqual([ALL_TRAFFIC]);
 });
 
 test('create with secrets alongside an explicit default-ALLOW policy is a 409, and creates nothing', async () => {

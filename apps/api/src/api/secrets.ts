@@ -104,9 +104,10 @@ import { mint } from '../orgSecrets/placeholder';
 import {
   MAX_HEADERS_PER_HOST, MAX_RULE_HOSTS, PolicyCapError, policyCapCode,
   derivedRulesFor, derivedRulesForMany, effectivePolicy, freeHeaderFor,
+  isSecretBootstrapPolicy,
   lockSandboxPolicy, normalizeDomain, policyGapsForBinding,
-  storedPolicy, toHostPayload, unplacedBindings, withDerivedRules,
-  boundSecretHosts,
+  secretTrustEnvConflicts, storedPolicy, toHostPayload, unplacedBindings, withDerivedRules,
+  boundSecretHosts, unrestrictedNetworkPolicy,
   type NetworkPolicy,
 } from './network';
 import { LEASEABLE_SANDBOX_STATES } from '../orgSecrets/lease';
@@ -586,7 +587,24 @@ export async function pushEffectivePolicy(sandboxId: string, waitMs: number): Pr
     // to avoid opening a transaction for a sandbox that plainly has nothing to
     // push, not a decision. A stop that landed in between must not be pushed to.
     if (!t || t.deleted || t.state !== 'running' || !t.hostId || !t.pol) return false;
-    const wire = await effectivePolicy(tx, sandboxId, t.pol);
+    let releaseBootstrap = false;
+    if (t.secretBootstrapPolicy) {
+      const [live] = await tx.select({ id: sandboxSecretBindings.id })
+        .from(sandboxSecretBindings)
+        .where(and(
+          eq(sandboxSecretBindings.sandboxId, sandboxId),
+          isNull(sandboxSecretBindings.revokedAt),
+        ))
+        .limit(1);
+      releaseBootstrap = !live;
+    }
+    // The CP-authored default-deny exists only to make an attach-at-create
+    // allow-list meaningful. Once the final binding is gone, restore the
+    // ordinary default-open datapath. An explicit tenant-authored default-deny
+    // has no marker and is preserved.
+    const wire = releaseBootstrap
+      ? unrestrictedNetworkPolicy()
+      : await effectivePolicy(tx, sandboxId, t.pol);
     if (!wire) return false;
     // Enqueued on `db`, NOT on `tx`: the host reads host_commands from its own
     // connection, so a command inserted inside this transaction would be
@@ -605,14 +623,30 @@ export async function pushEffectivePolicy(sandboxId: string, waitMs: number): Pr
     // endpoint. See waitForCommand's own comment for the READ COMMITTED
     // argument that makes polling on the open transaction correct.
     const cmd = await waitForCommand(cmdId, waitMs, 25, tx);
-    return !!cmd && cmd.status !== 'failed';
+    const applied = !!cmd && cmd.status !== 'failed';
+    if (applied && releaseBootstrap) {
+      // Only after the host confirmed default-open. Until then the stored
+      // marker remains, so a timeout/failure can be retried without lying that
+      // no policy exists. JSONB subtraction preserves every unrelated metadata
+      // key written by lifecycle/billing code.
+      await tx.update(sandboxes)
+        .set({ metadata: sqlExpr`coalesce(${sandboxes.metadata}, '{}'::jsonb) - 'network'` })
+        .where(eq(sandboxes.id, sandboxId));
+    }
+    return applied;
   });
 }
 
 /** Fetch just enough of a sandbox row to push its policy. Runs on the CALLER's
  *  handle so the authoritative read can happen under the policy lock. */
 export async function policyTarget(dbOrTx: any, sandboxId: string): Promise<
-  { state: string; hostId: string | null; pol: NetworkPolicy | null; deleted: boolean } | null
+  {
+    state: string;
+    hostId: string | null;
+    pol: NetworkPolicy | null;
+    deleted: boolean;
+    secretBootstrapPolicy: boolean;
+  } | null
 > {
   const [row] = await dbOrTx.select({
     state: sandboxes.state, hostId: sandboxes.hostId,
@@ -622,12 +656,74 @@ export async function policyTarget(dbOrTx: any, sandboxId: string): Promise<
   return {
     state: row.state, hostId: row.hostId, deleted: row.deletedAt != null,
     pol: storedPolicy(row as { metadata?: unknown }),
+    secretBootstrapPolicy: isSecretBootstrapPolicy(row as { metadata?: unknown }),
   };
 }
 
+const NO_LIVE_TAP_STATES = new Set(['stopped', 'archived', 'failed-start']);
+
+/**
+ * Remove the CP-authored default-deny after the final secret is detached from a
+ * sandbox that has no live TAP to update.
+ *
+ * Running sandboxes go through pushEffectivePolicy so the host is confirmed
+ * default-open before metadata changes. Stopped/archived/failed-start boxes
+ * have no datapath to acknowledge; keeping the bootstrap marker there would
+ * replay an accidental deny-all on the next start. The policy lock and live
+ * binding re-check make this safe against a concurrent attach or start.
+ */
+export async function releaseSecretBootstrapPolicyWithoutLiveTap(sandboxId: string): Promise<boolean> {
+  return db.transaction(async (tx): Promise<boolean> => {
+    await lockSandboxPolicy(tx, sandboxId);
+    const t = await policyTarget(tx, sandboxId);
+    if (
+      !t || t.deleted || !t.secretBootstrapPolicy
+      || !NO_LIVE_TAP_STATES.has(t.state)
+    ) return false;
+    const [live] = await tx.select({ id: sandboxSecretBindings.id })
+      .from(sandboxSecretBindings)
+      .where(and(
+        eq(sandboxSecretBindings.sandboxId, sandboxId),
+        isNull(sandboxSecretBindings.revokedAt),
+      ))
+      .limit(1);
+    if (live) return false;
+    await tx.update(sandboxes)
+      .set({ metadata: sqlExpr`coalesce(${sandboxes.metadata}, '{}'::jsonb) - 'network'` })
+      .where(eq(sandboxes.id, sandboxId));
+    return true;
+  });
+}
+
+/** Finish bootstrap cleanup when detach races a stop that has claimed the row
+ * but whose host command has not yet removed the TAP. The replay path has the
+ * durable replay safety net; this watcher keeps the stored/read-back policy
+ * honest without holding the detach request open. */
+export function releaseSecretBootstrapPolicyAfterStop(sandboxId: string): void {
+  (async () => {
+    const deadline = Date.now() + ARM_WATCH_MS;
+    while (Date.now() < deadline) {
+      const t = await policyTarget(db, sandboxId);
+      if (!t || t.deleted || !t.secretBootstrapPolicy) return;
+      if (NO_LIVE_TAP_STATES.has(t.state)) {
+        await releaseSecretBootstrapPolicyWithoutLiveTap(sandboxId);
+        return;
+      }
+      // Stop failed or the sandbox was explicitly resumed before cleanup. The
+      // running path needs a confirmed host apply, not metadata-only removal.
+      if (t.state === 'running') return;
+      await Bun.sleep(ARM_POLL_MS);
+    }
+    console.warn(`[secrets] gave up waiting for ${sandboxId} to stop before releasing bootstrap egress`);
+  })().catch((e) => console.warn(
+    `[secrets] release-bootstrap-after-stop for ${sandboxId} failed: ${e?.message ?? e}`,
+  ));
+}
+
 /** How long a push holds the policy lock waiting for the host to confirm. Same
- *  budget the request-path applies use: nftables ops are sub-50ms, but a
- *  transform policy also mints a CA and imports it into the guest over vsock. */
+ *  budget the request-path applies use: nftables ops are sub-50ms, but a live
+ *  transform attach can also mint and install a per-sandbox CA. Create-time CA
+ *  trust is prepared offline before boot and does not use this path. */
 export const POLICY_APPLY_WAIT_MS = 15_000;
 
 /**
@@ -979,13 +1075,17 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // uniqueness check below race-free rather than merely usually-right.
       const [sbx] = await tx.select({
         id: sandboxes.id, state: sandboxes.state,
-        hostId: sandboxes.hostId, metadata: sandboxes.metadata,
+        hostId: sandboxes.hostId, metadata: sandboxes.metadata, envVars: sandboxes.envVars,
       })
         .from(sandboxes)
         .where(and(eq(sandboxes.id, sandboxId), eq(sandboxes.orgId, auth.orgId), isNull(sandboxes.deletedAt)))
         .limit(1).for('update');
       if (!sbx) return { kind: 'no_sandbox' as const };
       if (sbx.state === 'deleted') return { kind: 'no_sandbox' as const };
+      const trustEnvConflicts = secretTrustEnvConflicts(sbx.envVars);
+      if (trustEnvConflicts.length) {
+        return { kind: 'trust_env' as const, conflicts: trustEnvConflicts };
+      }
 
       // Can this sandbox's policy carry a credential at all? Refuse now, with
       // the missing piece named, rather than let the host refuse later.
@@ -1048,6 +1148,13 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (out.kind === 'no_sandbox') return c.json({ error: 'sandbox not found', code: 'not_found' }, 404);
     if (out.kind === 'env_taken') {
       return c.json({ error: `this sandbox already has a live binding named ${envName}`, code: 'env_name_conflict' }, 409);
+    }
+    if (out.kind === 'trust_env') {
+      return c.json({
+        error: 'a sandbox with org secrets cannot override the host-managed TLS trust environment',
+        code: 'secret_tls_env_conflict',
+        conflicts: out.conflicts,
+      }, 409);
     }
     if (out.kind === 'header_taken') {
       return c.json({
@@ -1186,6 +1293,10 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           + 'requests from this sandbox to that hostname will fail closed until the policy is re-applied '
           + '(POST /v1/sandboxes/:id/network, or the next start)';
       }
+    } else if (t && NO_LIVE_TAP_STATES.has(t.state)) {
+      await releaseSecretBootstrapPolicyWithoutLiveTap(out.sandboxId).catch(() => false);
+    } else if (t?.state === 'stopping') {
+      releaseSecretBootstrapPolicyAfterStop(out.sandboxId);
     }
 
     await audit(c, 'secret.unbind', {

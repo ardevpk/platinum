@@ -689,6 +689,9 @@ func secretsHealthy(sandboxID string) (bool, string) {
 	if ent == nil {
 		return false, "no egress proxy registry entry"
 	}
+	if ent.ca != nil && ent.caPending {
+		return false, "guest CA trust is not ready"
+	}
 	if nBindings == 0 {
 		return false, "lease carries no bindings"
 	}
@@ -740,8 +743,9 @@ func secretsProxyEntry(sandboxID string) *proxyEntry {
 	proxyReg.RLock()
 	defer proxyReg.RUnlock()
 	for _, e := range proxyReg.byIP {
-		if e.sandboxID == sandboxID {
-			return e
+		if e != nil && e.sandboxID == sandboxID {
+			snapshot := *e
+			return &snapshot
 		}
 	}
 	return nil
@@ -1508,14 +1512,46 @@ func noteSecretsEpochFeed(m map[string]int64, truncated bool) {
 		return
 	}
 	secretStore.Lock()
+	changed := !secretStore.cpEpochFeed
 	secretStore.cpEpochFeed = true
 	// Assigned, not OR'd: the flag describes the LAST feed. A host that grew
 	// past the cap and then shrank back under it must get its narrowing back.
-	secretStore.cpEpochFeedPartial = truncated || len(m) >= secretsEpochFeedMax
+	partial := truncated || len(m) >= secretsEpochFeedMax
+	if partial != secretStore.cpEpochFeedPartial {
+		changed = true
+	}
+	secretStore.cpEpochFeedPartial = partial
+	if !partial {
+		// A complete heartbeat feed is set membership, not a patch. Replace
+		// stale epochs for bindings that were detached; held leases are still
+		// kept in leaseWorthAsking long enough to receive the CP's denial.
+		if len(secretStore.cpEpoch) != len(m) {
+			changed = true
+		} else {
+			for k, v := range m {
+				if secretStore.cpEpoch[k] != v {
+					changed = true
+					break
+				}
+			}
+		}
+		secretStore.cpEpoch = make(map[string]int64, len(m))
+	}
 	for k, v := range m {
+		if partial {
+			old, ok := secretStore.cpEpoch[k]
+			if !ok || old != v {
+				changed = true
+			}
+		}
 		secretStore.cpEpoch[k] = v
 	}
 	secretStore.Unlock()
+	if changed {
+		// Epoch changes are rotations/revocations. Wake the single serialized
+		// lease owner now; the 15 s timer remains only the lost-event fallback.
+		wakeSecretLeaseReconcile()
+	}
 }
 
 // applyLeaseItems installs, refreshes or zeroizes per the CP's per-item verdict.
@@ -1551,6 +1587,17 @@ func applyLeaseItems(items []leaseItem, now time.Time) {
 				zeroizeSandbox(it.SandboxID, "sealed bundle refused")
 				log.Printf("[secrets] %s: sealed bundle refused: %v", it.SandboxID, err)
 				captureErr(err, "secretlease.open", map[string]string{"sandbox": it.SandboxID})
+				continue
+			}
+			// A no-binding sandbox is a valid answer during restart hydration,
+			// not a lease to retain. Keeping an empty lease makes
+			// leaseWorthAsking select an ordinary sandbox every 15 seconds and
+			// produces an endless "armed 0" loop. Mark the CP half hydrated and
+			// leave no state behind; a stale local placeholder policy still
+			// keeps itself selected (and fail-closed) until policy recovery
+			// clears it.
+			if len(l.bindings) == 0 {
+				markLeaseHydrated(it.SandboxID)
 				continue
 			}
 			// The datapath must be able to PROTECT these bindings before any
@@ -1732,11 +1779,25 @@ func secretLeaseLoop(ctx context.Context) {
 		if backoff > 0 {
 			wait = backoff
 		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 			zeroizeAllSecrets("graceful shutdown")
 			return
-		case <-time.After(wait):
+		case <-secretLeaseWake:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		case <-timer.C:
 		}
 		ids := secretSweep()
 		if err := leaseOnce(ctx, ids); err != nil {
@@ -1748,6 +1809,18 @@ func secretLeaseLoop(ctx context.Context) {
 			continue
 		}
 		backoff = 0
+	}
+}
+
+// secretLeaseWake makes lifecycle/policy events a fast path without creating a
+// second lease owner. The channel is deliberately size one: many events
+// coalesce, and the 15 s timer remains the convergence/revocation fallback.
+var secretLeaseWake = make(chan struct{}, 1)
+
+func wakeSecretLeaseReconcile() {
+	select {
+	case secretLeaseWake <- struct{}{}:
+	default:
 	}
 }
 
@@ -1777,11 +1850,6 @@ func secretSweep() []string {
 	}
 	vmsMu.Unlock()
 	sort.Strings(ids)
-	// Stamp before anything narrows the set: leaseWorthAsking gives a sandbox
-	// its first two ticks unconditionally, and that grace can only start from a
-	// sweep that has actually seen it.
-	noteRunningSandboxes(ids, time.Now())
-
 	secretStore.RLock()
 	held := make([]string, 0, len(secretStore.leases))
 	expired := make([]string, 0, 4)
@@ -1819,93 +1887,34 @@ func secretSweep() []string {
 	return leaseWorthAsking(ids)
 }
 
-// sandboxFirstSeen records when each sandbox running on this host first turned
-// up in a sweep. It is the host-local stand-in for "when was this vmEntry
-// created": vmEntry carries no timestamp, and first-seen is never EARLIER than
-// creation, so a grace measured from it is never shorter than intended.
-//
-// Its own mutex, never secretStore's, so leaseWorthAsking can consult it while
-// holding secretStore — the same arrangement as hydrationPendingLocked, and for
-// the same reason. Nothing takes these two in the other order.
-var sandboxFirstSeen = struct {
-	sync.Mutex
-	m map[string]time.Time
-}{m: map[string]time.Time{}}
-
-// noteRunningSandboxes stamps the sandboxes currently running on this host and
-// drops the ones that are gone, so the map tracks vms[] rather than growing for
-// the life of the process.
-func noteRunningSandboxes(ids []string, now time.Time) {
-	sandboxFirstSeen.Lock()
-	defer sandboxFirstSeen.Unlock()
-	for _, id := range ids {
-		if _, ok := sandboxFirstSeen.m[id]; !ok {
-			sandboxFirstSeen.m[id] = now
-		}
-	}
-	if len(sandboxFirstSeen.m) > len(ids) {
-		live := make(map[string]struct{}, len(ids))
-		for _, id := range ids {
-			live[id] = struct{}{}
-		}
-		for id := range sandboxFirstSeen.m {
-			if _, ok := live[id]; !ok {
-				delete(sandboxFirstSeen.m, id)
-			}
-		}
-	}
-}
-
-// sandboxAwaitingFirstLease reports that a sandbox is new enough that the
-// heartbeat feed cannot yet be trusted to speak about it. A sandbox this file
-// has never stamped is NOT new — absence means "not running here", not "brand
-// new" — so the grace applies only to ids a sweep has actually seen.
-func sandboxAwaitingFirstLease(id string, now time.Time) bool {
-	sandboxFirstSeen.Lock()
-	defer sandboxFirstSeen.Unlock()
-	t, ok := sandboxFirstSeen.m[id]
-	return ok && now.Sub(t) < 2*secretLeaseTick
-}
-
 // leaseWorthAsking narrows the reconcile set.
 //
 // Asking the CP about every sandbox on the host every tick means a full authz
 // chain plus a binding lookup per sandbox per 15 s, forever, for a fleet where
 // almost nothing has a secret bound. Once the heartbeat has told us which
-// sandboxes have a non-zero secrets_epoch, ask about those — plus anything we
-// currently hold a lease for (so a revocation is still seen), anything still
-// unhydrated (so a restart still resolves), and anything created within the
-// last couple of ticks (so a brand-new sandbox is not filtered out of its own
-// FIRST lease).
+// sandboxes have a non-zero secrets_epoch, ask about those — plus anything
+// whose APPLIED local policy carries a placeholder, anything we currently hold
+// a lease for (so a revocation is still seen), and anything still unhydrated
+// (so a restart still resolves).
 //
-// That last one is a race, not a nicety. The feed is built from a snapshot the
-// CP took when the heartbeat arrived; a sandbox created after it, or one whose
-// first binding lands between two beats, is simply absent from the map. Without
-// the grace the host reads that absence as "has no secrets" and skips it, and
-// since a sandbox with no lease also has no `have` to assert, nothing forces a
-// retry until the next feed happens to include it. A create followed
-// immediately by a bind would sit unarmed and failing closed for no reason the
-// operator can see.
-//
-// Fail-open on the ADVISORY side, deliberately: with no feed, a TRUNCATED feed,
-// or a sandbox too new to be in one, the set is everything. An older or
-// overloaded CP loses efficiency and nothing else. The set is never used to
-// decide entitlement — that is the CP's job on every request.
+// Local policy closes the heartbeat race without a timed "new sandbox" grace:
+// policy registration happens before the redirect and directly wakes this
+// loop. It also means an old or truncated CP feed costs no background lease
+// requests for the ordinary epoch-0 majority. This is only an efficiency
+// filter; entitlement is still decided by the CP on every request.
 func leaseWorthAsking(ids []string) []string {
-	now := time.Now()
 	secretStore.RLock()
-	fed, partial := secretStore.cpEpochFeed, secretStore.cpEpochFeedPartial
-	if !fed || partial {
-		secretStore.RUnlock()
-		return ids
-	}
 	keep := make([]string, 0, len(ids))
 	for _, id := range ids {
 		if secretStore.cpEpoch[id] > 0 || secretStore.leases[id] != nil {
 			keep = append(keep, id)
 			continue
 		}
-		if sandboxAwaitingFirstLease(id, now) {
+		// The applied local policy is authoritative about whether a request can
+		// carry a credential placeholder. This works even with an old/truncated
+		// heartbeat feed and avoids asking the CP forever about every ordinary
+		// epoch-0 sandbox on the host.
+		if sandboxPolicyCarriesPlaceholder(id) {
 			keep = append(keep, id)
 			continue
 		}
@@ -1915,6 +1924,17 @@ func leaseWorthAsking(ids []string) []string {
 	}
 	secretStore.RUnlock()
 	return keep
+}
+
+func sandboxPolicyCarriesPlaceholder(sandboxID string) bool {
+	proxyReg.RLock()
+	defer proxyReg.RUnlock()
+	for _, ent := range proxyReg.byIP {
+		if ent != nil && ent.sandboxID == sandboxID {
+			return ent.carriesPlaceholder
+		}
+	}
+	return false
 }
 
 // ─────────────────────── restart hydration (design v2, part 3) ─────────────
@@ -2027,9 +2047,19 @@ func hydrateSecretLeases(ctx context.Context) {
 	// capability. Set here and nowhere else: before this line the two DISABLED
 	// returns above are still reachable, and a host that advertises a datapath
 	// it does not have is exactly the failure the capability exists to prevent.
-	// The CP sees it on the next heartbeat (≤5 s).
+	// The synchronous minimal heartbeat below publishes it before any recovered
+	// lease is requested; the regular 5-second heartbeat keeps it current.
 	secretsDatapathUp.Store(true)
 	startSealingAdvertiser()
+	// Register necessarily advertised secretsV=0: at that point recovered VM
+	// state and anti-spoofing did not exist yet, so claiming source-address
+	// identity was safe would have been false. Publish the now-proven
+	// capability synchronously before the boot lease pass instead of waiting
+	// for the 5-second heartbeat. This removes the deterministic 423/fail-closed
+	// window on every rolling host-agent restart.
+	if err := publishSecretsCapability(); err != nil {
+		log.Printf("[secrets] initial capability heartbeat failed: %v — recovered credentials stay fail closed until the regular heartbeat succeeds", err)
+	}
 
 	ids := secretSweep()
 	if len(ids) > 0 {
@@ -2041,4 +2071,42 @@ func hydrateSecretLeases(ctx context.Context) {
 		cancel()
 	}
 	go func() { defer guard("secretLeaseLoop"); secretLeaseLoop(ctx) }()
+}
+
+// publishSecretsCapability is a deliberately minimal immediate heartbeat. It
+// carries the full owned set because the heartbeat endpoint treats that field
+// as authoritative for host ownership; sending only secretsV could make an
+// otherwise valid recovery look empty to control-plane implementations that
+// validate the two together. The regular heartbeat loop starts later and owns
+// all expensive telemetry and stale-jail cleanup.
+func publishSecretsCapability() error {
+	vmsMu.Lock()
+	owned := make([]string, 0, len(vms))
+	seen := make(map[string]struct{}, len(vms))
+	for id := range vms {
+		owned = append(owned, id)
+		seen[id] = struct{}{}
+	}
+	vmsMu.Unlock()
+	for _, id := range pendingIDs() {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		owned = append(owned, id)
+	}
+	sort.Strings(owned)
+
+	var resp struct {
+		SecretsEpochs          map[string]int64 `json:"secretsEpochs"`
+		SecretsEpochsTruncated bool             `json:"secretsEpochsTruncated"`
+	}
+	body := map[string]any{
+		"ownedSandboxes": owned,
+		"secretsV":       secretsCapability(),
+	}
+	if err := postJSON("/internal/hosts/"+hostID+"/heartbeat", body, &resp); err != nil {
+		return err
+	}
+	noteSecretsEpochFeed(resp.SecretsEpochs, resp.SecretsEpochsTruncated)
+	return nil
 }
