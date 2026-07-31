@@ -5,7 +5,7 @@ import { db, dbControl, sql, preflightDB } from './db/client';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx } from './auth';
-import { requiredScope, scopeAllows, terminalScopeAllowed } from './scopes';
+import { requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
 import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
 import { hostConfinementDenial } from './hostConfinement';
 import { preAuthGate, rateLimitCounters, rateAllow } from './rateLimit';
@@ -18,6 +18,7 @@ import {
   oauthProviderOpenIdConfigMetadata,
 } from '@better-auth/oauth-provider';
 import {
+  OAUTH_RESOURCE_SCOPES,
   oauthAgentAuthMetadata,
   renderOAuthConsentHtml,
   renderOAuthLoginHtml,
@@ -33,6 +34,8 @@ import { paymentsAdminRoute } from './api/paymentsAdmin';
 import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { providersRoute } from './api/providers';
 import { volumesRoute } from './api/volumes';
+import { secretsRoute } from './api/secrets';
+import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
@@ -902,13 +905,10 @@ app.get('/.well-known/oauth-protected-resource', (c) => c.json({
   resource: 'https://api.platinum.dev',
   authorization_servers: ['https://api.platinum.dev'],
   bearer_methods_supported: ['header'],
-  scopes_supported: [
-    '*',
-    'sandboxes:read', 'sandboxes:write',
-    'templates:read', 'templates:write',
-    'volumes:read', 'volumes:write',
-    'apps:read', 'apps:write',
-  ],
+  // Was a hand-copied duplicate of OAUTH_RESOURCE_SCOPES that had to be edited
+  // in lockstep with it, silently, or this document would advertise a scope the
+  // authorization server refuses (or omit one it grants). One list now.
+  scopes_supported: [...OAUTH_RESOURCE_SCOPES],
   resource_name: 'Platinum API',
   resource_documentation: 'https://www.platinum.dev/auth.md',
   'https://platinum.dev/authentication_methods': ['oauth2', 'api_key'],
@@ -1231,6 +1231,20 @@ app.use('/v1/*', async (c: any, next: any) => {
   if (!auth || auth.role === 'admin' || !Array.isArray(auth.scopes) || auth.scopes.includes('*')) return next();
   const method = c.req.method;
   const path = new URL(c.req.url).pathname;
+  // Refuse a path this gate and Hono's router could read differently, BEFORE
+  // grading it. The two read different strings (raw pathname here, percent-
+  // decoded `getPath` there), so `/v1/sandboxes/sbx_A/%73ecrets` reaches the
+  // `/secrets` handler while every per-route override below misses. See
+  // suspiciousScopePath() in scopes.ts for the full reasoning and why this
+  // rejects rather than decodes. Scoped keys only: unscoped credentials
+  // returned above and make no path→scope decision, so there is nothing to
+  // split for them and no behaviour change for sessions or legacy '*' keys.
+  if (suspiciousScopePath(path)) {
+    return c.json({
+      error: 'request path must not contain percent-encoding or dot segments',
+      code: 'bad_request',
+    }, 400);
+  }
   if (method === 'GET' && (path === '/v1/auth/me' || path === '/v1/auth/whoami')) return next();
   const { resource, action } = requiredScope(method, path);
   if (resource && scopeAllows(auth.scopes, resource, action)) {
@@ -1316,6 +1330,16 @@ app.route('/v1/templates', templatesRoute);
 app.use('/v1/volumes', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/v1/volumes/*', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.route('/v1/volumes', volumesRoute);
+// Org secrets — a TOP-LEVEL namespace on purpose, never a subtree of
+// /v1/sandboxes. sandboxesRoute is mounted by four dispatch planes and two of
+// them (the apps rollout loopback and the apps route loopback) run no scope
+// gate at all, so bind/unbind living under it would be reachable with no
+// `secrets:use` check. requiredScope() (scopes.ts) already grades
+// /v1/secrets/bindings as `use` on this exact path. No feature flag: the
+// router 503s as a whole until a keyring (PT_SECRETS_ACTIVE_KID +
+// PT_SECRETS_KEY_<KID>) is configured, which is a louder and more debuggable
+// "off" than a 404 for a credential surface.
+app.route('/v1/secrets', secretsRoute);
 // EXPERIMENTAL on-demand apps (flags.apps_enabled). When the master flag is OFF
 // the whole namespace 404s BEFORE any apps handler/service/DB query runs —
 // feature invisible, not fingerprintable. Sits after authMiddleware +
@@ -1788,6 +1812,37 @@ if (import.meta.main) await preflightDB();
 // Bootstrap platform admins from PT_ADMIN_EMAILS (idempotent, config-driven —
 // replaces manual `UPDATE bauth_user SET role='admin'` on fresh clusters).
 if (import.meta.main) await reconcileAdminEmails();
+
+// Org-secret keyring: validated ONCE, here, for the same reason preflightDB is.
+//
+// Every other consumer of the keyring reaches it through keyringConfigured(),
+// whose contract is to answer a boolean and swallow the diagnostic. So without
+// a boot check, one typo in one PT_SECRETS_KEY_* — 63 hex chars, a path pasted
+// where a key goes, two kids sharing bytes (which silently defeats rotation) —
+// does not fail anything at start. It fails LATER, as /v1/secrets/* and every
+// host lease answering 503, with the sentence naming the actual mistake
+// constructed and discarded on every request. That is a config error presenting
+// as an outage, and it is exactly the shape of failure a boot gate exists for.
+//
+// ABSENT is not BROKEN. A control plane with no org-secret keyring is a
+// supported configuration (the feature is simply off), so it logs and carries
+// on. Anything that mentions the feature at all — including a half-applied
+// config — must be correct or the process refuses to start.
+if (import.meta.main) {
+  if (keyringAbsent()) {
+    console.log('[secrets] no org-secret keyring configured (PT_SECRETS_ACTIVE_KID unset) — /v1/secrets/* and sealed host leases are disabled.');
+  } else {
+    try {
+      assertKeyringValid();
+      console.log(`[secrets] org-secret keyring ok — active kid ${process.env.PT_SECRETS_ACTIVE_KID}`);
+    } catch (e: any) {
+      console.error(
+        `[secrets] CRITICAL: the org-secret keyring is configured but invalid — refusing to start.\n${e?.message ?? e}`,
+      );
+      process.exit(1);
+    }
+  }
+}
 
 console.log(`[control-plane] listening on :${port}`);
 

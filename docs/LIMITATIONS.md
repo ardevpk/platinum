@@ -102,6 +102,14 @@ read/write path only.
 - **App-level org scoping**: 21-case test (`verify/p1-wave5-tenant-isolation-e2e.sh`)
   proves Org A cannot read, list, exec, write files, pause, resume, expose,
   fork, snapshot, or delete Org B's sandboxes.
+- **Org secrets are never handed to the guest**: the value is stored encrypted
+  and returned by no endpoint at any scope, including a platform admin's. The
+  host's egress proxy writes it into an allowlisted request header on port 443
+  only; a rule carrying a secret is refused on port 80 (`426`), never sent in
+  the clear. Nothing in the guest — env, file, or placeholder — holds it. The
+  claim is "never provisioned into the guest", NOT "the sandbox can never read
+  it": an allowlisted host that echoes the value back discloses it, so the
+  allowlist is the boundary and response scrubbing is a tripwire.
 
 ### What's *not* enforced
 
@@ -116,6 +124,31 @@ read/write path only.
 - **Admin panel network isolation**: same `:3000` as the API by default. The
   README's production checklist requires either `ENABLE_ADMIN_PANEL=false` or
   `ADMIN_PANEL_ALLOW=<CIDR>` before exposing port 3000.
+- **Secret spend is not rate-limited or metered**: a bound sandbox can use a
+  credential as often as it likes against any host in its allowlist. That is
+  inherent to binding — the allowlist, not a quota, is the boundary. A
+  per-binding rate limit and a spend counter are a follow-up; today there is no
+  number to look at and nothing to cap, so a runaway loop in a sandbox is a
+  runaway bill at the origin.
+- **Transform-only carries a static header credential, and nothing else**: the
+  proxy writes a stored string into a named header, on HTTPS, to an exact host.
+  Anything where the client COMPUTES over the secret is outside the mechanism
+  and always will be: AWS SigV4, HMAC body signing, S3/GCS presigned URLs, GCP
+  service-account JWTs, an OAuth2 `client_secret` in a form body, database
+  connections, SSH, mTLS. A proxy that sets a header cannot produce a signature
+  over a request it did not build. `docs/secrets.md` states the boundary at the
+  top of the page, because a user who hits it without being told puts the raw
+  key in an env var — which is worse than either design.
+- **An allowlisted host that echoes back publishes the credential**: allow an
+  object store the sandbox can write to and read from, and the guest can
+  round-trip the value out. The response scrubber (`on_echo`) is a tripwire for an
+  origin that echoes the value by accident; any encoding — base64, hex, one
+  byte per response — defeats a byte-for-byte scan, so it is not a defence
+  against a hostile origin. Allowlist only hosts that consume the credential.
+- **Editing a secret's allowlist is disclosure**: whoever can widen `allow` can
+  point it at a collector and read the value out. That edit requires
+  `secrets:use` in addition to `secrets:write`, but no mechanism prevents a
+  holder of both from doing it.
 
 ### Fork & snapshot — what's preserved
 

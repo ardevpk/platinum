@@ -1,5 +1,8 @@
 # Environment + secrets
 
+This page is about the **control plane's own** configuration. For a tenant
+credential a sandbox spends without holding, see [secrets](secrets.md).
+
 Platinum's control-plane config lives in the repo, encrypted with
 [dotenvx](https://dotenvx.com). The ciphertext is committed; only the private
 decryption key is secret. Git is the source of truth for what a control plane

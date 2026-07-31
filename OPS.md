@@ -238,6 +238,71 @@ In order of how often, in this session:
 
 ---
 
+## 6b. Org-secret keyring rotation
+
+**Enable order: hosts first, keyring second.** A host may only carry a
+credential once it advertises the datapath (`secretsV >= 1`, recorded as
+`hosts.secret_policy_v`); the CP refuses a lease to any host below that with
+`423 secrets_unsupported_host`, and refuses to place a credential-bearing
+sandbox there. So roll the host-agent across the fleet *before* setting
+`PT_SECRETS_ACTIVE_KID`. Doing it the other way round does not corrupt
+anything, but every bound sandbox 503s on its credentialed requests until the
+host it landed on is upgraded. The signal falls as well as rises: roll a host
+back to a binary without the datapath and its `secret_policy_v` returns to 0
+within one heartbeat, taking it out of the placement pool.
+
+
+Stored secret values are sealed with a keyring, not a single key:
+
+| Var | Meaning |
+|---|---|
+| `PT_SECRETS_ACTIVE_KID` | kid new writes are sealed under. Unset = feature off, endpoints 501. |
+| `PT_SECRETS_KEY_<KID>` | 32-byte hex key for that kid. **Every kid still referenced by a stored row must stay loaded.** |
+
+`openSecret` resolves the kid named in the row with no fallback. Flipping
+`PT_SECRETS_ACTIVE_KID` therefore protects only *future* writes: the moment the
+old key leaves the env, every value still sealed under it stops opening, the
+lease path drops the binding, and the sandbox 503s on every credentialed
+request. So a rotation is two steps, not one.
+
+```bash
+cd apps/api
+
+# 1. add the new key ALONGSIDE the old, flip the active kid, restart the CP.
+#    PT_SECRETS_KEY_K1 stays loaded. Nothing breaks; new writes land on K2.
+
+# 2. move the existing rows.
+bun scripts/rewrap-secrets.ts --status     # how many are still on K1
+bun scripts/rewrap-secrets.ts --dry-run    # what would change, writes nothing
+bun scripts/rewrap-secrets.ts              # do it
+
+# 3. only when `stale` reads 0 may PT_SECRETS_KEY_K1 be removed.
+bun scripts/rewrap-secrets.ts --status     # exit 0 = safe, exit 2 = not yet
+```
+
+**A rewrap is invisible to the fleet.** Same plaintext, same generation, same
+routing, same placeholder — so hosts holding a lease stay correct and nothing
+needs re-arming. Run it against live traffic.
+
+**It is safe to interrupt and safe to re-run.** Each row is written back under
+`WHERE secret_id AND gen AND value_enc->>'c' = <the bytes we opened>`, so a
+rotation or routing edit that lands mid-walk loses the race and is reported as a
+conflict instead of being clobbered. Re-run to pick those up. Rows already on
+the active kid are skipped, so a second pass costs a scan.
+
+Watch for:
+
+- **`failed` above zero** — those rows could not be opened at all: their kid is
+  missing from the keyring, or the row is corrupt. The script names the secret
+  ids and exits 1. Load the missing `PT_SECRETS_KEY_<KID>` and re-run. **Do not
+  remove any key while this is non-zero.**
+- **`--status` exit 2** — stale rows remain. Dropping that key now breaks
+  exactly that many secrets.
+- Deleted secrets are excluded, and rows the delete path erased (kid `ERASED`)
+  are never rewrapped — there is no plaintext left to carry forward.
+
+---
+
 ## 7. What to read when
 
 - "How does feature X actually work end-to-end?" → `research/spawn-flow.md` (kortix path traced live).

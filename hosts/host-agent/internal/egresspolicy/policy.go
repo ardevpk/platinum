@@ -28,6 +28,8 @@
 package egresspolicy
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/netip"
 	"regexp"
@@ -274,22 +276,14 @@ func Parse(w Wire) (*Policy, error) {
 }
 
 func validateHeader(name, value string) error {
-	if name == "" || len(name) > maxHeaderNameLen || !headerNameRe.MatchString(name) {
-		return fmt.Errorf("invalid header name %q", name)
-	}
-	if forbiddenHeaders[strings.ToLower(name)] {
-		return fmt.Errorf("header %q cannot be set by a transform", name)
-	}
-	if len(value) > maxHeaderValueLen {
-		return fmt.Errorf("header %q value too long", name)
+	if err := ValidateHeaderName(name); err != nil {
+		return err
 	}
 	// CR and LF would let the value terminate the header block early and inject
 	// a second request into the upstream connection — smuggling via a header the
 	// PROXY writes. Everything outside printable ASCII + HTAB is refused.
-	for i := 0; i < len(value); i++ {
-		if c := value[i]; c != '\t' && (c < 0x20 || c > 0x7e) {
-			return fmt.Errorf("header %q value contains a control character", name)
-		}
+	if err := ValidateHeaderValue(value, maxHeaderValueLen); err != nil {
+		return fmt.Errorf("header %q: %w", name, err)
 	}
 	return nil
 }
@@ -303,25 +297,91 @@ func (p *Policy) defaultDeny() bool {
 	return false
 }
 
+// DefaultDeny reports whether the policy denies everything not explicitly
+// allowed. Exported for the secret-substitution arming check: a credential may
+// only be armed on a sandbox whose egress is closed by default, because
+// otherwise every port other than :80/:443 leaves the box without passing
+// through the proxy that does the scrubbing.
+func (p *Policy) DefaultDeny() bool { return p.defaultDeny() }
+
+// ValidateHeaderName reports whether name may be written by a transform. It is
+// the name half of the check Parse already runs over every rule; exported so
+// the secret store can run it at ARM time, where refusing costs nothing,
+// instead of per-request, where a refusal keyed on a value is an oracle
+// readable from inside the sandbox.
+func ValidateHeaderName(name string) error {
+	if name == "" || len(name) > maxHeaderNameLen || !headerNameRe.MatchString(name) {
+		return fmt.Errorf("invalid header name %q", name)
+	}
+	if forbiddenHeaders[strings.ToLower(name)] {
+		return fmt.Errorf("header %q cannot be set by a transform", name)
+	}
+	return nil
+}
+
+// ValidateHeaderValue reports whether value is safe to place in a header the
+// PROXY writes: printable ASCII plus HTAB, no CR, no LF. Same reasoning as
+// ValidateHeaderName — run it at store/arm time, never per request.
+//
+// maxLen of 0 means "use the transform limit". A caller with its own, larger
+// bound (the secret store's, which is tied to the response scrubber's carry)
+// passes it explicitly.
+func ValidateHeaderValue(value string, maxLen int) error {
+	if maxLen <= 0 {
+		maxLen = maxHeaderValueLen
+	}
+	if len(value) > maxLen {
+		return fmt.Errorf("value too long (%d bytes, %d max)", len(value), maxLen)
+	}
+	for i := 0; i < len(value); i++ {
+		if c := value[i]; c != '\t' && (c < 0x20 || c > 0x7e) {
+			return fmt.Errorf("value contains a control character at offset %d", i)
+		}
+	}
+	return nil
+}
+
 // ── Connection-time matching ────────────────────────────────────────────────
+
+// NormalizeHost canonicalizes a hostname read off the wire (an SNI, or a Host
+// header) into the form the allow-lists are stored in: trimmed, lowercased, and
+// with the root label's trailing dot removed.
+//
+// Exported because it is half of a matcher, and the other half (MatchOne) is
+// exported too. A caller that normalized differently — or not at all — would be
+// comparing "API.Stripe.com." against "api.stripe.com" and silently never
+// matching, which for an allow-list is a fail-open the moment the caller treats
+// "no match" as "not restricted".
+func NormalizeHost(host string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+}
 
 // MatchDomain reports whether host is admitted by the domain allow-list.
 // "*.foo.com" matches any subtree beneath foo.com but NOT foo.com itself —
 // same as the CP's documented semantics.
 func (p *Policy) MatchDomain(host string) bool {
-	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	h := NormalizeHost(host)
 	if h == "" {
 		return false
 	}
 	for _, d := range p.Domains {
-		if matchOne(d, h) {
+		if MatchOne(d, h) {
 			return true
 		}
 	}
 	return false
 }
 
-func matchOne(pattern, host string) bool {
+// MatchOne reports whether one allow-list pattern admits one host.
+//
+// pattern must already be normalized (NormalizeDomain) and host must already be
+// normalized (NormalizeHost) — this function does neither, deliberately, so
+// that every caller shares ONE definition of both steps instead of growing a
+// second, subtly different one. That mattered enough to export: the egress
+// proxy's secret-substitution allow-list is a separate list with the same
+// semantics, and two matchers for one concept is how an allow-list ends up
+// admitting a host the operator never wrote down.
+func MatchOne(pattern, host string) bool {
 	if strings.HasPrefix(pattern, "*.") {
 		return strings.HasSuffix(host, pattern[1:]) && len(host) > len(pattern)-1
 	}
@@ -330,7 +390,7 @@ func matchOne(pattern, host string) bool {
 
 // RuleFor returns the headers to inject for host, or nil.
 func (p *Policy) RuleFor(host string) map[string]string {
-	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	h := NormalizeHost(host)
 	// Exact rules win over wildcard rules regardless of declaration order.
 	for _, r := range p.Rules {
 		if !strings.HasPrefix(r.Host, "*.") && r.Host == h {
@@ -338,7 +398,7 @@ func (p *Policy) RuleFor(host string) map[string]string {
 		}
 	}
 	for _, r := range p.Rules {
-		if strings.HasPrefix(r.Host, "*.") && matchOne(r.Host, h) {
+		if strings.HasPrefix(r.Host, "*.") && MatchOne(r.Host, h) {
 			return r.Headers
 		}
 	}
@@ -454,8 +514,26 @@ func (p *Policy) RedirectRules(vmIP string, proxyPort int) [][]string {
 	}}
 }
 
+// FingerprintHash is the only form of the fingerprint that may be logged,
+// stored, or sent anywhere.
+//
+// Fingerprint() embeds every transform header VALUE verbatim (see below). Under
+// org-secrets those values carry the substitution placeholder rather than the
+// credential itself, so today the raw string is not a disclosure — but "today"
+// is doing all the work in that sentence, and a fingerprint is exactly the kind
+// of opaque-looking blob that gets dropped into a log line years later by
+// someone who never read this file. The hash compares identically for the one
+// thing a fingerprint is for (did the policy change?) and discloses nothing, so
+// there is no reason for a caller to ever want the other one.
+func (p *Policy) FingerprintHash() string {
+	sum := sha256.Sum256([]byte(p.Fingerprint()))
+	return hex.EncodeToString(sum[:])
+}
+
 // Fingerprint is a stable string identifying an installed policy, used to skip
 // redundant re-applies and to log what changed.
+//
+// NOT for logging: it contains header values. Use FingerprintHash.
 func (p *Policy) Fingerprint() string {
 	var b strings.Builder
 	w := func(tag string, xs []string) {

@@ -25,6 +25,13 @@ KillMode=process
 #   PT_S3_SECRET_KEY=…
 #   PT_S3_REGION=fr-par
 #   PT_S3_PREFIX=prod
+#   PT_L2_ISOLATION=enforce                  (audit|enforce, default audit)
+#     Layer-2 anti-spoof on the sandbox bridge. In `audit` it reports and does
+#     not drop, so a guest can forge another guest's source address. The egress
+#     proxy identifies tenants BY SOURCE ADDRESS and by nothing else, so a host
+#     left in `audit` will not arm org secrets at all — every request needing a
+#     credential is refused rather than risk writing one onto a forged request.
+#     Set `enforce` on any host that should carry secrets.
 #   PT_VSOCK_RPC_LISTEN=:18048               (optional, split-box deploy only)
 #   PT_VSOCK_RPC_TLS_CERT=/etc/platinum/host-vsock.crt
 #   PT_VSOCK_RPC_TLS_KEY=/etc/platinum/host-vsock.key
@@ -34,6 +41,27 @@ KillMode=process
 # (the second one wins if both exist).
 EnvironmentFile=-/etc/platinum/host.env
 EnvironmentFile=-/etc/platinum/host.env
+
+# ── Plaintext-never-hits-disk ───────────────────────────────────────────────
+# The egress proxy holds decrypted secret values in process memory in order to
+# write them onto the wire. Two kernel paths would otherwise spill that memory
+# to persistent storage, where it outlives the process and lands in backups:
+#
+#   LimitCORE=0     — a crash (or an operator's `kill -ABRT`) writes a core dump
+#                     containing every live secret. RLIMIT_CORE=0 makes the
+#                     kernel skip the dump entirely.
+#   MemorySwapMax=0 — anonymous pages holding plaintext must never be written to
+#                     swap. Requires cgroup v2 (Ubuntu 22.04+ default).
+#
+# Scope note: cloud-hypervisor and virtiofsd are spawned as transient scopes
+# under pt-vms.slice (cmd/host-agent/cgroup.go), so neither limit reaches guest
+# RAM on a correctly provisioned host. On a host where pt-vms.slice is absent
+# the isolation self-disables and CH inherits this cgroup, so guest memory would
+# stop swapping too — such hosts are already cordoned out of new placement by
+# cgroupIsolationCordon (apps/api/src/api/cgroupIsolation.ts), which bounds the
+# blast radius to already-degraded hardware.
+LimitCORE=0
+MemorySwapMax=0
 
 ExecStart=/usr/local/bin/host-agent
 Restart=always
