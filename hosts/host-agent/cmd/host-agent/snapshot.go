@@ -42,6 +42,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
 
@@ -176,7 +177,10 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 //     2) The TAP from the snapshot's net config must exist (we re-create with same name+MAC)
 //   - For SAME-sandbox restore, the snapshot's paths are exactly what we'd use anyway.
 //   - For clone (different sandbox id), this approach won't work — needs separate handling.
-func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, sourceSandboxID, kernelPath, rootfsPath string) (string, error) {
+//   - egress is the policy the control plane replayed into this command (the
+//     CLONE's own on the clone path), nil when it sent none. A parameter, not a
+//     lookup: see the note above applyEgressPolicyToTap.
+func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, sourceSandboxID, kernelPath, rootfsPath string, egress *egresspolicy.Wire) (string, error) {
 	stopVM(sandboxID) // safe even if not running
 
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
@@ -219,7 +223,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		_ = json.Unmarshal(mb, &snapMeta)
 	}
 	if snapMeta.DiskOnly {
-		ip, err := startVM(sandboxID, snapMeta.Cpu, snapMeta.RamMb, 0, 0, kernelPath, rootfsPath, vsockCid, nil)
+		ip, err := startVM(sandboxID, snapMeta.Cpu, snapMeta.RamMb, 0, 0, kernelPath, rootfsPath, vsockCid, nil, egress)
 		if err != nil {
 			return "", fmt.Errorf("disk-only snapshot boot: %w", err)
 		}
@@ -405,6 +409,56 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 			}
 		}
 		snapDir = patchSnapDir
+	}
+
+	// Network policy for the restored / cloned guest, applied to the fresh TAP
+	// BEFORE cloud-hypervisor is launched.
+	//
+	// restoreVM ALWAYS hands the guest a new TAP — teardownTAP + setupTAP on
+	// the restore path, a freshly allocated one on the clone path — and
+	// teardownTAP takes the per-sandbox nft chain with it. Without this replay a
+	// locked-down sandbox comes back from /restore, and a clone or fork of one
+	// is born, with fully open egress while the control plane still reports the
+	// policy. Both branches converge here, so there is one apply point rather
+	// than one per branch.
+	//
+	// Fail the restore, don't downgrade to open: a caller who asked for a locked
+	// sandbox and got an open one is strictly worse off than one who got an
+	// error. Same rule as the cold-boot path in startVM.
+	//
+	// RESIDUAL WINDOW, clone path only: the chain is hooked in by `ip saddr
+	// <newIP>`, and a clone comes up holding the SNAPSHOT's baked address until
+	// the reconfigure_net below lands (tens of ms, serialized per source). While
+	// it still sources from the baked IP its packets miss this chain. The
+	// cross-tenant drops (table bridge pt_l2_v1, chain pt_xtenant at forward
+	// priority -20) are unaffected, so the exposure is "can reach the internet
+	// for that window", not "can reach a neighbour". Closing it properly means
+	// bringing the clone up on a DETACHED tap the way restoreClone does, which
+	// is a change to the clone boot sequence (verifyGuestOnIP provokes ARP over
+	// the bridge) and wants a host with KVM to prove out.
+	if egress != nil {
+		cleanupTap := func() {
+			if tapName != "" {
+				teardownTAP(tapName)
+				releaseIP(ipOct)
+			}
+		}
+		if tapName == "" {
+			// The snapshot carries no net device, so the guest comes up with no
+			// interface at all and there is no egress to filter. Log it: a policy
+			// arriving for a NIC-less guest means the control plane and this
+			// snapshot disagree about the sandbox's shape.
+			log.Printf("[host-agent] WARN restore %s: egress policy supplied but the snapshot has no net device; nothing to apply", sandboxID)
+		} else if ip == "" {
+			// The per-sandbox chain is hooked in by `ip saddr <vmIP>`; with no
+			// address there is nothing to match on and the policy would be
+			// installed but never consulted. Refuse rather than pretend.
+			cleanupTap()
+			return "", fmt.Errorf("cannot apply network policy: MAC %q does not decode to a pool IP", mac)
+		} else if err := applyEgressPolicyToTap(sandboxID, tapName, ip, *egress); err != nil {
+			cleanupTap()
+			return "", fmt.Errorf("apply network policy: %w", err)
+		}
 	}
 
 	// Start virtio-fs daemon at a fresh per-restart socket path, then
@@ -724,7 +778,11 @@ func verifyGuestOnIP(sandboxID, newIP, newMac string, deadline time.Duration) er
 	return fmt.Errorf("guest never reachable at %s (mac %s) on %s after %s — last neigh: %q", newIP, newMac, bridgeName, deadline, last)
 }
 
-func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string) (string, error) {
+// egress is the create-time network policy from the sandbox.restore_clone
+// command, nil when the control plane sent none. Applied while the TAP is still
+// off the bridge. A parameter, not a lookup: see the note above
+// applyEgressPolicyToTap.
+func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire) (string, error) {
 	tStart := time.Now()
 	snapDir := filepath.Join(dataRoot, "snapshot-templates", templateName)
 	metaBytes, err := os.ReadFile(filepath.Join(snapDir, "meta.json"))
@@ -743,6 +801,25 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	if err := os.MkdirAll(jailDir, 0755); err != nil {
 		return "", err
+	}
+	// A warm restore cannot modify the mounted rootfs offline, but it can mint
+	// the host-only key before CH starts and overlap the public trust import
+	// with network reconfiguration/IP verification once the guest answers.
+	// Parse here so a malformed create-time policy fails before a VM is launched.
+	var guestCA *sandboxCA
+	if egress != nil {
+		pol, parseErr := egresspolicy.Parse(*egress)
+		if parseErr != nil {
+			_ = os.RemoveAll(jailDir)
+			return "", fmt.Errorf("parse create-time network policy: %w", parseErr)
+		}
+		if pol.NeedsCA() {
+			guestCA, err = loadOrCreateSandboxCA(sandboxID, jailDir)
+			if err != nil {
+				_ = os.RemoveAll(jailDir)
+				return "", fmt.Errorf("egress CA: %w", err)
+			}
+		}
 	}
 	apiSock := filepath.Join(jailDir, "api.sock")
 	cloneRootfs := filepath.Join(jailDir, "rootfs.ext4")
@@ -886,6 +963,16 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	conn.Close()
 	tReady := time.Now()
 
+	// Trust installation is necessary before the credential can arm, but it is
+	// independent of the mandatory MAC/IP move and reachability gate below.
+	// Run both at once so the CA does not become a second readiness phase.
+	var caInstall <-chan error
+	if guestCA != nil && !caPreparedForBoot(sandboxID, guestCA) {
+		done := make(chan error, 1)
+		go func() { done <- installCAInGuest(sandboxID, guestCA) }()
+		caInstall = done
+	}
+
 	// Stamp the unique per-clone MAC BEFORE reconfigure_net (so the IP lands on it).
 	// Stateful clones share the snapshot's baked MAC otherwise → bridge can only
 	// unicast to one of them and the rest stall on inbound. Synchronous + idempotent.
@@ -914,8 +1001,8 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// sandbox never has a route out. The policy is keyed on newIP, which the
 	// guest is in the middle of moving onto, so it has to be installed before
 	// the interface joins the segment rather than after.
-	if w, ok := takePendingEgress(sandboxID); ok {
-		if err := applyEgressPolicyToTap(sandboxID, tapName, newIP, w); err != nil {
+	if egress != nil {
+		if err := applyEgressPolicyToTap(sandboxID, tapName, newIP, *egress); err != nil {
 			stopVM(sandboxID)
 			return "", fmt.Errorf("apply create-time network policy: %w", err)
 		}
@@ -957,6 +1044,13 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// guest desyncs its page cache (verified: 77s ready + crawling probes).
 	if err := writeGuestEnv(sandboxID, envVars); err != nil {
 		log.Printf("[host-agent] %s restoreClone env write: %v (CP post-push will cover)", sandboxID, err)
+	}
+	if caInstall != nil {
+		if err := <-caInstall; err != nil {
+			stopVM(sandboxID)
+			return "", fmt.Errorf("install egress CA during restore: %w", err)
+		}
+		markGuestCAReady(sandboxID, guestCA)
 	}
 
 	// Fix the frozen guest clock on every warm-pool restore (see guestSyncClock)

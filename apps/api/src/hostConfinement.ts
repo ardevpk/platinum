@@ -42,6 +42,18 @@ const ALLOWED: Route[] = [
   // Snapshot/CAS bookkeeping for sandboxes this host holds.
   'POST /internal/hosts/:hostId/sandboxes/:sandboxId/snap-refs',
   'POST /internal/hosts/:hostId/sandboxes/:sandboxId/replica-arrived',
+  // Org secrets: the host advertises its X25519 sealing identity, then leases
+  // sealed credential bundles for the sandboxes it holds. Both are pinned to
+  // the caller's own id by hostSelfGuard on top of this allowlist. Omitting
+  // either line here is not a soft failure — the global middleware 403s it and
+  // the feature is silently dead in production.
+  'POST /internal/hosts/:hostId/sealing-key',
+  'POST /internal/hosts/:hostId/secrets/lease',
+  // Restart recovery: the canonical egress policy for the sandboxes this host
+  // just recovered from disk. Omitting this line 403s the recovery call, which
+  // does NOT fail loudly — the host leaves every recovered sandbox marked
+  // unhydrated and every substituting request for it fails closed, forever.
+  'POST /internal/hosts/:hostId/egress-policies',
   // CAS garbage collection: the fleet-wide live chunk-manifest set.
   'POST /internal/gc/chunk-manifests',
 ].map((spec) => {

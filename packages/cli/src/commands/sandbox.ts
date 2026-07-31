@@ -1,7 +1,8 @@
 import { defineCommand } from 'citty';
 import { readFileSync, writeFileSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
-import { GLOBAL_ARGS, handler, spinner, note } from '../util';
+import { Sandbox } from '@platinum-dev/sdk';
+import { GLOBAL_ARGS, handler, spinner, note, sdk, viaSdk } from '../util';
 import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
@@ -39,6 +40,15 @@ const COLS: Column[] = [
   { key: 'region', get: (r) => r.region || '-' },
   { key: 'age', header: 'age', get: (r) => AGE(r.createdAt || r.created_at) },
 ];
+
+// citty gives a string for one --secret and an array for several. Commas split
+// too, because a secret name and a `sec_…` id can never contain one (both are
+// [a-z0-9_-] / Crockford base32), so there is no ambiguity to trade away.
+const secretRefs = (v: unknown): string[] =>
+  (v === undefined ? [] : (Array.isArray(v) ? v : [v]))
+    .flatMap((s) => String(s).split(','))
+    .map((s) => s.trim())
+    .filter(Boolean);
 
 // Any *fail*/*error* state (failed, failed-start, error, boot-error…) or a
 // delete is terminal — bail immediately instead of polling until the timeout.
@@ -111,6 +121,7 @@ const create = defineCommand({
     region: { type: 'string', description: 'Region' },
     parent: { type: 'string', description: 'Create as a child of this sandbox' },
     env: { type: 'string', description: 'Env vars "K=V,K2=V2"' },
+    secret: { type: 'string', description: 'Org secret to attach (name or sec_… id). Repeatable; comma-separated also works' },
     'no-wait': { type: 'boolean', description: 'Return immediately, do not wait for running' },
     timeout: { type: 'string', description: 'Wait timeout seconds (default 120)' },
   },
@@ -137,6 +148,17 @@ const create = defineCommand({
       for (const kv of String(args.env).split(',')) { const i = kv.indexOf('='); if (i > 0) env[kv.slice(0, i)] = kv.slice(i + 1); }
       body.envVars = env;
     }
+    // Attach org secrets before the box boots. The egress each one needs (its
+    // allowed hostnames, and the header the value lands in) is DERIVED by the
+    // control plane and applied to the interface before first boot — so the
+    // sandbox is never up with the destination reachable and the credential
+    // absent. A name that does not resolve fails the create rather than
+    // producing a box that cannot spend what it was created with.
+    //
+    // Nothing lands in the guest: no env var, no file, no placeholder. See what
+    // is attached with `pt sandbox secrets <id>`.
+    const secrets = secretRefs(args.secret);
+    if (secrets.length) body.secrets = secrets;
     const sp = spinner('creating sandbox');
     let sb;
     try {
@@ -660,6 +682,57 @@ const network = defineCommand({
   }),
 });
 
+// `pt sandbox secrets <id>` — which org secrets this box may spend, and whether
+// the datapath is actually carrying them.
+//
+// Descriptors only. There is no value and no placeholder in this response, by
+// construction: nothing in the guest holds the credential, so "is it attached?"
+// is a question only the control plane can answer, and answering it is the
+// whole point of the route. `state` is the answer worth reading:
+//   armed        the host has it and the box is up — spend it
+//   arming       consistent, the datapath has not caught up (boot, or the ~15s
+//                lease cycle). Retry; do not reconfigure.
+//   unavailable  waiting will not help. The secret was deleted, the header it
+//                needs is taken, or this box's egress policy cannot carry a
+//                credential at all.
+const SECRET_COLS: Column[] = [
+  { key: 'alias' },
+  { key: 'secret_name', header: 'secret' },
+  { key: 'header', get: (r) => r.header || '-' },
+  { key: 'hosts', get: (r) => (r.hosts || []).join(',') || '-' },
+  { key: 'gen', get: (r) => r.gen ?? '-' },
+  { key: 'state', get: (r) => (r.state === 'armed' ? paint.green(r.state) : r.state === 'arming' ? paint.yellow(r.state) : paint.red(String(r.state ?? '-'))) },
+  { key: 'binding_id', header: 'binding' },
+];
+
+const secretsCmd = defineCommand({
+  meta: { name: 'secrets', description: 'Show the org secrets attached to a sandbox (never a value).' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Sandbox id' } },
+  run: handler(async (ctx, args) => {
+    // Through the SDK, not ctx.client: its projection is the ONE place "a
+    // credential never comes back out" is implemented, and a raw passthrough
+    // here would print whatever a compromised or buggy upstream returned.
+    const r = await viaSdk(() => new Sandbox(sdk(ctx), String(args.id)).secrets.list());
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    const rows = r.secrets;
+    if (!rows.length) {
+      note(ctx, paint.dim('  no secrets attached — ') + paint.cyan(`pt secret bind <secret> --sandbox ${args.id} --alias <NAME>`));
+      return;
+    }
+    render(rows, 'table', SECRET_COLS);
+    note(ctx, paint.dim(`  set ${r.state}  (epoch ${r.epoch}, host leased ${r.leased_epoch})`));
+    if (r.implied_egress.domains.length) {
+      note(ctx, paint.dim('  reachable because of these bindings: ') + r.implied_egress.domains.join(', '));
+    }
+    // Nothing will ever arm until the policy can carry a credential — say so
+    // rather than leaving three `unavailable` rows to be interpreted.
+    if (r.policy_blocked?.length) {
+      process.stderr.write(paint.yellow('! ') + "this sandbox's egress policy cannot carry a credential\n");
+      for (const m of r.policy_blocked) process.stderr.write(paint.yellow('  ') + m + '\n');
+    }
+  }),
+});
+
 // `pt sandbox ssh <id>` — an interactive shell in the box, over the same
 // WebSocket PTY the dashboard terminal uses (GET /:id/terminal). Not the SSH
 // protocol: no port 22, no keys, no networking exposure — it rides the CLI's
@@ -750,7 +823,7 @@ export const sandboxCommand = defineCommand({
     expose, unexpose, revoke, open,
     cp, fs: fsCmd,
     snapshot, snapshots, 'snapshot-rm': snapshotRm, restore, backup, 'restore-from-backup': restoreFromBackup,
-    fork, clone, resize, metrics, egress, 'egress-clear': egressClear, network,
+    fork, clone, resize, metrics, egress, 'egress-clear': egressClear, network, secrets: secretsCmd,
     stop: lifecycle('stop', 'stop', 'stopped'), start: lifecycle('start', 'start', 'started'),
     pause: lifecycle('pause', 'pause', 'paused'), resume: lifecycle('resume', 'resume', 'resumed'),
     archive: lifecycle('archive', 'archive', 'archived'),

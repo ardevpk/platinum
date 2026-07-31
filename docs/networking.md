@@ -247,6 +247,8 @@ Platinum terminates TLS for a host that has a rule. Header injection into HTTPS 
 
 Headers that control message framing are rejected. That list covers `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `Keep-Alive`, `TE`, `Trailer`, `Expect` and the `Proxy-` headers.
 
+A rule's header values are part of the sandbox's policy, and readable back with `GET /v1/sandboxes/$ID/network`. For a credential, use a [secret](secrets.md) instead: the value is encrypted, is never returned by any endpoint, and is written into the header by the proxy on port 443 only. A rule carrying a secret is refused on port 80 with `426 Upgrade Required` rather than sent in the clear. A rule of your own static values, like the `X-Tenant` above, applies on either port.
+
 ## Understand a blocked connection
 
 A blocked TCP connection can still look open inside the sandbox. Platinum accepts the connection before it reads the destination hostname.

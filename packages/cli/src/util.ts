@@ -2,9 +2,11 @@
 // a ctx-resolving `handler` wrapper, uniform error rendering, a tiny dependency-
 // free spinner, and readline prompts.
 import { createInterface } from 'node:readline';
+import { Platinum, PlatinumError } from '@platinum-dev/sdk';
 import { CliError, resolveCtx, pickGlobalFrom, type Ctx } from './context';
 import { ApiError } from './client';
 import { paint } from './output';
+import { VERSION } from './version';
 
 // citty arg definitions shared by all commands (spread with ...GLOBAL_ARGS).
 export const GLOBAL_ARGS = {
@@ -71,6 +73,38 @@ export async function ask(question: string): Promise<string> {
   finally { rl.close(); }
 }
 
+// Prompt for a value WITHOUT echoing it. Raw-mode keypress reader rather than
+// readline: readline echoes, and the usual workaround overrides a private node
+// internal (`_writeToOutput`) that no runtime guarantees. Prompt and newline go
+// to stderr so `pt … > file` never captures them.
+export async function promptHidden(question: string): Promise<string> {
+  const stdin = process.stdin as NodeJS.ReadStream & { setRawMode?: (v: boolean) => void };
+  process.stderr.write(question);
+  let buf = '';
+  return await new Promise<string>((resolve, reject) => {
+    const finish = (fn: () => void) => {
+      try { stdin.setRawMode?.(false); } catch { /* not a TTY any more */ }
+      stdin.pause();
+      stdin.removeListener('data', onData);
+      process.stderr.write('\n');
+      fn();
+    };
+    const onData = (chunk: Buffer) => {
+      for (const ch of chunk.toString('utf8')) {
+        if (ch === '\r' || ch === '\n') return finish(() => resolve(buf));
+        if (ch === '\u0004') return finish(() => resolve(buf));                      // Ctrl-D
+        if (ch === '\u0003') return finish(() => reject(new CliError('cancelled'))); // Ctrl-C
+        if (ch === '\u007f' || ch === '\b') { buf = buf.slice(0, -1); continue; }   // backspace
+        if (ch < ' ') continue;                                                       // other control keys
+        buf += ch;
+      }
+    };
+    try { stdin.setRawMode?.(true); } catch { /* best effort */ }
+    stdin.resume();
+    stdin.on('data', onData);
+  });
+}
+
 export async function confirm(question: string, def = false): Promise<boolean> {
   const a = (await ask(`${question} ${def ? '[Y/n]' : '[y/N]'} `)).toLowerCase();
   return a === '' ? def : a === 'y' || a === 'yes';
@@ -79,4 +113,37 @@ export async function confirm(question: string, def = false): Promise<boolean> {
 // non-error status line to stderr, silenced by --quiet
 export function note(ctx: Ctx, msg: string): void {
   if (!ctx.quiet) process.stderr.write(msg + '\n');
+}
+
+// ── going through the SDK instead of the raw HTTP client ────────────────────
+//
+// Credential-adjacent commands route through @platinum-dev/sdk (the CLI bundles
+// it — see tsup.config.ts `noExternal`) rather than ctx.client, because the SDK
+// projects every secrets response onto known metadata fields. That gives ONE
+// implementation of "a value never comes back out", shared by both clients: a
+// command built this way cannot print a credential even if something upstream
+// starts returning one. `pt api` is still there for whoever wants the raw body.
+
+/** SDK client for this run context, tagged with the CLI's user-agent so these
+ *  calls are still attributable server-side. */
+export function sdk(ctx: Ctx): Platinum {
+  const tagged: typeof fetch = (url: any, init: any = {}) =>
+    fetch(url, { ...init, headers: { ...(init.headers ?? {}), 'user-agent': `platinum-cli/${VERSION}` } });
+  return new Platinum({ url: ctx.apiUrl, token: ctx.token, fetch: tagged });
+}
+
+/** Re-shape an HTTP failure from the SDK into the CLI's ApiError, so these
+ *  commands print the same `✗ (403) message [code]` line as every other
+ *  command. Client-side refusals (status 0 — e.g. a wildcard host) pass
+ *  through untouched and print as a plain message. */
+export async function viaSdk<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (e) {
+    if (e instanceof PlatinumError && e.status > 0) {
+      const body = e.body as { error?: string; message?: string } | undefined;
+      throw new ApiError(e.status, String(body?.error ?? body?.message ?? e.message), e.code, e.body);
+    }
+    throw e;
+  }
 }
