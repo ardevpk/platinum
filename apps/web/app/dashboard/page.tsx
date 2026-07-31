@@ -7695,17 +7695,11 @@ function Secrets({ api, me, authedAt }) {
                   : 'an owner or admin stores these',
               })))
           : rows.map(s => h('tr', { key: s.id },
-              // The generation rides next to the name instead of holding a
-              // column. It is a re-seal counter, not a rotation count — a
-              // routing edit bumps it too — so it answers a question about one
-              // secret and never one you ask by scanning down the table.
+              // Name only. The generation and the description are per-secret
+              // facts you read once, not columns you scan down — both are in
+              // the bindings drawer.
               h('td', { className: 'text-zinc-200 text-[13px]' },
-                h('div', { className: 'font-mono' }, s.name,
-                  h('span', {
-                    className: 'text-zinc-600 text-[11px] ml-1.5 tabular-nums',
-                    title: 'generation of the stored value — bumped by a rotation or a routing edit, never reused',
-                  }, `gen ${s.current_gen ?? 1}`)),
-                s.description && h('div', { className: 'text-[11px] text-zinc-600 max-w-[280px] truncate', title: s.description }, s.description),
+                h('div', { className: 'font-mono' }, s.name),
               ),
               h('td', { className: 'text-zinc-400 text-[12px] font-mono max-w-[220px] truncate', title: (s.allow || []).join(', ') }, listCell(s.allow)),
               h('td', { className: 'text-zinc-500 text-[12px] font-mono max-w-[160px] truncate', title: (s.headers || []).join(', ') }, listCell(s.headers)),
@@ -8171,7 +8165,7 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
         : st === 'arming' ? 'text-amber-300 border-amber-900/60'
         : 'text-red-300 border-red-900/60'),
   }, st);
-  const meta = (label, value, title) => h('div', null,
+  const meta = (label, value, title, cls) => h('div', cls ? { className: cls } : null,
     h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, label),
     h('div', { className: 'text-[12px] text-zinc-300 break-words', title }, value),
   );
@@ -8191,6 +8185,10 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
         detail?.last_used_at ?? secret.last_used_at ?? 'no lease of this credential has been recorded'),
       meta('sent to', ((detail?.allow ?? secret.allow) || []).join(', ') || '—'),
       meta('in header', ((detail?.headers ?? secret.headers) || []).join(', ') || '—'),
+      // The description came off the table row; this is the only place left
+      // that reads it back, so it lands here rather than being write-only.
+      (detail?.description ?? secret.description)
+        && meta('description', detail?.description ?? secret.description, undefined, 'col-span-2'),
     ),
 
     h('div', { className: 'label mb-2' }, `live bindings${detail ? ' · ' + rows.length : ''}`),
