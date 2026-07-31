@@ -7903,9 +7903,8 @@ function SecretEditDrawer({ api, secret, onClose, onDone }) {
     if (!ready || busy) return;
     if (routingEdit && !await confirm({
       title: 'Change what this credential is sent to?',
-      body: 'This is a disclosure. Anyone who can run one command in a sandbox bound to '
-          + `${secret.name} can read the value out through any host on the new list.\n\n`
-          + 'The stored value is re-sealed at the next generation. Bindings and placeholders are untouched.',
+      body: `Anyone who can exec in a sandbox bound to ${secret.name} can read the value `
+          + 'out through any host on the new list.',
       confirmLabel: 'Save the change', danger: true,
     })) return;
     setBusy(true); setErr('');
@@ -7934,14 +7933,11 @@ function SecretEditDrawer({ api, secret, onClose, onDone }) {
         busy ? 'Saving…' : (routingEdit ? 'Save — this discloses the value' : 'Save')),
     ),
   },
-    // Plainly, at the top, every time. Not a tooltip: the person about to widen
-    // an allowlist is the person who most needs to read this, and they are not
-    // hovering anything.
+    // One line, at the top, every time. The scope mechanics are not here: a 403
+    // gets the full explanation from secretForbiddenMessage, at the moment it
+    // actually happens, and the widened-host warning is on the field itself.
     h(Callout, { tone: 'warn', title: 'Editing the hosts or headers hands out the value' },
-      'Add a host you control, run one command in a sandbox bound to this secret, and the credential is yours to read. ',
-      'Platinum cannot tell that apart from a legitimate change. ',
-      'That is why the edit needs the ', h('code', { className: 'text-zinc-300' }, 'secrets:use'), ' scope on top of ',
-      h('code', { className: 'text-zinc-300' }, 'secrets:write'), ' — a 403 here means your key has the second and not the first.'),
+      'Add a host you control, exec in a bound sandbox, and the credential is readable there.'),
 
     h(Field, { label: 'Sent to', className: 'mt-5', hint: 'Exact hostnames. Wildcards are refused.' },
       h(EntryChips, { items: allow, onChange: setAllow, allow: 'host', disabled: busy, placeholder: 'api.stripe.com' }),
@@ -7967,8 +7963,7 @@ function SecretEditDrawer({ api, secret, onClose, onDone }) {
       h('div', { className: 'text-[12px] text-zinc-500 mt-2 leading-relaxed' },
         onEcho === 'block'
           ? 'A response on a bound sandbox containing the value is refused with 502.'
-          : 'A response on a bound sandbox has the matching bytes replaced before the guest sees them.',
-        ' This is part of the routing decision, so changing it also re-seals the value and needs the same scope.'),
+          : 'A response on a bound sandbox has the matching bytes replaced before the guest sees them.'),
     ),
 
     h(Field, { label: 'Description', className: 'mb-0' },
@@ -7976,11 +7971,6 @@ function SecretEditDrawer({ api, secret, onClose, onDone }) {
         className: 'input w-full', value: description, maxLength: SECRET_MAX_DESC,
         onChange: e => setDescription(e.target.value), placeholder: 'Optional',
       })),
-
-    routingEdit && h('div', { className: 'text-[12px] text-zinc-500 mt-4 leading-relaxed' },
-      'Saving re-seals the stored value at gen ',
-      h('span', { className: 'text-zinc-300 tabular-nums' }, (secret.current_gen ?? 1) + 1),
-      '. Every binding keeps its placeholder, so nothing needs rebinding.'),
 
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mt-4 leading-relaxed' }, err),
   );
@@ -8029,11 +8019,11 @@ function SecretRotateDrawer({ api, secret, onClose, onDone }) {
         busy ? 'Rotating…' : 'Store new value'),
     ),
   },
+    // The subtitle already carries gen N → gen N+1; this answers the only
+    // other question a rotation raises.
     h(Callout, { tone: 'info', title: 'Nothing needs rebinding' },
-      'A rotation stores a new value at gen ', h('span', { className: 'tabular-nums' }, nextGen),
-      ' and changes nothing else. Every binding keeps its placeholder, so ',
-      n == null ? 'each bound sandbox' : (n === 1 ? 'the 1 bound sandbox' : `all ${n} bound sandboxes`),
-      ' picks the new value up on its next request. Nothing is recreated and nothing restarts.'),
+      n == null ? 'Each bound sandbox' : (n === 1 ? 'The 1 bound sandbox' : `All ${n} bound sandboxes`),
+      ' picks the new value up on the next request.'),
 
     h(Field, { label: 'New value', className: 'mt-5', hint: 'Live within seconds. Revoke the old one at its provider too.' },
       h('input', {
@@ -8045,9 +8035,6 @@ function SecretRotateDrawer({ api, secret, onClose, onDone }) {
       }),
       valueProblem && h('div', { className: 'text-[12px] text-red-400 mt-1.5' }, valueProblem),
     ),
-
-    h('div', { className: 'text-[12px] text-zinc-500 leading-relaxed' },
-      'This value is not shown back to you either. Rotating is also the answer to having lost the old one.'),
 
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mt-4 leading-relaxed' }, err),
   );
@@ -8218,9 +8205,6 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
               className: 'text-[12px] text-red-400 hover:text-red-300 px-2 py-1 frame frame-hover shrink-0',
             }, 'revoke'),
           ))),
-    rows.length > 0 && h('div', { className: 'text-[11px] text-zinc-600 mt-2' },
-      'A rotation carries through every binding above — nothing needs rebinding.'),
-
     canManage && h('div', { className: 'mt-6 pt-5 border-t border-zinc-900' },
       h('div', { className: 'label mb-3' }, 'bind to a sandbox'),
 
