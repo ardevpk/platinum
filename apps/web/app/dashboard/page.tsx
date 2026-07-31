@@ -97,7 +97,10 @@ function fmtDate(d) {
   if (!d) return '';
   const t = new Date(d);
   const now = Date.now();
-  const dt = (now - t) / 1000;
+  // Floor at 0. A timestamp can legitimately land in the future: last_used_at
+  // is stamped by the HOST that leased the credential, and a host clock a few
+  // seconds ahead of the viewer's browser would otherwise render "-4s ago".
+  const dt = Math.max(0, (now - t) / 1000);
   if (dt < 60)  return Math.floor(dt) + 's ago';
   if (dt < 3600) return Math.floor(dt/60) + 'm ago';
   if (dt < 86400) return Math.floor(dt/3600) + 'h ago';
