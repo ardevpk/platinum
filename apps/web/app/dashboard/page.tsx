@@ -7582,12 +7582,14 @@ const secretSameList = (a, b) =>
 // rather than as a generic failure.
 function secretForbiddenMessage(body) {
   if (body?.code === 'insufficient_scope') {
-    return 'Editing the allowed hosts, headers or echo handling needs the secrets:use scope as well as secrets:write — '
-      + 'widening the allowlist to a host you control discloses the value, so the two are deliberately separate grants. '
-      + 'Make the change from your signed-in owner/admin session, or mint a key with Use enabled under API Keys.';
+    // Keep the WHY to one clause: widening an allowlist is a disclosure, which
+    // is the whole reason these are separate grants and not one. Then say what
+    // to do — a 403 that does not end in a fix just strands the reader.
+    return 'Editing routing needs secrets:use as well as secrets:write — widening an allowlist discloses the value. '
+      + 'Use an owner/admin session, or a key with Use enabled.';
   }
   if (body?.code === 'owner_admin_only') {
-    return 'Org owners and admins only. Managing secrets is not a member capability — a member can read this inventory but not change it.';
+    return 'Owners and admins only. Members can read this inventory, not change it.';
   }
   return String(body?.error || 'Not permitted.');
 }
@@ -7633,9 +7635,11 @@ function Secrets({ api, me, authedAt }) {
   const del = async (s) => {
     if (!await confirm({
       title: `Delete ${s.name}?`,
-      body: 'Every binding is revoked and the stored value is ERASED, not flagged — the ciphertext is overwritten. '
-          + 'Each bound sandbox stops being able to spend it on the host’s next lease, within seconds.\n\n'
-          + 'There is no copy anywhere to restore from. If this credential is still live at its provider, revoke it there too.',
+      // Two sentences, like every other delete confirm here. The typed-name gate
+      // below is what actually prevents the accident; the body only has to carry
+      // the two things a reader cannot undo by clicking again — nothing to
+      // restore from, and the credential outlives us at its provider.
+      body: 'Bindings are revoked and the value is erased. Nothing can restore it — revoke it at its provider too.',
       confirmWord: s.name,
       confirmLabel: 'Delete', danger: true,
     })) return;
