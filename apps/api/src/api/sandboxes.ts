@@ -2434,7 +2434,22 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         fireForget('audit', audit(auth, 'sandbox.exec', id, c));
         return c.json({ result, error: result.ok ? undefined : result.error });
       } catch (e: any) {
-        // Fall through to queued path on vsock failure (CH crash, agent restart).
+        // Fall through to the queued path ONLY on a real vsock failure (CH
+        // crash, agent restart) — i.e. one where the request provably never
+        // reached the guest. A TIMEOUT is the opposite: the command WAS
+        // delivered and may still be running, so re-dispatching it through the
+        // queue executes the payload a SECOND time. Measured in prod
+        // 2026-07-31: one `POST /exec` carrying `setsid nohup cargo test &`
+        // ran twice, 32s apart (the 30s guest deadline + 2s RPC slack), and
+        // took 67s to return a failure it already knew about at 33s. Every
+        // `op='sandbox.exec'` row in host_commands is one of these re-runs,
+        // which is why they are 100% failures.
+        if (!isRetryableExecFailure(e)) {
+          return c.json({
+            error: `exec timed out after ${body.timeout_ms}ms (the command may still be running in the sandbox)`,
+            code: 'exec_timeout',
+          }, 504);
+        }
       }
     }
 
