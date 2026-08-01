@@ -44,29 +44,66 @@ daytonaToolboxRoute.use('*', async (c, next) => {
 });
 
 // ── process ──────────────────────────────────────────────────────────────
+// The vendor's ExecuteResponse is { exitCode?, result } — it has NO stderr
+// field, so `result` has to carry the combined output. Returning stdout alone
+// meant a failing command came back as an exit code with an empty message.
+// Exactly one newline joins the two streams; an empty side adds nothing.
+function combinedOutput(stdout: string, stderr: string): string {
+  if (!stdout) return stderr;
+  if (!stderr) return stdout;
+  return stdout.endsWith('\n') ? stdout + stderr : `${stdout}\n${stderr}`;
+}
+
+// `artifacts.stdout` is stdout ONLY — that field is specifically stdout in the
+// vendor shape, so it must not become the combined stream.
+// `artifacts.charts` is ALWAYS []: nothing in this stack extracts charts from a
+// run, so there is no data to populate it from. It is not a stub awaiting a
+// value — do not fabricate one.
+function execResponse(r: { exitCode: number; stdout: string; stderr: string; error?: string }) {
+  // A transport-level failure (interpreter missing, timeout, dead RPC) writes
+  // nothing to stderr and puts its message in `error` — the only place left to
+  // surface it is `result`, or the caller gets an exit code and no reason. The
+  // guest only sets `error` when the command did NOT complete normally, so this
+  // never appends noise to a program's own output.
+  const stderr = r.stderr || r.error || '';
+  return {
+    exitCode: r.exitCode,
+    result: combinedOutput(r.stdout, stderr),
+    artifacts: { stdout: r.stdout, charts: [] },
+  };
+}
+
+// `env` and `envs` are both seen in the wild for the same field. Take whichever
+// actually carries values so an empty `env: {}` can't shadow a populated `envs`.
+function pickEnv(...candidates: unknown[]): Record<string, string> | undefined {
+  for (const c of candidates) {
+    if (c && typeof c === 'object' && Object.keys(c).length) return c as Record<string, string>;
+  }
+  return undefined;
+}
+
 // POST /toolbox/:id/process/execute  { command, cwd?, env?/envs?, timeout? }
-//   → { exitCode, result }   (result = stdout; charts are a GAP → [])
 daytonaToolboxRoute.post('/:id/process/execute', async (c) => {
   try {
     const b = await c.req.json().catch(() => ({}));
     const r = await exec(c.get('auth'), c.req.param('id'), b.command ?? '', {
-      cwd: b.cwd, env: b.env ?? b.envs, timeoutMs: typeof b.timeout === 'number' ? b.timeout * 1000 : undefined,
+      cwd: b.cwd, env: pickEnv(b.env, b.envs), timeoutMs: typeof b.timeout === 'number' ? b.timeout * 1000 : undefined,
     });
-    return c.json({ exitCode: r.exitCode, result: r.stdout, artifacts: { stdout: r.stdout, charts: [] } });
+    return c.json(execResponse(r));
   } catch (e) { return fail(c, e); }
 });
 
-// POST /toolbox/:id/process/code-run  { code, language?, argv?, envs?, timeout? }
+// POST /toolbox/:id/process/code-run  { code, language?, argv?, envs?/env?, timeout? }
+// argv and env are first-class vendor params; execService composes the
+// interpreter invocation so both are actually honored.
 daytonaToolboxRoute.post('/:id/process/code-run', async (c) => {
   try {
     const b = await c.req.json().catch(() => ({}));
-    if (b.argv?.length || Object.keys(b.envs ?? {}).length > 0) {
-      throw new CompatError(501, 'Code arguments and environment overrides are not supported', 'unsupported_feature');
-    }
     const r = await runCode(c.get('auth'), c.req.param('id'), b.code ?? '', {
-      lang: b.language, timeoutMs: typeof b.timeout === 'number' ? b.timeout * 1000 : undefined,
+      lang: b.language ?? b.lang, argv: b.argv, env: pickEnv(b.envs, b.env),
+      timeoutMs: typeof b.timeout === 'number' ? b.timeout * 1000 : undefined,
     });
-    return c.json({ exitCode: r.exitCode, result: r.stdout, artifacts: { stdout: r.stdout, charts: [] } });
+    return c.json(execResponse(r));
   } catch (e) { return fail(c, e); }
 });
 
