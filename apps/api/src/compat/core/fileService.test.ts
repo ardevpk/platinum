@@ -14,8 +14,10 @@ import { describe, it, expect, beforeEach, mock } from 'bun:test';
 
 type Call = { method: string; path: string; body?: any; query?: any };
 const calls: Call[] = [];
-// Response the stubbed dispatcher returns; per-test overridable.
+// Responses the stubbed dispatcher returns; per-test overridable.
+const RAW_OK = { status: 200, bytes: new Uint8Array(), contentType: 'application/octet-stream' };
 let respond: (call: Call) => { status: number; body: any } = () => ({ status: 200, body: {} });
+let respondRaw: () => { status: number; bytes: Uint8Array; contentType: string } = () => RAW_OK;
 
 mock.module('./dispatch', () => ({
   internalRequest: async (_auth: any, method: string, path: string, body?: any, query?: any) => {
@@ -23,7 +25,7 @@ mock.module('./dispatch', () => ({
     calls.push(call);
     return respond(call);
   },
-  internalRequestRaw: async () => ({ status: 200, bytes: new Uint8Array(), contentType: 'application/octet-stream' }),
+  internalRequestRaw: async () => respondRaw(),
 }));
 
 const actualSvc = await import('./sandboxService');
@@ -49,6 +51,7 @@ function execResult(r: { stdout?: string; stderr?: string; exit_code?: number })
 beforeEach(() => {
   calls.length = 0;
   respond = () => ({ status: 200, body: {} });
+  respondRaw = () => RAW_OK;
 });
 
 describe('fileService search ops', () => {
@@ -89,6 +92,53 @@ describe('fileService search ops', () => {
   it('an empty but complete result is success, not an error', async () => {
     respond = () => ({ status: 200, body: { ok: true, lines: [] } });
     expect(await fs.grep(auth, 'x', '/w', 'nothing-matches')).toEqual([]);
+  });
+});
+
+describe('fileService error identity', () => {
+  it('preserves the native error code instead of flattening it', async () => {
+    respond = () => ({ status: 409, body: { error: 'sandbox not running', code: 'sandbox_not_running', state: 'stopped' } });
+    // Callers branch on the code; asserting on message text is what rots.
+    await expect(fs.listDir(auth, 'x', '/w')).rejects.toMatchObject({ status: 409, code: 'sandbox_not_running' });
+
+    respond = () => ({ status: 404, body: { error: 'no such file or directory', code: 'path_not_found' } });
+    await expect(fs.stat(auth, 'x', '/w/missing')).rejects.toMatchObject({ status: 404, code: 'path_not_found' });
+  });
+
+  it('falls back to a generic code only when the body carries none', async () => {
+    respond = () => ({ status: 500, body: { error: 'write failed' } });
+    await expect(fs.mkdir(auth, 'x', '/w')).rejects.toMatchObject({ status: 500, code: 'file_error', message: 'write failed' });
+  });
+
+  it('decodes the JSON error body of a failed byte read', async () => {
+    // read/write answer bytes on success and JSON on failure; without decoding,
+    // both the code and the message of a failed read were lost.
+    const bytes = new TextEncoder().encode(JSON.stringify({ error: 'no such file or directory', code: 'path_not_found' }));
+    respondRaw = () => ({ status: 404, bytes, contentType: 'application/json' });
+    await expect(fs.readFile(auth, 'x', '/w/missing')).rejects.toMatchObject({
+      status: 404, code: 'path_not_found', message: 'no such file or directory',
+    });
+  });
+
+  it('a read that fails for an untagged reason is still a read failure', async () => {
+    const bytes = new TextEncoder().encode(JSON.stringify({ error: 'is a directory' }));
+    respondRaw = () => ({ status: 404, bytes, contentType: 'application/json' });
+    await expect(fs.readFile(auth, 'x', '/w')).rejects.toMatchObject({ status: 404, code: 'file_read_failed' });
+  });
+
+  it('classifies exec-shim failures from what the tool reported', async () => {
+    respond = execResult({ exit_code: 1, stderr: "mv: cannot stat '/w/a': No such file or directory" });
+    await expect(fs.move(auth, 'x', '/w/a', '/w/b')).rejects.toMatchObject({ code: 'path_not_found' });
+
+    respond = execResult({ exit_code: 1, stderr: "chmod: '/w/a': Permission denied" });
+    await expect(fs.setPermissions(auth, 'x', '/w/a', { mode: '0644' })).rejects.toMatchObject({ code: 'permission_denied' });
+
+    respond = execResult({ exit_code: 1, stderr: 'mv: something else entirely' });
+    await expect(fs.move(auth, 'x', '/w/a', '/w/b')).rejects.toMatchObject({ code: 'file_error' });
+  });
+
+  it('tags a NUL-byte path as an invalid path, not a generic bad request', async () => {
+    await expect(fs.move(auth, 'x', '/w/a\0b', '/w/c')).rejects.toMatchObject({ status: 400, code: 'invalid_file_path' });
   });
 });
 
