@@ -399,7 +399,14 @@ export const auth = betterAuth({
             const slug = `${slugBase}-${ulid().slice(-6).toLowerCase()}`;
             const orgId = `org_${ulid()}`;
             const orgName = user.name ? `${user.name}'s Workspace` : `${slugBase}'s Workspace`;
-            await db.insert(schema.bauthOrganization).values({ id: orgId, name: orgName, slug });
+            // personal:true is recorded on the ROW, not inferred later. The
+            // sidebar used to detect personal orgs by slug shape
+            // (`<something>-<6 chars>`), but POST /orgs builds the SAME shape for
+            // a hand-made org, so every org a user created was mislabelled
+            // PERSONAL. A fact this cheap to store should never be guessed.
+            await db.insert(schema.bauthOrganization).values({
+              id: orgId, name: orgName, slug, metadata: { personal: true },
+            });
             await db.insert(schema.bauthMember).values({
               id: `mem_${ulid()}`,
               organizationId: orgId,

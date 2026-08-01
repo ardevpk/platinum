@@ -250,7 +250,21 @@ function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, [onClose]);
-  return h('div', {
+  // PORTALLED TO <body>, and that is load-bearing rather than tidiness.
+  //
+  // `position: fixed` resolves against the nearest ancestor that establishes a
+  // containing block — any transform, filter, backdrop-filter, perspective,
+  // contain, or will-change among them. The sidebar <aside> carries
+  // `transition-transform … will-change-transform` (it slides on mobile), so a
+  // Modal rendered from the org switcher inside it was positioned against the
+  // SIDEBAR, not the viewport: `inset-0` meant the sidebar's box, and "Create
+  // organization" came out as a cramped ~200px column overlapping the nav
+  // instead of a centred dialog.
+  //
+  // Portalling makes that impossible for every caller, not just this one — the
+  // next modal opened from inside any transformed subtree cannot regress it.
+  const body = typeof document !== 'undefined' ? document.body : null;
+  const overlay = h('div', {
     // z-[70] sits ABOVE the drawer (.drawer-backdrop z-60 / .drawer-panel z-61 in
     // globals.css). A confirm() opened from INSIDE the drawer (Snapshots delete/
     // restore, Ports revoke, Settings delete) goes through this Modal. At the old
@@ -279,6 +293,7 @@ function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
       footer && h('div', { className: 'modal-foot' }, footer),
     ),
   );
+  return body ? createPortal(overlay, body) : overlay;
 }
 // Right-side sliding drawer — the standard surface for create/edit flows.
 // Slides in on the iOS/Vaul sheet curve (see .drawer-* in globals.css). The enter
