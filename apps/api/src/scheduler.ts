@@ -2,7 +2,7 @@
 // Reference: BUILD.md §10.1.
 
 import { db } from './db/client';
-import { hosts, sandboxes } from './db/schema';
+import { hosts, sandboxes, templates } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { cfgNumber, K } from './config';
 import { resolveRegionToDatacenters } from './regions';
@@ -123,13 +123,28 @@ const DISK_OVERCOMMIT_SAFE_FRAC = 0.85;
 // walks straight to ENOSPC as the boxes fill. disk_allocated_gb can't catch this
 // because it sums the tiny REQUESTED disk_gb, not the ext4 grow-to-fit ceiling.
 //
-// Formula (worst-case, count-based — a sound approximation, cheap 1 correlated
-// COUNT per candidate host, no per-sandbox cap summing):
-//   (live_sandboxes_on_host + 1) × WORST_CASE_ROOTFS_BYTES
+// Formula — per-sandbox ceilings SUMMED, not a flat count × worst case:
+//   SUM(per_sandbox_ceiling) + WORST_CASE_ROOTFS_BYTES
 //        ≤ DISK_OVERCOMMIT_SAFE_FRAC × fsTotalBytes
-// The +1 reserves room for the sandbox we're about to place. `live` mirrors
-// reconcileHostCapacity's disk-occupying set (excludes stopped/archived/failed —
-// their rootfs.ext4 is gone/offloaded and reclaims host disk).
+// where per_sandbox_ceiling = GREATEST(template.total_size_bytes, disk_gb × 1 GiB).
+//
+// Why the change (2026-08-02): the old form charged EVERY sandbox the pessimistic
+// 40 GiB whatever it actually was. Measured on prod: all 337 ready templates carry
+// total_size_bytes, averaging 19.4 GiB — so the flat constant over-reserved by ~2×
+// and refused placement on hosts with real headroom. A sandbox's rootfs.ext4 cannot
+// grow past its template's built size (it is truncate+resize2fs'd to disk_gb, and
+// the grow is skipped when disk_gb <= template size), so GREATEST of the two is a
+// true ceiling, not an estimate.
+//
+// STILL FAIL-SAFE in both directions that matter:
+//   - template.total_size_bytes NULL (legacy row, no manifest) → COALESCE falls back
+//     to the 40 GiB worst case for that sandbox, never to 0.
+//   - the sandbox we're about to place is charged the full WORST_CASE, because its
+//     template size isn't threaded into this predicate — one pessimistic term out of
+//     N is a rounding error and keeps the guard conservative at the boundary.
+// `live` mirrors reconcileHostCapacity's disk-occupying set (excludes
+// stopped/archived/failed — their rootfs.ext4 is gone/offloaded and reclaims disk).
+// Cost: one correlated SUM + PK join per candidate host, vs the previous COUNT.
 //
 // FAIL-OPEN on a missing metric, exactly like hostHealthGate: if the host hasn't
 // shipped diskUsage.fsTotalBytes yet (older agent / stale heartbeat), NULLIF→NULL
@@ -140,12 +155,17 @@ const DISK_OVERCOMMIT_SAFE_FRAC = 0.85;
 export const diskOverProvisionGate = () => sql`
     COALESCE(
       (
-        (SELECT count(*) FROM ${sandboxes} s
+        (SELECT COALESCE(SUM(GREATEST(
+                  COALESCE(t.total_size_bytes, ${WORST_CASE_ROOTFS_BYTES}),
+                  s.disk_gb::bigint * 1073741824
+                )), 0)
+           FROM ${sandboxes} s
+           LEFT JOIN ${templates} t ON t.id = s.template_id
           WHERE s.host_id = ${hosts}.id
             AND s.deleted_at IS NULL
             AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
-        ) + 1
-      ) * ${WORST_CASE_ROOTFS_BYTES}::float
+        ) + ${WORST_CASE_ROOTFS_BYTES}
+      )::float
         <= ${DISK_OVERCOMMIT_SAFE_FRAC} * NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0),
       true)`;
 
