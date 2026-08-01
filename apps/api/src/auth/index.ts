@@ -51,9 +51,25 @@ const SECRET = process.env.PT_BAUTH_SECRET
 
 // Trusted origins — browser apps that may call /api/auth/* and receive
 // the session cookie. Add new dashboard hosts here.
-const TRUSTED_ORIGINS = [
+export const TRUSTED_ORIGINS = [
   'https://platinum.dev',
   'https://api.platinum.dev',
+  // Every platinum.dev subdomain, which is what makes PREVIEW deployments able
+  // to sign in. Better Auth ≥1.6 matches a pattern containing '*' via
+  // wildcardMatch (see auth/trusted-origins.mjs), so this is one entry rather
+  // than a list someone has to extend per preview.
+  //
+  // Scoped to OUR apex on purpose. The tempting fix when a preview shows
+  // "Invalid origin" is to trust the host it happens to be on — but a preview
+  // lives on a Vercel-assigned domain, and trusting that pattern would trust
+  // every app on it. A single '*' too far here hands any site on that domain a
+  // session cookie.
+  //
+  // NOTE this is necessary but not sufficient: PT_COOKIE_DOMAIN is
+  // '.platinum.dev', so a preview served from any OTHER apex cannot hold the
+  // session cookie no matter what is trusted here. Previews must be served
+  // from a platinum.dev subdomain.
+  'https://*.platinum.dev',
   'http://localhost:3000',
   'http://localhost:5173',
   ...(process.env.PT_AUTH_TRUSTED_ORIGINS?.split(',').map(s => s.trim()).filter(Boolean) ?? []),
