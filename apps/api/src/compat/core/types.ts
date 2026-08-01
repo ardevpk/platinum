@@ -37,6 +37,8 @@ export interface NeutralSandbox {
   cpu: number | null;
   ramMb: number | null;
   diskGb: number | null;
+  /** `sandboxes.gpus` — a real allocation (0-8, org-gated), not a constant. */
+  gpus: number | null;
   metadata: Record<string, string>;
   envVars: Record<string, string>;
   autoStopMinutes: number | null;
@@ -67,6 +69,9 @@ export interface NeutralCreateSpec {
    *  vocabulary, so translating here would only add a place to drift. */
   network?: unknown;
   allowInternetAccess?: boolean;
+  /** Existing volume ids to attach at create. Each mounts at the mount path
+   *  stored on the volume itself — native create has no per-attachment path. */
+  volumeIds?: string[];
 }
 
 export interface NeutralExecResult {
