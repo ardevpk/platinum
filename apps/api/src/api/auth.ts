@@ -67,6 +67,34 @@ async function ownedOrgCount(userId: string, ex: { execute: (q: any) => Promise<
   return Number((rows as any[])[0]?.n ?? 0);
 }
 
+/**
+ * Is this the org auto-created for the user at signup?
+ *
+ * Recorded as metadata.personal at signup, so normally this is a lookup, not a
+ * judgement. The fallback exists only for rows created before that was stored.
+ *
+ * The old test was `/^[a-z0-9-]+-[a-z0-9]{6}$/` on the slug — but POST /orgs
+ * builds its slug the same way (`<name>-<6 chars>` for uniqueness), so EVERY
+ * org a user created by hand came back tagged PERSONAL in the switcher.
+ *
+ * The fallback is anchored on what actually makes an org personal: signup
+ * derives the slug from the EMAIL LOCAL-PART. Requiring that match means a
+ * hand-made org is only ever mislabelled if the user happens to name it after
+ * their own email prefix — instead of always.
+ */
+export function isPersonalOrg(
+  row: { slug?: string | null; metadata?: unknown },
+  email: string | null,
+): boolean {
+  const meta = row.metadata as Record<string, unknown> | null | undefined;
+  if (meta && typeof meta.personal === 'boolean') return meta.personal;
+  const slug = row.slug ?? '';
+  const local = (email ?? '').split('@')[0]?.toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-').slice(0, 32);
+  if (!local) return false;
+  return new RegExp(`^${local.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-[a-z0-9]{6}$`).test(slug);
+}
+
 export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // Public — drives the login form's signup gating + OAuth button rendering.
@@ -153,17 +181,16 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // same reason as GET /orgs above: the row outlives the delete on purpose,
       // so it has to be filtered out or it never leaves the switcher.
       const rows = await db.execute<any>(sql`
-        SELECT o.id, o.name, o.slug, m.role
+        SELECT o.id, o.name, o.slug, o.metadata, m.role, u.email AS my_email
           FROM bauth_organization o
           JOIN bauth_member m ON m.organization_id = o.id
+          JOIN bauth_user u ON u.id = m.user_id
           LEFT JOIN org_tombstones t ON t.org_id = o.id
          WHERE m.user_id = ${auth.userId} AND t.org_id IS NULL
          ORDER BY o.created_at`);
       orgs = (rows as any[]).map(r => ({
         id: r.id, name: r.name, slug: r.slug, role: r.role,
-        // Personal orgs are auto-created on signup; the sidebar tags them.
-        // Detected via slug pattern `<email-local>-<6-char-ulid-suffix>`.
-        personal: /^[a-z0-9-]+-[a-z0-9]{6}$/.test(r.slug ?? ''),
+        personal: isPersonalOrg(r, r.my_email ?? null),
       }));
     }
     const [org] = await db.select().from(bauthOrganization).where(eq(bauthOrganization.id, auth.orgId)).limit(1);
@@ -311,9 +338,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // without this join a deleted org stays in the sidebar forever, still
     // switchable, answering 410 to every write.
     const rows = await db.execute<any>(/* eslint-disable */ /* sql */ require('drizzle-orm').sql`
-      SELECT o.id, o.name, o.slug, m.role AS my_role, o.created_at
+      SELECT o.id, o.name, o.slug, o.metadata, m.role AS my_role, o.created_at, u.email AS my_email
         FROM bauth_organization o
         JOIN bauth_member m ON m.organization_id = o.id
+        JOIN bauth_user u ON u.id = m.user_id
         LEFT JOIN org_tombstones t ON t.org_id = o.id
        WHERE m.user_id = ${auth.userId} AND t.org_id IS NULL
        ORDER BY o.created_at`);
