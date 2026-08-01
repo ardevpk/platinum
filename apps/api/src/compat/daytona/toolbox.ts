@@ -5,7 +5,8 @@
 
 import { Hono } from 'hono';
 import { authenticateCompat } from '../core/auth';
-import { CompatError } from '../core/sandboxService';
+import { CompatError, resolveFullId } from '../core/sandboxService';
+import { internalRequest } from '../core/dispatch';
 import { exec, runCode } from '../core/execService';
 import * as fs from '../core/fileService';
 import type { AuthCtx, NeutralFileEntry } from '../core/types';
@@ -249,6 +250,195 @@ daytonaToolboxRoute.get('/:id/files/find', async (c) => {
   try {
     const matches = await fs.find(c.get('auth'), c.req.param('id'), c.req.query('path') ?? '/', c.req.query('pattern') ?? '*');
     return c.json(matches);
+  } catch (e) { return fail(c, e); }
+});
+
+// ── info / system ───────────────────────────────────────────────────────
+// The small read-only endpoints ordinary SDK flows call before doing real work
+// (getUserHomeDir / getWorkDir / getMetricsLatest / port probing). There is no
+// in-guest toolbox daemon here, so each is shimmed from a single exec or from
+// the native metrics endpoint. Every one of them used to fall through to the
+// 501 catch-all, which broke otherwise-plain client code.
+
+const INFO_EXEC_TIMEOUT_MS = 10_000;
+
+// Run a one-line probe in the guest and return its trimmed stdout, or '' when
+// the command was unavailable / failed. Callers pick their own fallback; a
+// missing busybox applet must never surface as a 500.
+async function probe(auth: AuthCtx, id: string, script: string): Promise<string> {
+  const r = await exec(auth, id, script, { timeoutMs: INFO_EXEC_TIMEOUT_MS });
+  return r.exitCode === 0 ? r.stdout.trim() : '';
+}
+
+// $HOME is not a real answer here. The kernel hands PID 1 a fixed
+// `HOME=/ TERM=linux` environment, pt-init never replaces it, and the in-VM
+// agent runs every exec with its own inherited env — so a plain `printf %s
+// "$HOME"` reports `/` for every sandbox on the default rootfs (and for
+// Docker-derived templates too, since images carry HOME in Config.Env only when
+// a Dockerfile sets it explicitly). Treat a set-but-inherited `/` as unset and
+// fall back to the passwd entry for the effective uid, then to /root — exec
+// always runs as root in the guest, and the busybox rootfs has no /etc/passwd
+// at all. Uses only id/grep/head/cut, all busybox applets. Nothing here is
+// caller-controlled. Exported for the shell-semantics test.
+export const HOME_DIR_CMD =
+  'h="$HOME"; ' +
+  'if [ -z "$h" ] || [ "$h" = "/" ]; then u="$(id -u 2>/dev/null || echo 0)"; ' +
+  'h="$(grep -E "^[^:]*:[^:]*:${u}:" /etc/passwd 2>/dev/null | head -n 1 | cut -d: -f6)"; fi; ' +
+  'printf %s "${h:-/root}"';
+
+daytonaToolboxRoute.get('/:id/user-home-dir', async (c) => {
+  try {
+    const dir = await probe(c.get('auth'), c.req.param('id'), HOME_DIR_CMD);
+    return c.json({ dir: dir || '/root' });
+  } catch (e) { return fail(c, e); }
+});
+
+daytonaToolboxRoute.get('/:id/work-dir', async (c) => {
+  try {
+    const dir = await probe(c.get('auth'), c.req.param('id'), 'pwd');
+    return c.json({ dir: dir || '/' });
+  } catch (e) { return fail(c, e); }
+});
+
+// No in-guest daemon exists, so report this compatibility layer's own identity.
+// Deliberately NOT a version number that could be read as a vendor daemon build.
+const TOOLBOX_VERSION = 'platinum-compat-1';
+
+daytonaToolboxRoute.get('/:id/version', async (c) => {
+  try {
+    // Scoped existence check so a probe against an unknown/foreign id 404s
+    // rather than reporting a version for a sandbox the caller cannot see.
+    await resolveFullId(c.get('auth'), c.req.param('id'));
+    return c.json({ version: TOOLBOX_VERSION });
+  } catch (e) { return fail(c, e); }
+});
+
+const MB = 1024 * 1024;
+const GB = 1024 * 1024 * 1024;
+const finite = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+const scaled = (v: unknown, mult: number): number | undefined => {
+  const n = finite(v);
+  return n == null ? undefined : Math.round(n * mult);
+};
+
+// GET /:id/system/metrics — the vendor's point-in-time usage sample, sourced
+// from the native /v1/sandboxes/:id/metrics (allocated resources + the passive
+// heartbeat sample). Memory/disk are reported in BYTES on this surface.
+// cpu_pct/mem_used_mb/disk_used_mb are null until the first heartbeat lands
+// (~30s after start); those keys are OMITTED rather than sent as null, so a
+// generated client with non-nullable optional fields cannot trip over them.
+//
+// `diskFree` and `memCache` are likewise omitted rather than guessed: the two
+// disk figures have different bases (total = the allocated image size, used =
+// the guest's own statfs, which is smaller by fs metadata + the ext4 root
+// reserve), so subtracting them would publish a free-space number that is
+// systematically too large, and there is no page-cache figure to report at all.
+daytonaToolboxRoute.get('/:id/system/metrics', async (c) => {
+  try {
+    const auth = c.get('auth');
+    const full = await resolveFullId(auth, c.req.param('id'));
+    const res = await internalRequest<any>(auth, 'GET', `/${full}/metrics`);
+    if (res.status >= 400) {
+      const msg = res.body?.error ?? res.body?.message ?? `metrics unavailable (${res.status})`;
+      throw new CompatError(res.status, String(msg), res.body?.code ?? 'error');
+    }
+    const m = res.body ?? {};
+    const ts = typeof m.ts === 'string' ? m.ts : new Date().toISOString();
+    const tsMs = Date.parse(ts);
+
+    const out: Record<string, number | string> = {
+      timestamp: ts,
+      timestampUnix: Math.floor((Number.isFinite(tsMs) ? tsMs : Date.now()) / 1000),
+    };
+    const cpuCount = finite(m.cpu_count);
+    if (cpuCount != null) out.cpuCount = cpuCount;
+    const cpuUsedPct = finite(m.cpu_pct);
+    if (cpuUsedPct != null) out.cpuUsedPct = cpuUsedPct;
+    const memTotal = scaled(m.mem_total_mb, MB);
+    if (memTotal != null) out.memTotal = memTotal;
+    const memUsed = scaled(m.mem_used_mb, MB);
+    if (memUsed != null) out.memUsed = memUsed;
+    const diskTotal = scaled(m.disk_total_gb, GB);
+    if (diskTotal != null) out.diskTotal = diskTotal;
+    const diskUsed = scaled(m.disk_used_mb, MB);
+    if (diskUsed != null) out.diskUsed = diskUsed;
+    return c.json(out);
+  } catch (e) { return fail(c, e); }
+});
+
+// Listening-port discovery. The default rootfs is busybox-only and ships
+// neither `ss` nor `netstat`, so /proc/net/tcp{,6} is the primary source and the
+// two tools are only fallbacks. When nothing is readable the answer is an empty
+// list — never a 500.
+const PROC_NET_CMD = 'cat /proc/net/tcp /proc/net/tcp6 2>/dev/null';
+const LISTEN_TABLE_CMDS = ['ss -ltn 2>/dev/null', 'netstat -ltn 2>/dev/null'];
+
+// /proc/net/tcp{,6} columns: `sl local_address rem_address st ...`, where
+// local_address is HEX_ADDR:HEX_PORT and st is 0A for LISTEN. The header row
+// carries st='st', so it drops out without a special case.
+function parseProcNetTcp(text: string): number[] {
+  const ports: number[] = [];
+  for (const line of text.split('\n')) {
+    const f = line.trim().split(/\s+/);
+    if (f.length < 4 || f[3] !== '0A') continue;
+    const port = parseInt(f[1].split(':')[1] ?? '', 16);
+    if (Number.isInteger(port) && port > 0 && port <= 65535) ports.push(port);
+  }
+  return ports;
+}
+
+// `ss -ltn` and `netstat -ltn` rows both carry a LISTEN token plus an
+// address:port local column; the peer column is `*:*` / `0.0.0.0:*`, which never
+// matches a numeric suffix, so the first match on a row is the local port.
+function parseListenTable(text: string): number[] {
+  const ports: number[] = [];
+  for (const line of text.split('\n')) {
+    if (!line.includes('LISTEN')) continue;
+    for (const tok of line.trim().split(/\s+/)) {
+      const m = /:(\d{1,5})$/.exec(tok);
+      if (!m) continue;
+      const port = parseInt(m[1], 10);
+      if (port > 0 && port <= 65535) ports.push(port);
+      break;
+    }
+  }
+  return ports;
+}
+
+// Empty stdout is the "tool absent" signal, not a zero-listener answer: every
+// one of these commands prints a header row even with nothing listening. Exit
+// codes are deliberately ignored — `cat` returns non-zero when only
+// /proc/net/tcp6 is missing, having already printed the IPv4 table.
+async function listeningPorts(auth: AuthCtx, id: string): Promise<number[]> {
+  const proc = await exec(auth, id, PROC_NET_CMD, { timeoutMs: INFO_EXEC_TIMEOUT_MS });
+  let ports: number[] | undefined;
+  if (proc.stdout.trim() !== '') {
+    ports = parseProcNetTcp(proc.stdout);
+  } else {
+    for (const cmd of LISTEN_TABLE_CMDS) {
+      const r = await exec(auth, id, cmd, { timeoutMs: INFO_EXEC_TIMEOUT_MS });
+      if (r.stdout.trim() !== '') { ports = parseListenTable(r.stdout); break; }
+    }
+  }
+  return [...new Set(ports ?? [])].sort((a, b) => a - b);
+}
+
+daytonaToolboxRoute.get('/:id/port', async (c) => {
+  try { return c.json({ ports: await listeningPorts(c.get('auth'), c.req.param('id')) }); }
+  catch (e) { return fail(c, e); }
+});
+
+daytonaToolboxRoute.get('/:id/port/:port/in-use', async (c) => {
+  try {
+    // Validated as an integer here and compared in TS — the value is never
+    // interpolated into a shell command.
+    const raw = c.req.param('port');
+    const port = /^\d{1,5}$/.test(raw) ? parseInt(raw, 10) : NaN;
+    if (!(port >= 1 && port <= 65535)) {
+      throw new CompatError(400, 'port must be an integer between 1 and 65535', 'invalid_request');
+    }
+    const ports = await listeningPorts(c.get('auth'), c.req.param('id'));
+    return c.json({ isInUse: ports.includes(port) });
   } catch (e) { return fail(c, e); }
 });
 
