@@ -36,7 +36,7 @@ import { regionScope } from './regionSql';
 import { myDatacenters, normalizeToPublicRegion } from './regions';
 import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
-import { releaseCapacity } from './scheduler';
+import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
 import { enqueueHostCommand } from './hostCommandPolicy';
 import {
   BUILD_PRODUCING_OPS_SQL,
@@ -360,11 +360,13 @@ async function cycle(): Promise<void> {
       // Try to schedule onto a fresh host (NOT the lost one). Skip if no
       // capacity — we'll try again next cycle.
       const { schedule } = await import('./scheduler');
+      const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
       const sched = await schedule({
         cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
         // Keep the box IN its region — failover never crosses regions (S3 CAS +
         // host-local volumes are region-local, so a cross-region restore 404s).
         region: normalizeToPublicRegion(row.region) ?? undefined,
+        minSecretPolicyV,
       });
       if (!sched) {
         console.warn(`[reconciler] auto-failover ${sbxId}: no capacity for restore_from_backup — will retry`);
@@ -2500,10 +2502,12 @@ async function reconcileRestoringFailures(): Promise<void> {
     }
 
     // Pick a fresh host. Skip if none available; we'll try next cycle.
+    const minSecretPolicyV = await requiredSecretPolicyVForSandbox(row.id, db);
     const sched = await schedule({
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       excludeHostIds: failedHosts,
       region: normalizeToPublicRegion(row.region) ?? undefined,   // stay in-region (region-local S3/volumes)
+      minSecretPolicyV,
     });
     if (!sched) continue;
     const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
@@ -2641,10 +2645,12 @@ async function reconcileFailedColdBoots(): Promise<void> {
     }
 
     // Pick a host that hasn't already failed this boot.
+    const minSecretPolicyV = await requiredSecretPolicyVForSandbox(row.id, db);
     const sched = await schedule({
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       excludeHostIds: failedHosts,
       region: normalizeToPublicRegion(row.region) ?? undefined,   // stay in-region (region-local S3/volumes)
+      minSecretPolicyV,
     });
     if (!sched) continue; // no other host free this cycle — try again next cycle
     const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);

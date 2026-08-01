@@ -81,10 +81,14 @@ mock.module('../email/templates/invite', () => ({
 
 // drizzle-orm helpers used at import time. Return no-ops that satisfy the
 // call shape — the stubbed db above doesn't inspect them.
+// This is a WHOLE-module replacement, so it has to cover every helper anything
+// in adminRoute's import graph names — not just this file's own usage.
 mock.module('drizzle-orm', () => ({
   sql: (strings: TemplateStringsArray, ..._v: any[]) => strings.join(''),
   eq:  () => ({}),
   and: () => ({}),
+  isNull:  () => ({}),
+  inArray: () => ({}),
 }));
 
 const { adminRoute } = await import('./admin');
