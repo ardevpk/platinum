@@ -83,6 +83,11 @@ export interface NeutralFileEntry {
   size: number;
   mode: string | number;
   mtimeMs?: number;
+  // Ownership as reported by the guest — absent today (the in-VM agent's
+  // stat/list ops carry no uid/gid), present the moment it starts reporting it.
+  // Adapters render an absent value as unknown, never as an invented owner.
+  owner?: string;
+  group?: string;
 }
 
 // A compat request carries the resolved Platinum auth context plus the vendor it
