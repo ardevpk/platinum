@@ -167,7 +167,9 @@ async function reapAbandonedDynamicGens(): Promise<void> {
        LIMIT 10`) as any[];                        // bound per-tick blast radius
     const victims = rows.filter((r) => !warm.has(r.name as string));
     if (!victims.length) continue;
-    if (!readyHosts) readyHosts = (await db.execute(sql`SELECT id FROM ${hosts} WHERE state = 'ready'`)) as any[];
+    if (!readyHosts) readyHosts = (await db.execute(sql`
+      SELECT id FROM ${hosts}
+       WHERE state = 'ready' AND COALESCE(metadata->>'cordoned', '') <> 'true'`)) as any[];
     for (const v of victims) {
       const snapName = `warm-${v.name}`;            // captured BEFORE mangle
       await db.execute(sql`UPDATE ${templates} SET state = 'deprecated', name = name || '__reaped' WHERE id = ${v.id}`);
@@ -237,7 +239,9 @@ export async function invalidateStatefulSnapshot(tplId: string): Promise<void> {
   const [tpl] = await db.select().from(templates).where(eq(templates.id, tplId)).limit(1);
   if (!tpl || tpl.capture !== 'stateful') return;
   const snapshotName = `stateful-${tplId}`;
-  const readyHosts = await db.execute(sql`SELECT id FROM ${hosts} WHERE state = 'ready'`);
+  const readyHosts = await db.execute(sql`
+    SELECT id FROM ${hosts}
+     WHERE state = 'ready' AND COALESCE(metadata->>'cordoned', '') <> 'true'`);
   for (const h of readyHosts as any[]) {
     snapshotsBuiltPerHost.delete(`${h.id}|${snapshotName}`);
     lastBuildFailure.delete(`${h.id}|${snapshotName}`);
@@ -669,10 +673,25 @@ async function maintainOnce(): Promise<void> {
   // of re-baking everything after every CP restart (each "re-bake" is a full
   // builder VM boot + condition wait + snapshot; a deploy used to trigger
   // hosts × templates of them, starving fresh seeds for many minutes).
+  // A cordoned host is EXCLUDED here, exactly as the scheduler excludes it.
+  //
+  // The reconciler's slow-boot / disk cordon sets metadata.cordoned='true' and
+  // deliberately leaves hosts.state = 'ready' — so a `state = 'ready'` filter
+  // alone still selects a host the platform has already judged unable to boot
+  // guests. Prod 2026-08-01: node-3 was cordoned at 14:55:47
+  //
+  //     slow_boot_cordon: 2 sandboxes stuck starting >90s — can't boot guests
+  //
+  // and the scheduler correctly stopped placing on it, but this loop kept
+  // targeting it and re-failing every stateful seed — 12+ error events in 5
+  // minutes (warm_pool_fail → failed_start → cmd_failed, on repeat) against a
+  // host nothing else would touch. The cordon has to mean the same thing to
+  // every producer of work, not just to customer placement.
   const readyHosts = await db.execute(sql`
     SELECT id, COALESCE(metadata->'snapshotTemplates', '[]'::jsonb) AS snaps
       FROM ${hosts}
      WHERE state = 'ready'
+       AND COALESCE(metadata->>'cordoned', '') <> 'true'
        AND extract(epoch from now() - last_heartbeat) < 60
   `);
   const hostIds: string[] = (readyHosts as any[]).map(r => r.id);
