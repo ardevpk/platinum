@@ -18,5 +18,19 @@ E2B_DOMAIN=e2b.127.0.0.1.nip.io \
 ```
 
 The drivers cover lifecycle, pagination entry points, foreground execution,
-file round-trips, timers, and preview links. Control-plane unit tests do not
-replace this run because guest operations require the Linux data plane.
+file round-trips, timers, and preview links. `daytona_ts.mjs` additionally
+covers fork, archive, network settings, metrics, the filename/content search
+split, replace, move, permissions, the upload aliases, and the sandbox-info
+endpoints — and asserts that every documented gap answers a typed `501` rather
+than a false success. Control-plane unit tests do not replace this run because
+guest operations require the Linux data plane.
+
+Row kinds printed by `daytona_ts.mjs`:
+
+| Row | Meaning | Affects exit code |
+|---|---|---|
+| `PASS` / `FAIL` | A hard assertion. | Yes |
+| `SKIP` | The installed SDK version has no such method. | No |
+| `WARN` | Every candidate path for a probe hit the `501` catch-all, or a cleanup call failed. Check `apps/api/src/compat/daytona/` before believing a probe WARN — the harness infers those paths. | No |
+
+`packages/compat-matrix.json` is the matching truth table; keep the two in step.
