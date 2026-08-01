@@ -43,6 +43,21 @@ interface Volume {
   mount_path?: string;
 }
 
+// One org secret, as GET /v1/secrets returns it. `allow` is the exact hostnames
+// the proxy may spend it on and `headers` the header names it may be written
+// into — the egress line below is computed from those, so attaching a credential
+// costs no extra request to say what it implies.
+interface Secret {
+  id: string;
+  name: string;
+  allow?: string[];
+  headers?: string[];
+}
+
+// One attach, as it goes on the wire: the secret's name when nothing was
+// overridden, otherwise the object form carrying only what differs.
+type SecretEntry = string | { secret: string; alias?: string; header?: string };
+
 export interface SpawnSandboxModalProps {
   open: boolean;
   onClose: () => void;
@@ -51,6 +66,7 @@ export interface SpawnSandboxModalProps {
   templates?: Template[];
   regions?: Region[];
   volumes?: Volume[];
+  secrets?: Secret[];
   gpuEnabled?: boolean;
   templatesLoaded?: boolean;  // false while the caller's /v1/templates fetch is in flight
 }
@@ -59,13 +75,14 @@ export interface SpawnSandboxModalProps {
 // surface across the app is a slide-in panel, not a centered modal. Uses the
 // global .drawer-* classes; slides in on mount, out on close (Esc/backdrop/×).
 function Modal({ title, subtitle, onClose, children, footer, wide, panel }: any) {
-  const [shown, setShown] = useState(false);
-  const closing = React.useRef(false);
-  useEffect(() => { const id = requestAnimationFrame(() => setShown(true)); return () => cancelAnimationFrame(id); }, []);
+  // Only the EXIT is state-driven — a mounted panel is already open and animates
+  // itself in (see .drawer-panel in globals.css for why that matters).
+  const [closing, setClosing] = useState(false);
+  const closed = React.useRef(false);
   const close = () => {
-    if (closing.current) return;
-    closing.current = true;
-    setShown(false);
+    if (closed.current) return;
+    closed.current = true;
+    setClosing(true);
     setTimeout(() => onClose?.(), 480);   // matches the .drawer-* transition
   };
   useEffect(() => {
@@ -76,9 +93,9 @@ function Modal({ title, subtitle, onClose, children, footer, wide, panel }: any)
     return () => { document.removeEventListener('keydown', onKey); document.body.style.overflow = prev; };
   }, []);
   return h(React.Fragment, null,
-    h('div', { className: `drawer-backdrop ${shown ? 'drawer-in' : ''}`, onClick: close }),
+    h('div', { className: `drawer-backdrop ${closing ? 'drawer-out' : ''}`, onClick: close }),
     h('div', {
-      className: `drawer-panel ${shown ? 'drawer-in' : ''}`,
+      className: `drawer-panel ${closing ? 'drawer-out' : ''}`,
       style: { maxWidth: panel ? 'min(1000px, 94vw)' : wide ? '560px' : '440px' },
       role: 'dialog', 'aria-modal': 'true',
     },
@@ -108,6 +125,11 @@ const numericCls = fieldCls + ' text-right font-mono';
 const areaCls    = inputCls + ' py-2 font-mono';
 const labelCls   = 'text-[11px] uppercase tracking-wider text-zinc-500';
 const hintCls    = 'text-[10px] text-zinc-600 leading-snug';
+// The warning tone of the same hint. A SEPARATE class rather than
+// `hintCls + ' text-amber-…'`: both are `color` utilities, so which one wins is
+// decided by their order in the compiled stylesheet, not in the string — and
+// zinc-600 wins, which is how the amber hints here rendered as plain grey.
+const hintWarnCls = 'text-[10px] text-amber-400 leading-snug';
 // Lifecycle sub-labels: terse + single-line (md+ whitespace-nowrap) so all three
 // columns keep a one-line header and their inputs share a baseline. The full
 // "after N idle/stopped/archived" semantics live in the flow line below.
@@ -123,6 +145,7 @@ export function SpawnSandboxModal({
   templates = [],
   regions = [],
   volumes = [],
+  secrets = [],
   gpuEnabled = false,
   templatesLoaded = true,
 }: SpawnSandboxModalProps) {
@@ -140,6 +163,15 @@ export function SpawnSandboxModal({
   const [disk, setDisk] = useState<number | string>(2);
   const [gpus, setGpus] = useState<number | string>(0);
   const [volIds, setVolIds] = useState<string[]>([]);
+  // Attached org secrets. Both overrides start empty and stay empty for the
+  // common attach — the placeholder shows the default instead of pre-filling it,
+  // so an untouched row is provably untouched and never lands on the wire.
+  const [secretSel, setSecretSel] = useState<{ id: string; alias: string; header: string }[]>([]);
+  // The one instruction that contradicts an attach: the control plane synthesizes
+  // default-deny for a create that carries secrets, and refuses an explicit
+  // default-allow next to one. Offered here so the conflict is visible while
+  // choosing rather than discovered as a 409.
+  const [openEgress, setOpenEgress] = useState(false);
   const [envRaw,      setEnvRaw]      = useState('');
   const [metadataRaw, setMetadataRaw] = useState('');
   const [rightTab, setRightTab] = useState<'env' | 'metadata'>('env');   // right-pane tab
@@ -192,7 +224,9 @@ export function SpawnSandboxModal({
   // Reset transient state on CLOSE, not open. Clearing on open runs after the
   // first paint, so a stale err (from a prior failed spawn) would flash for one
   // frame when reopening. Clearing on close means the next open paints clean.
-  useEffect(() => { if (!open) { setErr(''); setName(''); } }, [open]);
+  // Secrets reset with it: a credential left checked from a previous open would
+  // be attached to the next sandbox without anyone asking for it.
+  useEffect(() => { if (!open) { setErr(''); setName(''); setSecretSel([]); setOpenEgress(false); } }, [open]);
 
   if (!open) return null;
 
@@ -201,6 +235,39 @@ export function SpawnSandboxModal({
     : (volumes.find(v => v.id === volIds[0])?.hostId ?? null);
   const toggleVol = (id: string) =>
     setVolIds(curr => curr.includes(id) ? curr.filter(x => x !== id) : [...curr, id]);
+
+  // ── Secrets ────────────────────────────────────────────────────────────
+  // The API caps one sandbox at 16 bindings and refuses the 17th outright, so
+  // the checkbox stops rather than the create.
+  const MAX_SECRETS = 16;
+  const secretById = (id: string) => secrets.find(s => s.id === id);
+  const toggleSecret = (id: string) =>
+    setSecretSel(curr => curr.some(x => x.id === id)
+      ? curr.filter(x => x.id !== id)
+      : curr.length >= MAX_SECRETS ? curr : [...curr, { id, alias: '', header: '' }]);
+  const updateSecret = (id: string, field: 'alias' | 'header', val: string) =>
+    setSecretSel(curr => curr.map(x => x.id === id ? { ...x, [field]: val } : x));
+
+  // The hosts the attached credentials imply. Derived from rows the client
+  // already holds, so the egress line below costs no request.
+  const secretHosts = [...new Set(
+    secretSel.flatMap(sel => (secretById(sel.id)?.allow ?? []).map(hst => hst.toLowerCase())),
+  )];
+
+  // One attach on the wire. The default alias is the secret's own name and the
+  // default header is the first one it names, so a row that overrode neither is
+  // just the secret: the common request stays {"secrets":["stripe-live"]} rather
+  // than an object restating what the server already knows.
+  const toEntry = (sel: { id: string; alias: string; header: string }): SecretEntry => {
+    const s = secretById(sel.id);
+    const name = s?.name ?? sel.id;
+    const alias = sel.alias.trim();
+    const header = sel.header.trim();
+    const over: { alias?: string; header?: string } = {};
+    if (alias && alias !== name) over.alias = alias;
+    if (header && header !== (s?.headers?.[0] ?? '')) over.header = header;
+    return Object.keys(over).length ? { secret: name, ...over } : name;
+  };
 
   // Env-var table helpers. pairsToObj drops rows with a blank key (empty rows are
   // for typing, not payload); later keys win on collision.
@@ -254,6 +321,11 @@ export function SpawnSandboxModal({
         auto_archive_days: Number(autoArchiveDay) || 0,
         auto_delete_days:  Number(autoDeleteDay)  || 0,
         ...(volIds.length ? { volume_ids: volIds }    : {}),
+        ...(secretSel.length ? { secrets: secretSel.map(toEntry) } : {}),
+        // Only ever sent when explicitly asked for. Omitted otherwise so a
+        // sandbox with no attached secret keeps the platform default, and one
+        // with a secret gets the default-deny the credential requires.
+        ...(secretSel.length && openEgress ? { allow_internet_access: true } : {}),
         ...(gpuEnabled && Number(gpus) > 0 ? { gpus: Number(gpus) } : {}),
         ...(env      ? { env } : {}),
         ...(metadata ? { metadata } : {}),
@@ -355,7 +427,7 @@ export function SpawnSandboxModal({
             // it here just pushed these long ppwarm-<uuid> names past the edge.
             : ready.map(t => h('option', { key: t.id, value: t.name }, t.name)),
         ),
-        (templatesLoaded && ready.length === 0) && h('span', { className: hintCls + ' text-amber-500/80' },
+        (templatesLoaded && ready.length === 0) && h('span', { className: hintWarnCls },
           'None available here — build one in the Templates tab, or switch organization.'),
       ),
 
@@ -439,6 +511,78 @@ export function SpawnSandboxModal({
               h('span', { className: 'text-zinc-600' }, v.mountPath ?? v.mount_path ?? '/mnt/data'),
             );
           }),
+        ),
+      ),
+
+      // ── 5. Secrets (only when the org has any) ──────────────────────────
+      // An org credential the sandbox SPENDS but never HOLDS: the host's egress
+      // proxy writes it into the request header on the way out. Nothing about it
+      // reaches the guest, which is why a row offers a header and not a value.
+      secrets.length > 0 && h('div', { className: 'flex flex-col gap-1' },
+        h('span', { className: labelCls },
+          `Secrets (${secretSel.length} of ${secrets.length} selected)`),
+        h('div', { className: 'border border-zinc-800 max-h-52 overflow-auto divide-y divide-zinc-900' },
+          secrets.map(s => {
+            const sel = secretSel.find(x => x.id === s.id);
+            const hdrs = s.headers ?? [];
+            const capped = !sel && secretSel.length >= MAX_SECRETS;
+            return h('div', { key: s.id },
+              h('label', {
+                className: 'flex items-center gap-2 px-3 py-1.5 text-[12px] ' +
+                  (capped ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer hover:bg-zinc-900/40'),
+                title: capped ? `${MAX_SECRETS} is the per-sandbox maximum` : '',
+              },
+                h('input', {
+                  type: 'checkbox', checked: !!sel, disabled: capped,
+                  onChange: () => !capped && toggleSecret(s.id),
+                  className: 'accent-zinc-300',
+                }),
+                h('span', { className: 'font-mono text-zinc-200 flex-1 truncate' }, s.name),
+                h('span', {
+                  className: 'text-zinc-500 font-mono truncate max-w-[46%]',
+                  title: (s.allow ?? []).join(', '),
+                }, (s.allow ?? []).join(', ')),
+              ),
+              // Both overrides are optional. The alias placeholder IS the
+              // default, so the common case needs no typing and still shows what
+              // it will be called. The header select appears only when the secret
+              // names more than one — with a single name there is no choice to
+              // make and the control would be noise.
+              sel && h('div', { className: 'px-3 pb-2 pt-0.5 flex items-center gap-2' },
+                h('input', {
+                  value: sel.alias,
+                  onChange: (e: any) => updateSecret(s.id, 'alias', e.target.value),
+                  placeholder: s.name, spellCheck: false, autoComplete: 'off',
+                  'aria-label': `alias for ${s.name}`,
+                  className: fieldCls + ' font-mono flex-1 h-8',
+                }),
+                hdrs.length > 1 && h('select', {
+                  value: sel.header || hdrs[0],
+                  onChange: (e: any) => updateSecret(s.id, 'header', e.target.value),
+                  'aria-label': `header for ${s.name}`,
+                  className: fieldCls + ' font-mono flex-1 h-8',
+                }, hdrs.map(hn => h('option', { key: hn, value: hn }, hn))),
+              ),
+            );
+          }),
+        ),
+
+        // The egress an attach implies, at the moment of choice — the sandbox is
+        // locked to the hosts the credentials name. One line, computed from the
+        // list already fetched.
+        secretSel.length > 0 && (openEgress
+          ? h('span', { className: hintWarnCls },
+              'Refused (409): a credential needs default-deny egress.')
+          : h('span', { className: hintCls },
+              'Egress: only ', h('span', { className: 'font-mono text-zinc-400' }, secretHosts.join(', ')), '.')),
+
+        secretSel.length > 0 && h('label', { className: 'flex items-center gap-2 text-[10px] text-zinc-600 cursor-pointer' },
+          h('input', {
+            type: 'checkbox', checked: openEgress,
+            onChange: () => setOpenEgress(v => !v),
+            className: 'accent-zinc-300',
+          }),
+          h('span', null, 'Keep full outbound access'),
         ),
       ),
 

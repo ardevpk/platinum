@@ -328,13 +328,14 @@ function InviteModal({ orgName, emailEnabled, onSubmit, onClose, toast }: {
 
   // Right-side drawer (standardised with New-sandbox / New-template) — slides in
   // on mount, out on close. Matches the .drawer-* transition timing (480ms).
-  const [shown, setShown] = useState(false);
-  const closingRef = React.useRef(false);
-  useEffect(() => { const id = requestAnimationFrame(() => setShown(true)); return () => cancelAnimationFrame(id); }, []);
+  // Only the EXIT is state-driven: a mounted panel is already in its open
+  // position and animates itself in (see .drawer-panel in globals.css).
+  const [closing, setClosing] = useState(false);
+  const closedRef = React.useRef(false);
   const close = useCallback(() => {
-    if (closingRef.current) return;
-    closingRef.current = true;
-    setShown(false);
+    if (closedRef.current) return;
+    closedRef.current = true;
+    setClosing(true);
     setTimeout(() => onClose(), 480);
   }, [onClose]);
   useEffect(() => {
@@ -368,9 +369,9 @@ function InviteModal({ orgName, emailEnabled, onSubmit, onClose, toast }: {
 
   return (
     <>
-      <div className={`drawer-backdrop ${shown ? 'drawer-in' : ''}`} onClick={close} />
+      <div className={`drawer-backdrop ${closing ? 'drawer-out' : ''}`} onClick={close} />
       <div
-        className={`drawer-panel ${shown ? 'drawer-in' : ''}`}
+        className={`drawer-panel ${closing ? 'drawer-out' : ''}`}
         style={{ maxWidth: '440px' }}
         role="dialog"
         aria-modal="true"

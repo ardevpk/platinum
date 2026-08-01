@@ -199,6 +199,46 @@ Start from `from_image()`, or a shortcut for Python, Node, Bun, Ubuntu, Debian, 
 
 `build()` waits until the build finishes. Pass `wait_ms=0` to skip the wait and poll later.
 
+## Spend a secret without holding it
+
+`client.secrets` stores an organization credential the sandbox never receives. The egress proxy writes it into the headers you name, for the exact hosts you allow. The value is never returned by any method.
+
+A binding grants the authority to make those requests, not access to the credential. It is not a claim that the sandbox can never read the value: a host you allow that echoes it back discloses it. Allow only hosts that consume the credential — see [secrets](../secrets.md#choose-the-allowed-hosts).
+
+```python
+secret = client.secrets.create(
+    "stripe-live",
+    f"Bearer {os.environ['STRIPE_KEY']}",   # the FINISHED header value
+    allow=["api.stripe.com"],          # exact hostnames, no wildcards
+    headers=["authorization"],
+)
+# attach at create — the egress it needs is applied before the VM boots
+sbx = client.sandboxes.create(template="pt-base", secrets=["stripe-live"])
+sbx.sh("curl -sS https://api.stripe.com/v1/charges")   # the proxy adds the header
+```
+
+Store the finished header value, scheme prefix and all: the proxy writes it verbatim. A client library that refuses to construct without a key takes any placeholder (`OpenAI(api_key="unused")`) — the proxy overwrites the header the guest set.
+
+| `client.secrets` | |
+|---|---|
+| `create(name, value, *, allow, headers, description?, on_echo?)` | Store a credential; returns metadata |
+| `list(limit?, cursor?)` | `{items, total, cursor}` |
+| `get(id)` | Metadata plus this secret's live bindings |
+| `update(id, description?, allow?, headers?, on_echo?)` | Edit metadata or the routing decision |
+| `rotate(id, value)` | New value, same bindings — bound sandboxes are not recreated |
+| `delete(id)` | Revoke every binding and erase the value |
+| `bind(sandbox_id, secret, alias=…)` | Let one sandbox spend it (`env_name` is the same field, still accepted positionally) |
+| `unbind(binding_id)` | Revoke one binding |
+
+| On a sandbox | |
+|---|---|
+| `sandboxes.create(…, secrets=[...])` | Attach at create (≤16). Entries are `"name"` or `{"secret": …, "alias": …, "header": …}` |
+| `sbx.secrets.list()` | What this box carries, and whether it is `armed` / `arming` / `unavailable` |
+| `sbx.secrets.set([...])` | Make the attached set be exactly this — re-sending an unchanged set is a no-op |
+| `sbx.secrets.detach(alias)` | Drop one, by the key you gave it |
+
+The allowlist is the security boundary: a sandbox can spend the credential against any host on it. A header transform carries a static, pre-formatted credential and cannot carry anything the client computes over (AWS SigV4, HMAC body signing, presigned URLs). Read [secrets](../secrets.md) before you widen an allowlist or design around the boundary.
+
 ## Other client methods
 
 | Method | |

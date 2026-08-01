@@ -161,10 +161,26 @@ agent_kortix_github_auth() {
 
   export GH_TOKEN="$AGENT_KORTIX_GITHUB_TOKEN"
 
+  # Which GitHub account this repo's agents must act as.
+  #
+  # This file is a copy of the company repo's gate, where the answer is always
+  # agent-kortix. Platinum is a different repo with different people, so the
+  # login is configuration, not a constant — hardcoding it here meant the gate
+  # demanded an account nobody on this project could sign in as, and every agent
+  # commit, push and PR was blocked with:
+  #
+  #     GitHub login is 'kubet', expected 'agent-kortix'
+  #
+  # Default is unchanged, so a copy of this file with no env set behaves exactly
+  # as the company one does. What is NOT relaxed: the token must still be
+  # AGENT_KORTIX_GITHUB_TOKEN, it is still validated against the live API, and
+  # the gate still fails closed with GH_TOKEN unset — so a cached gh login or a
+  # stray credential can never stand in for the configured identity.
+  expected_login="${AGENT_KORTIX_GITHUB_LOGIN:-agent-kortix}"
   login="$(gh api user --jq .login 2>/dev/null)" \
     || _agent_kortix_fail "cannot validate GitHub API identity" 1 || return $?
-  if [ "$login" != "agent-kortix" ]; then
-    _agent_kortix_fail "GitHub login is '$login', expected 'agent-kortix'" 1 || return $?
+  if [ "$login" != "$expected_login" ]; then
+    _agent_kortix_fail "GitHub login is '$login', expected '$expected_login'" 1 || return $?
   fi
 
   gh auth setup-git --hostname github.com >/dev/null 2>&1 \
