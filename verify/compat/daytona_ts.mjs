@@ -92,6 +92,80 @@ async function assertGap(op, method, path, init = {}) {
   record(`GAP ${op} → 501`, r.status === 501, `${r.status}`);
 }
 
+/**
+ * codeRun() reads its language off the sandbox, so covering the client's
+ * non-default languages means creating a sandbox per language. `javascript` must
+ * RUN (it is the client's spelling of node); `typescript` must be REFUSED with a
+ * reason, because no TypeScript runtime exists here and running it as JavaScript
+ * would die on the first type annotation with the blame landing on the caller.
+ */
+async function checkCodeLanguages() {
+  const snapshot = process.env.PT_TEMPLATE ?? 'pt-base';
+  for (const [language, source, expect] of [
+    ['javascript', 'console.log(6 * 7)', 'run'],
+    ['typescript', 'const x: number = 1\nconsole.log(x)', 'refuse'],
+  ]) {
+    let box;
+    try {
+      box = await daytona.create({ snapshot, language });
+    } catch (e) {
+      warn(`process.codeRun ${language}`, `create failed: ${e?.message ?? e}`);
+      continue;
+    }
+    try {
+      const r = await box.process.codeRun(source);
+      if (expect === 'refuse') {
+        record(`process.codeRun ${language} refused (documented GAP)`, false, `accepted → ${JSON.stringify(r.result)}`);
+      } else if (/not found|No such file/i.test(String(r.result))) {
+        // A missing interpreter is an image property, not an incompatibility.
+        warn(`process.codeRun ${language}`, `no runtime in ${snapshot} → ${JSON.stringify(r.result)}`);
+      } else {
+        record(`process.codeRun ${language}`, String(r.result).includes('42'), JSON.stringify(r.result));
+      }
+    } catch (e) {
+      const msg = e?.message ?? String(e);
+      if (expect === 'refuse') {
+        record(`process.codeRun ${language} refused (documented GAP)`, /runtime|not supported|501/i.test(msg), msg);
+      } else {
+        record(`process.codeRun ${language}`, false, msg);
+      }
+    } finally {
+      try { await daytona.delete(box); } catch { /* teardown is best-effort */ }
+    }
+  }
+}
+
+/**
+ * A volume mount carries volumeId + mountPath + subpath and only the id can be
+ * honored. Both of the others must be REFUSED rather than dropped: a subpath is
+ * an isolation boundary, and a disagreeing mountPath sends the caller's writes
+ * to ephemeral overlay. Neither was exercised before, which is why dropping them
+ * never showed up here.
+ */
+async function checkVolumeMounts() {
+  const snapshot = process.env.PT_TEMPLATE ?? 'pt-base';
+  const vol = await api('POST', '/v1/volumes', { body: { size_gb: 1, mount_path: '/mnt/data' } });
+  if (vol.status === 404) return warn('volumes.subpath refused', 'volumes are not enabled on this deployment');
+  if (vol.status >= 300) return warn('volumes.subpath refused', `volume create → ${vol.status}`);
+  const volumeId = vol.body?.id;
+  try {
+    for (const [label, mount] of [
+      ['subpath', { volumeId, mountPath: '/mnt/data', subpath: 'tenant-a' }],
+      ['mismatched mountPath', { volumeId, mountPath: '/somewhere/else' }],
+    ]) {
+      const r = await api('POST', '/sandbox', { body: { snapshot, volumes: [mount] } });
+      record(`volumes.${label} refused (documented GAP)`, r.status === 501, `${r.status} ${JSON.stringify(r.body)}`);
+      // A 200 here is the dangerous outcome: the box booted with a mount the
+      // caller did not ask for. Clean it up so the run does not leak a sandbox.
+      if (r.status < 300 && r.body?.id) {
+        try { await api('DELETE', `/sandbox/${r.body.id}`); } catch { /* best effort */ }
+      }
+    }
+  } finally {
+    try { await api('DELETE', `/v1/volumes/${volumeId}`); } catch { /* best effort */ }
+  }
+}
+
 const daytona = new Daytona();   // reads DAYTONA_API_KEY / DAYTONA_API_URL
 
 let sandbox;
@@ -128,6 +202,14 @@ try {
   } catch (e) {
     record('process.codeRun argv + envs', false, e?.message ?? String(e));
   }
+
+  // The client's CodeLanguage enum is python | javascript | typescript — NOT the
+  // native python/bash/node/sh — and codeRun() takes the language from the
+  // SANDBOX (Process.language), never from a per-call argument. Only a default
+  // (python) sandbox was ever exercised here, which is exactly why a plain
+  // codeRun() on a JS sandbox could 400 with this suite still green. Each needs
+  // its own sandbox, so both run in one block and are torn down together.
+  await checkCodeLanguages();
 
   // ── filesystem ─────────────────────────────────────────────────────────
   await sandbox.fs.createFolder('/tmp/ct', '755').catch(() => {});
@@ -254,6 +336,7 @@ try {
   }
 
   // ── documented gaps: a typed 501, never a false success ────────────────
+  await checkVolumeMounts();
   await assertGap('process.sessions', 'POST', `/toolbox/${sandbox.id}/process/session`, { body: { sessionId: 'ct' } });
   await assertGap('process.pty',      'POST', `/toolbox/${sandbox.id}/process/pty`,     { body: {} });
   await assertGap('git',              'GET',  `/toolbox/${sandbox.id}/git/status?path=/tmp`);

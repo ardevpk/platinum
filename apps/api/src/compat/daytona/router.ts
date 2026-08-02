@@ -16,6 +16,7 @@ import { toDaytonaSandbox, toNeutralCreate, toNetworkPolicy } from './adapters';
 import type { AuthCtx } from '../core/types';
 import { decodeCursor, encodeCursor, pageSize, paginationFingerprint } from '../core/pagination';
 import { volumesEnabled } from '../../config';
+import { internalRequest } from '../core/dispatch';
 
 type Vars = { auth: AuthCtx };
 
@@ -140,6 +141,61 @@ function toCreateEgress(body: any): { allow_out: string[] } | null {
 }
 
 /** Vendor volume attachments → the native `volume_ids` list. */
+// A volume mount carries three fields and only the id survives the mapping, so
+// the other two have to be checked rather than dropped.
+//
+// `subpath` is the isolation boundary: it says "mount ONLY this subtree". There
+// is no native equivalent — a volume is a whole sparse file, attached whole — so
+// honoring the id alone mounts everything the volume holds. On a volume shared
+// between tenants that is a data exposure, delivered as a 200.
+//
+// `mountPath` is where the guest expects to find it. Natively that is a property
+// of the VOLUME (volumes.mount_path, fixed when the volume is created), not of
+// this attachment, so a per-sandbox value can only be honored when it happens to
+// agree. When it disagrees the sandbox boots with the volume somewhere else and
+// the caller's writes land on ephemeral overlay that vanishes on stop.
+//
+// Both are refused rather than ignored. The client's VolumeMount type requires
+// mountPath, so the agreeing case has to keep working — hence the lookup instead
+// of a blanket rejection.
+async function assertVolumeMountsHonorable(auth: AuthCtx, volumes: unknown): Promise<void> {
+  if (!Array.isArray(volumes)) return;
+  for (const v of volumes) {
+    if (!v || typeof v !== 'object') continue;
+    const e = v as Record<string, unknown>;
+    const id = (e.volumeId ?? e.volume_id ?? e.id) as string | undefined;
+
+    // Three spellings: the TS client sends `subpath`, the generated Python DTO
+    // snake-cases it, and hand-written bodies use camelCase. Missing one would
+    // silently reopen the hole this check exists to close.
+    const subpath = (e.subpath ?? e.sub_path ?? e.subPath) as string | undefined;
+    if (typeof subpath === 'string' && subpath.length > 0) {
+      throw new CompatError(
+        501,
+        `volume ${id ?? '?'}: subpath mounts are not supported — a volume is attached whole, so ` +
+        `mounting only "${subpath}" cannot be enforced. Use a separate volume for the isolated data.`,
+        'not_implemented',
+      );
+    }
+
+    const mountPath = (e.mountPath ?? e.mount_path) as string | undefined;
+    if (typeof mountPath !== 'string' || !mountPath.length || !id) continue;
+    const res = await internalRequest<any>(auth, 'GET', `/v1/volumes/${encodeURIComponent(id)}`);
+    // A missing/unreadable volume is the create's problem to report, not this
+    // check's — it fails the attach with its own error a moment later.
+    if (res.status >= 400) continue;
+    const actual = res.body?.mount_path;
+    if (typeof actual === 'string' && actual !== mountPath) {
+      throw new CompatError(
+        501,
+        `volume ${id}: mountPath "${mountPath}" cannot be honored — this volume is mounted at ` +
+        `"${actual}", fixed when it was created. Create the volume with the mount path you need.`,
+        'not_implemented',
+      );
+    }
+  }
+}
+
 function toCreateVolumeIds(volumes: unknown): string[] {
   if (!Array.isArray(volumes)) return [];
   return volumes
@@ -176,6 +232,7 @@ daytonaCompatRoute.post('/', async (c) => {
     if (body.volumes?.length && !volumesEnabled(auth.orgId, auth.role === 'admin')) {
       throw new CompatError(501, 'persistent volumes are not enabled for this organization', 'not_implemented');
     }
+    await assertVolumeMountsHonorable(auth, body.volumes);
     const spec = toNeutralCreate(body);
     // The egress and volume inputs stopped being rejected above, so they must
     // actually REACH the create — accepting "block all network" and then

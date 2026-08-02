@@ -85,13 +85,35 @@ export async function exec(
 const LANGS = new Set(['python', 'bash', 'node', 'sh']);
 const MAX_CODE_BYTES = 1024 * 1024;   // native /run-code's inline cap
 
+// The client's own CodeLanguage enum is python | javascript | typescript, which
+// overlaps the native set on exactly one value. `javascript` names the same
+// runtime native calls `node`, so it maps cleanly; without this a plain
+// codeRun() on a JS sandbox was a 400 for a language the client offers by name.
+const VENDOR_LANG: Record<string, string> = { javascript: 'node' };
+
+// TypeScript is NOT mapped onto node: node cannot execute TS, and quietly
+// running it as JavaScript would fail on the first type annotation with a
+// syntax error blamed on the caller's code. There is no TS-capable runtime in
+// the native run-code set, so this refuses with a reason instead.
+const UNRUNNABLE_LANGS = new Set(['typescript']);
+
+// Vendor spelling → native spelling. Unknown values pass through unchanged so
+// the caller still gets the native handler's own rejection for them.
+export function toNativeLang(lang: string): string {
+  return VENDOR_LANG[lang] ?? lang;
+}
+
 // The sandbox's configured default language, used when the caller doesn't name
 // one. Native /run-code reads this off the row itself; the argv/env path below
 // composes its own invocation, so it has to ask.
 async function sandboxLanguage(auth: AuthCtx, full: string): Promise<string | undefined> {
   const res = await internalRequest<any>(auth, 'GET', `/${full}`);
-  const lang = res.status < 400 ? res.body?.language : undefined;
-  return typeof lang === 'string' && LANGS.has(lang) ? lang : undefined;
+  const raw = res.status < 400 ? res.body?.language : undefined;
+  // Translated before the membership test: a sandbox created with the client's
+  // `javascript` stores that spelling on the row, and checking it against the
+  // native set unmapped silently dropped the sandbox's own default.
+  const lang = typeof raw === 'string' ? toNativeLang(raw) : undefined;
+  return lang && LANGS.has(lang) ? lang : undefined;
 }
 
 // Run a code snippet in a language runtime (python/node/bash). Maps to the
@@ -112,8 +134,17 @@ export async function runCode(
 
   if (typeof code !== 'string' || !code.length) throw new CompatError(400, 'code is required', 'invalid_request');
   if (code.length > MAX_CODE_BYTES) throw new CompatError(400, 'code too large; max 1 MiB', 'invalid_request');
-  if (opts?.lang != null && !LANGS.has(opts.lang)) {
-    throw new CompatError(400, `unsupported language: ${opts.lang} (expected python, bash, node or sh)`, 'invalid_request');
+  const requested = opts?.lang == null ? undefined : toNativeLang(opts.lang);
+  if (requested != null && UNRUNNABLE_LANGS.has(requested)) {
+    throw new CompatError(
+      501,
+      `${opts!.lang} has no runtime in this sandbox: run-code executes python, javascript/node, bash or sh. ` +
+      'Compile to JavaScript first, or exec a TypeScript runner the image provides.',
+      'unsupported_feature',
+    );
+  }
+  if (requested != null && !LANGS.has(requested)) {
+    throw new CompatError(400, `unsupported language: ${opts!.lang} (expected python, javascript, bash or sh)`, 'invalid_request');
   }
   const argv = opts?.argv ?? [];
   if (!Array.isArray(argv) || argv.some((a) => typeof a !== 'string')) {
@@ -129,14 +160,16 @@ export async function runCode(
 
   const full = await resolveFullId(auth, id);
   if (!argv.length && !envKeys.length) {
-    const res = await internalRequest(auth, 'POST', `/${full}/run-code`, { code, lang: opts?.lang, timeout_ms: timeoutMs });
+    // `requested`, not opts.lang: native's zod enum has never heard of the
+    // client's `javascript` and would reject the call outright.
+    const res = await internalRequest(auth, 'POST', `/${full}/run-code`, { code, lang: requested, timeout_ms: timeoutMs });
     return unwrapExec(res);
   }
 
   // No shell on this path, so the values need no quoting — but `--` still keeps
   // a value that looks like a flag positional.
   const prefix = envKeys.length ? ['env', '--', ...envAssignments(env, (v) => v)] : [];
-  const lang = opts?.lang ?? (await sandboxLanguage(auth, full)) ?? 'python';
+  const lang = requested ?? (await sandboxLanguage(auth, full)) ?? 'python';
   // `bash -c CODE ARG0 ARG1 …` binds ARG0 to $0, so the interpreter name is
   // inserted to land the caller's first argument on $1. python3 -c / node -e
   // need no such placeholder.

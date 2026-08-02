@@ -118,9 +118,11 @@ describe('runCode argv/env', () => {
   });
 
   // The catch-all `:` arm of the interpreter ternary is bash. Without the same
-  // enum gate the native handler applies, `javascript` would run a JS payload
-  // under bash — a wrong-interpreter run reported as a plain non-zero exit.
-  for (const bad of ['javascript', 'python3', 'Python', 'js']) {
+  // enum gate the native handler applies, an unrecognized language would run its
+  // payload under bash — a wrong-interpreter run reported as a plain non-zero
+  // exit. `javascript` is NOT one of those: it is the client's own spelling of
+  // node, and gating it unmapped turned an ordinary codeRun() into a 400.
+  for (const bad of ['python3', 'Python', 'js']) {
     it(`rejects the unrecognized language ${bad} instead of falling through to bash`, async () => {
       reset();
       await expect(runCode(auth, '1', 'code', { lang: bad, argv: ['a'] })).rejects.toThrow(/unsupported language/);
@@ -129,6 +131,29 @@ describe('runCode argv/env', () => {
       expect(calls.length).toBe(0);
     });
   }
+
+  it('maps the client spelling `javascript` onto node on the argv path', async () => {
+    reset();
+    await runCode(auth, '1', 'console.log(1)', { lang: 'javascript', argv: ['a'] });
+    expect(calls[calls.length - 1].body.cmd).toEqual(['node', '-e', 'console.log(1)', 'a']);
+  });
+
+  it('sends the native spelling, not `javascript`, on the plain run-code path', async () => {
+    reset();
+    await runCode(auth, '1', 'console.log(1)', { lang: 'javascript' });
+    // Native's zod enum has never heard of `javascript`; forwarding it verbatim
+    // was a rejection for a language the client offers by name.
+    expect(calls[calls.length - 1].body.lang).toBe('node');
+  });
+
+  it('refuses typescript with a reason rather than running it as JavaScript', async () => {
+    reset();
+    // node cannot execute TS; running it anyway fails on the first type
+    // annotation with a syntax error blamed on the caller's source.
+    await expect(runCode(auth, '1', 'const x: number = 1', { lang: 'typescript' }))
+      .rejects.toThrow(/no runtime in this sandbox/);
+    expect(calls.length).toBe(0);
+  });
 
   it('rejects empty or oversized code on the argv path, same as the native route', async () => {
     reset();

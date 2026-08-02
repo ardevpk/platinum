@@ -171,6 +171,31 @@ function isNetworkBlockAll(sbx: DaytonaSandboxView): boolean {
     && (p.domains ?? []).length === 0;
 }
 
+// The allow lists, reported back in the same CSV spelling the create and update
+// bodies use. The client re-hydrates its Sandbox from whatever this response
+// carries (processSandboxDto), so a field omitted here is not merely absent —
+// it OVERWRITES the caller's own value with undefined the moment they call
+// updateNetworkSettings, making a policy that is enforced look unset.
+//
+// Reads the tenant-owned half only: the derived org-secret domains are in force
+// but were never authored by the caller, and echoing them here would invite a
+// read-modify-write to freeze them into tenant policy.
+function networkLists(sbx: DaytonaSandboxView): { networkAllowList?: string; domainAllowList?: string } {
+  let p: ReturnType<typeof storedPolicy>;
+  try {
+    p = storedPolicy({ metadata: sbx.metadata });
+  } catch {
+    return {};   // unreadable policy — same reasoning as isNetworkBlockAll
+  }
+  if (!p) return {};
+  const cidrs = (p.allow ?? []).join(',');
+  const domains = (p.domains ?? []).join(',');
+  return {
+    ...(cidrs ? { networkAllowList: cidrs } : {}),
+    ...(domains ? { domainAllowList: domains } : {}),
+  };
+}
+
 /** Everything in a Platinum guest runs as root: the in-VM agent is PID 1 and
  *  never drops privileges (hosts/invm-agent), and neither the sandbox row nor
  *  the template records a guest user to source this from. Genuinely constant,
@@ -212,6 +237,7 @@ export function toDaytonaSandbox(
     memory: sbx.ramMb != null ? Math.round(sbx.ramMb / 1024) : 0,
     disk: sbx.diskGb ?? 0,
     networkBlockAll: isNetworkBlockAll(sbx),
+    ...networkLists(sbx),
     autoStopInterval: sbx.autoStopMinutes ?? 0,
     autoArchiveInterval: sbx.autoArchiveDays != null ? sbx.autoArchiveDays * 1440 : 0,
     autoDeleteInterval: sbx.autoDeleteDays != null ? sbx.autoDeleteDays * 1440 : -1,
