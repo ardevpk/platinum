@@ -14,8 +14,33 @@ import type { AuthCtx, NeutralFileEntry } from '../core/types';
 type Vars = { auth: AuthCtx };
 
 function err(status: number, message: string, code: string) { return { statusCode: status, message, code }; }
+
+// The client sorts errors into typed exception classes by code, so a code it
+// does not recognise falls through to the generic base error and a caller's
+// `catch (e instanceof <specific>Error)` never matches. Translate the codes with
+// a clean equivalent; anything else (sandbox_not_running, payload_too_large,
+// unsupported_feature, …) passes through UNCHANGED rather than being flattened
+// into a constant — a code we do not have a mapping for is still information.
+const VENDOR_CODES: Record<string, string> = {
+  path_not_found: 'FILE_NOT_FOUND',
+  permission_denied: 'FILE_ACCESS_DENIED',
+  invalid_file_path: 'INVALID_FILE_PATH',
+  file_read_failed: 'FILE_READ_FAILED',
+};
+function vendorCode(code: string | undefined, message: string): string {
+  if (!code) return 'error';
+  const mapped = VENDOR_CODES[code];
+  if (mapped) return mapped;
+  // Two cases the native layer leaves untagged, where the message is the only
+  // signal: a rejected path shares the generic `bad_request` code with unrelated
+  // 400s, and a guest EACCES arrives with no code at all.
+  if (code === 'bad_request' && /^path contains/i.test(message)) return 'INVALID_FILE_PATH';
+  if (/permission denied/i.test(message)) return 'FILE_ACCESS_DENIED';
+  return code;
+}
+
 function fail(c: any, e: unknown) {
-  if (e instanceof CompatError) return c.json(err(e.status, e.message, e.code ?? 'error'), e.status as any);
+  if (e instanceof CompatError) return c.json(err(e.status, e.message, vendorCode(e.code, e.message)), e.status as any);
   const status = (e as any)?.status ?? 500;
   return c.json(err(status, e instanceof Error ? e.message : String(e), 'internal'), status);
 }

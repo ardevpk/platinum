@@ -51,7 +51,8 @@ mock.module('../core/fileService', () => ({
     return b;
   },
   writeFile: async (_auth: any, _id: string, path: string, data: Uint8Array | string) => { writes.push({ path, data }); },
-  stat: async () => statEntry,
+  // An Error assigned to statEntry is thrown, so a test can drive the error path.
+  stat: async () => { if (statEntry instanceof Error) throw statEntry; return statEntry; },
   grep: async (_auth: any, _id: string, path: string, pattern: string) => { grepCalls.push({ path, pattern }); return grepLines; },
   find: async (_auth: any, _id: string, path: string, pattern: string) => { findCalls.push({ path, pattern }); return findMatches; },
   replaceInFiles: async (_auth: any, _id: string, o: { path: string; find: string; replace: string }) => {
@@ -407,6 +408,32 @@ describe('daytona toolbox move + permissions', () => {
     const noPath = await daytonaToolboxRoute.request('/sbx_1/files/permissions?mode=0644', { method: 'POST' });
     expect(noPath.status).toBe(400);
     expect(permCalls.length).toBe(1);
+  });
+});
+
+describe('daytona toolbox error codes', () => {
+  // The client sorts errors into typed exception classes by code, so a flattened
+  // code means `catch (e instanceof <specific>Error)` silently never matches.
+  it('translates the codes with a clean equivalent', async () => {
+    const cases: Array<[any, string]> = [
+      [new CompatError(404, 'no such file or directory', 'path_not_found'), 'FILE_NOT_FOUND'],
+      [new CompatError(400, "chmod: '/w/a': Permission denied", 'permission_denied'), 'FILE_ACCESS_DENIED'],
+      [new CompatError(400, 'path contains .. segment', 'bad_request'), 'INVALID_FILE_PATH'],
+      [new CompatError(400, 'source contains NUL byte', 'invalid_file_path'), 'INVALID_FILE_PATH'],
+      [new CompatError(404, 'is a directory', 'file_read_failed'), 'FILE_READ_FAILED'],
+    ];
+    for (const [thrown, expected] of cases) {
+      statEntry = thrown; // an Error here makes the fs.stat stub throw it
+      const res = await daytonaToolboxRoute.request('/sbx_1/files/info?path=/w/x');
+      expect(await res.json()).toMatchObject({ code: expected, statusCode: thrown.status });
+    }
+  });
+
+  it('passes a code it has no mapping for through unchanged', async () => {
+    statEntry = new CompatError(409, 'sandbox not running', 'sandbox_not_running');
+    const res = await daytonaToolboxRoute.request('/sbx_1/files/info?path=/w/x');
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ code: 'sandbox_not_running' });
   });
 });
 
