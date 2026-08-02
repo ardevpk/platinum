@@ -16,7 +16,6 @@ import { toDaytonaSandbox, toNeutralCreate, toNetworkPolicy } from './adapters';
 import type { AuthCtx } from '../core/types';
 import { decodeCursor, encodeCursor, pageSize, paginationFingerprint } from '../core/pagination';
 import { volumesEnabled } from '../../config';
-import { internalRequest } from '../core/dispatch';
 
 type Vars = { auth: AuthCtx };
 
@@ -180,12 +179,15 @@ async function assertVolumeMountsHonorable(auth: AuthCtx, volumes: unknown): Pro
 
     const mountPath = (e.mountPath ?? e.mount_path) as string | undefined;
     if (typeof mountPath !== 'string' || !mountPath.length || !id) continue;
-    const res = await internalRequest<any>(auth, 'GET', `/v1/volumes/${encodeURIComponent(id)}`);
-    // A missing/unreadable volume is the create's problem to report, not this
-    // check's — it fails the attach with its own error a moment later.
-    if (res.status >= 400) continue;
-    const actual = res.body?.mount_path;
-    if (typeof actual === 'string' && actual !== mountPath) {
+    // Queried against the volumes table, org-scoped. NOT through
+    // internalRequest: that dispatcher mounts only sandboxesRoute, so a
+    // `/v1/volumes/...` path never matches, always 404s, and a guard written on
+    // top of it passes every mismatch it was built to catch.
+    const actual = await svc.volumeMountPath(auth, id);
+    // Invisible volume (wrong org, deleted, nonexistent) — the create fails the
+    // attach with its own error, which is the better place to report it.
+    if (actual == null) continue;
+    if (actual !== mountPath) {
       throw new CompatError(
         501,
         `volume ${id}: mountPath "${mountPath}" cannot be honored — this volume is mounted at ` +

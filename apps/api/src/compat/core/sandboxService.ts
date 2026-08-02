@@ -7,7 +7,7 @@
 
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../../db/client';
-import { sandboxes } from '../../db/schema';
+import { sandboxes, volumes } from '../../db/schema';
 import { internalRequest } from './dispatch';
 import { toNeutralState } from './state';
 import type { AuthCtx, NeutralCreateSpec, NeutralSandbox } from './types';
@@ -30,6 +30,24 @@ export async function resolveFullId(auth: AuthCtx, idOrShort: string): Promise<s
   const [row] = await db.select({ id: sandboxes.id }).from(sandboxes).where(scope).limit(1);
   if (!row) throw new CompatError(404, 'sandbox not found', 'not_found');
   return row.id;
+}
+
+// The mount path a volume is actually mounted at, or null when this caller
+// cannot see the volume (wrong org, soft-deleted, or never existed — the create
+// that follows fails the attach with its own error, which is the better place
+// to report it).
+//
+// Read straight from the table rather than through internalRequest: the compat
+// dispatcher mounts ONLY sandboxesRoute, so a `/v1/volumes/...` path there never
+// matches a route and comes back 404 — a guard built on it silently passes
+// everything. Org-scoped exactly like resolveFullId, so this cannot be used to
+// probe another tenant's volumes.
+export async function volumeMountPath(auth: AuthCtx, volumeId: string): Promise<string | null> {
+  const scope = auth.role === 'admin'
+    ? sql`${volumes.id} = ${volumeId} and ${volumes.deletedAt} is null`
+    : sql`${volumes.id} = ${volumeId} and ${volumes.orgId} = ${auth.orgId} and ${volumes.deletedAt} is null`;
+  const [row] = await db.select({ mountPath: volumes.mountPath }).from(volumes).where(scope).limit(1);
+  return row?.mountPath ?? null;
 }
 
 // Map a raw Platinum sandbox row (create response OR GET row) to a NeutralSandbox.
