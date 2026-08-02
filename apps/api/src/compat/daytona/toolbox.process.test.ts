@@ -11,6 +11,10 @@
 
 import { describe, it, expect, mock } from 'bun:test';
 import { CompatError } from '../core/sandboxService';   // real class — fail() does instanceof
+// Captured before the mock below replaces the module. fileService imports
+// { exec, shellq } from execService, so a stub that omits shellq makes that
+// import fail to resolve at load time. Pass the real (pure) helper through.
+import { shellq } from '../core/execService';
 
 mock.module('../core/auth', () => ({
   authenticateCompat: async () => ({ role: 'org', orgId: 'org_test', apiKeyId: 'key_t', userId: 'usr_t' }),
@@ -33,6 +37,7 @@ mock.module('../core/execService', () => ({
     if (nextThrow) throw nextThrow;
     return nextResult;
   },
+  shellq,
 }));
 
 const { daytonaToolboxRoute } = await import('./toolbox');
