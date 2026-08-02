@@ -38,6 +38,7 @@ import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
 import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
 import { enqueueHostCommand } from './hostCommandPolicy';
+import { wakeHost } from './commandWake';
 import {
   BUILD_PRODUCING_OPS_SQL,
   BUILD_SECRET_PAYLOAD_FIELDS,
@@ -2693,6 +2694,9 @@ async function reconcileRestoringFailures(): Promise<void> {
           },
         }, tx);
       });
+      // POST-COMMIT WAKE: the enqueue above is inside the transaction, so
+      // enqueueHostCommand stays silent (the row is invisible until COMMIT). Signal here.
+      wakeHost(sched.hostId);
     } catch (e: any) {
       console.warn(`[reconciler] restore-retry for ${row.id} failed: ${e?.message ?? e}`);
       continue;
@@ -2838,6 +2842,9 @@ async function reconcileFailedColdBoots(): Promise<void> {
           },
         }, tx);
       });
+      // POST-COMMIT WAKE: the enqueue above runs inside the transaction, so
+      // enqueueHostCommand stays silent (row invisible until COMMIT). Signal here.
+      wakeHost(sched.hostId);
     } catch (e: any) {
       console.warn(`[reconciler] boot-retry for ${row.id} failed: ${e?.message ?? e}`);
       continue;
@@ -3092,6 +3099,9 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
         reenqueued = true;
       });
       if (!reenqueued) continue;
+      // POST-COMMIT WAKE: the enqueue above runs inside the transaction, so
+      // enqueueHostCommand stays silent (row invisible until COMMIT). Signal here.
+      wakeHost(host.id);
       const attempt = attemptsSoFar + 1;
       recordHostEvent({
         hostId: host.id,
