@@ -348,14 +348,18 @@ describe('POST / create gate', () => {
     expect(createSpecs.length).toBe(0);
   });
 
+  // The egress mapping lives in adapters.toNeutralCreate; the fold in router.ts
+  // only fires if that mapper ever stops carrying these fields. Both spellings
+  // are equivalent to native: normalizeNetwork turns allow_internet_access:false
+  // into deny_out ['0.0.0.0/0'] itself (api/network.ts), so a default-deny can be
+  // expressed either way. These assert the shape actually sent today.
   it('networkBlockAll reaches the create as a default-deny policy', async () => {
     const res = await post('/', { snapshot: 'pt-base', networkBlockAll: true });
     expect(res.status).toBe(200);
     expect(createSpecs.length).toBe(1);
     // Accepting the field and then booting an OPEN box is the one outcome this
     // must never produce.
-    expect(createSpecs[0].allowInternetAccess).toBe(false);
-    expect(createSpecs[0].network).toEqual({ allow_out: [] });
+    expect(createSpecs[0].network).toEqual({ deny_out: ['0.0.0.0/0'] });
   });
 
   it('the allow lists reach the create, CIDRs and domains together', async () => {
@@ -364,15 +368,17 @@ describe('POST / create gate', () => {
       networkAllowList: '10.0.0.0/8,192.168.0.0/16',
       domainAllowList: 'example.com, api.example.com',
     });
-    expect(createSpecs[0].allowInternetAccess).toBe(false);
+    // Domains in allow_out are only legal alongside a deny-all; native rejects
+    // the pair otherwise, so deny_out must ride along.
     expect(createSpecs[0].network).toEqual({
       allow_out: ['10.0.0.0/8', '192.168.0.0/16', 'example.com', 'api.example.com'],
+      deny_out: ['0.0.0.0/0'],
     });
   });
 
   it('networkBlockAll wins over an allow list rather than widening itself', async () => {
     await post('/', { snapshot: 'pt-base', networkBlockAll: true, domainAllowList: 'example.com' });
-    expect(createSpecs[0].network).toEqual({ allow_out: [] });
+    expect(createSpecs[0].network).toEqual({ deny_out: ['0.0.0.0/0'] });
   });
 
   it('a create with no egress fields is left unrestricted', async () => {
