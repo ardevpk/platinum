@@ -62,6 +62,62 @@ const ORPHAN_CMD_AGE_MS = 10 * 60 * 1000;
 // and reconcileWedgedTemplateBuilds (§1.55, the template.build_* analogue) —
 // one named constant, one grace period, no drift between the two.
 const HOST_LOST_GRACE_MS = 10 * 60 * 1000;
+// How long after creation a running sandbox waits for its FIRST off-host backup.
+//
+// THE INCIDENT (node-2, hard reset): 10 running sandboxes died with the host and
+// only 4 were restorable. The rest had never been backed up — not because backup
+// was off, but because the due-predicate was
+//
+//     COALESCE(last_backup_at, created_at) < NOW() - backup_interval_min
+//
+// which makes a brand-new sandbox wait a FULL interval (default 60 min) for its
+// first copy. For that hour the host's local disk is the only copy in existence,
+// so any host loss is unrecoverable data loss, and the sandboxes MOST likely to
+// be lost are the newest ones. The steady-state interval is a tuning knob; the
+// first copy is a durability floor, so it is deliberately not the same number.
+export const FIRST_BACKUP_AFTER_MIN = 3;
+
+/**
+ * Claim the sandboxes due for a backup this cycle, flipping them to
+ * backup_state='pending' so the next cycle can't claim them twice.
+ *
+ * Two rules beyond "is it due":
+ *   • at most ONE per host — backups are tar+S3 and starting 25 at once
+ *     saturates the NIC (see the 2026-07-21 archive storm). DISTINCT ON (host_id)
+ *     plus the pending/in_progress exclusion caps it at one IN FLIGHT per host.
+ *   • never-backed-up sandboxes are claimed FIRST. The old ordering sorted on
+ *     COALESCE(last_backup_at, created_at), which ranks a sandbox that has NO
+ *     copy anywhere (recent created_at) BELOW one that already has an hour-old
+ *     copy — exactly backwards, since only the former is destroyed by host loss.
+ *
+ * Exported so the integration test drives the real query rather than a copy of
+ * it that can silently drift back to the broken predicate.
+ */
+export async function claimDueBackups(): Promise<{ id: string; host_id: string }[]> {
+  const rows = await db.execute(sql`
+    WITH due AS (
+      SELECT DISTINCT ON (host_id) id, host_id
+        FROM ${sandboxes}
+       WHERE state = 'running'
+         AND backup_interval_min > 0
+         AND COALESCE(backup_state, 'none') NOT IN ('pending','in_progress')
+         AND host_id IS NOT NULL
+         AND deleted_at IS NULL
+         AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
+         AND EXISTS (SELECT 1 FROM ${hosts} rh WHERE rh.id = host_id AND ${regionScope(sql`rh.region`)})
+         AND (CASE WHEN last_backup_at IS NULL
+                   THEN created_at     < NOW() - make_interval(mins => ${FIRST_BACKUP_AFTER_MIN})
+                   ELSE last_backup_at < NOW() - (backup_interval_min || ' minutes')::INTERVAL
+              END)
+       ORDER BY host_id, (last_backup_at IS NOT NULL), COALESCE(last_backup_at, created_at) ASC
+    )
+    UPDATE ${sandboxes} SET backup_state = 'pending'
+     WHERE id IN (SELECT id FROM due)
+    RETURNING id, host_id
+  `);
+  return rows as any[];
+}
+
 const CREATE_OPS_SQL = sql`('sandbox.create','sandbox.restore_clone','sandbox.restore_from_backup','sandbox.fork')`;
 const TERMINAL_STATUS_SQL = sql`('done','failed','timeout','cancelled')`;
 // 'sandbox.clone' covers /clone and /fork: both insert a NEW sandbox row in
@@ -407,6 +463,12 @@ async function cycle(): Promise<void> {
       console.log(`[reconciler] auto-failover ${sbxId}: NO BACKUP — flipped to failed-start`);
     }
   }
+
+  // 1.52) The other half of §1.5: a host that hard-resets and comes BACK never
+  // becomes 'lost', so its sandboxes are phantom-reaped rather than failed over.
+  // See restorePhantomReaped().
+  try { await restorePhantomReaped(); }
+  catch (e: any) { console.warn(`[reconciler] phantom-restore err: ${e.message}`); }
 
   // 1.55) TEMPLATE-BUILD host-loss reaper — the §1.5 pattern above, but for
   // host_commands rather than sandboxes. See reconcileWedgedTemplateBuilds()
@@ -1468,35 +1530,8 @@ async function cycle(): Promise<void> {
     }
   }
 
-  // 3.6) Continuous backup of running sandboxes.
-  //
-  // Scan running sandboxes whose backup_interval_min > 0 and whose
-  // last_backup_at is older than the interval. Mark backup_state=pending
-  // and queue sandbox.backup. The orthogonal backup_state column means
-  // we don't disturb the lifecycle (sandbox stays 'running'); the cron
-  // doesn't pick the same row twice while a backup is in flight.
-  //
-  // Per-host cap: at most ONE backup in flight per host per cycle —
-  // backups are heavy (tar+S3 upload) and starting 25 of them at once
-  // would saturate the NIC. distinctOn(host_id) handles this.
-  const backupRows = await db.execute(sql`
-    WITH due AS (
-      SELECT DISTINCT ON (host_id) id, host_id
-        FROM ${sandboxes}
-       WHERE state = 'running'
-         AND backup_interval_min > 0
-         AND COALESCE(backup_state, 'none') NOT IN ('pending','in_progress')
-         AND host_id IS NOT NULL
-         AND deleted_at IS NULL
-         AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
-         AND EXISTS (SELECT 1 FROM ${hosts} rh WHERE rh.id = host_id AND ${regionScope(sql`rh.region`)})
-         AND COALESCE(last_backup_at, created_at) < NOW() - (backup_interval_min || ' minutes')::INTERVAL
-       ORDER BY host_id, COALESCE(last_backup_at, created_at) ASC
-    )
-    UPDATE ${sandboxes} SET backup_state = 'pending'
-     WHERE id IN (SELECT id FROM due)
-    RETURNING id, host_id
-  `);
+  // 3.6) Continuous backup of running sandboxes. See claimDueBackups().
+  const backupRows = await claimDueBackups();
   for (const row of (backupRows as any[])) {
     await enqueueHostCommand({
       hostId: row.host_id, sandboxId: row.id, op: 'sandbox.backup',
@@ -2064,6 +2099,124 @@ async function reconcileProvisioningRows(): Promise<void> {
 //   for > 3 min) gate that backstop so we never race an in-flight stateUpdate
 //   or a transient CP↔host blip.
 // Exported for the live restore-reaper repro harness (verify/restore-reaper-repro.ts).
+/** How long after the reap a phantom stays eligible for automatic restore. */
+const PHANTOM_RESTORE_WINDOW_MS = 60 * 60_000;
+
+/**
+ * Restore phantom-reaped sandboxes that have a usable backup.
+ *
+ * THE GAP (node-2, 2026-08-01). §1.5 above already restores a sandbox from S3
+ * when its host is lost — but it is gated on `h.state = 'lost'` AND no heartbeat
+ * for HOST_LOST_GRACE_MS. A host that HARD-RESETS and comes back healthy never
+ * satisfies that: it re-heartbeats within seconds, reports an ownedSandboxes list
+ * that no longer contains its VMs, and the phantom reaper (hosts.ts) flips those
+ * rows to 'failed-start'. The host is fine, so §1.5 never looks at them.
+ *
+ * The rows then sit in 'failed-start' indefinitely — with complete, minutes-old
+ * backups sitting in S3 — until a human notices. On 2026-08-01 what noticed them
+ * first was an admin clicking "Clear failed", which tombstoned 10 sandboxes
+ * across 4 orgs; four were restorable and one had been running for a week.
+ *
+ * So the recovery no longer waits for a human. A reaped sandbox whose backup is
+ * fresh enough to restore gets restored, on the same staleness rule §1.5 uses:
+ * an old backup is silently-wrong data, and quietly reviving one is worse than
+ * leaving the row for an operator (the sweep now keeps it either way).
+ *
+ * Restore is attempted ONCE per reap — `metadata.autoRestoredAt` fences it — so
+ * a sandbox whose restore keeps failing can't spin the fleet. A later reap
+ * re-arms it, because the fence is compared against the CURRENT stopped_at.
+ */
+export async function restorePhantomReaped(): Promise<void> {
+  const BACKUP_STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
+  const rows = await db.execute(sql`
+    SELECT s.id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region,
+           s.backup_s3_key, s.last_backup_at, s.backup_interval_min, s.stopped_at
+      FROM ${sandboxes} s
+     WHERE s.state = 'failed-start'
+       AND s.deleted_at IS NULL
+       AND s.backup_state = 'completed'
+       AND s.backup_s3_key IS NOT NULL
+       AND s.last_backup_at IS NOT NULL
+       -- The reaper's own marker. Scoped to it on purpose: a boot that FAILED is
+       -- not a healthy box that lost its host, and restoring one would loop.
+       AND s.error_message LIKE 'reaped: VM not in host ownedSandboxes%'
+       AND s.stopped_at > NOW() - (${PHANTOM_RESTORE_WINDOW_MS / 1000} || ' seconds')::INTERVAL
+       -- One attempt per reap: re-armed when a later reap moves stopped_at.
+       AND (s.metadata->>'autoRestoredAt' IS NULL
+            OR (s.metadata->>'autoRestoredAt')::timestamptz < s.stopped_at)
+       AND EXISTS (SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)})
+     LIMIT 20
+  `);
+
+  for (const row of (rows as any[])) {
+    const sbxId = row.id as string;
+    // Same staleness rule as §1.5. interval = 0 (one-shot backup) has no
+    // staleness concept — that backup was taken deliberately, so honour it.
+    if (row.backup_interval_min > 0) {
+      const ageMs = Date.now() - new Date(row.last_backup_at).getTime();
+      if (ageMs > row.backup_interval_min * 60_000 * BACKUP_STALE_MULTIPLIER) {
+        console.log(`[reconciler] phantom-restore ${sbxId}: backup ${Math.floor(ageMs / 60_000)} min stale — leaving for an operator`);
+        continue;
+      }
+    }
+    const { schedule } = await import('./scheduler');
+    const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
+    const sched = await schedule({
+      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      region: normalizeToPublicRegion(row.region) ?? undefined,
+      minSecretPolicyV,
+    });
+    if (!sched) {
+      console.warn(`[reconciler] phantom-restore ${sbxId}: no capacity — will retry`);
+      continue;
+    }
+    const { templates: tpl } = await import('./db/schema');
+    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+    if (!tplRow) {
+      console.warn(`[reconciler] phantom-restore ${sbxId}: template ${row.template_id} missing — skipping`);
+      continue;
+    }
+    // Stamp the fence and claim the row in ONE statement, re-checking the state
+    // we selected on. Two CPs (or a cycle overlapping itself) would otherwise
+    // both schedule the same sandbox and race two restores onto two hosts.
+    const claimed = await db.execute(sql`
+      UPDATE ${sandboxes}
+         SET state = 'restoring',
+             prev_host_id = host_id,
+             host_id = ${sched.hostId},
+             vsock_cid = ${sched.vsockCid},
+             internal_ip = NULL,
+             error_message = NULL,
+             metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('autoRestoredAt', NOW())
+       WHERE id = ${sbxId}
+         AND state = 'failed-start'
+         AND deleted_at IS NULL
+      RETURNING id
+    `);
+    if (!(claimed as any[]).length) continue;   // someone else got it
+
+    await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+    await enqueueHostCommand({
+      hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
+      payload: {
+        sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
+        cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+        kernelPath: (tplRow as any).kernelPath,
+      },
+    });
+    const { recordHostEvent } = await import('./hostEvents');
+    recordHostEvent({
+      hostId: sched.hostId,
+      sandboxId: sbxId,
+      kind: 'restore_retry',
+      severity: 'warn',
+      message: `phantom-reaped sandbox auto-restored from backup (${row.host_id} → ${sched.hostId})`,
+      context: { prevHostId: row.host_id, lastBackupAt: row.last_backup_at },
+    });
+    console.log(`[reconciler] phantom-restore ${sbxId}: ${row.host_id} → ${sched.hostId} via S3 backup`);
+  }
+}
+
 // Auto-archive sweep: stopped for auto_archive_days → queue sandbox.archive.
 // Extracted from cycle() for the same reason enforceIdleStop() was — the fence
 // that matters here is a SQL predicate (the per-host cap), and a source-only
