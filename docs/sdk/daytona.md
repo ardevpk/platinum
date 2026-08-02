@@ -73,14 +73,14 @@ The machine-readable version lives in `packages/compat-matrix.json`.
 
 | Capability | Status | Notes |
 |---|---|---|
-| List, read, write, stat, mkdir, delete | Supported | `info` reports the real `owner` and `group` |
+| List, read, write, stat, mkdir, delete | Supported | `info` returns `owner` and `group` as empty strings: the guest reports no uid/gid, and `""` means unknown rather than asserting `root` |
 | Upload | Supported | Both the original and the `upload-v2` multipart shapes |
 | Bulk upload / bulk download | Supported | A bulk download takes up to 64 paths and 128 MiB |
 | Move / rename | Supported | |
 | Permissions | Supported | |
 | Find | Supported | Searches file **contents** and returns matches with line numbers |
 | Search | Supported | Searches file **names** by glob and returns `{ files: [] }` |
-| Replace | Supported | Literal replace across the listed files |
+| Replace | Supported | The pattern is a **regular expression**, not a literal, matching the vendor contract. A path that does not exist is reported as a per-file failure |
 | Git, LSP, GUI automation | Unsupported | No platform capability at any layer |
 
 > **`find` and `search` are not interchangeable.** `find` greps contents; `search` globs filenames. Calling the wrong one returns an empty result rather than an error.

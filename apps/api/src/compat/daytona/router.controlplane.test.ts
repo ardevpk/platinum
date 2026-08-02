@@ -448,6 +448,33 @@ describe('POST / create gate', () => {
     expect(createSpecs[0].volumeIds).toEqual(['vol_1', 'vol_2']);
   });
 
+  // A mount carries three fields and only the id survives the mapping. Silently
+  // dropping the other two is the failure mode this whole change set exists to
+  // remove: the caller asks for a narrowed, relocated mount and gets a 200 for
+  // a whole-volume mount somewhere else.
+  it('501s a subpath mount instead of mounting the whole volume', async () => {
+    volumesOn = true;
+    const res = await post('/', {
+      snapshot: 'pt-base',
+      volumes: [{ volumeId: 'vol_1', mountPath: '/mnt/data', subpath: 'tenant-a' }],
+    });
+    expect(res.status).toBe(501);
+    const b: any = await res.json();
+    expect(b.message).toContain('subpath');
+    expect(b.message).toContain('tenant-a');
+    // The isolation request must not be downgraded into a wider mount.
+    expect(createSpecs.length).toBe(0);
+  });
+
+  it('accepts the snake_case spelling of subpath too', async () => {
+    volumesOn = true;
+    const res = await post('/', {
+      snapshot: 'pt-base', volumes: [{ volumeId: 'vol_1', sub_path: 'x' }],
+    });
+    expect(res.status).toBe(501);
+    expect(createSpecs.length).toBe(0);
+  });
+
   it('an empty volumes array is not a volumes request', async () => {
     volumesOn = false;
     const res = await post('/', { snapshot: 'pt-base', volumes: [] });

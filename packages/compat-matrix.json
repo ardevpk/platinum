@@ -72,7 +72,9 @@
         { "operation": "sandbox.setAutoArchiveInterval", "reason": "minute values round up to Platinum day granularity" },
         { "operation": "sandbox.setAutoDeleteInterval", "reason": "minute values round up to Platinum day granularity" },
         { "operation": "process.executeCommand", "reason": "`result` is the combined stdout+stderr delivered after the command exits, not streamed; `artifacts.charts` is always empty" },
-        { "operation": "process.codeRun", "reason": "`result` is the combined stdout+stderr delivered after the snippet exits; `artifacts.charts` is always empty — no chart artifact is ever extracted" },
+        { "operation": "process.codeRun", "reason": "`result` is the combined stdout+stderr delivered after the snippet exits; `artifacts.charts` is always empty — no chart artifact is ever extracted. `python` and `javascript` run; `typescript` is refused with 501 because no TypeScript runtime exists in the run-code set and executing it as JavaScript would fail on the first type annotation" },
+        { "operation": "files.replace", "reason": "the pattern is a regular expression, matching the vendor contract; a path that does not exist is a per-file failure rather than a silent success" },
+        { "operation": "volumes.attach", "reason": "only the volume id is honored. `subpath` is refused: a volume attaches whole, so a narrowed mount cannot be enforced and honoring the id alone would expose everything the volume holds. `mountPath` is refused when it disagrees with the volume's own mount path, which is fixed at volume-create time" },
         { "operation": "files.bulkDownload", "reason": "capped at 64 paths and 128 MiB per request; a batch over either cap is refused rather than truncated" }
       ],
       "unsupported": [
