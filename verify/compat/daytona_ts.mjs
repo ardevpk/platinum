@@ -15,6 +15,10 @@
 import { Daytona } from '@daytona/sdk';
 
 const API = (process.env.DAYTONA_API_URL ?? '').replace(/\/+$/, '');
+// The /v1 root. Fixtures the compatibility surface does not expose (volumes)
+// have to be created natively; hanging /v1/... off API would address
+// /api/daytona/v1/... — a 404 that silently downgrades those checks to skips.
+const NATIVE_API = (process.env.PT_NATIVE_API_URL ?? '').replace(/\/+$/, '');
 const KEY = process.env.DAYTONA_API_KEY ?? '';
 
 const results = [];
@@ -41,7 +45,16 @@ async function viaSdk(op, owner, method, fn) {
  * Every call is bounded — a wedged control plane must fail the run, not hang it.
  */
 async function api(method, path, init = {}) {
-  const res = await fetch(`${API}${path}`, {
+  return request(API, method, path, init);
+}
+
+/** Same, against the native /v1 root — see NATIVE_API. */
+async function nativeApi(method, path, init = {}) {
+  return request(NATIVE_API, method, path, init);
+}
+
+async function request(base, method, path, init = {}) {
+  const res = await fetch(`${base}${path}`, {
     method,
     headers: { authorization: `Bearer ${KEY}`, ...(init.body ? { 'content-type': 'application/json' } : {}), ...(init.headers ?? {}) },
     body: init.raw ?? (init.body ? JSON.stringify(init.body) : undefined),
@@ -144,9 +157,14 @@ async function checkCodeLanguages() {
  */
 async function checkVolumeMounts() {
   const snapshot = process.env.PT_TEMPLATE ?? 'pt-base';
-  const vol = await api('POST', '/v1/volumes', { body: { size_gb: 1, mount_path: '/mnt/data' } });
-  if (vol.status === 404) return warn('volumes.subpath refused', 'volumes are not enabled on this deployment');
-  if (vol.status >= 300) return warn('volumes.subpath refused', `volume create → ${vol.status}`);
+  if (!NATIVE_API) {
+    // Loud, because the alternative is a silent skip of a data-loss guard.
+    return warn('volumes mount guards', 'PT_NATIVE_API_URL unset — cannot create the volume fixture');
+  }
+  // Native: the compatibility surface has no volume-management endpoints.
+  const vol = await nativeApi('POST', '/v1/volumes', { body: { size_gb: 1, mount_path: '/mnt/data' } });
+  if (vol.status === 404) return warn('volumes mount guards', 'volumes are not enabled on this deployment');
+  if (vol.status >= 300) return warn('volumes mount guards', `volume create → ${vol.status} ${JSON.stringify(vol.body)}`);
   const volumeId = vol.body?.id;
   try {
     for (const [label, mount] of [
@@ -162,7 +180,7 @@ async function checkVolumeMounts() {
       }
     }
   } finally {
-    try { await api('DELETE', `/v1/volumes/${volumeId}`); } catch { /* best effort */ }
+    try { await nativeApi('DELETE', `/v1/volumes/${volumeId}`); } catch { /* best effort */ }
   }
 }
 

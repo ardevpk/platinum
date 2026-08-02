@@ -37,6 +37,7 @@ function neutral(over: Partial<NeutralSandbox> = {}): NeutralSandbox {
 
 // ── stubs ──────────────────────────────────────────────────────────────────
 let volumesOn = false;
+let volumeMountPaths: Record<string, string> = {};
 let forkResult: NeutralSandbox;
 let forkCalls: string[] = [];
 let forkThrow: unknown = null;
@@ -83,6 +84,9 @@ mock.module('../core/sandboxService', () => ({
   // network-settings answers with the Sandbox the client re-hydrates from
   // (processSandboxDto), not the policy, so the handler re-reads the row.
   getSandbox: async (_a: any, id: string) => neutral({ id }),
+  // Stands in for the org-scoped volumes-table read. Returning null models a
+  // volume this caller cannot see.
+  volumeMountPath: async (_a: any, volumeId: string) => volumeMountPaths[volumeId] ?? null,
 }));
 
 mock.module('../core/auth', () => ({
@@ -101,6 +105,7 @@ const post = (path: string, body?: unknown) =>
 
 beforeEach(() => {
   volumesOn = false;
+  volumeMountPaths = {};
   forkResult = neutral({ id: 'fork1', state: 'starting' });
   forkCalls = []; forkThrow = null; renameCalls = []; renameThrow = null;
   archiveCalls = []; archiveThrow = null; timerCalls = [];
@@ -473,6 +478,44 @@ describe('POST / create gate', () => {
     });
     expect(res.status).toBe(501);
     expect(createSpecs.length).toBe(0);
+  });
+
+  // The mountPath half needs a volume the lookup can actually SEE. The first
+  // version of this guard asked the compat dispatcher for /v1/volumes/:id, which
+  // mounts only sandboxesRoute — so every lookup 404'd, the not-visible branch
+  // swallowed it, and the guard passed every mismatch it existed to catch. A
+  // test that never resolves a volume cannot tell the two apart.
+  it('501s a mountPath that disagrees with where the volume is actually mounted', async () => {
+    volumesOn = true;
+    volumeMountPaths = { vol_1: '/mnt/data' };
+    const res = await post('/', {
+      snapshot: 'pt-base', volumes: [{ volumeId: 'vol_1', mountPath: '/somewhere/else' }],
+    });
+    expect(res.status).toBe(501);
+    const b: any = await res.json();
+    expect(b.message).toContain('/somewhere/else');
+    expect(b.message).toContain('/mnt/data');       // names where it really is
+    expect(createSpecs.length).toBe(0);             // writes must not land on overlay
+  });
+
+  it('accepts a mountPath that agrees, since the client always sends one', async () => {
+    volumesOn = true;
+    volumeMountPaths = { vol_1: '/mnt/data' };
+    const res = await post('/', {
+      snapshot: 'pt-base', volumes: [{ volumeId: 'vol_1', mountPath: '/mnt/data' }],
+    });
+    expect(res.status).toBe(200);
+    expect(createSpecs[0].volumeIds).toEqual(['vol_1']);
+  });
+
+  it('leaves an invisible volume to the create to reject', async () => {
+    volumesOn = true;
+    volumeMountPaths = {};        // wrong org / deleted / never existed
+    const res = await post('/', {
+      snapshot: 'pt-base', volumes: [{ volumeId: 'vol_gone', mountPath: '/mnt/data' }],
+    });
+    expect(res.status).toBe(200); // the attach fails downstream with its own error
+    expect(createSpecs[0].volumeIds).toEqual(['vol_gone']);
   });
 
   it('an empty volumes array is not a volumes request', async () => {
