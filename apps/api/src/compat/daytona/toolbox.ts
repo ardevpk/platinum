@@ -598,6 +598,23 @@ daytonaToolboxRoute.post('/:id/files/replace', async (c) => {
     const unique = [...new Set(b.files as string[])];
     const results = await mapBounded(unique, REPLACE_CONCURRENCY, async (file) => {
       if (Date.now() > deadline) return { file, success: false, error: 'replace batch deadline exceeded' };
+      // Existence has to be established here, because the native pipeline
+      // cannot report it. `find <path> … | xargs -r sed` runs sed zero times
+      // when the path does not exist, and an unrun sed is indistinguishable
+      // from a clean pass: exit 0, no output. Without this stat a typo'd path
+      // came back success:true having edited nothing at all.
+      //
+      // Kept OUT of the shared failure tally below: "this file is missing" is a
+      // per-file answer, whereas that tally exists to convert a whole-request
+      // fault (gone sandbox, revoked scope) into a real status. A batch of
+      // entirely missing paths must still answer 200 with N per-file failures.
+      try {
+        await fs.stat(auth, id, file);
+      } catch (e) {
+        const missing = e instanceof CompatError && e.status === 404;
+        if (!missing) throw e;
+        return { file, success: false, error: 'file not found' };
+      }
       try {
         const r = await fs.replaceInFiles(auth, id, { path: file, find: b.pattern, replace: newValue });
         // The native route runs sed with `2>&1`, so its diagnostics arrive on
