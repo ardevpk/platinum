@@ -80,6 +80,9 @@ mock.module('../core/sandboxService', () => ({
   getNetwork: async () => networkGetBody,
   updateNetwork: async (_a: any, _id: string, body: unknown) => { networkPostBodies.push(body); return { ok: true }; },
   getMetrics: async () => metricsBody,
+  // network-settings answers with the Sandbox the client re-hydrates from
+  // (processSandboxDto), not the policy, so the handler re-reads the row.
+  getSandbox: async (_a: any, id: string) => neutral({ id }),
 }));
 
 mock.module('../core/auth', () => ({
@@ -268,6 +271,38 @@ describe('/:id/network-settings', () => {
     }]);
   });
 
+  // The regression this route existed to cause. The client sends three flat
+  // vendor fields; native knows none of them, normalizeNetwork returns null for
+  // "nothing to apply", and the native handler's `?? policyFromLegacy('allow',
+  // [])` then REPLACED the policy with an unrestricted one. A lockdown call
+  // opened the sandbox and answered 200.
+  it('POST translates networkBlockAll into a real deny-all, never an empty body', async () => {
+    const res = await post('/abc123/network-settings', { networkBlockAll: true });
+    expect(res.status).toBe(200);
+    expect(networkPostBodies).toEqual([{ network: { deny_out: ['0.0.0.0/0'] } }]);
+    // The precise failure mode: nothing that normalizes to "no policy".
+    expect(networkPostBodies[0]).not.toEqual({});
+    expect((networkPostBodies[0] as any).network).not.toEqual({});
+  });
+
+  it('POST translates the vendor allow lists, with the deny-all they imply', async () => {
+    await post('/abc123/network-settings', {
+      networkAllowList: '10.0.0.0/8', domainAllowList: 'api.example.com',
+    });
+    expect(networkPostBodies).toEqual([{
+      network: { allow_out: ['10.0.0.0/8', 'api.example.com'], deny_out: ['0.0.0.0/0'] },
+    }]);
+  });
+
+  it('POST answers with a Sandbox, which is what the client re-hydrates from', async () => {
+    const res = await post('/abc123/network-settings', { networkBlockAll: true });
+    const b: any = await res.json();
+    // processSandboxDto() reads an id off the response; a policy object has none.
+    expect(b.id).toBe('abc123');
+    expect(b.state).toBeDefined();
+    expect(b.allow_out).toBeUndefined();
+  });
+
   it('POST leaves an already-wrapped body alone', async () => {
     await post('/abc123/network-settings', { allow_internet_access: false, network: { allow_out: ['a.example.com'] } });
     expect(networkPostBodies).toEqual([{ allow_internet_access: false, network: { allow_out: ['a.example.com'] } }]);
@@ -285,41 +320,54 @@ describe('/:id/network-settings', () => {
 });
 
 // ── telemetry/metrics ──────────────────────────────────────────────────────
-describe('GET /:id/telemetry/metrics', () => {
-  it('does not throw before the first heartbeat sample — usage stays null, not 0', async () => {
-    metricsBody = {
-      ts: '2026-08-01T00:00:00.000Z', state: 'running',
-      cpu_count: 2, mem_total_mb: 2048, disk_total_gb: 10, gpus: 0,
-      created_at: '2026-08-01T00:00:00.000Z', started_at: null, last_activity_at: null, age_seconds: 3,
-      cpu_pct: null, mem_used_mb: null, disk_used_mb: null,
-    };
-    const res = await daytonaCompatRoute.request('/abc123/telemetry/metrics');
-    expect(res.status).toBe(200);
-    const b: any = await res.json();
-    expect(b.sandboxId).toBe('abc123');
-    expect(b.state).toBe('started');     // native `running` → the vendor's word
-    expect(b.cpu).toBe(2);
-    expect(b.memory).toBe(2);            // 2048 MiB → 2 GiB, the Sandbox model's unit
-    expect(b.disk).toBe(10);
-    expect(b.cpuUsagePct).toBeNull();
-    expect(b.memoryUsageBytes).toBeNull();
-    expect(b.memoryUsagePct).toBeNull();
-    expect(b.diskUsageBytes).toBeNull();
-    expect(b.memoryTotalBytes).toBe(2048 * 1024 * 1024);
-  });
+// The client pivots this by metric NAME and ignores everything else, so the
+// names below are the contract — a flat object of the same numbers pivots to an
+// empty metrics array and the caller sees no error at all.
+const seriesOf = (b: any) =>
+  Object.fromEntries((b.series ?? []).map((s: any) => [s.metricName, s.dataPoints?.[0]?.value]));
 
-  it('computes usage once a sample has landed', async () => {
+describe('GET /:id/telemetry/metrics', () => {
+  it('answers a MetricsResponse series, not a flat object', async () => {
     metricsBody = {
       ts: '2026-08-01T00:00:00.000Z', state: 'running',
       cpu_count: 2, mem_total_mb: 2048, disk_total_gb: 10, gpus: 0,
       cpu_pct: 12.5, mem_used_mb: 512, disk_used_mb: 1024, age_seconds: 90,
     };
+    const res = await daytonaCompatRoute.request('/abc123/telemetry/metrics');
+    expect(res.status).toBe(200);
+    const b: any = await res.json();
+    expect(Array.isArray(b.series)).toBe(true);
+    const s = seriesOf(b);
+    expect(s['daytona.sandbox.cpu.limit']).toBe(2);
+    expect(s['daytona.sandbox.cpu.utilization']).toBe(12.5);
+    expect(s['daytona.sandbox.memory.limit']).toBe(2048 * 1024 * 1024);
+    expect(s['daytona.sandbox.memory.usage']).toBe(512 * 1024 * 1024);
+    expect(s['daytona.sandbox.filesystem.total']).toBe(10 * 1024 * 1024 * 1024);
+    expect(s['daytona.sandbox.filesystem.usage']).toBe(1024 * 1024 * 1024);
+  });
+
+  it('every point carries the sample timestamp the client buckets on', async () => {
+    metricsBody = { ts: '2026-08-01T00:00:00.000Z', state: 'running', cpu_count: 2, cpu_pct: 1 };
     const b: any = await (await daytonaCompatRoute.request('/abc123/telemetry/metrics')).json();
-    expect(b.cpuUsagePct).toBe(12.5);
-    expect(b.memoryUsageBytes).toBe(512 * 1024 * 1024);
-    expect(b.memoryUsagePct).toBe(25);
-    expect(b.diskUsageBytes).toBe(1024 * 1024 * 1024);
-    expect(b.diskTotalBytes).toBe(10 * 1024 * 1024 * 1024);
+    for (const s of b.series) {
+      expect(s.dataPoints.length).toBe(1);
+      expect(s.dataPoints[0].timestamp).toBe('2026-08-01T00:00:00.000Z');
+    }
+  });
+
+  it('OMITS an unsampled metric rather than zero-filling it', async () => {
+    // The client coalesces a missing field with `?? 0`, so emitting a 0 here
+    // would render a busy sandbox as idle for the ~30s before the first sample.
+    metricsBody = {
+      ts: '2026-08-01T00:00:00.000Z', state: 'running',
+      cpu_count: 2, mem_total_mb: 2048, disk_total_gb: 10,
+      cpu_pct: null, mem_used_mb: null, disk_used_mb: null,
+    };
+    const s = seriesOf(await (await daytonaCompatRoute.request('/abc123/telemetry/metrics')).json());
+    expect(s['daytona.sandbox.cpu.limit']).toBe(2);          // allocation is known
+    expect('daytona.sandbox.cpu.utilization' in s).toBe(false);
+    expect('daytona.sandbox.memory.usage' in s).toBe(false);
+    expect('daytona.sandbox.filesystem.usage' in s).toBe(false);
   });
 
   it('tolerates a metrics body with every optional field missing', async () => {
@@ -327,12 +375,7 @@ describe('GET /:id/telemetry/metrics', () => {
     const res = await daytonaCompatRoute.request('/abc123/telemetry/metrics');
     expect(res.status).toBe(200);
     const b: any = await res.json();
-    expect(b.state).toBe('stopped');
-    expect(b.cpu).toBe(0);
-    expect(b.memory).toBe(0);
-    expect(b.diskTotalBytes).toBeNull();
-    expect(b.memoryUsagePct).toBeNull();
-    expect(typeof b.ts).toBe('string');
+    expect(b.series).toEqual([]);
   });
 });
 

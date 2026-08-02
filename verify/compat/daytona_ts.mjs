@@ -135,10 +135,16 @@ try {
   const dl = await sandbox.fs.downloadFile('/tmp/ct/x.txt');
   record('fs round-trip', Buffer.from(dl).toString() === 'data');
 
-  // info now reports the guest's real owner/group, not a hardcoded root.
-  await viaSdk('fs.getFileDetails owner/group', sandbox.fs, 'getFileDetails', async () => {
+  // owner/group are '' by design: the guest reports no uid/gid at all, so ''
+  // means "unknown". Asserting they are truthy would demand the hardcoded 'root'
+  // that was removed for being wrong about every non-root-created file. What
+  // must hold is that the field is PRESENT (the client type requires it) and
+  // that it is never that fabricated value.
+  await viaSdk('fs.getFileDetails shape', sandbox.fs, 'getFileDetails', async () => {
     const info = await sandbox.fs.getFileDetails('/tmp/ct/x.txt');
-    record('fs.getFileDetails owner/group', !!info?.owner && !!info?.group, `owner=${info?.owner} group=${info?.group} perms=${info?.permissions}`);
+    const present = typeof info?.owner === 'string' && typeof info?.group === 'string';
+    record('fs.getFileDetails shape', present && !!info?.permissions,
+      `owner=${JSON.stringify(info?.owner)} group=${JSON.stringify(info?.group)} perms=${info?.permissions}`);
   });
 
   // search = filename glob → { files: [] }
@@ -211,23 +217,33 @@ try {
   await sandbox.setAutostopInterval(15);
   record('setAutostopInterval', true);
 
-  await probe('sandbox.metrics', 'GET', [
-    `/sandbox/${sandbox.id}/telemetry/metrics`,
-    `/toolbox/${sandbox.id}/telemetry/metrics`,
-  ], (b) => b != null && typeof b === 'object');
+  // Driven through the SDK, not raw HTTP. A raw probe only proves an object came
+  // back; it cannot see that the SDK pivots this by metric NAME and silently
+  // yields an empty array for any other shape. Assert a real reading survives
+  // the client's own conversion.
+  await viaSdk('sandbox.getMetrics', sandbox, 'getMetrics', async () => {
+    const points = await sandbox.getMetrics();
+    const latest = Array.isArray(points) ? points[points.length - 1] : undefined;
+    record('sandbox.getMetrics',
+      !!latest && Number.isFinite(latest.cpuCount) && latest.cpuCount > 0,
+      `points=${points?.length ?? 0} cpuCount=${latest?.cpuCount} memTotal=${latest?.memTotal}`);
+  });
 
-  const net = await api('GET', `/sandbox/${sandbox.id}/network-settings`);
-  if (net.status === 501) {
-    warn('sandbox.network-settings GET', '→ 501 (route absent)');
-  } else {
-    record('sandbox.network-settings GET', net.status === 200 && net.body != null, `${net.status}`);
-    const put = await api('POST', `/sandbox/${sandbox.id}/network-settings`, { body: { networkBlockAll: true } });
-    record('sandbox.network-settings POST', put.status < 300, `${put.status} ${JSON.stringify(put.body)}`);
+  // Same reasoning: updateNetworkSettings sends the vendor's three flat fields
+  // and re-hydrates a Sandbox from the response. Forwarding those fields into
+  // the native normalizer verbatim produced "nothing to apply", which the native
+  // handler turned into an UNRESTRICTED policy — a lockdown that opened the box
+  // and answered 200. A raw POST could not detect that; a read-back can.
+  await viaSdk('sandbox.updateNetworkSettings', sandbox, 'updateNetworkSettings', async () => {
+    await sandbox.updateNetworkSettings({ networkBlockAll: true });
+    record('sandbox.updateNetworkSettings blockAll', sandbox.networkBlockAll === true,
+      `networkBlockAll=${sandbox.networkBlockAll}`);
     const back = await api('GET', `/sandbox/${sandbox.id}/network-settings`);
-    record('sandbox.network-settings round-trip', back.body?.networkBlockAll === true, JSON.stringify(back.body));
+    const denies = JSON.stringify(back.body ?? {}).includes('0.0.0.0/0');
+    record('sandbox.network-settings deny-all in force', denies, JSON.stringify(back.body));
     // Restore egress: everything after this still needs the box reachable.
-    await api('POST', `/sandbox/${sandbox.id}/network-settings`, { body: { networkBlockAll: false } });
-  }
+    await sandbox.updateNetworkSettings({ networkBlockAll: false, networkAllowList: '0.0.0.0/0' });
+  });
 
   const forked = await api('POST', `/sandbox/${sandbox.id}/fork`, { body: {} });
   if (forked.status === 501) {

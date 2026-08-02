@@ -54,7 +54,13 @@ function toList(v: unknown): string[] {
 // a request. `networkBlockAll` wins: the alternative opens egress the caller
 // asked to have shut, and it is the only reading under which the create request
 // and the read-back agree on that flag.
-function toNetworkPolicy(body: any): { allow_out?: string[]; deny_out: string[] } | undefined {
+// Exported because the update path (POST /:id/network-settings) has to perform
+// the identical translation. Forwarding the vendor's three fields straight into
+// the native normalizer is not a degraded mapping but an INVERTED one: the
+// normalizer knows none of those keys, returns null for "nothing to apply", and
+// the caller substitutes a default-allow — so `networkBlockAll: true` opened the
+// sandbox it was asked to seal.
+export function toNetworkPolicy(body: any): { allow_out?: string[]; deny_out: string[] } | undefined {
   if (body?.networkBlockAll === true) return { deny_out: [ALL_TRAFFIC] };
   const allowOut = [...toList(body?.networkAllowList), ...toList(body?.domainAllowList)];
   if (allowOut.length === 0) return undefined;

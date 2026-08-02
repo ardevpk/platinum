@@ -12,7 +12,7 @@ import { Hono } from 'hono';
 import { authenticateCompat } from '../core/auth';
 import { CompatError } from '../core/sandboxService';
 import * as svc from '../core/sandboxService';
-import { toDaytonaSandbox, toNeutralCreate } from './adapters';
+import { toDaytonaSandbox, toNeutralCreate, toNetworkPolicy } from './adapters';
 import type { AuthCtx } from '../core/types';
 import { decodeCursor, encodeCursor, pageSize, paginationFingerprint } from '../core/pagination';
 import { volumesEnabled } from '../../config';
@@ -412,50 +412,67 @@ daytonaCompatRoute.get('/:id/network-settings', async (c) => {
 // empty body clears every rule — the same contract as the native surface,
 // because "lock this down" must not depend on what was there before. Scoped to
 // the tenant-owned fields; see toTenantPolicyBody for the `managed` half.
+// The client sends the vendor's three flat egress fields, NOT a native policy
+// object, and reads a full Sandbox off the response (processSandboxDto). Both
+// halves matter: the native normalizer recognises none of those keys, so
+// forwarding them verbatim yielded "nothing to apply" and the native handler's
+// `?? policyFromLegacy('allow', [])` fallback then replaced the policy with an
+// unrestricted one — a lockdown request opened the box and answered 200.
+const VENDOR_NETWORK_KEYS = ['networkBlockAll', 'networkAllowList', 'domainAllowList'];
+
 daytonaCompatRoute.post('/:id/network-settings', async (c) => {
   try {
     const raw = await c.req.json().catch(() => ({}));
-    return c.json(await svc.updateNetwork(c.get('auth'), c.req.param('id'), toTenantPolicyBody(raw)) as any);
+    const isVendorShape = raw && typeof raw === 'object' && !Array.isArray(raw)
+      && VENDOR_NETWORK_KEYS.some((k) => k in (raw as Record<string, unknown>));
+    // A native-shaped body still round-trips through toTenantPolicyBody so a
+    // read-modify-write of GET /network-settings keeps working.
+    const body = isVendorShape ? { network: toNetworkPolicy(raw) ?? {} } : toTenantPolicyBody(raw);
+    await svc.updateNetwork(c.get('auth'), c.req.param('id'), body);
+    return c.json(mapped(c, await svc.getSandbox(c.get('auth'), c.req.param('id'))));
   } catch (e) { return fail(c, e); }
 });
 
-// telemetry — allocated resources plus live utilisation from the passive
-// heartbeat sample. Allocation is reported in the Sandbox object's units
-// (cores / GiB), utilisation in bytes and percent.
+// telemetry — MetricsResponse { series: [{ metricName, dataPoints }] }. The
+// client pivots this by metric NAME (SANDBOX_METRIC_FIELD_BY_NAME) and any other
+// shape pivots to nothing: `(series ?? []).flatMap(...)` on a flat object yields
+// [], so getMetrics() answered with an empty array and no error. These seven
+// names are the only ones it recognises; anything else is dropped silently.
+const METRIC_CPU_PCT = 'daytona.sandbox.cpu.utilization';
+const METRIC_CPU_LIMIT = 'daytona.sandbox.cpu.limit';
+const METRIC_MEM_USED = 'daytona.sandbox.memory.usage';
+const METRIC_MEM_LIMIT = 'daytona.sandbox.memory.limit';
+const METRIC_DISK_USED = 'daytona.sandbox.filesystem.usage';
+const METRIC_DISK_TOTAL = 'daytona.sandbox.filesystem.total';
+
+// One sample, not a range. Native metrics are point-in-time (the passive
+// heartbeat), so a start/end window cannot be honoured — the series carries the
+// single current reading rather than interpolating a history that was never
+// recorded. A metric whose value is not yet known is OMITTED, not zero-filled:
+// the client's `?? 0` would otherwise render an idle-looking box during the
+// ~30 s before the first heartbeat.
 daytonaCompatRoute.get('/:id/telemetry/metrics', async (c) => {
   try {
     const m: any = await svc.getMetrics(c.get('auth'), c.req.param('id'));
-    const mib = (v: number | null) => (v == null ? null : Math.round(v * 1024 * 1024));
-    const pct = (used: number | null, total: number | null) =>
-      used == null || total == null || total <= 0 ? null : +((used / total) * 100).toFixed(2);
-    const memUsedMb = num(m?.mem_used_mb), memTotalMb = num(m?.mem_total_mb);
+    const bytes = (mb: number | null) => (mb == null ? null : Math.round(mb * 1024 * 1024));
+    const memTotalMb = num(m?.mem_total_mb), memUsedMb = num(m?.mem_used_mb);
     const diskUsedMb = num(m?.disk_used_mb), diskTotalGb = num(m?.disk_total_gb);
-    const diskTotalMb = diskTotalGb == null ? null : diskTotalGb * 1024;
+    const timestamp = typeof m?.ts === 'string' ? m.ts : new Date().toISOString();
+
+    const readings: Array<[string, number | null]> = [
+      [METRIC_CPU_LIMIT, num(m?.cpu_count)],
+      [METRIC_CPU_PCT, num(m?.cpu_pct)],
+      [METRIC_MEM_LIMIT, bytes(memTotalMb)],
+      [METRIC_MEM_USED, bytes(memUsedMb)],
+      [METRIC_DISK_TOTAL, bytes(diskTotalGb == null ? null : diskTotalGb * 1024)],
+      [METRIC_DISK_USED, bytes(diskUsedMb)],
+      // No memory.cache series: nothing in this stack reports a guest page-cache
+      // figure, and a fabricated one would read as a real measurement.
+    ];
     return c.json({
-      sandboxId: c.req.param('id'),
-      state: daytonaStateOf(c, m?.state),
-      ts: typeof m?.ts === 'string' ? m.ts : new Date().toISOString(),
-      // Allocated — always known, since it is the sandbox row itself.
-      cpu: num(m?.cpu_count) ?? 0,
-      gpu: num(m?.gpus) ?? 0,
-      memory: memTotalMb == null ? 0 : Math.round(memTotalMb / 1024),
-      disk: diskTotalGb ?? 0,
-      // Live utilisation. NULL — never 0 — until the first heartbeat sample
-      // lands (~30 s after start) and whenever the sample goes stale, so a
-      // client renders "no data yet" instead of a box that looks idle.
-      cpuUsagePct: num(m?.cpu_pct),
-      memoryUsageBytes: mib(memUsedMb),
-      memoryTotalBytes: mib(memTotalMb),
-      memoryUsagePct: pct(memUsedMb, memTotalMb),
-      // No diskUsagePct: the used figure is guest-FILESYSTEM bytes while the
-      // total is the ALLOCATED block device, so the ratio reads systematically
-      // low. Both numbers are published; a made-up percentage is not.
-      diskUsageBytes: mib(diskUsedMb),
-      diskTotalBytes: mib(diskTotalMb),
-      createdAt: m?.created_at ?? null,
-      startedAt: m?.started_at ?? null,
-      lastActivityAt: m?.last_activity_at ?? null,
-      ageSeconds: num(m?.age_seconds),
+      series: readings
+        .filter(([, v]) => v != null)
+        .map(([metricName, value]) => ({ metricName, dataPoints: [{ timestamp, value }] })),
     });
   } catch (e) { return fail(c, e); }
 });
