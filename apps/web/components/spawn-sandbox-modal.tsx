@@ -256,7 +256,7 @@ export function SpawnSandboxModal({
 
   // One attach on the wire. The default alias is the secret's own name and the
   // default header is the first one it names, so a row that overrode neither is
-  // just the secret: the common request stays {"secrets":["stripe-live"]} rather
+  // just the secret: the common request stays {"secrets":["search-api"]} rather
   // than an object restating what the server already knows.
   const toEntry = (sel: { id: string; alias: string; header: string }): SecretEntry => {
     const s = secretById(sel.id);
