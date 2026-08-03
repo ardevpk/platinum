@@ -7857,7 +7857,7 @@ function SecretCreateDrawer({ api, onClose, onDone }) {
     h(Field, { label: 'Name', hint: 'Lowercase, unique in your org.' },
       h('input', {
         className: 'input w-full font-mono' + (nameProblem ? ' input-error' : ''),
-        value: name, autoFocus: true, placeholder: 'stripe-live', spellCheck: false,
+        value: name, autoFocus: true, placeholder: 'search-api', spellCheck: false,
         // Lowercased as you type, the same kindness the binding-name field does
         // in reverse. The rest of the rule still answers inline.
         onChange: e => setName(e.target.value.trim().toLowerCase()),
@@ -7867,13 +7867,13 @@ function SecretCreateDrawer({ api, onClose, onDone }) {
 
     h(Callout, { tone: 'warn', title: 'Stored once, never returned' },
       'Nothing reads it back — rotate if you lose it.'),
-    h(Field, { label: 'Value', className: 'mt-5', hint: 'The finished header value, e.g. Bearer sk_live_… — for Basic, "Basic " + base64(user:pass).' },
+    h(Field, { label: 'Value', className: 'mt-5', hint: 'The finished header value, e.g. Bearer abc123… — for Basic, "Basic " + base64(user:pass).' },
       h('input', {
         // No reveal toggle, deliberately: this field exists to accept a value,
         // never to display one, and a control that unmasks it here teaches the
         // wrong expectation about a stored secret.
         type: 'password', className: 'input w-full' + (valueProblem ? ' input-error' : ''),
-        value, placeholder: 'sk_live_…', spellCheck: false,
+        value, placeholder: 'Bearer abc123…', spellCheck: false,
         autoComplete: 'off', autoCorrect: 'off', autoCapitalize: 'off',
         onChange: e => setValue(e.target.value),
       }),
@@ -7881,7 +7881,7 @@ function SecretCreateDrawer({ api, onClose, onDone }) {
     ),
 
     h(Field, { label: 'Sent to', hint: 'Exact hostnames. No wildcards.' },
-      h(EntryChips, { items: allow, onChange: setAllow, allow: 'host', disabled: busy, placeholder: 'api.stripe.com' }),
+      h(EntryChips, { items: allow, onChange: setAllow, allow: 'host', disabled: busy, placeholder: 'api.example.com' }),
       allowProblems.length > 0 && h('div', { className: 'text-[12px] text-red-400 mt-1.5 space-y-0.5' },
         allowProblems.slice(0, 4).map((p, i) => h('div', { key: i }, p))),
       // The allowlist IS the boundary, so the trap gets a line where the list is
@@ -7911,7 +7911,7 @@ function SecretCreateDrawer({ api, onClose, onDone }) {
     h(Field, { label: 'Description', className: 'mb-0', hint: 'Optional.' },
       h('input', {
         className: 'input w-full', value: description, maxLength: SECRET_MAX_DESC,
-        placeholder: 'Live Stripe key — owned by payments',
+        placeholder: 'Read-only key for the search API',
         onChange: e => setDescription(e.target.value),
       })),
 
@@ -7986,7 +7986,7 @@ function SecretEditDrawer({ api, secret, onClose, onDone }) {
       'Add a host you control, exec in a bound sandbox, and the credential is readable there.'),
 
     h(Field, { label: 'Sent to', className: 'mt-5', hint: 'Exact hostnames. Wildcards are refused.' },
-      h(EntryChips, { items: allow, onChange: setAllow, allow: 'host', disabled: busy, placeholder: 'api.stripe.com' }),
+      h(EntryChips, { items: allow, onChange: setAllow, allow: 'host', disabled: busy, placeholder: 'api.example.com' }),
       allowProblems.length > 0 && h('div', { className: 'text-[12px] text-red-400 mt-1.5 space-y-0.5' },
         allowProblems.slice(0, 4).map((p, i) => h('div', { key: i }, p))),
       widened.length > 0 && h('div', { className: 'text-[12px] text-amber-300/90 mt-1.5 leading-relaxed' },
@@ -8287,7 +8287,7 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
       h(Field, { label: 'Alias', hint: 'Names the binding. No env var of this name exists in the guest.' },
         h('input', {
           className: 'input w-full font-mono' + (aliasProblem ? ' input-error' : ''),
-          value: alias, placeholder: 'STRIPE', spellCheck: false,
+          value: alias, placeholder: 'SEARCH_API', spellCheck: false,
           onChange: e => setAlias(e.target.value.toUpperCase().trim()),
           onKeyDown: e => { if (e.key === 'Enter') bind(); },
         }),
