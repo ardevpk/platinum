@@ -107,7 +107,7 @@ export interface SandboxSpec {
   /** Fine-grained egress: allow/deny lists and per-host request transforms. */
   network?:           NetworkConfig;
   /** Org secrets this sandbox may spend, attached before it boots. Max 16.
-   *  A bare string is a secret id or name (`secrets: ['stripe-live']`).
+   *  A bare string is a secret id or name (`secrets: ['search-api']`).
    *
    *  The egress the credential needs is DERIVED: each secret's allowed
    *  hostnames and the header it lands in are added to this sandbox's policy
@@ -1021,8 +1021,8 @@ export class Platinum {
    * refused, not passed through unarmed.
    *
    *     const s = await client.secrets.create({
-   *       name: 'stripe-live', value: 'Bearer ' + process.env.STRIPE_KEY!,
-   *       allow: ['api.stripe.com'], headers: ['authorization'],
+   *       name: 'search-api', value: 'Bearer ' + process.env.SEARCH_API_KEY!,
+   *       allow: ['api.example.com'], headers: ['authorization'],
    *     });
    *     // attach at create — the egress it needs is derived and applied
    *     // before the VM boots:
@@ -1098,7 +1098,7 @@ export class Platinum {
      *  you can re-send — a deploy, a redeploy — prefer `sbx.secrets.set()`,
      *  which diffs against what is attached and leaves unchanged entries alone.
      *
-     *      await client.secrets.bind({ sandbox_id: sbx.id, secret: 'stripe-live', alias: 'stripe' });
+     *      await client.secrets.bind({ sandbox_id: sbx.id, secret: 'search-api', alias: 'search-api' });
      */
     bind: async (spec: {
       sandbox_id: string;
@@ -1112,7 +1112,7 @@ export class Platinum {
       const alias = spec.alias ?? spec.env_name;
       if (alias === undefined || alias === '') {
         throw new PlatinumError(0, undefined,
-          'secrets.bind: give an alias — the key this binding is addressed by (e.g. { alias: "stripe" })',
+          'secrets.bind: give an alias — the key this binding is addressed by (e.g. { alias: "search-api" })',
           'alias_required');
       }
       // Two spellings that DISAGREE is a mistake with two intentions in it, and
@@ -1435,7 +1435,7 @@ export class Sandbox {
      *  being re-minted — which would disarm and re-arm every credential on the
      *  box on every deploy. `set([])` detaches everything.
      *
-     *      await sbx.secrets.set(['stripe-live', { secret: 'openai', header: 'authorization' }]);
+     *      await sbx.secrets.set(['search-api', { secret: 'openai', header: 'authorization' }]);
      *
      *  Needs `secrets:use`; a `sandbox:<id>` key cannot do this, which is what
      *  stops a box arming itself. */

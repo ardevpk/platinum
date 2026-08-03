@@ -10,7 +10,6 @@ import {
   normalizeNetwork, policyFromLegacy, toHostPayload, toPublicView,
   storedPolicy, inheritedNetworkMetadata, effectivePolicy, effectivePolicyForApply,
   lockSandboxPolicy, PolicyCapError, PolicyLockBusyError, policyCapCode,
-  SECRET_BOOTSTRAP_NETWORK_SOURCE,
   type NetworkPolicy,
 } from './network';
 import { db } from '../db/client';
@@ -62,8 +61,8 @@ import { mint as mintPlaceholder } from '../orgSecrets/placeholder';
 import { hostSupportsSecrets, SECRETS_WIRE_VERSION } from '../orgSecrets/lease';
 import { sandboxSecretBindings } from '../orgSecrets/schema';
 import {
-  boundSecretHosts, deriveRules, policyGapsForBinding, secretTrustEnvConflicts,
-  unplacedBindings, withDerivedRules, ALL_TRAFFIC,
+  boundSecretHosts, deriveRules, secretTrustEnvConflicts,
+  unplacedBindings, withDerivedRules,
 } from './network';
 import type { AuthCtx } from '../auth';
 
@@ -403,46 +402,19 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
       return { ok: false, response: c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409) };
     }
 
-    // The wire policy, and the answer to a question a REPLACE has to ask that a
-    // read does not: would this policy leave an already-attached credential
-    // unarmable? The host's arming condition is the same one bind checks (a
-    // default-deny, and the secret's hostnames reachable), and its answer to a
-    // policy that fails it is to refuse the sandbox's WHOLE lease — while the
-    // derived transform rule still writes the placeholder, so every HTTPS
-    // request to that hostname 503s indefinitely with nothing pointing back at
-    // the edit that did it.
-    //
-    // Bind checked this; neither policy surface did. So a principal holding only
-    // `sandboxes:write` — a plain org member, or the `sandbox:<id>`-scoped key
-    // handed to the agent INSIDE the box — could POST
-    // {"allow_internet_access": true} and permanently disarm a credential that
-    // only an org owner or admin was allowed to attach. Refused, with the same
-    // actionable body bind returns.
-    //
-    // Refuse rather than clamp on the cap for the same reason: a policy over a
+    // Merge CP-owned transforms onto the requested tenant base before applying
+    // it. Refuse rather than clamp on the cap: a policy over a
     // host ceiling is rejected wholesale by egresspolicy.Parse, which would take
     // the sandbox's entire nft chain with it. Naming the cap here is the only
     // place a caller can act on it.
     let wire: NetworkPolicy;
     try {
       const merged = await effectivePolicyForApply(tx, id, policy);
-      if (!merged.ok) {
-        return { ok: false, response: c.json({
-          error: `this sandbox holds ${merged.bindings} org-secret binding(s) and this policy cannot carry `
-            + `${merged.bindings > 1 ? 'them' : 'it'}: ${merged.missing.join('; ')}. Unbind first if that is what you meant.`,
-          code: 'policy_cannot_carry_secret',
-          required: merged.missing,
-          secret_allow: merged.hosts,
-        }, 409) };
-      }
       wire = merged.wire;
     } catch (e: any) {
       if (e instanceof PolicyCapError) {
         return { ok: false, response: c.json({
-          // `default_allow` is not a budget problem and its message already
-          // names its own fix, so it does not get the unbind-or-move advice.
-          error: e.cap === 'default_allow' ? e.message
-            : `${e.message} — unbind a secret from this sandbox, or move the transform to another host`,
+          error: `${e.message} — unbind a secret from this sandbox, or move the transform to another host`,
           code: policyCapCode(e.cap), cap: e.cap, limit: e.limit, host: e.host ?? null,
         }, 409) };
       }
@@ -1191,7 +1163,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // scheduled. Failing late would leave a running sandbox whose policy never
     // applied — the exact "I asked for locked-down and got open" outcome.
     let netPolicy: NetworkPolicy | null = null;
-    let secretBootstrapNetwork = false;
     try {
       netPolicy = normalizeNetwork(raw);
     } catch (e: any) {
@@ -1300,31 +1271,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         }, 409);
       }
 
-      // POLICY SYNTHESIS. The caller expressed both instructions in ONE atomic
-      // request, so there is no prior policy to clobber and no ambiguity about
-      // what they meant: "give me a box that can spend this credential" is
-      // "default-deny, plus wherever the credential goes". The hostnames are
-      // derived (network.ts), so the authored policy is just the verdict.
-      //
-      // An EXPLICIT default-allow alongside secrets is refused rather than
-      // silently overridden. The two instructions genuinely contradict — the
-      // host refuses to arm a credential without a default-deny — and picking a
-      // winner would either cut egress they asked for or ship a credential they
-      // were told was armed and is not.
-      if (!netPolicy) {
-        netPolicy = normalizeNetwork({ network: { deny_out: [ALL_TRAFFIC] } });
-        secretBootstrapNetwork = true;
-      } else {
-        const gaps = policyGapsForBinding(netPolicy);
-        if (gaps.length) {
-          return c.json({
-            error: `this request asks for a sandbox with an org secret attached and a network policy that cannot `
-              + `carry one: ${gaps.join('; ')}`,
-            code: 'policy_cannot_carry_secret',
-            required: gaps,
-          }, 409);
-        }
-      }
+      // Secret routing is a host-managed overlay, not a network posture. A
+      // missing policy remains Platinum's ordinary default-open behavior; an
+      // explicit allow-all remains allow-all; and an explicit lockdown remains
+      // locked down except for the binding-derived exact destinations. The
+      // composition is validated below without mutating `netPolicy`, which is
+      // the tenant-owned base persisted on the sandbox row.
 
       try {
         // The CHEAP path, and deliberately not the decision. It runs unlocked so
@@ -1834,7 +1786,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             network: {
               ...netPolicy,
               applied_at: new Date().toISOString(),
-              ...(secretBootstrapNetwork ? { source: SECRET_BOOTSTRAP_NETWORK_SOURCE } : {}),
             },
           } : {}),
         },
@@ -2017,8 +1968,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       //
       // Gated on there being bindings at all: a create with no secrets must not
       // pay an extra read, and `netPolicy` alone is already byte-exact for it.
-      const egressWire = netPolicy && attachSet.length
-        ? (await effectivePolicy(tx, sbxId, netPolicy)) ?? netPolicy
+      const egressWire = attachSet.length
+        ? await effectivePolicy(tx, sbxId, netPolicy)
         : netPolicy;
       await enqueueHostCommand({
         hostId: placement.hostId,
@@ -4284,23 +4235,22 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     const p = storedPolicy(sbx);
-    // No policy was ever set: egress is open, which is the documented default.
-    // Rendered through the same projection rather than as a hand-written literal
-    // so `owned`/`managed` are present here too — a dashboard that hydrates its
-    // form from `owned` must not have to special-case the commonest sandbox.
-    if (!p) return c.json(toPublicView(policyFromLegacy('allow', [])));
     const appliedAt = (sbx.metadata as any)?.network?.applied_at;
     try {
       // `p` is passed as `owned` so the read-back can separate what the tenant
       // wrote from what the bindings added — see toPublicView.
-      return c.json(toPublicView((await effectivePolicy(db, id, p)) ?? p, appliedAt, p));
+      const effective = await effectivePolicy(db, id, p);
+      return c.json(toPublicView(effective ?? policyFromLegacy('allow', []), appliedAt, p));
     } catch (e: any) {
       // Unreachable through the API — bind and POST both refuse an over-cap
       // merge — so this is a hand-edited row, and a read is the wrong place to
       // 500 over it. Report the tenant's policy and say what is wrong with the
       // rest rather than inventing a rule set.
       if (e instanceof PolicyCapError) {
-        return c.json({ ...toPublicView(p, appliedAt), warning: `${e.message}; secret transform rules are not being applied` });
+        return c.json({
+          ...toPublicView(p ?? policyFromLegacy('allow', []), appliedAt, p),
+          warning: `${e.message}; secret transform rules are not being applied`,
+        });
       }
       throw e;
     }
