@@ -130,6 +130,12 @@ read/write path only.
   per-binding rate limit and a spend counter are a follow-up; today there is no
   number to look at and nothing to cap, so a runaway loop in a sandbox is a
   runaway bill at the origin.
+- **Open network access permits secondary data exfiltration**: the proxy keeps
+  the raw credential outside the sandbox and limits where it is injected. The
+  sandbox can still read data returned by that approved service. With open
+  network access, malicious code can forward that data elsewhere. Restricted
+  network access reduces this risk but cannot prevent misuse at the approved
+  service itself.
 - **Transform-only carries a static header credential, and nothing else**: the
   proxy writes a stored string into a named header, on HTTPS, to an exact host.
   Anything where the client COMPUTES over the secret is outside the mechanism
@@ -139,6 +145,10 @@ read/write path only.
   over a request it did not build. `docs/secrets.md` states the boundary at the
   top of the page, because a user who hits it without being told puts the raw
   key in an env var — which is worse than either design.
+- **Credential transforms support HTTP/1.1 over TCP port 443**: QUIC, HTTP/3,
+  HTTP/2, gRPC, ECH, mTLS, certificate pinning, and TLS on other ports cannot
+  receive a managed credential. Unrelated passthrough traffic can still use
+  protocols allowed by the network policy.
 - **An allowlisted host that echoes back publishes the credential**: allow an
   object store the sandbox can write to and read from, and the guest can
   round-trip the value out. The response scrubber (`on_echo`) is a tripwire for an

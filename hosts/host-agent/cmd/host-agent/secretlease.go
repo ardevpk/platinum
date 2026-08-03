@@ -350,7 +350,7 @@ func arenaFreeScratch(i int) {
 //
 // So the control plane refuses to place a credential on any host advertising
 // less than its own SECRETS_WIRE_VERSION, and a MISSING value is 0.
-const secretsWireVersion = 1
+const secretsWireVersion = 2
 
 // secretsDatapathUp is set once the credential path is actually running:
 // hardening passed, a sealing identity exists, and the lease loop is starting.
