@@ -3060,6 +3060,7 @@ function NetworkSection({ api, sandboxId, onApplied }) {
   const managed        = loaded ? netManagedView(loaded) : null;
   const managedRows    = netRuleRows(managed?.rules);
   const managedDomains = managed?.allow_out || [];
+  const credentialDestinations = managed?.destinations || managedDomains;
 
   const ALL = '0.0.0.0/0';
   const denyAll   = deny.includes(ALL);
@@ -3166,11 +3167,16 @@ function NetworkSection({ api, sandboxId, onApplied }) {
 
     rowLabel('Reachable', 'addresses, hostnames or *.wildcards'),
     h(EntryChips, { items: allow, onChange: setAllow, disabled: busy, placeholder: 'api.example.com, *.github.com, 8.8.8.8' }),
-    // Hostnames the control plane opened for a bound secret. In force, but not
-    // this panel's to edit — so they show without the × and never enter `allow`.
-    managedDomains.length > 0 && h('div', { className: 'mt-1.5' },
-      h(EntryChips, { items: managedDomains, onChange: () => {}, disabled: true }),
-      h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'from a secret binding'),
+    // Exact credential destinations derived from bound secrets. They are in
+    // force but not this panel's to edit, so they show without the × and never
+    // enter `allow`. Under open egress they do not narrow reachability; they
+    // identify where the proxy may authenticate instead.
+    credentialDestinations.length > 0 && h('div', { className: 'mt-1.5' },
+      h(EntryChips, { items: credentialDestinations, onChange: () => {}, disabled: true }),
+      h('div', { className: 'text-[11px] text-zinc-600 mt-1' },
+        denyAll
+          ? 'reachable because a secret is attached · credentials apply only to these exact HTTPS destinations'
+          : 'credential destinations · full internet access remains unchanged'),
     ),
     needsDenyAll && h('div', { className: 'flex items-center gap-2 mt-1.5 text-[11px] text-amber-300/90' },
       h('span', null, 'Hostname rules only apply once everything else is blocked.'),
@@ -8089,11 +8095,9 @@ function SecretRotateDrawer({ api, secret, onClose, onDone }) {
 // Bindings — the list of sandboxes allowed to spend this secret, plus the form
 // that adds one.
 //
-// A bind can legitimately be REFUSED: the host will not arm a credential on a
-// sandbox whose egress policy cannot protect it, so the control plane checks the
-// policy up front and answers 409 with `required[]` naming each missing piece.
-// Those lines are the actionable part of the whole exchange and are rendered
-// verbatim — rewording them into "bind failed" throws the work away.
+// A bind preserves the sandbox's network posture. It can still be refused when
+// a user-authored transform conflicts with the credential route or the selected
+// host cannot provide the protected datapath.
 function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
   const [detail, setDetail] = useState(null);      // secret + bindings
   const [err, setErr] = useState('');
@@ -8102,7 +8106,6 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
   const [alias, setAlias] = useState('');
   const [busy, setBusy] = useState(false);
   const [bindErr, setBindErr] = useState('');
-  const [gaps, setGaps] = useState([]);            // 409 `required[]`, verbatim
   const [live, setLive] = useState({});            // binding_id → { state, header }
 
   const load = useCallback(async () => {
@@ -8125,17 +8128,14 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
 
   const bind = async () => {
     if (!canBind) return;
-    setBusy(true); setBindErr(''); setGaps([]);
+    setBusy(true); setBindErr('');
     try {
       await api.post('/v1/secrets/bindings', { sandbox_id: target, secret: secret.id, alias }, { quiet: true });
-      toast.success(`${secret.name} bound to ${target.slice(0, 22)} as ${alias}`);
+      toast.success(`${secret.name} bound to ${target.slice(0, 22)} · network access unchanged`);
       setAlias('');
       await load();
-    } catch (e) {
-      if (e?.status === 409 && e?.body?.code === 'policy_cannot_carry_secret' && Array.isArray(e.body.required)) {
-        setGaps(e.body.required);
-      } else { setBindErr(secretErr(e)); }
-    } finally { setBusy(false); }
+    } catch (e) { setBindErr(secretErr(e)); }
+    finally { setBusy(false); }
   };
 
   // `alias` is the name a binding carries now; `env_name` is the same field
@@ -8254,25 +8254,14 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
     canManage && h('div', { className: 'mt-6 pt-5 border-t border-zinc-900' },
       h('div', { className: 'label mb-3' }, 'bind to a sandbox'),
 
-      // The secret's hostnames are added by the bind itself now, so the only gap
-      // left is the one nothing can add for you: a policy that lets everything
-      // out. One line, then the server's own words verbatim.
-      gaps.length > 0 && h('div', { className: 'frame border-amber-900/60 bg-amber-950/20 px-3 py-2.5 mb-3' },
-        h('div', { className: 'text-[12px] text-amber-300 mb-1.5' },
-          'Nothing attached — put 0.0.0.0/0 in Blocked on that sandbox’s Network tab, then bind again.'),
-        h('ul', { className: 'text-[12px] text-amber-200/90 leading-relaxed list-disc pl-4 space-y-0.5' },
-          gaps.map((g, i) => h('li', { key: i }, g))),
-      ),
       bindErr && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3 leading-relaxed' }, bindErr),
 
       h(Field, {
         label: 'Sandbox',
-        // The refusal below names exactly what is missing, so this only has to
-        // set the expectation — not restate the server's check.
-        hint: 'Must block all outbound by default. Stopped is fine.',
+        hint: 'Open, restricted, and custom network policies are supported. Stopped is fine.',
       },
         h('select', {
-          value: target, onChange: e => { setTarget(e.target.value); setGaps([]); setBindErr(''); },
+          value: target, onChange: e => { setTarget(e.target.value); setBindErr(''); },
           className: 'input w-full',
         },
           h('option', { value: '' }, 'select a sandbox…'),
