@@ -692,6 +692,8 @@ export interface SandboxMetrics {
   ts: string;
   state: string;
   cpu_count: number;
+  /** The sandbox's configured (guest) RAM. This is the SPEC value — it is the
+   *  denominator for what you asked for, NOT for `mem_used_mb`. */
   mem_total_mb: number;
   disk_total_gb: number;
   gpus?: number;
@@ -701,7 +703,18 @@ export interface SandboxMetrics {
   age_seconds: number;
   /** null until the first heartbeat sample lands (~30 s after start) or when stale. */
   cpu_pct: number | null;
+  /** Host cgroup `memory.current` for the VM's scope, in MiB — the memory the
+   *  hypervisor process is charged for, which INCLUDES host page cache from the
+   *  guest's disk I/O. It is therefore routinely larger than what the guest
+   *  reports for itself, and can exceed `mem_total_mb`.
+   *
+   *  Divide by `mem_limit_mb`, not by `mem_total_mb`: those two are the same
+   *  accounting domain and the kernel guarantees the ratio stays ≤ 100%. */
   mem_used_mb: number | null;
+  /** Host cgroup `memory.max` for the same scope, in MiB — the ceiling the
+   *  kernel throttles and OOM-kills against. null when the sandbox's host agent
+   *  predates this field. */
+  mem_limit_mb: number | null;
   disk_used_mb: number | null;
 }
 
@@ -1233,10 +1246,18 @@ export class Sandbox {
   async pause():    Promise<void> { await this.client.request('POST', `/v1/sandboxes/${this.id}/pause`, {}); }
   async resume():   Promise<void> { await this.client.request('POST', `/v1/sandboxes/${this.id}/resume`, {}); }
   async fork():     Promise<ForkResult> { return this.client.request('POST', `/v1/sandboxes/${this.id}/fork`, {}); }
-  /** Take a disk+memory snapshot. Optional scrub flags wipe secrets before
-   *  the memory image is taken (useful when the snapshot will be shared).
-   *  Note: snapshots capture DISK state — tmpfs paths like /tmp do not
-   *  survive into clones/restores. */
+  /** Take a DISK snapshot. Optional scrub flags wipe secrets before the disk
+   *  image is taken (useful when the snapshot will be shared).
+   *
+   *  Snapshots capture disk state only. RAM and running processes are NOT
+   *  captured, so `clone()`/`restore()` cold-boot the snapshot disk and tmpfs
+   *  paths like /tmp come back empty. Memory state is preserved only across
+   *  `stop()`/`start()` (and their `pause()`/`resume()` aliases).
+   *
+   *  Even on that memory-preserving path, a nested hypervisor running inside
+   *  the sandbox (qemu/KVM, an Android emulator) must be cold-restarted after
+   *  a resume: its guest CPU state is not part of what gets restored, and
+   *  process-bound transports such as ADB will not recover on their own. */
   async snapshot(opts?: { scrub_env?: string[]; clear_tmp?: boolean; clear_ssh_keys?: boolean }): Promise<SnapshotResult> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/snapshot`, opts ?? {});
   }
