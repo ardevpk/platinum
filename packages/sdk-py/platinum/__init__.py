@@ -960,12 +960,22 @@ class Sandbox:
 
     def snapshot(self, name: Optional[str] = None, scrub_env: Optional[List[str]] = None,
                  clear_tmp: Optional[bool] = None, clear_ssh_keys: Optional[bool] = None) -> dict[str, Any]:
-        """Take a disk+memory snapshot. ``name`` is accepted for compatibility
-        but currently ignored by the API. The scrub flags wipe secrets before
-        the memory image is taken (useful for snapshots that will be shared).
-        Snapshots capture DISK state — tmpfs paths like /tmp do not survive
-        into clones/restores. A slow snapshot returns 202 with
-        state='in_progress' — poll list_snapshots() for the row."""
+        """Take a DISK snapshot. ``name`` is accepted for compatibility but
+        currently ignored by the API. The scrub flags wipe secrets before the
+        disk image is taken (useful for snapshots that will be shared).
+
+        Snapshots capture disk state only. RAM and running processes are NOT
+        captured, so clone()/restore() cold-boot the snapshot disk and tmpfs
+        paths like /tmp come back empty. Memory state is preserved only across
+        stop()/start() (and their pause()/resume() aliases).
+
+        Even on that memory-preserving path, a nested hypervisor running inside
+        the sandbox (qemu/KVM, an Android emulator) must be cold-restarted
+        after a resume: its guest CPU state is not part of what gets restored,
+        and process-bound transports such as ADB will not recover on their own.
+
+        A slow snapshot returns 202 with state='in_progress' — poll
+        list_snapshots() for the row."""
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/snapshot",
                                json=_compact({"name": name, "scrub_env": scrub_env,
                                               "clear_tmp": clear_tmp,

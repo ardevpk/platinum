@@ -75,10 +75,46 @@ Sandbox `state` (string column, no enum):
 | CP crash | systemd | restart in ~150ms; in-flight requests get 502 unless SIGTERM-drain triggers | <1s | 0 |
 | CP `systemctl restart` (clean) | SIGTERM handler | drain via `shuttingDown` flag → in-flight finish → exit | up to `PT_DRAIN_TIMEOUT_MS` (30s default) | 0 |
 | Postgres unreachable | every query throws | manual; PG recovery | PG recovery | 0 |
+| Postgres reachable but **read-only** | reads fine, every write 503s `cannot execute … in a read-only transaction`; `/health` stays `ok`, `/health/deep` reports `degraded` | see §3.1 | manual | 0 |
 | Postgres data loss | catastrophic | restore from backup | hours, manual | hours (no WAL archive shipped) |
 | S3 archive upload fail | host_command marked failed | maxAttempts=3 retry | retries | 0 |
 | S3 unreachable + host lost | both gone | wait for S3 | S3 recovery | last backup |
 | OOM in cgroup | `watchCHExit` | publish failed-start | seconds | last backup |
+
+### 3.1 Postgres reachable but refusing writes
+
+A distinct failure from "Postgres unreachable", with a different diagnostic and
+a different fix. Symptom: reads work, so `/health` and the status page stay
+green, but every write path 500s/503s — host heartbeats, `commands/poll`,
+`commands/complete`, `expose`. Seen 2026-07-27 09:16 UTC (150+ exceptions).
+
+The application cannot produce `cannot execute UPDATE in a read-only
+transaction` on its own; it is returned by the server. Two causes:
+
+```sh
+curl -s localhost:3000/health/deep | jq        # names the cause directly
+sudo -u postgres psql -c "SELECT pg_is_in_recovery();"
+sudo -u postgres psql -c "SHOW default_transaction_read_only;"
+```
+
+- `pg_is_in_recovery() = t` → you are talking to a **standby**. The primary is
+  elsewhere, or a failover happened. Re-point `DATABASE_URL` (or the pooler)
+  at the primary, or promote this node if it is meant to be primary.
+- `default_transaction_read_only = on` → flip it, but only once you have
+  confirmed this node really is the primary:
+  ```sh
+  sudo -u postgres psql -c "ALTER SYSTEM SET default_transaction_read_only = off;"
+  sudo -u postgres psql -c "SELECT pg_reload_conf();"
+  ```
+
+Then check `journalctl -u postgresql` around the incident start for a restart,
+failover or recovery event, and confirm recovery with `/health/deep` returning
+`200 {"status":"ok"}` and the error rate dropping to zero.
+
+**No sandbox state is destroyed by this window.** The reconciler's first
+statement each cycle is a write, so the cycle aborts there and never reaches
+the reaper or the host-loss failover. Hosts marked `lost` from stale heartbeats
+self-heal within one 5s beat once writes resume.
 
 Known gaps to prod-ready (none blocking trial):
 - **Postgres WAL archive** — currently no continuous archive; RPO on PG loss = hours.

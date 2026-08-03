@@ -182,6 +182,33 @@ POST /v1/sandboxes/<id>/snapshot
 The in-VM agent's `prep_snapshot` op honors these and runs the scrub *before*
 the disk is captured.
 
+### Nested virtualization does not survive a restore
+
+If your sandbox itself runs a hypervisor — qemu/KVM, the Android Emulator, any
+`/dev/kvm` workload — that inner VM must be **cold-restarted after any restore**.
+This holds on both paths, and for different reasons:
+
+- `snapshot` → `clone`/`restore` is disk-only, so the inner VM was never
+  running in the restored guest to begin with.
+- `stop` → `start` (and `pause`/`resume`) does preserve guest RAM and
+  processes, so the inner `qemu-system-*` process comes back — but its **guest
+  CPU state is not part of what Cloud Hypervisor captures**. Nested (L2) vCPU
+  state is not migratable. The process exists and looks alive while the machine
+  inside it is unusable.
+
+The practical symptom is a split brain: the sandbox reports `state: running`
+and the emulator process is present, but process-bound transports built on top
+of it are wedged — `adb devices` reports `offline`, `adb shell` and a graceful
+poweroff both fail, and a supervisor that merely checks "is qemu running?"
+will never restart it.
+
+A supervisor inside the guest should therefore not treat process liveness as
+readiness for anything nested. Kill the stale inner VM, discard the stale
+host-side transport (`adb kill-server` for Android), and boot the inner VM
+fresh. Note that guest `CLOCK_MONOTONIC` and `/proc/sys/kernel/random/boot_id`
+are both unchanged across a memory restore, so neither can be used to detect
+that one happened.
+
 ### Cloud Hypervisor v52 device-restore bugs (why some semantics are disk-only)
 
 Three faces of one upstream defect family, all reproduced in vivo:
