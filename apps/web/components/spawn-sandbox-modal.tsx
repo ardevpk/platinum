@@ -516,8 +516,16 @@ export function SpawnSandboxModal({
             : secretSel.length
               ? 'Only attached-secret destinations are reachable. Add other routes later from Network.'
               : 'No outbound traffic until you add a route from Network.'),
-        openEgress && secretSel.length > 0 && h('span', { className: hintWarnCls },
-          'Untrusted code can forward data it reads from authenticated services.'),
+        // Says what the two modes actually differ on, in the neutral hint style
+        // the other options use. The amber warning this replaces ("untrusted
+        // code can forward data it reads") described the same property as a
+        // threat, which reads as an accusation about the user's own code at the
+        // moment they are picking the ordinary default — and an alarm nobody can
+        // act on is one they learn to skip. Leading with what IS confined keeps
+        // the distinction (the credential is bounded, the data it returns is
+        // not) and points at the control that changes it.
+        openEgress && secretSel.length > 0 && h('span', { className: hintCls },
+          'Credentials stay on their exact routes. Restricted also narrows where the data they return can go.'),
       ),
 
       // Region is intentionally omitted — the template is already bound to a
