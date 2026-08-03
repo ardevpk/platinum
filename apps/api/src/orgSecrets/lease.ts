@@ -295,7 +295,17 @@ export function hostLeaseGate(host: HostGateRow | undefined, now: Date): HostGat
   if (!hostSupportsSecrets(host)) {
     return {
       status: 423,
-      error: `host does not advertise the org-secret datapath (secretsV ${hostSecretsWireV(host)} < ${SECRETS_WIRE_VERSION}) — upgrade the host agent`,
+      // Name BOTH causes. secretsCapability() is an AND of two things — the
+      // datapath being up and anti-spoof actually enforcing — and a host whose
+      // agent is new enough still advertises 0 while PT_L2_ISOLATION is left at
+      // its 'audit' default. "upgrade the host agent" sent a real operator to
+      // roll binaries that were already current, while a bound sandbox retried
+      // this 423 every 30s. A message that names one of two causes is worse
+      // than one that names neither, because it is followed.
+      error:
+        `host does not advertise the org-secret datapath (secretsV ${hostSecretsWireV(host)} < ${SECRETS_WIRE_VERSION}). ` +
+        `Either the host agent predates it, or PT_L2_ISOLATION is not 'enforce' on that host ` +
+        `(anti-spoof must drop, not audit, before a credential can be delivered).`,
       code: SECRETS_UNSUPPORTED_HOST,
     };
   }

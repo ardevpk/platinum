@@ -277,15 +277,59 @@ In order of how often, in this session:
 ## 6b. Org-secret keyring rotation
 
 **Enable order: hosts first, keyring second.** A host may only carry a
-credential once it advertises the datapath (`secretsV >= 1`, recorded as
-`hosts.secret_policy_v`); the CP refuses a lease to any host below that with
-`423 secrets_unsupported_host`, and refuses to place a credential-bearing
-sandbox there. So roll the host-agent across the fleet *before* setting
-`PT_SECRETS_ACTIVE_KID`. Doing it the other way round does not corrupt
-anything, but every bound sandbox 503s on its credentialed requests until the
-host it landed on is upgraded. The signal falls as well as rises: roll a host
-back to a binary without the datapath and its `secret_policy_v` returns to 0
-within one heartbeat, taking it out of the placement pool.
+credential once it advertises the datapath (`secretsV >= SECRETS_WIRE_VERSION`
+in `orgSecrets/lease.ts`, recorded as `hosts.secret_policy_v`); the CP refuses a
+lease to any host below that with `423 secrets_unsupported_host`, and refuses to
+place a credential-bearing sandbox there. So roll the host-agent across the
+fleet *before* setting `PT_SECRETS_ACTIVE_KID`. Doing it the other way round
+does not corrupt anything, but every bound sandbox 503s on its credentialed
+requests until the host it landed on is upgraded. The signal falls as well as
+rises: roll a host back to a binary without the datapath and its
+`secret_policy_v` returns to 0 within one heartbeat, taking it out of the
+placement pool. Read the constant rather than trusting a number written here —
+this paragraph said `>= 1` for the whole of the release that required 2.
+
+### A current agent is not enough: anti-spoof must ENFORCE
+
+`secretsCapability()` is an AND. The agent advertises the datapath only while
+the credential path is up **and** `antispoofEnforcing()` is true, because the
+egress proxy identifies a tenant by source IP and audit mode *counts* a spoofed
+packet instead of dropping it. `l2Mode()` reads `PT_L2_ISOLATION` from
+`/etc/platinum/host.env`, and **an unset value parses to `audit`**.
+
+So a fleet on a perfectly current binary reports `secret_policy_v = 0` and every
+lease 423s, with an error that used to say "upgrade the host agent". Fresh
+installs now write `PT_L2_ISOLATION=enforce` (`infra/scripts/host-install.sh`);
+hosts installed before that need migrating by hand.
+
+**Migrate an existing host — read the counters first.** Audit mode has been
+counting exactly what enforce would drop, so the go/no-go signal already exists
+on the box:
+
+```bash
+sudo nft list counters table bridge pt_l2_v1 | grep -A2 c_spoof
+#   c_spoof_ip / c_spoof_arp / c_spoof_mac — all must read `packets 0`
+```
+
+A non-zero counter means a live guest is sending traffic that enforce will drop:
+find it before flipping. All zero means the flip is inert:
+
+```bash
+grep -q '^PT_L2_ISOLATION=' /etc/platinum/host.env \
+  && sudo sed -i 's/^PT_L2_ISOLATION=.*/PT_L2_ISOLATION=enforce/' /etc/platinum/host.env \
+  || echo 'PT_L2_ISOLATION=enforce' | sudo tee -a /etc/platinum/host.env
+sudo systemctl restart platinum-host-agent      # running VMs survive this
+```
+
+One host at a time, confirming `secret_policy_v` flips to the wire version on
+the next heartbeat before starting the next. The restart does not disturb
+running guests (`recoverRunningVMs` re-adopts them; see the cheat sheet), and
+`journalctl -u platinum-host-agent` should log `anti-spoof armed (mode=enforce)`.
+
+**Counting live VMs: `pgrep -c cloud-hypervisor` always answers 0.** `comm` is
+truncated to 15 characters, so the process reads `cloud-hyperviso`. Use
+`pgrep -fc cloud-hypervisor`. A "no guests here" reading taken the wrong way is
+how a fleet-touching change gets called zero-risk on a host running 24 of them.
 
 
 Stored secret values are sealed with a keyring, not a single key:
