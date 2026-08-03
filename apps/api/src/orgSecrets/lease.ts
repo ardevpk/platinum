@@ -99,7 +99,10 @@ export type HostCapabilityRow = { secretPolicyV: number | null };
  * host first: the gate below refuses placement on anything that advertises less
  * than this, so the CP is always the last thing rolled.
  */
-export const SECRETS_WIRE_VERSION = 1;
+// v2 decouples credential transforms from the sandbox's default network
+// verdict. Hosts must understand rule-only overlays on default-open policies;
+// selecting a v1 host would accept the sandbox and then refuse to arm it.
+export const SECRETS_WIRE_VERSION = 2;
 
 /** The one code every "this host cannot carry a credential" refusal answers. */
 export const SECRETS_UNSUPPORTED_HOST = 'secrets_unsupported_host';

@@ -301,26 +301,18 @@ test('DELETE /:id/expose/:port bumps the generation with a jsonb merge too', asy
 
 // ── 3. a policy edit cannot disarm an attached credential ───────────────────
 
-test('POST /:id/network that drops the default-deny is REFUSED while a secret is bound', async () => {
+test('POST /:id/network can switch to allow-all while preserving the bound transform', async () => {
   seedSandbox();
   seedBinding();
-  // The one-liner a plain member — or the sandbox-scoped key inside the guest —
-  // could send. `sandboxes:write` is all it takes, and only an org owner/admin
-  // was ever allowed to attach the credential it disarms.
   const r = await req('POST', `/${ID}/network`, { allow_internet_access: true });
-  expect(r.status).toBe(409);
+  expect(r.status).toBe(200);
   const body = await jsonOf(r);
-  expect(body.code).toBe('policy_cannot_carry_secret');
-  expect(body.required.join(' ')).toContain(ALL_TRAFFIC);
-  // The hostname is REPORTED (it is what is at stake) but is no longer one of
-  // the things the caller has to fix — the merge derives it.
-  expect(body.required.length).toBe(1);
-  expect(body.secret_allow).toEqual(['api.stripe.com']);
-  // Refused BEFORE the host is touched and before anything is stored: the old
-  // behaviour was 200 {ok:true} plus an indefinite 503 on every HTTPS request to
-  // api.stripe.com, with nothing connecting the two.
-  expect(enqueued).toEqual([]);
-  expect(metaUpdate()).toBeUndefined();
+  expect(body.allow_internet_access).toBe(true);
+  expect(body.managed.destinations).toEqual(['api.stripe.com']);
+  expect(enqueued[0].payload).toMatchObject({ deny: [], domains: [], proxy: true });
+  expect(enqueued[0].payload.rules).toEqual([{ host: 'api.stripe.com', headers: { authorization: PLACEHOLDER } }]);
+  const written = JSON.parse(metaUpdate()!.sql.metadata.params[0]);
+  expect(written.network).toMatchObject({ deny: [], domains: [], proxy: false });
 });
 
 // A policy that keeps deny-all but never names the secret's host used to be
@@ -364,13 +356,13 @@ test('the response separates the tenant policy (`owned`) from the derived half (
   expect(JSON.stringify(body)).not.toContain(PLACEHOLDER);
 });
 
-test('the LEGACY /egress-policy surface is gated too (one write path, one gate)', async () => {
+test('the LEGACY /egress-policy allow-all surface preserves the transform too', async () => {
   seedSandbox();
   seedBinding();
   const r = await req('POST', `/${ID}/egress-policy`, { mode: 'allow', cidrs: [] });
-  expect(r.status).toBe(409);
-  expect((await jsonOf(r)).code).toBe('policy_cannot_carry_secret');
-  expect(enqueued).toEqual([]);
+  expect(r.status).toBe(200);
+  expect(enqueued[0].payload).toMatchObject({ deny: [], domains: [], proxy: true });
+  expect(enqueued[0].payload.rules).toEqual([{ host: 'api.stripe.com', headers: { authorization: PLACEHOLDER } }]);
 });
 
 test('a policy that STILL carries the credential is applied, with the derived rule merged in', async () => {
