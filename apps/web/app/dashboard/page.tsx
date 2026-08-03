@@ -8080,7 +8080,7 @@ function SecretRotateDrawer({ api, secret, onClose, onDone }) {
     h(Field, { label: 'New value', className: 'mt-5', hint: 'Live within seconds. Revoke the old one at its provider too.' },
       h('input', {
         type: 'password', className: 'input w-full' + (valueProblem ? ' input-error' : ''),
-        value, autoFocus: true, placeholder: 'sk_live_…', spellCheck: false,
+        value, autoFocus: true, placeholder: 'Bearer abc123…', spellCheck: false,
         autoComplete: 'off', autoCorrect: 'off', autoCapitalize: 'off',
         onChange: e => setValue(e.target.value),
         onKeyDown: e => { if (e.key === 'Enter') submit(); },
