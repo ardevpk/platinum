@@ -29,6 +29,7 @@ package cas
 // all of them simply return an error here and the caller writes bytes instead.
 
 import (
+	"fmt"
 	"os"
 	"syscall"
 	"unsafe"
@@ -59,6 +60,19 @@ func cloneChunkInto(dst *os.File, chunkPath string, srcLen int64, dstOffset int6
 		return err
 	}
 	defer src.Close()
+
+	// The cached file must be EXACTLY srcLen. Cloning srcLen from a shorter file
+	// already fails, but from a LONGER one it succeeds by taking the prefix —
+	// which would quietly assemble bytes from a corrupt cache entry and skip
+	// fetchChunk's length-mismatch recovery (delete the file, refetch from S3).
+	// One fstat keeps that guard while preserving the no-data-read fast path.
+	fi, err := src.Stat()
+	if err != nil {
+		return err
+	}
+	if fi.Size() != srcLen {
+		return fmt.Errorf("cas: cached chunk %s is %d bytes, want %d", chunkPath, fi.Size(), srcLen)
+	}
 
 	arg := fileCloneRange{
 		srcFd:      int64(src.Fd()),

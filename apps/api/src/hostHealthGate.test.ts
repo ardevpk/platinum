@@ -88,7 +88,14 @@ test('scheduler wires the over-provision guard into NEW placement only, not resu
   const SRC = readFileSync(join(import.meta.dir, 'scheduler.ts'), 'utf8');
   // Embedded in the candidate WHERE of the anywhere-placement query …
   const cand = SRC.slice(SRC.indexOf('async function tryAllocateOnAnyHost'), SRC.indexOf('export async function schedule('));
-  expect(cand.includes('${diskOverProvisionGate()}')).toBe(true);
+  // Match the CALL, not its exact argument text — asserting the literal
+  // `diskOverProvisionGate()` is how this test broke when the incoming box
+  // started being sized instead of charged a flat constant.
+  expect(/\$\{diskOverProvisionGate\(/.test(cand)).toBe(true);
+  // The box being placed must be sized, not charged a fixed worst case: create
+  // accepts disk_gb up to 100, so a flat 40 GiB would let a host with 50 GiB of
+  // headroom admit a 100 GiB rootfs.
+  expect(cand.includes('incomingRootfsCeiling(req.diskGb)')).toBe(true);
   // … but NOT in the pinned-host paths — resuming a sandbox that already lives on
   // a host must never be blocked by a fleet-level over-commit refuse.
   const onHost = SRC.slice(SRC.indexOf('export async function scheduleOnHost'), SRC.indexOf('export async function releaseCapacity'));
