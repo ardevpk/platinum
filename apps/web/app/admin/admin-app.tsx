@@ -4544,6 +4544,17 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
       .catch(() => setIdentity(null));
   }, []);
 
+  // Escape closes the mobile nav drawer — same reflex as every dialog here.
+  // Must stay ABOVE the loading/error early-returns below: a hook declared
+  // after them runs on the loaded render but not the loading one, which is
+  // "Rendered more hooks than during the previous render" and a blank panel.
+  useEffect(() => {
+    if (!navOpen) return;
+    const onKey = (e) => { if (e.key === 'Escape') setNavOpen(false); };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [navOpen]);
+
   if (loading && !data) return html`<div class="min-h-screen flex items-center justify-center text-zinc-500"><${Spinner} /><span class="ml-2 text-xs">loading cluster…</span></div>`;
   if (err && !data) return html`<div class="min-h-screen flex items-center justify-center text-red-400 text-xs">${err}</div>`;
 
@@ -4560,13 +4571,6 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
     setSub(subId || sec?.subs?.[0]?.id || null);
     setNavOpen(false);   // mobile: the drawer got you here, get out of the way
   };
-  // Escape closes the drawer — same reflex as every dialog in this panel.
-  useEffect(() => {
-    if (!navOpen) return;
-    const onKey = (e) => { if (e.key === 'Escape') setNavOpen(false); };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [navOpen]);
 
   const Body = () => {
     switch (tab) {
