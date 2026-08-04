@@ -1744,12 +1744,27 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
   const { planRebalance, REBALANCE_MIGRATIONS_PER_CYCLE, REBALANCE_COOLDOWN_SEC, REBALANCE_EPISODE_SEC } = await import('./rebalance');
 
   // A drain is a stronger and more urgent signal than a gradient, and it targets
-  // the lowest-CPU host while this targets the emptiest-disk host. Letting both
-  // run would have them compete for the same stopped sandboxes and could move one
-  // ONTO a host that is being evacuated. Drain wins; rebalance waits it out.
+  // the lowest-CPU host while this targets the emptiest-disk host. Running both
+  // at once would have them compete for the same stopped sandboxes and could
+  // move one ONTO a host that is being evacuated. Drain wins.
+  //
+  // But only while it still has work to do. A host stays state='draining' from
+  // the moment it is condemned until an operator removes it — node-2 sat there
+  // awaiting an RMA after its 5th unplanned reboot — and gating on the mere
+  // EXISTENCE of a draining host would disable rebalancing for that entire
+  // period, which is exactly when the surviving hosts are absorbing its load and
+  // most need levelling. So the test is whether anything is still queued to
+  // evacuate, using the same movability filter the drain pass itself applies.
   const draining = await db.execute(sql`
-    SELECT 1 FROM hosts WHERE state = 'draining' AND ${regionScope(sql`region`)} LIMIT 1`);
-  if ((draining as any[]).length) return { moved: 0, reason: 'a host is draining — drain takes priority' };
+    SELECT 1 FROM hosts h
+     WHERE h.state = 'draining' AND ${regionScope(sql`h.region`)}
+       AND EXISTS (
+         SELECT 1 FROM ${sandboxes} s
+          WHERE s.host_id = h.id AND s.state = 'stopped' AND s.deleted_at IS NULL
+            AND (s.metadata->>'pool') IS NULL AND s.org_id <> ${BUILDER_ORG_ID}
+            AND s.snap_refs_rootfs_key IS NOT NULL AND s.snap_refs_mem_key IS NOT NULL)
+     LIMIT 1`);
+  if ((draining as any[]).length) return { moved: 0, reason: 'a host is still evacuating — drain takes priority' };
 
   // One query answers both questions. Inside the cooldown we must not move at
   // all (disk metrics have not caught up); inside the wider episode window we
@@ -2221,6 +2236,7 @@ async function reconcileDrainingHosts(): Promise<void> {
   const draining = await db.execute(sql`SELECT id FROM hosts WHERE state = 'draining' AND ${regionScope(sql`region`)}`);
   if (!(draining as any[]).length) return;
   const { migrateSandbox, migrationCompatReason } = await import('./migration');
+  const { recordHostEvent } = await import('./hostEvents');
   const allHosts = await db.select().from(hosts);
   const cpu = (h: any) => Number((h.metadata as any)?.cpu_used_pct ?? 0);
   // Region scope on the target set too: a cold-migrate ships an S3 CAS snapshot
@@ -2265,12 +2281,57 @@ async function reconcileDrainingHosts(): Promise<void> {
       }
     }
 
+    // A sandbox that CANNOT migrate must still be able to leave a dying host.
+    //
+    // Warm-fork / disk-only VMs keep only a rootfs: their stop-snap holds a
+    // 181-byte stop-meta.json and nothing else, and snap/ is symlinks into the
+    // shared stateful template they were CoW-forked from. With no memory image
+    // there is nothing for fetch_snap to restore, and the rsync fallback needs
+    // host→host ssh, which this fleet forbids. So they were SKIPPED — left to
+    // "ride out a reboot on local disk" (FMEA G7c).
+    //
+    // That reasoning holds for a reboot and fails for a death. node-2 was
+    // condemned on 2026-08-04 after its 5th unplanned reboot since Jul 22, and
+    // a skipped sandbox sat on it for 10 days with its ONLY copy on that disk.
+    // I archived it by hand; nothing in the system would have.
+    //
+    // Archive is the evacuation path for this class, and it is the same
+    // primitive the auto-archive sweep already runs thousands of times: the
+    // rootfs goes to S3 and the sandbox starts on ANY host afterwards. Doing it
+    // here just stops the box waiting out its retention window (up to
+    // auto_archive_days, default 7) while sitting on hardware we have condemned.
+    const unmovable = await db.execute(sql`
+      SELECT id FROM ${sandboxes}
+       WHERE host_id = ${dh.id} AND state = 'stopped' AND deleted_at IS NULL
+         AND (metadata->>'pool') IS NULL AND org_id <> ${BUILDER_ORG_ID}
+         AND (snap_refs_rootfs_key IS NULL OR snap_refs_mem_key IS NULL)
+         AND archive_s3_key IS NULL
+       LIMIT ${DRAIN_MIGRATIONS_PER_CYCLE}
+    `);
+    for (const s of (unmovable as any[])) {
+      try {
+        // Claim it the same way POST /:id/archive does, so the two paths cannot
+        // both drive one sandbox, and so the existing archive machinery (the
+        // stuck-archive reaper, the source-gone terminalizer) applies unchanged.
+        const claimed = await db.execute(sql`
+          UPDATE ${sandboxes} SET state = 'archiving'
+           WHERE id = ${s.id} AND state = 'stopped' AND deleted_at IS NULL
+          RETURNING id`);
+        if (!(claimed as any[]).length) continue;   // raced a start/delete — leave it alone
+        await enqueueHostCommand({ hostId: dh.id, sandboxId: s.id as string, op: 'sandbox.archive', payload: { sandboxId: s.id } });
+        recordHostEvent({
+          hostId: dh.id, sandboxId: s.id as string,
+          kind: 'drain_archive_unmovable', severity: 'info',
+          message: 'drain: sandbox has no cross-host snapshot — archiving to S3 so it can leave this host',
+        });
+        console.log(`[reconciler] drain ${dh.id}: archiving unmovable ${s.id} (no S3 snapshot → cannot migrate)`);
+      } catch (e: any) {
+        console.warn(`[reconciler] drain ${dh.id}: ${s.id} archive-to-evacuate failed (will retry): ${e.message}`);
+      }
+    }
+
     // Only evacuate stopped sandboxes that ACTUALLY have a cross-host snapshot in
-    // S3 (rootfs + mem refs). Warm-fork / disk-only VMs (e.g. kortix-computer)
-    // keep their rootfs local with no S3 snap → a cross-DC migrate can only
-    // rsync, which has no host↔host transport here, so it fails EVERY cycle
-    // forever on real prod VMs (FMEA G7c). Skip them — they ride out a reboot on
-    // local disk. (Their rootfs survives; they resume same-host after.)
+    // S3 (rootfs + mem refs) — the rest were just archived above.
     const stopped = await db.execute(sql`
       SELECT id FROM ${sandboxes}
        WHERE host_id = ${dh.id} AND state = 'stopped' AND deleted_at IS NULL
