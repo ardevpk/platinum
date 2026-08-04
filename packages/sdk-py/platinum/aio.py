@@ -208,11 +208,30 @@ class _AsyncSandboxes:
                             host_id=s.get("hostId"))
 
     async def list(self, *, limit: int = 50, offset: int = 0,
-                   state: Optional[str] = None) -> dict[str, Any]:
-        """List sandboxes (paginated). Returns ``{rows, total, has_more}``."""
+                   state: Optional[str] = None, parent_id: Optional[str] = None,
+                   roots_only: bool = False) -> dict[str, Any]:
+        """List sandboxes (paginated). Returns ``{rows, total, has_more}``.
+
+        ``parent_id`` narrows to that sandbox's direct children;
+        ``roots_only=True`` narrows to top-level sandboxes. ``roots_only``
+        wins, so passing both cannot produce a contradictory filter.
+        """
         return cast("dict[str, Any]", await self._c.request("GET", "/v1/sandboxes",
                                      query={"paginated": "true", "limit": limit,
-                                            "offset": offset, "state": state}))
+                                            "offset": offset, "state": state,
+                                            "parent_id": "none" if roots_only else parent_id}))
+
+    # Annotated with typing.List, not the builtin: `list` is shadowed by the
+    # list() method above it in this class body, and lowercase `list[...]` here
+    # resolves to that method under mypy (--strict trips on it).
+    async def children(self, sandbox_id: str) -> List[dict[str, Any]]:
+        """The direct children of one sandbox.
+
+        Raises ``NotFoundError`` for a sandbox you do not own, rather than
+        returning an empty list.
+        """
+        return cast("List[dict[str, Any]]",
+                    await self._c.request("GET", f"/v1/sandboxes/{sandbox_id}/children"))
 
     async def iter(self, *, state: Optional[str] = None, page_size: int = 100) -> AsyncIterator[dict[str, Any]]:
         """Async-iterate ALL sandboxes (auto-pagination over list()):

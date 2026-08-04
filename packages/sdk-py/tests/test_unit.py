@@ -5,6 +5,7 @@ Run:  pip install -e '.[test]' && pytest
 """
 
 import asyncio
+import inspect
 import json
 import os
 
@@ -363,6 +364,49 @@ def test_async_iter_and_watch():
             events = [e async for e in sb.files.watch("/w", max_seconds=5)]
             assert [e["event"] for e in events] == ["ready", "change"]
     run(main())
+
+
+def test_children_route_mirrored_sync_and_async():
+    """children() shipped on the sync client only; pin the route on both so the
+    async twin cannot come back as a differently-shaped stub."""
+    seen = []
+    def handler(req):
+        seen.append((req.method, req.url.path))
+        return httpx.Response(200, json=[{"id": "sbx_kid"}])
+
+    assert [r["id"] for r in make_client(handler).sandboxes.children("sbx_p")] == ["sbx_kid"]
+
+    async def main():
+        async with make_async_client(handler) as dn:
+            assert [r["id"] for r in await dn.sandboxes.children("sbx_p")] == ["sbx_kid"]
+    run(main())
+
+    assert seen == [("GET", "/v1/sandboxes/sbx_p/children")] * 2
+
+
+def test_list_parent_filters_mirrored_sync_and_async():
+    """The other half of parent/child listing. Both clients must accept
+    parent_id/roots_only AND put them on the wire identically — including
+    'none', the server's sentinel for "no parent", and roots_only winning over
+    a parent_id given alongside it."""
+    seen = []
+    def handler(req):
+        seen.append(dict(req.url.params))
+        return httpx.Response(200, json={"rows": [], "total": 0, "has_more": False})
+
+    dn = make_client(handler)
+    dn.sandboxes.list(parent_id="sbx_p")
+    dn.sandboxes.list(roots_only=True, parent_id="sbx_p")
+
+    async def main():
+        async with make_async_client(handler) as adn:
+            await adn.sandboxes.list(parent_id="sbx_p")
+            await adn.sandboxes.list(roots_only=True, parent_id="sbx_p")
+    run(main())
+
+    assert seen[:2] == [{"paginated": "true", "limit": "50", "offset": "0", "parent_id": "sbx_p"},
+                        {"paginated": "true", "limit": "50", "offset": "0", "parent_id": "none"}]
+    assert seen[2:] == seen[:2]
 
 
 # ── org secrets ────────────────────────────────────────────────────────────
@@ -883,19 +927,174 @@ def test_async_secrets_mirror_the_sync_bodies():
     assert sync_seen == async_seen
 
 
-def test_async_mirrors_sync_surface():
-    """Every sync method in the parity manifest must exist on the async client
-    with the same (python) name — keeps platinum.aio from drifting."""
+# Sync members whose async twin is spelled differently. Mapped rather than
+# exempted, so the twin still has to exist: httpx names the coroutine teardown
+# `aclose()` and the async client follows that convention.
+_ASYNC_NAME_OVERRIDES = {"close": "aclose"}
+
+# Sync members with genuinely NO async form, keyed by full dotted path so an
+# exemption can never leak to a same-named member on another sub-client. Every
+# entry must carry the reason it cannot be mirrored. Empty is the goal —
+# anything parked here is a real hole in platinum.aio, not a naming quirk.
+_ASYNC_SURFACE_EXEMPT: dict[str, str] = {}
+
+# Same idea one level down: a PARAMETER of a mirrored method that the async
+# twin legitimately does not take, or takes with a different default. Keyed
+# "dotted.path(param)". Currently empty, and that is the honest state — every
+# twin pair takes identical arguments. An async-only knob (a timeout the sync
+# call has no use for, say) does NOT belong here: the walk is one-directional
+# and never looks at parameters only the async side has.
+_ASYNC_PARAM_EXEMPT: dict[str, str] = {}
+
+# Twins that mirror the name AND the signature but are a plain `def` on the
+# async client. That still breaks every caller that awaits them, so it is a gap
+# by default; the entries here are the members that legitimately issue no
+# request and so have nothing to await on either side.
+_ASYNC_SYNC_TWIN_OK = {
+    "sandbox.exposed_url": "reads the handle's own state — makes no request",
+}
+
+
+def _public_members(obj):
+    return [n for n in dir(obj) if not n.startswith("_")]
+
+
+def _is_sub_client(value):
+    """Our own sub-client objects (.sandboxes, .files, .secrets, …) — the thing
+    worth recursing into. Bound methods and plain str/list/None attributes are
+    leaves, and a sub-client merely resolving on both sides says nothing about
+    the methods hanging off it."""
+    return not callable(value) and type(value).__module__.split(".")[0] == "platinum"
+
+
+def _async_surface_gaps(sync_obj, async_obj, path):
+    """Public members of ``sync_obj`` that ``async_obj`` does not have, walked
+    recursively into sub-clients (.sandboxes, .files, .secrets, …) — that is
+    where most of the surface lives and where drift actually happens."""
+    gaps = []
+    for name in _public_members(sync_obj):
+        full = f"{path}.{name}"
+        if full in _ASYNC_SURFACE_EXEMPT:
+            continue
+        twin = _ASYNC_NAME_OVERRIDES.get(name, name)
+        if not hasattr(async_obj, twin):
+            gaps.append(full)
+            continue
+        value = getattr(sync_obj, name)
+        if _is_sub_client(value):
+            gaps += _async_surface_gaps(value, getattr(async_obj, twin), full)
+    return gaps
+
+
+def _async_signature_gaps(sync_obj, async_obj, path):
+    """Twin pairs whose async signature does not accept everything the sync one
+    does — the same walk, one level deeper than existence.
+
+    Existence is not parity: sandboxes.list mirrored by NAME for a release
+    while silently dropping parent_id/roots_only, so
+    ``await dn.sandboxes.list(parent_id=p)`` raised TypeError on a call the
+    sync client answered. hasattr can never see that.
+
+    One-directional, like the existence walk: a parameter only the ASYNC twin
+    takes breaks nothing for code moving sync -> async, so it is not a gap.
+    """
+    gaps = []
+    for name in _public_members(sync_obj):
+        full = f"{path}.{name}"
+        if full in _ASYNC_SURFACE_EXEMPT:
+            continue
+        twin = _ASYNC_NAME_OVERRIDES.get(name, name)
+        if not hasattr(async_obj, twin):
+            continue          # a missing member is _async_surface_gaps' finding
+        sync_value, async_value = getattr(sync_obj, name), getattr(async_obj, twin)
+        if _is_sub_client(sync_value):
+            gaps += _async_signature_gaps(sync_value, async_value, full)
+            continue
+        if not callable(sync_value):
+            continue
+        if not callable(async_value):
+            gaps.append(f"{full}: callable on the sync client, not on the async one")
+            continue
+        if (full not in _ASYNC_SYNC_TWIN_OK
+                and not inspect.iscoroutinefunction(async_value)
+                and not inspect.isasyncgenfunction(async_value)):
+            # Identical name, identical signature, still unusable: `await` on a
+            # plain def raises at runtime, and neither of the other two gates
+            # looks at what the twin actually is.
+            gaps.append(f"{full}: async twin is a plain def — cannot be awaited")
+            continue
+        # Both sides are bound methods here, so `self` is already gone. All four
+        # shapes the clients use (def / async def / generator / async generator)
+        # report their parameters identically, so one comparison covers them.
+        sync_params = inspect.signature(sync_value).parameters
+        async_params = inspect.signature(async_value).parameters
+        for pname, param in sync_params.items():
+            if f"{full}({pname})" in _ASYNC_PARAM_EXEMPT:
+                continue
+            twin_param = async_params.get(pname)
+            if twin_param is None:
+                gaps.append(f"{full}({pname}): not accepted by the async twin")
+            elif twin_param.default != param.default:
+                gaps.append(f"{full}({pname}): default {param.default!r} -> {twin_param.default!r}")
+            elif twin_param.kind != param.kind:
+                # e.g. positional on one side, keyword-only on the other — the
+                # call still type-checks by name and then fails at runtime.
+                gaps.append(f"{full}({pname}): {param.kind.name} -> {twin_param.kind.name}")
+    return gaps
+
+
+def _twin_roots():
+    """The sync/async object pairs both reflection passes walk. Two entry
+    points, because a sandbox handle is not reachable from the client without
+    a live API — between them they cover every sub-client."""
     import platinum.aio as aio
+    sync_dn = Platinum(token="x", api_url="http://127.0.0.1:1")
+    dn = AsyncPlatinum(token="x", api_url="http://127.0.0.1:1")
+    return [(sync_dn, dn, "client"),
+            (Sandbox(sync_dn, "sbx_x"), aio.AsyncSandbox(dn, "sbx_x"), "sandbox")]
+
+
+# Three gates, kept apart because they fail on three different mistakes:
+# implemented-but-undeclared (existence), implemented-but-incomplete
+# (signatures), and declared-but-unimplemented (the manifest).
+
+
+def test_async_mirrors_sync_surface():
+    """platinum.aio must expose every public member the sync client does.
+
+    Reflected against the real sync client rather than the manifest, because
+    that is what catches an op which is implemented but never declared — how
+    sandboxes.children stayed invisible to both parity gates for a release.
+    """
+    gaps = []
+    for sync_obj, async_obj, label in _twin_roots():
+        gaps += _async_surface_gaps(sync_obj, async_obj, label)
+    assert not gaps, f"on the sync client but missing from platinum.aio: {gaps}"
+
+
+def test_async_twins_accept_the_same_arguments():
+    """A mirrored NAME with a narrower signature is still a broken mirror —
+    see _async_signature_gaps for the one that shipped."""
+    gaps = []
+    for sync_obj, async_obj, label in _twin_roots():
+        gaps += _async_signature_gaps(sync_obj, async_obj, label)
+    assert not gaps, f"async twin narrower than the sync method: {gaps}"
+
+
+def test_parity_manifest_implemented_on_async_client():
+    """The reverse direction: declared in sdk-parity.json, never implemented on
+    the async client. Its own test so an installed-package run (no manifest on
+    disk) skips visibly here instead of taking the reflection gates down with
+    it — or, worse, passing silently."""
     manifest_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                  "..", "..", "sdk-parity.json")
     if not os.path.exists(manifest_path):
         pytest.skip("sdk-parity.json not present (installed-package run)")
     with open(manifest_path) as f:
         manifest = json.load(f)
+    import platinum.aio as aio
     dn = AsyncPlatinum(token="x", api_url="http://127.0.0.1:1")
-    sbx = aio.AsyncSandbox(dn, "sbx_x")
-    roots = {"client": dn, "sandbox": sbx}
+    roots = {"client": dn, "sandbox": aio.AsyncSandbox(dn, "sbx_x")}
     missing = []
     for root, obj in roots.items():
         for e in manifest[root]:
