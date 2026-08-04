@@ -7,6 +7,7 @@
     { "op": "sandboxes.get",      "ts": "sandboxes.get",      "py": "sandboxes.get" },
     { "op": "sandboxes.connect",  "ts": "sandboxes.connect",  "py": "sandboxes.connect" },
     { "op": "sandboxes.list",     "ts": "sandboxes.list",     "py": "sandboxes.list" },
+    { "op": "sandboxes.children", "ts": "sandboxes.children", "py": "sandboxes.children" },
     { "op": "sandboxes.iterate",  "ts": "sandboxes.iterate",  "py": "sandboxes.iter" },
     { "op": "sandboxes.delete",   "ts": "sandboxes.delete",   "py": "sandboxes.delete" },
     { "op": "sandboxes.rename",   "ts": "sandboxes.rename",   "py": "sandboxes.rename" },
