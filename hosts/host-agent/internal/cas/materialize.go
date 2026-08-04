@@ -88,6 +88,25 @@ func LocalChunkPath(sha string) string {
 	return path.Join(LocalChunkDir, sha[:2], sha)
 }
 
+// placeChunk puts one chunk's bytes at offset in the file being assembled,
+// preferring an extent clone from the local cache over copying them. It reports
+// whether the clone took. A clone failure of ANY kind — no reflink on this
+// filesystem, chunk not cached, unaligned length, older kernel — falls through
+// to the pwrite, which is the contract; only the pwrite can return an error.
+//
+// The assembly loop and its tests both go through this one function on purpose.
+// A test that re-implements clone-then-fall-back exercises the test's copy of
+// the sequence, not production's, and the two drift.
+func placeChunk(out *os.File, sha string, data []byte, offset int64) (bool, error) {
+	if cloneChunkInto(out, LocalChunkPath(sha), int64(len(data)), offset) == nil {
+		return true, nil
+	}
+	if _, err := out.WriteAt(data, offset); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
 // primeLocalCache writes `data` into /var/platinum/data/cas-chunks/<sha>
 // best-effort. Called from the uploader's worker goroutines for chunks
 // we either just PUT to S3 or HEAD-confirmed are already there — in
@@ -414,15 +433,16 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 
 			// An S3 fetch has just written the chunk to the local cache, so a
 			// clone can still succeed here and save the pwrite.
-			if cloneChunkInto(out, LocalChunkPath(sha), int64(len(data)), offset) == nil {
-				cloned.Add(1)
-				return
-			}
-			if _, err := out.WriteAt(data, offset); err != nil {
+			didClone, err := placeChunk(out, sha, data, offset)
+			if err != nil {
 				firstErr.CompareAndSwap(nil, fmt.Errorf("chunk %d pwrite: %w", idx, err))
 				return
 			}
-			copied.Add(1)
+			if didClone {
+				cloned.Add(1)
+			} else {
+				copied.Add(1)
+			}
 		}(i)
 	}
 	wg.Wait()
