@@ -312,6 +312,18 @@ async function cycle(): Promise<void> {
   // (no connected user → invisible; auto-resumes on the new host on next access).
   await reconcileDrainingHosts();
 
+  // 1.6c) Fleet rebalance. Move stopped sandboxes DOWN the disk gradient so a
+  // host never climbs alone into the 90% cordon, and so a newly added host
+  // absorbs EXISTING load instead of only future placements. Declines on its own
+  // whenever a drain is in flight, the fleet is level, or it moved recently.
+  try {
+    await rebalanceFleet();
+  } catch (e: any) {
+    // Purely an optimisation — it must never be able to break a reconcile cycle
+    // that also does capacity, billing and failover.
+    console.warn(`[reconciler] rebalance pass failed: ${e.message}`);
+  }
+
   // 1.7) Stuck-'migrating' reaper (FMEA G4): a CP death mid-migrate (or a host
   // lost while migrating) strands a row in 'migrating' forever — no other pass
   // covers it (the stuck-transition sweep deliberately excludes 'migrating').
@@ -1518,7 +1530,7 @@ async function cycle(): Promise<void> {
            AND ${regionScope(sql`h.region`)}
       )
       UPDATE hosts h
-         SET metadata = (COALESCE(h.metadata, '{}'::jsonb) - 'cordoned' - 'cordonReason' - 'cordonedAt')
+         SET metadata = (COALESCE(h.metadata, '{}'::jsonb) - 'cordoned' - 'cordonReason' - 'cordonedAt' - 'autoDrainedAt')
         FROM health
        WHERE h.id = health.id
          AND health.stuck_boots = 0
@@ -1582,6 +1594,7 @@ async function cycle(): Promise<void> {
           FROM bursts GROUP BY 1
       )
       SELECT h.id, agg.resets, agg.last_reset, agg.worst, h.state,
+             h.metadata->>'autoDrainedAt' AS auto_drained_at,
              COALESCE(h.metadata->>'cordonReason', '') AS cordon_reason,
              (SELECT count(*) FROM hosts p
                WHERE p.id <> h.id AND p.state = 'ready'
@@ -1609,15 +1622,33 @@ async function cycle(): Promise<void> {
           context: { resets, worstBurst: Number(r.worst), lastReset: r.last_reset } });
         captureException(new Error(msg), { hostId: r.id, kind: 'host_reset_cordon' } as any);
       }
-      if (resets >= 2 && r.state === 'ready' && peers > 0) {
-        await db.execute(sql`UPDATE hosts SET state = 'draining' WHERE id = ${r.id} AND state = 'ready'`);
+      // ONCE per hardware fault, not once per cycle. /internal/hosts/:id/state
+      // is host-agent callable ("self-test -> ready"), so a host that keeps
+      // resetting posts itself back to 'ready' and this rule would re-drain it
+      // every ~10 s reconciler tick — observed on prod node-2: four
+      // host_reset_drain events in 35 seconds, each one paging. The drain
+      // itself was harmless (nothing left to evacuate); the alert storm was
+      // not.
+      //
+      // autoDrainedAt is the latch. It is cleared by the same operator action
+      // that clears the sticky host_reset cordon — i.e. after an RMA — so a
+      // machine that is genuinely returned to service can be drained again if
+      // it starts resetting anew.
+      const alreadyAutoDrained = !!r.auto_drained_at;
+      if (resets >= 2 && r.state === 'ready' && peers > 0 && !alreadyAutoDrained) {
+        await db.execute(sql`
+          UPDATE hosts
+             SET state = 'draining',
+                 metadata = COALESCE(metadata, '{}'::jsonb)
+                          || jsonb_build_object('autoDrainedAt', now()::text)
+           WHERE id = ${r.id} AND state = 'ready'`);
         const msg = `host draining automatically: ${resets} hard-resets in 30d with ${peers} healthy peer(s) — `
           + `evacuating stopped sandboxes to other machines (running boxes stay; §1.52 restores them from backup if it resets again)`;
         console.warn(`[reconciler] AUTO-DRAIN host ${r.id} — ${msg}`);
         recordHostEvent({ hostId: r.id as string, kind: 'host_reset_drain', severity: 'error', message: msg,
           context: { resets, healthyPeers: peers } });
         captureException(new Error(msg), { hostId: r.id, kind: 'host_reset_drain' } as any);
-      } else if (resets >= 2 && r.state === 'ready' && peers === 0) {
+      } else if (resets >= 2 && r.state === 'ready' && peers === 0 && !alreadyAutoDrained) {
         console.warn(`[reconciler] host ${r.id} has ${resets} resets but NO healthy same-family peer — cordoned only, not drained (nowhere to evacuate to)`);
       }
     }
@@ -1683,6 +1714,135 @@ async function cycle(): Promise<void> {
 // limited so a drain doesn't stampede one target with concurrent cold migrations
 // (each is an S3 CAS transfer). The host empties over a few cycles.
 const DRAIN_MIGRATIONS_PER_CYCLE = 3;
+
+// ── Fleet rebalance (cycle step 1.6c) ─────────────────────────────────────
+//
+// The control law — thresholds, hysteresis, source/target selection — lives in
+// rebalance.ts as a pure function so it can be tested against explicit fleet
+// shapes. This half is the IO: read the gradient, ask the planner, move.
+//
+// Safe by construction, reusing exactly the filter the drain pass already proved
+// on prod: only STOPPED sandboxes that have BOTH S3 snapshot refs move. Such a
+// sandbox has no connected user and no running VM, and its bytes travel via S3
+// CAS, so the move is invisible — it resumes on the new host on next access,
+// which is the cold start it would have had anyway. A RUNNING sandbox is never
+// touched.
+
+/**
+ * One rebalance step: move a small number of stopped sandboxes from the fullest
+ * host to the emptiest, when the gap is wide enough to be worth the transfer.
+ *
+ * Returns what it did, or WHY IT DECLINED — the admin panel calls this directly
+ * for a manual "rebalance now", and an operator who pushes a button deserves to
+ * be told why nothing happened rather than getting a silent no-op.
+ */
+export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
+  moved: number; reason: string;
+  source?: string; target?: string; spreadPct?: number | null;
+}> {
+  const { migrateSandbox } = await import('./migration');
+  const { planRebalance, REBALANCE_MIGRATIONS_PER_CYCLE, REBALANCE_COOLDOWN_SEC, REBALANCE_EPISODE_SEC } = await import('./rebalance');
+
+  // A drain is a stronger and more urgent signal than a gradient, and it targets
+  // the lowest-CPU host while this targets the emptiest-disk host. Letting both
+  // run would have them compete for the same stopped sandboxes and could move one
+  // ONTO a host that is being evacuated. Drain wins; rebalance waits it out.
+  const draining = await db.execute(sql`
+    SELECT 1 FROM hosts WHERE state = 'draining' AND ${regionScope(sql`region`)} LIMIT 1`);
+  if ((draining as any[]).length) return { moved: 0, reason: 'a host is draining — drain takes priority' };
+
+  // One query answers both questions. Inside the cooldown we must not move at
+  // all (disk metrics have not caught up); inside the wider episode window we
+  // are mid-run, which lowers the threshold so the run finishes levelling the
+  // fleet instead of stopping on the line it started at.
+  let inEpisode = false;
+  if (!opts.force) {
+    const [last] = await db.execute(sql`
+      SELECT extract(epoch FROM NOW() - ts) AS age_sec
+        FROM host_events
+       WHERE kind = 'rebalance_migrate'
+         AND ts > NOW() - make_interval(secs => ${REBALANCE_EPISODE_SEC})
+       ORDER BY ts DESC LIMIT 1`) as any[];
+    const ageSec = last ? Number(last.age_sec) : null;
+    if (ageSec !== null && ageSec < REBALANCE_COOLDOWN_SEC) {
+      return { moved: 0, reason: 'cooling down — waiting for disk metrics to settle' };
+    }
+    inEpisode = ageSec !== null;
+  }
+
+  // Viable participants: healthy, heartbeating, uncordoned, in our region, and
+  // actually reporting disk. A cordoned host is excluded from BOTH ends — it must
+  // not receive load (that is what cordon means), and pulling from it is the
+  // drain's job, not this one's.
+  const rows = await db.execute(sql`
+    SELECT h.id, h.public_ip, h.family, h.region,
+           COALESCE((1 - (h.metadata->'diskUsage'->>'fsAvailBytes')::float
+                        / NULLIF((h.metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) AS disk_pct
+      FROM hosts h
+     WHERE h.state = 'ready'
+       AND (h.metadata->>'cordoned') IS DISTINCT FROM 'true'
+       AND h.last_heartbeat > NOW() - INTERVAL '30 seconds'
+       AND (h.metadata->'diskUsage'->>'fsTotalBytes') IS NOT NULL
+       AND ${regionScope(sql`h.region`)}`) as any[];
+
+  const plan = planRebalance(
+    rows.map((h) => ({ id: h.id as string, publicIp: h.public_ip, family: h.family, region: h.region, diskPct: Number(h.disk_pct) })),
+    { force: opts.force, inEpisode },
+  );
+  if (!plan.move) return { moved: 0, reason: plan.reason, spreadPct: plan.spreadPct };
+
+  // The same population the drain pass moves, for the same reason: a stopped
+  // sandbox with both S3 refs can be reconstituted anywhere in the region. Pool
+  // and builder VMs are excluded — fleet infrastructure, cheap to recreate in
+  // place, not worth a transfer.
+  //
+  // COLDEST FIRST. `sandboxes` has no updated_at, and ordering matters twice
+  // over: the least recently used sandbox is the one least likely to be resumed
+  // mid-move (a resume during migration is the one user-visible risk here), and
+  // it drains the stalest bytes off the full host first.
+  const movable = await db.execute(sql`
+    SELECT id FROM ${sandboxes}
+     WHERE host_id = ${plan.source.id} AND state = 'stopped' AND deleted_at IS NULL
+       AND (metadata->>'pool') IS NULL AND org_id <> ${BUILDER_ORG_ID}
+       AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
+     ORDER BY COALESCE(last_activity_at, stopped_at, created_at) ASC
+     LIMIT ${REBALANCE_MIGRATIONS_PER_CYCLE}`) as any[];
+
+  if (!movable.length) {
+    return { moved: 0, spreadPct: plan.spreadPct, source: plan.source.id, target: plan.target.id,
+      reason: `nothing movable on ${plan.source.publicIp ?? plan.source.id} (no stopped sandboxes with S3 snapshots)` };
+  }
+
+  const { recordHostEvent } = await import('./hostEvents');
+  let moved = 0;
+  for (const s of movable) {
+    try {
+      await migrateSandbox(s.id as string, { targetHostId: plan.target.id, keepStopped: true });
+      moved++;
+      console.log(`[reconciler] rebalance: ${s.id} ${plan.describe}`);
+    } catch (e: any) {
+      // Non-fatal and non-escalating: the gradient is still there next cycle, so a
+      // transient S3 hiccup simply retries. Logged at warn and NOT captured as an
+      // exception — a failed optional optimisation must never page anyone.
+      console.warn(`[reconciler] rebalance: ${s.id} failed (will retry): ${e.message}`);
+    }
+  }
+
+  if (moved) {
+    // One event per batch, which doubles as the cooldown marker read above.
+    recordHostEvent({
+      hostId: plan.source.id,
+      kind: 'rebalance_migrate',
+      severity: 'info',
+      message: `rebalance: moved ${moved} stopped sandbox(es) ${plan.describe}`,
+      context: { targetHostId: plan.target.id, moved, srcDiskPct: plan.source.diskPct, tgtDiskPct: plan.target.diskPct, spreadPct: plan.spreadPct },
+    });
+  }
+  return {
+    moved, source: plan.source.id, target: plan.target.id, spreadPct: plan.spreadPct,
+    reason: moved ? `moved ${moved} ${plan.describe}` : 'all migrations failed (will retry)',
+  };
+}
 
 // ── Terminal metering close-out (cycle step 3.53) ─────────────────────────
 
