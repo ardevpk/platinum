@@ -37,7 +37,10 @@ test('scheduler candidate gate keeps every load-bearing exclusion', () => {
     [/COALESCE\(\(metadata->>'cpu_used_pct'\)::float, 100\)\s*</, 'fail-CLOSED cpu_used_pct saturation gate'],
     [/COALESCE\(proxy_reachable, true\)/, 'reachability gate'],
     [/cpu_total \* \$\{cpuAllocRatio\(\)\} - cpu_allocated/, 'CPU overcommit via cpu_alloc_ratio'],
-    [/AND \$\{diskOverProvisionGate\(\)\}/, 'thin-provision over-provision guard (ENOSPC fix)'],
+    // Match the CALL, not its argument text. Pinning `diskOverProvisionGate()`
+    // with empty parens broke the moment the incoming sandbox started being
+    // sized instead of charged a flat constant — the guard was still wired in.
+    [/AND \$\{diskOverProvisionGate\(/, 'thin-provision over-provision guard (ENOSPC fix)'],
     [/\$\{hosts\.secretPolicyV\}\s*>=\s*\$\{minSecretPolicyV\}/, 'minimum secrets datapath version'],
   ];
   for (const [re, why] of need) expect(re.test(SRC), `scheduler.ts must keep: ${why}`).toBe(true);
