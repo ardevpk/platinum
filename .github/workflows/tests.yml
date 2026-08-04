@@ -241,12 +241,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
         with: { bun-version: 1.3.14 }
-      # Same dependency shape as the mcp job: the cli dev-depends on
-      # @platinum-dev/sdk (file:../sdk-ts) and resolves it to that package's
-      # dist, so sdk-ts has to be built before the cli's own install.
+      # Topological order, the same one the release build uses: the cli
+      # statically imports its `mcp` command, whose module graph resolves
+      # against packages/mcp/node_modules, and mcp wraps @platinum-dev/sdk
+      # resolved to sdk-ts's dist. Skip either install and every `pt` subprocess
+      # dies with "Cannot find module '@modelcontextprotocol/sdk/...'" — which
+      # looks like a failure of whichever command the test happened to run.
       - name: build sdk-ts
         working-directory: packages/sdk-ts
         run: bun install && bun run build
+      - name: install mcp
+        working-directory: packages/mcp
+        run: bun install
       - name: cli unit tests
         working-directory: packages/cli
         run: |
