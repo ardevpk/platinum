@@ -382,6 +382,24 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 			sha := manifest.Chunks[idx]
 			expectedLen := manifest.chunkSizeFor(idx)
 
+			offset := int64(idx) * int64(manifest.ChunkSize)
+
+			// Clone BEFORE reading. On a cache hit the bytes are already on
+			// this filesystem, so pointing the target's extents at them needs
+			// no read at all — and reading first would pull the whole template
+			// through memory just to discard it, which is most of the cost this
+			// change exists to remove.
+			//
+			// Trust model is unchanged from fetchChunk's local-hit path: the
+			// file was sha-verified when it was written. The length check is
+			// implicit — cloning expectedLen from a shorter file fails, and a
+			// failure falls through to the read-and-verify path below.
+			if cloneChunkInto(out, LocalChunkPath(sha), int64(expectedLen), offset) == nil {
+				localHits.Add(1)
+				cloned.Add(1)
+				return
+			}
+
 			data, fromS3, err := m.fetchChunk(ctx, sha, expectedLen, chunkPrefix)
 			if err != nil {
 				firstErr.CompareAndSwap(nil, fmt.Errorf("chunk %d (%s): %w", idx, sha, err))
@@ -394,13 +412,8 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 				localHits.Add(1)
 			}
 
-			offset := int64(idx) * int64(manifest.ChunkSize)
-			// Prefer pointing the target's extents at the cached chunk over
-			// copying its bytes. fetchChunk has already ensured the chunk is
-			// on local disk (a cache hit by definition, an S3 fetch by its
-			// write-then-rename), so the source is there in both cases — but
-			// that write is best-effort, so a missing file is normal and just
-			// falls through. See clone_linux.go for the trade-offs.
+			// An S3 fetch has just written the chunk to the local cache, so a
+			// clone can still succeed here and save the pwrite.
 			if cloneChunkInto(out, LocalChunkPath(sha), int64(len(data)), offset) == nil {
 				cloned.Add(1)
 				return
