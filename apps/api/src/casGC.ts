@@ -50,6 +50,7 @@
 
 import { sql } from './db/client';
 import { isLeader } from './leader';
+import { myDatacenters } from './regions';
 
 // Mirror the host GC's 24h, doubled for the S3 path because the stakes are
 // permanent loss rather than a re-fetch. No env knob — this is a safety floor,
@@ -121,16 +122,42 @@ function makeClient(cfg: S3Cfg): any {
 export type LiveManifest = { bucket: string | null; key: string; pinLocal: boolean };
 
 export async function liveManifestKeys(): Promise<LiveManifest[]> {
+  // Region-scoped. A template built in another region has its manifest in THAT
+  // region's bucket, so this CP can neither read it nor is it responsible for
+  // the chunks it references. Without this filter the sweep tries to fetch a
+  // US manifest key out of the EU bucket, 404s, and — being fail-closed —
+  // ABORTS THE ENTIRE FLEET-WIDE SWEEP, permanently, from the day the first US
+  // template exists. No-op today: regionScope() is `true` until PT_REGION is set.
+  // PT_REGION IS ALREADY SET in both prod and dev (eu-west), so this filter is
+  // ACTIVE — not dormant. It matches everything today only because every host
+  // and sandbox sits in an eu-west datacenter.
+  //
+  // A NULL or empty region MUST be treated as ours. This is a GC live set: an
+  // over-inclusive set merely fails to reclaim something, while an
+  // under-inclusive one DELETES DATA. `'' = ANY(ARRAY[...])` is false, so
+  // without this clause an unregioned row drops out of the live set and the S3
+  // sweep frees its chunks — permanently, because for an ARCHIVED sandbox S3 is
+  // the only copy.
+  //
+  // Not hypothetical: prod carries sbx_01KYK6HNFFXRJR0ZGWZY6XR26C, archived,
+  // region '', WITH snap refs. Caught before this shipped. Fail-open here is
+  // the same discipline the rest of the module already applies (the non-empty
+  // guard, the 48h safety window, the abort on any unreadable manifest).
+  const dcs = myDatacenters();
   const tpls = (await sql`
     SELECT manifest_s3_key AS key FROM templates
      WHERE manifest_s3_key IS NOT NULL AND state IN ('ready','building')
-       AND name NOT LIKE '%__deleted%'`) as any[];
+       AND name NOT LIKE '%__deleted%'
+       AND (${dcs === null} OR region IS NULL OR region = ''
+            OR region = ANY(${dcs ?? []}::text[]))`) as any[];
   const snaps = (await sql`
     SELECT snap_refs_bucket AS bucket, snap_refs_rootfs_key AS rootfs, snap_refs_mem_key AS mem,
            (state <> 'archived') AS pin_local
       FROM sandboxes
      WHERE deleted_at IS NULL
-       AND (snap_refs_rootfs_key IS NOT NULL OR snap_refs_mem_key IS NOT NULL)`) as any[];
+       AND (snap_refs_rootfs_key IS NOT NULL OR snap_refs_mem_key IS NOT NULL)
+       AND (${dcs === null} OR region IS NULL OR region = ''
+            OR region = ANY(${dcs ?? []}::text[]))`) as any[];
   const out: LiveManifest[] = [];
   for (const t of tpls) out.push({ bucket: null, key: t.key, pinLocal: true });
   for (const s of snaps) {
@@ -188,11 +215,19 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
   const clientFor = (bucket: string | null): any =>
     !bucket || bucket === cfg.bucket ? defClient : makeClient({ ...cfg, bucket });
   for (const m of manifests) {
-    if (m.bucket && m.bucket !== cfg.bucket) otherBuckets.add(m.bucket);
+    // A manifest in ANOTHER region's bucket is not ours to read, and not ours
+    // to protect: with region-local storage its chunks live in that bucket too,
+    // so nothing it references can be in the prefix we delete from. Skip it and
+    // record the bucket. Previously we fetched it and a failure aborted the
+    // whole sweep — which is precisely how a second region would have silently
+    // stopped all garbage collection fleet-wide.
+    if (m.bucket && m.bucket !== cfg.bucket) { otherBuckets.add(m.bucket); continue; }
     let text: string;
     try {
       text = await clientFor(m.bucket).file(m.key).text();
     } catch (e: any) {
+      // A manifest in OUR OWN bucket that we cannot read still aborts: the live
+      // set would be incomplete and we would delete chunks that are in use.
       return { ...base, reason: `manifest fetch ${m.bucket ?? cfg.bucket}/${m.key} failed (abort, fail-closed): ${e?.message ?? e}`, ms: Date.now() - t0 };
     }
     let chunks: unknown;
