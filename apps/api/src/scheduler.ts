@@ -2,7 +2,7 @@
 // Reference: BUILD.md §10.1.
 
 import { db } from './db/client';
-import { hosts, sandboxes, sandboxSecretBindings } from './db/schema';
+import { hosts, sandboxes, sandboxSecretBindings, templates } from './db/schema';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { cfgNumber, K } from './config';
 import { resolveRegionToDatacenters } from './regions';
@@ -152,13 +152,28 @@ const DISK_OVERCOMMIT_SAFE_FRAC = 0.85;
 // walks straight to ENOSPC as the boxes fill. disk_allocated_gb can't catch this
 // because it sums the tiny REQUESTED disk_gb, not the ext4 grow-to-fit ceiling.
 //
-// Formula (worst-case, count-based — a sound approximation, cheap 1 correlated
-// COUNT per candidate host, no per-sandbox cap summing):
-//   (live_sandboxes_on_host + 1) × WORST_CASE_ROOTFS_BYTES
+// Formula — per-sandbox ceilings SUMMED, not a flat count × worst case:
+//   SUM(per_sandbox_ceiling) + WORST_CASE_ROOTFS_BYTES
 //        ≤ DISK_OVERCOMMIT_SAFE_FRAC × fsTotalBytes
-// The +1 reserves room for the sandbox we're about to place. `live` mirrors
-// reconcileHostCapacity's disk-occupying set (excludes stopped/archived/failed —
-// their rootfs.ext4 is gone/offloaded and reclaims host disk).
+// where per_sandbox_ceiling = GREATEST(template.total_size_bytes, disk_gb × 1 GiB).
+//
+// Why the change (2026-08-02): the old form charged EVERY sandbox the pessimistic
+// 40 GiB whatever it actually was. Measured on prod: all 337 ready templates carry
+// total_size_bytes, averaging 19.4 GiB — so the flat constant over-reserved by ~2×
+// and refused placement on hosts with real headroom. A sandbox's rootfs.ext4 cannot
+// grow past its template's built size (it is truncate+resize2fs'd to disk_gb, and
+// the grow is skipped when disk_gb <= template size), so GREATEST of the two is a
+// true ceiling, not an estimate.
+//
+// STILL FAIL-SAFE in both directions that matter:
+//   - template.total_size_bytes NULL (legacy row, no manifest) → COALESCE falls back
+//     to the 40 GiB worst case for that sandbox, never to 0.
+//   - the sandbox we're about to place is charged the full WORST_CASE, because its
+//     template size isn't threaded into this predicate — one pessimistic term out of
+//     N is a rounding error and keeps the guard conservative at the boundary.
+// `live` mirrors reconcileHostCapacity's disk-occupying set (excludes
+// stopped/archived/failed — their rootfs.ext4 is gone/offloaded and reclaims disk).
+// Cost: one correlated SUM + PK join per candidate host, vs the previous COUNT.
 //
 // FAIL-OPEN on a missing metric, exactly like hostHealthGate: if the host hasn't
 // shipped diskUsage.fsTotalBytes yet (older agent / stale heartbeat), NULLIF→NULL
@@ -166,15 +181,38 @@ const DISK_OVERCOMMIT_SAFE_FRAC = 0.85;
 // TRUE, which would REFUSE — so we COALESCE the whole comparison to TRUE. A
 // metadata gap thus never refuses the whole fleet; only a host that ships a real
 // fsTotalBytes AND is genuinely over-committed is excluded.
-export const diskOverProvisionGate = () => sql`
+// incomingRootfsCeiling: the largest the sandbox we are about to place can grow
+// its rootfs.ext4 to. Same rule as the summed rows — GREATEST(template built
+// size, requested disk_gb) — because that is what the ext4 grow-to-fit produces.
+//
+// A flat WORST_CASE_ROOTFS_BYTES here is NOT conservative: create/resize accepts
+// disk_gb up to 100 (api/sandboxes.ts) and this codebase now allows per-tier
+// template caps well above 40 GiB, so charging 40 GiB lets a host with 50 GiB of
+// safe headroom admit a box whose real ceiling is 100 GiB. The row is measured
+// correctly on the NEXT placement, but the over-commitment has already happened.
+// Falls back to the worst case when the caller can't supply a size.
+export function incomingRootfsCeiling(diskGb: number, templateSizeBytes?: number | null): number {
+  const requested = Math.max(0, Math.floor(diskGb || 0)) * 1073741824;
+  const tpl = Number.isFinite(templateSizeBytes as number) && (templateSizeBytes as number) > 0
+    ? (templateSizeBytes as number)
+    : WORST_CASE_ROOTFS_BYTES;
+  return Math.max(requested, tpl);
+}
+
+export const diskOverProvisionGate = (incomingBytes: number = WORST_CASE_ROOTFS_BYTES) => sql`
     COALESCE(
       (
-        (SELECT count(*) FROM ${sandboxes} s
+        (SELECT COALESCE(SUM(GREATEST(
+                  COALESCE(t.total_size_bytes, ${WORST_CASE_ROOTFS_BYTES}),
+                  s.disk_gb::bigint * 1073741824
+                )), 0)
+           FROM ${sandboxes} s
+           LEFT JOIN ${templates} t ON t.id = s.template_id
           WHERE s.host_id = ${hosts}.id
             AND s.deleted_at IS NULL
             AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
-        ) + 1
-      ) * ${WORST_CASE_ROOTFS_BYTES}::float
+        ) + ${incomingBytes}
+      )::float
         <= ${DISK_OVERCOMMIT_SAFE_FRAC} * NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0),
       true)`;
 
@@ -256,7 +294,7 @@ async function tryAllocateOnAnyHost(
         -- blocked here). Refuses committing another thin-provisioned rootfs
         -- onto a host whose projected worst-case footprint would exceed a safe
         -- fraction of its REAL disk — the ENOSPC-from-overcommit fix.
-        AND ${diskOverProvisionGate()}
+        AND ${diskOverProvisionGate(incomingRootfsCeiling(req.diskGb))}
       -- Template-locality ORDER BY (primary), then weighted-random lottery
       -- (secondary). When preferTemplateDir is set, every host whose
       -- heartbeat'd templatePresence includes that dir with hasRootfs=true

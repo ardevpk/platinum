@@ -7,7 +7,7 @@ import { desc, eq, and, or, ne, isNull, sql as sqlExpr } from 'drizzle-orm';
 import { resolveRegionToDatacenters, publicRegionForDatacenter } from '../regions';
 import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
-import { orgLimits } from '../config';
+import { orgLimits, orgTemplateSizeCapMb } from '../config';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { isCrossOrgActor } from './_helpers';
@@ -24,15 +24,19 @@ import { open } from 'node:fs/promises';
 // limits.org_overrides[orgId].templates (set per-org in the admin panel), falling
 // back to the limits.org_max_templates default (env PT_ORG_MAX_TEMPLATES). No more
 // one-size hardcode — kortix and other orgs get their own tier caps. See config.ts.
-// Exported so the rootfs-cap regression test can assert the enqueued payload
-// carries exactly this value. This is the SOLE per-org build-size authority: the
-// from-build/from-image/from-spec zod schemas allow up to 512000 MB so an oversize
-// request REACHES this gate and gets the typed `template_size_cap_exceeded` error
-// (with max_size_mb) the SDK can map — instead of a raw zod `too_big` 400 (the
-// incident's confusing failure). Admins are uncapped (maxSizeMb: 0). 20480 MB fits
-// real images (kortix suna-dev ~9.4 GiB). TODO(P2): make tier-aware via orgLimits()
-// like the template COUNT cap, so enterprise orgs get a higher build ceiling.
-export const ORG_MAX_SIZE_MB    = 20480;
+// Per-org build SIZE is likewise tier-aware: orgTemplateSizeCapMb(orgId) resolves
+// limits.org_overrides[orgId].maxTemplateSizeMb > the org's tier > the
+// limits.org_max_template_size_mb default (20480). This is the SOLE per-org
+// build-size authority: the from-build/from-image/from-spec zod schemas allow up to
+// 512000 MB so an oversize request REACHES this gate and gets the typed
+// `template_size_cap_exceeded` error (with max_size_mb) the SDK can map — instead of
+// a raw zod `too_big` 400 (the incident's confusing failure). Admins are uncapped
+// (maxSizeMb: 0). The 20480 default fits real images (kortix suna-dev ~9.4 GiB);
+// raise it per-tier for orgs that need more.
+//
+// NOTE: raising this raises the ext4 grow-to-fit ceiling of every sandbox built from
+// the template, and the scheduler's disk over-provision guard reserves against that
+// ceiling — so a tier bump here consumes host disk headroom proportionally.
 
 // Tags that mean "give me whatever's current" — they re-resolve over time and
 // destroy build reproducibility. We reject both the template version and the
@@ -125,8 +129,9 @@ async function pickBuildHost(
   args: { name: string; version: string; image: string; sizeMb: number; region?: string },
 ): Promise<{ id: string; region: string | null } | Response> {
   if (auth.role !== 'admin') {
-    if (args.sizeMb > ORG_MAX_SIZE_MB) {
-      return Response.json({ error: `size_mb exceeds per-org cap of ${ORG_MAX_SIZE_MB} MB`, code: 'template_size_cap_exceeded', max_size_mb: ORG_MAX_SIZE_MB }, { status: 400 });
+    const capMb = orgTemplateSizeCapMb(auth.orgId);
+    if (args.sizeMb > capMb) {
+      return Response.json({ error: `size_mb exceeds per-org cap of ${capMb} MB`, code: 'template_size_cap_exceeded', max_size_mb: capMb }, { status: 400 });
     }
     // Derived templates (/:id/derive) reuse their parent's rootfs — they cost
     // no build slot, so they must not eat the build quota either (a project
@@ -369,7 +374,7 @@ export async function resolveImageSpecToTemplate(
       // Per-org cap enforced on the host against the post-grow size (see
       // /from-image). Inline-image builds on POST /v1/sandboxes route through
       // here, so without it they shared the same bypass. 0 = unlimited admins.
-      maxSizeMb: auth.role === 'admin' ? 0 : ORG_MAX_SIZE_MB,
+      maxSizeMb: auth.role === 'admin' ? 0 : orgTemplateSizeCapMb(auth.orgId),
     },
   });
 
@@ -711,7 +716,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // ACTUALLY needs after auto-grow — closes the under-declare bypass where
         // a small size_mb passes the CP check but a large image grows past the
         // cap. 0 = unlimited for admins (cluster-wide images). See /from-build.
-        maxSizeMb: auth.role === 'admin' ? 0 : ORG_MAX_SIZE_MB,
+        maxSizeMb: auth.role === 'admin' ? 0 : orgTemplateSizeCapMb(auth.orgId),
         rootfsPath: expectedRootfs,
       },
     });
@@ -806,7 +811,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         sizeMb: body.size_mb, rootfsPath,
         // Per-org cap enforced on the host against the post-grow size (see
         // /from-image). 0 = unlimited for admins.
-        maxSizeMb: auth.role === 'admin' ? 0 : ORG_MAX_SIZE_MB,
+        maxSizeMb: auth.role === 'admin' ? 0 : orgTemplateSizeCapMb(auth.orgId),
       },
     });
     await audit(c, 'template.build', { resourceType: 'template', resourceId: tplId,
@@ -913,7 +918,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // cap (0 = unlimited for admins), enforced on the host against the
         // size actually needed — so auto-sized builds still can't blow it.
         sizeMb: body.size_mb ?? 0,
-        maxSizeMb: auth.role === 'admin' ? 0 : ORG_MAX_SIZE_MB,
+        maxSizeMb: auth.role === 'admin' ? 0 : orgTemplateSizeCapMb(auth.orgId),
         rootfsPath: expectedRootfs,
       },
     });
@@ -982,7 +987,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         repo: body.repo, ref: body.ref ?? '', subdir: body.subdir ?? '', dockerfile: body.dockerfile ?? '',
         token: body.token ?? '',
         sizeMb: body.size_mb ?? 0,
-        maxSizeMb: auth.role === 'admin' ? 0 : ORG_MAX_SIZE_MB,
+        maxSizeMb: auth.role === 'admin' ? 0 : orgTemplateSizeCapMb(auth.orgId),
         rootfsPath: expectedRootfs,
       },
     });
