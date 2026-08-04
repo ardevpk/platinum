@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand"
 	"os"
 	"path"
 	"path/filepath"
@@ -29,6 +30,33 @@ func followerWaitTimeout() time.Duration {
 		}
 	}
 	return 600 * time.Second
+}
+
+// chunkFetchTries bounds attempts per chunk on the read path. Three is chosen
+// against the shape of the failure it exists for: a per-bucket request-rate
+// throttle clears in tens to hundreds of ms, so two backed-off retries cover it,
+// while a genuinely missing or corrupt chunk fails fast enough that a stalled
+// spawn is still bounded (worst case ~0.9 s of sleep before the caller errors).
+const chunkFetchTries = 3
+
+// sleepBackoff waits before retry attempt n (n >= 1): ~100ms, ~300ms, with up
+// to 50% jitter subtracted so concurrent fetchers spread out instead of
+// re-bursting in lockstep. Returns ctx.Err() if the context ends first, so a
+// cancelled materialize doesn't sit in a sleep.
+func sleepBackoff(ctx context.Context, attempt int) error {
+	base := time.Duration(1<<uint(attempt-1)) * 150 * time.Millisecond
+	if base > 2*time.Second {
+		base = 2 * time.Second
+	}
+	d := base - time.Duration(rand.Int63n(int64(base/2)+1))
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 // LocalChunkDir is where chunks live on each host's disk. Multiple
@@ -321,6 +349,10 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	var firstErr atomic.Value
 	var localHits, s3Hits atomic.Int64
 	var bytesFetched atomic.Int64
+	// cloned vs copied is how an operator sees whether reflink is actually
+	// engaging on this host — a filesystem without reflink reports cloned=0
+	// and keeps working, so this is the only signal that the fast path is live.
+	var cloned, copied atomic.Int64
 
 	for i := 0; i < manifest.ChunkCount; i++ {
 		if e := firstErr.Load(); e != nil {
@@ -347,10 +379,21 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 			}
 
 			offset := int64(idx) * int64(manifest.ChunkSize)
+			// Prefer pointing the target's extents at the cached chunk over
+			// copying its bytes. fetchChunk has already ensured the chunk is
+			// on local disk (a cache hit by definition, an S3 fetch by its
+			// write-then-rename), so the source is there in both cases — but
+			// that write is best-effort, so a missing file is normal and just
+			// falls through. See clone_linux.go for the trade-offs.
+			if cloneChunkInto(out, LocalChunkPath(sha), int64(len(data)), offset) == nil {
+				cloned.Add(1)
+				return
+			}
 			if _, err := out.WriteAt(data, offset); err != nil {
 				firstErr.CompareAndSwap(nil, fmt.Errorf("chunk %d pwrite: %w", idx, err))
 				return
 			}
+			copied.Add(1)
 		}(i)
 	}
 	wg.Wait()
@@ -386,9 +429,9 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	}
 
 	dur := time.Since(tStart)
-	log.Printf("[cas] materialized template=%s chunks=%d local_hit=%d s3_hit=%d bytes_fetched=%d elapsed=%s path=%s",
+	log.Printf("[cas] materialized template=%s chunks=%d local_hit=%d s3_hit=%d bytes_fetched=%d cloned=%d copied=%d elapsed=%s path=%s",
 		templateID, manifest.ChunkCount, localHits.Load(), s3Hits.Load(),
-		bytesFetched.Load(), dur, rootfsPath)
+		bytesFetched.Load(), cloned.Load(), copied.Load(), dur, rootfsPath)
 	return nil
 }
 
@@ -436,12 +479,29 @@ func (m *Materializer) fetchChunk(ctx context.Context, sha string, expectedLen i
 		_ = os.Remove(localPath)
 	}
 
-	// S3 fetch with retry on hash mismatch. Prefix comes from the
-	// manifest key (not the local host's m.prefix) so cross-prefix
-	// deployments still resolve the chunks correctly.
+	// S3 fetch with retry. Prefix comes from the manifest key (not the local
+	// host's m.prefix) so cross-prefix deployments still resolve the chunks
+	// correctly.
+	//
+	// Retries BACK OFF. They used to fire back-to-back, which is the wrong
+	// response to the failure that actually matters here: object storage
+	// answering 503/SlowDown. This path runs at PT_CAS_PARALLELISM (64) wide,
+	// so an instant retry re-sends 64 requests to an endpoint that just asked
+	// us to slow down, and then gives up — turning a transient throttle into a
+	// failed spawn. The uploader has had linear backoff since a scw stall in
+	// June (putWithRetry); the read side simply never got it.
+	//
+	// Jitter matters more than the delay: without it, 64 goroutines that
+	// started together stay in lockstep and retry in a single burst, which is
+	// the same thundering herd one layer down.
 	key := path.Join(chunkPrefix, ChunkKeyPrefix, sha[:2], sha)
 	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := 0; attempt < chunkFetchTries; attempt++ {
+		if attempt > 0 {
+			if err := sleepBackoff(ctx, attempt); err != nil {
+				return nil, false, fmt.Errorf("chunk fetch (key=%s) cancelled during backoff: %w", key, err)
+			}
+		}
 		blob, err := m.s3GetChunkBlob(ctx, key)
 		if err != nil {
 			lastErr = err
