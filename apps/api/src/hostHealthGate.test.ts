@@ -42,22 +42,38 @@ test('scheduler hostHealthGate refuses on disk + load + cordon (not just cpu%)',
 // hostHealthGate only refuses on disk ALREADY used > 90%; it CANNOT see the
 // unwritten commitment, and disk_allocated_gb sums the tiny REQUESTED disk_gb,
 // not the ext4 grow-to-fit ceiling. diskOverProvisionGate closes that gap.
+//
+// NOTE (2026-08-05): these assertions read the RENDERED SQL, so they must be
+// updated in the same commit as the formula. They were not when the gate moved
+// from count(*) × 40 GiB to summed per-sandbox ceilings, and the branch shipped
+// red. The behavioral counterpart in scheduler.placement.int.test.ts now executes
+// the real fragment instead of a hand-copy, so the SEMANTICS are pinned there.
 test('scheduler diskOverProvisionGate caps committed rootfs vs real disk (fail-open)', () => {
   const s = render(diskOverProvisionGate());
   // Uses the host's REAL disk (fsTotalBytes), NOT the under-counting
   // disk_allocated_gb / disk_total_gb columns.
   expect(s).toContain('fsTotalBytes');
   expect(s).toContain('diskUsage');
-  // Count-based worst-case projection: live sandboxes on the host + 1 (the box
-  // we're about to place), each × the worst-case per-sandbox rootfs footprint.
-  expect(s).toContain('count(*)');
+  // Per-sandbox ceilings SUMMED — NOT count(*) × a flat worst case. The old form
+  // charged every box the pessimistic 40 GiB and refused hosts with real headroom;
+  // the ceiling a rootfs.ext4 can actually reach is its template's built size or
+  // its requested disk_gb, whichever is larger.
+  expect(s).toContain('SUM(GREATEST(');
+  expect(s).toContain('t.total_size_bytes');                          // template ceiling …
+  expect(s).toContain('s.disk_gb::bigint * 1073741824');               // … vs requested disk
+  expect(s).toContain('LEFT JOIN "templates" t ON t.id = s.template_id');
   expect(s).toContain('s.host_id = "hosts".id');   // correlated to the candidate host
-  expect(s).toContain('+ 1');                        // reserves room for the new box
-  // The 40 GiB worst-case cap (binds as a param) and 0.85 safe fraction.
-  expect(render(diskOverProvisionGate()).length).toBeGreaterThan(0);
+  // The 40 GiB worst case binds TWICE and both uses are load-bearing:
+  //   1. COALESCE(t.total_size_bytes, 40 GiB) — a template with no recorded size
+  //      is charged the worst case. GREATEST IGNORES NULLs, so without this
+  //      COALESCE a legacy row would silently cost only its disk_gb.
+  //   2. + 40 GiB — reserves room for the box we're about to place, which has no
+  //      row on the host yet.
   const params = new PgDialect().sqlToQuery(diskOverProvisionGate()).params;
-  expect(params).toContain(40 * 1024 * 1024 * 1024);  // WORST_CASE_ROOTFS_BYTES
+  expect(params.filter((p) => p === 40 * 1024 * 1024 * 1024)).toHaveLength(2);
   expect(params).toContain(0.85);                     // DISK_OVERCOMMIT_SAFE_FRAC
+  // SUM over zero rows is NULL — an empty host must project 0, not NULL.
+  expect(/SUM\([\s\S]*\)\), 0\)/.test(s)).toBe(true);
   // Only counts sandboxes whose rootfs actually occupies host disk — mirrors
   // reconcileHostCapacity's live set (stopped/archived reclaim their ext4).
   expect(s).toContain("s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')");
