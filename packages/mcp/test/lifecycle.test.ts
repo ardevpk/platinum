@@ -81,9 +81,16 @@ describe('default sandbox lifecycle (leak regression)', () => {
   it('keeps the delete window clear of the archive window', () => {
     expect(EPHEMERAL_ARCHIVE_DAYS).toBeGreaterThan(0);
     expect(EPHEMERAL_DELETE_DAYS).toBeGreaterThan(EPHEMERAL_ARCHIVE_DAYS);
-    // 1 is at or below every org's retention floor, so the create handler's
-    // retention clamp (which only lowers values above the org max) can't move it.
-    expect(EPHEMERAL_ARCHIVE_DAYS).toBe(1);
+  });
+
+  // These constants also back the public sandbox_create tool, so they ARE the
+  // ephemeral contract, not an implementation detail. docs/sandboxes.md and
+  // SandboxSpec.type both publish 7d archive / 30d delete; shortening either
+  // would destroy user data earlier than the documentation promises, which
+  // closing the leak never required (any positive delete window closes it).
+  it('matches the published ephemeral preset — 7d archive, 30d delete', () => {
+    expect(EPHEMERAL_ARCHIVE_DAYS).toBe(7);
+    expect(EPHEMERAL_DELETE_DAYS).toBe(30);
   });
 });
 
@@ -108,6 +115,29 @@ describe('discovered boxes that will never self-delete are not adopted', () => {
 
     expect(r).toEqual({ id: 'sbx_new', created: true });
     expect(createBody(m).auto_delete_days).toBe(EPHEMERAL_DELETE_DAYS);
+  });
+
+  // A delete window alone is not enough: the sweep only touches `archived`
+  // rows, and auto_archive_days = 0 is an explicit never-auto-archive opt-out,
+  // so this box never reaches the state its own delete window waits for.
+  it('skips a tagged box that can never archive, however long its delete window', async () => {
+    const m = routeMock([
+      listOf(tagged({ autoArchiveDays: 0, autoDeleteDays: EPHEMERAL_DELETE_DAYS })),
+      readyPtBase, createdOk,
+    ]);
+    const r = await new DefaultSandboxManager(pt(m.fetch)).resolve();
+
+    expect(r).toEqual({ id: 'sbx_new', created: true });
+    expect(createBody(m).auto_archive_days).toBe(EPHEMERAL_ARCHIVE_DAYS);
+  });
+
+  // Fail-open is deliberate: a control plane that omits the fields entirely
+  // must not make every resolve() spawn a box.
+  it('still adopts a tagged box when the lifecycle fields are absent', async () => {
+    const m = routeMock([listOf(tagged({}))]);
+    const r = await new DefaultSandboxManager(pt(m.fetch)).resolve();
+
+    expect(r).toEqual({ id: 'sbx_leaked', created: false });
   });
 
   it('leaves the leaked box alone — no delete, no stop', async () => {

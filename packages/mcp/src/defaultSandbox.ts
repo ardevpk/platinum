@@ -28,19 +28,29 @@ export const DEFAULT_TAG = 'mcp_default';
 // sat in the org forever: exactly the opposite of what the tools promise the
 // model.
 //
+// The VALUES are the published `ephemeral` preset — 15m idle, archive 7d,
+// delete 30d — as documented in docs/sandboxes.md and on SandboxSpec.type.
+// Sending them changes nothing about the contract; it just stops relying on a
+// shorthand the server no longer reads. Shortening retention is a separate
+// decision and not one the leak needs: the leak was delete=0, and any positive
+// window closes it. These same constants back the public `sandbox_create`
+// tool, where a shorter delete window would destroy user data earlier than the
+// documentation promises.
+//
 // Both windows are offsets from the SAME instant, the last stop. The delete
 // sweep is `state='archived' AND COALESCE(stopped_at, created_at) < NOW() - N
 // days` — it does NOT measure from when the archive landed — so delete has to
 // clear archive by a wide margin or a box is reaped on the first tick after it
-// archives. 1 → 7 leaves six days of slack, which also absorbs the archive
+// archives. 7 → 30 leaves three weeks of slack, which also absorbs the archive
 // sweep's per-host backpressure cap (it flips at most a few boxes per tick).
-// 1 is additionally below any org's retention max (floor 1, default 7), so the
-// create handler's retention clamp can never move it.
+//
+// Archived storage bills nothing, so the long tail costs the org nothing while
+// it waits.
 //
 // Reuse resets both clocks: starting the box re-stamps stopped_at when it next
 // stops, so a box an agent keeps coming back to never approaches either window.
-export const EPHEMERAL_ARCHIVE_DAYS = 1;
-export const EPHEMERAL_DELETE_DAYS = 7;
+export const EPHEMERAL_ARCHIVE_DAYS = 7;
+export const EPHEMERAL_DELETE_DAYS = 30;
 
 /** States a default box can be reused from (running now, or resumable). */
 const REUSABLE = new Set(['running', 'starting', 'resuming', 'restoring', 'unarchiving', 'stopped', 'archived']);
@@ -60,14 +70,22 @@ const REUSABLE = new Set(['running', 'starting', 'resuming', 'restoring', 'unarc
  *  not deleted — because it is a real box that may hold work the user still
  *  wants; the next resolve() simply creates a correctly-configured one beside it.
  *
- *  Deliberately fail-OPEN when the field is absent. It is read back off the
+ *  BOTH windows have to be positive. A delete window alone is not enough: the
+ *  sweep only touches rows in `archived`, and `auto_archive_days = 0` is an
+ *  explicit never-auto-archive opt-out, so a box with archive 0 / delete 7
+ *  never reaches the state its own delete window is waiting for. Checking the
+ *  delete side alone would adopt exactly that box while promising it self-deletes.
+ *
+ *  Deliberately fail-OPEN when a field is absent. They are read back off the
  *  sandbox row, which the API returns under drizzle's property names
- *  (`autoDeleteDays`); a control plane that answers without it at all would
- *  otherwise make EVERY resolve() create a box — unbounded spawning, the one
- *  failure this module's frozen contract exists to prevent. Only an explicit
- *  0/null is read as "leaks forever". */
-const selfDeleting = (s: { autoDeleteDays?: number | null }) =>
-  s.autoDeleteDays === undefined || (typeof s.autoDeleteDays === 'number' && s.autoDeleteDays > 0);
+ *  (`autoArchiveDays` / `autoDeleteDays`); a control plane that answers without
+ *  them at all would otherwise make EVERY resolve() create a box — unbounded
+ *  spawning, the one failure this module's frozen contract exists to prevent.
+ *  Only an explicit 0/null is read as "leaks forever". */
+const bounded = (v: number | null | undefined) =>
+  v === undefined || (typeof v === 'number' && v > 0);
+const selfDeleting = (s: { autoArchiveDays?: number | null; autoDeleteDays?: number | null }) =>
+  bounded(s.autoDeleteDays) && bounded(s.autoArchiveDays);
 
 /** Rank a reusable state: 0 = live/coming-up (preferred), 1 = dormant. */
 const dormant = (state: string) => (state === 'stopped' || state === 'archived' ? 1 : 0);

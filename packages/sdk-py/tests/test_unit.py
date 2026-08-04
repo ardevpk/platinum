@@ -1040,6 +1040,17 @@ def _async_signature_gaps(sync_obj, async_obj, path):
                 # e.g. positional on one side, keyword-only on the other — the
                 # call still type-checks by name and then fails at runtime.
                 gaps.append(f"{full}({pname}): {param.kind.name} -> {twin_param.kind.name}")
+        # The other direction, but only for parameters that are REQUIRED. An
+        # async-only knob with a default is fine (sync code that never passes it
+        # keeps working); one without a default makes the translated call raise
+        # TypeError, which the sync-side walk above can never see because the
+        # parameter does not exist there to iterate.
+        for pname, param in async_params.items():
+            if pname in sync_params or f"{full}({pname})" in _ASYNC_PARAM_EXEMPT:
+                continue
+            if param.default is inspect.Parameter.empty and param.kind not in (
+                    inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+                gaps.append(f"{full}({pname}): required by the async twin only")
     return gaps
 
 
@@ -1079,6 +1090,36 @@ def test_async_twins_accept_the_same_arguments():
     for sync_obj, async_obj, label in _twin_roots():
         gaps += _async_signature_gaps(sync_obj, async_obj, label)
     assert not gaps, f"async twin narrower than the sync method: {gaps}"
+
+
+def test_signature_gate_sees_both_directions(monkeypatch):
+    """The gate itself, against the two shapes it exists to tell apart.
+
+    A REQUIRED async-only parameter breaks the translated call (`await
+    op()` raises TypeError) and the sync-side walk cannot see it, because the
+    parameter does not exist there to iterate. An OPTIONAL async-only knob
+    breaks nothing and must stay legal, or every timeout argument becomes a
+    false positive.
+    """
+    import platinum.aio as aio
+
+    async def required_extra(self, sandbox_id, *, tenant):
+        return []
+
+    async def optional_extra(self, sandbox_id, *, timeout=None):
+        return []
+
+    def gaps():
+        out = []
+        for sync_obj, async_obj, label in _twin_roots():
+            out += _async_signature_gaps(sync_obj, async_obj, label)
+        return out
+
+    monkeypatch.setattr(aio._AsyncSandboxes, "children", required_extra)
+    assert any("(tenant): required by the async twin only" in g for g in gaps())
+
+    monkeypatch.setattr(aio._AsyncSandboxes, "children", optional_extra)
+    assert not gaps()
 
 
 def test_parity_manifest_implemented_on_async_client():
