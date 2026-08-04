@@ -38,6 +38,24 @@ jobs:
         working-directory: apps/edge
         run: bun install && bunx tsc --noEmit
 
+  sdk-py-typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      # pyproject.toml claims both modules are `mypy --strict` clean. Nothing
+      # enforced that, so the claim had already gone stale once: a `list[...]`
+      # annotation in a class body that defines its own `list()` resolves to the
+      # method and errors, and the runtime suite cannot see it (postponed
+      # annotation evaluation means the bad annotation never runs).
+      - name: mypy --strict (packages/sdk-py)
+        working-directory: packages/sdk-py
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e '.[test]' mypy
+          python -m mypy platinum/__init__.py platinum/aio.py
+
   web:
     runs-on: ubuntu-latest
     steps:
