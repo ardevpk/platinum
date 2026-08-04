@@ -459,6 +459,37 @@ select.input {
 .data-table tbody tr td:first-child, .data-table thead tr th:first-child { padding-left: 1rem; }
 .data-table tbody tr td:last-child,  .data-table thead tr th:last-child  { padding-right: 1rem; }
 
+/* ── Horizontally scrollable table box (admin) ─────────────────────────────
+ * A 9-column ops table on a phone has two options: crush every column until
+ * the ids wrap to four lines, or scroll. Scrolling keeps every column present
+ * and legible, which is the whole point of the panel, so the box scrolls.
+ * `min-width: max-content` is what stops the crush — a `w-full` table inside an
+ * overflow box would otherwise shrink to the box instead of overflowing it.
+ * Above md nothing changes: the tables already fit and max-content is inert
+ * because `width: 100%` is the larger of the two.
+ * `.is-prose` opts out for tables whose cells carry sentences (runtime config
+ * descriptions): max-content would refuse to wrap them into a screen-wide row,
+ * so those get a plain floor and wrap normally. */
+.table-scroll { overflow-x: auto; overscroll-behavior-x: contain; }
+@media (max-width: 767px) {
+  .table-scroll > table { min-width: max-content; }
+  .table-scroll.is-prose > table { min-width: 40rem; }
+}
+
+/* Same idea for the templates list, which is a CSS grid rather than a <table>:
+ * its track list is mostly fixed px, so below md it gets a floor and scrolls
+ * with its header instead of collapsing the tracks into each other. */
+@media (max-width: 767px) {
+  .grid-scroll-body { min-width: 52rem; }
+}
+
+/* Admin terminal modal — 420px of xterm does not fit above the fold on a
+ * phone, and a modal whose footer is off-screen has no visible close. */
+.admin-term { height: 60vh; min-height: 420px; }
+@media (max-width: 767px) {
+  .admin-term { height: 52vh; min-height: 240px; }
+}
+
 /* Dashboard + admin both bump zoom for dense ops UI on 1440p+ screens. */
 html.dense-ui { zoom: 1.15; font-size: 14px; }
 
