@@ -197,6 +197,7 @@ class Platinum:
         self.health = _Health(self)
         self.webhooks = _Webhooks(self)
         self.volumes = _Volumes(self)
+        self.secrets = _Secrets(self)
 
     def __enter__(self) -> "Platinum":
         return self
@@ -288,6 +289,7 @@ class _Sandboxes:
                expose: Optional[list[dict[str, Any]]] = None,
                allow_internet_access: Optional[bool] = None,
                network: Optional[dict[str, Any]] = None,
+               secrets: Optional[List[Any]] = None,
                wait_for_running: bool = False,
                wait_timeout_ms: Optional[int] = None) -> "Sandbox":
         """Create a sandbox. Pass ``template`` (pre-built name/id) or ``image``
@@ -305,6 +307,21 @@ class _Sandboxes:
         interface BEFORE it boots, so a locked-down sandbox never has a route
         out — not even for the duration of its own boot. See
         :func:`serialize_network` for the ``network`` shape.
+
+        ``secrets``: org secrets this sandbox may spend, attached before it
+        boots. Max 16. A bare string is a secret id or name
+        (``secrets=["search-api"]``); the object form
+        (``{"secret": ..., "alias": ..., "header": ...}``) is for a second
+        binding of the same secret or an explicit header. The egress the
+        credential needs is DERIVED — each secret's allowed hostnames and the
+        header it lands in are added to this sandbox's policy and applied to
+        the interface BEFORE first boot, so the box is never up with the
+        destination reachable and the credential absent. An entry that cannot
+        be resolved (unknown secret, header the secret does not permit, a
+        duplicate alias) fails the create outright — a sandbox that exists but
+        cannot spend what it was created with is the failure this exists to
+        kill. Nothing lands in the guest: no env var, no file, no placeholder.
+        Read back what is attached with ``sbx.secrets.list()``.
         """
         body: Dict[str, Any] = {}
         if template is not None:
@@ -330,6 +347,14 @@ class _Sandboxes:
         # believing it was locked down, so this is never optional.
         if network is not None:
             body["network"] = serialize_network(network)
+        # NOT folded into the kwarg loop above: that loop copies values through
+        # verbatim, and an entry here needs to go through the same normalizer
+        # PUT /:id/secrets uses (a str passes through, a dict is rebuilt key by
+        # key) or a raw dict with a stray field would ride along into the
+        # request. Handing this a bare `[]` and forgetting to add it to the
+        # loop is exactly the silent-drop this whitelist exists to prevent.
+        if secrets is not None:
+            body["secrets"] = [_serialize_secret_attach(e) for e in secrets]
 
         query = None
         rpc_timeout = None
@@ -369,13 +394,16 @@ class _Sandboxes:
                                       "offset": offset, "state": state,
                                       "parent_id": "none" if roots_only else parent_id}))
 
-    def children(self, sandbox_id: str) -> list[dict[str, Any]]:
+    # Annotated with typing.List, not the builtin: `list` is shadowed by the
+    # list() method above it in this class body, and lowercase `list[...]` here
+    # resolves to that method under mypy (--strict trips on it).
+    def children(self, sandbox_id: str) -> List[dict[str, Any]]:
         """The direct children of one sandbox.
 
         Raises ``NotFoundError`` for a sandbox you do not own, rather than
         returning an empty list.
         """
-        return cast("list[dict[str, Any]]",
+        return cast("List[dict[str, Any]]",
                     self._c.request("GET", f"/v1/sandboxes/{sandbox_id}/children"))
 
     def iter(self, *, state: Optional[str] = None, page_size: int = 100) -> Iterator[dict[str, Any]]:
@@ -500,6 +528,348 @@ class _Volumes:
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/detach", json={}))
 
 
+# ───────────────────────── org secrets ─────────────────────────
+#
+# A secret is an org-scoped credential the sandbox NEVER holds. There is no
+# env var, no file and no placeholder inside the guest. The host's egress proxy
+# writes the value into the request headers named in ``headers``, on HTTPS
+# only, for the exact hostnames in ``allow``, on its way out.
+#
+# Two things the shapes below cannot express, so read them here:
+#   * ``allow`` IS the security boundary. A sandbox can spend the credential
+#     against any host on that list without limit. A host it can write to and
+#     read back from is equivalent to publishing the credential.
+#   * The value is never returned by any endpoint at any scope. Nothing in
+#     this module can hand it back — see ``_to_secret``.
+
+
+def _check_allow(allow: List[str]) -> List[str]:
+    """Refuse a wildcard before it reaches the wire.
+
+    The API refuses it too; doing it here means the error names the real
+    problem at the call site. A wildcard hands the holder every subdomain,
+    including ones an attacker can register or write to, which collapses the
+    boundary the allowlist exists to draw.
+    """
+    if not isinstance(allow, (list, tuple)) or len(allow) == 0:
+        raise PlatinumError(0, None, "secrets: allow must name at least one exact hostname",
+                            "invalid_allow")
+    for entry in allow:
+        if isinstance(entry, str) and "*" in entry:
+            raise PlatinumError(
+                0, None,
+                f"secrets: wildcard allow entry {entry!r} is not permitted — list exact hostnames",
+                "wildcard_allow_forbidden")
+    return list(allow)
+
+
+def _secret_path(secret_id: str) -> str:
+    """Encode an id into one path segment. A malformed id then 404s instead of
+    reaching a different route — and the scope gate refuses ``%`` outright, so
+    a smuggled path can never be graded as a weaker scope than it deserves."""
+    from urllib.parse import quote
+    return quote(str(secret_id or ""), safe="")
+
+
+def _serialize_secret_attach(entry: Any) -> Any:
+    """Normalize one ``secrets:`` entry into the wire shape both
+    ``sandboxes.create(secrets=...)`` and ``sbx.secrets.set(...)`` send —
+    mirrors the TS SDK's ``serializeSecretAttach``.
+
+    A string passes straight through (the API reads it as a secret id or a
+    name); a dict is rebuilt key by key so a stray field cannot ride along
+    into the request. ``secret_id``/``name`` are accepted as aliases for
+    ``secret`` — cheap to allow here since the API itself accepts all three.
+    """
+    if isinstance(entry, str):
+        return entry
+    e = entry if isinstance(entry, dict) else {}
+    secret = e.get("secret")
+    if secret is None:
+        secret = e.get("secret_id")
+    if secret is None:
+        secret = e.get("name")
+    out: Dict[str, Any] = {"secret": secret}
+    if "alias" in e:
+        out["alias"] = e["alias"]
+    if "header" in e:
+        out["header"] = e["header"]
+    return out
+
+
+# Explicit projections, mirroring the API's own rule: a raw response body is
+# never handed back to the caller. If a future server (or a proxy in the
+# middle) ever put a `value` in a secrets response, it would stop here rather
+# than land in a caller's log line. The cost is that a genuinely new metadata
+# field needs an SDK bump to become visible.
+def _str(v: Any) -> str:
+    return v if isinstance(v, str) else ""
+
+
+def _str_or_none(v: Any) -> Optional[str]:
+    return v if isinstance(v, str) else None
+
+
+def _str_list(v: Any) -> List[str]:
+    return [x for x in v if isinstance(x, str)] if isinstance(v, list) else []
+
+
+def _to_secret(raw: Any) -> dict[str, Any]:
+    r = raw if isinstance(raw, dict) else {}
+    return {
+        "id": _str(r.get("id")),
+        "name": _str(r.get("name")),
+        "description": _str_or_none(r.get("description")),
+        "current_gen": r.get("current_gen") if isinstance(r.get("current_gen"), int) else 0,
+        "allow": _str_list(r.get("allow")),
+        "headers": _str_list(r.get("headers")),
+        "on_echo": "redact" if r.get("on_echo") == "redact" else "block",
+        "created_at": _str_or_none(r.get("created_at")),
+        "created_by": _str_or_none(r.get("created_by")),
+        "last_used_at": _str_or_none(r.get("last_used_at")),
+    }
+
+
+def _to_binding(raw: Any) -> dict[str, Any]:
+    r = raw if isinstance(raw, dict) else {}
+    # `alias` and `env_name` are one field with two spellings and the API
+    # returns both. Each falls back to the other so this stays right against a
+    # control plane that only sends one of them (mirrors the TS toBinding()).
+    alias = _str(r.get("alias")) or _str(r.get("env_name"))
+    out = {
+        "id": _str(r.get("id")),
+        "sandbox_id": _str(r.get("sandbox_id")),
+        "secret_id": _str(r.get("secret_id")),
+        "alias": alias,
+        "env_name": alias,
+        "header": _str_or_none(r.get("header")),
+        "created_at": _str_or_none(r.get("created_at")),
+        "revoked_at": _str_or_none(r.get("revoked_at")),
+    }
+    # Carried through, not dropped: an unbind's ``warning`` is the ONLY signal
+    # that the datapath was left failing closed. Absent on a clean call, so the
+    # key stays off the dict rather than becoming an empty string nobody checks.
+    warning = r.get("warning")
+    if isinstance(warning, str) and warning:
+        out["warning"] = warning
+    return out
+
+
+def _to_attached_secret(raw: Any) -> dict[str, Any]:
+    """One entry of ``SandboxSecrets.secrets`` — mirrors the TS
+    ``toAttachedSecret``. No value, no placeholder, ever: not on this dict,
+    not on the wire it came from."""
+    r = raw if isinstance(raw, dict) else {}
+    alias = _str(r.get("alias")) or _str(r.get("env_name"))
+    state = r.get("state") if r.get("state") in ("armed", "arming") else "unavailable"
+    on_echo = r.get("on_echo")
+    return {
+        "binding_id": _str(r.get("binding_id")),
+        "secret_id": _str(r.get("secret_id")),
+        "secret_name": _str_or_none(r.get("secret_name")),
+        "alias": alias,
+        "env_name": alias,
+        "hosts": _str_list(r.get("hosts")),
+        "header": _str_or_none(r.get("header")),
+        "on_echo": on_echo if on_echo in ("redact", "block") else None,
+        "gen": r.get("gen") if isinstance(r.get("gen"), int) else None,
+        "state": state,
+    }
+
+
+def _to_sandbox_secrets(raw: Any) -> dict[str, Any]:
+    """GET/PUT/DELETE ``/v1/sandboxes/:id/secrets`` — mirrors the TS
+    ``toSandboxSecrets``. Same explicit-projection rule as ``_to_secret``:
+    nothing the caller did not ask for reaches it, and a genuinely new field
+    needs an SDK bump to become visible.
+    """
+    r = raw if isinstance(raw, dict) else {}
+    eg_raw = r.get("implied_egress")
+    eg: Dict[str, Any] = eg_raw if isinstance(eg_raw, dict) else {}
+    rules_raw = eg.get("rules")
+    rules: Dict[str, List[str]] = {}
+    if isinstance(rules_raw, dict):
+        for host, names in rules_raw.items():
+            rules[host] = _str_list(names)
+    secrets_raw = r.get("secrets")
+    items = [_to_attached_secret(x) for x in secrets_raw] if isinstance(secrets_raw, list) else []
+    state = r.get("state") if r.get("state") in ("armed", "arming") else "unavailable"
+    out: Dict[str, Any] = {
+        "sandbox_id": _str(r.get("sandbox_id")),
+        "epoch": r.get("epoch") if isinstance(r.get("epoch"), int) else 0,
+        "leased_epoch": r.get("leased_epoch") if isinstance(r.get("leased_epoch"), int) else 0,
+        "state": state,
+        "implied_egress": {
+            "domains": _str_list(eg.get("domains")),
+            "rules": rules,
+            "proxy": eg.get("proxy") is True,
+        },
+        "secrets": items,
+    }
+    # `policy_blocked` and `warning` are carried through only when present —
+    # same reasoning as the binding's `warning`: an absent key IS the clean
+    # answer, and padding it to `[]`/`""` would make a caller start checking a
+    # falsy value instead of a missing key.
+    policy_blocked = r.get("policy_blocked")
+    if isinstance(policy_blocked, list) and policy_blocked:
+        out["policy_blocked"] = _str_list(policy_blocked)
+    warning = r.get("warning")
+    if isinstance(warning, str) and warning:
+        out["warning"] = warning
+    return out
+
+
+def _to_secret_page(raw: Any) -> dict[str, Any]:
+    r = raw if isinstance(raw, dict) else {}
+    # `items`/`total`/`cursor` is what the API answers and what the spec
+    # documents. `rows`/`next_cursor` is accepted as a legacy alias so an older
+    # control plane (or a rename on either side) is not an outage.
+    rows = r.get("items") if isinstance(r.get("items"), list) else r.get("rows")
+    cursor = r.get("cursor") if r.get("cursor") is not None else r.get("next_cursor")
+    return {
+        "items": [_to_secret(x) for x in rows] if isinstance(rows, list) else [],
+        "total": r.get("total") if isinstance(r.get("total"), int) else None,
+        "cursor": cursor if isinstance(cursor, str) and cursor != "" else None,
+    }
+
+
+class _Secrets:
+    """Org secrets — a credential the sandbox can spend but never holds.
+
+    The value goes in once and is never returned by any call at any scope.
+    The host's egress proxy writes it into the headers named in ``headers``,
+    over HTTPS only, for the exact hostnames in ``allow``. Plain HTTP is
+    refused, not passed through unarmed.
+
+        s = dn.secrets.create("search-api", os.environ["SEARCH_API_KEY"],
+                              allow=["api.example.com"], headers=["authorization"])
+        dn.secrets.bind(sandbox_id=sbx.id, secret=s["name"], env_name="SEARCH_API")
+
+    ``allow`` IS the security boundary: a sandbox can spend the credential
+    against any host on that list, so only list hosts that consume it.
+
+    Scopes: ``secrets:read`` on the reads, ``secrets:write`` on create/rotate/
+    delete, ``secrets:use`` on bind/unbind. Editing ``allow``/``headers``/
+    ``on_echo`` needs write AND use — widening an allowlist is disclosure.
+    """
+
+    def __init__(self, client: "Platinum"):
+        self._c = client
+
+    def create(self, name: str, value: str, *, allow: List[str], headers: List[str],
+               description: Optional[str] = None,
+               on_echo: Optional[str] = None) -> dict[str, Any]:
+        """POST /v1/secrets — store a credential. Returns metadata, never the value.
+
+        ``allow`` is EXACT hostnames (no wildcards) and ``headers`` is the
+        request headers the proxy may write the value into. Both are required
+        and non-empty: a secret with no destination, or nowhere to land, can
+        never be spent.
+        """
+        body: Dict[str, Any] = {"name": name, "value": value,
+                                "allow": _check_allow(allow), "headers": headers}
+        if description is not None:
+            body["description"] = description
+        if on_echo is not None:
+            body["on_echo"] = on_echo
+        return _to_secret(self._c.request("POST", "/v1/secrets", json=body))
+
+    def list(self, *, limit: Optional[int] = None,
+             cursor: Optional[str] = None) -> dict[str, Any]:
+        """GET /v1/secrets — one cursor page ``{items, total, cursor}``. Pass the
+        returned ``cursor`` back for the next page; ``None`` is the last page."""
+        return _to_secret_page(self._c.request("GET", "/v1/secrets",
+                                               query={"limit": limit, "cursor": cursor}))
+
+    def get(self, secret_id: str) -> dict[str, Any]:
+        """GET /v1/secrets/:id — metadata plus this secret's live bindings."""
+        raw = self._c.request("GET", f"/v1/secrets/{_secret_path(secret_id)}")
+        out = _to_secret(raw)
+        bindings = (raw or {}).get("bindings") if isinstance(raw, dict) else None
+        out["bindings"] = [_to_binding(b) for b in bindings] if isinstance(bindings, list) else []
+        return out
+
+    def update(self, secret_id: str, *, name: Optional[str] = None,
+               description: Optional[str] = None,
+               allow: Optional[List[str]] = None, headers: Optional[List[str]] = None,
+               on_echo: Optional[str] = None) -> dict[str, Any]:
+        """PATCH /v1/secrets/:id — rename, edit the description, or change the
+        routing decision.
+
+        ``name``/``description`` are plain metadata. Editing ``allow``/
+        ``headers``/``on_echo`` reseals the value at a new generation and needs
+        ``secrets:use`` on top of ``secrets:write``.
+        """
+        body: Dict[str, Any] = {}
+        if name is not None:
+            body["name"] = name
+        if description is not None:
+            body["description"] = description
+        if allow is not None:
+            body["allow"] = _check_allow(allow)
+        if headers is not None:
+            body["headers"] = headers
+        if on_echo is not None:
+            body["on_echo"] = on_echo
+        return _to_secret(self._c.request("PATCH", f"/v1/secrets/{_secret_path(secret_id)}", json=body))
+
+    def rotate(self, secret_id: str, value: str) -> dict[str, Any]:
+        """POST /v1/secrets/:id/versions — store a new value at gen+1. Bindings
+        and their placeholders are untouched, so every bound sandbox picks the
+        new value up without being recreated."""
+        return _to_secret(self._c.request(
+            "POST", f"/v1/secrets/{_secret_path(secret_id)}/versions", json={"value": value}))
+
+    def delete(self, secret_id: str) -> dict[str, Any]:
+        """DELETE /v1/secrets/:id — revoke every binding and erase the ciphertext."""
+        r = self._c.request("DELETE", f"/v1/secrets/{_secret_path(secret_id)}")
+        r = r if isinstance(r, dict) else {}
+        return {"id": _str(r.get("id")) or secret_id, "name": _str(r.get("name")),
+                "deleted": r.get("deleted") is not False,
+                "value_erased": r.get("value_erased") is True}
+
+    def bind(self, sandbox_id: str, secret: str, env_name: Optional[str] = None, *,
+             alias: Optional[str] = None) -> dict[str, Any]:
+        """POST /v1/secrets/bindings — let one sandbox spend one secret.
+        ``secret`` is the secret's id or its name. Needs ``secrets:use``.
+
+        Give exactly one of ``env_name`` (positional, the original spelling)
+        or ``alias`` (keyword) — they are the same field. BOTH spellings are
+        sent on the wire, always equal, so this one body is understood by a
+        control plane that knows ``alias`` and by one that only knows
+        ``env_name``.
+        """
+        if alias is not None and env_name is not None and alias != env_name:
+            # Two spellings that DISAGREE is a mistake with two intentions in
+            # it, and honoring one silently attaches the credential under a
+            # key the caller will then fail to find. Refused the same way the
+            # API refuses it.
+            raise PlatinumError(
+                0, None,
+                "secrets.bind: alias and env_name are the same field and were given different "
+                "values — send one of them", "alias_conflict")
+        resolved = alias if alias is not None else env_name
+        if resolved is None or resolved == "":
+            raise PlatinumError(
+                0, None,
+                'secrets.bind: give an alias — the key this binding is addressed by (e.g. alias="search-api")',
+                "alias_required")
+        return _to_binding(self._c.request("POST", "/v1/secrets/bindings", json={
+            "sandbox_id": sandbox_id, "secret": secret, "alias": resolved, "env_name": resolved}))
+
+    def unbind(self, binding_id: str) -> dict[str, Any]:
+        """DELETE /v1/secrets/bindings/:id — revoke one binding. The host
+        zeroizes the credential on its next lease.
+
+        CHECK ``["warning"]`` ON THE RESULT. It is present when the revoke
+        landed but the host rejected the re-pushed egress policy: the sandbox's
+        requests to the allowed hostname then fail closed until the policy is
+        re-applied. A binding dict carrying ``warning`` was NOT a clean unbind.
+        """
+        return _to_binding(self._c.request(
+            "DELETE", f"/v1/secrets/bindings/{_secret_path(binding_id)}"))
+
+
 class _Regions:
     def __init__(self, client: "Platinum"):
         self._c = client
@@ -535,6 +905,7 @@ class Sandbox:
         # {port, url, token?, public}. Empty when the spawn wasn't expose-on-create.
         self.exposed: list[dict[str, Any]] = exposed or []
         self.files = _SandboxFiles(self)
+        self.secrets = _SandboxSecrets(self)
         # virtio-fs share DISABLED 2026-07-15 — `sbx.share` removed from the SDK
         # surface: nothing uses /mnt/pt-share (clients use exec + the files API),
         # it caused repeated boot/resume incidents, so the platform no longer
@@ -592,12 +963,22 @@ class Sandbox:
 
     def snapshot(self, name: Optional[str] = None, scrub_env: Optional[List[str]] = None,
                  clear_tmp: Optional[bool] = None, clear_ssh_keys: Optional[bool] = None) -> dict[str, Any]:
-        """Take a disk+memory snapshot. ``name`` is accepted for compatibility
-        but currently ignored by the API. The scrub flags wipe secrets before
-        the memory image is taken (useful for snapshots that will be shared).
-        Snapshots capture DISK state — tmpfs paths like /tmp do not survive
-        into clones/restores. A slow snapshot returns 202 with
-        state='in_progress' — poll list_snapshots() for the row."""
+        """Take a DISK snapshot. ``name`` is accepted for compatibility but
+        currently ignored by the API. The scrub flags wipe secrets before the
+        disk image is taken (useful for snapshots that will be shared).
+
+        Snapshots capture disk state only. RAM and running processes are NOT
+        captured, so clone()/restore() cold-boot the snapshot disk and tmpfs
+        paths like /tmp come back empty. Memory state is preserved only across
+        stop()/start() (and their pause()/resume() aliases).
+
+        Even on that memory-preserving path, a nested hypervisor running inside
+        the sandbox (qemu/KVM, an Android emulator) must be cold-restarted
+        after a resume: its guest CPU state is not part of what gets restored,
+        and process-bound transports such as ADB will not recover on their own.
+
+        A slow snapshot returns 202 with state='in_progress' — poll
+        list_snapshots() for the row."""
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/snapshot",
                                json=_compact({"name": name, "scrub_env": scrub_env,
                                               "clear_tmp": clear_tmp,
@@ -896,6 +1277,58 @@ class _SandboxFiles:
 
     def mkdir(self, path: str) -> None:
         self._c.request("POST", f"/v1/sandboxes/{self._id}/files/mkdir", query={"path": path})
+
+
+class _SandboxSecrets:
+    """Org secrets attached to THIS sandbox — the wiring on one box, as opposed
+    to ``client.secrets`` (the org's credential inventory). Both are live and
+    neither replaces the other: ``client.secrets.bind``/``.unbind`` are keyed
+    on a binding id; these three are keyed on the alias you chose."""
+
+    def __init__(self, sbx: "Sandbox"):
+        self._c = sbx._c
+        self._id = sbx.id
+
+    def list(self) -> dict[str, Any]:
+        """GET /:id/secrets — what this box can spend, and whether it is live
+        yet. Descriptors only: no value, no placeholder, not even a redaction
+        marker standing in for one. Readable with a ``sandbox:<id>`` key, so an
+        agent INSIDE the box can find out whether its credential is armed and
+        for which host, rather than debugging a 503 with no information.
+
+            s = sbx.secrets.list()
+            if s["state"] != "armed": ...   # "arming" -> retry; "unavailable" -> fix something
+        """
+        return _to_sandbox_secrets(self._c.request("GET", f"/v1/sandboxes/{self._id}/secrets"))
+
+    def set(self, secrets: List[Any]) -> dict[str, Any]:
+        """PUT /:id/secrets — make the attached set be EXACTLY this.
+
+        Declarative, so re-sending an unchanged set is genuinely a no-op: the
+        diff is computed on (secret, alias, header) server-side, in one
+        transaction, and an entry that did not change keeps its row rather
+        than being re-minted — which would disarm and re-arm every credential
+        on the box on every deploy. ``set([])`` detaches everything.
+
+            sbx.secrets.set(["search-api", {"secret": "openai", "header": "authorization"}])
+
+        Needs ``secrets:use``; a ``sandbox:<id>`` key cannot call this, which
+        is what stops a box arming itself.
+        """
+        body = {"secrets": [_serialize_secret_attach(e) for e in secrets]}
+        return _to_sandbox_secrets(self._c.request(
+            "PUT", f"/v1/sandboxes/{self._id}/secrets", json=body))
+
+    def detach(self, alias: str) -> dict[str, Any]:
+        """DELETE /:id/secrets/:alias — drop one, by the key you gave it.
+
+        CHECK ``["warning"]`` ON THE RESULT, exactly as with
+        ``client.secrets.unbind()``: the revoke always lands, but a host that
+        refuses the re-pushed egress policy leaves this sandbox's requests to
+        that hostname failing CLOSED.
+        """
+        return _to_sandbox_secrets(self._c.request(
+            "DELETE", f"/v1/sandboxes/{self._id}/secrets/{_secret_path(alias)}"))
 
 
 class _SandboxShare:

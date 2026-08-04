@@ -17,8 +17,8 @@ import { db } from './db/client';
 import { sandboxes, hosts, hostCommands, volumes } from './db/schema';
 import { eq, sql, and, isNull } from 'drizzle-orm';
 import { enqueueHostCommand } from './hostCommandPolicy';
-import { storedPolicy, toHostPayload } from './api/network';
 import { publicRegionForDatacenter } from './regions';
+import { requiredSecretPolicyVForSandbox } from './scheduler';
 
 export type MigrateOpts = { targetHostId: string; keepStopped?: boolean };
 
@@ -56,6 +56,52 @@ export type CompatHost = { id: string; family: string | null; region: string | n
 // VM booted before that rollout isn't portable. We don't gate on that here —
 // migrateSandbox's non-destructive rollback makes a failed attempt a no-op, and
 // ephemeral sandboxes cycle onto the new config quickly.
+/**
+ * Why this sandbox cannot be shipped to another host, or null if it can.
+ *
+ * REFUSE EARLY instead of dispatching a doomed transfer. S3 CAS is the only
+ * cross-host transport on this fleet; the rsync fallback needs host→host ssh,
+ * which is not permitted, so the host-agent answers "cross-host rsync
+ * unavailable on this fleet". Without this guard the CP enqueued the command
+ * anyway, sat on a 10-minute deadline, and then failed — and because the
+ * failure arrives as a host_command error it ALSO PAGED, for a request that
+ * could never have succeeded. (Observed on prod 2026-08-04, five times.)
+ *
+ * A sandbox arrives here without fresh refs for one of two honest reasons, and
+ * neither is an incident:
+ *   - its stop-snapshot has not finished uploading. That upload is
+ *     ASYNCHRONOUS — 'stopped' lands first, and the refs appeared ~34s later
+ *     for a small box, measured on prod. Retrying later simply works.
+ *   - it is a warm-fork / disk-only VM that never had a snapshot at all. It can
+ *     never move as-is; archiving it to S3 frees the host AND lets it start
+ *     anywhere, which is the actual evacuation path for such a box.
+ *
+ * Same-box moves are deliberately exempt: they pass targetHost:'' and never ssh,
+ * so a local relocation works with no snapshot at all.
+ */
+export function crossHostTransferRefusal(opts: {
+  sameBox: boolean;
+  haveRootfsKey: boolean;
+  haveMemKey: boolean;
+  refsFresh: boolean;
+  sandboxId: string;
+}): string | null {
+  if (opts.sameBox) return null;
+  if (opts.haveRootfsKey && opts.haveMemKey && opts.refsFresh) return null;
+
+  // Name the specific missing piece — "stale" and "never existed" have
+  // different operator actions, and a generic message would hide which it is.
+  const why = !opts.haveRootfsKey || !opts.haveMemKey
+    ? `rootfs_key=${opts.haveRootfsKey ? 'set' : 'MISSING'}, mem_key=${opts.haveMemKey ? 'set' : 'MISSING'}`
+    : 'snapshot is STALE (uploaded before the sandbox last stopped)';
+  return (
+    `sandbox ${opts.sandboxId} has no usable cross-host snapshot, so it cannot move between hosts (${why}). `
+    + `A stopped sandbox uploads its snapshot asynchronously — retry once snap_refs_uploaded_at is set. `
+    + `A disk-only/warm-fork VM never gets one: archive it to S3 instead, which frees the host and lets it `
+    + `start on any host.`
+  );
+}
+
 export function migrationCompatReason(src: CompatHost, tgt: CompatHost): string | null {
   const microarch = (h: CompatHost): string => {
     const fam = (h.family ?? '').toLowerCase();
@@ -105,6 +151,13 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   const [tgt] = await db.select().from(hosts).where(eq(hosts.id, opts.targetHostId)).limit(1);
   if (!src) throw new Error('source host row missing');
   if (!tgt) throw new Error('target host not found');
+  const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sandboxId);
+  if (Number(tgt.secretPolicyV ?? 0) < minSecretPolicyV) {
+    throw new Error(
+      `target host ${tgt.id} cannot carry this sandbox's org secrets `
+      + `(requires secret_policy_v >= ${minSecretPolicyV}, advertises ${tgt.secretPolicyV ?? 0})`,
+    );
+  }
   // Cross-region gate. The stop-snap rootfs + memory CAS refs live in the
   // region-local S3 bucket (PT_S3_* is per-CP/region), so a target in another
   // PUBLIC region could never fetch them — the restore would 404 on a foreign
@@ -301,6 +354,16 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     const sameBox =
       src.publicIp === tgt.publicIp ||
       (!!src.internalIp && !!tgt.internalIp && src.internalIp === tgt.internalIp);
+
+    const refusal = crossHostTransferRefusal({
+      sameBox,
+      haveRootfsKey: !!cur.snapRefsRootfsKey,
+      haveMemKey: !!cur.snapRefsMemKey,
+      refsFresh,
+      sandboxId,
+    });
+    if (refusal) throw new Error(refusal);
+
     const xferCmd = await enqueueHostCommand({
       hostId: src.id, sandboxId, op: 'sandbox.transfer',
       payload: {
@@ -316,7 +379,22 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     if (!await waitCommand(xferCmd, 600000)) throw new Error('transfer to target did not complete');
   }
 
-  // Step 3: flip the host_id pointer.
+  // Step 3: revalidate immediately before the irreversible placement flip.
+  // Heartbeats can withdraw a capability after target selection (for example
+  // when anti-spoof enforcement drops), and a binding can be added while the
+  // bytes are in flight. Either event must abort back to the source instead of
+  // booting a sandbox whose credential transform cannot be enforced.
+  const requiredNow = await requiredSecretPolicyVForSandbox(sandboxId);
+  const [targetNow] = await db.select({ secretPolicyV: hosts.secretPolicyV })
+    .from(hosts).where(eq(hosts.id, tgt.id)).limit(1);
+  if (Number(targetNow?.secretPolicyV ?? 0) < requiredNow) {
+    throw new Error(
+      `target host ${tgt.id} lost required secrets capability during migration `
+      + `(requires secret_policy_v >= ${requiredNow}, advertises ${targetNow?.secretPolicyV ?? 0})`,
+    );
+  }
+
+  // Flip the host_id pointer.
   await db.update(sandboxes).set({ hostId: tgt.id }).where(eq(sandboxes.id, sandboxId));
   flipped = true;
 
@@ -328,16 +406,16 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, sandboxId));
     // FMEA G5 (security): the target VM gets a FRESH TAP, which defaults to
     // ALLOW-all egress. A sandbox with a locked-down policy must NOT silently
-    // regain open egress across a host move.
-    //
-    // Carried IN the start command rather than sent after it: the host applies
-    // the policy to the TAP before cloud-hypervisor runs, so the migrated guest
-    // never has a moment of unfiltered egress. The previous follow-up command
-    // left exactly that window open, and swallowed its own failures.
-    const netPolicy = storedPolicy(sbx);
+    // regain open egress across a host move. enqueueHostCommand splices the
+    // stored policy into every fresh-TAP op (hostCommandPolicy.ts), so it is
+    // carried IN this start command rather than sent after it: the host applies
+    // it to the TAP before cloud-hypervisor runs and the migrated guest never
+    // has a moment of unfiltered egress. A follow-up command would leave exactly
+    // that window open — and the ROLLBACK start below, which had no such
+    // follow-up at all, brought the sandbox back on the source wide open.
     await enqueueHostCommand({
       hostId: tgt.id, sandboxId, op: 'sandbox.start',
-      payload: { sandboxId, ...(netPolicy ? { egress: toHostPayload(sandboxId, netPolicy) } : {}) },
+      payload: { sandboxId },
     });
     if (!await waitState(sandboxId, 'running', 30000)) throw new Error('start on target did not complete');
   } else if (!startedRunning) {

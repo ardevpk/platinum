@@ -38,6 +38,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/recovery"
 )
 
@@ -576,7 +577,11 @@ func forceKillWedgedCHFromDisk(sandboxID string) {
 	log.Printf("[host-agent] sandbox %s force-terminated wedged CH (tap=%q ip=%q released, disk kept)", sandboxID, tap, ip)
 }
 
-func loadAndResume(sandboxID string) (string, error) {
+// egress is the sandbox's stored network policy as the control plane replayed it
+// into the sandbox.start command, nil when it sent none. Passed down rather than
+// looked up: see the note above applyEgressPolicyToTap for the race a
+// sandbox-keyed side channel loses to a concurrent restore of the same sandbox.
+func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) {
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	snapDir := filepath.Join(jailDir, "stop-snap")
 	mb, err := os.ReadFile(filepath.Join(snapDir, "stop-meta.json"))
@@ -622,7 +627,7 @@ func loadAndResume(sandboxID string) (string, error) {
 		if cid < 3 || cid > 99999999 {
 			cid = uint32(100 + rand.Int31n(1000000))
 		}
-		ip, err := startVM(sandboxID, meta.Cpu, meta.RamMb, 0, 0, kernel, src, cid, nil)
+		ip, err := startVM(sandboxID, meta.Cpu, meta.RamMb, 0, 0, kernel, src, cid, nil, egress)
 		if err != nil {
 			_ = os.Rename(src, live) // restore the disk for a retry
 			return "", fmt.Errorf("disk-only resume boot: %w", err)
@@ -673,8 +678,8 @@ func loadAndResume(sandboxID string) (string, error) {
 	// control plane still reporting the restrictive policy. The control plane
 	// replays metadata.network into this command's payload for exactly this
 	// reason; the same hazard is why migration.ts replays it across a host move.
-	if w, ok := takePendingEgress(sandboxID); ok {
-		if err := applyEgressPolicyToTap(sandboxID, meta.Tap, meta.IP, w); err != nil {
+	if egress != nil {
+		if err := applyEgressPolicyToTap(sandboxID, meta.Tap, meta.IP, *egress); err != nil {
 			teardownTAP(meta.Tap)
 			if ipIdx >= 0 {
 				releaseIP(ipIdx)
@@ -777,7 +782,7 @@ func loadAndResume(sandboxID string) (string, error) {
 	vmsMu.Lock()
 	vms[sandboxID] = &vmEntry{cmd: cmd, jailDir: jailDir, apiSock: apiSock, tapName: meta.Tap, ip: meta.IP, mac: meta.Mac, cpu: meta.Cpu, ramMb: meta.RamMb, resumedOndemand: true, wantShare: true, epoch: epoch}
 	vmsMu.Unlock()
-	go watchCHExit(sandboxID, cmd)
+	go watchCHExit(sandboxID, cmd, epoch)
 	// CH v52 binds api.sock several hundred ms before the HTTP server is
 	// ready to handle requests. A simple file-existence poll lets ch-remote
 	// connect into a half-initialized server and the client returns

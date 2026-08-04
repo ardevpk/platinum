@@ -6,7 +6,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, RootModel
 
 
 class ExposedPort(BaseModel):
@@ -126,3 +126,109 @@ class Identity(BaseModel):
 class Health(BaseModel):
     status: str
     ts: str
+
+
+class OnEcho(Enum):
+    block = 'block'
+    redact = 'redact'
+
+
+class Secret(BaseModel):
+    id: str
+    name: str = Field(..., description='Org-unique, lowercase: ^[a-z][a-z0-9_-]{0,63}$')
+    description: str | None = None
+    current_gen: int = Field(..., description='Version counter. Bumped by a rotation AND by any allow/headers/on_echo edit.')
+    allow: list[str] = Field(..., description='EXACT destination hostnames. Wildcards (*.example.com) are rejected.', max_length=32)
+    headers: list[str] = Field(..., description='Request header names the proxy may write the value into. Framing headers are rejected.', max_length=16)
+    on_echo: OnEcho
+    created_at: str
+    created_by: str | None = None
+    last_used_at: str | None = None
+
+
+class SecretBinding(BaseModel):
+    id: str
+    sandbox_id: str
+    secret_id: str
+    alias: str = Field(..., description='Identity key for the binding: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. NOT exported into the guest environment — nothing of this name exists inside the sandbox.')
+    env_name: str = Field(..., description='The pre-`alias` spelling of the SAME field, always equal to it. Both are returned permanently; both are accepted on input, and two that disagree are a 400.')
+    header: str | None = Field(None, description='Request header this binding lands in. null until the derive has placed it.')
+    created_at: str
+    revoked_at: str | None = None
+
+
+class SecretAttach1(BaseModel):
+    secret: str = Field(..., description='Secret id (sec_…) or name. `secret_id` and `name` are accepted spellings of this field.')
+    alias: str | None = Field(None, description='Key this binding is addressed by: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. Defaults to the secret’s own name. `env_name` is accepted as the older spelling.')
+    header: str | None = Field(None, description='Which of the secret’s own headers[] the value is written into. A header outside that list is refused: the ciphertext does not authorize it.')
+
+
+class SecretAttach(RootModel[str | SecretAttach1]):
+    root: str | SecretAttach1
+
+
+class OnEcho1(Enum):
+    block = 'block'
+    redact = 'redact'
+    NoneType_None = None
+
+
+class State1(Enum):
+    """
+    armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.
+    """
+    armed = 'armed'
+    arming = 'arming'
+    unavailable = 'unavailable'
+
+
+class AttachedSecret(BaseModel):
+    binding_id: str
+    secret_id: str
+    secret_name: str | None = Field(None, description='null when the secret was deleted out from under the binding.')
+    alias: str
+    env_name: str = Field(..., description='Always equal to `alias`.')
+    hosts: list[str] = Field(..., description='EXACT hostnames this credential may be spent against.')
+    header: str | None = Field(None, description='Header the derive actually placed it in — the outcome, not the request.')
+    on_echo: OnEcho1 | None = None
+    gen: int | None = None
+    state: State1 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
+
+
+class State2(Enum):
+    """
+    Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.
+    """
+    armed = 'armed'
+    arming = 'arming'
+    unavailable = 'unavailable'
+
+
+class NetworkMode(Enum):
+    open = 'open'
+    restricted = 'restricted'
+
+
+class ImpliedEgress(BaseModel):
+    """
+    The host-managed credential overlay. Nothing here is stored in the user-owned network policy.
+    """
+    network_mode: NetworkMode | None = None
+    credential_hosts: list[str] | None = Field(None, description='Exact HTTPS destinations that may receive a credential.')
+    network_exceptions: list[str] | None = Field(None, description='Destinations added to reachability under restricted mode. Empty under open mode.')
+    domains: list[str] = Field(..., description='Compatibility alias for network_exceptions.')
+    rules: dict[str, list[str]] = Field(..., description='host → the header NAMES written on requests to it. Never the values.')
+    proxy: bool
+
+
+class SandboxSecrets(BaseModel):
+    """
+    What one sandbox may spend, and whether the datapath is carrying it. Descriptors only — no value and no placeholder cross this boundary.
+    """
+    sandbox_id: str
+    epoch: int = Field(..., description='Configuration version the control plane wants the host to carry.')
+    leased_epoch: int = Field(..., description='What the host last leased. Behind `epoch` on a running sandbox means still arming.')
+    state: State2 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
+    policy_blocked: list[str] | None = Field(None, description='Compatibility field. Secret routing supports open, restricted, and custom network policies, so v2 normally returns an empty list.')
+    implied_egress: ImpliedEgress = Field(..., description='The host-managed credential overlay. Nothing here is stored in the user-owned network policy.')
+    secrets: list[AttachedSecret]

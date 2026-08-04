@@ -36,6 +36,7 @@ test('scheduler candidate gate keeps every load-bearing exclusion', () => {
     [/COALESCE\(proxy_reachable, true\)/, 'reachability gate'],
     [/cpu_total \* \$\{cpuAllocRatio\(\)\} - cpu_allocated/, 'CPU overcommit via cpu_alloc_ratio'],
     [/AND \$\{diskOverProvisionGate\(\)\}/, 'thin-provision over-provision guard (ENOSPC fix)'],
+    [/\$\{hosts\.secretPolicyV\}\s*>=\s*\$\{minSecretPolicyV\}/, 'minimum secrets datapath version'],
   ];
   for (const [re, why] of need) expect(re.test(SRC), `scheduler.ts must keep: ${why}`).toBe(true);
 });
@@ -61,7 +62,10 @@ async function withTable(fn: (db: ReturnType<typeof drizzle>, pg: postgres.Sql, 
       id text, state text, region text, family text,
       cpu_total int, cpu_allocated int, ram_total_mb int, ram_allocated_mb int,
       disk_total_gb int, disk_allocated_gb int, gpu_total int, gpu_allocated int,
-      last_heartbeat timestamptz, proxy_reachable boolean, metadata jsonb)`);
+      last_heartbeat timestamptz, proxy_reachable boolean, metadata jsonb,
+      -- NOT NULL DEFAULT 0 in the real schema; defaulted here so the existing
+      -- rows in every other case behave like a host that predates the datapath.
+      secret_policy_v int DEFAULT 0)`);
     await fn(db, pg, T, id);
   } finally {
     await pg.unsafe(`DROP TABLE IF EXISTS ${T}`).catch(() => {});
@@ -71,7 +75,7 @@ async function withTable(fn: (db: ReturnType<typeof drizzle>, pg: postgres.Sql, 
 
 // EXACT candidate WHERE from scheduler.ts:98-122 (datacenters=['nl-ams'], no
 // exclude/family/snapshot prefs) against the throwaway table.
-function placeable(id: ReturnType<typeof sql.identifier>, dcs: string[]) {
+function placeable(id: ReturnType<typeof sql.identifier>, dcs: string[], minSecretPolicyV = 0) {
   return sql`
     SELECT id FROM ${id}
     WHERE state = 'ready'
@@ -83,6 +87,7 @@ function placeable(id: ReturnType<typeof sql.identifier>, dcs: string[]) {
       AND extract(epoch from now() - last_heartbeat) < 30
       AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${REFUSE}
       AND COALESCE(proxy_reachable, true)
+      AND secret_policy_v >= ${minSecretPolicyV}
     ORDER BY id`;
 }
 
@@ -211,4 +216,62 @@ test('overcommit.ram_alloc_ratio defaults to the replica literal and stays bound
   const def = effectiveConfig().find((d) => d.key === K.RAM_ALLOC_RATIO)!;
   expect(def.source).toBe('default');
   expect([def.min, def.max]).toEqual([0.5, 1.0]);         // 2.0 / 0 are rejected by isValid
+});
+
+// ── secrets datapath floor ───────────────────────────────────────────────────
+//
+// The source guard above only proves the clause is PRESENT. This proves it
+// selects: a sandbox carrying a live org-secret binding must never be placed on
+// a host that cannot substitute the credential.
+//
+// That host is not otherwise distinguishable. It is ready, fresh, idle,
+// reachable, in-region and has capacity — every other gate admits it. It fails
+// on one thing: its agent predates the secrets datapath (or was rolled back, or
+// came up without anti-spoof enforcing), so it advertises secret_policy_v = 0.
+// Placed there, it would apply the derived transform rule verbatim and put the
+// literal `pt_secret_…` placeholder on the tenant's real outbound request.
+dbTest('a host that cannot carry secrets is excluded ONLY when the sandbox needs one', async () => {
+  await withTable(async (db, _pg, _T, id) => {
+    const common = "'ready','nl-ams','',240,0,386303,0,5935,0,0,0, now(), true, '{\"cpu_used_pct\":5}'::jsonb";
+    await db.execute(sql`INSERT INTO ${id} (${sql.raw(COLS)}, secret_policy_v) VALUES
+      ('capable',   ${sql.raw(common)}, 1),
+      ('incapable', ${sql.raw(common)}, 0)`);
+
+    // No binding on the sandbox → floor 0 → BOTH hosts stay placeable. The gate
+    // must not quietly shrink the pool for the sandboxes that carry no secret,
+    // which is nearly all of them.
+    const none = (await db.execute(placeable(id, ['nl-ams'], 0))) as any[];
+    expect(none.map((x) => x.id)).toEqual(['capable', 'incapable']);
+
+    // A live binding → floor 1 → only the capable host survives.
+    const needs = (await db.execute(placeable(id, ['nl-ams'], 1))) as any[];
+    expect(needs.map((x) => x.id)).toEqual(['capable']);
+  });
+});
+
+dbTest('a credential-bearing sandbox is placed NOWHERE rather than on an incapable host', async () => {
+  await withTable(async (db, _pg, _T, id) => {
+    // The whole fleet is un-upgraded. Refusing to place is the required outcome:
+    // booting it somewhere it cannot be armed is how the placeholder reaches the
+    // wire. "No capacity" is the correct, safe answer here.
+    const common = "'ready','nl-ams','',240,0,386303,0,5935,0,0,0, now(), true, '{\"cpu_used_pct\":5}'::jsonb";
+    await db.execute(sql`INSERT INTO ${id} (${sql.raw(COLS)}, secret_policy_v) VALUES
+      ('old_a', ${sql.raw(common)}, 0),
+      ('old_b', ${sql.raw(common)}, 0)`);
+
+    expect(((await db.execute(placeable(id, ['nl-ams'], 1))) as any[]).length).toBe(0);
+    // …and the same fleet still takes every ordinary sandbox.
+    expect(((await db.execute(placeable(id, ['nl-ams'], 0))) as any[]).length).toBe(2);
+  });
+});
+
+// The floor is enforced on the ALLOCATING statement too, not just the candidate
+// SELECT. A gate on the read alone loses the race it exists to prevent: two
+// concurrent placements can both read a capable host, and the UPDATE is what
+// actually commits a sandbox to it. scheduler.ts must carry the clause in every
+// place it names a host — the candidate CTE, the allocate UPDATE, scheduleOnHost
+// and reserveCapacity — so a rolled-back host cannot be claimed by any route.
+test('the secrets floor is on every host-selecting statement, not just the candidate read', () => {
+  const occurrences = SRC.match(/\$\{hosts\.secretPolicyV\}\s*>=\s*\$\{minSecretPolicyV\}/g) ?? [];
+  expect(occurrences.length).toBeGreaterThanOrEqual(4);
 });

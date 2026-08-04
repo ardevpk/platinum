@@ -59,7 +59,11 @@ jobs:
             if ! grep -qE '[^[:space:]]' "$f"; then
               echo "::error file=$f::empty migration file"; rc=1
             fi
-            if grep -qiE '\b(TODO|FIXME|PLACEHOLDER)\b' "$f"; then
+            # Case-SENSITIVE on purpose. These markers are written in caps by
+            # convention, and matching case-insensitively also flags ordinary
+            # lowercase identifiers — `placeholder` is a real column name in
+            # sandbox_secret_bindings, not an unfinished edit.
+            if grep -qE '\b(TODO|FIXME|PLACEHOLDER)\b' "$f"; then
               echo "::error file=$f::leftover TODO/FIXME/PLACEHOLDER in a migration"; rc=1
             fi
           done

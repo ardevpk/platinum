@@ -4,11 +4,12 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
-import { hosts, hosts as hostsTable, hostCommands, sandboxes, auditEvents, apiKeys } from '../db/schema';
-import { eq, and, sql, ne, inArray } from 'drizzle-orm';
+import { hosts, hosts as hostsTable, hostCommands, sandboxes, auditEvents, apiKeys, orgSuspensions, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
+import { eq, and, or, sql, ne, isNull, inArray, gt, lt } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
 import { enqueueHostCommand } from '../hostCommandPolicy';
+import { isKnownDatacenter, isPublicRegion } from '../regions';
 import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, isBenignCommandFailure } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames } from '../seedBaker';
@@ -16,6 +17,33 @@ import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
 import { cgroupIsolationCordon } from './cgroupIsolation';
 import { getAdminOrgId } from '../auth';
+import { audit } from '../audit';
+import { recordHostEvent } from '../hostEvents';
+import { rateAllow } from '../rateLimit';
+import {
+  advertTimeAcceptable, anchorsForHost, decodeSealingPubkey, sealingAdvertTuple,
+  sealingKidFor, verifyAdvertSignature, advertSeqAcceptable, advertSeqPlausible,
+  ADVERT_MAX_SEQ_AHEAD_MS, SEALING_SOAK_MS, sealingUsableAt,
+} from '../orgSecrets/sealing';
+import { captureMessage } from '../observability';
+import { sealLeaseItems } from '../orgSecrets/seal';
+import {
+  hostLeaseGate, leaseAuditMetadata, planLease, epochFeed, LEASE_MAX_IDS, LEASE_MIN_IDS,
+  SECRETS_EPOCH_FEED_MAX, leaseAcknowledgements,
+  type BindingRow as LeaseBindingRow, type SandboxRow as LeaseSandboxRow,
+  type SecretRow as LeaseSecretRow,
+} from '../orgSecrets/lease';
+import { egressPayload } from './network';
+import { waitForWork, waitsDisabled } from '../commandWake';
+
+import { keyringConfigured, openSecret } from '../orgSecrets/crypto';
+
+// Ceiling on how long the CP will hold a command poll open. 25 s sits under the common
+// 30 s proxy/idle timeouts in front of us (Caddy, the host agent's own client) so a wait
+// always ends in a normal empty response rather than a timeout the agent has to treat as
+// an error. It is also the worst-case delivery delay if a wakeup is ever missed — e.g. a
+// command enqueued by the other blue-green colour during a swap.
+const MAX_POLL_WAIT_MS = 25_000;
 
 const RegisterBody = z.object({
   id: z.string().optional(),
@@ -37,6 +65,12 @@ const RegisterBody = z.object({
   // host-agents older than this column — those keep no-cross-host-
   // migration legacy behaviour.
   family: z.string().max(64).optional(),
+  // Org-secret DELIVERY wire version this agent implements and has running.
+  // Absent = an agent that predates the datapath ⇒ 0 ⇒ no credential-carrying
+  // sandbox is ever placed here. A register always writes it (0 included), so a
+  // ROLLED-BACK agent drops its capability the moment it restarts rather than
+  // waiting for the first heartbeat. See hosts.secret_policy_v in db/schema.ts.
+  secretsV: z.number().int().min(0).max(1_000_000).optional(),
   // Provider provenance — host-agent sets these from its env when booted
   // via the unified host-install.sh. Empty for manually-deployed hosts.
   provider:           z.string().optional(),
@@ -57,6 +91,113 @@ const RegisterBody = z.object({
   // see what step the install is on rather than just "installing for 4 min".
   installStage: z.string().max(120).optional(),
 });
+
+// ── Org-secrets bodies (design v2 §2) ──────────────────────────────────────
+
+// `seq` and `notBefore` are not metadata: both are INSIDE the signed tuple, and
+// they are the only thing standing between a captured advertisement and a
+// forever-valid authorization. See orgSecrets/sealing.ts.
+const SealingKeyBody = z.object({
+  /** base64 of exactly 32 X25519 bytes. Canonicality + small-order are checked in the handler. */
+  pub:       z.string().min(1).max(128),
+  /** base64 signature over sealingAdvertTuple(), made with the host's vsock TLS key. */
+  sig:       z.string().min(1).max(2048),
+  /** Strictly increasing per host. Bounded to a safe integer so bigint math stays exact. */
+  seq:       z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  /** Unix SECONDS. Must land within ±5 min of CP time. */
+  notBefore: z.number().int(),
+});
+
+const LeaseBody = z.object({
+  sandboxIds: z.array(z.string().min(1).max(128)).min(LEASE_MIN_IDS).max(LEASE_MAX_IDS),
+  /**
+   * The epoch the host believes it already holds per sandbox. Purely a
+   * bandwidth optimisation — it is consulted only AFTER the full authz chain
+   * has passed for that sandbox, so asserting an epoch can never be a way to
+   * skip a check.
+   */
+  have: z.record(z.number().int().nonnegative())
+    // Bounded for the same reason sandboxIds is: an unbounded map is free CP
+    // memory and free JSON parsing for an authenticated machine credential.
+    .refine((h) => Object.keys(h).length <= LEASE_MAX_IDS, { message: `have may name at most ${LEASE_MAX_IDS} sandboxes` })
+    .optional(),
+});
+
+/**
+ * Batch bound on the restart-recovery policy fetch.
+ *
+ * Matches `egressPolicyBatchMax` in hosts/host-agent/cmd/host-agent/egress.go —
+ * the host pages at exactly this size, so a smaller value here turns every
+ * recovery batch on a busy host into a 400 and leaves it permanently
+ * unhydrated. Larger than the lease batch on purpose: this answer carries no
+ * credential and does no asymmetric crypto, and a host coming back from a
+ * reboot wants its whole VM set re-armed in as few round trips as possible.
+ */
+const EGRESS_POLICY_MAX_IDS = 256;
+
+const EgressPoliciesBody = z.object({
+  sandboxIds: z.array(z.string().min(1).max(128)).min(1).max(EGRESS_POLICY_MAX_IDS),
+});
+
+/** Incident dials, read PER CALL so an operator never has to restart the CP to retune one. */
+function envInt(name: string, dflt: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return dflt;
+  const n = parseInt(raw, 10);
+  return Number.isFinite(n) && n >= 0 ? n : dflt;
+}
+function envFloat(name: string, dflt: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return dflt;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : dflt;
+}
+
+// ── A dropped lease binding is an OUTAGE, and must sound like one ──────────
+//
+// planLease drops a binding whose value will not open, deliberately: a broken
+// ciphertext must not fail the sandbox and must never surface a reason to a
+// host. The problem was the CP-side volume. A `console.warn` was the entire
+// signal for a state in which the host receives a SHORT armed set while the
+// egress transform rule still carries the binding's placeholder — so every
+// credentialed request from that sandbox 503s, on every host, until someone
+// notices. The two ways to get there are both one operator action away:
+//
+//   * a key rotation that set a new PT_SECRETS_ACTIVE_KID and REMOVED the old
+//     key (no rewrap walker exists — see rewrapSecret), so every row still on
+//     the old kid stops opening at once, fleet-wide;
+//   * a hand-edited org_secrets row whose allow/headers/on_echo no longer match
+//     the AAD, which is the tamper case the AAD exists to catch.
+//
+// So: error level, an error-tracker event, and the KID in the message — that is
+// the field that tells the two apart. Never the value, never the placeholder.
+//
+// Throttled per (secret, gen, kid) because the host polls this route every 15s
+// and an unthrottled emergency is indistinguishable from noise by lunchtime.
+// First occurrence is always immediate; the throttle only suppresses repeats.
+const DROP_REPORT_INTERVAL_MS = 60_000;
+const droppedBindingLastReport = new Map<string, number>();
+
+function reportDroppedBinding(hostId: string, secretId: string, gen: number, kid: string | null, detail: string): void {
+  const key = `${secretId}:${gen}:${kid ?? '-'}`;
+  const now = Date.now();
+  const last = droppedBindingLastReport.get(key);
+  if (last !== undefined && now - last < DROP_REPORT_INTERVAL_MS) return;
+  droppedBindingLastReport.set(key, now);
+  // Bounded: one entry per (secret, gen, kid) actually failing. If that set is
+  // ever big enough to matter, the fleet has a much louder problem than a map.
+  if (droppedBindingLastReport.size > 4096) droppedBindingLastReport.clear();
+  const kidPart = kid ? `kid ${kid}` : 'no envelope';
+  console.error(
+    `[secrets] CRITICAL: lease DROPPED a binding — secret ${secretId} gen ${gen} (${kidPart}) will not open, so ` +
+    `host ${hostId} receives a short armed set while the egress transform still carries the placeholder: ` +
+    `every credentialed request from every sandbox bound to this secret fails closed. ${detail}`,
+  );
+  captureMessage('org-secret lease dropped a binding: the stored value will not open', 'error', {
+    alertKey: `secrets.lease_binding_dropped:${secretId}`,
+    hostId, secretId, gen, kid: kid ?? null, detail,
+  });
+}
 
 const HeartbeatBody = z.object({
   cpuAllocated: z.number().int().optional(),
@@ -164,6 +305,10 @@ const HeartbeatBody = z.object({
     sandboxId:       z.string(),
     cpuUsageUsec:    z.number().int().nonnegative(),
     memCurrentBytes: z.number().int().nonnegative(),
+    // memory.max for the same scope. Optional so a host-agent older than the
+    // field keeps validating (it simply doesn't send it, and the CP omits the
+    // derived `mem_limit_mb` for that sandbox rather than inventing one).
+    memLimitBytes:   z.number().int().nonnegative().optional(),
   })).optional(),
   // Per-sandbox in-VM agent liveness, derived from the same 30s vsock disk RPC
   // (success == agent answered). Persisted to metadata.agent.{ready,at} so the
@@ -225,6 +370,22 @@ const HeartbeatBody = z.object({
   // CH's --restore requires to match (family/microarch alone is too coarse:
   // same-microarch SKUs with different clocks die at resume on SetTscKhz).
   cpuModel: z.string().max(128).optional(),
+  // Org-secret DELIVERY wire version this agent implements AND has running.
+  // The agent reports 0 until hydrateSecretLeases has cleared boot hardening
+  // and loaded a sealing identity, because until then it cannot arm anything.
+  //
+  // Sent on EVERY beat, not once at register, and that is deliberate: the
+  // capability has to be able to go back DOWN. A host rolled back to a binary
+  // without the datapath re-registers with no `secretsV` at all, and a value
+  // latched at registration would keep the fleet placing credentials on it. The
+  // heartbeat is the only signal that is always fresh, so it is the one that
+  // owns the field — absent here means 0, and 0 is written.
+  //
+  // ABSENT is 0 and not UNKNOWN. Every other tri-state field in this body reads
+  // absent as "an older agent, do not hold it against them"; this one is a
+  // security control, and "an older agent" is precisely the host that would
+  // write a literal pt_secret_… placeholder onto a tenant's outbound request.
+  secretsV: z.number().int().min(0).max(1_000_000).optional(),
 });
 
 const CompleteBody = z.object({
@@ -293,6 +454,118 @@ function hostSelfGuard(c: any, id: string): Response | null {
   return null;
 }
 
+// Shape of a client-supplied host id, enforced ONLY on the bootstrap path (the
+// one place an untrusted caller names the row it wants to write). Deliberately
+// permissive on charset — the live fleet contains both `host_<26 base32>` ids
+// from the installers and short hand-picked ones like `h1`/`h2`, and a
+// re-registering host must never be locked out by a format we tightened after
+// it was named. It exists to bound the length and to keep whitespace, control
+// characters, `/` and `:` out of a value that becomes part of a credential
+// name, a log line and a URL path segment.
+const HOST_ID_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/**
+ * May a bootstrap token (`htok_`) claim this host id?
+ *
+ * A bootstrap token is the weakest credential in the system by design: it rides
+ * in `curl … | bash` command lines and in `?token=` query strings, which
+ * hostBootstrapAuth.ts notes land in Cloudflare/Caddy/access logs. Any holder
+ * also names the id it registers — RegisterBody.id is client-supplied. So a
+ * leaked-but-unused token used to be enough to re-register an EXISTING host:
+ * the upsert rewrites public_ip/internal_ip (repointing that host's preview and
+ * app traffic at an attacker box), the register then mints a fresh `pt_live_`
+ * key scoped ['host:*'] for the victim id, and that key passes /vsock-cert —
+ * whose SAN-IP validation checks the cert against the very IPs the register
+ * just rewrote — planting a CA:TRUE anchor in the CP's pinned trust bundle.
+ *
+ * Reinstall vs. hijack — the distinction this function draws:
+ *
+ *  - Every legitimate bootstrap register is either a brand-new id, or a host
+ *    that has not finished its FIRST install. The one-command installer
+ *    pre-allocates the id and POSTs phase='installing' before doing any work,
+ *    so by the time the host-agent registers post-reboot the row already
+ *    exists at state='installing'. A retried install sits at 'installing' or
+ *    (agent registered, self-test never passed) 'verifying'.
+ *
+ *  - A genuine re-install of an already-registered host does NOT reach here.
+ *    The host-agent prefers its persisted per-host key
+ *    (/var/lib/platinum/host-api-key — loadHostKey() in main.go) over whatever
+ *    ADMIN_TOKEN the freshly-rewritten host.env holds, so it re-registers as
+ *    ITSELF and this path never runs. Legacy shared-ADMIN_TOKEN fleets are
+ *    likewise unaffected. Both installers are idempotent for that reason and
+ *    stay idempotent.
+ *
+ * Hence: new id → allow. Mid-install id that has never been handed a
+ * credential → allow. Anything else → refuse.
+ *
+ * The one legitimate case this closes is "host id survived, key file did not".
+ * That is a credential RE-ISSUE, and it should cost one operator action —
+ * revoke the host's key (or delete the host row) — rather than being something
+ * a leaked token can do on its own. The 409 body says exactly that.
+ *
+ * Deliberately NOT keyed on liveness (heartbeat age, state='lost'): those are
+ * attacker-influenceable. A host that goes quiet for five minutes must not
+ * become re-bootstrappable.
+ */
+async function bootstrapClaimDenied(id: string): Promise<{ status: 409 | 400; error: string } | null> {
+  if (!HOST_ID_SHAPE.test(id)) {
+    return { status: 400, error: 'invalid host id: expected 1-64 chars of [A-Za-z0-9._-] starting alphanumeric' };
+  }
+  const [existing] = await db.select({ state: hosts.state }).from(hosts).where(eq(hosts.id, id)).limit(1);
+  if (!existing) return null;                       // fresh id — the normal first install
+  // A minted host key means this id has already completed a bootstrap. Matched
+  // on the structural api_keys.host_id binding; the legacy `host:<id>` name is
+  // still consulted for keys minted before that column existed, but only when
+  // the key actually carries a host scope, so an ordinary org key that happens
+  // to be NAMED "host:…" cannot be used to block a real install.
+  const [liveKey] = await db.select({ id: apiKeys.id }).from(apiKeys).where(and(
+    isNull(apiKeys.revokedAt),
+    or(
+      eq(apiKeys.hostId, id),
+      and(eq(apiKeys.name, `host:${id}`), sql`${apiKeys.scopes} @> '["host:*"]'::jsonb`),
+    ),
+  )).limit(1);
+  const midInstall = existing.state === 'installing' || existing.state === 'verifying';
+  if (midInstall && !liveKey) return null;
+  return {
+    status: 409,
+    error: `host ${id} is already registered (state=${existing.state}${liveKey ? ', holds a host key' : ''}) — a bootstrap token can only register a new host or finish an in-progress install. To re-issue this host's credential, revoke its api key (or delete the host) first, then re-run the installer.`,
+  };
+}
+
+/**
+ * Re-point a host-agent-computed family at the region the CP considers
+ * authoritative.
+ *
+ * family is `<vendor>-<microarch>-<region>` and gates two things: the
+ * scheduler's exact-match placement filter, and migrationCompatReason (which
+ * strips the trailing `-<hosts.region>` to recover the microarch). Both break
+ * when the family's region suffix disagrees with hosts.region.
+ *
+ * They disagreed in prod. host-agent resolves `region = envOr("REGION",
+ * "fr-par")`, and node-1/node-2 had no REGION in /etc/platinum/host.env — so
+ * they silently classified as `amd-siena-fr-par` while sitting in nl-ams. A
+ * re-register overwrites family but NOT region, so the mismatch persisted. The
+ * effect: node-4 (correctly `amd-siena-nl-ams`) shared no family with the other
+ * two, so it could take fresh creates but was excluded from every resume, and
+ * migrations between them were refused outright — identical EPYC 8434P hosts,
+ * same rack, treated as incompatible silicon.
+ *
+ * The agent tells us which region it used, so the suffix strip is unambiguous
+ * even though microarchs contain dashes themselves (skylake-sp, icelake-sp) and
+ * splitting the string would not be.
+ *
+ * Returns the family unchanged when there is nothing to fix or when the shape
+ * isn't recognised — this normalises a known drift, it does not invent labels.
+ */
+export function familyForRegion(family: string, agentRegion: string, authoritativeRegion: string): string {
+  if (!family || !agentRegion || !authoritativeRegion) return family;
+  if (agentRegion === authoritativeRegion) return family;
+  const suffix = `-${agentRegion}`;
+  if (!family.endsWith(suffix)) return family;
+  return `${family.slice(0, -suffix.length)}-${authoritativeRegion}`;
+}
+
 export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/register', async (c) => {
@@ -311,6 +584,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!bs && auth?.role === 'host' && auth.hostId !== id) {
       console.warn(`[host-auth] ${auth.hostId ?? 'unbound'} tried to register host id ${id} — 403`);
       return c.json({ error: 'host credential not authorized for this host id' }, 403);
+    }
+    // …and the other half: the guard above was skipped ENTIRELY when a
+    // bootstrap token was presented, which left `bs` as the one credential that
+    // could name any id at all. See bootstrapClaimDenied for the full chain and
+    // for why a real re-install never lands here.
+    if (bs) {
+      const denied = await bootstrapClaimDenied(id);
+      if (denied) {
+        console.warn(`[host-auth] bootstrap token ${bs} refused for host id ${id} — ${denied.status}`);
+        return c.json({ error: denied.error }, denied.status);
+      }
     }
 
     // ── Early-install ping ──────────────────────────────────────────────
@@ -380,6 +664,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       lastHeartbeat: new Date(),
       agentVersion: body.agentVersion,
       metadata: body.metadata as any,
+      secretPolicyV:      body.secretsV           ?? 0,
       provider:           body.provider           ?? '',
       providerInstanceId: body.providerInstanceId ?? '',
       providerRegion:     body.providerRegion     ?? '',
@@ -409,6 +694,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // the stop/start gate's restart-survival test). jsonb || keeps
         // body keys authoritative while preserving heartbeat-owned keys.
         metadata: sql`COALESCE(${hosts.metadata}, '{}'::jsonb) || ${JSON.stringify(body.metadata ?? {})}::jsonb`,
+        // REPLACED, never merged, and written even when absent (⇒ 0). This is
+        // the one field on this row that has to be able to fall: a host rolled
+        // back to a binary without the org-secret datapath re-registers on
+        // restart, and anything that preserved the old value would keep the
+        // scheduler placing credentials on a host that will put the literal
+        // placeholder on the wire. The heartbeat refreshes it every 5 s from
+        // the same field.
+        secretPolicyV: body.secretsV ?? 0,
         // Family only overwrites on register when the new value is
         // non-empty. A host-agent that fails to classify its CPU sends
         // '' — we don't want that to wipe a previously-stored family
@@ -420,6 +713,37 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(body.providerId         ? { providerId:         body.providerId }         : {}),
       },
     });
+    // Surface a host that registered into a region we don't recognise. The
+    // agent defaults REGION to "fr-par" when unset, so a mis-provisioned or
+    // legacy host can claim a region it isn't in — which silently mis-places
+    // workloads and splits the snapshot-compat family. host-install.sh now
+    // refuses to install without an explicit region; this catches everything
+    // that predates it, or that registers by some other path. Logged, not
+    // rejected: refusing the registration would strand a host that is otherwise
+    // healthy, and the family normalisation below already contains the damage.
+    if (body.region && !isKnownDatacenter(body.region) && !isPublicRegion(body.region)) {
+      console.warn(
+        `[hosts] ${id} registered with region='${body.region}', which is not a known datacenter ` +
+        `or public region — it will not match region-scoped placement. Check PROVIDER_REGION/REGION on that host.`,
+      );
+    }
+    // Keep the family's region suffix pinned to the row's authoritative region.
+    // See familyForRegion above: the agent defaults REGION to "fr-par" when it
+    // is unset, and a re-register overwrites family but not region, so a host
+    // can silently classify into a region it is not in and stop sharing a
+    // family with its own rack-mates. Only fires on the drift case.
+    if (body.family && body.region) {
+      const [cur] = await db.select({ region: hosts.region, family: hosts.family })
+        .from(hosts).where(eq(hosts.id, id)).limit(1);
+      const fixed = familyForRegion(body.family, body.region, cur?.region ?? '');
+      if (cur && fixed !== cur.family) {
+        console.warn(
+          `[hosts] ${id} reported region=${body.region} family=${body.family} but its region is ` +
+          `${cur.region} — storing family=${fixed} so scheduling and migration still match its rack-mates`,
+        );
+        await db.update(hosts).set({ family: fixed }).where(eq(hosts.id, id));
+      }
+    }
     if (bs) {
       // Consume the bootstrap token ATOMICALLY — claim it only if still unused.
       // authenticate() checks used_at, but that read is separated from this
@@ -452,6 +776,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         prefix, hash,
         scopes: ['host:*'],
         name: `host:${id}`,
+        // The structural binding authenticate() reads to populate AuthCtx.hostId
+        // (and hence everything hostSelfGuard pins). `name` is kept only so
+        // existing dashboards/queries that display it are unchanged.
+        hostId: id,
       });
       return c.json({ id, api_key: token });
     }
@@ -472,6 +800,27 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const isBootstrap = auth?.apiKeyId?.startsWith('bootstrap:');
     if (!isBootstrap) { const g = hostSelfGuard(c, id); if (g) return g; } // bootstrap OR the host's own key
+    else {
+      // A bootstrap token may only plant a trust anchor for a host it could
+      // also register — i.e. one still mid-install with no credential of its
+      // own. Without this, the register-hijack chain had a second entrance:
+      // even with /register locked down, a leaked token could post a CA:TRUE
+      // cert for an ESTABLISHED host, and the SAN-IP check below would pass
+      // for anything on that host's registered IPs.
+      //
+      // The install-time POST (setup-vsock-rpc.sh, stage 5c) runs while the row
+      // is state='installing' — created by the installer's phase='installing'
+      // announce moments earlier — so the normal path is untouched. Every
+      // later publish is the host-agent's own republishVsockCert(), which
+      // authenticates with the host's key and takes the hostSelfGuard branch
+      // above; that is also what re-establishes trust on a re-install, so a
+      // refusal here self-heals on the next agent boot.
+      const denied = await bootstrapClaimDenied(id);
+      if (denied) {
+        console.warn(`[host-auth] bootstrap token refused vsock-cert for host id ${id} — ${denied.status}`);
+        return c.json({ error: denied.error }, denied.status);
+      }
+    }
     const caPath = process.env.PT_VSOCK_PROXY_CA;
     if (!caPath) return c.json({ error: 'CP has no PT_VSOCK_PROXY_CA configured' }, 503);
     const pem = (await c.req.text()).trim();
@@ -563,6 +912,24 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.family && body.family !== '') {
       upd.family = sql`CASE WHEN family = '' THEN ${body.family}::text ELSE family END`;
     }
+    // ── Org-secret datapath capability ───────────────────────────────────────
+    //
+    // hosts.secret_policy_v, written from the beat itself, on EVERY beat.
+    //
+    // It is a column and not a metadata key, unlike netPolicyV, for two reasons
+    // that only apply to this field. First, it must be able to go DOWN: a host
+    // rolled back to a binary without the datapath sends no `secretsV`, and a
+    // value that only ever merges upward (which is what jsonb || and the
+    // read-modify-write below both do) would keep the fleet placing credentials
+    // on it. `?? 0` here is the rollback path, and it lands within one beat.
+    // Second, hosts.metadata has two concurrent writers on this handler alone,
+    // so a key there can be resurrected by a racing merge; a scalar column in
+    // the same UPDATE as last_heartbeat cannot.
+    //
+    // Unconditional and outside the metadata branch below, so a beat that
+    // carries nothing else still refreshes it.
+    upd.secretPolicyV = body.secretsV ?? 0;
+
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
@@ -648,11 +1015,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // is derived inline by delta vs the stored sample; the `>= prev` guard
     // nulls it on a counter reset (VM restart → new scope → usage_usec drops).
     const statsAt = new Date().toISOString();
-    const merged = new Map<string, { disk?: any; cpu?: number; mem?: number; agent?: boolean; runtimeReady?: boolean | null; runtimeReason?: string | null }>();
+    const merged = new Map<string, { disk?: any; cpu?: number; mem?: number; memLimit?: number | null; agent?: boolean; runtimeReady?: boolean | null; runtimeReason?: string | null }>();
     for (const s of body.sandboxDiskStats ?? [])
       merged.set(s.sandboxId, { ...merged.get(s.sandboxId), disk: { totalBytes: s.totalBytes, availBytes: s.availBytes, usedPct: s.usedPct, at: statsAt } });
     for (const s of body.sandboxResStats ?? [])
-      merged.set(s.sandboxId, { ...merged.get(s.sandboxId), cpu: s.cpuUsageUsec, mem: s.memCurrentBytes });
+      merged.set(s.sandboxId, { ...merged.get(s.sandboxId), cpu: s.cpuUsageUsec, mem: s.memCurrentBytes, memLimit: s.memLimitBytes ?? null });
     for (const s of body.sandboxAgentReady ?? [])
       merged.set(s.sandboxId, {
         ...merged.get(s.sandboxId),
@@ -665,7 +1032,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       });
     if (merged.size) {
       const valuesSql = [...merged].map(([sid, st]) =>
-        sql`(${sid}, ${st.disk ? JSON.stringify(st.disk) : null}::jsonb, ${st.cpu ?? null}::bigint, ${st.mem ?? null}::bigint, ${st.agent ?? null}::boolean, ${st.runtimeReady ?? null}::boolean, ${st.runtimeReason ?? null}::text)`);
+        sql`(${sid}, ${st.disk ? JSON.stringify(st.disk) : null}::jsonb, ${st.cpu ?? null}::bigint, ${st.mem ?? null}::bigint, ${st.memLimit ?? null}::bigint, ${st.agent ?? null}::boolean, ${st.runtimeReady ?? null}::boolean, ${st.runtimeReason ?? null}::text)`);
       await db.execute(sql`
         UPDATE ${sandboxes} s
            SET metadata = COALESCE(s.metadata, '{}'::jsonb)
@@ -693,6 +1060,28 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                  )) ELSE '{}'::jsonb END)
              || (CASE WHEN v.cpu_usage IS NOT NULL THEN jsonb_build_object('res', jsonb_build_object(
                    'cpuUsageUsec', v.cpu_usage, 'memCurrentBytes', v.mem, 'at', ${statsAt}::text,
+                   -- memLimitBytes is memory.max for the same scope, so a
+                   -- consumer has a denominator from the same domain as
+                   -- memCurrentBytes. COALESCE keeps the last known limit when
+                   -- a pre-field host-agent omits it (the limit is static for
+                   -- the life of the VM, so a carried-forward value is right).
+                   -- jsonb_typeof guard, NOT a bare ::bigint cast. metadata is
+                   -- caller-supplied on create (the reserved-key strip only
+                   -- removes pool/maintenance/vmDisk), so a sandbox can be born
+                   -- holding res.memLimitBytes = "abc". An unguarded cast makes
+                   -- that abort THIS ENTIRE STATEMENT — and the statement is
+                   -- one UPDATE covering every sandbox in the host batch, so a
+                   -- single poisoned row would silently drop res, vmDisk and
+                   -- agent.ready/agent.misses for all of its neighbours. The
+                   -- agent counter feeds the phantom reaper, so losing it is
+                   -- not merely cosmetic. COALESCE short-circuits, so the
+                   -- fallback is only reached when v.mem_limit IS NULL — i.e.
+                   -- an older host-agent — which is precisely the rollout
+                   -- window. Bad input now degrades to NULL.
+                   'memLimitBytes', COALESCE(
+                     v.mem_limit,
+                     CASE WHEN jsonb_typeof(s.metadata->'res'->'memLimitBytes') = 'number'
+                          THEN (s.metadata->'res'->>'memLimitBytes')::bigint END),
                    'cpuPct', CASE
                      WHEN (s.metadata->'res'->>'cpuUsageUsec') IS NOT NULL AND (s.metadata->'res'->>'at') IS NOT NULL
                       AND s.cpu > 0 AND v.cpu_usage >= (s.metadata->'res'->>'cpuUsageUsec')::bigint
@@ -702,7 +1091,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                        / (EXTRACT(EPOCH FROM (${statsAt}::timestamptz - (s.metadata->'res'->>'at')::timestamptz)) * s.cpu * 1000000) * 100, 1)))
                      ELSE NULL END
                  )) ELSE '{}'::jsonb END)
-          FROM (VALUES ${sql.join(valuesSql, sql`, `)}) AS v(id, disk, cpu_usage, mem, agent, runtime_ready, runtime_reason)
+          FROM (VALUES ${sql.join(valuesSql, sql`, `)}) AS v(id, disk, cpu_usage, mem, mem_limit, agent, runtime_ready, runtime_reason)
          WHERE s.id = v.id AND s.host_id = ${id} AND s.deleted_at IS NULL
       `).catch((e: any) => console.warn(`[heartbeat] sandbox-stats write failed: ${e?.message ?? e}`));
     }
@@ -1091,7 +1480,78 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     } catch { templateManifests = []; }
 
-    return c.json({ ok: true, stale, reapDisk, reapTemplates, warm, keepSnapshots, templateManifests });
+    // Org-secrets epoch feed (design v2). Per sandbox on THIS host that has at
+    // least one live binding, the current sandboxes.secrets_epoch.
+    //
+    // Two jobs, and only the first is why it exists:
+    //   1. It narrows the host's 15s lease reconcile. Without it the host asks
+    //      the CP about EVERY sandbox it holds every 15s — a full authz chain
+    //      and a binding lookup per sandbox, forever, on a fleet where almost
+    //      nothing has a credential bound.
+    //   2. It is the FASTER revocation signal. The heartbeat is a 5s loop
+    //      against the lease loop's 15s, so an epoch here that disagrees with
+    //      the one a lease was armed under zeroizes the credential up to 10s
+    //      earlier than the lease would have.
+    //
+    // ADVISORY ONLY. It is never an authorization input — entitlement is
+    // decided per request by the lease chain — so every failure mode here is
+    // fail-OPEN by construction: omit the field and the host asks about
+    // everything, which costs load and nothing else. That is why the whole
+    // block is in a try/catch and why an older host-agent that ignores the
+    // field is unaffected.
+    //
+    // Scoped to `ownedSandboxes` first (so the work is bounded by what the host
+    // actually holds, not by the fleet), then to live bindings (so the common
+    // no-secrets host does exactly one indexed probe and stops), then filtered
+    // by host_id + deleted_at in SQL. The host filter is what keeps another
+    // host's sandbox out of the answer even when this host names it, and it
+    // runs BEFORE the cap so a foreign id can never displace a real one.
+    let secretsEpochs: Record<string, number> | undefined;
+    let secretsEpochsTruncated = false;
+    if (body.ownedSandboxes !== undefined) {
+      try {
+        const ownedIds = (body.ownedSandboxes || []).slice(0, 2000)
+          .filter(s => /^sbx_[A-Za-z0-9_-]+$/.test(s));
+        secretsEpochs = {};
+        if (ownedIds.length) {
+          const boundRows = await db.select({ sandboxId: sandboxSecretBindings.sandboxId })
+            .from(sandboxSecretBindings)
+            .where(and(
+              inArray(sandboxSecretBindings.sandboxId, ownedIds),
+              isNull(sandboxSecretBindings.revokedAt),
+            ));
+          const boundIds = Array.from(new Set(boundRows.map(r => r.sandboxId)));
+          if (boundIds.length) {
+            const epochRows = await db.select({ id: sandboxes.id, secretsEpoch: sandboxes.secretsEpoch })
+              .from(sandboxes)
+              .where(and(
+                eq(sandboxes.hostId, id),
+                isNull(sandboxes.deletedAt),
+                inArray(sandboxes.id, boundIds),
+              ));
+            const feed = epochFeed(
+              epochRows.map(r => ({ id: r.id, secretsEpoch: Number(r.secretsEpoch ?? 0) })),
+              SECRETS_EPOCH_FEED_MAX,
+            );
+            secretsEpochs = feed.epochs;
+            secretsEpochsTruncated = feed.truncated;
+          }
+        }
+      } catch (e: any) {
+        // Fail open: no field ⇒ the host reconciles everything it holds.
+        console.warn(`[secrets] heartbeat epoch feed failed for host ${id}: ${e?.message}`);
+        secretsEpochs = undefined;
+        secretsEpochsTruncated = false;
+      }
+    }
+
+    return c.json({
+      ok: true, stale, reapDisk, reapTemplates, warm, keepSnapshots, templateManifests,
+      // Omitted entirely (not `{}`) when we could not compute it: an empty map
+      // is a POSITIVE assertion that nothing on this host has a binding, and
+      // the host narrows its reconcile on it. Absent means "no opinion".
+      ...(secretsEpochs === undefined ? {} : { secretsEpochs, secretsEpochsTruncated }),
+    });
   })
 
   // Long-poll-style: returns up to N pending commands for this host. Marks them in_progress.
@@ -1107,7 +1567,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
     const max = parseInt(c.req.query('max') ?? '8');
-    const rows = await db.execute(sql`
+
+    // The claim. Unchanged, and still the ONLY thing that hands a command to a host —
+    // long-polling below only decides WHEN to run it, never what it returns.
+    const claim = () => db.execute(sql`
       WITH picked AS (
         SELECT id FROM ${hostCommands}
          WHERE host_id = ${id} AND finished_at IS NULL AND (
@@ -1124,7 +1587,77 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        WHERE id IN (SELECT id FROM picked)
        RETURNING *
     `);
-    return c.json(rows);
+
+    const rows = await claim();
+    if ((rows as any[]).length) return c.json(rows);
+
+    // LONG-POLL. Opt-in via ?wait_ms — an agent that doesn't send it behaves exactly as
+    // before, so CP and host-agent can roll out in either order.
+    //
+    // Why this exists: the agent's 25 ms busy-loop made this endpoint 55.6% of all
+    // database table-scan load and ~50 of 57 tx/s, and its cost scales with DB RTT, so a
+    // US control plane on the EU database would pin most of a pooled connection per host
+    // just asking "anything yet?". Holding the request open costs a socket, not a
+    // connection: the DB is released the moment the claim above returns.
+    //
+    // Delivery gets FASTER, not slower — an enqueue wakes the waiter immediately instead
+    // of waiting out the remainder of a sleep.
+    const waitMs = Math.min(Math.max(parseInt(c.req.query('wait_ms') ?? '0') || 0, 0), MAX_POLL_WAIT_MS);
+    if (waitMs === 0) return c.json(rows);
+
+    // Never hold a request open while draining — the swap would sit behind it.
+    if (waitsDisabled()) return c.json(rows);
+
+    // STREAM THE RESPONSE so the HEADERS go out NOW and only the BODY waits.
+    //
+    // This is what makes long-polling safe. The agent's loop is sequential, so a wedged
+    // keep-alive connection (edge half-closed it; the request sits "awaiting headers"
+    // forever) used to freeze ALL command pickup until the client timeout — measured
+    // live as a 27.7 s queue delay. The previous fix was to cut that timeout to 3 s,
+    // which long-polling would otherwise force us to give back, because a held-open poll
+    // and a dead socket look identical when both are silent.
+    //
+    // Flushing headers immediately breaks that tie: a healthy CP answers with headers in
+    // milliseconds no matter how long the body takes, so the agent can keep a TIGHT
+    // ResponseHeaderTimeout (wedge detected as fast as before) while allowing a long body
+    // wait. Liveness is proven by the headers; the body carries the result.
+    const body = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        // PRIMING BYTE. Bun does not put response headers on the wire until the stream
+        // produces its first chunk — verified: without this, headers and body both
+        // arrived together at 1511 ms in a 1500 ms-delay probe, which would make the
+        // agent's 3 s ResponseHeaderTimeout kill every long-poll longer than 3 s.
+        // A single space forces the headers out immediately and is skipped by every JSON
+        // parser (Go's json.Decoder included), so the payload is unaffected.
+        controller.enqueue(new TextEncoder().encode(' '));
+        try {
+          const woken = await waitForWork(id, waitMs, c.req.raw.signal);
+          void woken;
+
+          // Client gone (agent restarted, proxy dropped it, CP draining)? Do NOT claim.
+          // Claiming marks rows in_progress for a receiver that no longer exists, and they
+          // then sit un-acked until the 3 s redelivery window — so every dropped poll would
+          // add 3 s to a command's delivery. Pinned by the disconnect test in
+          // commandLongPoll.int.test.ts, which failed exactly this way without the guard.
+          //
+          // Otherwise claim whether we were woken or timed out: the wakeup bus is
+          // in-process, so a command enqueued by the other blue-green colour never signals
+          // us. The timeout IS the correctness backstop; the wakeup is only the fast path.
+          const out = c.req.raw.signal?.aborted ? [] : await claim();
+          controller.enqueue(new TextEncoder().encode(JSON.stringify(out)));
+        } catch {
+          // Any failure mid-wait yields an empty batch rather than a torn body: the agent
+          // treats it as "no work" and re-polls, and nothing is lost — on this path the
+          // rows were never claimed.
+          controller.enqueue(new TextEncoder().encode('[]'));
+        } finally {
+          controller.close();
+        }
+      },
+    });
+    return new Response(body, {
+      headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+    });
   })
 
   // Delivery receipt: the host-agent confirms it RECEIVED these commands.
@@ -1520,6 +2053,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (r.s3Key)    upd.backupS3Key    = r.s3Key;
         if (r.s3ETag)   upd.backupS3Etag   = r.s3ETag;
         if (typeof r.sizeBytes === 'number') upd.backupSizeBytes = r.sizeBytes;
+      } else if (/not running on this host/i.test(String(body.errorMessage ?? ''))) {
+        // The hourly backup racing auto-stop: interval fires the same minute the
+        // sandbox stops (interval=60m, auto-stop=60m ⇒ deterministic collision).
+        // Not a backup failure — the box is simply no longer running. A latched
+        // 'error' here was PERMANENT (nothing re-evaluates a stopped box), so
+        // sandboxes showed backup_state=error forever, some without ever having
+        // had a backup. Reset to the neutral state; the reconciler re-queues the
+        // backup on the next running interval.
+        upd.backupState = 'none';
       } else {
         upd.backupState = 'error';
       }
@@ -1577,6 +2119,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       };
       if (isDone && typeof r.manifestS3Key === 'string' && r.manifestS3Key.length > 0) {
         updateSet.manifestS3Key  = r.manifestS3Key;
+        // Record WHICH BUCKET the builder actually wrote to, rather than
+        // leaving it NULL and letting every future reader resolve it against
+        // its own PT_S3_BUCKET. That default is correct with one bucket and
+        // wrong with two: a US host handed an EU-built template would resolve
+        // the key against the US bucket and 404 at materialize. The host
+        // reports its own bucket, so this records where the bytes landed
+        // instead of where we assume they are. Older agents omit it and the
+        // column stays NULL, which reads exactly as it does today.
+        if (typeof r.manifestS3Bucket === 'string' && r.manifestS3Bucket.length > 0) {
+          updateSet.manifestS3Bucket = r.manifestS3Bucket;
+        }
         updateSet.manifestSha256 = r.manifestSha256 ?? null;
         updateSet.chunkSize      = r.chunkSize     ?? null;
         updateSet.totalSizeBytes = r.totalSizeBytes ?? null;
@@ -1941,4 +2494,647 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                       warmed_at    = NOW()
     `);
     return c.json({ ok: true });
+  })
+
+  // ── Org secrets: sealing-key advertisement (design v2 §2) ─────────────
+  //
+  // The host publishes the X25519 public key every sealed credential bundle
+  // will be encrypted to. Authorized by a signature over a length-prefixed
+  // tuple made with the host's EXISTING vsock TLS key, verified against the
+  // anchors already pinned in the CP's trust bundle whose SAN IPs identify
+  // this host. No new credential is introduced by this endpoint.
+  //
+  // Anti-replay is the whole design (orgSecrets/sealing.ts): `seq` must
+  // strictly increase and `notBefore` must sit within ±5 min. Without both, a
+  // captured {pub, sig} is a forever-valid authorization AND a lever to hold
+  // the host at 423 indefinitely by alternating two valid advertisements.
+  //
+  // MUST be listed in hostConfinement.ts ALLOWED or the global middleware
+  // 403s it and the entire feature is silently dead.
+  .post('/:id/sealing-key', async (c) => {
+    const auth = c.get('auth');
+    // HOST ONLY, not admin. A leaked ADMIN_TOKEN must not be able to name the
+    // key credentials get encrypted to; hostSelfGuard would refuse it anyway
+    // (admin tokens carry no hostId), but the role check says so explicitly.
+    if (auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    const hostId = c.req.param('id');
+    const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+
+    // Signature verification is CPU work an authenticated-but-compromised host
+    // could spin. Bounded before we parse anything.
+    if (!rateAllow(`sealing-advert:${hostId}`, envFloat('PT_SEALING_ADVERT_RATE_PER_S', 0.2), envInt('PT_SEALING_ADVERT_BURST', 5))) {
+      return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
+    }
+
+    const body = SealingKeyBody.parse(await c.req.json());
+
+    let pub: Buffer;
+    try { pub = decodeSealingPubkey(body.pub); }
+    catch (e: any) { return c.json({ error: e?.message ?? 'invalid sealing pubkey' }, 400); }
+    if (!advertTimeAcceptable(body.notBefore)) {
+      return c.json({ error: 'notBefore is outside the accepted ±5 min window' }, 400);
+    }
+    // A CEILING on seq, refused BEFORE the row is read or the counter is
+    // advanced. sealing_seq is a strictly-increasing ratchet with no upper stop,
+    // so one accepted advertisement at Number.MAX_SAFE_INTEGER permanently locks
+    // the host out: the real agent derives seq from time.Now().UnixMilli()
+    // (~1.78e12), every subsequent advert 409s forever, the host can never
+    // rotate its sealing key or re-advertise after a restart, and the only exit
+    // is a hand-written UPDATE. The signature check is untouched by this and so
+    // is the strict `>` comparison — this refuses only values no honest host can
+    // produce. Placed before the DB read so the absurd case costs nothing.
+    if (!advertSeqPlausible(body.seq)) {
+      return c.json({
+        error: `seq is implausibly far in the future (more than ${ADVERT_MAX_SEQ_AHEAD_MS / 86_400_000} days ahead) — it must be a unix-millis counter`,
+      }, 400);
+    }
+    const sig = Buffer.from(body.sig, 'base64');
+    if (sig.length === 0 || sig.toString('base64') !== body.sig) {
+      return c.json({ error: 'sig must be canonical standard base64' }, 400);
+    }
+
+    const [host] = await db.select({
+      publicIp: hosts.publicIp, internalIp: hosts.internalIp,
+      sealingPubkey: hosts.sealingPubkey, sealingSeq: hosts.sealingSeq,
+      sealingTrustedAt: hosts.sealingTrustedAt,
+    }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
+    if (!host) return c.json({ error: 'unknown host id' }, 404);
+
+    // STRICTLY increasing. Equal is a replay, not an idempotent retry: the
+    // signed tuple is identical, so accepting equality re-opens the exact
+    // window seq exists to close. A host that needs to re-advertise increments.
+    if (!advertSeqAcceptable(body.seq, Number(host.sealingSeq ?? 0))) {
+      return c.json({ error: 'seq must strictly exceed the stored sealing_seq' }, 409);
+    }
+
+    const caPath = process.env.PT_VSOCK_PROXY_CA;
+    if (!caPath) return c.json({ error: 'CP has no PT_VSOCK_PROXY_CA configured' }, 503);
+    const fsp = await import('node:fs/promises');
+    const bundlePem = await fsp.readFile(caPath, 'utf8').catch(() => '');
+    const anchors = anchorsForHost(
+      bundlePem,
+      [host.publicIp, host.internalIp, '127.0.0.1'].filter(Boolean) as string[],
+      [host.publicIp, host.internalIp].filter(Boolean) as string[],
+    );
+    if (anchors.length === 0) {
+      return c.json({ error: 'no pinned vsock trust anchor identifies this host — publish the host cert via /vsock-cert first' }, 409);
+    }
+    const tuple = sealingAdvertTuple({ hostId, pub, seq: body.seq, notBefore: body.notBefore });
+    if (!verifyAdvertSignature(tuple, sig, anchors)) {
+      console.warn(`[sealing] host ${hostId} advertisement signature did not verify against ${anchors.length} anchor(s) — 403`);
+      return c.json({ error: 'sealing advertisement signature did not verify' }, 403);
+    }
+
+    const kid = sealingKidFor(pub);
+    const pubB64 = pub.toString('base64');
+
+    // One conditional UPDATE carries both the anti-replay fence and the
+    // quarantine. The seq guard is re-evaluated inside the statement so two
+    // concurrent advertisements cannot both win, and both sealing_trusted_at and
+    // sealing_soak_until are decided by the DB's own comparison of the stored
+    // pubkey — never by the value we read a moment ago — so the quarantine
+    // cannot be raced away.
+    //
+    // ── The soak is set ONLY by a ROTATION ────────────────────────────────
+    // `sealing_pubkey IS NOT NULL AND IS DISTINCT FROM <new>` is exactly the
+    // condition `rotated` reports below, evaluated against the locked row. A
+    // host's FIRST key leaves sealing_soak_until NULL and can serve credentials
+    // immediately: the window exists to give a human time to react to a key
+    // CHANGE (deliberate rotation, or the first symptom of a stolen vsock TLS
+    // key), and on a first key there is no prior key to protect and no alert to
+    // beat — only a freshly installed host that cannot serve a credential for 15
+    // minutes. Re-advertising the SAME key (an agent restart, higher seq) keeps
+    // whatever soak is already running rather than clearing it, so a restart is
+    // not a way out of a quarantine.
+    //
+    // Note what this does NOT do: it does not backdate sealing_trusted_at to
+    // simulate "no soak". That column answers "since when is this the key we
+    // seal to" and must stay true; the soak is a separate fact and is stored as
+    // one. make_interval(secs => …) rather than `$n * interval '1 ms'` so the
+    // parameter has an unambiguous type.
+    const updated = await db.execute(sql`
+      WITH prev AS (
+        SELECT id, sealing_pubkey AS old_pub FROM hosts WHERE id = ${hostId} FOR UPDATE
+      )
+      UPDATE hosts
+         SET sealing_pubkey = ${pubB64},
+             sealing_kid    = ${kid},
+             sealing_state  = 'trusted',
+             sealing_seq    = ${body.seq},
+             sealing_trusted_at = CASE
+               WHEN hosts.sealing_pubkey IS DISTINCT FROM ${pubB64} OR hosts.sealing_trusted_at IS NULL
+               THEN NOW() ELSE hosts.sealing_trusted_at END,
+             sealing_soak_until = CASE
+               WHEN hosts.sealing_pubkey IS NOT NULL AND hosts.sealing_pubkey IS DISTINCT FROM ${pubB64}
+               THEN NOW() + make_interval(secs => ${SEALING_SOAK_MS / 1000})
+               ELSE hosts.sealing_soak_until END
+        FROM prev
+       WHERE hosts.id = prev.id AND hosts.sealing_seq < ${body.seq}
+      RETURNING hosts.sealing_trusted_at AS trusted_at,
+                hosts.sealing_soak_until AS soak_until,
+                prev.old_pub AS old_pub`);
+    const rows = updated as unknown as Array<{ trusted_at: string; soak_until: string | null; old_pub: string | null }>;
+    if (!rows.length) {
+      return c.json({ error: 'seq must strictly exceed the stored sealing_seq' }, 409);
+    }
+    const trustedAt = new Date(rows[0].trusted_at);
+    const soakUntil = rows[0].soak_until ? new Date(rows[0].soak_until) : null;
+    // Read the PRE-UPDATE pubkey out of the same statement rather than trusting
+    // the SELECT above: the row is locked for the duration, so this is the
+    // actual value the CASE compared against and the alert can never disagree
+    // with the quarantine it is reporting.
+    const rotated = rows[0].old_pub !== null && rows[0].old_pub !== pubB64;
+    const usableAt = sealingUsableAt(trustedAt, soakUntil);
+
+    if (rotated) {
+      // An error-severity event, not a warning. For an already-trusted host
+      // this means the key credentials are encrypted to just changed, which is
+      // either a deliberate rotation someone should be able to point at, or the
+      // first observable symptom of a stolen vsock TLS key. The soak exists to
+      // give this alert time to be read.
+      recordHostEvent({
+        hostId, kind: 'sealing_key_rotated', severity: 'error',
+        message: `host ${hostId} advertised a NEW sealing pubkey — credentials quarantined for the trust soak`,
+        context: { kid, seq: body.seq, quarantined_until: usableAt.toISOString() },
+      });
+    }
+    // sync: a credential-delivery trust change must not sit in the lossy buffer.
+    await audit(c, rotated ? 'host.sealing_key.rotated' : 'host.sealing_key.set', {
+      resourceType: 'host', resourceId: hostId, sync: true,
+      metadata: { kid, seq: body.seq, rotation: rotated, soak_until: soakUntil?.toISOString() ?? null },
+    });
+
+    return c.json({
+      hostId, kid, seq: body.seq, state: 'trusted',
+      trustedAt: trustedAt.toISOString(),
+      // When leases will start succeeding. Lets the agent back off instead of
+      // hot-looping the lease endpoint through a soak — and, on a first key,
+      // tells it there is nothing to wait for.
+      usableAt: usableAt.toISOString(),
+      // The soak itself, so an operator reading this response can tell "no
+      // quarantine" (null) from "quarantined until T" without re-deriving it
+      // from two timestamps and a constant.
+      soakUntil: soakUntil?.toISOString() ?? null,
+    });
+  })
+
+  // ── Org secrets: sealed credential lease (design v2 §2) ───────────────
+  //
+  // PER-ITEM RESULTS. There is no 403 for a non-entitled sandbox id: a batch is
+  // up to 64 ids, and failing the batch would strip credentials from every
+  // innocent sandbox in it the moment one migrates away. Every non-entitled
+  // case answers the SAME reason string — a per-case reason is a fleet-wide
+  // existence and placement oracle for a machine credential that lives on
+  // hardware running untrusted guests.
+  //
+  // The decision itself is pure and lives in orgSecrets/lease.ts; this handler
+  // is the queries, the sealing, and the audit.
+  //
+  // MUST be listed in hostConfinement.ts ALLOWED (see above).
+  .post('/:id/secrets/lease', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    const hostId = c.req.param('id');
+    const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+
+    // DELIBERATE ORDERING NOTE: design v2 lists the rate limit near the END of
+    // the chain. It is applied HERE instead — after the caller is authenticated
+    // and pinned to its own host id, before any DB work. A limiter placed after
+    // the per-sandbox queries and the X25519 work bounds nothing, since the cost
+    // it is meant to bound has already been paid. No authz check is skipped or
+    // reordered by this: everything below still runs before a single byte is
+    // sealed.
+    if (!rateAllow(`secrets-lease:${hostId}`, envFloat('PT_SECRET_LEASE_RATE_PER_S', 2), envInt('PT_SECRET_LEASE_BURST', 10))) {
+      return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
+    }
+
+    const body = LeaseBody.parse(await c.req.json());
+    // No keyring ⇒ nothing can be opened. Fail closed and loudly rather than
+    // returning a response full of silently-dropped bindings.
+    if (!keyringConfigured()) {
+      return c.json({ error: 'CP has no org-secret keyring configured (PT_SECRETS_ACTIVE_KID)' }, 503);
+    }
+
+    const now = new Date();
+    const [host] = await db.select({
+      id: hosts.id, state: hosts.state, lastHeartbeat: hosts.lastHeartbeat,
+      sealingState: hosts.sealingState, sealingPubkey: hosts.sealingPubkey,
+      sealingKid: hosts.sealingKid, sealingTrustedAt: hosts.sealingTrustedAt,
+      sealingSoakUntil: hosts.sealingSoakUntil,
+      // hostLeaseGate refuses to seal anything to a host that does not
+      // advertise the delivery datapath. Selected here rather than defaulted in
+      // the gate so a forgotten column is a type error, not a silently open
+      // gate.
+      secretPolicyV: hosts.secretPolicyV,
+    }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
+    const denial = hostLeaseGate(host, now);
+    if (denial) {
+      return c.json({ error: denial.error, ...(denial.code ? { code: denial.code } : {}) }, denial.status);
+    }
+
+    // ── RE-VALIDATE THE RECIPIENT KEY ON READ ────────────────────────────
+    //
+    // This was `Buffer.from(host.sealingPubkey, 'base64')` with no checking at
+    // all, on the theory that the column is written exclusively by the
+    // validating advertisement path above. That theory is exactly the one
+    // orgSecrets/crypto.ts refuses to hold about the rows next to it: its whole
+    // AAD design exists because the threat model is "an attacker with WRITE
+    // access to Postgres and no key". A validating WRITE path says nothing
+    // about what an UPDATE did afterwards, and this column is the single value
+    // that decides who can read every credential this host is about to be sent.
+    //
+    // One statement was the whole attack:
+    //   UPDATE hosts SET sealing_pubkey='<attacker pub>', sealing_state='trusted',
+    //                    sealing_soak_until=NULL, sealing_seq=<n> WHERE id=…;
+    // and the CP would seal every credential on that host to a key the attacker
+    // holds — a guaranteed outage (the agent refuses a bundle addressed to a
+    // key it does not have, so every armed sandbox fails closed) plus full
+    // credential disclosure to anyone who also observes one lease response.
+    //
+    // Re-running decodeSealingPubkey costs one base64 round-trip, one list
+    // comparison and one throwaway scalarmult per lease, and it re-imposes the
+    // three properties the write path checked: canonical encoding, not a known
+    // small-order point, and a live X25519 derive that does not degenerate.
+    //
+    // The kid cross-check is the second half. sealing_kid is sha256(pub) and is
+    // written in the same statement, so a disagreement means the row is
+    // internally inconsistent — a partially applied UPDATE, or a restore that
+    // put two columns back from different points in time. It does not stop a
+    // careful attacker (who would rewrite both), and it is not claimed to: it
+    // catches the incoherent-row case cheaply, and the CP would otherwise
+    // answer `kid` from one column while sealing to the other, which the agent
+    // reads as "addressed to a different sealing key" for reasons no one could
+    // reconstruct from the response.
+    //
+    // 503, not 423: this is not a state the host can wait out. It is a CP-side
+    // data-integrity failure, and it is escalated as one.
+    let hostPub: Buffer;
+    try {
+      hostPub = decodeSealingPubkey(host!.sealingPubkey!);
+      const kid = sealingKidFor(hostPub);
+      if (host!.sealingKid && host!.sealingKid !== kid) {
+        throw new Error(`stored sealing_kid does not match sha256(sealing_pubkey) (row says ${host!.sealingKid}, key hashes to ${kid})`);
+      }
+    } catch (e: any) {
+      const msg = `host ${hostId} has an unusable stored sealing pubkey — refusing to seal credentials to it: ${e?.message ?? e}`;
+      console.error(`[secrets] ${msg}`);
+      // Fingerprinted per host so this is one issue per affected host rather
+      // than one per 15s poll.
+      captureMessage('org-secret lease: stored host sealing pubkey failed re-validation', 'error', {
+        alertKey: `secrets.sealing_pubkey_invalid:${hostId}`, hostId, detail: String(e?.message ?? e),
+      });
+      recordHostEvent({
+        hostId, kind: 'sealing_key_rotated', severity: 'error',
+        message: msg,
+        // dedupe so a 15s poll does not write 5760 rows a day per host.
+        context: { reason: 'stored_pubkey_failed_revalidation' }, dedupeWithinMinutes: 60,
+      });
+      return c.json({ error: 'host sealing key failed validation' }, 503);
+    }
+
+    const ids = Array.from(new Set(body.sandboxIds));
+
+    // Scoped to this host in SQL as well as in sandboxEntitled. The in-code
+    // check is what the unit tests exercise and what stays correct if this
+    // query is ever widened; the SQL predicate means a foreign sandbox's row
+    // never enters CP memory in the first place.
+    const sbxRows = ids.length ? await db.select({
+      id: sandboxes.id, hostId: sandboxes.hostId, orgId: sandboxes.orgId,
+      state: sandboxes.state, deletedAt: sandboxes.deletedAt, secretsEpoch: sandboxes.secretsEpoch,
+      secretsLeasedEpoch: sandboxes.secretsLeasedEpoch,
+    }).from(sandboxes).where(and(eq(sandboxes.hostId, hostId), inArray(sandboxes.id, ids))) : [];
+    // Read alongside the row rather than folded into LeaseSandboxRow: planLease
+    // must not see it. The high-water mark is a REPORT of what the datapath
+    // holds, and letting the planner read it would turn an observation into an
+    // input to the decision it is observing.
+    const leasedEpochBefore = new Map<string, number>(
+      sbxRows.map((r) => [r.id, Number(r.secretsLeasedEpoch ?? 0)]),
+    );
+    const sbxMap = new Map<string, LeaseSandboxRow>(sbxRows.map((r) => [r.id, {
+      id: r.id, hostId: r.hostId, orgId: r.orgId, state: r.state,
+      deletedAt: r.deletedAt, secretsEpoch: Number(r.secretsEpoch ?? 0),
+    }]));
+
+    // Org suspension is a per-ITEM denial, not a request-level one: a host can
+    // legitimately hold sandboxes from many orgs and one frozen tenant must not
+    // cost the others their credentials.
+    const orgIds = Array.from(new Set(sbxRows.map((r) => r.orgId)));
+    const suspended = new Set<string>(
+      orgIds.length
+        ? (await db.select({ orgId: orgSuspensions.orgId }).from(orgSuspensions)
+            .where(and(inArray(orgSuspensions.orgId, orgIds), gt(orgSuspensions.expiresAt, now)))).map((r) => r.orgId)
+        : [],
+    );
+
+    const liveIds = Array.from(sbxMap.keys());
+    const bindingRows = liveIds.length ? await db.select({
+      id: sandboxSecretBindings.id, sandboxId: sandboxSecretBindings.sandboxId,
+      orgId: sandboxSecretBindings.orgId, secretId: sandboxSecretBindings.secretId,
+      envName: sandboxSecretBindings.envName, placeholder: sandboxSecretBindings.placeholder,
+      revokedAt: sandboxSecretBindings.revokedAt,
+    }).from(sandboxSecretBindings)
+      .where(and(inArray(sandboxSecretBindings.sandboxId, liveIds), isNull(sandboxSecretBindings.revokedAt))) : [];
+    const bindingMap = new Map<string, LeaseBindingRow[]>();
+    for (const b of bindingRows) {
+      const list = bindingMap.get(b.sandboxId) ?? [];
+      list.push(b);
+      bindingMap.set(b.sandboxId, list);
+    }
+
+    const secretIds = Array.from(new Set(bindingRows.map((b) => b.secretId)));
+    const secretRows = secretIds.length ? await db.select({
+      id: orgSecrets.id, orgId: orgSecrets.orgId, currentGen: orgSecrets.currentGen,
+      allow: orgSecrets.allow, headers: orgSecrets.headers, onEcho: orgSecrets.onEcho,
+      deletedAt: orgSecrets.deletedAt, valueEnc: orgSecretVersions.valueEnc,
+    }).from(orgSecrets)
+      .innerJoin(orgSecretVersions, and(
+        eq(orgSecretVersions.secretId, orgSecrets.id),
+        eq(orgSecretVersions.gen, orgSecrets.currentGen),
+        // `retired_at IS NULL` is not decoration, and its absence made the
+        // column write-only — nothing in the repo read it.
+        //
+        // The AAD's `gen` field closes a ciphertext SPLICE: an old gen's bytes
+        // pasted into the current gen's row will not authenticate. It does NOT
+        // close a POINTER rollback. `UPDATE org_secrets SET current_gen = 3`
+        // makes this join select the gen-3 row, and the CP then builds its ctx
+        // with gen:3 from that same column — so the tag verifies perfectly and a
+        // rotated-out, presumed-compromised credential is re-leased to every
+        // sandbox bound to the secret. One UPDATE, no key, no forgery.
+        //
+        // Rotation stamps retired_at on the superseded version in the same
+        // transaction that advances current_gen, so requiring it to be NULL
+        // makes the two facts have to agree. A pointer rolled back to a retired
+        // gen now selects nothing, the binding is dropped, and the drop is
+        // reported loudly below — the fail-CLOSED direction. It also covers the
+        // half-applied rotation (retire committed, pointer not advanced), where
+        // serving the retired value would be equally wrong.
+        isNull(orgSecretVersions.retiredAt),
+      ))
+      .where(inArray(orgSecrets.id, secretIds)) : [];
+    const secretMap = new Map<string, LeaseSecretRow>();
+    const envelopes = new Map<string, (typeof secretRows)[number]['valueEnc']>();
+    for (const s of secretRows) {
+      secretMap.set(s.id, {
+        id: s.id, orgId: s.orgId, currentGen: s.currentGen,
+        allow: s.allow ?? [], headers: s.headers ?? [], onEcho: s.onEcho, deletedAt: s.deletedAt,
+      });
+      envelopes.set(s.id, s.valueEnc);
+    }
+
+    const items = planLease({
+      hostId, sandboxIds: ids, have: body.have ?? {},
+      sandboxes: sbxMap, bindings: bindingMap, secrets: secretMap, suspendedOrgs: suspended,
+      open: (secret) => {
+        const env = envelopes.get(secret.id);
+        // No live version row for the CURRENT gen. Either the pointer names a
+        // gen that does not exist, or the row it names is retired (see the
+        // join). Both are the rotation being half-applied or rolled back, and
+        // both drop the binding — which is an outage for that sandbox, so it is
+        // reported at the same volume as a decrypt failure.
+        if (!env) {
+          reportDroppedBinding(hostId, secret.id, secret.currentGen, null,
+            'no live org_secret_versions row for current_gen (missing or retired)');
+          return null;
+        }
+        try {
+          return openSecret(env, {
+            purpose: 'org_secret.value', orgId: secret.orgId, secretId: secret.id,
+            gen: secret.currentGen, allow: secret.allow, headers: secret.headers, onEcho: secret.onEcho,
+          });
+        } catch (e: any) {
+          // NEVER log the value or the placeholder. The message from
+          // openSecret is deliberately uniform and carries neither. The KID is
+          // named because it is the one fact that separates the two causes an
+          // operator has to act on differently: a kid the ring no longer holds
+          // is a botched key rotation (put the key back), while a kid that IS
+          // loaded and still fails the tag is a tampered or corrupted row.
+          reportDroppedBinding(hostId, secret.id, secret.currentGen, (env as { kid?: string })?.kid ?? null,
+            String(e?.message ?? e));
+          return null;
+        }
+      },
+    });
+
+    const ttlSeconds = Math.max(30, Math.min(3600, envInt('PT_SECRET_LEASE_TTL_S', 300)));
+    const notAfter = new Date(now.getTime() + ttlSeconds * 1000).toISOString();
+
+    // FRESH EPHEMERAL PER BUNDLE — sealLeaseItems mints one inside the loop on
+    // every item. It is a shared function, not four inline lines, so the
+    // distinct-epk test covers the code that actually runs in production.
+    const out = sealLeaseItems(items, { hostId, notAfter, ttlSeconds }, hostPub);
+
+    // How stale a stamp may get before the next lease refreshes it. Well under
+    // the dashboard's "recently vs months ago" resolution, and far above the
+    // ~15s lease cadence, so the write is rare.
+    const LAST_USED_STAMP_INTERVAL_MS = 5 * 60_000;
+    // `last_used_at` is stamped HERE, on the one path that actually hands a
+    // credential to a host, because that is the only moment the column's stated
+    // meaning is true. It was declared, projected by publicSecret, documented in
+    // the OpenAPI spec and rendered in the dashboard under a tooltip promising
+    // "stamped when a host leases the credential" — and written by nothing, so
+    // it read as a permanent dash no matter how heavily a secret was used. The
+    // column is what an operator sorts by to find a credential nobody spends any
+    // more and retire it, so a dead one quietly removes the rotation signal.
+    //
+    // THROTTLED, and it has to be: a host re-leases every sandbox roughly every
+    // 15s, so an unconditional write would be a per-secret UPDATE storm on the
+    // hot path for a field whose whole purpose is answering "recently, or not in
+    // months". The predicate keeps it to at most one write per secret per
+    // window, decided by the database rather than by a read-then-write here, so
+    // concurrent hosts leasing the same secret cannot both fire. Failure is
+    // swallowed: this is a UX hint, and losing it must never cost a host the
+    // credentials it just asked for.
+    //
+    // Built with drizzle's inArray, NOT `sql\`id = any(${ids})\``. A JS array
+    // does not bind to a Postgres array through the sql template — the statement
+    // runs, matches nothing, and reports success, so the column stays null while
+    // every log line says the lease worked. That is exactly how this shipped
+    // silently in the first place.
+    // `unchanged` counts, and reading the ids off the sealed payload would miss
+    // it. A host that already holds the current epoch re-asserts it every cycle
+    // and gets `unchanged` back with no payload, so a steady-state lease — the
+    // overwhelmingly common case, and precisely the one that means "this
+    // credential is in active use" — would never stamp anything. The ids come
+    // from the bindings the request RESOLVED, which exist for both verdicts.
+    // `denied` is excluded: nothing was handed over, so nothing was used.
+    const leasedSecretIds = [...new Set(
+      items.flatMap((i) => (i.status === 'denied'
+        ? []
+        : (bindingMap.get(i.sandboxId) ?? []).map((b) => b.secretId))),
+    )];
+    if (leasedSecretIds.length > 0) {
+      const staleBefore = new Date(now.getTime() - LAST_USED_STAMP_INTERVAL_MS);
+      await db.update(orgSecrets)
+        .set({ lastUsedAt: now })
+        .where(and(
+          inArray(orgSecrets.id, leasedSecretIds),
+          or(isNull(orgSecrets.lastUsedAt), lt(orgSecrets.lastUsedAt, staleBefore)),
+        ))
+        .catch((e: any) => console.warn(`[secrets] last_used_at stamp failed: ${e?.message ?? e}`));
+    }
+
+    // ── secrets_leased_epoch: what the DATAPATH holds, not what we want ──────
+    //
+    // sandboxes.secrets_epoch is the control plane's intent. This column is the
+    // acknowledgement, and the gap between them is the only honest answer to the
+    // question a developer actually has after attaching a credential — "is it
+    // live yet?". GET /v1/sandboxes/:id/secrets reports both; without this it
+    // could only ever say "the control plane thinks so", which is the same
+    // answer it would give for a sandbox whose host died an hour ago.
+    //
+    // ── SENDING A BUNDLE IS NOT AN ACKNOWLEDGEMENT ──────────────────────────
+    // This used to stamp on `ok`, i.e. on the CP having SEALED something. The
+    // host still has to open the bundle, verify its key commitment, refuse it on
+    // clock skew, prove its applied egress policy can carry every placeholder,
+    // install it and drop the pre-arm connections — and it can fail, or die, at
+    // any of those. The endpoint therefore reported `armed` while the credential
+    // was still answering 503 (hit twice in live testing, at +5 s and +8 s).
+    //
+    // The acknowledgement is the host's OWN assertion that it holds an epoch —
+    // `have`, built on the agent from the leases it has actually armed, carried
+    // on a request authenticated by the host credential and pinned to this host
+    // id. leaseAcknowledgements turns that into the per-sandbox mark, drops an
+    // assertion above the epoch we planned (a set the host cannot be holding,
+    // because it is being handed it in this very response), and keeps the
+    // steady state honest: the tick after a bind answers `ok` and acknowledges
+    // nothing, the next tick asserts the new epoch and records it.
+    //
+    // `denied` is excluded: the host is being told to zeroize.
+    //
+    // ONLY WHEN IT CHANGES. A host re-leases every sandbox it holds roughly every
+    // 15s; an unconditional write would be a per-sandbox UPDATE storm on the hot
+    // path for a column that moves once per bind. The JS filter means the steady
+    // state issues ZERO statements, and the `<` in the WHERE keeps the mark
+    // monotone (never walked backwards by a stale or reordered lease) rather
+    // than trusting the read that produced the filter.
+    const advanced = leaseAcknowledgements(items, body.have ?? {})
+      .filter((i) => (leasedEpochBefore.get(i.sandboxId) ?? 0) < i.epoch);
+    if (advanced.length > 0) {
+      // Grouped by target epoch — in practice one group, because a batch that
+      // moved at all almost always moved one sandbox.
+      const byEpoch = new Map<number, string[]>();
+      for (const i of advanced) {
+        const list = byEpoch.get(i.epoch);
+        if (list) list.push(i.sandboxId); else byEpoch.set(i.epoch, [i.sandboxId]);
+      }
+      for (const [epoch, sbxIds] of byEpoch) {
+        await db.update(sandboxes)
+          .set({ secretsLeasedEpoch: epoch })
+          .where(and(inArray(sandboxes.id, sbxIds), lt(sandboxes.secretsLeasedEpoch, epoch)))
+          // Swallowed for the same reason last_used_at is: this is a reporting
+          // signal, and losing it must never cost a host the credentials it has
+          // already been handed.
+          .catch((e: any) => console.warn(`[secrets] leased-epoch stamp failed: ${e?.message ?? e}`));
+      }
+    }
+
+    // Binding ids and gens ONLY — never a value, a placeholder or a secret
+    // name. See leaseAuditMetadata. Skipped when nothing was sealed so a
+    // steady-state 30s poll does not drown the org's audit retention.
+    if (items.some((i) => i.status === 'ok' && i.payload.bindings.length > 0)) {
+      await audit(c, 'secrets.lease', {
+        resourceType: 'host', resourceId: hostId,
+        metadata: leaseAuditMetadata(hostId, items),
+      });
+    }
+
+    return c.json({
+      hostId, kid: host!.sealingKid, issuedAt: now.toISOString(),
+      // Response-level default for the whole batch. The host reads the ITEM
+      // first and falls back to these, so an item may shorten its own window
+      // without the batch changing (sealLeaseItems). Both levels are emitted so
+      // a host that reads only one of them still arms something: an `unchanged`
+      // item with no window anywhere is a host told "your set is current" with
+      // nothing to re-arm against, and its lease just expires.
+      ttlSeconds, notAfter, items: out,
+    });
+  })
+
+  // ── Restart recovery: canonical egress policy for a batch of sandboxes ────
+  //
+  // The host-agent calls this at boot (egress.go, step 1.51) to re-apply the
+  // nft chain of every VM it recovered from disk. A sandbox stays UNHYDRATED
+  // until it is answered for, and while unhydrated every substituting request
+  // for it fails closed — so this route missing, 403ing on the confinement
+  // allowlist, or answering the wrong shape does not fail loudly. It leaves
+  // recovered sandboxes permanently unhydrated on a host that looks healthy.
+  //
+  // THREE OUTCOMES, and the host does something different for each. They are
+  // not interchangeable:
+  //   egress: <Wire>   apply this policy to the TAP
+  //   egress: null     this sandbox has NO policy — clear whatever is there
+  //   id absent        not yours / unknown — do not touch it
+  // `null` and absent are the pair that matters: teardownTAP deletes the
+  // per-sandbox chain, so "no policy" must be an explicit instruction to leave
+  // it clear, while "we have nothing to say about this id" must leave the
+  // host's own fail-closed marker in place rather than being read as "open".
+  //
+  // An unentitled id is OMITTED. Not an error, not a per-id reason, not a
+  // status. Everything else in this feature answers one uniform denial for the
+  // same reason (see orgSecrets/lease.ts): a per-id reason tells a machine
+  // credential — sitting on hardware that runs untrusted guests — whether a
+  // sandbox id exists elsewhere in the fleet. Omission carries the same
+  // instruction with no bit attached, and a 403 on the batch would strip the
+  // policy from every innocent sandbox in it.
+  //
+  // The `egress` value is `egressPayload()` VERBATIM: the exact fragment
+  // enqueueHostCommand splices into every fresh-TAP command. Re-deriving the
+  // shape here is precisely how the two drift, and a drift means recovery
+  // re-applies something subtly different from what start/resume/migrate
+  // applied — the failure this endpoint exists to prevent, reintroduced one
+  // layer up. There is a test that compares the two byte for byte.
+  //
+  // MUST be listed in hostConfinement.ts ALLOWED (see the lease route).
+  .post('/:id/egress-policies', async (c) => {
+    const auth = c.get('auth');
+    // HOST ONLY, and pinned to its own id, in the same fail-closed order as the
+    // lease route: role → (confinement allowlist, in the global middleware) →
+    // hostSelfGuard → per-sandbox placement in the SQL predicate below.
+    if (auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    const hostId = c.req.param('id');
+    const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+
+    // Bounded after authentication and self-pinning, before any DB work. The
+    // budget is deliberately generous: the host pages a whole recovered fleet
+    // through here in one burst at boot, and a 429 here delays hydration, which
+    // is the state where sandboxes fail closed.
+    if (!rateAllow(`egress-policies:${hostId}`, envFloat('PT_EGRESS_POLICY_RATE_PER_S', 4), envInt('PT_EGRESS_POLICY_BURST', 32))) {
+      return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
+    }
+
+    const body = EgressPoliciesBody.parse(await c.req.json());
+    const ids = Array.from(new Set(body.sandboxIds));
+
+    // Placement and liveness are in the SQL, so a sandbox that is not this
+    // host's never enters CP memory and can never be answered for by accident.
+    const rows = ids.length ? await db.select({ id: sandboxes.id, metadata: sandboxes.metadata })
+      .from(sandboxes)
+      .where(and(
+        eq(sandboxes.hostId, hostId),
+        isNull(sandboxes.deletedAt),
+        inArray(sandboxes.id, ids),
+      )) : [];
+    const byId = new Map(rows.map((r) => [r.id, r]));
+
+    // Request order (deduped) so a host can correlate the answer positionally
+    // during an incident. Ids with no row are skipped — that is the "absent"
+    // outcome above.
+    const policies: Array<{ sandboxId: string; egress: unknown }> = [];
+    for (const sandboxId of ids) {
+      const row = byId.get(sandboxId);
+      if (!row) continue;
+      // egressPayload returns {} for "no policy" and {egress: Wire} otherwise.
+      // The `?? null` is what turns the absent key into the explicit CLEAR
+      // instruction; dropping it would emit `egress: undefined`, which JSON
+      // erases, and the host would read the item as "no policy field at all".
+      //
+      // Awaited because the Wire carries the org-secret transform rules DERIVED
+      // from this sandbox's live bindings (api/network.ts). Answering the stored
+      // policy alone would hand a recovering host a policy with no rule for a
+      // bound credential, and it refuses to arm one its policy cannot express —
+      // so every credential on the host would go dark after a restart.
+      policies.push({ sandboxId, egress: (await egressPayload(sandboxId, row, db)).egress ?? null });
+    }
+
+    return c.json({ policies });
   });
