@@ -181,7 +181,25 @@ const DISK_OVERCOMMIT_SAFE_FRAC = 0.85;
 // TRUE, which would REFUSE — so we COALESCE the whole comparison to TRUE. A
 // metadata gap thus never refuses the whole fleet; only a host that ships a real
 // fsTotalBytes AND is genuinely over-committed is excluded.
-export const diskOverProvisionGate = () => sql`
+// incomingRootfsCeiling: the largest the sandbox we are about to place can grow
+// its rootfs.ext4 to. Same rule as the summed rows — GREATEST(template built
+// size, requested disk_gb) — because that is what the ext4 grow-to-fit produces.
+//
+// A flat WORST_CASE_ROOTFS_BYTES here is NOT conservative: create/resize accepts
+// disk_gb up to 100 (api/sandboxes.ts) and this codebase now allows per-tier
+// template caps well above 40 GiB, so charging 40 GiB lets a host with 50 GiB of
+// safe headroom admit a box whose real ceiling is 100 GiB. The row is measured
+// correctly on the NEXT placement, but the over-commitment has already happened.
+// Falls back to the worst case when the caller can't supply a size.
+export function incomingRootfsCeiling(diskGb: number, templateSizeBytes?: number | null): number {
+  const requested = Math.max(0, Math.floor(diskGb || 0)) * 1073741824;
+  const tpl = Number.isFinite(templateSizeBytes as number) && (templateSizeBytes as number) > 0
+    ? (templateSizeBytes as number)
+    : WORST_CASE_ROOTFS_BYTES;
+  return Math.max(requested, tpl);
+}
+
+export const diskOverProvisionGate = (incomingBytes: number = WORST_CASE_ROOTFS_BYTES) => sql`
     COALESCE(
       (
         (SELECT COALESCE(SUM(GREATEST(
@@ -193,7 +211,7 @@ export const diskOverProvisionGate = () => sql`
           WHERE s.host_id = ${hosts}.id
             AND s.deleted_at IS NULL
             AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
-        ) + ${WORST_CASE_ROOTFS_BYTES}
+        ) + ${incomingBytes}
       )::float
         <= ${DISK_OVERCOMMIT_SAFE_FRAC} * NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0),
       true)`;
@@ -276,7 +294,7 @@ async function tryAllocateOnAnyHost(
         -- blocked here). Refuses committing another thin-provisioned rootfs
         -- onto a host whose projected worst-case footprint would exceed a safe
         -- fraction of its REAL disk — the ENOSPC-from-overcommit fix.
-        AND ${diskOverProvisionGate()}
+        AND ${diskOverProvisionGate(incomingRootfsCeiling(req.diskGb))}
       -- Template-locality ORDER BY (primary), then weighted-random lottery
       -- (secondary). When preferTemplateDir is set, every host whose
       -- heartbeat'd templatePresence includes that dir with hasRootfs=true

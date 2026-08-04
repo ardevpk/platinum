@@ -129,6 +129,10 @@ const TIER_NUMERIC_FIELDS = new Set([
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
   'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb',
   'maxRetentionDays', 'auditMaxRows', 'auditMaxAgeDays',
+  // Without this, validateTiers/validateOrgOverrides accept a string or a
+  // boolean here, and orgTemplateSizeCapMb's Number() coercion turns `true`
+  // into a 1 MB cap that rejects every build the org attempts.
+  'maxTemplateSizeMb',
 ]);
 
 // Per-org feature gates that live in the SAME map and are booleans, not caps:
