@@ -3282,6 +3282,18 @@ function PortsModal({ api, sandbox, onClose, onChange, embedded }) {
   const [err,  setErr]    = useState('');
   const [last, setLast]   = useState(null);             // last-issued URL (with token if private)
 
+  // The error reads as a banner, so it behaves like one: it clears itself.
+  // Every one of these is about the attempt that just failed, and none of them
+  // is still true once the reader has looked at it — a stale red frame sitting
+  // above a form the user has since corrected only teaches them to ignore the
+  // colour. Re-armed per message (`err` in the deps), so a second failure gets
+  // its own full window rather than inheriting the remains of the first.
+  useEffect(() => {
+    if (!err) return;
+    const t = setTimeout(() => setErr(''), 6000);
+    return () => clearTimeout(t);
+  }, [err]);
+
   const refresh = useCallback(async () => {
     try { const r = await api.get(`/v1/sandboxes/${sandbox.id}`); setSbx(r); } catch (e) { setErr(String(e?.message || e)); }
   }, [api, sandbox.id]);
@@ -3431,7 +3443,8 @@ function PortsModal({ api, sandbox, onClose, onChange, embedded }) {
     subtitle: h('span', null, sandbox.id, ' · ', h('code', { className: 'text-zinc-300' }, sbx.internalIp || '?')),
     onClose,
     width: '560px',
-    footer: h('button', { onClick: onClose, className: 'btn-secondary' }, 'close'),
+    // No footer: Drawer already renders a close control in its header, and a
+    // second one at the bottom is the same action twice with no second meaning.
   }, body);
 }
 
@@ -4124,7 +4137,7 @@ function BuildErrorModal({ api, template, onClose }) {
     title: `Build failed · ${t.name}`,
     subtitle: [img, t.version].filter(Boolean).join(' · '),
     onClose, width: '720px',
-    footer: h('button', { type: 'button', onClick: onClose, className: 'btn-secondary' }, 'close'),
+    // Same as the Network drawer: the header's close is the one close.
   },
     loading
       ? h('div', { className: 'p-3 fade-in' },
@@ -4497,8 +4510,13 @@ function Segmented({ options, value, onChange, ariaLabel, full, tall }) {
   // `tall` = match the standard control height (--ctl-h) so the toggle lines up
   // with inputs/buttons on the same row; default stays the compact height.
   return h('div', { className: (full ? 'flex w-full' : 'inline-flex') + ' frame bg-black/[0.03] overflow-hidden', role: 'tablist', 'aria-label': ariaLabel },
+    // type='button' is load-bearing, not decoration. A <button> inside a <form>
+    // defaults to type='submit', and this control is used inside forms (the
+    // port-expose row is one), so picking a segment submitted the form: the
+    // Public/Private toggle fired expose() and painted "port must be 1..65535"
+    // over an untouched field. Nothing about choosing a segment is a submit.
     options.map((o, i) => h('button', {
-      key: o.key, onClick: () => onChange(o.key), role: 'tab', 'aria-selected': value === o.key,
+      key: o.key, type: 'button', onClick: () => onChange(o.key), role: 'tab', 'aria-selected': value === o.key,
       className: (full ? 'flex-1 text-center ' : '') + 'px-3 text-[12px] whitespace-nowrap transition-colors flex items-center justify-center ' +
         (tall ? 'h-[var(--ctl-h)] ' : 'py-1 leading-5 ') +
         (i > 0 ? 'border-l border-zinc-800 ' : '') +
