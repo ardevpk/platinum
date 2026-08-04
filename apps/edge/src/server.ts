@@ -7,6 +7,7 @@
 
 import postgres from 'postgres';
 import { extractPreviewToken } from './previewToken';
+import { buildForwardHeaders, buildForwardHeadersWs } from './forwardHeaders';
 import { initObservability, captureException, flushSentry } from './observability';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
@@ -654,14 +655,9 @@ const server = Bun.serve<WSData>({
     // ── WebSocket upgrade ──
     if (req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
       const upstreamUrl = `ws://${route.internalIp}:${parsed.port}${pathAndQs}`;
-      const fwHeaders: Record<string, string> = {};
-      // Carry over a small set of headers the upstream might care about.
-      for (const h of ['cookie', 'sec-websocket-protocol', 'origin', 'user-agent']) {
-        const v = req.headers.get(h);
-        if (v) fwHeaders[h] = v;
-      }
-      fwHeaders['x-forwarded-for'] = srv.requestIP(req)?.address ?? '';
-      fwHeaders['x-forwarded-host'] = host;
+      // Contract lives in forwardHeaders.ts so it is testable and cannot drift
+      // from the HTTP path below — they disagreed before.
+      const fwHeaders = buildForwardHeadersWs(req.headers, host, srv.requestIP(req)?.address ?? '');
 
       const ok = srv.upgrade(req, {
         data: {
@@ -683,11 +679,10 @@ const server = Bun.serve<WSData>({
     // manually (same approach as apps/api/src/sandboxProxy.ts on the CP
     // gateway side). Hop-by-hop stripping + manual redirect handling lives
     // inside forwardViaRawSocket.
-    const fwHeaders = new Headers(req.headers);
-    fwHeaders.set('host', `${parsed.port}-${parsed.shortId}.aec.local`);
-    fwHeaders.set('x-forwarded-for', srv.requestIP(req)?.address ?? '');
-    fwHeaders.set('x-forwarded-host', host);
-    fwHeaders.set('x-forwarded-proto', 'http');
+    // Contract lives in forwardHeaders.ts — pinned by forwardHeaders.test.ts.
+    const fwHeaders = buildForwardHeaders(
+      req.headers, host, { port: parsed.port, shortId: parsed.shortId }, srv.requestIP(req)?.address ?? '',
+    );
 
     try {
       const resp = await forwardViaRawSocket({
