@@ -89,22 +89,31 @@ async function pt(args: string[]): Promise<{ code: number; out: string; err: str
 
 const lastCreate = () => posted.filter((c) => c.path === '/v1/sandboxes').at(-1)!.body;
 
+/** Assert the CLI succeeded, and say what it printed when it did not. A bare
+ *  `expect(r.code).toBe(0)` reports "expected 0, received 1" and throws the
+ *  reason away, which is the whole content of the failure. */
+function expectOk(r: { code: number; out: string; err: string }): void {
+  if (r.code !== 0) {
+    throw new Error(`pt exited ${r.code}\n--- stderr ---\n${r.err}\n--- stdout ---\n${r.out}`);
+  }
+}
+
 describe('pt sandbox create --secret', () => {
   test('a repeated flag reaches the create body as a list', async () => {
     posted = [];
     const r = await pt(['sandbox', 'create', '-t', 'pt-base', '--no-wait',
       '--secret', 'stripe-live', '--secret', 'openai']);
-    expect(r.code).toBe(0);
+    expectOk(r);
     expect(lastCreate().secrets).toEqual(['stripe-live', 'openai']);
   });
 
   test('one flag, and the comma spelling, both work', async () => {
     posted = [];
-    await pt(['sandbox', 'create', '-t', 'pt-base', '--no-wait', '--secret', 'stripe-live']);
+    expectOk(await pt(['sandbox', 'create', '-t', 'pt-base', '--no-wait', '--secret', 'stripe-live']));
     expect(lastCreate().secrets).toEqual(['stripe-live']);
 
     posted = [];
-    await pt(['sandbox', 'create', '-t', 'pt-base', '--no-wait', '--secret', 'stripe-live,openai']);
+    expectOk(await pt(['sandbox', 'create', '-t', 'pt-base', '--no-wait', '--secret', 'stripe-live,openai']));
     expect(lastCreate().secrets).toEqual(['stripe-live', 'openai']);
   });
 
@@ -113,7 +122,7 @@ describe('pt sandbox create --secret', () => {
   // a body the control plane parses.
   test('no --secret sends no `secrets` key at all', async () => {
     posted = [];
-    await pt(['sandbox', 'create', '-t', 'pt-base', '--no-wait']);
+    expectOk(await pt(['sandbox', 'create', '-t', 'pt-base', '--no-wait']));
     expect('secrets' in lastCreate()).toBe(false);
   });
 });
