@@ -260,6 +260,21 @@ func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs Sn
 		go func() {
 			err := casMat.Materialize(ctx, sandboxID+":memory", refs.MemManifestKey,
 				filepath.Join(snapDir, "memory-ranges"), refs.MemSizeBytes)
+			if err == nil {
+				// loadAndResume hands CH this exact file with
+				// memory_restore_mode=ondemand, so its UFFD handler faults guest
+				// RAM out of it while the vCPUs run: a cold file turns every
+				// fault into a disk read (17 s to first response vs ~2.5 s warm,
+				// see main.go:815). Materialize does not leave it resident —
+				// FICLONERANGE *invalidates* the destination range's page cache
+				// (the bytes it read landed in the chunk files' inodes, and page
+				// cache is per-inode), and the "already materialized" fast return
+				// never touches the bytes at all. One sequential read restores the
+				// residency the old unconditional pwrite used to provide for free.
+				// Runs inside this goroutine so it overlaps with the rootfs
+				// materialize alongside it.
+				warmOneSnapshot(snapDir)
+			}
 			errs <- ferr{"memory", err}
 		}()
 	}
