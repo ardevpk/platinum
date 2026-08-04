@@ -48,6 +48,9 @@ export type HostEventKind =
   | 'boot_health_drain'       // (legacy) host auto-drained on cold-boot failures — replaced by boot_health_cordon (drain cold-migrates → SSH wedge)
   | 'boot_health_cordon'      // host auto-CORDONED: cold-boot failures spanned N distinct templates (reversible, self-heals, no migration)
   | 'slow_boot_cordon'        // host auto-cordoned: ≥2 sandboxes stuck starting/provisioning (no internal_ip) past the deadline → can't boot guests
+  | 'host_reset_cordon'       // host auto-cordoned: hard-reset detected (phantom_reaped burst ≥4 VMs in one minute) → hardware fault suspected, STICKY until an operator clears it
+  | 'host_reset_drain'        // host auto-draining: ≥2 hard-resets in 30d with a healthy same-family peer → stopped sandboxes evacuate to other machines
+  | 'rebalance_migrate'       // fleet rebalance moved stopped sandboxes down the disk gradient (fullest → emptiest). Info-level: routine optimisation, never an incident. Doubles as the pass's own cooldown marker.
   | 'disk_pressure_cordon'    // host auto-cordoned: disk usedPct crossed the hard-floor (default 90%) → refuse new placement
   | 'host_uncordoned'         // cordoned host recovered (no stuck boots + disk back under the low-water mark) → returns to scheduling
   | 'template_build_wedged'   // reconciler terminalized a template stuck in state='building' whose build cmd is no longer live → state='failed'
@@ -60,7 +63,8 @@ export type HostEventKind =
   | 'template_build_stall_detected'  // OBSERVE-ONLY: stall-detector matched a build but enforcement is disabled (rollout gate) — logged, NOT terminalized
   | 'build_output_rejected_obsolete' // /build-logs POST rejected (409): the requesting host has no LIVE producing command for this template — a superseded/historical attempt tried to update current progress/logs
   | 'cgroup_isolation_degraded' // host reports per-VM cgroup isolation unavailable (pt-vms.slice/systemd-run missing) → cordoned by /heartbeat. Deliberately NOT self_test_fail: that kind is in the reconciler's auto-DRAIN allow-list and draining cold-migrates live VMs.
-  | 'idle_hard_cap_stop';     // reconciler force-stopped a running box idle past the hard cap (7d) REGARDLESS of auto_stop_minutes — the never-pile-up backstop for auto_stop=0/NULL boxes
+  | 'idle_hard_cap_stop'      // reconciler force-stopped a running box idle past the hard cap (7d) REGARDLESS of auto_stop_minutes — the never-pile-up backstop for auto_stop=0/NULL boxes
+  | 'sealing_key_rotated';    // host advertised a DIFFERENT org-secret sealing pubkey than the one on file. Error severity on purpose: it is either a deliberate rotation someone must be able to point at, or the first symptom of a stolen vsock TLS key. Credentials are quarantined (lease → 423) for the trust soak, which is the window this alert has to be read in.
 
 export type HostEventSeverity = 'info' | 'warn' | 'error';
 
@@ -72,23 +76,41 @@ export interface HostEventInput {
   message:    string;
   context?:   Record<string, unknown>;
   // When set, the insert is a no-op if another event with the same
-  // (hostId, kind) already landed within this window. Use for transitions
-  // that may emit from multiple paths (e.g. /heartbeat + reconciler safety
-  // net for host_recovered) — keeps the timeline clean even if both fire.
-  // Window in minutes; null/undefined = always insert (default behaviour).
+  // (hostId, kind, sandboxId) already landed within this window. Use for
+  // transitions that may emit from multiple paths (e.g. /heartbeat +
+  // reconciler safety net for host_recovered) — keeps the timeline clean even
+  // if both fire. Window in minutes; null/undefined = always insert (default).
+  // sandboxId is part of the key so a PER-SANDBOX event stays per-sandbox: see
+  // the note on the insert below for what host-only scoping used to hide.
   dedupeWithinMinutes?: number;
 }
 
-// Internal: actual insert. Catches everything so a DB hiccup doesn't bubble
-// into the calling request path. Returns the row id on success, undefined
-// on failure (caller cares about insertion exactly never).
-async function insertEvent(e: HostEventInput): Promise<string | undefined> {
+// The actual insert. Catches everything so a DB hiccup doesn't bubble into the
+// calling request path. Returns the row id on success, undefined on failure
+// (caller cares about insertion exactly never).
+//
+// Exported for tests ONLY: the public entry point is recordHostEvent, which is
+// deliberately fire-and-forget, so a test that awaits it observes nothing. The
+// dedupe window is SQL, and SQL is only provable against a real Postgres —
+// hostEvents.dedupe.int.test.ts awaits this directly.
+export async function insertEvent(e: HostEventInput): Promise<string | undefined> {
   const id = `evt_${ulid()}`;
   try {
     if (e.dedupeWithinMinutes && e.dedupeWithinMinutes > 0) {
-      // INSERT ... WHERE NOT EXISTS. Same-(host, kind) within the window
-      // suppresses the duplicate; the row is committed atomically with the
-      // existence check so two concurrent callers can't both win.
+      // INSERT ... WHERE NOT EXISTS. Same-(host, kind, sandbox) within the
+      // window suppresses the duplicate; the row is committed atomically with
+      // the existence check so two concurrent callers can't both win.
+      //
+      // sandbox_id IS PART OF THE KEY. It used to suppress on (host, kind)
+      // alone, which silently swallowed per-sandbox events: reconciler.ts emits
+      // vm_disk_pressure per sandbox with dedupeWithinMinutes=60 and a comment
+      // saying "once per hour PER SANDBOX" — but on a host running 29 boxes,
+      // the first sandbox over the threshold muted every other one for an hour.
+      // Found 2026-07-31 while checking whether a single 100%-full sandbox was
+      // really the only one; the events said yes, and only the underlying
+      // metadata could confirm it. Alerts you can't trust to be complete are
+      // worse than no alerts. Host-scoped kinds pass sandboxId=null and are
+      // unaffected — IS NOT DISTINCT FROM makes null match null.
       const mins = Math.floor(e.dedupeWithinMinutes);
       // BUG FIX (found while hard-testing the I2 stall-detector, 2026-07-23):
       // drizzle's raw `sql` template has no column-type awareness, so binding a
@@ -109,6 +131,7 @@ async function insertEvent(e: HostEventInput): Promise<string | undefined> {
          WHERE NOT EXISTS (
            SELECT 1 FROM host_events
             WHERE host_id = ${e.hostId} AND kind = ${e.kind}
+              AND sandbox_id IS NOT DISTINCT FROM ${e.sandboxId ?? null}
               AND ts > NOW() - (${mins} || ' minutes')::interval
          )
       `);

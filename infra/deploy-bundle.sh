@@ -40,6 +40,63 @@ if [ "${PT_NO_BUILD:-0}" != "1" ]; then
   VERSION="$VERSION" infra/build-host-binaries.sh
 fi
 
+# 1b. The binaries in dist/ must actually BE the version we are about to label
+# them with. PT_NO_BUILD ships whatever is already in dist/, while step 3 stamps
+# PT_SOURCE_VERSION from the current git sha — so a stale dist/ gets deployed
+# wearing a fresh label, and the lie is invisible until a host misbehaves.
+#
+# That is not hypothetical. On 2026-08-03 prod node-4 was installed FRESH and
+# came up on a 2026-07-14 agent: the CP bundle was a Jul-14 build labelled
+# git:70d330fe0e02 (Aug 2). Three weeks of host fixes missing — the cas.gc op
+# (so its sweeps failed with "unknown op"), the build cgroup EBUSY fix, the /dev
+# runtime capability guard. node-1/node-2 were fine only because they are rolled
+# by the CI workflow, which always builds from source. Every host INSTALLED from
+# the CP inherited the stale binary.
+#
+# The version is compiled in via -ldflags, so read it back and fail loudly on a
+# mismatch. A host bootstrapping from the wrong code is worth stopping a deploy.
+#
+# An ABSENT binary is the more dangerous half. dist/ is gitignored, so a CI
+# checkout starts empty; with PT_NO_BUILD=1 and nothing built, the bundle ships
+# no binaries at all and the CP silently keeps the last one it was ever given.
+# That is how the prod bundle stayed frozen on a Jul-14 build for three weeks.
+# Refuse rather than leave the CP serving an unknown vintage to new hosts.
+for bin in host-agent invm-agent pt-ka; do
+  if [ ! -f "dist/$bin" ]; then
+    echo "ERROR: dist/$bin is missing, so this deploy would ship no host binaries and" >&2
+    echo "       leave ${CP_HOSTS[*]} serving whatever /install bundle they already have." >&2
+    echo "       Run infra/build-host-binaries.sh first (or drop PT_NO_BUILD=1)." >&2
+    exit 1
+  fi
+done
+
+# Only host-agent carries a compiled-in version (-X main.agentVersion); the
+# others are unstamped, so there is nothing to compare for them.
+#
+# Every substitution below is `|| true`-guarded: under `set -euo pipefail` a
+# grep that matches nothing — or a missing `go`/`strings` on the runner — makes
+# the assignment non-zero and kills the whole deploy. That is exactly what this
+# guard did on its first run against prod (it aborted the CP deploy at
+# invm-agent, which has no stamp). Fail-closed is right for a version MISMATCH;
+# it is not right for "the version could not be read".
+agent_built=""
+if command -v go >/dev/null 2>&1; then
+  agent_built=$(go version -m dist/host-agent 2>/dev/null | grep -m1 -oE 'main\.agentVersion=[^" ]+' | cut -d= -f2 || true)
+fi
+if [ -z "$agent_built" ] && command -v strings >/dev/null 2>&1; then
+  agent_built=$(strings dist/host-agent 2>/dev/null | grep -m1 -oE 'git:[0-9a-f]{12}(-dirty)?' || true)
+fi
+if [ -z "$agent_built" ]; then
+  echo "WARN: could not read the compiled-in version from dist/host-agent (no go/strings?) — shipping unverified" >&2
+elif [ "$agent_built" != "$VERSION" ]; then
+  echo "ERROR: dist/host-agent was built at '$agent_built' but this deploy labels the bundle '$VERSION'." >&2
+  echo "       Newly installed hosts would bootstrap '$agent_built' while the CP claims '$VERSION'." >&2
+  echo "       Rebuild (drop PT_NO_BUILD=1) or check out the matching commit." >&2
+  exit 1
+else
+  ok "host binaries verified: dist/host-agent is $agent_built"
+fi
+
 # 2+3. Stage + swap each CP node SEQUENTIALLY. Rolling node-by-node behind a
 # load balancer is safe because (a) each node's own swap is zero-downtime
 # (cp-swap.sh: SO_REUSEPORT blue-green, never unbinds :3000) so the node stays

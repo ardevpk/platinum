@@ -5,8 +5,9 @@ import { db, dbControl, sql, preflightDB } from './db/client';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx } from './auth';
-import { requiredScope, scopeAllows, terminalScopeAllowed } from './scopes';
+import { requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
 import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
+import { drainWaiters } from './commandWake';
 import { hostConfinementDenial } from './hostConfinement';
 import { preAuthGate, rateLimitCounters, rateAllow } from './rateLimit';
 import { verifyEmailSendGate } from './verifyEmailGate';
@@ -18,12 +19,14 @@ import {
   oauthProviderOpenIdConfigMetadata,
 } from '@better-auth/oauth-provider';
 import {
+  OAUTH_RESOURCE_SCOPES,
   oauthAgentAuthMetadata,
   renderOAuthConsentHtml,
   renderOAuthLoginHtml,
 } from './oauth';
 import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
+import { decideProxy, forwardToRegion, isProxyableRequest, PROXY_HEADER } from './crossRegionProxy';
 import { hostsRoute } from './api/hosts';
 import { templatesRoute } from './api/templates';
 import { adminRoute } from './api/admin';
@@ -33,6 +36,8 @@ import { paymentsAdminRoute } from './api/paymentsAdmin';
 import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { providersRoute } from './api/providers';
 import { volumesRoute } from './api/volumes';
+import { secretsRoute } from './api/secrets';
+import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
@@ -66,7 +71,7 @@ import { listRuntimes } from './runtimes';
 import { listRegions } from './regions';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
-import { startCasChunkGc, runCasChunkGc } from './casGC';
+import { startCasChunkGc, runCasChunkGc, liveManifestKeys } from './casGC';
 import { initObservability, captureException, flushSentry } from './observability';
 import { handleMcpHttp } from './mcpHttp';
 import {
@@ -180,10 +185,48 @@ app.onError((err: any, c: any) => {
   // opens a fresh connection. Return a retryable 503 (host pollers + SDKs retry)
   // and log quietly, instead of a 500 "unhandled" that pages Sentry on every
   // idle-conn reap (was the top prod-error source on /internal/hosts/…/commands/poll).
-  if (['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED'].includes(err?.code)
-      || /\b(CONNECTION_ENDED|CONNECTION_CLOSED|CONNECTION_DESTROYED)\b/.test(m)) {
+  // CONNECT_TIMEOUT joined the list 2026-07-29: a PlanetScale pooler episode
+  // (Jul 28 18:44–00:10) surfaced 7 unhandled 500s on the host poll route as
+  // `write CONNECT_TIMEOUT eu-central-1.pg.psdb.cloud:6432` — same transient
+  // class (fresh connection succeeds on retry), same correct answer: 503.
+  if (['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', 'CONNECT_TIMEOUT'].includes(err?.code)
+      || /\b(CONNECTION_ENDED|CONNECTION_CLOSED|CONNECTION_DESTROYED|CONNECT_TIMEOUT)\b/.test(m)) {
     console.warn(`[server] ${c.req.method} ${path} transient DB connection drop (${err?.code ?? m.slice(0, 48)}) → 503`);
     return c.json({ error: 'database connection reset, retry', code: 'unavailable' }, 503);
+  }
+  // Read-only database. Server-side Postgres error (SQLSTATE 25006), returned
+  // when the connected node is a standby in recovery or has
+  // `default_transaction_read_only = on`. The application cannot cause it and
+  // cannot fix it by retrying THIS request, but it is transient infrastructure
+  // state, not a code bug — so it belongs with the class above rather than in
+  // the "unhandled 500 + page Sentry" bucket, where on 2026-07-27 it produced
+  // 150+ identical generic exceptions that named neither the cause nor the fix.
+  // Callers (host pollers, SDKs) already retry 503. Runbook: OPS.md, and
+  // GET /health/deep reports the condition directly.
+  //
+  // SQLSTATE-first, and the message fallback is ANCHORED. An unanchored
+  // substring match is a trap here: the phrase can appear inside an error the
+  // application really did cause — a 22P02 echoing caller-supplied input, a
+  // build log, a misconfigured env value — and silently downgrade a genuine
+  // bug to "transient infra, retry", stripping the actionable message from both
+  // the response and the log. Proven live during review with a bad
+  // PT_ADMIN_ORG_ID whose name embedded the phrase.
+  //
+  // And it still reports. Skipping captureException here would blind the exact
+  // class of incident #431 was FOUND by: that write-dead pooled connection
+  // surfaced only because request-path errors reached Sentry as unhandled 500s.
+  // /health/deep does not cover it either — the poison there was per-connection,
+  // so a probe on one pooled connection reports writable. A 503 nobody sees is
+  // worse than a 500 that pages. Report it, just don't dress it up as a 500.
+  const readOnlyDb = err?.code === '25006'
+    || /^cannot execute [A-Z ]+ in a read-only transaction$/i.test(m.trim());
+  if (readOnlyDb) {
+    console.warn(`[server] ${c.req.method} ${path} database is read-only (standby/recovery or default_transaction_read_only=on) → 503`);
+    try {
+      const auth = c.get('auth') as AuthCtx | undefined;
+      captureException(err, { method: c.req.method, path, orgId: auth?.orgId, apiKeyId: auth?.apiKeyId, dbReadOnly: true });
+    } catch { /* enrichment must never mask the original error */ }
+    return c.json({ error: 'database is read-only, retry', code: 'unavailable' }, 503);
   }
   console.error(`[server] ${c.req.method} ${path} unhandled:`, err?.stack || err);
   // Genuine 500 — the 4xx/auth/zod branches above already returned, so anything
@@ -763,6 +806,53 @@ app.get('/health', async (c) => {
   return c.json({ status: 'ok', ts: new Date().toISOString() });
 });
 
+// /health proves the DB answers a SELECT. It does NOT prove the DB accepts
+// WRITES, and those are not the same failure: a node in recovery (or one with
+// `default_transaction_read_only = on`) serves reads perfectly while every
+// UPDATE fails with `cannot execute UPDATE in a read-only transaction`. That is
+// exactly what happened on 2026-07-27 — host heartbeats, command poll/complete
+// and expose all 500'd for the whole window while /health reported `ok`.
+//
+// Kept as a SEPARATE endpoint on purpose: /health gates deploy rollouts (see
+// .github/workflows/{smoke,quality,nightly}.yml), and folding a write-capability
+// assertion into it would turn a database-side incident into a blocked deploy.
+// This one is for monitors and for the on-call runbook (OPS.md).
+//
+// The probe is two reads, not a scratch write — `pg_is_in_recovery()` plus the
+// session's `transaction_read_only` tell us the same thing with no side effects
+// and no table to maintain.
+let _deepProbe: { ts: number; body: any; code: 200 | 503 } | null = null;
+const HEALTH_DEEP_TTL_MS = 2000;
+app.get('/health/deep', async (c) => {
+  if (!_deepProbe || Date.now() - _deepProbe.ts >= HEALTH_DEEP_TTL_MS) {
+    try {
+      const [r] = await sql`
+        SELECT pg_is_in_recovery() AS in_recovery,
+               current_setting('transaction_read_only') AS read_only`;
+      const inRecovery = r.in_recovery === true;
+      const readOnly = String(r.read_only) === 'on';
+      const writable = !inRecovery && !readOnly;
+      _deepProbe = {
+        ts: Date.now(),
+        code: writable ? 200 : 503,
+        body: {
+          status: writable ? 'ok' : 'degraded',
+          db: { writable, in_recovery: inRecovery, transaction_read_only: readOnly },
+          ...(writable ? {} : {
+            reason: inRecovery
+              ? 'connected node is a standby in recovery — writes will be refused'
+              : 'default_transaction_read_only is on — writes will be refused',
+          }),
+          ts: new Date().toISOString(),
+        },
+      };
+    } catch (e) {
+      _deepProbe = { ts: Date.now(), code: 503, body: { status: 'error', error: String(e) } };
+    }
+  }
+  return c.json(_deepProbe.body, _deepProbe.code);
+});
+
 // Public status page — no auth. /status renders HTML (server-side, survives
 // degraded conditions); /status.json is the machine-readable feed. Both are
 // computed from live fleet signals (see status.ts), cached 15s.
@@ -898,13 +988,10 @@ app.get('/.well-known/oauth-protected-resource', (c) => c.json({
   resource: 'https://api.platinum.dev',
   authorization_servers: ['https://api.platinum.dev'],
   bearer_methods_supported: ['header'],
-  scopes_supported: [
-    '*',
-    'sandboxes:read', 'sandboxes:write',
-    'templates:read', 'templates:write',
-    'volumes:read', 'volumes:write',
-    'apps:read', 'apps:write',
-  ],
+  // Was a hand-copied duplicate of OAUTH_RESOURCE_SCOPES that had to be edited
+  // in lockstep with it, silently, or this document would advertise a scope the
+  // authorization server refuses (or omit one it grants). One list now.
+  scopes_supported: [...OAUTH_RESOURCE_SCOPES],
   resource_name: 'Platinum API',
   resource_documentation: 'https://www.platinum.dev/auth.md',
   'https://platinum.dev/authentication_methods': ['oauth2', 'api_key'],
@@ -1227,6 +1314,20 @@ app.use('/v1/*', async (c: any, next: any) => {
   if (!auth || auth.role === 'admin' || !Array.isArray(auth.scopes) || auth.scopes.includes('*')) return next();
   const method = c.req.method;
   const path = new URL(c.req.url).pathname;
+  // Refuse a path this gate and Hono's router could read differently, BEFORE
+  // grading it. The two read different strings (raw pathname here, percent-
+  // decoded `getPath` there), so `/v1/sandboxes/sbx_A/%73ecrets` reaches the
+  // `/secrets` handler while every per-route override below misses. See
+  // suspiciousScopePath() in scopes.ts for the full reasoning and why this
+  // rejects rather than decodes. Scoped keys only: unscoped credentials
+  // returned above and make no path→scope decision, so there is nothing to
+  // split for them and no behaviour change for sessions or legacy '*' keys.
+  if (suspiciousScopePath(path)) {
+    return c.json({
+      error: 'request path must not contain percent-encoding or dot segments',
+      code: 'bad_request',
+    }, 400);
+  }
   if (method === 'GET' && (path === '/v1/auth/me' || path === '/v1/auth/whoami')) return next();
   const { resource, action } = requiredScope(method, path);
   if (resource && scopeAllows(auth.scopes, resource, action)) {
@@ -1299,6 +1400,27 @@ app.all('/v1/orgs', (c: any) => c.redirect('/v1/auth/orgs', 308));
 app.all('/v1/orgs/*', (c: any) => c.redirect(c.req.path.replace('/v1/orgs', '/v1/auth/orgs'), 308));
 app.all('/v1/api-keys', (c: any) => c.redirect('/v1/auth/api-keys', 308));
 app.all('/v1/api-keys/*', (c: any) => c.redirect(c.req.path.replace('/v1/api-keys', '/v1/auth/api-keys'), 308));
+// Cross-region routing. Sits in FRONT of the sandbox routes so a request that
+// landed on the wrong control plane is forwarded before any handler tries to
+// dial a host it is not allowed to reach (invmAgent.ts refuses cross-region
+// dials by design). No-op in a single-region fleet: decideProxy() returns
+// 'local' whenever myDatacenters() is null.
+app.use('/v1/sandboxes/:id/*', async (c, next) => {
+  const id = c.req.param('id');
+  if (!id || !id.startsWith('sbx_')) return next();
+  if (!isProxyableRequest(c.req.raw)) return next();   // WS: served locally, fails legibly
+  const d = await decideProxy(id, c.req.header(PROXY_HEADER) === '1');
+  if (d.kind === 'local') return next();
+  if (d.kind === 'loop') {
+    // Second hop and we still do not own it — a stale region map or a mis-tagged
+    // host. Bouncing it back would loop two control planes until one fell over.
+    return c.json({
+      error: `sandbox ${id} routed here as region '${d.region}', which this control plane does not serve`,
+      code: 'cross_region_loop',
+    }, 502);
+  }
+  return forwardToRegion(c, d.origin);
+});
 app.route('/v1/sandboxes', sandboxesRoute);
 // Git-repo template builds are the apps build primitive (from-git powers apps'
 // git source; nothing else uses it). Gate that single route on flags.apps_enabled
@@ -1312,6 +1434,16 @@ app.route('/v1/templates', templatesRoute);
 app.use('/v1/volumes', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/v1/volumes/*', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.route('/v1/volumes', volumesRoute);
+// Org secrets — a TOP-LEVEL namespace on purpose, never a subtree of
+// /v1/sandboxes. sandboxesRoute is mounted by four dispatch planes and two of
+// them (the apps rollout loopback and the apps route loopback) run no scope
+// gate at all, so bind/unbind living under it would be reachable with no
+// `secrets:use` check. requiredScope() (scopes.ts) already grades
+// /v1/secrets/bindings as `use` on this exact path. No feature flag: the
+// router 503s as a whole until a keyring (PT_SECRETS_ACTIVE_KID +
+// PT_SECRETS_KEY_<KID>) is configured, which is a louder and more debuggable
+// "off" than a 404 for a credential surface.
+app.route('/v1/secrets', secretsRoute);
 // EXPERIMENTAL on-demand apps (flags.apps_enabled). When the master flag is OFF
 // the whole namespace 404s BEFORE any apps handler/service/DB query runs —
 // feature invisible, not fingerprintable. Sits after authMiddleware +
@@ -1633,24 +1765,37 @@ app.get('/metrics', async (c) => {
 // SHAs, and sweeps any local cas-chunk not in the set (see host-agent gc.go).
 // Behind the /internal/* admin gate; host keys (scope host:*) qualify. Returns
 // {bucket:null} for template manifests (host uses its default bucket).
+// Live-manifest set for chunk GC. Consumed by BOTH sweeps, which need
+// different subsets — hence pinLocal:
+//
+//   S3 sweep (casGC.ts)   — S3 *is* the backing store, so a wrongly-deleted
+//                           chunk is PERMANENT loss. It must protect every
+//                           manifest here and ignores pinLocal entirely.
+//   host sweep (gc.go)    — /var/platinum/data/cas-chunks is a CACHE in front
+//                           of S3 (materialize.go: "correctness comes from
+//                           S3"; fetchChunk falls back to S3 on a local miss).
+//                           It only needs to pin what a host can actually
+//                           serve from disk.
+//
+// An ARCHIVED sandbox has no local presence by definition — archiving chunks
+// its files, uploads them, and deletes the VM dir. But cacheLocal() also
+// leaves every uploaded chunk in the local store, and pinning it here kept it
+// there forever: archiving freed a VM dir and deposited the same bytes into
+// cas-chunks, so net local reclaim was ~zero. Marking archived rows
+// pinLocal:false lets the host sweep drop that dead cache; the S3 copy (still
+// protected above) is re-fetched if the sandbox is ever restored.
+//
+// Deliberately EXACTLY state='archived' — 'archiving' is mid-upload and stays
+// pinned. Absent/true pinLocal means pin, so an old host-agent that ignores
+// the field keeps the old conservative behaviour.
 app.post('/internal/gc/chunk-manifests', async (c) => {
-  const { sql: sqlExpr } = await import('drizzle-orm');
-  const tpls = await db.execute(sqlExpr`
-    SELECT manifest_s3_key AS key FROM templates
-     WHERE manifest_s3_key IS NOT NULL AND state IN ('ready','building')
-       AND name NOT LIKE '%__deleted%'`) as any[];
-  const snaps = await db.execute(sqlExpr`
-    SELECT snap_refs_bucket AS bucket, snap_refs_rootfs_key AS rootfs, snap_refs_mem_key AS mem
-      FROM sandboxes
-     WHERE deleted_at IS NULL
-       AND (snap_refs_rootfs_key IS NOT NULL OR snap_refs_mem_key IS NOT NULL)`) as any[];
-  const manifests: { bucket: string | null; key: string }[] = [];
-  for (const t of tpls) manifests.push({ bucket: null, key: t.key });
-  for (const s of snaps) {
-    if (s.rootfs) manifests.push({ bucket: s.bucket ?? null, key: s.rootfs });
-    if (s.mem)    manifests.push({ bucket: s.bucket ?? null, key: s.mem });
-  }
-  return c.json({ manifests });
+  // liveManifestKeys() is already region-scoped to THIS control plane's
+  // datacenters (casGC.ts), which is what a host in this region needs: its
+  // local sweep is fail-closed, so handing it a manifest it cannot fetch —
+  // another region's template key, resolved against its own regional bucket —
+  // would abort that host's sweep every cycle and it would never reclaim disk
+  // again. Inert in a single-region fleet.
+  return c.json({ manifests: await liveManifestKeys() });
 });
 // Manual trigger for the S3 CAS chunk sweep (the global counterpart to the
 // host-agent local cas-gc). dryRun=1 classifies orphans without deleting — run
@@ -1784,6 +1929,37 @@ if (import.meta.main) await preflightDB();
 // Bootstrap platform admins from PT_ADMIN_EMAILS (idempotent, config-driven —
 // replaces manual `UPDATE bauth_user SET role='admin'` on fresh clusters).
 if (import.meta.main) await reconcileAdminEmails();
+
+// Org-secret keyring: validated ONCE, here, for the same reason preflightDB is.
+//
+// Every other consumer of the keyring reaches it through keyringConfigured(),
+// whose contract is to answer a boolean and swallow the diagnostic. So without
+// a boot check, one typo in one PT_SECRETS_KEY_* — 63 hex chars, a path pasted
+// where a key goes, two kids sharing bytes (which silently defeats rotation) —
+// does not fail anything at start. It fails LATER, as /v1/secrets/* and every
+// host lease answering 503, with the sentence naming the actual mistake
+// constructed and discarded on every request. That is a config error presenting
+// as an outage, and it is exactly the shape of failure a boot gate exists for.
+//
+// ABSENT is not BROKEN. A control plane with no org-secret keyring is a
+// supported configuration (the feature is simply off), so it logs and carries
+// on. Anything that mentions the feature at all — including a half-applied
+// config — must be correct or the process refuses to start.
+if (import.meta.main) {
+  if (keyringAbsent()) {
+    console.log('[secrets] no org-secret keyring configured (PT_SECRETS_ACTIVE_KID unset) — /v1/secrets/* and sealed host leases are disabled.');
+  } else {
+    try {
+      assertKeyringValid();
+      console.log(`[secrets] org-secret keyring ok — active kid ${process.env.PT_SECRETS_ACTIVE_KID}`);
+    } catch (e: any) {
+      console.error(
+        `[secrets] CRITICAL: the org-secret keyring is configured but invalid — refusing to start.\n${e?.message ?? e}`,
+      );
+      process.exit(1);
+    }
+  }
+}
 
 console.log(`[control-plane] listening on :${port}`);
 
@@ -2288,6 +2464,10 @@ const DRAIN_TIMEOUT_MS = parseInt(process.env.PT_DRAIN_TIMEOUT_MS ?? '30000');
 async function gracefulShutdown(signal: string) {
   if (shuttingDown) return;
   shuttingDown = true;
+  // Release held-open command polls immediately, or the swap sits behind up to
+  // MAX_POLL_WAIT_MS of long-polling requests per host. Agents fall back to their own
+  // poll interval for the few seconds the drain takes.
+  drainWaiters();
   console.log(`[control-plane] ${signal} received — draining (inFlight=${inFlight}, liveWS=${liveWS.size}, deadline=${DRAIN_TIMEOUT_MS}ms)`);
   // Close live WebSockets with 1012 (Service Restart) so clients reconnect.
   // Under reusePort blue-green overlap they land on the already-live new

@@ -36,8 +36,9 @@ import { regionScope } from './regionSql';
 import { myDatacenters, normalizeToPublicRegion } from './regions';
 import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
-import { releaseCapacity } from './scheduler';
+import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
 import { enqueueHostCommand } from './hostCommandPolicy';
+import { wakeHost } from './commandWake';
 import {
   BUILD_PRODUCING_OPS_SQL,
   BUILD_SECRET_PAYLOAD_FIELDS,
@@ -62,6 +63,62 @@ const ORPHAN_CMD_AGE_MS = 10 * 60 * 1000;
 // and reconcileWedgedTemplateBuilds (§1.55, the template.build_* analogue) —
 // one named constant, one grace period, no drift between the two.
 const HOST_LOST_GRACE_MS = 10 * 60 * 1000;
+// How long after creation a running sandbox waits for its FIRST off-host backup.
+//
+// THE INCIDENT (node-2, hard reset): 10 running sandboxes died with the host and
+// only 4 were restorable. The rest had never been backed up — not because backup
+// was off, but because the due-predicate was
+//
+//     COALESCE(last_backup_at, created_at) < NOW() - backup_interval_min
+//
+// which makes a brand-new sandbox wait a FULL interval (default 60 min) for its
+// first copy. For that hour the host's local disk is the only copy in existence,
+// so any host loss is unrecoverable data loss, and the sandboxes MOST likely to
+// be lost are the newest ones. The steady-state interval is a tuning knob; the
+// first copy is a durability floor, so it is deliberately not the same number.
+export const FIRST_BACKUP_AFTER_MIN = 3;
+
+/**
+ * Claim the sandboxes due for a backup this cycle, flipping them to
+ * backup_state='pending' so the next cycle can't claim them twice.
+ *
+ * Two rules beyond "is it due":
+ *   • at most ONE per host — backups are tar+S3 and starting 25 at once
+ *     saturates the NIC (see the 2026-07-21 archive storm). DISTINCT ON (host_id)
+ *     plus the pending/in_progress exclusion caps it at one IN FLIGHT per host.
+ *   • never-backed-up sandboxes are claimed FIRST. The old ordering sorted on
+ *     COALESCE(last_backup_at, created_at), which ranks a sandbox that has NO
+ *     copy anywhere (recent created_at) BELOW one that already has an hour-old
+ *     copy — exactly backwards, since only the former is destroyed by host loss.
+ *
+ * Exported so the integration test drives the real query rather than a copy of
+ * it that can silently drift back to the broken predicate.
+ */
+export async function claimDueBackups(): Promise<{ id: string; host_id: string }[]> {
+  const rows = await db.execute(sql`
+    WITH due AS (
+      SELECT DISTINCT ON (host_id) id, host_id
+        FROM ${sandboxes}
+       WHERE state = 'running'
+         AND backup_interval_min > 0
+         AND COALESCE(backup_state, 'none') NOT IN ('pending','in_progress')
+         AND host_id IS NOT NULL
+         AND deleted_at IS NULL
+         AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
+         AND EXISTS (SELECT 1 FROM ${hosts} rh WHERE rh.id = host_id AND ${regionScope(sql`rh.region`)})
+         AND (CASE WHEN last_backup_at IS NULL
+                   THEN created_at     < NOW() - make_interval(mins => ${FIRST_BACKUP_AFTER_MIN})
+                   ELSE last_backup_at < NOW() - (backup_interval_min || ' minutes')::INTERVAL
+              END)
+       ORDER BY host_id, (last_backup_at IS NOT NULL), COALESCE(last_backup_at, created_at) ASC
+    )
+    UPDATE ${sandboxes} SET backup_state = 'pending'
+     WHERE id IN (SELECT id FROM due)
+    RETURNING id, host_id
+  `);
+  return rows as any[];
+}
+
 const CREATE_OPS_SQL = sql`('sandbox.create','sandbox.restore_clone','sandbox.restore_from_backup','sandbox.fork')`;
 const TERMINAL_STATUS_SQL = sql`('done','failed','timeout','cancelled')`;
 // 'sandbox.clone' covers /clone and /fork: both insert a NEW sandbox row in
@@ -255,6 +312,18 @@ async function cycle(): Promise<void> {
   // (no connected user → invisible; auto-resumes on the new host on next access).
   await reconcileDrainingHosts();
 
+  // 1.6c) Fleet rebalance. Move stopped sandboxes DOWN the disk gradient so a
+  // host never climbs alone into the 90% cordon, and so a newly added host
+  // absorbs EXISTING load instead of only future placements. Declines on its own
+  // whenever a drain is in flight, the fleet is level, or it moved recently.
+  try {
+    await rebalanceFleet();
+  } catch (e: any) {
+    // Purely an optimisation — it must never be able to break a reconcile cycle
+    // that also does capacity, billing and failover.
+    console.warn(`[reconciler] rebalance pass failed: ${e.message}`);
+  }
+
   // 1.7) Stuck-'migrating' reaper (FMEA G4): a CP death mid-migrate (or a host
   // lost while migrating) strands a row in 'migrating' forever — no other pass
   // covers it (the stuck-transition sweep deliberately excludes 'migrating').
@@ -360,11 +429,13 @@ async function cycle(): Promise<void> {
       // Try to schedule onto a fresh host (NOT the lost one). Skip if no
       // capacity — we'll try again next cycle.
       const { schedule } = await import('./scheduler');
+      const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
       const sched = await schedule({
         cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
         // Keep the box IN its region — failover never crosses regions (S3 CAS +
         // host-local volumes are region-local, so a cross-region restore 404s).
         region: normalizeToPublicRegion(row.region) ?? undefined,
+        minSecretPolicyV,
       });
       if (!sched) {
         console.warn(`[reconciler] auto-failover ${sbxId}: no capacity for restore_from_backup — will retry`);
@@ -405,6 +476,12 @@ async function cycle(): Promise<void> {
       console.log(`[reconciler] auto-failover ${sbxId}: NO BACKUP — flipped to failed-start`);
     }
   }
+
+  // 1.52) The other half of §1.5: a host that hard-resets and comes BACK never
+  // becomes 'lost', so its sandboxes are phantom-reaped rather than failed over.
+  // See restorePhantomReaped().
+  try { await restorePhantomReaped(); }
+  catch (e: any) { console.warn(`[reconciler] phantom-restore err: ${e.message}`); }
 
   // 1.55) TEMPLATE-BUILD host-loss reaper — the §1.5 pattern above, but for
   // host_commands rather than sandboxes. See reconcileWedgedTemplateBuilds()
@@ -1446,10 +1523,14 @@ async function cycle(): Promise<void> {
            -- lifted only by the host reporting vmSlice=true on a heartbeat
            -- (see cgroupIsolationCordon in api/hosts.ts).
            AND COALESCE(h.metadata->>'cordonReason', '') <> 'cgroup_isolation'
+           -- Nor is a hardware-reset cordon ours to clear. Disk and boot health
+           -- say nothing about a CPU throwing uncorrected cache errors, and
+           -- silicon does not heal. Cleared by an operator, after an RMA.
+           AND COALESCE(h.metadata->>'cordonReason', '') <> 'host_reset'
            AND ${regionScope(sql`h.region`)}
       )
       UPDATE hosts h
-         SET metadata = (COALESCE(h.metadata, '{}'::jsonb) - 'cordoned' - 'cordonReason' - 'cordonedAt')
+         SET metadata = (COALESCE(h.metadata, '{}'::jsonb) - 'cordoned' - 'cordonReason' - 'cordonedAt' - 'autoDrainedAt')
         FROM health
        WHERE h.id = health.id
          AND health.stuck_boots = 0
@@ -1466,35 +1547,114 @@ async function cycle(): Promise<void> {
     }
   }
 
-  // 3.6) Continuous backup of running sandboxes.
-  //
-  // Scan running sandboxes whose backup_interval_min > 0 and whose
-  // last_backup_at is older than the interval. Mark backup_state=pending
-  // and queue sandbox.backup. The orthogonal backup_state column means
-  // we don't disturb the lifecycle (sandbox stays 'running'); the cron
-  // doesn't pick the same row twice while a backup is in flight.
-  //
-  // Per-host cap: at most ONE backup in flight per host per cycle —
-  // backups are heavy (tar+S3 upload) and starting 25 of them at once
-  // would saturate the NIC. distinctOn(host_id) handles this.
-  const backupRows = await db.execute(sql`
-    WITH due AS (
-      SELECT DISTINCT ON (host_id) id, host_id
-        FROM ${sandboxes}
-       WHERE state = 'running'
-         AND backup_interval_min > 0
-         AND COALESCE(backup_state, 'none') NOT IN ('pending','in_progress')
-         AND host_id IS NOT NULL
-         AND deleted_at IS NULL
-         AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
-         AND EXISTS (SELECT 1 FROM ${hosts} rh WHERE rh.id = host_id AND ${regionScope(sql`rh.region`)})
-         AND COALESCE(last_backup_at, created_at) < NOW() - (backup_interval_min || ' minutes')::INTERVAL
-       ORDER BY host_id, COALESCE(last_backup_at, created_at) ASC
-    )
-    UPDATE ${sandboxes} SET backup_state = 'pending'
-     WHERE id IN (SELECT id FROM due)
-    RETURNING id, host_id
-  `);
+    // 1.6b) HARDWARE-RESET CONTAINMENT — cordon, then self-offload.
+    //
+    // A host whose CPU is failing hard-resets, takes every running VM with it,
+    // and comes BACK in ~3.5 min. That is shorter than the 5-min "mark lost"
+    // threshold, so §1.5 never fires and the host keeps taking placements as if
+    // nothing happened. prod node-2 did this SIX times between 2026-07-05 and
+    // 08-02 (BERT: "event severity: fatal", "IA32/X64 processor error",
+    // "Error Structure Type: cache error", Processor Context Corrupt) while
+    // still receiving ~37% of creates.
+    //
+    // The reliable signature is not the heartbeat gap — it is the orphaned VMs.
+    // A reset ALWAYS phantom-reaps every box that was running on it, in one
+    // burst. Real bursts on prod were 13 and 10 in a single minute; the only
+    // other phantom_reaped event in 7 days was an isolated 1. >=4 separates
+    // them with a wide margin.
+    //
+    // Two stages, proportionate to the evidence:
+    //   1 burst  -> CORDON. Stop sending new work. One reset could be a power
+    //              blip, and a cordon costs nothing but placement on one host.
+    //   2 bursts -> DRAIN. A pattern, not an accident. state='draining' hands
+    //              the host to the drain loop below, which cold-migrates its
+    //              stopped sandboxes (those with S3 snap refs) onto healthy
+    //              hosts at a bounded rate. Running boxes are deliberately left
+    //              alone: moving them is disruptive, and if the host does reset
+    //              they are restored from backup by §1.52 anyway.
+    //
+    // The cordon is STICKY — excluded from the un-cordon sweep below, exactly
+    // like cgroup_isolation. Disk and boot health say nothing about whether a
+    // CPU is throwing uncorrected cache errors, and silicon does not heal. An
+    // operator clears it (after an RMA), or the host stays out of rotation.
+    //
+    // Never drains the last host: requires a healthy, uncordoned, same-family
+    // peer to move onto, or the box would be evacuated to nowhere.
+    const RESET_BURST_MIN_VMS = 4;
+    const resetHosts = await db.execute(sql`
+      WITH bursts AS (
+        SELECT e.host_id, date_trunc('minute', e.ts) AS minute, count(*) AS lost
+          FROM host_events e
+         WHERE e.kind = 'phantom_reaped'
+           AND e.ts > NOW() - INTERVAL '30 days'
+         GROUP BY 1, 2
+        HAVING count(*) >= ${RESET_BURST_MIN_VMS}
+      ), agg AS (
+        SELECT host_id, count(*)::int AS resets, max(minute) AS last_reset, max(lost)::int AS worst
+          FROM bursts GROUP BY 1
+      )
+      SELECT h.id, agg.resets, agg.last_reset, agg.worst, h.state,
+             h.metadata->>'autoDrainedAt' AS auto_drained_at,
+             COALESCE(h.metadata->>'cordonReason', '') AS cordon_reason,
+             (SELECT count(*) FROM hosts p
+               WHERE p.id <> h.id AND p.state = 'ready'
+                 AND COALESCE(p.metadata->>'cordoned', '') <> 'true'
+                 AND p.family = h.family
+                 AND p.last_heartbeat > NOW() - INTERVAL '90 seconds')::int AS healthy_peers
+        FROM agg JOIN hosts h ON h.id = agg.host_id
+       WHERE h.state IN ('ready', 'draining')
+         AND ${regionScope(sql`h.region`)}
+    `);
+    for (const r of (resetHosts as any[])) {
+      const resets = Number(r.resets);
+      const peers = Number(r.healthy_peers);
+      const { recordHostEvent } = await import('./hostEvents');
+      const { captureException } = await import('./observability');
+      if (r.cordon_reason !== 'host_reset') {
+        const msg = `host cordoned: ${resets} hard-reset(s) in 30d (worst lost ${r.worst} running sandboxes in one minute) — `
+          + `hardware fault suspected; excluded from new placement until an operator clears it`;
+        await db.execute(sql`
+          UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+            'cordoned', 'true', 'cordonReason', 'host_reset', 'cordonedAt', now()::text)
+           WHERE id = ${r.id}`);
+        console.warn(`[reconciler] CORDON host ${r.id} — ${msg}`);
+        recordHostEvent({ hostId: r.id as string, kind: 'host_reset_cordon', severity: 'error', message: msg,
+          context: { resets, worstBurst: Number(r.worst), lastReset: r.last_reset } });
+        captureException(new Error(msg), { hostId: r.id, kind: 'host_reset_cordon' } as any);
+      }
+      // ONCE per hardware fault, not once per cycle. /internal/hosts/:id/state
+      // is host-agent callable ("self-test -> ready"), so a host that keeps
+      // resetting posts itself back to 'ready' and this rule would re-drain it
+      // every ~10 s reconciler tick — observed on prod node-2: four
+      // host_reset_drain events in 35 seconds, each one paging. The drain
+      // itself was harmless (nothing left to evacuate); the alert storm was
+      // not.
+      //
+      // autoDrainedAt is the latch. It is cleared by the same operator action
+      // that clears the sticky host_reset cordon — i.e. after an RMA — so a
+      // machine that is genuinely returned to service can be drained again if
+      // it starts resetting anew.
+      const alreadyAutoDrained = !!r.auto_drained_at;
+      if (resets >= 2 && r.state === 'ready' && peers > 0 && !alreadyAutoDrained) {
+        await db.execute(sql`
+          UPDATE hosts
+             SET state = 'draining',
+                 metadata = COALESCE(metadata, '{}'::jsonb)
+                          || jsonb_build_object('autoDrainedAt', now()::text)
+           WHERE id = ${r.id} AND state = 'ready'`);
+        const msg = `host draining automatically: ${resets} hard-resets in 30d with ${peers} healthy peer(s) — `
+          + `evacuating stopped sandboxes to other machines (running boxes stay; §1.52 restores them from backup if it resets again)`;
+        console.warn(`[reconciler] AUTO-DRAIN host ${r.id} — ${msg}`);
+        recordHostEvent({ hostId: r.id as string, kind: 'host_reset_drain', severity: 'error', message: msg,
+          context: { resets, healthyPeers: peers } });
+        captureException(new Error(msg), { hostId: r.id, kind: 'host_reset_drain' } as any);
+      } else if (resets >= 2 && r.state === 'ready' && peers === 0 && !alreadyAutoDrained) {
+        console.warn(`[reconciler] host ${r.id} has ${resets} resets but NO healthy same-family peer — cordoned only, not drained (nowhere to evacuate to)`);
+      }
+    }
+
+  // 3.6) Continuous backup of running sandboxes. See claimDueBackups().
+  const backupRows = await claimDueBackups();
   for (const row of (backupRows as any[])) {
     await enqueueHostCommand({
       hostId: row.host_id, sandboxId: row.id, op: 'sandbox.backup',
@@ -1554,6 +1714,135 @@ async function cycle(): Promise<void> {
 // limited so a drain doesn't stampede one target with concurrent cold migrations
 // (each is an S3 CAS transfer). The host empties over a few cycles.
 const DRAIN_MIGRATIONS_PER_CYCLE = 3;
+
+// ── Fleet rebalance (cycle step 1.6c) ─────────────────────────────────────
+//
+// The control law — thresholds, hysteresis, source/target selection — lives in
+// rebalance.ts as a pure function so it can be tested against explicit fleet
+// shapes. This half is the IO: read the gradient, ask the planner, move.
+//
+// Safe by construction, reusing exactly the filter the drain pass already proved
+// on prod: only STOPPED sandboxes that have BOTH S3 snapshot refs move. Such a
+// sandbox has no connected user and no running VM, and its bytes travel via S3
+// CAS, so the move is invisible — it resumes on the new host on next access,
+// which is the cold start it would have had anyway. A RUNNING sandbox is never
+// touched.
+
+/**
+ * One rebalance step: move a small number of stopped sandboxes from the fullest
+ * host to the emptiest, when the gap is wide enough to be worth the transfer.
+ *
+ * Returns what it did, or WHY IT DECLINED — the admin panel calls this directly
+ * for a manual "rebalance now", and an operator who pushes a button deserves to
+ * be told why nothing happened rather than getting a silent no-op.
+ */
+export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
+  moved: number; reason: string;
+  source?: string; target?: string; spreadPct?: number | null;
+}> {
+  const { migrateSandbox } = await import('./migration');
+  const { planRebalance, REBALANCE_MIGRATIONS_PER_CYCLE, REBALANCE_COOLDOWN_SEC, REBALANCE_EPISODE_SEC } = await import('./rebalance');
+
+  // A drain is a stronger and more urgent signal than a gradient, and it targets
+  // the lowest-CPU host while this targets the emptiest-disk host. Letting both
+  // run would have them compete for the same stopped sandboxes and could move one
+  // ONTO a host that is being evacuated. Drain wins; rebalance waits it out.
+  const draining = await db.execute(sql`
+    SELECT 1 FROM hosts WHERE state = 'draining' AND ${regionScope(sql`region`)} LIMIT 1`);
+  if ((draining as any[]).length) return { moved: 0, reason: 'a host is draining — drain takes priority' };
+
+  // One query answers both questions. Inside the cooldown we must not move at
+  // all (disk metrics have not caught up); inside the wider episode window we
+  // are mid-run, which lowers the threshold so the run finishes levelling the
+  // fleet instead of stopping on the line it started at.
+  let inEpisode = false;
+  if (!opts.force) {
+    const [last] = await db.execute(sql`
+      SELECT extract(epoch FROM NOW() - ts) AS age_sec
+        FROM host_events
+       WHERE kind = 'rebalance_migrate'
+         AND ts > NOW() - make_interval(secs => ${REBALANCE_EPISODE_SEC})
+       ORDER BY ts DESC LIMIT 1`) as any[];
+    const ageSec = last ? Number(last.age_sec) : null;
+    if (ageSec !== null && ageSec < REBALANCE_COOLDOWN_SEC) {
+      return { moved: 0, reason: 'cooling down — waiting for disk metrics to settle' };
+    }
+    inEpisode = ageSec !== null;
+  }
+
+  // Viable participants: healthy, heartbeating, uncordoned, in our region, and
+  // actually reporting disk. A cordoned host is excluded from BOTH ends — it must
+  // not receive load (that is what cordon means), and pulling from it is the
+  // drain's job, not this one's.
+  const rows = await db.execute(sql`
+    SELECT h.id, h.public_ip, h.family, h.region,
+           COALESCE((1 - (h.metadata->'diskUsage'->>'fsAvailBytes')::float
+                        / NULLIF((h.metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) AS disk_pct
+      FROM hosts h
+     WHERE h.state = 'ready'
+       AND (h.metadata->>'cordoned') IS DISTINCT FROM 'true'
+       AND h.last_heartbeat > NOW() - INTERVAL '30 seconds'
+       AND (h.metadata->'diskUsage'->>'fsTotalBytes') IS NOT NULL
+       AND ${regionScope(sql`h.region`)}`) as any[];
+
+  const plan = planRebalance(
+    rows.map((h) => ({ id: h.id as string, publicIp: h.public_ip, family: h.family, region: h.region, diskPct: Number(h.disk_pct) })),
+    { force: opts.force, inEpisode },
+  );
+  if (!plan.move) return { moved: 0, reason: plan.reason, spreadPct: plan.spreadPct };
+
+  // The same population the drain pass moves, for the same reason: a stopped
+  // sandbox with both S3 refs can be reconstituted anywhere in the region. Pool
+  // and builder VMs are excluded — fleet infrastructure, cheap to recreate in
+  // place, not worth a transfer.
+  //
+  // COLDEST FIRST. `sandboxes` has no updated_at, and ordering matters twice
+  // over: the least recently used sandbox is the one least likely to be resumed
+  // mid-move (a resume during migration is the one user-visible risk here), and
+  // it drains the stalest bytes off the full host first.
+  const movable = await db.execute(sql`
+    SELECT id FROM ${sandboxes}
+     WHERE host_id = ${plan.source.id} AND state = 'stopped' AND deleted_at IS NULL
+       AND (metadata->>'pool') IS NULL AND org_id <> ${BUILDER_ORG_ID}
+       AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
+     ORDER BY COALESCE(last_activity_at, stopped_at, created_at) ASC
+     LIMIT ${REBALANCE_MIGRATIONS_PER_CYCLE}`) as any[];
+
+  if (!movable.length) {
+    return { moved: 0, spreadPct: plan.spreadPct, source: plan.source.id, target: plan.target.id,
+      reason: `nothing movable on ${plan.source.publicIp ?? plan.source.id} (no stopped sandboxes with S3 snapshots)` };
+  }
+
+  const { recordHostEvent } = await import('./hostEvents');
+  let moved = 0;
+  for (const s of movable) {
+    try {
+      await migrateSandbox(s.id as string, { targetHostId: plan.target.id, keepStopped: true });
+      moved++;
+      console.log(`[reconciler] rebalance: ${s.id} ${plan.describe}`);
+    } catch (e: any) {
+      // Non-fatal and non-escalating: the gradient is still there next cycle, so a
+      // transient S3 hiccup simply retries. Logged at warn and NOT captured as an
+      // exception — a failed optional optimisation must never page anyone.
+      console.warn(`[reconciler] rebalance: ${s.id} failed (will retry): ${e.message}`);
+    }
+  }
+
+  if (moved) {
+    // One event per batch, which doubles as the cooldown marker read above.
+    recordHostEvent({
+      hostId: plan.source.id,
+      kind: 'rebalance_migrate',
+      severity: 'info',
+      message: `rebalance: moved ${moved} stopped sandbox(es) ${plan.describe}`,
+      context: { targetHostId: plan.target.id, moved, srcDiskPct: plan.source.diskPct, tgtDiskPct: plan.target.diskPct, spreadPct: plan.spreadPct },
+    });
+  }
+  return {
+    moved, source: plan.source.id, target: plan.target.id, spreadPct: plan.spreadPct,
+    reason: moved ? `moved ${moved} ${plan.describe}` : 'all migrations failed (will retry)',
+  };
+}
 
 // ── Terminal metering close-out (cycle step 3.53) ─────────────────────────
 
@@ -2062,6 +2351,129 @@ async function reconcileProvisioningRows(): Promise<void> {
 //   for > 3 min) gate that backstop so we never race an in-flight stateUpdate
 //   or a transient CP↔host blip.
 // Exported for the live restore-reaper repro harness (verify/restore-reaper-repro.ts).
+// Host disk fraction at which stopped sandboxes are archived EARLY, ignoring their
+// retention window. Sits below the host-side emergency valve (85%, disk_reclaim.go) so
+// the gentle, bounded drain starts before the emergency that cannot help.
+const DISK_PRESSURE_ARCHIVE_FRAC = 0.80;
+
+/** How long after the reap a phantom stays eligible for automatic restore. */
+const PHANTOM_RESTORE_WINDOW_MS = 60 * 60_000;
+
+/**
+ * Restore phantom-reaped sandboxes that have a usable backup.
+ *
+ * THE GAP (node-2, 2026-08-01). §1.5 above already restores a sandbox from S3
+ * when its host is lost — but it is gated on `h.state = 'lost'` AND no heartbeat
+ * for HOST_LOST_GRACE_MS. A host that HARD-RESETS and comes back healthy never
+ * satisfies that: it re-heartbeats within seconds, reports an ownedSandboxes list
+ * that no longer contains its VMs, and the phantom reaper (hosts.ts) flips those
+ * rows to 'failed-start'. The host is fine, so §1.5 never looks at them.
+ *
+ * The rows then sit in 'failed-start' indefinitely — with complete, minutes-old
+ * backups sitting in S3 — until a human notices. On 2026-08-01 what noticed them
+ * first was an admin clicking "Clear failed", which tombstoned 10 sandboxes
+ * across 4 orgs; four were restorable and one had been running for a week.
+ *
+ * So the recovery no longer waits for a human. A reaped sandbox whose backup is
+ * fresh enough to restore gets restored, on the same staleness rule §1.5 uses:
+ * an old backup is silently-wrong data, and quietly reviving one is worse than
+ * leaving the row for an operator (the sweep now keeps it either way).
+ *
+ * Restore is attempted ONCE per reap — `metadata.autoRestoredAt` fences it — so
+ * a sandbox whose restore keeps failing can't spin the fleet. A later reap
+ * re-arms it, because the fence is compared against the CURRENT stopped_at.
+ */
+export async function restorePhantomReaped(): Promise<void> {
+  const BACKUP_STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
+  const rows = await db.execute(sql`
+    SELECT s.id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region,
+           s.backup_s3_key, s.last_backup_at, s.backup_interval_min, s.stopped_at
+      FROM ${sandboxes} s
+     WHERE s.state = 'failed-start'
+       AND s.deleted_at IS NULL
+       AND s.backup_state = 'completed'
+       AND s.backup_s3_key IS NOT NULL
+       AND s.last_backup_at IS NOT NULL
+       -- The reaper's own marker. Scoped to it on purpose: a boot that FAILED is
+       -- not a healthy box that lost its host, and restoring one would loop.
+       AND s.error_message LIKE 'reaped: VM not in host ownedSandboxes%'
+       AND s.stopped_at > NOW() - (${PHANTOM_RESTORE_WINDOW_MS / 1000} || ' seconds')::INTERVAL
+       -- One attempt per reap: re-armed when a later reap moves stopped_at.
+       AND (s.metadata->>'autoRestoredAt' IS NULL
+            OR (s.metadata->>'autoRestoredAt')::timestamptz < s.stopped_at)
+       AND EXISTS (SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)})
+     LIMIT 20
+  `);
+
+  for (const row of (rows as any[])) {
+    const sbxId = row.id as string;
+    // Same staleness rule as §1.5. interval = 0 (one-shot backup) has no
+    // staleness concept — that backup was taken deliberately, so honour it.
+    if (row.backup_interval_min > 0) {
+      const ageMs = Date.now() - new Date(row.last_backup_at).getTime();
+      if (ageMs > row.backup_interval_min * 60_000 * BACKUP_STALE_MULTIPLIER) {
+        console.log(`[reconciler] phantom-restore ${sbxId}: backup ${Math.floor(ageMs / 60_000)} min stale — leaving for an operator`);
+        continue;
+      }
+    }
+    const { schedule } = await import('./scheduler');
+    const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
+    const sched = await schedule({
+      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      region: normalizeToPublicRegion(row.region) ?? undefined,
+      minSecretPolicyV,
+    });
+    if (!sched) {
+      console.warn(`[reconciler] phantom-restore ${sbxId}: no capacity — will retry`);
+      continue;
+    }
+    const { templates: tpl } = await import('./db/schema');
+    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+    if (!tplRow) {
+      console.warn(`[reconciler] phantom-restore ${sbxId}: template ${row.template_id} missing — skipping`);
+      continue;
+    }
+    // Stamp the fence and claim the row in ONE statement, re-checking the state
+    // we selected on. Two CPs (or a cycle overlapping itself) would otherwise
+    // both schedule the same sandbox and race two restores onto two hosts.
+    const claimed = await db.execute(sql`
+      UPDATE ${sandboxes}
+         SET state = 'restoring',
+             prev_host_id = host_id,
+             host_id = ${sched.hostId},
+             vsock_cid = ${sched.vsockCid},
+             internal_ip = NULL,
+             error_message = NULL,
+             metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('autoRestoredAt', NOW())
+       WHERE id = ${sbxId}
+         AND state = 'failed-start'
+         AND deleted_at IS NULL
+      RETURNING id
+    `);
+    if (!(claimed as any[]).length) continue;   // someone else got it
+
+    await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+    await enqueueHostCommand({
+      hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
+      payload: {
+        sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
+        cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+        kernelPath: (tplRow as any).kernelPath,
+      },
+    });
+    const { recordHostEvent } = await import('./hostEvents');
+    recordHostEvent({
+      hostId: sched.hostId,
+      sandboxId: sbxId,
+      kind: 'restore_retry',
+      severity: 'warn',
+      message: `phantom-reaped sandbox auto-restored from backup (${row.host_id} → ${sched.hostId})`,
+      context: { prevHostId: row.host_id, lastBackupAt: row.last_backup_at },
+    });
+    console.log(`[reconciler] phantom-restore ${sbxId}: ${row.host_id} → ${sched.hostId} via S3 backup`);
+  }
+}
+
 // Auto-archive sweep: stopped for auto_archive_days → queue sandbox.archive.
 // Extracted from cycle() for the same reason enforceIdleStop() was — the fence
 // that matters here is a SQL predicate (the per-host cap), and a source-only
@@ -2089,18 +2501,55 @@ export async function enforceAutoArchive(): Promise<void> {
        WHERE op = 'sandbox.archive'
          AND status IN ('pending', 'in_progress')
        GROUP BY host_id
+    ), pressure AS (
+      -- Host disk usage, straight from the heartbeat the agent already sends
+      -- (hosts.metadata.diskUsage). NULL-safe: a host that has not reported yet
+      -- simply is not under pressure.
+      SELECT id AS host_id,
+             1 - (metadata->'diskUsage'->>'fsAvailBytes')::float8
+               / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float8, 0) AS used_frac
+        FROM ${hosts}
+       WHERE metadata->'diskUsage'->>'fsTotalBytes' IS NOT NULL
     ), eligible AS (
-      SELECT id, host_id,
+      SELECT s.id, s.host_id,
              ROW_NUMBER() OVER (
-               PARTITION BY host_id
-               ORDER BY COALESCE(stopped_at, created_at) ASC
+               PARTITION BY s.host_id
+               ORDER BY COALESCE(s.stopped_at, s.created_at) ASC
              ) AS rn
-        FROM ${sandboxes}
-       WHERE state = 'stopped'
-         AND deleted_at IS NULL
-         AND host_id IS NOT NULL
-         AND auto_archive_days > 0
-         AND COALESCE(stopped_at, created_at) < NOW() - (auto_archive_days || ' days')::INTERVAL
+        FROM ${sandboxes} s
+        LEFT JOIN pressure p ON p.host_id = s.host_id
+       WHERE s.state = 'stopped'
+         AND s.deleted_at IS NULL
+         AND s.host_id IS NOT NULL
+         -- auto_archive_days = 0 is an explicit "never auto-archive" opt-out and is
+         -- honoured even under pressure. Archiving a box someone deliberately pinned
+         -- would be a worse surprise than a full disk.
+         AND s.auto_archive_days > 0
+         AND (
+           -- Normal: the box has been idle past its retention window.
+           COALESCE(s.stopped_at, s.created_at) < NOW() - (s.auto_archive_days || ' days')::INTERVAL
+           -- DISK-PRESSURE ESCALATION. Archive the oldest stopped boxes early when the
+           -- host is filling, instead of waiting out their window.
+           --
+           -- Why this exists: the host-side safety valve (diskPressureHighWaterPct = 85
+           -- in disk_reclaim.go) reclaims deleted-sandbox dirs, orphan template rootfs,
+           -- then cas-gc. Reconciled against prod 2026-08-03 with the disk at 82%: the
+           -- first two sets were EMPTY, and cas-gc could only find 15 GiB of a 3.6 TiB
+           -- store. So the valve would have fired at 85% and freed almost nothing while
+           -- the disk kept climbing to ENOSPC — the 2026-07-21 incident shape.
+           --
+           -- cas-gc was starved because archived sandboxes still pinned their chunks
+           -- locally (fixed in casGC.ts/gc.go: pinLocal). That fix and this one are
+           -- halves of the same path — archiving offloads a stopped box to S3, and the
+           -- now-unpinned chunks become reclaimable on the next sweep. Before it,
+           -- archiving under pressure freed a VM dir and left the same bytes behind in
+           -- cas-chunks, which is why the disk climbed with auto-archive working.
+           --
+           -- Archiving IS the reclaim path for that data: it offloads to S3 and frees
+           -- the rootfs, and the box stays restorable. 80% starts the drain with
+           -- headroom below the host valve rather than racing it.
+           OR COALESCE(p.used_frac, 0) >= ${DISK_PRESSURE_ARCHIVE_FRAC}
+         )
     )
     UPDATE ${sandboxes} s
        SET state = 'archiving'
@@ -2500,10 +2949,12 @@ async function reconcileRestoringFailures(): Promise<void> {
     }
 
     // Pick a fresh host. Skip if none available; we'll try next cycle.
+    const minSecretPolicyV = await requiredSecretPolicyVForSandbox(row.id, db);
     const sched = await schedule({
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       excludeHostIds: failedHosts,
       region: normalizeToPublicRegion(row.region) ?? undefined,   // stay in-region (region-local S3/volumes)
+      minSecretPolicyV,
     });
     if (!sched) continue;
     const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
@@ -2536,6 +2987,9 @@ async function reconcileRestoringFailures(): Promise<void> {
           },
         }, tx);
       });
+      // POST-COMMIT WAKE: the enqueue above is inside the transaction, so
+      // enqueueHostCommand stays silent (the row is invisible until COMMIT). Signal here.
+      wakeHost(sched.hostId);
     } catch (e: any) {
       console.warn(`[reconciler] restore-retry for ${row.id} failed: ${e?.message ?? e}`);
       continue;
@@ -2641,10 +3095,12 @@ async function reconcileFailedColdBoots(): Promise<void> {
     }
 
     // Pick a host that hasn't already failed this boot.
+    const minSecretPolicyV = await requiredSecretPolicyVForSandbox(row.id, db);
     const sched = await schedule({
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       excludeHostIds: failedHosts,
       region: normalizeToPublicRegion(row.region) ?? undefined,   // stay in-region (region-local S3/volumes)
+      minSecretPolicyV,
     });
     if (!sched) continue; // no other host free this cycle — try again next cycle
     const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
@@ -2679,6 +3135,9 @@ async function reconcileFailedColdBoots(): Promise<void> {
           },
         }, tx);
       });
+      // POST-COMMIT WAKE: the enqueue above runs inside the transaction, so
+      // enqueueHostCommand stays silent (row invisible until COMMIT). Signal here.
+      wakeHost(sched.hostId);
     } catch (e: any) {
       console.warn(`[reconciler] boot-retry for ${row.id} failed: ${e?.message ?? e}`);
       continue;
@@ -2933,6 +3392,9 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
         reenqueued = true;
       });
       if (!reenqueued) continue;
+      // POST-COMMIT WAKE: the enqueue above runs inside the transaction, so
+      // enqueueHostCommand stays silent (row invisible until COMMIT). Signal here.
+      wakeHost(host.id);
       const attempt = attemptsSoFar + 1;
       recordHostEvent({
         hostId: host.id,
@@ -3111,6 +3573,14 @@ async function reconcileSnapshotBuilderRows(): Promise<void> {
 // undefined — clamp to a sane bounded ms value.
 export const PT_BUILD_STALL_TIMEOUT_MS = safeIntEnv('PT_BUILD_STALL_TIMEOUT_MS', 600_000, { min: 60_000, max: 6 * 3600_000 });
 
+// Case (B) above: how long a build may go with NO heartbeat at all on a live
+// host before it is considered abandoned. Deliberately 2x the wedged-child
+// grace — losing the heartbeat is a stronger signal than losing output (the
+// supervisor is gone, not just quiet), but a host-agent restart is a normal,
+// frequent event (32 in 8 days on prod), so give a restart room to resume
+// before declaring the build dead.
+export const PT_BUILD_ABANDON_TIMEOUT_MS = safeIntEnv('PT_BUILD_ABANDON_TIMEOUT_MS', 1_200_000, { min: 120_000, max: 12 * 3600_000 });
+
 // ENFORCEMENT GATE for the stall-detector (Phase-5 rollout control, 2026-07-23).
 // The redesigned detector distinguishes PROGRESS (build_last_output_at — stamped
 // only on defensible work: real output, cpu/io movement, or a legitimate paused-
@@ -3201,10 +3671,25 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
       JOIN ${hosts} h ON h.id = hc.host_id
      WHERE t.state = 'building'
        AND h.state <> 'lost'
-       AND t.build_last_heartbeat_at IS NOT NULL
-       AND t.build_last_heartbeat_at > NOW() - (${PT_BUILD_STALL_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL
        AND t.build_last_output_at IS NOT NULL
-       AND t.build_last_output_at < NOW() - (${PT_BUILD_STALL_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL
+       AND t.build_last_heartbeat_at IS NOT NULL
+       AND (
+         -- (A) WEDGED CHILD, LIVE SUPERVISOR. The agent is still heartbeating
+         -- for this build but the build itself has produced nothing: a hung
+         -- fetch, a runaway RUN. The original case.
+         (    t.build_last_heartbeat_at > NOW() - (${PT_BUILD_STALL_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL
+          AND t.build_last_output_at    < NOW() - (${PT_BUILD_STALL_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL)
+         -- (B) SUPERVISOR GONE, HOST ALIVE. The heartbeat itself stopped while
+         -- the host kept running — a host-agent restart (deploy, roll, crash)
+         -- killed the goroutine supervising this build. Case (A) skips it
+         -- because the heartbeat is not fresh; the host-loss reaper skips it
+         -- because the host is not lost. Nothing owned it, so a template sat in
+         -- 'building' indefinitely (measured 2026-07-29: 84 min and climbing,
+         -- and the matching host-side podman orphans were 4.0-6.3 DAYS old).
+         -- A longer grace than (A) so a brief restart blip cannot terminalize a
+         -- build that was about to resume reporting.
+         OR   t.build_last_heartbeat_at < NOW() - (${PT_BUILD_ABANDON_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL
+       )
        AND ${regionScope(sql`h.region`)}
      LIMIT 50
   `);

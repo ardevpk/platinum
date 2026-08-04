@@ -106,6 +106,19 @@ export interface SandboxSpec {
   allowInternetAccess?: boolean;
   /** Fine-grained egress: allow/deny lists and per-host request transforms. */
   network?:           NetworkConfig;
+  /** Org secrets this sandbox may spend, attached before it boots. Max 16.
+   *  A bare string is a secret id or name (`secrets: ['search-api']`).
+   *
+   *  The egress the credential needs is DERIVED: each secret's allowed
+   *  hostnames and the header it lands in are added to this sandbox's policy
+   *  and applied to the interface before first boot, so the box is never up
+   *  with the destination reachable and the credential absent. An entry that
+   *  cannot be resolved fails the create — a sandbox that exists but cannot
+   *  spend what it was created with is the failure this exists to kill.
+   *
+   *  Nothing lands in the guest: no env var, no file, no placeholder. Read
+   *  back what is attached with `sbx.secrets.list()`. */
+  secrets?:           SecretAttach[];
 }
 
 /** `0.0.0.0/0` — every destination. Prefer the selector form
@@ -175,7 +188,12 @@ export function serializeNetwork(net: NetworkConfig | undefined): Record<string,
   return out;
 }
 
-/** Read-back shape of GET /:id/network. */
+/** Read-back shape of GET /:id/network.
+ *
+ *  The top level is the policy IN FORCE, which since org-secret bindings can
+ *  include entries the control plane derived. `owned` and `managed` split it by
+ *  author — see their own docs for why that split matters if you ever POST a
+ *  policy back. */
 export interface NetworkView {
   allow_internet_access: boolean;
   allow_out: string[];
@@ -183,10 +201,390 @@ export interface NetworkView {
   rules: Record<string, NetworkRule[]>;
   proxy: boolean;
   applied_at?: string;
+  /** Your own policy — exactly what a POST to /:id/network replaces, in the
+   *  vocabulary it accepts.
+   *
+   *  HYDRATE A FORM FROM THIS, NOT FROM THE TOP LEVEL. The top level carries
+   *  the CP-derived hostnames and the `<org-secret>` marker standing in for a
+   *  credential's header value; POSTing those back would freeze a derived
+   *  destination into your own allowlist (so unbinding the secret would leave
+   *  it reachable forever) and send a marker the API refuses. Round-tripping
+   *  `owned` is a no-op by construction.
+   *
+   *  Optional only because a control plane older than this field omits it. */
+  owned?: {
+    allow_internet_access: boolean;
+    allow_out: string[];
+    deny_out: string[];
+    rules: Record<string, NetworkRule[]>;
+  };
+  /** What the control plane added on your behalf, so a UI can say "this host is
+   *  reachable BECAUSE a secret is bound" instead of showing rules the user did
+   *  not write and cannot delete. READ-ONLY: no endpoint accepts it. Change it
+   *  by attaching or detaching a secret. */
+  managed?: {
+    allow_out: string[];
+    rules: Record<string, NetworkRule[]>;
+    reason: string;
+    /** Distinct credentials the applied policy is carrying (not rule count). */
+    bindings: number;
+  };
   /** Present when the sandbox's host is too old to enforce hostname rules or
    *  transforms; the address part of the policy is in force and the rest is
    *  denied. */
   warning?: string;
+}
+
+// ───────────────────────── org secrets ─────────────────────────
+//
+// A secret is an org-scoped credential the sandbox NEVER holds. There is no
+// env var, no file and no placeholder inside the guest. The host's egress
+// proxy writes the value into the request headers named in `headers`, on
+// HTTPS only, for the exact hostnames in `allow`, on its way out.
+//
+// Two consequences the types above cannot express, so read them here:
+//   * `allow` IS the security boundary. A sandbox can spend the credential
+//     against any host on that list without limit. A host it can write to and
+//     read back from is equivalent to publishing the credential.
+//   * The value is never returned by any endpoint at any scope. Nothing on
+//     this client can hand it back — see toSecret().
+
+/** What the proxy does when the credential's own bytes appear in a response
+ *  on the way back to the guest. `block` (the default) kills the response;
+ *  `redact` replaces the bytes, which leaks their length. Both are tripwires
+ *  for an origin that echoes by accident, not defences against a hostile one. */
+export type SecretOnEcho = 'block' | 'redact';
+
+export interface SecretSpec {
+  /** Org-unique label: lowercase, starts with a letter, ≤64 chars. */
+  name:         string;
+  /** The credential. Sent once, on this call, and never returned by anything. */
+  value:        string;
+  description?: string;
+  /** EXACT hostnames the value may be spent against. No wildcards — `*.x.com`
+   *  is refused client-side and server-side. Required and non-empty: a secret
+   *  with no destination can never be spent. */
+  allow:        string[];
+  /** Request headers the proxy may write the value into (e.g. `authorization`).
+   *  Required and non-empty. Header names only — there is no body or query
+   *  substitution. */
+  headers:      string[];
+  on_echo?:     SecretOnEcho;
+}
+
+/** PATCH body. `value` is deliberately absent: a new value is a rotation
+ *  (`rotate()`), which keeps the placeholder stable. */
+export interface SecretPatch {
+  /** Rename. Org-unique, same rules as `SecretSpec.name`. Metadata only — a
+   *  rename does not reseal the value or bump the generation. */
+  name?:        string;
+  description?: string;
+  allow?:       string[];
+  headers?:     string[];
+  on_echo?:     SecretOnEcho;
+}
+
+/** Metadata for one secret. There is no `value` field on this type, on the
+ *  wire, or anywhere else. */
+export interface Secret {
+  id:           string;
+  name:         string;
+  description:  string | null;
+  /** Version counter. A rotation or a routing edit bumps it; never reused. */
+  current_gen:  number;
+  allow:        string[];
+  headers:      string[];
+  on_echo:      SecretOnEcho;
+  created_at:   string | null;
+  created_by:   string | null;
+  last_used_at: string | null;
+}
+
+/** GET /v1/secrets/:id — metadata plus this secret's live bindings. */
+export interface SecretDetail extends Secret {
+  bindings: SecretBinding[];
+}
+
+/** "This sandbox may spend this secret." The binding's placeholder is not
+ *  part of this shape — the API never returns it and nothing outside the
+ *  control plane and the host proxy has a use for it. */
+export interface SecretBinding {
+  id:         string;
+  sandbox_id: string;
+  secret_id:  string;
+  /** The key this binding is addressed by — `detach(alias)` takes it. */
+  alias:      string;
+  /** The same value as `alias`, always. The spelling that shipped first; both
+   *  are returned by every endpoint and neither is going away. */
+  env_name:   string;
+  /** Request header this binding lands in, once the derive has placed it.
+   *  null when the host has not resolved one yet. */
+  header:     string | null;
+  created_at: string | null;
+  revoked_at: string | null;
+  /** Set by `unbind()` when the revoke SUCCEEDED but the host refused the
+   *  updated egress policy. The credential is gone either way; the dead
+   *  transform rule that stays behind makes every request from that sandbox to
+   *  the allowed hostname fail CLOSED (503) until the policy is re-applied.
+   *  Surface it — an unbind that returns this is not a clean success. */
+  warning?:   string;
+}
+
+export interface SecretPage {
+  items:  Secret[];
+  /** Total live secrets in the org, when the API reports one. */
+  total:  number | null;
+  /** Pass back as `cursor` for the next page; null on the last page. */
+  cursor: string | null;
+}
+
+export interface SecretDeleted {
+  id: string;
+  name: string;
+  deleted: boolean;
+  /** True when the ciphertext was erased, not merely flagged deleted. */
+  value_erased: boolean;
+}
+
+// ─────────────────── secrets attached to one sandbox ───────────────────
+//
+// The other half of the question: not "what credentials does my org have"
+// but "what can THIS box spend, and is it live yet". Attach at create
+// (`SandboxSpec.secrets`), replace declaratively (`sbx.secrets.set`), read
+// back (`sbx.secrets.list`).
+
+/** One requested attachment. A bare string is the common case and means "this
+ *  secret, under its own name, in whichever header it permits" — it is read as
+ *  a secret id (`sec_…`) OR a secret name.
+ *
+ *  The object form exists for the two things that cannot be defaulted: a second
+ *  key for the same secret (`alias`), and an explicit destination when two
+ *  secrets compete for one header on one host (`header`). */
+export type SecretAttach = string | {
+  /** Secret id (`sec_…`) or name. */
+  secret:  string;
+  /** Key this binding is addressed by. Defaults to the secret's own name.
+   *  `^[A-Za-z_][A-Za-z0-9_-]{0,63}$` — and NOT an env var: nothing of this
+   *  name exists in the guest. */
+  alias?:  string;
+  /** Which of the secret's own `headers[]` the value is written into. Must be
+   *  one of them; anything else is refused (the ciphertext does not authorize
+   *  a header outside that list). */
+  header?: string;
+};
+
+/** Is this credential in force on the datapath, on its way, or not going to be?
+ *
+ *  `armed`       the host has the credential and the sandbox is up. The only
+ *                value that means "spend it".
+ *  `arming`      consistent, but the datapath has not caught up (still booting,
+ *                or the ~15 s lease cycle has not run). Retry; do not
+ *                reconfigure.
+ *  `unavailable` waiting will not help: the secret was deleted, the header it
+ *                needs is taken, or this sandbox's egress policy cannot carry a
+ *                credential at all. Something has to change first. */
+export type SecretBindingState = 'armed' | 'arming' | 'unavailable';
+
+/** One credential attached to one sandbox. No value, no placeholder, ever —
+ *  not on this type, not on the wire. */
+export interface AttachedSecret {
+  binding_id:  string;
+  secret_id:   string;
+  /** null when the secret was deleted out from under the binding. */
+  secret_name: string | null;
+  alias:       string;
+  /** Always equal to `alias` (see SecretBinding). */
+  env_name:    string;
+  /** Exact hostnames this credential may be spent against. */
+  hosts:       string[];
+  /** Header the derive actually placed it in — the outcome, not the request. */
+  header:      string | null;
+  on_echo:     SecretOnEcho | null;
+  gen:         number | null;
+  state:       SecretBindingState;
+}
+
+/** GET/PUT/DELETE `/v1/sandboxes/:id/secrets`, and the `secrets` block folded
+ *  into a create that carried `secrets:`. */
+export interface SandboxSecrets {
+  sandbox_id:   string;
+  /** What the control plane wants the host to carry. */
+  epoch:        number;
+  /** What the host last leased. `leased_epoch >= epoch` on a running box is
+   *  what makes a binding `armed`. */
+  leased_epoch: number;
+  /** Worst case over `secrets[]`. No bindings is `armed`: the datapath carries
+   *  exactly what it should, which is nothing. */
+  state:        SecretBindingState;
+  /** Present when this sandbox's egress policy cannot carry a credential at
+   *  all — each entry names a rule the policy is missing. */
+  policy_blocked?: string[];
+  /** What the bindings ADD to this sandbox's egress. None of it is stored: it
+   *  is recomputed from the bindings on every push, so a hostname reachable
+   *  BECAUSE of a credential is visible as such. */
+  implied_egress: {
+    domains: string[];
+    /** host → the header names written on requests to it. */
+    rules:   Record<string, string[]>;
+    proxy:   boolean;
+  };
+  secrets: AttachedSecret[];
+  /** `detach()` only, and only when the revoke landed but the host refused the
+   *  re-pushed egress policy — same meaning as `SecretBinding.warning`. */
+  warning?: string;
+}
+
+/** Refuse a wildcard before it reaches the wire. The API refuses it too; doing
+ *  it here means the error names the real problem at the call site. A wildcard
+ *  hands the holder every subdomain, including ones an attacker can register
+ *  or write to, which collapses the boundary the allowlist exists to draw. */
+function checkAllow(allow: string[]): string[] {
+  if (!Array.isArray(allow) || allow.length === 0) {
+    throw new PlatinumError(0, undefined, 'secrets: allow must name at least one exact hostname', 'invalid_allow');
+  }
+  for (const entry of allow) {
+    if (typeof entry === 'string' && entry.includes('*')) {
+      throw new PlatinumError(0, undefined,
+        `secrets: wildcard allow entry ${JSON.stringify(entry)} is not permitted — list exact hostnames`,
+        'wildcard_allow_forbidden');
+    }
+  }
+  return allow;
+}
+
+// Explicit projections, mirroring the API's own rule: a raw response body is
+// never handed back to the caller. If a future server (or a proxy in the
+// middle) ever put a `value` in a secrets response, it would stop here rather
+// than land in a caller's log line. The cost is that a genuinely new metadata
+// field needs an SDK bump to become visible.
+const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+const strOrNull = (v: unknown): string | null => (typeof v === 'string' ? v : null);
+const strList = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+
+function toSecret(raw: unknown): Secret {
+  const r = (raw ?? {}) as Record<string, unknown>;
+  return {
+    id:           str(r.id),
+    name:         str(r.name),
+    description:  strOrNull(r.description),
+    current_gen:  typeof r.current_gen === 'number' ? r.current_gen : 0,
+    allow:        strList(r.allow),
+    headers:      strList(r.headers),
+    on_echo:      r.on_echo === 'redact' ? 'redact' : 'block',
+    created_at:   strOrNull(r.created_at),
+    created_by:   strOrNull(r.created_by),
+    last_used_at: strOrNull(r.last_used_at),
+  };
+}
+
+function toBinding(raw: unknown): SecretBinding {
+  const r = (raw ?? {}) as Record<string, unknown>;
+  // `alias` and `env_name` are one field with two spellings and the API returns
+  // both. Each falls back to the other so this stays right against a control
+  // plane that only knows one of them.
+  const alias = str(r.alias) || str(r.env_name);
+  return {
+    id:         str(r.id),
+    sandbox_id: str(r.sandbox_id),
+    secret_id:  str(r.secret_id),
+    alias,
+    env_name:   alias,
+    header:     strOrNull(r.header),
+    created_at: strOrNull(r.created_at),
+    revoked_at: strOrNull(r.revoked_at),
+    // Carried through, not dropped: this is the ONLY signal that the datapath
+    // was left failing closed. Absent on a clean call, so the key stays off the
+    // object rather than becoming an empty string nobody checks.
+    ...(typeof r.warning === 'string' && r.warning !== '' ? { warning: r.warning } : {}),
+  };
+}
+
+/** Encode an id into one path segment. A malformed id then 404s instead of
+ *  reaching a different route — and the scope gate refuses `%` outright, so a
+ *  smuggled path can never be graded as a weaker scope than it deserves. */
+function secretPath(id: string): string {
+  return encodeURIComponent(String(id ?? ''));
+}
+
+/** Normalize one attach entry into the wire shape. A string passes straight
+ *  through (the API reads it as an id or a name); an object is rebuilt key by
+ *  key so a stray field cannot ride along into the request. */
+export function serializeSecretAttach(entry: SecretAttach): unknown {
+  if (typeof entry === 'string') return entry;
+  const e = (entry ?? {}) as { secret?: string; alias?: string; header?: string };
+  const out: Record<string, unknown> = { secret: e.secret };
+  if (e.alias !== undefined) out.alias = e.alias;
+  if (e.header !== undefined) out.header = e.header;
+  return out;
+}
+
+const serializeAttachList = (list: readonly SecretAttach[] | undefined): unknown[] | undefined =>
+  (list === undefined ? undefined : list.map(serializeSecretAttach));
+
+function toAttachedSecret(raw: unknown): AttachedSecret {
+  const r = (raw ?? {}) as Record<string, unknown>;
+  const alias = str(r.alias) || str(r.env_name);
+  const state = r.state === 'armed' || r.state === 'arming' ? r.state : 'unavailable';
+  return {
+    binding_id:  str(r.binding_id),
+    secret_id:   str(r.secret_id),
+    secret_name: strOrNull(r.secret_name),
+    alias,
+    env_name:    alias,
+    hosts:       strList(r.hosts),
+    header:      strOrNull(r.header),
+    on_echo:     r.on_echo === 'redact' ? 'redact' : (r.on_echo === 'block' ? 'block' : null),
+    gen:         typeof r.gen === 'number' ? r.gen : null,
+    state,
+  };
+}
+
+/** Same explicit-projection rule as toSecret(): nothing the client did not ask
+ *  for reaches the caller. There is no value and no placeholder in this
+ *  response — that is a property of the endpoint, and this keeps it a property
+ *  of the client too. */
+export function toSandboxSecrets(raw: unknown): SandboxSecrets {
+  const r = (raw ?? {}) as Record<string, unknown>;
+  const eg = (r.implied_egress ?? {}) as Record<string, unknown>;
+  const rules: Record<string, string[]> = {};
+  if (eg.rules && typeof eg.rules === 'object') {
+    for (const [host, names] of Object.entries(eg.rules as Record<string, unknown>)) {
+      rules[host] = strList(names);
+    }
+  }
+  const items = Array.isArray(r.secrets) ? r.secrets.map(toAttachedSecret) : [];
+  const state = r.state === 'armed' || r.state === 'arming' ? r.state : 'unavailable';
+  return {
+    sandbox_id:   str(r.sandbox_id),
+    epoch:        typeof r.epoch === 'number' ? r.epoch : 0,
+    leased_epoch: typeof r.leased_epoch === 'number' ? r.leased_epoch : 0,
+    state,
+    ...(Array.isArray(r.policy_blocked) && r.policy_blocked.length
+      ? { policy_blocked: strList(r.policy_blocked) } : {}),
+    implied_egress: {
+      domains: strList(eg.domains),
+      rules,
+      proxy:   eg.proxy === true,
+    },
+    secrets: items,
+    // Carried through for the same reason unbind's is: it is the only signal
+    // that the datapath was left failing closed.
+    ...(typeof r.warning === 'string' && r.warning !== '' ? { warning: r.warning } : {}),
+  };
+}
+
+function toSecretPage(raw: unknown): SecretPage {
+  const r = (raw ?? {}) as Record<string, unknown>;
+  // `items`/`total`/`cursor` is what the API answers and what the spec
+  // documents. `rows`/`next_cursor` is accepted as a legacy alias so an older
+  // control plane (or a rename on either side) is not an outage.
+  const rows = Array.isArray(r.items) ? r.items : (Array.isArray(r.rows) ? r.rows : []);
+  const cursor = r.cursor ?? r.next_cursor;
+  return {
+    items:  rows.map(toSecret),
+    total:  typeof r.total === 'number' ? r.total : null,
+    cursor: typeof cursor === 'string' && cursor !== '' ? cursor : null,
+  };
 }
 
 export interface SandboxState {
@@ -294,6 +692,8 @@ export interface SandboxMetrics {
   ts: string;
   state: string;
   cpu_count: number;
+  /** The sandbox's configured (guest) RAM. This is the SPEC value — it is the
+   *  denominator for what you asked for, NOT for `mem_used_mb`. */
   mem_total_mb: number;
   disk_total_gb: number;
   gpus?: number;
@@ -303,7 +703,18 @@ export interface SandboxMetrics {
   age_seconds: number;
   /** null until the first heartbeat sample lands (~30 s after start) or when stale. */
   cpu_pct: number | null;
+  /** Host cgroup `memory.current` for the VM's scope, in MiB — the memory the
+   *  hypervisor process is charged for, which INCLUDES host page cache from the
+   *  guest's disk I/O. It is therefore routinely larger than what the guest
+   *  reports for itself, and can exceed `mem_total_mb`.
+   *
+   *  Divide by `mem_limit_mb`, not by `mem_total_mb`: those two are the same
+   *  accounting domain and the kernel guarantees the ratio stays ≤ 100%. */
   mem_used_mb: number | null;
+  /** Host cgroup `memory.max` for the same scope, in MiB — the ceiling the
+   *  kernel throttles and OOM-kills against. null when the sandbox's host agent
+   *  predates this field. */
+  mem_limit_mb: number | null;
   disk_used_mb: number | null;
 }
 
@@ -484,6 +895,10 @@ export class Platinum {
       // open sandbox while believing it was locked down, so this conversion is
       // never optional.
       if (spec.network) body.network = serializeNetwork(spec.network);
+      // Rebuilt entry by entry rather than passed through, for the same reason
+      // the network config is: the object form has exactly three keys and a
+      // typo'd fourth silently attaching nothing is worse than a 400.
+      if (spec.secrets) body.secrets = serializeAttachList(spec.secrets);
       const wait = opts?.waitForRunning || opts?.waitTimeoutMs;
       const query = wait
         ? { wait_for_state: 'running', wait_timeout_ms: opts?.waitTimeoutMs ?? 60_000 }
@@ -610,6 +1025,136 @@ export class Platinum {
       this.request('POST', `/v1/volumes/${id}/detach`, {}),
   };
 
+  /**
+   * Org secrets — a credential the sandbox can spend but never holds.
+   *
+   * The value goes in once and is never returned by any call at any scope.
+   * The host's egress proxy writes it into the headers named in `headers`,
+   * over HTTPS only, for the exact hostnames in `allow`. Plain HTTP is
+   * refused, not passed through unarmed.
+   *
+   *     const s = await client.secrets.create({
+   *       name: 'search-api', value: 'Bearer ' + process.env.SEARCH_API_KEY!,
+   *       allow: ['api.example.com'], headers: ['authorization'],
+   *     });
+   *     // attach at create — the egress it needs is derived and applied
+   *     // before the VM boots:
+   *     const sbx = await client.sandboxes.create({ template: 'pt-base', secrets: [s.name] });
+   *     // …or afterwards, declaratively:  await sbx.secrets.set([s.name]);
+   *
+   * Store the FINISHED header value, scheme prefix and all: the proxy writes
+   * `value` into the header verbatim. `authorization` wants `Bearer sk_…`;
+   * `x-api-key` wants the bare key.
+   *
+   * `allow` IS the security boundary: a sandbox can spend the credential
+   * against any host on that list, so only list hosts that consume it. See
+   * the secrets guide in the docs before widening one.
+   *
+   * Scopes: `secrets:read` on the reads, `secrets:write` on create/rotate/
+   * delete, `secrets:use` on bind/unbind. Editing `allow`/`headers`/`on_echo`
+   * needs write AND use — widening an allowlist is disclosure.
+   */
+  readonly secrets = {
+    /** POST /v1/secrets — store a credential. Returns metadata, never the value. */
+    create: async (spec: SecretSpec): Promise<Secret> => {
+      const body: Record<string, unknown> = {
+        name:    spec.name,
+        value:   spec.value,
+        allow:   checkAllow(spec.allow),
+        headers: spec.headers,
+      };
+      if (spec.description !== undefined) body.description = spec.description;
+      if (spec.on_echo !== undefined) body.on_echo = spec.on_echo;
+      return toSecret(await this.request('POST', '/v1/secrets', body));
+    },
+    /** GET /v1/secrets — one cursor page. Pass the returned `cursor` back for
+     *  the next one; a null cursor is the last page. */
+    list: async (opts?: { limit?: number; cursor?: string }): Promise<SecretPage> =>
+      toSecretPage(await this.request('GET', '/v1/secrets', undefined,
+        { query: { limit: opts?.limit, cursor: opts?.cursor } })),
+    /** GET /v1/secrets/:id — metadata plus this secret's live bindings. */
+    get: async (id: string): Promise<SecretDetail> => {
+      const raw = await this.request<Record<string, unknown>>('GET', `/v1/secrets/${secretPath(id)}`);
+      const bindings = Array.isArray(raw?.bindings) ? raw.bindings.map(toBinding) : [];
+      return { ...toSecret(raw), bindings };
+    },
+    /** PATCH /v1/secrets/:id — rename, edit the description, or change the
+     *  routing decision. Editing `allow`/`headers`/`on_echo` reseals the value
+     *  at a new generation and needs `secrets:use` on top of `secrets:write`;
+     *  `name`/`description` are plain metadata and need neither. */
+    update: async (id: string, patch: SecretPatch): Promise<Secret> => {
+      const body: Record<string, unknown> = {};
+      if (patch.name !== undefined) body.name = patch.name;
+      if (patch.description !== undefined) body.description = patch.description;
+      if (patch.allow !== undefined) body.allow = checkAllow(patch.allow);
+      if (patch.headers !== undefined) body.headers = patch.headers;
+      if (patch.on_echo !== undefined) body.on_echo = patch.on_echo;
+      return toSecret(await this.request('PATCH', `/v1/secrets/${secretPath(id)}`, body));
+    },
+    /** POST /v1/secrets/:id/versions — store a new value at gen+1. Bindings and
+     *  their placeholders are untouched, so every bound sandbox picks the new
+     *  value up without being recreated. */
+    rotate: async (id: string, value: string): Promise<Secret> =>
+      toSecret(await this.request('POST', `/v1/secrets/${secretPath(id)}/versions`, { value })),
+    /** DELETE /v1/secrets/:id — revoke every binding and erase the ciphertext. */
+    delete: async (id: string): Promise<SecretDeleted> => {
+      const r = await this.request<Record<string, unknown>>('DELETE', `/v1/secrets/${secretPath(id)}`);
+      return {
+        id: str(r?.id) || id, name: str(r?.name),
+        deleted: r?.deleted !== false, value_erased: r?.value_erased === true,
+      };
+    },
+    /** POST /v1/secrets/bindings — let one sandbox spend one secret. `secret`
+     *  is the secret's id or its name. Needs `secrets:use`.
+     *
+     *  Imperative, and keyed on a binding id you then have to keep. For a set
+     *  you can re-send — a deploy, a redeploy — prefer `sbx.secrets.set()`,
+     *  which diffs against what is attached and leaves unchanged entries alone.
+     *
+     *      await client.secrets.bind({ sandbox_id: sbx.id, secret: 'search-api', alias: 'search-api' });
+     */
+    bind: async (spec: {
+      sandbox_id: string;
+      secret: string;
+      /** Key this binding is addressed by. Give one of `alias` / `env_name`. */
+      alias?: string;
+      /** @deprecated The pre-`alias` spelling of the same field. Still accepted
+       *  everywhere, permanently — but new code should say `alias`. */
+      env_name?: string;
+    }): Promise<SecretBinding> => {
+      const alias = spec.alias ?? spec.env_name;
+      if (alias === undefined || alias === '') {
+        throw new PlatinumError(0, undefined,
+          'secrets.bind: give an alias — the key this binding is addressed by (e.g. { alias: "search-api" })',
+          'alias_required');
+      }
+      // Two spellings that DISAGREE is a mistake with two intentions in it, and
+      // honouring one silently attaches the credential under a key the caller
+      // will then fail to find. The API refuses it the same way.
+      if (spec.alias !== undefined && spec.env_name !== undefined && spec.alias !== spec.env_name) {
+        throw new PlatinumError(0, undefined,
+          'secrets.bind: alias and env_name are the same field and were given different values — send one of them',
+          'alias_conflict');
+      }
+      // BOTH spellings on the wire, always equal: the API reads either and
+      // refuses only a disagreement, so this one body is understood by a
+      // control plane that knows `alias` and by one that only knows `env_name`.
+      return toBinding(await this.request('POST', '/v1/secrets/bindings', {
+        sandbox_id: spec.sandbox_id, secret: spec.secret, alias, env_name: alias,
+      }));
+    },
+    /** DELETE /v1/secrets/bindings/:id — revoke one binding. The host zeroizes
+     *  the credential on its next lease.
+     *
+     *  CHECK `.warning` ON THE RESULT. It is set when the revoke landed but the
+     *  host rejected the re-pushed egress policy: the sandbox's requests to the
+     *  allowed hostname then fail closed until the policy is re-applied
+     *  (`sandboxes.setEgressPolicy` / a restart). A truthy `warning` means the
+     *  unbind was NOT a clean success. */
+    unbind: async (bindingId: string): Promise<SecretBinding> =>
+      toBinding(await this.request('DELETE', `/v1/secrets/bindings/${secretPath(bindingId)}`)),
+  };
+
   readonly regions = {
     /** GET /v1/regions — regions with at least one ready host. */
     list: async (): Promise<RegionInfo[]> => this.request('GET', '/v1/regions'),
@@ -701,10 +1246,18 @@ export class Sandbox {
   async pause():    Promise<void> { await this.client.request('POST', `/v1/sandboxes/${this.id}/pause`, {}); }
   async resume():   Promise<void> { await this.client.request('POST', `/v1/sandboxes/${this.id}/resume`, {}); }
   async fork():     Promise<ForkResult> { return this.client.request('POST', `/v1/sandboxes/${this.id}/fork`, {}); }
-  /** Take a disk+memory snapshot. Optional scrub flags wipe secrets before
-   *  the memory image is taken (useful when the snapshot will be shared).
-   *  Note: snapshots capture DISK state — tmpfs paths like /tmp do not
-   *  survive into clones/restores. */
+  /** Take a DISK snapshot. Optional scrub flags wipe secrets before the disk
+   *  image is taken (useful when the snapshot will be shared).
+   *
+   *  Snapshots capture disk state only. RAM and running processes are NOT
+   *  captured, so `clone()`/`restore()` cold-boot the snapshot disk and tmpfs
+   *  paths like /tmp come back empty. Memory state is preserved only across
+   *  `stop()`/`start()` (and their `pause()`/`resume()` aliases).
+   *
+   *  Even on that memory-preserving path, a nested hypervisor running inside
+   *  the sandbox (qemu/KVM, an Android emulator) must be cold-restarted after
+   *  a resume: its guest CPU state is not part of what gets restored, and
+   *  process-bound transports such as ADB will not recover on their own. */
   async snapshot(opts?: { scrub_env?: string[]; clear_tmp?: boolean; clear_ssh_keys?: boolean }): Promise<SnapshotResult> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/snapshot`, opts ?? {});
   }
@@ -875,6 +1428,51 @@ export class Sandbox {
   async addSshKeys(keys: string[]): Promise<{ ok: boolean; count: number }> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/ssh-keys`, { keys });
   }
+
+  // ── org secrets attached to THIS sandbox ──
+  //
+  // `client.secrets` is the org's credential inventory; this is the wiring on
+  // one box. Both are live and neither replaces the other — bind()/unbind()
+  // are keyed on a binding id, these are keyed on the alias you chose.
+  readonly secrets = {
+    /** GET /:id/secrets — what this box can spend, and whether it is live yet.
+     *
+     *  Descriptors only: no value, no placeholder, not even a redaction marker
+     *  standing in for one. Readable with a `sandbox:<id>` key, so an agent
+     *  INSIDE the box can find out whether its credential is armed and for
+     *  which host — the alternative is debugging a 503 with no information.
+     *
+     *      const s = await sbx.secrets.list();
+     *      if (s.state !== 'armed') …   // 'arming' → retry; 'unavailable' → fix something
+     */
+    list: async (): Promise<SandboxSecrets> =>
+      toSandboxSecrets(await this.client.request('GET', `/v1/sandboxes/${this.id}/secrets`)),
+
+    /** PUT /:id/secrets — make the attached set be EXACTLY this.
+     *
+     *  Declarative, so re-sending an unchanged set is genuinely a no-op: the
+     *  diff is computed on (secret, alias, header) server-side, in one
+     *  transaction, and an entry that did not change keeps its row rather than
+     *  being re-minted — which would disarm and re-arm every credential on the
+     *  box on every deploy. `set([])` detaches everything.
+     *
+     *      await sbx.secrets.set(['search-api', { secret: 'openai', header: 'authorization' }]);
+     *
+     *  Needs `secrets:use`; a `sandbox:<id>` key cannot do this, which is what
+     *  stops a box arming itself. */
+    set: async (secrets: readonly SecretAttach[]): Promise<SandboxSecrets> =>
+      toSandboxSecrets(await this.client.request('PUT', `/v1/sandboxes/${this.id}/secrets`,
+        { secrets: serializeAttachList(secrets) ?? [] })),
+
+    /** DELETE /:id/secrets/:alias — drop one, by the key you gave it.
+     *
+     *  CHECK `.warning` ON THE RESULT, exactly as with `secrets.unbind()`: the
+     *  revoke always lands, but a host that refuses the re-pushed egress policy
+     *  leaves this sandbox's requests to that hostname failing CLOSED. */
+    detach: async (alias: string): Promise<SandboxSecrets> =>
+      toSandboxSecrets(await this.client.request(
+        'DELETE', `/v1/sandboxes/${this.id}/secrets/${encodeURIComponent(String(alias ?? ''))}`)),
+  };
 
   // ── observability ──
   /** GET /:id/metrics — allocated resources + live cpu/mem/disk utilisation

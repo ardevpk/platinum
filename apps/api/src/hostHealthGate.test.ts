@@ -20,8 +20,16 @@ test('scheduler hostHealthGate refuses on disk + load + cordon (not just cpu%)',
   expect(s).toContain('fsAvailBytes');    // … computed (1 - fsAvail/fsTotal)×100
   expect(s).toContain('fsTotalBytes');    // … NOT a usedPct field (that's vmDisk)
   expect(s).toContain('90');              // … at the 90% hard-floor (raw literal)
-  expect(s).toContain('loadAvg1');        // load saturation …
-  expect(s).toContain('cpu_total');       // … per-core (loadAvg1 / cpu_total)
+  expect(s).toContain("'load1'");         // load saturation …
+  expect(s).toContain('cpu_total');       // … per-core (load1 / cpu_total)
+  // This assertion used to read toContain('loadAvg1') — and THAT IS WHY THE BUG
+  // SURVIVED. Nothing writes `loadAvg1`; api/hosts.ts writes `md.load1` from the
+  // heartbeat's loadAvg1 FIELD, and /metrics + the admin panel both read
+  // `load1`. So COALESCE(NULL, 0) made the predicate unconditionally true and
+  // the gate never once refused a placement — while this test happily fenced the
+  // wrong key in place. Verified on prod 2026-08-03: load1 populated on all
+  // three hosts, loadAvg1 NULL on all three.
+  expect(s).not.toContain('loadAvg1');
   expect(s).toContain('cordoned');        // reconciler cordon flag excluded
   // Fail-OPEN on the new signals: a missing metric COALESCEs to a passing value,
   // so a metadata gap can never refuse the whole fleet (0 <= 90, 0 <= load cap).
@@ -75,19 +83,60 @@ test('reconciler cordon: symptom-based, metadata-flag (not drain), self-healing'
   const SRC = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
   const i = SRC.indexOf('Host CORDON');
   expect(i, 'cordon step present in cycle()').toBeGreaterThan(-1);
-  // Bound the slice to exactly the cordon step (it ends where the backup step
-  // begins) so we don't read the auto-drain step's `SET state='draining'`.
-  const end = SRC.indexOf('3.6) Continuous backup', i);
-  const seg = SRC.slice(i, end > i ? end : i + 3800);
+  // Bound the slice to exactly the SYMPTOM-BASED cordon step. It ends where the
+  // hardware-reset containment (§1.6b) begins — that step deliberately DOES
+  // drain, and conflating the two is the whole point of this boundary.
+  const hwReset = SRC.indexOf('1.6b) HARDWARE-RESET CONTAINMENT', i);
+  const backup = SRC.indexOf('3.6) Continuous backup', i);
+  const end = [hwReset, backup].filter((x) => x > i).sort((a, b) => a - b)[0] ?? i + 3800;
+  const seg = SRC.slice(i, end);
   // slow-boot symptom: ≥2 sandboxes stuck starting/provisioning with no ip past 90s
   expect(seg).toContain("s.state IN ('starting','provisioning')");
   expect(seg).toContain('internal_ip IS NULL');
   expect(/stuck_boots >= 2 OR[\s\S]*disk_pct > 90/.test(seg)).toBe(true);
-  // cordon = a metadata flag, NOT a drain (draining would cold-migrate → MORE load)
+  // A SYMPTOM cordon is a metadata flag, NOT a drain: slow boots and disk
+  // pressure mean the host is already struggling, and cold-migrating off it
+  // would add MORE load to the thing that is failing. It also self-heals, so
+  // draining would thrash.
+  //
+  // The hardware-reset cordon (§1.6b) is the deliberate exception and lives
+  // outside this slice: a host throwing uncorrected CPU cache errors is not
+  // busy, it is dying — evacuating its stopped sandboxes is the entire point,
+  // and that cordon is sticky rather than self-healing.
   expect(seg).toContain("'cordoned', 'true'");
   expect(seg.includes("SET state = 'draining'")).toBe(false);
   // hysteresis: only uncordon well under the threshold so it can't flap
   expect(/disk_pct < 82/.test(seg)).toBe(true);
   expect(seg).toContain("'slow_boot_cordon'");
   expect(seg).toContain("'host_uncordoned'");
+});
+
+// The gate reads a metadata key that something else has to WRITE. Nothing in the
+// type system connects those two, which is exactly how they drifted for months.
+// Pin the contract: whatever key the gate reads must be the key the heartbeat
+// handler writes.
+test('the load key the gate reads is the key the heartbeat writes', () => {
+  const gate = render(hostHealthGate());
+  const hostsSrc = readFileSync(join(import.meta.dir, 'api', 'hosts.ts'), 'utf8');
+  const readKey = gate.match(/metadata->>'([a-zA-Z0-9_]*load[a-zA-Z0-9_]*)'/i)?.[1];
+  expect(readKey).toBeTruthy();
+  // The writer assigns `md.<key> = ...` in the heartbeat handler.
+  expect(hostsSrc).toContain(`md.${readKey}`);
+});
+
+// The counterpart to the assertion above: hardware-reset containment MUST drain,
+// and must NOT be self-healing. Pinned because the two cordons look alike and a
+// well-meaning cleanup could collapse them into one.
+test('hardware-reset containment drains, and its cordon is sticky', () => {
+  const SRC = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
+  const i = SRC.indexOf('1.6b) HARDWARE-RESET CONTAINMENT');
+  expect(i, 'hardware-reset containment present in cycle()').toBeGreaterThan(-1);
+  const seg = SRC.slice(i, i + 6000);
+  expect(seg).toContain('phantom_reaped');            // the crash signature
+  expect(seg).toContain("SET state = 'draining'");    // …does evacuate
+  expect(seg).toContain('healthy_peers');             // …but never to nowhere
+  expect(seg).toContain("'host_reset'");
+  // Sticky: the un-cordon sweep must refuse to clear it, like cgroup_isolation.
+  const uncordon = SRC.slice(SRC.indexOf('const uncordoned'), SRC.indexOf('const uncordoned') + 2000);
+  expect(uncordon).toContain("<> 'host_reset'");
 });

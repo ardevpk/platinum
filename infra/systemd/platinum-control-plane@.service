@@ -14,6 +14,15 @@ EnvironmentFile=/etc/platinum.env
 EnvironmentFile=-/etc/platinum/cp-%i.env
 WorkingDirectory=/opt/platinum/apps/api
 ExecStart=/root/.bun/bin/bun run src/server.ts
+# ── Plaintext-never-hits-disk ───────────────────────────────────────────────
+# This process decrypts stored secrets to seal them for a host, so plaintext
+# exists transiently in its memory. Both spill-to-disk paths are closed:
+#   LimitCORE=0     — no core dump on crash (it would contain every secret
+#                     decrypted since boot).
+#   MemorySwapMax=0 — plaintext pages are never written to swap. cgroup v2 only.
+# Both instances of the blue-green pair get this; each color is its own cgroup.
+LimitCORE=0
+MemorySwapMax=0
 # Graceful drain: server.ts traps SIGTERM (503 + Retry-After, finish in-flight,
 # close WS with 1012, exit). Give it room beyond the 30s drain before SIGKILL.
 KillSignal=SIGTERM
