@@ -63,7 +63,23 @@ func sleepBackoff(ctx context.Context, attempt int) error {
 // templates referencing the same SHA share one file here — that's the
 // per-host dedup win. The directory is created by infra/01-bootstrap.sh
 // (mkdir -p /var/platinum/data/cas-chunks); host-agent verifies on startup.
-const LocalChunkDir = "/var/platinum/data/cas-chunks"
+//
+// Derived from DATA_ROOT, which the systemd unit already documents as an
+// optional override. It used to be a hardcoded const while cmd/host-agent's
+// dataRoot honoured the env var, so a host with DATA_ROOT set put its VMs,
+// templates and snapshots in one place and its chunk cache in another. That
+// was always wrong (GC and disk accounting walked a directory the rest of the
+// agent wasn't using) and it became load-bearing with extent cloning: the
+// clone requires source and destination on the SAME filesystem, so a split
+// root makes every clone fail EXDEV and silently fall back to copying — the
+// feature would appear to work while doing nothing.
+var LocalChunkDir = func() string {
+	root := strings.TrimSpace(os.Getenv("DATA_ROOT"))
+	if root == "" {
+		root = "/var/platinum/data"
+	}
+	return path.Join(root, "cas-chunks")
+}()
 
 // LocalChunkPath returns the on-disk path for a chunk by sha. Mirrors
 // ChunkKey's two-char shard so directory entry counts stay bounded
