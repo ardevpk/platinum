@@ -117,6 +117,12 @@ const POLICIES: Record<string, OpPolicy> = {
   // walks the full cas-chunks store + fetches every live manifest from S3 —
   // multi-minute on a big host; one attempt (the daily sweep is the backstop).
   'template.evict':               { visibilityTimeoutS: 120,  maxAttempts: 2 },
+  // template.materialize pre-assembles a template rootfs so the FIRST create on
+  // a host doesn't pay for it inside a user's session (p50 11s, p95 13.6s). It
+  // reflink-assembles ~20k chunks and may pull from S3 on a cold host, so it
+  // gets a generous window; it is a pure no-op when the file already exists,
+  // which makes retries free.
+  'template.materialize':         { visibilityTimeoutS: 900,  maxAttempts: 2 },
   'cas.gc':                       { visibilityTimeoutS: 1800, maxAttempts: 1 },
 };
 
@@ -226,6 +232,7 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'template.patch':               'no-tap',
   'template.chunkify':            'no-tap',
   'template.evict':               'no-tap',
+  'template.materialize':         'no-tap',
   'template.drop_snapshot':       'no-tap',
   'template.boot_test':           'no-tap',
   'cas.gc':                       'no-tap',
@@ -245,6 +252,7 @@ import { ulid } from 'ulid';
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { hostCommands } from './db/schema';
+import { wakeHost } from './commandWake';
 import { egressPayload } from './api/network';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
 
@@ -337,5 +345,21 @@ export async function enqueueHostCommand(args: EnqueueArgs, tx?: any): Promise<s
     visibilityTimeoutS: args.visibilityTimeoutS ?? policy.visibilityTimeoutS,
     maxAttempts:        args.maxAttempts        ?? policy.maxAttempts,
   });
+  // Wake any host long-polling for work — but ONLY when the row is already VISIBLE to
+  // a reader. With no transaction the INSERT above autocommits, so a woken host will
+  // find it. Inside a caller's transaction the row stays invisible until COMMIT, and a
+  // wakeup fired here would be CONSUMED before the data exists: the waiter claims
+  // nothing, re-arms, and the now-committed command waits out a whole new window. That
+  // is a lost wakeup, not a late one, and it is the "random 30s create" failure shape
+  // this system has been bitten by before.
+  //
+  // So transactional callers own their own signal and must call wakeHost() AFTER the
+  // transaction commits. Five call sites do this today (sandbox create, seedBaker's
+  // builder spawn, and three reconciler paths); commandWakeCoverage.test.ts fails if a
+  // sixth appears without one.
+  //
+  // Fire-and-forget by construction (see commandWake.ts): the command is already
+  // durable, and a missed wakeup costs one wait window of latency, never a command.
+  if (!tx) wakeHost(args.hostId);
   return id;
 }

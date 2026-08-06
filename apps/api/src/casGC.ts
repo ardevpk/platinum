@@ -50,6 +50,7 @@
 
 import { sql } from './db/client';
 import { isLeader } from './leader';
+import { myDatacenters } from './regions';
 
 // Mirror the host GC's 24h, doubled for the S3 path because the stakes are
 // permanent loss rather than a re-fetch. No env knob — this is a safety floor,
@@ -96,24 +97,73 @@ function makeClient(cfg: S3Cfg): any {
   });
 }
 
-// The exact live-manifest set the host GC fetches via /internal/gc/chunk-
-// manifests, computed in-process here. Returns {bucket,key} pairs; bucket is
-// null for template manifests (→ default bucket).
-async function liveManifestKeys(): Promise<{ bucket: string | null; key: string }[]> {
+// THE live-manifest set, shared by both sweeps. This used to exist twice —
+// here and inline in the /internal/gc/chunk-manifests route — under a comment
+// asserting the two predicates were identical. They now differ on purpose, so
+// they get one definition rather than a comment promising they match.
+//
+// bucket is null for template manifests (→ default bucket).
+//
+// pinLocal answers "must a HOST keep these chunks on its disk?", and only the
+// host sweep reads it:
+//
+//   S3 sweep (below)      — ignores pinLocal and protects EVERY entry. S3 is
+//                           the backing store; a wrong delete is permanent
+//                           loss of a template or snapshot.
+//   host sweep (gc.go)    — keeps only pinLocal entries. Its chunk dir is a
+//                           cache in front of S3 (materialize.go: "correctness
+//                           comes from S3"), so a wrong delete is a re-fetch.
+//
+// ARCHIVED sandboxes are the one class with no local presence — archiving
+// uploads the chunks and deletes the VM dir. Pinning them locally anyway meant
+// archiving freed a VM dir and left the same bytes in cas-chunks forever:
+// 1976 GiB of a 5.57 TiB host, measured on prod node-1. Exactly 'archived' is
+// unpinned; 'archiving' is mid-upload and stays pinned.
+export type LiveManifest = { bucket: string | null; key: string; pinLocal: boolean };
+
+export async function liveManifestKeys(): Promise<LiveManifest[]> {
+  // Region-scoped. A template built in another region has its manifest in THAT
+  // region's bucket, so this CP can neither read it nor is it responsible for
+  // the chunks it references. Without this filter the sweep tries to fetch a
+  // US manifest key out of the EU bucket, 404s, and — being fail-closed —
+  // ABORTS THE ENTIRE FLEET-WIDE SWEEP, permanently, from the day the first US
+  // template exists. No-op today: regionScope() is `true` until PT_REGION is set.
+  // PT_REGION IS ALREADY SET in both prod and dev (eu-west), so this filter is
+  // ACTIVE — not dormant. It matches everything today only because every host
+  // and sandbox sits in an eu-west datacenter.
+  //
+  // A NULL or empty region MUST be treated as ours. This is a GC live set: an
+  // over-inclusive set merely fails to reclaim something, while an
+  // under-inclusive one DELETES DATA. `'' = ANY(ARRAY[...])` is false, so
+  // without this clause an unregioned row drops out of the live set and the S3
+  // sweep frees its chunks — permanently, because for an ARCHIVED sandbox S3 is
+  // the only copy.
+  //
+  // Not hypothetical: prod carries sbx_01KYK6HNFFXRJR0ZGWZY6XR26C, archived,
+  // region '', WITH snap refs. Caught before this shipped. Fail-open here is
+  // the same discipline the rest of the module already applies (the non-empty
+  // guard, the 48h safety window, the abort on any unreadable manifest).
+  const dcs = myDatacenters();
   const tpls = (await sql`
     SELECT manifest_s3_key AS key FROM templates
      WHERE manifest_s3_key IS NOT NULL AND state IN ('ready','building')
-       AND name NOT LIKE '%__deleted%'`) as any[];
+       AND name NOT LIKE '%__deleted%'
+       AND (${dcs === null} OR region IS NULL OR region = ''
+            OR region = ANY(${dcs ?? []}::text[]))`) as any[];
   const snaps = (await sql`
-    SELECT snap_refs_bucket AS bucket, snap_refs_rootfs_key AS rootfs, snap_refs_mem_key AS mem
+    SELECT snap_refs_bucket AS bucket, snap_refs_rootfs_key AS rootfs, snap_refs_mem_key AS mem,
+           (state <> 'archived') AS pin_local
       FROM sandboxes
      WHERE deleted_at IS NULL
-       AND (snap_refs_rootfs_key IS NOT NULL OR snap_refs_mem_key IS NOT NULL)`) as any[];
-  const out: { bucket: string | null; key: string }[] = [];
-  for (const t of tpls) out.push({ bucket: null, key: t.key });
+       AND (snap_refs_rootfs_key IS NOT NULL OR snap_refs_mem_key IS NOT NULL)
+       AND (${dcs === null} OR region IS NULL OR region = ''
+            OR region = ANY(${dcs ?? []}::text[]))`) as any[];
+  const out: LiveManifest[] = [];
+  for (const t of tpls) out.push({ bucket: null, key: t.key, pinLocal: true });
   for (const s of snaps) {
-    if (s.rootfs) out.push({ bucket: s.bucket ?? null, key: s.rootfs });
-    if (s.mem) out.push({ bucket: s.bucket ?? null, key: s.mem });
+    const pinLocal = s.pin_local !== false;
+    if (s.rootfs) out.push({ bucket: s.bucket ?? null, key: s.rootfs, pinLocal });
+    if (s.mem) out.push({ bucket: s.bucket ?? null, key: s.mem, pinLocal });
   }
   return out;
 }
@@ -165,11 +215,19 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
   const clientFor = (bucket: string | null): any =>
     !bucket || bucket === cfg.bucket ? defClient : makeClient({ ...cfg, bucket });
   for (const m of manifests) {
-    if (m.bucket && m.bucket !== cfg.bucket) otherBuckets.add(m.bucket);
+    // A manifest in ANOTHER region's bucket is not ours to read, and not ours
+    // to protect: with region-local storage its chunks live in that bucket too,
+    // so nothing it references can be in the prefix we delete from. Skip it and
+    // record the bucket. Previously we fetched it and a failure aborted the
+    // whole sweep — which is precisely how a second region would have silently
+    // stopped all garbage collection fleet-wide.
+    if (m.bucket && m.bucket !== cfg.bucket) { otherBuckets.add(m.bucket); continue; }
     let text: string;
     try {
       text = await clientFor(m.bucket).file(m.key).text();
     } catch (e: any) {
+      // A manifest in OUR OWN bucket that we cannot read still aborts: the live
+      // set would be incomplete and we would delete chunks that are in use.
       return { ...base, reason: `manifest fetch ${m.bucket ?? cfg.bucket}/${m.key} failed (abort, fail-closed): ${e?.message ?? e}`, ms: Date.now() - t0 };
     }
     let chunks: unknown;

@@ -129,6 +129,10 @@ const TIER_NUMERIC_FIELDS = new Set([
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
   'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb',
   'maxRetentionDays', 'auditMaxRows', 'auditMaxAgeDays',
+  // Without this, validateTiers/validateOrgOverrides accept a string or a
+  // boolean here, and orgTemplateSizeCapMb's Number() coercion turns `true`
+  // into a 1 MB cap that rejects every build the org attempts.
+  'maxTemplateSizeMb',
 ]);
 
 // Per-org feature gates that live in the SAME map and are booleans, not caps:
@@ -395,6 +399,14 @@ export const REGISTRY: Record<string, CfgDef> = {
   // the pool. orgMaxSandboxes() derives the display value from pool ÷ min.
   'limits.org_max_inflight':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_INFLIGHT ?? '10'),  min: 1, max: 1_000_000, category: 'limits', description: 'Default max in-flight (provisioning/starting) sandboxes per org — a burst/stampede guard on the create pipeline, NOT a resource cap (the pool governs total resources).' },
   'limits.org_max_templates': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TEMPLATES ?? '10'), min: 1, max: 1_000_000, category: 'limits', description: 'Default max base templates per org. Per-org overrides via limits.org_overrides.' },
+  // Max BUILT SIZE of one template rootfs, per org. Previously a hardcoded 20480
+  // constant in api/templates.ts, which meant an enterprise org building a large
+  // image got the same ceiling as a free workspace. Now resolved override > tier >
+  // this default, exactly like org_max_templates. Admins stay uncapped (maxSizeMb 0).
+  // Raising this raises the ext4 grow-to-fit ceiling of every sandbox built from the
+  // template, which is what the scheduler's disk over-provision guard reserves
+  // against — so tier increases here directly consume host disk headroom.
+  'limits.org_max_template_size_mb': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TEMPLATE_SIZE_MB ?? '20480'), min: 256, max: 512_000, category: 'limits', description: 'Default max built template size (MB) per org. Per-tier via limits.tiers[tier].maxTemplateSizeMb, per-org via limits.org_overrides[org].maxTemplateSizeMb. Admins are uncapped.' },
   // Per-SANDBOX SPEC ceilings — the max size ONE sandbox may be, resolved per-org
   // (override > tier > this default), enforced on create + resize (see orgSpecLimits).
   // Default = the FREE tier: an UNASSIGNED org (a new/personal workspace) is capped at
@@ -635,6 +647,7 @@ export const K = {
   BILL_STORAGE:     'flags.bill_storage',
   ORG_MAX_INFLIGHT: 'limits.org_max_inflight',
   ORG_MAX_TEMPLATES:'limits.org_max_templates',
+  ORG_MAX_TEMPLATE_SIZE_MB: 'limits.org_max_template_size_mb',
   ORG_MAX_CPU:      'limits.org_max_cpu',
   ORG_MAX_RAM_MB:   'limits.org_max_ram_mb',
   ORG_MAX_DISK_GB:  'limits.org_max_disk_gb',
@@ -923,6 +936,26 @@ export function orgSpecLimits(orgId: string): { maxCpu: number; maxRamMb: number
       return def[k];
     };
     return { maxCpu: pick('maxCpu'), maxRamMb: pick('maxRamMb'), maxDiskGb: pick('maxDiskGb') };
+  } catch { return def; }
+}
+
+// Max BUILT SIZE (MB) of a single template rootfs for an org. Same resolution as
+// orgSpecLimits(): explicit override > named tier > global default. Callers pass 0
+// for admins (uncapped) rather than calling this. Never throws — a malformed map or
+// tier yields the default, so a bad config can only ever fall back to the old
+// hardcoded 20480, never to "unlimited".
+export function orgTemplateSizeCapMb(orgId: string): number {
+  const def = cfgNumber(K.ORG_MAX_TEMPLATE_SIZE_MB);
+  try {
+    type OvEntry = { tier?: string; maxTemplateSizeMb?: number };
+    const o = resolveOrgEntry(orgId) as OvEntry | undefined;
+    if (!o) return def;
+    const explicit = Number(o.maxTemplateSizeMb);
+    if (Number.isFinite(explicit) && explicit > 0) return explicit;
+    const tiers = cfgJson<Record<string, OvEntry>>(K.TIERS) || {};
+    const fromTier = Number(o.tier && tiers[o.tier] ? tiers[o.tier].maxTemplateSizeMb : NaN);
+    if (Number.isFinite(fromTier) && fromTier > 0) return fromTier;
+    return def;
   } catch { return def; }
 }
 

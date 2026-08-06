@@ -64,8 +64,12 @@ var (
 	// 403 "host credential not authorized for this host id".
 	hostKey = envOr("PT_HOST_KEY", "")
 	hostID  = envOr("HOST_ID", "")
-	region  = envOr("REGION", "fr-par")
-	zone    = envOr("ZONE", "fr-par-2")
+	// NO DEFAULT, on purpose — see the fail-loud check at the top of main().
+	// A guessed region silently produces a snapshot-compat family that no peer
+	// shares, which reads as a perfectly healthy host that nothing can migrate
+	// to or from.
+	region = envOr("REGION", "")
+	zone   = envOr("ZONE", "")
 	// Snapshot-compatibility family. Computed once from /proc/cpuinfo +
 	// region (see family.go); never changes within a host-agent process
 	// lifetime. The empty-string default means "host predates this
@@ -570,6 +574,23 @@ func main() {
 			}
 			return
 		}
+	}
+	// A host may NOT guess where it is.
+	//
+	// region feeds the snapshot-compat family (vendor-microarch-region), which
+	// gates migration and cross-host restore. A wrong value is not a cosmetic
+	// mislabel: the host shares no family with its own rack-mates, so nothing
+	// can migrate to or from it and cross-host restores refuse — all while it
+	// looks perfectly healthy and keeps accepting work.
+	//
+	// This used to default to "fr-par"/"fr-par-2", a region this fleet does not
+	// have. PROD 2026-08-05: node-2's replacement came up in AMS-2 with REGION
+	// unset, registered as fr-par, and carried family amd-siena-fr-par while
+	// every peer carried amd-siena-eu-west. Nothing reported a problem. Refuse
+	// to start instead — install.sh already hard-requires PROVIDER_REGION for
+	// exactly this reason, and every host in the fleet sets both today.
+	if region == "" || zone == "" {
+		log.Fatalf("[host-agent] REGION and ZONE must be set in /etc/platinum/host.env (got REGION=%q ZONE=%q). They set hosts.region/zone and the snapshot-compat family; a guessed value silently mis-places workloads.", region, zone)
 	}
 	acquireSingletonLock()
 	// Process-wide memory hygiene, BEFORE anything else runs: PR_SET_DUMPABLE=0
@@ -1347,6 +1368,29 @@ func heartbeatLoop(ctx context.Context) {
 					"everDegraded": everDegraded,
 					"uncappedVMs":  uncapped,
 				}
+				// /dev POPULATION. One readdir; reported so the CP can cordon a
+				// host whose device tree has decayed.
+				//
+				// PROD 2026-08-06, node-4: /dev fell to TEN entries against 216 on
+				// its two healthy rack-mates. podman lost /dev/null mid-build
+				// ("open /dev/null: no such file or directory"), a customer's
+				// template build produced no output for 45 minutes and was
+				// terminalized, and systemctl failed so the host silently lost its
+				// cgroup isolation (vmSlice true→false). It kept serving and kept
+				// taking new work throughout.
+				//
+				// The existing capability guard could not see it: it probes TAP and
+				// kvm, and BOTH of those nodes get recreated on demand — /dev/null,
+				// /dev/kvm and /dev/net/tun all carried timestamps from minutes
+				// earlier. So the guard passed on a host that was 95% gone. The
+				// COUNT is what discriminates, and it is nearly free to collect.
+				//
+				// Reported raw, with no threshold here: the CP decides, so the
+				// judgement can be tuned without rolling the fleet. A CP that never
+				// sees this key must treat it as UNKNOWN, never as degraded.
+				if ents, err := os.ReadDir("/dev"); err == nil {
+					body["devEntries"] = len(ents)
+				}
 				// Snapshot-template inventory for the warm-pool provisioner.
 				// Without this, the CP can't tell whether a host has built
 				// e.g. warm-base-256 yet — it would enqueue restore_clone on
@@ -1450,14 +1494,18 @@ func heartbeatLoop(ctx context.Context) {
 					SandboxID       string `json:"sandboxId"`
 					CPUUsageUsec    int64  `json:"cpuUsageUsec"`
 					MemCurrentBytes int64  `json:"memCurrentBytes"`
+					// omitempty: an older CP ignores it, and a newer CP treats
+					// its absence as "unknown limit" — so host and CP can roll
+					// in either order.
+					MemLimitBytes int64 `json:"memLimitBytes,omitempty"`
 				}
 				res := make([]sbxResEntry, 0, len(owned))
 				for _, sid := range owned {
-					cpu, mem, ok := cgroupResStatsFor(sid)
+					cpu, mem, memMax, ok := cgroupResStatsFor(sid)
 					if !ok {
 						continue
 					}
-					res = append(res, sbxResEntry{SandboxID: sid, CPUUsageUsec: cpu, MemCurrentBytes: mem})
+					res = append(res, sbxResEntry{SandboxID: sid, CPUUsageUsec: cpu, MemCurrentBytes: mem, MemLimitBytes: memMax})
 				}
 				if len(res) > 0 {
 					body["sandboxResStats"] = res
@@ -1662,6 +1710,67 @@ func reapStaleVM(sandboxID string) {
 	_ = os.RemoveAll(v.jailDir)
 }
 
+// Long-poll tuning for command pickup.
+//
+// pollWaitMs is how long the CP holds an idle poll open. 5s is deliberately
+// conservative: it already removes ~99% of polls (25/s/host -> 0.2/s/host) while
+// keeping a wedged-connection freeze near the 3s the previous fix established.
+// The CP caps any wait at 25s regardless (MAX_POLL_WAIT_MS in api/hosts.ts), so
+// raising this later is a one-line change on this side only.
+//
+// pollTimeout must exceed pollWaitMs or every long-poll reads as a failure. The
+// margin covers CP scheduling plus the round trip.
+const (
+	// How long the CP holds an idle poll open. The CP caps any wait at 25s
+	// (MAX_POLL_WAIT_MS in apps/api/src/api/hosts.ts).
+	pollWaitMs = 20000
+	// Whole-request ceiling: must exceed pollWaitMs or every long-poll reads as a
+	// failure. This is NOT the wedge detector — see pollHeaderTimeout.
+	pollTimeout = 25 * time.Second
+	// THE WEDGE DETECTOR. The CP flushes response HEADERS immediately and streams the
+	// body once work arrives, so a healthy long-poll produces headers in milliseconds
+	// however long the body takes. A wedged keep-alive connection (edge half-closed it,
+	// request sits "awaiting headers") produces nothing — and is caught here, in 3s,
+	// exactly as before long-polling existed.
+	//
+	// This is what lets pollWaitMs be long without giving back the 3s bound that fixed
+	// the original 27.7s command-pickup freeze.
+	pollHeaderTimeout = 3 * time.Second
+)
+
+// Dedicated transport for the command poll. Cloned from the default so TLS, proxy and
+// dial settings are unchanged; only ResponseHeaderTimeout is added, and only here —
+// every other call keeps DefaultTransport, where a short header timeout would be wrong.
+var pollTransport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.ResponseHeaderTimeout = pollHeaderTimeout
+	return t
+}()
+
+var pollClient = &http.Client{Transport: pollTransport, Timeout: pollTimeout}
+
+// idleBackoff decides how long to sleep after an EMPTY command poll.
+//
+// It infers whether the control plane honoured our wait_ms from how long the
+// request actually took, rather than from a version handshake — so CP and agent
+// can be rolled out in either order:
+//
+//   - The CP waited (elapsed near pollWaitMs) -> 0. Sleeping again would just add
+//     latency on top of a wait the server already performed.
+//   - The CP answered instantly (an older build that ignores wait_ms) -> the old
+//     25ms cadence. Without this the loop would hot-spin with no sleep at all,
+//     which is far worse than the busy-poll being replaced.
+//
+// Half of pollWaitMs is the threshold: comfortably above any real round trip,
+// comfortably below a genuine wait, and it still classifies correctly if the CP
+// returns early because work arrived.
+func idleBackoff(elapsed time.Duration) time.Duration {
+	if elapsed < pollWaitMs*time.Millisecond/2 {
+		return 25 * time.Millisecond
+	}
+	return 0
+}
+
 func pollLoop(ctx context.Context) {
 	for {
 		select {
@@ -1670,23 +1779,47 @@ func pollLoop(ctx context.Context) {
 		default:
 		}
 		var cmds []hostCommand
-		// Tight 3s timeout, NOT postJSON's 30s. The poll answers in tens of ms;
-		// the only way it takes longer is a wedged keep-alive connection (edge
-		// half-closed it, request sits "awaiting headers" until client timeout).
-		// This loop is SEQUENTIAL, so one wedged poll froze ALL command pickup
-		// for the full 30s — measured live as a 27.7s queue delay on a spawn
-		// (the "random 30s create" tail). 3s bounds the damage; the failed
-		// request evicts the dead connection so the retry opens a fresh one.
-		if err := postJSONTimeout(fmt.Sprintf("/internal/hosts/%s/commands/poll?max=4", hostID), nil, &cmds, 3*time.Second); err != nil {
+		// LONG-POLL. We ask the CP to hold the request open until work exists
+		// (pollWaitMs) instead of asking again every 25ms. Each ask is a WRITE
+		// transaction on the CP's database, and measured on prod 2026-08-02 this
+		// endpoint alone was 55.6% of all table-scan load and ~50 of 57 tx/s.
+		// Holding the request costs the CP a socket, not a database connection.
+		//
+		// Delivery gets FASTER, not slower: an enqueue wakes the waiter
+		// immediately, where before it waited out the rest of a 25ms sleep.
+		//
+		// TIMEOUT. This must exceed pollWaitMs or every poll "fails". That
+		// partially relaxes a deliberate earlier fix: the timeout was cut from
+		// 30s to 3s because this loop is SEQUENTIAL, so one wedged keep-alive
+		// connection froze ALL command pickup for the full timeout — measured
+		// live as a 27.7s queue delay ("the random 30s create" tail). We keep
+		// that risk small by choosing a SHORT wait: 5s still removes ~99% of
+		// polls, and bounds a wedge at pollTimeout rather than 30s. The
+		// wedge is still self-healing — the failed request evicts the dead
+		// connection and the retry opens a fresh one.
+		start := time.Now()
+		url := fmt.Sprintf("/internal/hosts/%s/commands/poll?max=4&wait_ms=%d", hostID, pollWaitMs)
+		if err := postJSONClient(pollClient, url, nil, &cmds); err != nil {
 			log.Printf("[host-agent] poll error: %v", err)
 			time.Sleep(500 * time.Millisecond)
 			continue
 		}
+		elapsed := time.Since(start)
 		// Healthy poll cycle (agent alive + CP reachable) → ping the uptime
 		// heartbeat, throttled. Absence of this is the "host went quiet" alarm.
 		maybeHeartbeat(ctx)
 		if len(cmds) == 0 {
-			time.Sleep(25 * time.Millisecond)
+			// SELF-TUNING FALLBACK. An older CP ignores wait_ms and answers
+			// instantly; without this guard we would hot-spin with no sleep at
+			// all — far worse than the 25ms loop we are replacing. So infer
+			// support from behaviour rather than from a version handshake: a
+			// server that actually waited took roughly pollWaitMs, and needs no
+			// client-side sleep. One that returned at once did not, so fall back
+			// to exactly the old cadence. This makes CP and agent rollouts order-
+			// independent in both directions.
+			if d := idleBackoff(elapsed); d > 0 {
+				time.Sleep(d)
+			}
 			continue
 		}
 		// At-least-once hardening (pairs with the CP's unacked-redelivery):
@@ -1813,10 +1946,16 @@ func handle(ctx context.Context, c hostCommand) {
 			// template into S3, it sends the manifest key + expected size so the
 			// host-agent can fetch it on demand. Legacy templates leave these
 			// empty and rely on rootfsPath being present locally (host-pinned).
-			TemplateID     string `json:"templateId,omitempty"`
-			ManifestS3Key  string `json:"manifestS3Key,omitempty"`
-			TotalSizeBytes int64  `json:"totalSizeBytes,omitempty"`
-			Volumes        []struct {
+			TemplateID    string `json:"templateId,omitempty"`
+			ManifestS3Key string `json:"manifestS3Key,omitempty"`
+			// Which bucket the manifest lives in. Empty means "use this host's
+			// own PT_S3_BUCKET" — the single-bucket behaviour, unchanged. Once
+			// a second region exists this is what stops a US host resolving an
+			// EU-built manifest key against its own regional bucket and 404ing
+			// at materialize.
+			ManifestS3Bucket string `json:"manifestS3Bucket,omitempty"`
+			TotalSizeBytes   int64  `json:"totalSizeBytes,omitempty"`
+			Volumes          []struct {
 				ID          string `json:"id"`
 				BackingPath string `json:"backingPath"`
 				MountPath   string `json:"mountPath"`
@@ -1840,7 +1979,8 @@ func handle(ctx context.Context, c hostCommand) {
 		if p.ManifestS3Key != "" && casMat != nil {
 			tMat := time.Now()
 			if err := heavyOp(func() error {
-				return casMat.Materialize(ctx, p.TemplateID, p.ManifestS3Key, p.RootfsPath, p.TotalSizeBytes)
+				// Bucket from the payload; empty => this host's own (unchanged today).
+				return casMat.MaterializeFrom(ctx, p.ManifestS3Bucket, p.TemplateID, p.ManifestS3Key, p.RootfsPath, p.TotalSizeBytes)
 			}); err != nil {
 				errMsg = fmt.Sprintf("template materialize failed: %v", err)
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
@@ -3036,6 +3176,58 @@ func handle(ctx context.Context, c hostCommand) {
 			}
 		}
 
+	case "template.materialize":
+		// Pre-assemble a template's rootfs.ext4 on THIS host, so the first
+		// sandbox that lands here does not pay for it inside a user's session.
+		//
+		// Measured on prod 2026-08-05: the FIRST create of a template generation
+		// on a host costs p50 11.03s / p95 13.57s, against p50 1.57s for every
+		// create after it — and the cost is NOT S3. 89% of slow materializes had
+		// s3_hit=0 bytes_fetched=0: the chunks were already local and the time
+		// went into reflink-assembling ~20480 of them into a 20 GiB file. Kortix
+		// spawned from 86 distinct template generations in 7 days and the
+		// scheduler only prefers hosts that already hold the rootfs, so a fresh
+		// generation is a lottery whose winner pays ~11s of somebody's session.
+		//
+		// Deliberately NOT the stateful/snapshot path — this is the plain
+		// chunked rootfs, the same assembly sandbox.create already performs.
+		//
+		// Idempotent: MaterializeFrom is a no-op when the file is present, so
+		// at-least-once redelivery costs nothing.
+		var p struct {
+			TemplateID       string `json:"templateId"`
+			ManifestS3Key    string `json:"manifestS3Key"`
+			ManifestS3Bucket string `json:"manifestS3Bucket"`
+			RootfsPath       string `json:"rootfsPath"`
+			TotalSizeBytes   int64  `json:"totalSizeBytes"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		switch {
+		case p.ManifestS3Key == "" || p.RootfsPath == "":
+			errMsg = "template.materialize: manifestS3Key and rootfsPath are required"
+		case casMat == nil:
+			errMsg = "template.materialize: CAS materializer not configured (PT_S3_* unset)"
+		default:
+			if _, err := os.Stat(p.RootfsPath); err == nil {
+				result = map[string]any{"templateId": p.TemplateID, "alreadyPresent": true}
+				break
+			}
+			tMat := time.Now()
+			// heavyOp, exactly like the create path: a PREWARM must never win disk
+			// I/O against a guest that is actually booting. Starving a cold boot is
+			// what flipped sandboxes to failed-start during build storms, and a
+			// prewarm has no deadline worth defending.
+			if err := heavyOp(func() error {
+				return casMat.MaterializeFrom(ctx, p.ManifestS3Bucket, p.TemplateID, p.ManifestS3Key, p.RootfsPath, p.TotalSizeBytes)
+			}); err != nil {
+				errMsg = fmt.Sprintf("template.materialize: %v", err)
+			} else {
+				ms := time.Since(tMat).Milliseconds()
+				log.Printf("[perf] prewarm materialize=%dms (template=%s) — first create here no longer pays it", ms, p.TemplateID)
+				result = map[string]any{"templateId": p.TemplateID, "ms": ms}
+			}
+		}
+
 	case "template.evict":
 		// Targeted rootfs eviction for the admin "purge org storage" op. Unlike
 		// the periodic sweepUnusedTemplateRootfs (atime/staleness-gated, ~1/run),
@@ -3075,10 +3267,10 @@ func handle(ctx context.Context, c hostCommand) {
 		// next materialize — never data loss.
 		if s3Client == nil {
 			errMsg = "cas.gc: S3 not configured on this host (PT_S3_* unset)"
-		} else if err := casGC(false); err != nil {
+		} else if st, err := casGCRun(false); err != nil {
 			errMsg = fmt.Sprintf("cas.gc: %v", err)
 		} else {
-			result = map[string]any{"casGc": "ran"}
+			result = map[string]any{"casGc": "ran", "stats": st}
 		}
 
 	case "template.chunkify":
@@ -4042,7 +4234,74 @@ func trackVM(sandboxID string, v *vmEntry) {
 	}
 }
 
+// reserveIPsFromLiveCH marks every IP a LIVE hypervisor is already using, read
+// from that process's own kernel cmdline.
+//
+// WHY THIS RUNS BEFORE ANYTHING ELSE
+// usedIPs lives in memory (network.go), so a host-agent restart starts with an
+// empty pool. It was refilled only by trackVM, which runs per VM AFTER a
+// successful entryFromDisk — and entryFromDisk talks to ch-remote with a 2 s
+// timeout. A VM whose probe fails is deliberately HELD rather than reaped
+// (handleRecoveryFailure), so it keeps running, keeps its address... and its
+// slot looks free. The next allocIP() hands that address to a second live VM.
+//
+// The two then ARP-fight: DNS still resolves (a short UDP exchange with the
+// gateway) while every TCP connection dies. Nothing is marked failed, both rows
+// read 'running' and health is green, so it surfaces to the user as a session
+// that hangs forever. Prod, 2026-08-04, after a host roll: two Kortix sandboxes
+// on node-4 both holding 10.42.1.2, both with dead web traffic, for hours.
+//
+// /proc is the ground truth here and needs no cooperation from the guest, the
+// jaildir or ch-remote: if a hypervisor is alive, its --cmdline still carries the
+// pt_ip it booted with. Reserving from that makes the pool correct even for VMs
+// recovery cannot otherwise rebuild.
+func reserveIPsFromLiveCH() {
+	ents, err := os.ReadDir("/proc")
+	if err != nil {
+		// Fail LOUD and do not proceed silently: allocating from an empty pool
+		// is precisely how duplicates are minted.
+		log.Printf("[host-agent] WARNING: /proc unreadable (%v) — cannot reserve in-use IPs; "+
+			"a new sandbox may collide with a running one", err)
+		return
+	}
+	reserved := 0
+	for _, e := range ents {
+		if _, err := strconv.Atoi(e.Name()); err != nil {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
+		if err != nil {
+			continue // exited mid-scan
+		}
+		raw := string(b)
+		fields := strings.Split(strings.TrimRight(raw, "\x00"), "\x00")
+		if len(fields) == 0 || !isCHArgv0(fields[0]) {
+			continue
+		}
+		_, ip := recovery.ParseCHArgvTapIP(raw)
+		if ip == "" {
+			continue
+		}
+		oct, ok := recovery.IPOct(ip)
+		if !ok {
+			continue
+		}
+		ipMu.Lock()
+		if !usedIPs[oct] {
+			usedIPs[oct] = true
+			reserved++
+		}
+		ipMu.Unlock()
+	}
+	log.Printf("[host-agent] reserved %d in-use guest IP(s) from live hypervisors before recovery", reserved)
+}
+
 func recoverRunningVMs() {
+	// FIRST: reserve every address a live hypervisor already holds. Must precede
+	// any path that can call allocIP(), or a restart can hand a running VM's IP
+	// to a new sandbox (see the function comment).
+	reserveIPsFromLiveCH()
+
 	entries, err := os.ReadDir(filepath.Join(dataRoot, "vms"))
 	if err != nil {
 		return
@@ -4254,6 +4513,35 @@ func bearerToken() string {
 		return hostKey
 	}
 	return adminToken
+}
+
+// postJSONClient is postJSONTimeout with a caller-supplied client, so the command poll
+// can use a transport with its own ResponseHeaderTimeout without changing every other
+// call site.
+func postJSONClient(client *http.Client, path string, body, out any) error {
+	var buf bytes.Buffer
+	if body != nil {
+		_ = json.NewEncoder(&buf).Encode(body)
+	}
+	req, err := http.NewRequest("POST", cpURL+path, &buf)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+bearerToken())
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("status=%d body=%s", resp.StatusCode, b)
+	}
+	if out != nil {
+		return json.NewDecoder(resp.Body).Decode(out)
+	}
+	return nil
 }
 
 func postJSONTimeout(path string, body, out any, timeout time.Duration) error {
@@ -4632,19 +4920,28 @@ func latestCPUUsedPct() float64 {
 // since the nanosecond suffix isn't tracked in the heartbeat loop. Returns
 // ok=false if the VM has no live scope (stopped / never started) or the files
 // are unreadable — the caller just omits it from the heartbeat.
-func cgroupResStatsFor(sandboxID string) (cpuUsageUsec int64, memCurrentBytes int64, ok bool) {
+// memLimitBytes is memory.max for the same scope — the cgroup's own ceiling
+// (cgroup.go: ram_mb*2 + 256 MiB). It ships alongside memory.current so the CP
+// can publish a denominator from the SAME accounting domain as the numerator.
+// Without it, `mem_used_mb` (host cgroup, page cache included) was published
+// next to `mem_total_mb` (the sandbox's spec RAM), and a disk-heavy guest drove
+// the pair past 100% — 209% measured on a 2 GiB box with plain `dd`, no nested
+// KVM required. memory.current can never exceed memory.max: the kernel throttles
+// at memory.high and OOM-kills at memory.max, so this ratio is bounded by the
+// kernel rather than by convention.
+func cgroupResStatsFor(sandboxID string) (cpuUsageUsec int64, memCurrentBytes int64, memLimitBytes int64, ok bool) {
 	base := os.Getenv("PT_VM_CGROUP_BASE")
 	if base == "" {
 		base = "/sys/fs/cgroup/pt.slice/pt-vms.slice"
 	}
 	matches, _ := filepath.Glob(base + "/pt-vm-" + sandboxID + "-*.scope")
 	if len(matches) == 0 {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	dir := matches[0]
 	cpuB, err := os.ReadFile(dir + "/cpu.stat")
 	if err != nil {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	for _, line := range strings.Split(string(cpuB), "\n") {
 		if strings.HasPrefix(line, "usage_usec ") {
@@ -4659,7 +4956,16 @@ func cgroupResStatsFor(sandboxID string) (cpuUsageUsec int64, memCurrentBytes in
 			memCurrentBytes = v
 		}
 	}
-	return cpuUsageUsec, memCurrentBytes, true
+	// memory.max reads literally "max" when no limit is set (cgroup.go always
+	// sets one, but a hand-started VM or a future codepath might not). Leave it
+	// 0 in that case — the CP treats 0 as "unknown" and simply omits the field
+	// rather than publishing a denominator it cannot justify.
+	if limB, err := os.ReadFile(dir + "/memory.max"); err == nil {
+		if v, e := strconv.ParseInt(strings.TrimSpace(string(limB)), 10, 64); e == nil {
+			memLimitBytes = v
+		}
+	}
+	return cpuUsageUsec, memCurrentBytes, memLimitBytes, true
 }
 
 func readCPUStat() (total, idle, steal int64, ok bool) {

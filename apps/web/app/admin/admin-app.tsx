@@ -159,7 +159,7 @@ const SkelRows = ({ cols, n = 12 }) => html`${Array.from({ length: n }, (_, r) =
 // SkelTable: full shell incl. its own <thead> from a labels array — for full-page
 // spinner sites so the whole `<Spinner/> loading…` div becomes a non-jumping table.
 const SkelTable = ({ heads, cols, n = 10 }) => html`
-  <div class="overflow-x-auto"><table class="w-full text-xs data-table">
+  <div class="table-scroll"><table class="w-full text-xs data-table">
     <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
       ${heads.map((hd, i) => html`<th key=${i}>${hd}</th>`)}
     </tr></thead>
@@ -170,10 +170,21 @@ const SkelStat = () => html`<div class="frame p-3 fade-in">
   <span class="skeleton skel-value block" style=${{ width: '90px' }}></span>
   <div class="mt-2"><${SkelLine} w=${60} cls="opacity-60" /></div>
 </div>`;
-// grid columns via inline style (a runtime `grid-cols-${n}` string would be
-// dropped by Tailwind's JIT since it can't see it at build time).
+// Column counts are looked up from a literal map rather than interpolated into
+// the class string: Tailwind's JIT can't see a runtime `grid-cols-${n}`, and an
+// inline gridTemplateColumns can't carry breakpoints — which is what a skeleton
+// needs, since the row it stands in for (CapacityView's stat row) is itself
+// 2-up on a phone and 6-up on a desktop. A skeleton that doesn't match its real
+// layout re-introduces exactly the load-and-jump it exists to prevent.
+const SKEL_ROW_COLS = {
+  6: 'grid-cols-2 md:grid-cols-3 lg:grid-cols-6',
+  4: 'grid-cols-2 md:grid-cols-4',
+  3: 'grid-cols-1 sm:grid-cols-3',
+  2: 'grid-cols-2',
+  1: 'grid-cols-1',
+};
 const SkelStatRow = ({ n = 6, cols = 6 }) => html`
-  <div class="grid gap-2" style=${{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}>
+  <div class=${'grid gap-2 ' + (SKEL_ROW_COLS[cols] || 'grid-cols-2 md:grid-cols-4')}>
     ${Array.from({ length: n }, (_, i) => html`<${SkelStat} key=${i} />`)}
   </div>`;
 const SkelChart = ({ height = 240 }) =>
@@ -236,10 +247,10 @@ const DialogShell = ({ onClose, icon: Icon, tone = 'neutral', title, subtitle, c
     return () => document.removeEventListener('keydown', onKey);
   }, []);
   return html`
-    <div class="fixed inset-0 z-[120] bg-black/70 backdrop-blur-sm flex items-center justify-center p-6 dlg-fade"
+    <div class="fixed inset-0 z-[120] bg-black/70 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6 dlg-fade"
          onClick=${onClose}>
       <div onClick=${(e) => e.stopPropagation()}
-           class="w-full frame bg-zinc-950 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.25)] flex flex-col max-h-[88vh] overflow-hidden dlg-pop"
+           class="w-full frame bg-zinc-950 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.25)] flex flex-col max-h-[88dvh] overflow-hidden dlg-pop"
            style=${{ maxWidth: wide ? '560px' : '440px' }}>
         <div class="shrink-0 flex items-start gap-3 px-4 pt-4 pb-3 border-b border-zinc-900">
           ${Icon && html`<div class=${`shrink-0 w-8 h-8 inline-flex items-center justify-center border ${DLG_TONE[tone] || DLG_TONE.neutral}`}>
@@ -501,7 +512,7 @@ const Card = ({ className = '', title, action, children }) => html`
 // 768px. TerminalModal + SpawnSandboxModal render their own chrome and do NOT
 // use this — keep it that way (the xterm body must not live in .modal-body).
 const Modal = ({ title, onClose, children, wide }) => html`
-  <div class="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6"
+  <div class="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-2 sm:p-6"
     onClick=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
     <div class="modal-shell" style=${wide ? { maxWidth: '768px' } : undefined}>
       <div class="modal-head">
@@ -558,21 +569,21 @@ const Pager = ({ total, offset, limit, has_more, onOffset, onLimit, sizes = [25,
   const page  = Math.floor(offset / limit) + 1;
   const pages = Math.max(1, Math.ceil(total / limit));
   return html`
-    <div class="flex items-center justify-between gap-3 px-3 py-2 border-t border-zinc-800 text-[11px]">
+    <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3 py-2 border-t border-zinc-800 text-[11px]">
       <div class="text-zinc-500 tabular-nums">
         ${total === 0 ? 'no rows' : `${start.toLocaleString()}–${end.toLocaleString()} of ${total.toLocaleString()}`}
       </div>
-      <div class="flex items-center gap-3">
-        <span class="text-zinc-600">size</span>
-        <select value=${limit} onChange=${e => onLimit(parseInt(e.target.value))}
+      <div class="flex items-center gap-2 sm:gap-3 ml-auto">
+        <span class="text-zinc-600 hidden sm:inline">size</span>
+        <select value=${limit} onChange=${e => onLimit(parseInt(e.target.value))} aria-label="rows per page"
                 class="bg-black border border-zinc-800 px-1.5 py-0.5 text-[11px]">
           ${sizes.map(s => html`<option key=${s} value=${s}>${s}</option>`)}
         </select>
-        <span class="text-zinc-600 tabular-nums ml-2">page ${page} / ${pages}</span>
+        <span class="text-zinc-600 tabular-nums sm:ml-2 whitespace-nowrap"><span class="hidden sm:inline">page </span>${page} / ${pages}</span>
         <button onClick=${() => onOffset(Math.max(0, offset - limit))} disabled=${offset === 0}
-                class="border border-zinc-800 px-2 py-0.5 hover:bg-zinc-900 disabled:opacity-30 disabled:cursor-default">‹ prev</button>
+                class="border border-zinc-800 px-2 py-1 sm:py-0.5 hover:bg-zinc-900 disabled:opacity-30 disabled:cursor-default">‹ prev</button>
         <button onClick=${() => has_more && onOffset(offset + limit)} disabled=${!has_more}
-                class="border border-zinc-800 px-2 py-0.5 hover:bg-zinc-900 disabled:opacity-30 disabled:cursor-default">next ›</button>
+                class="border border-zinc-800 px-2 py-1 sm:py-0.5 hover:bg-zinc-900 disabled:opacity-30 disabled:cursor-default">next ›</button>
       </div>
     </div>`;
 };
@@ -957,15 +968,28 @@ const HostStoragePanel = ({ host }) => {
 // (it used to render in full on every card — the main source of clutter). Uses
 // the shared `frame`/`badge` classes + the existing Badge/IconBtn/HostActions so
 // it matches the user dashboard's look and reuses one set of primitives.
-const HostCard = ({ h, onAction, newest }) => {
+const HostCard = ({ h, onAction, newest, currentSet }) => {
   const [showStorage, setShowStorage] = useState(false);
   const cpuPct = h.cpuTotal ? Math.round(100 * h.cpuAllocated / h.cpuTotal) : 0;
   const ramPct = h.ramTotalMb ? Math.round(100 * h.ramAllocatedMb / h.ramTotalMb) : 0;
   const beat = h.lastHeartbeat && (Date.now() - new Date(h.lastHeartbeat).getTime() < 60_000);
   const ver = h.agentVersion || '—';
-  // "behind" = this host's agent version differs from the fleet's most-common
-  // one → an update/roll is available to reconcile it.
-  const behind = !!(h.agentVersion && newest && h.agentVersion !== newest);
+  // "behind" = this host is NOT running any build that is current for the
+  // deployed source tree.
+  //
+  // currentSet is [last host-touching commit .. HEAD] from deploy-bundle.sh:
+  // every commit after the last host-touching one ships byte-identical host
+  // binaries, so matching ANY of them means there is nothing to roll. Falls back
+  // to the single sourceVersion when an older CP doesn't publish the set.
+  //
+  // Two earlier versions of this were wrong in opposite directions: a MAJORITY
+  // VOTE of fleet versions (two stale hosts outvoted the one host on main, so the
+  // up-to-date machine was the one flagged), then an exact match against
+  // sourceVersion (which bumps on every CP-only deploy, flagging the whole fleet).
+  const set = Array.isArray(currentSet) ? currentSet : [];
+  const behind = !!h.agentVersion && (
+    set.length ? !set.includes(h.agentVersion.replace(/^git:/, '')) && !set.includes(h.agentVersion)
+               : !!newest && h.agentVersion !== newest);
   const realPct = h.metadata?.cpu_used_pct;
   const stealPct = h.metadata?.cpu_steal_pct ?? 0;
   const [rolling, setRolling] = useState(false);
@@ -1037,16 +1061,33 @@ const HostCard = ({ h, onAction, newest }) => {
     </div>`;
 };
 
-const HostsView = ({ hosts, onAction }) => {
+const HostsView = ({ hosts, onAction, sourceVersion, hostSourceVersions }) => {
   if (!hosts?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">No hosts.</div>`;
-  // Fleet's most-common agent version = "current"; hosts off it get an ↑update flag.
-  const vc = {};
-  hosts.forEach(h => { if (h.agentVersion) vc[h.agentVersion] = (vc[h.agentVersion] || 0) + 1; });
-  const newest = Object.entries(vc).sort((a, b) => b[1] - a[1])[0]?.[0] || '';
+  // "Current" = the agent build the CP actually serves (PT_SOURCE_VERSION), NOT
+  // the fleet's most common version.
+  //
+  // The old majority vote inverted the moment stale hosts outnumbered fresh
+  // ones: on 2026-08-05 two hosts 11 commits behind outvoted the one host on
+  // main, so the ONLY up-to-date machine was the one flagged "↑ update" — and
+  // the two that genuinely needed rolling looked current. Popularity is not
+  // recency. Fall back to the vote only if an older CP reports no source
+  // version, so the badge degrades rather than disappearing mid-deploy.
+  // A host is CURRENT if its build is any of the shas that ship identical host
+  // binaries for this tree — [last host-touching commit .. HEAD], published by
+  // deploy-bundle.sh. Comparing to sourceVersion alone flagged the whole fleet
+  // after every CP-only deploy, which is the same cry-wolf failure as the
+  // majority vote this replaced.
+  const currentSet = Array.isArray(hostSourceVersions) ? hostSourceVersions.filter(Boolean) : [];
+  let newest = sourceVersion || '';
+  if (!newest) {
+    const vc = {};
+    hosts.forEach(h => { if (h.agentVersion) vc[h.agentVersion] = (vc[h.agentVersion] || 0) + 1; });
+    newest = Object.entries(vc).sort((a, b) => b[1] - a[1])[0]?.[0] || '';
+  }
   if (hosts.length <= 12) {
     return html`
       <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 p-2">
-        ${hosts.map(h => html`<${HostCard} key=${h.id} h=${h} onAction=${onAction} newest=${newest} />`)}
+        ${hosts.map(h => html`<${HostCard} key=${h.id} h=${h} onAction=${onAction} newest=${newest} currentSet=${currentSet} />`)}
       </div>`;
   }
   // > 12 hosts: dense table, each row expands its storage panel inline.
@@ -1058,7 +1099,7 @@ const HostsView = ({ hosts, onAction }) => {
 const HostsTable = ({ hosts, onAction }) => {
   const [openId, setOpenId] = useState(null);
   return html`
-    <div class="overflow-x-auto">
+    <div class="table-scroll">
     <table class="w-full text-xs data-table">
       <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
         <th></th>
@@ -1150,7 +1191,7 @@ const SandboxesView = ({ data, token, onAction, onShell, onCreate }) => {
 
   return html`
     <div>
-      <div class="flex items-center gap-2 p-3 border-b border-zinc-800">
+      <div class="flex flex-wrap items-center gap-2 p-3 border-b border-zinc-800">
         <div class="flex items-center gap-1 flex-wrap">
           ${filters.map(f => html`
             <button key=${f} onClick=${() => setFilter(f)}
@@ -1163,7 +1204,7 @@ const SandboxesView = ({ data, token, onAction, onShell, onCreate }) => {
       ${filtered.length === 0
         ? html`<div class="p-8 text-center text-xs text-zinc-500">${list.length === 0 ? 'no compute units yet. click "new compute unit" or POST /v1/sandboxes.' : `nothing in '${filter}' state.`}</div>`
         : html`
-          <div class="overflow-x-auto">
+          <div class="table-scroll">
             <table class="w-full text-xs data-table">
               <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
                 <th>id</th><th>org</th><th>state</th><th>spec</th><th>ip</th><th>age</th><th class="text-right">actions</th>
@@ -1252,7 +1293,7 @@ const NewTemplateModal = ({ token, onClose, onCreated }) => {
           <${Input} value=${entrypoint} onInput=${(e) => setEntrypoint(e.target.value)} placeholder="sleep infinity" />
         <//>
         <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1 mt-4">resources</div>
-        <div class="grid grid-cols-4 gap-2 mb-1">
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-1">
           <${Field} label="cpu"><${Input} type="number" min="1" max="16" value=${cpu} onChange=${(e) => setCpu(+e.target.value)} /><//>
           <${Field} label="ram (mb)"><${Input} type="number" min="128" step="128" value=${ram} onChange=${(e) => setRam(+e.target.value)} /><//>
           <${Field} label="disk (gb)"><${Input} type="number" min="1" max="100" value=${disk} onChange=${(e) => setDisk(+e.target.value)} /><//>
@@ -1365,7 +1406,7 @@ const ScalewayProvisionModal = ({ token, onClose }) => {
   return html`
     <${Modal} title="provision scaleway bare-metal host" onClose=${onClose} wide=${true}>
       <form onSubmit=${submit}>
-        <div class="grid grid-cols-2 gap-2 mb-3">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 mb-3">
           <${Field} label="zone">
             <select value=${zone} onChange=${(e) => setZone(e.target.value)} class="w-full bg-zinc-950 border border-zinc-800 px-2 py-1 text-xs">
               ${['fr-par-1','fr-par-2','fr-par-3','nl-ams-1','nl-ams-2','pl-waw-1','pl-waw-2','pl-waw-3'].map(z => html`<option key=${z} value=${z}>${z}</option>`)}
@@ -1403,26 +1444,74 @@ const ScalewayProvisionModal = ({ token, onClose }) => {
 };
 
 // ── HOSTS TAB WRAPPER (adds the action buttons over HostsView) ──────────
-const HostsTab = ({ hosts, token, onAddHost, onScaleway }) => {
+const HostsTab = ({ hosts, token, onAddHost, onScaleway, sourceVersion, hostSourceVersions }) => {
   const [toast, setToast] = useState(null);
+  const [rebalancing, setRebalancing] = useState(false);
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => setToast(null), 3500);
     return () => clearTimeout(t);
   }, [toast]);
+
+  // Level the fleet's disk NOW, instead of waiting for the reconciler's slow
+  // continuous pass. The two moments an operator wants this: right after adding
+  // a host (it starts empty and would otherwise only receive NEW placements, so
+  // it stays empty for as long as the existing sandboxes live), and right after
+  // a drain (which piles every evacuated sandbox onto whichever host had the
+  // lowest CPU at that moment).
+  //
+  // Only STOPPED sandboxes with S3 snapshots move, so this is invisible to
+  // users — they cold-resume on the new host on next access. Running sandboxes
+  // are never touched.
+  const rebalance = async () => {
+    // Show what WOULD happen before doing anything — the fleet's current disk
+    // gradient is the whole basis for the decision, so the operator should see
+    // it rather than trust a button.
+    const preview = await apiJSON('/v1/admin/rebalance', token, {
+      method: 'POST', body: JSON.stringify({ dry_run: true }),
+    }).catch(() => null);
+    if (!preview) { await uiAlert({ title: 'Rebalance', body: 'could not read fleet state', tone: 'danger' }); return; }
+
+    const lines = (preview.fleet || []).map((h) =>
+      `  ${String(h.ip || h.host_id).padEnd(16)} ${String(h.disk_pct).padStart(3)}% disk · ${h.movable_sandboxes} movable${h.cordoned ? ' · CORDONED' : ''}${h.state === 'draining' ? ' · draining' : ''}`).join('\n');
+    if (!(await uiConfirm({
+      title: 'Rebalance the fleet?',
+      subtitle: preview.would_move ? `${preview.would_move}  (spread ${preview.spread_pct}pp)` : `spread ${preview.spread_pct}pp — nothing to do`,
+      body: `Moves STOPPED sandboxes from the fullest host to the emptiest. Invisible to users: they cold-resume on the new host on next access. Running sandboxes are never touched.\n\n${lines}`,
+      confirmLabel: 'Rebalance now',
+    }))) return;
+
+    setRebalancing(true);
+    try {
+      // force: the operator asked explicitly, so skip the automatic pass's
+      // patience (its trigger threshold and cooldown). It does NOT skip safety —
+      // the server still refuses an incompatible pair or a target that is not
+      // meaningfully emptier.
+      const j = await apiJSON('/v1/admin/rebalance', token, {
+        method: 'POST', body: JSON.stringify({ force: true }),
+      });
+      setToast(j.moved ? `rebalance: ${j.reason}` : `rebalance: nothing moved — ${j.reason}`);
+    } catch (e) {
+      await uiAlert({ title: 'Rebalance failed', body: String(e?.message || e), tone: 'danger' });
+    } finally { setRebalancing(false); }
+  };
+
   return html`
     <div>
-      <div class="flex items-center gap-2 px-3 py-2 border-b border-zinc-800">
-        <div class="text-[11px] text-zinc-500 mr-auto">
+      <div class="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-zinc-800">
+        <div class="text-[11px] text-zinc-500 sm:mr-auto">
           ${hosts?.length || 0} host${(hosts?.length || 0) === 1 ? '' : 's'} ·
           adding capacity: <span class="text-zinc-400">+ add host</span> mints a one-time install token to paste on a fresh bare-metal box;
           <span class="text-zinc-400">buy scaleway</span> provisions one for you.
         </div>
+        <${Btn} variant="ghost" onClick=${rebalance} disabled=${rebalancing}>
+          ${rebalancing ? 'rebalancing…' : 'rebalance disk'}
+        <//>
         <${Btn} variant="ghost"   onClick=${onScaleway}>buy scaleway host<//>
         <${Btn} variant="primary" onClick=${onAddHost}>+ add host<//>
       </div>
       ${toast && html`<div class="border-b border-zinc-700/40 bg-zinc-900/40 px-3 py-1.5 text-[11px] text-zinc-100">${toast}</div>`}
-      <${HostsView} hosts=${hosts} onAction=${setToast} />
+      <${HostsView} hosts=${hosts} onAction=${setToast} sourceVersion=${sourceVersion} hostSourceVersions=${hostSourceVersions} />
     </div>`;
 };
 
@@ -1465,7 +1554,7 @@ const CommandsTab = ({ token }) => {
       ${e ? html`<div class="p-4 text-red-400 text-xs">${e}</div>` :
         busy ? html`<${SkelTable} heads=${['time', 'op', 'compute', 'host', 'status', 'error']} cols=${[{ w: 80, num: true }, { w: 120, cls: 'font-mono' }, { w: 160, cls: 'font-mono' }, { w: 90, cls: 'font-mono' }, { type: 'badge' }, { w: 200 }]} n=${16} />` :
         rows.length === 0 ? html`<div class=${`p-6 text-center text-xs ${stuckOnly ? 'text-emerald-400/70' : 'text-zinc-500'}`}>${stuckOnly ? 'no stuck commands · every dispatch resolved' : 'no commands match.'}</div>` : html`
-        <div class="overflow-x-auto">
+        <div class="table-scroll">
         <table class="w-full text-xs data-table">
           <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
             <th>time</th><th>op</th><th>compute</th><th>host</th><th>status</th><th>error</th>
@@ -1540,8 +1629,8 @@ const AuditView = ({ token }) => {
     { limit, offset, q: dq }, 5000);
   return html`
     <div>
-      <div class="p-3 border-b border-zinc-800 flex items-center gap-3">
-        <div class="search-wrap flex-1 max-w-md">
+      <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3">
+        <div class="search-wrap flex-1 max-w-md min-w-0">
           <${Search} />
           <input value=${q} onChange=${e => setQ(e.target.value)}
                  placeholder="search action · resource · org · ip…" class="input" />
@@ -1550,7 +1639,7 @@ const AuditView = ({ token }) => {
       ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
         loading && data.rows.length === 0 ? html`<${SkelTable} heads=${['time', 'action', 'resource', 'org', 'ip']} cols=${[{ w: 60, cls: 'font-mono' }, { w: 140 }, { w: 140, cls: 'font-mono' }, { w: 100, cls: 'font-mono' }, { w: 120, cls: 'font-mono' }]} n=${20} />` :
         data.rows.length === 0 ? html`<div class="p-6 text-center text-xs text-zinc-500">no audit events match.</div>` : html`
-        <div class="overflow-x-auto">
+        <div class="table-scroll">
         <table class="w-full text-xs data-table">
           <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
             <th>time</th><th>action</th><th>resource</th><th>org</th><th>ip</th>
@@ -1616,7 +1705,7 @@ const EventsView = ({ token }) => {
       ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
         loading && rows.length === 0 ? html`<${SkelTable} heads=${['time', 'sev', 'kind', 'host', 'compute', 'message']} cols=${[{ w: 60, cls: 'font-mono' }, { type: 'badge', w: 40 }, { w: 100 }, { w: 150, cls: 'font-mono' }, { w: 150, cls: 'font-mono' }, { w: 300 }]} n=${16} />` :
         rows.length === 0 ? html`<div class="p-6 text-center text-xs text-zinc-500">no events match.</div>` : html`
-        <div class="overflow-x-auto">
+        <div class="table-scroll">
         <table class="w-full text-xs data-table">
           <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
             <th>time</th><th>sev</th><th>kind</th>
@@ -1646,7 +1735,7 @@ const BillingView = ({ token }) => {
       ${rows.length === 0
         ? html`<div class="p-8 text-center text-xs text-zinc-500">no billing events recorded yet.</div>`
         : html`
-          <div class="overflow-x-auto">
+          <div class="table-scroll">
           <table class="w-full text-xs data-table">
             <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
               <th>org</th><th>cpu·s</th><th>ram·mb·s</th><th>usd</th>
@@ -1711,10 +1800,10 @@ const TerminalModal = ({ sandbox, token, onClose }) => {
   }, [onClose]);
 
   return html`
-    <div class="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
+    <div class="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-2 sm:p-4"
       onClick=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div class="w-full max-w-4xl bg-zinc-950 border border-zinc-800 flex flex-col overflow-hidden">
-        <div class="flex items-center justify-between px-3 py-2 border-b border-zinc-800">
+      <div class="w-full max-w-4xl max-h-full bg-zinc-950 border border-zinc-800 flex flex-col overflow-hidden">
+        <div class="flex items-center justify-between px-3 py-2 border-b border-zinc-800 shrink-0">
           <div class="flex items-center gap-2 min-w-0">
             <${TerminalIcon} className="w-3.5 h-3.5 text-zinc-200 flex-shrink-0" strokeWidth=${1.5} />
             <div class="min-w-0">
@@ -1726,8 +1815,11 @@ const TerminalModal = ({ sandbox, token, onClose }) => {
             <${X} className="w-3.5 h-3.5" strokeWidth=${1.5} />
           </button>
         </div>
-        <div class="bg-black p-2"><div ref=${containerRef} style=${{ height: '60vh', minHeight: '420px' }}></div></div>
-        <div class="px-3 py-1.5 border-t border-zinc-800 text-[10px] text-zinc-600 flex items-center justify-between">
+        <!-- min-h-0 + overflow-hidden so a short viewport takes rows off the
+             terminal rather than pushing the footer (and its close hint) off
+             the bottom of the shell. -->
+        <div class="bg-black p-2 min-h-0 overflow-hidden"><div ref=${containerRef} class="admin-term w-full"></div></div>
+        <div class="px-3 py-1.5 border-t border-zinc-800 text-[10px] text-zinc-600 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 shrink-0">
           <span>type to interact · <kbd class="px-1 bg-zinc-900 border border-zinc-800">esc</kbd> to close</span>
           <span>${sandbox.cpu}c · ${(sandbox.ramMb/1024).toFixed(1)} gb</span>
         </div>
@@ -1761,7 +1853,7 @@ const RecBanner = ({ rec }) => {
     buy_now:  { cls: 'border-red-700/40     bg-red-950/30     text-red-300',     Icon: AlertCircle,    tag: 'add capacity now' },
   }[rec.action] || { cls: 'border-zinc-800 bg-black text-zinc-400', Icon: AlertCircle, tag: rec.action };
   return html`
-    <div class=${`flex items-center gap-3 border px-4 py-3 ${tone.cls}`}>
+    <div class=${`flex flex-wrap items-center gap-x-3 gap-y-1 border px-4 py-3 ${tone.cls}`}>
       <${tone.Icon} className="w-4 h-4 shrink-0" strokeWidth=${1.5} />
       <div class="text-[11px] uppercase tracking-wider font-medium">${tone.tag}</div>
       <div class="text-xs opacity-80">${rec.reason || ''}</div>
@@ -1827,7 +1919,7 @@ const HostBars = ({ hosts }) => {
                 <span class="text-[10px] text-zinc-600">${ageStr(h.lastHeartbeat)}</span>
               </div>
             </div>
-            <div class="grid grid-cols-3 gap-3 text-[10px]">
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 sm:gap-3 text-[10px]">
               <div>
                 <div class="flex justify-between mb-1"><span class="text-zinc-500">RAM</span><span class="text-zinc-300 tabular-nums">${ramPct}% · ${(h.ramAllocatedMb/1024).toFixed(1)} / ${(h.ramTotalMb/1024).toFixed(1)} GiB</span></div>
                 <div class="h-1.5 bg-zinc-900"><div class=${`h-full ${ramColor}`} style=${{width:`${ramPct}%`}}/></div>
@@ -1850,7 +1942,7 @@ const CapacityView = ({ token, overview }) => {
   const { data, err, loading } = useFetch('/internal/admin/capacity.json', token, 5000);
   if (loading && !data) return html`<div class="fade-in space-y-3">
     <${SkelStatRow} n=${6} cols=${6} />
-    <div class="grid gap-2" style=${{ gridTemplateColumns: '1fr 1fr' }}><${SkelChart} height=${200} /><${SkelChart} height=${200} /></div>
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-2"><${SkelChart} height=${200} /><${SkelChart} height=${200} /></div>
     <${SkelTable} heads=${['when', 'org', 'shape', 'region', 'reason']} cols=${[{ w: 90 }, { w: 140, cls: 'font-mono' }, { w: 100 }, { w: 80 }, { w: 200 }]} n=${6} />
   </div>`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
@@ -1893,6 +1985,7 @@ const CapacityView = ({ token, overview }) => {
         ${(nc || []).length === 0
           ? html`<div class="p-4 text-[11px] text-zinc-600">no schedule failures — every create has placed cleanly</div>`
           : html`
+            <div class="table-scroll">
             <table class="w-full text-[11px]">
               <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
                 <th class="py-1.5 px-3">when</th><th>org</th><th>requested shape</th><th class="px-3">source IP</th>
@@ -1905,7 +1998,7 @@ const CapacityView = ({ token, overview }) => {
                   <td class="text-zinc-500">${r.ip || ''}</td>
                 </tr>`)}
               </tbody>
-            </table>`}
+            </table></div>`}
       <//>
     </div>`;
 };
@@ -1917,7 +2010,7 @@ const TopOrgsView = ({ token }) => {
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   if (!data?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no orgs with activity yet</div>`;
   return html`
-    <div class="overflow-x-auto">
+    <div class="table-scroll">
     <table class="w-full text-xs data-table">
       <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
         <th>org</th><th>running</th><th>created · 1h</th><th>created · 24h</th><th>live RAM</th>
@@ -2048,7 +2141,7 @@ const OrgsView = ({ token }) => {
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   if (!data?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no orgs</div>`;
   return html`
-    <div class="overflow-x-auto">
+    <div class="table-scroll">
     <table class="w-full text-xs data-table">
       <!-- the last two columns are the internal/billable toggle and a purge
            button; they were labelled "revenue" and "storage", which described
@@ -2211,12 +2304,13 @@ const OrgTiersView = ({ token }) => {
       ${msg && html`<div class=${"text-xs px-3 py-1.5 rounded " + (msg.ok ? "bg-emerald-900/30 text-emerald-300" : "bg-red-900/30 text-red-300")}>${msg.text}</div>`}
 
       <div>
-        <div class="flex items-center gap-2 mb-2 pl-4">
+        <div class="flex flex-wrap items-center gap-2 mb-2 px-1 md:pl-4">
           <div class="text-[11px] uppercase tracking-wider text-zinc-400">tier definitions</div>
           <span class="text-[10px] text-zinc-600">caps each tier grants · blank = fall back to default</span>
           <button class="btn-secondary ml-auto" style=${{ height: '26px', padding: '0 .6rem', fontSize: '11px' }} onClick=${addTierRow}>+ tier</button>
           <button class="btn-secondary" style=${{ height: '26px', padding: '0 .6rem', fontSize: '11px' }} disabled=${busy === 'limits.tiers'} onClick=${() => putKey('limits.tiers', tiers, 'tiers')}>save tiers</button>
         </div>
+        <div class="table-scroll">
         <table class="w-full text-xs data-table">
           <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
             <th>tier</th>${CAP_FIELDS.map(([, lbl]) => html`<th key=${lbl}>${lbl}</th>`)}<th></th>
@@ -2236,14 +2330,16 @@ const OrgTiersView = ({ token }) => {
               </tr>`)}
           </tbody>
         </table>
+        </div>
       </div>
 
       <div>
-        <div class="flex items-center gap-2 mb-2 pl-4">
+        <div class="flex flex-wrap items-center gap-2 mb-2 px-1 md:pl-4">
           <div class="text-[11px] uppercase tracking-wider text-zinc-400">org assignments</div>
           <span class="text-[10px] text-zinc-600">orgs not listed use the default tier</span>
           <button class="btn-secondary ml-auto" style=${{ height: '26px', padding: '0 .6rem', fontSize: '11px' }} disabled=${busy === 'limits.org_overrides'} onClick=${() => putKey('limits.org_overrides', ovr, 'assignments')}>save assignments</button>
         </div>
+        <div class="table-scroll">
         <table class="w-full text-xs data-table">
           <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
             <th>org</th><th>tier</th>${CAP_FIELDS.map(([, lbl]) => html`<th key=${lbl}>${lbl}</th>`)}<th>running</th><th></th>
@@ -2279,8 +2375,9 @@ const OrgTiersView = ({ token }) => {
             ${!Object.keys(ovr).length && html`<tr><td colspan="7" class="text-center text-zinc-600 py-3">no per-org overrides — every org uses the default tier</td></tr>`}
           </tbody>
         </table>
-        <div class="flex items-center gap-2 mt-2">
-          <${Select} style=${{ width: '16rem' }} value=${addOrg} onChange=${(e) => setAddOrg(e.target.value)}>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 mt-2 px-1">
+          <${Select} className="max-w-full" style=${{ width: '16rem' }} value=${addOrg} onChange=${(e) => setAddOrg(e.target.value)}>
             <option value="">add org…</option>
             ${unassigned.map((o) => html`<option key=${o.id} value=${o.id}>${o.name ? `${o.name} · ` : ''}${o.id}</option>`)}
           <//>
@@ -2513,8 +2610,8 @@ const TopologyView = ({ token, onCreate, navigate }) => {
       ${toast && html`<div class="border border-zinc-700/40 bg-zinc-900/40 px-3 py-1.5 text-[11px] text-zinc-100">${toast}</div>`}
 
       <!-- Cluster health header -->
-      <div class="border border-zinc-800 bg-black p-3 grid gap-3 items-center" style=${{gridTemplateColumns: 'minmax(0,1.4fr) auto auto auto auto auto'}}>
-        <div class="min-w-0">
+      <div class="border border-zinc-800 bg-black p-3 grid gap-3 items-center grid-cols-2 sm:grid-cols-3 lg:grid-cols-[minmax(0,1.4fr)_auto_auto_auto_auto_auto]">
+        <div class="min-w-0 col-span-2 sm:col-span-3 lg:col-span-1">
           <div class="text-[11px] text-zinc-200 font-medium">cluster topology</div>
           <div class="text-[9px] text-zinc-600 font-mono truncate">S3: ${s3.endpoint || '—'}/${s3.bucket || '—'}/${s3.prefix || ''}</div>
         </div>
@@ -2527,8 +2624,8 @@ const TopologyView = ({ token, onCreate, navigate }) => {
 
       <!-- Hosts: one-line summary + deep-link (full host mgmt lives in Fleet › Hosts) -->
       <button onClick=${() => navigate?.('fleet', 'hosts')}
-        class="w-full frame frame-hover px-3 py-2 flex items-center gap-2 text-left">
-        <${Server} className="w-3 h-3 text-zinc-500" strokeWidth=${1.5}/>
+        class="w-full frame frame-hover px-3 py-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-left">
+        <${Server} className="w-3 h-3 text-zinc-500 shrink-0" strokeWidth=${1.5}/>
         <span class="text-[11px] text-zinc-200">${hosts.length} hosts</span>
         <span class="text-[9px] text-zinc-600 tabular-nums">${totalLiveSbx} live sbx · ${fmtBytes(totalCasBytes)} cas cached</span>
         <span class="ml-auto text-[10px] text-brand-400">manage hosts →</span>
@@ -2536,36 +2633,43 @@ const TopologyView = ({ token, onCreate, navigate }) => {
 
       <!-- Templates table — the actual content -->
       <div class="frame">
-        <div class="border-b border-zinc-900 px-3 py-1.5 flex items-center gap-2">
-          <${FileBox} className="w-3 h-3 text-zinc-500" strokeWidth=${1.5}/>
+        <div class="border-b border-zinc-900 px-3 py-1.5 flex flex-wrap items-center gap-x-2 gap-y-1.5">
+          <${FileBox} className="w-3 h-3 text-zinc-500 shrink-0" strokeWidth=${1.5}/>
           <span class="text-[11px] text-zinc-200">templates · ${visible.length}/${tagged.length}</span>
-          <div class="flex gap-1 ml-auto items-center">
+          <div class="flex flex-wrap gap-1 sm:ml-auto items-center">
             <${FilterBtn} id="needs-attention" label="needs attention" count=${(sum.needs_chunk ?? 0) + (sum.missing ?? 0)} />
             <${FilterBtn} id="active"          label="active"          count=${tagged.filter(t => (t.liveSbx ?? 0) > 0 || t._cls.tag !== 'unused').length} />
             <${FilterBtn} id="all"             label="all (ready)"     count=${tagged.length} />
-            ${onCreate && html`<button onClick=${onCreate} class="text-[10px] px-2 py-1 border border-zinc-700 text-zinc-200 hover:border-zinc-500 ml-1">+ new template</button>`}
+            ${onCreate && html`<button onClick=${onCreate} class="text-[10px] px-2 py-1 border border-zinc-700 text-zinc-200 hover:border-zinc-500 sm:ml-1">+ new template</button>`}
           </div>
         </div>
-        <!-- Column header -->
-        <div class="grid items-center gap-2 px-3 py-1.5 text-[8px] text-zinc-600 uppercase tracking-wider border-b border-zinc-900" style=${{ gridTemplateColumns: TPL_GRID_COLS }}>
-          <span></span>
-          <span>name · version</span>
-          <span>kind</span>
-          <span>hosts (xff IP last octet)</span>
-          <span class="text-right">live</span>
-          <span class="text-right">total</span>
-          <span class="text-right">size</span>
-          <span>used / age</span>
-          <span></span>
+        <!-- The row track list is mostly fixed px, so below md the whole body
+             (header + rows) scrolls sideways as one block — scrolling the header
+             away from its columns is what makes a wide table unreadable. -->
+        <div class="table-scroll">
+          <div class="grid-scroll-body">
+            <!-- Column header -->
+            <div class="grid items-center gap-2 px-3 py-1.5 text-[8px] text-zinc-600 uppercase tracking-wider border-b border-zinc-900" style=${{ gridTemplateColumns: TPL_GRID_COLS }}>
+              <span></span>
+              <span>name · version</span>
+              <span>kind</span>
+              <span>hosts (xff IP last octet)</span>
+              <span class="text-right">live</span>
+              <span class="text-right">total</span>
+              <span class="text-right">size</span>
+              <span>used / age</span>
+              <span></span>
+            </div>
+            ${visible.length === 0 ? html`<div class="px-3 py-6 text-[10px] text-zinc-600 text-center">no templates in this view</div>` : null}
+            ${visible.map(t => html`<${TemplateRow} key=${t.id} tpl=${t} hosts=${hosts} token=${token} onAction=${m => setToast(m)} />`)}
+          </div>
         </div>
-        ${visible.length === 0 ? html`<div class="px-3 py-6 text-[10px] text-zinc-600 text-center">no templates in this view</div>` : null}
-        ${visible.map(t => html`<${TemplateRow} key=${t.id} tpl=${t} hosts=${hosts} token=${token} onAction=${m => setToast(m)} />`)}
       </div>
 
       <!-- Activity: deep-link to the full log (Observability › Commands) -->
       <button onClick=${() => navigate?.('observability', 'commands')}
-        class="w-full frame frame-hover px-3 py-2 flex items-center gap-2 text-left">
-        <${Activity} className="w-3 h-3 text-zinc-500" strokeWidth=${1.5}/>
+        class="w-full frame frame-hover px-3 py-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-left">
+        <${Activity} className="w-3 h-3 text-zinc-500 shrink-0" strokeWidth=${1.5}/>
         <span class="text-[11px] text-zinc-200">recent activity</span>
         <span class="text-[9px] text-zinc-600">${(activity || []).length} events · last 6h</span>
         <span class="ml-auto text-[10px] text-brand-400">view commands →</span>
@@ -2769,6 +2873,9 @@ const ConfigView = ({ token }) => {
       ${cats.map(cat => html`
         <div key=${cat}>
           <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-1 px-1">${cat}</div>
+          <!-- is-prose: the key column carries a sentence of description, so this
+               one gets a plain min-width floor and wraps, not max-content. -->
+          <div class="table-scroll is-prose">
           <table class="w-full text-xs"><tbody>
             ${cfg.filter(c => c.category === cat).map(item => {
               const draft = edits[item.key];
@@ -2846,6 +2953,7 @@ const ConfigView = ({ token }) => {
                 </tr>`;
             })}
           </tbody></table>
+          </div>
         </div>`)}
       <div class="text-[10px] text-zinc-600 px-1">changes apply fleet-wide within ~20s · every write is server-validated + audited · pricing is not retroactive</div>
     </div>`;
@@ -2946,7 +3054,7 @@ const BillingCreditsView = ({ token }) => {
     <div class="space-y-4">
       <!-- blast radius -->
       <div>
-        <div class="flex items-baseline gap-3 px-1 mb-1">
+        <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1 px-1 mb-1">
           <div class="text-[11px] uppercase tracking-wider text-zinc-500">enforcement blast radius</div>
           <div class="text-[10px] text-zinc-600">
             ${numStr(brOrgsBlocked(data))} org(s) blocked · ${numStr(brRunningSbx(data))} running sandbox(es) · ${numStr(brNegOrgs(data))} already negative
@@ -2962,7 +3070,7 @@ const BillingCreditsView = ({ token }) => {
               ? html`<div class="p-6 text-center text-xs text-zinc-500">
                   no orgs would be blocked right now${brOrgsBlocked(data) == null ? ' (or this control plane does not report the list yet)' : ''}.
                 </div>`
-              : html`<div class="overflow-x-auto"><table class="w-full text-xs data-table">
+              : html`<div class="table-scroll"><table class="w-full text-xs data-table">
                   <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
                     <th>org</th><th>name</th><th>balance</th><th>running</th><th>negative for</th><th></th>
                   </tr></thead>
@@ -3040,7 +3148,7 @@ const BillingCreditsView = ({ token }) => {
             </div>
             ${ledger.length === 0
               ? html`<div class="text-xs text-zinc-500 mt-2">no ledger rows for this org yet.</div>`
-              : html`<table class="w-full text-xs data-table mt-2">
+              : html`<div class="table-scroll mt-2"><table class="w-full text-xs data-table">
                   <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
                     <th>when</th><th>type</th><th>amount</th><th>reason</th>
                   </tr></thead>
@@ -3052,7 +3160,7 @@ const BillingCreditsView = ({ token }) => {
                       <td class=${'tabular-nums ' + ((amt ?? 0) < 0 ? 'text-zinc-300' : 'text-emerald-300')}>${usdStr(amt, 4)}</td>
                       <td class="text-zinc-500">${r.reason || r.description || '—'}</td>
                     </tr>`;
-                  })}</tbody></table>`}
+                  })}</tbody></table></div>`}
           </div>`}
       </div>
     </div>`;
@@ -3216,7 +3324,7 @@ const ConsequencesPanel = ({ c, token, orgId, onChanged }) => {
       : { tone: 'neutral', headline: at.enabled ? 'No re-charge due' : 'Off for this org', detail: at.note, action: null };
 
   return html`
-    <div class="grid gap-2" style=${{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}>
+    <div class="grid gap-2 grid-cols-1 sm:grid-cols-3">
       <${ConsequenceCard} icon=${Gauge} label="balance"
         tone=${negative ? 'danger' : 'neutral'}
         headline=${microsUsd(c.balance_micros)}
@@ -3386,7 +3494,7 @@ const PaymentDetail = ({ id, token, onClose, onMutated }) => {
       ${p && html`<${React.Fragment}>
 
         <!-- headline figures -->
-        <div class="grid gap-2" style=${{ gridTemplateColumns: 'repeat(4, minmax(0, 1fr))' }}>
+        <div class="grid gap-2 grid-cols-2 lg:grid-cols-4">
           <${PayStat} label="charged" value=${centsUsd(p.cash_cents)}
             sub=${p.type === 'topup' ? 'auto top-up' : (p.pack_id || 'credit purchase')} />
           <${PayStat} label="credit granted" value=${microsUsd(p.credit_micros)}
@@ -3408,8 +3516,7 @@ const PaymentDetail = ({ id, token, onClose, onMutated }) => {
             <span class="font-mono text-zinc-500">${p.org_id}</span>
             <span class="text-zinc-600 ml-auto">${ageStr(p.created_at)} ago</span>
           </div>
-          <div class="grid gap-x-4 gap-y-0.5 text-[10px] font-mono text-zinc-600"
-               style=${{ gridTemplateColumns: 'repeat(2, minmax(0, 1fr))' }}>
+          <div class="grid gap-x-4 gap-y-0.5 text-[10px] font-mono text-zinc-600 grid-cols-1 sm:grid-cols-2 break-all">
             ${p.payment_intent && html`<div>pi · <span class="text-zinc-400">${p.payment_intent}</span></div>`}
             ${p.checkout_session && html`<div>cs · <span class="text-zinc-400">${p.checkout_session}</span></div>`}
             ${p.order_id && html`<div>order · <span class="text-zinc-400">${p.order_id}</span></div>`}
@@ -3496,6 +3603,7 @@ const PaymentDetail = ({ id, token, onClose, onMutated }) => {
         ${(data.clawbacks?.length > 0) && html`
           <div>
             <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1 px-0.5">clawbacks against this payment</div>
+            <div class="table-scroll">
             <table class="w-full text-xs data-table">
               <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
                 <th>when</th><th>type</th><th>credit</th><th>cash</th><th>by</th><th>reason</th>
@@ -3510,11 +3618,13 @@ const PaymentDetail = ({ id, token, onClose, onMutated }) => {
                   <td class="text-zinc-500">${r.reason || r.description || '—'}</td>
                 </tr>`)}
               </tbody></table>
+            </div>
           </div>`}
 
         ${(data.refund_requests?.length > 0) && html`
           <div>
             <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1 px-0.5">refunds issued from this panel</div>
+            <div class="table-scroll">
             <table class="w-full text-xs data-table">
               <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
                 <th>when</th><th>amount</th><th>state</th><th>refund id</th><th>reason</th>
@@ -3528,12 +3638,13 @@ const PaymentDetail = ({ id, token, onClose, onMutated }) => {
                   <td class="text-zinc-500">${r.failure_message || r.reason || '—'}</td>
                 </tr>`)}
               </tbody></table>
+            </div>
           </div>`}
       <//>`}
     </div>`;
 
   return html`
-    <div class="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6"
+    <div class="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-2 sm:p-6"
       onClick=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div class="modal-shell" style=${{ maxWidth: '940px' }}>
         <div class="modal-head">
@@ -3600,7 +3711,7 @@ const PaymentsView = ({ token }) => {
             ? html`<div class="p-8 text-center text-xs text-zinc-500">
                 no payments match${q || type !== 'all' || state !== 'all' ? ' these filters' : ' yet'}.
               </div>`
-            : html`<div class="overflow-x-auto"><table class="w-full text-xs data-table">
+            : html`<div class="table-scroll"><table class="w-full text-xs data-table">
                 <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
                   <th>when</th><th>org</th><th>type</th>
                   <th class="text-right">charged</th><th class="text-right">credit</th><th class="text-right">refunded</th>
@@ -3678,7 +3789,7 @@ const PromoRedemptions = ({ token, promo }) => {
   if (err) return html`<div class="px-3 py-3 text-red-400 text-[11px]">${err}</div>`;
   if (rows.length === 0) return html`<div class="px-3 py-3 text-[11px] text-zinc-500">no redemptions yet.</div>`;
   return html`
-    <div class="px-3 pb-3">
+    <div class="px-3 pb-3 table-scroll">
       <table class="w-full text-[11px] data-table">
         <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
           <th>org</th><th>amount</th><th>redeemed</th>
@@ -3781,7 +3892,7 @@ const CreatePromotionModal = ({ token, onClose, onCreated }) => {
             ? html`<${Input} value=${code} onChange=${(e) => setCode(e.target.value.toUpperCase())} placeholder="SUMMER25" className="font-mono" />`
             : html`<div class="text-[11px] text-zinc-500">a code is generated on save.</div>`}
         <//>
-        <div class="grid grid-cols-2 gap-3">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <${Field} label="starts">
             <${DateTimePicker} value=${startsAt} onChange=${setStartsAt}
               placeholder="pick a start" aria-label="promotion start" />
@@ -3844,7 +3955,7 @@ const PromotionsView = ({ token }) => {
 
   return html`
     <div>
-      <div class="p-3 border-b border-zinc-800 flex items-center gap-3">
+      <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3">
         <div class="text-[11px] text-zinc-500">${rows.length ? `${rows.length} promotion(s)` : ''}</div>
         <div class="ml-auto">
           <${Btn} variant="primary" onClick=${() => setCreating(true)}>
@@ -3855,7 +3966,7 @@ const PromotionsView = ({ token }) => {
       ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
         loading && rows.length === 0 ? html`<${SkelTable} heads=${['', 'code', 'credit', 'window', 'redeemed', 'exposure', 'status', 'actions']} cols=${[{ w: 20 }, { w: 100, cls: 'font-mono' }, { w: 60, num: true }, { w: 140 }, { w: 70, num: true }, { w: 150, num: true }, { type: 'badge' }, { type: 'btns', n: 2, cls: 'text-right' }]} n=${6} />` :
         rows.length === 0 ? html`<div class="p-6 text-center text-zinc-500 text-xs">no promotions yet. create one to get started.</div>` : html`
-        <div class="overflow-x-auto">
+        <div class="table-scroll">
         <table class="w-full text-xs data-table">
           <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
             <th></th><th>code</th><th>credit</th><th>window</th><th>redeemed</th><th>exposure</th><th>status</th><th class="text-right pr-3">actions</th>
@@ -3947,7 +4058,7 @@ const TiersView = ({ token }) => {
       ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
         loading && rows.length === 0 ? html`<${SkelTable} heads=${['org', 'from → to', 'rank', 'mode', 'signals', 'when', 'actions']} cols=${[{ w: 140 }, { w: 110 }, { w: 40, num: true }, { type: 'badge' }, { w: 160 }, { w: 60 }, { type: 'btns', n: 1, cls: 'text-right' }]} n=${8} />` :
         rows.length === 0 ? html`<div class="p-6 text-center text-zinc-500 text-xs">no automatic tier grants yet.</div>` : html`
-        <div class="overflow-x-auto">
+        <div class="table-scroll">
         <table class="w-full text-xs data-table">
           <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
             <th>org</th><th>from → to</th><th class="text-right">rank</th><th>mode</th><th>signals</th><th>when</th><th class="text-right pr-3">actions</th>
@@ -4066,7 +4177,7 @@ const ProfitabilityView = ({ token }) => {
     ['cost / vCPU·hr', usd(cost.cost_per_vcpu_hour_usd, 4), num(cost.capacity.vcpu) + ' vCPU capacity'],
   ];
   const pnlCard = (title, d, isTarget) => html`
-    <div class=${'frame p-5 ' + (isTarget ? 'border-brand-500/30' : '')}>
+    <div class=${'frame p-4 sm:p-5 ' + (isTarget ? 'border-brand-500/30' : '')}>
       <div class="flex items-center gap-2 mb-4">
         <div class="text-[11px] uppercase tracking-wider text-zinc-500">${title}</div>
         ${isTarget ? html`<span class="badge border-brand-700 text-brand-400 text-[9px]">modeled</span>` : ''}
@@ -4086,12 +4197,12 @@ const ProfitabilityView = ({ token }) => {
     </div>`;
   return html`
     <div class="space-y-6">
-      <div class="flex items-center gap-3">
+      <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
         ${seg([[24, '24h'], [168, '7d'], [720, '30d']], hours, setHours)}
-        <span class="ml-auto text-[10px] uppercase tracking-wider text-zinc-600">read-only model · live billing untouched</span>
+        <span class="sm:ml-auto text-[10px] uppercase tracking-wider text-zinc-600">read-only model · live billing untouched</span>
       </div>
 
-      <div class="frame bg-zinc-950/40 p-5 flex items-baseline gap-4">
+      <div class="frame bg-zinc-950/40 p-4 sm:p-5 flex flex-wrap items-baseline gap-4">
         <div>
           <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">profit · ${winLabel}</div>
           <div class=${'text-4xl tabular-nums ' + mColor(cur.margin_pct)}>${usd(cur.profit_usd)}</div>
@@ -4102,8 +4213,8 @@ const ProfitabilityView = ({ token }) => {
         </div>
       </div>
 
-      <div class="frame bg-zinc-950/40 p-5">
-        <div class="flex items-center justify-between mb-5">
+      <div class="frame bg-zinc-950/40 p-4 sm:p-5">
+        <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 mb-5">
           <div class="text-[11px] uppercase tracking-wider text-zinc-500">revenue history</div>
           <div class="text-[10px] text-zinc-600">bars = billed revenue / ${data.series && data.series.bucket || 'day'} · <span class="text-red-400/80">line = infra cost</span></div>
         </div>
@@ -4133,8 +4244,8 @@ const ProfitabilityView = ({ token }) => {
       </div>
 
       ${intl.orgs && intl.orgs.length ? html`
-      <div class="frame bg-zinc-950/40 p-5">
-        <div class="flex items-baseline justify-between mb-3">
+      <div class="frame bg-zinc-950/40 p-4 sm:p-5">
+        <div class="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 mb-3">
           <div class="text-[11px] uppercase tracking-wider text-zinc-500">internal spend · ${winLabel}</div>
           <div class="text-[10px] text-zinc-600">excluded from revenue · valued at current rates</div>
         </div>
@@ -4151,8 +4262,8 @@ const ProfitabilityView = ({ token }) => {
         </div>
       </div>` : ''}
 
-      <div class="frame p-5">
-        <div class="flex items-center justify-between mb-4">
+      <div class="frame p-4 sm:p-5">
+        <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 mb-4">
           <div class="text-[11px] uppercase tracking-wider text-zinc-500">pricing · competitor vs platinum <span class="text-zinc-600">($/hr)</span></div>
           <div class="flex items-center gap-2 text-[12px]">
             <span class="text-zinc-600">target × competitor</span>
@@ -4170,16 +4281,16 @@ const ProfitabilityView = ({ token }) => {
         ${pnlCard('at ⅓-of-competitor pricing', tgt, true)}
       </div>
 
-      <div class="frame p-5">
-        <div class="flex items-center justify-between mb-1">
+      <div class="frame p-4 sm:p-5">
+        <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 mb-1">
           <div class="text-[11px] uppercase tracking-wider text-zinc-500">infra cost · per host</div>
           <div class="text-[10px] text-zinc-600">set real $/hr — feeds the P&L above</div>
         </div>
         <div class="text-[11px] text-zinc-600 mb-4">unpriced hosts use the <span class="text-zinc-400">$${num(cost.fallback_host_usd_per_hour, 2)}/hr</span> fallback (settings · pricing.infra_cost_per_host_hour_usd)</div>
         <div class="divide-y divide-zinc-900">
           ${(data.hosts || []).map((h) => html`
-            <div key=${h.id} class="flex items-center gap-4 py-3">
-              <div class="min-w-0 flex-1">
+            <div key=${h.id} class="flex flex-wrap items-center gap-x-4 gap-y-2 py-3">
+              <div class="min-w-0 flex-1 basis-full sm:basis-0">
                 <div class="text-[13px] text-zinc-200 truncate">${h.sku || h.id}${h.region ? html` <span class="text-zinc-600 text-[11px]">${h.region}</span>` : ''}</div>
                 <div class="text-[11px] text-zinc-500">${num(h.vcpu)} vCPU · ${num(h.ram_gib)} GiB · ${num(h.disk_gb)} GB${h.state !== 'ready' ? html` · <span class="text-amber-400">${h.state}</span>` : ''}</div>
               </div>
@@ -4426,7 +4537,7 @@ const InvitesTab = ({ token }) => {
       ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
         loading && (data.rows || []).length === 0 ? html`<${SkelTable} heads=${['email', 'org', 'role', 'status', 'expires', 'invited by', 'actions']} cols=${[{ w: 180 }, { w: 120, cls: 'font-mono' }, { w: 60 }, { type: 'badge' }, { w: 90 }, { w: 140 }, { type: 'btns', n: 2, cls: 'text-right' }]} n=${12} />` :
         filteredRows.length === 0 ? html`<div class="p-6 text-center text-zinc-500 text-xs">no invites match.</div>` : html`
-        <div class="overflow-x-auto">
+        <div class="table-scroll">
         <table class="w-full text-xs data-table">
           <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
             <th>email</th><th>org</th><th>role</th><th>status</th><th>expires</th><th>invited by</th><th class="text-right pr-3">actions</th>
@@ -4493,6 +4604,7 @@ const NAV = [
 const Shell = ({ token, onLogout, theme, onSetTheme }) => {
   const [tab, setTab] = useState('overview');     // active top-level section
   const [sub, setSub] = useState(null);           // active sub-tab within the section
+  const [navOpen, setNavOpen] = useState(false);  // mobile: the rail is a drawer
   const [shellTarget, setShellTarget] = useState(null);
   const [showNewSbx, setShowNewSbx] = useState(false);
   const [showNewTpl, setShowNewTpl] = useState(false);
@@ -4510,6 +4622,17 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
       .catch(() => setIdentity(null));
   }, []);
 
+  // Escape closes the mobile nav drawer — same reflex as every dialog here.
+  // Must stay ABOVE the loading/error early-returns below: a hook declared
+  // after them runs on the loaded render but not the loading one, which is
+  // "Rendered more hooks than during the previous render" and a blank panel.
+  useEffect(() => {
+    if (!navOpen) return;
+    const onKey = (e) => { if (e.key === 'Escape') setNavOpen(false); };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [navOpen]);
+
   if (loading && !data) return html`<div class="min-h-screen flex items-center justify-center text-zinc-500"><${Spinner} /><span class="ml-2 text-xs">loading cluster…</span></div>`;
   if (err && !data) return html`<div class="min-h-screen flex items-center justify-center text-red-400 text-xs">${err}</div>`;
 
@@ -4524,6 +4647,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
     const sec = NAV.find((n) => n.id === sectionId);
     setTab(sectionId);
     setSub(subId || sec?.subs?.[0]?.id || null);
+    setNavOpen(false);   // mobile: the drawer got you here, get out of the way
   };
 
   const Body = () => {
@@ -4532,7 +4656,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
       case 'fleet':
         return activeSub === 'templates'
           ? html`<${TopologyView} token=${token} onCreate=${() => setShowNewTpl(true)} navigate=${navigate} />`
-          : html`<${Card} title="hosts"><${HostsTab} hosts=${data?.hosts || []} token=${token} onAddHost=${() => setShowAddHost(true)} onScaleway=${() => setShowScaleway(true)} /><//>`;
+          : html`<${Card} title="hosts"><${HostsTab} hosts=${data?.hosts || []} sourceVersion=${data?.sourceVersion || ''} hostSourceVersions=${data?.hostSourceVersions || []} token=${token} onAddHost=${() => setShowAddHost(true)} onScaleway=${() => setShowScaleway(true)} /><//>`;
       case 'workloads': return html`<${Card} title="compute units · all orgs"><${SandboxesTab} token=${token} onShell=${setShellTarget} onCreate=${() => setShowNewSbx(true)} /><//>`;
       case 'orgs':
         if (activeSub === 'invites') return html`<${Card} title="beta invites · admin"><${InvitesTab} token=${token} /><//>`;
@@ -4556,22 +4680,24 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
 
   // One sidebar entry: a section button + (when active and sectioned) its inline
   // sub-tab list. Active treatment mirrors the user dashboard (brand accent).
+  // Rows are taller below md (py-2.5 vs py-1.5) — the desktop rail is a dense
+  // pointer target, the drawer is a thumb target.
   const navItem = (n) => {
     const active = tab === n.id;
     return html`
       <div key=${n.id}>
         <button onClick=${() => navigate(n.id)}
-          class=${`w-full px-4 py-1.5 text-xs flex items-center gap-2.5 transition border-l-2 ${active ? 'bg-brand-500/10 border-brand-500 text-brand-400' : 'border-transparent text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900'}`}>
-          <${n.icon} className="w-3.5 h-3.5" strokeWidth=${1.5} />
+          class=${`w-full px-4 py-2.5 md:py-1.5 text-xs flex items-center gap-2.5 transition border-l-2 ${active ? 'bg-brand-500/10 border-brand-500 text-brand-400' : 'border-transparent text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900'}`}>
+          <${n.icon} className="w-3.5 h-3.5 shrink-0" strokeWidth=${1.5} />
           <span>${n.label}</span>
           ${n.id === 'observability' && html`<${StuckBadge} token=${token} />`}
         </button>
         ${active && n.subs && html`
           <div class="pb-1">
             ${n.subs.map((s) => html`
-              <button key=${s.id} onClick=${() => setSub(s.id)}
-                class=${`w-full pl-10 pr-4 py-1 text-[11px] text-left flex items-center gap-2 transition ${activeSub === s.id ? 'text-brand-400' : 'text-zinc-500 hover:text-zinc-200'}`}>
-                <span class=${`w-1 h-1 rounded-full ${activeSub === s.id ? 'bg-brand-400' : 'bg-zinc-700'}`}></span>
+              <button key=${s.id} onClick=${() => { setSub(s.id); setNavOpen(false); }}
+                class=${`w-full pl-10 pr-4 py-2 md:py-1 text-[11px] text-left flex items-center gap-2 transition ${activeSub === s.id ? 'text-brand-400' : 'text-zinc-500 hover:text-zinc-200'}`}>
+                <span class=${`w-1 h-1 rounded-full shrink-0 ${activeSub === s.id ? 'bg-brand-400' : 'bg-zinc-700'}`}></span>
                 <span>${s.label}</span>
               </button>`)}
           </div>`}
@@ -4580,12 +4706,27 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
 
   return html`
     <div class="h-screen flex overflow-hidden">
-      <!-- sidebar — sticks at full viewport height with its own scroll if it overflows -->
-      <aside class="w-52 border-r border-zinc-800 bg-zinc-950 flex flex-col flex-shrink-0 h-screen overflow-y-auto">
+      <!-- Mobile scrim. Always mounted so the drawer can fade rather than pop;
+           pointer-events-none while closed keeps it out of the way. -->
+      <div onClick=${() => setNavOpen(false)} aria-hidden="true"
+        class=${'fixed inset-0 z-40 bg-black/60 md:hidden transition-opacity duration-200 '
+          + (navOpen ? 'opacity-100' : 'opacity-0 pointer-events-none')}></div>
+
+      <!-- sidebar — a static rail at md+, an overlay drawer below it. Always
+           mounted (never conditionally rendered) so it can slide both ways and
+           so its poll clock / sign-out stay in the tree. -->
+      <aside class=${'w-64 md:w-52 border-r border-zinc-800 bg-zinc-950 flex flex-col flex-shrink-0 h-screen overflow-y-auto '
+          + 'fixed inset-y-0 left-0 z-50 transition-transform duration-200 ease-out will-change-transform '
+          + (navOpen ? 'translate-x-0 ' : '-translate-x-full ')
+          + 'md:static md:z-auto md:translate-x-0 md:transition-none'}>
         <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 flex-shrink-0 text-zinc-100">
           <${PtLogo} />
           <span class="text-zinc-600">·</span>
           <span class="text-[10px] text-zinc-600 uppercase tracking-wider">admin · par2</span>
+          <button onClick=${() => setNavOpen(false)} aria-label="Close navigation"
+            class="md:hidden ml-auto -mr-1 w-8 h-8 inline-flex items-center justify-center text-zinc-500 hover:text-zinc-100">
+            <${X} className="w-4 h-4" strokeWidth=${1.5} />
+          </button>
         </div>
         <nav class="flex-1 py-2 overflow-y-auto">
           ${NAV.filter((n) => !n.bottom).map(navItem)}
@@ -4594,15 +4735,23 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
           ${NAV.filter((n) => n.bottom).map(navItem)}
         </div>
         <div class="border-t border-zinc-800 p-3 space-y-1.5">
+          <!-- Identity lives here as well as in the header: below lg the header
+               has no room for an email address, and "who am I signed in as" is
+               not something an operator panel should ever hide. -->
+          ${identity?.email && html`
+            <div class="lg:hidden pb-1.5 mb-0.5 border-b border-zinc-900">
+              <div class="text-[9px] uppercase tracking-wider text-zinc-600">signed in as</div>
+              <div class="text-[10px] text-zinc-300 truncate" title=${identity.email}>${identity.email}</div>
+            </div>`}
           <div class="flex items-center gap-2 text-[10px] text-zinc-600">
             <span class="w-1.5 h-1.5 bg-emerald-500"></span>
             <span class="tabular-nums">${data?.now?.slice(11, 19) || ''}</span>
             <span class="ml-auto">3s poll</span>
           </div>
-          <button onClick=${reload} class="w-full text-[10px] text-zinc-500 hover:text-zinc-200 flex items-center gap-1.5 px-1">
+          <button onClick=${reload} class="w-full text-[10px] text-zinc-500 hover:text-zinc-200 flex items-center gap-1.5 px-1 py-1 md:py-0">
             <${RefreshCw} className="w-3 h-3" strokeWidth=${1.5} /> refresh
           </button>
-          <button onClick=${onLogout} class="w-full text-[10px] text-zinc-500 hover:text-zinc-200 flex items-center gap-1.5 px-1">
+          <button onClick=${onLogout} class="w-full text-[10px] text-zinc-500 hover:text-zinc-200 flex items-center gap-1.5 px-1 py-1 md:py-0">
             <${LogOut} className="w-3 h-3" strokeWidth=${1.5} /> sign out
           </button>
           <div class="text-[9px] text-zinc-600 tracking-wider mt-2">${BUILD}</div>
@@ -4611,11 +4760,17 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
 
       <!-- main — the only thing that scrolls -->
       <main class="flex-1 min-w-0 grid-bg h-screen overflow-y-auto">
-        <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 sticky top-0 z-10 bg-zinc-950/95 backdrop-blur-sm">
-          <span class="text-zinc-500">$</span>
-          <span class="text-sm text-zinc-200">pt ${tab}${activeSub ? ` ${activeSub}` : ''}</span>
-          <span class="text-[10px] text-zinc-600 caret"></span>
-          <div class="ml-auto flex items-center gap-2">
+        <div class="px-2 md:px-4 h-11 flex items-center border-b border-zinc-800 gap-2 sticky top-0 z-30 bg-zinc-950/95 backdrop-blur-sm">
+          <button onClick=${() => setNavOpen(true)} aria-label="Open navigation"
+            class="md:hidden -ml-1 w-9 h-9 shrink-0 inline-flex items-center justify-center text-zinc-400 hover:text-zinc-100">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <line x1="3" x2="21" y1="6" y2="6" /><line x1="3" x2="21" y1="12" y2="12" /><line x1="3" x2="21" y1="18" y2="18" />
+            </svg>
+          </button>
+          <span class="text-zinc-500 hidden sm:inline">$</span>
+          <span class="text-[13px] sm:text-sm text-zinc-200 truncate min-w-0">pt ${tab}${activeSub ? ` ${activeSub}` : ''}</span>
+          <span class="text-[10px] text-zinc-600 caret hidden sm:inline"></span>
+          <div class="ml-auto flex items-center gap-1.5 sm:gap-2 shrink-0">
             <div class="inline-flex frame overflow-hidden" role="group" aria-label="Color theme">
               ${[['light', Sun], ['system', Monitor], ['dark', Moon]].map(([m, Icon]) => html`
                 <button key=${m} onClick=${() => onSetTheme(m)} title=${'Theme: ' + m} aria-label=${'Theme: ' + m} aria-pressed=${theme === m}
@@ -4624,16 +4779,31 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
                 </button>`)}
             </div>
             ${identity?.email && html`
-              <span class="text-[11px] text-zinc-500">signed in as</span>
-              <span class="text-[11px] text-zinc-200 tabular-nums">${identity.email}</span>
+              <span class="text-[11px] text-zinc-500 hidden xl:inline">signed in as</span>
+              <span class="text-[11px] text-zinc-200 tabular-nums hidden lg:inline max-w-[220px] truncate" title=${identity.email}>${identity.email}</span>
             `}
-            <button onClick=${onLogout}
+            <button onClick=${onLogout} title="sign out" aria-label="sign out"
               class="text-[11px] text-zinc-300 hover:text-red-300 border border-zinc-800 hover:border-red-500/40 px-2 py-1 flex items-center gap-1.5 transition">
-              <${LogOut} className="w-3 h-3" strokeWidth=${1.5} /> sign out
+              <${LogOut} className="w-3 h-3" strokeWidth=${1.5} /><span class="hidden sm:inline">sign out</span>
             </button>
           </div>
         </div>
-        <div class="p-3">${Body()}</div>
+
+        <!-- Sub-tabs below md. They live in the drawer too, but a drawer
+             round-trip per sub-tab is not a workable way to move between
+             'billing' and 'credits'; this strip is thumb-reachable and scrolls
+             sideways when the labels overrun the width. -->
+        ${subs.length > 0 && html`
+          <div class="md:hidden tabs-scroll flex items-stretch gap-1 px-2 py-1.5 border-b border-zinc-800 bg-zinc-950/95 backdrop-blur-sm sticky top-11 z-20">
+            ${subs.map((s) => html`
+              <button key=${s.id} onClick=${() => setSub(s.id)}
+                class=${'px-2.5 py-1.5 text-[11px] whitespace-nowrap shrink-0 border transition-colors '
+                  + (activeSub === s.id ? 'border-brand-500 text-brand-400 bg-brand-500/10' : 'border-zinc-800 text-zinc-500')}>
+                ${s.label}
+              </button>`)}
+          </div>`}
+
+        <div class="p-2 sm:p-3">${Body()}</div>
       </main>
 
       ${shellTarget && html`<${TerminalModal} sandbox=${shellTarget} token=${token} onClose=${() => setShellTarget(null)} />`}

@@ -31,13 +31,92 @@ SHA=$(git rev-parse --short=12 HEAD 2>/dev/null || echo "unknown")
 DIRTY=""
 if [ -n "$(git status --porcelain 2>/dev/null | head -1)" ]; then DIRTY="-dirty"; fi
 VERSION="git:${SHA}${DIRTY}"
+
+# Which agent builds are CURRENT for this source tree.
+#
+# The admin "update available" badge compares a host's agent_version against what
+# the CP serves. Comparing against PT_SOURCE_VERSION alone is wrong: that bumps on
+# EVERY CP deploy, including commits touching no host code, so the entire fleet
+# instantly looks stale and the badge cries wolf. (It previously took a MAJORITY
+# VOTE of fleet versions, which was worse — two stale hosts outvoted the one host
+# actually on main and the up-to-date machine got flagged.)
+#
+# Every commit after the last host-touching one produces byte-identical host
+# binaries, so "current" is the SET [last host-touching commit .. HEAD]. The last
+# sha is listed explicitly rather than using ${LAST}^..HEAD, because the ^ form
+# errors on a repo with no parent commit.
+HOST_SRC_LAST=$(git log -1 --format=%H -- hosts/ apps/edge/ 2>/dev/null || true)
+if [ -n "$HOST_SRC_LAST" ]; then
+  HOST_VERSIONS=$( { git rev-parse --short=12 "$HOST_SRC_LAST"; \
+                     git log --format=%h --abbrev=12 "${HOST_SRC_LAST}..HEAD"; } | paste -sd, - )
+else
+  HOST_VERSIONS=""
+fi
 log "deploying $VERSION → ${CP_HOSTS[*]}"
+log "host builds considered current: ${HOST_VERSIONS:-<none>}"
 
 # 1. Build binaries (skip with PT_NO_BUILD=1 if dist/ is already current).
 # Shared with the deploy-hosts GitHub Action via infra/build-host-binaries.sh
 # so both build identically (same version stamp, same flags).
 if [ "${PT_NO_BUILD:-0}" != "1" ]; then
   VERSION="$VERSION" infra/build-host-binaries.sh
+fi
+
+# 1b. The binaries in dist/ must actually BE the version we are about to label
+# them with. PT_NO_BUILD ships whatever is already in dist/, while step 3 stamps
+# PT_SOURCE_VERSION from the current git sha — so a stale dist/ gets deployed
+# wearing a fresh label, and the lie is invisible until a host misbehaves.
+#
+# That is not hypothetical. On 2026-08-03 prod node-4 was installed FRESH and
+# came up on a 2026-07-14 agent: the CP bundle was a Jul-14 build labelled
+# git:70d330fe0e02 (Aug 2). Three weeks of host fixes missing — the cas.gc op
+# (so its sweeps failed with "unknown op"), the build cgroup EBUSY fix, the /dev
+# runtime capability guard. node-1/node-2 were fine only because they are rolled
+# by the CI workflow, which always builds from source. Every host INSTALLED from
+# the CP inherited the stale binary.
+#
+# The version is compiled in via -ldflags, so read it back and fail loudly on a
+# mismatch. A host bootstrapping from the wrong code is worth stopping a deploy.
+#
+# An ABSENT binary is the more dangerous half. dist/ is gitignored, so a CI
+# checkout starts empty; with PT_NO_BUILD=1 and nothing built, the bundle ships
+# no binaries at all and the CP silently keeps the last one it was ever given.
+# That is how the prod bundle stayed frozen on a Jul-14 build for three weeks.
+# Refuse rather than leave the CP serving an unknown vintage to new hosts.
+for bin in host-agent invm-agent pt-ka; do
+  if [ ! -f "dist/$bin" ]; then
+    echo "ERROR: dist/$bin is missing, so this deploy would ship no host binaries and" >&2
+    echo "       leave ${CP_HOSTS[*]} serving whatever /install bundle they already have." >&2
+    echo "       Run infra/build-host-binaries.sh first (or drop PT_NO_BUILD=1)." >&2
+    exit 1
+  fi
+done
+
+# Only host-agent carries a compiled-in version (-X main.agentVersion); the
+# others are unstamped, so there is nothing to compare for them.
+#
+# Every substitution below is `|| true`-guarded: under `set -euo pipefail` a
+# grep that matches nothing — or a missing `go`/`strings` on the runner — makes
+# the assignment non-zero and kills the whole deploy. That is exactly what this
+# guard did on its first run against prod (it aborted the CP deploy at
+# invm-agent, which has no stamp). Fail-closed is right for a version MISMATCH;
+# it is not right for "the version could not be read".
+agent_built=""
+if command -v go >/dev/null 2>&1; then
+  agent_built=$(go version -m dist/host-agent 2>/dev/null | grep -m1 -oE 'main\.agentVersion=[^" ]+' | cut -d= -f2 || true)
+fi
+if [ -z "$agent_built" ] && command -v strings >/dev/null 2>&1; then
+  agent_built=$(strings dist/host-agent 2>/dev/null | grep -m1 -oE 'git:[0-9a-f]{12}(-dirty)?' || true)
+fi
+if [ -z "$agent_built" ]; then
+  echo "WARN: could not read the compiled-in version from dist/host-agent (no go/strings?) — shipping unverified" >&2
+elif [ "$agent_built" != "$VERSION" ]; then
+  echo "ERROR: dist/host-agent was built at '$agent_built' but this deploy labels the bundle '$VERSION'." >&2
+  echo "       Newly installed hosts would bootstrap '$agent_built' while the CP claims '$VERSION'." >&2
+  echo "       Rebuild (drop PT_NO_BUILD=1) or check out the matching commit." >&2
+  exit 1
+else
+  ok "host binaries verified: dist/host-agent is $agent_built"
 fi
 
 # 2+3. Stage + swap each CP node SEQUENTIALLY. Rolling node-by-node behind a
@@ -153,6 +232,9 @@ echo "✓ control-plane auth runtime dependencies load"
 # Patch /etc/platinum.env: set or update PT_SOURCE_VERSION.
 sed -i '/^PT_SOURCE_VERSION=/d' /etc/platinum.env
 echo "PT_SOURCE_VERSION=$VERSION" >> /etc/platinum.env
+# The set of agent shas that are current for this tree (see HOST_VERSIONS above).
+sed -i '/^PT_HOST_SOURCE_VERSIONS=/d' /etc/platinum.env
+echo "PT_HOST_SOURCE_VERSIONS=$HOST_VERSIONS" >> /etc/platinum.env
 
 # Zero-downtime blue-green deploy (SO_REUSEPORT). Install/refresh the templated
 # unit, cap the DB pool so two colors fit under PG max_connections during the
@@ -161,7 +243,12 @@ echo "PT_SOURCE_VERSION=$VERSION" >> /etc/platinum.env
 install -m 0644 /opt/platinum/infra/systemd/platinum-control-plane@.service \
   /etc/systemd/system/platinum-control-plane@.service
 systemctl daemon-reload
-grep -q '^PT_DB_POOL_MAX=' /etc/platinum.env || echo 'PT_DB_POOL_MAX=40' >> /etc/platinum.env
+# 8, not 40. A PS-10 allows 25 connections total (22 non-superuser) and this CP
+# also runs a control pool, so 40 could never fit — it exhausted the slots on
+# 2026-08-04, PgBouncer lost its own auth connection, and the fleet was served
+# the READ-ONLY REPLICA. db/client.ts clamps to what the server reports, so this
+# is just a sane starting point rather than the guarantee.
+grep -q '^PT_DB_POOL_MAX=' /etc/platinum.env || echo 'PT_DB_POOL_MAX=8' >> /etc/platinum.env
 
 # Domain-alert cron (Layer 3). Install the service+timer and enable it — without
 # this the alert-cron ships inert. Seed /etc/platinum/alert.env (dry-run until an

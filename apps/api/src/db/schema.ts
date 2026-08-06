@@ -6,7 +6,7 @@
 // `orgs`, `org_members`, `org_invites`, `user_sessions`, `password_resets`
 // was migrated to bauth_* in migrations/bauth_cutover.sql.
 
-import { pgTable, text, integer, bigint, jsonb, timestamp, primaryKey, index, uniqueIndex, unique, boolean, type AnyPgColumn } from 'drizzle-orm/pg-core';
+import { pgTable, text, integer, bigint, bigserial, jsonb, timestamp, primaryKey, index, uniqueIndex, unique, boolean, type AnyPgColumn } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization, bauthUser } from '../auth/schema';
 
@@ -321,6 +321,16 @@ export const templates = pgTable('templates', {
   // host-pinned rootfsPath, no S3 dependency. Migration is lazy — old
   // templates work unchanged until they're rebuilt.
   manifestS3Key:    text('manifest_s3_key'),
+  // Which BUCKET manifest_s3_key lives in. NULL means "resolve from the
+  // reader's own PT_S3_BUCKET", which is correct while there is exactly one
+  // bucket and ambiguous the moment there are two: a US host handed an
+  // EU-built template resolves the key against its own regional bucket and
+  // 404s at materialize. sandboxes already carry per-object buckets
+  // (snap_refs_bucket / archive_s3_bucket / backup_s3_bucket) for this reason;
+  // templates were the gap. Written on build completion from the building
+  // host's own bucket, so it records where the bytes actually landed rather
+  // than where we assume they are.
+  manifestS3Bucket: text('manifest_s3_bucket'),
   manifestSha256:   text('manifest_sha256'),         // integrity check for manifest JSON
   chunkSize:        integer('chunk_size'),           // bytes; null = legacy, expected 1048576 for chunked
   totalSizeBytes:   bigint('total_size_bytes', { mode: 'number' }), // source rootfs byte count
@@ -1462,3 +1472,40 @@ export { apps, appDeployments } from '../apps/schema';
 // EMPTY migration and reports no error at all, so the feature ships with no
 // tables and the first INSERT is the thing that tells you.
 export { orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../orgSecrets/schema';
+
+// Append-only record of every sandbox tombstone, written by the
+// trg_record_sandbox_deletion TRIGGER (migration 0038) rather than by any code
+// path here. That is the point: audit_events only ever sees deletes that went
+// through a request handler, so reconciler sweeps and hand-run psql UPDATEs left
+// no trace at all — two prod bulk deletes (742 rows on 2026-07-21, 5 rows on
+// 2026-07-22, several of them restorable) could not be attributed to anything.
+// A trigger sees every writer.
+//
+// Nothing INSERTs into this from the app. It is read-only here, for the admin
+// surface and for incident reconstruction: group by (txid, statementStart) to
+// recover one bulk statement, and hadBackup answers "was that data loss?"
+// without needing the S3 object to still exist.
+export const sandboxDeletions = pgTable('sandbox_deletions', {
+  // bigserial, not bigint: the row is INSERTed by a trigger that supplies no
+  // id, so the column must default from a sequence.
+  id:             bigserial('id', { mode: 'number' }).primaryKey(),
+  sandboxId:      text('sandbox_id').notNull(),
+  orgId:          text('org_id'),
+  deletedAt:      timestamp('deleted_at', { withTimezone: true }).notNull(),
+  prevState:      text('prev_state'),
+  newState:       text('new_state'),
+  errorMessage:   text('error_message'),
+  hadBackup:      boolean('had_backup').notNull(),
+  lastBackupAt:   timestamp('last_backup_at', { withTimezone: true }),
+  dbUser:         text('db_user').notNull(),
+  application:    text('application'),
+  clientAddr:     text('client_addr'),
+  backendPid:     integer('backend_pid').notNull(),
+  txid:           bigint('txid', { mode: 'number' }).notNull(),
+  statementStart: timestamp('statement_start', { withTimezone: true }).notNull(),
+  query:          text('query'),
+  recordedAt:     timestamp('recorded_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  sandboxIdx: index('sbx_del_sandbox_idx').on(t.sandboxId),
+  txidIdx:    index('sbx_del_txid_idx').on(t.txid, t.statementStart),
+}));

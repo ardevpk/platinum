@@ -37,21 +37,41 @@ import { connect as bunConnect } from 'bun';
 
 // Hostname suffix the gateway responds to. Set PT_SBX_DOMAIN=sbx.your.dom.
 // Anything not ending with this suffix falls through to the normal API.
-const SBX_DOMAIN = (process.env.PT_SBX_DOMAIN ?? '').toLowerCase().replace(/^\.+|\.+$/g, '');
+// Read on FIRST USE, not at module load.
+//
+// Captured at import, this became order-dependent in a way that only showed up
+// under `bun test`: every test file shares one process, so whichever file
+// imported this module first decided SBX_DOMAIN for all of them. A file that
+// imported it before setting PT_SBX_DOMAIN left the domain empty, and
+// matchSandboxHost then returned null for every host — silently turning the
+// negative assertions in other files into vacuous passes and the positive ones
+// into failures.
+//
+// Memoised on first call, so the cost is one read and production behaviour is
+// unchanged (the env does not change within a process).
+let _sbxDomain: string | null = null;
+function sbxDomainValue(): string {
+  if (_sbxDomain === null) {
+    _sbxDomain = (process.env.PT_SBX_DOMAIN ?? '').toLowerCase().replace(/^\.+|\.+$/g, '');
+  }
+  return _sbxDomain;
+}
+/** Test-only: drop the memo so a suite can set the env and re-read it. */
+export function __resetSbxDomainForTests(): void { _sbxDomain = null; }
 
 // Where each sandbox host's edge-proxy lives. The default `:80` matches the
 // systemd unit. Override only if you remap.
 const EDGE_PORT = parseInt(process.env.PT_EDGE_PORT ?? '80');
 
-export function sandboxDomainConfigured(): string { return SBX_DOMAIN; }
+export function sandboxDomainConfigured(): string { return sbxDomainValue(); }
 
 // Match `Host: <port>-<shortid>.<SBX_DOMAIN>`. Returns parsed parts or null.
 // `shortid` is the lowercase tail of `sbx_<ulid>` — the same shape the
 // existing edge-proxy uses.
 export function matchSandboxHost(hostHeader: string): { port: number; shortId: string } | null {
-  if (!SBX_DOMAIN) return null;
+  if (!sbxDomainValue()) return null;
   const host = hostHeader.toLowerCase().split(':')[0]; // strip :port if any
-  if (!host.endsWith('.' + SBX_DOMAIN)) return null;
+  if (!host.endsWith('.' + sbxDomainValue())) return null;
   const first = host.split('.')[0] ?? '';
   const m = first.match(/^(\d+)-([a-z0-9]+)$/);
   if (!m) return null;
@@ -70,8 +90,8 @@ export function matchSandboxHost(hostHeader: string): { port: number; shortId: s
 // sandbox URL ever matches here. Delete this block + the matchAppHost calls in
 // the two entry points to remove.
 export function matchAppHost(hostHeader: string): { slug: string; port: number } | null {
-  if (!SBX_DOMAIN) return null;
-  const appsSuffix = '.apps.' + SBX_DOMAIN;
+  if (!sbxDomainValue()) return null;
+  const appsSuffix = '.apps.' + sbxDomainValue();
   const host = hostHeader.toLowerCase().split(':')[0];
   if (!host.endsWith(appsSuffix)) return null;
   const slug = host.slice(0, host.length - appsSuffix.length);
@@ -93,7 +113,7 @@ export function matchAppHost(hostHeader: string): { slug: string; port: number }
 function edgeHostForApp(route: RouteRow): string {
   const port = route.exposedPorts[0];
   const shortId = route.sbxId.replace(/^sbx_/, '').toLowerCase();
-  return `${port}-${shortId}.${SBX_DOMAIN}`;
+  return `${port}-${shortId}.${sbxDomainValue()}`;
 }
 
 // Resolve <slug> → the app's CURRENT live sandbox as a RouteRow. One JOIN,
@@ -105,17 +125,51 @@ async function lookupAppRoute(slug: string): Promise<RouteRow | null> {
   const key = 'app:' + slug;
   const c = routeCache.get(key);
   if (c && c.until > now) return c.row;
+  // LIMIT 2, not 1, so an ambiguous slug is DETECTABLE rather than silently
+  // resolved. `apps` is unique on (org_id, slug) — per-org, not global (see
+  // apps/schema.ts `apps_org_slug_uniq`) — but this hostname carries no org, so
+  // two orgs can both own `myapp` and `myapp.apps.<domain>` has to pick one.
+  //
+  // It was not picking at random, which would at least have been noisy: with
+  // LIMIT 1 the planner served the row straight out of that index, and the index
+  // is ordered by (org_id, slug), so the LOWEST org_id won every time. Org ids
+  // are time-ordered ULIDs, so the OLDER org deterministically and permanently
+  // captured a newer org's slug (measured 20/20). Slugs are caller-chosen and
+  // the create path only rejects duplicates within an org, so this is squattable
+  // rather than accidental. App routes are forced public:true below, so the
+  // hijacker's VM would serve the victim's hostname with no token at all, and
+  // receive the victim's visitors' cookies.
+  //
+  // Refusing to route an ambiguous slug is the fail-closed answer and needs no
+  // migration: the victim gets a clean 404 instead of a silent MITM, and the
+  // create path (api/apps.ts) now rejects cross-org duplicates so no new
+  // collision can form. Making `slug` globally unique is the real fix, but that
+  // is an index change that has to be reconciled against any rows already
+  // colliding, so it belongs in its own expand-only migration.
   const rows = await sql`
     SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
            s.internal_ip AS internal_ip, s.org_id AS org_id,
            s.exposed_ports AS exposed_ports, s.metadata AS metadata,
-           s.deleted_at AS deleted_at, a.port AS app_port
+           s.deleted_at AS deleted_at, a.port AS app_port, a.org_id AS app_org_id
       FROM apps a
-      JOIN sandboxes s ON s.id = a.current_sandbox_id
+      JOIN sandboxes s ON s.id = a.current_sandbox_id AND s.deleted_at IS NULL
       LEFT JOIN hosts h ON h.id = s.host_id
      WHERE a.slug = lower(${slug}) AND a.deleted_at IS NULL
-     LIMIT 1
+     LIMIT 2
   `;
+  // `s.deleted_at IS NULL` is part of the JOIN, not an afterthought: only a
+  // claimant that can actually SERVE counts as a claimant. Without it, an org
+  // whose sandbox was deleted still holds a row here — its app row outlives the
+  // VM, and org soft-delete writes org_tombstones without touching `apps` — so
+  // a corpse would make a live app on the same slug refuse to route, taking
+  // down the one tenant who did nothing wrong. Refusing on a genuine two-live-
+  // claimant tie is the security property; refusing because of a dead row is
+  // just an outage.
+  if (rows.length > 1 && (rows[0] as any).app_org_id !== (rows[1] as any).app_org_id) {
+    console.error(`[app-route] REFUSING ambiguous slug ${JSON.stringify(slug)} — claimed by multiple orgs; routing nowhere until it is resolved`);
+    routeCache.set(key, { row: null, until: now + ROUTE_CACHE_TTL_MS });
+    return null;
+  }
   const r = rows[0] as any;
   const row: RouteRow | null = r ? {
     sbxId: r.sbx_id,
@@ -327,7 +381,14 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   // pair to skip its own DB lookup. `sec-websocket-key`/`-version` are added
   // by Bun's WebSocket client itself.
   const fwd: Record<string, string> = {};
-  for (const h of ['cookie', 'sec-websocket-protocol', 'origin', 'user-agent']) {
+  // x-pt-token / x-pt-preview-token are preview credentials the edge's HMAC gate
+  // accepts (apps/edge/src/previewToken.ts) for callers that cannot put the
+  // token in the URL. They were missing from this allowlist, so a header-borne
+  // token authenticated over HTTP but was silently dropped on the WS path and
+  // the upgrade 404'd at the edge as `token-required`. Fail-closed, so it was a
+  // correctness gap rather than a hole — but it made `?t=` the only carrier that
+  // worked for WebSockets, which is precisely the case a browser cannot satisfy.
+  for (const h of ['cookie', 'sec-websocket-protocol', 'origin', 'user-agent', 'x-pt-token', 'x-pt-preview-token']) {
     const v = req.headers.get(h); if (v) fwd[h] = v;
   }
   // App routes need an edge-parseable Host (see edgeHostForApp / the HTTP path);
@@ -335,7 +396,13 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   fwd['host'] = appHost ? edgeHostForApp(route) : incomingHost;
   fwd['x-forwarded-for']   = req.headers.get('x-real-ip') ?? req.headers.get('x-forwarded-for') ?? '';
   fwd['x-forwarded-host']  = incomingHost;
-  fwd['x-forwarded-proto'] = url.protocol.replace(':', '');
+  // Honour the scheme the CLIENT used, which is NOT this hop's scheme.
+  // Caddy terminates TLS and forwards plain HTTP to the CP, so url.protocol here
+  // is always 'http' — stamping it told every guest app that an HTTPS request
+  // arrived over HTTP. Measured end to end on prod 2026-08-04: an https:// curl
+  // reached the guest as x-forwarded-proto: http. Caddy already sends the true
+  // value (reverse_proxy sets X-Forwarded-Proto by default); prefer it.
+  fwd['x-forwarded-proto'] = req.headers.get('x-forwarded-proto') ?? url.protocol.replace(':', '');
 
   // Pre-resolved route hint (same shape the HTTP path uses; host edge
   // verifies sig with shared EDGE_HINT_SECRET).
@@ -487,7 +554,13 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
   fwdHeaders.set('host', edgeHost);
   fwdHeaders.set('x-forwarded-for', req.headers.get('x-real-ip') ?? req.headers.get('x-forwarded-for') ?? '');
   fwdHeaders.set('x-forwarded-host', incomingHost);
-  fwdHeaders.set('x-forwarded-proto', url.protocol.replace(':', ''));
+  // Honour the scheme the CLIENT used, which is NOT this hop's scheme.
+  // Caddy terminates TLS and forwards plain HTTP to the CP, so url.protocol here
+  // is always 'http' — stamping it told every guest app that an HTTPS request
+  // arrived over HTTP. Measured end to end on prod 2026-08-04: an https:// curl
+  // reached the guest as x-forwarded-proto: http. Caddy already sends the true
+  // value (reverse_proxy sets X-Forwarded-Proto by default); prefer it.
+  fwdHeaders.set('x-forwarded-proto', req.headers.get('x-forwarded-proto') ?? url.protocol.replace(':', ''));
 
   // Pre-resolved route hint so the host edge can skip its own Postgres lookup
   // (the CP's Postgres is bound to localhost, not reachable from sandbox hosts).
