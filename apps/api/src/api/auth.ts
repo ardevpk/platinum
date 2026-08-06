@@ -6,6 +6,7 @@
 // bauth_* tables; nothing here touches a legacy users/orgs/etc. table.
 
 import { Hono } from 'hono';
+import { evict, evictPrefix, authCacheKey } from '../authCache';
 import { isOrgTombstoned } from '../orgTombstone';
 import { z } from 'zod';
 import { db } from '../db/client';
@@ -65,6 +66,34 @@ async function ownedOrgCount(userId: string, ex: { execute: (q: any) => Promise<
       LEFT JOIN org_tombstones t ON t.org_id = m.organization_id
      WHERE m.user_id = ${userId} AND m.role = 'owner' AND t.org_id IS NULL`);
   return Number((rows as any[])[0]?.n ?? 0);
+}
+
+/**
+ * Is this the org auto-created for the user at signup?
+ *
+ * Recorded as metadata.personal at signup, so normally this is a lookup, not a
+ * judgement. The fallback exists only for rows created before that was stored.
+ *
+ * The old test was `/^[a-z0-9-]+-[a-z0-9]{6}$/` on the slug — but POST /orgs
+ * builds its slug the same way (`<name>-<6 chars>` for uniqueness), so EVERY
+ * org a user created by hand came back tagged PERSONAL in the switcher.
+ *
+ * The fallback is anchored on what actually makes an org personal: signup
+ * derives the slug from the EMAIL LOCAL-PART. Requiring that match means a
+ * hand-made org is only ever mislabelled if the user happens to name it after
+ * their own email prefix — instead of always.
+ */
+export function isPersonalOrg(
+  row: { slug?: string | null; metadata?: unknown },
+  email: string | null,
+): boolean {
+  const meta = row.metadata as Record<string, unknown> | null | undefined;
+  if (meta && typeof meta.personal === 'boolean') return meta.personal;
+  const slug = row.slug ?? '';
+  const local = (email ?? '').split('@')[0]?.toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-').slice(0, 32);
+  if (!local) return false;
+  return new RegExp(`^${local.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-[a-z0-9]{6}$`).test(slug);
 }
 
 export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
@@ -153,17 +182,16 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // same reason as GET /orgs above: the row outlives the delete on purpose,
       // so it has to be filtered out or it never leaves the switcher.
       const rows = await db.execute<any>(sql`
-        SELECT o.id, o.name, o.slug, m.role
+        SELECT o.id, o.name, o.slug, o.metadata, m.role, u.email AS my_email
           FROM bauth_organization o
           JOIN bauth_member m ON m.organization_id = o.id
+          JOIN bauth_user u ON u.id = m.user_id
           LEFT JOIN org_tombstones t ON t.org_id = o.id
          WHERE m.user_id = ${auth.userId} AND t.org_id IS NULL
          ORDER BY o.created_at`);
       orgs = (rows as any[]).map(r => ({
         id: r.id, name: r.name, slug: r.slug, role: r.role,
-        // Personal orgs are auto-created on signup; the sidebar tags them.
-        // Detected via slug pattern `<email-local>-<6-char-ulid-suffix>`.
-        personal: /^[a-z0-9-]+-[a-z0-9]{6}$/.test(r.slug ?? ''),
+        personal: isPersonalOrg(r, r.my_email ?? null),
       }));
     }
     const [org] = await db.select().from(bauthOrganization).where(eq(bauthOrganization.id, auth.orgId)).limit(1);
@@ -311,9 +339,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // without this join a deleted org stays in the sidebar forever, still
     // switchable, answering 410 to every write.
     const rows = await db.execute<any>(/* eslint-disable */ /* sql */ require('drizzle-orm').sql`
-      SELECT o.id, o.name, o.slug, m.role AS my_role, o.created_at
+      SELECT o.id, o.name, o.slug, o.metadata, m.role AS my_role, o.created_at, u.email AS my_email
         FROM bauth_organization o
         JOIN bauth_member m ON m.organization_id = o.id
+        JOIN bauth_user u ON u.id = m.user_id
         LEFT JOIN org_tombstones t ON t.org_id = o.id
        WHERE m.user_id = ${auth.userId} AND t.org_id IS NULL
        ORDER BY o.created_at`);
@@ -537,11 +566,15 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (m.role === 'owner' && await lockOwnersAndCount(tx, auth.orgId) <= 1) {
         return { blocked: true as const };
       }
+      // RETURNING the PREFIX, not just the id: the auth cache is keyed by
+      // prefix (it is what a bearer token carries), so an id tells us nothing
+      // we can evict with. Without this a removed member's keys keep
+      // authenticating for the cache TTL.
       const revoked = await tx.update(apiKeys).set({ revokedAt: new Date() }).where(and(
         eq(apiKeys.orgId, auth.orgId),
         eq(apiKeys.userId, target),
         isNull(apiKeys.revokedAt),
-      )).returning({ id: apiKeys.id });
+      )).returning({ id: apiKeys.id, prefix: apiKeys.prefix });
       await tx.delete(bauthMember).where(and(
         eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, target),
       ));
@@ -549,12 +582,20 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         eq(bauthSession.userId, target),
         sql`(${bauthSession.activeOrganizationId} = ${auth.orgId} OR ${bauthSession.activeOrganizationId} IS NULL)`,
       )).returning({ id: bauthSession.id });
-      return { blocked: false as const, revokedKeyCount: revoked.length, killedSessionCount: killed.length };
+      return { blocked: false as const, revokedKeyCount: revoked.length, killedSessionCount: killed.length,
+               revokedPrefixes: revoked.map((r) => r.prefix) };
     });
     if (outcome.blocked) {
       return c.json({ error: "can't remove the last owner — transfer ownership first" }, 409);
     }
     const revokedKeyCount = outcome.revokedKeyCount;
+    // AFTER commit, never before: evicting inside the transaction would let a
+    // concurrent request re-populate the cache from the pre-commit row and
+    // leave a revoked key working for the full TTL. Evicting after a rollback
+    // would merely cost a cache miss, so this ordering is safe in both
+    // directions.
+    for (const pfx of outcome.revokedPrefixes) evict(authCacheKey.apiKey(pfx));
+    evict(authCacheKey.member(auth.orgId, target));
     await audit(c, 'org.member_removed', {
       resourceType: 'user', resourceId: target, sync: true,
       metadata: {
@@ -584,6 +625,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         )).limit(1);
         if (cur?.role === 'owner' && await lockOwnersAndCount(tx, auth.orgId) <= 1) return true;
       }
+      // The member row is cached (it supplies orgRole); a role change must not
+      // wait out the TTL.
       await tx.update(bauthMember).set({ role: body.role }).where(and(
         eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, target),
       ));
@@ -592,6 +635,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (demotedLastOwner) {
       return c.json({ error: "can't demote the last owner — transfer ownership first" }, 409);
     }
+    evict(authCacheKey.member(auth.orgId, target));
     await audit(c, 'org.member_role_updated', {
       resourceType: 'user', resourceId: target, sync: true,
       metadata: { role: body.role },
@@ -637,11 +681,12 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         eq(apiKeys.orgId, auth.orgId),
         eq(apiKeys.userId, me),
         isNull(apiKeys.revokedAt),
-      )).returning({ id: apiKeys.id });
+      )).returning({ id: apiKeys.id, prefix: apiKeys.prefix });
       await tx.delete(bauthMember).where(and(
         eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, me),
       ));
-      return { blocked: false as const, revokedKeyCount: revoked.length };
+      return { blocked: false as const, revokedKeyCount: revoked.length,
+               revokedPrefixes: revoked.map((r) => r.prefix) };
     });
     if (outcome.blocked) {
       return c.json({
@@ -650,6 +695,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }, 409);
     }
     const revokedKeyCount = outcome.revokedKeyCount;
+    for (const pfx of outcome.revokedPrefixes) evict(authCacheKey.apiKey(pfx));
+    evict(authCacheKey.member(auth.orgId, me));
     // Repoint the session at some org the user is still in. Leaving this to the
     // resolver in auth/index.ts would also work (it self-heals an active org the
     // user is no longer a member of), but doing it here means the response can
@@ -1082,10 +1129,13 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .delete('/api-keys/:id', async (c) => {
     const auth = c.get('auth');
     const keyId = c.req.param('id');
-    await db.update(apiKeys).set({ revokedAt: new Date() }).where(and(
+    const revokedRows = await db.update(apiKeys).set({ revokedAt: new Date() }).where(and(
       eq(apiKeys.id, keyId),
       eq(apiKeys.orgId, auth.orgId),
-    ));
+    )).returning({ prefix: apiKeys.prefix });
+    // Evict immediately so THIS control plane never serves the revoked row
+    // again — the cache TTL is a backstop for other processes, not for us.
+    for (const r of revokedRows) evict(authCacheKey.apiKey(r.prefix));
     // Audit credential REVOKE — a revoked key that an attacker re-enabled, or a
     // surprise revocation locking out a service, both need a trail.
     await audit(c, 'apikey.revoked', { resourceType: 'apikey', resourceId: keyId, sync: true });

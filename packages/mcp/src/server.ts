@@ -26,7 +26,9 @@ import {
 export { Platinum };
 import { toolErrorMessage, isSandboxNotFound } from './errors.js';
 import { capBytes, capList, capStrings, truncationNote, utf8Window, MAX_TEXT_BYTES } from './output.js';
-import { DefaultSandboxManager, DEFAULT_TAG } from './defaultSandbox.js';
+import {
+  DefaultSandboxManager, DEFAULT_TAG, EPHEMERAL_ARCHIVE_DAYS, EPHEMERAL_DELETE_DAYS,
+} from './defaultSandbox.js';
 
 export const VERSION = '0.3.0';
 
@@ -222,6 +224,37 @@ async function toExecLike(
   }
 }
 
+/** What sandbox_create's `type` shorthand actually puts on the wire.
+ *
+ *  The expansion happens HERE because `type` is not a server field: it was
+ *  removed with migration 0019, and the create schema drops unknown keys
+ *  silently, so passing it through returned 200 and changed nothing while the
+ *  tool told the model its box would self-delete. Only the day counts are real.
+ *
+ *  'persistent' pins nothing but the delete: auto-archive is deliberately left
+ *  to the org's retention policy (the server default), because an archive is an
+ *  S3 offload that the next start restores transparently — it is not the
+ *  destruction 'persistent' promises to prevent, and opting out of it would pin
+ *  local host disk on a box nobody is using. */
+const LIFECYCLE: Record<'ephemeral' | 'persistent', { auto_archive_days?: number; auto_delete_days: number }> = {
+  ephemeral:  { auto_archive_days: EPHEMERAL_ARCHIVE_DAYS, auto_delete_days: EPHEMERAL_DELETE_DAYS },
+  persistent: { auto_delete_days: 0 },
+};
+
+/** How an idle-stop window is described to the model.
+ *
+ *  Both the archive and the delete clocks only start once a box is STOPPED, so
+ *  0 minutes is not "stops after 0m" — it means nothing starts them until the
+ *  platform's own idle cap force-stops the box. Say that rather than printing a
+ *  window that never opens. `approx` marks the numbers that come from this
+ *  process's configured default (tool DESCRIPTIONS, written once at registration)
+ *  rather than from the box actually being created. */
+function idlePhrase(minutes: number, approx = false): string {
+  return minutes > 0
+    ? `auto-stops after ${approx ? '~' : ''}${minutes}m idle`
+    : 'auto-stop disabled (stopped only by the platform idle cap, ~7d fully idle)';
+}
+
 export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpServer {
   const server = new McpServer({ name: 'platinum-mcp', version: VERSION });
   const defaults = new DefaultSandboxManager(client, {
@@ -273,7 +306,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     if (access === 'exec') {
       const r = await defaults.resolve();
       notes.push(r.created
-        ? `sandbox ${r.id} (auto-created: ephemeral default, auto-stops after ~${opts.autoStopMinutes ?? 15}m idle, then archives and self-deletes)`
+        ? `sandbox ${r.id} (auto-created: ephemeral default, ${idlePhrase(opts.autoStopMinutes ?? 15, true)}, `
+          + `archives ${EPHEMERAL_ARCHIVE_DAYS}d after that, self-deletes ${EPHEMERAL_DELETE_DAYS}d after it last stopped)`
         : `sandbox ${r.id} (reused default)`);
       return { id: r.id, wasExplicit: false };
     }
@@ -427,7 +461,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     description:
       'Run a shell command in a Platinum sandbox microVM (executed via sh -c). '
       + 'sandbox_id is OPTIONAL: when omitted, a small ephemeral default sandbox is reused or '
-      + 'auto-created (auto-stops after ~15 min idle, later self-deletes; auto-resumed on the next command). '
+      + `auto-created (${idlePhrase(opts.autoStopMinutes ?? 15, true)}, then self-deletes `
+      + `${EPHEMERAL_DELETE_DAYS} days after its last stop; auto-resumed on the next command). `
       + 'Every result names the sandbox it ran on. Background processes are killed when the command '
       + 'returns — daemonize with setsid if something must keep running. On timeout you get PARTIAL '
       + 'output back. stdout and stderr share one ~50 KB output budget, with the cut clearly marked. '
@@ -910,15 +945,20 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     description:
       'Create a Platinum sandbox microVM explicitly (for a specific template/size — for quick '
       + 'command runs just call run_command, which manages a default sandbox for you). '
-      + "type='ephemeral' (default) auto-stops after idle, archives, then self-deletes; "
-      + "type='persistent' stays until deleted. NEVER call this twice for one intended sandbox — "
+      + `type='ephemeral' (default) auto-stops after idle, archives ${EPHEMERAL_ARCHIVE_DAYS}d later, then `
+      + `self-deletes ${EPHEMERAL_DELETE_DAYS}d after it last stopped; type='persistent' still auto-stops `
+      + 'and still archives to S3 once idle (an archived box resumes transparently on next use) but is '
+      + 'NEVER auto-deleted — delete it yourself when done. '
+      + 'NEVER call this twice for one intended sandbox — '
       + 'creation is not retried and a duplicate costs real money; if the result is unclear, '
       + 'check sandbox_list first. Boot typically takes a few seconds.',
     inputSchema: {
       template: z.string().max(128).default('pt-base').describe('Template name or id — see template_list.'),
       name: z.string().max(128).optional().describe('Display label, unique within the org.'),
       region: z.string().min(1).max(64).optional().describe("Region to schedule in (e.g. 'fr-par'). Omit for the default region. An unknown region errors and lists what is available."),
-      type: z.enum(['persistent', 'ephemeral']).default('ephemeral'),
+      type: z.enum(['persistent', 'ephemeral']).default('ephemeral')
+        .describe('Lifecycle shorthand, expanded client-side into the auto-archive/auto-delete windows below. '
+          + "'ephemeral' self-deletes; 'persistent' never does and is yours to delete."),
       cpu: z.number().int().min(1).max(16).default(1),
       // Default 512: the pt-base template rejects less (template minimum).
       ram_mb: z.number().int().min(128).max(32_768).default(512),
@@ -963,15 +1003,18 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       // server-side (that needs platform support) — so a cancelled create may
       // still leave a running sandbox; sandbox_list will surface it.
       const sbx = await client.sandboxes.create({
-        template: a.template, name: a.name, type: a.type, region: a.region,
+        template: a.template, name: a.name, region: a.region,
         cpu: a.cpu, ram_mb: a.ram_mb, disk_gb: a.disk_gb,
         env: a.env, language: a.language, auto_stop_minutes: a.auto_stop_minutes,
+        ...LIFECYCLE[a.type],
         secrets: a.secrets,
       }, { waitForRunning: true, waitTimeoutMs: 60_000, signal: extra.signal });
       const st = await client.sandboxes.get(sbx.id);
+      const idle = idlePhrase(a.auto_stop_minutes);
       const lifecycle = a.type === 'ephemeral'
-        ? `ephemeral: auto-stops after ${a.auto_stop_minutes}m idle, archives after ~7d, self-deletes after ~30d`
-        : `persistent: auto-stops after ${a.auto_stop_minutes}m idle${a.auto_stop_minutes === 0 ? ' (disabled)' : ''}, never auto-deletes — delete it when done`;
+        ? `ephemeral: ${idle}, archives ${EPHEMERAL_ARCHIVE_DAYS}d after it stops, self-deletes ${EPHEMERAL_DELETE_DAYS}d after it stops`
+        : `persistent: ${idle}, archives to S3 once stopped past your org's retention window `
+          + '(resumes transparently on next use), never auto-deletes — delete it when done';
       const region = st.region ?? a.region ?? null;
       // Attached credentials are reported back by ALIAS and STATE, never by
       // value (there is none to report). Best effort: the box exists either
@@ -1561,7 +1604,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       // keeps working. One field, two spellings: give either.
       alias: z.string().regex(/^[A-Za-z_][A-Za-z0-9_-]{0,63}$/, "letters, digits, '_' and '-'")
         .optional()
-        .describe("Key this binding is addressed by (e.g. 'stripe'). NOT an env var: nothing of this name exists inside the guest. Defaults to nothing — give this or env_name."),
+        .describe("Key this binding is addressed by (e.g. 'search-api'). NOT an env var: nothing of this name exists inside the guest. Defaults to nothing — give this or env_name."),
       env_name: z.string().regex(/^[A-Za-z_][A-Za-z0-9_-]{0,63}$/, "letters, digits, '_' and '-'")
         .optional()
         .describe('Deprecated spelling of `alias`. Same field; send one of the two.'),
@@ -1586,7 +1629,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         return errText('alias and env_name are the same field and were given different values — send one of them');
       }
       const key = alias ?? env_name;
-      if (!key) return errText("give an alias — the key this binding is addressed by, e.g. alias: 'stripe'");
+      if (!key) return errText("give an alias — the key this binding is addressed by, e.g. alias: 'search-api'");
       const b = await client.secrets.bind({ sandbox_id: id, secret, alias: key });
       const head = notes.map((n) => `[${n}]`);
       return {

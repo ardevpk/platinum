@@ -864,6 +864,25 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     return c.json({
       now: new Date().toISOString(),
+      // The agent build a host SHOULD be running: the source version this CP
+      // serves from /install/source.tar.gz, stamped by deploy-bundle.sh.
+      //
+      // The admin UI used to infer "current" by MAJORITY VOTE across the fleet,
+      // which inverts the moment more hosts are stale than fresh: on 2026-08-05
+      // two hosts on an 11-commit-old build outvoted the one host actually on
+      // main, and the UI flagged the up-to-date machine as needing an update.
+      // Popularity is not recency — this is the authoritative target.
+      sourceVersion: process.env.PT_SOURCE_VERSION ?? '',
+      // The agent builds that are CURRENT for this source tree, as a set.
+      //
+      // sourceVersion alone is the wrong comparison for the badge: it bumps on
+      // EVERY CP deploy, including commits touching no host code, so the whole
+      // fleet instantly reads stale. Every commit after the last host-touching
+      // one ships byte-identical host binaries, so deploy-bundle.sh publishes
+      // [last host-touching commit .. HEAD] and a host matching ANY of them is
+      // current. Empty (older CP) → the UI falls back to sourceVersion.
+      hostSourceVersions: (process.env.PT_HOST_SOURCE_VERSIONS ?? '')
+        .split(',').map((x) => x.trim()).filter(Boolean),
       cluster: {
         hosts_total:        hosts.length,
         hosts_ready,
@@ -993,6 +1012,23 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       templates: camelizeAll(tplRows as any[]),
       commands:  camelizeAll(cmdRows as any[]),
       stats,
+      // The agent build a host SHOULD be running — the source version this CP
+      // serves from /install/source.tar.gz. The hosts tab compares against it
+      // instead of taking a majority vote of the fleet, which inverts as soon
+      // as stale hosts outnumber fresh ones (2026-08-05: two hosts 11 commits
+      // behind outvoted the one host on main, and the UI told the operator to
+      // update the only current machine).
+      sourceVersion: process.env.PT_SOURCE_VERSION ?? '',
+      // The agent builds that are CURRENT for this source tree, as a set.
+      //
+      // sourceVersion alone is the wrong comparison for the badge: it bumps on
+      // EVERY CP deploy, including commits touching no host code, so the whole
+      // fleet instantly reads stale. Every commit after the last host-touching
+      // one ships byte-identical host binaries, so deploy-bundle.sh publishes
+      // [last host-touching commit .. HEAD] and a host matching ANY of them is
+      // current. Empty (older CP) → the UI falls back to sourceVersion.
+      hostSourceVersions: (process.env.PT_HOST_SOURCE_VERSIONS ?? '')
+        .split(',').map((x) => x.trim()).filter(Boolean),
       now: new Date().toISOString(),
     });
   })

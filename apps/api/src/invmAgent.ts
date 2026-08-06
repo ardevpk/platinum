@@ -15,6 +15,7 @@ import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { db } from "./db/client";
 import { sandboxes, hosts } from "./db/schema";
+import { myDatacenters } from "./regions";
 import { sql as sqlExpr } from "drizzle-orm";
 
 const GUEST_PORT = 18047;
@@ -29,6 +30,14 @@ const VM_DATA_ROOT = process.env.PT_VM_DATA_ROOT ?? "/var/platinum/data/vms";
 // Cache by sandboxId for 5s — the host assignment doesn't change in normal
 // operation (only on host-loss reschedule), and re-querying Postgres on every
 // /exec call would be silly.
+/** Thrown when a CP is asked to dial a host outside its own region. A distinct
+ *  type so the router can turn it into a 421/redirect once CP→CP proxying
+ *  exists, instead of a generic 500. */
+export class CrossRegionDialError extends Error {
+  readonly code = 'cross_region_dial';
+  constructor(message: string) { super(message); this.name = 'CrossRegionDialError'; }
+}
+
 const PROXY_PORT = parseInt(process.env.PT_VSOCK_PROXY_PORT ?? "18048");
 const _proxyCache = new Map<string, { url: string; until: number }>();
 const PROXY_CACHE_TTL_MS = 5000;
@@ -37,12 +46,34 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
   const cached = _proxyCache.get(sandboxId);
   if (cached && cached.until > now) return cached.url;
   const rows = await db.execute(sqlExpr`
-    SELECT h.public_ip, h.internal_ip
+    SELECT h.public_ip, h.internal_ip, h.region
       FROM ${sandboxes} s
       JOIN ${hosts} h ON h.id = s.host_id
      WHERE s.id = ${sandboxId}
      LIMIT 1
-  `) as Array<{ public_ip: string; internal_ip: string | null }>;
+  `) as Array<{ public_ip: string; internal_ip: string | null; region: string | null }>;
+  // A CP dials ONLY hosts in its own region. Refuse loudly rather than build a
+  // URL we should never open.
+  //
+  // Why refuse instead of allowing a slow path: the dial prefers the host's
+  // PRIVATE address, and private ranges are per-region. A US CP resolving an EU
+  // sandbox would build https://172.16.4.3:18048 and reach whatever answers on
+  // 172.16.4.3 *in the US* — a live US host, not a timeout. Silently talking to
+  // the wrong machine is far worse than an error, and the two other guards
+  // (per-host nft allowlist, disjoint ranges) are defence in depth, not a
+  // substitute for not trying.
+  //
+  // No-op in a single-region fleet: myDatacenters() is null until PT_REGION is
+  // set, so this cannot fire today.
+  const dcs = myDatacenters();
+  const hostRegion = rows[0]?.region ?? null;
+  if (dcs && hostRegion && !dcs.includes(hostRegion)) {
+    throw new CrossRegionDialError(
+      `sandbox ${sandboxId} lives on a host in '${hostRegion}', which this control plane ` +
+      `(datacenters: ${dcs.join(',')}) does not serve — the request must be routed to that ` +
+      `region's control plane, not dialled from here`,
+    );
+  }
   // Prefer the host's private-network IP when present (lower latency, no public
   // egress, traffic isolated off the public internet). Falls back to public_ip
   // when no private network is configured, so non-PN deployments are unchanged.
@@ -155,6 +186,51 @@ export async function execInvm(sandboxId: string, cmd: string[], timeoutMs = 300
 //                        ECONNREFUSED, DNS, AbortError — CP has no signal
 //                        about the guest. Caller must NOT reap.
 //
+// Readiness, asked LIVE instead of waited for.
+//
+// The host samples per-sandbox readiness inside its heartbeat, on a 30s cadence
+// ("no guest RPC, so we do it inline on the same 30s cadence"). That is fine for
+// a background health view and badly wrong for the question a caller actually
+// asks: "can I use this sandbox yet?".
+//
+// Measured on prod 2026-08-05, cold-boot kortix sandbox:
+//     +2.8s  state=running
+//     +6.0s  guest runtime TRULY ready ({"runtimeReady":true})
+//    +30.4s  the API finally reported agent_ready/runtime_ready true
+// 24 seconds of pure reporting lag. Kortix polls that field, so a session that
+// was usable at 6s made the user wait 30 — against ~6s on Daytona.
+//
+// runtimeReady/runtimeReason ride on the ping reply already (see the host's
+// guestProbe in vsockclient.go), so this is the SAME data the heartbeat carries,
+// just fetched on demand. Returns null when the probe could not reach the guest;
+// null must read as "no opinion" so a cached verdict is never regressed by a
+// transient failure.
+// 2500ms, not 1200. The host's own guestProbe budgets 2s to dial + 2s to read,
+// and during a cold boot the guest is busy enough that a 1.2s ceiling times out
+// intermittently — the probe then returns null, we silently fall back to the 30s
+// heartbeat, and the lag reappears at random. Measured on prod: 11.4s on one
+// boot and 29.6s (i.e. straight back to heartbeat timing) on the very next.
+// This ceiling only ever applies to a young sandbox whose readiness is pending,
+// and it is spent to avoid a 30s wait.
+export async function probeReadinessInvm(
+  sandboxId: string,
+  timeoutMs = 2500,
+): Promise<{ alive: boolean; runtimeReady: boolean | null; runtimeReason: string | null } | null> {
+  try {
+    const r = await rpcJSON<{ ok: boolean; runtimeReady?: boolean; runtimeReason?: string }>(
+      sandboxId, { op: 'ping' }, timeoutMs,
+    );
+    if (!r?.ok) return { alive: false, runtimeReady: null, runtimeReason: null };
+    return {
+      alive: true,
+      runtimeReady: typeof r.runtimeReady === 'boolean' ? r.runtimeReady : null,
+      runtimeReason: r.runtimeReason ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 // FAA bias: when in doubt, return 'host-unreachable'. A false-negative on
 // reaping leaves an operator-visible "running" sandbox that ops can clean
 // up manually; a false-positive destroys user state irrecoverably.

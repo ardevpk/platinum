@@ -7,6 +7,7 @@
 
 import postgres from 'postgres';
 import { extractPreviewToken } from './previewToken';
+import { buildForwardHeaders, buildForwardHeadersWs } from './forwardHeaders';
 import { initObservability, captureException, flushSentry } from './observability';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
@@ -22,7 +23,20 @@ const PORT = parseInt(process.env.EDGE_PORT ?? '8080');
 // (small per-query parse cost). The timeouts stop a slow query from pinning a
 // pooled connection forever and exhausting the shared connection budget.
 const DB = postgres(process.env.DATABASE_URL ?? 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum', {
-  max: parseInt(process.env.EDGE_DB_POOL_MAX ?? '16'),
+  // 2, not 16. This pool is PER HOST and multiplies by fleet size, against a
+  // server whose max_connections is 25. Three hosts at the old ceiling is 48
+  // potential connections — more than the whole budget, before the CP takes its
+  // share. That is exactly the shape of the 2026-08-04 READ-ONLY outage, where
+  // our own oversubscription (a pool of 40 vs 25) made PgBouncer lose its auth
+  // connection and start serving a read-only replica; pg_is_in_recovery() lied
+  // and /health stayed green throughout.
+  //
+  // The edge only ever runs TWO queries: a route lookup (trivial indexed) and a
+  // 30s token_revocations poll. Two connections cover both with headroom, and
+  // postgres.js opens lazily and reaps at idle_timeout, so the steady state is
+  // ~1. The ceiling is what matters here, and it must not scale the fleet into
+  // the database's limit.
+  max: parseInt(process.env.EDGE_DB_POOL_MAX ?? '2'),
   idle_timeout: 30,
   max_lifetime: 60 * 30,
   connect_timeout: 5,
@@ -654,14 +668,9 @@ const server = Bun.serve<WSData>({
     // ── WebSocket upgrade ──
     if (req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
       const upstreamUrl = `ws://${route.internalIp}:${parsed.port}${pathAndQs}`;
-      const fwHeaders: Record<string, string> = {};
-      // Carry over a small set of headers the upstream might care about.
-      for (const h of ['cookie', 'sec-websocket-protocol', 'origin', 'user-agent']) {
-        const v = req.headers.get(h);
-        if (v) fwHeaders[h] = v;
-      }
-      fwHeaders['x-forwarded-for'] = srv.requestIP(req)?.address ?? '';
-      fwHeaders['x-forwarded-host'] = host;
+      // Contract lives in forwardHeaders.ts so it is testable and cannot drift
+      // from the HTTP path below — they disagreed before.
+      const fwHeaders = buildForwardHeadersWs(req.headers, host, srv.requestIP(req)?.address ?? '');
 
       const ok = srv.upgrade(req, {
         data: {
@@ -683,11 +692,10 @@ const server = Bun.serve<WSData>({
     // manually (same approach as apps/api/src/sandboxProxy.ts on the CP
     // gateway side). Hop-by-hop stripping + manual redirect handling lives
     // inside forwardViaRawSocket.
-    const fwHeaders = new Headers(req.headers);
-    fwHeaders.set('host', `${parsed.port}-${parsed.shortId}.aec.local`);
-    fwHeaders.set('x-forwarded-for', srv.requestIP(req)?.address ?? '');
-    fwHeaders.set('x-forwarded-host', host);
-    fwHeaders.set('x-forwarded-proto', 'http');
+    // Contract lives in forwardHeaders.ts — pinned by forwardHeaders.test.ts.
+    const fwHeaders = buildForwardHeaders(
+      req.headers, host, { port: parsed.port, shortId: parsed.shortId }, srv.requestIP(req)?.address ?? '',
+    );
 
     try {
       const resp = await forwardViaRawSocket({

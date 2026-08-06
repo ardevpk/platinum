@@ -250,7 +250,21 @@ function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, [onClose]);
-  return h('div', {
+  // PORTALLED TO <body>, and that is load-bearing rather than tidiness.
+  //
+  // `position: fixed` resolves against the nearest ancestor that establishes a
+  // containing block — any transform, filter, backdrop-filter, perspective,
+  // contain, or will-change among them. The sidebar <aside> carries
+  // `transition-transform … will-change-transform` (it slides on mobile), so a
+  // Modal rendered from the org switcher inside it was positioned against the
+  // SIDEBAR, not the viewport: `inset-0` meant the sidebar's box, and "Create
+  // organization" came out as a cramped ~200px column overlapping the nav
+  // instead of a centred dialog.
+  //
+  // Portalling makes that impossible for every caller, not just this one — the
+  // next modal opened from inside any transformed subtree cannot regress it.
+  const body = typeof document !== 'undefined' ? document.body : null;
+  const overlay = h('div', {
     // z-[70] sits ABOVE the drawer (.drawer-backdrop z-60 / .drawer-panel z-61 in
     // globals.css). A confirm() opened from INSIDE the drawer (Snapshots delete/
     // restore, Ports revoke, Settings delete) goes through this Modal. At the old
@@ -279,6 +293,7 @@ function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
       footer && h('div', { className: 'modal-foot' }, footer),
     ),
   );
+  return body ? createPortal(overlay, body) : overlay;
 }
 // Right-side sliding drawer — the standard surface for create/edit flows.
 // Slides in on the iOS/Vaul sheet curve (see .drawer-* in globals.css). The enter
@@ -874,7 +889,9 @@ const _eaStyle = (fill, stroke, w) => ({
 // Voxel renderer — isometric unit cubes in two passes: a fat-stroked
 // silhouette underlay (only its outer edge survives) below shaded faces with
 // no internal grid lines. Geometry is verbatim from the design project.
-function eaVoxelSvg(cells, maxH) {
+// `extra` is painted last, in the same viewBox, for marks engraved onto a
+// finished face (see the padlock's keyhole).
+function eaVoxelSvg(cells, maxH, extra) {
   const w = 13, vh2 = 7, z = 13;
   const sorted = cells.slice().sort((a, b) => (a.x + a.y) - (b.x + b.y) || (a.l || 0) - (b.l || 0));
   let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
@@ -907,7 +924,7 @@ function eaVoxelSvg(cells, maxH) {
   return h('svg', {
     width: Math.round(vw * s), height: Math.round(vh * s),
     viewBox: `${minX - pad} ${minY - pad} ${vw} ${vh}`, fill: 'none',
-  }, under.concat(over));
+  }, under.concat(over, extra || []));
 }
 
 const EaArt = {
@@ -957,18 +974,40 @@ const EaArt = {
       h('circle', { cx: 98, cy: 33, r: 3, style: _eaStyle('--ea-accent') }),
     ),
   ),
-  // secrets — a shut padlock on an isometric plinth. Its face carries a
-  // redaction bar instead of a keyhole on purpose: a keyhole is an invitation to
-  // open, and there is nothing here to open. No endpoint returns the value.
-  lock: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
-    h('polygon', { points: '70,63 100,74 70,85 40,74', style: _eaStyle('--ea-left', '--ea-line') }),
-    h('path', { d: 'M58 38 V30 A12 12 0 0 1 82 30 V38', strokeLinecap: 'round', style: _eaStyle(null, '--ea-p-line', 3) }),
-    h('rect', { x: 50, y: 36, width: 40, height: 34, rx: 4, style: _eaStyle('--ea-mid', '--ea-line', 1.5) }),
-    // The redaction bar. `--ea-line` as a FILL on purpose: it is the one tone
-    // that stays legible against --ea-mid in both the dark and the light ramp.
-    h('rect', { x: 58, y: 48, width: 24, height: 7, rx: 3.5, style: _eaStyle('--ea-line') }),
-    h('circle', { cx: 70, cy: 62, r: 3, style: _eaStyle('--ea-accent') }),
-  ),
+  // secrets — a shut padlock, cut from the same unit cubes as the key on API
+  // keys so the two credential pages read as one family. One solid object: the
+  // old piece stacked a flat plinth, a 2D padlock and the ground shadow into
+  // three competing planes, and the plinth's wings read as an arrow.
+  lock: () => {
+    const cells = [];
+    // Body — a 5 x 3 x 5 block. A cube whose +x, +y and +l neighbours all exist
+    // can never show a face (those are the only three the renderer draws), so
+    // the interior is dropped: this ships as a shell, not 75 stacked cubes.
+    for (let x = 0; x <= 4; x++) for (let y = 0; y <= 2; y++) for (let l = 0; l <= 4; l++) {
+      if (x < 4 && y < 2 && l < 4) continue;
+      cells.push({ x, y, l });
+    }
+    // Shackle — one cube thick on the centre plane y = 1, standing on the body
+    // top and closing over a real opening. `p` puts it one tonal step brighter
+    // than the body, which is what separates the metal from the block.
+    [[0, 5], [0, 6], [1, 7], [2, 7], [3, 7], [4, 6], [4, 5]]
+      .forEach(([x, l]) => cells.push({ x, y: 1, l, p: 1 }));
+    // Keyhole, engraved into the y = 2 face rather than drawn over it. That
+    // face is spanned by +x (13, 7) and by -l (0, 13), so a single matrix puts
+    // a plain circle-and-stem into the same perspective as the cubes; the
+    // origin is the top-left corner of cube (0, 2, 4)'s left face.
+    // `--ea-vox-edge` as a FILL on purpose: it is the one tone that stays
+    // legible against the face in both the dark and the light ramp.
+    const u = 2.5, v = 2.3, r = 0.5;
+    const keyhole = h('g', {
+      key: 'keyhole', transform: 'matrix(13 7 0 13 -39 -44)',
+      style: { fill: 'var(--ea-vox-edge)' },
+    },
+      h('circle', { cx: u, cy: v, r }),
+      h('path', { d: `M${u - r * 0.42} ${v + r * 0.55}L${u + r * 0.42} ${v + r * 0.55}L${u + r * 0.85} ${v + 1.15}L${u - r * 0.85} ${v + 1.15}Z` }),
+    );
+    return eaVoxelSvg(cells, 118, [keyhole]);
+  },
 };
 
 // Shared empty-state block: floating art over a pulsing ground shadow, then
@@ -3021,6 +3060,7 @@ function NetworkSection({ api, sandboxId, onApplied }) {
   const managed        = loaded ? netManagedView(loaded) : null;
   const managedRows    = netRuleRows(managed?.rules);
   const managedDomains = managed?.allow_out || [];
+  const credentialDestinations = managed?.destinations || managedDomains;
 
   const ALL = '0.0.0.0/0';
   const denyAll   = deny.includes(ALL);
@@ -3127,11 +3167,16 @@ function NetworkSection({ api, sandboxId, onApplied }) {
 
     rowLabel('Reachable', 'addresses, hostnames or *.wildcards'),
     h(EntryChips, { items: allow, onChange: setAllow, disabled: busy, placeholder: 'api.example.com, *.github.com, 8.8.8.8' }),
-    // Hostnames the control plane opened for a bound secret. In force, but not
-    // this panel's to edit — so they show without the × and never enter `allow`.
-    managedDomains.length > 0 && h('div', { className: 'mt-1.5' },
-      h(EntryChips, { items: managedDomains, onChange: () => {}, disabled: true }),
-      h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'from a secret binding'),
+    // Exact credential destinations derived from bound secrets. They are in
+    // force but not this panel's to edit, so they show without the × and never
+    // enter `allow`. Under open egress they do not narrow reachability; they
+    // identify where the proxy may authenticate instead.
+    credentialDestinations.length > 0 && h('div', { className: 'mt-1.5' },
+      h(EntryChips, { items: credentialDestinations, onChange: () => {}, disabled: true }),
+      h('div', { className: 'text-[11px] text-zinc-600 mt-1' },
+        denyAll
+          ? 'reachable because a secret is attached · credentials apply only to these exact HTTPS destinations'
+          : 'credential destinations · full internet access remains unchanged'),
     ),
     needsDenyAll && h('div', { className: 'flex items-center gap-2 mt-1.5 text-[11px] text-amber-300/90' },
       h('span', null, 'Hostname rules only apply once everything else is blocked.'),
@@ -3236,6 +3281,18 @@ function PortsModal({ api, sandbox, onClose, onChange, embedded }) {
   const [busy, setBusy]   = useState(false);
   const [err,  setErr]    = useState('');
   const [last, setLast]   = useState(null);             // last-issued URL (with token if private)
+
+  // The error reads as a banner, so it behaves like one: it clears itself.
+  // Every one of these is about the attempt that just failed, and none of them
+  // is still true once the reader has looked at it — a stale red frame sitting
+  // above a form the user has since corrected only teaches them to ignore the
+  // colour. Re-armed per message (`err` in the deps), so a second failure gets
+  // its own full window rather than inheriting the remains of the first.
+  useEffect(() => {
+    if (!err) return;
+    const t = setTimeout(() => setErr(''), 6000);
+    return () => clearTimeout(t);
+  }, [err]);
 
   const refresh = useCallback(async () => {
     try { const r = await api.get(`/v1/sandboxes/${sandbox.id}`); setSbx(r); } catch (e) { setErr(String(e?.message || e)); }
@@ -3386,7 +3443,8 @@ function PortsModal({ api, sandbox, onClose, onChange, embedded }) {
     subtitle: h('span', null, sandbox.id, ' · ', h('code', { className: 'text-zinc-300' }, sbx.internalIp || '?')),
     onClose,
     width: '560px',
-    footer: h('button', { onClick: onClose, className: 'btn-secondary' }, 'close'),
+    // No footer: Drawer already renders a close control in its header, and a
+    // second one at the bottom is the same action twice with no second meaning.
   }, body);
 }
 
@@ -4079,7 +4137,7 @@ function BuildErrorModal({ api, template, onClose }) {
     title: `Build failed · ${t.name}`,
     subtitle: [img, t.version].filter(Boolean).join(' · '),
     onClose, width: '720px',
-    footer: h('button', { type: 'button', onClick: onClose, className: 'btn-secondary' }, 'close'),
+    // Same as the Network drawer: the header's close is the one close.
   },
     loading
       ? h('div', { className: 'p-3 fade-in' },
@@ -4452,8 +4510,13 @@ function Segmented({ options, value, onChange, ariaLabel, full, tall }) {
   // `tall` = match the standard control height (--ctl-h) so the toggle lines up
   // with inputs/buttons on the same row; default stays the compact height.
   return h('div', { className: (full ? 'flex w-full' : 'inline-flex') + ' frame bg-black/[0.03] overflow-hidden', role: 'tablist', 'aria-label': ariaLabel },
+    // type='button' is load-bearing, not decoration. A <button> inside a <form>
+    // defaults to type='submit', and this control is used inside forms (the
+    // port-expose row is one), so picking a segment submitted the form: the
+    // Public/Private toggle fired expose() and painted "port must be 1..65535"
+    // over an untouched field. Nothing about choosing a segment is a submit.
     options.map((o, i) => h('button', {
-      key: o.key, onClick: () => onChange(o.key), role: 'tab', 'aria-selected': value === o.key,
+      key: o.key, type: 'button', onClick: () => onChange(o.key), role: 'tab', 'aria-selected': value === o.key,
       className: (full ? 'flex-1 text-center ' : '') + 'px-3 text-[12px] whitespace-nowrap transition-colors flex items-center justify-center ' +
         (tall ? 'h-[var(--ctl-h)] ' : 'py-1 leading-5 ') +
         (i > 0 ? 'border-l border-zinc-800 ' : '') +
@@ -8052,7 +8115,7 @@ function SecretCreateDrawer({ api, onClose, onDone }) {
     h(Field, { label: 'Name', hint: 'Lowercase, unique in your org.' },
       h('input', {
         className: 'input w-full font-mono' + (nameProblem ? ' input-error' : ''),
-        value: name, autoFocus: true, placeholder: 'stripe-live', spellCheck: false,
+        value: name, autoFocus: true, placeholder: 'search-api', spellCheck: false,
         // Lowercased as you type, the same kindness the binding-name field does
         // in reverse. The rest of the rule still answers inline.
         onChange: e => setName(e.target.value.trim().toLowerCase()),
@@ -8062,13 +8125,13 @@ function SecretCreateDrawer({ api, onClose, onDone }) {
 
     h(Callout, { tone: 'warn', title: 'Stored once, never returned' },
       'Nothing reads it back — rotate if you lose it.'),
-    h(Field, { label: 'Value', className: 'mt-5', hint: 'The finished header value, e.g. Bearer sk_live_… — for Basic, "Basic " + base64(user:pass).' },
+    h(Field, { label: 'Value', className: 'mt-5', hint: 'The finished header value, e.g. Bearer abc123… — for Basic, "Basic " + base64(user:pass).' },
       h('input', {
         // No reveal toggle, deliberately: this field exists to accept a value,
         // never to display one, and a control that unmasks it here teaches the
         // wrong expectation about a stored secret.
         type: 'password', className: 'input w-full' + (valueProblem ? ' input-error' : ''),
-        value, placeholder: 'sk_live_…', spellCheck: false,
+        value, placeholder: 'Bearer abc123…', spellCheck: false,
         autoComplete: 'off', autoCorrect: 'off', autoCapitalize: 'off',
         onChange: e => setValue(e.target.value),
       }),
@@ -8076,7 +8139,7 @@ function SecretCreateDrawer({ api, onClose, onDone }) {
     ),
 
     h(Field, { label: 'Sent to', hint: 'Exact hostnames. No wildcards.' },
-      h(EntryChips, { items: allow, onChange: setAllow, allow: 'host', disabled: busy, placeholder: 'api.stripe.com' }),
+      h(EntryChips, { items: allow, onChange: setAllow, allow: 'host', disabled: busy, placeholder: 'api.example.com' }),
       allowProblems.length > 0 && h('div', { className: 'text-[12px] text-red-400 mt-1.5 space-y-0.5' },
         allowProblems.slice(0, 4).map((p, i) => h('div', { key: i }, p))),
       // The allowlist IS the boundary, so the trap gets a line where the list is
@@ -8106,7 +8169,7 @@ function SecretCreateDrawer({ api, onClose, onDone }) {
     h(Field, { label: 'Description', className: 'mb-0', hint: 'Optional.' },
       h('input', {
         className: 'input w-full', value: description, maxLength: SECRET_MAX_DESC,
-        placeholder: 'Live Stripe key — owned by payments',
+        placeholder: 'Read-only key for the search API',
         onChange: e => setDescription(e.target.value),
       })),
 
@@ -8181,7 +8244,7 @@ function SecretEditDrawer({ api, secret, onClose, onDone }) {
       'Add a host you control, exec in a bound sandbox, and the credential is readable there.'),
 
     h(Field, { label: 'Sent to', className: 'mt-5', hint: 'Exact hostnames. Wildcards are refused.' },
-      h(EntryChips, { items: allow, onChange: setAllow, allow: 'host', disabled: busy, placeholder: 'api.stripe.com' }),
+      h(EntryChips, { items: allow, onChange: setAllow, allow: 'host', disabled: busy, placeholder: 'api.example.com' }),
       allowProblems.length > 0 && h('div', { className: 'text-[12px] text-red-400 mt-1.5 space-y-0.5' },
         allowProblems.slice(0, 4).map((p, i) => h('div', { key: i }, p))),
       widened.length > 0 && h('div', { className: 'text-[12px] text-amber-300/90 mt-1.5 leading-relaxed' },
@@ -8269,7 +8332,7 @@ function SecretRotateDrawer({ api, secret, onClose, onDone }) {
     h(Field, { label: 'New value', className: 'mt-5', hint: 'Live within seconds. Revoke the old one at its provider too.' },
       h('input', {
         type: 'password', className: 'input w-full' + (valueProblem ? ' input-error' : ''),
-        value, autoFocus: true, placeholder: 'sk_live_…', spellCheck: false,
+        value, autoFocus: true, placeholder: 'Bearer abc123…', spellCheck: false,
         autoComplete: 'off', autoCorrect: 'off', autoCapitalize: 'off',
         onChange: e => setValue(e.target.value),
         onKeyDown: e => { if (e.key === 'Enter') submit(); },
@@ -8284,11 +8347,9 @@ function SecretRotateDrawer({ api, secret, onClose, onDone }) {
 // Bindings — the list of sandboxes allowed to spend this secret, plus the form
 // that adds one.
 //
-// A bind can legitimately be REFUSED: the host will not arm a credential on a
-// sandbox whose egress policy cannot protect it, so the control plane checks the
-// policy up front and answers 409 with `required[]` naming each missing piece.
-// Those lines are the actionable part of the whole exchange and are rendered
-// verbatim — rewording them into "bind failed" throws the work away.
+// A bind preserves the sandbox's network posture. It can still be refused when
+// a user-authored transform conflicts with the credential route or the selected
+// host cannot provide the protected datapath.
 function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
   const [detail, setDetail] = useState(null);      // secret + bindings
   const [err, setErr] = useState('');
@@ -8297,7 +8358,6 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
   const [alias, setAlias] = useState('');
   const [busy, setBusy] = useState(false);
   const [bindErr, setBindErr] = useState('');
-  const [gaps, setGaps] = useState([]);            // 409 `required[]`, verbatim
   const [live, setLive] = useState({});            // binding_id → { state, header }
 
   const load = useCallback(async () => {
@@ -8320,17 +8380,14 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
 
   const bind = async () => {
     if (!canBind) return;
-    setBusy(true); setBindErr(''); setGaps([]);
+    setBusy(true); setBindErr('');
     try {
       await api.post('/v1/secrets/bindings', { sandbox_id: target, secret: secret.id, alias }, { quiet: true });
-      toast.success(`${secret.name} bound to ${target.slice(0, 22)} as ${alias}`);
+      toast.success(`${secret.name} bound to ${target.slice(0, 22)} · network access unchanged`);
       setAlias('');
       await load();
-    } catch (e) {
-      if (e?.status === 409 && e?.body?.code === 'policy_cannot_carry_secret' && Array.isArray(e.body.required)) {
-        setGaps(e.body.required);
-      } else { setBindErr(secretErr(e)); }
-    } finally { setBusy(false); }
+    } catch (e) { setBindErr(secretErr(e)); }
+    finally { setBusy(false); }
   };
 
   // `alias` is the name a binding carries now; `env_name` is the same field
@@ -8449,25 +8506,14 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
     canManage && h('div', { className: 'mt-6 pt-5 border-t border-zinc-900' },
       h('div', { className: 'label mb-3' }, 'bind to a sandbox'),
 
-      // The secret's hostnames are added by the bind itself now, so the only gap
-      // left is the one nothing can add for you: a policy that lets everything
-      // out. One line, then the server's own words verbatim.
-      gaps.length > 0 && h('div', { className: 'frame border-amber-900/60 bg-amber-950/20 px-3 py-2.5 mb-3' },
-        h('div', { className: 'text-[12px] text-amber-300 mb-1.5' },
-          'Nothing attached — put 0.0.0.0/0 in Blocked on that sandbox’s Network tab, then bind again.'),
-        h('ul', { className: 'text-[12px] text-amber-200/90 leading-relaxed list-disc pl-4 space-y-0.5' },
-          gaps.map((g, i) => h('li', { key: i }, g))),
-      ),
       bindErr && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3 leading-relaxed' }, bindErr),
 
       h(Field, {
         label: 'Sandbox',
-        // The refusal below names exactly what is missing, so this only has to
-        // set the expectation — not restate the server's check.
-        hint: 'Must block all outbound by default. Stopped is fine.',
+        hint: 'Open, restricted, and custom network policies are supported. Stopped is fine.',
       },
         h('select', {
-          value: target, onChange: e => { setTarget(e.target.value); setGaps([]); setBindErr(''); },
+          value: target, onChange: e => { setTarget(e.target.value); setBindErr(''); },
           className: 'input w-full',
         },
           h('option', { value: '' }, 'select a sandbox…'),
@@ -8482,7 +8528,7 @@ function SecretBindingsDrawer({ api, secret, canManage, onClose }) {
       h(Field, { label: 'Alias', hint: 'Names the binding. No env var of this name exists in the guest.' },
         h('input', {
           className: 'input w-full font-mono' + (aliasProblem ? ' input-error' : ''),
-          value: alias, placeholder: 'STRIPE', spellCheck: false,
+          value: alias, placeholder: 'SEARCH_API', spellCheck: false,
           onChange: e => setAlias(e.target.value.toUpperCase().trim()),
           onKeyDown: e => { if (e.key === 'Enter') bind(); },
         }),

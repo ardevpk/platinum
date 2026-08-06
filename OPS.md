@@ -75,10 +75,46 @@ Sandbox `state` (string column, no enum):
 | CP crash | systemd | restart in ~150ms; in-flight requests get 502 unless SIGTERM-drain triggers | <1s | 0 |
 | CP `systemctl restart` (clean) | SIGTERM handler | drain via `shuttingDown` flag → in-flight finish → exit | up to `PT_DRAIN_TIMEOUT_MS` (30s default) | 0 |
 | Postgres unreachable | every query throws | manual; PG recovery | PG recovery | 0 |
+| Postgres reachable but **read-only** | reads fine, every write 503s `cannot execute … in a read-only transaction`; `/health` stays `ok`, `/health/deep` reports `degraded` | see §3.1 | manual | 0 |
 | Postgres data loss | catastrophic | restore from backup | hours, manual | hours (no WAL archive shipped) |
 | S3 archive upload fail | host_command marked failed | maxAttempts=3 retry | retries | 0 |
 | S3 unreachable + host lost | both gone | wait for S3 | S3 recovery | last backup |
 | OOM in cgroup | `watchCHExit` | publish failed-start | seconds | last backup |
+
+### 3.1 Postgres reachable but refusing writes
+
+A distinct failure from "Postgres unreachable", with a different diagnostic and
+a different fix. Symptom: reads work, so `/health` and the status page stay
+green, but every write path 500s/503s — host heartbeats, `commands/poll`,
+`commands/complete`, `expose`. Seen 2026-07-27 09:16 UTC (150+ exceptions).
+
+The application cannot produce `cannot execute UPDATE in a read-only
+transaction` on its own; it is returned by the server. Two causes:
+
+```sh
+curl -s localhost:3000/health/deep | jq        # names the cause directly
+sudo -u postgres psql -c "SELECT pg_is_in_recovery();"
+sudo -u postgres psql -c "SHOW default_transaction_read_only;"
+```
+
+- `pg_is_in_recovery() = t` → you are talking to a **standby**. The primary is
+  elsewhere, or a failover happened. Re-point `DATABASE_URL` (or the pooler)
+  at the primary, or promote this node if it is meant to be primary.
+- `default_transaction_read_only = on` → flip it, but only once you have
+  confirmed this node really is the primary:
+  ```sh
+  sudo -u postgres psql -c "ALTER SYSTEM SET default_transaction_read_only = off;"
+  sudo -u postgres psql -c "SELECT pg_reload_conf();"
+  ```
+
+Then check `journalctl -u postgresql` around the incident start for a restart,
+failover or recovery event, and confirm recovery with `/health/deep` returning
+`200 {"status":"ok"}` and the error rate dropping to zero.
+
+**No sandbox state is destroyed by this window.** The reconciler's first
+statement each cycle is a write, so the cycle aborts there and never reaches
+the reaper or the host-loss failover. Hosts marked `lost` from stale heartbeats
+self-heal within one 5s beat once writes resume.
 
 Known gaps to prod-ready (none blocking trial):
 - **Postgres WAL archive** — currently no continuous archive; RPO on PG loss = hours.
@@ -241,15 +277,59 @@ In order of how often, in this session:
 ## 6b. Org-secret keyring rotation
 
 **Enable order: hosts first, keyring second.** A host may only carry a
-credential once it advertises the datapath (`secretsV >= 1`, recorded as
-`hosts.secret_policy_v`); the CP refuses a lease to any host below that with
-`423 secrets_unsupported_host`, and refuses to place a credential-bearing
-sandbox there. So roll the host-agent across the fleet *before* setting
-`PT_SECRETS_ACTIVE_KID`. Doing it the other way round does not corrupt
-anything, but every bound sandbox 503s on its credentialed requests until the
-host it landed on is upgraded. The signal falls as well as rises: roll a host
-back to a binary without the datapath and its `secret_policy_v` returns to 0
-within one heartbeat, taking it out of the placement pool.
+credential once it advertises the datapath (`secretsV >= SECRETS_WIRE_VERSION`
+in `orgSecrets/lease.ts`, recorded as `hosts.secret_policy_v`); the CP refuses a
+lease to any host below that with `423 secrets_unsupported_host`, and refuses to
+place a credential-bearing sandbox there. So roll the host-agent across the
+fleet *before* setting `PT_SECRETS_ACTIVE_KID`. Doing it the other way round
+does not corrupt anything, but every bound sandbox 503s on its credentialed
+requests until the host it landed on is upgraded. The signal falls as well as
+rises: roll a host back to a binary without the datapath and its
+`secret_policy_v` returns to 0 within one heartbeat, taking it out of the
+placement pool. Read the constant rather than trusting a number written here —
+this paragraph said `>= 1` for the whole of the release that required 2.
+
+### A current agent is not enough: anti-spoof must ENFORCE
+
+`secretsCapability()` is an AND. The agent advertises the datapath only while
+the credential path is up **and** `antispoofEnforcing()` is true, because the
+egress proxy identifies a tenant by source IP and audit mode *counts* a spoofed
+packet instead of dropping it. `l2Mode()` reads `PT_L2_ISOLATION` from
+`/etc/platinum/host.env`, and **an unset value parses to `audit`**.
+
+So a fleet on a perfectly current binary reports `secret_policy_v = 0` and every
+lease 423s, with an error that used to say "upgrade the host agent". Fresh
+installs now write `PT_L2_ISOLATION=enforce` (`infra/scripts/host-install.sh`);
+hosts installed before that need migrating by hand.
+
+**Migrate an existing host — read the counters first.** Audit mode has been
+counting exactly what enforce would drop, so the go/no-go signal already exists
+on the box:
+
+```bash
+sudo nft list counters table bridge pt_l2_v1 | grep -A2 c_spoof
+#   c_spoof_ip / c_spoof_arp / c_spoof_mac — all must read `packets 0`
+```
+
+A non-zero counter means a live guest is sending traffic that enforce will drop:
+find it before flipping. All zero means the flip is inert:
+
+```bash
+grep -q '^PT_L2_ISOLATION=' /etc/platinum/host.env \
+  && sudo sed -i 's/^PT_L2_ISOLATION=.*/PT_L2_ISOLATION=enforce/' /etc/platinum/host.env \
+  || echo 'PT_L2_ISOLATION=enforce' | sudo tee -a /etc/platinum/host.env
+sudo systemctl restart platinum-host-agent      # running VMs survive this
+```
+
+One host at a time, confirming `secret_policy_v` flips to the wire version on
+the next heartbeat before starting the next. The restart does not disturb
+running guests (`recoverRunningVMs` re-adopts them; see the cheat sheet), and
+`journalctl -u platinum-host-agent` should log `anti-spoof armed (mode=enforce)`.
+
+**Counting live VMs: `pgrep -c cloud-hypervisor` always answers 0.** `comm` is
+truncated to 15 characters, so the process reads `cloud-hyperviso`. Use
+`pgrep -fc cloud-hypervisor`. A "no guests here" reading taken the wrong way is
+how a fleet-touching change gets called zero-risk on a host running 24 of them.
 
 
 Stored secret values are sealed with a keyring, not a single key:
@@ -258,6 +338,46 @@ Stored secret values are sealed with a keyring, not a single key:
 |---|---|
 | `PT_SECRETS_ACTIVE_KID` | kid new writes are sealed under. Unset = feature off, endpoints 501. |
 | `PT_SECRETS_KEY_<KID>` | 32-byte hex key for that kid. **Every kid still referenced by a stored row must stay loaded.** |
+
+`PT_SECRETS_KEY` (no trailing underscore) is a DIFFERENT key: the v1
+context-free one for `cloud_providers` and webhook credentials. It does not
+enable org secrets, and `keyringAbsent()` deliberately does not count it. A
+profile with only `PT_SECRETS_KEY` set reads as configured and is not.
+
+### Two keys, and only one of them is in the env
+
+They get confused because both are "the secrets key". They are not the same
+key, they do not live in the same place, and only one is recoverable.
+
+| | `PT_SECRETS_KEY_<KID>` | `/etc/platinum/sealing.key` |
+|---|---|---|
+| Holds | the secret values at rest, in Postgres | nothing at rest; it opens a lease bundle in transit |
+| Lives | the env profile, dotenvx ciphertext in git | one host's disk, mode 0600 |
+| Created by | an operator, `openssl rand -hex 32` | host-agent itself, at first boot |
+| Recoverable | yes, from the env profile | **no** |
+
+The control plane stores `sealing_pubkey` / `sealing_kid` and nothing else: the
+private scalar never reaches Postgres, S3, git or the env. There is no copy to
+restore from, by design.
+
+**That is survivable, and it is not a backup problem.** A host-agent restart
+reloads the same file, re-advertises the same pubkey, and the soak clause
+(`sealing_pubkey IS DISTINCT FROM <new>`) does not fire — credentials ride
+straight through a restart. Only a host that comes up *without* the file
+(reimage, fresh disk) mints a new key, and that is a rotation: 15-minute soak,
+leases answer `423`, then it re-seals to the new key and recovers on its own.
+Secret values are never at risk, since they are sealed under the keyring above.
+
+So do not escrow it. A copy of a host's sealing key opens every lease bundle
+addressed to that host, which is a worse position than the 15 minutes it saves.
+What to do instead:
+
+- Keep `/etc/platinum` on persistent disk, which it already is on bare metal.
+- Drain a host before reimaging it, or budget 15 minutes of credential downtime.
+- Leave the permissions alone. The agent refuses to load a key that is not
+  exactly `0600`, or one in a group/other-writable directory, and deliberately
+  does not chmod it for you — quietly tightening it would hide however that
+  came to be. That failure is loud at boot and is not a soak.
 
 `openSecret` resolves the kid named in the row with no fallback. Flipping
 `PT_SECRETS_ACTIVE_KID` therefore protects only *future* writes: the moment the

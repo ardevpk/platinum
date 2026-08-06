@@ -9,6 +9,7 @@ import { eq, and, or, sql, ne, isNull, inArray, gt, lt } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
 import { enqueueHostCommand } from '../hostCommandPolicy';
+import { isKnownDatacenter, isPublicRegion } from '../regions';
 import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, isBenignCommandFailure } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames } from '../seedBaker';
@@ -33,7 +34,16 @@ import {
   type SecretRow as LeaseSecretRow,
 } from '../orgSecrets/lease';
 import { egressPayload } from './network';
+import { waitForWork, waitsDisabled } from '../commandWake';
+
 import { keyringConfigured, openSecret } from '../orgSecrets/crypto';
+
+// Ceiling on how long the CP will hold a command poll open. 25 s sits under the common
+// 30 s proxy/idle timeouts in front of us (Caddy, the host agent's own client) so a wait
+// always ends in a normal empty response rather than a timeout the agent has to treat as
+// an error. It is also the worst-case delivery delay if a wakeup is ever missed — e.g. a
+// command enqueued by the other blue-green colour during a swap.
+const MAX_POLL_WAIT_MS = 25_000;
 
 const RegisterBody = z.object({
   id: z.string().optional(),
@@ -295,6 +305,10 @@ const HeartbeatBody = z.object({
     sandboxId:       z.string(),
     cpuUsageUsec:    z.number().int().nonnegative(),
     memCurrentBytes: z.number().int().nonnegative(),
+    // memory.max for the same scope. Optional so a host-agent older than the
+    // field keeps validating (it simply doesn't send it, and the CP omits the
+    // derived `mem_limit_mb` for that sandbox rather than inventing one).
+    memLimitBytes:   z.number().int().nonnegative().optional(),
   })).optional(),
   // Per-sandbox in-VM agent liveness, derived from the same 30s vsock disk RPC
   // (success == agent answered). Persisted to metadata.agent.{ready,at} so the
@@ -343,6 +357,10 @@ const HeartbeatBody = z.object({
     everDegraded: z.boolean().optional(),
     uncappedVMs:  z.number().int().nonnegative().optional(),
   }).optional(),
+  // How many entries the host sees in /dev. OPTIONAL: an un-rolled agent sends
+  // nothing, and absent MUST read as unknown — never as decayed. See the
+  // DEV_ENTRIES_FLOOR check below for the incident behind it.
+  devEntries: z.number().int().nonnegative().optional(),
   // In-place upgrade path for `family` — host-agent stamps every
   // heartbeat so a host that registered before the column existed
   // populates hosts.family on its next tick without operator action.
@@ -519,6 +537,39 @@ async function bootstrapClaimDenied(id: string): Promise<{ status: 409 | 400; er
   };
 }
 
+/**
+ * Re-point a host-agent-computed family at the region the CP considers
+ * authoritative.
+ *
+ * family is `<vendor>-<microarch>-<region>` and gates two things: the
+ * scheduler's exact-match placement filter, and migrationCompatReason (which
+ * strips the trailing `-<hosts.region>` to recover the microarch). Both break
+ * when the family's region suffix disagrees with hosts.region.
+ *
+ * They disagreed in prod. host-agent resolves `region = envOr("REGION",
+ * "fr-par")`, and node-1/node-2 had no REGION in /etc/platinum/host.env — so
+ * they silently classified as `amd-siena-fr-par` while sitting in nl-ams. A
+ * re-register overwrites family but NOT region, so the mismatch persisted. The
+ * effect: node-4 (correctly `amd-siena-nl-ams`) shared no family with the other
+ * two, so it could take fresh creates but was excluded from every resume, and
+ * migrations between them were refused outright — identical EPYC 8434P hosts,
+ * same rack, treated as incompatible silicon.
+ *
+ * The agent tells us which region it used, so the suffix strip is unambiguous
+ * even though microarchs contain dashes themselves (skylake-sp, icelake-sp) and
+ * splitting the string would not be.
+ *
+ * Returns the family unchanged when there is nothing to fix or when the shape
+ * isn't recognised — this normalises a known drift, it does not invent labels.
+ */
+export function familyForRegion(family: string, agentRegion: string, authoritativeRegion: string): string {
+  if (!family || !agentRegion || !authoritativeRegion) return family;
+  if (agentRegion === authoritativeRegion) return family;
+  const suffix = `-${agentRegion}`;
+  if (!family.endsWith(suffix)) return family;
+  return `${family.slice(0, -suffix.length)}-${authoritativeRegion}`;
+}
+
 export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/register', async (c) => {
@@ -666,6 +717,61 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(body.providerId         ? { providerId:         body.providerId }         : {}),
       },
     });
+    // Surface a host that registered into a region we don't recognise. The
+    // agent defaults REGION to "fr-par" when unset, so a mis-provisioned or
+    // legacy host can claim a region it isn't in — which silently mis-places
+    // workloads and splits the snapshot-compat family. host-install.sh now
+    // refuses to install without an explicit region; this catches everything
+    // that predates it, or that registers by some other path. Logged, not
+    // rejected: refusing the registration would strand a host that is otherwise
+    // healthy, and the family normalisation below already contains the damage.
+    if (body.region && !isKnownDatacenter(body.region) && !isPublicRegion(body.region)) {
+      console.warn(
+        `[hosts] ${id} registered with region='${body.region}', which is not a known datacenter ` +
+        `or public region — it will not match region-scoped placement. Check PROVIDER_REGION/REGION on that host.`,
+      );
+    }
+    // Keep the family's region suffix pinned to the row's authoritative region.
+    // See familyForRegion above: the agent defaults REGION to "fr-par" when it
+    // is unset, and a re-register overwrites family but not region, so a host
+    // can silently classify into a region it is not in and stop sharing a
+    // family with its own rack-mates. Only fires on the drift case.
+    if (body.family && body.region) {
+      const [cur] = await db.select({ region: hosts.region, family: hosts.family })
+        .from(hosts).where(eq(hosts.id, id)).limit(1);
+      const fixed = familyForRegion(body.family, body.region, cur?.region ?? '');
+      if (cur && fixed !== cur.family) {
+        console.warn(
+          `[hosts] ${id} reported region=${body.region} family=${body.family} but its region is ` +
+          `${cur.region} — storing family=${fixed} so scheduling and migration still match its rack-mates`,
+        );
+        await db.update(hosts).set({ family: fixed }).where(eq(hosts.id, id));
+      }
+      // A region DISAGREEMENT is worth surfacing even when the normalisation
+      // above is a no-op, because the stored region wins and the operator may
+      // be the one who is right.
+      //
+      // PROD 2026-08-05: .125 registered from AMS-2 as fr-par (REGION unset →
+      // the agent's old default), so hosts.region was persisted as fr-par. After
+      // REGION was corrected on the box, the agent re-registered reporting
+      // eu-west — and this path dutifully rewrote its family BACK to
+      // amd-siena-fr-par, because the stale stored region outranks the host.
+      // Nothing surfaced but a console line nobody reads, and the host stayed
+      // snapshot-incompatible with its own rack-mates until it was fixed by
+      // hand. Correcting a host is an admin region edit; this at least makes the
+      // disagreement visible instead of silently re-breaking it.
+      if (cur && cur.region && body.region && cur.region !== body.region) {
+        recordHostEvent({
+          hostId: id,
+          kind: 'host_region_mismatch',
+          severity: 'warn',
+          message: `host reports region=${body.region} but the CP has region=${cur.region} — family pinned to ${fixed}. ` +
+                   `If the host is right, update hosts.region (the stored value wins).`,
+          context: { agentRegion: body.region, storedRegion: cur.region, agentFamily: body.family, storedFamily: fixed },
+          dedupeWithinMinutes: 60,
+        });
+      }
+    }
     if (bs) {
       // Consume the bootstrap token ATOMICALLY — claim it only if still unused.
       // authenticate() checks used_at, but that read is separated from this
@@ -831,6 +937,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // /register write stays authoritative on bootstrap AND an
     // operator override (manual UPDATE for testing a new taxonomy)
     // doesn't get silently overwritten by the next tick.
+    //
+    // Deliberately NOT "adopt whatever the host reports": the beat carries no
+    // region, so it cannot run familyForRegion(), and blindly taking body.family
+    // would undo that normalisation on the very next tick — re-breaking the
+    // 2026-08-03 fix every 5 seconds. Region disagreement is resolved at
+    // /register, where both regions are in hand.
     if (body.family && body.family !== '') {
       upd.family = sql`CASE WHEN family = '' THEN ${body.family}::text ELSE family END`;
     }
@@ -926,10 +1038,83 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (body.installedVersion !== undefined && body.installedVersion !== md.installedVersion) {
         md.installedVersion = body.installedVersion;
       }
+      // Always record /dev population, not only when it crosses the floor.
+      // Otherwise the signal is invisible until it is already an incident, and
+      // there is no way to see decay coming or to confirm the plumbing works.
+      if (typeof body.devEntries === 'number') md.devEntries = body.devEntries;
       md.cpu_used_at = new Date().toISOString();
       upd.metadata = md;
     }
     await db.update(hosts).set(upd).where(eq(hosts.id, id));
+
+    // A DECAYED /dev means this host cannot be trusted with new work.
+    //
+    // PROD 2026-08-06, node-4: /dev fell to TEN entries while its two rack-mates
+    // had 216. podman lost /dev/null mid-build ("open /dev/null: no such file or
+    // directory"), a customer's template build produced no output for 45 minutes
+    // and was terminalized, and systemctl failed so the host silently dropped its
+    // cgroup isolation. It stayed 'ready' and kept accepting placements throughout.
+    //
+    // The 2026-07-22 capability guard could not catch this: it probes TAP and kvm,
+    // and both of those nodes are recreated on demand — /dev/null, /dev/kvm and
+    // /dev/net/tun all carried timestamps from minutes earlier, so the guard
+    // passed on a host that was 95% gone. The COUNT is the signal.
+    //
+    // 64 sits far below any healthy host (216 measured on both good ones) and far
+    // above the decayed one (10), so it cannot fire on a merely lean machine.
+    // Absent = UNKNOWN and does nothing, so an un-rolled agent is never cordoned.
+    //
+    // cordonReason 'host_reset' on purpose: that reason is exempt from the
+    // reconciler's auto-uncordon, because a decayed /dev is repaired by a REBOOT,
+    // not by waiting. Device trees do not heal themselves.
+    const DEV_ENTRIES_FLOOR = 64;
+    if (typeof body.devEntries === 'number' && body.devEntries < DEV_ENTRIES_FLOOR) {
+      const devCordoned = await db.execute(sql`
+        UPDATE ${hosts}
+           SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+                 'cordoned', 'true', 'cordonReason', 'host_reset', 'cordonedAt', now()::text,
+                 'devEntries', ${body.devEntries}::int)
+         WHERE id = ${id}
+           AND COALESCE(metadata->>'cordoned', '') <> 'true'
+        RETURNING id`);
+      if ((devCordoned as any[]).length) {
+        recordHostEvent({
+          hostId: id,
+          kind: 'dev_decayed',
+          severity: 'error',
+          message: `host /dev has decayed to ${body.devEntries} entries (healthy hosts report ~216) — cordoned. ` +
+                   `podman/systemctl lose /dev/null, builds stall and cgroup isolation drops. Needs a REBOOT; ` +
+                   `drain the running sandboxes first.`,
+          context: { devEntries: body.devEntries, floor: DEV_ENTRIES_FLOOR },
+        });
+      }
+    }
+
+    // A host that just came back has NOT proven it can serve anything.
+    //
+    // PROD 2026-08-05: .125 emitted host_recovered at 20:09:44 and the seed
+    // baker placed real work on it at 20:09:51 — SEVEN seconds later — onto a
+    // box whose CAS was cold and whose agent was still starting. All five
+    // placements failed ('context canceled' mid-materialize) and boot-health
+    // cordoned it at 20:09:58. The auto-revert above treats a single heartbeat
+    // as proof of readiness, but a heartbeat only proves the agent's HTTP
+    // listener is up — not that it can materialize a template or boot a guest.
+    //
+    // So the lost → ready edge lands CORDONED. verifyProbationHosts() clears it
+    // by actually booting a sandbox there. Cordon (not state='verifying')
+    // because a host lost to a mere network blip never restarts its agent and
+    // so would never re-run its self-test — it would sit in 'verifying'
+    // forever. A cordon keeps the host's identity and self-clears on proof.
+    if (wasLost) {
+      await db.execute(sql`
+        UPDATE ${hosts}
+           SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+                 'cordoned', 'true', 'cordonReason', 'probation', 'cordonedAt', now()::text)
+         WHERE id = ${id}
+           AND state = 'ready'
+           AND COALESCE(metadata->>'cordoned', '') <> 'true'`);
+    }
+
 
     // Per-sandbox heartbeat stats → metadata, ONE write per sandbox per
     // heartbeat (disk + cgroup res merged, so we don't rewrite the row twice).
@@ -937,11 +1122,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // is derived inline by delta vs the stored sample; the `>= prev` guard
     // nulls it on a counter reset (VM restart → new scope → usage_usec drops).
     const statsAt = new Date().toISOString();
-    const merged = new Map<string, { disk?: any; cpu?: number; mem?: number; agent?: boolean; runtimeReady?: boolean | null; runtimeReason?: string | null }>();
+    const merged = new Map<string, { disk?: any; cpu?: number; mem?: number; memLimit?: number | null; agent?: boolean; runtimeReady?: boolean | null; runtimeReason?: string | null }>();
     for (const s of body.sandboxDiskStats ?? [])
       merged.set(s.sandboxId, { ...merged.get(s.sandboxId), disk: { totalBytes: s.totalBytes, availBytes: s.availBytes, usedPct: s.usedPct, at: statsAt } });
     for (const s of body.sandboxResStats ?? [])
-      merged.set(s.sandboxId, { ...merged.get(s.sandboxId), cpu: s.cpuUsageUsec, mem: s.memCurrentBytes });
+      merged.set(s.sandboxId, { ...merged.get(s.sandboxId), cpu: s.cpuUsageUsec, mem: s.memCurrentBytes, memLimit: s.memLimitBytes ?? null });
     for (const s of body.sandboxAgentReady ?? [])
       merged.set(s.sandboxId, {
         ...merged.get(s.sandboxId),
@@ -954,7 +1139,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       });
     if (merged.size) {
       const valuesSql = [...merged].map(([sid, st]) =>
-        sql`(${sid}, ${st.disk ? JSON.stringify(st.disk) : null}::jsonb, ${st.cpu ?? null}::bigint, ${st.mem ?? null}::bigint, ${st.agent ?? null}::boolean, ${st.runtimeReady ?? null}::boolean, ${st.runtimeReason ?? null}::text)`);
+        sql`(${sid}, ${st.disk ? JSON.stringify(st.disk) : null}::jsonb, ${st.cpu ?? null}::bigint, ${st.mem ?? null}::bigint, ${st.memLimit ?? null}::bigint, ${st.agent ?? null}::boolean, ${st.runtimeReady ?? null}::boolean, ${st.runtimeReason ?? null}::text)`);
       await db.execute(sql`
         UPDATE ${sandboxes} s
            SET metadata = COALESCE(s.metadata, '{}'::jsonb)
@@ -982,6 +1167,28 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                  )) ELSE '{}'::jsonb END)
              || (CASE WHEN v.cpu_usage IS NOT NULL THEN jsonb_build_object('res', jsonb_build_object(
                    'cpuUsageUsec', v.cpu_usage, 'memCurrentBytes', v.mem, 'at', ${statsAt}::text,
+                   -- memLimitBytes is memory.max for the same scope, so a
+                   -- consumer has a denominator from the same domain as
+                   -- memCurrentBytes. COALESCE keeps the last known limit when
+                   -- a pre-field host-agent omits it (the limit is static for
+                   -- the life of the VM, so a carried-forward value is right).
+                   -- jsonb_typeof guard, NOT a bare ::bigint cast. metadata is
+                   -- caller-supplied on create (the reserved-key strip only
+                   -- removes pool/maintenance/vmDisk), so a sandbox can be born
+                   -- holding res.memLimitBytes = "abc". An unguarded cast makes
+                   -- that abort THIS ENTIRE STATEMENT — and the statement is
+                   -- one UPDATE covering every sandbox in the host batch, so a
+                   -- single poisoned row would silently drop res, vmDisk and
+                   -- agent.ready/agent.misses for all of its neighbours. The
+                   -- agent counter feeds the phantom reaper, so losing it is
+                   -- not merely cosmetic. COALESCE short-circuits, so the
+                   -- fallback is only reached when v.mem_limit IS NULL — i.e.
+                   -- an older host-agent — which is precisely the rollout
+                   -- window. Bad input now degrades to NULL.
+                   'memLimitBytes', COALESCE(
+                     v.mem_limit,
+                     CASE WHEN jsonb_typeof(s.metadata->'res'->'memLimitBytes') = 'number'
+                          THEN (s.metadata->'res'->>'memLimitBytes')::bigint END),
                    'cpuPct', CASE
                      WHEN (s.metadata->'res'->>'cpuUsageUsec') IS NOT NULL AND (s.metadata->'res'->>'at') IS NOT NULL
                       AND s.cpu > 0 AND v.cpu_usage >= (s.metadata->'res'->>'cpuUsageUsec')::bigint
@@ -991,7 +1198,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                        / (EXTRACT(EPOCH FROM (${statsAt}::timestamptz - (s.metadata->'res'->>'at')::timestamptz)) * s.cpu * 1000000) * 100, 1)))
                      ELSE NULL END
                  )) ELSE '{}'::jsonb END)
-          FROM (VALUES ${sql.join(valuesSql, sql`, `)}) AS v(id, disk, cpu_usage, mem, agent, runtime_ready, runtime_reason)
+          FROM (VALUES ${sql.join(valuesSql, sql`, `)}) AS v(id, disk, cpu_usage, mem, mem_limit, agent, runtime_ready, runtime_reason)
          WHERE s.id = v.id AND s.host_id = ${id} AND s.deleted_at IS NULL
       `).catch((e: any) => console.warn(`[heartbeat] sandbox-stats write failed: ${e?.message ?? e}`));
     }
@@ -1467,7 +1674,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
     const max = parseInt(c.req.query('max') ?? '8');
-    const rows = await db.execute(sql`
+
+    // The claim. Unchanged, and still the ONLY thing that hands a command to a host —
+    // long-polling below only decides WHEN to run it, never what it returns.
+    const claim = () => db.execute(sql`
       WITH picked AS (
         SELECT id FROM ${hostCommands}
          WHERE host_id = ${id} AND finished_at IS NULL AND (
@@ -1484,7 +1694,77 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        WHERE id IN (SELECT id FROM picked)
        RETURNING *
     `);
-    return c.json(rows);
+
+    const rows = await claim();
+    if ((rows as any[]).length) return c.json(rows);
+
+    // LONG-POLL. Opt-in via ?wait_ms — an agent that doesn't send it behaves exactly as
+    // before, so CP and host-agent can roll out in either order.
+    //
+    // Why this exists: the agent's 25 ms busy-loop made this endpoint 55.6% of all
+    // database table-scan load and ~50 of 57 tx/s, and its cost scales with DB RTT, so a
+    // US control plane on the EU database would pin most of a pooled connection per host
+    // just asking "anything yet?". Holding the request open costs a socket, not a
+    // connection: the DB is released the moment the claim above returns.
+    //
+    // Delivery gets FASTER, not slower — an enqueue wakes the waiter immediately instead
+    // of waiting out the remainder of a sleep.
+    const waitMs = Math.min(Math.max(parseInt(c.req.query('wait_ms') ?? '0') || 0, 0), MAX_POLL_WAIT_MS);
+    if (waitMs === 0) return c.json(rows);
+
+    // Never hold a request open while draining — the swap would sit behind it.
+    if (waitsDisabled()) return c.json(rows);
+
+    // STREAM THE RESPONSE so the HEADERS go out NOW and only the BODY waits.
+    //
+    // This is what makes long-polling safe. The agent's loop is sequential, so a wedged
+    // keep-alive connection (edge half-closed it; the request sits "awaiting headers"
+    // forever) used to freeze ALL command pickup until the client timeout — measured
+    // live as a 27.7 s queue delay. The previous fix was to cut that timeout to 3 s,
+    // which long-polling would otherwise force us to give back, because a held-open poll
+    // and a dead socket look identical when both are silent.
+    //
+    // Flushing headers immediately breaks that tie: a healthy CP answers with headers in
+    // milliseconds no matter how long the body takes, so the agent can keep a TIGHT
+    // ResponseHeaderTimeout (wedge detected as fast as before) while allowing a long body
+    // wait. Liveness is proven by the headers; the body carries the result.
+    const body = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        // PRIMING BYTE. Bun does not put response headers on the wire until the stream
+        // produces its first chunk — verified: without this, headers and body both
+        // arrived together at 1511 ms in a 1500 ms-delay probe, which would make the
+        // agent's 3 s ResponseHeaderTimeout kill every long-poll longer than 3 s.
+        // A single space forces the headers out immediately and is skipped by every JSON
+        // parser (Go's json.Decoder included), so the payload is unaffected.
+        controller.enqueue(new TextEncoder().encode(' '));
+        try {
+          const woken = await waitForWork(id, waitMs, c.req.raw.signal);
+          void woken;
+
+          // Client gone (agent restarted, proxy dropped it, CP draining)? Do NOT claim.
+          // Claiming marks rows in_progress for a receiver that no longer exists, and they
+          // then sit un-acked until the 3 s redelivery window — so every dropped poll would
+          // add 3 s to a command's delivery. Pinned by the disconnect test in
+          // commandLongPoll.int.test.ts, which failed exactly this way without the guard.
+          //
+          // Otherwise claim whether we were woken or timed out: the wakeup bus is
+          // in-process, so a command enqueued by the other blue-green colour never signals
+          // us. The timeout IS the correctness backstop; the wakeup is only the fast path.
+          const out = c.req.raw.signal?.aborted ? [] : await claim();
+          controller.enqueue(new TextEncoder().encode(JSON.stringify(out)));
+        } catch {
+          // Any failure mid-wait yields an empty batch rather than a torn body: the agent
+          // treats it as "no work" and re-polls, and nothing is lost — on this path the
+          // rows were never claimed.
+          controller.enqueue(new TextEncoder().encode('[]'));
+        } finally {
+          controller.close();
+        }
+      },
+    });
+    return new Response(body, {
+      headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+    });
   })
 
   // Delivery receipt: the host-agent confirms it RECEIVED these commands.
@@ -1946,6 +2226,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       };
       if (isDone && typeof r.manifestS3Key === 'string' && r.manifestS3Key.length > 0) {
         updateSet.manifestS3Key  = r.manifestS3Key;
+        // Record WHICH BUCKET the builder actually wrote to, rather than
+        // leaving it NULL and letting every future reader resolve it against
+        // its own PT_S3_BUCKET. That default is correct with one bucket and
+        // wrong with two: a US host handed an EU-built template would resolve
+        // the key against the US bucket and 404 at materialize. The host
+        // reports its own bucket, so this records where the bytes landed
+        // instead of where we assume they are. Older agents omit it and the
+        // column stays NULL, which reads exactly as it does today.
+        if (typeof r.manifestS3Bucket === 'string' && r.manifestS3Bucket.length > 0) {
+          updateSet.manifestS3Bucket = r.manifestS3Bucket;
+        }
         updateSet.manifestSha256 = r.manifestSha256 ?? null;
         updateSet.chunkSize      = r.chunkSize     ?? null;
         updateSet.totalSizeBytes = r.totalSizeBytes ?? null;

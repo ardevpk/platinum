@@ -40,7 +40,19 @@ PROVIDER="${PROVIDER:-manual}"
 PROVIDER_INSTANCE_ID="${PROVIDER_INSTANCE_ID:-}"
 PROVIDER_REGION="${PROVIDER_REGION:-}"
 PROVIDER_ID="${PROVIDER_ID:-}"
-REGION="${PROVIDER_REGION:-fr-par}"
+# A host MUST declare where it physically is. This used to default to `fr-par`,
+# which is how prod ended up with node-1/node-2 reporting fr-par while sitting in
+# nl-ams: the region feeds hosts.region AND the host-agent's snapshot-compat
+# `family` (vendor-microarch-region), so a wrong value silently split three
+# identical machines in one rack into two incompatible families — node-4 could
+# take fresh creates but was excluded from every resume, and migrations between
+# them were refused. In a multi-region fleet the same default would register a US
+# box as EU and hand it EU workloads.
+#
+# Failing the install is recoverable in seconds (pass the var). A silently
+# mis-regioned host is not: it looks healthy and misbehaves weeks later.
+: "${PROVIDER_REGION:?host must declare its region — set PROVIDER_REGION (e.g. PROVIDER_REGION=nl-ams). It sets hosts.region and the snapshot-compat family; a wrong value silently mis-places workloads.}"
+REGION="$PROVIDER_REGION"
 ZONE="${PT_ZONE:-${REGION}-1}"
 
 log() { printf '\033[36m▶\033[0m %s\n' "$*"; }
@@ -218,6 +230,19 @@ else
   echo "    fleets). Per-host keys (omit PT_ADMIN_TOKEN) are preferred: one leaked shared token"
   echo "    = whole-fleet takeover."
 fi
+# PT_L2_ISOLATION pins the anti-spoof verdict. secretsCapability() advertises the
+# org-secret datapath only while it reads 'enforce', because the egress proxy
+# identifies a tenant by source IP and audit mode COUNTS a spoofed packet instead
+# of dropping it. It is written here rather than left to the l2Mode() default,
+# which is 'audit': that default is the right landing place for a host that
+# predates the anti-spoof rules and whose live guests have never been checked
+# against them, but a host being installed has no guests to grandfather. Starting
+# one in audit only means secrets silently do not work on it, behind a lease error
+# that blames the agent version. Existing hosts are migrated by hand, after
+# reading their audit counters — see OPS.md 6b.
+#
+# Kept OUT of the heredoc body: every host.env in the fleet is comment-free, and
+# this file is a systemd EnvironmentFile that gates host boot.
 cat > /etc/platinum/host.env <<HOSTENV
 CONTROL_PLANE_URL=$PT_API_URL
 ADMIN_TOKEN=$ADMIN_TOKEN
@@ -227,6 +252,7 @@ PROVIDER=$PROVIDER
 PROVIDER_INSTANCE_ID=$PROVIDER_INSTANCE_ID
 PROVIDER_REGION=$PROVIDER_REGION
 PROVIDER_ID=$PROVIDER_ID
+PT_L2_ISOLATION=enforce
 HOSTENV
 # Private-network IP (optional). Reported on register; the CP prefers it for the
 # :18048 control-plane RPC (lower latency, no public egress, isolated). Empty = the
@@ -308,7 +334,68 @@ if [ -n "${PT_MIGRATE_SSH_KEY_B64:-}${PT_MIGRATE_SSH_KEY:-}" ]; then
   fi
 fi
 
-log "6/7 systemd unit + start"
+# ORDER IS LOAD-BEARING: the edge-proxy comes up BEFORE the host-agent.
+#
+# Starting the agent is what registers this host with the control plane and
+# makes it SCHEDULABLE. The edge-proxy step below used to run after that, and it
+# aborts hard when PT_EDGE_HMAC_SECRET / PT_DATABASE_URL are missing — so a
+# failure there left a registered, schedulable host with no edge on :80, and
+# every sandbox placed on it 502s ("Starting the agent" hangs forever).
+#
+# That is exactly how prod node-4 came up on 2026-08-03: no /etc/platinum/
+# edge-proxy.env, the unit not even enabled, the proxy defaulting to :8080, and
+# the host happily accepting placements. Making the edge step fail LOUD (the
+# 2026-06-28 fix for the node-2 outage) was not enough while it ran second — a
+# loud failure still shipped a broken schedulable host.
+#
+# Nothing in the edge step needs the agent, so it simply goes first. Now an
+# install that cannot bring up the edge dies BEFORE the host is ever advertised.
+
+log "6/7 edge-proxy (Bun) on :80 — REQUIRED for sandbox preview/agent traffic"
+: "${PT_EDGE_HMAC_SECRET:?edge-proxy needs PT_EDGE_HMAC_SECRET (MUST equal the CP's EDGE_HMAC_SECRET, else every signed CP hint is rejected -> 502)}"
+: "${PT_DATABASE_URL:?edge-proxy needs PT_DATABASE_URL (Platinum DB — the edge's sandbox->internal_ip resolve)}"
+id platinum >/dev/null 2>&1 || useradd --system --shell /bin/bash --home /var/platinum --create-home platinum
+# Pin Bun to the SAME version CI builds + tests against (bun-version: 1.3.14 in
+# every .github/workflows/*.yml). The old `curl bun.sh/install | bash` floated to
+# whatever "latest" was on install day, so two hosts provisioned weeks apart ran
+# different Bun runtimes under the edge-proxy — a moving-target class where a bad
+# Bun point-release (a regression, a native-addon ABI break) could crash-loop the
+# edge on ONE host and nowhere else, with nothing pointing at the version drift.
+# The official installer's first positional arg is a specific release tag; pass it
+# to install exactly this version instead of "latest".
+if ! [ -x /usr/local/bin/bun ]; then
+  curl -fsSL https://bun.sh/install | bash -s "bun-v1.3.14" >/dev/null 2>&1 \
+    || { echo "[!] Bun install (v1.3.14) failed — edge-proxy cannot run"; exit 5; }
+  install -m 0755 ~/.bun/bin/bun /usr/local/bin/bun
+fi
+( cd "$REPO_DIR/apps/edge" && /usr/local/bin/bun install --production >/dev/null 2>&1 ) \
+  || { echo "[!] edge-proxy: bun install failed in $REPO_DIR/apps/edge"; exit 5; }
+chown -R platinum:platinum "$REPO_DIR/apps/edge/node_modules"
+install -d -m 0755 /etc/platinum
+cat > /etc/platinum/edge-proxy.env <<EDGEENV
+DATABASE_URL=$PT_DATABASE_URL
+EDGE_HMAC_SECRET=$PT_EDGE_HMAC_SECRET
+EDGE_PORT=80
+EDGEENV
+chmod 0600 /etc/platinum/edge-proxy.env
+install -m 0644 infra/systemd/platinum-edge-proxy.service /etc/systemd/system/
+# OnFailure alert unit for the edge-proxy (oneshot). Referenced by
+# platinum-edge-proxy.service's OnFailure=; must be present or the crash-loop
+# alert silently does nothing. No-op unless PT_ONFAILURE_URL is in host.env.
+install -m 0644 infra/systemd/platinum-edge-proxy-alert.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable platinum-edge-proxy
+systemctl restart platinum-edge-proxy
+sleep 2
+if ss -ltn 2>/dev/null | grep -qE ':80 '; then
+  log "edge-proxy active on :80 ✓"
+else
+  echo "[!] edge-proxy did NOT bind :80 — this host would 502 every sandbox. Aborting bring-up."
+  journalctl -u platinum-edge-proxy --no-pager -n 20 | tail -20
+  exit 5
+fi
+
+log "6b/7 systemd unit + start (registers this host — LAST, so a broken install is never schedulable)"
 # cgroup slices FIRST, before the host-agent unit — the agent's initLaunchMode()
 # probes `systemctl show pt-vms.slice/pt-builds.slice LoadState=loaded` at startup
 # and falls back to NO CPU protection (virtiofsd/build starvation, the #73 bug) if
@@ -357,50 +444,6 @@ fi
 # PRINTED bootstrap instruction that no installer executed — which is exactly how
 # pt-host-ams-2 came up schedulable with no edge and 502'd every session on it.
 # Fail LOUD if we can't set it up rather than silently ship a broken host.
-log "6b/7 edge-proxy (Bun) on :80 — REQUIRED for sandbox preview/agent traffic"
-: "${PT_EDGE_HMAC_SECRET:?edge-proxy needs PT_EDGE_HMAC_SECRET (MUST equal the CP's EDGE_HMAC_SECRET, else every signed CP hint is rejected -> 502)}"
-: "${PT_DATABASE_URL:?edge-proxy needs PT_DATABASE_URL (Platinum DB — the edge's sandbox->internal_ip resolve)}"
-id platinum >/dev/null 2>&1 || useradd --system --shell /bin/bash --home /var/platinum --create-home platinum
-# Pin Bun to the SAME version CI builds + tests against (bun-version: 1.3.14 in
-# every .github/workflows/*.yml). The old `curl bun.sh/install | bash` floated to
-# whatever "latest" was on install day, so two hosts provisioned weeks apart ran
-# different Bun runtimes under the edge-proxy — a moving-target class where a bad
-# Bun point-release (a regression, a native-addon ABI break) could crash-loop the
-# edge on ONE host and nowhere else, with nothing pointing at the version drift.
-# The official installer's first positional arg is a specific release tag; pass it
-# to install exactly this version instead of "latest".
-if ! [ -x /usr/local/bin/bun ]; then
-  curl -fsSL https://bun.sh/install | bash -s "bun-v1.3.14" >/dev/null 2>&1 \
-    || { echo "[!] Bun install (v1.3.14) failed — edge-proxy cannot run"; exit 5; }
-  install -m 0755 ~/.bun/bin/bun /usr/local/bin/bun
-fi
-( cd "$REPO_DIR/apps/edge" && /usr/local/bin/bun install --production >/dev/null 2>&1 ) \
-  || { echo "[!] edge-proxy: bun install failed in $REPO_DIR/apps/edge"; exit 5; }
-chown -R platinum:platinum "$REPO_DIR/apps/edge/node_modules"
-install -d -m 0755 /etc/platinum
-cat > /etc/platinum/edge-proxy.env <<EDGEENV
-DATABASE_URL=$PT_DATABASE_URL
-EDGE_HMAC_SECRET=$PT_EDGE_HMAC_SECRET
-EDGE_PORT=80
-EDGEENV
-chmod 0600 /etc/platinum/edge-proxy.env
-install -m 0644 infra/systemd/platinum-edge-proxy.service /etc/systemd/system/
-# OnFailure alert unit for the edge-proxy (oneshot). Referenced by
-# platinum-edge-proxy.service's OnFailure=; must be present or the crash-loop
-# alert silently does nothing. No-op unless PT_ONFAILURE_URL is in host.env.
-install -m 0644 infra/systemd/platinum-edge-proxy-alert.service /etc/systemd/system/
-systemctl daemon-reload
-systemctl enable platinum-edge-proxy
-systemctl restart platinum-edge-proxy
-sleep 2
-if ss -ltn 2>/dev/null | grep -qE ':80 '; then
-  log "edge-proxy active on :80 ✓"
-else
-  echo "[!] edge-proxy did NOT bind :80 — this host would 502 every sandbox. Aborting bring-up."
-  journalctl -u platinum-edge-proxy --no-pager -n 20 | tail -20
-  exit 5
-fi
-
 log "7/7 settle + tail agent logs"
 # Settle window: step 2 just ran a 96-core cargo build of cloud-hypervisor, so the
 # box is still hot (KSM scanning the build's pages, page-cache churn). The FIRST

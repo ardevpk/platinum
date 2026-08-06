@@ -1,12 +1,13 @@
 // Platinum control plane — Bun + Hono entry.
 
 import { Hono } from 'hono';
-import { db, dbControl, sql, preflightDB } from './db/client';
+import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx } from './auth';
 import { requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
 import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
+import { drainWaiters } from './commandWake';
 import { hostConfinementDenial } from './hostConfinement';
 import { preAuthGate, rateLimitCounters, rateAllow } from './rateLimit';
 import { verifyEmailSendGate } from './verifyEmailGate';
@@ -25,6 +26,7 @@ import {
 } from './oauth';
 import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
+import { decideProxy, forwardToRegion, isProxyableRequest, PROXY_HEADER } from './crossRegionProxy';
 import { hostsRoute } from './api/hosts';
 import { templatesRoute } from './api/templates';
 import { adminRoute } from './api/admin';
@@ -69,8 +71,9 @@ import { listRuntimes } from './runtimes';
 import { listRegions } from './regions';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
-import { startCasChunkGc, runCasChunkGc } from './casGC';
+import { startCasChunkGc, runCasChunkGc, liveManifestKeys } from './casGC';
 import { initObservability, captureException, flushSentry } from './observability';
+import { isReadOnlyDbError } from './dbErrors';
 import { handleMcpHttp } from './mcpHttp';
 import {
   matchSandboxHost, matchProxyHost, proxySandboxRequest, sandboxDomainConfigured,
@@ -81,9 +84,52 @@ import {
 type Variables = { auth: AuthCtx };
 
 const app = new Hono<{ Variables: Variables }>();
-// Logger middleware was writing one line per request under burst load — at 600+
-// req/sec that's a lot of stdout / journald write amplification. Drop it; we still
-// have /metrics for visibility and audit_events for traceability.
+// Request log — one structured line per NON-CHATTY request.
+//
+// A full logger was removed here because at 600+ req/sec it was pure write
+// amplification, and the reasoning was sound: /metrics plus audit_events were
+// supposed to cover visibility and traceability. In practice they don't. During
+// the 2026-08-05 latency investigation we could not answer the most basic
+// question — what does Kortix actually CALL, how often, and how slow is it —
+// because audit_events records only mutations and the journal records nothing.
+// That was the single biggest blind spot of the whole investigation.
+//
+// So this brings back the log while keeping the reason it was removed:
+//   - the pure-liveness and long-poll routes are SKIPPED. They are the bulk of
+//     traffic and are already observable via the heartbeat age metric and the
+//     host_commands table, so they buy nothing here.
+//   - no headers, no bodies, and NO QUERY STRING. Credentials genuinely travel
+//     in the query on some routes (hostBootstrapAuth reads ?token=, apps reads
+//     ?code=), so logging it would leak them into the journal.
+//
+// Registered outermost, BEFORE the graceful-shutdown gate below, deliberately:
+// that makes the drain-time 503s visible. Those were invisible during the
+// 2026-07-27 drain incident, which is how two real user creates were lost
+// without a trace. c.get('auth') is read AFTER next(), so the later auth
+// middleware has already populated it.
+const REQLOG_SKIP = /^\/(health|metrics)$|^\/internal\/hosts\/[^/]+\/(heartbeat|commands\/poll)$/;
+app.use('*', async (c: any, next: any) => {
+  const started = performance.now();
+  try {
+    await next();
+  } finally {
+    const raw = c.req.path as string;
+    if (!REQLOG_SKIP.test(raw)) {
+      const ms = Math.round(performance.now() - started);
+      const auth = c.get('auth') as { orgId?: string | null; hostId?: string | null; role?: string | null } | undefined;
+      // Identify the CALLER, never the credential.
+      const who = auth?.hostId ? `host:${auth.hostId}` : auth?.orgId ? `org:${auth.orgId}` : (auth?.role ?? 'anon');
+      // The path is ATTACKER-CONTROLLED and reaches here BEFORE auth: a 401 on a
+      // 400-character URL logged all 400 characters, and journald is configured
+      // ForwardToSyslog=yes so every line is written twice. Unbounded free
+      // amplification against the disk that also holds the CP. Truncate it —
+      // no real route is anywhere near this long, and a truncated path still
+      // identifies the endpoint.
+      const path = raw.length > 120 ? raw.slice(0, 120) + '…' : raw;
+      console.log(`[req] ${c.req.method} ${path} ${c.res?.status ?? 0} ${ms}ms ${who}`);
+    }
+  }
+});
 
 // Graceful-shutdown gate. Registered FIRST so it short-circuits before any
 // other middleware (auth, body parse, route) fires. The actual SIGTERM
@@ -191,6 +237,41 @@ app.onError((err: any, c: any) => {
       || /\b(CONNECTION_ENDED|CONNECTION_CLOSED|CONNECTION_DESTROYED|CONNECT_TIMEOUT)\b/.test(m)) {
     console.warn(`[server] ${c.req.method} ${path} transient DB connection drop (${err?.code ?? m.slice(0, 48)}) → 503`);
     return c.json({ error: 'database connection reset, retry', code: 'unavailable' }, 503);
+  }
+  // Read-only database. Server-side Postgres error (SQLSTATE 25006), returned
+  // when the connected node is a standby in recovery or has
+  // `default_transaction_read_only = on`. The application cannot cause it and
+  // cannot fix it by retrying THIS request, but it is transient infrastructure
+  // state, not a code bug — so it belongs with the class above rather than in
+  // the "unhandled 500 + page Sentry" bucket, where on 2026-07-27 it produced
+  // 150+ identical generic exceptions that named neither the cause nor the fix.
+  // Callers (host pollers, SDKs) already retry 503. Runbook: OPS.md, and
+  // GET /health/deep reports the condition directly.
+  //
+  // SQLSTATE-first, and the message fallback is ANCHORED. An unanchored
+  // substring match is a trap here: the phrase can appear inside an error the
+  // application really did cause — a 22P02 echoing caller-supplied input, a
+  // build log, a misconfigured env value — and silently downgrade a genuine
+  // bug to "transient infra, retry", stripping the actionable message from both
+  // the response and the log. Proven live during review with a bad
+  // PT_ADMIN_ORG_ID whose name embedded the phrase.
+  //
+  // And it still reports. Skipping captureException here would blind the exact
+  // class of incident #431 was FOUND by: that write-dead pooled connection
+  // surfaced only because request-path errors reached Sentry as unhandled 500s.
+  // /health/deep does not cover it either — the poison there was per-connection,
+  // so a probe on one pooled connection reports writable. A 503 nobody sees is
+  // worse than a 500 that pages. Report it, just don't dress it up as a 500.
+  // One definition, shared with the background workers (see dbErrors.ts) so the
+  // reconciler / seed-baker / leader / billing classify this identically.
+  const readOnlyDb = isReadOnlyDbError(err);
+  if (readOnlyDb) {
+    console.warn(`[server] ${c.req.method} ${path} database is read-only (standby/recovery or default_transaction_read_only=on) → 503`);
+    try {
+      const auth = c.get('auth') as AuthCtx | undefined;
+      captureException(err, { method: c.req.method, path, orgId: auth?.orgId, apiKeyId: auth?.apiKeyId, dbReadOnly: true });
+    } catch { /* enrichment must never mask the original error */ }
+    return c.json({ error: 'database is read-only, retry', code: 'unavailable' }, 503);
   }
   console.error(`[server] ${c.req.method} ${path} unhandled:`, err?.stack || err);
   // Genuine 500 — the 4xx/auth/zod branches above already returned, so anything
@@ -770,6 +851,53 @@ app.get('/health', async (c) => {
   return c.json({ status: 'ok', ts: new Date().toISOString() });
 });
 
+// /health proves the DB answers a SELECT. It does NOT prove the DB accepts
+// WRITES, and those are not the same failure: a node in recovery (or one with
+// `default_transaction_read_only = on`) serves reads perfectly while every
+// UPDATE fails with `cannot execute UPDATE in a read-only transaction`. That is
+// exactly what happened on 2026-07-27 — host heartbeats, command poll/complete
+// and expose all 500'd for the whole window while /health reported `ok`.
+//
+// Kept as a SEPARATE endpoint on purpose: /health gates deploy rollouts (see
+// .github/workflows/{smoke,quality,nightly}.yml), and folding a write-capability
+// assertion into it would turn a database-side incident into a blocked deploy.
+// This one is for monitors and for the on-call runbook (OPS.md).
+//
+// The probe is two reads, not a scratch write — `pg_is_in_recovery()` plus the
+// session's `transaction_read_only` tell us the same thing with no side effects
+// and no table to maintain.
+let _deepProbe: { ts: number; body: any; code: 200 | 503 } | null = null;
+const HEALTH_DEEP_TTL_MS = 2000;
+app.get('/health/deep', async (c) => {
+  if (!_deepProbe || Date.now() - _deepProbe.ts >= HEALTH_DEEP_TTL_MS) {
+    try {
+      const [r] = await sql`
+        SELECT pg_is_in_recovery() AS in_recovery,
+               current_setting('transaction_read_only') AS read_only`;
+      const inRecovery = r.in_recovery === true;
+      const readOnly = String(r.read_only) === 'on';
+      const writable = !inRecovery && !readOnly;
+      _deepProbe = {
+        ts: Date.now(),
+        code: writable ? 200 : 503,
+        body: {
+          status: writable ? 'ok' : 'degraded',
+          db: { writable, in_recovery: inRecovery, transaction_read_only: readOnly },
+          ...(writable ? {} : {
+            reason: inRecovery
+              ? 'connected node is a standby in recovery — writes will be refused'
+              : 'default_transaction_read_only is on — writes will be refused',
+          }),
+          ts: new Date().toISOString(),
+        },
+      };
+    } catch (e) {
+      _deepProbe = { ts: Date.now(), code: 503, body: { status: 'error', error: String(e) } };
+    }
+  }
+  return c.json(_deepProbe.body, _deepProbe.code);
+});
+
 // Public status page — no auth. /status renders HTML (server-side, survives
 // degraded conditions); /status.json is the machine-readable feed. Both are
 // computed from live fleet signals (see status.ts), cached 15s.
@@ -1317,6 +1445,27 @@ app.all('/v1/orgs', (c: any) => c.redirect('/v1/auth/orgs', 308));
 app.all('/v1/orgs/*', (c: any) => c.redirect(c.req.path.replace('/v1/orgs', '/v1/auth/orgs'), 308));
 app.all('/v1/api-keys', (c: any) => c.redirect('/v1/auth/api-keys', 308));
 app.all('/v1/api-keys/*', (c: any) => c.redirect(c.req.path.replace('/v1/api-keys', '/v1/auth/api-keys'), 308));
+// Cross-region routing. Sits in FRONT of the sandbox routes so a request that
+// landed on the wrong control plane is forwarded before any handler tries to
+// dial a host it is not allowed to reach (invmAgent.ts refuses cross-region
+// dials by design). No-op in a single-region fleet: decideProxy() returns
+// 'local' whenever myDatacenters() is null.
+app.use('/v1/sandboxes/:id/*', async (c, next) => {
+  const id = c.req.param('id');
+  if (!id || !id.startsWith('sbx_')) return next();
+  if (!isProxyableRequest(c.req.raw)) return next();   // WS: served locally, fails legibly
+  const d = await decideProxy(id, c.req.header(PROXY_HEADER) === '1');
+  if (d.kind === 'local') return next();
+  if (d.kind === 'loop') {
+    // Second hop and we still do not own it — a stale region map or a mis-tagged
+    // host. Bouncing it back would loop two control planes until one fell over.
+    return c.json({
+      error: `sandbox ${id} routed here as region '${d.region}', which this control plane does not serve`,
+      code: 'cross_region_loop',
+    }, 502);
+  }
+  return forwardToRegion(c, d.origin);
+});
 app.route('/v1/sandboxes', sandboxesRoute);
 // Git-repo template builds are the apps build primitive (from-git powers apps'
 // git source; nothing else uses it). Gate that single route on flags.apps_enabled
@@ -1661,24 +1810,37 @@ app.get('/metrics', async (c) => {
 // SHAs, and sweeps any local cas-chunk not in the set (see host-agent gc.go).
 // Behind the /internal/* admin gate; host keys (scope host:*) qualify. Returns
 // {bucket:null} for template manifests (host uses its default bucket).
+// Live-manifest set for chunk GC. Consumed by BOTH sweeps, which need
+// different subsets — hence pinLocal:
+//
+//   S3 sweep (casGC.ts)   — S3 *is* the backing store, so a wrongly-deleted
+//                           chunk is PERMANENT loss. It must protect every
+//                           manifest here and ignores pinLocal entirely.
+//   host sweep (gc.go)    — /var/platinum/data/cas-chunks is a CACHE in front
+//                           of S3 (materialize.go: "correctness comes from
+//                           S3"; fetchChunk falls back to S3 on a local miss).
+//                           It only needs to pin what a host can actually
+//                           serve from disk.
+//
+// An ARCHIVED sandbox has no local presence by definition — archiving chunks
+// its files, uploads them, and deletes the VM dir. But cacheLocal() also
+// leaves every uploaded chunk in the local store, and pinning it here kept it
+// there forever: archiving freed a VM dir and deposited the same bytes into
+// cas-chunks, so net local reclaim was ~zero. Marking archived rows
+// pinLocal:false lets the host sweep drop that dead cache; the S3 copy (still
+// protected above) is re-fetched if the sandbox is ever restored.
+//
+// Deliberately EXACTLY state='archived' — 'archiving' is mid-upload and stays
+// pinned. Absent/true pinLocal means pin, so an old host-agent that ignores
+// the field keeps the old conservative behaviour.
 app.post('/internal/gc/chunk-manifests', async (c) => {
-  const { sql: sqlExpr } = await import('drizzle-orm');
-  const tpls = await db.execute(sqlExpr`
-    SELECT manifest_s3_key AS key FROM templates
-     WHERE manifest_s3_key IS NOT NULL AND state IN ('ready','building')
-       AND name NOT LIKE '%__deleted%'`) as any[];
-  const snaps = await db.execute(sqlExpr`
-    SELECT snap_refs_bucket AS bucket, snap_refs_rootfs_key AS rootfs, snap_refs_mem_key AS mem
-      FROM sandboxes
-     WHERE deleted_at IS NULL
-       AND (snap_refs_rootfs_key IS NOT NULL OR snap_refs_mem_key IS NOT NULL)`) as any[];
-  const manifests: { bucket: string | null; key: string }[] = [];
-  for (const t of tpls) manifests.push({ bucket: null, key: t.key });
-  for (const s of snaps) {
-    if (s.rootfs) manifests.push({ bucket: s.bucket ?? null, key: s.rootfs });
-    if (s.mem)    manifests.push({ bucket: s.bucket ?? null, key: s.mem });
-  }
-  return c.json({ manifests });
+  // liveManifestKeys() is already region-scoped to THIS control plane's
+  // datacenters (casGC.ts), which is what a host in this region needs: its
+  // local sweep is fail-closed, so handing it a manifest it cannot fetch —
+  // another region's template key, resolved against its own regional bucket —
+  // would abort that host's sweep every cycle and it would never reclaim disk
+  // again. Inert in a single-region fleet.
+  return c.json({ manifests: await liveManifestKeys() });
 });
 // Manual trigger for the S3 CAS chunk sweep (the global counterpart to the
 // host-agent local cas-gc). dryRun=1 classifies orphans without deleting — run
@@ -2347,6 +2509,10 @@ const DRAIN_TIMEOUT_MS = parseInt(process.env.PT_DRAIN_TIMEOUT_MS ?? '30000');
 async function gracefulShutdown(signal: string) {
   if (shuttingDown) return;
   shuttingDown = true;
+  // Release held-open command polls immediately, or the swap sits behind up to
+  // MAX_POLL_WAIT_MS of long-polling requests per host. Agents fall back to their own
+  // poll interval for the few seconds the drain takes.
+  drainWaiters();
   console.log(`[control-plane] ${signal} received — draining (inFlight=${inFlight}, liveWS=${liveWS.size}, deadline=${DRAIN_TIMEOUT_MS}ms)`);
   // Close live WebSockets with 1012 (Service Restart) so clients reconnect.
   // Under reusePort blue-green overlap they land on the already-live new
@@ -2373,7 +2539,25 @@ async function gracefulShutdown(signal: string) {
   // Hand off leadership before closing the pool so a standby CP takes over the
   // singleton loops in ~one renew tick instead of waiting out the lease TTL.
   try { await releaseLeadership(); } catch {}
-  try { await sql.end({ timeout: 5 }); } catch {}
+  // Close BOTH pools. sqlControl was missed, so every blue-green swap orphaned
+  // up to PT_DB_POOL_CONTROL_MAX connections — measured on prod 2026-08-05: a
+  // dead CP still held 10 idle server connections five minutes after exiting.
+  // On a PlanetScale PS-10 (25 total, 22 non-superuser) two deploys close
+  // together are then enough to exhaust the server, and exhaustion is not a
+  // clean error: PgBouncer loses its own auth connection and starts serving the
+  // READ-ONLY REPLICA, so every write fails with SQLSTATE 25006 while
+  // pg_is_in_recovery() still reports primary and /health stays green.
+  //
+  // Closed in parallel with one deadline: they are independent pools and a slow
+  // request pool must not eat the control pool's budget. Best-effort, as before —
+  // a pool that will not close must never stop the process exiting, or the swap
+  // hangs and BOTH colours hold connections.
+  try {
+    await Promise.allSettled([
+      sql.end({ timeout: 5 }),
+      sqlControl.end({ timeout: 5 }),
+    ]);
+  } catch {}
   process.exit(0);
 }
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));

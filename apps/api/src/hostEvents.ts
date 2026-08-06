@@ -35,6 +35,12 @@ export type HostEventKind =
   | 'warm_pool_fail'          // warm-pool builder didn't reach 'running' before deadline
   | 'host_lost'               // host's last_heartbeat aged past the threshold
   | 'host_recovered'          // host came back after host_lost
+  | 'host_verified'          // probation lifted: the host booted a real sandbox
+  | 'edge_unreachable'       // host edge proxy (:80) not answering — previews/exposed ports on it are dead
+  | 'edge_reachable'         // host edge proxy (:80) answering again
+  | 'dev_decayed'            // host /dev lost most of its device nodes — builds stall, cgroup isolation drops
+  | 'host_region_mismatch'   // host reports a different region than the CP has stored; stored wins, family pinned to it
+  | 'probation_failed'       // a host in the fleet cannot boot a guest
   | 'restore_retry'           // sandbox.restore_from_backup failed → retrying on a different host
   | 'restore_failed_terminal' // exhausted PT_RESTORE_MAX_ATTEMPTS retries → failed-start
   | 'restore_stale_backup'    // refused failover restore because backup is too stale
@@ -48,6 +54,11 @@ export type HostEventKind =
   | 'boot_health_drain'       // (legacy) host auto-drained on cold-boot failures — replaced by boot_health_cordon (drain cold-migrates → SSH wedge)
   | 'boot_health_cordon'      // host auto-CORDONED: cold-boot failures spanned N distinct templates (reversible, self-heals, no migration)
   | 'slow_boot_cordon'        // host auto-cordoned: ≥2 sandboxes stuck starting/provisioning (no internal_ip) past the deadline → can't boot guests
+  | 'host_reset_cordon'       // host auto-cordoned: hard-reset detected (phantom_reaped burst ≥4 VMs in one minute) → hardware fault suspected, STICKY until an operator clears it
+  | 'host_reset_drain'        // host auto-draining: ≥2 hard-resets in 30d with a healthy same-family peer → stopped sandboxes evacuate to other machines
+  | 'rebalance_migrate'       // fleet rebalance moved stopped sandboxes down the disk gradient (fullest → emptiest). Info-level: routine optimisation, never an incident. Doubles as the pass's own cooldown marker.
+  | 'drain_archive_unmovable' // drain archived a sandbox that has no cross-host snapshot (warm-fork/disk-only). Archive is the only evacuation path for that class; without it the box is stranded on a condemned host until its retention window expires.
+  | 'duplicate_guest_ip'      // two live VMs on one host hold the same 10.42.x.y. They ARP-fight: DNS resolves (short UDP to the gateway) but TCP dies, so each reads as "no internet"/hung with nothing marked failed. Caused by the host-agent's in-memory IP allocator losing reservations across a restart.
   | 'disk_pressure_cordon'    // host auto-cordoned: disk usedPct crossed the hard-floor (default 90%) → refuse new placement
   | 'host_uncordoned'         // cordoned host recovered (no stuck boots + disk back under the low-water mark) → returns to scheduling
   | 'template_build_wedged'   // reconciler terminalized a template stuck in state='building' whose build cmd is no longer live → state='failed'
