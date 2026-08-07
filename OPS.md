@@ -299,8 +299,10 @@ packet instead of dropping it. `l2Mode()` reads `PT_L2_ISOLATION` from
 
 So a fleet on a perfectly current binary reports `secret_policy_v = 0` and every
 lease 423s, with an error that used to say "upgrade the host agent". Fresh
-installs now write `PT_L2_ISOLATION=enforce` (`infra/scripts/host-install.sh`);
-hosts installed before that need migrating by hand.
+installs write `PT_L2_ISOLATION=enforce` (`infra/scripts/host-install.sh`). The
+host rollout can promote an existing host with `PT_PROMOTE_SECRET_CARRIER=1`.
+Development push rolls set this automatically. Staging and Production require
+the `promote_secret_carrier` workflow-dispatch input.
 
 **Migrate an existing host — read the counters first.** Audit mode has been
 counting exactly what enforce would drop, so the go/no-go signal already exists
@@ -312,14 +314,16 @@ sudo nft list counters table bridge pt_l2_v1 | grep -A2 c_spoof
 ```
 
 A non-zero counter means a live guest is sending traffic that enforce will drop:
-find it before flipping. All zero means the flip is inert:
+find it before flipping. All zero means the flip is inert. The rollout calls
+the same checked helper:
 
 ```bash
-grep -q '^PT_L2_ISOLATION=' /etc/platinum/host.env \
-  && sudo sed -i 's/^PT_L2_ISOLATION=.*/PT_L2_ISOLATION=enforce/' /etc/platinum/host.env \
-  || echo 'PT_L2_ISOLATION=enforce' | sudo tee -a /etc/platinum/host.env
+sudo /opt/platinum/infra/scripts/promote-host-secret-carrier.sh
 sudo systemctl restart platinum-host-agent      # running VMs survive this
 ```
+
+The helper makes no change when a counter is missing or non-zero. The health
+gate also requires `anti-spoof armed (mode=enforce)` after the restart.
 
 One host at a time, confirming `secret_policy_v` flips to the wire version on
 the next heartbeat before starting the next. The restart does not disturb

@@ -61,10 +61,11 @@ jobs:
             exit "$rc" # real grep error
           fi
           echo "test-guards: clean"
-      - name: host Bun baseline installer
+      - name: host deployment guards
         run: |
-          bash -n infra/scripts/install-host-bun.sh infra/deploy-hosts.sh infra/scripts/host-install.sh
+          bash -n infra/scripts/install-host-bun.sh infra/scripts/promote-host-secret-carrier.sh infra/deploy-hosts.sh infra/scripts/host-install.sh
           bash infra/test/install-host-bun.test.sh
+          bash infra/test/promote-host-secret-carrier.test.sh
 
   # Two apps/api lanes, split by dependency (see src/test/integration.ts):
   #   api-unit — pure/mocked tests (*.test.ts, NOT *.int.test.ts). No database;
