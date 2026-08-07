@@ -78,13 +78,21 @@ describe('cas sweep lease', () => {
     await clearLease();
     expect(await claimSweepLease(A)).toBe(true);
     const first = await row();
+    // Squeeze the expiry down to seconds FIRST, and measure the renew against
+    // that. Comparing the two full-TTL expiries instead would put the whole
+    // assertion inside the round-trip between two claims — sub-millisecond on a
+    // warm local socket, and Date truncates to milliseconds, so the two are
+    // occasionally equal and the test fails for no reason. Against the squeezed
+    // value the gap is minutes and no clock resolution can close it.
     await pg!`UPDATE leader_lease SET expires_at = now() + interval '5 seconds'
                WHERE scope = ${SWEEP_LEASE_SCOPE}`;
+    const squeezed = await row();
     expect(await claimSweepLease(A)).toBe(true);
     const second = await row();
     expect(second.holder).toBe(A);
+    // Preserved verbatim by the CASE, so this one is exact by construction.
     expect(+new Date(second.acquired_at)).toBe(+new Date(first.acquired_at));
-    expect(+new Date(second.expires_at)).toBeGreaterThan(+new Date(first.expires_at));
+    expect(+new Date(second.expires_at) - +new Date(squeezed.expires_at)).toBeGreaterThan(60_000);
   });
 
   // A CP killed mid-sweep stops renewing. Nothing runs to clean up after it, so
