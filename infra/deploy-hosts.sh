@@ -198,6 +198,15 @@ for H in "${HOSTS[@]}"; do
     esac
     echo "    edge gate: active, listening on :80, loopback HTTP \$edge_code"
 
+    # Existing hosts intentionally landed in anti-spoof audit mode. Protected
+    # org-secret delivery requires enforcement because the egress proxy uses
+    # source IP as the tenant identity. Promotion is explicit and fail-closed:
+    # the helper checks all three accumulated spoof counters before it changes
+    # host.env. A non-zero or missing counter aborts this host and the fleet.
+    if [ "${PT_PROMOTE_SECRET_CARRIER:-0}" = "1" ]; then
+      sudo /opt/platinum/infra/scripts/promote-host-secret-carrier.sh
+    fi
+
     # ── health-gated restart ──────────────────────────────────────────────
     pre_ch=\$(pgrep -cf cloud-hypervisor || echo 0)
     restart_epoch=\$(date +%s)
@@ -227,6 +236,14 @@ for H in "${HOSTS[@]}"; do
     # HARD: recovery must have COMPLETED (a crash mid-recovery = broken agent).
     if [ -z \"\$rec_line\" ]; then
       echo \"    GATE FAIL: agent never logged VM recovery after restart (recoverRunningVMs crashed?)\"; exit 13
+    fi
+    if [ "${PT_PROMOTE_SECRET_CARRIER:-0}" = "1" ]; then
+      carrier_line=\$(journalctl -u platinum-host-agent --since "@\$restart_epoch" --no-pager 2>/dev/null \
+        | grep 'anti-spoof armed (mode=enforce)' | tail -1)
+      if [ -z "\$carrier_line" ]; then
+        echo "    GATE FAIL: secret-carrier promotion did not arm anti-spoof in enforce mode"; exit 17
+      fi
+      echo "    secret carrier gate: anti-spoof armed in enforce mode"
     fi
     # HARD: catastrophic-kill guard — a restart must NOT kill running VMs
     # (KillMode=process + per-VM systemd scope guarantee this). Tolerate ±1
