@@ -65,6 +65,8 @@ afterAll(async () => {
   if (!pg) return;
   await pg`DELETE FROM host_commands WHERE host_id IN (${attacker}, ${victimHost})`;
   await pg`DELETE FROM hosts WHERE id IN (${attacker}, ${victimHost})`;
+  // Templates carry the org, so they have to go before the org row does.
+  await pg`DELETE FROM templates WHERE org_id = ${orgId}`;
   await cleanupOrg(pg as any, orgId);
   await pg.end();
 });
@@ -72,8 +74,9 @@ afterAll(async () => {
 beforeEach(async () => {
   if (!pg) return;
   await pg`DELETE FROM host_commands WHERE host_id IN (${attacker}, ${victimHost})`;
-  mine = await makeTemplate(pg as any, { orgId, state: 'building' });
-  victim = await makeTemplate(pg as any, { orgId, state: 'ready' });
+  mine = await makeTemplate(pg as any, { state: 'building' });
+  victim = await makeTemplate(pg as any, { state: 'ready' });
+  await pg!`UPDATE templates SET org_id = ${orgId} WHERE id IN (${mine}, ${victim})`;
   await pg`UPDATE templates SET manifest_s3_key = 'local/templates/legit/manifest.json' WHERE id = ${victim}`;
 });
 
