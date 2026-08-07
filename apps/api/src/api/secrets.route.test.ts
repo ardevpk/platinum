@@ -518,6 +518,19 @@ test('an org admin CAN manage secrets; a userless legacy key cannot', async () =
   expect((await post('/', CREATE)).status).toBe(403);
 });
 
+test('an allowlisted service key with write and use CAN manage secrets', async () => {
+  reset();
+  const previous = process.env.PT_SECRET_MANAGER_API_KEY_IDS;
+  process.env.PT_SECRET_MANAGER_API_KEY_IDS = USERLESS_KEY_A.apiKeyId;
+  try {
+    as(USERLESS_KEY_A);
+    expect((await post('/', CREATE)).status).toBe(201);
+  } finally {
+    if (previous === undefined) delete process.env.PT_SECRET_MANAGER_API_KEY_IDS;
+    else process.env.PT_SECRET_MANAGER_API_KEY_IDS = previous;
+  }
+});
+
 test('members CAN read - the read surface is metadata only', async () => {
   reset();
   const id = await seedSecret();

@@ -375,7 +375,8 @@ function parseDescription(raw: unknown): string | null {
 // ---------------------------------------------------------------------------
 
 /**
- * Who may MUTATE org secrets: a platform admin, or an org owner/admin.
+ * Who may MUTATE org secrets: a platform admin, an org owner/admin, or one
+ * explicitly allowlisted service API key with both write and use scopes.
  *
  * Cookie sessions are unscoped (auth.scopes undefined ⇒ the /v1 scope gate
  * waves them through), so this org-role check is the ONLY thing between a plain
@@ -383,15 +384,26 @@ function parseDescription(raw: unknown): string | null {
  * `POST /v1/auth/api-keys` lets any member mint themselves a `secrets:use` key,
  * so gating bind on the scope alone would be no gate at all.
  *
- * A userless `pt_live_` key (legacy keys minted with no user_id) has no
- * orgRole and is DENIED. Deliberate and fail-closed, matching api/audit.ts's
- * canReadAudit: an unattributable credential does not get the credential
- * surface.
+ * Userless `pt_live_` keys have no orgRole and stay denied by default. A
+ * server-to-server integration can opt in one exact key id through
+ * PT_SECRET_MANAGER_API_KEY_IDS. Requiring the id and both secret capabilities
+ * avoids turning every legacy `*` key into a credential manager.
  */
 export function canManageSecrets(auth: AuthCtx): boolean {
   if (auth.role === 'host') return false;   // machine credential, never an operator
   if (auth.role === 'admin') return true;
-  return auth.orgRole === 'owner' || auth.orgRole === 'admin';
+  if (auth.orgRole === 'owner' || auth.orgRole === 'admin') return true;
+  if (!auth.apiKeyId || auth.userId || auth.role !== 'org') return false;
+  const trustedIds = new Set(
+    (process.env.PT_SECRET_MANAGER_API_KEY_IDS ?? '')
+      .split(',')
+      .map((id) => id.trim())
+      .filter(Boolean),
+  );
+  const scopes = auth.scopes ?? [];
+  return trustedIds.has(auth.apiKeyId)
+    && scopeAllows(scopes, 'secrets', 'write')
+    && scopeAllows(scopes, 'secrets', 'use');
 }
 
 /**
@@ -867,7 +879,11 @@ const isBindingId = (id: string): boolean => /^sb_[0-9A-HJKMNP-TV-Z]{26}$/.test(
 /** Owner/admin gate, phrased identically everywhere it is applied. */
 export function denyUnlessManager(c: any, auth: AuthCtx): Response | null {
   if (canManageSecrets(auth)) return null;
-  return forbidden(c, 'org owners and admins only — managing org secrets is not a member capability', 'owner_admin_only');
+  return forbidden(
+    c,
+    'org owners, admins, or an approved service key only — managing org secrets is not a member capability',
+    'owner_admin_only',
+  );
 }
 
 /** The second scope check rule 2 exists for. */

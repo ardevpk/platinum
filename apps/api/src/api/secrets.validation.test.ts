@@ -210,6 +210,28 @@ test('canManageSecrets: owner/admin yes, member no, host never, userless key no'
   expect(canManageSecrets({ role: 'host', orgRole: 'owner', scopes: ['*'] } as any)).toBe(false);
 });
 
+test('canManageSecrets: an explicitly trusted service key needs write and use', () => {
+  const previous = process.env.PT_SECRET_MANAGER_API_KEY_IDS;
+  process.env.PT_SECRET_MANAGER_API_KEY_IDS = ' key_other, key_kortix ';
+  try {
+    expect(canManageSecrets({
+      role: 'org', apiKeyId: 'key_kortix', scopes: ['secrets:write', 'secrets:use'],
+    } as any)).toBe(true);
+    expect(canManageSecrets({
+      role: 'org', apiKeyId: 'key_kortix', scopes: ['*'],
+    } as any)).toBe(true);
+    expect(canManageSecrets({
+      role: 'org', apiKeyId: 'key_other', scopes: ['secrets:write'],
+    } as any)).toBe(false);
+    expect(canManageSecrets({
+      role: 'org', apiKeyId: 'key_unlisted', scopes: ['*'],
+    } as any)).toBe(false);
+  } finally {
+    if (previous === undefined) delete process.env.PT_SECRET_MANAGER_API_KEY_IDS;
+    else process.env.PT_SECRET_MANAGER_API_KEY_IDS = previous;
+  }
+});
+
 test('hasSecretsUse: `secrets:write` alone does NOT confer `use`', () => {
   expect(hasSecretsUse({ role: 'org', scopes: ['secrets:write'] } as any)).toBe(false);
   expect(hasSecretsUse({ role: 'org', scopes: ['secrets:read', 'secrets:write'] } as any)).toBe(false);

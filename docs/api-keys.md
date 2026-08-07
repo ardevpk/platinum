@@ -125,6 +125,17 @@ Neither the dashboard "Read-only" preset nor any one-click preset includes a `se
 
 Organization secrets are not grantable over OAuth. Use an API key you mint yourself.
 
+### Service integrations
+
+A userless service key cannot manage organization secrets by default, including
+a legacy key with `*`. An operator must add the exact key id to
+`PT_SECRET_MANAGER_API_KEY_IDS` on the control plane. The key must also grant
+both `secrets:write` and `secrets:use`.
+
+This two-part gate lets a server create, rotate, bind, and revoke protected
+credentials without granting that authority to every legacy full-access key.
+Key rotation requires adding the replacement id before removing the old id.
+
 ## Scope a key to one sandbox
 
 A `sandbox:<id>` scope confines a key to one sandbox and its direct children. The key can do nothing else in the organization.
