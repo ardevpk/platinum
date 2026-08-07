@@ -21,4 +21,17 @@ second_restart_line="$(grep -nF 'sudo systemctl restart platinum-host-agent' "$D
 grep -Fq 'anti-spoof armed (mode=enforce)' "$DEPLOY"
 grep -Fq 'secret-carrier restart collapsed VM count' "$DEPLOY"
 
+fixture="$(mktemp -d)"
+trap 'rm -rf "$fixture"' EXIT
+mkdir -p "$fixture/repo/infra" "$fixture/repo/dist" "$fixture/bin"
+cp "$DEPLOY" "$fixture/repo/infra/deploy-hosts.sh"
+touch "$fixture/repo/dist/host-agent" "$fixture/repo/dist/invm-agent"
+chmod +x "$fixture/repo/dist/host-agent" "$fixture/repo/dist/invm-agent"
+printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "ELF 64-bit LSB executable, x86-64"' > "$fixture/bin/file"
+printf '%s\n' '#!/usr/bin/env bash' 'exit 0' > "$fixture/bin/rsync"
+printf '%s\n' '#!/usr/bin/env bash' 'shift' 'bash -n <<< "$*"' > "$fixture/bin/ssh"
+chmod +x "$fixture/bin/file" "$fixture/bin/rsync" "$fixture/bin/ssh"
+PT_PROMOTE_SECRET_CARRIER=1 PATH="$fixture/bin:$PATH" \
+  "$fixture/repo/infra/deploy-hosts.sh" test-host >/dev/null
+
 printf 'deploy-hosts-secret-carrier: pass\n'
