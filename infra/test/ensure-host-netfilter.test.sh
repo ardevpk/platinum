@@ -33,7 +33,7 @@ cat > "$TMP/bin/modprobe" <<'SH'
 set -euo pipefail
 [ -f "$PT_FAKE_PACKAGES_INSTALLED" ]
 printf '%s\n' "$1" >> "$PT_FAKE_MODPROBE_LOG"
-if [ "$1" = 'nf_tables_bridge' ]; then touch "$PT_FAKE_NETFILTER_READY"; fi
+if [ "$1" = 'nf_tables' ]; then touch "$PT_FAKE_NETFILTER_READY"; fi
 SH
 chmod +x "$TMP/bin/"*
 
@@ -53,7 +53,10 @@ grep -Fq 'install -y -q --reinstall linux-modules-6.8.0-test-generic linux-modul
 grep -Fxq -- '-a 6.8.0-test-generic' "$TMP/depmod.log"
 grep -Fxq 'nfnetlink' "$TMP/modprobe.log"
 grep -Fxq 'nf_tables' "$TMP/modprobe.log"
-grep -Fxq 'nf_tables_bridge' "$TMP/modprobe.log"
+if grep -Fxq 'nf_tables_bridge' "$TMP/modprobe.log"; then
+  echo 'Ubuntu 6.8 does not provide a separate nf_tables_bridge module' >&2
+  exit 1
+fi
 
 before="$(wc -l < "$TMP/apt.log")"
 "$SCRIPT"

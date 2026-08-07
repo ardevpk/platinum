@@ -27,7 +27,7 @@ export DEBIAN_FRONTEND=noninteractive
   "linux-modules-extra-$kernel_release"
 "$DEPMOD_BIN" -a "$kernel_release"
 
-for module in nfnetlink nf_tables nf_tables_bridge; do
+for module in nfnetlink nf_tables; do
   if ! module_output="$($MODPROBE_BIN "$module" 2>&1)"; then
     printf 'host netfilter: modprobe %s failed: %s\n' "$module" "$module_output" >&2
     exit 1
