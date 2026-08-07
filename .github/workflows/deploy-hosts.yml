@@ -56,6 +56,11 @@ on:
         description: 'Emergency repair: restart and health-gate only platinum-edge-proxy; do not sync source or restart host-agent.'
         required: false
         default: 'false'
+      promote_secret_carrier:
+        description: 'Promote hosts after all accumulated anti-spoof counters pass at zero.'
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   group: deploy-hosts-${{ github.event_name == 'push' && 'Development' || inputs.environment }}
@@ -131,6 +136,9 @@ jobs:
         if: ${{ github.event.inputs.edge_only != 'true' }}
         env:
           HOSTS_INPUT: ${{ steps.target.outputs.hosts }}
+          # Development enables the protected datapath automatically. Staging
+          # and Production require an explicit watched dispatch.
+          PT_PROMOTE_SECRET_CARRIER: ${{ (github.event_name == 'push' || inputs.promote_secret_carrier) && '1' || '0' }}
         run: |
           read -r -a target_hosts <<< "$HOSTS_INPUT"
           infra/deploy-hosts.sh "${target_hosts[@]}"
