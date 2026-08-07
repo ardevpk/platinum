@@ -39,6 +39,15 @@ func followerWaitTimeout() time.Duration {
 // spawn is still bounded (worst case ~0.9 s of sleep before the caller errors).
 const chunkFetchTries = 3
 
+// manifestHeadTries bounds attempts on the freshness HEAD. Same shape of
+// failure as chunkFetchTries (per-bucket throttle / a single 503 / a dropped
+// connection, all of which clear in tens to hundreds of ms), and the same
+// bound on the damage: worst case ~0.45 s of sleep before we stop asking and
+// re-materialize. It exists because the alternative to a retry here is a full
+// re-materialize, so one cheap extra round-trip is much cheaper than the
+// fallback it avoids.
+const manifestHeadTries = 3
+
 // sleepBackoff waits before retry attempt n (n >= 1): ~100ms, ~300ms, with up
 // to 50% jitter subtracted so concurrent fetchers spread out instead of
 // re-bursting in lockstep. Returns ctx.Err() if the context ends first, so a
@@ -170,6 +179,15 @@ type Materializer struct {
 	// caller blocks on the first's WaitGroup and reads the shared error.
 	mu       sync.Mutex
 	inflight map[string]*materializeJob
+
+	// statObject is the manifest HEAD, overridable so the freshness
+	// decision can be driven without an S3 endpoint. It has to be a seam:
+	// minio-go retries 5xx and connection failures INSIDE a single
+	// StatObject call, so a fake endpoint cannot express "this HEAD
+	// attempt failed and the next one succeeded", which is exactly the
+	// transient case manifestHeadTries exists for. nil means production
+	// (go straight to minio) — see statManifest.
+	statObject func(ctx context.Context, bucket, key string) (minio.ObjectInfo, error)
 }
 
 type materializeJob struct {
@@ -188,6 +206,46 @@ func NewMaterializer(mc *minio.Client, bucket, prefix string) *Materializer {
 		parallel: defaultParallelism,
 		inflight: make(map[string]*materializeJob),
 	}
+}
+
+// statManifest HEADs one object. Falls back to minio when no seam is
+// installed, so a Materializer built by NewMaterializer needs no wiring.
+func (m *Materializer) statManifest(ctx context.Context, bucket, key string) (minio.ObjectInfo, error) {
+	if m.statObject != nil {
+		return m.statObject(ctx, bucket, key)
+	}
+	return m.mc.StatObject(ctx, bucket, key, minio.StatObjectOptions{})
+}
+
+// headManifestETag returns the CURRENT ETag of the manifest object, or an
+// error if it could not establish one within manifestHeadTries attempts.
+//
+// The error is the whole point of this function: callers must be able to tell
+// "the manifest is definitively unchanged" from "I could not find out". A 200
+// with no ETag counts as the latter — it identifies nothing, so it can't be
+// compared against a recorded one.
+func (m *Materializer) headManifestETag(ctx context.Context, bucket, key string) (string, error) {
+	var lastErr error
+	for attempt := 0; attempt < manifestHeadTries; attempt++ {
+		if attempt > 0 {
+			if err := sleepBackoff(ctx, attempt); err != nil {
+				return "", fmt.Errorf("manifest HEAD (key=%s) cancelled during backoff: %w", key, err)
+			}
+		}
+		hctx, hcancel := context.WithTimeout(ctx, 5*time.Second)
+		info, err := m.statManifest(hctx, bucket, key)
+		hcancel()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if info.ETag == "" {
+			lastErr = fmt.Errorf("manifest HEAD (key=%s) returned no ETag", key)
+			continue
+		}
+		return info.ETag, nil
+	}
+	return "", fmt.Errorf("manifest HEAD (key=%s) after %d attempts: %w", key, manifestHeadTries, lastErr)
 }
 
 // Materialize ensures the rootfs at rootfsPath exists on local disk by
@@ -233,29 +291,53 @@ func (m *Materializer) MaterializeFrom(ctx context.Context, bucket, templateID, 
 	// check, every host with a stale cache silently keeps the buggy rootfs
 	// even after the operator re-uploads — verified on waw-3 with the
 	// pt-base .ko.zst → .ko fix 2026-05-26.
+	//
+	// The ETag comparison FAILS CLOSED: an unresolved HEAD means
+	// re-materialize, not "use what's on disk". This path is not only the
+	// template path — /resume goes through it twice per sandbox, for
+	// vms/<sbxID>/rootfs.manifest and vms/<sbxID>/memory.manifest, and those
+	// keys are STABLE across snapshot generations (uploadVMDirToS3 overwrites
+	// them on every pause) while the object sizes are identical generation to
+	// generation (same ext4 image, same guest RAM size). So on the resume path
+	// the ETag is the ONLY thing that distinguishes this snapshot from the
+	// previous one, the size gate below discriminates nothing, and trusting a
+	// warm local replica because the HEAD errored resumes the guest from the
+	// PREVIOUS snapshot: every file and every page of RAM written since the
+	// last pause is gone, silently, with the sandbox reporting a clean resume.
+	// A failed spawn is loud and recoverable; a silent rollback is neither.
 	sidecarPath := rootfsPath + ".manifest-etag"
 	if fi, err := os.Stat(rootfsPath); err == nil {
 		if expectedSize == 0 || fi.Size() == expectedSize {
 			cached, _ := os.ReadFile(sidecarPath)
 			cachedEtag := strings.TrimSpace(string(cached))
 			// HEAD the current manifest object — cheap (~80 ms) round-trip;
-			// runs once per spawn placement, not per chunk.
-			hctx, hcancel := context.WithTimeout(ctx, 5*time.Second)
-			cur, herr := m.mc.StatObject(hctx, bucket, manifestS3Key, minio.StatObjectOptions{})
-			hcancel()
-			if herr == nil && cur.ETag != "" && cur.ETag == cachedEtag {
+			// runs once per spawn placement, not per chunk. Retried
+			// (manifestHeadTries) so a single throttle or dropped connection
+			// costs one more round-trip instead of a whole re-materialize.
+			curEtag, herr := m.headManifestETag(ctx, bucket, manifestS3Key)
+			switch {
+			case herr == nil && cachedEtag != "" && curEtag == cachedEtag:
 				return nil
+			case herr == nil:
+				log.Printf("[cas] template=%s manifest changed (etag %q → %q) — re-materializing",
+					templateID, cachedEtag, curEtag)
+				_ = os.Remove(rootfsPath)
+				_ = os.Remove(sidecarPath)
+			default:
+				// Freshness unknown. Re-materialize, and do NOT delete the
+				// local copy first: if the re-fetch fails too (the same
+				// outage that killed the HEAD is the likely cause), the
+				// cached bytes are still there for the next attempt, which
+				// will re-run this same check rather than use them blind.
+				//
+				// The re-fetch is nowhere near as expensive as it sounds
+				// when the manifest really is unchanged: doMaterialize
+				// clones every chunk it already has out of the local CAS
+				// cache, so the S3 cost is one manifest GET plus only the
+				// chunks this host has genuinely never seen.
+				log.Printf("[cas] template=%s manifest freshness unresolved (%v) — re-materializing rather than trusting the local copy at %s",
+					templateID, herr, rootfsPath)
 			}
-			if herr != nil {
-				// HEAD failed — fall back to size-only check (better to use
-				// the cached rootfs than fail the spawn entirely).
-				log.Printf("[cas] template=%s manifest HEAD failed (%v) — using local cache by size", templateID, herr)
-				return nil
-			}
-			log.Printf("[cas] template=%s manifest changed (etag %q → %q) — re-materializing",
-				templateID, cachedEtag, cur.ETag)
-			_ = os.Remove(rootfsPath)
-			_ = os.Remove(sidecarPath)
 		} else {
 			// Wrong size — likely an interrupted prior attempt that left a
 			// truncated file. Remove and re-materialize.
@@ -469,11 +551,20 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	// (e.g. operator re-chunkifies after a build-script bugfix) and re-
 	// materialize instead of using a now-stale cached rootfs.
 	{
-		hctx, hcancel := context.WithTimeout(ctx, 5*time.Second)
-		cur, herr := m.mc.StatObject(hctx, bucket, manifestS3Key, minio.StatObjectOptions{})
-		hcancel()
-		if herr == nil && cur.ETag != "" {
-			_ = os.WriteFile(rootfsPath+".manifest-etag", []byte(cur.ETag), 0o644)
+		sidecarPath := rootfsPath + ".manifest-etag"
+		if curEtag, herr := m.headManifestETag(ctx, bucket, manifestS3Key); herr == nil {
+			_ = os.WriteFile(sidecarPath, []byte(curEtag), 0o644)
+		} else {
+			// No ETag to record. Drop any sidecar left by an earlier
+			// generation instead of leaving it next to bytes it no longer
+			// describes — the fast path reads that file as "these bytes are
+			// the manifest with this ETag", and pairing an old ETag with
+			// freshly fetched bytes is the one way this sidecar could hand
+			// back a false "fresh". Costs a re-materialize next time; that
+			// is the direction we want to be wrong in.
+			_ = os.Remove(sidecarPath)
+			log.Printf("[cas] template=%s materialized but ETag unavailable (%v) — dropped the freshness sidecar at %s",
+				templateID, herr, sidecarPath)
 		}
 	}
 
