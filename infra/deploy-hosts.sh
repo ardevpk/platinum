@@ -174,6 +174,7 @@ for H in "${HOSTS[@]}"; do
     # added import can leave :80 crash-looping while :18048 host health remains
     # green. This caused node-2 to accept new VMs whose exposed URLs all 502'd.
     sudo install -d -o platinum -g platinum /opt/platinum/apps/edge/node_modules
+    sudo /opt/platinum/infra/scripts/install-host-bun.sh
     sudo -u platinum /usr/local/bin/bun install \
       --cwd /opt/platinum/apps/edge --frozen-lockfile
     sudo systemctl reset-failed platinum-edge-proxy || true
