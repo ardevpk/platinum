@@ -901,6 +901,39 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!['ready', 'draining', 'quarantined', 'gone'].includes(body.state)) {
       return c.json({ error: 'invalid state' }, 400);
     }
+    // A host may DEGRADE itself (capability probe -> quarantined) but must never
+    // PROMOTE itself out of a state an operator set. host-agent posts
+    // {"state":"ready"} at the end of runSelfTestAndMarkReady, which runs on
+    // EVERY process start — so without this guard a reboot, a crash-loop
+    // restart, or a routine fleet host-roll silently un-quarantines a box a
+    // human pulled out of service. Proven live 2026-08-06 on the dev fleet:
+    // quarantine -> systemctl restart platinum-host-agent -> 'ready' in 12s,
+    // no operator action and no signal anywhere.
+    //
+    // The heartbeat path next door already preserves exactly these two states
+    // (the CASE in POST /:id/heartbeat, whose comment states the invariant);
+    // this sibling path is where it was missing. Answer 200 with the state that
+    // actually holds rather than an error — the agent must not crash-loop just
+    // because its promotion was declined.
+    if (auth.role === 'host' && body.state === 'ready') {
+      // ONE conditional statement, never a read followed by a write. A SELECT
+      // that decides and an UPDATE that acts leave a window in between, and an
+      // operator quarantine landing in that window is still clobbered by the
+      // host's promotion — which is the whole bug. The predicate travels in the
+      // WHERE, so the database decides and there is no window.
+      const promoted = await db.update(hosts).set({ state: 'ready' })
+        .where(and(eq(hosts.id, id), sql`${hosts.state} NOT IN ('draining', 'quarantined')`))
+        .returning({ id: hosts.id, state: hosts.state });
+      if (promoted[0]) return c.json({ id, state: promoted[0].state });
+      // Matched no row: the host is either absent or in an operator-set state.
+      // This read feeds only the RESPONSE — the decision already happened
+      // atomically above — so a stale value here cannot produce a wrong write.
+      const [cur] = await db.select({ state: hosts.state })
+        .from(hosts).where(eq(hosts.id, id)).limit(1);
+      if (!cur) return c.json({ error: 'host not found' }, 404);
+      console.log(`[hosts] ${id} self-reported ready; keeping operator-set state=${cur.state}`);
+      return c.json({ id, state: cur.state, ignored: 'operator-set state preserved' });
+    }
     await db.update(hosts).set({ state: body.state }).where(eq(hosts.id, id));
     return c.json({ id, state: body.state });
   })
