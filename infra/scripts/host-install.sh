@@ -375,19 +375,10 @@ log "6/7 edge-proxy (Bun) on :80 — REQUIRED for sandbox preview/agent traffic"
 : "${PT_EDGE_HMAC_SECRET:?edge-proxy needs PT_EDGE_HMAC_SECRET (MUST equal the CP's EDGE_HMAC_SECRET, else every signed CP hint is rejected -> 502)}"
 : "${PT_DATABASE_URL:?edge-proxy needs PT_DATABASE_URL (Platinum DB — the edge's sandbox->internal_ip resolve)}"
 id platinum >/dev/null 2>&1 || useradd --system --shell /bin/bash --home /var/platinum --create-home platinum
-# Pin Bun to the SAME version CI builds + tests against (bun-version: 1.3.14 in
-# every .github/workflows/*.yml). The old `curl bun.sh/install | bash` floated to
-# whatever "latest" was on install day, so two hosts provisioned weeks apart ran
-# different Bun runtimes under the edge-proxy — a moving-target class where a bad
-# Bun point-release (a regression, a native-addon ABI break) could crash-loop the
-# edge on ONE host and nowhere else, with nothing pointing at the version drift.
-# The official installer's first positional arg is a specific release tag; pass it
-# to install exactly this version instead of "latest".
-if ! [ -x /usr/local/bin/bun ]; then
-  curl -fsSL https://bun.sh/install | bash -s "bun-v1.3.14" >/dev/null 2>&1 \
-    || { echo "[!] Bun install (v1.3.14) failed — edge-proxy cannot run"; exit 5; }
-  install -m 0755 ~/.bun/bin/bun /usr/local/bin/bun
-fi
+# Host CPUs are not uniformly AVX2-capable. Install Bun's x64 baseline build so
+# the edge proxy cannot crash with SIGILL after an otherwise healthy host roll.
+"$REPO_DIR/infra/scripts/install-host-bun.sh" \
+  || { echo "[!] Bun baseline install failed — edge-proxy cannot run"; exit 5; }
 ( cd "$REPO_DIR/apps/edge" && /usr/local/bin/bun install --production >/dev/null 2>&1 ) \
   || { echo "[!] edge-proxy: bun install failed in $REPO_DIR/apps/edge"; exit 5; }
 chown -R platinum:platinum "$REPO_DIR/apps/edge/node_modules"
