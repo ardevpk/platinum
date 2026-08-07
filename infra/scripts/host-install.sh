@@ -65,6 +65,7 @@ REPO_DIR="${PT_REPO:-/opt/platinum}"
 log "1/7 apt deps (go, virtiofsd, nft, qemu, podman, zstd, build deps)"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
+KREL="$(uname -r)"
 # podman + zstd are LOAD-BEARING for the self-test, not optional: template builds
 # shell out to podman (pull/extract OCI images) and zstd decompresses the guest
 # kernel's .ko.zst modules before mkfs — without zstd the rootfs ships compressed
@@ -76,6 +77,7 @@ apt-get update -qq
 # List them explicitly so the CH build works on a truly fresh host.
 apt-get install -y -q --no-install-recommends \
   golang-1.22 virtiofsd nftables qemu-utils podman netavark aardvark-dns zstd \
+  "linux-modules-$KREL" "linux-modules-extra-$KREL" \
   e2fsprogs xfsprogs xfsdump bridge-utils iproute2 jq \
   build-essential ca-certificates curl unzip 2>&1 | tail -3
 [ -x /usr/lib/go-1.22/bin/go ] && ln -sf /usr/lib/go-1.22/bin/go /usr/local/bin/go

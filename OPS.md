@@ -324,6 +324,10 @@ sudo systemctl restart platinum-host-agent      # running VMs survive this
 
 The helper makes no change when a counter is missing or non-zero. The health
 gate also requires `anti-spoof armed (mode=enforce)` after the restart.
+Before promotion, the rollout runs `ensure-host-netfilter.sh`. It reinstalls
+the running kernel's `linux-modules` and `linux-modules-extra` packages only
+when nftables is unavailable. The rollout then restarts once in audit mode,
+checks the counters, and restarts again in enforcement mode.
 
 One host at a time, confirming `secret_policy_v` flips to the wire version on
 the next heartbeat before starting the next. The restart does not disturb
