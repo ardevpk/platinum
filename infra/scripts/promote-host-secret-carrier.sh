@@ -33,11 +33,20 @@ for counter in c_spoof_ip c_spoof_arp c_spoof_mac; do
     # Some host kernels do not autoload NETLINK_NETFILTER for a read-only nft
     # command. Load the same modules the host agent needs, then retry once. A
     # missing module still fails closed on the second read.
-    "$MODPROBE_BIN" nfnetlink >/dev/null 2>&1 || true
-    "$MODPROBE_BIN" nf_tables >/dev/null 2>&1 || true
-    "$MODPROBE_BIN" nf_tables_bridge >/dev/null 2>&1 || true
+    module_report=''
+    for module in nfnetlink nf_tables nf_tables_bridge; do
+      if module_output="$($MODPROBE_BIN "$module" 2>&1)"; then
+        module_report="${module_report}${module}=loaded;"
+      else
+        module_report="${module_report}${module}=failed(${module_output});"
+      fi
+    done
     if ! retry_output="$($NFT_BIN list counter bridge pt_l2_v1 "$counter" 2>&1)"; then
-      fail "cannot read $counter after loading netfilter modules: $retry_output (initial error: $counter_output)"
+      kernel_release="$(uname -r)"
+      nft_version="$($NFT_BIN --version 2>&1 || true)"
+      kernel_config="$(grep -E '^CONFIG_(NETFILTER|NETFILTER_NETLINK|NF_TABLES|NF_TABLES_BRIDGE)=' "/boot/config-$kernel_release" 2>/dev/null | tr '\n' ',' || true)"
+      module_files="$(find "/lib/modules/$kernel_release" -type f \( -name 'nfnetlink.ko*' -o -name 'nf_tables.ko*' -o -name 'nf_tables_bridge.ko*' \) -print 2>/dev/null | tr '\n' ',' || true)"
+      fail "cannot read $counter after loading netfilter modules: $retry_output (initial error: $counter_output; kernel=$kernel_release; nft=$nft_version; config=${kernel_config:-unavailable}; module_files=${module_files:-none}; modprobe=$module_report)"
     fi
     counter_output="$retry_output"
   fi
