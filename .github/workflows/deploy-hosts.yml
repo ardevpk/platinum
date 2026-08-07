@@ -36,6 +36,8 @@ on:
       - 'infra/deploy-hosts.sh'
       - 'infra/restart-edge-proxy.sh'
       - 'infra/scripts/host-install.sh'
+      - 'infra/scripts/promote-host-secret-carrier.sh'
+      - 'infra/test/promote-host-secret-carrier.test.sh'
       - 'infra/scripts/template-from-docker.sh'
       - 'infra/scripts/build-guest-rootfs.sh'
       - 'infra/systemd/platinum-host-agent.service'
