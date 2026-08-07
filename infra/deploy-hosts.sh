@@ -198,13 +198,11 @@ for H in "${HOSTS[@]}"; do
     esac
     echo "    edge gate: active, listening on :80, loopback HTTP \$edge_code"
 
-    # Existing hosts intentionally landed in anti-spoof audit mode. Protected
-    # org-secret delivery requires enforcement because the egress proxy uses
-    # source IP as the tenant identity. Promotion is explicit and fail-closed:
-    # the helper checks all three accumulated spoof counters before it changes
-    # host.env. A non-zero or missing counter aborts this host and the fleet.
+    # Repair incomplete running-kernel module packages before the first agent
+    # restart. The restart installs audit-mode counters with the current binary.
+    # Promotion reads those counters only after VM recovery passes below.
     if [ "${PT_PROMOTE_SECRET_CARRIER:-0}" = "1" ]; then
-      sudo /opt/platinum/infra/scripts/promote-host-secret-carrier.sh
+      sudo /opt/platinum/infra/scripts/ensure-host-netfilter.sh
     fi
 
     # ── health-gated restart ──────────────────────────────────────────────
@@ -237,19 +235,43 @@ for H in "${HOSTS[@]}"; do
     if [ -z \"\$rec_line\" ]; then
       echo \"    GATE FAIL: agent never logged VM recovery after restart (recoverRunningVMs crashed?)\"; exit 13
     fi
-    if [ "${PT_PROMOTE_SECRET_CARRIER:-0}" = "1" ]; then
-      carrier_line=\$(journalctl -u platinum-host-agent --since "@\$restart_epoch" --no-pager 2>/dev/null \
-        | grep 'anti-spoof armed (mode=enforce)' | tail -1)
-      if [ -z "\$carrier_line" ]; then
-        echo "    GATE FAIL: secret-carrier promotion did not arm anti-spoof in enforce mode"; exit 17
-      fi
-      echo "    secret carrier gate: anti-spoof armed in enforce mode"
-    fi
     # HARD: catastrophic-kill guard — a restart must NOT kill running VMs
     # (KillMode=process + per-VM systemd scope guarantee this). Tolerate ±1
     # organic builder churn; a collapse means VMs died.
     if [ \"\$pre_ch\" -gt 0 ] && [ \"\$post_ch\" -lt \"\$((pre_ch - 1))\" ]; then
       echo \"    GATE FAIL: VM count collapsed \$pre_ch→\$post_ch — restart KILLED VMs (check KillMode=process / pt-vms.slice)\"; exit 12
+    fi
+    if [ "${PT_PROMOTE_SECRET_CARRIER:-0}" = "1" ]; then
+      # Source IP identifies the tenant at the egress proxy. The helper refuses
+      # any missing or non-zero spoof counter before it enables enforcement.
+      sudo /opt/platinum/infra/scripts/promote-host-secret-carrier.sh
+
+      carrier_pre_ch=\$post_ch
+      carrier_restart_epoch=\$(date +%s)
+      sudo systemctl restart platinum-host-agent
+      for i in \$(seq 1 20); do
+        sudo systemctl is-active --quiet platinum-host-agent && break
+        sleep 1
+      done
+      if ! sudo systemctl is-active --quiet platinum-host-agent; then
+        echo "    GATE FAIL: host-agent not active after secret-carrier restart"; exit 17
+      fi
+      sleep 4
+      carrier_post_ch=\$(pgrep -cf cloud-hypervisor || echo 0)
+      carrier_rec_line=\$(journalctl -u platinum-host-agent --since "@\$carrier_restart_epoch" --no-pager 2>/dev/null \
+        | grep -oE 'recovered [0-9]+ in-flight VMs' | tail -1)
+      carrier_line=\$(journalctl -u platinum-host-agent --since "@\$carrier_restart_epoch" --no-pager 2>/dev/null \
+        | grep 'anti-spoof armed (mode=enforce)' | tail -1)
+      if [ -z "\$carrier_rec_line" ]; then
+        echo "    GATE FAIL: VM recovery did not complete after secret-carrier restart"; exit 18
+      fi
+      if [ -z "\$carrier_line" ]; then
+        echo "    GATE FAIL: secret-carrier promotion did not arm anti-spoof in enforce mode"; exit 19
+      fi
+      if [ "\$carrier_pre_ch" -gt 0 ] && [ "\$carrier_post_ch" -lt "\$((carrier_pre_ch - 1))" ]; then
+        echo "    GATE FAIL: secret-carrier restart collapsed VM count \$carrier_pre_ch→\$carrier_post_ch"; exit 20
+      fi
+      echo "    secret carrier gate: anti-spoof armed in enforce mode; \$carrier_post_ch CH proc(s) intact"
     fi
     echo \"    GATE PASS: host-agent active, recovery ran (re-adopted \$recovered session VM(s)), \$post_ch CH proc(s) intact\"
   " || abort "$H failed health gate (ssh/gate exit non-zero)"

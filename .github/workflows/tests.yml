@@ -63,8 +63,10 @@ jobs:
           echo "test-guards: clean"
       - name: host deployment guards
         run: |
-          bash -n infra/scripts/install-host-bun.sh infra/scripts/promote-host-secret-carrier.sh infra/deploy-hosts.sh infra/scripts/host-install.sh
+          bash -n infra/scripts/install-host-bun.sh infra/scripts/ensure-host-netfilter.sh infra/scripts/promote-host-secret-carrier.sh infra/deploy-hosts.sh infra/scripts/host-install.sh
           bash infra/test/install-host-bun.test.sh
+          bash infra/test/ensure-host-netfilter.test.sh
+          bash infra/test/deploy-hosts-secret-carrier.test.sh
           bash infra/test/promote-host-secret-carrier.test.sh
 
   # Two apps/api lanes, split by dependency (see src/test/integration.ts):
