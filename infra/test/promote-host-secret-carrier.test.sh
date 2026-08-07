@@ -54,7 +54,10 @@ PT_HOST_ENV_FILE="$TMP/module.env" \
 assert_contains "$TMP/module.env" 'PT_L2_ISOLATION=enforce'
 assert_contains "$TMP/module.log" 'nfnetlink'
 assert_contains "$TMP/module.log" 'nf_tables'
-assert_contains "$TMP/module.log" 'nf_tables_bridge'
+if grep -Fxq 'nf_tables_bridge' "$TMP/module.log"; then
+  echo 'promotion must not require a nonexistent nf_tables_bridge module' >&2
+  exit 1
+fi
 
 printf 'CONTROL_PLANE_URL=https://example.invalid\nPT_L2_ISOLATION=audit\n' > "$TMP/refused.env"
 printf 'c_spoof_ip=2\nc_spoof_arp=0\nc_spoof_mac=0\n' > "$TMP/nonzero-counters"
