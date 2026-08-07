@@ -1856,7 +1856,16 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Capture the original command so the audit row knows what op finished
     // and which sandbox it was for. Without this we'd lose the lineage once
     // the row is mutated below.
-    const [origCmd] = await db.select().from(hostCommands).where(eq(hostCommands.id, body.commandId)).limit(1);
+    //
+    // Scoped to the calling host. Defence in depth rather than a hole being
+    // closed: the finalize UPDATE below already carries `hostId` in its WHERE
+    // and returns early when it matches nothing, so naming another host's
+    // commandId never reaches the ratify block today. But this row is what the
+    // ratify binding is derived from, and a binding read from a row the caller
+    // could choose is one refactor away from being no binding at all. Reading it
+    // scoped costs nothing and removes that dependency.
+    const [origCmd] = await db.select().from(hostCommands)
+      .where(and(eq(hostCommands.id, body.commandId), eq(hostCommands.hostId, hostId))).limit(1);
 
     // Idempotency: the host-agent retries lost completion posts, so a
     // duplicate can arrive after the command was already finalized. Applying
@@ -2260,6 +2269,45 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // the finishedAt duplicate short-circuit above before reaching here.)
     const r = (body.result ?? {}) as any;
     const ratifiesTemplate = !!origCmd && /^template\.(build_from_|patch$|chunkify$|boot_test$)/.test(origCmd.op);
+    // BIND the ratified row to the template this command was issued for.
+    //
+    // `result` is host-supplied. Without this check its templateId alone selects
+    // the row that gets manifest_s3_key / manifest_sha256 / host_id rewritten, so
+    // ONE host holding ONE unfinished build command of its own — which every ready
+    // host is handed routinely — could name ANY template in the fleet, including
+    // another org's, and repoint it at a manifest of its choosing. Content
+    // addressing does not help: materialize verifies chunk SHAs against the
+    // manifest it was given, so a wholly attacker-authored image verifies
+    // perfectly. Completing with status='failed' against an arbitrary id is the
+    // cheaper variant — a fleet-wide template outage from one box.
+    //
+    // The payload is written by the control plane at enqueue time and a host can
+    // never influence it, so equality with it is an authoritative binding. Every
+    // op that reaches this branch carries templateId: build_from_* and patch set
+    // it in api/templates.ts, chunkify in api/admin.ts. A payload without one
+    // therefore means an op we do not understand, and refusing is the safe
+    // reading — nothing legitimate is lost, because nothing legitimate gets here.
+    // The write target is the payload's id, never the host's. Comparing the two
+    // and then writing `r.templateId` would leave the host's value as the
+    // selector, one refactor away from being authoritative again.
+    const boundTemplateId = (origCmd?.payload as any)?.templateId as string | undefined;
+    if (r.templateId && ratifiesTemplate && r.templateId !== boundTemplateId) {
+      console.warn(
+        `[hosts] host ${hostId} completed ${origCmd?.op} for template ${boundTemplateId ?? '(none)'} ` +
+        `but tried to ratify ${r.templateId} — refused`,
+      );
+      recordHostEvent({
+        hostId, kind: 'template_ratify_refused', severity: 'error',
+        message: `completion tried to ratify a template it was not issued for`,
+        context: { commandId: body.commandId, op: origCmd?.op, bound: boundTemplateId ?? null, claimed: r.templateId },
+      });
+      // 200, not 403. The agent's postJSON treats any status >= 300 as a failure
+      // and retries; the retry then hits the finished_at short-circuit above and
+      // is reported as a duplicate, so a 403 is both invisible to the operator
+      // and four wasted round-trips. Refusing the ratify while acknowledging the
+      // completion is the honest answer — the command really did finish.
+      return c.json({ ok: true, ratified: false, reason: 'result.templateId does not match the command it completes' });
+    }
     if (r.templateId && ratifiesTemplate) {
       const { templates } = await import('../db/schema');
       const isDone = body.status === 'done';
@@ -2325,7 +2373,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // completes against a 'ready' row and relies on this same write to
       // persist its manifest fields.
       const ratified = await db.update(templates).set(updateSet)
-        .where(and(eq(templates.id, r.templateId), ne(templates.state, 'deprecated')))
+        .where(and(eq(templates.id, boundTemplateId!), ne(templates.state, 'deprecated')))
         .returning({ id: templates.id });
       // A build that reaches 'failed' here has already exhausted its transient-retry
       // budget OR was classified terminal (buildRetry.ts) — record it distinctly from
@@ -2348,9 +2396,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       } else {
         try {
           const { fireWebhook } = await import('../webhookEmitter');
-          const [t] = await db.select().from(templates).where(eq(templates.id, r.templateId)).limit(1);
+          const [t] = await db.select().from(templates).where(eq(templates.id, boundTemplateId!)).limit(1);
           if (t?.orgId) fireWebhook(t.orgId, 'template.state_updated', {
-            template_id: r.templateId, state: isDone ? 'ready' : 'failed', image: t.image,
+            template_id: boundTemplateId, state: isDone ? 'ready' : 'failed', image: t.image,
           });
           // Stateful lifecycle: a REBUILD of a capture='stateful' template makes
           // its existing warm snapshot stale — forks would keep serving the OLD

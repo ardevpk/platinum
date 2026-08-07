@@ -647,46 +647,79 @@ func (m *Materializer) fetchChunk(ctx context.Context, sha string, expectedLen i
 			lastErr = err
 			continue
 		}
-		// Decode handles both v1 (raw, no envelope) and v2 (zstd-wrapped)
-		// formats. The codec auto-detects via 4-byte magic so the reader
-		// stays agnostic to whichever producer wrote the object. Manifest
-		// is unchanged across codec versions — the SHA is what binds the
-		// chunk identity, not its on-disk envelope.
-		data, derr := decodeChunk(blob)
+		data, derr := m.decodeVerifyCache(blob, sha, expectedLen, localPath)
 		if derr != nil {
 			lastErr = derr
 			continue
 		}
-		// Catch length mismatch AFTER decode: the manifest's expected
-		// length is in raw-bytes terms. For v1 this is identical to the
-		// transport length; for v2 the transport length is the compressed
-		// size and only post-decode comparison is meaningful.
-		if len(data) != expectedLen {
-			lastErr = fmt.Errorf("chunk size mismatch (post-decode): got %d, want %d", len(data), expectedLen)
-			continue
-		}
-		// Verify content matches its key. The SHA is over RAW bytes by
-		// construction (upload-side hashes before encoding), so this
-		// check works identically for v1 and v2 blobs.
-		h := sha256.Sum256(data)
-		got := hex.EncodeToString(h[:])
-		if got != sha {
-			lastErr = fmt.Errorf("hash mismatch for %s: got %s", sha, got)
-			continue
-		}
-		// Cache locally. Best-effort — a failed write here just means
-		// the next sandbox refetches. We DON'T return an error.
-		if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err == nil {
-			tmp := localPath + ".tmp." + got[:8]
-			if werr := os.WriteFile(tmp, data, 0o644); werr == nil {
-				_ = os.Rename(tmp, localPath)
-			} else {
-				_ = os.Remove(tmp)
-			}
-		}
 		return data, true, nil
 	}
+
+	// Quarantine fallback. The control-plane sweep no longer deletes an orphaned
+	// chunk outright: it copies it to a sibling chunks-trash/ prefix and drops
+	// the original, so that a sweep which misjudges a chunk is recoverable rather
+	// than permanent. The judgement CAN be wrong — the live set is computed
+	// before the delete phase, and a build or stop-snapshot that dedups onto a
+	// chunk mid-sweep publishes a manifest referencing something already on the
+	// way out. For the writer that is self-healing (its dedup HEAD misses and it
+	// re-uploads), but a reader holding such a manifest has nothing to re-upload
+	// from. Looking in the trash is what makes it whole.
+	//
+	// Deliberately after the retry loop: this is the rare path, and a chunk that
+	// is merely slow to fetch must not be served from quarantine while the live
+	// object is fine. Logged loudly because reaching here means the sweep took
+	// something that was still referenced, which an operator wants to know.
+	trashKey := TrashChunkKey(chunkPrefix, sha)
+	if blob, terr := m.s3GetChunkBlob(ctx, trashKey); terr == nil {
+		if data, derr := m.decodeVerifyCache(blob, sha, expectedLen, localPath); derr == nil {
+			log.Printf("[cas] chunk %s served from quarantine (%s) — it was swept while still referenced", sha, trashKey)
+			return data, true, nil
+		} else {
+			log.Printf("[cas] quarantined chunk %s failed verification: %v", sha, derr)
+		}
+	}
 	return nil, false, fmt.Errorf("chunk fetch (key=%s) after retry: %w", key, lastErr)
+}
+
+// decodeVerifyCache turns transport bytes into verified chunk data and populates
+// the local cache. Split out so the live and quarantine paths cannot drift on
+// how strictly they check what they got.
+func (m *Materializer) decodeVerifyCache(blob []byte, sha string, expectedLen int, localPath string) ([]byte, error) {
+	// Decode handles both v1 (raw, no envelope) and v2 (zstd-wrapped)
+	// formats. The codec auto-detects via 4-byte magic so the reader
+	// stays agnostic to whichever producer wrote the object. Manifest
+	// is unchanged across codec versions — the SHA is what binds the
+	// chunk identity, not its on-disk envelope.
+	data, derr := decodeChunk(blob)
+	if derr != nil {
+		return nil, derr
+	}
+	// Catch length mismatch AFTER decode: the manifest's expected
+	// length is in raw-bytes terms. For v1 this is identical to the
+	// transport length; for v2 the transport length is the compressed
+	// size and only post-decode comparison is meaningful.
+	if len(data) != expectedLen {
+		return nil, fmt.Errorf("chunk size mismatch (post-decode): got %d, want %d", len(data), expectedLen)
+	}
+	// Verify content matches its key. The SHA is over RAW bytes by
+	// construction (upload-side hashes before encoding), so this
+	// check works identically for v1 and v2 blobs.
+	h := sha256.Sum256(data)
+	got := hex.EncodeToString(h[:])
+	if got != sha {
+		return nil, fmt.Errorf("hash mismatch for %s: got %s", sha, got)
+	}
+	// Cache locally. Best-effort — a failed write here just means
+	// the next sandbox refetches. We DON'T return an error.
+	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err == nil {
+		tmp := localPath + ".tmp." + got[:8]
+		if werr := os.WriteFile(tmp, data, 0o644); werr == nil {
+			_ = os.Rename(tmp, localPath)
+		} else {
+			_ = os.Remove(tmp)
+		}
+	}
+	return data, nil
 }
 
 // s3GetChunkBlob fetches the chunk's transport bytes (the v2 envelope
