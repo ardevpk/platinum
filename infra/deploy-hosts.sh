@@ -100,6 +100,16 @@ for H in "${HOSTS[@]}"; do
     || abort "$H rsync FAILED"
   ssh "$H" "
     set -e
+    expected_cp='${PT_EXPECT_CONTROL_PLANE_URL:-}'
+    if [ -n \"\$expected_cp\" ]; then
+      actual_cp=\$(sudo sed -n 's/^CONTROL_PLANE_URL=//p' /etc/platinum/host.env 2>/dev/null | tail -1)
+      expected_cp=\${expected_cp%/}
+      actual_cp=\${actual_cp%/}
+      if [ \"\$actual_cp\" != \"\$expected_cp\" ]; then
+        echo \"    GATE FAIL: host control-plane mismatch (expected \$expected_cp, found \${actual_cp:-missing})\"; exit 23
+      fi
+      echo \"    host control-plane gate: \$actual_cp\"
+    fi
     sudo rsync -aq \
       --filter='protect node_modules' \
       --filter='protect dist' \
@@ -251,6 +261,12 @@ for H in "${HOSTS[@]}"; do
     done
     if ! sudo systemctl is-active --quiet platinum-host-agent; then
       echo \"    GATE FAIL: host-agent not active after restart\"; exit 11
+    fi
+    agent_processes=\$(pgrep -xc host-agent 2>/dev/null || true)
+    agent_processes=\${agent_processes:-0}
+    if [ \"\$agent_processes\" -ne 1 ]; then
+      pgrep -af '[h]ost-agent' || true
+      echo \"    GATE FAIL: exactly one platinum-host-agent process is required; found \$agent_processes\"; exit 24
     fi
     sleep 4   # let recoverRunningVMs() finish and log
     core_limit=\$(sudo systemctl show platinum-host-agent --property=LimitCORE --value)
