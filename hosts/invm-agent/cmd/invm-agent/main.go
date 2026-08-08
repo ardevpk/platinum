@@ -60,6 +60,24 @@ type req struct {
 	ScrubEnv     []string `json:"scrub_env,omitempty"`      // env keys to unset in /etc/environment
 	ClearTmp     bool     `json:"clear_tmp,omitempty"`      // rm -rf /tmp/* /var/tmp/*
 	ClearSSHKeys bool     `json:"clear_ssh_keys,omitempty"` // truncate /root/.ssh/authorized_keys
+	// managed processes (proc_*) — every field OPTIONAL so an older caller's
+	// requests parse exactly as before. Cmd/TimeoutMs/Offset/Limit/Path above
+	// are reused rather than duplicated.
+	Cwd          string   `json:"cwd,omitempty"`
+	Env          []string `json:"env,omitempty"` // KEY=VALUE, appended to the agent's environ
+	PTY          bool     `json:"pty,omitempty"`
+	Cols         int      `json:"cols,omitempty"`
+	Rows         int      `json:"rows,omitempty"`
+	Handle       string   `json:"handle,omitempty"`
+	StderrOffset int64    `json:"stderr_offset,omitempty"` // proc_logs: absolute, per-stream
+	Data         string   `json:"data,omitempty"`          // proc_stdin: BASE64, never raw text
+	CloseStdin   bool     `json:"close_stdin,omitempty"`
+	Signal       int      `json:"signal,omitempty"`
+	// Group is a POINTER because its default is true: absent must mean "signal
+	// the whole process group", which is the only form that stops a shell's
+	// children, while an explicit false must still mean the direct child only.
+	Group  *bool  `json:"group,omitempty"`
+	SHA256 string `json:"sha256,omitempty"` // agent_upgrade: hex digest of the staged binary
 }
 type resp struct {
 	OK       bool   `json:"ok"`
@@ -101,6 +119,23 @@ type resp struct {
 	// (RuntimeReason carries why, e.g. "initial_opencode_session_failed").
 	RuntimeReady  *bool  `json:"runtime_ready,omitempty"`
 	RuntimeReason string `json:"runtime_reason,omitempty"`
+	// managed processes + agent upgrade. ALL omitempty: these fields must never
+	// appear in a reply to one of the older verbs, so those replies stay
+	// byte-for-byte what they have always been. Stdout/Stderr above are reused
+	// by proc_logs, where they carry BASE64 rather than a raw JSON string.
+	Handle        string     `json:"handle,omitempty"`
+	Pid           int        `json:"pid,omitempty"`
+	Procs         []procInfo `json:"procs,omitempty"`
+	StdoutOffset  int64      `json:"stdout_offset,omitempty"`
+	StderrOffset  int64      `json:"stderr_offset,omitempty"`
+	StdoutDropped int64      `json:"stdout_dropped,omitempty"`
+	StderrDropped int64      `json:"stderr_dropped,omitempty"`
+	Running       bool       `json:"running,omitempty"`
+	Written       int        `json:"written,omitempty"`
+	AgentVersion  string     `json:"agent_version,omitempty"`
+	Caps          []string   `json:"caps,omitempty"`
+	UptimeSec     int64      `json:"uptime_sec,omitempty"`
+	ProcCount     int        `json:"proc_count,omitempty"`
 }
 type fileEntry struct {
 	Name  string `json:"name"`
@@ -119,11 +154,54 @@ type diskStats struct {
 }
 
 func main() {
+	// `--version` and exit, before ANY side effect. agent_upgrade proves a
+	// staged binary can actually run by executing it with this flag inside a
+	// live guest — see verifyStagedAgent — so the flag must be answered by a
+	// process that has touched nothing.
+	maybePrintVersion()
+
 	if os.Getenv("PATH") == "" {
 		os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
 	}
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 
+	// An agent_upgrade re-execs THIS pid with PT_AGENT_HANDOFF pointing at a
+	// state file. On that path the guest is already configured — modules
+	// loaded, eth0 up, virtio-fs mounted — and the vsock listener is an
+	// inherited descriptor. Redoing the boot work would at best waste time and
+	// at worst try to re-bind a port this very process still holds, so the
+	// whole cold-start block below is skipped when adoption succeeds.
+	var l net.Listener
+	if adopted, err := adoptHandoff(); err != nil {
+		log.Printf("[invm-agent] handoff adopt failed (%v) — falling back to a cold start", err)
+	} else if adopted != nil {
+		l = adopted
+	}
+	if l == nil {
+		l = coldListen()
+	}
+	defer l.Close()
+
+	// Retention sweep for exited managed processes. Deliberately not tied to
+	// any connection: records must expire whether or not anyone is still
+	// talking to us.
+	startProcJanitor()
+
+	log.Printf("[invm-agent] ready on vsock:%d (cid=any) version=%s", guestPort, agentVersion)
+
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			log.Printf("[invm-agent] accept: %v", err)
+			continue
+		}
+		go handle(c)
+	}
+}
+
+// coldListen is the ordinary boot path: prepare the guest, then bind the vsock
+// control port.
+func coldListen() net.Listener {
 	// Load the vsock module chain ourselves before listening. This works for
 	// any base image (alpine, ubuntu, webtop, scratch) — no dependency on
 	// guest-side `modprobe`/`insmod`, no zstd handling at boot (modules are
@@ -168,17 +246,7 @@ func main() {
 			time.Sleep(50 * time.Millisecond)
 		}
 	}
-	defer l.Close()
-	log.Printf("[invm-agent] ready on vsock:%d (cid=any)", guestPort)
-
-	for {
-		c, err := l.Accept()
-		if err != nil {
-			log.Printf("[invm-agent] accept: %v", err)
-			continue
-		}
-		go handle(c)
-	}
+	return l
 }
 
 // loadKernelModules insmods the vsock + virtio chain via the init_module(2)
@@ -259,6 +327,34 @@ func handle(c net.Conn) {
 			handleWriteFile(c, r)
 			return
 		}
+		// agent_upgrade replaces this process image with execve, so it cannot
+		// go through the switch below: the reply has to be on the wire BEFORE
+		// the handover, otherwise the caller sees a dropped connection and
+		// cannot tell a successful upgrade from a crashed agent. prepare…
+		// returns the handover as a closure precisely so the reply can go
+		// first, and everything that can fail happens before it.
+		if r.Op == "agent_upgrade" {
+			out, commit, abort := prepareAgentUpgrade(r)
+			if err := writeJSON(c, out); err != nil {
+				log.Printf("[invm-agent] upgrade reply: %v", err)
+				// The reply never left. Do NOT hand over on a connection the
+				// caller is no longer reading — it would look like a crash.
+				// abort() is mandatory here, not tidy-up: prepare has already
+				// cleared FD_CLOEXEC on the vsock listener and on every managed
+				// process's pipes so they would survive the exec that is now not
+				// going to happen. Without the rollback, every process this
+				// agent forks from here on — including the customer's own
+				// `exec` — inherits a live handle on the control channel.
+				if abort != nil {
+					abort()
+				}
+				return
+			}
+			if commit != nil {
+				commit() // execve; only returns if the handover failed
+			}
+			continue
+		}
 		var out resp
 		switch r.Op {
 		case "ping":
@@ -289,6 +385,27 @@ func handle(c net.Conn) {
 			out = doDiskStats()
 		case "free_temp_space":
 			out = doFreeTempSpace()
+		// Managed processes. Unlike exec, these outlive the connection that
+		// started them — the registry owns them, not this socket. See
+		// procmgr.go and docs/internal/guest-proc-protocol.md.
+		case "proc_start":
+			out = doProcStart(r)
+		case "proc_list":
+			out = doProcList()
+		case "proc_logs":
+			out = doProcLogs(r)
+		case "proc_stdin":
+			out = doProcStdin(r)
+		case "proc_signal":
+			out = doProcSignal(r)
+		case "proc_kill":
+			out = doProcKill(r)
+		case "proc_resize":
+			out = doProcResize(r)
+		case "proc_wait":
+			out = doProcWait(r)
+		case "agent_info":
+			out = doAgentInfo()
 		default:
 			out = resp{OK: false, Error: "unknown op: " + r.Op}
 		}

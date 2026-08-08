@@ -1,0 +1,877 @@
+package main
+
+// Live agent upgrade — execve(2) in place.
+//
+// Upgrading the in-VM agent used to mean rebuilding the template and rolling
+// every sandbox, because there is no supervisor inside the guest to restart:
+// on the basic rootfs images the agent IS PID 1, and killing PID 1 panics the
+// kernel. So a guest kept whatever agent build its template was baked with,
+// forever, and every fix to this binary was invisible to running boxes.
+//
+// execve is the way out. It replaces the program image WITHOUT replacing the
+// process: same pid (so PID 1 stays PID 1 and the kernel never notices), same
+// children (so we are still their parent and can still reap them), same open
+// file descriptors (so the vsock listener survives and nothing has to re-bind a
+// port we already hold). What it does NOT keep is memory — hence the state
+// file below, which carries the process registry and its ring buffers across
+// the boundary so a caller's log offsets and handles keep meaning the same
+// thing afterwards.
+//
+// Wire contract: docs/internal/guest-proc-protocol.md.
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/mdlayher/socket"
+	"golang.org/x/sys/unix"
+)
+
+// agentVersion is stamped at build time via -ldflags "-X main.agentVersion=…".
+// It MUST be a var, not a const — the Go linker's -X can only override
+// variables, and a const silently ignores the flag (the host-agent shipped
+// exactly that bug and reported "0.1.0" from every host for months). This is
+// what agent_info reports and what the upgrade path probes a staged binary for,
+// so a wrong value here means an operator cannot tell which agent a guest runs.
+var agentVersion = "dev"
+
+// agentStartedAt backs agent_info's uptime_sec. Preserved across a handover:
+// an execve is an upgrade, not a boot, and resetting uptime would make a
+// rolling upgrade look like a fleet-wide guest restart.
+var agentStartedAt = time.Now()
+
+const (
+	handoffEnv          = "PT_AGENT_HANDOFF"
+	handoffStateVersion = 1
+	// The staged binary is executed once with this flag as a smoke test before
+	// it is allowed to become the agent.
+	versionProbeTimeout = 5 * time.Second
+	// Grace between writing the agent_upgrade reply and the execve. The reply
+	// is already in the socket's send buffer by then, but the exec closes that
+	// socket (the accepted conn is CLOEXEC), and a caller that receives a
+	// dropped connection instead of {"ok":true} cannot tell success from a
+	// crash. Same reasoning as reconfigure_net's pre-teardown delay.
+	handoffReplyGrace = 50 * time.Millisecond
+)
+
+// maybePrintVersion answers `--version` and exits, BEFORE main touches
+// anything. This has to be the first thing that happens: the version probe in
+// verifyStagedAgent runs the staged binary as a child inside a live guest, and
+// a binary that loaded kernel modules, reconfigured eth0 or re-mounted
+// virtio-fs on its way to printing a string would be a spectacular way to
+// break a healthy sandbox during an upgrade check.
+func maybePrintVersion() {
+	for _, a := range os.Args[1:] {
+		switch a {
+		case "--version", "-version", "-v":
+			fmt.Println(agentVersion)
+			os.Exit(0)
+		}
+	}
+}
+
+// ───────────────────── state file ─────────────────────
+
+// handoffState is everything the new image needs to keep being the same agent.
+// Fd numbers, not fd contents: execve preserves the descriptors themselves, so
+// what has to cross the boundary is only the knowledge of WHICH number is what.
+type handoffState struct {
+	Version        int    `json:"version"`
+	AgentVersion   string `json:"agent_version"`
+	AgentStartedAt int64  `json:"agent_started_at"`
+	WrittenAt      int64  `json:"written_at"`
+	// ListenerFD is the vsock listening socket. -1 means "could not be
+	// determined" and the new image cold-listens instead.
+	ListenerFD int           `json:"listener_fd"`
+	Procs      []handoffProc `json:"procs"`
+}
+
+type handoffProc struct {
+	Handle    string   `json:"handle"`
+	Pid       int      `json:"pid"`
+	Cmd       []string `json:"cmd"`
+	Cwd       string   `json:"cwd"`
+	StartedAt int64    `json:"started_at"`
+	TimeoutMs int      `json:"timeout_ms"`
+	PTY       bool     `json:"pty"`
+	Cols      int      `json:"cols"`
+	Rows      int      `json:"rows"`
+	Running   bool     `json:"running"`
+	ExitCode  int      `json:"exit_code"`
+	ExitedAt  int64    `json:"exited_at"`
+	TimedOut  bool     `json:"timed_out"`
+	// Fd numbers, -1 when we no longer hold that end. In PTY mode only PTYFD
+	// is set: the master is stdin AND the output source, and handing the same
+	// number over twice would give the new image two *os.File values owning one
+	// descriptor — the second Close would hit an unrelated file.
+	StdinFD  int `json:"stdin_fd"`
+	StdoutFD int `json:"stdout_fd"`
+	StderrFD int `json:"stderr_fd"`
+	PTYFD    int `json:"pty_fd"`
+	// Ring buffer contents, so a caller's offsets survive the upgrade. []byte
+	// marshals as base64, which is what we want: this is arbitrary process
+	// output, not text.
+	StdoutTotal int64  `json:"stdout_total"`
+	StderrTotal int64  `json:"stderr_total"`
+	StdoutData  []byte `json:"stdout_data,omitempty"`
+	StderrData  []byte `json:"stderr_data,omitempty"`
+}
+
+// handoffStatePath picks a location for the state file. /run is a tmpfs on
+// every image that has one and is the correct home for transient runtime
+// state; slim images may not have it (or may have it read-only), so /tmp is
+// the fallback. The pid is in the name because the file must not collide with
+// a stale one from another agent — and because an orphan is then obviously
+// attributable.
+func handoffStatePath() string {
+	name := fmt.Sprintf("pt-agent-handoff-%d.json", os.Getpid())
+	if f, err := os.OpenFile(filepath.Join("/run", name), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); err == nil {
+		_ = f.Close()
+		return filepath.Join("/run", name)
+	}
+	return filepath.Join("/tmp", name)
+}
+
+// captureHandoffState freezes the registry. Called with the execve imminent:
+// every fd it names has its FD_CLOEXEC cleared by the caller, and every
+// goroutine reading those fds is about to cease to exist.
+func captureHandoffState(listenerFD int) *handoffState {
+	st := &handoffState{
+		Version:        handoffStateVersion,
+		AgentVersion:   agentVersion,
+		AgentStartedAt: agentStartedAt.Unix(),
+		WrittenAt:      time.Now().Unix(),
+		ListenerFD:     listenerFD,
+	}
+	for _, p := range procReg.all() {
+		p.mu.Lock()
+		hp := handoffProc{
+			Handle:    p.handle,
+			Pid:       p.pid,
+			Cmd:       p.argv,
+			Cwd:       p.cwd,
+			StartedAt: p.startedAt.Unix(),
+			TimeoutMs: p.timeoutMs,
+			PTY:       p.pty,
+			Cols:      p.cols,
+			Rows:      p.rows,
+			Running:   p.running,
+			ExitCode:  p.exitCode,
+			TimedOut:  p.timedOut,
+			StdinFD:   -1,
+			StdoutFD:  -1,
+			StderrFD:  -1,
+			PTYFD:     -1,
+		}
+		if !p.exitedAt.IsZero() {
+			hp.ExitedAt = p.exitedAt.Unix()
+		}
+		if p.pty {
+			hp.PTYFD = fdNumberOf(p.ptmx)
+		} else {
+			if !p.stdinClosed {
+				hp.StdinFD = fdNumberOf(p.stdin)
+			}
+			hp.StdoutFD = fdNumberOf(p.stdoutR)
+			hp.StderrFD = fdNumberOf(p.stderrR)
+		}
+		p.mu.Unlock()
+		hp.StdoutTotal, hp.StdoutData = p.stdout.snapshot()
+		hp.StderrTotal, hp.StderrData = p.stderr.snapshot()
+		st.Procs = append(st.Procs, hp)
+	}
+	return st
+}
+
+// fdNumberOf returns the descriptor number behind f, or -1, WITHOUT disturbing
+// the file.
+//
+// os.File.Fd() is the obvious call and the wrong one: it permanently takes the
+// descriptor out of the runtime's network poller and puts it back into
+// BLOCKING mode. That is invisible when the execve follows immediately, but an
+// upgrade can still be REJECTED after the state was captured — a cross-device
+// rename, an unwritable state path, a caller that hung up before the reply —
+// and then the agent keeps running with every managed pipe detached from the
+// poller: each pump goroutine pins an OS thread for the life of its process,
+// and read deadlines silently stop working. SyscallConn().Control hands back
+// the same number under the file's own lock and changes nothing about it.
+//
+// It also fails closed on a file that has already been closed (Control returns
+// ErrClosed), so a stream whose pump reached EOF while the state was being
+// captured is recorded as -1 rather than as a number the kernel may have
+// already handed to something else.
+func fdNumberOf(f *os.File) int {
+	if f == nil {
+		return -1
+	}
+	rc, err := f.SyscallConn()
+	if err != nil {
+		return -1
+	}
+	fd := -1
+	if err := rc.Control(func(n uintptr) { fd = int(n) }); err != nil {
+		return -1
+	}
+	return fd
+}
+
+// fdsOf lists every descriptor the state depends on. These are the ones whose
+// FD_CLOEXEC has to be cleared, and (in the new image) re-set.
+func (s *handoffState) fds() []int {
+	out := []int{}
+	if s.ListenerFD >= 0 {
+		out = append(out, s.ListenerFD)
+	}
+	for _, p := range s.Procs {
+		for _, fd := range []int{p.StdinFD, p.StdoutFD, p.StderrFD, p.PTYFD} {
+			if fd >= 0 {
+				out = append(out, fd)
+			}
+		}
+	}
+	return out
+}
+
+// setCloexec sets or clears FD_CLOEXEC. Clearing it is what makes a descriptor
+// survive the execve; SETTING it again in the new image is not optional
+// housekeeping — an inherited descriptor without the flag is inherited AGAIN by
+// every process the agent forks from then on, which would hand customer code a
+// listening handle on the agent's own vsock port.
+func setCloexec(fd int, on bool) error {
+	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+	if err != nil {
+		return err
+	}
+	if on {
+		flags |= unix.FD_CLOEXEC
+	} else {
+		flags &^= unix.FD_CLOEXEC
+	}
+	_, err = unix.FcntlInt(uintptr(fd), unix.F_SETFD, flags)
+	return err
+}
+
+// clearCloexec opens every descriptor in the state to the coming execve.
+//
+// A descriptor whose flag cannot be cleared is DROPPED from the state (set to
+// -1) instead of aborting the upgrade. Refusing to upgrade because one pipe of
+// one managed process went away mid-handover would be the wrong trade: the
+// agent is the only way into the guest, and the fix we are shipping may be the
+// one that matters. A dropped stream costs that stream's continuity; the new
+// image simply has no fd for it. A dropped LISTENER costs a re-bind, which
+// adoptHandoff already handles by cold-listening.
+//
+// This runs BEFORE the state file is written, and that order is load-bearing.
+// Once a number is recorded and cleared, anything that later reuses it (the
+// state-file write, a concurrent read_file on another connection) gets a fresh
+// descriptor with FD_CLOEXEC SET, so it closes at the exec and the new image
+// merely sees EBADF on that stream. Recording first and clearing afterwards
+// would invert that: the reused descriptor would be the one we clear, and the
+// new image would happily copy an unrelated file into a process's log ring.
+func (s *handoffState) clearCloexec() {
+	if s.ListenerFD >= 0 {
+		if err := setCloexec(s.ListenerFD, false); err != nil {
+			log.Printf("[invm-agent] upgrade: listener fd %d: clear cloexec: %v — new image will re-listen", s.ListenerFD, err)
+			s.ListenerFD = -1
+		}
+	}
+	for i := range s.Procs {
+		p := &s.Procs[i]
+		for _, fd := range []*int{&p.StdinFD, &p.StdoutFD, &p.StderrFD, &p.PTYFD} {
+			if *fd < 0 {
+				continue
+			}
+			if err := setCloexec(*fd, false); err != nil {
+				log.Printf("[invm-agent] upgrade: %s fd %d: clear cloexec: %v — stream dropped from the handover", p.Handle, *fd, err)
+				*fd = -1
+			}
+		}
+	}
+}
+
+// restoreCloexec puts the flag back on every descriptor the state still names.
+//
+// This is the rollback for an upgrade that got as far as clearing the flags and
+// then did NOT exec. It is not housekeeping: a descriptor left without
+// FD_CLOEXEC is inherited by every process the agent forks from then on, and
+// that set includes the listening vsock socket and every managed process's
+// pipes. In other words, an aborted upgrade would quietly hand the next `exec`
+// the customer runs a live handle on the agent's own control channel.
+func (s *handoffState) restoreCloexec() {
+	for _, fd := range s.fds() {
+		if err := setCloexec(fd, true); err != nil {
+			log.Printf("[invm-agent] upgrade rollback: fd %d: set cloexec: %v", fd, err)
+		}
+	}
+}
+
+// ───────────────────── verification ─────────────────────
+
+// verifyStagedAgent decides whether a staged file is allowed to become the
+// agent. Three independent gates, because the failure mode is unrecoverable:
+// this binary is the ONLY way into the guest, so installing something that
+// cannot run means the sandbox is gone — no shell, no files, no exec, nothing
+// short of destroying the VM.
+//
+//  1. SHA-256 must match what the caller staged. Catches a truncated or
+//     interrupted write_file, which is by far the likeliest corruption.
+//  2. ELF magic. Catches "the caller staged a shell script / an ARM build /
+//     an HTML error page it downloaded".
+//  3. The binary must actually RUN: `<path> --version` has to exit 0 and print
+//     something. Catches a valid ELF for the wrong libc or the wrong
+//     architecture, which the magic bytes happily accept.
+func verifyStagedAgent(path, wantSHA string) (version string, err error) {
+	if path == "" {
+		return "", fmt.Errorf("path required")
+	}
+	if wantSHA == "" {
+		return "", fmt.Errorf("sha256 required")
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("not a regular file: %s", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	head := make([]byte, 4)
+	n, _ := io.ReadFull(f, head)
+	h.Write(head[:n])
+	if _, err := io.Copy(h, f); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	_ = f.Close()
+	if got := hex.EncodeToString(h.Sum(nil)); !strings.EqualFold(got, wantSHA) {
+		return "", fmt.Errorf("sha256 mismatch: staged %s, expected %s", got, strings.ToLower(wantSHA))
+	}
+	if n < 4 || head[0] != 0x7f || head[1] != 'E' || head[2] != 'L' || head[3] != 'F' {
+		return "", fmt.Errorf("not an ELF binary")
+	}
+	// write_file creates 0644; a binary that cannot be executed fails the probe
+	// below with EACCES and looks like a bad build, so make it executable first.
+	if err := os.Chmod(path, 0o755); err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), versionProbeTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, path, "--version").CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("version probe failed: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	version = strings.TrimSpace(string(out))
+	if version == "" {
+		return "", fmt.Errorf("version probe printed nothing")
+	}
+	// One line, bounded: this string goes back on the wire and into CP rows.
+	if i := strings.IndexByte(version, '\n'); i >= 0 {
+		version = version[:i]
+	}
+	if len(version) > 200 {
+		version = version[:200]
+	}
+	return version, nil
+}
+
+// ───────────────────── upgrade ─────────────────────
+
+// upgradeGate admits exactly one agent_upgrade at a time.
+//
+// Two concurrent upgrades are not merely wasteful, they corrupt each other:
+// the handoff state file is named after the pid, which both callers share, so
+// the second overwrites the first's state — and then, if the second's rename
+// fails (its staged file was consumed, or it lost the race to the first), its
+// rollback DELETES that state file and puts FD_CLOEXEC back on descriptors the
+// first upgrade is milliseconds from exec'ing through. The first agent then
+// hands over into a new image with no state and no inherited listener, losing
+// every managed process to a call that reported ok:false.
+//
+// A second caller is refused rather than queued: queueing behind an upgrade
+// that is about to replace the process image achieves nothing, and the refusal
+// is a truthful, actionable answer.
+type upgradeMutex struct {
+	mu       sync.Mutex
+	inFlight bool
+}
+
+var upgradeGate upgradeMutex
+
+func (g *upgradeMutex) enter() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.inFlight {
+		return false
+	}
+	g.inFlight = true
+	return true
+}
+
+func (g *upgradeMutex) leave() {
+	g.mu.Lock()
+	g.inFlight = false
+	g.mu.Unlock()
+}
+
+// prepareAgentUpgrade does everything except the execve, and returns the
+// execve as a closure plus its rollback. The split is the whole reason the
+// caller ever sees a success: the reply has to be written and drained BEFORE
+// the process image is replaced, because the exec closes the connection it
+// would have been written on. Anything that can fail happens here, while we can
+// still answer ok:false.
+//
+// Ordering inside is deliberate: verify → capture → clear CLOEXEC → serialize
+// → rename. The rename is last of the mutating steps so that a failure to
+// serialize state leaves the installed binary untouched. If the rename itself
+// fails, nothing has changed either. Only after it succeeds does the caller get
+// ok:true.
+//
+// The third return value is that rollback, and it is NOT optional for the
+// caller. Between the CLOEXEC clearing and the exec, the listening vsock socket
+// and every managed pipe are inheritable by anything the agent forks; if the
+// handover does not happen — the reply could not be written, the exec itself
+// failed — those flags have to go back on. Skipping it does not merely leak
+// descriptors, it leaves customer code one `exec` away from a handle on the
+// agent's control channel.
+func prepareAgentUpgrade(r req) (out resp, commit func(), abort func()) {
+	if !upgradeGate.enter() {
+		return resp{OK: false, Error: "agent upgrade already in progress"}, nil, nil
+	}
+	// The gate is released by whichever of these happens: an early return here
+	// (commit is still nil, so the deferred check fires), or the rollback, which
+	// runs on a failed exec and on an abort. It is NOT released on the success
+	// path — there, the process is about to stop existing. OnceFunc because a
+	// failure path can reach both the rollback and the defer.
+	release := sync.OnceFunc(upgradeGate.leave)
+	defer func() {
+		if commit == nil {
+			release()
+		}
+	}()
+
+	newVersion, err := verifyStagedAgent(r.Path, r.SHA256)
+	if err != nil {
+		return resp{OK: false, Error: err.Error()}, nil, nil
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return resp{OK: false, Error: "cannot resolve own path: " + err.Error()}, nil, nil
+	}
+	// Resolve symlinks so we rename over the real file rather than replacing a
+	// symlink that other tooling still expects to point somewhere.
+	if resolved, err := filepath.EvalSymlinks(self); err == nil {
+		self = resolved
+	}
+
+	listenerFD, err := findVsockListenerFD()
+	if err != nil {
+		// Not fatal: the new image cold-listens. It costs a re-bind and a
+		// sliver of downtime on the control channel, which is a far better
+		// outcome than refusing to ship a fix.
+		log.Printf("[invm-agent] upgrade: listener fd not found (%v) — new image will re-listen", err)
+		listenerFD = -1
+	}
+
+	st := captureHandoffState(listenerFD)
+	st.clearCloexec()
+	statePath := handoffStatePath()
+	// undo is the single rollback used by every path from here on that ends
+	// WITHOUT an execve. Defined next to the clearing it reverses so the two
+	// cannot drift apart.
+	undo := func() {
+		st.restoreCloexec()
+		_ = os.Remove(statePath)
+		release()
+	}
+	blob, err := json.Marshal(st)
+	if err != nil {
+		undo()
+		return resp{OK: false, Error: "serialize state: " + err.Error()}, nil, nil
+	}
+	if err := os.WriteFile(statePath, blob, 0o600); err != nil {
+		undo()
+		return resp{OK: false, Error: "write state: " + err.Error()}, nil, nil
+	}
+	// rename(2): atomic, and the only way to replace a RUNNING binary. Writing
+	// over it in place returns ETXTBSY, which is why the protocol makes the
+	// caller stage to a temp path on the same filesystem first.
+	if err := os.Rename(r.Path, self); err != nil {
+		undo()
+		if le, ok := err.(*os.LinkError); ok && le.Err == syscall.EXDEV {
+			return resp{OK: false, Error: fmt.Sprintf("staged binary must be on the same filesystem as %s", self)}, nil, nil
+		}
+		return resp{OK: false, Error: "install: " + err.Error()}, nil, nil
+	}
+
+	env := append([]string(nil), envWithout(handoffEnv)...)
+	env = append(env, handoffEnv+"="+statePath)
+	argv := append([]string(nil), os.Args...)
+
+	commit = func() {
+		// Give the reply time to leave. The bytes are already in the socket's
+		// send buffer, but the exec closes that socket, and being explicit
+		// costs 50ms once per upgrade.
+		time.Sleep(handoffReplyGrace)
+		log.Printf("[invm-agent] upgrading %s → %s via execve (pid %d, %d managed procs)",
+			agentVersion, newVersion, os.Getpid(), len(st.Procs))
+		if err := syscall.Exec(self, argv, env); err != nil {
+			// Exec only returns on failure. The installed binary is already
+			// the new one, so the old image keeps serving until something
+			// restarts it — degraded, but alive, which is the right side to
+			// fail on inside a guest with no supervisor.
+			log.Printf("[invm-agent] execve %s failed: %v — continuing on the old image", self, err)
+			undo()
+		}
+	}
+	return resp{OK: true, AgentVersion: newVersion}, commit, undo
+}
+
+// envWithout returns the environment with one key removed. Used so a chain of
+// upgrades never carries a stale PT_AGENT_HANDOFF (which would make the new
+// image try to adopt a state file describing the wrong generation of fds).
+func envWithout(key string) []string {
+	all := os.Environ()
+	out := make([]string, 0, len(all))
+	for _, kv := range all {
+		if i := strings.IndexByte(kv, '='); i > 0 && kv[:i] == key {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+// ───────────────────── adoption ─────────────────────
+
+// adoptHandoff rebuilds the agent's state after an execve. Returns the adopted
+// vsock listener, or nil when this is an ordinary cold boot (no handoff env),
+// in which case main takes the normal listen path.
+//
+// Every failure here is recoverable by falling back to a cold start, so none of
+// them is fatal — but the listener needs care: if we hold the inherited
+// listening socket and then also try to bind the port, the bind fails and the
+// guest goes deaf. So a listener we cannot adopt is CLOSED before we give up on
+// it.
+func adoptHandoff() (net.Listener, error) {
+	statePath := os.Getenv(handoffEnv)
+	if statePath == "" {
+		return nil, nil
+	}
+	// Unset immediately: the value is consumed exactly once, and leaving it in
+	// the environment would also hand it to every process started with
+	// os.Environ() as a base.
+	_ = os.Unsetenv(handoffEnv)
+
+	// Whatever happens below, no descriptor may still be inheritable when this
+	// returns. The outgoing image cleared FD_CLOEXEC on everything it handed
+	// over — that is how the descriptors got here — and adoptProc /
+	// adoptVsockListener re-set it on each one they take. Anything left
+	// unflagged is therefore something we FAILED to adopt: an unreadable or
+	// unparseable state file, a version we do not understand, a stream that was
+	// dropped mid-handover. Those cases fall back to a cold start and are
+	// otherwise harmless, except that the descriptors are still open and still
+	// inheritable, so every process the agent forks from then on — including
+	// the customer's own exec — would receive them, the vsock listener among
+	// them. Sealing here makes "we could not adopt it" cost a leaked fd instead
+	// of a leaked control channel.
+	defer sealInheritedFDs()
+
+	blob, err := os.ReadFile(statePath)
+	if err != nil {
+		return nil, fmt.Errorf("read handoff state: %w", err)
+	}
+	var st handoffState
+	if err := json.Unmarshal(blob, &st); err != nil {
+		return nil, fmt.Errorf("parse handoff state: %w", err)
+	}
+	if st.Version != handoffStateVersion {
+		return nil, fmt.Errorf("handoff state version %d, want %d", st.Version, handoffStateVersion)
+	}
+	// The file has served its purpose the moment it is parsed. Leaving it would
+	// let a later cold boot with a stale env var adopt fds that no longer exist.
+	_ = os.Remove(statePath)
+
+	if st.AgentStartedAt > 0 {
+		agentStartedAt = time.Unix(st.AgentStartedAt, 0)
+	}
+
+	for _, hp := range st.Procs {
+		adoptProc(hp)
+	}
+
+	if st.ListenerFD < 0 {
+		return nil, nil
+	}
+	l, err := adoptVsockListener(st.ListenerFD)
+	if err != nil {
+		// Drop the inherited socket so the cold path can bind the port.
+		_ = unix.Close(st.ListenerFD)
+		return nil, fmt.Errorf("adopt listener fd %d: %w", st.ListenerFD, err)
+	}
+	log.Printf("[invm-agent] adopted handoff from %s: listener fd %d, %d managed procs",
+		st.AgentVersion, st.ListenerFD, len(st.Procs))
+	return l, nil
+}
+
+// sealInheritedFDs sets FD_CLOEXEC on every descriptor this process holds
+// except stdin/stdout/stderr, which a guest's console logging legitimately
+// relies on being inherited.
+//
+// It is a backstop, not the mechanism: adoption re-flags each descriptor it
+// takes. This catches the ones adoption never reached. Setting the flag is
+// non-destructive — nothing is closed, and a descriptor the agent is actively
+// using keeps working — so running it over the whole table is safe even though
+// it is blunt.
+func sealInheritedFDs() {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		fd, err := strconv.Atoi(e.Name())
+		if err != nil || fd <= 2 {
+			continue
+		}
+		flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+		if err != nil || flags&unix.FD_CLOEXEC != 0 {
+			continue
+		}
+		if err := setCloexec(fd, true); err != nil {
+			log.Printf("[invm-agent] seal inherited fd %d: %v", fd, err)
+			continue
+		}
+		log.Printf("[invm-agent] sealed inherited fd %d (not adopted; would have leaked into every child)", fd)
+	}
+}
+
+// adoptProc reconstructs one registry record from the state file and restarts
+// its output pumps. There is no exec.Cmd: this image did not fork the process,
+// so it is reaped with a targeted wait4 instead (see reapAdopted).
+func adoptProc(hp handoffProc) {
+	bufBytes := procBufBytes()
+	p := &managedProc{
+		handle:    hp.Handle,
+		pid:       hp.Pid,
+		argv:      hp.Cmd,
+		cwd:       hp.Cwd,
+		startedAt: time.Unix(hp.StartedAt, 0),
+		timeoutMs: hp.TimeoutMs,
+		pty:       hp.PTY,
+		cols:      hp.Cols,
+		rows:      hp.Rows,
+		stdout:    restoreProcRing(bufBytes, hp.StdoutTotal, hp.StdoutData),
+		stderr:    restoreProcRing(bufBytes, hp.StderrTotal, hp.StderrData),
+		running:   hp.Running,
+		exitCode:  hp.ExitCode,
+		timedOut:  hp.TimedOut,
+		done:      make(chan struct{}),
+	}
+	if hp.ExitedAt > 0 {
+		p.exitedAt = time.Unix(hp.ExitedAt, 0)
+	}
+	// Re-wrap the inherited descriptors. os.NewFile does not validate, so a
+	// number that did not survive would surface as EBADF on first use rather
+	// than here — which is why the previous image only ever wrote fds it still
+	// held.
+	adopt := func(fd int, name string) *os.File {
+		if fd < 0 {
+			return nil
+		}
+		// Restore FD_CLOEXEC, cleared by the outgoing image purely to get the
+		// descriptor through the exec. Without this every process the agent
+		// starts from now on inherits these pipes — and the listening socket.
+		if err := setCloexec(fd, true); err != nil {
+			log.Printf("[invm-agent] adopt %s fd %d: set cloexec: %v", name, fd, err)
+		}
+		return os.NewFile(uintptr(fd), name)
+	}
+	if hp.PTY {
+		ptmx := adopt(hp.PTYFD, "pty:"+hp.Handle)
+		p.ptmx, p.stdin, p.stdoutR = ptmx, ptmx, ptmx
+	} else {
+		p.stdin = adopt(hp.StdinFD, "stdin:"+hp.Handle)
+		p.stdoutR = adopt(hp.StdoutFD, "stdout:"+hp.Handle)
+		p.stderrR = adopt(hp.StderrFD, "stderr:"+hp.Handle)
+	}
+	p.stdinClosed = p.stdin == nil
+
+	procReg.add(p)
+	go p.pump(p.stdoutR, p.stdout)
+	go p.pump(p.stderrR, p.stderr)
+
+	if !hp.Running {
+		// Already finished before the handover; nothing to reap. Close done so
+		// proc_wait returns immediately instead of blocking to its cap.
+		close(p.done)
+		return
+	}
+	go p.reapAdopted()
+	if hp.TimeoutMs > 0 {
+		// Re-arm what is LEFT of the deadline. Restarting the full timeout
+		// would let a caller extend a process's budget indefinitely by
+		// upgrading the agent; dropping it would grant an unlimited one.
+		remaining := p.startedAt.Add(time.Duration(hp.TimeoutMs) * time.Millisecond).Sub(time.Now())
+		p.armTimeout(remaining)
+	}
+}
+
+// reapAdopted waits for a process this image did not start.
+//
+// It must be a TARGETED wait4(pid), never a global wait4(-1) reaper. The agent
+// frequently runs as PID 1, so every orphan in the guest reparents to it and a
+// global reaper looks tempting — but it would consume exit statuses belonging
+// to concurrent exec/pty calls, which use exec.Cmd.Wait (itself a targeted
+// wait4). The Go runtime and a hand-rolled reaper cannot both wait on the same
+// child: whichever gets there first, the other gets ECHILD and reports a
+// bogus failure for a command that succeeded.
+func (p *managedProc) reapAdopted() {
+	for {
+		var ws syscall.WaitStatus
+		_, err := syscall.Wait4(p.pid, &ws, 0, nil)
+		switch {
+		case err == syscall.EINTR:
+			continue
+		case err != nil:
+			// ECHILD: it exited and was reaped between the state file being
+			// written and this goroutine starting, so the status is gone. The
+			// process IS finished, which is the part callers must not miss;
+			// -1 says "terminated, code unknown" the same way a signal death
+			// does.
+			p.markExited(-1)
+			return
+		case ws.Exited():
+			p.markExited(ws.ExitStatus())
+			return
+		case ws.Signaled():
+			p.markExited(-1)
+			return
+		default:
+			// Stopped/continued. We did not ask for WUNTRACED/WCONTINUED so
+			// this should not happen; loop rather than report a false exit.
+			continue
+		}
+	}
+}
+
+// ───────────────────── vsock listener fd ─────────────────────
+
+// findVsockListenerFD locates the agent's listening AF_VSOCK socket by walking
+// /proc/self/fd and asking the kernel about each descriptor.
+//
+// WHY a scan rather than asking the listener: github.com/mdlayher/vsock's
+// Listener exposes neither File() nor SyscallConn() — the socket lives behind
+// two unexported fields — so there is no supported way to get the number out of
+// it. The kernel knows, though: SO_DOMAIN says AF_VSOCK and SO_ACCEPTCONN says
+// "this one is listening", and exactly one descriptor in this process matches
+// both (accepted connections have SO_ACCEPTCONN 0). That is also robust across
+// vsock library upgrades in a way that reflecting into its internals would not
+// be.
+func findVsockListenerFD() (int, error) {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return -1, err
+	}
+	for _, e := range entries {
+		fd, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		dom, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_DOMAIN)
+		if err != nil || dom != unix.AF_VSOCK {
+			continue
+		}
+		acc, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ACCEPTCONN)
+		if err != nil || acc == 0 {
+			continue
+		}
+		return fd, nil
+	}
+	return -1, fmt.Errorf("no listening AF_VSOCK socket in /proc/self/fd")
+}
+
+// adoptVsockListener wraps an inherited listening socket as a net.Listener.
+//
+// It cannot go through vsock.Listen (that would bind a second time) nor through
+// net.FileListener (Go's net package does not know AF_VSOCK and rejects the
+// address family). socket.New takes ownership of the raw descriptor, registers
+// it with the runtime poller and knows how to decode a struct sockaddr_vm from
+// accept(2) — everything below it is a thin net.Conn shim so the existing
+// accept loop and handle() do not change at all.
+func adoptVsockListener(fd int) (net.Listener, error) {
+	if err := setCloexec(fd, true); err != nil {
+		return nil, err
+	}
+	c, err := socket.New(fd, "vsock-listener")
+	if err != nil {
+		return nil, err
+	}
+	return &adoptedVsockListener{c: c}, nil
+}
+
+type adoptedVsockListener struct{ c *socket.Conn }
+
+func (l *adoptedVsockListener) Accept() (net.Conn, error) {
+	nc, sa, err := l.c.Accept(context.Background(), 0)
+	if err != nil {
+		return nil, err
+	}
+	return &adoptedVsockConn{c: nc, remote: vsockAddrOf(sa)}, nil
+}
+
+func (l *adoptedVsockListener) Close() error { return l.c.Close() }
+func (l *adoptedVsockListener) Addr() net.Addr {
+	return vsockAddr{cid: unix.VMADDR_CID_ANY, port: guestPort}
+}
+
+type adoptedVsockConn struct {
+	c      *socket.Conn
+	remote net.Addr
+}
+
+func (c *adoptedVsockConn) Read(b []byte) (int, error)  { return c.c.Read(b) }
+func (c *adoptedVsockConn) Write(b []byte) (int, error) { return c.c.Write(b) }
+func (c *adoptedVsockConn) Close() error                { return c.c.Close() }
+func (c *adoptedVsockConn) LocalAddr() net.Addr {
+	return vsockAddr{cid: unix.VMADDR_CID_ANY, port: guestPort}
+}
+func (c *adoptedVsockConn) RemoteAddr() net.Addr          { return c.remote }
+func (c *adoptedVsockConn) SetDeadline(t time.Time) error { return c.c.SetDeadline(t) }
+func (c *adoptedVsockConn) SetReadDeadline(t time.Time) error {
+	return c.c.SetReadDeadline(t)
+}
+func (c *adoptedVsockConn) SetWriteDeadline(t time.Time) error {
+	return c.c.SetWriteDeadline(t)
+}
+
+type vsockAddr struct {
+	cid  uint32
+	port uint32
+}
+
+func (a vsockAddr) Network() string { return "vsock" }
+func (a vsockAddr) String() string  { return fmt.Sprintf("vm(%d):%d", a.cid, a.port) }
+
+func vsockAddrOf(sa unix.Sockaddr) net.Addr {
+	if v, ok := sa.(*unix.SockaddrVM); ok {
+		return vsockAddr{cid: v.CID, port: v.Port}
+	}
+	return vsockAddr{}
+}
