@@ -612,6 +612,11 @@ func main() {
 	initObservability(agentVersion, hostID, region)
 	defer flushObservability()
 	defer guard("main")
+	// Let the CAS layer reach the same channel. It cannot import captureErr
+	// (cmd imports internal/cas, not the other way round), and the events it
+	// has to report — a chunk served out of the quarantine namespace — are
+	// fleet-wide facts about the control-plane sweep, not per-host noise.
+	cas.Report = captureErr
 	if heartbeatEnabled() {
 		log.Printf("[heartbeat] uptime heartbeat enabled (every ~%s)", heartbeatInterval)
 	} else {
