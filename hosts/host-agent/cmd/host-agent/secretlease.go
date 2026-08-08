@@ -96,6 +96,7 @@ import (
 
 	"golang.org/x/crypto/hkdf"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
 
@@ -2150,6 +2151,12 @@ func publishSecretsCapability() error {
 	body := map[string]any{
 		"ownedSandboxes": owned,
 		"secretsV":       advertisedSecretsV,
+		// This is a heartbeat like any other as far as the control plane is
+		// concerned, and every capability the CP REPLACES from the beat must be
+		// on it. hosts.cas_trash_v reads absent as 0, so a minimal beat that
+		// left this out would retract the quarantine-reader capability and
+		// close the chunk sweep's gate every time secrets are republished.
+		"casTrashV": cas.TrashWireVersion,
 	}
 	if err := postJSON("/internal/hosts/"+hostID+"/heartbeat", body, &resp); err != nil {
 		return err
