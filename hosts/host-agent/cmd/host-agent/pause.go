@@ -103,6 +103,131 @@ var chHasPrefaultLog = sync.OnceValue(func() bool {
 	return has
 })
 
+// prefaultWaitBudget is how long the snapshot-safety gate waits for CH's UFFD
+// background prefault to confirm before giving up and degrading to a disk-only
+// stop (which throws the guest's RAM away — see the gate in pauseAndSave).
+//
+// It used to be a flat 240 s, which is not a budget for a memory size; it is a
+// budget for ONE memory size. Prefault drains the snapshot's memory image page by
+// page through UFFDIO_COPY while the vCPUs run, and that rate is far below raw
+// disk: the numbers this gate was written against are 768 MiB in ~3-8 s and 8 GiB
+// in ~60-120 s — call it 70-140 MB/s — on hosts that sustain 300-400 MB/s of
+// sequential read (1.9 GB/s is burst only). Extrapolate to the largest size the
+// control plane will accept (ramMb maxes at 32768, apps/api/src/api/sandboxes.ts)
+// and 32 GiB of guest RAM needs 245-490 s. The flat 240 s sat BELOW even the
+// optimistic figure, so a 32 GiB box lost its RAM on every stop that followed a
+// resume, and a 16 GiB box (123-245 s) lost it about half the time — silently,
+// with the stop reporting success.
+//
+// So: a floor plus an allowance per GiB. 30 s/GiB is a floor rate of ~34 MB/s,
+// 2-4x slack under the measured range, because what is being tolerated is a host
+// that is also serving other guests' I/O — eight concurrent 8 GiB prefaults share
+// one disk. The 45 s floor covers pt-base-class boxes whose entire image is
+// smaller than a second of disk, and shrinks their worst case from 240 s to 67 s:
+// on those, the budget expiring means CH is stuck, and finding that out four
+// times faster is the whole benefit.
+//
+//	768 MiB → 67 s     8 GiB → 285 s     16 GiB → 525 s     32 GiB → 900 s (cap)
+//
+// THE CEILING IS A KNOB BECAUSE IT IS COUPLED TO THE CONTROL PLANE and cannot be
+// raised from here alone. sandbox.stop carries visibility_timeout_s=120
+// (apps/api/src/hostCommandPolicy.ts), so any wait longer than that gets the
+// command reaped as "in_progress past visibility_timeout, host-agent crash?"
+// while the host is still working; the host's real completion then lands on a
+// finished row and is dropped as a duplicate; and because the guest is still
+// ALIVE during this wait, the stuck-transition sweep pings it, sees 'alive', and
+// enqueues a SECOND sandbox.stop on top of the first. All of that is already true
+// of the 240 s being replaced — this widens a window rather than opening one —
+// but the paired change that makes it clean is lifting sandbox.stop's visibility
+// timeout above this ceiling, and until that ships an operator can hold the
+// ceiling down with PT_PREFAULT_WAIT_MAX_S.
+//
+// ramMb <= 0 means the size is unknown (a vmEntry rebuilt by recovery from a
+// stop-meta that predates the cpu/ram fields). Unknown gets the CEILING, never
+// the floor: guessing small is the guess that discards RAM.
+func prefaultWaitBudget(ramMb int) time.Duration {
+	ceiling := 900 * time.Second
+	if v := os.Getenv("PT_PREFAULT_WAIT_MAX_S"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			ceiling = time.Duration(n) * time.Second
+		}
+	}
+	if ramMb <= 0 {
+		return ceiling
+	}
+	d := 45*time.Second + time.Duration(ramMb)*30*time.Second/1024
+	if d > ceiling {
+		d = ceiling
+	}
+	return d
+}
+
+// ramMbFromStopMeta recovers the guest's memory size from the PRIOR stop-meta.
+// A vmEntry rebuilt by recovery can carry ramMb 0 (older entryFromDisk didn't
+// parse it out of CH info), and the prefault budget is a function of exactly that
+// number — the same fallback stopDiskOnly already does for the cgroup spec.
+func ramMbFromStopMeta(jailDir string) int {
+	b, err := os.ReadFile(filepath.Join(jailDir, "stop-snap", "stop-meta.json"))
+	if err != nil {
+		return 0
+	}
+	var prev stopSnapMeta
+	if json.Unmarshal(b, &prev) != nil {
+		return 0
+	}
+	return prev.RamMb
+}
+
+// prefaultUnpatchedOnce keeps the unpatched-CH report to one per process. That
+// condition is a property of the installed binary rather than of any sandbox: it
+// is true for every stop until someone replaces cloud-hypervisor, and an alert
+// that fires on every stop is an alert an operator mutes.
+var prefaultUnpatchedOnce sync.Once
+
+// reportPrefaultRAMLoss makes the RAM discard VISIBLE somewhere other than this
+// host's journal.
+//
+// This is the half the gate never had. stopDiskOnly logs, and its `reason` string
+// goes nowhere else: pauseAndSave returns only an error, the sandbox.stop handler
+// reports state='stopped' with no errorMessage on the success path, and the one
+// call that does reach the control plane — postSnapRefsCleared — nulls pointer
+// columns and carries no reason at all, so a stop that threw the guest's RAM away
+// is indistinguishable in the database from a warm fork's routine disk-only stop.
+// What the user sees is a clean stop followed by a start where every process in
+// the guest is gone; nothing anywhere said why.
+//
+// captureErr is the surface that exists TODAY and needs no control-plane change:
+// the same error tracker the agent already reports CH deaths and cgroup
+// degradation through. It is deliberately NOT wired into stopDiskOnly generally —
+// warm forks take that path by design on every stop and would drown the signal.
+//
+// A CP-VISIBLE record is still owed and cannot be written from here: host_events
+// is inserted control-plane-side and the host-agent has no ingest endpoint for
+// it, so surfacing this on the sandbox row or the incident timeline needs an
+// apps/api change to go with it.
+func reportPrefaultRAMLoss(sandboxID string, ramMb int, budget, waited time.Duration, capable bool) {
+	if !capable {
+		log.Printf("[host-agent] sandbox %s: DATA LOSS — guest RAM discarded on stop. %s carries no background-prefault marker, so an ondemand restore can NEVER be confirmed complete: every stop of a resumed sandbox on this host discards its memory and cold-boots on the next start.",
+			sandboxID, chBinary)
+		prefaultUnpatchedOnce.Do(func() {
+			captureErr(fmt.Errorf("cloud-hypervisor at %s has no background-prefault marker: every stop of a resumed sandbox on this host discards guest RAM", chBinary),
+				"prefault-gate", map[string]string{"host": hostID, "ch": chBinary, "cause": "unpatched-ch"})
+		})
+		return
+	}
+	log.Printf("[host-agent] sandbox %s: DATA LOSS — guest RAM discarded on stop. UFFD prefault unconfirmed after %s (budget %s for %d MB of guest RAM); the next start cold-boots and every process in the guest is gone.",
+		sandboxID, waited.Round(time.Second), budget, ramMb)
+	captureErr(fmt.Errorf("UFFD prefault unconfirmed after %s (budget %s, ram=%d MB) — guest RAM discarded, sandbox %s will cold-boot",
+		waited.Round(time.Second), budget, ramMb, sandboxID),
+		"prefault-gate", map[string]string{
+			"host":    hostID,
+			"sandbox": sandboxID,
+			"ram_mb":  strconv.Itoa(ramMb),
+			"budget":  budget.String(),
+			"cause":   "prefault-timeout",
+		})
+}
+
 type stopSnapMeta struct {
 	IP     string `json:"ip"`
 	Mac    string `json:"mac"`
@@ -367,18 +492,42 @@ func pauseAndSave(sandboxID string) error {
 	// degrade to the same disk-only stop the warm forks use. Worst case
 	// becomes a cold boot with data intact — never a braindead guest.
 	//
-	// Prefault timing for the confirmed path: 8 GiB takes ~60-120 s at
-	// typical disk-read rates; pt-base 768 MiB is ~3-8 s. 240 s is a
-	// generous ceiling (covers up to 16 GiB); past it we assume CH is
-	// stuck and degrade rather than gamble on the snapshot.
+	// How long to wait is a function of how much RAM there is to drain, not a
+	// constant — see prefaultWaitBudget for the rates and for why the ceiling is
+	// a knob. Degrading is still the fail-safe direction: a cold boot with the
+	// disk intact beats a memory image that restores a braindead guest. What is
+	// NOT acceptable is doing it quietly, so both unconfirmed outcomes now name
+	// the loss and report it off-host.
+	//
+	// The two outcomes are separated because an operator has to act differently
+	// on them. A timeout is a load/size problem on one sandbox. An unpatched CH
+	// is a host configuration problem that discards RAM on EVERY stop of EVERY
+	// resumed box, forever, and the old shared reason string made the two
+	// indistinguishable in the journal.
 	_, merr := os.Stat(ondemandMarkerPath(v.jailDir))
 	if v.resumedOndemand || merr == nil {
+		ramMb := v.ramMb
+		if ramMb <= 0 {
+			ramMb = ramMbFromStopMeta(v.jailDir)
+		}
+		budget := prefaultWaitBudget(ramMb)
+		capable := chHasPrefaultLog()
 		confirmed := false
-		if chHasPrefaultLog() {
-			confirmed = waitForUFFDPrefault(v.jailDir, 240*time.Second)
+		var waited time.Duration
+		if capable {
+			t0 := time.Now()
+			confirmed = waitForUFFDPrefault(v.jailDir, budget)
+			waited = time.Since(t0)
 		}
 		if !confirmed {
-			return stopDiskOnly(sandboxID, v, "ondemand restore, prefault unconfirmed; memory snap would be incomplete")
+			reportPrefaultRAMLoss(sandboxID, ramMb, budget, waited, capable)
+			if !capable {
+				return stopDiskOnly(sandboxID, v, fmt.Sprintf(
+					"ondemand restore but %s has no background-prefault marker; completion is unconfirmable — GUEST RAM DISCARDED, next start cold-boots", chBinary))
+			}
+			return stopDiskOnly(sandboxID, v, fmt.Sprintf(
+				"ondemand restore, prefault unconfirmed after %s of a %s budget (ram=%d MB); memory snap would be incomplete — GUEST RAM DISCARDED, next start cold-boots",
+				waited.Round(time.Second), budget, ramMb))
 		}
 	}
 
