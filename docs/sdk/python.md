@@ -156,6 +156,22 @@ Handles (`p_<hex>`) are minted per agent boot. They survive pause/resume for fre
 
 Offsets never advance implicitly: pass back the `stdout_offset` you were given, or two readers tailing one process steal each other's bytes. A non-zero `stdout_dropped` means the ring evicted output before your read reached it.
 
+#### How the process died
+
+A `Process` (after `refresh()`, `wait()`, `list()` or `get()`) carries `exit_code`, and a signal death additionally carries `exit_signal` — the number of the signal that ended it.
+
+```python
+p.wait()
+if p.exit_signal is not None:
+    print(f"killed by signal {p.exit_signal}")
+else:
+    print(f"exited {p.exit_code}")
+```
+
+`exit_signal` is set **only** for a signal death and is `None` otherwise. That is deliberate: 0 is not a signal a process can be killed by, so `None` and `0` would mean the same thing, and folding them keeps `exit_signal is not None` an honest test for "killed". It saves you reversing the 128+N arithmetic in `exit_code` — but the reason it exists is that the arithmetic is ambiguous. A process killed by SIGTERM and one that calls `exit(143)` both report `exit_code == 143`, and only `exit_signal` tells them apart. The wire field is `signal`; it is renamed here because `p.signal()` is the method that *sends* one, and this is the one that came back.
+
+`ProcessLogs` and the stream's `exit` frame declare the same field and pass it through, but the API does not populate it on those two paths today — after a stream ends, `refresh()` is where you find out how the process died.
+
 A guest too old for the managed-process verbs answers 409 `managed_procs_unsupported`. That is a template to rebuild rather than an outage, and `exec` is unaffected on the same box — branch on `e.code == "managed_procs_unsupported"`. See [managed processes](../processes.md).
 
 ### Files

@@ -127,6 +127,20 @@ Handles (`p_<hex>`) are minted per agent boot. They survive pause/resume for fre
 
 Offsets never advance implicitly: pass back the `stdout_offset` you were given, or two readers tailing one process steal each other's bytes. A non-zero `stdout_dropped` means the ring evicted output before your read reached it.
 
+### How the process died
+
+A record (`info()`, `wait()`, `list()`, `get()`) carries `exit_code`, and a signal death additionally carries `signal` — the number of the signal that ended it.
+
+```ts
+const rec = await p.wait();
+if (rec.signal !== undefined) console.log(`killed by signal ${rec.signal}`);
+else console.log(`exited ${rec.exit_code}`);
+```
+
+`signal` is present **only** for a signal death and absent otherwise. That is deliberate: 0 is not a signal a process can be killed by, so absent and `0` would mean the same thing, and omitting it keeps `signal !== undefined` an honest test for "killed". It saves you reversing the 128+N arithmetic in `exit_code` — but the reason it exists is that the arithmetic is ambiguous. A process killed by SIGTERM and one that calls `exit(143)` both report `exit_code: 143`, and only `signal` tells them apart. Do not confuse it with the `signal` in this SDK's option bags, which is an `AbortSignal` for cancelling the request.
+
+`ProcessLogs` and the stream's `exit` event declare the same field and pass it through, but the API does not populate it on those two paths today — after a stream ends, `info()` is where you find out how the process died.
+
 A guest too old for the managed-process verbs answers 409 `managed_procs_unsupported`. That is a template to rebuild rather than an outage, and `exec` is unaffected on the same box — `isManagedProcessesUnsupported(e)` is the check. See [managed processes](../processes.md).
 
 ## Work with files

@@ -17,6 +17,12 @@
 - Output is byte-exact: the SDK asks the API for base64 and decodes it, so `Uint8Array`
   payloads survive output that is not valid UTF-8, with a lossy `*_text` view alongside
   for the common case of printing a log.
+- **`signal` on a process record** — the number of the signal that killed the process,
+  present only for a signal death (0 is not a killable signal, so absent and 0 would
+  mean the same thing). It exists because `exit_code` alone is ambiguous: a SIGTERMed
+  process and one that calls `exit(143)` both report 143, and only `signal` separates
+  them. On `ManagedProcess`, `ProcessLogs` and the stream's `exit` event. Not to be
+  confused with the `AbortSignal` in the option bags.
 - `isManagedProcessesUnsupported(err)` — a guest whose in-VM agent predates the feature
   answers 409 `managed_procs_unsupported` on every verb; this identifies it so callers
   can rebuild the template or fall back to `exec()`.

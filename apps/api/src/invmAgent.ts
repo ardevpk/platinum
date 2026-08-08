@@ -346,6 +346,11 @@ export type ProcLogs = {
   running: boolean;
   exit_code: number;
   timed_out?: boolean;
+  /** The signal that killed the process, present ONLY for a signal death — 0 is
+   *  not a signal anything can be killed by, so absent and 0 would say the same
+   *  thing. It is what separates a SIGTERM from a program that genuinely called
+   *  exit(143), which `exit_code` alone cannot do because both are 143. */
+  signal?: number;
   error?: string;
 };
 
@@ -418,7 +423,7 @@ export async function procLogs(
     ok: boolean; stdout?: string; stderr?: string;
     stdout_offset?: number; stderr_offset?: number;
     stdout_dropped?: number; stderr_dropped?: number;
-    running?: boolean; exit_code?: number; timed_out?: boolean; error?: string;
+    running?: boolean; exit_code?: number; timed_out?: boolean; signal?: number; error?: string;
   }>(sandboxId, {
     op: 'proc_logs',
     handle,
@@ -450,6 +455,7 @@ export async function procLogs(
     running: r.running ?? false,
     exit_code: r.exit_code ?? 0,
     ...(r.timed_out !== undefined ? { timed_out: r.timed_out } : {}),
+    ...(r.signal !== undefined ? { signal: r.signal } : {}),
   };
 }
 

@@ -61,6 +61,23 @@ export interface ManagedProcess {
   started_at: number;
   running: boolean;
   exit_code: number;
+  /** WHICH signal killed the process — the wire field `signal`, NOT an
+   *  `AbortSignal` (the `signal` in this SDK's option bags is that other thing;
+   *  this one is a number, and it is a result, never a request).
+   *
+   *  PRESENT ONLY FOR A SIGNAL DEATH, absent otherwise. That is not laziness
+   *  about defaults: 0 is not a signal any process can be killed by, so absent
+   *  and 0 would mean the same thing, and omitting it loses nothing while
+   *  keeping `signal !== undefined` an honest test for "killed".
+   *
+   *  It saves you reversing the 128+N arithmetic in `exit_code` — but the real
+   *  reason it exists is that the arithmetic is AMBIGUOUS. A process that calls
+   *  `exit(143)` and a process killed by SIGTERM both report `exit_code: 143`,
+   *  and only this field tells them apart:
+   *
+   *      p.exit_code === 143 && p.signal === 15        // SIGTERMed
+   *      p.exit_code === 143 && p.signal === undefined // it chose to exit 143 */
+  signal?: number;
   /** Unix seconds; 0 while running. */
   exited_at: number;
   pty: boolean;
@@ -101,6 +118,21 @@ export interface ProcessLogs {
   stderr_dropped: number;
   running: boolean;
   exit_code: number;
+  /** WHICH signal killed the process, present only for a signal death — the
+   *  same field, with the same contract, as `ManagedProcess.signal` (a number
+   *  off the wire, not an `AbortSignal`). Absent for a normal exit, because 0
+   *  is not a signal a process can be killed by, so absent and 0 would mean the
+   *  same thing.
+   *
+   *  It is here so a caller tailing a log does not have to fetch the record to
+   *  learn that `exit_code: 143` was a SIGTERM rather than a deliberate
+   *  `exit(143)` — the two are indistinguishable from the code alone.
+   *
+   *  NOTE: the API's /logs reply does not forward it yet (it projects a fixed
+   *  field list that predates the guest's `signal`), so today this is always
+   *  absent here and `info()` is where the answer lives. Declared and carried
+   *  through regardless, so the day it is forwarded no client needs changing. */
+  signal?: number;
   timed_out?: boolean;
 }
 
@@ -119,8 +151,20 @@ export type ProcessStreamEvent =
    *  log together. */
   | { type: 'gap'; stream: 'stdout' | 'stderr'; dropped: number; offset: number }
   /** The process exited AND its buffers were drained. Terminal — the iterator
-   *  returns after this. */
-  | { type: 'exit'; exit_code: number; timed_out?: boolean; stdout_offset: number; stderr_offset: number }
+   *  returns after this.
+   *
+   *  `signal` is the number of the signal that killed it and is present ONLY
+   *  for a signal death (absent otherwise — 0 is not a signal a process can be
+   *  killed by, so absent and 0 would mean the same thing). It is what tells a
+   *  tail that `exit_code: 143` was a SIGTERM and not a program that chose to
+   *  `exit(143)`; the code alone cannot say. Not to be confused with the
+   *  `AbortSignal` passed in `ProcessStreamOptions.signal` — this one is a
+   *  number, and it is an outcome rather than a control.
+   *
+   *  Same caveat as ProcessLogs.signal: the API's `exit` frame does not carry
+   *  it yet, so a stream that ends is still one `info()` away from knowing how.
+   *  Carried through here so that stops being true without an SDK release. */
+  | { type: 'exit'; exit_code: number; signal?: number; timed_out?: boolean; stdout_offset: number; stderr_offset: number }
   /** The SDK lost the connection (or the server's per-connection cap expired)
    *  and is resuming from these offsets. No bytes are lost across it: the
    *  reconnect asks for exactly the next byte. */
@@ -306,6 +350,14 @@ function toManagedProcess(raw: unknown): ManagedProcess {
     started_at: num(r.started_at),
     running:    r.running === true,
     exit_code:  num(r.exit_code),
+    // Kept out of the object entirely unless the process died of a signal. The
+    // guest omits the field for every other death (0 is not a killable signal,
+    // so absent and 0 say the same thing) and a `signal: 0` invented here would
+    // make `if (p.signal !== undefined)` true for every normal exit — turning
+    // the one field that distinguishes SIGTERM from `exit(143)` into noise. A
+    // literal 0 arriving from an old CP or a proxy is normalized back to absent
+    // for the same reason.
+    ...(num(r.signal) > 0 ? { signal: num(r.signal) } : {}),
     exited_at:  num(r.exited_at),
     pty:        r.pty === true,
     timed_out:  r.timed_out === true,
@@ -514,6 +566,9 @@ export class ProcessHandle {
       stderr_dropped: num(r?.stderr_dropped),
       running:        r?.running === true,
       exit_code:      num(r?.exit_code),
+      // Same omit-unless-signalled rule as toManagedProcess: a synthesized 0
+      // would read as "killed by signal 0", which is not a thing.
+      ...(num(r?.signal) > 0 ? { signal: num(r?.signal) } : {}),
       ...(r?.timed_out !== undefined ? { timed_out: r.timed_out === true } : {}),
     };
   }
@@ -720,6 +775,8 @@ export class ProcessHandle {
             yield {
               type: 'exit',
               exit_code: num(frame.data?.exit_code),
+              // Omitted unless the process was signalled — see ManagedProcess.
+              ...(num(frame.data?.signal) > 0 ? { signal: num(frame.data.signal) } : {}),
               ...(frame.data?.timed_out !== undefined ? { timed_out: frame.data.timed_out === true } : {}),
               stdout_offset: stdoutOffset,
               stderr_offset: stderrOffset,

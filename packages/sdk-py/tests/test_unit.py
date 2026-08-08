@@ -1135,6 +1135,101 @@ def test_process_wait_timeout_leaves_it_running():
     assert p.running is True
 
 
+# ── a signal death vs a deliberate exit(143) ───────────────────────────────
+#
+# The guest reports a signal death as BOTH exit_code 128+N and an explicit
+# `signal: N`, and the SDK used to drop the second half — the half that carries
+# the answer, because 128+N is ambiguous: a SIGTERMed process and one that
+# called exit(143) report the identical code.
+
+SIGTERMED = {**RECORD, "running": False, "exit_code": 143, "signal": 15,
+             "exited_at": 1754650009}
+CHOSE_143 = {**RECORD, "running": False, "exit_code": 143, "exited_at": 1754650009}
+
+
+def test_process_record_surfaces_the_signal_that_killed_it():
+    p = Process(make_client(lambda req: httpx.Response(200, json=SIGTERMED)),
+                "sbx_1", RECORD).refresh()
+    assert p.exit_code == 143 and p.exit_signal == 15
+    # the repr says "killed", because "exited(143)" is the ambiguous half
+    assert "signal 15" in repr(p)
+
+
+def test_process_normal_exit_carries_no_signal():
+    p = Process(make_client(lambda req: httpx.Response(
+        200, json={**RECORD, "running": False, "exit_code": 0})), "sbx_1", RECORD).refresh()
+    # None, not 0: nothing can be killed by signal 0, so a zero here would make
+    # `exit_signal is not None` true for every clean exit there has ever been.
+    assert p.exit_code == 0 and p.exit_signal is None
+
+
+def test_process_exit_143_is_distinguishable_from_a_sigterm():
+    killed = Process(make_client(lambda req: httpx.Response(200, json=SIGTERMED)),
+                     "sbx_1", RECORD).refresh()
+    chose = Process(make_client(lambda req: httpx.Response(200, json=CHOSE_143)),
+                    "sbx_1", RECORD).refresh()
+    # identical codes — only exit_signal separates the two deaths
+    assert killed.exit_code == chose.exit_code == 143
+    assert killed.exit_signal == 15 and chose.exit_signal is None
+
+
+def test_process_refresh_clears_a_stale_signal():
+    """A handle that was killed and is then looked at again after a record that
+    says otherwise must not keep reporting the kill."""
+    records = [SIGTERMED, {**RECORD, "running": False, "exit_code": 0}]
+    p = Process(make_client(lambda req: httpx.Response(200, json=records.pop(0))),
+                "sbx_1", RECORD)
+    assert p.refresh().exit_signal == 15
+    assert p.refresh().exit_signal is None
+
+
+def test_process_logs_carry_the_signal():
+    logs = Process(make_client(lambda req: httpx.Response(200, json={
+        "stdout": "bye\n", "stderr": "", "encoding": "utf8", "stdout_offset": 4,
+        "stderr_offset": 0, "stdout_dropped": 0, "stderr_dropped": 0,
+        "running": False, "exit_code": 143, "signal": 15})), "sbx_1", RECORD).logs()
+    assert logs.exit_code == 143 and logs.exit_signal == 15
+
+
+def test_process_stream_exit_event_carries_the_signal():
+    def killed(req):
+        return httpx.Response(200, content=sse(
+            ("exit", {"type": "exit", "exit_code": 143, "signal": 15,
+                      "stdout_offset": 0, "stderr_offset": 0})))
+
+    def chose(req):
+        return httpx.Response(200, content=sse(
+            ("exit", {"type": "exit", "exit_code": 143,
+                      "stdout_offset": 0, "stderr_offset": 0})))
+
+    ev = list(Process(make_client(killed), "sbx_1", RECORD).stream())[-1]
+    assert (ev.type, ev.exit_code, ev.exit_signal) == ("exit", 143, 15)
+    ev2 = list(Process(make_client(chose), "sbx_1", RECORD).stream())[-1]
+    assert (ev2.type, ev2.exit_code, ev2.exit_signal) == ("exit", 143, None)
+
+
+def test_async_process_reports_the_signal_identically():
+    """aio is a mirror, not a re-implementation — the record projection and the
+    stream decision table are shared, and this is the assertion that says so."""
+    async def main():
+        def handler(req):
+            if req.url.path.endswith("/stream"):
+                return httpx.Response(200, content=sse(
+                    ("exit", {"type": "exit", "exit_code": 143, "signal": 15,
+                              "stdout_offset": 0, "stderr_offset": 0})))
+            return httpx.Response(200, json=SIGTERMED)
+
+        async with make_async_client(handler) as adn:
+            p = await AsyncProcess(adn, "sbx_1", RECORD).refresh()
+            evs = [e async for e in p.stream()]
+        return p, evs
+
+    p, evs = run(main())
+    assert (p.exit_code, p.exit_signal) == (143, 15)
+    assert "signal 15" in repr(p)
+    assert (evs[-1].exit_code, evs[-1].exit_signal) == (143, 15)
+
+
 def test_process_stream_yields_chunks_then_exit():
     body = sse(("stdout", {"type": "stdout", "data": "hi\n", "encoding": "utf8", "offset": 3}),
                ("stderr", {"type": "stderr", "data": "e\n", "encoding": "utf8", "offset": 2}),

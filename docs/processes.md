@@ -51,6 +51,23 @@ curl "$PT_API_URL/v1/sandboxes/$ID/processes" -H "Authorization: Bearer $PT_TOKE
 
 `exit_code` means nothing while `running` is true. `stdout_len` and `stderr_len` are lifetime byte counts, so they keep growing past the buffer size.
 
+### How the process died
+
+A process killed by a signal reports **both** `exit_code: 128+N` and an explicit `signal: N`:
+
+```json
+{"handle": "p_a1b2...", "running": false, "exit_code": 143, "signal": 15, "exited_at": 1754650009}
+```
+
+`signal` appears **only** for a signal death, and is absent otherwise. Absent and `0` would mean the same thing — 0 is not a signal any process can be killed by — so omitting it loses nothing and keeps "is `signal` there?" a straight answer to "was it killed?".
+
+> **`exit_code` alone cannot tell you how a process died.** A process killed by
+> SIGTERM and a process that called `exit(143)` both report `exit_code: 143`.
+> `signal` is the field that separates them, and that is why it exists — saving
+> you the 128+N arithmetic is the smaller half of it.
+
+The two record routes above carry it. The `/logs` reply and the stream's `exit` event do not: they report `exit_code` only, so read the record when you need to know which signal ended the process.
+
 `GET /v1/sandboxes/:id/processes/:handle` returns one record. Add `?wait_ms=N` to block server-side until the process exits or `N` ms pass (max `300000`). That reply carries `wait_timed_out`: `true` means *the wait* gave up and the process is still running. The record's own `timed_out` means *the process* hit its `timeout_ms` and was killed. They are different fields on purpose.
 
 ```curl
@@ -108,7 +125,7 @@ data: {"type":"exit","exit_code":0,"stdout_offset":12,"stderr_offset":0}
 | Event | Meaning |
 |---|---|
 | `stdout`, `stderr` | A chunk. `offset` is the absolute offset of the byte *after* it, so it is exactly what you hand to `/logs?stdout_offset=` to resume. `dropped` appears when bytes were evicted. |
-| `exit` | The process exited and both streams are drained. The stream ends. |
+| `exit` | The process exited and both streams are drained. The stream ends. Carries `exit_code`, not `signal` — fetch the record to learn whether a signal ended it. |
 | `error` | Contact with the in-VM agent was lost. The stream ends. |
 | `end` | The duration cap was reached. `reason` says why. Reconnect from the offsets it reports. |
 | `: keepalive` | A comment, roughly every 15 s while idle, so proxies do not time the connection out. |

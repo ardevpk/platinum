@@ -3060,6 +3060,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       running: r.running,
       exit_code: r.exit_code,
       ...(r.timed_out !== undefined ? { timed_out: r.timed_out } : {}),
+      // Only on a signal death. The record routes already carry this; omitting
+      // it here made the same process look like a plain exit(143) depending on
+      // which endpoint you asked, which is exactly the ambiguity the guest
+      // added the field to remove.
+      ...(r.signal !== undefined ? { signal: r.signal } : {}),
     });
   })
 
@@ -3283,6 +3288,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const running = poll.running;
         const exitCode = poll.exit_code;
         const procTimedOut = poll.timed_out;
+        const procSignal = poll.signal;
         poll = null;
 
         // Exit only once the buffers are drained. Checking `running` alone would
@@ -3292,6 +3298,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           await emit('exit', {
             type: 'exit', exit_code: exitCode,
             ...(procTimedOut !== undefined ? { timed_out: procTimedOut } : {}),
+            // A streaming caller sees only this frame, so leaving the signal out
+            // meant the one client that never polls the record routes was the
+            // one client that could not tell a kill from an exit(143).
+            ...(procSignal !== undefined ? { signal: procSignal } : {}),
             stdout_offset: stdoutOffset, stderr_offset: stderrOffset,
           });
           return;

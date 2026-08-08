@@ -24,6 +24,12 @@
     the server sent, spending no retry budget — tailing a multi-hour build is one
     `for` loop. `exit` is the only terminal event; the server's `end` frame no longer
     reaches the caller.
+  - **`exit_signal`** — which signal killed the process, on `Process`/`AsyncProcess`,
+    `ProcessLogs` and the stream's `exit` frame. `None` unless the process was
+    signal-terminated (0 is not a killable signal, so `None` and 0 would mean the same
+    thing). It exists because `exit_code` alone is ambiguous: a SIGTERMed process and
+    one that calls `exit(143)` both report 143, and only `exit_signal` separates them.
+    Named apart from the `signal()` method, which sends one.
   - A guest whose agent predates the feature answers 409 `managed_procs_unsupported`;
     `exec` is unaffected on such a sandbox.
 

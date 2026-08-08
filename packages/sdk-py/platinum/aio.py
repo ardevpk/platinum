@@ -824,8 +824,9 @@ class _AsyncSandboxSecrets:
 # Async twin of the sync ``Process`` / ``_SandboxProcesses``. Same routes, same
 # bodies, same offset semantics — the only differences are ``await`` and
 # ``async for``. Every wire-shape decision (what an offset means, when
-# ``exit_code`` is None, how bytes vs text are encoded) lives in the shared
-# helpers imported at the top of this module, so the two clients cannot drift.
+# ``exit_code`` is None, when ``exit_signal`` is set, how bytes vs text are
+# encoded) lives in the shared helpers imported at the top of this module, so
+# the two clients cannot drift.
 
 
 class AsyncProcess:
@@ -842,6 +843,9 @@ class AsyncProcess:
         self.pty: bool = False
         self.running: bool = True
         self.exit_code: Optional[int] = None
+        #: WHICH signal killed it, None unless one did — named apart from the
+        #: ``signal()`` method, which sends one. See ``platinum.Process``.
+        self.exit_signal: Optional[int] = None
         self.started_at: Optional[int] = None
         self.exited_at: Optional[int] = None
         self.timed_out: bool = False
@@ -851,7 +855,11 @@ class AsyncProcess:
         _apply_proc_record(self, raw)
 
     def __repr__(self) -> str:
-        state = "running" if self.running else f"exited({self.exit_code})"
+        # Same shape as the sync handle: a signalled process is reported as
+        # killed, because `exited(143)` cannot say whether it chose to.
+        state = ("running" if self.running
+                 else f"killed(signal {self.exit_signal})" if self.exit_signal is not None
+                 else f"exited({self.exit_code})")
         return f"<AsyncProcess {self.handle} pid={self.pid} {state}>"
 
     @property

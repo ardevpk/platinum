@@ -1334,6 +1334,19 @@ class ProcessLogs:
     stderr_dropped: int
     running: bool
     exit_code: Optional[int] = None
+    # WHICH signal killed the process — the wire's ``signal``, renamed here
+    # because ``Process.signal()`` is the method that SENDS one and this is the
+    # one that came back. None unless the process was signal-terminated: see
+    # _exit_signal for why absent and 0 are the same answer, and why
+    # ``exit_signal is not None`` is the only way to tell a SIGTERM apart from a
+    # program that deliberately called ``exit(143)``.
+    #
+    # NOTE: the API's /logs reply does not forward the field yet — it projects a
+    # fixed field list that predates the guest's ``signal`` — so today this is
+    # always None here and ``Process.refresh()`` is where the answer lives. Read
+    # and carried through regardless, so the day it is forwarded nothing here
+    # has to change.
+    exit_signal: Optional[int] = None
     encoding: str = "utf8"
     # The PROCESS hit its own deadline and was killed. Distinct from a wait that
     # timed out (``Process.wait``), which says nothing about the process.
@@ -1364,6 +1377,14 @@ class ProcessEvent:
     continuation that cost no retry budget (the duration cap) and 1, 2, 3… for
     consecutive genuine failures.
 
+    On an ``exit`` frame, ``exit_signal`` is the signal that killed the process
+    and is set ONLY for a signal death. It is what lets a tail report "SIGTERM"
+    instead of "143" — and, more to the point, tell that death apart from a
+    program that deliberately called ``exit(143)``, which reports the identical
+    ``exit_code``. (The API's ``exit`` frame does not carry it yet, so a stream
+    that ends is still one ``refresh()`` away from knowing how — the field is
+    read here so that stops being true without an SDK release.)
+
     The server's own ``end`` frame never reaches the caller: it means "this
     CONNECTION is over", not "this process is over", and treating it as terminal
     is what used to stop a tail dead every 30 minutes.
@@ -1375,6 +1396,9 @@ class ProcessEvent:
     offset: int = 0
     dropped: int = 0
     exit_code: Optional[int] = None
+    #: ``exit`` only: WHICH signal ended it, None when nothing did — see
+    #: _exit_signal for why absent and 0 are one answer.
+    exit_signal: Optional[int] = None
     timed_out: Optional[bool] = None
     reason: Optional[str] = None
     stdout_offset: Optional[int] = None
@@ -1503,6 +1527,30 @@ class _ProcChunkDecoder:
         return cast(str, self._decoder(stream).decode(data))
 
 
+def _exit_signal(raw: Any) -> Optional[int]:
+    """The wire's ``signal`` — which signal ended the process — or None.
+
+    Renamed to ``exit_signal`` everywhere it lands, because ``Process.signal()``
+    is the method that SENDS a signal and an attribute of that name would shadow
+    it on every handle. This one is an outcome, never a request.
+
+    A MISSING field and a literal 0 both become None. The guest omits ``signal``
+    unless the process was signal-terminated, and 0 is not a signal a process can
+    be killed by, so absent and 0 are the same answer — folding them into one
+    value is what makes ``exit_signal is not None`` an honest "was it killed?".
+
+    It exists so a caller need not reverse the 128+N arithmetic in ``exit_code``
+    — but the reason it has to exist is that the arithmetic is AMBIGUOUS: a
+    process killed by SIGTERM and one that called ``exit(143)`` both report
+    ``exit_code == 143``, and only this field separates them.
+    """
+    # bool first: True is an int in Python, and a proxy that coerced the field
+    # would otherwise be read as "killed by signal 1" (SIGHUP).
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    return raw or None
+
+
 def _to_process_logs(raw: Any, text: bool = True) -> ProcessLogs:
     r = raw if isinstance(raw, dict) else {}
     # Trust the reply's own `encoding` rather than what we asked for: it is what
@@ -1525,6 +1573,7 @@ def _to_process_logs(raw: Any, text: bool = True) -> ProcessLogs:
         # exit_code is meaningless while the process runs (the guest sends 0),
         # so it is None there rather than a zero a caller would read as success.
         exit_code=None if r.get("running") is True else int(r.get("exit_code") or 0),
+        exit_signal=None if r.get("running") is True else _exit_signal(r.get("signal")),
         encoding=encoding,
         timed_out=r.get("timed_out") if isinstance(r.get("timed_out"), bool) else None,
     )
@@ -1586,6 +1635,7 @@ def _to_process_event(event: str, data: str) -> Optional[ProcessEvent]:
     return ProcessEvent(
         type=event,
         exit_code=payload.get("exit_code") if isinstance(payload.get("exit_code"), int) else None,
+        exit_signal=_exit_signal(payload.get("signal")),
         timed_out=payload.get("timed_out") if isinstance(payload.get("timed_out"), bool) else None,
         reason=payload.get("reason") if isinstance(payload.get("reason"), str) else None,
         stdout_offset=payload.get("stdout_offset") if isinstance(payload.get("stdout_offset"), int) else None,
@@ -1630,6 +1680,11 @@ def _apply_proc_record(proc: Any, raw: Any) -> None:
     if isinstance(r.get("running"), bool):
         proc.running = r["running"]
         proc.exit_code = None if r["running"] else int(r.get("exit_code") or 0)
+        # Assigned in the same breath as exit_code, and always — a record that
+        # says the process is running, or one for a normal exit, has to CLEAR a
+        # signal an earlier record left on the handle, or a refreshed handle
+        # would keep reporting a kill that is no longer what happened.
+        proc.exit_signal = None if r["running"] else _exit_signal(r.get("signal"))
     if isinstance(r.get("started_at"), int):
         proc.started_at = r["started_at"]
     if isinstance(r.get("exited_at"), int):
@@ -1833,6 +1888,12 @@ class Process:
         self.running: bool = True
         #: None while running: the guest's record carries a placeholder 0 there.
         self.exit_code: Optional[int] = None
+        #: WHICH signal killed it, None unless one did. Named apart from the
+        #: ``signal()`` METHOD below, which sends one — this is the answer, not
+        #: the request. It is the only way to tell a SIGTERM (``exit_code`` 143,
+        #: ``exit_signal`` 15) from a program that called ``exit(143)`` itself
+        #: (``exit_code`` 143, ``exit_signal`` None).
+        self.exit_signal: Optional[int] = None
         self.started_at: Optional[int] = None
         self.exited_at: Optional[int] = None
         #: The PROCESS hit its own ``timeout_ms`` deadline and was SIGKILLed.
@@ -1844,7 +1905,11 @@ class Process:
         _apply_proc_record(self, raw)
 
     def __repr__(self) -> str:
-        state = "running" if self.running else f"exited({self.exit_code})"
+        # A signalled process reads as `killed(SIGTERM)` rather than
+        # `exited(143)`: the code alone is the ambiguous half of the answer.
+        state = ("running" if self.running
+                 else f"killed(signal {self.exit_signal})" if self.exit_signal is not None
+                 else f"exited({self.exit_code})")
         return f"<Process {self.handle} pid={self.pid} {state}>"
 
     @property

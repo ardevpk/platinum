@@ -296,6 +296,89 @@ describe('process.wait', () => {
   });
 });
 
+// The guest reports a signal death as BOTH exit_code 128+N and an explicit
+// `signal: N`, and the SDK used to drop the second half — which is the half
+// that carries the answer, because 128+N is ambiguous: `exit(143)` and a
+// SIGTERM are the same exit_code and only `signal` separates them.
+describe('signal deaths', () => {
+  const SIGTERMED = { ...PROC, running: false, exit_code: 143, signal: 15, exited_at: 1754650100 };
+  const CHOSE_143 = { ...PROC, running: false, exit_code: 143, exited_at: 1754650100 };
+
+  test('a signal death surfaces which signal it was', async () => {
+    const { sbx } = sandbox(() => json(200, SIGTERMED));
+    const rec = await new ProcessHandle(sbx.client, 'sbx_1', PROC.handle).info();
+    expect(rec.exit_code).toBe(143);
+    expect(rec.signal).toBe(15);
+  });
+
+  test('a normal exit does not carry signal at all', async () => {
+    const { sbx } = sandbox(() => json(200, { ...PROC, running: false, exit_code: 0, exited_at: 1754650100 }));
+    const rec = await new ProcessHandle(sbx.client, 'sbx_1', PROC.handle).info();
+    // Absent, not 0: 0 is not a signal anything can be killed by, so a zero here
+    // would make `rec.signal !== undefined` true for every process that ever
+    // exited cleanly.
+    expect(rec.signal).toBeUndefined();
+    expect('signal' in rec).toBe(false);
+  });
+
+  test('a real exit(143) is distinguishable from a SIGTERM', async () => {
+    const a = sandbox(() => json(200, SIGTERMED));
+    const b = sandbox(() => json(200, CHOSE_143));
+    const killed = await new ProcessHandle(a.sbx.client, 'sbx_1', PROC.handle).wait();
+    const chose = await new ProcessHandle(b.sbx.client, 'sbx_1', PROC.handle).wait();
+    // The exit codes are IDENTICAL — this is the case the arithmetic cannot
+    // resolve, and the only thing separating a SIGTERM from a program that
+    // chose to exit 143 is the presence of `signal`.
+    expect(killed.exit_code).toBe(chose.exit_code);
+    expect(killed.signal).toBe(15);
+    expect(chose.signal).toBeUndefined();
+  });
+
+  test('an explicit signal: 0 from the wire is normalized back to absent', async () => {
+    const { sbx } = sandbox(() => json(200, { ...PROC, running: false, exit_code: 0, signal: 0 }));
+    const rec = await new ProcessHandle(sbx.client, 'sbx_1', PROC.handle).info();
+    expect('signal' in rec).toBe(false);
+  });
+
+  test('list() carries signal per record, and only where there was one', async () => {
+    const { sbx } = sandbox(() => json(200, { procs: [SIGTERMED, CHOSE_143] }));
+    const [killed, chose] = await sbx.process.list();
+    expect([killed.exit_code, killed.signal]).toEqual([143, 15]);
+    expect(chose.exit_code).toBe(143);
+    expect(chose.signal).toBeUndefined();
+  });
+
+  test('logs() carries signal when the reply has one', async () => {
+    const { sbx } = sandbox(() => json(200, {
+      handle: PROC.handle, stdout: b64('bye\n'), stderr: '', encoding: 'base64',
+      stdout_offset: 4, stderr_offset: 0, stdout_dropped: 0, stderr_dropped: 0,
+      running: false, exit_code: 143, signal: 15,
+    }));
+    const l = await new ProcessHandle(sbx.client, 'sbx_1', PROC.handle).logs();
+    expect(l.exit_code).toBe(143);
+    expect(l.signal).toBe(15);
+  });
+
+  test('the stream exit event carries signal, and omits it for a plain exit', async () => {
+    const killedSse = () => sse(frame('exit', {
+      type: 'exit', exit_code: 143, signal: 15, stdout_offset: 0, stderr_offset: 0,
+    }));
+    const { sbx } = sandbox(() => killedSse());
+    const evs = await collect(new ProcessHandle(sbx.client, 'sbx_1', PROC.handle).stream());
+    expect(evs[0]).toEqual({
+      type: 'exit', exit_code: 143, signal: 15, stdout_offset: 0, stderr_offset: 0,
+    });
+
+    const plain = sandbox(() => sse(frame('exit', {
+      type: 'exit', exit_code: 143, stdout_offset: 0, stderr_offset: 0,
+    })));
+    const evs2 = await collect(new ProcessHandle(plain.sbx.client, 'sbx_1', PROC.handle).stream());
+    expect(evs2[0]).toEqual({
+      type: 'exit', exit_code: 143, stdout_offset: 0, stderr_offset: 0,
+    });
+  });
+});
+
 describe('process.stream', () => {
   test('parses SSE into decoded chunks and terminates on exit', async () => {
     const { sbx, calls } = sandbox(() => sse(
