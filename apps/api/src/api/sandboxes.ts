@@ -46,6 +46,7 @@ import { sweepFailedSandboxes } from '../sweepFailed';
 import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
 import { enqueueHostCommand } from '../hostCommandPolicy';
+import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { wakeHost } from '../commandWake';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
@@ -452,6 +453,12 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
   { ok: true; wire: NetworkPolicy; warning?: string } | { ok: false; response: Response }
 > {
   const auth = c.get('auth');
+  // Capped concurrency, wrapping the WHOLE entry. This transaction stays open
+  // across a host round trip AND asks the pool for a second connection from
+  // inside itself (the enqueue below), so enough concurrent applies deadlock the
+  // request pool outright. See policyApplyGate.ts.
+  try {
+    return await withPolicyApplySlot(async () => {
   // A lost race for the per-sandbox serializer is a 409, not a 500: the caller
   // did nothing wrong and the operation is safe to repeat.
   return db.transaction(async (tx): Promise<
@@ -537,6 +544,16 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
     }
     throw e;
   });
+    });
+  } catch (e: any) {
+    // Shed, with the same shape and status the per-sandbox lock already uses, so
+    // a caller needs no new branch: both mean "busy, retry", and the operation
+    // is safe to repeat.
+    if (e instanceof PolicyApplyBusyError) {
+      return { ok: false as const, response: c.json({ error: e.message, code: e.code }, 409) };
+    }
+    throw e;
+  }
 }
 
 // Shell-escape a string into single-quoted bash form. Used by /files/find,
@@ -3935,7 +3952,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const newId = `sbx_${ulid()}`;
     // Reserve capacity atomically BEFORE inserting the row — fail-closed so a
     // clone (or a fork loop) can't overcommit the source host into OOM.
-    const ok = await reserveCapacity(sbx.hostId!, { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb });
+    const ok = await reserveCapacity(sbx.hostId!, {
+      cpu: sbx.cpu,
+      ramMb: sbx.ramMb,
+      diskGb: sbx.diskGb,
+      newPlacement: true,
+    });
     if (!ok) return c.json({ error: 'host saturated — cannot place clone', code: 'capacity' }, 503);
     // Re-roll the vsock cid if a concurrent same-host placement grabbed it
     // between allocVsockCid's probe and this insert (else a 23505 → 500).
@@ -4043,7 +4065,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Reserve capacity fail-closed before placing the fork. Snapshot above is
     // already taken; a 503 here leaves the user a usable snapshot to clone later
     // rather than overcommitting the host into OOM.
-    const ok = await reserveCapacity(sbx.hostId!, { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb });
+    const ok = await reserveCapacity(sbx.hostId!, {
+      cpu: sbx.cpu,
+      ramMb: sbx.ramMb,
+      diskGb: sbx.diskGb,
+      newPlacement: true,
+    });
     if (!ok) return c.json({ error: 'host saturated — cannot place fork', code: 'capacity', snapshot_id: snapId }, 503);
     // Re-roll the vsock cid on a concurrent same-host collision (else 23505 → 500).
     const newCid = await writeWithVsockCid(sbx.hostId!, (cid) => db.insert(sandboxes).values({
