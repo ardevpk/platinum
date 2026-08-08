@@ -26,6 +26,18 @@ func fakeS3(t *testing.T, objectsIn map[string]bool, getStatus map[string]int) *
 		if r.Method == http.MethodGet && q.Get("list-type") == "2" {
 			prefix := q.Get("prefix")
 			var contents string
+			// A non-recursive LIST (delimiter set) gets COMMON PREFIXES back,
+			// not objects — chunks are sharded two hex chars deep. Answering
+			// faithfully is what makes a regression to non-recursive fail here
+			// instead of only against a real bucket.
+			if q.Get("delimiter") != "" {
+				w.Header().Set("Content-Type", "application/xml")
+				fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>`+
+					`<ListBucketResult><Name>probe-bucket</Name><Prefix>%s</Prefix>`+
+					`<KeyCount>1</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated>`+
+					`<CommonPrefixes><Prefix>%sab/</Prefix></CommonPrefixes></ListBucketResult>`, prefix, prefix)
+				return
+			}
 			if objectsIn[prefix] {
 				contents = fmt.Sprintf(
 					`<Contents><Key>%sab/abc</Key><Size>1024</Size>`+
