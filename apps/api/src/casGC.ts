@@ -658,6 +658,20 @@ function reportAbort(reason: string | undefined): void {
     console.log(`[cas-gc-s3] sweep skipped: ${why}`);
     return;
   }
+  // Separate fingerprint for the gate, because it is a different job. A gated
+  // sweep is waiting on a host roll somebody can finish this afternoon; an
+  // aborted one is a broken credential or a bad manifest row. capabilityLost's
+  // `what` is the alert's identity, so folding them together would bury the
+  // actionable one under the recurring one.
+  if (why.startsWith('quarantine gate closed')) {
+    capabilityLost('cas.gc.gated',
+      `the S3 chunk sweep is holding off because the fleet cannot read the quarantine namespace: `
+      + `${why}. Nothing is being reclaimed until those hosts run an agent whose materializer falls `
+      + 'back to chunks-trash/ — sweeping first would make a misjudged chunk unrecoverable on exactly '
+      + 'those hosts.',
+      { reason: why });
+    return;
+  }
   capabilityLost('cas.gc.aborted',
     `the S3 chunk sweep fail-closed and reclaimed nothing: ${why}. Dead chunks accumulate for as `
     + 'long as this persists, and because the sweep is fail-closed it will keep aborting on its own '
