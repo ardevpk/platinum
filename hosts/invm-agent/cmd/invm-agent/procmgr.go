@@ -254,16 +254,48 @@ type managedProc struct {
 
 	running  bool
 	exitCode int
-	exitedAt time.Time
-	timedOut bool
+	// exitSignal is the signal that killed the process, or 0. Kept alongside
+	// exitCode rather than derived from it: 128+N is a lossy encoding once N can
+	// exceed 127 (real-time signals) and it is indistinguishable from a program
+	// that genuinely exited with status 143, so the raw number is retained and
+	// reported separately.
+	exitSignal syscall.Signal
+	exitedAt   time.Time
+	timedOut   bool
 	// done is closed exactly once, when the exit status has been recorded.
 	// proc_wait blocks on it.
 	done chan struct{}
 }
 
+// exitStatusOf decodes a wait status into the (exit_code, signal) pair this
+// protocol reports. It is THE single definition of that encoding, shared by
+// both reaping paths — the exec.Cmd.Wait reaper in doProcStart and the raw
+// syscall.Wait4 reaper for adopted processes in handoff.go — because those two
+// paths disagreeing is precisely the bug this exists to prevent.
+//
+// A signal-terminated process reports 128+N, the encoding every shell and every
+// SDK already speaks (SIGTERM → 143, SIGKILL → 137). The obvious alternative,
+// os.ProcessState.ExitCode()'s -1, is wrong twice over: it throws away WHICH
+// signal killed the process, and it collides with the conventional
+// "unknown/error" sentinel, so a caller could not tell a SIGTERM from an agent
+// that lost the status. -1 is therefore reserved here for the genuinely-unknown
+// case (ECHILD: the status was reaped by someone else before we asked).
+func exitStatusOf(ws syscall.WaitStatus) (code int, sig syscall.Signal) {
+	switch {
+	case ws.Signaled():
+		return 128 + int(ws.Signal()), ws.Signal()
+	case ws.Exited():
+		return ws.ExitStatus(), 0
+	default:
+		// Stopped/continued/anything else: not a terminal status, and the
+		// callers loop rather than reach this. Report "unknown" if it ever does.
+		return -1, 0
+	}
+}
+
 // markExited records the terminal state. Idempotent: a timeout kill and the
 // reaper can both land, and closing `done` twice would panic.
-func (p *managedProc) markExited(code int) {
+func (p *managedProc) markExited(code int, sig syscall.Signal) {
 	p.mu.Lock()
 	if !p.running {
 		p.mu.Unlock()
@@ -271,6 +303,7 @@ func (p *managedProc) markExited(code int) {
 	}
 	p.running = false
 	p.exitCode = code
+	p.exitSignal = sig
 	p.exitedAt = time.Now()
 	done := p.done
 	p.mu.Unlock()
@@ -371,6 +404,7 @@ func (p *managedProc) info() procInfo {
 		StartedAt: p.startedAt.Unix(),
 		Running:   p.running,
 		ExitCode:  p.exitCode,
+		Signal:    int(p.exitSignal),
 		PTY:       p.pty,
 		TimedOut:  p.timedOut,
 		StdoutLen: p.stdout.Total(),
@@ -382,9 +416,18 @@ func (p *managedProc) info() procInfo {
 	return pi
 }
 
-// procInfo is one row of proc_list. Field names are the wire contract; none of
-// them are omitempty because a list row is only ever read as a whole and a
-// caller reading `running` must be able to tell false from absent.
+// procInfo is one row of proc_list. Field names are the wire contract; the
+// bools and exit_code are deliberately NOT omitempty, because a list row is
+// only ever read as a whole and a caller reading `running` or `timed_out` must
+// be able to tell false from absent — `omitempty` on a bool erases exactly the
+// half of the answer that says "this process has exited".
+//
+// `signal` is the one exception, and it is safe as omitempty for a reason that
+// does not apply to the bools: 0 is not a signal any process can be killed by,
+// so absent and 0 mean the same thing (not signal-terminated) and no
+// information is lost. It carries WHICH signal ended the process, so a caller
+// does not have to reverse the 128+N arithmetic in exit_code — and can tell a
+// real `exit 143` apart from a SIGTERM.
 type procInfo struct {
 	Handle    string   `json:"handle"`
 	Pid       int      `json:"pid"`
@@ -392,6 +435,7 @@ type procInfo struct {
 	StartedAt int64    `json:"started_at"`
 	Running   bool     `json:"running"`
 	ExitCode  int      `json:"exit_code"`
+	Signal    int      `json:"signal,omitempty"`
 	ExitedAt  int64    `json:"exited_at"`
 	PTY       bool     `json:"pty"`
 	TimedOut  bool     `json:"timed_out"`
@@ -751,15 +795,27 @@ func doProcStart(r req) resp {
 	// the RPC returns. The reaper only records the status.
 	go func() {
 		err := cmd.Wait()
-		code := 0
+		code, sig := 0, syscall.Signal(0)
 		if ee, ok := err.(*exec.ExitError); ok {
-			// ExitCode() is -1 when the process died from a signal, which is
-			// exactly what we want to report for a killed/timed-out process.
-			code = ee.ExitCode()
+			// NOT ee.ExitCode(): it answers -1 for every signal death, which
+			// discards the signal AND collides with the "unknown" sentinel. A
+			// SIGTERMed process reported exit_code -1 — observed live — so a
+			// caller could not tell a clean shutdown from a lost status. The raw
+			// WaitStatus has the signal in it; exitStatusOf turns it into the
+			// 128+N encoding every shell and SDK already speaks, and the adopted
+			// reaper in handoff.go decodes the identical struct through the
+			// identical function so the two paths cannot drift.
+			if ws, ok := ee.Sys().(syscall.WaitStatus); ok {
+				code, sig = exitStatusOf(ws)
+			} else {
+				code = ee.ExitCode()
+			}
 		} else if err != nil {
+			// Not an ExitError at all: the wait itself failed, so the status is
+			// genuinely unknown. -1 is reserved for exactly this.
 			code = -1
 		}
-		p.markExited(code)
+		p.markExited(code, sig)
 	}()
 
 	if r.TimeoutMs > 0 {
@@ -801,13 +857,18 @@ func doProcLogs(r req) resp {
 	so, soNext, soDrop := p.stdout.ReadFrom(r.Offset, limit)
 	se, seNext, seDrop := p.stderr.ReadFrom(r.StderrOffset, limit)
 	p.mu.Lock()
-	running, code, timedOut := p.running, p.exitCode, p.timedOut
+	running, code, timedOut, sig := p.running, p.exitCode, p.timedOut, p.exitSignal
 	p.mu.Unlock()
 	out := resp{
-		OK:            true,
-		Running:       running,
+		OK: true,
+		// Both bools go out EXPLICITLY, including when false. A caller tailing
+		// logs decides whether to keep polling on `running`, and with the old
+		// `bool,omitempty` the "stop, it is finished" answer was the one that
+		// disappeared from the JSON.
+		Running:       boolPtr(running),
 		ExitCode:      code,
-		TimedOut:      timedOut,
+		Signal:        int(sig),
+		TimedOut:      boolPtr(timedOut),
 		StdoutOffset:  soNext,
 		StderrOffset:  seNext,
 		StdoutDropped: soDrop,
@@ -969,15 +1030,20 @@ func doProcWait(r req) resp {
 	select {
 	case <-p.done:
 		p.mu.Lock()
-		code := p.exitCode
+		code, sig := p.exitCode, p.exitSignal
 		p.mu.Unlock()
+		// running:false and timed_out:false are stated OUT LOUD, not omitted.
+		// This reply is the one a caller acts on — "it is done, here is the
+		// status" — and under the old bool+omitempty it consisted of an exit
+		// code with no indication of what it referred to.
+		//
 		// NOTE: timed_out is deliberately NOT set from the process's own
-		// timeout here. On this verb it means "the WAIT timed out" — a caller
-		// that sees running:false must be able to trust exit_code. Whether the
+		// timeout. On this verb it means "the WAIT timed out" — a caller that
+		// sees running:false must be able to trust exit_code. Whether the
 		// process itself was killed by its timeout_ms is reported by proc_list.
-		return resp{OK: true, ExitCode: code}
+		return resp{OK: true, Running: boolPtr(false), TimedOut: boolPtr(false), ExitCode: code, Signal: int(sig)}
 	case <-timer.C:
-		return resp{OK: true, Running: true, TimedOut: true}
+		return resp{OK: true, Running: boolPtr(true), TimedOut: boolPtr(true)}
 	}
 }
 

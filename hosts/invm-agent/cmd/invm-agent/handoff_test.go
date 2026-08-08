@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -173,6 +174,193 @@ func TestPrepareAgentUpgradeRejectsWithoutInstalling(t *testing.T) {
 	}
 }
 
+// ───────────────────── installing across a filesystem boundary ─────────────
+
+// useInstallPath points the upgrade at a fake "installed agent" for the
+// duration of a test, and returns the restore.
+//
+// Without it no test could observe a SUCCESSFUL install: prepareAgentUpgrade
+// renames over os.Executable(), which here is the running test binary that the
+// rest of the suite is executing from.
+func useInstallPath(t *testing.T, path string) func() {
+	t.Helper()
+	saved := agentInstallPath
+	agentInstallPath = func() (string, error) { return path, nil }
+	return func() { agentInstallPath = saved }
+}
+
+// stageOnAnotherFilesystem writes a real, runnable ELF somewhere that is NOT
+// the filesystem installDir lives on — which is the situation every caller
+// actually hits, because /tmp in a guest is a tmpfs while the agent lives on
+// the root disk. /dev/shm is a tmpfs on every Linux image.
+func stageOnAnotherFilesystem(t *testing.T, installDir string) string {
+	t.Helper()
+	src, err := os.ReadFile("/bin/echo")
+	if err != nil {
+		t.Skipf("/bin/echo unavailable: %v", err)
+	}
+	// Own directory so the BASENAME can be preserved: on Debian/Ubuntu /bin/echo
+	// is a coreutils multi-call binary that dispatches on argv[0] and answers
+	// "unknown program" under any other name — which the version probe reports
+	// as a failed upgrade, i.e. this test would fail for a reason that has
+	// nothing to do with filesystems.
+	dir := filepath.Join("/dev/shm", fmt.Sprintf("pt-upgrade-stage-%d-%d", os.Getpid(), time.Now().UnixNano()))
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Skipf("/dev/shm unavailable: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	staged := filepath.Join(dir, filepath.Base("/bin/echo"))
+	// 0644 on purpose: that is what write_file produces, and making the staged
+	// file executable is verifyStagedAgent's job.
+	if err := os.WriteFile(staged, src, 0o644); err != nil {
+		t.Skipf("/dev/shm unavailable: %v", err)
+	}
+	same, err := sameFilesystem(staged, installDir)
+	if err != nil {
+		t.Fatalf("sameFilesystem: %v", err)
+	}
+	if same {
+		t.Skipf("%s and /dev/shm are one filesystem here — nothing cross-device to test", installDir)
+	}
+	return staged
+}
+
+// THE DEFECT, from a live sandbox: staging the new binary to /tmp — which is
+// where write_file and the CP's files API naturally put it — then calling
+// agent_upgrade failed with
+//
+//	staged binary must be on the same filesystem as /usr/local/bin/invm-agent
+//
+// /tmp is a tmpfs and rename(2) cannot cross a filesystem. The check was right
+// and useless: it made every caller responsible for the guest's mount layout,
+// which neither the CP nor an SDK can know. The agent handles it now.
+func TestUpgradeAcceptsABinaryStagedOnAnotherFilesystem(t *testing.T) {
+	resetProcRegistry(t)
+	installDir := t.TempDir()
+	install := filepath.Join(installDir, "invm-agent")
+	if err := os.WriteFile(install, []byte("the agent we are replacing\n"), 0o755); err != nil {
+		t.Fatalf("seed install path: %v", err)
+	}
+	defer useInstallPath(t, install)()
+
+	staged := stageOnAnotherFilesystem(t, installDir)
+	want, err := os.ReadFile(staged)
+	if err != nil {
+		t.Fatalf("read staged: %v", err)
+	}
+	wantSHA := sha256Of(t, staged)
+
+	out, commit, abort := prepareAgentUpgrade(req{Path: staged, SHA256: wantSHA})
+	if !out.OK {
+		t.Fatalf("cross-filesystem staging rejected: %q", out.Error)
+	}
+	if commit == nil || abort == nil {
+		t.Fatalf("ok:true without a commit/abort pair (commit=%v abort=%v)", commit != nil, abort != nil)
+	}
+	if out.AgentVersion == "" {
+		t.Error("no agent_version reported for an accepted upgrade")
+	}
+	// Roll back instead of exec'ing: abort() is exactly what handle() runs when
+	// the reply cannot be written. It restores FD_CLOEXEC and drops the state
+	// file; it deliberately does NOT un-install, because by then the new binary
+	// is legitimately on disk and the old image simply keeps serving.
+	abort()
+
+	got, err := os.ReadFile(install)
+	if err != nil {
+		t.Fatalf("read installed: %v", err)
+	}
+	if string(got) != string(want) {
+		t.Fatalf("installed %d bytes, staged had %d — the copy did not land", len(got), len(want))
+	}
+	fi, err := os.Stat(install)
+	if err != nil {
+		t.Fatalf("stat installed: %v", err)
+	}
+	// 0755, not the 0600 os.CreateTemp hands out: an agent the kernel refuses to
+	// exec is an unrecoverable sandbox.
+	if fi.Mode().Perm() != 0o755 {
+		t.Fatalf("installed agent mode %v, want 0755", fi.Mode().Perm())
+	}
+	if _, err := os.Stat(staged); !os.IsNotExist(err) {
+		t.Errorf("staged file survived a successful install (%v) — /tmp is a tmpfs, that is guest RAM", err)
+	}
+	leftovers, _ := filepath.Glob(filepath.Join(installDir, ".invm-agent-upgrade-*"))
+	if len(leftovers) > 0 {
+		t.Errorf("temp left in the install dir after success: %v", leftovers)
+	}
+}
+
+// The same-filesystem case must still be a plain rename: no copy, no temp, no
+// second pass over several MiB inside a guest.
+func TestUpgradeRenamesDirectlyOnTheSameFilesystem(t *testing.T) {
+	resetProcRegistry(t)
+	installDir := t.TempDir()
+	install := filepath.Join(installDir, "invm-agent")
+	if err := os.WriteFile(install, []byte("old\n"), 0o755); err != nil {
+		t.Fatalf("seed install path: %v", err)
+	}
+	defer useInstallPath(t, install)()
+
+	src, err := os.ReadFile("/bin/echo")
+	if err != nil {
+		t.Skipf("/bin/echo unavailable: %v", err)
+	}
+	// Basename preserved for the same coreutils reason as above: the version
+	// probe runs the staged file as-is, before anything is renamed.
+	staged := filepath.Join(installDir, filepath.Base("/bin/echo"))
+	if err := os.WriteFile(staged, src, 0o644); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	out, _, abort := prepareAgentUpgrade(req{Path: staged, SHA256: sha256Of(t, staged)})
+	if !out.OK {
+		t.Fatalf("same-filesystem upgrade rejected: %q", out.Error)
+	}
+	abort()
+	// One entry left: the installed agent. The staged file was renamed INTO it,
+	// and no temp was ever created — proving the direct path was taken rather
+	// than a needless copy.
+	entries, err := os.ReadDir(installDir)
+	if err != nil {
+		t.Fatalf("readdir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "invm-agent" {
+		names := []string{}
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("install dir holds %v, want just the installed agent", names)
+	}
+	if got, _ := os.ReadFile(install); string(got) != string(src) {
+		t.Fatal("direct rename did not install the staged bytes")
+	}
+}
+
+// The copy is hashed as it is written, against the digest the caller already
+// verified. That closes the window between verification and install, in which
+// anything else in the guest can swap the staged file for something no gate
+// ever saw — and installing an unverified binary is unrecoverable.
+func TestStageIntoInstallDirRejectsAFileThatChangedAfterVerification(t *testing.T) {
+	installDir := t.TempDir()
+	install := filepath.Join(installDir, "invm-agent")
+	staged := stageOnAnotherFilesystem(t, installDir)
+	// Whatever the caller verified, this is not it.
+	if err := os.WriteFile(staged, []byte("swapped out from under the upgrade"), 0o644); err != nil {
+		t.Fatalf("rewrite staged: %v", err)
+	}
+	_, _, err := stageIntoInstallDir(staged, install, strings.Repeat("a", 64))
+	if err == nil {
+		t.Fatal("copied a file whose bytes did not match the verified digest")
+	}
+	if !strings.Contains(err.Error(), "changed during install") {
+		t.Fatalf("unhelpful error: %v", err)
+	}
+	leftovers, _ := filepath.Glob(filepath.Join(installDir, ".invm-agent-upgrade-*"))
+	if len(leftovers) > 0 {
+		t.Fatalf("rejected copy left its temp behind: %v", leftovers)
+	}
+}
+
 // An upgrade that gets as far as clearing FD_CLOEXEC and then does NOT exec
 // must put every flag back.
 //
@@ -199,22 +387,35 @@ func TestUpgradeRollbackRestoresCloexec(t *testing.T) {
 		}
 	}
 
-	// Stage a valid binary on a DIFFERENT filesystem so rename(2) fails with
-	// EXDEV — the realistic version of "everything verified, then the install
-	// itself failed". /dev/shm is a tmpfs on every Linux guest.
-	src, err := os.ReadFile("/bin/echo")
-	if err != nil {
-		t.Skipf("/bin/echo unavailable: %v", err)
+	// Everything verifies, everything is captured, and then the INSTALL fails.
+	// The install path is pointed at a directory, so the final rename(2) returns
+	// EISDIR — a failure that lands after the copy, which is the only shape of
+	// install failure that can leave BOTH cleared CLOEXEC flags and a temp file
+	// behind. (It used to be a cross-device rename; that no longer fails, which
+	// is the point of the fix this test now sits next to.)
+	installDir := t.TempDir()
+	blocked := filepath.Join(installDir, "not-a-file")
+	if err := os.Mkdir(blocked, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
 	}
-	staged := filepath.Join("/dev/shm", "pt-upgrade-rollback-probe")
-	if err := os.WriteFile(staged, src, 0o755); err != nil {
-		t.Skipf("/dev/shm unavailable: %v", err)
-	}
-	defer os.Remove(staged)
+	restore := useInstallPath(t, blocked)
+	defer restore()
+
+	staged := stageOnAnotherFilesystem(t, installDir)
 	out, commit, _ := prepareAgentUpgrade(req{Path: staged, SHA256: sha256Of(t, staged)})
 	if out.OK {
-		// The rename would have replaced the TEST binary. Loud, not silent.
-		t.Fatalf("cross-device rename unexpectedly succeeded (commit=%v)", commit != nil)
+		t.Fatalf("renaming over a directory unexpectedly succeeded (commit=%v)", commit != nil)
+	}
+	// The temp the copy created must be gone. A leaked one is a whole agent
+	// binary sitting on the guest's root filesystem after a FAILED upgrade.
+	leftovers, _ := filepath.Glob(filepath.Join(installDir, ".invm-agent-upgrade-*"))
+	if len(leftovers) > 0 {
+		t.Errorf("failed install left its temp behind: %v", leftovers)
+	}
+	// …and the caller's staged file is still where the caller put it, so it can
+	// retry without re-uploading several MiB over vsock.
+	if _, err := os.Stat(staged); err != nil {
+		t.Errorf("staged file consumed by a failed install: %v", err)
 	}
 	for _, fd := range fds {
 		flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
@@ -424,12 +625,12 @@ func TestHandoffStateRoundTrip(t *testing.T) {
 	if string(got) != "-bytes" {
 		t.Fatalf("continuation after handover returned %q, want %q", got, "-bytes")
 	}
-	if cont.Running || cont.ExitCode != 3 {
+	if wireBool(t, cont.Running, "running") || cont.ExitCode != 3 {
 		t.Fatalf("exit state lost across the handover: %+v", cont)
 	}
 	// An already-exited record must not leave proc_wait blocking to its cap.
 	w := doProcWait(req{Handle: r.Handle, TimeoutMs: 1000})
-	if w.Running || w.TimedOut || w.ExitCode != 3 {
+	if wireBool(t, w.Running, "running") || wireBool(t, w.TimedOut, "timed_out") || w.ExitCode != 3 {
 		t.Fatalf("proc_wait on an adopted exited record: %+v", w)
 	}
 }
@@ -616,6 +817,106 @@ func TestAdoptedProcIsReapedWithTargetedWait4(t *testing.T) {
 	}
 }
 
+// The two reaping paths must agree EXACTLY about a signal death.
+//
+// They are genuinely different code — exec.Cmd.Wait for a process this image
+// forked, a raw syscall.Wait4 for one it adopted across an upgrade — and a
+// caller cannot see which path its handle went through. So a disagreement would
+// look like the exit code changing at random depending on whether the agent had
+// been upgraded since the process started. Both were reporting -1 for a signal
+// death; both must now report 128+N and the signal.
+func TestAdoptedAndNormalReapingAgreeOnSignalDeaths(t *testing.T) {
+	const sig = syscall.SIGTERM
+
+	// Normal path: the agent forked it.
+	resetProcRegistry(t)
+	fresh := doProcStart(req{Cmd: []string{"sleep", "30"}})
+	if !fresh.OK {
+		t.Fatalf("proc_start: %s", fresh.Error)
+	}
+	if sr := doProcSignal(req{Handle: fresh.Handle, Signal: int(sig)}); !sr.OK {
+		t.Fatalf("proc_signal: %s", sr.Error)
+	}
+	normal := waitForExit(t, fresh.Handle, 5*time.Second)
+
+	// Adopted path: this image never forked it, so reapAdopted's wait4 decodes
+	// the status itself.
+	resetProcRegistry(t)
+	cmd := exec.Command("sleep", "30")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	adoptProc(handoffProc{
+		Handle:    "p_adoptedsig01",
+		Pid:       cmd.Process.Pid,
+		Cmd:       []string{"sleep", "30"},
+		StartedAt: time.Now().Unix(),
+		Running:   true,
+		StdinFD:   -1,
+		StdoutFD:  -1,
+		StderrFD:  -1,
+		PTYFD:     -1,
+	})
+	if sr := doProcSignal(req{Handle: "p_adoptedsig01", Signal: int(sig)}); !sr.OK {
+		t.Fatalf("proc_signal on the adopted record: %s", sr.Error)
+	}
+	adopted := waitForExit(t, "p_adoptedsig01", 5*time.Second)
+
+	if normal.ExitCode != 128+int(sig) || normal.Signal != int(sig) {
+		t.Fatalf("normal path: exit_code=%d signal=%d, want %d/%d", normal.ExitCode, normal.Signal, 128+int(sig), int(sig))
+	}
+	if adopted.ExitCode != normal.ExitCode || adopted.Signal != normal.Signal {
+		t.Fatalf("adopted path disagrees: exit_code=%d signal=%d vs %d/%d",
+			adopted.ExitCode, adopted.Signal, normal.ExitCode, normal.Signal)
+	}
+}
+
+// A signal-terminated record must keep its full status across a handover: the
+// exit code AND the signal. Carrying only the code would make proc_list report
+// 143-with-no-signal after an upgrade, which reads as a flaky field rather than
+// as an absence with a meaning.
+func TestHandoffCarriesTheExitSignal(t *testing.T) {
+	resetProcRegistry(t)
+	r := doProcStart(req{Cmd: []string{"sleep", "30"}})
+	if !r.OK {
+		t.Fatalf("proc_start: %s", r.Error)
+	}
+	if sr := doProcSignal(req{Handle: r.Handle, Signal: int(syscall.SIGTERM)}); !sr.OK {
+		t.Fatalf("proc_signal: %s", sr.Error)
+	}
+	before := waitForExit(t, r.Handle, 5*time.Second)
+
+	st := captureHandoffState(-1)
+	blob, err := json.Marshal(st)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var back handoffState
+	if err := json.Unmarshal(blob, &back); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(back.Procs) != 1 {
+		t.Fatalf("captured %d procs, want 1", len(back.Procs))
+	}
+	hp := back.Procs[0]
+	hp.StdinFD, hp.StdoutFD, hp.StderrFD, hp.PTYFD = -1, -1, -1, -1
+	resetProcRegistry(t)
+	adoptProc(hp)
+
+	after := doProcList()
+	if len(after.Procs) != 1 {
+		t.Fatalf("adopted %d procs", len(after.Procs))
+	}
+	if after.Procs[0].ExitCode != before.ExitCode || after.Procs[0].Signal != before.Signal {
+		t.Fatalf("status changed across the handover: %d/%d → %d/%d",
+			before.ExitCode, before.Signal, after.Procs[0].ExitCode, after.Procs[0].Signal)
+	}
+	if after.Procs[0].Signal != int(syscall.SIGTERM) {
+		t.Fatalf("signal %d after the handover, want %d", after.Procs[0].Signal, int(syscall.SIGTERM))
+	}
+}
+
 // If the process finished between the state file being written and the new
 // image starting, its status is already gone (the old image's reaper may have
 // taken it, or init did). The record must still flip to exited — a caller
@@ -641,8 +942,14 @@ func TestAdoptedProcHandlesAlreadyReaped(t *testing.T) {
 		PTYFD:     -1,
 	})
 	got := waitForExit(t, "p_adoptedgone1", 5*time.Second)
-	if got.Running {
+	if wireBool(t, got.Running, "running") {
 		t.Fatal("an already-reaped adopted process stayed 'running' forever")
+	}
+	// -1 keeps its one honest meaning: the status is genuinely gone. It is only
+	// unambiguous now that a signal death reports 128+N instead of also
+	// answering -1.
+	if got.ExitCode != -1 || got.Signal != 0 {
+		t.Fatalf("already-reaped adopted process: exit_code=%d signal=%d, want -1/0", got.ExitCode, got.Signal)
 	}
 }
 
@@ -671,7 +978,7 @@ func TestAdoptedProcRearmsRemainingTimeout(t *testing.T) {
 		PTYFD:     -1,
 	})
 	got := waitForExit(t, "p_adoptedtmo01", 5*time.Second)
-	if got.Running {
+	if wireBool(t, got.Running, "running") {
 		t.Fatal("re-armed timeout never fired")
 	}
 	if l := doProcList(); len(l.Procs) != 1 || !l.Procs[0].TimedOut {

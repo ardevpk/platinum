@@ -307,6 +307,26 @@ func resetProcRegistry(t *testing.T) {
 	procReg.mu.Unlock()
 }
 
+// wireBool reads one of the tri-state reply bools and FAILS if it is absent.
+//
+// The distinction matters more than it looks: `running` and `timed_out` are
+// pointers precisely because false is an answer, and a test that quietly read
+// nil as false would pass against the exact bug the pointers exist to fix (a
+// bool+omitempty erasing "this process has exited" from the JSON). So every
+// assertion on a proc_* reply goes through here, and absence is a failure.
+func wireBool(t *testing.T, p *bool, field string) bool {
+	t.Helper()
+	if p == nil {
+		t.Fatalf("%q missing from the reply — false must be transmitted, not omitted", field)
+	}
+	return *p
+}
+
+// isTrue is the LEGACY reading, for the verbs where absent genuinely means
+// false (exec's timed_out, which has never appeared on a command that
+// finished). Never use it on a proc_* reply — that is what wireBool is for.
+func isTrue(p *bool) bool { return p != nil && *p }
+
 // waitForExit blocks on a handle with a watchdog. Every process test is
 // time-bounded because the failure mode under test is "never finishes", and an
 // assertion that never runs proves nothing.
@@ -316,7 +336,7 @@ func waitForExit(t *testing.T, handle string, d time.Duration) resp {
 	go func() { ch <- doProcWait(req{Handle: handle, TimeoutMs: int(d / time.Millisecond)}) }()
 	select {
 	case r := <-ch:
-		if r.Running {
+		if wireBool(t, r.Running, "running") {
 			t.Fatalf("proc_wait timed out after %v: process still running", d)
 		}
 		return r
@@ -552,8 +572,14 @@ func TestProcLogsOffsetsAndLimit(t *testing.T) {
 	if string(got) != "efghij" {
 		t.Fatalf("second page %q", got)
 	}
-	if second.Running {
+	if wireBool(t, second.Running, "running") {
 		t.Fatal("running reported true for an exited process")
+	}
+	// …and it is reported at all. `running:false` used to serialize as nothing,
+	// leaving a caller unable to tell "it exited" from "this agent does not
+	// report liveness", i.e. unable to trust the exit_code sitting next to it.
+	if second.TimedOut == nil {
+		t.Fatal("timed_out missing from a proc_logs reply")
 	}
 }
 
@@ -571,8 +597,76 @@ func TestProcTimeoutKillsAndMarks(t *testing.T) {
 	// proc_wait's timed_out means the WAIT timed out, never the process — a
 	// caller that sees running:false must be able to trust exit_code.
 	w := doProcWait(req{Handle: r.Handle, TimeoutMs: 1000})
-	if w.TimedOut || w.Running {
+	if wireBool(t, w.TimedOut, "timed_out") || wireBool(t, w.Running, "running") {
 		t.Fatalf("proc_wait on an exited process: %+v", w)
+	}
+	// A process killed by its own timeout was SIGKILLed, and that is now said
+	// plainly: 128+9, with the signal alongside it, instead of the -1 that meant
+	// both "signalled" and "status unknown".
+	if w.ExitCode != 128+int(syscall.SIGKILL) || w.Signal != int(syscall.SIGKILL) {
+		t.Fatalf("timed-out process reported exit_code=%d signal=%d, want %d/%d",
+			w.ExitCode, w.Signal, 128+int(syscall.SIGKILL), int(syscall.SIGKILL))
+	}
+}
+
+// A signal-terminated process reports 128+N, never -1.
+//
+// Observed live: SIGTERM a managed process and proc_logs/proc_list came back
+// with exit_code -1. That answer is wrong twice over — it discards WHICH signal
+// killed the process, and it collides with the "status unknown" sentinel the
+// ECHILD path uses — so a caller could not distinguish an orderly shutdown from
+// an agent that lost track of the process. 128+N is what every shell and every
+// vendor SDK already encodes, so a client that does nothing special still
+// prints something true.
+func TestSignalledProcReports128PlusSignal(t *testing.T) {
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL, syscall.SIGINT} {
+		resetProcRegistry(t)
+		r := doProcStart(req{Cmd: []string{"sleep", "30"}})
+		if !r.OK {
+			t.Fatalf("proc_start: %s", r.Error)
+		}
+		if sr := doProcSignal(req{Handle: r.Handle, Signal: int(sig)}); !sr.OK {
+			t.Fatalf("proc_signal %v: %s", sig, sr.Error)
+		}
+		w := waitForExit(t, r.Handle, 5*time.Second)
+		if w.ExitCode != 128+int(sig) {
+			t.Fatalf("%v: exit_code %d, want %d", sig, w.ExitCode, 128+int(sig))
+		}
+		// …and the signal itself, so a caller does not have to reverse the
+		// arithmetic (and can tell a real `exit 143` from a SIGTERM).
+		if w.Signal != int(sig) {
+			t.Fatalf("%v: signal %d, want %d", sig, w.Signal, int(sig))
+		}
+		// Every verb that reports a status must report the SAME one.
+		l := doProcList()
+		if len(l.Procs) != 1 || l.Procs[0].ExitCode != 128+int(sig) || l.Procs[0].Signal != int(sig) {
+			t.Fatalf("%v: proc_list disagrees with proc_wait: %+v", sig, l.Procs)
+		}
+		lg := doProcLogs(req{Handle: r.Handle})
+		if lg.ExitCode != 128+int(sig) || lg.Signal != int(sig) {
+			t.Fatalf("%v: proc_logs disagrees: exit_code=%d signal=%d", sig, lg.ExitCode, lg.Signal)
+		}
+	}
+}
+
+// An ordinary exit must NOT grow a signal, and must keep its own code. The
+// 128+N encoding is only for deaths by signal — a program that exits 143 on its
+// own is not a SIGTERM, and conflating them would be the same information loss
+// in the other direction.
+func TestNormalExitCarriesNoSignal(t *testing.T) {
+	resetProcRegistry(t)
+	for _, code := range []int{0, 3, 137, 143} {
+		r := doProcStart(req{Cmd: []string{"sh", "-c", "exit " + strconv.Itoa(code)}})
+		if !r.OK {
+			t.Fatalf("proc_start: %s", r.Error)
+		}
+		w := waitForExit(t, r.Handle, 5*time.Second)
+		if w.ExitCode != code {
+			t.Fatalf("exit %d reported as %d", code, w.ExitCode)
+		}
+		if w.Signal != 0 {
+			t.Fatalf("exit %d reported signal %d", code, w.Signal)
+		}
 	}
 }
 
@@ -585,7 +679,7 @@ func TestProcWaitTimesOutWithoutKilling(t *testing.T) {
 	defer doProcKill(req{Handle: r.Handle})
 	start := time.Now()
 	w := doProcWait(req{Handle: r.Handle, TimeoutMs: 200})
-	if !w.OK || !w.TimedOut || !w.Running {
+	if !w.OK || !wireBool(t, w.TimedOut, "timed_out") || !wireBool(t, w.Running, "running") {
 		t.Fatalf("expected a wait timeout, got %+v", w)
 	}
 	if time.Since(start) > 3*time.Second {

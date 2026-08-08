@@ -112,8 +112,20 @@ type handoffProc struct {
 	Rows      int      `json:"rows"`
 	Running   bool     `json:"running"`
 	ExitCode  int      `json:"exit_code"`
-	ExitedAt  int64    `json:"exited_at"`
-	TimedOut  bool     `json:"timed_out"`
+	// Signal travels with the exit code so an already-exited record keeps its
+	// full status across a handover: without it, proc_list would report 143
+	// before an upgrade and 143-with-no-signal after one, and the field would
+	// look flaky rather than absent-by-meaning.
+	//
+	// Added WITHOUT bumping handoffStateVersion, deliberately. The version is
+	// checked by the INCOMING image against a file the OUTGOING one wrote, so a
+	// bump makes the very upgrade that ships this change refuse its own state
+	// and drop every managed process. An unknown field is ignored by the old
+	// image and reads as 0 in the new one, which is the correct value for a
+	// record captured before this field existed.
+	Signal   int   `json:"signal,omitempty"`
+	ExitedAt int64 `json:"exited_at"`
+	TimedOut bool  `json:"timed_out"`
 	// Fd numbers, -1 when we no longer hold that end. In PTY mode only PTYFD
 	// is set: the master is stdin AND the output source, and handing the same
 	// number over twice would give the new image two *os.File values owning one
@@ -171,6 +183,7 @@ func captureHandoffState(listenerFD int) *handoffState {
 			Rows:      p.rows,
 			Running:   p.running,
 			ExitCode:  p.exitCode,
+			Signal:    int(p.exitSignal),
 			TimedOut:  p.timedOut,
 			StdinFD:   -1,
 			StdoutFD:  -1,
@@ -392,6 +405,143 @@ func verifyStagedAgent(path, wantSHA string) (version string, err error) {
 	return version, nil
 }
 
+// ───────────────────── installing the staged binary ─────────────────────
+
+// agentInstallPath is the file an upgrade renames over: this process's own
+// binary, with symlinks resolved so we replace the real file rather than a
+// symlink other tooling still expects to point somewhere.
+//
+// It is a variable for ONE reason — so the install can be tested. A test that
+// let this resolve the truth would rename over the running test binary, which
+// is the process every other test in this package is executing from, so the
+// success path could not be exercised in-process at all and the only failure it
+// could reach was a cross-device rename: precisely the case this file now
+// handles instead of reporting. Nothing outside a test ever assigns to it.
+var agentInstallPath = func() (string, error) {
+	self, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(self); err == nil {
+		self = resolved
+	}
+	return self, nil
+}
+
+// stageIntoInstallDir returns the path that should be renamed over the
+// installed agent, plus a cleanup for the temporary file it may have created.
+//
+// WHY this exists: rename(2) cannot cross a filesystem, and in a guest /tmp is
+// a tmpfs while /usr/local/bin lives on the root disk. Every natural way to get
+// a binary into a sandbox — write_file, the CP's files API, a curl inside the
+// box — lands it in /tmp, so agent_upgrade answered
+//
+//	staged binary must be on the same filesystem as /usr/local/bin/invm-agent
+//
+// for exactly the staging path every caller reaches for first. The check was
+// CORRECT and useless: it pushed a detail of the guest's mount layout onto a
+// caller that cannot know it. Neither can the CP or an SDK — the mount table is
+// a property of the template, not of the API.
+//
+// So the agent handles it. When the staged file is on another filesystem, the
+// verified bytes are copied into the install DIRECTORY, fsynced, made
+// executable, and that copy is what gets renamed. The publish stays a single
+// atomic rename(2), which is the property that makes it safe to replace a file
+// that is the running program. When the two are already on one filesystem
+// nothing is copied and the staged file is renamed directly, as before.
+//
+// The copy is hashed as it is written and compared against the digest the
+// caller already verified. That is not distrust of io.Copy: it closes the
+// window between verification and install, during which anything else running
+// in the guest could have swapped the staged file for something none of the
+// gates ever saw. The bytes that get installed are the bytes that were hashed.
+func stageIntoInstallDir(staged, installPath, wantSHA string) (renameFrom string, dropTemp func(), err error) {
+	noop := func() {}
+	// Compare against the install DIRECTORY, not the installed file: the
+	// directory is where the temp is created and where the rename lands, so it
+	// is the device that actually decides whether rename(2) can work.
+	if same, serr := sameFilesystem(staged, filepath.Dir(installPath)); serr == nil && same {
+		return staged, noop, nil
+	}
+	// A stat that failed falls through to the copy deliberately. Copying always
+	// produces a usable rename source; guessing "same filesystem" and being
+	// wrong produces EXDEV and a failed upgrade.
+	dir := filepath.Dir(installPath)
+	src, err := os.Open(staged)
+	if err != nil {
+		return "", noop, err
+	}
+	defer src.Close()
+	// The temp is created in the install dir, which is the whole point, and is
+	// dot-prefixed so a leftover from a crashed upgrade cannot be mistaken for
+	// an installed tool by anything walking that directory.
+	tmp, err := os.CreateTemp(dir, ".invm-agent-upgrade-*")
+	if err != nil {
+		return "", noop, fmt.Errorf("create temp in %s: %w", dir, err)
+	}
+	tmpName := tmp.Name()
+	// Every failure below removes the temp. A leaked one is not merely untidy:
+	// it is a full agent binary sitting on the guest's root filesystem, and the
+	// disk it is filling is the one the customer's workload runs on.
+	fail := func(e error) (string, func(), error) {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return "", noop, e
+	}
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(tmp, h), src); err != nil {
+		return fail(fmt.Errorf("copy into %s: %w", dir, err))
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); !strings.EqualFold(got, wantSHA) {
+		return fail(fmt.Errorf("staged file changed during install: copied %s, verified %s", got, strings.ToLower(wantSHA)))
+	}
+	// fsync before the rename, not after. rename(2) is atomic with respect to
+	// the directory entry, NOT to the file's contents: without this, a host
+	// power loss moments after an upgrade can leave the agent's name pointing at
+	// a file whose data never reached the disk. In a guest with no supervisor
+	// that is an unbootable sandbox, which is the exact outcome every gate in
+	// this file exists to avoid.
+	if err := tmp.Sync(); err != nil {
+		return fail(fmt.Errorf("fsync %s: %w", tmpName, err))
+	}
+	// os.CreateTemp makes 0600. fchmod through the open handle rather than
+	// chmod by name, so nothing can substitute a different file underneath it.
+	if err := tmp.Chmod(0o755); err != nil {
+		return fail(fmt.Errorf("chmod %s: %w", tmpName, err))
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return "", noop, fmt.Errorf("close %s: %w", tmpName, err)
+	}
+	return tmpName, func() { _ = os.Remove(tmpName) }, nil
+}
+
+// sameFilesystem answers whether rename(2) between these two paths can work at
+// all, by comparing the device the kernel reports for each.
+func sameFilesystem(a, b string) (bool, error) {
+	var sa, sb syscall.Stat_t
+	if err := syscall.Stat(a, &sa); err != nil {
+		return false, err
+	}
+	if err := syscall.Stat(b, &sb); err != nil {
+		return false, err
+	}
+	return sa.Dev == sb.Dev, nil
+}
+
+// fsyncDir durably commits a rename. The rename's atomicity is a guarantee
+// about ordering, not about persistence: the directory entry itself is only on
+// disk once the DIRECTORY is synced. Best-effort — a filesystem that refuses to
+// sync a directory is not a reason to fail an upgrade that has already landed.
+func fsyncDir(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
+}
+
 // ───────────────────── upgrade ─────────────────────
 
 // upgradeGate admits exactly one agent_upgrade at a time.
@@ -439,10 +589,11 @@ func (g *upgradeMutex) leave() {
 // still answer ok:false.
 //
 // Ordering inside is deliberate: verify → capture → clear CLOEXEC → serialize
-// → rename. The rename is last of the mutating steps so that a failure to
-// serialize state leaves the installed binary untouched. If the rename itself
-// fails, nothing has changed either. Only after it succeeds does the caller get
-// ok:true.
+// → materialize → rename. The two mutating steps are last, and in that order,
+// so that a failure to serialize state leaves the install directory untouched
+// and a rejected upgrade never writes anything next to the live binary. If the
+// rename itself fails, nothing has changed either. Only after it succeeds does
+// the caller get ok:true.
 //
 // The third return value is that rollback, and it is NOT optional for the
 // caller. Between the CLOEXEC clearing and the exec, the listening vsock socket
@@ -471,14 +622,9 @@ func prepareAgentUpgrade(r req) (out resp, commit func(), abort func()) {
 	if err != nil {
 		return resp{OK: false, Error: err.Error()}, nil, nil
 	}
-	self, err := os.Executable()
+	self, err := agentInstallPath()
 	if err != nil {
 		return resp{OK: false, Error: "cannot resolve own path: " + err.Error()}, nil, nil
-	}
-	// Resolve symlinks so we rename over the real file rather than replacing a
-	// symlink that other tooling still expects to point somewhere.
-	if resolved, err := filepath.EvalSymlinks(self); err == nil {
-		self = resolved
 	}
 
 	listenerFD, err := findVsockListenerFD()
@@ -510,15 +656,40 @@ func prepareAgentUpgrade(r req) (out resp, commit func(), abort func()) {
 		undo()
 		return resp{OK: false, Error: "write state: " + err.Error()}, nil, nil
 	}
+	// Materialize the rename source. This is the FIRST thing written next to the
+	// live binary, and it happens only now, after verification, after the state
+	// capture and after the state file: a failure to serialize state must leave
+	// the install directory untouched, and a rejected upgrade must never have
+	// put a file there at all.
+	renameFrom, dropTemp, err := stageIntoInstallDir(r.Path, self, r.SHA256)
+	if err != nil {
+		undo()
+		return resp{OK: false, Error: "install: " + err.Error()}, nil, nil
+	}
 	// rename(2): atomic, and the only way to replace a RUNNING binary. Writing
-	// over it in place returns ETXTBSY, which is why the protocol makes the
-	// caller stage to a temp path on the same filesystem first.
-	if err := os.Rename(r.Path, self); err != nil {
+	// over it in place returns ETXTBSY.
+	if err := os.Rename(renameFrom, self); err != nil {
+		dropTemp()
 		undo()
 		if le, ok := err.(*os.LinkError); ok && le.Err == syscall.EXDEV {
-			return resp{OK: false, Error: fmt.Sprintf("staged binary must be on the same filesystem as %s", self)}, nil, nil
+			// The copy above put the source in the install directory, so this
+			// can now only mean the installed agent is itself a mount point
+			// (a bind-mounted binary), where no rename can ever replace it.
+			return resp{OK: false, Error: fmt.Sprintf("install: %s is on a different filesystem from its own directory (bind mount?)", self)}, nil, nil
 		}
 		return resp{OK: false, Error: "install: " + err.Error()}, nil, nil
+	}
+	// Persist the directory entry. Cheap, once per upgrade, and the difference
+	// between "the new agent is installed" and "the new agent is installed
+	// unless the host loses power in the next few seconds".
+	fsyncDir(filepath.Dir(self))
+	if renameFrom != r.Path {
+		// The staged file was copied, not consumed, so remove it — the direct
+		// rename path consumes it, and a caller should not have to care which
+		// path its guest took. It also matters: /tmp is a tmpfs, so leaving a
+		// spare agent binary there costs the guest several MiB of RAM in a box
+		// whose floor is 512 MiB.
+		_ = os.Remove(r.Path)
 	}
 
 	env := append([]string(nil), envWithout(handoffEnv)...)
@@ -668,21 +839,22 @@ func sealInheritedFDs() {
 func adoptProc(hp handoffProc) {
 	bufBytes := procBufBytes()
 	p := &managedProc{
-		handle:    hp.Handle,
-		pid:       hp.Pid,
-		argv:      hp.Cmd,
-		cwd:       hp.Cwd,
-		startedAt: time.Unix(hp.StartedAt, 0),
-		timeoutMs: hp.TimeoutMs,
-		pty:       hp.PTY,
-		cols:      hp.Cols,
-		rows:      hp.Rows,
-		stdout:    restoreProcRing(bufBytes, hp.StdoutTotal, hp.StdoutData),
-		stderr:    restoreProcRing(bufBytes, hp.StderrTotal, hp.StderrData),
-		running:   hp.Running,
-		exitCode:  hp.ExitCode,
-		timedOut:  hp.TimedOut,
-		done:      make(chan struct{}),
+		handle:     hp.Handle,
+		pid:        hp.Pid,
+		argv:       hp.Cmd,
+		cwd:        hp.Cwd,
+		startedAt:  time.Unix(hp.StartedAt, 0),
+		timeoutMs:  hp.TimeoutMs,
+		pty:        hp.PTY,
+		cols:       hp.Cols,
+		rows:       hp.Rows,
+		stdout:     restoreProcRing(bufBytes, hp.StdoutTotal, hp.StdoutData),
+		stderr:     restoreProcRing(bufBytes, hp.StderrTotal, hp.StderrData),
+		running:    hp.Running,
+		exitCode:   hp.ExitCode,
+		exitSignal: syscall.Signal(hp.Signal),
+		timedOut:   hp.TimedOut,
+		done:       make(chan struct{}),
 	}
 	if hp.ExitedAt > 0 {
 		p.exitedAt = time.Unix(hp.ExitedAt, 0)
@@ -752,16 +924,20 @@ func (p *managedProc) reapAdopted() {
 		case err != nil:
 			// ECHILD: it exited and was reaped between the state file being
 			// written and this goroutine starting, so the status is gone. The
-			// process IS finished, which is the part callers must not miss;
-			// -1 says "terminated, code unknown" the same way a signal death
-			// does.
-			p.markExited(-1)
+			// process IS finished, which is the part callers must not miss, and
+			// -1 says "terminated, status genuinely unknown" — a meaning it can
+			// only carry now that signal deaths report 128+N instead of also
+			// claiming -1.
+			p.markExited(-1, 0)
 			return
-		case ws.Exited():
-			p.markExited(ws.ExitStatus())
-			return
-		case ws.Signaled():
-			p.markExited(-1)
+		case ws.Exited(), ws.Signaled():
+			// The SAME decoder the exec.Cmd.Wait reaper uses, on the same
+			// syscall.WaitStatus. An adopted process must report exactly what it
+			// would have reported had the agent never been upgraded underneath
+			// it: a caller cannot see which reaping path a handle went through,
+			// so the two paths disagreeing about a SIGTERM would look like the
+			// exit code changing at random.
+			p.markExited(exitStatusOf(ws))
 			return
 		default:
 			// Stopped/continued. We did not ask for WUNTRACED/WCONTINUED so

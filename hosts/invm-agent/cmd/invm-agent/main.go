@@ -85,7 +85,18 @@ type resp struct {
 	Stderr   string `json:"stderr,omitempty"`
 	ExitCode int    `json:"exit_code"`
 	Error    string `json:"error,omitempty"`
-	TimedOut bool   `json:"timed_out,omitempty"` // exec hit timeout_ms (process group killed)
+	// TimedOut is a POINTER because false is a meaningful answer on the proc_*
+	// verbs and an absent field on the legacy ones.
+	//
+	// `bool` + omitempty cannot express both: false vanishes, so a proc_wait
+	// reply that meant "the wait did NOT time out, trust the exit code" was
+	// indistinguishable from a reply that never mentioned the field at all —
+	// and a client had to guess. Meanwhile `exec` has answered without a
+	// `timed_out` key since the beginning whenever it did not time out, and a
+	// reply that suddenly grows one is a shape change for callers that predate
+	// managed processes. A pointer gives both: nil on the legacy paths (byte
+	// identical), an explicit true/false on every proc_* reply.
+	TimedOut *bool `json:"timed_out,omitempty"` // exec hit timeout_ms (process group killed)
 	// file ops
 	Size    int64       `json:"size,omitempty"`
 	Mode    uint32      `json:"mode,omitempty"`
@@ -130,13 +141,30 @@ type resp struct {
 	StderrOffset  int64      `json:"stderr_offset,omitempty"`
 	StdoutDropped int64      `json:"stdout_dropped,omitempty"`
 	StderrDropped int64      `json:"stderr_dropped,omitempty"`
-	Running       bool       `json:"running,omitempty"`
-	Written       int        `json:"written,omitempty"`
-	AgentVersion  string     `json:"agent_version,omitempty"`
-	Caps          []string   `json:"caps,omitempty"`
-	UptimeSec     int64      `json:"uptime_sec,omitempty"`
-	ProcCount     int        `json:"proc_count,omitempty"`
+	// Running is a POINTER for the same reason TimedOut is, and it is the field
+	// where the omission actually bit: `running:false` — "this process has
+	// exited, the exit code next to it is real" — serialized as NOTHING, so a
+	// client could not distinguish an exited process from an agent that had
+	// never heard of the field. It is now always present on proc_logs and
+	// proc_wait, and still absent everywhere else.
+	Running *bool `json:"running,omitempty"`
+	// Signal carries WHICH signal terminated the process, alongside the 128+N
+	// in ExitCode. omitempty is safe here where it is not for the bools: 0 is
+	// not a signal a process can die from, so absent and 0 both mean "not
+	// signal-terminated" and nothing is lost.
+	Signal       int      `json:"signal,omitempty"`
+	Written      int      `json:"written,omitempty"`
+	AgentVersion string   `json:"agent_version,omitempty"`
+	Caps         []string `json:"caps,omitempty"`
+	UptimeSec    int64    `json:"uptime_sec,omitempty"`
+	ProcCount    int      `json:"proc_count,omitempty"`
 }
+
+// boolPtr is how a reply says false OUT LOUD. Every use of it is a field where
+// false is an answer rather than a default; a plain bool with omitempty would
+// drop it on the floor.
+func boolPtr(b bool) *bool { return &b }
+
 type fileEntry struct {
 	Name  string `json:"name"`
 	Size  int64  `json:"size"`
@@ -570,13 +598,18 @@ func doExec(args []string, timeoutMs int) resp {
 		} else if st != nil {
 			exit = st.ExitCode()
 		}
-		return resp{OK: !timedOut, TimedOut: timedOut, ExitCode: exit, Stdout: so.String(), Stderr: se.String(),
-			Error: func() string {
-				if timedOut {
-					return "timeout"
-				}
-				return ""
-			}()}
+		out := resp{OK: !timedOut, ExitCode: exit, Stdout: so.String(), Stderr: se.String()}
+		if timedOut {
+			// Set ONLY when true. exec has never emitted a `timed_out` key on a
+			// command that finished, and this reply is parsed by host agents and
+			// CP builds older than this binary — a guest is upgraded independently
+			// of everything that talks to it. exit_code also stays -1 here rather
+			// than becoming 128+SIGKILL: on this verb -1 is the long-standing
+			// "we killed it, there is no status" value and callers key off it.
+			out.TimedOut = boolPtr(true)
+			out.Error = "timeout"
+		}
+		return out
 	}
 
 	select {

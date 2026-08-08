@@ -96,6 +96,22 @@ func TestOldVerbsAnswerByteIdentically(t *testing.T) {
 		t.Errorf("unknown-op reply changed: %s", got)
 	}
 
+	// exec's timeout reply. `timed_out` is a POINTER in the struct now, because
+	// false is a meaningful answer on the proc_* verbs — but on THIS verb it
+	// must still appear only when true, and exit_code must still be the
+	// long-standing -1 rather than the 128+SIGKILL managed processes report.
+	// Nothing else in the tree can catch that regression: it is a value and a
+	// key, not a type.
+	if got := w.call(`{"op":"exec","cmd":["sleep","5"],"timeout_ms":100}`); got != `{"ok":false,"exit_code":-1,"error":"timeout","timed_out":true}` {
+		t.Errorf("exec timeout reply changed: %s", got)
+	}
+	// …and a command that did NOT time out still carries no timed_out key at
+	// all (covered by the exact strings above, asserted here explicitly because
+	// it is the half a pointer could silently start emitting).
+	if got := w.call(`{"op":"exec","cmd":["/bin/echo","t"]}`); strings.Contains(got, "timed_out") {
+		t.Errorf("exec grew a timed_out key on a command that finished: %s", got)
+	}
+
 	// A file op, to cover the second-largest reply shape.
 	if got := w.call(`{"op":"stat_file","path":"/no/such/file"}`); !strings.HasPrefix(got, `{"ok":false,"exit_code":0,"error":`) {
 		t.Errorf("stat_file reply changed: %s", got)
@@ -140,6 +156,71 @@ func TestNewVerbsAddFieldsOnlyToTheirOwnReplies(t *testing.T) {
 	}
 	if got := w.call(`{"op":"exec","cmd":["/bin/echo","after"]}`); got != `{"ok":true,"stdout":"after\n","exit_code":0}` {
 		t.Errorf("exec polluted by the proc_* fields: %s", got)
+	}
+}
+
+// The other half of the contract: a field whose FALSE value carries meaning has
+// to be on the wire even when it is false.
+//
+// `running` was `bool` with omitempty, so "this process has exited" serialized
+// as nothing at all and a client could not tell it from an agent that had never
+// heard of the field — while the exit_code sitting next to it was only
+// trustworthy in exactly that case. Asserted on the RAW frame, because the
+// whole failure is a key that is absent from the JSON.
+func TestProcRepliesAlwaysStateTheirBooleans(t *testing.T) {
+	resetProcRegistry(t)
+	w := newWireClient(t)
+
+	start := w.call(`{"op":"proc_start","cmd":["sh","-c","exit 0"]}`)
+	var sm map[string]any
+	if err := json.Unmarshal([]byte(start), &sm); err != nil {
+		t.Fatalf("proc_start: %v (%s)", err, start)
+	}
+	handle, _ := sm["handle"].(string)
+	if handle == "" {
+		t.Fatalf("proc_start returned no handle: %s", start)
+	}
+
+	// Wait for the exit, then read the two replies a caller actually acts on.
+	wait := w.call(`{"op":"proc_wait","handle":"` + handle + `","timeout_ms":5000}`)
+	logs := w.call(`{"op":"proc_logs","handle":"` + handle + `"}`)
+	for _, tc := range []struct{ what, frame string }{{"proc_wait", wait}, {"proc_logs", logs}} {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(tc.frame), &m); err != nil {
+			t.Fatalf("%s: %v (%s)", tc.what, err, tc.frame)
+		}
+		for _, field := range []string{"running", "timed_out", "exit_code"} {
+			v, ok := m[field]
+			if !ok {
+				t.Errorf("%s omitted %q — false is an ANSWER here, not a default: %s", tc.what, field, tc.frame)
+				continue
+			}
+			if b, isBool := v.(bool); field != "exit_code" && isBool && b {
+				t.Errorf("%s reported %s:true for an exited process: %s", tc.what, field, tc.frame)
+			}
+		}
+		// The process exited cleanly, so there is no signal to report and the
+		// key stays out. 0 is not a signal, so absent and 0 mean the same thing
+		// — the reason this ONE field can be omitempty when the bools cannot.
+		if _, ok := m["signal"]; ok {
+			t.Errorf("%s reported a signal for a process that exited normally: %s", tc.what, tc.frame)
+		}
+	}
+
+	// A signalled process reports both, and reports them in the same frame.
+	sig := w.call(`{"op":"proc_start","cmd":["sleep","30"]}`)
+	if err := json.Unmarshal([]byte(sig), &sm); err != nil {
+		t.Fatalf("proc_start: %v (%s)", err, sig)
+	}
+	sh, _ := sm["handle"].(string)
+	w.call(`{"op":"proc_signal","handle":"` + sh + `","signal":15}`)
+	var m map[string]any
+	frame := w.call(`{"op":"proc_wait","handle":"` + sh + `","timeout_ms":5000}`)
+	if err := json.Unmarshal([]byte(frame), &m); err != nil {
+		t.Fatalf("proc_wait: %v (%s)", err, frame)
+	}
+	if m["exit_code"] != float64(143) || m["signal"] != float64(15) {
+		t.Fatalf("SIGTERM reported as exit_code=%v signal=%v, want 143/15: %s", m["exit_code"], m["signal"], frame)
 	}
 }
 
