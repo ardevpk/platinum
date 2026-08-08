@@ -10,7 +10,6 @@ import (
 	"log"
 	"os"
 	"path"
-	"path/filepath"
 	"sync"
 	"time"
 
@@ -26,8 +25,12 @@ import (
 // Design notes:
 //
 //  - Single goroutine, parallelism 2 per chunk-fetch. Spawns get
-//    parallelism=16 (the default in manifest.go). The warmer is INTENTIONALLY
-//    half that so a spawn burst can keep S3 capacity to itself.
+//    defaultFetchParallelism (manifest.go) and share the process-wide
+//    fetchInflight budget; the warmer is INTENTIONALLY orders of magnitude
+//    below both, and stays OUTSIDE that budget on purpose — two in-flight GETs
+//    is already less than the rounding error on a spawn's fan-out, and putting
+//    them in the queue would let background work take turns ahead of a user's
+//    cold start. The throttle callback is what actually yields to spawns.
 //
 //  - CPU-throttled. The Warmer.shouldThrottle callback returns true when
 //    the host is busy serving real work; the warmer pauses 5 s and re-checks.
@@ -277,21 +280,19 @@ func (w *Warmer) fetchAndCache(ctx context.Context, chunkPrefix, sha string, exp
 	if hex.EncodeToString(h[:]) != sha {
 		return fmt.Errorf("chunk %s sha mismatch", sha)
 	}
+	// Same publish path as the materializer's, and for the same reason: the
+	// warmer runs CONCURRENTLY with real spawns, so its writer for a sha and a
+	// materialize's writer for that same sha are two goroutines racing one
+	// destination. A temp name derived from the sha made them share the temp too
+	// — see publishChunkFile for the short chunk that produced.
 	localPath := LocalChunkPath(sha)
-	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
-		return fmt.Errorf("chunk %s mkdir: %w", sha, err)
-	}
-	tmp := localPath + ".tmp." + sha[:8]
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return fmt.Errorf("chunk %s write: %w", sha, err)
-	}
-	if err := os.Rename(tmp, localPath); err != nil {
-		_ = os.Remove(tmp)
-		// Race with concurrent fetch — the file is likely already there.
+	if err := publishChunkFile(localPath, data); err != nil {
+		// Losing the race is not a failure. Chunks are content-addressed, so
+		// whoever got there first published byte-for-byte what we would have.
 		if _, e := os.Stat(localPath); e == nil {
 			return nil
 		}
-		return fmt.Errorf("chunk %s rename: %w", sha, err)
+		return fmt.Errorf("chunk %s cache write: %w", sha, err)
 	}
 	return nil
 }
