@@ -118,6 +118,46 @@ sbx.run_code("print(sum(range(10)))")  # lang defaults to the sandbox language
 | `sh(script, timeout_ms=30_000)` | sugar for `exec(["sh", "-c", script])` |
 | `run_code(code, lang=None, timeout_ms=30_000)` | `lang`: `python`, `bash`, `node`, or `sh`; defaults to the create-time `language` |
 
+### Run something that outlives the call
+
+`exec` SIGKILLs its process group the instant the call returns, so a dev server started that way is already dead when you read the reply. `sbx.process` starts a process the in-VM agent owns instead: `start()` comes back as soon as the guest has forked, and the process keeps running with its output accumulating in a bounded ring buffer.
+
+```python
+p = sbx.process.start(["npm", "run", "dev"], cwd="/app")
+
+for ev in p.stream():
+    if ev.type in ("stdout", "stderr"):
+        print(ev.data, end="")
+    if ev.type == "exit":
+        break
+
+p.signal("SIGTERM")
+```
+
+| `sbx.process` | Notes |
+|---|---|
+| `start(cmd, cwd=, env=, pty=, cols=, rows=, timeout_ms=)` | fork and return a `Process`; `cmd` is argv or a string (`sh -c`). `timeout_ms` arms a guest-side deadline |
+| `list()` | every record the registry holds, including processes that already exited but are still inside the retention window |
+| `get(handle)` | reconnect to a process started earlier, by this client or any other; `NotFoundError` once the handle is gone |
+
+| `Process` | Notes |
+|---|---|
+| `refresh()` | GET the record and update this handle in place |
+| `wait(timeout_ms=300_000)` | block until exit, in server-side slices. An expired budget raises `PlatinumTimeoutError` and leaves the process **running** |
+| `logs(stdout_offset=0, stderr_offset=0, limit=None, encoding="utf8")` | one offset-addressed read; `encoding="base64"` returns `bytes` for output that is not text |
+| `stream(stdout_offset=0, stderr_offset=0, encoding="utf8", max_seconds=1800, max_reconnects=…)` | generator of `stdout` / `stderr` / `reconnect` / `exit` frames. `exit` is the only terminal one: the server's per-connection duration cap is a continuation, so it arrives as a `reconnect` with `reason="max_duration"` and the loop reopens at the offsets it already has. A dropped connection resumes the same way and is **announced** as a `reconnect`, never silent — an invisible reconnect makes a hole in a log indistinguishable from a quiet process. Eviction shows up as a non-zero `dropped` on the chunk that follows the hole; a spent reconnect budget raises `PlatinumConnectionError` |
+| `stdin(data, close=False)` | write `str` or `bytes` (1 MiB per call); returns the byte count. Under a PTY these are keystrokes, so `p.stdin("\x03")` is ^C |
+| `close_stdin()` | send EOF — the only way an EOF-terminated reader (`sort`, a REPL fed a script) ever finishes |
+| `signal(signal, group=None)` | signal by number (`15`) or name (`"SIGTERM"`); the guest defaults to the whole process group |
+| `kill()` | SIGKILL the group. The record is retained, so the final logs and the exit code stay readable — safe to call when you are not sure it already finished |
+| `resize(cols, rows)` | resize the terminal. PTY processes only (`not_a_pty` otherwise) |
+
+Handles (`p_<hex>`) are minted per agent boot. They survive pause/resume for free, because the registry lives in guest memory and that is exactly what a memory snapshot captures — they do **not** survive a stop/start or a cold boot. Persist the handle and reconnect later with `sbx.process.get(handle)`.
+
+Offsets never advance implicitly: pass back the `stdout_offset` you were given, or two readers tailing one process steal each other's bytes. A non-zero `stdout_dropped` means the ring evicted output before your read reached it.
+
+A guest too old for the managed-process verbs answers 409 `managed_procs_unsupported`. That is a template to rebuild rather than an outage, and `exec` is unaffected on the same box — branch on `e.code == "managed_procs_unsupported"`. See [managed processes](../processes.md).
+
 ### Files
 
 `sbx.files` reads and writes anywhere in the guest filesystem. See [filesystem](../filesystem.md).

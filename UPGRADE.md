@@ -240,13 +240,42 @@ the difference between "host died, ≤1 interval of state lost" and "data gone."
 
 ## invm-agent (in-guest) & templates
 
-invm-agent is baked into the rootfs at template-build time, so **only sandboxes
-created from a rebuilt template get the new agent** — existing running sandboxes
-keep the agent they were born with. For an in-guest fix that must reach the
-existing fleet, plan a rolling **recreate** (or snapshot→restore onto a new
-template). Keep invm-agent wire-compatible across versions so old guests keep
-talking to a new CP/host-agent. `deploy-hosts.sh` ships the new invm-agent binary
-to the host's build dir; it only affects **future** rootfs builds.
+invm-agent is baked into the rootfs at template-build time, so **a rebuilt
+template is what changes the agent a NEW sandbox is born with**. `deploy-hosts.sh`
+ships the new invm-agent binary to the host's build dir; that only affects future
+rootfs builds. Keep invm-agent wire-compatible across versions so old guests keep
+talking to a new CP/host-agent.
+
+**A running sandbox no longer has to be recreated to get a new agent.** The agent
+supports live, in-place replacement over the existing vsock channel:
+
+1. `write_file` the new binary to a temp path on the same filesystem as the
+   installed agent (never over the running binary — that is `ETXTBSY`).
+2. `agent_upgrade` with the binary's SHA-256. The agent verifies the digest, that
+   the file is ELF, and that `<path> --version` runs, `rename(2)`s it into place,
+   then `execve`s itself.
+
+Because it is `execve` and not a restart, the process keeps its PID, its children
+and its open file descriptors. Two things follow that make this usable where a
+restart is not:
+
+- **It is safe when the agent is PID 1**, which is how basic rootfs images run it.
+  Killing and restarting PID 1 panics the kernel; replacing its image does not.
+- **Managed processes survive the handover**, including their output ring buffers
+  and their offsets, so a customer's long-running server does not notice.
+
+What it costs: **in-flight RPCs on other connections are lost** when their sockets
+close with the exec. Don't upgrade a guest while an `exec` you care about is in
+flight. Wire contract: `docs/internal/guest-proc-protocol.md`.
+
+**Still missing** (see gap 5 below): there is no operator-facing path to drive
+this. `agent_upgrade` and `agent_info` are guest verbs with no REST route, no CLI
+command and no fleet orchestration, so today an upgrade is a hand-driven RPC per
+sandbox. There is also no version inventory: `agent_info` reports `agent_version`
+and `caps` per guest, but nothing aggregates it, so "which of my running sandboxes
+are on the old agent" is not a question the fleet can answer yet. A rolling
+recreate (or snapshot→restore onto a new template) is still the only *tooled*
+way to move the fleet.
 
 ## Edge / preview URLs
 
@@ -315,5 +344,12 @@ command visibility timeouts, retention sweeps. Two caveats:
    the roll on any unhealthy host.
 4. **Auto-evacuate** reconciler step keyed on `state='draining'` (+ capacity
    pre-check).
-5. **invm-agent fleet-update** path (rolling recreate tooling).
+5. **invm-agent fleet-update** — **mechanism done, tooling not.** The guest can be
+   upgraded in place (`agent_upgrade`, `execve`, safe at PID 1, managed processes
+   survive) and can report what it is running (`agent_info` → `agent_version` +
+   `caps`). Remaining: expose both as an operator surface (REST route + CLI),
+   aggregate the per-guest versions into a fleet inventory so old agents are
+   findable, and orchestrate the roll (batch, verify `agent_info` reports the new
+   version, abort on failure) the way `deploy-hosts.sh` already does for hosts.
+   Until then, rolling recreate is still the only tooled path.
 6. **Billing sampler** elapsed-accrual fix.
