@@ -1166,6 +1166,14 @@ func register() (string, error) {
 		// while it MERGES metadata. A rolled-back agent has to be able to lose
 		// the capability, and a merged key never falls.
 		"secretsV": secretsCapability(),
+		// CAS quarantine READER contract — see cas.TrashWireVersion. Top-level
+		// and sent unconditionally for the same reason secretsV is: the control
+		// plane REPLACES hosts.cas_trash_v from it, so a rolled-back agent has
+		// to be able to lose the capability, and a merged metadata key never
+		// falls. Unlike secretsV this is a build constant, not a runtime probe:
+		// the fallback is a code path with nothing to arm, so it is already
+		// true at register.
+		"casTrashV": cas.TrashWireVersion,
 		"metadata": map[string]any{
 			"dataRoot": dataRoot, "gpuPCIs": gpuPCIs, "cpuModel": hostCpuModel,
 			// Network-policy wire version this agent enforces. The control plane
@@ -1325,6 +1333,11 @@ func heartbeatLoop(ctx context.Context) {
 			// it", never "this beat happened to omit it".
 			advertisedSecretsV := secretsCapability()
 			body["secretsV"] = advertisedSecretsV
+			// Quarantine-reader contract, on every beat and unconditionally.
+			// The CP writes hosts.cas_trash_v from this field with absent ⇒ 0,
+			// so a beat that omitted it would retract the capability and stall
+			// the fleet's chunk sweep until the next one that carried it.
+			body["casTrashV"] = cas.TrashWireVersion
 			// Same idea for the OTHER cross-host path: whether this host can ssh
 			// to a peer, which is what the rsync transfer fallback needs. The
 			// agent has no peer list to probe unprompted, so this reports the

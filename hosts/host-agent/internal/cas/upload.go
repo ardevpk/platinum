@@ -62,6 +62,25 @@ func TrashChunkKey(prefix, sha string) string {
 	return path.Join(prefix, TrashChunkKeyPrefix, sha[:2], sha)
 }
 
+// TrashWireVersion is the quarantine-reader contract this binary implements: it
+// says "my materializer falls back to TrashChunkKey() when a chunk is missing
+// from ChunkKey()". The agent advertises it on register and on every heartbeat,
+// and the control-plane sweep refuses to move a chunk into the quarantine while
+// any host in the fleet reports less (apps/api/src/casGC.ts).
+//
+// That gate is the point. The sweep and the reader ship in the same commit but
+// reach production on two different rollouts, and in between "quarantined" and
+// "deleted" are the same thing to a host that does not look in the trash. Bump
+// this ONLY together with a change to the key layout above, and expect the
+// fleet to be refused a sweep until the roll completes — that refusal is the
+// feature.
+//
+// A build constant rather than a runtime probe, unlike secretsWireVersion:
+// there is nothing to arm. The fallback is a code path in Materializer, so a
+// binary that contains it can always take it. A host with no S3 at all reports
+// it too and is harmless — it never fetches a chunk from either namespace.
+const TrashWireVersion = 1
+
 // ManifestKey returns the S3 key for a template's manifest.
 func ManifestKey(prefix, templateID string) string {
 	return path.Join(prefix, ManifestKeyPrefix, templateID, "manifest.json")

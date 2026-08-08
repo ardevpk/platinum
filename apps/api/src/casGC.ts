@@ -75,6 +75,23 @@ const RUN_INTERVAL_MS = 24 * 60 * 60 * 1000;
 // before the first destructive run fires.
 const FIRST_RUN_DELAY_MS = 15 * 60 * 1000;
 
+// The quarantine namespace's wire version: the reader contract a host must
+// implement before this sweep is allowed to move a byte into it. Bump only if
+// the trash key layout changes, and only together with cas.TrashChunkKey.
+export const CAS_TRASH_WIRE_VERSION = 1;
+
+// Host states that can still need to READ a chunk. Materialization happens on
+// start/resume, so a host that can hold a running VM can demand any chunk any
+// of its manifests names. `draining` is in for the same reason it is in
+// LEASEABLE_HOST_STATES: it is still running every VM it holds.
+//
+// `lost` and `gone` are deliberately OUT. Waiting on a box that is not
+// answering would wedge the sweep behind a dead machine forever, and this file
+// has learned twice now that a sweep which silently never runs is its own
+// outage. `installing`/`verifying` are out because they have not completed a
+// register yet; they will do so on a current binary.
+const QUARANTINE_READER_STATES = ['ready', 'draining'] as const;
+
 type S3Cfg = { bucket: string; endpoint: string; access: string; secret: string; region: string; prefix: string };
 
 function s3Cfg(): S3Cfg | null {
@@ -176,6 +193,70 @@ export async function liveManifestKeys(): Promise<LiveManifest[]> {
 
 const transientS3Err = (msg: string) =>
   /rate limit|throttl|timeout|temporar|503|500|reset/i.test(msg);
+
+/**
+ * May this sweep move chunks into the quarantine namespace yet?
+ *
+ * The quarantine is only half a mechanism. Moving a chunk to chunks-trash/ is
+ * safe BECAUSE a reader that still needs it looks there and finds it
+ * (cas/materialize.go, "served from quarantine"). That reader ships in the
+ * host-agent, on its own rollout, days after the control plane that sweeps.
+ * Between the two the sweep is not reversible at all: a chunk it misjudges is,
+ * for every host on the old binary, exactly as gone as if it had been deleted —
+ * the failure the quarantine was built to remove.
+ *
+ * Nothing checked. The ordering held in prod on 2026-08-07 because a person
+ * remembered it, and the same person's runbook opens with "after the host
+ * rollout". A precondition that only a human enforces is one a new host
+ * install, a rollback, or a second region will eventually violate quietly. So
+ * it becomes a gate, on the same wire-version channel the org-secret datapath
+ * already uses (hosts.secret_policy_v).
+ *
+ * Fail CLOSED, and note WHICH hosts: not knowing what the fleet can read is not
+ * a licence to move data out from under it.
+ */
+export async function fleetCanReadQuarantine(): Promise<QuarantineGate> {
+  try {
+    const rows = (await sql`
+      SELECT id, agent_version, cas_trash_v
+        FROM hosts
+       WHERE state = ANY(${[...QUARANTINE_READER_STATES]}::text[])`) as any[];
+    return quarantineGate(rows.map(r => ({
+      id: r.id, agentVersion: r.agent_version, casTrashV: r.cas_trash_v,
+    })));
+  } catch (e: any) {
+    return { ok: false, reason: `host capability query failed (abort): ${e?.message ?? e}` };
+  }
+}
+
+/** Exactly the columns the decision needs — nothing else is read. */
+export type QuarantineReaderRow = { id: string; agentVersion: string | null; casTrashV: number | null };
+export type QuarantineGate = { ok: boolean; reason?: string };
+
+/**
+ * The policy half, pure, over the rows fleetCanReadQuarantine() fetched. Split
+ * out for the same reason orgSecrets/lease.ts splits hostLeaseGate from its
+ * query: this is a safety decision, so it should be testable by stating a fleet
+ * rather than by arranging one.
+ */
+export function quarantineGate(rows: QuarantineReaderRow[]): QuarantineGate {
+  // An empty fleet is not a green light. Either every host is down — in which
+  // case there is no hurry to reclaim — or this CP cannot see the fleet, and
+  // that is the state in which it is least entitled to move anything.
+  if (rows.length === 0) return { ok: false, reason: 'no ready/draining hosts — refusing to quarantine' };
+  const lagging = rows.filter(h => (h.casTrashV ?? 0) < CAS_TRASH_WIRE_VERSION);
+  if (lagging.length === 0) return { ok: true };
+  // Name the hosts. A refusal an operator cannot act on just becomes noise they
+  // learn to skip, and the action here is specific: roll THESE boxes.
+  const named = lagging.slice(0, 5)
+    .map(h => `${h.id}(v${h.casTrashV ?? 0}, agent ${h.agentVersion ?? '?'})`).join(', ');
+  return {
+    ok: false,
+    reason: `${lagging.length} of ${rows.length} hosts cannot read the quarantine namespace `
+      + `(need casTrashV>=${CAS_TRASH_WIRE_VERSION}): ${named}${lagging.length > 5 ? ', …' : ''}`
+      + ' — roll the host-agent before sweeping',
+  };
+}
 
 /** Where a chunk key's quarantined twin lives. */
 export function trashKeyFor(chunkKey: string, trashPrefix: string): string {
@@ -458,6 +539,25 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
   // with the host-agent, and the fleet has to carry it BEFORE anything expires
   // trash. Until then this sweep is monotonic: it moves bytes out of the way and
   // never destroys them.
+  //
+  // Monotonic is not the same as harmless, which is why the gate below exists.
+  // "The bytes still exist somewhere" only helps a host that knows to look
+  // there. On a host still running the previous binary the fallback is absent,
+  // so a chunk quarantined while referenced fails its materialize exactly as a
+  // deleted one would — with the added insult that the data was right there.
+  // The reader has to be fleet-wide BEFORE the writer starts moving things, and
+  // that ordering is now enforced here instead of being remembered.
+  if (!opts.dryRun && orphanKeys.length) {
+    const gate = await fleetCanReadQuarantine();
+    if (!gate.ok) {
+      return {
+        ...base, liveManifests: manifests.length, liveChunks: live.size, scanned,
+        orphans: orphanKeys.length, skippedFresh, bytesOrphan,
+        otherBuckets: [...otherBuckets],
+        reason: `quarantine gate closed: ${gate.reason}`, ms: Date.now() - t0,
+      };
+    }
+  }
   let freed = 0, bytesFreed = 0;
   if (!opts.dryRun && orphanKeys.length) {
     let i = 0;
@@ -519,20 +619,81 @@ export function startCasChunkGc(): void {
     return;
   }
   console.log(`[cas-gc-s3] periodic S3 chunk GC armed (first run in ${FIRST_RUN_DELAY_MS / 60000}m, then daily)`);
+  void preflightS3Access();
   const tick = async () => {
     // Re-check leadership at fire time: runAsLeader started us, but a long-lived
     // interval must not run on a CP that has since lost the lease.
     if (!isLeader()) return;
     try {
       const res = await runCasChunkGc({ dryRun: false });
-      // An aborted run used to return its reason to nobody: only the success
-      // path logged, so a sweep that fail-closed on every single execution —
-      // wrong credentials, one unreadable manifest, a LIST permission that was
-      // never granted — produced no output at all. The leak this exists to fix
-      // then grows forever and the first symptom is the bill. Observed on a live
-      // fleet: every run aborting on `Access Denied`, silently, indefinitely.
-      if (!res.ran) console.warn(`[cas-gc-s3] sweep did not run: ${res.reason}`);
+      if (!res.ran) reportAbort(res.reason);
     } catch (e: any) { console.warn(`[cas-gc-s3] periodic run errored (retries next cycle): ${e?.message ?? e}`); }
   };
   setTimeout(() => { void tick(); setInterval(() => void tick(), RUN_INTERVAL_MS).unref(); }, FIRST_RUN_DELAY_MS).unref();
+}
+
+// Losing to the lease is the ONE abort that is working as designed: another CP
+// holds the sweep and is running it right now. Everything else means this fleet
+// is not reclaiming, and wants a human.
+const BENIGN_ABORT = /another cas sweep is already running/;
+
+/**
+ * Report a sweep that did not run.
+ *
+ * An aborted run used to return its reason to nobody: only the success path
+ * logged. Then it became a console.warn, which is the same nobody with extra
+ * steps — capabilityLoss.ts opens with why ("console.log is not a signal.
+ * Nobody tails a control plane at 03:00"), and a sweep that fail-closes on every
+ * execution is precisely a capability the CP has silently lost.
+ *
+ * Not theoretical. On 2026-08-08, across the fleet: the staging namespace and
+ * the local control plane were BOTH aborting on `Access Denied` on every run —
+ * their S3 key could not read a single manifest — and had been since the sweep
+ * shipped. Six PT_S3_* variables were set, so every check that asks "is S3
+ * configured" said yes. Nothing reclaimed, and nothing said so.
+ */
+function reportAbort(reason: string | undefined): void {
+  const why = reason ?? 'unknown';
+  if (BENIGN_ABORT.test(why)) {
+    console.log(`[cas-gc-s3] sweep skipped: ${why}`);
+    return;
+  }
+  capabilityLost('cas.gc.aborted',
+    `the S3 chunk sweep fail-closed and reclaimed nothing: ${why}. Dead chunks accumulate for as `
+    + 'long as this persists, and because the sweep is fail-closed it will keep aborting on its own '
+    + 'rather than recovering. First visible symptom is the object-storage bill or a host disk '
+    + 'filling, days later.',
+    { reason: why });
+}
+
+/**
+ * Prove the configured credentials can actually READ the chunk store.
+ *
+ * s3Cfg() only checks that six environment variables are non-empty, and every
+ * "is S3 configured?" test in this codebase is that same presence check. A key
+ * that is set and refused looks identical to a working one from inside the
+ * process — the CP logs "armed", reports full capability, and then aborts every
+ * run 15 minutes later and daily after that.
+ *
+ * One bounded LIST at arm time collapses that gap: after this, "armed" means
+ * "has read the bucket", and a credential that cannot is reported at boot,
+ * beside the deploy that caused it, rather than inferred later from a bill.
+ * Deliberately not fatal — a CP that cannot GC is still a CP that serves
+ * traffic.
+ */
+async function preflightS3Access(): Promise<void> {
+  const cfg = s3Cfg();
+  if (!cfg) return;
+  const chunkPrefix = cfg.prefix ? `${cfg.prefix}/chunks/` : 'chunks/';
+  try {
+    await makeClient(cfg).list({ prefix: chunkPrefix, maxKeys: 1 });
+    console.log(`[cas-gc-s3] preflight OK — ${cfg.bucket}/${chunkPrefix} is readable`);
+  } catch (e: any) {
+    capabilityLost('cas.gc.unreadable',
+      `PT_S3_* is fully configured but the credentials cannot read ${cfg.bucket}/${chunkPrefix}: `
+      + `${e?.message ?? e}. Every sweep will fail-closed and reclaim nothing, and the same key is `
+      + 'copied into every host installed from this control plane (/install.sh), where it silently '
+      + 'breaks chunked-template materialization too. This is an IAM grant, not a code fix.',
+      { bucket: cfg.bucket, prefix: chunkPrefix, endpoint: cfg.endpoint });
+  }
 }
