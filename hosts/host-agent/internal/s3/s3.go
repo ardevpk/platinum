@@ -385,6 +385,7 @@ type ProbeResult struct {
 	TrashRead    bool
 	ChunksEmpty  bool
 	TrashEmpty   bool
+	TrashTested  bool // false when chunks/ failed and we never got this far
 }
 
 // Summary is one line an operator can act on, and never claims more than was
@@ -401,9 +402,12 @@ func (p ProbeResult) Summary() string {
 		}
 		return "unreadable"
 	}
+	trash := "not tested"
+	if p.TrashTested {
+		trash = part(p.TrashListed, p.TrashRead, p.TrashEmpty)
+	}
 	return fmt.Sprintf("chunks/: %s; chunks-trash/: %s",
-		part(p.ChunksListed, p.ChunksRead, p.ChunksEmpty),
-		part(p.TrashListed, p.TrashRead, p.TrashEmpty))
+		part(p.ChunksListed, p.ChunksRead, p.ChunksEmpty), trash)
 }
 
 func (c *Client) ProbeRead(ctx context.Context) (ProbeResult, error) {
@@ -420,6 +424,7 @@ func (c *Client) ProbeRead(ctx context.Context) (ProbeResult, error) {
 	// most likely to have missed: it is newer than every policy written before
 	// the quarantine existed. A host that cannot read it loses the fallback
 	// silently — it just fails the materialize instead of recovering.
+	out.TrashTested = true
 	listed, read, empty, err = c.probePrefix(pctx, c.Key(casTrashPrefix)+"/")
 	out.TrashListed, out.TrashRead, out.TrashEmpty = listed, read, empty
 	return out, err
@@ -438,8 +443,14 @@ func TrashPrefixForProbe() string { return casTrashPrefix }
 // probePrefix LISTs one key and, if there is one, range-GETs its first byte.
 func (c *Client) probePrefix(ctx context.Context, prefix string) (listed, read, empty bool, err error) {
 	var key string
+	// RECURSIVE. Without it minio-go sends a delimiter and the first result is a
+	// COMMON PREFIX, not an object — chunks are sharded, so that is
+	// "<prefix>/chunks/00/", which range-GETs as "The specified key does not
+	// exist". Caught against the real bucket; a fake that always answers with a
+	// full key cannot see it, which is why the test below sends a common prefix
+	// whenever a delimiter is present.
 	for obj := range c.mc.ListObjects(ctx, c.cfg.Bucket, minio.ListObjectsOptions{
-		Prefix: prefix, MaxKeys: 1,
+		Prefix: prefix, MaxKeys: 1, Recursive: true,
 	}) {
 		if obj.Err != nil {
 			return false, false, false, fmt.Errorf("list %s/%s: %w", c.cfg.Bucket, prefix, obj.Err)
