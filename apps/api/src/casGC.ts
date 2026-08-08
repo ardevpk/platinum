@@ -80,17 +80,41 @@ const FIRST_RUN_DELAY_MS = 15 * 60 * 1000;
 // the trash key layout changes, and only together with cas.TrashChunkKey.
 export const CAS_TRASH_WIRE_VERSION = 1;
 
-// Host states that can still need to READ a chunk. Materialization happens on
-// start/resume, so a host that can hold a running VM can demand any chunk any
-// of its manifests names. `draining` is in for the same reason it is in
-// LEASEABLE_HOST_STATES: it is still running every VM it holds.
+// Host states that can still need to READ a chunk, now or shortly.
+//
+// Materialization happens on start/resume, so any host that can hold a running
+// VM can demand any chunk its manifests name. `draining` is in for the same
+// reason it is in LEASEABLE_HOST_STATES: it is still running every VM it holds.
+//
+// `quarantined` and `verifying` are in because BOTH CAN BECOME ACTIVE AGAIN
+// without any new information reaching this sweep. `quarantined` is an
+// operator-set sticky state (hosts.ts: "operator-set states and stay sticky"),
+// so it is one dashboard click from `ready`. `verifying` is the state a host
+// registers into, and nothing guarantees it registered on a current binary — a
+// rollback lands exactly there. Excluding them meant a host could sit out the
+// gate at v0, get flipped to ready, and immediately be asked to materialize
+// something whose chunks were moved while it was not being counted.
 //
 // `lost` and `gone` are deliberately OUT. Waiting on a box that is not
 // answering would wedge the sweep behind a dead machine forever, and this file
 // has learned twice now that a sweep which silently never runs is its own
-// outage. `installing`/`verifying` are out because they have not completed a
-// register yet; they will do so on a current binary.
-const QUARANTINE_READER_STATES = ['ready', 'draining'] as const;
+// outage. A `lost` host that comes back re-registers into `verifying`, which is
+// gated above, so it cannot slip in unnoticed either.
+//
+// `installing` is OUT because there is no agent yet to have an opinion: it has
+// never heartbeaten, so counting it would gate the sweep on every install in
+// progress. It becomes `verifying` before it can serve anything.
+export const QUARANTINE_READER_STATES = ['ready', 'draining', 'quarantined', 'verifying'] as const;
+
+// How many chunks move between gate re-checks. The gate is a statement about
+// the fleet AT AN INSTANT, and a sweep is not an instant — prod's took long
+// enough to move 118,837 objects across two days. A single check up front
+// licenses every move that follows it, including the ones that happen after an
+// agent rolls back or an operator un-quarantines a host still on an old build.
+//
+// 500 is ~a minute of moving at QUARANTINE_CONCURRENCY, so a fleet that
+// regresses is noticed in about that, against one extra host query per batch.
+const QUARANTINE_BATCH = 500;
 
 type S3Cfg = { bucket: string; endpoint: string; access: string; secret: string; region: string; prefix: string };
 
@@ -422,6 +446,53 @@ export async function claimSweepLease(holder: string): Promise<boolean> {
   }
 }
 
+/**
+ * Move the orphan set in batches, re-asking the gate before each one.
+ *
+ * Takes its gate and its mover as functions so the stop behaviour can be tested
+ * against a fleet that regresses mid-sweep — the case that matters and the one
+ * that is impossible to arrange against a real bucket.
+ *
+ * Stopping early is deliberately NOT a failure. Every batch that ran was
+ * licensed by a gate that was open when it ran, and those moves are safe and
+ * reversible; the run reports how far it got and the next one resumes, because
+ * a chunk that is still an orphan is still an orphan tomorrow.
+ */
+export async function quarantineInBatches(args: {
+  keys: string[];
+  sizes: number[];
+  gate: () => Promise<QuarantineGate>;
+  move: (key: string, size: number) => Promise<boolean>;
+  batchSize?: number;
+  concurrency?: number;
+}): Promise<{ moved: number; stoppedBy?: string }> {
+  const batchSize = args.batchSize ?? QUARANTINE_BATCH;
+  const concurrency = args.concurrency ?? QUARANTINE_CONCURRENCY;
+  let moved = 0;
+  for (let start = 0; start < args.keys.length; start += batchSize) {
+    const gate = await args.gate();
+    if (!gate.ok) {
+      if (moved) {
+        console.warn(`[cas-gc-s3] stopping after ${moved} of ${args.keys.length}: ${gate.reason}`);
+      }
+      return { moved, stoppedBy: gate.reason };
+    }
+    const end = Math.min(start + batchSize, args.keys.length);
+    let i = start;
+    const worker = async () => {
+      while (i < end) {
+        const idx = i++;
+        if (await args.move(args.keys[idx]!, args.sizes[idx] ?? 0)) moved++;
+      }
+    };
+    // Lower than the delete concurrency: a quarantine is a GET + PUT + stat +
+    // DELETE rather than one DELETE, and 64-wide already tripped Scaleway's
+    // per-bucket throttle on the original cleanup.
+    await Promise.all(Array.from({ length: Math.min(concurrency, end - start) }, worker));
+  }
+  return { moved };
+}
+
 async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promise<CasGcResult> {
   const base: CasGcResult = {
     ran: false, dryRun: opts.dryRun, liveManifests: 0, liveChunks: 0, scanned: 0,
@@ -547,35 +618,34 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
   // deleted one would — with the added insult that the data was right there.
   // The reader has to be fleet-wide BEFORE the writer starts moving things, and
   // that ordering is now enforced here instead of being remembered.
+  // Re-checked PER BATCH, not once. The gate answers a question about the fleet
+  // at an instant, and a sweep is not an instant — prod's has been moving
+  // objects across two days. A single check up front licenses every move that
+  // follows it, including the ones after an agent rolls back mid-sweep or an
+  // operator returns a quarantined host to service on an old build.
+  let freed = 0, bytesFreed = 0, gateStop: string | undefined;
   if (!opts.dryRun && orphanKeys.length) {
-    const gate = await fleetCanReadQuarantine();
-    if (!gate.ok) {
+    const res = await quarantineInBatches({
+      keys: orphanKeys, sizes: orphanSizes,
+      gate: fleetCanReadQuarantine,
+      move: (key, size) => quarantineChunk(defClient, key, size, trashPrefix),
+    });
+    freed = res.moved;
+    gateStop = res.stoppedBy;
+    // Approximate freed bytes from orphan average (per-object size already summed).
+    bytesFreed = orphanKeys.length ? Math.round((bytesOrphan * freed) / orphanKeys.length) : 0;
+    // Refused before moving anything: nothing happened, so it is an abort with a
+    // reason, exactly as a bad credential is. Stopping PART WAY is not an abort —
+    // the batches that ran were licensed by a gate that was open at the time, and
+    // the run reports what it did.
+    if (gateStop && freed === 0) {
       return {
         ...base, liveManifests: manifests.length, liveChunks: live.size, scanned,
         orphans: orphanKeys.length, skippedFresh, bytesOrphan,
         otherBuckets: [...otherBuckets],
-        reason: `quarantine gate closed: ${gate.reason}`, ms: Date.now() - t0,
+        reason: `quarantine gate closed: ${gateStop}`, ms: Date.now() - t0,
       };
     }
-  }
-  let freed = 0, bytesFreed = 0;
-  if (!opts.dryRun && orphanKeys.length) {
-    let i = 0;
-    // Retry transient failures (Scaleway throttle / 5xx) a couple of times with
-    // backoff before giving up on a key; a dropped key just reappears next run,
-    // but retrying keeps a single large cleanup from leaving a long tail.
-    const worker = async () => {
-      while (i < orphanKeys.length) {
-        const idx = i++;
-        if (await quarantineChunk(defClient, orphanKeys[idx]!, orphanSizes[idx] ?? 0, trashPrefix)) freed++;
-      }
-    };
-    // Lower than the delete concurrency: a quarantine is a GET + PUT + stat +
-    // DELETE rather than one DELETE, and 64-wide already tripped Scaleway's
-    // per-bucket throttle on the original cleanup.
-    await Promise.all(Array.from({ length: Math.min(QUARANTINE_CONCURRENCY, orphanKeys.length) }, worker));
-    // Approximate freed bytes from orphan average (per-object size already summed).
-    bytesFreed = orphanKeys.length ? Math.round((bytesOrphan * freed) / orphanKeys.length) : 0;
   }
 
   const result: CasGcResult = {
@@ -597,8 +667,18 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
     `liveManifests=${result.liveManifests} liveChunks=${result.liveChunks} | ` +
     `scanned=${scanned} orphans=${result.orphans} (${(bytesOrphan / 1 / (1 << 30)).toFixed(2)} GiB) ` +
     `deleted=${freed} skippedFresh=${skippedFresh} | ${result.ms}ms` +
+    (gateStop ? ` | STOPPED EARLY: ${gateStop}` : '') +
     (otherBuckets.size ? ` | NOTE unswept other-bucket manifests: ${[...otherBuckets].join(',')}` : ''),
   );
+  // A run that moved some and then stopped is not an abort — it did real work —
+  // but the fleet regressed under it, and that is the same thing an operator has
+  // to go fix. Reported here because the ran=true path never reaches reportAbort.
+  if (gateStop) {
+    capabilityLost('cas.gc.gated',
+      `the S3 chunk sweep stopped part way (${freed} of ${orphanKeys.length} moved): ${gateStop}. `
+      + 'A host stopped being able to read the quarantine namespace while the sweep was running.',
+      { reason: gateStop, moved: freed, planned: orphanKeys.length });
+  }
   return result;
 }
 
@@ -699,9 +779,23 @@ async function preflightS3Access(): Promise<void> {
   const cfg = s3Cfg();
   if (!cfg) return;
   const chunkPrefix = cfg.prefix ? `${cfg.prefix}/chunks/` : 'chunks/';
+  const client = makeClient(cfg);
   try {
-    await makeClient(cfg).list({ prefix: chunkPrefix, maxKeys: 1 });
-    console.log(`[cas-gc-s3] preflight OK — ${cfg.bucket}/${chunkPrefix} is readable`);
+    // LIST first, then actually FETCH one of the objects it named. ListBucket
+    // and GetObject are separate grants and a policy can hold one without the
+    // other, so a LIST that succeeds proves only that a LIST succeeds — while
+    // the sweep spends its whole life doing GETs (every manifest, and the body
+    // of every chunk it quarantines).
+    const page: any = await client.list({ prefix: chunkPrefix, maxKeys: 1 });
+    const first = (page?.contents ?? [])[0];
+    if (!first) {
+      // Nothing to fetch. Say exactly that rather than calling it verified — an
+      // empty namespace is normal for a fleet that has not built anything yet.
+      console.log(`[cas-gc-s3] preflight — ${cfg.bucket}/${chunkPrefix} is listable but empty (no object to read)`);
+      return;
+    }
+    await client.file(first.key).slice(0, 1).arrayBuffer();
+    console.log(`[cas-gc-s3] preflight OK — ${cfg.bucket}/${chunkPrefix} list + read verified`);
   } catch (e: any) {
     capabilityLost('cas.gc.unreadable',
       `PT_S3_* is fully configured but the credentials cannot read ${cfg.bucket}/${chunkPrefix}: `

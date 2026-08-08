@@ -366,21 +366,108 @@ func (c *Client) Stat(ctx context.Context, key string) (size int64, etag string,
 // read one byte of the bucket, and /install.sh copies that key into every host
 // it installs.
 //
-// An empty result is a PASS. The question is "may I read?", not "is there
-// anything here" — a brand-new namespace is legitimately empty.
-func (c *Client) ProbeRead(ctx context.Context) error {
-	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+// It probes BOTH namespaces the materializer reads — chunks/ and the
+// chunks-trash/ quarantine it falls back to — and it does not stop at LIST.
+// ListBucket and GetObject are separate grants, and a prefix-scoped policy can
+// allow one prefix and refuse its sibling, so a LIST that succeeds proves only
+// that a LIST succeeds. Where a namespace has an object, this range-GETs one
+// byte of it: the actual operation a materialize performs.
+//
+// An empty namespace is a PASS, and reported as such rather than as a verified
+// read. The question is "may I read?", not "is there anything here" — a
+// brand-new namespace is legitimately empty, and there is nothing to GET.
+//
+// Returns what was actually proven, so callers do not overclaim in logs.
+type ProbeResult struct {
+	ChunksListed bool
+	ChunksRead   bool // a real object was fetched, not merely listed
+	TrashListed  bool
+	TrashRead    bool
+	ChunksEmpty  bool
+	TrashEmpty   bool
+}
+
+// Summary is one line an operator can act on, and never claims more than was
+// tested.
+func (p ProbeResult) Summary() string {
+	part := func(listed, read, empty bool) string {
+		switch {
+		case read:
+			return "read verified"
+		case empty && listed:
+			return "listable, empty (no object to read)"
+		case listed:
+			return "listable"
+		}
+		return "unreadable"
+	}
+	return fmt.Sprintf("chunks/: %s; chunks-trash/: %s",
+		part(p.ChunksListed, p.ChunksRead, p.ChunksEmpty),
+		part(p.TrashListed, p.TrashRead, p.TrashEmpty))
+}
+
+func (c *Client) ProbeRead(ctx context.Context) (ProbeResult, error) {
+	pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	prefix := c.Key("chunks") + "/"
-	for obj := range c.mc.ListObjects(pctx, c.cfg.Bucket, minio.ListObjectsOptions{
+	var out ProbeResult
+	// chunks/ is required: without it nothing can be materialized at all.
+	listed, read, empty, err := c.probePrefix(pctx, c.Key("chunks")+"/")
+	out.ChunksListed, out.ChunksRead, out.ChunksEmpty = listed, read, empty
+	if err != nil {
+		return out, err
+	}
+	// chunks-trash/ is required too, and is the one a prefix-scoped policy is
+	// most likely to have missed: it is newer than every policy written before
+	// the quarantine existed. A host that cannot read it loses the fallback
+	// silently — it just fails the materialize instead of recovering.
+	listed, read, empty, err = c.probePrefix(pctx, c.Key(casTrashPrefix)+"/")
+	out.TrashListed, out.TrashRead, out.TrashEmpty = listed, read, empty
+	return out, err
+}
+
+// Duplicated from cas.TrashChunkKeyPrefix rather than imported: internal/cas
+// already depends on this package for its client, so importing it back would
+// be a cycle. Pinned against drift by TestTrashPrefixMatchesCas, which can see
+// both packages because cmd/host-agent imports each of them.
+const casTrashPrefix = "chunks-trash"
+
+// TrashPrefixForProbe exposes the constant above so the drift test has
+// something to compare against cas.TrashChunkKeyPrefix.
+func TrashPrefixForProbe() string { return casTrashPrefix }
+
+// probePrefix LISTs one key and, if there is one, range-GETs its first byte.
+func (c *Client) probePrefix(ctx context.Context, prefix string) (listed, read, empty bool, err error) {
+	var key string
+	for obj := range c.mc.ListObjects(ctx, c.cfg.Bucket, minio.ListObjectsOptions{
 		Prefix: prefix, MaxKeys: 1,
 	}) {
 		if obj.Err != nil {
-			return fmt.Errorf("list %s/%s: %w", c.cfg.Bucket, prefix, obj.Err)
+			return false, false, false, fmt.Errorf("list %s/%s: %w", c.cfg.Bucket, prefix, obj.Err)
 		}
+		key = obj.Key
 		break
 	}
-	return nil
+	if key == "" {
+		return true, false, true, nil // listable, nothing to read
+	}
+	opts := minio.GetObjectOptions{}
+	// One byte. Enough to prove GetObject; cheap enough to run on every host at
+	// boot without thinking about it.
+	if rerr := opts.SetRange(0, 0); rerr != nil {
+		return true, false, false, fmt.Errorf("range %s/%s: %w", c.cfg.Bucket, key, rerr)
+	}
+	o, gerr := c.mc.GetObject(ctx, c.cfg.Bucket, key, opts)
+	if gerr != nil {
+		return true, false, false, fmt.Errorf("get %s/%s: %w", c.cfg.Bucket, key, gerr)
+	}
+	defer o.Close()
+	// minio-go defers the request until first read, so the error surfaces HERE
+	// and not from GetObject above. Reading is not optional to the probe.
+	buf := make([]byte, 1)
+	if _, rerr := o.Read(buf); rerr != nil && rerr != io.EOF {
+		return true, false, false, fmt.Errorf("get %s/%s: %w", c.cfg.Bucket, key, rerr)
+	}
+	return true, true, false, nil
 }
 
 // Delete removes a key. Idempotent — deleting an absent key is not an error.

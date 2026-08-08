@@ -679,16 +679,7 @@ func main() {
 			// Not fatal, deliberately: local archive and locally-built
 			// templates still work, and a host that refuses to boot over this
 			// is worse than one that boots and says what it cannot do.
-			if perr := c.ProbeRead(context.Background()); perr != nil {
-				log.Printf("[host-agent] s3: DEGRADED bucket=%s endpoint=%s prefix=%q — credentials are set but CANNOT READ: %v",
-					cfg.Bucket, cfg.Endpoint, cfg.Prefix, perr)
-				log.Printf("[host-agent] s3: this host cannot materialize any template built elsewhere; check PT_S3_* in /etc/platinum/host.env")
-				captureErr(fmt.Errorf("s3 credentials configured but unreadable (%s/%s): %w", cfg.Bucket, cfg.Prefix, perr),
-					"s3-probe", map[string]string{"host": hostID, "bucket": cfg.Bucket, "prefix": cfg.Prefix})
-			} else {
-				log.Printf("[host-agent] s3: enabled bucket=%s endpoint=%s region=%s prefix=%q (chunked-template materializer + warmer ready, read verified)",
-					cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.Prefix)
-			}
+			probeS3Readable(c, cfg)
 			codec := "v1-raw"
 			if cas.CompressEnabled() {
 				codec = "v2-zstd"
@@ -1345,7 +1336,7 @@ func heartbeatLoop(ctx context.Context) {
 			// every time — wasted round-trip. True iff s3Client AND casMat
 			// are both non-nil (both are set together in main() when the
 			// PT_S3_* env vars are populated).
-			body["s3Configured"] = s3Client != nil && casMat != nil
+			body["s3Configured"] = s3CapabilityForBeat(s3Client != nil, casMat != nil, s3Readable.Load())
 			// Org-secret DELIVERY capability. Every beat, because this is the
 			// one advertisement that must be able to go DOWN: the CP writes
 			// hosts.secret_policy_v from it verbatim (absent ⇒ 0), so a host
