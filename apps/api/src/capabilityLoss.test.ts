@@ -48,6 +48,26 @@ describe('a lost capability is never silent', () => {
     expect(SRC.casGC.slice(Math.max(0, i - 400), i)).toContain('capabilityLost');
   });
 
+  test('a chunk GC that ABORTS every run announces itself too', () => {
+    // The harder half of the same failure, and the one that was live: S3 fully
+    // configured, so every "is S3 configured?" check says yes, while the key
+    // cannot read a single manifest and every sweep fail-closes. Found on
+    // 2026-08-08 on two of four namespaces — aborting on Access Denied since
+    // the sweep shipped, with a console.warn as its only trace.
+    const i = SRC.casGC.indexOf('the S3 chunk sweep fail-closed');
+    expect(i, 'the aborted-sweep path must be reported').toBeGreaterThan(-1);
+    expect(SRC.casGC.slice(Math.max(0, i - 400), i)).toContain('capabilityLost');
+  });
+
+  test('credentials that cannot read the bucket announce themselves at boot', () => {
+    // Presence of six env vars is not proof of access. Without a probe the CP
+    // logs "armed", claims the capability, and only contradicts itself 15
+    // minutes later in a line nobody is reading.
+    const i = SRC.casGC.indexOf('PT_S3_* is fully configured but');
+    expect(i, 'the unreadable-bucket path must be reported').toBeGreaterThan(-1);
+    expect(SRC.casGC.slice(Math.max(0, i - 400), i)).toContain('capabilityLost');
+  });
+
   test('the DB pool floor still alerts — the case that started this', () => {
     expect(SRC.db).toContain('POOL_FLOOR');
     expect(SRC.db).toContain('STARVED POOL');

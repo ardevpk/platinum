@@ -71,6 +71,11 @@ const RegisterBody = z.object({
   // ROLLED-BACK agent drops its capability the moment it restarts rather than
   // waiting for the first heartbeat. See hosts.secret_policy_v in db/schema.ts.
   secretsV: z.number().int().min(0).max(1_000_000).optional(),
+  // CAS quarantine READER wire version. Absent = an agent whose materializer
+  // does not look in chunks-trash/ ⇒ 0 ⇒ the S3 chunk sweep holds off. Written
+  // on every register (0 included) so a rolled-back agent loses the capability
+  // on restart. See hosts.cas_trash_v in db/schema.ts.
+  casTrashV: z.number().int().min(0).max(1_000_000).optional(),
   // Provider provenance — host-agent sets these from its env when booted
   // via the unified host-install.sh. Empty for manually-deployed hosts.
   provider:           z.string().optional(),
@@ -390,6 +395,14 @@ const HeartbeatBody = z.object({
   // security control, and "an older agent" is precisely the host that would
   // write a literal pt_secret_… placeholder onto a tenant's outbound request.
   secretsV: z.number().int().min(0).max(1_000_000).optional(),
+  // CAS quarantine READER wire version — whether this agent's materializer
+  // falls back to chunks-trash/ for a chunk that is missing from chunks/.
+  //
+  // Same shape and same reason as secretsV: sent on every beat, absent ⇒ 0, so
+  // a rollback to an agent without the fallback is visible within one beat. The
+  // S3 chunk sweep will not move a byte into the quarantine while any host
+  // reports less than the current version.
+  casTrashV: z.number().int().min(0).max(1_000_000).optional(),
 });
 
 const CompleteBody = z.object({
@@ -669,6 +682,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       agentVersion: body.agentVersion,
       metadata: body.metadata as any,
       secretPolicyV:      body.secretsV           ?? 0,
+      casTrashV:          body.casTrashV          ?? 0,
       provider:           body.provider           ?? '',
       providerInstanceId: body.providerInstanceId ?? '',
       providerRegion:     body.providerRegion     ?? '',
@@ -706,6 +720,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // placeholder on the wire. The heartbeat refreshes it every 5 s from
         // the same field.
         secretPolicyV: body.secretsV ?? 0,
+        // Same rule, same reason: REPLACED and written even when absent. An
+        // agent rolled back to a binary whose materializer cannot read
+        // chunks-trash/ must stop the sweep, and a preserved value would let it
+        // keep moving chunks somewhere that host will never look.
+        casTrashV: body.casTrashV ?? 0,
         // Family only overwrites on register when the new value is
         // non-empty. A host-agent that fails to classify its CPU sends
         // '' — we don't want that to wipe a previously-stored family
@@ -996,6 +1015,19 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Unconditional and outside the metadata branch below, so a beat that
     // carries nothing else still refreshes it.
     upd.secretPolicyV = body.secretsV ?? 0;
+
+    // ── CAS quarantine reader capability ─────────────────────────────────────
+    //
+    // hosts.cas_trash_v, same treatment and for the same reason: a column, from
+    // the beat itself, on EVERY beat, absent ⇒ 0.
+    //
+    // What reads it is the S3 chunk sweep, which moves chunks it believes are
+    // unreferenced into chunks-trash/ rather than deleting them. That is only
+    // reversible for a host that knows to look there. This field is how the
+    // sweep finds out, and it has to be able to fall: a host rolled back to an
+    // agent without the fallback would otherwise keep a stale `1` on its row
+    // and the sweep would go on moving chunks out from under it.
+    upd.casTrashV = body.casTrashV ?? 0;
 
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
