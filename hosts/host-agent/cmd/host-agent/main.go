@@ -612,6 +612,11 @@ func main() {
 	initObservability(agentVersion, hostID, region)
 	defer flushObservability()
 	defer guard("main")
+	// Let the CAS layer reach the same channel. It cannot import captureErr
+	// (cmd imports internal/cas, not the other way round), and the events it
+	// has to report — a chunk served out of the quarantine namespace — are
+	// fleet-wide facts about the control-plane sweep, not per-host noise.
+	cas.Report = captureErr
 	if heartbeatEnabled() {
 		log.Printf("[heartbeat] uptime heartbeat enabled (every ~%s)", heartbeatInterval)
 	} else {
@@ -663,8 +668,18 @@ func main() {
 				// (root cause of the 2026-07-08 new-project first-boot failures).
 				return guestBooting() || latestCPUUsedPct() > warmerCpuLimit
 			})
-			log.Printf("[host-agent] s3: enabled bucket=%s endpoint=%s region=%s prefix=%q (chunked-template materializer + warmer ready)",
-				cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.Prefix)
+			// Prove the credentials before claiming the capability. s3.New()
+			// makes no network call, so this line used to assert "ready" on the
+			// strength of four non-empty environment variables. A host whose
+			// key is refused registers, passes its self-test, joins as ready,
+			// and then fails every warmer cycle for the rest of its life — a
+			// host that can only ever run templates it built itself, looking
+			// from every dashboard exactly like a healthy idle one.
+			//
+			// Not fatal, deliberately: local archive and locally-built
+			// templates still work, and a host that refuses to boot over this
+			// is worse than one that boots and says what it cannot do.
+			probeS3Readable(c, cfg)
 			codec := "v1-raw"
 			if cas.CompressEnabled() {
 				codec = "v2-zstd"
@@ -1166,6 +1181,14 @@ func register() (string, error) {
 		// while it MERGES metadata. A rolled-back agent has to be able to lose
 		// the capability, and a merged key never falls.
 		"secretsV": secretsCapability(),
+		// CAS quarantine READER contract — see cas.TrashWireVersion. Top-level
+		// and sent unconditionally for the same reason secretsV is: the control
+		// plane REPLACES hosts.cas_trash_v from it, so a rolled-back agent has
+		// to be able to lose the capability, and a merged metadata key never
+		// falls. Unlike secretsV this is a build constant, not a runtime probe:
+		// the fallback is a code path with nothing to arm, so it is already
+		// true at register.
+		"casTrashV": cas.TrashWireVersion,
 		"metadata": map[string]any{
 			"dataRoot": dataRoot, "gpuPCIs": gpuPCIs, "cpuModel": hostCpuModel,
 			// Network-policy wire version this agent enforces. The control plane
@@ -1313,7 +1336,7 @@ func heartbeatLoop(ctx context.Context) {
 			// every time — wasted round-trip. True iff s3Client AND casMat
 			// are both non-nil (both are set together in main() when the
 			// PT_S3_* env vars are populated).
-			body["s3Configured"] = s3Client != nil && casMat != nil
+			body["s3Configured"] = s3CapabilityForBeat(s3Client != nil, casMat != nil, s3Readable.Load())
 			// Org-secret DELIVERY capability. Every beat, because this is the
 			// one advertisement that must be able to go DOWN: the CP writes
 			// hosts.secret_policy_v from it verbatim (absent ⇒ 0), so a host
@@ -1325,6 +1348,11 @@ func heartbeatLoop(ctx context.Context) {
 			// it", never "this beat happened to omit it".
 			advertisedSecretsV := secretsCapability()
 			body["secretsV"] = advertisedSecretsV
+			// Quarantine-reader contract, on every beat and unconditionally.
+			// The CP writes hosts.cas_trash_v from this field with absent ⇒ 0,
+			// so a beat that omitted it would retract the capability and stall
+			// the fleet's chunk sweep until the next one that carried it.
+			body["casTrashV"] = cas.TrashWireVersion
 			// Same idea for the OTHER cross-host path: whether this host can ssh
 			// to a peer, which is what the rsync transfer fallback needs. The
 			// agent has no peer list to probe unprompted, so this reports the

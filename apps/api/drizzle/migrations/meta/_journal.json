@@ -288,6 +288,13 @@
       "when": 1786043607833,
       "tag": "0040_abnormal_flatman",
       "breakpoints": true
+    },
+    {
+      "idx": 41,
+      "version": "7",
+      "when": 1786185439623,
+      "tag": "0041_curly_punisher",
+      "breakpoints": true
     }
   ]
 }

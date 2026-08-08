@@ -208,6 +208,22 @@ export const hosts = pgTable('hosts', {
   // machine those sandboxes' bundles are sealed to. What decides whether a host
   // may hold a credential at all is the sealing key and its trust soak.
   secretPolicyV: integer('secret_policy_v').notNull().default(0),
+  // CAS quarantine READER capability: the wire version of chunks-trash/ this
+  // agent knows to fall back to when a chunk is missing from chunks/. 0 = this
+  // host's materializer looks only in the live namespace.
+  //
+  // Read by the S3 chunk sweep before it moves anything (casGC.ts,
+  // fleetCanReadQuarantine). The sweep's whole safety claim is that a
+  // misjudged chunk is recoverable because a reader finds it in the
+  // quarantine; on a host without the fallback that claim is simply false, and
+  // the sweep must not run ahead of the rollout that makes it true.
+  //
+  // A column, and one that must be able to FALL, for the same reason
+  // secret_policy_v is: a host rolled back to an older agent sends nothing, and
+  // both ways metadata is written merge upward, so a metadata key would keep
+  // asserting a reader that is no longer there. Absent ⇒ 0, every register and
+  // every heartbeat.
+  casTrashV: integer('cas_trash_v').notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   stateIdx: index('hosts_state_idx').on(t.state, t.region),

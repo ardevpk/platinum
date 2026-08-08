@@ -814,9 +814,22 @@ func (m *Materializer) fetchChunk(ctx context.Context, sha string, expectedLen i
 	if blob, terr := m.s3GetChunkBlob(ctx, trashKey); terr == nil {
 		if data, derr := m.decodeVerifyCache(blob, sha, expectedLen, localPath); derr == nil {
 			log.Printf("[cas] chunk %s served from quarantine (%s) — it was swept while still referenced", sha, trashKey)
+			// Reported, not just logged. Reaching here proves the sweep's live
+			// set was wrong about a chunk somebody still needs, and the only
+			// reason this was survivable is that this host happens to run a
+			// binary that knows to look here. On the fleet that does not, the
+			// same event is a failed materialize with no explanation. It is
+			// also the one signal that tells an operator a sweep is
+			// misclassifying BEFORE the trash is ever reclaimed.
+			Report(fmt.Errorf("cas chunk %s served from quarantine — swept while still referenced", sha),
+				"cas-quarantine-hit", map[string]string{"sha": sha, "key": trashKey})
 			return data, true, nil
 		} else {
 			log.Printf("[cas] quarantined chunk %s failed verification: %v", sha, derr)
+			// Worse than the branch above: the chunk was found and is not
+			// usable, so this materialize fails with the bytes in hand.
+			Report(fmt.Errorf("quarantined cas chunk %s failed verification: %w", sha, derr),
+				"cas-quarantine-corrupt", map[string]string{"sha": sha, "key": trashKey})
 		}
 	}
 	return nil, false, fmt.Errorf("chunk fetch (key=%s) after retry: %w", key, lastErr)
