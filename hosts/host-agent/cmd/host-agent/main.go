@@ -668,8 +668,27 @@ func main() {
 				// (root cause of the 2026-07-08 new-project first-boot failures).
 				return guestBooting() || latestCPUUsedPct() > warmerCpuLimit
 			})
-			log.Printf("[host-agent] s3: enabled bucket=%s endpoint=%s region=%s prefix=%q (chunked-template materializer + warmer ready)",
-				cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.Prefix)
+			// Prove the credentials before claiming the capability. s3.New()
+			// makes no network call, so this line used to assert "ready" on the
+			// strength of four non-empty environment variables. A host whose
+			// key is refused registers, passes its self-test, joins as ready,
+			// and then fails every warmer cycle for the rest of its life — a
+			// host that can only ever run templates it built itself, looking
+			// from every dashboard exactly like a healthy idle one.
+			//
+			// Not fatal, deliberately: local archive and locally-built
+			// templates still work, and a host that refuses to boot over this
+			// is worse than one that boots and says what it cannot do.
+			if perr := c.ProbeRead(context.Background()); perr != nil {
+				log.Printf("[host-agent] s3: DEGRADED bucket=%s endpoint=%s prefix=%q — credentials are set but CANNOT READ: %v",
+					cfg.Bucket, cfg.Endpoint, cfg.Prefix, perr)
+				log.Printf("[host-agent] s3: this host cannot materialize any template built elsewhere; check PT_S3_* in /etc/platinum/host.env")
+				captureErr(fmt.Errorf("s3 credentials configured but unreadable (%s/%s): %w", cfg.Bucket, cfg.Prefix, perr),
+					"s3-probe", map[string]string{"host": hostID, "bucket": cfg.Bucket, "prefix": cfg.Prefix})
+			} else {
+				log.Printf("[host-agent] s3: enabled bucket=%s endpoint=%s region=%s prefix=%q (chunked-template materializer + warmer ready, read verified)",
+					cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.Prefix)
+			}
 			codec := "v1-raw"
 			if cas.CompressEnabled() {
 				codec = "v2-zstd"
