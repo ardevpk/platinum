@@ -351,6 +351,38 @@ func (c *Client) Stat(ctx context.Context, key string) (size int64, etag string,
 	return info.Size, info.ETag, true, nil
 }
 
+// ProbeRead proves the configured credentials can actually READ this bucket,
+// by doing the smallest version of what the materializer does all day: one
+// bounded LIST over the chunk prefix.
+//
+// New() makes no network call — it parses config and constructs a client — so
+// until something reads, "S3 is configured" means only that four environment
+// variables were non-empty. A key that is set and refused is indistinguishable
+// from a working one, and the host says "materializer + warmer ready" either
+// way. It then registers, passes its self-test, joins as ready, and fails every
+// warmer cycle forever, which looks like a host that simply has no templates.
+//
+// Verified on this fleet, 2026-08-08: the control plane's own key could not
+// read one byte of the bucket, and /install.sh copies that key into every host
+// it installs.
+//
+// An empty result is a PASS. The question is "may I read?", not "is there
+// anything here" — a brand-new namespace is legitimately empty.
+func (c *Client) ProbeRead(ctx context.Context) error {
+	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	prefix := c.Key("chunks") + "/"
+	for obj := range c.mc.ListObjects(pctx, c.cfg.Bucket, minio.ListObjectsOptions{
+		Prefix: prefix, MaxKeys: 1,
+	}) {
+		if obj.Err != nil {
+			return fmt.Errorf("list %s/%s: %w", c.cfg.Bucket, prefix, obj.Err)
+		}
+		break
+	}
+	return nil
+}
+
 // Delete removes a key. Idempotent — deleting an absent key is not an error.
 func (c *Client) Delete(ctx context.Context, key string) error {
 	dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
