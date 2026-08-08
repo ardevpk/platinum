@@ -43,6 +43,10 @@ const POLICIES: Record<string, OpPolicy> = {
   'sandbox.create':               { visibilityTimeoutS: 180, maxAttempts: 1 },
   'sandbox.restore_clone':        { visibilityTimeoutS: 180, maxAttempts: 1 },
   'sandbox.start':                { visibilityTimeoutS: 180, maxAttempts: 1 },
+  // 120 s is the FLOOR for stop/pause, not the whole answer: enqueueHostCommand
+  // replaces it per row with a deadline computed from the guest's RAM. See
+  // stopVisibilityTimeoutS below for why, and for the invariant it holds against
+  // the host-agent's prefault budget.
   'sandbox.stop':                 { visibilityTimeoutS: 120, maxAttempts: 1 },
   'sandbox.pause':                { visibilityTimeoutS: 120, maxAttempts: 1 },
   'sandbox.resume':               { visibilityTimeoutS: 180, maxAttempts: 1 },
@@ -129,6 +133,94 @@ const POLICIES: Record<string, OpPolicy> = {
 export function policyFor(op: string): OpPolicy {
   return POLICIES[op] ?? { visibilityTimeoutS: 1800, maxAttempts: 1 };
 }
+
+// ── stop/pause: a deadline that is a function of the guest's RAM ─────────────
+//
+// COUPLED FILE: hosts/host-agent/cmd/host-agent/pause.go, prefaultWaitBudget().
+// Change one end of this and you must change the other. The invariant is stated
+// and enforced below; hostCommandPolicy.stopVisibility.test.ts fails if it breaks.
+//
+// THE FAILURE MODE. A sandbox that was resumed from a stop-snap is restored with
+// UFFD on-demand paging: cloud-hypervisor faults the guest's memory back in from
+// the snapshot image in the background while the vCPUs already run. Stopping such
+// a sandbox has to WAIT for that prefault to confirm before writing a new memory
+// snapshot — snapshotting mid-prefault produces an image that restores a braindead
+// guest. So pauseAndSave blocks on the marker for prefaultWaitBudget() before it
+// degrades to a disk-only stop (which is safe, but throws the guest's RAM away).
+//
+// That wait is now sized by guest RAM: 45 s + 30 s/GiB, capped at 900 s, and the
+// CAP is also what an UNKNOWN size gets (guessing small is the guess that discards
+// RAM). A 32 GiB box can therefore legitimately sit inside a single sandbox.stop
+// for 900 s of prefault wait plus the actual snapshot write on top.
+//
+// Meanwhile the reconciler (reconciler.ts §3.1) marks any in_progress command
+// whose picked_at is older than visibility_timeout_s as 'failed' with
+// "host-agent crash?". At a flat 120 s that verdict is WRONG for every stop whose
+// prefault wait runs long, and being wrong is not cosmetic — three things follow:
+//
+//   1. the row goes terminal, so the host's REAL completion arrives at a finished
+//      row and is dropped as a duplicate (api/hosts.ts, the origCmd.finishedAt
+//      guard) — the state transition the stop earned is simply lost;
+//   2. the guest is still ALIVE for the whole of that wait, so the stuck-transition
+//      sweep (reconciler.ts §, state='stopping' + ping 'alive') enqueues a SECOND
+//      sandbox.stop on top of the first;
+//   3. the sandbox's own row is left to be guessed at by reapers rather than
+//      converged by the completion that was thrown away.
+//
+// THE INVARIANT: the control plane's deadline must be STRICTLY LATER than the
+// host's own budget for the same guest, so the host always gets to finish (or to
+// give up on its own terms and report the degrade) before the CP is allowed to
+// call it a crash. We spend the host's budget plus STOP_WORK_SLACK_S, which is
+// the 120 s the whole stop used to be allotted — that covers pauseAndSave's real
+// work (memory snapshot + disk write, 30-70 s on prod NVMe for an 8 GiB guest)
+// happening AFTER the wait, plus poll-to-execute lag and CP/host clock skew.
+//
+//   ramMb unknown → 1020 s     512 MiB → 180 s     8 GiB → 405 s
+//   16 GiB        →  645 s      32 GiB → 1020 s (host budget capped at 900)
+//
+// Note what this preserves: a 512 MiB box still fails loud in 3 minutes. The long
+// deadlines are bought only by the guests that can actually justify them, which is
+// the entire reason this is per-row instead of one raised constant.
+//
+// THE ONE WAY TO BREAK THIS FROM OUTSIDE THE REPO: the host's ceiling is an
+// operator knob, PT_PREFAULT_WAIT_MAX_S. Lowering it is safe (the CP deadline only
+// gets more generous relative to it). RAISING it above PREFAULT_HOST_CEILING_S
+// re-opens exactly the bug described above, because the CP has no way to learn the
+// new value. If that knob is ever raised in production, this constant has to move
+// with it.
+export const PREFAULT_HOST_FLOOR_S = 45;      // pause.go: the 45s floor
+export const PREFAULT_HOST_S_PER_GIB = 30;    // pause.go: 30s per GiB of guest RAM
+export const PREFAULT_HOST_CEILING_S = 900;   // pause.go: the cap, AND the unknown-size answer
+export const STOP_WORK_SLACK_S = 120;         // margin the CP holds on top of the host's budget
+
+/** The host-agent's own prefault wait budget for a guest of `ramMb`, mirrored
+ *  from prefaultWaitBudget() in hosts/host-agent/cmd/host-agent/pause.go.
+ *  Rounded UP where Go's integer-nanosecond division rounds down, so this is
+ *  never an under-estimate of what the host will actually wait. */
+export function hostPrefaultBudgetS(ramMb: number | null | undefined): number {
+  const ram = Number(ramMb);
+  // Unknown/absent/garbage size gets the ceiling, the same answer the host gives
+  // it. A vmEntry rebuilt by host recovery can carry ramMb 0, and a sandbox row
+  // read that failed tells us nothing — neither is licence to assume "small".
+  if (!Number.isFinite(ram) || ram <= 0) return PREFAULT_HOST_CEILING_S;
+  const budget = Math.ceil(PREFAULT_HOST_FLOOR_S + (ram * PREFAULT_HOST_S_PER_GIB) / 1024);
+  return Math.min(budget, PREFAULT_HOST_CEILING_S);
+}
+
+/** Visibility timeout for sandbox.stop / sandbox.pause on a guest of `ramMb`.
+ *  Strictly greater than hostPrefaultBudgetS(ramMb) by construction. */
+export function stopVisibilityTimeoutS(ramMb: number | null | undefined): number {
+  return hostPrefaultBudgetS(ramMb) + STOP_WORK_SLACK_S;
+}
+
+/** Ops whose host-side handler can block on the UFFD prefault gate, and which
+ *  therefore get the RAM-derived deadline instead of the flat table value.
+ *
+ *  sandbox.stop is the live one: main.go's `case "sandbox.stop"` is the only
+ *  caller of pauseAndSave. sandbox.pause has no host handler today (POST
+ *  /:id/pause enqueues sandbox.stop), and is listed so that the day it grows one
+ *  it is already sized correctly rather than reaped at 120 s. */
+export const PREFAULT_GATED_OPS = new Set(['sandbox.stop', 'sandbox.pause']);
 
 // ── Fresh-TAP classification ────────────────────────────────────────────────
 //
@@ -330,11 +422,53 @@ async function withEgressReplay(dbOrTx: any, args: EnqueueArgs): Promise<unknown
   return Object.keys(eg).length ? { ...(payload as Record<string, unknown>), ...eg } : payload;
 }
 
+/**
+ * Per-row visibility timeout for the prefault-gated ops (stop/pause).
+ *
+ * Centralised here for the same reason the egress replay is: sandbox.stop is
+ * enqueued from ~10 places — POST /:id/stop, POST /:id/pause, migrateSandbox's
+ * source-side stop, the admin host-drain, the auto-stop reaper, the suspension
+ * cleanup, and four reconciler convergence paths — and a fix that each of them
+ * had to remember is a fix that the eleventh call site silently won't have.
+ *
+ * The read is a primary-key lookup on the sandbox we are already queueing a
+ * command for, and it happens only for these two ops, so no hot path (exec,
+ * files, run-code) grows a query.
+ *
+ * Failure DEGRADES, it does not propagate — the opposite of withEgressReplay,
+ * deliberately. There, not knowing the policy means booting a sandbox open, so
+ * refusing to enqueue is the safe answer. Here, not knowing the size costs only
+ * crash-detection latency, while refusing to enqueue would fail a user's stop (or
+ * strand a reaper's) on a transient DB blip. So an unreadable row falls back to
+ * the unknown-size deadline, which is the most generous one — never a short one
+ * that could reap a live host.
+ */
+async function prefaultAwareVisibilityS(dbOrTx: any, sandboxId: string): Promise<number> {
+  try {
+    const rows = await dbOrTx.execute(sql`
+      SELECT ram_mb AS "ramMb" FROM sandboxes WHERE id = ${sandboxId} LIMIT 1
+    `);
+    return stopVisibilityTimeoutS((rows as any[])[0]?.ramMb);
+  } catch (e: any) {
+    // Say so. A degrade that is silent is a degrade nobody fixes: if this query
+    // ever breaks outright (renamed column, permissions) every stop would quietly
+    // take the 1020 s deadline and crash detection on stop would be dead without
+    // a single symptom.
+    console.warn(`[enqueue] ram_mb lookup failed for ${sandboxId}, using the unknown-size stop deadline: ${e?.message ?? e}`);
+    return stopVisibilityTimeoutS(null);   // unknown size → the ceiling-based deadline
+  }
+}
+
 export async function enqueueHostCommand(args: EnqueueArgs, tx?: any): Promise<string> {
   const id = `cmd_${ulid()}`;
   const policy = policyFor(args.op);
   const dbOrTx = tx ?? db;
   const payload = await withEgressReplay(dbOrTx, args);
+  // An explicit caller value always wins; only the table default is superseded.
+  let visibilityTimeoutS = args.visibilityTimeoutS ?? policy.visibilityTimeoutS;
+  if (args.visibilityTimeoutS === undefined && args.sandboxId && PREFAULT_GATED_OPS.has(args.op)) {
+    visibilityTimeoutS = await prefaultAwareVisibilityS(dbOrTx, args.sandboxId);
+  }
   await dbOrTx.insert(hostCommands).values({
     id,
     hostId: args.hostId,
@@ -342,7 +476,7 @@ export async function enqueueHostCommand(args: EnqueueArgs, tx?: any): Promise<s
     op: args.op,
     payload,
     status: 'pending',
-    visibilityTimeoutS: args.visibilityTimeoutS ?? policy.visibilityTimeoutS,
+    visibilityTimeoutS,
     maxAttempts:        args.maxAttempts        ?? policy.maxAttempts,
   });
   // Wake any host long-polling for work — but ONLY when the row is already VISIBLE to

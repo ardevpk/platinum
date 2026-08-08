@@ -129,18 +129,26 @@ var chHasPrefaultLog = sync.OnceValue(func() bool {
 //
 //	768 MiB → 67 s     8 GiB → 285 s     16 GiB → 525 s     32 GiB → 900 s (cap)
 //
-// THE CEILING IS A KNOB BECAUSE IT IS COUPLED TO THE CONTROL PLANE and cannot be
-// raised from here alone. sandbox.stop carries visibility_timeout_s=120
-// (apps/api/src/hostCommandPolicy.ts), so any wait longer than that gets the
-// command reaped as "in_progress past visibility_timeout, host-agent crash?"
-// while the host is still working; the host's real completion then lands on a
-// finished row and is dropped as a duplicate; and because the guest is still
-// ALIVE during this wait, the stuck-transition sweep pings it, sees 'alive', and
-// enqueues a SECOND sandbox.stop on top of the first. All of that is already true
-// of the 240 s being replaced — this widens a window rather than opening one —
-// but the paired change that makes it clean is lifting sandbox.stop's visibility
-// timeout above this ceiling, and until that ships an operator can hold the
-// ceiling down with PT_PREFAULT_WAIT_MAX_S.
+// THE CEILING IS COUPLED TO THE CONTROL PLANE and must not be raised from here
+// alone. sandbox.stop used to carry a flat visibility_timeout_s=120, so any wait
+// longer than that got the command reaped as "in_progress past
+// visibility_timeout, host-agent crash?" while the host was still working; the
+// host's real completion then landed on a finished row and was dropped as a
+// duplicate; and because the guest is still ALIVE during this wait, the
+// stuck-transition sweep pinged it, saw 'alive', and enqueued a SECOND
+// sandbox.stop on top of the first.
+//
+// The control plane now derives that deadline per row from sandboxes.ram_mb
+// (apps/api/src/hostCommandPolicy.ts, prefaultAwareVisibilityS) using this exact
+// formula plus a work-slack margin. The invariant is:
+//
+//	CP visibility_timeout_s  >  the budget computed here, for every ramMb
+//
+// So LOWERING PT_PREFAULT_WAIT_MAX_S is always safe — the host simply gives up
+// sooner than the CP is willing to wait. RAISING it above 900 s REOPENS the bug,
+// because the CP computes its deadline from the compiled-in ceiling and cannot
+// learn a value set only in this process's environment. A CP-side test reads
+// this function and fails if the constants below drift out of sync with it.
 //
 // ramMb <= 0 means the size is unknown (a vmEntry rebuilt by recovery from a
 // stop-meta that predates the cpu/ram fields). Unknown gets the CEILING, never
