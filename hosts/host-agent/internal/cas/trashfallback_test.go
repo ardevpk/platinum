@@ -1,7 +1,10 @@
 package cas
 
 import (
+	"errors"
+	"os"
 	"path"
+	"strings"
 	"testing"
 )
 
@@ -58,4 +61,43 @@ func TestTrashKeyHonoursAnEmptyPrefix(t *testing.T) {
 	if got := TrashChunkKey("", sha); got != path.Join(TrashChunkKeyPrefix, "ab", sha) {
 		t.Fatalf("TrashChunkKey with empty prefix = %s", got)
 	}
+}
+
+// A quarantine hit must escape the host's journal.
+//
+// Serving a chunk out of the trash means the control-plane sweep misjudged
+// something that is still referenced. That is a fleet-wide fact about the
+// sweep, not per-host noise, and the runbook for it currently says to SSH every
+// host and grep for "served from quarantine" — evidence nobody collects. It is
+// also the only warning available BEFORE the trash is ever reclaimed, at which
+// point the same misjudgement is permanent.
+//
+// The default must stay a no-op, so importing this package never requires
+// arranging a reporter.
+func TestQuarantinePathReports(t *testing.T) {
+	src, err := os.ReadFile("materialize.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(src)
+	// Anchor on the CODE, not on prose: the same words appear in the comment
+	// that explains why this branch is last.
+	i := strings.Index(body, "trashKey := TrashChunkKey(")
+	if i < 0 {
+		t.Fatal("the quarantine fallback is gone — a chunk swept while referenced is now unrecoverable")
+	}
+	branch := body[i:]
+	if !strings.Contains(branch, "served from quarantine") {
+		t.Error("the quarantine fallback must still log what it did")
+	}
+	if strings.Count(branch, "Report(") < 2 {
+		t.Error("both quarantine outcomes must be REPORTED, not only logged: a chunk served from " +
+			"quarantine is proof the sweep took something still referenced, and one that fails " +
+			"verification fails the materialize with the bytes in hand")
+	}
+}
+
+func TestReportDefaultsToNoOp(t *testing.T) {
+	// Must not panic and must not require any wiring.
+	Report(errors.New("x"), "test", map[string]string{"k": "v"})
 }
