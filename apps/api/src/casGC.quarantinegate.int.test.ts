@@ -58,3 +58,24 @@ describe('quarantine gate (SQL)', () => {
     for (const id of dead) expect(reason).not.toContain(id);
   });
 });
+
+describe('states that can become active later', () => {
+  // The failure this closes: a host sits out the gate at v0 because its state
+  // was not counted, an operator flips it to ready, and it is immediately asked
+  // to materialize something whose chunks moved while nobody was counting it.
+  for (const state of ['quarantined', 'verifying'] as const) {
+    dbTest(`a v0 ${state} host is NOT silently ignored`, async () => {
+      const h = await host(state, 0);
+      const g = await fleetCanReadQuarantine();
+      expect(g.ok).toBe(false);
+      expect(g.reason).toContain(h);
+    });
+  }
+
+  dbTest('an installing host is ignored — it has no agent yet to ask', async () => {
+    // Counting it would gate the sweep on every install in progress. It reaches
+    // `verifying` (gated above) before it can serve anything.
+    const h = await host('installing', 0);
+    expect((await fleetCanReadQuarantine()).reason ?? '').not.toContain(h);
+  });
+});
