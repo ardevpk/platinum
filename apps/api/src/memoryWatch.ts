@@ -9,9 +9,24 @@
 // Two things now stand between us and that. The systemd unit carries
 // MemoryMax, so the CGROUP killer takes this unit alone and systemd restarts it
 // — the node survives regardless. That is containment. This file is the
-// WARNING: the growth is not instant (minutes, driven by work queueing behind a
-// stalled database), so there is time to page a human while the CP is still
-// serving, and time to see WHICH way it is climbing.
+// WARNING: the growth is not instant (minutes), so there is time to page a
+// human while the CP is still serving, and time to see WHICH way it is
+// climbing. It does NOT act: an in-process recycler has to be calibrated
+// against a steady state we cannot yet state honestly (see the threshold note
+// below), and MemoryMax + Restart=always already bound the damage to ~2 s.
+//
+// WHAT DRIVES THE GROWTH — corrected 2026-08-09, measured, supersedes the
+// earlier "work queueing behind a stalled database" reading:
+// it is LOAD-driven and NATIVE. Watched live from 0.29 -> 5.03 GB in ~20 min
+// (~4 MB/s) while heapUsed stayed FLAT at 0.57 GB; the growth sat in four
+// [anon] arenas of exactly 1 GiB, re-sampled 58 s apart at the SAME addresses
+// (one grew +177 MB in that window). Those are the native allocator's arenas,
+// not the JS heap (that shows separately as [anon:WKFastMalloc], 211 MB).
+// Idle, the same binary is flat at 0.17-0.24 GB for 15+ min.
+// It is NOT the database: throughout the climb inFlight was 0-1 and
+// pg_stat_activity showed ZERO application queries running — the pool reported
+// a 69 s acquire against an IDLE server because the event loop was stalled, not
+// because connections were scarce. Pool saturation is DOWNSTREAM of this.
 //
 // ALERTS on the cgroup, because that is the number the kernel kills on, and it
 // counts the buffers, sockets and pending request bodies that made up the
@@ -42,6 +57,23 @@ const CGROUP_ROOT = '/sys/fs/cgroup';
  * now set as a multiple of observed steady state, so the gap between "normal"
  * and "someone should look" is real. 15.8 GB — the eight OOM kills — is ~4x
  * steady state and still trips both.
+ *
+ * ── 2026-08-09: "4.2-4.3 GB steady state" IS PROBABLY NOT STEADY STATE ──
+ * Re-measured across a full process lifetime: idle it sits at 0.17-0.24 GB and
+ * stays there for 15+ minutes; under load it climbs ~4 MB/s from 0.29 GB with no
+ * plateau at all, straight through 4.2 to 5.03 GB and on to the ceiling. The
+ * "flat 4338 -> 4329 -> 4316 -> 4340 MB" reading above is almost certainly a
+ * one-minute lull mid-climb, not a resting point.
+ *
+ * These fractions are LEFT ALONE anyway, deliberately. They are alert-only and
+ * erring high just costs lead time, whereas re-deriving them requires knowing
+ * the real working set — and we do not, until the proxy is instrumented and the
+ * native growth is attributed. Calibrating twice off a wrong number (283 MB,
+ * then 4.2 GB) is enough; the third attempt should be driven by data, not by
+ * another plausible-looking snapshot.
+ *
+ * DO NOT hang self-terminating behaviour off these numbers until that is done.
+ * A recycler pinned below a contested "normal" is a scheduled restart loop.
  */
 const WARN_FRACTION = 0.85;
 /** By here it is going to be killed unless something changes. */
@@ -77,6 +109,7 @@ export function decideMemoryLevel(args: {
   const rank = { ok: 0, warn: 1, critical: 2 } as const;
   return { level, announce: rank[level] > rank[prevLevel] };
 }
+
 
 /** Read a cgroup v2 file as a number. `max` (no limit) reads as Infinity. */
 async function readCgroupNumber(relPath: string): Promise<number | null> {
@@ -152,7 +185,6 @@ const gb = (b: number) => (b / 1024 ** 3).toFixed(2) + ' GB';
 
 let started = false;
 let prevLevel: MemoryLevel = 'ok';
-
 /** Test-only: reset the announce latch. */
 export function __resetMemoryWatch(): void { prevLevel = 'ok'; }
 
@@ -205,19 +237,27 @@ export function startMemoryWatch(): void {
         capabilityLost(
           'cp.memory.pressure',
           `control plane memory at ${gb(m.usedBytes)} of its ${gb(m.limitBytes)} cgroup limit ` +
-            `(${Math.round((m.usedBytes / m.limitBytes) * 100)}%). At the limit this process — and ` +
-            `only this process — is killed and restarted in ~2s; the node is not at risk. Measured ` +
-            `steady state is 4.2-4.3 GB and FLAT, so this is genuinely above normal. First check the ` +
-            `DB pool ([pool:req]/[pool:ctl] SATURATED): every OOM of 2026-08-07/08 was work queueing ` +
-            `behind a stalled database, and the growth there ran to ~15.8 GB.`,
+            `(${Math.round((m.usedBytes / m.limitBytes) * 100)}%), heapUsed ${gb(heap.heapUsed)}. ` +
+            `At 'critical' this process drains itself and systemd restarts it; the node is not at ` +
+            `risk. TRIAGE, in this order — (1) heapUsed vs rss on the [mem] lines: if heapUsed stays ` +
+            `FLAT while rss climbs, the growth is NATIVE (allocator arenas), not JS objects, and no ` +
+            `amount of JS-side queue bounding will fix it; (2) 'inFlight' on the same line: the ` +
+            `2026-08-09 climb ran at inFlight=0-1 against a database with ZERO queries in ` +
+            `pg_stat_activity, so a [pool:req]/[pool:ctl] SATURATED alert alongside this is a ` +
+            `CONSEQUENCE of the stalled event loop, not the cause; (3) request volume — the growth is ` +
+            `load-driven and stops dead when traffic drops. Do NOT start from the DB pool: that ` +
+            `reading cost a full night of triage on 2026-08-08.`,
           { usedBytes: m.usedBytes, limitBytes: m.limitBytes, level,
             heapUsed: heap.heapUsed, heapTotal: heap.heapTotal, external: heap.external,
+            inFlight: q.now, inFlightPeak: q.peak,
             // heapUsed close to rss = live objects (a real leak). heapUsed far
-            // below rss = freed pages the allocator has not returned.
+            // below rss = native memory the JS heap cannot see (the 2026-08-09
+            // shape: 0.57 GB heap under a 5 GB rss).
             heapFractionOfRss: m.usedBytes ? +(heap.heapUsed / m.usedBytes).toFixed(3) : 0 },
         );
       }
       prevLevel = level;
+
     }
   })();
 }
