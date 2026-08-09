@@ -77,7 +77,7 @@ jobs:
           echo "antispoof_drop_rules=$antispoof_rules"
 
           echo "safe_runtime_configuration:"
-          sudo grep -E '^(PT_CONTROL_PLANE_URL|PT_L2_ISOLATION_MODE)=' /etc/platinum/host-agent.env 2>/dev/null || true
+          sudo grep -E '^(CONTROL_PLANE_URL|REGION|ZONE|PT_L2_ISOLATION)=' /etc/platinum/host.env 2>/dev/null || true
 
           echo "recent_capability_events:"
           sudo journalctl -u platinum-host-agent --since '30 minutes ago' --no-pager 2>/dev/null \
@@ -147,7 +147,7 @@ jobs:
           database_url=$(sudo grep -m1 '^DATABASE_URL=' /etc/platinum.env | cut -d= -f2- | tr -d '"')
           [ -n "$database_url" ] || { echo 'DATABASE_URL is unavailable'; exit 1; }
           psql "$database_url" -X -v ON_ERROR_STOP=1 -P pager=off -c \
-            "select id, public_ip, state, secret_policy_v, last_heartbeat, agent_version, proxy_reachable,
+            "select id, public_ip, region, zone, state, secret_policy_v, last_heartbeat, agent_version, proxy_reachable,
                     cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb,
                     disk_total_gb, disk_allocated_gb,
                     metadata->>'cpu_used_pct' as cpu_used_pct,
