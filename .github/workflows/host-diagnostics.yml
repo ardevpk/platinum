@@ -1,0 +1,85 @@
+name: Host Diagnostics
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Fleet environment
+        type: choice
+        options: [Development, Staging, Production]
+        default: Development
+        required: true
+      hosts:
+        description: Optional space-separated public IPs; blank uses the selected environment HOSTS variable
+        required: false
+
+concurrency:
+  group: host-diagnostics-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 10
+    steps:
+      - name: Configure read-only host access
+        id: target
+        env:
+          EXPLICIT_HOSTS: ${{ inputs.hosts }}
+          ENVIRONMENT_HOSTS: ${{ vars.HOSTS }}
+          DEPLOY_KEY: ${{ secrets.CP_DEPLOY_SSH_KEY }}
+        run: |
+          hosts="$EXPLICIT_HOSTS"
+          [ -n "$(printf %s "$hosts" | tr -d ' ')" ] || hosts="$ENVIRONMENT_HOSTS"
+          [ -n "$(printf %s "$hosts" | tr -d ' ')" ] || {
+            echo "::error::no hosts supplied and HOSTS is empty in the selected GitHub Environment"; exit 1;
+          }
+          [ -n "$(printf %s "$DEPLOY_KEY" | tr -d '[:space:]')" ] || {
+            echo "::error::CP_DEPLOY_SSH_KEY is empty"; exit 1;
+          }
+          echo "hosts=$hosts" >> "$GITHUB_OUTPUT"
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy
+          chmod 600 ~/.ssh/deploy
+          cat > ~/.ssh/config <<'EOF'
+          Host *
+            User ubuntu
+            IdentityFile ~/.ssh/deploy
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+          EOF
+          chmod 600 ~/.ssh/config
+          for host in $hosts; do
+            ssh-keyscan -T 10 -t ed25519 "$host" 2>/dev/null >> ~/.ssh/known_hosts || true
+          done
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Inspect host capability state
+        env:
+          HOSTS_INPUT: ${{ steps.target.outputs.hosts }}
+        run: |
+          for host in $HOSTS_INPUT; do
+            echo "::group::host $host"
+            ssh -o ConnectTimeout=10 "$host" 'bash -s' <<'REMOTE'
+          set -uo pipefail
+
+          echo "host_agent_active=$(systemctl is-active platinum-host-agent 2>/dev/null || true)"
+          echo "host_agent_processes=$(pgrep -xc platinum-host-agent 2>/dev/null || true)"
+          echo "cloud_hypervisor_processes=$(pgrep -xc cloud-hypervisor 2>/dev/null || true)"
+          echo "bridge_ports=$(find /sys/class/net/ptbr0/brif -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ')"
+
+          antispoof_rules=$(sudo nft list chain bridge pt_l2_v1 antispoof 2>/dev/null | grep -c 'drop' || true)
+          echo "antispoof_drop_rules=$antispoof_rules"
+
+          echo "safe_runtime_configuration:"
+          sudo grep -E '^(PT_CONTROL_PLANE_URL|PT_L2_ISOLATION_MODE)=' /etc/platinum/host-agent.env 2>/dev/null || true
+
+          echo "recent_capability_events:"
+          sudo journalctl -u platinum-host-agent --since '30 minutes ago' --no-pager 2>/dev/null \
+            | grep -E 'capability heartbeat accepted: secretsV=|l2iso: anti-spoof|l2iso: sets reconciled|l2iso: table .*rebuilding|\[reaper\] tuntap|egress CA install failed|\[secrets\] DISABLED' \
+            | tail -n 120 || true
+          REMOTE
+            echo "::endgroup::"
+          done
