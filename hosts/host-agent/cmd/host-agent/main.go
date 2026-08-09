@@ -3016,7 +3016,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// (1800 s default for background ops), so cap our context just
 		// under that.
 		wctx, wcancel := context.WithTimeout(context.Background(), 25*time.Minute)
-		ferr := heavyOp(func() error { return downloadVMDirFromS3(wctx, p.SandboxID, jailDir, refs) })
+		ferr := heavyOpBackground(func() error { return downloadVMDirFromS3(wctx, p.SandboxID, jailDir, refs) })
 		wcancel()
 		if ferr != nil {
 			errMsg = ferr.Error()
@@ -3269,7 +3269,7 @@ func handle(ctx context.Context, c hostCommand) {
 			// I/O against a guest that is actually booting. Starving a cold boot is
 			// what flipped sandboxes to failed-start during build storms, and a
 			// prewarm has no deadline worth defending.
-			if err := heavyOp(func() error {
+			if err := heavyOpBackground(func() error {
 				return casMat.MaterializeFrom(ctx, p.ManifestS3Bucket, p.TemplateID, p.ManifestS3Key, p.RootfsPath, p.TotalSizeBytes)
 			}); err != nil {
 				errMsg = fmt.Sprintf("template.materialize: %v", err)
@@ -3338,8 +3338,8 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Gate the chunk-upload (multi-GB rootfs → S3).
-		acquireHeavyOp()
-		defer releaseHeavyOp()
+		heavyOpsGate.acquire(true)
+		defer heavyOpsGate.release(true)
 		if p.TemplateID == "" || p.RootfsPath == "" {
 			errMsg = "chunkify: templateId + rootfsPath required"
 		} else if _, err := os.Stat(p.RootfsPath); err != nil {
@@ -3376,8 +3376,8 @@ func handle(ctx context.Context, c hostCommand) {
 			files[i] = patchFile{S3Key: f.S3Key, GuestPath: f.GuestPath, Mode: f.Mode}
 		}
 		// Gate the per-file S3 downloads + ext4 rewrites (CAS delta).
-		acquireHeavyOp()
-		defer releaseHeavyOp()
+		heavyOpsGate.acquire(true)
+		defer heavyOpsGate.release(true)
 		extra, err := patchTemplateFiles(ctx, p.TemplateID, p.SourceTemplateID, p.SourceManifestS3Key, p.SourceTotalSizeBytes, files)
 		if err != nil {
 			errMsg = err.Error()
