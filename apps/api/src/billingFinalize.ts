@@ -40,6 +40,7 @@ import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, K } from './config';
 import { useCredits } from './credits';
+import { deltaFor, periodDeltas, periodStartMs, ZERO_DELTA } from './billingAccumulator';
 import { billingEnforcedFor, type GateFlags } from './billingGate';
 
 // Re-exported so existing importers keep working; the definition lives in
@@ -343,10 +344,30 @@ export async function finalizeInterval(args: {
       ? endAt.toISOString()
       : String(wm.storage_txt ?? wm.billed_txt);
 
+    // Build the rows BEFORE the claim so the accumulator increments can ride the
+    // SAME compare-and-swap, exactly as the sampler does. buildRows is pure, so
+    // hoisting it changes nothing except making the increment atomic with the
+    // claim: lose the race and neither the rows nor the accrual happen.
+    //
+    // Without this the stop and delete flushes would write billing_events rows
+    // the accumulators never saw, and the two representations would silently
+    // diverge the first time any sandbox stopped — which is every sandbox.
+    const rows = buildRows(spec, { computeSecs, storageSecs, prices });
+    const accWrite = cfgBool(K.BILLING_ACC_WRITE);
+    const d = accWrite ? deltaFor(rows) : ZERO_DELTA;
+    const accSet = accWrite ? sql`,
+             org_id     = COALESCE(org_id, ${spec.orgId}),
+             user_id    = COALESCE(user_id, ${spec.userId ?? null}),
+             opened_at  = COALESCE(opened_at, now()),
+             life_cpu_secs         = life_cpu_secs         + ${d.cpuSecs},
+             life_ram_gib_secs     = life_ram_gib_secs     + ${d.ramGibSecs},
+             life_storage_gib_secs = life_storage_gib_secs + ${d.storageGibSecs},
+             life_sample_count     = life_sample_count     + 1,
+             open_ver              = open_ver              + 1` : sql``;
     const claimed = await tx.execute(sql`
       UPDATE sandbox_billing_watermark
          SET billed_through = GREATEST(billed_through, ${newCompute}::timestamptz),
-             storage_billed_through = GREATEST(COALESCE(storage_billed_through, billed_through), ${newStorage}::timestamptz),
+             storage_billed_through = GREATEST(COALESCE(storage_billed_through, billed_through), ${newStorage}::timestamptz),${accSet}
              -- finalized_at is stamped with now(), NOT endAt: endAt can legitimately
              -- be an old stopped_at (or epoch when there is no honest interval end),
              -- and the column records WHEN we closed the sandbox out, not what period
@@ -361,9 +382,34 @@ export async function finalizeInterval(args: {
     // Lost the race. Roll back rather than write rows against a stale interval.
     if (claimed.length === 0) return NONE;
 
-    const rows = buildRows(spec, { computeSecs, storageSecs, prices });
     await insertRows(tx, rows, endAt);
     const micros = rows.reduce((s, r) => s + r.micros, 0);
+
+    // Period accrual, same transaction, winners only (we hold the claim).
+    if (accWrite && micros > 0) {
+      const { org, user } = periodDeltas(
+        [{ id: spec.sandboxId, orgId: spec.orgId, userId: spec.userId ?? null }],
+        new Map([[spec.sandboxId, d]]));
+      const period = new Date(periodStartMs(endAt.getTime()));
+      for (const o of org) {
+        await tx.execute(sql`
+          INSERT INTO billing_usage_period_org (org_id, period_start, accrued_micros, settle_count)
+          VALUES (${o.orgId}, ${period}, ${o.micros}, ${o.settles})
+          ON CONFLICT (org_id, period_start) DO UPDATE
+            SET accrued_micros = billing_usage_period_org.accrued_micros + EXCLUDED.accrued_micros,
+                settle_count   = billing_usage_period_org.settle_count   + EXCLUDED.settle_count,
+                updated_at     = now()`);
+      }
+      for (const u of user) {
+        await tx.execute(sql`
+          INSERT INTO billing_usage_period_user (org_id, user_id, period_start, accrued_micros, settle_count)
+          VALUES (${u.orgId}, ${u.userId}, ${period}, ${u.micros}, ${u.settles})
+          ON CONFLICT (org_id, user_id, period_start) DO UPDATE
+            SET accrued_micros = billing_usage_period_user.accrued_micros + EXCLUDED.accrued_micros,
+                settle_count   = billing_usage_period_user.settle_count   + EXCLUDED.settle_count,
+                updated_at     = now()`);
+      }
+    }
 
     // Settle, in this transaction. The claim above is the promise that these
     // seconds are paid for; if the debit cannot be written, the claim must not
