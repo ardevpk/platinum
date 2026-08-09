@@ -563,15 +563,41 @@ const useFetch = (path, token, ms) => {
 };
 
 // ── shared pager + paginated fetch hook ──────────────────────────────────
-const Pager = ({ total, offset, limit, has_more, onOffset, onLimit, sizes = [25, 50, 100, 200] }) => {
-  const start = total === 0 ? 0 : offset + 1;
-  const end   = Math.min(offset + limit, total);
+// Three total states, not two, because the server can no longer always afford an
+// exact count (see boundedCount in api/admin.ts):
+//
+//   exact           → "1–50 of 1,573",  page 1 / 32
+//   capped          → "1–50 of 10,000+", page 1        — last page unknowable
+//   lower bound     → "1–50 of 51+",     page 1        — no count was computed
+//
+// `has_more` is authoritative for the next button in every state: it comes from
+// an over-fetch, not from the total, so it stays correct past the cap. Deriving
+// it from a capped total is what made the next button live forever.
+//
+// `rows` is passed so the range end is the real last row on this page rather
+// than offset+limit, which over-reports on a short final page.
+const Pager = ({ total, offset, limit, has_more, rows = null, totalExact = true, onOffset, onLimit, sizes = [25, 50, 100, 200] }) => {
+  const known = total !== null && total !== undefined;
+  const onPage = rows === null || rows === undefined ? limit : rows;
+  // A zero-row page is empty at every offset. This matters after records are
+  // deleted between page requests, and for a manually entered stale offset:
+  // offset 40,000 with zero rows must not render the inverted "40,001–40,000".
+  // The total clause preserves the fallback for callers that omit `rows`.
+  const empty = onPage === 0 || (known && total === 0);
+  const start = empty ? 0 : offset + 1;
+  const end   = offset + onPage;
   const page  = Math.floor(offset / limit) + 1;
-  const pages = Math.max(1, Math.ceil(total / limit));
+  // Only claim a page count when the total is both known and not saturated —
+  // otherwise "page 3 / 1" is arithmetic the data cannot support.
+  const pages = known && totalExact ? Math.max(1, Math.ceil(total / limit)) : null;
+  const rangeLabel = empty
+    ? 'no rows'
+    : `${start.toLocaleString()}–${end.toLocaleString()}` +
+      (known ? ` of ${total.toLocaleString()}${totalExact ? '' : '+'}` : '');
   return html`
     <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3 py-2 border-t border-zinc-800 text-[11px]">
       <div class="text-zinc-500 tabular-nums">
-        ${total === 0 ? 'no rows' : `${start.toLocaleString()}–${end.toLocaleString()} of ${total.toLocaleString()}`}
+        ${rangeLabel}
       </div>
       <div class="flex items-center gap-2 sm:gap-3 ml-auto">
         <span class="text-zinc-600 hidden sm:inline">size</span>
@@ -579,7 +605,7 @@ const Pager = ({ total, offset, limit, has_more, onOffset, onLimit, sizes = [25,
                 class="bg-black border border-zinc-800 px-1.5 py-0.5 text-[11px]">
           ${sizes.map(s => html`<option key=${s} value=${s}>${s}</option>`)}
         </select>
-        <span class="text-zinc-600 tabular-nums sm:ml-2 whitespace-nowrap"><span class="hidden sm:inline">page </span>${page} / ${pages}</span>
+        <span class="text-zinc-600 tabular-nums sm:ml-2 whitespace-nowrap"><span class="hidden sm:inline">page </span>${page}${pages === null ? '' : ` / ${pages}`}</span>
         <button onClick=${() => onOffset(Math.max(0, offset - limit))} disabled=${offset === 0}
                 class="border border-zinc-800 px-2 py-1 sm:py-0.5 hover:bg-zinc-900 disabled:opacity-30 disabled:cursor-default">‹ prev</button>
         <button onClick=${() => has_more && onOffset(offset + limit)} disabled=${!has_more}
@@ -1527,7 +1553,8 @@ const CommandsTab = ({ token }) => {
   const [offset, setOffset]     = useState(0);
   useEffect(() => { setOffset(0); }, [dq, status, limit, stuckOnly]);
   const { data, err, loading } = usePaginated('/internal/admin/commands.json', token,
-    { limit, offset, q: dq, extra: { status: status === 'all' ? '' : status } }, 5000);
+    { limit, offset, q: dq, extra: { status: status === 'all' ? '' : status } },
+    dq ? 0 : 5000);
   // 'stuck >2m' quick-filter = the dedicated stuck.json (pending/in_progress
   // host-commands older than 2 min) — what the old standalone 'stuck' tab showed.
   const stuck = useFetch('/internal/admin/stuck.json', token, 15000);
@@ -1585,6 +1612,7 @@ const CommandsTab = ({ token }) => {
             </tr>`)}</tbody>
         </table></div>`}
       ${!stuckOnly && html`<${Pager} total=${data.total} offset=${offset} limit=${limit}
+                totalExact=${data.total_exact !== false} rows=${data.rows?.length}
                 has_more=${data.has_more} onOffset=${setOffset} onLimit=${setLimit} />`}
     </div>`;
 };
@@ -1615,6 +1643,7 @@ const SandboxesTab = ({ token, onShell, onCreate }) => {
       </div>
       <${SandboxesView} data=${{ sandboxes: data.rows }} token=${token} onAction=${reload} onShell=${onShell} onCreate=${onCreate} />
       <${Pager} total=${data.total} offset=${offset} limit=${limit}
+                totalExact=${data.total_exact !== false} rows=${data.rows?.length}
                 has_more=${data.has_more} onOffset=${setOffset} onLimit=${setLimit} />
     </div>`;
 };
@@ -1625,8 +1654,12 @@ const AuditView = ({ token }) => {
   const [limit, setLimit] = useState(50);
   const [offset, setOffset] = useState(0);
   useEffect(() => { setOffset(0); }, [dq, limit]);
+  // 30s, not 5s. Each unfiltered poll re-runs the page query over audit_events
+  // (222k rows on prod). At 5s an open tab issued 720 requests an hour; at 30s
+  // it issues 120. A substring search cannot use the current B-tree indexes, so
+  // filtered results load once and never repeat that scan on a timer.
   const { data, err, loading } = usePaginated('/internal/admin/audit.json', token,
-    { limit, offset, q: dq }, 5000);
+    { limit, offset, q: dq }, dq ? 0 : 30000);
   return html`
     <div>
       <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3">
@@ -1654,6 +1687,7 @@ const AuditView = ({ token }) => {
             </tr>`)}</tbody>
         </table></div>`}
       <${Pager} total=${data.total} offset=${offset} limit=${limit}
+                totalExact=${data.total_exact !== false} rows=${data.rows?.length}
                 has_more=${data.has_more} onOffset=${setOffset} onLimit=${setLimit} />
     </div>`;
 };
@@ -1725,7 +1759,12 @@ const EventsView = ({ token }) => {
 };
 
 const BillingView = ({ token }) => {
-  const { data, err, loading } = useFetch('/internal/admin/billing.json?hours=24', token, 30000);
+  // 5 min, not 30 s. This is a 24-hour revenue aggregate over billing_events
+  // (999 MB on prod) — it does not meaningfully change inside a 30-second
+  // window, and polling it at that rate from an open tab was recomputing the
+  // whole day's GROUP BY 120 times an hour. The server also caches and
+  // single-flights it now (analyticsCache.ts); this halves the work again.
+  const { data, err, loading } = useFetch('/internal/admin/billing.json?hours=24', token, 300000);
   if (loading && !data) return html`<${SkelTable} heads=${['org', 'cpu·s', 'ram·mb·s', 'usd']} cols=${[{ w: 180, cls: 'font-mono' }, { w: 80, num: true }, { w: 100, num: true }, { w: 60, num: true }]} n=${12} />`;
   if (err) return html`<div class="p-4 text-red-400 text-xs">${err}</div>`;
   const rows = data || [];
@@ -3745,6 +3784,7 @@ const PaymentsView = ({ token }) => {
               </div>`}
 
       <${Pager} total=${data?.total || 0} offset=${offset} limit=${limit} has_more=${data?.has_more}
+        rows=${data?.rows?.length}
         onOffset=${setOffset} onLimit=${(n) => { setLimit(n); setOffset(0); }} />
 
       ${open && html`<${PaymentDetail} id=${open} token=${token}
@@ -4102,7 +4142,12 @@ const StuckBadge = ({ token }) => {
 // settings if you ever decide to actually apply ⅓-of-competitor pricing).
 const ProfitabilityView = ({ token }) => {
   const ct = chartTheme(React.useContext(ChartThemeCtx));
-  const [hours, setHours] = useState(720);
+  // 24h default and no 30d option: this view runs four aggregations over the raw
+  // billing_events table, and the server caps the window at 7 days. Offering a
+  // 30d button the server silently clamps would label seven days of revenue as
+  // thirty — a wrong number presented confidently, which is the one failure mode
+  // this panel must not have. Longer windows belong on a rollup, not here.
+  const [hours, setHours] = useState(24);
   const { data, err, loading, reload } = useFetch('/internal/admin/profitability.json?hours=' + hours, token, 0);
   const [factor, setFactor] = useState('');
   const [saving, setSaving] = useState(false);
@@ -4124,7 +4169,11 @@ const ProfitabilityView = ({ token }) => {
   // margin is meaningless when there's ~no external revenue (near-zero denominator
   // blows the % up) — show a dash instead of a nonsense number like -322277%.
   const mpct = (d) => ((d && d.revenue_usd) || 0) < 1 ? '—' : num(d.margin_pct, 1) + '%';
-  const winLabel = hours === 24 ? '24h' : hours === 168 ? '7d' : '30d';
+  // Label the window the SERVER actually used (it echoes window_hours), never the
+  // one we asked for. The two differ whenever the request is clamped, and every
+  // figure on this page is denominated in the served window.
+  const servedHours = data?.window_hours ?? hours;
+  const winLabel = servedHours === 24 ? '24h' : servedHours % 24 === 0 ? `${servedHours / 24}d` : `${servedHours}h`;
   const saveFactor = async () => {
     const n = parseFloat(factor);
     if (!(n > 0)) return;
@@ -4198,7 +4247,7 @@ const ProfitabilityView = ({ token }) => {
   return html`
     <div class="space-y-6">
       <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
-        ${seg([[24, '24h'], [168, '7d'], [720, '30d']], hours, setHours)}
+        ${seg([[24, '24h'], [72, '3d'], [168, '7d']], hours, setHours)}
         <span class="sm:ml-auto text-[10px] uppercase tracking-wider text-zinc-600">read-only model · live billing untouched</span>
       </div>
 
@@ -4565,6 +4614,7 @@ const InvitesTab = ({ token }) => {
           })}</tbody>
         </table></div>`}
       ${statusFilter !== 'expired' && html`<${Pager} total=${totalForPager} offset=${offset} limit=${limit}
+        rows=${data.rows?.length}
         has_more=${data.has_more} onOffset=${setOffset} onLimit=${setLimit} />`}
       ${creating ? html`<${InviteCreateModal} token=${token} onClose=${() => setCreating(false)}
         onCreated=${() => { setCreating(false); reload(); }} />` : null}
