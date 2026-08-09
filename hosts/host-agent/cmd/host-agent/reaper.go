@@ -185,11 +185,24 @@ func sweepOrphanTaps() {
 			}
 		}
 		if err := exec.Command("ip", "tuntap", "del", "mode", "tap", "name", name).Run(); err == nil {
+			// The link is gone, but the security registries are separate state.
+			// Use the normal teardown path to remove managedTaps, nft set entries,
+			// per-sandbox egress rules, proxy state, and the sandbox CA handle.
+			// Leaving managedTaps behind makes reconcileL2Sets treat this deleted
+			// interface as an uncovered managed port forever. Anti-spoof then stays
+			// disarmed and the host advertises secretsV=0 after one orphan cleanup.
+			teardownTAP(name)
 			deleted++
 		}
 	}
 	if deleted > 0 || skippedYoung > 0 {
 		log.Printf("[reaper] tuntap sweep: deleted=%d in_use=%d skipped_young=%d", deleted, len(inUse), skippedYoung)
+	}
+	if deleted > 0 {
+		// Do not leave protected delivery unavailable until the next 60-second
+		// reconciler tick. The orphan was the reason coverage could not be
+		// proven; recompute immediately after its state is fully released.
+		ensureAntispoof()
 	}
 }
 
