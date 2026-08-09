@@ -12,11 +12,12 @@
 import { expect, beforeAll, afterAll, afterEach } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
-import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
+import { makeOrg, makeTemplate, makeSandbox, makeCreditAccount, cleanupOrg } from './test/factories';
 import { sampleUptime } from './billing';
 import { finalizeInterval } from './billingFinalize';
 import { setConfig, resetConfig, K } from './config';
 import { periodStartMs } from './billingAccumulator';
+import type { GateFlags } from './billingGate';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', TPL = '';
@@ -60,6 +61,7 @@ afterEach(async () => {
   if (!pg) return;
   await resetConfig(K.BILLING_ACC_WRITE, 'test').catch(() => {});
   await resetConfig(K.BILL_STORAGE, 'test').catch(() => {});
+  await resetConfig(K.BILLING_ENFORCED, 'test').catch(() => {});
 });
 
 /** A running sandbox with a billing anchor N seconds in the past. */
@@ -339,5 +341,96 @@ dbTest('storage accumulation reconciles for real, not vacuously', async () => {
     // never on. Assert they are non-zero FIRST, so it can never be vacuous again.
     expect(Number(r.stor), 'storage rows must actually exist for this to mean anything').toBeGreaterThan(0);
     expect(Number(w.life_storage_gib_secs)).toBe(Number(r.stor));
+  } finally { await dropOrg(org); }
+});
+
+// ── THE CASH INVARIANT ──────────────────────────────────────────────────────
+//
+// debited_micros exists to be reconciled against credit_ledger. The schema calls
+// it "the cash truth ... the SAME integers handed to useCredits, which is what
+// makes reconciliation an exact equality instead of a tolerance". That claim was
+// FALSE until this commit: the flush charged money and wrote nothing, and no
+// test could see it because the debit sits behind an enforcement gate that is
+// off fleet-wide and nothing read the column.
+//
+// So the invariant is asserted directly, on both writers:
+//
+//     period_org.debited_micros == -SUM(credit_ledger.amount_micros WHERE type='usage')
+//
+// useCredits writes -Math.round(amountMicros) (credits.ts), so this is an exact
+// integer equality, not a tolerance. If it ever becomes approximate, the cutover
+// gate built on it is worthless.
+
+const ledgerUsage = async (org: string) => Number((await pg!`
+  SELECT COALESCE(-SUM(amount_micros), 0)::bigint AS m
+    FROM credit_ledger WHERE org_id = ${org} AND type = 'usage'`)[0].m);
+
+const debitedOf = async (org: string) => {
+  const period = new Date(periodStartMs(Date.now())).toISOString();
+  const [r] = await pg!`SELECT debited_micros FROM billing_usage_period_org
+                         WHERE org_id = ${org} AND period_start = ${period}::timestamptz` as any[];
+  return r ? Number(r.debited_micros) : 0;
+};
+
+dbTest('enforced FLUSH: debited_micros equals the credit_ledger usage total', async () => {
+  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
+  const org = await makeOrg(pg!);
+  const tpl = await makeTemplate(pg!);
+  await makeCreditAccount(pg!, org, 100_000_000);          // funded, so the debit lands
+  const id = await makeSandbox(pg!, { orgId: org, templateId: tpl }, { state: 'running', createdBy: 'usr_cash' });
+  await pg!`UPDATE sandboxes SET started_at = now() - interval '400 seconds' WHERE id = ${id}`;
+  await pg!`UPDATE sandbox_billing_watermark SET billed_through = now() - interval '200 seconds' WHERE sandbox_id = ${id}`;
+  const ON: GateFlags = { enforced: true, allowlist: [org] };
+  try {
+    const res = await finalizeInterval({
+      spec: { sandboxId: id, orgId: org, userId: 'usr_cash', cpu: 1, ramMb: 512, diskGb: 2 },
+      endAt: new Date(), computeUntil: true, terminal: false, flags: ON,
+    });
+    expect(res.debitedMicros, 'the flush must actually have charged something').toBeGreaterThan(0);
+    const [led, deb] = [await ledgerUsage(org), await debitedOf(org)];
+    expect(led, 'credit_ledger must show the usage debit').toBeGreaterThan(0);
+    expect(deb).toBe(led);                                  // THE INVARIANT
+  } finally { await dropOrg(org); }
+});
+
+dbTest('enforced SAMPLER: debited_micros equals the credit_ledger usage total', async () => {
+  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
+  await setConfig(K.BILLING_ENFORCED, true, 'test');
+  const org = await makeOrg(pg!);
+  const tpl = await makeTemplate(pg!);
+  await makeCreditAccount(pg!, org, 100_000_000);
+  const id = await makeSandbox(pg!, { orgId: org, templateId: tpl }, { state: 'running', createdBy: 'usr_cash2' });
+  await pg!`UPDATE sandboxes SET started_at = now() - interval '400 seconds' WHERE id = ${id}`;
+  await pg!`UPDATE sandbox_billing_watermark SET billed_through = now() - interval '200 seconds' WHERE sandbox_id = ${id}`;
+  try {
+    await sampleUptime();
+    const [led, deb] = [await ledgerUsage(org), await debitedOf(org)];
+    expect(led, 'the sampler must have charged this funded org').toBeGreaterThan(0);
+    expect(deb).toBe(led);                                  // THE INVARIANT
+  } finally { await dropOrg(org); }
+});
+
+// Both writers together, one org: the case where a single missing UPDATE is
+// invisible because the other writer's number looks plausible on its own.
+dbTest('enforced SAMPLER + FLUSH on one org still reconciles exactly', async () => {
+  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
+  await setConfig(K.BILLING_ENFORCED, true, 'test');
+  const org = await makeOrg(pg!);
+  const tpl = await makeTemplate(pg!);
+  await makeCreditAccount(pg!, org, 100_000_000);
+  const id = await makeSandbox(pg!, { orgId: org, templateId: tpl }, { state: 'running', createdBy: 'usr_both' });
+  await pg!`UPDATE sandboxes SET started_at = now() - interval '600 seconds' WHERE id = ${id}`;
+  await pg!`UPDATE sandbox_billing_watermark SET billed_through = now() - interval '300 seconds' WHERE sandbox_id = ${id}`;
+  try {
+    await sampleUptime();                                   // writer 1
+    await pg!`UPDATE sandbox_billing_watermark SET billed_through = now() - interval '120 seconds' WHERE sandbox_id = ${id}`;
+    await finalizeInterval({                                 // writer 2
+      spec: { sandboxId: id, orgId: org, userId: 'usr_both', cpu: 1, ramMb: 512, diskGb: 2 },
+      endAt: new Date(), computeUntil: true, terminal: true,
+      flags: { enforced: true, allowlist: [org] },
+    });
+    const [led, deb] = [await ledgerUsage(org), await debitedOf(org)];
+    expect(led).toBeGreaterThan(0);
+    expect(deb).toBe(led);                                  // THE INVARIANT, both writers
   } finally { await dropOrg(org); }
 });
