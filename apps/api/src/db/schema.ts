@@ -1302,11 +1302,19 @@ export const sandboxBillingWatermark = pgTable('sandbox_billing_watermark', {
   openStorageGibSecs: bigint('open_storage_gib_secs', { mode: 'number' }).notNull().default(0),
   openSampleCount:    integer('open_sample_count').notNull().default(0),
 
-  // Fence extension. Bumped by EVERY writer that touches any open_* column and
-  // included in every CAS predicate, so a settlement that read a stale open
-  // bucket loses the claim outright instead of flushing stale evidence. This is
-  // what keeps "the CAS won, therefore the values I read were current" true for
-  // future writers as well as today's three.
+  // Monotone counter, bumped by every writer that touches an open_* column.
+  //
+  // TODAY it is written but NOT read: the compare-and-swap fences on
+  // billed_through, and every current writer that moves an open_* column moves
+  // billed_through in the same statement, so billed_through alone already
+  // serialises them. open_ver is therefore an observation, not yet a fence.
+  //
+  // It has to BECOME a fence before any writer changes open_* WITHOUT advancing
+  // billed_through — closing a staged bucket into an immutable segment is
+  // exactly such a writer. At that point the settlement must read open_ver and
+  // add `AND open_ver = <observed>` to the predicate, or two closers can flush
+  // the same staged evidence twice. Adding the column now keeps that a
+  // one-line change instead of a second migration.
   openVer: bigint('open_ver', { mode: 'number' }).notNull().default(0),
 }, (t) => ({
   // CHECK cannot express monotonicity (no OLD/NEW), but it makes a sign error
