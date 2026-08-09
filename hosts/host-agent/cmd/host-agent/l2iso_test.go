@@ -426,6 +426,26 @@ func TestSetupTAPBindsBeforeBridgeJoin(t *testing.T) {
 	}
 }
 
+func TestOrphanTapSweepReleasesSecurityRegistries(t *testing.T) {
+	src := srcOf(t, "reaper.go")
+	start := strings.Index(src, "func sweepOrphanTaps()")
+	if start < 0 {
+		t.Fatal("sweepOrphanTaps not found")
+	}
+	fn := src[start:]
+	end := strings.Index(fn, "\n}\n")
+	if end < 0 {
+		t.Fatal("sweepOrphanTaps body not found")
+	}
+	fn = fn[:end]
+	if !strings.Contains(fn, "teardownTAP(name)") {
+		t.Fatal("orphan TAP cleanup must release managedTaps, nft bindings, and proxy state through teardownTAP")
+	}
+	if !strings.Contains(fn, "ensureAntispoof()") {
+		t.Fatal("orphan TAP cleanup must immediately recompute anti-spoof capability")
+	}
+}
+
 // The clone joins the bridge while the guest may still be sourcing from the
 // snapshot's baked address, and verifyGuestOnIP is a hard gate immediately
 // after. Both addresses must be bound or the clone fails.

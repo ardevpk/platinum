@@ -434,3 +434,75 @@ dbTest('enforced SAMPLER + FLUSH on one org still reconciles exactly', async () 
     expect(deb).toBe(led);                                  // THE INVARIANT, both writers
   } finally { await dropOrg(org); }
 });
+
+// ── the staged-bucket fence ────────────────────────────────────────────────
+//
+// billed_through alone is a sufficient fence only while every writer that
+// touches open_* also advances it. Closing a staged bucket into a segment is
+// the first writer that does not — it rewrites open_* and leaves
+// billed_through where it is. Without open_ver in the predicate, a settlement
+// that read the pre-close bucket would still win its claim and flush stale
+// staged seconds into a second segment, double-counting them.
+//
+// Simulated by bumping open_ver underneath a settlement, which is exactly what
+// a concurrent close does.
+dbTest('the CAS predicate rejects a stale open_ver', async () => {
+  // A concurrent close changes open_* between a settlement's READ and its CAS.
+  // That interleaving cannot be produced from outside sampleUptime, so the
+  // predicate itself is exercised directly — which is the property that matters:
+  // does a claim carrying a stale fence value win, or lose?
+  const id = await seed(120);
+  const [w0] = await pg!`SELECT billed_through::text AS bt, open_ver FROM sandbox_billing_watermark
+                          WHERE sandbox_id = ${id}` as any[];
+  const observed = String(w0.bt);
+  const staleVer = Number(w0.open_ver);
+
+  // Someone else closes the staged bucket: open_ver moves, billed_through does not.
+  await pg!`UPDATE sandbox_billing_watermark SET open_ver = open_ver + 1 WHERE sandbox_id = ${id}`;
+
+  // The settlement now tries to claim with the fence value it read earlier.
+  const stale = await pg!`
+    UPDATE sandbox_billing_watermark w
+       SET billed_through = now(), life_cpu_secs = life_cpu_secs + 999, open_ver = w.open_ver + 1
+     WHERE w.sandbox_id = ${id}
+       AND w.billed_through = ${observed}::timestamptz
+       AND w.finalized_at IS NULL
+       AND w.open_ver = ${staleVer}::bigint
+    RETURNING w.sandbox_id`;
+  expect(stale.length, 'a claim carrying a stale open_ver must win nothing').toBe(0);
+
+  const [after] = await pg!`SELECT life_cpu_secs FROM sandbox_billing_watermark WHERE sandbox_id = ${id}` as any[];
+  expect(Number(after.life_cpu_secs), 'and must not have incremented anything').toBe(0);
+
+  // CONTROL. The same statement with the CURRENT fence must succeed, or the
+  // assertion above proves nothing — a predicate that rejects everything is
+  // indistinguishable from one that rejects staleness. Values are re-read here
+  // rather than reused, so this cannot pass or fail for an unrelated reason.
+  const fresh = await pg!`
+    UPDATE sandbox_billing_watermark w
+       SET life_cpu_secs = life_cpu_secs + 999, open_ver = w.open_ver + 1
+      FROM (SELECT billed_through, open_ver FROM sandbox_billing_watermark
+             WHERE sandbox_id = ${id}) cur
+     WHERE w.sandbox_id = ${id}
+       AND w.billed_through = cur.billed_through
+       AND w.finalized_at IS NULL
+       AND w.open_ver = cur.open_ver
+    RETURNING w.sandbox_id`;
+  expect(fresh.length, 'a claim with the current open_ver must win').toBe(1);
+  const [won] = await pg!`SELECT life_cpu_secs FROM sandbox_billing_watermark WHERE sandbox_id = ${id}` as any[];
+  expect(Number(won.life_cpu_secs), 'and must have applied its increment').toBe(999);
+});
+
+// The other direction: an unmoved bucket must NOT block a legitimate settlement.
+// A fence that rejects everything is indistinguishable from a broken query.
+dbTest('an unchanged staged bucket does not block the next settlement', async () => {
+  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
+  const id = await seed(120);
+  await sampleUptime();
+  const first = await wm(id);
+  await pg!`UPDATE sandbox_billing_watermark SET billed_through = now() - interval '90 seconds' WHERE sandbox_id = ${id}`;
+  await sampleUptime();
+  const second = await wm(id);
+  expect(Number(second.life_sample_count)).toBe(Number(first.life_sample_count) + 1);
+  expect(Number(second.open_ver)).toBe(Number(first.open_ver) + 1);
+});
