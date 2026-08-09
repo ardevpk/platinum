@@ -42,10 +42,12 @@ import { cfgNumber, cfgBool, K } from './config';
 import { useCredits } from './credits';
 import { billingEnforcedFor, type GateFlags } from './billingGate';
 
-// Bounds the retro-bill blast radius after a control-plane outage or a stale
-// anchor. Beyond 15 minutes we under-bill, which is customer-favourable and the
-// same direction the old flat-60 behaviour erred.
-export const MAX_SAMPLE_SECS = 900;
+// Re-exported so existing importers keep working; the definition lives in
+// billingMeter.ts, which is now the only place the metering arithmetic exists.
+export { MAX_SAMPLE_SECS, boundedSecs } from './billingMeter';
+import { MAX_SAMPLE_SECS, boundedSecs, num,
+         meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
+         meterCpuMicros, meterRamMicros, meterStorageMicros } from './billingMeter';
 
 /** Compute is billable only while the guest is actually up. */
 const COMPUTE_STATES = new Set(['running', 'stopping']);
@@ -65,7 +67,8 @@ export type Executor = { execute: (q: any) => Promise<any> };
 /** An open transaction that can also open a SAVEPOINT under itself. */
 export type TxLike = Executor & { transaction: <T>(cb: (tx: any) => Promise<T>) => Promise<T> };
 
-export type SamplePrices = { cpu: number; ram: number; storage: number };
+export type { SamplePrices } from './billingMeter';
+import type { SamplePrices } from './billingMeter';
 
 // ── who actually gets charged ─────────────────────────────────────────────
 // Metering is universal; CHARGING is not. Debits apply only when the global
@@ -147,18 +150,8 @@ export type Spec = {
   diskGb: number | null;
 };
 
-const num = (v: unknown): number => {
-  const n = Number(v ?? 0);
-  return Number.isFinite(n) ? n : 0;
-};
-
-/** Seconds between two instants, floored at 0 and capped at MAX_SAMPLE_SECS. */
-export function boundedSecs(fromMs: number, toMs: number): number {
-  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs)) return 0;
-  const secs = Math.floor((toMs - fromMs) / 1000);
-  if (!Number.isFinite(secs)) return 0;
-  return Math.min(Math.max(secs, 0), MAX_SAMPLE_SECS);
-}
+// `num` and `boundedSecs` now live in billingMeter.ts, imported above. They are
+// re-exported from here so existing importers of this module keep working.
 
 /**
  * Rows for one interval. Shapes are byte-identical to what the readers expect —
@@ -175,25 +168,25 @@ export function buildRows(
   const common = { orgId: spec.orgId, sandboxId: spec.sandboxId, userId: spec.userId ?? null };
 
   if (computeSecs > 0) {
-    const cpuQty = computeSecs * num(spec.cpu);
+    const cpuQty = meterCpuSecs(computeSecs, spec);
     if (cpuQty > 0) {
       rows.push({ ...common, sizeClass: 'cpu', storageTier: null, quantity: cpuQty,
-                  unitPriceMicros: prices.cpu, micros: cpuQty * prices.cpu });
+                  unitPriceMicros: prices.cpu, micros: meterCpuMicros(cpuQty, prices) });
     }
     // Rounds to 0 only below 512/ramMb seconds (1s at the 256MB floor), which the
     // watermark makes self-correcting: an unbilled sub-second remainder stays in
     // the interval because the watermark only advances by what was billed.
-    const ramQty = Math.round(computeSecs * num(spec.ramMb) / 1024);
+    const ramQty = meterRamGibSecs(computeSecs, spec);
     if (ramQty > 0) {
       rows.push({ ...common, sizeClass: 'ram_gib', storageTier: null, quantity: ramQty,
-                  unitPriceMicros: prices.ram, micros: ramQty * prices.ram });
+                  unitPriceMicros: prices.ram, micros: meterRamMicros(ramQty, prices) });
     }
   }
 
   if (storageSecs > 0 && num(spec.diskGb) > 0) {
-    const qty = storageSecs * num(spec.diskGb);   // GiB-seconds
+    const qty = meterStorageGibSecs(storageSecs, spec);   // GiB-seconds
     rows.push({ ...common, sizeClass: 'storage', storageTier: 'local-nvme', quantity: qty,
-                unitPriceMicros: prices.storage, micros: qty * prices.storage / 3600 });
+                unitPriceMicros: prices.storage, micros: meterStorageMicros(qty, prices) });
   }
 
   return rows.filter((r) => Number.isFinite(r.quantity) && r.quantity > 0);
