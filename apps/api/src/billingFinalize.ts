@@ -355,7 +355,7 @@ export async function finalizeInterval(args: {
     const rows = buildRows(spec, { computeSecs, storageSecs, prices });
     const accWrite = cfgBool(K.BILLING_ACC_WRITE);
     const d = accWrite ? deltaFor(rows) : ZERO_DELTA;
-    const accSet = accWrite ? sql`,
+    const accSet = accWrite ? sql`
              org_id     = COALESCE(org_id, ${spec.orgId}),
              user_id    = COALESCE(user_id, ${spec.userId ?? null}),
              opened_at  = COALESCE(opened_at, now()),
@@ -363,7 +363,7 @@ export async function finalizeInterval(args: {
              life_ram_gib_secs     = life_ram_gib_secs     + ${d.ramGibSecs},
              life_storage_gib_secs = life_storage_gib_secs + ${d.storageGibSecs},
              life_sample_count     = life_sample_count     + 1,
-             open_ver              = open_ver              + 1` : sql``;
+             open_ver              = open_ver              + 1,` : sql``;
     const claimed = await tx.execute(sql`
       UPDATE sandbox_billing_watermark
          SET billed_through = GREATEST(billed_through, ${newCompute}::timestamptz),
@@ -390,11 +390,13 @@ export async function finalizeInterval(args: {
       const { org, user } = periodDeltas(
         [{ id: spec.sandboxId, orgId: spec.orgId, userId: spec.userId ?? null }],
         new Map([[spec.sandboxId, d]]));
-      const period = new Date(periodStartMs(endAt.getTime()));
+      // ISO text + an explicit cast: a Date bound through this path is handed to
+      // the driver as a raw value it will not serialise.
+      const period = new Date(periodStartMs(endAt.getTime())).toISOString();
       for (const o of org) {
         await tx.execute(sql`
           INSERT INTO billing_usage_period_org (org_id, period_start, accrued_micros, settle_count)
-          VALUES (${o.orgId}, ${period}, ${o.micros}, ${o.settles})
+          VALUES (${o.orgId}, ${period}::timestamptz, ${o.micros}, ${o.settles})
           ON CONFLICT (org_id, period_start) DO UPDATE
             SET accrued_micros = billing_usage_period_org.accrued_micros + EXCLUDED.accrued_micros,
                 settle_count   = billing_usage_period_org.settle_count   + EXCLUDED.settle_count,
@@ -403,7 +405,7 @@ export async function finalizeInterval(args: {
       for (const u of user) {
         await tx.execute(sql`
           INSERT INTO billing_usage_period_user (org_id, user_id, period_start, accrued_micros, settle_count)
-          VALUES (${u.orgId}, ${u.userId}, ${period}, ${u.micros}, ${u.settles})
+          VALUES (${u.orgId}, ${u.userId}, ${period}::timestamptz, ${u.micros}, ${u.settles})
           ON CONFLICT (org_id, user_id, period_start) DO UPDATE
             SET accrued_micros = billing_usage_period_user.accrued_micros + EXCLUDED.accrued_micros,
                 settle_count   = billing_usage_period_user.settle_count   + EXCLUDED.settle_count,

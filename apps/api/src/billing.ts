@@ -621,13 +621,17 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
           // cycle adds two statements to this transaction rather than 2,000.
           // Only winners contribute — a sandbox whose CAS lost wrote no rows and
           // must accrue nothing.
+          // One period literal for the whole batch, shared by the accrual upsert and
+          // the debit update below. ISO text with an explicit cast: a Date bound
+          // through this path is handed to the driver as a value it will not
+          // serialise, and that failure only surfaces once enforcement is ON.
+          const periodStart = new Date(periodStartMs(sampledAt.getTime())).toISOString();
           if (accWrite) {
             const winnerRefs = claims.filter((c) => winners.has(c.id)).map((c) => ({
               id: c.id, orgId: c.orgId,
               userId: (rowsBySandbox.get(c.id) ?? [])[0]?.userId ?? null,
             }));
             const { org: orgDeltas, user: userDeltas } = periodDeltas(winnerRefs, deltaById);
-            const periodStart = new Date(periodStartMs(sampledAt.getTime())).toISOString();
             if (orgDeltas.length > 0) {
               const vals = orgDeltas.map((o) =>
                 `(${lit(o.orgId)},${lit(periodStart)}::timestamptz,${numLit(o.micros, 'accrued_micros')},${numLit(o.settles, 'settle_count')})`).join(',');
@@ -671,7 +675,7 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
                 UPDATE billing_usage_period_org
                    SET debited_micros = debited_micros + ${debited}, updated_at = now()
                  WHERE org_id = ${orgId}
-                   AND period_start = ${new Date(periodStartMs(sampledAt.getTime()))}`);
+                   AND period_start = ${periodStart}::timestamptz`);
             }
           }
         });

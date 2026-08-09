@@ -14,6 +14,7 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
 import { sampleUptime } from './billing';
+import { finalizeInterval } from './billingFinalize';
 import { setConfig, resetConfig, K } from './config';
 import { periodStartMs } from './billingAccumulator';
 
@@ -207,4 +208,72 @@ dbTest('the non-negative constraint actually holds', async () => {
     await pg!`UPDATE sandbox_billing_watermark SET life_cpu_secs = -1 WHERE sandbox_id = ${id}`.execute();
   } catch (e: any) { msg = String(e?.message ?? e); }
   expect(msg).toMatch(/sbx_bill_wm_nonneg_chk|violates check constraint/);
+});
+
+// ── the flush paths, WITH THE FLAG ON ───────────────────────────────────────
+//
+// These exist because their absence shipped a blocker. The suite above only
+// drove sampleUptime, so a malformed SET clause in finalizeInterval's
+// compare-and-swap went unnoticed: the flush threw, the caller caught it, and
+// the sampler billed the same seconds a cycle later — so every end-to-end
+// assertion still showed the accumulator matching billing_events. The evidence
+// was in the log ("stop flush FAILED ... syntax error at or near ,") and the
+// numbers looked perfect anyway.
+//
+// The lesson is specific: a path whose failure is CAUGHT and whose work is
+// RETRIED by another path cannot be verified by checking the end state. It has
+// to be called directly.
+
+dbTest('flag ON: the stop flush accrues (this SQL must actually parse)', async () => {
+  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
+  const id = await seed(120);
+  const [sbx] = await pg!`SELECT org_id, cpu, ram_mb, disk_gb FROM sandboxes WHERE id = ${id}` as any[];
+  const before = await wm(id);
+  const res = await finalizeInterval({
+    spec: { sandboxId: id, orgId: sbx.org_id, userId: null,
+            cpu: sbx.cpu, ramMb: sbx.ram_mb, diskGb: sbx.disk_gb },
+    endAt: new Date(), computeUntil: true, terminal: false,
+  });
+  const after = await wm(id);
+  expect(Number(after.life_cpu_secs)).toBeGreaterThan(Number(before.life_cpu_secs));
+  expect(Number(after.open_ver)).toBe(Number(before.open_ver) + 1);
+  // and it agrees with the rows the SAME call wrote
+  const r = await fromRows(id);
+  expect(Number(after.life_cpu_secs)).toBe(Number(r.cpu));
+  expect(Number(after.life_ram_gib_secs)).toBe(Number(r.ram));
+  expect(res).toBeTruthy();
+});
+
+dbTest('flag ON: the terminal flush accrues AND stamps finalized_at', async () => {
+  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
+  const id = await seed(120);
+  const [sbx] = await pg!`SELECT org_id, cpu, ram_mb, disk_gb FROM sandboxes WHERE id = ${id}` as any[];
+  await finalizeInterval({
+    spec: { sandboxId: id, orgId: sbx.org_id, userId: null,
+            cpu: sbx.cpu, ramMb: sbx.ram_mb, diskGb: sbx.disk_gb },
+    endAt: new Date(), computeUntil: true, terminal: true,
+  });
+  const after = await wm(id);
+  const r = await fromRows(id);
+  expect(Number(after.life_cpu_secs)).toBe(Number(r.cpu));
+  // finalized_at being null after a terminal flush was the visible symptom of
+  // the broken SQL, so it is asserted rather than explained away.
+  const [row] = await pg!`SELECT finalized_at FROM sandbox_billing_watermark WHERE sandbox_id = ${id}` as any[];
+  expect(row.finalized_at, 'a terminal flush must stamp finalized_at').not.toBeNull();
+});
+
+dbTest('flag OFF: the flush path is byte-for-byte the old behaviour', async () => {
+  await setConfig(K.BILLING_ACC_WRITE, false, 'test');
+  const id = await seed(120);
+  const [sbx] = await pg!`SELECT org_id, cpu, ram_mb, disk_gb FROM sandboxes WHERE id = ${id}` as any[];
+  await finalizeInterval({
+    spec: { sandboxId: id, orgId: sbx.org_id, userId: null,
+            cpu: sbx.cpu, ramMb: sbx.ram_mb, diskGb: sbx.disk_gb },
+    endAt: new Date(), computeUntil: true, terminal: false,
+  });
+  const after = await wm(id);
+  expect(Number(after.life_cpu_secs)).toBe(0);
+  expect(Number(after.open_ver)).toBe(0);
+  const r = await fromRows(id);
+  expect(Number(r.cpu), 'the legacy path must still bill').toBeGreaterThan(0);
 });
