@@ -88,6 +88,11 @@ jobs:
           sudo journalctl -u platinum-host-agent --since '30 minutes ago' --no-pager 2>/dev/null \
             | grep -Ei 'panic|fatal|error|fail|denied|not found|no such|unknown|permission|cannot|refused|exit-code' \
             | tail -n 120 || true
+
+          echo "recent_process_output:"
+          sudo journalctl -u platinum-host-agent -o cat -n 80 --no-pager 2>/dev/null \
+            | grep -vE '^platinum-host-agent\.service:|^Triggered OnFailure=' \
+            | tail -n 80 || true
           REMOTE
             echo "::endgroup::"
           done
