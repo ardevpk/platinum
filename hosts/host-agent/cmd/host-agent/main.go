@@ -498,6 +498,27 @@ func writeEnvIntoOverlay(overlayPath string, env map[string]string, jailDir stri
 	// from a host path into the ext4 image. Live in jailDir so cleanup tracks
 	// the sandbox lifecycle.
 	stagedPath := filepath.Join(jailDir, "env")
+	// Ensure the jail dir exists rather than assuming it. It IS created earlier
+	// in the create path (MkdirAll at the top of spawnVM), ~78 lines up — but on
+	// 2026-08-09 prod produced a run of
+	//
+	//   [failed_start] inject boot environment: stage env file:
+	//   open /var/platinum/data/vms/sbx_…/env: no such file or directory
+	//
+	// which means it was gone by the time we got here. The host was churning
+	// through failed creates at load 29 with sandboxes stuck in provisioning, so
+	// the likely author is a cleanup from a PREVIOUS attempt on the same sandbox
+	// removing the directory out from under the current one — the same shape as
+	// the CAS temp-file race fixed today.
+	//
+	// Re-creating is unconditionally safe: MkdirAll on an existing directory is
+	// a no-op, and the alternative is that a whole sandbox create dies because a
+	// directory we are about to write into went missing. This does not fix the
+	// race — the concurrent RemoveAll is still wrong and worth hunting — it
+	// stops that race from costing a customer their sandbox.
+	if err := os.MkdirAll(jailDir, 0o755); err != nil {
+		return fmt.Errorf("stage env file: recreate jail dir: %w", err)
+	}
 	if err := os.WriteFile(stagedPath, []byte(b.String()), 0644); err != nil {
 		return fmt.Errorf("stage env file: %w", err)
 	}
@@ -3016,7 +3037,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// (1800 s default for background ops), so cap our context just
 		// under that.
 		wctx, wcancel := context.WithTimeout(context.Background(), 25*time.Minute)
-		ferr := heavyOp(func() error { return downloadVMDirFromS3(wctx, p.SandboxID, jailDir, refs) })
+		ferr := heavyOpBackground(func() error { return downloadVMDirFromS3(wctx, p.SandboxID, jailDir, refs) })
 		wcancel()
 		if ferr != nil {
 			errMsg = ferr.Error()
@@ -3269,7 +3290,7 @@ func handle(ctx context.Context, c hostCommand) {
 			// I/O against a guest that is actually booting. Starving a cold boot is
 			// what flipped sandboxes to failed-start during build storms, and a
 			// prewarm has no deadline worth defending.
-			if err := heavyOp(func() error {
+			if err := heavyOpBackground(func() error {
 				return casMat.MaterializeFrom(ctx, p.ManifestS3Bucket, p.TemplateID, p.ManifestS3Key, p.RootfsPath, p.TotalSizeBytes)
 			}); err != nil {
 				errMsg = fmt.Sprintf("template.materialize: %v", err)
@@ -3338,8 +3359,8 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Gate the chunk-upload (multi-GB rootfs → S3).
-		acquireHeavyOp()
-		defer releaseHeavyOp()
+		heavyOpsGate.acquire(true)
+		defer heavyOpsGate.release(true)
 		if p.TemplateID == "" || p.RootfsPath == "" {
 			errMsg = "chunkify: templateId + rootfsPath required"
 		} else if _, err := os.Stat(p.RootfsPath); err != nil {
@@ -3376,8 +3397,8 @@ func handle(ctx context.Context, c hostCommand) {
 			files[i] = patchFile{S3Key: f.S3Key, GuestPath: f.GuestPath, Mode: f.Mode}
 		}
 		// Gate the per-file S3 downloads + ext4 rewrites (CAS delta).
-		acquireHeavyOp()
-		defer releaseHeavyOp()
+		heavyOpsGate.acquire(true)
+		defer heavyOpsGate.release(true)
 		extra, err := patchTemplateFiles(ctx, p.TemplateID, p.SourceTemplateID, p.SourceManifestS3Key, p.SourceTotalSizeBytes, files)
 		if err != nil {
 			errMsg = err.Error()
@@ -3626,11 +3647,40 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// would truncate/wipe it. Skip the clone; the disk-grow + launchCH below
 	// operate on the existing overlay. (Template path != overlay path for every
 	// normal create, so this is a no-op for the create hot path.)
+	var msCp int64
+	reflinkMode := "skipped" // rootfsPath == overlayPath (in-place cold boot)
 	if rootfsPath != overlayPath {
-		clone := exec.Command("cp", "--reflink=auto", rootfsPath, overlayPath)
+		reflinkMode = "shared"
+		tCp := time.Now()
+		// --reflink=ALWAYS first, then fall back. `auto` silently degrades to a
+		// full byte copy when reflink is unavailable, with no error and no log —
+		// so a 20 GiB template becomes a multi-minute read+write that looks
+		// identical to a slow reflink. A 767-second cloneRootfs was observed on
+		// prod 2026-08-09 and this is the only path that explains it.
+		//
+		// The fallback is DELIBERATE, not defensive theatre: not every data root
+		// is guaranteed reflink-capable (see feat/reflink-capability-provisioning),
+		// and a spawn that works slowly must not become a spawn that fails. So we
+		// keep the old behaviour exactly and only make the degradation LOUD.
+		clone := exec.Command("cp", "--reflink=always", rootfsPath, overlayPath)
 		if out, err := clone.CombinedOutput(); err != nil {
-			return "", fmt.Errorf("clone rootfs: %w: %s", err, out)
+			_ = os.Remove(overlayPath) // a partial dst would break the retry
+			reflinkMode = "FULL-COPY"
+			slow := exec.Command("cp", "--reflink=auto", rootfsPath, overlayPath)
+			if out2, err2 := slow.CombinedOutput(); err2 != nil {
+				return "", fmt.Errorf("clone rootfs (reflink then copy): %w: %s", err2, out2)
+			}
+			srcSz := int64(0)
+			if fi, e := os.Stat(rootfsPath); e == nil {
+				srcSz = fi.Size()
+			}
+			log.Printf("[host-agent] WARN %s rootfs reflink REFUSED (%s) — fell back to a full %d MiB byte copy in %dms. "+
+				"This is the slow path: spawn latency here scales with template SIZE, not metadata. "+
+				"Check that %s is on a reflink-capable filesystem (XFS reflink=1).",
+				sandboxID, strings.TrimSpace(string(out)), srcSz/(1024*1024),
+				time.Since(tCp).Milliseconds(), dataRoot)
 		}
+		msCp = time.Since(tCp).Milliseconds()
 	}
 	// Grow the cloned rootfs to the requested disk_gb (your root
 	// IS the disk you asked for — fixes the 240 MB-root surprise). Offline,
@@ -3640,6 +3690,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// reflink CoW sharing of the template's data blocks is preserved. The
 	// scheduler already reserves disk_gb in host accounting, so this makes that
 	// reservation real instead of a no-op. Skipped for diskGb==0 (warm/restore).
+	var msFsck, msResize int64
 	if diskGb > 0 {
 		if fi, serr := os.Stat(overlayPath); serr == nil && int64(diskGb)*1024*1024*1024 > fi.Size() {
 			target := fmt.Sprintf("%dG", diskGb)
@@ -3648,11 +3699,20 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 			}
 			// resize2fs refuses an unchecked fs; the cloned template is clean but
 			// e2fsck -fy is cheap insurance (non-zero exit just means it tidied).
+			// TIMED SEPARATELY: fsck cost scales with INODE count, not extents or
+			// bytes, so on an image with a large node_modules it can dominate a
+			// stage that reads as "clone". Measured 2026-08-09, this branch fires
+			// on only ~22% of clones and almost always grows to 4G — so it is
+			// probably NOT the 20-40 s, but "probably" is why it gets its own number.
+			tF := time.Now()
 			_ = exec.Command("e2fsck", "-fy", overlayPath).Run()
+			msFsck = time.Since(tF).Milliseconds()
+			tR := time.Now()
 			if out, err := exec.Command("resize2fs", overlayPath).CombinedOutput(); err != nil {
 				return "", fmt.Errorf("grow rootfs resize2fs %s: %w: %s", target, err, out)
 			}
-			log.Printf("[host-agent] %s rootfs grown to %s", sandboxID, target)
+			msResize = time.Since(tR).Milliseconds()
+			log.Printf("[host-agent] %s rootfs grown to %s (e2fsck=%dms resize2fs=%dms)", sandboxID, target, msFsck, msResize)
 		}
 	}
 	// Inject user env and, for a transform policy, the PUBLIC per-sandbox CA
@@ -3663,6 +3723,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// the CA private key and real credentials never enter the image.
 	// PEEK (non-draining): the boot retry re-clones a fresh overlay each attempt,
 	// so every attempt must re-write /etc/pt-env. Cleared once after the boot loop.
+	tEnv := time.Now()
 	bootEnv := map[string]string{}
 	for k, v := range peekPendingEnv(sandboxID) {
 		bootEnv[k] = v
@@ -3689,7 +3750,21 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 			return "", fmt.Errorf("inject boot environment: %w", err)
 		}
 	}
-	log.Printf("[perf] %s cloneRootfs=%dms", sandboxID, time.Since(tSV).Milliseconds())
+	// ONE NUMBER FOR NINE OPERATIONS is why this stage resisted diagnosis for two
+	// days. tSV spans MkdirAll, two socket unlinks, the cp, truncate, e2fsck,
+	// resize2fs and two debugfs writes — so a 37,912 ms sample said nothing about
+	// which of them was slow. Three separate mechanisms were proposed and refuted
+	// on 2026-08-09 purely because nobody could see inside this number; the
+	// per-extent cost model that survived longest is falsified by its own data
+	// (20,560 ms and 37,912 ms at effectively identical extent counts).
+	//
+	// Keep cloneRootfs= as the headline so existing greps and dashboards still
+	// work; add the split beside it. Zero behaviour change.
+	msEnv := time.Since(tEnv).Milliseconds()
+	msTotal := time.Since(tSV).Milliseconds()
+	msOther := msTotal - msCp - msFsck - msResize - msEnv
+	log.Printf("[perf] %s cloneRootfs=%dms (cp=%dms e2fsck=%dms resize2fs=%dms env+ca=%dms other=%dms reflink=%s)",
+		sandboxID, msTotal, msCp, msFsck, msResize, msEnv, msOther, reflinkMode)
 	tClone := time.Now()
 
 	// Network: allocate IP + create TAP attached to pt-br0
