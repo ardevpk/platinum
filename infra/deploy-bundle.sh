@@ -242,6 +242,21 @@ echo "PT_HOST_SOURCE_VERSIONS=$HOST_VERSIONS" >> /etc/platinum.env
 # private port, drains the old — never unbinds :3000). Auto-rollback inside.
 install -m 0644 /opt/platinum/infra/systemd/platinum-control-plane@.service \
   /etc/systemd/system/platinum-control-plane@.service
+# Drop `systemctl set-property` drift so THIS FILE is the only source of truth.
+#
+# set-property writes /etc/systemd/system.control/<unit>.d/*.conf, which OUTRANKS
+# both the unit above and any --runtime override (systemd.unit(5) load path puts
+# /etc/systemd/system.control first). During the 2026-08-08/09 incident an
+# operator set MemoryHigh/MemoryMax that way; the values then survived every
+# deploy, silently overrode the tracked unit, and MemoryHigh=6G is what wedged
+# the CP alive for 20 minutes. Config you cannot see in git is config you cannot
+# reason about at 4 AM. Log what we remove so it is never a silent revert.
+for d in /etc/systemd/system.control/platinum-control-plane@*.service.d; do
+  [ -d "$d" ] || continue
+  echo "▶ removing untracked set-property drift: $d"
+  grep -H . "$d"/*.conf 2>/dev/null | sed 's/^/    /' || true
+  rm -rf "$d"
+done
 systemctl daemon-reload
 # 8, not 40. A PS-10 allows 25 connections total (22 non-superuser) and this CP
 # also runs a control pool, so 40 could never fit — it exhausted the slots on
