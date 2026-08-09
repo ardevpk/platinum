@@ -386,6 +386,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // compute), matching a running+standby storage model. Until it's
   // flipped on, billing is cpu+ram only (the prior behavior), so this ships
   // with zero invoice impact and you enable it deliberately.
+  'flags.billing_accumulator_write': { type: 'boolean', default: false, category: 'flags', description: 'Dual-write metered usage into sandbox_billing_watermark accumulators and the billing_usage_period_* tables, alongside the per-minute billing_events rows. OFF = billing_events only (today). Purely additive: the same seconds are recorded twice, in the same transaction and under the same compare-and-swap, so the two can be reconciled before anything reads the new path. Turn this ON and leave it on for at least one full period before flipping flags.billing_accumulator_read.' },
   'flags.bill_storage': { type: 'boolean', default: false, category: 'flags', description: 'Meter sandbox disk (disk_gb) per GiB-hour for running AND stopped sandboxes. OFF = cpu+ram only (legacy). Flip on to charge for persisted disk, standby storage included.' },
   // ── per-org capacity limits (tiers). Defaults equal the legacy env caps, so
   // an empty override map == current behavior. `org_overrides` is the tiers
@@ -645,6 +646,7 @@ export const K = {
   COMPAT_E2B_ENABLED:     'flags.compat_e2b_enabled',
   COMPAT_DAYTONA_ENABLED: 'flags.compat_daytona_enabled',
   BILL_STORAGE:     'flags.bill_storage',
+  BILLING_ACC_WRITE: 'flags.billing_accumulator_write',
   ORG_MAX_INFLIGHT: 'limits.org_max_inflight',
   ORG_MAX_TEMPLATES:'limits.org_max_templates',
   ORG_MAX_TEMPLATE_SIZE_MB: 'limits.org_max_template_size_mb',

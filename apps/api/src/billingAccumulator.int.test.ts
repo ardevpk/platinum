@@ -1,0 +1,210 @@
+// THE RECONCILIATION PROOF.
+//
+// While dual-write is on, the accumulators and the per-minute billing_events
+// rows record the same seconds twice. The whole cutover rests on those two
+// representations being EXACTLY equal — not close, equal — because once the
+// rows stop being written there is nothing left to check the accumulators
+// against. So this file settles real sandboxes against a real Postgres and
+// asserts equality at every grain that a reader will eventually use.
+//
+// It also pins the safety property that matters more than any of it: with the
+// flag OFF, not one accumulator column moves.
+import { expect, beforeAll, afterAll } from 'bun:test';
+import type postgres from 'postgres';
+import { dbTest, intPg, DB_READY } from './test/integration';
+import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
+import { sampleUptime } from './billing';
+import { setConfig, resetConfig, K } from './config';
+import { periodStartMs } from './billingAccumulator';
+
+let pg: ReturnType<typeof postgres> | null = null;
+let ORG = '', TPL = '';
+const SBX: string[] = [];
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  pg = intPg();
+  ORG = await makeOrg(pg);
+  TPL = await makeTemplate(pg, { orgId: ORG });
+});
+
+/**
+ * cleanupOrg tears down the financial tables but NOT `sandboxes`, which also
+ * references the org NO ACTION — so an org that settled anything cannot be
+ * deleted until its sandboxes are gone. Existing suites get away with it only
+ * because they leak the fixture instead of failing loudly.
+ */
+async function dropOrg(orgId: string) {
+  const ids = (await pg!`SELECT id FROM sandboxes WHERE org_id = ${orgId}`).map((r: any) => r.id);
+  if (ids.length) {
+    await pg!`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ANY(${ids})`;
+    await pg!`DELETE FROM sandboxes WHERE org_id = ${orgId}`;
+  }
+  await cleanupOrg(pg!, orgId);
+}
+
+afterAll(async () => {
+  if (!pg) return;
+  await resetConfig(K.BILLING_ACC_WRITE);
+  await dropOrg(ORG);
+  await pg.end();
+});
+
+/** A running sandbox with a billing anchor N seconds in the past. */
+async function seed(anchorSecsAgo: number, opts: { state?: string } = {}) {
+  const id = await makeSandbox(pg!, { orgId: ORG, templateId: TPL }, { state: opts.state ?? 'running' });
+  SBX.push(id);
+  await pg!`UPDATE sandboxes SET started_at = now() - (${anchorSecsAgo + 60} || ' seconds')::interval WHERE id = ${id}`;
+  await pg!`INSERT INTO sandbox_billing_watermark (sandbox_id, billed_through, updated_at)
+            VALUES (${id}, now() - (${anchorSecsAgo} || ' seconds')::interval, now())
+            ON CONFLICT (sandbox_id) DO UPDATE
+              SET billed_through = EXCLUDED.billed_through, finalized_at = NULL`;
+  return id;
+}
+
+const wm = async (id: string) => (await pg!`
+  SELECT life_cpu_secs, life_ram_gib_secs, life_storage_gib_secs, life_sample_count,
+         open_ver, org_id, user_id, opened_at
+    FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`)[0] as any;
+
+/** What billing_events says this sandbox used — the thing we must match. */
+const fromRows = async (id: string) => (await pg!`
+  SELECT COALESCE(SUM(CASE WHEN size_class='cpu'      THEN quantity END),0)::bigint AS cpu,
+         COALESCE(SUM(CASE WHEN size_class='ram_gib'  THEN quantity END),0)::bigint AS ram,
+         COALESCE(SUM(CASE WHEN size_class='storage'  THEN quantity END),0)::bigint AS stor,
+         COALESCE(SUM(CASE WHEN size_class='storage' THEN quantity*unit_price_micros/3600.0
+                           ELSE quantity*unit_price_micros END),0) AS micros
+    FROM billing_events WHERE sandbox_id = ${id} AND event_type = 'sandbox.uptime'`)[0] as any;
+
+// ── the safety property ────────────────────────────────────────────────────
+
+dbTest('flag OFF: not one accumulator column moves', async () => {
+  await setConfig(K.BILLING_ACC_WRITE, false);
+  const id = await seed(120);
+  await sampleUptime();
+  const w = await wm(id);
+  expect(Number(w.life_cpu_secs)).toBe(0);
+  expect(Number(w.life_ram_gib_secs)).toBe(0);
+  expect(Number(w.life_sample_count)).toBe(0);
+  expect(Number(w.open_ver)).toBe(0);
+  expect(w.org_id).toBeNull();
+  // ...but the legacy path still billed, exactly as before.
+  const r = await fromRows(id);
+  expect(Number(r.cpu)).toBeGreaterThan(0);
+});
+
+// ── the reconciliation ─────────────────────────────────────────────────────
+
+dbTest('flag ON: lifetime accumulators equal SUM(billing_events) exactly', async () => {
+  await setConfig(K.BILLING_ACC_WRITE, true);
+  const id = await seed(120);
+  await sampleUptime();
+  const [w, r] = [await wm(id), await fromRows(id)];
+  expect(Number(w.life_cpu_secs)).toBe(Number(r.cpu));
+  expect(Number(w.life_ram_gib_secs)).toBe(Number(r.ram));
+  expect(Number(w.life_storage_gib_secs)).toBe(Number(r.stor));
+  expect(Number(w.life_sample_count)).toBe(1);
+  expect(Number(w.open_ver)).toBe(1);
+});
+
+dbTest('identity is stamped from the rows, and never overwritten afterwards', async () => {
+  await setConfig(K.BILLING_ACC_WRITE, true);
+  const id = await seed(120);
+  await sampleUptime();
+  const first = await wm(id);
+  expect(first.org_id).toBe(ORG);
+  expect(first.opened_at).not.toBeNull();
+  // A second settlement must not move opened_at — it is when metering began.
+  await pg!`UPDATE sandbox_billing_watermark SET billed_through = now() - interval '90 seconds' WHERE sandbox_id = ${id}`;
+  await sampleUptime();
+  const second = await wm(id);
+  expect(second.opened_at?.toISOString?.()).toBe(first.opened_at?.toISOString?.());
+  expect(Number(second.life_sample_count)).toBe(2);
+});
+
+dbTest('accumulators stay equal across MANY settlements, not just the first', async () => {
+  await setConfig(K.BILLING_ACC_WRITE, true);
+  const id = await seed(120);
+  for (let i = 0; i < 5; i++) {
+    await sampleUptime();
+    await pg!`UPDATE sandbox_billing_watermark
+                 SET billed_through = billed_through - interval '45 seconds'
+               WHERE sandbox_id = ${id}`;
+  }
+  await sampleUptime();
+  const [w, r] = [await wm(id), await fromRows(id)];
+  expect(Number(w.life_cpu_secs)).toBe(Number(r.cpu));
+  expect(Number(w.life_ram_gib_secs)).toBe(Number(r.ram));
+  expect(Number(w.life_sample_count)).toBeGreaterThan(1);
+});
+
+dbTest('the org period accrual equals the money in billing_events', async () => {
+  await setConfig(K.BILLING_ACC_WRITE, true);
+  const org = await makeOrg(pg!);
+  const tpl = await makeTemplate(pg!, { orgId: org });
+  const ids: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    const id = await makeSandbox(pg!, { orgId: org, templateId: tpl }, { state: 'running' });
+    ids.push(id);
+    await pg!`UPDATE sandboxes SET started_at = now() - interval '300 seconds' WHERE id = ${id}`;
+    await pg!`INSERT INTO sandbox_billing_watermark (sandbox_id, billed_through, updated_at)
+              VALUES (${id}, now() - interval '100 seconds', now())
+              ON CONFLICT (sandbox_id) DO UPDATE SET billed_through = EXCLUDED.billed_through`;
+  }
+  try {
+    await sampleUptime();
+    const period = new Date(periodStartMs(Date.now())).toISOString();
+    const [acc] = await pg!`SELECT accrued_micros FROM billing_usage_period_org
+                             WHERE org_id = ${org} AND period_start = ${period}::timestamptz` as any[];
+    const [rows] = await pg!`
+      SELECT COALESCE(SUM(CASE WHEN size_class='storage' THEN quantity*unit_price_micros/3600.0
+                               ELSE quantity*unit_price_micros END),0) AS micros
+        FROM billing_events WHERE org_id = ${org} AND event_type='sandbox.uptime'` as any[];
+    expect(acc, 'a period row must exist for the settling org').toBeTruthy();
+    // numeric(38,6) vs the readers' float SUM: equal to well under a microdollar.
+    expect(Math.abs(Number(acc.accrued_micros) - Number(rows.micros))).toBeLessThan(0.01);
+  } finally {
+    await dropOrg(org);
+  }
+});
+
+// A sandbox whose compare-and-swap lost wrote no rows, so it must accrue
+// nothing. This is the property that makes `+=` safe under concurrency: the
+// increment rides the same claim as the insert, so losing the claim skips both.
+dbTest('a settlement that loses the claim increments nothing', async () => {
+  await setConfig(K.BILLING_ACC_WRITE, true);
+  const id = await seed(120);
+  await sampleUptime();
+  const before = await wm(id);
+  // Move the anchor forward under the sampler: the next claim cannot match.
+  await pg!`UPDATE sandbox_billing_watermark SET billed_through = now() WHERE sandbox_id = ${id}`;
+  await sampleUptime();
+  const after = await wm(id);
+  expect(Number(after.life_cpu_secs)).toBe(Number(before.life_cpu_secs));
+  expect(Number(after.life_sample_count)).toBe(Number(before.life_sample_count));
+});
+
+dbTest('a finalized sandbox never accrues again', async () => {
+  await setConfig(K.BILLING_ACC_WRITE, true);
+  const id = await seed(120);
+  await sampleUptime();
+  const before = await wm(id);
+  await pg!`UPDATE sandbox_billing_watermark
+               SET finalized_at = now(), billed_through = now() - interval '120 seconds'
+             WHERE sandbox_id = ${id}`;
+  await sampleUptime();
+  const after = await wm(id);
+  expect(Number(after.life_cpu_secs)).toBe(Number(before.life_cpu_secs));
+});
+
+dbTest('the non-negative constraint actually holds', async () => {
+  const id = await seed(60);
+  let msg = '';
+  try {
+    // Wrapped rather than handed to expect().rejects: a postgres.js query is a
+    // lazy thenable, so passing the object itself never executes it and the
+    // assertion simply times out.
+    await pg!`UPDATE sandbox_billing_watermark SET life_cpu_secs = -1 WHERE sandbox_id = ${id}`.execute();
+  } catch (e: any) { msg = String(e?.message ?? e); }
+  expect(msg).toMatch(/sbx_bill_wm_nonneg_chk|violates check constraint/);
+});
