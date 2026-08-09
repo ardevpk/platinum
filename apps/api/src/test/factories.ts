@@ -103,11 +103,18 @@ export async function makeHostCommand(
 export async function makeSandbox(
   pg: PG,
   rel: { orgId: string; templateId: string; hostId?: string | null },
-  opts: { id?: string; state?: string; billedThrough?: string } = {},
+  // `createdBy` matters more than it looks: production always populates it from
+  // the authenticated caller, and it is what makes billing attribute usage to a
+  // USER as well as an org. Leaving it unsettable meant no test could ever reach
+  // the per-user billing tables, so an entire writer went unexercised while
+  // firing on the very first real settlement.
+  // `diskGb` is settable so storage metering can actually be driven.
+  opts: { id?: string; state?: string; billedThrough?: string; createdBy?: string | null; diskGb?: number } = {},
 ): Promise<string> {
   const id = opts.id ?? uniq('sbx_test');
-  await pg`INSERT INTO sandboxes (id, org_id, template_id, host_id, state, cpu, ram_mb, disk_gb, created_at)
-           VALUES (${id}, ${rel.orgId}, ${rel.templateId}, ${rel.hostId ?? null}, ${opts.state ?? 'running'}, 1, 512, 2, now())`;
+  await pg`INSERT INTO sandboxes (id, org_id, template_id, host_id, state, cpu, ram_mb, disk_gb, created_by, created_at)
+           VALUES (${id}, ${rel.orgId}, ${rel.templateId}, ${rel.hostId ?? null}, ${opts.state ?? 'running'}, 1, 512,
+                   ${opts.diskGb ?? 2}, ${opts.createdBy ?? null}, now())`;
   // Seed the metering watermark, exactly as POST /v1/sandboxes does. The sampler
   // INNER JOINs this table (it is the billing anchor), so a sandbox without a
   // watermark is invisible to billing — which is the correct production behaviour
@@ -146,5 +153,13 @@ export async function cleanupOrg(pg: PG, orgId: string): Promise<void> {
   await pg`DELETE FROM user_spend_limits        WHERE org_id = ${orgId}`;
   await pg`DELETE FROM org_tombstones           WHERE org_id = ${orgId}`;
   await pg`DELETE FROM org_suspensions          WHERE org_id = ${orgId}`;
+  // The period accumulators carry an ON DELETE NO ACTION foreign key to the
+  // organisation, deliberately — usage is a financial record and must not
+  // vanish because an org row was removed. That means the test teardown has to
+  // clear them explicitly, exactly like credit_accounts above; without this the
+  // final DELETE fails on the FK and every suite that settles a sandbox leaks
+  // its fixture org.
+  await pg`DELETE FROM billing_usage_period_user WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM billing_usage_period_org  WHERE org_id = ${orgId}`;
   await pg`DELETE FROM bauth_organization       WHERE id     = ${orgId}`;
 }
