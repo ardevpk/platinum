@@ -1,5 +1,5 @@
 {
-  "id": "9bc78a50-2d30-43d2-99a3-17066a06e5b9",
+  "id": "f583e621-41d9-435d-af8c-0f4889475ce5",
   "prevId": "dc6ca47b-e5d8-404b-ac6e-6764ae302559",
   "version": "7",
   "dialect": "postgresql",
@@ -2340,6 +2340,13 @@
           "notNull": true,
           "default": "'0'"
         },
+        "billed_secs": {
+          "name": "billed_secs",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
         "close_reason": {
           "name": "close_reason",
           "type": "text",
@@ -2424,8 +2431,8 @@
           "method": "btree",
           "with": {}
         },
-        "billing_usage_segments_open_idx": {
-          "name": "billing_usage_segments_open_idx",
+        "billing_usage_segments_open_uniq": {
+          "name": "billing_usage_segments_open_uniq",
           "columns": [
             {
               "expression": "sandbox_id",
@@ -2434,7 +2441,7 @@
               "nulls": "last"
             }
           ],
-          "isUnique": false,
+          "isUnique": true,
           "where": "\"billing_usage_segments\".\"ended_at\" is null",
           "concurrently": false,
           "method": "btree",

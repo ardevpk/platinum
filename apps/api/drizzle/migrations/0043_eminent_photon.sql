@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS "billing_usage_segments" (
 	"ram_gib_secs" bigint DEFAULT 0 NOT NULL,
 	"storage_gib_secs" bigint DEFAULT 0 NOT NULL,
 	"accrued_micros" numeric(38, 6) DEFAULT '0' NOT NULL,
+	"billed_secs" bigint DEFAULT 0 NOT NULL,
 	"close_reason" text,
 	"segment_version" integer NOT NULL,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL
@@ -30,4 +31,4 @@ END $$;
 CREATE UNIQUE INDEX IF NOT EXISTS "billing_usage_segments_sbx_version_uniq" ON "billing_usage_segments" USING btree ("sandbox_id","segment_version");--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "billing_usage_segments_sbx_time_idx" ON "billing_usage_segments" USING btree ("sandbox_id","started_at" DESC NULLS FIRST);--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "billing_usage_segments_org_time_idx" ON "billing_usage_segments" USING btree ("org_id","started_at" DESC NULLS FIRST);--> statement-breakpoint
-CREATE INDEX IF NOT EXISTS "billing_usage_segments_open_idx" ON "billing_usage_segments" USING btree ("sandbox_id") WHERE "billing_usage_segments"."ended_at" is null;
+CREATE UNIQUE INDEX IF NOT EXISTS "billing_usage_segments_open_uniq" ON "billing_usage_segments" USING btree ("sandbox_id") WHERE "billing_usage_segments"."ended_at" is null;
