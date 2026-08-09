@@ -262,7 +262,10 @@ async function debitCredits(
 // failover, or a row that arrives with a stale anchor. Beyond 15 minutes we
 // under-bill, which is the same direction as the old flat-60 behavior and is
 // customer-favourable.
-export const MAX_SAMPLE_SECS = 900;
+export { MAX_SAMPLE_SECS, computeSampleSecs } from './billingMeter';
+import { MAX_SAMPLE_SECS, computeSampleSecs, num,
+         meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
+         meterCpuMicros, meterRamMicros, meterStorageMicros } from './billingMeter';
 
 // Keyset page size and a hard loop stop, so one pathological cycle can neither
 // blow the server-side statement timeout nor spin forever.
@@ -281,7 +284,8 @@ function lit(v: string): string {
 const SAMPLE_BATCH = 1000;
 const SAMPLE_MAX_BATCHES = 200;
 
-export type SamplePrices = { cpu: number; ram: number; storage: number };
+export type { SamplePrices } from './billingMeter';
+import type { SamplePrices } from './billingMeter';
 
 export type SampleCandidate = {
   id: string;
@@ -324,27 +328,8 @@ export type SampleRow = {
  * the same instant is written as the row's ts, so any skew between the two would
  * drift the anchor a little further every single cycle.
  */
-export function computeSampleSecs(args: {
-  sampledAtMs: number;
-  anchorMs: number | null;
-  createdAtMs: number;
-  startedAtMs: number | null;
-  kind: 'compute' | 'storage';
-}): number {
-  let base = args.anchorMs ?? args.createdAtMs;
-  if (!Number.isFinite(base)) return 0;
-  if (args.kind === 'compute' && args.startedAtMs != null && Number.isFinite(args.startedAtMs)) {
-    base = Math.max(base, args.startedAtMs);
-  }
-  const secs = Math.floor((args.sampledAtMs - base) / 1000);
-  if (!Number.isFinite(secs)) return 0;
-  return Math.min(Math.max(secs, 0), MAX_SAMPLE_SECS);
-}
+// `computeSampleSecs` and `num` now live in billingMeter.ts.
 
-const num = (v: unknown): number => {
-  const n = Number(v ?? 0);
-  return Number.isFinite(n) ? n : 0;
-};
 
 /**
  * Rows for one candidate, byte-identical in shape to emitUptimeRow /
@@ -372,15 +357,15 @@ export function buildSampleRows(
     });
     if (secs >= MAX_SAMPLE_SECS) capped = true;
     if (secs > 0) {
-      const cpuQty = secs * num(c.cpu);
+      const cpuQty = meterCpuSecs(secs, c);
       if (cpuQty > 0) {
         rows.push({ ...common, sizeClass: 'cpu', storageTier: null, quantity: cpuQty,
-                    unitPriceMicros: prices.cpu, micros: cpuQty * prices.cpu });
+                    unitPriceMicros: prices.cpu, micros: meterCpuMicros(cpuQty, prices) });
       }
-      const ramQty = Math.round(secs * num(c.ramMb) / 1024);
+      const ramQty = meterRamGibSecs(secs, c);
       if (ramQty > 0) {
         rows.push({ ...common, sizeClass: 'ram_gib', storageTier: null, quantity: ramQty,
-                    unitPriceMicros: prices.ram, micros: ramQty * prices.ram });
+                    unitPriceMicros: prices.ram, micros: meterRamMicros(ramQty, prices) });
       }
     }
   }
@@ -395,11 +380,11 @@ export function buildSampleRows(
       startedAtMs: c.startedAtMs, kind: 'storage',
     });
     if (secs >= MAX_SAMPLE_SECS) capped = true;
-    const qty = secs * num(c.diskGb);   // GiB-SECONDS
+    const qty = meterStorageGibSecs(secs, c);   // GiB-SECONDS
     if (qty > 0) {
       // µ$ = GiB-seconds × per-GiB-HOUR price ÷ 3600 (the readers' scaling).
       rows.push({ ...common, sizeClass: 'storage', storageTier: 'local-nvme', quantity: qty,
-                  unitPriceMicros: prices.storage, micros: qty * prices.storage / 3600 });
+                  unitPriceMicros: prices.storage, micros: meterStorageMicros(qty, prices) });
     }
   }
 
