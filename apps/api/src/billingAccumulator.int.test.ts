@@ -25,7 +25,7 @@ beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg();
   ORG = await makeOrg(pg);
-  TPL = await makeTemplate(pg, { orgId: ORG });
+  TPL = await makeTemplate(pg);
 });
 
 /**
@@ -45,7 +45,7 @@ async function dropOrg(orgId: string) {
 
 afterAll(async () => {
   if (!pg) return;
-  await resetConfig(K.BILLING_ACC_WRITE);
+  await resetConfig(K.BILLING_ACC_WRITE, 'test');
   await dropOrg(ORG);
   await pg.end();
 });
@@ -79,7 +79,7 @@ const fromRows = async (id: string) => (await pg!`
 // ── the safety property ────────────────────────────────────────────────────
 
 dbTest('flag OFF: not one accumulator column moves', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, false);
+  await setConfig(K.BILLING_ACC_WRITE, false, 'test');
   const id = await seed(120);
   await sampleUptime();
   const w = await wm(id);
@@ -96,7 +96,7 @@ dbTest('flag OFF: not one accumulator column moves', async () => {
 // ── the reconciliation ─────────────────────────────────────────────────────
 
 dbTest('flag ON: lifetime accumulators equal SUM(billing_events) exactly', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, true);
+  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
   const id = await seed(120);
   await sampleUptime();
   const [w, r] = [await wm(id), await fromRows(id)];
@@ -108,7 +108,7 @@ dbTest('flag ON: lifetime accumulators equal SUM(billing_events) exactly', async
 });
 
 dbTest('identity is stamped from the rows, and never overwritten afterwards', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, true);
+  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
   const id = await seed(120);
   await sampleUptime();
   const first = await wm(id);
@@ -123,7 +123,7 @@ dbTest('identity is stamped from the rows, and never overwritten afterwards', as
 });
 
 dbTest('accumulators stay equal across MANY settlements, not just the first', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, true);
+  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
   const id = await seed(120);
   for (let i = 0; i < 5; i++) {
     await sampleUptime();
@@ -139,9 +139,9 @@ dbTest('accumulators stay equal across MANY settlements, not just the first', as
 });
 
 dbTest('the org period accrual equals the money in billing_events', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, true);
+  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
   const org = await makeOrg(pg!);
-  const tpl = await makeTemplate(pg!, { orgId: org });
+  const tpl = await makeTemplate(pg!);
   const ids: string[] = [];
   for (let i = 0; i < 3; i++) {
     const id = await makeSandbox(pg!, { orgId: org, templateId: tpl }, { state: 'running' });
@@ -172,7 +172,7 @@ dbTest('the org period accrual equals the money in billing_events', async () => 
 // nothing. This is the property that makes `+=` safe under concurrency: the
 // increment rides the same claim as the insert, so losing the claim skips both.
 dbTest('a settlement that loses the claim increments nothing', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, true);
+  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
   const id = await seed(120);
   await sampleUptime();
   const before = await wm(id);
@@ -185,7 +185,7 @@ dbTest('a settlement that loses the claim increments nothing', async () => {
 });
 
 dbTest('a finalized sandbox never accrues again', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, true);
+  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
   const id = await seed(120);
   await sampleUptime();
   const before = await wm(id);
