@@ -1369,6 +1369,86 @@ export const billingUsagePeriodUser = pgTable('billing_usage_period_user', {
   orgPeriodIdx: index('billing_usage_period_user_org_period_idx').on(t.orgId, t.periodStart),
 }));
 
+// ── Usage segments — the immutable evidence, at lifecycle grain ────────────
+//
+// This is what replaces two immutable rows per sandbox per minute.
+//
+// A segment covers one continuous span during which NOTHING that affects price
+// changed: same vCPU, same RAM, same disk, same three prices, same billable
+// state. It is opened when a sandbox starts and closed the moment any of those
+// change — a resize, a price change, a stop, a delete. A sandbox that runs
+// unchanged for three months is therefore ONE row, not ~259,000.
+//
+// Why this shape rather than an hourly bucket: the boundary is the thing that
+// actually matters. Splitting on the hour would still be a row count driven by
+// TIME, which is the defect being removed; splitting on CHANGE means the table
+// grows with what customers do, not with how long they wait. And because
+// provisioned capacity accrues at a constant rate within a segment, a windowed
+// report is exact arithmetic over the overlap rather than a re-aggregation:
+//     usage_in_window = rate x overlap_seconds
+//
+// One row carries cpu, ram AND storage together. The per-minute scheme wrote
+// them as two or three separate rows that every reader then had to re-join by
+// size_class, which is most of why those readers were expensive.
+//
+// The quantities here are ACCUMULATED, not derived from (ended_at - started_at):
+// a stop-and-resume leaves real wall-clock gaps inside a segment's span, and the
+// watermark is the only thing that knows which seconds were actually billed.
+export const billingUsageSegments = pgTable('billing_usage_segments', {
+  id:        text('id').primaryKey(),
+  sandboxId: text('sandbox_id').notNull(),
+  orgId:     text('org_id').notNull().references(() => bauthOrganization.id),
+  userId:    text('user_id'),
+
+  // The span this segment covers. `endedAt` is null while it is still open.
+  startedAt: timestamp('started_at', { withTimezone: true }).notNull(),
+  endedAt:   timestamp('ended_at', { withTimezone: true }),
+
+  // What was true for the whole span. A change in ANY of these closes it, which
+  // is what makes the segment safe to price with a single multiplication and
+  // guarantees nothing is ever re-priced retroactively.
+  billState: text('bill_state').notNull(),          // 'compute' | 'storage_only'
+  cpu:       integer('cpu'),
+  ramMb:     integer('ram_mb'),
+  diskGb:    integer('disk_gb'),
+  cpuPriceMicros:     bigint('cpu_price_micros',     { mode: 'number' }),
+  ramPriceMicros:     bigint('ram_price_micros',     { mode: 'number' }),
+  storagePriceMicros: bigint('storage_price_micros', { mode: 'number' }),
+
+  // Accumulated over the span, by the same settlements that move the watermark.
+  cpuSecs:        bigint('cpu_secs',         { mode: 'number' }).notNull().default(0),
+  ramGibSecs:     bigint('ram_gib_secs',     { mode: 'number' }).notNull().default(0),
+  storageGibSecs: bigint('storage_gib_secs', { mode: 'number' }).notNull().default(0),
+  accruedMicros:  numeric('accrued_micros', { precision: 38, scale: 6 }).notNull().default('0'),
+
+  // 'resize' | 'price' | 'stop' | 'start' | 'delete' | 'period' — why it closed.
+  // Kept because "the shape changed" and "the customer stopped" produce
+  // identical numbers and completely different questions.
+  closeReason: text('close_reason'),
+
+  // Monotone per sandbox. This plus the unique constraint below is what makes a
+  // retried close idempotent: the second attempt collides and does nothing,
+  // rather than writing a duplicate segment that double-bills the span.
+  segmentVersion: integer('segment_version').notNull(),
+
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  // THE IDEMPOTENCY KEY. Every insert must use ON CONFLICT DO NOTHING against
+  // it. On a new table the constraint itself is free — there is no existing data
+  // to violate — but an insert WITHOUT the conflict clause turns a duplicate
+  // into a raise, and that raise happens inside the settlement transaction,
+  // rolling back the whole batch. The constraint is the safety; a missing
+  // ON CONFLICT is the hazard.
+  sbxVersionUniq: uniqueIndex('billing_usage_segments_sbx_version_uniq').on(t.sandboxId, t.segmentVersion),
+  // Customer usage for one sandbox, newest first.
+  sbxTimeIdx: index('billing_usage_segments_sbx_time_idx').on(t.sandboxId, t.startedAt.desc().nullsFirst()),
+  // Windowed reporting: every segment overlapping [from, to) for an org.
+  orgTimeIdx: index('billing_usage_segments_org_time_idx').on(t.orgId, t.startedAt.desc().nullsFirst()),
+  // The open segment per sandbox — at most one, and the hot lookup on every
+  // settlement. Partial so it indexes only what is open.
+  openIdx: index('billing_usage_segments_open_idx').on(t.sandboxId).where(sql`${t.endedAt} is null`),
+}));
+
 // ── Balance notification dedup ────────────────────────────────────────────
 // Deliberately NOT credit_accounts.alerted_mask: that mask is per calendar MONTH
 // and is only advanced by a sweep that skips accounts with no usage_limit set, so

@@ -302,6 +302,13 @@
       "when": 1786246488622,
       "tag": "0042_panoramic_wilson_fisk",
       "breakpoints": true
+    },
+    {
+      "idx": 43,
+      "version": "7",
+      "when": 1786258950063,
+      "tag": "0043_striped_unicorn",
+      "breakpoints": true
     }
   ]
 }
