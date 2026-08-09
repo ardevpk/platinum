@@ -134,7 +134,7 @@ jobs:
           database_url=$(sudo grep -m1 '^DATABASE_URL=' /etc/platinum.env | cut -d= -f2- | tr -d '"')
           [ -n "$database_url" ] || { echo 'DATABASE_URL is unavailable'; exit 1; }
           psql "$database_url" -X -v ON_ERROR_STOP=1 -P pager=off -c \
-            "select id, state, secret_policy_v, last_heartbeat, agent_version, proxy_reachable,
+            "select id, public_ip, state, secret_policy_v, last_heartbeat, agent_version, proxy_reachable,
                     cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb,
                     disk_total_gb, disk_allocated_gb,
                     metadata->>'cpu_used_pct' as cpu_used_pct,
