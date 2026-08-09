@@ -73,28 +73,75 @@ const QUARANTINE_CONCURRENCY = 8;
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** UTC hour the daily sweep is anchored to. Off-peak by default. */
 const GC_HOUR_UTC = Math.min(23, Math.max(0, parseInt(process.env.PT_CAS_GC_HOUR_UTC ?? '4', 10) || 0));
-/** Spread so several CPs, or one that redeploys, do not converge on the instant. */
-const GC_JITTER_MS = Math.max(0, Number(process.env.PT_CAS_GC_JITTER_MS ?? 30 * 60_000));
+/**
+ * Spread so several CPs do not converge on the same instant.
+ *
+ * Validated as FINITE, not merely clamped. `Math.max(0, NaN)` is `NaN`, which
+ * flows into `new Date(now + NaN).toISOString()` and throws — after
+ * `started = true`, so that process would never arm GC again and the failure
+ * would read as "GC silently stopped" rather than "bad env var".
+ */
+const GC_JITTER_MS = (() => {
+  const raw = Number(process.env.PT_CAS_GC_JITTER_MS ?? 30 * 60_000);
+  if (!Number.isFinite(raw) || raw < 0) {
+    console.warn(`[cas-gc-s3] PT_CAS_GC_JITTER_MS=${process.env.PT_CAS_GC_JITTER_MS} is not a non-negative number — using 0`);
+    return 0;
+  }
+  return raw;
+})();
 
 /**
- * Milliseconds until the next daily run, anchored to a UTC hour plus jitter.
+ * The day's jitter offset — DETERMINISTIC, not random.
  *
- * Pure and exported because the SCHEDULE is the fix: the previous
- * boot-relative timer (15 min after every process start) let a sweep that
- * OOM-killed the control plane schedule its own successor on the restart, which
- * is why prod froze roughly hourly for two days. A wall-clock anchor cannot do
- * that — a restart at 03:00 and a restart at 03:59 both wait for the same next
- * occurrence.
+ * Random-per-call jitter silently loses a day's GC. Say the anchor is 04:00 and
+ * a process rolls +20 min, so it is waiting for 04:20. It restarts at 04:05 —
+ * which, while the CP is recycling every ~25 minutes, is routine. The new
+ * process compares against the UNJITTERED 04:00, sees it passed, and schedules
+ * tomorrow. Today's sweep never happens, and nothing says so. Enough restarts
+ * landing in that window and GC stops running for days, which surfaces as
+ * ENOSPC on a host and reads as a host fault.
  *
- * `rand` is injectable so the jitter is testable rather than merely plausible.
+ * Derived from the UTC date so every process, on every restart, computes the
+ * SAME instant for a given day — that is what makes the convergence guarantee
+ * true rather than merely intended. Salted with the hostname so a fleet still
+ * spreads across the window instead of stampeding one bucket.
+ *
+ * FNV-1a: tiny, no dependency, and its output distribution is far better than
+ * this needs.
  */
-export function msUntilNextRun(now: number, hourUtc: number, jitterMs: number, rand = Math.random()): number {
+export function dailyJitterMs(now: number, jitterMs: number, salt: string): number {
+  if (!Number.isFinite(jitterMs) || jitterMs < 1) return 0;
+  const day = new Date(now).toISOString().slice(0, 10); // YYYY-MM-DD, UTC
+  const s = `${day}|${salt}`;
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return (h >>> 0) % Math.floor(jitterMs);
+}
+
+/**
+ * Milliseconds until the next daily run, anchored to a UTC hour plus a stable
+ * per-day jitter.
+ *
+ * Pure and exported because the SCHEDULE is half the fix: the previous
+ * boot-relative timer (15 min after every process start) let a sweep that
+ * OOM-killed the control plane arm its own successor on the restart, which is
+ * why prod froze roughly hourly for two days. A wall-clock anchor cannot do
+ * that — a restart at 03:00 and one at 03:59 wait for the same instant.
+ *
+ * The jittered target is built BEFORE the past/future comparison. Comparing
+ * against the bare anchor and adding jitter afterwards is what skips a day.
+ */
+export function msUntilNextRun(
+  now: number, hourUtc: number, jitterMs: number, salt: string = hostname(),
+): number {
   const d = new Date(now);
-  const target = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), hourUtc, 0, 0, 0);
-  // Strictly future: at exactly the anchor we want tomorrow, not a zero wait
-  // that would fire in a tight loop.
-  const base = target > now ? target : target + DAY_MS;
-  return (base - now) + Math.floor(rand * Math.max(0, jitterMs));
+  const anchor = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), hourUtc, 0, 0, 0);
+  const today = anchor + dailyJitterMs(anchor, jitterMs, salt);
+  // Strictly future: exactly ON the target means tomorrow, never a zero wait
+  // that would spin a destructive sweep in a loop.
+  if (today > now) return today - now;
+  const tomorrowAnchor = anchor + DAY_MS;
+  return tomorrowAnchor + dailyJitterMs(tomorrowAnchor, jitterMs, salt) - now;
 }
 
 // The quarantine namespace's wire version: the reader contract a host must
@@ -177,11 +224,15 @@ function makeClient(cfg: S3Cfg): any {
 // -> sweep -> OOM -> restart -> repeat.
 //
 // S3 can copy an object to another key entirely inside the storage backend.
-// The control plane sends one signed instruction and no bytes at all. Verified
-// against the real Scaleway endpoint (s3.fr-par.scw.cloud) 2026-08-09: 200
-// quarantines of 1 MiB objects moved process RSS 71 -> 90 MB, i.e. flat, where
-// the old path would have moved 200 MiB through it. Same 1 MiB in the same
-// place, byte-identical — the returned ETag matches the source's exactly.
+// The control plane sends one signed instruction and no bytes at all. Same
+// 1 MiB in the same place, byte-identical — the returned ETag matches the
+// source's exactly.
+//
+// Measured against the real Scaleway endpoint (s3.fr-par.scw.cloud) 2026-08-09,
+// two separate runs, both flat:
+//   exploratory canary, 200 x 1 MiB : RSS 71 -> 90 MB
+//   this code end-to-end, 150 x 1 MiB : RSS 97 -> 93 MB
+// The old path would have moved every one of those MiB through the process.
 //
 // Bun's S3Client has no CopyObject and presign() only signs method/acl, not
 // arbitrary headers — so `x-amz-copy-source` cannot be carried by anything

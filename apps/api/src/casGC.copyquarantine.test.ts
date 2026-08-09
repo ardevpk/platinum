@@ -12,7 +12,7 @@
 
 import { test, expect, afterEach } from 'bun:test';
 import {
-  normalizeEtag, msUntilNextRun, quarantineChunk, __setCopyImpl, type CopyFn,
+  normalizeEtag, msUntilNextRun, dailyJitterMs, quarantineChunk, __setCopyImpl, type CopyFn,
 } from './casGC';
 
 afterEach(() => __setCopyImpl(null));
@@ -50,35 +50,67 @@ test('normalizeEtag handles &quot;, whitespace and absence', () => {
 
 const AT = (iso: string) => Date.parse(iso);
 const H = 3600_000;
+const JIT = 30 * 60_000;          // the production default
+const SALT = 'cp-test-host';
 
 test('waits for today\'s anchor when it is still ahead', () => {
-  expect(msUntilNextRun(AT('2026-08-09T01:00:00Z'), 4, 0, 0)).toBe(3 * H);
+  expect(msUntilNextRun(AT('2026-08-09T01:00:00Z'), 4, 0, SALT)).toBe(3 * H);
 });
 
 test('rolls to tomorrow once the anchor has passed', () => {
-  expect(msUntilNextRun(AT('2026-08-09T05:00:00Z'), 4, 0, 0)).toBe(23 * H);
+  expect(msUntilNextRun(AT('2026-08-09T05:00:00Z'), 4, 0, SALT)).toBe(23 * H);
 });
 
-test('exactly ON the anchor waits a full day, never zero', () => {
+test('exactly ON the target waits a full day, never zero', () => {
   // A zero wait re-fires immediately and spins a destructive sweep in a loop.
-  expect(msUntilNextRun(AT('2026-08-09T04:00:00Z'), 4, 0, 0)).toBe(24 * H);
+  expect(msUntilNextRun(AT('2026-08-09T04:00:00Z'), 4, 0, SALT)).toBe(24 * H);
 });
 
-test('jitter stays within [0, jitterMs)', () => {
-  const base = msUntilNextRun(AT('2026-08-09T01:00:00Z'), 4, 0, 0);
-  expect(msUntilNextRun(AT('2026-08-09T01:00:00Z'), 4, 30 * 60_000, 0)).toBe(base);
-  expect(msUntilNextRun(AT('2026-08-09T01:00:00Z'), 4, 30 * 60_000, 0.999))
-    .toBeLessThan(base + 30 * 60_000);
+test('jitter is bounded and deterministic for a given day + host', () => {
+  const j = dailyJitterMs(AT('2026-08-09T00:00:00Z'), JIT, SALT);
+  expect(j).toBeGreaterThanOrEqual(0);
+  expect(j).toBeLessThan(JIT);
+  expect(dailyJitterMs(AT('2026-08-09T23:59:00Z'), JIT, SALT)).toBe(j); // same day
+  expect(dailyJitterMs(AT('2026-08-10T00:00:00Z'), JIT, SALT)).not.toBe(j); // next day rerolls
 });
 
-test('THE REGRESSION: a restart cannot schedule the next sweep', () => {
-  // Boot-relative scheduling is what made one bug an hourly outage — a sweep
-  // that OOM-killed the CP armed its own successor 15 minutes into the restart.
-  // Anchored to a wall clock, restarts minutes apart converge on ONE instant,
-  // so crashing cannot bring the next sweep closer.
-  const anchor = AT('2026-08-10T04:00:00Z');
-  for (const boot of ['2026-08-09T04:30:00Z', '2026-08-09T12:00:00Z', '2026-08-09T23:59:00Z']) {
-    expect(AT(boot) + msUntilNextRun(AT(boot), 4, 0, 0)).toBe(anchor);
+test('different hosts land on different instants, so a fleet spreads', () => {
+  const day = AT('2026-08-09T00:00:00Z');
+  const offsets = new Set(['cp-a', 'cp-b', 'cp-c', 'cp-d'].map((h) => dailyJitterMs(day, JIT, h)));
+  expect(offsets.size).toBeGreaterThan(1);
+});
+
+test('THE REGRESSION, AT THE PRODUCTION DEFAULT: restarts converge on one instant', () => {
+  // This previously passed only because it used jitterMs=0 — a configuration
+  // production never runs. With random per-call jitter the guarantee was false:
+  // every restart resampled a different target.
+  const targets = new Set(
+    ['2026-08-09T04:30:00Z', '2026-08-09T12:00:00Z', '2026-08-09T23:59:00Z']
+      .map((b) => AT(b) + msUntilNextRun(AT(b), 4, JIT, SALT)),
+  );
+  expect(targets.size).toBe(1);
+});
+
+test('THE BUG THIS SHIPPED WITH: a restart inside the jitter window must not skip the day', () => {
+  // Anchor 04:00, jitter puts today's sweep at 04:00+j. A process restarting
+  // between 04:00 and 04:00+j has NOT missed it. Deciding against the bare
+  // anchor sent that restart to tomorrow and silently dropped a day of GC —
+  // and at a ~25-minute recycle cadence, that window is hit routinely.
+  const j = dailyJitterMs(AT('2026-08-09T00:00:00Z'), JIT, SALT);
+  if (j < 60_000) return; // this salt rolled a tiny offset; nothing to prove
+  const insideWindow = AT('2026-08-09T04:00:00Z') + Math.floor(j / 2);
+  const wait = msUntilNextRun(insideWindow, 4, JIT, SALT);
+  expect(wait).toBeLessThanOrEqual(j);                       // still today
+  expect(insideWindow + wait).toBe(AT('2026-08-09T04:00:00Z') + j);
+});
+
+test('a bad PT_CAS_GC_JITTER_MS degrades to no jitter, never NaN', () => {
+  // NaN propagates into new Date(now + NaN).toISOString(), which throws AFTER
+  // started=true — so that process would never arm GC again, and it would read
+  // as "GC stopped" rather than "bad env var".
+  for (const bad of [NaN, -1, Infinity]) {
+    expect(dailyJitterMs(AT('2026-08-09T00:00:00Z'), bad as number, SALT)).toBe(0);
+    expect(Number.isFinite(msUntilNextRun(AT('2026-08-09T01:00:00Z'), 4, bad as number, SALT))).toBe(true);
   }
 });
 
