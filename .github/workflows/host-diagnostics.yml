@@ -67,6 +67,9 @@ jobs:
 
           echo "host_agent_active=$(systemctl is-active platinum-host-agent 2>/dev/null || true)"
           echo "host_agent_main_pid=$(systemctl show platinum-host-agent -p MainPID --value 2>/dev/null || true)"
+          echo "host_agent_unit_state:"
+          systemctl show platinum-host-agent \
+            -p ActiveState -p SubState -p Result -p ExecMainCode -p ExecMainStatus -p NRestarts 2>/dev/null || true
           echo "cloud_hypervisor_processes=$(ps -eo comm= | grep -cx 'cloud-hypervisor' || true)"
           echo "bridge_ports=$(find /sys/class/net/ptbr0/brif -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ')"
 
@@ -79,6 +82,11 @@ jobs:
           echo "recent_capability_events:"
           sudo journalctl -u platinum-host-agent --since '30 minutes ago' --no-pager 2>/dev/null \
             | grep -E 'capability heartbeat accepted: secretsV=|l2iso: anti-spoof|l2iso: sets reconciled|l2iso: table .*rebuilding|\[reaper\] tuntap|egress CA install failed|\[secrets\] DISABLED' \
+            | tail -n 120 || true
+
+          echo "recent_startup_failures:"
+          sudo journalctl -u platinum-host-agent --since '30 minutes ago' --no-pager 2>/dev/null \
+            | grep -Ei 'panic|fatal|error|fail|denied|not found|no such|unknown|permission|cannot|refused|exit-code' \
             | tail -n 120 || true
           REMOTE
             echo "::endgroup::"
