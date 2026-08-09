@@ -6,7 +6,7 @@
 // `orgs`, `org_members`, `org_invites`, `user_sessions`, `password_resets`
 // was migrated to bauth_* in migrations/bauth_cutover.sql.
 
-import { pgTable, text, integer, bigint, bigserial, jsonb, timestamp, primaryKey, index, uniqueIndex, unique, boolean, type AnyPgColumn } from 'drizzle-orm/pg-core';
+import { pgTable, text, integer, bigint, bigserial, numeric, jsonb, timestamp, primaryKey, index, uniqueIndex, unique, boolean, check, type AnyPgColumn } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization, bauthUser } from '../auth/schema';
 
@@ -1253,7 +1253,121 @@ export const sandboxBillingWatermark = pgTable('sandbox_billing_watermark', {
   // deleted box.
   finalizedAt:   timestamp('finalized_at', { withTimezone: true }),
   updatedAt:     timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
-});
+
+  // ── Accumulators ────────────────────────────────────────────────────────
+  // Everything below is maintained by the SAME compare-and-swap described
+  // above. The increments are extra SET clauses on the existing UPDATE, not a
+  // second statement: a settlement that loses the CAS contributes nothing at
+  // all, so `+=` is exactly-once under a fence that already exists rather than
+  // under a new one that would have to be argued about.
+  //
+  // Why they exist: billing_events answers "what did this sandbox use" only by
+  // re-aggregating one immutable row per resource per minute. That makes row
+  // count a function of TIME (sandboxes x 2 x 1440 per day) and every read a
+  // scan. These columns answer the same question in a primary-key lookup, and
+  // they are what lets the per-minute rows eventually stop being written.
+
+  // Self-describing identity, so usage can be attributed without joining
+  // `sandboxes` — the reconciler hard-deletes those rows 30 days after a soft
+  // delete, and a usage record that evaporates with its sandbox is not a record.
+  orgId:   text('org_id'),
+  userId:  text('user_id'),
+  openedAt: timestamp('opened_at', { withTimezone: true }),
+
+  // Lifetime totals. Monotone, never reset. QUANTITIES ONLY, deliberately:
+  // prices change, and a single lifetime money total would silently re-price
+  // history every time one did.
+  lifeCpuSecs:        bigint('life_cpu_secs',         { mode: 'number' }).notNull().default(0),
+  lifeRamGibSecs:     bigint('life_ram_gib_secs',     { mode: 'number' }).notNull().default(0),
+  lifeStorageGibSecs: bigint('life_storage_gib_secs', { mode: 'number' }).notNull().default(0),
+  lifeSampleCount:    bigint('life_sample_count',     { mode: 'number' }).notNull().default(0),
+
+  // The open bucket: exactly ONE staged hour of evidence, flushed to an
+  // immutable checkpoint when the hour rolls or the shape changes.
+  //
+  // `openBucketKey` is the cut discipline — hourISO|cpu|ram_mb|disk_gb plus the
+  // three prices. A change in ANY component forces a flush, so no stored
+  // segment can span a resize or a price change, and nothing is ever re-priced
+  // retroactively.
+  openBucketStart:       timestamp('open_bucket_start', { withTimezone: true }),
+  openBucketKey:         text('open_bucket_key'),
+  openCpu:               integer('open_cpu'),
+  openRamMb:             integer('open_ram_mb'),
+  openDiskGb:            integer('open_disk_gb'),
+  openCpuPriceMicros:    bigint('open_cpu_price_micros',     { mode: 'number' }),
+  openRamPriceMicros:    bigint('open_ram_price_micros',     { mode: 'number' }),
+  openStoragePriceMicros: bigint('open_storage_price_micros', { mode: 'number' }),
+  openCpuSecs:        bigint('open_cpu_secs',         { mode: 'number' }).notNull().default(0),
+  openRamGibSecs:     bigint('open_ram_gib_secs',     { mode: 'number' }).notNull().default(0),
+  openStorageGibSecs: bigint('open_storage_gib_secs', { mode: 'number' }).notNull().default(0),
+  openSampleCount:    integer('open_sample_count').notNull().default(0),
+
+  // Monotone counter, bumped by every writer that touches an open_* column.
+  //
+  // TODAY it is written but NOT read: the compare-and-swap fences on
+  // billed_through, and every current writer that moves an open_* column moves
+  // billed_through in the same statement, so billed_through alone already
+  // serialises them. open_ver is therefore an observation, not yet a fence.
+  //
+  // It has to BECOME a fence before any writer changes open_* WITHOUT advancing
+  // billed_through — closing a staged bucket into an immutable segment is
+  // exactly such a writer. At that point the settlement must read open_ver and
+  // add `AND open_ver = <observed>` to the predicate, or two closers can flush
+  // the same staged evidence twice. Adding the column now keeps that a
+  // one-line change instead of a second migration.
+  openVer: bigint('open_ver', { mode: 'number' }).notNull().default(0),
+}, (t) => ({
+  // CHECK cannot express monotonicity (no OLD/NEW), but it makes a sign error
+  // impossible — and a negative accumulator is the one corruption that would
+  // quietly under-bill forever.
+  nonNeg: check('sbx_bill_wm_nonneg_chk', sql`
+    ${t.lifeCpuSecs} >= 0 AND ${t.lifeRamGibSecs} >= 0 AND ${t.lifeStorageGibSecs} >= 0
+    AND ${t.openCpuSecs} >= 0 AND ${t.openRamGibSecs} >= 0 AND ${t.openStorageGibSecs} >= 0
+    AND ${t.openSampleCount} >= 0 AND ${t.openVer} >= 0`),
+  // NOTE: no index may be added on any open_* or life_* column. They are
+  // rewritten every settlement, and an indexed (or partial-index-predicate)
+  // column blocks HOT updates on the hottest row in the system.
+}));
+
+// ── Period accumulators — the enforcement read path ────────────────────────
+// What turns a spend-limit decision from a month-long GROUP BY over a
+// multi-hundred-megabyte table, run per limited org per cycle on every CP
+// process, into one primary-key lookup.
+//
+// TWO money columns on purpose, and they are ALLOWED to differ:
+//   accrued_micros — the metering truth. numeric(38,6) so it keeps exact parity
+//                    with the un-rounded SUM every reader computes today
+//                    (storage divides by 3600.0 before summing).
+//   debited_micros — the cash truth. bigint, accumulating the SAME integers
+//                    handed to useCredits, which is what makes reconciliation
+//                    against credit_ledger an exact equality instead of a
+//                    tolerance.
+// Their difference is sub-microdollar rounding, and watching it is a live
+// invariant rather than a hope.
+export const billingUsagePeriodOrg = pgTable('billing_usage_period_org', {
+  orgId:         text('org_id').notNull().references(() => bauthOrganization.id),
+  // Matches the month start the spend-limit readers already compute (1st, UTC).
+  periodStart:   timestamp('period_start', { withTimezone: true }).notNull(),
+  accruedMicros: numeric('accrued_micros', { precision: 38, scale: 6 }).notNull().default('0'),
+  debitedMicros: bigint('debited_micros', { mode: 'number' }).notNull().default(0),
+  settleCount:   bigint('settle_count',   { mode: 'number' }).notNull().default(0),
+  updatedAt:     timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.orgId, t.periodStart] }),
+}));
+
+export const billingUsagePeriodUser = pgTable('billing_usage_period_user', {
+  orgId:         text('org_id').notNull().references(() => bauthOrganization.id),
+  userId:        text('user_id').notNull(),
+  periodStart:   timestamp('period_start', { withTimezone: true }).notNull(),
+  accruedMicros: numeric('accrued_micros', { precision: 38, scale: 6 }).notNull().default('0'),
+  settleCount:   bigint('settle_count', { mode: 'number' }).notNull().default(0),
+  updatedAt:     timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.orgId, t.userId, t.periodStart] }),
+  // The per-user cap sweep reads every capped user in an org for one period.
+  orgPeriodIdx: index('billing_usage_period_user_org_period_idx').on(t.orgId, t.periodStart),
+}));
 
 // ── Balance notification dedup ────────────────────────────────────────────
 // Deliberately NOT credit_accounts.alerted_mask: that mask is per calendar MONTH
