@@ -70,10 +70,79 @@ const DELETE_CONCURRENCY = 24;
 const QUARANTINE_CONCURRENCY = 8;
 // Daily — the leak is slow; there is nothing to gain from running it hotter,
 // and a destructive global sweep should be infrequent + observable.
-const RUN_INTERVAL_MS = 24 * 60 * 60 * 1000;
-// Let a freshly-elected leader settle (and let an operator catch a bad deploy)
-// before the first destructive run fires.
-const FIRST_RUN_DELAY_MS = 15 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+/** UTC hour the daily sweep is anchored to. Off-peak by default. */
+const GC_HOUR_UTC = Math.min(23, Math.max(0, parseInt(process.env.PT_CAS_GC_HOUR_UTC ?? '4', 10) || 0));
+/**
+ * Spread so several CPs do not converge on the same instant.
+ *
+ * Validated as FINITE, not merely clamped. `Math.max(0, NaN)` is `NaN`, which
+ * flows into `new Date(now + NaN).toISOString()` and throws — after
+ * `started = true`, so that process would never arm GC again and the failure
+ * would read as "GC silently stopped" rather than "bad env var".
+ */
+const GC_JITTER_MS = (() => {
+  const raw = Number(process.env.PT_CAS_GC_JITTER_MS ?? 30 * 60_000);
+  if (!Number.isFinite(raw) || raw < 0) {
+    console.warn(`[cas-gc-s3] PT_CAS_GC_JITTER_MS=${process.env.PT_CAS_GC_JITTER_MS} is not a non-negative number — using 0`);
+    return 0;
+  }
+  return raw;
+})();
+
+/**
+ * The day's jitter offset — DETERMINISTIC, not random.
+ *
+ * Random-per-call jitter silently loses a day's GC. Say the anchor is 04:00 and
+ * a process rolls +20 min, so it is waiting for 04:20. It restarts at 04:05 —
+ * which, while the CP is recycling every ~25 minutes, is routine. The new
+ * process compares against the UNJITTERED 04:00, sees it passed, and schedules
+ * tomorrow. Today's sweep never happens, and nothing says so. Enough restarts
+ * landing in that window and GC stops running for days, which surfaces as
+ * ENOSPC on a host and reads as a host fault.
+ *
+ * Derived from the UTC date so every process, on every restart, computes the
+ * SAME instant for a given day — that is what makes the convergence guarantee
+ * true rather than merely intended. Salted with the hostname so a fleet still
+ * spreads across the window instead of stampeding one bucket.
+ *
+ * FNV-1a: tiny, no dependency, and its output distribution is far better than
+ * this needs.
+ */
+export function dailyJitterMs(now: number, jitterMs: number, salt: string): number {
+  if (!Number.isFinite(jitterMs) || jitterMs < 1) return 0;
+  const day = new Date(now).toISOString().slice(0, 10); // YYYY-MM-DD, UTC
+  const s = `${day}|${salt}`;
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return (h >>> 0) % Math.floor(jitterMs);
+}
+
+/**
+ * Milliseconds until the next daily run, anchored to a UTC hour plus a stable
+ * per-day jitter.
+ *
+ * Pure and exported because the SCHEDULE is half the fix: the previous
+ * boot-relative timer (15 min after every process start) let a sweep that
+ * OOM-killed the control plane arm its own successor on the restart, which is
+ * why prod froze roughly hourly for two days. A wall-clock anchor cannot do
+ * that — a restart at 03:00 and one at 03:59 wait for the same instant.
+ *
+ * The jittered target is built BEFORE the past/future comparison. Comparing
+ * against the bare anchor and adding jitter afterwards is what skips a day.
+ */
+export function msUntilNextRun(
+  now: number, hourUtc: number, jitterMs: number, salt: string = hostname(),
+): number {
+  const d = new Date(now);
+  const anchor = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), hourUtc, 0, 0, 0);
+  const today = anchor + dailyJitterMs(anchor, jitterMs, salt);
+  // Strictly future: exactly ON the target means tomorrow, never a zero wait
+  // that would spin a destructive sweep in a loop.
+  if (today > now) return today - now;
+  const tomorrowAnchor = anchor + DAY_MS;
+  return tomorrowAnchor + dailyJitterMs(tomorrowAnchor, jitterMs, salt) - now;
+}
 
 // The quarantine namespace's wire version: the reader contract a host must
 // implement before this sweep is allowed to move a byte into it. Bump only if
@@ -142,6 +211,91 @@ function makeClient(cfg: S3Cfg): any {
     accessKeyId: cfg.access,
     secretAccessKey: cfg.secret,
   });
+}
+
+// ── Server-side copy ────────────────────────────────────────────────────────
+// Quarantine used to read the whole chunk into the control plane and write it
+// back: `arrayBuffer()` then `write(bytes)`. Both halves crossed the internet,
+// and the buffer was a NATIVE allocation the JS heap never accounted for — so
+// the collector felt no pressure and never reclaimed it. Measured on prod
+// 2026-08-09: a sweep pulled 2.3 GB from Scaleway and the CP's RSS tracked it
+// almost 1:1, from 0.16 GB to over 3 GB, until the cgroup killed the process.
+// Every ~hourly freeze since 2026-08-07 was one of those sweeps: boot -> 15 min
+// -> sweep -> OOM -> restart -> repeat.
+//
+// S3 can copy an object to another key entirely inside the storage backend.
+// The control plane sends one signed instruction and no bytes at all. Same
+// 1 MiB in the same place, byte-identical — the returned ETag matches the
+// source's exactly.
+//
+// Measured against the real Scaleway endpoint (s3.fr-par.scw.cloud) 2026-08-09,
+// two separate runs, both flat:
+//   exploratory canary, 200 x 1 MiB : RSS 71 -> 90 MB
+//   this code end-to-end, 150 x 1 MiB : RSS 97 -> 93 MB
+// The old path would have moved every one of those MiB through the process.
+//
+// Bun's S3Client has no CopyObject and presign() only signs method/acl, not
+// arbitrary headers — so `x-amz-copy-source` cannot be carried by anything
+// already in the tree. That leaves a SigV4 signer. aws4fetch is 88 KB and one
+// package; @aws-sdk/client-s3 measured 13 MB across five, for a single call, in
+// an apps/api that runs on eleven deliberately-chosen dependencies. Signing is
+// still not hand-rolled, which was the actual risk.
+//
+// S3-COMPATIBLE, not AWS-specific: pointed at the Scaleway endpoint with
+// Scaleway credentials, nothing goes near Amazon. Imported LAZILY so a control
+// plane that never sweeps never pays to load it.
+let awsClientPromise: Promise<any> | null = null;
+function awsClient(cfg: S3Cfg): Promise<any> {
+  if (!awsClientPromise) {
+    awsClientPromise = (async () => {
+      const { AwsClient } = await import('aws4fetch');
+      return new AwsClient({
+        accessKeyId: cfg.access, secretAccessKey: cfg.secret,
+        region: cfg.region, service: 's3',
+      });
+    })();
+  }
+  return awsClientPromise;
+}
+
+/**
+ * ETags arrive quoted, and from a RESPONSE BODY they arrive XML-escaped:
+ * `&#34;abc&#34;` where the same ETag in a header reads `"abc"`. Comparing the
+ * two forms raw returns false for a copy that is byte-perfect — and since a
+ * mismatch REFUSES the quarantine, that would have silently reclaimed nothing,
+ * for ever, while reporting success. Caught by the live canary, not by review.
+ */
+export function normalizeEtag(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const s = String(raw).replace(/&#34;|&quot;/g, '"').trim();
+  return s.replace(/^"+|"+$/g, '') || null;
+}
+
+/** Test seam: swap the copy implementation without reaching S3. */
+export type CopyFn = (bucket: string, srcKey: string, dstKey: string) => Promise<{ etag: string | null }>;
+let copyImpl: CopyFn | null = null;
+export function __setCopyImpl(fn: CopyFn | null): void { copyImpl = fn; awsClientPromise = null; }
+
+async function serverSideCopy(cfg: S3Cfg, srcKey: string, dstKey: string): Promise<{ etag: string | null }> {
+  if (copyImpl) return copyImpl(cfg.bucket, srcKey, dstKey);
+  const aws = await awsClient(cfg);
+  const enc = (k: string) => k.split('/').map(encodeURIComponent).join('/');
+  const res = await aws.fetch(`${cfg.endpoint}/${cfg.bucket}/${enc(dstKey)}`, {
+    method: 'PUT',
+    // Path-style source, exactly as verified against Scaleway. The leading
+    // slash is required; the key is encoded per segment because slashes are
+    // structural and the prefix is operator-supplied.
+    headers: { 'x-amz-copy-source': `/${cfg.bucket}/${enc(srcKey)}` },
+  });
+  const body = await res.text();
+  if (!res.ok) throw new Error(`CopyObject HTTP ${res.status}: ${body.slice(0, 200)}`);
+  // S3 writes the status line BEFORE the copy completes, so a failure can land
+  // inside a 200 with an <Error> body. A 200 without <CopyObjectResult> is that
+  // condition wearing a success code and must never be read as one.
+  if (!body.includes('<CopyObjectResult')) {
+    throw new Error(`CopyObject 200 with no CopyObjectResult (error inside a 200): ${body.slice(0, 200)}`);
+  }
+  return { etag: normalizeEtag(body.match(/<ETag>([\s\S]*?)<\/ETag>/)?.[1]) };
 }
 
 // THE live-manifest set, shared by both sweeps. This used to exist twice —
@@ -304,7 +458,7 @@ export function trashKeyFor(chunkKey: string, trashPrefix: string): string {
  * of the sweep that destroys anything.
  */
 export async function quarantineChunk(
-  client: any, key: string, size: number, trashPrefix: string,
+  client: any, key: string, size: number, trashPrefix: string, cfg: S3Cfg,
 ): Promise<boolean> {
   const trashKey = trashKeyFor(key, trashPrefix);
   const expect = typeof size === 'number' && size > 0 ? size : null;
@@ -312,15 +466,34 @@ export async function quarantineChunk(
     try {
       const already = await client.file(trashKey).stat().catch(() => null);
       if (!already || (expect !== null && already.size !== expect)) {
-        const bytes = await client.file(key).arrayBuffer();
-        if (expect !== null && bytes.byteLength !== expect) {
-          console.warn(`[cas-gc-s3] ${key}: read ${bytes.byteLength} bytes, LIST said ${expect} — not quarantining`);
+        // The bytes are copied INSIDE the storage backend and never enter this
+        // process — see serverSideCopy for why reading them here cost us eight
+        // OOM kills. Throws on any failure, which lands in the retry below with
+        // the source still in place.
+        const { etag: copyEtag } = await serverSideCopy(cfg, key, trashKey);
+        const landed = await client.file(trashKey).stat();
+        // Same guarantee as before, one step shorter. The old path proved
+        // landed.size === bytes.byteLength === expect; without the bytes we
+        // compare landed.size to expect directly, which is what that chain
+        // established anyway.
+        if (expect !== null && landed.size !== expect) {
+          console.warn(`[cas-gc-s3] ${trashKey}: copy landed ${landed.size}, LIST said ${expect} — not deleting source`);
           return false;
         }
-        await client.file(trashKey).write(bytes);
-        const landed = await client.file(trashKey).stat();
-        if (landed.size !== bytes.byteLength) {
-          console.warn(`[cas-gc-s3] ${trashKey}: copy landed ${landed.size} of ${bytes.byteLength} — not deleting source`);
+        // Content identity, which reading the bytes never actually checked: it
+        // only ever compared LENGTHS. CopyObject echoes the object's ETag, so a
+        // mismatch against what is now at rest means the thing we are about to
+        // trust is not the thing the copy produced — a concurrent overwrite, or
+        // a copy that did not land. Costs no extra request.
+        // BOTH sides normalized here, not upstream. The body form (&#34;x&#34;)
+        // and the header form ("x") are the same ETag, and a comparison that
+        // depends on some caller having already folded them is one refactor
+        // away from silently refusing every quarantine. Normalize where the
+        // comparison happens.
+        const atRest = normalizeEtag(landed?.etag);
+        const copied = normalizeEtag(copyEtag);
+        if (copied && atRest && copied !== atRest) {
+          console.warn(`[cas-gc-s3] ${trashKey}: etag ${atRest} != copy ${copied} — not deleting source`);
           return false;
         }
       }
@@ -628,7 +801,7 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
     const res = await quarantineInBatches({
       keys: orphanKeys, sizes: orphanSizes,
       gate: fleetCanReadQuarantine,
-      move: (key, size) => quarantineChunk(defClient, key, size, trashPrefix),
+      move: (key, size) => quarantineChunk(defClient, key, size, trashPrefix, cfg),
     });
     freed = res.moved;
     gateStop = res.stoppedBy;
@@ -698,18 +871,45 @@ export function startCasChunkGc(): void {
       + 'than as missing configuration.');
     return;
   }
-  console.log(`[cas-gc-s3] periodic S3 chunk GC armed (first run in ${FIRST_RUN_DELAY_MS / 60000}m, then daily)`);
+  // KILL SWITCH. Until 2026-08-09 there was no way to stop this sweep short of
+  // unsetting PT_S3_*, which is shared with templates and backups — so the only
+  // lever during the OOM incident was a deploy. One env var is the difference
+  // between "restart the CP with a flag" and "ship code at 4 AM".
+  if ((process.env.PT_CAS_GC_ENABLED ?? '1') === '0') {
+    capabilityLost('cas.gc.disabled',
+      'periodic CAS chunk GC is DISABLED by PT_CAS_GC_ENABLED=0. Nothing reclaims dead chunks while '
+      + 'this is set: host disks fill until builds and boots fail with ENOSPC, which presents as a host '
+      + 'fault rather than as configuration. Intended as a temporary incident lever — unset it.');
+    return;
+  }
   void preflightS3Access();
   const tick = async () => {
     // Re-check leadership at fire time: runAsLeader started us, but a long-lived
-    // interval must not run on a CP that has since lost the lease.
+    // timer must not run on a CP that has since lost the lease.
     if (!isLeader()) return;
     try {
       const res = await runCasChunkGc({ dryRun: false });
       if (!res.ran) reportAbort(res.reason);
     } catch (e: any) { console.warn(`[cas-gc-s3] periodic run errored (retries next cycle): ${e?.message ?? e}`); }
   };
-  setTimeout(() => { void tick(); setInterval(() => void tick(), RUN_INTERVAL_MS).unref(); }, FIRST_RUN_DELAY_MS).unref();
+  // WALL CLOCK, NOT BOOT-RELATIVE. FIRST_RUN_DELAY_MS scheduled a heavy sweep 15
+  // minutes after every process start — including every crash restart. Combined
+  // with the OOM the sweep itself caused, that closed a loop: boot -> 15 min ->
+  // sweep -> OOM -> restart -> 15 min -> sweep. Prod froze on roughly the hour
+  // for two days (00:53, 01:53, 02:56, 03:54, 04:59 on 2026-08-08) and every
+  // deploy re-armed it. Anchoring to a UTC hour breaks the loop structurally: a
+  // restart no longer schedules anything, so a sweep that kills the CP cannot
+  // schedule its own successor.
+  //
+  // Jitter so a fleet of CPs (or a redeploy of the same one) does not converge
+  // on the same instant. The lease still decides who actually runs.
+  const reschedule = () => {
+    const wait = msUntilNextRun(Date.now(), GC_HOUR_UTC, GC_JITTER_MS);
+    const at = new Date(Date.now() + wait).toISOString().replace('T', ' ').slice(0, 16);
+    console.log(`[cas-gc-s3] next sweep ~${at}Z (in ${Math.round(wait / 60000)}m; daily at ${GC_HOUR_UTC}:00Z +jitter)`);
+    setTimeout(() => { void tick().finally(reschedule); }, wait).unref();
+  };
+  reschedule();
 }
 
 // Losing to the lease is the ONE abort that is working as designed: another CP
