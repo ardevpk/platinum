@@ -498,6 +498,27 @@ func writeEnvIntoOverlay(overlayPath string, env map[string]string, jailDir stri
 	// from a host path into the ext4 image. Live in jailDir so cleanup tracks
 	// the sandbox lifecycle.
 	stagedPath := filepath.Join(jailDir, "env")
+	// Ensure the jail dir exists rather than assuming it. It IS created earlier
+	// in the create path (MkdirAll at the top of spawnVM), ~78 lines up — but on
+	// 2026-08-09 prod produced a run of
+	//
+	//   [failed_start] inject boot environment: stage env file:
+	//   open /var/platinum/data/vms/sbx_…/env: no such file or directory
+	//
+	// which means it was gone by the time we got here. The host was churning
+	// through failed creates at load 29 with sandboxes stuck in provisioning, so
+	// the likely author is a cleanup from a PREVIOUS attempt on the same sandbox
+	// removing the directory out from under the current one — the same shape as
+	// the CAS temp-file race fixed today.
+	//
+	// Re-creating is unconditionally safe: MkdirAll on an existing directory is
+	// a no-op, and the alternative is that a whole sandbox create dies because a
+	// directory we are about to write into went missing. This does not fix the
+	// race — the concurrent RemoveAll is still wrong and worth hunting — it
+	// stops that race from costing a customer their sandbox.
+	if err := os.MkdirAll(jailDir, 0o755); err != nil {
+		return fmt.Errorf("stage env file: recreate jail dir: %w", err)
+	}
 	if err := os.WriteFile(stagedPath, []byte(b.String()), 0644); err != nil {
 		return fmt.Errorf("stage env file: %w", err)
 	}
@@ -3016,7 +3037,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// (1800 s default for background ops), so cap our context just
 		// under that.
 		wctx, wcancel := context.WithTimeout(context.Background(), 25*time.Minute)
-		ferr := heavyOp(func() error { return downloadVMDirFromS3(wctx, p.SandboxID, jailDir, refs) })
+		ferr := heavyOpBackground(func() error { return downloadVMDirFromS3(wctx, p.SandboxID, jailDir, refs) })
 		wcancel()
 		if ferr != nil {
 			errMsg = ferr.Error()
@@ -3269,7 +3290,7 @@ func handle(ctx context.Context, c hostCommand) {
 			// I/O against a guest that is actually booting. Starving a cold boot is
 			// what flipped sandboxes to failed-start during build storms, and a
 			// prewarm has no deadline worth defending.
-			if err := heavyOp(func() error {
+			if err := heavyOpBackground(func() error {
 				return casMat.MaterializeFrom(ctx, p.ManifestS3Bucket, p.TemplateID, p.ManifestS3Key, p.RootfsPath, p.TotalSizeBytes)
 			}); err != nil {
 				errMsg = fmt.Sprintf("template.materialize: %v", err)
@@ -3338,8 +3359,8 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Gate the chunk-upload (multi-GB rootfs → S3).
-		acquireHeavyOp()
-		defer releaseHeavyOp()
+		heavyOpsGate.acquire(true)
+		defer heavyOpsGate.release(true)
 		if p.TemplateID == "" || p.RootfsPath == "" {
 			errMsg = "chunkify: templateId + rootfsPath required"
 		} else if _, err := os.Stat(p.RootfsPath); err != nil {
@@ -3376,8 +3397,8 @@ func handle(ctx context.Context, c hostCommand) {
 			files[i] = patchFile{S3Key: f.S3Key, GuestPath: f.GuestPath, Mode: f.Mode}
 		}
 		// Gate the per-file S3 downloads + ext4 rewrites (CAS delta).
-		acquireHeavyOp()
-		defer releaseHeavyOp()
+		heavyOpsGate.acquire(true)
+		defer heavyOpsGate.release(true)
 		extra, err := patchTemplateFiles(ctx, p.TemplateID, p.SourceTemplateID, p.SourceManifestS3Key, p.SourceTotalSizeBytes, files)
 		if err != nil {
 			errMsg = err.Error()
