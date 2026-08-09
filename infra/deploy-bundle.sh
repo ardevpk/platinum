@@ -251,13 +251,30 @@ install -m 0644 /opt/platinum/infra/systemd/platinum-control-plane@.service \
 # deploy, silently overrode the tracked unit, and MemoryHigh=6G is what wedged
 # the CP alive for 20 minutes. Config you cannot see in git is config you cannot
 # reason about at 4 AM. Log what we remove so it is never a silent revert.
-for d in /etc/systemd/system.control/platinum-control-plane@*.service.d; do
+# BOTH paths: plain set-property writes /etc/systemd/system.control, and
+# `set-property --runtime` writes /run/systemd/system.control. Clearing only
+# /etc leaves a runtime MemoryHigh alive until the next reboot, which is exactly
+# the wedge this deploy is supposed to make impossible.
+for d in /etc/systemd/system.control/platinum-control-plane@*.service.d \
+         /run/systemd/system.control/platinum-control-plane@*.service.d; do
   [ -d "$d" ] || continue
   echo "▶ removing untracked set-property drift: $d"
   grep -H . "$d"/*.conf 2>/dev/null | sed 's/^/    /' || true
   rm -rf "$d"
 done
 systemctl daemon-reload
+# Assert the tracked unit actually won. A silent revert here is how MemoryHigh
+# survived every deploy for two days.
+# Both colours: cp-swap has not picked one yet at this point in the deploy.
+for colour in blue green; do
+  eff_high=$(systemctl show "platinum-control-plane@${colour}" -p MemoryHigh --value 2>/dev/null || echo '?')
+  eff_max=$(systemctl show "platinum-control-plane@${colour}" -p MemoryMax --value 2>/dev/null || echo '?')
+  echo "▶ ${colour}: MemoryHigh=${eff_high} MemoryMax=${eff_max}"
+  case "$eff_high" in
+    infinity|'') ;;
+    *) echo "::warning::${colour} still has MemoryHigh=${eff_high} after drift cleanup — a throttled CP cannot be killed and wedges alive instead; investigate before trusting this deploy" ;;
+  esac
+done
 # 8, not 40. A PS-10 allows 25 connections total (22 non-superuser) and this CP
 # also runs a control pool, so 40 could never fit — it exhausted the slots on
 # 2026-08-04, PgBouncer lost its own auth connection, and the fleet was served
