@@ -441,6 +441,12 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
              -- to itself is exact by construction.
              w.billed_through::text         AS anchor_txt,
              w.storage_billed_through::text AS storage_anchor_txt,
+             -- The staged-bucket fence. Read here so the claim can require that
+             -- the open bucket is still the one this settlement reasoned about;
+             -- a segment close moves open_* WITHOUT moving billed_through, so
+             -- billed_through alone stops being a sufficient fence.
+             w.open_ver               AS open_ver,
+             w.open_bucket_key        AS open_bucket_key,
              now()                    AS sampled_at
         FROM ${sandboxes} s
         JOIN sandbox_billing_watermark w
@@ -461,7 +467,7 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
     // Per-sandbox CAS tuples: (id, observed watermark, new watermark, new storage
     // watermark). Only sandboxes whose observed value still matches at UPDATE time
     // get their rows written.
-    const claims: Array<{ id: string; observed: string; storageObserved: string; next: string; nextStorage: string; orgId: string }> = [];
+    const claims: Array<{ id: string; observed: string; storageObserved: string; next: string; nextStorage: string; orgId: string; openVer: number }> = [];
     const rowsBySandbox = new Map<string, SampleRow[]>();
     for (const r of found) {
       const built = buildSampleRows({
@@ -499,6 +505,7 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
         storageObserved,
         next: billedCompute ? sampledIso : observed,
         nextStorage: billedStorage ? sampledIso : storageObserved,
+        openVer: Number(r.open_ver ?? 0),
       });
     }
 
@@ -545,7 +552,8 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
               const uid = srcRows[0]?.userId ?? null;
               const acc = accWrite
                 ? `,${lit(c.orgId)},${uid == null ? 'NULL::text' : lit(uid)}` +
-                  `,${numLit(d.cpuSecs, 'cpu_secs')},${numLit(d.ramGibSecs, 'ram_gib_secs')},${numLit(d.storageGibSecs, 'storage_gib_secs')}`
+                  `,${numLit(d.cpuSecs, 'cpu_secs')},${numLit(d.ramGibSecs, 'ram_gib_secs')},${numLit(d.storageGibSecs, 'storage_gib_secs')}` +
+                  `,${numLit(c.openVer, 'open_ver')}`
                 : '';
               parts.push(`(${lit(c.id)},${lit(c.observed)}::timestamptz,${lit(c.storageObserved)}::timestamptz,${lit(c.next)}::timestamptz,${lit(c.nextStorage)}::timestamptz${acc})`);
               usable.push(c);
@@ -572,7 +580,13 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
                    life_storage_gib_secs = w.life_storage_gib_secs + v.storage_gib_secs::bigint,
                    life_sample_count     = w.life_sample_count     + 1,
                    open_ver              = w.open_ver              + 1` : sql``;
-          const accCols = accWrite ? sql.raw(', org_id, user_id, cpu_secs, ram_gib_secs, storage_gib_secs') : sql``;
+          // THE STAGED-BUCKET FENCE. billed_through alone stops being sufficient
+          // the moment a writer changes open_* without advancing it — closing a
+          // staged bucket into a segment is exactly that writer. Without this,
+          // two closers can both read the same open bucket and both flush it,
+          // double-counting the staged seconds into two segments.
+          const accFence = accWrite ? sql` AND w.open_ver = v.open_ver_observed::bigint` : sql``;
+          const accCols = accWrite ? sql.raw(', org_id, user_id, cpu_secs, ram_gib_secs, storage_gib_secs, open_ver_observed') : sql``;
           const won = await tx.execute(sql`
             UPDATE sandbox_billing_watermark w
                SET billed_through = GREATEST(w.billed_through, v.next),
@@ -582,7 +596,7 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
              WHERE w.sandbox_id = v.sandbox_id
                AND w.billed_through = v.observed
                AND COALESCE(w.storage_billed_through, w.billed_through) = v.storage_observed
-               AND w.finalized_at IS NULL
+               AND w.finalized_at IS NULL${accFence}
             RETURNING w.sandbox_id
           `) as any[];
           claimedIds = won.map((x: any) => x.sandbox_id as string);
