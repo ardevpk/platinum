@@ -6,13 +6,14 @@
 // while the box still answered ping, so recovery needed a Scaleway power-cycle.
 // The first anyone knew was a customer reporting a bricked session.
 //
-// Three things now stand between us and that. The systemd unit carries
+// Two things now stand between us and that. The systemd unit carries
 // MemoryMax, so the CGROUP killer takes this unit alone and systemd restarts it
 // — the node survives regardless. That is containment. This file is the
 // WARNING: the growth is not instant (minutes), so there is time to page a
 // human while the CP is still serving, and time to see WHICH way it is
-// climbing. And as of 2026-08-09 it is also the ACTOR: at `critical` it drains
-// itself gracefully rather than waiting to be SIGKILLed (see maybeRecycle).
+// climbing. It does NOT act: an in-process recycler has to be calibrated
+// against a steady state we cannot yet state honestly (see the threshold note
+// below), and MemoryMax + Restart=always already bound the damage to ~2 s.
 //
 // WHAT DRIVES THE GROWTH — corrected 2026-08-09, measured, supersedes the
 // earlier "work queueing behind a stalled database" reading:
@@ -56,6 +57,23 @@ const CGROUP_ROOT = '/sys/fs/cgroup';
  * now set as a multiple of observed steady state, so the gap between "normal"
  * and "someone should look" is real. 15.8 GB — the eight OOM kills — is ~4x
  * steady state and still trips both.
+ *
+ * ── 2026-08-09: "4.2-4.3 GB steady state" IS PROBABLY NOT STEADY STATE ──
+ * Re-measured across a full process lifetime: idle it sits at 0.17-0.24 GB and
+ * stays there for 15+ minutes; under load it climbs ~4 MB/s from 0.29 GB with no
+ * plateau at all, straight through 4.2 to 5.03 GB and on to the ceiling. The
+ * "flat 4338 -> 4329 -> 4316 -> 4340 MB" reading above is almost certainly a
+ * one-minute lull mid-climb, not a resting point.
+ *
+ * These fractions are LEFT ALONE anyway, deliberately. They are alert-only and
+ * erring high just costs lead time, whereas re-deriving them requires knowing
+ * the real working set — and we do not, until the proxy is instrumented and the
+ * native growth is attributed. Calibrating twice off a wrong number (283 MB,
+ * then 4.2 GB) is enough; the third attempt should be driven by data, not by
+ * another plausible-looking snapshot.
+ *
+ * DO NOT hang self-terminating behaviour off these numbers until that is done.
+ * A recycler pinned below a contested "normal" is a scheduled restart loop.
  */
 const WARN_FRACTION = 0.85;
 /** By here it is going to be killed unless something changes. */
@@ -92,74 +110,6 @@ export function decideMemoryLevel(args: {
   return { level, announce: rank[level] > rank[prevLevel] };
 }
 
-/**
- * GRACEFUL SELF-RECYCLE — the difference between a 2-second blip and a
- * 20-minute outage.
- *
- * THE FAILURE THIS EXISTS FOR (2026-08-09, measured on prod): the unit carried
- * MemoryHigh=6G alongside MemoryMax=7G. memory.high does not kill — it THROTTLES
- * the cgroup to force reclaim. This process leaks ANONYMOUS memory and the unit
- * sets MemorySwapMax=0, so there is nothing reclaimable and the reclaim can never
- * succeed. The kernel therefore stalled the process forever in the band between
- * the two limits: memory.events showed high=428418 throttle events and
- * oom_kill=0, /health answered 000, and the process NEVER died — so
- * Restart=always never fired. It took a manual `systemctl restart` to recover,
- * ~20 minutes after it stopped serving. Being OOM-killed would have been the
- * GOOD outcome.
- *
- * Recycling on our own terms is better than either. server.ts already traps
- * SIGTERM and drains properly (503 + Retry-After, finish in-flight, close WS
- * with 1012, exit), and systemd brings us back in RestartSec. So at `critical`
- * we send ourselves SIGTERM instead of waiting to be SIGKILLed mid-request.
- *
- * DELIBERATELY PINNED TO THE EXISTING CRITICAL THRESHOLD rather than a new
- * number. By `critical` this process is going to be killed anyway; exiting
- * cleanly is strictly better and needs no re-calibration argument. Even if the
- * leak diagnosis above turns out to be wrong, the worst case of this function is
- * "drained at 93% instead of SIGKILLed at 100%" — it can never be worse than
- * today.
- *
- * TWO GUARDS, both of which matter:
- *  - minUptimeMs: a process that boots ALREADY over the line would recycle
- *    instantly and crash-loop, which is far worse than the leak. Refusing to act
- *    for the first N minutes bounds recycles to at most one per N minutes, so
- *    the worst case degrades to the ordinary restart cadence rather than a loop.
- *  - alreadyRecycling: SIGTERM is sent once. The drain takes up to
- *    TimeoutStopSec; sampling again mid-drain must not fire a second one.
- *
- * Set PT_MEM_RECYCLE_FRACTION=0 to disable entirely without a deploy.
- */
-export function decideRecycle(args: {
-  usedBytes: number;
-  limitBytes: number;
-  uptimeMs: number;
-  alreadyRecycling: boolean;
-  fraction: number;
-  minUptimeMs: number;
-}): { recycle: boolean; reason: string } {
-  const { usedBytes, limitBytes, uptimeMs, alreadyRecycling, fraction, minUptimeMs } = args;
-  if (alreadyRecycling) return { recycle: false, reason: 'already draining' };
-  if (!(fraction > 0)) return { recycle: false, reason: 'disabled (PT_MEM_RECYCLE_FRACTION=0)' };
-  // No ceiling means the GLOBAL killer is what fires. Recycling here would be
-  // guesswork against an unknown wall, and cp.memory.unbounded already reports
-  // the real problem (a missing MemoryMax) at boot.
-  if (!Number.isFinite(limitBytes) || limitBytes <= 0) {
-    return { recycle: false, reason: 'no cgroup limit to measure against' };
-  }
-  if (uptimeMs < minUptimeMs) {
-    return { recycle: false, reason: `uptime ${Math.round(uptimeMs / 1000)}s below the ${Math.round(minUptimeMs / 1000)}s floor` };
-  }
-  if (usedBytes / limitBytes < fraction) return { recycle: false, reason: 'below the recycle line' };
-  return { recycle: true, reason: `${Math.round((usedBytes / limitBytes) * 100)}% of the cgroup limit` };
-}
-
-// MUST sit strictly BELOW MemoryHigh (or below ~0.6 of MemoryMax when MemoryHigh
-// is unset). Pinning this to CRITICAL_FRACTION was wrong: against the live 7 GB
-// limit that arms at 6.51 GB, which is 510 MB INSIDE the 6 GB throttle band — so
-// the very loop that has to evaluate and act on it has already been throttled.
-// A containment that only arms once it can no longer fire is not a containment.
-const RECYCLE_FRACTION = Number(process.env.PT_MEM_RECYCLE_FRACTION ?? 0.60);
-const RECYCLE_MIN_UPTIME_MS = Math.max(0, Number(process.env.PT_MEM_RECYCLE_MIN_UPTIME_MS ?? 10 * 60_000));
 
 /** Read a cgroup v2 file as a number. `max` (no limit) reads as Infinity. */
 async function readCgroupNumber(relPath: string): Promise<number | null> {
@@ -235,11 +185,8 @@ const gb = (b: number) => (b / 1024 ** 3).toFixed(2) + ' GB';
 
 let started = false;
 let prevLevel: MemoryLevel = 'ok';
-/** Latched once we have sent ourselves SIGTERM, so the drain is never re-triggered. */
-let recycling = false;
-
-/** Test-only: reset the announce + recycle latches. */
-export function __resetMemoryWatch(): void { prevLevel = 'ok'; recycling = false; }
+/** Test-only: reset the announce latch. */
+export function __resetMemoryWatch(): void { prevLevel = 'ok'; }
 
 export function startMemoryWatch(): void {
   if (started) return;
@@ -311,33 +258,6 @@ export function startMemoryWatch(): void {
       }
       prevLevel = level;
 
-      // ACT, don't just narrate. See decideRecycle for why this is pinned to
-      // 'critical' and why the uptime floor is load-bearing.
-      const r = decideRecycle({
-        usedBytes: m.usedBytes,
-        limitBytes: m.limitBytes,
-        uptimeMs: process.uptime() * 1000,
-        alreadyRecycling: recycling,
-        fraction: RECYCLE_FRACTION,
-        minUptimeMs: RECYCLE_MIN_UPTIME_MS,
-      });
-      if (r.recycle) {
-        recycling = true;
-        capabilityLost(
-          'cp.memory.recycle',
-          `control plane draining itself at ${gb(m.usedBytes)} (${r.reason}) rather than waiting to ` +
-            `be killed. SIGTERM -> graceful drain (503 + Retry-After, in-flight finished, WS closed ` +
-            `1012) -> systemd restart. This is containment for the native memory growth, NOT a fix: ` +
-            `if you are seeing it repeatedly the leak is still there and the recycle cadence tells ` +
-            `you how fast.`,
-          { usedBytes: m.usedBytes, limitBytes: m.limitBytes,
-            heapUsed: heap.heapUsed, uptimeSec: Math.round(process.uptime()) },
-        );
-        console.warn(`[mem] RECYCLING: ${gb(m.usedBytes)} of ${gb(m.limitBytes)} (${r.reason}) — sending self SIGTERM for a graceful drain`);
-        // The same signal systemd would send. server.ts's handler owns the
-        // drain; we do not call process.exit() here, or in-flight requests die.
-        process.kill(process.pid, 'SIGTERM');
-      }
     }
   })();
 }

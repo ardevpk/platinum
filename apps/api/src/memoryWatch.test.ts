@@ -8,7 +8,7 @@
 // Run this file on its own (CI: xargs -n1 bun test).
 
 import { test, expect } from 'bun:test';
-import { decideMemoryLevel, decideRecycle, type MemoryLevel } from './memoryWatch';
+import { decideMemoryLevel, type MemoryLevel } from './memoryWatch';
 
 const GB = 1024 ** 3;
 const at = (usedGb: number, prevLevel: MemoryLevel = 'ok') =>
@@ -77,63 +77,4 @@ test('the thresholds sit BELOW the wall, not at it', () => {
 test('the incident shape: 15.8 GB against a 16 GB node reads as critical', () => {
   expect(decideMemoryLevel({ usedBytes: 15.8 * GB, limitBytes: 16 * GB, prevLevel: 'ok' }))
     .toEqual({ level: 'critical', announce: true });
-});
-
-// ── Graceful self-recycle ──────────────────────────────────────────────────
-// Warning without acting is what let a wedged CP sit for 20 minutes.
-
-const recycleAt = (usedGb: number, over: Partial<Parameters<typeof decideRecycle>[0]> = {}) =>
-  decideRecycle({
-    usedBytes: usedGb * GB,
-    limitBytes: 6 * GB,
-    uptimeMs: 30 * 60_000,
-    alreadyRecycling: false,
-    fraction: 0.60,
-    minUptimeMs: 10 * 60_000,
-    ...over,
-  });
-
-test('recycles once over the line, on a process that has been up a while', () => {
-  expect(recycleAt(3.7).recycle).toBe(true);   // 61.7% of 6 GB
-  expect(recycleAt(3.5).recycle).toBe(false);  // 58.3% — under
-});
-
-test('THE REGRESSION THAT MATTERS: the recycle line sits below the throttle band', () => {
-  // The first cut of this pinned RECYCLE_FRACTION to CRITICAL_FRACTION (0.93).
-  // Against the live 7 GB MemoryMax that arms at 6.51 GB — 510 MB INSIDE the
-  // 6 GB MemoryHigh band, i.e. only once the event loop that has to evaluate and
-  // act on it has already been throttled to a crawl. A containment that arms
-  // when it can no longer fire is not a containment.
-  //
-  // The rule: recycle must fire strictly before WARN (0.85), which is itself
-  // below any throttle. Encoded so nobody re-pins it to the alert thresholds.
-  const DEFAULT_RECYCLE = 0.60;
-  expect(DEFAULT_RECYCLE).toBeLessThan(0.85);
-  // Concretely, against the deployed 6 GB ceiling: fires at 3.6 GB, leaving
-  // 2.4 GB of runway — ~10 min at the measured 4 MB/s to drain and come back.
-  expect(recycleAt(3.61).recycle).toBe(true);
-  expect(recycleAt(5.2).recycle).toBe(true);
-});
-
-test('a process that boots ALREADY over the line does not crash-loop', () => {
-  // Restart=always + RestartSec=2. Without this floor a CP that comes up above
-  // the line recycles instantly and loops forever — strictly worse than leaking.
-  expect(recycleAt(5.5, { uptimeMs: 30_000 }).recycle).toBe(false);
-  expect(recycleAt(5.5, { uptimeMs: 9 * 60_000 }).recycle).toBe(false);
-  expect(recycleAt(5.5, { uptimeMs: 11 * 60_000 }).recycle).toBe(true);
-});
-
-test('SIGTERM is sent once — the drain takes up to TimeoutStopSec', () => {
-  expect(recycleAt(5.5, { alreadyRecycling: true }).recycle).toBe(false);
-});
-
-test('PT_MEM_RECYCLE_FRACTION=0 disables it without a deploy', () => {
-  expect(recycleAt(5.9, { fraction: 0 }).recycle).toBe(false);
-});
-
-test('no cgroup limit: nothing to measure against, so never act', () => {
-  // Same reasoning as decideMemoryLevel — cp.memory.unbounded reports the real
-  // problem (a missing MemoryMax) at boot instead.
-  expect(recycleAt(15.8, { limitBytes: Infinity }).recycle).toBe(false);
-  expect(recycleAt(15.8, { limitBytes: 0 }).recycle).toBe(false);
 });
