@@ -146,5 +146,13 @@ export async function cleanupOrg(pg: PG, orgId: string): Promise<void> {
   await pg`DELETE FROM user_spend_limits        WHERE org_id = ${orgId}`;
   await pg`DELETE FROM org_tombstones           WHERE org_id = ${orgId}`;
   await pg`DELETE FROM org_suspensions          WHERE org_id = ${orgId}`;
+  // The period accumulators carry an ON DELETE NO ACTION foreign key to the
+  // organisation, deliberately — usage is a financial record and must not
+  // vanish because an org row was removed. That means the test teardown has to
+  // clear them explicitly, exactly like credit_accounts above; without this the
+  // final DELETE fails on the FK and every suite that settles a sandbox leaks
+  // its fixture org.
+  await pg`DELETE FROM billing_usage_period_user WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM billing_usage_period_org  WHERE org_id = ${orgId}`;
   await pg`DELETE FROM bauth_organization       WHERE id     = ${orgId}`;
 }

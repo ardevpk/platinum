@@ -263,6 +263,8 @@ async function debitCredits(
 // under-bill, which is the same direction as the old flat-60 behavior and is
 // customer-favourable.
 export { MAX_SAMPLE_SECS, computeSampleSecs } from './billingMeter';
+import { deltaFor, periodDeltas, periodStartMs, numLit, ZERO_DELTA,
+         type SandboxDelta } from './billingAccumulator';
 import { MAX_SAMPLE_SECS, computeSampleSecs, num,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
          meterCpuMicros, meterRamMicros, meterStorageMicros } from './billingMeter';
@@ -506,6 +508,9 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
       // billingEnforcedFor is fail-open and swallows its own lookup errors, and
       // a statement that errored inside an open transaction poisons it (25P02) —
       // one bad scope lookup would otherwise defer the whole batch's metering.
+      // Read once per batch, not per sandbox: a flag that changed mid-batch
+      // would build a VALUES list whose arity disagrees with its column list.
+      const accWrite = cfgBool(K.BILLING_ACC_WRITE);
       const enforced = new Map<string, boolean>();
       for (const orgId of new Set(claims.map((c) => c.orgId))) {
         enforced.set(orgId, await debitEnabledFor(orgId, flags));
@@ -526,10 +531,25 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
           // from being billed this cycle and every cycle after.
           const usable: typeof claims = [];
           const parts: string[] = [];
+          // Accumulator deltas are derived from the rows this transaction is
+          // about to insert — never recomputed from the shape — so while
+          // dual-write is on the two representations cannot drift apart.
+          const deltaById = new Map<string, SandboxDelta>();
           for (const c of claims) {
             try {
-              parts.push(`(${lit(c.id)},${lit(c.observed)}::timestamptz,${lit(c.storageObserved)}::timestamptz,${lit(c.next)}::timestamptz,${lit(c.nextStorage)}::timestamptz)`);
+              const srcRows = rowsBySandbox.get(c.id) ?? [];
+              const d = accWrite ? deltaFor(srcRows) : ZERO_DELTA;
+              // Identity comes from the rows, so it is exactly whoever is being
+              // charged. NULL user_id is normal (an org-owned box) and must stay
+              // NULL: inventing a user would corrupt per-member caps.
+              const uid = srcRows[0]?.userId ?? null;
+              const acc = accWrite
+                ? `,${lit(c.orgId)},${uid == null ? 'NULL::text' : lit(uid)}` +
+                  `,${numLit(d.cpuSecs, 'cpu_secs')},${numLit(d.ramGibSecs, 'ram_gib_secs')},${numLit(d.storageGibSecs, 'storage_gib_secs')}`
+                : '';
+              parts.push(`(${lit(c.id)},${lit(c.observed)}::timestamptz,${lit(c.storageObserved)}::timestamptz,${lit(c.next)}::timestamptz,${lit(c.nextStorage)}::timestamptz${acc})`);
               usable.push(c);
+              if (accWrite) deltaById.set(c.id, d);
             } catch (e: any) {
               console.warn(`[billing] skipping ${c.id} this cycle: ${e.message}`);
             }
@@ -537,12 +557,28 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
           if (parts.length === 0) return;
           claims.length = 0; claims.push(...usable);
           const values = parts.join(',');
+          // The accumulator increments are extra SET clauses on the EXISTING
+          // compare-and-swap, not a second statement. That is the whole point:
+          // a settlement that loses the claim updates nothing at all, so `+=` is
+          // exactly-once under a fence that already exists rather than one that
+          // would have to be argued about. It also adds no statement to a
+          // transaction whose catch defers the entire batch on any failure.
+          const accSet = accWrite ? sql`,
+                   org_id     = COALESCE(w.org_id, v.org_id),
+                   user_id    = COALESCE(w.user_id, v.user_id),
+                   opened_at  = COALESCE(w.opened_at, now()),
+                   life_cpu_secs         = w.life_cpu_secs         + v.cpu_secs::bigint,
+                   life_ram_gib_secs     = w.life_ram_gib_secs     + v.ram_gib_secs::bigint,
+                   life_storage_gib_secs = w.life_storage_gib_secs + v.storage_gib_secs::bigint,
+                   life_sample_count     = w.life_sample_count     + 1,
+                   open_ver              = w.open_ver              + 1` : sql``;
+          const accCols = accWrite ? sql.raw(', org_id, user_id, cpu_secs, ram_gib_secs, storage_gib_secs') : sql``;
           const won = await tx.execute(sql`
             UPDATE sandbox_billing_watermark w
                SET billed_through = GREATEST(w.billed_through, v.next),
                    storage_billed_through = GREATEST(COALESCE(w.storage_billed_through, w.billed_through), v.next_storage),
-                   updated_at = now()
-              FROM (VALUES ${sql.raw(values)}) AS v(sandbox_id, observed, storage_observed, next, next_storage)
+                   updated_at = now()${accSet}
+              FROM (VALUES ${sql.raw(values)}) AS v(sandbox_id, observed, storage_observed, next, next_storage${accCols})
              WHERE w.sandbox_id = v.sandbox_id
                AND w.billed_through = v.observed
                AND COALESCE(w.storage_billed_through, w.billed_through) = v.storage_observed
@@ -580,6 +616,42 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
             for (const row of rowsBySandbox.get(c.id) ?? []) agg.micros += row.micros;
             batchOwed.set(c.orgId, agg);
           }
+          // Period accumulators: the enforcement read path. TWO statements per
+          // BATCH (not per sandbox), aggregated in JS first, so a 1,000-sandbox
+          // cycle adds two statements to this transaction rather than 2,000.
+          // Only winners contribute — a sandbox whose CAS lost wrote no rows and
+          // must accrue nothing.
+          if (accWrite) {
+            const winnerRefs = claims.filter((c) => winners.has(c.id)).map((c) => ({
+              id: c.id, orgId: c.orgId,
+              userId: (rowsBySandbox.get(c.id) ?? [])[0]?.userId ?? null,
+            }));
+            const { org: orgDeltas, user: userDeltas } = periodDeltas(winnerRefs, deltaById);
+            const periodStart = new Date(periodStartMs(sampledAt.getTime())).toISOString();
+            if (orgDeltas.length > 0) {
+              const vals = orgDeltas.map((o) =>
+                `(${lit(o.orgId)},${lit(periodStart)}::timestamptz,${numLit(o.micros, 'accrued_micros')},${numLit(o.settles, 'settle_count')})`).join(',');
+              await tx.execute(sql`
+                INSERT INTO billing_usage_period_org (org_id, period_start, accrued_micros, settle_count)
+                VALUES ${sql.raw(vals)}
+                ON CONFLICT (org_id, period_start) DO UPDATE
+                  SET accrued_micros = billing_usage_period_org.accrued_micros + EXCLUDED.accrued_micros,
+                      settle_count   = billing_usage_period_org.settle_count   + EXCLUDED.settle_count,
+                      updated_at     = now()`);
+            }
+            if (userDeltas.length > 0) {
+              const vals = userDeltas.map((u) =>
+                `(${lit(u.orgId)},${lit(u.userId)},${lit(periodStart)}::timestamptz,${numLit(u.micros, 'accrued_micros')},${numLit(u.settles, 'settle_count')})`).join(',');
+              await tx.execute(sql`
+                INSERT INTO billing_usage_period_user (org_id, user_id, period_start, accrued_micros, settle_count)
+                VALUES ${sql.raw(vals)}
+                ON CONFLICT (org_id, user_id, period_start) DO UPDATE
+                  SET accrued_micros = billing_usage_period_user.accrued_micros + EXCLUDED.accrued_micros,
+                      settle_count   = billing_usage_period_user.settle_count   + EXCLUDED.settle_count,
+                      updated_at     = now()`);
+            }
+          }
+
           // Largest org first, purely so the log reads in the order that matters;
           // the transaction makes all of them all-or-nothing anyway. The key is
           // the batch's own database-clock sample instant, so a replay of this
@@ -589,7 +661,18 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
             await debitCredits(tx, orgId, agg.micros,
               { sampledSandboxes: agg.boxes, source: 'sampler' },
               `cycle:${orgId}:${sampledAt.toISOString()}:b${batches}`);
-            batchDebited += Math.round(agg.micros);
+            const debited = Math.round(agg.micros);
+            batchDebited += debited;
+            // The cash truth, accumulating the SAME integer given to useCredits,
+            // which is what makes reconciliation against credit_ledger an exact
+            // equality rather than a tolerance.
+            if (accWrite) {
+              await tx.execute(sql`
+                UPDATE billing_usage_period_org
+                   SET debited_micros = debited_micros + ${debited}, updated_at = now()
+                 WHERE org_id = ${orgId}
+                   AND period_start = ${new Date(periodStartMs(sampledAt.getTime()))}`);
+            }
           }
         });
       } catch (e: any) {
