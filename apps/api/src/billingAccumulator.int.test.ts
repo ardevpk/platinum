@@ -9,7 +9,7 @@
 //
 // It also pins the safety property that matters more than any of it: with the
 // flag OFF, not one accumulator column moves.
-import { expect, beforeAll, afterAll } from 'bun:test';
+import { expect, beforeAll, afterAll, afterEach } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
@@ -49,6 +49,17 @@ afterAll(async () => {
   await resetConfig(K.BILLING_ACC_WRITE, 'test');
   await dropOrg(ORG);
   await pg.end();
+});
+
+// setConfig writes a PERSISTENT app_config row, and this database is shared with
+// the local control plane and every other suite. Leaving the dual-write flag on
+// would silently enable it for anything else pointed at the same DB — so reset
+// after EVERY test, not just at the end of the file. afterEach runs even when a
+// test fails, which is the case that would otherwise leave it latched on.
+afterEach(async () => {
+  if (!pg) return;
+  await resetConfig(K.BILLING_ACC_WRITE, 'test').catch(() => {});
+  await resetConfig(K.BILL_STORAGE, 'test').catch(() => {});
 });
 
 /** A running sandbox with a billing anchor N seconds in the past. */
@@ -276,4 +287,57 @@ dbTest('flag OFF: the flush path is byte-for-byte the old behaviour', async () =
   expect(Number(after.open_ver)).toBe(0);
   const r = await fromRows(id);
   expect(Number(r.cpu), 'the legacy path must still bill').toBeGreaterThan(0);
+});
+
+// ── the two writers that fire on the FIRST production settlement ────────────
+//
+// Both were unreachable from any test, for the same structural reason: the
+// fixture factory could not produce the input that reaches them. That is the
+// same shape as every bug this PR has already shipped and fixed — a path gated
+// behind a condition no test can create, which production satisfies instantly.
+
+dbTest('per-USER period rows are written (production always has created_by)', async () => {
+  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
+  const org = await makeOrg(pg!);
+  const tpl = await makeTemplate(pg!);
+  const USER = 'usr_acc_probe';
+  const id = await makeSandbox(pg!, { orgId: org, templateId: tpl }, { state: 'running', createdBy: USER });
+  await pg!`UPDATE sandboxes SET started_at = now() - interval '300 seconds' WHERE id = ${id}`;
+  await pg!`UPDATE sandbox_billing_watermark SET billed_through = now() - interval '100 seconds' WHERE sandbox_id = ${id}`;
+  try {
+    await sampleUptime();
+    const period = new Date(periodStartMs(Date.now())).toISOString();
+    const [u] = await pg!`SELECT accrued_micros, settle_count FROM billing_usage_period_user
+                           WHERE org_id = ${org} AND user_id = ${USER}
+                             AND period_start = ${period}::timestamptz` as any[];
+    expect(u, 'a per-user period row must exist for a user-attributed sandbox').toBeTruthy();
+    expect(Number(u.accrued_micros)).toBeGreaterThan(0);
+    // and it must agree with the org row, since this org has exactly one user
+    const [o] = await pg!`SELECT accrued_micros FROM billing_usage_period_org
+                           WHERE org_id = ${org} AND period_start = ${period}::timestamptz` as any[];
+    expect(Number(u.accrued_micros)).toBe(Number(o.accrued_micros));
+  } finally { await dropOrg(org); }
+});
+
+dbTest('storage accumulation reconciles for real, not vacuously', async () => {
+  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
+  await setConfig(K.BILL_STORAGE, true, 'test');
+  const org = await makeOrg(pg!);
+  const tpl = await makeTemplate(pg!);
+  const id = await makeSandbox(pg!, { orgId: org, templateId: tpl }, { state: 'running', diskGb: 40 });
+  await pg!`UPDATE sandboxes SET started_at = now() - interval '300 seconds' WHERE id = ${id}`;
+  await pg!`UPDATE sandbox_billing_watermark
+               SET billed_through = now() - interval '100 seconds',
+                   storage_billed_through = now() - interval '100 seconds'
+             WHERE sandbox_id = ${id}`;
+  try {
+    await sampleUptime();
+    const [w] = await pg!`SELECT life_storage_gib_secs FROM sandbox_billing_watermark WHERE sandbox_id = ${id}` as any[];
+    const [r] = await pg!`SELECT COALESCE(SUM(quantity),0)::bigint AS stor FROM billing_events
+                           WHERE sandbox_id = ${id} AND size_class = 'storage'` as any[];
+    // The existing assertion passed with both sides 0 because bill_storage was
+    // never on. Assert they are non-zero FIRST, so it can never be vacuous again.
+    expect(Number(r.stor), 'storage rows must actually exist for this to mean anything').toBeGreaterThan(0);
+    expect(Number(w.life_storage_gib_secs)).toBe(Number(r.stor));
+  } finally { await dropOrg(org); }
 });

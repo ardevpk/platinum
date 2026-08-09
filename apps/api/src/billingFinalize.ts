@@ -382,6 +382,10 @@ export async function finalizeInterval(args: {
     // Lost the race. Roll back rather than write rows against a stale interval.
     if (claimed.length === 0) return NONE;
 
+    // One period literal for this settlement, shared by the accrual upsert and
+    // the debit update. ISO text plus an explicit cast: a Date bound through
+    // this path is handed to the driver as a value it will not serialise.
+    const period = new Date(periodStartMs(endAt.getTime())).toISOString();
     await insertRows(tx, rows, endAt);
     const micros = rows.reduce((s, r) => s + r.micros, 0);
 
@@ -392,7 +396,6 @@ export async function finalizeInterval(args: {
         new Map([[spec.sandboxId, d]]));
       // ISO text + an explicit cast: a Date bound through this path is handed to
       // the driver as a raw value it will not serialise.
-      const period = new Date(periodStartMs(endAt.getTime())).toISOString();
       for (const o of org) {
         await tx.execute(sql`
           INSERT INTO billing_usage_period_org (org_id, period_start, accrued_micros, settle_count)
@@ -429,6 +432,21 @@ export async function finalizeInterval(args: {
         tx,
       });
       debitedMicros = Math.round(micros);
+      // The cash column, in the SAME transaction as the debit it records.
+      //
+      // Without this the flush charged real money and left debited_micros
+      // untouched, so the column documented as the exact-equality anchor against
+      // credit_ledger would have been short by every stop and every delete from
+      // the first one onward — and the reconciler that gates the cutover would
+      // have been comparing against a number that was wrong by construction.
+      // The sampler has always done this; only the flush was missing it.
+      if (accWrite) {
+        await tx.execute(sql`
+          UPDATE billing_usage_period_org
+             SET debited_micros = debited_micros + ${debitedMicros}, updated_at = now()
+           WHERE org_id = ${spec.orgId}
+             AND period_start = ${period}::timestamptz`);
+      }
     }
     return {
       billed: rows.length > 0, micros, computeSecs, storageSecs,
