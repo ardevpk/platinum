@@ -64,6 +64,7 @@ jobs:
       - name: host deployment guards
         run: |
           bash -n infra/scripts/install-host-bun.sh infra/scripts/ensure-host-netfilter.sh infra/scripts/promote-host-secret-carrier.sh infra/deploy-hosts.sh infra/scripts/host-install.sh
+          bash infra/test/deploy-bundle-heredoc.test.sh
           bash infra/test/install-host-bun.test.sh
           bash infra/test/ensure-host-netfilter.test.sh
           bash infra/test/deploy-hosts-secret-carrier.test.sh
