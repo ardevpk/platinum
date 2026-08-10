@@ -518,6 +518,11 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
       // Read once per batch, not per sandbox: a flag that changed mid-batch
       // would build a VALUES list whose arity disagrees with its column list.
       const accWrite = cfgBool(K.BILLING_ACC_WRITE);
+      // THE KILL SWITCH. Skips ONLY the evidence INSERT. The claim, the
+      // accumulator increments riding it, the debit and the credit_ledger row
+      // are all untouched — those are what make metering correct, and none of
+      // them is what grows the table. Read once per batch, like accWrite.
+      const rowWrite = cfgBool(K.BILLING_EVENTS_WRITE);
       const enforced = new Map<string, boolean>();
       for (const orgId of new Set(claims.map((c) => c.orgId))) {
         enforced.set(orgId, await debitEnabledFor(orgId, flags));
@@ -605,7 +610,7 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
           const toWrite: SampleRow[] = [];
           for (const id of winners) toWrite.push(...(rowsBySandbox.get(id) ?? []));
           if (toWrite.length === 0) return;
-          await tx.insert(billingEvents).values(toWrite.map((r) => ({
+          if (rowWrite) await tx.insert(billingEvents).values(toWrite.map((r) => ({
             id: `bill_${ulid()}`,
             orgId: r.orgId,
             sandboxId: r.sandboxId,
