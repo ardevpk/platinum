@@ -190,3 +190,91 @@ dbTest('the default is ON, so merging this changes nothing', async () => {
     expect(await rowsFor(id), 'with no flag set, rows are written exactly as today').toBeGreaterThan(0);
   } finally { await dropOrg(org); }
 });
+
+// ── disabled: no metering at all ───────────────────────────────────────────
+//
+// The endpoint, not a migration step. `accumulators` still runs a per-minute
+// accounting loop; `disabled` runs nothing. While billing is not live that loop
+// is pure cost — every cycle it advances watermarks, debits nothing, and scans a
+// gigabyte table for limits nobody has set.
+
+dbTest('disabled: no rows, no watermark movement, no accumulators', async () => {
+  await setConfig(K.BILLING_WRITE_MODE, 'disabled', 'test');
+  const { org, id } = await rig(300);
+  try {
+    const before = await wmFor(id);
+    await sampleUptime();
+    const after = await wmFor(id);
+    expect(await rowsFor(id), 'no evidence row').toBe(0);
+    expect(new Date(after.billed_through).getTime(),
+      'the watermark must NOT move — nothing was metered')
+      .toBe(new Date(before.billed_through).getTime());
+    expect(Number(after.life_cpu_secs), 'no accumulator movement').toBe(0);
+  } finally { await dropOrg(org); }
+});
+
+dbTest('disabled: a stop/delete flush settles nothing and leaves the anchor alone', async () => {
+  await setConfig(K.BILLING_WRITE_MODE, 'disabled', 'test');
+  const { org, id } = await rig(300);
+  try {
+    const before = await wmFor(id);
+    const res = await finalizeInterval({
+      spec: { sandboxId: id, orgId: org, userId: 'usr_ks', cpu: 1, ramMb: 512, diskGb: 2 },
+      endAt: new Date(), computeUntil: true, terminal: true,
+    });
+    const after = await wmFor(id);
+    expect(res.billed).toBe(false);
+    expect(await rowsFor(id)).toBe(0);
+    expect(new Date(after.billed_through).getTime())
+      .toBe(new Date(before.billed_through).getTime());
+  } finally { await dropOrg(org); }
+});
+
+dbTest('disabled: credits are never debited, even for a funded enforced org', async () => {
+  await setConfig(K.BILLING_WRITE_MODE, 'disabled', 'test');
+  const { org, id } = await rig(300, { funded: true });
+  try {
+    await sampleUptime({ enforced: true, allowlist: [org] });
+    const led = Number((await pg!`SELECT COALESCE(-SUM(amount_micros),0)::bigint AS m FROM credit_ledger
+                                   WHERE org_id = ${org} AND type='usage'`)[0].m);
+    expect(led, 'no money may move while metering is off').toBe(0);
+  } finally { await dropOrg(org); }
+});
+
+// THE RE-ENABLE PROPERTY. Turning billing back on after a quiet period must not
+// bill that period. Without re-anchoring, MAX_SAMPLE_SECS bounds it to 15
+// minutes per sandbox — bounded, still wrong, and completely silent.
+dbTest('re-enabling re-anchors live sandboxes and never retro-bills', async () => {
+  await setConfig(K.BILLING_WRITE_MODE, 'disabled', 'test');
+  const { org, id } = await rig(3600);          // anchor an hour in the past
+  try {
+    const before = await wmFor(id);
+    expect(Date.now() - new Date(before.billed_through).getTime()).toBeGreaterThan(3_000_000);
+
+    await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');   // ← re-enable
+
+    const reanchored = await wmFor(id);
+    expect(Date.now() - new Date(reanchored.billed_through).getTime(),
+      'the watermark must be stamped to enablement time, not left an hour stale')
+      .toBeLessThan(60_000);
+
+    // and the first cycle after re-enabling bills only the seconds since then
+    await sampleUptime();
+    const w = await wmFor(id);
+    expect(Number(w.life_cpu_secs), 'the disabled hour must not be billed').toBeLessThan(120);
+  } finally { await dropOrg(org); }
+});
+
+dbTest('a finalized sandbox is not re-anchored on re-enable', async () => {
+  await setConfig(K.BILLING_WRITE_MODE, 'disabled', 'test');
+  const { org, id } = await rig(3600);
+  try {
+    await pg!`UPDATE sandbox_billing_watermark SET finalized_at = now() WHERE sandbox_id = ${id}`;
+    const before = await wmFor(id);
+    await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
+    const after = await wmFor(id);
+    expect(new Date(after.billed_through).getTime(),
+      'a closed-out sandbox must be left exactly as it was')
+      .toBe(new Date(before.billed_through).getTime());
+  } finally { await dropOrg(org); }
+});

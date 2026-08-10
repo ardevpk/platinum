@@ -16,7 +16,7 @@
 
 import { db } from './db/client';
 import { appConfig, orgAutoTier } from './db/schema';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { DEFAULT_REGIONS } from './regionsDefault';
 
 type CfgType = 'number' | 'boolean' | 'string' | 'json';
@@ -291,7 +291,7 @@ export function validateMicrosPrice(unit: string): (v: unknown) => string | null
  * so a corrupt row can never silently stop metering, but that fallback is a last
  * line of defence — the value should never get into the table in the first place.
  */
-const BILLING_WRITE_MODES = ['events', 'dual', 'accumulators'] as const;
+const BILLING_WRITE_MODES = ['disabled', 'events', 'dual', 'accumulators'] as const;
 function validateBillingWriteMode(v: unknown): string | null {
   return (BILLING_WRITE_MODES as readonly string[]).includes(String(v))
     ? null
@@ -399,7 +399,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // compute), matching a running+standby storage model. Until it's
   // flipped on, billing is cpu+ram only (the prior behavior), so this ships
   // with zero invoice impact and you enable it deliberately.
-  'billing.write_mode': { type: 'string', default: 'events', category: 'billing', validate: validateBillingWriteMode, description: 'Where metered usage is recorded. events = the per-minute billing_events rows only (today). dual = rows AND the accumulators, so the two can be reconciled against each other. accumulators = accumulators only; the per-minute rows stop. ONE value rather than two booleans on purpose: two independently mutable flags can both be turned off — by two operators, by two control planes with stale caches, or simply by resetting one to its default — and that combination advances the watermark past seconds recorded NOWHERE, which is the one state here that cannot be undone. A single enum makes it unrepresentable. Go events -> dual, leave it there until the accumulators demonstrably agree, then dual -> accumulators.' },
+  'billing.write_mode': { type: 'string', default: 'events', category: 'billing', validate: validateBillingWriteMode, description: 'Whether usage is metered at all, and where it is recorded. disabled = NO metering: the 60s sampler is not scheduled, no watermark moves, no credit is debited, no spend-limit scan runs, and no row is written. Correct while billing is not live — a per-minute accounting loop for usage nobody is charged for is pure cost. events = the per-minute billing_events rows only. dual = rows AND accumulators, so the two can be reconciled. accumulators = accumulators only; the per-minute rows stop but metering continues. ONE value rather than several booleans on purpose: independently mutable flags can combine into states that advance the watermark past seconds recorded nowhere, and a single enum makes those unrepresentable. Re-enabling from disabled re-anchors every live sandbox to the moment of enablement, so a disabled period is never retro-billed.' },
   'flags.bill_storage': { type: 'boolean', default: false, category: 'flags', description: 'Meter sandbox disk (disk_gb) per GiB-hour for running AND stopped sandboxes. OFF = cpu+ram only (legacy). Flip on to charge for persisted disk, standby storage included.' },
   // ── per-org capacity limits (tiers). Defaults equal the legacy env caps, so
   // an empty override map == current behavior. `org_overrides` is the tiers
@@ -1075,6 +1075,27 @@ export async function setConfig(key: string, value: unknown, updatedBy: string):
   const why = configValidationError(def, value);
   if (why) throw new Error(`invalid value for ${key}: ${why}`);
   const old = cache.has(key) ? cache.get(key) : def.default;
+  // RE-ANCHOR ON RE-ENABLE. Leaving billing off for a week and switching it back
+  // on must not bill that week. Every live sandbox's watermark is stamped to the
+  // moment of enablement, so the first cycle bills from NOW rather than from
+  // whenever metering stopped. Without this, MAX_SAMPLE_SECS bounds the damage
+  // to 15 minutes per sandbox — bounded, still wrong, and silent.
+  //
+  // Done BEFORE the config row lands, so a sampler on another node cannot start
+  // metering against stale anchors in the window between the two writes.
+  if (key === K.BILLING_WRITE_MODE && old === 'disabled' && value !== 'disabled') {
+    const res: any = await db.execute(sql`
+      UPDATE sandbox_billing_watermark w
+         SET billed_through = now(),
+             storage_billed_through = now(),
+             updated_at = now()
+        FROM sandboxes s
+       WHERE s.id = w.sandbox_id
+         AND w.finalized_at IS NULL
+         AND s.deleted_at IS NULL`);
+    console.log(`[billing] re-enabling metering (${old} -> ${value}): re-anchored ` +
+                `${res?.count ?? res?.rowCount ?? '?'} live watermark(s) to now; the disabled period is not billed`);
+  }
   await db.insert(appConfig).values({ key, value: value as any, updatedBy, updatedAt: new Date() })
     .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
   await loadConfig();
@@ -1093,15 +1114,23 @@ export async function resetConfig(key: string, _updatedBy: string): Promise<void
 // it twice inside one settlement lets a legal transition be observed as two
 // different generations — old accumulator answer, new rows answer — and that
 // interval advances the watermark while landing in neither sink.
-export type BillingWriteMode = 'events' | 'dual' | 'accumulators';
-export type BillingSinks = { rows: boolean; accumulators: boolean; mode: BillingWriteMode };
+export type BillingWriteMode = 'disabled' | 'events' | 'dual' | 'accumulators';
+export type BillingSinks = {
+  /** False in `disabled`: no metering happens at all. Check this FIRST. */
+  metering: boolean;
+  rows: boolean;
+  accumulators: boolean;
+  mode: BillingWriteMode;
+};
 
 export function billingSinks(): BillingSinks {
   const raw = String(cfgString(K.BILLING_WRITE_MODE) ?? 'events');
   const mode: BillingWriteMode =
-    raw === 'dual' || raw === 'accumulators' ? raw : 'events';
+    raw === 'disabled' || raw === 'dual' || raw === 'accumulators' ? raw : 'events';
+  const metering = mode !== 'disabled';
   return {
     mode,
+    metering,
     rows: mode === 'events' || mode === 'dual',
     accumulators: mode === 'dual' || mode === 'accumulators',
   };
