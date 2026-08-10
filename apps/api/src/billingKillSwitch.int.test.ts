@@ -23,7 +23,7 @@ let pg: ReturnType<typeof postgres> | null = null;
 beforeAll(async () => { if (DB_READY) pg = intPg(); });
 afterEach(async () => {
   if (!pg) return;
-  for (const k of [K.BILLING_EVENTS_WRITE, K.BILLING_ACC_WRITE, K.BILLING_ENFORCED]) {
+  for (const k of [K.BILLING_WRITE_MODE, K.BILLING_ENFORCED]) {
     await resetConfig(k, 'test').catch(() => {});
   }
 });
@@ -62,38 +62,48 @@ const wmFor = async (id: string) => (await pg!`
 // written nowhere. Every other misconfiguration here is a flag flip away from
 // recovery; this one is not, so it is refused rather than documented.
 
-dbTest('turning rows OFF is refused while the accumulators are also off', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, false, 'test');
-  let msg = '';
-  try { await setConfig(K.BILLING_EVENTS_WRITE, false, 'test'); }
-  catch (e: any) { msg = String(e?.message ?? e); }
-  expect(msg).toMatch(/record usage nowhere/i);
-  // and it really did not take
-  const [row] = await pg!`SELECT value FROM app_config WHERE key = ${K.BILLING_EVENTS_WRITE}` as any[];
-  expect(row?.value ?? true).not.toBe(false);
+dbTest('the bad state is unrepresentable, not merely refused', async () => {
+  // The first version of this used two independent booleans and validated the
+  // pair in setConfig. That was bypassable: resetConfig deletes an override and
+  // falls back to the default, so accumulators-on + events-off + reset could
+  // reach both-off without setConfig ever seeing it. Two control planes with
+  // stale caches could get there too, each validating against a stale view.
+  //
+  // One enum removes the state rather than guarding it. There is no value here
+  // that records usage nowhere, so there is nothing left to bypass.
+  for (const mode of ['events', 'dual', 'accumulators']) {
+    await setConfig(K.BILLING_WRITE_MODE, mode, 'test');
+    const [row] = await pg!`SELECT value FROM app_config WHERE key = ${K.BILLING_WRITE_MODE}` as any[];
+    expect(row.value).toBe(mode);
+  }
 });
 
-dbTest('rolling the accumulators back is refused while rows are off', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
-  await setConfig(K.BILLING_EVENTS_WRITE, false, 'test');   // legal: accumulators on
-  let msg = '';
-  try { await setConfig(K.BILLING_ACC_WRITE, false, 'test'); }
-  catch (e: any) { msg = String(e?.message ?? e); }
-  expect(msg).toMatch(/record usage nowhere/i);
+dbTest('an unrecognised mode is refused rather than coerced', async () => {
+  for (const bad of ['off', 'none', '', 'DUAL', true, 0]) {
+    let msg = '';
+    try { await setConfig(K.BILLING_WRITE_MODE, bad as any, 'test'); }
+    catch (e: any) { msg = String(e?.message ?? e); }
+    expect(msg, `mode ${JSON.stringify(bad)} must be refused`).toBeTruthy();
+  }
 });
 
-dbTest('turning rows off IS allowed once the accumulators are on', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
-  await setConfig(K.BILLING_EVENTS_WRITE, false, 'test');
-  const [row] = await pg!`SELECT value FROM app_config WHERE key = ${K.BILLING_EVENTS_WRITE}` as any[];
-  expect(row.value).toBe(false);
+dbTest('resetting the mode lands on the safe default, not on a dead state', async () => {
+  // The bypass that mattered: reset used to be able to produce both-off. Now the
+  // only thing reset can produce is 'events' — today's behaviour.
+  await setConfig(K.BILLING_WRITE_MODE, 'accumulators', 'test');
+  await resetConfig(K.BILLING_WRITE_MODE, 'test');
+  const { org, id } = await rig(200);
+  try {
+    await sampleUptime();
+    expect(await rowsFor(id), 'reset must fall back to writing rows').toBeGreaterThan(0);
+  } finally { await dropOrg(org); }
 });
 
 // ── the switch itself ──────────────────────────────────────────────────────
 
 dbTest('rows OFF: no billing_events row, but the watermark still advances', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
-  await setConfig(K.BILLING_EVENTS_WRITE, false, 'test');
+  await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
+  await setConfig(K.BILLING_WRITE_MODE, 'accumulators', 'test');
   const { org, id } = await rig();
   try {
     const before = await wmFor(id);
@@ -111,8 +121,8 @@ dbTest('rows OFF: the accumulators record exactly what the rows would have', asy
   // on and once with them off. The accumulator delta must be identical. Using
   // one sandbox matters: the flag is global, so two sandboxes sampled in one
   // cycle both see the same setting and prove nothing.
-  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
-  await setConfig(K.BILLING_EVENTS_WRITE, true, 'test');
+  await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
+  await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
   const { org, id } = await rig(120);
   try {
     const start = await wmFor(id);
@@ -126,7 +136,7 @@ dbTest('rows OFF: the accumulators record exactly what the rows would have', asy
     await pg!`UPDATE sandbox_billing_watermark
                  SET billed_through = now() - interval '120 seconds' WHERE sandbox_id = ${id}`;
     const rowsBefore = await rowsFor(id);
-    await setConfig(K.BILLING_EVENTS_WRITE, false, 'test');
+    await setConfig(K.BILLING_WRITE_MODE, 'accumulators', 'test');
     const mid = await wmFor(id);
     await sampleUptime();
     const withoutRows = await wmFor(id);
@@ -138,12 +148,14 @@ dbTest('rows OFF: the accumulators record exactly what the rows would have', asy
 });
 
 dbTest('rows OFF: the credit debit and the ledger row still happen', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
-  await setConfig(K.BILLING_EVENTS_WRITE, false, 'test');
-  await setConfig(K.BILLING_ENFORCED, true, 'test');
+  await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
+  await setConfig(K.BILLING_WRITE_MODE, 'accumulators', 'test');
   const { org, id } = await rig(200, { funded: true });
   try {
-    await sampleUptime();
+    // Enforcement is INJECTED and scoped to this org. Setting the global flag
+    // and calling sampleUptime() would debit every funded org in the database —
+    // this suite runs against a shared development rig.
+    await sampleUptime({ enforced: true, allowlist: [org] });
     expect(await rowsFor(id)).toBe(0);
     const led = Number((await pg!`SELECT COALESCE(-SUM(amount_micros),0)::bigint AS m FROM credit_ledger
                                    WHERE org_id = ${org} AND type='usage'`)[0].m);
@@ -156,8 +168,8 @@ dbTest('rows OFF: the credit debit and the ledger row still happen', async () =>
 });
 
 dbTest('rows OFF: the stop flush also writes no row but still settles', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
-  await setConfig(K.BILLING_EVENTS_WRITE, false, 'test');
+  await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
+  await setConfig(K.BILLING_WRITE_MODE, 'accumulators', 'test');
   const { org, id } = await rig(200);
   try {
     const before = await wmFor(id);

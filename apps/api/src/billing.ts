@@ -19,7 +19,7 @@ import { db } from './db/client';
 import { billingEvents, sandboxes } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
-import { cfgNumber, cfgBool, K } from './config';
+import { cfgNumber, cfgBool, billingSinks, K } from './config';
 import { useCredits } from './credits';
 import type { GateFlags } from './billingGate';
 import { evaluateSpendLimits } from './spendLimits';
@@ -415,7 +415,17 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
   const t0 = Date.now();
   const owed = new Map<string, { micros: number; boxes: number }>();
   let cursor = '';
-  let candidates = 0, written = 0, capped = 0, zeroSecs = 0, batches = 0, lost = 0, debited = 0;
+  // `metered` is what the meter produced; `persisted` is what actually reached
+  // billing_events. They diverge the moment write_mode stops writing rows, and
+  // conflating them would make the cutover log claim rows were still being
+  // written — which is precisely the metric an operator watches during it.
+  // ONE snapshot for the ENTIRE cycle. Resolving the mode more than once lets a
+  // legal transition be observed as two generations — an old accumulator answer
+  // and a new rows answer — and that interval advances the watermark while
+  // landing in neither sink.
+  const sinks = billingSinks();
+  const rowWrite = sinks.rows;
+  let candidates = 0, metered = 0, persisted = 0, capped = 0, zeroSecs = 0, batches = 0, lost = 0, debited = 0;
 
   for (; batches < SAMPLE_MAX_BATCHES; batches++) {
     // The LATERAL is this sandbox's billing anchor. HARD CONSTRAINT for any
@@ -517,12 +527,7 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
       // one bad scope lookup would otherwise defer the whole batch's metering.
       // Read once per batch, not per sandbox: a flag that changed mid-batch
       // would build a VALUES list whose arity disagrees with its column list.
-      const accWrite = cfgBool(K.BILLING_ACC_WRITE);
-      // THE KILL SWITCH. Skips ONLY the evidence INSERT. The claim, the
-      // accumulator increments riding it, the debit and the credit_ledger row
-      // are all untouched — those are what make metering correct, and none of
-      // them is what grows the table. Read once per batch, like accWrite.
-      const rowWrite = cfgBool(K.BILLING_EVENTS_WRITE);
+      const accWrite = sinks.accumulators;
       const enforced = new Map<string, boolean>();
       for (const orgId of new Set(claims.map((c) => c.orgId))) {
         enforced.set(orgId, await debitEnabledFor(orgId, flags));
@@ -535,6 +540,16 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
         // a stop / delete flush that ran in between) loses and its interval is
         // simply not written twice. Rows are inserted for the winners ONLY, and
         // the debit that pays for them commits with them.
+        // BELT AND BRACES. The enum makes "neither sink" unrepresentable, but
+        // this settlement is the last place that could notice, and the failure
+        // is silent and permanent: the watermark would advance past seconds
+        // recorded nowhere. Refuse the batch instead — the interval is simply
+        // billed next cycle.
+        if (!sinks.rows && !sinks.accumulators) {
+          console.error('[billing] refusing to settle: billing.write_mode records usage nowhere ' +
+                        `(mode=${sinks.mode}); the watermark is NOT advanced and this interval will be retried`);
+          break;
+        }
         await db.transaction(async (tx) => {
           // Build per sandbox so ONE unexpected literal defers ONE sandbox instead of
           // aborting the whole batch. lit() throws by design (it refuses to escape
@@ -707,7 +722,8 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
       if (claimedIds.length < claims.length) {
         lost += claims.length - claimedIds.length;
       }
-      written += pending.length;
+      metered += pending.length;
+      if (sinks.rows) persisted += pending.length;
       debited += batchDebited;   // committed, so it counts
       for (const [orgId, agg] of batchOwed) {
         const cur = owed.get(orgId) ?? { micros: 0, boxes: 0 };
@@ -733,7 +749,8 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
   // `lost` counts intervals another biller claimed first (a stop/delete flush, or a
   // second sampler during a failover window). Non-zero is normal and healthy; a
   // CLIMBING value means two samplers are running concurrently.
-  console.log(`[billing] sample cycle: candidates=${candidates} rows=${written} orgs=${owed.size} ` +
+  console.log(`[billing] sample cycle: candidates=${candidates} metered=${metered} persisted=${persisted} ` +
+    `mode=${sinks.mode} orgs=${owed.size} ` +
               `micros=${Math.round(totalMicros)} debited=${debited} capped=${capped} zeroSecs=${zeroSecs} ` +
               `lost=${lost} ms=${Date.now() - t0}`);
   if (candidates === 0) {
