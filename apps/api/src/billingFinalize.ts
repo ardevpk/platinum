@@ -196,6 +196,9 @@ export function buildRows(
 /** Insert rows, stamping every row with the SAME ts (the interval's end). */
 async function insertRows(tx: any, rows: BillRow[], ts: Date): Promise<void> {
   if (rows.length === 0) return;
+  // Same kill switch as the sampler. The caller has already claimed the interval
+  // and will still debit for it; only the evidence row is skipped.
+  if (!cfgBool(K.BILLING_EVENTS_WRITE)) return;
   await tx.insert(billingEvents).values(rows.map((r) => ({
     id: `bill_${ulid()}`,
     orgId: r.orgId,

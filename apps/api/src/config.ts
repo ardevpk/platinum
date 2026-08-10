@@ -386,6 +386,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // compute), matching a running+standby storage model. Until it's
   // flipped on, billing is cpu+ram only (the prior behavior), so this ships
   // with zero invoice impact and you enable it deliberately.
+  'flags.billing_events_write': { type: 'boolean', default: true, category: 'flags', description: 'Write the per-minute billing_events rows. ON = today (two immutable rows per running sandbox per minute, ~2,880 rows per sandbox per day). OFF = meter into the accumulators only; the 60s tick, the watermark compare-and-swap, the credit debit and the credit_ledger row are all unchanged, and only the evidence INSERT is skipped. REFUSES TO TURN OFF while flags.billing_accumulator_write is off, because that combination records usage NOWHERE. Turn the accumulator flag on first, confirm the counters agree with the rows, then turn this off.' },
   'flags.billing_accumulator_write': { type: 'boolean', default: false, category: 'flags', description: 'Dual-write metered usage into sandbox_billing_watermark accumulators and the billing_usage_period_* tables, alongside the per-minute billing_events rows. OFF = billing_events only (today). Purely additive: the same seconds are recorded twice, in the same transaction and under the same compare-and-swap, so the two can be reconciled before anything reads the new path. Turn this ON and leave it on for at least one full period before flipping flags.billing_accumulator_read.' },
   'flags.bill_storage': { type: 'boolean', default: false, category: 'flags', description: 'Meter sandbox disk (disk_gb) per GiB-hour for running AND stopped sandboxes. OFF = cpu+ram only (legacy). Flip on to charge for persisted disk, standby storage included.' },
   // ── per-org capacity limits (tiers). Defaults equal the legacy env caps, so
@@ -647,6 +648,7 @@ export const K = {
   COMPAT_DAYTONA_ENABLED: 'flags.compat_daytona_enabled',
   BILL_STORAGE:     'flags.bill_storage',
   BILLING_ACC_WRITE: 'flags.billing_accumulator_write',
+  BILLING_EVENTS_WRITE: 'flags.billing_events_write',
   ORG_MAX_INFLIGHT: 'limits.org_max_inflight',
   ORG_MAX_TEMPLATES:'limits.org_max_templates',
   ORG_MAX_TEMPLATE_SIZE_MB: 'limits.org_max_template_size_mb',
@@ -1056,11 +1058,42 @@ export function effectiveConfig() {
 }
 
 // Validated write. Throws on unknown key or out-of-bounds value (caller -> 400).
+/**
+ * Rules that span two keys, which a per-key validator cannot express.
+ *
+ * There is exactly one today, and it exists because the combination is silently
+ * catastrophic rather than loudly wrong: turning OFF billing_events_write while
+ * billing_accumulator_write is also off records metered usage in NO durable
+ * store at all. The 60s tick still runs, the watermark still advances past those
+ * seconds, and the evidence goes nowhere — so the interval is marked billed and
+ * can never be reconstructed. Every other misconfiguration in this file is
+ * recoverable by flipping it back; this one destroys the record as it goes.
+ *
+ * Enforced here rather than in a runbook because a runbook is not a mechanism.
+ */
+export function crossKeyValidationError(key: string, value: unknown): string | null {
+  if (key === K.BILLING_EVENTS_WRITE && value === false) {
+    if (!cfgBool(K.BILLING_ACC_WRITE)) {
+      return `${K.BILLING_ACC_WRITE} is off, so disabling the per-minute rows would record usage nowhere. ` +
+             `Turn ${K.BILLING_ACC_WRITE} on first, confirm the accumulators agree with billing_events, then retry.`;
+    }
+  }
+  if (key === K.BILLING_ACC_WRITE && value === false) {
+    if (!cfgBool(K.BILLING_EVENTS_WRITE)) {
+      return `${K.BILLING_EVENTS_WRITE} is off, so disabling the accumulators would record usage nowhere. ` +
+             `Turn ${K.BILLING_EVENTS_WRITE} back on first if you need to roll the accumulators back.`;
+    }
+  }
+  return null;
+}
+
 export async function setConfig(key: string, value: unknown, updatedBy: string): Promise<{ old: unknown; value: unknown }> {
   const def = REGISTRY[key];
   if (!def) throw new Error(`unknown config key: ${key}`);
   const why = configValidationError(def, value);
   if (why) throw new Error(`invalid value for ${key}: ${why}`);
+  const why2 = crossKeyValidationError(key, value);
+  if (why2) throw new Error(`refusing to set ${key}: ${why2}`);
   const old = cache.has(key) ? cache.get(key) : def.default;
   await db.insert(appConfig).values({ key, value: value as any, updatedBy, updatedAt: new Date() })
     .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
