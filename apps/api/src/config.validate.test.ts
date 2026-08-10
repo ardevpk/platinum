@@ -261,6 +261,11 @@ describe('the validation hook itself', () => {
       'billing.tier_eligibility_started_at',
       'billing.tier_ladder',
       'billing.tier_upgrade_mode',
+      // Closed enum. An unrecognised value must be refused at write time rather
+      // than coerced at read time: this key decides whether usage is metered at
+      // all, and a typo that silently fell back to a default would either meter
+      // nothing or meter everything.
+      'billing.write_mode',
       // The two limits blobs decide customer quotas and are admin-editable, so
       // they get the same write-time shape check the money keys have. Without
       // one, a typo fell through to the defaults and looked applied.
