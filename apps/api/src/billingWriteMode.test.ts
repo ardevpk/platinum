@@ -19,12 +19,46 @@ const read = (f: string) => readFileSync(join(import.meta.dir, f), 'utf8');
 const SAMPLER = read('billing.ts');
 const FINALIZE = read('billingFinalize.ts');
 
-test('each writer resolves the mode exactly once', () => {
-  for (const [name, src] of [['billing.ts', SAMPLER], ['billingFinalize.ts', FINALIZE]] as const) {
-    const calls = (src.match(/billingSinks\(\)/g) ?? []).length;
-    expect(calls, `${name} must call billingSinks() exactly once — ${calls} calls means one ` +
-      `settlement can observe two config generations`).toBe(1);
+// Scoped to the SETTLEMENT functions, not the whole file. The scheduler loop is
+// allowed — indeed required — to re-read the mode every cycle, which is how a
+// change takes effect without restarting the control plane. What must not happen
+// is one settlement resolving it twice and straddling a transition.
+function bodyOf(src: string, decl: string): string {
+  const i = src.indexOf(decl);
+  if (i < 0) return '';
+  // to the next top-level declaration
+  const rest = src.slice(i + decl.length);
+  const end = rest.search(/\n(export )?(async )?function |\nexport const /);
+  return rest.slice(0, end < 0 ? rest.length : end);
+}
+
+test('a settlement resolves the mode exactly once', () => {
+  const cases: Array<[string, string, string]> = [
+    ['billing.ts', SAMPLER, 'export async function sampleUptime'],
+    ['billingFinalize.ts', FINALIZE, 'export async function finalizeInterval'],
+  ];
+  for (const [name, src, decl] of cases) {
+    const body = bodyOf(src, decl);
+    expect(body.length, `${name}: ${decl} not found`).toBeGreaterThan(0);
+    const calls = (body.match(/billingSinks\(\)/g) ?? []).length;
+    expect(calls, `${name}: ${decl} calls billingSinks() ${calls} times — more than once means ` +
+      `one settlement can straddle a config change and land in neither sink`).toBe(1);
   }
+});
+
+test('metering is checked before anything is claimed or written', () => {
+  expect(/if \(!sinks\.metering\) return;/.test(SAMPLER),
+    'sampleUptime must bail before metering when the mode is disabled').toBe(true);
+  expect(/if \(!sinks\.metering\) return NONE;/.test(FINALIZE),
+    'finalizeInterval must settle nothing when the mode is disabled').toBe(true);
+});
+
+test('re-enabling from disabled re-anchors live watermarks', () => {
+  const CONFIG = read('config.ts');
+  expect(/old === 'disabled' && value !== 'disabled'/.test(CONFIG),
+    'setConfig must detect the disabled -> enabled transition').toBe(true);
+  expect(/UPDATE sandbox_billing_watermark[\s\S]{0,400}finalized_at IS NULL/.test(CONFIG),
+    're-anchoring must skip closed-out sandboxes, or a deleted box gets a fresh anchor').toBe(true);
 });
 
 test('insertRows takes the decision as a parameter, never reads config', () => {

@@ -361,6 +361,11 @@ export async function finalizeInterval(args: {
     // the config — an old accumulator answer and a new rows answer — and that
     // interval advances the watermark while landing in neither sink.
     const sinks = billingSinks();
+    // A stop or delete must not try to settle anything while metering is off.
+    // Returning NONE leaves the watermark untouched, which is exactly what the
+    // re-enable path relies on: it re-anchors every live sandbox to the moment
+    // billing came back, so a disabled period is never retro-billed.
+    if (!sinks.metering) return NONE;
     const accWrite = sinks.accumulators;
     const d = accWrite ? deltaFor(rows) : ZERO_DELTA;
     const accSet = accWrite ? sql`
