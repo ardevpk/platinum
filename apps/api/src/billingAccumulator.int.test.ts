@@ -47,7 +47,7 @@ async function dropOrg(orgId: string) {
 
 afterAll(async () => {
   if (!pg) return;
-  await resetConfig(K.BILLING_ACC_WRITE, 'test');
+  await resetConfig(K.BILLING_WRITE_MODE, 'test');
   await dropOrg(ORG);
   await pg.end();
 });
@@ -59,7 +59,7 @@ afterAll(async () => {
 // test fails, which is the case that would otherwise leave it latched on.
 afterEach(async () => {
   if (!pg) return;
-  await resetConfig(K.BILLING_ACC_WRITE, 'test').catch(() => {});
+  await resetConfig(K.BILLING_WRITE_MODE, 'test').catch(() => {});
   await resetConfig(K.BILL_STORAGE, 'test').catch(() => {});
   await resetConfig(K.BILLING_ENFORCED, 'test').catch(() => {});
 });
@@ -93,7 +93,7 @@ const fromRows = async (id: string) => (await pg!`
 // ── the safety property ────────────────────────────────────────────────────
 
 dbTest('flag OFF: not one accumulator column moves', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, false, 'test');
+  await setConfig(K.BILLING_WRITE_MODE, 'events', 'test');
   const id = await seed(120);
   await sampleUptime();
   const w = await wm(id);
@@ -110,7 +110,7 @@ dbTest('flag OFF: not one accumulator column moves', async () => {
 // ── the reconciliation ─────────────────────────────────────────────────────
 
 dbTest('flag ON: lifetime accumulators equal SUM(billing_events) exactly', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
+  await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
   const id = await seed(120);
   await sampleUptime();
   const [w, r] = [await wm(id), await fromRows(id)];
@@ -122,7 +122,7 @@ dbTest('flag ON: lifetime accumulators equal SUM(billing_events) exactly', async
 });
 
 dbTest('identity is stamped from the rows, and never overwritten afterwards', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
+  await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
   const id = await seed(120);
   await sampleUptime();
   const first = await wm(id);
@@ -137,7 +137,7 @@ dbTest('identity is stamped from the rows, and never overwritten afterwards', as
 });
 
 dbTest('accumulators stay equal across MANY settlements, not just the first', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
+  await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
   const id = await seed(120);
   for (let i = 0; i < 5; i++) {
     await sampleUptime();
@@ -153,7 +153,7 @@ dbTest('accumulators stay equal across MANY settlements, not just the first', as
 });
 
 dbTest('the org period accrual equals the money in billing_events', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
+  await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
   const org = await makeOrg(pg!);
   const tpl = await makeTemplate(pg!);
   const ids: string[] = [];
@@ -186,7 +186,7 @@ dbTest('the org period accrual equals the money in billing_events', async () => 
 // nothing. This is the property that makes `+=` safe under concurrency: the
 // increment rides the same claim as the insert, so losing the claim skips both.
 dbTest('a settlement that loses the claim increments nothing', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
+  await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
   const id = await seed(120);
   await sampleUptime();
   const before = await wm(id);
@@ -199,7 +199,7 @@ dbTest('a settlement that loses the claim increments nothing', async () => {
 });
 
 dbTest('a finalized sandbox never accrues again', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
+  await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
   const id = await seed(120);
   await sampleUptime();
   const before = await wm(id);
@@ -238,7 +238,7 @@ dbTest('the non-negative constraint actually holds', async () => {
 // to be called directly.
 
 dbTest('flag ON: the stop flush accrues (this SQL must actually parse)', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
+  await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
   const id = await seed(120);
   const [sbx] = await pg!`SELECT org_id, cpu, ram_mb, disk_gb FROM sandboxes WHERE id = ${id}` as any[];
   const before = await wm(id);
@@ -258,7 +258,7 @@ dbTest('flag ON: the stop flush accrues (this SQL must actually parse)', async (
 });
 
 dbTest('flag ON: the terminal flush accrues AND stamps finalized_at', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
+  await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
   const id = await seed(120);
   const [sbx] = await pg!`SELECT org_id, cpu, ram_mb, disk_gb FROM sandboxes WHERE id = ${id}` as any[];
   await finalizeInterval({
@@ -276,7 +276,7 @@ dbTest('flag ON: the terminal flush accrues AND stamps finalized_at', async () =
 });
 
 dbTest('flag OFF: the flush path is byte-for-byte the old behaviour', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, false, 'test');
+  await setConfig(K.BILLING_WRITE_MODE, 'events', 'test');
   const id = await seed(120);
   const [sbx] = await pg!`SELECT org_id, cpu, ram_mb, disk_gb FROM sandboxes WHERE id = ${id}` as any[];
   await finalizeInterval({
@@ -299,7 +299,7 @@ dbTest('flag OFF: the flush path is byte-for-byte the old behaviour', async () =
 // behind a condition no test can create, which production satisfies instantly.
 
 dbTest('per-USER period rows are written (production always has created_by)', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
+  await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
   const org = await makeOrg(pg!);
   const tpl = await makeTemplate(pg!);
   const USER = 'usr_acc_probe';
@@ -322,7 +322,7 @@ dbTest('per-USER period rows are written (production always has created_by)', as
 });
 
 dbTest('storage accumulation reconciles for real, not vacuously', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
+  await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
   await setConfig(K.BILL_STORAGE, true, 'test');
   const org = await makeOrg(pg!);
   const tpl = await makeTemplate(pg!);
@@ -373,7 +373,7 @@ const debitedOf = async (org: string) => {
 };
 
 dbTest('enforced FLUSH: debited_micros equals the credit_ledger usage total', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
+  await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
   const org = await makeOrg(pg!);
   const tpl = await makeTemplate(pg!);
   await makeCreditAccount(pg!, org, 100_000_000);          // funded, so the debit lands
@@ -394,7 +394,7 @@ dbTest('enforced FLUSH: debited_micros equals the credit_ledger usage total', as
 });
 
 dbTest('enforced SAMPLER: debited_micros equals the credit_ledger usage total', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
+  await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
   await setConfig(K.BILLING_ENFORCED, true, 'test');
   const org = await makeOrg(pg!);
   const tpl = await makeTemplate(pg!);
@@ -413,7 +413,7 @@ dbTest('enforced SAMPLER: debited_micros equals the credit_ledger usage total', 
 // Both writers together, one org: the case where a single missing UPDATE is
 // invisible because the other writer's number looks plausible on its own.
 dbTest('enforced SAMPLER + FLUSH on one org still reconciles exactly', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
+  await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
   await setConfig(K.BILLING_ENFORCED, true, 'test');
   const org = await makeOrg(pg!);
   const tpl = await makeTemplate(pg!);
@@ -496,7 +496,7 @@ dbTest('the CAS predicate rejects a stale open_ver', async () => {
 // The other direction: an unmoved bucket must NOT block a legitimate settlement.
 // A fence that rejects everything is indistinguishable from a broken query.
 dbTest('an unchanged staged bucket does not block the next settlement', async () => {
-  await setConfig(K.BILLING_ACC_WRITE, true, 'test');
+  await setConfig(K.BILLING_WRITE_MODE, 'dual', 'test');
   const id = await seed(120);
   await sampleUptime();
   const first = await wm(id);
