@@ -38,7 +38,7 @@ import { db } from './db/client';
 import { billingEvents } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
-import { cfgNumber, cfgBool, K } from './config';
+import { cfgNumber, cfgBool, billingSinks, K } from './config';
 import { useCredits } from './credits';
 import { deltaFor, periodDeltas, periodStartMs, ZERO_DELTA } from './billingAccumulator';
 import { billingEnforcedFor, type GateFlags } from './billingGate';
@@ -194,11 +194,11 @@ export function buildRows(
 }
 
 /** Insert rows, stamping every row with the SAME ts (the interval's end). */
-async function insertRows(tx: any, rows: BillRow[], ts: Date): Promise<void> {
+async function insertRows(tx: any, rows: BillRow[], ts: Date, rowWrite: boolean): Promise<void> {
   if (rows.length === 0) return;
-  // Same kill switch as the sampler. The caller has already claimed the interval
-  // and will still debit for it; only the evidence row is skipped.
-  if (!cfgBool(K.BILLING_EVENTS_WRITE)) return;
+  // The caller resolved the mode ONCE and passes it in. This function must never
+  // consult the config itself — that is the two-generation hazard.
+  if (!rowWrite) return;
   await tx.insert(billingEvents).values(rows.map((r) => ({
     id: `bill_${ulid()}`,
     orgId: r.orgId,
@@ -356,7 +356,12 @@ export async function finalizeInterval(args: {
     // the accumulators never saw, and the two representations would silently
     // diverge the first time any sandbox stopped — which is every sandbox.
     const rows = buildRows(spec, { computeSecs, storageSecs, prices });
-    const accWrite = cfgBool(K.BILLING_ACC_WRITE);
+    // ONE snapshot, threaded into insertRows below. Re-reading the mode inside
+    // insertRows lets a single settlement observe two different generations of
+    // the config — an old accumulator answer and a new rows answer — and that
+    // interval advances the watermark while landing in neither sink.
+    const sinks = billingSinks();
+    const accWrite = sinks.accumulators;
     const d = accWrite ? deltaFor(rows) : ZERO_DELTA;
     const accSet = accWrite ? sql`
              org_id     = COALESCE(org_id, ${spec.orgId}),
@@ -389,7 +394,7 @@ export async function finalizeInterval(args: {
     // the debit update. ISO text plus an explicit cast: a Date bound through
     // this path is handed to the driver as a value it will not serialise.
     const period = new Date(periodStartMs(endAt.getTime())).toISOString();
-    await insertRows(tx, rows, endAt);
+    await insertRows(tx, rows, endAt, sinks.rows);
     const micros = rows.reduce((s, r) => s + r.micros, 0);
 
     // Period accrual, same transaction, winners only (we hold the claim).
