@@ -19,7 +19,7 @@ import { db } from './db/client';
 import { billingEvents, sandboxes } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
-import { cfgNumber, cfgBool, K } from './config';
+import { cfgNumber, cfgBool, billingSinks, K } from './config';
 import { useCredits } from './credits';
 import type { GateFlags } from './billingGate';
 import { evaluateSpendLimits } from './spendLimits';
@@ -103,10 +103,21 @@ export function startSpendLimitRefresher(
 export function startBillingSampler(): void {
   if (started) return;
   started = true;
-  console.log('[billing] uptime sampler starting (cycle=60s)');
+  const boot = billingSinks();
+  console.log(boot.metering
+    ? `[billing] uptime sampler starting (cycle=60s, mode=${boot.mode})`
+    : `[billing] uptime sampler NOT metering (mode=${boot.mode}) — no watermarks, no debits, no rows. ` +
+      `Purchases, top-ups and balance notifications still run.`);
   (async () => {
     while (true) {
-      try { await sampleUptime(); } catch (e: any) { console.warn(`[billing] sample err: ${e.message}`); }
+      // Metering (uptime sampling and the spend-limit scans that read its rows)
+      // is skipped wholesale in `disabled`. Purchases, top-ups and balance
+      // notifications are NOT metering — they move real money in and must keep
+      // running regardless.
+      const metering = billingSinks().metering;
+      if (metering) {
+        try { await sampleUptime(); } catch (e: any) { console.warn(`[billing] sample err: ${e.message}`); }
+      }
       try { await sampleHostSpend(); } catch (e: any) { console.warn(`[billing] host-spend err: ${e.message}`); }
       // Auto top-up runs immediately after this cycle's debits and BEFORE the
       // notification sweep. Ordering is load-bearing: a balance that just crossed
@@ -117,8 +128,13 @@ export function startBillingSampler(): void {
       try { await sweepAutoTopups(); } catch (e: any) { console.warn(`[billing] auto-topup err: ${e.message}`); }
       // Spend-limit sweep runs AFTER uptime sampling so it sees this cycle's
       // fresh usage rows when deciding whether an org has crossed its limit.
-      try { await evaluateSpendLimits(); } catch (e: any) { console.warn(`[billing] spend-limit err: ${e.message}`); }
-      try { await evaluateUserSpendLimits(); } catch (e: any) { console.warn(`[billing] user-spend-limit err: ${e.message}`); }
+      if (metering) {
+        // Both of these aggregate billing_events over a month, per limited org.
+        // With metering off there is nothing new to find, and running them is
+        // the read amplification this whole effort exists to remove.
+        try { await evaluateSpendLimits(); } catch (e: any) { console.warn(`[billing] spend-limit err: ${e.message}`); }
+        try { await evaluateUserSpendLimits(); } catch (e: any) { console.warn(`[billing] user-spend-limit err: ${e.message}`); }
+      }
       // Balance notifications last: they read the balance AFTER debits and after
       // any successful top-up, so the state they report is the state the customer
       // would see in the dashboard. Edge-triggered and deduped in
@@ -415,7 +431,22 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
   const t0 = Date.now();
   const owed = new Map<string, { micros: number; boxes: number }>();
   let cursor = '';
-  let candidates = 0, written = 0, capped = 0, zeroSecs = 0, batches = 0, lost = 0, debited = 0;
+  // `metered` is what the meter produced; `persisted` is what actually reached
+  // billing_events. They diverge the moment write_mode stops writing rows, and
+  // conflating them would make the cutover log claim rows were still being
+  // written — which is precisely the metric an operator watches during it.
+  // ONE snapshot for the ENTIRE cycle. Resolving the mode more than once lets a
+  // legal transition be observed as two generations — an old accumulator answer
+  // and a new rows answer — and that interval advances the watermark while
+  // landing in neither sink.
+  const sinks = billingSinks();
+  // NO METERING AT ALL. Not "meter but do not persist" — nothing runs: no
+  // watermark moves, no credit is debited, no row is written. While billing is
+  // not live, a per-minute accounting loop over usage nobody is charged for is
+  // pure cost, and every second it runs is a row it has to justify later.
+  if (!sinks.metering) return;
+  const rowWrite = sinks.rows;
+  let candidates = 0, metered = 0, persisted = 0, capped = 0, zeroSecs = 0, batches = 0, lost = 0, debited = 0;
 
   for (; batches < SAMPLE_MAX_BATCHES; batches++) {
     // The LATERAL is this sandbox's billing anchor. HARD CONSTRAINT for any
@@ -517,7 +548,7 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
       // one bad scope lookup would otherwise defer the whole batch's metering.
       // Read once per batch, not per sandbox: a flag that changed mid-batch
       // would build a VALUES list whose arity disagrees with its column list.
-      const accWrite = cfgBool(K.BILLING_ACC_WRITE);
+      const accWrite = sinks.accumulators;
       const enforced = new Map<string, boolean>();
       for (const orgId of new Set(claims.map((c) => c.orgId))) {
         enforced.set(orgId, await debitEnabledFor(orgId, flags));
@@ -530,6 +561,16 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
         // a stop / delete flush that ran in between) loses and its interval is
         // simply not written twice. Rows are inserted for the winners ONLY, and
         // the debit that pays for them commits with them.
+        // BELT AND BRACES. The enum makes "neither sink" unrepresentable, but
+        // this settlement is the last place that could notice, and the failure
+        // is silent and permanent: the watermark would advance past seconds
+        // recorded nowhere. Refuse the batch instead — the interval is simply
+        // billed next cycle.
+        if (!sinks.rows && !sinks.accumulators) {
+          console.error('[billing] refusing to settle: billing.write_mode records usage nowhere ' +
+                        `(mode=${sinks.mode}); the watermark is NOT advanced and this interval will be retried`);
+          break;
+        }
         await db.transaction(async (tx) => {
           // Build per sandbox so ONE unexpected literal defers ONE sandbox instead of
           // aborting the whole batch. lit() throws by design (it refuses to escape
@@ -605,7 +646,7 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
           const toWrite: SampleRow[] = [];
           for (const id of winners) toWrite.push(...(rowsBySandbox.get(id) ?? []));
           if (toWrite.length === 0) return;
-          await tx.insert(billingEvents).values(toWrite.map((r) => ({
+          if (rowWrite) await tx.insert(billingEvents).values(toWrite.map((r) => ({
             id: `bill_${ulid()}`,
             orgId: r.orgId,
             sandboxId: r.sandboxId,
@@ -702,7 +743,8 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
       if (claimedIds.length < claims.length) {
         lost += claims.length - claimedIds.length;
       }
-      written += pending.length;
+      metered += pending.length;
+      if (sinks.rows) persisted += pending.length;
       debited += batchDebited;   // committed, so it counts
       for (const [orgId, agg] of batchOwed) {
         const cur = owed.get(orgId) ?? { micros: 0, boxes: 0 };
@@ -728,7 +770,8 @@ export async function sampleUptime(flags?: GateFlags): Promise<void> {
   // `lost` counts intervals another biller claimed first (a stop/delete flush, or a
   // second sampler during a failover window). Non-zero is normal and healthy; a
   // CLIMBING value means two samplers are running concurrently.
-  console.log(`[billing] sample cycle: candidates=${candidates} rows=${written} orgs=${owed.size} ` +
+  console.log(`[billing] sample cycle: candidates=${candidates} metered=${metered} persisted=${persisted} ` +
+    `mode=${sinks.mode} orgs=${owed.size} ` +
               `micros=${Math.round(totalMicros)} debited=${debited} capped=${capped} zeroSecs=${zeroSecs} ` +
               `lost=${lost} ms=${Date.now() - t0}`);
   if (candidates === 0) {
