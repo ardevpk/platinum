@@ -144,21 +144,47 @@ var chHasPrefaultLog = sync.OnceValue(func() bool {
 //
 //	CP visibility_timeout_s  >  the budget computed here, for every ramMb
 //
-// So LOWERING PT_PREFAULT_WAIT_MAX_S is always safe — the host simply gives up
-// sooner than the CP is willing to wait. RAISING it above 900 s REOPENS the bug,
-// because the CP computes its deadline from the compiled-in ceiling and cannot
-// learn a value set only in this process's environment. A CP-side test reads
-// this function and fails if the constants below drift out of sync with it.
+// That invariant is held by CONSTRUCTION, not by documentation.
+// PT_PREFAULT_WAIT_MAX_S can only ever LOWER the ceiling — lowering is safe, the
+// host simply gives up sooner than the CP is willing to wait — and a value above
+// prefaultCeilingMax is clamped with a log line rather than honoured, because the
+// CP computes its deadline from the compiled-in ceiling and cannot learn a value
+// set only in this process's environment. A CP-side test reads this function and
+// fails if the constants below drift out of sync with it.
 //
 // ramMb <= 0 means the size is unknown (a vmEntry rebuilt by recovery from a
 // stop-meta that predates the cpu/ram fields). Unknown gets the CEILING, never
 // the floor: guessing small is the guess that discards RAM.
+
+// prefaultCeilingMax is the longest this gate may EVER wait, and it is a shared
+// constant with the control plane rather than a local tuning choice: apps/api's
+// PREFAULT_HOST_CEILING_S is the same number, and hostCommandPolicy.stopVisibility
+// .test.ts reads this file to fail if the two drift. PT_PREFAULT_WAIT_MAX_S can
+// lower it and cannot raise it — see prefaultWaitBudget.
+const prefaultCeilingMax = 900 * time.Second
+
 func prefaultWaitBudget(ramMb int) time.Duration {
-	ceiling := 900 * time.Second
+	ceiling := prefaultCeilingMax
 	if v := os.Getenv("PT_PREFAULT_WAIT_MAX_S"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			ceiling = time.Duration(n) * time.Second
 		}
+	}
+	// CLAMPED, not merely documented. The control plane derives its stop deadline
+	// from prefaultCeilingMax compiled in at BOTH ends and has no way to learn a
+	// value that exists only in this process's environment, so a ceiling above it
+	// would put the host back outside the CP's patience — which is precisely the
+	// reap-as-crash / drop-completion / double-stop bug this budget was introduced
+	// to close. An operator turning a knob must not be able to reintroduce a
+	// data-loss bug, so the knob is one-directional: it can lower the ceiling
+	// (always safe — the host just gives up before the CP would) and cannot raise
+	// it. Raising the real ceiling means changing prefaultCeilingMax here AND
+	// PREFAULT_HOST_CEILING_S in apps/api/src/hostCommandPolicy.ts, which the
+	// drift test holds together.
+	if ceiling > prefaultCeilingMax {
+		log.Printf("[host-agent] PT_PREFAULT_WAIT_MAX_S=%s exceeds the %s ceiling the control plane compiles in — clamping to %s (raising it would make the CP reap a healthy stop as a host crash)",
+			os.Getenv("PT_PREFAULT_WAIT_MAX_S"), prefaultCeilingMax, prefaultCeilingMax)
+		ceiling = prefaultCeilingMax
 	}
 	if ramMb <= 0 {
 		return ceiling
@@ -221,6 +247,14 @@ func reportPrefaultRAMLoss(sandboxID string, ramMb int, budget, waited time.Dura
 			captureErr(fmt.Errorf("cloud-hypervisor at %s has no background-prefault marker: every stop of a resumed sandbox on this host discards guest RAM", chBinary),
 				"prefault-gate", map[string]string{"host": hostID, "ch": chBinary, "cause": "unpatched-ch"})
 		})
+		// The alert de-dupes, the per-sandbox record does NOT. The operator only
+		// needs telling once that this host's CH is unpatched, but each sandbox
+		// that lost its RAM is a separate thing that happened to a separate user,
+		// and the one asking "why did my processes die?" is asking about their own
+		// box — so every occurrence gets its own event on its own timeline.
+		if perr := postPrefaultRAMDiscarded(sandboxID, ramMb, 0, 0, "unpatched-ch"); perr != nil {
+			log.Printf("[host-agent] sandbox %s: could not report the discarded guest RAM: %v", sandboxID, perr)
+		}
 		return
 	}
 	log.Printf("[host-agent] sandbox %s: DATA LOSS — guest RAM discarded on stop. UFFD prefault unconfirmed after %s (budget %s for %d MB of guest RAM); the next start cold-boots and every process in the guest is gone.",
@@ -234,6 +268,11 @@ func reportPrefaultRAMLoss(sandboxID string, ramMb int, budget, waited time.Dura
 			"budget":  budget.String(),
 			"cause":   "prefault-timeout",
 		})
+	// captureErr reaches the operator; this reaches the sandbox's own timeline,
+	// which is the only surface the person whose processes just vanished can see.
+	if perr := postPrefaultRAMDiscarded(sandboxID, ramMb, int(budget.Seconds()), int(waited.Seconds()), "prefault-timeout"); perr != nil {
+		log.Printf("[host-agent] sandbox %s: could not report the discarded guest RAM: %v", sandboxID, perr)
+	}
 }
 
 type stopSnapMeta struct {

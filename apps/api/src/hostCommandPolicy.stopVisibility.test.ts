@@ -220,21 +220,31 @@ describe('the host formula this test mirrors has not moved', () => {
     const body = fn.slice(0, fn.indexOf('\n}'));
     expect(body).toContain('45*time.Second');
     expect(body).toContain('30*time.Second/1024');
-    expect(body).toContain('900 * time.Second');
+    // The ceiling lives in a named constant now, so assert on that declaration
+    // rather than on a literal inside the function.
+    expect(src).toContain(`const prefaultCeilingMax = ${PREFAULT_HOST_CEILING_S} * time.Second`);
+    expect(body).toContain('ceiling := prefaultCeilingMax');
     // Unknown size returns the ceiling, not the floor — the CP mirrors this.
     expect(body).toContain('if ramMb <= 0 {');
     expect(body).toContain('return ceiling');
   });
 
-  test('the operator knob that can break the invariant is still named', () => {
-    // PT_PREFAULT_WAIT_MAX_S raises or lowers the host ceiling at runtime. Lowering
-    // is safe; raising it above PREFAULT_HOST_CEILING_S reopens the bug, because the
-    // CP cannot learn the new value. Both files have to keep saying so.
+  test('the operator knob CANNOT raise the host above the CP ceiling', () => {
+    // The invariant used to rest on a comment telling operators not to raise
+    // PT_PREFAULT_WAIT_MAX_S past the ceiling. A knob that can reintroduce a
+    // data-loss bug when turned the wrong way is not a knob, so the host clamps
+    // it. Lowering must still work — that direction is always safe, since the
+    // host then gives up before the CP would ever reap it.
     const src = readFileSync(PAUSE_GO, 'utf8');
-    expect(src).toContain('PT_PREFAULT_WAIT_MAX_S');
+    const fn = src.slice(src.indexOf('func prefaultWaitBudget('));
+    const body = fn.slice(0, fn.indexOf('\n}'));
+    expect(body).toContain('PT_PREFAULT_WAIT_MAX_S');
+    expect(body, 'the override must be clamped to the compiled-in ceiling, not merely documented')
+      .toContain('if ceiling > prefaultCeilingMax {');
+    expect(body).toContain('ceiling = prefaultCeilingMax');
+    // Each end names the other file, so a reader of either finds the pair.
     const cp = readFileSync(join(import.meta.dir, 'hostCommandPolicy.ts'), 'utf8');
     expect(cp).toContain('PT_PREFAULT_WAIT_MAX_S');
-    // …and each end names the other file, so a reader of either finds the pair.
     expect(cp).toContain('hosts/host-agent/cmd/host-agent/pause.go');
     expect(src).toContain('apps/api/src/hostCommandPolicy.ts');
   });
