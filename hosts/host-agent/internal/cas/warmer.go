@@ -25,12 +25,9 @@ import (
 // Design notes:
 //
 //  - Single goroutine, parallelism 2 per chunk-fetch. Spawns get
-//    defaultFetchParallelism (manifest.go) and share the process-wide
-//    fetchInflight budget; the warmer is INTENTIONALLY orders of magnitude
-//    below both, and stays OUTSIDE that budget on purpose — two in-flight GETs
-//    is already less than the rounding error on a spawn's fan-out, and putting
-//    them in the queue would let background work take turns ahead of a user's
-//    cold start. The throttle callback is what actually yields to spawns.
+//    defaultParallelism (manifest.go). The warmer is INTENTIONALLY orders of
+//    magnitude below that so a spawn burst can keep S3 capacity to itself.
+//    The throttle callback is what actually yields to spawns.
 //
 //  - CPU-throttled. The Warmer.shouldThrottle callback returns true when
 //    the host is busy serving real work; the warmer pauses 5 s and re-checks.

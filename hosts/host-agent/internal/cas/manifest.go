@@ -40,11 +40,7 @@ import (
 // Read once at package init from PT_CAS_PARALLELISM. The value drives:
 //   - ChunkAndUpload's default if UploadOptions.Parallelism is zero
 //   - hostInflight, the host-wide PUT budget (upload.go)
-//
-// It no longer sets the READ side's default — see defaultFetchParallelism,
-// which measured differently on the same host against the same endpoint. It
-// still OVERRIDES the read side when set, so a host deliberately throttled
-// down stays throttled down.
+//   - Materializer's m.parallel default in NewMaterializer
 //
 // Scaling history:
 //
@@ -67,47 +63,6 @@ var defaultParallelism = func() int {
 // DefaultParallelism is exposed for tests + callers that want the same
 // value the package itself uses.
 func DefaultParallelism() int { return defaultParallelism }
-
-// maxParallelism is the hard ceiling both knobs clamp to. See defaultParallelism
-// for the connection-churn half of the argument and defaultFetchParallelism for
-// the disk-throughput half — above 256 the bytes arrive faster than the host can
-// write them, so extra in-flight GETs only queue in front of the pwrite.
-const maxParallelism = 256
-
-// defaultFetchParallelism is the per-materialize in-flight GET count. It is
-// SEPARATE from defaultParallelism because the read side and the write side
-// measured differently against the same endpoint from the same host, and 64 was
-// never a read-side number — it was inherited from the upload tuning.
-//
-// Measured on a 20 GiB / 20480-chunk template, cold local cache:
-//
-//	par=16    ~50 MB/s
-//	par=64    138-264 MB/s
-//	par=256   824 MB/s     — cold end-to-end 56.4 s → 38.0 s (-33 %)
-//
-// The shape is Little's law rather than anything subtle: a 1 MiB chunk GET costs
-// ~200 ms of which ~76-80 % is pure wait, so aggregate throughput tracks
-// in-flight × 1 MiB / 200 ms and only bends as some other resource saturates.
-// At 256 that other resource is already in view — the host sustains 300-400 MB/s
-// of disk write (1.9 GB/s burst only), so the pwrite side is the next limit, not
-// the network. That is why 256 is both the default and the ceiling.
-//
-// This is the PER-CALL number. It is not what bounds the host: concurrent
-// materializes would multiply it, so fetchInflight (materialize.go) caps the sum
-// across every call in the process. One materialize alone still gets the full
-// 256 and behaves exactly as measured above.
-//
-// PT_CAS_PARALLELISM still overrides. OPERATOR NOTE: setting it at all now caps
-// the read side BELOW this default — a host still carrying PT_CAS_PARALLELISM=64
-// from the upload-era tuning keeps 64 and does not get the measurement above.
-var defaultFetchParallelism = func() int {
-	if v := os.Getenv("PT_CAS_PARALLELISM"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= maxParallelism {
-			return n
-		}
-	}
-	return maxParallelism
-}()
 
 // ChunkSize is the fixed chunk granularity. 1 MiB is the sweet spot for
 // S3 range GETs (HTTP round-trip amortized over enough bytes) and aligns

@@ -68,52 +68,6 @@ func sleepBackoff(ctx context.Context, attempt int) error {
 	}
 }
 
-// globalFetchInflight sizes fetchInflight below. PT_CAS_GLOBAL_INFLIGHT
-// overrides; out-of-range values are ignored rather than clamped, because a
-// typo'd budget that silently becomes 1 would look exactly like a hung host.
-func globalFetchInflight() int {
-	if v := os.Getenv("PT_CAS_GLOBAL_INFLIGHT"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 4*maxParallelism {
-			log.Printf("[cas] global fetch budget = %d (from PT_CAS_GLOBAL_INFLIGHT)", n)
-			return n
-		}
-		log.Printf("[cas] ignoring PT_CAS_GLOBAL_INFLIGHT=%q (want 1..%d) — using %d", v, 4*maxParallelism, maxParallelism)
-	}
-	return maxParallelism
-}
-
-// fetchInflight bounds chunk fetches IN FLIGHT ACROSS THE WHOLE PROCESS, not per
-// materialize. It is the read-side twin of upload.go's hostInflight and it exists
-// for the same reason that one does: the per-call knob bounds ONE call, and
-// nothing bounds the number of calls.
-//
-// defaultFetchParallelism (256) is a per-materialize number. Concurrent
-// materializes multiply it — a host that takes a burst of spawns across four
-// distinct templates would ask for 4 × 256 = 1024 simultaneous GETs, each holding
-// a fresh minio TCP connection and a 1 MiB buffer. That is the 2026-07-29 upload
-// storm (nine × 64 = ~576 PUTs, every one of them starving into its 60 s per-try
-// deadline) with the arrow reversed, and raising the per-call default from 64 to
-// 256 without this cap would be walking straight into it.
-//
-// Capping the NUMBER OF MATERIALIZES would be the wrong lever, exactly as it was
-// for uploads: they are independent templates and serialising them makes three
-// spawns wait on one. The contended resources are in-flight requests and resident
-// buffers, so those are what is bounded.
-//
-// WORST-CASE RESIDENT BYTES, which is the other half of why the slot is held
-// where it is (see doMaterialize): a slot is taken only by a goroutine that is
-// about to hold chunk bytes, and released only once those bytes are placed. So
-// the ceiling is cap(fetchInflight) × per-chunk bytes:
-//
-//	v1 (raw, PT_CAS_COMPRESS off — what the fleet runs): decodeChunk returns the
-//	   transport slice itself, so one 1 MiB allocation → 256 MiB.
-//	v2 (zstd): the compressed blob plus a freshly allocated raw chunk, and
-//	   encodeChunk's worst case is magic+raw, so ≤ ~2 MiB → ~512 MiB.
-//
-// Goroutines blocked WAITING on a slot hold nothing: the buffer is allocated by
-// the S3 read that happens after the slot is granted.
-var fetchInflight = make(chan struct{}, globalFetchInflight())
-
 // LocalChunkDir is where chunks live on each host's disk. Multiple
 // templates referencing the same SHA share one file here — that's the
 // per-host dedup win. The directory is created by infra/01-bootstrap.sh
@@ -255,9 +209,9 @@ func primeLocalCache(sha string, data []byte) {
 
 // MaterializeOptions tweaks materialize behaviour. Zero values give defaults.
 type MaterializeOptions struct {
-	// Parallelism is the max in-flight S3 GETs for ONE call. Zero means
-	// defaultFetchParallelism. Raising it past the process-wide fetchInflight
-	// budget buys nothing — the extra goroutines just queue there.
+	// Parallelism is the max in-flight S3 GETs. Same trade-off as the
+	// uploader: higher fills the pipe faster but each GET holds a minio
+	// HTTP connection.
 	Parallelism int
 }
 
@@ -294,16 +248,13 @@ type materializeJob struct {
 
 // NewMaterializer wires the fetch side to an S3 client. The returned
 // Materializer is safe for concurrent use across many spawn goroutines.
-// Per-call parallelism is defaultFetchParallelism (256, or PT_CAS_PARALLELISM
-// when the operator has pinned one); the sum across concurrent calls is bounded
-// separately by fetchInflight, so building several Materializers does not
-// multiply the host's budget.
+// Parallelism comes from PT_CAS_PARALLELISM (default 64, see manifest.go).
 func NewMaterializer(mc *minio.Client, bucket, prefix string) *Materializer {
 	return &Materializer{
 		mc:       mc,
 		bucket:   bucket,
 		prefix:   prefix,
-		parallel: defaultFetchParallelism,
+		parallel: defaultParallelism,
 		inflight: make(map[string]*materializeJob),
 	}
 }
@@ -450,28 +401,6 @@ func (m *Materializer) MaterializeFrom(ctx context.Context, bucket, templateID, 
 
 	// Singleflight by templateID. A second caller arriving here while a
 	// first is in flight just waits.
-	//
-	// LOCK ORDERING vs the process-wide fetch budget, because getting this wrong
-	// is a fleet-wide wedge rather than a slow spawn. The rule is one-directional
-	// and holds by construction:
-	//
-	//	a goroutine holding a fetchInflight slot NEVER waits on the singleflight,
-	//	and a goroutine waiting on the singleflight NEVER holds a slot.
-	//
-	// Slots are taken only inside doMaterialize's per-chunk workers, and those
-	// workers never call back into Materialize/MaterializeFrom — so no slot
-	// holder can end up behind a leader that is itself waiting for slots. The
-	// follower path below reaches its wg.Wait() having acquired nothing, which is
-	// why the acquire must stay DOWN in the worker: hoisting it up here, to
-	// reserve capacity before entering the singleflight, would create exactly the
-	// cycle this note rules out — followers parked on the budget while the leader
-	// they are waiting for cannot get a slot to finish.
-	//
-	// m.mu is likewise never held across an acquire; it covers the map mutation
-	// and nothing else. And every wait in the chain is bounded — the budget
-	// acquire selects on ctx, followers time out (PT_CAS_MATERIALIZE_FOLLOWER_-
-	// TIMEOUT_S), and each held slot is released under a per-request deadline —
-	// so even a saturated budget degrades to slow, never to stuck.
 	//
 	// Bounded follower-wait: if the first caller wedges (S3 503 storm,
 	// network partition, or its own ctx with no deadline), an unbounded
@@ -639,25 +568,6 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 				cloned.Add(1)
 				return
 			}
-
-			// Past the clone fast path this chunk needs a full-size buffer and,
-			// on a cache miss, an S3 connection — so it takes a slot in the
-			// process-wide budget and holds it until the bytes are placed. That
-			// span is chosen to make the memory bound real: a slot is held for
-			// exactly as long as chunk bytes are resident, so cap(fetchInflight)
-			// × per-chunk bytes is the whole ceiling (see fetchInflight).
-			//
-			// The clone path deliberately does NOT take a slot. It moves extents,
-			// not bytes: no allocation, no request, nothing the budget protects.
-			// Gating it would make a warm materialize on a reflink filesystem
-			// queue behind a cold one for a resource it never consumes.
-			select {
-			case fetchInflight <- struct{}{}:
-			case <-ctx.Done():
-				firstErr.CompareAndSwap(nil, fmt.Errorf("chunk %d (%s): cancelled waiting on the host fetch budget: %w", idx, sha, ctx.Err()))
-				return
-			}
-			defer func() { <-fetchInflight }()
 
 			data, fromS3, err := m.fetchChunk(ctx, sha, expectedLen, chunkPrefix)
 			if err != nil {
