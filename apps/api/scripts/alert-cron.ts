@@ -124,6 +124,7 @@ export function readConfig(env: Record<string, string | undefined> = process.env
 export interface Metrics {
   stuckProvisioning: number;
   silentHosts: number;
+  cpSamplerStaleSec: number;
   /** ready-host population, for the all-silent-at-once discrimination above */
   readyHosts: number;
   queueBacklog: number;
@@ -242,6 +243,27 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     // "the control plane cannot see ANY of them", which are different incidents
     // with different responders — see the host_silent branch in evaluate().
     ['readyHosts', sql`SELECT count(*)::int AS n FROM hosts WHERE state = 'ready'`],
+    // THE CP-FROZE FINGERPRINT. On 2026-08-08 the control plane wedged at
+    // 19:02:34 and nothing paged for THIRTEEN MINUTES — a customer found it.
+    // Every host-side check stayed green because the HOSTS were fine; the thing
+    // that was broken was the CP itself, and nothing watched that.
+    //
+    // status_samples is written by the CP's own 1-minute sampler, so its age is
+    // a direct liveness signal for the process: if the CP cannot write, the
+    // number climbs. It caught the real incident exactly — the last sample was
+    // 19:02:34 and the next was 19:15:25.
+    //
+    // Deliberately measured in SECONDS from the newest row rather than a count,
+    // so the alert can say how long it has been dark. 0 when the table is empty
+    // (a fresh install has no samples yet and is not an incident).
+    //
+    // Honest about its blind spot: alert-cron runs on the same node, so this
+    // sees "CP wedged, box alive" — which IS the 2026-08-08 shape — but cannot
+    // report a node that is entirely gone. That case needs the off-box HTTP
+    // monitor; this closes the half that is closeable from here.
+    ['cpSamplerStaleSec', sql`SELECT COALESCE(EXTRACT(EPOCH FROM (now() - max(ts)))::int, 0) AS n
+        FROM status_samples`],
+
     ['queueBacklog', sql`SELECT count(*)::int AS n FROM host_commands
         WHERE status = 'pending' AND created_at < now() - make_interval(mins => ${cfg.queueBacklogMin})`],
     // Only NON-benign failures may page.
@@ -414,7 +436,17 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
           -- podman exiting 125 means it could not CREATE the build container at
           -- all — our host config, not their Dockerfile — which is exactly how
           -- the missing unqualified-search-registries surfaced the same day.
-          AND COALESCE(build_logs, '') !~ 'while running runtime: exit status'`],
+          AND COALESCE(build_logs, '') !~ 'while running runtime: exit status'
+          -- …and the tenant's INPUTS being unusable is theirs too: an image we
+          -- are not allowed to pull, a tag that does not exist, a git repo we
+          -- cannot read. 2026-08-08 paged on
+          -- docker.io/kortix/kortix-sandbox:selfhost-local — "requested access
+          -- to the resource is denied" — where nothing on our side was wrong.
+          --
+          -- "did not resolve to an alias" is deliberately NOT here: that means
+          -- OUR host is missing unqualified-search-registries (#499) and must
+          -- keep paging. The line is who can fix it.
+          AND COALESCE(build_logs, '') !~ 'requested access to the resource is denied|unauthorized: authentication required|manifest unknown|name unknown|invalid reference format|repository not found'`],
     ['userFacingDenials', sql`SELECT count(*)::int AS n FROM audit_events
         WHERE created_at > now() - make_interval(mins => ${cfg.denialWindowMin})
           AND status IN ('error', 'denied')
@@ -451,7 +483,7 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0 };
+  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0 };
   const failed: CheckKey[] = [];
   let detail = '';
   const settled = await Promise.allSettled(checks.map(([, q]) => q));
@@ -527,6 +559,13 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   else if (m.silentHosts > 0)
     alerts.push({ key: 'host_silent', severity: 'critical', count: m.silentHosts,
       message: `${m.silentHosts} ready host(s) silent >${cfg.hostSilentMin}m (no heartbeat — host down or not polling)` });
+  // The CP stopped writing its own heartbeat. 180s = three missed 60s samples,
+  // so one slow tick or a blue-green swap never trips it, but a genuine freeze
+  // pages in ~3 minutes instead of the THIRTEEN it took a customer to notice on
+  // 2026-08-08.
+  if (m.cpSamplerStaleSec >= 180)
+    alerts.push({ key: 'cp_sampler_stale', severity: 'critical', count: Math.round(m.cpSamplerStaleSec),
+      message: `the control plane has not written a status sample for ${Math.round(m.cpSamplerStaleSec)}s — the CP process itself is wedged or dead, NOT the fleet. Hosts will look healthy because they are. Check the CP: pool saturation ([pool:req]/[pool:ctl] SATURATED), memory pressure ([mem] rss= on the CP journal), then systemctl status platinum-control-plane@*` });
   if (m.queueBacklog > 0)
     alerts.push({ key: 'queue_backlog', severity: 'warning', count: m.queueBacklog,
       message: `${m.queueBacklog} command(s) pending >${cfg.queueBacklogMin}m unpicked (queue backing up)` });

@@ -498,6 +498,27 @@ func writeEnvIntoOverlay(overlayPath string, env map[string]string, jailDir stri
 	// from a host path into the ext4 image. Live in jailDir so cleanup tracks
 	// the sandbox lifecycle.
 	stagedPath := filepath.Join(jailDir, "env")
+	// Ensure the jail dir exists rather than assuming it. It IS created earlier
+	// in the create path (MkdirAll at the top of spawnVM), ~78 lines up — but on
+	// 2026-08-09 prod produced a run of
+	//
+	//   [failed_start] inject boot environment: stage env file:
+	//   open /var/platinum/data/vms/sbx_…/env: no such file or directory
+	//
+	// which means it was gone by the time we got here. The host was churning
+	// through failed creates at load 29 with sandboxes stuck in provisioning, so
+	// the likely author is a cleanup from a PREVIOUS attempt on the same sandbox
+	// removing the directory out from under the current one — the same shape as
+	// the CAS temp-file race fixed today.
+	//
+	// Re-creating is unconditionally safe: MkdirAll on an existing directory is
+	// a no-op, and the alternative is that a whole sandbox create dies because a
+	// directory we are about to write into went missing. This does not fix the
+	// race — the concurrent RemoveAll is still wrong and worth hunting — it
+	// stops that race from costing a customer their sandbox.
+	if err := os.MkdirAll(jailDir, 0o755); err != nil {
+		return fmt.Errorf("stage env file: recreate jail dir: %w", err)
+	}
 	if err := os.WriteFile(stagedPath, []byte(b.String()), 0644); err != nil {
 		return fmt.Errorf("stage env file: %w", err)
 	}
@@ -610,6 +631,8 @@ func main() {
 	// Error tracking. No-op until PT_SENTRY_DSN is set. guard("main") reports a
 	// panic on the main goroutine before it crashes; flush drains on shutdown.
 	initObservability(agentVersion, hostID, region)
+	// Disk-failure alerting: mdmonitor is dead fleet-wide (see startRaidWatch).
+	startRaidWatch()
 	defer flushObservability()
 	defer guard("main")
 	// Let the CAS layer reach the same channel. It cannot import captureErr
@@ -1619,14 +1642,35 @@ func heartbeatLoop(ctx context.Context) {
 				log.Printf("[host-agent] heartbeat: control plane says %s is stale — reaping", sid)
 				reapStaleVM(sid)
 			}
+			reaped := 0
 			for _, sid := range resp.ReapDisk {
+				// NEVER delete a jail dir we are actively working in.
+				//
+				// The CP decides what is orphaned from ITS view, and a
+				// restore_clone in flight looks exactly like an orphan to it:
+				// the jail dir exists, config.json is written, but no VM is
+				// live yet. Deleting it mid-restore produced
+				//
+				//   sandbox.restore_clone failed: open …/snap/config.json:
+				//   no such file or directory
+				//
+				// on prod 2026-08-10. The host is the only party that knows
+				// what it is doing right now, so the check belongs here. Skipped
+				// dirs are not lost — the CP re-sends ReapDisk on the next
+				// heartbeat, by which time the command has finished.
+				if sandboxBusy(sid) {
+					log.Printf("[host-agent] heartbeat: NOT reaping %s — a command is in flight on it", sid)
+					continue
+				}
 				dir := filepath.Join(dataRoot, "vms", sid)
 				if err := os.RemoveAll(dir); err != nil {
 					log.Printf("[host-agent] heartbeat: reap-disk %s failed: %v", sid, err)
+					continue
 				}
+				reaped++
 			}
-			if n := len(resp.ReapDisk); n > 0 {
-				log.Printf("[host-agent] heartbeat: reaped %d orphan jaildirs", n)
+			if reaped > 0 {
+				log.Printf("[host-agent] heartbeat: reaped %d orphan jaildirs", reaped)
 			}
 			for _, name := range resp.ReapTemplates {
 				if name == "" || name == "_kernel" || name == "." || name == ".." || strings.ContainsAny(name, "/") || strings.Contains(name, "..") {
@@ -1831,9 +1875,11 @@ func pollLoop(ctx context.Context) {
 		url := fmt.Sprintf("/internal/hosts/%s/commands/poll?max=4&wait_ms=%d", hostID, pollWaitMs)
 		if err := postJSONClient(pollClient, url, nil, &cmds); err != nil {
 			log.Printf("[host-agent] poll error: %v", err)
+			noteCPUnreachable(err)
 			time.Sleep(500 * time.Millisecond)
 			continue
 		}
+		noteCPReachable()
 		elapsed := time.Since(start)
 		// Healthy poll cycle (agent alive + CP reachable) → ping the uptime
 		// heartbeat, throttled. Absence of this is the "host went quiet" alarm.
@@ -1939,6 +1985,14 @@ func handle(ctx context.Context, c hostCommand) {
 		sbxLabel = *c.SandboxID
 	}
 	log.Printf("[host-agent] cmd %s op=%s sbx=%s", c.ID, c.Op, sbxLabel)
+	// Hold this sandbox against the disk reaper for as long as we are acting on
+	// it. Marked HERE, at the single dispatch choke point, rather than inside
+	// each spawn path: a registry that guards some entry points and not others
+	// looks correct and silently fails on the one that was missed.
+	if sbxLabel != "" {
+		markSandboxBusy(sbxLabel)
+		defer clearSandboxBusy(sbxLabel)
+	}
 	// Record a disk marker for long-running reconcilable ops (template.build*,
 	// sandbox.archive/backup) so that if THIS agent is killed mid-op by a restart,
 	// startup recovery finds the marker and terminalizes the command 'failed' at once
@@ -2180,6 +2234,30 @@ func handle(ctx context.Context, c hostCommand) {
 		// redelivery is safe, and both paths are ID-scoped so a live sandbox's
 		// dirs are never touched — the CP only enqueues sandbox.delete for a row
 		// it has already stamped deleted_at.
+		//
+		// ...EXCEPT the last sentence above was FALSE, and it cost a customer's
+		// clone. The CP stamps deleted_at when a command times out, not only when
+		// work has stopped — reconcileProvisioningRows fires on
+		// "in_progress past visibility_timeout" — so a delete legitimately
+		// arrives while this host is STILL EXECUTING an earlier command for the
+		// same sandbox. Prod 2026-08-11, ams-1:
+		//
+		//   12:21:16  restore_clone starts
+		//   12:24:41  CP times it out -> stamps deleted_at -> enqueues sandbox.delete
+		//             -> this line removes vms/<id>/ underneath the running clone
+		//   12:29:17  the live clone reads vms/<id>/snap/config.json -> gone
+		//
+		// Refuse while another command holds the sandbox. Redelivery is
+		// at-least-once so the CP simply retries, and if every attempt is
+		// exhausted the jaildir reaper collects it anyway (a row with deleted_at
+		// older than 30 min is in reapDisk). Leaving a directory behind for a
+		// few minutes is recoverable; deleting one out from under a live
+		// operation is not.
+		if sandboxBusyElsewhere(p.SandboxID) {
+			errMsg = fmt.Sprintf("sandbox.delete deferred: another command is still executing on %s "+
+				"— refusing to remove its on-disk state underneath a live operation", p.SandboxID)
+			break
+		}
 		if p.SandboxID != "" && !strings.ContainsAny(p.SandboxID, "/\\") {
 			removeSandboxLocalArtifacts(p.SandboxID)
 		}
@@ -2499,25 +2577,71 @@ func handle(ctx context.Context, c hostCommand) {
 		// filling disk — always clean it up on exit.
 		defer func() { os.Remove(stagingRootfs); os.Remove(metaPath); os.Remove(bkPath) }()
 
-		// Pre-pause: best-effort sync inside the guest to flush dirty pages.
-		// guestSendRaw is short-deadline so a flaky agent doesn't block backup.
+		// THE CONSISTENCY POINT. Best-effort sync inside the guest to flush dirty
+		// pages, so the clone taken below lands on a settled filesystem. This is
+		// what makes the backup crash-consistent; the pause that used to follow
+		// never added to it. guestSendRaw is short-deadline so a flaky agent
+		// doesn't block backup.
 		_ = guestSendRaw(p.SandboxID, map[string]any{"op": "prep_snapshot"}, 5*time.Second)
 
-		// Pause → reflink copy → resume. Reflink keeps the pause window O(1).
+		// NO PAUSE. The VM keeps running through the whole backup.
+		//
+		// The pause existed to stop the guest writing MID-COPY and producing a
+		// torn image. It never had to: cp --reflink=always issues the FICLONE
+		// ioctl, which XFS performs under the inode lock, so the clone is atomic
+		// — a concurrent guest write lands wholly before or wholly after it, and
+		// cannot tear it. The freeze was protecting against something the ioctl
+		// already prevents.
+		//
+		// What it cost: reflink is O(extents), not O(1), so on a fragmented
+		// 60 GiB rootfs the "instant" operation ran 6s idle and 25-51s under
+		// load — and every millisecond was a live customer VM frozen and
+		// answering nothing. Kortix 2026-08-10: 345,753ms on one sandbox, App
+		// serving Cloudflare 502s throughout; 603.7 sandbox-minutes across 24h.
+		//
+		// The guest is still flushed first (prep_snapshot above), so the image is
+		// crash-consistent: exactly what a power cut produces, which is what
+		// ext4's journal replays on mount. That is the standard guarantee for VM
+		// backups, and it is what this backup already provided — the pause never
+		// upgraded it, because the guest could have dirty pages either way.
+		//
+		// backupPauseGate is KEPT: reflink is still O(extents) and four at once
+		// still contend for the same disk. It no longer bounds downtime, it
+		// bounds I/O storms.
+		backupPauseGate <- struct{}{}
 		t0 := time.Now()
-		if out, err := chRemoteCtx(v.apiSock, 30*time.Second, "pause"); err != nil {
-			errMsg = fmt.Sprintf("backup pause: %v: %s", err, out)
-			break
-		}
-		_ = os.Remove(stagingRootfs)
-		cpErr := exec.Command("cp", "--reflink=auto", liveRootfs, stagingRootfs).Run()
-		// Resume immediately — we want the pause window short even on cp failure.
-		_, _ = chRemoteCtx(v.apiSock, 30*time.Second, "resume")
+		cpOut, cpErr := exec.Command("cp", "--reflink=always", liveRootfs, stagingRootfs).CombinedOutput()
+		<-backupPauseGate
 		if cpErr != nil {
-			errMsg = fmt.Sprintf("backup reflink copy: %v", cpErr)
+			errMsg = fmt.Sprintf("backup reflink copy: reflink unavailable for %s (%v: %s) — refusing a "+
+				"full byte copy of a live rootfs, which would read a moving target; the data root must be "+
+				"on a reflink-capable filesystem (XFS reflink=1)", liveRootfs, cpErr, strings.TrimSpace(string(cpOut)))
 			break
 		}
-		pausedMs := time.Since(t0).Milliseconds()
+		cloneMs := time.Since(t0).Milliseconds()
+		// A SLOW CLONE IS NOT AN INCIDENT ANY MORE, so this LOGS and does not page.
+		//
+		// It paged when the clone held the VM paused: every millisecond was a
+		// customer frozen, so 60s was an outage. #596 removed the pause. Now the
+		// guest runs throughout, the backup still completes and uploads, and the
+		// only cost is that the next backup on this host waits for the gate.
+		//
+		// Leaving it as captureErr paged repeatedly on healthy behaviour —
+		// 107,082ms and 154,027ms and 158,389ms on 2026-08-11, every one of them
+		// a backup that SUCCEEDED with zero customer impact, most of them during
+		// a host roll (an agent restart re-adopts 20-30 VMs and triggers catch-up
+		// backups plus CAS traffic on the same disk). That is precisely the
+		// alert-spam that gets a channel muted, and a muted channel is how the
+		// next real outage goes unnoticed.
+		//
+		// The customer-meaningful failure is a backup that does not COMPLETE, and
+		// that already reports through errMsg on every failure path below. Clone
+		// duration is a disk-contention diagnostic, so it is logged at a level
+		// that keeps it greppable and stops it waking anyone.
+		if cloneMs > 60000 {
+			log.Printf("[host-agent] sandbox %s slow backup reflink: %dms (VM was NOT paused; "+
+				"disk contention, not downtime — the backup still completes)", p.SandboxID, cloneMs)
+		}
 
 		// Tar+zstd the staged rootfs alongside a tiny meta.json so the
 		// restore knows which template to fresh-boot against.
@@ -2553,8 +2677,8 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = fmt.Sprintf("backup s3 upload: wrote %d bytes, local backup is %d", n, bfi.Size())
 			break
 		}
-		log.Printf("[host-agent] sandbox %s backup uploaded (pause=%dms total=%dms %d bytes → s3://%s/%s)",
-			p.SandboxID, pausedMs, time.Since(t0).Milliseconds(), n, s3Client.Bucket(), s3Key)
+		log.Printf("[host-agent] sandbox %s backup uploaded (clone=%dms live total=%dms %d bytes → s3://%s/%s)",
+			p.SandboxID, cloneMs, time.Since(t0).Milliseconds(), n, s3Client.Bucket(), s3Key)
 		// Drop local staging — S3 is the master.
 		_ = os.Remove(stagingRootfs)
 		_ = os.Remove(metaPath)
@@ -2565,7 +2689,8 @@ func handle(ctx context.Context, c hostCommand) {
 			"s3Key":     s3Key,
 			"s3ETag":    etag,
 			"sizeBytes": n,
-			"pausedMs":  pausedMs,
+			"cloneMs":   cloneMs,
+			"pausedMs":  0, // kept, and always 0: the VM is never paused for a backup now
 			"tookMs":    time.Since(t0).Milliseconds(),
 		}
 
@@ -3016,7 +3141,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// (1800 s default for background ops), so cap our context just
 		// under that.
 		wctx, wcancel := context.WithTimeout(context.Background(), 25*time.Minute)
-		ferr := heavyOp(func() error { return downloadVMDirFromS3(wctx, p.SandboxID, jailDir, refs) })
+		ferr := heavyOpBackground(func() error { return downloadVMDirFromS3(wctx, p.SandboxID, jailDir, refs) })
 		wcancel()
 		if ferr != nil {
 			errMsg = ferr.Error()
@@ -3269,7 +3394,7 @@ func handle(ctx context.Context, c hostCommand) {
 			// I/O against a guest that is actually booting. Starving a cold boot is
 			// what flipped sandboxes to failed-start during build storms, and a
 			// prewarm has no deadline worth defending.
-			if err := heavyOp(func() error {
+			if err := heavyOpBackground(func() error {
 				return casMat.MaterializeFrom(ctx, p.ManifestS3Bucket, p.TemplateID, p.ManifestS3Key, p.RootfsPath, p.TotalSizeBytes)
 			}); err != nil {
 				errMsg = fmt.Sprintf("template.materialize: %v", err)
@@ -3338,8 +3463,8 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Gate the chunk-upload (multi-GB rootfs → S3).
-		acquireHeavyOp()
-		defer releaseHeavyOp()
+		heavyOpsGate.acquire(true)
+		defer heavyOpsGate.release(true)
 		if p.TemplateID == "" || p.RootfsPath == "" {
 			errMsg = "chunkify: templateId + rootfsPath required"
 		} else if _, err := os.Stat(p.RootfsPath); err != nil {
@@ -3376,8 +3501,8 @@ func handle(ctx context.Context, c hostCommand) {
 			files[i] = patchFile{S3Key: f.S3Key, GuestPath: f.GuestPath, Mode: f.Mode}
 		}
 		// Gate the per-file S3 downloads + ext4 rewrites (CAS delta).
-		acquireHeavyOp()
-		defer releaseHeavyOp()
+		heavyOpsGate.acquire(true)
+		defer heavyOpsGate.release(true)
 		extra, err := patchTemplateFiles(ctx, p.TemplateID, p.SourceTemplateID, p.SourceManifestS3Key, p.SourceTotalSizeBytes, files)
 		if err != nil {
 			errMsg = err.Error()
@@ -3626,11 +3751,65 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// would truncate/wipe it. Skip the clone; the disk-grow + launchCH below
 	// operate on the existing overlay. (Template path != overlay path for every
 	// normal create, so this is a no-op for the create hot path.)
+	var msCp int64
+	reflinkMode := "skipped" // rootfsPath == overlayPath (in-place cold boot)
 	if rootfsPath != overlayPath {
-		clone := exec.Command("cp", "--reflink=auto", rootfsPath, overlayPath)
+		reflinkMode = "shared"
+		tCp := time.Now()
+		// --reflink=ALWAYS first, then fall back. `auto` silently degrades to a
+		// full byte copy when reflink is unavailable, with no error and no log —
+		// so a 20 GiB template becomes a multi-minute read+write that looks
+		// identical to a slow reflink. A 767-second cloneRootfs was observed on
+		// prod 2026-08-09 and this is the only path that explains it.
+		//
+		// The fallback is DELIBERATE, not defensive theatre: not every data root
+		// is guaranteed reflink-capable (see feat/reflink-capability-provisioning),
+		// and a spawn that works slowly must not become a spawn that fails. So we
+		// keep the old behaviour exactly and only make the degradation LOUD.
+		// Bound concurrent clones. MEASURED on prod 2026-08-10 by creating six
+		// sandboxes at once and reading the per-op split: on the host that took
+		// four of them, clone cost rose monotonically with concurrency —
+		//
+		//   cp=1612ms → 2971ms → 4253ms → 5218ms   (3.2x by the fourth)
+		//
+		// while hosts that took a single clone each came in at ~1650ms. So the
+		// cost is driven by CONCURRENT I/O, not by the host and not by template
+		// fragmentation (an extent-count model was proposed and falsified — see
+		// the comment above the perf log line). Unbounded, this is what produced
+		// cp=22499ms next to a running sandbox.backup, and the 782804ms clone
+		// that cordoned two hosts for slow_boot and pushed them past the
+		// heartbeat deadline into host_lost.
+		//
+		// 4, not buildGate's 2: a clone is ~1.6s where a build is minutes, so a
+		// tighter cap would throttle ordinary spawn bursts for no reason. At 4
+		// the worst in-flight clone is ~5s — slower than solo, still far inside
+		// the 90s slow-boot cordon — and beyond that they queue at ~1.6s each
+		// instead of degrading without limit.
+		// Released via defer, NOT after the timer: the fallback below can return
+		// on a failed copy, and a slot leaked on that path ratchets the cap down
+		// until every spawn on this host blocks for ever — strictly worse than
+		// having no gate at all.
+		cloneGate <- struct{}{}
+		defer func() { <-cloneGate }()
+		clone := exec.Command("cp", "--reflink=always", rootfsPath, overlayPath)
 		if out, err := clone.CombinedOutput(); err != nil {
-			return "", fmt.Errorf("clone rootfs: %w: %s", err, out)
+			_ = os.Remove(overlayPath) // a partial dst would break the retry
+			reflinkMode = "FULL-COPY"
+			slow := exec.Command("cp", "--reflink=auto", rootfsPath, overlayPath)
+			if out2, err2 := slow.CombinedOutput(); err2 != nil {
+				return "", fmt.Errorf("clone rootfs (reflink then copy): %w: %s", err2, out2)
+			}
+			srcSz := int64(0)
+			if fi, e := os.Stat(rootfsPath); e == nil {
+				srcSz = fi.Size()
+			}
+			log.Printf("[host-agent] WARN %s rootfs reflink REFUSED (%s) — fell back to a full %d MiB byte copy in %dms. "+
+				"This is the slow path: spawn latency here scales with template SIZE, not metadata. "+
+				"Check that %s is on a reflink-capable filesystem (XFS reflink=1).",
+				sandboxID, strings.TrimSpace(string(out)), srcSz/(1024*1024),
+				time.Since(tCp).Milliseconds(), dataRoot)
 		}
+		msCp = time.Since(tCp).Milliseconds()
 	}
 	// Grow the cloned rootfs to the requested disk_gb (your root
 	// IS the disk you asked for — fixes the 240 MB-root surprise). Offline,
@@ -3640,6 +3819,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// reflink CoW sharing of the template's data blocks is preserved. The
 	// scheduler already reserves disk_gb in host accounting, so this makes that
 	// reservation real instead of a no-op. Skipped for diskGb==0 (warm/restore).
+	var msFsck, msResize int64
 	if diskGb > 0 {
 		if fi, serr := os.Stat(overlayPath); serr == nil && int64(diskGb)*1024*1024*1024 > fi.Size() {
 			target := fmt.Sprintf("%dG", diskGb)
@@ -3648,11 +3828,20 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 			}
 			// resize2fs refuses an unchecked fs; the cloned template is clean but
 			// e2fsck -fy is cheap insurance (non-zero exit just means it tidied).
+			// TIMED SEPARATELY: fsck cost scales with INODE count, not extents or
+			// bytes, so on an image with a large node_modules it can dominate a
+			// stage that reads as "clone". Measured 2026-08-09, this branch fires
+			// on only ~22% of clones and almost always grows to 4G — so it is
+			// probably NOT the 20-40 s, but "probably" is why it gets its own number.
+			tF := time.Now()
 			_ = exec.Command("e2fsck", "-fy", overlayPath).Run()
+			msFsck = time.Since(tF).Milliseconds()
+			tR := time.Now()
 			if out, err := exec.Command("resize2fs", overlayPath).CombinedOutput(); err != nil {
 				return "", fmt.Errorf("grow rootfs resize2fs %s: %w: %s", target, err, out)
 			}
-			log.Printf("[host-agent] %s rootfs grown to %s", sandboxID, target)
+			msResize = time.Since(tR).Milliseconds()
+			log.Printf("[host-agent] %s rootfs grown to %s (e2fsck=%dms resize2fs=%dms)", sandboxID, target, msFsck, msResize)
 		}
 	}
 	// Inject user env and, for a transform policy, the PUBLIC per-sandbox CA
@@ -3663,6 +3852,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// the CA private key and real credentials never enter the image.
 	// PEEK (non-draining): the boot retry re-clones a fresh overlay each attempt,
 	// so every attempt must re-write /etc/pt-env. Cleared once after the boot loop.
+	tEnv := time.Now()
 	bootEnv := map[string]string{}
 	for k, v := range peekPendingEnv(sandboxID) {
 		bootEnv[k] = v
@@ -3689,7 +3879,21 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 			return "", fmt.Errorf("inject boot environment: %w", err)
 		}
 	}
-	log.Printf("[perf] %s cloneRootfs=%dms", sandboxID, time.Since(tSV).Milliseconds())
+	// ONE NUMBER FOR NINE OPERATIONS is why this stage resisted diagnosis for two
+	// days. tSV spans MkdirAll, two socket unlinks, the cp, truncate, e2fsck,
+	// resize2fs and two debugfs writes — so a 37,912 ms sample said nothing about
+	// which of them was slow. Three separate mechanisms were proposed and refuted
+	// on 2026-08-09 purely because nobody could see inside this number; the
+	// per-extent cost model that survived longest is falsified by its own data
+	// (20,560 ms and 37,912 ms at effectively identical extent counts).
+	//
+	// Keep cloneRootfs= as the headline so existing greps and dashboards still
+	// work; add the split beside it. Zero behaviour change.
+	msEnv := time.Since(tEnv).Milliseconds()
+	msTotal := time.Since(tSV).Milliseconds()
+	msOther := msTotal - msCp - msFsck - msResize - msEnv
+	log.Printf("[perf] %s cloneRootfs=%dms (cp=%dms e2fsck=%dms resize2fs=%dms env+ca=%dms other=%dms reflink=%s)",
+		sandboxID, msTotal, msCp, msFsck, msResize, msEnv, msOther, reflinkMode)
 	tClone := time.Now()
 
 	// Network: allocate IP + create TAP attached to pt-br0
@@ -4419,6 +4623,12 @@ func reserveIPsFromLiveCH() {
 			usedIPs[oct] = true
 			reserved++
 		}
+		// Remember that a LIVE VM holds this one, not merely that it is taken.
+		// reserveIPsFromStoppedSnaps runs next and needs to tell the two apart:
+		// a stopped box may name this address in its stale stop-meta, and
+		// recording it as an owner would license its resume to evict the running
+		// VM. See liveHeldIP.
+		liveHeldIP[oct] = struct{}{}
 		ipMu.Unlock()
 	}
 	log.Printf("[host-agent] reserved %d in-use guest IP(s) from live hypervisors before recovery", reserved)
@@ -4477,6 +4687,17 @@ func reserveIPsFromLiveCH() {
 // path in api/sandboxes.ts), which preserves their memory image on another host.
 var stoppedIPOwner = map[int]map[string]struct{}{}
 
+// liveHeldIP is the set of pool indices a RUNNING hypervisor held at recovery,
+// filled by reserveIPsFromLiveCH (which runs first) and read by
+// reserveIPsFromStoppedSnaps (which runs second). Guarded by ipMu.
+//
+// usedIPs alone cannot answer the question that matters here. It says "taken";
+// it does not say "taken by something that is running right now". Both
+// reservation passes set it, so by the time the stopped pass looks, a live VM's
+// address and an address a previous stopped sibling just reserved are
+// indistinguishable — and treating them alike is the 2026-08-11 duplicate.
+var liveHeldIP = map[int]struct{}{}
+
 func reserveIPsFromStoppedSnaps() {
 	entries, err := os.ReadDir(filepath.Join(dataRoot, "vms"))
 	if err != nil {
@@ -4489,7 +4710,7 @@ func reserveIPsFromStoppedSnaps() {
 		}
 		return
 	}
-	reserved, skipped := 0, 0
+	reserved, skipped, conflicted := 0, 0, 0
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
@@ -4521,13 +4742,31 @@ func reserveIPsFromStoppedSnaps() {
 		// hypervisor or in-flight allocation)") — which breaks the very resume
 		// this reservation exists to protect. Seen in prod within an hour of the
 		// first roll.
+		// NOT IF A LIVE VM IS ON IT. A stop-meta records the address the box had
+		// when it stopped, and that address is reused: while it sat stopped, the
+		// pool can legitimately have handed it to a sandbox that is now RUNNING.
+		// Recording ownership anyway is what minted the 2026-08-11 duplicate —
+		// reclaimGuestIP saw "this address is being held FOR me", took it, and
+		// two live VMs shared 10.42.1.188 until the control plane stopped one of
+		// them. The stale claim loses; the running VM keeps its address and this
+		// box is re-placed by the CP on resume, memory image intact.
+		//
+		// Deliberately NOT keyed on usedIPs: a sibling stopped box that named
+		// this address a moment ago in this same loop also sets usedIPs, and
+		// those siblings are exactly the multi-claimant case stoppedIPOwner is a
+		// SET to support (prod had NINE claiming 10.42.1.14).
+		if _, live := liveHeldIP[idx]; live {
+			conflicted++
+			ipMu.Unlock()
+			continue
+		}
 		if stoppedIPOwner[idx] == nil {
 			stoppedIPOwner[idx] = map[string]struct{}{}
 		}
 		stoppedIPOwner[idx][e.Name()] = struct{}{}
 		ipMu.Unlock()
 	}
-	log.Printf("[host-agent] reserved %d guest IP(s) held by stopped-but-resumable sandboxes (%d unparseable)", reserved, skipped)
+	log.Printf("[host-agent] reserved %d guest IP(s) held by stopped-but-resumable sandboxes (%d unparseable, %d stale claims on live addresses ignored)", reserved, skipped, conflicted)
 }
 
 func recoverRunningVMs() {

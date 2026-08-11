@@ -190,31 +190,99 @@ export function startReconciler(): void {
 }
 
 /**
+ * "This host owes us a heartbeat and has not sent one."
+ *
+ * Defined once because the blackout guard below MUST count exactly the
+ * population the demotion acts on. Two hand-written copies of this predicate
+ * would drift, and the guard would then be protecting a different set of hosts
+ * than the one being evacuated — which is the failure it exists to prevent.
+ */
+const SILENT_HOST = sql`
+  h.state != 'lost'
+  -- A host mid-install has, by definition, not heartbeated yet: install.sh
+  -- announces phase='installing' BEFORE apt + the cloud-hypervisor build +
+  -- GRUB + a reboot, which is 5-8 minutes of work and then a bare-metal
+  -- POST. Demoting it at the 5-minute mark destroys the ONLY two states
+  -- /internal/hosts/register will accept for a retry (hosts.ts:532,
+  -- midInstall), so the agent comes up, gets a 409 telling the operator
+  -- to delete the host by hand, and the box can never join. That made the
+  -- one-command bootstrap unusable for every host it has ever been run on.
+  -- Install states get a long deadline instead of an exemption, so an
+  -- ABANDONED install is still reaped rather than lingering forever.
+  AND (h.state NOT IN ('installing', 'verifying')
+       OR COALESCE(h.last_heartbeat, h.created_at) < NOW() - INTERVAL '2 hours')
+  AND (h.last_heartbeat IS NULL OR h.last_heartbeat < NOW() - INTERVAL '5 minutes')
+`;
+
+/** A host that is in service and therefore expected to be heartbeating now. */
+const EXPECTS_HEARTBEAT = sql`h.state NOT IN ('lost', 'installing', 'verifying')`;
+
+/**
+ * Is the fleet-wide silence more likely to be OUR blindness than THEIR death?
+ *
+ * On 2026-08-08 the database ran out of connections. Heartbeat writes could
+ * not land, so every host in the fleet crossed the 5-minute line inside the
+ * same second, all three were marked 'lost', and the reconciler began
+ * restoring every running sandbox from backup onto a fleet that was entirely
+ * healthy. Those restores then queued on the same exhausted pool that was
+ * blocking the heartbeats — the recovery action fed the fault that triggered
+ * it. A customer's /start failed in the middle of it.
+ *
+ * Independent machines do not fail in the same second. Simultaneous total
+ * silence is a statement about the observer, not the observed, so the correct
+ * response is to do nothing and look again next cycle. A real total outage
+ * (rack, switch, DC) loses nothing by waiting: the hosts stay down, the
+ * silence persists, and a human is already being paged by host_silent.
+ *
+ * Requires at least two in-service hosts. With one host, "all hosts are
+ * silent" and "the host died" are the same observation, and refusing to act
+ * would break single-host failover — which is when failover matters most.
+ */
+export function isFleetWideBlackout(args: { silent: number; expected: number }): boolean {
+  return args.expected >= 2 && args.silent >= args.expected;
+}
+
+/**
  * Step 0 of the cycle: demote hosts that have gone silent to 'lost'.
  *
  * Exported so the demotion window can be exercised against a real database
- * rather than paraphrased — the install-state carve-out below is the kind of
+ * rather than paraphrased — the install-state carve-out above is the kind of
  * predicate that a unit test cannot see is wrong.
  */
 export async function demoteSilentHosts(): Promise<{ id: string; prev_state: string }[]> {
+  // Survey before acting. The guard needs the whole in-region picture, and a
+  // count taken in a second statement could disagree with the UPDATE.
+  const survey = await db.execute(sql`
+    SELECT (${SILENT_HOST}) AS silent, (${EXPECTS_HEARTBEAT}) AS expected
+      FROM hosts h
+     WHERE h.state != 'lost'
+       AND ${regionScope(sql`h.region`)}
+  `);
+  const expected = (survey as any[]).filter((r) => r.expected).length;
+  const silent = (survey as any[]).filter((r) => r.silent && r.expected).length;
+
+  if (isFleetWideBlackout({ silent, expected })) {
+    // Deliberately not a throw: the rest of the cycle is still useful and the
+    // next cycle re-evaluates in CYCLE_MS. This pages because a control plane
+    // that cannot see its fleet is an incident even when it correctly does
+    // nothing about it.
+    const { capabilityLost } = await import('./capabilityLoss');
+    capabilityLost(
+      'reconciler.fleet.blackout',
+      `all ${expected} in-service host(s) went silent simultaneously — refusing to mark them lost or fail over ` +
+        `their sandboxes. Independent hosts do not fail in the same second; this is far more likely to be the ` +
+        `control plane's view of the fleet (database, network) than the fleet itself. Check the CP's DB pool and ` +
+        `connectivity before assuming host loss.`,
+      { silent, expected },
+    );
+    return [];
+  }
+
   const justLost = await db.execute(sql`
     UPDATE hosts h SET state = 'lost'
       FROM hosts prev
      WHERE prev.id = h.id
-       AND h.state != 'lost'
-       -- A host mid-install has, by definition, not heartbeated yet: install.sh
-       -- announces phase='installing' BEFORE apt + the cloud-hypervisor build +
-       -- GRUB + a reboot, which is 5-8 minutes of work and then a bare-metal
-       -- POST. Demoting it at the 5-minute mark destroys the ONLY two states
-       -- /internal/hosts/register will accept for a retry (hosts.ts:532,
-       -- midInstall), so the agent comes up, gets a 409 telling the operator
-       -- to delete the host by hand, and the box can never join. That made the
-       -- one-command bootstrap unusable for every host it has ever been run on.
-       -- Install states get a long deadline instead of an exemption, so an
-       -- ABANDONED install is still reaped rather than lingering forever.
-       AND (h.state NOT IN ('installing', 'verifying')
-            OR COALESCE(h.last_heartbeat, h.created_at) < NOW() - INTERVAL '2 hours')
-       AND (h.last_heartbeat IS NULL OR h.last_heartbeat < NOW() - INTERVAL '5 minutes')
+       AND ${SILENT_HOST}
        AND ${regionScope(sql`h.region`)}
      RETURNING h.id, h.last_heartbeat, prev.state AS prev_state
   `);
@@ -527,15 +595,42 @@ async function cycle(): Promise<void> {
       });
       console.log(`[reconciler] auto-failover ${sbxId}: ${row.host_id} → ${sched.hostId} via S3 backup`);
     } else {
+      // NO deletedAt. Marking it failed-start releases the capacity, which is
+      // the point; TOMBSTONING it schedules the destruction of data that is very
+      // probably still fine.
+      //
+      // "Unreachable for 10 minutes" is not "gone". A rack switch, a wedged
+      // host-agent (the D-state pileup class), or a partition all produce it
+      // while the machine and its Cloud Hypervisor processes keep running the
+      // customer's VM with the disk intact. deletedAt is what makes a row
+      // eligible for sandbox.delete AND puts it in reapDisk once it is 30 min
+      // old — so the moment the host came back, the one surviving copy of that
+      // customer's work was removed.
+      //
+      // And nothing walked it back: restorePhantomReaped() only matches
+      // 'reaped: VM not in host ownedSandboxes%', which this path never writes.
+      // A tombstone here was terminal.
+      //
+      // Leaving the row un-tombstoned costs an orphan jaildir IF the host is
+      // truly dead — and if it is truly dead, that disk is gone with it anyway.
+      // The asymmetry is the whole argument: unnecessary disk on a corpse, or a
+      // live customer's only copy.
       await db.update(sandboxes).set({
         state: 'failed-start',
-        errorMessage: 'host hardware unreachable > 10 min; no backup configured to restore',
-        deletedAt: new Date(),
+        errorMessage: 'host hardware unreachable > 10 min; no backup configured to restore '
+          + '(disk left INTACT on that host — recoverable if it returns)',
       }).where(eq(sandboxes.id, sbxId));
       await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
       console.log(`[reconciler] auto-failover ${sbxId}: NO BACKUP — flipped to failed-start`);
     }
   }
+
+  // 1.51) A stop that could not snapshot leaves the sandbox unresumable while
+  // reporting success (pause.go:427 and :443 both return nil). Recover from the
+  // BACKUP — never from the stale stop-snap, and never past the freshness
+  // window. See restoreLostStopSnap().
+  try { await restoreLostStopSnap(); }
+  catch (e: any) { console.warn(`[reconciler] lost-stop-snap restore err: ${e.message}`); }
 
   // 1.52) The other half of §1.5: a host that hard-resets and comes BACK never
   // becomes 'lost', so its sandboxes are phantom-reaped rather than failed over.
@@ -4081,5 +4176,129 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
         template_id: row.template_id, state: 'failed', reason: 'build_stalled',
       });
     } catch {}
+  }
+}
+
+/**
+ * A sandbox whose stop-snapshot is gone, but whose S3 backup is intact.
+ *
+ * THE FAILURE (prod 2026-08-09, two customer sandboxes bricked):
+ *
+ *   [failed_start] read stop-meta: open …/stop-snap/stop-meta.json:
+ *   no such file or directory
+ *
+ * pauseAndSave has two paths that tear the VM down and report the stop as
+ * SUCCESSFUL while knowingly leaving no snapshot — `pause` failing on a wedged
+ * VMM (pause.go:427) and snapshot-then-resume both failing (pause.go:443). Both
+ * `return nil`, so the CP records 'stopped', and every /start from then on
+ * hard-fails. The comment there calls it failing "cleanly"; for the customer it
+ * is a sandbox that can never start again.
+ *
+ * The stop-snap CANNOT simply be preserved across a failed stop. It holds the
+ * guest's RAM, and the disk keeps advancing after it — resuming an old snapshot
+ * against a newer rootfs restores pre-stop memory over post-stop disk, the same
+ * corruption class postSnapRefsCleared() exists to prevent. Deleting it up front
+ * is deliberate and correct. So recovery has to come from the BACKUP, which is
+ * disk-consistent by construction.
+ *
+ * THE GATE IS THE WHOLE POINT. A backup is a point in time; restoring one
+ * silently discards everything the user did since. Measured on the two real
+ * sandboxes this was written for:
+ *
+ *   sbx_01KZKG767…  interval 60m, last backup 4h16m before the failure
+ *   sbx_01KZKTH94…  interval 60m, last backup 1h22m before the failure
+ *
+ * Restoring the first unprompted would have destroyed four hours of work. So we
+ * restore only inside the same freshness window §1.5 uses, and otherwise leave
+ * the sandbox failed with an error that states the trade-off in plain terms and
+ * lets a human decide. Doing nothing is recoverable; a silent rollback is not.
+ */
+export async function restoreLostStopSnap(): Promise<void> {
+  const STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
+  const rows = await db.execute(sql`
+    SELECT s.id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus,
+           s.region, s.backup_s3_key, s.last_backup_at, s.backup_interval_min
+      FROM ${sandboxes} s
+     WHERE s.state = 'failed-start'
+       AND s.deleted_at IS NULL
+       AND s.backup_s3_key IS NOT NULL
+       -- Anchored on the host-agent's own wording. Narrow on purpose: this
+       -- restores from a backup, so it must never fire on a failure it does not
+       -- specifically understand.
+       AND s.error_message LIKE '%stop-meta%'
+       AND ${regionScope(sql`s.region`)}
+     LIMIT 20
+  `);
+  if (!(rows as any[]).length) return;
+
+  const { schedule } = await import('./scheduler');
+  const { templates: tpl } = await import('./db/schema');
+  const { recordHostEvent } = await import('./hostEvents');
+
+  for (const row of (rows as any[])) {
+    const sbxId = row.id as string;
+    const intervalMin = Number(row.backup_interval_min ?? 0);
+    const lastBackup = row.last_backup_at ? new Date(row.last_backup_at).getTime() : 0;
+    const ageMs = Date.now() - lastBackup;
+
+    // Freshness gate. A one-shot backup (interval 0) has no staleness concept —
+    // it was taken once, deliberately — so it is never auto-restored either: the
+    // user chose when that point in time was, and only they know if it is still
+    // the right one.
+    const restorable = intervalMin > 0 && lastBackup > 0 &&
+      ageMs <= intervalMin * 60_000 * STALE_MULTIPLIER;
+    if (!restorable) {
+      const age = lastBackup ? `${Math.floor(ageMs / 60_000)} min old` : 'never taken';
+      await db.update(sandboxes).set({
+        errorMessage:
+          `stop snapshot was lost (the stop could not snapshot this VM), so this sandbox cannot resume ` +
+          `where it left off. A backup exists but is ${age} — restoring it would discard everything since. ` +
+          `Not done automatically: restore explicitly if that trade-off is acceptable.`,
+      }).where(and(eq(sandboxes.id, sbxId), eq(sandboxes.state, 'failed-start')));
+      console.warn(`[reconciler] lost stop-snap ${sbxId}: backup ${age} — refusing to auto-restore`);
+      continue;
+    }
+
+    const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
+    const sched = await schedule({
+      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      region: normalizeToPublicRegion(row.region) ?? undefined,
+      minSecretPolicyV,
+    });
+    if (!sched) {
+      console.warn(`[reconciler] lost stop-snap ${sbxId}: no capacity — will retry`);
+      continue;
+    }
+    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+    if (!tplRow) {
+      console.warn(`[reconciler] lost stop-snap ${sbxId}: template ${row.template_id} missing — skipping`);
+      continue;
+    }
+    // Guarded on state so a concurrent user action (a delete, or a manual
+    // restore that already ran) is never overwritten by this sweep.
+    const upd = await db.execute(sql`
+      UPDATE ${sandboxes}
+         SET state = 'restoring', error_message = NULL,
+             prev_host_id = host_id, host_id = ${sched.hostId},
+             vsock_cid = ${sched.vsockCid}, internal_ip = NULL
+       WHERE id = ${sbxId} AND state = 'failed-start' AND deleted_at IS NULL
+      RETURNING id
+    `);
+    if (!(upd as any[]).length) continue;
+
+    await enqueueHostCommand({
+      hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
+      payload: {
+        sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
+        cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+        kernelPath: (tplRow as any).kernelPath,
+      },
+    });
+    recordHostEvent({
+      hostId: sched.hostId, sandboxId: sbxId, kind: 'restore_retry', severity: 'warn',
+      message: `stop snapshot was lost; restored from a ${Math.floor(ageMs / 60_000)}-min-old backup`,
+      context: { previousHost: row.host_id, backupAgeMin: Math.floor(ageMs / 60_000) },
+    });
+    console.log(`[reconciler] lost stop-snap ${sbxId}: restoring from backup (${Math.floor(ageMs / 60_000)} min old)`);
   }
 }

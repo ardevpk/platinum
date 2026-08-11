@@ -38,14 +38,17 @@ import { db } from './db/client';
 import { billingEvents } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
-import { cfgNumber, cfgBool, K } from './config';
+import { cfgNumber, cfgBool, billingSinks, K } from './config';
 import { useCredits } from './credits';
+import { deltaFor, periodDeltas, periodStartMs, ZERO_DELTA } from './billingAccumulator';
 import { billingEnforcedFor, type GateFlags } from './billingGate';
 
-// Bounds the retro-bill blast radius after a control-plane outage or a stale
-// anchor. Beyond 15 minutes we under-bill, which is customer-favourable and the
-// same direction the old flat-60 behaviour erred.
-export const MAX_SAMPLE_SECS = 900;
+// Re-exported so existing importers keep working; the definition lives in
+// billingMeter.ts, which is now the only place the metering arithmetic exists.
+export { MAX_SAMPLE_SECS, boundedSecs } from './billingMeter';
+import { MAX_SAMPLE_SECS, boundedSecs, num,
+         meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
+         meterCpuMicros, meterRamMicros, meterStorageMicros } from './billingMeter';
 
 /** Compute is billable only while the guest is actually up. */
 const COMPUTE_STATES = new Set(['running', 'stopping']);
@@ -65,7 +68,8 @@ export type Executor = { execute: (q: any) => Promise<any> };
 /** An open transaction that can also open a SAVEPOINT under itself. */
 export type TxLike = Executor & { transaction: <T>(cb: (tx: any) => Promise<T>) => Promise<T> };
 
-export type SamplePrices = { cpu: number; ram: number; storage: number };
+export type { SamplePrices } from './billingMeter';
+import type { SamplePrices } from './billingMeter';
 
 // ── who actually gets charged ─────────────────────────────────────────────
 // Metering is universal; CHARGING is not. Debits apply only when the global
@@ -147,18 +151,8 @@ export type Spec = {
   diskGb: number | null;
 };
 
-const num = (v: unknown): number => {
-  const n = Number(v ?? 0);
-  return Number.isFinite(n) ? n : 0;
-};
-
-/** Seconds between two instants, floored at 0 and capped at MAX_SAMPLE_SECS. */
-export function boundedSecs(fromMs: number, toMs: number): number {
-  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs)) return 0;
-  const secs = Math.floor((toMs - fromMs) / 1000);
-  if (!Number.isFinite(secs)) return 0;
-  return Math.min(Math.max(secs, 0), MAX_SAMPLE_SECS);
-}
+// `num` and `boundedSecs` now live in billingMeter.ts, imported above. They are
+// re-exported from here so existing importers of this module keep working.
 
 /**
  * Rows for one interval. Shapes are byte-identical to what the readers expect —
@@ -175,33 +169,36 @@ export function buildRows(
   const common = { orgId: spec.orgId, sandboxId: spec.sandboxId, userId: spec.userId ?? null };
 
   if (computeSecs > 0) {
-    const cpuQty = computeSecs * num(spec.cpu);
+    const cpuQty = meterCpuSecs(computeSecs, spec);
     if (cpuQty > 0) {
       rows.push({ ...common, sizeClass: 'cpu', storageTier: null, quantity: cpuQty,
-                  unitPriceMicros: prices.cpu, micros: cpuQty * prices.cpu });
+                  unitPriceMicros: prices.cpu, micros: meterCpuMicros(cpuQty, prices) });
     }
     // Rounds to 0 only below 512/ramMb seconds (1s at the 256MB floor), which the
     // watermark makes self-correcting: an unbilled sub-second remainder stays in
     // the interval because the watermark only advances by what was billed.
-    const ramQty = Math.round(computeSecs * num(spec.ramMb) / 1024);
+    const ramQty = meterRamGibSecs(computeSecs, spec);
     if (ramQty > 0) {
       rows.push({ ...common, sizeClass: 'ram_gib', storageTier: null, quantity: ramQty,
-                  unitPriceMicros: prices.ram, micros: ramQty * prices.ram });
+                  unitPriceMicros: prices.ram, micros: meterRamMicros(ramQty, prices) });
     }
   }
 
   if (storageSecs > 0 && num(spec.diskGb) > 0) {
-    const qty = storageSecs * num(spec.diskGb);   // GiB-seconds
+    const qty = meterStorageGibSecs(storageSecs, spec);   // GiB-seconds
     rows.push({ ...common, sizeClass: 'storage', storageTier: 'local-nvme', quantity: qty,
-                unitPriceMicros: prices.storage, micros: qty * prices.storage / 3600 });
+                unitPriceMicros: prices.storage, micros: meterStorageMicros(qty, prices) });
   }
 
   return rows.filter((r) => Number.isFinite(r.quantity) && r.quantity > 0);
 }
 
 /** Insert rows, stamping every row with the SAME ts (the interval's end). */
-async function insertRows(tx: any, rows: BillRow[], ts: Date): Promise<void> {
+async function insertRows(tx: any, rows: BillRow[], ts: Date, rowWrite: boolean): Promise<void> {
   if (rows.length === 0) return;
+  // The caller resolved the mode ONCE and passes it in. This function must never
+  // consult the config itself — that is the two-generation hazard.
+  if (!rowWrite) return;
   await tx.insert(billingEvents).values(rows.map((r) => ({
     id: `bill_${ulid()}`,
     orgId: r.orgId,
@@ -350,10 +347,40 @@ export async function finalizeInterval(args: {
       ? endAt.toISOString()
       : String(wm.storage_txt ?? wm.billed_txt);
 
+    // Build the rows BEFORE the claim so the accumulator increments can ride the
+    // SAME compare-and-swap, exactly as the sampler does. buildRows is pure, so
+    // hoisting it changes nothing except making the increment atomic with the
+    // claim: lose the race and neither the rows nor the accrual happen.
+    //
+    // Without this the stop and delete flushes would write billing_events rows
+    // the accumulators never saw, and the two representations would silently
+    // diverge the first time any sandbox stopped — which is every sandbox.
+    const rows = buildRows(spec, { computeSecs, storageSecs, prices });
+    // ONE snapshot, threaded into insertRows below. Re-reading the mode inside
+    // insertRows lets a single settlement observe two different generations of
+    // the config — an old accumulator answer and a new rows answer — and that
+    // interval advances the watermark while landing in neither sink.
+    const sinks = billingSinks();
+    // A stop or delete must not try to settle anything while metering is off.
+    // Returning NONE leaves the watermark untouched, which is exactly what the
+    // re-enable path relies on: it re-anchors every live sandbox to the moment
+    // billing came back, so a disabled period is never retro-billed.
+    if (!sinks.metering) return NONE;
+    const accWrite = sinks.accumulators;
+    const d = accWrite ? deltaFor(rows) : ZERO_DELTA;
+    const accSet = accWrite ? sql`
+             org_id     = COALESCE(org_id, ${spec.orgId}),
+             user_id    = COALESCE(user_id, ${spec.userId ?? null}),
+             opened_at  = COALESCE(opened_at, now()),
+             life_cpu_secs         = life_cpu_secs         + ${d.cpuSecs},
+             life_ram_gib_secs     = life_ram_gib_secs     + ${d.ramGibSecs},
+             life_storage_gib_secs = life_storage_gib_secs + ${d.storageGibSecs},
+             life_sample_count     = life_sample_count     + 1,
+             open_ver              = open_ver              + 1,` : sql``;
     const claimed = await tx.execute(sql`
       UPDATE sandbox_billing_watermark
          SET billed_through = GREATEST(billed_through, ${newCompute}::timestamptz),
-             storage_billed_through = GREATEST(COALESCE(storage_billed_through, billed_through), ${newStorage}::timestamptz),
+             storage_billed_through = GREATEST(COALESCE(storage_billed_through, billed_through), ${newStorage}::timestamptz),${accSet}
              -- finalized_at is stamped with now(), NOT endAt: endAt can legitimately
              -- be an old stopped_at (or epoch when there is no honest interval end),
              -- and the column records WHEN we closed the sandbox out, not what period
@@ -368,9 +395,39 @@ export async function finalizeInterval(args: {
     // Lost the race. Roll back rather than write rows against a stale interval.
     if (claimed.length === 0) return NONE;
 
-    const rows = buildRows(spec, { computeSecs, storageSecs, prices });
-    await insertRows(tx, rows, endAt);
+    // One period literal for this settlement, shared by the accrual upsert and
+    // the debit update. ISO text plus an explicit cast: a Date bound through
+    // this path is handed to the driver as a value it will not serialise.
+    const period = new Date(periodStartMs(endAt.getTime())).toISOString();
+    await insertRows(tx, rows, endAt, sinks.rows);
     const micros = rows.reduce((s, r) => s + r.micros, 0);
+
+    // Period accrual, same transaction, winners only (we hold the claim).
+    if (accWrite && micros > 0) {
+      const { org, user } = periodDeltas(
+        [{ id: spec.sandboxId, orgId: spec.orgId, userId: spec.userId ?? null }],
+        new Map([[spec.sandboxId, d]]));
+      // ISO text + an explicit cast: a Date bound through this path is handed to
+      // the driver as a raw value it will not serialise.
+      for (const o of org) {
+        await tx.execute(sql`
+          INSERT INTO billing_usage_period_org (org_id, period_start, accrued_micros, settle_count)
+          VALUES (${o.orgId}, ${period}::timestamptz, ${o.micros}, ${o.settles})
+          ON CONFLICT (org_id, period_start) DO UPDATE
+            SET accrued_micros = billing_usage_period_org.accrued_micros + EXCLUDED.accrued_micros,
+                settle_count   = billing_usage_period_org.settle_count   + EXCLUDED.settle_count,
+                updated_at     = now()`);
+      }
+      for (const u of user) {
+        await tx.execute(sql`
+          INSERT INTO billing_usage_period_user (org_id, user_id, period_start, accrued_micros, settle_count)
+          VALUES (${u.orgId}, ${u.userId}, ${period}::timestamptz, ${u.micros}, ${u.settles})
+          ON CONFLICT (org_id, user_id, period_start) DO UPDATE
+            SET accrued_micros = billing_usage_period_user.accrued_micros + EXCLUDED.accrued_micros,
+                settle_count   = billing_usage_period_user.settle_count   + EXCLUDED.settle_count,
+                updated_at     = now()`);
+      }
+    }
 
     // Settle, in this transaction. The claim above is the promise that these
     // seconds are paid for; if the debit cannot be written, the claim must not
@@ -388,6 +445,21 @@ export async function finalizeInterval(args: {
         tx,
       });
       debitedMicros = Math.round(micros);
+      // The cash column, in the SAME transaction as the debit it records.
+      //
+      // Without this the flush charged real money and left debited_micros
+      // untouched, so the column documented as the exact-equality anchor against
+      // credit_ledger would have been short by every stop and every delete from
+      // the first one onward — and the reconciler that gates the cutover would
+      // have been comparing against a number that was wrong by construction.
+      // The sampler has always done this; only the flush was missing it.
+      if (accWrite) {
+        await tx.execute(sql`
+          UPDATE billing_usage_period_org
+             SET debited_micros = debited_micros + ${debitedMicros}, updated_at = now()
+           WHERE org_id = ${spec.orgId}
+             AND period_start = ${period}::timestamptz`);
+      }
     }
     return {
       billed: rows.length > 0, micros, computeSecs, storageSecs,

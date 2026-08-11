@@ -638,17 +638,116 @@ func releaseArchiveSlot() { <-archiveGate }
 // byte-movers is now archiveGate(2) + heavyOpsGate(2) + buildGate(2) = 6, far
 // under the ~21 that stormed. Excess ops queue on the channel — each runs in its
 // own command goroutine (handle()), so nothing user-facing blocks.
-var heavyOpsGate = make(chan struct{}, 2)
+// PRIORITY, added 2026-08-09. The comment above ends "nothing user-facing
+// blocks", and that was simply false: sandbox.create's materialize takes a slot
+// from the SAME two as sandbox.warm_chunks, and a warm is a full 24 GiB-class
+// snap download that runs for MINUTES. Measured on prod node-1 over 16 h:
+//
+//	creates with no warm overlapping   n=55  p50  12.1 s
+//	creates with a warm overlapping    n=10  p50 248.7 s   (max 900 s)
+//
+// A 20x median regression on 15% of creates, and it is the dominant source of
+// [alert:stuck_provisioning]. On 2026-08-09 17:04 a warm held a slot for 20 min
+// while two creates queued behind it; the second finished one second after the
+// warm released. Nobody was waiting on that warm. Two people were waiting on
+// those creates.
+//
+// Two rules, both needed:
+//
+//  1. BACKGROUND WORK MAY NEVER HOLD EVERY SLOT (bgCap < cap). With cap=2 and
+//     bgCap=1 a foreground op always finds a slot free, so its wait is bounded
+//     by scheduling, not by however long a 24 GiB download takes.
+//  2. A WAITING FOREGROUND OP BLOCKS NEW BACKGROUND ACQUISITIONS. Without this,
+//     a steady drip of warms keeps re-taking the background slot and a create
+//     that arrives during a burst still queues behind an arbitrary number.
+//
+// Deliberately NOT preemption: a warm holding a slot keeps it to completion.
+// Killing an in-flight multi-GB transfer to free a slot wastes the bytes already
+// moved and re-runs the whole thing later, which is worse for the disk this is
+// protecting. Rule 1 is what makes preemption unnecessary.
+//
+// Total NIC byte-movers is unchanged at archiveGate(2) + heavyOpsGate(2) +
+// buildGate(2) = 6, so the 2026-07-21 storm bound still holds.
+type heavyGate struct {
+	mu        sync.Mutex
+	cond      *sync.Cond
+	cap       int // total concurrent heavy ops
+	bgCap     int // of those, how many background may hold. MUST be < cap.
+	inUse     int
+	bgInUse   int
+	fgWaiting int
+}
 
-func acquireHeavyOp() { heavyOpsGate <- struct{}{} }
-func releaseHeavyOp() { <-heavyOpsGate }
+func newHeavyGate(capacity, bgCapacity int) *heavyGate {
+	g := &heavyGate{cap: capacity, bgCap: bgCapacity}
+	g.cond = sync.NewCond(&g.mu)
+	return g
+}
 
-// heavyOp runs f under the heavy-ops gate, scoped tightly to the byte-moving call
-// (not the whole command) so create/start don't serialize their post-fetch boot.
-// defer-releases so a panic in f can't leak the slot.
+func (g *heavyGate) acquire(background bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !background {
+		// Foreground: wait only on total capacity. Rule 1 guarantees this is
+		// never blocked by background work alone.
+		g.fgWaiting++
+		for g.inUse >= g.cap {
+			g.cond.Wait()
+		}
+		g.fgWaiting--
+		g.inUse++
+		return
+	}
+	// Background: yield to any waiting foreground, and never take the last slot.
+	for g.inUse >= g.cap || g.bgInUse >= g.bgCap || g.fgWaiting > 0 {
+		g.cond.Wait()
+	}
+	g.inUse++
+	g.bgInUse++
+}
+
+func (g *heavyGate) release(background bool) {
+	g.mu.Lock()
+	g.inUse--
+	if background {
+		g.bgInUse--
+	}
+	g.cond.Broadcast()
+	g.mu.Unlock()
+}
+
+/** Test-only snapshot of gate occupancy. */
+func (g *heavyGate) stats() (inUse, bgInUse, fgWaiting int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.inUse, g.bgInUse, g.fgWaiting
+}
+
+var heavyOpsGate = newHeavyGate(2, 1)
+
+func acquireHeavyOp() { heavyOpsGate.acquire(false) }
+func releaseHeavyOp() { heavyOpsGate.release(false) }
+
+// heavyOp runs f under the heavy-ops gate as FOREGROUND — a user is waiting.
+// Scoped tightly to the byte-moving call (not the whole command) so create/start
+// don't serialize their post-fetch boot. defer-releases so a panic in f cannot
+// leak the slot.
+//
+// Foreground is the DEFAULT on purpose: a new call site that forgets to classify
+// itself gets today's behaviour, never a worse one. Only work with no user
+// attached should opt into heavyOpBackground.
 func heavyOp(f func() error) error {
-	acquireHeavyOp()
-	defer releaseHeavyOp()
+	heavyOpsGate.acquire(false)
+	defer heavyOpsGate.release(false)
+	return f()
+}
+
+// heavyOpBackground runs f under the heavy-ops gate as BACKGROUND — no user is
+// waiting on it, so it must yield to anything that is. For warm_chunks, prewarm
+// materialize, chunkify and patch.
+func heavyOpBackground(f func() error) error {
+	heavyOpsGate.acquire(true)
+	defer heavyOpsGate.release(true)
 	return f()
 }
 
@@ -1209,3 +1308,27 @@ func maybeSudo(argv []string) []string {
 	}
 	return argv
 }
+
+// cloneGate bounds how many rootfs clones run concurrently on this host.
+//
+// Same counting-semaphore shape as buildGate, sized from measurement rather
+// than analogy: see the comment at the clone site in main.go for the six-sandbox
+// experiment that produced 1612 → 2971 → 4253 → 5218 ms as concurrency rose.
+//
+// A clone is ~1.6s solo where a build is minutes, so this cap is 4 rather than
+// buildGate's 2 — tight enough that the pathological cases (22s next to a
+// backup, 782s under a storm) cannot recur, loose enough that an ordinary burst
+// of spawns is not serialised for no reason.
+var cloneGate = make(chan struct{}, 4)
+
+// backupPauseGate serializes the PAUSE window of sandbox backups on this host.
+//
+// Sized from measurement, like cloneGate: one reflink of a 60 GiB rootfs costs
+// ~6s in isolation, but four concurrent backups produced 28-51s pauses on prod
+// 2026-08-11 — and unlike a clone, that time is a live customer VM frozen and
+// answering nothing. Serial, because backups are hourly background maintenance
+// whose queueing costs nobody anything.
+//
+// Covers pause→reflink→resume only. The tar+zstd+S3 upload that follows runs
+// for minutes with the VM running and must NOT hold this slot.
+var backupPauseGate = make(chan struct{}, 1)

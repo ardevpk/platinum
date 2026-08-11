@@ -22,6 +22,72 @@ import { appBaseUrl } from '../email/client';
 import { applyCreditAdjustment, getAccount, getLedger, grantLegacyTrialCredits } from '../credits';
 import { billingEnforcedFor } from '../billingGate';
 import { invalidateOrgSuspension } from '../orgSuspension';
+import { cachedAnalytics } from '../analyticsCache';
+
+// How long an admin analytics aggregate stays servable. These endpoints read
+// billing_events (999 MB on prod, 72% of the database) and audit_events, and
+// their callers are polling dashboards — a finance figure that is up to a minute
+// old is correct for every decision anyone makes from this panel, and the
+// alternative is recomputing a multi-hundred-thousand-row aggregate per poll.
+const ANALYTICS_TTL_MS = 60_000;
+
+// Upper bound on rows a pagination total is allowed to touch.
+//
+// Every .json list endpoint here paired its page query with an exact
+// `count(*) … WHERE <same filters>`. On audit_events (222k rows) that count is
+// the expensive half of the request, and the dashboard polled it every 5
+// seconds — 720 requests an hour per open tab. Nobody paginates past a few
+// hundred rows, so the exact total beyond the cap is decoration.
+export const COUNT_CAP = 10_000;
+
+/**
+ * One page of rows, plus an EXACT `has_more`.
+ *
+ * has_more is derived by asking for one row more than the page needs, not from
+ * the total. That distinction is the whole point: a capped total cannot answer
+ * "is there another page" — folding a saturated count into has_more makes the
+ * next button live forever, so a user paging past the cap gets empty pages and
+ * a still-enabled control. The over-fetch costs one row and is always right.
+ *
+ * `rowsQuery` must carry its own ORDER BY and must NOT carry LIMIT/OFFSET.
+ */
+export async function pageRows(rowsQuery: any, limit: number, offset: number): Promise<{ rows: any[]; hasMore: boolean }> {
+  const got = (await db.execute(sql`${rowsQuery} LIMIT ${limit + 1} OFFSET ${offset}`)) as any[];
+  const hasMore = got.length > limit;
+  return { rows: hasMore ? got.slice(0, limit) : got, hasMore };
+}
+
+/**
+ * Pagination total — bounded, or declined.
+ *
+ * `LIMIT cap` only bounds work when the predicate MATCHES often enough to reach
+ * it. A selective filter never trips the limit, so the server scans the whole
+ * table to find the few rows that match and the cap buys nothing. These search
+ * filters are `lower(col) LIKE '%q%'` — a leading wildcard that the current
+ * B-tree indexes cannot serve — so a filtered count scans the table it counts.
+ * Filtered requests therefore run no count at all.
+ *
+ * `total` IS NEVER NULL ON THE WIRE, and that is a deploy-safety requirement
+ * rather than a style choice. The admin panel ships on a different pipeline
+ * from this API (Vercel vs deploy-cp.yml), and a tab left open across a control
+ * plane roll keeps running the OLD bundle against the NEW API. That bundle
+ * renders `total.toLocaleString()` guarded only by `total === 0`, and apps/web
+ * has no error boundary of any kind — no error.tsx, no global-error.tsx, no
+ * componentDidCatch. A single null would therefore throw during render and
+ * Next's root handler would replace the whole document: typing one character
+ * into the audit search box would white-screen the panel until a manual reload.
+ *
+ * So a declined count reports `atLeast` — what THIS page proves exists — with
+ * `exact:false`. The old bundle renders an understated but harmless "of 50",
+ * and its next button is driven by has_more, so an understated total cannot
+ * strand it. The new bundle renders "50+" and suppresses the page count.
+ */
+export async function boundedCount(countable: any | null, atLeast: number): Promise<{ total: number; exact: boolean }> {
+  if (!countable) return { total: atLeast, exact: false };
+  const r = await db.execute(sql`SELECT count(*)::int AS count FROM (${countable} LIMIT ${COUNT_CAP + 1}) t`);
+  const n = Number((r as any[])[0]?.count ?? 0);
+  return n > COUNT_CAP ? { total: COUNT_CAP, exact: false } : { total: n, exact: true };
+}
 
 // db.execute(sql`SELECT *`) returns rows with raw snake_case column names. The
 // React panel expects camelCase (matches drizzle's .select() shape). camelize
@@ -94,7 +160,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        ${includePool ? sql`` : sql`AND org_id != 'org_pool_warm_internal'`}
        ${stateFilter ? sql`AND state = ${stateFilter}` : sql``}
        ${q ? sql`AND (lower(id) LIKE ${'%' + q + '%'} OR lower(coalesce(template_id, '')) LIKE ${'%' + q + '%'} OR lower(coalesce(internal_ip, '')) LIKE ${'%' + q + '%'} OR lower(coalesce(org_id, '')) LIKE ${'%' + q + '%'})` : sql``}`;
-    const rows = await db.execute(sql`SELECT * FROM sandboxes WHERE ${filters} ORDER BY created_at DESC LIMIT ${limit} OFFSET ${offset}`);
+    // `id` tiebreaks for the same reason as audit.json — see the note there.
+    const rows = await db.execute(sql`SELECT * FROM sandboxes WHERE ${filters} ORDER BY created_at DESC, id DESC LIMIT ${limit} OFFSET ${offset}`);
     const cnt  = await db.execute(sql`SELECT count(*)::int AS count FROM sandboxes WHERE ${filters}`);
     const total = Number((cnt as any[])[0]?.count ?? 0);
     return c.json({ rows: camelizeAll(rows as any[]), total, offset, limit, has_more: offset + (rows as any[]).length < total });
@@ -106,13 +173,16 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const q = (c.req.query('q') ?? '').trim().toLowerCase();
     const filters = sql`true ${q ? sql`AND (lower(name) LIKE ${'%' + q + '%'} OR lower(coalesce(base_image,'')) LIKE ${'%' + q + '%'})` : sql``}`;
     // Excludes build_logs (multi-KB blob, list view doesn't render it).
-    const rows = await db.execute(sql`SELECT id, org_id, name, version, region, kernel_path, rootfs_path,
-                                             default_cpu, default_ram_mb, default_disk_gb, state, content_hash,
-                                             image, entrypoint, ready_cmd, build_spec, created_at
-                                        FROM templates WHERE ${filters} ORDER BY created_at DESC LIMIT ${limit} OFFSET ${offset}`);
-    const cnt  = await db.execute(sql`SELECT count(*)::int AS count FROM templates WHERE ${filters}`);
-    const total = Number((cnt as any[])[0]?.count ?? 0);
-    return c.json({ rows: camelizeAll(rows as any[]), total, offset, limit, has_more: offset + (rows as any[]).length < total });
+    const { rows, hasMore } = await pageRows(
+      sql`SELECT id, org_id, name, version, region, kernel_path, rootfs_path,
+                 default_cpu, default_ram_mb, default_disk_gb, state, content_hash,
+                 image, entrypoint, ready_cmd, build_spec, created_at
+            FROM templates WHERE ${filters} ORDER BY created_at DESC, id DESC`, limit, offset);
+    const { total, exact } = await boundedCount(
+      q ? null : sql`SELECT 1 FROM templates`,
+      offset + rows.length + (hasMore ? 1 : 0),
+    );
+    return c.json({ rows: camelizeAll(rows), total, total_exact: exact, offset, limit, has_more: hasMore });
   })
 
   .get('/audit.json', async (c) => {
@@ -120,10 +190,20 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
     const q = (c.req.query('q') ?? '').trim().toLowerCase();
     const filters = sql`true ${q ? sql`AND (lower(action) LIKE ${'%' + q + '%'} OR lower(coalesce(resource_id,'')) LIKE ${'%' + q + '%'} OR lower(coalesce(org_id,'')) LIKE ${'%' + q + '%'} OR lower(coalesce(ip,'')) LIKE ${'%' + q + '%'})` : sql``}`;
-    const rows = await db.execute(sql`SELECT * FROM audit_events WHERE ${filters} ORDER BY created_at DESC LIMIT ${limit} OFFSET ${offset}`);
-    const cnt  = await db.execute(sql`SELECT count(*)::int AS count FROM audit_events WHERE ${filters}`);
-    const total = Number((cnt as any[])[0]?.count ?? 0);
-    return c.json({ rows: camelizeAll(rows as any[]), total, offset, limit, has_more: offset + (rows as any[]).length < total });
+    // `id` breaks ties. ORDER BY created_at alone is not a TOTAL order, and
+    // LIMIT/OFFSET pagination over a non-total order is not stable: rows that
+    // share a timestamp may land on either side of a page boundary from one
+    // query to the next, so a walk both duplicates and SKIPS rows. Measured on
+    // a 227k-row audit table at ~4.9 rows per distinct timestamp: 52 duplicates
+    // in a 42k-row walk, and by implication 52 rows never shown at all. In an
+    // audit log that is a forensic record silently losing entries.
+    const { rows, hasMore } = await pageRows(
+      sql`SELECT * FROM audit_events WHERE ${filters} ORDER BY created_at DESC, id DESC`, limit, offset);
+    const { total, exact } = await boundedCount(
+      q ? null : sql`SELECT 1 FROM audit_events`,
+      offset + rows.length + (hasMore ? 1 : 0),
+    );
+    return c.json({ rows: camelizeAll(rows), total, total_exact: exact, offset, limit, has_more: hasMore });
   })
 
   .get('/commands.json', async (c) => {
@@ -142,7 +222,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // detector watches). Surface it so "working" and "stuck" are distinguishable
     // at a glance: a live build's idle counter sits near zero, a wedged one climbs.
     // LEFT JOIN, so every non-build command is unaffected and both columns are null.
-    const rows = await db.execute(sql`
+    const { rows, hasMore } = await pageRows(sql`
       SELECT c.*,
              t.build_phase AS progress_phase,
              CASE WHEN t.build_last_output_at IS NOT NULL
@@ -151,10 +231,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         FROM host_commands c
         LEFT JOIN templates t
           ON c.op LIKE 'template.build%' AND t.id = c.payload->>'templateId'
-       WHERE ${filters} ORDER BY c.created_at DESC LIMIT ${limit} OFFSET ${offset}`);
-    const cnt  = await db.execute(sql`SELECT count(*)::int AS count FROM host_commands c WHERE ${filters}`);
-    const total = Number((cnt as any[])[0]?.count ?? 0);
-    return c.json({ rows: camelizeAll(rows as any[]), total, offset, limit, has_more: offset + (rows as any[]).length < total });
+       WHERE ${filters} ORDER BY c.created_at DESC, c.id DESC`, limit, offset);
+    // Any user-supplied predicate ⇒ no count. `status` is an equality and would
+    // be cheaper than the LIKE, but "unfiltered only" is a rule that cannot rot
+    // as filters are added; a per-predicate exemption list would.
+    const { total, exact } = await boundedCount(
+      q || statusFilter ? null : sql`SELECT 1 FROM host_commands c`,
+      offset + rows.length + (hasMore ? 1 : 0),
+    );
+    return c.json({ rows: camelizeAll(rows), total, total_exact: exact, offset, limit, has_more: hasMore });
   })
 
   .get('/billing.json', async (c) => {
@@ -174,7 +259,11 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     //     every other reader (getOrgUsage, getUserSpendMicros, the finance
     //     series) divides by 3600. Without it this overstates storage revenue
     //     by 3600x the moment flags.bill_storage is on.
-    const r = await db.execute(sql`
+    // CACHED + SINGLE-FLIGHT. The dashboard polls this with an open tab, and
+    // several admins may hold that tab at once. Recomputing a GROUP BY over a
+    // day of billing_events per poll, per tab, is work the product never asked
+    // for — see analyticsCache.ts. Keyed on `hours`, its only input.
+    const r = await cachedAnalytics(`admin:billing.json:${hours}`, ANALYTICS_TTL_MS, () => db.execute(sql`
       SELECT org_id,
              SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'cpu'    THEN quantity ELSE 0 END)::bigint AS cpu_seconds,
              SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'ram_mb'  THEN quantity * 10
@@ -185,7 +274,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       FROM billing_events
       WHERE ts > NOW() - (${hours} || ' hours')::INTERVAL
       GROUP BY org_id ORDER BY micros_total DESC NULLS LAST
-    `);
+    `));
     return c.json(camelizeAll(r as any[]));
   })
 
@@ -544,7 +633,18 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // competitor reference × pricing.platinum_target_factor (default ⅓). ?hours
   // window (default 30d).
   .get('/profitability.json', async (c) => {
-    const hours = Math.max(1, Math.min(24 * 90, parseInt(c.req.query('hours') ?? '720') || 720));
+    // WINDOW CAP. This handler runs FOUR separate aggregations over
+    // billing_events (external usage, internal usage, per-org internal, and the
+    // revenue series). The default was 720 h and the ceiling 2160 h — against a
+    // table holding ~30 days of rows, a 30-day window IS the whole table, so one
+    // page load scanned all of it four times. `event_type='sandbox.uptime'`
+    // does not help: 99% of rows are that type, so the predicate selects
+    // everything and no index can rescue the shape.
+    //
+    // 24 h by default, 7 days maximum. Anything longer is a finance question,
+    // and finance questions belong on a pre-aggregated rollup, not on the raw
+    // event table on a request path. (prod incident 2026-08-08)
+    const hours = Math.max(1, Math.min(24 * 7, parseInt(c.req.query('hours') ?? '24') || 24));
     // pricing model (µ$ units, same as pricing.*)
     const cur = { cpu: cfgNumber(K.CPU_PRICE), ram: cfgNumber(K.RAM_PRICE), storage: cfgNumber(K.STORAGE_PRICE) };
     const cref: any = cfgJson(K.COMPETITOR_REF) ?? {};

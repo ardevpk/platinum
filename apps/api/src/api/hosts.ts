@@ -1423,6 +1423,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // (state in deleted/failed-start AND deleted_at > 30 min ago). Stopped/
     // archived sandboxes are LEFT (the host needs the jaildir to resume).
     let reapDisk: string[] = [];
+    // Always an array (never undefined) so the host can distinguish "CP computed
+    // an empty reap-set" from "CP is too old to send this" and fail closed.
+    let reapSnapshots: string[] = [];
     if (body.diskJailDirs && body.diskJailDirs.length) {
       const dirs = body.diskJailDirs.slice(0, 5000)
         .filter(s => /^sbx_[A-Z0-9]+$/.test(s));
@@ -1494,6 +1497,29 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         `);
         const keep = new Set((keepRows as any[]).map(r => r.id));
         reapDisk = dirs.filter(d => !keep.has(d));
+
+        // SNAPSHOTS ARE A DIFFERENT QUESTION, and answering it with reapDisk
+        // destroyed customer data. reapDisk deliberately does not keep an
+        // archived sandbox (see the clause above), because its jaildir is
+        // reconstructible: "a later /start re-fetches from S3". An explicit
+        // snapshot is NOT reconstructible — sandbox.archive tars and removes
+        // only vms/<id>, never snapshots/<id>, and a snapshot's manifest key is
+        // a local:// path, so the host disk is the ONLY copy. Verified on prod
+        // 2026-08-11: every archived sandbox with snapshot rows on .121 had its
+        // snapshot dir already deleted while the rows survived — the API kept
+        // listing them as restorable.
+        //
+        // The authority here is the snapshots TABLE, not sandbox state: a
+        // snapshot dir is owned by its rows. Keep the dir while any row points
+        // at it, whatever the sandbox is doing; reap only once the rows are
+        // gone AND the jaildir verdict also says reap.
+        const { snapshots: snapshotsTbl } = await import('../db/schema');
+        const snapRows = await db.execute(sql`
+          SELECT DISTINCT sandbox_id AS id FROM ${snapshotsTbl}
+           WHERE sandbox_id = ANY(${arrLit}::text[])
+        `);
+        const hasSnapshotRows = new Set((snapRows as any[]).map(r => r.id));
+        reapSnapshots = reapDisk.filter(d => !hasSnapshotRows.has(d));
       }
     }
     // Chunk-warmer feed: which chunked templates should this host pre-fetch?
@@ -1752,7 +1778,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
 
     return c.json({
-      ok: true, stale, reapDisk, reapTemplates, warm, keepSnapshots, templateManifests,
+      ok: true, stale, reapDisk, reapSnapshots, reapTemplates, warm, keepSnapshots, templateManifests,
       // Omitted entirely (not `{}`) when we could not compute it: an empty map
       // is a POSITIVE assertion that nothing on this host has a binding, and
       // the host narrows its reconcile on it. Absent means "no opinion".
@@ -2595,6 +2621,47 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // verify the sandbox actually belongs to that host before writing —
   // otherwise a compromised host could overwrite snap pointers for
   // sandboxes hosted elsewhere.
+  // The host tore a VM down with NO stop-snapshot, so it cannot resume where it
+  // left off. Reported at STOP time rather than discovered at start time.
+  //
+  // pauseAndSave force-tears-down in two situations — a VMM too wedged to pause,
+  // and a snapshot that fails when the VM also cannot be resumed. Both are right
+  // to bring the VM down, and right NOT to keep the previous snapshot (stale RAM
+  // against a newer disk is the corruption snap-refs clearing exists to prevent).
+  // What was wrong is that both said nothing: the CP recorded a clean 'stopped'
+  // and the user found out only when /start failed with a raw
+  // "read stop-meta: … no such file or directory", sometimes hours later.
+  //
+  // Recording it here makes recovery possible while it is still cheap.
+  // restoreLostStopSnap() keys on this message, so a sandbox with a FRESH backup
+  // is restored before the user ever touches it, and one whose backup is too old
+  // to be safe carries an honest explanation instead of a filesystem error.
+  //
+  // Deliberately does NOT change state: the sandbox IS stopped, and that is the
+  // truth. Only the explanation is added.
+  .post('/:id/sandboxes/:sbxId/no-stop-snapshot', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin' && auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    const hostId = c.req.param('id');
+    const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+    const sbxId = c.req.param('sbxId');
+    const body = (await c.req.json().catch(() => null)) as null | { reason?: string };
+    const reason = String(body?.reason ?? 'the stop could not snapshot this VM').slice(0, 200);
+    // Scoped to THIS host's own sandbox, so one host cannot annotate another's.
+    await db.execute(sql`
+      UPDATE ${sandboxes}
+         SET error_message = ${'read stop-meta: no stop snapshot was taken — ' + reason}
+       WHERE id = ${sbxId} AND host_id = ${hostId} AND deleted_at IS NULL
+    `);
+    const { recordHostEvent } = await import('../hostEvents');
+    recordHostEvent({
+      hostId, sandboxId: sbxId, kind: 'stop_without_snapshot', severity: 'warn',
+      message: `sandbox stopped WITHOUT a snapshot — cannot resume: ${reason}`,
+      context: { reason },
+    });
+    return c.json({ ok: true });
+  })
+
   .post('/:id/sandboxes/:sbxId/snap-refs', async (c) => {
     const auth = c.get('auth');
     // 'host' too — this is a host-agent call; hostSelfGuard pins it to its own id.

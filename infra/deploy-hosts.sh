@@ -73,6 +73,35 @@ log "rolling ${#HOSTS[@]} host(s): ${HOSTS[*]}"
 file dist/host-agent | grep -q "ELF.*x86-64" \
   || { echo "dist/host-agent is not linux/amd64 — run infra/deploy-bundle.sh first"; exit 2; }
 
+# ...and that it is the binary for the code we are ACTUALLY rolling.
+#
+# The two checks above verify the binary EXISTS and is the right architecture.
+# Neither verifies it matches HEAD, and this script never rebuilds — it installs
+# whatever deploy-bundle.sh last left in dist/. On 2026-08-10 that shipped a
+# host-agent built at e19e6433 to all three prod hosts during a roll of
+# 5b54f1b1, so the fix being rolled (#581) was simply not in the binary. The
+# roll reported success on every host and the gate passed, because everything it
+# checks WAS true — the agent restarted, recovery ran, VMs were intact. Only
+# hosts.agent_version disagreed, and a stale-looking version is easy to dismiss
+# as reporting lag. It was not: it was the only thing telling the truth.
+#
+# agentVersion is compiled in via -ldflags, so the binary can be asked directly.
+# Only enforceable from a real checkout: without a HEAD there is nothing to
+# compare against, and the deploy-hosts fixture tests run this script from a
+# temp dir with a stub binary. Skip rather than invent a comparison.
+if head_sha="$(git rev-parse --short=12 HEAD 2>/dev/null)"; then
+want="git:${head_sha}"
+[ -n "$(git status --porcelain 2>/dev/null | head -1)" ] && want="${want}-dirty"
+got="$(strings dist/host-agent 2>/dev/null | grep -oE 'git:[0-9a-f]{12}(-dirty)?' | head -1)"
+if [ "${PT_ALLOW_STALE_DIST:-0}" != 1 ] && [ "$got" != "$want" ]; then
+  echo "dist/host-agent is STALE: built at ${got:-unknown}, rolling ${want}."
+  echo "  Rebuild with: infra/build-host-binaries.sh"
+  echo "  (this script does NOT rebuild; it installs whatever is in dist/)"
+  exit 2
+fi
+echo "▶ dist/host-agent matches HEAD (${want})"
+fi
+
 # Roll one host at a time, HEALTH-GATED and ABORT-ON-FAILURE. The invariant a
 # host-agent restart must preserve: it does NOT kill running VMs (KillMode=process
 # + cloud-hypervisor in its own systemd-run scope) and the agent re-adopts them
@@ -98,7 +127,16 @@ for H in "${HOSTS[@]}"; do
     --exclude 'verify/' \
     "$REPO_ROOT/" "$H:/tmp/pt-staging/" \
     || abort "$H rsync FAILED"
-  ssh "$H" "
+  # Keepalives are load-bearing, not hygiene. This one SSH session stays open
+  # across the WHOLE roll, including the drain that waits up to 300s for
+  # archives/backups/builds to finish — 300s of total silence on the channel.
+  # On 2026-08-09 pt-host-ams-2's session dropped ~100s into that wait and the
+  # roll reported "failed health gate (ssh/gate exit non-zero)" for a host that
+  # was completely healthy: the agent had rolled fine (agent_version confirmed
+  # it) and 18 VMs were intact. A false abort is expensive twice — it leaves the
+  # fleet HALF-ROLLED needing a human, and it teaches the operator that the gate
+  # lies, which is how a real failure gets waved through later.
+  ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=40 -o TCPKeepAlive=yes "$H" "
     set -e
     expected_cp='${PT_EXPECT_CONTROL_PLANE_URL:-}'
     if [ -n \"\$expected_cp\" ]; then
@@ -299,8 +337,27 @@ for H in "${HOSTS[@]}"; do
     # the live cloud-hypervisor procs were transient builders/forks — pre_ch
     # counts ALL cloud-hypervisor procs, which is why the old 'recovered>=1'
     # check false-failed an idle/builder-only host).
-    rec_line=\$(journalctl -u platinum-host-agent --since \"@\$restart_epoch\" --no-pager 2>/dev/null \
-      | grep -oE 'recovered [0-9]+ in-flight VMs' | tail -1)
+    # WAIT for the line — do not sample once.
+    #
+    # 2026-08-08: this aborted a completely healthy roll of pt-host-ams-3. The
+    # agent restarted at 22:32:45 and logged recovery at 22:32:58 — thirteen
+    # seconds later, because recovery runs AFTER the self-test (kvm, tap, data,
+    # cloud-hypervisor, virtiofsd, invm-agent, kernel, builder, podman, zstd,
+    # host modules). The single-shot grep ran in the gap, saw nothing, printed
+    # `recovered=?` and exited 13. All 31 VMs had in fact been re-adopted, and
+    # the abort left the fleet half-rolled needing a human to confirm.
+    #
+    # A false abort here is expensive twice over: it stops the roll AND it
+    # teaches the operator that this gate cries wolf. Poll for up to 90 s (the
+    # measured gap is ~13 s; the self-test itself can take tens of seconds on a
+    # loaded box) and fail only when it genuinely never appears.
+    rec_line=""
+    for _ in \$(seq 1 45); do
+      rec_line=\$(journalctl -u platinum-host-agent --since \"@\$restart_epoch\" --no-pager 2>/dev/null \
+        | grep -oE 'recovered [0-9]+ in-flight VMs' | tail -1)
+      [ -n \"\$rec_line\" ] && break
+      sleep 2
+    done
     recovered=\$(echo \"\$rec_line\" | grep -oE '[0-9]+' | head -1); recovered=\${recovered:-?}
     echo \"    health: pre_ch=\$pre_ch post_ch=\$post_ch recovered=\$recovered\"
     # HARD: recovery must have COMPLETED (a crash mid-recovery = broken agent).

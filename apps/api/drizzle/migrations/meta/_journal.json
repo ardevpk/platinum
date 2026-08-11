@@ -295,6 +295,20 @@
       "when": 1786185439623,
       "tag": "0041_curly_punisher",
       "breakpoints": true
+    },
+    {
+      "idx": 42,
+      "version": "7",
+      "when": 1786246488622,
+      "tag": "0042_panoramic_wilson_fisk",
+      "breakpoints": true
+    },
+    {
+      "idx": 43,
+      "version": "7",
+      "when": 1786294638358,
+      "tag": "0043_eminent_photon",
+      "breakpoints": true
     }
   ]
 }

@@ -590,6 +590,12 @@ func pauseAndSave(sandboxID string) error {
 		// later /start fails cleanly rather than the VM leaking forever.
 		log.Printf("[host-agent] sandbox %s: pause failed (%v: %s); force-tearing down wedged VM (disk kept)", sandboxID, err, out)
 		stopVMKeepDisk(sandboxID)
+		// Say so. The VM is down and the disk is intact, but there is no
+		// snapshot, so this sandbox CANNOT resume — and until now nothing told
+		// the CP that. See postStoppedWithoutSnapshot.
+		if perr := postStoppedWithoutSnapshot(sandboxID, "the VM could not be paused (VMM wedged), so no snapshot could be taken"); perr != nil {
+			log.Printf("[host-agent] sandbox %s: could not report the missing stop-snapshot: %v", sandboxID, perr)
+		}
 		return nil
 	}
 	if out, err := chRemote(180*time.Second, "snapshot", "file://"+snapDir); err != nil {
@@ -599,6 +605,9 @@ func pauseAndSave(sandboxID string) error {
 		if _, rerr := chRemote(30*time.Second, "resume"); rerr != nil {
 			log.Printf("[host-agent] sandbox %s: snapshot AND resume failed; force-tearing down (disk kept): snap=%v resume=%v", sandboxID, err, rerr)
 			stopVMKeepDisk(sandboxID)
+			if perr := postStoppedWithoutSnapshot(sandboxID, "the snapshot failed and the VM could not be resumed, so it was torn down without one"); perr != nil {
+				log.Printf("[host-agent] sandbox %s: could not report the missing stop-snapshot: %v", sandboxID, perr)
+			}
 			return nil
 		}
 		return fmt.Errorf("snapshot: %w: %s", err, out)
@@ -798,6 +807,27 @@ func reclaimGuestIP(sandboxID, ip string) (int, error) {
 	// "no internet".
 	if owners, ok := stoppedIPOwner[idx]; ok {
 		if _, mine := owners[sandboxID]; mine {
+			// A RESERVATION IS NOT AN EVICTION ORDER. It means "no new create may
+			// take this address"; it never meant "I may take it back from a VM
+			// that is running on it right now".
+			//
+			// This branch returned unconditionally, which put the refusal below —
+			// the one that names the live holder — out of reach for exactly the
+			// sandbox most likely to collide. 2026-08-11, ams-3: a resume from
+			// stop-snap reclaimed 10.42.1.188 while sbx_01KZ3MZ… was live on it.
+			// DNS still resolves and TCP dies, so the user reads it as "no
+			// internet"; the control plane's detector then healed it by STOPPING
+			// a live customer sandbox.
+			//
+			// reserveIPsFromStoppedSnaps no longer records ownership of a
+			// live-held address, so this should now be unreachable. It stays
+			// because the two guards fail independently: that one is built from
+			// /proc at recovery, which can be incomplete (it says so itself), and
+			// this one reads the VM table as it stands at the moment of the
+			// claim. The address is only safe if BOTH agree.
+			if holder != "" {
+				return -1, fmt.Errorf("resume %s: guest IP %s was reserved for this sandbox but %s is running on it now — refusing to double-allocate", sandboxID, ip, holder)
+			}
 			// Taken for real now: drop every claimant, so a sibling that also
 			// carries this address in its stop-meta hits the normal refusal and
 			// is re-placed rather than colliding with the VM now using it.

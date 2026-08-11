@@ -6,7 +6,7 @@
 // `orgs`, `org_members`, `org_invites`, `user_sessions`, `password_resets`
 // was migrated to bauth_* in migrations/bauth_cutover.sql.
 
-import { pgTable, text, integer, bigint, bigserial, jsonb, timestamp, primaryKey, index, uniqueIndex, unique, boolean, type AnyPgColumn } from 'drizzle-orm/pg-core';
+import { pgTable, text, integer, bigint, bigserial, numeric, jsonb, timestamp, primaryKey, index, uniqueIndex, unique, boolean, check, type AnyPgColumn } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization, bauthUser } from '../auth/schema';
 
@@ -1253,7 +1253,228 @@ export const sandboxBillingWatermark = pgTable('sandbox_billing_watermark', {
   // deleted box.
   finalizedAt:   timestamp('finalized_at', { withTimezone: true }),
   updatedAt:     timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
-});
+
+  // ── Accumulators ────────────────────────────────────────────────────────
+  // Everything below is maintained by the SAME compare-and-swap described
+  // above. The increments are extra SET clauses on the existing UPDATE, not a
+  // second statement: a settlement that loses the CAS contributes nothing at
+  // all, so `+=` is exactly-once under a fence that already exists rather than
+  // under a new one that would have to be argued about.
+  //
+  // Why they exist: billing_events answers "what did this sandbox use" only by
+  // re-aggregating one immutable row per resource per minute. That makes row
+  // count a function of TIME (sandboxes x 2 x 1440 per day) and every read a
+  // scan. These columns answer the same question in a primary-key lookup, and
+  // they are what lets the per-minute rows eventually stop being written.
+
+  // Self-describing identity, so usage can be attributed without joining
+  // `sandboxes` — the reconciler hard-deletes those rows 30 days after a soft
+  // delete, and a usage record that evaporates with its sandbox is not a record.
+  orgId:   text('org_id'),
+  userId:  text('user_id'),
+  openedAt: timestamp('opened_at', { withTimezone: true }),
+
+  // Lifetime totals. Monotone, never reset. QUANTITIES ONLY, deliberately:
+  // prices change, and a single lifetime money total would silently re-price
+  // history every time one did.
+  lifeCpuSecs:        bigint('life_cpu_secs',         { mode: 'number' }).notNull().default(0),
+  lifeRamGibSecs:     bigint('life_ram_gib_secs',     { mode: 'number' }).notNull().default(0),
+  lifeStorageGibSecs: bigint('life_storage_gib_secs', { mode: 'number' }).notNull().default(0),
+  lifeSampleCount:    bigint('life_sample_count',     { mode: 'number' }).notNull().default(0),
+
+  // The open bucket: exactly ONE staged hour of evidence, flushed to an
+  // immutable checkpoint when the hour rolls or the shape changes.
+  //
+  // `openBucketKey` is the cut discipline — hourISO|cpu|ram_mb|disk_gb plus the
+  // three prices. A change in ANY component forces a flush, so no stored
+  // segment can span a resize or a price change, and nothing is ever re-priced
+  // retroactively.
+  openBucketStart:       timestamp('open_bucket_start', { withTimezone: true }),
+  openBucketKey:         text('open_bucket_key'),
+  openCpu:               integer('open_cpu'),
+  openRamMb:             integer('open_ram_mb'),
+  openDiskGb:            integer('open_disk_gb'),
+  openCpuPriceMicros:    bigint('open_cpu_price_micros',     { mode: 'number' }),
+  openRamPriceMicros:    bigint('open_ram_price_micros',     { mode: 'number' }),
+  openStoragePriceMicros: bigint('open_storage_price_micros', { mode: 'number' }),
+  openCpuSecs:        bigint('open_cpu_secs',         { mode: 'number' }).notNull().default(0),
+  openRamGibSecs:     bigint('open_ram_gib_secs',     { mode: 'number' }).notNull().default(0),
+  openStorageGibSecs: bigint('open_storage_gib_secs', { mode: 'number' }).notNull().default(0),
+  openSampleCount:    integer('open_sample_count').notNull().default(0),
+
+  // Monotone counter, bumped by every writer that touches an open_* column.
+  //
+  // IT IS NOW A FENCE. The sampler reads it with the anchors, carries it on the
+  // claim, and the compare-and-swap requires `open_ver = <observed>` alongside
+  // billed_through (billing.ts, gated on the accumulator flag).
+  //
+  // Why it had to become one: billed_through is a sufficient fence only while
+  // every writer that touches open_* also advances it. Closing a staged bucket
+  // into an immutable segment is the first writer that does not — it rewrites
+  // the staged columns and leaves billed_through alone. Without open_ver in the
+  // predicate a settlement holding the pre-close bucket still wins its claim and
+  // flushes stale staged seconds into a second segment, counting them twice.
+  openVer: bigint('open_ver', { mode: 'number' }).notNull().default(0),
+}, (t) => ({
+  // CHECK cannot express monotonicity (no OLD/NEW), but it makes a sign error
+  // impossible — and a negative accumulator is the one corruption that would
+  // quietly under-bill forever.
+  nonNeg: check('sbx_bill_wm_nonneg_chk', sql`
+    ${t.lifeCpuSecs} >= 0 AND ${t.lifeRamGibSecs} >= 0 AND ${t.lifeStorageGibSecs} >= 0
+    AND ${t.openCpuSecs} >= 0 AND ${t.openRamGibSecs} >= 0 AND ${t.openStorageGibSecs} >= 0
+    AND ${t.openSampleCount} >= 0 AND ${t.openVer} >= 0`),
+  // NOTE: no index may be added on any open_* or life_* column. They are
+  // rewritten every settlement, and an indexed (or partial-index-predicate)
+  // column blocks HOT updates on the hottest row in the system.
+}));
+
+// ── Period accumulators — the enforcement read path ────────────────────────
+// What turns a spend-limit decision from a month-long GROUP BY over a
+// multi-hundred-megabyte table, run per limited org per cycle on every CP
+// process, into one primary-key lookup.
+//
+// TWO money columns on purpose, and they are ALLOWED to differ:
+//   accrued_micros — the metering truth. numeric(38,6) so it keeps exact parity
+//                    with the un-rounded SUM every reader computes today
+//                    (storage divides by 3600.0 before summing).
+//   debited_micros — the cash truth. bigint, accumulating the SAME integers
+//                    handed to useCredits, which is what makes reconciliation
+//                    against credit_ledger an exact equality instead of a
+//                    tolerance.
+// Their difference is sub-microdollar rounding, and watching it is a live
+// invariant rather than a hope.
+export const billingUsagePeriodOrg = pgTable('billing_usage_period_org', {
+  orgId:         text('org_id').notNull().references(() => bauthOrganization.id),
+  // Matches the month start the spend-limit readers already compute (1st, UTC).
+  periodStart:   timestamp('period_start', { withTimezone: true }).notNull(),
+  accruedMicros: numeric('accrued_micros', { precision: 38, scale: 6 }).notNull().default('0'),
+  debitedMicros: bigint('debited_micros', { mode: 'number' }).notNull().default(0),
+  settleCount:   bigint('settle_count',   { mode: 'number' }).notNull().default(0),
+  updatedAt:     timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.orgId, t.periodStart] }),
+}));
+
+export const billingUsagePeriodUser = pgTable('billing_usage_period_user', {
+  orgId:         text('org_id').notNull().references(() => bauthOrganization.id),
+  userId:        text('user_id').notNull(),
+  periodStart:   timestamp('period_start', { withTimezone: true }).notNull(),
+  accruedMicros: numeric('accrued_micros', { precision: 38, scale: 6 }).notNull().default('0'),
+  settleCount:   bigint('settle_count', { mode: 'number' }).notNull().default(0),
+  updatedAt:     timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.orgId, t.userId, t.periodStart] }),
+  // The per-user cap sweep reads every capped user in an org for one period.
+  orgPeriodIdx: index('billing_usage_period_user_org_period_idx').on(t.orgId, t.periodStart),
+}));
+
+// ── Usage segments — the immutable evidence, at lifecycle grain ────────────
+//
+// This is what replaces two immutable rows per sandbox per minute.
+//
+// A segment covers one continuous span during which NOTHING that affects price
+// changed: same vCPU, same RAM, same disk, same three prices, same billable
+// state. It is opened when a sandbox starts and closed the moment any of those
+// change — a resize, a price change, a stop, a delete. A sandbox that runs
+// unchanged for three months is therefore ONE row, not ~259,000.
+//
+// Why this shape rather than an hourly bucket: the boundary is the thing that
+// actually matters. Splitting on the hour would still be a row count driven by
+// TIME, which is the defect being removed; splitting on CHANGE means the table
+// grows with what customers do, not with how long they wait.
+//
+// One row carries cpu, ram AND storage together. The per-minute scheme wrote
+// them as two or three separate rows that every reader then had to re-join by
+// size_class, which is most of why those readers were expensive.
+//
+// ── THE WINDOWED-REPORTING CONTRACT, stated precisely ─────────────────────
+//
+// The quantities are ACCUMULATED by the settlements that moved the watermark.
+// They are the authoritative record of what was billed. The span
+// (started_at, ended_at) is metadata and is NOT, on its own, a basis for
+// apportioning them.
+//
+// Apportioning a segment across a window — usage_in_window = Q * overlap / span
+// — is exact ONLY if accrual was uniform across the span. So the writer MUST
+// close a segment at EVERY billing discontinuity, not merely at every change of
+// shape or price:
+//
+//   * a stop (compute stops accruing while storage continues)
+//   * a resume
+//   * a resize or a price change
+//   * AN INTERVAL THAT HIT THE MAX_SAMPLE_SECS CAP — a control-plane outage
+//     longer than the cap bills less wall-clock than it spans, and no state
+//     change marks it. This is the discontinuity that has no other signal.
+//
+// `billed_secs` exists so that rule is VERIFIABLE rather than assumed: a
+// uniform segment has billed_secs == (ended_at - started_at). A reader that
+// finds otherwise must refuse to apportion rather than quietly report usage that
+// was never billed — which is exactly what the earlier version of this comment
+// would have licensed, since it claimed exact overlap arithmetic while also
+// admitting the span could contain unbilled gaps.
+export const billingUsageSegments = pgTable('billing_usage_segments', {
+  id:        text('id').primaryKey(),
+  sandboxId: text('sandbox_id').notNull(),
+  orgId:     text('org_id').notNull().references(() => bauthOrganization.id),
+  userId:    text('user_id'),
+
+  // The span this segment covers. `endedAt` is null while it is still open.
+  startedAt: timestamp('started_at', { withTimezone: true }).notNull(),
+  endedAt:   timestamp('ended_at', { withTimezone: true }),
+
+  // What was true for the whole span. A change in ANY of these closes it, which
+  // is what makes the segment safe to price with a single multiplication and
+  // guarantees nothing is ever re-priced retroactively.
+  billState: text('bill_state').notNull(),          // 'compute' | 'storage_only'
+  cpu:       integer('cpu'),
+  ramMb:     integer('ram_mb'),
+  diskGb:    integer('disk_gb'),
+  cpuPriceMicros:     bigint('cpu_price_micros',     { mode: 'number' }),
+  ramPriceMicros:     bigint('ram_price_micros',     { mode: 'number' }),
+  storagePriceMicros: bigint('storage_price_micros', { mode: 'number' }),
+
+  // Accumulated over the span, by the same settlements that move the watermark.
+  cpuSecs:        bigint('cpu_secs',         { mode: 'number' }).notNull().default(0),
+  ramGibSecs:     bigint('ram_gib_secs',     { mode: 'number' }).notNull().default(0),
+  storageGibSecs: bigint('storage_gib_secs', { mode: 'number' }).notNull().default(0),
+  accruedMicros:  numeric('accrued_micros', { precision: 38, scale: 6 }).notNull().default('0'),
+  // Wall-clock seconds this segment actually billed. Equal to its span when
+  // accrual was uniform; less when a capped interval or a gap intervened. This
+  // is what makes the apportionment contract above checkable at read time.
+  billedSecs:     bigint('billed_secs', { mode: 'number' }).notNull().default(0),
+
+  // 'resize' | 'price' | 'stop' | 'start' | 'delete' | 'period' — why it closed.
+  // Kept because "the shape changed" and "the customer stopped" produce
+  // identical numbers and completely different questions.
+  closeReason: text('close_reason'),
+
+  // Monotone per sandbox. This plus the unique constraint below is what makes a
+  // retried close idempotent: the second attempt collides and does nothing,
+  // rather than writing a duplicate segment that double-bills the span.
+  segmentVersion: integer('segment_version').notNull(),
+
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  // THE IDEMPOTENCY KEY. Every insert must use ON CONFLICT DO NOTHING against
+  // it. On a new table the constraint itself is free — there is no existing data
+  // to violate — but an insert WITHOUT the conflict clause turns a duplicate
+  // into a raise, and that raise happens inside the settlement transaction,
+  // rolling back the whole batch. The constraint is the safety; a missing
+  // ON CONFLICT is the hazard.
+  sbxVersionUniq: uniqueIndex('billing_usage_segments_sbx_version_uniq').on(t.sandboxId, t.segmentVersion),
+  // Customer usage for one sandbox, newest first.
+  sbxTimeIdx: index('billing_usage_segments_sbx_time_idx').on(t.sandboxId, t.startedAt.desc().nullsFirst()),
+  // Windowed reporting: every segment overlapping [from, to) for an org.
+  orgTimeIdx: index('billing_usage_segments_org_time_idx').on(t.orgId, t.startedAt.desc().nullsFirst()),
+  // AT MOST ONE OPEN SEGMENT PER SANDBOX, enforced rather than documented.
+  //
+  // A plain partial index would have left the invariant aspirational: the
+  // (sandbox_id, segment_version) key permits two OPEN rows as long as their
+  // versions differ, so a concurrent-open bug would create two live segments and
+  // every later reader would count both. On an empty table a partial UNIQUE
+  // costs nothing and makes that unrepresentable.
+  openUniq: uniqueIndex('billing_usage_segments_open_uniq').on(t.sandboxId).where(sql`${t.endedAt} is null`),
+}));
 
 // ── Balance notification dedup ────────────────────────────────────────────
 // Deliberately NOT credit_accounts.alerted_mask: that mask is per calendar MONTH
