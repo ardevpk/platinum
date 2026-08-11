@@ -441,3 +441,32 @@ func postStoppedWithoutSnapshot(sandboxID, reason string) error {
 	path := fmt.Sprintf("/internal/hosts/%s/sandboxes/%s/no-stop-snapshot", hostID, sandboxID)
 	return postJSON(path, map[string]any{"reason": reason}, nil)
 }
+
+// postPrefaultRAMDiscarded tells the CP that a stop completed NORMALLY but threw
+// the guest's RAM away: the UFFD prefault could not be confirmed in time, so the
+// stop degraded to disk-only and the next start cold-boots.
+//
+// A SEPARATE channel from postStoppedWithoutSnapshot, deliberately, because the
+// two outcomes are not the same and must not be conflated:
+//
+//	no-stop-snapshot     the sandbox CANNOT resume at all; recovery is
+//	                     restoreLostStopSnap() from a backup, and the CP keys
+//	                     that sweep off a 'stop-meta' substring in error_message.
+//	prefault-ram-discarded
+//	                     the sandbox is perfectly resumable — its DISK is intact
+//	                     and a cold boot is a valid, supported outcome. Only the
+//	                     in-memory process state is gone.
+//
+// Reusing the first for the second would hand a healthy sandbox to the
+// lost-snapshot restore sweep and roll it back to a BACKUP, destroying the disk
+// state this path exists to preserve. So this endpoint records a host_event and
+// touches no sandbox column at all.
+//
+// Best-effort: a failed report must never turn a completed stop into a failed
+// one. The journal line and captureErr still fire regardless.
+func postPrefaultRAMDiscarded(sandboxID string, ramMb int, budgetS, waitedS int, cause string) error {
+	path := fmt.Sprintf("/internal/hosts/%s/sandboxes/%s/prefault-ram-discarded", hostID, sandboxID)
+	return postJSON(path, map[string]any{
+		"ramMb": ramMb, "budgetS": budgetS, "waitedS": waitedS, "cause": cause,
+	}, nil)
+}

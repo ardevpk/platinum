@@ -39,6 +39,7 @@ import (
 //
 // Read once at package init from PT_CAS_PARALLELISM. The value drives:
 //   - ChunkAndUpload's default if UploadOptions.Parallelism is zero
+//   - hostInflight, the host-wide PUT budget (upload.go)
 //   - Materializer's m.parallel default in NewMaterializer
 //
 // Scaling history:

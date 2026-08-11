@@ -116,6 +116,71 @@ func placeChunk(out *os.File, sha string, data []byte, offset int64) (bool, erro
 	return false, nil
 }
 
+// publishChunkFile writes `data` into the local chunk cache at localPath through
+// a temp file that is UNIQUE TO THIS WRITER, then renames it into place. EVERY
+// local-cache write in this package goes through here, for a reason that only
+// shows up under load.
+//
+// The temp name used to be derived from the chunk's own sha (localPath +
+// ".tmp." + sha[:8]) at three separate sites. That makes the temp path a
+// function of the CONTENT, so two goroutines fetching the SAME chunk share one
+// temp file — and they genuinely do fetch the same chunk at the same time: a
+// measured 20480-chunk materialize logged s3_hit=5923 against 5913 unique shas,
+// i.e. ten chunks had a second fetcher in flight. os.WriteFile opens O_TRUNC, so
+// writer B truncated the file writer A was about to rename and A published a
+// 0-length (or partial) chunk under its FINAL, content-addressed name:
+//
+//	[cas] local chunk 30e14955…fcb58 has wrong length (0, want 1048576) — refetching
+//
+// fetchChunk's length check self-heals that, but only AFTER a reader has already
+// been handed the short file, and the window widens with every step up in
+// parallelism — the exact direction this package is moving. A per-writer temp
+// makes the failure structurally impossible: a rename can only publish bytes the
+// renaming goroutine finished writing itself.
+//
+// The ".tmp." infix is deliberate, not cosmetic. cmd/host-agent's CAS GC skips
+// any name containing it (gc.go's skippedTmp), so a temp caught mid-write is
+// never mistaken for an orphan chunk and swept out from under its writer.
+//
+// Returns an error so callers choose their own policy: the cache-priming paths
+// swallow it (correctness comes from S3, the cache is an optimization), the
+// warmer reports it since populating the cache IS its job.
+func publishChunkFile(localPath string, data []byte) error {
+	dir := filepath.Dir(localPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, filepath.Base(localPath)+".tmp.")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	// Every failure past this point removes the temp. An orphan is invisible to
+	// readers (they look chunks up by sha, never by temp name) and invisible to
+	// the GC (see the ".tmp." note above) while still holding a full chunk of
+	// disk — a leak nothing on the host would ever account for.
+	if _, werr := f.Write(data); werr != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return werr
+	}
+	if cerr := f.Close(); cerr != nil {
+		_ = os.Remove(tmp)
+		return cerr
+	}
+	// os.CreateTemp makes 0600; the cache has always held 0644 files. Match it so
+	// swapping the write mechanism doesn't quietly change what a reader can open.
+	if merr := os.Chmod(tmp, 0o644); merr != nil {
+		_ = os.Remove(tmp)
+		return merr
+	}
+	if rerr := os.Rename(tmp, localPath); rerr != nil {
+		_ = os.Remove(tmp)
+		return rerr
+	}
+	return nil
+}
+
 // primeLocalCache writes `data` into /var/platinum/data/cas-chunks/<sha>
 // best-effort. Called from the uploader's worker goroutines for chunks
 // we either just PUT to S3 or HEAD-confirmed are already there — in
@@ -123,14 +188,10 @@ func placeChunk(out *os.File, sha string, data []byte, offset int64) (bool, erro
 // cross-host migration BACK to this host doesn't re-pull from S3.
 //
 // Best-effort: every error path is swallowed. The local cache is a
-// performance optimization; correctness comes from S3. atomic write-
-// then-rename (same pattern fetchChunk uses) avoids racing readers
-// seeing a half-written file.
-//
-// We skip the existence check before writing — a re-write of a chunk
-// already on disk is one extra fs.write but stays correct (content-
-// addressed → identical bytes). Cheaper than the os.Stat+open+close
-// the existence check would do.
+// performance optimization; correctness comes from S3. The atomic
+// write-then-rename lives in publishChunkFile, which is also what keeps
+// two concurrent primers of the same sha from publishing each other's
+// half-written bytes.
 func primeLocalCache(sha string, data []byte) {
 	if len(sha) < 2 || len(data) == 0 {
 		return
@@ -143,24 +204,14 @@ func primeLocalCache(sha string, data []byte) {
 	if _, err := os.Stat(dst); err == nil {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return
-	}
-	tmp := dst + ".tmp." + sha[:8]
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		_ = os.Remove(tmp)
-		return
-	}
-	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
-	}
+	_ = publishChunkFile(dst, data)
 }
 
 // MaterializeOptions tweaks materialize behaviour. Zero values give defaults.
 type MaterializeOptions struct {
-	// Parallelism is the max in-flight S3 GETs. Default 8. Same trade-off
-	// as the uploader: higher fills the pipe faster but each GET holds a
-	// minio HTTP connection.
+	// Parallelism is the max in-flight S3 GETs. Same trade-off as the
+	// uploader: higher fills the pipe faster but each GET holds a minio
+	// HTTP connection.
 	Parallelism int
 }
 
@@ -197,7 +248,7 @@ type materializeJob struct {
 
 // NewMaterializer wires the fetch side to an S3 client. The returned
 // Materializer is safe for concurrent use across many spawn goroutines.
-// Parallelism comes from PT_CAS_PARALLELISM (default 16, see manifest.go).
+// Parallelism comes from PT_CAS_PARALLELISM (default 64, see manifest.go).
 func NewMaterializer(mc *minio.Client, bucket, prefix string) *Materializer {
 	return &Materializer{
 		mc:       mc,
@@ -741,14 +792,11 @@ func (m *Materializer) decodeVerifyCache(blob []byte, sha string, expectedLen in
 	}
 	// Cache locally. Best-effort — a failed write here just means
 	// the next sandbox refetches. We DON'T return an error.
-	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err == nil {
-		tmp := localPath + ".tmp." + got[:8]
-		if werr := os.WriteFile(tmp, data, 0o644); werr == nil {
-			_ = os.Rename(tmp, localPath)
-		} else {
-			_ = os.Remove(tmp)
-		}
-	}
+	//
+	// Through publishChunkFile because this is the hottest of the three
+	// cache-write sites: it runs once per S3 chunk miss, at the full fetch
+	// fan-out, which is precisely where two fetchers of one sha collide.
+	_ = publishChunkFile(localPath, data)
 	return data, nil
 }
 

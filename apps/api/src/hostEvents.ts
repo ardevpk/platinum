@@ -43,6 +43,7 @@ export type HostEventKind =
   | 'host_region_mismatch'   // host reports a different region than the CP has stored; stored wins, family pinned to it
   | 'probation_failed'       // a host in the fleet cannot boot a guest
   | 'stop_without_snapshot' // the stop force-tore the VM down with NO snapshot: the sandbox is stopped but CANNOT resume, and recovery is restoreLostStopSnap() from a fresh backup
+  | 'prefault_ram_discarded' // a stop degraded to disk-only because the UFFD prefault was unconfirmed: the sandbox RESUMES fine (disk intact) but its process state is gone — NOT stop_without_snapshot, which is the unresumable case
   | 'restore_retry'           // sandbox.restore_from_backup failed → retrying on a different host
   | 'restore_failed_terminal' // exhausted PT_RESTORE_MAX_ATTEMPTS retries → failed-start
   | 'restore_stale_backup'    // refused failover restore because backup is too stale

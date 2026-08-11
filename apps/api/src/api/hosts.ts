@@ -2662,6 +2662,56 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ok: true });
   })
 
+  // A stop SUCCEEDED but discarded the guest's RAM: the sandbox was restored
+  // on-demand (UFFD), the host could not confirm the background prefault had
+  // finished before it had to snapshot, and it correctly degraded to a disk-only
+  // stop rather than write a memory image that would restore a braindead guest.
+  //
+  // The disk is intact and the sandbox starts normally. What is gone is process
+  // state — every running process in the guest, and anything held only in memory.
+  // Until now that was invisible: the stop reported plain success, so a clean
+  // 'stopped' row was the only trace and the user met the consequence as an
+  // unexplained cold boot, with the reason sitting in one host's journal.
+  //
+  // Records an EVENT and touches no sandbox column, which is the whole point of
+  // keeping this separate from no-stop-snapshot above. That path writes a
+  // 'stop-meta' error_message because restoreLostStopSnap() keys on it to roll a
+  // truly unresumable sandbox back to a backup. This sandbox IS resumable, and
+  // rolling it back to a backup would destroy the disk state the degrade was
+  // performed to protect — so nothing here may look like that case.
+  .post('/:id/sandboxes/:sbxId/prefault-ram-discarded', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin' && auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    const hostId = c.req.param('id');
+    const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+    const sbxId = c.req.param('sbxId');
+    const body = (await c.req.json().catch(() => null)) as null | {
+      ramMb?: number; budgetS?: number; waitedS?: number; cause?: string;
+    };
+    const cause = body?.cause === 'unpatched-ch' ? 'unpatched-ch' : 'prefault-timeout';
+    const ramMb   = Number.isFinite(Number(body?.ramMb))   ? Number(body?.ramMb)   : 0;
+    const budgetS = Number.isFinite(Number(body?.budgetS)) ? Number(body?.budgetS) : 0;
+    const waitedS = Number.isFinite(Number(body?.waitedS)) ? Number(body?.waitedS) : 0;
+    // Scoped to THIS host's own sandbox, so one host cannot annotate another's.
+    // A row that isn't this host's produces no event rather than a 403: the stop
+    // has already happened and there is nothing the host could do differently.
+    const rows = await db.execute(sql`
+      SELECT id FROM ${sandboxes}
+       WHERE id = ${sbxId} AND host_id = ${hostId} AND deleted_at IS NULL
+       LIMIT 1
+    `);
+    if (!(rows as any[]).length) return c.json({ ok: true, recorded: false });
+    const { recordHostEvent } = await import('../hostEvents');
+    recordHostEvent({
+      hostId, sandboxId: sbxId, kind: 'prefault_ram_discarded', severity: 'warn',
+      message: cause === 'unpatched-ch'
+        ? 'guest RAM discarded on stop — this host\'s cloud-hypervisor cannot confirm a UFFD prefault, so every resumed sandbox cold-boots on its next start (disk intact, process state lost)'
+        : `guest RAM discarded on stop — the UFFD prefault was unconfirmed after ${waitedS}s of a ${budgetS}s budget for ${ramMb} MB of guest RAM; the disk is intact and the next start cold-boots, but process state is lost`,
+      context: { cause, ramMb, budgetS, waitedS },
+    });
+    return c.json({ ok: true, recorded: true });
+  })
+
   .post('/:id/sandboxes/:sbxId/snap-refs', async (c) => {
     const auth = c.get('auth');
     // 'host' too — this is a host-agent call; hostSelfGuard pins it to its own id.

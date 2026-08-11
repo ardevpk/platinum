@@ -216,14 +216,20 @@ describe('every fresh-TAP op carries the stored policy', () => {
 });
 
 describe('no-TAP ops are left alone', () => {
+  // sandbox.stop/pause DO read the sandbox row, for an unrelated reason: their
+  // visibility timeout is derived from the guest's ramMb so the reconciler cannot
+  // reap a host that is legitimately inside the UFFD prefault wait (see
+  // hostCommandPolicy.stopVisibility.test.ts). That read is not the egress replay
+  // and must not become it — the payload assertion below still applies to them.
+  const READS_SANDBOX_ROW = new Set(['sandbox.stop', 'sandbox.pause']);
   for (const op of ['sandbox.stop', 'sandbox.delete', 'sandbox.exec', 'sandbox.snapshot',
                     'sandbox.archive', 'sandbox.unarchive', 'sandbox.backup', 'sandbox.egress_policy']) {
     test(op, async () => {
       await enqueue(op);
       expect('egress' in enqueued.payload).toBe(false);
-      // No sandbox lookup either: sandbox.exec is a hot path and must not grow
+      // No EGRESS lookup either: sandbox.exec is a hot path and must not grow
       // a query per call.
-      expect(lookups).toBe(0);
+      expect(lookups).toBe(READS_SANDBOX_ROW.has(op) ? 1 : 0);
     });
   }
 

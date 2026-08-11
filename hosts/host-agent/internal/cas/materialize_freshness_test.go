@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -45,6 +46,15 @@ type fakeS3 struct {
 	mu     sync.Mutex
 	objs   map[string][]byte
 	gets   int
+
+	// Concurrency instrumentation for the fetch-budget tests. `delay` holds each
+	// chunk GET open long enough that overlapping requests actually overlap;
+	// chunkInflight/chunkPeak track how many are in the handler at once. Chunk
+	// GETs only — the manifest GET is not gated by the budget, so counting it
+	// would inflate the peak by one per concurrent materialize.
+	delay         time.Duration
+	chunkInflight int64
+	chunkPeak     int64
 }
 
 func (f *fakeS3) put(key string, body []byte) {
@@ -65,6 +75,9 @@ func (f *fakeS3) getCount() int {
 	return f.gets
 }
 
+// chunkPeakConcurrency is the high-water mark of simultaneous chunk GETs.
+func (f *fakeS3) chunkPeakConcurrency() int64 { return atomic.LoadInt64(&f.chunkPeak) }
+
 func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	key := strings.TrimPrefix(r.URL.Path, "/"+f.bucket+"/")
 	f.mu.Lock()
@@ -73,6 +86,19 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.gets++
 	}
 	f.mu.Unlock()
+	if r.Method == http.MethodGet && strings.Contains(key, "/"+ChunkKeyPrefix+"/") {
+		n := atomic.AddInt64(&f.chunkInflight, 1)
+		for {
+			peak := atomic.LoadInt64(&f.chunkPeak)
+			if n <= peak || atomic.CompareAndSwapInt64(&f.chunkPeak, peak, n) {
+				break
+			}
+		}
+		if f.delay > 0 {
+			time.Sleep(f.delay)
+		}
+		defer atomic.AddInt64(&f.chunkInflight, -1)
+	}
 	if !ok {
 		// A real 404 (NoSuchKey), which minio-go treats as final rather than
 		// retrying it the way it retries 5xx — keeps the tests fast.

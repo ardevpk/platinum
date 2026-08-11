@@ -77,6 +77,8 @@ type casGCStats struct {
 	Orphans          int   `json:"orphans"`
 	FreedMiB         int64 `json:"freedMiB"`
 	SkippedFresh     int   `json:"skippedFresh"`
+	StaleTemps       int   `json:"staleTemps"`
+	StaleTempMiB     int64 `json:"staleTempMiB"`
 	TookMs           int64 `json:"tookMs"`
 }
 
@@ -287,15 +289,45 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 
 	// 3) Walk local chunks; orphan = not live, not in-flight, older than window.
 	cutoff := time.Now().Add(-safetyWindow)
-	var localN, orphanN, skippedFresh, skippedTmp int
-	var localBytes, orphanBytes, freedBytes int64
+	var localN, orphanN, skippedFresh, skippedTmp, staleTmpN int
+	var localBytes, orphanBytes, freedBytes, staleTmpBytes int64
 	if err := filepath.WalkDir(cas.LocalChunkDir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
 		}
 		name := d.Name()
 		if strings.Contains(name, ".tmp") {
-			skippedTmp++
+			// An abandoned staging file from cas.publishChunkFile. That function
+			// removes its own temp on every error path, so one can only survive a
+			// process that died between create and rename: SIGKILL, OOM, power
+			// loss. Nothing else reclaims it — readers resolve chunks by sha and
+			// never look at a temp name, and the orphan sweep below cannot touch
+			// it because a half-written file is not a chunk. So before this it was
+			// disk that nothing on the host could account for, and it accumulated
+			// one crash at a time.
+			//
+			// Age-bounded by the SAME 24 h window the orphan sweep uses, which is
+			// orders of magnitude longer than any materialize runs, so this can
+			// never delete a file a live writer is still filling — the property
+			// that made the per-writer temp safe in the first place.
+			//
+			// Counted separately from orphans: an orphan is a chunk that fell out
+			// of the live set, which is normal, while a stale temp is always the
+			// residue of a crash and is worth being able to see on its own.
+			info, ierr := d.Info()
+			if ierr != nil || info.ModTime().After(cutoff) {
+				skippedTmp++
+				return nil
+			}
+			staleTmpN++
+			staleTmpBytes += info.Size()
+			if !dryRun {
+				if rmErr := os.Remove(p); rmErr != nil {
+					log.Printf("[cas-gc] remove stale temp %s: %v", name, rmErr)
+					staleTmpN--
+					staleTmpBytes -= info.Size()
+				}
+			}
 			return nil
 		}
 		info, ierr := d.Info()
@@ -335,8 +367,8 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 	if dryRun {
 		mode = "dry-run (nothing deleted)"
 	}
-	log.Printf("[cas-gc] %s: liveManifests=%d (+%d archived unpinned) liveChunks=%d | local=%d (%d MiB) orphans=%d (%d MiB) freed=%d MiB | skipped fresh=%d tmp=%d | took %s",
-		mode, len(resp.Manifests), unpinnedN, len(live), localN, localBytes>>20, orphanN, orphanBytes>>20, freedBytes>>20, skippedFresh, skippedTmp, time.Since(started).Round(time.Second))
+	log.Printf("[cas-gc] %s: liveManifests=%d (+%d archived unpinned) liveChunks=%d | local=%d (%d MiB) orphans=%d (%d MiB) freed=%d MiB | stale temps=%d (%d MiB) | skipped fresh=%d tmp=%d | took %s",
+		mode, len(resp.Manifests), unpinnedN, len(live), localN, localBytes>>20, orphanN, orphanBytes>>20, freedBytes>>20, staleTmpN, staleTmpBytes>>20, skippedFresh, skippedTmp, time.Since(started).Round(time.Second))
 	return casGCStats{
 		DryRun:           dryRun,
 		LiveManifests:    len(resp.Manifests),
@@ -347,6 +379,8 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 		Orphans:          orphanN,
 		FreedMiB:         freedBytes >> 20,
 		SkippedFresh:     skippedFresh,
+		StaleTemps:       staleTmpN,
+		StaleTempMiB:     staleTmpBytes >> 20,
 		TookMs:           time.Since(started).Milliseconds(),
 	}, nil
 }
