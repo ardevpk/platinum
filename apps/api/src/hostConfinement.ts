@@ -42,6 +42,16 @@ const ALLOWED: Route[] = [
   // Snapshot/CAS bookkeeping for sandboxes this host holds.
   'POST /internal/hosts/:hostId/sandboxes/:sandboxId/snap-refs',
   'POST /internal/hosts/:hostId/sandboxes/:sandboxId/replica-arrived',
+  // Degradation reports: the host telling the CP that a teardown lost something.
+  // Both are best-effort on the host side — a failed report must never turn a
+  // completed stop into a failed command — which is exactly why omitting them
+  // here is so quiet. The host logs a 403 and carries on, the CP records
+  // nothing, and the only symptom is a user asking why their sandbox came back
+  // empty. `no-stop-snapshot` shipped without its line and was dead on arrival
+  // for that reason; hostConfinement.hostposts.test.ts now derives this set from
+  // the host-agent source so the next one cannot be forgotten.
+  'POST /internal/hosts/:hostId/sandboxes/:sandboxId/no-stop-snapshot',
+  'POST /internal/hosts/:hostId/sandboxes/:sandboxId/prefault-ram-discarded',
   // Org secrets: the host advertises its X25519 sealing identity, then leases
   // sealed credential bundles for the sandboxes it holds. Both are pinned to
   // the caller's own id by hostSelfGuard on top of this allowlist. Omitting
