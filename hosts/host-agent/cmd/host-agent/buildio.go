@@ -1319,7 +1319,46 @@ func maybeSudo(argv []string) []string {
 // buildGate's 2 — tight enough that the pathological cases (22s next to a
 // backup, 782s under a storm) cannot recur, loose enough that an ordinary burst
 // of spawns is not serialised for no reason.
-var cloneGate = make(chan struct{}, 4)
+//
+// PRIORITISED (bgCap 3 < cap 4) when the stop-snapshot staging clone arrived.
+// It was a plain cap-4 channel while every taker was a user's spawn. It is not
+// any more: pauseAndSave now takes a slot to reflink the rootfs it is about to
+// upload (snapupload_stage.go), and stops fan out with NO per-cycle cap — the
+// auto-stop sweep's UPDATE ... RETURNING (enforceIdleStop, apps/api/src/
+// reconciler.ts) enqueues one stop per idle sandbox and then enqueues them all.
+// Four big-box stops arriving together would hold every slot for tens of
+// seconds each while a user's sandbox.create sat on a flat 180 s deadline.
+//
+// That is not a hypothetical: heavyOpsGate above was converted to this exact
+// shape two days earlier because background warms were doing it — creates went
+// from p50 12.1 s to p50 248.7 s (max 900 s) and became the dominant source of
+// [alert:stuck_provisioning]. Rule 1 there is stated as an invariant, not a
+// preference: BACKGROUND WORK MAY NEVER HOLD EVERY SLOT.
+//
+// WHICH SIDE PAYS, deliberately. Classifying the stop's clone background means
+// it can queue behind a burst of creates, and that queueing is inside the stop
+// command's visibility deadline (apps/api/src/hostCommandPolicy.ts). Blowing
+// that deadline is survivable and bounded IN THE CONTROL PLANE: the command is
+// marked 'failed', the host's real completion is dropped as a duplicate, and the
+// row converges to 'stopped' — no failed-start, no delete (reconciler.ts:3049
+// restricts the failed-start reap to starting/resuming precisely because a stop
+// can leave a live guest).
+//
+// THAT IS NOT THE WHOLE CONSEQUENCE, and stating only the CP half is what this
+// comment used to do. 'stopped' makes a /start legal, so the reconciler
+// converging an overrun stop hands the user a start while the clone is still
+// QUEUED right here. The clone would then take a post-restart disk and the
+// uploader would pair it with pause-time RAM — the torn image again, reached
+// through the gate instead of through the upload. The ordering is therefore not
+// left to a timing budget at all: loadAndResume fences on the sandbox's staging
+// lock (awaitSnapStaging, pause.go) and waits this queue out. A missed stop
+// deadline now costs a spurious 'failed' command and a start that waits, not a
+// snapshot nobody can trust.
+//
+// Starving creates is a 20x median regression on every user sitting in front of
+// a spawn. A queued stop clone makes at most that one sandbox's own next start
+// wait, and only when one arrives mid-capture.
+var cloneGate = newHeavyGate(4, 3)
 
 // backupPauseGate serializes the PAUSE window of sandbox backups on this host.
 //
