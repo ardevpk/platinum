@@ -73,6 +73,14 @@ const (
 	// close the reader so the managed stream has a terminal state.
 	procOutputDrainGrace = time.Second
 	procGroupExitGrace   = time.Second
+	// How long the handoff barrier waits for one process's output pumps to
+	// commit what they had already read. Pipes reach this in microseconds — the
+	// close wakes the reader immediately. A PTY MASTER NEVER DOES: it is not
+	// registered with Go's netpoller, so neither Close nor SetReadDeadline can
+	// interrupt a read(2) already parked in the kernel (SetReadDeadline even
+	// returns nil while doing nothing). Waiting on that is not slow, it is
+	// permanent — see waitPumpsQuiesced.
+	procPumpQuiesceGrace = 250 * time.Millisecond
 	// A guest handler must never park forever behind a child that stopped
 	// reading stdin. The API already caps one write at 1 MiB; this bounds time.
 	procStdinWriteTimeout = 5 * time.Second
@@ -546,6 +554,45 @@ func (p *managedProc) pump(f *os.File, ring *procRing) {
 		// proc_stdin fail for a process that is still alive behind a detached
 		// child. Leave it to releaseFDs().
 		_ = f.Close()
+	}
+}
+
+// waitPumpsQuiesced waits for this record's output pumps to finish, bounded.
+// It reports whether they actually did.
+//
+// The bound is the whole point, and it is not a timeout in the ordinary
+// "something is slow" sense. The handoff barrier closes a pump's read
+// descriptor to wake it; that works for a pipe and CANNOT work for a PTY
+// master, which Go leaves in blocking mode outside the netpoller — a read(2)
+// already parked in the kernel is unreachable from this process, so the pump
+// goroutine does not exit until the execve replaces the whole image. An
+// unbounded Wait here therefore does not wait, it deadlocks, and it deadlocks
+// while holding procHandoffGate exclusively: every proc_* verb takes that lock
+// to read, so ONE PTY process turned an operator upgrade into a guest whose
+// entire managed-process surface stopped answering, permanently, while exec and
+// files kept working and the box still reported healthy. Live-reproduced on
+// 2026-08-12 before this bound existed.
+//
+// Returning false is safe to proceed on. A pump parked in read(2) is holding no
+// bytes — everything it has consumed is already in the ring, because pump writes
+// to the ring synchronously — so the snapshot taken after this call is complete
+// as of now. What is given up is only the guarantee about bytes the child writes
+// in the sliver between the snapshot and the execve, which the goroutine would
+// have consumed and had nowhere to put. Losing a few bytes of terminal output in
+// a sub-millisecond window is the correct trade against bricking the guest.
+func (p *managedProc) waitPumpsQuiesced(d time.Duration) bool {
+	done := make(chan struct{})
+	// This goroutine outlives the function when the wait does not converge. That
+	// is deliberate and bounded: the success path exec's moments later and takes
+	// the whole image with it, and the abort path leaks one goroutine per
+	// non-interruptible stream per abandoned upgrade — an operator action, not a
+	// request path. Blocking to avoid it is the bug this function exists to fix.
+	go func() { p.pumpWG.Wait(); close(done) }()
+	select {
+	case <-done:
+		return true
+	case <-time.After(d):
+		return false
 	}
 }
 
@@ -1091,6 +1138,50 @@ func doProcLogs(r req) resp {
 	return out
 }
 
+// writeStdinBounded writes to a managed process's stdin without letting a child
+// that has stopped reading park a guest handler forever.
+//
+// The obvious bound — SetWriteDeadline — is not available on every stream we
+// own, and discovering that the hard way is what this function exists to stop.
+// Go registers a pipe with its netpoller, so a deadline works there. A PTY
+// MASTER ADOPTED ACROSS AN UPGRADE does not: the new image rebuilds it with
+// os.NewFile over a character device, which Go leaves in blocking mode outside
+// the poller, and SetWriteDeadline answers "file type does not support
+// deadline". Treating that as a failed write is how every PTY process in a guest
+// silently lost its stdin the moment its agent was upgraded — the terminal was
+// fine, only our ability to put a clock on it was missing.
+//
+// So: use the deadline when the file supports one (no goroutine, no allocation
+// on the common path), and a watchdog when it does not. The watchdog cannot
+// cancel the write — that is exactly the capability that is absent — so a
+// timed-out write leaves one goroutine parked until the child drains its
+// terminal or dies. That is bounded by the process's own lifetime, and it is the
+// same trade the output pumps make for the same reason.
+func writeStdinBounded(w *os.File, b []byte, d time.Duration) (int, error) {
+	if len(b) == 0 {
+		return 0, nil
+	}
+	if err := w.SetWriteDeadline(time.Now().Add(d)); err == nil {
+		defer func() { _ = w.SetWriteDeadline(time.Time{}) }()
+		return w.Write(b)
+	}
+	type result struct {
+		n   int
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		n, err := w.Write(b)
+		ch <- result{n, err}
+	}()
+	select {
+	case res := <-ch:
+		return res.n, res.err
+	case <-time.After(d):
+		return 0, fmt.Errorf("stdin write timed out after %s: the process is not reading its input", d)
+	}
+}
+
 func doProcStdin(r req) resp {
 	procHandoffGate.RLock()
 	defer procHandoffGate.RUnlock()
@@ -1114,13 +1205,9 @@ func doProcStdin(r req) resp {
 	}
 	p.stdinMu.Lock()
 	defer p.stdinMu.Unlock()
-	if err := w.SetWriteDeadline(time.Now().Add(procStdinWriteTimeout)); err != nil {
-		return resp{OK: false, Error: "stdin deadline: " + err.Error()}
-	}
-	defer func() { _ = w.SetWriteDeadline(time.Time{}) }()
 	written := 0
 	if len(data) > 0 {
-		n, err := w.Write(data)
+		n, err := writeStdinBounded(w, data, procStdinWriteTimeout)
 		written = n
 		if err != nil {
 			return resp{OK: false, Error: err.Error(), Written: written}
@@ -1133,7 +1220,7 @@ func doProcStdin(r req) resp {
 			// and SIGHUP the session. The terminal's own EOF is ^D (EOT, 0x04)
 			// in canonical mode, which is precisely the EOF a line-reading
 			// program is waiting for — so that is what close_stdin means here.
-			if _, err := w.Write([]byte{0x04}); err != nil {
+			if _, err := writeStdinBounded(w, []byte{0x04}, procStdinWriteTimeout); err != nil {
 				return resp{OK: false, Error: err.Error(), Written: written}
 			}
 		} else {

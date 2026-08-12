@@ -783,6 +783,148 @@ func TestHandoffOutputRotationPreservesPastAndFutureBytes(t *testing.T) {
 	}
 }
 
+// A PTY master cannot be woken out of a parked read(2). Go leaves it in
+// blocking mode outside the netpoller, so neither Close nor SetReadDeadline
+// returns the reader — SetReadDeadline does not even report an error, it just
+// has no effect (measured on the live guest host, against a pipe as control).
+// The rotation barrier therefore must never wait on a PTY pump.
+//
+// Before it stopped doing so, ONE PTY-mode managed process turned agent_upgrade
+// into a permanent wedge: rotateOutputPumpsForHandoff blocked forever while
+// holding procHandoffGate, so the execve never happened AND every proc_* verb —
+// each of which takes that lock to read — stopped answering for the life of the
+// guest. exec, files and ping kept working, so the sandbox went on reporting
+// healthy and nothing reaped or restarted it. Live-reproduced 2026-08-12.
+//
+// The timeout is the assertion. Without it a regression is a ten-minute test
+// binary hang attributed to whatever ran last, rather than this test failing.
+func TestHandoffRotationDoesNotBlockOnPTY(t *testing.T) {
+	resetProcRegistry(t)
+	r := doProcStart(req{Cmd: []string{"sh", "-i"}, PTY: true, Cols: 80, Rows: 24})
+	if !r.OK {
+		t.Fatalf("proc_start pty: %s", r.Error)
+	}
+	defer doProcKill(req{Handle: r.Handle})
+	// Let the shell emit its prompt, so the pump is genuinely parked in read(2)
+	// on the master rather than not yet started.
+	time.Sleep(100 * time.Millisecond)
+
+	done := make(chan error, 1)
+	go func() {
+		procHandoffGate.Lock()
+		resume, err := rotateOutputPumpsForHandoff()
+		if err == nil {
+			// The abort path: the old image stays in service and must keep
+			// pumping this terminal.
+			resume()
+		}
+		procHandoffGate.Unlock()
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("rotate output pumps: %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("rotateOutputPumpsForHandoff blocked on a PTY pump — agent_upgrade would wedge " +
+			"the guest with procHandoffGate held and every proc_* verb would stop answering")
+	}
+
+	// The gate must be free: a proc_* verb takes it to read, and the whole point
+	// of the bug was that they could not.
+	gate := make(chan struct{})
+	go func() { _ = doProcList(); close(gate) }()
+	select {
+	case <-gate:
+	case <-time.After(5 * time.Second):
+		t.Fatal("proc_list blocked after rotation — procHandoffGate was not released")
+	}
+
+	// And the terminal still works end to end, which is what both handover paths
+	// depend on: the success path hands this exact descriptor to the new image,
+	// the abort path leaves it serving here.
+	if w := doProcStdin(req{Handle: r.Handle, Data: base64.StdEncoding.EncodeToString([]byte("echo pty-alive\n"))}); !w.OK {
+		t.Fatalf("proc_stdin after rotation: %s", w.Error)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		stdout, _ := logsOf(t, r.Handle)
+		if strings.Contains(stdout, "pty-alive") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("PTY produced no output after rotation; got %q", stdout)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// An ADOPTED PTY master must still accept stdin.
+//
+// The new image rebuilds every inherited descriptor with os.NewFile. For a pipe
+// that is pollable and SetWriteDeadline works; for a PTY master — a character
+// device — Go leaves it in blocking mode outside the netpoller and
+// SetWriteDeadline answers "file type does not support deadline". doProcStdin
+// used to treat that as a failed write, so every PTY process in a guest lost its
+// stdin the instant its agent was upgraded: proc_stdin returned an error, the
+// terminal stopped accepting keystrokes, and nothing about the terminal was
+// actually wrong. Live-reproduced 2026-08-12 immediately after the PTY handoff
+// deadlock was fixed.
+//
+// os.NewFile over a freshly-opened pty reproduces the adopted shape exactly,
+// without needing a real execve.
+func TestAdoptedPTYAcceptsStdin(t *testing.T) {
+	resetProcRegistry(t)
+	r := doProcStart(req{Cmd: []string{"sh", "-i"}, PTY: true, Cols: 80, Rows: 24})
+	if !r.OK {
+		t.Fatalf("proc_start pty: %s", r.Error)
+	}
+	defer doProcKill(req{Handle: r.Handle})
+	p := procReg.get(r.Handle)
+	if p == nil {
+		t.Fatal("record vanished")
+	}
+
+	// Re-wrap the master the way adoptProc does, and confirm the shape really is
+	// the one that used to break — otherwise this test could pass for the wrong
+	// reason on a future Go that polls ttys.
+	p.mu.Lock()
+	fd := fdNumberOf(p.ptmx)
+	p.mu.Unlock()
+	if fd < 0 {
+		t.Fatal("could not read the pty master fd")
+	}
+	dup, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 3)
+	if err != nil {
+		t.Fatalf("dup pty master: %v", err)
+	}
+	adopted := os.NewFile(uintptr(dup), "pty:adopted")
+	defer adopted.Close()
+	if derr := adopted.SetWriteDeadline(time.Now().Add(time.Second)); derr == nil {
+		t.Skip("this Go runtime supports deadlines on an os.NewFile pty; the regression cannot occur")
+	}
+	p.mu.Lock()
+	p.ptmx, p.stdin, p.stdoutR = adopted, adopted, adopted
+	p.mu.Unlock()
+
+	w := doProcStdin(req{Handle: r.Handle, Data: base64.StdEncoding.EncodeToString([]byte("echo adopted-pty-stdin\n"))})
+	if !w.OK {
+		t.Fatalf("proc_stdin on an adopted pty: %s — an upgraded guest would have no keyboard", w.Error)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		stdout, _ := logsOf(t, r.Handle)
+		if strings.Contains(stdout, "adopted-pty-stdin") {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("adopted pty never echoed the write; got %q", stdout)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 func TestSetCloexecRoundTrip(t *testing.T) {
 	var fds [2]int
 	if err := syscall.Pipe2(fds[:], syscall.O_CLOEXEC); err != nil {

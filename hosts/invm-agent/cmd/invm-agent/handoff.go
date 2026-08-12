@@ -326,6 +326,33 @@ func rotateOutputPumpsForHandoff() (resume func(), err error) {
 	}
 
 	for _, p := range procReg.all() {
+		// A PTY master is deliberately NOT rotated, and the reason is that the
+		// rotation cannot do its job here rather than that it is merely
+		// unnecessary. Rotation stops a pump by closing the descriptor it is
+		// reading; Go leaves a PTY master in blocking mode outside the
+		// netpoller, so a read(2) already parked in the kernel is unreachable —
+		// neither Close nor SetReadDeadline returns it (measured on the live
+		// host). Rotating anyway bought nothing and cost two things: the wait for
+		// a pump that will never exit, and — if the upgrade then aborted — a
+		// SECOND pump started on the duplicate while the first was still parked
+		// on the original, two readers splitting one terminal stream.
+		//
+		// Leaving it alone is correct on both paths. On the success path the
+		// execve replaces the image and the parked goroutine ceases to exist,
+		// while the fd itself survives (captureHandoffState records the live
+		// ptmx number and clearCloexec opens it to the exec), so the new image
+		// adopts exactly the descriptor the old one was reading. On the abort
+		// path nothing was closed, swapped or duplicated, so the process is
+		// untouched and its existing pump simply carries on.
+		//
+		// What is given up is the ordering guarantee for bytes written in the
+		// sliver between the snapshot and the execve. A pump parked in read(2)
+		// holds nothing — pump writes to the ring synchronously — so the snapshot
+		// is complete as of the moment it is taken; only that sub-millisecond
+		// window is unprotected, and only for terminal output.
+		if p.pty {
+			continue
+		}
 		p.mu.Lock()
 		oldStdout, oldStderr := p.stdoutR, p.stderrR
 		var newStdout, newStderr *os.File
@@ -347,21 +374,15 @@ func rotateOutputPumpsForHandoff() (resume func(), err error) {
 			}
 		}
 
-		if p.pty && oldStdout != nil {
-			p.ptmx, p.stdoutR = newStdout, newStdout
-			if p.stdin == oldStdout {
-				p.stdin = newStdout
-			}
+		// Pipes only — the PTY case returned above, so stdout and stderr are
+		// always two distinct descriptors here and neither is also the stdin side.
+		if oldStdout != nil {
+			p.stdoutR = newStdout
 			p.stdoutEOF = false
-		} else {
-			if oldStdout != nil {
-				p.stdoutR = newStdout
-				p.stdoutEOF = false
-			}
-			if oldStderr != nil {
-				p.stderrR = newStderr
-				p.stderrEOF = false
-			}
+		}
+		if oldStderr != nil {
+			p.stderrR = newStderr
+			p.stderrEOF = false
 		}
 		p.mu.Unlock()
 
@@ -371,7 +392,17 @@ func rotateOutputPumpsForHandoff() (resume func(), err error) {
 		if oldStderr != nil && oldStderr != oldStdout {
 			_ = oldStderr.Close()
 		}
-		p.pumpWG.Wait()
+		// Bounded. A pipe wakes the instant its read end is closed; a PTY master
+		// never wakes at all (see waitPumpsQuiesced), and waiting forever on that
+		// wedges the upgrade with procHandoffGate held — which takes the guest's
+		// whole managed-process surface down with it. Proceeding is correct: a
+		// pump parked in read(2) holds no bytes, so the snapshot below is still
+		// complete.
+		if !p.waitPumpsQuiesced(procPumpQuiesceGrace) {
+			log.Printf("[invm-agent] handoff: %s output pump did not quiesce in %s (pty=%v) — "+
+				"continuing; output written in the next few hundred microseconds may not cross the handover",
+				p.handle, procPumpQuiesceGrace, p.pty)
+		}
 		if oldStdout != nil || oldStderr != nil {
 			rotated = append(rotated, p)
 		}
