@@ -66,12 +66,12 @@ A process killed by a signal reports **both** `exit_code: 128+N` and an explicit
 > `signal` is the field that separates them, and that is why it exists — saving
 > you the 128+N arithmetic is the smaller half of it.
 
-The two record routes above carry it. The `/logs` reply and the stream's `exit` event do not: they report `exit_code` only, so read the record when you need to know which signal ended the process.
+The record routes, `/logs` reply, and stream `exit` event carry it, so a streaming client can distinguish a signal death without a second request.
 
-`GET /v1/sandboxes/:id/processes/:handle` returns one record. Add `?wait_ms=N` to block server-side until the process exits or `N` ms pass (max `300000`). That reply carries `wait_timed_out`: `true` means *the wait* gave up and the process is still running. The record's own `timed_out` means *the process* hit its `timeout_ms` and was killed. They are different fields on purpose.
+`GET /v1/sandboxes/:id/processes/:handle` returns one record. Add `?wait_ms=N` to block server-side until the process exits or `N` ms pass (max `55000`, below the 60 s HTTP edge). SDKs spend longer waits as consecutive slices. The reply carries `wait_timed_out`: `true` means *the wait* gave up and the process is still running. The record's own `timed_out` means *the process* hit its `timeout_ms` and was killed. They are different fields on purpose.
 
 ```curl
-curl "$PT_API_URL/v1/sandboxes/$ID/processes/$HANDLE?wait_ms=60000" \
+curl "$PT_API_URL/v1/sandboxes/$ID/processes/$HANDLE?wait_ms=55000" \
   -H "Authorization: Bearer $PT_TOKEN"
 ```
 
@@ -125,7 +125,7 @@ data: {"type":"exit","exit_code":0,"stdout_offset":12,"stderr_offset":0}
 | Event | Meaning |
 |---|---|
 | `stdout`, `stderr` | A chunk. `offset` is the absolute offset of the byte *after* it, so it is exactly what you hand to `/logs?stdout_offset=` to resume. `dropped` appears when bytes were evicted. |
-| `exit` | The process exited and both streams are drained. The stream ends. Carries `exit_code`, not `signal` — fetch the record to learn whether a signal ended it. |
+| `exit` | The process exited and both streams are drained. The stream ends. Carries `exit_code` and, for a signal death, `signal`. |
 | `error` | Contact with the in-VM agent was lost. The stream ends. |
 | `end` | The duration cap was reached. `reason` says why. Reconnect from the offsets it reports. |
 | `: keepalive` | A comment, roughly every 15 s while idle, so proxies do not time the connection out. |
@@ -158,6 +158,8 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/processes/$HANDLE/signal" \
 
 Signals go to the whole process group by default, which is what actually stops a shell that spawned children. `{"group": false}` targets only the direct child; the work it started keeps running, reparented to PID 1.
 
+Do not daemonize with `setsid` inside a managed process. A child that creates a new session has deliberately left the handle's process group, so POSIX group signals cannot reach it without a per-process cgroup. Platinum disconnects any inherited output pipe after the leader's one-second drain grace so that detached child cannot keep the stream open forever, but the child itself can survive until the VM stops. Start the long-lived program directly instead.
+
 `DELETE /v1/sandboxes/:id/processes/:handle` is SIGKILL to the group. The record is **retained**, not deleted, so you can still read the final logs and the exit code afterwards. That makes it safe to call when you are not sure whether the process already finished, and a second call is still `200`.
 
 ## Run under a PTY
@@ -183,11 +185,13 @@ Resizing a process that was not started with `pty: true` fails with `not_a_pty`.
 |---|---|
 | The starting request returns | Nothing. It keeps running. |
 | Pause and resume | It survives. The registry lives in guest memory, which is what the memory snapshot captures. |
-| Stop and start | It is gone. A cold boot is a new agent with an empty registry, and old handles `404`. |
+| Auto-stop | A live process does **not** count as user activity, so the idle policy can stop the sandbox. A normal memory-backed resume continues it; a disk-only/cold fallback loses it. Keep polling/streaming, extend the policy, or disable auto-stop for an unattended job. |
+| Memory-backed stop and resume | It survives with the rest of guest RAM. |
+| Disk-only restore, cold boot, or recreation | It is gone. The new agent has an empty registry and old handles `404`. |
 | The process exits | The record is kept for 600 s with its exit code and its final output, then garbage-collected. |
 | Sandbox delete | Everything goes with the VM. |
 
-A handle is unique per agent boot, so a `404` from a handle you believe in means either the retention window passed or the VM was stopped in between.
+A handle is unique per agent boot, so a `404` from a handle you believe in means either the retention window passed or the VM came back through a cold/disk-only path.
 
 ## Limits
 
@@ -197,9 +201,9 @@ A handle is unique per agent boot, so a `404` from a handle you believe in means
 | Output buffer per stream | 256 KiB | `PT_PROC_BUF_BYTES` |
 | Retention after exit | 600 s | `PT_PROC_RETAIN_SEC` |
 | Bytes per `/logs` call | 64 KiB default, 4 MiB max | `limit` query |
-| Bytes per stdin call | 1 MiB | — |
+| Bytes per stdin call | 1 MiB | 5 s guest-side write deadline |
 | `timeout_ms` | 24 h | — |
-| `wait_ms` | 300 s | — |
+| `wait_ms` | 55 s per request | SDKs slice longer waits |
 | Stream duration | 30 min | `max_seconds` query |
 
 Exited records are reclaimed before a start is refused, so hitting the ceiling means 64 genuinely-running processes. These routes share one rate-limit bucket with `exec`: they travel the same channel into the VM, so alternating verbs does not buy extra budget.

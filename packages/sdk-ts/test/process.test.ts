@@ -189,10 +189,11 @@ describe('process.logs', () => {
   });
 
   test('a dropped-byte hole is surfaced, not swallowed', async () => {
-    const { sbx } = sandbox(() => json(200, logsBody({ stdout_dropped: 4096, timed_out: false })));
+    const { sbx } = sandbox(() => json(200, logsBody({ stdout_dropped: 4096, timed_out: false, drained: true })));
     const l = await new ProcessHandle(sbx.client, 'sbx_1', PROC.handle).logs({ stdoutOffset: 0 });
     expect(l.stdout_dropped).toBe(4096);
     expect(l.timed_out).toBe(false);
+    expect(l.drained).toBe(true);
   });
 
   test('logs() never advances an implicit cursor — two readers cannot steal bytes', async () => {
@@ -267,12 +268,12 @@ describe('process stdin / signal / resize / kill', () => {
 });
 
 describe('process.wait', () => {
-  test('blocks server-side in 300 s slices and returns the final record', async () => {
+  test('blocks server-side in 55 s slices and returns the final record', async () => {
     const { sbx, calls } = sandbox(() => json(200, { ...PROC, running: false, exit_code: 3, exited_at: 1754650100 }));
     const rec = await new ProcessHandle(sbx.client, 'sbx_1', PROC.handle).wait();
-    // The guest caps proc_wait at 300 s; waiting longer is more slices, never a
-    // client-side poll loop.
-    expect(calls[0].url.searchParams.get('wait_ms')).toBe('300000');
+    // The slice stays below the control-plane HTTP edge; waiting longer is more
+    // held requests, never a client-side poll loop.
+    expect(calls[0].url.searchParams.get('wait_ms')).toBe('55000');
     expect(rec.running).toBe(false);
     expect(rec.exit_code).toBe(3);
   });

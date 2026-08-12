@@ -62,6 +62,7 @@ class ProcLogs(BaseModel):
     stdout_dropped: int = Field(..., description='Bytes evicted from the ring before this read reached them — a HOLE. Non-zero means the returned data starts at offset + dropped; surface it rather than concatenating across the gap.')
     stderr_dropped: int
     running: bool
+    drained: bool | None = Field(None, description='Both output streams reached EOF. When false, final bytes may still arrive even if running is false.')
     exit_code: int
     timed_out: bool | None = None
 

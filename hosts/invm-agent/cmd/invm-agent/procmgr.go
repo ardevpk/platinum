@@ -31,6 +31,7 @@ import (
 	"os/exec"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -66,6 +67,15 @@ const (
 	// Janitor cadence. Retention is measured in minutes; polling every 30s is
 	// precise enough and costs one wakeup.
 	procJanitorInterval = 30 * time.Second
+	// Once the direct child exits, ordinary descendants in its process group are
+	// killed immediately. A deliberately detached session can still hold an
+	// inherited output fd; give legitimate final bytes a bounded grace, then
+	// close the reader so the managed stream has a terminal state.
+	procOutputDrainGrace = time.Second
+	procGroupExitGrace   = time.Second
+	// A guest handler must never park forever behind a child that stopped
+	// reading stdin. The API already caps one write at 1 MiB; this bounds time.
+	procStdinWriteTimeout = 5 * time.Second
 )
 
 // ───────────────────── ring buffer ─────────────────────
@@ -220,6 +230,12 @@ func restoreProcRing(size int, total int64, data []byte) *procRing {
 
 type managedProc struct {
 	mu sync.Mutex
+	// Writes share one pipe/PTY and must not interleave or overwrite each
+	// other's deadlines.
+	stdinMu sync.Mutex
+	// Lets an upgrade stop the old image's readers and wait until every byte
+	// already read reached its ring before execve replaces the goroutines.
+	pumpWG sync.WaitGroup
 
 	handle    string
 	pid       int
@@ -245,6 +261,11 @@ type managedProc struct {
 
 	stdout *procRing
 	stderr *procRing
+	// EOF is separate from `running`: cmd.Wait can finish before the output
+	// pumps append their final bytes. proc_logs exposes the combined state so a
+	// tail never guesses that one quiet poll means the logs are complete.
+	stdoutEOF bool
+	stderrEOF bool
 
 	// timeoutMs is retained (not just consumed by the timer) so an
 	// agent_upgrade can re-arm the REMAINING deadline in the new image —
@@ -262,9 +283,10 @@ type managedProc struct {
 	exitSignal syscall.Signal
 	exitedAt   time.Time
 	timedOut   bool
-	// done is closed exactly once, when the exit status has been recorded.
-	// proc_wait blocks on it.
-	done chan struct{}
+	// done is closed exactly once after exit status AND final output cleanup are
+	// recorded. proc_wait therefore returns with stable final logs.
+	done       chan struct{}
+	doneClosed bool
 }
 
 // exitStatusOf decodes a wait status into the (exit_code, signal) pair this
@@ -293,21 +315,167 @@ func exitStatusOf(ws syscall.WaitStatus) (code int, sig syscall.Signal) {
 	}
 }
 
-// markExited records the terminal state. Idempotent: a timeout kill and the
-// reaper can both land, and closing `done` twice would panic.
-func (p *managedProc) markExited(code int, sig syscall.Signal) {
+// markExited records the direct child's terminal state immediately, while
+// drained can still be false. completeExit closes `done` after descendant and
+// output cleanup so proc_wait also guarantees final logs are available.
+func (p *managedProc) markExited(code int, sig syscall.Signal) bool {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	if !p.running {
-		p.mu.Unlock()
-		return
+		return false
 	}
 	p.running = false
 	p.exitCode = code
 	p.exitSignal = sig
 	p.exitedAt = time.Now()
+	return true
+}
+
+func (p *managedProc) completeExit() {
+	p.mu.Lock()
+	if p.doneClosed {
+		p.mu.Unlock()
+		return
+	}
+	p.doneClosed = true
 	done := p.done
 	p.mu.Unlock()
 	close(done)
+}
+
+func (p *managedProc) outputDrained() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.stdoutEOF && p.stderrEOF
+}
+
+// finishProcessGroup closes the lifecycle represented by one managed handle.
+// Children that stayed in the process group are still ours even after the
+// original leader exits, so kill that group rather than leaving an untracked
+// background child consuming the guest's resources. A child that deliberately
+// called setsid(2) left the group and cannot be reached without a cgroup; after
+// a bounded drain grace we sever inherited output fds so it also cannot keep a
+// stream open forever.
+func (p *managedProc) finishProcessGroup() {
+	procHandoffGate.RLock()
+	defer procHandoffGate.RUnlock()
+	if p.pid <= 1 {
+		return
+	}
+	members := processGroupMembers(p.pid)
+	if err := p.signal(syscall.SIGKILL, true); err != nil && err != syscall.ESRCH {
+		// There is no caller waiting for this cleanup result. The process record
+		// still reports the direct child's real status; this is best-effort
+		// containment of anything it left behind.
+		fmt.Fprintf(os.Stderr, "[invm-agent] cleanup process group %d: %v\n", p.pid, err)
+	}
+	for pid := range processGroupMembers(p.pid) {
+		members[pid] = struct{}{}
+	}
+	// The agent is commonly PID 1, so descendants whose shell exited reparent
+	// here. Reap only PIDs proven to belong to this managed group; a global
+	// wait4(-1) would steal statuses from exec.Cmd.Wait.
+	for pid := range members {
+		go reapManagedOrphan(pid)
+	}
+	// kill(2) only queues the signal. Do not close the handle lifecycle while a
+	// same-group descendant is still schedulable: callers use proc_wait as the
+	// point after which cleanup is complete, not merely requested.
+	groupDeadline := time.Now().Add(procGroupExitGrace)
+	for processGroupHasLiveMembers(p.pid) && time.Now().Before(groupDeadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	deadline := time.Now().Add(procOutputDrainGrace)
+	for !p.outputDrained() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if p.outputDrained() {
+		return
+	}
+	p.mu.Lock()
+	stdoutR, stderrR, ptmx := p.stdoutR, p.stderrR, p.ptmx
+	p.mu.Unlock()
+	if stdoutR != nil {
+		_ = stdoutR.Close()
+	}
+	if stderrR != nil && stderrR != stdoutR {
+		_ = stderrR.Close()
+	}
+	if ptmx != nil && ptmx != stdoutR && ptmx != stderrR {
+		_ = ptmx.Close()
+	}
+}
+
+func processGroupMembers(pgid int) map[int]struct{} {
+	out := map[int]struct{}{}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return out
+	}
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid <= 1 || pid == pgid {
+			continue
+		}
+		stat, err := os.ReadFile("/proc/" + entry.Name() + "/stat")
+		if err != nil {
+			continue
+		}
+		closeParen := strings.LastIndexByte(string(stat), ')')
+		if closeParen < 0 {
+			continue
+		}
+		fields := strings.Fields(string(stat[closeParen+1:]))
+		if len(fields) < 3 {
+			continue
+		}
+		gotPGID, err := strconv.Atoi(fields[2])
+		if err == nil && gotPGID == pgid {
+			out[pid] = struct{}{}
+		}
+	}
+	return out
+}
+
+func processGroupHasLiveMembers(pgid int) bool {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid <= 1 || pid == pgid {
+			continue
+		}
+		stat, err := os.ReadFile("/proc/" + entry.Name() + "/stat")
+		if err != nil {
+			continue
+		}
+		closeParen := strings.LastIndexByte(string(stat), ')')
+		if closeParen < 0 {
+			continue
+		}
+		fields := strings.Fields(string(stat[closeParen+1:]))
+		if len(fields) < 3 {
+			continue
+		}
+		gotPGID, err := strconv.Atoi(fields[2])
+		if err == nil && gotPGID == pgid && fields[0] != "Z" && fields[0] != "X" {
+			return true
+		}
+	}
+	return false
+}
+
+func reapManagedOrphan(pid int) {
+	for {
+		var ws syscall.WaitStatus
+		_, err := syscall.Wait4(pid, &ws, 0, nil)
+		if err == syscall.EINTR {
+			continue
+		}
+		return // success or ECHILD (another real parent owns it)
+	}
 }
 
 // signal delivers sig to the process, or to its whole process group when
@@ -366,8 +534,10 @@ func (p *managedProc) pump(f *os.File, ring *procRing) {
 	switch f {
 	case p.stdoutR:
 		p.stdoutR = nil
+		p.stdoutEOF = true
 	case p.stderrR:
 		p.stderrR = nil
+		p.stderrEOF = true
 	}
 	ptmx := p.ptmx
 	p.mu.Unlock()
@@ -376,6 +546,21 @@ func (p *managedProc) pump(f *os.File, ring *procRing) {
 		// proc_stdin fail for a process that is still alive behind a detached
 		// child. Leave it to releaseFDs().
 		_ = f.Close()
+	}
+}
+
+func (p *managedProc) startPumps() {
+	p.mu.Lock()
+	stdoutR, stderrR := p.stdoutR, p.stderrR
+	stdout, stderr := p.stdout, p.stderr
+	p.mu.Unlock()
+	if stdoutR != nil && stdout != nil {
+		p.pumpWG.Add(1)
+		go func() { defer p.pumpWG.Done(); p.pump(stdoutR, stdout) }()
+	}
+	if stderrR != nil && stderr != nil && stderrR != stdoutR {
+		p.pumpWG.Add(1)
+		go func() { defer p.pumpWG.Done(); p.pump(stderrR, stderr) }()
 	}
 }
 
@@ -464,6 +649,11 @@ type procRegistry struct {
 // there is exactly one agent per guest.
 var procReg = &procRegistry{procs: map[string]*managedProc{}}
 
+// The final handoff takes the write side. Process starts and exit cleanup take
+// the read side, so no process or output descriptor appears or disappears in
+// the snapshot-to-exec window.
+var procHandoffGate sync.RWMutex
+
 // Lock order is always registry.mu → managedProc.mu. Never the reverse: the
 // janitor walks the map holding registry.mu and then touches each record.
 
@@ -498,6 +688,8 @@ func (reg *procRegistry) count() int {
 // gcExited drops records whose retention window has elapsed. Returns how many
 // went. Running processes are never touched, however old.
 func (reg *procRegistry) gcExited(now time.Time) int {
+	procHandoffGate.RLock()
+	defer procHandoffGate.RUnlock()
 	retain := procRetention()
 	reg.mu.Lock()
 	dead := reg.gcExitedLocked(now, retain)
@@ -668,6 +860,8 @@ func newProcHandle() (string, error) {
 // ───────────────────── verbs ─────────────────────
 
 func doProcStart(r req) resp {
+	procHandoffGate.RLock()
+	defer procHandoffGate.RUnlock()
 	if len(r.Cmd) == 0 {
 		return resp{OK: false, Error: "empty cmd"}
 	}
@@ -711,6 +905,8 @@ func doProcStart(r req) resp {
 		stdout:    newProcRing(bufBytes),
 		stderr:    newProcRing(bufBytes),
 		running:   true,
+		// PTYs merge stderr into stdout and therefore have no stderr pump.
+		stderrEOF: r.PTY,
 		done:      make(chan struct{}),
 		// Set BEFORE the record is published. Assigning it after
 		// procReg.add(p) was a genuine data race (proven by -race against a
@@ -788,8 +984,7 @@ func doProcStart(r req) resp {
 
 	procReg.commitStart(p)
 	admitted = false // the reservation became a record
-	go p.pump(p.stdoutR, p.stdout)
-	go p.pump(p.stderrR, p.stderr)
+	p.startPumps()
 
 	// THE critical difference from doExec: nothing here kills the process when
 	// the RPC returns. The reaper only records the status.
@@ -815,7 +1010,13 @@ func doProcStart(r req) resp {
 			// genuinely unknown. -1 is reserved for exactly this.
 			code = -1
 		}
-		p.markExited(code, sig)
+		if !p.markExited(code, sig) {
+			return
+		}
+		// cmd.Wait only describes the original child. `drained:false` remains
+		// explicit while the rest of its group and output are being closed.
+		p.finishProcessGroup()
+		p.completeExit()
 	}()
 
 	if r.TimeoutMs > 0 {
@@ -858,6 +1059,7 @@ func doProcLogs(r req) resp {
 	se, seNext, seDrop := p.stderr.ReadFrom(r.StderrOffset, limit)
 	p.mu.Lock()
 	running, code, timedOut, sig := p.running, p.exitCode, p.timedOut, p.exitSignal
+	drained := p.stdoutEOF && p.stderrEOF
 	p.mu.Unlock()
 	out := resp{
 		OK: true,
@@ -866,6 +1068,7 @@ func doProcLogs(r req) resp {
 		// `bool,omitempty` the "stop, it is finished" answer was the one that
 		// disappeared from the JSON.
 		Running:       boolPtr(running),
+		Drained:       boolPtr(drained),
 		ExitCode:      code,
 		Signal:        int(sig),
 		TimedOut:      boolPtr(timedOut),
@@ -889,6 +1092,8 @@ func doProcLogs(r req) resp {
 }
 
 func doProcStdin(r req) resp {
+	procHandoffGate.RLock()
+	defer procHandoffGate.RUnlock()
 	p := procReg.get(r.Handle)
 	if p == nil {
 		return resp{OK: false, Error: "unknown handle"}
@@ -907,6 +1112,12 @@ func doProcStdin(r req) resp {
 	if closed || w == nil {
 		return resp{OK: false, Error: "stdin closed"}
 	}
+	p.stdinMu.Lock()
+	defer p.stdinMu.Unlock()
+	if err := w.SetWriteDeadline(time.Now().Add(procStdinWriteTimeout)); err != nil {
+		return resp{OK: false, Error: "stdin deadline: " + err.Error()}
+	}
+	defer func() { _ = w.SetWriteDeadline(time.Time{}) }()
 	written := 0
 	if len(data) > 0 {
 		n, err := w.Write(data)
@@ -1055,6 +1266,7 @@ func doAgentInfo() resp {
 	return resp{
 		OK:           true,
 		AgentVersion: agentVersion,
+		ImageSHA256:  currentAgentImageSHA256(),
 		// Coarse feature tags, not a version number. Add tags, never remove or
 		// repurpose them — a caller gates behaviour on membership.
 		Caps:      []string{"proc", "upgrade", "resize"},

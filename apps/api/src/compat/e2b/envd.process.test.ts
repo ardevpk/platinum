@@ -127,10 +127,10 @@ const b64 = (s: string) => Buffer.from(s, 'utf8').toString('base64');
 // Streaming RPCs carry `application/connect+json` and an enveloped request;
 // unary ones carry plain `application/json` with a bare message. Both shapes
 // are exercised, because a vendor client uses both.
-function streamRpc(method: string, body: unknown, query = '') {
+function streamRpc(method: string, body: unknown, query = '', headers: Record<string, string> = {}) {
   return new Request(`https://49983-abc.e2b.example.dev/process.Process/${method}${query}`, {
     method: 'POST',
-    headers: { 'content-type': 'application/connect+json', 'x-access-token': 'tok' },
+    headers: { 'content-type': 'application/connect+json', 'x-access-token': 'tok', ...headers },
     body: frameOf(body),
   });
 }
@@ -165,7 +165,7 @@ describe('process.Process/Start', () => {
     ];
     const res = await handleEnvdRequest(streamRpc('Start', {
       process: { cmd: '/bin/bash', args: ['-l', '-c', 'echo hello'], envs: { FOO: 'bar' }, cwd: '/w' },
-    }), 'abc');
+    }, '', { 'connect-timeout-ms': '60000' }), 'abc');
     expect(res.status).toBe(200);
     expect(res.headers.get('content-type')).toBe('application/connect+json');
 
@@ -181,13 +181,35 @@ describe('process.Process/Start', () => {
     expect(frames[4].body).toEqual({});
 
     // The bash wrapper is unwrapped (busybox rootfs has no bash), env and cwd
-    // are forwarded, and NO deadline is armed — a background process that died
-    // at 5 minutes would defeat the point.
+    // are forwarded, and the SDK's Connect deadline becomes an in-guest process
+    // deadline. It remains armed even if the Start response is disconnected.
     const start = calls.find((c) => c.op === 'start');
     expect(start.spec.cmd).toBe('echo hello');
     expect(start.spec.env).toEqual({ FOO: 'bar' });
     expect(start.spec.cwd).toBe('/w');
-    expect(start.spec.timeoutMs).toBe(0);
+    expect(start.spec.timeoutMs).toBe(60_000);
+  });
+
+  it('an omitted Connect deadline retains the legacy 300 s safety limit', async () => {
+    tailScript = [{ type: 'exit', exitCode: 0, stdoutOffset: 0, stderrOffset: 0 }];
+    await framesOf(await handleEnvdRequest(streamRpc('Start', { process: { cmd: 'sleep', args: ['9'] } }), 'abc'));
+    expect(calls.find((c) => c.op === 'start').spec.timeoutMs).toBe(300_000);
+  });
+
+  it('an explicit zero Connect deadline keeps intentional background servers unbounded', async () => {
+    tailScript = [{ type: 'exit', exitCode: 0, stdoutOffset: 0, stderrOffset: 0 }];
+    await framesOf(await handleEnvdRequest(streamRpc('Start', { process: { cmd: 'sleep', args: ['9'] } }, '', {
+      'connect-timeout-ms': '0',
+    }), 'abc'));
+    expect(calls.find((c) => c.op === 'start').spec.timeoutMs).toBe(0);
+  });
+
+  it('rejects a malformed Connect deadline before starting anything', async () => {
+    const res = await handleEnvdRequest(streamRpc('Start', { process: { cmd: 'true', args: [] } }, '', {
+      'connect-timeout-ms': 'forever',
+    }), 'abc');
+    expect(res.status).toBe(400);
+    expect(calls.some((c) => c.op === 'start')).toBe(false);
   });
 
   it('a non-zero exit is reported as failed, with the code', async () => {
@@ -241,6 +263,18 @@ describe('process.Process/Start', () => {
     ];
     const streamed = await framesOf(await handleEnvdRequest(streamRpc('Start', { process: { cmd: 'x', args: [] } }), 'abc'));
     expect(buffered).toEqual(streamed);
+  });
+
+  it('?wait=1 refuses output above the control-plane buffer cap', async () => {
+    const chunk = Buffer.alloc(64 * 1024, 0x78);
+    // Framing/base64 makes these 17 chunks exceed the 1 MiB cap. The command keeps running and
+    // remains reconnectable; only this unsafe buffered representation fails.
+    tailScript = Array.from({ length: 17 }, (_, i) => ({
+      type: 'stdout', data: chunk, offset: (i + 1) * chunk.length, dropped: 0,
+    }));
+    const res = await handleEnvdRequest(streamRpc('Start', { process: { cmd: 'yes', args: [] } }, '?wait=1'), 'abc');
+    expect(res.status).toBe(413);
+    expect((await res.json() as any).message).toContain('remove ?wait=1');
   });
 
   it('a client hang-up stops the poll behind the stream', async () => {

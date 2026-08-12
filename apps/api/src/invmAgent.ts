@@ -344,6 +344,8 @@ export type ProcLogs = {
   stdout_dropped: number;
   stderr_dropped: number;
   running: boolean;
+  /** True only after both output pumps reached EOF. */
+  drained?: boolean;
   exit_code: number;
   timed_out?: boolean;
   /** The signal that killed the process, present ONLY for a signal death — 0 is
@@ -423,7 +425,7 @@ export async function procLogs(
     ok: boolean; stdout?: string; stderr?: string;
     stdout_offset?: number; stderr_offset?: number;
     stdout_dropped?: number; stderr_dropped?: number;
-    running?: boolean; exit_code?: number; timed_out?: boolean; signal?: number; error?: string;
+    running?: boolean; drained?: boolean; exit_code?: number; timed_out?: boolean; signal?: number; error?: string;
   }>(sandboxId, {
     op: 'proc_logs',
     handle,
@@ -453,6 +455,7 @@ export async function procLogs(
     stdout_dropped: r.stdout_dropped ?? 0,
     stderr_dropped: r.stderr_dropped ?? 0,
     running: r.running ?? false,
+    ...(r.drained !== undefined ? { drained: r.drained } : {}),
     exit_code: r.exit_code ?? 0,
     ...(r.timed_out !== undefined ? { timed_out: r.timed_out } : {}),
     ...(r.signal !== undefined ? { signal: r.signal } : {}),
@@ -530,11 +533,10 @@ export async function procResize(
  *
  *  `timed_out:true` means the WAIT timed out, NOT that the process did: the
  *  process is left running and a later call still collects its exit code. The
- *  guest caps the wait at 300s to stay under the host-agent's 305s vsock
- *  backstop; we clamp to the same number here so the RPC deadline can never be
- *  the shorter of the two (which would abort a wait the guest was about to
- *  answer, and leave the caller unable to tell that apart from a dead guest). */
-const PROC_WAIT_MAX_MS = 300_000;
+ *  The guest can wait longer, but the control-plane HTTP edge cannot: Bun
+ *  aborts idle requests at 60s. A 55s slice leaves transport slack and SDKs
+ *  spend longer budgets as consecutive waits. */
+const PROC_WAIT_MAX_MS = 55_000;
 export async function procWait(
   sandboxId: string,
   handle: string,
@@ -553,7 +555,7 @@ export async function procWait(
 export async function agentInfo(
   sandboxId: string,
   timeoutMs = 5000,
-): Promise<{ ok: boolean; agent_version?: string; caps?: string[]; pid?: number; uptime_sec?: number; proc_count?: number; error?: string }> {
+): Promise<{ ok: boolean; agent_version?: string; image_sha256?: string; caps?: string[]; pid?: number; uptime_sec?: number; proc_count?: number; error?: string }> {
   return await rpcJSON(sandboxId, { op: 'agent_info' }, timeoutMs);
 }
 

@@ -875,13 +875,13 @@ class AsyncProcess:
     async def wait(self, timeout_ms: int = 300_000) -> "AsyncProcess":
         """Block until the process exits, then return this handle (updated).
 
-        Server-side wait, spent as consecutive 300s slices because that is the
-        guest's own per-wait cap — see ``Process.wait`` for the full contract.
+        Server-side wait, spent as consecutive 55s slices below the control
+        plane's HTTP edge — see ``Process.wait`` for the full contract.
         Raises ``PlatinumTimeoutError`` on expiry; the process is left running.
         """
         deadline = time.time() + timeout_ms / 1000.0
         while True:
-            slice_ms = max(0, min(int((deadline - time.time()) * 1000), 300_000))
+            slice_ms = max(0, min(int((deadline - time.time()) * 1000), 55_000))
             _apply_proc_record(self, await self._c.request(
                 "GET", self._route, query={"wait_ms": slice_ms},
                 timeout=slice_ms / 1000.0 + 10.0))

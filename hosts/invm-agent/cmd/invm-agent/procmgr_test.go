@@ -397,6 +397,35 @@ func TestProcStartOutlivesTheRPC(t *testing.T) {
 	}
 }
 
+func TestProcLeaderExitKillsSameGroupChildAndDrains(t *testing.T) {
+	resetProcRegistry(t)
+	r := doProcStart(req{Cmd: []string{"sh", "-c", "sleep 30 & echo $!"}})
+	if !r.OK {
+		t.Fatalf("proc_start: %s", r.Error)
+	}
+	waitForExit(t, r.Handle, 5*time.Second)
+	stdout, _ := logsOf(t, r.Handle)
+	child, err := strconv.Atoi(strings.TrimSpace(stdout))
+	if err != nil || child <= 0 {
+		t.Fatalf("background child pid %q: %v", stdout, err)
+	}
+	if err := syscall.Kill(child, 0); err == nil {
+		stat, readErr := os.ReadFile(fmt.Sprintf("/proc/%d/stat", child))
+		// A zombie is already dead and only awaits its real parent's reaper. Any
+		// other state proves the handle abandoned a live same-group descendant.
+		if readErr == nil {
+			closeParen := strings.LastIndexByte(string(stat), ')')
+			if closeParen < 0 || closeParen+2 >= len(stat) || stat[closeParen+2] != 'Z' {
+				t.Fatalf("same-group background child %d survived leader exit: %s", child, stat)
+			}
+		}
+	}
+	logs := doProcLogs(req{Handle: r.Handle})
+	if logs.Drained == nil || !*logs.Drained {
+		t.Fatalf("leader exit did not reach a drained terminal state: %+v", logs)
+	}
+}
+
 func TestProcStartRejectsBadInput(t *testing.T) {
 	resetProcRegistry(t)
 	if r := doProcStart(req{}); r.OK || r.Error != "empty cmd" {
@@ -536,6 +565,24 @@ func TestProcStdinWriteAndClose(t *testing.T) {
 	}
 }
 
+func TestProcStdinWriteCannotBlockAHandlerForever(t *testing.T) {
+	resetProcRegistry(t)
+	r := doProcStart(req{Cmd: []string{"sh", "-c", "sleep 30"}})
+	if !r.OK {
+		t.Fatalf("start: %+v", r)
+	}
+	defer doProcKill(req{Handle: r.Handle})
+	payload := base64.StdEncoding.EncodeToString(make([]byte, 1024*1024))
+	started := time.Now()
+	got := doProcStdin(req{Handle: r.Handle, Data: payload})
+	if got.OK || !strings.Contains(strings.ToLower(got.Error), "timeout") {
+		t.Fatalf("blocked stdin write = %+v, want bounded timeout", got)
+	}
+	if elapsed := time.Since(started); elapsed > procStdinWriteTimeout+2*time.Second {
+		t.Fatalf("stdin deadline took %v", elapsed)
+	}
+}
+
 // Process output is arbitrary bytes. The legacy exec verb puts them in a JSON
 // string, which replaces every invalid UTF-8 sequence with U+FFFD; proc_logs
 // must round-trip them exactly.
@@ -580,6 +627,9 @@ func TestProcLogsOffsetsAndLimit(t *testing.T) {
 	// report liveness", i.e. unable to trust the exit_code sitting next to it.
 	if second.TimedOut == nil {
 		t.Fatal("timed_out missing from a proc_logs reply")
+	}
+	if second.Drained == nil || !*second.Drained {
+		t.Fatalf("proc_logs did not state that final output was drained: %+v", second)
 	}
 }
 
@@ -909,8 +959,11 @@ func TestProcResizeOnlyForPTY(t *testing.T) {
 func TestAgentInfoIsTheCapabilityProbe(t *testing.T) {
 	resetProcRegistry(t)
 	r := doAgentInfo()
-	if !r.OK || r.AgentVersion == "" {
+	if !r.OK || r.AgentVersion == "" || len(r.ImageSHA256) != 64 {
 		t.Fatalf("agent_info: %+v", r)
+	}
+	if want := sha256Of(t, "/proc/self/exe"); r.ImageSHA256 != want {
+		t.Fatalf("agent_info image digest %s, want running image %s", r.ImageSHA256, want)
 	}
 	if r.Pid != os.Getpid() {
 		t.Fatalf("pid %d, want %d", r.Pid, os.Getpid())

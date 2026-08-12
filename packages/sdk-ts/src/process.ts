@@ -117,6 +117,8 @@ export interface ProcessLogs {
   stdout_dropped: number;
   stderr_dropped: number;
   running: boolean;
+  /** True only after the process exited and both output pumps reached EOF. */
+  drained?: boolean;
   exit_code: number;
   /** WHICH signal killed the process, present only for a signal death — the
    *  same field, with the same contract, as `ManagedProcess.signal` (a number
@@ -127,11 +129,7 @@ export interface ProcessLogs {
    *  It is here so a caller tailing a log does not have to fetch the record to
    *  learn that `exit_code: 143` was a SIGTERM rather than a deliberate
    *  `exit(143)` — the two are indistinguishable from the code alone.
-   *
-   *  NOTE: the API's /logs reply does not forward it yet (it projects a fixed
-   *  field list that predates the guest's `signal`), so today this is always
-   *  absent here and `info()` is where the answer lives. Declared and carried
-   *  through regardless, so the day it is forwarded no client needs changing. */
+   */
   signal?: number;
   timed_out?: boolean;
 }
@@ -250,7 +248,7 @@ export interface ProcessStreamOptions {
 export interface ProcessWaitOptions extends ProcessCallOptions {
   /** Overall deadline. Omitted means wait indefinitely, which is usually what
    *  you want for a managed process — the SDK re-issues the server-side wait in
-   *  300 s slices (the guest's cap) rather than polling. Exceeding a deadline
+   *  55 s slices (below the control-plane HTTP edge) rather than polling. Exceeding a deadline
    *  you DID set throws PlatinumTimeoutError and leaves the process running. */
   timeoutMs?: number;
 }
@@ -263,10 +261,9 @@ export interface ProcessStdinResult {
 
 // ───────────────────────── helpers ─────────────────────────
 
-// The guest's own per-wait ceiling (protocol doc: proc_wait is capped at 300 s
-// to stay under the host's vsock deadline). wait() slices a longer wait into
-// these rather than polling, so a 40-minute build costs 8 requests.
-const SERVER_MAX_WAIT_MS = 300_000;
+// One slice stays below the control plane's 60 s idle-request edge. wait()
+// spends a longer caller budget as consecutive slices rather than client polls.
+const SERVER_MAX_WAIT_MS = 55_000;
 // Server-side cap on one SSE connection, and its floor. Mirrored here so the
 // SDK's own per-connection abort timer is derived from the value the server
 // will actually use, not from whatever the caller typed.
@@ -496,7 +493,7 @@ export class ProcessHandle {
    * This process's registry record.
    *
    * `waitMs` blocks SERVER-side until the process exits or that many ms elapse
-   * (capped at 300 s by the guest), so "tell me when it is done" is one request
+   * (capped at 55 s by the HTTP edge), so "tell me when it is done" is one request
    * instead of a poll loop that is both slower to notice the exit and more
    * traffic. The reply's `wait_timed_out` says the WAIT gave up; the record's
    * own `timed_out` says the PROCESS was killed by its deadline.
@@ -565,6 +562,7 @@ export class ProcessHandle {
       stdout_dropped: num(r?.stdout_dropped),
       stderr_dropped: num(r?.stderr_dropped),
       running:        r?.running === true,
+      ...(r?.drained !== undefined ? { drained: r.drained === true } : {}),
       exit_code:      num(r?.exit_code),
       // Same omit-unless-signalled rule as toManagedProcess: a synthesized 0
       // would read as "killed by signal 0", which is not a thing.
@@ -687,8 +685,8 @@ export class ProcessHandle {
   /**
    * Block until the process exits, and return its final record.
    *
-   * The wait happens SERVER-side in 300 s slices (the guest's own cap), not as
-   * a client poll loop: an hour-long build costs 12 requests and the exit is
+   * The wait happens SERVER-side in 55 s slices (below the HTTP edge), not as
+   * a client poll loop: an hour-long build costs about 66 requests and the exit is
    * noticed the instant it happens. With no `timeoutMs` this waits
    * indefinitely, which is the normal thing to want from a managed process; a
    * `timeoutMs` you do set throws PlatinumTimeoutError and leaves the process

@@ -291,9 +291,10 @@ func TestUpgradeAcceptsABinaryStagedOnAnotherFilesystem(t *testing.T) {
 	}
 }
 
-// The same-filesystem case must still be a plain rename: no copy, no temp, no
-// second pass over several MiB inside a guest.
-func TestUpgradeRenamesDirectlyOnTheSameFilesystem(t *testing.T) {
+// Same-filesystem staging still goes through a hash-while-copying descriptor.
+// Renaming the caller's pathname directly would let another guest process swap
+// it after verification and install bytes the digest gate never saw.
+func TestUpgradeRehashesOnTheSameFilesystem(t *testing.T) {
 	resetProcRegistry(t)
 	installDir := t.TempDir()
 	install := filepath.Join(installDir, "invm-agent")
@@ -317,9 +318,8 @@ func TestUpgradeRenamesDirectlyOnTheSameFilesystem(t *testing.T) {
 		t.Fatalf("same-filesystem upgrade rejected: %q", out.Error)
 	}
 	abort()
-	// One entry left: the installed agent. The staged file was renamed INTO it,
-	// and no temp was ever created — proving the direct path was taken rather
-	// than a needless copy.
+	// One entry left: the installed agent. The verified temp was renamed into it
+	// and the caller's staged pathname was consumed after the safe copy.
 	entries, err := os.ReadDir(installDir)
 	if err != nil {
 		t.Fatalf("readdir: %v", err)
@@ -332,18 +332,17 @@ func TestUpgradeRenamesDirectlyOnTheSameFilesystem(t *testing.T) {
 		t.Fatalf("install dir holds %v, want just the installed agent", names)
 	}
 	if got, _ := os.ReadFile(install); string(got) != string(src) {
-		t.Fatal("direct rename did not install the staged bytes")
+		t.Fatal("verified copy did not install the staged bytes")
 	}
 }
 
-// The copy is hashed as it is written, against the digest the caller already
-// verified. That closes the window between verification and install, in which
-// anything else in the guest can swap the staged file for something no gate
-// ever saw — and installing an unverified binary is unrecoverable.
-func TestStageIntoInstallDirRejectsAFileThatChangedAfterVerification(t *testing.T) {
+// The copy is hashed on the SAME-filesystem path too. That is the regression:
+// the old fast path returned the caller's pathname directly and never compared
+// its current bytes with the digest already verified.
+func TestSameFilesystemStageRejectsAFileThatChangedAfterVerification(t *testing.T) {
 	installDir := t.TempDir()
 	install := filepath.Join(installDir, "invm-agent")
-	staged := stageOnAnotherFilesystem(t, installDir)
+	staged := filepath.Join(installDir, "staged-agent")
 	// Whatever the caller verified, this is not it.
 	if err := os.WriteFile(staged, []byte("swapped out from under the upgrade"), 0o644); err != nil {
 		t.Fatalf("rewrite staged: %v", err)
@@ -732,6 +731,57 @@ func TestAdoptHandoffDeletesTheStateFile(t *testing.T) {
 }
 
 // ───────────────────── fd flags ─────────────────────
+
+// The old 50ms reply grace ran with live output pumps after the ring snapshot,
+// so bytes consumed in that window vanished at execve. Rotation closes the old
+// readers, waits for already-read bytes to hit the ring, and parks duplicate fds
+// for the incoming image (or resumes them when exec does not happen).
+func TestHandoffOutputRotationPreservesPastAndFutureBytes(t *testing.T) {
+	resetProcRegistry(t)
+	r := doProcStart(req{Cmd: []string{"sh", "-c", "printf before; sleep 1; printf after"}})
+	if !r.OK {
+		t.Fatalf("proc_start: %s", r.Error)
+	}
+	defer doProcKill(req{Handle: r.Handle})
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for {
+		page := doProcLogs(req{Handle: r.Handle})
+		if page.StdoutOffset >= int64(len("before")) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("initial output never reached the ring")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	procHandoffGate.Lock()
+	resume, err := rotateOutputPumpsForHandoff()
+	if err != nil {
+		procHandoffGate.Unlock()
+		t.Fatalf("rotate output pumps: %v", err)
+	}
+	st := captureHandoffState(-1)
+	resume() // simulate an execve failure: the old image must remain usable
+	procHandoffGate.Unlock()
+
+	if len(st.Procs) != 1 {
+		t.Fatalf("final handoff snapshot lost process: %+v", st.Procs)
+	}
+	snap := string(st.Procs[0].StdoutData)
+	// Depending on scheduler timing, `after` may reach the ring just before the
+	// duplicate reader is parked. Both orders are valid; it must contain every
+	// pre-rotation byte and remain an exact prefix of the eventual log.
+	if !strings.HasPrefix(snap, "before") || !strings.HasPrefix("beforeafter", snap) {
+		t.Fatalf("final handoff snapshot is not a lossless prefix: %q", snap)
+	}
+	waitForExit(t, r.Handle, 5*time.Second)
+	stdout, _ := logsOf(t, r.Handle)
+	if stdout != "beforeafter" {
+		t.Fatalf("resumed pump returned %q, want beforeafter", stdout)
+	}
+}
 
 func TestSetCloexecRoundTrip(t *testing.T) {
 	var fds [2]int
@@ -1141,8 +1191,8 @@ test binary) and then replaces this process image, so it cannot run in-process.
 Manual recipe against a real sandbox:
   1. build:    GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build \
                  -ldflags "-X main.agentVersion=upgrade-probe" ./cmd/invm-agent
-  2. stage:    write_file the binary to /tmp/invm-agent.new (same filesystem as
-               the installed agent — rename(2) cannot cross one)
+  2. stage:    write_file the binary to /tmp/invm-agent.new (the agent safely
+               copies and re-hashes it into the install directory)
   3. upgrade:  {"op":"agent_upgrade","path":"/tmp/invm-agent.new","sha256":"<hex>"}
   4. assert:   the reply arrives (not a dropped connection) with the NEW version,
                agent_info reports it, the pid is UNCHANGED, and every proc_start
@@ -1154,4 +1204,22 @@ func TestVersionFlagNeedsABuiltBinary(t *testing.T) {
 	t.Skip(`maybePrintVersion calls os.Exit, so it cannot be exercised in-process.
 Covered end to end by verifyStagedAgent, which runs "<staged> --version" as a
 child: build the agent and run "invm-agent --version" to see it directly.`)
+}
+
+func TestVersionInvocationMustBeTheOnlyArgument(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"invm-agent", "--version"}, true},
+		{[]string{"invm-agent", "-version"}, true},
+		{[]string{"invm-agent", "-v"}, true},
+		{[]string{"invm-agent"}, false},
+		{[]string{"invm-agent", "root=/dev/vda", "-v"}, false},
+		{[]string{"invm-agent", "-v", "console=ttyS0"}, false},
+	} {
+		if got := versionInvocation(tc.args); got != tc.want {
+			t.Errorf("versionInvocation(%q) = %v, want %v", tc.args, got, tc.want)
+		}
+	}
 }

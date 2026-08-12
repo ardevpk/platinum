@@ -148,6 +148,9 @@ type resp struct {
 	// never heard of the field. It is now always present on proc_logs and
 	// proc_wait, and still absent everywhere else.
 	Running *bool `json:"running,omitempty"`
+	// Drained is explicit on proc_logs: false means an output pump can still
+	// append bytes even though the direct process has exited.
+	Drained *bool `json:"drained,omitempty"`
 	// Signal carries WHICH signal terminated the process, alongside the 128+N
 	// in ExitCode. omitempty is safe here where it is not for the bools: 0 is
 	// not a signal a process can die from, so absent and 0 both mean "not
@@ -155,6 +158,7 @@ type resp struct {
 	Signal       int      `json:"signal,omitempty"`
 	Written      int      `json:"written,omitempty"`
 	AgentVersion string   `json:"agent_version,omitempty"`
+	ImageSHA256  string   `json:"image_sha256,omitempty"`
 	Caps         []string `json:"caps,omitempty"`
 	UptimeSec    int64    `json:"uptime_sec,omitempty"`
 	ProcCount    int      `json:"proc_count,omitempty"`

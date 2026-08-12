@@ -92,6 +92,7 @@ export const COMPONENTS: Record<string, JSON> = {
       stdout_dropped: { type: 'integer', description: 'Bytes evicted from the ring before this read reached them — a HOLE. Non-zero means the returned data starts at offset + dropped; surface it rather than concatenating across the gap.' },
       stderr_dropped: { type: 'integer' },
       running: { type: 'boolean' },
+      drained: { type: 'boolean', description: 'Both output streams reached EOF. When false, final bytes may still arrive even if running is false.' },
       exit_code: { type: 'integer' },
       timed_out: { type: 'boolean' },
     },

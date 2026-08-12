@@ -80,6 +80,7 @@ export interface NeutralProcLogs {
   stdoutDropped: number;
   stderrDropped: number;
   running: boolean;
+  drained?: boolean;
   exitCode: number;
   timedOut?: boolean;
 }
@@ -206,6 +207,7 @@ export async function readProcessLogsResolved(
     stdoutDropped: Number(r?.stdout_dropped ?? 0),
     stderrDropped: Number(r?.stderr_dropped ?? 0),
     running: r?.running === true,
+    ...(r?.drained !== undefined ? { drained: r.drained === true } : {}),
     exitCode: Number(r?.exit_code ?? 0),
     ...(r?.timed_out !== undefined ? { timedOut: r.timed_out === true } : {}),
   };
@@ -378,7 +380,7 @@ export async function* tailProcess(
       // Exit only once the buffers are drained. Checking `running` alone would
       // cut the last chunk of a process that wrote and exited between polls —
       // which is most short commands, and precisely the output that matters.
-      if (!poll.running && produced === 0) {
+      if (!poll.running && (poll.drained === true || (poll.drained === undefined && produced === 0))) {
         yield {
           type: 'exit', exitCode: poll.exitCode,
           ...(poll.timedOut !== undefined ? { timedOut: poll.timedOut } : {}),

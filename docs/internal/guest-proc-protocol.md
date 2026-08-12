@@ -9,7 +9,7 @@ as "this guest is too old for managed processes" rather than an error.
 
 There is no handshake. Capability discovery is one round trip:
 
-    {"op":"agent_info"}  ->  {"ok":true,"agent_version":"...","caps":["proc","upgrade",...]}
+    {"op":"agent_info"}  ->  {"ok":true,"agent_version":"...","image_sha256":"...","caps":["proc","upgrade",...]}
 
 Old agents answer `{"ok":false,"error":"unknown op: agent_info"}`. That negative
 answer IS the version signal: no `agent_info` means no `proc_*`, no `agent_upgrade`.
@@ -99,7 +99,7 @@ recoverable.
     resp: {"ok":true,"stdout":"<base64>","stderr":"<base64>",
            "stdout_offset":4096,"stderr_offset":0,
            "stdout_dropped":0,"stderr_dropped":0,
-           "running":true,"exit_code":0,"timed_out":false}
+           "running":true,"drained":false,"exit_code":0,"timed_out":false}
 
 - `offset`/`stderr_offset` are ABSOLUTE byte counts since process start, not buffer
   positions. Pass back the `*_offset` from the previous reply to continue exactly
@@ -116,8 +116,16 @@ recoverable.
 - `limit` caps bytes returned per stream (default 64 KiB, hard max 4 MiB).
 - `running` and `timed_out` are ALWAYS present, including when false — see
   "Booleans that mean false" below. `signal` appears only for a signal death.
+- `drained` is always present on new agents and becomes true only after both
+  output pumps reached EOF. A tail must not infer that one quiet read after
+  `running:false` means the final bytes have arrived. Older agents omit it, so
+  callers retain the quiet-read fallback only for backward compatibility.
 
 ### `proc_stdin`
+
+Writes have a 5 s guest-side deadline. A child that stops reading its pipe
+therefore cannot park unbounded agent handlers; a partial write reports both the
+error and the number of bytes accepted.
 
     req:  {"op":"proc_stdin","handle":"p_...","data":"<base64>","close_stdin":false}
     resp: {"ok":true,"written":12}
@@ -211,13 +219,10 @@ Sequence:
    ELF, and that `<path> --version` runs and prints a version. A binary that fails
    any check is rejected, the running agent is untouched, and nothing has been
    written next to it.
-3. The agent makes the staged bytes renameable onto the install path. Same
-   filesystem: no copy, the staged file is renamed directly. Different filesystem
-   (the `/tmp` case): the bytes are copied to a temp file IN THE INSTALL DIRECTORY,
-   hashed against the same digest as they are written, fsynced and chmod 0755 —
-   then that copy is renamed. `rename(2)` cannot cross a filesystem, and requiring
-   the caller to know the guest's mount layout was a detail neither an SDK nor the
-   CP can supply.
+3. The agent copies the staged bytes to a temp file IN THE INSTALL DIRECTORY,
+   hashes them against the same digest as they are written, fsyncs and chmods 0755,
+   then renames that copy. This works across filesystems and closes the pathname
+   substitution window on the same-filesystem case too.
 4. State is serialized: registry records, ring buffer contents, and the file
    descriptor numbers of the listener and every managed process's pipes/PTY. The
    `FD_CLOEXEC` flag is cleared on each so they survive the exec.
@@ -250,6 +255,7 @@ calls the way a global `wait4(-1)` reaper would.
 ### `agent_info`
 
     resp: {"ok":true,"agent_version":"...","caps":["proc","upgrade","resize"],
+           "image_sha256":"<64 lowercase hex>",
            "pid":1,"uptime_sec":8123,"proc_count":3}
 
 Cheap, side-effect free, and the capability probe described at the top.
@@ -257,8 +263,8 @@ Cheap, side-effect free, and the capability probe described at the top.
 ## Reserved response fields
 
 `handle`, `pid`, `procs`, `stdout_offset`, `stderr_offset`, `stdout_dropped`,
-`stderr_dropped`, `running`, `signal`, `written`, `agent_version`, `caps`,
-`uptime_sec`, `proc_count`. None of them appears in a reply to one of the older
+`stderr_dropped`, `running`, `drained`, `signal`, `written`, `agent_version`, `image_sha256`, `caps`,
+`image_sha256`, `uptime_sec`, `proc_count`. None of them appears in a reply to one of the older
 verbs, so no existing reply changes shape.
 
 `running` (and `timed_out`, which the older `exec` verb shares) is a tri-state on

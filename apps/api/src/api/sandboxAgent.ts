@@ -209,13 +209,15 @@ const VERIFY_DELAY_MS = 250;
  *  echoing the guest's optimism: the reply is written BEFORE the execve, so an
  *  `ok:true` means "installed and about to hand over", not "handed over". A
  *  failed execve leaves the OLD image serving (deliberately — degraded but alive
- *  beats dead in a guest with no supervisor), and the only way to see that from
- *  out here is that the version did not move. */
+ *  beats dead in a guest with no supervisor). The exact running-image digest,
+ *  rather than the human version string, proves which image answered. */
 async function probeAfterUpgrade(
   sandboxId: string,
   previousVersion: string | null,
-): Promise<{ version: string | null; changed: boolean; reachable: boolean }> {
+  expectedSHA256: string,
+): Promise<{ version: string | null; sha256: string | null; changed: boolean; reachable: boolean }> {
   let version: string | null = null;
+  let sha256: string | null = null;
   let reachable = false;
   for (let i = 0; i < VERIFY_ATTEMPTS; i++) {
     await Bun.sleep(VERIFY_DELAY_MS);
@@ -224,13 +226,9 @@ async function probeAfterUpgrade(
       if (r.ok) {
         reachable = true;
         version = r.agent_version ?? null;
-        // Stop early only on a version that MOVED. Re-installing the same
-        // version is legitimate (a rebuilt binary of the same tag), so an
-        // unchanged version keeps probing in case we caught the old image
-        // mid-handover — and simply runs out the budget when it is genuinely
-        // unchanged, which costs 1.5s on an operator route.
-        if (previousVersion === null || version !== previousVersion) {
-          return { version, changed: previousVersion !== null && version !== previousVersion, reachable };
+        sha256 = r.image_sha256 ?? null;
+        if (sha256 === expectedSHA256) {
+          return { version, sha256, changed: previousVersion !== null && version !== previousVersion, reachable };
         }
       }
     } catch {
@@ -238,7 +236,7 @@ async function probeAfterUpgrade(
       // a dial failure here is not evidence of anything yet.
     }
   }
-  return { version, changed: false, reachable };
+  return { version, sha256, changed: previousVersion !== null && version !== previousVersion, reachable };
 }
 
 export const sandboxAgentRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
@@ -249,7 +247,7 @@ export const sandboxAgentRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // on; `agent_version` is for humans and for telling one build from another
   // across an upgrade, never for feature detection. `uptime_sec` survives an
   // in-place upgrade on purpose (the agent has been up that long; only its image
-  // changed), so it is NOT a way to detect that one happened — the version is.
+  // changed), so it is NOT a way to detect that one happened — image_sha256 is.
   .get('/:id/agent', async (c) => {
     const t = await loadAgentTarget(c);
     if (t instanceof Response) return t;
@@ -260,6 +258,7 @@ export const sandboxAgentRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({
       sandbox_id: t.id,
       agent_version: r.agent_version ?? null,
+      image_sha256: r.image_sha256 ?? null,
       caps: r.caps ?? [],
       pid: r.pid ?? null,
       uptime_sec: r.uptime_sec ?? null,
@@ -276,11 +275,12 @@ export const sandboxAgentRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // refuses on a mismatch rather than installing half a binary.
   //
   // The answer distinguishes three outcomes a single `ok` could not:
-  //   200 + verified:true   — the agent came back on a DIFFERENT version.
+  //   200 + verified:true   — the agent came back on the staged binary's digest.
   //   200 + verified:false  — the guest accepted and acknowledged the upgrade,
   //                           but the post-probe has not seen the new version
-  //                           yet (still handing over, or the same version was
-  //                           reinstalled). Nothing is known to be wrong.
+  //                           yet (still handing over, or an older agent cannot
+  //                           report its running-image digest). Nothing is known
+  //                           to be wrong.
   //   502 agent_upgrade_unverified — the reply was LOST and the agent is either
   //                           unreachable or still reporting the old version.
   //                           The bytes may well be installed; what is not true
@@ -327,12 +327,12 @@ export const sandboxAgentRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return agentGuestError(c, 'agent_upgrade', r);
     }
 
-    const after = await probeAfterUpgrade(sbx.id, previousVersion);
+    const after = await probeAfterUpgrade(sbx.id, previousVersion, body.sha256);
     // The staged binary's version, as the guest read it from `--version` before
     // installing. Null when the reply was lost — hence the fall back to whatever
     // the box reports now.
     const stagedVersion = r?.agent_version ?? null;
-    const verified = after.changed || (stagedVersion !== null && after.version === stagedVersion);
+    const verified = after.sha256 === body.sha256;
 
     if (replyDropped && !verified) {
       // The one genuinely ambiguous outcome, reported as ambiguous. Both halves
@@ -345,6 +345,7 @@ export const sandboxAgentRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         metadata: {
           path: body.path, sha256: body.sha256,
           previous_version: previousVersion, observed_version: after.version,
+          observed_sha256: after.sha256,
           reply_dropped: true, drop_reason: dropReason,
         },
       });
@@ -354,7 +355,7 @@ export const sandboxAgentRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             + `${after.version ?? 'unknown'} — the new binary may be installed but the handover did not take effect`
           : `the upgrade reply was lost (${dropReason}) and the agent has not answered since — `
             + 'it may still be handing over; re-probe GET /agent before retrying',
-        { previous_version: previousVersion, observed_version: after.version, reachable: after.reachable });
+        { previous_version: previousVersion, observed_version: after.version, observed_sha256: after.sha256, reachable: after.reachable });
     }
 
     await audit(c, 'sandbox.agent_upgrade', {
@@ -363,6 +364,7 @@ export const sandboxAgentRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         path: body.path, sha256: body.sha256,
         previous_version: previousVersion,
         agent_version: stagedVersion ?? after.version,
+        observed_sha256: after.sha256,
         verified, reply_dropped: replyDropped,
       },
     });
@@ -376,6 +378,7 @@ export const sandboxAgentRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // What the post-probe actually observed, always — kept separate from the
       // field above so a caller can see the difference rather than infer it.
       observed_version: after.version,
+      observed_sha256: after.sha256,
       verified,
       reply_dropped: replyDropped,
     });

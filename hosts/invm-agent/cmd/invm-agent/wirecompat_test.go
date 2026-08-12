@@ -132,7 +132,7 @@ func TestNewVerbsAddFieldsOnlyToTheirOwnReplies(t *testing.T) {
 	if err := json.Unmarshal([]byte(info), &m); err != nil {
 		t.Fatalf("agent_info: %v (%s)", err, info)
 	}
-	for _, k := range []string{"agent_version", "caps", "pid"} {
+	for _, k := range []string{"agent_version", "image_sha256", "caps", "pid"} {
 		if _, ok := m[k]; !ok {
 			t.Errorf("agent_info missing %q: %s", k, info)
 		}
@@ -205,6 +205,13 @@ func TestProcRepliesAlwaysStateTheirBooleans(t *testing.T) {
 		if _, ok := m["signal"]; ok {
 			t.Errorf("%s reported a signal for a process that exited normally: %s", tc.what, tc.frame)
 		}
+	}
+	var logsMap map[string]any
+	if err := json.Unmarshal([]byte(logs), &logsMap); err != nil {
+		t.Fatalf("proc_logs: %v (%s)", err, logs)
+	}
+	if logsMap["drained"] != true {
+		t.Fatalf("proc_logs must explicitly report final-output drain: %s", logs)
 	}
 
 	// A signalled process reports both, and reports them in the same frame.

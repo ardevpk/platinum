@@ -1050,12 +1050,13 @@ def test_process_logs_text_is_str_and_limit_is_omitted_when_unset():
         return httpx.Response(200, json={
             "stdout": "hello\n", "stderr": "warn\n", "encoding": "utf8",
             "stdout_offset": 6, "stderr_offset": 5, "stdout_dropped": 0,
-            "stderr_dropped": 0, "running": False, "exit_code": 0, "timed_out": True})
+            "stderr_dropped": 0, "running": False, "drained": True,
+            "exit_code": 0, "timed_out": True})
 
     logs = Process(make_client(handler), "sbx_1", RECORD).logs()
     assert "limit" not in seen[0]
     assert logs.stdout == "hello\n" and logs.stderr == "warn\n"
-    assert logs.exit_code == 0 and logs.timed_out is True
+    assert logs.exit_code == 0 and logs.timed_out is True and logs.drained is True
 
 
 def test_process_stdin_text_vs_bytes_and_close():
@@ -1109,8 +1110,8 @@ def test_process_kill_and_resize_routes():
 
 
 def test_process_wait_slices_the_server_side_wait():
-    """A single guest wait is capped at 300s; a longer budget is spent as
-    consecutive waits rather than being silently truncated to 5 minutes."""
+    """A single HTTP wait is capped at 55s; a longer budget is spent as
+    consecutive waits rather than dying at the 60s edge."""
     waits = []
 
     def handler(req):
@@ -1121,7 +1122,7 @@ def test_process_wait_slices_the_server_side_wait():
                                          "wait_timed_out": False})
 
     p = Process(make_client(handler), "sbx_1", RECORD).wait(timeout_ms=600_000)
-    assert waits[0] == "300000"
+    assert waits[0] == "55000"
     assert p.running is False and p.exit_code == 0 and p.wait_timed_out is False
 
 

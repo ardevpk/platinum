@@ -1243,6 +1243,9 @@ const PROC_STREAM_KEEPALIVE_MS = 15_000;
 // One transient RPC failure is a resume rebinding a vsock listener; five in a
 // row is a guest that is not coming back.
 const PROC_STREAM_MAX_FAILURES = 5;
+// Bun aborts an otherwise-idle request at 60s. Keep one blocking wait slice
+// below that edge; SDKs spend longer caller budgets as consecutive slices.
+const PROC_HTTP_WAIT_MAX_MS = 55_000;
 
 // Guest env is a KEY=VALUE array. NUL is rejected rather than truncated because
 // execve's environ is NUL-terminated: a value containing one would silently
@@ -2960,7 +2963,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // GET /:id/processes/:handle — one record.
   //
   // ?wait_ms=N blocks server-side until the process exits or N ms elapse (the
-  // guest caps the wait at 300s). It exists so "run this and tell me when it is
+  // route caps the wait below the 60s HTTP edge). It exists so "run this and tell me when it is
   // done" is one request instead of a client-side poll loop, which at any sane
   // interval is both slower to notice the exit AND more vsock traffic.
   //
@@ -2978,8 +2981,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let waitTimedOut: boolean | undefined;
     if (waitRaw !== undefined) {
       const waitMs = Number(waitRaw);
-      if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > 300000) {
-        return err(c, 400, 'bad_request', 'wait_ms must be an integer between 0 and 300000');
+      if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > PROC_HTTP_WAIT_MAX_MS) {
+        return err(c, 400, 'bad_request', `wait_ms must be an integer between 0 and ${PROC_HTTP_WAIT_MAX_MS}`);
       }
       let w: Awaited<ReturnType<typeof procWait>>;
       try { w = await procWait(t.sbx.id, handle, waitMs); }
@@ -3058,6 +3061,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       stdout_dropped: r.stdout_dropped,
       stderr_dropped: r.stderr_dropped,
       running: r.running,
+      ...(r.drained !== undefined ? { drained: r.drained } : {}),
       exit_code: r.exit_code,
       ...(r.timed_out !== undefined ? { timed_out: r.timed_out } : {}),
       // Only on a signal death. The record routes already carry this; omitting
@@ -3246,6 +3250,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           return;
         }
         if (!poll) {
+          // Opening the SSE response was one admission, not a lifetime pass.
+          // Every subsequent guest read consumes the same per-sandbox bucket as
+          // /exec and /logs. A busy stream backs off instead of multiplying
+          // unmetered vsock traffic per viewer.
+          if (execFlood(t.id, t.auth)) {
+            interval = PROC_STREAM_MAX_MS;
+            await nap(interval);
+            continue;
+          }
+          bumpActivity(t.id);
           try {
             poll = await procLogs(t.sbx.id, handle, { offset: stdoutOffset, stderrOffset, limit: PROC_STREAM_LIMIT });
             failures = 0;
@@ -3286,6 +3300,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         stdoutOffset = poll.stdout_offset;
         stderrOffset = poll.stderr_offset;
         const running = poll.running;
+        const drained = poll.drained;
         const exitCode = poll.exit_code;
         const procTimedOut = poll.timed_out;
         const procSignal = poll.signal;
@@ -3294,7 +3309,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // Exit only once the buffers are drained. Checking `running` alone would
         // cut the last chunk of a process that wrote and exited between polls —
         // which is most short processes, and precisely the output that matters.
-        if (!running && produced === 0) {
+        if (!running && (drained === true || (drained === undefined && produced === 0))) {
           await emit('exit', {
             type: 'exit', exit_code: exitCode,
             ...(procTimedOut !== undefined ? { timed_out: procTimedOut } : {}),

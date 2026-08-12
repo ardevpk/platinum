@@ -120,13 +120,14 @@ const jsonOf = async (r: Response) => (await r.json()) as any;
 const argsOf = (op: string) => calls.find((c) => c.op === op)?.args;
 
 const SHA = 'a'.repeat(64);
+const OLD_SHA = 'b'.repeat(64);
 // Deliberately NOT under /tmp: the staging location is the caller's, and this
 // asserts the route never substitutes one of its own.
 const STAGED = '/opt/platinum/stage/invm-agent.next';
 
 const info = (over: Record<string, any> = {}) => ({
   ok: true, agent_version: '1.4.0', caps: ['proc', 'upgrade', 'resize'],
-  pid: 1, uptime_sec: 900, proc_count: 2, ...over,
+  image_sha256: OLD_SHA, pid: 1, uptime_sec: 900, proc_count: 2, ...over,
 });
 
 beforeEach(() => {
@@ -148,6 +149,7 @@ test('GET /agent returns the guest capability probe verbatim', async () => {
   expect(b).toEqual({
     sandbox_id: ID,
     agent_version: '1.4.0',
+    image_sha256: OLD_SHA,
     caps: ['proc', 'upgrade', 'resize'],
     pid: 1,
     uptime_sec: 900,
@@ -204,7 +206,7 @@ test('an admin credential that is bound to a host is still refused', async () =>
 // ── 3. upgrade happy path ───────────────────────────────────────────────────
 
 test('POST /agent/upgrade drives the guest and verifies the new version', async () => {
-  replies.agentInfo = (n: number) => (n === 0 ? info() : info({ agent_version: '1.5.0' }));
+  replies.agentInfo = (n: number) => (n === 0 ? info() : info({ agent_version: '1.5.0', image_sha256: SHA }));
   replies.agentUpgrade = { ok: true, agent_version: '1.5.0' };
 
   const r = await req('POST', `/${ID}/agent/upgrade`, { path: STAGED, sha256: SHA });
@@ -214,6 +216,7 @@ test('POST /agent/upgrade drives the guest and verifies the new version', async 
   expect(b.previous_version).toBe('1.4.0');
   expect(b.agent_version).toBe('1.5.0');
   expect(b.observed_version).toBe('1.5.0');
+  expect(b.observed_sha256).toBe(SHA);
   expect(b.verified).toBe(true);
   expect(b.reply_dropped).toBe(false);
 
@@ -230,18 +233,28 @@ test('POST /agent/upgrade drives the guest and verifies the new version', async 
   expect(a?.opts.metadata.verified).toBe(true);
 });
 
-test('a same-version reinstall succeeds without claiming it was verified', async () => {
-  replies.agentInfo = info();                                   // never moves
+test('a same-version reinstall is verified by the running image digest', async () => {
+  replies.agentInfo = (n: number) => n === 0 ? info() : info({ image_sha256: SHA });
   replies.agentUpgrade = { ok: true, agent_version: '1.4.0' };
   const r = await req('POST', `/${ID}/agent/upgrade`, { path: STAGED, sha256: SHA });
   expect(r.status).toBe(200);
   const b = await jsonOf(r);
   expect(b.ok).toBe(true);
-  // The guest reported the staged binary as the same version it already ran, and
-  // the probe agrees — so this IS verified in the only sense available: what the
-  // box reports matches what was installed.
+  // Human version strings may be reused. Exact bytes, not the label, prove the
+  // execve adopted the staged image.
   expect(b.verified).toBe(true);
   expect(b.observed_version).toBe('1.4.0');
+  expect(b.observed_sha256).toBe(SHA);
+});
+
+test('a same-version failed exec cannot falsely verify the old image', async () => {
+  replies.agentInfo = info(); // the old image keeps answering on its old digest
+  replies.agentUpgrade = { ok: true, agent_version: '1.4.0' };
+  const r = await req('POST', `/${ID}/agent/upgrade`, { path: STAGED, sha256: SHA });
+  expect(r.status).toBe(200);
+  const b = await jsonOf(r);
+  expect(b.verified).toBe(false);
+  expect(b.observed_sha256).toBe(OLD_SHA);
 });
 
 // ── 4. sha256 validation ────────────────────────────────────────────────────
@@ -312,7 +325,7 @@ test('a guest too old for agent_info 409s the upgrade before anything is attempt
 test('a dropped connection after a successful upgrade is SUCCESS', async () => {
   // The classic shape: the guest wrote ok:true, execve'd, and the socket died
   // before we read it. The new image answers on a new version.
-  replies.agentInfo = (n: number) => (n === 0 ? info() : info({ agent_version: '1.5.0' }));
+  replies.agentInfo = (n: number) => (n === 0 ? info() : info({ agent_version: '1.5.0', image_sha256: SHA }));
   replies.agentUpgrade = new Error('socket hang up');
 
   const r = await req('POST', `/${ID}/agent/upgrade`, { path: STAGED, sha256: SHA });

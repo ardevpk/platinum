@@ -28,6 +28,15 @@ import {
 
 const encoder = new TextEncoder();
 
+// `?wait=1` deliberately trades streaming for one buffered response, but that
+// must not turn a chatty command into an unbounded control-plane allocation.
+// One MiB keeps the compatibility escape hatch useful without making hundreds
+// of concurrent buffered commands a multi-gigabyte CP allocation. Larger output
+// must use the normal streaming response.
+const MAX_BUFFERED_CONNECT_BYTES = 1024 * 1024;
+const MAX_PROCESS_TIMEOUT_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_PROCESS_TIMEOUT_MS = 300_000;
+
 function envdError(status: number, message: string): Response {
   return Response.json({ code: status, message }, { status });
 }
@@ -314,9 +323,23 @@ function connectStream<T extends DescMessage>(
   if (buffered) {
     return (async () => {
       const parts: Uint8Array[] = [];
+      let total = 0;
       try {
-        for await (const value of messages) parts.push(encodeOne(value));
-        parts.push(endStreamFrame());
+        for await (const value of messages) {
+          const part = encodeOne(value);
+          total += part.length;
+          if (total > MAX_BUFFERED_CONNECT_BYTES) {
+            return envdError(413,
+              `buffered Connect response exceeded ${MAX_BUFFERED_CONNECT_BYTES} bytes; remove ?wait=1 and consume the streaming response`);
+          }
+          parts.push(part);
+        }
+        const end = endStreamFrame();
+        if (total + end.length > MAX_BUFFERED_CONNECT_BYTES) {
+          return envdError(413,
+            `buffered Connect response exceeded ${MAX_BUFFERED_CONNECT_BYTES} bytes; remove ?wait=1 and consume the streaming response`);
+        }
+        parts.push(end);
       } catch (e) {
         parts.push(endStreamFrame(e));
       }
@@ -348,6 +371,23 @@ function connectStream<T extends DescMessage>(
     cancel() { void iterator.return?.(undefined); },
   });
   return new Response(stream, { headers });
+}
+
+// Connect carries the caller's RPC deadline in this header. The E2B SDK sends
+// its command timeout here for BOTH foreground and background starts. Raw and
+// older clients that omit it retain the old route's 300 s safety deadline;
+// background callers that want an unbounded server explicitly send 0. The
+// deadline belongs to the managed process, not to this HTTP connection, so a
+// dropped response does not leak a forever-process and a reconnect still works.
+function processTimeoutMs(req: Request): number {
+  const raw = req.headers.get('connect-timeout-ms');
+  if (raw == null || raw === '') return DEFAULT_PROCESS_TIMEOUT_MS;
+  if (!/^\d+$/.test(raw)) throw new CompatError(400, 'Connect-Timeout-Ms must be a non-negative integer', 'invalid_argument');
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value > MAX_PROCESS_TIMEOUT_MS) {
+    throw new CompatError(400, `Connect-Timeout-Ms must be between 0 and ${MAX_PROCESS_TIMEOUT_MS}`, 'invalid_argument');
+  }
+  return value;
 }
 
 // ProcessEvent constructors. Wrapped rather than inlined because all four are
@@ -454,10 +494,10 @@ async function handleProcessStart(req: Request, auth: AuthCtx, sandboxId: string
       ...(pty ? { pty: true } : {}),
       ...(pty && size?.cols ? { cols: size.cols } : {}),
       ...(pty && size?.rows ? { rows: size.rows } : {}),
-      // NO deadline. A vendor's background command is expected to outlive the
-      // call, and the client enforces its own timeout by hanging up the stream;
-      // arming one here would kill a server minutes after it started serving.
-      timeoutMs: 0,
+      // The SDK's RPC deadline is also the process deadline. It survives a
+      // disconnected Start response, unlike a request-scoped abort, and a
+      // background caller can still request 0 explicitly for no deadline.
+      timeoutMs: processTimeoutMs(req),
     });
   } catch (e) {
     if (e instanceof ProcsUnsupportedError) return await legacyProcessStart(req, auth, sandboxId, input);

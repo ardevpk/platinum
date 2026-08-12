@@ -54,6 +54,29 @@ var agentVersion = "dev"
 // rolling upgrade look like a fleet-wide guest restart.
 var agentStartedAt = time.Now()
 
+var (
+	agentImageDigestOnce sync.Once
+	agentImageDigest     string
+)
+
+// currentAgentImageSHA256 hashes the inode this process is actually executing,
+// not its pathname (an upgrade renames a different inode over that name before
+// execve). Cached because agent_info may be polled during a rollout.
+func currentAgentImageSHA256() string {
+	agentImageDigestOnce.Do(func() {
+		f, err := os.Open("/proc/self/exe")
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		h := sha256.New()
+		if _, err := io.Copy(h, f); err == nil {
+			agentImageDigest = hex.EncodeToString(h.Sum(nil))
+		}
+	})
+	return agentImageDigest
+}
+
 const (
 	handoffEnv          = "PT_AGENT_HANDOFF"
 	handoffStateVersion = 1
@@ -75,12 +98,25 @@ const (
 // virtio-fs on its way to printing a string would be a spectacular way to
 // break a healthy sandbox during an upgrade check.
 func maybePrintVersion() {
-	for _, a := range os.Args[1:] {
-		switch a {
-		case "--version", "-version", "-v":
-			fmt.Println(agentVersion)
-			os.Exit(0)
-		}
+	if !versionInvocation(os.Args) {
+		return
+	}
+	fmt.Println(agentVersion)
+	os.Exit(0)
+}
+
+// A version probe is a complete invocation, not a flag that can appear among
+// PID-1 boot arguments. If a future init path passes `-v` for its own reason,
+// the agent must continue booting rather than exit(0) and take PID 1 down.
+func versionInvocation(args []string) bool {
+	if len(args) != 2 {
+		return false
+	}
+	switch args[1] {
+	case "--version", "-version", "-v":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -240,6 +276,107 @@ func fdNumberOf(f *os.File) int {
 		return -1
 	}
 	return fd
+}
+
+// duplicateManagedFile creates the descriptor the incoming image will own.
+// The duplicate starts CLOEXEC so any failure before the final handoff remains
+// sealed; captureHandoffState clears it only after the old pumps are stopped.
+func duplicateManagedFile(f *os.File, name string) (*os.File, error) {
+	if f == nil {
+		return nil, nil
+	}
+	rc, err := f.SyscallConn()
+	if err != nil {
+		return nil, err
+	}
+	dupFD := -1
+	var dupErr error
+	if err := rc.Control(func(fd uintptr) {
+		dupFD, dupErr = unix.FcntlInt(fd, unix.F_DUPFD_CLOEXEC, 3)
+	}); err != nil {
+		return nil, err
+	}
+	if dupErr != nil {
+		return nil, dupErr
+	}
+	return os.NewFile(uintptr(dupFD), name), nil
+}
+
+// rotateOutputPumpsForHandoff closes only the OLD image's read descriptors,
+// waits for its pump goroutines to commit any bytes they had already read, and
+// leaves duplicate descriptors parked for the new image. Bytes produced after
+// that remain in the kernel pipe/PTY until the adopted pump starts. This is the
+// barrier that makes the final ring snapshot lossless across execve.
+//
+// The caller holds procHandoffGate exclusively. The returned resume is required
+// when execve does not happen; it restarts pumps on the duplicate descriptors.
+func rotateOutputPumpsForHandoff() (resume func(), err error) {
+	var rotated []*managedProc
+	resumeOnce := sync.Once{}
+	resume = func() {
+		resumeOnce.Do(func() {
+			for _, p := range rotated {
+				p.startPumps()
+			}
+		})
+	}
+	fail := func(e error) (func(), error) {
+		resume()
+		return func() {}, e
+	}
+
+	for _, p := range procReg.all() {
+		p.mu.Lock()
+		oldStdout, oldStderr := p.stdoutR, p.stderrR
+		var newStdout, newStderr *os.File
+		if oldStdout != nil {
+			newStdout, err = duplicateManagedFile(oldStdout, "handoff-stdout:"+p.handle)
+			if err != nil {
+				p.mu.Unlock()
+				return fail(fmt.Errorf("duplicate stdout for %s: %w", p.handle, err))
+			}
+		}
+		if oldStderr != nil && oldStderr != oldStdout {
+			newStderr, err = duplicateManagedFile(oldStderr, "handoff-stderr:"+p.handle)
+			if err != nil {
+				if newStdout != nil {
+					_ = newStdout.Close()
+				}
+				p.mu.Unlock()
+				return fail(fmt.Errorf("duplicate stderr for %s: %w", p.handle, err))
+			}
+		}
+
+		if p.pty && oldStdout != nil {
+			p.ptmx, p.stdoutR = newStdout, newStdout
+			if p.stdin == oldStdout {
+				p.stdin = newStdout
+			}
+			p.stdoutEOF = false
+		} else {
+			if oldStdout != nil {
+				p.stdoutR = newStdout
+				p.stdoutEOF = false
+			}
+			if oldStderr != nil {
+				p.stderrR = newStderr
+				p.stderrEOF = false
+			}
+		}
+		p.mu.Unlock()
+
+		if oldStdout != nil {
+			_ = oldStdout.Close()
+		}
+		if oldStderr != nil && oldStderr != oldStdout {
+			_ = oldStderr.Close()
+		}
+		p.pumpWG.Wait()
+		if oldStdout != nil || oldStderr != nil {
+			rotated = append(rotated, p)
+		}
+	}
+	return resume, nil
 }
 
 // fdsOf lists every descriptor the state depends on. These are the ones whose
@@ -443,29 +580,18 @@ var agentInstallPath = func() (string, error) {
 // caller that cannot know it. Neither can the CP or an SDK — the mount table is
 // a property of the template, not of the API.
 //
-// So the agent handles it. When the staged file is on another filesystem, the
-// verified bytes are copied into the install DIRECTORY, fsynced, made
-// executable, and that copy is what gets renamed. The publish stays a single
-// atomic rename(2), which is the property that makes it safe to replace a file
-// that is the running program. When the two are already on one filesystem
-// nothing is copied and the staged file is renamed directly, as before.
+// So the agent handles it. The verified bytes are always copied into the
+// install DIRECTORY, fsynced, made executable, and that copy is what gets
+// renamed. The publish stays a single atomic rename(2), which is the property
+// that makes it safe to replace a file that is the running program.
 //
 // The copy is hashed as it is written and compared against the digest the
-// caller already verified. That is not distrust of io.Copy: it closes the
-// window between verification and install, during which anything else running
-// in the guest could have swapped the staged file for something none of the
-// gates ever saw. The bytes that get installed are the bytes that were hashed.
+// caller already verified. Always copying is important even on one filesystem:
+// it closes the pathname substitution window between the first digest check
+// and rename. The bytes that get installed are the bytes hashed through the
+// open source descriptor, never whatever later appears at the caller's path.
 func stageIntoInstallDir(staged, installPath, wantSHA string) (renameFrom string, dropTemp func(), err error) {
 	noop := func() {}
-	// Compare against the install DIRECTORY, not the installed file: the
-	// directory is where the temp is created and where the rename lands, so it
-	// is the device that actually decides whether rename(2) can work.
-	if same, serr := sameFilesystem(staged, filepath.Dir(installPath)); serr == nil && same {
-		return staged, noop, nil
-	}
-	// A stat that failed falls through to the copy deliberately. Copying always
-	// produces a usable rename source; guessing "same filesystem" and being
-	// wrong produces EXDEV and a failed upgrade.
 	dir := filepath.Dir(installPath)
 	src, err := os.Open(staged)
 	if err != nil {
@@ -585,23 +711,20 @@ func (g *upgradeMutex) leave() {
 // execve as a closure plus its rollback. The split is the whole reason the
 // caller ever sees a success: the reply has to be written and drained BEFORE
 // the process image is replaced, because the exec closes the connection it
-// would have been written on. Anything that can fail happens here, while we can
-// still answer ok:false.
+// would have been written on. Verification, state-path serialization and the
+// install happen here so every predictable failure can still answer ok:false.
 //
-// Ordering inside is deliberate: verify → capture → clear CLOEXEC → serialize
-// → materialize → rename. The two mutating steps are last, and in that order,
-// so that a failure to serialize state leaves the install directory untouched
-// and a rejected upgrade never writes anything next to the live binary. If the
-// rename itself fails, nothing has changed either. Only after it succeeds does
-// the caller get ok:true.
+// Ordering is deliberate: verify → preflight state → copy+rehash → rename →
+// reply grace → quiesce output → final state → clear CLOEXEC → execve. The final
+// snapshot has to be after the reply grace or those 50ms of output disappear.
+// A rare final-state/exec failure can no longer be returned on the spent RPC;
+// the old image resumes its pumps and keeps serving, and the CP's post-upgrade
+// version probe reports that the requested image was not adopted.
 //
 // The third return value is that rollback, and it is NOT optional for the
-// caller. Between the CLOEXEC clearing and the exec, the listening vsock socket
-// and every managed pipe are inheritable by anything the agent forks; if the
-// handover does not happen — the reply could not be written, the exec itself
-// failed — those flags have to go back on. Skipping it does not merely leak
-// descriptors, it leaves customer code one `exec` away from a handle on the
-// agent's control channel.
+// caller. CLOEXEC is cleared only after the final state is written, immediately
+// before exec. If exec fails, rollback seals those descriptors and resumes the
+// old image's output pumps.
 func prepareAgentUpgrade(r req) (out resp, commit func(), abort func()) {
 	if !upgradeGate.enter() {
 		return resp{OK: false, Error: "agent upgrade already in progress"}, nil, nil
@@ -636,18 +759,33 @@ func prepareAgentUpgrade(r req) (out resp, commit func(), abort func()) {
 		listenerFD = -1
 	}
 
-	st := captureHandoffState(listenerFD)
-	st.clearCloexec()
+	// Preflight serialization and the state path while we can still return a
+	// failure. This is deliberately NOT the state used by the incoming image:
+	// output and process state can change while the success reply drains, so the
+	// commit closure rewrites it after quiescing the old output pumps.
+	preflight := captureHandoffState(listenerFD)
 	statePath := handoffStatePath()
-	// undo is the single rollback used by every path from here on that ends
-	// WITHOUT an execve. Defined next to the clearing it reverses so the two
-	// cannot drift apart.
+	var finalState *handoffState
+	var resumeOutputs func()
+	gateHeld := false
+	var undoOnce sync.Once
 	undo := func() {
-		st.restoreCloexec()
-		_ = os.Remove(statePath)
-		release()
+		undoOnce.Do(func() {
+			if finalState != nil {
+				finalState.restoreCloexec()
+			}
+			if resumeOutputs != nil {
+				resumeOutputs()
+			}
+			if gateHeld {
+				procHandoffGate.Unlock()
+				gateHeld = false
+			}
+			_ = os.Remove(statePath)
+			release()
+		})
 	}
-	blob, err := json.Marshal(st)
+	blob, err := json.Marshal(preflight)
 	if err != nil {
 		undo()
 		return resp{OK: false, Error: "serialize state: " + err.Error()}, nil, nil
@@ -701,8 +839,39 @@ func prepareAgentUpgrade(r req) (out resp, commit func(), abort func()) {
 		// send buffer, but the exec closes that socket, and being explicit
 		// costs 50ms once per upgrade.
 		time.Sleep(handoffReplyGrace)
+
+		// No process may start or finish its group cleanup while descriptors are
+		// rotated and captured. Closing the old readers wakes their pumps; waiting
+		// for pumpWG proves every byte they consumed reached the rings. New output
+		// then remains in the duplicated kernel fds for the incoming pumps.
+		procHandoffGate.Lock()
+		gateHeld = true
+		var rotateErr error
+		resumeOutputs, rotateErr = rotateOutputPumpsForHandoff()
+		if rotateErr != nil {
+			log.Printf("[invm-agent] handoff output barrier failed: %v — continuing on the old image", rotateErr)
+			undo()
+			return
+		}
+
+		finalState = captureHandoffState(listenerFD)
+		blob, err := json.Marshal(finalState)
+		if err != nil {
+			log.Printf("[invm-agent] serialize final handoff state: %v — continuing on the old image", err)
+			undo()
+			return
+		}
+		if err := os.WriteFile(statePath, blob, 0o600); err != nil {
+			log.Printf("[invm-agent] write final handoff state: %v — continuing on the old image", err)
+			undo()
+			return
+		}
 		log.Printf("[invm-agent] upgrading %s → %s via execve (pid %d, %d managed procs)",
-			agentVersion, newVersion, os.Getpid(), len(st.Procs))
+			agentVersion, newVersion, os.Getpid(), len(finalState.Procs))
+		// Clear CLOEXEC only after the final state is durable, immediately before
+		// execve. This removes the old 50ms window in which a tenant fork could
+		// inherit the listener or a managed process pipe.
+		finalState.clearCloexec()
 		if err := syscall.Exec(self, argv, env); err != nil {
 			// Exec only returns on failure. The installed binary is already
 			// the new one, so the old image keeps serving until something
@@ -884,15 +1053,19 @@ func adoptProc(hp handoffProc) {
 		p.stderrR = adopt(hp.StderrFD, "stderr:"+hp.Handle)
 	}
 	p.stdinClosed = p.stdin == nil
+	p.stdoutEOF = p.stdoutR == nil
+	p.stderrEOF = p.stderrR == nil
 
 	procReg.add(p)
-	go p.pump(p.stdoutR, p.stdout)
-	go p.pump(p.stderrR, p.stderr)
+	p.startPumps()
 
 	if !hp.Running {
-		// Already finished before the handover; nothing to reap. Close done so
-		// proc_wait returns immediately instead of blocking to its cap.
-		close(p.done)
+		// The direct child already finished, but an inherited output fd may still
+		// need its bounded drain. proc_wait completes after that final cleanup.
+		go func() {
+			p.finishProcessGroup()
+			p.completeExit()
+		}()
 		return
 	}
 	go p.reapAdopted()
@@ -928,7 +1101,11 @@ func (p *managedProc) reapAdopted() {
 			// -1 says "terminated, status genuinely unknown" — a meaning it can
 			// only carry now that signal deaths report 128+N instead of also
 			// claiming -1.
-			p.markExited(-1, 0)
+			if !p.markExited(-1, 0) {
+				return
+			}
+			p.finishProcessGroup()
+			p.completeExit()
 			return
 		case ws.Exited(), ws.Signaled():
 			// The SAME decoder the exec.Cmd.Wait reaper uses, on the same
@@ -937,7 +1114,11 @@ func (p *managedProc) reapAdopted() {
 			// it: a caller cannot see which reaping path a handle went through,
 			// so the two paths disagreeing about a SIGTERM would look like the
 			// exit code changing at random.
-			p.markExited(exitStatusOf(ws))
+			if !p.markExited(exitStatusOf(ws)) {
+				return
+			}
+			p.finishProcessGroup()
+			p.completeExit()
 			return
 		default:
 			// Stopped/continued. We did not ask for WUNTRACED/WCONTINUED so

@@ -197,6 +197,20 @@ test('GET /processes/:handle 404s a handle the registry does not know', async ()
   expect((await jsonOf(r)).code).toBe('process_not_found');
 });
 
+test('wait_ms is capped below the 60s HTTP edge and forwarded at the boundary', async () => {
+  const proc = { handle: 'p_00112233445566aa', pid: 42, cmd: ['sleep'], running: true, exit_code: 0 };
+  replies.procWait = { ok: true, running: true, timed_out: true };
+  replies.procList = { ok: true, procs: [proc] };
+  const r = await req('GET', `/${ID}/processes/${proc.handle}?wait_ms=55000`);
+  expect(r.status).toBe(200);
+  expect(argsOf('procWait')).toEqual([ID, proc.handle, 55_000]);
+
+  calls = [];
+  const tooLong = await req('GET', `/${ID}/processes/${proc.handle}?wait_ms=60000`);
+  expect(tooLong.status).toBe(400);
+  expect(calls.some((c) => c.op === 'procWait')).toBe(false);
+});
+
 test('a malformed handle is rejected without spending a guest round trip', async () => {
   const r = await req('GET', `/${ID}/processes/not-a-handle/logs`);
   expect(r.status).toBe(400);
@@ -355,6 +369,21 @@ test('the stream emits output, then exit, and STOPS polling', async () => {
   expect(nth('procLogs')).toBe(after);
 });
 
+test('the stream waits for explicit output drain after process exit', async () => {
+  replies.procLogs = (n: number) => (n === 0
+    // cmd.Wait won the race, but the stdout pump has not committed its final
+    // bytes yet. One quiet read is not proof that output is complete.
+    ? logs({ running: false, drained: false, exit_code: 0 })
+    : logs({ stdout: Buffer.from('final\n'), stdout_offset: 6, running: false, drained: true, exit_code: 0 }));
+
+  const r = await req('GET', `/${ID}/processes/p_00112233445566aa/stream`);
+  const text = await r.text();
+  expect(text).toContain('event: stdout');
+  expect(text).toContain('final\\n');
+  expect(text).toContain('event: exit');
+  expect(nth('procLogs')).toBe(2);
+});
+
 test('a client that hangs up ends the loop', async () => {
   replies.procLogs = () => logs({ stdout: Buffer.from('tick\n'), stdout_offset: 5, running: true });
   const r = await req('GET', `/${ID}/processes/p_00112233445566aa/stream`);
@@ -437,4 +466,13 @@ test('a transport timeout is a 504 that says the work may have happened', async 
   // A proc_start whose REPLY was lost may well have forked. Telling the caller
   // it failed would have them start a second copy of the same server.
   expect(b.error).toMatch(/may still have taken effect/i);
+});
+
+test('SOURCE GUARD: every sustained SSE poll is metered before procLogs', async () => {
+  const source = await Bun.file(new URL('./sandboxes.ts', import.meta.url)).text();
+  const anchor = source.indexOf('// Opening the SSE response was one admission');
+  expect(anchor).toBeGreaterThan(-1);
+  const block = source.slice(anchor, source.indexOf('if (!poll.ok)', anchor));
+  expect(block.indexOf('execFlood(t.id, t.auth)')).toBeGreaterThan(-1);
+  expect(block.indexOf('execFlood(t.id, t.auth)')).toBeLessThan(block.indexOf('await procLogs('));
 });

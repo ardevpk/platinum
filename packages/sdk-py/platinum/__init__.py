@@ -1333,6 +1333,8 @@ class ProcessLogs:
     stdout_dropped: int
     stderr_dropped: int
     running: bool
+    # True only after the process exited and both output pumps reached EOF.
+    drained: Optional[bool] = None
     exit_code: Optional[int] = None
     # WHICH signal killed the process — the wire's ``signal``, renamed here
     # because ``Process.signal()`` is the method that SENDS one and this is the
@@ -1340,12 +1342,6 @@ class ProcessLogs:
     # _exit_signal for why absent and 0 are the same answer, and why
     # ``exit_signal is not None`` is the only way to tell a SIGTERM apart from a
     # program that deliberately called ``exit(143)``.
-    #
-    # NOTE: the API's /logs reply does not forward the field yet — it projects a
-    # fixed field list that predates the guest's ``signal`` — so today this is
-    # always None here and ``Process.refresh()`` is where the answer lives. Read
-    # and carried through regardless, so the day it is forwarded nothing here
-    # has to change.
     exit_signal: Optional[int] = None
     encoding: str = "utf8"
     # The PROCESS hit its own deadline and was killed. Distinct from a wait that
@@ -1570,6 +1566,7 @@ def _to_process_logs(raw: Any, text: bool = True) -> ProcessLogs:
         stdout_dropped=int(r.get("stdout_dropped") or 0),
         stderr_dropped=int(r.get("stderr_dropped") or 0),
         running=r.get("running") is True,
+        drained=r.get("drained") if isinstance(r.get("drained"), bool) else None,
         # exit_code is meaningless while the process runs (the guest sends 0),
         # so it is None there rather than a zero a caller would read as success.
         exit_code=None if r.get("running") is True else int(r.get("exit_code") or 0),
@@ -1931,9 +1928,9 @@ class Process:
 
         The wait happens SERVER-side — one held request rather than a client
         poll loop, which at any sane interval is both slower to notice the exit
-        and more vsock traffic. The guest caps a single wait at 300s to stay
-        under the host's own deadline, so a longer ``timeout_ms`` is spent as
-        consecutive 300s waits here; that is invisible to the caller except
+        and more vsock traffic. One wait is capped at 55s to stay below the
+        control plane's 60s HTTP edge, so a longer ``timeout_ms`` is spent as
+        consecutive 55s waits here; that is invisible to the caller except
         that ``wait(timeout_ms=3_600_000)`` works.
 
         Raises ``PlatinumTimeoutError`` when the budget expires — the process is
@@ -1941,7 +1938,7 @@ class Process:
         """
         deadline = time.time() + timeout_ms / 1000.0
         while True:
-            slice_ms = max(0, min(int((deadline - time.time()) * 1000), 300_000))
+            slice_ms = max(0, min(int((deadline - time.time()) * 1000), 55_000))
             _apply_proc_record(self, self._c.request(
                 "GET", self._route, query={"wait_ms": slice_ms},
                 timeout=slice_ms / 1000.0 + 10.0))

@@ -540,6 +540,8 @@ export interface components {
             stdout_dropped: number;
             stderr_dropped: number;
             running: boolean;
+            /** @description Both output streams reached EOF. When false, final bytes may still arrive even if running is false. */
+            drained?: boolean;
             exit_code: number;
             timed_out?: boolean;
         };
