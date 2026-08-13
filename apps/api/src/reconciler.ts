@@ -1725,6 +1725,8 @@ async function cycle(): Promise<void> {
   await enforceAutoArchive();
   await reapNeverUsedTemplates();
 
+  // DESTROY(reconciler-auto-delete-days): UNSAFE, tracked. The org configured a
+  // retention policy about the ARCHIVE; this purges a live S3 backup with it.
   const delRows = await db.execute(sql`
     UPDATE ${sandboxes}
        SET deleted_at = NOW(), state = 'deleted'
@@ -1743,6 +1745,7 @@ async function cycle(): Promise<void> {
     // RemoveAll is ID-scoped, so re-enqueue on a redelivered cycle is safe.
     if (row.host_id) {
       await enqueueHostCommand({
+        destroys: 'reconciler-auto-delete-days',
         hostId: row.host_id, sandboxId: row.id, op: 'sandbox.delete',
         payload: { sandboxId: row.id },
       }).catch(() => {});
@@ -3129,6 +3132,7 @@ async function reconcileProvisioningRows(): Promise<void> {
       continue;
     }
     await enqueueHostCommand({
+      destroys: 'reconciler-provisioning-terminal',
       hostId: row.host_id, sandboxId: row.id,
       op: 'sandbox.delete', payload: { sandboxId: row.id },
     }).catch(() => {});
@@ -3463,7 +3467,7 @@ export async function reconcileStuckTransitions(): Promise<void> {
       if (!row.host_id) return;
       await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
       if (neverHeldData(row)) {
-        await enqueueHostCommand({ hostId: row.host_id, sandboxId: id, op: 'sandbox.delete', payload: { sandboxId: id } }).catch(() => {});
+        await enqueueHostCommand({ destroys: 'reconciler-stuck-start-reap', hostId: row.host_id, sandboxId: id, op: 'sandbox.delete', payload: { sandboxId: id } }).catch(() => {});
         return;
       }
       console.warn(`[reconciler] ${why} ${id}: capacity released, host artifacts KEPT (row has data) — no sandbox.delete`);
@@ -3641,6 +3645,8 @@ export async function reconcileStuckArchive(): Promise<void> {
              WHEN l.error_message ILIKE '%cannot stat%' THEN 'failed-start'
              ELSE 'stopped'
            END,
+           -- DESTROY(reconciler-archive-source-gone): UNSAFE, tracked. "Unrecoverable"
+           -- is a claim about the LOCAL files; an S3 backup is a different key.
            deleted_at = CASE
              WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%' THEN NOW()
              ELSE s.deleted_at END,
@@ -3688,6 +3694,9 @@ async function reconcileDriftedTombstones(): Promise<void> {
   // in-flight op on a deleted row is moot (the box is gone) and must not block
   // convergence — a stuck 'archiving' whose archive cmd never finalized would
   // otherwise strand the tombstone forever.
+  // DESTROY(reconciler-drifted-tombstone): UNSAFE, tracked. It authors no
+  // tombstone, but it is the step that turns ANY tombstone — however wrongly
+  // minted upstream — into an irreversible on-disk purge.
   const del = await db.execute(sql`
     UPDATE ${sandboxes} s
        SET state = 'deleted', stopped_at = COALESCE(s.stopped_at, NOW())
@@ -3704,6 +3713,7 @@ async function reconcileDriftedTombstones(): Promise<void> {
   for (const row of del) {
     if (row.host_id) {
       await enqueueHostCommand({
+        destroys: 'reconciler-drifted-tombstone',
         hostId: row.host_id, sandboxId: row.id, op: 'sandbox.delete',
         payload: { sandboxId: row.id },
       }).catch(() => {});
@@ -3949,6 +3959,9 @@ async function reconcileFailedColdBoots(): Promise<void> {
       // — a box that HAS an artifact is a box whose cold boot is not the whole
       // story, and this is the one destructive verdict cheap enough to just not
       // make.
+      // DESTROY(reconciler-coldboot-exhausted): gated on neverHeldData — the
+      // tombstone is only stamped on a row with no backup, no archive, no snap
+      // ref and no started_at.
       await db.update(sandboxes).set({
         errorMessage: `cold-boot exhausted ${failedHosts.length} host(s); last error: ${String(lastError).slice(0, 300)}`,
         ...(neverHeldData(row) ? { deletedAt: new Date() } : {}),
@@ -4353,6 +4366,8 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
 async function reconcileSnapshotBuilderRows(): Promise<void> {
   const active = [...inflightBuilders];
   const activeArr = active.length ? `{${active.join(',')}}` : '{}';
+  // DESTROY(reconciler-snapshot-builder): scoped to snapshotBuilder='true' — a
+  // CP-owned scratch VM in the builder org, never a customer row.
   const flipped = await db.execute(sql`
     UPDATE ${sandboxes} s
        SET state = 'deleted', deleted_at = NOW(), stopped_at = NOW()
@@ -4373,6 +4388,7 @@ async function reconcileSnapshotBuilderRows(): Promise<void> {
     if (row.host_id) {
       await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
       await enqueueHostCommand({
+        destroys: 'reconciler-snapshot-builder',
         hostId: row.host_id, sandboxId: row.id,
         op: 'sandbox.delete', payload: { sandboxId: row.id },
       }).catch(() => {});
