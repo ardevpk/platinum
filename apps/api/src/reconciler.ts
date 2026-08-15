@@ -1824,13 +1824,12 @@ async function cycle(): Promise<void> {
 
   // 3.5) Auto-lifecycle enforcement.
   //   auto_stop_minutes:   running, no activity for N min  →  queue sandbox.stop
-  //   idle hard cap (7d):  running, no activity for 7 days →  queue sandbox.stop
   //   auto_archive_days:   stopped for N days              →  queue sandbox.archive
   //   auto_delete_days:    archived for N days             →  set deleted_at
-  // 0 disables a given step. Auto-stop + hard-cap live in enforceIdleStop()
-  // (extracted so the exact idle-clock predicates are fence-testable — this is
-  // where a subtle started_at/last_activity_at COALESCE nuance let idle boxes
-  // run for weeks; see the function).
+  // 0 disables a given step. Auto-stop lives in enforceIdleStop() (extracted so
+  // the exact idle-clock predicates are fence-testable — this is where a subtle
+  // started_at/last_activity_at COALESCE nuance let idle boxes run for weeks;
+  // see the function).
   await enforceIdleStop();
 
   await enforceAutoArchive();
@@ -2791,16 +2790,6 @@ export async function reapSuspendedOrgs(): Promise<void> {
   }
 }
 
-// Hard cap for the idle safety net. A *running* box that has gone this long with
-// zero user activity is stopped REGARDLESS of auto_stop_minutes — the never-
-// pile-up backstop for auto_stop=0/NULL boxes. 7 days: the same horizon as the
-// default auto_archive (a *stopped* box archives after 7d), and a running box
-// costs strictly more (live RAM + a host slot), so a full idle week is already
-// generous — no legitimate interactive workload goes 7 days with no traffic at
-// all. Exported so a test can pin it; NOT an env knob (no operator asked to tune
-// it, and a too-low value would stop live work).
-export const IDLE_HARD_CAP_DAYS = 7;
-
 // Region scope for a sweep that filters on SANDBOXES.region, fail-open on a row
 // that has none.
 //
@@ -2810,10 +2799,8 @@ export const IDLE_HARD_CAP_DAYS = 7;
 // writes a region. Those rows carry region NULL for their whole life.
 //
 // `NULL = ANY(ARRAY['eu-west',...])` is NULL, not false, so a bare
-// regionScope() silently drops every cloned/forked sandbox from the sweep it
-// guards. For the two idle sweeps below that means a clone NEVER auto-stops and
-// never hits the 7-day hard cap: it runs, holds RAM, and bills until a human
-// notices. PT_REGION is set in both prod and dev, so this filter is live, not
+// regionScope() silently drops every cloned/forked sandbox from the auto-stop
+// sweep. PT_REGION is set in both prod and dev, so this filter is live, not
 // dormant.
 //
 // Treating an unregioned row as OURS is the same fail-open casGC's
@@ -2826,10 +2813,9 @@ export const IDLE_HARD_CAP_DAYS = 7;
 const sandboxRegionScope = () =>
   sql`(region IS NULL OR region = '' OR ${regionScope(sql`region`)})`;
 
-// Auto-stop + hard-idle cap. Extracted from cycle() so the exact idle-clock
-// predicates are directly fence-testable — this pair is where a subtle
-// started_at / last_activity_at interaction (see below) let idle boxes run for
-// weeks. Both steps enqueue sandbox.stop on the owning host.
+// Auto-stop. Extracted from cycle() so the exact idle-clock predicates are
+// directly fence-testable — this is where a subtle started_at /
+// last_activity_at interaction (see below) let idle boxes run for weeks.
 export async function enforceIdleStop(): Promise<void> {
   // ── Auto-stop: running, no user activity for auto_stop_minutes → stop. ──
   //
@@ -2877,62 +2863,6 @@ export async function enforceIdleStop(): Promise<void> {
       payload: { sandboxId: row.id },
     });
     console.log(`[reconciler] auto-stop: ${row.id}`);
-  }
-
-  // ── Hard-idle safety cap — the never-pile-up backstop. ──
-  //
-  // Auto-stop above only fires when auto_stop_minutes > 0. A box with
-  // auto_stop_minutes = 0 / NULL (auto-stop disabled) would otherwise run idle
-  // FOREVER, holding RAM + host disk and never offloading. Prod found boxes idle
-  // 40h–217h that never stopped for exactly this reason. This step force-stops
-  // ANY running box idle past IDLE_HARD_CAP_DAYS REGARDLESS of auto_stop_minutes,
-  // so an idle-disabled box can never silently run for weeks again. A stopped box
-  // then follows the normal archive → delete lifecycle.
-  //
-  // Idle clock here KEEPS started_at in the GREATEST (unlike auto-stop). At a
-  // 7-day horizon a fresh resume is a non-issue — a box that resumed within the
-  // last week is not remotely a weeks-idle pileup — and keeping started_at makes
-  // the cap conservative: it never stops a box that ran *at all* in the last 7
-  // days, only genuinely abandoned ones.
-  //
-  // Exclusions (must NEVER be force-stopped):
-  //   • metadata.persistent = 'true' — the documented opt-out escape hatch. A
-  //     long-lived box (an app VM, the 24/7 self-verifying canary pair, a user's
-  //     intentionally-pinned box) sets this and is exempt forever. There is no
-  //     separate "persistent" column (migration 0019 removed the type shorthand)
-  //     — auto_stop_minutes=0 alone can't tell an intentionally-persistent box
-  //     from a user who just forgot a timeout, so this flag is the explicit,
-  //     intended signal. App rollout stamps it automatically.
-  //   • metadata.pool = 'true' — warm-pool seeds (excluded everywhere else).
-  const hardCapRows = await db.execute(sql`
-    UPDATE ${sandboxes}
-       SET state = 'stopping'
-     WHERE state = 'running'
-       AND deleted_at IS NULL
-       AND GREATEST(last_activity_at, started_at, created_at) < NOW() - (${IDLE_HARD_CAP_DAYS} || ' days')::INTERVAL
-       AND (metadata->>'persistent')::text IS DISTINCT FROM 'true'
-       AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
-       AND ${sandboxRegionScope()}
-     RETURNING id, host_id, auto_stop_minutes
-  `);
-  if ((hardCapRows as any[]).length > 0) {
-    const { recordHostEvent } = await import('./hostEvents');
-    for (const row of (hardCapRows as any[])) {
-      if (!row.host_id) continue;
-      await enqueueHostCommand({
-        hostId: row.host_id, sandboxId: row.id, op: 'sandbox.stop',
-        payload: { sandboxId: row.id },
-      });
-      recordHostEvent({
-        hostId: row.host_id,
-        sandboxId: row.id,
-        kind: 'idle_hard_cap_stop',
-        severity: 'warn',
-        message: `force-stopped: idle > ${IDLE_HARD_CAP_DAYS}d hard cap (auto_stop_minutes=${row.auto_stop_minutes})`,
-        context: { idleHardCapDays: IDLE_HARD_CAP_DAYS, autoStopMinutes: row.auto_stop_minutes },
-      });
-      console.log(`[reconciler] idle-hard-cap stop (>${IDLE_HARD_CAP_DAYS}d): ${row.id}`);
-    }
   }
 }
 
