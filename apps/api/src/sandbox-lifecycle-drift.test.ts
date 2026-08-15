@@ -118,8 +118,8 @@ test('#4 auto-stop / auto-archive / auto-delete all filter deleted_at IS NULL', 
   // auto-stop: a deleted-but-'running' row must not receive a spurious sandbox.stop.
   // The auto-stop query lives in enforceIdleStop() (extracted for fence-testing);
   // key on `auto_stop_minutes > 0` — the predicate that uniquely marks it — rather
-  // than the generic `SET state='stopping'` (the negative-balance reaper + the
-  // idle hard cap share that opener).
+  // than the generic `SET state='stopping'` (the negative-balance reaper shares
+  // that opener).
   const stop = RECON.indexOf('auto_stop_minutes > 0');
   expect(stop, 'auto-stop UPDATE must exist').toBeGreaterThan(-1);
   const stopSeg = RECON.slice(stop - 200, stop + 200);

@@ -131,10 +131,8 @@ async function bootVm(
     auto_stop_minutes: 0,
     auto_archive_days: 0,
     auto_delete_days: 0,
-    // Exempt from the reconciler's idle hard cap. An app VM is intentionally
-    // long-lived (auto_stop=0); without this flag the 7-day hard-idle backstop
-    // would force-stop a low-traffic app. metadata.persistent is the documented
-    // opt-out for exactly this.
+    // Keep the intent explicit for operators and for compatibility with older
+    // control planes that required this flag in addition to auto_stop=0.
     metadata: { persistent: true },
     // PORT defaulted to the exposed port so framework apps (Next/Node/etc.) that
     // bind $PORT land where we health-check + proxy. A user-set PORT still wins.
