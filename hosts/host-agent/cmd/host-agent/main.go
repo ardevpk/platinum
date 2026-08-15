@@ -37,6 +37,7 @@ import (
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/family"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/recovery"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/regionalcache"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
 )
 
@@ -199,6 +200,11 @@ var (
 	// nil when PT_S3_* env vars aren't set — in that case archive falls back
 	// to local-only and unarchive cross-host fails fast with a clear error.
 	s3Client *s3.Client
+	// Optional disposable regional CAS tier between host-local L1 and S3.
+	// It is initialized only by the explicit PT_REGIONAL_CACHE_ENABLED flag;
+	// nil preserves the pre-L2 data path exactly.
+	regionalCacheClient     *regionalcache.Manager
+	regionalCacheHTTPConfig regionalcache.Config
 
 	// Chunked content-addressed template materializer. Initialized alongside
 	// s3Client when S3 is configured. nil ⇒ chunked templates are unsupported
@@ -210,6 +216,13 @@ var (
 	// instead of the cold path (5-100 s). Throttled by CPU%.
 	casWarm *cas.Warmer
 )
+
+func regionalProducerCache() cas.ProducerEncodedChunkCache {
+	if regionalCacheClient == nil {
+		return nil
+	}
+	return regionalCacheClient
+}
 
 // Latest CP-provided keep-list for snapshot-template eviction (the set of
 // snapshot-templates/<name> dirs the fleet wants alive) + template manifest
@@ -648,6 +661,20 @@ func main() {
 
 	tuneKSM()
 	initLaunchMode()
+	var err error
+	regionalCacheClient, err = regionalcache.NewHostManagerFromEnv(os.Getenv)
+	if err != nil {
+		log.Fatalf("[host-agent] regional cache: invalid configuration: %v", err)
+	}
+	if regionalCacheClient != nil {
+		regionalCacheClient.SetVerifier(cas.DecodeVerifyEncodedChunk)
+		regionalCacheHTTPConfig, err = regionalcache.DynamicHTTPConfig(os.Getenv)
+		if err != nil {
+			log.Fatalf("[host-agent] regional cache: invalid dynamic transport configuration: %v", err)
+		}
+		defer regionalCacheClient.Close()
+		log.Printf("[host-agent] regional cache: enabled (signed discovery; optional static fallback; fail-open to S3)")
+	}
 
 	// Init S3 client for cross-host archive offload. Optional — if env vars
 	// aren't set we keep the local-only behaviour. Logged either way so
@@ -658,7 +685,16 @@ func main() {
 			log.Printf("[host-agent] s3: init failed (%v) — archive will be local-only", err)
 		} else {
 			s3Client = c
-			casMat = cas.NewMaterializer(c.Mc(), c.Bucket(), c.KeyPrefix())
+			// Keep the optional interface genuinely nil when regional caching is
+			// disabled. Assigning a nil *Manager directly would create a non-nil
+			// interface and route the first L1 miss through a typed nil receiver.
+			var encodedChunkCache cas.EncodedChunkCache
+			if regionalCacheClient != nil {
+				encodedChunkCache = regionalCacheClient
+			}
+			casMat = cas.NewMaterializerWithOptions(c.Mc(), c.Bucket(), c.KeyPrefix(), cas.MaterializerOptions{
+				EncodedChunkCache: encodedChunkCache,
+			})
 			// Throttle the warmer when the host is genuinely busy serving
 			// real spawns. The heartbeat already polls readCPUUsedPct(); use
 			// the most recent sample. Above 70% real-CPU we pause warming
@@ -683,14 +719,14 @@ func main() {
 				}
 			}
 			log.Printf("[host-agent] warmer cpu-throttle threshold: >%.0f%%", warmerCpuLimit)
-			casWarm = cas.NewWarmer(c.Mc(), c.Bucket(), func() bool {
+			casWarm = cas.NewWarmerWithMaterializer(c.Mc(), c.Bucket(), func() bool {
 				// Pause on EITHER a CPU ceiling OR an in-flight cold boot. The
 				// warmer's per-chunk stat sweep (20480 stats per 20 GB template)
 				// is disk-metadata-heavy; letting it run while a guest boots
 				// stretches the guest's virtio-blk reads past the ready deadline
 				// (root cause of the 2026-07-08 new-project first-boot failures).
 				return guestBooting() || latestCPUUsedPct() > warmerCpuLimit
-			})
+			}, casMat)
 			// Prove the credentials before claiming the capability. s3.New()
 			// makes no network call, so this line used to assert "ready" on the
 			// strength of four non-empty environment variables. A host whose
@@ -711,6 +747,9 @@ func main() {
 				cas.DefaultParallelism(), codec)
 		}
 	} else {
+		if regionalCacheClient != nil {
+			log.Fatal("[host-agent] regional cache: PT_S3_* origin must be configured")
+		}
 		log.Printf("[host-agent] s3: disabled (no PT_S3_ENDPOINT/BUCKET/ACCESS_KEY) — archive is local-only; chunked templates unsupported")
 	}
 
@@ -1364,6 +1403,20 @@ func heartbeatLoop(ctx context.Context) {
 			// are both non-nil (both are set together in main() when the
 			// PT_S3_* env vars are populated).
 			body["s3Configured"] = s3CapabilityForBeat(s3Client != nil, casMat != nil, s3Readable.Load())
+			// Aggregate counters only: no endpoint, token path, certificate path,
+			// object key, tenant, or hash is ever placed in heartbeat metadata.
+			// Field absence means the optional cache is disabled.
+			if regionalCacheClient != nil {
+				m := regionalCacheClient.Snapshot()
+				body["regionalCache"] = map[string]uint64{
+					"hits": m.Hits, "misses": m.Misses, "errors": m.Errors,
+					"circuitSkips": m.CircuitSkips, "bytesRead": m.BytesRead,
+					"fillsQueued": m.FillsQueued, "fillsStored": m.FillsStored,
+					"fillsCoalesced": m.FillsCoalesced,
+					"fillsDropped":   m.FillsDropped, "fillErrors": m.FillErrors,
+					"corruptions": m.Corruptions, "slowResponses": m.SlowResponses,
+				}
+			}
 			// Org-secret DELIVERY capability. Every beat, because this is the
 			// one advertisement that must be able to go DOWN: the CP writes
 			// hosts.secret_policy_v from it verbatim (absent ⇒ 0), so a host
@@ -1627,12 +1680,21 @@ func heartbeatLoop(ctx context.Context) {
 				// be read as "these are the only sandboxes with secrets" — past the
 				// cap the same ids fall off every time, so the ones that dropped
 				// would never be leased again.
-				SecretsEpochsTruncated bool `json:"secretsEpochsTruncated"`
+				SecretsEpochsTruncated bool                          `json:"secretsEpochsTruncated"`
+				RegionalCacheConfig    *regionalCacheHeartbeatConfig `json:"regionalCacheConfig"`
 			}
 			if err := postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil {
 				continue
 			}
 			noteAcceptedSecretsCapability(advertisedSecretsV)
+			if regionalCacheClient != nil && resp.RegionalCacheConfig != nil {
+				if err := applyRegionalCacheHeartbeat(regionalCacheClient, regionalCacheHTTPConfig, hostID, region, *resp.RegionalCacheConfig); err != nil {
+					// Retain the last valid client until its signed grant expires. A
+					// malformed/transient CP response must never replace a working
+					// topology, and expiry naturally returns this path to static/S3.
+					log.Printf("[host-agent] regional cache: rejected heartbeat topology: %v", err)
+				}
+			}
 			noteSecretsEpochFeed(resp.SecretsEpochs, resp.SecretsEpochsTruncated)
 			// Refresh the evictor's keep-list + manifest map. Only overwrite when
 			// the CP actually sent the field (nil = old CP / transient omission),
@@ -3090,7 +3152,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// and a failed stop that leaves the box running just gets its lease back
 		// on the next reconcile tick (≤15 s) — the fail-closed direction.
 		zeroizeSandbox(p.SandboxID, "sandbox.stop")
-		if err := pauseAndSave(p.SandboxID); err != nil {
+		if err := pauseAndSave(p.SandboxID, c.ID); err != nil {
 			if errors.Is(err, errAlreadyStopped) {
 				// Already stopped / deleted / never on this host → idempotent no-op
 				// success. Report 'stopped' (the desired end state) and DON'T fail the
@@ -3104,7 +3166,7 @@ func handle(ctx context.Context, c hostCommand) {
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "errorMessage": errMsg}
 			}
 		} else {
-			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "stopped"}
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "stopped", "snapCaptureToken": c.ID}
 		}
 
 	case "sandbox.start":
@@ -3264,7 +3326,11 @@ func handle(ctx context.Context, c hostCommand) {
 				MemManifestKey    string `json:"memManifestKey,omitempty"`
 				MemSizeBytes      int64  `json:"memSizeBytes,omitempty"`
 				SidecarS3Key      string `json:"sidecarS3Key,omitempty"`
+				SidecarSizeBytes  int64  `json:"sidecarSizeBytes,omitempty"`
 				S3Bucket          string `json:"s3Bucket,omitempty"`
+				DescriptorKey     string `json:"descriptorKey,omitempty"`
+				DescriptorETag    string `json:"descriptorETag,omitempty"`
+				Generation        string `json:"generation,omitempty"`
 			} `json:"refs"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
@@ -3282,7 +3348,11 @@ func handle(ctx context.Context, c hostCommand) {
 			MemManifestKey:    p.Refs.MemManifestKey,
 			MemSizeBytes:      p.Refs.MemSizeBytes,
 			SidecarS3Key:      p.Refs.SidecarS3Key,
+			SidecarSizeBytes:  p.Refs.SidecarSizeBytes,
 			S3Bucket:          p.Refs.S3Bucket,
+			DescriptorKey:     p.Refs.DescriptorKey,
+			DescriptorETag:    p.Refs.DescriptorETag,
+			Generation:        p.Refs.Generation,
 		}
 		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
 		// Generous timeout — 24 GiB cold fetch at our prior measured
