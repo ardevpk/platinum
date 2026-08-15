@@ -1,0 +1,432 @@
+package regionalcache
+
+import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+type ServerConfig struct {
+	Store             *Store
+	BearerToken       string
+	LegacyStaticMode  bool
+	GrantVerifier     *GrantVerifier
+	MaxConcurrentData int
+	MaxConcurrentGets int
+	MaxConcurrentPuts int
+}
+
+type Server struct {
+	store          *Store
+	tokenDigest    [sha256.Size]byte
+	hasStaticToken bool
+	grantVerifier  *GrantVerifier
+	dataSlots      chan struct{}
+	dataLimit      int64
+	getSlots       chan struct{}
+	getLimit       int64
+	putSlots       chan struct{}
+	putMu          sync.Mutex
+	putPending     map[string]struct{}
+	serveData      atomic.Bool
+
+	gets          atomic.Uint64
+	puts          atomic.Uint64
+	hits          atomic.Uint64
+	misses        atomic.Uint64
+	authFailures  atomic.Uint64
+	rejected      atomic.Uint64
+	rejectedGets  atomic.Uint64
+	errors        atomic.Uint64
+	bytesServed   atomic.Uint64
+	bytesStored   atomic.Uint64
+	coalescedPuts atomic.Uint64
+	activeGets    atomic.Int64
+	peakGets      atomic.Int64
+	activeData    atomic.Int64
+	peakData      atomic.Int64
+	rejectedData  atomic.Uint64
+}
+
+type ServerMetrics struct {
+	Hits, Misses, Errors uint64
+}
+
+func NewServer(cfg ServerConfig) (*Server, error) {
+	if cfg.Store == nil {
+		return nil, errors.New("regional cache: store is required")
+	}
+	if cfg.BearerToken == "" && cfg.GrantVerifier == nil {
+		return nil, errors.New("regional cache: static bearer or grant verifier is required")
+	}
+	if cfg.BearerToken != "" && !cfg.LegacyStaticMode {
+		return nil, errors.New("regional cache: static bearer requires explicit legacy static mode")
+	}
+	if cfg.BearerToken != "" && cfg.GrantVerifier != nil {
+		return nil, errors.New("regional cache: legacy static mode cannot be combined with signed grants")
+	}
+	if cfg.LegacyStaticMode && cfg.BearerToken == "" {
+		return nil, errors.New("regional cache: legacy static mode requires a bearer token")
+	}
+	if cfg.MaxConcurrentPuts <= 0 {
+		return nil, errors.New("regional cache: max concurrent puts must be positive")
+	}
+	if cfg.MaxConcurrentGets <= 0 {
+		return nil, errors.New("regional cache: max concurrent gets must be positive")
+	}
+	if cfg.MaxConcurrentData <= 0 || cfg.MaxConcurrentData < cfg.MaxConcurrentGets || cfg.MaxConcurrentData < cfg.MaxConcurrentPuts {
+		return nil, errors.New("regional cache: max concurrent data requests must cover get and put limits")
+	}
+	s := &Server{
+		store:          cfg.Store,
+		tokenDigest:    sha256.Sum256([]byte(cfg.BearerToken)),
+		hasStaticToken: cfg.BearerToken != "",
+		grantVerifier:  cfg.GrantVerifier,
+		dataSlots:      make(chan struct{}, cfg.MaxConcurrentData),
+		dataLimit:      int64(cfg.MaxConcurrentData),
+		getSlots:       make(chan struct{}, cfg.MaxConcurrentGets),
+		getLimit:       int64(cfg.MaxConcurrentGets),
+		putSlots:       make(chan struct{}, cfg.MaxConcurrentPuts),
+		putPending:     make(map[string]struct{}),
+	}
+	s.serveData.Store(true)
+	return s, nil
+}
+
+func (s *Server) SetServeData(allow bool) { s.serveData.Store(allow) }
+
+func (s *Server) Ready() bool { return s.serveData.Load() && s.store.Ready() }
+
+func (s *Server) ReplaceGrantVerifierKeys(publicKeys map[string][]byte) error {
+	if s.grantVerifier == nil {
+		return errors.New("regional cache: grant verifier is not configured")
+	}
+	return s.grantVerifier.ReplacePublicKeys(publicKeys)
+}
+
+func (s *Server) Metrics() ServerMetrics {
+	return ServerMetrics{Hits: s.hits.Load(), Misses: s.misses.Load(), Errors: s.errors.Load()}
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", s.health)
+	mux.HandleFunc("/readyz", s.ready)
+	mux.HandleFunc("/metrics", loopbackOnly(s.metrics))
+	mux.HandleFunc("/v1/chunks/", s.requireDataAuth(s.chunk))
+	return securityHeaders(mux)
+}
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func loopbackOnly(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			host = r.RemoteAddr
+		}
+		ip := net.ParseIP(strings.TrimSpace(host))
+		if ip == nil || !ip.IsLoopback() {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) bearer(r *http.Request) string {
+	const prefix = "Bearer "
+	values := r.Header.Values("Authorization")
+	if len(values) != 1 || !strings.HasPrefix(values[0], prefix) || len(values[0]) <= len(prefix) {
+		return ""
+	}
+	return values[0][len(prefix):]
+}
+
+func (s *Server) staticAuthorized(candidate string) bool {
+	if !s.hasStaticToken {
+		return false
+	}
+	digest := sha256.Sum256([]byte(candidate))
+	return subtle.ConstantTimeCompare(digest[:], s.tokenDigest[:]) == 1
+}
+
+func (s *Server) unauthorized(w http.ResponseWriter) {
+	s.authFailures.Add(1)
+	w.Header().Set("WWW-Authenticate", `Bearer realm="regional-cache"`)
+	http.Error(w, "unauthorized", http.StatusUnauthorized)
+}
+
+func (s *Server) requireDataAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		// Bound the whole authenticated data plane before parsing or verifying
+		// attacker-controlled grants. Per-method limits below protect file and
+		// body resources; this outer cap protects CPU, TLS connections, and
+		// Ed25519 verification while health/readiness remain independent.
+		select {
+		case s.dataSlots <- struct{}{}:
+			active := s.activeData.Add(1)
+			for peak := s.peakData.Load(); active > peak && !s.peakData.CompareAndSwap(peak, active); peak = s.peakData.Load() {
+			}
+			defer func() {
+				s.activeData.Add(-1)
+				<-s.dataSlots
+			}()
+		default:
+			s.rejected.Add(1)
+			s.rejectedData.Add(1)
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "too many concurrent cache requests", http.StatusServiceUnavailable)
+			return
+		}
+		if !s.serveData.Load() {
+			http.Error(w, "cache node disabled", http.StatusServiceUnavailable)
+			return
+		}
+		candidate := s.bearer(r)
+		if !s.staticAuthorized(candidate) {
+			if s.grantVerifier == nil {
+				s.unauthorized(w)
+				return
+			}
+			claims, err := s.grantVerifier.Verify(candidate)
+			hostIDs := r.Header.Values("X-Platinum-Host-ID")
+			if err != nil || len(hostIDs) != 1 || hostIDs[0] != claims.HostID {
+				s.unauthorized(w)
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
+func methodOnly(w http.ResponseWriter, r *http.Request, method string) bool {
+	if r.Method == method {
+		return true
+	}
+	w.Header().Set("Allow", method)
+	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	return false
+}
+
+func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	if !methodOnly(w, r, http.MethodGet) {
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, "ok\n")
+}
+
+func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
+	if !methodOnly(w, r, http.MethodGet) {
+		return
+	}
+	if !s.Ready() {
+		http.Error(w, "not ready", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, "ready\n")
+}
+
+func (s *Server) chunk(w http.ResponseWriter, r *http.Request) {
+	sha := strings.TrimPrefix(r.URL.Path, "/v1/chunks/")
+	if !ValidSHA256(sha) || strings.Contains(sha, "/") {
+		http.Error(w, "invalid chunk id", http.StatusBadRequest)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		s.getChunk(w, r, sha)
+	case http.MethodPut:
+		s.putChunk(w, r, sha)
+	default:
+		w.Header().Set("Allow", "GET, PUT")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) getChunk(w http.ResponseWriter, r *http.Request, sha string) {
+	s.gets.Add(1)
+	select {
+	case s.getSlots <- struct{}{}:
+		active := s.activeGets.Add(1)
+		for peak := s.peakGets.Load(); active > peak && !s.peakGets.CompareAndSwap(peak, active); peak = s.peakGets.Load() {
+		}
+		defer func() {
+			s.activeGets.Add(-1)
+			<-s.getSlots
+		}()
+	default:
+		s.rejected.Add(1)
+		s.rejectedGets.Add(1)
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "too many concurrent gets", http.StatusServiceUnavailable)
+		return
+	}
+	f, size, err := s.store.Open(sha)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			s.misses.Add(1)
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		s.errors.Add(1)
+		http.Error(w, "cache read failed", http.StatusInternalServerError)
+		return
+	}
+	defer f.Close()
+	s.hits.Add(1)
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	w.Header().Set("X-Content-SHA256", sha)
+	w.WriteHeader(http.StatusOK)
+	n, err := io.Copy(w, f)
+	if err != nil {
+		s.errors.Add(1)
+		return
+	}
+	s.bytesServed.Add(uint64(n))
+}
+
+func (s *Server) putChunk(w http.ResponseWriter, r *http.Request, sha string) {
+	s.puts.Add(1)
+	if ct := r.Header.Get("Content-Type"); ct != "application/octet-stream" {
+		s.rejected.Add(1)
+		http.Error(w, "content type must be application/octet-stream", http.StatusUnsupportedMediaType)
+		return
+	}
+	if r.ContentLength > s.store.maxObjectBytes {
+		s.rejected.Add(1)
+		http.Error(w, "chunk too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	// Coalesce identical fills before consuming a scarce verification/write
+	// worker. The active leader owns the body and publication; later requests
+	// are accepted as redundant asynchronous work and their bodies are closed
+	// without verification. This keeps a same-SHA stampede from rejecting an
+	// unrelated hot object during a regional burst.
+	s.putMu.Lock()
+	if _, pending := s.putPending[sha]; pending {
+		s.putMu.Unlock()
+		s.coalescedPuts.Add(1)
+		_ = r.Body.Close()
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	s.putPending[sha] = struct{}{}
+	s.putMu.Unlock()
+	defer func() {
+		s.putMu.Lock()
+		delete(s.putPending, sha)
+		s.putMu.Unlock()
+	}()
+	select {
+	case s.putSlots <- struct{}{}:
+		defer func() { <-s.putSlots }()
+	default:
+		s.rejected.Add(1)
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "too many concurrent puts", http.StatusServiceUnavailable)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, s.store.maxObjectBytes+1)
+	created, size, err := s.store.Put(r.Context(), sha, r.Body)
+	if err != nil {
+		s.rejected.Add(1)
+		s.writePutError(w, err)
+		return
+	}
+	if created {
+		s.bytesStored.Add(uint64(size))
+		w.WriteHeader(http.StatusCreated)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) writePutError(w http.ResponseWriter, err error) {
+	var maxBytesError *http.MaxBytesError
+	switch {
+	case errors.Is(err, ErrInvalidID):
+		http.Error(w, "invalid chunk id", http.StatusBadRequest)
+	case errors.Is(err, ErrTooLarge):
+		http.Error(w, "chunk too large", http.StatusRequestEntityTooLarge)
+	case errors.As(err, &maxBytesError):
+		http.Error(w, "chunk too large", http.StatusRequestEntityTooLarge)
+	case errors.Is(err, ErrVerify):
+		http.Error(w, "chunk verification failed", http.StatusUnprocessableEntity)
+	case errors.Is(err, ErrCapacity):
+		http.Error(w, "cache capacity exhausted", http.StatusInsufficientStorage)
+	default:
+		s.errors.Add(1)
+		http.Error(w, "cache write failed", http.StatusInternalServerError)
+	}
+}
+
+func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
+	if !methodOnly(w, r, http.MethodGet) {
+		return
+	}
+	st := s.store.Stats()
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	metrics := []struct {
+		name  string
+		value uint64
+	}{
+		{"platinum_regional_cache_get_requests_total", s.gets.Load()},
+		{"platinum_regional_cache_put_requests_total", s.puts.Load()},
+		{"platinum_regional_cache_hits_total", s.hits.Load()},
+		{"platinum_regional_cache_misses_total", s.misses.Load()},
+		{"platinum_regional_cache_auth_failures_total", s.authFailures.Load()},
+		{"platinum_regional_cache_rejected_total", s.rejected.Load()},
+		{"platinum_regional_cache_get_rejected_total", s.rejectedGets.Load()},
+		{"platinum_regional_cache_data_rejected_total", s.rejectedData.Load()},
+		{"platinum_regional_cache_errors_total", s.errors.Load()},
+		{"platinum_regional_cache_bytes_served_total", s.bytesServed.Load()},
+		{"platinum_regional_cache_bytes_stored_total", s.bytesStored.Load()},
+		{"platinum_regional_cache_put_coalesced_total", s.coalescedPuts.Load()},
+		{"platinum_regional_cache_evictions_total", st.Evictions},
+	}
+	for _, m := range metrics {
+		_, _ = fmt.Fprintf(w, "%s %d\n", m.name, m.value)
+	}
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_capacity_bytes %d\n", st.CapacityBytes)
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_high_watermark_bytes %d\n", st.HighBytes)
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_low_watermark_bytes %d\n", st.LowBytes)
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_used_bytes %d\n", st.UsedBytes)
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_reserved_bytes %d\n", st.ReservedBytes)
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_physical_reserved_bytes %d\n", st.PhysicalReservedBytes)
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_filesystem_available_bytes %d\n", st.FilesystemAvailableBytes)
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_entries %d\n", st.Entries)
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_index_limit %d\n", st.MaxIndexEntries)
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_index_memory_limit_bytes %d\n", st.MaxIndexMemoryBytes)
+	if st.DiskHealthy {
+		_, _ = io.WriteString(w, "platinum_regional_cache_disk_healthy 1\n")
+	} else {
+		_, _ = io.WriteString(w, "platinum_regional_cache_disk_healthy 0\n")
+	}
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_get_active %d\n", s.activeGets.Load())
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_get_peak %d\n", s.peakGets.Load())
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_get_limit %d\n", s.getLimit)
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_data_active %d\n", s.activeData.Load())
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_data_peak %d\n", s.peakData.Load())
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_data_limit %d\n", s.dataLimit)
+}

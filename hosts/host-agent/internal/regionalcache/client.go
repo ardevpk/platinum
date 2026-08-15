@@ -1,0 +1,663 @@
+package regionalcache
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"math"
+	"net/http"
+	"net/url"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	// Regional cache is an optional accelerator. A slow node must lose the
+	// race quickly enough that falling through to authoritative S3 does not
+	// become a new cold-resume tail.
+	defaultRequestTimeout = 200 * time.Millisecond
+	defaultSlowThreshold  = 100 * time.Millisecond
+	defaultFillTimeout    = 2 * time.Second
+	defaultMaxBlobBytes   = 2 << 20
+	defaultFillQueue      = 256
+	defaultFillQueueBytes = int64(64 << 20)
+	defaultFillWorkers    = 2
+	// Eight 1 MiB reads fit inside the 100 ms slow-response budget even on
+	// the minimum supported 1 Gbps cache-node link. Without client admission,
+	// a normal 64-wide materialize burst makes every otherwise healthy request
+	// on that link appear slow, opens the breaker, and needlessly falls to S3.
+	defaultReadsPerEndpoint = 8
+	defaultOpenAfter        = 3
+	defaultOpenFor          = 30 * time.Second
+	defaultFillOpenFor      = 30 * time.Second
+)
+
+var (
+	ErrDisabled = errors.New("regional cache disabled")
+	// ErrMiss is dependency-neutral so the CAS materializer can recognize a
+	// normal miss without importing this package (and this package need not
+	// import cas). It is intentionally compatible with fs.ErrNotExist.
+	ErrMiss        = fs.ErrNotExist
+	ErrQueueFull   = errors.New("regional cache fill queue full")
+	ErrUnavailable = errors.New("regional cache unavailable")
+)
+
+// Endpoint is one disposable cache worker. Weight is relative capacity; a
+// worker with twice the usable bytes should normally receive weight 2.
+type Endpoint struct {
+	URL    string
+	Weight float64
+}
+
+// Config intentionally contains no S3 credentials. Regional cache workers are
+// disposable accelerators and must never become an origin or durability tier.
+type Config struct {
+	Endpoints      []Endpoint
+	BearerToken    string
+	HostID         string
+	RequestTimeout time.Duration
+	FillTimeout    time.Duration
+	MaxBlobBytes   int64
+	FillQueue      int
+	FillQueueBytes int64
+	FillWorkers    int
+	MaxReadNodes   int
+	// MaxConcurrentReadsPerEndpoint bounds this client's active HTTP GETs to a
+	// single node. Waiting still consumes the caller's outer L2 budget, so an
+	// overloaded accelerator fails open without manufacturing breaker failures.
+	MaxConcurrentReadsPerEndpoint int
+	OpenAfter                     int
+	OpenFor                       time.Duration
+	SlowThreshold                 time.Duration
+	HTTPClient                    *http.Client
+}
+
+type endpointState struct {
+	base   *url.URL
+	weight float64
+	reads  chan struct{}
+
+	mu        sync.Mutex
+	failures  int
+	openUntil time.Time
+	probing   bool
+	// Fill failures have their own suppression window. A full or write-broken
+	// cache node must not poison its healthy read circuit, but producers also
+	// must not pay one timeout for every chunk after a node stops accepting PUTs.
+	fillOpenUntil time.Time
+}
+
+// acquireRead admits ordinary closed-state reads and exactly one half-open
+// probe after the open interval. Without the probe bit, a burst of resumes
+// would all stampede a recovering node at the same instant.
+func (e *endpointState) acquireRead(now time.Time) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if now.Before(e.openUntil) {
+		return false
+	}
+	if !e.openUntil.IsZero() {
+		if e.probing {
+			return false
+		}
+		e.probing = true
+	}
+	return true
+}
+
+// availableForFill keeps disposable background writes from consuming the
+// single half-open recovery probe reserved for foreground resume reads.
+func (e *endpointState) availableForFill(now time.Time) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.openUntil.IsZero() && !e.probing && !now.Before(e.fillOpenUntil)
+}
+
+func (e *endpointState) fillSuccess() {
+	e.mu.Lock()
+	e.fillOpenUntil = time.Time{}
+	e.mu.Unlock()
+}
+
+func (e *endpointState) fillFailure(now time.Time) {
+	e.mu.Lock()
+	e.fillOpenUntil = now.Add(defaultFillOpenFor)
+	e.mu.Unlock()
+}
+
+func (e *endpointState) success() {
+	e.mu.Lock()
+	e.failures = 0
+	e.openUntil = time.Time{}
+	e.probing = false
+	e.mu.Unlock()
+}
+
+func (e *endpointState) failure(now time.Time, openAfter int, openFor time.Duration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.failures++
+	e.probing = false
+	if e.failures >= openAfter {
+		e.openUntil = now.Add(openFor)
+	}
+}
+
+type fillRequest struct {
+	sha  string
+	blob []byte
+}
+
+// Metrics is a lock-free snapshot suitable for host heartbeat metadata and
+// tests. It deliberately distinguishes misses from failures: a miss is normal,
+// while a timeout/corrupt response is operationally actionable.
+type Metrics struct {
+	Hits           uint64
+	Misses         uint64
+	Errors         uint64
+	CircuitSkips   uint64
+	BytesRead      uint64
+	FillsQueued    uint64
+	FillsCoalesced uint64
+	FillsStored    uint64
+	FillsDropped   uint64
+	FillErrors     uint64
+	Corruptions    uint64
+	SlowResponses  uint64
+}
+
+type counters struct {
+	hits, misses, errs, circuitSkips atomic.Uint64
+	bytesRead                        atomic.Uint64
+	fillsQueued, fillsCoalesced      atomic.Uint64
+	fillsStored                      atomic.Uint64
+	fillsDropped, fillErrs           atomic.Uint64
+	corruptions, slowResponses       atomic.Uint64
+}
+
+// Client implements cas.EncodedChunkCache without importing the cas package.
+// Get is bounded and synchronous; Put copies into a bounded background queue so
+// a cache fill can never extend a sandbox resume's critical path.
+type Client struct {
+	endpoints      []*endpointState
+	token          string
+	tokenMu        sync.RWMutex
+	hostID         string
+	http           *http.Client
+	requestTimeout time.Duration
+	fillTimeout    time.Duration
+	maxBlobBytes   int64
+	maxFillBytes   int64
+	maxReadNodes   int
+	openAfter      int
+	openFor        time.Duration
+	slowThreshold  time.Duration
+
+	verifyMu sync.RWMutex
+	verify   func(string, []byte) ([]byte, error)
+
+	ctx     context.Context
+	cancel  context.CancelFunc
+	fills   chan fillRequest
+	wg      sync.WaitGroup
+	metrics counters
+	// fillBytes bounds the owned byte slices queued for background PUTs. The
+	// count-only channel is not enough: 256 maximum-sized chunks would retain
+	// more than 512 MiB in a host-agent during an S3 recovery burst.
+	fillBytes   atomic.Int64
+	fillMu      sync.Mutex
+	fillPending map[string]struct{}
+}
+
+func NewClient(cfg Config) (*Client, error) {
+	if len(cfg.Endpoints) == 0 {
+		return nil, ErrDisabled
+	}
+	if strings.TrimSpace(cfg.BearerToken) == "" {
+		return nil, fmt.Errorf("regional cache bearer token is required")
+	}
+	if cfg.RequestTimeout <= 0 {
+		cfg.RequestTimeout = defaultRequestTimeout
+	}
+	if cfg.FillTimeout <= 0 {
+		cfg.FillTimeout = defaultFillTimeout
+	}
+	if cfg.MaxBlobBytes <= 0 {
+		cfg.MaxBlobBytes = defaultMaxBlobBytes
+	}
+	if cfg.FillQueue <= 0 {
+		cfg.FillQueue = defaultFillQueue
+	}
+	if cfg.FillQueueBytes <= 0 {
+		cfg.FillQueueBytes = defaultFillQueueBytes
+	}
+	if cfg.FillQueueBytes < cfg.MaxBlobBytes {
+		return nil, fmt.Errorf("regional cache fill byte budget must fit one maximum-sized object")
+	}
+	if cfg.FillWorkers <= 0 {
+		cfg.FillWorkers = defaultFillWorkers
+	}
+	if cfg.MaxReadNodes <= 0 {
+		// One weighted-rendezvous owner per chunk. A miss or failure falls
+		// directly through to authoritative S3 instead of probing the region and
+		// multiplying latency/load across cache nodes. Tests and future measured
+		// hot-key policy can opt into more explicitly.
+		cfg.MaxReadNodes = 1
+	}
+	if cfg.MaxConcurrentReadsPerEndpoint <= 0 {
+		cfg.MaxConcurrentReadsPerEndpoint = defaultReadsPerEndpoint
+	}
+	if cfg.MaxConcurrentReadsPerEndpoint > 1024 {
+		return nil, fmt.Errorf("regional cache per-endpoint read concurrency must be at most 1024")
+	}
+	if cfg.OpenAfter <= 0 {
+		cfg.OpenAfter = defaultOpenAfter
+	}
+	if cfg.OpenFor <= 0 {
+		cfg.OpenFor = defaultOpenFor
+	}
+	if cfg.SlowThreshold <= 0 {
+		cfg.SlowThreshold = defaultSlowThreshold
+	}
+	if cfg.HTTPClient == nil {
+		cfg.HTTPClient = &http.Client{}
+	}
+
+	states := make([]*endpointState, 0, len(cfg.Endpoints))
+	seen := make(map[string]struct{}, len(cfg.Endpoints))
+	for _, raw := range cfg.Endpoints {
+		u, err := url.Parse(strings.TrimRight(strings.TrimSpace(raw.URL), "/"))
+		if err != nil || u.Scheme == "" || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return nil, fmt.Errorf("invalid regional cache endpoint %q", raw.URL)
+		}
+		if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return nil, fmt.Errorf("regional cache endpoint must not contain credentials, query, or fragment: %q", raw.URL)
+		}
+		canonical := u.String()
+		if _, ok := seen[canonical]; ok {
+			return nil, fmt.Errorf("duplicate regional cache endpoint %q", canonical)
+		}
+		seen[canonical] = struct{}{}
+		weight := raw.Weight
+		if weight <= 0 {
+			weight = 1
+		}
+		states = append(states, &endpointState{
+			base: u, weight: weight,
+			reads: make(chan struct{}, cfg.MaxConcurrentReadsPerEndpoint),
+		})
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &Client{
+		endpoints:      states,
+		token:          cfg.BearerToken,
+		hostID:         strings.TrimSpace(cfg.HostID),
+		http:           cfg.HTTPClient,
+		requestTimeout: cfg.RequestTimeout,
+		fillTimeout:    cfg.FillTimeout,
+		maxBlobBytes:   cfg.MaxBlobBytes,
+		maxFillBytes:   cfg.FillQueueBytes,
+		maxReadNodes:   min(cfg.MaxReadNodes, len(states)),
+		openAfter:      cfg.OpenAfter,
+		openFor:        cfg.OpenFor,
+		slowThreshold:  cfg.SlowThreshold,
+		ctx:            ctx,
+		cancel:         cancel,
+		fills:          make(chan fillRequest, cfg.FillQueue),
+		fillPending:    make(map[string]struct{}),
+	}
+	for i := 0; i < cfg.FillWorkers; i++ {
+		c.wg.Add(1)
+		go c.fillWorker()
+	}
+	return c, nil
+}
+
+func (c *Client) Close() {
+	c.cancel()
+	c.wg.Wait()
+}
+
+func (c *Client) Snapshot() Metrics {
+	return Metrics{
+		Hits: c.metrics.hits.Load(), Misses: c.metrics.misses.Load(),
+		Errors: c.metrics.errs.Load(), CircuitSkips: c.metrics.circuitSkips.Load(),
+		BytesRead: c.metrics.bytesRead.Load(), FillsQueued: c.metrics.fillsQueued.Load(),
+		FillsCoalesced: c.metrics.fillsCoalesced.Load(),
+		FillsStored:    c.metrics.fillsStored.Load(), FillsDropped: c.metrics.fillsDropped.Load(),
+		FillErrors:  c.metrics.fillErrs.Load(),
+		Corruptions: c.metrics.corruptions.Load(), SlowResponses: c.metrics.slowResponses.Load(),
+	}
+}
+
+// SetVerifier installs the host CAS verifier used before an HTTP 200 is
+// counted as a hit. It is safe to update while requests are in flight.
+func (c *Client) SetVerifier(verify func(string, []byte) ([]byte, error)) {
+	c.verifyMu.Lock()
+	c.verify = verify
+	c.verifyMu.Unlock()
+}
+
+func (c *Client) setBearerToken(token string) {
+	c.tokenMu.Lock()
+	c.token = token
+	c.tokenMu.Unlock()
+}
+
+func (c *Client) bearerToken() string {
+	c.tokenMu.RLock()
+	token := c.token
+	c.tokenMu.RUnlock()
+	return token
+}
+
+func (c *Client) verifyBlob(sha string, blob []byte) ([]byte, error) {
+	c.verifyMu.RLock()
+	verify := c.verify
+	c.verifyMu.RUnlock()
+	if verify == nil {
+		return nil, nil
+	}
+	return verify(sha, blob)
+}
+
+func (c *Client) Get(ctx context.Context, sha string) ([]byte, error) {
+	blob, _, err := c.GetVerified(ctx, sha)
+	return blob, err
+}
+
+// GetVerified returns both the immutable transport bytes and the decoded
+// plaintext produced by the installed CAS verifier. The latter is nil when no
+// verifier is installed. CAS Materializer uses this optional extension to
+// avoid decompressing every L2 hit twice while retaining endpoint corruption
+// accounting and circuit-breaker feedback.
+func (c *Client) GetVerified(ctx context.Context, sha string) ([]byte, []byte, error) {
+	if !validSHA(sha) {
+		return nil, nil, fmt.Errorf("invalid chunk sha")
+	}
+	order := c.order(sha)
+	var lastErr error
+	for ownerIndex, ep := range order {
+		// Count rendezvous owners considered, not only network attempts. If the
+		// selected owner is open, fall through to S3 instead of probing a
+		// secondary that fills never target and is therefore unlikely to hit.
+		if ownerIndex >= c.maxReadNodes {
+			break
+		}
+		select {
+		case ep.reads <- struct{}{}:
+		case <-ctx.Done():
+			lastErr = ctx.Err()
+			continue
+		}
+		if !ep.acquireRead(time.Now()) {
+			<-ep.reads
+			c.metrics.circuitSkips.Add(1)
+			lastErr = ErrUnavailable
+			continue
+		}
+		started := time.Now()
+		blob, status, err := c.getOne(ctx, ep, sha)
+		<-ep.reads
+		switch {
+		case err == nil && status == http.StatusOK:
+			verifiedPlaintext, verr := c.verifyBlob(sha, blob)
+			if verr != nil {
+				ep.failure(time.Now(), c.openAfter, c.openFor)
+				c.metrics.errs.Add(1)
+				c.metrics.corruptions.Add(1)
+				lastErr = fmt.Errorf("cache endpoint returned corrupt chunk: %w", verr)
+				continue
+			}
+			if time.Since(started) > c.slowThreshold {
+				ep.failure(time.Now(), c.openAfter, c.openFor)
+				c.metrics.slowResponses.Add(1)
+			} else {
+				ep.success()
+			}
+			c.metrics.hits.Add(1)
+			c.metrics.bytesRead.Add(uint64(len(blob)))
+			return blob, verifiedPlaintext, nil
+		case err == nil && status == http.StatusNotFound:
+			ep.success()
+			c.metrics.misses.Add(1)
+			lastErr = ErrMiss
+		default:
+			ep.failure(time.Now(), c.openAfter, c.openFor)
+			c.metrics.errs.Add(1)
+			if err != nil {
+				lastErr = err
+			} else {
+				lastErr = fmt.Errorf("cache endpoint returned status %d", status)
+			}
+		}
+	}
+	if lastErr == nil {
+		lastErr = ErrUnavailable
+	}
+	return nil, nil, lastErr
+}
+
+func (c *Client) getOne(parent context.Context, ep *endpointState, sha string) ([]byte, int, error) {
+	ctx, cancel := context.WithTimeout(parent, c.requestTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, chunkURL(ep.base, sha), nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.bearerToken())
+	if c.hostID != "" {
+		req.Header.Set("X-Platinum-Host-ID", c.hostID)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		return nil, resp.StatusCode, nil
+	}
+	blob, err := io.ReadAll(io.LimitReader(resp.Body, c.maxBlobBytes+1))
+	if err != nil {
+		return nil, resp.StatusCode, err
+	}
+	if int64(len(blob)) > c.maxBlobBytes {
+		return nil, resp.StatusCode, fmt.Errorf("cache blob exceeds %d bytes", c.maxBlobBytes)
+	}
+	return blob, resp.StatusCode, nil
+}
+
+func (c *Client) Put(ctx context.Context, sha string, encoded []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := c.ctx.Err(); err != nil {
+		return ErrUnavailable
+	}
+	if !validSHA(sha) {
+		return fmt.Errorf("invalid chunk sha")
+	}
+	if len(encoded) == 0 || int64(len(encoded)) > c.maxBlobBytes {
+		return fmt.Errorf("invalid encoded chunk size %d", len(encoded))
+	}
+	c.fillMu.Lock()
+	if _, pending := c.fillPending[sha]; pending {
+		c.fillMu.Unlock()
+		c.metrics.fillsCoalesced.Add(1)
+		return nil
+	}
+	if !c.reserveFillBytes(int64(len(encoded))) {
+		c.fillMu.Unlock()
+		c.metrics.fillsDropped.Add(1)
+		return ErrQueueFull
+	}
+	c.fillPending[sha] = struct{}{}
+	c.fillMu.Unlock()
+	req := fillRequest{sha: sha, blob: bytes.Clone(encoded)}
+	select {
+	case <-ctx.Done():
+		c.releaseFill(req)
+		return ctx.Err()
+	case <-c.ctx.Done():
+		c.releaseFill(req)
+		return ErrUnavailable
+	case c.fills <- req:
+		c.metrics.fillsQueued.Add(1)
+		return nil
+	default:
+		c.releaseFill(req)
+		c.metrics.fillsDropped.Add(1)
+		return ErrQueueFull
+	}
+}
+
+// PutProducer stores a chunk synchronously after its authoritative S3 object
+// exists. Upload workers use this path so publishing the manifest cannot race a
+// bounded background queue that silently drops most chunks of a fresh snapshot.
+// Failure remains best-effort and uses a write-only suppression window; it never
+// opens the foreground read circuit.
+func (c *Client) PutProducer(ctx context.Context, sha string, encoded []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := c.ctx.Err(); err != nil {
+		return ErrUnavailable
+	}
+	if !validSHA(sha) {
+		return fmt.Errorf("invalid chunk sha")
+	}
+	if len(encoded) == 0 || int64(len(encoded)) > c.maxBlobBytes {
+		return fmt.Errorf("invalid encoded chunk size %d", len(encoded))
+	}
+	err := c.putOne(ctx, fillRequest{sha: sha, blob: encoded}, c.requestTimeout)
+	if err != nil {
+		c.metrics.fillErrs.Add(1)
+		return err
+	}
+	c.metrics.fillsStored.Add(1)
+	return nil
+}
+
+func (c *Client) releaseFill(fill fillRequest) {
+	c.fillMu.Lock()
+	delete(c.fillPending, fill.sha)
+	c.fillMu.Unlock()
+	c.fillBytes.Add(-int64(len(fill.blob)))
+}
+
+func (c *Client) reserveFillBytes(size int64) bool {
+	for {
+		current := c.fillBytes.Load()
+		if size > c.maxFillBytes-current {
+			return false
+		}
+		if c.fillBytes.CompareAndSwap(current, current+size) {
+			return true
+		}
+	}
+}
+
+func (c *Client) fillWorker() {
+	defer c.wg.Done()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case fill := <-c.fills:
+			// The byte reservation covers the full network write and is released
+			// only after putOne stops retaining the slice.
+			if err := c.putOne(c.ctx, fill, c.fillTimeout); err != nil {
+				c.metrics.fillErrs.Add(1)
+			} else {
+				c.metrics.fillsStored.Add(1)
+			}
+			c.releaseFill(fill)
+		}
+	}
+}
+
+func (c *Client) putOne(parent context.Context, fill fillRequest, timeout time.Duration) error {
+	order := c.order(fill.sha)
+	if len(order) == 0 {
+		return ErrUnavailable
+	}
+	ep := order[0]
+	if !ep.availableForFill(time.Now()) {
+		return ErrUnavailable
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, chunkURL(ep.base, fill.sha), bytes.NewReader(fill.blob))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.bearerToken())
+	if c.hostID != "" {
+		req.Header.Set("X-Platinum-Host-ID", c.hostID)
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.ContentLength = int64(len(fill.blob))
+	resp, err := c.http.Do(req)
+	if err != nil {
+		ep.fillFailure(time.Now())
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusNoContent {
+		ep.fillFailure(time.Now())
+		return fmt.Errorf("cache fill returned status %d", resp.StatusCode)
+	}
+	ep.fillSuccess()
+	return nil
+}
+
+func (c *Client) order(sha string) []*endpointState {
+	type scored struct {
+		ep    *endpointState
+		score float64
+	}
+	all := make([]scored, 0, len(c.endpoints))
+	for _, ep := range c.endpoints {
+		sum := sha256.Sum256([]byte(sha + "\x00" + ep.base.String()))
+		n := binary.BigEndian.Uint64(sum[:8])
+		u := (float64(n) + 1) / (float64(^uint64(0)) + 1)
+		// Weighted rendezvous: the smallest exponential race wins. This
+		// preserves minimal remapping while assigning proportional capacity.
+		all = append(all, scored{ep: ep, score: -math.Log(u) / ep.weight})
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].score < all[j].score })
+	out := make([]*endpointState, len(all))
+	for i := range all {
+		out[i] = all[i].ep
+	}
+	return out
+}
+
+func chunkURL(base *url.URL, sha string) string {
+	u := *base
+	u.Path = strings.TrimRight(u.Path, "/") + "/v1/chunks/" + sha
+	return u.String()
+}
+
+func validSHA(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, r := range s {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
+}
