@@ -37,6 +37,9 @@ import { egressPayload } from './network';
 import { waitForWork, waitsDisabled } from '../commandWake';
 
 import { keyringConfigured, openSecret } from '../orgSecrets/crypto';
+import { regionalCacheConfigForHost } from '../cacheTopology';
+import { cfgNumber, K } from '../config';
+import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
 
 // Ceiling on how long the CP will hold a command poll open. 25 s sits under the common
 // 30 s proxy/idle timeouts in front of us (Caddy, the host agent's own client) so a wait
@@ -204,6 +207,8 @@ function reportDroppedBinding(hostId: string, secretId: string, gen: number, kid
   });
 }
 
+const HeartbeatCounter = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+
 const HeartbeatBody = z.object({
   cpuAllocated: z.number().int().optional(),
   ramAllocatedMb: z.number().int().optional(),
@@ -367,6 +372,23 @@ const HeartbeatBody = z.object({
   // (S3 CAS pull on target) vs. fall back to sandbox.transfer (rsync from
   // source). False = legacy host or S3 unconfigured → rsync only.
   s3Configured: z.boolean().optional(),
+  // Aggregate regional-cache client counters. These are intentionally
+  // bounded numbers only: no endpoint, grant, object key, tenant, or hash is
+  // accepted into host metadata.
+  regionalCache: z.object({
+    hits:          HeartbeatCounter,
+    misses:        HeartbeatCounter,
+    errors:        HeartbeatCounter,
+    circuitSkips:  HeartbeatCounter,
+    bytesRead:     HeartbeatCounter,
+    fillsQueued:   HeartbeatCounter,
+    fillsCoalesced: HeartbeatCounter,
+    fillsStored:   HeartbeatCounter,
+    fillsDropped:  HeartbeatCounter,
+    fillErrors:    HeartbeatCounter,
+    corruptions:   HeartbeatCounter,
+    slowResponses: HeartbeatCounter,
+  }).optional(),
   // Per-VM cgroup isolation state, reported by the host-agent on the 30s
   // branch of its heartbeat. TRI-STATE, same discipline as runtimeReady
   // above: ABSENT = UNKNOWN (an older agent that predates this field), NOT
@@ -437,6 +459,7 @@ const CompleteBody = z.object({
     state: z.string(),
     internalIp: z.string().optional(),
     errorMessage: z.string().optional(),
+    snapCaptureToken: z.string().min(1).max(80).optional(),
   }).optional(),
 });
 
@@ -985,7 +1008,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Detect the lost → ready transition BEFORE the UPDATE so we can record
     // a host_recovered event with the precise duration we were down. Read
     // before mutate; the timestamp comparison is on the freshly-updated row.
-    const [prevStateRow] = await db.select({ state: hosts.state, lastHeartbeat: hosts.lastHeartbeat })
+    const [prevStateRow] = await db.select({ state: hosts.state, lastHeartbeat: hosts.lastHeartbeat, region: hosts.region })
       .from(hosts).where(eq(hosts.id, id)).limit(1);
     // Auto-revert from 'lost' on a fresh heartbeat. Reconciler step 0 flips
     // hosts.state → 'lost' after 5 min of silence; without this the operator
@@ -1053,10 +1076,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined) {
+    if (body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.s3Configured !== undefined) md.s3Configured = body.s3Configured;
+      if (body.regionalCache !== undefined) {
+        md.regionalCache = body.regionalCache;
+        md.regionalCacheAt = new Date().toISOString();
+      }
       if (body.cpuModel     !== undefined) md.cpuModel     = body.cpuModel;
       // Per-VM cgroup isolation. Recorded always; enforced only when
       // PT_REQUIRE_CGROUP_ISOLATION=1 (default off: report first, flip the CP
@@ -1829,12 +1856,24 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
+    // Topology is regional and cached for five seconds; the capability is not.
+    // Every heartbeat gets a fresh, short-lived, host-and-region-bound grant.
+    // Any failure yields an empty topology so S3 remains the authoritative and
+    // immediately available fallback.
+    let regionalCacheConfig: Awaited<ReturnType<typeof regionalCacheConfigForHost>> | undefined;
+    try {
+      if (prevStateRow?.region) regionalCacheConfig = await regionalCacheConfigForHost(id, prevStateRow.region);
+    } catch (e: any) {
+      console.warn(`[regional-cache] topology unavailable for host ${id}: ${e?.message ?? e}`);
+    }
+
     return c.json({
       ok: true, stale, reapDisk, reapSnapshots, reapTemplates, warm, keepSnapshots, templateManifests,
       // Omitted entirely (not `{}`) when we could not compute it: an empty map
       // is a POSITIVE assertion that nothing on this host has a binding, and
       // the host narrows its reconcile on it. Absent means "no opinion".
       ...(secretsEpochs === undefined ? {} : { secretsEpochs, secretsEpochsTruncated }),
+      ...(regionalCacheConfig === undefined ? {} : { regionalCacheConfig }),
     });
   })
 
@@ -1984,6 +2023,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (origCmd?.finishedAt) {
       return c.json({ ok: true, duplicate: true });
     }
+	if (origCmd?.op === 'sandbox.stop' && body.sandboxStateUpdate?.snapCaptureToken
+	  && (body.sandboxStateUpdate.snapCaptureToken !== body.commandId
+	    || body.sandboxStateUpdate.sandboxId !== origCmd.sandboxId)) {
+	  return c.json({ error: 'snapshot capture token must match its sandbox.stop command' }, 400);
+	}
 
     // Synthetic completions. watchCHExit (host-agent) posts commandId
     // 'synthetic-death-<sbx>' when a CH process dies UNEXPECTEDLY — there is
@@ -2129,6 +2173,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // retaining that marker would cause a later stop/start to migrate for a
         // conflict that no longer exists. host_events remains the audit history.
         if (u.state === 'running') upd.errorMessage = null;
+        if (u.state === 'stopped' && origCmd?.op === 'sandbox.stop' && u.snapCaptureToken) {
+          // The async S3 publisher presents this exact command id. It is the
+          // stop epoch: a late upload from an earlier stop cannot replace the
+          // immutable generation pointer created by the current one.
+          upd.snapCaptureToken = u.snapCaptureToken;
+        }
         // Any terminal state must release capacity. Missing 'failed-start' here was the
         // root cause of the 503 "no capacity" errors under burst load — failed creates
         // kept their cpu/ram allocation forever.
@@ -2283,6 +2333,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // host; if it moved, the stale completion is dropped (0 rows updated).
         const runGuarded = u.state === 'running' &&
           (origCmd?.op === 'sandbox.start' || origCmd?.op === 'sandbox.resume');
+        const stopGuarded = u.state === 'stopped' && origCmd?.op === 'sandbox.stop';
         // Deleted-clobber guard: once deleted_at is stamped the row is a tombstone
         // (DELETE sets deleted_at NOW, before the host's async completions land).
         // A late NON-'deleted' completion — e.g. a 'stopped' from a stop cmd that
@@ -2294,7 +2345,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // 'deleted' itself is always allowed (it's the terminal the tombstone wants).
         const deletedClobberGuard = u.state !== 'deleted';
         const conds = [eq(sandboxes.id, u.sandboxId)];
-        if (runGuarded) conds.push(eq(sandboxes.hostId, hostId));
+        if (runGuarded || stopGuarded) conds.push(eq(sandboxes.hostId, hostId));
         if (deletedClobberGuard) conds.push(sql`${sandboxes.deletedAt} IS NULL`);
         const updWhere = conds.length === 1 ? conds[0] : and(...conds);
         await tx.update(sandboxes).set(upd).where(updWhere);
@@ -2869,6 +2920,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       sidecarS3Key?: string;
       sidecarSizeBytes?: number;
       s3Bucket?: string;
+      descriptorKey?: string;
+      descriptorETag?: string;
+      generation?: string;
+      captureToken?: string;
       // cleared: the host took a DISK-ONLY stop (no memory image), so any
       // pointers from a prior full stop now reference STALE RAM. Null the
       // pointer columns so migration's S3 fast path can't restore pre-stop
@@ -2878,6 +2933,40 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       cleared?: boolean;
     };
     if (!body) return c.json({ error: 'invalid json' }, 400);
+    if (body.captureToken && !/^cmd_[0-9A-HJKMNP-TV-Z]{26}$/.test(body.captureToken)) {
+      return c.json({ error: 'invalid snapshot capture token' }, 400);
+    }
+    if (!body.cleared) {
+      const descriptorFields = [body.descriptorKey, body.descriptorETag, body.generation]
+        .filter((value) => typeof value === 'string' && value.length > 0).length;
+      if (descriptorFields !== 0 && descriptorFields !== 3) {
+        return c.json({ error: 'descriptorKey, descriptorETag, and generation must be supplied together' }, 400);
+      }
+      if (descriptorFields === 3) {
+        const generationPrefix = `/generations/${body.generation}/`;
+        if (!/^\d{10,16}-[0-9a-f]{32}$/.test(body.generation!)
+          || !body.captureToken || !/^cmd_[0-9A-HJKMNP-TV-Z]{26}$/.test(body.captureToken)
+          || !body.s3Bucket || body.s3Bucket.length > 255
+          || body.descriptorETag!.length > 200
+          || !body.rootfsManifestKey?.includes(generationPrefix)
+          || !body.memManifestKey?.includes(generationPrefix)
+          || !body.sidecarS3Key?.includes(generationPrefix)
+          || !body.descriptorKey!.includes(generationPrefix)
+          || !body.descriptorKey!.endsWith('/resume-v2.json')) {
+          return c.json({ error: 'invalid immutable resume descriptor identity' }, 400);
+        }
+        for (const size of [body.rootfsSizeBytes, body.memSizeBytes, body.sidecarSizeBytes]) {
+          if (!Number.isSafeInteger(size) || Number(size) <= 0) {
+            return c.json({ error: 'immutable resume descriptor requires positive safe object sizes' }, 400);
+          }
+        }
+        if (Number(body.rootfsSizeBytes) > 256 * 1024 ** 3
+          || Number(body.memSizeBytes) > 64 * 1024 ** 3
+          || Number(body.sidecarSizeBytes) > 16 * 1024 ** 2) {
+          return c.json({ error: 'immutable resume descriptor object size exceeds platform limit' }, 400);
+        }
+      }
+    }
     // Verify host ownership. Cross-host write would corrupt the pointer:
     // imagine host-A's bad heartbeat sneaking a snap-ref claim onto a
     // sandbox that's actively running on host-B. The sandbox's hostId
@@ -2899,7 +2988,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // supplied key to contain this sandbox's id.
     if (!body.cleared) {
       const owns = (k?: string) => !k || k.includes(`/${sbxId}/`);
-      if (!owns(body.rootfsManifestKey) || !owns(body.memManifestKey) || !owns(body.sidecarS3Key)) {
+      if (!owns(body.rootfsManifestKey) || !owns(body.memManifestKey) || !owns(body.sidecarS3Key) || !owns(body.descriptorKey)) {
         console.warn(`[snap-refs] REJECT cross-sandbox manifest: host ${hostId} sbx ${sbxId} rootfs=${body.rootfsManifestKey} mem=${body.memManifestKey}`);
         return c.json({ error: 'snap-ref manifest key does not belong to this sandbox' }, 403);
       }
@@ -2910,7 +2999,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // out of the /resume scheduler's join, skip the H2H warm dispatch
       // (there is nothing to warm), and leave snap_refs_uploaded_at NULL
       // so the migration freshness guard also rejects the refs.
-      await db.execute(sql`
+      const clearWhere = body.captureToken
+        ? sql`id = ${sbxId} AND host_id = ${hostId} AND snap_capture_token = ${body.captureToken}`
+        : sql`id = ${sbxId} AND host_id = ${hostId}`;
+      const cleared = await db.execute(sql`
         UPDATE ${sandboxes}
            SET snap_refs_bucket      = NULL,
                snap_refs_rootfs_key  = NULL,
@@ -2918,20 +3010,29 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                snap_refs_mem_key     = NULL,
                snap_refs_mem_size    = NULL,
                snap_refs_sidecar_key = NULL,
+		       snap_refs_sidecar_size = NULL,
+               snap_refs_descriptor_key = NULL,
+               snap_refs_descriptor_etag = NULL,
+               snap_refs_generation = NULL,
                snap_refs_uploaded_at = NULL,
                snap_version          = snap_version + 1
-         WHERE id = ${sbxId}
+		 WHERE ${clearWhere}
+		 RETURNING id
       `);
+      if (!(cleared as any[]).length) {
+        return c.json({ error: 'stale snapshot capture token' }, 409);
+      }
       return c.json({ ok: true, cleared: true });
     }
     // Snap upload completed → bump snap_version atomically. Any prior
-    // sandbox_replicas rows for THIS sandbox at the prior snap_version
-    // remain (we don't delete them — they represent disk state that's
-    // still useful for de-duped chunks against future versions) but
-    // are filtered out by the /resume scheduler's `WHERE snap_version =
-    // sandboxes.snap_version` join, so they don't get picked as
-    // fast-resume targets. New replicas get registered against the
-    // newly-bumped version by the warm_chunks dispatch below.
+    // sandbox_replicas rows for THIS sandbox at the prior snap_version remain
+    // but are filtered out by the /resume scheduler's current-version join.
+    // We intentionally do not delete their files here: replica selection and
+    // heartbeat reaping can race, and safe reclamation needs its own fenced
+    // lifecycle PR. This is why replica creation defaults to disabled below.
+    const publishWhere = body.captureToken
+      ? sql`id = ${sbxId} AND host_id = ${hostId} AND snap_capture_token = ${body.captureToken}`
+      : sql`id = ${sbxId} AND host_id = ${hostId}`;
     const [updated] = await db.execute(sql`
       UPDATE ${sandboxes}
          SET snap_refs_bucket       = ${body.s3Bucket ?? null},
@@ -2940,19 +3041,25 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              snap_refs_mem_key      = ${body.memManifestKey ?? null},
              snap_refs_mem_size     = ${body.memSizeBytes ?? null},
              snap_refs_sidecar_key  = ${body.sidecarS3Key ?? null},
+		     snap_refs_sidecar_size = ${body.sidecarSizeBytes ?? null},
+             snap_refs_descriptor_key = ${body.descriptorKey ?? null},
+             snap_refs_descriptor_etag = ${body.descriptorETag ?? null},
+             snap_refs_generation = ${body.generation ?? null},
              snap_refs_uploaded_at  = NOW(),
              snap_version           = snap_version + 1
-       WHERE id = ${sbxId}
+	   WHERE ${publishWhere}
        RETURNING snap_version, host_id, snap_refs_bucket, snap_refs_rootfs_key, snap_refs_mem_key
     `) as any[];
-    if (!updated) return c.json({ ok: true });
+    if (!updated) return c.json({ error: 'stale snapshot capture token' }, 409);
     const snapVersion = Number(updated.snap_version);
 
-    // Phase 2 H2H dispatch: warm chunks on family peers. After the
-    // source host finishes its S3 upload, family peers download the
-    // chunks into their local CAS cache so a future /resume that
-    // re-homes the sandbox onto a peer hits warm disk instead of
-    // pulling 1+ GB through S3. Best-effort: a failed enqueue here
+    // Phase 2 H2H dispatch: optionally pre-materialize a full stop-snapshot
+    // replica on explicitly configured healthy family peers. This is rootfs +
+    // memory + sidecar under the peer's vms/ tree, NOT only CAS chunks. It is
+    // disabled by default because accumulated full replicas do not yet have a
+    // lifecycle-safe byte ledger or automatic eviction. A future /resume can
+    // avoid both the S3 fetch and the local assembly tail when operators opt in.
+    // Best-effort: a failed enqueue here
     // doesn't fail the snap-refs write — the source-host /resume path
     // still works regardless of replicas. Fire-and-forget on the
     // request thread to keep the host-agent's post snappy.
@@ -2961,25 +3068,45 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // Source host family — peers in the same family are the ones
         // whose CPUID can satisfy CH /restore on this snap. Anything
         // else is wasted bytes.
-        const [src] = await db.select({ family: hostsTable.family })
+        const [src] = await db.select({ family: hostsTable.family, region: hostsTable.region })
           .from(hostsTable).where(eq(hostsTable.id, hostId)).limit(1);
         if (!src || !src.family) return;
-        const peers = await db.select({ id: hostsTable.id })
+        const fanout = Math.max(0, Math.floor(cfgNumber(K.PEER_REPLICA_FANOUT)));
+        if (fanout === 0) {
+          console.log(
+            `[snap-refs] ${sbxId} v${snapVersion}: peer full replicas disabled`
+            + ` fanout=0 region=${src.region} family=${src.family}`,
+          );
+          return;
+        }
+        const peers = await db.select({
+          id: hostsTable.id,
+          region: hostsTable.region,
+          lastHeartbeat: hostsTable.lastHeartbeat,
+          metadata: hostsTable.metadata,
+        })
           .from(hostsTable)
           .where(and(
             eq(hostsTable.family, src.family),
+            eq(hostsTable.region, src.region),
             ne(hostsTable.id, hostId),
             eq(hostsTable.state, 'ready'),
           ));
         if (peers.length === 0) return; // single-host family; nothing to warm
-        // Cap fanout. N=2 is the sweet spot for a 3-5 box family: enough
-        // redundancy that one peer can serve fast-resume even if another
-        // is busy or rebooting, without amplifying S3 GET cost by the
-        // whole-family-count. Bigger fleets can lift this later — keep
-        // the default low so a 50-host family doesn't accidentally
-        // 50x the egress on every /stop.
-        const FAN = 2;
-        const targets = peers.slice(0, FAN);
+        let expectedReplicaBytes = 0;
+        for (const raw of [body.rootfsSizeBytes, body.memSizeBytes, body.sidecarSizeBytes]) {
+          const n = Number(raw);
+          if (Number.isSafeInteger(n) && n >= 0) expectedReplicaBytes += n;
+        }
+        const decision = selectPeerReplicaTargets({
+          sandboxId: sbxId,
+          snapVersion,
+          sourceRegion: src.region,
+          expectedBytes: expectedReplicaBytes,
+          fanout,
+          candidates: peers as PeerReplicaCandidate[],
+        });
+        const targets = decision.targets;
         for (const peer of targets) {
           await enqueueHostCommand({
             hostId: peer.id, sandboxId: sbxId, op: 'sandbox.warm_chunks',
@@ -2997,12 +3124,21 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                 memManifestKey:    body.memManifestKey    ?? '',
                 memSizeBytes:      body.memSizeBytes      ?? 0,
                 sidecarS3Key:      body.sidecarS3Key      ?? '',
+                sidecarSizeBytes:  body.sidecarSizeBytes  ?? 0,
                 s3Bucket:          body.s3Bucket          ?? '',
+                descriptorKey:     body.descriptorKey     ?? '',
+                descriptorETag:    body.descriptorETag    ?? '',
+                generation:        body.generation        ?? '',
               },
             },
           });
         }
-        console.log(`[snap-refs] ${sbxId} v${snapVersion}: enqueued warm_chunks to ${targets.length} peer(s) in family=${src.family}`);
+        console.log(
+          `[snap-refs] ${sbxId} v${snapVersion}: full_replica_bytes=${decision.expectedBytes}`
+          + ` candidates=${peers.length} eligible=${decision.eligibleCount}`
+          + ` selected=${targets.length} fanout=${fanout} region=${src.region}`
+          + ` family=${src.family} rejected=${JSON.stringify(decision.rejected)}`,
+        );
       } catch (e: any) {
         console.warn(`[snap-refs] ${sbxId}: warm dispatch failed (best-effort): ${e?.message ?? e}`);
       }
@@ -3011,8 +3147,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ok: true, snapVersion });
   })
 
-  // Host-agent reports it has warmed a sandbox's chunks into local
-  // cache. UPSERT into sandbox_replicas keyed by (sandboxId, hostId).
+  // Host-agent reports that it has fully materialized a sandbox's rootfs,
+  // memory and sidecar on local disk. UPSERT into sandbox_replicas keyed by
+  // (sandboxId, hostId). Despite the historical warm_chunks command name,
+  // this row represents a full stop-snapshot replica, not only CAS chunks.
   // Idempotent: repeated arrivals just bump warmed_at; an older
   // snap_version arrival is ignored (peer finished warming v3 after
   // the sandbox already moved to v4 — that peer is no longer a

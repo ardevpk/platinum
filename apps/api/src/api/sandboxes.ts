@@ -28,7 +28,7 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
 import { finalizeInterval, isComputeState, ensureWatermark } from '../billingFinalize';
-import { migrateSandbox } from '../migration';
+import { hasCompleteImmutableResumeRefs, migrateSandbox } from '../migration';
 import { rateAllow } from '../rateLimit';
 import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import {
@@ -4314,6 +4314,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         && Number(origHost.secretPolicyV ?? 0) >= minSecretPolicyV;
       const refsFresh = !!(sbx.snapRefsUploadedAt
         && (!sbx.stoppedAt || sbx.snapRefsUploadedAt >= sbx.stoppedAt));
+      const immutableRefs = hasCompleteImmutableResumeRefs(sbx);
 
       // A LIVE host can still be unable to resume this box: another sandbox may
       // now hold the guest address baked into its memory snapshot, and the host
@@ -4358,11 +4359,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           + `re-placing to keep the resume STATEFUL (refsFresh=${refsFresh})`);
       }
       const mustRelocate = !origAlive || ipConflict;
-      if (mustRelocate && !refsFresh) {
+      if (mustRelocate && (!refsFresh || !immutableRefs)) {
         await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
         invalidateSbx(id);
         return c.json({
-          error: 'sandbox cannot start on its current host and its off-host memory snapshot is missing or stale',
+          error: 'sandbox cannot start on its current host and its off-host memory snapshot is missing, stale, or not generation-bound',
           code: 'relocation_snapshot_unavailable', state: 'stopped',
         }, 503);
       }
@@ -4415,7 +4416,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                 memManifestKey:    sbx.snapRefsMemKey,
                 memSizeBytes:      sbx.snapRefsMemSize ?? 0,
                 sidecarS3Key:      sbx.snapRefsSidecarKey ?? '',
+				sidecarSizeBytes:  sbx.snapRefsSidecarSize ?? 0,
                 s3Bucket:          sbx.snapRefsBucket ?? '',
+                descriptorKey:     sbx.snapRefsDescriptorKey ?? '',
+                descriptorETag:    sbx.snapRefsDescriptorEtag ?? '',
+                generation:        sbx.snapRefsGeneration ?? '',
               },
             },
           });
@@ -4502,13 +4507,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // restart lost the jaildir, a cleanup reaped it, or a cross-host land). Same
     // self-heal /resume already had; /start was the odd one out and hit
     // "read stop-meta: ENOENT" → failed-start whenever the local files were gone.
-    const startSnapRefs = (fresh!.snapRefsRootfsKey && fresh!.snapRefsMemKey) ? {
+    const startSnapRefs = hasCompleteImmutableResumeRefs(fresh!) ? {
       rootfsManifestKey: fresh!.snapRefsRootfsKey,
       rootfsSizeBytes:   fresh!.snapRefsRootfsSize ?? 0,
       memManifestKey:    fresh!.snapRefsMemKey,
       memSizeBytes:      fresh!.snapRefsMemSize ?? 0,
       sidecarS3Key:      fresh!.snapRefsSidecarKey ?? '',
+	  sidecarSizeBytes:  fresh!.snapRefsSidecarSize ?? 0,
       s3Bucket:          fresh!.snapRefsBucket ?? '',
+      descriptorKey:     fresh!.snapRefsDescriptorKey ?? '',
+      descriptorETag:    fresh!.snapRefsDescriptorEtag ?? '',
+      generation:        fresh!.snapRefsGeneration ?? '',
     } : null;
     // The stored egress policy is spliced in by enqueueHostCommand — sandbox.start
     // is classified fresh-TAP (hostCommandPolicy.ts). The host rebuilds the TAP
@@ -5293,7 +5302,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         || Date.now() - srcHost.lastHeartbeat.getTime() > 30_000;
       const refsFresh = !!(sbx.snapRefsUploadedAt
         && (!sbx.stoppedAt || sbx.snapRefsUploadedAt >= sbx.stoppedAt));
-      const hasOffHostSnapshot = !!(sbx.snapRefsRootfsKey && sbx.snapRefsMemKey && refsFresh);
+      const hasOffHostSnapshot = refsFresh && hasCompleteImmutableResumeRefs(sbx);
       if (sourceUnavailable && !hasOffHostSnapshot) {
         await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
         invalidateSbx(id);
@@ -5501,13 +5510,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // stop-snap dir is missing (e.g. after a host restart that lost
     // the jaildir, or after a cleanup script). Without this the host
     // would hit "read stop-meta: ENOENT" and fail-start.
-    const snapRefs = (fresh!.snapRefsRootfsKey && fresh!.snapRefsMemKey) ? {
+    const snapRefs = hasCompleteImmutableResumeRefs(fresh!) ? {
       rootfsManifestKey: fresh!.snapRefsRootfsKey,
       rootfsSizeBytes:   fresh!.snapRefsRootfsSize ?? 0,
       memManifestKey:    fresh!.snapRefsMemKey,
       memSizeBytes:      fresh!.snapRefsMemSize ?? 0,
       sidecarS3Key:      fresh!.snapRefsSidecarKey ?? '',
+	  sidecarSizeBytes:  fresh!.snapRefsSidecarSize ?? 0,
       s3Bucket:          fresh!.snapRefsBucket ?? '',
+      descriptorKey:     fresh!.snapRefsDescriptorKey ?? '',
+      descriptorETag:    fresh!.snapRefsDescriptorEtag ?? '',
+      generation:        fresh!.snapRefsGeneration ?? '',
     } : null;
     // Egress policy replay: spliced in by enqueueHostCommand (fresh-TAP op).
     await enqueueHostCommand({
