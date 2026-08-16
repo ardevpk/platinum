@@ -132,10 +132,12 @@ export const cacheNodeBootstrapTokens = pgTable('cache_node_bootstrap_tokens', {
   expiresAt:         timestamp('expires_at', { withTimezone: true }).notNull(),
   usedAt:            timestamp('used_at', { withTimezone: true }),
   usedByCacheNodeId: text('used_by_cache_node_id'),
-  // Disk/NIC inventory the box reported after running the installer, read-only
-  // probing only (lsblk/ip -j style). Free-form jsonb because the shape is a
-  // UI/plan concern, not a database invariant; validated on the way in by the
-  // strict zod schema on the internal inventory route, not here.
+  // Disk/NIC/filesystem inventory the box reported after running the
+  // installer, read-only probing only (lsblk/ip -j/findmnt style — the
+  // `filesystems` array is how "use existing storage" directory-mode plans
+  // get checked against real free space). Free-form jsonb because the shape
+  // is a UI/plan concern, not a database invariant; validated on the way in
+  // by the strict zod schema on the internal inventory route, not here.
   inventory:            jsonb('inventory').$type<Record<string, unknown>>(),
   inventoryReportedAt:  timestamp('inventory_reported_at', { withTimezone: true }),
   // TCP peer address of the inventory POST, not a client-asserted field. The
@@ -156,8 +158,11 @@ export const cacheNodeBootstrapTokens = pgTable('cache_node_bootstrap_tokens', {
   // second write) and is the only thing the box's oneshot is allowed to act
   // on for the destructive mkfs step — see the contract's disk-preparation
   // guards. jsonb because its shape (device by-id/serial/wwn/size/model,
-  // filesystem label) belongs to the install-script/agent-binary contract,
-  // not to a query this table needs to run.
+  // filesystem label — or, for "use existing storage" plans, a target_kind
+  // of 'directory' plus a mount + data_root instead of any device field)
+  // belongs to the install-script/agent-binary contract, not to a query this
+  // table needs to run. No column per target_kind: it's a discriminated
+  // union validated by PlanBody in cacheNodes.ts on the way in, not here.
   plan:              jsonb('plan').$type<Record<string, unknown>>(),
   planApprovedAt:    timestamp('plan_approved_at', { withTimezone: true }),
   planApprovedBy:    text('plan_approved_by'),

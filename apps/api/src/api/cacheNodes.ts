@@ -51,6 +51,38 @@ const DEVICE_BY_ID_RE = /^\/dev\/disk\/by-id\/[A-Za-z0-9._:+-]+$/;
 // here is fstab injection on the box's own boot config.
 const FILESYSTEM_LABEL_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
+// Directory-mode plans (the "use existing storage" path — see the onboarding
+// contract's addendum) address a subdirectory of an already-mounted
+// filesystem instead of a disk. `mount`/`data_root` both get written into
+// shell (`install -d`, a systemd drop-in) on the box, so the same
+// no-surprises charset discipline as DEVICE_BY_ID_RE/FILESYSTEM_LABEL_RE
+// applies: absolute, no whitespace. `..` is checked separately because a
+// single regex for "absolute, no whitespace, no .. segment" is unreadable.
+const ABSOLUTE_PATH_RE = /^\/[^\s]*$/;
+
+function hasParentTraversal(p: string): boolean {
+  return p.split('/').some((seg) => seg === '..');
+}
+
+// "Under the chosen mount" per the addendum. Root ('/') is deliberately
+// permissive here — every absolute path is "under" it — because the
+// meaningful refusal for root-adjacent paths is the exact-match blocklist
+// below, not prefix matching.
+function dataRootUnderMount(dataRoot: string, mount: string): boolean {
+  const prefix = mount === '/' ? '/' : `${mount}/`;
+  return dataRoot === mount || dataRoot.startsWith(prefix);
+}
+
+// A directory plan must be a DEDICATED subdirectory, never a mount point
+// itself: pointing the cache root at a mount masks whatever else lands there
+// and makes "is this disposable" ambiguous. Checked against both a static
+// list of paths load-bearing for the box's own OS (independent of what the
+// box happens to report) and, at approval time, every mount the box actually
+// reported (see directoryPlanIssue below).
+const DATA_ROOT_FORBIDDEN_EXACT = new Set([
+  '/', '/boot', '/etc', '/home', '/var', '/usr', '/opt', '/mnt', '/dev', '/proc', '/sys', '/run', '/var/platinum',
+]);
+
 /**
  * Where the CP expects the pre-built cache-agent binary — the same layout
  * `/install/source.tar.gz` uses for host-agent/invm-agent: dropped at
@@ -97,6 +129,29 @@ function inventoryHasPlanDevice(inventory: unknown, plan: {
     d?.wwn === plan.device_wwn &&
     d?.size_bytes === plan.device_size_bytes &&
     d?.model === plan.device_model);
+}
+
+/**
+ * Directory-mode approval-time checks that need the box's reported inventory
+ * (the structural checks — absolute path, no `..`, under the chosen mount —
+ * already ran in PlanBody's superRefine and don't need this). Mirrors the
+ * pre-managed installer's local `validate_data_root` --allow-shared-
+ * filesystem check (70% of available bytes) so the panel can never approve
+ * something the box's own guard would then refuse.
+ */
+function directoryPlanIssue(
+  body: { mount: string; data_root: string; capacity_bytes: number },
+  inventory: unknown,
+): 'mount_not_reported' | 'read_only_mount' | 'capacity_exceeds_available' | 'data_root_is_mount_point' | null {
+  const filesystems = (inventory as any)?.filesystems;
+  const list = Array.isArray(filesystems) ? filesystems : [];
+  const fs = list.find((f: any) => f?.mount === body.mount);
+  if (!fs) return 'mount_not_reported';
+  if (fs.read_only) return 'read_only_mount';
+  if (body.capacity_bytes > Math.floor(fs.avail_bytes * 0.7)) return 'capacity_exceeds_available';
+  const isMountPoint = DATA_ROOT_FORBIDDEN_EXACT.has(body.data_root) || list.some((f: any) => f?.mount === body.data_root);
+  if (isMountPoint) return 'data_root_is_mount_point';
+  return null;
 }
 
 /**
@@ -236,7 +291,8 @@ const TokenBody = z.object({
 // The disk-preparation guards (see the onboarding contract) require the plan
 // to address a device the way the box itself can address it stably, and to
 // carry a filesystem label the box's own shell can interpolate safely.
-const PlanBody = z.object({
+const PlanDeviceBody = z.object({
+  target_kind: z.literal('device'),
   device_by_id: z.string().trim().max(256).regex(DEVICE_BY_ID_RE, 'device must be addressed as /dev/disk/by-id/<...> — not a bare sdX/nvmeXnY'),
   device_serial: z.string().trim().min(1).max(256),
   device_wwn: z.string().trim().min(1).max(256),
@@ -247,6 +303,40 @@ const PlanBody = z.object({
   weight: z.number().int().min(1).max(10_000).default(100),
   filesystem_label: z.string().trim().regex(FILESYSTEM_LABEL_RE).optional(),
 }).strict();
+
+// "Use existing storage" (contract addendum): no mkfs, no mount, no fstab,
+// no device fingerprint at all — a dedicated subdirectory under a filesystem
+// the box already has mounted. mount/data_root get the same absolute-path,
+// no-whitespace discipline as the device fields above; the `..`-segment and
+// under-the-chosen-mount checks are structural (don't need the box's
+// inventory) and live in superRefine below, next to where they're readable
+// together. The mount-was-actually-reported / read-only / 70%-of-available /
+// data-root-is-a-mount-point checks DO need the inventory and live in plan
+// approval's transaction (directoryPlanIssue).
+const PlanDirectoryBody = z.object({
+  target_kind: z.literal('directory'),
+  mount: z.string().trim().min(1).max(4096).regex(ABSOLUTE_PATH_RE, 'mount must be an absolute path'),
+  data_root: z.string().trim().min(1).max(4096).regex(ABSOLUTE_PATH_RE, 'data_root must be an absolute path with no whitespace'),
+  endpoint: z.string().trim().min(1).max(512),
+  capacity_bytes: CACHE_NODE_CAPACITY_SCHEMA,
+  weight: z.number().int().min(1).max(10_000).default(100),
+}).strict();
+
+// target_kind defaults to 'device' when the admin panel (or an older caller)
+// omits it entirely — see the route handler, which injects the default
+// before parsing — so nothing already written against the pre-addendum
+// device-only contract breaks. discriminatedUnion needs plain ZodObject
+// members, so the data_root structural checks are a superRefine on the
+// union rather than a .refine() on PlanDirectoryBody itself.
+const PlanBody = z.discriminatedUnion('target_kind', [PlanDeviceBody, PlanDirectoryBody]).superRefine((body, ctx) => {
+  if (body.target_kind !== 'directory') return;
+  if (hasParentTraversal(body.data_root)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['data_root'], message: 'data_root must not contain a .. path segment' });
+  }
+  if (!dataRootUnderMount(body.data_root, body.mount)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['data_root'], message: 'data_root must be under the chosen mount' });
+  }
+});
 
 const PatchBody = z.object({
   label: z.string().trim().min(1).max(120).optional(),
@@ -423,8 +513,16 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const denied = requireAdmin(c); if (denied) return denied;
     const tokenId = c.req.param('tokenId');
     let body: z.infer<typeof PlanBody>;
-    try { body = PlanBody.parse(await c.req.json()); }
-    catch (e: any) { return c.json({ error: 'invalid request', detail: e?.issues ?? String(e) }, 400); }
+    try {
+      const raw = await c.req.json();
+      // target_kind defaults to 'device' when absent — see PlanBody's
+      // comment. Anyone (UI or otherwise) still posting the pre-addendum,
+      // device-only shape keeps working with no client change required.
+      const withDefaultKind = (raw && typeof raw === 'object' && !Array.isArray(raw) && !('target_kind' in raw))
+        ? { ...raw, target_kind: 'device' }
+        : raw;
+      body = PlanBody.parse(withDefaultKind);
+    } catch (e: any) { return c.json({ error: 'invalid request', detail: e?.issues ?? String(e) }, 400); }
     let endpoint: string;
     try { endpoint = normalizeCacheEndpoint(body.endpoint); }
     catch (e: any) { return c.json({ error: e.message }, 400); }
@@ -440,6 +538,10 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       | { kind: 'no_inventory' }
       | { kind: 'device_not_in_inventory' }
       | { kind: 'endpoint_not_reported' }
+      | { kind: 'mount_not_reported' }
+      | { kind: 'read_only_mount' }
+      | { kind: 'capacity_exceeds_available' }
+      | { kind: 'data_root_is_mount_point' }
       | { kind: 'conflict'; message: string }
       | { kind: 'ok'; nodeId: string; row: typeof cacheNodeBootstrapTokens.$inferSelect };
 
@@ -459,8 +561,14 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (tokenRow.expiresAt.getTime() - now.getTime() < MIN_PLAN_TTL_MS) return { kind: 'expiring_soon' };
       if (tokenRow.plan) return { kind: 'already_planned' };
       if (!tokenRow.inventory) return { kind: 'no_inventory' };
-      if (!inventoryHasPlanDevice(tokenRow.inventory, body)) return { kind: 'device_not_in_inventory' };
+      if (body.target_kind === 'device' && !inventoryHasPlanDevice(tokenRow.inventory, body)) {
+        return { kind: 'device_not_in_inventory' };
+      }
       if (!endpointReportedByBox(endpoint, tokenRow.inventory, tokenRow.inventorySourceIp)) return { kind: 'endpoint_not_reported' };
+      if (body.target_kind === 'directory') {
+        const issue = directoryPlanIssue(body, tokenRow.inventory);
+        if (issue) return { kind: issue };
+      }
 
       // The four probes moved verbatim from the mint path's legacy branch
       // above. `pendingNode` excludes THIS row by id: at mint time the row
@@ -484,14 +592,21 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           isNull(cacheNodeBootstrapTokens.usedAt), gt(cacheNodeBootstrapTokens.expiresAt, now))).limit(1);
       if (pendingEndpoint) return { kind: 'conflict', message: 'endpoint already has an unused enrollment token' };
 
-      const plan = {
-        device_by_id: body.device_by_id,
-        device_serial: body.device_serial,
-        device_wwn: body.device_wwn,
-        device_size_bytes: body.device_size_bytes,
-        device_model: body.device_model,
-        ...(body.filesystem_label ? { filesystem_label: body.filesystem_label } : {}),
-      };
+      const plan = body.target_kind === 'directory'
+        ? {
+            target_kind: 'directory' as const,
+            mount: body.mount,
+            data_root: body.data_root,
+          }
+        : {
+            target_kind: 'device' as const,
+            device_by_id: body.device_by_id,
+            device_serial: body.device_serial,
+            device_wwn: body.device_wwn,
+            device_size_bytes: body.device_size_bytes,
+            device_model: body.device_model,
+            ...(body.filesystem_label ? { filesystem_label: body.filesystem_label } : {}),
+          };
       // Single-approval guard as a database property, not just the checks
       // above: plan IS NULL AND used_at IS NULL AND expires_at > now() all
       // re-asserted in the WHERE, atomically with the write. The advisory
@@ -520,6 +635,10 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       case 'no_inventory': return c.json({ error: 'no inventory reported yet — wait for the box to report disks and NICs' }, 400);
       case 'device_not_in_inventory': return c.json({ error: 'the selected device is not present in the reported inventory' }, 400);
       case 'endpoint_not_reported': return c.json({ error: 'endpoint must match a reported NIC address or the address the inventory was sent from' }, 400);
+      case 'mount_not_reported': return c.json({ error: 'the selected mount is not present in the reported filesystems' }, 400);
+      case 'read_only_mount': return c.json({ error: 'the selected filesystem is read-only' }, 400);
+      case 'capacity_exceeds_available': return c.json({ error: 'capacity_bytes exceeds 70% of the reported available bytes on that filesystem' }, 400);
+      case 'data_root_is_mount_point': return c.json({ error: 'data_root must be a dedicated subdirectory, not a mount point' }, 400);
       case 'conflict': return c.json({ error: outcome.message }, 409);
     }
 
@@ -527,7 +646,10 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       sync: true, resourceType: 'cache_node', resourceId: outcome.nodeId,
       metadata: {
         token_id: tokenId, endpoint, capacity_bytes: body.capacity_bytes, weight: body.weight,
-        device_by_id: body.device_by_id, device_serial: body.device_serial,
+        target_kind: body.target_kind,
+        ...(body.target_kind === 'directory'
+          ? { mount: body.mount, data_root: body.data_root }
+          : { device_by_id: body.device_by_id, device_serial: body.device_serial }),
       },
     });
     return c.json({
@@ -705,6 +827,21 @@ const InventoryAddressSchema = z.object({
   private: z.boolean().optional(),
 }).strict();
 
+// The "use existing storage" path (contract addendum): real mounted
+// filesystems the box reported, so a directory-mode plan can be checked
+// against actual free space instead of trusting whatever the admin panel
+// typed. Optional on InventoryBody so an older installer that predates this
+// field still validates — it just can't offer directory mode until it
+// upgrades.
+const InventoryFilesystemSchema = z.object({
+  mount: z.string().trim().min(1).max(256),
+  fstype: z.string().trim().max(256),
+  size_bytes: z.number().int().nonnegative().max(CACHE_NODE_MAX_CAPACITY_BYTES * 4),
+  avail_bytes: z.number().int().nonnegative().max(CACHE_NODE_MAX_CAPACITY_BYTES * 4),
+  is_root: z.boolean(),
+  read_only: z.boolean(),
+}).strict();
+
 const InventoryBody = z.object({
   agent_version: z.string().trim().min(1).max(120),
   os: z.string().trim().max(256),
@@ -712,6 +849,7 @@ const InventoryBody = z.object({
   ram_bytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   devices: z.array(InventoryDeviceSchema).max(64),
   addresses: z.array(InventoryAddressSchema).max(32),
+  filesystems: z.array(InventoryFilesystemSchema).max(32).optional(),
 }).strict();
 
 const StageBody = z.object({

@@ -153,11 +153,13 @@ Managed enrollment (the admin panel's "add cache node" flow):
   sudo bash install-cache-node.sh --control-plane <url> --node <node-id> \
     --enroll --token-stdin
 
-  Phase 1 (this invocation) probes disks and NICs read-only, reports the
-  inventory, installs a systemd oneshot unit to continue in the background,
-  and exits. It is then safe to close the terminal: pick the data disk in the
-  admin panel whenever you're ready, and the box applies the approved plan on
-  its own. Phase 1 never formats anything.
+  Phase 1 (this invocation) probes disks, existing filesystems, and NICs
+  read-only, reports the inventory, installs a systemd oneshot unit to
+  continue in the background, and exits. It is then safe to close the
+  terminal: pick a data disk to format, or an existing filesystem to hold a
+  cache directory instead, in the admin panel whenever you're ready, and the
+  box applies the approved plan on its own. Phase 1 never formats anything,
+  and a plan that reuses an existing filesystem never formats anything either.
 
   --control-plane URL    Same as --control-plane-url, accepted under the name
                          the admin panel prints.
@@ -577,6 +579,30 @@ EOF
   [ -z "$CONTROL_PLANE_CLIENT_CERT_SOURCE" ] || printf 'PT_CACHE_CONTROL_PLANE_CLIENT_CERT_FILE=%s\nPT_CACHE_CONTROL_PLANE_CLIENT_KEY_FILE=%s\n' "$CONTROL_PLANE_CLIENT_CERT_DEST" "$CONTROL_PLANE_CLIENT_KEY_DEST" >> "$temp"
 }
 
+# Shared by both the unmanaged path (install_service) and managed enrollment
+# (enroll_finish_install). ConditionPathIsMountPoint is added only when
+# validate_data_root found DATA_ROOT to be an actual dedicated mount
+# (DEDICATED_MOUNT=1) — a shared/directory data root (--allow-shared-filesystem,
+# or managed enrollment's directory target) is a plain directory, not a
+# mountpoint, and systemd refuses to start a unit whose condition can never be
+# satisfied. Reads DATA_ROOT, DEDICATED_MOUNT, PROCESS_MEMORY_HIGH_BYTES, and
+# PROCESS_MEMORY_MAX_BYTES from the caller, same as every other write_* here.
+write_cache_agent_dropin() {
+  local out_file="$1"
+  cat > "$out_file" <<EOF
+[Unit]
+RequiresMountsFor=$DATA_ROOT
+
+[Service]
+ReadWritePaths=$DATA_ROOT
+MemoryHigh=$PROCESS_MEMORY_HIGH_BYTES
+MemoryMax=$PROCESS_MEMORY_MAX_BYTES
+EOF
+  if [ "$DEDICATED_MOUNT" -eq 1 ]; then
+    sed -i "/^RequiresMountsFor=/a ConditionPathIsMountPoint=$DATA_ROOT" "$out_file"
+  fi
+}
+
 register_node() {
   local token_file="$1" response_file="$2" node_key_file="$3" grant_keyring_file="$4" node_id_file="$5" region_file="$6"
   local token
@@ -602,7 +628,10 @@ body = {'agent_version': 'installer', 'storage_kind': kind, 'filesystem': filesy
 # An unmanaged install (operator-supplied TLS material, or none) sends no
 # spki_pin, exactly as before this field existed.
 if spki_pin:
-    body['spki_pin'] = spki_pin
+    # Name matches RegisterBody's field exactly. That schema is .strict(), so a
+    # near-miss here is not a dropped field, it is a 400 on the very last step
+    # of an enrollment that has already prepared storage and written TLS.
+    body['spki_pin_sha256'] = spki_pin
 with open(path, 'w', encoding='utf-8') as f:
     json.dump(body, f)
 os.chmod(path, 0o600)
@@ -733,18 +762,7 @@ install_service() {
   IFS= read -r region < "$region_temp"
   REGISTERED_NODE_ID="$node_id"
   write_env_file "$env_temp" "$node_id" "$region"
-  cat > "$dropin_temp" <<EOF
-[Unit]
-RequiresMountsFor=$DATA_ROOT
-
-[Service]
-ReadWritePaths=$DATA_ROOT
-MemoryHigh=$PROCESS_MEMORY_HIGH_BYTES
-MemoryMax=$PROCESS_MEMORY_MAX_BYTES
-EOF
-  if [ "$DEDICATED_MOUNT" -eq 1 ]; then
-    sed -i "/^RequiresMountsFor=/a ConditionPathIsMountPoint=$DATA_ROOT" "$dropin_temp"
-  fi
+  write_cache_agent_dropin "$dropin_temp"
 
   install -d -m 0755 /etc/platinum "$DROPIN_DIR"
   install -d -m 0755 /usr/local/libexec
@@ -855,17 +873,22 @@ build_inventory_json() {
   cat /proc/swaps 2>/dev/null > "$swap_file" || : > "$swap_file"
   local addr_file="$INSTALL_TEMP_DIR/addrs.json"
   ip -j addr show 2>/dev/null > "$addr_file" || printf '[]' > "$addr_file"
+  # Bytes, not findmnt's default human-readable rounding: -b, so a "70% of
+  # available bytes" comparison later isn't done against a value that was
+  # already fuzzed by display formatting.
+  local fs_file="$INSTALL_TEMP_DIR/filesystems.json"
+  findmnt -J -b -o TARGET,FSTYPE,SIZE,AVAIL,OPTIONS 2>/dev/null > "$fs_file" || printf '{}' > "$fs_file"
   local uname_r os_pretty mem_kib
   uname_r="$(uname -r 2>/dev/null || true)"
   os_pretty="$( (. /etc/os-release 2>/dev/null && printf '%s' "${PRETTY_NAME:-}") || true)"
   mem_kib="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null || true)"
 
   python3 - "$lsblk_file" "$root_source" "$boot_source" "$efi_source" "$swap_file" "$addr_file" \
-    "$uname_r" "$os_pretty" "$mem_kib" "$out_file" <<'PY'
+    "$uname_r" "$os_pretty" "$mem_kib" "$fs_file" "$out_file" <<'PY'
 import ipaddress, json, os, sys
 
 (lsblk_path, root_source, boot_source, efi_source, swap_path, addr_path,
- kernel, os_pretty, mem_kib, out_path) = sys.argv[1:]
+ kernel, os_pretty, mem_kib, fs_path, out_path) = sys.argv[1:]
 
 def cap(s, n=256):
     s = '' if s is None else str(s)
@@ -997,6 +1020,50 @@ for iface in ip_addrs:
             'private': bool(parsed.is_private),
         })
 
+# Pseudo/virtual filesystems a directory-mode plan must never be able to
+# target — none of these back real, persistable bytes on this box. cgroup2 is
+# matched by the 'cgroup' prefix; every other entry is an exact fstype match.
+PSEUDO_FSTYPES = {
+    'tmpfs', 'devtmpfs', 'overlay', 'squashfs', 'efivarfs', 'proc', 'sysfs',
+    'devpts', 'mqueue', 'pstore', 'bpf', 'autofs', 'securityfs', 'debugfs',
+    'tracefs', 'configfs', 'fusectl', 'binfmt_misc', 'rpc_pipefs', 'nsfs',
+}
+
+def is_pseudo_fstype(fstype):
+    return fstype in PSEUDO_FSTYPES or fstype.startswith('cgroup')
+
+filesystems = []
+try:
+    with open(fs_path, encoding='utf-8') as f:
+        fs_tree = json.load(f)
+except (OSError, ValueError):
+    fs_tree = {}
+for fs in fs_tree.get('filesystems', []) or []:
+    if len(filesystems) >= 32:
+        break
+    target = fs.get('target') or ''
+    fstype = fs.get('fstype') or ''
+    if not target or is_pseudo_fstype(fstype) or target == '/snap' or target.startswith('/snap/'):
+        continue
+    options = fs.get('options') or ''
+    read_only = ',ro,' in f',{options},'
+    try:
+        size_bytes = int(fs.get('size') or 0)
+    except (TypeError, ValueError):
+        size_bytes = 0
+    try:
+        avail_bytes = int(fs.get('avail') or 0)
+    except (TypeError, ValueError):
+        avail_bytes = 0
+    filesystems.append({
+        'mount': cap(target, 256),
+        'fstype': cap(fstype, 32),
+        'size_bytes': size_bytes,
+        'avail_bytes': avail_bytes,
+        'is_root': target == '/',
+        'read_only': read_only,
+    })
+
 try:
     ram_bytes = int(mem_kib) * 1024
 except ValueError:
@@ -1009,6 +1076,7 @@ payload = {
     'ram_bytes': ram_bytes,
     'devices': devices,
     'addresses': addresses,
+    'filesystems': filesystems,
 }
 with open(out_path, 'w', encoding='utf-8') as f:
     json.dump(payload, f)
@@ -1366,19 +1434,22 @@ extract_plan_fields() {
   local plan_file="$1"
   python3 - "$plan_file" "$ENROLL_DEFAULT_FS_LABEL" <<'PY'
 import json, re, sys
+from urllib.parse import urlsplit
 path, default_label = sys.argv[1:]
 with open(path, encoding='utf-8') as f:
     d = json.load(f)
 if d.get('status') != 'approved':
     sys.exit('plan not approved')
 plan = d.get('plan') or {}
+# Absent target_kind means device: every plan written before this field
+# existed, and every plan the admin UI's "format a whole disk" path still
+# writes, is a device plan.
+target_kind = plan.get('target_kind') or 'device'
+if target_kind not in ('device', 'directory'):
+    sys.exit('plan field TARGET_KIND failed the on-box charset check: refusing')
+
 fields = {
-    'BY_ID': plan.get('device_by_id', ''),
-    'SERIAL': plan.get('device_serial', ''),
-    'WWN': plan.get('device_wwn', ''),
-    'SIZE_BYTES': str(plan.get('device_size_bytes', '')),
-    'MODEL': plan.get('device_model', ''),
-    'FS_LABEL': plan.get('filesystem_label') or default_label,
+    'TARGET_KIND': target_kind,
     'ENDPOINT': d.get('endpoint', ''),
     'CAPACITY_BYTES': str(d.get('capacity_bytes', '')),
     'WEIGHT': str(plan.get('weight') or ''),
@@ -1387,25 +1458,87 @@ fields = {
     'EXPIRES_AT': d.get('expires_at', ''),
 }
 patterns = {
-    'BY_ID': r'/dev/disk/by-id/[A-Za-z0-9_+.:=-]+',
-    'SERIAL': r'[A-Za-z0-9_.:-]{1,128}',
-    'WWN': r'[A-Za-z0-9_.:-]{1,128}',
-    'SIZE_BYTES': r'[1-9][0-9]{0,19}',
-    'MODEL': r'[A-Za-z0-9 _.:/+-]{1,128}',
-    'FS_LABEL': r'[A-Za-z0-9_-]{1,16}',
-    'ENDPOINT': r'[0-9a-fA-F:.]{2,45}',
+    'TARGET_KIND': r'device|directory',
+    # The control plane sends the endpoint as the canonical URL it registered
+    # (normalizeCacheEndpoint), not as a bare address. Validate it as such and
+    # derive the listen host/port from it below: deriving rather than
+    # re-assembling is what makes the address the agent binds and the address
+    # the registry holds the same string by construction, so /register's
+    # topology-mismatch check cannot fire on a plan we ourselves applied.
+    'ENDPOINT': r'https?://[A-Za-z0-9.\-]{1,253}(:[0-9]{1,5})?|https?://\[[0-9A-Fa-f:.]{2,45}\](:[0-9]{1,5})?',
     'CAPACITY_BYTES': r'[1-9][0-9]{0,19}',
     'WEIGHT': r'[0-9]{0,10}',
     'NODE_ID': r'[A-Za-z0-9][A-Za-z0-9_.-]{0,79}',
     'REGION': r'[a-z0-9-]{1,64}',
     'EXPIRES_AT': r'[0-9TZ:.-]{1,40}',
 }
+# skip_keys are fields the OTHER target_kind owns: left as empty strings in
+# the output so the shell parser's fixed KEY list always sees every key, but
+# never charset-checked (an empty device serial is refused by
+# assert_fingerprint_complete on the device path, not here, and directory
+# mode never populates a device field at all).
+if target_kind == 'directory':
+    fields.update({
+        'MOUNT': plan.get('mount', ''),
+        'DATA_ROOT': plan.get('data_root', ''),
+        'BY_ID': '', 'SERIAL': '', 'WWN': '', 'SIZE_BYTES': '', 'MODEL': '', 'FS_LABEL': '',
+    })
+    patterns.update({
+        # A bare '/' (the root filesystem itself) is a legitimate mount to
+        # report inventory against, hence the alternation instead of folding
+        # it into the general path pattern below.
+        'MOUNT': r'/|/[A-Za-z0-9._/-]{1,4096}',
+        'DATA_ROOT': r'/[A-Za-z0-9._/-]{1,4096}',
+    })
+    skip_keys = {'BY_ID', 'SERIAL', 'WWN', 'SIZE_BYTES', 'MODEL', 'FS_LABEL'}
+else:
+    fields.update({
+        'BY_ID': plan.get('device_by_id', ''),
+        'SERIAL': plan.get('device_serial', ''),
+        'WWN': plan.get('device_wwn', ''),
+        'SIZE_BYTES': str(plan.get('device_size_bytes', '')),
+        'MODEL': plan.get('device_model', ''),
+        'FS_LABEL': plan.get('filesystem_label') or default_label,
+        'MOUNT': '', 'DATA_ROOT': '',
+    })
+    patterns.update({
+        'BY_ID': r'/dev/disk/by-id/[A-Za-z0-9_+.:=-]+',
+        'SERIAL': r'[A-Za-z0-9_.:-]{1,128}',
+        'WWN': r'[A-Za-z0-9_.:-]{1,128}',
+        'SIZE_BYTES': r'[1-9][0-9]{0,19}',
+        'MODEL': r'[A-Za-z0-9 _.:/+-]{1,128}',
+        'FS_LABEL': r'[A-Za-z0-9_-]{1,16}',
+    })
+    skip_keys = {'MOUNT', 'DATA_ROOT'}
 for key, pat in patterns.items():
+    if key in skip_keys:
+        continue
     val = fields[key]
     if key == 'WEIGHT' and val == '':
         continue
     if not re.fullmatch(pat, val):
         sys.exit(f'plan field {key} failed the on-box charset check: refusing')
+if target_kind == 'directory':
+    data_root, mount = fields['DATA_ROOT'], fields['MOUNT']
+    if '/../' in f'/{data_root}/' or '/./' in f'/{data_root}/':
+        sys.exit('plan field DATA_ROOT failed the on-box charset check: refusing')
+    mount_norm = mount.rstrip('/') or '/'
+    under_mount = data_root == mount_norm or data_root.startswith(
+        mount_norm + '/' if mount_norm != '/' else '/')
+    if not under_mount:
+        sys.exit('plan field DATA_ROOT is not under MOUNT: refusing')
+
+# Split the registered URL into the pieces the box actually needs: the address
+# to bind and put in the TLS SAN, and the port to listen on. Taken from the
+# endpoint rather than from a local default so a control plane that registered
+# a non-default port still produces an agent listening on that same port.
+parsed = urlsplit(fields['ENDPOINT'])
+host = (parsed.hostname or '')
+if not host:
+    sys.exit('plan field ENDPOINT has no host: refusing')
+port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+fields['ENDPOINT_HOST'] = host
+fields['ENDPOINT_PORT'] = str(port)
 sys.stdout.write('\n'.join(f'{k}={v}' for k, v in fields.items()))
 PY
 }
@@ -1709,6 +1842,40 @@ prepare_data_disk() {
   log '--- disk preparation complete ---'
 }
 
+# Directory targets have no device to fingerprint, so the analogous
+# re-verification is that the mount the plan was approved against is still
+# there and still writable. Skipping this and letting `install -d` silently
+# recreate the path on whatever filesystem is left underneath — e.g. the OS
+# root disk, if the real mount got unmounted between approval and apply — is
+# worse than any of the disk guards above, because it fails silently instead
+# of loudly.
+verify_shared_mount_present() {
+  local mount="$1"
+  mountpoint -q "$mount" || die "mount $mount reported at plan approval is no longer mounted; refusing"
+  local options
+  options="$(findmnt -n -T "$mount" -o OPTIONS)"
+  case ",${options:-}," in
+    *,rw,*) ;;
+    *) die "mount $mount is no longer read-write; refusing" ;;
+  esac
+}
+
+# The non-destructive counterpart to prepare_data_disk: no mkfs, no mount, no
+# fstab entry. validate_data_root (called from enroll_finish_install right
+# after this, with ALLOW_SHARED_FILESYSTEM=1) is what actually re-enforces
+# the 70%-of-available-bytes cap — the same rule and the same code path the
+# unmanaged --allow-shared-filesystem mode has always used. This function
+# only has to get the mount check done first and the directory created.
+prepare_shared_directory() {
+  local token_file="$1" mount="$2" data_root="$3"
+  log '--- preparing a cache directory on an existing filesystem (nothing is formatted) ---'
+  log "target: $data_root (on $mount)"
+  verify_shared_mount_present "$mount"
+  post_stage "$token_file" "preparing cache directory $data_root"
+  install -d -m 0755 "$data_root"
+  log '--- cache directory preparation complete ---'
+}
+
 # ── Phase 2: TLS + binary + finish ──────────────────────────────────────────
 
 generate_enroll_tls() {
@@ -1757,17 +1924,32 @@ enroll_finish_install() {
   require_command systemctl
   require_command sed
 
-  DATA_ROOT="$ENROLL_DATA_ROOT"
+  if [ "$PLAN_TARGET_KIND" = directory ]; then
+    # Directory target: the box already re-verified the mount and the 70%
+    # cap in prepare_shared_directory, but validate_data_root is the single
+    # source of truth for that arithmetic (same rule the unmanaged
+    # --allow-shared-filesystem path enforces) and also sets DEDICATED_MOUNT,
+    # which write_cache_agent_dropin below depends on to leave
+    # ConditionPathIsMountPoint off a plain directory.
+    DATA_ROOT="$PLAN_DATA_ROOT"
+    ALLOW_SHARED_FILESYSTEM=1
+  else
+    DATA_ROOT="$ENROLL_DATA_ROOT"
+    ALLOW_SHARED_FILESYSTEM=0
+  fi
   CAPACITY_BYTES="$PLAN_CAPACITY_BYTES"
   validate_capacity
-  ALLOW_SHARED_FILESYSTEM=0
   validate_data_root
   derive_memory_limits
 
-  LISTEN="$PLAN_ENDPOINT:$ENROLL_LISTEN_PORT"
+  LISTEN="$PLAN_ENDPOINT_HOST:$PLAN_ENDPOINT_PORT"
   validate_listen
   [ "$LISTEN_LOOPBACK" -eq 0 ] || die 'the approved plan endpoint resolved to a loopback address; refusing'
-  REGISTER_ENDPOINT="https://$LISTEN"
+  # Register the endpoint EXACTLY as the control plane already recorded it,
+  # rather than re-assembling one from parts. Re-assembling is how the two
+  # strings drift (a default port appearing or disappearing, a case change)
+  # and every drift is a topology-mismatch 409 after the disk work is done.
+  REGISTER_ENDPOINT="$PLAN_ENDPOINT"
 
   post_stage "$token_file" 'installing cache-agent (systemd)'
   local stage="$INSTALL_TEMP_DIR/staged"
@@ -1786,9 +1968,9 @@ enroll_finish_install() {
   ALERT_SCRIPT_SOURCE="$stage/platinum-onfailure-alert"
   validate_binary
 
-  post_stage "$token_file" "generating tls key · san $PLAN_ENDPOINT"
+  post_stage "$token_file" "generating tls key · san $PLAN_ENDPOINT_HOST"
   local tls_cert="$stage/data-cert.pem" tls_key="$stage/data-key.pem"
-  generate_enroll_tls "$PLAN_ENDPOINT" "$tls_cert" "$tls_key"
+  generate_enroll_tls "$PLAN_ENDPOINT_HOST" "$tls_cert" "$tls_key"
   TLS_CERT_SOURCE="$tls_cert"
   TLS_KEY_SOURCE="$tls_key"
   SPKI_PIN_HEX="$(compute_spki_pin "$tls_key")"
@@ -1825,16 +2007,7 @@ enroll_finish_install() {
 
   local env_temp="$INSTALL_TEMP_DIR/cache-agent.env" dropin_temp="$INSTALL_TEMP_DIR/storage.conf"
   write_env_file "$env_temp" "$node_id" "$region"
-  cat > "$dropin_temp" <<EOF
-[Unit]
-RequiresMountsFor=$DATA_ROOT
-ConditionPathIsMountPoint=$DATA_ROOT
-
-[Service]
-ReadWritePaths=$DATA_ROOT
-MemoryHigh=$PROCESS_MEMORY_HIGH_BYTES
-MemoryMax=$PROCESS_MEMORY_MAX_BYTES
-EOF
+  write_cache_agent_dropin "$dropin_temp"
 
   install -d -m 0755 /etc/platinum "$DROPIN_DIR"
   install -d -m 0755 /usr/local/libexec
@@ -1922,17 +2095,24 @@ enroll_apply_plan() {
 
   local fields
   fields="$(extract_plan_fields "$plan_file")" || die 'plan failed the on-box charset/shape check'
-  local PLAN_BY_ID='' PLAN_SERIAL='' PLAN_WWN='' PLAN_SIZE_BYTES='' PLAN_MODEL='' PLAN_FS_LABEL='' \
-        PLAN_ENDPOINT='' PLAN_CAPACITY_BYTES='' PLAN_WEIGHT='' PLAN_NODE_ID='' PLAN_REGION='' PLAN_EXPIRES_AT=''
+  local PLAN_TARGET_KIND='device' PLAN_BY_ID='' PLAN_SERIAL='' PLAN_WWN='' PLAN_SIZE_BYTES='' PLAN_MODEL='' PLAN_FS_LABEL='' \
+        PLAN_MOUNT='' PLAN_DATA_ROOT='' \
+        PLAN_ENDPOINT='' PLAN_ENDPOINT_HOST='' PLAN_ENDPOINT_PORT='' \
+        PLAN_CAPACITY_BYTES='' PLAN_WEIGHT='' PLAN_NODE_ID='' PLAN_REGION='' PLAN_EXPIRES_AT=''
   while IFS='=' read -r key val; do
     case "$key" in
+      TARGET_KIND) PLAN_TARGET_KIND="$val" ;;
       BY_ID) PLAN_BY_ID="$val" ;;
       SERIAL) PLAN_SERIAL="$val" ;;
       WWN) PLAN_WWN="$val" ;;
       SIZE_BYTES) PLAN_SIZE_BYTES="$val" ;;
       MODEL) PLAN_MODEL="$val" ;;
       FS_LABEL) PLAN_FS_LABEL="$val" ;;
+      MOUNT) PLAN_MOUNT="$val" ;;
+      DATA_ROOT) PLAN_DATA_ROOT="$val" ;;
       ENDPOINT) PLAN_ENDPOINT="$val" ;;
+      ENDPOINT_HOST) PLAN_ENDPOINT_HOST="$val" ;;
+      ENDPOINT_PORT) PLAN_ENDPOINT_PORT="$val" ;;
       CAPACITY_BYTES) PLAN_CAPACITY_BYTES="$val" ;;
       WEIGHT) PLAN_WEIGHT="$val" ;;
       NODE_ID) PLAN_NODE_ID="$val" ;;
@@ -1943,6 +2123,30 @@ enroll_apply_plan() {
 
   check_token_not_near_expiry "$PLAN_EXPIRES_AT" \
     || die 'enrollment token expires too soon to safely prepare a disk — re-mint'
+
+  if [ "$PLAN_TARGET_KIND" = directory ]; then
+    verify_shared_mount_present "$PLAN_MOUNT"
+    # Storage kind still describes the physical medium underneath, same as
+    # the device path below — it is independent of whether this apply
+    # formats a disk or reuses a directory on one already mounted.
+    local dir_mount_source dir_mount_rota
+    dir_mount_source="$(findmnt -n -T "$PLAN_MOUNT" -o SOURCE 2>/dev/null || true)"
+    if [[ "$dir_mount_source" == *nvme* ]]; then
+      STORAGE_KIND=nvme
+    else
+      dir_mount_rota="$(lsblk -ndo ROTA "$dir_mount_source" 2>/dev/null || true)"
+      if [ "$dir_mount_rota" = 1 ]; then STORAGE_KIND=hdd; else STORAGE_KIND=sata-ssd; fi
+    fi
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+      log "dry-run complete; directory target $PLAN_DATA_ROOT passed every guard, no files or services changed"
+      return 0
+    fi
+
+    prepare_shared_directory "$token_file" "$PLAN_MOUNT" "$PLAN_DATA_ROOT"
+    enroll_finish_install "$token_file"
+    return 0
+  fi
 
   assert_device_path_is_by_id "$PLAN_BY_ID"
   assert_fingerprint_complete "$PLAN_SERIAL" "$PLAN_WWN" "$PLAN_SIZE_BYTES" "$PLAN_MODEL"

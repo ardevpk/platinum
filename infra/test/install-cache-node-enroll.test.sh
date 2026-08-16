@@ -14,14 +14,72 @@ mkdir -p "$TMP/bin"
 
 cat > "$TMP/bin/findmnt" <<'SH'
 #!/usr/bin/env bash
-if [ "$1" = -n ] && [ "$2" = -o ] && [ "$3" = SOURCE ]; then
+# Covers every shape the installer calls findmnt with: the root-source lookup
+# in build_inventory_json, the -J filesystem inventory it also gathers, and
+# the mount-scoped SOURCE/FSTYPE/OPTIONS lookups validate_data_root and
+# verify_shared_mount_present use to re-check a directory-mode target.
+if [ "$1" = -J ]; then
+  cat "${PT_TEST_FINDMNT_JSON:?PT_TEST_FINDMNT_JSON not set}"
+  exit 0
+fi
+if [ "$1" = -n ] && [ "$2" = -o ] && [ "$3" = SOURCE ] && [ "$#" -eq 4 ]; then
   case "$4" in
     /) printf '/dev/vda1\n' ;;
     *) exit 1 ;;
   esac
   exit 0
 fi
+if [ "$1" = -n ] && [ "$2" = -T ]; then
+  target="$3"
+  cols="$5"
+  if [ "$target" != "${PT_TEST_MOUNT_TARGET:-__none__}" ]; then
+    exit 1
+  fi
+  case "$cols" in
+    SOURCE,FSTYPE,OPTIONS)
+      printf '%s %s %s\n' "${PT_TEST_MOUNT_SOURCE:-/dev/fake-shared}" "${PT_TEST_MOUNT_FSTYPE:-ext4}" "${PT_TEST_MOUNT_OPTIONS:-rw,relatime}" ;;
+    OPTIONS) printf '%s\n' "${PT_TEST_MOUNT_OPTIONS:-rw,relatime}" ;;
+    SOURCE) printf '%s\n' "${PT_TEST_MOUNT_SOURCE:-/dev/fake-shared}" ;;
+    *) exit 1 ;;
+  esac
+  exit 0
+fi
 exit 1
+SH
+
+cat > "$TMP/bin/mountpoint" <<'SH'
+#!/usr/bin/env bash
+# Only PT_TEST_MOUNTPOINT_YES is ever reported as an actual mountpoint; every
+# other path (in particular a directory-mode data root, which is always a
+# plain subdirectory) reports as not-a-mountpoint, matching a real box.
+[ "$1" = -q ] || exit 2
+[ -n "${PT_TEST_MOUNTPOINT_YES:-}" ] && [ "$2" = "$PT_TEST_MOUNTPOINT_YES" ] && exit 0
+exit 1
+SH
+
+cat > "$TMP/bin/df" <<'SH'
+#!/usr/bin/env bash
+printf 'Size Avail\n%s %s\n' "${PT_TEST_FS_SIZE:-1000000000000}" "${PT_TEST_FS_AVAIL:-900000000000}"
+SH
+
+cat > "$TMP/bin/sed" <<'SH'
+#!/usr/bin/env bash
+# GNU sed shim for macOS: implements only the one invocation shape
+# write_cache_agent_dropin uses, `sed -i "/PATTERN/a TEXT" FILE` (insert TEXT
+# after the line matching PATTERN, in place). BSD sed's -i takes a mandatory
+# (even if empty) backup-suffix argument, which is why real macOS sed fails
+# on a script written for GNU sed; production always runs this on Linux.
+if [ "$1" = -i ]; then
+  script="$2"
+  file="$3"
+  pattern="${script#/}"
+  pattern="${pattern%%/a *}"
+  text="${script#*/a }"
+  awk -v pat="$pattern" -v txt="$text" '{print} $0 ~ pat {print txt}' "$file" > "$file.pt-sed-tmp" \
+    && mv "$file.pt-sed-tmp" "$file"
+  exit $?
+fi
+exec /usr/bin/sed "$@"
 SH
 
 cat > "$TMP/bin/lsblk" <<'SH'
@@ -157,7 +215,7 @@ APPLY_PLAN_MODE=0
 # ── extract_plan_fields: shape + the strict charset gate ───────────────────
 cat > "$TMP/plan-good.json" <<'JSON'
 {"status":"approved","node_id":"cache_abc123","region":"fr-par","expires_at":"2999-01-01T00:00:00Z",
- "endpoint":"10.0.0.12","capacity_bytes":900000000000,
+ "endpoint":"https://10.0.0.12:8082","capacity_bytes":900000000000,
  "plan":{"device_by_id":"/dev/disk/by-id/nvme-Test_SSD_SERIAL123",
          "device_serial":"SERIAL123","device_wwn":"0x5000abc","device_size_bytes":1000000000000,
          "device_model":"Test SSD","filesystem_label":"ptcache","weight":100}}
@@ -171,7 +229,7 @@ grep -Fq 'FS_LABEL=ptcache' <<<"$out" || fail 'FS_LABEL not extracted'
 # default filesystem_label when the plan omits it
 cat > "$TMP/plan-nolabel.json" <<'JSON'
 {"status":"approved","node_id":"cache_abc123","region":"fr-par","expires_at":"2999-01-01T00:00:00Z",
- "endpoint":"10.0.0.12","capacity_bytes":900000000000,
+ "endpoint":"https://10.0.0.12:8082","capacity_bytes":900000000000,
  "plan":{"device_by_id":"/dev/disk/by-id/nvme-Test_SSD_SERIAL123",
          "device_serial":"SERIAL123","device_wwn":"0x5000abc","device_size_bytes":1000000000000,
          "device_model":"Test SSD"}}
@@ -377,6 +435,241 @@ assert addrs['10.0.0.12']['private'] is True
 assert addrs['8.8.8.8']['private'] is False
 print('inventory shape OK')
 "
+
+# ── directory-mode: filesystems appear in inventory JSON, pseudo/snap mounts
+# do not (a directory-mode plan must never be able to target a tmpfs or an
+# ext4 that only exists because a snap mounted it) ─────────────────────────
+cat > "$TMP/findmnt-fixture.json" <<'JSON'
+{"filesystems":[
+  {"target":"/","fstype":"ext4","size":600000000000,"avail":50000000000,"options":"rw,relatime"},
+  {"target":"/mnt/bigdisk","fstype":"xfs","size":700000000000,"avail":650000000000,"options":"rw,noatime"},
+  {"target":"/data-ro","fstype":"ext4","size":200000000000,"avail":100000000000,"options":"ro,relatime"},
+  {"target":"/run","fstype":"tmpfs","size":8000000000,"avail":8000000000,"options":"rw,nosuid"},
+  {"target":"/sys","fstype":"sysfs","size":0,"avail":0,"options":"rw"},
+  {"target":"/snap/core/1","fstype":"squashfs","size":100000000,"avail":0,"options":"ro"}
+]}
+JSON
+INSTALL_TEMP_DIR="$TMP/inv-fs-work"
+mkdir -p "$INSTALL_TEMP_DIR"
+PT_TEST_LSBLK_JSON="$TMP/lsblk-fixture.json" PT_TEST_IP_JSON="$TMP/ip-fixture.json" \
+  PT_TEST_FINDMNT_JSON="$TMP/findmnt-fixture.json" \
+  build_inventory_json "$TMP/inventory-fs.json"
+python3 -c "
+import json
+d = json.load(open('$TMP/inventory-fs.json'))
+assert 'filesystems' in d, d.keys()
+by_mount = {f['mount']: f for f in d['filesystems']}
+assert by_mount['/']['is_root'] is True, by_mount['/']
+assert by_mount['/']['read_only'] is False
+assert by_mount['/mnt/bigdisk']['avail_bytes'] == 650000000000
+assert by_mount['/mnt/bigdisk']['is_root'] is False
+assert by_mount['/data-ro']['read_only'] is True
+assert '/run' not in by_mount, 'tmpfs leaked into filesystems inventory'
+assert '/sys' not in by_mount, 'sysfs leaked into filesystems inventory'
+assert not any(m.startswith('/snap') for m in by_mount), 'a snap mount leaked into filesystems inventory'
+print('filesystems inventory shape OK')
+"
+
+# ── extract_plan_fields: the target_kind discriminated union ───────────────
+# Absent target_kind still means device (every plan minted before this field
+# existed, and the admin panel's "format a whole disk" path).
+out="$(extract_plan_fields "$TMP/plan-good.json")" || fail 'a device plan without target_kind was rejected'
+grep -Fq 'TARGET_KIND=device' <<<"$out" || fail 'an absent target_kind did not default to device'
+
+cat > "$TMP/plan-dir-good.json" <<'JSON'
+{"status":"approved","node_id":"cache_abc123","region":"fr-par","expires_at":"2999-01-01T00:00:00Z",
+ "endpoint":"https://10.0.0.12:8082","capacity_bytes":600000000000,
+ "plan":{"target_kind":"directory","mount":"/mnt/bigdisk","data_root":"/mnt/bigdisk/var/platinum/cache-l2","weight":100}}
+JSON
+out="$(extract_plan_fields "$TMP/plan-dir-good.json")" || fail 'a well-formed directory plan was rejected'
+grep -Fq 'TARGET_KIND=directory' <<<"$out" || fail 'TARGET_KIND not extracted for a directory plan'
+grep -Fq 'MOUNT=/mnt/bigdisk' <<<"$out" || fail 'MOUNT not extracted for a directory plan'
+grep -Fq 'DATA_ROOT=/mnt/bigdisk/var/platinum/cache-l2' <<<"$out" || fail 'DATA_ROOT not extracted for a directory plan'
+grep -Fq 'BY_ID=' <<<"$out" || fail 'a directory plan should still emit an (empty) BY_ID key for the fixed shell parser'
+
+# a data_root outside the approved mount must be refused on the box too, even
+# though plan-approval (apps/api) is supposed to have already refused it
+outside_mount="$TMP/plan-dir-outside.json"
+python3 -c "
+import json
+d = json.load(open('$TMP/plan-dir-good.json'))
+d['plan']['data_root'] = '/somewhere/else/cache-l2'
+json.dump(d, open('$outside_mount', 'w'))
+"
+if (extract_plan_fields "$outside_mount") >/dev/null 2>&1; then
+  fail 'a directory plan data_root outside its own mount was accepted'
+fi
+
+# a .. component smuggled into data_root must be refused (path traversal)
+dotdot="$TMP/plan-dir-dotdot.json"
+python3 -c "
+import json
+d = json.load(open('$TMP/plan-dir-good.json'))
+d['plan']['data_root'] = '/mnt/bigdisk/../etc/cache-l2'
+json.dump(d, open('$dotdot', 'w'))
+"
+if (extract_plan_fields "$dotdot") >/dev/null 2>&1; then
+  fail 'a .. component in a directory plan data_root was accepted'
+fi
+
+# an unrecognised target_kind must be refused, not silently treated as device
+bad_kind="$TMP/plan-dir-badkind.json"
+python3 -c "
+import json
+d = json.load(open('$TMP/plan-dir-good.json'))
+d['plan']['target_kind'] = 'wipe-everything'
+json.dump(d, open('$bad_kind', 'w'))
+"
+if (extract_plan_fields "$bad_kind") >/dev/null 2>&1; then
+  fail 'an unrecognised target_kind was accepted'
+fi
+
+# a bare mount ("/" itself) is a legitimate MOUNT value, distinct from the
+# general path pattern which requires at least one path segment
+cat > "$TMP/plan-dir-rootmount.json" <<'JSON'
+{"status":"approved","node_id":"cache_abc123","region":"fr-par","expires_at":"2999-01-01T00:00:00Z",
+ "endpoint":"https://10.0.0.12:8082","capacity_bytes":600000000000,
+ "plan":{"target_kind":"directory","mount":"/","data_root":"/var/platinum/cache-l2"}}
+JSON
+out="$(extract_plan_fields "$TMP/plan-dir-rootmount.json")" || fail 'a directory plan mounted at / was rejected'
+grep -Fq 'MOUNT=/' <<<"$out" || fail 'MOUNT=/ was not extracted for a root-mounted directory plan'
+
+# ── write_cache_agent_dropin: the ConditionPathIsMountPoint bug this whole
+# addendum exists to fix. A shared/directory data root is not a mountpoint —
+# writing that condition anyway means the unit's start condition can never be
+# satisfied, and it silently refuses to start. ──────────────────────────────
+DATA_ROOT=/var/platinum/cache
+DEDICATED_MOUNT=1
+PROCESS_MEMORY_HIGH_BYTES=900000000
+PROCESS_MEMORY_MAX_BYTES=1000000000
+write_cache_agent_dropin "$TMP/dropin-device.conf"
+grep -Fq 'ConditionPathIsMountPoint=/var/platinum/cache' "$TMP/dropin-device.conf" \
+  || fail 'device-mode drop-in is missing ConditionPathIsMountPoint (regression)'
+
+DATA_ROOT=/mnt/bigdisk/var/platinum/cache-l2
+DEDICATED_MOUNT=0
+write_cache_agent_dropin "$TMP/dropin-directory.conf"
+if grep -Fq ConditionPathIsMountPoint "$TMP/dropin-directory.conf"; then
+  fail 'directory-mode drop-in carries ConditionPathIsMountPoint — the unit will refuse to start (a directory is not a mountpoint)'
+fi
+grep -Fq 'ReadWritePaths=/mnt/bigdisk/var/platinum/cache-l2' "$TMP/dropin-directory.conf" \
+  || fail 'directory-mode drop-in lost ReadWritePaths'
+
+# ── directory-mode capacity/rw re-verification: this is validate_data_root,
+# the SAME function and the SAME 70%-of-available-bytes rule the unmanaged
+# --allow-shared-filesystem path has always enforced, driven this time
+# through a managed-enrollment directory target. ────────────────────────────
+shared_mount="$TMP/shared-mount"
+mkdir -p "$shared_mount"
+dir_data_root="$shared_mount/var/platinum/cache-l2"
+mkdir -p "$dir_data_root"
+
+(
+  DATA_ROOT="$dir_data_root"
+  CAPACITY_BYTES=600000000000
+  ALLOW_SHARED_FILESYSTEM=1
+  export PT_TEST_MOUNT_TARGET="$dir_data_root"
+  export PT_TEST_MOUNT_OPTIONS='rw,relatime'
+  export PT_TEST_FS_SIZE=1000000000000
+  export PT_TEST_FS_AVAIL=900000000000
+  validate_data_root || exit 1
+  [ "$DEDICATED_MOUNT" -eq 0 ] || exit 2
+) || fail 'a directory-mode data root within the 70% cap was rejected, or wrongly treated as a dedicated mount'
+
+if (
+  DATA_ROOT="$dir_data_root"
+  CAPACITY_BYTES=650000000001
+  ALLOW_SHARED_FILESYSTEM=1
+  export PT_TEST_MOUNT_TARGET="$dir_data_root"
+  export PT_TEST_MOUNT_OPTIONS='rw,relatime'
+  export PT_TEST_FS_SIZE=1000000000000
+  export PT_TEST_FS_AVAIL=900000000000
+  validate_data_root
+) >/dev/null 2>&1; then
+  fail 'directory-mode capacity above 70% of currently-available bytes was accepted (disk may have filled since approval)'
+fi
+
+if (
+  DATA_ROOT="$dir_data_root"
+  CAPACITY_BYTES=1
+  ALLOW_SHARED_FILESYSTEM=1
+  export PT_TEST_MOUNT_TARGET="$dir_data_root"
+  export PT_TEST_MOUNT_OPTIONS='ro,relatime'
+  export PT_TEST_FS_SIZE=1000000000000
+  export PT_TEST_FS_AVAIL=900000000000
+  validate_data_root
+) >/dev/null 2>&1; then
+  fail 'a read-only shared mount was accepted for a directory-mode data root'
+fi
+
+# ── verify_shared_mount_present: the mount itself, before anything under it
+# is even inspected ─────────────────────────────────────────────────────────
+if (
+  export PT_TEST_MOUNT_TARGET="$shared_mount"
+  export PT_TEST_MOUNT_OPTIONS='rw,relatime'
+  export PT_TEST_MOUNTPOINT_YES="$shared_mount"
+  verify_shared_mount_present "$shared_mount"
+); then
+  :
+else
+  fail 'verify_shared_mount_present rejected a mounted, read-write filesystem'
+fi
+
+if (
+  export PT_TEST_MOUNTPOINT_YES=''
+  verify_shared_mount_present "$shared_mount"
+) >/dev/null 2>&1; then
+  fail 'verify_shared_mount_present accepted a mount that no longer exists'
+fi
+
+if (
+  export PT_TEST_MOUNT_TARGET="$shared_mount"
+  export PT_TEST_MOUNT_OPTIONS='ro,relatime'
+  export PT_TEST_MOUNTPOINT_YES="$shared_mount"
+  verify_shared_mount_present "$shared_mount"
+) >/dev/null 2>&1; then
+  fail 'verify_shared_mount_present accepted a mount that is no longer read-write'
+fi
+
+# ── directory-mode apply reaches no destructive function: no mkfs, no mount,
+# no fstab write. Poisoned stand-ins fail loud and leave a marker if invoked
+# at all, so this proves the code path never reaches them rather than merely
+# asserting today's control flow does not call them by name. ───────────────
+poison_dir="$TMP/poison"
+mkdir -p "$poison_dir"
+cat > "$TMP/bin/mkfs.ext4" <<SH
+#!/usr/bin/env bash
+touch '$poison_dir/mkfs-called'
+exit 1
+SH
+cat > "$TMP/bin/mount" <<SH
+#!/usr/bin/env bash
+touch '$poison_dir/mount-called'
+exit 1
+SH
+cat > "$TMP/bin/blkid" <<SH
+#!/usr/bin/env bash
+touch '$poison_dir/blkid-called'
+exit 1
+SH
+chmod +x "$TMP/bin/mkfs.ext4" "$TMP/bin/mount" "$TMP/bin/blkid"
+hash -r
+
+poison_data_root="$shared_mount/var/platinum/cache-l2-poison"
+poison_token_file="$TMP/poison-token"
+printf 'ctok_poisontest1\n' > "$poison_token_file"
+INSTALL_TEMP_DIR="$TMP/poison-work"
+mkdir -p "$INSTALL_TEMP_DIR"
+(
+  export PT_TEST_MOUNT_TARGET="$shared_mount"
+  export PT_TEST_MOUNT_OPTIONS='rw,relatime'
+  export PT_TEST_MOUNTPOINT_YES="$shared_mount"
+  prepare_shared_directory "$poison_token_file" "$shared_mount" "$poison_data_root" >/dev/null
+) || fail 'prepare_shared_directory rejected a valid shared mount and data root'
+[ -d "$poison_data_root" ] || fail 'prepare_shared_directory did not create the cache directory'
+[ ! -e "$poison_dir/mkfs-called" ] || fail 'directory-mode preparation invoked mkfs.ext4'
+[ ! -e "$poison_dir/mount-called" ] || fail 'directory-mode preparation invoked mount'
+[ ! -e "$poison_dir/blkid-called" ] || fail 'directory-mode preparation invoked blkid (add_fstab_entry has no business running)'
 
 # ── ordering: the enroll path's service-user preflight must also run before
 # its token-consuming registration (same discipline as the unmanaged path).

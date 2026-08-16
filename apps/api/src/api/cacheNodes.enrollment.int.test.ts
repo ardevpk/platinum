@@ -443,3 +443,149 @@ describe('managed cache-node onboarding — discovery, inventory, plan approval'
     expect(Buffer.from(bytes).equals(Buffer.from(onDisk))).toBe(true);
   });
 });
+
+// "Use existing storage" — contract addendum. Real bare-metal boxes have no
+// blank disk (every disk is a RAID1 member carrying the OS), but hundreds of
+// GB free on /. Directory-mode plans format nothing: no device fingerprint,
+// no mkfs, no mount, no fstab. Everything about locks/binding/expiry/the
+// register-time 409 is shared with device mode and already proven above;
+// these tests are specifically the new target_kind branch.
+function filesystemsInventory(address: string, filesystems: Array<Record<string, unknown>>) {
+  return { ...inventoryBody(address), filesystems };
+}
+
+function directoryFs(overrides: Partial<Record<string, unknown>> = {}) {
+  return {
+    mount: '/data', fstype: 'ext4', size_bytes: 900_000_000_000, avail_bytes: 650_000_000_000,
+    is_root: false, read_only: false, ...overrides,
+  };
+}
+
+function directoryPlan(endpoint: string, overrides: Partial<Record<string, unknown>> = {}) {
+  return {
+    target_kind: 'directory', mount: '/data', data_root: '/data/platinum-cache-l2',
+    endpoint, capacity_bytes: 390_000_000_000, // 60% of the 650 GB avail_bytes above
+    ...overrides,
+  };
+}
+
+describe('managed cache-node onboarding — directory-mode ("use existing storage") plan approval', () => {
+  async function mintAndInventory(nodeIdPrefix: string, filesystems: Array<Record<string, unknown>>) {
+    const nodeId = `cache_${uniq(nodeIdPrefix)}`;
+    const region = `region-${uniq(nodeIdPrefix)}`;
+    const endpoint = `https://10.66.${(seq % 250) + 1}.9:8443`;
+    const endpointHost = new URL(endpoint).hostname;
+    ownedNodes.push(nodeId);
+    const admin = adminApp();
+    const { body: enrollment } = await mintDiscovery(admin, nodeId, region);
+    const enroll = internalApp((await authenticate(enrollment.token_returned_once, 'internal'))!);
+    const inv = await enroll.request('/internal/cache-nodes/enrollment/inventory', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(filesystemsInventory(endpointHost, filesystems)),
+    });
+    expect(inv.status).toBe(200);
+    return { admin, enroll, enrollment, nodeId, endpoint };
+  }
+
+  dbTest('directory-mode approval happy path: no device fields, plan persists target_kind + mount + data_root', async () => {
+    const { admin, enrollment, endpoint } = await mintAndInventory('dir-ok', [directoryFs()]);
+    const approve = await admin.request(`/v1/admin/cache-nodes/enrollments/${enrollment.id}/plan`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(directoryPlan(endpoint)),
+    });
+    expect(approve.status).toBe(200);
+    const approved = await json(approve);
+    expect(approved.plan).toMatchObject({ target_kind: 'directory', mount: '/data', data_root: '/data/platinum-cache-l2' });
+    expect(approved.plan.device_by_id).toBeUndefined();
+  });
+
+  dbTest('capacity over 70% of the reported available bytes is refused', async () => {
+    const { admin, enrollment, endpoint } = await mintAndInventory('dir-cap', [directoryFs()]);
+    const approve = await admin.request(`/v1/admin/cache-nodes/enrollments/${enrollment.id}/plan`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      // 500 GB > 70% of the 650 GB avail_bytes (455 GB).
+      body: JSON.stringify(directoryPlan(endpoint, { capacity_bytes: 500_000_000_000 })),
+    });
+    expect(approve.status).toBe(400);
+    expect((await json(approve)).error).toContain('70%');
+  });
+
+  dbTest('a mount the box never reported is refused', async () => {
+    const { admin, enrollment, endpoint } = await mintAndInventory('dir-mnt', [directoryFs({ mount: '/data' })]);
+    const approve = await admin.request(`/v1/admin/cache-nodes/enrollments/${enrollment.id}/plan`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(directoryPlan(endpoint, { mount: '/srv', data_root: '/srv/platinum-cache-l2' })),
+    });
+    expect(approve.status).toBe(400);
+    expect((await json(approve)).error).toContain('not present in the reported filesystems');
+  });
+
+  dbTest('a read-only filesystem is refused', async () => {
+    const { admin, enrollment, endpoint } = await mintAndInventory('dir-ro', [directoryFs({ read_only: true })]);
+    const approve = await admin.request(`/v1/admin/cache-nodes/enrollments/${enrollment.id}/plan`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(directoryPlan(endpoint)),
+    });
+    expect(approve.status).toBe(400);
+    expect((await json(approve)).error).toContain('read-only');
+  });
+
+  dbTest('a data_root that is exactly a reported mount point is refused', async () => {
+    const { admin, enrollment, endpoint } = await mintAndInventory('dir-mp', [
+      directoryFs(),
+      directoryFs({ mount: '/data/sub', size_bytes: 1_000_000, avail_bytes: 1_000_000 }),
+    ]);
+    const approve = await admin.request(`/v1/admin/cache-nodes/enrollments/${enrollment.id}/plan`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(directoryPlan(endpoint, { data_root: '/data/sub' })),
+    });
+    expect(approve.status).toBe(400);
+    expect((await json(approve)).error).toContain('mount point');
+  });
+
+  dbTest('a relative or `..`-traversal data_root is refused before it ever reaches the DB', async () => {
+    const { admin, enrollment, endpoint } = await mintAndInventory('dir-bad-path', [directoryFs()]);
+
+    const relative = await admin.request(`/v1/admin/cache-nodes/enrollments/${enrollment.id}/plan`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(directoryPlan(endpoint, { data_root: 'relative/path' })),
+    });
+    expect(relative.status).toBe(400);
+
+    const traversal = await admin.request(`/v1/admin/cache-nodes/enrollments/${enrollment.id}/plan`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(directoryPlan(endpoint, { data_root: '/data/../etc' })),
+    });
+    expect(traversal.status).toBe(400);
+  });
+
+  dbTest('a device-mode body with no target_kind still defaults to device and persists exactly as before the addendum', async () => {
+    const nodeId = `cache_${uniq('dev-default')}`;
+    const region = `region-${uniq('dev-default')}`;
+    const endpoint = `https://10.44.${(seq % 250) + 1}.9:8443`;
+    const endpointHost = new URL(endpoint).hostname;
+    ownedNodes.push(nodeId);
+    const admin = adminApp();
+    const { body: enrollment } = await mintDiscovery(admin, nodeId, region);
+    const enroll = internalApp((await authenticate(enrollment.token_returned_once, 'internal'))!);
+    await enroll.request('/internal/cache-nodes/enrollment/inventory', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(inventoryBody(endpointHost)),
+    });
+
+    // No target_kind field at all — the pre-addendum request shape.
+    const approve = await admin.request(`/v1/admin/cache-nodes/enrollments/${enrollment.id}/plan`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        device_by_id: '/dev/disk/by-id/nvme-INT_TEST_DISK', device_serial: 'INT_TEST_SERIAL',
+        device_wwn: '0x5000000000000abc', device_size_bytes: 4_000_787_030_016, device_model: 'INT-TEST-NVME',
+        endpoint, capacity_bytes: 4_000_000_000_000,
+      }),
+    });
+    expect(approve.status).toBe(200);
+    const approved = await json(approve);
+    expect(approved.plan.target_kind).toBe('device');
+    expect(approved.plan.mount).toBeUndefined();
+    expect(approved.plan.data_root).toBeUndefined();
+    expect(approved.plan.device_by_id).toBe('/dev/disk/by-id/nvme-INT_TEST_DISK');
+  });
+});

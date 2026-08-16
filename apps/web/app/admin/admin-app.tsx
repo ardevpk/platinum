@@ -1809,10 +1809,36 @@ const cacheRecommendedDevice = (devices) => {
   return candidates.reduce((best, d) => (Number(d.size_bytes) > Number(best.size_bytes) ? d : best), candidates[0]);
 };
 
+// Real bare metal never has a blank disk to offer — every disk is a RAID1
+// member carrying the OS. "use existing storage" (a directory under an
+// already-mounted filesystem) is the path that actually works there, so it's
+// the primary option; see contract addendum. 50 GiB free is the floor below
+// which a cache node isn't worth standing up.
+const CACHE_FS_MIN_AVAIL_BYTES = 50 * 1024 ** 3;
+const cacheFsBlocked = (f) => {
+  if (f.read_only) return 'read-only';
+  if (Number(f.avail_bytes) < CACHE_FS_MIN_AVAIL_BYTES) return 'not enough free space';
+  return null;
+};
+// `data_root` mirrors what the control plane's directory-mode validation
+// requires: an absolute dedicated subdirectory under the chosen mount, never
+// the mount point itself. Fixed, not typed — nothing else is touched.
+const cacheDirDataRoot = (mount) => `${String(mount || '').replace(/\/+$/, '')}/var/platinum/cache-l2`;
+const cacheRecommendedFilesystem = (filesystems) => {
+  const candidates = filesystems.filter((f) => !cacheFsBlocked(f));
+  if (!candidates.length) return null;
+  return candidates.reduce((best, f) => (Number(f.avail_bytes) > Number(best.avail_bytes) ? f : best), candidates[0]);
+};
+
 const DiskPickerModal = ({ token, tokenId, nodeId, inventory, inventorySourceIp, inventoryReportedAt, onClose, onPlanned }) => {
   const devices = inventory?.devices || [];
+  const filesystems = inventory?.filesystems || [];
   const addresses = (inventory?.addresses || []).filter((a) => a.private);
   const recommended = useMemo(() => cacheRecommendedDevice(devices), [inventory]);
+  // Recommended only lands on a filesystem when there's no blank disk to
+  // recommend instead — see addendum: "recommended goes on the blank disk"
+  // when one's eligible, otherwise it goes on the best filesystem.
+  const recommendedFs = useMemo(() => (recommended ? null : cacheRecommendedFilesystem(filesystems)), [inventory, recommended]);
   const [selectedId, setSelectedId] = useState(recommended?.by_id || null);
   const selected = devices.find((d) => d.by_id === selectedId) || null;
   const [capacityGiB, setCapacityGiB] = useState(() => recommended ? Math.floor((Number(recommended.size_bytes) * 0.9) / 1024 ** 3) : null);
@@ -1822,11 +1848,58 @@ const DiskPickerModal = ({ token, tokenId, nodeId, inventory, inventorySourceIp,
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
 
+  const [selectedFsMount, setSelectedFsMount] = useState(recommendedFs?.mount || null);
+  const selectedFs = filesystems.find((f) => f.mount === selectedFsMount) || null;
+  const dataRoot = selectedFs ? cacheDirDataRoot(selectedFs.mount) : '';
+  const dirMaxGiB = selectedFs ? Math.floor((Number(selectedFs.avail_bytes) * 0.7) / 1024 ** 3) : null;
+  const [dirCapacityGiB, setDirCapacityGiB] = useState(() => recommendedFs ? Math.floor((Number(recommendedFs.avail_bytes) * 0.6) / 1024 ** 3) : null);
+  const [dirIp, setDirIp] = useState(() => addresses.find((a) => a.address === inventorySourceIp)?.address || addresses[0]?.address || '');
+  const [dirPort, setDirPort] = useState(CACHE_DEFAULT_PORT);
+  const [dirWeight, setDirWeight] = useState(100);
+  const [dirBusy, setDirBusy] = useState(false);
+  const [dirErr, setDirErr] = useState('');
+
   useEffect(() => {
     if (selected) setCapacityGiB(Math.floor((Number(selected.size_bytes) * 0.9) / 1024 ** 3));
   }, [selectedId]);
 
+  useEffect(() => {
+    if (selectedFs) setDirCapacityGiB(Math.floor((Number(selectedFs.avail_bytes) * 0.6) / 1024 ** 3));
+  }, [selectedFsMount]);
+
   const ageSec = Math.max(0, Math.round((Date.now() - new Date(inventoryReportedAt).getTime()) / 1000));
+
+  const submitDirectory = async () => {
+    if (!selectedFs || !dirIp) return;
+    const ok = await uiConfirm({
+      title: 'Enrol this cache node?',
+      body: `no disk is formatted. the cache lives in a directory on ${selectedFs.mount} and is capped at ${dirCapacityGiB} GiB.\ncache data is disposable; S3 remains authoritative.`,
+      confirmLabel: 'Enrol',
+      tone: 'success',
+    });
+    if (!ok) return;
+    setDirBusy(true); setDirErr('');
+    try {
+      const r = await apiFetch(`/v1/admin/cache-nodes/enrollments/${encodeURIComponent(tokenId)}/plan`, token, {
+        method: 'POST',
+        body: JSON.stringify({
+          target_kind: 'directory',
+          mount: selectedFs.mount,
+          data_root: dataRoot,
+          endpoint: `https://${dirIp}:${Number(dirPort)}`,
+          capacity_bytes: Math.floor(Number(dirCapacityGiB) * 1024 ** 3),
+          weight: Number(dirWeight),
+        }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { setDirErr(j?.error || `${r.status}`); return; }
+      onPlanned?.();
+    } catch (e) {
+      setDirErr(String(e?.message || e));
+    } finally {
+      setDirBusy(false);
+    }
+  };
 
   const submit = async () => {
     if (!selected || !ip) return;
@@ -1866,10 +1939,77 @@ const DiskPickerModal = ({ token, tokenId, nodeId, inventory, inventorySourceIp,
   };
 
   return html`
-    <${Modal} title="choose disk · ${nodeId}" onClose=${onClose} wide=${true}>
-      <p class="text-[11px] text-zinc-500 mb-3">
-        reported by the box ${ageSec}s ago · pick the disk that will hold the cache. everything on the chosen disk is erased.
-      </p>
+    <${Modal} title="choose storage · ${nodeId}" onClose=${onClose} wide=${true}>
+      <p class="text-[11px] text-zinc-500 mb-3">reported by the box ${ageSec}s ago</p>
+
+      <div class="text-[11px] uppercase tracking-wider text-zinc-300 mb-1.5">use existing storage — nothing is formatted</div>
+      <div class="table-scroll mb-1 border border-zinc-800">
+        <table class="w-full text-xs data-table">
+          <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+            <th>filesystem</th><th>size</th><th>free</th><th>type</th><th>status</th>
+          </tr></thead>
+          <tbody class="divide-y divide-zinc-900">
+            ${filesystems.length === 0 && html`<tr><td colSpan="5" class="text-center text-zinc-500 py-4">no filesystems reported</td></tr>`}
+            ${filesystems.map((f) => {
+              const blocked = cacheFsBlocked(f);
+              const isRecommended = !!recommendedFs && f.mount === recommendedFs.mount;
+              const isSelected = !!selectedFsMount && selectedFsMount === f.mount;
+              return html`
+                <tr key=${f.mount}
+                  onClick=${() => !blocked && setSelectedFsMount(f.mount)}
+                  class=${`${blocked ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer hover:bg-zinc-900/60'} ${isSelected ? 'bg-zinc-900' : ''}`}>
+                  <td class="text-zinc-200 font-mono">${f.mount}${f.is_root ? html`<span class="text-zinc-600"> (root)</span>` : ''}</td>
+                  <td class="text-zinc-400 tabular-nums">${fmtBytes(Number(f.size_bytes))}</td>
+                  <td class="text-zinc-400 tabular-nums">${fmtBytes(Number(f.avail_bytes))}</td>
+                  <td class="text-zinc-400">${f.fstype}</td>
+                  <td>${isRecommended
+                    ? html`<${Badge} state="ready">recommended<//>`
+                    : blocked
+                      ? html`<${Badge} state="failed">blocked · ${blocked}<//>`
+                      : html`<${Badge} state="eligible">eligible<//>`}
+                  </td>
+                </tr>`;
+            })}
+          </tbody>
+        </table>
+      </div>
+      <p class="text-[11px] text-zinc-500 mb-3">the cache lives in a directory on this filesystem. no disk is erased. capped at 70% of free space.</p>
+
+      ${selectedFs ? html`
+        <${React.Fragment}>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-3">
+            <${Field} label="cache budget (GiB)" hint=${`disposable byte limit. max ${dirMaxGiB} GiB (70% of free space on ${selectedFs.mount}).`}>
+              <${Input} required type="number" min="1" max=${dirMaxGiB} step="1" value=${dirCapacityGiB ?? ''} onChange=${(e) => setDirCapacityGiB(+e.target.value)} />
+            <//>
+            <${Field} label="placement weight" hint="relative capacity/throughput weight">
+              <${Input} required type="number" min="1" max="10000" value=${dirWeight} onChange=${(e) => setDirWeight(+e.target.value)} />
+            <//>
+          </div>
+          <${Field} label="cache directory" hint="created for the cache; nothing else is touched.">
+            <${Input} readOnly value=${dataRoot} className="font-mono text-zinc-500 bg-zinc-950/50 cursor-not-allowed" />
+          <//>
+          <div class="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-x-3">
+            <${Field} label="private endpoint" hint="must be reachable from compute hosts. preselected: the address on the fleet's subnet.">
+              <${Select} required value=${dirIp} onChange=${(e) => setDirIp(e.target.value)}>
+                ${addresses.length === 0 && html`<option value="">no private address reported<//>`}
+                ${addresses.map((a) => html`<option key=${a.address} value=${a.address}>${a.address} · ${a.iface}<//>`)}
+              <//>
+            <//>
+            <${Field} label="port">
+              <${Input} required type="number" min="1" max="65535" value=${dirPort} onChange=${(e) => setDirPort(+e.target.value)} style=${{ width: '6rem' }} />
+            <//>
+          </div>
+        <//>` : html`<p class="text-[11px] text-zinc-500 mb-3">select a filesystem above to continue.</p>`}
+
+      ${dirErr && html`<p class="text-red-400 text-[11px] mb-3">${dirErr}</p>`}
+      <div class="flex gap-2 justify-end mb-5">
+        <${Btn} variant="primary" onClick=${submitDirectory} disabled=${dirBusy || !selectedFs || !dirIp}>
+          ${dirBusy ? 'enrolling…' : (selectedFs ? `use ${selectedFs.mount} + enroll →` : 'select a filesystem')}
+        <//>
+      </div>
+
+      <div class="text-[11px] uppercase tracking-wider text-zinc-600 mb-1.5 pt-3 border-t border-zinc-900">format a whole disk</div>
+      <p class="text-[11px] text-zinc-500 mb-3">pick the disk that will hold the cache. everything on the chosen disk is erased.</p>
       <div class="table-scroll mb-3 border border-zinc-800">
         <table class="w-full text-xs data-table">
           <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
@@ -1934,10 +2074,13 @@ const DiskPickerModal = ({ token, tokenId, nodeId, inventory, inventorySourceIp,
 
       ${err && html`<p class="text-red-400 text-[11px] mb-3">${err}</p>`}
       <div class="flex gap-2 justify-end">
-        <${Btn} variant="ghost" onClick=${onClose} type="button">cancel<//>
         <${Btn} variant="danger" onClick=${submit} disabled=${busy || !selected || !ip}>
           ${busy ? 'enrolling…' : (selected ? `format ${selected.name} + enroll →` : 'select a disk')}
         <//>
+      </div>
+
+      <div class="flex gap-2 justify-end mt-3 pt-3 border-t border-zinc-900">
+        <${Btn} variant="ghost" onClick=${onClose} type="button">cancel<//>
       </div>
     <//>`;
 };
