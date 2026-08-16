@@ -505,10 +505,16 @@ compute hosts on the same private network.
 4. The box probes its disks and addresses read-only, reports them, installs
    `platinum-cache-enroll.service`, and tells you it is safe to close the terminal. The
    node appears in the panel within seconds and streams its install stage.
-5. Pick the data disk in the panel. Blocked devices (OS disk, mounted, LVM or RAID
-   member, no stable serial) cannot be selected; a blank disk is recommended. Confirm by
-   typing the device serial. Approval is what binds the node's endpoint and capacity, and
-   it is audited.
+5. Pick the storage in the panel. Two choices are offered, and the first is the usual one:
+   - **Use existing storage.** The cache gets a dedicated directory on a filesystem that
+     already exists, capped at 70% of its free space. Nothing is formatted and nothing is
+     erased. This is what most bare metal needs, because a machine whose disks are all
+     members of the RAID carrying the OS has no spare disk to give — only free space.
+   - **Format a whole disk.** For a machine that genuinely has a spare disk. Blocked
+     devices (OS disk, mounted, LVM or RAID member, no stable serial) cannot be selected,
+     and confirming requires typing the device serial.
+
+   Either way, approval is what binds the node's endpoint and capacity, and it is audited.
 6. The enroll unit applies the approved plan: it re-verifies the device fingerprint,
    prepares the filesystem, generates a TLS identity whose SAN is the approved private
    address, and registers. The node then reports ready.
