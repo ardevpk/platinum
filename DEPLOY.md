@@ -487,18 +487,45 @@ Regional cache nodes are optional, disposable accelerators. They run only
 `platinum-cache-agent`; they are not compute hosts and must not receive Object Storage
 credentials.
 
-1. Provision Linux storage and a private-network TLS identity. Do not let the installer
-   partition, format, mount, or erase the disk.
-2. Build `dist/cache-agent` with `infra/build-host-binaries.sh`.
-3. Mint one cache-node enrollment token from the admin cache-node API or UI only after
-   the control plane has a working cache grant signer.
-4. Pipe the one-time token over a protected channel to
-   `infra/scripts/install-cache-node.sh --token-stdin`. Supply the data root, capacity,
-   private listen address, control-plane URL, storage kind, and TLS files.
-5. Verify loopback `/readyz`, private `/healthz`, the authenticated heartbeat, and that
-   the node appears ready in the cache registry.
-6. Configure `/etc/platinum/cache-agent-alert.env` with mode `0600` and
+The supported path is **managed enrollment**: the admin panel drives it and the box
+reports its own hardware, so nobody has to read `lsblk` or hand-build a mount. The one
+external prerequisite the product cannot do for you is putting the cache box and the
+compute hosts on the same private network.
+
+1. Attach the cache box to the same private network as the region's compute hosts. Its
+   public address is for SSH only; cache traffic uses the private address.
+2. Admin -> fleet -> cache nodes -> **add cache node**. Supply a label, the region
+   identifier the compute hosts already use, and a token lifetime. Minting refuses when
+   the cache grant signer is unconfigured or when the control plane has no
+   `dist/cache-agent` to serve, so a token is never burned against a setup that cannot
+   finish.
+3. Paste the single command the panel shows onto the new box as root, then paste the
+   one-time token at the hidden prompt. The token travels on stdin only: never argv,
+   never an environment file, never shell history.
+4. The box probes its disks and addresses read-only, reports them, installs
+   `platinum-cache-enroll.service`, and tells you it is safe to close the terminal. The
+   node appears in the panel within seconds and streams its install stage.
+5. Pick the data disk in the panel. Blocked devices (OS disk, mounted, LVM or RAID
+   member, no stable serial) cannot be selected; a blank disk is recommended. Confirm by
+   typing the device serial. Approval is what binds the node's endpoint and capacity, and
+   it is audited.
+6. The enroll unit applies the approved plan: it re-verifies the device fingerprint,
+   prepares the filesystem, generates a TLS identity whose SAN is the approved private
+   address, and registers. The node then reports ready.
+7. Enable L2 on one compute host first (**enable l2** on the host row), confirm the hit
+   rate moves, then use **enable l2 on all `<region>` hosts**.
+8. Configure `/etc/platinum/cache-agent-alert.env` with mode `0600` and
    `PT_ONFAILURE_URL` when crash-loop paging is required.
+
+Reusing a disk that already holds a filesystem is deliberately harder: the installer
+refuses every device carrying a filesystem or partition signature, and no field in the
+control-plane plan can override that. Relaxing it requires `--allow-wipe-signatures` and
+the device serial typed at the box's own terminal. A hostile or mistaken control plane can
+therefore, at worst, format a blank disk.
+
+The manual `--token-stdin` invocation with explicit `--data-root`, `--capacity-bytes`,
+`--listen`, and TLS flags still works and is the break-glass path for an air-gapped or
+already-prepared box. It is not the path to document to operators.
 
 The installer writes capacity-derived `MemoryHigh` and `MemoryMax` values in
 `platinum-cache-agent.service.d/20-storage.conf`. The base unit carries the crash-loop
