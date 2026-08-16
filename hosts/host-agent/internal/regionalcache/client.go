@@ -51,10 +51,15 @@ var (
 )
 
 // Endpoint is one disposable cache worker. Weight is relative capacity; a
-// worker with twice the usable bytes should normally receive weight 2.
+// worker with twice the usable bytes should normally receive weight 2. Pins
+// is the accepted SPKI set for this endpoint's TLS leaf certificate; empty is
+// only legal for a plain-HTTP endpoint (validateHostEndpointTransport already
+// restricts that to loopback), because there is no other transport where "no
+// pin" can mean anything but "don't verify" — see pinnedTLSConfig.
 type Endpoint struct {
 	URL    string
 	Weight float64
+	Pins   []SPKIPin
 }
 
 // Config intentionally contains no S3 credentials. Regional cache workers are
@@ -84,6 +89,13 @@ type endpointState struct {
 	base   *url.URL
 	weight float64
 	reads  chan struct{}
+	// httpClient is non-nil only for a pinned endpoint (see pinnedHTTPClient
+	// in pin.go). It carries a private *http.Transport whose TLSClientConfig
+	// trusts nothing but this endpoint's own SPKI set — deliberately never a
+	// shared tls.Config looked up by address, because a lookup miss on that
+	// shape fails open to whatever the zero-value entry verifies with. nil
+	// means "use the Client-wide cfg.HTTPClient", the legacy CA-pinned path.
+	httpClient *http.Client
 
 	mu        sync.Mutex
 	failures  int
@@ -119,6 +131,17 @@ func (e *endpointState) availableForFill(now time.Time) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.openUntil.IsZero() && !e.probing && !now.Before(e.fillOpenUntil)
+}
+
+// client returns this endpoint's own pinned http.Client when it has one,
+// otherwise the Client-wide fallback. Kept on endpointState rather than
+// resolved once and cached elsewhere so there is exactly one place that
+// decides "pinned or shared" per request.
+func (e *endpointState) client(fallback *http.Client) *http.Client {
+	if e.httpClient != nil {
+		return e.httpClient
+	}
+	return fallback
 }
 
 func (e *endpointState) fillSuccess() {
@@ -290,10 +313,17 @@ func NewClient(cfg Config) (*Client, error) {
 		if weight <= 0 {
 			weight = 1
 		}
-		states = append(states, &endpointState{
+		state := &endpointState{
 			base: u, weight: weight,
 			reads: make(chan struct{}, cfg.MaxConcurrentReadsPerEndpoint),
-		})
+		}
+		if len(raw.Pins) > 0 {
+			// A dedicated Transport per pinned endpoint, built once here and
+			// never shared. See pinnedHTTPClient: the alternative (one
+			// tls.Config keyed by address) fails open on a lookup miss.
+			state.httpClient = pinnedHTTPClient(cfg.HTTPClient, raw.Pins)
+		}
+		states = append(states, state)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -325,6 +355,16 @@ func NewClient(cfg Config) (*Client, error) {
 func (c *Client) Close() {
 	c.cancel()
 	c.wg.Wait()
+	// Every pinned endpoint's Transport (pinnedHTTPClient) is created fresh
+	// in NewClient and owned by nobody else. Manager.Update replaces the
+	// whole Client on every topology or trust-material change, so without
+	// this a long-lived host-agent would leak one idle connection pool per
+	// swap for as long as the process runs.
+	for _, ep := range c.endpoints {
+		if ep.httpClient != nil {
+			ep.httpClient.CloseIdleConnections()
+		}
+	}
 }
 
 func (c *Client) Snapshot() Metrics {
@@ -458,7 +498,7 @@ func (c *Client) getOne(parent context.Context, ep *endpointState, sha string) (
 	if c.hostID != "" {
 		req.Header.Set("X-Platinum-Host-ID", c.hostID)
 	}
-	resp, err := c.http.Do(req)
+	resp, err := ep.client(c.http).Do(req)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -607,7 +647,7 @@ func (c *Client) putOne(parent context.Context, fill fillRequest, timeout time.D
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.ContentLength = int64(len(fill.blob))
-	resp, err := c.http.Do(req)
+	resp, err := ep.client(c.http).Do(req)
 	if err != nil {
 		ep.fillFailure(time.Now())
 		return err
