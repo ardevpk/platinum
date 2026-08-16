@@ -1,6 +1,7 @@
-// Prove the reconciled 0049 migration on the three databases this draft can
-// encounter: empty, current main through 0048, and a developer DB where the old
-// draft schema was applied without the canonical 0049 ledger row.
+// Prove the reconciled 0049 migration (and 0050, managed cache-node
+// onboarding, stacked on top) on the three databases this draft can
+// encounter: empty, current main through 0048, and a developer DB where the
+// old draft schema was applied without the canonical 0049 ledger row.
 
 import { expect, test } from 'bun:test';
 import { drizzle } from 'drizzle-orm/postgres-js';
@@ -15,6 +16,16 @@ import { DB_READY } from '../test/integration';
 const migrationsFolder = join(dirname(fileURLToPath(import.meta.url)), '../../drizzle/migrations');
 const migrations = readMigrationFiles({ migrationsFolder });
 const finalMigration = migrations.at(-1)!;
+// The "adopts the old draft schema" scenario below tests a property specific
+// to 0049 itself (it was written to be safely re-appliable against a DB that
+// already has its objects from an out-of-band draft apply) — NOT a property
+// every future migration carries. 0050 and friends are ordinary one-shot
+// ALTER TABLEs, tracked only by the ledger, and are NOT safe to double-apply.
+// So the untracked-apply step below is pinned to 0049 specifically, however
+// many migrations land on top of it.
+const RECONCILED_MIGRATION_MILLIS = 1786787662395; // 0049_regional_l2_cache
+const reconciledIndex = migrations.findIndex((m) => m.folderMillis === RECONCILED_MIGRATION_MILLIS);
+const reconciledMigration = migrations[reconciledIndex]!;
 
 function databaseUrl(name: string): string {
   const u = new URL(baseUrl);
@@ -36,9 +47,9 @@ async function applyPrefix(sql: ReturnType<typeof postgres>, count: number): Pro
   });
 }
 
-async function applyUntrackedFinalSchema(sql: ReturnType<typeof postgres>): Promise<void> {
+async function applyUntrackedReconciledSchema(sql: ReturnType<typeof postgres>): Promise<void> {
   await sql.begin(async (tx) => {
-    for (const statement of finalMigration.sql) await tx.unsafe(statement);
+    for (const statement of reconciledMigration.sql) await tx.unsafe(statement);
   });
 }
 
@@ -62,6 +73,8 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       cacheBinding: boolean;
       descriptor: boolean;
       bindingConstraints: number;
+      enrollmentPlan: boolean;
+      regionalCacheEnabled: boolean;
     }[]>`
       select
         (select count(*)::int from drizzle.__drizzle_migrations) as "ledgerCount",
@@ -76,7 +89,16 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
                   and column_name = 'snap_refs_descriptor_key') as descriptor,
         (select count(*)::int from pg_constraint
           where conname = 'api_keys_one_machine_binding_ck'
-            and conrelid = 'api_keys'::regclass) as "bindingConstraints"`;
+            and conrelid = 'api_keys'::regclass) as "bindingConstraints",
+        -- 0050 (managed cache-node onboarding): discovery-mode plan-approval
+        -- column and the hosts canary bit — proves the NEW final migration
+        -- landed too, not just 0049's.
+        exists(select 1 from information_schema.columns
+                where table_schema = 'public' and table_name = 'cache_node_bootstrap_tokens'
+                  and column_name = 'plan') as "enrollmentPlan",
+        exists(select 1 from information_schema.columns
+                where table_schema = 'public' and table_name = 'hosts'
+                  and column_name = 'regional_cache_enabled') as "regionalCacheEnabled"`;
     expect(state).toEqual({
       ledgerCount: migrations.length,
       watermark: String(finalMigration.folderMillis),
@@ -85,6 +107,8 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       cacheBinding: true,
       descriptor: true,
       bindingConstraints: 1,
+      enrollmentPlan: true,
+      regionalCacheEnabled: true,
     });
   } finally {
     await sql.end();
@@ -92,7 +116,11 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
 }
 
 test.skipIf(!DB_READY)('0049 installs fresh, upgrades 0048, and adopts the old draft schema', async () => {
-  expect(finalMigration.folderMillis).toBe(1786787662395);
+  // Tripwire: this pins to the CURRENT final migration on purpose. A new
+  // migration landing on top must update this number — the point is to force
+  // a conscious look at assertFinalSchema() below rather than let coverage
+  // silently drift as more migrations stack up.
+  expect(finalMigration.folderMillis).toBe(1786855799653);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
@@ -115,9 +143,14 @@ test.skipIf(!DB_READY)('0049 installs fresh, upgrades 0048, and adopts the old d
     await runMigrator(databaseUrl(names[1]));
     await assertFinalSchema(databaseUrl(names[1]));
 
+    // Simulates a DB where 0049's schema was applied by hand (no ledger row)
+    // before this test suite's migrator ever ran: ledger tracked through the
+    // migration BEFORE 0049, then 0049's SQL lands untracked. The real
+    // migrator (below) must reconcile that — adopt 0049 without erroring —
+    // and then apply everything after it (0050+) normally.
     const dirty = postgres(databaseUrl(names[2]), { max: 1, prepare: false, onnotice: () => {} });
-    await applyPrefix(dirty, migrations.length - 1);
-    await applyUntrackedFinalSchema(dirty);
+    await applyPrefix(dirty, reconciledIndex);
+    await applyUntrackedReconciledSchema(dirty);
     await dirty.end();
     await runMigrator(databaseUrl(names[2]));
     await assertFinalSchema(databaseUrl(names[2]));

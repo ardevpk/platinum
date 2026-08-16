@@ -2,6 +2,7 @@ package regionalcache
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"sync"
@@ -26,6 +27,7 @@ type Manager struct {
 	dynamic         *Client
 	dynamicExpires  time.Time
 	dynamicTopology string
+	dynamicVetoed   bool
 	static          *Client
 	staticOnly      bool
 	closed          bool
@@ -42,12 +44,52 @@ func NewStaticManager(static *Client) *Manager {
 	return &Manager{static: static, staticOnly: true}
 }
 
+// VetoDynamic permanently blocks this Manager from ever adopting a
+// heartbeat-discovered topology, even one the control plane approves. It
+// exists for exactly one caller: an explicit local
+// PT_REGIONAL_CACHE_ENABLED=0/false. L2 enablement is now a control-plane
+// decision delivered every heartbeat instead of a boot-time env gate, but
+// the operator standing at the box still gets the last word — same as any
+// other local override of a control-plane instruction.
+func (m *Manager) VetoDynamic() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.dynamicVetoed = true
+	m.mu.Unlock()
+}
+
+// HasStaticCredentials reports whether this Manager was built from the
+// legacy static endpoint/token env configuration. It exists so callers can
+// tell "an operator explicitly wired up static credentials" (where a broken
+// TLS/CA file is that operator's own mistake and worth failing loud over)
+// apart from "the default always-on Manager, which was never asked to talk
+// to anything" (where the same broken leftover file must not brick boot).
+func (m *Manager) HasStaticCredentials() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.static != nil
+}
+
 func (m *Manager) Update(cfg DynamicConfig) error {
 	m.mu.RLock()
 	closed := m.closed
+	vetoed := m.dynamicVetoed
 	m.mu.RUnlock()
 	if closed {
 		return ErrDisabled
+	}
+	if vetoed {
+		// PT_REGIONAL_CACHE_ENABLED=0 is a standing local veto (see
+		// VetoDynamic); the control plane can propose all it wants, the box
+		// still gets the last word. Silently discarding rather than erroring
+		// keeps this quiet on every single 5s heartbeat instead of logging
+		// the same rejection forever.
+		return nil
 	}
 	if m.staticOnly {
 		return errors.New("regional cache: legacy static mode cannot accept signed discovery")
@@ -59,9 +101,19 @@ func (m *Manager) Update(cfg DynamicConfig) error {
 	if cfg.HostID == "" || !cfg.GrantExpiresAt.After(time.Now().Add(2*time.Second)) {
 		return errors.New("regional cache: dynamic grant is missing or too close to expiry")
 	}
+	// Trust material is part of topology, not a side channel refreshed for
+	// free alongside the bearer. Before this, the fingerprint was URL+weight
+	// only, so a changed pin set on an otherwise-unchanged endpoint list hit
+	// the "same topology" branch below and kept the OLD Client — meaning the
+	// OLD pinned Transport, meaning a rotated/compromised key would still be
+	// the one this host trusted until something else forced a rebuild.
 	topology := ""
 	for _, ep := range cfg.Endpoints {
-		topology += ep.URL + "\x00" + fmt.Sprintf("%g", ep.Weight) + "\x00"
+		topology += ep.URL + "\x00" + fmt.Sprintf("%g", ep.Weight)
+		for _, pin := range ep.Pins {
+			topology += "\x00" + hex.EncodeToString(pin[:])
+		}
+		topology += "\x1e" // endpoint separator, distinct from the pin/field one
 	}
 	// Grants rotate much more frequently than topology. Refresh the token and
 	// expiry in place so endpoint breaker state, counters, and fill workers

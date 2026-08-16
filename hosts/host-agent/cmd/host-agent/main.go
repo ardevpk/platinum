@@ -201,8 +201,12 @@ var (
 	// to local-only and unarchive cross-host fails fast with a clear error.
 	s3Client *s3.Client
 	// Optional disposable regional CAS tier between host-local L1 and S3.
-	// It is initialized only by the explicit PT_REGIONAL_CACHE_ENABLED flag;
-	// nil preserves the pre-L2 data path exactly.
+	// Built unconditionally at boot (see NewHostManagerFromEnv) and never
+	// nil past that point: whether it actually does anything is a
+	// per-heartbeat control-plane decision (hosts.regional_cache_enabled),
+	// not a local boot-time flag. A Manager nobody has granted anything to
+	// fails every call open to S3, so this preserves the pre-L2 data path
+	// exactly on any host the control plane hasn't turned L2 on for.
 	regionalCacheClient     *regionalcache.Manager
 	regionalCacheHTTPConfig regionalcache.Config
 
@@ -662,19 +666,48 @@ func main() {
 	tuneKSM()
 	initLaunchMode()
 	var err error
+	// Unconditional: this used to be nil unless PT_REGIONAL_CACHE_ENABLED=1,
+	// which froze the decision at boot and meant flipping the control-plane
+	// canary did nothing to an already-running host. See
+	// NewHostManagerFromEnv — a Manager with no client attached costs
+	// nothing and fails every call open to S3, so building it always is
+	// what lets hosts.regional_cache_enabled actually reach a live host.
 	regionalCacheClient, err = regionalcache.NewHostManagerFromEnv(os.Getenv)
 	if err != nil {
 		log.Fatalf("[host-agent] regional cache: invalid configuration: %v", err)
 	}
-	if regionalCacheClient != nil {
-		regionalCacheClient.SetVerifier(cas.DecodeVerifyEncodedChunk)
-		regionalCacheHTTPConfig, err = regionalcache.DynamicHTTPConfig(os.Getenv)
-		if err != nil {
-			log.Fatalf("[host-agent] regional cache: invalid dynamic transport configuration: %v", err)
-		}
-		defer regionalCacheClient.Close()
-		log.Printf("[host-agent] regional cache: enabled (signed discovery; optional static fallback; fail-open to S3)")
+	regionalCacheClient.SetVerifier(cas.DecodeVerifyEncodedChunk)
+	defer regionalCacheClient.Close()
+	// NOTE: assigns the package-level regionalCacheHTTPConfig (declared with
+	// var above) — deliberately `=`, not `:=`, so this can't silently
+	// shadow it with a function-local copy that the heartbeat loop below
+	// never sees.
+	var dynErr error
+	regionalCacheHTTPConfig, dynErr = regionalcache.DynamicHTTPConfig(os.Getenv)
+	switch {
+	case dynErr == nil:
+		// no-op
+	case regionalCacheClient.HasStaticCredentials():
+		// The legacy static path already validated these exact env vars
+		// (same files) while building its own client above; reaching here
+		// with an error would mean they changed on disk mid-boot. Either
+		// way this operator explicitly configured static regional-cache
+		// credentials, so a broken CA/cert file is their own mistake and
+		// worth failing loud over, same as it always was.
+		log.Fatalf("[host-agent] regional cache: invalid dynamic transport configuration: %v", dynErr)
+	default:
+		// No explicit legacy config on this host. PT_REGIONAL_CACHE_CA_FILE
+		// / _CLIENT_CERT_FILE / _CLIENT_KEY_FILE are only ever set when an
+		// operator means to use them — a stale path left over from a
+		// decommissioned setup (or one that predates SPKI pinning, which
+		// makes this CA pool unused for pinned endpoints anyway) must not
+		// brick a host that boots the Manager unconditionally now. Log
+		// loudly and fall back to the bare transport; discovery still
+		// works, since pinned endpoints verify by SPKI, not by this CA.
+		log.Printf("[host-agent] regional cache: dynamic transport config invalid, ignoring and using a bare transport (%v)", dynErr)
+		regionalCacheHTTPConfig = regionalcache.Config{}
 	}
+	log.Printf("[host-agent] regional cache: manager online (control-plane canary-gated discovery; optional static fallback; fail-open to S3)")
 
 	// Init S3 client for cross-host archive offload. Optional — if env vars
 	// aren't set we keep the local-only behaviour. Logged either way so
@@ -685,15 +718,16 @@ func main() {
 			log.Printf("[host-agent] s3: init failed (%v) — archive will be local-only", err)
 		} else {
 			s3Client = c
-			// Keep the optional interface genuinely nil when regional caching is
-			// disabled. Assigning a nil *Manager directly would create a non-nil
-			// interface and route the first L1 miss through a typed nil receiver.
-			var encodedChunkCache cas.EncodedChunkCache
-			if regionalCacheClient != nil {
-				encodedChunkCache = regionalCacheClient
-			}
+			// regionalCacheClient is never nil (NewHostManagerFromEnv always
+			// returns a live Manager now), and its methods are nil-receiver
+			// safe besides, so wiring it in unconditionally can't repeat the
+			// old typed-nil-interface trap (a nil *Manager assigned straight
+			// into this interface would have been non-nil as an interface
+			// value and routed every L1 miss through a nil receiver). Whether
+			// L2 does anything from here is entirely the control plane's
+			// per-heartbeat call, not this host's boot-time wiring.
 			casMat = cas.NewMaterializerWithOptions(c.Mc(), c.Bucket(), c.KeyPrefix(), cas.MaterializerOptions{
-				EncodedChunkCache: encodedChunkCache,
+				EncodedChunkCache: regionalCacheClient,
 			})
 			// Throttle the warmer when the host is genuinely busy serving
 			// real spawns. The heartbeat already polls readCPUUsedPct(); use
@@ -747,7 +781,17 @@ func main() {
 				cas.DefaultParallelism(), codec)
 		}
 	} else {
-		if regionalCacheClient != nil {
+		// regionalCacheClient now exists on every host regardless of local
+		// config, so its mere presence can no longer stand in for "an
+		// operator explicitly asked for regional cache". Only the legacy
+		// static credential path is still that explicit an ask — S3
+		// remains the only place L2 chunks would ever get materialized
+		// into, so an operator who wired up static endpoints/token without
+		// S3 configured really has made a mistake worth failing loud over.
+		// A host that has simply never touched PT_REGIONAL_CACHE_* boots
+		// fine without S3, same as always; the control plane's canary flag
+		// just never has anywhere to plug in on that host, silently.
+		if regionalCacheClient.HasStaticCredentials() {
 			log.Fatal("[host-agent] regional cache: PT_S3_* origin must be configured")
 		}
 		log.Printf("[host-agent] s3: disabled (no PT_S3_ENDPOINT/BUCKET/ACCESS_KEY) — archive is local-only; chunked templates unsupported")

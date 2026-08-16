@@ -530,6 +530,26 @@ app.get('/install/source.tar.gz', async (c) => {
   });
 });
 
+// Cache-node installer, served UNAUTHENTICATED and byte-verbatim — unlike
+// /install.sh above, this script embeds no secret (no S3 keys, no vsock
+// token): the enrollment ctok is pasted separately, at a hidden prompt, and
+// travels only over stdin (see the install_command cacheNodes.ts's mint
+// route builds). Gating this download would force that token into curl argv
+// to authenticate it — recreating the exact leak class /install.sh's
+// bootstrap-token gate exists to avoid. ZERO template interpolation and ZERO
+// process.env reads here on purpose: this handler must stay a pure byte-for-
+// byte file serve, or it stops being provably secret-free.
+app.get('/install-cache-node.sh', async (c) => {
+  const path = await import('node:path');
+  const repoRoot = path.resolve(process.cwd(), '..', '..');
+  const scriptPath = path.join(repoRoot, 'infra', 'scripts', 'install-cache-node.sh');
+  const file = Bun.file(scriptPath);
+  if (!(await file.exists())) {
+    return c.text('cache-node installer not available on this control plane', 503);
+  }
+  return new Response(file, { headers: { 'content-type': 'text/x-shellscript' } });
+});
+
 // Detect the CP's own public IP once (cached) — the host firewalls :18048 to it
 // so only the CP can reach the vsock-rpc surface. Prefer the externally-visible
 // address (ipify = the source IP the host sees the CP dial from); fall back to the
