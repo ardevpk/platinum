@@ -1279,7 +1279,15 @@ enroll_phase1_probe_and_handoff() {
   write_enroll_unit_file "$unit_temp"
   install -m 0644 -o root -g root "$unit_temp" "$ENROLL_UNIT_DEST"
   systemctl daemon-reload
-  systemctl enable --now platinum-cache-enroll.service >/dev/null
+  # enable and start are separate, and the start is --no-block, because the
+  # unit is Type=oneshot: `enable --now` would sit here until phase 2 finished,
+  # which is up to an hour of waiting for a human to pick a disk. That is the
+  # exact opposite of the handoff this phase exists to perform — the operator
+  # would be pinned to the terminal, and losing their session would take the
+  # enrollment with it. Verified against a real box: `enable --now` blocked the
+  # pasted command until it timed out.
+  systemctl enable platinum-cache-enroll.service >/dev/null
+  systemctl start --no-block platinum-cache-enroll.service >/dev/null
 
   : > "$token_temp"
   printf '%s\n' 'inventory sent — pick the data disk in the admin panel. safe to close this terminal.'
