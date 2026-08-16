@@ -1008,7 +1008,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Detect the lost → ready transition BEFORE the UPDATE so we can record
     // a host_recovered event with the precise duration we were down. Read
     // before mutate; the timestamp comparison is on the freshly-updated row.
-    const [prevStateRow] = await db.select({ state: hosts.state, lastHeartbeat: hosts.lastHeartbeat, region: hosts.region })
+    const [prevStateRow] = await db.select({ state: hosts.state, lastHeartbeat: hosts.lastHeartbeat, region: hosts.region, regionalCacheEnabled: hosts.regionalCacheEnabled })
       .from(hosts).where(eq(hosts.id, id)).limit(1);
     // Auto-revert from 'lost' on a fresh heartbeat. Reconciler step 0 flips
     // hosts.state → 'lost' after 5 min of silence; without this the operator
@@ -1862,7 +1862,20 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // immediately available fallback.
     let regionalCacheConfig: Awaited<ReturnType<typeof regionalCacheConfigForHost>> | undefined;
     try {
-      if (prevStateRow?.region) regionalCacheConfig = await regionalCacheConfigForHost(id, prevStateRow.region);
+      if (prevStateRow?.region) {
+        // Canary gate: hosts.regionalCacheEnabled (schema.ts — a dedicated
+        // column, not metadata, for the same reason proxyReachable/casTrashV
+        // are: this handler's own metadata read-modify-write, above, merges a
+        // host-asserted payload upward every 5s and would clobber a CP bit).
+        // OFF gets a REAL, explicit empty topology, never an omitted field —
+        // zero endpoints reaches manager.ClearDynamic() on the very next 5s
+        // beat; omitting the field would leave whatever client the host
+        // already built running until its 45s grant expires (main.go keeps
+        // it deliberately).
+        regionalCacheConfig = prevStateRow.regionalCacheEnabled
+          ? await regionalCacheConfigForHost(id, prevStateRow.region)
+          : { version: 1, region: prevStateRow.region, endpoints: [] };
+      }
     } catch (e: any) {
       console.warn(`[regional-cache] topology unavailable for host ${id}: ${e?.message ?? e}`);
     }

@@ -18,8 +18,11 @@
 import { afterAll, beforeAll, describe, expect } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import {
   CACHE_NODE_MAX_CAPACITY_BYTES,
+  cacheAgentBinaryPath,
   cacheNodesAdminRoute,
   cacheNodesInternalRoute,
 } from './cacheNodes';
@@ -30,6 +33,13 @@ import { regionalCacheConfigForHost, resetCacheTopologyForTest } from '../cacheT
 import { sha256Hex } from '../crypto';
 import { cleanupOrg, makeOrg } from '../test/factories';
 import { DB_READY, dbTest, intPg } from '../test/integration';
+
+// The mint route 503s when dist/cache-agent is missing on the CP (fail before
+// hardware is touched). This suite runs from a checkout that has no real
+// build, so it stands a stub in for the duration and cleans up only what it
+// created — leaving a developer's real dist/cache-agent (if any) untouched.
+const AGENT_BIN_PATH = cacheAgentBinaryPath();
+const AGENT_BIN_PREEXISTED = existsSync(AGENT_BIN_PATH);
 
 let pg: ReturnType<typeof postgres> | null = null;
 let adminOrgId = '';
@@ -89,11 +99,16 @@ beforeAll(async () => {
   __resetAdminOrgCacheForTests();
   resetCacheGrantSignerForTest();
   resetCacheTopologyForTest();
+  if (!AGENT_BIN_PREEXISTED) {
+    mkdirSync(dirname(AGENT_BIN_PATH), { recursive: true });
+    writeFileSync(AGENT_BIN_PATH, 'stub cache-agent for cacheNodes.lifecycle.int.test.ts\n');
+  }
 });
 
 afterAll(async () => {
   resetCacheTopologyForTest();
   __clearAuthCacheForTests();
+  if (!AGENT_BIN_PREEXISTED) { try { rmSync(AGENT_BIN_PATH); } catch {} }
   if (pg) {
     // Teardown is idempotent so a failed intermediate assertion does not leak
     // rows into a developer's migrated test database.
