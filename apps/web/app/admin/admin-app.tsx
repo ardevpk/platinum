@@ -494,6 +494,7 @@ const stateColour = (state) => ({
   archived: 'b-arch', installing: 'b-arch',
   provisioning: 'b-stop', starting: 'b-stop', stopping: 'b-stop', resuming: 'b-stop',
   unarchiving: 'b-stop', pending: 'b-stop', in_progress: 'b-stop', verifying: 'b-stop', draining: 'b-stop',
+  awaiting_inventory: 'b-stop', awaiting_plan: 'b-stop',
   'failed-start': 'b-err', failed: 'b-err', lost: 'b-err', quarantined: 'b-err', error: 'b-err',
 }[state] || 'b-mut');
 const Badge = ({ state, children }) => html`<span class=${`badge ${stateColour(state)}`}>${children ?? state}</span>`;
@@ -725,7 +726,33 @@ const Stat = ({ label, value, sub }) => html`
 //   quarantined  → scheduler skips; operator must promote back to ready
 //   lost         → set by reconciler after 5 min of no heartbeat (auto-recovers
 //                  on next heartbeat). Not directly settable.
-const HostActions = ({ host, onAction }) => {
+// Per-host L2 regional-cache canary toggle. POST /v1/admin/hosts/:id/regional-cache
+// sets hosts.regional_cache_enabled (a dedicated column, not metadata — the
+// heartbeat merges host-asserted JSON into metadata and would clobber a
+// CP-authoritative control bit). This is the advanced, one-host-at-a-time path;
+// the cache-nodes tab's "enable l2 on all <region> hosts" banner is the fast path.
+const HostL2Toggle = ({ host, token, onAction }) => {
+  const [busy, setBusy] = useState(false);
+  const on = !!host.regionalCacheEnabled;
+  const toggle = async () => {
+    setBusy(true);
+    try {
+      const r = await apiFetch(`/v1/admin/hosts/${host.id}/regional-cache`, token, {
+        method: 'POST', body: JSON.stringify({ enabled: !on }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { await uiAlert({ title: 'l2 cache toggle failed', subtitle: host.id, body: j?.error || `${r.status}`, tone: 'danger' }); return; }
+      onAction?.(`${host.id.slice(0, 24)} → l2 ${on ? 'disabled' : 'enabled'}`);
+    } finally { setBusy(false); }
+  };
+  return html`
+    <button onClick=${toggle} disabled=${busy} title=${on ? 'l2 regional cache on for this host — click to disable' : 'l2 regional cache off for this host — click to enable'}
+      class=${`icon-btn ${on ? '!text-emerald-400 hover:!text-emerald-200' : ''}`}>
+      ${busy ? html`<${Spinner} />` : html`<span class="text-[9px] font-semibold tracking-wide">L2</span>`}
+    </button>`;
+};
+
+const HostActions = ({ host, token, onAction }) => {
   const [busy, setBusy] = useState(null);
   const setState = async (state, opts = {}) => {
     const label = host.id.slice(0, 24);
@@ -815,6 +842,7 @@ const HostActions = ({ host, onAction }) => {
       ${st !== 'quarantined' && st !== 'verifying' && html`
         <${IconBtn} icon=${ShieldOff ?? Trash2} label="quarantine (operator must re-enable)" loading=${busy === 'quarantined'} onClick=${() => setState('quarantined', {confirm: true, warning: 'Scheduler stops placing compute units here. Operator must re-enable manually.'})} />
       `}
+      <${HostL2Toggle} host=${host} token=${token} onAction=${onAction} />
       <${IconBtn} icon=${Trash2} label="delete host (irreversible)" tone="danger" loading=${busy === 'delete'} onClick=${remove} />
     </div>`;
 };
@@ -994,7 +1022,7 @@ const HostStoragePanel = ({ host }) => {
 // (it used to render in full on every card — the main source of clutter). Uses
 // the shared `frame`/`badge` classes + the existing Badge/IconBtn/HostActions so
 // it matches the user dashboard's look and reuses one set of primitives.
-const HostCard = ({ h, onAction, newest, currentSet }) => {
+const HostCard = ({ h, token, onAction, newest, currentSet }) => {
   const [showStorage, setShowStorage] = useState(false);
   const cpuPct = h.cpuTotal ? Math.round(100 * h.cpuAllocated / h.cpuTotal) : 0;
   const ramPct = h.ramTotalMb ? Math.round(100 * h.ramAllocatedMb / h.ramTotalMb) : 0;
@@ -1092,7 +1120,7 @@ const HostCard = ({ h, onAction, newest, currentSet }) => {
       <div class="mt-3 flex items-center justify-between gap-2">
         <span class="text-[10px] text-zinc-600">${ageStr(h.lastHeartbeat)} ago</span>
         <div class="flex items-center gap-0.5">
-          <${HostActions} host=${h} onAction=${onAction} />
+          <${HostActions} host=${h} token=${token} onAction=${onAction} />
           <${IconBtn} icon=${HardDrive} label=${showStorage ? 'hide storage' : 'storage'} onClick=${() => setShowStorage(v => !v)} />
         </div>
       </div>
@@ -1100,7 +1128,7 @@ const HostCard = ({ h, onAction, newest, currentSet }) => {
     </div>`;
 };
 
-const HostsView = ({ hosts, onAction, sourceVersion, hostSourceVersions }) => {
+const HostsView = ({ hosts, token, onAction, sourceVersion, hostSourceVersions }) => {
   if (!hosts?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">No hosts.</div>`;
   // "Current" = the agent build the CP actually serves (PT_SOURCE_VERSION), NOT
   // the fleet's most common version.
@@ -1126,16 +1154,16 @@ const HostsView = ({ hosts, onAction, sourceVersion, hostSourceVersions }) => {
   if (hosts.length <= 12) {
     return html`
       <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 p-2">
-        ${hosts.map(h => html`<${HostCard} key=${h.id} h=${h} onAction=${onAction} newest=${newest} currentSet=${currentSet} />`)}
+        ${hosts.map(h => html`<${HostCard} key=${h.id} h=${h} token=${token} onAction=${onAction} newest=${newest} currentSet=${currentSet} />`)}
       </div>`;
   }
   // > 12 hosts: dense table, each row expands its storage panel inline.
-  return html`<${HostsTable} hosts=${hosts} onAction=${onAction} />`;
+  return html`<${HostsTable} hosts=${hosts} token=${token} onAction=${onAction} />`;
 };
 
 // Table view for high-host-count clusters. Same data as the card view but
 // the storage panel lives in a per-row expander rather than always-visible.
-const HostsTable = ({ hosts, onAction }) => {
+const HostsTable = ({ hosts, token, onAction }) => {
   const [openId, setOpenId] = useState(null);
   return html`
     <div class="table-scroll">
@@ -1161,7 +1189,7 @@ const HostsTable = ({ hosts, onAction }) => {
             <td class="tabular-nums">${h.diskAllocatedGb}/${h.diskTotalGb}g</td>
             <td class="text-zinc-500">${ageStr(h.lastHeartbeat)}</td>
             <td class="text-zinc-600 font-mono">${h.agentVersion || ''}</td>
-            <td><${HostActions} host=${h} onAction=${onAction} /></td>
+            <td><${HostActions} host=${h} token=${token} onAction=${onAction} /></td>
           </tr>
           ${openId === h.id && html`
             <tr class="bg-zinc-950/30">
@@ -1550,7 +1578,7 @@ const HostsTab = ({ hosts, token, onAddHost, onScaleway, sourceVersion, hostSour
         <${Btn} variant="primary" onClick=${onAddHost}>+ add host<//>
       </div>
       ${toast && html`<div class="border-b border-zinc-700/40 bg-zinc-900/40 px-3 py-1.5 text-[11px] text-zinc-100">${toast}</div>`}
-      <${HostsView} hosts=${hosts} onAction=${setToast} sourceVersion=${sourceVersion} hostSourceVersions=${hostSourceVersions} />
+      <${HostsView} hosts=${hosts} token=${token} onAction=${setToast} sourceVersion=${sourceVersion} hostSourceVersions=${hostSourceVersions} />
     </div>`;
 };
 
@@ -1663,26 +1691,25 @@ const EditCacheNodeModal = ({ node, token, onClose, onSaved }) => {
     <//>`;
 };
 
+// Discovery-mode mint: label/region/ttl only. Topology (endpoint + capacity)
+// is deliberately NOT collected here — it is bound later at plan approval,
+// an audited admin action, from what the box actually reports. A stolen
+// enrollment token must never be able to steer an attacker endpoint into
+// region topology, because compute hosts background-PUT encoded CAS bytes
+// (rootfs + memory dumps) to these endpoints.
 const NewCacheNodeModal = ({ token, onClose, onMinted }) => {
   const [label, setLabel] = useState('');
   const [region, setRegion] = useState('fr-par');
-  const [endpoint, setEndpoint] = useState('');
-  const [capacityGiB, setCapacityGiB] = useState(1800);
-  const [weight, setWeight] = useState(100);
-  const [ttl, setTtl] = useState(3600);
+  const [ttl, setTtl] = useState(86400);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const [minted, setMinted] = useState(null);
   const submit = async (e) => {
     e.preventDefault(); setBusy(true); setErr('');
     try {
-      const capacityBytes = Math.floor(Number(capacityGiB) * 1024 ** 3);
       const r = await apiFetch('/v1/admin/cache-nodes/bootstrap-tokens', token, {
         method: 'POST',
-        body: JSON.stringify({
-          label: label.trim(), region: region.trim(), endpoint: endpoint.trim(),
-          capacity_bytes: capacityBytes, weight: Number(weight), ttl_seconds: Number(ttl),
-        }),
+        body: JSON.stringify({ label: label.trim(), region: region.trim(), ttl_seconds: Number(ttl) }),
       });
       const j = await r.json().catch(() => ({}));
       if (!r.ok) { setErr(j?.error || `${r.status}`); return; }
@@ -1693,11 +1720,13 @@ const NewCacheNodeModal = ({ token, onClose, onMinted }) => {
       setBusy(false);
     }
   };
-  const stdinPattern = `read -rsp 'Paste enrollment token: ' PT_CACHE_ENROLLMENT_TOKEN; echo\nprintf '%s\\n' "$PT_CACHE_ENROLLMENT_TOKEN" | sudo ./infra/scripts/install-cache-node.sh \\\n  <non-secret node flags> --token-stdin\nunset PT_CACHE_ENROLLMENT_TOKEN`;
+  // install_command comes back from the CP verbatim — never rebuilt here.
+  // Rendering a client-assembled command is exactly the "fill in the flags
+  // yourself" footgun this flow replaces.
   if (minted) return html`
     <${Modal} title="cache-node enrollment · token shown once" onClose=${() => onMinted?.()} wide=${true}>
       <div class="text-[11px] text-amber-300/80 bg-amber-950/30 border border-amber-900/60 p-2 mb-3">
-        Copy this credential now. It is single-use and the control plane stores only its hash.
+        copy this now — token plaintext is shown once. closing forfeits it.
       </div>
       <${Field} label="one-time enrollment token">
         <div class="relative">
@@ -1705,45 +1734,33 @@ const NewCacheNodeModal = ({ token, onClose, onMinted }) => {
           <button type="button" onClick=${() => copyToClipboard(minted.token_returned_once)} class="absolute top-1 right-1 text-[10px] text-zinc-400 hover:text-zinc-100 bg-zinc-900 px-2 py-0.5 border border-zinc-800">copy</button>
         </div>
       <//>
-      <${Field} label="safe stdin pattern" hint="Do not paste the token into a URL, command argument, environment file, shell history, ticket, or chat.">
+      <${Field} label="install command (paste on the new box as root)" hint="the token is asked for interactively at a hidden prompt — it never lands in argv, an env file, or shell history.">
         <div class="relative">
-          <textarea readOnly spellCheck=${false} value=${stdinPattern} class="w-full bg-zinc-950 border border-zinc-800 text-zinc-300 text-[11px] font-mono p-2 pr-16 h-28 resize-none" onClick=${(e) => e.target.select()} />
-          <button type="button" onClick=${() => copyToClipboard(stdinPattern)} class="absolute top-1 right-1 text-[10px] text-zinc-400 hover:text-zinc-100 bg-zinc-900 px-2 py-0.5 border border-zinc-800">copy</button>
+          <textarea readOnly spellCheck=${false} value=${minted.install_command} class="w-full bg-zinc-950 border border-zinc-800 text-zinc-200 text-[11px] font-mono p-2 pr-16 h-28 resize-none" onClick=${(e) => e.target.select()} />
+          <button type="button" onClick=${() => copyToClipboard(minted.install_command)} class="absolute top-1 right-1 text-[10px] text-zinc-400 hover:text-zinc-100 bg-zinc-900 px-2 py-0.5 border border-zinc-800">copy</button>
         </div>
       <//>
       <div class="text-[10px] text-zinc-500 mb-3">
         node <span class="font-mono text-zinc-300">${minted.node_id}</span> · expires ${new Date(minted.expires_at).toLocaleString()} ·
-        the installer must receive the token through stdin and replace <span class="font-mono text-zinc-300">&lt;non-secret node flags&gt;</span> with the data-root, capacity, and private listen address for this server.
+        the box probes its disks and NICs read-only, posts the inventory, and prints "safe to close this terminal" — no disk is touched
+        until you pick one in the cache-nodes list below.
       </div>
       <div class="flex justify-end"><${Btn} variant="primary" onClick=${() => onMinted?.()}>done<//></div>
     <//>`;
   return html`
-    <${Modal} title="add regional cache node" onClose=${onClose} wide=${true}>
+    <${Modal} title="add cache node" onClose=${onClose}>
       <form onSubmit=${submit}>
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-3">
-          <${Field} label="label" hint="operator-facing name">
-            <${Input} required value=${label} onInput=${(e) => setLabel(e.target.value)} placeholder="par2-sata-cache-01" />
-          <//>
-          <${Field} label="region group" hint="cache lookup stays within this region">
-            <${Input} required value=${region} onInput=${(e) => setRegion(e.target.value)} placeholder="fr-par" />
-          <//>
-        </div>
-        <${Field} label="private cache endpoint" hint="Use HTTPS for private or remote nodes; plain HTTP is accepted only on loopback. No credentials, path, query, or fragment.">
-          <${Input} required value=${endpoint} onInput=${(e) => setEndpoint(e.target.value)} placeholder="https://10.24.0.12:8082" />
+        <${Field} label="label" hint="operator-facing name">
+          <${Input} required value=${label} onInput=${(e) => setLabel(e.target.value)} placeholder="par2-sata-cache-01" />
         <//>
-        <div class="grid grid-cols-1 sm:grid-cols-3 gap-x-3">
-          <${Field} label="cache budget (GiB)" hint="disposable byte limit, not raw disk size">
-            <${Input} required type="number" min="1" max=${CACHE_NODE_MAX_GIB} step="1" value=${capacityGiB} onChange=${(e) => setCapacityGiB(+e.target.value)} />
-          <//>
-          <${Field} label="placement weight" hint="relative capacity/throughput weight">
-            <${Input} required type="number" min="1" max="10000" value=${weight} onChange=${(e) => setWeight(+e.target.value)} />
-          <//>
-          <${Field} label="token lifetime (seconds)" hint="60–604800; single-use">
-            <${Input} required type="number" min="60" max="604800" value=${ttl} onChange=${(e) => setTtl(+e.target.value)} />
-          <//>
-        </div>
+        <${Field} label="region" hint="cache lookup stays within this region">
+          <${Input} required value=${region} onInput=${(e) => setRegion(e.target.value)} placeholder="fr-par" />
+        <//>
+        <${Field} label="token lifetime (seconds)" hint="60–604800; single-use">
+          <${Input} required type="number" min="60" max="604800" value=${ttl} onChange=${(e) => setTtl(+e.target.value)} />
+        <//>
         <p class="text-[10px] text-zinc-600 mt-1 mb-3">
-          This creates a cache-only machine identity. It does not provision infrastructure and cannot schedule compute units.
+          the box reports its disks and network interfaces after install. endpoint and capacity are picked from that report, not typed here or on the box.
         </p>
         ${err && html`<p class="text-red-400 text-[11px] mb-3">${err}</p>`}
         <div class="flex gap-2 justify-end">
@@ -1754,28 +1771,297 @@ const NewCacheNodeModal = ({ token, onClose, onMinted }) => {
     <//>`;
 };
 
-const CacheNodesTab = ({ token, onAdd }) => {
+// ── DISK PICKER · plan approval ──────────────────────────────────────────
+// The crux of the flow: this is the ONE place topology (endpoint + capacity
+// + which disk) gets bound to a node, and it's an audited admin click, not a
+// self-reported field from the box. Every "blocked" reason below is derived
+// client-side from the raw inventory the box posted — there is no
+// server-computed status field to trust or not trust.
+const CACHE_DEFAULT_PORT = 8082;
+
+const cacheDeviceBlocked = (d) => {
+  if (d.is_os_disk) return 'OS disk';
+  // fstype-based checks first: an LVM/RAID member disk usually also shows up
+  // in /sys/block/*/holders, but the signature is the more specific reason.
+  if (d.fstype === 'LVM2_member') return 'LVM member';
+  if (d.fstype === 'linux_raid_member') return 'RAID member';
+  if (d.mounted_at) return 'mounted';
+  if (Array.isArray(d.holders) && d.holders.length > 0) return 'mounted';
+  // by_id is what the plan actually addresses the disk with, so a device
+  // without one is unusable no matter how much else it reports. Checked
+  // alongside serial/wwn rather than instead of them: the control plane
+  // requires all three to match before it will approve a plan.
+  if (!d.by_id || (!d.serial && !d.wwn)) return 'no stable serial';
+  return null;
+};
+const cacheDeviceIsBlank = (d) => !d.fstype && !d.partition_table;
+const cacheDeviceType = (d) => d.rotational ? 'hdd' : (String(d.name || '').startsWith('nvme') ? 'nvme' : 'ssd');
+const cacheDeviceContents = (d) => cacheDeviceIsBlank(d)
+  ? 'blank — no filesystem'
+  : `${d.fstype || d.partition_table} — has data, ${d.mounted_at ? 'mounted' : 'not mounted'}`;
+
+// Exactly one row gets `recommended`: the largest eligible blank
+// non-rotational disk. This only removes guesswork on the common case — the
+// admin still clicks a row, nothing auto-selects itself.
+const cacheRecommendedDevice = (devices) => {
+  const candidates = devices.filter((d) => !cacheDeviceBlocked(d) && cacheDeviceIsBlank(d) && !d.rotational);
+  if (!candidates.length) return null;
+  return candidates.reduce((best, d) => (Number(d.size_bytes) > Number(best.size_bytes) ? d : best), candidates[0]);
+};
+
+const DiskPickerModal = ({ token, tokenId, nodeId, inventory, inventorySourceIp, inventoryReportedAt, onClose, onPlanned }) => {
+  const devices = inventory?.devices || [];
+  const addresses = (inventory?.addresses || []).filter((a) => a.private);
+  const recommended = useMemo(() => cacheRecommendedDevice(devices), [inventory]);
+  const [selectedId, setSelectedId] = useState(recommended?.by_id || null);
+  const selected = devices.find((d) => d.by_id === selectedId) || null;
+  const [capacityGiB, setCapacityGiB] = useState(() => recommended ? Math.floor((Number(recommended.size_bytes) * 0.9) / 1024 ** 3) : null);
+  const [ip, setIp] = useState(() => addresses.find((a) => a.address === inventorySourceIp)?.address || addresses[0]?.address || '');
+  const [port, setPort] = useState(CACHE_DEFAULT_PORT);
+  const [weight, setWeight] = useState(100);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+
+  useEffect(() => {
+    if (selected) setCapacityGiB(Math.floor((Number(selected.size_bytes) * 0.9) / 1024 ** 3));
+  }, [selectedId]);
+
+  const ageSec = Math.max(0, Math.round((Date.now() - new Date(inventoryReportedAt).getTime()) / 1000));
+
+  const submit = async () => {
+    if (!selected || !ip) return;
+    const serial = selected.serial || selected.wwn;
+    const ok = await uiConfirm({
+      title: 'Format this disk?',
+      subtitle: `${selected.name} · ${fmtBytes(Number(selected.size_bytes))} · ${selected.model || '—'} · ${serial}`,
+      body: `mkfs erases everything on ${selected.name}. the plan is single-use and pinned to this disk's serial,\nwwn and size — the box refuses on any drift. cache data is disposable; S3 remains authoritative.`,
+      confirmLabel: 'Format + enroll',
+      tone: 'danger',
+      requireType: serial,
+    });
+    if (!ok) return;
+    setBusy(true); setErr('');
+    try {
+      const r = await apiFetch(`/v1/admin/cache-nodes/enrollments/${encodeURIComponent(tokenId)}/plan`, token, {
+        method: 'POST',
+        body: JSON.stringify({
+          device_by_id: selected.by_id,
+          device_serial: selected.serial || '',
+          device_wwn: selected.wwn || '',
+          device_size_bytes: Number(selected.size_bytes),
+          device_model: selected.model || '',
+          endpoint: `https://${ip}:${Number(port)}`,
+          capacity_bytes: Math.floor(Number(capacityGiB) * 1024 ** 3),
+          weight: Number(weight),
+        }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { setErr(j?.error || `${r.status}`); return; }
+      onPlanned?.();
+    } catch (e) {
+      setErr(String(e?.message || e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return html`
+    <${Modal} title="choose disk · ${nodeId}" onClose=${onClose} wide=${true}>
+      <p class="text-[11px] text-zinc-500 mb-3">
+        reported by the box ${ageSec}s ago · pick the disk that will hold the cache. everything on the chosen disk is erased.
+      </p>
+      <div class="table-scroll mb-3 border border-zinc-800">
+        <table class="w-full text-xs data-table">
+          <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+            <th>disk</th><th>size</th><th>type</th><th>model</th><th>contents</th><th>status</th>
+          </tr></thead>
+          <tbody class="divide-y divide-zinc-900">
+            ${devices.length === 0 && html`<tr><td colSpan="6" class="text-center text-zinc-500 py-4">no devices reported</td></tr>`}
+            ${devices.map((d) => {
+              const blocked = cacheDeviceBlocked(d);
+              const isRecommended = !!recommended && d.by_id === recommended.by_id;
+              const isSelected = !!selectedId && selectedId === d.by_id;
+              return html`
+                <tr key=${d.by_id || d.name}
+                  title=${`serial ${d.serial || '—'} · wwn ${d.wwn || '—'}`}
+                  onClick=${() => !blocked && setSelectedId(d.by_id)}
+                  class=${`${blocked ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer hover:bg-zinc-900/60'} ${isSelected ? 'bg-zinc-900' : ''}`}>
+                  <td class="text-zinc-200 font-mono">${d.name}</td>
+                  <td class="text-zinc-400 tabular-nums">${fmtBytes(Number(d.size_bytes))}</td>
+                  <td class="text-zinc-400">${cacheDeviceType(d)}</td>
+                  <td class="text-zinc-400 truncate max-w-[160px]" title=${d.model}>${d.model || '—'}</td>
+                  <td class="text-zinc-400">${cacheDeviceContents(d)}</td>
+                  <td>${isRecommended
+                    ? html`<${Badge} state="ready">recommended<//>`
+                    : blocked
+                      ? html`<${Badge} state="failed">blocked · ${blocked}<//>`
+                      : html`<${Badge} state="eligible">eligible<//>`}
+                  </td>
+                </tr>`;
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      ${selected && !cacheDeviceIsBlank(selected) && html`
+        <div class="text-[11px] text-amber-300/80 bg-amber-950/30 border border-amber-900/60 p-2 mb-3">
+          ${selected.name} holds a ${selected.fstype || selected.partition_table} filesystem. formatting erases it permanently, and the box will refuse
+          unless you also confirm at its terminal.
+        </div>`}
+
+      ${selected ? html`
+        <${React.Fragment}>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-3">
+            <${Field} label="cache budget (GiB)" hint=${`disposable byte limit, not raw disk size — prefilled to 90% of ${selected.name}, leaving headroom for fs overhead`}>
+              <${Input} required type="number" min="1" max=${CACHE_NODE_MAX_GIB} step="1" value=${capacityGiB ?? ''} onChange=${(e) => setCapacityGiB(+e.target.value)} />
+            <//>
+            <${Field} label="placement weight" hint="relative capacity/throughput weight">
+              <${Input} required type="number" min="1" max="10000" value=${weight} onChange=${(e) => setWeight(+e.target.value)} />
+            <//>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-x-3">
+            <${Field} label="private endpoint" hint="must be reachable from compute hosts. preselected: the address on the fleet's subnet.">
+              <${Select} required value=${ip} onChange=${(e) => setIp(e.target.value)}>
+                ${addresses.length === 0 && html`<option value="">no private address reported<//>`}
+                ${addresses.map((a) => html`<option key=${a.address} value=${a.address}>${a.address} · ${a.iface}<//>`)}
+              <//>
+            <//>
+            <${Field} label="port">
+              <${Input} required type="number" min="1" max="65535" value=${port} onChange=${(e) => setPort(+e.target.value)} style=${{ width: '6rem' }} />
+            <//>
+          </div>
+        <//>` : html`<p class="text-[11px] text-zinc-500 mb-3">select an eligible disk above to continue.</p>`}
+
+      ${err && html`<p class="text-red-400 text-[11px] mb-3">${err}</p>`}
+      <div class="flex gap-2 justify-end">
+        <${Btn} variant="ghost" onClick=${onClose} type="button">cancel<//>
+        <${Btn} variant="danger" onClick=${submit} disabled=${busy || !selected || !ip}>
+          ${busy ? 'enrolling…' : (selected ? `format ${selected.name} + enroll →` : 'select a disk')}
+        <//>
+      </div>
+    <//>`;
+};
+
+// Pending enrollments (unused, unexpired bootstrap-token rows) are
+// synthesized into the same GET /cache-nodes list as registered nodes — see
+// contract. A row is pending iff its state is one of these four; registered
+// cache_nodes.state values ('ready' | 'draining' | 'disabled') never collide
+// with them.
+const CACHE_PENDING_STATES = new Set(['awaiting_inventory', 'awaiting_plan', 'installing', 'failed']);
+
+const PendingCacheNodeRow = ({ row, token, onChanged, onChooseDisk, onRemint }) => {
+  const [busy, setBusy] = useState(false);
+  const expired = !!row.expires_at && new Date(row.expires_at).getTime() < Date.now();
+  const discard = async () => {
+    if (!(await uiConfirm({
+      title: 'Discard this enrollment token?', subtitle: row.label || row.node_id,
+      body: 'Removes the pending row. If the box is still running the installer, its next poll will fail.',
+      confirmLabel: 'Discard', tone: 'danger',
+    }))) return;
+    setBusy(true);
+    try {
+      const r = await apiFetch(`/v1/admin/cache-nodes/bootstrap-tokens/${encodeURIComponent(row.token_id)}`, token, { method: 'DELETE' });
+      if (!r.ok) { const j = await r.json().catch(() => ({})); await uiAlert({ title: 'discard failed', subtitle: row.label || row.node_id, body: j?.error || `${r.status}`, tone: 'danger' }); return; }
+      onChanged?.();
+    } finally { setBusy(false); }
+  };
+  // The apply-failure detail field's exact name on the wire isn't nailed down
+  // by the contract (no dedicated column — see migration list), so read
+  // whichever of these the server actually sends rather than betting on one.
+  const detail = row.install_detail || row.detail || row.install_stage || '';
+  const fingerprintDrift = row.state === 'failed' && /fingerprint/i.test(detail);
+  return html`
+    <${React.Fragment}>
+      <tr>
+        <td><div class="text-zinc-200 truncate max-w-[170px]" title=${row.label}>${row.label || '—'}</div><div class="text-[9px] text-zinc-600 font-mono truncate max-w-[170px]" title=${row.node_id}>${row.node_id}</div></td>
+        <td class="text-zinc-400 font-mono">${row.region}</td>
+        <td class="text-zinc-600">—</td>
+        <td><${Badge} state=${row.state}>${String(row.state).replace(/_/g, ' ')}<//></td>
+        <td class="text-right text-zinc-600">—</td>
+        <td class="text-right text-zinc-600">—</td>
+        <td class="text-right text-zinc-600">—</td>
+        <td class="text-right text-zinc-600">—</td>
+        <td class="text-right text-zinc-600">—</td>
+        <td class="text-zinc-500" title=${row.inventory_reported_at || ''}>${row.inventory_source_ip ? `${row.inventory_source_ip} · ${ageStr(row.inventory_reported_at)} ago` : '—'}</td>
+        <td class="text-zinc-500 font-mono">${row.inventory?.agent_version || '—'}</td>
+        <td class="text-right pr-2">
+          <span class="inline-flex items-center justify-end gap-1.5 whitespace-nowrap">
+            ${row.state === 'awaiting_plan' && html`<${Btn} variant="primary" size="sm" onClick=${() => onChooseDisk?.(row)}>choose disk<//>`}
+            ${expired && html`<${Btn} variant="subtle" size="sm" onClick=${onRemint}>re-mint<//>`}
+            <${IconBtn} icon=${Trash2} label="discard enrollment token" tone="danger" loading=${busy} onClick=${discard} />
+          </span>
+        </td>
+      </tr>
+      ${(row.install_stage || row.state === 'failed') && html`
+        <tr class="bg-zinc-950/30">
+          <td></td>
+          <td colSpan="11" class="pb-2 pt-0.5">
+            ${row.install_stage && html`<div class="text-[10px] text-cyan-300 font-mono">→ ${row.install_stage}</div>`}
+            ${row.state === 'installing' && html`<div class="text-[9px] text-zinc-600 mt-0.5">stuck? on the box: <span class="font-mono text-zinc-500">journalctl -u platinum-cache-enroll -f</span></div>`}
+            ${row.state === 'failed' && html`
+              <div class="text-[10px] text-red-400/90 mt-0.5">
+                ${fingerprintDrift
+                  ? 'device fingerprint changed since the plan was approved — the box refused to format it. re-run the installer on the box to post a fresh inventory, then choose a disk again.'
+                  : (detail || 'the box reported a failed apply.')}
+              </div>`}
+          </td>
+        </tr>`}
+    <//>`;
+};
+
+const CacheNodesTab = ({ token, onAdd, hosts }) => {
   const { data, err, loading, reload } = useFetch('/v1/admin/cache-nodes', token, 5000);
-  const nodes = data?.nodes || [];
+  const rows = data?.nodes || [];
   const [editing, setEditing] = useState(null);
+  const [planning, setPlanning] = useState(null);
+  const isPending = (row) => CACHE_PENDING_STATES.has(row.state);
+  const registered = rows.filter((r) => !isPending(r));
+
+  // Ready-but-dark: a node with nothing region-wide serving it yet. Per-host
+  // toggles are the advanced path (HostActions); this banner is the fast one.
+  const readyRegions = [...new Set(registered.filter((n) => n.state === 'ready').map((n) => n.region))];
+  const l2OnRegions = new Set((hosts || []).filter((h) => h.regionalCacheEnabled).map((h) => h.region));
+  const darkRegions = readyRegions.filter((rg) => !l2OnRegions.has(rg));
+
+  const enableRegion = async (rg) => {
+    if (!(await uiConfirm({
+      title: `Enable l2 on all ${rg} hosts?`,
+      body: 'Flips the canary column on every compute host in this region. A host with no reachable cache node just falls through to S3.',
+      confirmLabel: `Enable l2 on all ${rg} hosts`,
+    }))) return;
+    const r = await apiFetch('/v1/admin/hosts/regional-cache', token, {
+      method: 'POST', body: JSON.stringify({ region: rg, enabled: true }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) { await uiAlert({ title: 'enable l2 failed', subtitle: rg, body: j?.error || `${r.status}`, tone: 'danger' }); return; }
+    reload();
+  };
+
   return html`
     <div>
       <div class="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-zinc-800">
         <div class="text-[11px] text-zinc-500 sm:mr-auto">
-          ${nodes.length} registered · immutable CAS only · disposable L2 · S3 remains authoritative
-          <div class="text-[9px] text-zinc-600 mt-0.5">region, endpoint, and capacity are fixed at enrollment; disable and enroll a replacement to change them</div>
+          ${registered.length} registered · immutable CAS only · disposable L2 · S3 remains authoritative
+          <div class="text-[9px] text-zinc-600 mt-0.5">endpoint and capacity are bound when you choose a disk, not typed on the box</div>
         </div>
         <${Btn} variant="ghost" onClick=${reload} disabled=${loading}><${RefreshCw} className="w-3 h-3 inline-block mr-1" strokeWidth=${1.5} />refresh<//>
         <${Btn} variant="primary" onClick=${onAdd}><${Plus} className="w-3 h-3 inline-block mr-1" strokeWidth=${1.5} />add cache node<//>
       </div>
+      ${darkRegions.map((rg) => html`
+        <div key=${rg} class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-zinc-800 bg-amber-950/20">
+          <span class="text-[11px] text-amber-300/90">cache node ready — l2 is off on all compute hosts <span class="text-zinc-500">(${rg})</span></span>
+          <${Btn} variant="primary" size="sm" onClick=${() => enableRegion(rg)}>enable l2 on all ${rg} hosts<//>
+        </div>`)}
       ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
-        loading && nodes.length === 0 ? html`<${SkelTable} heads=${['label', 'region', 'endpoint', 'state', 'weight', 'capacity', 'used', 'hit rate', 'errors', 'heartbeat', 'agent', 'actions']} cols=${[{ w: 110 }, { w: 60 }, { w: 180, cls: 'font-mono' }, { type: 'badge' }, { w: 45, num: true }, { w: 70, num: true }, { w: 80, num: true }, { w: 55, num: true }, { w: 45, num: true }, { w: 60 }, { w: 70 }, { type: 'btns', n: 4 }]} n=${6} />` :
-        nodes.length === 0 ? html`<div class="p-8 text-center text-zinc-500 text-xs">no regional cache nodes registered. add one after its private endpoint and data disk are ready.</div>` : html`
+        loading && rows.length === 0 ? html`<${SkelTable} heads=${['label', 'region', 'endpoint', 'state', 'weight', 'capacity', 'used', 'hit rate', 'errors', 'heartbeat', 'agent', 'actions']} cols=${[{ w: 110 }, { w: 60 }, { w: 180, cls: 'font-mono' }, { type: 'badge' }, { w: 45, num: true }, { w: 70, num: true }, { w: 80, num: true }, { w: 55, num: true }, { w: 45, num: true }, { w: 60 }, { w: 70 }, { type: 'btns', n: 4 }]} n=${6} />` :
+        rows.length === 0 ? html`<div class="p-8 text-center text-zinc-500 text-xs">no regional cache nodes. click "add cache node" — the box reports its disks and you pick one here.</div>` : html`
         <div class="table-scroll"><table class="w-full text-xs data-table">
           <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
             <th>label</th><th>region</th><th>endpoint</th><th>state</th><th class="text-right">weight</th><th class="text-right">capacity</th><th class="text-right">used</th><th class="text-right">hit rate</th><th class="text-right">errors</th><th>heartbeat</th><th>agent</th><th class="text-right pr-3">actions</th>
           </tr></thead>
-          <tbody class="divide-y divide-zinc-900">${nodes.map((node) => {
+          <tbody class="divide-y divide-zinc-900">${rows.map((row) => {
+            if (isPending(row)) return html`<${PendingCacheNodeRow} key=${row.token_id || row.id} row=${row} token=${token} onChanged=${reload} onChooseDisk=${setPlanning} onRemint=${onAdd} />`;
+            const node = row;
             const pct = cachePct(node.used_bytes, node.capacity_bytes);
             const displayState = node.state === 'ready' && !node.healthy ? 'stale' : node.state;
             const hits = Number(node.metadata?.hit_count || 0), misses = Number(node.metadata?.miss_count || 0);
@@ -1798,6 +2084,7 @@ const CacheNodesTab = ({ token, onAdd }) => {
           })}</tbody>
         </table></div>`}
       ${editing && html`<${EditCacheNodeModal} node=${editing} token=${token} onClose=${() => setEditing(null)} onSaved=${() => { setEditing(null); reload(); }} />`}
+      ${planning && html`<${DiskPickerModal} token=${token} tokenId=${planning.token_id} nodeId=${planning.node_id ?? planning.id} inventory=${planning.inventory} inventorySourceIp=${planning.inventory_source_ip} inventoryReportedAt=${planning.inventory_reported_at} onClose=${() => setPlanning(null)} onPlanned=${() => { setPlanning(null); reload(); }} />`}
     </div>`;
 };
 
@@ -4994,7 +5281,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
       case 'overview':  return html`<${CapacityView} token=${token} overview=${data} />`;
       case 'fleet':
         if (activeSub === 'templates') return html`<${TopologyView} token=${token} onCreate=${() => setShowNewTpl(true)} navigate=${navigate} />`;
-        if (activeSub === 'cache-nodes') return html`<${Card} title="regional L2 cache nodes"><${CacheNodesTab} token=${token} onAdd=${() => setShowAddCache(true)} /><//>`;
+        if (activeSub === 'cache-nodes') return html`<${Card} title="regional L2 cache nodes"><${CacheNodesTab} token=${token} hosts=${data?.hosts || []} onAdd=${() => setShowAddCache(true)} /><//>`;
         return html`<${Card} title="hosts"><${HostsTab} hosts=${data?.hosts || []} sourceVersion=${data?.sourceVersion || ''} hostSourceVersions=${data?.hostSourceVersions || []} token=${token} onAddHost=${() => setShowAddHost(true)} onScaleway=${() => setShowScaleway(true)} /><//>`;
       case 'workloads': return html`<${Card} title="compute units · all orgs"><${SandboxesTab} token=${token} onShell=${setShellTarget} onCreate=${() => setShowNewSbx(true)} /><//>`;
       case 'orgs':
