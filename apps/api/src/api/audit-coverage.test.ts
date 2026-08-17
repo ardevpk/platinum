@@ -49,6 +49,12 @@ const EXEMPT: Record<string, string> = {
   'hosts.ts:POST:/:id/sandboxes/:sbxId/prefault-ram-discarded': 'machine channel — the host reporting that a stop degraded to disk-only and discarded guest RAM; records a host_event only, never state or columns',
   'hosts.ts:POST:/:id/sandboxes/:sbxId/replica-arrived': 'machine channel — replication callback',
   'cacheNodes.ts:POST:/:id/heartbeat': 'machine channel — every 5s per cache node; state and counters are retained on cache_nodes',
+  // Enrollment install-progress breadcrumbs, ticked once per stage as the
+  // box's oneshot works through the install (inventory -> disk prep -> TLS ->
+  // register) — a machine channel bearing the one-time ctok, not a user
+  // actor. One audit row per tick would bury the log for a stage list that's
+  // already fully retained on cache_node_bootstrap_tokens.install_stage.
+  'cacheNodes.ts:POST:/enrollment/stage': 'machine channel — install-progress ticks; retained on cache_node_bootstrap_tokens.install_stage',
   // POST only because it carries a batch of ids in the body. It reads the
   // canonical egress policy for sandboxes the calling host already runs and
   // mutates nothing; a row per recovery batch would bury the log for a

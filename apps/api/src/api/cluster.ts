@@ -117,6 +117,34 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(r[0]);
   })
 
+  // Regional L2 cache canary toggle. hosts.regionalCacheEnabled (schema.ts)
+  // gates whether THIS host's heartbeat gets real endpoints or an explicit
+  // empty topology — see hosts.ts's /:id/heartbeat. The only writer of that
+  // column: never derived from anything a host reports.
+  .post('/hosts/:id/regional-cache', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    const body = z.object({ enabled: z.boolean() }).parse(await c.req.json());
+    const id = c.req.param('id');
+    const [row] = await db.update(hosts).set({ regionalCacheEnabled: body.enabled })
+      .where(eq(hosts.id, id)).returning({ id: hosts.id, regionalCacheEnabled: hosts.regionalCacheEnabled });
+    if (!row) return c.json({ error: 'host not found' }, 404);
+    await audit(c, 'host.regional_cache_toggled', { resourceType: 'host', resourceId: id,
+      metadata: { enabled: body.enabled } });
+    return c.json({ id: row.id, regional_cache_enabled: row.regionalCacheEnabled });
+  })
+
+  // Region-wide variant — the "enable l2 on all <region> hosts" primary
+  // action once a cache node reports ready but l2 is dark on every host.
+  .post('/hosts/regional-cache', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    const body = z.object({ region: z.string().trim().min(1).max(64), enabled: z.boolean() }).parse(await c.req.json());
+    const rows = await db.update(hosts).set({ regionalCacheEnabled: body.enabled })
+      .where(eq(hosts.region, body.region)).returning({ id: hosts.id });
+    await audit(c, 'host.regional_cache_toggled_region', { resourceType: 'host', resourceId: body.region,
+      metadata: { enabled: body.enabled, host_count: rows.length } });
+    return c.json({ region: body.region, regional_cache_enabled: body.enabled, host_count: rows.length });
+  })
+
   // Drain a host for maintenance/reboot, SEAMLESSLY. Sets the host 'draining'
   // (scheduler stops placing new work) and lets the reconciler cold-migrate its
   // STOPPED sandboxes off to a compatible peer as they appear — a stopped

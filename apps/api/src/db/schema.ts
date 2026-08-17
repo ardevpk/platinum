@@ -110,6 +110,12 @@ export const cacheNodes = pgTable('cache_nodes', {
 // and configuration before returning the plaintext `ctok_…` once. Only its
 // SHA-256 hash is persisted. Registration atomically consumes the token and
 // replaces it with a node-scoped `pt_live_…` credential.
+//
+// endpoint/capacityBytes are nullable: DISCOVERY-mode minting (the normal
+// admin panel flow) defers both to plan approval, an audited action taken
+// only once the box has reported its real disks/NICs — see cacheNodes.ts's
+// POST .../plan. A token minted in legacy (both-supplied) mode still fills
+// them in at mint time and behaves exactly as before.
 export const cacheNodeBootstrapTokens = pgTable('cache_node_bootstrap_tokens', {
   id:                text('id').primaryKey(),
   tokenHash:         text('token_hash').notNull().unique('cache_node_bootstrap_tokens_token_hash_key'),
@@ -119,13 +125,47 @@ export const cacheNodeBootstrapTokens = pgTable('cache_node_bootstrap_tokens', {
   nodeId:            text('node_id').notNull(),
   label:             text('label').notNull(),
   region:            text('region').notNull(),
-  endpoint:          text('endpoint').notNull(),
-  capacityBytes:     bigint('capacity_bytes', { mode: 'number' }).notNull(),
+  endpoint:          text('endpoint'),
+  capacityBytes:     bigint('capacity_bytes', { mode: 'number' }),
   weight:            integer('weight').notNull().default(100),
   createdBy:         text('created_by').notNull(),
   expiresAt:         timestamp('expires_at', { withTimezone: true }).notNull(),
   usedAt:            timestamp('used_at', { withTimezone: true }),
   usedByCacheNodeId: text('used_by_cache_node_id'),
+  // Disk/NIC/filesystem inventory the box reported after running the
+  // installer, read-only probing only (lsblk/ip -j/findmnt style — the
+  // `filesystems` array is how "use existing storage" directory-mode plans
+  // get checked against real free space). Free-form jsonb because the shape
+  // is a UI/plan concern, not a database invariant; validated on the way in
+  // by the strict zod schema on the internal inventory route, not here.
+  inventory:            jsonb('inventory').$type<Record<string, unknown>>(),
+  inventoryReportedAt:  timestamp('inventory_reported_at', { withTimezone: true }),
+  // TCP peer address of the inventory POST, not a client-asserted field. The
+  // admin panel surfaces it next to the reported NICs; a forged inventory
+  // body is an admin-steering channel and this is the one part of it the box
+  // cannot lie about, so plan approval's endpoint check is allowed to trust
+  // it exactly where it can't trust the body.
+  inventorySourceIp:    text('inventory_source_ip'),
+  // Free-text install-progress breadcrumbs the box posts as it works through
+  // the stage list (see cacheNodes.ts). High-frequency machine channel —
+  // exempted from per-write audit the same way host heartbeats are.
+  installStage:         text('install_stage'),
+  installStageAt:       timestamp('install_stage_at', { withTimezone: true }),
+  installFailed:         boolean('install_failed').notNull().default(false),
+  // The admin-approved topology + disk plan, written atomically with
+  // endpoint/capacityBytes by POST .../plan. NULL means "awaiting a human at
+  // the admin panel"; once set it is single-use (the approval route refuses a
+  // second write) and is the only thing the box's oneshot is allowed to act
+  // on for the destructive mkfs step — see the contract's disk-preparation
+  // guards. jsonb because its shape (device by-id/serial/wwn/size/model,
+  // filesystem label — or, for "use existing storage" plans, a target_kind
+  // of 'directory' plus a mount + data_root instead of any device field)
+  // belongs to the install-script/agent-binary contract, not to a query this
+  // table needs to run. No column per target_kind: it's a discriminated
+  // union validated by PlanBody in cacheNodes.ts on the way in, not here.
+  plan:              jsonb('plan').$type<Record<string, unknown>>(),
+  planApprovedAt:    timestamp('plan_approved_at', { withTimezone: true }),
+  planApprovedBy:    text('plan_approved_by'),
   createdAt:         timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   unusedIdx: index('cache_node_bootstrap_tokens_unused_idx').on(t.expiresAt).where(sql`${t.usedAt} is null`),
@@ -287,6 +327,18 @@ export const hosts = pgTable('hosts', {
   // asserting a reader that is no longer there. Absent ⇒ 0, every register and
   // every heartbeat.
   casTrashV: integer('cas_trash_v').notNull().default(0),
+  // Regional L2 cache canary switch: does THIS host's heartbeat get real
+  // endpoints, or an empty topology? A DEDICATED COLUMN, never a
+  // `hosts.metadata` key, for the same reason proxyReachable (above) and
+  // casTrashV are: the heartbeat handler read-modify-writes metadata from a
+  // host-asserted payload every 5s (hosts.ts ~1079-1099), and that merge is
+  // upward-only — a host that happened to echo back a stale `regionalCache`
+  // key (or a hostile one that asserted it outright) would silently
+  // re-enable a node the CP had just turned off. This bit is
+  // CP-authoritative: it is set only by the admin toggle routes below, never
+  // derived from anything the host sends, so the heartbeat can gate on it
+  // without ever reading it back out of the thing it's protecting against.
+  regionalCacheEnabled: boolean('regional_cache_enabled').notNull().default(false),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   stateIdx: index('hosts_state_idx').on(t.state, t.region),

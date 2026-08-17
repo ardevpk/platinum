@@ -201,8 +201,12 @@ var (
 	// to local-only and unarchive cross-host fails fast with a clear error.
 	s3Client *s3.Client
 	// Optional disposable regional CAS tier between host-local L1 and S3.
-	// It is initialized only by the explicit PT_REGIONAL_CACHE_ENABLED flag;
-	// nil preserves the pre-L2 data path exactly.
+	// Built unconditionally at boot (see NewHostManagerFromEnv) and never
+	// nil past that point: whether it actually does anything is a
+	// per-heartbeat control-plane decision (hosts.regional_cache_enabled),
+	// not a local boot-time flag. A Manager nobody has granted anything to
+	// fails every call open to S3, so this preserves the pre-L2 data path
+	// exactly on any host the control plane hasn't turned L2 on for.
 	regionalCacheClient     *regionalcache.Manager
 	regionalCacheHTTPConfig regionalcache.Config
 
@@ -662,19 +666,48 @@ func main() {
 	tuneKSM()
 	initLaunchMode()
 	var err error
+	// Unconditional: this used to be nil unless PT_REGIONAL_CACHE_ENABLED=1,
+	// which froze the decision at boot and meant flipping the control-plane
+	// canary did nothing to an already-running host. See
+	// NewHostManagerFromEnv — a Manager with no client attached costs
+	// nothing and fails every call open to S3, so building it always is
+	// what lets hosts.regional_cache_enabled actually reach a live host.
 	regionalCacheClient, err = regionalcache.NewHostManagerFromEnv(os.Getenv)
 	if err != nil {
 		log.Fatalf("[host-agent] regional cache: invalid configuration: %v", err)
 	}
-	if regionalCacheClient != nil {
-		regionalCacheClient.SetVerifier(cas.DecodeVerifyEncodedChunk)
-		regionalCacheHTTPConfig, err = regionalcache.DynamicHTTPConfig(os.Getenv)
-		if err != nil {
-			log.Fatalf("[host-agent] regional cache: invalid dynamic transport configuration: %v", err)
-		}
-		defer regionalCacheClient.Close()
-		log.Printf("[host-agent] regional cache: enabled (signed discovery; optional static fallback; fail-open to S3)")
+	regionalCacheClient.SetVerifier(cas.DecodeVerifyEncodedChunk)
+	defer regionalCacheClient.Close()
+	// NOTE: assigns the package-level regionalCacheHTTPConfig (declared with
+	// var above) — deliberately `=`, not `:=`, so this can't silently
+	// shadow it with a function-local copy that the heartbeat loop below
+	// never sees.
+	var dynErr error
+	regionalCacheHTTPConfig, dynErr = regionalcache.DynamicHTTPConfig(os.Getenv)
+	switch {
+	case dynErr == nil:
+		// no-op
+	case regionalCacheClient.HasStaticCredentials():
+		// The legacy static path already validated these exact env vars
+		// (same files) while building its own client above; reaching here
+		// with an error would mean they changed on disk mid-boot. Either
+		// way this operator explicitly configured static regional-cache
+		// credentials, so a broken CA/cert file is their own mistake and
+		// worth failing loud over, same as it always was.
+		log.Fatalf("[host-agent] regional cache: invalid dynamic transport configuration: %v", dynErr)
+	default:
+		// No explicit legacy config on this host. PT_REGIONAL_CACHE_CA_FILE
+		// / _CLIENT_CERT_FILE / _CLIENT_KEY_FILE are only ever set when an
+		// operator means to use them — a stale path left over from a
+		// decommissioned setup (or one that predates SPKI pinning, which
+		// makes this CA pool unused for pinned endpoints anyway) must not
+		// brick a host that boots the Manager unconditionally now. Log
+		// loudly and fall back to the bare transport; discovery still
+		// works, since pinned endpoints verify by SPKI, not by this CA.
+		log.Printf("[host-agent] regional cache: dynamic transport config invalid, ignoring and using a bare transport (%v)", dynErr)
+		regionalCacheHTTPConfig = regionalcache.Config{}
 	}
+	log.Printf("[host-agent] regional cache: manager online (control-plane canary-gated discovery; optional static fallback; fail-open to S3)")
 
 	// Init S3 client for cross-host archive offload. Optional — if env vars
 	// aren't set we keep the local-only behaviour. Logged either way so
@@ -685,15 +718,16 @@ func main() {
 			log.Printf("[host-agent] s3: init failed (%v) — archive will be local-only", err)
 		} else {
 			s3Client = c
-			// Keep the optional interface genuinely nil when regional caching is
-			// disabled. Assigning a nil *Manager directly would create a non-nil
-			// interface and route the first L1 miss through a typed nil receiver.
-			var encodedChunkCache cas.EncodedChunkCache
-			if regionalCacheClient != nil {
-				encodedChunkCache = regionalCacheClient
-			}
+			// regionalCacheClient is never nil (NewHostManagerFromEnv always
+			// returns a live Manager now), and its methods are nil-receiver
+			// safe besides, so wiring it in unconditionally can't repeat the
+			// old typed-nil-interface trap (a nil *Manager assigned straight
+			// into this interface would have been non-nil as an interface
+			// value and routed every L1 miss through a nil receiver). Whether
+			// L2 does anything from here is entirely the control plane's
+			// per-heartbeat call, not this host's boot-time wiring.
 			casMat = cas.NewMaterializerWithOptions(c.Mc(), c.Bucket(), c.KeyPrefix(), cas.MaterializerOptions{
-				EncodedChunkCache: encodedChunkCache,
+				EncodedChunkCache: regionalCacheClient,
 			})
 			// Throttle the warmer when the host is genuinely busy serving
 			// real spawns. The heartbeat already polls readCPUUsedPct(); use
@@ -747,7 +781,17 @@ func main() {
 				cas.DefaultParallelism(), codec)
 		}
 	} else {
-		if regionalCacheClient != nil {
+		// regionalCacheClient now exists on every host regardless of local
+		// config, so its mere presence can no longer stand in for "an
+		// operator explicitly asked for regional cache". Only the legacy
+		// static credential path is still that explicit an ask — S3
+		// remains the only place L2 chunks would ever get materialized
+		// into, so an operator who wired up static endpoints/token without
+		// S3 configured really has made a mistake worth failing loud over.
+		// A host that has simply never touched PT_REGIONAL_CACHE_* boots
+		// fine without S3, same as always; the control plane's canary flag
+		// just never has anywhere to plug in on that host, silently.
+		if regionalCacheClient.HasStaticCredentials() {
 			log.Fatal("[host-agent] regional cache: PT_S3_* origin must be configured")
 		}
 		log.Printf("[host-agent] s3: disabled (no PT_S3_ENDPOINT/BUCKET/ACCESS_KEY) — archive is local-only; chunked templates unsupported")
@@ -1817,8 +1861,13 @@ func reapStaleVM(sandboxID string) {
 		// down the TAP and releases the IP.
 		if p := dropPending(sandboxID); p != nil {
 			log.Printf("[host-agent] reapStaleVM: %s was held for recovery retry; force-killing", sandboxID)
-			forceKillWedgedCHFromDisk(sandboxID)
-			if p.ipOct != 0 {
+			// forceKillWedgedCHFromDisk owns the address: it releases it when the
+			// VM is confirmed dead and HOLDS it when the VM outlived SIGKILL.
+			// The unconditional releaseIP that used to follow undid the hold and
+			// double-released the ordinary case.
+			if err := forceKillWedgedCHFromDisk(sandboxID); err != nil {
+				log.Printf("[host-agent] reapStaleVM: %s NOT reclaimed: %v", sandboxID, err)
+			} else if p.ipOct != 0 {
 				releaseIP(p.ipOct)
 			}
 		}
@@ -2980,7 +3029,8 @@ func handle(ctx context.Context, c hostCommand) {
 		// not retain multi-gigabyte forensic copies here — unreaped rejects
 		// would become a disk-pressure incident of their own; a quarantine
 		// dir needs its own retention reaper before it is safe to add.
-		repaired, fsckOut, ferr := fsckExt4(stagedRootfs)
+		fsck, ferr := fsckExt4(stagedRootfs)
+		repaired, fsckOut := fsck.Repaired, fsck.Output
 		if ferr != nil {
 			_ = os.RemoveAll(stageDir)
 			errMsg = fmt.Sprintf("restore_from_backup: refusing to boot a damaged rootfs: %v", ferr)
@@ -2993,19 +3043,42 @@ func handle(ctx context.Context, c hostCommand) {
 		// looked exactly like 99 validated ones. So the clean case logs, once,
 		// and only to the journal — a guard that works is not an incident.
 		//
-		// A REPAIR is different and must page. This image came back from S3 and
-		// should have been byte-identical to what was written; e2fsck exit 1/2
-		// means it was not, and journal replay does NOT produce that (measured
-		// — see fsckExt4). The boot still proceeds, because a repaired image is
-		// bootable and refusing would turn a recoverable restore into an
-		// outage. But the fact that A BACKUP CAME BACK DAMAGED is the leading
-		// indicator of 2026-08-15 and cannot be the thing we throw away: it is
-		// the only warning that arrives before the next restore of that image.
-		if repaired {
+		// A REPAIR is different and must page — but only a repair that a LIVE
+		// CAPTURE DOES NOT EXPLAIN. The original form of this branch paged on
+		// exit 1/2 alone, on the reasoning that the image came back from S3
+		// byte-identical so any correction meant damage. The measurement behind
+		// that (see fsckExt4) tested a quiesced filesystem and an fsfreeze that
+		// prep_snapshot does not actually perform; it never tested the case
+		// production runs. #596 stopped pausing the guest for a backup, so every
+		// backup is now captured from a filesystem still allocating and freeing,
+		// and ext4's lazily-maintained free-space counters come back stale in a
+		// way journal replay cannot reconcile — they are not journalled.
+		// e2fsck recomputes them and exits 1.
+		//
+		// The result on prod node-2-replacement was a gate that fired on 100% of
+		// its input: 20 alerts in 7 days across 20 DISTINCT sandboxes, ZERO
+		// clean, and every correction in the whole window was "Free blocks count
+		// wrong" or "Free inodes count wrong". An alert with no true negatives
+		// teaches its reader to ignore it, which is how the NEXT real one gets
+		// missed — and the real one is 2026-08-15, whose signature (deleted
+		// inodes, dangling directory entries, bitmap differences) lands in
+		// Structural and still pages here.
+		//
+		// The boot proceeds either way, because a corrected image is bootable and
+		// refusing would turn a recoverable restore into an outage.
+		if repaired && len(fsck.Structural) > 0 {
 			captureErr(fmt.Errorf("restore_from_backup: the restored rootfs was DAMAGED and e2fsck corrected it — "+
 				"the sandbox boots, but this backup image was not sound and the backup pipeline that produced it "+
-				"needs looking at: %s", fsckOut),
+				"needs looking at. Corrections a live capture does not explain: %s | full: %s",
+				strings.Join(fsck.Structural, " ~ "), fsckOut),
 				"restore-fsck-repaired", map[string]string{"sandbox": p.SandboxID, "host": hostID})
+		} else if repaired {
+			// Expected for a backup of a busy sandbox. Journal-only: it is the
+			// designed consequence of an unpaused backup, not an incident. It is
+			// still LOGGED, because "the gate ran and corrected bookkeeping" and
+			// "the gate did not run" must never look the same again.
+			log.Printf("[restore] %s: rootfs fsck corrected only free-space counters (live-capture artefact, "+
+				"no structural damage): %s", p.SandboxID, fsckOut)
 		} else {
 			log.Printf("[restore] %s: rootfs fsck clean", p.SandboxID)
 		}
@@ -4966,7 +5039,7 @@ func reserveIPsFromLiveCH() {
 			"a new sandbox may collide with a running one", err)
 		return
 	}
-	reserved, viaMeta, unresolved := 0, 0, 0
+	reserved, viaMAC, viaMeta, unresolved := 0, 0, 0, 0
 	for _, e := range ents {
 		if _, err := strconv.Atoi(e.Name()); err != nil {
 			continue
@@ -4982,8 +5055,20 @@ func reserveIPsFromLiveCH() {
 		}
 		_, ip := recovery.ParseCHArgvTapIP(raw)
 		if ip == "" {
-			// Resumed VM: no guest kernel cmdline, so no pt_ip. Ask the vmdir
-			// its --api-socket names.
+			// RESTORED VM: no guest kernel command line, so no pt_ip. Decode the
+			// address from the guest MAC in the very config.json CH was told to
+			// restore from. See ipFromRestoreConfig for why this is the route
+			// that actually covers this fleet.
+			if macIP := ipFromRestoreConfig(fields); macIP != "" {
+				ip = macIP
+				viaMAC++
+			}
+		}
+		if ip == "" {
+			// Last resort: a stop-meta, if this VM happens to have one. Kept
+			// because it costs nothing and covers a restore whose config.json is
+			// unreadable — but it is NOT load-bearing, and prod measured it
+			// resolving zero VMs (node-4, 2026-08-17).
 			if sid := chSandboxIDFromArgv(fields); sid != "" {
 				if metaIP := ipFromStopMeta(filepath.Join(dataRoot, "vms", sid)); metaIP != "" {
 					ip = metaIP
@@ -4993,13 +5078,13 @@ func reserveIPsFromLiveCH() {
 		}
 		oct, ok := recovery.IPOct(ip)
 		if ip == "" || !ok {
-			// Neither route produced a pool address for a hypervisor that is
-			// ALIVE. Its address is now allocatable, which is how a duplicate
-			// starts; say so rather than counting it as nothing.
+			// No route produced a pool address for a hypervisor that is ALIVE.
+			// Its address is now allocatable, which is how a duplicate starts;
+			// say so rather than counting it as nothing.
 			unresolved++
 			log.Printf("[host-agent] WARNING: live cloud-hypervisor pid %s has no resolvable guest IP "+
-				"(no pt_ip on its cmdline, no usable stop-meta) — its address stays in the free pool and "+
-				"may be handed to a second VM", e.Name())
+				"(no pt_ip on its cmdline, no guest MAC in its restore config, no usable stop-meta) — "+
+				"its address stays in the free pool and may be handed to a second VM", e.Name())
 			continue
 		}
 		ipMu.Lock()
@@ -5015,9 +5100,13 @@ func reserveIPsFromLiveCH() {
 		liveHeldIP[oct] = struct{}{}
 		ipMu.Unlock()
 	}
+	// Per-route counts, because the previous version of this line could report
+	// success while a whole CLASS of VM went unresolved: it said only how many
+	// it found. viaMAC vs viaMeta is what makes a future blind spot visible —
+	// prod's "0 resolved from stop-meta" was the tell nobody had a number for.
 	log.Printf("[host-agent] reserved %d in-use guest IP(s) from live hypervisors before recovery "+
-		"(%d resolved from stop-meta because the VM was RESUMED and has no pt_ip; %d live hypervisor(s) "+
-		"UNRESOLVED)", reserved, viaMeta, unresolved)
+		"(%d resolved from the guest MAC in a restore config because the VM was RESTORED and has no "+
+		"pt_ip; %d from stop-meta; %d live hypervisor(s) UNRESOLVED)", reserved, viaMAC, viaMeta, unresolved)
 	if unresolved > 0 {
 		captureErr(fmt.Errorf("%d live cloud-hypervisor process(es) have no resolvable guest IP after recovery; "+
 			"their addresses remain allocatable and a second VM may be handed one (duplicate guest IP: DNS "+
@@ -5038,6 +5127,77 @@ func chSandboxIDFromArgv(fields []string) string {
 				return parts[len(parts)-2]
 			}
 			return ""
+		}
+	}
+	return ""
+}
+
+// chRestoreSourceDir returns the directory a live hypervisor was restored from,
+// read from its own --restore source_url=file://<dir>[,opt=…] argument.
+//
+// It is a HOST path CH was launched with, so — unlike --cmdline — it survives
+// into a restored VM's argv. All three restore sites build it the same way:
+// pause.go (stop-snap resume), snapshot.go (restore) and snapshot.go
+// (warm-fork clone).
+func chRestoreSourceDir(fields []string) string {
+	const pfx = "source_url=file://"
+	for i, f := range fields {
+		if f != "--restore" || i+1 >= len(fields) {
+			continue
+		}
+		// The value is a comma-separated option list; source_url is one of them
+		// and the others (resume=true, memory_restore_mode=ondemand) are not
+		// always present or ordered.
+		for _, part := range strings.Split(fields[i+1], ",") {
+			if strings.HasPrefix(part, pfx) {
+				return strings.TrimPrefix(part, pfx)
+			}
+		}
+	}
+	return ""
+}
+
+// ipFromRestoreConfig returns the guest address of a RESTORED hypervisor,
+// decoded from the MAC in the CH config.json it was restored from.
+//
+// WHY THIS ROUTE AND NOT ANOTHER. A restored VM has no guest kernel command
+// line, so no pt_ip — that is what #681 correctly identified. What #681 then
+// reached for was the stop-meta, on the reasoning "no pt_ip => resumed from a
+// stop => stop-meta exists". Measured on prod node-4 the morning after it
+// shipped: 38 live hypervisors, 36 resolved from pt_ip, and stop-meta resolved
+// ZERO. The two it missed were WARM FORKS — restored at CREATE time, never
+// stopped, so no stop-snap has ever existed for them. Their jailDirs hold
+// snap/ instead. Both were live customer VMs whose addresses (10.42.1.210,
+// 10.42.1.211) sat in the free pool for eight days.
+//
+// The MAC is the piece of addressing that travels INSIDE the snapshot, so it is
+// present for every restored VM regardless of which path restored it, and
+// network.go mints it as 02:42:00:00:HI:LO for exactly this reason: "that
+// mac↔ip is recoverable on snapshot restore". The convention was designed for
+// this and had never been read back.
+//
+// Only nets whose MAC this host minted decode (guestMACToIP rejects the rest),
+// so a guest with an extra or foreign NIC cannot fabricate a reservation.
+func ipFromRestoreConfig(fields []string) string {
+	dir := chRestoreSourceDir(fields)
+	if dir == "" {
+		return ""
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil {
+		return ""
+	}
+	var cfg struct {
+		Net []struct {
+			Mac string `json:"mac"`
+		} `json:"net"`
+	}
+	if json.Unmarshal(b, &cfg) != nil {
+		return ""
+	}
+	for _, n := range cfg.Net {
+		if ip := guestMACToIP(n.Mac); ip != "" {
+			return ip
 		}
 	}
 	return ""
@@ -5418,8 +5578,22 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	if !ok {
 		return
 	}
-	killCHAndWait(v.cmd, v.jailDir)
+	survivors := killCHAndWait(v.cmd, v.jailDir)
 	killVirtiofsd(v.virtiofsdCmd)
+	if len(survivors) > 0 {
+		// A hypervisor on this jail outlived SIGKILL, so the VM is still
+		// running. For a tracked child the Wait inside killCHAndWait is proof of
+		// death and this never fires; it is the recovery-rebuilt entries
+		// (cmd == nil, which skip that Wait entirely) that used to walk straight
+		// into the teardown below and free a live VM's address and NIC.
+		//
+		// Everything past this point describes a machine that is gone: deleting
+		// its TAP, returning its address to the pool, removing its disk. Do none
+		// of it. Hold the address and report; a later teardown, or the next agent
+		// start, reclaims it once the process is actually dead.
+		holdGuestIPForSurvivingCH(sandboxID, v.ip, survivors, "teardown")
+		return
+	}
 	if v.tapName != "" {
 		teardownTAP(v.tapName)
 	}
