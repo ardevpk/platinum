@@ -677,6 +677,11 @@ func main() {
 		log.Fatalf("[host-agent] regional cache: invalid configuration: %v", err)
 	}
 	regionalCacheClient.SetVerifier(cas.DecodeVerifyEncodedChunk)
+	// The producer-deadness alarm (2026-08-21: a host missing its private-
+	// network VLAN failed 100% of fills for hours with zero alerts).
+	regionalCacheClient.SetAlertFunc(func(err error) {
+		captureErr(err, "l2-producer-dead", map[string]string{"host": hostID})
+	})
 	defer regionalCacheClient.Close()
 	// NOTE: assigns the package-level regionalCacheHTTPConfig (declared with
 	// var above) — deliberately `=`, not `:=`, so this can't silently
@@ -1052,6 +1057,10 @@ func main() {
 			// elsewhere — see archive_staging_sweep.go, which explains why an
 			// age-based cleaner here would have destroyed 16 production sandboxes.
 			archiveStagingSweep()
+			// Same leak, backup flavor: a roll's SIGKILL mid-backup skips the
+			// staging cleanup defer (prod 2026-08-21: a 27 GB clone from a roll
+			// eight days earlier). Same provably-safe-elsewhere rule.
+			backupStagingSweep()
 		}
 	}()
 	// Disk self-heal safety valve. Every 90s, if the data disk is at/over the
