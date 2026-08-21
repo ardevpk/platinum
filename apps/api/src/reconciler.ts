@@ -237,6 +237,26 @@ const LIFECYCLE_OPS_SQL = sql`('sandbox.stop','sandbox.start','sandbox.resume','
 // See reconcileStuckTransitions for the 2026-08-12 deletion this encodes.
 export const START_OPS = new Set(['sandbox.start', 'sandbox.resume', 'sandbox.resize_boot', 'sandbox.clone', 'sandbox.restore']);
 
+// A transition claim is committed before its host command is inserted.  During
+// that narrow hand-off, the latest terminal lifecycle command can still be the
+// stop that preceded the claim.  Do not use last_activity_at (guest traffic can
+// move it) or started_at (it is the actual-boot/billing anchor): this timestamp
+// is written atomically with every start-like claim and nowhere else.
+// The longest pre-command branch fetches stop-snap refs inline (45s). Keep
+// enough margin for that legitimate hand-off; anything beyond this is an
+// abandoned claim that the reconciler must recover.
+export const START_CLAIM_GRACE_MS = 90_000;
+
+export function shouldRevertStartWithoutCommand(row: {
+  state: unknown;
+  cmd_op: unknown;
+  claim_fresh: unknown;
+}): boolean {
+  const startLike = row.state === 'starting' || row.state === 'resuming';
+  return startLike && !START_OPS.has(String(row.cmd_op))
+    && row.claim_fresh !== true;
+}
+
 // ── PROOF, NOT SUSPICION ────────────────────────────────────────────────────
 // #606 ("a host going quiet must not schedule the destruction of intact customer
 // data") generalised, after 2026-08-13: automation may FREE RESOURCES on
@@ -289,19 +309,6 @@ let phantomTickCounter = 0;
 // Consecutive cycles in which EVERY pinged candidate on a host returned
 // 'guest-dead' — feeds the mass-guest-dead circuit breaker below.
 const hostAllDeadStreak = new Map<string, number>();
-
-// First cycle at which a row was seen 'starting'/'resuming' with no start
-// command in existence. See the grace window in reconcileStuckTransitions: the
-// absence has to PERSIST before it means anything, because every healthy start
-// spends time in exactly that state.
-const noStartCmdSince = new Map<string, number>();
-// Six cycles. A start claims the row at the top of the route and enqueues at the
-// bottom, with scheduling, capacity reservation and secret-policy checks in
-// between; same-org creates additionally serialise on a per-org advisory lock at
-// ~355 ms each, so a burst of twenty queues for seconds. 60 s clears all of that
-// by more than an order of magnitude while still converging a genuinely stranded
-// row inside a minute.
-const NO_START_CMD_GRACE_MS = 60_000;
 
 let started = false;
 // Last run of the 24h idempotency-key sweep (see the TTL block in cycle()).
@@ -3523,7 +3530,10 @@ export async function reapNeverUsedTemplates(): Promise<void> {
   }
 }
 
-export async function reconcileStuckTransitions(): Promise<void> {
+// Exported for the integration replay of the pre-command hand-off. Production
+// calls this unscoped; the optional id only bounds the fixture's read.
+export async function selectStuckTransitionRows(sandboxId?: string): Promise<any[]> {
+  const onlySandbox = sandboxId ? sql`AND s.id = ${sandboxId}` : sql``;
   const rows = await db.execute(sql`
     WITH latest AS (
       SELECT DISTINCT ON (sandbox_id) sandbox_id, op, status, finished_at
@@ -3533,6 +3543,8 @@ export async function reconcileStuckTransitions(): Promise<void> {
     )
     SELECT s.id, s.host_id, s.state, s.cpu, s.ram_mb, s.disk_gb, s.gpus, l.status AS cmd_status, l.op AS cmd_op,
            s.started_at, s.backup_s3_key, s.archive_s3_key, s.snap_refs_rootfs_key,
+           (s.lifecycle_claimed_at IS NOT NULL
+             AND s.lifecycle_claimed_at BETWEEN NOW() - (${START_CLAIM_GRACE_MS} || ' milliseconds')::INTERVAL AND NOW()) AS claim_fresh,
            (h.last_heartbeat IS NOT NULL AND h.last_heartbeat > NOW() - INTERVAL '90 seconds') AS host_fresh,
            (l.finished_at IS NOT NULL AND l.finished_at < NOW() - INTERVAL '3 minutes')        AS cmd_settled
       FROM ${sandboxes} s
@@ -3547,13 +3559,25 @@ export async function reconcileStuckTransitions(): Promise<void> {
        AND (s.host_id IS NULL OR EXISTS (
              SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
        AND l.status IN ${TERMINAL_STATUS_SQL}
+       ${onlySandbox}
   `) as any[];
-  // Ids seen in the no-start-command condition THIS pass. Anything in the grace
-  // map and not in here has left the condition (its command landed, or the row
-  // left the transitional states entirely) and must forget its timer, or a row
-  // that flickers through 'starting' once a minute would accumulate a stale
-  // start time and be reverted on a later, unrelated pass.
-  const sawNoStartCmd = new Set<string>();
+  return rows;
+}
+
+// Exported with the selection helper so the integration replay exercises the
+// exact production write, without running the reconciler over unrelated test
+// fixtures. true means the stale claim was reverted to stopped.
+export async function revertStaleStartWithoutCommand(row: any): Promise<boolean> {
+  if (!shouldRevertStartWithoutCommand(row)) return false;
+  const id: string = row.id;
+  const msg = `reconcile: ${row.state} with no start command in existence (latest lifecycle cmd is a ${row.cmd_status} ${row.cmd_op}) — reverted, data intact`;
+  await db.execute(sql`UPDATE ${sandboxes} SET state='stopped', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id} AND state IN ('starting','resuming')`);
+  console.log(`[reconciler] ${row.state} w/ no start cmd (last was ${row.cmd_status} ${row.cmd_op}) → stopped (data intact, no delete): ${id}`);
+  return true;
+}
+
+export async function reconcileStuckTransitions(): Promise<void> {
+  const rows = await selectStuckTransitionRows();
   for (const row of rows) {
     const id: string = row.id;
     // Freeing the resource and destroying the artifacts are two different acts,
@@ -3597,47 +3621,14 @@ export async function reconcileStuckTransitions(): Promise<void> {
     // is still alive. That drift is self-correcting (the row stays live to the
     // host, so nothing reaps it, and the next /stop or /start re-drives it) and it
     // is the cheap side of the trade this whole change is about.
-    // THE 2026-08-20 DOUBLE START. The predicate above is right — "no start
-    // command since the last lifecycle op" really does mean the enqueue never
-    // landed — but it was read at a single instant, and EVERY healthy start
-    // passes through exactly this state. The row is claimed 'starting' at the
-    // top of the route; the command is enqueued at the bottom, after scheduling,
-    // capacity reservation and the secret-policy checks. Anything sampling that
-    // gap sees a stranded row that is not stranded.
-    //
-    //   21:41:10  POST /start claims the row → 'starting'
-    //   21:41:10  this pass: latest lifecycle cmd is the DONE stop → revert to
-    //             'stopped'
-    //   21:41:10  the client's retry now passes the claim (the row is 'stopped'
-    //             again) and enqueues a SECOND sandbox.start
-    //   21:41:10  host-agent runs both: cmd_01M0GHXVEA… and cmd_01M0GHXVK6…
-    //   21:41:10  two cloud-hypervisors on one jailDir; 2173483 dies →
-    //             "CH died unexpectedly" + failed-start; 2173421 is reaped 57 s
-    //             later by sweepOrphanCH as untracked
-    //
-    // MEASURED: 21 reverts in the 7 days to 2026-08-20 (~3/day), against 44
-    // sweepOrphanCH "not tracked" kills in 14 days — the same rate, which is the
-    // fingerprint of this race rather than of genuinely lost commands.
-    //
-    // The fix is to require the absence to PERSIST. A start that is merely in
-    // flight acquires its command within milliseconds; one whose enqueue died
-    // (the 2026-08-12 read-only-backend 503) never does. Waiting a grace window
-    // separates them with no schema change and no new instant to sample, and it
-    // preserves the 08-12 fix exactly — that row still converges, one minute
-    // later instead of eight seconds later.
-    if ((row.state === 'starting' || row.state === 'resuming') && !START_OPS.has(row.cmd_op)) {
-      sawNoStartCmd.add(id);
-      const since = noStartCmdSince.get(id);
-      if (since === undefined) {
-        noStartCmdSince.set(id, Date.now());
-        continue;
-      }
-      const waited = Date.now() - since;
-      if (waited < NO_START_CMD_GRACE_MS) continue;
-      const msg = `reconcile: ${row.state} with no start command in existence for ${Math.round(waited / 1000)}s (latest lifecycle cmd is a ${row.cmd_status} ${row.cmd_op}) — reverted, data intact`;
-      await db.execute(sql`UPDATE ${sandboxes} SET state='stopped', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id} AND state IN ('starting','resuming')`);
-      console.log(`[reconciler] ${row.state} w/ no start cmd for ${Math.round(waited / 1000)}s (last was ${row.cmd_status} ${row.cmd_op}) → stopped (data intact, no delete): ${id}`);
-      noStartCmdSince.delete(id);
+    // A start claim is intentionally made before capacity reservation and enqueue,
+    // so concurrent callers cannot both enter that expensive path.  The latest
+    // terminal command can still be an old stop during that short hand-off. Do
+    // not reopen a fresh claim: doing so admitted a second /start in production,
+    // and its CH then died on the first VM's rootfs lock. Enqueue failures roll
+    // the claim back themselves; this is only a bounded backstop for a genuinely
+    // abandoned claim.
+    if (await revertStaleStartWithoutCommand(row)) {
       continue;
     }
     // A FAILED start/resume command is AUTHORITATIVE: the boot didn't succeed, so
@@ -3730,12 +3721,6 @@ export async function reconcileStuckTransitions(): Promise<void> {
         console.log(`[reconciler] stuck ${row.state} (guest dead) → failed-start: ${id}`);
       }
     }
-  }
-  // Forget every timer whose row is no longer in the condition. Bounds the map
-  // to rows currently mid-start and stops a stale start time from surviving into
-  // a later, unrelated pass.
-  for (const id of noStartCmdSince.keys()) {
-    if (!sawNoStartCmd.has(id)) noStartCmdSince.delete(id);
   }
 }
 

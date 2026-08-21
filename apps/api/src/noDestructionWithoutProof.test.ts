@@ -55,25 +55,22 @@ describe('the stuck-starting predicate', () => {
   test('the START_OPS gate runs BEFORE the ping and before the failed-cmd reap', () => {
     // Mutant: move the gate below the destructive branches, where it can no
     // longer stop them. It has to be the FIRST thing the loop decides.
+    const selector = bodyOf(RECONCILER, 'export function shouldRevertStartWithoutCommand');
     const fn = bodyOf(RECONCILER, 'export async function reconcileStuckTransitions');
-    const gate = fn.indexOf('!START_OPS.has(row.cmd_op)');
+    const gate = selector.indexOf('!START_OPS.has(String(row.cmd_op))');
+    const revert = fn.indexOf('await revertStaleStartWithoutCommand(row)');
     const failedReap = fn.indexOf("row.cmd_status !== 'done'");
     const ping = fn.indexOf('pingInvm(');
     expect(gate, 'the driving cmd must be checked against START_OPS').toBeGreaterThan(-1);
-    expect(gate).toBeLessThan(failedReap);
-    expect(gate).toBeLessThan(ping);
+    expect(revert, 'the reconciler must run the no-start-command revert').toBeGreaterThan(-1);
+    expect(revert).toBeLessThan(failedReap);
+    expect(revert).toBeLessThan(ping);
   });
 
   test('the gate reverts to stopped — it does not mark failed-start or delete', () => {
     // Mutant: converge the no-start-command case to 'failed-start' instead. That
     // reads as a tidy-up and re-arms the 24 h TTL plus the host's stale reap.
-    const fn = bodyOf(RECONCILER, 'export async function reconcileStuckTransitions');
-    const gate = fn.indexOf('!START_OPS.has(row.cmd_op)');
-    // To the branch's own closing brace (4-space indent inside the for loop) —
-    // NOT to the first `continue;`, which since the 2026-08-20 grace window is
-    // the early return that waits for a start command to appear, and would clip
-    // the slice before it reaches the UPDATE this test is about.
-    const branch = fn.slice(gate, gate + fn.slice(gate).indexOf('\n    }\n'));
+    const branch = bodyOf(RECONCILER, 'export async function revertStaleStartWithoutCommand');
     expect(branch).toContain("state='stopped'");
     expect(branch).not.toContain('failed-start');
     expect(branch).not.toContain('sandbox.delete');
