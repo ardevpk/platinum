@@ -237,6 +237,26 @@ const LIFECYCLE_OPS_SQL = sql`('sandbox.stop','sandbox.start','sandbox.resume','
 // See reconcileStuckTransitions for the 2026-08-12 deletion this encodes.
 export const START_OPS = new Set(['sandbox.start', 'sandbox.resume', 'sandbox.resize_boot', 'sandbox.clone', 'sandbox.restore']);
 
+// A transition claim is committed before its host command is inserted.  During
+// that narrow hand-off, the latest terminal lifecycle command can still be the
+// stop that preceded the claim.  Do not use last_activity_at (guest traffic can
+// move it) or started_at (it is the actual-boot/billing anchor): this timestamp
+// is written atomically with every start-like claim and nowhere else.
+// The longest pre-command branch fetches stop-snap refs inline (45s). Keep
+// enough margin for that legitimate hand-off; anything beyond this is an
+// abandoned claim that the reconciler must recover.
+export const START_CLAIM_GRACE_MS = 90_000;
+
+export function shouldRevertStartWithoutCommand(row: {
+  state: unknown;
+  cmd_op: unknown;
+  claim_fresh: unknown;
+}): boolean {
+  const startLike = row.state === 'starting' || row.state === 'resuming';
+  return startLike && !START_OPS.has(String(row.cmd_op))
+    && row.claim_fresh !== true;
+}
+
 // ── PROOF, NOT SUSPICION ────────────────────────────────────────────────────
 // #606 ("a host going quiet must not schedule the destruction of intact customer
 // data") generalised, after 2026-08-13: automation may FREE RESOURCES on
@@ -3510,7 +3530,10 @@ export async function reapNeverUsedTemplates(): Promise<void> {
   }
 }
 
-export async function reconcileStuckTransitions(): Promise<void> {
+// Exported for the integration replay of the pre-command hand-off. Production
+// calls this unscoped; the optional id only bounds the fixture's read.
+export async function selectStuckTransitionRows(sandboxId?: string): Promise<any[]> {
+  const onlySandbox = sandboxId ? sql`AND s.id = ${sandboxId}` : sql``;
   const rows = await db.execute(sql`
     WITH latest AS (
       SELECT DISTINCT ON (sandbox_id) sandbox_id, op, status, finished_at
@@ -3520,6 +3543,8 @@ export async function reconcileStuckTransitions(): Promise<void> {
     )
     SELECT s.id, s.host_id, s.state, s.cpu, s.ram_mb, s.disk_gb, s.gpus, l.status AS cmd_status, l.op AS cmd_op,
            s.started_at, s.backup_s3_key, s.archive_s3_key, s.snap_refs_rootfs_key,
+           (s.lifecycle_claimed_at IS NOT NULL
+             AND s.lifecycle_claimed_at BETWEEN NOW() - (${START_CLAIM_GRACE_MS} || ' milliseconds')::INTERVAL AND NOW()) AS claim_fresh,
            (h.last_heartbeat IS NOT NULL AND h.last_heartbeat > NOW() - INTERVAL '90 seconds') AS host_fresh,
            (l.finished_at IS NOT NULL AND l.finished_at < NOW() - INTERVAL '3 minutes')        AS cmd_settled
       FROM ${sandboxes} s
@@ -3534,7 +3559,25 @@ export async function reconcileStuckTransitions(): Promise<void> {
        AND (s.host_id IS NULL OR EXISTS (
              SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
        AND l.status IN ${TERMINAL_STATUS_SQL}
+       ${onlySandbox}
   `) as any[];
+  return rows;
+}
+
+// Exported with the selection helper so the integration replay exercises the
+// exact production write, without running the reconciler over unrelated test
+// fixtures. true means the stale claim was reverted to stopped.
+export async function revertStaleStartWithoutCommand(row: any): Promise<boolean> {
+  if (!shouldRevertStartWithoutCommand(row)) return false;
+  const id: string = row.id;
+  const msg = `reconcile: ${row.state} with no start command in existence (latest lifecycle cmd is a ${row.cmd_status} ${row.cmd_op}) — reverted, data intact`;
+  await db.execute(sql`UPDATE ${sandboxes} SET state='stopped', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id} AND state IN ('starting','resuming')`);
+  console.log(`[reconciler] ${row.state} w/ no start cmd (last was ${row.cmd_status} ${row.cmd_op}) → stopped (data intact, no delete): ${id}`);
+  return true;
+}
+
+export async function reconcileStuckTransitions(): Promise<void> {
+  const rows = await selectStuckTransitionRows();
   for (const row of rows) {
     const id: string = row.id;
     // Freeing the resource and destroying the artifacts are two different acts,
@@ -3578,10 +3621,14 @@ export async function reconcileStuckTransitions(): Promise<void> {
     // is still alive. That drift is self-correcting (the row stays live to the
     // host, so nothing reaps it, and the next /stop or /start re-drives it) and it
     // is the cheap side of the trade this whole change is about.
-    if ((row.state === 'starting' || row.state === 'resuming') && !START_OPS.has(row.cmd_op)) {
-      const msg = `reconcile: ${row.state} with no start command in existence (latest lifecycle cmd is a ${row.cmd_status} ${row.cmd_op}) — reverted, data intact`;
-      await db.execute(sql`UPDATE ${sandboxes} SET state='stopped', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id} AND state IN ('starting','resuming')`);
-      console.log(`[reconciler] ${row.state} w/ no start cmd (last was ${row.cmd_status} ${row.cmd_op}) → stopped (data intact, no delete): ${id}`);
+    // A start claim is intentionally made before capacity reservation and enqueue,
+    // so concurrent callers cannot both enter that expensive path.  The latest
+    // terminal command can still be an old stop during that short hand-off. Do
+    // not reopen a fresh claim: doing so admitted a second /start in production,
+    // and its CH then died on the first VM's rootfs lock. Enqueue failures roll
+    // the claim back themselves; this is only a bounded backstop for a genuinely
+    // abandoned claim.
+    if (await revertStaleStartWithoutCommand(row)) {
       continue;
     }
     // A FAILED start/resume command is AUTHORITATIVE: the boot didn't succeed, so
