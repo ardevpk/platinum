@@ -1039,7 +1039,20 @@ func main() {
 			// swept chunk just re-fetches on the next materialize/resume — never
 			// data loss. casGC is fail-closed (aborts if it can't enumerate the
 			// live set) + skips chunks <24h old; see gc.go.
-			if s3Client != nil && time.Since(lastCasGC) > 24*time.Hour {
+			//
+			// Every 6h, not daily. The chunk store's INFLOW is generational:
+			// each stop-snapshot uploads a mostly-unique memory manifest and
+			// orphans its predecessor's chunks minutes-to-hours later, at
+			// 60-100 GB/h on a busy day (2026-08-22: ams-1 added 1.6M chunks /
+			// ~1.5 TB in ONE day). With a DAILY sweep, dead-but-uncollected
+			// inventory is a full day of churn on top of the 24h fresh-skip —
+			// measured 2-4 TB standing dead against a 6.9 TB disk, marching
+			// the host into the 85% pressure valve on cache weight the GC
+			// would happily have freed. The sweep itself costs ~30-40s, so
+			// running it 4x/day trims the standing inventory by up to 18h of
+			// churn for negligible cost. The fresh-skip stays 24h — cadence
+			// decides how soon ELIGIBLE chunks are collected, not eligibility.
+			if s3Client != nil && time.Since(lastCasGC) > 6*time.Hour {
 				lastCasGC = time.Now()
 				if err := casGC(false); err != nil {
 					log.Printf("[cas-gc] periodic run failed (retries next cycle): %v", err)
@@ -2430,6 +2443,16 @@ func handle(ctx context.Context, c hostCommand) {
 			VsockCid  uint32 `json:"vsockCid"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		// Refuse before *any* destructive side effect. stopVM tears down a live
+		// VM and can remove its jaildir, so checking only before the final
+		// RemoveAll still lets delete interrupt a concurrent backup/create.
+		// Leaving the tombstoned directory for a retry/reaper is recoverable;
+		// tearing it out from under active work is not.
+		if sandboxBusyElsewhere(p.SandboxID) {
+			errMsg = fmt.Sprintf("sandbox.delete deferred: another command is still executing on %s "+
+				"— refusing to remove its on-disk state underneath a live operation", p.SandboxID)
+			break
+		}
 		stopVM(p.SandboxID)
 		// stopVM → teardownVM(keepDisk=false) removes vms/<id> ONLY when the VM
 		// is still in the in-memory `vms` map. A STOPPED sandbox isn't in the map
@@ -2457,17 +2480,6 @@ func handle(ctx context.Context, c hostCommand) {
 		//             -> this line removes vms/<id>/ underneath the running clone
 		//   12:29:17  the live clone reads vms/<id>/snap/config.json -> gone
 		//
-		// Refuse while another command holds the sandbox. Redelivery is
-		// at-least-once so the CP simply retries, and if every attempt is
-		// exhausted the jaildir reaper collects it anyway (a row with deleted_at
-		// older than 30 min is in reapDisk). Leaving a directory behind for a
-		// few minutes is recoverable; deleting one out from under a live
-		// operation is not.
-		if sandboxBusyElsewhere(p.SandboxID) {
-			errMsg = fmt.Sprintf("sandbox.delete deferred: another command is still executing on %s "+
-				"— refusing to remove its on-disk state underneath a live operation", p.SandboxID)
-			break
-		}
 		if p.SandboxID != "" && !strings.ContainsAny(p.SandboxID, "/\\") {
 			removeSandboxLocalArtifacts(p.SandboxID)
 		}
