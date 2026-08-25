@@ -1,0 +1,260 @@
+import { describe, expect, test } from 'bun:test';
+import {
+  SharedVolumePathError,
+  SharedVolumeStorage,
+  sharedVolumeDataPrefix,
+  sharedVolumeObjectKey,
+  sharedVolumeS3Cfg,
+  validateRelativePath,
+} from './sharedVolumeStorage';
+
+const cfg = {
+  bucket: 'shared-volumes', endpoint: 'http://127.0.0.1:9000', region: 'us-east-1',
+  access: 'a', secret: 'b', prefix: 'dev/shared',
+};
+
+describe('Shared Volume S3 namespace', () => {
+  test('uses the stable volume id rather than its editable name', () => {
+    expect(sharedVolumeDataPrefix(cfg, 'org_alice', 'vol_01ABC')).toBe('dev/shared/orgs/org_alice/volumes/vol_01ABC/data');
+    expect(sharedVolumeObjectKey(cfg, 'org_alice', 'vol_01ABC', 'users/alice/readme.md'))
+      .toBe('dev/shared/orgs/org_alice/volumes/vol_01ABC/data/users/alice/readme.md');
+  });
+
+  test('configuration is dedicated to PT_VOLUME_S3 and leaves CAS settings irrelevant', () => {
+    const fromEnv = sharedVolumeS3Cfg({
+      PT_S3_BUCKET: 'cas-must-not-be-read',
+      PT_S3_ENDPOINT: 'cas.example',
+      PT_VOLUME_S3_BUCKET: 'volume-bucket',
+      PT_VOLUME_S3_ENDPOINT: 'http://minio.local:9000',
+      PT_VOLUME_S3_REGION: 'us-east-1',
+      PT_VOLUME_S3_ACCESS_KEY: 'a',
+      PT_VOLUME_S3_SECRET_KEY: 'b',
+      PT_VOLUME_S3_PREFIX: '/isolated/prefix/',
+    });
+    expect(fromEnv).toMatchObject({ bucket: 'volume-bucket', endpoint: 'http://minio.local:9000', prefix: 'isolated/prefix' });
+  });
+
+  test('requires a nonempty namespace and refuses overlap with CAS in a shared bucket', () => {
+    const base = {
+      PT_VOLUME_S3_BUCKET: 'one-bucket',
+      PT_VOLUME_S3_ENDPOINT: 'http://minio.local:9000',
+      PT_VOLUME_S3_REGION: 'us-east-1',
+      PT_VOLUME_S3_ACCESS_KEY: 'a',
+      PT_VOLUME_S3_SECRET_KEY: 'b',
+      PT_S3_BUCKET: 'one-bucket',
+      PT_S3_PREFIX: 'local',
+    };
+    expect(sharedVolumeS3Cfg(base)).toBeNull();
+    expect(sharedVolumeS3Cfg({ ...base, PT_VOLUME_S3_PREFIX: 'local/volumes' })).toBeNull();
+    expect(sharedVolumeS3Cfg({ ...base, PT_VOLUME_S3_PREFIX: '///' })).toBeNull();
+    expect(sharedVolumeS3Cfg({ ...base, PT_S3_PREFIX: '', PT_VOLUME_S3_PREFIX: 'shared-volumes' })).toBeNull();
+    expect(sharedVolumeS3Cfg({ ...base, PT_VOLUME_S3_PREFIX: 'shared-volumes' }))
+      .toMatchObject({ prefix: 'shared-volumes' });
+  });
+
+  test('requires an explicit signing region so direct APIs match the host mount plane', () => {
+    expect(sharedVolumeS3Cfg({
+      PT_VOLUME_S3_BUCKET: 'volume-bucket',
+      PT_VOLUME_S3_ENDPOINT: 'http://minio.local:9000',
+      PT_VOLUME_S3_ACCESS_KEY: 'a',
+      PT_VOLUME_S3_SECRET_KEY: 'b',
+      PT_VOLUME_S3_PREFIX: 'isolated',
+    })).toBeNull();
+  });
+});
+
+describe('Shared Volume path confinement', () => {
+  for (const value of [
+    '', '/etc/passwd', '../escape', 'a/../escape', './escape', 'a//b', 'a/',
+    'a\\b', 'a%2fb', '%2e%2e/escape', 'a\0b', 'a/.platinum-dir', 'bad\uFFFDname',
+    'bad\uD800name', 'bad\uDC00name',
+  ]) {
+    test(`rejects ${JSON.stringify(value)}`, () => {
+      expect(() => validateRelativePath(value)).toThrow(SharedVolumePathError);
+    });
+  }
+
+  test('allows root only when the operation explicitly permits it', () => {
+    expect(validateRelativePath('', { allowEmpty: true })).toBe('');
+  });
+
+  test('allows normalized Unicode without silently changing it', () => {
+    expect(validateRelativePath('datasets/東京/µ.txt')).toBe('datasets/東京/µ.txt');
+    expect(() => validateRelativePath('cafe\u0301.txt')).toThrow('non-normalized Unicode');
+  });
+});
+
+describe('Shared Volume destructive reaping', () => {
+  test('rechecks the namespace and deletes only one bounded page', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    const root = 'dev/shared/orgs/org_alice/volumes/vol_01ABC/data/';
+    const removed: string[] = [];
+    // Exercise the reaper boundary without an S3 server. The list response is
+    // intentionally hostile: a non-conforming endpoint must never turn its
+    // foreign key into a delete merely because it was returned for our prefix.
+    (storage as any).listRecursive = async () => ({
+      keys: [`${root}safe.txt`, 'dev/shared/orgs/org_bob/volumes/vol_other/data/nope.txt'],
+      nextCursor: 'more',
+    });
+    (storage as any).client = { file: (key: string) => ({ delete: async () => { removed.push(key); } }) };
+
+    await expect(storage.removeDataPage(2)).resolves.toEqual({ deleted: 1, remaining: true });
+    expect(removed).toEqual([`${root}safe.txt`]);
+  });
+
+  test('volume deletion includes snapshot generations but cannot cross into a sibling volume', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    const prefix = 'dev/shared/orgs/org_alice/volumes/vol_01ABC/';
+    const removed: string[] = [];
+    (storage as any).listRecursive = async () => ({
+      keys: [`${prefix}data/a`, `${prefix}snapshots/vsnap_01ABCDEF/manifest.json`, 'dev/shared/orgs/org_alice/volumes/vol_other/data/nope'],
+      nextCursor: undefined,
+    });
+    (storage as any).client = { file: (key: string) => ({ delete: async () => { removed.push(key); } }) };
+
+    await expect(storage.removeVolumePage(10)).resolves.toEqual({ deleted: 2, remaining: false });
+    expect(removed.sort()).toEqual([`${prefix}data/a`, `${prefix}snapshots/vsnap_01ABCDEF/manifest.json`]);
+  });
+
+  test('directory deletion stays prefix-confined and deletes each page concurrently', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    const prefix = 'dev/shared/orgs/org_alice/volumes/vol_01ABC/data/datasets/';
+    const removed: string[] = [];
+    (storage as any).listRecursive = async () => ({
+      keys: [`${prefix}a`, 'dev/shared/orgs/org_bob/volumes/vol_other/data/nope', `${prefix}b`],
+      nextCursor: undefined,
+    });
+    (storage as any).client = { file: (key: string) => ({ delete: async () => { removed.push(key); } }) };
+
+    await expect(storage.removeDirectory('datasets')).resolves.toBe(2);
+    expect(removed.sort()).toEqual([`${prefix}a`, `${prefix}b`]);
+  });
+
+  test('directory deletion restarts listing after each destructive page', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    const prefix = 'dev/shared/orgs/org_alice/volumes/vol_01ABC/data/datasets/';
+    const cursors: Array<string | undefined> = [];
+    let page = 0;
+    (storage as any).listRecursive = async (_prefix: string, cursor?: string) => {
+      cursors.push(cursor);
+      page += 1;
+      return { keys: [`${prefix}${page}`], nextCursor: page === 1 ? 'invalid-after-delete' : undefined };
+    };
+    (storage as any).client = { file: () => ({ delete: async () => {} }) };
+
+    await expect(storage.removeDirectory('datasets')).resolves.toBe(2);
+    expect(cursors).toEqual([undefined, undefined]);
+  });
+
+  test('list hides the internal marker when listing inside an empty directory', () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    const prefix = 'dev/shared/orgs/org_alice/volumes/vol_01ABC/data/empty/';
+    const xml = `<ListBucketResult><Contents><Key>${prefix}.platinum-dir</Key><Size>0</Size></Contents></ListBucketResult>`;
+    expect((storage as any).parseList(xml, prefix)).toEqual({ entries: [], nextCursor: undefined });
+  });
+
+  test('stat resolves an empty-directory marker without exposing its object key', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    const markerKey = 'dev/shared/orgs/org_alice/volumes/vol_01ABC/data/empty/.platinum-dir';
+    (storage as any).client = { file: (key: string) => ({
+      exists: async () => key === markerKey,
+      stat: async () => ({ size: 0, type: 'application/x-platinum-directory', etag: 'marker', lastModified: new Date('2026-08-24T00:00:00Z') }),
+    }) };
+    await expect(storage.stat('empty')).resolves.toMatchObject({ size: 0, type: 'directory' });
+  });
+});
+
+describe('Shared Volume streaming upload accounting', () => {
+  test('reports authoritative object size when Bun returns zero for a streamed Response', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    let writes = 0;
+    (storage as any).client = { file: () => ({
+      write: async () => { writes += 1; return 0; },
+      stat: async () => ({ size: 17 }),
+    }) };
+
+    await expect(storage.put('hello.txt', new Response('shared-volume-e2e'))).resolves.toBe(17);
+    expect(writes).toBe(1);
+  });
+
+  test('staged uploads use an isolated global namespace and stale cleanup stays confined', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    const prefix = 'dev/shared/uploads/';
+    const removed: string[] = [];
+    let page = 0;
+    (storage as any).listRecursive = async (_prefix: string, cursor?: string) => {
+      page += 1;
+      expect(_prefix).toBe(prefix);
+      expect(cursor).toBeUndefined();
+      return {
+        entries: page === 1 ? [
+          { key: `${prefix}vup_OLD/orgs/org_alice/volumes/vol_01ABC`, size: 5, lastModified: '2020-01-01T00:00:00Z' },
+          { key: 'dev/shared/orgs/org_alice/volumes/vol_01ABC/data/never-delete', size: 5, lastModified: '2020-01-01T00:00:00Z' },
+        ] : [],
+        keys: [],
+        nextCursor: page === 1 ? 'invalid-after-delete' : undefined,
+      };
+    };
+    (storage as any).client = { file: (key: string) => ({ delete: async () => { removed.push(key); } }) };
+    await storage.reapStaleUploads(new Date('2021-01-01T00:00:00Z'), 2, 100);
+    expect(removed).toEqual([`${prefix}vup_OLD/orgs/org_alice/volumes/vol_01ABC`]);
+  });
+});
+
+describe('Shared Volume immutable snapshot namespace', () => {
+  test('keeps generations beside data under the stable volume id, never under a mutable name', () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    expect(storage.snapshotPrefix('vsnap_01ABCDEF')).toBe('dev/shared/orgs/org_alice/volumes/vol_01ABC/snapshots/vsnap_01ABCDEF');
+    expect(storage.snapshotManifestKey('vsnap_01ABCDEF')).toBe('dev/shared/orgs/org_alice/volumes/vol_01ABC/snapshots/vsnap_01ABCDEF/manifest.json');
+    expect(() => storage.snapshotPrefix('../bad')).toThrow(SharedVolumePathError);
+  });
+
+  test('refuses an incomplete generation before deleting live data', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    const snapshotId = 'vsnap_01ABCDEF';
+    const sourcePrefix = `${storage.snapshotPrefix(snapshotId)}/data/`;
+    let deleted = false;
+    (storage as any).client = { file: (key: string) => ({
+      exists: async () => key.endsWith('/manifest.json'),
+      json: async () => ({
+        version: 2, snapshot_id: snapshotId, created_at: new Date().toISOString(),
+        source_prefix: 'ignored', object_count: 2, size_bytes: 9,
+        objects: [
+          { path: 'a.txt', size: 4, etag: 'one' },
+          { path: 'missing.txt', size: 5, etag: 'two' },
+        ],
+      }),
+    }) };
+    (storage as any).listAllRecursive = async (prefix: string) => prefix === sourcePrefix
+      ? [{ key: `${sourcePrefix}a.txt`, size: 4, etag: 'one' }]
+      : [];
+    (storage as any).removeDataPage = async () => { deleted = true; return { deleted: 0, remaining: false }; };
+
+    await expect(storage.restoreSnapshotGeneration(snapshotId)).rejects.toThrow('incomplete or has changed');
+    expect(deleted).toBe(false);
+  });
+
+  test('lost operation ownership stops restore before destructive replacement', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    const snapshotId = 'vsnap_01ABCDEF';
+    const sourcePrefix = `${storage.snapshotPrefix(snapshotId)}/data/`;
+    let removed = false;
+    (storage as any).client = { file: () => ({
+      exists: async () => true,
+      json: async () => ({
+        version: 2, snapshot_id: snapshotId, created_at: new Date().toISOString(),
+        source_prefix: 'ignored', object_count: 1, size_bytes: 4,
+        objects: [{ path: 'a.txt', size: 4, etag: 'one' }],
+      }),
+    }) };
+    (storage as any).listAllRecursive = async (prefix: string) => prefix === sourcePrefix
+      ? [{ key: `${sourcePrefix}a.txt`, size: 4, etag: 'one' }]
+      : [];
+    (storage as any).removeDataPageGuarded = async () => { removed = true; return { deleted: 0, remaining: false }; };
+
+    await expect(storage.restoreSnapshotGeneration(snapshotId, async () => {
+      throw new Error('snapshot operation ownership changed');
+    })).rejects.toThrow('ownership changed');
+    expect(removed).toBe(false);
+  });
+});

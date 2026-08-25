@@ -62,7 +62,7 @@ need_root
 REPO_DIR="${PT_REPO:-/opt/platinum}"
 [ -d "$REPO_DIR/hosts/host-agent" ] || { echo "repo not at $REPO_DIR — rsync it first"; exit 1; }
 
-log "1/7 apt deps (go, virtiofsd, nft, qemu, podman, zstd, build deps)"
+log "1/7 apt deps (go, virtiofsd, fuse3, rclone, nft, qemu, podman, zstd, build deps)"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 KREL="$(uname -r)"
@@ -76,7 +76,7 @@ KREL="$(uname -r)"
 # the CH fork) fails "could not find netavark" and the build can't fetch crates.
 # List them explicitly so the CH build works on a truly fresh host.
 apt-get install -y -q --no-install-recommends \
-  golang-1.22 virtiofsd nftables qemu-utils podman netavark aardvark-dns zstd \
+  golang-1.22 virtiofsd fuse3 rclone nftables qemu-utils podman netavark aardvark-dns zstd \
   "linux-modules-$KREL" "linux-modules-extra-$KREL" \
   e2fsprogs xfsprogs xfsdump bridge-utils iproute2 jq \
   build-essential ca-certificates curl unzip 2>&1 | tail -3
@@ -84,6 +84,49 @@ apt-get install -y -q --no-install-recommends \
 ln -sf /usr/libexec/virtiofsd /usr/local/bin/virtiofsd 2>/dev/null || true
 go version
 virtiofsd --version | head -1
+
+# Ubuntu 24.04 confines the setuid fusermount3 helper with AppArmor.  Its stock
+# profile permits FUSE mounts below $HOME, /mnt, /media and /tmp only; Platinum's
+# Shared Volume mount boundary lives below DATA_ROOT.  Without this narrow rule
+# rclone starts and its loopback RC endpoint comes up, but every attachment then
+# fails `fusermount: mount failed: Permission denied` while the host still reports
+# ready.  Extend the package profile through its supported local include, keeping
+# any operator-owned rules outside our managed markers intact.
+DATA_ROOT="${DATA_ROOT:-/var/platinum/data}"
+case "$DATA_ROOT" in
+  /*) ;;
+  *) echo "FATAL: DATA_ROOT must be absolute for the fusermount3 AppArmor rule" >&2; exit 1 ;;
+esac
+if [[ ! "$DATA_ROOT" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+  echo "FATAL: DATA_ROOT contains characters unsafe for an AppArmor path rule" >&2
+  exit 1
+fi
+case "$DATA_ROOT/" in
+  *'//'*|*'/../'*|*'/./'*)
+    echo "FATAL: DATA_ROOT contains an AppArmor-unsafe path segment" >&2; exit 1 ;;
+esac
+if [ -f /etc/apparmor.d/fusermount3 ] && command -v apparmor_parser >/dev/null 2>&1; then
+  install -d -m 0755 /etc/apparmor.d/local
+  FUSE_LOCAL=/etc/apparmor.d/local/fusermount3
+  FUSE_TMP=$(mktemp)
+  if [ -f "$FUSE_LOCAL" ]; then
+    awk '
+      $0 == "# BEGIN PLATINUM SHARED VOLUMES" { managed=1; next }
+      $0 == "# END PLATINUM SHARED VOLUMES" { managed=0; next }
+      !managed { print }
+    ' "$FUSE_LOCAL" > "$FUSE_TMP"
+  fi
+  cat >> "$FUSE_TMP" <<EOF
+# BEGIN PLATINUM SHARED VOLUMES
+# Managed by host-install.sh. Scope is the per-attachment rclone boundary only.
+mount fstype=@{fuse_types} options=(nosuid,nodev) options in (ro,rw,noatime,dirsync,nodiratime,noexec,sync) -> ${DATA_ROOT}/shared-volumes/attachments/**/mount/,
+umount ${DATA_ROOT}/shared-volumes/attachments/**/mount/,
+# END PLATINUM SHARED VOLUMES
+EOF
+  install -m 0644 "$FUSE_TMP" "$FUSE_LOCAL"
+  rm -f "$FUSE_TMP"
+  apparmor_parser -r /etc/apparmor.d/fusermount3
+fi
 
 # Ubuntu ships /etc/containers/registries.conf with unqualified-search-registries
 # COMMENTED OUT, so podman refuses to resolve short image names and a Dockerfile
@@ -276,6 +319,32 @@ PROVIDER_REGION=$PROVIDER_REGION
 PROVIDER_ID=$PROVIDER_ID
 PT_L2_ISOLATION=enforce
 HOSTENV
+
+# Shared Volumes use an independent object-store plane. Preserve the all-or-
+# nothing contract: a partially configured host must fail attachment explicitly
+# rather than mounting a namespace derived from a mixture of old/new values.
+# Values are written only to the root-owned EnvironmentFile and never echoed.
+VOLUME_S3_KEYS=(
+  PT_VOLUME_S3_ENDPOINT PT_VOLUME_S3_REGION PT_VOLUME_S3_BUCKET
+  PT_VOLUME_S3_PREFIX PT_VOLUME_S3_ACCESS_KEY PT_VOLUME_S3_SECRET_KEY
+)
+volume_s3_set=0
+for key in "${VOLUME_S3_KEYS[@]}"; do
+  [ -n "${!key:-}" ] && volume_s3_set=$((volume_s3_set + 1))
+done
+if [ "$volume_s3_set" -ne 0 ] && [ "$volume_s3_set" -ne "${#VOLUME_S3_KEYS[@]}" ]; then
+  echo "FATAL: PT_VOLUME_S3_* must be supplied as a complete six-value set" >&2
+  exit 1
+fi
+if [ "$volume_s3_set" -gt 0 ]; then
+  for key in "${VOLUME_S3_KEYS[@]}"; do
+    value="${!key}"
+    case "$value" in
+      *$'\n'*|*$'\r'*) echo "FATAL: $key contains an unsafe control character" >&2; exit 1 ;;
+    esac
+    printf '%s=%s\n' "$key" "$value" >> /etc/platinum/host.env
+  done
+fi
 # Private-network IP (optional). Reported on register; the CP prefers it for the
 # :18048 control-plane RPC (lower latency, no public egress, isolated). Empty = the
 # CP uses the public IP. For a private-net host, also point CONTROL_PLANE_URL at the
