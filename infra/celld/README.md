@@ -317,59 +317,76 @@ measured for host loss. The sandbox comes back and reads what reached the
 bucket; writes that were fleet-acked but not yet in object storage are gone,
 exactly as before.
 
-## The durable-object harness, and why it cannot run on dev yet
+## The durable-object harness — all four proven on dev
 
 `test/harness-durable-object.sh` drives the shape a real consumer needs, which
-is not what the rest of this directory tests. Everything else here exercises
-celld's STORAGE and PEERING. The consumer is a pi-worker session
+is not what the rest of this directory tests. Everything else exercises celld's
+STORAGE and PEERING. The consumer is a pi-worker session
 (`kortix-ai/suna@pi-worker`, `apps/kortix-worker`): a durable transcript per
 session, resumable, served over HTTP, with no filesystem of its own. That is a
 Durable Object, which is what a cell is.
 
-Four things, in the order they build on each other:
+Run against Development 2026-08-30, real cells on `em-hungry-lewin`:
 
-| | |
-|---|---|
-| a | inbound HTTP reaches the cell (preview URL → CP `sandboxProxy` → host edge-proxy → guest:8080) |
-| b | DO state survives ACROSS REQUESTS through that path |
-| c | DO state survives a sandbox STOP then START — **session resume** |
-| d | the cell can make an OUTBOUND call (an LLM gateway, for pi) |
+| | | result |
+|---|---|---|
+| a | inbound HTTP reaches the cell | **200 `{"n":0}`** |
+| b | DO state survives ACROSS REQUESTS | **0 → 3, and 3 → 6, 6 → 9** |
+| c | DO state survives STOP then START | **n=9 preserved** (`stoppedAt 17:41:30`, `startedAt 17:42:02`) |
+| d | the cell can call OUT | **`{"ok":true,"status":200,"ms":49}`** to example.com, 114 ms to api-dev |
 
-(c) is the one that matters: it is "a resumed session comes back with its
-conversation", the property pi-worker exists to provide.
+### Two things that reading (c) too fast would get wrong
 
-**It cannot run against Development today, and the reason is not the cell
-runtime.** Caddy on the dev control plane has no vhost for the sandbox domain
-at all — no certificate AND no route to `sandboxProxy`. Measured 2026-08-30:
+**A Platinum stop/start is a PAUSE/RESUME, not a reboot.** `sandbox.stop` runs
+`pauseAndSave`, which writes a memory snapshot; `sandbox.start` restores it. So
+(c) proves the product-level property — a resumed session keeps its data — but
+it does NOT prove the state was reconstructed from object storage. That is a
+different property, and it is proven elsewhere in these documents by the
+acked-write tests (200/200 survive a SIGKILL of the acking node).
+
+**A redeploy is therefore NOT picked up by an existing cell.** celld loads a
+deployment at process start, and a pause/resume never restarts the process.
+Measured: after deploying version `5508bbb4` and stop/starting the sandbox, the
+cell still served `226cef93` — the old script, which forwards every path to the
+Counter, so `/egress` came back as a counter reading. A FRESH sandbox
+cold-booted the same instant served the new one immediately.
+
+For anyone running pi-worker on cells this is the operative fact: **shipping a
+new agent bundle does not reach running sessions.** Recreate the sandbox, or
+move to celld 0.4.0, whose release notes list "nodes can adopt a new deployment
+without restarting" as a new feature — which is itself confirmation that 0.3.0
+does not.
+
+### Reaching a cell from outside on dev
+
+Caddy on the dev CP has **no vhost for the sandbox domain at all** — no
+certificate AND no route to `sandboxProxy`. Two measurements settle it, and the
+second is the one that distinguishes a TLS problem from a missing vhost:
 
 ```
-SNI api-dev.platinum.dev        -> subject=CN=api-dev.platinum.dev   (valid LE cert)
-SNI probe.sbx-dev.platinum.dev  -> tlsv1 alert internal error
-                                   no peer certificate available
-```
+SNI api-dev.platinum.dev        -> subject=CN=api-dev.platinum.dev (valid LE)
+SNI probe.sbx-dev.platinum.dev  -> tlsv1 alert internal error, no peer certificate
 
-The second name is **not a sandbox**, which rules out anything sandbox- or
-cell-specific. And borrowing the API's certificate — SNI and Host are
-independent, so this reaches the listener despite the missing sandbox cert —
-settles what is actually wrong:
-
-```
 Host: api-dev.platinum.dev             -> 200, 47 bytes, answered by the CP
 Host: <port>-<id>.eu-west.sbx-dev...   -> 200, `server: Caddy`, EMPTY body
 ```
 
-`server: Caddy` on an empty 200 is Caddy's default for an **unknown vhost**: the
-request never reaches the control plane, so `sandboxProxy` never runs. So it is
-not on-demand issuance failing, and it is not routing inside the CP —
-`matchSandboxHost()` even tolerates the extra region label the generated URL
-carries. There is simply no vhost.
+The probe hostname is not a sandbox, which rules out anything cell-specific.
+And borrowing the API's certificate — SNI and Host are independent — reaches
+the listener despite the missing cert: `server: Caddy` on an empty 200 is
+Caddy's default for an unknown vhost, so the request never reaches the control
+plane and `sandboxProxy` never runs. Not issuance, and not routing inside the
+CP (`matchSandboxHost()` even tolerates the extra region label). There is
+simply no vhost, and the fix is the front end `sandboxProxy.ts` documents:
+"client → Caddy (:443, `*.sbx.<dom>`) → Bun CP".
 
-What it needs is the front end `sandboxProxy.ts` documents — "client → Caddy
-(:443, `*.sbx.<dom>`) → Bun CP" — configured on the dev CP. **Every** sandbox
-preview URL on dev is unreachable from outside until then, microVM included.
+The harness therefore talks to the **host
+edge-proxy directly** on `:80`, carrying the CP-signed route hint
+(`x-pt-route` + `x-pt-route-sig`, HMAC-SHA256 over the base64 payload with
+`EDGE_HINT_SECRET`) that `sandboxProxy.ts` would normally attach. That is the
+same contract the CP uses; only the front door differs.
 
-So the harness is written against the contract and left runnable. Fix the
-preview TLS, point it at a cell, and it answers (a)–(c) in one pass.
+Fixing the Caddy vhost would let the harness use the public URL unchanged.
 
 ## Known ceilings
 
