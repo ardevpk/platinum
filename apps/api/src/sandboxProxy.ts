@@ -399,6 +399,7 @@ const HOP_BY_HOP = new Set([
 export type SandboxProxyWSData = {
   kind: 'sandbox-proxy';
   upstreamUrl: string;          // ws://<host-public-ip>:<edge-port>/<path>
+  sbxId: string;                // metered once the edge accepts the upgrade (src/requestMeter.ts)
   upstreamHeaders: Record<string, string>;
   // Buffered client→upstream messages that arrive before the upstream WS
   // handshake completes. Drained in upstream's `onopen`. `pendingBytes`
@@ -513,6 +514,7 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
     data: {
       kind: 'sandbox-proxy',
       upstreamUrl,
+      sbxId: route.sbxId,
       upstreamHeaders: fwd,
       pendingFromClient: [],
       pendingBytes: 0,
@@ -546,6 +548,9 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
   data.upstream = upstream;
 
   upstream.onopen = () => {
+    // The edge accepted the upgrade: one WebSocket connection is one request,
+    // as on Cloudflare. A rejected upgrade never opens and is never counted.
+    bumpRequests(data.sbxId);
     for (const msg of data.pendingFromClient) {
       try { upstream.send(msg as any); } catch {}
     }
