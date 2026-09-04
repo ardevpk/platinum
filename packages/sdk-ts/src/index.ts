@@ -418,6 +418,8 @@ export interface SandboxSpec {
   type?:              SandboxType;
   /** Pin to a specific region (must have at least one ready host). */
   region?:            string;
+  /** Execution backend — one of GET /v1/runtimes. Omit for microvm. See docs/runtimes.md. */
+  runtime?:           string;
   cpu?:               number;      // default = template default
   ram_mb?:            number;
   disk_gb?:           number;
@@ -965,6 +967,8 @@ export interface SandboxState {
        | 'failed-provision' | 'failed-start' | 'lost' | 'deleted';
   type?: SandboxType;
   region: string | null;
+  /** Execution backend — one of GET /v1/runtimes. Every sandbox created before runtimes existed is 'microvm'. */
+  runtime?: string;
   cpu: number;
   ramMb: number;
   diskGb: number;
@@ -1331,10 +1335,10 @@ export class Platinum {
       const s = await this.sandboxes.get(id);
       return new Sandbox(this, s.id, { state: s.state, name: s.name ?? null, hostId: s.hostId ?? null });
     },
-    list:   async (opts?: { limit?: number; offset?: number; state?: string; parent_id?: string; rootsOnly?: boolean }): Promise<{ rows: SandboxState[]; total: number; has_more: boolean }> => {
+    list:   async (opts?: { limit?: number; offset?: number; state?: string; runtime?: string; parent_id?: string; rootsOnly?: boolean }): Promise<{ rows: SandboxState[]; total: number; has_more: boolean }> => {
       return this.request('GET', '/v1/sandboxes', undefined, {
         query: {
-          paginated: 'true', limit: opts?.limit ?? 50, offset: opts?.offset ?? 0, state: opts?.state,
+          paginated: 'true', limit: opts?.limit ?? 50, offset: opts?.offset ?? 0, state: opts?.state, runtime: opts?.runtime,
           // 'none' is the server's sentinel for "no parent". rootsOnly wins so
           // passing both can't silently produce a contradictory filter.
           parent_id: opts?.rootsOnly ? 'none' : opts?.parent_id,

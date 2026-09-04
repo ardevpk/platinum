@@ -1,0 +1,146 @@
+#!/usr/bin/env node
+// DO THE BINDINGS' SHELL SUITES PROVE WHAT THEY SAY?
+//
+// The same gap the agent package had, and the same answer. mutate-conditions
+// and mutate-guards run the node suites; e2e-wrangler.sh and e2e-durability.sh
+// need a real celld node, a bucket and a deploy, so neither auditor touches
+// them — and those two are where the product promise actually lives. One takes
+// a stock Cloudflare wrangler.jsonc and deploys it unchanged; the other pushes
+// the stores out of memory and asks whether anything survived.
+//
+// Hand-checking the agent's five shell suites found three claims that could not
+// fail. Nothing had checked these two at all.
+//
+// Each entry breaks the code one headline claim is about and asserts the suite
+// NOTICES. Slow — a build, a deploy and a full suite per entry — so it is not in
+// all.sh: `npm run docker-guards`.
+//
+// "CAUGHT" IS NOT ENOUGH ON ITS OWN. A mutation that fails to build, or that
+// trips an unrelated claim in a suite with a dozen of them, prints exactly the
+// same word — and then the claim this entry names has been proved by nothing.
+// Each entry says which claim ought to fail, and a catch by anything else is
+// reported as WRONG-CLAIM rather than counted.
+//
+// That is not hypothetical here. The KV durability entry reported CAUGHT while
+// the KV claims PASSED: the mutation broke an unrelated queue claim, and the
+// value "surviving eviction" was one an earlier run had left in the bucket.
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { verdict } from "../../tools/mutant.mjs";
+
+const run = promisify(execFile);
+const ANSI = new RegExp(String.fromCharCode(27) + "\\[[0-9;]*m", "g");
+const strip = (t) => String(t ?? "").replace(ANSI, "");
+const HERE = new URL("..", import.meta.url).pathname;
+const CELLD = new URL("../..", import.meta.url).pathname;
+
+const CHECKS = [
+  { claim: "env.SESSIONS round-trips a value", expect: new RegExp("/session after eviction|session returned"), suite: "e2e-wrangler.sh", file: "kv-store.js",
+    from: '        body.key, body.value, body.binary ? 1 : 0, body.metadata ?? null, body.expiresAt ?? null,',
+    to: '        body.key, "", body.binary ? 1 : 0, body.metadata ?? null, body.expiresAt ?? null,' },
+  { claim: "and its metadata, stored beside it", expect: new RegExp("metadata|session returned"), suite: "e2e-wrangler.sh", file: "kv-store.js",
+    from: '        body.key, body.value, body.binary ? 1 : 0, body.metadata ?? null, body.expiresAt ?? null,',
+    to: '        body.key, body.value, body.binary ? 1 : 0, null, body.expiresAt ?? null,' },
+  { claim: "env.MEDIA reads an object back through SigV4", expect: new RegExp("/media returned"), suite: "e2e-wrangler.sh", file: "r2.js",
+    from: "      const res = await call(\"GET\", objectUrl(key), { headers });", to: "      const res = { status: 404 };" },
+  { claim: "a missing object is null, not a thrown 404", expect: new RegExp("/media returned"), suite: "e2e-wrangler.sh", file: "r2.js",
+    from: "      if (res.status === 404) return null;\n      // 304 and 412 are", to: "      // 304 and 412 are" },
+  { claim: "fetch() reaches queue() through a service binding", expect: new RegExp("never delivered"), suite: "e2e-wrangler.sh",
+    file: "queue-store.js", from: "this.self().fetch(",
+    to: 'Promise.reject(new Error("no consumer")) || this.self().fetch(' },
+  { claim: "caches.default missed then hit", expect: new RegExp("cache went"), suite: "e2e-wrangler.sh", file: "cache-store.js",
+    from: "    if (this.ready) return;", to: "    this.sql.exec(\"DELETE FROM cache\"); if (false) return;" },
+  { claim: "a global HTMLRewriter rewrote the page", expect: new RegExp("/rewrite returned"), suite: "e2e-wrangler.sh", file: "runtime.js",
+    from: "      if (!globalThis.HTMLRewriter) {", to: "      if (false) {" },
+  { claim: "KV survives being pushed out of memory", expect: new RegExp("/session after eviction"), suite: "e2e-durability.sh", file: "kv-store.js",
+    from: '      this.sql.exec(\n        "INSERT OR REPLACE INTO kv(key, value, binary, metadata, expires_at) VALUES (?, ?, ?, ?, ?)",',
+    to: '      if (false) this.sql.exec(\n        "INSERT OR REPLACE INTO kv(key, value, binary, metadata, expires_at) VALUES (?, ?, ?, ?, ?)",' },
+  // The alarm that wakes an evicted cell is armed by the SEND, not by the
+  // re-arm at the end of deliver — breaking the latter proved nothing, which
+  // the tool said plainly rather than pretending.
+  { claim: "a queued message survives eviction and is still delivered", expect: new RegExp("QUEUE DROPPED"), suite: "e2e-durability.sh",
+    file: "queue-store.js",
+    from: '      if (body.config) this.setCfg("config", body.config);\n      await this.rearm();',
+    to: '      if (body.config) this.setCfg("config", body.config);' },
+  // THE USER'S OWN VARS, WHICH NOTHING PINNED.
+  //
+  // Eight of the sixteen headline claims in these two suites had no entry, and
+  // this is the one that matters most: the translator merges the manifest into
+  // `vars`, and dropping the spread keeps every binding working while silently
+  // deleting every var the Worker's own config declared. Bindings resolve, the
+  // Worker serves, and `env.SHOP` is undefined — in a real isolate, on a real
+  // node, with the whole suite otherwise green.
+  // MUTATED IN THE RUNTIME, NOT THE TRANSLATOR. Dropping the spread in
+  // wrangler.js is caught first by the static "generated config is wrong"
+  // claim, which never deploys anything — so it pins the translator and says
+  // nothing about what the Worker actually receives. bindingsFor's `{ ...env }`
+  // is the runtime end of the same wire: the generated config stays correct,
+  // celld starts, the Worker serves, and env holds the bindings but none of the
+  // user's own vars.
+  { claim: "a Worker's own vars reach it at runtime", expect: new RegExp("vars did not survive"),
+    suite: "e2e-wrangler.sh", file: "runtime.js",
+    from: "  const out = { ...env };", to: "  const out = { [MANIFEST_VAR]: env[MANIFEST_VAR], [STORE_BINDING]: env[STORE_BINDING] };" },
+];
+
+/**
+ * WIPE WHAT THE MUTANT DID TO THE STORE, not only to the source.
+ *
+ * mutate.mjs restores the file. It cannot restore a KV value the mutant wrote
+ * as "" into a cell's SQLite, which LTX had already replicated to the bucket —
+ * and the next e2e read that back and died on `JSON.parse("")`. Measured: 739
+ * objects under cells/shop, one of them poisoned, and the suite failed for two
+ * runs afterwards with nothing wrong in the tree.
+ *
+ * A mutation run against a stateful system has to undo the state as well as the
+ * code, or the damage outlives the mutant — a worse version of leaving the
+ * mutation in the working tree, because git will not show it.
+ */
+async function resetFixtureStore() {
+  const secret = process.env.AWS_SECRET_ACCESS_KEY ?? "";
+  await run("docker", ["rm", "-f", "pt-cell-shop"]).catch(() => {});
+  await run("docker", ["run", "--rm", "--network", "host", "--entrypoint", "sh", "quay.io/minio/mc", "-c",
+    `mc alias set m http://127.0.0.1:19000 celldev ${secret} >/dev/null 2>&1; mc rm --recursive --force m/cells/shop >/dev/null 2>&1; true`,
+  ]).catch(() => {});
+}
+
+const bad = [];
+// The two suites here boot their own celld node from CELLD_IMAGE (test/env.sh)
+// and SKIP — with a claim-less exit the verdict reports as `skipped` — when the
+// image is not built. Nothing external has to be running first.
+
+for (const c of CHECKS) {
+  await resetFixtureStore();
+  process.stdout.write(`  ${c.claim.padEnd(56)} `);
+  let out = "", code = 0;
+  try {
+    const r = await run(process.execPath, [
+      `${CELLD}tools/mutate.mjs`, "--file", `${HERE}${c.file}`, "--from", c.from, "--to", c.to,
+      "--", "sh", "-c", `cd ${HERE} && ./test/${c.suite}`,
+    ], { cwd: HERE, maxBuffer: 64 * 1024 * 1024, timeout: 900_000, env: process.env });
+    out = `${r.stdout ?? ""}${r.stderr ?? ""}`;
+  } catch (e) {
+    out = `${e.stdout ?? ""}${e.stderr ?? ""}`;
+    code = typeof e.code === "number" ? e.code : 1;
+  }
+  const v = verdict({ code, output: out });
+  const failing = strip(out).split("\n").filter((l) => /^\s{1,4}FAIL\s/.test(l)).map((l) => l.replace(/^\s*FAIL\s*/, "").trim());
+  const right = v.outcome === "caught" && (!c.expect || failing.some((f) => c.expect.test(f)));
+  const label = right ? "CAUGHT" : v.outcome === "caught" ? "WRONG-CLAIM" : v.outcome.toUpperCase();
+  console.log(`${label.padEnd(11)} ${c.suite}  ${failing[0] ?? ""}`.trimEnd());
+  if (!right) bad.push({ ...c, v, failing });
+}
+
+await resetFixtureStore();
+
+console.log("");
+if (bad.length === 0) console.log(`  every one of the ${CHECKS.length} headline claims noticed its mutation.`);
+else {
+  console.log("  NOT PROVEN — these claims did not notice the code they are about changing:\n");
+  for (const b of bad) {
+    const why = b.v.outcome !== "caught"
+      ? `${b.v.outcome}: ${b.v.detail}`
+      : `something failed, but not the claim this entry is about.\n      expected ${b.expect}\n      got: ${(b.failing ?? []).join(" | ") || "no named failure"}`;
+    console.log(`    ${b.suite}: ${b.claim}\n      ${why}`);
+  }
+}
+process.exit(bad.length ? 1 : 0);
