@@ -15,6 +15,11 @@
 // NOTICES. Slow — a build, a deploy and a full suite per entry — so it is not in
 // all.sh: `npm run docker-guards`.
 //
+// Node suites are pinned here too, for what the auditors cannot reach: an
+// arithmetic constant such as the queue's 60s delivery lease is neither a
+// comparison nor a guard, so no auditor ever mutated it — measured SURVIVING
+// with every suite green until queue-logic gained the three lease claims.
+//
 // "CAUGHT" IS NOT ENOUGH ON ITS OWN. A mutation that fails to build, or that
 // trips an unrelated claim in a suite with a dozen of them, prints exactly the
 // same word — and then the claim this entry names has been proved by nothing.
@@ -80,6 +85,24 @@ const CHECKS = [
   { claim: "a Worker's own vars reach it at runtime", expect: new RegExp("vars did not survive"),
     suite: "e2e-wrangler.sh", file: "runtime.js",
     from: "  const out = { ...env };", to: "  const out = { [MANIFEST_VAR]: env[MANIFEST_VAR], [STORE_BINDING]: env[STORE_BINDING] };" },
+  // CLOUDFLARE'S DELIVERY SHAPE, BY VALUE. The e2e claim used to grep
+  // /processed for "attempts":1 — and /processed is a KV key in the shop DO,
+  // replicated to cells/shop, so across direct runs it accumulated and the grep
+  // matched history: attempts off by one AND a wrong queue name both survived
+  // it. The suite now wipes the DO state at the start and checks this run's
+  // single entry by value; these two entries keep it that way.
+  { claim: "a delivered message carries attempts=1, not one more", expect: new RegExp("batch shape wrong"),
+    suite: "e2e-wrangler.sh", file: "queue-store.js",
+    from: "        attempts: m.attempts + 1,", to: "        attempts: m.attempts + 2," },
+  { claim: "and the queue name Cloudflare hands a consumer", expect: new RegExp("batch shape wrong"),
+    suite: "e2e-wrangler.sh", file: "queue-store.js",
+    from: "      queue: name,", to: '      queue: "not-the-queue",' },
+  { claim: "a batch in the consumer's hands is not handed out again — the delivery lease", expect: new RegExp("not handed out again"),
+    suite: "queue-logic.mjs", file: "queue-store.js",
+    from: "now + 60_000, m.id", to: "now, m.id" },
+  { claim: "and the lease ENDS — a hung consumer's batch is redelivered as attempt 2", expect: new RegExp("lease expires"),
+    suite: "queue-logic.mjs", file: "queue-store.js",
+    from: "now + 60_000, m.id", to: "now + 6e9, m.id" },
 ];
 
 /**
@@ -103,19 +126,26 @@ async function resetFixtureStore() {
   ]).catch(() => {});
 }
 
+// An optional substring filter, as the agent's runner has: one entry re-verifies
+// in one Docker run rather than twelve. Measured before this existed: two
+// "filtered" invocations each ran the whole set — 24 entries for two answers.
+const ONLY = process.argv.slice(2).filter((a) => !a.startsWith("-")).join(" ").toLowerCase();
+const SELECTED = ONLY ? CHECKS.filter((c) => c.claim.toLowerCase().includes(ONLY)) : CHECKS;
+if (ONLY && SELECTED.length === 0) { console.error(`no entry matches ${JSON.stringify(ONLY)}`); process.exit(2); }
+
 const bad = [];
 // The two suites here boot their own celld node from CELLD_IMAGE (test/env.sh)
 // and SKIP — with a claim-less exit the verdict reports as `skipped` — when the
 // image is not built. Nothing external has to be running first.
 
-for (const c of CHECKS) {
-  await resetFixtureStore();
+for (const c of SELECTED) {
+  if (c.suite.endsWith(".sh")) await resetFixtureStore();   // a node suite has no store to poison
   process.stdout.write(`  ${c.claim.padEnd(56)} `);
   let out = "", code = 0;
   try {
     const r = await run(process.execPath, [
       `${CELLD}tools/mutate.mjs`, "--file", `${HERE}${c.file}`, "--from", c.from, "--to", c.to,
-      "--", "sh", "-c", `cd ${HERE} && ./test/${c.suite}`,
+      "--", "sh", "-c", `cd ${HERE} && ${c.suite.endsWith(".mjs") ? "node " : ""}./test/${c.suite}`,
     ], { cwd: HERE, maxBuffer: 64 * 1024 * 1024, timeout: 900_000, env: process.env });
     out = `${r.stdout ?? ""}${r.stderr ?? ""}`;
   } catch (e) {
@@ -133,7 +163,7 @@ for (const c of CHECKS) {
 await resetFixtureStore();
 
 console.log("");
-if (bad.length === 0) console.log(`  every one of the ${CHECKS.length} headline claims noticed its mutation.`);
+if (bad.length === 0) console.log(`  every one of the ${SELECTED.length} headline claims noticed its mutation.`);
 else {
   console.log("  NOT PROVEN — these claims did not notice the code they are about changing:\n");
   for (const b of bad) {
