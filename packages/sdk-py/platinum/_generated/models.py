@@ -223,7 +223,7 @@ class SharedFileWrites(Enum):
 
 class AttachmentModel(Enum):
     """
-    Whether more than one live read-write attachment can exist at once.
+    Whether more than one live read-write attachment can exist at once. This reflects the organization’s effective policy, not just the storage engine: a second concurrent read-write attachment is refused by default and is admitted only where an operator has granted it.
     """
     single_writer = 'single-writer'
     multi_writer = 'multi-writer'
@@ -231,7 +231,7 @@ class AttachmentModel(Enum):
 
 class VolumeAttachmentConsistency(BaseModel):
     """
-    What this mount actually guarantees. Emitted for EVERY storage implementation, because a missing answer was being read as a guarantee. On the shared paths two sandboxes writing one file silently lose and tear writes: appends are not atomic between clients, and flock/fcntl never reach the guest because the virtio-fs re-export does not negotiate the FUSE lock operations. A host-local volume is an ordinary POSIX filesystem inside its one guest, and reports attachment_model=single-writer rather than a sharing guarantee it does not offer: exactly one live read-write attachment exists per volume.
+    What this mount actually guarantees. Emitted for EVERY storage implementation, because a missing answer was being read as a guarantee. On the shared paths two sandboxes writing one file silently lose and tear writes: appends are not atomic between clients, and flock/fcntl never reach the guest because the virtio-fs re-export does not negotiate the FUSE lock operations. The shared paths also refuse shared mappings (mmap(MAP_SHARED) fails with ENODEV, for reads as well as writes; MAP_PRIVATE works) and carry no extended attributes (setxattr/getxattr fail with ENOTSUP), so a workload that memory-maps its data file — most embedded databases do — belongs on a host-local volume. A host-local volume is an ordinary POSIX filesystem inside its one guest, and reports attachment_model=single-writer rather than a sharing guarantee it does not offer: exactly one live read-write attachment exists per volume.
     """
     model_config = ConfigDict(
         extra='forbid',
@@ -239,8 +239,10 @@ class VolumeAttachmentConsistency(BaseModel):
     model: Model
     atomic_append: bool
     advisory_locks: bool
+    shared_mmap: bool = Field(..., description='Whether mmap(MAP_SHARED) works on this mount. False on the shared paths, where it fails with ENODEV for reads as well as writes; MAP_PRIVATE is unaffected.')
+    extended_attributes: bool = Field(..., description='Whether extended attributes are carried. False on the shared paths, where setxattr/getxattr fail with ENOTSUP.')
     shared_file_writes: SharedFileWrites
-    attachment_model: AttachmentModel = Field(..., description='Whether more than one live read-write attachment can exist at once.')
+    attachment_model: AttachmentModel = Field(..., description='Whether more than one live read-write attachment can exist at once. This reflects the organization’s effective policy, not just the storage engine: a second concurrent read-write attachment is refused by default and is admitted only where an operator has granted it.')
     safe_pattern: str
 
 
@@ -505,6 +507,23 @@ class Capacity1(BaseModel):
     max_bytes: conint(ge=0)
 
 
+class Unit1(Enum):
+    inodes = 'inodes'
+
+
+class Inodes(BaseModel):
+    """
+    The inode hard quota policy. `inode_quota` is REQUIRED on every Shared Volume create and is refused above `max` with 413 `juicefs_volume_max_inodes`, so read it here instead of discovering the ceiling from a failed create. Zero in both fields means this organization may not create Shared Volumes at all.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    default: conint(ge=0) = Field(..., description='What a create form should pre-fill. Advisory: never substituted for an inode_quota the caller actually sent, and publishing it does not make the field optional. Clamped to `max`.')
+    max: conint(ge=0) = Field(..., description='Largest inode_quota a create may ask for. The same value admission enforces.')
+    unit: Unit1
+    required: bool = Field(..., description='Whether inode_quota must be supplied on a Shared Volume create. Always true today.')
+
+
 class Permitted(BaseModel):
     """
     What this organization is granted. The same booleans GET /v1/volumes/availability publishes as `enabled`.
@@ -519,17 +538,22 @@ class Permitted(BaseModel):
 
 class VolumeLimits(BaseModel):
     """
-    The effective, organization-scoped capacity policy, resolved by the same function admission uses. Read this instead of hardcoding a maximum: a client constant drifts the moment an operator moves the server-side limit, and the customer then meets the ceiling as a failed request rather than a disabled control.
+    The effective, organization-scoped capacity and inode policy, resolved by the same functions admission uses. Read this instead of hardcoding a maximum: a client constant drifts the moment an operator moves the server-side limit, and the customer then meets the ceiling as a failed request rather than a disabled control.
     """
     model_config = ConfigDict(
         extra='forbid',
     )
     capacity: Capacity1 = Field(..., description='GiB means 2^30 bytes. The byte counts are the same values, published so no client performs the multiplication itself.')
+    inodes: Inodes = Field(..., description='The inode hard quota policy. `inode_quota` is REQUIRED on every Shared Volume create and is refused above `max` with 413 `juicefs_volume_max_inodes`, so read it here instead of discovering the ceiling from a failed create. Zero in both fields means this organization may not create Shared Volumes at all.')
     permitted: Permitted = Field(..., description='What this organization is granted. The same booleans GET /v1/volumes/availability publishes as `enabled`.')
 
 
 class Code(Enum):
     volume_capacity_above_max = 'volume_capacity_above_max'
+
+
+class Unit2(Enum):
+    GiB = 'GiB'
 
 
 class VolumeCapacityError(BaseModel):
@@ -543,7 +567,7 @@ class VolumeCapacityError(BaseModel):
     code: Code
     requested_gib: conint(ge=1)
     max_gib: conint(ge=1)
-    unit: Unit
+    unit: Unit2
 
 
 class Local(BaseModel):
@@ -1237,11 +1261,11 @@ class Volume(BaseModel):
     mount_path: str | None = None
     attachment_count: conint(ge=0) | None = None
     attachments: list[VolumeAttachment] | None = None
-    usage_bytes: conint(ge=0) | None = Field(None, description='Observed data-root bytes. For JuiceFS this is the reconciled logical byte count.')
+    usage_bytes: conint(ge=0) | None = Field(None, description='Observed data-root bytes. For JuiceFS this is the reconciled logical byte count. NULL means usage has never been measured for this volume -- it is unknown, not zero.')
     inode_quota: conint(ge=1) | None = Field(None, description='JuiceFS logical inode hard quota; null for Local and object-FUSE volumes.')
-    usage_inodes: conint(ge=0) | None = Field(None, description='Reconciled JuiceFS logical inode count.')
-    usage_drift_bytes: int | None = Field(None, description='Latest JuiceFS logical-byte reconciliation drift.')
-    usage_drift_inodes: int | None = Field(None, description='Latest JuiceFS logical-inode reconciliation drift.')
+    usage_inodes: conint(ge=0) | None = Field(None, description='Reconciled JuiceFS logical inode count. NULL means usage has never been measured for this volume.')
+    usage_drift_bytes: int | None = Field(None, description='Latest JuiceFS logical-byte reconciliation drift. NULL until a reading has completed.')
+    usage_drift_inodes: int | None = Field(None, description='Latest JuiceFS logical-inode reconciliation drift. NULL until a reading has completed.')
     usage_reconciled_at: str | None = Field(None, description='Timestamp of the last completed JuiceFS usage reconciliation.')
     generation: conint(ge=1) | None = Field(None, description='JuiceFS namespace generation. Checkpoints are valid only for their source generation.')
     write_locked: bool | None = Field(None, description='True while a JuiceFS checkpoint/restore or emergency safety lock blocks writers.')

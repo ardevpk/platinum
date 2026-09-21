@@ -250,18 +250,23 @@ export const COMPONENTS: Record<string, JSON> = {
       'What this mount actually guarantees. Emitted for EVERY storage implementation, because a missing answer '
       + 'was being read as a guarantee. On the shared paths two sandboxes writing one file silently lose and tear '
       + 'writes: appends are not atomic between clients, and flock/fcntl never reach the guest because the '
-      + 'virtio-fs re-export does not negotiate the FUSE lock operations. A host-local volume is an ordinary POSIX '
-      + 'filesystem inside its one guest, and reports attachment_model=single-writer rather than a sharing '
-      + 'guarantee it does not offer: exactly one live read-write attachment exists per volume.',
+      + 'virtio-fs re-export does not negotiate the FUSE lock operations. The shared paths also refuse shared '
+      + 'mappings (mmap(MAP_SHARED) fails with ENODEV, for reads as well as writes; MAP_PRIVATE works) and carry '
+      + 'no extended attributes (setxattr/getxattr fail with ENOTSUP), so a workload that memory-maps its data '
+      + 'file \u2014 most embedded databases do \u2014 belongs on a host-local volume. A host-local volume is an '
+      + 'ordinary POSIX filesystem inside its one guest, and reports attachment_model=single-writer rather than a '
+      + 'sharing guarantee it does not offer: exactly one live read-write attachment exists per volume.',
     properties: {
       model: { type: 'string', enum: ['close-to-open', 'whole-object-replace', 'posix'] },
       atomic_append: { type: 'boolean' },
       advisory_locks: { type: 'boolean' },
+      shared_mmap: { type: 'boolean', description: 'Whether mmap(MAP_SHARED) works on this mount. False on the shared paths, where it fails with ENODEV for reads as well as writes; MAP_PRIVATE is unaffected.' },
+      extended_attributes: { type: 'boolean', description: 'Whether extended attributes are carried. False on the shared paths, where setxattr/getxattr fail with ENOTSUP.' },
       shared_file_writes: { type: 'string', enum: ['unsafe', 'single-writer'] },
-      attachment_model: { type: 'string', enum: ['single-writer', 'multi-writer'], description: 'Whether more than one live read-write attachment can exist at once.' },
+      attachment_model: { type: 'string', enum: ['single-writer', 'multi-writer'], description: 'Whether more than one live read-write attachment can exist at once. This reflects the organization\u2019s effective policy, not just the storage engine: a second concurrent read-write attachment is refused by default and is admitted only where an operator has granted it.' },
       safe_pattern: { type: 'string' },
     },
-    required: ['model', 'atomic_append', 'advisory_locks', 'shared_file_writes', 'attachment_model', 'safe_pattern'],
+    required: ['model', 'atomic_append', 'advisory_locks', 'shared_mmap', 'extended_attributes', 'shared_file_writes', 'attachment_model', 'safe_pattern'],
     additionalProperties: false,
   },
   VolumeDurability: {
@@ -429,11 +434,11 @@ export const COMPONENTS: Record<string, JSON> = {
       size_gb: { type: 'integer', minimum: 1, maximum: 8192, description: 'Declared capacity in GiB (2^30 bytes), despite the `gb` in the frozen wire name. Identical to capacity.gib; kept for compatibility and never removed.' }, state: { type: 'string' },
       host_id: { type: ['string', 'null'] }, mount_path: { type: ['string', 'null'] },
       attachment_count: { type: 'integer', minimum: 0 }, attachments: { type: 'array', items: ref('VolumeAttachment') },
-      usage_bytes: { type: 'integer', minimum: 0, description: 'Observed data-root bytes. For JuiceFS this is the reconciled logical byte count.' },
+      usage_bytes: { type: ['integer', 'null'], minimum: 0, description: 'Observed data-root bytes. For JuiceFS this is the reconciled logical byte count. NULL means usage has never been measured for this volume -- it is unknown, not zero.' },
       inode_quota: { type: ['integer', 'null'], minimum: 1, description: 'JuiceFS logical inode hard quota; null for Local and object-FUSE volumes.' },
-      usage_inodes: { type: 'integer', minimum: 0, description: 'Reconciled JuiceFS logical inode count.' },
-      usage_drift_bytes: { type: 'integer', description: 'Latest JuiceFS logical-byte reconciliation drift.' },
-      usage_drift_inodes: { type: 'integer', description: 'Latest JuiceFS logical-inode reconciliation drift.' },
+      usage_inodes: { type: ['integer', 'null'], minimum: 0, description: 'Reconciled JuiceFS logical inode count. NULL means usage has never been measured for this volume.' },
+      usage_drift_bytes: { type: ['integer', 'null'], description: 'Latest JuiceFS logical-byte reconciliation drift. NULL until a reading has completed.' },
+      usage_drift_inodes: { type: ['integer', 'null'], description: 'Latest JuiceFS logical-inode reconciliation drift. NULL until a reading has completed.' },
       usage_reconciled_at: { type: ['string', 'null'], description: 'Timestamp of the last completed JuiceFS usage reconciliation.' },
       generation: { type: 'integer', minimum: 1, description: 'JuiceFS namespace generation. Checkpoints are valid only for their source generation.' },
       write_locked: { type: 'boolean', description: 'True while a JuiceFS checkpoint/restore or emergency safety lock blocks writers.' },
@@ -447,7 +452,7 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   VolumeLimits: {
     type: 'object',
-    description: 'The effective, organization-scoped capacity policy, resolved by the same function admission uses. Read this instead of hardcoding a maximum: a client constant drifts the moment an operator moves the server-side limit, and the customer then meets the ceiling as a failed request rather than a disabled control.',
+    description: 'The effective, organization-scoped capacity and inode policy, resolved by the same functions admission uses. Read this instead of hardcoding a maximum: a client constant drifts the moment an operator moves the server-side limit, and the customer then meets the ceiling as a failed request rather than a disabled control.',
     properties: {
       capacity: {
         type: 'object',
@@ -462,6 +467,18 @@ export const COMPONENTS: Record<string, JSON> = {
         required: ['default_gib', 'max_gib', 'unit', 'default_bytes', 'max_bytes'],
         additionalProperties: false,
       },
+      inodes: {
+        type: 'object',
+        description: 'The inode hard quota policy. `inode_quota` is REQUIRED on every Shared Volume create and is refused above `max` with 413 `juicefs_volume_max_inodes`, so read it here instead of discovering the ceiling from a failed create. Zero in both fields means this organization may not create Shared Volumes at all.',
+        properties: {
+          default: { type: 'integer', minimum: 0, description: 'What a create form should pre-fill. Advisory: never substituted for an inode_quota the caller actually sent, and publishing it does not make the field optional. Clamped to `max`.' },
+          max: { type: 'integer', minimum: 0, description: 'Largest inode_quota a create may ask for. The same value admission enforces.' },
+          unit: { type: 'string', enum: ['inodes'] },
+          required: { type: 'boolean', description: 'Whether inode_quota must be supplied on a Shared Volume create. Always true today.' },
+        },
+        required: ['default', 'max', 'unit', 'required'],
+        additionalProperties: false,
+      },
       permitted: {
         type: 'object',
         description: 'What this organization is granted. The same booleans GET /v1/volumes/availability publishes as `enabled`.',
@@ -470,7 +487,7 @@ export const COMPONENTS: Record<string, JSON> = {
         additionalProperties: false,
       },
     },
-    required: ['capacity', 'permitted'],
+    required: ['capacity', 'inodes', 'permitted'],
     additionalProperties: false,
   },
   VolumeCapacityError: {
@@ -1413,6 +1430,13 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/volume-operations/{id}': [q('wait_ms', 'integer', false, { minimum: 0, maximum: 5000 })],
   'GET /v1/sandboxes/{id}/files': [q('path', 'string', true), q('offset', 'integer'), q('limit', 'integer')],
   'PUT /v1/sandboxes/{id}/files': [q('path', 'string', true), q('mode')],
+  // Atomic whole-file replace: the guest writes a temp file and renames it over
+  // the destination instead of truncating it in place — the difference a second
+  // reader of a shared volume can see. Its OWN route, not a flag on the write
+  // above, so a control plane that predates it 404s instead of answering with a
+  // successful non-atomic write. 409 atomic_write_unsupported if the CP has the
+  // route but the sandbox's guest agent predates the verb.
+  'PUT /v1/sandboxes/{id}/files/atomic': [q('path', 'string', true), q('mode')],
   'DELETE /v1/sandboxes/{id}/files': [q('path', 'string', true), q('recurse')],
   'GET /v1/sandboxes/{id}/files/stat': [q('path', 'string', true)],
   'GET /v1/sandboxes/{id}/files/list': [q('path')],

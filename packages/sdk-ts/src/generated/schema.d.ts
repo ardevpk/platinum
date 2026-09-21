@@ -1156,6 +1156,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sandboxes/{id}/files/atomic": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["putV1SandboxesIdFilesAtomic"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -1353,16 +1369,20 @@ export interface components {
             consistency?: components["schemas"]["VolumeAttachmentConsistency"];
             durability?: components["schemas"]["VolumeDurability"];
         };
-        /** @description What this mount actually guarantees. Emitted for EVERY storage implementation, because a missing answer was being read as a guarantee. On the shared paths two sandboxes writing one file silently lose and tear writes: appends are not atomic between clients, and flock/fcntl never reach the guest because the virtio-fs re-export does not negotiate the FUSE lock operations. A host-local volume is an ordinary POSIX filesystem inside its one guest, and reports attachment_model=single-writer rather than a sharing guarantee it does not offer: exactly one live read-write attachment exists per volume. */
+        /** @description What this mount actually guarantees. Emitted for EVERY storage implementation, because a missing answer was being read as a guarantee. On the shared paths two sandboxes writing one file silently lose and tear writes: appends are not atomic between clients, and flock/fcntl never reach the guest because the virtio-fs re-export does not negotiate the FUSE lock operations. The shared paths also refuse shared mappings (mmap(MAP_SHARED) fails with ENODEV, for reads as well as writes; MAP_PRIVATE works) and carry no extended attributes (setxattr/getxattr fail with ENOTSUP), so a workload that memory-maps its data file — most embedded databases do — belongs on a host-local volume. A host-local volume is an ordinary POSIX filesystem inside its one guest, and reports attachment_model=single-writer rather than a sharing guarantee it does not offer: exactly one live read-write attachment exists per volume. */
         VolumeAttachmentConsistency: {
             /** @enum {string} */
             model: "close-to-open" | "whole-object-replace" | "posix";
             atomic_append: boolean;
             advisory_locks: boolean;
+            /** @description Whether mmap(MAP_SHARED) works on this mount. False on the shared paths, where it fails with ENODEV for reads as well as writes; MAP_PRIVATE is unaffected. */
+            shared_mmap: boolean;
+            /** @description Whether extended attributes are carried. False on the shared paths, where setxattr/getxattr fail with ENOTSUP. */
+            extended_attributes: boolean;
             /** @enum {string} */
             shared_file_writes: "unsafe" | "single-writer";
             /**
-             * @description Whether more than one live read-write attachment can exist at once.
+             * @description Whether more than one live read-write attachment can exist at once. This reflects the organization’s effective policy, not just the storage engine: a second concurrent read-write attachment is refused by default and is admitted only where an operator has granted it.
              * @enum {string}
              */
             attachment_model: "single-writer" | "multi-writer";
@@ -1537,16 +1557,16 @@ export interface components {
             mount_path?: string | null;
             attachment_count?: number;
             attachments?: components["schemas"]["VolumeAttachment"][];
-            /** @description Observed data-root bytes. For JuiceFS this is the reconciled logical byte count. */
-            usage_bytes?: number;
+            /** @description Observed data-root bytes. For JuiceFS this is the reconciled logical byte count. NULL means usage has never been measured for this volume -- it is unknown, not zero. */
+            usage_bytes?: number | null;
             /** @description JuiceFS logical inode hard quota; null for Local and object-FUSE volumes. */
             inode_quota?: number | null;
-            /** @description Reconciled JuiceFS logical inode count. */
-            usage_inodes?: number;
-            /** @description Latest JuiceFS logical-byte reconciliation drift. */
-            usage_drift_bytes?: number;
-            /** @description Latest JuiceFS logical-inode reconciliation drift. */
-            usage_drift_inodes?: number;
+            /** @description Reconciled JuiceFS logical inode count. NULL means usage has never been measured for this volume. */
+            usage_inodes?: number | null;
+            /** @description Latest JuiceFS logical-byte reconciliation drift. NULL until a reading has completed. */
+            usage_drift_bytes?: number | null;
+            /** @description Latest JuiceFS logical-inode reconciliation drift. NULL until a reading has completed. */
+            usage_drift_inodes?: number | null;
             /** @description Timestamp of the last completed JuiceFS usage reconciliation. */
             usage_reconciled_at?: string | null;
             /** @description JuiceFS namespace generation. Checkpoints are valid only for their source generation. */
@@ -1564,7 +1584,7 @@ export interface components {
             /** @description Sanitized last asynchronous deletion error; the reaper continues retrying. */
             deletion_error?: string | null;
         };
-        /** @description The effective, organization-scoped capacity policy, resolved by the same function admission uses. Read this instead of hardcoding a maximum: a client constant drifts the moment an operator moves the server-side limit, and the customer then meets the ceiling as a failed request rather than a disabled control. */
+        /** @description The effective, organization-scoped capacity and inode policy, resolved by the same functions admission uses. Read this instead of hardcoding a maximum: a client constant drifts the moment an operator moves the server-side limit, and the customer then meets the ceiling as a failed request rather than a disabled control. */
         VolumeLimits: {
             /** @description GiB means 2^30 bytes. The byte counts are the same values, published so no client performs the multiplication itself. */
             capacity: {
@@ -1576,6 +1596,17 @@ export interface components {
                 unit: "GiB";
                 default_bytes: number;
                 max_bytes: number;
+            };
+            /** @description The inode hard quota policy. `inode_quota` is REQUIRED on every Shared Volume create and is refused above `max` with 413 `juicefs_volume_max_inodes`, so read it here instead of discovering the ceiling from a failed create. Zero in both fields means this organization may not create Shared Volumes at all. */
+            inodes: {
+                /** @description What a create form should pre-fill. Advisory: never substituted for an inode_quota the caller actually sent, and publishing it does not make the field optional. Clamped to `max`. */
+                default: number;
+                /** @description Largest inode_quota a create may ask for. The same value admission enforces. */
+                max: number;
+                /** @enum {string} */
+                unit: "inodes";
+                /** @description Whether inode_quota must be supplied on a Shared Volume create. Always true today. */
+                required: boolean;
             };
             /** @description What this organization is granted. The same booleans GET /v1/volumes/availability publishes as `enabled`. */
             permitted: {
@@ -5441,6 +5472,36 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["JuicefsVolumeOperation"];
                 };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    putV1SandboxesIdFilesAtomic: {
+        parameters: {
+            query: {
+                path: string;
+                mode?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unauthorized */
             401: {
