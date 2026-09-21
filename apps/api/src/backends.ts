@@ -129,7 +129,5 @@ export class NotSupportedError extends Error {
 // Register the built-in backends. At the BOTTOM of this module on purpose:
 // backends/cell.ts imports the types declared above, so the registration has to
 // come after them or the cycle resolves to undefined at import time.
-// The cell backend is not registered: its runtime is not part of this release,
-// so there is nothing for it to be dispatched for. BACKENDS stays a registry
-// with one fewer entry rather than gaining a backend that can never be reached.
-
+import { cellBackend } from './backends/cell';
+registerBackend(cellBackend);

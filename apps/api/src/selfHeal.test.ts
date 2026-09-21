@@ -31,7 +31,8 @@ import {
   MIN_UPTIME_MS,
   SUSTAIN_SAMPLES,
   type HandoverState,
-} from './selfHeal';
+  classifyHandoverExit,
+  HANDOVER_CLIENT_TERMINATED_EXIT, OOM_IMMINENT_FRACTION, BUDGET_SUSTAINED_INTERVAL_MS } from './selfHeal';
 
 const GB = 1024 ** 3;
 const LIMIT = 6 * GB;
@@ -205,6 +206,60 @@ test('BOUND 5 — a process that boots ALREADY over the line does not immediatel
   expect(ask({ uptimeMs: 60_000 }).handover).toBe(false);
   expect(ask({ uptimeMs: 60_000 }).reason).toContain('boot-loop floor');
   expect(ask({ uptimeMs: MIN_UPTIME_MS + 1 }).handover).toBe(true);
+});
+
+test('BOUND 5b — the boot-loop floor yields once the cgroup kill is imminent (prod 2026-09-16 05:49)', () => {
+  // The state prod was in between its two OOM kills: 182-302 s of uptime, rss
+  // racing from 3 GB to the 6 GB cap at 1.5 GB/min. The floor said no five
+  // times; the cgroup said yes. Below 80% of the limit the floor still holds.
+  expect(ask({ uptimeMs: 242_000, usedBytes: 0.79 * LIMIT }).handover).toBe(false);
+  expect(ask({ uptimeMs: 242_000, usedBytes: 0.79 * LIMIT }).reason).toContain('boot-loop floor');
+  expect(ask({ uptimeMs: 242_000, usedBytes: OOM_IMMINENT_FRACTION * LIMIT }).handover).toBe(true);
+  expect(ask({ uptimeMs: 242_000, usedBytes: 0.93 * LIMIT }).handover).toBe(true);
+  // The other bounds still apply to a young, near-cap process: a spent budget
+  // and a running handover both refuse regardless of how close the kill is.
+  expect(ask({ uptimeMs: 242_000, usedBytes: 0.93 * LIMIT, state: spentState(MAX_PER_DAY) }).handover).toBe(false);
+  expect(ask({ uptimeMs: 242_000, usedBytes: 0.93 * LIMIT, inProgress: true }).handover).toBe(false);
+});
+
+test('BOUND 5d — one sample over the line is enough when the cap is projected within the lead time (prod 2026-09-16 11:55)', () => {
+  // 3.2 GB used, cap 6 GB. At 1.8 GB/min the cap is ~93 s away: hand over now.
+  // At 0.5 GB/min it is ~5.6 min away: wait for the confirming sample as before.
+  const fast = 1.8 * GB, slow = 0.5 * GB;
+  expect(ask({ usedBytes: 3.2 * GB, consecutiveOver: 1, growthBytesPerMin: fast }).handover).toBe(true);
+  expect(ask({ usedBytes: 3.2 * GB, consecutiveOver: 1, growthBytesPerMin: slow }).handover).toBe(false);
+  expect(ask({ usedBytes: 3.2 * GB, consecutiveOver: 1, growthBytesPerMin: slow }).reason).toContain('required samples');
+  expect(ask({ usedBytes: 3.2 * GB, consecutiveOver: 1, growthBytesPerMin: null }).handover).toBe(false);
+  // Below the line the projection changes nothing.
+  expect(ask({ usedBytes: 2.0 * GB, consecutiveOver: 0, growthBytesPerMin: fast }).handover).toBe(false);
+  // The other bounds still hold for a fast climber.
+  expect(ask({ usedBytes: 3.2 * GB, consecutiveOver: 1, growthBytesPerMin: fast, inProgress: true }).handover).toBe(false);
+  expect(ask({ usedBytes: 3.2 * GB, consecutiveOver: 1, growthBytesPerMin: fast, state: spentState(MAX_PER_DAY) }).handover).toBe(false);
+});
+
+test('BOUND 5e — the floor and the interval also yield to a short projection, not only to 80% (prod 2026-09-16 11:58)', () => {
+  // 4.65 GB of 6 GB (77%), 182 s old, climbing 1.78 GB/min: the cap is ~45 s
+  // away. The floor must yield. Same for the interval. A slow climber at the
+  // same level still honours both.
+  const fast = 1.78 * GB, slow = 0.2 * GB;
+  expect(ask({ uptimeMs: 182_000, usedBytes: 4.65 * GB, growthBytesPerMin: fast }).handover).toBe(true);
+  expect(ask({ uptimeMs: 182_000, usedBytes: 4.65 * GB, growthBytesPerMin: slow }).handover).toBe(false);
+  expect(ask({ uptimeMs: 182_000, usedBytes: 4.65 * GB, growthBytesPerMin: slow }).reason).toContain('boot-loop floor');
+  const recent: HandoverState = { attempts: [T0 - 32_000] };
+  expect(ask({ state: recent, usedBytes: 4.65 * GB, growthBytesPerMin: fast }).handover).toBe(true);
+  expect(ask({ state: recent, usedBytes: 4.65 * GB, growthBytesPerMin: slow }).handover).toBe(false);
+  expect(ask({ state: recent, usedBytes: 4.65 * GB, growthBytesPerMin: slow }).reason).toContain('minimum interval');
+});
+
+test('BOUND 5c — the minimum interval yields once the cgroup kill is imminent (prod 2026-09-16 08:00)', () => {
+  // A swap 182 s ago, rss at 5.5 of 6 GB and climbing 1.7 GB/min. Below 80% the
+  // interval still paces; at or above it the swap goes ahead. A spent budget
+  // still refuses — the hard bound is the budget, not the interval.
+  const recent: HandoverState = { attempts: [T0 - 182_000] };
+  expect(ask({ state: recent, usedBytes: 0.79 * LIMIT }).handover).toBe(false);
+  expect(ask({ state: recent, usedBytes: 0.79 * LIMIT }).reason).toContain('minimum interval');
+  expect(ask({ state: recent, usedBytes: 0.92 * LIMIT }).handover).toBe(true);
+  expect(ask({ state: { attempts: [...spentState(MAX_PER_DAY - 1).attempts, T0 - 182_000] }, usedBytes: 0.92 * LIMIT }).handover).toBe(false);
 });
 
 /**
@@ -387,7 +442,8 @@ test('the constants are the ones the derivation argues for', () => {
   expect(HEALTHY_CEILING_BYTES).toBe(2 * GB);
   expect(SUSTAIN_SAMPLES).toBe(2);
   expect(MIN_INTERVAL_MS).toBe(15 * 60_000);
-  expect(MAX_PER_DAY).toBe(96);
+  expect(BUDGET_SUSTAINED_INTERVAL_MS).toBe(5 * 60_000);
+  expect(MAX_PER_DAY).toBe(288);
 });
 
 test('the budget is the ceiling the minimum interval already imposes, not a policy limit', () => {
@@ -398,10 +454,14 @@ test('the budget is the ceiling the minimum interval already imposes, not a poli
   // 1012, and the leader lease left to expire on its 30 s TTL fleet-wide, all in
   // exchange for a diagnostic the handover alerts already carried.
   //
-  // So the cap is now pinned to the rate the mechanism can physically reach:
-  // one handover per MIN_INTERVAL_MS. Past that the refusal means the budget
-  // arithmetic itself is wrong, which is the only thing it is still guarding.
-  expect(MAX_PER_DAY).toBe(Math.floor(24 * 3_600_000 / MIN_INTERVAL_MS));
+  // So the cap is pinned to the rate the mechanism can physically reach. That
+  // used to be one handover per MIN_INTERVAL_MS (96/day). Since 2026-09-16 the
+  // interval yields when the cgroup kill is imminent, so the physical rate is
+  // set by the swap itself (~40 s) and the cap sits at one per
+  // BUDGET_SUSTAINED_INTERVAL_MS — above the old bound, never below it. Past
+  // that the refusal means the budget arithmetic itself is wrong.
+  expect(MAX_PER_DAY).toBe(Math.floor(24 * 3_600_000 / BUDGET_SUSTAINED_INTERVAL_MS));
+  expect(MAX_PER_DAY).toBeGreaterThan(Math.floor(24 * 3_600_000 / MIN_INTERVAL_MS));
 
   // The bounds that actually prevent a flap are untouched, and none of them was
   // ever this number. Proved rather than asserted: at the new cap, a CP that is
@@ -420,7 +480,10 @@ test('the budget is the ceiling the minimum interval already imposes, not a poli
   }
   // 24 h at one per 15 min, inclusive of the first — never a tighter loop.
   expect(handovers).toBe(MAX_PER_DAY + 1);
-  expect(handovers).toBeLessThanOrEqual(24 * 60 / 15 + 1);
+  // Pinned at 98% of the cap, every sample is "imminent" (OOM_IMMINENT_FRACTION),
+  // so the interval yields on purpose and the budget is what bounds the run —
+  // MAX_PER_DAY, plus the one attempt that spends it.
+  expect(handovers).toBeLessThanOrEqual(MAX_PER_DAY + 1);
 });
 
 // ── the sweep/handover deadlock, prod 2026-09-07 ────────────────────────────
@@ -469,4 +532,34 @@ test('launchHandover waits for the SWAP, not just for systemd-run to fork', () =
   const body = src.slice(i, i + 2500);
   expect(body).toContain("'--wait'");
   expect(body).toContain("'--unit=platinum-cp-handover'");
+});
+
+// ── the swap that worked was paged as a launch failure, prod 2026-09-15 ──────
+
+test('the swap stopping THIS unit is success, not "systemd-run failed"', () => {
+  // 16:19:09 green launched the handover; 16:19:11 blue passed its gate and
+  // cp-swap.sh ran `systemctl stop platinum-control-plane@green`. That stop
+  // SIGTERMs every process in green's cgroup — including the `systemd-run
+  // --wait` client — so the client died 143 while green itself was still
+  // draining, the await resolved, and green paged cp.memory.handover_failed
+  // ("no peer was started, so there is no outage") four seconds before
+  // cp-handover.sh logged SWAP OK. The peer HAD started. Nothing had failed.
+  expect(classifyHandoverExit(143)).toBe('took-us-down');
+  expect(HANDOVER_CLIENT_TERMINATED_EXIT).toBe(128 + 15);
+});
+
+test('a refused or failed swap is still a failure — the abort path must keep paging', () => {
+  // cp-swap.sh exits 1 when a CAS sweep holds the lease or the peer fails its
+  // health gate; systemd-run --wait hands that code back. That is the case
+  // memoryWatch has to report, and the 2026-09-07 page existed because it was
+  // once read as success.
+  expect(classifyHandoverExit(1)).toBe('failed');
+  expect(classifyHandoverExit(2)).toBe('failed');
+  // 137 (128 + 9) is the OOM killer, never the swap; an unknown exit is not success.
+  expect(classifyHandoverExit(137)).toBe('failed');
+  expect(classifyHandoverExit(null)).toBe('failed');
+});
+
+test('exit 0 from the wrapper is success', () => {
+  expect(classifyHandoverExit(0)).toBe('completed');
 });

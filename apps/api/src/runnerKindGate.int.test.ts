@@ -68,6 +68,9 @@ dbTest('microvm is admitted everywhere it should be, including on malformed meta
   expect(got).toEqual([plain, microOnly, isolateHost, emptyArr, junk].sort());
 });
 
+dbTest('cell is admitted ONLY where a host advertised the isolate runner', async () => {
+  expect(await admitted('cell')).toEqual([isolateHost]);
+});
 
 dbTest('an unknown runtime is admitted nowhere, and still does not throw', async () => {
   expect(await admitted('runtime_from_the_future')).toEqual([]);
@@ -119,6 +122,12 @@ dbTest('schedule() places a microVM on a host that advertises only microvm', asy
   expect([capMicro, capIsolate]).toContain(p!.hostId);
 });
 
+dbTest('schedule() places a CELL only on the host advertising the isolate runner', async () => {
+  const { schedule } = await import('./scheduler');
+  const p = await schedule({ cpu: 1, ramMb: 512, diskGb: 2, region: 'test-dc', runtime: 'cell' });
+  expect(p, 'a cell must be placeable on the isolate host').toBeTruthy();
+  expect(p!.hostId, 'a cell landed on a host that never advertised the isolate runner').toBe(capIsolate);
+});
 
 dbTest('with no isolate host in the region, a cell finds NO capacity rather than landing anywhere', async () => {
   const { schedule } = await import('./scheduler');
@@ -135,7 +144,3 @@ dbTest('cleanup: release what these placements booked', async () => {
   await pg!`DELETE FROM hosts WHERE id IN (${capMicro}, ${capIsolate})`;
   expect(true).toBe(true);
 });
-
-// COVERAGE THAT LEFT WITH THE CELL RUNTIME. These cases drive the excluded
-// runtime through the real route; without a cell entry in RUNTIMES there is no
-// subject to gate. Recoverable verbatim from the commit that removed them.

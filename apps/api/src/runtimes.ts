@@ -199,16 +199,62 @@ export const RUNTIMES: Record<string, RuntimeDef> = {
       volumes: false, gpu: false, resize: false, customImage: false,
     },
   },
-  // THE `cell` RUNTIME IS DELIBERATELY ABSENT FROM THIS RELEASE.
+  // PLANNED — structure only, same rules as `wasm` above.
   //
-  // Its entry, and the celld runtime and Workers surfaces it describes, are
-  // unfinished. This build ships the runtime REGISTRY -- the billed units, the
-  // runner kinds, the tenant-boundary and state-persistence vocabulary -- because
-  // the metering work is written against them, without the one entry that has no
-  // working implementation behind it.
+  // A DURABLE CELL: a named, single-threaded V8 isolate with a private SQLite
+  // database, continuously replicated to object storage (celld's model, which
+  // is Cloudflare's Durable Objects). Deliberately a SEPARATE key from `wasm`:
+  // that entry describes an EPHEMERAL backend (hasPersistentDisk false, no
+  // pause/resume, no snapshot) and a cell is the opposite — durability is the
+  // entire point. Reusing it would put a lie in the capability table that the
+  // scheduler and biller then read. `wasm` stays unclaimed for a Wasmtime/Spin
+  // -class backend where the wasm sandbox IS the isolation boundary; here wasm
+  // would run INSIDE V8 and is a language option, not a boundary.
   //
-  // Nothing here needs deleting to add it back: it was a self-contained key in
-  // this map, and every consumer reads the map rather than naming the runtime.
+  // Isolation is 'v8-isolate' — strictly weaker than a microVM, so a cell
+  // runtime is only safe when every cell on one runner belongs to ONE tenant
+  // (celld's own docs: "not safe for hostile multi-tenant use"). The tenant
+  // boundary stays the hypervisor; runnerKind 'isolate' keeps these off every
+  // host until one explicitly advertises that runner.
+  //
+  // Capabilities measured against celld v0.3.0, 2026-08-27:
+  //   pauseResume  /stop keeps the disk, /start COLD-BOOTS: the host skips the
+  //                memory image for a cell (state is in the bucket, the Worker
+  //                version is read at boot). Measured on dev 2026-09-05: API
+  //                says running 1.5 s after /start, celld listening ≈ 2.9 s;
+  //                the "0.99 ms warm read" is celld's DO hibernation inside a
+  //                running node, not this transition.
+  //   snapshot     FALSE on purpose — LTX replication already IS a continuous
+  //                snapshot; a second VM-level one would be a stale duplicate
+  //   exec/pty     a cell is not a shell
+  //   files        storage is a SQLite handle, not a filesystem
+  cell: {
+    key: 'cell',
+    label: 'Durable cell',
+    status: 'available',
+    description: 'Stateful V8 isolate with a private SQLite database replicated to object storage — implemented, and gated OFF by default: create returns 501 until an operator enables flags.cell_runtime_enabled.',
+    runnerKind: 'isolate',
+    isolation: 'v8-isolate',
+    // ONE ORG PER RUNNER. Cells are isolates inside one celld process; an
+    // escape reads the neighbour's SQLite. This is the field that makes the
+    // paragraph above enforceable.
+    tenantBoundary: 'runner',
+    // LTX streams the cell's SQLite to the bucket as it runs, so a stopped cell
+    // needs no snapshot and a started one rebuilds from object storage. This is
+    // what makes scale-to-zero cheap for this runtime and only this one.
+    statePersistence: 'replicated',
+    // Billed EXACTLY like a microVM today, because billing.ts is runtime-blind
+    // and meters the sandbox row. This said ['cpu','ram','requests'] — wrong
+    // twice: nothing counts a request, and storage IS charged. Per-request is
+    // the right model for a runtime whose cells hibernate to nothing, and it is
+    // one of the things that must be built before the operator flag is turned
+    // on. It is not built.
+    resources: { cpuUnit: 'cpu-ms', memoryUnit: 'mib', hasPersistentDisk: true, billed: ['cpu', 'ram', 'storage', 'requests'] },
+    capabilities: {
+      exec: false, pty: false, files: false, snapshot: false, pauseResume: true,
+      volumes: false, gpu: false, resize: false, customImage: false,
+    },
+  },
 };
 
 export const knownRuntime     = (k: string): boolean => Object.prototype.hasOwnProperty.call(RUNTIMES, k);

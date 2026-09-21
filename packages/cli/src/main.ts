@@ -21,8 +21,7 @@ import { whoamiCommand } from './commands/whoami';
 import { sandboxCommand } from './commands/sandbox';
 import { templateCommand } from './commands/template';
 import { volumeCommand } from './commands/volume';
-// workerCommand is not registered: `pt worker` drives /v1/workers, which this
-// release does not serve.
+import { workerCommand } from './commands/worker';
 import { regionsCommand } from './commands/regions';
 import { appCommand } from './commands/app';
 import { keyCommand } from './commands/key';
@@ -48,6 +47,7 @@ const main = defineCommand({
     sandbox: sandboxCommand,
     template: templateCommand,
     volume: volumeCommand,
+    worker: workerCommand,
     regions: regionsCommand,
     app: appCommand,
     key: keyCommand,
@@ -106,6 +106,8 @@ const EXAMPLES: Record<string, [string, string][]> = {
     ['pt volume create --size 10 --sandbox <id>', 'create a 10 GB volume + hot-attach to a running sandbox'],
     ['pt volume attach <vol> --sandbox <id>', 'attach an existing volume'],
     ['pt volume list', 'list volumes'],
+    ['pt volume sync status <vol>', 'what is durable, and whether a receipt proves it'],
+    ['pt volume sync barrier <vol> --idempotency-key <key>', 'take a verifiable durability barrier'],
   ],
   'pt app': [
     ['pt app create my-app --image ghcr.io/me/app:latest --port 8080', 'create an on-demand app'],

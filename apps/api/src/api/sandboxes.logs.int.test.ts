@@ -41,8 +41,25 @@ afterAll(async () => {
   await pg.end();
 });
 
+dbTest('a stopped cell answers 409 naming its state — the panel offers "start it" instead of a dead read', async () => {
+  const res = await logs(CELL);
+  expect(res.status).toBe(409);
+  const body = (await res.json()) as any;
+  expect(body.code).toBe('sandbox_not_running');
+  expect(body.state).toBe('stopped');
+});
 
+dbTest("an unknown source is a 400 that lists the cell's sources — checked BEFORE the state, so a stopped cell still yields its tabs", async () => {
+  const res = await logs(CELL, '?source=nope');
+  expect(res.status).toBe(400);
+  expect(((await res.json()) as any).sources).toEqual(['celld', 'boot']);
+});
 
+dbTest('a tail outside 1..2000 is a 400', async () => {
+  expect((await logs(CELL, '?source=celld&tail=0')).status).toBe(400);
+  expect((await logs(CELL, '?source=celld&tail=2001')).status).toBe(400);
+  expect((await logs(CELL, '?source=celld&tail=abc')).status).toBe(400);
+});
 
 dbTest("a microVM does not get a cell's source names, and its own default source exists", async () => {
   expect((await logs(VM, '?source=celld')).status).toBe(400);
@@ -53,7 +70,3 @@ dbTest("a microVM does not get a cell's source names, and its own default source
 dbTest('a sandbox that does not exist is 404, never a guess', async () => {
   expect((await logs('sbx_does_not_exist')).status).toBe(404);
 });
-
-// COVERAGE THAT LEFT WITH THE CELL RUNTIME. These cases drive the excluded
-// runtime through the real route; without a cell entry in RUNTIMES there is no
-// subject to gate. Recoverable verbatim from the commit that removed them.

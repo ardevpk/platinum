@@ -40,6 +40,13 @@ const probeFor = (label: string) => {
   return p;
 };
 
+dbTest('a cell is REFUSED the terminal, and told why', () => {
+  const p = probeFor('cell');
+  expect(p.shell, 'a cell must never reach a shell').toBe(false);
+  expect(p.code, 'expected a policy close (1008)').toBe(1008);
+  expect(p.reason).toContain('cell');
+  expect(p.reason).toContain('terminal');
+});
 
 // THE OTHER THREE GUARDS ON THIS PATH.
 //
@@ -93,7 +100,3 @@ dbTest('A MICROVM IS UNTOUCHED — it must fail at the guest, never at the gate'
   const p = probeFor('microvm');
   expect(p.code, 'a microVM must not be refused by the capability gate').not.toBe(1008);
 });
-
-// COVERAGE THAT LEFT WITH THE CELL RUNTIME. These cases drive the excluded
-// runtime through the real route; without a cell entry in RUNTIMES there is no
-// subject to gate. Recoverable verbatim from the commit that removed them.

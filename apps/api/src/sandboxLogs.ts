@@ -26,10 +26,24 @@ export interface LogSource {
 }
 
 export const LOG_SOURCES: Record<string, Record<string, LogSource>> = {
-  // The `cell` entry is omitted with the runtime itself. Its own invariant test
-  // -- every runtime in this table must be a registered runtime -- is what caught
-  // it: a log source for a runtime that is not in RUNTIMES describes files no
-  // sandbox in this build can produce, and the API would offer them.
+  cell: {
+    // celld's stdout+stderr, ONE stream: infra/celld/celld-boot.sh start_node
+    // redirects `>>"$LOG_DIR/celld-$1.log" 2>&1`. Isolate lifecycle, node
+    // lease, websocket accepts, eviction snapshots — and whatever the runtime
+    // prints on the Worker's behalf. Node 0 only: pt-celld.spec.json pins
+    // CELLD_NODES=1, and interleaving two nodes' files would not be a log.
+    celld: {
+      path: '/var/log/celld-0.log',
+      description: 'celld node 0 — the runtime hosting the Worker: isolate lifecycle, node lease, websockets, evictions',
+    },
+    // The boot supervisor: `exec >>"$LOG" 2>&1` at the top of celld-boot.sh.
+    // Appended, never truncated, so it is also the history of every node
+    // restart with its rc and backoff — the file that explained the 95 minutes.
+    boot: {
+      path: '/var/log/celld-boot.log',
+      description: 'celld-boot supervisor — eth0 bring-up, node starts, EXITED/restart lines',
+    },
+  },
   microvm: {
     // infra/scripts/template-from-docker.sh:871 —
     // `/sbin/pt-app </dev/null >/var/log/pt-app.log 2>&1 &`. Present on an

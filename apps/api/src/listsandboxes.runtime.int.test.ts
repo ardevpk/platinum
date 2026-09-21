@@ -45,6 +45,15 @@ afterAll(async () => {
   await pg.end();
 });
 
+dbTest('?runtime=cell returns the cell and not the microVM', async () => {
+  const res = await app.request('/?paginated=true&runtime=cell');
+  expect(res.status).toBe(200);
+  const body = await res.json() as any;
+  const ids = body.rows.map((r: any) => r.id);
+  expect(ids).toContain(cellId);
+  expect(ids).not.toContain(vmId);
+  expect(body.rows.every((r: any) => r.runtime === 'cell')).toBe(true);
+});
 
 dbTest('and without the filter both come back, each carrying its runtime', async () => {
   const res = await app.request('/?paginated=true');
@@ -54,6 +63,10 @@ dbTest('and without the filter both come back, each carrying its runtime', async
   expect(byId.get(vmId)).toBe('microvm');
 });
 
-// COVERAGE THAT LEFT WITH THE CELL RUNTIME. These cases drive the excluded
-// runtime through the real route; without a cell entry in RUNTIMES there is no
-// subject to gate. Recoverable verbatim from the commit that removed them.
+dbTest('an unknown runtime is a 400 naming the known ones, not an empty page', async () => {
+  const res = await app.request('/?paginated=true&runtime=celll');
+  expect(res.status).toBe(400);
+  const body = await res.json() as any;
+  expect(body.known).toContain('cell');
+  expect(body.known).toContain('microvm');
+});

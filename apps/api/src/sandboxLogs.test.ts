@@ -19,13 +19,30 @@ test('every runtime in the log table is a registered runtime, and every path is 
   }
 });
 
+test('a cell exposes exactly the two files its boot script writes', () => {
+  // infra/celld/celld-boot.sh: `LOG="$LOG_DIR/celld-boot.log"; exec >>"$LOG" 2>&1`
+  // and start_node's `>>"$LOG_DIR/celld-$1.log" 2>&1`, with $1 = 0 (CELLD_NODES=1).
+  expect(resolveLogSource('cell', 'celld')).toMatchObject({ ok: true, path: '/var/log/celld-0.log' });
+  expect(resolveLogSource('cell', 'boot')).toMatchObject({ ok: true, path: '/var/log/celld-boot.log' });
+  expect(logSourcesFor('cell').sort()).toEqual(['boot', 'celld']);
+});
 
+test('without ?source= a cell answers with celld — the file that carries the Worker', () => {
+  const r = resolveLogSource('cell', undefined);
+  expect(r).toMatchObject({ ok: true, source: 'celld', path: '/var/log/celld-0.log' });
+});
 
 test('a microVM keeps the App log the apps route already reads', () => {
   expect(resolveLogSource('microvm', 'app')).toMatchObject({ ok: true, path: '/var/log/pt-app.log' });
   expect(resolveLogSource('microvm', undefined)).toMatchObject({ ok: true, source: 'app' });
 });
 
+test('a source another runtime has is not silently borrowed', () => {
+  // `app` is a microVM source; a cell has no pt-app. `celld` is a cell source;
+  // a microVM runs no celld. Each refusal names what IS available.
+  expect(resolveLogSource('cell', 'app')).toEqual({ ok: false, runtime: 'cell', reason: 'unknown_source', sources: ['celld', 'boot'] });
+  expect(resolveLogSource('microvm', 'celld')).toEqual({ ok: false, runtime: 'microvm', reason: 'unknown_source', sources: ['app'] });
+});
 
 test('a row with no runtime is a microVM, as runtimeGate reads it', () => {
   expect(resolveLogSource(null, undefined)).toMatchObject({ ok: true, runtime: 'microvm', source: 'app' });
@@ -36,6 +53,10 @@ test('a runtime with no log table is unsupported, not a 404 on a file', () => {
   expect(resolveLogSource('wasm', undefined)).toEqual({ ok: false, runtime: 'wasm', reason: 'unsupported_runtime', sources: [] });
 });
 
+test('/:id/logs is not gated on exec — that is the reason the route exists', () => {
+  expect(requiredCapability('/sbx_A/logs')).toBeNull();
+  expect(RUNTIMES.cell.capabilities.exec).toBe(false);
+});
 
 test('?tail= is an integer in [1, MAX_TAIL]; absent means DEFAULT_TAIL', () => {
   expect(parseTailQuery(undefined)).toBe(DEFAULT_TAIL);
@@ -90,8 +111,3 @@ test('parseLogTail: keeps the LAST n lines, drops the trailing newline and CRs, 
   // a blank line INSIDE the log is content
   expect(parseLogTail('a\n\nb\n', 5)).toEqual({ lines: ['a', '', 'b'], truncated: false });
 });
-
-// COVERAGE THAT LEFT WITH THE CELL RUNTIME. These cases asserted on the cell
-// log sources, which are removed with the runtime -- a log source for a runtime
-// not in RUNTIMES describes files no sandbox in this build can produce. The
-// remaining cases still pin the table's invariants for every runtime present.

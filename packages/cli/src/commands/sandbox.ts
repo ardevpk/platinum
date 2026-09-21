@@ -118,6 +118,7 @@ const list = defineCommand({
     ...GLOBAL_ARGS,
     state: { type: 'string', description: 'Filter by state (running, stopped, …)' },
     runtime: { type: 'string', description: 'Filter by runtime (microvm, cell, …)' },
+    worker: { type: 'string', description: "Filter by a cell's Worker (folder under the org prefix)" },
     parent: { type: 'string', description: 'Only children of this sandbox' },
     roots: { type: 'boolean', description: 'Only top-level sandboxes (no parent)' },
     limit: { type: 'string', description: 'Max rows (default 50)' },
@@ -126,6 +127,7 @@ const list = defineCommand({
     const q: Record<string, unknown> = { paginated: 'true', limit: args.limit || '50' };
     if (args.state) q.state = args.state;
     if (args.runtime) q.runtime = args.runtime;
+    if (args.worker) q.worker = args.worker;
     // --roots and --parent are the same server-side filter; 'none' is the
     // sentinel the API takes for "no parent".
     if (args.roots) q.parent_id = 'none';
@@ -163,6 +165,7 @@ const create = defineCommand({
     disk: { type: 'string', description: 'Disk in GB' },
     region: { type: 'string', description: 'Region' },
     runtime: { type: 'string', description: 'Execution backend (see `pt api /v1/runtimes`); default microvm' },
+    worker: { type: 'string', description: "A cell's Worker: its folder under the org's storage prefix. Only with --runtime cell" },
     parent: { type: 'string', description: 'Create as a child of this sandbox' },
     env: { type: 'string', description: 'Env vars "K=V,K2=V2"' },
     secret: { type: 'string', description: 'Org secret to attach (name or sec_… id). Repeatable; comma-separated also works' },
@@ -189,6 +192,7 @@ const create = defineCommand({
     if (args.disk) body.disk_gb = Number(args.disk);
     if (args.region || ctx.region) body.region = args.region || ctx.region;
     if (args.runtime) body.runtime = args.runtime;
+    if (args.worker) body.worker = args.worker;
     if (args.parent) body.parent_id = args.parent;
     if (args.env) {
       const env: Record<string, string> = {};
@@ -819,7 +823,16 @@ const ssh = defineCommand({
     }
 
     const { default: WebSocket } = await import('ws');
-    const wsUrl = ctx.apiUrl.replace(/^http/, 'ws') + `/v1/sandboxes/${id}/terminal`;
+    // A WebSocket cannot be proxied between control planes, so open it at the
+    // origin that OWNS the sandbox (its region's control plane, `api_url` on the
+    // sandbox object). One GET first; on a single-region deployment the answer
+    // is the same origin we were going to use anyway.
+    let origin = ctx.apiUrl;
+    try {
+      const s = await ctx.client.get(`/v1/sandboxes/${id}`);
+      if (typeof s?.api_url === 'string' && s.api_url) origin = s.api_url;
+    } catch { /* fall back to the configured origin; the server will say why */ }
+    const wsUrl = origin.replace(/\/+$/, '').replace(/^http/, 'ws') + `/v1/sandboxes/${id}/terminal`;
     const ws = new WebSocket(wsUrl, { headers: { authorization: `Bearer ${ctx.token}` } });
 
     const stdin = process.stdin as NodeJS.ReadStream & { setRawMode?: (v: boolean) => void };

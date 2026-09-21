@@ -16,7 +16,26 @@ test('INERT for microVMs — it cannot change any behaviour that exists today', 
   }
 });
 
+test('a cell is refused exactly what it does not declare', () => {
+  const refused = ['/sbx_A/exec', '/sbx_A/run-code', '/sbx_A/terminal', '/sbx_A/files',
+                   '/sbx_A/files/list', '/sbx_A/snapshot', '/sbx_A/snapshots',
+                   '/sbx_A/archive', '/sbx_A/resize', '/sbx_A/volumes'];
+  for (const p of refused) {
+    const r = runtimeRefusal(p, 'cell');
+    expect(r, `${p} must be refused`).toBeTruthy();
+    expect(r!.status).toBe(501);
+    expect(r!.body.code).toBe('runtime_capability_unsupported');
+    expect(r!.body.runtime).toBe('cell');
+  }
+});
 
+test('a cell keeps what it DOES declare — pauseResume is the product', () => {
+  // celld hibernates a cell and wakes it in 69.8 ms. /stop and /start must work.
+  expect(RUNTIMES.cell.capabilities.pauseResume).toBe(true);
+  for (const p of ['/sbx_A/stop', '/sbx_A/start', '/sbx_A/logs', '/sbx_A/state', '/sbx_A']) {
+    expect(runtimeRefusal(p, 'cell'), p).toBeNull();
+  }
+});
 
 test('control-plane routes are never gated — they mean the same for every runtime', () => {
   for (const p of ['/sbx_A', '/sbx_A/logs', '/sbx_A/metrics', '/sbx_A/state',
@@ -25,6 +44,13 @@ test('control-plane routes are never gated — they mean the same for every runt
   }
 });
 
+test('the error names the runtime AND the capability, so a caller can act on it', () => {
+  const r = runtimeRefusal('/sbx_A/exec', 'cell')!;
+  expect(r.body.capability).toBe('exec');
+  expect(r.body.error).toContain('cell');
+  expect(r.body.error).toContain('Durable cell');   // the human label
+  expect(r.body.error).toContain('running a command');
+});
 
 test('FAIL-OPEN on an unknown runtime — a rollback must not become an outage', () => {
   // A row carrying a runtime this build does not know means the PREVIOUS build
@@ -65,7 +91,30 @@ test('a microVM can do both, so nothing existing changes', () => {
   expect(createCapabilityRefusal(undefined, { gpus: 8, image: {} })).toBeNull();
 });
 
+test('a cell cannot be handed a GPU it has no path to', () => {
+  // The only GPU check on the create path is an ORG ACCESS gate, so a
+  // GPU-enabled org could attach a scarce passthrough device to a runtime that
+  // runs V8 isolates and has no GPU path at all — wasted hardware, on the bill.
+  expect(RUNTIMES.cell.capabilities.gpu).toBe(false);
+  const r = createCapabilityRefusal('cell', { gpus: 1 });
+  expect(r?.status).toBe(400);
+  expect(r?.body.capability).toBe('gpu');
+  expect(r?.body.runtime).toBe('cell');
+  // Zero and absent are not a request for one.
+  expect(createCapabilityRefusal('cell', { gpus: 0 })).toBeNull();
+  expect(createCapabilityRefusal('cell', {})).toBeNull();
+});
 
+test('a cell refuses an inline image BEFORE the build, not after', () => {
+  // It was already refused — by the template allowlist, after the inline build
+  // had run. Minutes of real work, then an error about templates rather than
+  // about the image the caller actually asked for.
+  expect(RUNTIMES.cell.capabilities.customImage).toBe(false);
+  const r = createCapabilityRefusal('cell', { image: { base_image: 'python:3.12-slim' } });
+  expect(r?.status).toBe(400);
+  expect(r?.body.capability).toBe('customImage');
+  expect(r?.body.error).toContain('template');
+});
 
 test('an unknown runtime is left to the create path to reject', () => {
   // Refusing here too would answer with the wrong error for a runtime the
@@ -86,6 +135,21 @@ test('FENCE: the check runs before the inline build', async () => {
   expect(check, 'the capability check must precede the inline image build').toBeLessThan(build);
 });
 
+test('fork and clone are refused for a cell — they are the split-ownership hazard', () => {
+  // Both copy a running sandbox into a new one. For a cell that means a second
+  // celld node carrying the parent's identity, pointed at the parent's bucket
+  // prefix: two nodes owning one cell, which is the exact condition celld's
+  // startup probe refuses and names in its own words.
+  //
+  // The child would also boot holding the PARENT's storage credential, bound to
+  // the parent's guest address — so the symptom would read as permissions
+  // rather than as the ownership split underneath.
+  for (const path of ['/sbx_A/fork', '/sbx_A/clone', '/sbx_A/restore']) {
+    const r = runtimeRefusal(path, 'cell');
+    expect(r, `${path} must be refused for a cell`).toBeTruthy();
+    expect(r!.body.capability, path).toBe('snapshot');
+  }
+});
 
 test('and a microVM forks and clones exactly as before', () => {
   // These are the product for a microVM. Gating them for everything would be a
@@ -137,8 +201,3 @@ test('FENCE: every sandbox.start enqueue carries runtime and orgId', async () =>
     `these sandbox.start enqueues omit runtime/orgId, so a cell started there loses storage silently`)
     .toEqual([]);
 });
-
-// COVERAGE THAT LEFT WITH THE CELL RUNTIME. The cases removed here asserted on
-// the cell runtime or its backend, neither of which this release ships. They are
-// inapplicable rather than weakened, and are recoverable verbatim from the commit
-// that removed them, and from main.
