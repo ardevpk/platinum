@@ -194,6 +194,10 @@ const TIER_BOOLEAN_FIELDS = new Set([
 // patch never deletes or overwrites an unknown field.
 export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'tier',
+  // A region is granted per org (orgGrantedRegions). Without this the grant can
+  // only be written by replacing limits.org_overrides whole — a read-modify-write
+  // across every org's settings — so the capability existed and was unusable.
+  'regions',
   'apps', 'volumes', 'sharedVolumes', 'localVolumes',
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
   'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxRetentionDays',
@@ -1043,7 +1047,6 @@ export const REGISTRY: Record<string, CfgDef> = {
   //
   // It has never run on a real Platinum host. Turn this on deliberately, per
   // environment, after it has.
-  'flags.region_picker_fanout': { type: 'boolean', default: false, category: 'flags', description: 'GET /v1/regions merges the regions its siblings report, instead of only the ones this control plane has placeable hosts for. OFF until a create can ROUTE cross-region: crossRegionProxy covers the per-sandbox routes under /v1/sandboxes/:id and not the create, so a caller who picks a region this control plane does not serve is refused for no capacity. Turning this on before then advertises a region nobody here can place into.' },
   'flags.cell_runtime_enabled': { type: 'boolean', default: false, category: 'flags', description: 'The `cell` runtime (celld durable objects). OFF = creating a sandbox with runtime:cell is refused (501 runtime_not_enabled) even where the registry marks it available and hosts advertise the isolate runner. Turn on per environment only after the runtime has been validated on a real host.' },
   // Persistent volumes (/v1/volumes). OFF by default → the namespace 404s, is
   // ABSENT from the OpenAPI spec + generated SDKs, and the dashboard tab hides.
@@ -1640,7 +1643,6 @@ export const K = {
   PURCHASE_INVOICES:     'flags.purchase_invoices',
   TOPUP_INVOICES:        'flags.topup_invoices',
   REGIONS:          'placement.regions',
-  REGION_PICKER_FANOUT: 'flags.region_picker_fanout',
 } as const;
 
 const REFRESH_MS = 20_000;
@@ -2679,7 +2681,13 @@ export async function patchOrgOverride(
     if (value === undefined) throw new Error(`set.${field} must be JSON-compatible`);
   }
 
-  const result = await db.transaction(async (tx) => {
+  // app_config is a GLOBAL table. This was the fourth writer of it still on the
+  // regional client, and the only one a test caught rather than a reader: from a
+  // regional control plane every org-override patch died on "permission denied
+  // for table app_config", because the regional copy is REVOKEd (see
+  // scripts/regional-grants.ts). dbGlobal IS db in a single-database
+  // deployment, so nothing changes there.
+  const result = await dbGlobal.transaction(async (tx) => {
     // hashtext is available on every PostgreSQL version Platinum supports.
     // A collision can only serialize two unrelated config writers; it cannot
     // weaken the lock for this key.
