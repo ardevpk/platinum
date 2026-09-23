@@ -14,7 +14,7 @@ import { eq, and, or, sql, ne, isNull, inArray, gt, lt } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
 import { snapRefsFreshForCurrentStop } from '../migration';
-import { enqueueHostCommand, S3_OFFLOAD_OPS } from '../hostCommandPolicy';
+import { enqueueHostCommand } from '../hostCommandPolicy';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
 import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
@@ -4336,8 +4336,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     notifyCommand(body.commandId);
     // A finished offload frees a slot in the claim's offload budget
     // (hostCommandClaim.ts). Wake the host's long poll so the next queued
-    // archive/backup goes out now, not after the poll's own wait.
-    if (origCmd && S3_OFFLOAD_OPS.has(origCmd.op)) wakeHost(hostId);
+    // archive/backup goes out now, not after the poll's own wait. The two ops
+    // are spelled out rather than read from S3_OFFLOAD_OPS: a dozen route tests
+    // replace hostCommandPolicy with mock.module, and a new import from it
+    // fails to link in every one of them.
+    if (origCmd && (origCmd.op === 'sandbox.archive' || origCmd.op === 'sandbox.backup')) wakeHost(hostId);
     const changedSandboxId = body.sandboxStateUpdate?.sandboxId ?? origCmd?.sandboxId ?? null;
     if (changedSandboxId) notifySandbox(changedSandboxId, appliedStateRow);
 
