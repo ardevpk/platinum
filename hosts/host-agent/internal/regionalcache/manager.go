@@ -403,6 +403,8 @@ func addMetrics(a, b Metrics) Metrics {
 		FillsSuppressed: a.FillsSuppressed + b.FillsSuppressed,
 		FillTimeouts:    a.FillTimeouts + b.FillTimeouts,
 		Corruptions:     a.Corruptions + b.Corruptions, SlowResponses: a.SlowResponses + b.SlowResponses,
+		RunnerUpHits: a.RunnerUpHits + b.RunnerUpHits, ReadRepairs: a.ReadRepairs + b.ReadRepairs,
+		FillsRedirected: a.FillsRedirected + b.FillsRedirected,
 	}
 }
 func (m *Manager) Close() {
