@@ -127,6 +127,11 @@ func (s SnapRefs) HasRootfs() bool { return s.RootfsManifestKey != "" }
 // that exist.
 var sidecarFileNames = []string{"config.json", "state.json", "stop-meta.json"}
 
+// optionalSidecarFileNames travel with the sidecar when present. vol-meta.json
+// names the volume mounts a memory resume must reopen (vol_attach.go); the
+// volume overlays themselves never travel.
+var optionalSidecarFileNames = []string{volMetaFile}
+
 // uploadVMDirToS3 pushes the sandbox's rootfs + stop-snap to S3.
 // Returns partial refs on partial success — the caller writes whichever
 // keys are populated and the cross-host pull respects the same per-field
@@ -144,6 +149,9 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 	if s3Client == nil {
 		return refs, fmt.Errorf("s3 not configured")
 	}
+	// A stop's snapshot upload has a deadline; the volume daemon yields most
+	// of the bucket's request budget to it meanwhile.
+	defer volUploadPressure()()
 	refs.S3Bucket = s3Client.Bucket()
 	generation, err := newResumeGeneration()
 	if err != nil {
@@ -201,7 +209,8 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 	sidecarBuf := &bytes.Buffer{}
 	tw := tar.NewWriter(sidecarBuf)
 	var nIncluded int
-	for _, name := range sidecarFileNames {
+	for i, name := range append(append([]string(nil), sidecarFileNames...), optionalSidecarFileNames...) {
+		optional := i >= len(sidecarFileNames)
 		p := filepath.Join(jailDir, "stop-snap", name)
 		data, rerr := os.ReadFile(p)
 		if rerr != nil {
@@ -222,7 +231,9 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 		if _, err := tw.Write(data); err != nil {
 			return refs, fmt.Errorf("sidecar tar write %s: %w", name, err)
 		}
-		nIncluded++
+		if !optional {
+			nIncluded++
+		}
 	}
 	if err := tw.Close(); err != nil {
 		return refs, fmt.Errorf("sidecar tar close: %w", err)
@@ -687,8 +698,11 @@ func untarBytesInto(body []byte, destDir string) error {
 	if err != nil {
 		return fmt.Errorf("abs dest: %w", err)
 	}
-	allowed := make(map[string]struct{}, len(sidecarFileNames))
+	allowed := make(map[string]struct{}, len(sidecarFileNames)+len(optionalSidecarFileNames))
 	for _, name := range sidecarFileNames {
+		allowed[name] = struct{}{}
+	}
+	for _, name := range optionalSidecarFileNames {
 		allowed[name] = struct{}{}
 	}
 	seen := make(map[string]struct{}, len(sidecarFileNames))
@@ -732,8 +746,14 @@ func untarBytesInto(body []byte, destDir string) error {
 			return fmt.Errorf("close %s: %w", out, err)
 		}
 	}
-	if len(seen) != len(sidecarFileNames) {
-		missing := make([]string, 0, len(sidecarFileNames)-len(seen))
+	required := 0
+	for _, name := range sidecarFileNames {
+		if _, ok := seen[name]; ok {
+			required++
+		}
+	}
+	if required != len(sidecarFileNames) {
+		missing := make([]string, 0, len(sidecarFileNames)-required)
 		for _, name := range sidecarFileNames {
 			if _, ok := seen[name]; !ok {
 				missing = append(missing, name)
@@ -885,20 +905,15 @@ func postPrefaultRAMDiscarded(sandboxID string, ramMb int, budgetS, waitedS int,
 	}, nil)
 }
 
-// postJuiceFSTransportEvent rides the same endpoint deliberately.
+// postGuestStateEvent rides the same endpoint deliberately.
 //
 // It is already in hostConfinement.ts ALLOWED, and a new host->CP route that is
 // not in that list 403s silently -- which is how a previous fix shipped dead.
 // The endpoint's contract is "this stop/start did something to the guest's
-// memory or transport that the tenant will notice and nothing else records", and
-// these causes are exactly that. The CP maps `cause` to the event kind, so the
-// two JuiceFS causes below land as juicefs_memory_image_discarded (warn) and
-// juicefs_transport_poisoned (error) rather than as prefault_ram_discarded.
-//
-// It is the generic "guest state changed underneath the tenant" poster, not a
-// JuiceFS-only one: snapshot-state-quarantined (stop_snapshot_sweep.go) uses the
-// same endpoint through transportEventPath.
-func postJuiceFSTransportEvent(sandboxID, cause, detail string) error {
+// memory that the tenant will notice and nothing else records"; the CP maps
+// `cause` to the event kind. snapshot-state-quarantined
+// (stop_snapshot_sweep.go) uses the same endpoint through transportEventPath.
+func postGuestStateEvent(sandboxID, cause, detail string) error {
 	return postJSON(transportEventPath(sandboxID), map[string]any{"cause": cause, "detail": detail}, nil)
 }
 

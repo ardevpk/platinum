@@ -70,6 +70,10 @@ export interface Config {
   usageExportLagSec: number;
   usageExportNoRetentionDays: number;
   usageExportDedupHours: number;
+  /** Volumes v1: minutes a mount may stay unflushed, a merge job wait, and hours without a completed block sweep. */
+  volUnflushedMin: number;
+  volMergeBacklogMin: number;
+  volSweepStaleHours: number;
   webhookUrl: string;
 }
 
@@ -180,6 +184,9 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     // may delete, so an alert measuring against a different window would
     // describe a cutoff nothing enforces.
     usageExportDedupHours: num('PT_USAGE_EXPORT_DEDUP_WINDOW_HOURS', 768),
+    volUnflushedMin:      num('PT_ALERT_VOL_UNFLUSHED_MIN', 15),
+    volMergeBacklogMin:   num('PT_ALERT_VOL_MERGE_BACKLOG_MIN', 30),
+    volSweepStaleHours:   num('PT_ALERT_VOL_SWEEP_STALE_HOURS', 36),
     webhookUrl:           env.PT_ALERT_WEBHOOK_URL ?? '',
   };
 }
@@ -352,6 +359,27 @@ export interface Metrics {
   /** Age of the oldest delivered row when retention is OFF and capture is ON.
    *  0 whenever a retention window exists, whether or not it is being met. */
   usageExportUnprunedAgeSec: number;
+  // ── Volumes v1 (added with the volume red-team fixes) ──────────────────────
+  // Every one of these is committed customer data that is not where it should
+  // be, and none of them makes any other check move.
+  /** Mounts unflushed longer than volUnflushedMin: their data lives only on one host's disk. */
+  volUnflushedStale: number;
+  /** Merge jobs parked as failed: committed data that is not on its volume's head. */
+  volMergeFailed: number;
+  /** Seconds the oldest pending/running merge job has waited. */
+  volMergeBacklogAgeSec: number;
+  /** Seconds since the block sweep (billing + reclaim) last completed, 0 while no volume is old enough to need it. */
+  volSweepStaleSec: number;
+  /** Commits whose commit.json has not reached S3 after 10 minutes. */
+  volCommitJsonLag: number;
+  /** Orgs whose last block sweep aborted: nothing reclaimed or billed for them. */
+  volSweepAborted: number;
+  /** Commits whose inline metadata is still only in Postgres after 5 minutes (the CP flushes at 30 s). */
+  volMetaFlushLag: number;
+  /** Volumes with a fast-acked block not in S3 after 5 minutes: it lives only on its writer and the L2 node. */
+  volFastAckPendingStale: number;
+  /** Fast-acked commits lost in the last 24 h (both copies gone; the head was rewound). */
+  volFastAckLost: number;
 }
 
 // How old the newest off-host copy of a RUNNING sandbox may get before it is an
@@ -1379,10 +1407,41 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
                                         'sandbox.restore','sandbox.restore_from_backup','sandbox.fetch_snap')),
                         '-infinity'::timestamptz))
               < now() - make_interval(mins => ${cfg.stuckStoppingMin})`],
+    // Volumes v1. Appended last so the positional suite keeps binding every
+    // earlier check to the metric it always did. Each degrades to a failed
+    // check (never a page) on a database without the volume tables.
+    ['volUnflushedStale', sql`SELECT count(*)::int AS n FROM volume_mounts
+        WHERE state = 'unflushed' AND unmounted_at IS NULL
+          AND updated_at < now() - make_interval(mins => ${cfg.volUnflushedMin})`],
+    // A parked job its mount has committed again (superseded_at) is no longer
+    // data at risk, and one on a deleted volume never will be.
+    ['volMergeFailed', sql`SELECT count(*)::int AS n FROM volume_merge_jobs j
+        WHERE j.state = 'failed' AND j.superseded_at IS NULL
+          AND EXISTS (SELECT 1 FROM volumes v WHERE v.id = j.volume_id AND v.deleted_at IS NULL)`],
+    ['volMergeBacklogAgeSec', sql`SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(created_at))::int, 0) AS n
+        FROM volume_merge_jobs WHERE state IN ('pending', 'running')`],
+    ['volSweepStaleSec', sql`
+      SELECT (CASE WHEN NOT EXISTS (SELECT 1 FROM volumes WHERE driver = 'vold' AND deleted_at IS NULL
+                                     AND created_at < now() - make_interval(hours => ${cfg.volSweepStaleHours}))
+                   THEN 0
+                   ELSE COALESCE(EXTRACT(EPOCH FROM now() - to_timestamp(
+                          (SELECT (value->>'lastSuccessAt')::bigint / 1000.0 FROM region_state WHERE key = 'vol.gc.block_sweep')))::bigint,
+                        ${cfg.volSweepStaleHours} * 3600 * 10)
+              END)::int AS n`],
+    ['volCommitJsonLag', sql`SELECT count(*)::int AS n FROM volume_commits
+        WHERE s3_written = false AND created_at < now() - interval '10 minutes'`],
+    ['volSweepAborted', sql`SELECT COALESCE((SELECT (value->>'abortedCount')::int FROM region_state
+        WHERE key = 'vol.gc.block_sweep'), 0) AS n`],
+    ['volMetaFlushLag', sql`SELECT count(*)::int AS n FROM volume_commits
+        WHERE meta_flushed = false AND created_at < now() - interval '5 minutes'`],
+    ['volFastAckPendingStale', sql`SELECT count(DISTINCT volume_id)::int AS n FROM volume_pending_blocks
+        WHERE lost_at IS NULL AND created_at < now() - interval '5 minutes'`],
+    ['volFastAckLost', sql`SELECT count(DISTINCT commit_id)::int AS n FROM volume_pending_blocks
+        WHERE lost_at > now() - interval '24 hours'`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0 };
+  const m: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0 };
   let diskDet = '';
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '';
@@ -1689,6 +1748,50 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
         + `${Math.round(m.usageExportUnprunedAgeSec / 86400)} days old — billing_usage_outbox is append-only and `
         + `nothing is removing it. limits.usage_export_retention_days is 0, which is the shipped default, so this `
         + `state is reached by enabling capture and changing nothing else. Set a retention window` });
+  // ── Volumes v1 ───────────────────────────────────────────────────────────
+  if (m.volUnflushedStale > 0)
+    alerts.push({ key: 'vol_unflushed', severity: 'critical', count: m.volUnflushedStale,
+      message: `${m.volUnflushedStale} volume mount(s) unflushed for over ${cfg.volUnflushedMin}m: their final commit keeps failing and the `
+        + `uncommitted data exists only on that host's disk (lost if the host dies). Usually S3 credentials or the bucket policy on that host. `
+        + `SELECT m.id, m.host_id, m.volume_id, m.error, m.updated_at FROM volume_mounts m WHERE m.state = 'unflushed' AND m.unmounted_at IS NULL ORDER BY m.updated_at` });
+  if (m.volMergeFailed > 0)
+    alerts.push({ key: 'vol_merge_failed', severity: 'critical', count: m.volMergeFailed,
+      message: `${m.volMergeFailed} volume merge job(s) parked as failed: committed data that is not on its volume's head. `
+        + `The side commits are pinned, and a mount that is still live commits the same changes again on its own (which clears this). `
+        + `The rest are from mounts that are gone. Read the reason (SELECT id, volume_id, error FROM volume_merge_jobs WHERE state = 'failed' `
+        + `AND superseded_at IS NULL), fix it, then POST /internal/admin/vol/merge-jobs/<id>/retry (it merges onto the current head, so its `
+        + `files overwrite newer versions of the same paths)` });
+  if (m.volMergeBacklogAgeSec > cfg.volMergeBacklogMin * 60)
+    alerts.push({ key: 'vol_merge_backlog', severity: 'warning', count: Math.round(m.volMergeBacklogAgeSec / 60),
+      message: `a volume merge job has waited ${Math.round(m.volMergeBacklogAgeSec / 60)}m: writers on that volume do not see each other's commits. `
+        + `A lost gateway host is reassigned within a minute, so this is a batch failing and backing off (volume_merge_jobs.error) or no healthy vol-capable host` });
+  if (m.volSweepStaleSec > cfg.volSweepStaleHours * 3600)
+    alerts.push({ key: 'vol_sweep_stale', severity: 'warning', count: Math.round(m.volSweepStaleSec / 3600),
+      message: `the volume block sweep has not completed for ${Math.round(m.volSweepStaleSec / 3600)}h: volume unique_bytes (the bill) is stale and `
+        + `deleted data is not reclaimed. Check the CP leader's '[vol-gc]' log lines and region_state 'vol.gc.block_sweep'` });
+  if (m.volCommitJsonLag > 0)
+    alerts.push({ key: 'vol_commit_json_lag', severity: 'warning', count: m.volCommitJsonLag,
+      message: `${m.volCommitJsonLag} volume commit(s) have no commit.json in S3 after 10 minutes: the bucket alone cannot rebuild those heads. `
+        + `The CP retries every minute; persistent lag means the CP cannot write to the volume bucket` });
+  if (m.volSweepAborted > 0)
+    alerts.push({ key: 'vol_sweep_aborted', severity: 'warning', count: m.volSweepAborted,
+      message: `the last volume block sweep aborted for ${m.volSweepAborted} org(s): their unique_bytes (the bill) was not refreshed and `
+        + `nothing of theirs was reclaimed. region_state 'vol.gc.block_sweep' -> abortedOrgs names them; the CP leader's '[vol-gc]' lines say why` });
+  if (m.volMetaFlushLag > 0)
+    alerts.push({ key: 'vol_meta_flush_lag', severity: 'warning', count: m.volMetaFlushLag,
+      message: `${m.volMetaFlushLag} volume commit(s) still hold their inline metadata only in Postgres after 5 minutes (the CP flushes it `
+        + `to S3 at 30 s): their commit.json waits, and past an hour the block sweep stops for that org. The CP leader's '[vol] metadata flush' `
+        + `lines say why; usually the CP cannot write to the volume bucket. SELECT id, volume_id, created_at FROM volume_commits WHERE meta_flushed = false` });
+  if (m.volFastAckPendingStale > 0)
+    alerts.push({ key: 'vol_fast_ack_pending_age', severity: 'warning', count: m.volFastAckPendingStale,
+      message: `${m.volFastAckPendingStale} volume(s) have fast-acked blocks that are not in S3 after 5 minutes: they exist only on the writing `
+        + `host's NVMe and the L2 node. A silent writer is covered by volume.flush_l2 on another host; this means S3 is failing or no vol_v>=2 host `
+        + `can run it. SELECT volume_id, host_id, l2_node, count(*), min(created_at) FROM volume_pending_blocks WHERE lost_at IS NULL GROUP BY 1, 2, 3` });
+  if (m.volFastAckLost > 0)
+    alerts.push({ key: 'vol_fast_ack_lost', severity: 'critical', count: m.volFastAckLost,
+      message: `${m.volFastAckLost} fast-acked volume commit(s) were LOST in the last 24h: the writing host and the L2 node both lost the blocks `
+        + `before they reached S3. Each volume's head was rewound to its last durable commit (a restore commit) and the writer's mounts were `
+        + `marked lost. SELECT DISTINCT volume_id, commit_id, host_id, l2_node, lost_at FROM volume_pending_blocks WHERE lost_at IS NOT NULL` });
   if (m.writerFenceHits > 0)
     alerts.push({ key: 'billing_writer_fenced', severity: 'critical', count: m.writerFenceHits,
       message: `${m.writerFenceHits} settlement(s) in the last 30m were REFUSED by the database billing fence`

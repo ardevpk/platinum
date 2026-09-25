@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -212,6 +213,9 @@ type Config struct {
 	OpenFor       time.Duration
 	SlowThreshold time.Duration
 	HTTPClient    *http.Client
+	// Class is sent as X-Platinum-Cache-Class on every request ("" for
+	// template chunks, VolCacheClass for volume blocks).
+	Class string
 }
 
 type endpointState struct {
@@ -386,6 +390,9 @@ func (e *endpointState) failure(now time.Time, openAfter int, openFor time.Durat
 type fillRequest struct {
 	sha  string
 	blob []byte
+	// pinUntil (unix seconds, 0: none) asks the node to keep the object from
+	// eviction until then.
+	pinUntil int64
 }
 
 // Metrics is a lock-free snapshot suitable for host heartbeat metadata and
@@ -435,6 +442,7 @@ type Client struct {
 	token          string
 	tokenMu        sync.RWMutex
 	hostID         string
+	class          string
 	http           *http.Client
 	requestTimeout time.Duration
 	fillTimeout    time.Duration
@@ -565,6 +573,7 @@ func NewClient(cfg Config) (*Client, error) {
 		endpoints:      states,
 		token:          cfg.BearerToken,
 		hostID:         strings.TrimSpace(cfg.HostID),
+		class:          cfg.Class,
 		http:           cfg.HTTPClient,
 		requestTimeout: cfg.RequestTimeout,
 		fillTimeout:    cfg.FillTimeout,
@@ -724,6 +733,63 @@ func (c *Client) GetVerified(ctx context.Context, sha string) ([]byte, []byte, e
 	return nil, nil, lastErr
 }
 
+// GetVerifiedAt reads a block from every node of the ring, starting with
+// node (the one a fast ack wrote it to; "" when not known), whatever
+// MaxReadNodes says. It answers ErrMiss only when node (or, with node "",
+// every node) answered a definite 404; an unreachable, unknown or failing
+// node is ErrUnavailable or its error, never a miss. volume.flush_l2 uses it:
+// a miss there rewinds a volume, so it must be proven.
+func (c *Client) GetVerifiedAt(ctx context.Context, sha, node string) ([]byte, []byte, error) {
+	if !validSHA(sha) {
+		return nil, nil, fmt.Errorf("invalid chunk sha")
+	}
+	order := c.order(sha)
+	if node != "" {
+		for i, ep := range order {
+			if ep.base.String() == node {
+				order = append([]*endpointState{ep}, append(append([]*endpointState(nil), order[:i]...), order[i+1:]...)...)
+				break
+			}
+		}
+	}
+	namedMiss, allMiss := false, len(order) > 0
+	var lastErr error
+	for _, ep := range order {
+		isNamed := node != "" && ep.base.String() == node
+		blob, status, err := c.getOne(ctx, ep, sha)
+		switch {
+		case err == nil && status == http.StatusOK:
+			plain, verr := c.verifyBlob(sha, blob)
+			if verr != nil {
+				c.metrics.corruptions.Add(1)
+				lastErr = fmt.Errorf("cache endpoint returned corrupt chunk: %w", verr)
+				allMiss = false
+				continue
+			}
+			c.metrics.hits.Add(1)
+			return blob, plain, nil
+		case err == nil && status == http.StatusNotFound:
+			if isNamed {
+				namedMiss = true
+			}
+		default:
+			allMiss = false
+			if err != nil {
+				lastErr = err
+			} else {
+				lastErr = fmt.Errorf("cache endpoint returned status %d", status)
+			}
+		}
+	}
+	if (node != "" && namedMiss) || (node == "" && allMiss) {
+		return nil, nil, ErrMiss
+	}
+	if lastErr == nil {
+		lastErr = ErrUnavailable // the named node is not in this host's ring
+	}
+	return nil, nil, lastErr
+}
+
 func (c *Client) getOne(parent context.Context, ep *endpointState, sha string) ([]byte, int, error) {
 	ctx, cancel := context.WithTimeout(parent, c.requestTimeout)
 	defer cancel()
@@ -734,6 +800,9 @@ func (c *Client) getOne(parent context.Context, ep *endpointState, sha string) (
 	req.Header.Set("Authorization", "Bearer "+c.bearerToken())
 	if c.hostID != "" {
 		req.Header.Set("X-Platinum-Host-ID", c.hostID)
+	}
+	if c.class != "" {
+		req.Header.Set(cacheClassHeader, c.class)
 	}
 	resp, err := ep.client(c.http).Do(req)
 	if err != nil {
@@ -829,6 +898,71 @@ func (c *Client) PutProducer(ctx context.Context, sha string, encoded []byte) er
 	err := c.putOne(ctx, fillRequest{sha: sha, blob: encoded}, c.fillTimeout)
 	c.recordFillOutcome(err)
 	return err
+}
+
+// PutPinned is PutProducer for a volume block acknowledged before its S3
+// copy exists: the node keeps it from eviction until until (or Unpin). It
+// returns the node written to.
+func (c *Client) PutPinned(ctx context.Context, sha string, encoded []byte, until time.Time) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := c.ctx.Err(); err != nil {
+		return "", ErrUnavailable
+	}
+	if !validSHA(sha) {
+		return "", fmt.Errorf("invalid chunk sha")
+	}
+	if len(encoded) == 0 || int64(len(encoded)) > c.maxBlobBytes {
+		return "", fmt.Errorf("invalid encoded chunk size %d", len(encoded))
+	}
+	order := c.order(sha)
+	if len(order) == 0 {
+		return "", ErrUnavailable
+	}
+	err := c.putOne(ctx, fillRequest{sha: sha, blob: encoded, pinUntil: until.Unix()}, c.fillTimeout)
+	c.recordFillOutcome(err)
+	if err != nil {
+		return "", err
+	}
+	return order[0].base.String(), nil
+}
+
+// Unpin releases a PutPinned object on the node that holds it.
+func (c *Client) Unpin(ctx context.Context, sha string) error {
+	if !validSHA(sha) {
+		return fmt.Errorf("invalid chunk sha")
+	}
+	order := c.order(sha)
+	if len(order) == 0 {
+		return ErrUnavailable
+	}
+	ep := order[0]
+	u := *ep.base
+	u.Path = strings.TrimRight(u.Path, "/") + "/v1/pins/" + sha
+	ctx, cancel := context.WithTimeout(ctx, c.fillTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, u.String(), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.bearerToken())
+	if c.hostID != "" {
+		req.Header.Set("X-Platinum-Host-ID", c.hostID)
+	}
+	if c.class != "" {
+		req.Header.Set(cacheClassHeader, c.class)
+	}
+	resp, err := ep.client(c.http).Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("cache unpin returned status %d", resp.StatusCode)
+	}
+	return nil
 }
 
 // recordFillOutcome is the single place both fill paths account for a write, so
@@ -928,6 +1062,12 @@ func (c *Client) putOne(parent context.Context, fill fillRequest, timeout time.D
 	req.Header.Set("Authorization", "Bearer "+c.bearerToken())
 	if c.hostID != "" {
 		req.Header.Set("X-Platinum-Host-ID", c.hostID)
+	}
+	if c.class != "" {
+		req.Header.Set(cacheClassHeader, c.class)
+	}
+	if fill.pinUntil > 0 {
+		req.Header.Set(PinUntilHeader, strconv.FormatInt(fill.pinUntil, 10))
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.ContentLength = int64(len(fill.blob))

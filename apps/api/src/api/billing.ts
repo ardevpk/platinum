@@ -1299,10 +1299,10 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // Metered-usage roll-up (moved from server.ts to consolidate /v1/billing).
   // Admin returns all-org with ?org_id=...; otherwise scoped to caller's org.
-  // Volume + volume-snapshot metering. Separate from /usage because volumes
-  // keep their own interval ledger and never write usage_events, and because
-  // metered and debited must stay two numbers: while the meter runs with
-  // enforcement off, debited is 0 and a single "cost" would hide that.
+  // Volume metering. Separate from /usage because volumes keep their own
+  // interval ledger and never write usage_events, and because metered and
+  // debited must stay two numbers: while the meter runs with enforcement off,
+  // debited is 0 and a single "cost" would hide that.
   .get('/volume-usage', async (c) => {
     const auth = c.get('auth');
     const orgId = auth.role === 'admin' && c.req.query('org_id') ? c.req.query('org_id')! : auth.orgId;

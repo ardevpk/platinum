@@ -22,7 +22,7 @@ import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS } from '../invites';
 import { getOrgSuspension } from '../orgSuspension';
-import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, cfgBool, cfgJson, cfgNumber, K, appsEnabled, volumesEnabled, sharedVolumesEnabled, juicefsVolumesEnabled, juicefsGitWorkspacesEnabled } from '../config';
+import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, cfgBool, cfgJson, cfgNumber, K, appsEnabled, volV1Enabled } from '../config';
 
 export const TEMPLATE_QUOTA_CAPABILITIES = Object.freeze({
   atomicAdmission: true as const,
@@ -207,19 +207,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // EXPERIMENTAL on-demand app deployments. Gates the dashboard Apps tab
       // (flags.apps_enabled). Removable with the feature — delete this line.
       appsEnabled: appsEnabled(auth.orgId, auth.role === 'admin'),
-      // Persistent volumes (flags.volumes_enabled) — gates the dashboard Volumes tab.
-      volumesEnabled: volumesEnabled(auth.orgId, auth.role === 'admin'),
-      // Gated Shared Volumes require both volume master flags and an
-      // explicit organization opt-in. The dashboard uses this independently
-      // from volumesEnabled so Local Volumes remain available when Shared is off.
-      sharedVolumesEnabled: sharedVolumesEnabled(auth.orgId, auth.role === 'admin'),
-      // JuiceFS is a separate development-only Shared Volume product. It does
-      // not inherit object-FUSE access just because sharedVolumesEnabled is on.
-      juicefsVolumesEnabled: juicefsVolumesEnabled(auth.orgId, auth.role === 'admin'),
-      // This is an organization/configuration gate only. The dashboard still
-      // requires a fresh Git-capable host before it exposes or calls the Git
-      // workspace surface.
-      juicefsGitWorkspacesEnabled: juicefsGitWorkspacesEnabled(auth.orgId, auth.role === 'admin'),
+      // Volumes v1 (flags.volumes_enabled + flags.vol_v1_enabled / the org's
+      // volV1 override) — gates the dashboard Volumes tab. The same predicate
+      // every /v1/volumes route answers 404 behind.
+      volV1Enabled: volV1Enabled(auth.orgId),
       // The `cell` runtime (flags.cell_runtime_enabled) — gates the dashboard
       // Workers tab. Read with the SAME cfgBool the create path refuses on
       // (api/sandboxes.ts), so the tab and the 501 cannot disagree: before this,
