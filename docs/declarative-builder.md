@@ -120,6 +120,26 @@ The equivalent REST step is:
 { "op": "kernel_modules", "profile": "container" }
 ```
 
+A Dockerfile build context takes the same profile as a body field on
+`POST /v1/templates/from-build`:
+
+```json
+{ "name": "my-image", "context_s3_key": "build-contexts/…", "kernel_modules": "container" }
+```
+
+The response echoes `kernel_modules`. The field defaults to `runtime`.
+
+The profile ships the modules. It does not load them. Load them before you
+start dockerd:
+
+```bash
+modprobe -a overlay bridge br_netfilter veth nf_tables ip_tables iptable_nat
+dockerd &
+```
+
+dockerd then uses the `overlayfs` storage driver, the default `bridge`
+network, user-defined bridge networks, and NAT egress.
+
 `readyCmd` does not gate boot. A sandbox turns `running` when it boots, not when your app is ready. To wait for your app, poll its health endpoint via [exec](exec.md).
 
 ## Configure `build()`
