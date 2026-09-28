@@ -129,16 +129,11 @@ A Dockerfile build context takes the same profile as a body field on
 
 The response echoes `kernel_modules`. The field defaults to `runtime`.
 
-The profile ships the modules. It does not load them. Load them before you
-start dockerd:
-
-```bash
-modprobe -a overlay bridge br_netfilter veth nf_tables ip_tables iptable_nat
-dockerd &
-```
-
-dockerd then uses the `overlayfs` storage driver, the default `bridge`
-network, user-defined bridge networks, and NAT egress.
+The guest kernel loads each module on first use through `/sbin/modprobe`, so
+the image must install `kmod`. A plain `dockerd` with no flags then uses the
+`overlayfs` storage driver, the default `bridge` network, user-defined bridge
+networks, and NAT egress. Without the profile, dockerd fails with
+`iptables: Failed to initialize nft: Protocol not supported`.
 
 `readyCmd` does not gate boot. A sandbox turns `running` when it boots, not when your app is ready. To wait for your app, poll its health endpoint via [exec](exec.md).
 
