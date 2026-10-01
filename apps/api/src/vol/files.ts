@@ -126,6 +126,23 @@ export function readFile(vol: VolumeRecord, at: CommitRecord, path: string, rang
   });
 }
 
+/**
+ * The client's answer to a content read: the gateway's own body stream, with
+ * its exact length in X-Pt-Content-Length. Bun frames a streamed response
+ * chunked and drops any Content-Length, so the 200 is on the wire before the
+ * first byte and the only failure signal left is a connection closed before
+ * the last chunk. Bun gives exactly that when the fetch body it is passing
+ * through fails, and Bun's fetch fails a body that ends short of the
+ * gateway's Content-Length or is reset. The body is never re-wrapped in a JS
+ * stream: one that errors as Bun starts the response can leave the
+ * connection open with no end at all (Bun 1.4.2, ~0.5% of early errors).
+ */
+export function contentResponse(upstream: Response, headers: Headers): Response {
+  const declared = upstream.headers.get('content-length');
+  if (declared !== null && /^[0-9]+$/.test(declared)) headers.set('x-pt-content-length', declared);
+  return new Response(upstream.body, { status: upstream.status === 206 ? 206 : 200, headers });
+}
+
 // ── mutations ─────────────────────────────────────────────────────────────
 
 export function writeFile(vol: VolumeRecord, author: Author, path: string, body: ReadableStream<Uint8Array> | Uint8Array, opts: { overwrite: boolean; mode: number; contentLength?: number }) {

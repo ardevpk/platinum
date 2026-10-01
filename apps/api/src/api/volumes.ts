@@ -32,6 +32,7 @@ import {
   awaitMerge, cancelUpload, commitUpload, listFiles, listUploads, mutateFiles, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
   type CommitResultApi,
 } from '../vol/files';
+import { contentResponse } from '../vol/files';
 import {
   MAX_MOUNTS_PER_SANDBOX, ensureSubimage, findSandboxMount, hostCanMount, mountsWithNames, prepareMounts,
   mountScopeAllowed, volMountPayload,
@@ -324,7 +325,7 @@ export const volumesRoute = new Hono<Env>()
       const v = upstream.headers.get(h);
       if (v) headers.set(h, v);
     }
-    return new Response(upstream.body, { status: upstream.status === 206 ? 206 : 200, headers });
+    return contentResponse(upstream, headers);
   }))
 
   .put('/:v/files/content', wrap(async (c) => {
