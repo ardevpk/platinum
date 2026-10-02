@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
@@ -70,6 +71,9 @@ const volSyncMaxPasses = 3
 // already head's version, and is not written again. (The diff runs from the
 // mount's last commit, which a sync's own writes may not be in yet.)
 var volSynced sync.Map // mountID -> map[string]volSyncedFile
+
+// volSyncHolds names each sync's commit hold, so one ending releases its own.
+var volSyncHolds atomic.Uint64
 
 type volSyncedFile struct {
 	vid [16]byte
@@ -228,16 +232,17 @@ func volSync(ctx context.Context, sandboxID, mountID string) (map[string]any, er
 	// changed and then removed would read as newer than the removal and be
 	// written back. The hold waits out a commit in flight; M is then the
 	// base that commit (or any before it) left.
-	if err := c.Hold(ctx, mountID, mi.Generation, vold.MaxHold); err != nil {
+	holder := fmt.Sprintf("sync:%d", volSyncHolds.Add(1))
+	if err := c.HoldAs(ctx, mountID, mi.Generation, holder, vold.MaxHold); err != nil {
 		return nil, fmt.Errorf("sync: hold commits: %w", err)
 	}
 	defer func() {
 		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = c.Hold(rctx, mountID, mi.Generation, 0)
+		_ = c.HoldAs(rctx, mountID, mi.Generation, holder, 0)
 	}()
 	// A big sync outlives one hold (vold caps it at MaxHold).
-	defer volKeepHeld(ctx, c, mountID, mi.Generation)()
+	defer volKeepHeld(ctx, c, mountID, mi.Generation, holder)()
 	if now, err := c.Mount(ctx, mountID, 0); err != nil {
 		return nil, err
 	} else if now.Generation != mi.Generation || now.Closed {

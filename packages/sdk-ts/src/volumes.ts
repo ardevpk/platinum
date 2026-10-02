@@ -696,8 +696,10 @@ export class Volume {
 
   /** Delete the volume. Refused with `VolumeBusyError` while it is mounted. */
   async delete(opts?: { missingOk?: boolean }): Promise<void> {
-    this.stopHeartbeat();
     await this.client.request('DELETE', this.base, undefined, { query: { missing_ok: opts?.missingOk ? 'true' : undefined } });
+    // Only once it is gone: a temporary volume whose delete was refused
+    // (VolumeBusyError while mounted) stays alive only while it heartbeats.
+    this.stopHeartbeat();
   }
 
   // ── mount specs ──
@@ -1035,13 +1037,23 @@ export class Volume {
     this._heartbeat = undefined;
   }
 
-  /** Stop heartbeating and delete a temporary volume. Also run by `await using`. */
+  /**
+   * Delete a temporary volume and stop heartbeating. Also run by `await using`.
+   * A temporary volume that is still mounted is refused with VolumeBusyError
+   * and keeps heartbeating: detach it, then close again.
+   */
   async close(): Promise<void> {
-    this.stopHeartbeat();
     if (this._data.temporary) await this.delete({ missingOk: true });
+    this.stopHeartbeat();
   }
 
-  async [asyncDispose](): Promise<void> { await this.close(); }
+  /** Leaving an `await using` scope: close, and stop the heartbeat even when
+   *  the close is refused. Nothing can close this handle again, and a running
+   *  heartbeat would keep the volume for the life of the process; a mounted
+   *  one stays alive through its mount until it is detached. */
+  async [asyncDispose](): Promise<void> {
+    try { await this.close(); } finally { this.stopHeartbeat(); }
+  }
 }
 
 // ───────────────────────── pt.volumes ─────────────────────────

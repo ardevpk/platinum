@@ -2080,7 +2080,7 @@ func heartbeatLoop(ctx context.Context) {
 			}
 			for _, sid := range resp.Stale {
 				log.Printf("[host-agent] heartbeat: control plane says %s is stale — reaping", sid)
-				reapStaleVM(sid)
+				volReapStaleVM(sid)
 			}
 			reaped := 0
 			for _, sid := range resp.ReapDisk {
@@ -2764,15 +2764,20 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else if ready {
 			markBootReady(p.SandboxID) // exempt from the boot-watchdog: it came up
-			if refused := volAfterBoot(ctx, p.SandboxID); refused != nil {
-				// The template's agent cannot mount volumes: a sandbox created
-				// with volumes must not run without them (writes would land on
-				// its rootfs). The result carries the code and the caps the CP
-				// records on the template, so the next create is refused up front.
+			if refused := volAfterBoot(ctx, p.SandboxID, volBootFailCreate); refused != nil {
+				// A volume could not be mounted (or the template's agent cannot
+				// mount volumes at all): a sandbox created with volumes must not
+				// run without them, or its writes land on its rootfs. The result
+				// carries the code and the caps the CP records on the template,
+				// so a template without support is refused up front next time.
 				stopVM(p.SandboxID)
 				refused.closeDisks()
 				errMsg = refused.Error()
-				result = map[string]any{"code": refused.Code, "guestCaps": refused.GuestCaps}
+				res := map[string]any{"code": refused.Code, "guestCaps": refused.GuestCaps}
+				if refused.mountFailed {
+					res["volumeMountFailed"] = true
+				}
+				result = res
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 				break
 			}
@@ -2990,13 +2995,7 @@ func handle(ctx context.Context, c hostCommand) {
 			volAbortBoot(p.SandboxID)
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
-		} else if waitForGuestReady(p.SandboxID, guestReadyTimeout()) {
-			volAfterBoot(ctx, p.SandboxID)
-			// The devices opened at the head the control plane read when it
-			// sent the restore, which is older than the final commit above.
-			go volPullToHead(p.SandboxID, restoreMounts)
-			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
-		} else {
+		} else if !waitForGuestReady(p.SandboxID, guestReadyTimeout()) {
 			errMsg = fmt.Sprintf("in-VM agent didn't respond within %s after restore", guestReadyTimeout())
 			// KeepDisk, NOT stopVM: this is a STOPPED sandbox being resumed — its
 			// jailDir holds the user's rootfs + stop-snap. stopVM would RemoveAll
@@ -3005,6 +3004,19 @@ func handle(ctx context.Context, c hostCommand) {
 			stopVMKeepDisk(p.SandboxID)
 			volAbortBoot(p.SandboxID) // the VM is down; its devices never reached the guest
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+		} else if refused := volAfterBoot(ctx, p.SandboxID, volBootFailStart); refused != nil && refused.mountFailed {
+			// A volume could not be mounted: never run with an empty
+			// directory in its place. Same teardown as a guest that never
+			// answered; the mounts are parked for the next start.
+			stopVMKeepDisk(p.SandboxID)
+			refused.closeDisks()
+			errMsg = "restore: " + refused.Error()
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+		} else {
+			// The devices opened at the head the control plane read when it
+			// sent the restore, which is older than the final commit above.
+			go volPullToHead(p.SandboxID, restoreMounts)
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		}
 
 	case "sandbox.clone":
@@ -3948,20 +3960,25 @@ func handle(ctx context.Context, c hostCommand) {
 			_ = os.RemoveAll(stageDir)
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
-		} else if waitForGuestReady(p.SandboxID, 30*time.Second) {
-			_ = os.RemoveAll(stageDir)
-			volAfterBoot(ctx, p.SandboxID)
-			// Same as sandbox.restore: a copy that ran here committed after the
-			// control plane read the head these devices opened at.
-			go volPullToHead(p.SandboxID, volParseMounts(p.VolMounts))
-			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
-			result = map[string]any{"ok": true, "ip": ip, "took_ms": time.Since(t0).Milliseconds()}
-		} else {
+		} else if !waitForGuestReady(p.SandboxID, 30*time.Second) {
 			_ = os.RemoveAll(stageDir)
 			errMsg = "restore_from_backup: in-VM agent didn't respond within 30s"
 			volAbortBoot(p.SandboxID)
 			stopVM(p.SandboxID) // don't leak the DOA VM (see sandbox.create)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg, "internalIp": ip}
+		} else if refused := volAfterBoot(ctx, p.SandboxID, volBootFailStart); refused != nil && refused.mountFailed {
+			_ = os.RemoveAll(stageDir)
+			stopVM(p.SandboxID)
+			refused.closeDisks()
+			errMsg = "restore_from_backup: " + refused.Error()
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg, "internalIp": ip}
+		} else {
+			_ = os.RemoveAll(stageDir)
+			// Same as sandbox.restore: a copy that ran here committed after the
+			// control plane read the head these devices opened at.
+			go volPullToHead(p.SandboxID, volParseMounts(p.VolMounts))
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
+			result = map[string]any{"ok": true, "ip": ip, "took_ms": time.Since(t0).Milliseconds()}
 		}
 
 	case "sandbox.transfer":
@@ -4432,7 +4449,7 @@ func handle(ctx context.Context, c hostCommand) {
 				go func(id string) {
 					defer guard("volResizeMounts")
 					if waitForGuestReady(id, guestReadyTimeout()) {
-						volAfterBoot(context.Background(), id)
+						volAfterBoot(context.Background(), id, volBootGoesOn)
 					}
 				}(p.SandboxID)
 			}

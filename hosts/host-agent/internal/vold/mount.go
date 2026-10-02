@@ -160,10 +160,13 @@ type Mount struct {
 	// and no commit starts before it ends or this passes, so none captures
 	// a file mid-write. A closing mount's final commit never waits.
 	holdUntil atomic.Int64
-	// holdMu orders the holds: holdSeq counts them, so a hold that waited
-	// for a commit renews itself only if no later hold (a release) came.
+	// holdMu guards holds, the live hold of each holder (unix nanos until;
+	// holdUntil is their max), and holdSeq, which counts each holder's calls
+	// so a hold that waited out a commit renews itself only if that holder
+	// did not release (or hold again) meanwhile.
 	holdMu  sync.Mutex
-	holdSeq uint64
+	holds   map[string]int64
+	holdSeq map[string]uint64
 
 	flushCh  chan struct{}
 	commitCh chan *commitWaiter
@@ -815,43 +818,78 @@ func (m *Mount) takeAdoptStash() {
 	}
 }
 
+// stopDevice stops a mount's ublk device (STOP_DEV then DEL_DEV, which can
+// take seconds); a test models a slow one.
+var stopDevice = func(d *ublk.Device) error { return d.Stop() }
+
 // MaxHold bounds a commit hold, whatever the caller asks.
 const MaxHold = 60 * time.Second
 
-// Hold keeps commits from starting for d (0 ends a hold). A hold returns
-// once no commit is in flight: the sync that asked for it compares the
-// mount's base with the commit it diffed from, and a background commit
-// still uploading would land after that check with the guest's newest
+// Hold keeps commits from starting for d (0 ends a hold), as the unnamed holder.
+func (m *Mount) Hold(d time.Duration) { m.HoldFor("", d) }
+
+// HoldFor keeps commits from starting for d on behalf of holder; 0 ends that
+// holder's hold only. Commits wait while any holder's hold lasts: a drive-mode
+// sync finishing inside a discarding detach must not release the detach's
+// hold (its flush would then commit the writes being discarded), nor a busy
+// detach giving up end a sync's hold mid-write.
+//
+// A new hold returns once no commit is in flight: the sync that asked for it
+// compares the mount's base with the commit it diffed from, and a background
+// commit still uploading would land after that check with the guest's newest
 // writes, which the sync then also moves aside (two conflict copies of one
-// write).
-func (m *Mount) Hold(d time.Duration) {
+// write). The hold counts from when that commit ends, so a commit slower than
+// the hold does not use it up. Renewing a live hold does not wait: an explicit
+// commit running under it would otherwise delay the renewer (and the release).
+func (m *Mount) HoldFor(holder string, d time.Duration) {
 	m.holdMu.Lock()
-	m.holdSeq++
-	seq := m.holdSeq
+	if m.holdSeq == nil {
+		m.holdSeq = map[string]uint64{}
+	}
+	m.holdSeq[holder]++
+	seq := m.holdSeq[holder]
 	if d <= 0 {
-		m.holdUntil.Store(0)
+		delete(m.holds, holder)
+		m.storeHoldUntilLocked()
 		m.holdMu.Unlock()
 		return
 	}
 	d = min(d, MaxHold)
-	renew := m.held(time.Now())
-	m.holdUntil.Store(time.Now().Add(d).UnixNano()) // no cadence commit starts meanwhile
+	renew := m.holds[holder] > time.Now().UnixNano()
+	m.setHoldLocked(holder, d) // no cadence commit starts meanwhile
 	m.holdMu.Unlock()
 	if renew {
-		// A renewal: the hold kept cadence commits out already, and an
-		// explicit commit running under it is not waited for (the sync
-		// would wait for it to release the hold).
 		return
 	}
 	m.commitMu.Lock()
 	m.commitMu.Unlock() //nolint:staticcheck // waits out the commit in flight
-	// The hold counts from now: a commit slower than it would otherwise
-	// have used it up, and the sync would apply unheld.
 	m.holdMu.Lock()
-	if m.holdSeq == seq {
-		m.holdUntil.Store(time.Now().Add(d).UnixNano())
+	if m.holdSeq[holder] == seq {
+		m.setHoldLocked(holder, d)
 	}
 	m.holdMu.Unlock()
+}
+
+func (m *Mount) setHoldLocked(holder string, d time.Duration) {
+	if m.holds == nil {
+		m.holds = map[string]int64{}
+	}
+	m.holds[holder] = time.Now().Add(d).UnixNano()
+	m.storeHoldUntilLocked()
+}
+
+// storeHoldUntilLocked drops lapsed holds and publishes the latest end.
+func (m *Mount) storeHoldUntilLocked() {
+	now := time.Now().UnixNano()
+	var until int64
+	for h, u := range m.holds {
+		if u <= now {
+			delete(m.holds, h)
+			continue
+		}
+		until = max(until, u)
+	}
+	m.holdUntil.Store(until)
 }
 
 // cadenceCommit reports a commit the background cadence started, not a

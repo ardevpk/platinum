@@ -26,8 +26,10 @@ import (
 
 // volSyncBudget is how long a sync starts new chunks of files. One that runs
 // out returns what it applied and names no mounted commit, so the control
-// plane sends another (a head move, or the minute reconcile) and that one
-// continues: a big tree lands over several syncs instead of none.
+// plane sends another at once and that one continues: a big tree lands over
+// several syncs instead of none. Each sync first stats every changed path
+// and sets every directory's metadata again, so a short budget repeats that
+// work so often that a 20k-file tree never finished arriving.
 const volSyncBudget = 150 * time.Second
 
 // A chunk of copied files: staged, recorded and renamed into place together.
@@ -36,13 +38,19 @@ const (
 	volSyncChunkBytes = 256 << 20
 )
 
-// volKeepHeld renews a mount's commit hold (vold caps one at MaxHold) until
-// the returned stop, which returns once no renewal can follow it.
-func volKeepHeld(ctx context.Context, c *vold.Client, mountID string, gen int) (stop func()) {
+// volKeepHeldEvery is how often volKeepHeld renews.
+var volKeepHeldEvery = vold.MaxHold / 3
+
+// volKeepHeld renews holder's commit hold on a mount (vold caps one at
+// MaxHold) until the returned stop, which returns once no renewal can follow
+// it. It renews that holder's hold: renewed as another holder, the hold
+// outlived the sync that released its own by up to MaxHold, and the mount
+// committed nothing meanwhile.
+func volKeepHeld(ctx context.Context, c *vold.Client, mountID string, gen int, holder string) (stop func()) {
 	quit, exited := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(exited)
-		t := time.NewTicker(vold.MaxHold / 3)
+		t := time.NewTicker(volKeepHeldEvery)
 		defer t.Stop()
 		for {
 			select {
@@ -51,7 +59,7 @@ func volKeepHeld(ctx context.Context, c *vold.Client, mountID string, gen int) (
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				if err := c.Hold(ctx, mountID, gen, vold.MaxHold); err != nil {
+				if err := c.HoldAs(ctx, mountID, gen, holder, vold.MaxHold); err != nil {
 					log.Printf("[host-agent] sync %s: renew commit hold: %v", mountID, err)
 				}
 			}
@@ -81,6 +89,29 @@ func volMountOp(mountID string) func() {
 	gt.mu.Lock()
 	gt.waiting.Add(-1)
 	return gt.mu.Unlock
+}
+
+// volPullGates mark a pull between its guest unmount and remount, per mount:
+// a stop must never snapshot that window (vol_attach.go).
+var volPullGates sync.Map // mountID -> *sync.Mutex
+
+func volPullGate(mountID string) *sync.Mutex {
+	v, _ := volPullGates.LoadOrStore(mountID, &sync.Mutex{})
+	return v.(*sync.Mutex)
+}
+
+// volPullGateWithin takes mountID's pull gate, giving up after d (ok false).
+func volPullGateWithin(mountID string, d time.Duration) (release func(), ok bool) {
+	mu := volPullGate(mountID)
+	for end := time.Now().Add(d); ; {
+		if mu.TryLock() {
+			return mu.Unlock, true
+		}
+		if time.Now().After(end) {
+			return nil, false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 // volMountOpWanted reports someone waiting for mountID's gate: a sync stops

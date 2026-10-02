@@ -164,6 +164,8 @@ type genReq struct {
 	// or with Toward, the one its catch-up is about to write.
 	Ref    *CommitRef `json:"ref,omitempty"`
 	Toward bool       `json:"toward,omitempty"`
+	// Holder names whose hold HoldMs sets or releases ("" is the unnamed one).
+	Holder string `json:"holder,omitempty"`
 }
 
 func (s *Server) mount(id string, gen int) (*Mount, error) {
@@ -345,7 +347,7 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 		m.Adopt(req.Adopt)
 		writeJSON(w, 200, map[string]any{})
 	case "hold":
-		m.Hold(time.Duration(req.HoldMs) * time.Millisecond)
+		m.HoldFor(req.Holder, time.Duration(req.HoldMs)*time.Millisecond)
 		writeJSON(w, 200, map[string]any{})
 	case "mounted":
 		if req.Ref == nil {
@@ -548,7 +550,13 @@ func (c *Client) Freeze(ctx context.Context, id string, gen int) (frozen bool, e
 
 // Hold keeps the mount's commits from starting for d (0 releases).
 func (c *Client) Hold(ctx context.Context, id string, gen int, d time.Duration) error {
-	return c.do(ctx, http.MethodPost, "mounts/"+id+"/hold", genReq{Gen: gen, HoldMs: d.Milliseconds()}, nil)
+	return c.HoldAs(ctx, id, gen, "", d)
+}
+
+// HoldAs is Hold on behalf of holder: releasing it ends that holder's hold
+// only, and commits wait while any hold lasts.
+func (c *Client) HoldAs(ctx context.Context, id string, gen int, holder string, d time.Duration) error {
+	return c.do(ctx, http.MethodPost, "mounts/"+id+"/hold", genReq{Gen: gen, HoldMs: d.Milliseconds(), Holder: holder}, nil)
 }
 
 // Adopt records files a drive-mode sync copied into the guest from head. A
