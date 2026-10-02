@@ -1111,6 +1111,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       properties: {
         upload_id: { type: 'string' }, missing: { type: 'array', items: { type: 'string' } }, expires_at: { type: 'string' },
         reserved_bytes: { type: 'integer', description: 'Bytes of the missing blocks, held against the stored-bytes budget until the upload commits or ends.' },
+        codecs: { type: 'array', items: { type: 'string' }, description: 'Block encodings accepted besides raw (send with x-pt-block-codec).' },
       },
       required: ['upload_id', 'missing', 'expires_at'],
     },

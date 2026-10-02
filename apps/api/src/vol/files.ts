@@ -415,15 +415,22 @@ export async function planUpload(vol: VolumeRecord, plan: UploadPlan) {
     upload_id: uploadId, missing,
     expires_at: r.expiresAt ?? new Date(Date.now() + UPLOAD_LEASE_MS).toISOString(),
     reserved_bytes: reserve,
+    // Block encodings the plan's gateway accepts besides raw; an older
+    // gateway names none, and its clients send raw.
+    codecs: (Array.isArray(r.codecs) ? r.codecs : []).filter((c: unknown) => BLOCK_CODECS.has(String(c))) as string[],
   };
 }
 
-export async function putUploadBlock(vol: VolumeRecord, uploadId: string, sha: string, body: Uint8Array) {
+/** Block encodings the CP forwards (x-pt-block-codec). */
+export const BLOCK_CODECS = new Set(['deflate-raw']);
+
+export async function putUploadBlock(vol: VolumeRecord, uploadId: string, sha: string, body: Uint8Array, codec?: string) {
   const it = await uploadIntent(vol, uploadId);
   // Its reservation is settled once it ends: nothing more may be staged.
   if (it && it.state !== 'active') throw uploadEnded();
   const r = await gatewayCall(vol, 'PUT', `uploads/${encodeURIComponent(uploadId)}/blocks/${sha}`, {
     body, write: true, timeoutMs: 120_000, hostId: it?.hostId,
+    headers: codec ? { 'x-pt-block-codec': codec } : undefined,
   });
   await renewUploadLease(it).catch(() => {});
   return r;

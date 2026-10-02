@@ -2,6 +2,7 @@ package volgw
 
 import (
 	"bytes"
+	"compress/flate"
 	"context"
 	"errors"
 	"io"
@@ -206,11 +207,11 @@ func TestUploadCancelFreesSlotAndReportsStaged(t *testing.T) {
 	if err != nil || len(resp.Missing) != 1 {
 		t.Fatalf("plan after a cancel: %v %v", resp, err)
 	}
-	if err := g.UploadBlock(ctx, "org", "vol", resp.UploadID, freshSha, bytes.NewReader(fresh)); err != nil {
+	if err := g.UploadBlock(ctx, "org", "vol", resp.UploadID, freshSha, "", bytes.NewReader(fresh)); err != nil {
 		t.Fatal(err)
 	}
 	// A resent block is not staged twice.
-	if err := g.UploadBlock(ctx, "org", "vol", resp.UploadID, freshSha, bytes.NewReader(fresh)); err != nil {
+	if err := g.UploadBlock(ctx, "org", "vol", resp.UploadID, freshSha, "", bytes.NewReader(fresh)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := g.UploadCancel(resp.UploadID, "other", "vol"); codeOf(err) != "not_found" {
@@ -305,7 +306,7 @@ func TestUploadCancelCountsBlocksInFlight(t *testing.T) {
 		}
 		body := &stallReader{r: bytes.NewReader(fresh), reading: make(chan struct{}), release: make(chan struct{})}
 		done := make(chan error, 1)
-		go func() { done <- g.UploadBlock(ctx, "org", "vol", resp.UploadID, freshSha, body) }()
+		go func() { done <- g.UploadBlock(ctx, "org", "vol", resp.UploadID, freshSha, "", body) }()
 		<-body.reading
 		r, err := g.UploadCancel(resp.UploadID, "org", "vol")
 		if err != nil {
@@ -334,7 +335,7 @@ func TestUploadCancelCountsBlocksInFlight(t *testing.T) {
 		}
 		done := make(chan error, 2)
 		for range 2 { // the same block twice at once is counted once
-			go func() { done <- g.UploadBlock(ctx, "org", "vol", resp.UploadID, freshSha, bytes.NewReader(fresh)) }()
+			go func() { done <- g.UploadBlock(ctx, "org", "vol", resp.UploadID, freshSha, "", bytes.NewReader(fresh)) }()
 		}
 		<-st.entered
 		<-st.entered
@@ -373,5 +374,43 @@ func TestUploadCancelAndCommitExclude(t *testing.T) {
 	// A commit that fetched the plan before the cancel took it.
 	if _, err := g.uploadCommit(ctx, resp.UploadID, st, UploadCommitReq{Org: "org", Volume: "vol"}); codeOf(err) != "not_found" {
 		t.Fatalf("commit of a cancelled plan: %v", err)
+	}
+}
+
+// A block may arrive as a raw DEFLATE stream. It is stored as the bytes it
+// inflates to, and a stream that inflates past the planned length is refused
+// rather than read without bound.
+func TestUploadBlockInflatesDeflateRaw(t *testing.T) {
+	st := volimg.NewMemStore()
+	g, err := New(Config{Store: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	raw := bytes.Repeat([]byte("log line 42 ok\n"), volimg.BlockSize/15+1)[:volimg.BlockSize]
+	sha := volimg.Sum(raw).String()
+	deflated := func(b []byte) *bytes.Buffer {
+		var buf bytes.Buffer
+		w, _ := flate.NewWriter(&buf, flate.DefaultCompression)
+		w.Write(b)
+		w.Close()
+		return &buf
+	}
+	resp, err := g.UploadPlan(ctx, planFor(UploadFile{Path: "/a", Size: volimg.BlockSize, Blocks: []string{sha}}))
+	if err != nil || len(resp.Codecs) == 0 || resp.Codecs[0] != BlockCodecDeflateRaw {
+		t.Fatalf("plan: %v, codecs %v", err, resp)
+	}
+	if err := g.UploadBlock(ctx, "org", "vol", resp.UploadID, sha, "zstd", deflated(raw)); codeOf(err) != "bad_request" {
+		t.Fatalf("unknown codec: %v", err)
+	}
+	bomb := deflated(make([]byte, 64*volimg.BlockSize))
+	if err := g.UploadBlock(ctx, "org", "vol", resp.UploadID, sha, BlockCodecDeflateRaw, bomb); codeOf(err) != "bad_request" {
+		t.Fatalf("oversized stream: %v", err)
+	}
+	if err := g.UploadBlock(ctx, "org", "vol", resp.UploadID, sha, BlockCodecDeflateRaw, deflated(raw)); err != nil {
+		t.Fatalf("deflate-raw block: %v", err)
+	}
+	if got, err := st.Get(ctx, "org", sha); err != nil || !bytes.Equal(got, raw) {
+		t.Fatalf("stored block differs (err %v)", err)
 	}
 }

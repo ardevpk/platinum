@@ -3547,6 +3547,8 @@ export interface operations {
                         expires_at: string;
                         /** @description Bytes of the missing blocks, held against the stored-bytes budget until the upload commits or ends. */
                         reserved_bytes?: number;
+                        /** @description Block encodings accepted besides raw (send with x-pt-block-codec). */
+                        codecs?: string[];
                     };
                 };
             };
