@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -26,6 +27,8 @@ type volGuestReq struct {
 	ReadOnly        bool   `json:"read_only,omitempty"`
 	FreezeTimeoutMs int    `json:"freeze_timeout_ms,omitempty"`
 	// agent_upgrade: the staged binary and its digest (platform_boot.go).
+	// vol_rename (exec path): from Path to MountPath, chmod'ed to Mode.
+	Mode   uint32 `json:"mode,omitempty"`
 	Path   string `json:"path,omitempty"`
 	SHA256 string `json:"sha256,omitempty"`
 }
@@ -102,7 +105,18 @@ func volGuestErr(op string, r volGuestResp) error {
 	return fmt.Errorf("guest %s: %s %s", op, r.Error, r.Stderr)
 }
 
-func (volGuest) Caps(ctx context.Context, sandboxID string) ([]string, error) {
+// Caps is what the guest can do with volumes: its agent's own caps, plus the
+// exec path's (vol_legacy.go) when its agent has no volume verbs.
+func (g volGuest) Caps(ctx context.Context, sandboxID string) ([]string, error) {
+	caps, err := g.nativeCaps(ctx, sandboxID)
+	if err != nil || slices.Contains(caps, vold.GuestCap) || !legacyVolEnabled() {
+		return caps, err
+	}
+	return withExecCaps(caps), nil
+}
+
+// nativeCaps is what the guest's agent itself reports.
+func (volGuest) nativeCaps(ctx context.Context, sandboxID string) ([]string, error) {
 	r, err := volGuestCall(ctx, sandboxID, volGuestReq{Op: "agent_info"}, 3*time.Second)
 	if err != nil {
 		return nil, err
@@ -123,7 +137,7 @@ func (volGuest) Caps(ctx context.Context, sandboxID string) ([]string, error) {
 }
 
 func (volGuest) Freeze(ctx context.Context, sandboxID, serial string, hold time.Duration) error {
-	r, err := volGuestCall(ctx, sandboxID, volGuestReq{Op: "vol_freeze", Serial: serial, FreezeTimeoutMs: int(hold.Milliseconds())}, 10*time.Second)
+	r, err := volGuestVerb(ctx, sandboxID, volGuestReq{Op: "vol_freeze", Serial: serial, FreezeTimeoutMs: int(hold.Milliseconds())}, 10*time.Second)
 	if err != nil {
 		return err
 	}
@@ -134,7 +148,7 @@ func (volGuest) Freeze(ctx context.Context, sandboxID, serial string, hold time.
 }
 
 func (volGuest) Thaw(ctx context.Context, sandboxID, serial string) error {
-	r, err := volGuestCall(ctx, sandboxID, volGuestReq{Op: "vol_thaw", Serial: serial}, 5*time.Second)
+	r, err := volGuestVerb(ctx, sandboxID, volGuestReq{Op: "vol_thaw", Serial: serial}, 5*time.Second)
 	if err != nil {
 		return err
 	}
@@ -145,7 +159,7 @@ func (volGuest) Thaw(ctx context.Context, sandboxID, serial string) error {
 }
 
 func (volGuest) Mount(ctx context.Context, sandboxID string, m vold.GuestMountReq) (string, error) {
-	r, err := volGuestCall(ctx, sandboxID, volGuestReq{Op: "vol_mount", Serial: m.Serial, MountPath: m.MountPath, ReadOnly: m.ReadOnly, View: m.View}, 20*time.Second)
+	r, err := volGuestVerb(ctx, sandboxID, volGuestReq{Op: "vol_mount", Serial: m.Serial, MountPath: m.MountPath, ReadOnly: m.ReadOnly, View: m.View}, 20*time.Second)
 	if err != nil {
 		return "", err
 	}
@@ -178,7 +192,7 @@ func volMountPathErr(r volGuestResp) *vold.CodedError {
 }
 
 func (volGuest) Unmount(ctx context.Context, sandboxID, serial, mountPath string) ([]vold.Holder, error) {
-	r, err := volGuestCall(ctx, sandboxID, volGuestReq{Op: "vol_unmount", Serial: serial, MountPath: mountPath}, 30*time.Second)
+	r, err := volGuestVerb(ctx, sandboxID, volGuestReq{Op: "vol_unmount", Serial: serial, MountPath: mountPath}, 30*time.Second)
 	if err != nil {
 		return nil, err
 	}
@@ -189,7 +203,7 @@ func (volGuest) Unmount(ctx context.Context, sandboxID, serial, mountPath string
 }
 
 func (volGuest) Busy(ctx context.Context, sandboxID, serial string) ([]vold.Holder, error) {
-	r, err := volGuestCall(ctx, sandboxID, volGuestReq{Op: "vol_busy", Serial: serial}, 15*time.Second)
+	r, err := volGuestVerb(ctx, sandboxID, volGuestReq{Op: "vol_busy", Serial: serial}, 15*time.Second)
 	if err != nil {
 		return nil, err
 	}
@@ -202,7 +216,7 @@ func (volGuest) Busy(ctx context.Context, sandboxID, serial string) ([]vold.Hold
 // Sync asks the guest to syncfs the volume's filesystem (guest cap
 // vol1.sync): its dirty pages reach the device without a freeze.
 func (volGuest) Sync(ctx context.Context, sandboxID, serial string) error {
-	r, err := volGuestCall(ctx, sandboxID, volGuestReq{Op: "vol_sync", Serial: serial}, 10*time.Second)
+	r, err := volGuestVerb(ctx, sandboxID, volGuestReq{Op: "vol_sync", Serial: serial}, 10*time.Second)
 	if err != nil {
 		return err
 	}
@@ -216,7 +230,7 @@ func (volGuest) Sync(ctx context.Context, sandboxID, serial string) error {
 // the mount as a read-only view ("" when it mounted the disk in place: a view
 // was not asked for, or the guest's agent predates views).
 func (volGuest) MountView(ctx context.Context, sandboxID string, m vold.GuestMountReq) (dev, view string, err error) {
-	r, err := volGuestCall(ctx, sandboxID, volGuestReq{Op: "vol_mount", Serial: m.Serial, MountPath: m.MountPath, ReadOnly: m.ReadOnly, View: m.View}, 20*time.Second)
+	r, err := volGuestVerb(ctx, sandboxID, volGuestReq{Op: "vol_mount", Serial: m.Serial, MountPath: m.MountPath, ReadOnly: m.ReadOnly, View: m.View}, 20*time.Second)
 	if err != nil {
 		return "", "", err
 	}
@@ -229,7 +243,7 @@ func (volGuest) MountView(ctx context.Context, sandboxID string, m vold.GuestMou
 // Apply runs file changes under a view path, in order. It returns one result
 // per op: "" when done, else the guest's reason.
 func (volGuest) Apply(ctx context.Context, sandboxID, root string, ops []volApplyOp) ([]string, error) {
-	r, err := volGuestCall(ctx, sandboxID, volGuestReq{Op: "vol_apply", Root: root, Ops: ops}, 60*time.Second)
+	r, err := volGuestVerb(ctx, sandboxID, volGuestReq{Op: "vol_apply", Root: root, Ops: ops}, 60*time.Second)
 	if err != nil {
 		return nil, err
 	}
