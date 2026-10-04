@@ -14,7 +14,7 @@ import { resolveVolume, LIVE_MOUNT_STATES } from './service';
 import type { CommitRef } from './format';
 import { scopeAllows } from '../scopes';
 import { appliedKey, notifyVol, headKey, mountKey, subimageKey, waitUntil } from './events';
-import { VOL_V_INLINE_META } from './meta';
+import { VOL_V_DRIVE_LOG, VOL_V_INLINE_META } from './meta';
 import { hostVolV } from './fastack';
 import { boolField } from './validate';
 
@@ -348,6 +348,8 @@ export type VolPolicy = {
   inlineMeta?: boolean; writeBehind?: boolean; flushDebounceMs?: number;
   /** A root disk's cadence commits wait while the guest writes hard (vold deferCommit). */
   syncBudgetMs?: number; maxDeferMs?: number;
+  /** A writable whole-volume drive mount also appends its closed-file changes to the drive log (vol/driveLog.ts). */
+  driveLog?: boolean;
 };
 
 /**
@@ -403,10 +405,12 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false): VolPolic
 }
 
 export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, syncMode?: string | null): VolMount {
+  const policy = mountPolicy(row.orgId, hostVolV, row.mountPath === '/');
+  if (syncMode === 'drive' && !row.readOnly && !row.subPath && row.mountPath !== '/' && hostVolV >= VOL_V_DRIVE_LOG) policy.driveLog = true;
   return {
     mountId: row.id, volumeId: row.volumeId, orgId: row.orgId, mountPath: row.mountPath, readOnly: row.readOnly,
     subPath: row.subPath, generation: row.generation, commit, baseCommitId: row.baseCommitId ?? commit.commitId,
-    s3Prefix: s3PrefixFor(row.orgId), policy: mountPolicy(row.orgId, hostVolV, row.mountPath === '/'),
+    s3Prefix: s3PrefixFor(row.orgId), policy,
     ...(row.readOnly && syncMode === 'drive' ? { view: true } : {}),
     ...(row.mountPath === '/' ? { root: true } : {}),
     ...(!row.readOnly && syncMode === 'drive' ? { drive: true } : {}),
