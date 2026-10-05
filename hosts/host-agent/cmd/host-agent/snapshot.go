@@ -143,12 +143,16 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 	if out, _, _, err := runReflink("snapshot "+sandboxID, false, "cp", "--reflink=auto",
 		filepath.Join(v.jailDir, "rootfs.ext4"), filepath.Join(snapDir, "rootfs.ext4")); err != nil {
 		exec.Command("ch-remote", "--api-socket", v.apiSock, "resume").Run() // best-effort resume
+		go guestSyncClock(sandboxID)
 		return nil, fmt.Errorf("snapshot rootfs copy: %w: %s", err, out)
 	}
-	// 3. Resume
+	// 3. Resume. CH restores the guest's KVM clock on resume, so the guest
+	// comes back behind by however long the pause held, which is the reflink:
+	// seconds normally, minutes on a fragmented rootfs. Off the response path.
 	if out, err := exec.Command("ch-remote", "--api-socket", v.apiSock, "resume").CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("resume after snapshot: %w: %s", err, out)
 	}
+	go guestSyncClock(sandboxID)
 	// Restore needs cpu/ram for the cold boot (no config.json to read them
 	// from) — persist alongside.
 	snapMetaB, _ := json.Marshal(map[string]any{"diskOnly": true, "cpu": v.cpu, "ramMb": v.ramMb})
@@ -1364,20 +1368,6 @@ func prepGuestForSnapshot(sandboxID string) {
 	_ = guestSendRaw(sandboxID, map[string]any{"op": "prep_snapshot"}, 5*time.Second)
 }
 
-// guestSyncClock sets the guest's wall clock to the host's current time on
-// restore, and logs the guest's before/after epochs read back from inside the
-// VM — definitive proof the fix landed.
-//
-// Why: a memory-restored CH microVM resumes with its clock FROZEN at snapshot
-// time (the guest's clocksource is `tsc`, which does not advance across a
-// restore; kvm-clock is available but the kernel didn't select it). A clone is
-// thus minutes-to-hours behind real time, which corrupts TLS not-before/expiry
-// checks, JWT validation, log timestamps, and scheduled work. `date -s` is
-// verified to work in the guest (coreutils, runs as root via the invm-agent),
-// and the corrected clock then advances normally off the TSC. Best-effort: a
-// failure just leaves the old behavior, never blocks the restore. NOTE: this is
-// a real correctness fix but is NOT the cause of the slow spawns — that is the
-// virtio-net missed-RX-interrupt handled by startGuestNetKeepalive.
 // writeGuestEnv lands KEY=VALUE lines at /etc/pt-env inside the running
 // guest (vsock exec, base64 payload so values survive the shell). Used by
 // restoreClone so per-sandbox env is visible to the resumed daemon's pollers
@@ -1415,18 +1405,68 @@ func writeGuestEnv(sandboxID string, env map[string]string) error {
 	return nil
 }
 
+// guestSyncClock sets the guest's wall clock to the host's current time on
+// restore, and logs the guest's before/after epochs read back from inside the
+// VM — definitive proof the fix landed.
+//
+// Why: a memory-restored CH microVM resumes with its clock FROZEN at snapshot
+// time (the guest's clocksource is `tsc`, which does not advance across a
+// restore; kvm-clock is available but the kernel didn't select it). A clone is
+// thus minutes-to-hours behind real time, which corrupts TLS not-before/expiry
+// checks, JWT validation, log timestamps, and scheduled work. `date -s` runs as
+// root via the invm-agent, and the corrected clock then advances normally off
+// the TSC. Best-effort: a failure just leaves the old behavior, never blocks
+// the restore. NOTE: this is a real correctness fix but is NOT the cause of the
+// slow spawns — that is the virtio-net missed-RX-interrupt handled by
+// startGuestNetKeepalive.
+//
+// The verdict is the guest's own after-reading against the host clock, never
+// the exit status: busybox `date -s` exits 0 when the set is refused, and the
+// shell's exit status is printf's anyway. See clockSyncScript for what the old
+// exit=0 lines were hiding.
 func guestSyncClock(sandboxID string) {
-	now := time.Now().UTC().Unix()
+	syncGuestClock(sandboxID, 0)
+}
+
+// guestClockDriftMax is how far a running guest's clock may wander before the
+// periodic pass steps it. `date -s` takes whole seconds only (busybox rejects
+// a fraction), so every set lands up to a second behind the host; stepping a
+// guest that is already within a second would knock its clock BACKWARD each
+// pass. Two seconds is the smallest gap whose correction is always forward
+// for a guest that runs slow, which is every guest measured.
+const guestClockDriftMax = 2 // seconds
+
+// resyncDriftedGuestClocks steps every local guest whose clock has drifted
+// guestClockDriftMax or more from the host's. Guests run no NTP, so one that
+// is never paused still drifts on its own: ~14 ppm on every prod host on
+// 2026-10-05, a minute behind after seven weeks up. Resumes and snapshots
+// resync on their own; this covers a guest that just keeps running. Per-VM
+// concurrent, so one frozen guest cannot stall the pass.
+func resyncDriftedGuestClocks() {
+	vmsMu.Lock()
+	ids := make([]string, 0, len(vms))
+	for id := range vms {
+		ids = append(ids, id)
+	}
+	vmsMu.Unlock()
+	for _, id := range ids {
+		go syncGuestClock(id, guestClockDriftMax)
+	}
+}
+
+// syncGuestClock sets the guest clock to the host's when it is minDrift or
+// more seconds off; 0 always sets. A pass that leaves an in-sync guest
+// untouched logs nothing.
+func syncGuestClock(sandboxID string, minDrift int64) {
 	conn, err := dialGuestForSandbox(sandboxID, guestPort, 3*time.Second)
 	if err != nil {
 		log.Printf("[host-agent] %s clock-sync dial: %v", sandboxID, err)
 		return
 	}
 	defer conn.Close()
-	// One shell op: capture before, set the clock, capture after — so the log
-	// proves the set took effect. Absolute /usr/bin/date to be PATH-independent.
-	script := fmt.Sprintf(`B=$(date -u +%%s); /usr/bin/date -u -s @%d >/dev/null 2>&1; printf '%%s %%s' "$B" "$(date -u +%%s)"`, now)
-	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-lc", script}}); err != nil {
+	// Read after the dial, so a slow dial does not land a stale time.
+	now := time.Now().UTC().Unix()
+	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-lc", clockSyncScript(now, minDrift)}}); err != nil {
 		log.Printf("[host-agent] %s clock-sync write: %v", sandboxID, err)
 		return
 	}
@@ -1435,8 +1475,60 @@ func guestSyncClock(sandboxID string) {
 		log.Printf("[host-agent] %s clock-sync read: %v", sandboxID, err)
 		return
 	}
-	log.Printf("[host-agent] %s clock-sync host_now=%d guest[before after]=%q exit=%d err=%q",
-		sandboxID, now, strings.TrimSpace(r.Stdout), r.ExitCode, r.Error)
+	before, after, ok := parseClockSync(r.Stdout)
+	if ok && minDrift > 0 && now-before < minDrift && before-now < minDrift && clockSynced(now, after) {
+		return
+	}
+	result := "ok"
+	if !ok || !clockSynced(now, after) {
+		result = "FAILED"
+	}
+	log.Printf("[host-agent] %s clock-sync host_now=%d guest[before after]=%q exit=%d err=%q stderr=%q result=%s",
+		sandboxID, now, strings.TrimSpace(r.Stdout), r.ExitCode, r.Error, strings.TrimSpace(r.Stderr), result)
+}
+
+// clockSyncTolerance is how far the guest's after-reading may sit from the
+// host's clock and still count as synced. The set and the read are
+// milliseconds apart inside one shell; the slack covers whole-second rounding
+// on both sides and an exec that waited behind a busy guest.
+const clockSyncTolerance = 5 // seconds
+
+// clockSyncScript reads the guest clock, sets it to now when it is minDrift or
+// more seconds off (0: always), and reads it again, in one exec so the log
+// proves the set took effect.
+//
+// `date` resolves through PATH, never an absolute path. The script used to
+// call /usr/bin/date, which does not exist on Alpine (busybox ships only
+// /bin/date). The shell's "not found" went to /dev/null, the reply said
+// exit=0, and every Alpine guest resumed with its clock still frozen: on
+// 2026-10-05 a Kortix app came back 16h19m behind, and prod logs from
+// 10-01 to 10-05 held eight such sandboxes on three hosts, the worst 13 days
+// behind. The system dirs are APPENDED to PATH so a guest whose login shell
+// leaves them out still finds date, while the guest's own PATH keeps
+// precedence. stderr is kept so a refused set says why.
+func clockSyncScript(now, minDrift int64) string {
+	return fmt.Sprintf(`PATH="$PATH:/usr/sbin:/usr/bin:/sbin:/bin"; B=$(date -u +%%s); D=$((%d - B)); `+
+		`if [ "$D" -ge %d ] || [ "$D" -le -%d ]; then date -u -s @%d >/dev/null; fi; `+
+		`printf '%%s %%s' "$B" "$(date -u +%%s)"`, now, minDrift, minDrift, now)
+}
+
+// parseClockSync reads clockSyncScript's "<before> <after>" stdout.
+func parseClockSync(stdout string) (before, after int64, ok bool) {
+	f := strings.Fields(stdout)
+	if len(f) != 2 {
+		return 0, 0, false
+	}
+	b, berr := strconv.ParseInt(f[0], 10, 64)
+	a, aerr := strconv.ParseInt(f[1], 10, 64)
+	if berr != nil || aerr != nil {
+		return 0, 0, false
+	}
+	return b, a, true
+}
+
+func clockSynced(hostNow, guestAfter int64) bool {
+	d := guestAfter - hostNow
+	return d >= -clockSyncTolerance && d <= clockSyncTolerance
 }
 
 // setGuestMAC stamps the host-allocated unique MAC onto the guest's eth0 on every
