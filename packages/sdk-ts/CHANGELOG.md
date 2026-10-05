@@ -1,5 +1,14 @@
 # @platinum-dev/sdk changelog
 
+## Unreleased
+
+### Added
+- `sandbox.expose(port, { protocol: 'tcp' })` publishes a raw TCP port (a game
+  server, a database, SSH) at `host:public_port`. The result carries `protocol`,
+  `host` and `public_port`. A tcp exposure is always public. `expose: [{ port,
+  protocol: 'tcp' }]` works on create too. `proxyProtocol: true` hands the guest a PROXY v1
+  line with the client address.
+
 ## 0.9.0
 
 ### Fixed

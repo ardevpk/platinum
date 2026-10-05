@@ -583,6 +583,47 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
 }
 
 /**
+ * The edge leg for one raw TCP connection (tcpIngress.ts). Same route lookup,
+ * signed hint and host-edge WebSocket as a preview upgrade; `x-pt-tcp: 1` tells
+ * the edge to pipe the socket's bytes to the guest port instead of opening a
+ * guest WebSocket. The route comes from the same 1 s cache as a preview
+ * request: a connection flood on a public port must not become a query flood.
+ * The exposure must still be tcp AND still own `publicPort` — a listener that
+ * has not reconciled yet never serves a port that moved to another sandbox.
+ */
+export async function resolveSandboxTcpUpstream(sbxId: string, port: number, publicPort: number, clientIp: string): Promise<
+  | { ok: true; url: string; headers: Record<string, string>; sbxId: string; orgId: string; userId: string | null; internalOrg: boolean }
+  | { ok: false; reason: string }
+> {
+  const shortId = sbxId.replace(/^sbx_/, '').toLowerCase();
+  let route: RouteRow | null;
+  try { route = await lookupRoute(shortId); }
+  catch (e) {
+    if (e instanceof RouteUnavailableError) return { ok: false, reason: 'route-unavailable' };
+    throw e;
+  }
+  if (!route || route.deleted) return { ok: false, reason: 'no-such-sandbox' };
+  const exposure = route.exposures[String(port)] as { protocol?: string; public_port?: number } | undefined;
+  if (exposure?.protocol !== 'tcp') return { ok: false, reason: 'port-not-tcp' };
+  if (exposure.public_port !== publicPort) return { ok: false, reason: 'public-port-moved' };
+  if (!route.publicIp) return { ok: false, reason: 'sandbox-not-placed-on-a-host-yet' };
+  // No hint secret (single-box dev): the edge reads the route from its own DB.
+  const hint = await buildRouteHint(route);
+  touchActivity(route.sbxId);
+  return {
+    ok: true,
+    url: `ws://${route.publicIp}:${EDGE_PORT}/`,
+    headers: {
+      host: `${port}-${shortId}.${sbxDomainValue() || 'sbx.invalid'}`,
+      'x-pt-tcp': '1',
+      ...(hint ? { 'x-pt-route': hint.payload, 'x-pt-route-sig': hint.sig } : {}),
+      'x-forwarded-for': clientIp,
+    },
+    sbxId: route.sbxId, orgId: route.orgId, userId: route.userId, internalOrg: route.internalOrg,
+  };
+}
+
+/**
  * Open the upstream WS to the host edge + wire bidi forwarding. Called from
  * server.ts's `websocket.open` when ws.data is a SandboxProxyWSData.
  *

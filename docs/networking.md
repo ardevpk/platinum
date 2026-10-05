@@ -1,10 +1,10 @@
 ---
 icon: Globe
 title: Networking & ports
-description: Expose sandbox ports with signed preview URLs, revoke access, and filter outbound traffic per sandbox.
+description: Expose sandbox ports with signed preview URLs or as raw TCP, revoke access, and filter outbound traffic per sandbox.
 ---
 
-Networking controls traffic in and out of a sandbox. Expose ports through signed preview URLs. Filter outbound traffic per sandbox by address or hostname, and add headers to outbound requests.
+Networking controls traffic in and out of a sandbox. Expose HTTP ports through signed preview URLs and other TCP services on a public port. Filter outbound traffic per sandbox by address or hostname, and add headers to outbound requests.
 
 ## Expose ports at create
 
@@ -79,6 +79,75 @@ https://<port>-<sbxid-short>.sbx.platinum.dev/<path>?t=<hmac>
 - Private exposures need the token, as `?t=` or the `x-pt-preview-token` header. Public exposures need none.
 - The proxy passes WebSocket upgrades end-to-end.
 - A request to a `stopped` or `archived` sandbox auto-resumes it, then forwards the request. The token is checked first, so a request without a valid token never starts a sandbox. A sandbox created with `auto_resume: false` is not started; see [Auto-resume](sandboxes.md#auto-resume).
+
+## Expose a raw TCP port
+
+Use `protocol: "tcp"` for a service that does not speak HTTP: a game server, a database, SSH. The response gives a `host` and a `public_port` to connect to.
+
+```ts
+const { host, public_port } = await sbx.expose(25565, { protocol: "tcp" });
+// a Minecraft client joins host:public_port
+```
+
+```python
+res = sbx.expose(25565, protocol="tcp")
+print(f'{res["host"]}:{res["public_port"]}')
+```
+
+```bash
+pt sandbox expose $ID 25565 --tcp
+# 25565-01k0abc….sbx.platinum.dev:20001
+```
+
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes/$ID/expose" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -d '{"port": 25565, "protocol": "tcp"}'
+# {"port":25565,"protocol":"tcp","public":true,"host":"25565-01k0abc….sbx.platinum.dev","public_port":20001,"url":"tcp://25565-01k0abc….sbx.platinum.dev:20001",…}
+```
+
+`expose: [{ port: 25565, protocol: "tcp" }]` works at create too.
+
+For a server that understands the HAProxy PROXY protocol (Paper with `proxies.proxy-protocol: true`, Velocity with `haproxy-protocol = true`), add `proxy_protocol: true` (`--proxy-protocol` in the CLI). Bans, logs and connection throttles then see each player's address. A server that does not expect the line rejects the connection, so leave it off for vanilla.
+
+Warning: a TCP port is public. Anyone who knows the address can connect, so the service must do its own authentication. `public: false` with `protocol: "tcp"` is refused with `400`.
+
+| Rule | Behavior |
+|---|---|
+| Address | `<port>-<sbxid-short>.<region>.sbx.platinum.dev:<public_port>`. The name resolves to the region's control plane. |
+| `public_port` | A random free port from the region's range. Re-exposing the same port keeps it. |
+| Client address | The guest sees the host's address. Set `proxy_protocol: true` to receive a PROXY v1 line with the player's address first. |
+| Limits | 8 tcp exposures per sandbox, 32 per organization per region. 256 open connections per port, 64 of them from one address. |
+| Stopped sandbox | A new connection auto-resumes it, unless `auto_resume` is `false` |
+| Unexpose | Closes the port and every open connection on it |
+| UDP | Not supported. Bedrock Edition and other UDP games cannot be exposed. |
+| Platform deploys | An open connection can drop; clients reconnect to the same address |
+
+### Run a Minecraft server
+
+Build a template once. Its entrypoint starts the server on every boot, so a player who wakes a stopped sandbox also starts the server again.
+
+```bash
+cat > minecraft.json <<'EOF'
+{
+  "name": "minecraft",
+  "base_image": "docker.io/library/eclipse-temurin:21-jre-noble",
+  "default_cpu": 2, "default_ram_mb": 4096, "default_disk_gb": 10, "size_mb": 2048,
+  "steps": [{"op": "run", "cmd": "mkdir -p /srv/mc && cd /srv/mc && curl -fsSLo server.jar https://piston-data.mojang.com/v1/objects/64bb6d763bed0a9f1d632ec347938594144943ed/server.jar && echo eula=true > eula.txt"}],
+  "entrypoint": "sh -c 'cd /srv/mc && exec /opt/java/openjdk/bin/java -Xmx3G -jar server.jar nogui'"
+}
+EOF
+pt api POST /v1/templates/from-spec -d @minecraft.json
+```
+
+When the template is `ready`, start a server and publish it:
+
+```bash
+SBX=$(pt sandbox create -t minecraft -q)
+pt sandbox expose $SBX 25565 --tcp
+```
+
+The server is ready about 12 s after boot. Add the printed `host:port` as a server in Minecraft: Java Edition. The jar above is 1.21.11; take another version's server jar from its entry in Mojang's version manifest.
 
 ## Revoke one token
 
