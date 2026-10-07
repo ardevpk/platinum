@@ -1268,6 +1268,9 @@ func main() {
 			reclaimUnderDiskPressure()
 		}
 	}()
+	// Inside the data-disk reserve: drop the volume block cache and start the
+	// valve now (disk_reserve.go).
+	go func() { defer guard("diskReserveGuard"); reserveGuardLoop() }()
 	// The steady-state twin: a stopped sandbox's pushed memory image lives on
 	// this host for stopSnapLocalTTL and is then dropped, so the disk settles
 	// at an equilibrium instead of walking to the 85% line (stopsnap_evict.go).
@@ -1855,17 +1858,11 @@ func heartbeatLoop(ctx context.Context) {
 					body["casTierTotals"] = cas.TierTotalsSnapshot()
 				}
 			}
-			// Per-host storage breakdown (macOS-style storage panel), from
-			// presenceRefreshLoop's latest scan (refreshed every 30 s).
-			// Default cadence is every 60th tick = 5 min. Operator can
-			// override via PT_DISK_USAGE_TICKS.
-			diskUsageEveryN := 60
-			if v := os.Getenv("PT_DISK_USAGE_TICKS"); v != "" {
-				if n, err := strconv.Atoi(v); err == nil && n > 0 {
-					diskUsageEveryN = n
-				}
-			}
-			if du := currentDiskUsage(); du != nil && tick%diskUsageEveryN == 0 {
+			// Storage panel from presenceRefreshLoop's latest scan, with total
+			// and free from one statfs on every beat: the CP's placement gate
+			// and disk cordon read them, and a 5-minute-old reading let a
+			// filling host keep taking sandboxes.
+			if du := heartbeatDiskUsage(); du != nil {
 				body["diskUsage"] = *du
 			}
 			// Per-sandbox in-VM rootfs % (statfs over vsock). Sampled every
