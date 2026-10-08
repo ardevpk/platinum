@@ -146,6 +146,13 @@ type entry struct {
 	// class is the object's chunkclass index (0: unknown). It is persisted
 	// in an xattr on the object's file (classxattr.go).
 	class uint8
+	// Liveness, which only reorders eviction (rank.go). coldAt is when a
+	// host said the last manifest using this object was replaced (unix
+	// seconds, 0: never); liveEpoch is the last liveset that listed it;
+	// handedOff is set once a node that now owns it has confirmed a copy.
+	coldAt    int64
+	liveEpoch uint32
+	handedOff bool
 }
 
 // evictionHeap keeps exactly one item per indexed object. Open uses heap.Fix,
@@ -154,17 +161,20 @@ type entry struct {
 type evictionHeap []*evictionItem
 
 type evictionItem struct {
-	sha        string
-	lastAccess time.Time
-	index      int
+	sha string
+	// key orders the item within its rank: last access for every rank but
+	// live snapshots, which go oldest-written first.
+	key   time.Time
+	index int
+	rank  uint8
 }
 
 func (h evictionHeap) Len() int { return len(h) }
 func (h evictionHeap) Less(i, j int) bool {
-	if h[i].lastAccess.Equal(h[j].lastAccess) {
+	if h[i].key.Equal(h[j].key) {
 		return h[i].sha < h[j].sha
 	}
-	return h[i].lastAccess.Before(h[j].lastAccess)
+	return h[i].key.Before(h[j].key)
 }
 func (h evictionHeap) Swap(i, j int) {
 	h[i], h[j] = h[j], h[i]
@@ -215,9 +225,13 @@ type Store struct {
 	verify        VerifyFunc
 	now           func() time.Time
 
-	mu       sync.Mutex
-	entries  map[string]entry
-	lru      evictionHeap
+	mu      sync.Mutex
+	entries map[string]entry
+	// ranks holds one eviction heap per rank (rank.go); a victim comes from
+	// the lowest rank that has one.
+	ranks    [numRanks]evictionHeap
+	live     livesetState
+	rankStat rankCounters
 	inflight map[string]*putCall
 	evicting map[string]chan struct{}
 	// pins holds volume blocks a fast-acked commit wrote here before their
@@ -603,7 +617,9 @@ func (s *Store) load(ctx context.Context) error {
 	// WalkDir already visits every accepted file. Append heap items during the
 	// scan and establish heap order once in O(N), rather than paying O(log N)
 	// for each of millions of startup entries.
-	heap.Init(&s.lru)
+	for r := range s.ranks {
+		heap.Init(&s.ranks[r])
+	}
 	s.reportStartup("scanned", false, nil)
 	if s.used > s.highBytes {
 		s.reportStartup("trimming", false, nil)
@@ -684,8 +700,10 @@ func (s *Store) Open(sha string) (*os.File, int64, error) {
 			current.lastAccess = s.now()
 			s.ins.onRead(&current, current.lastAccess)
 			s.entries[sha] = current
-			current.heapItem.lastAccess = current.lastAccess
-			heap.Fix(&s.lru, current.heapItem.index)
+			if rankByAccess(current.heapItem.rank) {
+				current.heapItem.key = current.lastAccess
+				heap.Fix(&s.ranks[current.heapItem.rank], current.heapItem.index)
+			}
 		}
 		s.mu.Unlock()
 		return f, info.Size(), nil
@@ -746,8 +764,8 @@ func (s *Store) PutClass(ctx context.Context, sha string, r io.Reader, class str
 				// The leader published under its own class. This caller's
 				// class still counts: the stronger of the two wins.
 				s.mu.Lock()
-				if e, ok := s.entries[sha]; ok && chunkclass.Strength(chunkclass.Name(int(classIdx))) > chunkclass.Strength(chunkclass.Name(int(e.class))) {
-					s.reclassLocked(sha, e, classIdx)
+				if e, ok := s.entries[sha]; ok {
+					s.notePutLocked(sha, e, classIdx)
 				}
 				s.mu.Unlock()
 			}
@@ -953,9 +971,7 @@ func (s *Store) reconcileExisting(ctx context.Context, sha string, size int64, c
 	defer s.mu.Unlock()
 	old, ok := s.entries[sha]
 	if ok && old.size == size {
-		if chunkclass.Strength(chunkclass.Name(int(class))) > chunkclass.Strength(chunkclass.Name(int(old.class))) {
-			s.reclassLocked(sha, old, class)
-		}
+		s.notePutLocked(sha, old, class)
 		return nil
 	}
 	if ok && chunkclass.Strength(chunkclass.Name(int(old.class))) >= chunkclass.Strength(chunkclass.Name(int(class))) {
@@ -987,6 +1003,23 @@ func (s *Store) reconcileExisting(ctx context.Context, sha string, size int64, c
 	return nil
 }
 
+// notePutLocked applies a duplicate PUT of an indexed object: the stronger
+// class wins, and a producer write (a snapshot, demote or template, not a
+// read-path fill or volume block) is new evidence that a manifest uses the
+// object, so an earlier cold hint no longer applies.
+func (s *Store) notePutLocked(sha string, e entry, class uint8) {
+	name := chunkclass.Name(int(class))
+	if chunkclass.Strength(name) > chunkclass.Strength(chunkclass.Name(int(e.class))) {
+		s.reclassLocked(sha, e, class)
+		e = s.entries[sha]
+	}
+	if e.coldAt != 0 && chunkclass.Strength(name) >= chunkclass.Strength(chunkclass.Demote) {
+		e.coldAt = 0
+		s.rerankLocked(&e)
+		s.entries[sha] = e
+	}
+}
+
 // reclassLocked moves an indexed object to a stronger class, in the index and
 // on disk. The xattr write is a metadata-only syscall on a path the caller
 // just verified, done under the mutex because it is cheap and keeps index and
@@ -994,6 +1027,7 @@ func (s *Store) reconcileExisting(ctx context.Context, sha string, size int64, c
 func (s *Store) reclassLocked(sha string, e entry, class uint8) {
 	s.ins.onReclass(e, class)
 	e.class = class
+	s.rerankLocked(&e)
 	s.entries[sha] = e
 	if path, err := s.chunkPath(sha); err == nil {
 		setClassXattr(path, class)
@@ -1006,8 +1040,7 @@ func (s *Store) nextGenerationLocked() uint64 {
 }
 
 func (s *Store) addEntryLocked(sha string, size int64, lastAccess time.Time, class uint8) {
-	item := &evictionItem{sha: sha, lastAccess: lastAccess}
-	heap.Push(&s.lru, item)
+	item := &evictionItem{sha: sha}
 	e := entry{
 		size:       size,
 		lastAccess: lastAccess,
@@ -1016,6 +1049,7 @@ func (s *Store) addEntryLocked(sha string, size int64, lastAccess time.Time, cla
 		written:    lastAccess.Unix(),
 		class:      class,
 	}
+	s.pushRankLocked(item, &e, true)
 	s.entries[sha] = e
 	s.ins.onAdd(e)
 }
@@ -1023,8 +1057,7 @@ func (s *Store) addEntryLocked(sha string, size int64, lastAccess time.Time, cla
 // addEntryForLoad is valid only before the Store is published. heap.Init is
 // called once after the filesystem walk finishes.
 func (s *Store) addEntryForLoad(sha string, size int64, lastAccess time.Time, class uint8) {
-	item := &evictionItem{sha: sha, lastAccess: lastAccess, index: len(s.lru)}
-	s.lru = append(s.lru, item)
+	item := &evictionItem{sha: sha}
 	e := entry{
 		size:       size,
 		lastAccess: lastAccess,
@@ -1034,12 +1067,13 @@ func (s *Store) addEntryForLoad(sha string, size int64, lastAccess time.Time, cl
 		scanned:    true,
 		class:      class,
 	}
+	s.pushRankLocked(item, &e, false)
 	s.entries[sha] = e
 	s.ins.onAdd(e)
 }
 
 func (s *Store) removeEntryLocked(sha string, e entry) {
-	heap.Remove(&s.lru, e.heapItem.index)
+	s.removeRankLocked(e.heapItem, &e)
 	delete(s.entries, sha)
 	s.ins.onDrop(e)
 }
@@ -1275,10 +1309,9 @@ func (s *Store) runEviction(run *evictionRun) {
 		s.mu.Lock()
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			e.lastAccess = s.now()
-			item.lastAccess = e.lastAccess
 			e.heapItem = item
 			s.entries[item.sha] = e
-			heap.Push(&s.lru, item)
+			s.pushRankLocked(item, &e, true)
 			delete(s.evicting, item.sha)
 			close(done)
 			continue
@@ -1286,6 +1319,7 @@ func (s *Store) runEviction(run *evictionRun) {
 		s.used -= e.size
 		s.evicted.Add(1)
 		s.ins.onEvict(e, s.now())
+		s.noteEvictionLocked(item.rank, e.size)
 		delete(s.evicting, item.sha)
 		close(done)
 	}
@@ -1297,35 +1331,6 @@ func (s *Store) runEviction(run *evictionRun) {
 	}
 	close(run.done)
 	s.mu.Unlock()
-}
-
-func (s *Store) popVictimLocked() (*evictionItem, entry, bool) {
-	pinned := make([]*evictionItem, 0)
-	defer func() {
-		for _, item := range pinned {
-			heap.Push(&s.lru, item)
-		}
-	}()
-	for len(s.lru) > 0 {
-		item := heap.Pop(&s.lru).(*evictionItem)
-		e, ok := s.entries[item.sha]
-		if !ok {
-			continue
-		}
-		if _, busy := s.inflight[item.sha]; busy {
-			pinned = append(pinned, item)
-			continue
-		}
-		if until, ok := s.pins[item.sha]; ok {
-			if s.now().Before(until) {
-				pinned = append(pinned, item)
-				continue
-			}
-			delete(s.pins, item.sha)
-		}
-		return item, e, true
-	}
-	return nil, entry{}, false
 }
 
 // MaxPinFor bounds how long one pin keeps an object from eviction.
