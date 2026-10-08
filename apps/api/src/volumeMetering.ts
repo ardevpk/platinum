@@ -6,7 +6,10 @@
  *
  * A v1 volume (driver 'vold') bills its UNIQUE STORED BYTES: the compressed
  * size of the distinct objects its retained commits reach, which only the daily
- * block sweep writes (vol/gc.ts), so commits never fragment an interval. Rows
+ * block sweep measures and writes (vol/service.ts recordSweep), so commits
+ * never fragment an interval. The measured growth is billed back to when its
+ * commits landed through closed catch-up intervals, one per UTC day and price
+ * epoch; upload sizes are estimates and are never billed. Rows
  * of the retired engines bill nothing (migration 0112 ended their intervals).
  * The interval trigger (volume_billing_record) makes that choice; this module
  * only settles intervals into daily receipts and debits.

@@ -529,22 +529,92 @@ function pendingReserved(scope: SQL) {
                 AND NOT (state = 'active' AND lease_expires_at > now()))`;
 }
 
+/** One commit's uploaded bytes: raw blocks, before compression and dedup. */
+const UPLOADED = sql`COALESCE((c.stats->>'uploadedBytes')::bigint, (c.stats->>'uploaded_bytes')::bigint, 0)`;
+
 /**
  * What a volume holds in object storage, as far as the control plane can
  * tell without listing it: the unique bytes the last sweep measured, plus
- * every byte commits uploaded since (dedup ignored, so this over-counts,
- * never under-counts), plus what writes and uploads have reserved.
+ * every byte commits uploaded since (dedup and compression ignored, so this
+ * over-counts, never under-counts), plus what writes and uploads have
+ * reserved. An estimate for budgets and display: it is never billed.
  */
 export async function storedBytesEstimate(vol: VolumeRecord, ex: Tx = db): Promise<number> {
   const [r] = await ex.execute(sql`
-    SELECT (SELECT COALESCE(sum(COALESCE((stats->>'uploadedBytes')::bigint, (stats->>'uploaded_bytes')::bigint, 0)), 0)::bigint
-              FROM volume_commits
-             WHERE volume_id = ${vol.id}
-               AND created_at > COALESCE((SELECT to_timestamp((value->>'lastSuccessAt')::bigint / 1000.0)
-                                            FROM region_state WHERE key = 'vol.gc.block_sweep'), now() - interval '1 day')) AS b,
+    SELECT (SELECT (v.swept_bytes + COALESCE((SELECT sum(${UPLOADED}) FROM volume_commits c
+                     WHERE c.volume_id = v.id AND c.created_at > COALESCE(v.swept_at, '-infinity'::timestamptz)), 0))::bigint
+              FROM volumes v WHERE v.id = ${vol.id}) AS b,
            ${pendingReserved(sql`org_id = ${vol.orgId} AND volume_id = ${vol.id}`)} AS p
   `) as any[];
-  return Number(vol.uniqueBytes ?? 0) + Number(r?.b ?? 0) + Number(r?.p ?? 0);
+  return Number(r?.b ?? 0) + Number(r?.p ?? 0);
+}
+
+/**
+ * Record what a completed block sweep measured, as of its run's clock
+ * `sweptAt`, for a page of the org's volumes (live, and deleted within the
+ * trash window). Only measured bytes are billed:
+ *
+ * - A live volume's billed bytes (unique_bytes) become the measurement.
+ * - Growth since the last sweep is also billed back to when it landed: the
+ *   measured rise, capped at what the commits in between uploaded, is shared
+ *   among those commits in proportion to their uploads, and each UTC day and
+ *   price epoch's share is one closed interval from the byte-weighted mean
+ *   landing time of its commits to now (or the volume's delete). Within one
+ *   day and price that is the same byte-time as one interval per commit, and
+ *   no slice ever carries more than the measured rise.
+ * - A fall bills nothing back; it only lowers the bill from now.
+ *
+ * Idempotent per run: a volume already recorded at or after `sweptAt` is
+ * skipped, and the catch-up and swept_at move in one transaction.
+ */
+export async function recordSweep(measured: Array<{ id: string; bytes: number }>, sweptAt: Date): Promise<void> {
+  if (!measured.length) return;
+  const rows = sql`${JSON.stringify(measured.map((m) => ({ id: m.id, bytes: Math.max(0, Math.trunc(m.bytes)) })))}::jsonb`;
+  const swept = sql`${sweptAt.toISOString()}::timestamptz`;
+  await db.transaction(async (tx: Tx) => {
+    // One instant for the catch-ups and for the interval the new figure opens
+    // (volume_billing_record honours platinum.billing_at, 0114).
+    const [{ at }] = await tx.execute(sql`SELECT set_config('platinum.billing_at',
+        date_trunc('milliseconds', clock_timestamp())::text, true) AS at`) as any[];
+    await tx.execute(sql`
+      WITH v AS MATERIALIZED (
+        SELECT v.id, v.org_id, v.swept_bytes, v.swept_at, v.deleted_at, x.bytes
+          FROM volumes v JOIN jsonb_to_recordset(${rows}) AS x(id text, bytes bigint) ON x.id = v.id
+         WHERE v.driver = 'vold' AND (v.swept_at IS NULL OR v.swept_at < ${swept})
+         ORDER BY v.id FOR UPDATE OF v),
+      up AS (
+        SELECT c.volume_id, c.created_at, ${UPLOADED}::numeric AS u,
+               (SELECT max(e.effective_at) FROM volume_billing_config_epochs e WHERE e.effective_at <= c.created_at) AS epoch_at
+          FROM v JOIN volume_commits c ON c.volume_id = v.id
+         WHERE c.created_at > COALESCE(v.swept_at, '-infinity'::timestamptz) AND c.created_at <= ${swept}
+           AND c.created_at < COALESCE(v.deleted_at, 'infinity'::timestamptz)),
+      tot AS (SELECT volume_id, sum(u) AS u FROM up GROUP BY volume_id HAVING sum(u) > 0),
+      grp AS (
+        SELECT volume_id, sum(u) AS u, sum(u * EXTRACT(EPOCH FROM created_at)) / sum(u) AS mean_s
+          FROM up WHERE u > 0
+         GROUP BY volume_id, date_trunc('day', created_at AT TIME ZONE 'UTC'), epoch_at),
+      s AS (
+        SELECT v.org_id, v.id,
+               -- Rounded down, and the start rounded up: never above the measurement.
+               floor(g.u * least(1, greatest(0, v.bytes - v.swept_bytes)::numeric / t.u))::bigint AS bytes,
+               date_trunc('milliseconds', to_timestamp((ceil(g.mean_s * 1000) / 1000)::float8) + interval '500 microseconds') AS from_at,
+               COALESCE(v.deleted_at, ${at}::timestamptz) AS to_at
+          FROM grp g JOIN tot t USING (volume_id) JOIN v ON v.id = g.volume_id)
+      INSERT INTO volume_billing_intervals (org_id, resource_id, resource_kind, source_kind, billable_bytes, started_at, ended_at, settled_through)
+      SELECT s.org_id, s.id, 'volume', 'volumes', s.bytes, s.from_at, s.to_at, s.from_at FROM s
+       WHERE s.bytes > 0 AND s.to_at > s.from_at
+         -- Billing on, as volume_billing_record decides it.
+         AND COALESCE((SELECT COALESCE((e.settings->>'flags.bill_volumes')::boolean, false)
+                              AND COALESCE(e.settings->>'billing.write_mode', 'events') <> 'disabled'
+                         FROM volume_billing_config_epochs e ORDER BY e.id DESC LIMIT 1), false)`);
+    // The measurement, and the billed bytes of the volumes still live (a
+    // deleted volume's bill ended at its delete).
+    await tx.execute(sql`
+      UPDATE volumes v SET swept_bytes = x.bytes, swept_at = ${swept},
+             unique_bytes = CASE WHEN v.deleted_at IS NULL THEN x.bytes ELSE v.unique_bytes END
+        FROM jsonb_to_recordset(${rows}) AS x(id text, bytes bigint)
+       WHERE v.id = x.id AND v.driver = 'vold' AND (v.swept_at IS NULL OR v.swept_at < ${swept})`);
+  });
 }
 
 /**

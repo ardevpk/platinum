@@ -38,10 +38,13 @@ import type { ObjKind } from './s3';
 
 export class SweepAbort extends Error {}
 
+/** Prefixed to a deleted volume's age key: sorts after every live one, so a live volume always owns what it shares. */
+const DELETED_RANK = '~';
+
 export type SweepListed = { key: string; size: number; mtimeMs: number };
 export type SweepVolume = {
   id: string;
-  /** Sorts oldest first; billing charges a shared object to the smallest. */
+  /** Sorts oldest first; billing charges a shared object to the smallest (live volumes first). */
   ageKey: string;
   deleted: boolean;
 };
@@ -654,8 +657,9 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   const spill = await Spill.open(passes.length, new Pool(SPILL_PENDING_BYTES, meter), meter, opts.tmpDir);
   try {
     // 1. Every sha every retained root reaches, once, into the spill of its
-    //    pass. Owner: the index of the volume (live) or NONE (a deleted
-    //    volume or held metadata: live, but billed to nobody).
+    //    pass. Owner: the index of the volume, a deleted one (still in the
+    //    trash window, billed up to its delete) ranked after every live one,
+    //    or NONE for held metadata (live, but billed to nobody).
     const ages: string[] = [];
     const ids: string[] = [];
     const toSpill = (owner: number): Sink => (b, at) => {
@@ -792,8 +796,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
     };
     for await (const page of io.volumes()) {
       const owners = page.map((v) => {
-        if (v.deleted) return NONE;
-        ages.push(v.ageKey);
+        ages.push(v.deleted ? `${DELETED_RANK}${v.ageKey}` : v.ageKey);
         ids.push(v.id);
         return ids.length - 1;
       });
@@ -816,8 +819,9 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
       if (pi > 0 && opts.deadline !== undefined && Date.now() > opts.deadline) break;
       alive();
       const pass = passes[pi]!;
-      // This pass's slice of the live set. Value: the oldest live volume
-      // reaching the sha, NONE when only deleted volumes or held metadata do.
+      // This pass's slice of the live set. Value: the volume billed for the
+      // sha (the oldest live one reaching it, else the oldest deleted one),
+      // NONE when only held metadata does.
       const live = new Map<string, number>();
       for await (const chunk of spill.read(pi)) {
         for (let o = 0; o < chunk.length; o += REC) {
@@ -896,7 +900,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
           }
         }
         // Billed bytes: each distinct live object's stored size, charged to the
-        // oldest live volume reaching it.
+        // volume that owns it (above).
         for (const [sha, size] of sizes) {
           const owner = live.get(sha);
           if (owner === undefined || owner === NONE) continue;

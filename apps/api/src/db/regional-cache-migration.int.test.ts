@@ -577,9 +577,12 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // Moved for 0126 (host_cas_tier_hourly/_cursor per chunk class, fetch cause
   // and snapshot age): 1791418000000.
   //
+  // Moved for 0127 (volumes.swept_bytes / swept_at, the last sweep's
+  // measurement and its clock): 1791467603349.
+  //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1791418000000);
+  expect(finalMigration.folderMillis).toBe(1791467603349);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

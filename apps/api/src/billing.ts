@@ -34,6 +34,7 @@ import { isComputeState, debitEnabledFor, writerBoundaryMs } from './billingFina
 import { closeOpenSegments } from './billingSegmentWriter';
 import { noteSampleCycle } from './billingSamplerCounters';
 import { sampleVolumeBilling } from './volumeMetering';
+import { volumePeriodSpend, volumeWindowSpend, volumeSeriesSpend, volumeUsageKey, type VolumeSpend } from './volumeMeteringUsage';
 export { SAMPLE_BATCH, SAMPLE_MAX_BATCHES, SAMPLE_CEILING } from './billingSamplerCounters';
 
 // Per-unit prices (micro-dollars) are runtime config now — see src/config.ts
@@ -726,6 +727,12 @@ export async function sampleUptime(
   // their rootfs.ext4 still occupies host NVMe (standby storage).
   // Flag OFF == prior behavior exactly: running sandboxes, cpu+ram only.
   const billStorage = cfgBool(K.BILL_STORAGE);
+  // A sandbox that boots from a root volume (vol/rootVolume.ts) keeps its disk
+  // in that volume, which the volume meter already bills by stored bytes; its
+  // disk_gb is not billed a second time. The live root mount is the marker: it
+  // is written by the create itself and lasts until the sandbox is deleted.
+  const rootVolumeSbx = sql`EXISTS (SELECT 1 FROM volume_mounts m
+                                     WHERE m.sandbox_id = s.id AND m.mount_path = '/' AND m.unmounted_at IS NULL)`;
   // Prices read ONCE per cycle: a mid-cycle price change applies next cycle,
   // same as before. Rounded because quantity/unit_price_micros are bigint
   // columns and a fractional price would abort the whole insert.
@@ -846,7 +853,8 @@ export async function sampleUptime(
     // truth, so a flush and a sample can never bill overlapping intervals.
     // finalized_at excludes sandboxes that have been closed out for good.
     const found = await db.execute(sql`
-      SELECT s.id, s.org_id, s.created_by, s.cpu, s.ram_mb, s.disk_gb, s.state,
+      SELECT s.id, s.org_id, s.created_by, s.cpu, s.ram_mb,
+             CASE WHEN ${rootVolumeSbx} THEN 0 ELSE s.disk_gb END AS disk_gb, s.state,
              s.started_at, s.created_at, s.billable_since,
              w.billed_through         AS anchor_ts,
              w.storage_billed_through AS storage_anchor_ts,
@@ -888,7 +896,7 @@ export async function sampleUptime(
          -- storage needs the flag AND a disk. A stopped box with vCPUs and no
          -- disk is billable for neither and is excluded by both.
          AND ((s.state IN ('running', 'stopping') AND (COALESCE(s.cpu, 0) > 0 OR COALESCE(s.ram_mb, 0) > 0))
-              ${billStorage ? sql`OR COALESCE(s.disk_gb, 0) > 0` : sql``})
+              ${billStorage ? sql`OR (COALESCE(s.disk_gb, 0) > 0 AND NOT ${rootVolumeSbx})` : sql``})
          AND s.id > ${cursor}${only?.orgId ? sql` AND s.org_id = ${only.orgId}` : sql``}${only?.sandboxId ? sql` AND s.id = ${only.sandboxId}` : sql``}
        ORDER BY s.id
        LIMIT ${sampleBatch}
@@ -1539,8 +1547,19 @@ export async function getOrgUsage(orgId: string, sinceMs?: number, ex: { execute
     out.by_event[k] = { units: Number(r.units ?? 0), micros: Number(r.micros_total ?? 0), rows: r.rows };
     out.total_micros += Number(r.micros_total ?? 0);
   }
+  addVolumeSpend(out, await volumeWindowSpend(orgId, since.getTime(), ex));
   out.total_usd = out.total_micros / 1_000_000;
   return out;
+}
+
+// Volumes keep their own receipts (volumeMetering.ts) and never write
+// usage_events, so the org readers add them as their own resource lines:
+// `units` is GiB-hours, `rows` is receipt-days.
+function addVolumeSpend(out: { by_event: Record<string, any>; total_micros: number }, spend: VolumeSpend[]): void {
+  for (const v of spend) {
+    out.by_event[volumeUsageKey(v.resource_kind)] = { units: v.gib_hours, micros: v.micros, rows: v.days };
+    out.total_micros += v.micros;
+  }
 }
 
 // EXACT period-to-date usage — the enforcement/invoice counterpart of
@@ -1570,6 +1589,7 @@ export async function getOrgPeriodUsage(orgId: string, periodStartMs: number, ex
     out.by_event[k] = { units: Number(r.units ?? 0), micros: Number(r.micros_total ?? 0), rows: r.rows };
     out.total_micros += Number(r.micros_total ?? 0);
   }
+  addVolumeSpend(out, await volumePeriodSpend(orgId, periodStartMs, ex));
   out.total_usd = out.total_micros / 1_000_000;
   return out;
 }
@@ -1733,15 +1753,23 @@ export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefin
      GROUP BY 1
      ORDER BY 1
   `);
-  return {
-    since: since.toISOString(),
-    bucket: b,
-    points: (rows as any[]).map((r) => ({
-      bucket: new Date(r.bucket).toISOString(),
+  // Volume cost joins the cost line only; it has no cpu/ram/request shape.
+  const vols = await volumeSeriesSpend(orgId, since.getTime(), b);
+  const points = (rows as any[]).map((r) => {
+    const bucketIso = new Date(r.bucket).toISOString();
+    const micros = Number(r.micros ?? 0) + (vols.get(bucketIso) ?? 0);
+    vols.delete(bucketIso);
+    return {
+      bucket: bucketIso,
       cpu_seconds: Number(r.cpu_seconds ?? 0),
       ram_gib_seconds: +Number(r.ram_gib_seconds ?? 0).toFixed(2),
       requests: Number(r.requests ?? 0),
-      cost_usd: +(Number(r.micros ?? 0) / 1_000_000).toFixed(6),
-    })),
-  };
+      cost_usd: +(micros / 1_000_000).toFixed(6),
+    };
+  });
+  for (const [bucketIso, micros] of vols) {
+    points.push({ bucket: bucketIso, cpu_seconds: 0, ram_gib_seconds: 0, requests: 0, cost_usd: +(micros / 1_000_000).toFixed(6) });
+  }
+  points.sort((x, y) => x.bucket.localeCompare(y.bucket));
+  return { since: since.toISOString(), bucket: b, points };
 }

@@ -26,7 +26,7 @@ import { mapSegmentRaw, parseImageJson, parseIndexRoot, parseMapSegment } from '
 import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './commits';
 import { mountKey, notifyVol, subimageKey } from './events';
 import { departingWaits, markHostMountsLost } from './mounts';
-import { emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES } from './service';
+import { emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES, recordSweep } from './service';
 import { eachLimit, sweepSharded, SweepAbort, REACH_PART_BYTES, trashAction, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
 import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
 import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFastAck } from './fastack';
@@ -406,8 +406,8 @@ const reachKey = (s3: VolS3, org: string, volumeId: string) => `${orgPrefix(s3.c
  * One org's sweep, a sha-prefix shard at a time (sweep.ts), so the org's
  * listing and live set are never held whole. Fails closed per shard: an abort
  * deletes nothing in the shards it had not finished, keeps what finished for
- * the next run to resume from, and leaves unique_bytes untouched. Past
- * `deadline` it stops between passes (paused) and the next call resumes.
+ * the next run to resume from, and leaves swept_bytes and the bill untouched.
+ * Past `deadline` it stops between passes (paused) and the next call resumes.
  */
 export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: number; shards?: number; shardsPerPass?: number; alive?: () => void; deadline?: number } = {}): Promise<OrgSweepResult> {
   const now = opts.now ?? Date.now();
@@ -436,15 +436,13 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       return res;
     }
     if (!opts.dryRun && out.bill) {
-      // Billed bytes, for live volumes only, a page per statement. Same rule
-      // as one UPDATE per volume: a row is written only when its value moves.
+      // Measured bytes, a page at a time, as of the run's clock (a resumed
+      // run's first start): live volumes bill them from now, and growth since
+      // the last sweep, deleted volumes' included, is billed back to its
+      // commits (recordSweep).
+      const sweptAt = new Date(out.now);
       for await (const page of io.volumes()) {
-        const live = page.filter((v) => !v.deleted);
-        if (!live.length) continue;
-        await rawSql`
-          UPDATE volumes v SET unique_bytes = x.b
-            FROM unnest(${live.map((v) => v.id)}::text[], ${live.map((v) => String(out.bill!.get(v.id) ?? 0))}::bigint[]) AS x(id, b)
-           WHERE v.id = x.id AND v.unique_bytes IS DISTINCT FROM x.b`;
+        await recordSweep(page.map((v) => ({ id: v.id, bytes: out.bill!.get(v.id) ?? 0 })), sweptAt);
       }
       await db.delete(regionState).where(eq(regionState.key, sweepProgressKey(org)));
     }

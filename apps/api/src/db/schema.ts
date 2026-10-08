@@ -1300,9 +1300,15 @@ export const volumes = pgTable('volumes', {
   maxBytes: bigint('max_bytes', { mode: 'number' }),
   logicalBytes: bigint('logical_bytes', { mode: 'number' }).notNull().default(0),
   fileCount: bigint('file_count', { mode: 'number' }).notNull().default(0),
-  // Billed quantity. Written ONLY by the daily block sweep, so commits never
-  // fragment a billing interval.
+  // Billed quantity. Written ONLY by the daily block sweep (vol/service.ts
+  // recordSweep), so commits never fragment a billing interval; the growth it
+  // measures is billed back to its commits there.
   uniqueBytes: bigint('unique_bytes', { mode: 'number' }).notNull().default(0),
+  // What the last completed block sweep measured, and the clock of that run:
+  // the next sweep bills growth back to the commits after it. NULL swept_at:
+  // never swept, so every commit counts.
+  sweptBytes: bigint('swept_bytes', { mode: 'number' }).notNull().default(0),
+  sweptAt: timestamp('swept_at', { withTimezone: true }),
   lastCommitAt: timestamp('last_commit_at', { withTimezone: true }),
   temporary: boolean('temporary').notNull().default(false),
   tempHeartbeatAt: timestamp('temp_heartbeat_at', { withTimezone: true }),
