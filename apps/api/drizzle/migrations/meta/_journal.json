@@ -813,6 +813,13 @@
       "when": 1791416526844,
       "tag": "0124_volume_org_usage",
       "breakpoints": true
+    },
+    {
+      "idx": 125,
+      "version": "7",
+      "when": 1791417000000,
+      "tag": "0125_cache_node_insight",
+      "breakpoints": true
     }
   ]
 }
