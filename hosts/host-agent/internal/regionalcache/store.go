@@ -148,11 +148,18 @@ type entry struct {
 	class uint8
 	// Liveness, which only reorders eviction (rank.go). coldAt is when a
 	// host said the last manifest using this object was replaced (unix
-	// seconds, 0: never); liveEpoch is the last liveset that listed it;
-	// handedOff is set once a node that now owns it has confirmed a copy.
+	// seconds, 0: never); liveEpoch is the last liveset that listed it
+	// (liveset.go);
+	// handedTo is set once the nodes that now own it have confirmed a copy:
+	// a hash of that set of nodes (0: not handed off), so a later ring with
+	// other owners is not covered by the old confirmation.
 	coldAt    int64
 	liveEpoch uint32
-	handedOff bool
+	// deadEpoch is the liveset that checked this object and did not list it.
+	// An object no liveset has checked is never dead, only unknown, so an
+	// object a pass happened to miss can only be kept, never thrown out.
+	deadEpoch uint32
+	handedTo  uint64
 }
 
 // evictionHeap keeps exactly one item per indexed object. Open uses heap.Fix,
@@ -231,6 +238,9 @@ type Store struct {
 	// the lowest rank that has one.
 	ranks    [numRanks]evictionHeap
 	live     livesetState
+	// applying is the liveset being stamped. It becomes live only once its
+	// whole stream has applied, so a cut-off download is retried in full.
+	applying uint32
 	rankStat rankCounters
 	inflight map[string]*putCall
 	evicting map[string]chan struct{}
@@ -1006,15 +1016,20 @@ func (s *Store) reconcileExisting(ctx context.Context, sha string, size int64, c
 // notePutLocked applies a duplicate PUT of an indexed object: the stronger
 // class wins, and a producer write (a snapshot, demote or template, not a
 // read-path fill or volume block) is new evidence that a manifest uses the
-// object, so an earlier cold hint no longer applies.
+// object, so an earlier cold hint or dead verdict no longer applies.
 func (s *Store) notePutLocked(sha string, e entry, class uint8) {
 	name := chunkclass.Name(int(class))
 	if chunkclass.Strength(name) > chunkclass.Strength(chunkclass.Name(int(e.class))) {
 		s.reclassLocked(sha, e, class)
 		e = s.entries[sha]
 	}
-	if e.coldAt != 0 && chunkclass.Strength(name) >= chunkclass.Strength(chunkclass.Demote) {
+	if chunkclass.Strength(name) >= chunkclass.Strength(chunkclass.Demote) {
+		// Producer evidence is newer than any liveset built before it: the
+		// object counts as written now, so neither an earlier dead verdict nor
+		// a liveset built before this write can rank it dead.
 		e.coldAt = 0
+		e.deadEpoch = 0
+		e.written = max(e.written, s.now().Unix())
 		s.rerankLocked(&e)
 		s.entries[sha] = e
 	}
