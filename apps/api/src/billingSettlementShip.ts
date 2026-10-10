@@ -1,16 +1,19 @@
 // THE SETTLEMENT OUTBOX: regional metering hands its money side to the
 // global database, exactly once.
 //
-// Three writers meter usage in a REGION's database — the flush
-// (billingFinalize), the uptime sampler (billing.ts) and the request meter
-// (requestMeter.ts) — and all three used to write the money side of the same
-// interval in the same transaction: the period accumulators
+// Four writers meter usage in a REGION's database — the flush
+// (billingFinalize), the uptime sampler (billing.ts), the request meter
+// (requestMeter.ts) and the volume meter (volumeMetering.ts) — and all of them
+// used to write the money side of the same interval in the same transaction:
+// the period accumulators
 // (billing_usage_period_org/user) and the credit debit (credit_ledger). Those
 // are GLOBAL tables (db/ownership.ts). One transaction cannot span the two
 // databases, so each writer now records what it owes as rows here, in its own
 // regional transaction, and this module ships them.
 //
-// A row has one TARGET: 'org' adds micros/settles to billing_usage_period_org,
+// A row has one TARGET: 'org' adds micros/settles to billing_usage_period_org
+// (a 'volume' row to its volume_accrued_micros instead, leaving the sandbox
+// counters the reconciler checks untouched),
 // 'user' to billing_usage_period_user, 'debit' takes micros out of the org's
 // credits under the row's key — which for a debit row IS the ledger
 // idempotency key the pre-outbox code used, byte for byte, so an interval in
@@ -37,7 +40,7 @@ import { useCredits } from './credits';
 import { cfgNumber, K } from './config';
 
 export type SettlementTarget = 'org' | 'user' | 'debit';
-export type SettlementKind = 'flush' | 'sampler' | 'requests';
+export type SettlementKind = 'flush' | 'sampler' | 'requests' | 'volume' | 'inference';
 
 export type SettlementRow = {
   key: string;
@@ -94,6 +97,20 @@ export async function shipSettlement(key: string): Promise<ShipOutcome> {
   if (!row) return { status: 'missing' };
   if (row.shipped_at) return { status: 'already' };
   const micros = Math.round(Number(row.micros));
+  // A debit never lands before its own accrual. Its bump of debited_micros
+  // UPDATEs the period row the accrual creates, so without one it matches
+  // nothing and is lost — and the accrual can lag: a failed first attempt
+  // backs it off while the debit beside it is still due. The stamp is written
+  // only after the global commit, so a stamped accrual is an applied one.
+  if (row.target === 'debit') {
+    const waiting = await db.execute(sql`
+      SELECT 1 FROM billing_settlement_outbox WHERE key = ${row.key + '#org'} AND shipped_at IS NULL`) as unknown as unknown[];
+    if (waiting.length) {
+      const error = 'waiting for its accrual to ship';
+      await db.execute(sql`UPDATE billing_settlement_outbox SET last_error = ${error} WHERE key = ${key}`);
+      return { status: 'failed', error };
+    }
+  }
   try {
     const out = await dbGlobal.transaction(async (g) => {
       // A CONTENDED WALLET MUST NOT FREEZE THE QUEUE.
@@ -118,6 +135,15 @@ export async function shipSettlement(key: string): Promise<ShipOutcome> {
         INSERT INTO billing_settlement_claims (key, org_id) VALUES (${row.key}, ${row.org_id})
         ON CONFLICT (key) DO NOTHING RETURNING key`) as unknown as Array<{ key: string }>;
       if (!claimed.length) return { applied: false, debitedMicros: 0 };
+      if (row.target === 'org' && row.kind === 'volume') {
+        await g.execute(sql`
+          INSERT INTO billing_usage_period_org (org_id, period_start, volume_accrued_micros)
+          VALUES (${row.org_id}, ${row.period_start}::timestamptz, ${micros})
+          ON CONFLICT (org_id, period_start) DO UPDATE
+            SET volume_accrued_micros = billing_usage_period_org.volume_accrued_micros + EXCLUDED.volume_accrued_micros,
+                updated_at            = now()`);
+        return { applied: true, debitedMicros: 0 };
+      }
       if (row.target === 'org') {
         await g.execute(sql`
           INSERT INTO billing_usage_period_org (org_id, period_start, accrued_micros, settle_count)
@@ -144,7 +170,9 @@ export async function shipSettlement(key: string): Promise<ShipOutcome> {
         orgId: row.org_id,
         amountMicros: micros,
         idempotencyKey: row.key,
-        description: row.kind === 'requests' ? 'sandbox requests' : 'sandbox usage',
+        description: row.kind === 'requests' ? 'sandbox requests'
+          : row.kind === 'inference' ? 'inference tokens'
+          : row.kind === 'volume' ? 'Volume storage usage' : 'sandbox usage',
         metadata: row.metadata ?? undefined,
         tx: g,
       });
@@ -203,7 +231,7 @@ export async function shipPendingWithPrefix(prefix: string): Promise<{ debitedMi
   const rows = await db.execute(sql`
     SELECT key FROM billing_settlement_outbox
      WHERE shipped_at IS NULL AND key LIKE ${prefix.replace(/[%_\\]/g, (c) => '\\' + c) + '%'}
-     ORDER BY created_at ASC`) as unknown as Array<{ key: string }>;
+     ORDER BY created_at ASC, target = 'debit'`) as unknown as Array<{ key: string }>;
   return shipKeys(rows.map((r) => r.key));
 }
 
@@ -226,7 +254,9 @@ export async function shipPendingSettlements(
                                           WHEN attempts = 1 THEN interval '5 seconds'
                                           WHEN attempts = 2 THEN interval '30 seconds'
                                           ELSE interval '5 minutes' END))
-     ORDER BY created_at ASC
+     -- Rows of one settlement share created_at; accruals first, so a debit
+     -- is not deferred behind an accrual shipping in the same pass.
+     ORDER BY created_at ASC, target = 'debit'
      LIMIT ${limit}`) as unknown as Array<{ key: string }>;
   let shipped = 0, failed = 0;
   for (const { key } of rows) {
