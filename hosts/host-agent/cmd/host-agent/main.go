@@ -1015,6 +1015,11 @@ func main() {
 	// while the cell keeps serving reads and reporting healthy. AFTER
 	// recoverRunningVMs, because it reads the recovered vms map.
 	recoverCellS3Identities()
+	// 1.525. Egress meter: install the table, adopt the counters a previous
+	// agent left for the VMs just recovered, bind the ones without, and start
+	// reporting (netmeter.go). AFTER recoverRunningVMs, which fills vms[].
+	netMeterReconcile()
+	go func() { defer guard("netMeterReport"); netMeterReportLoop() }()
 	go func() {
 		defer guard("ensureAntispoof")
 		t := time.NewTicker(60 * time.Second)
@@ -1147,6 +1152,8 @@ func main() {
 			// terminal `ct state new drop` swallows every redirected
 			// connection and domain-filtered egress stops dead.
 			reconcileProxyInput()
+			// Egress meter self-heal: table, rules, and a counter per VM.
+			netMeterReconcile()
 		}
 	}()
 	// 1.66. Warm every snapshot-template's memory-ranges into page cache.
@@ -4643,6 +4650,7 @@ func handle(ctx context.Context, c hostCommand) {
 				}
 			}
 		}
+		stampBuildActive(result, p.TemplateID)
 
 	case "template.build_from_context":
 		// Build a template from an UPLOADED build context (a .tar.gz in S3,
@@ -4683,6 +4691,7 @@ func handle(ctx context.Context, c hostCommand) {
 				}
 			}
 		}
+		stampBuildActive(result, p.TemplateID)
 
 	case "template.build_from_git":
 		// Build a template from a PUBLIC git repo: clone it, then build a
@@ -4717,6 +4726,7 @@ func handle(ctx context.Context, c hostCommand) {
 				}
 			}
 		}
+		stampBuildActive(result, p.TemplateID)
 
 	case "template.build_from_image":
 		var p struct {
@@ -4749,6 +4759,7 @@ func handle(ctx context.Context, c hostCommand) {
 				}
 			}
 		}
+		stampBuildActive(result, p.TemplateID)
 
 	case "template.build_cancel":
 		// User cancelled an in-flight build (POST /v1/templates/:id/cancel). SIGKILL
@@ -4915,6 +4926,9 @@ func handle(ctx context.Context, c hostCommand) {
 		// Gate the per-file S3 downloads + ext4 rewrites (CAS delta).
 		heavyOpsGate.acquire(true)
 		defer heavyOpsGate.release(true)
+		// Billed from here (buildActiveMs, see stampBuildActive): not the wait
+		// for the gate.
+		patchFrom := time.Now()
 		extra, err := patchTemplateFiles(ctx, p.TemplateID, p.SourceTemplateID, p.SourceManifestS3Key, p.SourceTotalSizeBytes, files)
 		if err != nil {
 			errMsg = err.Error()
@@ -4925,6 +4939,7 @@ func handle(ctx context.Context, c hostCommand) {
 				result.(map[string]any)[k] = v
 			}
 		}
+		result.(map[string]any)["buildActiveMs"] = time.Since(patchFrom).Milliseconds()
 
 	case "template.boot_test":
 		// On-demand re-run of the build-time boot-test gate against an existing
@@ -5442,6 +5457,8 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		return "", fmt.Errorf("setupTAP: %w", err)
 	}
 	log.Printf("[perf] %s setupTAP=%dms", sandboxID, time.Since(tClone).Milliseconds())
+	// Egress meter: a fresh counter for this lifecycle, before CH launches.
+	meterBindTap(sandboxID, tapName, ip)
 	// Pin this sandbox's storage credential to the address it just got. Minted
 	// unbound at sandbox.create because allocIP had not run yet; closed HERE,
 	// before cloud-hypervisor launches, so the unbound window never overlaps a

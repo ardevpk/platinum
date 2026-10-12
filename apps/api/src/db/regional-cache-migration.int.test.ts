@@ -587,9 +587,27 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // storage metered in any region, shipped by the settlement outbox):
   // 1791572774824.
   //
+  // Moved for 0130 (volumes.created_by and billing_usage_period_user
+  // .volume_accrued_micros, volume spend attributed to the member who created
+  // the volume): 1791660828115.
+  //
+  // Moved for 0131 (trigger only: a tombstoned archived box keeps
+  // billable_since, so its close-out can floor the archived tail):
+  // 1791661000000.
+  //
+  // Moved for 0132 (billing_request_journal, the crash journal of the
+  // in-memory request meter): 1791661300000.
+  //
+  // Moved for 0133 (egress cursor + hourly tables, snapshots.kind/billed_through
+  // and templates.created_by for the egress, snapshot and build meters):
+  // 1791668371281.
+  //
+  // Moved for 0134 (billing_settlement_outbox.next_attempt_at, per-row retry
+  // scheduling for the settlement shipper): 1791692053258.
+  //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1791572774824);
+  expect(finalMigration.folderMillis).toBe(1791692053258);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

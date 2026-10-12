@@ -18,7 +18,7 @@ import { flushRequestUsage } from './requestMeter';
 
 import { db } from './db/client';
 import { billingEvents, sandboxes } from './db/schema';
-import { usagePeriod, usageWindow, usageSeries } from './usageSource';
+import { usagePeriod, usageWindow, usageSeries, usageMicros } from './usageSource';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, billingSinks, configLoaded, K, lockBillingConfig } from './config';
@@ -34,6 +34,8 @@ import { isComputeState, debitEnabledFor, writerBoundaryMs } from './billingFina
 import { closeOpenSegments } from './billingSegmentWriter';
 import { noteSampleCycle } from './billingSamplerCounters';
 import { sampleVolumeBilling } from './volumeMetering';
+import { sampleEgressBilling, pruneEgressMetering } from './egressMetering';
+import { sampleSnapshotBilling } from './snapshotMetering';
 import { volumePeriodSpend, volumeWindowSpend, volumeSeriesSpend, volumeUsageKey, type VolumeSpend } from './volumeMeteringUsage';
 export { SAMPLE_BATCH, SAMPLE_MAX_BATCHES, SAMPLE_CEILING } from './billingSamplerCounters';
 
@@ -74,7 +76,8 @@ const SPEND_LIMIT_REFRESH_JITTER_MS = 12_000;
  *
  * This pass is refresh-only (notify:false) — no emails, no alerted_mask writes,
  * no period rollover — so running it everywhere adds no duplicate side effects.
- * It no-ops on the leader, whose full sweep already refreshes the same caches.
+ * It runs on the leader too (server.ts passes () => false): the sampler that
+ * also refreshes these caches runs on the REGION leader, elected separately.
  *
  * The leadership predicate is INJECTED rather than imported: leader.ts pulls in
  * the dedicated control pool (sqlControl), and importing it here would drag that
@@ -91,12 +94,11 @@ export function startSpendLimitRefresher(
 ): void {
   if (refresherStarted) return;
   refresherStarted = true;
-  console.log(`[spend-limits] gate refresher starting (cycle=${SPEND_LIMIT_REFRESH_MS / 1000}s, followers only)`);
+  console.log(`[spend-limits] gate refresher starting (cycle=${SPEND_LIMIT_REFRESH_MS / 1000}s)`);
   (async () => {
     while (true) {
-      // The leader already refreshes its own cache as a side effect of the full
-      // sweep in startBillingSampler, so skip there rather than run the same two
-      // aggregates twice on the busiest process in the fleet.
+      // Skipped only where the caller says this process's own sweep already
+      // refreshes the caches. server.ts never does (see the doc comment).
       if (!isLeader()) {
         try { await evaluateSpendLimits(undefined, { notify: false, ex: scanPool }); }
         catch (e: any) { console.warn(`[spend-limits] refresh err: ${e.message}`); }
@@ -107,6 +109,9 @@ export function startSpendLimitRefresher(
     }
   })();
 }
+
+const METER_SWEEP_MS = 10 * 60_000;
+let lastMeterSweepAt = 0;
 
 export function startBillingSampler(): void {
   if (started) return;
@@ -158,6 +163,15 @@ export function startBillingSampler(): void {
         // Volumes keep their own interval ledger (behind flags.bill_volumes), so
         // this neither reads nor writes usage_events.
         try { await sampleVolumeBilling(); } catch (e: any) { console.warn(`[billing] volume-metering err: ${e.message}`); }
+        // Egress and user snapshots settle every 10 minutes, not every cycle:
+        // each settlement is a billing_events row, and per-minute rows for a
+        // byte counter or a stored snapshot would only multiply the table.
+        if (Date.now() - lastMeterSweepAt >= METER_SWEEP_MS) {
+          lastMeterSweepAt = Date.now();
+          try { await sampleEgressBilling(); } catch (e: any) { console.warn(`[billing] egress-metering err: ${e.message}`); }
+          try { await pruneEgressMetering(); } catch (e: any) { console.warn(`[billing] egress-prune err: ${e.message}`); }
+          try { await sampleSnapshotBilling(); } catch (e: any) { console.warn(`[billing] snapshot-metering err: ${e.message}`); }
+        }
       }
       try { await sampleHostSpend(); } catch (e: any) { console.warn(`[billing] host-spend err: ${e.message}`); }
       // Everything below is ACCOUNT work on global tables — top-ups, spend
@@ -1555,9 +1569,9 @@ export async function getOrgUsage(orgId: string, sinceMs?: number, ex: { execute
       event_type,
       size_class,
       SUM(quantity) AS units,
-      -- storage rows store GiB-seconds × per-GiB-HOUR price, so /3600 → µ$.
-      SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-               ELSE quantity * unit_price_micros END) AS micros_total,
+      -- storage rows store GiB-seconds × per-GiB-HOUR price, so /3600 → µ$
+      -- (usageMicros carries every class's divisor).
+      SUM(${usageMicros()}) AS micros_total,
       COUNT(*)::int AS rows
     FROM ${usageWindow(since)} usage_events
     WHERE org_id = ${orgId}
@@ -1597,9 +1611,9 @@ export async function getOrgPeriodUsage(orgId: string, periodStartMs: number, ex
       event_type,
       size_class,
       SUM(quantity) AS units,
-      -- storage rows store GiB-seconds × per-GiB-HOUR price, so /3600 → µ$.
-      SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-               ELSE quantity * unit_price_micros END) AS micros_total,
+      -- storage rows store GiB-seconds × per-GiB-HOUR price, so /3600 → µ$
+      -- (usageMicros carries every class's divisor).
+      SUM(${usageMicros()}) AS micros_total,
       COUNT(*)::int AS rows
     FROM ${usagePeriod(since)} usage_events
     WHERE org_id = ${orgId}
@@ -1624,10 +1638,7 @@ export async function getOrgPeriodUsage(orgId: string, periodStartMs: number, ex
 export async function getUserSpendMicros(orgId: string, userId: string, sinceMs: number, ex: { execute: (q: any) => Promise<any> } = db): Promise<number> {
   const since = new Date(sinceMs);
   const rows = await ex.execute(sql`
-    SELECT COALESCE(SUM(
-      CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-           ELSE quantity * unit_price_micros END
-    ), 0) AS micros
+    SELECT COALESCE(SUM(${usageMicros()}), 0) AS micros
     FROM ${usagePeriod(since)} usage_events
     WHERE org_id = ${orgId}
       AND user_id = ${userId}
@@ -1718,9 +1729,8 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
            COALESCE(SUM(CASE WHEN be.size_class = 'requests' THEN be.quantity END), 0) AS requests,
            COALESCE(SUM(CASE WHEN be.size_class = 'ram_mb'  THEN be.quantity * 10
                              WHEN be.size_class = 'ram_gib' THEN be.quantity * 1024 END), 0) AS ram_mb_seconds,
-           COALESCE(SUM(CASE WHEN be.size_class = 'storage' THEN be.quantity / 3600.0 END), 0) AS disk_gib_hours,
-           COALESCE(SUM(CASE WHEN be.size_class = 'storage' THEN be.quantity * be.unit_price_micros / 3600.0
-                             ELSE be.quantity * be.unit_price_micros END), 0)              AS micros
+           COALESCE(SUM(CASE WHEN be.event_type = 'sandbox.uptime' AND be.size_class = 'storage' THEN be.quantity / 3600.0 END), 0) AS disk_gib_hours,
+           COALESCE(SUM(${usageMicros('be')}), 0)                                         AS micros
       FROM ${usageWindow(since)} be
       LEFT JOIN ${sandboxes} s ON be.sandbox_id = s.id
      WHERE be.org_id = ${orgId}
@@ -1769,8 +1779,7 @@ export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefin
                              WHEN size_class = 'ram_mb'  THEN quantity * 10 / 1024.0 END), 0) AS ram_gib_seconds,
            COALESCE(SUM(CASE WHEN event_type = 'sandbox.requests' THEN quantity END), 0) AS requests,
            -- cost: storage rows are GiB-seconds × per-GiB-HOUR price → /3600 → µ$.
-           COALESCE(SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-                             ELSE quantity * unit_price_micros END), 0) AS micros
+           COALESCE(SUM(${usageMicros()}), 0) AS micros
       FROM ${usageSeries(since, Date.now(), b)} usage_events
      WHERE org_id = ${orgId}
      GROUP BY 1

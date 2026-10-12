@@ -1,7 +1,7 @@
 /** Read side of volume metering.
  *
- * Reports what was metered and what was actually debited as two separate
- * numbers. They differ whenever the meter is on but enforcement is off, which
+ * Reports what was metered and what was actually debited as separate numbers
+ * (and, apart from both, what was charged but is still being collected). They differ whenever the meter is on but enforcement is off, which
  * is the normal state while a price is being trialled — collapsing them into
  * one "cost" would make a dry run indistinguishable from a real charge.
  */
@@ -14,7 +14,8 @@ export type VolumeUsageRow = {
   gib_hours: number;
   /** What the meter computed, whether or not anyone was charged. */
   metered_micros: number;
-  /** What was actually taken from the wallet. 0 while enforcement is off. */
+  /** What was charged: 0 while enforcement is off. Includes any share of the
+   *  summary's total_pending_micros, which is per org, not per resource. */
   debited_micros: number;
   /** False if the day was not one contiguous run at one size and one price. */
   uniform: boolean;
@@ -26,7 +27,10 @@ export type VolumeUsageSummary = {
   to_day: string | null;
   total_gib_hours: number;
   total_metered_micros: number;
+  /** Taken from the wallet: charged on the receipts, less total_pending_micros. */
   total_debited_micros: number;
+  /** Charged on the receipts but still in the settlement outbox, not yet taken from the wallet. */
+  total_pending_micros: number;
   by_kind: { resource_kind: string; gib_hours: number; metered_micros: number; debited_micros: number }[];
   resources: VolumeUsageRow[];
 };
@@ -83,12 +87,29 @@ export async function getVolumeUsage(
     metered_micros: Number(k.metered_micros ?? 0),
     debited_micros: Number(k.debited_micros ?? 0),
   }));
+  // A receipt's debited_micros is written when the interval settles; the
+  // wallet is debited when its outbox row ships, normally right after, but a
+  // held wallet row or an unreachable home database leaves it owed. The
+  // debit rows still waiting for the months this window touches are pending,
+  // not debited. One whose ledger row exists already shipped and only lost
+  // its acknowledgement (its key IS the ledger idempotency key).
+  const [owed] = await db.execute(sql`
+    SELECT COALESCE(SUM(ob.micros), 0)::bigint AS micros
+      FROM billing_settlement_outbox ob
+     WHERE ob.org_id = ${orgId} AND ob.kind = 'volume' AND ob.target = 'debit' AND ob.shipped_at IS NULL
+       AND ob.period_start >= ${from.slice(0, 7) + '-01T00:00:00.000Z'}::timestamptz
+       AND ob.period_start <= ${to + 'T00:00:00.000Z'}::timestamptz
+       AND NOT EXISTS (SELECT 1 FROM credit_ledger cl WHERE cl.idempotency_key = ob.key)
+  `) as any[];
+  const charged = byKind.reduce((a, k) => a + k.debited_micros, 0);
+  const pending = Math.min(charged, Number(owed?.micros ?? 0));
   return {
     from_day: resources.length ? from : null,
     to_day: resources.length ? to : null,
     total_gib_hours: byKind.reduce((a, k) => a + k.gib_hours, 0),
     total_metered_micros: byKind.reduce((a, k) => a + k.metered_micros, 0),
-    total_debited_micros: byKind.reduce((a, k) => a + k.debited_micros, 0),
+    total_debited_micros: charged - pending,
+    total_pending_micros: pending,
     by_kind: byKind.sort((a, b) => b.metered_micros - a.metered_micros),
     resources,
   };
@@ -99,7 +120,8 @@ export async function getVolumeUsage(
 // what the sandbox meters report, so "spent", the usage chart, cost by resource
 // and the org spend limit all see volumes. METERED, like the sandbox rows those
 // readers sum: what was debited is the ledger's business, not the report's.
-// Volumes have no member attribution, so per-member caps never see them.
+// Per-member caps see a volume through the member who created it
+// (volumes.created_by); see volumeUserPeriodSpend.
 
 type Ex = { execute: (q: any) => Promise<any> };
 
@@ -129,6 +151,34 @@ export async function volumePeriodSpend(orgId: string, periodStartMs: number, ex
      WHERE org_id = ${orgId} AND usage_day >= ${from} AND usage_day < ${to}
      GROUP BY resource_kind
   `) as any[]);
+}
+
+/**
+ * volumePeriodSpend per member: each receipt attributed to the member who
+ * created its volume, over the same exact UTC month. One row per member with
+ * attributed spend; `userId` narrows it to one. Unattributed volumes (NULL
+ * created_by) count toward the org cap only.
+ */
+export async function volumeUserPeriodSpend(
+  orgId: string, periodStartMs: number, ex: Ex = db, userId?: string,
+): Promise<Map<string, number>> {
+  const rows = await ex.execute(volumeUserPeriodSql(orgId, periodStartMs, userId)) as any[];
+  return new Map(rows.map((r) => [r.user_id as string, Number(r.micros ?? 0)]));
+}
+
+/** The (user_id, micros) aggregate behind volumeUserPeriodSpend, for a caller that folds it into its own query. */
+export function volumeUserPeriodSql(orgId: string, periodStartMs: number, userId?: string): SQL {
+  const d = new Date(periodStartMs);
+  const from = utcDay(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1));
+  const to = utcDay(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1));
+  return sql`
+    SELECT v.created_by AS user_id, SUM(u.amount_micros)::float8 AS micros
+      FROM volume_billing_usage u
+      JOIN volumes v ON v.id = u.resource_id AND v.org_id = u.org_id
+     WHERE u.org_id = ${orgId} AND u.resource_kind = 'volume'
+       AND u.usage_day >= ${from} AND u.usage_day < ${to}
+       AND ${userId === undefined ? sql`v.created_by IS NOT NULL` : sql`v.created_by = ${userId}`}
+     GROUP BY v.created_by`;
 }
 
 /** Share of a receipt's settled span that lies at or after `from`. */

@@ -74,7 +74,7 @@ import { stripeWebhookHandler } from './api/stripeWebhook';
 import { startSeedBaker } from './seedBaker';
 import { startReconciler, transitionSettlementLosses } from './reconciler';
 import { startBillingSampler, startSpendLimitRefresher } from './billing';
-import { usageWindow, compactReadFrom } from './usageSource';
+import { usageWindow, compactReadFrom, usageMicros } from './usageSource';
 import { isOverLimit, spendGateDiagnostics, spendSweepStats, SPEND_SWEEP_BUDGET_MS } from './spendLimits';
 import { spendReducingWrite } from './spendGatePolicy';
 import { isOrgTombstoned, invalidateOrgTombstone } from './orgTombstone';
@@ -2193,8 +2193,7 @@ app.get('/metrics', async (c) => {
       -- revenue by 3600x the moment flags.bill_storage is on, and this gauge is what
       -- an operator watches to decide whether metering looks sane. Same CASE every
       -- reader in billing.ts applies.
-      (SELECT COALESCE(SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-                                ELSE quantity * unit_price_micros END), 0)::bigint
+      (SELECT COALESCE(SUM(${usageMicros()}), 0)::bigint
          FROM ${usageWindow(Date.now() - 3600_000)} usage_events) AS billing_micros_last_hour
   `);
   const m = (hRows as any[])[0] ?? {};
@@ -3122,7 +3121,15 @@ ensureVsockCaFile();
 // own copy or it fails open on limits the leader is enforcing. This pass writes
 // nothing and sends nothing — the emails and dedup state stay with the sampler
 // above. See startSpendLimitRefresher.
-startSpendLimitRefresher(() => globalLeader.isLeader(), dbControl);
+//
+// It runs on the leader too. Skipping it on the GLOBAL leader assumed that
+// process's sampler refreshes the cache, but the sampler runs on the REGION
+// leader, elected separately, and only sweeps limits in the home region while
+// metering is on. Whenever those differed, the process skipping the refresh
+// served every request from an empty cache, which never blocks. One duplicate
+// sweep per minute on the process that does both is the price of never
+// depending on that.
+startSpendLimitRefresher(() => false, dbControl);
 // Leader-only: a cache node that stopped heartbeating breaks nothing (hosts
 // fall through to object storage) and therefore tells nobody, which is how a
 // node stays down for days. See cacheNodeStaleWatch.ts.

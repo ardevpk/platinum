@@ -1114,6 +1114,63 @@ function fireForget(label: string, p: Promise<unknown>): void {
   p.catch((e) => console.warn(`[${label}] failed:`, e?.message ?? e));
 }
 
+/**
+ * Bill an archived box's storage up to the instant a start claimed it out of
+ * the archive, at the archived price.
+ *
+ * The sampler settles archived storage only every ARCHIVED_SETTLE_SECS and
+ * skips 'unarchiving', and the hop out of it re-stamps billable_since, so
+ * nothing later can reach the tail since the last archived settlement. Settled
+ * from the claim, not the restore's outcome: a failed unarchive returns the box
+ * to 'archived', re-stamped, and billing resumes from there. Never terminal,
+ * and the compare-and-swap makes a repeat a no-op.
+ *
+ * A DEFERRAL IS RETRIED, not noted and dropped. The claim already re-stamped
+ * billable_since, so once the box reaches a billed state the sampler floors
+ * there and nothing else can reach this tail: a deferral used to lose all of it
+ * (a busy billing-config lock is enough). The interval stays claimable for as
+ * long as the watermark has not moved, so the same flush is retried: briefly in
+ * the request, which covers the lock being held for a config write, then off
+ * the request so a start is never held hostage to billing. Late retries are
+ * safe: once the sampler has settled past the claim the flush bills nothing,
+ * and before that it bills exactly [watermark, claim) at the archived price.
+ */
+const ARCHIVED_TAIL_RETRY_MS = [100, 250, 500, 1000];
+const ARCHIVED_TAIL_BACKGROUND_MS = 120_000;
+export async function settleArchivedTail(sbx: typeof sandboxes.$inferSelect, claim: any): Promise<void> {
+  if (claim?.state !== 'unarchiving') return;   // the claim moved a stopped box: nothing archived
+  if (String((sbx.metadata as any)?.pool ?? '') === 'true' || sbx.orgId === BUILDER_ORG_ID) return;
+  const settled = async (): Promise<boolean> => {
+    const flush = await finalizeInterval({
+      spec: { sandboxId: sbx.id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
+              cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
+      endAt: new Date(claim.lifecycle_claimed_at),
+      computeUntil: false,
+      terminal: false,
+      fromArchived: { since: claim.prev_billable_since ? new Date(claim.prev_billable_since) : null },
+      shipLater: true,
+    });
+    return !flush.deferred;
+  };
+  const failed = (e: any) =>
+    console.error(`[billing] unarchive flush FAILED for ${sbx.id} — archived tail unbilled: ${e?.message ?? e}`);
+  try {
+    if (await settled()) return;
+    for (const ms of ARCHIVED_TAIL_RETRY_MS) {
+      await new Promise((r) => setTimeout(r, ms));
+      if (await settled()) return;
+    }
+  } catch (e: any) { failed(e); return; }
+  fireForget('archived-tail-retry', (async () => {
+    const until = Date.now() + ARCHIVED_TAIL_BACKGROUND_MS;
+    while (Date.now() < until) {
+      await new Promise((r) => setTimeout(r, 5_000));
+      try { if (await settled()) return; } catch (e: any) { failed(e); return; }
+    }
+    noteDeferredSettlement(sbx.id, 'unarchive');
+  })());
+}
+
 // The unarchive hasn't finished, so we must NOT boot the VM. 202 + Retry-After,
 // row left in 'unarchiving'.
 //
@@ -1293,7 +1350,7 @@ async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandboxe
   } else if (!['stopped', 'archived', 'failed-start', 'running'].includes(sbx.state)) {
     return err(c, 409, 'sandbox_busy', `the sandbox is ${sbx.state}; ${via} it once it is running or stopped`, { state: sbx.state });
   }
-  const author = auth.apiKeyId ? { kind: 'api_key' as const, id: auth.apiKeyId } : { kind: 'user' as const, id: auth.userId ?? null };
+  const author = auth.apiKeyId ? { kind: 'api_key' as const, id: auth.apiKeyId, userId: auth.userId ?? null } : { kind: 'user' as const, id: auth.userId ?? null, userId: auth.userId ?? null };
   let fork;
   try {
     fork = await rootVol.forkRootVolume(sbx.id, author);
@@ -2967,7 +3024,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       try {
         const { parseRootVolumeOpt, prepareRootMount } = await import('../vol/rootVolume');
         const opt = parseRootVolumeOpt(raw.root_volume)!;
-        const author = auth.apiKeyId ? { kind: 'api_key' as const, id: auth.apiKeyId } : { kind: 'user' as const, id: auth.userId ?? null };
+        const author = auth.apiKeyId ? { kind: 'api_key' as const, id: auth.apiKeyId, userId: auth.userId ?? null } : { kind: 'user' as const, id: auth.userId ?? null, userId: auth.userId ?? null };
         preparedMounts = [await prepareRootMount(auth.orgId, opt, tpl as any, body.disk_gb, author), ...preparedMounts];
         // Placement goes where the volume's blocks are warm, like any mount.
         mountNeeds = { ...mountPlacement(preparedMounts), preferHostId: await volumeAffinityHost(preparedMounts) };
@@ -5630,16 +5687,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // cpu=2 sandbox + 4 start commands). The loser sees a non-stopped/archived
     // row → 0 rows → 409. sbx.state (loaded) still drives the stopped-vs-archived
     // branch below; the winner owns the row from here.
+    // prev: billable_since BEFORE the claim, which re-stamps it on the way out of 'archived'.
     const claimed = await db.execute(sqlExpr`
+      WITH prev AS (SELECT billable_since FROM ${sandboxes} WHERE id = ${id})
       UPDATE ${sandboxes}
          SET state = CASE WHEN state = 'archived' THEN 'unarchiving' ELSE 'starting' END,
              lifecycle_claimed_at = NOW()
        WHERE id = ${id} AND deleted_at IS NULL
          AND (state IN ('stopped', 'archived')
               OR (state = 'failed-start' AND started_at IS NOT NULL))
-       RETURNING id`);
+       RETURNING id, state, lifecycle_claimed_at, (SELECT billable_since FROM prev) AS prev_billable_since`);
     if (!(claimed as any[]).length) return c.json({ error: 'start already in progress', code: 'in_progress' }, 409);
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
+    await settleArchivedTail(sbx, (claimed as any[])[0]);
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(id);
     const volNeeds = await sandboxMountPlacement(id);
 
@@ -6377,6 +6437,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           op: 'sandbox.snapshot',
           payload: {
             sandboxId: id, snapshotId: snapId,
+            // Marks a user snapshot for the snapshot storage meter. The fork
+            // path enqueues the same op without it, so the completion handler
+            // (hosts.ts), which also inserts the row, can tell the two apart.
+            snapshotKind: 'user',
             scrubEnv: body.scrub_env && body.scrub_env.length ? body.scrub_env : undefined,
             clearTmp: body.clear_tmp === true ? true : undefined,
             clearSshKeys: body.clear_ssh_keys === true ? true : undefined,
@@ -6402,6 +6466,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (cmd?.status === 'done') {
       const r = (cmd.result ?? {}) as any;
       const { sign: sigSign } = await import('../snapshotSig');
+      const { snapshotMeterFields } = await import('../snapshotMetering');
       const manifestHash = String(r.manifestHash ?? '');
       const sizeBytes = r.sizeBytes ?? 0;
       const envelope = manifestHash
@@ -6419,7 +6484,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         manifestKey: r.path ?? `local://${id}/${snapId}`,
         manifestSignature: envelope ? JSON.stringify(envelope) : 'unsigned-v1',
         sizeBytes,
-        uniqueBytes: r.sizeBytes ?? 0,
+        ...snapshotMeterFields(r, true),
       }).onConflictDoNothing();
       await audit(auth, 'sandbox.snapshot', id, c);
       return c.json({ id: snapId, sandbox_id: id, size_bytes: sizeBytes, took_ms: r.tookMs ?? 0, signed: !!envelope });
@@ -6458,6 +6523,28 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       eq(snapshots.sandboxId, id),
     )).limit(1);
     if (!snap) return c.json({ error: 'snapshot not found' }, 404);
+    // A user snapshot is billed up to the moment it goes: its tail settles in
+    // the transaction that removes the row, so there is no unbilled gap and no
+    // row left for the sweep to find. That runs BEFORE the host is told to
+    // remove the blob: a settle that cannot run (an enforcement lookup throws
+    // rather than forgive the debit) leaves the row, the blob and the bill as
+    // they were, and the caller retries. The other order removed the blob of a
+    // snapshot the API still listed. A crash after the commit leaves only the
+    // blob, reclaimed with the sandbox's snapshot dir when it is deleted.
+    const { snapshotSettleCtx, settleSnapshotTx } = await import('../snapshotMetering');
+    const { shipKeys } = await import('../billingSettlementShip');
+    let keys: string[];
+    try {
+      const meterCtx = snap.kind === 'user' ? await snapshotSettleCtx([sbx.orgId]) : null;
+      keys = await db.transaction(async (tx) => {
+        const owed = meterCtx ? await settleSnapshotTx(tx, snapId, Date.now(), meterCtx) : [];
+        await tx.delete(snapshots).where(eq(snapshots.id, snapId));
+        return owed;
+      });
+    } catch (e: any) {
+      console.error(`[snapshots] delete ${snapId} not settled, nothing changed: ${e?.message ?? e}`);
+      return err(c, 503, 'unavailable', 'the snapshot could not be settled right now; nothing was deleted, retry', { retryable: true });
+    }
     if (sbx.hostId) {
       await enqueueHostCommand({
         hostId: sbx.hostId,
@@ -6466,7 +6553,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         payload: { sandboxId: id, snapshotId: snapId },
       });
     }
-    await db.delete(snapshots).where(eq(snapshots.id, snapId));
+    if (keys.length) await shipKeys(keys);
     await audit(auth, 'snapshot.delete', snapId, c);
     return c.json({ id: snapId, deleted: true });
   })
@@ -7039,13 +7126,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Atomic claim — serialize concurrent resumes (same race as /start: each
     // would reserve capacity + enqueue a start). Loser 409s; winner owns the row.
     const resumeClaim = await db.execute(sqlExpr`
+      WITH prev AS (SELECT billable_since FROM ${sandboxes} WHERE id = ${id})
       UPDATE ${sandboxes}
          SET state = CASE WHEN state = 'archived' THEN 'unarchiving' ELSE 'starting' END,
              lifecycle_claimed_at = NOW()
        WHERE id = ${id} AND state IN ('stopped', 'archived') AND deleted_at IS NULL
-       RETURNING id`);
+       RETURNING id, state, lifecycle_claimed_at, (SELECT billable_since FROM prev) AS prev_billable_since`);
     if (!(resumeClaim as any[]).length) return c.json({ error: 'resume already in progress', code: 'in_progress' }, 409);
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
+    await settleArchivedTail(sbx, (resumeClaim as any[])[0]);
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(id);
     const volNeeds = await sandboxMountPlacement(id);
     if (await (await import('../vol/rootVolume')).isRootSandbox(id)) {
@@ -7811,16 +7900,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     invalidateSbx(id);   // the 2026-07-30 case — see invalidateSbx()
     await audit(auth, 'sandbox.delete', id, c);
     // Terminal flush: bills the outstanding interval and stamps the watermark
-    // finalized, so no later sampler cycle can bill this sandbox again. A box that
-    // was already stopped bills up to its stopped_at, never to now().
+    // finalized, so no later sampler cycle can bill this sandbox again. Compute
+    // ends at the delete; a box that was not running bills no compute at all.
     const wasCompute = isComputeState(prev?.prev_state ?? sbx.state);
-    // An ARCHIVED box is billed for its disk until the delete, at the archived
-    // price: the sampler settles it only every ARCHIVED_SETTLE_SECS, so ending
-    // at stopped_at would forfeit everything since the last settlement.
+    // A STOPPED or ARCHIVED box held its disk until the delete, and the sampler
+    // settles it only every cycle (or every ARCHIVED_SETTLE_SECS), so ending at
+    // stopped_at would forfeit everything since the last settlement. An archived
+    // one is billed at the archived price.
     const wasArchived = (prev?.prev_state ?? sbx.state) === 'archived';
+    const heldDisk = wasArchived || (prev?.prev_state ?? sbx.state) === 'stopped';
     const endAt = wasCompute
       ? new Date()
-      : wasArchived && prev?.deleted_at ? new Date(prev.deleted_at)
+      : heldDisk && prev?.deleted_at ? new Date(prev.deleted_at)
       : (prev?.prev_stopped_at ? new Date(prev.prev_stopped_at) : (sbx.stoppedAt ? new Date(sbx.stoppedAt) : null));
     // AWAITED, and its outcome is read. Fire-and-forget threw the result away,
     // which is how a metered-but-never-charged interval went unnoticed: the

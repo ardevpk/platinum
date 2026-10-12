@@ -786,6 +786,11 @@ export const templates = pgTable('templates', {
   // When guest_caps was observed. A negative observation (no 'vol1') expires
   // (vol/mounts.ts GUEST_CAPS_NEGATIVE_TTL_MS) so a false one heals.
   guestCapsAt:      timestamp('guest_caps_at', { withTimezone: true }),
+  // The member whose request admitted this build (admitBaseTemplateBuild).
+  // NULL = system or admin-token builds and rows from before the column. The
+  // build meter attributes the build's minutes to this member for per-member
+  // caps; the org pays either way.
+  createdBy:        text('created_by'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   // Topology/admin filters. Back-ported from prod (migrations/*.sql).
@@ -1321,6 +1326,12 @@ export const volumes = pgTable('volumes', {
   // both versions of a file two writers changed; 'git' is explicit commit and
   // pull with per-file last-writer-wins. Rows from before the column are git.
   syncMode: text('sync_mode').notNull().default('git'),
+  // The member a volume's storage spend is attributed to for per-member caps
+  // (userSpendLimits.ts); the org wallet still pays. Set once at create from
+  // auth.userId; a sandbox's own root volume carries the sandbox's creator.
+  // Nullable like sandboxes.created_by: NULL (system callers, rows from before
+  // the column) counts toward the org cap only.
+  createdBy: text('created_by'),
   updatedAt: timestamp('updated_at', { withTimezone: true }),
 }, (t) => ({
   // Soft-deleted names are reusable; live names are case-insensitive per org.
@@ -1707,9 +1718,19 @@ export const snapshots = pgTable('snapshots', {
   volumeAttachmentManifest: jsonb('volume_attachment_manifest')
     .$type<Array<{ volumeId: string; type: 'local' | 'shared'; driver?: 'local' | 'object_fuse' | 'juicefs'; mountPath: string; subpath: string; mode: 'rw' | 'ro' }>>()
     .notNull().default([]),
+  // 'user' = taken by POST /v1/sandboxes/:id/snapshot and billed as snapshot
+  // storage (snapshotMetering.ts). NULL = a fork's source snapshot or a row
+  // from before the column; never billed.
+  kind: text('kind'),
+  // Snapshot storage is settled up to here. NULL = nothing settled yet, so the
+  // next settlement starts at created_at.
+  billedThrough: timestamp('billed_through', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   sbxIdx: index('snapshots_sandbox_idx').on(t.sandboxId, t.createdAt),
+  // The settlement sweep reads billed snapshots only. created_at never
+  // changes, so a settlement's billed_through update stays HOT.
+  userIdx: index('snapshots_user_created_idx').on(t.createdAt).where(sql`${t.kind} = 'user'`),
 }));
 
 export const auditEvents = pgTable('audit_events', {
@@ -1841,6 +1862,39 @@ export const hostCasTierHourly = pgTable('host_cas_tier_hourly', {
   hourIdx: index('host_cas_tier_hourly_hour_idx').on(t.hour),
 }));
 
+// Network egress per sandbox (egressMetering.ts). The host-agent reports a
+// CUMULATIVE byte counter per (sandbox, epoch); an epoch is one counter's life
+// on one host, so a restart or a move starts a new epoch at 0. The cursor keeps
+// the last applied value so each report adds only its increase. The host that
+// first reports an epoch owns it: the same epoch from another host is ignored.
+// No foreign keys: a final flush can arrive after the sandbox row is gone, and
+// unsettled bytes must outlive it.
+export const sandboxEgressCursor = pgTable('sandbox_egress_cursor', {
+  sandboxId: text('sandbox_id').notNull(),
+  epoch: text('epoch').notNull(),
+  hostId: text('host_id').notNull(),
+  lastBytes: bigint('last_bytes', { mode: 'number' }).notNull().default(0),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.sandboxId, t.epoch] }),
+}));
+
+// Applied egress increases, one row per sandbox per hour of receipt. The
+// settlement sweep bills bytes - settled_bytes and moves settled_bytes up in
+// the same transaction, so a row is billed once however often it is swept.
+export const sandboxEgressHourly = pgTable('sandbox_egress_hourly', {
+  sandboxId: text('sandbox_id').notNull(),
+  hour: timestamp('hour', { withTimezone: true }).notNull(),
+  orgId: text('org_id').notNull(),
+  userId: text('user_id'),
+  bytes: bigint('bytes', { mode: 'number' }).notNull().default(0),
+  settledBytes: bigint('settled_bytes', { mode: 'number' }).notNull().default(0),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.sandboxId, t.hour] }),
+  hourIdx: index('sandbox_egress_hourly_hour_idx').on(t.hour),
+}));
+
 export const billingRequestWatermarks = pgTable('billing_request_watermarks', {
   id: text('id').primaryKey(),
   orgId: text('org_id').notNull(),
@@ -1859,6 +1913,25 @@ export const billingRequestWatermarks = pgTable('billing_request_watermarks', {
   nonnegativePrice: check('billing_request_watermarks_unit_price_micros_check', sql`${t.unitPriceMicros} >= 0`),
   nonnegativeQuantity: check('billing_request_watermarks_quantity_check', sql`${t.quantity} >= 0`),
 }));
+
+// Crash journal for the in-memory request meter (requestMeter.ts). Each control
+// plane upserts, every REQUEST_JOURNAL_MS, the cumulative count every unsettled
+// stream has served; a row its writer stopped refreshing and that is still ahead
+// of its receipt is settled by any control plane up to `quantity`. Small: a row
+// is deleted once its receipt has caught up.
+export const billingRequestJournal = pgTable('billing_request_journal', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull(),
+  sandboxId: text('sandbox_id').notNull(),
+  userId: text('user_id'),
+  ts: timestamp('ts', { withTimezone: true }).notNull(),
+  unitPriceMicros: bigint('unit_price_micros', { mode: 'number' }).notNull(),
+  rowsEnabled: boolean('rows_enabled').notNull(),
+  accumulatorsEnabled: boolean('accumulators_enabled').notNull(),
+  enforced: boolean('enforced').notNull(),
+  quantity: bigint('quantity', { mode: 'number' }).notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
 
 export const billingEvents = pgTable('billing_events', {
   id: text('id').primaryKey(),
@@ -3565,6 +3638,10 @@ export const billingUsagePeriodUser = pgTable('billing_usage_period_user', {
   periodStart:   timestamp('period_start', { withTimezone: true }).notNull(),
   accruedMicros: numeric('accrued_micros', { precision: 38, scale: 6 }).notNull().default('0'),
   settleCount:   bigint('settle_count', { mode: 'number' }).notNull().default(0),
+  // Storage of the volumes this member created (volumes.created_by), metered
+  // in ANY region and shipped by the settlement outbox. Its own column, as on
+  // billing_usage_period_org, so accrued_micros stays the sandbox meters'.
+  volumeAccruedMicros: bigint('volume_accrued_micros', { mode: 'number' }).notNull().default(0),
   updatedAt:     timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   pk: primaryKey({ columns: [t.orgId, t.userId, t.periodStart] }),
@@ -4358,6 +4435,8 @@ export const billingSettlementOutbox = pgTable('billing_settlement_outbox', {
   shippedAt:   timestamp('shipped_at', { withTimezone: true }),
   attempts:    integer('attempts').notNull().default(0),
   lastError:   text('last_error'),
+  /** When a failed row is next due (billingSettlementShip backoff). NULL: due at created_at. */
+  nextAttemptAt: timestamp('next_attempt_at', { withTimezone: true }),
 }, (t) => ({
   pendingIdx: index('billing_settlement_outbox_pending_idx').on(t.createdAt).where(sql`${t.shippedAt} IS NULL`),
 }));
