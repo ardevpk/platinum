@@ -186,7 +186,7 @@ export async function requestTemplateMaterialization(
         SELECT ${hosts.id} AS id, ${hosts.metadata} AS metadata
           FROM ${hosts}
          WHERE ${hosts.state} = 'ready'
-           AND (${hosts.cpuTotal} * ${cpuAllocRatio()} - ${hosts.cpuAllocated}) >= ${cpu}
+           AND (${hosts.cpuTotal} * ${cpuAllocRatio()}::float8 - ${hosts.cpuAllocated}) >= ${cpu}
            AND (${hosts.ramTotalMb} * ${ramAllocRatio()}::float8 - ${hosts.ramAllocatedMb}) >= ${ramMb}
            AND (${hosts.diskTotalGb} - ${hosts.diskAllocatedGb}) >= ${diskGb}
            AND extract(epoch from now() - ${hosts.lastHeartbeat}) < 30
