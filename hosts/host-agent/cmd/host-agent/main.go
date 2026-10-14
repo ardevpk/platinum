@@ -2782,9 +2782,10 @@ func handle(ctx context.Context, c hostCommand) {
 				// These aren't helped by a relaunch on the same inputs; fail now.
 				break
 			}
+			bootPressure := bootPressureFields(bootVCPUTotal())
 			tReady := time.Now()
 			ready = waitForGuestReady(p.SandboxID, attemptDeadlines[attempt-1])
-			log.Printf("[perf] %s waitGuestReady=%dms total=%dms (attempt %d/%d)", p.SandboxID, time.Since(tReady).Milliseconds(), time.Since(t0).Milliseconds(), attempt, guestBootAttempts)
+			logWaitGuestReadyPerf(p.SandboxID, time.Since(tReady), time.Since(t0), attempt, guestBootAttempts, bootPressure)
 			if ready {
 				break
 			}
@@ -7561,11 +7562,60 @@ func readCPUUsedPct() (pct float64, loadAvg float64, ok bool) {
 // instead of inferred. Nothing gates placement on it yet — a metric that is not
 // yet on every host in the fleet must not be able to refuse work.
 func readIOPressure() (float64, bool) {
-	b, err := os.ReadFile("/proc/pressure/io")
+	return readPressureSomeAvg10("io")
+}
+
+// Overridden by tests to exercise kernels without PSI and captured pressure
+// values without depending on the machine running the test.
+var pressureDir = "/proc/pressure"
+
+func readPressureSomeAvg10(resource string) (float64, bool) {
+	b, err := os.ReadFile(filepath.Join(pressureDir, resource))
 	if err != nil {
 		return 0, false
 	}
 	return parseIOPressureSome(string(b))
+}
+
+// bootPressureFields captures the host state at the start of one readiness
+// wait. Prod's 60 one-attempt creates had waitGuestReady p50 4,883 ms versus
+// 1,207 ms normally, spread across all five hosts and the same templates.
+// Same-host concurrency and backups were lower/flat, while measured snapshot
+// churn added only 36 ms on the twin. PSI and the instantaneous overcommit
+// occupancy are the missing evidence; sampling them per boot lets the next
+// slow wait be attributed without changing boot behaviour.
+func bootPressureFields(vcpuTotal int) string {
+	fields := make([]string, 0, 5)
+	for _, p := range []struct {
+		resource string
+		field    string
+	}{
+		{"cpu", "psiCpuSomeAvg10"},
+		{"io", "psiIoSomeAvg10"},
+		{"memory", "psiMemorySomeAvg10"},
+	} {
+		if avg10, ok := readPressureSomeAvg10(p.resource); ok {
+			fields = append(fields, fmt.Sprintf("%s=%.2f", p.field, avg10))
+		}
+	}
+	vmsMu.Lock()
+	running, allocated := len(vms), 0
+	for _, v := range vms {
+		if v != nil {
+			allocated += v.cpu
+		}
+	}
+	vmsMu.Unlock()
+	fields = append(fields, fmt.Sprintf("runningVMs=%d", running), fmt.Sprintf("vcpus=%d/%d", allocated, vcpuTotal))
+	return strings.Join(fields, " ")
+}
+
+func logWaitGuestReadyPerf(sandboxID string, ready, total time.Duration, attempt, attempts int, pressure string) {
+	// Keep the existing k=Nms line byte-for-byte parseable. Pressure belongs on
+	// its own line so collectors using that regex do not mistake a PSI value or
+	// VM count for another duration.
+	log.Printf("[perf] %s waitGuestReady=%dms total=%dms (attempt %d/%d)", sandboxID, ready.Milliseconds(), total.Milliseconds(), attempt, attempts)
+	log.Printf("[perf] %s boot-pressure attempt=%d/%d %s", sandboxID, attempt, attempts, pressure)
 }
 
 // parseIOPressureSome pulls avg10 off the `some` line. Split out from the file
@@ -7785,12 +7835,9 @@ func readCPUStat() (total, idle, steal int64, ok bool) {
 	return sum, idleVal, stealVal, true
 }
 
-func hostCapacity() (cpu, ramMb, diskGb int) {
-	// Simple: parse /proc/cpuinfo + /proc/meminfo + df
-	cpu = func() int {
-		b, _ := os.ReadFile("/proc/cpuinfo")
-		return strings.Count(string(b), "processor\t:")
-	}()
+func hostVCPUTotal() int {
+	b, _ := os.ReadFile("/proc/cpuinfo")
+	cpu := strings.Count(string(b), "processor\t:")
 	// CPU overcommit: how many vCPUs we sell per physical core. 20× was sized
 	// for sandboxes that sit idle waiting on LLM responses (~5% real per
 	// sandbox). Production Kortix agents run ~18% real per sandbox (opencode
@@ -7806,7 +7853,17 @@ func hostCapacity() (cpu, ramMb, diskGb int) {
 			overcommit = n
 		}
 	}
-	cpu *= overcommit
+	return cpu * overcommit
+}
+
+// bootVCPUTotal is hostVCPUTotal read once. The boot path samples it on every
+// attempt, and neither /proc/cpuinfo nor PT_CPU_OVERCOMMIT changes while the
+// agent runs.
+var bootVCPUTotal = sync.OnceValue(hostVCPUTotal)
+
+func hostCapacity() (cpu, ramMb, diskGb int) {
+	// Simple: parse /proc/cpuinfo + /proc/meminfo + df
+	cpu = hostVCPUTotal()
 	ramMb = func() int {
 		b, _ := os.ReadFile("/proc/meminfo")
 		for _, line := range strings.Split(string(b), "\n") {
