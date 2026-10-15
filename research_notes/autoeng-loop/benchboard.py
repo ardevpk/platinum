@@ -45,16 +45,20 @@ PROPOSALS = os.environ.get("BENCH_PROPOSALS", "/root/proposals.jsonl")
 # The 24/7 twin suite (suite.py on the bench CP, served next to the CP API).
 SUITE_URL = os.environ.get("BENCH_SUITE_URL", CP.rsplit(":", 1)[0] + ":8080/suite-latest.json")
 _suite: dict = {}
+# The eval leaderboard (rate.py on the bench CP): every candidate rated by the same exam.
+LB_URL = os.environ.get("BENCH_LB_URL", SUITE_URL.rsplit("/", 1)[0] + "/leaderboard.json")
+_lb: dict = {}
 
 
 def _suite_poller():
-    global _suite
+    global _suite, _lb
     while True:
-        try:
-            with urllib.request.urlopen(SUITE_URL, timeout=8) as r:
-                _suite = json.loads(r.read().decode())
-        except Exception:
-            pass  # keep the last good copy; the card shows its age
+        for url, name in ((SUITE_URL, "_suite"), (LB_URL, "_lb")):
+            try:
+                with urllib.request.urlopen(url, timeout=8) as r:
+                    globals()[name] = json.loads(r.read().decode())
+            except Exception:
+                pass  # keep the last good copy; the card shows its age
         time.sleep(60)
 
 
@@ -202,6 +206,8 @@ code{color:var(--cy);font-size:11px}
    <svg id=knee viewBox="0 0 640 200"></svg>
    <div class=leg><b style="background:#f87171"></b>ready p95 (ms)<b style="background:#36d399"></b>success rate<span id=kneetxt></span></div></div>
 
+ <div class="card span12"><h2>EVAL LEADERBOARD · every candidate, whoever made it (agent swarm, Codex proposer, human PR, branch), rated by the same exam vs prod's agent on the twin</h2><div id=lb class=tw></div></div>
+
  <div class="card span12"><h2>24/7 twin suite · prod code on the prod-twin, every 3 h · regression = stat above its gate (5× own run-to-run MAD, 5–15%) vs last 5 valid runs at p&lt;0.01 · bursts use the median of burst means · a run on a drifted twin is shown, never flagged</h2><div id=suite class=tw></div></div>
 
  <div class="card span12"><h2>twin fidelity · does the bench predict prod? (fitted across cores, evaluated at prod's 48)</h2><div id=twin class=tw></div></div>
@@ -262,7 +268,7 @@ function gchips(s){const n=Math.max(1,s.n),o=s.outcomes||{},c=[];
  if((s.leaks||[]).length)c.push(`leaked ${s.leaks.length}`);if(!s.cp_ok)c.push('cp down');
  return c.length?c.map(x=>`<span class=chip>${x}</span>`).join(''):'<span class="chip ok">all green</span>';}
 async function tick(){
- let d; try{d=await(await fetch('/data',{cache:'no-store'})).json();}catch(e){return;}
+ let d; try{d=await(await fetch('/data'+location.search,{cache:'no-store'})).json();}catch(e){return;}  // the sandbox edge wants ?t= on every request
  const o=d.opt||{}, cp=d.cp||[], runs=d.runs||[], recs=d.last_records||[], kn=d.knee||{};
  const live=o.mode==='live';
  $('mode').textContent=live?'LIVE · bench fleet':'SIM'; $('mode').style.background=live?'#12301f':'#2a2410'; $('mode').style.color=live?'#36d399':'#fbbf24';
@@ -288,8 +294,8 @@ async function tick(){
                         {vals:recs.filter(r=>r.srv_ms!=null).map(r=>r.srv_ms),color:'#fbbf24'}],640,200);
  $('knee').innerHTML=kneeChart(kn.rows,kn.knee,640,200);
  const su=(d.suite||{}).latest, sh=(d.suite||{}).history||[];
- const pf=su&&su.preflight||{},inv=(su&&su.invalid)||[];
- $('suite').innerHTML=su?`<div class=sub style="margin-bottom:6px">last run ${new Date(su.ts*1000).toLocaleString()} · agent <code>${(su.fingerprint||{}).agent_md5||'?'}</code> · kernel ${(su.fingerprint||{}).kernel||'?'} · scheduler ${(su.fingerprint||{}).scheduler||'?'} · twin S3 connect ${(pf.probe||{}).s3_ms??'?'} ms${(pf.healed||[]).length?' · healed: '+pf.healed.join(', '):''} · ${sh.length} runs on record (${sh.filter(h=>(h.invalid||[]).length).length} invalid)</div>`+
+ const spf=su&&su.preflight||{},inv=(su&&su.invalid)||[];
+ $('suite').innerHTML=su?`<div class=sub style="margin-bottom:6px">last run ${new Date(su.ts*1000).toLocaleString()} · agent <code>${(su.fingerprint||{}).agent_md5||'?'}</code> · kernel ${(su.fingerprint||{}).kernel||'?'} · scheduler ${(su.fingerprint||{}).scheduler||'?'} · twin S3 connect ${(spf.probe||{}).s3_ms??'?'} ms${(spf.healed||[]).length?' · healed: '+spf.healed.join(', '):''} · ${sh.length} runs on record (${sh.filter(h=>(h.invalid||[]).length).length} invalid)</div>`+
    (inv.length?`<div class="chip" style="background:#f59e0b33;color:#f59e0b;margin-bottom:6px">TWIN DRIFT — this run cannot accuse the code: ${inv.join('; ')}</div>`:'')+
    `<table><thead><tr><th>scenario</th><th>ok</th><th>host total p50</th><th>p90</th><th>max</th><th>materialize p90</th><th>clone p50</th><th>guest boot p50</th><th>vs last 5</th><th>trend (p50, oldest→newest)</th></tr></thead><tbody>`+
    Object.entries(su.scenarios||{}).map(([n,x])=>{if(x.error)return `<tr><td>${n}</td><td colspan=9 class=sub>error: ${x.error}</td></tr>`;
@@ -298,6 +304,24 @@ async function tick(){
      return `<tr><td><b>${n}</b></td><td>${x.verified}/${x.n}</td><td>${f((ph.total||{}).p50)}</td><td>${f((ph.total||{}).p90)}</td><td>${f((ph.total||{}).max)}</td><td>${f((ph.materialize||{}).p90)}</td><td>${f((ph.cloneRootfs||{}).p50)}</td><td>${f((ph.waitGuestReady||{}).p50)}</td>`+
      `<td>${rg?(rg.suppressed?`<span class=chip style="background:#f59e0b33;color:#f59e0b" title="${rg.suppressed}">drift ${rg.delta>0?'+':''}${(100*rg.delta).toFixed(1)}%</span>`:`<span class="chip ${rg.flag?'':'ok'}" title="${rg.stat||'p50'} ${Math.round(rg.now_p50)} vs ${Math.round(rg.baseline_p50)} · gate ${rg.gate!=null?(100*rg.gate).toFixed(0)+'%':'15%'} · p=${rg.p.toPrecision(2)}">${rg.flag?'REGRESSION ':''}${rg.delta>0?'+':''}${(100*rg.delta).toFixed(1)}%</span>`):'<span class=sub>building baseline</span>'}</td><td class=sub>${tr.join(' · ')}</td></tr>`;}).join('')+`</tbody></table>`
    :'<span class=sub>no suite run yet (bench CP :8080/suite-latest.json)</span>';
+ const lb=d.leaderboard||{}, le=lb.entries||[], lq=lb.queue||[];
+ const W=(lb.weights||{}).default||{}, G=lb.gates||{};
+ const pct=v=>v==null?'—':`<span style="color:${v>0?'var(--grn)':v<0?'var(--red)':'inherit'}">${v>0?'+':''}${v.toFixed(1)}%</span>`;
+ const VC={WIN:'ok',NEUTRAL:'',FAIL:'',INVALID:''};
+ const scen=Object.keys(W);
+ $('lb').innerHTML=`<div class=sub style="margin-bottom:6px"><b>${lb.exam||'exam'}</b> · objective = prod-weighted create latency (${scen.map(s=>`${s} ${Math.round(100*W[s])}%`).join(' · ')}) · speedup = 1 − weighted geometric mean of candidate/prod p50 · `+
+   `gates first: every create verified, no scenario &gt;${Math.round(100*(G.regression_tol||0.05))}% slower at p&lt;${G.regression_p||0.01} · WIN = ≥${Math.round(100*(1-(G.win_score||0.99)))}% faster with a scenario better at p&lt;${G.win_p||0.01} · ABBA blocks, fresh template each · submit: <code>sh submit.sh &lt;git-ref&gt; [FLAG=1]</code></div>`+
+   (lq.length?`<div class=sub style="margin-bottom:6px">queued: ${lq.map(q=>`<code>${q.id}</code> (${q.producer||'?'})`).join(', ')}</div>`:'')+
+   (le.length?`<table><thead><tr><th>#</th><th>candidate</th><th>producer</th><th>verdict</th><th>prod-weighted speedup</th><th>tail (p90)</th>${scen.map(s=>`<th>${s}</th>`).join('')}<th>gates</th><th>when</th></tr></thead><tbody>`+
+   le.map((e,i)=>{const ps=e.per_scenario||{};
+     return `<tr><td>${i+1}</td><td><b>${e.id}</b>${e.pr?` <a href="https://github.com/kortix-ai/platinum/pull/${e.pr}" target=_blank>#${e.pr}</a>`:''}<div class=sub>${e.ref||''} ${e.sha?('<code>'+e.sha.slice(0,9)+'</code>'):''} ${Object.entries(e.env||{}).map(([k,v])=>k+'='+v).join(' ')}</div>${e.note?`<div class=sub>${e.note}</div>`:''}</td>`+
+     `<td>${e.producer||'—'}</td><td><span class="chip ${VC[e.verdict]||''}" ${e.exam!==lb.exam?'title="older exam version"':''}>${e.verdict}${e.exam!==lb.exam?' ('+e.exam+')':''}</span></td>`+
+     `<td style="font-size:15px"><b>${pct(e.speedup_pct)}</b></td><td>${pct(e.tail_speedup_pct)}</td>`+
+     scen.map(s=>{const x=ps[s];if(!x)return '<td>—</td>';const dlt=100*(1-x.ratio);
+       return `<td title="prod p50 ${Math.round(x.base_p50)} → ${Math.round(x.cand_p50)} ms · p90 ${Math.round(x.base_p90)} → ${Math.round(x.cand_p90)} · n ${x.n.join('/')}">${pct(dlt)}<div class=sub>${Math.round(x.base_p50)}→${Math.round(x.cand_p50)} ms · p=${x.p.toPrecision(2)}</div></td>`;}).join('')+
+     `<td>${(e.gates||[]).length?e.gates.map(g=>`<span class=chip title="${g.replace(/"/g,'&quot;')}">gate</span>`).join(''):(e.invalid||[]).length?`<span class=chip title="${e.invalid.join('; ').replace(/"/g,'&quot;')}">twin drift</span>`:'<span class="chip ok">all green</span>'}</td>`+
+     `<td>${e.ts?new Date(e.ts*1000).toLocaleString():'—'}<div class=sub>${e.blocks||'?'} blocks · ${e.duration_min||'?'} min</div></td></tr>`;}).join('')+`</tbody></table>`
+   :'<span class=sub>no candidate rated yet</span>');
  const tw=d.twin||{};
  $('twin').innerHTML=(tw.rows||[]).length?
    `<div class=sub style="margin-bottom:6px">${tw.note||''}</div><table><thead><tr><th>phase</th><th>burst k</th>${(tw.cores||[]).map(c=>`<th>c=${c}</th>`).join('')}<th>model</th><th>pred @48</th><th>95% CI</th><th>prod</th><th>verdict</th></tr></thead><tbody>`+
@@ -382,7 +406,8 @@ class H(BaseHTTPRequestHandler):
                 body = json.dumps({"cp": list(_samples), "opt": _read_json(STATE), "runs": runs,
                                    "last_records": last, "knee": _read_json(KNEE),
                                    "fidelity": FIDELITY, "experiments": _read_json(EXPERIMENTS),
-                                   "twin": _read_json(TWIN), "proposals": _proposals(), "suite": _suite}).encode()
+                                   "twin": _read_json(TWIN), "proposals": _proposals(), "suite": _suite,
+                                   "leaderboard": _lb}).encode()
             self.send_response(200); self.send_header("content-type", "application/json")
             self.end_headers(); self.wfile.write(body)
         else:
