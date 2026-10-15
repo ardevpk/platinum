@@ -9,6 +9,7 @@
 #   pae status                      what the system is doing: NOW, queue, leaderboard, last suite run
 #   pae observe [hours]             read-only prod health → the panel's PROD WATCH card
 #   pae sync                        merge gh/main into bench/autoeng, push, queue a rating of the new head
+#   pae release                     release gate: rate gh/main (agent + guest) against what prod runs
 #   pae submit <ref> [args]         queue any ref for the eval (see submit.sh)
 #   pae swarm [args]                run producers in parallel (see swarm.py)
 set -eu
@@ -72,6 +73,11 @@ sync)
   echo "bench/autoeng: $head -> $new (merged gh/main $main)"
   git fetch -q gh bench/autoeng
   sh "$HERE/submit.sh" gh/bench/autoeng --base prod --producer "pae sync" --note "bench/autoeng after merging gh/main $(echo "$main" | cut -c1-9)" PT_TEMPLATE_COMPACTION=1 ;;
+
+release)  # release gate: would promoting gh/main make users wait more than prod does today?
+  cd "$REPO"; git fetch -q gh main
+  sh "$HERE/submit.sh" gh/main --base prod --guest --id "release-main-$(git rev-parse --short=7 gh/main)" --producer "release gate" \
+    --note "promote-check: gh/main (host-agent + pt-init + invm-agent) vs what prod runs" ;;
 
 submit) sh "$HERE/submit.sh" "$@" ;;
 swarm) python3 "$HERE/swarm.py" "$@" ;;
