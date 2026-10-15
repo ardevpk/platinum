@@ -8,6 +8,7 @@
 #
 #   pae status                      what the system is doing: NOW, queue, leaderboard, last suite run
 #   pae observe [hours]             read-only prod health → the panel's PROD WATCH card
+#   pae wins                        the wins pipeline: each PR rated -> CI -> merged -> prod -> measured, next action
 #   pae sync                        merge gh/main into bench/autoeng, push, queue a rating of the new head
 #   pae release                     release gate: rate gh/main (agent + guest) against what prod runs
 #   pae submit <ref> [args]         queue any ref for the eval (see submit.sh)
@@ -57,6 +58,15 @@ observe)
   python3 "$HERE/prod_tail.py" --hours "$H" --summary "$OUT/prodwatch.json" | tail -25
   for i in $(seq 1 20); do
     pt --profile prod sandbox cp "$OUT/prodwatch.json" "$SB:/root/prodwatch.json" >/dev/null 2>&1 && { echo "PROD WATCH published to the panel"; break; }
+    sleep 3
+  done
+  rm -rf "$OUT" ;;
+
+wins)  # the wins pipeline: every PR from rated to measured on prod -> the panel's WINS card
+  OUT=$(mktemp -d)
+  python3 "$HERE/ship.py" --json "$OUT/wins.json"
+  for i in $(seq 1 20); do
+    pt --profile prod sandbox cp "$OUT/wins.json" "$SB:/root/wins.json" >/dev/null 2>&1 && { echo "WINS published to the panel"; break; }
     sleep 3
   done
   rm -rf "$OUT" ;;

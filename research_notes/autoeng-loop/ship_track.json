@@ -1,0 +1,34 @@
+{
+ "1561": {},
+ "1562": {},
+ "1563": {},
+ "1564": {},
+ "1565": {},
+ "1566": {},
+ "1569": {},
+ "1571": {},
+ "1575": {},
+ "1576": {},
+ "1579": {},
+ "1588": {},
+ "1589": {},
+ "1591": {
+  "measure": "failed creates on a kernel-mismatched host (gate must refuse placement)"
+ },
+ "1592": {
+  "measure": "tcp-bindings share of CP request time (23% on 10-15) and /v1/admin p50"
+ },
+ "1593": {
+  "measure": "templates materialize-failed on unreadable chunk (0 expected)"
+ },
+ "1594": {
+  "measure": "guest-IP refusals per day in host journals (242/day on 10-15)"
+ },
+ "1595": {
+  "measure": "prod_effect.py --metric resume (host 'resumed from stop-snap' / resume-timing stop_snapshot_fetch)"
+ },
+ "1596": {
+  "note": "CP: resident /start may use overcommit headroom; Retry-After",
+  "measure": "share of POST /v1/sandboxes/*/start answered 503 in the prod CP journal, 24 h before vs after (28.6% on 10-14/15)"
+ }
+}

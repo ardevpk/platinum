@@ -255,7 +255,8 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
                            "n": res.get("n"), "verified": res.get("verified"), "samples": res.get("samples") or [],
                            "units": res.get("units"), "client_samples": res.get("client_samples"),
                            "stat": (res.get("stat") or {}).get("value") or res["phases"]["total"]["p50"],
-                           "phases": res.get("phases"), "invalid": inv, "bg": res.get("bg")}
+                           "phases": res.get("phases"), "invalid": inv, "bg": res.get("bg"),
+                           "errors": res.get("errors")}  # an unverified trial's reason: without it an INVALID is undiagnosable
                     rows.append(row)
                     led.write(json.dumps(row) + "\n")
                     led.flush()

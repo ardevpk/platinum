@@ -44,6 +44,7 @@ TWIN = os.environ.get("BENCH_TWIN", "/root/twin.json")
 PROPOSALS = os.environ.get("BENCH_PROPOSALS", "/root/proposals.jsonl")
 # Prod health, read-only (pae observe -> prod_tail.py --summary, copied in here).
 PRODWATCH = os.environ.get("BENCH_PRODWATCH", "/root/prodwatch.json")
+WINS = os.environ.get("BENCH_WINS", "/root/wins.json")  # ship.py: every win walked to prod
 # The 24/7 twin suite (suite.py on the bench CP, served next to the CP API).
 SUITE_URL = os.environ.get("BENCH_SUITE_URL", CP.rsplit(":", 1)[0] + ":8080/suite-latest.json")
 _suite: dict = {}
@@ -208,6 +209,8 @@ code{color:var(--cy);font-size:11px}
    <svg id=knee viewBox="0 0 640 200"></svg>
    <div class=leg><b style="background:#f87171"></b>ready p95 (ms)<b style="background:#36d399"></b>success rate<span id=kneetxt></span></div></div>
 
+ <div class="card span12"><h2>WINS PIPELINE · every candidate that beat prod, walked to users: rated → confirmed → CI → merged → staging → prod → measured on prod · refreshed by <code>pae wins</code></h2><div id=wins class=tw></div></div>
+
  <div class="card span12"><h2>PROD WATCH · read-only health of api.platinum.dev (creates, failures, hosts) · refreshed by <code>pae observe</code></h2><div id=pw class=tw></div></div>
 
  <div class="card span12"><h2>EVAL LEADERBOARD · every candidate, whoever made it (agent swarm, Codex proposer, human PR, branch), rated by the same exam vs prod's agent on the twin</h2><div id=lb class=tw></div></div>
@@ -323,6 +326,19 @@ async function tick(){
    `<table style="margin-top:6px"><thead><tr><th>slow-create cause</th><th>n</th><th>p50 ms</th><th>max ms</th><th>share of slow time</th></tr></thead><tbody>`+
    (pw.causes||[]).map(c=>`<tr><td>${c.cause}</td><td>${c.n}</td><td>${r(c.p50)}</td><td>${r(c.max)}</td><td>${c.share_pct}%</td></tr>`).join('')+`</tbody></table>`;
  } else $('pw').innerHTML='<span class=sub>no prod snapshot yet — run <code>pae observe</code></span>';
+ const wn=d.wins||{};
+ if(wn.ts){const rows=wn.rows||[],age=Math.round((Date.now()/1000-wn.ts)/60),stg={};
+   rows.forEach(r=>{const k=r.next.split(':')[0].split(' (')[0];stg[k]=(stg[k]||0)+1;});
+   const onp=rows.filter(r=>r.on_prod).length,uh=rows.reduce((a,r)=>a+(((r.eval||{}).user_h_per_day)||0),0);
+   const tick=b=>b?'<span class="chip ok">✓</span>':'<span class=sub>·</span>';
+   $('wins').innerHTML=`<div class=sub style="margin-bottom:6px">${rows.length} PRs tracked · <b>${onp} on prod</b>${uh?` · ${uh.toFixed(1)} user-h/day rated (exam-v4)`:''} · prod CP <code>${wn.cp||'?'}</code> · measured ${age} min ago${age>120?' <span class=chip>STALE</span>':''}</div>`+
+   `<div style="margin-bottom:6px">${Object.entries(stg).sort((a,b)=>b[1]-a[1]).map(([k,n])=>`<span class=chip>${k} ${n}</span>`).join(' ')}</div>`+
+   `<table><thead><tr><th>PR</th><th>what</th><th>kind</th><th>eval</th><th>confirm</th><th>CI</th><th>main</th><th>staging</th><th>prod</th><th>live</th><th>next action</th></tr></thead><tbody>`+
+   rows.map(r=>{const e=r.eval||{};const v=e.verdict?`<span class="chip ${e.verdict==='WIN'?'ok':''}">${e.verdict}</span> ${e.speedup_pct!=null?(e.speedup_pct>0?'+':'')+e.speedup_pct+'%':''} <span class=sub>${(e.exam||'').replace('exam-','')}</span>${e.user_h_per_day!=null?` · ${e.user_h_per_day} user-h/d`:''}`:'<span class=sub>—</span>';
+     return `<tr><td><a href="https://github.com/kortix-ai/platinum/pull/${r.pr}" target=_blank>#${r.pr}</a></td><td>${r.title}</td><td>${r.kind}</td><td>${v}</td><td>${r.confirm||'—'}</td>`+
+       `<td>${r.ci==='green'?'<span class="chip ok">green</span>':r.ci.startsWith('red')?`<span class=chip style="background:#ef444433;color:#ef4444">${r.ci}</span>`:`<span class=sub>${r.ci}</span>`}</td>`+
+       `<td>${tick(r.merged)}</td><td>${tick(r.on_staging)}</td><td>${tick(r.on_prod)}</td><td class=sub>${Object.entries(r.live||{}).map(([k,x])=>`${k} ${x}`).join(' · ')||'—'}</td><td><b>${r.next}</b></td></tr>`;}).join('')+`</tbody></table>`;
+ } else $('wins').innerHTML='<span class=sub>no wins table yet — run <code>pae wins</code></span>';
  const lb=d.leaderboard||{}, le=lb.entries||[], lq=lb.queue||[];
  const W=(lb.weights||{}).default||{}, G=lb.gates||{};
  const pct=v=>v==null?'—':`<span style="color:${v>0?'var(--grn)':v<0?'var(--red)':'inherit'}">${v>0?'+':''}${v.toFixed(1)}%</span>`;
@@ -432,7 +448,7 @@ class H(BaseHTTPRequestHandler):
                                    "last_records": last, "knee": _read_json(KNEE),
                                    "fidelity": FIDELITY, "experiments": _read_json(EXPERIMENTS),
                                    "twin": _read_json(TWIN), "proposals": _proposals(), "suite": _suite,
-                                   "leaderboard": _lb, "prodwatch": _read_json(PRODWATCH)}).encode()
+                                   "leaderboard": _lb, "prodwatch": _read_json(PRODWATCH), "wins": _read_json(WINS)}).encode()
             self.send_response(200); self.send_header("content-type", "application/json")
             self.end_headers(); self.wfile.write(body)
         else:
