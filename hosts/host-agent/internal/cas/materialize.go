@@ -566,6 +566,44 @@ func (m *Materializer) MaterializeFrom(ctx context.Context, bucket, templateID, 
 	return m.materializeFrom(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedSize, "", nil, nil)
 }
 
+// Fresh reports whether rootfsPath already holds the current bytes behind
+// manifestS3Key: the case in which MaterializeFrom returns without moving a
+// byte. It changes nothing on disk and does not retry: one stat, one sidecar
+// read, one manifest HEAD.
+//
+// It lets a caller skip the host's heavy-op gate for a hot template. That gate's
+// two slots are held for seconds at a time by snapshot fetches, and on prod (one
+// day to 2026-10-14) 91 creates queued there p50 8.6 s, max 32 s, for a template
+// that was already on disk.
+//
+// False means "ask MaterializeFrom", never "stale". An unanswered HEAD, a
+// missing sidecar, a wrong size and a materialize already in flight for this
+// path all answer false, and MaterializeFrom then decides exactly as before.
+func (m *Materializer) Fresh(ctx context.Context, bucket, manifestS3Key, rootfsPath string, expectedSize int64) bool {
+	if bucket == "" {
+		bucket = m.bucket
+	}
+	fi, err := os.Stat(rootfsPath)
+	if err != nil || (expectedSize != 0 && fi.Size() != expectedSize) {
+		return false
+	}
+	cached, _ := os.ReadFile(rootfsPath + ".manifest-etag")
+	cachedEtag := strings.TrimSpace(string(cached))
+	if cachedEtag == "" {
+		return false
+	}
+	m.mu.Lock()
+	busy := m.inflight[rootfsPath] != nil
+	m.mu.Unlock()
+	if busy {
+		return false
+	}
+	hctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	info, err := m.statManifest(hctx, bucket, manifestS3Key)
+	cancel()
+	return err == nil && info.ETag != "" && info.ETag == cachedEtag
+}
+
 func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath string, expectedSize int64, expectedManifestSHA string, stats *MaterializeStats, lowerIO func() (ok bool, unlock func())) error {
 	// Seed the out-param before any return can happen, including the
 	// validation and follower-wait failures below that never reach the

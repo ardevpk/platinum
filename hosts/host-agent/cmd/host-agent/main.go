@@ -2702,16 +2702,25 @@ func handle(ctx context.Context, c hostCommand) {
 		// pre-flight stat check + reflink-clone path see a normal file.
 		if p.ManifestS3Key != "" && casMat != nil {
 			tMat := time.Now()
-			if err := heavyOp(func() error {
-				// Bucket from the payload; empty => this host's own (unchanged today).
-				return casMat.MaterializeFrom(chunkclass.With(ctx, chunkclass.Labels{Class: chunkclass.Template, Cause: chunkclass.CauseCreate}),
-					p.ManifestS3Bucket, p.TemplateID, p.ManifestS3Key, p.RootfsPath, p.TotalSizeBytes)
-			}); err != nil {
-				errMsg = fmt.Sprintf("template materialize failed: %v", err)
-				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
-				break
+			// A hot template needs a stat and one manifest HEAD, not a heavy-op
+			// slot. Snapshot fetches hold both slots for seconds, and on prod
+			// (one day to 2026-10-14) 91 creates waited there p50 8.6 s, max 32 s,
+			// for a template already on disk. Only a create that has bytes to
+			// move queues; when Fresh says no, the path below is unchanged.
+			if casMat.Fresh(ctx, p.ManifestS3Bucket, p.ManifestS3Key, p.RootfsPath, p.TotalSizeBytes) {
+				log.Printf("[perf] %s materialize=%dms (template=%s gate=skipped)", p.SandboxID, time.Since(tMat).Milliseconds(), p.TemplateID)
+			} else {
+				if err := heavyOp(func() error {
+					// Bucket from the payload; empty => this host's own (unchanged today).
+					return casMat.MaterializeFrom(chunkclass.With(ctx, chunkclass.Labels{Class: chunkclass.Template, Cause: chunkclass.CauseCreate}),
+						p.ManifestS3Bucket, p.TemplateID, p.ManifestS3Key, p.RootfsPath, p.TotalSizeBytes)
+				}); err != nil {
+					errMsg = fmt.Sprintf("template materialize failed: %v", err)
+					stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+					break
+				}
+				log.Printf("[perf] %s materialize=%dms (template=%s)", p.SandboxID, time.Since(tMat).Milliseconds(), p.TemplateID)
 			}
-			log.Printf("[perf] %s materialize=%dms (template=%s)", p.SandboxID, time.Since(tMat).Milliseconds(), p.TemplateID)
 		}
 		// Stash envVars for startVM to fold into the kernel cmdline.
 		//
