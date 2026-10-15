@@ -333,6 +333,19 @@ def rebuild():
                     r["combined_speedup_pct"] = round(100 * (1 - math.exp(L)), 2)
             else:
                 r["status"] = f"NOT REPLICATED ({c.get('verdict')})"
+    # Online FDR over the stream of replications, per exam version, in arrival order:
+    # a CONFIRMED win is an FDR-controlled discovery only if e-LOND accepts its
+    # replication's e-value (fresh data, so the selection does not bias it).
+    for ex in {r.get("exam") for r in rows}:
+        stream = sorted((r for r in rows if r.get("confirm_of") and r.get("exam") == ex), key=lambda r: r.get("ts", 0))
+        for r, (hit, a_t) in zip(stream, evalspec.elond([r.get("evalue") for r in stream])):
+            r["fdr"] = {"discovery": hit, "alpha_t": a_t, "e_needed": round(1 / a_t)}
+    for r in rows:
+        c = conf.get(r.get("id"))
+        if r.get("status") == "CONFIRMED" and c and c.get("fdr"):
+            r["fdr_discovery"] = c["fdr"]["discovery"]
+            if not c["fdr"]["discovery"]:
+                r["status"] = "CONFIRMED (not yet FDR-significant)"
     rows = [r for r in rows if not r.get("confirm_of")] + [r for r in rows if r.get("confirm_of")]
     rank = {"WIN": 0, "NEUTRAL": 1, "FAIL": 2, "INVALID": 3}
     rows.sort(key=lambda r: (r.get("exam") != evalspec.EXAM_VERSION, rank.get(r.get("verdict"), 9), r.get("score") or 9))

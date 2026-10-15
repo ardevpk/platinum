@@ -317,6 +317,7 @@ def score_hl(rows, profile="default", exam=EXAM_VERSION, suite_rows=None):
     # What this rating could certify (80 % power, one-sided 5 %): the MDE above the bar.
     mde = 100 * ((1 - WIN_SCORE) + (NormalDist().inv_cdf(0.95) + NormalDist().inv_cdf(0.80)) * se)
     return {"exam": exam, "profile": profile, "verdict": verdict, "score": S, "log_score": L, "se": se,
+            "pair_log_scores": [round(x, 6) for x in d], "sigma_pair": math.sqrt(var), "evalue": evalue(d, math.sqrt(var)),
             "speedup_pct": round(100 * (1 - S), 2), "ci_pct": [round(100 * (1 - S_hi), 2), round(100 * (1 - S_lo), 2)],
             "tail_speedup_pct": None, "certifies_pct": round(mde, 2), "pairs": n_p, "per_scenario": per, "gates": gates,
             "scenarios_not_measured": dropped,
@@ -351,3 +352,46 @@ def interim(card, k, K):
     if z <= 0:
         return {"decision": "STOP_FUTILE", "k": k, "K": K, "z": round(z, 2), "bound": round(bound, 2)}
     return {"decision": "CONTINUE", "k": k, "K": K, "z": round(z, 2), "bound": round(bound, 2)}
+
+
+# ───────────────────────── e-values and online FDR (stats-toolbox.md item 7) ─────────────────────────
+# Per pair j: x_j = -d_j - ln(1/WIN_SCORE), the speedup above the WIN bar. A grid
+# mixture of Gaussian likelihood ratios is an e-value for "speedup <= bar":
+#   E = mean over D in GRID of exp(lambda * sum x_j - k * lambda^2 * sigma^2 / 2), lambda = D / sigma^2
+# (valid under any stopping time, so early stops keep it honest). The leaderboard
+# stream is controlled with e-LOND (Xu & Ramdas): the t-th confirmation is a
+# discovery when E_t >= 1 / alpha_t, alpha_t = ALPHA * gamma_t * (R_{t-1} + 1), which
+# keeps the false-discovery rate <= ALPHA over the whole stream, under any
+# dependence. Never run e-BH over a growing board: its threshold rises with K and
+# past WINs would flip.
+EVALUE_GRID = (0.005, 0.01, 0.02, 0.04)
+FDR_ALPHA = 0.05
+
+
+def evalue(d, sigma):
+    if not d or not sigma or sigma <= 0:
+        return None
+    sx = sum(-x - math.log(1 / WIN_SCORE) for x in d)
+    k = len(d)
+    vals = []
+    for D in EVALUE_GRID:
+        lam = D / sigma ** 2
+        vals.append(math.exp(min(700.0, lam * sx - k * lam ** 2 * sigma ** 2 / 2)))
+    return sum(vals) / len(vals)
+
+
+def lond_gamma(t):
+    """LORD's default spending sequence (Javanmard & Montanari 2018), sums to ~1."""
+    t = max(t, 2)
+    return 0.0772 * math.log(t) / (t * math.exp(math.sqrt(math.log(t))))
+
+
+def elond(stream, alpha=FDR_ALPHA):
+    """stream: e-values in arrival order. Returns (is_discovery, alpha_t) per item."""
+    out, R = [], 0
+    for t, e in enumerate(stream, 1):
+        a_t = alpha * lond_gamma(t) * (R + 1)
+        hit = e is not None and e >= 1 / a_t
+        R += hit
+        out.append((hit, a_t))
+    return out
