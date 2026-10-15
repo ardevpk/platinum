@@ -111,6 +111,22 @@ SELECT h.public_ip, coalesce(s.template_id, '-'), coalesce(t.guest_kernel, '-'),
     return {"failed": tot_f, "total": tot, "dead": [{"host": ip, "tpl": tpl, **v} for (ip, tpl), v in dead]}
 
 
+def host_snapshot():
+    """Every non-gone host: state, cordon, disk %, guest kernel, agent (read-only)."""
+    sql = """SET default_transaction_read_only=on; SET statement_timeout='30s';
+SELECT public_ip, state, coalesce(metadata->>'cordonReason', ''), coalesce(guest_kernel, ''), coalesce(agent_version, ''),
+       round(((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100)::numeric, 1),
+       extract(epoch FROM now() - last_heartbeat)::int
+  FROM hosts WHERE state <> 'gone' ORDER BY public_ip;"""
+    out = []
+    for line in psql(sql).splitlines():
+        p = line.split("|")
+        if len(p) == 7:
+            out.append({"ip": p[0], "state": p[1], "cordon": p[2] or None, "guest_kernel": p[3] or None,
+                        "agent": p[4], "disk_pct": float(p[5]) if p[5] else None, "hb_age_s": int(p[6] or 0)})
+    return out
+
+
 PERF = re.compile(r"^(\S+ \S+ \S+) .*?\[perf\] (sbx_\w+) (.*)$")
 ATT = re.compile(r"\(attempt (\d+)/(\d+)\)")
 
@@ -141,6 +157,7 @@ def main():
     ap.add_argument("--hours", type=int, default=24)
     ap.add_argument("--slow-ms", type=int, default=5000)
     ap.add_argument("--json", help="write per-create rows here")
+    ap.add_argument("--summary", help="write the structured summary here (pae observe -> the panel's PROD WATCH card)")
     a = ap.parse_args()
     cr = creates(a.hours)
     with cf.ThreadPoolExecutor(len(HOSTS)) as ex:
@@ -224,7 +241,18 @@ def main():
         hosts.setdefault(r["host"], 0)
         hosts[r["host"]] += 1
     print("  slow by host:", dict(sorted(hosts.items())))
-    failures(a.hours)
+    fails = failures(a.hours)
+    if a.summary:
+        tot = sum(sum(v) for v in by.values()) or 1
+        summary = {
+            "ts": __import__("time").time(), "hours": a.hours, "creates_db": len(cr), "creates_measured": len(rows),
+            "p50": q(allt, .5), "p90": q(allt, .9), "p99": q(allt, .99), "p999": q(allt, .999), "max": max(allt) if allt else None,
+            "slow_ms": a.slow_ms, "slow": len(slow), "slow_pct": round(100 * len(slow) / max(1, len(rows)), 2),
+            "causes": [{"cause": k, "n": len(v), "p50": q(v, .5), "max": max(v), "share_pct": round(100 * sum(v) / tot, 1)}
+                       for k, v in sorted(by.items(), key=lambda kv: -sum(kv[1]))],
+            "slow_by_host": hosts, "failures": fails, "hosts": host_snapshot(),
+        }
+        json.dump(summary, open(a.summary, "w"))
     if a.json:
         json.dump(rows, open(a.json, "w"))
 

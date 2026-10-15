@@ -61,6 +61,15 @@ Three parts, kept apart on purpose (FRAMEWORK.md §2: the loop cannot edit its o
 - A gated Codex proposal queues itself (`propose.py`).
 - `swarm.py -j N` runs many (producer, hypothesis) pairs at once.
 
+**Operator handle: `sh pae.sh <cmd>`.** It runs from the laptop, because these steps need prod read-only SSH, GitHub push and the Codex login.
+
+| command | does |
+| --- | --- |
+| `pae status` | Prints NOW (the rating in progress, its block and ETA), the queue with projected starts, the leaderboard and the last suite run. |
+| `pae observe [h]` | Runs `prod_tail.py --summary` (tail causes, failed creates, every-create-fails host×template pairs, host state/disk/kernel/agent) and publishes it as the panel's PROD WATCH card. Takes ~35 s and is read-only. |
+| `pae sync` | Merges gh/main into bench/autoeng without a checkout. It stops on a conflict; otherwise it pushes and queues a rating of the new head vs prod. |
+| `pae submit …` / `pae swarm …` | The producers (`submit.sh`, `swarm.py`). |
+
 **Running.**
 - `bench-rate.timer` checks the queue every 10 min.
 - A rating starts only when the twin lock is free and it can finish before the next 3-hourly suite slot. An exam-v2 default rating takes ~65 min (4 blocks).

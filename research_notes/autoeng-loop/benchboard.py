@@ -42,6 +42,8 @@ EXPERIMENTS = os.environ.get("BENCH_EXPERIMENTS", "/root/experiments.json")
 TWIN = os.environ.get("BENCH_TWIN", "/root/twin.json")
 # Code proposals (propose.py → proposals.jsonl): candidate patches and their gates.
 PROPOSALS = os.environ.get("BENCH_PROPOSALS", "/root/proposals.jsonl")
+# Prod health, read-only (pae observe -> prod_tail.py --summary, copied in here).
+PRODWATCH = os.environ.get("BENCH_PRODWATCH", "/root/prodwatch.json")
 # The 24/7 twin suite (suite.py on the bench CP, served next to the CP API).
 SUITE_URL = os.environ.get("BENCH_SUITE_URL", CP.rsplit(":", 1)[0] + ":8080/suite-latest.json")
 _suite: dict = {}
@@ -206,6 +208,8 @@ code{color:var(--cy);font-size:11px}
    <svg id=knee viewBox="0 0 640 200"></svg>
    <div class=leg><b style="background:#f87171"></b>ready p95 (ms)<b style="background:#36d399"></b>success rate<span id=kneetxt></span></div></div>
 
+ <div class="card span12"><h2>PROD WATCH · read-only health of api.platinum.dev (creates, failures, hosts) · refreshed by <code>pae observe</code></h2><div id=pw class=tw></div></div>
+
  <div class="card span12"><h2>EVAL LEADERBOARD · every candidate, whoever made it (agent swarm, Codex proposer, human PR, branch), rated by the same exam vs prod's agent on the twin</h2><div id=lb class=tw></div></div>
 
  <div class="card span12"><h2>24/7 twin suite · prod code on the prod-twin, every 3 h · regression = stat above its gate (5× own run-to-run MAD, 5–15%) vs last 5 valid runs at p&lt;0.01 · bursts use the median of burst means · a run on a drifted twin is shown, never flagged</h2><div id=suite class=tw></div></div>
@@ -304,6 +308,20 @@ async function tick(){
      return `<tr><td><b>${n}</b></td><td>${x.verified}/${x.n}</td><td>${f((ph.total||{}).p50)}</td><td>${f((ph.total||{}).p90)}</td><td>${f((ph.total||{}).max)}</td><td>${f((ph.materialize||{}).p90)}</td><td>${f((ph.cloneRootfs||{}).p50)}</td><td>${f((ph.waitGuestReady||{}).p50)}</td>`+
      `<td>${rg?(rg.suppressed?`<span class=chip style="background:#f59e0b33;color:#f59e0b" title="${rg.suppressed}">drift ${rg.delta>0?'+':''}${(100*rg.delta).toFixed(1)}%</span>`:`<span class="chip ${rg.flag?'':'ok'}" title="${rg.stat||'p50'} ${Math.round(rg.now_p50)} vs ${Math.round(rg.baseline_p50)} · gate ${rg.gate!=null?(100*rg.gate).toFixed(0)+'%':'15%'} · p=${rg.p.toPrecision(2)}">${rg.flag?'REGRESSION ':''}${rg.delta>0?'+':''}${(100*rg.delta).toFixed(1)}%</span>`):'<span class=sub>building baseline</span>'}</td><td class=sub>${tr.join(' · ')}</td></tr>`;}).join('')+`</tbody></table>`
    :'<span class=sub>no suite run yet (bench CP :8080/suite-latest.json)</span>';
+ const pw=d.prodwatch||{};
+ if(pw.ts){const fl=pw.failures||{},dead=fl.dead||[],age=Math.round((Date.now()/1000-pw.ts)/60);
+   const r=v=>v==null?'—':Math.round(v);
+   $('pw').innerHTML=`<div class=sub style="margin-bottom:6px">${pw.hours} h window · measured ${age} min ago${age>180?' <span class=chip>STALE</span>':''}</div>`+
+   `<div style="display:flex;gap:18px;flex-wrap:wrap;margin-bottom:8px">`+
+   [['creates',pw.creates_db],['p50 ms',r(pw.p50)],['p90',r(pw.p90)],['p99',r(pw.p99)],['p99.9',r(pw.p999)],[`slow ≥${(pw.slow_ms||5000)/1000}s`,`${pw.slow} (${pw.slow_pct}%)`],
+    ['failed creates',`${fl.failed??'—'} / ${fl.total??'—'}`]].map(([k,v])=>`<div><div class=sub>${k}</div><div style="font-size:18px"><b>${v}</b></div></div>`).join('')+`</div>`+
+   (dead.length?`<div class=chip style="background:#ef444433;color:#ef4444;margin-bottom:6px">EVERY CREATE FAILS: ${dead.map(x=>`${x.host} × ${x.tpl} (${x.failed} failed, tpl kernel ${x.tk}, host kernel ${x.hk})`).join(' · ')}</div>`:'<span class="chip ok">no host×template where every create fails</span>')+
+   `<table style="margin-top:6px"><thead><tr><th>host</th><th>state</th><th>cordon</th><th>disk</th><th>guest kernel</th><th>agent</th><th>heartbeat</th></tr></thead><tbody>`+
+   (pw.hosts||[]).map(h=>`<tr><td>${h.ip}</td><td>${h.state==='ready'?h.state:`<span class=chip>${h.state}</span>`}</td><td>${h.cordon?`<span class=chip>${h.cordon}</span>`:'—'}</td>`+
+     `<td style="color:${h.disk_pct>=85?'var(--red)':h.disk_pct>=80?'#f59e0b':'inherit'}">${h.disk_pct??'—'}%</td><td>${h.guest_kernel||'<span class=sub>unreported</span>'}</td><td><code>${(h.agent||'').replace('git:','').slice(0,9)}</code></td><td>${h.hb_age_s}s</td></tr>`).join('')+`</tbody></table>`+
+   `<table style="margin-top:6px"><thead><tr><th>slow-create cause</th><th>n</th><th>p50 ms</th><th>max ms</th><th>share of slow time</th></tr></thead><tbody>`+
+   (pw.causes||[]).map(c=>`<tr><td>${c.cause}</td><td>${c.n}</td><td>${r(c.p50)}</td><td>${r(c.max)}</td><td>${c.share_pct}%</td></tr>`).join('')+`</tbody></table>`;
+ } else $('pw').innerHTML='<span class=sub>no prod snapshot yet — run <code>pae observe</code></span>';
  const lb=d.leaderboard||{}, le=lb.entries||[], lq=lb.queue||[];
  const W=(lb.weights||{}).default||{}, G=lb.gates||{};
  const pct=v=>v==null?'—':`<span style="color:${v>0?'var(--grn)':v<0?'var(--red)':'inherit'}">${v>0?'+':''}${v.toFixed(1)}%</span>`;
@@ -411,7 +429,7 @@ class H(BaseHTTPRequestHandler):
                                    "last_records": last, "knee": _read_json(KNEE),
                                    "fidelity": FIDELITY, "experiments": _read_json(EXPERIMENTS),
                                    "twin": _read_json(TWIN), "proposals": _proposals(), "suite": _suite,
-                                   "leaderboard": _lb}).encode()
+                                   "leaderboard": _lb, "prodwatch": _read_json(PRODWATCH)}).encode()
             self.send_response(200); self.send_header("content-type", "application/json")
             self.end_headers(); self.wfile.write(body)
         else:
