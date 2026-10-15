@@ -16,10 +16,10 @@ func TestModuleNameFromKO(t *testing.T) {
 	cases := map[string]string{
 		"/lib/modules/6.8.0-88-generic/kernel/net/vmw_vsock/vsock.ko":                             "vsock",
 		"/lib/modules/6.8.0-88-generic/kernel/net/vmw_vsock/vmw_vsock_virtio_transport_common.ko": "vmw_vsock_virtio_transport_common",
-		"/lib/modules/x/kernel/fs/fuse/virtiofs.ko":                                                "virtiofs",
-		"/lib/modules/x/some-dashed-mod.ko":                                                        "some_dashed_mod",
-		"virtio_blk.ko":                                                                            "virtio_blk",
-		"":                                                                                         "",
+		"/lib/modules/x/kernel/fs/fuse/virtiofs.ko":                                               "virtiofs",
+		"/lib/modules/x/some-dashed-mod.ko":                                                       "some_dashed_mod",
+		"virtio_blk.ko":                                                                           "virtio_blk",
+		"":                                                                                        "",
 	}
 	for in, want := range cases {
 		if got := moduleNameFromKO(in); got != want {
