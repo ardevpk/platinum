@@ -14,28 +14,40 @@ from __future__ import annotations
 import math
 import statistics
 
-EXAM_VERSION = "exam-v1"
+EXAM_VERSION = "exam-v2"
 
 # Load profiles. "default" is prod's shape; "max" is the stress exam (6-wide
 # bursts, twice the background stop/start rate) for candidates that claim
 # headroom. Sized for the 64 GB twin: 6 x 8 GB guests is its ceiling.
-PROFILES = {
-    "default": ("solo", "burst4", "hotgate", "churn"),
-    "max": ("solo", "burst6", "churn2x", "hotgate"),
-}
-
-# What we optimize: the latency of a prod create, weighted by how prod's creates
-# actually arrive (prod, 24 h, 2026-10-14/15, read-only):
+#
+# What we optimize: the time a prod user waits for a sandbox, weighted by how
+# prod's requests actually arrive (prod, 24 h, 2026-10-14/15, read-only):
+#   resume   13,862 starts a day vs 3,140 creates: 82 % of the boots users wait
+#            for are resumes. Weighted 0.45, not 0.82, because the twin resumes
+#            from its local snapshot and prod's cross-host resumes add an S3 fetch
+#            the twin does not model.
 #   churn    nearly every prod create runs next to background byte-moving (backups,
 #            archives, snapshot saves: ~4.6 heavy ops in flight per host at all times)
 #   solo     87 % of creates are alone on their host (k = 1); the quiet-host case
-#   burst*   13 % overlap another create on the same host
+#   burst*   13 % of creates overlap another create on the same host
 #   hotgate  a create on a hot template while snapshot fetches hold the heavy-op gate:
 #            ~3 % of creates, but 23 % of slow-create time (P9)
-WEIGHTS = {
-    "default": {"churn": 0.55, "solo": 0.25, "burst4": 0.12, "hotgate": 0.08},
-    "max": {"churn2x": 0.45, "solo": 0.15, "burst6": 0.25, "hotgate": 0.15},
+EXAMS = {
+    "exam-v1": {  # creates only (2026-10-15 16:50)
+        "profiles": {"default": ("solo", "burst4", "hotgate", "churn"),
+                     "max": ("solo", "burst6", "churn2x", "hotgate")},
+        "weights": {"default": {"churn": 0.55, "solo": 0.25, "burst4": 0.12, "hotgate": 0.08},
+                    "max": {"churn2x": 0.45, "solo": 0.15, "burst6": 0.25, "hotgate": 0.15}},
+    },
+    "exam-v2": {  # + resume: the boot users wait for most
+        "profiles": {"default": ("resume", "solo", "burst4", "hotgate", "churn"),
+                     "max": ("resume", "solo", "burst6", "churn2x", "hotgate")},
+        "weights": {"default": {"resume": 0.45, "churn": 0.30, "solo": 0.12, "burst4": 0.08, "hotgate": 0.05},
+                    "max": {"resume": 0.35, "churn2x": 0.30, "solo": 0.10, "burst6": 0.15, "hotgate": 0.10}},
+    },
 }
+PROFILES = EXAMS[EXAM_VERSION]["profiles"]
+WEIGHTS = EXAMS[EXAM_VERSION]["weights"]
 
 # Gates are feasibility-first: a red gate is a FAIL, never traded against speed.
 REGRESSION_TOL = 0.05   # a scenario more than 5 % slower ...
@@ -76,10 +88,10 @@ def q(v, p):
     return v[min(len(v) - 1, int(p * (len(v) - 1)))] if v else None
 
 
-def score(rows, profile="default"):
+def score(rows, profile="default", exam=EXAM_VERSION):
     """rows: one per (block, arm, scenario) with samples, n, verified, invalid.
     Returns the scorecard: verdict, prod-weighted score, per-scenario detail, gates."""
-    w = WEIGHTS[profile]
+    w = EXAMS[exam]["weights"][profile]
     per, gates = {}, []
     invalid = sorted({r["invalid"] for r in rows if r.get("invalid")})
     for r in rows:
@@ -101,7 +113,7 @@ def score(rows, profile="default"):
         if mb > ma * (1 + REGRESSION_TOL) and p < REGRESSION_P:
             gates.append(f"{name}: {100 * (mb / ma - 1):+.1f}% slower at p={p:.2g}")
     if invalid:
-        return {"exam": EXAM_VERSION, "profile": profile, "verdict": "INVALID", "invalid": invalid,
+        return {"exam": exam, "profile": profile, "verdict": "INVALID", "invalid": invalid,
                 "per_scenario": per, "gates": gates}
     covered = sum(per[s]["weight"] for s in per)
     s = math.exp(sum(per[k]["weight"] * math.log(per[k]["ratio"]) for k in per) / covered) if per else None
@@ -112,7 +124,7 @@ def score(rows, profile="default"):
         verdict = "WIN"
     else:
         verdict = "NEUTRAL"
-    return {"exam": EXAM_VERSION, "profile": profile, "verdict": verdict,
+    return {"exam": exam, "profile": profile, "verdict": verdict,
             "score": s, "speedup_pct": None if s is None else round(100 * (1 - s), 2),
             "tail_speedup_pct": None if tail is None else round(100 * (1 - tail), 2),
             "per_scenario": per, "gates": gates}

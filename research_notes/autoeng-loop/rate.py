@@ -10,8 +10,10 @@ a human, a branch):
 
 `binary` is a host-agent built on the bench CP (submit.sh does that from a git
 ref); `env` goes into a systemd drop-in, and `app_config` into the bench CP's live
-config, both for arm B only. Arm A is always prod's agent
-(/usr/local/bin/host-agent.orig) with nothing set.
+config, both for arm B only. Arm A is prod's agent
+(/usr/local/bin/host-agent.orig) with nothing set, or, when the spec names a
+`base_binary`, the candidate's own base: then the score is the patch alone,
+not the patch plus whatever its base differs from prod by.
 
 Blocks run ABBA… under the exam's profile. Each block starts from a pristine
 template plus warm-up creates (so one-time template work lands before measuring)
@@ -52,8 +54,9 @@ LOCK = "/run/bench-twin.lock"
 TPL_FILE = "/var/platinum/data/templates/kortix-twin/rootfs.ext4"
 DROPIN = "/etc/systemd/system/platinum-host-agent.service.d/bench-arm.conf"
 CAND_BIN = "/usr/local/bin/host-agent.cand"
+BASE_BIN = "/usr/local/bin/host-agent.base"  # the candidate's own base, when the spec names one
 # Minutes per scenario on the twin, for the "will this collide with the suite" check.
-EST_MIN = {"solo": 1.7, "burst4": 1.5, "hotgate": 3.0, "churn": 2.7, "burst6": 1.8, "churn2x": 3.0}
+EST_MIN = {"solo": 1.7, "burst4": 1.5, "hotgate": 3.0, "churn": 2.7, "burst6": 1.8, "churn2x": 3.0, "resume": 4.5}
 SUITE_HOURS = range(0, 24, 3)  # bench-suite.timer: *-*-* 00/3:15:00
 ENV_KEY = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 ENV_VAL = re.compile(r"^[A-Za-z0-9_.,:/=+-]{0,256}$")
@@ -83,14 +86,16 @@ def check_spec(spec):
     for k, v in (spec.get("env") or {}).items():
         if not ENV_KEY.match(k) or not ENV_VAL.match(str(v)):
             raise ValueError(f"bad env {k}={v!r}")
-    if spec.get("binary") and not os.path.isfile(spec["binary"]):
-        raise ValueError(f"binary {spec['binary']} not found on the bench CP")
+    for key in ("binary", "base_binary"):
+        if spec.get(key) and not os.path.isfile(spec[key]):
+            raise ValueError(f"{key} {spec[key]} not found on the bench CP")
 
 
 def arm_on(t, arm, spec, saved_cfg):
     if arm == "A":
+        base = BASE_BIN if spec.get("base_binary") else "/usr/local/bin/host-agent.orig"
         sh(f"sudo -n rm -f {DROPIN} && sudo -n systemctl daemon-reload && "
-           "sudo -n install -m755 /usr/local/bin/host-agent.orig /usr/local/bin/host-agent")
+           f"sudo -n install -m755 {base} /usr/local/bin/host-agent")
         if spec.get("app_config"):
             apply_app_config(t, {k: saved_cfg[k] for k in spec["app_config"]})
     else:
@@ -118,9 +123,69 @@ def fresh_template(t, label):
     return outs
 
 
+def _state(t, sid, states, timeout=240, step=0.1):
+    end = time.time() + timeout
+    while time.time() < end:
+        c, b, _ = t.req("GET", f"/v1/sandboxes/{sid}", timeout=15)
+        if c == 200 and isinstance(b, dict) and b.get("state") in states:
+            return b.get("state")
+        time.sleep(step)
+    return None
+
+
+def _exec(t, sid, cmd, timeout_ms=60000):
+    c, ex, _ = t.req("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": cmd, "timeout_ms": timeout_ms}, timeout=timeout_ms / 1000 + 20)
+    out = (ex.get("result") or ex) if isinstance(ex, dict) else {}
+    return c, out.get("exit_code"), str(out.get("stdout") or "")
+
+
+def resume_scenario(t, trials=8, pool=4, dirty_gb=2):
+    """What a user waits for when a stopped sandbox comes back: POST /start until
+    the guest answers an exec. Each guest holds dirty_gb of random data in RAM, so
+    its stop snapshot carries real bytes (prod's run ~3 GB); the exec checks those
+    bytes came back, which a cold boot cannot fake."""
+    wait_idle(t)
+    ids = []
+    for _ in range(pool):
+        c, b, _ = t.req("POST", "/v1/sandboxes", {"template": suite.TPL, "cpu": suite.SHAPE[0], "ram_mb": suite.SHAPE[1],
+                                                  "disk_gb": suite.SHAPE[2], "metadata": {"bench_run": "rate-resume-pool"}}, timeout=90)
+        if isinstance(b, dict) and b.get("id"):
+            ids.append(b["id"])
+    samples, ok, errs = [], 0, []
+    try:
+        for sid in ids:
+            _state(t, sid, {"running"}, step=1.0)
+            _exec(t, sid, f"head -c {dirty_gb}G /dev/urandom > /dev/shm/rate && sync && echo ok", 180000)
+        for k in range(trials):
+            sid = ids[k % len(ids)]
+            t.req("POST", f"/v1/sandboxes/{sid}/stop", {}, timeout=120)
+            if _state(t, sid, {"stopped"}, step=0.5) != "stopped":
+                errs.append(f"{sid} did not stop")
+                continue
+            time.sleep(1.0)
+            t0 = time.perf_counter()
+            t.req("POST", f"/v1/sandboxes/{sid}/start", {}, timeout=120)
+            st = _state(t, sid, {"running", "failed-start", "error"})
+            c, rc, out = _exec(t, sid, f"test $(stat -c %s /dev/shm/rate) -eq $(({dirty_gb}*1024*1024*1024)) && echo resumed")
+            ms = (time.perf_counter() - t0) * 1000.0
+            if st == "running" and rc == 0 and "resumed" in out:
+                ok += 1
+                samples.append(round(ms, 1))
+            else:
+                errs.append(f"{sid} state={st} exec_rc={rc}")
+    finally:
+        for sid in ids:
+            t.req("DELETE", f"/v1/sandboxes/{sid}", timeout=60)
+    return {"n": trials, "verified": ok, "samples": sorted(samples), "errors": errs[:5],
+            "phases": {"total": {"p50": evalspec.q(samples, .5), "p90": evalspec.q(samples, .9),
+                                 "max": max(samples) if samples else None, "n": len(samples)}}}
+
+
 def run_scenario(t, name):
     if name in ("solo", "burst4", "hotgate", "churn"):
         return suite.scenario(t, name)
+    if name == "resume":
+        return resume_scenario(t)
     wait_idle(t)
     bg = None
     if name == "burst6":
@@ -153,9 +218,10 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
     check_spec(spec)
     t0 = time.time()
     scen = evalspec.PROFILES[profile]
-    if spec.get("binary"):
-        subprocess.run(["scp", "-q", "-i", twin.KEY, spec["binary"], f"{twin.HOSTS['epyc']}:/tmp/host-agent.cand"], check=True)
-        sh(f"sudo -n install -m755 /tmp/host-agent.cand {CAND_BIN} && rm -f /tmp/host-agent.cand")
+    for key, dest in (("binary", CAND_BIN), ("base_binary", BASE_BIN)):
+        if spec.get(key):
+            subprocess.run(["scp", "-q", "-i", twin.KEY, spec[key], f"{twin.HOSTS['epyc']}:/tmp/host-agent.up"], check=True)
+            sh(f"sudo -n install -m755 /tmp/host-agent.up {dest} && rm -f /tmp/host-agent.up")
     saved_cfg = {}
     if spec.get("app_config"):
         live = read_app_config(t)
@@ -185,8 +251,8 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
     finally:
         arm_on(t, "A", spec, saved_cfg)
         fresh_template(t, "restore")
-        sh(f"sudo -n rm -f {CAND_BIN}")
-    card = evalspec.score(rows, profile)
+        sh(f"sudo -n rm -f {CAND_BIN} {BASE_BIN}")
+    card = evalspec.score(rows, profile, evalspec.EXAM_VERSION)
     return publish(spec, card, md5s, blocks, time.time() - t0)
 
 
@@ -264,6 +330,7 @@ def main():
     im.add_argument("ledger")
     im.add_argument("--spec", required=True)
     im.add_argument("--profile", default="default")
+    im.add_argument("--exam", default=evalspec.EXAM_VERSION, choices=sorted(evalspec.EXAMS))
     sub.add_parser("rebuild")
     a = ap.parse_args()
     if a.cmd == "rebuild":
@@ -272,7 +339,7 @@ def main():
         spec = json.load(open(a.spec))
         rows = [json.loads(x) for x in open(a.ledger)]
         md5s = {r["arm"]: r.get("md5") for r in rows}
-        return publish(spec, evalspec.score(rows, a.profile), md5s, len({r["block"] for r in rows}), 0)
+        return publish(spec, evalspec.score(rows, a.profile, a.exam), md5s, len({r["block"] for r in rows}), 0)
     t = BenchTarget()
     if a.cmd == "rate":
         with open(LOCK, "w") as lock:

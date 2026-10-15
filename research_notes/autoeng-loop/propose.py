@@ -15,6 +15,8 @@ then gate it before it may spend bench time.
    test must FAIL on prod's code and PASS on the patch. A test that passes on
    both proves nothing about the change.
 4. Everything is appended to proposals.jsonl (the panel's proposals card).
+5. A patch that passes every gate is built (patched + base) on the bench CP and
+   queued for the eval (rate.py): the leaderboard rates it against its own base.
 """
 from __future__ import annotations
 
@@ -74,6 +76,28 @@ When done, reply with: (1) a 3-5 line summary of the change and why it is correc
 """
 
 
+def submit_to_eval(rec, h, a, rdir):
+    """A gated patch goes straight to the eval (rate.py's queue): build the patched
+    and the base host-agent where the gates ran, and queue a spec whose baseline is
+    that base, so the leaderboard scores the patch alone."""
+    cid = re.sub(r"[^a-z0-9._-]", "-", rec["id"].lower())[:64]
+    go = "export PATH=$PATH:/usr/local/go/bin CGO_ENABLED=0 GOFLAGS=-mod=mod GOTOOLCHAIN=local; "
+    rc, out = remote(f"{go} mkdir -p /root/cand/{cid} && cd {rdir}/hosts/host-agent && go build -o /root/cand/{cid}/host-agent ./cmd/host-agent "
+                     f"&& cd {rdir}/base-hosts/host-agent && go build -o /root/cand/{cid}/base ./cmd/host-agent && echo built", timeout=1800)
+    if rc or "built" not in out:
+        return f"build failed: {out[-300:]}"
+    spec = {"id": cid, "producer": f"codex {a.model} ({a.effort})", "ref": f"proposal {rec['id']}", "sha": rec.get("base"),
+            "binary": f"/root/cand/{cid}/host-agent", "base_binary": f"/root/cand/{cid}/base",
+            "env": h.get("env") or {}, "note": f"{h['id']}: {h['title']}"}
+    # The spec goes over stdin, never through a remote shell's quoting.
+    r = subprocess.run(["ssh", "-i", KEY, "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", CP,
+                        f"mkdir -p /var/lib/bench-suite/queue && cat > /var/lib/bench-suite/queue/$(date -u +%Y%m%dT%H%M%S)-{cid}.json "
+                        "&& cd /opt/bench-suite && python3 rate.py rebuild && echo queued"],
+                       input=json.dumps(spec) + "\n", capture_output=True, text=True, timeout=120)
+    out = r.stdout + r.stderr
+    return "queued" if "queued" in out else f"queue failed: {out[-300:]}"
+
+
 def changed_test_names(diff):
     return sorted(set(re.findall(r"^\+func (Test\w+)\(", diff, re.M)))
 
@@ -86,6 +110,7 @@ def main():
     ap.add_argument("--timeout", type=int, default=2400)
     ap.add_argument("--base-patch", help="a previous proposal's .diff to stack this one on (committed in the "
                                          "worktree first, so Codex's diff holds only the new change)")
+    ap.add_argument("--no-submit", action="store_true", help="gate only; do not queue a gated patch for the eval")
     a = ap.parse_args()
     hyps = {h["id"]: h for h in json.load(open(os.path.join(HERE, "hypotheses.json")))["hypotheses"]}
     h = hyps[a.hid]
@@ -95,9 +120,15 @@ def main():
     rec = {"id": pid, "hypothesis": h["id"], "title": h["title"], "ts": time.time(),
            "model": f"{a.model} ({a.effort})"}
 
-    rc, out = sh(["git", "-C", REPO, "worktree", "add", "--detach", wt, "origin/prod"])
+    # Sparse: Codex edits host code only, and a swarm runs several of these at once
+    # on a laptop with little disk to spare.
+    rc, out = sh(["git", "-C", REPO, "worktree", "add", "--no-checkout", "--detach", wt, "origin/prod"])
     if rc:
         sys.exit(f"worktree failed: {out}")
+    rc, out = sh(["git", "-C", wt, "sparse-checkout", "set", "hosts"])
+    rc2, out2 = sh(["git", "-C", wt, "checkout", "--detach", "origin/prod"])
+    if rc or rc2:
+        sys.exit(f"sparse checkout failed: {out} {out2}")
     base = sh(["git", "-C", wt, "rev-parse", "--short=12", "HEAD"])[1].strip()
     if a.base_patch:
         rc, out = sh(["git", "-C", wt, "apply", "--whitespace=nowarn", os.path.abspath(a.base_patch)])
@@ -183,6 +214,8 @@ def main():
     rec["gates"] = gates
     rec["verdict"] = "READY_FOR_BENCH" if gates and all(v == "ok" for v in gates.values()) else "REJECTED_AT_GATES"
     rec["patch"] = patch
+    if rec["verdict"] == "READY_FOR_BENCH" and not a.no_submit:
+        rec["submitted"] = submit_to_eval(rec, h, a, rdir)
     with open(os.path.join(HERE, "proposals.jsonl"), "a") as f:
         f.write(json.dumps(rec) + "\n")
     print(json.dumps({k: rec[k] for k in ("id", "verdict", "gates", "tests", "diff_stat")}, indent=1), flush=True)
