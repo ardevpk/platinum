@@ -34,7 +34,23 @@ Three parts, kept apart on purpose (FRAMEWORK.md §2: the loop cannot edit its o
 | **Candidates** (the contestants) | Anything that makes a change: an agent swarm, the Codex proposer, a human PR, a branch, a config. Each one is a host-agent binary plus env flags plus CP config, rated against a baseline. | `submit.sh`, `propose.py`, `swarm.py` |
 | **Runner + leaderboard** | Interleaves ABBA blocks of baseline vs candidate on the twin, scores them with the exam, and publishes `leaderboard.json`. The panel shows it as the EVAL LEADERBOARD card. | `rate.py`, `benchboard.py` |
 
-**What we optimize (exam-v2).** The time a prod user waits for a sandbox, weighted by how prod's requests arrive (24 h, 2026-10-14/15):
+**The statistics base layer (exam-v3, 2026-10-15).** See [stats-toolbox.md](stats-toolbox.md) for the cited research and an A/A replay of 126 prod-vs-prod ratings.
+
+| layer | method | measured |
+| --- | --- | --- |
+| Score | Hodges-Lehmann shift of log latency per ABBA block pair. Bursts count as one unit per burst; resume uses the host's own timing. | A/A score sd 0.97% → **0.217%** |
+| Uncertainty | 95% CI: the rating's pair variance pooled with the suite's A/A history (Qn scale, ν0 dof). A scenario without A/A history gets its own variance, with a 3% floor. | A/A CI covers 0 in **96.0%** |
+| Verdict | **WIN:** ≥1% and the whole CI faster. **FAIL:** a scenario >5% slower with its CI above 1. **INVALID:** a baseline failure or a drifted twin. | A/A: 126/126 NEUTRAL |
+| Twin time | Sequential early stop: O'Brien-Fleming looks per pair, non-binding futility, no early FAIL. | A/A **1.0** pairs; 2% faster 1.6; ≥3% ~1.0 (~1.6× ratings/day) |
+| Winner's curse | A WIN is **CONFIRMED** only after a fresh BAAB replication ≥3 h later. The reported speedup is precision-weighted across both stages. | — |
+| Stream FDR | A per-rating e-value (grid mixture). Replications are tested with **e-LOND** at 5%. Never e-BH on a growing board. | 200 null replications → 0 discoveries |
+| Regression watch | **CUSUM** in the suite: frozen reference, k=0.5σ, h=5σ, alongside the one-shot gate. | 0 false alarms; a sustained +1% solo is flagged in ~12 h |
+
+Still to build:
+- the power/allocation planner: units per scenario, Neyman allocation;
+- twin→prod calibration: an errors-in-variables fit of prod effect on twin effect over promoted PRs. The first points are #1566, #1571, #1588 and #1589 once they ship.
+
+**What we optimize (exam-v2/v3 weights).** The time a prod user waits for a sandbox, weighted by how prod's requests arrive (24 h, 2026-10-14/15):
 
 | scenario | weight | why |
 | --- | --- | --- |
