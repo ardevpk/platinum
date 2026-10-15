@@ -10,7 +10,9 @@ a human, a branch):
 
 `binary` is a host-agent built on the bench CP (submit.sh does that from a git
 ref); `env` goes into a systemd drop-in, and `app_config` into the bench CP's live
-config, both for arm B only. Arm A is prod's agent
+config, both for arm B only. `template_overlay` ({guest path: file on the CP},
+e.g. /sbin/pt-init and /usr/local/bin/invm-agent) is written into the twin's
+template for arm B, `base_template_overlay` for arm A: guest-side candidates. Arm A is prod's agent
 (/usr/local/bin/host-agent.orig) with nothing set, or, when the spec names a
 `base_binary`, the candidate's own base: then the score is the patch alone,
 not the patch plus whatever its base differs from prod by.
@@ -50,6 +52,7 @@ import twin  # noqa: E402
 STATE = os.environ.get("RATE_STATE", "/var/lib/bench-suite")
 LB_JSONL, LB_JSON = f"{STATE}/leaderboard.jsonl", f"{STATE}/leaderboard.json"
 QUEUE = f"{STATE}/queue"
+STATUS = f"{STATE}/rate-status.json"  # what the runner is doing right now (the panel's "now" line)
 LOCK = "/run/bench-twin.lock"
 TPL_FILE = "/var/platinum/data/templates/kortix-twin/rootfs.ext4"
 DROPIN = "/etc/systemd/system/platinum-host-agent.service.d/bench-arm.conf"
@@ -89,6 +92,10 @@ def check_spec(spec):
     for key in ("binary", "base_binary"):
         if spec.get(key) and not os.path.isfile(spec[key]):
             raise ValueError(f"{key} {spec[key]} not found on the bench CP")
+    for key in ("template_overlay", "base_template_overlay"):
+        for dst, src in (spec.get(key) or {}).items():
+            if not os.path.isfile(src):
+                raise ValueError(f"{key} {dst} <- {src} not found on the bench CP")
 
 
 def arm_on(t, arm, spec, saved_cfg):
@@ -112,15 +119,50 @@ def arm_on(t, arm, spec, saved_cfg):
     return sh("md5sum /usr/local/bin/host-agent | cut -c1-12").strip()
 
 
-def fresh_template(t, label):
+def apply_overlay(files):
+    """Write guest files into the twin's template rootfs (a guest-side candidate:
+    pt-init, invm-agent, …). The template is idle here (warm-ups done, no create in
+    flight), clones are reflinks so existing ones are untouched, and the next
+    create sees a new template identity, so the one-time template jobs (journal,
+    pre-grown variant) redo themselves. Returns {guest path: written sha matches}."""
+    import hashlib
+    sh("sudo -n rm -rf /tmp/ratetpl && mkdir -p /tmp/ratetpl")
+    want, cmds = {}, []
+    for i, (dst, src) in enumerate(sorted(files.items())):
+        if not re.match(r"^/[A-Za-z0-9._/-]+$", dst) or ".." in dst:
+            raise ValueError(f"bad overlay path {dst!r}")
+        want[dst] = hashlib.sha256(open(src, "rb").read()).hexdigest()
+        subprocess.run(["scp", "-q", "-i", twin.KEY, src, f"{twin.HOSTS['epyc']}:/tmp/ratetpl/f{i}"], check=True)
+        cmds.append(f"install -D -m 0755 /tmp/ratetpl/f{i} /mnt/ratetpl{dst}")
+    sh("sudo -n sh -c 'set -e; mkdir -p /mnt/ratetpl; mount -o loop " + TPL_FILE + " /mnt/ratetpl; "
+       + "; ".join(cmds) + "; sync; umount /mnt/ratetpl' && rm -rf /tmp/ratetpl", timeout=300)
+    got = {}
+    for dst, sha in want.items():
+        out = sh(f"sudo -n debugfs -R 'cat {dst}' {TPL_FILE} 2>/dev/null | sha256sum | cut -c1-64").strip()
+        got[dst] = out == sha
+    if not all(got.values()):
+        raise RuntimeError(f"template overlay did not land: {got}")
+    return got
+
+
+def fresh_template(t, label, overlay=None):
     sh(f"sudo -n sh -c 'rm -f {TPL_FILE} {TPL_FILE}.manifest-etag {TPL_FILE}.manifest-sha256 "
        f"{TPL_FILE}.prepared.tmp {TPL_FILE}.grown-* {TPL_FILE}.compact*'")
-    outs = []
-    for i in range(2):
-        w = one_task(t, suite.TPL, *suite.SHAPE, f"rate-{label}-warm{i}", hold_s=1.0, ready_timeout=240.0, retries=8)
-        outs.append(w.get("outcome"))
-        time.sleep(25 if i == 0 else 5)  # one-time template jobs (compaction, journal, variant) land after the first
-    return outs
+    outs, landed = [], None
+    w = one_task(t, suite.TPL, *suite.SHAPE, f"rate-{label}-warm0", hold_s=1.0, ready_timeout=240.0, retries=8)
+    outs.append(w.get("outcome"))
+    time.sleep(25)  # one-time template jobs (compaction, journal, variant) land after the first create
+    if overlay:
+        wait_idle(t)
+        landed = apply_overlay(overlay)
+        for i in (1, 2):  # the overlaid template's own one-time jobs
+            w = one_task(t, suite.TPL, *suite.SHAPE, f"rate-{label}-warmov{i}", hold_s=1.0, ready_timeout=240.0, retries=8)
+            outs.append(w.get("outcome"))
+            time.sleep(15)
+    w = one_task(t, suite.TPL, *suite.SHAPE, f"rate-{label}-warm1", hold_s=1.0, ready_timeout=240.0, retries=8)
+    outs.append(w.get("outcome"))
+    time.sleep(5)
+    return outs if overlay is None else {"warm": outs, "overlay": landed}
 
 
 def _state(t, sid, states, timeout=240, step=0.1):
@@ -214,9 +256,22 @@ def run_scenario(t, name):
     return out
 
 
+def status(**kw):
+    try:
+        tmp = STATUS + ".tmp"
+        json.dump({"ts": time.time(), **kw}, open(tmp, "w"))
+        os.replace(tmp, STATUS)
+        rebuild()
+    except Exception:
+        pass  # status is a convenience; a rating never fails on it
+
+
 def rate(t, spec, profile="default", blocks=4, ledger=None):
     check_spec(spec)
     t0 = time.time()
+    est = estimate_min(profile, blocks)
+    status(state="rating", id=spec["id"], producer=spec.get("producer"), profile=profile, blocks=blocks,
+           block=0, scenario="setup", started=t0, eta=t0 + est * 60)
     scen = evalspec.PROFILES[profile]
     for key, dest in (("binary", CAND_BIN), ("base_binary", BASE_BIN)):
         if spec.get(key):
@@ -234,9 +289,12 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
         with open(ledger, "a") as led:
             for i, arm in enumerate(order):
                 md5s[arm] = arm_on(t, arm, spec, saved_cfg)
-                warm = fresh_template(t, f"{spec['id']}-{arm}{i}")
+                overlay = spec.get("template_overlay") if arm == "B" else spec.get("base_template_overlay")
+                warm = fresh_template(t, f"{spec['id']}-{arm}{i}", overlay)
                 pf = suite.preflight(t)
                 for name in scen:
+                    status(state="rating", id=spec["id"], producer=spec.get("producer"), profile=profile, blocks=blocks,
+                           block=i + 1, arm=arm, scenario=name, started=t0, eta=t0 + est * 60)
                     res = run_scenario(t, name)
                     inv = res.get("invalid") or ("; ".join(pf["invalid"]) if pf.get("invalid") else None)
                     row = {"block": i, "arm": arm, "md5": md5s[arm], "scenario": name, "warm": warm,
@@ -253,7 +311,9 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
         fresh_template(t, "restore")
         sh(f"sudo -n rm -f {CAND_BIN} {BASE_BIN}")
     card = evalspec.score(rows, profile, evalspec.EXAM_VERSION)
-    return publish(spec, card, md5s, blocks, time.time() - t0)
+    entry = publish(spec, card, md5s, blocks, time.time() - t0)
+    status(state="idle", last=spec["id"], last_verdict=card["verdict"])
+    return entry
 
 
 def publish(spec, card, md5s, blocks, secs):
@@ -275,10 +335,31 @@ def rebuild():
     rank = {"WIN": 0, "NEUTRAL": 1, "FAIL": 2, "INVALID": 3}
     rows.sort(key=lambda r: (r.get("exam") != evalspec.EXAM_VERSION, rank.get(r.get("verdict"), 9), r.get("score") or 9))
     queued = [json.load(open(p)) for p in sorted(glob.glob(f"{QUEUE}/*.json"))]
+    try:
+        now_status = json.load(open(STATUS))
+    except Exception:
+        now_status = {"state": "idle"}
+    now = dt.datetime.now(dt.timezone.utc)
+    t_free = dt.datetime.fromtimestamp(now_status["eta"], dt.timezone.utc) if now_status.get("state") == "rating" else now
+    plan = []
+    for qd in queued:  # the queue's projected starts: each waits for a window that ends before a suite slot
+        if now_status.get("state") == "rating" and qd.get("id") == now_status.get("id"):
+            continue  # the one being rated right now (its spec leaves the queue when it finishes)
+        need = estimate_min(qd.get("profile", "default"), qd.get("blocks", 4))
+        start = max(t_free, now)
+        for _ in range(16):
+            slot = next_suite_slot(start)
+            if start + dt.timedelta(minutes=need + 5) <= slot:
+                break
+            start = slot + dt.timedelta(minutes=20)  # after that suite run
+        plan.append({"id": qd.get("id"), "start": start.timestamp(), "minutes": round(need)})
+        t_free = start + dt.timedelta(minutes=need)
     out = {"exam": evalspec.EXAM_VERSION, "weights": evalspec.WEIGHTS, "profiles": evalspec.PROFILES,
+           "now": now_status, "next_suite": next_suite_slot(now).timestamp(), "plan": plan,
            "gates": {"regression_tol": evalspec.REGRESSION_TOL, "regression_p": evalspec.REGRESSION_P,
                      "win_score": evalspec.WIN_SCORE, "win_p": evalspec.WIN_P},
-           "entries": rows, "queue": [{k: q.get(k) for k in ("id", "producer", "ref", "pr", "note")} for q in queued],
+           "entries": rows, "queue": [{k: q.get(k) for k in ("id", "producer", "ref", "pr", "note")} for q in queued
+                                      if not (now_status.get("state") == "rating" and q.get("id") == now_status.get("id"))],
            "updated": time.time()}
     tmp = LB_JSON + ".tmp"
     json.dump(out, open(tmp, "w"))

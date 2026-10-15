@@ -311,7 +311,11 @@ async function tick(){
  const scen=Object.keys(W);
  $('lb').innerHTML=`<div class=sub style="margin-bottom:6px"><b>${lb.exam||'exam'}</b> · objective = prod-weighted time a user waits for a sandbox, creates + resumes (${scen.map(s=>`${s} ${Math.round(100*W[s])}%`).join(' · ')}) · speedup = 1 − weighted geometric mean of candidate/prod p50 · `+
    `gates first: every create verified, no scenario &gt;${Math.round(100*(G.regression_tol||0.05))}% slower at p&lt;${G.regression_p||0.01} · WIN = ≥${Math.round(100*(1-(G.win_score||0.99)))}% faster with a scenario better at p&lt;${G.win_p||0.01} · ABBA blocks, fresh template each · submit: <code>sh submit.sh &lt;git-ref&gt; [FLAG=1]</code></div>`+
-   (lq.length?`<div class=sub style="margin-bottom:6px">queued: ${lq.map(q=>`<code>${q.id}</code> (${q.producer||'?'})`).join(', ')}</div>`:'')+
+   (()=>{const nw=lb.now||{},pl=lb.plan||[],tm=x=>x?new Date(x*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}):'?';
+     const cur=nw.state==='rating'?`<b>NOW</b> rating <code>${nw.id}</code> (${nw.producer||'?'}) · block ${nw.block}/${nw.blocks}${nw.arm?' arm '+nw.arm:''} · ${nw.scenario} · ETA ${tm(nw.eta)}`
+       :`<b>NOW</b> idle${nw.last?` · last rated <code>${nw.last}</code> → ${nw.last_verdict}`:''}`;
+     return `<div class=sub style="margin-bottom:6px">${cur} · next suite run ${tm(lb.next_suite)}`+
+       (pl.length?` · queue: ${pl.map(p=>`<code>${p.id}</code> starts ~${tm(p.start)} (${p.minutes} min)`).join(', ')}`:' · queue empty')+`</div>`;})()+
    (le.length?`<table><thead><tr><th>#</th><th>candidate</th><th>producer</th><th>verdict</th><th>prod-weighted speedup</th><th>tail (p90)</th>${scen.map(s=>`<th>${s}</th>`).join('')}<th>gates</th><th>when</th></tr></thead><tbody>`+
    le.map((e,i)=>{const ps=e.per_scenario||{};
      return `<tr><td>${i+1}</td><td><b>${e.id}</b>${e.pr?` <a href="https://github.com/kortix-ai/platinum/pull/${e.pr}" target=_blank>#${e.pr}</a>`:''}<div class=sub>${e.ref||''} ${e.sha?('<code>'+e.sha.slice(0,9)+'</code>'):''} ${Object.entries(e.env||{}).map(([k,v])=>k+'='+v).join(' ')}</div>${e.note?`<div class=sub>${e.note}</div>`:''}</td>`+
