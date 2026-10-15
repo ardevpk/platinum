@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import math
 import statistics
+from statistics import NormalDist
 
-EXAM_VERSION = "exam-v2"
+EXAM_VERSION = "exam-v3"
 
 # Load profiles. "default" is prod's shape; "max" is the stress exam (6-wide
 # bursts, twice the background stop/start rate) for candidates that claim
@@ -40,6 +41,16 @@ EXAMS = {
                     "max": {"churn2x": 0.45, "solo": 0.15, "burst6": 0.25, "hotgate": 0.15}},
     },
     "exam-v2": {  # + resume: the boot users wait for most
+        "profiles": {"default": ("resume", "solo", "burst4", "hotgate", "churn"),
+                     "max": ("resume", "solo", "burst6", "churn2x", "hotgate")},
+        "weights": {"default": {"resume": 0.45, "churn": 0.30, "solo": 0.12, "burst4": 0.08, "hotgate": 0.05},
+                    "max": {"resume": 0.35, "churn2x": 0.30, "solo": 0.10, "burst6": 0.15, "hotgate": 0.10}},
+    },
+    "exam-v3": {  # exam-v2's load and weights, scored right (stats-toolbox.md items 1-2):
+        # a Hodges-Lehmann shift of log latency per ABBA block pair, bursts as one unit
+        # per burst, resume timed on the host; the weighted score gets a confidence
+        # interval whose variance is pooled with the suite's own A/A history.
+        "method": "hl",
         "profiles": {"default": ("resume", "solo", "burst4", "hotgate", "churn"),
                      "max": ("resume", "solo", "burst6", "churn2x", "hotgate")},
         "weights": {"default": {"resume": 0.45, "churn": 0.30, "solo": 0.12, "burst4": 0.08, "hotgate": 0.05},
@@ -88,9 +99,12 @@ def q(v, p):
     return v[min(len(v) - 1, int(p * (len(v) - 1)))] if v else None
 
 
-def score(rows, profile="default", exam=EXAM_VERSION):
-    """rows: one per (block, arm, scenario) with samples, n, verified, invalid.
+def score(rows, profile="default", exam=EXAM_VERSION, suite_rows=None):
+    """rows: one per (block, arm, scenario) with samples/units, n, verified, invalid.
+    suite_rows: the 24/7 suite's ledger, the A/A noise reference (exam-v3+).
     Returns the scorecard: verdict, prod-weighted score, per-scenario detail, gates."""
+    if EXAMS[exam].get("method") == "hl":
+        return score_hl(rows, profile, exam, suite_rows)
     w = EXAMS[exam]["weights"][profile]
     per, gates = {}, []
     invalid = sorted({r["invalid"] for r in rows if r.get("invalid")})
@@ -128,3 +142,183 @@ def score(rows, profile="default", exam=EXAM_VERSION):
             "score": s, "speedup_pct": None if s is None else round(100 * (1 - s), 2),
             "tail_speedup_pct": None if tail is None else round(100 * (1 - tail), 2),
             "per_scenario": per, "gates": gates}
+
+
+# ───────────────────────── exam-v3: HL shift + A/A-calibrated interval ─────────────────────────
+#
+# Why (stats-toolbox.md §0, an A/A replay of 126 prod-vs-prod ratings): the v1/v2
+# score (ratio of pooled medians) has an A/A sd of 0.97 %, as large as the 1 % WIN
+# bar; burst4's pooled median sits on a 400 ms clone step and swings ±10 %; and a
+# pooled per-create Mann-Whitney rejects solo in 7 % of A/A ratings at p<0.01,
+# because the unit of independence is the block, not the create.
+
+RESUME_FLOOR = 0.03   # per-pair sd of a scenario with no A/A history yet (resume until the suite has some)
+BURSTS = ("burst4", "burst6")
+
+
+def units_of(row):
+    """The exam's unit list for one (block, scenario) row: stored units, else (old
+    ledgers) one burst stat per block for bursts, else the per-create samples."""
+    if row.get("units"):
+        return [u for u in row["units"] if u]
+    if row.get("scenario") in BURSTS and row.get("stat"):
+        return [row["stat"]]
+    return [u for u in (row.get("samples") or []) if u]
+
+
+def hl_log(a, b):
+    """Two-sample Hodges-Lehmann shift of log values: median{log b_j - log a_i}."""
+    la, lb = [math.log(x) for x in a if x > 0], [math.log(x) for x in b if x > 0]
+    if not la or not lb:
+        return None
+    return statistics.median(y - x for x in la for y in lb)
+
+
+def qn_scale(x):
+    """Rousseeuw-Croux Qn: a robust sd (normal-consistent), with small-n corrections."""
+    n = len(x)
+    if n < 2:
+        return 0.0
+    diffs = sorted(abs(a - b) for i, a in enumerate(x) for b in x[i + 1:])
+    h = n // 2 + 1
+    k = h * (h - 1) // 2
+    d = diffs[min(len(diffs) - 1, k - 1)]
+    small = {2: 0.399, 3: 0.994, 4: 0.512, 5: 0.844, 6: 0.611, 7: 0.857, 8: 0.669, 9: 0.872}
+    c = small.get(n, n / (n + 1.4) if n % 2 else n / (n + 3.8))
+    return 2.2219 * d * c
+
+
+def t_quantile(p, nu):
+    """Student-t quantile: exact for nu 1-2, Cornish-Fisher expansion above."""
+    if nu <= 0:
+        return float("inf")
+    if nu == 1:
+        return math.tan(math.pi * (p - 0.5))
+    if nu == 2:
+        return (2 * p - 1) / math.sqrt(2 * p * (1 - p))
+    z = NormalDist().inv_cdf(p)
+    return (z + (z ** 3 + z) / (4 * nu) + (5 * z ** 5 + 16 * z ** 3 + 3 * z) / (96 * nu ** 2)
+            + (3 * z ** 7 + 19 * z ** 5 + 17 * z ** 3 - 15 * z) / (384 * nu ** 3))
+
+
+def aa_pool(suite_rows, weights):
+    """The suite's own A/A history as a noise reference: consecutive valid runs of
+    prod code with one fingerprint, scored against each other the way a rating
+    scores a block pair. Returns sigma0/nu0 for the weighted log score, the same per
+    scenario, and the weighted scenarios with no history (whose variance must come
+    from the rating itself)."""
+    runs = [r for r in suite_rows if not r.get("invalid")]
+    if runs:
+        fp = lambda r: ((r.get("fingerprint") or {}).get("agent_md5"), (r.get("fingerprint") or {}).get("kernel"))
+        last = fp(runs[-1])
+        runs = [r for r in runs if fp(r) == last]
+    W = sum(weights.values())
+    pooled, per = [], {s: [] for s in weights}
+    for a, b in zip(runs, runs[1:]):
+        tot, any_s = 0.0, False
+        for s, w in weights.items():
+            ra, rb = (a.get("scenarios") or {}).get(s), (b.get("scenarios") or {}).get(s)
+            if not ra or not rb or ra.get("invalid") or rb.get("invalid"):
+                continue
+            h = hl_log(units_of({**ra, "scenario": s, "stat": (ra.get("stat") or {}).get("value")}),
+                       units_of({**rb, "scenario": s, "stat": (rb.get("stat") or {}).get("value")}))
+            if h is None:
+                continue
+            per[s].append(h)
+            tot += w * h
+            any_s = True
+        if any_s:
+            pooled.append(tot / W)
+    missing = [s for s, v in per.items() if len(v) < 3]
+    return {"sigma0": qn_scale(pooled), "nu0": max(0, len(pooled) - 1), "n_pairs": len(pooled),
+            "per_scenario": {s: {"sigma0": qn_scale(v), "nu0": max(0, len(v) - 1)} for s, v in per.items() if len(v) >= 3},
+            "missing": missing}
+
+
+def score_hl(rows, profile="default", exam=EXAM_VERSION, suite_rows=None):
+    w_all = EXAMS[exam]["weights"][profile]
+    present = {r["scenario"] for r in rows}
+    w = {s: v for s, v in w_all.items() if s in present}  # an older ledger is scored over what it measured
+    dropped = sorted(set(w_all) - set(w))
+    W = sum(w.values())
+    # The A/A reference is normalized by the SAME weights as this rating's score.
+    aa = aa_pool(suite_rows or [], w)
+    gates = []
+    invalid = sorted({r["invalid"] for r in rows if r.get("invalid")})
+    for r in rows:
+        if r.get("n") is not None and r.get("verified") is not None and r["verified"] < r["n"]:
+            msg = f"{r['scenario']} block {r['block']} arm {r['arm']}: {r['verified']}/{r['n']} verified"
+            (invalid if r["arm"] == "A" else gates).append(msg)
+    if invalid:
+        return {"exam": exam, "profile": profile, "verdict": "INVALID", "invalid": invalid, "gates": gates, "per_scenario": {}}
+    by = {(r["block"], r["scenario"]): r for r in rows}
+    arm = {r["block"]: r["arm"] for r in rows}
+    blocks = sorted(arm)
+    pairs = [(b0, b1) for b0, b1 in zip(blocks[0::2], blocks[1::2]) if {arm[b0], arm[b1]} == {"A", "B"}]
+    h = {s: [] for s in w}      # per scenario, one HL per pair
+    d = []                      # per pair, the weighted log score
+    for b0, b1 in pairs:
+        ba, bb = (b0, b1) if arm[b0] == "A" else (b1, b0)
+        tot, ok = 0.0, True
+        for s, ws in w.items():
+            ra, rb = by.get((ba, s)), by.get((bb, s))
+            x = hl_log(units_of(ra), units_of(rb)) if ra and rb else None
+            if x is None:
+                ok = False
+                continue
+            h[s].append(x)
+            tot += ws * x
+        if ok:
+            d.append(tot / W)
+    n_p = len(d)
+    if not n_p:
+        return {"exam": exam, "profile": profile, "verdict": "INVALID", "invalid": ["no complete A/B block pair"],
+                "gates": gates, "per_scenario": {}}
+    s_r2 = statistics.variance(d) if n_p > 1 else 0.0
+    nu0, sigma0 = aa["nu0"], aa["sigma0"]
+    # Scenarios the A/A pool lacks: their part of the pair variance comes from the
+    # rating itself, never below a conservative floor.
+    miss_var = sum((w[s] / W) ** 2 * max(statistics.variance(h[s]) if len(h[s]) > 1 else 0.0, RESUME_FLOOR ** 2)
+                   for s in aa.get("missing", []) if s in w)
+    nu = nu0 + n_p - 1
+    var = ((nu0 * sigma0 ** 2 + (n_p - 1) * s_r2) / nu if nu > 0 else s_r2) + miss_var
+    se = math.sqrt(var / n_p)
+    tq = t_quantile(0.975, max(nu, 1))
+    L = statistics.mean(d)
+    S, S_lo, S_hi = math.exp(L), math.exp(L - tq * se), math.exp(L + tq * se)
+    per = {}
+    for s in w:
+        if not h[s]:
+            continue
+        th = statistics.mean(h[s])
+        ps = aa.get("per_scenario", {}).get(s)
+        own = statistics.variance(h[s]) if len(h[s]) > 1 else 0.0
+        if ps:
+            nus = ps["nu0"] + len(h[s]) - 1
+            vs = (ps["nu0"] * ps["sigma0"] ** 2 + (len(h[s]) - 1) * own) / max(nus, 1)
+        else:
+            nus, vs = len(h[s]) - 1, max(own, RESUME_FLOOR ** 2)
+        ses = math.sqrt(vs / len(h[s]))
+        ts = t_quantile(0.975, max(nus, 1))
+        a_units = [u for b0, b1 in pairs for r in [by.get(((b0 if arm[b0] == "A" else b1), s))] if r for u in units_of(r)]
+        b_units = [u for b0, b1 in pairs for r in [by.get(((b1 if arm[b0] == "A" else b0), s))] if r for u in units_of(r)]
+        per[s] = {"ratio": math.exp(th), "ci": [math.exp(th - ts * ses), math.exp(th + ts * ses)],
+                  "base_p50": statistics.median(a_units) if a_units else None, "cand_p50": statistics.median(b_units) if b_units else None,
+                  "base_p90": q(a_units, .9), "cand_p90": q(b_units, .9), "n": [len(a_units), len(b_units)],
+                  "weight": w[s], "aa": bool(ps), "p": None}
+        if math.exp(th) > 1 + REGRESSION_TOL and th - ts * ses > 0:
+            gates.append(f"{s}: {100 * (math.exp(th) - 1):+.1f}% slower, 95% CI [{100 * (per[s]['ci'][0] - 1):+.1f}, {100 * (per[s]['ci'][1] - 1):+.1f}]%")
+    if gates:
+        verdict = "FAIL"
+    elif S_hi < 1 and S <= WIN_SCORE:
+        verdict = "WIN"
+    else:
+        verdict = "NEUTRAL"
+    # What this rating could certify (80 % power, one-sided 5 %): the MDE above the bar.
+    mde = 100 * ((1 - WIN_SCORE) + (NormalDist().inv_cdf(0.95) + NormalDist().inv_cdf(0.80)) * se)
+    return {"exam": exam, "profile": profile, "verdict": verdict, "score": S,
+            "speedup_pct": round(100 * (1 - S), 2), "ci_pct": [round(100 * (1 - S_hi), 2), round(100 * (1 - S_lo), 2)],
+            "tail_speedup_pct": None, "certifies_pct": round(mde, 2), "pairs": n_p, "per_scenario": per, "gates": gates,
+            "scenarios_not_measured": dropped,
+            "noise": {"pair_sd_pct": round(100 * math.sqrt(var), 3), "aa_sigma0_pct": round(100 * sigma0, 3), "aa_nu0": nu0,
+                      "own_sd_pct": round(100 * math.sqrt(s_r2), 3) if n_p > 1 else None, "missing_from_aa": aa.get("missing", [])}}

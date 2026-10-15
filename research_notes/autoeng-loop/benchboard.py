@@ -327,8 +327,8 @@ async function tick(){
  const pct=v=>v==null?'—':`<span style="color:${v>0?'var(--grn)':v<0?'var(--red)':'inherit'}">${v>0?'+':''}${v.toFixed(1)}%</span>`;
  const VC={WIN:'ok',NEUTRAL:'',FAIL:'',INVALID:''};
  const scen=Object.keys(W);
- $('lb').innerHTML=`<div class=sub style="margin-bottom:6px"><b>${lb.exam||'exam'}</b> · objective = prod-weighted time a user waits for a sandbox, creates + resumes (${scen.map(s=>`${s} ${Math.round(100*W[s])}%`).join(' · ')}) · speedup = 1 − weighted geometric mean of candidate/prod p50 · `+
-   `gates first: every create verified, no scenario &gt;${Math.round(100*(G.regression_tol||0.05))}% slower at p&lt;${G.regression_p||0.01} · WIN = ≥${Math.round(100*(1-(G.win_score||0.99)))}% faster with a scenario better at p&lt;${G.win_p||0.01} · ABBA blocks, fresh template each · submit: <code>sh submit.sh &lt;git-ref&gt; [FLAG=1]</code></div>`+
+ $('lb').innerHTML=`<div class=sub style="margin-bottom:6px"><b>${lb.exam||'exam'}</b> · objective = prod-weighted time a user waits for a sandbox, creates + resumes (${scen.map(s=>`${s} ${Math.round(100*W[s])}%`).join(' · ')}) · speedup = ${lb.exam==='exam-v3'||(lb.exam||'')>'exam-v3'?'weighted Hodges-Lehmann shift of log latency per ABBA block pair, 95% CI pooled with the suite\'s own A/A history':'1 − weighted geometric mean of candidate/prod p50'} · `+
+   `gates first: every create verified, no scenario &gt;${Math.round(100*(G.regression_tol||0.05))}% slower with its CI above 1 · WIN = ≥${Math.round(100*(1-(G.win_score||0.99)))}% faster AND the whole 95% CI faster · ABBA blocks, fresh template each · submit: <code>pae submit &lt;git-ref&gt; [FLAG=1]</code></div>`+
    (()=>{const nw=lb.now||{},pl=lb.plan||[],tm=x=>x?new Date(x*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}):'?';
      const cur=nw.state==='rating'?`<b>NOW</b> rating <code>${nw.id}</code> (${nw.producer||'?'}) · block ${nw.block}/${nw.blocks}${nw.arm?' arm '+nw.arm:''} · ${nw.scenario} · ETA ${tm(nw.eta)}`
        :`<b>NOW</b> idle${nw.last?` · last rated <code>${nw.last}</code> → ${nw.last_verdict}`:''}`;
@@ -338,9 +338,10 @@ async function tick(){
    le.map((e,i)=>{const ps=e.per_scenario||{};
      return `<tr><td>${i+1}</td><td><b>${e.id}</b>${e.pr?` <a href="https://github.com/kortix-ai/platinum/pull/${e.pr}" target=_blank>#${e.pr}</a>`:''}<div class=sub>${e.ref||''} ${e.sha?('<code>'+e.sha.slice(0,9)+'</code>'):''} ${Object.entries(e.env||{}).map(([k,v])=>k+'='+v).join(' ')}</div>${e.note?`<div class=sub>${e.note}</div>`:''}</td>`+
      `<td>${e.producer||'—'}</td><td><span class="chip ${VC[e.verdict]||''}" ${e.exam!==lb.exam?'title="older exam version"':''}>${e.verdict}${e.exam!==lb.exam?' ('+e.exam+')':''}</span></td>`+
-     `<td style="font-size:15px"><b>${pct(e.speedup_pct)}</b></td><td>${pct(e.tail_speedup_pct)}</td>`+
+     `<td style="font-size:15px"><b>${pct(e.speedup_pct)}</b>${e.ci_pct?`<div class=sub>95% CI ${e.ci_pct[0].toFixed(1)}…${e.ci_pct[1].toFixed(1)}%</div>`:''}${e.certifies_pct!=null?`<div class=sub>certifies ≥${e.certifies_pct}%</div>`:''}</td><td>${pct(e.tail_speedup_pct)}</td>`+
      scen.map(s=>{const x=ps[s];if(!x)return '<td>—</td>';const dlt=100*(1-x.ratio);
-       return `<td title="prod p50 ${Math.round(x.base_p50)} → ${Math.round(x.cand_p50)} ms · p90 ${Math.round(x.base_p90)} → ${Math.round(x.cand_p90)} · n ${x.n.join('/')}">${pct(dlt)}<div class=sub>${Math.round(x.base_p50)}→${Math.round(x.cand_p50)} ms · p=${x.p.toPrecision(2)}</div></td>`;}).join('')+
+       const stat=x.ci?`CI ${(100*(1-x.ci[1])).toFixed(1)}…${(100*(1-x.ci[0])).toFixed(1)}%${x.aa?'':' (no A/A yet)'}`:(x.p!=null?`p=${x.p.toPrecision(2)}`:'');
+       return `<td title="prod p50 ${Math.round(x.base_p50)} → ${Math.round(x.cand_p50)} ms · p90 ${Math.round(x.base_p90)} → ${Math.round(x.cand_p90)} · n ${x.n.join('/')}">${pct(dlt)}<div class=sub>${Math.round(x.base_p50)}→${Math.round(x.cand_p50)} ms · ${stat}</div></td>`;}).join('')+
      `<td>${(e.gates||[]).length?e.gates.map(g=>`<span class=chip title="${g.replace(/"/g,'&quot;')}">gate</span>`).join(''):(e.invalid||[]).length?`<span class=chip title="${e.invalid.join('; ').replace(/"/g,'&quot;')}">twin drift</span>`:'<span class="chip ok">all green</span>'}</td>`+
      `<td>${e.ts?new Date(e.ts*1000).toLocaleString():'—'}<div class=sub>${e.blocks||'?'} blocks · ${e.duration_min||'?'} min</div></td></tr>`;}).join('')+`</tbody></table>`
    :'<span class=sub>no candidate rated yet</span>');

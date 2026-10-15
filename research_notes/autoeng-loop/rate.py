@@ -51,6 +51,14 @@ import twin  # noqa: E402
 
 STATE = os.environ.get("RATE_STATE", "/var/lib/bench-suite")
 LB_JSONL, LB_JSON = f"{STATE}/leaderboard.jsonl", f"{STATE}/leaderboard.json"
+SUITE_LEDGER = os.environ.get("SUITE_LEDGER", f"{STATE}/suite.jsonl")
+
+
+def suite_rows():
+    try:
+        return [json.loads(x) for x in open(SUITE_LEDGER) if x.strip()]
+    except OSError:
+        return []
 QUEUE = f"{STATE}/queue"
 STATUS = f"{STATE}/rate-status.json"  # what the runner is doing right now (the panel's "now" line)
 LOCK = "/run/bench-twin.lock"
@@ -165,69 +173,9 @@ def fresh_template(t, label, overlay=None):
     return outs if overlay is None else {"warm": outs, "overlay": landed}
 
 
-def _state(t, sid, states, timeout=240, step=0.1):
-    end = time.time() + timeout
-    while time.time() < end:
-        c, b, _ = t.req("GET", f"/v1/sandboxes/{sid}", timeout=15)
-        if c == 200 and isinstance(b, dict) and b.get("state") in states:
-            return b.get("state")
-        time.sleep(step)
-    return None
-
-
-def _exec(t, sid, cmd, timeout_ms=60000):
-    c, ex, _ = t.req("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": cmd, "timeout_ms": timeout_ms}, timeout=timeout_ms / 1000 + 20)
-    out = (ex.get("result") or ex) if isinstance(ex, dict) else {}
-    return c, out.get("exit_code"), str(out.get("stdout") or "")
-
-
-def resume_scenario(t, trials=8, pool=4, dirty_gb=2):
-    """What a user waits for when a stopped sandbox comes back: POST /start until
-    the guest answers an exec. Each guest holds dirty_gb of random data in RAM, so
-    its stop snapshot carries real bytes (prod's run ~3 GB); the exec checks those
-    bytes came back, which a cold boot cannot fake."""
-    wait_idle(t)
-    ids = []
-    for _ in range(pool):
-        c, b, _ = t.req("POST", "/v1/sandboxes", {"template": suite.TPL, "cpu": suite.SHAPE[0], "ram_mb": suite.SHAPE[1],
-                                                  "disk_gb": suite.SHAPE[2], "metadata": {"bench_run": "rate-resume-pool"}}, timeout=90)
-        if isinstance(b, dict) and b.get("id"):
-            ids.append(b["id"])
-    samples, ok, errs = [], 0, []
-    try:
-        for sid in ids:
-            _state(t, sid, {"running"}, step=1.0)
-            _exec(t, sid, f"head -c {dirty_gb}G /dev/urandom > /dev/shm/rate && sync && echo ok", 180000)
-        for k in range(trials):
-            sid = ids[k % len(ids)]
-            t.req("POST", f"/v1/sandboxes/{sid}/stop", {}, timeout=120)
-            if _state(t, sid, {"stopped"}, step=0.5) != "stopped":
-                errs.append(f"{sid} did not stop")
-                continue
-            time.sleep(1.0)
-            t0 = time.perf_counter()
-            t.req("POST", f"/v1/sandboxes/{sid}/start", {}, timeout=120)
-            st = _state(t, sid, {"running", "failed-start", "error"})
-            c, rc, out = _exec(t, sid, f"test $(stat -c %s /dev/shm/rate) -eq $(({dirty_gb}*1024*1024*1024)) && echo resumed")
-            ms = (time.perf_counter() - t0) * 1000.0
-            if st == "running" and rc == 0 and "resumed" in out:
-                ok += 1
-                samples.append(round(ms, 1))
-            else:
-                errs.append(f"{sid} state={st} exec_rc={rc}")
-    finally:
-        for sid in ids:
-            t.req("DELETE", f"/v1/sandboxes/{sid}", timeout=60)
-    return {"n": trials, "verified": ok, "samples": sorted(samples), "errors": errs[:5],
-            "phases": {"total": {"p50": evalspec.q(samples, .5), "p90": evalspec.q(samples, .9),
-                                 "max": max(samples) if samples else None, "n": len(samples)}}}
-
-
 def run_scenario(t, name):
-    if name in ("solo", "burst4", "hotgate", "churn"):
+    if name in ("solo", "burst4", "hotgate", "churn", "resume"):
         return suite.scenario(t, name)
-    if name == "resume":
-        return resume_scenario(t)
     wait_idle(t)
     bg = None
     if name == "burst6":
@@ -251,6 +199,9 @@ def run_scenario(t, name):
            "samples": p["_total_samples"], "bg": getattr(bg, "ops", None)}
     if max(n for _, n in plan) > 1:
         out["stat"] = {"name": "burst_mean_p50", "value": suite.burst_stat(recs, p["_per"])}
+        out["units"] = suite.burst_units(recs, p["_per"])
+    else:
+        out["units"] = p["_total_samples"]
     if p["total"]["n"] < verified:
         out["invalid"] = f"{verified - p['total']['n']}/{verified} verified creates not on the twin"
     return out
@@ -299,6 +250,7 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
                     inv = res.get("invalid") or ("; ".join(pf["invalid"]) if pf.get("invalid") else None)
                     row = {"block": i, "arm": arm, "md5": md5s[arm], "scenario": name, "warm": warm,
                            "n": res.get("n"), "verified": res.get("verified"), "samples": res.get("samples") or [],
+                           "units": res.get("units"), "client_samples": res.get("client_samples"),
                            "stat": (res.get("stat") or {}).get("value") or res["phases"]["total"]["p50"],
                            "phases": res.get("phases"), "invalid": inv, "bg": res.get("bg")}
                     rows.append(row)
@@ -310,7 +262,7 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
         arm_on(t, "A", spec, saved_cfg)
         fresh_template(t, "restore")
         sh(f"sudo -n rm -f {CAND_BIN} {BASE_BIN}")
-    card = evalspec.score(rows, profile, evalspec.EXAM_VERSION)
+    card = evalspec.score(rows, profile, evalspec.EXAM_VERSION, suite_rows())
     entry = publish(spec, card, md5s, blocks, time.time() - t0)
     status(state="idle", last=spec["id"], last_verdict=card["verdict"])
     return entry
@@ -326,12 +278,16 @@ def publish(spec, card, md5s, blocks, secs):
         f.write(json.dumps(entry) + "\n")
     rebuild()
     print(f"[rate {spec['id']}] {card['verdict']} prod-weighted speedup {card.get('speedup_pct')}% "
-          f"tail {card.get('tail_speedup_pct')}% gates {card.get('gates')}", flush=True)
+          f"CI {card.get('ci_pct')} certifies {card.get('certifies_pct')}% gates {card.get('gates')}", flush=True)
     return entry
 
 
 def rebuild():
     rows = [json.loads(x) for x in open(LB_JSONL)] if os.path.exists(LB_JSONL) else []
+    latest = {}
+    for r in rows:  # a re-score under the same exam replaces the older row
+        latest[(r.get("id"), r.get("exam"))] = r
+    rows = list(latest.values())
     rank = {"WIN": 0, "NEUTRAL": 1, "FAIL": 2, "INVALID": 3}
     rows.sort(key=lambda r: (r.get("exam") != evalspec.EXAM_VERSION, rank.get(r.get("verdict"), 9), r.get("score") or 9))
     queued = [json.load(open(p)) for p in sorted(glob.glob(f"{QUEUE}/*.json"))]
@@ -420,7 +376,7 @@ def main():
         spec = json.load(open(a.spec))
         rows = [json.loads(x) for x in open(a.ledger)]
         md5s = {r["arm"]: r.get("md5") for r in rows}
-        return publish(spec, evalspec.score(rows, a.profile, a.exam), md5s, len({r["block"] for r in rows}), 0)
+        return publish(spec, evalspec.score(rows, a.profile, a.exam, suite_rows()), md5s, len({r["block"] for r in rows}), 0)
     t = BenchTarget()
     if a.cmd == "rate":
         with open(LOCK, "w") as lock:

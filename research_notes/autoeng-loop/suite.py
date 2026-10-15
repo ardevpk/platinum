@@ -37,6 +37,7 @@ import concurrent.futures as cf
 import hashlib
 import json
 import os
+import re
 import statistics
 import sys
 import threading
@@ -107,6 +108,92 @@ def burst_stat(recs, per):
     return round(statistics.median(means), 1) if means else None
 
 
+def burst_units(recs, per):
+    """One value per burst: the mean host total of its creates (stats-toolbox F3)."""
+    by = {}
+    for r in recs:
+        tot = per.get(r.get("id") or "", {}).get("total")
+        if tot is not None:
+            by.setdefault(r["burst"], []).append(tot)
+    return [round(statistics.mean(v), 1) for _, v in sorted(by.items()) if v]
+
+
+def _state(t, sid, states, timeout=240, step=0.1):
+    end = time.time() + timeout
+    while time.time() < end:
+        c, b, _ = t.req("GET", f"/v1/sandboxes/{sid}", timeout=15)
+        if c == 200 and isinstance(b, dict) and b.get("state") in states:
+            return b.get("state")
+        time.sleep(step)
+    return None
+
+
+def _exec(t, sid, cmd, timeout_ms=60000):
+    c, ex, _ = t.req("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": cmd, "timeout_ms": timeout_ms}, timeout=timeout_ms / 1000 + 20)
+    out = (ex.get("result") or ex) if isinstance(ex, dict) else {}
+    return c, out.get("exit_code"), str(out.get("stdout") or "")
+
+
+RESUMED = re.compile(r"^(\d+\.\d+) .*sandbox (sbx_\w+) resumed from stop-snap in (\d+)ms")
+
+
+def resume_scenario(t, trials=8, pool=4, dirty_gb=2):
+    """What a user waits for when a stopped sandbox comes back. Each guest holds
+    dirty_gb of random data in RAM (prod's stop snapshots run ~3 GB), so its
+    snapshot carries real bytes; the exec after each start checks those bytes came
+    back, which a cold boot cannot fake. The unit is the host's own "resumed from
+    stop-snap in N ms" (stats-toolbox F7: a client poll quantizes at its interval);
+    the client-observed start -> exec time is kept as client_samples."""
+    wait_idle(t)
+    ids = []
+    for _ in range(pool):
+        c, b, _ = t.req("POST", "/v1/sandboxes", {"template": TPL, "cpu": SHAPE[0], "ram_mb": SHAPE[1], "disk_gb": SHAPE[2],
+                                                  "metadata": {"bench_run": "suite-resume-pool"}}, timeout=90)
+        if isinstance(b, dict) and b.get("id"):
+            ids.append(b["id"])
+    since = twin.ssh("epyc", "date '+%Y-%m-%d %H:%M:%S'").strip()
+    client, starts, ok, errs = [], [], 0, []
+    try:
+        for sid in ids:
+            _state(t, sid, {"running"}, step=1.0)
+            _exec(t, sid, f"head -c {dirty_gb}G /dev/urandom > /dev/shm/suite && sync && echo ok", 180000)
+        for k in range(trials):
+            sid = ids[k % len(ids)]
+            t.req("POST", f"/v1/sandboxes/{sid}/stop", {}, timeout=120)
+            if _state(t, sid, {"stopped"}, step=0.5) != "stopped":
+                errs.append(f"{sid} did not stop")
+                continue
+            time.sleep(1.0)
+            t0w, t0 = time.time(), time.perf_counter()
+            t.req("POST", f"/v1/sandboxes/{sid}/start", {}, timeout=120)
+            st = _state(t, sid, {"running", "failed-start", "error"})
+            c, rc, out = _exec(t, sid, f"test $(stat -c %s /dev/shm/suite) -eq $(({dirty_gb}*1024*1024*1024)) && echo resumed")
+            ms = (time.perf_counter() - t0) * 1000.0
+            if st == "running" and rc == 0 and "resumed" in out:
+                ok += 1
+                client.append(round(ms, 1))
+                starts.append((sid, t0w))
+            else:
+                errs.append(f"{sid} state={st} exec_rc={rc}")
+    finally:
+        for sid in ids:
+            t.req("DELETE", f"/v1/sandboxes/{sid}", timeout=60)
+    lines = twin.ssh("epyc", f"sudo -n journalctl -u platinum-host-agent --since '{since}' --no-pager -o short-unix | grep 'resumed from stop-snap in'")
+    seen = [(float(m.group(1)), m.group(2), int(m.group(3))) for m in (RESUMED.search(x) for x in lines.splitlines()) if m]
+    host, used = [], set()
+    for sid, tw in starts:  # each verified start -> the first resume line of that sandbox after it
+        hit = next((i for i, (ts, s2, _) in enumerate(seen) if s2 == sid and ts >= tw - 2 and i not in used), None)
+        if hit is not None:
+            used.add(hit)
+            host.append(seen[hit][2])
+    out = {"n": trials, "verified": ok, "samples": sorted(host), "units": host, "client_samples": sorted(client),
+           "errors": errs[:5], "phases": {"total": {"p50": q(host, .5), "p90": q(host, .9),
+                                                    "max": max(host) if host else None, "n": len(host)}}}
+    if len(host) < ok:
+        out["invalid"] = f"{ok - len(host)}/{ok} verified resumes without a host resume line"
+    return out
+
+
 def scenario(t, name):
     wait_idle(t)
     since = twin.ssh("epyc", "date '+%Y-%m-%d %H:%M:%S'").strip()
@@ -117,6 +204,8 @@ def scenario(t, name):
         plan = [(i * 30.0, 4) for i in range(3)]
     elif name == "hotgate":
         return hotgate(t)
+    elif name == "resume":
+        return resume_scenario(t)
     elif name == "churn":
         bg = twin.Churn(t, TPL, SHAPE, pool=4, stops_per_min=6.0)
         bg.start()
@@ -138,6 +227,9 @@ def scenario(t, name):
            "phase_samples": p["_phase_samples"], "bg": getattr(bg, "ops", None)}
     if max(n for _, n in plan) > 1:
         out["stat"] = {"name": "burst_mean_p50", "value": burst_stat(recs, p["_per"])}
+        out["units"] = burst_units(recs, p["_per"])  # the exam's unit for a burst: one burst mean
+    else:
+        out["units"] = p["_total_samples"]
     if p["total"]["n"] < verified:  # a create the twin never logged ran somewhere else
         out["invalid"] = f"{verified - p['total']['n']}/{verified} verified creates not on the twin"
     return out
@@ -181,7 +273,8 @@ def hotgate(t, trials=6, pool=4):
     ph = {p: {"p50": None, "p90": None, "max": None, "n": 0} for p in PHASES}
     ph["total"] = {"p50": q(tots, .5), "p90": q(tots, .9), "max": max(tots) if tots else None, "n": len(tots)}
     ph["materialize"] = {"p50": q(mats, .5), "p90": q(mats, .9), "max": max(mats) if mats else None, "n": len(mats)}
-    out = {"n": trials, "verified": ok, "ready_p50": None, "phases": ph, "samples": sorted(tots), "bg": {"armed": len(armed)}}
+    out = {"n": trials, "verified": ok, "ready_p50": None, "phases": ph, "samples": sorted(tots), "units": tots,
+           "bg": {"armed": len(armed)}}
     if len(tots) < ok:
         out["invalid"] = f"{ok - len(tots)}/{ok} verified creates not on the twin"
     return out
@@ -289,7 +382,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ledger", default=os.environ.get("SUITE_LEDGER", "suite.jsonl"))
     ap.add_argument("--out", default=os.environ.get("SUITE_OUT", "suite-latest.json"))
-    ap.add_argument("--only", default="solo,burst4,hotgate,churn")
+    ap.add_argument("--only", default="solo,burst4,hotgate,churn,resume")
     a = ap.parse_args()
     t = BenchTarget()
     history = []
