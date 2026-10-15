@@ -234,8 +234,9 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
         # Restore to the live value, or the registry default when the key was never set.
         saved_cfg = {k: (live.get(k) or {}).get("value", (live.get(k) or {}).get("default")) for k in spec["app_config"]}
     ledger = ledger or f"{STATE}/rate-{spec['id']}.jsonl"
-    rows, md5s = [], {}
+    rows, md5s, looks = [], {}, []
     order = ("A", "B", "B", "A", "A", "B", "B", "A")[:blocks]
+    K = blocks // 2  # planned looks: one per ABBA block pair
     try:
         with open(ledger, "a") as led:
             for i, arm in enumerate(order):
@@ -258,12 +259,21 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
                     led.flush()
                     print(f"[rate {spec['id']}] block {i} {arm} {name:8s} {row['verified']}/{row['n']} stat {row['stat']}"
                           f"{' INVALID ' + inv if inv else ''}", flush=True)
+                if i % 2 == 1 and evalspec.EXAMS[evalspec.EXAM_VERSION].get("method") == "hl" and not spec.get("no_early_stop"):
+                    look = evalspec.interim(evalspec.score(rows, profile, evalspec.EXAM_VERSION, suite_rows()), (i + 1) // 2, K)
+                    looks.append(look)
+                    print(f"[rate {spec['id']}] look {look}", flush=True)
+                    if look["decision"].startswith("STOP"):
+                        break
     finally:
         arm_on(t, "A", spec, saved_cfg)
         fresh_template(t, "restore")
         sh(f"sudo -n rm -f {CAND_BIN} {BASE_BIN}")
     card = evalspec.score(rows, profile, evalspec.EXAM_VERSION, suite_rows())
-    entry = publish(spec, card, md5s, blocks, time.time() - t0)
+    if looks:
+        card["sequential"] = {"looks": looks, "planned_pairs": K, "pairs_run": len({r["block"] for r in rows}) // 2,
+                              "stopped": looks[-1]["decision"] if looks[-1]["decision"].startswith("STOP") else None}
+    entry = publish(spec, card, md5s, len({r["block"] for r in rows}), time.time() - t0)
     status(state="idle", last=spec["id"], last_verdict=card["verdict"])
     return entry
 

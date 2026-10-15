@@ -316,9 +316,38 @@ def score_hl(rows, profile="default", exam=EXAM_VERSION, suite_rows=None):
         verdict = "NEUTRAL"
     # What this rating could certify (80 % power, one-sided 5 %): the MDE above the bar.
     mde = 100 * ((1 - WIN_SCORE) + (NormalDist().inv_cdf(0.95) + NormalDist().inv_cdf(0.80)) * se)
-    return {"exam": exam, "profile": profile, "verdict": verdict, "score": S,
+    return {"exam": exam, "profile": profile, "verdict": verdict, "score": S, "log_score": L, "se": se,
             "speedup_pct": round(100 * (1 - S), 2), "ci_pct": [round(100 * (1 - S_hi), 2), round(100 * (1 - S_lo), 2)],
             "tail_speedup_pct": None, "certifies_pct": round(mde, 2), "pairs": n_p, "per_scenario": per, "gates": gates,
             "scenarios_not_measured": dropped,
             "noise": {"pair_sd_pct": round(100 * math.sqrt(var), 3), "aa_sigma0_pct": round(100 * sigma0, 3), "aa_nu0": nu0,
                       "own_sd_pct": round(100 * math.sqrt(s_r2), 3) if n_p > 1 else None, "missing_from_aa": aa.get("missing", [])}}
+
+
+# ───────────────────────── sequential early stop (stats-toolbox.md item 3) ─────────────────────────
+# A rating looks after each ABBA block pair. O'Brien-Fleming boundaries over K
+# planned looks, one-sided alpha 0.05 on "faster than the WIN bar":
+#   z_k = (speedup above the bar) / se_k,  WIN early when z_k >= c * sqrt(K / k)
+# (c: 1.645, 1.68, 1.71, 1.73 for K = 1..4). Non-binding futility: stop as NEUTRAL
+# when z_k <= 0 before the last look (the observed speedup is not even above the
+# bar). A broken baseline stops at once (INVALID). FAIL is decided only at the end:
+# peeking for harm would need its own spending. Simulated (sigma_pair 0.57 %):
+# ~1.2 pairs per rating on a mixed stream instead of 2, i.e. ~1.6x ratings/day.
+OBF_C = {1: 1.645, 2: 1.68, 3: 1.71, 4: 1.73}
+
+
+def interim(card, k, K):
+    """Decision after look k of K planned (each look = one more ABBA pair)."""
+    if card.get("verdict") == "INVALID":
+        return {"decision": "STOP_INVALID", "k": k, "K": K}
+    if card.get("se") is None or k >= K:
+        return {"decision": "CONTINUE" if k < K else "FINAL", "k": k, "K": K}
+    z = (-card["log_score"] - math.log(1 / WIN_SCORE)) / card["se"] if card["se"] > 0 else 0.0
+    bound = OBF_C.get(K, 1.75) * math.sqrt(K / k)
+    if card.get("gates"):
+        return {"decision": "CONTINUE", "k": k, "K": K, "z": round(z, 2), "bound": round(bound, 2)}
+    if z >= bound:
+        return {"decision": "STOP_WIN", "k": k, "K": K, "z": round(z, 2), "bound": round(bound, 2)}
+    if z <= 0:
+        return {"decision": "STOP_FUTILE", "k": k, "K": K, "z": round(z, 2), "bound": round(bound, 2)}
+    return {"decision": "CONTINUE", "k": k, "K": K, "z": round(z, 2), "bound": round(bound, 2)}
