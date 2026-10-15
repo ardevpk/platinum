@@ -356,7 +356,8 @@ def rebuild():
     rows = [r for r in rows if not r.get("confirm_of")] + [r for r in rows if r.get("confirm_of")]
     rank = {"WIN": 0, "NEUTRAL": 1, "FAIL": 2, "INVALID": 3}
     rows.sort(key=lambda r: (r.get("exam") != evalspec.EXAM_VERSION, rank.get(r.get("verdict"), 9), r.get("score") or 9))
-    queued = [json.load(open(p)) for p in sorted(glob.glob(f"{QUEUE}/*.json"))]
+    queued = sorted((json.load(open(p)) | {"_f": os.path.basename(p)} for p in glob.glob(f"{QUEUE}/*.json")),
+                    key=lambda q: (q.get("priority", 5), q["_f"]))
     try:
         now_status = json.load(open(STATUS))
     except Exception:
@@ -367,15 +368,16 @@ def rebuild():
     for qd in queued:  # the queue's projected starts: each waits for a window that ends before a suite slot
         if now_status.get("state") == "rating" and qd.get("id") == now_status.get("id"):
             continue  # the one being rated right now (its spec leaves the queue when it finishes)
-        need = estimate_min(qd.get("profile", "default"), qd.get("blocks", 4))
+        need_pair = estimate_min(qd.get("profile", "default"), 2)
+        expect = need_pair * 1.3  # sequential stop: ~1.3 pairs on a mixed stream
         start = max(t_free, now, dt.datetime.fromtimestamp(qd.get("not_before") or 0, dt.timezone.utc))
         for _ in range(16):
             slot = next_suite_slot(start)
-            if start + dt.timedelta(minutes=need + 5) <= slot:
+            if start + dt.timedelta(minutes=need_pair + 5) <= slot:
                 break
-            start = slot + dt.timedelta(minutes=20)  # after that suite run
-        plan.append({"id": qd.get("id"), "start": start.timestamp(), "minutes": round(need)})
-        t_free = start + dt.timedelta(minutes=need)
+            start = slot + dt.timedelta(minutes=30)  # after that suite run
+        plan.append({"id": qd.get("id"), "start": start.timestamp(), "minutes": round(expect)})
+        t_free = start + dt.timedelta(minutes=expect)
     out = {"exam": evalspec.EXAM_VERSION, "weights": evalspec.WEIGHTS, "profiles": evalspec.PROFILES,
            "now": now_status, "next_suite": next_suite_slot(now).timestamp(), "plan": plan,
            "power": _power(),
@@ -393,12 +395,19 @@ def queue_once(t, force=False, profile="default", blocks=4):
     specs = sorted(glob.glob(f"{QUEUE}/*.json"))
     if not specs:
         return None
+    # Order: priority (lower first; default 5), then arrival. The highest expected
+    # value gets the scarce twin first.
+    specs = sorted(specs, key=lambda p: (json.load(open(p)).get("priority", 5), os.path.basename(p)))
     ready = [p for p in specs if (json.load(open(p)).get("not_before") or 0) <= time.time()]
     if not ready:
         print("[rate] queue holds only confirmations that are not due yet", flush=True)
         return None
     now = dt.datetime.now(dt.timezone.utc)
-    need = estimate_min(profile, blocks)
+    # Start when ONE block pair fits before the next suite slot: the sequential
+    # stop decides most ratings after one pair (A/A, clear wins). A rating that
+    # needs its second pair runs on, and that one suite run is skipped (the suite
+    # takes the twin lock non-blocking) — throughput over a 3-hourly A/A point.
+    need = estimate_min(profile, 2)
     slot = next_suite_slot(now)
     if not force and now + dt.timedelta(minutes=need + 5) > slot:
         print(f"[rate] waiting: next suite run {slot:%H:%M} UTC is closer than the {need:.0f} min a rating needs", flush=True)

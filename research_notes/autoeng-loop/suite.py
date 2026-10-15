@@ -202,6 +202,9 @@ def resume_remote_scenario(t, trials=6, pool=3, dirty_gb=2):
             if not e10b_hotgate.arm(t, sid):  # stop + upload + evict the local stop-snap
                 errs.append(f"{sid} could not be armed")
                 continue
+            # exactly what prod's evictor leaves (stopsnap_evict.go, 15 min after the push):
+            # no stop-snap, no staged upload copy; the jail's rootfs.ext4 stays
+            twin.ssh("epyc", f"sudo -n rm -rf /var/platinum/data/snap-upload/{sid}")
             time.sleep(1.0)
             t0w, t0 = time.time(), time.perf_counter()
             t.req("POST", f"/v1/sandboxes/{sid}/start", {}, timeout=180)
