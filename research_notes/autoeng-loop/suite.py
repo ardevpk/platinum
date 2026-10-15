@@ -36,6 +36,7 @@ import argparse
 import concurrent.futures as cf
 import hashlib
 import json
+import math
 import os
 import re
 import statistics
@@ -378,6 +379,45 @@ def regressions(history, cur, name):
             "delta": round(worse, 3), "p": p, "gate": round(thr, 3), "flag": worse > thr and p < 0.01}
 
 
+# CUSUM (stats-toolbox.md item 5): the one-shot gate above never sees a sustained
+# small shift (a 1 % solo regression is ~2 sigma, under any 5 % gate, and the
+# median-of-5 baseline absorbs it within three runs). Page's CUSUM on the log stat
+# against a FROZEN reference (the first CUSUM_REF in-control runs of this agent +
+# kernel fingerprint) accumulates it: k=0.5 sigma, h=5 sigma -> in-control ARL ~930
+# runs (~116 days at 8 runs/day), a 1-sigma shift flagged in ~10 runs. S- is the
+# mirror: a shipped speedup shows up there.
+CUSUM_K, CUSUM_H, CUSUM_REF, CUSUM_MIN_SIGMA = 0.5, 5.0, 20, 0.003
+
+
+def cusum(history, run, name):
+    import evalspec  # Qn scale
+
+    def stat(sc):
+        return (sc.get("stat") or {}).get("value") or (sc.get("phases") or {}).get("total", {}).get("p50")
+
+    fp = lambda r: ((r.get("fingerprint") or {}).get("agent_md5"), (r.get("fingerprint") or {}).get("kernel"))
+    cur = run["scenarios"].get(name) or {}
+    if run.get("invalid") or cur.get("invalid") or cur.get("error") or not stat(cur):
+        return None
+    seg = [h for h in history if fp(h) == fp(run) and not h.get("invalid")
+           and not (h.get("scenarios", {}).get(name) or {}).get("invalid")
+           and not (h.get("scenarios", {}).get(name) or {}).get("error") and stat(h.get("scenarios", {}).get(name) or {})]
+    vals = [math.log(stat(h["scenarios"][name])) for h in seg]
+    if len(vals) < 5:
+        return None
+    # Frozen: the oldest runs of this fingerprint only, never the recent ones a
+    # drift would be in (while history is short: its first half, at least 5).
+    ref = vals[:min(CUSUM_REF, max(5, len(vals) // 2))]
+    mu0 = statistics.median(ref)
+    s0 = max(evalspec.qn_scale(ref), CUSUM_MIN_SIGMA)
+    sp = sm = 0.0
+    for v in vals[len(ref):] + [math.log(stat(cur))]:
+        z = max(-4.0, min(4.0, (v - mu0) / s0))
+        sp, sm = max(0.0, sp + z - CUSUM_K), max(0.0, sm - z - CUSUM_K)
+    return {"s_plus": round(sp, 2), "s_minus": round(sm, 2), "h": CUSUM_H, "alarm": sp > CUSUM_H, "improved": sm > CUSUM_H,
+            "ref_n": len(ref), "ref": round(math.exp(mu0), 1), "sigma_pct": round(100 * s0, 2)}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ledger", default=os.environ.get("SUITE_LEDGER", "suite.jsonl"))
@@ -411,17 +451,22 @@ def main():
             r["flag"], r["suppressed"] = False, why if isinstance(why, str) else "; ".join(why)
         if r:
             run["regressions"][name] = r
+        c = cusum(history, run, name)
+        if c:
+            run.setdefault("cusum", {})[name] = c
         ph = run["scenarios"][name]["phases"]
         print(f"{name:8s} {run['scenarios'][name]['verified']}/{run['scenarios'][name]['n']} "
               f"total p50 {ph['total']['p50']} p90 {ph['total']['p90']} max {ph['total']['max']} | "
-              f"materialize p90 {ph['materialize']['p90']} | {r if r else 'no baseline yet'}", flush=True)
+              f"materialize p90 {ph.get('materialize', {}).get('p90')} | {r if r else 'no baseline yet'}"
+              f"{' | cusum ' + str(c) if c else ''}", flush=True)
     run["id"] = hashlib.sha1(json.dumps(run["fingerprint"], sort_keys=True).encode()).hexdigest()[:8] + f"-{int(run['ts'])}"
     with open(a.ledger, "a") as f:
         f.write(json.dumps(run) + "\n")
     latest = {"latest": run, "history": [{"ts": h["ts"], "fingerprint": h.get("fingerprint"),
                                           "p50": {k: v.get("phases", {}).get("total", {}).get("p50")
                                                   for k, v in h.get("scenarios", {}).items()},
-                                          "flags": [k for k, v in h.get("regressions", {}).items() if v.get("flag")],
+                                          "flags": [k for k, v in h.get("regressions", {}).items() if v.get("flag")]
+                                                   + [k + " cusum" for k, v in (h.get("cusum") or {}).items() if v.get("alarm")],
                                           "invalid": h.get("invalid") or []}
                                          for h in (history + [run])[-60:]]}
     latest["latest"] = json.loads(json.dumps(run))  # the ledger keeps the samples; the panel does not need them
@@ -432,6 +477,7 @@ def main():
     json.dump(latest, open(tmp, "w"))
     os.replace(tmp, a.out)
     flagged = [k for k, v in run["regressions"].items() if v.get("flag")]
+    flagged += [f"{k} (cusum S+ {v['s_plus']})" for k, v in (run.get("cusum") or {}).items() if v.get("alarm") and not run["invalid"]]
     if run["invalid"]:
         print("INVALID RUN (twin drift): " + "; ".join(run["invalid"]), flush=True)
     print("REGRESSION: " + ", ".join(flagged) if flagged else "no regression", flush=True)
