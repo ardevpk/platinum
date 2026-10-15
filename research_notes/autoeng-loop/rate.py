@@ -34,6 +34,7 @@ import datetime as dt
 import fcntl
 import glob
 import json
+import math
 import os
 import re
 import shutil
@@ -235,7 +236,8 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
         saved_cfg = {k: (live.get(k) or {}).get("value", (live.get(k) or {}).get("default")) for k in spec["app_config"]}
     ledger = ledger or f"{STATE}/rate-{spec['id']}.jsonl"
     rows, md5s, looks = [], {}, []
-    order = ("A", "B", "B", "A", "A", "B", "B", "A")[:blocks]
+    order = (("B", "A", "A", "B", "B", "A", "A", "B") if spec.get("order") == "BAAB"
+             else ("A", "B", "B", "A", "A", "B", "B", "A"))[:blocks]
     K = blocks // 2  # planned looks: one per ABBA block pair
     try:
         with open(ledger, "a") as led:
@@ -278,8 +280,26 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
     return entry
 
 
+CONFIRM_AFTER_S = 3 * 3600  # a replication at another time of day, with fresh blocks and template
+
+
+def queue_confirmation(spec):
+    """Winner's curse: the best of many near-null candidates looks faster than it is
+    (E[max of 16 nulls] ~ 0.7 % here). A stage-1 WIN is re-rated from scratch, BAAB,
+    3 h later; only a replicated WIN is CONFIRMED (stats-toolbox.md item 6)."""
+    conf = {k: v for k, v in spec.items() if k not in ("order", "not_before")}
+    conf.update(id=f"{spec['id'][:56]}-confirm", confirm_of=spec["id"], order="BAAB", not_before=time.time() + CONFIRM_AFTER_S)
+    os.makedirs(QUEUE, exist_ok=True)
+    path = f"{QUEUE}/{dt.datetime.now(dt.timezone.utc):%Y%m%dT%H%M%S}-{conf['id']}.json"
+    json.dump(conf, open(path, "w"))
+    return conf["id"]
+
+
 def publish(spec, card, md5s, blocks, secs):
+    if card.get("verdict") == "WIN" and not spec.get("confirm_of") and spec.get("binary"):
+        card["confirmation"] = queue_confirmation(spec)
     entry = {"id": spec["id"], "ts": time.time(), "producer": spec.get("producer"), "ref": spec.get("ref"),
+             "confirm_of": spec.get("confirm_of"),
              "sha": spec.get("sha"), "pr": spec.get("pr"), "env": spec.get("env") or {},
              "app_config": spec.get("app_config") or {}, "note": spec.get("note"),
              "md5": md5s, "blocks": blocks, "duration_min": round(secs / 60, 1), **card}
@@ -298,6 +318,22 @@ def rebuild():
     for r in rows:  # a re-score under the same exam replaces the older row
         latest[(r.get("id"), r.get("exam"))] = r
     rows = list(latest.values())
+    conf = {r["confirm_of"]: r for r in rows if r.get("confirm_of")}
+    for r in rows:
+        c = conf.get(r.get("id"))
+        if r.get("verdict") == "WIN" and not r.get("confirm_of"):
+            if not c:
+                if r.get("confirmation"):  # only when a replication was actually queued
+                    r["status"] = "awaiting confirmation"
+            elif c.get("verdict") == "WIN":
+                r["status"] = "CONFIRMED"
+                if r.get("se") and c.get("se"):  # precision-weighted log score of both stages
+                    w1, w2 = 1 / r["se"] ** 2, 1 / c["se"] ** 2
+                    L = (w1 * r["log_score"] + w2 * c["log_score"]) / (w1 + w2)
+                    r["combined_speedup_pct"] = round(100 * (1 - math.exp(L)), 2)
+            else:
+                r["status"] = f"NOT REPLICATED ({c.get('verdict')})"
+    rows = [r for r in rows if not r.get("confirm_of")] + [r for r in rows if r.get("confirm_of")]
     rank = {"WIN": 0, "NEUTRAL": 1, "FAIL": 2, "INVALID": 3}
     rows.sort(key=lambda r: (r.get("exam") != evalspec.EXAM_VERSION, rank.get(r.get("verdict"), 9), r.get("score") or 9))
     queued = [json.load(open(p)) for p in sorted(glob.glob(f"{QUEUE}/*.json"))]
@@ -312,7 +348,7 @@ def rebuild():
         if now_status.get("state") == "rating" and qd.get("id") == now_status.get("id"):
             continue  # the one being rated right now (its spec leaves the queue when it finishes)
         need = estimate_min(qd.get("profile", "default"), qd.get("blocks", 4))
-        start = max(t_free, now)
+        start = max(t_free, now, dt.datetime.fromtimestamp(qd.get("not_before") or 0, dt.timezone.utc))
         for _ in range(16):
             slot = next_suite_slot(start)
             if start + dt.timedelta(minutes=need + 5) <= slot:
@@ -336,6 +372,10 @@ def queue_once(t, force=False, profile="default", blocks=4):
     specs = sorted(glob.glob(f"{QUEUE}/*.json"))
     if not specs:
         return None
+    ready = [p for p in specs if (json.load(open(p)).get("not_before") or 0) <= time.time()]
+    if not ready:
+        print("[rate] queue holds only confirmations that are not due yet", flush=True)
+        return None
     now = dt.datetime.now(dt.timezone.utc)
     need = estimate_min(profile, blocks)
     slot = next_suite_slot(now)
@@ -348,7 +388,7 @@ def queue_once(t, force=False, profile="default", blocks=4):
     except BlockingIOError:
         print("[rate] the twin is busy (lock held)", flush=True)
         return None
-    path = specs[0]
+    path = ready[0]
     spec = json.load(open(path))
     os.makedirs(f"{QUEUE}/done", exist_ok=True)
     os.makedirs(f"{QUEUE}/failed", exist_ok=True)
