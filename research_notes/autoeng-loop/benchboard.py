@@ -309,7 +309,7 @@ async function tick(){
  const pct=v=>v==null?'—':`<span style="color:${v>0?'var(--grn)':v<0?'var(--red)':'inherit'}">${v>0?'+':''}${v.toFixed(1)}%</span>`;
  const VC={WIN:'ok',NEUTRAL:'',FAIL:'',INVALID:''};
  const scen=Object.keys(W);
- $('lb').innerHTML=`<div class=sub style="margin-bottom:6px"><b>${lb.exam||'exam'}</b> · objective = prod-weighted create latency (${scen.map(s=>`${s} ${Math.round(100*W[s])}%`).join(' · ')}) · speedup = 1 − weighted geometric mean of candidate/prod p50 · `+
+ $('lb').innerHTML=`<div class=sub style="margin-bottom:6px"><b>${lb.exam||'exam'}</b> · objective = prod-weighted time a user waits for a sandbox, creates + resumes (${scen.map(s=>`${s} ${Math.round(100*W[s])}%`).join(' · ')}) · speedup = 1 − weighted geometric mean of candidate/prod p50 · `+
    `gates first: every create verified, no scenario &gt;${Math.round(100*(G.regression_tol||0.05))}% slower at p&lt;${G.regression_p||0.01} · WIN = ≥${Math.round(100*(1-(G.win_score||0.99)))}% faster with a scenario better at p&lt;${G.win_p||0.01} · ABBA blocks, fresh template each · submit: <code>sh submit.sh &lt;git-ref&gt; [FLAG=1]</code></div>`+
    (lq.length?`<div class=sub style="margin-bottom:6px">queued: ${lq.map(q=>`<code>${q.id}</code> (${q.producer||'?'})`).join(', ')}</div>`:'')+
    (le.length?`<table><thead><tr><th>#</th><th>candidate</th><th>producer</th><th>verdict</th><th>prod-weighted speedup</th><th>tail (p90)</th>${scen.map(s=>`<th>${s}</th>`).join('')}<th>gates</th><th>when</th></tr></thead><tbody>`+

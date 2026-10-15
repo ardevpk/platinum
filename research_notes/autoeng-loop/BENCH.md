@@ -24,6 +24,65 @@ The two halves are deliberately on different infrastructure: the bench is
 built to be driven until it breaks, and the loop that watches it has to survive
 that. Nothing destructive ever runs against a customer lane.
 
+## The eval: one exam, any candidate, one leaderboard
+
+Three parts, kept apart on purpose (FRAMEWORK.md §2: the loop cannot edit its own exam).
+
+| part | what | files |
+| --- | --- | --- |
+| **Exam** (the judge) | Fixed scenarios under prod-shaped load, a twin validity preflight, stats, one scorecard. Versioned: scores compare only within one version. | `evalspec.py` |
+| **Candidates** (the contestants) | Anything that makes a change: an agent swarm, the Codex proposer, a human PR, a branch, a config. Each one is a host-agent binary plus env flags plus CP config, rated against a baseline. | `submit.sh`, `propose.py`, `swarm.py` |
+| **Runner + leaderboard** | Interleaves ABBA blocks of baseline vs candidate on the twin, scores them with the exam, and publishes `leaderboard.json`. The panel shows it as the EVAL LEADERBOARD card. | `rate.py`, `benchboard.py` |
+
+**What we optimize (exam-v2).** The time a prod user waits for a sandbox, weighted by how prod's requests arrive (24 h, 2026-10-14/15):
+
+| scenario | weight | why |
+| --- | --- | --- |
+| resume | 0.45 | 13,862 starts/day vs 3,140 creates. Down-weighted from 0.82 because the twin resumes from its local snapshot and doesn't model prod's cross-host S3 fetch. The exec must find 2 GB of guest RAM intact, so a cold boot can't pass. |
+| churn | 0.30 | nearly every prod create runs next to background backups, archives and saves |
+| solo | 0.12 | 87% of creates are alone on their host |
+| burst4 | 0.08 | 13% overlap another create on the host |
+| hotgate | 0.05 | ~3% of creates, but 23% of slow-create time (P9) |
+
+**How a candidate is scored:**
+- **Score:** 1 − the weighted geometric mean of candidate/baseline p50, reported as "prod-weighted speedup". The same weighting over p90 gives the tail speedup.
+- **Gates come first, and a red gate is a FAIL that speed can't buy back:**
+  - every create and resume must be verified;
+  - no scenario may be more than 5% slower at Mann-Whitney p<0.01.
+- **WIN:** ≥1% faster with at least one scenario better at p<0.01.
+- **INVALID:** a failure in the baseline arm, or a drifted twin. The run is never scored.
+
+**Baseline.**
+- Default: the candidate's own base (`base_binary`, the merge-base with gh/main), so the score is the change alone.
+- With `--base prod`: prod's agent (`host-agent.orig`), so the score answers "how much faster than what prod runs".
+
+**Submitting.**
+- Run `sh submit.sh <git-ref> [--pr N] [--producer NAME] [--base prod] [FLAG=1 …]`. It builds the ref and its base on the bench CP and queues the spec in `/var/lib/bench-suite/queue/`.
+- A gated Codex proposal queues itself (`propose.py`).
+- `swarm.py -j N` runs many (producer, hypothesis) pairs at once.
+
+**Running.**
+- `bench-rate.timer` checks the queue every 10 min.
+- A rating starts only when the twin lock is free and it can finish before the next 3-hourly suite slot. An exam-v2 default rating takes ~65 min (4 blocks).
+
+**Leaderboard #1 (2026-10-15, exam-v1): `bench/autoeng` @ 57b2798 vs prod's agent → WIN, prod-weighted speedup 32.5%, p90 34.9%.** ABBA, 4 blocks, every create verified:
+
+| scenario | prod agent | bench/autoeng | Δ | MWU p |
+| --- | --- | --- | --- | --- |
+| solo | 1,432 | 1,067 | −25.5% | 2.8e-9 |
+| burst4 | 2,041 | 1,118 | −45.2% | 2.9e-9 |
+| hotgate | 3,120 | 1,072 | −65.6% | 3.2e-5 |
+| churn | 1,548 | 1,153 | −25.5% | 2.9e-9 |
+
+Where it comes from:
+- **clone:** 373–800 ms → 2–3 ms. The compacted template (#1566) reflinks in milliseconds, and #1588/#1589 leave no journal or resize work on the create path.
+- **hotgate:** the gate wait is gone (#1571).
+- **What remains is guest boot**, ~1,015 ms or ~95% of a create on the branch. The next target is in-guest (#1576, #1138), which needs template-level candidates.
+
+The resume scenario's dry run on prod's agent: 4/4 verified with guest RAM intact, 351–499 ms. The exam-v2 rating of `bench/autoeng` @ 9125ca4 is queued.
+
+**Not covered yet:** template and guest-side candidates (pt-init, invm-agent, guest kernel), which need a template build per arm. Neither are CP-side code changes, which need a bench CP deploy per arm.
+
 ## How this succeeds: five loops, each one earned by a mistake we already made
 
 A bench number is worth nothing until it predicts a prod number. Everything below exists to
