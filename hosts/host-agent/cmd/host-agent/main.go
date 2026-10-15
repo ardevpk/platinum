@@ -5417,7 +5417,9 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 			log.Printf("[host-agent] %s rootfs grown to %s (e2fsck=%dms resize2fs=%dms)", sandboxID, target, msFsck, msResize)
 		}
 	}
-	ensureRootfsJournal(sandboxID, overlayPath) // rootfs_journal.go
+	if ensureRootfsJournal(sandboxID, overlayPath) && rootfsPath != overlayPath { // rootfs_journal.go
+		scheduleTemplateJournal(rootfsPath) // template_journal.go: the next clone of it inherits the journal
+	}
 	// Inject user env and, for a transform policy, the PUBLIC per-sandbox CA
 	// trust into the freshly-cloned overlay BEFORE CH boots. This ordering is
 	// load-bearing: Node reads NODE_EXTRA_CA_CERTS only at process startup, and
