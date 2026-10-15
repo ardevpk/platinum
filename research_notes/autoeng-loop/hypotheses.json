@@ -167,13 +167,14 @@
     "twin, prod agent 9082a45, local stop-snap resume (2026-10-15 18:37): tap-ready +73 ms, ch-resumed +134 ms, guest answers vsock +183 ms, fs thawed +200 ms, then clock-sync finishes and 'resumed from stop-snap in 371ms' \u2014 ~170 ms of the resume is the clock-sync exec (8 resumes: 291-391 ms)",
     "pause.go resume path calls guestSyncClock(sandboxID) synchronously right after volAfterRestore; every other caller (pause.go:1276, snapshot.go:146/155) already runs it with go",
     "syncGuestClock execs []string{\"sh\", \"-lc\", clockSyncScript(...)}: -l makes the guest's sh source the image's login profile (conda init on kortix images) before the 2-line script",
-    "the profile writes to stdout: the twin's clock-sync line reads guest[before after]=\"/opt/conda/bin/xz\\n1792089437 1792089441\" with result=FAILED although after == host_now \u2014 parseClockSync fails on the extra line, so prod logs a false FAILED on every resume of such an image",
+    "the profile writes to stdout on the TWIN's template: its clock-sync line reads guest[before after]=\"/opt/conda/bin/xz\\n1792089437 1792089441\" with result=FAILED although after == host_now (parseClockSync fails on the extra line). Prod's images do not print: node-1, 6 h, 474 clock-syncs, 474 ok, 0 FAILED",
+    "prod node-1 (same agent), 6 h, 470 resumes: guest fs thawed -> clock-sync done p50 66 ms, p90 292 ms, p99 994 ms \u2014 a tail cost on 13,862 resumes/day",
     "prod does 13,862 starts/day vs 3,140 creates; the exam-v2 resume scenario (weight 0.45) measures exactly this path"
    ],
    "target_files": [
     "hosts/host-agent/cmd/host-agent/snapshot.go"
    ],
-   "success": "the clock-sync exec no longer sources a login profile (a non-login shell with an explicit PATH, or no shell), parseClockSync reads the before/after epochs correctly even when other output precedes them (e.g. a unique marker line), and the resume still sets the guest clock BEFORE it returns (keep it synchronous on resume: a user exec right after /start must see the right time). Expected: resume on the twin >=100 ms faster with result=ok",
+   "success": "the clock-sync exec no longer sources a login profile (a non-login shell with an explicit PATH, or no shell), parseClockSync reads the before/after epochs correctly even when other output precedes them (e.g. a unique marker line), and the resume still sets the guest clock BEFORE it returns (keep it synchronous on resume: a user exec right after /start must see the right time). Expected: twin resume >=100 ms faster with result=ok; prod: the clock-sync step's p90/p99 (292/994 ms) collapse toward its floor",
    "constraints": [
     "keep busybox compatibility: date -s takes whole seconds; keep clockSynced/clockSyncTolerance semantics and the drift pass (minDrift) behaviour",
     "do not move the resume-path sync off the critical path; make it cheaper instead",
