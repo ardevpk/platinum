@@ -1,31 +1,63 @@
 {
- "1561": {},
- "1562": {},
- "1563": {},
- "1564": {},
- "1565": {},
- "1566": {},
- "1569": {},
- "1571": {},
- "1575": {},
- "1576": {},
- "1579": {},
- "1588": {},
- "1589": {},
+ "1561": {
+  "gate": "release"
+ },
+ "1562": {
+  "metric": "fetch"
+ },
+ "1563": {
+  "gate": "release"
+ },
+ "1564": {
+  "gate": "release"
+ },
+ "1565": {
+  "gate": "release"
+ },
+ "1566": {
+  "metric": "create"
+ },
+ "1569": {
+  "gate": "release"
+ },
+ "1571": {
+  "metric": "create"
+ },
+ "1575": {
+  "metric": "create",
+  "gate": "release"
+ },
+ "1576": {
+  "metric": "create"
+ },
+ "1579": {
+  "gate": "release"
+ },
+ "1588": {
+  "metric": "create"
+ },
+ "1589": {
+  "metric": "create"
+ },
  "1591": {
-  "measure": "failed creates on a kernel-mismatched host (gate must refuse placement)"
+  "measure": "failed creates on a kernel-mismatched host (gate must refuse placement)",
+  "gate": "release"
  },
  "1592": {
-  "measure": "tcp-bindings share of CP request time (23% on 10-15) and /v1/admin p50"
+  "measure": "tcp-bindings share of CP request time (23% on 10-15) and /v1/admin p50",
+  "gate": "release"
  },
  "1593": {
-  "measure": "templates materialize-failed on unreadable chunk (0 expected)"
+  "measure": "templates materialize-failed on unreadable chunk (0 expected)",
+  "gate": "release"
  },
  "1594": {
-  "measure": "guest-IP refusals per day in host journals (242/day on 10-15)"
+  "measure": "guest-IP refusals per day in host journals (242/day on 10-15)",
+  "gate": "release"
  },
  "1595": {
-  "measure": "prod_effect.py --metric resume (host 'resumed from stop-snap' / resume-timing stop_snapshot_fetch)"
+  "measure": "prod_effect.py --metric warm (then fetch): [resume-timing] memory_pagecache_warm, placebo CI \u00b13% at 12 h",
+  "metric": "warm"
  },
  "1596": {
   "note": "CP: resident /start may use overcommit headroom; Retry-After",
@@ -37,6 +69,12 @@
    "start_503": 1997,
    "share_503": 0.218,
    "how": "prod CP journal (platinum-control-plane@*): grep '[req] POST /v1/sandboxes/<id>/start <code>'"
-  }
+  },
+  "gate": "release"
+ },
+ "1597": {
+  "note": "fix 2: same-host start after eviction reflinks the jail rootfs, memory only through CAS",
+  "metric": "rootfs",
+  "measure": "prod_effect.py --metric rootfs (then fetch): [resume-timing] rootfs_materialize; est. p50 -1.1 s, p90 -6.1 s"
  }
 }

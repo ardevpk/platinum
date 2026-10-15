@@ -183,6 +183,32 @@
    ],
    "test_package": "./cmd/host-agent",
    "lang": "go"
+  },
+  {
+   "id": "H-RESUME-CLOCK-PRECISE",
+   "role": "correctness + latency on the dominant prod path (resume); found by the exam's resume correctness gate 2026-10-15",
+   "title": "A resumed guest's clock lands up to 1 s behind the host, set through a login shell",
+   "evidence": [
+    "snapshot.go syncGuestClock: the host sends time.Now().Unix() (whole seconds) and the guest runs busybox `date -s @N`, which rejects fractions (guestClockDriftMax comment), so every resume leaves the guest 0-1 s behind",
+    "twin, prod agent 3a38a3d2ccce, 16 resumes: 3 guests read 1.05-1.11 s behind the CP clock right after /start (resumerel 2026-10-15 22:44)",
+    "the script runs as `sh -lc`: a template whose profile prints (kortix-twin prints /opt/conda/bin/xz) breaks parseClockSync, so every twin resume logs result=FAILED although the set landed",
+    "the sync is synchronous in the resume path (H-RESUME-CLOCKSYNC: ~170 ms of a 371 ms twin resume; prod p50 66 / p90 292 / p99 994 ms)"
+   ],
+   "target_files": [
+    "hosts/host-agent/cmd/host-agent/snapshot.go",
+    "hosts/invm-agent/"
+   ],
+   "test_package": "./cmd/host-agent",
+   "constraints": [
+    "a guest whose invm-agent predates the change must still get its clock set (fallback to the current script)",
+    "never step a guest clock backward by more than it is ahead",
+    "no login shell in the resume path"
+   ],
+   "success": [
+    "guest clock within 50 ms of the host after 50/50 resumes on the twin",
+    "resume and resume_remote no slower on the exam (exam-v4)",
+    "the twin logs no clock-sync result=FAILED"
+   ]
   }
  ]
 }

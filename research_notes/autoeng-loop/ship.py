@@ -72,6 +72,13 @@ def prod_versions():
     return hosts, cp
 
 
+def dev_cp_version():
+    """The Development CP's deployed source sha (stamped only by a successful blue-green swap)."""
+    _, out = sh("ssh", "-i", os.path.expanduser("~/.ssh/daytonah_ed25519"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                "ubuntu@151.115.144.133", "sudo -n grep -oE '^PT_SOURCE_VERSION=git:[0-9a-f]+' /etc/platinum.env", timeout=30)
+    return out.strip().split("git:")[1] if "git:" in out else None
+
+
 def pr_view(n):
     _, out = sh("gh", "pr", "view", str(n), "-R", GH, "--json",
                 "number,title,state,isDraft,mergedAt,mergeCommit,headRefName,headRefOid,files,statusCheckRollup")
@@ -123,7 +130,7 @@ def bench_rows(lb, n, head, branch=None):
     return first, conf, queued
 
 
-def stage(n, p, lb, hosts, cp, calib, track, state):
+def stage(n, p, lb, hosts, cp, calib, track, state, dev_cp=None):
     head = p.get("headRefOid")
     first, conf, queued = bench_rows(lb, n, head, p.get("headRefName"))
     best = sorted(first, key=lambda e: (e.get("exam") or "", e.get("ts") or 0))[-1] if first else None
@@ -164,17 +171,32 @@ def stage(n, p, lb, hosts, cp, calib, track, state):
     if meas:
         row["measured"] = meas[-1]
 
+    # The release gate for an agent change: a twin rating of a main build that contains it.
+    rel = None
+    if merge and "agent" in kinds:
+        rels = [e for e in lb.get("entries") or [] if (e.get("id") or "").startswith("release-main-")
+                and e.get("sha") and has_commit(e["sha"]) and is_ancestor(merge, e["sha"])]
+        rel = sorted(rels, key=lambda e: e.get("ts") or 0)[-1] if rels else None
+        if rel:
+            row["release_gate"] = {"id": rel["id"], "verdict": rel.get("verdict"), "speedup_pct": rel.get("speedup_pct")}
+
     # ONE next action: the first stage that is not done.
     v = (row.get("eval") or {}).get("verdict")
     agent_all = live.get("agent_hosts", "").split("/")
     agent_done = len(agent_all) == 2 and agent_all[0] == agent_all[1]
     if p.get("state") == "CLOSED":
         nxt = "closed — nothing to ship"
-    elif not best and not queued and kinds & {"agent", "guest"}:
+    elif track.get("gate") == "release" and p.get("isDraft"):
+        nxt = "mark ready + label ready-for-test"
+    elif track.get("gate") == "release" and row["ci"] != "green" and not row["merged"]:
+        nxt = "CI " + row["ci"]
+    elif track.get("gate") == "release" and not row["merged"]:
+        nxt = "merge to main (correctness fix: gated by the release rating of main, not its own)"
+    elif not best and not queued and kinds & {"agent", "guest"} and not row["merged"]:
         nxt = "rate it: pae submit gh/" + p.get("headRefName", "?") + f" --pr {n} --base prod"
-    elif queued and not best:
+    elif queued and not row["merged"] and (not best or v not in ("WIN",)):
         nxt = "wait: rating queued"
-    elif v in ("INVALID", "FAIL", "FAILED") or (v == "NEUTRAL" and not track.get("ship_anyway")):
+    elif not row["merged"] and (v in ("INVALID", "FAIL", "FAILED") or (v == "NEUTRAL" and not track.get("ship_anyway"))):
         nxt = f"eval said {v}: fix or drop, do not ship"
     elif v == "WIN" and not conf and not row["merged"]:
         nxt = "wait: confirmation re-run" if any("confirm" in q for q in row.get("queued", [])) else "queue the BAAB confirmation"
@@ -186,17 +208,23 @@ def stage(n, p, lb, hosts, cp, calib, track, state):
         nxt = "CI " + row["ci"]
     elif not row["merged"]:
         nxt = "merge to main"
+    elif not on["staging"] and "cp" in kinds and dev_cp and not (has_commit(dev_cp) and is_ancestor(merge, dev_cp)):
+        nxt = f"Dev deploy: the Development CP runs {dev_cp[:9]}, not yet this merge (main pipeline failed or running) — re-dispatch it"
     elif not on["staging"]:
         nxt = "promote main -> staging"
     elif not on["prod"]:
         nxt = "promote staging -> prod"
+    elif "agent" in kinds and agent_all[0] == "0" and rel is None:
+        nxt = "release gate: pae release (rates gh/main's agent vs prod's on the twin) before any prod host gets it"
+    elif "agent" in kinds and agent_all[0] == "0" and rel.get("verdict") not in ("WIN", "NEUTRAL", "CONFIRMED"):
+        nxt = f"release gate said {rel.get('verdict')} ({rel['id']}): fix main before a canary"
     elif "agent" in kinds and agent_all[0] == "0":
         nxt = f"canary: deploy-hosts.yml environment=Production hosts={CANARY} (one host; the rest are the control)"
     elif "agent" in kinds and not agent_done and not meas:
         st = state.get(str(n), {})
         at = time.strftime("%Y-%m-%d %H:%M", time.gmtime(st.get("first_live_ts", time.time())))
         due = st.get("first_live_ts", time.time()) + CANARY_HOURS * 3600
-        cmd = f"prod_effect.py --metric resume,create --treated {','.join(st.get('first_live_ips', [CANARY]))} --at '{at}' --hours {CANARY_HOURS}"
+        cmd = f"prod_effect.py --metric {track.get('metric', 'fetch')} --treated {','.join(st.get('first_live_ips', [CANARY]))} --at '{at}' --hours {CANARY_HOURS}"
         nxt = (f"measure canary now: {cmd}" if time.time() >= due
                else f"wait: canary soaking until {time.strftime('%H:%M UTC', time.gmtime(due))}, then {cmd}")
     elif "agent" in kinds and not agent_done:
@@ -226,12 +254,14 @@ def main():
     stage._fetched = True
     with cf.ThreadPoolExecutor(8) as ex:
         fut_v = ex.submit(prod_versions)
+        fut_d = ex.submit(dev_cp_version)
         views = dict(zip(sorted(prs), ex.map(pr_view, sorted(prs))))
         hosts, cp = fut_v.result()
+        dev_cp = fut_d.result()
     state = json.load(open(STATE)) if os.path.exists(STATE) else {}
-    rows = [stage(n, p, lb, hosts, cp, calib, track.get(str(n), {}), state) for n, p in sorted(views.items()) if p]
+    rows = [stage(n, p, lb, hosts, cp, calib, track.get(str(n), {}), state, dev_cp) for n, p in sorted(views.items()) if p]
     json.dump(state, open(STATE, "w"), indent=1)
-    order = ["mark ready", "CI", "merge", "promote", "canary", "measure", "roll", "deploy", "queue", "wait", "rate", "eval said",
+    order = ["mark ready", "CI", "merge", "Dev deploy", "promote", "release gate", "canary", "measure", "roll", "deploy", "queue", "wait", "rate", "eval said",
              "confirmation said", "closed", "done"]
     rows.sort(key=lambda r: next((i for i, k in enumerate(order) if r["next"].startswith(k)), 99))
     for r in rows:
