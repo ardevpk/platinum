@@ -20,32 +20,35 @@ cmd=${1:-status}; [ $# -gt 0 ] && shift
 
 case "$cmd" in
 status)
-  curl -s -m 15 "$BENCH/leaderboard.json" | python3 -c '
-import json, sys, datetime as dt
-d = json.load(sys.stdin)
+  python3 - "$BENCH" <<'PY'
+import datetime as dt
+import json
+import sys
+import urllib.request
+
+base = sys.argv[1]
+get = lambda path: json.loads(urllib.request.urlopen(base + path, timeout=15).read())
 f = lambda x: dt.datetime.fromtimestamp(x, dt.timezone.utc).strftime("%H:%M UTC") if x else "?"
+d = get("/leaderboard.json")
 n = d.get("now") or {}
 if n.get("state") == "rating":
-    print(f"NOW     rating {n[\"id\"]} block {n.get(\"block\")}/{n.get(\"blocks\")} {n.get(\"scenario\")} ETA {f(n.get(\"eta\"))}")
+    print(f"NOW     rating {n['id']}  block {n.get('block')}/{n.get('blocks')}  {n.get('scenario')}  ETA {f(n.get('eta'))}")
 else:
-    print(f"NOW     idle (last: {n.get(\"last\", \"-\")} {n.get(\"last_verdict\", \"\")})")
-print(f"SUITE   next run {f(d.get(\"next_suite\"))}")
+    print(f"NOW     idle  (last: {n.get('last', '-')} {n.get('last_verdict', '')})")
+print(f"SUITE   next run {f(d.get('next_suite'))}")
 for p in d.get("plan") or []:
-    print(f"QUEUE   {p[\"id\"]} starts ~{f(p[\"start\"])} ({p[\"minutes\"]} min)")
-print(f"EXAM    {d[\"exam\"]} weights {d[\"weights\"][\"default\"]}")
+    print(f"QUEUE   {p['id']}  starts ~{f(p['start'])}  ({p['minutes']} min)")
+print(f"EXAM    {d['exam']}  weights {d['weights']['default']}")
 for i, e in enumerate(d.get("entries") or [], 1):
-    sp = e.get("speedup_pct"); tl = e.get("tail_speedup_pct")
-    print(f"#{i:<3}   {e[\"verdict\"]:8s} {sp if sp is not None else \"-\":>6}% (p90 {tl if tl is not None else \"-\"}%)  {e[\"id\"]}  [{e.get(\"exam\")}] {e.get(\"producer\") or \"\"}")
-'
-  curl -s -m 15 "$BENCH/suite-latest.json" | python3 -c '
-import json, sys, datetime as dt
-d = json.load(sys.stdin).get("latest") or {}
-sc = d.get("scenarios") or {}
-inv = d.get("invalid") or []
-print("SUITE   last", dt.datetime.fromtimestamp(d.get("ts", 0), dt.timezone.utc).strftime("%H:%M UTC"),
-      " ".join(f"{k}={(v.get(\"stat\") or {}).get(\"value\") or (v.get(\"phases\") or {}).get(\"total\", {}).get(\"p50\")}" for k, v in sc.items()),
-      ("INVALID " + "; ".join(inv)) if inv else "", "FLAGS " + ",".join(k for k, r in (d.get("regressions") or {}).items() if r.get("flag")) if any(r.get("flag") for r in (d.get("regressions") or {}).values()) else "no regression")
-' ;;
+    sp, tl = e.get("speedup_pct"), e.get("tail_speedup_pct")
+    print(f"#{i:<3}   {e['verdict']:8s} {sp if sp is not None else '-':>6}%  (p90 {tl if tl is not None else '-'}%)  {e['id']}  [{e.get('exam')}]  {e.get('producer') or ''}")
+s = (get("/suite-latest.json").get("latest") or {})
+regs = s.get("regressions") or {}
+vals = " ".join(f"{k}={(v.get('stat') or {}).get('value') or (v.get('phases') or {}).get('total', {}).get('p50')}" for k, v in (s.get("scenarios") or {}).items())
+flags = [k for k, r in regs.items() if r.get("flag")]
+print(f"SUITE   last {f(s.get('ts'))}  {vals}  " + ("INVALID " + "; ".join(s["invalid"]) if s.get("invalid") else "") + ("FLAGGED " + ",".join(flags) if flags else "no regression"))
+PY
+  ;;
 
 observe)
   H=${1:-24}
