@@ -140,14 +140,25 @@ RESUMED = re.compile(r"^(\d+\.\d+) .*sandbox (sbx_\w+) resumed from stop-snap in
 
 def _resume_probe_setup(t, sid, dirty_gb, tag):
     """Dirty RAM with random bytes, start a process that must survive, and return
-    (checksums of two 64 MB slices at fixed offsets, the process pid)."""
+    (checksums of two 64 MB slices at fixed offsets, the process pid).
+
+    exec kills its process group on return, so `nohup … &` dies with the exec
+    (every trial of the first exam-v4 suite run, 2026-10-15 21:30, read as a resume
+    that lost its process). setsid moves it out of the group; the sleep lets it land
+    before the group is killed (pt-tmp-migrate.sh documents the race). A process not
+    alive before the stop is a harness failure, never charged to the resume."""
     _exec(t, sid, f"head -c {dirty_gb}G /dev/urandom > /dev/shm/{tag} && sync && echo ok", 180000)
-    _, _, pid = _exec(t, sid, "nohup sleep 1000000 >/dev/null 2>&1 & echo $!")
+    _exec(t, sid, f"setsid sh -c 'echo $$ > /run/{tag}.pid; exec sleep 1000000' </dev/null >/dev/null 2>&1 & sleep 0.3")
+    _, _, pid = _exec(t, sid, f"cat /run/{tag}.pid")
+    pid = pid.strip()
+    _, rc, _ = _exec(t, sid, f"kill -0 {pid}") if pid.isdigit() else (None, 1, "")
+    if rc != 0:
+        raise RuntimeError(f"{sid}: probe process did not start (pid {pid!r})")
     sums = {}
     for off in (64, dirty_gb * 1024 - 256):
         _, _, out = _exec(t, sid, f"dd if=/dev/shm/{tag} bs=1M skip={off} count=64 2>/dev/null | sha256sum | cut -c1-64")
         sums[off] = out.strip()
-    return sums, pid.strip()
+    return sums, pid
 
 
 def _resume_correct(t, sid, sums, pid, tag):
