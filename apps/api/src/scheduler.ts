@@ -11,6 +11,7 @@ import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
 import { DEFAULT_RUNNER_KINDS, DEFAULT_RUNTIME, runnerKindForRuntime } from './runtimes';
 import { isUniqueViolation, pgConstraintName } from './db/pgErrors';
 import { GENERAL_POOL, poolTiers, type PoolFallback } from './hostPools';
+import { guestKernelGate } from './guestKernel';
 
 // `pool` is the host pool the placement landed in (src/hostPools.ts). Set by
 // schedule(); the named-host paths (scheduleOnHost) leave it out, because they
@@ -572,6 +573,7 @@ async function tryAllocateOnAnyHost(
   // request's tiers — the named pool, then general when its fallback allows —
   // so a dedicated host is only ever a candidate for a request that named it.
   pool: string = GENERAL_POOL,
+  guestKernel: string | null = null,
 ): Promise<{ id: string } | undefined> {
   const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
   const polling = pollingHostIds && pollingHostIds.length ? pollingHostIds : null;
@@ -595,6 +597,11 @@ async function tryAllocateOnAnyHost(
         AND (gpu_total - gpu_allocated) >= ${gpus}
         AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
         AND ${volGate(vol)}
+        -- Guest-kernel gate: a template boots only on a host whose guest kernel
+        -- is the one it was built with (its rootfs carries only that kernel's
+        -- vsock/virtiofs modules). Inert for a template with no recorded kernel;
+        -- a host that reports none stays eligible. See guestKernel.ts.
+        AND ${guestKernelGate(guestKernel)}
         -- Runner-kind gate: a host may only be offered work it can execute.
         -- Inert while every host runs microVMs (see hostRunnerKindGate).
         AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME)}
@@ -837,6 +844,7 @@ async function tryAllocateOnAnyHost(
        AND (gpu_total - gpu_allocated)         >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
        AND ${volGate(vol)}
+       AND ${guestKernelGate(guestKernel)}
        -- Mirrors the cand WHERE exactly, same rule as every other predicate here.
        AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME)}
        -- An operator moving the host between pools mid-placement loses the race
@@ -859,12 +867,17 @@ export function templateDirFromRootfsPath(rootfsPath: string | null | undefined)
  * holds the template serves most of the fetch from its own cache.
  */
 export async function templateLocalityFor(templateId: string | null | undefined): Promise<{
-  preferTemplateDir: string | null; preferTemplateId: string | null;
+  preferTemplateDir: string | null; preferTemplateId: string | null; guestKernel: string | null;
 }> {
-  if (!templateId) return { preferTemplateDir: null, preferTemplateId: null };
-  const [t] = await db.select({ rootfsPath: templates.rootfsPath })
+  if (!templateId) return { preferTemplateDir: null, preferTemplateId: null, guestKernel: null };
+  const [t] = await db.select({ rootfsPath: templates.rootfsPath, guestKernel: templates.guestKernel })
     .from(templates).where(eq(templates.id, templateId)).limit(1);
-  return { preferTemplateDir: templateDirFromRootfsPath(t?.rootfsPath), preferTemplateId: templateId };
+  // The sandbox's rootfs came from this template, so it carries the same single
+  // guest kernel's modules: re-placing it is held to the same kernel.
+  return {
+    preferTemplateDir: templateDirFromRootfsPath(t?.rootfsPath), preferTemplateId: templateId,
+    guestKernel: t?.guestKernel ?? null,
+  };
 }
 
 export async function schedule(
@@ -914,6 +927,10 @@ export async function schedule(
     // The host that last mounted those volumes (mounts.ts volumeAffinityHost):
     // preferred among the eligible hosts, never required.
     preferHostId?: string | null;
+    // The guest kernel the template was built with (templates.guest_kernel).
+    // Only hosts reporting the same guest kernel — or none — are eligible. See
+    // guestKernel.ts. Omitted/null = no constraint.
+    guestKernel?: string | null;
     // Execution backend to place for (src/runtimes.ts). Omitted = 'microvm',
     // which is every sandbox today and every host's only runner, so the gate
     // this feeds is inert until a second backend lands.
@@ -956,6 +973,7 @@ export async function schedule(
   const minSecretPolicyV = Math.max(0, req.minSecretPolicyV ?? 0);
   const vol = volRequirement(req);
   const preferHost = req.preferHostId && req.preferHostId.length ? req.preferHostId : null;
+  const guestKernel = req.guestKernel && req.guestKernel.length ? req.guestKernel : null;
   // Prefer a host currently holding an open command long-poll, so the create's
   // post-commit wakeHost() lands and it is claimed with no poll-window wait.
   // Snapshot once per placement (read before the query; a stale ms is harmless —
@@ -971,7 +989,7 @@ export async function schedule(
   const tryTiers = async (): Promise<{ id: string; pool: string } | undefined> => {
     for (const pool of tiers) {
       const r = await tryAllocateOnAnyHost(
-        dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, preferHost, pollingHostIds, pool,
+        dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV, vol, preferHost, pollingHostIds, pool, guestKernel,
       );
       if (r) return { id: r.id, pool };
     }
@@ -1027,6 +1045,9 @@ export async function scheduleOnHost(
     requiredVsockCid?: number | null;
     // See schedule().runtime. Omitted = 'microvm'.
     runtime?: string | null;
+    // See schedule().guestKernel: a NAMED host is still refused when its guest
+    // kernel cannot boot the template.
+    guestKernel?: string | null;
     // See schedule(): the row being (re)placed is excluded from the inline
     // capacity recompute so its own stale allocation cannot be counted twice.
     capacityReconcileExcludeSandboxId?: string | null;
@@ -1068,6 +1089,7 @@ export async function scheduleOnHost(
        AND (gpu_total - gpu_allocated) >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
        AND ${volGate(volRequirement(req))}
+       AND ${guestKernelGate(req.guestKernel ?? null)}
        -- Same runner-kind gate as schedule(). A NAMED host is still a host that
        -- has to be able to run the thing, and every caller here is NEW work
        -- (seed baker, admin-pinned create, replica placement) with a fallback —

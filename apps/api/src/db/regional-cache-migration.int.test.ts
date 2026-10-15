@@ -609,9 +609,12 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // sandboxes.pool/pool_fallback/placed_pool and the placed_pool trigger):
   // 1791925760793.
   //
+  // Moved for 0136 (guest kernel placement: hosts.guest_kernel,
+  // templates.guest_kernel): 1791996566372.
+  //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1791925760793);
+  expect(finalMigration.folderMillis).toBe(1791996566372);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

@@ -1404,6 +1404,8 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
   const pin = c.req.query('host') || null;
   const move = c.req.query('move') === '1';
   const shape = { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, minSecretPolicyV: o.minSecretPolicyV, ...o.volNeeds,
+    // The volume's head was cut from the template's rootfs: same guest kernel (guestKernel.ts).
+    guestKernel: tplRow.guestKernel,
     capacityReconcileExcludeSandboxId: id };
   // A start is placed like a create, so a burst can find every host briefly
   // over a health gate (cpu, load) that a plain start on its own host never
@@ -3374,6 +3376,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           ? await scheduleOnHost(pinnedHostId, {
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
             gpus: body.gpus, minSecretPolicyV, runtime,
+            // A pinned host is still refused when it cannot boot the template.
+            guestKernel: tpl.guestKernel,
             ...mountNeeds,
             // The pin names the host, not the pool: an unpooled create never
             // lands on a dedicated host, a strict pooled one never leaves its pool.
@@ -3384,6 +3388,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
             gpus: body.gpus, region: effectiveRegion, preferTemplateDir,
             preferTemplateId: tpl.id,
+            // Only hosts that boot the guest kernel this template was built
+            // with (guestKernel.ts). Null for templates from before it was
+            // recorded: no constraint.
+            guestKernel: tpl.guestKernel,
             preferSnapshotName, minSecretPolicyV, runtime,
             ...mountNeeds,
             pool: reqPool, poolFallback: reqPoolFallback,
@@ -5674,6 +5682,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const family = origHost?.family || null;
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(id);
     const volNeeds = await sandboxMountPlacement(id);
+    // The template first: its guest kernel bounds the hosts this can go to.
+    const [tpl] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
+    if (!tpl) return c.json({ error: 'template missing' }, 500);
     // Stay in the sandbox's region: the backup lives in the region-local S3 CAS
     // bucket, so a cross-region host could never fetch it (silent foreign-bucket
     // 404). Single-region → sbx.region is a local DC → scheduler unaffected.
@@ -5685,16 +5696,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       family, minSecretPolicyV, ...volNeeds,
       // Stay in the sandbox's host pool (src/hostPools.ts).
       ...poolPlacementOf(sbx),
+      // The backup's rootfs carries the template's guest-kernel modules.
+      guestKernel: tpl.guestKernel,
     });
     if (!sched) {
       return minSecretPolicyV
         ? c.json(SECRETS_UNSUPPORTED_BODY, 503)
         : c.json({ error: 'no capacity' }, 503);
-    }
-    const [tpl] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
-    if (!tpl) {
-      await releaseCapacity(sched.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
-      return c.json({ error: 'template missing' }, 500);
     }
 
     // The OLD VM on the previous host keeps running until h2's next heartbeat
@@ -6024,6 +6032,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               minSecretPolicyV, ...volNeeds,
               excludeHostIds: [sbx.hostId], requireS3Configured: true,
               capacityReconcileExcludeSandboxId: id,
+              // The archived rootfs carries the template's guest-kernel modules.
+              guestKernel: (await templateLocalityFor(sbx.templateId)).guestKernel,
             }, sbx, 'unarchive');
             if (sched) targetHostId = sched.hostId;
           } catch { /* keep original host id and let it fail loudly */ }
@@ -7447,6 +7457,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             family, minSecretPolicyV, ...volNeeds,
             requiredVsockCid: sbx.vsockCid,
             ...poolPlacementOf(sbx),
+            // The archived rootfs carries the template's guest-kernel modules.
+            guestKernel: (await templateLocalityFor(sbx.templateId)).guestKernel,
           });
           if (sched) targetHostId = sched.hostId;
         } catch {}
@@ -7640,6 +7652,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               // says nothing about which runners the host advertises.
               runtime: sbx.runtime,
               requiredVsockCid: sbx.vsockCid,
+              // Warm bytes do not change which guest kernel the rootfs boots on.
+              guestKernel: (await templateLocalityFor(sbx.templateId)).guestKernel,
             });
             if (placement) {
               sched = placement;
