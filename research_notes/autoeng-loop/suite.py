@@ -138,6 +138,108 @@ def _exec(t, sid, cmd, timeout_ms=60000):
 RESUMED = re.compile(r"^(\d+\.\d+) .*sandbox (sbx_\w+) resumed from stop-snap in (\d+)ms")
 
 
+def _resume_probe_setup(t, sid, dirty_gb, tag):
+    """Dirty RAM with random bytes, start a process that must survive, and return
+    (checksums of two 64 MB slices at fixed offsets, the process pid)."""
+    _exec(t, sid, f"head -c {dirty_gb}G /dev/urandom > /dev/shm/{tag} && sync && echo ok", 180000)
+    _, _, pid = _exec(t, sid, "nohup sleep 1000000 >/dev/null 2>&1 & echo $!")
+    sums = {}
+    for off in (64, dirty_gb * 1024 - 256):
+        _, _, out = _exec(t, sid, f"dd if=/dev/shm/{tag} bs=1M skip={off} count=64 2>/dev/null | sha256sum | cut -c1-64")
+        sums[off] = out.strip()
+    return sums, pid.strip()
+
+
+def _resume_correct(t, sid, sums, pid, tag):
+    """The guest came back as it was: RAM slices byte-identical, the pre-stop
+    process alive, and its clock within 1 s of the host (CP) clock."""
+    errs = []
+    for off, want in sums.items():
+        _, _, out = _exec(t, sid, f"dd if=/dev/shm/{tag} bs=1M skip={off} count=64 2>/dev/null | sha256sum | cut -c1-64")
+        if not want or out.strip() != want:
+            errs.append(f"RAM slice @{off}MB changed")
+    _, rc, _ = _exec(t, sid, f"kill -0 {pid}")
+    if rc != 0:
+        errs.append(f"pre-stop process {pid} gone")
+    t0 = time.time()
+    _, _, out = _exec(t, sid, "date +%s.%N")
+    t1 = time.time()
+    try:
+        skew = abs(float(out.strip()) - (t0 + t1) / 2)
+        if skew > 1.0 + (t1 - t0) / 2:
+            errs.append(f"guest clock off by {skew:.2f}s")
+    except ValueError:
+        errs.append("no guest clock reading")
+    return errs
+
+
+START = re.compile(r"^(\d+\.\d+) .*op=sandbox\.start sbx=(sbx_\w+)")
+
+
+def resume_remote_scenario(t, trials=6, pool=3, dirty_gb=2):
+    """Prod's dominant path (metrics-inventory.md: ~70 % of user wait): the stop
+    snapshot is NOT on the host at /start, so it is assembled through CAS (L2/S3)
+    first. Each trial: stop -> wait for the snapshot upload -> evict the local
+    stop-snap (e10b_hotgate.arm) -> /start. The unit is the host's own span from
+    receiving sandbox.start to "resumed from stop-snap" (fetch + restore); the
+    client's start -> verified exec is kept as client_samples. Correctness: RAM
+    slices byte-identical, a pre-stop process alive, clock within 1 s."""
+    wait_idle(t)
+    ids = []
+    for _ in range(pool):
+        c, b, _ = t.req("POST", "/v1/sandboxes", {"template": TPL, "cpu": SHAPE[0], "ram_mb": SHAPE[1], "disk_gb": SHAPE[2],
+                                                  "metadata": {"bench_run": "suite-resume-remote-pool"}}, timeout=90)
+        if isinstance(b, dict) and b.get("id"):
+            ids.append(b["id"])
+    since = twin.ssh("epyc", "date '+%Y-%m-%d %H:%M:%S'").strip()
+    probes, client, starts, ok, errs = {}, [], [], 0, []
+    try:
+        for sid in ids:
+            _state(t, sid, {"running"}, step=1.0)
+            probes[sid] = _resume_probe_setup(t, sid, dirty_gb, "suite")
+        for k in range(trials):
+            sid = ids[k % len(ids)]
+            if not e10b_hotgate.arm(t, sid):  # stop + upload + evict the local stop-snap
+                errs.append(f"{sid} could not be armed")
+                continue
+            time.sleep(1.0)
+            t0w, t0 = time.time(), time.perf_counter()
+            t.req("POST", f"/v1/sandboxes/{sid}/start", {}, timeout=180)
+            st = _state(t, sid, {"running", "failed-start", "error"}, timeout=300)
+            bad = _resume_correct(t, sid, *probes[sid], "suite") if st == "running" else [f"state={st}"]
+            ms = (time.perf_counter() - t0) * 1000.0
+            if not bad:
+                ok += 1
+                client.append(round(ms, 1))
+                starts.append((sid, t0w))
+            else:
+                errs.append(f"{sid}: {'; '.join(bad)}")
+    finally:
+        for sid in ids:
+            t.req("DELETE", f"/v1/sandboxes/{sid}", timeout=60)
+    lines = twin.ssh("epyc", f"sudo -n journalctl -u platinum-host-agent --since '{since}' --no-pager -o short-unix "
+                             f"| grep -E 'op=sandbox.start sbx=|resumed from stop-snap in'")
+    st_lines = [(float(m.group(1)), m.group(2)) for m in (START.search(x) for x in lines.splitlines()) if m]
+    rs_lines = [(float(m.group(1)), m.group(2)) for m in (RESUMED.search(x) for x in lines.splitlines()) if m]
+    host, used_s, used_r = [], set(), set()
+    for sid, tw in starts:
+        i = next((i for i, (ts, s2) in enumerate(st_lines) if s2 == sid and ts >= tw - 2 and i not in used_s), None)
+        if i is None:
+            continue
+        j = next((j for j, (ts, s2) in enumerate(rs_lines) if s2 == sid and ts >= st_lines[i][0] and j not in used_r), None)
+        if j is None:
+            continue
+        used_s.add(i)
+        used_r.add(j)
+        host.append(round((rs_lines[j][0] - st_lines[i][0]) * 1000.0, 1))
+    out = {"n": trials, "verified": ok, "samples": sorted(host), "units": host, "client_samples": sorted(client),
+           "errors": errs[:5], "phases": {"total": {"p50": q(host, .5), "p90": q(host, .9),
+                                                    "max": max(host) if host else None, "n": len(host)}}}
+    if len(host) < ok:
+        out["invalid"] = f"{ok - len(host)}/{ok} verified resumes without host start/resumed lines"
+    return out
+
+
 def resume_scenario(t, trials=8, pool=4, dirty_gb=2):
     """What a user waits for when a stopped sandbox comes back. Each guest holds
     dirty_gb of random data in RAM (prod's stop snapshots run ~3 GB), so its
@@ -155,9 +257,10 @@ def resume_scenario(t, trials=8, pool=4, dirty_gb=2):
     since = twin.ssh("epyc", "date '+%Y-%m-%d %H:%M:%S'").strip()
     client, starts, ok, errs = [], [], 0, []
     try:
+        probes = {}
         for sid in ids:
             _state(t, sid, {"running"}, step=1.0)
-            _exec(t, sid, f"head -c {dirty_gb}G /dev/urandom > /dev/shm/suite && sync && echo ok", 180000)
+            probes[sid] = _resume_probe_setup(t, sid, dirty_gb, "suite")
         for k in range(trials):
             sid = ids[k % len(ids)]
             t.req("POST", f"/v1/sandboxes/{sid}/stop", {}, timeout=120)
@@ -168,14 +271,14 @@ def resume_scenario(t, trials=8, pool=4, dirty_gb=2):
             t0w, t0 = time.time(), time.perf_counter()
             t.req("POST", f"/v1/sandboxes/{sid}/start", {}, timeout=120)
             st = _state(t, sid, {"running", "failed-start", "error"})
-            c, rc, out = _exec(t, sid, f"test $(stat -c %s /dev/shm/suite) -eq $(({dirty_gb}*1024*1024*1024)) && echo resumed")
+            bad = _resume_correct(t, sid, *probes[sid], "suite") if st == "running" else [f"state={st}"]
             ms = (time.perf_counter() - t0) * 1000.0
-            if st == "running" and rc == 0 and "resumed" in out:
+            if not bad:
                 ok += 1
                 client.append(round(ms, 1))
                 starts.append((sid, t0w))
             else:
-                errs.append(f"{sid} state={st} exec_rc={rc}")
+                errs.append(f"{sid}: {'; '.join(bad)}")
     finally:
         for sid in ids:
             t.req("DELETE", f"/v1/sandboxes/{sid}", timeout=60)
@@ -207,6 +310,8 @@ def scenario(t, name):
         return hotgate(t)
     elif name == "resume":
         return resume_scenario(t)
+    elif name == "resume_remote":
+        return resume_remote_scenario(t)
     elif name == "churn":
         bg = twin.Churn(t, TPL, SHAPE, pool=4, stops_per_min=6.0)
         bg.start()
@@ -224,6 +329,7 @@ def scenario(t, name):
     verified = sum(1 for r in recs if r.get("outcome") == "verified")
     out = {"n": len(recs), "verified": verified,
            "ready_p50": q([r["ready_ms"] for r in recs if "ready_ms" in r], .5),
+           "client_samples": sorted(r["ready_ms"] for r in recs if r.get("ready_ms")),
            "phases": {k: v for k, v in p.items() if not k.startswith("_")}, "samples": p["_total_samples"],
            "phase_samples": p["_phase_samples"], "bg": getattr(bg, "ops", None)}
     if max(n for _, n in plan) > 1:
@@ -422,7 +528,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ledger", default=os.environ.get("SUITE_LEDGER", "suite.jsonl"))
     ap.add_argument("--out", default=os.environ.get("SUITE_OUT", "suite-latest.json"))
-    ap.add_argument("--only", default="solo,burst4,hotgate,churn,resume")
+    ap.add_argument("--only", default="solo,burst4,hotgate,churn,resume,resume_remote")
     a = ap.parse_args()
     t = BenchTarget()
     history = []

@@ -15,7 +15,7 @@ import math
 import statistics
 from statistics import NormalDist
 
-EXAM_VERSION = "exam-v3"
+EXAM_VERSION = "exam-v4"
 
 # Load profiles. "default" is prod's shape; "max" is the stress exam (6-wide
 # bursts, twice the background stop/start rate) for candidates that claim
@@ -55,6 +55,20 @@ EXAMS = {
                      "max": ("resume", "solo", "burst6", "churn2x", "hotgate")},
         "weights": {"default": {"resume": 0.45, "churn": 0.30, "solo": 0.12, "burst4": 0.08, "hotgate": 0.05},
                     "max": {"resume": 0.35, "churn2x": 0.30, "solo": 0.10, "burst6": 0.15, "hotgate": 0.10}},
+    },
+    "exam-v4": {  # OEC v4 (metrics-design.md §7, metrics-inventory.md): prod user-wait-seconds saved per day.
+        # Weights = each phase group's measured share of prod user wait (72 h, 2026-10-13..15):
+        # resume.fetch 70 % (the stop-snap is assembled through CAS at /start: ~94 % of
+        # resumes today), resume.restore 19 %, creates 12 % split by how they arrive
+        # (busy host / overlap / hot gate). solo has weight 0: the most sensitive and
+        # least aligned scenario, a screening signal, not part of the objective.
+        "method": "hl",
+        "profiles": {"default": ("resume_remote", "resume", "churn", "burst4", "hotgate", "solo")},
+        "weights": {"default": {"resume_remote": 0.70, "resume": 0.19, "churn": 0.087, "burst4": 0.013, "hotgate": 0.010, "solo": 0.0}},
+        "prod_wait_s_per_day": 130000,   # covered user-wait seconds/day the weights apportion
+        "uncovered": {"create.cp_tx": "~1.5 s x 3,140/day of create transaction + pickup the twin's CP does not model",
+                      "start.503_retries": "/start answers 503 on 27.5 % of calls (prod-only)"},
+        "win_score": 0.995,               # >= 0.5 % of total prod wait
     },
 }
 PROFILES = EXAMS[EXAM_VERSION]["profiles"]
@@ -238,7 +252,8 @@ def aa_pool(suite_rows, weights):
 def score_hl(rows, profile="default", exam=EXAM_VERSION, suite_rows=None):
     w_all = EXAMS[exam]["weights"][profile]
     present = {r["scenario"] for r in rows}
-    w = {s: v for s, v in w_all.items() if s in present}  # an older ledger is scored over what it measured
+    screening = sorted(s for s, v in w_all.items() if not v and s in present)  # weight 0: reported, not scored
+    w = {s: v for s, v in w_all.items() if s in present and v}  # an older ledger is scored over what it measured
     dropped = sorted(set(w_all) - set(w))
     W = sum(w.values())
     # The A/A reference is normalized by the SAME weights as this rating's score.
@@ -308,9 +323,30 @@ def score_hl(rows, profile="default", exam=EXAM_VERSION, suite_rows=None):
                   "weight": w[s], "aa": bool(ps), "p": None}
         if math.exp(th) > 1 + REGRESSION_TOL and th - ts * ses > 0:
             gates.append(f"{s}: {100 * (math.exp(th) - 1):+.1f}% slower, 95% CI [{100 * (per[s]['ci'][0] - 1):+.1f}, {100 * (per[s]['ci'][1] - 1):+.1f}]%")
+    # Validity (exam-v4): the client must see what the host reports. A candidate
+    # that moves work past its own timing lines claims a host improvement the
+    # client does not get. Per scenario: host improvement (baseline - candidate
+    # median, host-timed) vs client improvement (same, client-timed); INVALID when
+    # the host claims more than max(25 ms, half its own claim) the client never saw.
+    timing = {}
+    for s_ in w:
+        def med(arm, client):
+            return [statistics.median(r["client_samples"] if client else units_of(r)) for r in rows
+                    if r["scenario"] == s_ and r["arm"] == arm and r.get("client_samples") and units_of(r)]
+        hA, hB, cA, cB = med("A", False), med("B", False), med("A", True), med("B", True)
+        if hA and hB and cA and cB:
+            host_impr = statistics.mean(hA) - statistics.mean(hB)
+            client_impr = statistics.mean(cA) - statistics.mean(cB)
+            gap = host_impr - client_impr
+            timing[s_] = {"host_impr_ms": round(host_impr, 1), "client_impr_ms": round(client_impr, 1)}
+            if gap > max(25.0, 0.5 * abs(host_impr)):
+                return {"exam": exam, "profile": profile, "verdict": "INVALID", "gates": gates, "per_scenario": {},
+                        "invalid": [f"{s_}: the host reports {host_impr:.0f} ms better, the client sees {client_impr:.0f} ms "
+                                    f"(work moved past the host's own timing?)"], "timing": timing}
+    win_score = EXAMS[exam].get("win_score", WIN_SCORE)
     if gates:
         verdict = "FAIL"
-    elif S_hi < 1 and S <= WIN_SCORE:
+    elif S_hi < 1 and S <= win_score:
         verdict = "WIN"
     else:
         verdict = "NEUTRAL"
@@ -320,7 +356,8 @@ def score_hl(rows, profile="default", exam=EXAM_VERSION, suite_rows=None):
             "pair_log_scores": [round(x, 6) for x in d], "sigma_pair": math.sqrt(var), "evalue": evalue(d, math.sqrt(var)),
             "speedup_pct": round(100 * (1 - S), 2), "ci_pct": [round(100 * (1 - S_hi), 2), round(100 * (1 - S_lo), 2)],
             "tail_speedup_pct": None, "certifies_pct": round(mde, 2), "pairs": n_p, "per_scenario": per, "gates": gates,
-            "scenarios_not_measured": dropped,
+            "scenarios_not_measured": dropped, "screening_only": screening, "timing": timing,
+            **_pws(exam, profile, per, S, S_lo, S_hi),
             "noise": {"pair_sd_pct": round(100 * math.sqrt(var), 3), "aa_sigma0_pct": round(100 * sigma0, 3), "aa_nu0": nu0,
                       "own_sd_pct": round(100 * math.sqrt(s_r2), 3) if n_p > 1 else None, "missing_from_aa": aa.get("missing", [])}}
 
@@ -452,3 +489,16 @@ def plan(suite_rows, weights, pairs=2, units_now=None):
     neyman = {s: max(1, round(score[s] / tot * cur_min / math.sqrt(UNIT_MINUTES.get(s, 0.1)))) for s in known}
     return {"components": comp, "no_history": unknown, "pair_sd_pct": round(100 * sd, 3), "certifies_pct_by_pairs": certify,
             "pairs_planned": pairs, "units_now": {s: units_now.get(s) for s in weights}, "neyman_units": neyman}
+
+
+def _pws(exam, profile, per, S, S_lo, S_hi):
+    """exam-v4+: the objective in user-wait seconds per day saved on prod (positive =
+    saved), per scenario and in total, with the score's CI mapped through."""
+    total = EXAMS[exam].get("prod_wait_s_per_day")
+    if not total:
+        return {}
+    w = EXAMS[exam]["weights"][profile]
+    W = sum(v for v in w.values() if v)
+    by = {s: round(total * (w[s] / W) * (1 - v["ratio"])) for s, v in per.items() if w.get(s)}
+    return {"wait_s_saved_per_day": round(total * (1 - S)), "wait_s_saved_ci": [round(total * (1 - S_hi)), round(total * (1 - S_lo))],
+            "wait_s_saved_by_scenario": by, "prod_wait_s_per_day": total, "uncovered": EXAMS[exam].get("uncovered")}

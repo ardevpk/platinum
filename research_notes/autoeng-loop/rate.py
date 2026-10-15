@@ -68,7 +68,7 @@ DROPIN = "/etc/systemd/system/platinum-host-agent.service.d/bench-arm.conf"
 CAND_BIN = "/usr/local/bin/host-agent.cand"
 BASE_BIN = "/usr/local/bin/host-agent.base"  # the candidate's own base, when the spec names one
 # Minutes per scenario on the twin, for the "will this collide with the suite" check.
-EST_MIN = {"solo": 1.7, "burst4": 1.5, "hotgate": 3.0, "churn": 2.7, "burst6": 1.8, "churn2x": 3.0, "resume": 4.5}
+EST_MIN = {"solo": 1.7, "burst4": 1.5, "hotgate": 3.0, "churn": 2.7, "burst6": 1.8, "churn2x": 3.0, "resume": 4.5, "resume_remote": 9.0}
 SUITE_HOURS = range(0, 24, 3)  # bench-suite.timer: *-*-* 00/3:15:00
 ENV_KEY = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 ENV_VAL = re.compile(r"^[A-Za-z0-9_.,:/=+-]{0,256}$")
@@ -175,7 +175,7 @@ def fresh_template(t, label, overlay=None):
 
 
 def run_scenario(t, name):
-    if name in ("solo", "burst4", "hotgate", "churn", "resume"):
+    if name in ("solo", "burst4", "hotgate", "churn", "resume", "resume_remote"):
         return suite.scenario(t, name)
     wait_idle(t)
     bg = None
