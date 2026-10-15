@@ -29,6 +29,14 @@
  },
  "1596": {
   "note": "CP: resident /start may use overcommit headroom; Retry-After",
-  "measure": "share of POST /v1/sandboxes/*/start answered 503 in the prod CP journal, 24 h before vs after (28.6% on 10-14/15)"
+  "measure": "share of POST /v1/sandboxes/*/start answered 503 in the prod CP journal, 24 h before vs after (28.6% on 10-14/15)",
+  "baseline": {
+   "window": "2026-10-15 16:45-22:45 UTC (6 h)",
+   "start_200": 4182,
+   "start_202": 2983,
+   "start_503": 1997,
+   "share_503": 0.218,
+   "how": "prod CP journal (platinum-control-plane@*): grep '[req] POST /v1/sandboxes/<id>/start <code>'"
+  }
  }
 }

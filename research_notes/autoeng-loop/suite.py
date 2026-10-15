@@ -163,7 +163,7 @@ def _resume_probe_setup(t, sid, dirty_gb, tag):
 
 def _resume_correct(t, sid, sums, pid, tag):
     """The guest came back as it was: RAM slices byte-identical, the pre-stop
-    process alive, and its clock within 1 s of the host (CP) clock."""
+    process alive, and its clock within 2 s of the host (CP) clock."""
     errs = []
     for off, want in sums.items():
         _, _, out = _exec(t, sid, f"dd if=/dev/shm/{tag} bs=1M skip={off} count=64 2>/dev/null | sha256sum | cut -c1-64")
@@ -175,9 +175,15 @@ def _resume_correct(t, sid, sums, pid, tag):
     t0 = time.time()
     _, _, out = _exec(t, sid, "date +%s.%N")
     t1 = time.time()
+    # 2 s, not 1: the agent sets the guest clock with busybox `date -s`, which takes
+    # whole seconds, so every resumed guest lands up to 1 s behind BY DESIGN
+    # (snapshot.go guestClockDriftMax). With the CP<->host offset (~0.1 s) a 1 s
+    # bound failed ~1 resume in 7 on prod's own agent and voided ratings as
+    # INVALID (2026-10-15 22:44, 3/16). The check exists for the frozen-clock bug
+    # (minutes behind), which 2 s still catches.
     try:
         skew = abs(float(out.strip()) - (t0 + t1) / 2)
-        if skew > 1.0 + (t1 - t0) / 2:
+        if skew > 2.0 + (t1 - t0) / 2:
             errs.append(f"guest clock off by {skew:.2f}s")
     except ValueError:
         errs.append("no guest clock reading")
@@ -194,7 +200,7 @@ def resume_remote_scenario(t, trials=6, pool=3, dirty_gb=2):
     stop-snap (e10b_hotgate.arm) -> /start. The unit is the host's own span from
     receiving sandbox.start to "resumed from stop-snap" (fetch + restore); the
     client's start -> verified exec is kept as client_samples. Correctness: RAM
-    slices byte-identical, a pre-stop process alive, clock within 1 s."""
+    slices byte-identical, a pre-stop process alive, clock within 2 s."""
     wait_idle(t)
     ids = []
     for _ in range(pool):
@@ -247,7 +253,7 @@ def resume_remote_scenario(t, trials=6, pool=3, dirty_gb=2):
         used_r.add(j)
         host.append(round((rs_lines[j][0] - st_lines[i][0]) * 1000.0, 1))
     out = {"n": trials, "verified": ok, "samples": sorted(host), "units": host, "client_samples": sorted(client),
-           "errors": errs[:5], "phases": {"total": {"p50": q(host, .5), "p90": q(host, .9),
+           "errors": errs[:20], "phases": {"total": {"p50": q(host, .5), "p90": q(host, .9),
                                                     "max": max(host) if host else None, "n": len(host)}}}
     if len(host) < ok:
         out["invalid"] = f"{ok - len(host)}/{ok} verified resumes without host start/resumed lines"
@@ -305,7 +311,7 @@ def resume_scenario(t, trials=8, pool=4, dirty_gb=2):
             used.add(hit)
             host.append(seen[hit][2])
     out = {"n": trials, "verified": ok, "samples": sorted(host), "units": host, "client_samples": sorted(client),
-           "errors": errs[:5], "phases": {"total": {"p50": q(host, .5), "p90": q(host, .9),
+           "errors": errs[:20], "phases": {"total": {"p50": q(host, .5), "p90": q(host, .9),
                                                     "max": max(host) if host else None, "n": len(host)}}}
     if len(host) < ok:
         out["invalid"] = f"{ok - len(host)}/{ok} verified resumes without a host resume line"

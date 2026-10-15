@@ -34,6 +34,9 @@ GH = "kortix-ai/platinum"
 KEY = os.path.expanduser("~/.ssh/platinum_prod_ed25519")
 CP = "ubuntu@51.158.243.127"
 CALIB = os.path.join(HERE, "calibration.jsonl")
+STATE = os.path.join(HERE, "ship_state.json")  # when each PR was first seen live on prod, and where
+CANARY = "51.158.248.122"  # general-pool prod host that takes an agent build first; the other hosts are the DiD control
+CANARY_HOURS = 24
 TRACK = os.path.join(HERE, "ship_track.json")  # {"<pr>": {"note": ..., "measure": "<prod metric/command>"}}
 PROD_WAIT_S_PER_DAY = 130_000  # evalspec exam-v4: the prod user-wait the score is a share of
 
@@ -54,7 +57,8 @@ def has_commit(sha):
 def prod_versions():
     """{host_id: agent sha12} and the CP's source sha, read-only."""
     q = ("SET default_transaction_read_only=on; BEGIN READ ONLY; "
-         "SELECT id || ' ' || coalesce(agent_version,'') FROM hosts WHERE state NOT IN ('deleted','retired'); COMMIT;")
+         "SELECT id || ' ' || coalesce(public_ip::text,'') || ' ' || coalesce(agent_version,'') FROM hosts "
+         "WHERE state NOT IN ('deleted','retired'); COMMIT;")
     cmd = ("sudo -n bash -c 'set -a; . /etc/platinum.env; set +a; psql \"$DATABASE_URL\" -X -A -t -q' <<'SQL'\n" + q +
            "\nSQL\nsudo -n grep -oE '^PT_SOURCE_VERSION=git:[0-9a-f]+' /etc/platinum.env")
     _, out = sh("ssh", "-i", KEY, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", CP, cmd, timeout=60)
@@ -63,8 +67,8 @@ def prod_versions():
         if line.startswith("PT_SOURCE_VERSION="):
             cp = line.split("git:")[1]
         elif line.startswith("host_") and "git:" in line:
-            hid, ver = line.split(" ", 1)
-            hosts[hid] = ver.split("git:")[1].strip()
+            hid, ip, ver = line.split(" ", 2)
+            hosts[hid] = {"ip": ip, "sha": ver.split("git:")[1].strip()}
     return hosts, cp
 
 
@@ -103,20 +107,25 @@ def kind_of(p):
     return k or {"other"}
 
 
-def bench_rows(lb, n, head):
-    """The eval's entries for PR n: by pr field, or by the head sha in the id."""
-    es = [e for e in lb.get("entries") or [] if e.get("pr") == n or (head and head[:7] in (e.get("id") or ""))]
+def bench_rows(lb, n, head, branch=None):
+    """The eval's entries for PR n: by pr field, the head sha in the id, or the branch
+    slug (submit.sh names a ref gh/<branch> as gh-<branch>-<sha7>; a branch updated
+    from main has a new head but is still the same candidate)."""
+    slug = "gh-" + branch.replace("/", "-") + "-" if branch else None
+    mine = lambda x: (x.get("pr") == n or (head and head[:7] in (x.get("id") or ""))
+                      or (slug and (x.get("id") or "").startswith(slug)))
+    es = [e for e in lb.get("entries") or [] if mine(e)]
     first = [e for e in es if not e.get("confirm_of")]
     conf = [e for e in es if e.get("confirm_of")]
     now = lb.get("now") or {}
     pending = (lb.get("queue") or []) + ([{"id": now["id"], "pr": None}] if now.get("state") == "rating" and now.get("id") else [])
-    queued = [q for q in pending if q.get("pr") == n or (head and head[:7] in (q.get("id") or ""))]
+    queued = [q for q in pending if mine(q)]
     return first, conf, queued
 
 
-def stage(n, p, lb, hosts, cp, calib, track):
+def stage(n, p, lb, hosts, cp, calib, track, state):
     head = p.get("headRefOid")
-    first, conf, queued = bench_rows(lb, n, head)
+    first, conf, queued = bench_rows(lb, n, head, p.get("headRefName"))
     best = sorted(first, key=lambda e: (e.get("exam") or "", e.get("ts") or 0))[-1] if first else None
     kinds = kind_of(p)
     merge = (p.get("mergeCommit") or {}).get("oid")
@@ -140,10 +149,14 @@ def stage(n, p, lb, hosts, cp, calib, track):
     row.update({f"on_{b}": v for b, v in on.items()})
     live = {}
     if merge and "agent" in kinds:
-        known = {h: v for h, v in hosts.items() if has_commit(v)}
-        live["agent_hosts"] = f"{sum(is_ancestor(merge, v) for v in known.values())}/{len(hosts)}"
+        known = {h: v for h, v in hosts.items() if has_commit(v["sha"])}
+        on_ips = sorted(v["ip"] for v in known.values() if is_ancestor(merge, v["sha"]))
+        live["agent_hosts"] = f"{len(on_ips)}/{len(hosts)}"
         if len(known) < len(hosts):
             live["agent_unknown"] = len(hosts) - len(known)
+        st = state.setdefault(str(n), {})
+        if on_ips and not st.get("first_live_ts"):
+            st.update(first_live_ts=time.time(), first_live_ips=on_ips)  # the canary start: the DiD's --at
     if merge and "cp" in kinds and cp:
         live["cp"] = is_ancestor(merge, cp) if has_commit(cp) else None
     row["live"] = live
@@ -177,8 +190,17 @@ def stage(n, p, lb, hosts, cp, calib, track):
         nxt = "promote main -> staging"
     elif not on["prod"]:
         nxt = "promote staging -> prod"
+    elif "agent" in kinds and agent_all[0] == "0":
+        nxt = f"canary: deploy-hosts.yml environment=Production hosts={CANARY} (one host; the rest are the control)"
+    elif "agent" in kinds and not agent_done and not meas:
+        st = state.get(str(n), {})
+        at = time.strftime("%Y-%m-%d %H:%M", time.gmtime(st.get("first_live_ts", time.time())))
+        due = st.get("first_live_ts", time.time()) + CANARY_HOURS * 3600
+        cmd = f"prod_effect.py --metric resume,create --treated {','.join(st.get('first_live_ips', [CANARY]))} --at '{at}' --hours {CANARY_HOURS}"
+        nxt = (f"measure canary now: {cmd}" if time.time() >= due
+               else f"wait: canary soaking until {time.strftime('%H:%M UTC', time.gmtime(due))}, then {cmd}")
     elif "agent" in kinds and not agent_done:
-        nxt = f"roll prod hosts (deploy-hosts.yml): live on {live.get('agent_hosts')}"
+        nxt = f"roll the rest (deploy-hosts.yml environment=Production): canary measured {meas[-1].get('prod_pct')}%, live on {live.get('agent_hosts')}"
     elif "cp" in kinds and live.get("cp") is False:
         nxt = "deploy-cp to prod: the CP is behind"
     elif not meas:
@@ -206,8 +228,10 @@ def main():
         fut_v = ex.submit(prod_versions)
         views = dict(zip(sorted(prs), ex.map(pr_view, sorted(prs))))
         hosts, cp = fut_v.result()
-    rows = [stage(n, p, lb, hosts, cp, calib, track.get(str(n), {})) for n, p in sorted(views.items()) if p]
-    order = ["mark ready", "CI", "merge", "promote", "roll", "deploy", "measure", "queue", "wait", "rate", "eval said",
+    state = json.load(open(STATE)) if os.path.exists(STATE) else {}
+    rows = [stage(n, p, lb, hosts, cp, calib, track.get(str(n), {}), state) for n, p in sorted(views.items()) if p]
+    json.dump(state, open(STATE, "w"), indent=1)
+    order = ["mark ready", "CI", "merge", "promote", "canary", "measure", "roll", "deploy", "queue", "wait", "rate", "eval said",
              "confirmation said", "closed", "done"]
     rows.sort(key=lambda r: next((i for i, k in enumerate(order) if r["next"].startswith(k)), 99))
     for r in rows:
@@ -218,7 +242,8 @@ def main():
         print(f"#{r['pr']:<5} {r['kind']:9s} {eff}{uh:>14}  ci={r['ci'][:14]:14s} {'M' if r['merged'] else '-'}"
               f"{'S' if r['on_staging'] else '-'}{'P' if r['on_prod'] else '-'} {live:22s} -> {r['next']}")
     shipped = sum(1 for r in rows if r["on_prod"])
-    print(f"{len(rows)} PRs tracked · {shipped} on prod · prod CP {cp} · host agents {sorted(set(hosts.values()))}")
+    print(f"{len(rows)} PRs tracked · {shipped} on prod · prod CP {cp} · host agents "
+          f"{sorted(set(v['sha'] for v in hosts.values()))}")
     if a.json:
         json.dump({"ts": time.time(), "rows": rows, "cp": cp, "hosts": hosts}, open(a.json, "w"))
 
