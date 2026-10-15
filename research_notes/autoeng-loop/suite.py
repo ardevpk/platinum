@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""The 24/7 twin suite: a fixed set of prod-shaped scenarios, run on a timer, each
+result compared with the trailing runs so a regression is flagged the run it
+appears in.
+
+Scenarios (sized for an 8-core / 64 GB twin, prod's hot shape 4c/8GB/20GB):
+  solo       12 creates one after another               — the common case (prod k=1 is 87%)
+  burst4     3 bursts of 4 simultaneous creates          — prod's 4+-in-flight tail
+  hotgate    6 creates, each 1 s after two starts that must fetch their snapshot
+             (both heavy-op gate slots held, E10b's design)    — P9 / #1571
+  churn      12 creates while 4 sandboxes cycle stop→start — E3's background byte-moving
+
+Per scenario: verified/n and p50/p90/max of host total and of the phases that
+explain it (materialize, cloneRootfs, startVM, waitGuestReady), read from the
+twin's own [perf] lines for exactly the sandboxes the scenario created.
+
+Regression rule: a scenario's statistic (host-total p50; for bursts the median
+of burst means, see burst_stat) more than its gate above the median of its last
+5 valid runs, with a Mann-Whitney p < 0.01 against the pooled samples of those
+runs, is flagged. The gate is 5x the scenario's own run-to-run MAD, clamped to
+5-15 %. One noisy run does not page anyone; a real shift does.
+
+Validity: a run measures the code only if the twin still looks like prod. The
+preflight checks the outcomes past contaminations broke (run 1: creates split
+across two hosts after the reconciler lifted a cordon; run 5: +300 ms per S3
+connect after a systemd upgrade restarted networkd and dropped the assigned
+IPv6), heals what it safely can, and marks the run invalid otherwise. An invalid
+run is recorded and shown, but flags nothing and never enters a baseline.
+
+  BENCH_API=… BENCH_API_KEY=… BENCH_ADMIN_TOKEN=… TWIN_HOST=ubuntu@<ip> \
+    python3 suite.py --ledger suite.jsonl --out suite-latest.json
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures as cf
+import hashlib
+import json
+import os
+import statistics
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "ascent"))
+sys.path.insert(0, HERE)
+from ascent.adapters.platinum_live import BenchTarget, one_task, wait_idle  # noqa: E402
+from ab_analyze import mwu  # noqa: E402
+import e10b_hotgate  # noqa: E402
+import twin  # noqa: E402
+
+TPL = "kortix-twin"
+SHAPE = (4, 8192, 20)
+PHASES = ("total", "materialize", "cloneRootfs", "startVM", "waitGuestReady")
+PROD_KERNEL = "6.8.0-88-generic"  # every prod host, 2026-10-15
+S3_CONNECT_MAX_MS = 50.0  # prod hosts measure 10-24 ms; the IPv6 trap measures ~200-300 ms
+
+
+def q(v, p):
+    v = sorted(v)
+    return v[min(len(v) - 1, int(p * (len(v) - 1)))] if v else None
+
+
+def run_creates(t, label, plan, hold_s=5.0):
+    """plan: list of (delay_s, n_simultaneous). Returns (records, ids)."""
+    run_id = f"suite-{label}-{int(time.time())}"
+    recs, lock = [], threading.Lock()
+
+    def go(burst):
+        r = one_task(t, TPL, *SHAPE, run_id, hold_s=hold_s, ready_timeout=180.0, retries=8)
+        r["burst"] = burst
+        with lock:
+            recs.append(r)
+
+    t0 = time.time()
+    with cf.ThreadPoolExecutor(16) as ex:
+        for bi, (delay, n) in enumerate(plan):
+            time.sleep(max(0.0, t0 + delay - time.time()))
+            list(ex.map(go, [bi] * n))
+    return recs, {r.get("id") for r in recs if r.get("id")}
+
+
+def perf_for(since, ids):
+    per = {sid: d for sid, d in twin.host_perf("epyc", since).items() if sid in ids}
+    out = {}
+    for ph in PHASES:
+        v = [d[ph] for d in per.values() if ph in d]
+        out[ph] = {"p50": q(v, .5), "p90": q(v, .9), "max": max(v) if v else None, "n": len(v)}
+    out["_total_samples"] = sorted(d["total"] for d in per.values() if "total" in d)
+    out["_phase_samples"] = {ph: [d.get(ph) for d in per.values()] for ph in PHASES}  # aligned per create
+    out["_per"] = per
+    return out
+
+
+def burst_stat(recs, per):
+    """Median over bursts of each burst's mean host total. A 4-wide burst is a
+    staircase (clones of one template serialize, ~400 ms a step), and the p50 of
+    3x4 samples sits exactly on the step-2/step-3 edge: one slow burst moved it a
+    whole step (1,866 -> 2,250 ms, runs 2-3 of 2026-10-15) with nothing changed."""
+    by = {}
+    for r in recs:
+        tot = per.get(r.get("id") or "", {}).get("total")
+        if tot is not None:
+            by.setdefault(r["burst"], []).append(tot)
+    means = [statistics.mean(v) for v in by.values() if v]
+    return round(statistics.median(means), 1) if means else None
+
+
+def scenario(t, name):
+    wait_idle(t)
+    since = twin.ssh("epyc", "date '+%Y-%m-%d %H:%M:%S'").strip()
+    bg = None
+    if name == "solo":
+        plan = [(i * 6.0, 1) for i in range(12)]
+    elif name == "burst4":
+        plan = [(i * 30.0, 4) for i in range(3)]
+    elif name == "hotgate":
+        return hotgate(t)
+    elif name == "churn":
+        bg = twin.Churn(t, TPL, SHAPE, pool=4, stops_per_min=6.0)
+        bg.start()
+        since = twin.ssh("epyc", "date '+%Y-%m-%d %H:%M:%S'").strip()
+        plan = [(i * 8.0, 1) for i in range(12)]
+    else:
+        raise ValueError(name)
+    try:
+        recs, ids = run_creates(t, name, plan)
+    finally:
+        if bg:
+            bg.stop()
+    time.sleep(3)
+    p = perf_for(since, ids)
+    verified = sum(1 for r in recs if r.get("outcome") == "verified")
+    out = {"n": len(recs), "verified": verified,
+           "ready_p50": q([r["ready_ms"] for r in recs if "ready_ms" in r], .5),
+           "phases": {k: v for k, v in p.items() if not k.startswith("_")}, "samples": p["_total_samples"],
+           "phase_samples": p["_phase_samples"], "bg": getattr(bg, "ops", None)}
+    if max(n for _, n in plan) > 1:
+        out["stat"] = {"name": "burst_mean_p50", "value": burst_stat(recs, p["_per"])}
+    if p["total"]["n"] < verified:  # a create the twin never logged ran somewhere else
+        out["invalid"] = f"{verified - p['total']['n']}/{verified} verified creates not on the twin"
+    return out
+
+
+def hotgate(t, trials=6, pool=4):
+    """E10b's trial, repeated: two armed sandboxes start (each fetches under a
+    foreground gate slot), and a hot-template create follows 1 s later. On prod
+    code the create waits for a slot (~1.4 s on the twin); with #1571 it does not."""
+    ids = []
+    for _ in range(pool):
+        c, b, _ = t.req("POST", "/v1/sandboxes", {"template": TPL, "cpu": SHAPE[0], "ram_mb": SHAPE[1], "disk_gb": SHAPE[2],
+                                                  "metadata": {"bench_run": "suite-hotgate-pool"}}, timeout=90)
+        if isinstance(b, dict) and b.get("id"):
+            ids.append(b["id"])
+    try:
+        for sid in ids:
+            e10b_hotgate.state(t, sid, {"running"})
+        armed = [sid for sid in ids if e10b_hotgate.arm(t, sid)]
+        mats, tots, ok = [], [], 0
+        for k in range(trials):
+            pair = [armed[(2 * k) % len(armed)], armed[(2 * k + 1) % len(armed)]]
+            since = twin.ssh("epyc", "date '+%Y-%m-%d %H:%M:%S'").strip()
+            for sid in pair:
+                t.req("POST", f"/v1/sandboxes/{sid}/start", {}, timeout=120)
+            time.sleep(1.0)
+            r = one_task(t, TPL, *SHAPE, f"suite-hotgate-{int(time.time())}", hold_s=3.0, ready_timeout=180.0, retries=8)
+            ok += r.get("outcome") == "verified"
+            time.sleep(2)
+            m, _skipped, tot = e10b_hotgate.materialize_of(since, r.get("id") or "none")
+            if m is not None:
+                mats.append(m)
+            if tot is not None:
+                tots.append(tot)
+            for sid in pair:  # re-arm for the next trial that uses this pair
+                e10b_hotgate.state(t, sid, {"running"})
+                e10b_hotgate.arm(t, sid)
+    finally:
+        for sid in ids:
+            t.req("DELETE", f"/v1/sandboxes/{sid}", timeout=60)
+    ph = {p: {"p50": None, "p90": None, "max": None, "n": 0} for p in PHASES}
+    ph["total"] = {"p50": q(tots, .5), "p90": q(tots, .9), "max": max(tots) if tots else None, "n": len(tots)}
+    ph["materialize"] = {"p50": q(mats, .5), "p90": q(mats, .9), "max": max(mats) if mats else None, "n": len(mats)}
+    out = {"n": trials, "verified": ok, "ready_p50": None, "phases": ph, "samples": sorted(tots), "bg": {"armed": len(armed)}}
+    if len(tots) < ok:
+        out["invalid"] = f"{ok - len(tots)}/{ok} verified creates not on the twin"
+    return out
+
+
+def fingerprint(t):
+    """What was measured: the twin's agent binary and kernel, the CP's version."""
+    md5 = twin.ssh("epyc", "md5sum /usr/local/bin/host-agent | cut -c1-12").strip()
+    kern = twin.ssh("epyc", "uname -r").strip()
+    sched = twin.ssh("epyc", "cat /sys/block/nvme0n1/queue/scheduler").strip()
+    code, b, _ = t.req("GET", "/health", timeout=10)
+    ver = (b or {}).get("version") if isinstance(b, dict) else None
+    return {"agent_md5": md5, "kernel": kern, "scheduler": sched, "cp_version": ver}
+
+
+def _probe():
+    out = twin.ssh("epyc", "echo kernel=$(uname -r); echo nproc=$(nproc); "
+                   "echo sched=$(cat /sys/block/nvme0n1/queue/scheduler); "
+                   "echo agent=$(systemctl is-active platinum-host-agent); "
+                   "echo cpus=$(systemctl show pt-vms.slice -p AllowedCPUs --value); "
+                   "echo s3=$(for i in 1 2 3; do curl -s -o /dev/null -w '%{time_connect} ' --max-time 3 "
+                   "https://s3.fr-par.scw.cloud/; done)", timeout=60)
+    kv = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    conn = [float(x) * 1000 for x in kv.get("s3", "").split() if float(x) > 0]
+    kv["s3_ms"] = round(min(conn), 1) if conn else None
+    return kv
+
+
+def _cpu_count(spec):
+    n = 0
+    for part in filter(None, spec.split(",")):
+        a, _, b = part.partition("-")
+        n += int(b or a) - int(a) + 1
+    return n
+
+
+def _failures(t, kv):
+    bad = {}
+    if kv.get("kernel") != PROD_KERNEL:
+        bad["kernel"] = f"kernel {kv.get('kernel')} != prod {PROD_KERNEL}"
+    if kv.get("nproc") != "8":
+        bad["nproc"] = f"nproc {kv.get('nproc')} != 8"
+    if not kv.get("sched", "").startswith("[none]"):
+        bad["sched"] = f"scheduler {kv.get('sched')} != none (prod)"
+    if kv.get("agent") != "active":
+        bad["agent"] = f"host-agent {kv.get('agent')}"
+    if kv.get("cpus") and _cpu_count(kv["cpus"]) < 8:
+        bad["cpus"] = f"pt-vms.slice pinned to {kv['cpus']} (a cpuset experiment left it)"
+    if kv.get("s3_ms") is None or kv["s3_ms"] > S3_CONNECT_MAX_MS:
+        bad["s3"] = f"S3 connect {kv.get('s3_ms')} ms > {S3_CONNECT_MAX_MS:.0f} (IPv6 source trap, BENCH.md #7)"
+    if t.admin:
+        code, b, _ = t.req("GET", "/v1/admin/hosts", admin=True, timeout=15)
+        rows = b if isinstance(b, list) else (b or {}).get("hosts", []) if isinstance(b, dict) else []
+        ready = [h for h in rows if isinstance(h, dict) and h.get("state") == "ready"]
+        if code == 200 and len(ready) != 1:
+            bad["hosts"] = f"{len(ready)} ready hosts, want only the twin (P10 cordon trap)"
+    return bad
+
+
+def preflight(t):
+    """Probe, heal what is safe to heal (network, cpuset), probe again. A stopped
+    agent or a wrong kernel is not healed: that is a finding, not noise."""
+    kv = _probe()
+    bad, healed = _failures(t, kv), []
+    if "s3" in bad:
+        twin.ssh("epyc", "sudo -n networkctl reconfigure $(ip -o -6 route show default | awk '{print $5; exit}')")
+        time.sleep(15)
+        healed.append("networkctl reconfigure (s3)")
+    if "cpus" in bad:
+        twin.set_cores("epyc", 0)
+        healed.append("set_cores 0 (cpus)")
+    if healed:
+        kv = _probe()
+        bad = _failures(t, kv)
+    return {"probe": kv, "healed": healed, "invalid": sorted(bad.values())}
+
+
+def regressions(history, cur, name):
+    def stat(s):  # the scenario's own summary statistic when it declares one, else the host-total p50
+        return (s.get("stat") or {}).get("value") if "stat" in cur else s["phases"]["total"]["p50"]
+
+    prev = [h for h in history if name in h.get("scenarios", {}) and not h.get("invalid")
+            and not h["scenarios"][name].get("invalid") and not h["scenarios"][name].get("error")
+            and stat(h["scenarios"][name])][-5:]
+    if len(prev) < 3:
+        return None
+    vals = [stat(h["scenarios"][name]) for h in prev]
+    base = statistics.median(vals)
+    pooled = [x for h in prev for x in h["scenarios"][name].get("samples", [])]
+    now = stat(cur)
+    if not now or not base or not pooled or not cur["samples"]:
+        return None
+    p = mwu(pooled, cur["samples"])
+    worse = (now - base) / base
+    # The gate scales with how noisy this scenario has actually been: 5x its
+    # run-to-run MAD, never under 5 %, never over 15 %. Solo/burst4 measure ~1 %
+    # apart run to run, so a fixed 15 % gate let a 10 % regression through.
+    mad = statistics.median(abs(v - base) for v in vals) / base
+    thr = min(0.15, max(0.05, 5 * mad))
+    return {"stat": (cur.get("stat") or {}).get("name", "p50"), "baseline_p50": base, "now_p50": now,
+            "delta": round(worse, 3), "p": p, "gate": round(thr, 3), "flag": worse > thr and p < 0.01}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ledger", default=os.environ.get("SUITE_LEDGER", "suite.jsonl"))
+    ap.add_argument("--out", default=os.environ.get("SUITE_OUT", "suite-latest.json"))
+    ap.add_argument("--only", default="solo,burst4,hotgate,churn")
+    a = ap.parse_args()
+    t = BenchTarget()
+    history = []
+    if os.path.exists(a.ledger):
+        for line in open(a.ledger):
+            try:
+                history.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+    pf = preflight(t)
+    run = {"ts": time.time(), "fingerprint": fingerprint(t), "preflight": pf, "invalid": pf["invalid"],
+           "scenarios": {}, "regressions": {}}
+    print(f"preflight s3 {pf['probe'].get('s3_ms')} ms kernel {pf['probe'].get('kernel')} "
+          f"healed {pf['healed'] or '-'} invalid {pf['invalid'] or '-'}", flush=True)
+    for name in a.only.split(","):
+        t0 = time.time()
+        try:
+            run["scenarios"][name] = scenario(t, name)
+        except Exception as e:  # noqa: BLE001 — one broken scenario must not lose the others
+            run["scenarios"][name] = {"error": repr(e)[:300]}
+            continue
+        run["scenarios"][name]["wall_s"] = round(time.time() - t0, 1)
+        r = regressions(history, run["scenarios"][name], name)
+        why = run["invalid"] or run["scenarios"][name].get("invalid")
+        if r and why:  # measured, shown, but a drifted twin cannot accuse the code
+            r["flag"], r["suppressed"] = False, why if isinstance(why, str) else "; ".join(why)
+        if r:
+            run["regressions"][name] = r
+        ph = run["scenarios"][name]["phases"]
+        print(f"{name:8s} {run['scenarios'][name]['verified']}/{run['scenarios'][name]['n']} "
+              f"total p50 {ph['total']['p50']} p90 {ph['total']['p90']} max {ph['total']['max']} | "
+              f"materialize p90 {ph['materialize']['p90']} | {r if r else 'no baseline yet'}", flush=True)
+    run["id"] = hashlib.sha1(json.dumps(run["fingerprint"], sort_keys=True).encode()).hexdigest()[:8] + f"-{int(run['ts'])}"
+    with open(a.ledger, "a") as f:
+        f.write(json.dumps(run) + "\n")
+    latest = {"latest": run, "history": [{"ts": h["ts"], "fingerprint": h.get("fingerprint"),
+                                          "p50": {k: v.get("phases", {}).get("total", {}).get("p50")
+                                                  for k, v in h.get("scenarios", {}).items()},
+                                          "flags": [k for k, v in h.get("regressions", {}).items() if v.get("flag")],
+                                          "invalid": h.get("invalid") or []}
+                                         for h in (history + [run])[-60:]]}
+    latest["latest"] = json.loads(json.dumps(run))  # the ledger keeps the samples; the panel does not need them
+    for s in latest["latest"]["scenarios"].values():
+        s.pop("samples", None)
+        s.pop("phase_samples", None)
+    tmp = a.out + ".tmp"
+    json.dump(latest, open(tmp, "w"))
+    os.replace(tmp, a.out)
+    flagged = [k for k, v in run["regressions"].items() if v.get("flag")]
+    if run["invalid"]:
+        print("INVALID RUN (twin drift): " + "; ".join(run["invalid"]), flush=True)
+    print("REGRESSION: " + ", ".join(flagged) if flagged else "no regression", flush=True)
+
+
+if __name__ == "__main__":
+    main()
