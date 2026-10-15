@@ -114,21 +114,26 @@ def main():
     a = ap.parse_args()
     hyps = {h["id"]: h for h in json.load(open(os.path.join(HERE, "hypotheses.json")))["hypotheses"]}
     h = hyps[a.hid]
-    pid = f"{a.hid}-{int(time.time())}"
+    # Unique per run: a swarm starts several proposals in the same second.
+    pid = f"{a.hid}-{int(time.time())}-{os.getpid()}"
     wt = os.path.join(SCRATCH, pid)
     os.makedirs(SCRATCH, exist_ok=True)
     rec = {"id": pid, "hypothesis": h["id"], "title": h["title"], "ts": time.time(),
            "model": f"{a.model} ({a.effort})"}
 
     # Sparse: Codex edits host code only, and a swarm runs several of these at once
-    # on a laptop with little disk to spare.
-    rc, out = sh(["git", "-C", REPO, "worktree", "add", "--no-checkout", "--detach", wt, "origin/prod"])
-    if rc:
-        sys.exit(f"worktree failed: {out}")
-    rc, out = sh(["git", "-C", wt, "sparse-checkout", "set", "hosts"])
-    rc2, out2 = sh(["git", "-C", wt, "checkout", "--detach", "origin/prod"])
-    if rc or rc2:
-        sys.exit(f"sparse checkout failed: {out} {out2}")
+    # on a laptop with little disk to spare. Worktree setup touches the shared
+    # repo's config and locks, so concurrent proposals take turns here.
+    import fcntl
+    with open(os.path.join(REPO, ".git", "propose-worktree.lock"), "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        rc, out = sh(["git", "-C", REPO, "worktree", "add", "--no-checkout", "--detach", wt, "origin/prod"])
+        if rc:
+            sys.exit(f"worktree failed: {out}")
+        rc, out = sh(["git", "-C", wt, "sparse-checkout", "set", "hosts"])
+        rc2, out2 = sh(["git", "-C", wt, "checkout", "--detach", "origin/prod"])
+        if rc or rc2:
+            sys.exit(f"sparse checkout failed: {out} {out2}")
     base = sh(["git", "-C", wt, "rev-parse", "--short=12", "HEAD"])[1].strip()
     if a.base_patch:
         rc, out = sh(["git", "-C", wt, "apply", "--whitespace=nowarn", os.path.abspath(a.base_patch)])
