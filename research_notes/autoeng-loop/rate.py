@@ -312,6 +312,13 @@ def publish(spec, card, md5s, blocks, secs):
     return entry
 
 
+def _power():
+    try:
+        return evalspec.plan(suite_rows(), evalspec.WEIGHTS["default"])
+    except Exception as e:  # the header is a convenience
+        return {"error": repr(e)[:200]}
+
+
 def rebuild():
     rows = [json.loads(x) for x in open(LB_JSONL)] if os.path.exists(LB_JSONL) else []
     latest = {}
@@ -371,6 +378,7 @@ def rebuild():
         t_free = start + dt.timedelta(minutes=need)
     out = {"exam": evalspec.EXAM_VERSION, "weights": evalspec.WEIGHTS, "profiles": evalspec.PROFILES,
            "now": now_status, "next_suite": next_suite_slot(now).timestamp(), "plan": plan,
+           "power": _power(),
            "gates": {"regression_tol": evalspec.REGRESSION_TOL, "regression_p": evalspec.REGRESSION_P,
                      "win_score": evalspec.WIN_SCORE, "win_p": evalspec.WIN_P},
            "entries": rows, "queue": [{k: q.get(k) for k in ("id", "producer", "ref", "pr", "note")} for q in queued

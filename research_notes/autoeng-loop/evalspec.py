@@ -395,3 +395,60 @@ def elond(stream, alpha=FDR_ALPHA):
         R += hit
         out.append((hit, a_t))
     return out
+
+
+# ───────────────────────── power and allocation planner (stats-toolbox.md item 4) ─────────────────────────
+# Variance components per scenario from the suite's own history (log units):
+#   sigma_w  within a run (unit to unit), Qn of log units, median over runs
+#   sigma_b  between runs beyond what sigma_w explains: Qn(run centers)^2 - c * sigma_w^2 / m
+#            (c = pi/2: the run center is a median)
+# A block pair's weighted log score then has variance
+#   sigma_D^2 = 2 * sum_s (w_s/W)^2 * (sigma_b^2 + c * sigma_w^2 / m_s)
+# which gives the effect K pairs certify (80 % power, one-sided 5 %, above the bar)
+# and the Neyman split of units across scenarios for the same twin minutes.
+UNIT_MINUTES = {"solo": 6 / 60, "burst4": 30 / 60 / 4, "hotgate": 30 / 60, "churn": 8 / 60, "resume": 25 / 60}
+
+
+def plan(suite_rows, weights, pairs=2, units_now=None):
+    units_now = units_now or {"solo": 12, "burst4": 3, "hotgate": 6, "churn": 12, "resume": 8}
+    runs = [r for r in suite_rows if not r.get("invalid")]
+    W = sum(weights.values())
+    c = math.pi / 2
+    comp, unknown = {}, []
+    for s in weights:
+        logs = []
+        for r in runs:
+            sc = (r.get("scenarios") or {}).get(s)
+            if not sc or sc.get("invalid") or sc.get("error"):
+                continue
+            u = units_of({**sc, "scenario": s, "stat": (sc.get("stat") or {}).get("value")})
+            if len(u) >= 2:
+                logs.append([math.log(x) for x in u if x > 0])
+        if len(logs) < 3:
+            unknown.append(s)
+            continue
+        m = statistics.median(len(x) for x in logs)
+        sw = statistics.median(qn_scale(x) for x in logs)
+        centers = [statistics.median(x) for x in logs]
+        s_center = qn_scale(centers)  # EMPIRICAL run-to-run spread of the center: units in a run are not iid
+        sb2 = max(0.0, s_center ** 2 - c * sw ** 2 / m)
+        comp[s] = {"sigma_w_pct": round(100 * sw, 3), "sigma_center_pct": round(100 * s_center, 3),
+                   "sigma_b_pct": round(100 * math.sqrt(sb2), 3), "iid_predicted_center_pct": round(100 * math.sqrt(c * sw ** 2 / m), 3),
+                   "units": m, "runs": len(logs)}
+    # The pair variance uses the empirical center spread. (An iid-within-run model,
+    # c*sigma_w^2/m, over-predicts it ~3x on churn/hotgate: their spread is a stable
+    # bimodal shape, not noise, so the allocation hint below is only a hint.)
+    var_pair = sum(2 * (weights[s] / W) ** 2 * (comp[s]["sigma_center_pct"] / 100) ** 2 for s in comp)
+    for s in unknown:  # no history yet: the exam's conservative floor
+        var_pair += 2 * (weights[s] / W) ** 2 * RESUME_FLOOR ** 2
+    sd = math.sqrt(var_pair)
+    zz = NormalDist().inv_cdf(0.95) + NormalDist().inv_cdf(0.80)
+    certify = {k: round(100 * ((1 - WIN_SCORE) + zz * sd / math.sqrt(k)), 2) for k in (1, 2, 4, 8)}
+    # Neyman: units proportional to w * sigma_w / sqrt(minutes per unit), same total minutes
+    known = [s for s in comp]
+    cur_min = sum(units_now.get(s, 0) * UNIT_MINUTES.get(s, 0.1) for s in known)
+    score = {s: weights[s] * comp[s]["sigma_w_pct"] / math.sqrt(UNIT_MINUTES.get(s, 0.1)) for s in known}
+    tot = sum(score[s] * math.sqrt(UNIT_MINUTES.get(s, 0.1)) for s in known) or 1
+    neyman = {s: max(1, round(score[s] / tot * cur_min / math.sqrt(UNIT_MINUTES.get(s, 0.1)))) for s in known}
+    return {"components": comp, "no_history": unknown, "pair_sd_pct": round(100 * sd, 3), "certifies_pct_by_pairs": certify,
+            "pairs_planned": pairs, "units_now": {s: units_now.get(s) for s in weights}, "neyman_units": neyman}
