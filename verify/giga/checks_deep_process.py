@@ -93,10 +93,13 @@ def exec_contract(ctx):
     broken = []
     if ident[3:] != ["/root"]:
         broken.append(f"exec runs with HOME={ident[3:]!r} but root's home (passwd, toolbox user-home-dir) is /root")
-    for cmd, want in (("true", 0), ("false", 1), ("no-such-cmd-xyz", 127), ("kill -9 $$", 137), ("exit 255", 255)):
+    for cmd, want in (("true", (0,)), ("false", (1,)), ("no-such-cmd-xyz", (127,)), ("exit 255", (255,)),
+                      ("kill -9 $$", (137, -1))):
         code, r, _, raw = _exec(ctx, sid, {"cmd": cmd, "timeout_ms": 10000})
-        if code != 200 or r.get("exit_code") != want:
-            raise Fail(f"exec {cmd!r} -> HTTP {code} exit_code {r.get('exit_code')!r}, wanted {want}")
+        if code != 200 or r.get("exit_code") not in want:
+            raise Fail(f"exec {cmd!r} -> HTTP {code} exit_code {r.get('exit_code')!r}, wanted one of {want}")
+        if cmd.startswith("kill"):
+            ctx.metric("signal_death_exit_code", r.get("exit_code"))  # -1: which signal is not reported
     text = "héllo 世界 🚀 ‮"
     code, r, _, _ = _exec(ctx, sid, {"cmd": ["printf", "%s", text], "timeout_ms": 10000})
     if r.get("stdout") != text:

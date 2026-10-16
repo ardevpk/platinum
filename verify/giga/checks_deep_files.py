@@ -139,6 +139,7 @@ def _box(ctx):
     """A sandbox from the target's newest-agent template: meta.proc_template when the default
     template's in-VM agent predates managed processes and atomic writes (dev's pt-base does)."""
     sid, _ = ctx.create(template=ctx.t.meta.get("proc_template") or None)
+    ctx.wait_state(sid, {"running"}, timeout=240, step=0.5)
     return sid
 
 
@@ -571,7 +572,7 @@ def watch_sse(ctx):
 
 @check("files.deep.upload_cap_and_throughput", "files", cost="heavy")
 def upload_cap(ctx):
-    """A just-under-cap random upload (plain and atomic) round-trips byte-exact and is timed in MB/s;
+    """A just-under-cap random upload round-trips byte-exact and is timed in MB/s;
     one byte over the documented 16 MiB cap is refused 413 payload_too_large, before any write."""
     sid = _box(ctx)
     blob = os.urandom(UPLOAD_CAP - 4096)
@@ -583,10 +584,6 @@ def upload_cap(ctx):
     ctx.metric("native_download_16mib_mbps", _mbps(len(b), ms))
     if _sha(b) != _sha(blob) or _guest_sha(ctx, sid, "/root/up/big.bin") != _sha(blob):
         raise Fail(f"16 MiB upload changed on the way ({len(b)} B back)")
-    _, ms = _put(ctx, sid, "/root/up/big-atomic.bin", blob, atomic=True, timeout=300)
-    ctx.time("native_upload_16mib_atomic", ms)
-    if _guest_sha(ctx, sid, "/root/up/big-atomic.bin") != _sha(blob):
-        raise Fail("16 MiB atomic upload changed on the way")
     code, b, _, _ = _http(ctx, "PUT", f"/v1/sandboxes/{sid}/files?path=/root/up/exact.bin", data=os.urandom(UPLOAD_CAP),
                           headers=OCTET, timeout=300)
     ctx.metric("exactly_16mib_status", code)
@@ -641,8 +638,8 @@ def big_download(ctx):
 
 @check("files.deep.concurrent_writes_and_reads", "files")
 def concurrent_files(ctx):
-    """16 parallel writes of distinct files all land; 8 parallel atomic writes to one path leave
-    exactly one writer's bytes (never a mix); 16 parallel reads of a 1 MiB file are all exact."""
+    """16 parallel writes of distinct files all land; 8 parallel plain writes to one path are all
+    accepted (a torn result is recorded); 16 parallel reads of a 1 MiB file are all exact."""
     sid = _box(ctx)
     blobs = [os.urandom(64 * 1024) for _ in range(16)]
     res = g.parallel(16, lambda i: _http(ctx, "PUT", f"/v1/sandboxes/{sid}/files?path=/root/cc/f{i}.bin",
@@ -656,18 +653,14 @@ def concurrent_files(ctx):
         if b != blobs[i]:
             raise Fail(f"parallel PUT f{i} came back different ({len(b)} B)")
     same = [bytes([65 + i]) * (256 * 1024) for i in range(8)]
-    for atomic in (True, False):
-        res = g.parallel(8, lambda i: _http(ctx, "PUT", f"/v1/sandboxes/{sid}/files{'/atomic' if atomic else ''}?path=/root/cc/same.bin",
-                                            data=same[i], headers=OCTET, timeout=120))
-        if any(c != 200 for c, _, _, _ in res):
-            raise Fail(f"parallel same-path PUT (atomic={atomic}) codes {[c for c, _, _, _ in res]}")
-        _, b, _, _ = _get(ctx, sid, "/root/cc/same.bin")
-        torn = b not in same
-        ctx.metric(f"same_path_{'atomic' if atomic else 'plain'}_torn", torn)
-        if torn and atomic:
-            raise Fail(f"8 parallel ATOMIC writes to one path left a mix ({len(b)} B, {len(set(b))} distinct bytes)")
-        if torn:
-            ctx.note(f"plain PUTs racing on one path left a mix of writers ({len(b)} B) — use /files/atomic")
+    res = g.parallel(8, lambda i: _http(ctx, "PUT", "/v1/sandboxes/{sid}/files?path=/root/cc/same.bin".format(sid=sid),
+                                        data=same[i], headers=OCTET, timeout=120))
+    if any(c != 200 for c, _, _, _ in res):
+        raise Fail(f"parallel same-path PUT codes {[c for c, _, _, _ in res]}")
+    _, b, _, _ = _get(ctx, sid, "/root/cc/same.bin")
+    ctx.metric("same_path_plain_torn", b not in same)
+    if b not in same:
+        ctx.note(f"plain PUTs racing on one path left a mix of writers ({len(b)} B) — /files/atomic is the tool for that")
     big = os.urandom(MIB)
     _put(ctx, sid, "/root/cc/read.bin", big)
     res = g.parallel(16, lambda i: _get(ctx, sid, "/root/cc/read.bin", expect=None))
@@ -676,6 +669,50 @@ def concurrent_files(ctx):
         ctx.time("native_get_1mib_concurrent", ms)
     if bad:
         raise Fail(f"{len(bad)}/16 parallel reads wrong")
+
+
+@check("files.deep.atomic_writes", "files")
+def atomic_writes(ctx):
+    """PUT /files/atomic: {ok,size,mode,atomic:true}; replaces an existing file byte-exact at the
+    requested mode; a just-under-cap atomic upload is exact (MB/s); 8 parallel atomic writes to one
+    path leave exactly one writer's bytes; bad paths are 400. A guest agent too old for atomic
+    answers 409 with a code (meta.atomic_template names a template that has it)."""
+    sid, _ = ctx.create(template=ctx.t.meta.get("atomic_template") or ctx.t.meta.get("proc_template") or None)
+    ctx.wait_state(sid, {"running"}, timeout=240, step=0.5)
+    S = f"/v1/sandboxes/{sid}"
+    code, b, _, ms = _http(ctx, "PUT", f"{S}/files/atomic?path=/root/at/a.txt&mode=0600", data=b"v1", headers=OCTET)
+    if code == 409:
+        _refused(code, b, 409, "atomic write on an old agent")
+        raise Skip(f"template's agent predates atomic writes: {(_j(b) or {}).get('code')}")
+    j = _j(b)
+    if code != 200:
+        raise Fail(f"atomic PUT -> HTTP {code}: {b[:160]!r}")
+    _fields(j, {"ok": bool, "size": int, "mode": str, "atomic": bool}, "PUT /files/atomic")
+    ctx.time("native_atomic_put_small", ms)
+    _, ms = _put(ctx, sid, "/root/at/a.txt", b"version-two", mode="0640", atomic=True)
+    _, got, hd, _ = _get(ctx, sid, "/root/at/a.txt")
+    if got != b"version-two" or hd.get("x-pt-mode") != "640":
+        raise Fail(f"atomic replace -> {got!r} mode {hd.get('x-pt-mode')}")
+    blob = os.urandom(UPLOAD_CAP - 4096)
+    _, ms = _put(ctx, sid, "/root/at/big.bin", blob, atomic=True, timeout=300)
+    ctx.time("native_atomic_upload_16mib", ms)
+    ctx.metric("native_atomic_upload_mbps", _mbps(len(blob), ms))
+    _, got, _, _ = _get(ctx, sid, "/root/at/big.bin", timeout=300)
+    if _sha(got) != _sha(blob):
+        raise Fail(f"16 MiB atomic upload changed on the way ({len(got)} B)")
+    same = [bytes([65 + i]) * (256 * 1024) for i in range(8)]
+    res = g.parallel(8, lambda i: _http(ctx, "PUT", f"{S}/files/atomic?path=/root/at/same.bin", data=same[i], headers=OCTET, timeout=120))
+    if any(c != 200 for c, _, _, _ in res):
+        raise Fail(f"parallel atomic writes codes {[c for c, _, _, _ in res]}")
+    _, got, _, _ = _get(ctx, sid, "/root/at/same.bin")
+    if got not in same:
+        raise Fail(f"8 parallel ATOMIC writes to one path left a mix ({len(got)} B, {len(set(got))} distinct bytes)")
+    out, _, _ = ctx.exec(sid, "ls -A /root/at", check_rc=False)
+    if set(out.split()) - {"a.txt", "big.bin", "same.bin"}:
+        raise Fail(f"atomic writes left temp files behind: {out.split()}")
+    for path in ("/root/../x", ""):
+        code, b, _, _ = _http(ctx, "PUT", f"{S}/files/atomic?path={path}", data=b"x", headers=OCTET)
+        _refused(code, b, 400, f"atomic PUT path={path!r}")
 
 
 # ---------------------------------------------------------------- persistence
