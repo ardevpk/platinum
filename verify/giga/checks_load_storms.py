@@ -11,6 +11,9 @@
   load.cold_template_wave   a fresh template with 2 GB of unique data: 16 creates at once on a
                             host that has none of its chunks, then 16 with a warm cache.
 
+Opt-in: they Skip unless GIGA_LOAD=1 (the nightly load run sets it), so the 4x/day full
+bench run does not grow by an hour of storms.
+
 DESTRUCTIVE: they fill the host, evict snapshots and delete cache files. They run on the
 bench twin (under /run/bench-twin.lock via twin-run) or the load lane only: a target needs
 host access and "destructive" in its allow list. GIGA_LOAD_SMOKE=1 lets a tiny API-only
@@ -43,6 +46,8 @@ DISK_GUARD_PCT = 85  # host-agent's pressure path (stopsnap #1602): at 85% it dr
 # ----------------------------------------------------------------------------- shared
 
 def lane_only(ctx):
+    if os.environ.get("GIGA_LOAD") != "1" and os.environ.get("GIGA_LOAD_SMOKE") != "1":
+        raise Skip("storms run only when asked (GIGA_LOAD=1): each takes 10-30 min of the twin, too much for every scheduled full run")
     if lk.host_target(ctx) and "destructive" in ctx.t.allow:
         return True
     if os.environ.get("GIGA_LOAD_SMOKE") == "1":
@@ -492,6 +497,8 @@ def _fork(ctx, parent, sha):
     t0 = clock()
     code, b, _ = ctx.req("POST", f"/v1/sandboxes/{parent}/fork", {}, timeout=300)
     child = sk.new_sandbox_id(b)
+    if code in (429, 503):  # a refusal with a code is a shed (LOAD.md §1.3), reported apart from errors
+        return {"ok": False, "shed": True, "code": code, "error": f"shed {code}: {str((b or {}).get('error') if isinstance(b, dict) else b)[:80]}"}
     if code not in (200, 201, 202) or not child:
         return {"ok": False, "error": f"fork -> {code}: {str(b)[:160]}"}
     ctx.sandboxes.append(child)
@@ -564,14 +571,19 @@ def fork_storm(ctx):
                 seen_b = ctx.exec(b, "cat /root/giga-sib 2>/dev/null || echo none", check_rc=False)[0].strip()
                 seen_p = ctx.exec(parent, "cat /root/giga-sib 2>/dev/null || echo none", check_rc=False)[0].strip()
                 iso = seen_b == "none" and seen_p == "none"
-            row = {"n": n, "ok": len(ok), "errors": [r["error"] for r in rs if not r["ok"]][:5],
+            shed = [r for r in rs if r.get("shed")]
+            hard = [r for r in rs if not r["ok"] and not r.get("shed")]
+            row = {"n": n, "ok": len(ok), "shed": len(shed), "shed_reasons": sorted({r["error"] for r in shed})[:3],
+                   "errors": [r["error"] for r in hard][:5],
                    "ttfc": lk.dist([r["ttfc"] for r in ok]), "wall_s": round(t1 - t0, 1),
                    "per_child_disk_mb": None if per_child is None else round(per_child / 1e6, 1),
                    "parent_exec": lk.dist(lat), "isolated": iso, "host": tm.window(t0, t1).get("host", {})}
             report[f"n{n}"] = row
             for r in ok:
                 ctx.time(f"fork_storm_n{n}_ttfc", r["ttfc"])
-            rules.append((f"n={n}: every child forked with the parent's bytes", len(ok) == n, f"{n - len(ok)} failed: {row['errors'][:2]}"))
+            rules.append((f"n={n}: every admitted child has the parent's bytes", not hard, f"{len(hard)} failed: {row['errors'][:2]}"))
+            rules.append((f"n={n}: no fork shed below the host's capacity", None if shed and not host_ok else not shed,
+                          f"{len(shed)} of {n} shed: {row['shed_reasons'][:2]}"))
             rules.append((f"n={n}: siblings and parent isolated", iso, "a sibling's write was visible" if iso is False else "fewer than 2 children"))
             if per_child is not None and parent_disk:
                 rules.append((f"n={n}: per-child disk <= 10% of the parent's", per_child <= 0.10 * parent_disk,
