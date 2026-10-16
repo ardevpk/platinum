@@ -101,6 +101,13 @@ Each scenario lists:
   3. **Starts become remote resumes in prod's proportion (88%)**, with evicted snapshots.
 - **Measure:** per-op p50/p90/p99, hard errors, sheds per code, cost per op.
 - **Pass:** hard errors ≤0.1%. At 1× and 2×, every op's p99 is within 1.5× its solo value.
+- **Extensions built as `load.prod_mix_open`** (`checks_load.py` + `loadmix.py`; opt-in `GIGA_LOAD=1`):
+  - **Pool:** boxes spread round-robin over the target's orgs (bench: 10 load orgs, `meta.org_key_files`). Each box is armed with RAM and a live process, so every resume is verified.
+  - **Arrivals:** `loadkit.OpenLoop` at 1×, 2× and 4× of 17.96 ops/s (prod's daily average); each op is drawn from the mix.
+  - **Starts take an already-stopped box.** A background stopper keeps a reserve. For 88% of slots it waits for the host's `snap → S3 elapsed=` line (one journal follower per host), then evicts the stop snapshot like prod's evictor, so those starts fetch. Start latency runs from the intended start to the first exec; `verify_state` runs after it and is taken back out (`post_ms`).
+  - **Solo baseline first:** get ×20, exec ×20, expose ×10, local and remote resumes ×4 each, create ×3.
+  - **Harness rows:** an arrival with no ready box is a harness row, not a platform error. Above 1%, the run is INVALID (skip with the reason).
+  - **Deviation:** expose is verified by its response (a URL), not fetched through the edge; L12 owns the edge.
 
 **L4 `load.noisy_neighbour`, host contention** (built)
 - **Why:** one tenant must not slow another on the same host.
@@ -418,7 +425,7 @@ Each scenario lists:
 
 ### E. Time and failure
 
-**L16 `load.soak`** (spec)
+**L16 `load.soak`** (built, `checks_load_time.py`; opt-in `GIGA_LOAD=1`)
 - **Why:**
   - leaks only show over hours;
   - zombie VMs accumulate at ~2/day on prod;
@@ -441,8 +448,22 @@ Each scenario lists:
   - p99 in hour 6 ≤ 1.2× hour 1;
   - 0 zombies;
   - clock skew under 1 s on every box.
+- **How it is built:**
+  - **Load:** L3's pool and open loop at 1×.
+  - **Sampler (every 60 s):**
+    - CP: RSS, threads, FDs, and heap from its own `[mem]` journal line; DB connections;
+    - per host: host-agent and edge-proxy RSS, threads, FDs; cloud-hypervisor count and D-state pids; VM dirs; taps;
+    - guest clock skew on 3 boxes;
+    - VMM scopes (`pt-vm-<sid>-*`, no ps/pgrep) vs the CP's rows;
+    - every 10th sample, the S3 objects still under `<prefix>/vms/<sid>/` for boxes deleted ≥5 min earlier.
+  - **Leak test:** least squares `y = a + b·t + c·live`. A leak is b's 95% CI above 0 AND growth over the run above a floor (RSS 64 MB, FDs 32, threads 8–16, DB connections 4, any S3 object).
+  - **Zombie:** a VMM in D state in two samples a minute apart.
+  - **Gaps:**
+    - the host-agent exposes no goroutine count, so threads + RSS + FDs stand in. Fix: put `runtime.NumGoroutine()` in the heartbeat.
+    - its `usedIPs` set is not observable, so IP health is VMM-vs-row agreement plus duplicate guest IPs.
+  - **Scale:** twin 20 min, lane 6 h.
 
-**L17 `load.chaos`** (spec)
+**L17 `load.chaos`** (built, `checks_load_time.py` + `chaos.py`; opt-in `GIGA_LOAD=1`)
 - **Why:**
   - a restarted host-agent kept its predecessor's claims in_progress (2026-09-26 wedge);
   - a blue-green CP deploy must not fail requests;
@@ -465,8 +486,33 @@ Each scenario lists:
   - (a)(f) in-flight ops either complete or fail with a retryable code, and nothing stays stuck after 2 min;
   - (c) that one box is marked failed and the rest are untouched;
   - (d)(e) degraded but correct: no state loss, and errors are retryable codes.
+- **How it is built:** every fault is a reversible injector.
+  - It runs a read-only `preflight()` first, so faults that can't run here are skipped before any load.
+  - It schedules a **dead-man restore** on the machine it touches (`systemd-run --on-active`) before injecting. A lost ssh session or a killed runner still restores.
+  - It restores in `finally`. `chaos.restored()` then proves the environment is back, after each phase and at the end:
+    - agents active, heartbeats under 30 s old;
+    - exactly one CP process on :3000, no green unit;
+    - no netem qdisc, no `inet giga_chaos` table, no dead-man timer.
+- **The faults:**
+  - (a) `systemctl restart platinum-host-agent`. Then the predecessor's `in_progress` claims, 2 min later.
+  - (b) a real double swap on the bench CP, the same mechanism as `infra/cp-swap.sh`:
+    1. GREEN starts as a transient unit (same env, health :3002) and is gated;
+    2. BLUE stops (SIGTERM drain);
+    3. hold;
+    4. BLUE restarts (health :3001 via a runtime drop-in) and is gated;
+    5. GREEN stops.
+  - (c) `systemctl kill -s SIGKILL` of one box's `pt-vm-<sid>-*` scope, timing until the CP stops calling it running.
+  - (d) tc prio + netem `delay 500ms loss 5%` on each host's uplink, filtered to the S3 endpoint's v4/v6 addresses. TCP turns the loss into stalls; it is not HTTP 5xx.
+  - (e) tc netem +20 ms on `lo`, filtered to `dport 5432`.
+  - (f) an nft table that drops host↔CP traffic except ssh.
+- **Validated on the real bench (2026-10-16), against harmless targets:**
+  - netem on lo for an unused port;
+  - an nft table matching only TEST-NET;
+  - the green unit's environment, working dir and health port;
+  - all 6 preflights pass.
+- **Time:** each phase is 60 s before, the fault, 120 s after. On the twin it runs in three windows: a,c,f; then b,e; then d.
 
-**L18 `load.lifecycle_churn`** (spec)
+**L18 `load.lifecycle_churn`** (built, `checks_load_time.py`; opt-in `GIGA_LOAD=1`)
 - **Why:**
   - the state machine is where silent damage hides;
   - the guest-IP allocator leaked (resume flap);
@@ -480,6 +526,16 @@ Each scenario lists:
     - every deleted box's storage reclaimed;
   - per-transition latency.
 - **Pass:** 0 invariant violations and 0 leaked resources at the end.
+- **How it is built:**
+  - **Each box loops:** create → use (a token written by exec, read back through the files API) → stop → resume (`verify_state`) → pause (an alias of stop) → resume (`verify_state`) → fork (the child must see the token) → delete the child → delete. Think time is 1–5 s.
+  - **Every 15 s:** this run's rows; a box in one transitional state for more than 120 s is stuck.
+  - **Every minute:** VMM scopes vs rows (leaked VMM, phantom running, duplicate guest IP). A violation counts only if seen in two checks in a row.
+  - **At the end:**
+    - **billing:** billed running seconds (`billing_events` `sandbox.uptime` cpu-seconds ÷ cpu) vs the client's observed running seconds, once the watermarks are finalized, within 1% + 3 s per transition;
+    - **reclaim**, after a 5 min grace (lane 10 min): each deleted box's VM dir on every host, and its objects under `<prefix>/vms/<sid>/` in S3.
+  - **Scale:** twin 8 boxes × 15 min, lane 64 × 2 h.
+- **Known before the first run:** deleted boxes keep their S3 snapshot objects. On bench, 6 boxes deleted 30 min–6 h earlier still own 4–16 objects each under `cas/vms/<sid>/`. Expect the reclaim guardrail to FAIL until something deletes them (giga-findings.md).
+- **Run plan:** `deploy/time-plan.sh` runs L3, L16, L17 and L18 twice each. It uses the lane when targets.json has one; otherwise twin windows of ≤30 min behind the release gates. Started on the bench CP as `giga-time-plan` on 2026-10-16 at 19:22 UTC.
 
 ## 4. Which scenarios gate what
 
