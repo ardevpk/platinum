@@ -321,7 +321,15 @@ def cmd_devwatch(a):
     runs = report.runs_of(report.load_rows([a.out]), a.target)
     mine = [rid for rid, e in runs if (e["header"] or {}).get("sha") == sha]
     if not mine:
-        print(f"{a.target} {sha}: the run produced no results (see {a.log})")
+        # Recorded, so the timer does not retry this version every 10 min; --force re-runs it.
+        msg = f"{a.target} {sha}: the run produced no results (see {a.log})"
+        _write_json(a.state, {"sha": sha, "run": None, "ts": time.time(), "error": msg})
+        try:
+            _write_json(os.path.join(SERVE_DIR, "giga-" + os.path.basename(a.result)),
+                        {"ts": time.time(), "target": a.target, "sha_from": state.get("sha"), "sha_to": sha, "error": msg})
+        except OSError:
+            pass
+        print(msg)
         return 1
     rid = mine[-1]
     d = report.diff(runs, rid)
