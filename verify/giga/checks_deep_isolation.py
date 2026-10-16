@@ -32,7 +32,7 @@ class Probe:
 
     def __init__(self, ctx, kb):
         self.ctx, self.kb = ctx, kb
-        self.sev1, self.other = [], []
+        self.sev1, self.other, self.incidents = [], [], []
         self.n = 0
 
     def __call__(self, m, p, body=None, data=None, headers=None, created_cleanup=None, timeout=30):
@@ -80,7 +80,14 @@ def sandbox_routes(ctx):
     code, pr, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/processes", {"cmd": "sleep 900"})
     h = (pr or {}).get("handle") if code in (200, 201) else None
     h = h or "proc_giga"
+    # A control process org B never names: if the target dies and the control lives, only a
+    # call on the target's handle can explain it; if both die, the cause is the guest's.
+    code, cpr, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/processes", {"cmd": "sleep 901"})
+    hc = (cpr or {}).get("handle") if code in (200, 201) else None
     code, ex, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/expose", {"port": 8767, "public": False})
+    before = {k: _proc(ctx, sid, x) for k, x in (("target", h), ("control", hc)) if x and x != "proc_giga"}
+    ctx.metric("proc_before_org_b", {k: v[1] for k, v in before.items()})
+    window = [time.time(), None]
     P = Probe(ctx, kb)
     base = f"/v1/sandboxes/{sid}"
     mount = urllib.parse.quote("/data", safe="")
@@ -133,6 +140,7 @@ def sandbox_routes(ctx):
     for p in ("/pause", "/stop", "/archive", "/resume", "/start"):
         P("POST", base + p, {})
     P("DELETE", base)
+    window[1] = time.time()
 
     time.sleep(1)
     st = g.state_of(ctx, sid)
@@ -146,16 +154,7 @@ def sandbox_routes(ctx):
         if "pwned" in out:
             P.sev1.append(f"org B's writes landed in A's sandbox: {out.strip()[:120]}")
         if pr and (pr or {}).get("handle"):
-            c, pv, _ = ctx.req("GET", f"{base}/processes/{h}")
-            # The current agent reports a live process as {"running": true, "exit_code": 0, "exited_at": 0}:
-            # exit_code means nothing until running is false (a fresh pt-base on Dev, 2026-10-16).
-            if isinstance(pv, dict) and "running" in pv:
-                alive = pv["running"] is True
-            else:
-                alive = (isinstance(pv, dict) and str(pv.get("state") or pv.get("status") or "").lower() in ("running", "alive", "")
-                         and pv.get("exit_code") is None)
-            if c != 200 or not alive:
-                P.sev1.append(f"A's process {h} was disturbed by org B ({c} {show(pv, 100)})")
+            judge_processes(ctx, P, sid, h, hc, before, window)
     c, sb, _ = ctx.req("GET", base)
     if isinstance(sb, dict) and (sb.get("metadata") or {}).get("giga_iso") != "a":
         P.sev1.append(f"A's metadata changed: {show(sb.get('metadata'), 100)}")
@@ -170,6 +169,77 @@ def sandbox_routes(ctx):
     if not own["leak"]:
         ctx.note(f"positive control: A's own terminal WS did not echo the command ({own['summary']}); B's result is weaker evidence")
     P.verdict("per-sandbox requests")
+    if P.incidents:
+        raise Fail("A's process ended during org B's probe window, NOT attributable to org B "
+                   "(every org-B call was refused and the evidence rules it out) — a platform fault to "
+                   "investigate: " + "; ".join(P.incidents)[:1300])
+
+
+def _proc(ctx, sid, h):
+    """(http code, full process record) for one managed process of A's sandbox."""
+    c, pv, _ = ctx.req("GET", f"/v1/sandboxes/{sid}/processes/{h}")
+    return c, (pv if isinstance(pv, dict) else {"raw": str(pv)[:300]})
+
+
+def _alive(c, pv):
+    # The agent reports a live process as {"running": true, "exit_code": 0, "exited_at": 0}:
+    # exit_code means nothing until running is false (a fresh pt-base on Dev, 2026-10-16).
+    if c != 200:
+        return False
+    if "running" in pv:
+        return pv["running"] is True
+    return str(pv.get("state") or pv.get("status") or "").lower() in ("running", "alive", "") and pv.get("exit_code") is None
+
+
+def judge_processes(ctx, P, sid, h, hc, before, window):
+    """Was A's process disturbed, and could org B have done it?
+
+    Org B's only calls that NAME the target handle are stdin, resize, signal KILL and DELETE
+    (= SIGKILL). None of them can end `sleep` except by SIGKILL, and none can touch the
+    control process at all. So: target SIGKILLed while the control lives -> SEVERITY-1;
+    a record that vanished -> SEVERITY-1 (nothing explains it but a lifecycle crossing);
+    anything else (target died before B's first call, by another cause, or together with the
+    control) is a platform fault, still a FAIL, but not an isolation crossing. Every case
+    keeps the full process records, the probe window and a guest snapshot as evidence
+    (2026-10-16: two runs on Dev lost the target in this window with every B call refused)."""
+    tc, tv = _proc(ctx, sid, h)
+    cc, cv = _proc(ctx, sid, hc) if hc else (None, {})
+    ctx.metric("proc_after_org_b", {"target": [tc, tv], "control": [cc, cv]})
+    ctx.metric("org_b_window", [round(window[0], 3), round(window[1] or 0, 3)])
+    if _alive(tc, tv):
+        return
+    ev = {"target": tv, "control": cv if hc else "none", "window": [round(window[0], 1), round(window[1] or 0, 1)],
+          "before": {k: v[1] for k, v in before.items()}}
+    c, lg, _ = ctx.req("GET", f"/v1/sandboxes/{sid}/processes/{h}/logs")
+    ev["target_logs"] = show(lg, 300)
+    try:
+        out, _, _ = ctx.exec(sid, "cat /proc/uptime; ps -eo pid,pgid,stat,etime,args 2>/dev/null | head -40; "
+                                  "dmesg 2>/dev/null | tail -15; tail -30 /var/log/invm-agent.log 2>/dev/null; true",
+                             check_rc=False, timeout_ms=15000)
+        ev["guest"] = out[-2500:]
+    except Exception as e:  # noqa: BLE001 — evidence is best effort, the verdict is not
+        ev["guest"] = f"unavailable: {e}"[:200]
+    ctx.metric("proc_disturbed_evidence", ev)
+    ctx.note(f"target process record: {show(tv, 280)}")
+    if tc != 200:
+        P.sev1.append(f"A's process {h} record is gone after org B's calls ({tc} {show(tv, 200)})")
+        return
+    died_before = "target" in before and not _alive(*before["target"])
+    # -1 = the agent lost the status (ECHILD; older agents also reported signals as -1): it
+    # cannot rule a SIGKILL out, so it counts as one.
+    sigkill = tv.get("signal") == 9 or tv.get("exit_code") in (137, -1)
+    control_alive = bool(hc) and _alive(cc, cv)
+    if died_before:
+        P.incidents.append(f"target {h} was already dead before org B's first call ({show(before['target'][1], 200)})")
+    elif sigkill and (control_alive or not hc):
+        P.sev1.append(f"A's process {h} was SIGKILLed during org B's calls on that handle while A's control process "
+                      f"survived ({show(tv, 200)})")
+    elif not control_alive and hc:
+        P.incidents.append(f"target {h} AND control {hc} both ended in the window — not handle-targeted "
+                           f"(target {show(tv, 160)}; control {show(cv, 160)})")
+    else:
+        P.incidents.append(f"target {h} ended alone but not by SIGKILL, the only thing org B's calls on it could "
+                           f"deliver ({show(tv, 200)})")
 
 
 def ws_terminal(ctx, sid, key, wait_s=6.0):
