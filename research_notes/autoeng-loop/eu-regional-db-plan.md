@@ -146,3 +146,28 @@ Cutover window (writes frozen):
   - **Rollback design:** the reverse slot `pt_eu_regional_back` is created on Paris during the freeze, and Frankfurt subscribes with copy_data=false. Frankfurt stays a warm copy, so rollback is lossless.
   - **Cutover env:** set per node in `/etc/platinum/node.env`, as us-east does, so the freeze window needs no redeploy.
 - **Phase 1 still BLOCKED** on the prod Scaleway API key (see above). Phase 2's live steps depend on the Paris DB, and the publisher step also on #1615 being deployed. Nothing was created on prod PlanetScale.
+- **Phase 1 unblocked (2026-10-16 ~13:30 UTC):** the prod CP's `PT_S3_*` key is a USER API key ("platinum-prod", user 7b698f3e…). Its default project is `platinum-prod` (fb547a3d-7fd0-43a3-9180-092c502060c9, org 7813896c…), and it can call rdb/vpc/iam.
+- **Network:** the prod CP (51.158.243.127) and hosts (51.158.248.x) are not Scaleway Instances or Elastic Metal in this org (likely Dedibox), so there's no VPC Private Network. Decision: public endpoint, ACL 51.158.243.127/32, TLS.
+- **Created** `platinum-eu-regional` (id `efc36415-e5c4-426e-956d-a6d71860df7e`): PostgreSQL-17, db-gp-s (8 vCPU, ~30 GB), HA, sbs_15k 100 GB, encryption on, backups same region. Admin `platinum_admin_eu`; credentials only in `/etc/platinum/eu-regional.env` (root 600) on the prod CP. Script `/root/eu-provision.sh` (create | status | harden | rtt).
+- **Phase 2 preconditions (read-only, 13:25):**
+  - `sandbox_idempotency_keys` replident=d with no PK, so #1615 is NOT on prod and the regional publication must wait.
+  - The prod app role `pscale_api_kt0kc9xjde83` has no REPLICATION.
+  - The REPLICATION-capable role used by `pt_us_east` (most likely `pscale_api_5sgwf1pn8jy8`, the doc's `platinum_repl`) has no credential on the EU CP. Its password lives only in the US DB's subscription conninfo, which only a PlanetScale superuser can read.
+  - Slots: pt_us_east logical, active, 49 MB retained.
+- **Hardened (13:36–13:40):**
+  - **ACL:** only `51.158.243.127/32` (prod CP); the default 0.0.0.0/0 is replaced, verified by GET.
+  - **Replication:** `rdb.enable_logical_replication=true`.
+  - **App user:** `platinum_app_eu` (non-admin).
+  - **TLS:** the CA is at `/etc/platinum/eu-regional-ca.pem` (fetched from the RDB API), and `verify-full` passes against `195.154.68.48:17750`. The prod CP's libpq verifies certificates even under `sslmode=require`, so connection strings must carry `sslrootcert=/etc/platinum/eu-regional-ca.pem`.
+- **MEASURED FROM THE PROD CP — this changes the plan:**
+  - `SELECT 1` to Paris: **p50 11.74 ms** (min 11.26, max 13.47, n=20), against 14.46 ms to Frankfurt. That's **−2.7 ms per round trip, not −12**.
+  - ICMP from the prod CP:
+    - Paris RDB: 10.4 ms
+    - bench CP (a Scaleway fr-par Instance): **10.3 ms**
+    - prod host .121: **0.09 ms**
+  - mtr: the path jumps from 1.3 ms to 10.2 ms at hop 6 (195.154.2.105), the hop into Scaleway's cloud network.
+  - So the prod CP and hosts sit ~10 ms from fr-par cloud: Dedibox-class machines, not Instances or Elastic Metal in this org. The bench's 2.0–2.2 ms held only because the bench CP is itself in fr-par cloud.
+  - **Consequence:** a Scaleway managed DB buys ~19% per statement (/start ~−40 ms, not −190), for ~€410/mo plus replication risk.
+  - **What would actually pay:** a database in the hosts' own network (~0.1 ms). Self-managed Postgres (Patroni + pgBackRest) on a box in that DC: 14.4 → ~0.3 ms. Or move the CP into fr-par cloud next to the managed DB: ~2 ms to the DB, ~10 ms CP↔hosts, which only command dispatch pays.
+- **Stopped here, deliberately.** No migrations run on Paris, no subscription, nothing on PlanetScale. Phase 2 was blocked anyway: #1615 isn't on prod, and there's no Frankfurt REPLICATION credential on our machines (the pt_us_east role's password exists only inside the US subscription, which only a PlanetScale superuser can read).
+- The instance `efc36415-…` is still running (~€0.56/h). Delete with `DELETE rdb/v1/regions/fr-par/instances/efc36415-e5c4-426e-956d-a6d71860df7e` if the topology decision drops it.
