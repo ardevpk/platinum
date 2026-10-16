@@ -118,6 +118,7 @@ Each scenario lists:
   | 4× (72/s) | 71.8 | 1 / 38,926 | 893 / 1,082 (15/61 × 503) | 633 / **8,785** (81/366 × 503) | 1,764 | 45 | 43 |
 
   - **The remote resume tail is the only guardrail break:** p99 is 6.4× solo at 1× and 2.2× at 2×. It is prod's most-weighted start kind (exam weight .863).
+  - **Cause (host `[resume-timing]`):** the restore itself stays under 0.65 s. The tail is the S3 fetch's `memory_materialize` phase, whose slowest fetches cluster at 8.2–8.6 s on both hosts. A fixed stall, likely a chunk-GET timeout plus retry (giga-findings.md).
   - **503 sheds on starts:**
     - 15% of remote resumes at 1× (the first level, just after the pool filled);
     - 0 at 2×;
