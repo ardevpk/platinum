@@ -460,6 +460,17 @@ def rebuild():
     os.replace(tmp, LB_JSON)
 
 
+def _own_twin(label):
+    """Record who holds /run/bench-twin.lock (twin-run's convention), so nobody guesses."""
+    try:
+        with open("/run/bench-twin.owner", "w") as f:
+            f.write(f"{label} pid={os.getpid()} since={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n")
+        import atexit
+        atexit.register(lambda: os.path.exists("/run/bench-twin.owner") and os.remove("/run/bench-twin.owner"))
+    except OSError:
+        pass
+
+
 def queue_once(t, force=False, profile="default", blocks=4):
     specs = sorted(glob.glob(f"{QUEUE}/*.json"))
     if not specs:
@@ -484,6 +495,7 @@ def queue_once(t, force=False, profile="default", blocks=4):
     lock = open(LOCK, "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _own_twin("rate")
     except BlockingIOError:
         print("[rate] the twin is busy (lock held)", flush=True)
         return None
@@ -530,6 +542,7 @@ def main():
     if a.cmd == "rate":
         with open(LOCK, "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _own_twin("rate")
             rate(t, json.load(open(a.spec)), a.profile, a.blocks)
     else:
         queue_once(t, a.force)
