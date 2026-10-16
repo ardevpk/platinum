@@ -327,11 +327,22 @@ def resume_disk_only(ctx):
         since = host_now(ctx) if has_host(ctx) else None
         stop(ctx, sid)
         c0, r0, d0 = fit(ctx, (1, 1024, 10))
-        code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/resize", {"cpu": c0, "ram_mb": r0 * 2, "disk_gb": d0}, timeout=120)
+        # TTFC runs from the resize call: resizing a stopped box cold-boots it right
+        # away (it comes back running), so a /start afterwards finds it up already and
+        # would time only a no-op (an 18 ms "cold boot" on the 2026-10-16 bench run).
+        t0 = time.perf_counter()
+        code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/resize", {"cpu": c0, "ram_mb": r0 * 2, "disk_gb": d0}, timeout=300)
         if code not in (200, 202):
             raise Skip(f"resize of a stopped sandbox -> HTTP {code}: {str(b)[:160]}")
-        ctx.wait_state(sid, {"stopped", "running"}, timeout=180)
-        ttfc = timed_start(ctx, sid)
+        st = ctx.wait_state(sid, {"stopped", "running"}, timeout=300, step=0.1)
+        if st == "stopped":
+            code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/start?wait_for_state=running", {}, timeout=300)
+            if code not in (200, 202):
+                raise Fail(f"start after resize -> HTTP {code}: {str(b)[:160]}")
+            ctx.wait_state(sid, {"running"}, timeout=300, step=0.1)
+        first_exec(ctx, sid)
+        ttfc = (time.perf_counter() - t0) * 1000
+        ctx.metric("disk_only_came_back", st)
         if ctx.exec(sid, "cat /root/giga-disk", check_rc=False)[0].strip() != "giga-disk":
             raise Fail(f"disk_only cycle {i}: a file written before the stop is gone")
         ctx.time("resume_disk_only_ttfc", ttfc)
