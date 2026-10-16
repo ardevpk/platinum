@@ -101,6 +101,7 @@ import { wakeHost } from '../commandWake';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
+import { drainBeforeRefusal } from '../drainBody';
 import { VolConflict } from '../vol/commits';
 import { VolPathError } from '../vol/paths';
 import { hostMeetsVol, insertMountRows, mayWriteVolumes, mountScopeAllowed, mountsBlockingMemoryClone, mountPlacement, parseSandboxVolumes, sandboxMountPlacement, prepareMounts, sandboxMounts, templateVolumeSupport, volumeAffinityHost, type MountSpec, type PreparedMount } from '../vol/mounts';
@@ -5386,10 +5387,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: msg }, 404);
     }
   })
-  .put('/:id/files', (c) => putSandboxFile(c, false))
+  // A refusal (gone sandbox, over the transport cap) waits for the unread body
+  // to be discarded, or clients that send before they read never see it.
+  .put('/:id/files', drainBeforeRefusal((c) => putSandboxFile(c, false)))
   // Atomic whole-file replace. A control plane without this route 404s, which
   // is the point: an atomic request can never be answered by a non-atomic write.
-  .put('/:id/files/atomic', (c) => putSandboxFile(c, true))
+  .put('/:id/files/atomic', drainBeforeRefusal((c) => putSandboxFile(c, true)))
   .get('/:id/files/stat', async (c) => {
     const sbx = await loadRunning(c);
     if (sbx instanceof Response) return sbx;
