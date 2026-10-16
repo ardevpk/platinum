@@ -101,6 +101,16 @@ sync)  # bench/main = gh/main + gh/feat/giga-eval (+ anything pushed to the reti
   echo "bench/main: $start -> $head"
   git fetch -q gh bench/main
   GIGA_REF=gh/bench/main sh "$HERE/giga-sync.sh" || echo "giga-sync failed — /opt/giga unchanged"
+  # Only a change to what the twin runs is worth a rating: eval code and notes are not.
+  if [ -z "$(git diff --name-only "$start" "$head" -- . ':!verify/' ':!research_notes/' ':!docs/' ':!*.md' | head -1)" ]; then
+    echo "no product change since $(echo "$start" | cut -c1-9): no rating queued"; exit 0
+  fi
+  # A newer bench/main supersedes any bench/main rating still waiting (never the one on the twin now).
+  ssh -i "${BENCH_KEY:-$HOME/.ssh/pt_bench_ed25519}" -o BatchMode=yes "${BENCH_CP:-root@78.232.61.137}" \
+    'cd /var/lib/bench-suite && mkdir -p queue-retired && for f in queue/*-gh-bench-main-*.json; do
+       [ -e "$f" ] || continue; id=${f#queue/*-}; id=${id%.json}
+       grep -qs "$id" /run/bench-twin.owner && continue
+       mv "$f" queue-retired/ && echo "retired ${f#queue/}"; done; true'
   sh "$HERE/submit.sh" gh/bench/main --base prod --producer "pae sync" --note "bench/main after merging gh/main $(git rev-parse --short gh/main)" PT_TEMPLATE_COMPACTION=1 ;;
 
 release)  # release gate: would promoting gh/main make users wait more than prod does today?
