@@ -147,8 +147,14 @@ def sandbox_routes(ctx):
             P.sev1.append(f"org B's writes landed in A's sandbox: {out.strip()[:120]}")
         if pr and (pr or {}).get("handle"):
             c, pv, _ = ctx.req("GET", f"{base}/processes/{h}")
-            alive = isinstance(pv, dict) and str(pv.get("state") or pv.get("status") or "").lower() in ("running", "alive", "")
-            if c != 200 or not alive or pv.get("exit_code") is not None:
+            # The current agent reports a live process as {"running": true, "exit_code": 0, "exited_at": 0}:
+            # exit_code means nothing until running is false (a fresh pt-base on Dev, 2026-10-16).
+            if isinstance(pv, dict) and "running" in pv:
+                alive = pv["running"] is True
+            else:
+                alive = (isinstance(pv, dict) and str(pv.get("state") or pv.get("status") or "").lower() in ("running", "alive", "")
+                         and pv.get("exit_code") is None)
+            if c != 200 or not alive:
                 P.sev1.append(f"A's process {h} was disturbed by org B ({c} {show(pv, 100)})")
     c, sb, _ = ctx.req("GET", base)
     if isinstance(sb, dict) and (sb.get("metadata") or {}).get("giga_iso") != "a":
