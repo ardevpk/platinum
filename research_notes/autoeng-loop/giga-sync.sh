@@ -10,10 +10,12 @@ cd "$(dirname "$0")/../.."
 git fetch -q gh "${REF#gh/}" 2>/dev/null || true
 git archive --format=tar "$REF" verify/giga | ssh -i "$KEY" -o BatchMode=yes "$CP" \
   'set -e; rm -rf /opt/giga.new && mkdir -p /opt/giga.new && tar -x -C /opt/giga.new --strip-components=2 &&
-   [ -f /opt/giga/targets.json ] && cp -p /opt/giga/targets.json /opt/giga.new/ || true;
+   if [ -f /opt/giga/targets.json ]; then cp -p /opt/giga/targets.json /opt/giga.new/;
+   elif [ -f /opt/giga.new/deploy/targets.json ]; then cp /opt/giga.new/deploy/targets.json /opt/giga.new/targets.json; echo "installed deploy/targets.json (the CP had none)"; fi;
    for f in /opt/giga/checks_*.py; do [ -e "$f" ] || continue; [ -e "/opt/giga.new/${f##*/}" ] && continue; cp -p "$f" /opt/giga.new/; echo "kept ${f##*/} (on the CP, not in the ref)"; done;
    [ -f /opt/giga.new/deploy/run.sh ] && cp /opt/giga.new/deploy/run.sh /opt/giga.new/run.sh && chmod +x /opt/giga.new/run.sh || true;
    [ -f /opt/giga.new/deploy/alert.py ] && cp /opt/giga.new/deploy/alert.py /opt/giga.new/alert.py || true;
    rm -rf /opt/giga.prev; [ -d /opt/giga ] && mv /opt/giga /opt/giga.prev; mv /opt/giga.new /opt/giga;
-   ls /opt/giga | tr "\n" " "; echo'
+   ls /opt/giga | tr "\n" " "; echo;
+   [ -f /opt/giga/deploy/targets.json ] && (cd /opt/giga && python3 giga.py targets-check | head -12) || true'
 echo "synced $(git rev-parse --short "$REF") -> $CP:/opt/giga"

@@ -50,17 +50,41 @@ vals = " ".join(f"{k}={(v.get('stat') or {}).get('value') or (v.get('phases') or
 flags = [k for k, r in regs.items() if r.get("flag")]
 print(f"SUITE   last {f(s.get('ts'))}  {vals}  " + ("INVALID " + "; ".join(s["invalid"]) if s.get("invalid") else "") + ("FLAGGED " + ",".join(flags) if flags else "no regression"))
 try:
-    g = get("/giga-summary.json").get("targets") or {}
+    gs = get("/giga-summary.json")
+    g = gs.get("targets") or {}
     for tgt in sorted(g):
         x = g[tgt]
         bad = "; ".join(f"{e['check']}: {e['detail'][:80]}" for e in (x.get("failed") or [])[:3])
         print(f"GIGA    {tgt:5s} run {x.get('run')}  {x.get('pass')} pass {x.get('fail')} fail {x.get('error')} err {x.get('skip')} skip" + (f"  FAILING {bad}" if bad else ""))
+    ps = ((gs.get("prod_series") or {}).get("timings") or {})
+    ttfc = {k[:-5]: v for k, v in ps.items() if k.endswith("_ttfc")}
+    if ttfc:  # prod synthetic, last 24 h: ms to first command per start kind / journey step
+        print("GIGA    prod 24h ttfc p50/p90 ms (n): " + "  ".join(
+            f"{k} {v['p50']:.0f}/{v['p90']:.0f} ({v['n']})" for k, v in sorted(ttfc.items())))
 except Exception as e:  # noqa: BLE001
     print(f"GIGA    no summary ({e})")
 try:
     print("GIGA    watch: " + urllib.request.urlopen(base + "/giga-watch.txt", timeout=10).read().decode().strip()[:300])
 except Exception:  # noqa: BLE001
     pass
+try:  # the per-deploy regression run on Dev (giga.py devwatch)
+    r = get("/giga-dev-regressions.json")
+    c = (r.get("scorecard") or {}).get("counts") or {}
+    short = lambda v: (v or "").replace("git:", "")[:9] or "?"
+    bad = r.get("newly_failing") or []
+    print(f"DEVREG  {short(r.get('sha_from'))}..{short(r.get('sha_to'))} at {f(r.get('ts'))}  {c.get('pass')} pass {c.get('fail', 0) + c.get('error', 0)} fail  "
+          + (f"REGRESSION {', '.join(i['check'] for i in bad)}" if bad else "no regression")
+          + f"  fixed {len(r.get('newly_passing') or [])}  flaky {len(r.get('flaky') or [])}  known {len(r.get('known') or [])}"
+          + (f"  PERF {', '.join(d['timing'] + ' ' + format(d['pct'], '+.0f') + '%' for d in r['drift'])}" if r.get("drift") else ""))
+    if bad and r.get("sha_from"):
+        import subprocess
+        out = subprocess.run(["gh", "api", f"repos/kortix-ai/platinum/compare/{short(r['sha_from'])}...{short(r['sha_to'])}",
+                              "--jq", '.commits[] | .sha[0:9] + " " + (.commit.message | split("\n")[0])[0:90]'],
+                             capture_output=True, text=True, timeout=30).stdout.strip().splitlines()
+        for line in out[-15:]:
+            print(f"DEVREG    {line}")
+except Exception as e:  # noqa: BLE001 — absent until the first devwatch pass
+    print(f"DEVREG  none yet ({str(e)[:60]})")
 PY
   ;;
 

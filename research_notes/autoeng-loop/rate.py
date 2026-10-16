@@ -205,16 +205,34 @@ def giga_correctness(label):
             for r in rows if r.get("run") == run and not r.get("header")}
 
 
-def giga_row(i, a, b):
+GIGA_FLAKY = os.environ.get("GIGA_FLAKY", "/var/lib/giga/flaky-bench.json")
+
+
+def giga_flaky():
+    """Checks quarantined as flaky on the bench target: `giga.py report --flaky-out`, written after
+    every scheduled bench run from the bench history plus the BASELINE arms of ratings (never a
+    candidate arm, so a candidate cannot launder its own breakage into the quarantine)."""
+    try:
+        return set((json.load(open(GIGA_FLAKY)).get("checks") or {}).keys())
+    except (OSError, ValueError):
+        return set()
+
+
+def giga_row(i, a, b, flaky=None):
     """The release gate row: checks that PASS on the baseline arm and FAIL on the
     candidate are the candidate's; a check failing on both is pre-existing (noted,
-    not charged)."""
+    not charged); a quarantined-flaky check failing only on the candidate is noted
+    as giga_flaky, not charged."""
     bad = ("fail", "error")
-    new = sorted(c for c, v in b.items() if not c.startswith("_") and v["status"] in bad and a.get(c, {}).get("status") == "pass")
+    flaky = giga_flaky() if flaky is None else flaky
+    broke = sorted(c for c, v in b.items() if not c.startswith("_") and v["status"] in bad and a.get(c, {}).get("status") == "pass")
+    new = [c for c in broke if c not in flaky]
+    fl = [c for c in broke if c in flaky]
     pre = sorted(c for c, v in b.items() if not c.startswith("_") and v["status"] in bad and a.get(c, {}).get("status") in bad)
     n = len([c for c in b if not c.startswith("_")])
     return {"block": i, "arm": "B", "scenario": "giga", "n": n, "verified": n - len(new),
             "giga_failed": [{"check": c, "detail": b[c]["detail"]} for c in new], "giga_preexisting": pre,
+            "giga_flaky": [{"check": c, "detail": b[c]["detail"]} for c in fl],
             "giga_error": b.get("_error") or a.get("_error"), "units": [], "samples": [], "stat": None, "invalid": None}
 
 
@@ -329,7 +347,8 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
                         led.flush()
                         print(f"[rate {spec['id']}] giga correctness: {row['verified']}/{row['n']} on the candidate"
                               f"{' NEW FAILURES ' + ','.join(f['check'] for f in row['giga_failed']) if row['giga_failed'] else ''}"
-                              f"{' (pre-existing: ' + ','.join(row['giga_preexisting']) + ')' if row['giga_preexisting'] else ''}", flush=True)
+                              f"{' (pre-existing: ' + ','.join(row['giga_preexisting']) + ')' if row['giga_preexisting'] else ''}"
+                              f"{' (flaky, not charged: ' + ','.join(f['check'] for f in row['giga_flaky']) + ')' if row['giga_flaky'] else ''}", flush=True)
                 if i % 2 == 1 and evalspec.EXAMS[evalspec.EXAM_VERSION].get("method") == "hl" and not spec.get("no_early_stop"):
                     look = evalspec.interim(evalspec.score(rows, profile, evalspec.EXAM_VERSION, suite_rows()), (i + 1) // 2, K)
                     looks.append(look)
