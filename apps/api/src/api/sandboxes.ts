@@ -72,6 +72,7 @@ import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../ru
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, cellTemplateRefusal, storageIsHostManaged } from '../cellStorage';
 import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest } from '../defaultTemplate';
+import { snapshotRefusal } from '../snapshotRefusal';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
 import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion, landingRegionFor } from '../regions';
@@ -7035,7 +7036,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await audit(auth, 'sandbox.snapshot', id, c);
       return c.json({ id: snapId, sandbox_id: id, size_bytes: sizeBytes, took_ms: r.tookMs ?? 0, signed: !!envelope });
     }
-    if (cmd?.status === 'failed') return c.json({ error: 'snapshot failed', detail: cmd.errorMessage }, 500);
+    if (cmd?.status === 'failed') {
+      const refused = snapshotRefusal(cmd.errorMessage);
+      if (refused) {
+        if (refused.status === 503) c.header('Retry-After', '5');
+        return c.json({ error: refused.error, code: refused.code, detail: cmd.errorMessage }, refused.status);
+      }
+      return c.json({ error: 'snapshot failed', detail: cmd.errorMessage }, 500);
+    }
     // Async fallback — caller polls /v1/sandboxes/:id/snapshots for the row.
     return c.json({
       id: snapId, sandbox_id: id, state: 'in_progress',
