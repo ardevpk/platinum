@@ -18,6 +18,7 @@ check failed, so CI and release gates can use it directly.
 from __future__ import annotations
 
 import argparse
+import calendar
 import concurrent.futures as cf
 import glob
 import importlib
@@ -56,10 +57,13 @@ def select(reg, a, target):
 def cmd_run(a):
     reg = load_checks()
     target = core.Target.load(a.target)
+    if a.max_sandboxes is not None:
+        target.run_budget = a.max_sandboxes
     checks = select(reg, a, target)
     run_id = time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + "-" + uuid.uuid4().hex[:6]
+    label = a.label or target.name
     out = open(a.out, "a") if a.out else None
-    header = {"run": run_id, "target": target.name, "header": True, "checks": [c.id for c in checks],
+    header = {"run": run_id, "target": target.name, "label": label, "header": True, "checks": [c.id for c in checks],
               "ts": time.time(), "host": os.uname().nodename, "sha": a.sha or target_version(target)}
     if a.rerun_of:
         header["rerun_of"] = a.rerun_of
@@ -75,17 +79,68 @@ def cmd_run(a):
     perf = [c for c in checks if c.kind == "perf"]
     with cf.ThreadPoolExecutor(max(1, a.parallel)) as ex:
         for r in ex.map(lambda c: core.run_check(c, target, run_id), corr):
+            r["label"] = label
             results.append(r)
             _emit(r, out)
     for c in serial + perf:
         r = core.run_check(c, target, run_id)
+        r["label"] = label
         results.append(r)
         _emit(r, out)
+    if a.series:
+        _series(results, a.series)
     failed = [r for r in results if r["status"] in ("fail", "error") and r["kind"] == "correctness"]
-    print(f"\n{target.name} run {run_id}: {sum(r['status'] == 'pass' for r in results)} pass, "
+    print(f"\n{label} run {run_id} ({target.run_created} sandboxes): {sum(r['status'] == 'pass' for r in results)} pass, "
           f"{sum(r['status'] == 'fail' for r in results)} fail, {sum(r['status'] == 'error' for r in results)} error, "
           f"{sum(r['status'] == 'skip' for r in results)} skip")
     return 1 if failed else 0
+
+
+def _series(results, path):
+    """One compact row per check: what the time series, the panel and the perf alert read.
+    t = {timing: [ms, ...]} exactly as the check recorded them."""
+    with open(path, "a") as fh:
+        for r in results:
+            fh.write(json.dumps({"ts": round(r["ts"]), "run": r["run"], "target": r["target"], "label": r.get("label"),
+                                 "check": r["check"], "category": r["category"], "kind": r["kind"],
+                                 "status": r["status"], "wall_ms": r["wall_ms"], "sandboxes": r["sandboxes"],
+                                 "t": r["timings"]}) + "\n")
+
+
+def _pct(v, q):
+    v = sorted(v)
+    return v[min(len(v) - 1, int(q * (len(v) - 1) + 0.5))]
+
+
+def series_stats(path, hours=24, base_days=7):
+    """Per timing key over the last `hours`: n, p50, p90, and the base_days median of each run's
+    worst sample (the perf alert's baseline). Only passing checks count: a failed resume is not
+    a fast or slow resume, it is a broken one."""
+    now = time.time()
+    rows = []
+    for line in open(path):
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if r.get("status") == "pass" and now - r["ts"] <= base_days * 86400:
+            rows.append(r)
+    out = {}
+    for r in rows:
+        for k, v in (r.get("t") or {}).items():
+            if not v:
+                continue
+            e = out.setdefault(k, {"recent": [], "runs": []})
+            if now - r["ts"] <= hours * 3600:
+                e["recent"].extend(v)
+            e["runs"].append(max(v))
+    stats = {}
+    for k, e in out.items():
+        if not e["recent"]:
+            continue
+        stats[k] = {"n": len(e["recent"]), "p50": _pct(e["recent"], 0.5), "p90": _pct(e["recent"], 0.9),
+                    "max": max(e["recent"]), "base_runs": len(e["runs"]), "base_median": _pct(e["runs"], 0.5)}
+    return {"ts": now, "hours": hours, "base_days": base_days, "timings": stats}
 
 
 def _emit(r, out):
@@ -100,15 +155,17 @@ def _emit(r, out):
 
 def cmd_summary(a):
     rows = [json.loads(x) for x in open(a.inp) if x.strip()]
+    # One column per label (a target can run several sets: prod's 15-min pulse and hourly journey).
+    lab = lambda r: r.get("label") or r["target"]  # noqa: E731
     latest = {}
     for r in rows:
         if r.get("header"):
-            latest[r["target"]] = r["run"]
+            latest[lab(r)] = r["run"]
     per_target = {}
     for r in rows:
-        if r.get("header") or latest.get(r["target"]) != r["run"]:
+        if r.get("header") or latest.get(lab(r)) != r["run"]:
             continue
-        per_target.setdefault(r["target"], []).append(r)
+        per_target.setdefault(lab(r), []).append(r)
     summ = {"ts": time.time(), "targets": {}}
     for tgt, rs in per_target.items():
         starts = {}
@@ -126,6 +183,8 @@ def cmd_summary(a):
             "start_kinds": {k: {"n": len(v), "p50": sorted(v)[len(v) // 2], "p90": sorted(v)[int(0.9 * (len(v) - 1))],
                                 "max": max(v)} for k, v in starts.items()},
         }
+    if a.series and os.path.exists(a.series):
+        summ["prod_series"] = series_stats(a.series)
     print(json.dumps(summ, indent=1)[:4000])
     if a.json:
         json.dump(summ, open(a.json, "w"))
@@ -382,6 +441,40 @@ def cmd_devwatch(a):
     return 0
 
 
+def cmd_sweep(a):
+    """Delete sandboxes a giga run left behind: ONLY ones tagged metadata.giga_run (every giga
+    create tags it), either from the named run or older than --older-min. Never anything else."""
+    target = core.Target.load(a.target)
+    ctx = core.Ctx(target, "sweep")
+    found, deleted, offset = [], 0, 0
+    while True:
+        code, b, _ = ctx.req("GET", f"/v1/sandboxes?paginated=true&limit=100&offset={offset}", timeout=60)
+        if code != 200 or not isinstance(b, (dict, list)):
+            print(f"list -> HTTP {code}: {str(b)[:200]}")
+            return 1
+        if isinstance(b, list):  # an API without pagination answers the whole list
+            b = {"rows": b, "has_more": False}
+        for sb in b.get("rows") or []:
+            run = (sb.get("metadata") or {}).get("giga_run")
+            if not run or sb.get("state") in ("deleted", "deleting"):
+                continue
+            try:  # run ids are UTC timestamps: 20261016T140222-6d378c
+                age_min = (time.time() - calendar.timegm(time.strptime(run[:15], "%Y%m%dT%H%M%S"))) / 60
+            except ValueError:
+                age_min = 1e9
+            if (a.run and run == a.run) or (not a.run and age_min >= a.older_min):
+                found.append((sb["id"], run, sb.get("state")))
+        if not b.get("has_more"):
+            break
+        offset += len(b.get("rows") or [])
+    for sid, run, st in found:
+        code, _, _ = ctx.req("DELETE", f"/v1/sandboxes/{sid}", timeout=60)
+        deleted += code in (200, 202, 204, 404)
+        print(f"swept {sid} (giga_run {run}, {st}) -> HTTP {code}")
+    print(f"{target.name}: {len(found)} giga sandboxes left behind, {deleted} deleted")
+    return 1 if len(found) != deleted else 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -420,6 +513,13 @@ def main():
     dw.add_argument("--max-retry", type=int, default=30)
     dw.add_argument("--force", action="store_true", help="run even if the version did not change")
     dw.add_argument("--no-alert", action="store_true")
+    r.add_argument("--label", help="name of this check set in summaries (default: the target), e.g. prod-journey")
+    r.add_argument("--max-sandboxes", type=int, help="hard cap on sandboxes for the whole run")
+    r.add_argument("--series", help="append one compact timing row per check here (prod time series)")
+    sw = sub.add_parser("sweep")
+    sw.add_argument("--target", required=True)
+    sw.add_argument("--run", help="delete what this run left (default: every giga sandbox older than --older-min)")
+    sw.add_argument("--older-min", type=float, default=90)
     cv = sub.add_parser("coverage")
     cv.add_argument("--openapi", default="https://api.platinum.dev/openapi.json")
     cv.add_argument("--in", dest="inp", required=True)
@@ -430,6 +530,7 @@ def main():
     s = sub.add_parser("summary")
     s.add_argument("--in", dest="inp", required=True)
     s.add_argument("--json")
+    s.add_argument("--series", help="prod time series (giga.py run --series) to fold in as prod_series")
     a = ap.parse_args()
     if a.cmd == "list":
         for c in load_checks().values():
@@ -447,6 +548,8 @@ def main():
         return cmd_version(a)
     if a.cmd == "devwatch":
         return cmd_devwatch(a)
+    if a.cmd == "sweep":
+        return cmd_sweep(a)
     return cmd_summary(a)
 
 

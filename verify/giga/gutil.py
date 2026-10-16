@@ -46,15 +46,27 @@ def q(path):
     return urllib.parse.quote(path, safe="/")
 
 
+def raw_retry(ctx, method, path, tries=6, **kw):
+    """raw(), retrying a 429/503 the way a user's client does (the org write limit says
+    "retry shortly"); any other answer is returned as is."""
+    for i in range(tries):
+        code, body = raw(ctx, method, path, **kw)
+        if code not in (429, 503) or i == tries - 1:
+            return code, body
+        ctx.note(f"{method} {path.split('?')[0]} answered {code}; retried")
+        time.sleep(min(8.0, 0.5 * 2 ** i))
+    return code, body
+
+
 def put_file(ctx, sid, path, data: bytes, timeout=120):
-    code, body = raw(ctx, "PUT", f"/v1/sandboxes/{sid}/files?path={q(path)}", data=data,
-                     headers={"Content-Type": "application/octet-stream"}, timeout=timeout)
+    code, body = raw_retry(ctx, "PUT", f"/v1/sandboxes/{sid}/files?path={q(path)}", data=data,
+                           headers={"Content-Type": "application/octet-stream"}, timeout=timeout)
     if code not in (200, 201, 204):
         raise Fail(f"PUT file {path} -> HTTP {code}: {body[:160]!r}")
 
 
 def get_file(ctx, sid, path, timeout=120, expect=200):
-    code, body = raw(ctx, "GET", f"/v1/sandboxes/{sid}/files?path={q(path)}", timeout=timeout)
+    code, body = raw_retry(ctx, "GET", f"/v1/sandboxes/{sid}/files?path={q(path)}", timeout=timeout)
     if expect is not None and code != expect:
         raise Fail(f"GET file {path} -> HTTP {code} (wanted {expect}): {body[:160]!r}")
     return code, body

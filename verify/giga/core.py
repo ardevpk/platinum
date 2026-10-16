@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 import traceback
 import urllib.error
@@ -66,8 +67,18 @@ class Target:
     allow: tuple = ("light",)
     template: str = "pt-base"                 # the template light checks create from
     shape: tuple = (1, 1024, 10)              # cpu, ram_mb, disk_gb for light checks
-    budget_sandboxes: int = 40                # hard cap per run
+    budget_sandboxes: int = 40                # hard cap per check
     meta: dict = field(default_factory=dict)  # free-form: region, notes, host ssh for host-side timings
+    run_budget: int | None = None             # hard cap per RUN (giga.py run --max-sandboxes); None = none
+    run_created: int = 0
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def reserve(self, n=1):
+        """Count n sandboxes against the run's budget, or refuse (Skip) without creating anything."""
+        with self._lock:
+            if self.run_budget is not None and self.run_created + n > self.run_budget:
+                raise Skip(f"run budget: {self.run_budget} sandboxes per run on {self.name} ({self.run_created} used)")
+            self.run_created += n
 
     @staticmethod
     def load(name: str) -> "Target":
@@ -96,6 +107,7 @@ class Ctx:
         self.notes: list = []
         self.sandboxes: list = []
         self.created = 0
+        self.reserved = 0            # counted against the run budget by reserve()
 
     # ---- HTTP: what a user's client sees, retries a user's client would do ----
     def req(self, method, path, body=None, timeout=60, retry_503=True, raw=False):
@@ -131,8 +143,7 @@ class Ctx:
 
     # ---- sandboxes: always cleaned up, always within budget ----
     def create(self, template=None, shape=None, metadata=None, wait=True, **extra):
-        if self.created >= self.t.budget_sandboxes:
-            raise Skip(f"budget: {self.t.budget_sandboxes} sandboxes per run on {self.t.name}")
+        self.reserve()
         cpu, ram, disk = shape or self.t.shape
         lo = self.t.meta.get("min_shape")  # the target template's own minimum (kortix-twin: 4 vCPU)
         if lo and (template or self.t.template) == self.t.template:
@@ -147,6 +158,20 @@ class Ctx:
         self.created += 1
         self.sandboxes.append(b["id"])
         return b["id"], ms
+
+    def reserve(self, n=1):
+        """Count n sandboxes this check is about to make (create, or a fork/clone the check
+        makes itself) against the per-check and per-run budgets; Skip instead of exceeding either."""
+        if max(self.created, self.reserved) + n > self.t.budget_sandboxes:
+            raise Skip(f"budget: {self.t.budget_sandboxes} sandboxes per check on {self.t.name}")
+        self.t.reserve(n)
+        self.reserved += n
+
+    def adopt(self, sid):
+        """A sandbox the check made without create() (fork, clone): cleaned up and counted.
+        Call reserve() before making it."""
+        self.created += 1
+        self.sandboxes.append(sid)
 
     def wait_state(self, sid, states, timeout=300, step=0.25):
         end = time.time() + timeout
@@ -203,6 +228,9 @@ def run_check(chk: Check, target: Target, run_id: str) -> dict:
                 ctx.delete(sid)
             except Exception:  # noqa: BLE001
                 ctx.note(f"cleanup failed for {sid}")
+        if ctx.created > ctx.reserved:  # forks/clones a check counted by hand (ctx.created += 1)
+            with target._lock:
+                target.run_created += ctx.created - ctx.reserved
     return {"run": run_id, "target": target.name, "check": chk.id, "category": chk.category, "kind": chk.kind,
             "cost": chk.cost, "status": status, "detail": detail[:1500], "wall_ms": round((time.time() - t0) * 1000),
             "timings": ctx.timings, "metrics": ctx.metrics, "notes": ctx.notes, "sandboxes": ctx.created,
