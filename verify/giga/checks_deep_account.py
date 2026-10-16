@@ -784,12 +784,13 @@ def secrets_binding_contract(ctx):
             refusal(code, d, (400, 404), f"bind with {what}", None)
             if not has_code(d):
                 raise Fail(f"bind with {what} -> {code} without a machine code")
-        code, d, _ = call(ctx, "DELETE", f"/v1/secrets/{sec}")
+        code, d, _ = call(ctx, "DELETE", f"/v1/secrets/{sec2}")
         expect(code, d, (200, 204), "delete a bound secret")
         code, view, _ = call(ctx, "GET", f"/v1/sandboxes/{cid}/secrets")
         live = [x for x in (view or {}).get("secrets", []) if x.get("alias") == "GIGA_TOKEN_2" and not x.get("revoked_at")]
         if live and str(live[0].get("state") or live[0].get("verdict") or "") == "armed":
-            raise Fail("deleting a secret left its binding armed")
+            raise Fail(f"deleting a bound secret left its binding live and armed: {show(live[0], 160)}")
+        ctx.metric("binding_after_secret_delete", show(live[0], 120) if live else "gone")
 
 
 ECHO_HOSTS = ("httpbin.org", "postman-echo.com")

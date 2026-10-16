@@ -10,7 +10,11 @@ None found so far. Cross-org coverage on Dev, with org B `org_01M52EZV1P7EFJAG57
 - every per-sandbox route (`isolation.sandbox_routes_cross_org`): 55 requests, 0 allowed,
   plus a real terminal WebSocket, closed 1008 with no output;
 - secrets, webhooks, API keys, workers, templates, volumes, audit, and billing `?org_id=`
-  (`isolation.account_resources_cross_org`);
+  (`isolation.account_resources_cross_org`): 38 requests, 0 allowed.
+  - For volumes, org B was given `volV1` in Dev's `limits.org_overrides` (2026-10-16), so
+    the org check refuses B's 7 volume calls, not the feature gate.
+  - Audit rows are attributed by actor. B's own refused attempts on A's ids land in B's
+    log, which is correct; A's actions never do.
 - the reverse direction (`isolation.org_b_resources_invisible_to_a`).
 
 Caveat: on Dev both orgs belong to the same user. A route that wrongly authorizes by
