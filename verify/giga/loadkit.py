@@ -315,6 +315,8 @@ while :; do
   sudo -n df -B1 --output=used,size /var/platinum/data 2>/dev/null | tail -1 | awk '{print "df", $1, $2}'
   grep -c ^processor /proc/cpuinfo | awk '{print "cpus", $1}'
   [ -n "$nic" ] && printf 'net %s %s\n' "$(cat /sys/class/net/$nic/statistics/rx_bytes)" "$(cat /sys/class/net/$nic/statistics/tx_bytes)"
+  cg=/sys/fs/cgroup/pt.slice/pt-vms.slice
+  [ -r $cg/memory.current ] && printf 'vms %s %s\n' "$(cat $cg/memory.current)" "$(awk '{a[$1]=$2} END {print a["high"]+0, a["max"]+0, a["oom_kill"]+0}' $cg/memory.events)"
   printf 'E\n'
   sleep %INTERVAL%
 done
@@ -334,8 +336,13 @@ class Telemetry:
     tm.summary -> {"host": {...peaks/means}, "cp": {...}, "db": {...}, "samples": n}
     """
 
-    def __init__(self, ctx, out_path=None, interval=1.0, db_every=5):
+    def __init__(self, ctx, out_path=None, interval=1.0, db_every=5, limits=None, on_trip=None):
+        """limits: {"mem_avail_min_mb": N, "data_disk_max_pct": P}. The first host sample past a
+        limit sets `tripped` (why) and `abort`, and calls on_trip(why) once from the reader:
+        the emergency brake of a scenario that pushes the host on purpose (LOAD.md L14/L15)."""
         self.ctx, self.interval, self.db_every = ctx, float(interval), int(db_every)
+        self.limits, self.on_trip = dict(limits or {}), on_trip
+        self.tripped, self.abort = None, threading.Event()
         self.out_path = out_path or os.path.join("/var/lib/giga/load", ctx.run_id, "telemetry.jsonl")
         self.samples, self.summary = [], {}
         self._stop = threading.Event()
@@ -381,6 +388,8 @@ class Telemetry:
                 cur["cpus"] = int(f[1])
             elif f[0] == "net" and len(f) == 3:
                 cur["net_rx"], cur["net_tx"] = int(f[1]), int(f[2])
+            elif f[0] == "vms" and len(f) == 5:
+                cur["vms"] = [int(x) for x in f[1:]]
             elif len(f) == 5 and "/" in f[3]:
                 cur["load1"] = float(f[0])
             elif f[0] == "E":
@@ -408,8 +417,33 @@ class Telemetry:
                     if "df_used" in cur:
                         h.update(data_disk_used_gb=round(cur["df_used"] / 1e9, 1),
                                  data_disk_used_pct=round(100.0 * cur["df_used"] / max(1, cur["df_size"]), 1))
+                    if "vms" in cur:  # pt-vms.slice: memory, and cumulative MemoryHigh / MemoryMax / OOM-kill events
+                        h.update(vms_slice_mb=cur["vms"][0] // 1048576, slice_high_total=cur["vms"][1],
+                                 slice_max_total=cur["vms"][2], slice_oom_kill_total=cur["vms"][3])
                     self._add("host", cur["t"], h)
+                    self._guard(h)
                 prev = cur
+
+    def _guard(self, h):
+        why = None
+        lim = self.limits
+        if "mem_avail_min_mb" in lim and h.get("mem_avail_mb") is not None and h["mem_avail_mb"] < lim["mem_avail_min_mb"]:
+            why = f"host MemAvailable {h['mem_avail_mb']} MB < {lim['mem_avail_min_mb']} MB"
+        elif "data_disk_max_pct" in lim and h.get("data_disk_used_pct") is not None and h["data_disk_used_pct"] > lim["data_disk_max_pct"]:
+            why = f"host data disk {h['data_disk_used_pct']}% > {lim['data_disk_max_pct']}%"
+        if why and not self.tripped:
+            self.tripped = why
+            self.abort.set()
+            self._add("brake", time.time(), {"why": why})
+            if self.on_trip:
+                try:
+                    self.on_trip(why)
+                except Exception as e:  # noqa: BLE001 — the brake must never kill the reader
+                    self._add("brake", time.time(), {"error": str(e)[:200]})
+
+    def host_ok(self):
+        """True once the host stream has produced a sample (a braked scenario must not run blind)."""
+        return any(s["src"] == "host" for s in self.samples)
 
     # -- CP: the API process on this box, plus /health latency
     def _cp_pid(self):
@@ -445,6 +479,10 @@ class Telemetry:
             code, _, _ = self.ctx._req("GET", "/health", timeout=10, retry_503=False, retry_429=False)
             s["health_ms"] = round((time.perf_counter() - h0) * 1000.0, 1)
             s["health_code"] = code
+            if self._local_cp:
+                hb = self._heartbeat_age()
+                if hb is not None:
+                    s["hb_age_s"] = hb
             if self._local_cp and n % self.db_every == 0:
                 s.update(self._db())
             self._add("cp", t, s)
@@ -460,6 +498,16 @@ class Telemetry:
             return {"db_active": a, "db_conns": t, "db_lock_waits": lk}
         except Exception:  # noqa: BLE001
             return {}
+
+    def _heartbeat_age(self):
+        """Seconds since the oldest ready host's last heartbeat, as the CP's DB sees it."""
+        cmd = self.ctx.t.meta.get("db_cmd") or ["runuser", "-u", "postgres", "--", "psql", "-X", "-A", "-t", "-d", "platinum", "-c"]
+        try:
+            out = subprocess.run(list(cmd) + ["select round(max(extract(epoch from now() - last_heartbeat))::numeric, 1) from hosts where state = 'ready'"],
+                                 capture_output=True, text=True, timeout=5).stdout.strip()
+            return float(out) if out else None
+        except Exception:  # noqa: BLE001
+            return None
 
     def _add(self, src, t, sample):
         with self._lock:
@@ -510,6 +558,13 @@ class Telemetry:
             out[src] = d
         if out["host"].get("mem_avail_mb"):
             out["host"]["mem_avail_mb"]["min"] = min(s["mem_avail_mb"] for s in samples if s["src"] == "host" and "mem_avail_mb" in s)
+        hs = [s for s in samples if s["src"] == "host"]
+        for k in ("slice_high_total", "slice_max_total", "slice_oom_kill_total"):
+            v = [s[k] for s in hs if k in s]
+            if v:
+                out["host"][k.replace("_total", "_delta")] = v[-1] - v[0]
+        if self.tripped:
+            out["brake"] = self.tripped
         return out
 
 
