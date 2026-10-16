@@ -75,6 +75,9 @@ def sandbox_routes(ctx):
     if me_a["orgId"] == me_b["orgId"]:
         raise Fail(f"the 'other' key is in the same org {me_a['orgId']}")
     sid, _ = ctx.create(metadata={"giga_iso": "a"})
+    # create's wait gives up after 30 s and answers "provisioning" on a loaded fleet (4 of 48
+    # runs under parallel load, Dev 2026-10-16): wait for running, or the probes test nothing.
+    ctx.wait_state(sid, {"running"}, timeout=240)
     marker = f"giga-iso-{ctx.run_id}"
     g.put_file(ctx, sid, "/root/giga-iso.txt", marker.encode())
     code, pr, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/processes", {"cmd": "sleep 900"})
