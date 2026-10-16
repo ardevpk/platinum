@@ -105,6 +105,37 @@ def start(ctx, sid, timeout=300):
     return ctx.wait_state(sid, {"running"}, timeout=timeout, step=0.2)
 
 
+HOLD_STOPPED_S = 3.0
+
+
+def arm_freeze_witness(ctx, sid):
+    """A guest process that stamps the wall clock every 100 ms. A real stop freezes the
+    whole VM, so after start its stamps show a gap at least as long as the box was held
+    stopped; a stop the API only claimed (the VM kept running) shows none. RAM, processes
+    and disk all survive a stop that never happened, so only this can tell (mutation
+    stop_lie, verify/giga/MUTATION.md)."""
+    ctx.exec(sid, "setsid sh -c 'while :; do date +%s.%N; sleep 0.1; done >> /dev/shm/giga-tick' "
+                  "</dev/null >/dev/null 2>&1 & sleep 0.4")
+
+
+def hold_stopped():
+    """Keep a stopped box stopped long enough that its freeze is unmistakable."""
+    time.sleep(HOLD_STOPPED_S)
+
+
+def verify_froze(ctx, sid, what):
+    out = ctx.exec(sid, "awk 'NR>1{d=$1-p; if(d>m)m=d} {p=$1} END{printf \"%.3f\", m+0}' /dev/shm/giga-tick",
+                   check_rc=False)[0].strip()
+    try:
+        gap = float(out)
+    except ValueError:
+        raise Fail(f"{what}: the freeze witness left no clock stamps ({out[:60]!r})")
+    ctx.metric("freeze_gap_s", round(gap, 3))
+    if gap < HOLD_STOPPED_S * 0.66:
+        raise Fail(f"{what}: the guest never froze: its longest pause between 100 ms clock stamps is "
+                   f"{gap:.2f}s though it was held stopped {HOLD_STOPPED_S:.0f}s, so the VM kept running through the 'stop'")
+
+
 def has(ctx, sid, binary):
     out, rc, _ = ctx.exec(sid, f"command -v {binary} >/dev/null 2>&1 && echo yes || echo no", check_rc=False)
     return out.strip() == "yes"

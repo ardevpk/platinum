@@ -19,6 +19,7 @@ def _arm_ram(ctx, sid, mb=256):
     want = ctx.exec(sid, "sha256sum /dev/shm/giga | cut -c1-64")[0].strip()
     if ctx.exec(sid, f"kill -0 {pid}", check_rc=False)[1] != 0:
         raise Fail(f"harness: the probe process {pid} did not start")
+    g.arm_freeze_witness(ctx, sid)
     return pid, want
 
 
@@ -28,6 +29,7 @@ def _verify_ram(ctx, sid, pid, want, what):
         raise Fail(f"{what}: RAM changed (a cold boot, or corruption): {got[:12] or 'file gone'} != {want[:12]}")
     if ctx.exec(sid, f"kill -0 {pid}", check_rc=False)[1] != 0:
         raise Fail(f"{what}: the process started before the stop (pid {pid}) is gone")
+    g.verify_froze(ctx, sid, what)
     t1 = time.time()
     guest = float(ctx.exec(sid, "date +%s.%N")[0].strip())
     skew = abs(guest - (t1 + time.time()) / 2)
@@ -41,11 +43,14 @@ def disk_survives(ctx):
     """A checksummed file on the rootfs is byte-identical after stop/start (e2e-deep 35)."""
     sid, _ = ctx.create()
     ctx.exec(sid, "head -c 8M /dev/urandom > /root/d.bin && sha256sum /root/d.bin > /root/d.sha && sync")
+    g.arm_freeze_witness(ctx, sid)
     g.stop(ctx, sid)
+    g.hold_stopped()
     g.start(ctx, sid)
     out, rc, _ = ctx.exec(sid, "sha256sum -c /root/d.sha", check_rc=False)
     if rc != 0:
         raise Fail(f"rootfs file changed across stop/start: {out[:120]!r}")
+    g.verify_froze(ctx, sid, "stop/start")
 
 
 @check("integrity.resume_after_2min_idle", "integrity", cost="heavy")

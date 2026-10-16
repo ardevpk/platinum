@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import time
 
+import gutil as g
 from core import Fail, check
 
 
@@ -30,14 +31,17 @@ def create_exec_delete(ctx):
 @check("integrity.stop_start_keeps_ram_process_clock", "integrity")
 def stop_start_keeps_state(ctx):
     """stop + start resumes the SAME machine: RAM bytes identical, a running process
-    still alive, the clock within 2 s of real time. A cold boot fails this."""
+    still alive, the clock within 2 s of real time. A cold boot fails this, and so does a
+    stop that never stopped the VM (the guest's clock stamps show no freeze)."""
     sid, _ = ctx.create(shape=(1, 2048, 10))
     ctx.exec(sid, "head -c 256M /dev/urandom > /dev/shm/giga && sync")
     ctx.exec(sid, "setsid sh -c 'echo $$ > /run/giga.pid; exec sleep 1000000' </dev/null >/dev/null 2>&1 & sleep 0.3")
     pid = ctx.exec(sid, "cat /run/giga.pid")[0].strip()
     want = ctx.exec(sid, "sha256sum /dev/shm/giga | cut -c1-64")[0].strip()
+    g.arm_freeze_witness(ctx, sid)
     ctx.req("POST", f"/v1/sandboxes/{sid}/stop", {}, timeout=120)
     ctx.wait_state(sid, {"stopped"})
+    g.hold_stopped()
     t0 = time.perf_counter()
     ctx.req("POST", f"/v1/sandboxes/{sid}/start", {}, timeout=180)
     ctx.wait_state(sid, {"running"}, step=0.1)
@@ -48,6 +52,7 @@ def stop_start_keeps_state(ctx):
         raise Fail("RAM changed across stop/start (a cold boot, or corruption)")
     if ctx.exec(sid, f"kill -0 {pid}", check_rc=False)[1] != 0:
         raise Fail(f"the process started before the stop (pid {pid}) is gone")
+    g.verify_froze(ctx, sid, "stop/start")
     t1 = time.time()
     guest = float(ctx.exec(sid, "date +%s.%N")[0].strip())
     skew = abs(guest - (t1 + time.time()) / 2)

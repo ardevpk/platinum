@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 
 import gutil as g
-from core import Fail, check
+from core import Fail, Skip, check
 
 
 @check("lifecycle.create_wait_running", "lifecycle")
@@ -49,16 +49,19 @@ def stop_start_wait_params(ctx):
     """stop?wait_for_state=stopped and start?wait_for_state=running block until the state (feature-matrix)."""
     sid, _ = ctx.create()
     ctx.exec(sid, "echo persist > /root/p.txt && sync")
+    g.arm_freeze_witness(ctx, sid)
     code, b, ms = ctx.req("POST", f"/v1/sandboxes/{sid}/stop?wait_for_state=stopped", {}, timeout=180)
     ctx.time("stop_wait", ms)
     if code not in (200, 202) or (b or {}).get("state") != "stopped":
         raise Fail(f"stop?wait_for_state=stopped -> {code} state={(b or {}).get('state')!r}")
+    g.hold_stopped()
     code, b, ms = ctx.req("POST", f"/v1/sandboxes/{sid}/start?wait_for_state=running&wait_timeout_ms=100000", {}, timeout=180)
     ctx.time("start_wait", ms)
     if code not in (200, 202) or (b or {}).get("state") != "running":
         raise Fail(f"start?wait_for_state=running -> {code} state={(b or {}).get('state')!r}")
     if ctx.exec(sid, "cat /root/p.txt")[0].strip() != "persist":
         raise Fail("data written before stop is gone after start")
+    g.verify_froze(ctx, sid, "stop?wait_for_state")
 
 
 @check("lifecycle.state_machine_conflicts", "lifecycle")
@@ -110,6 +113,47 @@ def delete_twice(ctx):
     c, why = g.until(gone, 60, 1, "GET of a deleted sandbox -> 404")
     if why not in (None, "sandbox_not_found"):
         raise Fail(f"deleted sandbox 404 carries code {why!r}, wanted sandbox_not_found")
+
+
+@check("lifecycle.delete_stops_the_machine", "lifecycle")
+def delete_stops_machine(ctx):
+    """DELETE ends the machine, not just its row: a public port it served stops answering
+    within 90 s. A delete the API only claimed (the VM kept running, billed and serving)
+    passes every API read, so only the guest's own port can tell (mutation delete_lie)."""
+    sid, _ = ctx.create(template=ctx.t.meta.get("net_template") or ctx.t.template)
+    marker = f"giga-alive-{ctx.run_id}"
+    g.put_file(ctx, sid, "/root/index.html", marker.encode())
+    g.serve_http(ctx, sid, 8767, "/root")
+    code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/expose", {"port": 8767, "public": True})
+    url = (b or {}).get("url") if isinstance(b, dict) else None
+    if code not in (200, 201) or not url:
+        raise Fail(f"expose -> {code}: {str(b)[:160]}")
+    if not g.resolvable(url):
+        raise Skip(f"preview host of {url[:60]} does not resolve from this runner")
+    hit = g.url_with_path(url, "index.html")
+
+    def serving():
+        c, body = g.raw(ctx, "GET", hit, auth=False, absolute=True, timeout=15)
+        return c == 200 and marker.encode() in body
+    try:
+        g.until(serving, 45, 1, "the public port serving the marker before the delete")
+    except Fail as e:
+        raise Skip(f"the edge cannot reach this guest's port ({str(e)[:120]}); network.* owns that")
+    t0 = time.perf_counter()
+    code, b, _ = ctx.req("DELETE", f"/v1/sandboxes/{sid}", retry_503=False)
+    if code not in (200, 202, 204):
+        raise Fail(f"DELETE -> {code}: {str(b)[:160]}")
+
+    def dead():
+        c, body = g.raw(ctx, "GET", hit, auth=False, absolute=True, timeout=10)
+        return None if (c == 200 and marker.encode() in body) else (c or -1)
+    try:
+        c = g.until(dead, 90, 2, "the deleted sandbox's port going dark")
+    except Fail:
+        raise Fail(f"90 s after DELETE answered {code}, the sandbox's public port still serves its page: "
+                   "the machine was never stopped")
+    ctx.time("delete_to_port_dark", (time.perf_counter() - t0) * 1000)
+    ctx.metric("after_delete_status", c)
 
 
 @check("lifecycle.nonexistent_404", "lifecycle")
