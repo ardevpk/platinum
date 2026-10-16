@@ -72,6 +72,8 @@ try:  # the per-deploy regression run on Dev (giga.py devwatch)
     c = (r.get("scorecard") or {}).get("counts") or {}
     short = lambda v: (v or "").replace("git:", "")[:9] or "?"
     bad = r.get("newly_failing") or []
+    if r.get("error"):
+        raise RuntimeError(f"{short(r.get('sha_from'))}..{short(r.get('sha_to'))} at {f(r.get('ts'))} ERROR {r['error'][:120]}")
     print(f"DEVREG  {short(r.get('sha_from'))}..{short(r.get('sha_to'))} at {f(r.get('ts'))}  {c.get('pass')} pass {c.get('fail', 0) + c.get('error', 0)} fail  "
           + (f"REGRESSION {', '.join(i['check'] for i in bad)}" if bad else "no regression")
           + f"  fixed {len(r.get('newly_passing') or [])}  flaky {len(r.get('flaky') or [])}  known {len(r.get('known') or [])}"
@@ -84,7 +86,7 @@ try:  # the per-deploy regression run on Dev (giga.py devwatch)
         for line in out[-15:]:
             print(f"DEVREG    {line}")
 except Exception as e:  # noqa: BLE001 — absent until the first devwatch pass
-    print(f"DEVREG  none yet ({str(e)[:60]})")
+    print(f"DEVREG  {e}" if isinstance(e, RuntimeError) else f"DEVREG  none yet ({str(e)[:60]})")
 PY
   ;;
 
