@@ -344,7 +344,7 @@ Each scenario lists:
 
 ### D. Resource pressure
 
-**L12 `load.network`** (spec)
+**L12 `load.network`** (built: `checks_load_pressure.py`, opt-in `GIGA_LOAD=1`; twin results pending)
 - **Why:**
   - previews are the product for agent apps;
   - #1474: a dead HTTP/2 connection to Cloudflare wedged a healthy host's link to the CP;
@@ -365,7 +365,7 @@ Each scenario lists:
   - no heartbeat gap over 5 s;
   - per-box egress within ±30% of the fair share.
 
-**L13 `load.file_io`** (spec)
+**L13 `load.file_io`** (built: `checks_load_pressure.py`, opt-in `GIGA_LOAD=1`; twin results pending)
 - **Why:** the files API carries agents' code and data. The upload spool refuses at <1 GiB free disk (seen on bench 2026-10-16). The single PUT cap is 16 MiB.
 - **Load:** 16 concurrent clients, each uploading 200 MB in parts and downloading it back, across 8 boxes.
 - **Measure:**
@@ -380,7 +380,7 @@ Each scenario lists:
   - CP RSS stays bounded (no growth with bytes);
   - refusals are 503 with a code and later succeed.
 
-**L14 `load.memory_pressure`** (spec)
+**L14 `load.memory_pressure`** (built: `checks_load_pressure.py`, opt-in `GIGA_LOAD=1`; twin results pending)
 - **Why:**
   - prod overcommits RAM at 1.3×, safe only because of the measured `mem_used_pct` guard;
   - a RAM bump spilled to disk and hit ENOSPC on 2026-10-11.
@@ -398,7 +398,7 @@ Each scenario lists:
   - a guest OOM kills only inside that guest;
   - stops still publish.
 
-**L15 `load.disk_pressure`** (spec)
+**L15 `load.disk_pressure`** (built: `checks_load_pressure.py`, opt-in `GIGA_LOAD=1`; twin results pending)
 - **Why:**
   - live disk autogrow (#1470) and its journal credits (#1473);
   - stop snapshots fill the host disk (5.5 TiB of stopped snaps on prod).
