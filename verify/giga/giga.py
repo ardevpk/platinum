@@ -126,6 +126,71 @@ def cmd_summary(a):
         json.dump(summ, open(a.json, "w"))
 
 
+def load_openapi(src):
+    import urllib.request
+    raw = urllib.request.urlopen(src, timeout=30).read() if src.startswith("http") else open(src, "rb").read()
+    return json.loads(raw)
+
+
+def operations(spec, skip_tags=("internal",)):
+    """[(tag, METHOD, template, regex)] for every operation outside skip_tags, most specific first."""
+    import re
+    ops = []
+    for path, item in spec.get("paths", {}).items():
+        for m, op in item.items():
+            if m.lower() not in ("get", "post", "put", "patch", "delete"):
+                continue
+            tag = (op.get("tags") or ["untagged"])[0]
+            if tag in skip_tags:
+                continue
+            rx = re.compile("^" + re.sub(r"\\{[^/]+?\\}", "[^/]+", re.escape(path)) + "$")
+            ops.append((tag, m.upper(), path, rx))
+    ops.sort(key=lambda o: (o[2].count("{"), -len(o[2])))  # literal segments beat parameters
+    return ops
+
+
+def cmd_coverage(a):
+    """Which operations of the public API did a run exercise, and did a PASSING check do it?"""
+    spec = load_openapi(a.openapi)
+    skip = tuple(t for t in ("internal", "admin") if t not in (a.include or "").split(","))
+    ops = operations(spec, skip)
+    rows = [json.loads(x) for x in open(a.inp) if x.strip()]
+    runs = {r["run"] for r in rows if r.get("header") and (not a.target or r["target"] == a.target)}
+    if a.latest and runs:
+        runs = {max(runs)}
+    hit, hit_pass = {}, {}
+    for r in rows:
+        if r.get("header") or r.get("run") not in runs:
+            continue
+        for call in r.get("calls", []):
+            m, p, code = call.split(" ", 2)
+            for tag, om, tpl, rx in ops:
+                if om == m and rx.match(p):
+                    key = f"{om} {tpl}"
+                    hit.setdefault(key, set()).add(r["check"])
+                    if r["status"] == "pass":
+                        hit_pass.setdefault(key, set()).add(r["check"])
+                    break
+    by_tag = {}
+    for tag, om, tpl, _ in ops:
+        key = f"{om} {tpl}"
+        t = by_tag.setdefault(tag, {"total": 0, "exercised": 0, "passing": 0, "uncovered": []})
+        t["total"] += 1
+        t["exercised"] += key in hit
+        t["passing"] += key in hit_pass
+        if key not in hit_pass:
+            t["uncovered"].append(key)
+    total = sum(t["total"] for t in by_tag.values())
+    passing = sum(t["passing"] for t in by_tag.values())
+    print(f"coverage of {total} public operations: {passing} exercised by a passing check ({100 * passing / max(total, 1):.0f}%)")
+    for tag, t in sorted(by_tag.items(), key=lambda kv: -kv[1]["total"]):
+        print(f"  {tag:12s} {t['passing']:3d}/{t['total']:<3d} passing   {t['exercised'] - t['passing']:2d} exercised-but-failing")
+    out = {"ts": time.time(), "total": total, "passing": passing, "by_tag": by_tag,
+           "checks_per_op": {k: sorted(v) for k, v in hit_pass.items()}}
+    if a.json:
+        json.dump(out, open(a.json, "w"), indent=1)
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -138,6 +203,13 @@ def main():
     r.add_argument("--cost", help="comma list; default = what the target allows")
     r.add_argument("--parallel", type=int, default=4)
     r.add_argument("--out")
+    cv = sub.add_parser("coverage")
+    cv.add_argument("--openapi", default="https://api.platinum.dev/openapi.json")
+    cv.add_argument("--in", dest="inp", required=True)
+    cv.add_argument("--target")
+    cv.add_argument("--latest", action="store_true", help="only the latest run of the target")
+    cv.add_argument("--include", help="also count these normally skipped tags, e.g. admin")
+    cv.add_argument("--json")
     s = sub.add_parser("summary")
     s.add_argument("--in", dest="inp", required=True)
     s.add_argument("--json")
@@ -148,6 +220,8 @@ def main():
         return 0
     if a.cmd == "run":
         return cmd_run(a)
+    if a.cmd == "coverage":
+        return cmd_coverage(a)
     return cmd_summary(a)
 
 

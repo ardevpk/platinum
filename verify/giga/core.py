@@ -92,12 +92,18 @@ class Ctx:
         self.t, self.run_id = target, run_id
         self.metrics: dict = {}
         self.timings: dict = {}
+        self.calls: list = []        # (METHOD, path, status): what the check exercised, for coverage
         self.notes: list = []
         self.sandboxes: list = []
         self.created = 0
 
     # ---- HTTP: what a user's client sees, retries a user's client would do ----
     def req(self, method, path, body=None, timeout=60, retry_503=True, raw=False):
+        code, b, ms = self._req(method, path, body, timeout, retry_503, raw)
+        self.calls.append((method.upper(), path.split('?')[0], code))
+        return code, b, ms
+
+    def _req(self, method, path, body=None, timeout=60, retry_503=True, raw=False):
         data = json.dumps(body).encode() if body is not None else None
         for attempt in range(6):
             r = urllib.request.Request(self.t.api + path, data=data, method=method,
@@ -197,4 +203,5 @@ def run_check(chk: Check, target: Target, run_id: str) -> dict:
     return {"run": run_id, "target": target.name, "check": chk.id, "category": chk.category, "kind": chk.kind,
             "cost": chk.cost, "status": status, "detail": detail[:1500], "wall_ms": round((time.time() - t0) * 1000),
             "timings": ctx.timings, "metrics": ctx.metrics, "notes": ctx.notes, "sandboxes": ctx.created,
+            "calls": sorted({f"{m} {p} {c}" for m, p, c in ctx.calls}),
             "ts": time.time()}
