@@ -1,0 +1,289 @@
+"""Cross-org isolation for every resource type: a second org's key (org B) is refused
+on org A's sandboxes (every per-sandbox route: read, exec, files, processes, expose,
+snapshots, volumes, secrets, lifecycle), templates, volumes, secrets, webhooks, API
+keys, workers, audit and billing, and A's resources are untouched afterwards. Any
+2xx is a SEVERITY-1 finding.
+
+Needs org B's key: GIGA_OTHER_KEY or the target's meta.other_key_file. Caveat: on dev
+both orgs belong to the same user, so routes keyed by user (orgs list, received
+invites) legitimately show both; everything org-owned must not cross.
+"""
+from __future__ import annotations
+
+import json
+import time
+import urllib.parse
+
+import gutil as g
+from checks_deep_account import (TMP, WORKER, Undo, call, expect, hide, mint, mutating, new_secret, new_webhook,
+                                 other_key, show, upload_worker, whoami)
+from core import Fail, check
+
+Z = "01GIGAGIGAGIGAGIGAGIGAGIGA"
+
+
+class Probe:
+    """Collects org B's attempts: any 2xx is SEVERITY-1; a 5xx or a code-less refusal is a
+    contract break; a GET answered other than 403/404 leaks existence."""
+
+    def __init__(self, ctx, kb):
+        self.ctx, self.kb = ctx, kb
+        self.sev1, self.other = [], []
+        self.n = 0
+
+    def __call__(self, m, p, body=None, data=None, headers=None, created_cleanup=None, timeout=30):
+        self.n += 1
+        code, b, _ = call(self.ctx, m, p, body, key=self.kb, data=data, headers=headers, timeout=timeout)
+        if code in (200, 201, 202, 204):
+            self.sev1.append(f"{m} {p} -> {code}: {show(b, 120)}")
+            if created_cleanup and isinstance(b, dict) and b.get("id"):
+                created_cleanup(b["id"])
+        elif code >= 500 or code == 0:
+            self.other.append(f"{m} {p} -> {code}")
+        elif m == "GET" and code not in (403, 404):
+            self.other.append(f"GET {p} -> {code} (wanted 403|404)")
+        return code, b
+
+    def verdict(self, what):
+        self.ctx.metric("cross_org_attempts", self.n)
+        self.ctx.metric("cross_org_allowed", len(self.sev1))
+        if self.sev1:
+            raise Fail(f"SEVERITY-1 isolation: org B was allowed {len(self.sev1)} of {self.n} {what}: " + "; ".join(self.sev1)[:1300])
+        if self.other:
+            raise Fail(f"org B refusals broke the contract on {len(self.other)} of {self.n} {what}: " + "; ".join(self.other)[:1200])
+
+
+def _delete_both(ctx, kb, path):
+    call(ctx, "DELETE", path, key=kb, record=False)
+    call(ctx, "DELETE", path, record=False)
+
+
+@check("isolation.sandbox_routes_cross_org", "isolation")
+def sandbox_routes(ctx):
+    """Org B on every per-sandbox route of org A's sandbox (read, files, exec, processes,
+    expose, env, metadata, snapshots, volumes, secrets, fork/clone, lifecycle, delete):
+    refused, and A's sandbox, file, process and metadata are intact afterwards."""
+    kb = other_key(ctx)
+    me_a, me_b = whoami(ctx), whoami(ctx, key=kb)
+    if me_a["orgId"] == me_b["orgId"]:
+        raise Fail(f"the 'other' key is in the same org {me_a['orgId']}")
+    sid, _ = ctx.create(metadata={"giga_iso": "a"})
+    marker = f"giga-iso-{ctx.run_id}"
+    g.put_file(ctx, sid, "/root/giga-iso.txt", marker.encode())
+    code, pr, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/processes", {"cmd": "sleep 900"})
+    h = (pr or {}).get("handle") if code in (200, 201) else None
+    h = h or "proc_giga"
+    code, ex, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/expose", {"port": 8767, "public": False})
+    P = Probe(ctx, kb)
+    base = f"/v1/sandboxes/{sid}"
+    mount = urllib.parse.quote("/data", safe="")
+    for p in ("", "/agent", "/children", "/logs", "/metrics", "/network", "/processes", f"/processes/{h}",
+              f"/processes/{h}/logs", "/secrets", "/snapshots", "/usage", "/volumes", f"/volumes/{mount}",
+              "/files?path=/root/giga-iso.txt", "/terminal"):
+        P("GET", base + p)
+    P("GET", f"{base}/processes/{h}/stream", timeout=10)
+    code, lst, _ = call(ctx, "GET", "/v1/sandboxes?limit=200", key=kb)
+    if sid in json.dumps(lst):
+        P.sev1.append(f"GET /v1/sandboxes as org B lists A's sandbox {sid}")
+    code, lst, _ = call(ctx, "GET", f"/v1/sandboxes?limit=200&org_id={me_a['orgId']}", key=kb)
+    if sid in json.dumps(lst):
+        P.sev1.append("GET /v1/sandboxes?org_id=<A> as org B lists A's sandbox")
+
+    cleanup_sbx = lambda new: _delete_both(ctx, kb, f"/v1/sandboxes/{new}")  # noqa: E731
+    P("PUT", f"{base}/files?path=/root/pwned-file", data=b"pwned", headers={"Content-Type": "application/octet-stream"})
+    for m, p, body in (("POST", "/exec", {"cmd": "touch /root/pwned-exec"}),
+                       ("POST", "/run-code", {"code": "open('/root/pwned-code','w').write('x')", "language": "python"}),
+                       ("POST", "/processes", {"cmd": "touch /root/pwned-proc"}),
+                       ("POST", f"/processes/{h}/stdin", {"data": "x"}),
+                       ("POST", f"/processes/{h}/resize", {"cols": 80, "rows": 24}),
+                       ("POST", f"/processes/{h}/signal", {"signal": "KILL"}),
+                       ("DELETE", f"/processes/{h}", None),
+                       ("PATCH", "", {"metadata": {"giga_iso": "pwned"}}),
+                       ("PATCH", "/env", {"env": {"GIGA_PWNED": "1"}}),
+                       ("POST", "/expose", {"port": 8768, "public": True}),
+                       ("DELETE", "/expose/8767", None),
+                       ("POST", "/expose/revoke", {"port": 8767}),
+                       ("POST", "/ssh-keys", {"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGigaGigaGigaGigaGigaGigaGigaGigaGigaGigaGiga giga"}),
+                       ("POST", "/egress-policy", {"mode": "allow_all"}),
+                       ("POST", "/network", {"allow_out": ["0.0.0.0/0"]}),
+                       ("PUT", "/secrets", {"secrets": []}),
+                       ("DELETE", "/secrets/GIGA_ALIAS", None),
+                       ("POST", "/snapshot", {}),
+                       ("DELETE", f"/snapshots/snap_{Z}", None),
+                       ("POST", "/restore", {"snapshot_id": f"snap_{Z}"}),
+                       ("POST", "/backup", {}),
+                       ("POST", "/restore-from-backup", {}),
+                       ("POST", f"/volumes/{mount}", {"volume": f"vol_{Z}"}),
+                       ("POST", f"/volumes/{mount}/commit", {}),
+                       ("POST", f"/volumes/{mount}/pull", {}),
+                       ("DELETE", f"/volumes/{mount}", None),
+                       ("POST", "/resize", {"cpu": 2}),
+                       ("POST", "/migrate", {}),
+                       ("POST", "/agent/upgrade", {})):
+        P(m, base + p, body)
+    for p in ("/fork", "/clone"):
+        P("POST", base + p, {}, created_cleanup=cleanup_sbx)
+    for p in ("/pause", "/stop", "/archive", "/resume", "/start"):
+        P("POST", base + p, {})
+    P("DELETE", base)
+
+    time.sleep(1)
+    st = g.state_of(ctx, sid)
+    if st != "running":
+        P.sev1.append(f"A's sandbox is {st!r} after org B's lifecycle calls")
+    else:
+        got = g.get_file(ctx, sid, "/root/giga-iso.txt", expect=None)
+        if got[0] != 200 or got[1].decode("utf-8", "replace") != marker:
+            P.sev1.append(f"A's file changed or vanished after org B's calls ({got[0]})")
+        out, _, _ = ctx.exec(sid, "ls /root/pwned-* 2>/dev/null; true", check_rc=False)
+        if "pwned" in out:
+            P.sev1.append(f"org B's writes landed in A's sandbox: {out.strip()[:120]}")
+        if pr and (pr or {}).get("handle"):
+            c, pv, _ = ctx.req("GET", f"{base}/processes/{h}")
+            alive = isinstance(pv, dict) and str(pv.get("state") or pv.get("status") or "").lower() in ("running", "alive", "")
+            if c != 200 or not alive or pv.get("exit_code") is not None:
+                P.sev1.append(f"A's process {h} was disturbed by org B ({c} {show(pv, 100)})")
+    c, sb, _ = ctx.req("GET", base)
+    if isinstance(sb, dict) and (sb.get("metadata") or {}).get("giga_iso") != "a":
+        P.sev1.append(f"A's metadata changed: {show(sb.get('metadata'), 100)}")
+    P.verdict("per-sandbox requests")
+
+
+@check("isolation.account_resources_cross_org", "isolation")
+def account_resources(ctx):
+    """Org B against org A's secret, webhook, API key, worker, templates, volumes, audit
+    and billing: never visible in B's lists, refused by id, and A's key still works after
+    B tried to revoke it; ?org_id=<A> on billing reads returns B's own numbers."""
+    mutating(ctx)
+    kb = other_key(ctx)
+    me_a, me_b = whoami(ctx), whoami(ctx, key=kb)
+    P = Probe(ctx, kb)
+    with Undo(ctx) as undo:
+        sec, value, sb, _ = new_secret(ctx, undo, "iso", ["api.example.com"])
+        wid, wb, _ = new_webhook(ctx, undo, f"https://example.com/{TMP}-iso-{ctx.run_id}", ["sandbox.deleted"])
+        kid, tok, _, _ = mint(ctx, undo, "iso", scopes=["sandboxes:read"])
+        code, wk, _ = upload_worker(ctx, "A")
+        wver = (wk or {}).get("version") if code == 201 else None
+
+        P("GET", f"/v1/secrets/{sec}")
+        P("GET", f"/v1/secrets/{sb['name']}")
+        P("PATCH", f"/v1/secrets/{sec}", {"description": "pwned"})
+        P("POST", f"/v1/secrets/{sec}/versions", {"value": "giga-pwned-value-1"})
+        P("POST", "/v1/secrets/bindings", {"sandbox_id": f"sbx_{Z}", "secret_id": sec, "alias": "PWNED"})
+        P("POST", "/v1/secrets/bindings", {"sandbox_id": f"sbx_{Z}", "secret": sb["name"], "alias": "PWNED2"})
+        P("DELETE", f"/v1/secrets/{sec}")
+        code, lst, _ = call(ctx, "GET", "/v1/secrets?limit=100", key=kb)
+        if sec in json.dumps(lst) or sb["name"] in json.dumps(lst):
+            P.sev1.append("org B's secret list shows A's secret")
+
+        for m, p, body in (("GET", f"/v1/webhooks/{wid}/deliveries", None), ("POST", f"/v1/webhooks/{wid}/test", {}),
+                           ("PATCH", f"/v1/webhooks/{wid}", {"url": "https://example.com/pwned"}),
+                           ("POST", f"/v1/webhooks/{wid}/deliveries/dlv_{Z}/retry", {}),
+                           ("DELETE", f"/v1/webhooks/{wid}", None)):
+            P(m, p, body)
+        code, lst, _ = call(ctx, "GET", "/v1/webhooks", key=kb)
+        if wid in json.dumps(lst):
+            P.sev1.append("org B's webhook list shows A's webhook")
+
+        code, lst, _ = call(ctx, "GET", "/v1/auth/api-keys", key=kb)
+        if kid in json.dumps(lst):
+            P.sev1.append("org B's key list shows A's key")
+        code, rb, _ = call(ctx, "DELETE", f"/v1/auth/api-keys/{kid}", key=kb)
+        code2, am, _ = call(ctx, "GET", "/v1/auth/me", key=tok)
+        if code2 != 200:
+            P.sev1.append(f"org B's DELETE of A's key {kid} revoked it (A's key now {code2})")
+        elif code == 200:
+            ctx.note("DELETE /v1/auth/api-keys/{A's id} as org B answers 200 {ok:true} although nothing was revoked")
+
+        if wver:
+            P("GET", f"/v1/workers/{WORKER}")
+            P("GET", f"/v1/workers/{WORKER}/versions")
+            P("POST", f"/v1/workers/{WORKER}/activate", {"version": wver})
+        code, lst, _ = call(ctx, "GET", "/v1/workers", key=kb)
+        a_only = {w["name"] for w in expect(*call(ctx, "GET", "/v1/workers")[:2], 200, "GET /v1/workers").get("workers", [])}
+        b_names = {w.get("name") for w in (lst or {}).get("workers", [])} if isinstance(lst, dict) else set()
+        if wver and WORKER in b_names and WORKER in a_only:
+            ctx.note("org B lists a worker with A's worker name (B deployed its own?)")
+
+        code, au, _ = call(ctx, "GET", f"/v1/audit?q={sec.lower()}&limit=10", key=kb)
+        if code == 200 and au.get("rows"):
+            P.sev1.append(f"org B's audit shows {len(au['rows'])} rows about A's secret")
+        code, au, _ = call(ctx, "GET", f"/v1/audit?q={kid.lower()}&limit=10", key=kb)
+        if code == 200 and any(r.get("action") == "apikey.created" for r in au.get("rows", [])):
+            P.sev1.append("org B's audit shows A's apikey.created")
+
+        since = int((time.time() - 7 * 86400) * 1000)
+        for p in (f"/v1/billing/usage?since_ms={since}", "/v1/billing/volume-usage", "/v1/billing/limits"):
+            sep = "&" if "?" in p else "?"
+            c1, own, _ = call(ctx, "GET", p, key=kb)
+            c2, cross, _ = call(ctx, "GET", f"{p}{sep}org_id={me_a['orgId']}", key=kb)
+            if c2 == 200 and c1 == 200 and json.dumps(cross, sort_keys=True) != json.dumps(own, sort_keys=True):
+                ca, mine_a, _ = call(ctx, "GET", p)
+                strip = lambda d: {k: v for k, v in (d or {}).items() if k not in ("since", "period_start")}  # noqa: E731
+                if json.dumps(strip(cross), sort_keys=True) == json.dumps(strip(mine_a), sort_keys=True) and strip(mine_a) != strip(own):
+                    P.sev1.append(f"GET {p}&org_id=<A> as org B returns A's numbers")
+
+        code, ta, _ = call(ctx, "GET", "/v1/templates")
+        a_tpls = [t for t in (ta if isinstance(ta, list) else []) if t.get("orgId") == me_a["orgId"]]
+        code, tb, _ = call(ctx, "GET", "/v1/templates", key=kb)
+        b_ids = {t.get("id") for t in (tb if isinstance(tb, list) else [])}
+        leaked = [t["id"] for t in a_tpls if t["id"] in b_ids]
+        if leaked:
+            P.sev1.append(f"org B's template list shows {len(leaked)} of A's templates")
+        probe_tpls = [t for t in a_tpls if t.get("state") == "ready" and not str(t.get("name", "")).startswith(("kortix", "pt-"))][:2]
+        for t in probe_tpls:
+            P("GET", f"/v1/templates/{t['id']}")
+            P("GET", f"/v1/templates/{t['name']}")
+            P("PATCH", f"/v1/templates/{t['id']}", {"description": "pwned"})
+            for op in ("derive", "materialize", "prepare", "cancel"):
+                P("POST", f"/v1/templates/{t['id']}/{op}", {})
+            P("POST", "/v1/sandboxes", {"template": t["id"], "cpu": 1, "ram_mb": 1024, "disk_gb": 10,
+                                        "metadata": {"giga_run": ctx.run_id}},
+              created_cleanup=lambda new: _delete_both(ctx, kb, f"/v1/sandboxes/{new}"))
+        ctx.metric("a_templates_probed", len(probe_tpls))
+
+        code, va, _ = call(ctx, "GET", "/v1/volumes")
+        vols = (va or {}).get("volumes", []) if isinstance(va, dict) else []
+        for v in vols[:2]:
+            vid = v.get("id") or v.get("name")
+            for m, p, body in (("GET", f"/v1/volumes/{vid}", None), ("GET", f"/v1/volumes/{vid}/files?path=/", None),
+                               ("GET", f"/v1/volumes/{vid}/files/content?path=/README", None), ("GET", f"/v1/volumes/{vid}/commits", None),
+                               ("PATCH", f"/v1/volumes/{vid}", {"name": "pwned"}), ("POST", f"/v1/volumes/{vid}/fork", {}),
+                               ("PUT", f"/v1/volumes/{vid}/files/content?path=/pwned", None)):
+                P(m, p, body)
+        ctx.metric("a_volumes_probed", min(2, len(vols)))
+
+        c, one, _ = call(ctx, "GET", f"/v1/secrets/{sec}")
+        if c != 200 or one.get("description") != "giga eval" or one.get("current_gen") != 1:
+            P.sev1.append(f"A's secret changed after org B's calls: {c} {show(one, 120)}")
+        c, wl, _ = call(ctx, "GET", "/v1/webhooks")
+        row = next((w for w in (wl or []) if w.get("id") == wid), None) if isinstance(wl, list) else None
+        if not row or "pwned" in str(row.get("url")):
+            P.sev1.append(f"A's webhook changed or vanished after org B's calls: {show(row, 120)}")
+    P.verdict("account-resource requests")
+
+
+@check("isolation.org_b_resources_invisible_to_a", "isolation")
+def reverse(ctx):
+    """The reverse direction: org B's secret and webhook are invisible to and refused for org A."""
+    mutating(ctx)
+    kb = other_key(ctx)
+    with Undo(ctx) as undo:
+        sec, _, sb, _ = new_secret(ctx, undo, "isob", ["api.example.com"], key=kb)
+        wid, _, _ = new_webhook(ctx, undo, f"https://example.com/{TMP}-isob-{ctx.run_id}", ["sandbox.deleted"], key=kb)
+        bad = []
+        for m, p, body in (("GET", f"/v1/secrets/{sec}", None), ("DELETE", f"/v1/secrets/{sec}", None),
+                           ("POST", f"/v1/secrets/{sec}/versions", {"value": "giga-pwned-value-2"}),
+                           ("GET", f"/v1/webhooks/{wid}/deliveries", None), ("DELETE", f"/v1/webhooks/{wid}", None)):
+            code, b, _ = call(ctx, m, p, body)
+            if code in (200, 201, 202, 204):
+                bad.append(f"{m} {p} -> {code}")
+            elif code >= 500 or code not in (403, 404):
+                bad.append(f"{m} {p} -> {code} (wanted 403|404)")
+        if sec in json.dumps(call(ctx, "GET", "/v1/secrets?limit=100")[1]) or wid in json.dumps(call(ctx, "GET", "/v1/webhooks")[1]):
+            bad.append("A's lists show B's secret or webhook")
+        c, one, _ = call(ctx, "GET", f"/v1/secrets/{sec}", key=kb)
+        if c != 200 or one.get("current_gen") != 1:
+            bad.append(f"B's secret changed after A's calls ({c})")
+        if bad:
+            raise Fail("SEVERITY-1 isolation (A -> B): " + "; ".join(bad)[:1200])

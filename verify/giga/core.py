@@ -1,0 +1,207 @@
+"""giga eval core: one contract for every check, every target, every result.
+
+A CHECK is a function registered with @check. It receives a Ctx (a live API
+client for one target, timers, a cleanup registry and a budget) and returns
+nothing on success; it raises Fail (a broken contract) or Skip (does not apply
+to this target). Timings it records with ctx.time(...) / ctx.metric(...) land
+in its Result. The runner never lets one check's failure stop the others, and
+deletes every sandbox a check created, whatever happened.
+
+Two kinds:
+  correctness  pass/fail: does the platform do what the docs promise
+  perf         a measurement (start kinds, exec, files): the timings are the point,
+               but a perf check still FAILS if what it measured was wrong
+               (a resume whose RAM changed is not a fast resume, it is a broken one)
+
+Targets carry a cost class: a check declares how expensive it is ("light",
+"heavy", "destructive"), and a target allows a set of classes. Prod runs
+"light" only, in its own budget.
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+import traceback
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+
+REGISTRY: dict[str, "Check"] = {}
+
+
+class Fail(AssertionError):
+    """The platform broke a promise. The message says which, with evidence."""
+
+
+class Skip(Exception):
+    """This check does not apply to this target (feature off, no GPU, ...)."""
+
+
+@dataclass
+class Check:
+    id: str
+    fn: object
+    category: str          # lifecycle | integrity | exec | files | network | env | snapshot | template | archive | concurrency | startkind | ...
+    kind: str              # correctness | perf
+    cost: str              # light | heavy | destructive
+    doc: str = ""
+
+
+def check(id, category, kind="correctness", cost="light"):
+    def deco(fn):
+        if id in REGISTRY:
+            raise ValueError(f"duplicate check id {id}")
+        REGISTRY[id] = Check(id=id, fn=fn, category=category, kind=kind, cost=cost, doc=(fn.__doc__ or "").strip())
+        return fn
+    return deco
+
+
+@dataclass
+class Target:
+    """One deployment. The key comes from the environment or a file, never argv."""
+    name: str
+    api: str
+    key: str
+    allow: tuple = ("light",)
+    template: str = "pt-base"                 # the template light checks create from
+    shape: tuple = (1, 1024, 10)              # cpu, ram_mb, disk_gb for light checks
+    budget_sandboxes: int = 40                # hard cap per run
+    meta: dict = field(default_factory=dict)  # free-form: region, notes, host ssh for host-side timings
+
+    @staticmethod
+    def load(name: str) -> "Target":
+        """targets.json (path in GIGA_TARGETS, default ./targets.json) holds everything but secrets;
+        the key is read from the file named by its "key_file" (mode 600) or the env var named by "key_env"."""
+        path = os.environ.get("GIGA_TARGETS", os.path.join(os.path.dirname(__file__), "targets.json"))
+        cfg = json.load(open(path))[name]
+        key = ""
+        if cfg.get("key_file"):
+            key = open(os.path.expanduser(cfg["key_file"])).read().strip()
+        elif cfg.get("key_env"):
+            key = os.environ.get(cfg["key_env"], "")
+        if not key:
+            raise SystemExit(f"target {name}: no API key (key_file/key_env)")
+        return Target(name=name, api=cfg["api"].rstrip("/"), key=key, allow=tuple(cfg.get("allow", ["light"])),
+                      template=cfg.get("template", "pt-base"), shape=tuple(cfg.get("shape", [1, 1024, 10])),
+                      budget_sandboxes=cfg.get("budget_sandboxes", 40), meta=cfg.get("meta", {}))
+
+
+class Ctx:
+    def __init__(self, target: Target, run_id: str):
+        self.t, self.run_id = target, run_id
+        self.metrics: dict = {}
+        self.timings: dict = {}
+        self.calls: list = []        # (METHOD, path, status): what the check exercised, for coverage
+        self.notes: list = []
+        self.sandboxes: list = []
+        self.created = 0
+
+    # ---- HTTP: what a user's client sees, retries a user's client would do ----
+    def req(self, method, path, body=None, timeout=60, retry_503=True, raw=False):
+        code, b, ms = self._req(method, path, body, timeout, retry_503, raw)
+        self.calls.append((method.upper(), path.split('?')[0], code))
+        return code, b, ms
+
+    def _req(self, method, path, body=None, timeout=60, retry_503=True, raw=False):
+        data = json.dumps(body).encode() if body is not None else None
+        for attempt in range(6):
+            r = urllib.request.Request(self.t.api + path, data=data, method=method,
+                                       headers={"Authorization": f"Bearer {self.t.key}", "Content-Type": "application/json",
+                                                "User-Agent": "giga-eval/1"})
+            t0 = time.perf_counter()
+            try:
+                with urllib.request.urlopen(r, timeout=timeout) as resp:
+                    payload, code = resp.read(), resp.status
+            except urllib.error.HTTPError as e:
+                payload, code = e.read(), e.code
+            except Exception as e:  # noqa: BLE001 — connection failures are results too
+                payload, code = json.dumps({"error": str(e)[:200]}).encode(), 0
+            ms = (time.perf_counter() - t0) * 1000.0
+            if code in (429, 503) and retry_503 and attempt < 5:
+                time.sleep(min(10.0, 1.5 * (attempt + 1)))
+                continue
+            if raw:
+                return code, payload, ms
+            try:
+                return code, json.loads(payload or b"null"), ms
+            except ValueError:
+                return code, {"raw": payload[:300].decode("utf-8", "replace")}, ms
+        return code, {"error": "retries exhausted"}, ms
+
+    # ---- sandboxes: always cleaned up, always within budget ----
+    def create(self, template=None, shape=None, metadata=None, wait=True, **extra):
+        if self.created >= self.t.budget_sandboxes:
+            raise Skip(f"budget: {self.t.budget_sandboxes} sandboxes per run on {self.t.name}")
+        cpu, ram, disk = shape or self.t.shape
+        body = {"template": template or self.t.template, "cpu": cpu, "ram_mb": ram, "disk_gb": disk,
+                "metadata": {"giga_run": self.run_id, **(metadata or {})}, **extra}
+        if wait:
+            body["wait"] = True
+        code, b, ms = self.req("POST", "/v1/sandboxes", body, timeout=180)
+        if code not in (200, 201, 202) or not isinstance(b, dict) or not b.get("id"):
+            raise Fail(f"create {template or self.t.template} {cpu}c/{ram}MB -> HTTP {code}: {str(b)[:200]}")
+        self.created += 1
+        self.sandboxes.append(b["id"])
+        return b["id"], ms
+
+    def wait_state(self, sid, states, timeout=300, step=0.25):
+        end = time.time() + timeout
+        last = None
+        while time.time() < end:
+            code, b, _ = self.req("GET", f"/v1/sandboxes/{sid}", timeout=20)
+            if code == 200 and isinstance(b, dict):
+                last = b.get("state")
+                if last in states:
+                    return last
+            time.sleep(step)
+        raise Fail(f"{sid}: state {last!r} after {timeout}s, wanted one of {sorted(states)}")
+
+    def exec(self, sid, cmd, timeout_ms=60000, check_rc=True):
+        code, b, ms = self.req("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": cmd, "timeout_ms": timeout_ms},
+                               timeout=timeout_ms / 1000 + 30)
+        out = (b.get("result") or b) if isinstance(b, dict) else {}
+        rc = out.get("exit_code")
+        if code != 200:
+            raise Fail(f"exec {cmd[:60]!r} -> HTTP {code}: {str(b)[:200]}")
+        if check_rc and rc != 0:
+            raise Fail(f"exec {cmd[:60]!r} exit {rc}: stdout={str(out.get('stdout'))[:120]!r} stderr={str(out.get('stderr'))[:160]!r}")
+        return str(out.get("stdout") or ""), rc, ms
+
+    def delete(self, sid):
+        self.req("DELETE", f"/v1/sandboxes/{sid}", timeout=60, retry_503=True)
+
+    # ---- measurement ----
+    def time(self, name, ms):
+        self.timings.setdefault(name, []).append(round(ms, 1))
+
+    def metric(self, name, value):
+        self.metrics[name] = value
+
+    def note(self, msg):
+        self.notes.append(str(msg)[:300])
+
+
+def run_check(chk: Check, target: Target, run_id: str) -> dict:
+    ctx = Ctx(target, run_id)
+    t0 = time.time()
+    status, detail = "pass", ""
+    try:
+        chk.fn(ctx)
+    except Skip as e:
+        status, detail = "skip", str(e)
+    except Fail as e:
+        status, detail = "fail", str(e)
+    except Exception as e:  # noqa: BLE001
+        status, detail = "error", f"{type(e).__name__}: {e} | {traceback.format_exc(limit=3)[-400:]}"
+    finally:
+        for sid in ctx.sandboxes:
+            try:
+                ctx.delete(sid)
+            except Exception:  # noqa: BLE001
+                ctx.note(f"cleanup failed for {sid}")
+    return {"run": run_id, "target": target.name, "check": chk.id, "category": chk.category, "kind": chk.kind,
+            "cost": chk.cost, "status": status, "detail": detail[:1500], "wall_ms": round((time.time() - t0) * 1000),
+            "timings": ctx.timings, "metrics": ctx.metrics, "notes": ctx.notes, "sandboxes": ctx.created,
+            "calls": sorted({f"{m} {p} {c}" for m, p, c in ctx.calls}),
+            "ts": time.time()}

@@ -1,0 +1,489 @@
+"""Start kinds: every way a user waits for a sandbox, timed to the FIRST COMMAND.
+
+TTFC (time to first command) runs from the call that starts the operation
+(create, start, fork, clone) until an exec in the new or resumed guest returns.
+That is what a user's code waits for. A host's "resumed in 300 ms" means little
+when the first exec comes 2 s later.
+
+Every sample also checks what came back. A resume must return the SAME machine
+(the RAM bytes written before the stop, a process started before the stop, the
+clock within 2.5 s); a cold boot that pretends to be a resume fails the check
+instead of being timed as a fast start. A create must run a command.
+
+Samples per kind come from the target's meta.samples (default 6 where the
+target allows heavy checks, else 1-2). Resumes reuse one sandbox for all their
+cycles, so prod-light costs at most 4 sandboxes.
+
+Where the target gives host access (meta.host_ssh = {"host": "user@ip",
+"key": "/path"}), each sample also carries the host-agent's own phase timings
+for that sandbox ([resume-timing] v2 events, [perf] create lines), so a TTFC
+regression can be attributed to a phase.
+"""
+from __future__ import annotations
+
+import concurrent.futures as cf
+import json
+import re
+import statistics
+import subprocess
+import threading
+import time
+
+from core import Fail, Skip, check
+
+VMS = "/var/platinum/data/vms"
+TEMPLATES = "/var/platinum/data/templates"
+
+
+# ---------------------------------------------------------------- helpers
+
+def fit(ctx, shape):
+    """A shape the target's template accepts: templates carry a minimum (the bench's
+    kortix-twin needs 4 vCPU / 8 GB), so 'small' means the smallest the template allows.
+    meta.min_shape = [cpu, ram_mb, disk_gb]."""
+    lo = ctx.t.meta.get("min_shape")
+    if not lo:
+        return shape
+    return tuple(max(a, b) for a, b in zip(shape, lo))
+
+
+def samples(ctx, light_default=2):
+    n = ctx.t.meta.get("samples")
+    if n:
+        return int(n)
+    return 6 if "heavy" in ctx.t.allow else light_default
+
+
+def host(ctx, cmd, timeout=60):
+    """Run a command on the target's host (bench twin only). '' when there is no host access."""
+    hs = ctx.t.meta.get("host_ssh")
+    if not isinstance(hs, dict) or not hs.get("host"):
+        return ""
+    r = subprocess.run(["ssh", "-i", hs.get("key", ""), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", hs["host"], cmd],
+                       capture_output=True, text=True, timeout=timeout)
+    return r.stdout
+
+
+def has_host(ctx):
+    hs = ctx.t.meta.get("host_ssh")
+    return isinstance(hs, dict) and bool(hs.get("host"))
+
+
+def host_now(ctx):
+    return host(ctx, "date '+%Y-%m-%d %H:%M:%S'").strip()
+
+
+PERF_TOTAL = re.compile(r"\[perf\] (sbx_\w+) waitGuestReady=(\d+)ms total=(\d+)ms \(attempt 1/")
+PERF_PHASE = re.compile(r"\[perf\] (sbx_\w+) (materialize|cloneRootfs|setupTAP|startVM)=(\d+)ms")
+
+
+def host_phases(ctx, sid, since, op):
+    """The host's own phases for one sandbox since `since`: a create's [perf] lines, or a
+    resume's [resume-timing] v2 events (fetch + resume)."""
+    if not has_host(ctx) or not since:
+        return {}
+    out = host(ctx, f"sudo -n journalctl -u platinum-host-agent --since '{since}' --no-pager -o cat | grep -F '{sid}'", timeout=90)
+    ph = {}
+    if op == "create":
+        for line in out.splitlines():
+            m = PERF_PHASE.search(line)
+            if m:
+                ph.setdefault(m.group(2), int(m.group(3)))
+            m = PERF_TOTAL.search(line)
+            if m:
+                ph.setdefault("waitGuestReady", int(m.group(2)))
+                ph.setdefault("host_total", int(m.group(3)))
+        return ph
+    for line in out.splitlines():
+        if "[resume-timing]" not in line:
+            continue
+        try:
+            d = json.loads(line[line.index("{"):])
+        except ValueError:
+            continue
+        pre = "fetch_" if d.get("operation") == "stop_snapshot_fetch" else "resume_"
+        ph[pre + "total"] = d.get("total_ms")
+        ph[pre + "mode"] = d.get("mode")
+        for k, v in (d.get("phase_ms") or {}).items():
+            ph[pre + k] = v
+    return ph
+
+
+def record_host(ctx, kind, phases_list):
+    """Median of each host phase across a kind's samples."""
+    keys = {k for p in phases_list for k, v in p.items() if isinstance(v, (int, float))}
+    if keys:
+        ctx.metric(f"{kind}_host_p50", {k: statistics.median([p[k] for p in phases_list if isinstance(p.get(k), (int, float))])
+                                        for k in sorted(keys)})
+    modes = sorted({str(p.get("resume_mode")) for p in phases_list if p.get("resume_mode")})
+    if modes:
+        ctx.metric(f"{kind}_resume_modes", modes)
+
+
+def first_exec(ctx, sid):
+    out, _, _ = ctx.exec(sid, "echo ttfc")
+    if out.strip() != "ttfc":
+        raise Fail(f"{sid}: first exec returned {out.strip()!r}")
+
+
+def timed_create(ctx, kind, shape=None, template=None):
+    since = host_now(ctx) if has_host(ctx) else None
+    t0 = time.perf_counter()
+    sid, create_ms = ctx.create(template=template, shape=shape)
+    first_exec(ctx, sid)
+    ttfc = (time.perf_counter() - t0) * 1000
+    ctx.time(f"{kind}_ttfc", ttfc)
+    ctx.time(f"{kind}_api", create_ms)
+    return sid, host_phases(ctx, sid, since, "create")
+
+
+def arm_state(ctx, sid, mb=128):
+    """Give the guest state a cold boot cannot fake: random bytes in RAM (tmpfs) and a
+    running process. Returns (sha, pid)."""
+    ctx.exec(sid, f"head -c {mb}M /dev/urandom > /dev/shm/giga && sync")
+    ctx.exec(sid, "setsid sh -c 'echo $$ > /run/giga.pid; exec sleep 1000000' </dev/null >/dev/null 2>&1 & sleep 0.3")
+    pid = ctx.exec(sid, "cat /run/giga.pid")[0].strip()
+    sha = ctx.exec(sid, "sha256sum /dev/shm/giga | cut -c1-64")[0].strip()
+    if not pid.isdigit() or len(sha) != 64:
+        raise Fail(f"{sid}: could not set up the state probe (pid {pid!r})")
+    return sha, pid
+
+
+def verify_same_machine(ctx, sid, sha, pid, what):
+    got = ctx.exec(sid, "sha256sum /dev/shm/giga 2>/dev/null | cut -c1-64", check_rc=False)[0].strip()
+    if got != sha:
+        raise Fail(f"{what}: RAM changed (a cold boot or corruption): /dev/shm/giga {'missing' if not got or got.startswith('e3b0c442') else 'differs'}")
+    if ctx.exec(sid, f"kill -0 {pid}", check_rc=False)[1] != 0:
+        raise Fail(f"{what}: the process started before the stop (pid {pid}) is gone")
+    t1 = time.time()
+    guest = float(ctx.exec(sid, "date +%s.%N")[0].strip())
+    skew = abs(guest - (t1 + time.time()) / 2)
+    if skew > 2.5:
+        raise Fail(f"{what}: guest clock off by {skew:.2f}s")
+    return skew
+
+
+def stop(ctx, sid):
+    code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/stop?wait_for_state=stopped", {}, timeout=180)
+    if code not in (200, 202):
+        raise Fail(f"stop {sid} -> HTTP {code}: {str(b)[:160]}")
+    ctx.wait_state(sid, {"stopped"}, timeout=180, step=0.5)
+
+
+def timed_start(ctx, sid):
+    """POST /start (wait_for_state=running), then the first exec. Returns TTFC ms."""
+    t0 = time.perf_counter()
+    code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/start?wait_for_state=running", {}, timeout=300)
+    if code not in (200, 202):
+        raise Fail(f"start {sid} -> HTTP {code}: {str(b)[:200]}")
+    if code == 202:
+        ctx.wait_state(sid, {"running"}, timeout=300, step=0.1)
+    first_exec(ctx, sid)
+    return (time.perf_counter() - t0) * 1000
+
+
+def resume_cycles(ctx, kind, n, wait_s=0.0, evict=False, mb=128, shape=None):
+    """n stop/start cycles on ONE sandbox, each verified as the same machine."""
+    sid, _ = ctx.create(shape=fit(ctx, shape or ctx.t.shape))
+    sha, pid = arm_state(ctx, sid, mb)
+    phases, skews = [], []
+    for i in range(n):
+        since = host_now(ctx) if has_host(ctx) else None
+        stop(ctx, sid)
+        if evict and not evict_local_stopsnap(ctx, sid, since):
+            ctx.note(f"{kind} cycle {i}: snapshot publication not confirmed; cycle skipped (harness, not a resume result)")
+            ctx.req("POST", f"/v1/sandboxes/{sid}/start?wait_for_state=running", {}, timeout=300)
+            ctx.wait_state(sid, {"running"}, timeout=300)
+            continue
+        if wait_s:
+            time.sleep(wait_s)
+        ttfc = timed_start(ctx, sid)
+        skews.append(verify_same_machine(ctx, sid, sha, pid, f"{kind} cycle {i}"))
+        ctx.time(f"{kind}_ttfc", ttfc)
+        phases.append(host_phases(ctx, sid, since, "resume"))
+    if not ctx.timings.get(f"{kind}_ttfc"):
+        raise Skip(f"{kind}: no cycle could be measured")
+    if skews:
+        ctx.metric(f"{kind}_clock_skew_max_s", round(max(skews), 3))
+    record_host(ctx, kind, phases)
+
+
+def evict_local_stopsnap(ctx, sid, since, timeout=300):
+    """What prod's evictor does (stopsnap_evict.go), but only AFTER the snapshot is
+    published (sidecar + snap_refs): the agent's 'snap → S3 elapsed=' line. Evicting
+    earlier deletes the only complete copy and forces a lossy cold boot."""
+    end = time.time() + timeout
+    while time.time() < end:
+        out = host(ctx, f"sudo -n journalctl -u platinum-host-agent --since '{since}' --no-pager -o cat | "
+                        f"grep -E 'sandbox {sid} (snap → S3 elapsed=|snap→S3 failed)' | tail -1")
+        if "snap → S3 elapsed=" in out:
+            host(ctx, f"sudo -n rm -rf {VMS}/{sid}/stop-snap /var/platinum/data/snap-upload/{sid}")
+            time.sleep(1.0)
+            return True
+        if "snap→S3 failed" in out:
+            return False
+        time.sleep(2)
+    return False
+
+
+# ---------------------------------------------------------------- creates
+
+@check("startkind.create.hot_template", "startkind", kind="perf", cost="light")
+def create_hot(ctx):
+    """Create from a template already warm on the host (the common prod create)."""
+    wsid, _ = timed_create(ctx, "warmup")  # make sure the template is hot; not recorded as a sample
+    ctx.delete(wsid)
+    ctx.timings.pop("warmup_ttfc", None)
+    ctx.timings.pop("warmup_api", None)
+    phases = []
+    for _ in range(samples(ctx, light_default=1)):
+        sid, ph = timed_create(ctx, "create_hot")
+        phases.append(ph)
+        ctx.delete(sid)
+    record_host(ctx, "create_hot", phases)
+
+
+@check("startkind.create.shape_small", "startkind", kind="perf", cost="light")
+def create_small(ctx):
+    """1 vCPU / 1 GB: the smallest box a user can ask for."""
+    phases = []
+    for _ in range(samples(ctx, light_default=1)):
+        sid, ph = timed_create(ctx, "create_small", shape=fit(ctx, (1, 1024, 10)))
+        phases.append(ph)
+        ctx.delete(sid)
+    record_host(ctx, "create_small", phases)
+
+
+@check("startkind.create.shape_large", "startkind", kind="perf", cost="heavy")
+def create_large(ctx):
+    """4 vCPU / 8 GB: a large agent box."""
+    phases = []
+    for _ in range(samples(ctx)):
+        sid, ph = timed_create(ctx, "create_large", shape=fit(ctx, (4, 8192, 20)) if not ctx.t.meta.get("min_shape") else fit(ctx, (8, 16384, 20)))
+        phases.append(ph)
+        ctx.delete(sid)
+    record_host(ctx, "create_large", phases)
+
+
+@check("startkind.create.cold_template", "startkind", kind="perf", cost="destructive")
+def create_cold(ctx):
+    """The first create after the host lost its prepared template: materialize from CAS
+    (local chunks, L2, S3) plus the one-time template jobs. Twin only: it deletes the
+    host's prepared template file, the way rate.py's fresh_template does."""
+    if not has_host(ctx):
+        raise Skip("needs host access to invalidate the template")
+    tpl = ctx.t.template
+    tfile = f"{TEMPLATES}/{tpl}/rootfs.ext4"
+    phases = []
+    for _ in range(max(1, samples(ctx) // 2)):
+        host(ctx, f"sudo -n sh -c 'rm -f {tfile} {tfile}.manifest-etag {tfile}.manifest-sha256 {tfile}.prepared.tmp "
+                  f"{tfile}.grown-* {tfile}.compact*'")
+        sid, ph = timed_create(ctx, "create_cold")
+        phases.append(ph)
+        ctx.delete(sid)
+        time.sleep(25)  # let the one-time template jobs (compaction, journal) settle before the next sample
+    record_host(ctx, "create_cold", phases)
+
+
+# ---------------------------------------------------------------- resumes
+
+@check("startkind.resume.local_fresh", "startkind", kind="perf", cost="light")
+def resume_local_fresh(ctx):
+    """stop, then start within seconds: the stop snapshot is local and fresh."""
+    resume_cycles(ctx, "resume_fresh", samples(ctx), wait_s=1.0)
+
+
+@check("startkind.resume.local_aged_2min", "startkind", kind="perf", cost="light")
+def resume_local_aged_2(ctx):
+    """stop, wait 2 min, start: the image may have left the host's page cache."""
+    resume_cycles(ctx, "resume_aged2m", 1 if "heavy" not in ctx.t.allow else 2, wait_s=120)
+
+
+@check("startkind.resume.local_aged_10min", "startkind", kind="perf", cost="heavy")
+def resume_local_aged_10(ctx):
+    """stop, wait 10 min, start: inside prod's 15-min local keep, mostly out of cache."""
+    resume_cycles(ctx, "resume_aged10m", 2, wait_s=600)
+
+
+@check("startkind.resume.remote", "startkind", kind="perf", cost="destructive")
+def resume_remote(ctx):
+    """stop, wait for the snapshot to publish, evict the local stop-snap (prod's evictor,
+    15 min after the push), start: the snapshot is assembled through CAS. This is ~88%
+    of prod resumes at the 15-min keep (exam-v5)."""
+    if not has_host(ctx):
+        raise Skip("needs host access to evict the local stop snapshot")
+    resume_cycles(ctx, "resume_remote", samples(ctx), evict=True, mb=512, shape=fit(ctx, (2, 4096, 20)))
+
+
+@check("startkind.resume.disk_only", "startkind", kind="perf", cost="heavy")
+def resume_disk_only(ctx):
+    """A stopped box whose memory cannot come back (resize of a stopped sandbox, the
+    documented cold-boot path): TTFC of a cold boot that keeps the disk. The disk file
+    must survive; RAM is expected to be gone."""
+    phases = []
+    for i in range(max(1, samples(ctx) // 2)):
+        sid, _ = ctx.create(shape=fit(ctx, (1, 1024, 10)))
+        ctx.exec(sid, "echo giga-disk > /root/giga-disk && sync")
+        since = host_now(ctx) if has_host(ctx) else None
+        stop(ctx, sid)
+        c0, r0, d0 = fit(ctx, (1, 1024, 10))
+        # TTFC runs from the resize call: resizing a stopped box cold-boots it right
+        # away (it comes back running), so a /start afterwards finds it up already and
+        # would time only a no-op (an 18 ms "cold boot" on the 2026-10-16 bench run).
+        t0 = time.perf_counter()
+        code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/resize", {"cpu": c0, "ram_mb": r0 * 2, "disk_gb": d0}, timeout=300)
+        if code not in (200, 202):
+            raise Skip(f"resize of a stopped sandbox -> HTTP {code}: {str(b)[:160]}")
+        st = ctx.wait_state(sid, {"stopped", "running"}, timeout=300, step=0.1)
+        if st == "stopped":
+            code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/start?wait_for_state=running", {}, timeout=300)
+            if code not in (200, 202):
+                raise Fail(f"start after resize -> HTTP {code}: {str(b)[:160]}")
+            ctx.wait_state(sid, {"running"}, timeout=300, step=0.1)
+        first_exec(ctx, sid)
+        ttfc = (time.perf_counter() - t0) * 1000
+        ctx.metric("disk_only_came_back", st)
+        if ctx.exec(sid, "cat /root/giga-disk", check_rc=False)[0].strip() != "giga-disk":
+            raise Fail(f"disk_only cycle {i}: a file written before the stop is gone")
+        ctx.time("resume_disk_only_ttfc", ttfc)
+        phases.append(host_phases(ctx, sid, since, "resume"))
+        ctx.delete(sid)
+    record_host(ctx, "resume_disk_only", phases)
+
+
+@check("startkind.unarchive", "startkind", kind="perf", cost="heavy")
+def unarchive(ctx):
+    """archive a stopped box (disk to cold storage, local freed), then start: the restore
+    from cold storage. The docs promise archive keeps memory and processes."""
+    sid, _ = ctx.create(shape=fit(ctx, (1, 1024, 10)))
+    sha, pid = arm_state(ctx, sid, 64)
+    stop(ctx, sid)
+    code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/archive", {}, timeout=120)
+    if code not in (200, 202):
+        raise Skip(f"archive -> HTTP {code}: {str(b)[:160]}")
+    ctx.wait_state(sid, {"archived"}, timeout=900, step=2)
+    since = host_now(ctx) if has_host(ctx) else None
+    ttfc = timed_start(ctx, sid)
+    verify_same_machine(ctx, sid, sha, pid, "unarchive")
+    ctx.time("unarchive_ttfc", ttfc)
+    record_host(ctx, "unarchive", [host_phases(ctx, sid, since, "resume")])
+
+
+# ---------------------------------------------------------------- new sandboxes from an old one
+
+def new_sandbox_id(b):
+    if isinstance(b, dict):
+        for k in ("id", "sandbox_id"):
+            if str(b.get(k, "")).startswith("sbx_"):
+                return b[k]
+        for k in ("sandbox", "clone", "fork"):
+            if isinstance(b.get(k), dict) and str(b[k].get("id", "")).startswith("sbx_"):
+                return b[k]["id"]
+    return None
+
+
+@check("startkind.fork", "startkind", kind="perf", cost="heavy")
+def fork(ctx):
+    """fork a running sandbox: snapshot + clone in one call, the new box cold-boots
+    from the parent's disk. The parent keeps running; the child sees the parent's files."""
+    parent, _ = ctx.create(shape=fit(ctx, (1, 1024, 10)))
+    ctx.exec(parent, "echo giga-parent > /root/giga-fork && sync")
+    for i in range(max(1, samples(ctx) // 2)):
+        t0 = time.perf_counter()
+        code, b, _ = ctx.req("POST", f"/v1/sandboxes/{parent}/fork", {}, timeout=300)
+        child = new_sandbox_id(b)
+        if code not in (200, 201, 202) or not child:
+            raise Fail(f"fork -> HTTP {code}: {str(b)[:200]}")
+        ctx.sandboxes.append(child)
+        ctx.created += 1
+        ctx.wait_state(child, {"running"}, timeout=300, step=0.2)
+        first_exec(ctx, child)
+        ctx.time("fork_ttfc", (time.perf_counter() - t0) * 1000)
+        if ctx.exec(child, "cat /root/giga-fork", check_rc=False)[0].strip() != "giga-parent":
+            raise Fail(f"fork {i}: the child does not see the parent's file")
+        if ctx.exec(parent, "echo alive")[0].strip() != "alive":
+            raise Fail(f"fork {i}: the parent stopped answering")
+        ctx.delete(child)
+
+
+@check("startkind.snapshot_clone", "startkind", kind="perf", cost="heavy")
+def snapshot_clone(ctx):
+    """snapshot a running sandbox, then clone a new sandbox from that snapshot: the
+    new box boots the snapshot's disk."""
+    src, _ = ctx.create(shape=fit(ctx, (1, 1024, 10)))
+    ctx.exec(src, "echo giga-snap > /root/giga-snap && sync")
+    t0 = time.perf_counter()
+    code, b, _ = ctx.req("POST", f"/v1/sandboxes/{src}/snapshot", {}, timeout=300)
+    snap = (b or {}).get("id") if isinstance(b, dict) else None
+    if code not in (200, 201, 202) or not str(snap or "").startswith("snap"):
+        raise Fail(f"snapshot -> HTTP {code}: {str(b)[:200]}")
+    ctx.time("snapshot_api", (time.perf_counter() - t0) * 1000)
+    ctx.exec(src, "echo after > /root/giga-snap")  # the clone must see the snapshot, not this
+    t1 = time.perf_counter()
+    code, b, _ = ctx.req("POST", f"/v1/sandboxes/{src}/clone", {"snapshot_id": snap}, timeout=300)
+    clone = new_sandbox_id(b)
+    if code not in (200, 201, 202) or not clone:
+        raise Fail(f"clone -> HTTP {code}: {str(b)[:200]}")
+    ctx.sandboxes.append(clone)
+    ctx.created += 1
+    ctx.wait_state(clone, {"running"}, timeout=300, step=0.2)
+    first_exec(ctx, clone)
+    ctx.time("clone_ttfc", (time.perf_counter() - t1) * 1000)
+    got = ctx.exec(clone, "cat /root/giga-snap", check_rc=False)[0].strip()
+    if got != "giga-snap":
+        raise Fail(f"clone sees {got!r} in a file the snapshot held as 'giga-snap'")
+
+
+# ---------------------------------------------------------------- under load
+
+@check("startkind.create.burst4", "startkind", kind="perf", cost="heavy")
+def burst4(ctx):
+    """4 creates at the same instant (13% of prod creates overlap another on the host)."""
+    rounds = max(1, samples(ctx) // 2)
+    for _ in range(rounds):
+        with cf.ThreadPoolExecutor(4) as ex:
+            res = list(ex.map(lambda _i: _burst_one(ctx), range(4)))
+        for sid, ms in res:
+            ctx.time("burst4_ttfc", ms)
+            ctx.delete(sid)
+        time.sleep(5)
+
+
+def _burst_one(ctx):
+    t0 = time.perf_counter()
+    sid, _ = ctx.create()
+    first_exec(ctx, sid)
+    return sid, (time.perf_counter() - t0) * 1000
+
+
+@check("startkind.create.under_churn", "startkind", kind="perf", cost="heavy")
+def under_churn(ctx):
+    """Hot creates while 4 other sandboxes stop and start in a loop (prod's normal
+    background: backups, snapshot saves, resumes moving bytes on the same host)."""
+    bg = [ctx.create()[0] for _ in range(4)]
+    halt = threading.Event()
+
+    def loop(sid):
+        while not halt.is_set():
+            ctx.req("POST", f"/v1/sandboxes/{sid}/stop?wait_for_state=stopped", {}, timeout=180)
+            if halt.is_set():
+                break
+            ctx.req("POST", f"/v1/sandboxes/{sid}/start?wait_for_state=running", {}, timeout=300)
+            halt.wait(2.0)
+
+    threads = [threading.Thread(target=loop, args=(s,), daemon=True) for s in bg]
+    for th in threads:
+        th.start()
+    try:
+        time.sleep(10)  # let the churn get going
+        phases = []
+        for _ in range(samples(ctx)):
+            sid, ph = timed_create(ctx, "churn_create")
+            phases.append(ph)
+            ctx.delete(sid)
+            time.sleep(3)
+        record_host(ctx, "churn_create", phases)
+    finally:
+        halt.set()
+        for th in threads:
+            th.join(timeout=200)
