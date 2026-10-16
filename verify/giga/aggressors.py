@@ -190,7 +190,10 @@ class ResumeStorm(_Boxes):
             self.st.evict(self.ctx, [sid for _, sid in boxes])
         res = pmap(lambda b: self.st.start_box(b[0], b[1]), boxes, par=len(boxes))
         out = tally(res)
+        started = {r.get("sid") for r in res if r.get("ok")}
         for sid, (c, sha, pid) in list(self.armed.items()):
+            if sid not in started:  # shed or failed start: counted above; its state is checked once it runs
+                continue
             try:
                 lk.verify_state(c, sid, sha, pid, "aggressor resume")
             except Fail as e:
