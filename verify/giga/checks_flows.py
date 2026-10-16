@@ -376,6 +376,6 @@ def docker_in_sandbox(ctx):
                       "for i in $(seq 1 60); do docker info >/dev/null 2>&1 && break; sleep 1; done); docker info >/dev/null",
                  timeout_ms=120000)
     with step(ctx, "docker_run_hello"):
-        out, rc, _ = ctx.exec(sid, "docker run --rm hello-world 2>&1 | head -3", timeout_ms=300000, check_rc=False)
+        out, rc, _ = ctx.exec(sid, "docker run --rm hello-world 2>&1 | tail -n 25", timeout_ms=300000, check_rc=False)
     if "Hello from Docker" not in out:
         raise Fail(f"docker run hello-world failed (rc {rc}): {out[-200:]!r}")

@@ -70,7 +70,7 @@ def dist(v):
 
 
 # ---- resource sampling ----------------------------------------------------------------
-HOST_SAMPLE = ("head -1 /proc/stat; grep -E '^(MemTotal|MemAvailable):' /proc/meminfo; cat /proc/loadavg; nproc; "
+HOST_SAMPLE = ("head -1 /proc/stat; grep -E '^(MemTotal|MemAvailable):' /proc/meminfo; cat /proc/loadavg; grep -c ^processor /proc/cpuinfo; "
                "awk '$3 ~ /^(nvme[0-9]+n[0-9]+|sd[a-z]+|vd[a-z]+)$/ {r+=$6; w+=$10} END {print \"disk\", r+0, w+0}' /proc/diskstats")
 
 
@@ -127,6 +127,17 @@ class Meter:
 
     def __init__(self, ctx):
         self.pid = cp_pid(ctx)
+        self.base_busy_per_s = None
+
+    def baseline(self, seconds=15):
+        """The host's own busy rate with no load from us (the twin keeps a warm pool and
+        other tenants), so per-op cost can be reported net of it."""
+        a = host_sample()
+        time.sleep(seconds)
+        b = host_sample()
+        if a and b:
+            self.base_busy_per_s = (b["busy"] - a["busy"]) / 100.0 / seconds
+        return self
 
     def start(self):
         self.h0, self.c0, self.t0 = host_sample(), self.pid and cp_sample(self.pid), time.time()
@@ -139,6 +150,9 @@ class Meter:
             busy, tot = h1["busy"] - self.h0["busy"], h1["total"] - self.h0["total"]
             r.update(host_cpu_s=round(busy / 100.0, 1), host_cpu_util=round(busy / max(tot, 1), 3),
                      host_cpu_s_per_op=round(busy / 100.0 / max(ops, 1), 3),
+                     host_idle_busy_cores=None if self.base_busy_per_s is None else round(self.base_busy_per_s, 2),
+                     host_cpu_s_net_per_op=None if self.base_busy_per_s is None else
+                     round(max(0.0, busy / 100.0 - self.base_busy_per_s * wall) / max(ops, 1), 3),
                      host_disk_w_mb=round((h1["dw"] - self.h0["dw"]) * 512 / 1e6),
                      host_disk_r_mb=round((h1["dr"] - self.h0["dr"]) * 512 / 1e6),
                      host_disk_w_mb_per_op=round((h1["dw"] - self.h0["dw"]) * 512 / 1e6 / max(ops, 1), 2),
@@ -176,7 +190,12 @@ def create_ttfc(ctx, lock, shape=SHAPE, template=None):
     if code not in (200, 201, 202) or not sid:
         err = (b.get("error") or b.get("code") or "") if isinstance(b, dict) else ""
         return {"sid": sid, "outcome": f"error:create {code} {str(err)[:60]}", "shed": shed, "create_ms": create_ms}
-    code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": "true", "timeout_ms": 30000}, timeout=90, retry_503=False)
+    for attempt in range(10):
+        code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": "true", "timeout_ms": 30000}, timeout=90, retry_503=False)
+        if code not in (429, 503):
+            break
+        shed += 1
+        time.sleep(min(5.0, 0.5 * (attempt + 1)))
     ttfc = (time.perf_counter() - t0) * 1000
     rc = ((b.get("result") or b) if isinstance(b, dict) else {}).get("exit_code")
     if code != 200 or rc != 0:
@@ -208,7 +227,7 @@ def ramp_create(ctx):
     TTFC p50 doubles over the solo level or more than 1% of cycles fail."""
     bench_only(ctx)
     levels = [int(x) for x in os.environ.get("GIGA_LOAD_LEVELS", "1,2,4,8,16,32").split(",")]
-    lock, meter, table = threading.Lock(), Meter(ctx), []
+    lock, meter, table = threading.Lock(), Meter(ctx).baseline(), []
     for c in levels:
         n = max(6, 2 * c)
         meter.start()
@@ -283,8 +302,9 @@ def sustained_prod_mix(ctx):
     boxes = list(g.parallel(workers, lambda _: create_ttfc(ctx, lock)))
     if any(b["outcome"] != "ok" for b in boxes):
         raise Fail(f"could not stand up the {workers}-box pool: {errs_of(boxes)}")
+    meter = Meter(ctx).baseline()
     end = time.time() + duration
-    meter = Meter(ctx).start()
+    meter.start()
     done = [0]
 
     def worker(i):
@@ -365,7 +385,7 @@ def create_storm(ctx):
     TTFC tail, sheds, hard errors, and the time until all 50 run. Fails above 2% hard errors."""
     bench_only(ctx)
     n, window = int(os.environ.get("GIGA_STORM_N", "50")), float(os.environ.get("GIGA_STORM_WINDOW_S", "10"))
-    lock, meter = threading.Lock(), Meter(ctx).start()
+    lock, meter = threading.Lock(), Meter(ctx).baseline().start()
     t0 = time.perf_counter()
 
     def fire(i):
