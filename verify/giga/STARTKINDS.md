@@ -43,3 +43,48 @@ Run them with `giga.py run --target <t> --category startkind`.
 - **Remote resume evicts only after the agent logs `snap → S3 elapsed=`.** Evicting an unpublished snapshot deletes the only complete copy and forces a lossy cold boot (twin, 2026-10-16). An unpublished cycle is skipped and noted, never timed.
 - **Resumes reuse one sandbox for all their cycles.** Creates make a fresh one per sample.
 - **Prod-light runs at most 4 sandboxes:** one sample per create kind, 2 fresh resume cycles and one 2-min aged cycle on single sandboxes.
+
+## Bench vs prod: what differs (as of 2026-10-16 14:10 UTC)
+
+The bench twin is NOT prod's stack, so bench-vs-prod TTFC comparisons carry these differences:
+
+| | bench twin | prod hosts |
+|---|---|---|
+| host kernel | 6.8.0-124-generic (kernel-upgrade validation) | 6.8.0-88-generic |
+| cloud-hypervisor | `62a417226433` = v52 + uffd patch 0005, since 13:36:08 UTC (before that, `633a124b0341`) | `f3bd0ce07581` / `69cda6d7c491`, v52 without 0005 |
+| template | kortix-twin, minimum 4 vCPU / 8 GB (meta.min_shape) | many; pt-base for prod-light |
+| host load | empty except the eval | 30–50 running VMs, heavy I/O |
+
+Record the twin's `uname -r` and CH sha with every bench run you compare against prod. Bench numbers rank changes; they do not predict prod's absolute latency. prod_effect.py does that.
+
+## First bench results (2026-10-16, twin, prod's host-agent 3a38a3d2ccce, samples=3)
+
+Kernel 6.8.0-124 throughout. The CH column says which cloud-hypervisor each kind ran on:
+- **old** = `633a124b0341`, before the 13:36:08 swap;
+- **+0005** = `62a417226433`.
+
+`local_aged_2min` and `local_aged_10min` first ran while another fork swapped CH and restarted the agent (13:36–13:53). Those samples were discarded and re-run (run `20261016T141746-2502b1`), along with `disk_only`, whose first 18 ms sample timed a no-op start.
+
+| start kind | TTFC p50 | p90 | n | host phases (p50) | CH |
+|---|---|---|---|---|---|
+| resume.local_fresh | **348 ms** | 376 | 3 | resume_total 286, guest_ready 146 | old |
+| resume.local_aged_10min | 348 ms | 348 | 2 | resume_total 262, guest_ready 162 | +0005 |
+| resume.local_aged_2min | 368 ms | 368 | 2 | resume_total 279, guest_ready 171 | +0005 |
+| clone (from snapshot) | 1,468 ms | — | 1 | — | +0005 |
+| create.shape_small (template min 4c/8G) | 1,473 ms | 1,479 | 3 | host 1,429: cloneRootfs 382, waitGuestReady 1,003 | old |
+| create.hot_template | 1,480 ms | 1,493 | 3 | host 1,434: cloneRootfs 383, waitGuestReady 1,005 | old |
+| create.shape_large (8c/16G) | 1,766 ms | 1,766 | 3 | host 1,717: waitGuestReady 1,294 | old |
+| resume.disk_only (stopped resize, cold boot) | 1,770 ms | — | 1 | — | +0005 |
+| create.under_churn | 1,909 ms | 2,030 | 3 | host 1,842: cloneRootfs 500, waitGuestReady 1,245 | +0005 |
+| create.cold_template | 2,013 ms | — | 1 | host 1,968: materialize 522 | old |
+| fork | 2,080 ms | — | 1 | — | +0005 |
+| create.burst4 | 2,264 ms | 2,610 | 4 | — | +0005 |
+| unarchive | 2,679 ms | — | 1 | fetch 2,266 (page-cache warm 2,172), resume 292 | +0005 |
+| resume.remote | **2,734 ms** | 2,852 | 3 | fetch 2,418 (**page-cache warm 2,125**, memory 258, rootfs 489), resume 262 | +0005 |
+
+Every sample passed its correctness check: resumes and unarchive came back with the same RAM, process and clock; fork and clone saw the right disk; disk_only kept the disk.
+
+**Reading it:**
+- **Remote resume's 2.7 s is mostly the page-cache warm of the memory image**, which #1595 cuts (twin rating: −58% resume_remote).
+- **A create is ~1.0 s of guest boot after the clone.**
+- **A local resume of any age is ~350 ms** on the empty twin. Prod's cold-cache tail is not visible here (guest-ready-0216.md; #1607).

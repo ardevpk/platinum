@@ -134,6 +134,9 @@ class Ctx:
         if self.created >= self.t.budget_sandboxes:
             raise Skip(f"budget: {self.t.budget_sandboxes} sandboxes per run on {self.t.name}")
         cpu, ram, disk = shape or self.t.shape
+        lo = self.t.meta.get("min_shape")  # the target template's own minimum (kortix-twin: 4 vCPU)
+        if lo and (template or self.t.template) == self.t.template:
+            cpu, ram, disk = max(cpu, lo[0]), max(ram, lo[1]), max(disk, lo[2])
         body = {"template": template or self.t.template, "cpu": cpu, "ram_mb": ram, "disk_gb": disk,
                 "metadata": {"giga_run": self.run_id, **(metadata or {})}, **extra}
         if wait:
