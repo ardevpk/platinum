@@ -128,7 +128,10 @@ def cmd_summary(a):
 
 def load_openapi(src):
     import urllib.request
-    raw = urllib.request.urlopen(src, timeout=30).read() if src.startswith("http") else open(src, "rb").read()
+    if src.startswith("http"):  # Cloudflare answers 403 to urllib's default User-Agent
+        raw = urllib.request.urlopen(urllib.request.Request(src, headers={"User-Agent": "giga-eval/1"}), timeout=30).read()
+    else:
+        raw = open(src, "rb").read()
     return json.loads(raw)
 
 
