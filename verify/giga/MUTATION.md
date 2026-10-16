@@ -24,6 +24,17 @@ twin-run giga-mutate --wait 3600 -- python3 mutate/run.py --base bench --mutatio
 | latency lies on Dev | 3 / 3 (Dev quiet: create noise 73–828 ms) | 1 / 3 (Dev saturated, "host saturated" 503s: noise 0.7–2.2 s) |
 | total | 24 / 26 | 25 / 27 |
 
+## Update 2026-10-16 16:41: the exec latency hole is closed
+
+| | before | after |
+|---|---|---|
+| `latency_exec_300` on Dev | MISSED: only start-kind timings guarded it, and +300 ms drowned in their noise (651–3,719 ms) | **CAUGHT** by the new perf check `exec.rtt`: **+292 ms** against a control noise of **10 ms** (n=30, run `20261016T1641-exec-rtt`) |
+
+- **`exec.rtt` (light, perf):** 5 warm-ups, then 30 sequential `echo rtt` execs and 10 small-file reads on one running box. Dev p50 is 51 ms (p90 66) for exec and 56 ms for the file read. It is the steady-state cost of the op users call most, and the only Dev timing tight enough to catch a +300 ms detour.
+- **Score now:** correctness 24/24; latency on Dev 2/3 (create when Dev is quiet, exec always). `latency_start_800` still needs the twin, where resume TTFC is ~350 ms ± tens.
+- **Queued on the twin:** latency_create_800, latency_start_800, latency_exec_300, plus `network.exposure_mode_survives_remote_resume`, all under one `twin-run giga-mutate`. Results land in `/var/lib/giga/mutate/<stamp>-twin-latency/` (path in `/root/giga-mut4/LAST`). Score them with `python3 mutate/run.py --report <dir> --md MUTATION.md`.
+- **Exposure mode:** `network.exposure_mode_survives_stop_start` passes on both Dev and **prod**, where I ran it once by hand, with one public and one private port across stop/start and pause/resume. So the prod panel's public→private flip comes from the relocation path, not plain stop/start (giga-findings.md).
+
 ## Holes found, and what closed them
 
 1. **`stop_lie`: a stop that never stopped the VM.** The API says stopped and GET agrees, but the VM keeps running, billed. RAM bytes, processes, clock and disk all survive a stop that never happened, so all 9 stop/start checks passed.
@@ -73,7 +84,7 @@ Mutation score: **25/27** mutations caught (run `20261016T1525-after`).
 | `key_token_relisted` | the API-key list shows each key's token again | 1 | CAUGHT | `auth.api_key_scope_and_revocation` |
 | `latency_create_800` | +800 ms before every create | 14 | CAUGHT | `lifecycle.create_wait_running` |
 | `latency_start_800` | +800 ms before every start/resume | 1 | MISSED | — |
-| `latency_exec_300` | +300 ms before every exec | 13 | MISSED | — |
+| `latency_exec_300` | +300 ms before every exec | 13 → 76 | MISSED → **CAUGHT** (16:41) | `exec.rtt` (+292 ms, noise 10 ms) |
 | `exposure_flip_on_resume` | after a start/resume the platform re-registers every public port as private (the prod panel, 2026-10-16) | 1 | CAUGHT | `network.exposure_mode_survives_stop_start` |
 
 Checks that fail without any mutation (left out of the score): `env.patch_merges_and_reaches_new_exec`, `files.atomic_replace`, `files.deep.stat_empty_file_has_size`, `isolation.sandbox_routes_cross_org`, `startkind.resume.local_fresh`.
