@@ -966,7 +966,7 @@ func doProcStart(r req) resp {
 
 	cmd := exec.Command(r.Cmd[0], r.Cmd[1:]...)
 	cmd.Dir = cwd
-	cmd.Env = append(os.Environ(), r.Env...)
+	cmd.Env = append(childEnv(os.Environ()), r.Env...)
 
 	if r.PTY {
 		cols, rows := r.Cols, r.Rows
