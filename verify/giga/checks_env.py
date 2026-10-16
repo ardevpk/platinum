@@ -24,16 +24,20 @@ def create_env(ctx):
 
 @check("env.patch_merges_and_reaches_new_exec", "env")
 def patch_env(ctx):
-    """PATCH env adds and changes keys, null removes one, untouched keys stay; the next exec sees it."""
+    """PATCH env adds and changes keys, null removes one, untouched keys stay; the next exec sees all
+    of it, removals included, and the receipt says so (applies = next_exec on a running sandbox)."""
     sid, _ = ctx.create(envVars={"GIGA_KEEP": "k", "GIGA_DROP": "d", "GIGA_CHG": "old"})
     code, b, _ = ctx.req("PATCH", f"/v1/sandboxes/{sid}/env", {"env": {"GIGA_NEW": "n", "GIGA_CHG": "new", "GIGA_DROP": None}})
     if code != 200:
         raise Fail(f"PATCH env -> {code}: {str(b)[:160]}")
+    applies = (b or {}).get("applies") if isinstance(b, dict) else None
     time.sleep(1.5)  # the CP's exec row cache lives ~1 s
     got = {k: _env(ctx, sid, k) for k in ("GIGA_KEEP", "GIGA_DROP", "GIGA_CHG", "GIGA_NEW")}
     want = {"GIGA_KEEP": "k", "GIGA_DROP": "UNSET", "GIGA_CHG": "new", "GIGA_NEW": "n"}
     if got != want:
         raise Fail(f"after PATCH the next exec sees {got}, wanted {want}")
+    if applies != "next_exec":
+        raise Fail(f"the next exec saw the PATCH, but the receipt says applies={applies!r}, not 'next_exec'")
 
 
 @check("env.patch_survives_stop_start", "env")
