@@ -48,6 +48,7 @@ def cmd_run(a):
 
 def report(d):
     by = collections.defaultdict(list)
+    targets = set()
     for f in sorted(os.listdir(d)):
         if not (f.startswith("round") and f.endswith(".jsonl")):
             continue
@@ -55,6 +56,8 @@ def report(d):
             if not x.strip():
                 continue
             r = json.loads(x)
+            if r.get("target"):
+                targets.add(r["target"])
             if not r.get("header"):
                 by[r["check"]].append({"round": f[5:-6], "status": norm(r["status"]), "detail": r.get("detail", "")[:300],
                                        "wall_ms": r.get("wall_ms")})
@@ -68,7 +71,7 @@ def report(d):
                      "minority": [x for x in runs if x["status"] != major]})
     rows.sort(key=lambda r: (-r["flake_rate"], r["check"]))
     flaky = [r for r in rows if r["flake_rate"] > 0]
-    out = {"ts": time.time(), "dir": d, "checks": len(rows), "flaky": len(flaky),
+    out = {"ts": time.time(), "dir": d, "target": ",".join(sorted(targets)), "checks": len(rows), "flaky": len(flaky),
            "always_fail": sorted(r["check"] for r in rows if r["majority"] == "fail" and r["flake_rate"] == 0),
            "rows": rows}
     return out

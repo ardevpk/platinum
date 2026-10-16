@@ -23,6 +23,7 @@ scheduled bench/prod runs, the per-deploy Dev watch and a hand-run area pass.
 from __future__ import annotations
 
 import glob
+import os
 import json
 import re
 import statistics
@@ -131,10 +132,30 @@ def history(runs, check, upto=None):
     return seq
 
 
-def flaky(runs, upto=None, window=FLAKY_WINDOW):
-    """{check: {"flips", "n", "fails", "retry_pass"}} for every check judged flaky."""
+def measured_flaky(target=None, path=None):
+    """{check: {"baseline_rate", "baseline_dir"}} from flake.py's N-rounds-in-a-row baseline
+    (GIGA_FLAKES, default /var/lib/giga/flakes.json) for the same target. History needs ~10
+    runs to see a 1-in-5 flake; the baseline has measured it already."""
+    path = path or os.environ.get("GIGA_FLAKES", "/var/lib/giga/flakes.json")
+    try:
+        b = json.load(open(path))
+    except (OSError, ValueError):
+        return {}
+    if target and b.get("target") and target not in b["target"].split(","):
+        return {}
+    return {r["check"]: {"baseline_rate": r["flake_rate"], "baseline_dir": b.get("dir")}
+            for r in b.get("rows", []) if r.get("flake_rate", 0) > 0}
+
+
+def flaky(runs, upto=None, window=FLAKY_WINDOW, target=None):
+    """{check: {"flips", "n", "fails", "retry_pass"}} for every check judged flaky, from this
+    target's history plus the measured flake baseline (measured_flaky)."""
     checks = {c for _, e in runs for c in e["rows"]}
     out = {}
+    if target is None and runs:
+        target = (runs[-1][1].get("header") or {}).get("target")
+    for c, m in measured_flaky(target).items():
+        out[c] = {"flips": None, "n": None, "fails": None, "retry_pass": 0, **m}
     for c in sorted(checks):
         seq = history(runs, c, upto)[-window:]
         flips = sum((a in BAD) != (b in BAD) for a, b in zip(seq, seq[1:]))
@@ -294,7 +315,9 @@ def text(card, d=None, fl=None):
         m = [f"{k}={x:g}" for k, x in v["metrics"].items() if re.search(KEY_METRIC, k)][:10]
         lines.append(f"  {v['status'].upper():5s} {chk}: {t}" + (f"\n          {' '.join(m)}" if m else ""))
     if fl:
-        lines.append(f"  flaky checks ({len(fl)}): " + ", ".join(f"{k} ({v['flips']} flips/{v['n']}"
-                                                              + (f", {v['retry_pass']} retry-pass" if v['retry_pass'] else "") + ")"
-                                                              for k, v in sorted(fl.items())))
+        lines.append(f"  flaky checks ({len(fl)}): " + ", ".join(
+            f"{k} (" + (f"{v['flips']} flips/{v['n']}" if v.get("flips") is not None
+                        else f"baseline {100 * v['baseline_rate']:.0f}%")
+            + (f", {v['retry_pass']} retry-pass" if v.get('retry_pass') else "") + ")"
+            for k, v in sorted(fl.items())))
     return "\n".join(lines)
