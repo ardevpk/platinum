@@ -174,7 +174,7 @@ def stage(n, p, lb, hosts, cp, calib, track, state, dev_cp=None):
     # The release gate for an agent change: a twin rating of a main build that contains it.
     rel = None
     if merge and "agent" in kinds:
-        rels = [e for e in lb.get("entries") or [] if (e.get("id") or "").startswith("release-main-")
+        rels = [e for e in lb.get("entries") or [] if (e.get("id") or "").startswith(("release-main-", "release-prod-"))
                 and e.get("sha") and has_commit(e["sha"]) and is_ancestor(merge, e["sha"])]
         rel = sorted(rels, key=lambda e: e.get("ts") or 0)[-1] if rels else None
         if rel:
@@ -215,7 +215,8 @@ def stage(n, p, lb, hosts, cp, calib, track, state, dev_cp=None):
     elif not on["prod"]:
         nxt = "promote staging -> prod"
     elif "agent" in kinds and agent_all[0] == "0" and rel is None:
-        nxt = "release gate: pae release (rates gh/main's agent vs prod's on the twin) before any prod host gets it"
+        nxt = ("release gate: rate the prod head (submit.sh gh/prod --guest --id release-prod-<sha7>) before any prod host gets it; "
+               "deploy-hosts can only roll a ref's HEAD, so rate exactly what the canary will run")
     elif "agent" in kinds and agent_all[0] == "0" and rel.get("verdict") not in ("WIN", "NEUTRAL", "CONFIRMED"):
         nxt = f"release gate said {rel.get('verdict')} ({rel['id']}): fix main before a canary"
     elif "agent" in kinds and agent_all[0] == "0":
@@ -226,7 +227,7 @@ def stage(n, p, lb, hosts, cp, calib, track, state, dev_cp=None):
         due = st.get("first_live_ts", time.time()) + CANARY_HOURS * 3600
         cmd = f"prod_effect.py --metric {track.get('metric', 'fetch')} --treated {','.join(st.get('first_live_ips', [CANARY]))} --at '{at}' --hours {CANARY_HOURS}"
         nxt = (f"measure canary now: {cmd}" if time.time() >= due
-               else f"wait: canary soaking until {time.strftime('%H:%M UTC', time.gmtime(due))}, then {cmd}")
+               else f"wait: canary soaking until {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(due))}, then {cmd} (also --metric fetch, restore, create)")
     elif "agent" in kinds and not agent_done:
         nxt = f"roll the rest (deploy-hosts.yml environment=Production): canary measured {meas[-1].get('prod_pct')}%, live on {live.get('agent_hosts')}"
     elif "cp" in kinds and live.get("cp") is False:

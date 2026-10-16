@@ -6,22 +6,54 @@
  "1562": {
   "metric": "fetch",
   "gate": "release",
-  "evidence": "bench-autoeng-57b2798 WIN +33.7% [33.3, 34.2] exam-v3 (bundle of 16 PRs incl. this one); per-PR rating queued for attribution only"
+  "evidence": "bench-autoeng-57b2798 WIN +33.7% [33.3, 34.2] exam-v3 (bundle of 16 PRs incl. this one); per-PR rating queued for attribution only",
+  "canary": {
+   "host": "51.158.248.122",
+   "build": "a35360a0",
+   "at": "2026-10-16 02:53",
+   "release_gate": "release-prod-a35360a WIN +44.88% [27.18, 58.28]",
+   "must_hold": "prod_effect DiD 95% CI upper <= +2% on EACH of fetch, warm, restore, create; twin flagged a local-resume slow mode (guest_ready) in train 2: watch restore",
+   "measure_after": "2026-10-17 02:53"
+  }
  },
  "1563": {
-  "gate": "release"
+  "gate": "release",
+  "canary": {
+   "host": "51.158.248.122",
+   "build": "a35360a0",
+   "at": "2026-10-16 02:53",
+   "release_gate": "release-prod-a35360a WIN +44.88% [27.18, 58.28]",
+   "must_hold": "prod_effect DiD 95% CI upper <= +2% on EACH of fetch, warm, restore, create; twin flagged a local-resume slow mode (guest_ready) in train 2: watch restore",
+   "measure_after": "2026-10-17 02:53"
+  }
  },
  "1564": {
   "gate": "release",
   "cp_live_at": "2026-10-16 00:41"
  },
  "1565": {
-  "gate": "release"
+  "gate": "release",
+  "canary": {
+   "host": "51.158.248.122",
+   "build": "a35360a0",
+   "at": "2026-10-16 02:53",
+   "release_gate": "release-prod-a35360a WIN +44.88% [27.18, 58.28]",
+   "must_hold": "prod_effect DiD 95% CI upper <= +2% on EACH of fetch, warm, restore, create; twin flagged a local-resume slow mode (guest_ready) in train 2: watch restore",
+   "measure_after": "2026-10-17 02:53"
+  }
  },
  "1566": {
   "metric": "create",
   "gate": "release",
-  "evidence": "bench-autoeng-57b2798 WIN +33.7% [33.3, 34.2] exam-v3 (bundle of 16 PRs incl. this one); per-PR rating queued for attribution only"
+  "evidence": "bench-autoeng-57b2798 WIN +33.7% [33.3, 34.2] exam-v3 (bundle of 16 PRs incl. this one); per-PR rating queued for attribution only",
+  "canary": {
+   "host": "51.158.248.122",
+   "build": "a35360a0",
+   "at": "2026-10-16 02:53",
+   "release_gate": "release-prod-a35360a WIN +44.88% [27.18, 58.28]",
+   "must_hold": "prod_effect DiD 95% CI upper <= +2% on EACH of fetch, warm, restore, create; twin flagged a local-resume slow mode (guest_ready) in train 2: watch restore",
+   "measure_after": "2026-10-17 02:53"
+  }
  },
  "1569": {
   "gate": "release",
@@ -30,7 +62,15 @@
  "1571": {
   "metric": "create",
   "gate": "release",
-  "evidence": "bench-autoeng-57b2798 WIN +33.7% [33.3, 34.2] exam-v3 (bundle of 16 PRs incl. this one); per-PR rating queued for attribution only"
+  "evidence": "bench-autoeng-57b2798 WIN +33.7% [33.3, 34.2] exam-v3 (bundle of 16 PRs incl. this one); per-PR rating queued for attribution only",
+  "canary": {
+   "host": "51.158.248.122",
+   "build": "a35360a0",
+   "at": "2026-10-16 02:53",
+   "release_gate": "release-prod-a35360a WIN +44.88% [27.18, 58.28]",
+   "must_hold": "prod_effect DiD 95% CI upper <= +2% on EACH of fetch, warm, restore, create; twin flagged a local-resume slow mode (guest_ready) in train 2: watch restore",
+   "measure_after": "2026-10-17 02:53"
+  }
  },
  "1575": {
   "metric": "create",
@@ -46,12 +86,28 @@
  "1588": {
   "metric": "create",
   "gate": "release",
-  "evidence": "bench-autoeng-57b2798 WIN +33.7% [33.3, 34.2] exam-v3 (bundle of 16 PRs incl. this one); per-PR rating queued for attribution only"
+  "evidence": "bench-autoeng-57b2798 WIN +33.7% [33.3, 34.2] exam-v3 (bundle of 16 PRs incl. this one); per-PR rating queued for attribution only",
+  "canary": {
+   "host": "51.158.248.122",
+   "build": "a35360a0",
+   "at": "2026-10-16 02:53",
+   "release_gate": "release-prod-a35360a WIN +44.88% [27.18, 58.28]",
+   "must_hold": "prod_effect DiD 95% CI upper <= +2% on EACH of fetch, warm, restore, create; twin flagged a local-resume slow mode (guest_ready) in train 2: watch restore",
+   "measure_after": "2026-10-17 02:53"
+  }
  },
  "1589": {
   "metric": "create",
   "gate": "release",
-  "evidence": "bench-autoeng-57b2798 WIN +33.7% [33.3, 34.2] exam-v3 (bundle of 16 PRs incl. this one); per-PR rating queued for attribution only"
+  "evidence": "bench-autoeng-57b2798 WIN +33.7% [33.3, 34.2] exam-v3 (bundle of 16 PRs incl. this one); per-PR rating queued for attribution only",
+  "canary": {
+   "host": "51.158.248.122",
+   "build": "a35360a0",
+   "at": "2026-10-16 02:53",
+   "release_gate": "release-prod-a35360a WIN +44.88% [27.18, 58.28]",
+   "must_hold": "prod_effect DiD 95% CI upper <= +2% on EACH of fetch, warm, restore, create; twin flagged a local-resume slow mode (guest_ready) in train 2: watch restore",
+   "measure_after": "2026-10-17 02:53"
+  }
  },
  "1591": {
   "measure": "failed creates on a kernel-mismatched host (gate must refuse placement)",
@@ -66,15 +122,39 @@
  "1593": {
   "measure": "templates materialize-failed on unreadable chunk (0 expected)",
   "gate": "release",
-  "cp_live_at": "2026-10-16 00:41"
+  "cp_live_at": "2026-10-16 00:41",
+  "canary": {
+   "host": "51.158.248.122",
+   "build": "a35360a0",
+   "at": "2026-10-16 02:53",
+   "release_gate": "release-prod-a35360a WIN +44.88% [27.18, 58.28]",
+   "must_hold": "prod_effect DiD 95% CI upper <= +2% on EACH of fetch, warm, restore, create; twin flagged a local-resume slow mode (guest_ready) in train 2: watch restore",
+   "measure_after": "2026-10-17 02:53"
+  }
  },
  "1594": {
   "measure": "guest-IP refusals per day in host journals (242/day on 10-15)",
-  "gate": "release"
+  "gate": "release",
+  "canary": {
+   "host": "51.158.248.122",
+   "build": "a35360a0",
+   "at": "2026-10-16 02:53",
+   "release_gate": "release-prod-a35360a WIN +44.88% [27.18, 58.28]",
+   "must_hold": "prod_effect DiD 95% CI upper <= +2% on EACH of fetch, warm, restore, create; twin flagged a local-resume slow mode (guest_ready) in train 2: watch restore",
+   "measure_after": "2026-10-17 02:53"
+  }
  },
  "1595": {
   "measure": "prod_effect.py --metric warm (then fetch): [resume-timing] memory_pagecache_warm, placebo CI \u00b13% at 12 h",
-  "metric": "warm"
+  "metric": "warm",
+  "canary": {
+   "host": "51.158.248.122",
+   "build": "a35360a0",
+   "at": "2026-10-16 02:53",
+   "release_gate": "release-prod-a35360a WIN +44.88% [27.18, 58.28]",
+   "must_hold": "prod_effect DiD 95% CI upper <= +2% on EACH of fetch, warm, restore, create; twin flagged a local-resume slow mode (guest_ready) in train 2: watch restore",
+   "measure_after": "2026-10-17 02:53"
+  }
  },
  "1596": {
   "note": "CP: resident /start may use overcommit headroom; Retry-After",
@@ -117,7 +197,15 @@
  },
  "1599": {
   "gate": "release",
-  "note": "CI de-flake: regionalcache test FillTimeout"
+  "note": "CI de-flake: regionalcache test FillTimeout",
+  "canary": {
+   "host": "51.158.248.122",
+   "build": "a35360a0",
+   "at": "2026-10-16 02:53",
+   "release_gate": "release-prod-a35360a WIN +44.88% [27.18, 58.28]",
+   "must_hold": "prod_effect DiD 95% CI upper <= +2% on EACH of fetch, warm, restore, create; twin flagged a local-resume slow mode (guest_ready) in train 2: watch restore",
+   "measure_after": "2026-10-17 02:53"
+  }
  },
  "1600": {
   "gate": "release",
