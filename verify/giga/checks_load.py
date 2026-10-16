@@ -11,7 +11,10 @@ suite:
   load.ramp_create          concurrency 1,2,4,8,16,32 of create -> first exec -> delete:
                             TTFC p50/p90/p99, errors and creates/s per level, and the KNEE
                             (the first level where p50 doubles or errors pass 1%)
-  load.sustained_prod_mix   W workers, each owning one box, replay prod's per-create op mix
+  load.prod_mix_open       LOAD.md L3: prod's mix as an OPEN loop (Poisson arrivals, latency from
+                            the intended start) at 1x, 2x and 4x prod's average rate, spread over
+                            the target's orgs, 88% of starts remote resumes; every op verified
+  load.sustained_prod_mix   CLOSED loop (capacity): W workers, each owning one box, replay prod's per-create op mix
                             (1 create : 7 starts : 95 execs : 400 GETs : 118 exposes) for
                             GIGA_LOAD_SUSTAIN_S: per-op latency, errors, achieved rate as a
                             multiple of prod's daily average
@@ -24,10 +27,9 @@ Each check samples the twin host (/proc/stat, /proc/diskstats, /proc/meminfo ove
 ssh) and the control plane process (when the runner sits on the CP box) before and
 after, so every result carries a resource cost per operation.
 
-Deviation from prod, on purpose: prod's starts are 88% fetch-resumes (the snapshot
-was evicted from the host and comes back from S3). Evicting on demand is slow and
-host-invasive, so the mix uses local resumes (stop -> start on the same host). The
-fetch-resume cost lives in the startkind category, not here.
+load.sustained_prod_mix uses local resumes only (stop -> start on the same host), and its
+closed loop hides latency behind fewer requests. load.prod_mix_open is the latency
+measurement: open loop, remote resumes in prod's share, spread across orgs (loadmix.py).
 """
 from __future__ import annotations
 
@@ -41,14 +43,12 @@ import time
 import urllib.parse
 
 import gutil as g
+import loadkit as lk
+import loadmix as lm
 from core import Fail, Skip, check
 
-TPL = os.environ.get("GIGA_LOAD_TEMPLATE", "pt-base")
-SHAPE = (1, 1024, 10)
-# Prod, per day (2026-10): creates 2.5k, starts 17.8k, execs 238k, GET /v1/sandboxes/:id ~1M, exposes 294k.
-PROD_PER_DAY = {"recreate": 2500, "restart": 17800, "exec": 238000, "get": 1000000, "expose": 294000}
-PROD_OPS_PER_S = sum(PROD_PER_DAY.values()) / 86400.0
-MIX = [("get", 400), ("expose", 118), ("exec", 95), ("restart", 7), ("recreate", 1)]
+TPL, SHAPE = lm.TPL, lm.SHAPE
+PROD_PER_DAY, PROD_OPS_PER_S, MIX = lm.PROD_PER_DAY, lm.PROD_OPS_PER_S, lm.MIX
 
 
 # ---- guards, stats --------------------------------------------------------------------
@@ -481,3 +481,95 @@ def noisy_neighbour(ctx):
         ctx.time(f"solo_{k}", solo[k])
         ctx.time(f"noisy_{k}", noisy[k])
     ctx.note(f"{len(live)}x{per} vCPU neighbours on {cpus} host cpus (util {cost.get('host_cpu_util')}): slowdown {ratio}")
+
+
+# ---------------------------------------------------------------------------------------
+def _solo(pool):
+    """Each op alone, back to back, nothing else running: the baseline every level's p99 is
+    judged against. Resumes are taken from the stopper's reserve, both kinds."""
+    plan = [("get", lm.op_get, 20), ("exec", lm.op_exec, 20), ("expose", lm.op_expose, 10)]
+    rows = []
+    for name, fn, n in plan:
+        rows += [lk._call(lambda i, t, fn=fn: fn(pool, i, t), i, time.time()) for i in range(n)]
+    keep = pool.remote_fraction
+    for frac in ([1.0, 0.0] if keep else [0.0]):
+        pool.remote_fraction = frac
+        for i in range(4):
+            deadline = time.time() + 240
+            while time.time() < deadline and not pool.checkout_peek("stopped", "remote" if frac else "local"):
+                time.sleep(1)
+            rows.append(lk._call(lambda i, t: lm.op_start(pool, i, t), i, time.time()))
+    pool.remote_fraction = keep
+    rows += [lk._call(lambda i, t: lm.op_recreate(pool, i, t), i, time.time()) for i in range(3)]
+    plat, harn = lm.finish_rows(rows)
+    out = {}
+    for op in sorted({r["op"] for r in plat}):
+        ok = [r["ms"] for r in plat if r["op"] == op and r.get("ok")]
+        out[op] = {"n": len(ok), "p50": lk.pct(ok, 50), "p99": lk.pct(ok, 99),
+                   "errors": sum(1 for r in plat if r["op"] == op and not r.get("ok") and not r.get("shed"))}
+    return out, plat
+
+
+@check("load.prod_mix_open", "load", kind="perf", cost="destructive")
+def prod_mix_open(ctx):
+    """Prod's op mix (1 create : 7 starts : 95 execs : 400 GETs : 118 exposes) as an OPEN loop at
+    1x, 2x and 4x prod's average rate, spread over the target's orgs, with 88% of starts remote
+    resumes (published, then evicted). Every op verified; each op's solo latency first. Fails
+    when hard errors exceed 0.1% at any level, or when an op's p99 at 1x or 2x exceeds 1.5x its
+    solo p99. INVALID (skip) when the harness itself could not serve more than 1% of arrivals."""
+    lm.load_target(ctx)
+    levels = [float(x) for x in lk.scale(ctx, "mix_levels", [1, 2, 4], [1, 2, 4])]
+    dur = int(lk.scale(ctx, "mix_s", 180, 600))
+    with lk.Orgs(ctx) as orgs:
+        pool = lm.Pool(ctx, orgs, seed=f"{ctx.run_id}-mix")
+        try:
+            rr, rl = lm.reserve_targets(max(levels), remote_fraction=pool.remote_fraction)
+            pool.fill(int(lk.scale(ctx, "mix_running", 12, 32)) + rr + rl)
+            pool.start_stopper(rl, rr)
+            time.sleep(60)
+            solo, solo_rows = _solo(pool)
+            table = []
+            for x in levels:
+                t0 = time.time()
+                with lk.Telemetry(ctx, lk.load_dir(ctx, f"prod-mix-{x:g}x-telemetry")) as tm:
+                    summ, rows, harn = lm.run_mix(ctx, pool, x, dur, seed=f"{ctx.run_id}-{x:g}")
+                lk.save_rows(rows + harn, lk.load_dir(ctx, f"prod-mix-{x:g}x"))
+                host, cp = tm.summary.get("host", {}), tm.summary.get("cp", {})
+                summ["telemetry"] = {"host_cpu_pct_max": (host.get("cpu_pct") or {}).get("max"),
+                                     "host_mem_avail_mb_min": (host.get("mem_avail_mb") or {}).get("min"),
+                                     "disk_w_mbs_max": (host.get("disk_w_mbs") or {}).get("max"),
+                                     "cp_cpu_pct_max": (cp.get("cpu_pct") or {}).get("max"),
+                                     "cp_health_ms_p99": (cp.get("health_ms") or {}).get("p99"),
+                                     "db_conns_max": (cp.get("db_conns") or {}).get("max")}
+                summ["side"] = lm.side_summary(pool, t0, time.time())
+                table.append({"x": x, **summ})
+                for op, v in summ["ops"].items():
+                    for ms in [r["ms"] for r in rows if r["op"] == op and r.get("ok")][:300]:
+                        ctx.time(f"{op}_{x:g}x", ms)
+                ctx.note(f"{x:g}x ({summ['offered_per_s']}/s offered): ok {summ['ok_per_s']}/s, errors {summ['error_rate']:.2%}, "
+                         f"shed {summ['shed_n']}, harness {summ['harness_share']:.2%}, steady {summ['steady'].get('steady')}")
+        finally:
+            pool.close()
+    ctx.metric("solo", solo)
+    ctx.metric("levels", table)
+    ctx.metric("orgs", len(orgs))
+    ctx.metric("remote_fraction", pool.remote_fraction)
+    bad, invalid = [], [f"{t['x']:g}x {t['harness_share']:.1%}" for t in table if t["harness_share"] > 0.01]
+    for t in table:
+        if t["error_rate"] > 0.001:
+            top = {op: v["errors"] for op, v in t["ops"].items() if v["error_n"]}
+            bad.append(f"{t['x']:g}x: hard errors {t['error_rate']:.2%}: {str(top)[:200]}")
+        if t["x"] <= 2:
+            for op, v in t["ops"].items():
+                sp = (solo.get(op) or {}).get("p99")
+                lp = v["latency"]["p99"]
+                if sp and lp and v["latency"]["n"] >= 20 and lp > 1.5 * sp:
+                    bad.append(f"{t['x']:g}x: {op} p99 {lp} ms > 1.5x solo {sp} ms")
+    ratios = {f"{t['x']:g}x": {op: round(v["latency"]["p99"] / solo[op]["p99"], 2)
+                               for op, v in t["ops"].items() if v["latency"]["p99"] and (solo.get(op) or {}).get("p99")}
+              for t in table}
+    ctx.metric("p99_vs_solo", ratios)
+    if invalid:
+        raise Skip(f"INVALID: the harness could not serve its own arrivals ({', '.join(invalid)}); grow the pool")
+    if bad:
+        raise Fail("; ".join(bad)[:1400])
