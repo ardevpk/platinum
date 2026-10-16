@@ -299,5 +299,60 @@
    "explain_cost_new": 534,
    "sandboxes_list_p90_ms": 2086
   }
+ },
+ "1602": {
+  "note": "TTL 60 min + disk guard; the twin forces eviction, so prod canary only",
+  "metric": "fetch",
+  "gate": "release",
+  "baseline": {
+   "window": "24 h to 2026-10-16 08:40 UTC",
+   "stops_per_h": {
+    "121": 179,
+    "122": 142,
+    "124": 144,
+    "125": 171,
+    "126": 142
+   },
+   "starts_served_locally_extra_per_day": 5237,
+   "avg_held_gib_ttl15_to_60": "85-104 -> 280-347",
+   "peak_held_gib_ttl15_to_60": "170-301 -> 403-617"
+  },
+  "measure": "canary: share of starts that are fetch-resumes ([resume-timing] stop_snapshot_fetch / starts), prod_effect.py --metric fetch DiD, and data-disk % on the canary vs controls"
+ },
+ "1603": {
+  "gate": "release",
+  "note": "bounded CH reap after SIGKILL: a hypervisor wedged in its own exit (uffd/async-PF) no longer parks the stop and the lifecycle fence, which silently hung every later start of that box",
+  "measure": "sandbox.start commands per day running >= 290 s (CP journal/host_commands): before ~14/day from sbx_01M4ZAFR... (.124) + sbx_01M4YDTY... (.126) alone (7+6 in 5.25 h, 2026-10-16 03:00-08:15); after the full roll: 0 caused by a wedged prior stop",
+  "related": "8 wedged hypervisors fleet-wide 2026-10-16 (zombie_vms.sh); the deadlocked processes themselves clear only at reboot"
+ },
+ "1604": {
+  "gate": "release",
+  "note": "CP: /start refused for capacity on its own host re-places from its pushed S3 stop-snap (never: no fresh generation-bound snap, volume mount, GPU, flap cap, switch off); live switch placement.start_relocate_on_capacity",
+  "measure": "python3 prod_cp_metric.py --metric start503 --at '<deploy UTC>' --hours 24 (before 15.6%, 00:41-07:00 10-16); give-ups/day (before ~3,400); '[start] ... re-placed ... (source host full)' lines/day; .121 stopped population",
+  "baseline": {
+   "start503_share": 0.156,
+   "giveups_per_day": 3400,
+   "window": "2026-10-16 00:41-07:00 UTC",
+   "source": "cp-0216.md"
+  }
+ },
+ "1605": {
+  "gate": "release",
+  "note": "CH patch 0005: UFFDIO_UNREGISTER before the handler closes its fd (UFFD-close livelock: 8 VMMs wedged in exit_mm, 8 kworkers spinning); + chUffdLivelockExposure heartbeat; rollout = rebuild CH + replace /usr/local/bin/cloud-hypervisor per host (deploy-hosts never replaces CH)",
+  "measure": "zombie count from research_notes/autoeng-loop/zombie_vms.sh (cloud-hypervisor in D state) plus kworker CPU (kworkers with >10 h CPU, zombie_evidence.sh): 8 zombies / 8 spinning kworkers before; 0 new on hosts with the new CH; heartbeat chUffdLivelockExposure empty",
+  "baseline": {
+   "zombies": 8,
+   "window": "2026-10-12 22:36 .. 2026-10-16 08:40 UTC",
+   "cores_spinning": 8,
+   "rss_gb": 17.5
+  },
+  "ships_with": "CH roll: rebuild with infra/ch/build-patched-ch.sh (hard-gates on 0005) and replace /usr/local/bin/cloud-hypervisor per host; deploy-hosts never replaces CH; running VMs unaffected"
+ },
+ "_train12": {
+  "after_full_roll": [
+   "re-baseline the twin: install the new prod agent build as /usr/local/bin/host-agent.orig on the twin (rate.py's 'prod' arm), else every 'vs prod' rating compares against the retired build",
+   "re-derive exam weights (prod_weights.py --hours 24) once the fleet runs one build; mint exam-v6 when #1602's TTL ships (the mix flips local)",
+   "then release the held train 3 (#1575 #1601 #1602 #1603 #1604 #1605) through a new release-prod rating + canary"
+  ]
  }
 }

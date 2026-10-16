@@ -70,7 +70,25 @@ EXAMS = {
                       "start.503_retries": "/start answers 503 on 27.5 % of calls (prod-only)"},
         "win_score": 0.995,               # >= 0.5 % of total prod wait
     },
+    "exam-v5": {  # DERIVED, not hand-set: prod_weights.py --hours 24 --project .122 (2026-10-16 ~11:40 UTC).
+        # 24 h of prod host-agent journals, 5 hosts: 15,475 fetch-resumes (88 % of resumes at the
+        # 15-min stop-snap TTL), 2,024 local resumes, 2,511 creates, each costed at the canary
+        # build's per-op times (.122, a35360a0): the world every candidate faces after the full
+        # roll. exam-v4's .70 on resume_remote came from a 72 h estimate; the 4 h morning window
+        # read .50 (time of day), the 24 h read .86. Re-derive (exam-v6) when the eviction policy
+        # changes: #1602's 60-min TTL turns ~90 % of fetch-resumes local and flips the mix.
+        "method": "hl",
+        "profiles": {"default": ("resume_remote", "resume", "churn", "burst4", "hotgate", "solo")},
+        "weights": {"default": {"resume_remote": 0.863, "resume": 0.062, "churn": 0.059, "burst4": 0.009, "hotgate": 0.007, "solo": 0.0}},
+        "prod_wait_s_per_day": 63921,    # covered user-wait seconds/day after the full roll (prod_weights.py)
+        "derived_from": "prod_weights.py --hours 24 --project .122",
+        "uncovered": {"start.timeouts": "39 /start hit the 5-min timeout in 24 h (~13.1k user-s/day; 38 zombie-stuck)",
+                      "start.503_retries": "~15.6 % of /start answered 503 after #1596 (CPU-bound on .121; #1604 relocates)",
+                      "exec": "~238k execs/day at p50 ~44 ms (~10k user-s/day), no twin scenario"},
+        "win_score": 0.995,
+    },
 }
+EXAM_VERSION = "exam-v5"
 PROFILES = EXAMS[EXAM_VERSION]["profiles"]
 WEIGHTS = EXAMS[EXAM_VERSION]["weights"]
 
