@@ -17,9 +17,16 @@ def _templates(ctx):
 
 @check("template.catalogue_lists_target_template", "template")
 def catalogue(ctx):
-    """GET /v1/templates lists the target's template as ready."""
+    """GET /v1/templates lists the target's template as ready. `pt-base` is also the default
+    ALIAS (apps/api/src/defaultTemplate.ts): where no row has that name (prod), a create
+    naming it builds the default image, so the catalogue need not list it."""
     rows = _templates(ctx)
     mine = [t for t in rows if t.get("name") == ctx.t.template or t.get("id") == ctx.t.template]
+    if not mine and ctx.t.template == "pt-base":
+        ctx.note(f"pt-base is the default alias here, not a catalogue row ({len(rows)} rows listed)")
+        if not any(t.get("state") == "ready" for t in rows):
+            raise Fail(f"the catalogue lists no ready template ({len(rows)} rows)")
+        return
     if not mine:
         raise Fail(f"template {ctx.t.template} not in the catalogue ({len(rows)} rows)")
     if mine[0].get("state") not in (None, "ready"):

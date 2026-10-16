@@ -1,5 +1,5 @@
 [Unit]
-Description=giga eval: prod synthetic (light, 4 sandboxes, Kortix-owned key) against api.platinum.dev
+Description=giga eval: prod pulse (light, 4 sandboxes max, Kortix-owned key) against api.platinum.dev
 After=network-online.target
 [Service]
 Type=oneshot
