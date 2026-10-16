@@ -6,6 +6,7 @@ import { assertSupportedBunRuntime } from './bunRuntime';
 import { bodyBudgetStats } from './bodyBudget';
 import { proxyAdmissionStats } from './proxyAdmission';
 import { bindServerRequest, responseStreamDiagnostics, suspendServerIdleTimeout } from './responseStream';
+import { canonicalSandboxRequest } from './sandboxIdPath';
 import { Hono } from 'hono';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
@@ -3142,7 +3143,7 @@ const server = Bun.serve({
     const headers = new Headers(req.headers);
     headers.delete('x-pt-peer-ip');
     if (peerIP) headers.set('x-pt-peer-ip', peerIP);
-    const reqWithPeer = new Request(req, { headers });
+    let reqWithPeer = new Request(req, { headers });
     // Per-request server controls (srv.timeout) need the original; see responseStream.ts.
     bindServerRequest(reqWithPeer, req);
 
@@ -3281,6 +3282,16 @@ const server = Bun.serve({
         // (see the notes above), and the signal is what bounds the upstream forward.
         return proxySandboxRequest(reqWithPeer, req.signal, () => suspendServerIdleTimeout(srv, req));
       }
+    }
+
+    // A compat surface's short id (lowercase ULID, no `sbx_`) names the same
+    // sandbox on /v1. Canonicalized here so the terminal upgrade below and every
+    // Hono route, cache key and scope check see the stored id (sandboxIdPath.ts).
+    const canonical = canonicalSandboxRequest(reqWithPeer);
+    if (canonical) {
+      url = new URL(canonical.url);
+      bindServerRequest(canonical, req);
+      reqWithPeer = canonical;
     }
 
     // WS upgrades for terminal — Hono passthrough doesn't handle upgrade cleanly.
