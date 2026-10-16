@@ -232,10 +232,13 @@ def fork_cold(ctx):
 @check("snapshot.deep.scrub_flags_keep_secrets_out_of_clones", "snapshot", cost="heavy")
 def scrub(ctx):
     """snapshot {clear_tmp, clear_ssh_keys, scrub_env:[GIGA_SCRUB]} -> clone from it: the clone's
-    /tmp marker, ~/.ssh private key and the env secret on disk are gone, while ordinary files stay."""
+    /tmp marker, ~/.ssh keys (authorized and private) and the create-time env secret are on no file
+    of its disk (docs: the flags 'wipe secrets before a snapshot goes into a clone'), while ordinary
+    files stay."""
     secret = f"giga-scrub-{int(time.time())}"
     sid, _ = ctx.create(env={"GIGA_SCRUB": secret, "GIGA_KEEP": "keep-me"})
     ctx.exec(sid, "mkdir -p /root/.ssh && echo FAKE-PRIVATE-KEY > /root/.ssh/id_ed25519 && chmod 600 /root/.ssh/id_ed25519 "
+                  "&& echo 'ssh-ed25519 AAAA giga' > /root/.ssh/authorized_keys "
                   "&& echo tmp-mark > /tmp/giga-tmp-mark && echo ordinary > /root/ordinary && sync")
     where = ctx.exec(sid, f"grep -rls '{secret}' /etc /root /home 2>/dev/null | head -5", check_rc=False)[0].split()
     s, _ = snap(ctx, sid, {"clear_tmp": True, "clear_ssh_keys": True, "scrub_env": ["GIGA_SCRUB"]})
@@ -245,14 +248,17 @@ def scrub(ctx):
     k = child(ctx, b, "clone")
     ctx.wait_state(k, {"running"}, timeout=300)
     out = ctx.exec(k, f"cat /root/ordinary; test -e /tmp/giga-tmp-mark && echo TMP-LEFT; test -e /root/.ssh/id_ed25519 && echo KEY-LEFT; "
+                      f"test -s /root/.ssh/authorized_keys && echo AUTH-LEFT; "
                       f"grep -rls '{secret}' /etc /root /home 2>/dev/null | head -5", check_rc=False)[0]
     bad = []
     if "ordinary" not in out:
         bad.append("the clone lost an ordinary file")
     if "TMP-LEFT" in out:
         bad.append("clear_tmp: /tmp marker survived into the clone")
+    if "AUTH-LEFT" in out:
+        bad.append("clear_ssh_keys: ~/.ssh/authorized_keys survived into the clone")
     if "KEY-LEFT" in out:
-        bad.append("clear_ssh_keys: ~/.ssh/id_ed25519 survived into the clone")
+        bad.append("clear_ssh_keys: the private key ~/.ssh/id_ed25519 survived into the clone (only authorized_keys is cleared)")
     leaks = [ln for ln in out.splitlines() if ln.startswith("/")]
     if leaks:
         bad.append(f"scrub_env: the secret is still on the clone's disk in {leaks}")

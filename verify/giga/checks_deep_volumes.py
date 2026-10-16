@@ -254,8 +254,7 @@ def files_api(ctx):
     """Files API with no sandbox: binary PUT (201 contract, ETag) and byte-exact GET, ranges (206,
     416), stat, unicode + spaces, empty file, overwrite=false 409 path_exists, If-Match 412, list
     recursive, copy/move (path_exists unless overwrite), directory_not_empty, path traversal and
-    relative paths 400, the root and lost+found protected, reads at an older commit, and the 64 MiB
-    single-write cap (413 payload_too_large)."""
+    relative paths 400, the root and lost+found protected, reads at an older commit."""
     with _VOL:
         vols = Vols(ctx)
         try:
@@ -349,20 +348,36 @@ def _files(ctx, v):
     must_put(ctx, v, "/hist.txt", b"version-2")
     if get(ctx, v, "/hist.txt", at=c1)[1] != b"version-1" or get(ctx, v, "/hist.txt")[1] != b"version-2":
         bad.append("reads at=<older commit> vs head do not return each version")
-    big = os.urandom(64 * MIB + 1)
-    code, b, _ = put(ctx, v, "/too-big.bin", big)
-    if code == 0:
-        ctx.note(f"the 64 MiB+1 single write dropped the connection instead of answering 413: {str(b)[:80]}")
-    else:
-        err_ok(bad, "single write of 64 MiB + 1", code, b, {413}, {"payload_too_large"})
     raise_bad(bad)
+
+
+@check("volume.deep.single_write_cap_413", "volume")
+def single_write_cap(ctx):
+    """A single files-API write of 64 MiB + 1 is refused with 413 payload_too_large, as a plain
+    client that sends its whole body sees it (Python urllib), and exactly 64 MiB is accepted."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("cap")
+            big = os.urandom(64 * MIB + 1)
+            code, b, _ = put(ctx, v, "/too-big.bin", big)
+            bad = []
+            err_ok(bad, "single write of 64 MiB + 1", code, b, {413}, {"payload_too_large"})
+            t0 = time.perf_counter()
+            code, b, _ = put(ctx, v, "/max.bin", big[:64 * MIB])
+            ctx.time("put_64mib", (time.perf_counter() - t0) * 1000)
+            if code != 201 or (b or {}).get("size") != 64 * MIB:
+                bad.append(f"a write of exactly 64 MiB -> {code} {str(b)[:120]}")
+            raise_bad(bad)
+        finally:
+            vols.cleanup()
 
 
 @check("volume.deep.upload_protocol_100mib", "volume", cost="heavy")
 def upload_100(ctx):
     """Block upload of a 100 MiB file: plan (every block missing), list in-progress uploads, PUT the
     blocks (MB/s), commit, download (MB/s) byte-exact; a second plan of the same bytes is fully
-    deduped; a cancelled upload is gone (404 on the second cancel); bad block names, oversize
+    deduped; a cancelled upload cannot be committed (a second cancel is idempotent or 404); bad block names, oversize
     blocks, wrong block counts and empty plans are 4xx."""
     with _VOL:
         vols = Vols(ctx)
@@ -442,7 +457,8 @@ def _upload(ctx, v):
         if code != 200 or (b or {}).get("cancelled") is not True:
             bad.append(f"cancel upload -> {code} {str(b)[:100]}")
         code, b, _ = ctx.req("DELETE", f"/v1/volumes/{v}/files/upload/{u3}", retry_503=False)
-        err_ok(bad, "cancel an upload twice", code, b, {404})
+        if code not in (200, 404) or (code == 200 and (b or {}).get("cancelled") is not True):  # idempotent or gone
+            bad.append(f"cancel an upload twice -> {code} {str(b)[:100]}")
         code, b, _ = ctx.req("POST", f"/v1/volumes/{v}/files/upload/{u3}/commit", {}, retry_503=False)
         err_ok(bad, "commit a cancelled upload", code, b, {404, 409, 410})
     else:

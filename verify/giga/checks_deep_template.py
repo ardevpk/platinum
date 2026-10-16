@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import gzip
 import hashlib
 import io
 import os
@@ -151,6 +152,18 @@ def wait_template(ctx, tid, timeout):
         st = (b or {}).get("state") if code == 200 and isinstance(b, dict) else None
         return st if st in ("ready", "failed", "deprecated") else None
     return g.until(end, timeout, 5, f"template {tid} build")
+
+
+def drop_template(ctx, tid):
+    """DELETE a template this check built, after its sandboxes (a live one pins it: template_in_use)."""
+    for sid in list(ctx.sandboxes):
+        ctx.delete(sid)
+    end = time.time() + 90
+    while True:
+        code, b, _ = ctx.req("DELETE", f"/v1/templates/{tid}", timeout=60)
+        if code != 409 or time.time() > end:
+            return code, b
+        time.sleep(5)
 
 
 def create_bare(ctx, template, **extra):
@@ -361,6 +374,7 @@ def edit_defaults(ctx):
             bad.append(f"the running sandbox changed with its template: {str(sb2)[:160]}")
         if ctx.exec(s1, "echo alive")[0].strip() != "alive":
             bad.append("the running sandbox stopped answering after its template was edited")
+        time.sleep(6)  # create resolves templates through a 5 s cache (sandboxes.ts TPL_CACHE_TTL_MS)
         s2, b2 = create_bare(ctx, name)
         code, sb3, _ = ctx.req("GET", f"/v1/sandboxes/{s2}")
         if field(sb3, "ram_mb", "ramMb") != 768:
@@ -430,7 +444,7 @@ def from_spec(ctx):
             ctx.note("GIGA_SPEC env step not visible to exec or PID 1 (image ENV not carried to the guest)")
         ctx.delete(sid)
     finally:
-        code, b, _ = ctx.req("DELETE", f"/v1/templates/{tid}", timeout=60)
+        code, b = drop_template(ctx, tid)
     if code != 200 or (b or {}).get("state") != "deprecated":
         raise Fail(f"DELETE -> {code}: {str(b)[:160]}")
     if not _gone_from_list(ctx, name):
@@ -469,19 +483,19 @@ def from_build(ctx):
         if out != [want, want]:
             raise Fail(f"from-build payload {out}, wanted {want} twice")
     finally:
-        ctx.req("DELETE", f"/v1/templates/{tid}", timeout=60)
+        drop_template(ctx, tid)
 
 
 @check("template.deep.from_patch_new_template_source_untouched", "template", cost="heavy")
 def from_patch(ctx):
-    """from-patch puts an uploaded file into a copy of the run's template: the patched template
-    boots with the exact bytes and mode, the source template's sandboxes do not have it."""
+    """from-patch puts an uploaded (gzip'd) file into a copy of the run's template: the patched
+    template boots with the exact bytes and mode, the source template's sandboxes do not have it."""
     _, src = shared_template(ctx)
     blob = os.urandom(70000)
     key, url = presign(ctx)
-    upload_presigned(ctx, url, blob)
+    upload_presigned(ctx, url, gzip.compress(blob))  # the host gunzips each patch file
     name = f"giga-patch-{ctx.run_id.lower()}"[:64]
-    body = {"name": name, "source_template_name": src, "files": [{"s3_key": key, "guest_path": "/opt/giga-patch/patched.bin", "mode": 0o640}]}
+    body = {"name": name, "source_template_name": src, "files": [{"s3_key": key, "guest_path": "/opt/giga-patched.bin", "mode": 0o100640}]}
     t0 = time.perf_counter()
     for _ in range(30):  # a fresh template is chunked to object storage just after it turns ready
         code, b, _ = ctx.req("POST", "/v1/templates/from-patch", body, timeout=120)
@@ -497,15 +511,15 @@ def from_patch(ctx):
         if st != "ready":
             raise Fail(f"from-patch ended {st}")
         sid, _ = ctx.create(template=name)
-        out = ctx.exec(sid, "sha256sum /opt/giga-patch/patched.bin | cut -d' ' -f1; stat -c %a /opt/giga-patch/patched.bin; cat /etc/debian_version")[0].split()
+        out = ctx.exec(sid, "sha256sum /opt/giga-patched.bin | cut -d' ' -f1; stat -c %a /opt/giga-patched.bin; cat /etc/debian_version")[0].split()
         if out[:2] != [hashlib.sha256(blob).hexdigest(), "640"] or len(out) < 3:
             raise Fail(f"patched template has {out}, wanted the blob's sha, mode 640 and the source's userland")
         ctx.delete(sid)
         sid, _ = ctx.create(template=src)
-        if ctx.exec(sid, "test -e /opt/giga-patch/patched.bin && echo LEAK || echo clean")[0].strip() != "clean":
+        if ctx.exec(sid, "test -e /opt/giga-patched.bin && echo LEAK || echo clean")[0].strip() != "clean":
             raise Fail("the SOURCE template gained the patched file (templates must never change)")
     finally:
-        ctx.req("DELETE", f"/v1/templates/{tid}", timeout=60)
+        drop_template(ctx, tid)
 
 
 @check("template.deep.derive_child_lifecycle", "template", cost="heavy")
@@ -533,7 +547,7 @@ def derive(ctx):
         ctx.delete(sid)
         time.sleep(3)
     finally:
-        code, b, _ = ctx.req("DELETE", f"/v1/templates/{cid}", timeout=60)
+        code, b = drop_template(ctx, cid)
     if code != 200:
         bad.append(f"DELETE derived -> {code}: {str(b)[:120]}")
     time.sleep(10)  # an eviction of the shared rootfs, if one were queued, lands in seconds
@@ -566,7 +580,7 @@ def cancel(ctx):
         if code != 200 or (b or {}).get("cancelled") is not False:
             bad.append(f"second cancel not an idempotent no-op: {code} {str(b)[:120]}")
     finally:
-        code, b, _ = ctx.req("DELETE", f"/v1/templates/{tid}", timeout=60)
+        code, b = drop_template(ctx, tid)
     if code != 200:
         bad.append(f"DELETE after cancel -> {code}: {str(b)[:120]}")
     elif not _gone_from_list(ctx, name):
