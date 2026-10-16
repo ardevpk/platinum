@@ -1,7 +1,7 @@
 {
  "bench": {
   "api": "http://127.0.0.1:3000",
-  "key_file": "/root/bench-api-key",
+  "key_file": "/etc/giga/bench-user.key",
   "allow": [
    "light",
    "heavy",
@@ -21,8 +21,16 @@
    "webhook_receiver": {
     "url": "http://78.232.61.137",
     "ports": [
-     80,
-     443
+     18080,
+     18081,
+     18082,
+     18083,
+     18084,
+     18085,
+     18086,
+     18087,
+     18088,
+     18089
     ]
    },
    "samples": 3,
@@ -34,7 +42,8 @@
    "host_ssh": {
     "host": "ubuntu@195.154.103.247",
     "key": "/root/.ssh/bench_twin_ed25519"
-   }
+   },
+   "other_key_file": "/etc/giga/bench-orgb.key"
   }
  },
  "prod": {
@@ -80,8 +89,16 @@
    "webhook_receiver": {
     "url": "http://78.232.61.137",
     "ports": [
-     80,
-     443
+     18080,
+     18081,
+     18082,
+     18083,
+     18084,
+     18085,
+     18086,
+     18087,
+     18088,
+     18089
     ]
    }
   }
