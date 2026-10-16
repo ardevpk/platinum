@@ -19,13 +19,8 @@ import urllib.parse
 import uuid
 
 import gutil as g
-from checks_deep_files import _fields, _http, _j, _refused, _surfaces
+from checks_deep_files import _box, _fields, _http, _j, _refused, _surfaces
 from core import Fail, Skip, check
-
-
-def _proc_box(ctx):
-    sid, _ = ctx.create(template=ctx.t.meta.get("proc_template") or None)
-    return sid
 
 
 def _exec(ctx, sid, body, timeout=90):
@@ -87,13 +82,17 @@ def exec_contract(ctx):
     """exec's result fields; runs as root in / with HOME; exit codes 0/1/127/137 reported as such;
     unicode output round-trips; invalid UTF-8 output is not a 500; GET /logs answers its contract;
     bad bodies -> 400 with a code; an unknown sandbox -> 404; p50 of 10 small execs."""
-    sid, _ = ctx.create()
+    sid = _box(ctx)
     code, r, ms, raw = _exec(ctx, sid, {"cmd": "whoami; id -u; pwd; echo $HOME", "timeout_ms": 10000})
     if code != 200:
         raise Fail(f"exec -> HTTP {code}: {raw[:160]!r}")
     _fields(r, {"stdout": str, "exit_code": int}, "exec result")
-    if r["stdout"].split() != ["root", "0", "/", "/root"]:
-        raise Fail(f"identity {r['stdout']!r}, wanted root/0/'/'/'/root'")
+    ident = r["stdout"].split()
+    if ident[:3] != ["root", "0", "/"]:
+        raise Fail(f"identity {r['stdout']!r}, wanted root, uid 0, cwd /")
+    broken = []
+    if ident[3:] != ["/root"]:
+        broken.append(f"exec runs with HOME={ident[3:]!r} but root's home (passwd, toolbox user-home-dir) is /root")
     for cmd, want in (("true", 0), ("false", 1), ("no-such-cmd-xyz", 127), ("kill -9 $$", 137), ("exit 255", 255)):
         code, r, _, raw = _exec(ctx, sid, {"cmd": cmd, "timeout_ms": 10000})
         if code != 200 or r.get("exit_code") != want:
@@ -113,7 +112,6 @@ def exec_contract(ctx):
         ctx.time("exec_true_rtt", ms)
     code, b, _, _ = _http(ctx, "GET", f"/v1/sandboxes/{sid}/logs?tail=5")
     _fields(_j(b), {"source": str, "path": str, "sources": list, "exists": bool, "lines": list, "truncated": bool}, "GET /logs")
-    broken = []
     for body, want, what in (({"timeout_ms": 5000}, 400, "no cmd"), ({"cmd": "true", "timeout_ms": -5}, 400, "negative timeout"),
                              ({"cmd": [], "timeout_ms": 5000}, 400, "empty argv"), ({"cmd": 42}, 400, "cmd not a string/array")):
         code, _, _, raw = _exec(ctx, sid, body)
@@ -134,7 +132,7 @@ def exec_contract(ctx):
 def exec_timeout_reaps(ctx):
     """An exec past its timeout_ms returns within seconds as a failure; whether the timed-out
     process is reaped is recorded (docs promise only the return)."""
-    sid, _ = ctx.create()
+    sid = _box(ctx)
     t0 = time.perf_counter()
     code, r, _, raw = _exec(ctx, sid, {"cmd": ["sh", "-c", "echo $$ > /root/to.pid; exec sleep 45"], "timeout_ms": 1500}, timeout=60)
     el = (time.perf_counter() - t0) * 1000
@@ -160,7 +158,7 @@ def process_lifecycle(ctx):
     """POST /processes with cwd+env -> 201 {handle,pid,pty}; GET; logs (offsets, base64); stdin;
     wait_ms returns at exit with exit_code; list; DELETE ends a running one; a well-formed unknown
     handle -> 404, a malformed one -> 400; a binary that does not exist -> 4xx with a code."""
-    sid = _proc_box(ctx)
+    sid = _box(ctx)
     h = _pstart(ctx, sid, {"cmd": ["sh", "-c", "echo start; echo E1 >&2; pwd; echo \"$FOO\"; read x; echo got:$x; exit 7"],
                            "cwd": "/tmp", "env": {"FOO": "bar baz"}, "timeout_ms": 60000})
     g.until(lambda: _plogs(ctx, sid, h)["stdout_offset"] >= 19, 15, 0.3, "first output")
@@ -180,7 +178,7 @@ def process_lifecycle(ctx):
     if p["running"] or p["exit_code"] != 7:
         raise Fail(f"after stdin the process should exit 7: {p}")
     lg = _plogs(ctx, sid, h, "?stdout_offset=6")
-    if lg["stdout"] != "/tmp\nbar baz\ngot:hi\n" or lg["stdout_offset"] != 25:
+    if lg["stdout"] != "/tmp\nbar baz\ngot:hi\n" or lg["stdout_offset"] != 26:
         raise Fail(f"logs from offset 6 -> {lg['stdout']!r} offset {lg['stdout_offset']}")
     lg = _plogs(ctx, sid, h, "?encoding=base64")
     if base64.b64decode(lg["stdout"]) != b"start\n/tmp\nbar baz\ngot:hi\n" or lg.get("encoding") != "base64":
@@ -211,7 +209,7 @@ def process_lifecycle(ctx):
 def process_stream(ctx):
     """GET /processes/{h}/stream delivers stdout/stderr/exit events with offsets, in order, for a
     process that prints over time; reconnecting from an offset delivers only the rest."""
-    sid = _proc_box(ctx)
+    sid = _box(ctx)
     h = _pstart(ctx, sid, {"cmd": ["sh", "-c", "for i in 1 2 3 4; do echo tick$i; sleep 0.5; done; echo bye >&2; exit 3"]})
     evs, ms = _sse(ctx, f"/v1/sandboxes/{sid}/processes/{h}/stream?max_seconds=20", timeout=40)
     ctx.time("stream_to_exit", ms)
@@ -239,7 +237,7 @@ def process_stream(ctx):
 def process_signals(ctx):
     """signal TERM reaches a trap (exit 3), KILL ends anything (137/-9), group:true takes the
     children too, a bad signal is a 400, timeout_ms ends a process with timed_out:true."""
-    sid = _proc_box(ctx)
+    sid = _box(ctx)
     h = _pstart(ctx, sid, {"cmd": ["sh", "-c", "trap 'echo TERM; exit 3' TERM; while :; do sleep 0.2; done"]})
     time.sleep(0.8)
     code, b, _, ms = _http(ctx, "POST", f"/v1/sandboxes/{sid}/processes/{h}/signal", js={"signal": "TERM"})
@@ -278,7 +276,7 @@ def process_signals(ctx):
 def process_pty(ctx):
     """pty:true honours cols/rows at start, resize changes what the program sees, stdin reaches it,
     and ^C (\\x03) interrupts the foreground program the way a terminal does."""
-    sid = _proc_box(ctx)
+    sid = _box(ctx)
     h = _pstart(ctx, sid, {"cmd": ["sh", "-c", "stty size; read x; stty size; echo got:$x; sleep 300; echo after-int"],
                            "pty": True, "cols": 100, "rows": 30})
     g.until(lambda: "30 100" in _plogs(ctx, sid, h)["stdout"], 10, 0.3, "initial stty size 30 100")
@@ -291,11 +289,17 @@ def process_pty(ctx):
     if "got:hello" not in _plogs(ctx, sid, h)["stdout"]:
         raise Fail(f"pty stdin not echoed back: {_plogs(ctx, sid, h)['stdout'][-120:]!r}")
     _http(ctx, "POST", f"/v1/sandboxes/{sid}/processes/{h}/stdin", js={"data": "\x03"})
-    p = _pget(ctx, sid, h, wait_ms=8000)
-    if p["running"]:
-        raise Fail("^C on the pty did not interrupt the foreground sleep")
+    broken = []
+    if _pget(ctx, sid, h, wait_ms=5000)["running"]:
+        broken.append("^C on the pty did not interrupt the foreground sleep")
     code, b, _, _ = _http(ctx, "POST", f"/v1/sandboxes/{sid}/processes/{h}/resize", js={"cols": 0, "rows": 0})
     _refused(code, b, 400, "resize to 0x0")
+    h3 = _pstart(ctx, sid, {"cmd": ["sleep", "300"]})
+    _http(ctx, "POST", f"/v1/sandboxes/{sid}/processes/{h3}/signal", js={"signal": "INT"})
+    if _pget(ctx, sid, h3, wait_ms=5000)["running"]:
+        broken.append("signal INT did not end sleep (SIGINT is ignored in the guest's processes)")
+    out, _, _ = ctx.exec(sid, "grep SigIgn /proc/self/status", check_rc=False)
+    ctx.metric("exec_sigign", out.strip())
     h2 = _pstart(ctx, sid, {"cmd": ["sh", "-c", "read x; echo $x"], "pty": False})
     code, b, _, _ = _http(ctx, "POST", f"/v1/sandboxes/{sid}/processes/{h2}/stdin", js={"data": "closed-test", "close": True})
     if code != 200 or (_j(b) or {}).get("closed") is not True:
@@ -303,13 +307,15 @@ def process_pty(ctx):
     p = _pget(ctx, sid, h2, wait_ms=5000)
     if p["running"] or "closed-test" not in _plogs(ctx, sid, h2)["stdout"]:
         raise Fail("closing stdin did not deliver EOF to read")
+    if broken:
+        raise Fail("; ".join(broken) + f" [exec {out.strip()}]")
 
 
 @check("process.deep.output_volume_pagination", "exec")
 def process_volume(ctx):
     """A process writing 4 MiB of stdout: paginating /logs by offset+limit reassembles it exactly,
     or the gap is accounted for in stdout_dropped (never silently lost); timed."""
-    sid = _proc_box(ctx)
+    sid = _box(ctx)
     n = 4 * 1024 * 1024
     h = _pstart(ctx, sid, {"cmd": ["sh", "-c", f"head -c {n} /dev/zero | tr '\\0' 'x'; echo; echo done >&2"]})
     p = _pget(ctx, sid, h, wait_ms=30000)
@@ -339,7 +345,7 @@ def process_volume(ctx):
 def process_concurrent(ctx):
     """10 processes started at once get distinct handles and their own output; a background HTTP
     server process keeps running across execs and shows up in the toolbox port list."""
-    sid = _proc_box(ctx)
+    sid = _box(ctx)
     handles = g.parallel(10, lambda i: _pstart(ctx, sid, {"cmd": ["sh", "-c", f"echo n{i}"]}))
     if len(set(handles)) != 10:
         raise Fail(f"10 concurrent starts gave {len(set(handles))} distinct handles")
@@ -371,7 +377,7 @@ def process_stop_start(ctx):
     """docs/processes.md: stopping ends managed processes. While stopped, exec and /processes answer
     409 sandbox_not_running; after start the old handle is gone or not running (never a 500) and
     new processes work."""
-    sid = _proc_box(ctx)
+    sid = _box(ctx)
     h = _pstart(ctx, sid, {"cmd": ["sleep", "600"]})
     g.stop(ctx, sid)
     code, _, _, raw = _exec(ctx, sid, {"cmd": "true"})
@@ -479,7 +485,7 @@ def _ws_read_until(sock, rest, needle: bytes, timeout):
 def terminal_ws(ctx):
     """GET /terminal upgrades with a Bearer key (and with ?token=), runs what is typed and streams
     the output back; a plain GET is 426; no key is 401; an unknown sandbox is 404."""
-    sid, _ = ctx.create()
+    sid = _box(ctx)
     t0 = time.perf_counter()
     status, sock, rest = _ws_connect(ctx, f"/v1/sandboxes/{sid}/terminal", {"Authorization": f"Bearer {ctx.t.key}"})
     if status != 101:
@@ -528,8 +534,8 @@ def terminal_ws(ctx):
 def toolbox_execute(ctx):
     """process/execute: {exitCode, result, artifacts.stdout}, cwd, env and envs, timeout (seconds)
     honoured; code-run python and bash with argv; bad bodies 400 — same answers on both surfaces."""
-    sid, _ = ctx.create()
-    answers = {}
+    sid = _box(ctx)
+    answers, broken = {}, []
     for name, T in _surfaces(sid):
         code, b, _, ms = _http(ctx, "POST", f"{T}/process/execute",
                                js={"command": "echo $FOO; pwd; echo err >&2; exit 3", "cwd": "/tmp", "env": {"FOO": "z y"}, "timeout": 10})
@@ -558,16 +564,21 @@ def toolbox_execute(ctx):
         code, b, _, _ = _http(ctx, "POST", f"{T}/process/code-run", js={"code": "raise SystemExit(4)", "language": "python"})
         if (_j(b) or {}).get("exitCode") != 4:
             raise Fail(f"{name} code-run exit code -> {b[:120]!r}")
-        code, b, _, _ = _http(ctx, "POST", f"{T}/process/execute", js={"cwd": "/tmp"})
-        _refused(code, b, 400, f"{name} execute without a command")
-        code, b, _, _ = _http(ctx, "POST", f"{T}/process/code-run", js={"language": "python"})
-        _refused(code, b, 400, f"{name} code-run without code")
+        for path, body, what in ((f"{T}/process/execute", {"cwd": "/tmp"}, "execute without a command"),
+                                 (f"{T}/process/code-run", {"language": "python"}, "code-run without code")):
+            code, b, _, _ = _http(ctx, "POST", path, js=body)
+            try:
+                _refused(code, b, 400, f"{name} {what}")
+            except Fail as e:
+                broken.append(str(e)[:160])
         code, b, _, _ = _http(ctx, "POST", f"{T}/process/code-run", js={"code": "x", "language": "cobol-77"})
         if code >= 500 or code == 0:
             raise Fail(f"{name} code-run unknown language -> HTTP {code}: {b[:120]!r}")
         answers[name] = j["result"]
     if answers["toolbox"] != answers["daytona"]:
         raise Fail(f"execute differs between surfaces: {answers}")
+    if broken:
+        raise Fail(" | ".join(broken))
 
 
 @check("toolbox.process.sessions", "exec")
@@ -575,7 +586,7 @@ def toolbox_sessions(ctx):
     """Sessions keep shell state between commands (export, cd); sync exec returns output+exitCode,
     async exec is pollable to an exitCode with logs; list/get/delete; duplicate id 409, bad id 400,
     unknown session/command 404 — on both surfaces."""
-    sid = _proc_box(ctx)
+    sid = _box(ctx)
     for name, T in _surfaces(sid):
         sess = f"giga-{name}-{uuid.uuid4().hex[:6]}"
         code, b, _, ms = _http(ctx, "POST", f"{T}/process/session", js={"sessionId": sess})
@@ -593,7 +604,7 @@ def toolbox_sessions(ctx):
         j = _j(b) or {}
         if code != 200 or j.get("output") != "one\n" or j.get("exitCode") != 0 or not j.get("cmdId"):
             raise Fail(f"{name} sync session exec -> HTTP {code}: {b[:160]!r}")
-        code, b, _, _ = _http(ctx, "POST", f"{T}/process/session/{sess}/exec", js={"command": "echo $Q $(pwd); sleep 1; echo two; exit 5", "runAsync": True})
+        code, b, _, _ = _http(ctx, "POST", f"{T}/process/session/{sess}/exec", js={"command": "echo $Q $(pwd); sleep 1; echo two; (exit 5)", "runAsync": True})
         cid = (_j(b) or {}).get("cmdId")
         if code != 200 or not cid:
             raise Fail(f"{name} async session exec -> HTTP {code}: {b[:160]!r}")
@@ -630,7 +641,7 @@ def toolbox_sessions(ctx):
 def toolbox_info(ctx):
     """user-home-dir, work-dir, version, system/metrics (cpuCount and memTotal match the sandbox's
     shape), port listing, port in-use validation, toolbox-proxy-url — both surfaces."""
-    sid, _ = ctx.create()
+    sid = _box(ctx)
     cpu, ram, disk = ctx.t.shape
     for name, T in _surfaces(sid):
         for route, field in (("user-home-dir", "dir"), ("work-dir", "dir"), ("version", "version")):
@@ -640,8 +651,10 @@ def toolbox_info(ctx):
                 raise Fail(f"{name} {route} -> HTTP {code}: {b[:120]!r}")
         if _j(_http(ctx, "GET", f"{T}/user-home-dir")[1])["dir"] != "/root":
             raise Fail(f"{name} user-home-dir is not /root")
-        code, b, _, _ = _http(ctx, "GET", f"{T}/system/metrics")
-        m = _j(b)
+        t0 = time.perf_counter()
+        m = g.until(lambda: (lambda j: j if isinstance(j, dict) and isinstance(j.get("memUsed"), int) else None)(
+            _j(_http(ctx, "GET", f"{T}/system/metrics")[1])), 60, 2, f"{name} system/metrics with memUsed")
+        ctx.time(f"{name}_metrics_first_sample", (time.perf_counter() - t0) * 1000)
         _fields(m, {"timestamp": str, "timestampUnix": int, "cpuCount": int, "memTotal": int, "memUsed": int,
                     "diskTotal": int, "diskUsed": int}, f"{name} system/metrics")
         if m["cpuCount"] != cpu or abs(m["memTotal"] - ram * 1024 * 1024) > ram * 1024 * 1024 * 0.15 or m["memUsed"] > m["memTotal"]:

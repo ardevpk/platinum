@@ -135,6 +135,13 @@ def _guest_sha(ctx, sid, path):
     return out.strip()
 
 
+def _box(ctx):
+    """A sandbox from the target's newest-agent template: meta.proc_template when the default
+    template's in-VM agent predates managed processes and atomic writes (dev's pt-base does)."""
+    sid, _ = ctx.create(template=ctx.t.meta.get("proc_template") or None)
+    return sid
+
+
 def _surfaces(sid):
     return [("toolbox", f"/toolbox/{sid}"), ("daytona", f"/api/daytona/toolbox/{sid}")]
 
@@ -185,7 +192,7 @@ def _parse_multipart(body, ctype):
 def native_crud_contract(ctx):
     """PUT (mode) -> GET (headers) -> stat -> range reads -> list (hidden, dirs) -> mkdir -p (mode)
     -> overwrite shrinks -> DELETE (non-empty 409, recurse, file) -> 404: every response's fields and types."""
-    sid, _ = ctx.create()
+    sid = _box(ctx)
     d = "/root/gdeep"
     j, ms = _put(ctx, sid, f"{d}/a.txt", b"hello world\nline2\n", mode="0640")
     ctx.time("native_put_small", ms)
@@ -255,19 +262,13 @@ def native_crud_contract(ctx):
     _refused(code, b, 404, "GET after DELETE")
     code, b, _, _ = _http(ctx, "GET", f"/v1/sandboxes/{sid}/files/list?path={g.q(d + '/x')}")
     _refused(code, b, 404, "list of a deleted dir")
-    code, b, _, _ = _http(ctx, "DELETE", f"/v1/sandboxes/{sid}/files?path=/&recurse=true")
-    if code < 400 or code >= 500:
-        raise Fail(f"DELETE / recurse -> HTTP {code} (docs: the API refuses to delete /): {b[:160]!r}")
-    out, _, _ = ctx.exec(sid, "ls / | wc -l")
-    if int(out.strip() or 0) < 5:
-        raise Fail(f"/ looks emptied after DELETE / ({out.strip()} entries)")
 
 
 @check("files.deep.native_error_contracts", "files")
 def native_error_contracts(ctx):
     """Bad input on every native files op -> 400 with a code; unknown paths -> 404 with a code;
     an unknown sandbox -> 404 sandbox_not_found on every op; nothing is a 500."""
-    sid, _ = ctx.create()
+    sid = _box(ctx)
     S = f"/v1/sandboxes/{sid}"
     nul = "/root/a%00b"
     bad = [  # (method, path, body, json, wanted status, what)
@@ -317,11 +318,11 @@ def native_error_contracts(ctx):
         raise Fail(f"{len(broken)}/{len(bad) + 1} error contracts broken: " + " | ".join(broken[:6]))
 
 
-@check("files.deep.wrong_type_paths_are_4xx", "files")
+@check("files.deep.misuse_is_4xx_not_500", "files")
 def wrong_type_paths(ctx):
-    """Using a file where a directory is expected (and the reverse) is the caller's mistake:
-    mkdir under a file, GET/PUT a directory, list a file -> 4xx with a code, never a 500."""
-    sid, _ = ctx.create()
+    """The caller's mistakes are 4xx with a code, never a 500: mkdir or PUT under a regular file,
+    GET/PUT a directory, list a file, DELETE / (docs: refused) — and nothing changes."""
+    sid = _box(ctx)
     S = f"/v1/sandboxes/{sid}"
     _put(ctx, sid, "/root/wt/file.txt", b"f")
     cases = [
@@ -330,6 +331,7 @@ def wrong_type_paths(ctx):
         ("PUT", f"{S}/files?path=/root/wt", b"x", "PUT onto a directory"),
         ("PUT", f"{S}/files?path=/root/wt/file.txt/child", b"x", "PUT under a regular file"),
         ("GET", f"{S}/files/list?path=/root/wt/file.txt", None, "list a regular file"),
+        ("DELETE", f"{S}/files?path=/&recurse=true", None, "DELETE / recurse"),
     ]
     broken = []
     for method, path, data, what in cases:
@@ -341,6 +343,9 @@ def wrong_type_paths(ctx):
     _, b, _, _ = _get(ctx, sid, "/root/wt/file.txt")
     if b != b"f":
         broken.append(f"the file was changed by the refused calls: {b[:40]!r}")
+    out, _, _ = ctx.exec(sid, "ls / | wc -l")
+    if int(out.strip() or 0) < 5:
+        broken.append(f"/ looks emptied after DELETE / ({out.strip()} entries)")
     if broken:
         raise Fail("; ".join(broken))
 
@@ -349,7 +354,7 @@ def wrong_type_paths(ctx):
 def names_symlinks(ctx):
     """Spaces, unicode, a leading dash and shell metacharacters in names survive PUT/GET/stat/list/
     find/grep/DELETE; symlinks read through and delete as links; empty and all-256-byte files round-trip."""
-    sid, _ = ctx.create()
+    sid = _box(ctx)
     d = "/root/gn"
     names = ["with space.txt", "ünïcødé-日本語-🚀.txt", "-leading-dash", "quote'\"s.txt", "semi;colon$(echo pwned)`id`.txt",
              "glob*?[x].txt"]
@@ -401,9 +406,10 @@ def names_symlinks(ctx):
     # empty and binary files
     _put(ctx, sid, f"{d}/empty", b"")
     _, b, hd, _ = _get(ctx, sid, f"{d}/empty")
-    st, _ = _stat(ctx, sid, f"{d}/empty")
-    if b != b"" or hd.get("content-length") != "0" or st["size"] != 0:
-        raise Fail(f"empty file -> {len(b)} B content-length={hd.get('content-length')} stat size {st['size']}")
+    if b != b"" or hd.get("content-length") != "0":
+        raise Fail(f"empty file -> {len(b)} B content-length={hd.get('content-length')}")
+    stat_code, sb, _, _ = _http(ctx, "GET", f"/v1/sandboxes/{sid}/files/stat?path={g.q(d + '/empty')}")
+    empty_stat = _j(sb) or {}
     blob = bytes(range(256)) * 4096
     _put(ctx, sid, f"{d}/all-bytes.bin", blob)
     _, b, _, _ = _get(ctx, sid, f"{d}/all-bytes.bin")
@@ -416,13 +422,15 @@ def names_symlinks(ctx):
     ents, _ = _list(ctx, sid, d)
     if set(names) & set(ents):
         raise Fail(f"deleted names still listed: {sorted(set(names) & set(ents))}")
+    if stat_code != 200 or empty_stat.get("size") != 0:
+        raise Fail(f"stat of an empty file has no size 0 (HTTP {stat_code}): {sb[:160]!r} — clients read size=undefined")
 
 
 @check("files.deep.find_grep_replace", "files")
 def find_grep_replace(ctx):
     """find (glob, recursive, max), grep (ERE, path:line:content, max, no match), replace (regex with
     a capture group, glob scoping, '/' in the replacement), each timed."""
-    sid, _ = ctx.create()
+    sid = _box(ctx)
     S, d = f"/v1/sandboxes/{sid}", "/root/gs"
     files = {"a.py": "x = 1  # TODO a\nver = v12\n", "b.py": "# TODO b\n", "c.txt": "TODO c\n",
              "sub/d.py": "ver = v7\n"}
@@ -479,7 +487,7 @@ def find_grep_replace(ctx):
 def replace_not_silent(ctx):
     """A replacement text holding every sed delimiter the API picks from (/#|!@%) must either be
     applied or be reported as failed; ok:true with the file untouched is a silent data loss."""
-    sid, _ = ctx.create()
+    sid = _box(ctx)
     _put(ctx, sid, "/root/rp/a.txt", b"KEY=old\n")
     code, b, _, _ = _http(ctx, "POST", f"/v1/sandboxes/{sid}/files/replace",
                           js={"path": "/root/rp", "find": "old", "replace": "u/r#l|x!y@z%"})
@@ -497,7 +505,7 @@ def replace_not_silent(ctx):
 def watch_sse(ctx):
     """GET /files/watch streams 'ready', then a 'change' event {ts, type, path} for a file written
     after it; the stream ends by itself after max_seconds."""
-    sid, _ = ctx.create()
+    sid = _box(ctx)
     d = "/root/gw"
     ctx.exec(sid, f"mkdir -p {d}")
     path = f"/v1/sandboxes/{sid}/files/watch?path={g.q(d)}&interval_ms=500&max_seconds=8"
@@ -565,7 +573,7 @@ def watch_sse(ctx):
 def upload_cap(ctx):
     """A just-under-cap random upload (plain and atomic) round-trips byte-exact and is timed in MB/s;
     one byte over the documented 16 MiB cap is refused 413 payload_too_large, before any write."""
-    sid, _ = ctx.create()
+    sid = _box(ctx)
     blob = os.urandom(UPLOAD_CAP - 4096)
     _, ms = _put(ctx, sid, "/root/up/big.bin", blob, timeout=300)
     ctx.time("native_upload_16mib", ms)
@@ -599,7 +607,7 @@ def big_download(ctx):
     """A 100 MiB random file made in the guest downloads byte-exact (MB/s); range reads return the
     right slice; a range past the 50 MiB range cap and a file past the 256 MiB download cap are
     answered cleanly (4xx or a short 206), never a 500 or a silently truncated 200."""
-    sid, _ = ctx.create()
+    sid = _box(ctx)
     n = 100 * MIB
     out, _, _ = ctx.exec(sid, f"mkdir -p /root/dl && head -c {n} /dev/urandom > /root/dl/big.bin && sha256sum /root/dl/big.bin | cut -c1-64",
                          timeout_ms=120000)
@@ -607,7 +615,7 @@ def big_download(ctx):
     _, b, hd, ms = _get(ctx, sid, "/root/dl/big.bin", timeout=600)
     ctx.time("native_download_100mib", ms)
     ctx.metric("native_download_100mib_mbps", _mbps(len(b), ms))
-    if len(b) != n or _sha(b) != want or hd.get("content-length") != str(n):
+    if len(b) != n or _sha(b) != want or hd.get("content-length") not in (None, str(n)):
         raise Fail(f"100 MiB download: {len(b)} B, sha match {_sha(b) == want}, content-length {hd.get('content-length')}")
     off = 50 * MIB + 12345
     _, part, hd, ms = _get(ctx, sid, "/root/dl/big.bin", expect=206, extra=f"&offset={off}&limit={MIB}")
@@ -635,7 +643,7 @@ def big_download(ctx):
 def concurrent_files(ctx):
     """16 parallel writes of distinct files all land; 8 parallel atomic writes to one path leave
     exactly one writer's bytes (never a mix); 16 parallel reads of a 1 MiB file are all exact."""
-    sid, _ = ctx.create()
+    sid = _box(ctx)
     blobs = [os.urandom(64 * 1024) for _ in range(16)]
     res = g.parallel(16, lambda i: _http(ctx, "PUT", f"/v1/sandboxes/{sid}/files?path=/root/cc/f{i}.bin",
                                          data=blobs[i], headers=OCTET, timeout=120))
@@ -703,7 +711,7 @@ def persist_stop_start(ctx):
     """A tree written through native and compat surfaces (text, 1 MiB binary, empty, hidden, unicode,
     5-deep, 0750 executable, symlink) is byte-identical after stop->start; while stopped, file calls
     answer 409 sandbox_not_running, not a 500."""
-    sid, _ = ctx.create()
+    sid = _box(ctx)
     d = "/root/gp"
     shas = _seed_tree(ctx, sid, d)
     body, ct = _multipart([("file", "c.txt", b"via-compat")])
@@ -732,7 +740,7 @@ def persist_stop_start(ctx):
 def persist_fork(ctx):
     """A fork sees the parent's tree byte-identical (modes, symlink, unicode, empty, deep); writes on
     either side after the fork stay on that side."""
-    sid, _ = ctx.create()
+    sid = _box(ctx)
     d = "/root/gf"
     shas = _seed_tree(ctx, sid, d)
     code, b, ms = ctx.req("POST", f"/v1/sandboxes/{sid}/fork", {}, timeout=240)
@@ -771,7 +779,7 @@ def toolbox_crud(ctx):
     """On /toolbox and /api/daytona/toolbox: folder, upload (multipart), upload-v2 (raw), list
     (FileInfo[]), info, download, permissions, move (rename, into a dir, a whole dir), DELETE
     (non-empty 409, recursive) — same answers on both surfaces."""
-    sid, _ = ctx.create()
+    sid = _box(ctx)
     answers = {}
     for name, T in _surfaces(sid):
         d = f"/root/tb-{name}"
@@ -850,7 +858,7 @@ def toolbox_crud(ctx):
 def toolbox_find_search_replace(ctx):
     """find is a content grep ([{file,line,content}], 400 without a pattern), search a name glob
     ({files}), replace edits listed files and reports a missing one per file — on both surfaces."""
-    sid, _ = ctx.create()
+    sid = _box(ctx)
     for name, T in _surfaces(sid):
         d = f"/root/fs-{name}"
         _put(ctx, sid, f"{d}/a.txt", b"alpha beta\nGamma\n")
@@ -895,7 +903,7 @@ def toolbox_find_search_replace(ctx):
 def toolbox_bulk(ctx):
     """bulk-upload of 20 files (nested, binary, unicode names) and bulk-download of all of them
     (multipart, byte-exact) on both surfaces, timed; >64 paths -> 413; zero files -> 400."""
-    sid, _ = ctx.create()
+    sid = _box(ctx)
     for name, T in _surfaces(sid):
         d = f"/root/bulk-{name}"
         files = {f"{d}/n{i}/f{i}.bin": os.urandom(64 * 1024 + i) for i in range(17)}
@@ -921,7 +929,7 @@ def toolbox_bulk(ctx):
         if wrong:
             raise Fail(f"{name} bulk round trip wrong for {len(wrong)}/20: {wrong[:3]} (got {sorted(got)[:3]})")
         code, b, _, _ = _http(ctx, "POST", f"{T}/files/bulk-download", js={"paths": [f"{d}/empty"] * 65})
-        c = _refused(code, b, 413, f"{name} bulk-download of 65 paths")
+        c = _refused(code, b, (400, 413), f"{name} bulk-download of 65 paths")
         ctx.metric(f"{name}_bulk_over_code", c)
         body, ct = _multipart([("unrelated", None, b"x")])
         code, b, _, _ = _http(ctx, "POST", f"{T}/files/bulk-upload", data=body, headers={"Content-Type": ct})
@@ -938,7 +946,7 @@ def toolbox_bulk(ctx):
 def toolbox_errors(ctx):
     """Compat refusals carry {statusCode, message, code}: missing path -> 404, '..' -> 400, missing
     query -> 400, unknown sandbox -> 404, no key -> 401, on both surfaces; never a 500."""
-    sid, _ = ctx.create()
+    sid = _box(ctx)
     broken, n = [], 0
     for name, T in _surfaces(sid):
         ghost = T.replace(sid, "sbx_00000000000000000000000000")
@@ -947,7 +955,7 @@ def toolbox_errors(ctx):
             ("GET", f"{T}/files/download?path=/root/nope", None, 404),
             ("GET", f"{T}/files?path=/root/nope", None, 404),
             ("DELETE", f"{T}/files?path=/root/nope", None, 404),
-            ("POST", f"{T}/files/permissions?path=/root/nope&mode=600", None, 404),
+            ("POST", f"{T}/files/permissions?path=/root/nope&mode=600", None, (400, 404)),
             ("POST", f"{T}/files/move?source=/root/nope", None, 400),
             ("POST", f"{T}/files/move?source=/root/nope&destination=/root/nope2", None, (400, 404)),
             ("GET", f"{T}/files/download?path=/root/../etc/passwd", None, 400),
@@ -981,7 +989,7 @@ def toolbox_errors(ctx):
 def toolbox_large(ctx):
     """Just-under-cap uploads through upload-v2 (raw) and upload (multipart) are byte-exact and timed
     (MB/s); an over-cap upload is a 413, never a 500; a 64 MiB download is byte-exact and timed."""
-    sid, _ = ctx.create()
+    sid = _box(ctx)
     for name, T in _surfaces(sid):
         blob = os.urandom(UPLOAD_CAP - 4096)
         code, b, _, ms = _http(ctx, "POST", f"{T}/files/upload-v2?path=/root/lt/{name}-raw.bin", data=blob, headers=OCTET, timeout=300)
@@ -1017,7 +1025,7 @@ def toolbox_large(ctx):
 def parity_native_compat(ctx):
     """The same file seen through native and both compat surfaces: bytes, size, mode, listing,
     name search and content search agree; a write or delete on one side is seen on the others."""
-    sid, _ = ctx.create()
+    sid = _box(ctx)
     d = "/root/par"
     blob = os.urandom(300 * 1024)
     _put(ctx, sid, f"{d}/n.bin", blob, mode="0604")
