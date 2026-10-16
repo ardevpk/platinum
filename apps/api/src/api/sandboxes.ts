@@ -5399,7 +5399,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (path.split('/').includes('..')) return c.json({ error: 'path contains .. segment' }, 400);
     const r = await statFile(sbx.id, path);
     if (!r.ok) return c.json({ error: r.error }, 404);
-    return c.json(r);
+    // The agent's reply drops zero-valued fields (Go omitempty), so an empty
+    // file came back with no `size` and SDKs read undefined/NaN (giga
+    // files.deep.stat_empty_file_has_size). Absent means zero for all four.
+    return c.json({ ...r, size: r.size ?? 0, mode: r.mode ?? 0, is_dir: r.is_dir ?? false, mtime: r.mtime ?? 0 });
   })
   .get('/:id/files/list', async (c) => {
     const sbx = await loadRunning(c);
