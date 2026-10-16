@@ -97,6 +97,25 @@ def on_all_hosts(ctx, cmd, timeout=120):
     return out
 
 
+def refs_acked(ctx, sid, timeout=90):
+    """'ok' once the CP's row carries snapshot refs for the latest stop (what prod's evictor
+    requires), 'unacked' after timeout. Without a CP shell (no DB access), 'ok' as before."""
+    import chaos
+    from core import Skip
+    end = time.time() + timeout
+    while True:
+        try:
+            rows = chaos.db(ctx, "SELECT (snap_refs_uploaded_at IS NOT NULL AND stopped_at IS NOT NULL "
+                                 f"AND snap_refs_uploaded_at >= stopped_at) FROM sandboxes WHERE id = '{sid}'")
+        except Skip:
+            return "ok"
+        if rows and rows[0][0] == "t":
+            return "ok"
+        if time.time() >= end:
+            return "unacked"
+        time.sleep(1)
+
+
 class SnapWatcher:
     """Follows every host's agent journal for 'snap → S3' lines, so the stopper can evict a
     stop snapshot the moment it is published without polling the journal per box."""
@@ -400,6 +419,12 @@ class Pool:
         row = {"op": "stop", "code": code, "ok": True, "ms": round(stop_ms, 1), "t": t0}
         if kind == "remote":
             st = self.snaps.wait(box.sid, t0, timeout=240) if self.snaps else "timeout"
+            if st == "ok":
+                # The upload line is not publication: the host still has to POST the refs to the
+                # CP, and that can fail (host↔CP cut, chaos f, 2026-10-16: the harness evicted, the
+                # CP had no refs, the next start cold-booted). Prod's evictor asks the CP, which
+                # only offers a stop once snap_refs_uploaded_at >= stopped_at. Do the same.
+                st = refs_acked(self.ctx, box.sid)
             row["publish_ms"] = round((time.time() - t0) * 1000 - stop_ms, 1)
             row["publish"] = st
             if st == "ok":
