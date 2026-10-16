@@ -945,6 +945,11 @@ def fragmentation(ctx):
                     org.sandboxes.append(b["id"])
                     org.delete(b["id"])
                 why = (b.get("code") or b.get("error")) if isinstance(b, dict) else None
+                msg = str(b.get("error") or "") if isinstance(b, dict) else ""
+                if code == 400 and ("plan" in msg or "limit" in msg or "exceeds" in msg):
+                    # beyond the org's per-sandbox limit: a validation answer, not a capacity verdict
+                    verdicts.append({"cpu": cpu, "ram_mb": ram, "predicted": predicted, "out_of_plan": True, "code": code, "why": msg[:120]})
+                    continue
                 verdicts.append({"cpu": cpu, "ram_mb": ram, "predicted": predicted, "admitted": admitted, "code": code, "why": why})
                 if code >= 500 and code not in (503,):
                     problems.append(f"{cpu}c/{ram}MB answered {code}")
@@ -955,6 +960,11 @@ def fragmentation(ctx):
                 elif not admitted and not why:
                     problems.append(f"{cpu}c/{ram}MB refused {code} without a code")
             ctx.metric("asks", verdicts)
+            judged = [v for v in verdicts if not v.get("out_of_plan")]
+            if len([v for v in judged if not v["predicted"]]) == 0:
+                ctx.note("no ask was predicted NOT to fit within the plan's limits: the refusal side was not exercised")
+            if len(judged) < 3:
+                problems.append(f"only {len(judged)} ask(s) inside the plan's limits: too few to judge /v1/capacity")
         finally:
             for org, sid, _c, _r in made:
                 org.delete(sid)
