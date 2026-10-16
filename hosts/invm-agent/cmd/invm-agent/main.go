@@ -742,26 +742,16 @@ func doPrepSnapshot(r req) resp {
 		// (tmpfs may have been freshly mounted).
 		_ = exec.Command("sh", "-c", "rm -rf /tmp/* /tmp/.[!.]* /var/tmp/* /var/tmp/.[!.]* 2>/dev/null").Run()
 	}
+	// Both fail the op when they could not remove what was asked: the host then
+	// refuses the snapshot rather than capture the secret (snapscrub.go).
 	if r.ClearSSHKeys {
-		_ = os.Truncate("/root/.ssh/authorized_keys", 0)
+		if err := clearSSHKeysOnDisk(scrubRoot); err != nil {
+			return resp{OK: false, Error: fmt.Sprintf("prep_snapshot clear_ssh_keys: %v", err)}
+		}
 	}
 	if len(r.ScrubEnv) > 0 {
-		// Filter /etc/environment in-place: drop any line whose KEY matches.
-		raw, err := os.ReadFile("/etc/environment")
-		if err == nil {
-			lines := strings.Split(string(raw), "\n")
-			drop := map[string]bool{}
-			for _, k := range r.ScrubEnv {
-				drop[k] = true
-			}
-			kept := make([]string, 0, len(lines))
-			for _, l := range lines {
-				if i := strings.IndexByte(l, '='); i > 0 && drop[l[:i]] {
-					continue
-				}
-				kept = append(kept, l)
-			}
-			_ = os.WriteFile("/etc/environment", []byte(strings.Join(kept, "\n")), 0644)
+		if err := scrubEnvOnDisk(scrubRoot, r.ScrubEnv); err != nil {
+			return resp{OK: false, Error: fmt.Sprintf("prep_snapshot scrub_env: %v", err)}
 		}
 	}
 
