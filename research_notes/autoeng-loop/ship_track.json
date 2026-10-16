@@ -354,5 +354,58 @@
    "re-derive exam weights (prod_weights.py --hours 24) once the fleet runs one build; mint exam-v6 when #1602's TTL ships (the mix flips local)",
    "then release the held train 3 (#1575 #1601 #1602 #1603 #1604 #1605) through a new release-prod rating + canary"
   ]
+ },
+ "1607": {
+  "note": "local resume reads a cold stop-snap image before the guest starts (sync warm, mincore-gated, 3 s budget)",
+  "metric": "restore",
+  "baseline": {
+   "host": "51.158.248.121",
+   "window": "3 h to 2026-10-16 11:10 UTC",
+   "resumes_lt_60s_after_stop": 131,
+   "guest_ready_lt_60s_p50_ms": 2354,
+   "p90_ms": 7874,
+   "mean_ms": 4022,
+   "guest_ready_all_mean_ms": 1716
+  },
+  "measure": "twin resume scenario (stop then start 1 s later); prod canary DiD prod_effect.py --metric restore, split by stop age (<60 s vs older); memWarmSync log lines"
+ },
+ "1606": {
+  "gate": "release",
+  "note": "gap A: VMM wedged on source (survivor) -> /start relocates via S3 or answers host_wedged_for_sandbox at once",
+  "measure": "/start >= 290 s per day (before 39/day, 38 from wedged VMMs, ~12.7k user-s); count of host_wedged_for_sandbox answers",
+  "baseline": {
+   "window": "24 h to 2026-10-16 ~10:00 UTC",
+   "starts_ge_290s": 39,
+   "from_wedged_vmm": 38
+  }
+ },
+ "1608": {
+  "gate": "release",
+  "note": "gap B: a start that waited past its CP deadline behind another op is refused as expired, not run",
+  "measure": "starts executed after their CP timeout per day (journal 'start refused as expired' vs resumes after the deadline); /start >= 290 s per day",
+  "baseline": {
+   "window": "24 h to 2026-10-16",
+   "late_executions": 1,
+   "example": ".125 resumed 23.5 min after its start, CP had failed it"
+  }
+ },
+ "1609": {
+  "gate": "release",
+  "metric": "restore",
+  "note": "native guest clock_set (invm-agent op) + sh -c fallback; was ~223 ms mean of guest_ready on every resume, up to 1 s behind",
+  "measure": "prod [resume-timing] stop_snapshot_resume phase_ms.guest_ready (canary DiD, metric restore) and clock-sync skew_us after resume; the native op reaches a guest only with templates built after the host roll"
+ },
+ "1610": {
+  "gate": "release",
+  "note": "expose: re-expose of an unchanged HTTP port skips the locked UPDATE; audit not awaited",
+  "baseline": {
+   "window": "2026-10-16 ~09-11 UTC",
+   "expose_p50_ms": 106,
+   "expose_p90_ms": 141,
+   "expose_per_hour": 12270,
+   "sandboxes": 260,
+   "median_gap_s": 5.0
+  },
+  "measure": "CP journal [req] POST /v1/sandboxes/*/expose p50 (before 106 ms); pg_stat_user_tables n_tup_upd on sandboxes per hour before/after"
  }
 }
