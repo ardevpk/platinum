@@ -32,7 +32,7 @@ function fail(c: any, e: unknown) {
 
 export const daytonaCompatRoute = new Hono<{ Variables: Vars }>();
 
-function toolboxBase(c: any): string {
+export function toolboxBase(c: any): string {
   const u = new URL(c.req.url);
   // This URL is handed to the vendor SDK, which fetches it from OUTSIDE — so it
   // must be the public, client-reachable URL. Behind a TLS-terminating proxy
