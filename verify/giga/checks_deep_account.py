@@ -18,9 +18,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import http.server
 import json
 import os
 import secrets as pysecrets
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -203,9 +205,9 @@ def sweep_webhooks(ctx):
             ctx.note(f"swept stale webhook {w['id']}")
 
 
-# ---- an HTTP receiver in a sandbox, public through the edge ----
+# ---- a webhook receiver: on the runner (meta.webhook_receiver) or in a sandbox behind the edge ----
 
-RECEIVER = r'''
+RECEIVER = r"""
 import base64, http.server, json, sys, time
 LOG = "/tmp/giga-hook.jsonl"
 class H(http.server.BaseHTTPRequestHandler):
@@ -228,43 +230,92 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 http.server.ThreadingHTTPServer(("0.0.0.0", int(sys.argv[1])), H).serve_forever()
-'''
+"""
+
+_RUNNER = {"srv": None, "url": None, "log": [], "lock": threading.Lock()}
 
 
-def receiver(ctx, port=8766):
-    """(sandbox id, public base URL) of a request logger reachable from the internet."""
-    sid, _ = ctx.create()
-    g.put_file(ctx, sid, "/root/giga_recv.py", RECEIVER.encode())
-    out, _, _ = ctx.exec(sid, f"command -v python3 >/dev/null 2>&1 || {{ echo NOPY; exit 0; }}; "
-                              f"setsid python3 /root/giga_recv.py {port} </dev/null >/tmp/giga-recv.out 2>&1 & sleep 1; echo READY",
-                         check_rc=False)
-    if "NOPY" in out:
-        raise Skip(f"template {ctx.t.template} has no python3 for the receiver")
-    code, b, ms = ctx.req("POST", f"/v1/sandboxes/{sid}/expose", {"port": port, "public": True})
-    url = (b or {}).get("url") if isinstance(b, dict) else None
-    if code not in (200, 201) or not url:
-        raise Fail(f"expose receiver -> {code}: {show(b)}")
-    if not g.resolvable(url):
-        raise Skip(f"preview host of {url[:60]} does not resolve from this runner")
-    probe = g.url_with_path(url, "probe")
-    g.until(lambda: g.raw(ctx, "GET", probe, auth=False, absolute=True, timeout=15)[0] == 200, 60, 1,
-            "the receiver answering through the edge")
-    return sid, url
+def _runner_receiver(cfg):
+    """One request logger per runner process (checks share it and filter by their own path
+    tag). cfg: {"url": "http://<public ip>", "ports": [80, 443]}. None if no port binds."""
+    with _RUNNER["lock"]:
+        if _RUNNER["srv"] is not None:
+            return _RUNNER["url"]
+        log = _RUNNER["log"]
+
+        class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def _h(self):
+                n = int(self.headers.get("content-length") or 0)
+                body = self.rfile.read(n) if n else b""
+                log.append({"t": time.time(), "m": self.command, "path": self.path,
+                            "h": {k.lower(): v for k, v in self.headers.items()}, "raw": body})
+                code = 500 if self.path.startswith("/fail") else 200
+                out = b"ok" if code == 200 else b"nope"
+                self.send_response(code)
+                self.send_header("content-type", "text/plain")
+                self.send_header("content-length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+            do_GET = do_POST = do_PUT = _h
+
+            def log_message(self, *a):
+                pass
+        for port in cfg.get("ports", [80]):
+            try:
+                srv = http.server.ThreadingHTTPServer(("0.0.0.0", int(port)), H)
+            except OSError:
+                continue
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            _RUNNER["srv"], _RUNNER["url"] = srv, f"{cfg['url'].rstrip('/')}:{port}"
+            return _RUNNER["url"]
+    return None
 
 
-def received(ctx, sid):
-    code, body = g.get_file(ctx, sid, "/tmp/giga-hook.jsonl", expect=None)
-    if code != 200:
-        return []
-    out = []
-    for line in body.decode("utf-8", "replace").splitlines():
-        try:
-            r = json.loads(line)
+class Receiver:
+    """Where webhook deliveries land. .url is public; .records() is every request so far,
+    each {t, m, path, h (lower-cased), raw (bytes)}."""
+
+    def __init__(self, ctx, port=8766):
+        self.ctx, self.sid = ctx, None
+        cfg = ctx.t.meta.get("webhook_receiver")
+        self.url = _runner_receiver(cfg) if cfg else None
+        if self.url:
+            return
+        sid, _ = ctx.create()
+        g.put_file(ctx, sid, "/root/giga_recv.py", RECEIVER.encode())
+        out, _, _ = ctx.exec(sid, f"command -v python3 >/dev/null 2>&1 || {{ echo NOPY; exit 0; }}; "
+                                  f"setsid python3 /root/giga_recv.py {port} </dev/null >/tmp/giga-recv.out 2>&1 & sleep 1; echo READY",
+                             check_rc=False)
+        if "NOPY" in out:
+            raise Skip(f"template {ctx.t.template} has no python3 for the receiver")
+        code, b, ms = ctx.req("POST", f"/v1/sandboxes/{sid}/expose", {"port": port, "public": True})
+        url = (b or {}).get("url") if isinstance(b, dict) else None
+        if code not in (200, 201) or not url:
+            raise Fail(f"expose receiver -> {code}: {show(b)}")
+        if not g.resolvable(url):
+            raise Skip(f"preview host of {url[:60]} does not resolve from this runner")
+        g.until(lambda: g.raw(ctx, "GET", g.url_with_path(url, "probe"), auth=False, absolute=True, timeout=15)[0] == 200,
+                60, 1, "the receiver sandbox answering through the edge")
+        self.sid, self.url = sid, url
+
+    def at(self, path):
+        return g.url_with_path(self.url, path)
+
+    def records(self):
+        if not self.sid:
+            return list(_RUNNER["log"])
+        code, body = g.get_file(self.ctx, self.sid, "/tmp/giga-hook.jsonl", expect=None)
+        out = []
+        for line in (body.decode("utf-8", "replace").splitlines() if code == 200 else []):
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
             r["raw"] = base64.b64decode(r.get("b64") or "")
             out.append(r)
-        except ValueError:
-            pass
-    return out
+        return out
 
 
 def sig_ok(rec, secret):
@@ -679,17 +730,52 @@ def secrets_lifecycle(ctx):
         refusal(code, d, 404, "GET an unknown secret", "not_found")
 
 
+ECHO_HOSTS = ("httpbin.org", "postman-echo.com")
+ECHO_PY = r"""
+import json, sys, urllib.error, urllib.request
+try:
+    r = urllib.request.urlopen(urllib.request.Request(sys.argv[1], headers={"User-Agent": "giga-eval"}), timeout=20)
+    print("STATUS", r.status); print(r.read().decode("utf-8", "replace")[:6000])
+except urllib.error.HTTPError as e:
+    print("STATUS", e.code); print(e.read().decode("utf-8", "replace")[:2000])
+except Exception as e:
+    print("ERR", type(e).__name__, str(e)[:300])
+"""
+
+
+def echo(ctx, sid, host):
+    """(raw guest output, status, request headers the echo service saw, lower-cased)."""
+    out, _, _ = ctx.exec(sid, f"python3 /root/giga_echo.py https://{host}/headers", check_rc=False, timeout_ms=60000)
+    first, _, rest = out.partition("\n")
+    status = int(first.split()[1]) if first.startswith("STATUS ") else None
+    try:
+        hdrs = {k.lower(): v for k, v in (json.loads(rest).get("headers") or {}).items()}
+    except (ValueError, AttributeError):
+        hdrs = {}
+    return out, status, hdrs
+
+
 @check("secrets.binding_injects_on_egress", "secrets", cost="heavy")
 def secrets_binding(ctx):
-    """Bind a secret to a sandbox: the guest never holds the value (not in env, not on
-    disk), yet a HTTPS request to the allowlisted host arrives carrying it in the named
-    header; rotation reaches the next request; it survives stop->start; unbinding stops it."""
+    """Bind a secret to a sandbox and call a public header-echo service from the guest:
+    the proxy sets x-giga-token on the allowlisted host (the echo shows the header), the
+    guest never sees the value (block mode refuses the echo; redact mode scrubs it; not in
+    env or on disk); rotation and stop->start keep it injected; unbinding removes it."""
     mutating(ctx)
     with Undo(ctx) as undo:
-        rid, url = receiver(ctx)
-        host = urllib.parse.urlparse(url).hostname
-        sec, value, _, _ = new_secret(ctx, undo, "bind", [host])
         cid, _ = ctx.create()
+        g.put_file(ctx, cid, "/root/giga_echo.py", ECHO_PY.encode())
+        host, ctl = None, ""
+        for h in ECHO_HOSTS:
+            ctl, st, hd = echo(ctx, cid, h)
+            if st == 200 and hd:
+                host = h
+                break
+        if not host:
+            raise Skip(f"guest egress to an echo service failed before any binding: {ctl.strip()[:160]}")
+        if "x-giga-token" in hd:
+            raise Fail("the echo service saw x-giga-token before any binding")
+        sec, value, _, _ = new_secret(ctx, undo, "bind", [host])
         code, bnd, ms = call(ctx, "POST", "/v1/secrets/bindings", {"sandbox_id": cid, "secret_id": sec, "alias": "GIGA_TOKEN"})
         if code == 403 and has_code(bnd) and bnd["code"] == "insufficient_scope":
             raise Skip("this key may not bind secrets (secrets:use / manager)")
@@ -704,47 +790,51 @@ def secrets_binding(ctx):
 
         def armed():
             c, b, _ = call(ctx, "GET", f"/v1/sandboxes/{cid}/secrets", record=False)
-            rows = (b or {}).get("secrets") or (b or {}).get("bindings") or (b if isinstance(b, list) else [])
-            return any(str(r.get("state") or r.get("status") or r.get("verdict")) == "armed" for r in rows if isinstance(r, dict)) or (c == 200 and not rows)
-        g.until(armed, 60, 1, "the binding armed")
+            return c == 200 and isinstance(b, dict) and b.get("state") == "armed" and b.get("leased_epoch") == b.get("epoch")
+        t0 = time.perf_counter()
+        g.until(armed, 60, 0.5, "the sandbox's secrets armed")
+        ctx.time("arm", (time.perf_counter() - t0) * 1000)
 
-        def probe(tag):
-            out, rc, _ = ctx.exec(cid, f"curl -sS -m 20 -o /dev/null -w '%{{http_code}}' https://{host}/inject/{tag} 2>&1 || "
-                                       f"python3 -c \"import urllib.request;print(urllib.request.urlopen('https://{host}/inject/{tag}',timeout=20).status)\"",
-                                  check_rc=False, timeout_ms=60000)
-            got = [r for r in received(ctx, rid) if r["path"].startswith(f"/inject/{tag}")]
-            return out.strip()[-120:], (got[-1]["h"].get("x-giga-token") if got else None), bool(got)
+        out, st, hd = echo(ctx, cid, host)
+        ctx.metric("block_mode_status", st)
+        if value in out:
+            raise Fail(f"on_echo=block: the guest read the secret value back from {host} (status {st})")
+        if st == 200 and "x-giga-token" in hd:
+            raise Fail(f"on_echo=block: {host} echoed x-giga-token and the guest got the response (status 200)")
 
-        status, hdr, arrived = probe("one")
-        if not arrived:
-            raise Fail(f"the guest's HTTPS request to the allowlisted host never reached it ({status})")
-        if hdr != value:
-            raise Fail(f"the allowlisted request arrived {'without' if hdr is None else 'with a wrong'} x-giga-token (guest saw {status})")
+        code, p, _ = call(ctx, "PATCH", f"/v1/secrets/{sec}", {"on_echo": "redact"})
+        expect(code, p, 200, "PATCH on_echo=redact")
+        g.until(armed, 60, 0.5, "re-armed after the routing change")
+
+        def injected(want=True):
+            o, st_, hd_ = echo(ctx, cid, host)
+            for v in _HIDE:
+                if v and v in o:
+                    raise Fail(f"on_echo=redact: a secret value reached the guest in {host}'s echo")
+            return ("x-giga-token" in hd_) == want and st_ == 200
+        g.until(injected, 45, 2, f"x-giga-token injected on requests to {host} (redacted in the echo)")
         env, _, _ = ctx.exec(cid, "env; cat /proc/1/environ 2>/dev/null | tr '\\0' '\\n'; grep -rIl --exclude-dir=proc --exclude-dir=sys "
-                                  f"-e '{value[:24]}' /etc /root /tmp /run 2>/dev/null | head -3", check_rc=False)
-        if value in env or value[:24] in env:
+                                  f"-e '{value[:24]}' /etc /root /tmp /run /var 2>/dev/null | head -3", check_rc=False)
+        if value[:24] in env:
             raise Fail("the secret value is visible inside the guest (env or a file)")
 
         new_value = hide("giga" + pysecrets.token_hex(24))
         code, r, _ = call(ctx, "POST", f"/v1/secrets/{sec}/versions", {"value": new_value})
         expect(code, r, (200, 201), "rotate a bound secret")
-        t0 = time.perf_counter()
-        g.until(lambda: probe(f"rot{int(time.time())}")[1] == new_value, 60, 2, "the rotated value on the next request")
-        ctx.time("rotation_propagation", (time.perf_counter() - t0) * 1000)
+        g.until(armed, 60, 0.5, "re-armed after rotation")
+        g.until(injected, 45, 2, "injection after rotation")
 
         g.stop(ctx, cid)
         g.start(ctx, cid)
-        status, hdr, arrived = probe("restart")
-        if hdr != new_value:
-            raise Fail(f"after stop->start the binding no longer injects (arrived={arrived}, status {status})")
+        g.until(armed, 90, 1, "armed after stop->start")
+        g.until(injected, 60, 2, "injection after stop->start")
 
         code, d, _ = call(ctx, "DELETE", f"/v1/secrets/bindings/{bid}")
         expect(code, d, (200, 204), "DELETE /v1/secrets/bindings/{id}")
         code, d, _ = call(ctx, "DELETE", f"/v1/secrets/bindings/{bid}")
         refusal(code, d, (404, 409), "unbind twice", None)
         t0 = time.perf_counter()
-        g.until(lambda: (lambda s: s[2] and s[1] is None)(probe(f"un{int(time.time())}")), 60, 2,
-                "requests without the header after unbind")
+        g.until(lambda: injected(want=False), 60, 2, "no x-giga-token after unbind")
         ctx.time("unbind_propagation", (time.perf_counter() - t0) * 1000)
         code, d, _ = call(ctx, "POST", "/v1/secrets/bindings", {"sandbox_id": "sbx_01GIGAGIGAGIGAGIGAGIGAGIGA", "secret_id": sec, "alias": "X"})
         refusal(code, d, 404, "bind to an unknown sandbox", None)
@@ -766,7 +856,7 @@ def new_webhook(ctx, undo, url, events, secret=None, key=None):
 
 @check("webhooks.signed_complete_and_filtered", "webhooks", cost="heavy")
 def webhooks_e2e(ctx):
-    """A receiver in a sandbox gets the ping and sandbox.created / state_updated(stopped) /
+    """A receiver (on the runner, or in a sandbox behind the edge) gets the ping and sandbox.created / state_updated(stopped) /
     deleted for a sandbox, each signed (HMAC over the raw body), in the documented
     envelope; the secret is shown once; a second hook PATCHed to ['sandbox.deleted'] gets
     only that event; deliveries record success; a deleted hook is 404 everywhere."""
@@ -774,15 +864,15 @@ def webhooks_e2e(ctx):
     with Undo(ctx) as undo:
         sweep_webhooks(ctx)
         me = whoami(ctx)
-        rid, url = receiver(ctx)
+        rcv = Receiver(ctx)
         secret = hide("giga-" + pysecrets.token_hex(16))
         tag = f"{TMP}-{ctx.run_id}"
-        w1, b, ms = new_webhook(ctx, undo, g.url_with_path(url, f"hook1/{tag}"),
+        w1, b, ms = new_webhook(ctx, undo, rcv.at(f"hook1/{tag}"),
                                 ["sandbox.created", "sandbox.state_updated", "sandbox.deleted"], secret)
         ctx.time("webhook_create", ms)
         if b.get("secret_returned_once") != secret:
             raise Fail("secret_returned_once is not the secret we sent")
-        w2, b2, _ = new_webhook(ctx, undo, g.url_with_path(url, f"hook2/{tag}"), ["template.state_updated"])
+        w2, b2, _ = new_webhook(ctx, undo, rcv.at(f"hook2/{tag}"), ["template.state_updated"])
         secret2 = b2.get("secret_returned_once") or ""
         if len(secret2) < 16:
             raise Fail("a webhook created without a secret did not get a generated one (>=16 chars)")
@@ -802,32 +892,32 @@ def webhooks_e2e(ctx):
         if not isinstance(pg.get("rows"), list) or len(pg["rows"]) != 1 or pg.get("total", 0) < 2 or pg.get("has_more") is not True:
             raise Fail(f"paginated list: {show(pg)}")
 
+        t0 = time.time()
         code, t, _ = call(ctx, "POST", f"/v1/webhooks/{w1}/test", {})
         expect(code, t, 202, "POST /v1/webhooks/{id}/test")
         dlv = t.get("delivery_id")
-        t0 = time.time()
-        ping = g.until(lambda: [r for r in received(ctx, rid) if r["path"].startswith("/hook1") and r["h"].get("x-pt-event") == "ping"],
+        ping = g.until(lambda: [r for r in rcv.records() if r["path"].startswith(f"/hook1/{tag}") and r["h"].get("x-pt-event") == "ping"],
                        30, 1, "the ping at the receiver")[0]
-        ctx.time("ping_delivery", (time.time() - t0) * 1000)
+        ctx.time("ping_delivery", (ping["t"] - t0) * 1000)
 
-        sid, _ = ctx.create()
         t_created = time.time()
+        sid, _ = ctx.create()
 
         def ev(path, event, pred=lambda d: True):
-            return [r for r in received(ctx, rid) if r["path"].startswith(path) and r["h"].get("x-pt-event") == event
+            return [r for r in rcv.records() if r["path"].startswith(f"{path}/{tag}") and r["h"].get("x-pt-event") == event
                     and (envelope(r) or {}).get("data", {}).get("sandbox_id") == sid and pred((envelope(r) or {}).get("data", {}))]
         created = g.until(lambda: ev("/hook1", "sandbox.created"), 60, 1, "sandbox.created at the receiver")
-        ctx.time("created_event_lag", (created[0]["t"] - t_created) * 1000)
-        g.stop(ctx, sid)
+        ctx.time("created_event_lag", (created[0]["t"] - t_created) * 1000)   # from the create call, not its return
         t_stop = time.time()
+        g.stop(ctx, sid)
         stopped = g.until(lambda: ev("/hook1", "sandbox.state_updated", lambda d: d.get("state") == "stopped"), 90, 1,
                           "sandbox.state_updated state=stopped")
-        ctx.time("stopped_event_lag", max(0.0, stopped[0]["t"] - t_stop) * 1000)
+        ctx.time("stopped_event_lag", (stopped[0]["t"] - t_stop) * 1000)
+        t_del = time.time()
         ctx.delete(sid)
         ctx.sandboxes.remove(sid)
-        t_del = time.time()
         deleted = g.until(lambda: ev("/hook1", "sandbox.deleted"), 60, 1, "sandbox.deleted at the receiver")
-        ctx.time("deleted_event_lag", max(0.0, deleted[0]["t"] - t_del) * 1000)
+        ctx.time("deleted_event_lag", (deleted[0]["t"] - t_del) * 1000)
         g.until(lambda: ev("/hook2", "sandbox.deleted"), 30, 1, "sandbox.deleted at the PATCHed hook")
         time.sleep(2)
 
@@ -843,7 +933,7 @@ def webhooks_e2e(ctx):
         missing = [f for f in ("sandbox_id", "host_id", "template", "cpu", "ram_mb", "disk_gb", "via") if f not in d]
         if missing or d.get("via") not in ("restore", "cold-boot"):
             raise Fail(f"sandbox.created data lacks {missing} or via={d.get('via')!r}")
-        for rec in [r for r in received(ctx, rid) if r["path"].startswith("/hook2")]:
+        for rec in [r for r in rcv.records() if r["path"].startswith(f"/hook2/{tag}")]:
             if not sig_ok(rec, secret2):
                 raise Fail("hook2's delivery does not verify with its generated secret")
             if rec["h"].get("x-pt-event") != "sandbox.deleted":
@@ -881,10 +971,10 @@ def webhooks_retry(ctx):
     row turns success; unknown delivery ids are 404."""
     mutating(ctx)
     with Undo(ctx) as undo:
-        rid, url = receiver(ctx)
+        rcv = Receiver(ctx)
         tag = f"{TMP}-{ctx.run_id}"
         secret = hide("giga-" + pysecrets.token_hex(16))
-        wid, _, _ = new_webhook(ctx, undo, g.url_with_path(url, f"fail/{tag}"), ["sandbox.deleted"], secret)
+        wid, _, _ = new_webhook(ctx, undo, rcv.at(f"fail/{tag}"), ["sandbox.deleted"], secret)
         code, t, _ = call(ctx, "POST", f"/v1/webhooks/{wid}/test", {})
         expect(code, t, 202, "POST test")
         dlv = t["delivery_id"]
@@ -900,17 +990,17 @@ def webhooks_retry(ctx):
         expect(code, b, 200, "GET deliveries ?status=failed")
         if not any(r.get("id") == dlv for r in b.get("rows", [])):
             raise Fail("?status=failed does not list the failed delivery")
-        if not [r for r in received(ctx, rid) if r["path"].startswith("/fail")]:
+        if not [r for r in rcv.records() if r["path"].startswith(f"/fail/{tag}")]:
             raise Fail("the receiver never saw the first (failing) attempt")
 
-        code, p, _ = call(ctx, "PATCH", f"/v1/webhooks/{wid}", {"url": g.url_with_path(url, f"fixed/{tag}")})
+        code, p, _ = call(ctx, "PATCH", f"/v1/webhooks/{wid}", {"url": rcv.at(f"fixed/{tag}")})
         expect(code, p, 200, "PATCH url")
         t0 = time.time()
         code, r, _ = call(ctx, "POST", f"/v1/webhooks/{wid}/deliveries/{dlv}/retry", {})
         expect(code, r, 200, "POST deliveries/{id}/retry")
         if r.get("status") != "failed" or not r.get("next_retry_at"):
             raise Fail(f"retry response: {show(r)}")
-        got = g.until(lambda: [x for x in received(ctx, rid) if x["path"].startswith("/fixed")], 90, 2,
+        got = g.until(lambda: [x for x in rcv.records() if x["path"].startswith(f"/fixed/{tag}")], 90, 2,
                       "the retried delivery at the fixed URL")
         ctx.time("manual_retry_redelivery", (got[0]["t"] - t0) * 1000)
         if not sig_ok(got[0], secret):
@@ -1253,6 +1343,39 @@ def platform_reads(ctx):
     code, am, _ = call(ctx, "GET", "/v1/auth/me")
     if (am.get("features") or {}).get("gpuEnabled") is False and any(r.get("gpuAvailable") for r in rg) and not gp.get("gpuTotal"):
         raise Fail("a region advertises gpuAvailable while /v1/gpu/capacity reports none")
+
+
+@check("account.capacity_predicts_placement", "account")
+def capacity_predicts_placement(ctx):
+    """When /v1/capacity says one host still fits this shape (maxOneHost >= cpu and RAM),
+    a create of that shape is not refused for capacity. Read before and after a refusal,
+    so a concurrent fill cannot fake the contradiction."""
+    cpu, ram, _ = ctx.t.shape
+
+    def fits():
+        c, cp, _ = call(ctx, "GET", "/v1/capacity")
+        expect(c, cp, 200, "GET /v1/capacity")
+        return cp if (cp["cpu"]["maxOneHost"] >= cpu and cp["ramMb"]["maxOneHost"] >= ram) else None
+    before = fits()
+    if not before:
+        raise Skip("capacity reports no host fits the light shape right now")
+    body = {"template": ctx.t.template, "cpu": cpu, "ram_mb": ram, "disk_gb": ctx.t.shape[2],
+            "metadata": {"giga_run": ctx.run_id}}
+    code, b, ms = call(ctx, "POST", "/v1/sandboxes", body, timeout=180, retry=False)
+    if code in (200, 201, 202) and isinstance(b, dict) and b.get("id"):
+        ctx.sandboxes.append(b["id"])
+        ctx.created += 1
+        ctx.time("create_when_capacity_says_fits", ms)
+        return
+    after = fits()
+    if code == 503 and after:
+        why = sorted({h.get("reason") for h in (b or {}).get("excluded_hosts", []) if isinstance(h, dict)})
+        raise Fail(f"/v1/capacity says one host fits {cpu}c/{ram}MB (ramMb.maxOneHost {before['ramMb']['maxOneHost']} before, "
+                   f"{after['ramMb']['maxOneHost']} after) but create was refused 503 {show((b or {}).get('code'))} "
+                   f"(hosts excluded for {why}): capacity ignores the scheduler's allocation ratio")
+    if code >= 500 or code == 0:
+        raise Skip(f"create -> {code} and capacity changed meanwhile")
+    raise Fail(f"create {cpu}c/{ram}MB -> {code}: {show(b)}")
 
 
 @check("audit.records_account_actions", "account")
