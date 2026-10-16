@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import concurrent.futures as cf
 import json
+import math
 import os
 import random
 import subprocess
@@ -322,10 +323,13 @@ class Pool:
             return sum(1 for b in self.boxes if b.state == "running")
 
     # -- the stopper: keeps `target` boxes stopped and ready (remote_fraction of them evicted)
-    def start_stopper(self, target_local, target_remote, min_running=None):
+    def start_stopper(self, target_local, target_remote, min_running=None, parallel=None):
         """Keep target_local + target_remote boxes stopped and ready, but never stop a box when
-        only min_running (default: the pool minus the reserve, at least 4) are running."""
+        only min_running (default: the pool minus the reserve, at least 4) are running. Stops run
+        `parallel` at a time (default: the reserve / 1.5, at least 4): a remote slot waits for
+        its snapshot to publish, so at 4x prod's start rate four at a time cannot keep up."""
         self.target = {"local": int(target_local), "remote": int(target_remote)}
+        self.stop_parallel = int(parallel or max(4, math.ceil((self.target["local"] + self.target["remote"]) / 1.5)))
         self.min_running = max(4, self.live_count() - self.target["local"] - self.target["remote"]) \
             if min_running is None else int(min_running)
         self._stopper = threading.Thread(target=self._stopper_loop, daemon=True)
@@ -335,8 +339,8 @@ class Pool:
         with self.lock:
             return sum(1 for b in self.boxes if b.state == "stopped" and b.kind == kind and not b.busy)
 
-    def _stopper_loop(self, parallel=4):
-        sem = threading.Semaphore(parallel)
+    def _stopper_loop(self):
+        sem = threading.Semaphore(self.stop_parallel)
 
         def stop_one(box, kind):
             try:
