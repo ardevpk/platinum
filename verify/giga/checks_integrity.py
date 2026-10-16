@@ -14,7 +14,7 @@ from core import Fail, check
 
 def _arm_ram(ctx, sid, mb=256):
     ctx.exec(sid, f"head -c {mb}M /dev/urandom > /dev/shm/giga && sync")
-    ctx.exec(sid, "setsid sh -c 'echo $$ > /run/giga.pid; exec sleep 1000000' </dev/null >/dev/null 2>&1 & sleep 0.3")
+    ctx.exec(sid, "setsid sh -c 'echo $$ > /run/giga.pid; exec sleep 1000000' </dev/null >/dev/null 2>&1 & i=0; while [ ! -s /run/giga.pid ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done")
     pid = ctx.exec(sid, "cat /run/giga.pid")[0].strip()
     want = ctx.exec(sid, "sha256sum /dev/shm/giga | cut -c1-64")[0].strip()
     if ctx.exec(sid, f"kill -0 {pid}", check_rc=False)[1] != 0:
