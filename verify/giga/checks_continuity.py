@@ -159,6 +159,15 @@ def _gaps(times, t0, t1):
     return [round((b - a) * 1000.0, 1) for a, b in zip(pts, pts[1:])]
 
 
+def _gap_at(times, t0, t1):
+    """Wall time where the longest gap began (to line it up with what else ran then)."""
+    pts = [t0] + sorted(t for t in times if t0 <= t <= t1) + [t1]
+    if len(pts) < 2:
+        return None
+    i = max(range(len(pts) - 1), key=lambda k: pts[k + 1] - pts[k])
+    return round(pts[i], 3)
+
+
 # ============================================================================= continuous victims
 
 class Continuous:
@@ -238,6 +247,7 @@ class Terminal(Continuous):
         if errs:
             why.append(f"{len(errs)} stdin write(s) refused ({errs[0][1]})")
         return {"lat": lk.dist(lat), "max_gap_ms": max(gaps) if gaps else None, "n": len(sent),
+                "max_gap_at": _gap_at([got[n] for n in sent if n in got], t0, t1),
                 "wrong": why, "errors": [e[1] for e in self.follow.errors if t0 <= e[0] <= t1][:3]}
 
 
@@ -279,6 +289,7 @@ class LogStream(Continuous):
         if self.follow.dropped:
             why.append(f"stream reported {self.follow.dropped} dropped bytes")
         return {"lat": None, "max_gap_ms": max(gaps) if gaps else None, "n": len(inside), "wrong": why,
+                "max_gap_at": _gap_at([t for t, _ in inside], t0, t1),
                 "errors": [e[1] for e in self.follow.errors if t0 <= e[0] <= t1][:3]}
 
 
@@ -367,6 +378,7 @@ class Preview(Continuous):
         fails = [r for r in h if not r[2]]
         return {"lat": lk.dist([r[4] for r in h if r[2]]), "ws_rtt": lk.dist([r[2] for v in ws.values() for r in v if r[1]]),
                 "max_gap_ms": max(gaps) if gaps else None, "ws_max_gap_ms": ws_max, "n": len(h),
+                "max_gap_at": _gap_at(ok_t, t0, t1),
                 "http_errors": len(fails), "codes": sorted({r[3] for r in fails})[:5], "wrong": why,
                 "errors": [r[3] for v in ws.values() for r in v if r[3]][:3]}
 
