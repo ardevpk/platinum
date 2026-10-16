@@ -391,10 +391,21 @@ def identity_reads(ctx):
 
     code, qt, _ = call(ctx, "GET", "/v1/auth/orgs/quota")
     expect(code, qt, 200, "GET /v1/auth/orgs/quota")
+    # sandboxes.cap is derived from the aggregate pool and is null exactly when the
+    # pool is unlimited on every dimension (an enterprise org, auth.ts /orgs/quota);
+    # inflight and templates always carry an int cap.
+    pool = qt.get("pool") or {}
+    pool_caps = [(pool.get(d) or {}).get("cap", "absent") for d in ("cpu", "ramMb", "diskGb")]
     for k in ("sandboxes", "inflight", "templates"):
         v = qt.get(k) or {}
-        if not isinstance(v.get("used"), int) or not isinstance(v.get("cap"), int) or v["used"] < 0:
-            raise Fail(f"quota.{k} is not {{used, cap}} ints: {show(v)}")
+        if not isinstance(v.get("used"), int) or v["used"] < 0:
+            raise Fail(f"quota.{k}.used is not a non-negative int: {show(v)}")
+        cap = v.get("cap")
+        if k == "sandboxes" and cap is None:
+            if any(c is not None for c in pool_caps):
+                raise Fail(f"quota.sandboxes.cap is null (unlimited) but the pool is capped: {show(pool)}")
+        elif not isinstance(cap, int):
+            raise Fail(f"quota.{k}.cap is not an int: {show(v)}")
 
     code, inv, _ = call(ctx, "GET", "/v1/auth/orgs/invites")
     expect(code, inv, 200, "GET /v1/auth/orgs/invites")
