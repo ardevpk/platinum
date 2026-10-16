@@ -1,0 +1,419 @@
+# Load: what we test under load, and why
+
+Correctness checks (the rest of `verify/giga`) answer *does it work?*. This file is the
+spec for the other question: **does it still work, and how fast, when many things happen
+at once?** Every scenario below exists because prod either hurt users that way already,
+or would if a number moved. [METRICS.md](METRICS.md) defines the metric names used here.
+[STARTKINDS.md](STARTKINDS.md) covers single-operation latency.
+
+Status: **built** = a check in `checks_load.py` (or named file) runs today; **spec** =
+defined here, not yet built.
+
+---
+
+## 1. Principles (apply to every scenario)
+
+1. **Correctness under load is part of the result.** Every operation a load scenario
+   issues is verified: an exec's output, a file's sha, a resume's RAM/process/clock.
+   A fast wrong answer is counted as an error, never as a fast answer. A 2xx create
+   that never reaches `running` is an error.
+2. **Open loop for latency, closed loop for capacity.** A closed loop (N workers, each
+   waits for its last op) slows down when the platform slows down, so it hides
+   latency: this is *coordinated omission*.
+   - Latency scenarios drive **open-loop** Poisson arrivals at a target rate. Each
+     op's latency runs from its *intended* start time, not from when a worker got
+     free.
+   - Capacity scenarios (knee, max sustained rate) may use closed loops, and say so.
+3. **Sheds are reported, never hidden.** A 429/503 is a *shed*: the platform refused,
+   and a client must retry. Each scenario reports, separately:
+   - admitted-op latency;
+   - shed counts by code;
+   - hard errors: anything else that isn't the promised contract.
+   A scenario cannot look fast by refusing work.
+   - Timings exclude client 429 back-off (`core.clock()`), and the back-off itself is
+     reported as `rate_limited {n, ms}`.
+   - Org rate limits are a feature under test only in L19. Everywhere else, the
+     scenario spreads load over enough orgs that the per-org limit (20 writes/s
+     sustained) is not what it measures.
+4. **Warm-up, steady state, repeats.**
+   - The first 60 s (or the first 10% of ops) are warm-up and not scored.
+   - A sustained scenario is scored only once its rolling p50 has stopped trending
+     (slope under 2% per minute).
+   - Every scenario runs ≥2 times, and the report gives the spread. One run is
+     never a result.
+5. **Telemetry with every run.** Each scenario samples once per second:
+   - **Host:** CPU, memory, disk and IO.
+   - **CP:** event-loop lag, RSS, DB pool in-use/wait, request rate, shed rate.
+   - **DB:** active connections, slow queries.
+   - **S3:** ops and bytes.
+
+   A latency regression without the telemetry that explains it is half a finding.
+6. **Net of idle.** Host and CP cost per op subtract the idle burn measured just before
+   the run (`Meter.baseline`).
+7. **Leave nothing behind.**
+   - Every sandbox carries `giga_run`, and the run sweeps it.
+   - A scenario that leaves a sandbox, template, key, volume or IP allocated fails,
+     even if every op passed.
+
+## 2. Where load runs
+
+| lane | what it is | used for | limits |
+|---|---|---|---|
+| **twin** | bench CP + one Elastic Metal host (8 CPU / 64 GB, prod kernel + CH), `/run/bench-twin.lock` | single-host capacity, storms, interference, pressure; release gating | one host, so nothing placement-related. Shared with ratings and the suite, so load runs only in windows (`twin-run --wait`) |
+| **load lane** (spec, being provisioned) | its own CP + 2 Elastic Metal hosts, isolated from the twin | multi-host: placement, fairness across hosts, relocation, remote resume across hosts, chaos, long soaks | none of the rating queue's contention |
+| **dev** | Development lane, 2 hosts | small-scale multi-host behaviour after every deploy (devwatch) | shared with the team, so ≤4 concurrent boxes from giga |
+| **prod** | synthetic only: pulse + journey | measuring running prod from outside; **never load** | ≤10 boxes per hour, Kortix-owned workspace |
+
+## 3. Scenario catalogue
+
+Each scenario lists:
+- **Why:** the prod incident or prod data it answers to.
+- **Load:** the workload shape and scale.
+- **Measure:** the metrics, beyond the per-op latency/shed/error triple every scenario reports.
+- **Pass:** the guardrail. Breaking it is a FAIL in the report; in the release gate it is
+  a FAIL when the candidate breaks it and the baseline does not.
+
+### A. Capacity and throughput
+
+**L1 `load.ramp_create`, create knee** (built)
+- **Why:** how many creates at once before users feel it.
+- **Load:** closed loop, concurrency 1, 2, 4, 8, 16 and 32 of create → first exec → delete, pt-base 1c/1 GB.
+- **Measure:**
+  - TTFC p50/p90/p99 per step;
+  - cycles/s;
+  - the knee, the first concurrency where p50 is ≥2× solo or ≥1% of cycles fail;
+  - CP CPU ms per cycle.
+- **Pass:** the knee does not move left. Throughput at c=8 doesn't drop by more than 10%.
+- **Twin, 2026-10-16:** knee c=16, 5.74 cycles/s at c=8.
+
+**L2 `load.create_storm`, burst admission** (built)
+- **Why:** agent fleets start dozens of boxes at once. 13% of prod creates overlap another.
+- **Load:** 50 creates arriving in 10 s.
+- **Measure:** admitted count, p99, refusal codes, time to refusal.
+- **Pass:** every refusal is a fast 429/503 with a machine code (<2 s), never a timeout. Admitted p99 ≤ 2.5× solo.
+
+**L3 `load.sustained_prod_mix`, prod's own mix** (built; to extend)
+- **Why:** prod's daily mix per create is 1 create : 7 starts : 95 execs : 400 GETs : 118 exposes (`prod_weights.py`).
+- **Load:** 8 boxes for 600 s.
+- **Extensions:**
+  1. **Open-loop arrivals** at 1×, 2× and 4× prod's average rate.
+  2. **Spread across ≥8 orgs**, so the per-org limit isn't what is measured.
+  3. **Starts become remote resumes in prod's proportion (88%)**, with evicted snapshots.
+- **Measure:** per-op p50/p90/p99, hard errors, sheds per code, cost per op.
+- **Pass:** hard errors ≤0.1%. At 1× and 2×, every op's p99 is within 1.5× its solo value.
+
+**L4 `load.noisy_neighbour`, host contention** (built)
+- **Why:** one tenant must not slow another on the same host.
+- **Load:** 2 × 4 vCPU neighbours spin every core and rewrite their disks; a victim measures.
+- **Measure:** the victim's CPU-loop slowdown, fsync'd-write slowdown and exec RTT, plus a create on the saturated host.
+- **Pass:** CPU ≤1.5×, fsync ≤2×. The create is placed elsewhere or refused fast (<2 s).
+- **Known bug:** it was refused only after 27.7 s of retries.
+
+### B. Start and stop storms (the 88% of prod starts that are resumes)
+
+**L5 `load.resume_storm`** (spec)
+- **Why:**
+  - after a host restart, a deploy or the morning rush, many stopped boxes start at once;
+  - 88% of prod starts are fetch-resumes whose cost is the S3 fetch;
+  - the L2 cache is undersized.
+- **Load:**
+  1. Stop N boxes (twin: 24; lane: 60) holding 256 MB of dirty RAM and a live process each.
+  2. Evict their local snapshots for the remote variant.
+  3. `/start` them all within 5 s.
+  4. Run the local and remote variants, and a 50/50 mix.
+- **Measure:**
+  - TTFC distribution;
+  - S3 GET MB/s and the request count;
+  - the L2 cache hit rate;
+  - host fetch phase vs warm phase (`[resume-timing]`);
+  - first and last box running;
+  - the state check on **every** box.
+- **Pass:** 0 state losses (a cold boot counts as a failure). Remote p99 ≤ 3× solo remote. No box is left in a transitional state after 120 s.
+
+**L6 `load.stop_storm`, snapshot upload storm** (spec)
+- **Why:**
+  - every stop writes a snapshot locally (~165 MB of host writes per stop), then publishes it to S3;
+  - #1560 (ionice) and #1602 (stop-snap TTL + disk guard) exist because stop I/O starved the host;
+  - the 2026-10-11 migration spilled to disk and hit ENOSPC.
+- **Load:** M running boxes (twin: 24) with dirty RAM (512 MB each) stop at once, while a victim box runs an exec/file loop and a create loop on the same host.
+- **Measure:**
+  - stop latency;
+  - time until each snapshot is published (`snap → S3 elapsed`);
+  - host disk peak and IO wait;
+  - the victim's exec p99 and create TTFC during the storm.
+- **Pass:**
+  - every snapshot is published within 5 min;
+  - the host data disk never crosses its guard;
+  - the victim's exec p99 ≤ 3× solo and create TTFC ≤ 2× solo;
+  - a resume of each box afterwards passes the state check.
+
+**L11 `load.fork_storm`** (spec)
+- **Why:** agents fan out: `flow.fork_fanout_5` takes 1.5–3.1 s for 5 forks.
+- **Load:** one 4 GB parent with a 1 GB working set forks 5, 10, 20 and 40 children at once.
+- **Measure:**
+  - TTFC per child;
+  - host disk used per child (reflink/CoW sharing);
+  - parent exec latency during the fan-out.
+- **Pass:**
+  - each child sees the parent's files, and siblings don't see each other's writes;
+  - per-child disk ≤10% of the parent's;
+  - child p99 at 20 ≤ 3× a single fork.
+
+**L20 `load.cold_template_wave`** (spec)
+- **Why:**
+  - the first create of a new or updated template on a host fetches every chunk;
+  - the hot-template gate is 36% of the prod create tail;
+  - the idle-template chunk cache is 8.7 TiB.
+- **Load:**
+  1. Publish a fresh 2 GB template.
+  2. Create 16 boxes from it at once on a host with a cold cache.
+  3. Repeat with a warm cache.
+- **Measure:**
+  - TTFC cold vs warm;
+  - hot-gate wait;
+  - chunk fetch MB/s;
+  - how many creates waited on one fetch (dedup).
+- **Pass:** cold p99 ≤ 3× warm p99. Exactly one fetch per chunk per host. No create fails.
+
+### C. Fairness, limits and the control plane
+
+**L8 `load.tenant_fairness`** (spec)
+- **Why:**
+  - found 2026-10-16: one tenant saturating a host's CPU makes it refuse creates and starts for everyone (503 after ~28 s);
+  - a prod workspace took 937 write-limit 429s in 7 days.
+- **Load:** org A floods at its limits (creates, execs, stdin). Org B, C and D run the journey.
+- **Measure:**
+  - the journey latency of B, C and D vs solo;
+  - their error and shed counts;
+  - where B's boxes were placed.
+- **Pass:**
+  - B, C and D's journey p90 ≤ 1.3× solo and 0 errors;
+  - on ≥2 hosts, B's creates are placed off A's saturated host;
+  - on one host, B gets a fast refusal, never a 28 s hang.
+
+**L19 `load.rate_limits`** (spec)
+- **Why:** limits are a contract. Every SDK's retry logic depends on their shape.
+- **Load:** drive each limit just past its threshold, then stop:
+  - per-org write 20/s;
+  - per-sandbox exec flood;
+  - create concurrency;
+  - the upload spool.
+- **Measure:**
+  - the threshold where shedding starts vs the documented limit;
+  - the 429 body (code, `Retry-After`);
+  - how fast service recovers after the burst.
+- **Pass:**
+  - shedding starts within ±10% of the documented limit;
+  - every 429 has a code and a `Retry-After`;
+  - full service returns within `Retry-After` + 1 s;
+  - other orgs are unaffected.
+
+**L7 `load.stream_firehose`** (spec)
+- **Why:** agents stream: stdin writes, process output streams, PTY. One prod process wrote stdin 3,831 times in 7 days and was shed 937 times.
+- **Load:** 32 processes across 8 boxes, each:
+  - writing 50 stdin chunks per second;
+  - streaming 1 MB/s of output;
+  - with 8 PTYs echoing.
+- **Measure:**
+  - bytes in = bytes out per stream (sha);
+  - stream gap/stall count;
+  - CP CPU per MB;
+  - the event-loop lag;
+  - other ops' latency.
+- **Pass:**
+  - no lost or reordered byte;
+  - no stall over 1 s;
+  - CP event-loop lag p99 under 50 ms;
+  - unrelated GET p99 ≤ 1.5× solo.
+
+**L9 `load.api_read_saturation`** (spec)
+- **Why:**
+  - dashboards and SDKs poll;
+  - 2026-10-14: a `lower(id)` seq-scan on `sandboxes` exhausted the DB pool and every request slowed;
+  - the prod DB is 14.4 ms away, at ~3 round trips per request.
+- **Load:** 200 req/s open loop of list, get, usage, metrics and capacity reads from 20 keys in 10 orgs, while a light write mix runs.
+- **Measure:**
+  - read and write p99;
+  - DB pool wait;
+  - slow queries (seq scans);
+  - CP RSS and event-loop lag.
+- **Pass:**
+  - write p99 ≤ 1.5× solo under the read load;
+  - no seq scan on a hot table;
+  - pool wait p99 under 20 ms.
+
+**L10 `load.template_build_storm`** (spec)
+- **Why:**
+  - Kortix builds 1,306 templates in 30 days;
+  - default-image builds take 66 s p50 / 146 s p90;
+  - after a guest-contract bump (#1633) every org's default template rebuilds.
+- **Load:** 8 concurrent from-image builds while creates run from existing templates.
+- **Measure:**
+  - build time distribution;
+  - create TTFC from existing templates during the builds;
+  - host CPU and IO;
+  - hot-gate interaction.
+- **Pass:**
+  - creates from existing templates stay within 1.5× solo;
+  - builds finish ≤2× solo;
+  - no build failure from contention.
+
+### D. Resource pressure
+
+**L12 `load.network`** (spec)
+- **Why:**
+  - previews are the product for agent apps;
+  - #1474: a dead HTTP/2 connection to Cloudflare wedged a healthy host's link to the CP;
+  - prod has an IPv6 egress hole.
+- **Load:** 16 boxes at once, each:
+  - downloading 500 MB egress;
+  - serving a preview at 50 req/s, with 8 WebSockets held open;
+  - fetching through the edge.
+- **Measure:**
+  - edge TTFB p50/p99;
+  - preview error rate;
+  - egress MB/s per box and aggregate;
+  - WebSocket drops;
+  - host-agent→CP heartbeat gaps.
+- **Pass:**
+  - preview error rate under 0.1%;
+  - TTFB p99 ≤ 3× solo;
+  - no heartbeat gap over 5 s;
+  - per-box egress within ±30% of the fair share.
+
+**L13 `load.file_io`** (spec)
+- **Why:** the files API carries agents' code and data. The upload spool refuses at <1 GiB free disk (seen on bench 2026-10-16). The single PUT cap is 16 MiB.
+- **Load:** 16 concurrent clients, each uploading 200 MB in parts and downloading it back, across 8 boxes.
+- **Measure:**
+  - MB/s per client and aggregate;
+  - spool refusals;
+  - CP RSS;
+  - p99 part latency;
+  - the sha of every file.
+- **Pass:**
+  - every sha matches;
+  - aggregate ≥ 70% of a single client's MB/s × min(clients, CP cores);
+  - CP RSS stays bounded (no growth with bytes);
+  - refusals are 503 with a code and later succeed.
+
+**L14 `load.memory_pressure`** (spec)
+- **Why:**
+  - prod overcommits RAM at 1.3×, safe only because of the measured `mem_used_pct` guard;
+  - a RAM bump spilled to disk and hit ENOSPC on 2026-10-11.
+- **Load:** fill the host to its committed ratio with boxes, then have the guests touch their RAM (each guest writes 90% of its RAM).
+- **Measure:**
+  - host memory and swap;
+  - which creates or starts get refused, and with what;
+  - guest OOM kills;
+  - host OOM;
+  - snapshot sizes;
+  - stop latency under pressure.
+- **Pass:**
+  - **no host OOM, ever**;
+  - the guard refuses new placements before host memory reaches its limit;
+  - a guest OOM kills only inside that guest;
+  - stops still publish.
+
+**L15 `load.disk_pressure`** (spec)
+- **Why:**
+  - live disk autogrow (#1470) and its journal credits (#1473);
+  - stop snapshots fill the host disk (5.5 TiB of stopped snaps on prod).
+- **Load:**
+  1. Guests fill their disks, which triggers autogrow.
+  2. The host data disk is driven to its guard with stop snapshots.
+- **Measure:**
+  - autogrow latency;
+  - guest ENOSPC events;
+  - host guard behaviour (creates refused, snapshots pruned);
+  - fsck/consistency of guest filesystems afterwards.
+- **Pass:**
+  - autogrow keeps up with a 200 MB/s writer;
+  - the host never hits 100%;
+  - no filesystem corruption;
+  - refusals carry codes.
+
+### E. Time and failure
+
+**L16 `load.soak`** (spec)
+- **Why:**
+  - leaks only show over hours;
+  - zombie VMs accumulate at ~2/day on prod;
+  - guest clocks drifted 14 ppm before #1439;
+  - the CP has OOM-bricked a box before.
+- **Load:** L3's prod mix at 1× for 6 h (lane: 24 h), with the full lifecycle (create, use, stop, resume, delete).
+- **Measure:** hourly slope of:
+  - CP RSS and heap;
+  - CP FDs;
+  - host-agent RSS and goroutines;
+  - DB connections;
+  - S3 object count vs live boxes;
+  - zombie VMMs (`zombie_vms.sh`);
+  - guest clock skew;
+  - leaked IPs and allocations.
+
+  Latency per op per hour.
+- **Pass:**
+  - no monotonic growth (slope CI excludes 0) in any resource beyond what live boxes explain;
+  - p99 in hour 6 ≤ 1.2× hour 1;
+  - 0 zombies;
+  - clock skew under 1 s on every box.
+
+**L17 `load.chaos`** (spec)
+- **Why:**
+  - a restarted host-agent kept its predecessor's claims in_progress (2026-09-26 wedge);
+  - a blue-green CP deploy must not fail requests;
+  - a Scaleway S3 object that HEADs OK but GETs 0 bytes (2026-10-15).
+- **Load:** run L3 at 1×, then inject one fault per run:
+  - (a) restart host-agent;
+  - (b) blue-green CP deploy;
+  - (c) SIGKILL one VMM;
+  - (d) +500 ms latency / 5% errors on S3 for 5 min;
+  - (e) +20 ms DB latency;
+  - (f) drop the host↔CP link for 30 s.
+- **Measure:**
+  - user-visible errors during and after;
+  - time to full recovery;
+  - orphaned claims;
+  - boxes left stuck;
+  - data integrity of boxes resumed after the fault.
+- **Pass:**
+  - (b) **0 failed user requests**;
+  - (a)(f) in-flight ops either complete or fail with a retryable code, and nothing stays stuck after 2 min;
+  - (c) that one box is marked failed and the rest are untouched;
+  - (d)(e) degraded but correct: no state loss, and errors are retryable codes.
+
+**L18 `load.lifecycle_churn`** (spec)
+- **Why:**
+  - the state machine is where silent damage hides;
+  - the guest-IP allocator leaked (resume flap);
+  - billing counters must stay consistent.
+- **Load:** 64 boxes for 2 h, each looping create → use → stop → resume → pause → resume → fork → delete with random think time.
+- **Measure:**
+  - invariant violations, checked every minute:
+    - no box in a transitional state over 120 s;
+    - IPs allocated = live boxes;
+    - billing seconds ≈ wall seconds of running boxes (±1%);
+    - every deleted box's storage reclaimed;
+  - per-transition latency.
+- **Pass:** 0 invariant violations and 0 leaked resources at the end.
+
+## 4. Which scenarios gate what
+
+| gate | scenarios | how |
+|---|---|---|
+| **release gate** (every twin rating) | L1 at c=1, 8 and 16; L2; L5 (24 local + 8 remote); L6 (12) | candidate vs baseline arm, same twin, back-to-back; a guardrail broken by the candidate only is a FAIL |
+| **nightly, twin** | L1–L7, L11, L13, L14, L15, L19, L20 | report + diff vs the last 5 nights; a guardrail break pages |
+| **nightly, load lane** | L3 (open loop, 8 orgs), L8, L9, L10, L12, L17 (one fault per night, rotating), L18 | same |
+| **weekly, load lane** | L16 24 h soak | same |
+| **after every Dev deploy** (devwatch) | small versions: L2 with 8, L5 with 4, L8 with 2 orgs | regression diff vs the previous deploy |
+
+## 5. Output
+
+Each scenario writes giga result rows:
+- `kind=perf` with timings;
+- metrics: shed counts, cost, telemetry summaries;
+- `status=fail` when a guardrail or a correctness assertion broke.
+
+`giga.py report` folds them into the scorecard. Every scenario's per-second telemetry is
+kept next to its result (`/var/lib/giga/load/<run>/<scenario>.jsonl`) so a regression
+can be explained after the fact.
