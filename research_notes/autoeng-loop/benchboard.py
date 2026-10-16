@@ -349,10 +349,14 @@ async function tick(){
    const kinds={};tnames.forEach(t=>Object.keys(gt[t].start_kinds||{}).forEach(k=>{kinds[k]=1;}));
    const sk=Object.keys(kinds).sort().map(k=>`<tr><td><code>${k}</code></td>`+tnames.map(t=>{const v=(gt[t].start_kinds||{})[k];
      return v?`<td>${Math.round(v.p50)}</td><td>${Math.round(v.p90)}</td><td class=sub>${v.n}</td>`:'<td class=sub>—</td><td class=sub>—</td><td class=sub>—</td>';}).join('')+'</tr>').join('');
+   const ps=(gg.prod_series||{}).timings||{};
+   const pst=Object.keys(ps).filter(k=>k.endsWith('_ttfc')).sort().map(k=>{const v=ps[k],slow=v.base_runs>=12&&v.p90>2*v.base_median;
+     return `<tr><td><code>${k.slice(0,-5)}</code></td><td>${Math.round(v.p50)}</td><td style="${slow?'color:var(--red)':''}">${Math.round(v.p90)}</td><td class=sub>${v.n}</td><td class=sub>${Math.round(v.base_median)}</td></tr>`;}).join('');
    $('giga').innerHTML=`<div style="margin-bottom:8px">${head}</div>`+
      (fails.length?`<table style="margin-bottom:8px"><thead><tr><th>target</th><th>failing check</th><th>detail</th></tr></thead><tbody>${fails.join('')}</tbody></table>`:'<div class="chip ok" style="margin-bottom:8px">every correctness check passes on every target</div>')+
      `<div style="display:flex;gap:18px;flex-wrap:wrap"><div>${matrix}</div>`+
-     (sk?`<div><table><thead><tr><th>start kind (ms to first command)</th>${tnames.map(t=>`<th>${t} p50</th><th>p90</th><th>n</th>`).join('')}</tr></thead><tbody>${sk}</tbody></table></div>`:'')+`</div>`;
+     (sk?`<div><table><thead><tr><th>start kind (ms to first command)</th>${tnames.map(t=>`<th>${t} p50</th><th>p90</th><th>n</th>`).join('')}</tr></thead><tbody>${sk}</tbody></table></div>`:'')+
+     (pst?`<div><table><thead><tr><th>prod synthetic, last 24 h (ms to first command)</th><th>p50</th><th>p90</th><th>n</th><th>7-day median</th></tr></thead><tbody>${pst}</tbody></table></div>`:'')+`</div>`;
  } else $('giga').innerHTML='<span class=sub>no giga eval run yet (bench CP :8080/giga-summary.json)</span>';
  const wn=d.wins||{};
  if(wn.ts){const rows=wn.rows||[],age=Math.round((Date.now()/1000-wn.ts)/60),stg={};
