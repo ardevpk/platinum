@@ -189,7 +189,9 @@ def create_ttfc(ctx, lock, shape=SHAPE, template=None):
     create_ms = (time.perf_counter() - t0) * 1000
     if code not in (200, 201, 202) or not sid:
         err = (b.get("error") or b.get("code") or "") if isinstance(b, dict) else ""
-        return {"sid": sid, "outcome": f"error:create {code} {str(err)[:60]}", "shed": shed, "create_ms": create_ms}
+        why = ",".join(sorted({x.get("reason", "?") for x in (b.get("excluded_hosts") or [])})) if isinstance(b, dict) else ""
+        return {"sid": sid, "outcome": f"error:create {code} {str(err)[:60]}{' (' + why + ')' if why else ''}",
+                "shed": shed, "create_ms": create_ms}
     for attempt in range(10):
         code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": "true", "timeout_ms": 30000}, timeout=90, retry_503=False)
         if code not in (429, 503):
@@ -282,12 +284,13 @@ def sustained_prod_mix(ctx):
     lock = threading.Lock()
     lat = {k: [] for k, _ in MIX}
     lat["stop"] = []
-    errs, shed = {}, {}
+    errs, shed, samples = {}, {}, {}
     names, weights = [k for k, _ in MIX], [w for _, w in MIX]
 
-    def err(op, why):
+    def err(op, why, body=None):
         with lock:
             errs[f"{op}:{why}"] = errs.get(f"{op}:{why}", 0) + 1
+            samples.setdefault(f"{op}:{why}", str(body)[:200])
 
     def call(op, method, path, body=None, timeout=60):
         for attempt in range(6):
@@ -295,7 +298,8 @@ def sustained_prod_mix(ctx):
             if code not in (429, 503):
                 return code, b, ms
             with lock:
-                shed[op] = shed.get(op, 0) + 1
+                shed[f"{op}:{code}"] = shed.get(f"{op}:{code}", 0) + 1
+                samples.setdefault(f"shed {op}:{code}", str(b)[:200])
             time.sleep(min(5.0, 0.5 * (attempt + 1)))
         return code, b, ms
 
@@ -312,11 +316,12 @@ def sustained_prod_mix(ctx):
         while time.time() < end:
             op = rng.choices(names, weights)[0]
             t0 = time.perf_counter()
+            b = None
             if op == "get":
-                code, _, _ = call(op, "GET", f"/v1/sandboxes/{sid}", timeout=30)
+                code, b, _ = call(op, "GET", f"/v1/sandboxes/{sid}", timeout=30)
                 ok = code == 200
             elif op == "expose":
-                code, _, _ = call(op, "POST", f"/v1/sandboxes/{sid}/expose", {"port": 8080, "public": True})
+                code, b, _ = call(op, "POST", f"/v1/sandboxes/{sid}/expose", {"port": 8080, "public": True})
                 ok = code in (200, 201)
             elif op == "exec":
                 code, b, _ = call(op, "POST", f"/v1/sandboxes/{sid}/exec", {"cmd": "echo ok", "timeout_ms": 30000}, timeout=60)
@@ -331,7 +336,7 @@ def sustained_prod_mix(ctx):
                 with lock:
                     lat["stop"].append((time.perf_counter() - t0) * 1000)
                 t0 = time.perf_counter()
-                code, _, _ = call(op, "POST", f"/v1/sandboxes/{sid}/start", {}, timeout=180)
+                code, b, _ = call(op, "POST", f"/v1/sandboxes/{sid}/start", {}, timeout=180)
                 try:
                     ctx.wait_state(sid, {"running"}, timeout=240, step=0.1)
                     ok = ctx.req("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": "true", "timeout_ms": 30000}, timeout=60)[0] == 200
@@ -341,7 +346,7 @@ def sustained_prod_mix(ctx):
                 r = create_ttfc(ctx, lock)
                 if r["outcome"] == "budget":
                     continue
-                ok, code = r["outcome"] == "ok", r["outcome"]
+                ok, code, b = r["outcome"] == "ok", r["outcome"], None
                 if ok:
                     drop(ctx, sid, lock)
                     sid = r["sid"]
@@ -352,7 +357,7 @@ def sustained_prod_mix(ctx):
                 with lock:
                     lat[op].append(ms)
             else:
-                err(op, str(code)[:40])
+                err(op, str(code)[:60], b)
             n += 1
         with lock:
             done[0] += n
@@ -365,6 +370,7 @@ def sustained_prod_mix(ctx):
     ctx.metric("ops_ok", total_ok)
     ctx.metric("hard_errors", errs)
     ctx.metric("shed", shed)
+    ctx.metric("samples", samples)
     ctx.metric("ops_per_s", round(rate, 1))
     ctx.metric("x_prod_daily_average", round(rate / PROD_OPS_PER_S, 2))
     ctx.metric("creates_per_s", round(len(lat["recreate"]) / max(1, cost["wall_s"]), 3))
@@ -382,7 +388,9 @@ def sustained_prod_mix(ctx):
 @check("load.create_storm", "load", kind="perf", cost="destructive")
 def create_storm(ctx):
     """50 creates fired within 10 s (one every 200 ms, nobody waits for the previous one):
-    TTFC tail, sheds, hard errors, and the time until all 50 run. Fails above 2% hard errors."""
+    TTFC tail, sheds, and the time until all admitted boxes run. A create the fleet refuses
+    with 503 "no capacity" after ~30 s of retries is counted as capacity (the bench is one
+    host), not as an error; anything else failing above 2% fails the check."""
     bench_only(ctx)
     n, window = int(os.environ.get("GIGA_STORM_N", "50")), float(os.environ.get("GIGA_STORM_WINDOW_S", "10"))
     lock, meter = threading.Lock(), Meter(ctx).baseline().start()
@@ -396,7 +404,8 @@ def create_storm(ctx):
     with cf.ThreadPoolExecutor(n) as ex:
         rs = list(ex.map(fire, range(n)))
     ok = [r for r in rs if r["outcome"] == "ok"]
-    bad = [r for r in rs if r["outcome"].startswith("error")]
+    full = [r for r in rs if "no capacity" in r["outcome"]]      # the fleet said so, after ~30 s of retries
+    bad = [r for r in rs if r["outcome"].startswith("error") and r not in full]
     cost = meter.stop(len(ok))
     sids = list(ctx.sandboxes)
     k = min(16, max(1, len(sids)))
@@ -406,7 +415,8 @@ def create_storm(ctx):
     ctx.metric("ttfc", dist([r["ttfc"] for r in ok]))
     ctx.metric("all_running_s", round(max((r["done_at"] for r in ok), default=0), 1))
     ctx.metric("ok", len(ok))
-    ctx.metric("hard_errors", errs_of(rs))
+    ctx.metric("refused_no_capacity", len(full))
+    ctx.metric("hard_errors", errs_of([r for r in rs if r not in full]))
     ctx.metric("shed", sum(r["shed"] for r in rs))
     ctx.metric("cost", cost)
     ctx.note(f"storm {n} in {window:.0f}s: {len(ok)} ok, ttfc p50 {pct([r['ttfc'] for r in ok], 50)} "
