@@ -235,6 +235,13 @@ http.server.ThreadingHTTPServer(("0.0.0.0", int(sys.argv[1])), H).serve_forever(
 _RUNNER = {"srv": None, "url": None, "log": [], "lock": threading.Lock()}
 
 
+class _QuietServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        pass   # a sender resetting its keep-alive connection is not our business
+
+
 def _runner_receiver(cfg):
     """One request logger per runner process (checks share it and filter by their own path
     tag). cfg: {"url": "http://<public ip>", "ports": [80, 443]}. None if no port binds."""
@@ -264,7 +271,7 @@ def _runner_receiver(cfg):
                 pass
         for port in cfg.get("ports", [80]):
             try:
-                srv = http.server.ThreadingHTTPServer(("0.0.0.0", int(port)), H)
+                srv = _QuietServer(("0.0.0.0", int(port)), H)
             except OSError:
                 continue
             threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -728,6 +735,61 @@ def secrets_lifecycle(ctx):
             raise Fail("a deleted secret is still listed")
         code, d, _ = call(ctx, "GET", "/v1/secrets/sec_01GIGAGIGAGIGAGIGAGIGAGIGA")
         refusal(code, d, 404, "GET an unknown secret", "not_found")
+
+
+@check("secrets.binding_contract", "secrets")
+def secrets_binding_contract(ctx):
+    """The binding API, independent of guest egress: bind -> the sandbox's secrets view lists
+    it (alias, no value, no placeholder) and arms; a duplicate alias or a second binding of
+    one header on one host 409; bind by name works; unbind -> gone;
+    unbind twice 404; unknown sandbox / unknown secret 404."""
+    mutating(ctx)
+    with Undo(ctx) as undo:
+        cid, _ = ctx.create()
+        sec, value, sb, _ = new_secret(ctx, undo, "bc", ["api.example.com"])
+        code, bnd, ms = call(ctx, "POST", "/v1/secrets/bindings", {"sandbox_id": cid, "secret_id": sec, "alias": "GIGA_TOKEN"})
+        expect(code, bnd, 201, "POST /v1/secrets/bindings")
+        ctx.time("bind", ms)
+        bid = bnd["id"]
+        undo.add(f"unbind {bid}", lambda: call(ctx, "DELETE", f"/v1/secrets/bindings/{bid}", record=False))
+        if value in json.dumps(bnd) or "placeholder" in bnd or bnd.get("alias") != bnd.get("env_name"):
+            raise Fail(f"binding response: {show(bnd)}")
+        code, d, _ = call(ctx, "POST", "/v1/secrets/bindings", {"sandbox_id": cid, "secret": sb["name"], "alias": "GIGA_TOKEN_2"})
+        refusal(code, d, 409, "the same secret (same header, same host) under a second alias", "header_already_bound")
+        sec2, _, sb2, _ = new_secret(ctx, undo, "bc2", ["api.example.com"], headers=("x-giga-token-2",))
+        code, b2, _ = call(ctx, "POST", "/v1/secrets/bindings", {"sandbox_id": cid, "secret": sb2["name"], "alias": "GIGA_TOKEN_2"})
+        expect(code, b2, 201, "bind a second secret by name")
+        bid2 = b2["id"]
+        undo.add(f"unbind {bid2}", lambda: call(ctx, "DELETE", f"/v1/secrets/bindings/{bid2}", record=False))
+        code, dup, _ = call(ctx, "POST", "/v1/secrets/bindings", {"sandbox_id": cid, "secret_id": sec, "alias": "GIGA_TOKEN"})
+        refusal(code, dup, 409, "a duplicate alias", "env_name_conflict")
+        t0 = time.perf_counter()
+        view = g.until(lambda: (lambda r: r[1] if r[0] == 200 and r[1].get("state") == "armed" else None)(
+            call(ctx, "GET", f"/v1/sandboxes/{cid}/secrets", record=False)[:2]), 60, 0.5, "the sandbox's secrets armed")
+        ctx.time("arm", (time.perf_counter() - t0) * 1000)
+        aliases = sorted(x.get("alias") for x in view.get("secrets", []))
+        if aliases != ["GIGA_TOKEN", "GIGA_TOKEN_2"] or value in json.dumps(view):
+            raise Fail(f"the sandbox's secrets view: aliases {aliases} (value {'present' if value in json.dumps(view) else 'absent'})")
+        code, d, _ = call(ctx, "DELETE", f"/v1/secrets/bindings/{bid}")
+        expect(code, d, (200, 204), "DELETE /v1/secrets/bindings/{id}")
+        code, d, _ = call(ctx, "DELETE", f"/v1/secrets/bindings/{bid}")
+        refusal(code, d, (404, 409), "unbind twice", None)
+        code, view, _ = call(ctx, "GET", f"/v1/sandboxes/{cid}/secrets")
+        if [x.get("alias") for x in (view or {}).get("secrets", [])] != ["GIGA_TOKEN_2"]:
+            raise Fail(f"after unbinding GIGA_TOKEN the view shows {[x.get('alias') for x in (view or {}).get('secrets', [])]}")
+        for body, what in (({"sandbox_id": "sbx_01GIGAGIGAGIGAGIGAGIGAGIGA", "secret_id": sec, "alias": "X"}, "unknown sandbox"),
+                           ({"sandbox_id": cid, "secret_id": "sec_01GIGAGIGAGIGAGIGAGIGAGIGA", "alias": "X"}, "unknown secret"),
+                           ({"sandbox_id": cid, "secret_id": sec, "alias": "not a valid alias!"}, "bad alias")):
+            code, d, _ = call(ctx, "POST", "/v1/secrets/bindings", body)
+            refusal(code, d, (400, 404), f"bind with {what}", None)
+            if not has_code(d):
+                raise Fail(f"bind with {what} -> {code} without a machine code")
+        code, d, _ = call(ctx, "DELETE", f"/v1/secrets/{sec}")
+        expect(code, d, (200, 204), "delete a bound secret")
+        code, view, _ = call(ctx, "GET", f"/v1/sandboxes/{cid}/secrets")
+        live = [x for x in (view or {}).get("secrets", []) if x.get("alias") == "GIGA_TOKEN_2" and not x.get("revoked_at")]
+        if live and str(live[0].get("state") or live[0].get("verdict") or "") == "armed":
+            raise Fail("deleting a secret left its binding armed")
 
 
 ECHO_HOSTS = ("httpbin.org", "postman-echo.com")
