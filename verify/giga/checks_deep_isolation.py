@@ -288,12 +288,19 @@ def account_resources(ctx):
         if wver and WORKER in b_names and WORKER in a_only:
             ctx.note("org B lists a worker with A's worker name (B deployed its own?)")
 
-        code, au, _ = call(ctx, "GET", f"/v1/audit?q={sec.lower()}&limit=10", key=kb)
-        if code == 200 and au.get("rows"):
-            P.sev1.append(f"org B's audit shows {len(au['rows'])} rows about A's secret")
-        code, au, _ = call(ctx, "GET", f"/v1/audit?q={kid.lower()}&limit=10", key=kb)
-        if code == 200 and any(r.get("action") == "apikey.created" for r in au.get("rows", [])):
-            P.sev1.append("org B's audit shows A's apikey.created")
+        # B's own refused attempts on A's ids are audited in B's org (unaudited_mutation, status
+        # error, actor = B's key): that is B's history, not A's. A row about A's resource that
+        # succeeded, or that another key acted in, would be A's history showing through.
+        a_key = call(ctx, "GET", "/v1/auth/me")[1].get("apiKeyId")
+        b_key = call(ctx, "GET", "/v1/auth/me", key=kb)[1].get("apiKeyId")
+        for rid in (sec, kid):
+            code, au, _ = call(ctx, "GET", f"/v1/audit?q={rid.lower()}&limit=50", key=kb)
+            rows = (au or {}).get("rows", []) if code == 200 else []
+            foreign = [r for r in rows if r.get("apiKeyId") != b_key and (r.get("apiKeyId") == a_key or r.get("resourceId") == rid)]
+            if any(r.get("apiKeyId") == b_key and r.get("status") == "ok" and r.get("resourceId") == rid for r in rows):
+                ctx.note(f"org B's own audit log records an ok {sorted({r.get('action') for r in rows if r.get('status') == 'ok'})} on A's {rid[:4]} id (finding A1)")
+            if foreign:
+                P.sev1.append(f"org B's audit shows org A's actions on {rid}: {sorted({r.get('action') for r in foreign})}")
 
         since = int((time.time() - 7 * 86400) * 1000)
         for p in (f"/v1/billing/usage?since_ms={since}", "/v1/billing/volume-usage", "/v1/billing/limits"):
@@ -325,8 +332,22 @@ def account_resources(ctx):
               created_cleanup=lambda new: _delete_both(ctx, kb, f"/v1/sandboxes/{new}"))
         ctx.metric("a_templates_probed", len(probe_tpls))
 
+        vols = []
         code, va, _ = call(ctx, "GET", "/v1/volumes")
-        vols = (va or {}).get("volumes", []) if isinstance(va, dict) else []
+        if code == 200:
+            vname = f"{TMP}-iso-{ctx.run_id}".lower()[:60]
+            code, vb, _ = call(ctx, "POST", "/v1/volumes", {"name": vname})
+            if code in (200, 201) and isinstance(vb, dict):
+                vref = vb.get("id") or vname
+                undo.add(f"delete volume {vref}", lambda: call(ctx, "DELETE", f"/v1/volumes/{vref}", record=False))
+                vols = [vb]
+            else:
+                ctx.note(f"could not create a volume in A ({code}); probing existing ones")
+                vols = (va or {}).get("volumes", [])
+            code, vlb, _ = call(ctx, "GET", "/v1/volumes", key=kb)
+            ctx.metric("org_b_volumes_enabled", code == 200)
+            if code == 200 and any((v.get("id") or v.get("name")) in json.dumps(vlb) for v in vols):
+                P.sev1.append("org B's volume list shows A's volume")
         for v in vols[:2]:
             vid = v.get("id") or v.get("name")
             for m, p, body in (("GET", f"/v1/volumes/{vid}", None), ("GET", f"/v1/volumes/{vid}/files?path=/", None),

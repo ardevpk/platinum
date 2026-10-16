@@ -35,8 +35,11 @@ def every_ready(ctx):
     bad = []
     for t in rows:
         t0 = time.perf_counter()
+        # a template's defaults are its minimum shape (create answers 400 below_template_minimum)
+        cpu, ram, disk = ctx.t.shape
+        shape = (max(cpu, t.get("defaultCpu") or 0), max(ram, t.get("defaultRamMb") or 0), max(disk, t.get("defaultDiskGb") or 0))
         try:
-            sid, _ = ctx.create(template=t["name"])
+            sid, _ = ctx.create(template=t["name"], shape=shape)
             out = ctx.exec(sid, "echo boot-ok")[0].strip()
             ctx.time(f"create_to_exec[{t['name'][:24]}]", (time.perf_counter() - t0) * 1000)
             if out != "boot-ok":
@@ -69,4 +72,6 @@ def from_image(ctx):
         if not ctx.exec(sid, "cat /etc/debian_version")[0].strip():
             raise Fail("the from-image sandbox has no /etc/debian_version")
     finally:
+        for sid in ctx.sandboxes:  # a live sandbox pins its template: DELETE would 409 and leak it
+            ctx.delete(sid)
         ctx.req("DELETE", f"/v1/templates/{tid}", timeout=60)

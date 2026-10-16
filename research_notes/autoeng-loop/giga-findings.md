@@ -53,7 +53,11 @@ None found so far. Cross-org coverage on Dev, with org B `org_01M52EZV1P7EFJAG57
 - every per-sandbox route (`isolation.sandbox_routes_cross_org`): 55 requests, 0 allowed,
   plus a real terminal WebSocket, closed 1008 with no output;
 - secrets, webhooks, API keys, workers, templates, volumes, audit, and billing `?org_id=`
-  (`isolation.account_resources_cross_org`);
+  (`isolation.account_resources_cross_org`): 38 requests, 0 allowed.
+  - For volumes, org B was given `volV1` in Dev's `limits.org_overrides` (2026-10-16), so
+    the org check refuses B's 7 volume calls, not the feature gate.
+  - Audit rows are attributed by actor. B's own refused attempts on A's ids land in B's
+    log, which is correct; A's actions never do.
 - the reverse direction (`isolation.org_b_resources_invisible_to_a`).
 
 Caveat: on Dev both orgs belong to the same user. A route that wrongly authorizes by
@@ -187,3 +191,113 @@ user instead of org would not show up here. Closing that gap needs a second user
   - One exposes a private repo URL: `git:https://github.com/kortix-ai/platinum-apps-e2e-private`.
   - Org-null templates are global by design (`templates.ts:215`). An admin-token app
     deploy should not mint them.
+
+## Compatibility APIs and real clients (checks_deep_compat.py), dev 2026-10-16
+
+SDKs under test (pinned, installed in `/opt/giga-sdk` on the bench CP): `@daytona/sdk@0.199.0` and
+`e2b@2.35.0` (TS, the verify/compat/run.sh pins); `daytona==0.224.1` and `e2b==2.56.0` (pip, latest);
+our `platinum-sdk==0.5.0`, `@platinum-dev/sdk@0.9.0`, `@platinum-dev/cli@0.6.0`.
+Setup on 2026-10-16: `flags.compat_daytona_enabled` and `flags.compat_e2b_enabled` were **false** on Dev
+and on the bench (every compat route 404); both were set true through the admin config API. Prod has
+both on.
+
+### C1. E2B create is a 500 on every lane, and the sandbox it made keeps running
+- **Checks:** `compat.e2b_rest`, `compat.e2b_py_sdk`, `compat.e2b_envd_domain`.
+- **Repro:** `POST /api/e2b/sandboxes {"templateID":"pt-base"}` answers
+  `500 {"code":500,"message":"refusing to mint an envd access token with the default compat secret; set PT_COMPAT_TOKEN_SECRET"}`.
+  The sandbox exists, though: `GET /api/e2b/sandboxes?metadata=giga_run%3D<run>` lists it `running`.
+  One Dev run left 10 such sandboxes; `compat.e2b_rest` now finds and names them (and the runner deletes them).
+- **Evidence:** `PT_COMPAT_TOKEN_SECRET` is in none of `apps/api/.env.{dev,staging,prod}` and not in the
+  bench's `/etc/platinum/control-plane.env`. Prod has the E2B flag on. Every prod E2B create should
+  fail the same way, but no check ran there to prove it.
+- **Suspected cause:** `compat/e2b/controlPlane.ts:65-70` creates the sandbox, *then* builds the
+  response. `toE2bCreateResponse` calls `mintEnvdAccessToken` (`compat/e2b/accessToken.ts:41-44`),
+  which throws under the default secret. `connect` (`controlPlane.ts:108-111`) mints too.
+- **Fix:**
+  - Set `PT_COMPAT_TOKEN_SECRET` per lane.
+  - Mint, or check that minting is possible, before the create, and answer a typed 503 when it is not.
+
+### C2. The current Python Daytona SDK cannot create or get a sandbox: `kvm` is missing
+- **Check:** `compat.daytona_py_sdk`.
+- **Repro:**
+  1. `pip install daytona` (0.224.1).
+  2. Run `Daytona().create(CreateSandboxFromSnapshotParams(snapshot="pt-base"))` against `<api>/api/daytona`.
+  3. It raises `DaytonaError: 1 validation error for Sandbox kvm Input should be a valid boolean [input_value=None]`.
+- **Evidence:** `daytona_api_client.models.sandbox.Sandbox.from_dict(GET /api/daytona/sandbox/{id})` fails on `kvm` alone.
+  With a shim that defaults `kvm=False`, the rest of the Python flow passes 27/29 rows. The two
+  failures are sessions (C6) and a list call in the test itself, since fixed.
+  The TS SDK 0.199 does not require the field.
+- **Suspected cause:** the Daytona sandbox mapper in `compat/daytona/adapters.ts:~204-224` has no `kvm`.
+- **Fix:** emit `kvm: false`. Pin the Python SDK in CI next to the TS pin.
+
+### C3. A compat input that fails native validation is a 500, not a 400
+- **Check:** `compat.daytona_rest_sandbox`.
+- **Repro:** `GET /api/daytona/sandbox/{id}/ports/0/preview-url` (or port 70000) answers
+  `500 {"statusCode":500,"message":"request failed (500)","code":"error"}`.
+  Native `POST /v1/sandboxes/{id}/expose {"port":0}` answers a 400 `bad_request`.
+- **Suspected cause:** `compat/core/dispatch.ts:29`. The internal `dispatcher` Hono app has no
+  `onError`, so a validator throw becomes Hono's default 500 text. The top level gets its 400s from
+  `server.ts:360 app.onError`. `unwrap()` (`sandboxService.ts:68-72`) then reports `request failed (500)`.
+  This hits every compat call that relays to a native route that validates by throwing.
+- **Fix:** give `dispatcher` the same `onError` mapping as `app`.
+
+### C4. Daytona's documented preview header `x-daytona-preview-token` is refused
+- **Check:** `compat.daytona_preview_token`.
+- **Repro:** take `url` and `token` from `GET /api/daytona/sandbox/{id}/ports/3000/preview-url`, then request the bare url:
+  - with no header: 404;
+  - with `x-daytona-preview-token: <token>`: 404, the same as no token;
+  - with `x-pt-preview-token: <token>`: passes the gate (502 on Dev, because of A4).
+- **Impact:** a migrated client that sends Daytona's documented header never gets past the gate.
+  The url works only because it embeds `?t=`.
+- **Suspected cause:** `apps/edge/src/previewToken.ts` `extractPreviewToken` dropped the header on
+  purpose. `previewToken.test.ts:3-6` says "nothing sends it to platinum", which is false for Daytona SDK users.
+- **Fix:** accept `x-daytona-preview-token` as an alias of `x-pt-preview-token`.
+
+### C5. Platform bookkeeping leaks into Daytona `labels` and E2B `metadata`
+- **Check:** `compat.metadata_roundtrip`.
+- **Repro:** create with `labels={"giga_run":…,"team":"giga"}`. Both of these come back with extra keys:
+  - `GET /api/daytona/sandbox/{id}` `labels`;
+  - `GET /api/e2b/sandboxes/{id}` `metadata`.
+- **Evidence:**
+  - The extra keys are `agent`, `res`, `network`, `exposures` and `code-toolbox-language`, depending on the sandbox's history.
+  - E2B `metadata` values are objects (for example `res: {cpuPct,…}`). Both SDKs type `metadata` as `Dict[str, str]`.
+- **Suspected cause:** the label mapper takes all of `sandboxes.metadata` (`compat/daytona/adapters.ts:194-201`). E2B's `toE2bSandbox` (`compat/e2b/map.ts:45+`) passes it through as is.
+- **Fix:** strip platform-reserved keys in both mappers.
+
+### C6. Dev's template cannot run what the Daytona SDK does next (environment, not code)
+- **Checks:** `compat.daytona_ts_sdk`, `compat.daytona_rest_sessions`.
+- **Evidence:**
+  - Every `/process/session*` call answers a typed 501: "this sandbox's in-VM agent predates managed processes … rebuild the template". Dev's pt-base has a stale invm-agent.
+  - `codeRun` javascript fails with "node is not installed in this sandbox's template".
+- **Fix:** rebuild Dev's pt-base. The checks stay red until then.
+
+### C9. The current Python E2B SDK creates through `POST /api/e2b/v2/sandboxes`, which is a 501
+- **Check:** `compat.e2b_py_sdk`.
+- **Repro:** `pip install e2b` (2.56.0), then `Sandbox.create(template="pt-base")` with `E2B_API_URL=<api>/api/e2b`.
+  It raises `SandboxException: 501: e2b-compat: POST /api/e2b/v2/sandboxes not implemented yet`.
+- **Comparison:** `e2b@2.35.0` (TS, the run.sh pin) posts to `/sandboxes` and gets C1's 500 instead.
+- **Suspected cause:** `compat/e2b/controlPlane.ts:96-97` routes only `GET /v2/sandboxes`. The v2 create falls through to the catch-all 501.
+- **Fix:** route `POST /v2/sandboxes` to the create handler (after C1), and pin the Python SDK in CI.
+
+### C7. The E2B envd half has no domain anywhere
+- **Check:** `compat.e2b_envd_domain`.
+- **Evidence:** `PT_E2B_DOMAIN` is unset on the Dev and prod CPs. The create response's `domain` is
+  empty, and `api.e2b.platinum.dev` does not resolve.
+- **Impact:** even after C1, the real SDK can only create, list, pause and kill. Every
+  `sandbox.commands` and `sandbox.files` call needs `49983-<id>.<domain>`.
+
+### C8. Smaller contract gaps (failing rows or notes)
+- **Daytona `getMetrics()` throws in `@daytona/sdk` 0.199.** It first calls `GET <base>/config` to
+  find `analyticsApiUrl`. Platinum 404s `/api/daytona/config`, so the SDK never reaches its fallback
+  `/sandbox/{id}/telemetry/metrics`, which Platinum does serve.
+  Fix: serve `GET /api/daytona/config` without `analyticsApiUrl`.
+- **Native and compat ids are one-way.** Compat ids are the lowercase ULID. Compat resolves both
+  forms. Native `/v1/sandboxes/<compat id>` answers 404, so an id copied from a Daytona or E2B
+  response does not work with `pt` or the SDKs.
+- **Start from archived was a 404 once.** It returned `404 sandbox_not_found` (the native code) for
+  a sandbox that read `archived`, in 1 of 4 runs (dev run `20261016T140135-5266ee`,
+  `compat.daytona_rest_fork_archive`). It did not reproduce in 3 direct tries. Cause unknown.
+- **The upload cap is not documented on the compat surface.** One upload is capped at 16,773,120
+  bytes by the host proxy. Over the cap is a typed 413 and the file is untouched (checked). The
+  Daytona SDK does not split, so a larger `uploadFile` fails.
+- **Archiving an `archiving` sandbox** answers 409 with `code: "error"`, not a specific code.
