@@ -1366,6 +1366,14 @@ def billing_mutations(ctx):
     if (code >= 500 or code == 0) and not (code == 503 and isinstance(b, dict) and b.get("code") in UNCONFIGURED):
         bad.append(f"POST payment-methods/sync -> {code}")
     acct = expect(*call(ctx, "GET", "/v1/billing/account")[:2], 200, "GET account")
+    if acct.get("billing_configured") is False:
+        # setup mints a Stripe SetupIntent where payments are live; only where they are
+        # off is it safe to call, and then it must refuse cleanly
+        code, b, _ = call(ctx, "POST", "/v1/billing/payment-methods/setup", {})
+        if code in (200, 201) or code == 0 or (code >= 500 and not (code == 503 and has_code(b))):
+            bad.append(f"payment-methods/setup with payments unconfigured -> {code} {show(b, 100)}")
+    else:
+        ctx.note("payment-methods/setup not called: payments are configured here and it would create a SetupIntent")
     if bad:
         raise Fail("; ".join(bad)[:1200])
     ctx.metric("balance_micros", acct.get("balance_micros"))
