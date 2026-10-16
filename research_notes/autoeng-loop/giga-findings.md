@@ -6,7 +6,7 @@ A failing check stays in the catalog until the bug is fixed.
 ## Files, processes, PTY, exec (checks_deep_files.py, checks_deep_process.py), dev 2026-10-16
 
 ### F1. SIGINT and SIGHUP are ignored in every guest process: ^C in a PTY does nothing
-- **Check:** `process.deep.pty_resize_input`
+- **Check:** `process.deep.ctrl_c_and_sigint_interrupt`
 - **Repro:** start `POST /processes {"cmd":["python3","-c","import time;time.sleep(300)"],"pty":true}`, then send stdin `"\u0003"`. The process keeps running and raises no KeyboardInterrupt. `POST /processes/{h}/signal {"signal":"INT"}` is ignored too.
 - **Evidence:**
   - `grep SigIgn /proc/self/status` shows `0000000000000003` in exec, in managed processes, in PTYs, and in invm-agent itself. PID 1 shows `0`.
@@ -36,27 +36,30 @@ A failing check stays in the catalog until the bug is fixed.
   - `ok` is the transport's ok, not sed's exit status (xargs exits 123).
 
 ### F4. `GET /files/stat` of an empty file has no `size`
-- **Check:** `files.deep.names_symlinks_empty_binary`
+- **Check:** `files.deep.stat_empty_file_has_size`
 - **Repro:** PUT a 0-byte file, then `GET /files/stat` returns `{"ok":true,"exit_code":0,"mode":420,"mtime":…}`. There is no `size`, so SDKs read `undefined`/`None`. `list` does report `size: 0`.
 - **Suspected cause:** `hosts/invm-agent/cmd/invm-agent/main.go:131` declares `Size int64 json:"size,omitempty"`, and `sandboxes.ts:5402` passes it through unchanged.
 
 ### F5. exec and processes run with HOME=/ while root's home is /root
-- **Check:** `exec.deep.contract_identity_codes`
+- **Check:** `exec.deep.home_is_users_home`
 - **Repro:** `POST /exec {"cmd":"echo $HOME"}` prints `/`. Root's home is `/root` in both `getent passwd root` and toolbox `user-home-dir`.
 - **Impact:** `~`, `git config --global`, `pip --user` and npm's cache land in `/`.
 - **Suspected cause:**
   - pt-init (`infra/scripts/template-from-docker.sh`, env section before `:891`) never exports HOME.
   - So everything inherits the kernel's `HOME=/` for init.
 
-### F6. A plain GET on `/terminal` is a 500 "upgrade failed", not the documented 426
-- **Check:** `pty.terminal_websocket`
-- **Repro:** `GET /v1/sandboxes/{id}/terminal` without `Upgrade: websocket` returns `500 text/plain "upgrade failed"`.
+### F6. `/terminal` upgrades before it validates: a plain GET is a 500, an unknown sandbox gets a 101
+- **Check:** `pty.terminal_refusals_are_http`
+- **Repro:**
+  - `GET /v1/sandboxes/{id}/terminal` without `Upgrade: websocket` returns `500 text/plain "upgrade failed"`. The route promises 426.
+  - A WebSocket upgrade on `sbx_000…` returns `101`, then the server closes with `(1011, 'no sandbox')`. It should be a 404.
 - **Suspected cause:**
-  - `apps/api/src/server.ts:3446` intercepts `/terminal` before `app.fetch()` and calls `server.upgrade` unconditionally.
-  - The Hono route's 426 at `sandboxes.ts:4596` is never reached.
+  - `apps/api/src/server.ts:3446` intercepts `/terminal` before `app.fetch()` and upgrades first.
+  - The Hono route's 404/409/426 checks (`sandboxes.ts:4588-4601`) are never reached.
+  - From the code, not verified: `open()` closes `1008 'forbidden'` for another org's id and `1011 'no sandbox'` for a missing one, so a caller can tell the two apart.
 
 ### F7. Toolbox `process/execute` without a command runs an empty shell (200) instead of 400
-- **Check:** `toolbox.process.execute_and_code_run`
+- **Check:** `toolbox.process.execute_requires_command`
 - **Repro:**
   - `POST /toolbox/{id}/process/execute {"cwd":"/tmp"}` returns `200 {"exitCode":2,"result":"sh: 1: Syntax error: end of file unexpected"}`.
   - The same call with `{"command":""}` returns `200 exitCode 0`.

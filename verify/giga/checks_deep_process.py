@@ -91,8 +91,6 @@ def exec_contract(ctx):
     if ident[:3] != ["root", "0", "/"]:
         raise Fail(f"identity {r['stdout']!r}, wanted root, uid 0, cwd /")
     broken = []
-    if ident[3:] != ["/root"]:
-        broken.append(f"exec runs with HOME={ident[3:]!r} but root's home (passwd, toolbox user-home-dir) is /root")
     for cmd, want in (("true", (0,)), ("false", (1,)), ("no-such-cmd-xyz", (127,)), ("exit 255", (255,)),
                       ("kill -9 $$", (137, -1))):
         code, r, _, raw = _exec(ctx, sid, {"cmd": cmd, "timeout_ms": 10000})
@@ -129,6 +127,19 @@ def exec_contract(ctx):
         broken.append(str(e)[:140])
     if broken:
         raise Fail(" | ".join(broken))
+
+
+@check("exec.deep.home_is_users_home", "exec")
+def exec_home(ctx):
+    """exec and managed processes see HOME as the user's home from passwd (root -> /root), the
+    same dir the toolbox user-home-dir reports; HOME=/ sends ~, git --global, pip --user to /."""
+    sid = _box(ctx)
+    out, _, _ = ctx.exec(sid, "echo \"$HOME\"; awk -F: -v u=\"$(id -un)\" '$1==u{print $6}' /etc/passwd")
+    home, pw = (out.split() + ["", ""])[:2]
+    code, b, _, _ = _http(ctx, "GET", f"/toolbox/{sid}/user-home-dir")
+    tb = (_j(b) or {}).get("dir")
+    if home != pw or home != tb:
+        raise Fail(f"exec HOME={home!r}, passwd home {pw!r}, toolbox user-home-dir {tb!r}")
 
 
 @check("exec.deep.timeout_returns_and_reaps", "exec")
@@ -291,18 +302,8 @@ def process_pty(ctx):
     g.until(lambda: "43 132" in _plogs(ctx, sid, h)["stdout"], 10, 0.3, "resized stty size 43 132")
     if "got:hello" not in _plogs(ctx, sid, h)["stdout"]:
         raise Fail(f"pty stdin not echoed back: {_plogs(ctx, sid, h)['stdout'][-120:]!r}")
-    _http(ctx, "POST", f"/v1/sandboxes/{sid}/processes/{h}/stdin", js={"data": "\x03"})
-    broken = []
-    if _pget(ctx, sid, h, wait_ms=5000)["running"]:
-        broken.append("^C on the pty did not interrupt the foreground sleep")
     code, b, _, _ = _http(ctx, "POST", f"/v1/sandboxes/{sid}/processes/{h}/resize", js={"cols": 0, "rows": 0})
     _refused(code, b, 400, "resize to 0x0")
-    h3 = _pstart(ctx, sid, {"cmd": ["sleep", "300"]})
-    _http(ctx, "POST", f"/v1/sandboxes/{sid}/processes/{h3}/signal", js={"signal": "INT"})
-    if _pget(ctx, sid, h3, wait_ms=5000)["running"]:
-        broken.append("signal INT did not end sleep (SIGINT is ignored in the guest's processes)")
-    out, _, _ = ctx.exec(sid, "grep SigIgn /proc/self/status", check_rc=False)
-    ctx.metric("exec_sigign", out.strip())
     h2 = _pstart(ctx, sid, {"cmd": ["sh", "-c", "read x; echo $x"], "pty": False})
     code, b, _, _ = _http(ctx, "POST", f"/v1/sandboxes/{sid}/processes/{h2}/stdin", js={"data": "closed-test", "close": True})
     if code != 200 or (_j(b) or {}).get("closed") is not True:
@@ -310,8 +311,27 @@ def process_pty(ctx):
     p = _pget(ctx, sid, h2, wait_ms=5000)
     if p["running"] or "closed-test" not in _plogs(ctx, sid, h2)["stdout"]:
         raise Fail("closing stdin did not deliver EOF to read")
+
+
+@check("process.deep.ctrl_c_and_sigint_interrupt", "exec")
+def process_sigint(ctx):
+    """^C typed into a PTY interrupts the foreground program and signal INT ends a process: guest
+    processes must not start with SIGINT/SIGHUP ignored (a REPL or dev server could not be stopped)."""
+    sid = _box(ctx)
+    broken = []
+    h = _pstart(ctx, sid, {"cmd": ["sh", "-c", "sleep 300; echo after"], "pty": True})
+    time.sleep(0.8)
+    _http(ctx, "POST", f"/v1/sandboxes/{sid}/processes/{h}/stdin", js={"data": "\x03"})
+    if _pget(ctx, sid, h, wait_ms=5000)["running"]:
+        broken.append("^C on a pty did not interrupt the foreground sleep")
+    h = _pstart(ctx, sid, {"cmd": ["sleep", "300"]})
+    _http(ctx, "POST", f"/v1/sandboxes/{sid}/processes/{h}/signal", js={"signal": "INT"})
+    if _pget(ctx, sid, h, wait_ms=5000)["running"]:
+        broken.append("signal INT did not end sleep")
+    out, _, _ = ctx.exec(sid, "grep SigIgn /proc/self/status", check_rc=False)
+    ctx.metric("exec_sigign", out.strip())
     if broken:
-        raise Fail("; ".join(broken) + f" [exec {out.strip()}]")
+        raise Fail("; ".join(broken) + f" [exec {out.strip()}, 0x3 = SIGHUP+SIGINT ignored]")
 
 
 @check("process.deep.output_volume_pagination", "exec")
@@ -518,17 +538,54 @@ def terminal_ws(ctx):
             raise Fail("terminal opened with ?token= printed nothing")
     finally:
         sock.close()
-    code, b, _, _ = _http(ctx, "GET", f"/v1/sandboxes/{sid}/terminal")
-    _refused(code, b, 426, "terminal without an upgrade")
     status, sock, rest = _ws_connect(ctx, f"/v1/sandboxes/{sid}/terminal")
     sock.close()
     if status != 401:
         raise Fail(f"terminal upgrade without a key -> HTTP {status}")
-    status, sock, rest = _ws_connect(ctx, "/v1/sandboxes/sbx_00000000000000000000000000/terminal",
-                                     {"Authorization": f"Bearer {ctx.t.key}"})
-    sock.close()
-    if status != 404:
-        raise Fail(f"terminal on an unknown sandbox -> HTTP {status}")
+
+
+def _ws_close_of(sock, rest):
+    """(close code, reason) the server sends right after an upgrade, or None."""
+    sock.settimeout(5)
+    buf = rest
+    try:
+        while len(buf) < 4:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+    except (socket.timeout, ssl.SSLError, OSError):
+        pass
+    if len(buf) >= 4 and buf[0] & 0x0F == 0x8:
+        n = buf[1] & 0x7F
+        return int.from_bytes(buf[2:4], "big"), buf[4:2 + n].decode("utf-8", "replace")
+    return None
+
+
+@check("pty.terminal_refusals_are_http", "exec")
+def terminal_refusals(ctx):
+    """/terminal refuses before upgrading, like every other route: no Upgrade header -> 426 and an
+    unknown sandbox -> 404, not a 101 followed by a close frame. A stopped sandbox is recorded."""
+    sid = _box(ctx)
+    broken = []
+    code, b, _, _ = _http(ctx, "GET", f"/v1/sandboxes/{sid}/terminal")
+    try:
+        _refused(code, b, 426, "terminal without an upgrade")
+    except Fail as e:
+        broken.append(str(e)[:140])
+    for target, want, what in (("sbx_00000000000000000000000000", 404, "unknown sandbox"), (sid, 409, "stopped sandbox")):
+        if what == "stopped sandbox":
+            g.stop(ctx, sid)
+        status, sock, rest = _ws_connect(ctx, f"/v1/sandboxes/{target}/terminal", {"Authorization": f"Bearer {ctx.t.key}"})
+        close = _ws_close_of(sock, rest) if status == 101 else None
+        sock.close()
+        ctx.metric(f"{what.split()[0]}_status", status)
+        if status != want and what == "unknown sandbox":
+            broken.append(f"terminal on a {what} -> HTTP {status}" + (f", then close {close}" if close else ""))
+        elif status != want:
+            ctx.note(f"terminal on a {what} -> HTTP {status}" + (f", then close {close}" if close else ""))
+    if broken:
+        raise Fail(" | ".join(broken))
 
 
 # ---------------------------------------------------------------- toolbox process surface
@@ -567,8 +624,7 @@ def toolbox_execute(ctx):
         code, b, _, _ = _http(ctx, "POST", f"{T}/process/code-run", js={"code": "raise SystemExit(4)", "language": "python"})
         if (_j(b) or {}).get("exitCode") != 4:
             raise Fail(f"{name} code-run exit code -> {b[:120]!r}")
-        for path, body, what in ((f"{T}/process/execute", {"cwd": "/tmp"}, "execute without a command"),
-                                 (f"{T}/process/code-run", {"language": "python"}, "code-run without code")):
+        for path, body, what in ((f"{T}/process/code-run", {"language": "python"}, "code-run without code"),):
             code, b, _, _ = _http(ctx, "POST", path, js=body)
             try:
                 _refused(code, b, 400, f"{name} {what}")
@@ -580,6 +636,22 @@ def toolbox_execute(ctx):
         answers[name] = j["result"]
     if answers["toolbox"] != answers["daytona"]:
         raise Fail(f"execute differs between surfaces: {answers}")
+    if broken:
+        raise Fail(" | ".join(broken))
+
+
+@check("toolbox.process.execute_requires_command", "exec")
+def toolbox_execute_requires_command(ctx):
+    """process/execute without a command (or with an empty one) is a 400, not a shell run of nothing."""
+    sid = _box(ctx)
+    broken = []
+    for name, T in _surfaces(sid):
+        for body in ({"cwd": "/tmp"}, {"command": ""}):
+            code, b, _, _ = _http(ctx, "POST", f"{T}/process/execute", js=body)
+            try:
+                _refused(code, b, 400, f"{name} execute {body}")
+            except Fail as e:
+                broken.append(str(e)[:140])
     if broken:
         raise Fail(" | ".join(broken))
 

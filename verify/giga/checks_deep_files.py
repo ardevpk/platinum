@@ -409,8 +409,6 @@ def names_symlinks(ctx):
     _, b, hd, _ = _get(ctx, sid, f"{d}/empty")
     if b != b"" or hd.get("content-length") != "0":
         raise Fail(f"empty file -> {len(b)} B content-length={hd.get('content-length')}")
-    stat_code, sb, _, _ = _http(ctx, "GET", f"/v1/sandboxes/{sid}/files/stat?path={g.q(d + '/empty')}")
-    empty_stat = _j(sb) or {}
     blob = bytes(range(256)) * 4096
     _put(ctx, sid, f"{d}/all-bytes.bin", blob)
     _, b, _, _ = _get(ctx, sid, f"{d}/all-bytes.bin")
@@ -423,8 +421,16 @@ def names_symlinks(ctx):
     ents, _ = _list(ctx, sid, d)
     if set(names) & set(ents):
         raise Fail(f"deleted names still listed: {sorted(set(names) & set(ents))}")
-    if stat_code != 200 or empty_stat.get("size") != 0:
-        raise Fail(f"stat of an empty file has no size 0 (HTTP {stat_code}): {sb[:160]!r} — clients read size=undefined")
+
+
+@check("files.deep.stat_empty_file_has_size", "files")
+def stat_empty_size(ctx):
+    """stat of a 0-byte file reports size 0 (an omitted size reads as undefined/None in SDKs)."""
+    sid = _box(ctx)
+    _put(ctx, sid, "/root/es/empty", b"")
+    code, b, _, _ = _http(ctx, "GET", f"/v1/sandboxes/{sid}/files/stat?path=/root/es/empty")
+    if code != 200 or (_j(b) or {}).get("size") != 0:
+        raise Fail(f"stat of an empty file has no size 0 (HTTP {code}): {b[:160]!r}")
 
 
 @check("files.deep.find_grep_replace", "files")
