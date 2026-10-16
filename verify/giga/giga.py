@@ -62,15 +62,17 @@ def cmd_run(a):
         out.write(json.dumps(header) + "\n")
         out.flush()
     results = []
-    # Correctness checks run in parallel (they are independent and cheap); perf
-    # checks run one at a time so they do not measure each other.
-    corr = [c for c in checks if c.kind == "correctness"]
+    # Correctness checks run in parallel (they are independent and cheap); destructive
+    # ones (host-side tricks, fleet-wide accounting) and perf checks run one at a time
+    # afterwards so they neither disturb nor measure each other.
+    corr = [c for c in checks if c.kind == "correctness" and c.cost != "destructive"]
+    serial = [c for c in checks if c.kind == "correctness" and c.cost == "destructive"]
     perf = [c for c in checks if c.kind == "perf"]
     with cf.ThreadPoolExecutor(max(1, a.parallel)) as ex:
         for r in ex.map(lambda c: core.run_check(c, target, run_id), corr):
             results.append(r)
             _emit(r, out)
-    for c in perf:
+    for c in serial + perf:
         r = core.run_check(c, target, run_id)
         results.append(r)
         _emit(r, out)
