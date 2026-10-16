@@ -294,6 +294,16 @@ def _until_reach(ctx, sid, items, want, timeout=20, what="policy"):
 
 # ---------------------------------------------------------------- API side
 
+def _tpl(ctx):
+    """meta.net_template names a template whose guest has working networking and python3; the
+    target's own template is checked for that separately (network.target_template_guest_network)."""
+    return ctx.t.meta.get("net_template") or ctx.t.template
+
+
+def _new(ctx):
+    return ctx.create(template=_tpl(ctx))
+
+
 def _expose(ctx, sid, port, **kw):
     code, b, ms = ctx.req("POST", f"/v1/sandboxes/{sid}/expose", {"port": port, **kw})
     if code != 200 or not isinstance(b, dict) or not b.get("url"):
@@ -307,7 +317,7 @@ def _create_raw(ctx, **extra):
     if ctx.created >= ctx.t.budget_sandboxes:
         raise Skip(f"budget: {ctx.t.budget_sandboxes} sandboxes per run on {ctx.t.name}")
     cpu, ram, disk = ctx.t.shape
-    body = {"template": ctx.t.template, "cpu": cpu, "ram_mb": ram, "disk_gb": disk, "wait": True,
+    body = {"template": _tpl(ctx), "cpu": cpu, "ram_mb": ram, "disk_gb": disk, "wait": True,
             "metadata": {"giga_run": ctx.run_id}, **extra}
     code, b, ms = ctx.req("POST", "/v1/sandboxes", body, timeout=180)
     if isinstance(b, dict) and b.get("id"):
@@ -491,13 +501,39 @@ def _contract_4xx(ctx, method, path, body, want, what, bad):
 
 # ======================================================================= expose
 
+@check("network.target_template_guest_network", "network")
+def target_template_net(ctx):
+    """The target's default template boots with eth0 UP, holding the address the host put on the
+    kernel command line, with a default route and working DNS: a rootfs whose init parses other
+    parameter names (pre-rename dnah_*) boots with no network while exec and files still work."""
+    sid, _ = ctx.create()
+    out, _, _ = ctx.exec(sid, "cat /sys/class/net/eth0/operstate 2>&1; cat /proc/cmdline; echo; cat /proc/net/route | awk '$2==\"00000000\"{print \"default\"}'; "
+                              "getent hosts example.com >/dev/null 2>&1 && echo dns-ok || echo dns-fail", check_rc=False)
+    lines = out.strip().splitlines()
+    state = lines[0].strip() if lines else "?"
+    ip = next((t.split("=", 1)[1] for t in out.split() if t.startswith("pt_ip=")), None)
+    code, row, _ = ctx.req("GET", f"/v1/sandboxes/{sid}")
+    ctx.metric("eth0", state)
+    problems = []
+    if state != "up":
+        problems.append(f"eth0 is {state!r}")
+    if "default" not in lines:
+        problems.append("no default route")
+    if "dns-ok" not in out:
+        problems.append("DNS fails")
+    if problems:
+        names = ctx.exec(sid, "grep -oE '(pt|dnah)_ip=' /sbin/pt-init 2>/dev/null | sort -u | tr '\\n' ' '", check_rc=False)[0].strip()
+        raise Fail(f"template {ctx.t.template}: {', '.join(problems)} (cmdline pt_ip={ip}, row internalIp={(row or {}).get('internalIp')}; "
+                   f"/sbin/pt-init parses {names or 'neither pt_ip= nor dnah_ip='})")
+
+
 @check("network.expose_contract", "network")
 def expose_contract(ctx):
     """POST /expose answers the documented ExposedPort for private http, public http, tcp and
     tcp+direct; re-expose mints a fresh token on the same host and keeps a tcp public_port;
     the row lists every port; DELETE /expose/:port answers {ok,id,port,remaining} without it;
     an exposed port with nothing listening is a bounded 5xx from the edge, never a hang or a 200."""
-    sid, _ = ctx.create()
+    sid, _ = _new(ctx)
     bad = []
     priv = _expose(ctx, sid, 8081)
     for k, typ in (("port", int), ("url", str), ("token", str), ("public", bool), ("protocol", str), ("sandbox_id", str)):
@@ -554,7 +590,7 @@ def expose_errors(ctx):
     """Every network route refuses bad input with a 4xx and a machine `code`, answers an unknown
     sandbox with 404 sandbox_not_found, and never 500s (expose, unexpose, revoke, /network,
     /egress-policy, create's expose list)."""
-    sid, _ = ctx.create()
+    sid, _ = _new(ctx)
     bad = []
     base = f"/v1/sandboxes/{sid}"
     for body, what in (({"port": 0}, "port 0"), ({"port": 65536}, "port 65536"), ({"port": "8080"}, "port as string"),
@@ -606,7 +642,7 @@ def preview_token_paths(ctx):
     """A private preview opens with ?t= and with the x-pt-preview-token header; refuses no token,
     a tampered token, another port's token, and an expired one (ttl_seconds); a public preview
     needs nothing. Refusals are 4xx, never 2xx or 5xx."""
-    sid, _ = ctx.create()
+    sid, _ = _new(ctx)
     for p in (8081, 8082, 8083, 8084):
         _serve(ctx, sid, p, f"m{p}")
     a = _expose(ctx, sid, 8081)
@@ -647,7 +683,7 @@ def preview_token_paths(ctx):
 def token_lifecycle(ctx):
     """Revoke kills exactly one token (a sibling minted by re-expose keeps working); unexpose kills
     every token ever minted for the port, and they stay dead after a re-expose that mints a new one."""
-    sid, _ = ctx.create()
+    sid, _ = _new(ctx)
     _serve(ctx, sid, 8090, "lifecycle")
     t1 = _expose(ctx, sid, 8090)
     _need_edge(t1["url"])
@@ -691,7 +727,7 @@ def token_lifecycle(ctx):
 def edge_first_byte(ctx):
     """First-byte latency of a preview URL from the runner: 20 fresh connections (dns, tcp, tls,
     ttfb split) and 50 keep-alive requests, beside the API's own /health as the control."""
-    sid, _ = ctx.create()
+    sid, _ = _new(ctx)
     _serve(ctx, sid, 8100, "ttfb")
     pub = _expose(ctx, sid, 8100, public=True)
     _need_edge(pub["url"])
@@ -729,7 +765,7 @@ def edge_first_byte(ctx):
 def edge_concurrency(ctx):
     """64 requests that each take 1 s in the guest finish together (the edge does not serialize a
     sandbox's traffic), and 256 short requests over 32 connections all answer 200."""
-    sid, _ = ctx.create()
+    sid, _ = _new(ctx)
     _serve(ctx, sid, 8110, "conc")
     pub = _expose(ctx, sid, 8110, public=True)
     _need_edge(pub["url"])
@@ -763,7 +799,7 @@ def edge_concurrency(ctx):
 def edge_large_bodies(ctx):
     """100 MiB down and 100 MiB up through the edge arrive byte-exact (sha256 on both ends), and a
     16 MiB chunked upload too; throughput in MB/s is the metric."""
-    sid, _ = ctx.create()
+    sid, _ = _new(ctx)
     _serve(ctx, sid, 8120, "big")
     pub = _expose(ctx, sid, 8120, public=True)
     _need_edge(pub["url"])
@@ -809,7 +845,7 @@ def edge_large_bodies(ctx):
 def edge_sse(ctx):
     """Server-sent events stream through the edge as they are written: the first event arrives in
     well under the stream's length and events arrive spread out, not in one buffered lump."""
-    sid, _ = ctx.create()
+    sid, _ = _new(ctx)
     _serve(ctx, sid, 8130, "sse")
     pub = _expose(ctx, sid, 8130, public=True)
     _need_edge(pub["url"])
@@ -846,7 +882,7 @@ def edge_sse(ctx):
 def edge_websocket(ctx):
     """A WebSocket upgrade passes the edge end to end: 101 with the right accept key, text and
     1 MiB binary echoes, ping/pong, a clean close; a private port's upgrade needs its token."""
-    sid, _ = ctx.create()
+    sid, _ = _new(ctx)
     _serve(ctx, sid, 8140, "ws")
     _serve(ctx, sid, 8141, "wsp")
     pub = _expose(ctx, sid, 8140, public=True)
@@ -922,7 +958,7 @@ def tcp_echo(ctx):
     """A tcp exposure carries bytes both ways through the region address and through the direct
     host address; proxy_protocol prepends a PROXY v1 line; unexpose closes the port and drops
     the connection already open."""
-    sid, _ = ctx.create()
+    sid, _ = _new(ctx)
     for p in (7000, 7001, 7002):
         _serve(ctx, sid, p, mode="tcp")
     reg = _expose(ctx, sid, 7000, protocol="tcp")
@@ -1111,7 +1147,7 @@ def _strip32(xs):
 def policy_replace(ctx):
     """POST /network REPLACES (a second deny drops the first), is enforced in the guest within
     seconds of the 200, reads back identically, survives stop/start (still enforced), and {} clears it."""
-    sid, _ = ctx.create()
+    sid, _ = _new(ctx)
     pr = [["tls", V4_A, 443], ["tls", V4_B, 443]]
     _until_reach(ctx, sid, pr, [True, True], 20, "open by default")
     code, b, ms = ctx.req("POST", f"/v1/sandboxes/{sid}/network", {"deny_out": [V4_B]})
@@ -1145,7 +1181,7 @@ def policy_hostnames(ctx):
     """allow_out hostnames + deny 0.0.0.0/0: the named host is reachable on 443 (SNI) and 80 (Host),
     *.github.com matches api.github.com but not github.com, everything else is blocked; a blocked
     HTTP request is 403 with X-Platinum-Egress: blocked; DNS keeps working."""
-    sid, _ = ctx.create()
+    sid, _ = _new(ctx)
     code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/network",
                          {"allow_out": ["example.com", "*.github.com"], "deny_out": ["0.0.0.0/0"]})
     if code != 200 or b.get("allow_internet_access") is not False or sorted(b.get("allow_out") or []) != ["*.github.com", "example.com"]:
@@ -1203,7 +1239,7 @@ def egress_modes(ctx):
     """Cloud metadata (169.254.169.254 and Scaleway's 169.254.42.42) never answers a guest, even with
     an open policy; /egress-policy mode=allow drops the listed CIDRs, mode=deny accepts only them,
     deny with [] blocks everything; each reads back on GET /network."""
-    sid, _ = ctx.create()
+    sid, _ = _new(ctx)
     meta = _probe(ctx, sid, [["http", "http://169.254.169.254/latest/meta-data/", None, 4],
                              ["http", "http://169.254.42.42/conf?format=json", None, 4],
                              ["http", "http://[fd00:ec2::254]/latest/meta-data/", None, 4], ["net"]])
@@ -1236,8 +1272,8 @@ def egress_modes(ctx):
 def neighbors(ctx):
     """One sandbox cannot reach another by its internal IP (HTTP to a listening port gets nothing
     back), while each reaches itself on 127.0.0.1; a preview token of one sandbox does not open the other's."""
-    a, _ = ctx.create()
-    b, _ = ctx.create()
+    a, _ = _new(ctx)
+    b, _ = _new(ctx)
     _serve(ctx, b, 8170, "neighbor-b")
     _serve(ctx, a, 8170, "neighbor-a")
     code, rb, _ = ctx.req("GET", f"/v1/sandboxes/{b}")
@@ -1250,6 +1286,8 @@ def neighbors(ctx):
     hit = [items[i][1] for i in range(len(ips)) if r[i].get("body") == "neighbor-b"]
     if hit:
         raise Fail(f"sandbox {a} reached its neighbour's server at {hit}")
+    if not _reach(_probe(ctx, a, [["tls", V4_A, 443]])[0]):
+        raise Skip("the attacking sandbox has no egress at all, so its failing to reach the neighbour proves nothing")
     own = _probe(ctx, b, [["http", "http://127.0.0.1:8170/hello"]])[0]
     if own.get("body") != "neighbor-b":
         raise Fail(f"neighbour cannot reach itself on 127.0.0.1: {own}")
@@ -1261,11 +1299,79 @@ def neighbors(ctx):
             raise Fail(f"sandbox a's token on sandbox b's preview -> {c} {body[:40]!r}")
 
 
+def _other_key(ctx):
+    k = os.environ.get("GIGA_OTHER_KEY", "")
+    path = ctx.t.meta.get("other_key_file")
+    if not k and path and os.path.exists(os.path.expanduser(path)):
+        k = open(os.path.expanduser(path)).read().strip()
+    if not k:
+        raise Skip("no second-org key (GIGA_OTHER_KEY or meta.other_key_file)")
+    return k
+
+
+def _as_b(ctx, kb, method, path, body=None, timeout=60):
+    code, b = g.raw(ctx, method, path, data=json.dumps(body).encode() if body is not None else None, auth=False, timeout=timeout,
+                    headers={"Authorization": f"Bearer {kb}", "Content-Type": "application/json"})
+    return code, g.jbody(b)
+
+
+def _exec_b(ctx, kb, sid, cmd, timeout_ms=30000):
+    code, b = _as_b(ctx, kb, "POST", f"/v1/sandboxes/{sid}/exec", {"cmd": cmd, "timeout_ms": timeout_ms}, timeout=timeout_ms / 1000 + 30)
+    out = ((b or {}).get("result") or b or {}) if isinstance(b, dict) else {}
+    return str(out.get("stdout") or "") if code == 200 else f"HTTP {code}"
+
+
+@check("network.cross_org_isolation_by_ip", "network")
+def cross_org(ctx):
+    """A sandbox of another organization cannot reach this org's sandbox by internal IP, nor this
+    org's sandbox reach it, in either direction. A direction whose attacker has no egress at all
+    proves nothing, so the attacker must reach the internet first (org B creates from
+    meta.other_net_template, else the target template)."""
+    kb = _other_key(ctx)
+    a, _ = _new(ctx)
+    _serve(ctx, a, 8171, "org-a")
+    cpu, ram, disk = ctx.t.shape
+    if ctx.created >= ctx.t.budget_sandboxes:
+        raise Skip("budget")
+    code, b = _as_b(ctx, kb, "POST", "/v1/sandboxes", {"template": ctx.t.meta.get("other_net_template") or ctx.t.template, "cpu": cpu,
+                                                       "ram_mb": ram, "disk_gb": disk, "wait": True, "metadata": {"giga_run": ctx.run_id}}, timeout=180)
+    if code not in (200, 201, 202) or not (b or {}).get("id"):
+        raise Fail(f"org B create -> {code}: {str(b)[:160]}")
+    c = b["id"]
+    ctx.created += 1
+    try:
+        _exec_b(ctx, kb, c, "cd /tmp && echo -n org-b > hello && (setsid python3 -m http.server 8171 --bind 0.0.0.0 </dev/null >/dev/null 2>&1 &) ; sleep 1; echo ok")
+        _, rc_row = _as_b(ctx, kb, "GET", f"/v1/sandboxes/{c}")
+        _, ra_row, _ = ctx.req("GET", f"/v1/sandboxes/{a}")
+        ip_c, ip_a = (rc_row or {}).get("internalIp"), (ra_row or {}).get("internalIp")
+        if not ip_c or not ip_a:
+            raise Skip(f"no internal IPs (a={ip_a}, b={ip_c})")
+        a_side = _probe(ctx, a, [["tls", V4_A, 443], ["http", f"http://{ip_c}:8171/hello", None, 4]])
+        b_cmd = ("python3 - <<'EOF'\nimport socket, ssl, urllib.request\n"
+                 "def net():\n    try:\n        s = socket.create_connection(('1.1.1.1', 443), 3); ssl._create_unverified_context().wrap_socket(s); return 'ok'\n"
+                 "    except Exception as e: return 'no'\n"
+                 f"def get():\n    try: return urllib.request.urlopen('http://{ip_a}:8171/hello', timeout=4).read().decode()\n"
+                 "    except Exception as e: return 'refused'\n"
+                 "print(net(), get(), open('/sys/class/net/eth0/operstate').read().strip())\nEOF")
+        b_side = _exec_b(ctx, kb, c, b_cmd).split()
+        ctx.note(f"a={ip_a} egress={a_side[0].get('r')} -> b: {a_side[1].get('status')}; b={ip_c} {b_side}")
+        if a_side[1].get("body") == "org-b":
+            raise Fail(f"SEVERITY-1: org A's sandbox read org B's server at {ip_c}:8171")
+        if len(b_side) >= 2 and b_side[1] == "org-a":
+            raise Fail(f"SEVERITY-1: org B's sandbox read org A's server at {ip_a}:8171")
+        proven = [d for d, ok in (("a->b", _reach(a_side[0]) and b_side[-1:] == ["up"]), ("b->a", b_side[:1] == ["ok"])) if ok]
+        ctx.metric("directions_proven", proven)
+        if not proven:
+            raise Skip(f"neither direction is meaningful: org B's sandbox has no network ({b_side})")
+    finally:
+        _as_b(ctx, kb, "DELETE", f"/v1/sandboxes/{c}")
+
+
 @check("network.policy_header_rules", "network")
 def header_rules(ctx):
     """A rules transform injects a static header into HTTPS requests to that host (TLS terminated by
     the sandbox's own CA, which the guest trusts) and reads back on GET /network; other hosts pass untouched."""
-    sid, _ = ctx.create()
+    sid, _ = _new(ctx)
     echo_hosts = ("httpbin.org", "postman-echo.com")
     base = _probe(ctx, sid, [["http", f"https://{h}/headers", None, 10] for h in echo_hosts])
     host = next((h for h, r in zip(echo_hosts, base) if r.get("status") == 200), None)
@@ -1307,7 +1413,7 @@ def daytona_network(ctx):
     """Daytona network-settings on both mounts: GET mirrors native GET /network; the vendor shape
     networkBlockAll:true really blocks the guest (the lockdown-opened-the-box regression);
     networkAllowList allows only the listed CIDR; a native body {} clears; unknown id is 404."""
-    sid, _ = ctx.create()
+    sid, _ = _new(ctx)
     native = _net_get(ctx, sid)
     for pre in DAYTONA:
         got = _net_get(ctx, sid, f"{pre}/{sid}/network-settings")
@@ -1341,7 +1447,7 @@ def daytona_ports(ctx):
     """Daytona preview-url mints a private link that opens the port (token = the URL's t=), on both
     mounts; toolbox-proxy-url answers a URL; toolbox /port lists a listening port and /port/:p/in-use
     says true/false; a bad port is 400 invalid_request, never 500; unknown ids are 404."""
-    sid, _ = ctx.create()
+    sid, _ = _new(ctx)
     _serve(ctx, sid, 8180, "dt-preview")
     bad = []
     for pre in DAYTONA:
@@ -1391,7 +1497,7 @@ def daytona_ports(ctx):
 def e2b_network(ctx):
     """E2B's network routes are the native ones: POST with the SDK's camelCase denyOut and with
     snake_case both apply (enforced in the guest), GET equals native GET, {} clears, unknown id is 404."""
-    sid, _ = ctx.create()
+    sid, _ = _new(ctx)
     pr = [["tls", V4_A, 443], ["tls", V4_B, 443]]
     code, b, _ = ctx.req("POST", f"/api/e2b/sandboxes/{sid}/network", {"denyOut": [V4_B]})
     if code != 200:
