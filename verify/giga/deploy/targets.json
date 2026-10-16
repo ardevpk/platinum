@@ -9,8 +9,8 @@
   ],
   "template": "kortix-twin",
   "shape": [
-   2,
-   4096,
+   4,
+   8192,
    20
   ],
   "budget_sandboxes": 200,
