@@ -6,7 +6,7 @@ at once?** Every scenario below exists because prod either hurt users that way a
 or would if a number moved. [METRICS.md](METRICS.md) defines the metric names used here.
 [STARTKINDS.md](STARTKINDS.md) covers single-operation latency.
 
-Status: **built** = a check in `checks_load.py` (or named file) runs today; **spec** =
+Status: **built** = a check in `checks_load.py` (or the named file) runs today; **spec** =
 defined here, not yet built.
 
 ---
@@ -111,7 +111,7 @@ Each scenario lists:
 
 ### B. Start and stop storms (the 88% of prod starts that are resumes)
 
-**L5 `load.resume_storm`** (spec)
+**L5 `load.resume_storm`** (built, `checks_load_storms.py`; opt-in `GIGA_LOAD=1`)
 - **Why:**
   - after a host restart, a deploy or the morning rush, many stopped boxes start at once;
   - 88% of prod starts are fetch-resumes whose cost is the S3 fetch;
@@ -130,7 +130,11 @@ Each scenario lists:
   - the state check on **every** box.
 - **Pass:** 0 state losses (a cold boot counts as a failure). Remote p99 ≤ 3× solo remote. No box is left in a transitional state after 120 s.
 
-**L6 `load.stop_storm`, snapshot upload storm** (spec)
+- **Results:**
+  - Dev smoke 2026-10-16 (4 boxes, local only, `GIGA_LOAD_SMOKE=1`): PASS, TTFC ~1.1 s, 0 state losses.
+  - Twin: queued behind the release gates (`storm-plan` on the bench CP).
+
+**L6 `load.stop_storm`, snapshot upload storm** (built, `checks_load_storms.py`; opt-in `GIGA_LOAD=1`)
 - **Why:**
   - every stop writes a snapshot locally (~165 MB of host writes per stop), then publishes it to S3;
   - #1560 (ionice) and #1602 (stop-snap TTL + disk guard) exist because stop I/O starved the host;
@@ -147,7 +151,11 @@ Each scenario lists:
   - the victim's exec p99 ≤ 3× solo and create TTFC ≤ 2× solo;
   - a resume of each box afterwards passes the state check.
 
-**L11 `load.fork_storm`** (spec)
+- **Results:**
+  - Dev smoke 2026-10-16 (3 boxes, 512 MB dirty RAM each): stop p50 **13.3 s**; victim create p50 715 → 1,884 ms (2.6×, 3 samples); after resume, **one guest clock was 2.82 s off** (state check limit 2.5 s).
+  - Twin: queued.
+
+**L11 `load.fork_storm`** (built, `checks_load_storms.py`; opt-in `GIGA_LOAD=1`)
 - **Why:** agents fan out: `flow.fork_fanout_5` takes 1.5–3.1 s for 5 forks.
 - **Load:** one 4 GB parent with a 1 GB working set forks 5, 10, 20 and 40 children at once.
 - **Measure:**
@@ -159,7 +167,11 @@ Each scenario lists:
   - per-child disk ≤10% of the parent's;
   - child p99 at 20 ≤ 3× a single fork.
 
-**L20 `load.cold_template_wave`** (spec)
+- **Results:**
+  - Dev smoke 2026-10-16: a single fork succeeded; 3 forks at once were all refused 503 `host saturated`, reported as sheds.
+  - Twin: queued.
+
+**L20 `load.cold_template_wave`** (built, `checks_load_storms.py`; opt-in `GIGA_LOAD=1`)
 - **Why:**
   - the first create of a new or updated template on a host fetches every chunk;
   - the hot-template gate is 36% of the prod create tail;
@@ -174,6 +186,10 @@ Each scenario lists:
   - chunk fetch MB/s;
   - how many creates waited on one fetch (dedup).
 - **Pass:** cold p99 ≤ 3× warm p99. Exactly one fetch per chunk per host. No create fails.
+
+- **Results:**
+  - Dev smoke 2026-10-16 (3 creates, 64 MB blob): PASS, cold p99 2,380 ms vs warm 1,575 ms. On Dev the cache can't be emptied (no host access), so this is API-only.
+  - Twin: queued.
 
 ### C. Fairness, limits and the control plane
 
