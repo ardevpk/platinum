@@ -15,7 +15,10 @@ git archive --format=tar "$REF" verify/giga | ssh -i "$KEY" -o BatchMode=yes "$C
    for f in /opt/giga/checks_*.py; do [ -e "$f" ] || continue; [ -e "/opt/giga.new/${f##*/}" ] && continue; cp -p "$f" /opt/giga.new/; echo "kept ${f##*/} (on the CP, not in the ref)"; done;
    [ -f /opt/giga.new/deploy/run.sh ] && cp /opt/giga.new/deploy/run.sh /opt/giga.new/run.sh && chmod +x /opt/giga.new/run.sh || true;
    [ -f /opt/giga.new/deploy/alert.py ] && cp /opt/giga.new/deploy/alert.py /opt/giga.new/alert.py || true;
-   rm -rf /opt/giga.prev; [ -d /opt/giga ] && mv /opt/giga /opt/giga.prev; mv /opt/giga.new /opt/giga;
+   # Keep every replaced copy for 2 days: long-running load plans (giga-*-plan units) cd into /opt/giga
+   # once and keep that directory as their cwd; deleting it under them broke their next item.
+   [ -d /opt/giga ] && mv /opt/giga /opt/giga.prev.$(date +%s); mv /opt/giga.new /opt/giga;
+   find /opt -maxdepth 1 -name "giga.prev*" -mtime +2 -exec rm -rf {} + ;
    ls /opt/giga | tr "\n" " "; echo;
    [ -f /opt/giga/deploy/targets.json ] && (cd /opt/giga && python3 giga.py targets-check | head -12) || true'
 echo "synced $(git rev-parse --short "$REF") -> $CP:/opt/giga"
