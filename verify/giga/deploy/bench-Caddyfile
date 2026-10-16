@@ -1,0 +1,28 @@
+# Bench CP (78.232.61.137): sandbox preview URLs only. Installed 2026-10-16 for giga eval parity.
+#
+# Prod: Caddy on the CP terminates TLS for *.<region>.sbx.platinum.dev and proxies to Bun :3000
+# (infra/caddy/Caddyfile, snippet proxy_to_bun); Bun sandboxProxy -> host edge :80 -> guest.
+# Bench: the same hop over plain HTTP, because sslip.io names cannot get a wildcard certificate.
+# The CP env carries PT_SBX_DOMAIN=78.232.61.137.sslip.io and PT_SBX_PUBLIC_PORT=80, so
+# preview URLs are http://<port>-<id>.78.232.61.137.sslip.io/ and resolve here.
+{
+	admin localhost:2019
+	auto_https off
+}
+
+http://*.78.232.61.137.sslip.io, http://*.*.78.232.61.137.sslip.io {
+	encode zstd gzip
+	header X-Robots-Tag "noindex, nofollow"
+	reverse_proxy 127.0.0.1:3000 {
+		header_up X-Real-IP {remote_host}
+		header_up Host {host}
+		transport http {
+			versions 1.1
+			dial_timeout 5s
+			response_header_timeout 90s
+			keepalive 2m
+			keepalive_idle_conns 32
+		}
+		flush_interval -1
+	}
+}
