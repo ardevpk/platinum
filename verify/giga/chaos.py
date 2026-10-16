@@ -457,6 +457,17 @@ class CpLinkDrop(Fault):
         super().__init__(ctx)
         self.duration_s, self.hosts = duration_s, []
 
+    def rules(self, ips):
+        r = [f"nft add table {self.TABLE}",
+             f"nft add chain {self.TABLE} out '{{ type filter hook output priority -10 ; }}'",
+             f"nft add chain {self.TABLE} in '{{ type filter hook input priority -10 ; }}'"]
+        for ip in ips:
+            r += [f"nft add rule {self.TABLE} out ip daddr {ip} tcp sport 22 accept",
+                  f"nft add rule {self.TABLE} out ip daddr {ip} drop",
+                  f"nft add rule {self.TABLE} in ip saddr {ip} tcp dport 22 accept",
+                  f"nft add rule {self.TABLE} in ip saddr {ip} drop"]
+        return r
+
     def preflight(self):
         hosts = lm.hosts_of(self.ctx)
         if not hosts:
@@ -468,14 +479,7 @@ class CpLinkDrop(Fault):
             ips = sorted(set(host_run(h, f"getent ahostsv4 {name} | awk '{{print $1}}'", timeout=30).split())) if name else []
             if not ips:
                 raise Skip(f"{h[0]}: cannot resolve the CP ({url!r})")
-            rules = [f"nft add table {self.TABLE}",
-                     f"nft add chain {self.TABLE} out '{{ type filter hook output priority -10 ; }}'",
-                     f"nft add chain {self.TABLE} in '{{ type filter hook input priority -10 ; }}'"]
-            for ip in ips:
-                rules += [f"nft add rule {self.TABLE} out ip daddr {ip} tcp sport 22 accept",
-                          f"nft add rule {self.TABLE} out ip daddr {ip} drop",
-                          f"nft add rule {self.TABLE} in ip saddr {ip} tcp dport 22 accept",
-                          f"nft add rule {self.TABLE} in ip saddr {ip} drop"]
+            rules = self.rules(ips)
             if host_run(h, f"nft list table {self.TABLE} 2>/dev/null | head -1", timeout=30).strip():
                 raise Skip(f"{h[0]}: a {self.TABLE} table already exists (a previous run's leftover?)")
             plans.append((h, rules, ips))
