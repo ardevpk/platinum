@@ -122,14 +122,18 @@ def start(ctx, sid, timeout=300):
 HOLD_STOPPED_S = 3.0
 
 
+TICK_FILE = "/dev/shm/giga-tick"
+
+
 def arm_freeze_witness(ctx, sid):
     """A guest process that stamps the wall clock every 100 ms. A real stop freezes the
-    whole VM, so after start its stamps show a gap at least as long as the box was held
-    stopped; a stop the API only claimed (the VM kept running) shows none. RAM, processes
-    and disk all survive a stop that never happened, so only this can tell (mutation
-    stop_lie, verify/giga/MUTATION.md)."""
-    ctx.exec(sid, "setsid sh -c 'while :; do date +%s.%N; sleep 0.1; done >> /dev/shm/giga-tick' "
+    whole VM, so no stamp is written while it is stopped; a stop the API only claimed (the
+    VM kept running) keeps writing them. RAM, processes and disk all survive a stop that
+    never happened, so only this can tell (mutation stop_lie, verify/giga/MUTATION.md).
+    Leaves a mark (host time, stamp count) on ctx for verify_froze."""
+    ctx.exec(sid, f"setsid sh -c 'while :; do date +%s.%N; sleep 0.1; done >> {TICK_FILE}' "
                   "</dev/null >/dev/null 2>&1 & sleep 0.4")
+    ctx.__dict__.setdefault("_freeze_marks", {})[sid] = freeze_mark(ctx, sid)
 
 
 def hold_stopped():
@@ -137,17 +141,64 @@ def hold_stopped():
     time.sleep(HOLD_STOPPED_S)
 
 
-def verify_froze(ctx, sid, what):
-    out = ctx.exec(sid, "awk 'NR>1{d=$1-p; if(d>m)m=d} {p=$1} END{printf \"%.3f\", m+0}' /dev/shm/giga-tick",
-                   check_rc=False)[0].strip()
+def freeze_mark(ctx, sid):
+    """(host time, stamps written so far): the start of a freeze window."""
+    out = ctx.exec(sid, f"wc -l < {TICK_FILE}", check_rc=False)[0].strip()
+    return time.time(), int(out) if out.isdigit() else 0
+
+
+def freeze_since(ctx, sid, mark):
+    """How long the guest was frozen since `mark`, judged by COUNTING its stamps against host
+    time, never by the guest's own clock.
+
+    The old witness read the longest gap between the guest's wall-clock stamps. That gap
+    only appears once the agent has stepped the guest clock after the resume AND the ticker
+    has written a stamp after the step. A client next to the API (the bench CP, 127.0.0.1)
+    read the file ~80 ms after the resume, before any post-resume stamp existed, and saw
+    only pre-stop stamps: twin 0.157 s and lane 0.139 s while both hosts' journals show
+    "paused+saved" then "resumed from stop-snap" (2026-10-16). Counting needs no clock:
+    a running guest writes one stamp per tick, a frozen one writes none.
+
+    Waits for two fresh stamps first (the ticker runs again), then returns
+    {frozen_s, gap_s, lines, tick_s, clock_lag_s}."""
+    t0, n0 = mark
+    script = (f"f={TICK_FILE}; n=$(wc -l < $f); i=0; "
+              "while [ \"$(wc -l < $f)\" -lt $((n+2)) ] && [ $i -lt 60 ]; do sleep 0.05; i=$((i+1)); done; "
+              f"awk -v from={n0} 'NR>1{{d=$1-p; if(d>0.05&&d<0.5){{s+=d;c++}}; if(NR>from&&d>m)m=d}} {{p=$1}} "
+              "END{printf \"%d %.3f %.4f %.3f\", NR, m+0, (c?s/c:0.1), p}' $f")
+    out = ctx.exec(sid, script, check_rc=False)[0].strip().split()
+    t1 = time.time()
     try:
-        gap = float(out)
-    except ValueError:
-        raise Fail(f"{what}: the freeze witness left no clock stamps ({out[:60]!r})")
-    ctx.metric("freeze_gap_s", round(gap, 3))
-    if gap < HOLD_STOPPED_S * 0.66:
-        raise Fail(f"{what}: the guest never froze: its longest pause between 100 ms clock stamps is "
-                   f"{gap:.2f}s though it was held stopped {HOLD_STOPPED_S:.0f}s, so the VM kept running through the 'stop'")
+        lines, gap, tick, last = int(out[0]), float(out[1]), float(out[2]), float(out[3])
+    except (IndexError, ValueError):
+        raise Fail(f"the freeze witness left no clock stamps ({' '.join(out)[:60]!r})")
+    running = max(0, lines - n0) * tick
+    return {"frozen_s": round((t1 - t0) - running, 3), "gap_s": gap, "lines": lines - n0,
+            "tick_s": round(tick, 4), "clock_lag_s": round(t1 - last, 3)}
+
+
+def verify_froze(ctx, sid, what, min_frozen_s=None):
+    """Fail unless the VM really stood still while it was 'stopped'.
+
+    The verdict is the stamp count (freeze_since). The wall-clock gap is a second witness
+    that also tells a frozen guest whose clock was never stepped forward afterwards (a
+    real bug: TLS/JWT/cron run behind) from one whose step just has not landed yet."""
+    mark = (ctx.__dict__.get("_freeze_marks") or {}).get(sid)
+    if not mark:
+        raise Fail(f"{what}: verify_froze without arm_freeze_witness")
+    r = freeze_since(ctx, sid, mark)
+    for k in ("frozen_s", "gap_s", "clock_lag_s"):
+        ctx.metric(f"freeze_{k}", r[k])
+    ctx.metric("freeze_gap_s", round(r["gap_s"], 3))
+    need = HOLD_STOPPED_S * 0.5 if min_frozen_s is None else min_frozen_s
+    if r["frozen_s"] < need:
+        raise Fail(f"{what}: the guest never froze: it wrote {r['lines']} stamps ({r['tick_s'] * 1000:.0f} ms apart) "
+                   f"over the window, leaving only {r['frozen_s']:.2f}s unaccounted though it was held stopped "
+                   f"{HOLD_STOPPED_S:.0f}s, so the VM kept running through the 'stop'")
+    if r["gap_s"] < HOLD_STOPPED_S * 0.66 and r["clock_lag_s"] > 2.5:
+        raise Fail(f"{what}: the VM froze (~{r['frozen_s']:.1f}s without stamps) but its clock was not stepped "
+                   f"forward after the resume: the guest reads {r['clock_lag_s']:.1f}s behind the host")
+    return r
 
 
 def has(ctx, sid, binary):

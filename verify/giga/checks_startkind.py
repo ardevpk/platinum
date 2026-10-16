@@ -30,6 +30,7 @@ import threading
 import time
 
 from core import Fail, Skip, check, clock
+import gutil as g
 
 VMS = "/var/platinum/data/vms"
 TEMPLATES = "/var/platinum/data/templates"
@@ -186,9 +187,11 @@ def resume_cycles(ctx, kind, n, wait_s=0.0, evict=False, mb=128, shape=None):
     """n stop/start cycles on ONE sandbox, each verified as the same machine."""
     sid, _ = ctx.create(shape=fit(ctx, shape or ctx.t.shape))
     sha, pid = arm_state(ctx, sid, mb)
-    phases, skews = [], []
+    g.arm_freeze_witness(ctx, sid)
+    phases, skews, frozen = [], [], []
     for i in range(n):
         since = host_now(ctx) if has_host(ctx) else None
+        mark = g.freeze_mark(ctx, sid)
         stop(ctx, sid)
         if evict and not evict_local_stopsnap(ctx, sid, since):
             ctx.note(f"{kind} cycle {i}: snapshot publication not confirmed; cycle skipped (harness, not a resume result)")
@@ -199,12 +202,26 @@ def resume_cycles(ctx, kind, n, wait_s=0.0, evict=False, mb=128, shape=None):
             time.sleep(wait_s)
         ttfc = timed_start(ctx, sid)
         skews.append(verify_same_machine(ctx, sid, sha, pid, f"{kind} cycle {i}"))
+        # A stop that never stopped keeps RAM, process and clock, so the checks above pass it
+        # as a fast resume. Two witnesses that cannot be fooled that way: the guest wrote no
+        # stamps while 'stopped' (counted, not clock-read), and the host logged a resume.
+        fz = g.freeze_since(ctx, sid, mark)
+        frozen.append(fz["frozen_s"])
+        if wait_s >= 1.0 and fz["frozen_s"] < 0.5 * wait_s:
+            raise Fail(f"{kind} cycle {i}: the guest never froze: {fz['lines']} stamps written across a "
+                       f"{wait_s:.0f}s 'stop' ({fz['frozen_s']:.2f}s unaccounted), so this was no resume")
+        ph = host_phases(ctx, sid, since, "resume")
+        if has_host(ctx) and since and not (ph.get("resume_total") or ph.get("fetch_total")):
+            raise Fail(f"{kind} cycle {i}: the host logged no [resume-timing] for this start, so it was not a "
+                       "stop-snapshot resume (a stop that never stopped, or a cold boot)")
         ctx.time(f"{kind}_ttfc", ttfc)
-        phases.append(host_phases(ctx, sid, since, "resume"))
+        phases.append(ph)
     if not ctx.timings.get(f"{kind}_ttfc"):
         raise Skip(f"{kind}: no cycle could be measured")
     if skews:
         ctx.metric(f"{kind}_clock_skew_max_s", round(max(skews), 3))
+    if frozen:
+        ctx.metric(f"{kind}_frozen_min_s", round(min(frozen), 3))
     record_host(ctx, kind, phases)
 
 

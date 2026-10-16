@@ -141,6 +141,8 @@ What we promise, to be proven cell by cell.
 
 The reduced matrix. The aggressor is org B on Dev's 2 hosts.
 
+**Caveat: C0 was not idle.** Devwatch's full Dev run (203 checks, 4 at a time, version 4cd2bf06a) ran from 21:10 for the whole matrix, so every column, C0 included, ran beside it. Inside devwatch (`--continuity`) the matrix runs after the checks, never beside them. Run a manual Dev matrix under `flock /run/giga-devwatch.lock`.
+
 |    | C0 | C1 create storm | C2 resume storm | C6 tenant flood |
 |---|---|---|---|---|
 | W1 agent quick session | ✓ | ~ | ~ | ✓ |
@@ -153,7 +155,7 @@ The reduced matrix. The aggressor is org B on Dev's 2 hosts.
   - **W1:** create→first exec 928 ms, stop 616 ms, start 810 ms, edge after resume 29 ms.
   - **W5:** echo p99 197 ms. **W6:** TTFB p99 39 ms, WebSocket RTT p99 15 ms.
   - **W8:** resume 1.3–3.0 s.
-- **W5 and W7 × C0 are ✗ in one of 3 reps.** In the same no-load slice (21:15:32–21:16:02), both process streams went silent for 1.6 s at once, against a 1 s budget. That slice began with W1 creating its box; the cause is unknown (giga-findings). The harness now records when each longest gap began (`max_gap_at`), so the next one can be lined up with what ran then.
+- **W5 and W7 × C0 are ✗ in one of 3 reps** (with devwatch's run going, see the caveat). In the same no-load slice (21:15:32–21:16:02), both process streams went silent for 1.6 s at once, against a 1 s budget. That slice began with W1 creating its box; the cause is unknown (giga-findings). The harness now records when each longest gap began (`max_gap_at`), so the next one can be lined up with what ran then.
 - **C1 (6 creates per 10 s from another org) and C2 (4 boxes resuming at once) degrade W1 and W8:**
   - creates 1.9–7.8 s (C0: 0.93 s);
   - resumes 6.6–12.9 s (C0: 1.3–3.0 s);
