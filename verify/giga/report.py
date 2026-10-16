@@ -203,7 +203,67 @@ def scorecard(rid, e, ops=None):
             "start_kinds": start_kinds, "load": load, "incomplete": bool(h.get("checks")) and len(rows) < len(h["checks"])}
     if ops:
         card["coverage"] = coverage(ops, rows)
+    mats = matrices(e)
+    if mats:
+        card["continuity"] = {k: {kk: m.get(kk) for kk in ("rows", "cols", "reps", "intensity", "cells", "severity1")}
+                              for k, m in mats.items()}
     return card
+
+
+# ---------------------------------------------------------------- continuity (CONTINUITY.md)
+GRADE = {"✓": 0, "~": 1, "✗": 2}
+
+
+def matrices(e):
+    """{check: matrix} of every continuity run in one run's rows."""
+    out = {}
+    for r in e["rows"].values():
+        m = (r.get("metrics") or {}).get("continuity")
+        if isinstance(m, dict) and m.get("cells"):
+            out[r["check"]] = m
+    return out
+
+
+def matrix_text(m):
+    cols = m["cols"]
+    lines = [f"    continuity: {m.get('intensity')} intensity, {m.get('reps')} reps per cell (✓ uninterrupted, ~ degraded, ✗ interrupted, — n/a)",
+             "          " + "".join(f"{c:>5}" for c in cols)]
+    for r in m["rows"]:
+        lines.append(f"    {r:>5} " + "".join(f"{m['cells'].get(f'{r}|{c}', {}).get('grade', ' '):>5}" for c in cols))
+    for k, v in m["cells"].items():
+        if v.get("grade") in ("~", "✗"):
+            lines.append(f"    {k.replace('|', '×')} {v['grade']}: " + "; ".join(v.get("reasons") or [])[:160])
+    if m.get("severity1"):
+        lines.append("    SEVERITY-1 state loss: " + "; ".join(m["severity1"])[:300])
+    return lines
+
+
+def continuity_diff(runs, rid):
+    """Each cell's grade against the same cell in the most recent earlier matrix (same check,
+    same intensity): worse = ✓→~, ✓→✗, ~→✗; better the other way."""
+    idx = [r for r, _ in runs].index(rid)
+    cur = matrices(runs[idx][1])
+    worse, better = [], []
+    for chk, m in cur.items():
+        for cell, v in m["cells"].items():
+            now = v.get("grade")
+            if now not in GRADE:
+                continue
+            for prid, e in reversed(runs[:idx]):
+                pm = matrices(e).get(chk)
+                if not pm or pm.get("intensity") != m.get("intensity"):
+                    continue
+                prev = (pm["cells"].get(cell) or {}).get("grade")
+                if prev not in GRADE:
+                    continue
+                item = {"cell": cell.replace("|", "×"), "prev": prev, "now": now, "prev_run": prid,
+                        "reasons": (v.get("reasons") or [])[:3]}
+                if GRADE[now] > GRADE[prev]:
+                    worse.append(item)
+                elif GRADE[now] < GRADE[prev]:
+                    better.append(item)
+                break
+    return {"worse": worse, "better": better}
 
 
 def coverage(ops, rows):
@@ -270,6 +330,8 @@ def diff(runs, rid, flaky_set=None):
             out["drift"].append({"timing": k, "p50": round(v, 1), "baseline_p50": round(b, 1), "runs": len(base),
                                  "pct": round(100.0 * (v - b) / b, 1) if b else None,
                                  "direction": "slower" if v > b else "faster"})
+    cd = continuity_diff(runs, rid)
+    out["continuity_worse"], out["continuity_better"] = cd["worse"], cd["better"]
     return out
 
 
@@ -297,7 +359,12 @@ def text(card, d=None, fl=None):
         for dr in d["drift"]:
             lines.append(f"    PERF {dr['direction'].upper()} {dr['timing']}: p50 {dr['p50']:.0f} ms vs {dr['baseline_p50']:.0f} ms "
                          f"(median of {dr['runs']} runs, {dr['pct']:+.0f}%)")
-        if not any(d[k] for k in ("regression", "flaky", "new_failing", "fixed", "known", "drift")):
+        for i in d.get("continuity_worse") or []:
+            lines.append(f"    CONTINUITY WORSE {i['cell']}: {i['prev']} -> {i['now']}  " + "; ".join(i["reasons"])[:120])
+        for i in d.get("continuity_better") or []:
+            lines.append(f"    continuity better {i['cell']}: {i['prev']} -> {i['now']}")
+        if not any(d.get(k) for k in ("regression", "flaky", "new_failing", "fixed", "known", "drift",
+                                      "continuity_worse", "continuity_better")):
             lines.append("    nothing changed")
     elif card["failing"]:
         lines.append(f"  failing ({len(card['failing'])}):")
@@ -314,6 +381,9 @@ def text(card, d=None, fl=None):
         t = " ".join(f"{k}={x['p50']:.0f}" for k, x in list(v["timings"].items())[:8])
         m = [f"{k}={x:g}" for k, x in v["metrics"].items() if re.search(KEY_METRIC, k)][:10]
         lines.append(f"  {v['status'].upper():5s} {chk}: {t}" + (f"\n          {' '.join(m)}" if m else ""))
+    for chk, m in (card.get("continuity") or {}).items():
+        lines.append(f"  {chk}:")
+        lines += matrix_text(m)
     if fl:
         lines.append(f"  flaky checks ({len(fl)}): " + ", ".join(
             f"{k} (" + (f"{v['flips']} flips/{v['n']}" if v.get("flips") is not None

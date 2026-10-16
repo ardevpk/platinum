@@ -699,3 +699,189 @@ def load_dir(ctx, scenario):
         d = os.path.join("/tmp", "giga-load", ctx.run_id)
         os.makedirs(d, exist_ok=True)
     return os.path.join(d, f"{scenario}.jsonl")
+
+
+# ----------------------------------------------------------------------------- aggressors (CONTINUITY.md)
+
+AGGRESSORS: dict = {}
+
+
+def register_aggressor(col):
+    """Class decorator: the scenario files register one adapter per CONTINUITY.md column
+    (C1–C20). An adapter is a small class over the scenario's own helpers."""
+    def deco(cls):
+        cls.col = col
+        AGGRESSORS[col] = cls
+        return cls
+    return deco
+
+
+class Aggressor:
+    """One load condition, run in OTHER orgs beside a victim.
+
+    setup()     make what the rounds need (boxes, a parent, a server); may raise Skip (the cell
+                is then graded '—', not applicable here)
+    round()     one bounded unit of load (a storm, a burst, one fault cycle), ≤ ~2 min; returns a
+                dict of counts ({"ops", "ok", "shed", "errors"} at least)
+    teardown()  undo setup; must never raise
+
+    Intensity is one of small (Dev), knee (the twin), large (the load lane); size() picks.
+    The adapter's own failures are recorded in stats, never raised: an aggressor that could
+    not produce its load makes the cell's evidence say so, it does not grade the victim."""
+    col = "C?"
+    name = "aggressor"
+    needs_host = False      # needs ssh to the sandbox host(s) (chaos, host-side storms)
+    dangerous = False       # pushes a host to a guard (memory/disk): opt-in only
+    rounds_spaced_s = 0.0   # idle between rounds (fault cycles)
+
+    def __init__(self, ctx, orgs, intensity="small", stop=None):
+        self.ctx, self.orgs, self.intensity = ctx, list(orgs), intensity
+        self.stop = stop or threading.Event()
+        self.stats = {"rounds": 0, "ops": 0, "ok": 0, "shed": 0, "errors": 0, "error_kinds": {}, "round_ms": []}
+        self._i = 0
+
+    def size(self, small, knee, large):
+        return {"small": small, "knee": knee, "large": large}.get(self.intensity, small)
+
+    def org(self):
+        """Round-robin over the aggressor's orgs."""
+        c = self.orgs[self._i % len(self.orgs)]
+        self._i += 1
+        return c
+
+    def setup(self):
+        pass
+
+    def round(self):
+        return {}
+
+    def teardown(self):
+        pass
+
+    def add(self, out):
+        s = self.stats
+        for k in ("ops", "ok", "shed", "errors"):
+            s[k] += int((out or {}).get(k, 0) or 0)
+        for k, v in ((out or {}).get("error_kinds") or {}).items():
+            s["error_kinds"][k] = s["error_kinds"].get(k, 0) + v
+
+    def err(self, kind):
+        self.stats["errors"] += 1
+        k = str(kind)[:80]
+        self.stats["error_kinds"][k] = self.stats["error_kinds"].get(k, 0) + 1
+
+
+def aggressor_orgs(ctx):
+    """Clients for the aggressor: every org in meta.org_key_files, else meta.other_key_file,
+    each its own Ctx sharing the run id (so its boxes are tagged and swept). Never the
+    victim's own key."""
+    files = list(ctx.t.meta.get("org_key_files") or [])
+    if not files and ctx.t.meta.get("other_key_file"):
+        files = [ctx.t.meta["other_key_file"]]
+    out = []
+    for path in files:
+        try:
+            key = open(os.path.expanduser(path)).read().strip()
+        except OSError:
+            continue
+        if not key or key == ctx.t.key:
+            continue
+        t = core.Target(name=f"{ctx.t.name}:{os.path.basename(path)}", api=ctx.t.api, key=key, allow=ctx.t.allow,
+                        template=ctx.t.template, shape=ctx.t.shape, budget_sandboxes=ctx.t.budget_sandboxes,
+                        meta=ctx.t.meta)
+        out.append(core.Ctx(t, ctx.run_id))
+    return out
+
+
+class aggressor:
+    """with aggressor("C2", ctx, orgs, intensity="knee", warmup_s=30) as a: ...victim...
+
+    Runs the column's rounds back to back in a background thread from setup until the block
+    exits (or duration_s passes), after warmup_s of load before the block starts. On exit:
+    stop, join, teardown, and delete whatever the aggressor's clients still hold. a.stats
+    is the achieved intensity; a.skipped says why the column does not apply."""
+
+    def __init__(self, name, ctx, orgs=None, duration_s=None, intensity="small", warmup_s=30.0):
+        if name not in AGGRESSORS:
+            raise KeyError(f"no aggressor registered for {name} (have {sorted(AGGRESSORS)})")
+        self.name, self.ctx = name, ctx
+        self.orgs = orgs if orgs is not None else aggressor_orgs(ctx)
+        self.duration_s, self.warmup_s = duration_s, float(warmup_s)
+        self.stop = threading.Event()
+        self.a = AGGRESSORS[name](ctx, self.orgs or [ctx], intensity, self.stop)
+        self.skipped, self.thread, self.t0 = None, None, None
+        self.stats = self.a.stats
+
+    def _loop(self):
+        end = (self.t0 + self.duration_s) if self.duration_s else None
+        while not self.stop.is_set() and (end is None or time.time() < end):
+            r0 = time.time()
+            try:
+                self.a.add(self.a.round())
+            except Skip as e:
+                self.skipped = self.skipped or f"round: {e}"
+                break
+            except Exception as e:  # noqa: BLE001 — the aggressor's failure is evidence, not the victim's grade
+                self.a.err(f"{type(e).__name__}: {e}")
+                self.stop.wait(2.0)
+            self.stats["rounds"] += 1
+            self.stats["round_ms"].append(round((time.time() - r0) * 1000))
+            if self.a.rounds_spaced_s:
+                self.stop.wait(self.a.rounds_spaced_s)
+
+    def __enter__(self):
+        if not self.orgs and self.a.needs_host is False and self.name not in ("C0",):
+            self.skipped = "no aggressor org (meta.org_key_files / meta.other_key_file)"
+            return self
+        if self.a.needs_host and not host_target(self.ctx) and not self.ctx.t.meta.get("hosts"):
+            self.skipped = "needs host access (meta.host_ssh / meta.hosts)"
+            return self
+        if self.a.dangerous and os.environ.get("GIGA_CONTINUITY_DANGEROUS") != "1":
+            self.skipped = "pushes a host to its memory/disk guard: opt-in with GIGA_CONTINUITY_DANGEROUS=1 (twin or lane)"
+            return self
+        try:
+            self.a.setup()
+        except Skip as e:
+            self.skipped = f"setup: {e}"
+            self._teardown()
+            return self
+        except Exception as e:  # noqa: BLE001
+            self.skipped = f"setup failed: {type(e).__name__}: {str(e)[:200]}"
+            self._teardown()
+            return self
+        self.t0 = time.time()
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+        self.stop.wait(self.warmup_s)
+        return self
+
+    def _teardown(self):
+        try:
+            self.a.teardown()
+        except Exception as e:  # noqa: BLE001
+            self.stats["teardown_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+        for c in (self.orgs or []):
+            for sid in list(c.sandboxes):
+                try:
+                    c.delete(sid)
+                    c.sandboxes.remove(sid)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def __exit__(self, *exc):
+        self.stop.set()
+        if self.thread:
+            self.thread.join(timeout=600)
+            self.stats["still_running_after_join"] = self.thread.is_alive()
+        if self.t0 is not None:
+            self.stats["active_s"] = round(time.time() - self.t0, 1)
+            self._teardown()
+        return False
+
+    def summary(self):
+        s = dict(self.stats)
+        rm = s.pop("round_ms", [])
+        s["round_ms"] = dist(rm)
+        s["skipped"] = self.skipped
+        s["col"], s["name"], s["intensity"] = self.name, self.a.name, self.a.intensity
+        return s
