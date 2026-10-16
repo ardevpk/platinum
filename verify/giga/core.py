@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import threading
 import time
 import traceback
 import urllib.error
@@ -29,6 +30,18 @@ import urllib.request
 from dataclasses import dataclass, field
 
 REGISTRY: dict[str, "Check"] = {}
+
+# Time a check spent sleeping on 429 back-off, per thread (a check runs in one thread).
+# A 429 is the org's rate limit answering, not the platform being slow: on prod the
+# synthetic shares a busy workspace's write budget, and two 429s turned a 1.6 s create
+# into a "6.8 s TTFC" (2026-10-16). Timings use clock(), which excludes that sleep;
+# the back-off itself is reported per check as rate_limited {n, ms}.
+_tls = threading.local()
+
+
+def clock() -> float:
+    """time.perf_counter() minus this thread's 429 back-off so far."""
+    return time.perf_counter() - getattr(_tls, "backoff", 0.0)
 
 
 class Fail(AssertionError):
@@ -107,6 +120,7 @@ class Ctx:
         self.notes: list = []
         self.sandboxes: list = []
         self.created = 0
+        self.rate_limited = [0, 0.0]  # 429 answers retried, ms spent on them (back-off + the 429 itself)
         self.reserved = 0            # counted against the run budget by reserve()
 
     # ---- HTTP: what a user's client sees, retries a user's client would do ----
@@ -131,7 +145,12 @@ class Ctx:
                 payload, code = json.dumps({"error": str(e)[:200]}).encode(), 0
             ms = (time.perf_counter() - t0) * 1000.0
             if code in (429, 503) and retry_503 and attempt < 5:
-                time.sleep(min(10.0, 1.5 * (attempt + 1)))
+                pause = min(10.0, 1.5 * (attempt + 1))
+                if code == 429:
+                    _tls.backoff = getattr(_tls, "backoff", 0.0) + pause + ms / 1000.0
+                    self.rate_limited[0] += 1
+                    self.rate_limited[1] += pause * 1000.0 + ms
+                time.sleep(pause)
                 continue
             if raw:
                 return code, payload, ms
@@ -235,4 +254,5 @@ def run_check(chk: Check, target: Target, run_id: str) -> dict:
             "cost": chk.cost, "status": status, "detail": detail[:1500], "wall_ms": round((time.time() - t0) * 1000),
             "timings": ctx.timings, "metrics": ctx.metrics, "notes": ctx.notes, "sandboxes": ctx.created,
             "calls": sorted({f"{m} {p} {c}" for m, p, c in ctx.calls}),
+            "rate_limited": {"n": ctx.rate_limited[0], "ms": round(ctx.rate_limited[1])},
             "ts": time.time()}

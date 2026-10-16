@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 
 import gutil as g
-from core import Fail, Skip, check
+from core import Fail, Skip, check, clock
 
 
 def _templates(ctx):
@@ -41,14 +41,14 @@ def every_ready(ctx):
         raise Skip("no ready templates")
     bad = []
     for t in rows:
-        t0 = time.perf_counter()
+        t0 = clock()
         # a template's defaults are its minimum shape (create answers 400 below_template_minimum)
         cpu, ram, disk = ctx.t.shape
         shape = (max(cpu, t.get("defaultCpu") or 0), max(ram, t.get("defaultRamMb") or 0), max(disk, t.get("defaultDiskGb") or 0))
         try:
             sid, _ = ctx.create(template=t["name"], shape=shape)
             out = ctx.exec(sid, "echo boot-ok")[0].strip()
-            ctx.time(f"create_to_exec[{t['name'][:24]}]", (time.perf_counter() - t0) * 1000)
+            ctx.time(f"create_to_exec[{t['name'][:24]}]", (clock() - t0) * 1000)
             if out != "boot-ok":
                 bad.append(f"{t['name']}: exec {out!r}")
             ctx.delete(sid)
@@ -69,10 +69,10 @@ def from_image(ctx):
     if code not in (200, 201, 202) or not tid:
         raise Fail(f"from-image -> {code}: {str(b)[:160]}")
     try:
-        t0 = time.perf_counter()
+        t0 = clock()
         st = g.until(lambda: (lambda r: r if r in ("ready", "failed") else None)(
             next((t.get("state") for t in _templates(ctx) if t.get("id") == tid), None)), 900, 10, f"template {name} build")
-        ctx.time("from_image_build", (time.perf_counter() - t0) * 1000)
+        ctx.time("from_image_build", (clock() - t0) * 1000)
         if st != "ready":
             raise Fail(f"from-image build ended {st}")
         sid, _ = ctx.create(template=name)

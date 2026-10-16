@@ -23,7 +23,7 @@ import urllib.request
 import uuid
 
 import gutil as g
-from core import Fail, Skip, check
+from core import Fail, Skip, check, clock
 
 OCTET = {"Content-Type": "application/octet-stream"}
 MIB = 1024 * 1024
@@ -44,7 +44,7 @@ def _http(ctx, method, path, data=None, headers=None, timeout=60, auth=True, js=
         h["Authorization"] = f"Bearer {ctx.t.key}"
     for attempt in range(5):
         req = urllib.request.Request(ctx.t.api + path, data=data, method=method, headers=h)
-        t0 = time.perf_counter()
+        t0 = clock()
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 code, body, hd = r.status, r.read(), {k.lower(): v for k, v in r.headers.items()}
@@ -52,7 +52,7 @@ def _http(ctx, method, path, data=None, headers=None, timeout=60, auth=True, js=
             code, body, hd = e.code, e.read(), {k.lower(): v for k, v in e.headers.items()}
         except Exception as e:  # noqa: BLE001 — a dropped connection is a result too
             code, body, hd = 0, str(e).encode()[:300], {}
-        ms = (time.perf_counter() - t0) * 1000.0
+        ms = (clock() - t0) * 1000.0
         if code in (429, 503) and attempt < 4:
             time.sleep(1.5 * (attempt + 1))
             continue
@@ -531,15 +531,15 @@ def watch_sse(ctx):
                     if line.startswith("event:"):
                         ev = line[6:].strip()
                     elif line.startswith("data:"):
-                        events.put((time.perf_counter(), ev, line[5:].strip()))
+                        events.put((clock(), ev, line[5:].strip()))
         except urllib.error.HTTPError as e:
             status = e.code
         except Exception as e:  # noqa: BLE001
-            events.put((time.perf_counter(), "client-error", str(e)[:160]))
+            events.put((clock(), "client-error", str(e)[:160]))
         ctx.calls.append(("GET", path.split("?")[0], status))
-        events.put((time.perf_counter(), "eof", str(status)))
+        events.put((clock(), "eof", str(status)))
 
-    t0 = time.perf_counter()
+    t0 = clock()
     th = threading.Thread(target=reader, daemon=True)
     th.start()
     seen, ready_at, change = [], None, None
@@ -554,7 +554,7 @@ def watch_sse(ctx):
             ready_at = ts
             ctx.time("watch_ready", (ts - t0) * 1000)
             _put(ctx, sid, f"{d}/new.txt", b"x")
-            wrote = time.perf_counter()
+            wrote = clock()
         elif ev == "change":
             j = json.loads(data)
             if j.get("path") == f"{d}/new.txt":
@@ -764,18 +764,18 @@ def persist_stop_start(ctx):
         raise Fail(f"toolbox upload -> HTTP {code}: {b[:160]!r}")
     shas[f"{d}/compat.txt"] = _sha(b"via-compat")
     _verify_tree(ctx, sid, d, shas, "before stop")
-    t0 = time.perf_counter()
+    t0 = clock()
     g.stop(ctx, sid)
-    ctx.time("stop", (time.perf_counter() - t0) * 1000)
+    ctx.time("stop", (clock() - t0) * 1000)
     for method, path in (("GET", f"/v1/sandboxes/{sid}/files?path={g.q(d + '/text.txt')}"),
                          ("GET", f"/v1/sandboxes/{sid}/files/list?path={g.q(d)}"),
                          ("GET", f"/toolbox/{sid}/files/download?path={g.q(d + '/text.txt')}")):
         code, b, _, _ = _http(ctx, method, path)
         if code >= 500 or code < 400:
             raise Fail(f"{method} {path.split('?')[0]} on a stopped sandbox -> HTTP {code}: {b[:160]!r}")
-    t0 = time.perf_counter()
+    t0 = clock()
     g.start(ctx, sid)
-    ctx.time("start", (time.perf_counter() - t0) * 1000)
+    ctx.time("start", (clock() - t0) * 1000)
     _verify_tree(ctx, sid, d, shas, "after stop->start")
 
 

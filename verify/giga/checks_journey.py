@@ -24,17 +24,17 @@ import time
 import gutil as g
 from checks_deep_files import _http, _j
 from checks_startkind import arm_state, first_exec, stop, timed_start, verify_same_machine
-from core import Fail, check
+from core import Fail, check, clock
 
 
 @contextlib.contextmanager
 def _step(ctx, name):
-    t0 = time.perf_counter()
+    t0 = clock()
     try:
         yield
     except Fail as e:
         raise Fail(f"step {name}: {e}") from None
-    ctx.time(f"journey_{name}", (time.perf_counter() - t0) * 1000)
+    ctx.time(f"journey_{name}", (clock() - t0) * 1000)
 
 
 def _gone(ctx, sid):
@@ -49,10 +49,10 @@ def user_path(ctx):
     marker = f"giga-journey-{ctx.run_id}"
     d = "/root/journey"
 
-    t0 = time.perf_counter()
+    t0 = clock()
     sid, api_ms = ctx.create()
     first_exec(ctx, sid)
-    ctx.time("journey_create_ttfc", (time.perf_counter() - t0) * 1000)
+    ctx.time("journey_create_ttfc", (clock() - t0) * 1000)
     ctx.time("journey_create_api", api_ms)
 
     with _step(ctx, "exec"):
@@ -146,10 +146,10 @@ def user_path(ctx):
         if not g.resolvable(url):
             raise Fail(f"the preview host of {url[:60]} does not resolve")
         hit = g.url_with_path(url, "index.html")
-        t1 = time.perf_counter()
+        t1 = clock()
         body = g.until(lambda: (lambda r: r[1].decode("utf-8", "replace") if r[0] == 200 else None)(
             g.raw(ctx, "GET", hit, auth=False, absolute=True, timeout=15)), 30, 0.5, "the public preview serving the page")
-        ctx.time("journey_preview_first_200", (time.perf_counter() - t1) * 1000)
+        ctx.time("journey_preview_first_200", (clock() - t1) * 1000)
         if marker not in body:
             raise Fail(f"the preview served {body[:60]!r}, not this sandbox's page")
         code, b, _ = ctx.req("DELETE", f"/v1/sandboxes/{sid}/expose/8765")
@@ -162,9 +162,9 @@ def user_path(ctx):
         sha, pid = arm_state(ctx, sid, mb=32)
         g.put_file(ctx, sid, f"{d}/persist.txt", marker.encode())
         ctx.exec(sid, "sync")
-        t1 = time.perf_counter()
+        t1 = clock()
         stop(ctx, sid)
-        ctx.time("journey_stop_api", (time.perf_counter() - t1) * 1000)
+        ctx.time("journey_stop_api", (clock() - t1) * 1000)
 
     with _step(ctx, "resume"):
         ctx.time("journey_resume_ttfc", timed_start(ctx, sid))
@@ -176,7 +176,7 @@ def user_path(ctx):
 
     with _step(ctx, "fork"):
         ctx.reserve()
-        t1 = time.perf_counter()
+        t1 = clock()
         code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/fork", {}, timeout=180)
         fid = b.get("id") if isinstance(b, dict) else None
         if code not in (200, 201, 202) or not fid:
@@ -184,7 +184,7 @@ def user_path(ctx):
         ctx.adopt(fid)
         ctx.wait_state(fid, {"running"}, timeout=180, step=0.25)
         first_exec(ctx, fid)
-        ctx.time("journey_fork_ttfc", (time.perf_counter() - t1) * 1000)
+        ctx.time("journey_fork_ttfc", (clock() - t1) * 1000)
         _, fb = g.get_file(ctx, fid, f"{d}/persist.txt")
         if fb != marker.encode():
             raise Fail(f"the fork did not inherit the parent's file: {fb[:60]!r}")

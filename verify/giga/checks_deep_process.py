@@ -20,7 +20,7 @@ import uuid
 
 import gutil as g
 from checks_deep_files import _box, _fields, _http, _j, _refused, _surfaces
-from core import Fail, Skip, check
+from core import Fail, Skip, check, clock
 
 
 def _exec(ctx, sid, body, timeout=90):
@@ -147,9 +147,9 @@ def exec_timeout_reaps(ctx):
     """An exec past its timeout_ms returns within seconds as a failure; whether the timed-out
     process is reaped is recorded (docs promise only the return)."""
     sid = _box(ctx)
-    t0 = time.perf_counter()
+    t0 = clock()
     code, r, _, raw = _exec(ctx, sid, {"cmd": ["sh", "-c", "echo $$ > /root/to.pid; exec sleep 45"], "timeout_ms": 1500}, timeout=60)
-    el = (time.perf_counter() - t0) * 1000
+    el = (clock() - t0) * 1000
     ctx.time("exec_timeout_1500_wall", el)
     if el > 8000:
         raise Fail(f"a 1.5 s exec timeout returned after {el / 1000:.1f}s")
@@ -186,9 +186,9 @@ def process_lifecycle(ctx):
     ctx.time("process_stdin", ms)
     if code != 200 or (_j(b) or {}).get("written") != 3:
         raise Fail(f"stdin base64 -> HTTP {code}: {b[:120]!r}")
-    t0 = time.perf_counter()
+    t0 = clock()
     p = _pget(ctx, sid, h, wait_ms=10000)
-    ctx.time("process_wait_exit", (time.perf_counter() - t0) * 1000)
+    ctx.time("process_wait_exit", (clock() - t0) * 1000)
     if p["running"] or p["exit_code"] != 7:
         raise Fail(f"after stdin the process should exit 7: {p}")
     lg = _plogs(ctx, sid, h, "?stdout_offset=6")
@@ -278,10 +278,10 @@ def process_signals(ctx):
         raise Fail("signal with group:true left the child running")
     code, b, _, _ = _http(ctx, "POST", f"/v1/sandboxes/{sid}/processes/{h}/signal", js={"signal": "BOGUS"})
     _refused(code, b, 400, "an unknown signal name")
-    t0 = time.perf_counter()
+    t0 = clock()
     h = _pstart(ctx, sid, {"cmd": ["sleep", "60"], "timeout_ms": 1500})
     p = _pget(ctx, sid, h, wait_ms=15000)
-    ctx.time("process_timeout_1500_wall", (time.perf_counter() - t0) * 1000)
+    ctx.time("process_timeout_1500_wall", (clock() - t0) * 1000)
     if p["running"] or not p.get("timed_out"):
         raise Fail(f"timeout_ms=1500 on sleep 60: {p}")
 
@@ -344,7 +344,7 @@ def process_volume(ctx):
     p = _pget(ctx, sid, h, wait_ms=30000)
     if p["running"]:
         raise Fail("4 MiB writer did not finish in 30 s")
-    got, off, dropped, t0, pages = 0, 0, 0, time.perf_counter(), 0
+    got, off, dropped, t0, pages = 0, 0, 0, clock(), 0
     while pages < 400:
         lg = _plogs(ctx, sid, h, f"?stdout_offset={off}&limit=262144")
         pages += 1
@@ -357,7 +357,7 @@ def process_volume(ctx):
         if lg["stdout_offset"] <= off:
             raise Fail(f"logs offset did not advance from {off}")
         off = lg["stdout_offset"]
-    ctx.time("logs_paginate_4mib", (time.perf_counter() - t0) * 1000)
+    ctx.time("logs_paginate_4mib", (clock() - t0) * 1000)
     ctx.metric("pages", pages)
     ctx.metric("stdout_dropped", dropped)
     if got + dropped != n + 1:
@@ -509,14 +509,14 @@ def terminal_ws(ctx):
     """GET /terminal upgrades with a Bearer key (and with ?token=), runs what is typed and streams
     the output back; a plain GET is 426; no key is 401; an unknown sandbox is 404."""
     sid = _box(ctx)
-    t0 = time.perf_counter()
+    t0 = clock()
     status, sock, rest = _ws_connect(ctx, f"/v1/sandboxes/{sid}/terminal", {"Authorization": f"Bearer {ctx.t.key}"})
     if status != 101:
         raise Fail(f"terminal upgrade -> HTTP {status}: {rest[:160]!r}")
     try:
         _ws_send(sock, b"echo PT_$((6*7))_OK\n")
         found, payload, closed = _ws_read_until(sock, rest, b"PT_42_OK", 20)
-        ctx.time("terminal_first_output", (time.perf_counter() - t0) * 1000)
+        ctx.time("terminal_first_output", (clock() - t0) * 1000)
         if not found:
             raise Fail(f"terminal never printed PT_42_OK (closed={closed}): {payload[-200:]!r}")
         _ws_send(sock, b"stty size\n")
@@ -607,9 +607,9 @@ def toolbox_execute(ctx):
         code, b, _, _ = _http(ctx, "POST", f"{T}/process/execute", js={"command": "echo $BAR", "envs": {"BAR": "envs-ok"}})
         if (_j(b) or {}).get("result") != "envs-ok\n":
             raise Fail(f"{name} execute with envs -> {b[:120]!r}")
-        t0 = time.perf_counter()
+        t0 = clock()
         code, b, _, _ = _http(ctx, "POST", f"{T}/process/execute", js={"command": "sleep 30", "timeout": 2}, timeout=60)
-        el = time.perf_counter() - t0
+        el = clock() - t0
         ctx.time(f"{name}_execute_timeout_2s_wall", el * 1000)
         if el > 10 or (code == 200 and (_j(b) or {}).get("exitCode") == 0):
             raise Fail(f"{name} execute timeout=2 on sleep 30 -> HTTP {code} after {el:.1f}s: {b[:120]!r}")
@@ -726,10 +726,10 @@ def toolbox_info(ctx):
                 raise Fail(f"{name} {route} -> HTTP {code}: {b[:120]!r}")
         if _j(_http(ctx, "GET", f"{T}/user-home-dir")[1])["dir"] != "/root":
             raise Fail(f"{name} user-home-dir is not /root")
-        t0 = time.perf_counter()
+        t0 = clock()
         m = g.until(lambda: (lambda j: j if isinstance(j, dict) and isinstance(j.get("memUsed"), int) else None)(
             _j(_http(ctx, "GET", f"{T}/system/metrics")[1])), 60, 2, f"{name} system/metrics with memUsed")
-        ctx.time(f"{name}_metrics_first_sample", (time.perf_counter() - t0) * 1000)
+        ctx.time(f"{name}_metrics_first_sample", (clock() - t0) * 1000)
         _fields(m, {"timestamp": str, "timestampUnix": int, "cpuCount": int, "memTotal": int, "memUsed": int,
                     "diskTotal": int, "diskUsed": int}, f"{name} system/metrics")
         if m["cpuCount"] != cpu or abs(m["memTotal"] - ram * 1024 * 1024) > ram * 1024 * 1024 * 0.15 or m["memUsed"] > m["memTotal"]:

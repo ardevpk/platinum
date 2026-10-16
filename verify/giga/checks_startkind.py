@@ -29,7 +29,7 @@ import subprocess
 import threading
 import time
 
-from core import Fail, Skip, check
+from core import Fail, Skip, check, clock
 
 VMS = "/var/platinum/data/vms"
 TEMPLATES = "/var/platinum/data/templates"
@@ -128,10 +128,10 @@ def first_exec(ctx, sid):
 
 def timed_create(ctx, kind, shape=None, template=None):
     since = host_now(ctx) if has_host(ctx) else None
-    t0 = time.perf_counter()
+    t0 = clock()
     sid, create_ms = ctx.create(template=template, shape=shape)
     first_exec(ctx, sid)
-    ttfc = (time.perf_counter() - t0) * 1000
+    ttfc = (clock() - t0) * 1000
     ctx.time(f"{kind}_ttfc", ttfc)
     ctx.time(f"{kind}_api", create_ms)
     return sid, host_phases(ctx, sid, since, "create")
@@ -172,14 +172,14 @@ def stop(ctx, sid):
 
 def timed_start(ctx, sid):
     """POST /start (wait_for_state=running), then the first exec. Returns TTFC ms."""
-    t0 = time.perf_counter()
+    t0 = clock()
     code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/start?wait_for_state=running", {}, timeout=300)
     if code not in (200, 202):
         raise Fail(f"start {sid} -> HTTP {code}: {str(b)[:200]}")
     if code == 202:
         ctx.wait_state(sid, {"running"}, timeout=300, step=0.1)
     first_exec(ctx, sid)
-    return (time.perf_counter() - t0) * 1000
+    return (clock() - t0) * 1000
 
 
 def resume_cycles(ctx, kind, n, wait_s=0.0, evict=False, mb=128, shape=None):
@@ -330,7 +330,7 @@ def resume_disk_only(ctx):
         # TTFC runs from the resize call: resizing a stopped box cold-boots it right
         # away (it comes back running), so a /start afterwards finds it up already and
         # would time only a no-op (an 18 ms "cold boot" on the 2026-10-16 bench run).
-        t0 = time.perf_counter()
+        t0 = clock()
         code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/resize", {"cpu": c0, "ram_mb": r0 * 2, "disk_gb": d0}, timeout=300)
         if code not in (200, 202):
             raise Skip(f"resize of a stopped sandbox -> HTTP {code}: {str(b)[:160]}")
@@ -341,7 +341,7 @@ def resume_disk_only(ctx):
                 raise Fail(f"start after resize -> HTTP {code}: {str(b)[:160]}")
             ctx.wait_state(sid, {"running"}, timeout=300, step=0.1)
         first_exec(ctx, sid)
-        ttfc = (time.perf_counter() - t0) * 1000
+        ttfc = (clock() - t0) * 1000
         ctx.metric("disk_only_came_back", st)
         if ctx.exec(sid, "cat /root/giga-disk", check_rc=False)[0].strip() != "giga-disk":
             raise Fail(f"disk_only cycle {i}: a file written before the stop is gone")
@@ -389,7 +389,7 @@ def fork(ctx):
     parent, _ = ctx.create(shape=fit(ctx, (1, 1024, 10)))
     ctx.exec(parent, "echo giga-parent > /root/giga-fork && sync")
     for i in range(max(1, samples(ctx) // 2)):
-        t0 = time.perf_counter()
+        t0 = clock()
         code, b, _ = ctx.req("POST", f"/v1/sandboxes/{parent}/fork", {}, timeout=300)
         child = new_sandbox_id(b)
         if code not in (200, 201, 202) or not child:
@@ -398,7 +398,7 @@ def fork(ctx):
         ctx.created += 1
         ctx.wait_state(child, {"running"}, timeout=300, step=0.2)
         first_exec(ctx, child)
-        ctx.time("fork_ttfc", (time.perf_counter() - t0) * 1000)
+        ctx.time("fork_ttfc", (clock() - t0) * 1000)
         if ctx.exec(child, "cat /root/giga-fork", check_rc=False)[0].strip() != "giga-parent":
             raise Fail(f"fork {i}: the child does not see the parent's file")
         if ctx.exec(parent, "echo alive")[0].strip() != "alive":
@@ -412,14 +412,14 @@ def snapshot_clone(ctx):
     new box boots the snapshot's disk."""
     src, _ = ctx.create(shape=fit(ctx, (1, 1024, 10)))
     ctx.exec(src, "echo giga-snap > /root/giga-snap && sync")
-    t0 = time.perf_counter()
+    t0 = clock()
     code, b, _ = ctx.req("POST", f"/v1/sandboxes/{src}/snapshot", {}, timeout=300)
     snap = (b or {}).get("id") if isinstance(b, dict) else None
     if code not in (200, 201, 202) or not str(snap or "").startswith("snap"):
         raise Fail(f"snapshot -> HTTP {code}: {str(b)[:200]}")
-    ctx.time("snapshot_api", (time.perf_counter() - t0) * 1000)
+    ctx.time("snapshot_api", (clock() - t0) * 1000)
     ctx.exec(src, "echo after > /root/giga-snap")  # the clone must see the snapshot, not this
-    t1 = time.perf_counter()
+    t1 = clock()
     code, b, _ = ctx.req("POST", f"/v1/sandboxes/{src}/clone", {"snapshot_id": snap}, timeout=300)
     clone = new_sandbox_id(b)
     if code not in (200, 201, 202) or not clone:
@@ -428,7 +428,7 @@ def snapshot_clone(ctx):
     ctx.created += 1
     ctx.wait_state(clone, {"running"}, timeout=300, step=0.2)
     first_exec(ctx, clone)
-    ctx.time("clone_ttfc", (time.perf_counter() - t1) * 1000)
+    ctx.time("clone_ttfc", (clock() - t1) * 1000)
     got = ctx.exec(clone, "cat /root/giga-snap", check_rc=False)[0].strip()
     if got != "giga-snap":
         raise Fail(f"clone sees {got!r} in a file the snapshot held as 'giga-snap'")
@@ -450,10 +450,10 @@ def burst4(ctx):
 
 
 def _burst_one(ctx):
-    t0 = time.perf_counter()
+    t0 = clock()
     sid, _ = ctx.create()
     first_exec(ctx, sid)
-    return sid, (time.perf_counter() - t0) * 1000
+    return sid, (clock() - t0) * 1000
 
 
 @check("startkind.create.under_churn", "startkind", kind="perf", cost="heavy")

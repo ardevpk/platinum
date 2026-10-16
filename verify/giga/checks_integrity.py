@@ -9,7 +9,7 @@ from __future__ import annotations
 import time
 
 import gutil as g
-from core import Fail, check
+from core import Fail, check, clock
 
 
 def _arm_ram(ctx, sid, mb=256):
@@ -60,10 +60,10 @@ def resume_after_idle(ctx):
     pid, want = _arm_ram(ctx, sid)
     g.stop(ctx, sid)
     time.sleep(120)
-    t0 = time.perf_counter()
+    t0 = clock()
     g.start(ctx, sid)
     ctx.exec(sid, "true")
-    ctx.time("resume_after_idle_to_exec", (time.perf_counter() - t0) * 1000)
+    ctx.time("resume_after_idle_to_exec", (clock() - t0) * 1000)
     _verify_ram(ctx, sid, pid, want, "after 2 min stopped")
 
 
@@ -73,7 +73,7 @@ def fork_isolation(ctx):
     sid, _ = ctx.create()
     g.put_file(ctx, sid, "/root/fork.txt", b"parent-version")
     ctx.exec(sid, "sync")
-    t0 = time.perf_counter()
+    t0 = clock()
     code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/fork", {}, timeout=180)
     fid = (b or {}).get("id") if isinstance(b, dict) else None
     if code not in (200, 201, 202) or not fid:
@@ -81,7 +81,7 @@ def fork_isolation(ctx):
     ctx.sandboxes.append(fid)
     ctx.created += 1
     ctx.wait_state(fid, {"running"}, timeout=180)
-    ctx.time("fork_to_running", (time.perf_counter() - t0) * 1000)
+    ctx.time("fork_to_running", (clock() - t0) * 1000)
     _, fb = g.get_file(ctx, fid, "/root/fork.txt")
     if fb != b"parent-version":
         raise Fail(f"fork did not inherit the parent file: {fb[:40]!r}")
@@ -109,8 +109,8 @@ def resume_remote(ctx):
     if g.until(published, 300, 3, "the stop snapshot's publication") != "elapsed":
         raise Fail("the stop snapshot failed to publish to S3 (sidecar/upload path)")
     g.host_ssh(f"sudo -n rm -rf /var/platinum/data/vms/{sid}/stop-snap /var/platinum/data/snap-upload/{sid}")
-    t0 = time.perf_counter()
+    t0 = clock()
     g.start(ctx, sid)
     ctx.exec(sid, "true")
-    ctx.time("remote_resume_to_exec", (time.perf_counter() - t0) * 1000)
+    ctx.time("remote_resume_to_exec", (clock() - t0) * 1000)
     _verify_ram(ctx, sid, pid, want, "remote resume")

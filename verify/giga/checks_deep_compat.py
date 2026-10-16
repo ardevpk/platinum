@@ -35,7 +35,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from core import Fail, Skip, check
+from core import Fail, Skip, check, clock
 import gutil
 
 D = "/api/daytona"           # documented Daytona base; also mirrored at the API root
@@ -54,10 +54,10 @@ def _q(v):
 
 def _raw(ctx, method, path, data=None, headers=None, timeout=60, auth=True):
     """gutil.raw, but recorded for coverage like Ctx.req (path without its query)."""
-    t0 = time.perf_counter()
+    t0 = clock()
     code, body = gutil.raw(ctx, method, path, data=data, headers=headers, timeout=timeout, auth=auth)
     ctx.calls.append((method.upper(), path.split("?")[0], code))
-    return code, body, (time.perf_counter() - t0) * 1000.0
+    return code, body, (clock() - t0) * 1000.0
 
 
 def _multipart(fields):
@@ -129,7 +129,7 @@ def _dcreate(ctx, mount=D, wait=True, **extra):
     cpu, ram, disk = ctx.t.shape
     body = {"snapshot": ctx.t.template, "cpu": cpu, "memory": max(1, ram // 1024), "disk": disk,
             "labels": {"giga_run": ctx.run_id}, **extra}
-    t0 = time.perf_counter()
+    t0 = clock()
     code, b, ms = ctx.req("POST", f"{mount}/sandbox", body, timeout=180)
     if code != 200 or not isinstance(b, dict) or not b.get("id"):
         raise Fail(f"daytona create via {mount or '/'} -> HTTP {code}: {str(b)[:200]}")
@@ -137,7 +137,7 @@ def _dcreate(ctx, mount=D, wait=True, **extra):
     ctx.time("daytona_create_http", ms)
     if wait:
         _dwait(ctx, b["id"], {"started"}, mount=mount)
-        ctx.time("daytona_create_to_started", (time.perf_counter() - t0) * 1000)
+        ctx.time("daytona_create_to_started", (clock() - t0) * 1000)
     return b
 
 
@@ -276,10 +276,10 @@ def daytona_ts_sdk(ctx):
         shutil.copyfile(src, dst)
     if not os.path.exists(dst):
         raise Skip(f"no daytona_ts.mjs in {SDK_DIR} or verify/compat")
-    t0 = time.perf_counter()
+    t0 = clock()
     r = subprocess.run(["bun", dst], capture_output=True, text=True, timeout=1500, cwd=SDK_DIR,
                        env=_sdk_env(ctx, DAYTONA_API_URL=ctx.t.api + D, DAYTONA_API_KEY=ctx.t.key))
-    ctx.time("daytona_ts_suite", (time.perf_counter() - t0) * 1000)
+    ctx.time("daytona_ts_suite", (clock() - t0) * 1000)
     rows = _rows(r.stdout)
     for _, op, d in rows:
         if op == "daytona.create" and "id=" in d:
@@ -460,7 +460,7 @@ def daytona_rest_lifecycle(ctx):
             raise Fail(f"{label}: /root/giga-persist.bin changed ({len(got)} bytes)")
 
     def transition(op, mount, wait_for, body=None):
-        t0 = time.perf_counter()
+        t0 = clock()
         for _ in range(5):
             code, r, _ = ctx.req("POST", f"{mount}/sandbox/{sid}/{op}", body, timeout=240)
             if code != 409:
@@ -469,7 +469,7 @@ def daytona_rest_lifecycle(ctx):
         if code != 200 or not isinstance(r, dict) or r.get("id") != sid:
             raise Fail(f"{op} via {mount or '/'} -> HTTP {code}: {str(r)[:200]}")
         g = _dwait(ctx, sid, wait_for, timeout=600, mount=mount)
-        ctx.time(f"daytona_{op}", (time.perf_counter() - t0) * 1000)
+        ctx.time(f"daytona_{op}", (clock() - t0) * 1000)
         return g
 
     transition("stop", D, {"stopped"})
@@ -499,14 +499,14 @@ def daytona_rest_fork_archive(ctx):
     b = _dcreate(ctx)
     sid = b["id"]
     _upload_raw(ctx, sid, "/root/giga-parent.txt", b"parent-v1")
-    t0 = time.perf_counter()
+    t0 = clock()
     code, f, _ = ctx.req("POST", f"/sandbox/{sid}/fork", {}, timeout=300)
     if code != 200 or not isinstance(f, dict) or not f.get("id") or f["id"] == sid:
         raise Fail(f"fork -> HTTP {code}: {str(f)[:200]}")
     fid = f["id"]
     _reg(ctx, fid)
     _dwait(ctx, fid, {"started"}, timeout=600)
-    ctx.time("daytona_fork_to_started", (time.perf_counter() - t0) * 1000)
+    ctx.time("daytona_fork_to_started", (clock() - t0) * 1000)
     _, got, _ = _download(ctx, fid, "/root/giga-parent.txt")
     if got != b"parent-v1":
         raise Fail(f"fork lacks the parent's file: {got[:60]!r}")
@@ -520,7 +520,7 @@ def daytona_rest_fork_archive(ctx):
     # archive: stop first (Daytona archives a stopped sandbox), then start brings the files back
     ctx.req("POST", f"{D}/sandbox/{sid}/stop", timeout=240)
     _dwait(ctx, sid, {"stopped"}, timeout=300)
-    t0 = time.perf_counter()
+    t0 = clock()
     for m in MOUNTS:
         code, r, _ = ctx.req("POST", f"{m}/sandbox/{sid}/archive", timeout=300)
         if m == D:
@@ -529,13 +529,13 @@ def daytona_rest_fork_archive(ctx):
         elif code not in (200, 409):
             raise Fail(f"archive again via / -> HTTP {code} (wanted idempotent 200 or typed 409): {str(r)[:160]}")
     _dwait(ctx, sid, {"archived"}, timeout=900)
-    ctx.time("daytona_archive", (time.perf_counter() - t0) * 1000)
-    t0 = time.perf_counter()
+    ctx.time("daytona_archive", (clock() - t0) * 1000)
+    t0 = clock()
     code, r, _ = ctx.req("POST", f"{D}/sandbox/{sid}/start", timeout=300)
     if code != 200:
         raise Fail(f"start an archived sandbox -> HTTP {code}: {str(r)[:200]}")
     _dwait(ctx, sid, {"started"}, timeout=900)
-    ctx.time("daytona_start_from_archive", (time.perf_counter() - t0) * 1000)
+    ctx.time("daytona_start_from_archive", (clock() - t0) * 1000)
     _, got, _ = _download(ctx, sid, "/root/giga-parent.txt")
     if got != b"parent-v1":
         raise Fail(f"archive -> start lost the file: {got[:60]!r}")
@@ -637,9 +637,9 @@ def _toolbox_suite(ctx, sid, mount, base):
     r, _ = _dexec(ctx, sid, "sh -c 'echo out; echo err >&2; exit 3'", mount=mount)
     if r.get("exitCode") != 3 or "out" not in r.get("result", "") or "err" not in r.get("result", ""):
         raise Fail(f"process/execute exit code / stderr: {r}")
-    t0 = time.perf_counter()
+    t0 = clock()
     code, r, _ = ctx.req("POST", tb("/process/execute"), {"command": "sleep 20", "timeout": 2}, timeout=60)
-    took = time.perf_counter() - t0
+    took = clock() - t0
     if code >= 500 or took > 15 or (code == 200 and r.get("exitCode") == 0):
         raise Fail(f"execute timeout=2 of sleep 20: HTTP {code} after {took:.1f}s: {str(r)[:160]}")
     code, r, ms = ctx.req("POST", tb("/process/code-run"),
@@ -747,11 +747,11 @@ def daytona_preview_token(ctx):
     if native[0] == none[0]:
         raise Fail(f"cannot tell the gate apart: no token and x-pt-preview-token both answer HTTP {none[0]}")
     end, as_given = time.time() + 30, None
-    t0 = time.perf_counter()
+    t0 = clock()
     while time.time() < end:
         as_given = get(url, {})
         if as_given[0] == 200 and b"giga-preview-ok" in as_given[1]:
-            ctx.time("preview_first_byte", (time.perf_counter() - t0) * 1000)
+            ctx.time("preview_first_byte", (clock() - t0) * 1000)
             break
         time.sleep(1)
     if vendor[0] == none[0]:
@@ -802,7 +802,7 @@ def e2b_rest(ctx):
     guest), get (SandboxDetail fields non-null), list + v2 list + metadata filter, timeout,
     network get/set, pause -> paused, connect on a paused sandbox resumes it (E2B semantics),
     resume, files survive pause, kill -> typed 404."""
-    t0 = time.perf_counter()
+    t0 = clock()
     b, ms = _e2b_create(ctx, {"templateID": ctx.t.template, "timeout": 600, "envVars": {"GIGA_E": "e2"}})
     sid = b["sandboxID"]
     ctx.time("e2b_create_http", ms)
@@ -810,7 +810,7 @@ def e2b_rest(ctx):
         if k not in b:
             raise Fail(f"e2b create response lacks {k}: {sorted(b)}")
     g = _ewait(ctx, sid, {"running"})
-    ctx.time("e2b_create_to_running", (time.perf_counter() - t0) * 1000)
+    ctx.time("e2b_create_to_running", (clock() - t0) * 1000)
     for k in ("clientID", "cpuCount", "diskSizeMB", "endAt", "envdVersion", "memoryMB", "sandboxID", "startedAt", "state", "templateID"):
         if g.get(k) is None:
             raise Fail(f"e2b SandboxDetail.{k} is null/missing (the SDK requires it): {str(g)[:200]}")
@@ -837,21 +837,21 @@ def e2b_rest(ctx):
     if code != 200 or not isinstance(n, dict):
         raise Fail(f"POST network {{}} (clear) -> HTTP {code}: {str(n)[:160]}")
     gutil.put_file(ctx, sid, "/root/giga-e2b.txt", b"before-pause")
-    t0 = time.perf_counter()
+    t0 = clock()
     code, r, _ = ctx.req("POST", f"{E}/sandboxes/{sid}/pause", timeout=240)
     if code != 204:
         raise Fail(f"pause -> HTTP {code}: {str(r)[:160]}")
     _ewait(ctx, sid, {"paused"})
-    ctx.time("e2b_pause", (time.perf_counter() - t0) * 1000)
+    ctx.time("e2b_pause", (clock() - t0) * 1000)
     # E2B: connect() on a paused sandbox resumes it — Sandbox.connect(id) is how the SDK
     # documents getting back to a paused sandbox.
-    t0 = time.perf_counter()
+    t0 = clock()
     code, c, _ = ctx.req("POST", f"{E}/sandboxes/{sid}/connect", {"timeout": 600}, timeout=240)
     if code not in (200, 201) or c.get("sandboxID") != sid:
         raise Fail(f"connect -> HTTP {code}: {str(c)[:160]}")
     try:
         _ewait(ctx, sid, {"running"}, timeout=120)
-        ctx.time("e2b_connect_resume", (time.perf_counter() - t0) * 1000)
+        ctx.time("e2b_connect_resume", (clock() - t0) * 1000)
         connect_resumed = True
     except Fail:
         connect_resumed = False
@@ -860,12 +860,12 @@ def e2b_rest(ctx):
     else:
         ctx.req("POST", f"{E}/sandboxes/{sid}/pause", timeout=240)
         _ewait(ctx, sid, {"paused"})
-        t0 = time.perf_counter()
+        t0 = clock()
         code, r, _ = ctx.req("POST", f"{E}/sandboxes/{sid}/resume", {"timeout": 600}, timeout=240)
     if code not in (200, 201):
         raise Fail(f"resume -> HTTP {code}: {str(r)[:160]}")
     _ewait(ctx, sid, {"running"})
-    ctx.time("e2b_resume", (time.perf_counter() - t0) * 1000)
+    ctx.time("e2b_resume", (clock() - t0) * 1000)
     _, got = gutil.get_file(ctx, sid, "/root/giga-e2b.txt")
     if got != b"before-pause":
         raise Fail(f"a file did not survive e2b pause -> resume: {got[:40]!r}")
@@ -1038,9 +1038,9 @@ def own_clients_core_flow(ctx):
     pt = os.path.join(SDK_DIR, "node_modules", ".bin", "pt")
     if os.path.exists(pt):
         for args, want in ((["sandbox", "get", sid, "-o", "json"], sid), (["sandbox", "exec", sid, "echo cli-$((40+2))"], "cli-42")):
-            t0 = time.perf_counter()
+            t0 = clock()
             c = subprocess.run(["bun", pt, *args, "--no-input"], capture_output=True, text=True, timeout=120, env=env, cwd=SDK_DIR)
-            ctx.time(f"pt_{args[1]}", (time.perf_counter() - t0) * 1000)
+            ctx.time(f"pt_{args[1]}", (clock() - t0) * 1000)
             ok = c.returncode == 0 and want in c.stdout
             rows.append(("PASS" if ok else "FAIL", f"pt {' '.join(args[:2])}", "" if ok else f"rc={c.returncode} {(c.stderr or c.stdout)[-200:]}"))
         rows.append(_mcp_exec(ctx, pt, env, sid))
@@ -1071,12 +1071,12 @@ def _mcp_exec(ctx, pt, env, sid):
                 if msg.get("id") == i:
                     return msg
             raise RuntimeError(f"no reply to {method}")
-        t0 = time.perf_counter()
+        t0 = clock()
         call(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "giga", "version": "1"}})
         p.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
         p.stdin.flush()
         tools = call(2, "tools/list", {}).get("result", {}).get("tools", [])
-        ctx.time("mcp_init_and_list", (time.perf_counter() - t0) * 1000)
+        ctx.time("mcp_init_and_list", (clock() - t0) * 1000)
         ex = next((t for t in tools if t.get("name") in ("run_command", "exec", "sandbox_exec")), None)
         if not ex:
             return ("FAIL", "pt mcp tools/list has exec", str([t.get("name") for t in tools])[:200])
@@ -1086,9 +1086,9 @@ def _mcp_exec(ctx, pt, env, sid):
         for k in ("sandbox_id", "sandboxId", "id"):
             if k in props:
                 args[k] = sid
-        t0 = time.perf_counter()
+        t0 = clock()
         res = call(3, "tools/call", {"name": ex["name"], "arguments": args})
-        ctx.time("mcp_exec", (time.perf_counter() - t0) * 1000)
+        ctx.time("mcp_exec", (clock() - t0) * 1000)
         text = json.dumps(res.get("result", res))
         return ("PASS" if "mcp-42" in text else "FAIL", "pt mcp exec", "" if "mcp-42" in text else text[:200])
     except Exception as e:  # noqa: BLE001
@@ -1135,9 +1135,9 @@ def _step(op, fn):
 
 
 def _timed(name, fn):
-    t0 = time.perf_counter()
+    t0 = clock()
     r = fn()
-    print(f"TIME {name} {(time.perf_counter() - t0) * 1000:.1f}", flush=True)
+    print(f"TIME {name} {(clock() - t0) * 1000:.1f}", flush=True)
     return r
 
 

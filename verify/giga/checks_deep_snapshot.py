@@ -10,29 +10,29 @@ import time
 
 import gutil as g
 from checks_deep_template import NOPE_SBX, err_ok, raise_bad, seed_matrix, verify_matrix
-from core import Fail, check
+from core import Fail, check, clock
 
 
 def snap(ctx, sid, body=None):
     """POST /snapshot and wait until it is listed; returns (id, answer)."""
-    t0 = time.perf_counter()
+    t0 = clock()
     code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/snapshot", body or {}, timeout=240)
     sid_ = (b or {}).get("id") if isinstance(b, dict) else None
     if code not in (200, 202) or not str(sid_).startswith("snap_"):
         raise Fail(f"snapshot -> {code}: {str(b)[:160]}")
     g.until(lambda: sid_ in str(ctx.req("GET", f"/v1/sandboxes/{sid}/snapshots")[1]), 360, 2, f"snapshot {sid_} listed")
-    ctx.time("snapshot_to_listed", (time.perf_counter() - t0) * 1000)
+    ctx.time("snapshot_to_listed", (clock() - t0) * 1000)
     return sid_, b
 
 
 def restore(ctx, sid, snap_id=None):
-    t0 = time.perf_counter()
+    t0 = clock()
     code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/restore", {"snapshot_id": snap_id} if snap_id else {}, timeout=240)
     if code not in (200, 202) or (snap_id and (b or {}).get("snapshot_id") != snap_id):
         raise Fail(f"restore {snap_id or '(latest)'} -> {code}: {str(b)[:160]}")
     ctx.wait_state(sid, {"running"}, timeout=600)
     g.until(lambda: ctx.exec(sid, "echo up", check_rc=False)[1] == 0, 60, 2, "the restored guest answering")
-    ctx.time("restore_to_running", (time.perf_counter() - t0) * 1000)
+    ctx.time("restore_to_running", (clock() - t0) * 1000)
     return b
 
 
@@ -137,7 +137,7 @@ def named_or_latest(ctx):
     restore(ctx, sid)
     if gen(sid) != "2":
         bad.append(f"restore without an id gave gen {gen(sid)}, not the latest snapshot's 2")
-    t0 = time.perf_counter()
+    t0 = clock()
     code, r, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/clone", {"snapshot_id": a}, timeout=240)
     if code not in (200, 201, 202):
         raise Fail(f"clone A -> {code}: {str(r)[:160]}")
@@ -145,7 +145,7 @@ def named_or_latest(ctx):
     if ca == sid or (r or {}).get("snapshot_id") != a:
         bad.append(f"clone answer: {str(r)[:160]}")
     ctx.wait_state(ca, {"running"}, timeout=300)
-    ctx.time("clone_to_running", (time.perf_counter() - t0) * 1000)
+    ctx.time("clone_to_running", (clock() - t0) * 1000)
     ctx.exec(sid, "echo parent-after > /root/after && sync")
     if gen(ca) != "1":
         bad.append(f"clone of A has gen {gen(ca)}")
@@ -172,9 +172,9 @@ def forks_diverge(ctx):
     seed_matrix(ctx, sid, mb=16)
 
     def fork(i):
-        t0 = time.perf_counter()
+        t0 = clock()
         code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/fork", {}, timeout=300)
-        return code, b, (time.perf_counter() - t0) * 1000
+        return code, b, (clock() - t0) * 1000
     res = g.parallel(n, fork)
     kids, bad = [], []
     for code, b, ms in res:
@@ -186,10 +186,10 @@ def forks_diverge(ctx):
     raise_bad(bad)
     if len(set(kids)) != n or sid in kids:
         raise Fail(f"forks share ids: parent {sid}, forks {kids}")
-    t0 = time.perf_counter()
+    t0 = clock()
     for k in kids:
         ctx.wait_state(k, {"running"}, timeout=300)
-    ctx.time("forks_all_running", (time.perf_counter() - t0) * 1000)
+    ctx.time("forks_all_running", (clock() - t0) * 1000)
     if g.state_of(ctx, sid) != "running":
         raise Fail(f"the parent is {g.state_of(ctx, sid)} after forking")
     for i, k in enumerate(kids):
