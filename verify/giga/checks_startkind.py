@@ -37,6 +37,16 @@ TEMPLATES = "/var/platinum/data/templates"
 
 # ---------------------------------------------------------------- helpers
 
+def fit(ctx, shape):
+    """A shape the target's template accepts: templates carry a minimum (the bench's
+    kortix-twin needs 4 vCPU / 8 GB), so 'small' means the smallest the template allows.
+    meta.min_shape = [cpu, ram_mb, disk_gb]."""
+    lo = ctx.t.meta.get("min_shape")
+    if not lo:
+        return shape
+    return tuple(max(a, b) for a, b in zip(shape, lo))
+
+
 def samples(ctx, light_default=2):
     n = ctx.t.meta.get("samples")
     if n:
@@ -174,7 +184,7 @@ def timed_start(ctx, sid):
 
 def resume_cycles(ctx, kind, n, wait_s=0.0, evict=False, mb=128, shape=None):
     """n stop/start cycles on ONE sandbox, each verified as the same machine."""
-    sid, _ = ctx.create(shape=shape or ctx.t.shape)
+    sid, _ = ctx.create(shape=fit(ctx, shape or ctx.t.shape))
     sha, pid = arm_state(ctx, sid, mb)
     phases, skews = [], []
     for i in range(n):
@@ -238,7 +248,7 @@ def create_small(ctx):
     """1 vCPU / 1 GB: the smallest box a user can ask for."""
     phases = []
     for _ in range(samples(ctx, light_default=1)):
-        sid, ph = timed_create(ctx, "create_small", shape=(1, 1024, 10))
+        sid, ph = timed_create(ctx, "create_small", shape=fit(ctx, (1, 1024, 10)))
         phases.append(ph)
         ctx.delete(sid)
     record_host(ctx, "create_small", phases)
@@ -249,7 +259,7 @@ def create_large(ctx):
     """4 vCPU / 8 GB: a large agent box."""
     phases = []
     for _ in range(samples(ctx)):
-        sid, ph = timed_create(ctx, "create_large", shape=(4, 8192, 20))
+        sid, ph = timed_create(ctx, "create_large", shape=fit(ctx, (4, 8192, 20)) if not ctx.t.meta.get("min_shape") else fit(ctx, (8, 16384, 20)))
         phases.append(ph)
         ctx.delete(sid)
     record_host(ctx, "create_large", phases)
@@ -302,7 +312,7 @@ def resume_remote(ctx):
     of prod resumes at the 15-min keep (exam-v5)."""
     if not has_host(ctx):
         raise Skip("needs host access to evict the local stop snapshot")
-    resume_cycles(ctx, "resume_remote", samples(ctx), evict=True, mb=512, shape=(2, 4096, 20))
+    resume_cycles(ctx, "resume_remote", samples(ctx), evict=True, mb=512, shape=fit(ctx, (2, 4096, 20)))
 
 
 @check("startkind.resume.disk_only", "startkind", kind="perf", cost="heavy")
@@ -312,11 +322,12 @@ def resume_disk_only(ctx):
     must survive; RAM is expected to be gone."""
     phases = []
     for i in range(max(1, samples(ctx) // 2)):
-        sid, _ = ctx.create(shape=(1, 1024, 10))
+        sid, _ = ctx.create(shape=fit(ctx, (1, 1024, 10)))
         ctx.exec(sid, "echo giga-disk > /root/giga-disk && sync")
         since = host_now(ctx) if has_host(ctx) else None
         stop(ctx, sid)
-        code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/resize", {"cpu": 1, "ram_mb": 2048, "disk_gb": 10}, timeout=120)
+        c0, r0, d0 = fit(ctx, (1, 1024, 10))
+        code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/resize", {"cpu": c0, "ram_mb": r0 * 2, "disk_gb": d0}, timeout=120)
         if code not in (200, 202):
             raise Skip(f"resize of a stopped sandbox -> HTTP {code}: {str(b)[:160]}")
         ctx.wait_state(sid, {"stopped", "running"}, timeout=180)
@@ -333,7 +344,7 @@ def resume_disk_only(ctx):
 def unarchive(ctx):
     """archive a stopped box (disk to cold storage, local freed), then start: the restore
     from cold storage. The docs promise archive keeps memory and processes."""
-    sid, _ = ctx.create(shape=(1, 1024, 10))
+    sid, _ = ctx.create(shape=fit(ctx, (1, 1024, 10)))
     sha, pid = arm_state(ctx, sid, 64)
     stop(ctx, sid)
     code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/archive", {}, timeout=120)
@@ -364,7 +375,7 @@ def new_sandbox_id(b):
 def fork(ctx):
     """fork a running sandbox: snapshot + clone in one call, the new box cold-boots
     from the parent's disk. The parent keeps running; the child sees the parent's files."""
-    parent, _ = ctx.create(shape=(1, 1024, 10))
+    parent, _ = ctx.create(shape=fit(ctx, (1, 1024, 10)))
     ctx.exec(parent, "echo giga-parent > /root/giga-fork && sync")
     for i in range(max(1, samples(ctx) // 2)):
         t0 = time.perf_counter()
@@ -388,7 +399,7 @@ def fork(ctx):
 def snapshot_clone(ctx):
     """snapshot a running sandbox, then clone a new sandbox from that snapshot: the
     new box boots the snapshot's disk."""
-    src, _ = ctx.create(shape=(1, 1024, 10))
+    src, _ = ctx.create(shape=fit(ctx, (1, 1024, 10)))
     ctx.exec(src, "echo giga-snap > /root/giga-snap && sync")
     t0 = time.perf_counter()
     code, b, _ = ctx.req("POST", f"/v1/sandboxes/{src}/snapshot", {}, timeout=300)
