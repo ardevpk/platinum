@@ -9,7 +9,7 @@
 #   pae status                      what the system is doing: NOW, queue, leaderboard, last suite run
 #   pae observe [hours]             read-only prod health → the panel's PROD WATCH card
 #   pae wins                        the wins pipeline: each PR rated -> CI -> merged -> prod -> measured, next action
-#   pae sync                        merge gh/main into bench/autoeng, push, queue a rating of the new head
+#   pae sync                        merge gh/main + gh/feat/giga-eval into bench/main, push, deploy /opt/giga, queue a rating
 #   pae release                     release gate: rate gh/main (agent + guest) against what prod runs
 #   pae submit <ref> [args]         queue any ref for the eval (see submit.sh)
 #   pae swarm [args]                run producers in parallel (see swarm.py)
@@ -83,18 +83,25 @@ wins)  # the wins pipeline: every PR from rated to measured on prod -> the panel
   done
   rm -rf "$OUT" ;;
 
-sync)
+sync)  # bench/main = gh/main + gh/feat/giga-eval (+ anything pushed to the retired bench/autoeng); eval/bench fixes land here first
   cd "$REPO"
-  git fetch -q gh main bench/autoeng
-  head=$(git rev-parse gh/bench/autoeng); main=$(git rev-parse gh/main)
-  if git merge-base --is-ancestor "$main" "$head"; then echo "bench/autoeng already contains gh/main ($main)"; exit 0; fi
-  out=$(git merge-tree --write-tree --name-only --no-messages "$head" "$main") || { echo "CONFLICT merging gh/main into bench/autoeng — resolve by hand:"; echo "$out" | tail -n +2; exit 1; }
-  tree=$(echo "$out" | head -1)
-  new=$(git commit-tree "$tree" -p "$head" -p "$main" -m "Merge gh/main into bench/autoeng")
-  git push -q gh "$new:refs/heads/bench/autoeng"
-  echo "bench/autoeng: $head -> $new (merged gh/main $main)"
-  git fetch -q gh bench/autoeng
-  sh "$HERE/submit.sh" gh/bench/autoeng --base prod --producer "pae sync" --note "bench/autoeng after merging gh/main $(echo "$main" | cut -c1-9)" PT_TEMPLATE_COMPACTION=1 ;;
+  git fetch -q gh main feat/giga-eval bench/main bench/autoeng
+  head=$(git rev-parse gh/bench/main); start=$head
+  for src in main feat/giga-eval bench/autoeng; do
+    tip=$(git rev-parse "gh/$src")
+    git merge-base --is-ancestor "$tip" "$head" && continue
+    out=$(git merge-tree --write-tree --name-only --no-messages "$head" "$tip") || { echo "CONFLICT merging gh/$src into bench/main — resolve by hand:"; echo "$out" | tail -n +2; exit 1; }
+    head=$(git commit-tree "$(echo "$out" | head -1)" -p "$head" -p "$tip" -m "Merge gh/$src into bench/main")
+    echo "merged gh/$src $(echo "$tip" | cut -c1-9)"
+  done
+  if [ "$head" = "$start" ]; then echo "bench/main already contains gh/main, gh/feat/giga-eval and gh/bench/autoeng"; exit 0; fi
+  git push -q gh "$head:refs/heads/bench/main"
+  # bench/autoeng is retired: it follows bench/main so ratings and notes that name it still resolve.
+  git push -q gh "$head:refs/heads/bench/autoeng" || echo "bench/autoeng: not a fast-forward of bench/main, left as is"
+  echo "bench/main: $start -> $head"
+  git fetch -q gh bench/main
+  GIGA_REF=gh/bench/main sh "$HERE/giga-sync.sh" || echo "giga-sync failed — /opt/giga unchanged"
+  sh "$HERE/submit.sh" gh/bench/main --base prod --producer "pae sync" --note "bench/main after merging gh/main $(git rev-parse --short gh/main)" PT_TEMPLATE_COMPACTION=1 ;;
 
 release)  # release gate: would promoting gh/main make users wait more than prod does today?
   cd "$REPO"; git fetch -q gh main

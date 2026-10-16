@@ -156,3 +156,37 @@ kernel cannot be bumped blindly to the newest noble kernel.
   - The guest kernel is never changed, so templates and snapshots are unaffected either way.
 - **Needs the user's go:** the host.env edit (P1), every drain and reboot on prod, and the
   maintenance-window timing. The twin step needs no prod change.
+
+## Twin validation (6.8.0-124), 2026-10-16
+
+Baseline, 12:14 UTC, read-only:
+- Host kernel: 6.8.0-88-generic, GRUB_DEFAULT pinned to it. grub.cfg honours `next_entry`, so a one-shot `grub-reboot` works.
+- **Twin guest kernel: 6.8.0-146-generic** (staged vmlinux sha256 cc5c2c0fe6854dfc…, kmod-6.8.0-146-generic.current). Prod stages 6.8.0-88, so this is a twin/prod fidelity gap.
+- PT_GUEST_KVER was not set. I pin it to **6.8.0-146-generic**, the guest the twin actually stages, so its guest stays unchanged. Pinning -88 would restage it.
+- /boot: 163 MB free of 469. Installed images: -142 (ii, unused), -146 (hi), -88 (hi). apt candidate linux-image-6.8.0-124-generic: 6.8.0-124.124.
+- Agent: md5 3a38a3d2ccce (prod agent, host-agent.orig).
+- Method: install the -124 packages alone, keep GRUB_DEFAULT on -88, boot -124 once via grub-reboot. `pin-host-kernel.sh` runs (persistent default + holds) only if every check passes.
+
+Results (twin lock held 12:34–13:31; all runs on the ORIGINAL CH, sha 633a124b0341):
+- The CH-roll fork's patched build (09f3b5de…) was on the twin only BEFORE my first reboot, and was rolled back at 12:39:49. No SIGSYS this boot.
+- **Kernel:** 6.8.0-88 → **6.8.0-124**. The guest kernel is unchanged: 6.8.0-146, same vmlinux sha cc5c2c0f…, same kmod .current. PT_GUEST_KVER is pinned in host.env.
+- **Cold-boot gate:** 30/30 verified, ready p50 1570 ms, max 2467 (the -134 precedent failed 75–90%).
+- **Suite on -124** (marked invalid only for "kernel ≠ prod", which keeps it out of the -88 baselines): every scenario verified, no regression flagged.
+
+  | scenario | -124 | last 3 on -88 |
+  |---|---|---|
+  | solo | 1429 | 1437–1447 |
+  | burst4 | 2013 | 2060–2070 |
+  | hotgate | 3018 | 2999–3053 |
+  | churn | 1571 (+1.4%, p=0.50) | 1539–1555 |
+  | resume | 346 | 340–357 |
+  | resume_remote | 2947 | 2888–3225 |
+
+- **Resume reliability:** local 16/16 (p50 358 ms), remote 9/9 (p50 2844 ms), all RAM/process/clock checks passing.
+- **Zombies:** 0 CH in D state, no async_pf_execute kworker.
+- **Persisted:** `pin-host-kernel.sh` with PIN_KVER=6.8.0-124-generic sets GRUB_DEFAULT to -124, holds -124 (and -88 stays held for rollback), installs the unattended-upgrades blacklist. A second reboot came up on -124 unaided. -142 was purged (unused) to free /boot: 141 MB free after -124.
+
+Findings that change the prod procedure:
+1. **grub-reboot's one-shot never clears on these hosts.** /boot is on md RAID (md0), GRUB cannot write grubenv, and `next_entry` was still set after the boot. A bad kernel would NOT fall back by itself. Prod /boot is md0 too. Either clear `next_entry` and keep a console/rescue path (Scaleway Elastic Metal rescue) as the real rollback, or set GRUB_DEFAULT to the new kernel only after it proves itself, with rollback = rescue boot plus `grub-set-default`.
+2. **After a reboot the CP cannot reach the host's RPC for ~1.5 min** (vsock-rpc proxy :18048 and the cert republish came up at 13:31:28; creates before that got 503 `control_plane_cannot_reach_host_rpc`). Gate the un-drain on one verified create, not on "agent active" or heartbeat.
+3. **This twin pairs host -124 with guest -146, not prod's guest -88.** The before/after comparison isolates the host kernel, but the exact prod pairing (host -124, guest -88) was not exercised here. `pin-host-kernel.sh` records 0 cold-boot failures on 6.8.0-124 host / -88 guest on node-2 in July. The prod canary's cold-boot gate covers it.
