@@ -241,7 +241,19 @@ def scrub(ctx):
                   "&& echo 'ssh-ed25519 AAAA giga' > /root/.ssh/authorized_keys "
                   "&& echo tmp-mark > /tmp/giga-tmp-mark && echo ordinary > /root/ordinary && sync")
     where = ctx.exec(sid, f"grep -rls '{secret}' /etc /root /home 2>/dev/null | head -5", check_rc=False)[0].split()
-    s, _ = snap(ctx, sid, {"clear_tmp": True, "clear_ssh_keys": True, "scrub_env": ["GIGA_SCRUB"]})
+    body = {"clear_tmp": True, "clear_ssh_keys": True, "scrub_env": ["GIGA_SCRUB"]}
+    code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/snapshot", body, timeout=240)
+    if isinstance(b, dict) and (b.get("code") == "scrub_unsupported_agent" or "template was built with an agent" in str(b)):
+        # The platform refused rather than leak (#1619), which is the safe answer, but the
+        # feature is still unusable on this target until its template carries the new agent.
+        raise Fail(f"scrub refused for this target's template ({code} {b.get('code') or 'no code'}): the template predates "
+                   f"the agent that can scrub; rebuild the target template to clear this. Answer: {str(b)[:200]}")
+    if code >= 500:
+        raise Fail(f"snapshot with scrub flags -> {code} (a refusal must be a 4xx/503 with a code, not 500): {str(b)[:200]}")
+    if code not in (200, 202) or not str((b or {}).get("id", "")).startswith("snap_"):
+        raise Fail(f"snapshot -> {code}: {str(b)[:160]}")
+    s = b["id"]
+    g.until(lambda: s in str(ctx.req("GET", f"/v1/sandboxes/{sid}/snapshots")[1]), 360, 2, f"snapshot {s} listed")
     code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/clone", {"snapshot_id": s}, timeout=240)
     if code not in (200, 201, 202):
         raise Fail(f"clone -> {code}: {str(b)[:160]}")
