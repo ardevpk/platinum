@@ -1,0 +1,634 @@
+"""Load kit: the pieces every load scenario in LOAD.md is built from (not a check file).
+
+  OpenLoop(rate_per_s, duration_s, fn)   Poisson arrivals; latency from the INTENDED start
+  ClosedLoop(workers, duration_s, fn)    capacity-style loop (says so in its rows)
+  summarize(rows, warmup_s=60)           per-op p50/p90/p99 of admitted ops, ok / shed (by
+                                         code) / hard-error counts, achieved rate, steady state
+  Telemetry(ctx, out_path)               per-second host / CP / DB samples next to the result
+  Orgs(ctx)                              one client per org (meta.org_key_files), to spread
+                                         load past the per-org write limit
+  sweep(ctx)                             leave-nothing-behind assertion
+  arm_state / verify_state               the RAM + process + clock check of a resume
+
+LOAD.md §1 is the contract these implement:
+- Every op says whether it was right (`ok`), refused (`shed`: 429/503) or broken (`error`).
+  A fast wrong answer is an error.
+- An open loop schedules each op at its Poisson arrival time and measures from that time,
+  so a slow platform shows up as latency instead of as fewer requests (coordinated
+  omission).
+
+An op function is called as fn(i, intended_t) and returns a dict with at least:
+  {"op": "<name>", "code": <http status or 0>, "ok": bool}
+and optionally "shed" (default: code in (429, 503)), "error" (str: why it is wrong), and
+any extra fields, which are kept on the row. Raising inside fn records an error row.
+"""
+from __future__ import annotations
+
+import concurrent.futures as cf
+import json
+import math
+import os
+import random
+import re
+import subprocess
+import threading
+import time
+import urllib.parse
+
+import core
+from core import Fail, Skip
+
+SHED_CODES = (429, 503)
+
+
+# ----------------------------------------------------------------------------- loops
+
+def _row(base, i, intended, start, end):
+    r = dict(base or {})
+    r.setdefault("op", "op")
+    r.setdefault("code", 0)
+    if "shed" not in r:
+        r["shed"] = r.get("code") in SHED_CODES
+    if "ok" not in r:
+        r["ok"] = (not r["shed"]) and 200 <= int(r.get("code") or 0) < 300 and not r.get("error")
+    if r["ok"] and r.get("error"):
+        r["ok"] = False
+    r.update(i=i, intended=round(intended, 6), start=round(start, 6), end=round(end, 6),
+             ms=round((end - intended) * 1000.0, 2), service_ms=round((end - start) * 1000.0, 2))
+    return r
+
+
+def _call(fn, i, intended):
+    start = time.time()
+    try:
+        out = fn(i, intended)
+    except Fail as e:  # a broken contract inside one op is an error row, not a dead run
+        out = {"op": getattr(fn, "__name__", "op"), "code": 0, "ok": False, "shed": False, "error": f"fail: {e}"[:300]}
+    except Exception as e:  # noqa: BLE001 — anything else is also a hard error for this op
+        out = {"op": getattr(fn, "__name__", "op"), "code": 0, "ok": False, "shed": False,
+               "error": f"{type(e).__name__}: {e}"[:300]}
+    return _row(out, i, intended, start, time.time())
+
+
+class OpenLoop:
+    """Poisson arrivals at rate_per_s for duration_s. Each op's latency (`ms`) runs from its
+    intended arrival, so queueing in the client or the platform counts against it; `service_ms`
+    is the time the op itself ran. If max_inflight ops are already running when an arrival is
+    due, that op is recorded as an error `client_saturated` (the generator could not keep the
+    offered rate) instead of being silently delayed.
+
+        rows = OpenLoop(5, 120, fn).run()
+    """
+
+    def __init__(self, rate_per_s, duration_s, fn, max_inflight=256, seed=None):
+        if rate_per_s <= 0 or duration_s <= 0:
+            raise ValueError("rate and duration must be positive")
+        self.rate, self.duration, self.fn, self.max_inflight = float(rate_per_s), float(duration_s), fn, int(max_inflight)
+        self.rng = random.Random(seed)
+        self.mode = "open"
+
+    def run(self):
+        rows, lock, inflight = [], threading.Lock(), [0]
+        t0 = time.time()
+        end = t0 + self.duration
+        futures = []
+        with cf.ThreadPoolExecutor(self.max_inflight) as ex:
+            t, i = t0, 0
+            while True:
+                t += self.rng.expovariate(self.rate)
+                if t >= end:
+                    break
+                delay = t - time.time()
+                if delay > 0:
+                    time.sleep(delay)
+                with lock:
+                    full = inflight[0] >= self.max_inflight
+                    if not full:
+                        inflight[0] += 1
+                if full:
+                    now = time.time()
+                    rows.append(_row({"op": "arrival", "code": 0, "ok": False, "shed": False,
+                                      "error": "client_saturated"}, i, t, now, now))
+                    i += 1
+                    continue
+
+                def go(i=i, intended=t):
+                    try:
+                        return _call(self.fn, i, intended)
+                    finally:
+                        with lock:
+                            inflight[0] -= 1
+                futures.append(ex.submit(go))
+                i += 1
+            for f in futures:
+                rows.append(f.result())
+        for r in rows:
+            r["loop"] = "open"
+        rows.sort(key=lambda r: r["intended"])
+        return rows
+
+
+class ClosedLoop:
+    """`workers` loops, each issuing its next op when its last one returns, for duration_s.
+    For capacity (max sustained rate); its latencies are NOT open-loop latencies, and each row
+    says loop=closed so a report cannot mix them up."""
+
+    def __init__(self, workers, duration_s, fn):
+        self.workers, self.duration, self.fn = int(workers), float(duration_s), fn
+        self.mode = "closed"
+
+    def run(self):
+        rows, lock, counter = [], threading.Lock(), [0]
+        end = time.time() + self.duration
+
+        def worker(w):
+            out = []
+            while time.time() < end:
+                with lock:
+                    i = counter[0]
+                    counter[0] += 1
+                r = _call(self.fn, i, time.time())
+                r["worker"] = w
+                out.append(r)
+            return out
+        with cf.ThreadPoolExecutor(self.workers) as ex:
+            for part in ex.map(worker, range(self.workers)):
+                rows.extend(part)
+        for r in rows:
+            r["loop"] = "closed"
+        rows.sort(key=lambda r: r["intended"])
+        return rows
+
+
+# ----------------------------------------------------------------------------- stats
+
+def pct(values, p):
+    if not values:
+        return None
+    s = sorted(values)
+    k = (len(s) - 1) * p / 100.0
+    lo, hi = math.floor(k), math.ceil(k)
+    v = s[lo] if lo == hi else s[lo] + (s[hi] - s[lo]) * (k - lo)
+    return round(v, 1)
+
+
+def dist(values):
+    return {"n": len(values), "p50": pct(values, 50), "p90": pct(values, 90), "p99": pct(values, 99),
+            "max": round(max(values), 1) if values else None}
+
+
+def _slope(xs, ys):
+    n = len(xs)
+    mx, my = sum(xs) / n, sum(ys) / n
+    den = sum((x - mx) ** 2 for x in xs)
+    return 0.0 if den == 0 else sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
+
+
+def steady_state(rows, bucket_s=60.0, max_slope=0.02):
+    """Is the rolling p50 flat? Per-minute p50 of ok ops, least-squares slope relative to the
+    median, per minute. None when there are fewer than 3 minutes to judge."""
+    ok = [r for r in rows if r.get("ok")]
+    if not ok:
+        return {"steady": None, "why": "no ok ops"}
+    t0 = min(r["intended"] for r in ok)
+    buckets = {}
+    for r in ok:
+        buckets.setdefault(int((r["intended"] - t0) // bucket_s), []).append(r["ms"])
+    keys = sorted(k for k, v in buckets.items() if len(v) >= 3)
+    if len(keys) < 3:
+        return {"steady": None, "why": f"{len(keys)} scored minute(s); need 3"}
+    p50s = [pct(buckets[k], 50) for k in keys]
+    med = sorted(p50s)[len(p50s) // 2] or 1.0
+    rel = _slope(keys, p50s) / med
+    return {"steady": abs(rel) < max_slope, "slope_per_min": round(rel, 4), "minutes": len(keys),
+            "p50_by_minute": p50s}
+
+
+def summarize(rows, warmup_s=60):
+    """Per op: admitted (ok) latency p50/p90/p99/max, ok / shed-by-code / error-by-kind counts,
+    achieved ok rate over the scored window. Warm-up: the first warmup_s seconds of intended
+    time, or the first 10% of ops when the run is shorter than 3 x warmup_s."""
+    if not rows:
+        return {"scored": 0, "ops": {}, "steady": {"steady": None, "why": "no rows"}}
+    t0 = min(r["intended"] for r in rows)
+    t1 = max(r["end"] for r in rows)
+    span = t1 - t0
+    if span >= 3 * warmup_s:
+        cut = t0 + warmup_s
+        scored = [r for r in rows if r["intended"] >= cut]
+        warm = {"warmup_s": warmup_s}
+    else:
+        k = int(len(rows) * 0.1)
+        scored = sorted(rows, key=lambda r: r["intended"])[k:]
+        warm = {"warmup_ops": k}
+    w0 = min((r["intended"] for r in scored), default=t0)
+    wspan = max(1e-9, max((r["end"] for r in scored), default=t1) - w0)
+    ops = {}
+    for r in scored:
+        o = ops.setdefault(r.get("op", "op"), {"lat": [], "svc": [], "ok": 0, "shed": {}, "errors": {}, "n": 0})
+        o["n"] += 1
+        if r.get("ok"):
+            o["ok"] += 1
+            o["lat"].append(r["ms"])
+            o["svc"].append(r["service_ms"])
+        elif r.get("shed"):
+            c = str(r.get("code"))
+            o["shed"][c] = o["shed"].get(c, 0) + 1
+        else:
+            e = str(r.get("error") or f"http {r.get('code')}")[:80]
+            o["errors"][e] = o["errors"].get(e, 0) + 1
+    out = {}
+    for name, o in sorted(ops.items()):
+        nerr = sum(o["errors"].values())
+        out[name] = {"n": o["n"], "ok": o["ok"], "shed": o["shed"], "shed_n": sum(o["shed"].values()),
+                     "errors": o["errors"], "error_n": nerr,
+                     "error_rate": round(nerr / max(1, o["n"]), 4),
+                     "latency": dist(o["lat"]), "service": dist(o["svc"]),
+                     "ok_per_s": round(o["ok"] / wspan, 3)}
+    tot_err = sum(v["error_n"] for v in out.values())
+    tot = sum(v["n"] for v in out.values())
+    return {"scored": len(scored), "of": len(rows), **warm, "span_s": round(span, 1),
+            "loop": rows[0].get("loop"), "ops": out,
+            "error_rate": round(tot_err / max(1, tot), 4),
+            "shed_n": sum(v["shed_n"] for v in out.values()),
+            "ok_per_s": round(sum(v["ok"] for v in out.values()) / wspan, 3),
+            "steady": steady_state(scored)}
+
+
+def save_rows(rows, path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as fh:
+        for r in rows:
+            fh.write(json.dumps(r) + "\n")
+
+
+# ----------------------------------------------------------------------------- host access
+
+def host_target(ctx):
+    """(user@host, keyfile) of the target's sandbox host, or None. meta.host_ssh wins, then
+    meta.twin_host ("user@ip /key"), then TWIN_HOST/TWIN_KEY from the environment."""
+    hs = ctx.t.meta.get("host_ssh")
+    if isinstance(hs, dict) and hs.get("host"):
+        return hs["host"], hs.get("key", "")
+    th = ctx.t.meta.get("twin_host")
+    if isinstance(th, str) and th.strip():
+        parts = th.split()
+        return parts[0], (parts[1] if len(parts) > 1 else ctx.t.meta.get("twin_key") or os.environ.get("TWIN_KEY", ""))
+    if os.environ.get("TWIN_HOST") and os.environ.get("TWIN_KEY"):
+        return os.environ["TWIN_HOST"], os.environ["TWIN_KEY"]
+    return None
+
+
+def host_run(ctx, cmd, timeout=120):
+    """stdout of cmd on the target's host; '' without host access. Never ps/pgrep -f on a
+    prod-like host: they hang behind a VMM wedged in exit_mm (2026-10-16)."""
+    ht = host_target(ctx)
+    if not ht:
+        return ""
+    r = subprocess.run(["ssh", "-i", ht[1], "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ht[0], cmd],
+                       capture_output=True, text=True, timeout=timeout)
+    return r.stdout
+
+
+def host_now(ctx):
+    return host_run(ctx, "date '+%Y-%m-%d %H:%M:%S'", timeout=30).strip()
+
+
+def host_journal(ctx, since, pattern, timeout=120):
+    """host-agent journal lines since `since` matching a fixed string."""
+    if not since:
+        return ""
+    return host_run(ctx, f"sudo -n journalctl -u platinum-host-agent --since '{since}' --no-pager -o cat "
+                         f"| grep -F -- {json.dumps(pattern)}", timeout=timeout)
+
+
+# ----------------------------------------------------------------------------- telemetry
+
+_HOST_LOOP = r"""
+dev=$(lsblk -no PKNAME "$(findmnt -no SOURCE /var/platinum/data 2>/dev/null || findmnt -no SOURCE /)" 2>/dev/null | head -1)
+while :; do
+  printf 'T %s\n' "$(date +%s.%N)"
+  head -1 /proc/stat
+  grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree|Dirty|Writeback):' /proc/meminfo
+  cat /proc/loadavg
+  awk -v d="$dev" '$3 ~ /^(nvme[0-9]+n[0-9]+|sd[a-z]+|vd[a-z]+|md[0-9]+)$/ {r+=$6; w+=$10; t+=$13; if ($3==d) {dr=$6; dw=$10; dt=$13}} END {print "disk", r+0, w+0, t+0, dr+0, dw+0, dt+0}' /proc/diskstats
+  df -B1 --output=used,size /var/platinum/data 2>/dev/null | tail -1 | awk '{print "df", $1, $2}'
+  grep -c ^processor /proc/cpuinfo | awk '{print "cpus", $1}'
+  printf 'E\n'
+  sleep %INTERVAL%
+done
+"""
+
+
+class Telemetry:
+    """Per-second samples while a scenario runs:
+      host  CPU busy %, memory available / swap, loadavg, disk read/write MB/s and IO busy %
+            (the data disk and all disks), data-disk used bytes        (needs host access)
+      cp    API process CPU %, RSS MB, open FDs, and /health latency as the event-loop lag
+            proxy (the CP answers /health from the loop with no DB work)  (runner on the CP box)
+      db    connections active / total (local postgres of the bench CP), every 5th sample
+
+    with Telemetry(ctx, "/var/lib/giga/load/<run>/<scenario>.jsonl") as tm:
+        ...
+    tm.summary -> {"host": {...peaks/means}, "cp": {...}, "db": {...}, "samples": n}
+    """
+
+    def __init__(self, ctx, out_path=None, interval=1.0, db_every=5):
+        self.ctx, self.interval, self.db_every = ctx, float(interval), int(db_every)
+        self.out_path = out_path or os.path.join("/var/lib/giga/load", ctx.run_id, "telemetry.jsonl")
+        self.samples, self.summary = [], {}
+        self._stop = threading.Event()
+        self._threads, self._ssh = [], None
+        self._lock = threading.Lock()
+        u = urllib.parse.urlparse(ctx.t.api)
+        self._local_cp = u.hostname in ("127.0.0.1", "localhost")
+        self._port = u.port or (443 if u.scheme == "https" else 80)
+
+    # -- host: one ssh session streaming samples (no per-sample ssh handshake)
+    def _host_reader(self):
+        ht = host_target(self.ctx)
+        if not ht:
+            return
+        script = _HOST_LOOP.replace("%INTERVAL%", str(self.interval))
+        try:
+            self._ssh = subprocess.Popen(["ssh", "-i", ht[1], "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                                          "-o", "ServerAliveInterval=10", ht[0], "bash -s"],
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            self._ssh.stdin.write(script)
+            self._ssh.stdin.close()
+        except Exception:  # noqa: BLE001 — no host telemetry; the scenario still runs
+            return
+        prev, cur = None, {}
+        for line in self._ssh.stdout:
+            if self._stop.is_set():
+                break
+            f = line.split()
+            if not f:
+                continue
+            if f[0] == "T":
+                cur = {"t": float(f[1])}
+            elif f[0] == "cpu":
+                v = [int(x) for x in f[1:9]]
+                cur["cpu_total"], cur["cpu_busy"], cur["cpu_iowait"] = sum(v), sum(v) - v[3] - v[4], v[4]
+            elif f[0].endswith(":") and len(f) >= 2:
+                cur[f[0][:-1].lower() + "_kb"] = int(f[1])
+            elif f[0] == "disk":
+                cur.update(dr=int(f[1]), dw=int(f[2]), dt=int(f[3]), ddr=int(f[4]), ddw=int(f[5]), ddt=int(f[6]))
+            elif f[0] == "df" and len(f) == 3:
+                cur["df_used"], cur["df_size"] = int(f[1]), int(f[2])
+            elif f[0] == "cpus":
+                cur["cpus"] = int(f[1])
+            elif len(f) == 5 and "/" in f[3]:
+                cur["load1"] = float(f[0])
+            elif f[0] == "E":
+                if prev and "cpu_total" in cur and "cpu_total" in prev:
+                    dt = max(1e-6, cur["t"] - prev["t"])
+                    tot = max(1, cur["cpu_total"] - prev["cpu_total"])
+                    h = {"cpu_pct": round(100.0 * (cur["cpu_busy"] - prev["cpu_busy"]) / tot, 1),
+                         "iowait_pct": round(100.0 * (cur["cpu_iowait"] - prev["cpu_iowait"]) / tot, 1),
+                         "mem_avail_mb": cur.get("memavailable_kb", 0) // 1024,
+                         "mem_total_mb": cur.get("memtotal_kb", 0) // 1024,
+                         "swap_used_mb": (cur.get("swaptotal_kb", 0) - cur.get("swapfree_kb", 0)) // 1024,
+                         "dirty_mb": (cur.get("dirty_kb", 0) + cur.get("writeback_kb", 0)) // 1024,
+                         "load1": cur.get("load1"), "cpus": cur.get("cpus")}
+                    if "dr" in cur and "dr" in prev:
+                        h.update(disk_r_mbs=round((cur["dr"] - prev["dr"]) * 512 / 1e6 / dt, 1),
+                                 disk_w_mbs=round((cur["dw"] - prev["dw"]) * 512 / 1e6 / dt, 1),
+                                 data_disk_busy_pct=round(min(100.0, (cur["ddt"] - prev["ddt"]) / 10.0 / dt), 1))
+                    if "df_used" in cur:
+                        h.update(data_disk_used_gb=round(cur["df_used"] / 1e9, 1),
+                                 data_disk_used_pct=round(100.0 * cur["df_used"] / max(1, cur["df_size"]), 1))
+                    self._add("host", cur["t"], h)
+                prev = cur
+
+    # -- CP: the API process on this box, plus /health latency
+    def _cp_pid(self):
+        try:
+            out = subprocess.run(["ss", "-ltnpH", f"sport = :{self._port}"], capture_output=True, text=True, timeout=10).stdout
+            m = re.search(r"pid=(\d+)", out)
+            return int(m.group(1)) if m else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _cp_reader(self):
+        pid = self._cp_pid() if self._local_cp else None
+        hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+        prev = None
+        n = 0
+        while not self._stop.is_set():
+            t = time.time()
+            s = {}
+            if pid:
+                try:
+                    st = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+                    cpu = (int(st[11]) + int(st[12])) / hz
+                    if prev:
+                        s["cpu_pct"] = round(100.0 * (cpu - prev[1]) / max(1e-6, t - prev[0]), 1)
+                    prev = (t, cpu)
+                    for line in open(f"/proc/{pid}/status"):
+                        if line.startswith("VmRSS:"):
+                            s["rss_mb"] = int(line.split()[1]) // 1024
+                    s["fds"] = len(os.listdir(f"/proc/{pid}/fd"))
+                except Exception:  # noqa: BLE001 — the CP restarted: find it again
+                    pid, prev = self._cp_pid(), None
+            h0 = time.perf_counter()
+            code, _, _ = self.ctx._req("GET", "/health", timeout=10, retry_503=False, retry_429=False)
+            s["health_ms"] = round((time.perf_counter() - h0) * 1000.0, 1)
+            s["health_code"] = code
+            if self._local_cp and n % self.db_every == 0:
+                s.update(self._db())
+            self._add("cp", t, s)
+            n += 1
+            self._stop.wait(max(0.0, self.interval - (time.time() - t)))
+
+    def _db(self):
+        cmd = self.ctx.t.meta.get("db_cmd") or ["runuser", "-u", "postgres", "--", "psql", "-X", "-A", "-t", "-d", "platinum", "-c"]
+        q = "select count(*) filter (where state='active'), count(*), count(*) filter (where wait_event_type='Lock') from pg_stat_activity where datname=current_database()"
+        try:
+            out = subprocess.run(list(cmd) + [q], capture_output=True, text=True, timeout=10).stdout.strip()
+            a, t, lk = (int(x) for x in out.split("|"))
+            return {"db_active": a, "db_conns": t, "db_lock_waits": lk}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _add(self, src, t, sample):
+        with self._lock:
+            self.samples.append({"src": src, "t": round(t, 3), **sample})
+
+    def __enter__(self):
+        self.t0 = time.time()
+        for fn in (self._host_reader, self._cp_reader):
+            th = threading.Thread(target=fn, daemon=True)
+            th.start()
+            self._threads.append(th)
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        if self._ssh:
+            try:
+                self._ssh.kill()
+            except Exception:  # noqa: BLE001
+                pass
+        for th in self._threads:
+            th.join(timeout=15)
+        try:
+            os.makedirs(os.path.dirname(self.out_path), exist_ok=True)
+            with open(self.out_path, "w") as fh:
+                for s in self.samples:
+                    fh.write(json.dumps(s) + "\n")
+        except OSError:
+            pass
+        self.summary = self.summarize()
+        return False
+
+    def window(self, t0, t1):
+        """Summary of the samples between two wall times (e.g. one storm inside a scenario)."""
+        return self.summarize([s for s in self.samples if t0 <= s["t"] <= t1])
+
+    def summarize(self, samples=None):
+        samples = self.samples if samples is None else samples
+        out = {"samples": len(samples), "path": self.out_path}
+        for src in ("host", "cp"):
+            ss = [s for s in samples if s["src"] == src]
+            keys = sorted({k for s in ss for k, v in s.items() if isinstance(v, (int, float)) and k not in ("t",)})
+            d = {}
+            for k in keys:
+                vals = [s[k] for s in ss if isinstance(s.get(k), (int, float))]
+                if vals:
+                    d[k] = {"max": round(max(vals), 1), "mean": round(sum(vals) / len(vals), 1), "p99": pct(vals, 99)}
+            out[src] = d
+        if out["host"].get("mem_avail_mb"):
+            out["host"]["mem_avail_mb"]["min"] = min(s["mem_avail_mb"] for s in samples if s["src"] == "host" and "mem_avail_mb" in s)
+        return out
+
+
+# ----------------------------------------------------------------------------- orgs
+
+class Orgs(list):
+    """One Ctx per org: meta.org_key_files (list of key files, mode 600), else just the target's
+    own key. Every client shares the scenario's run id, so its boxes are tagged and swept; call
+    .cleanup() (or use as a context manager) to delete what the extra clients created."""
+
+    def __init__(self, ctx):
+        super().__init__()
+        self.ctx = ctx
+        files = ctx.t.meta.get("org_key_files") or []
+        self.append(ctx)
+        for path in files:
+            try:
+                key = open(os.path.expanduser(path)).read().strip()
+            except OSError:
+                continue
+            if not key or key == ctx.t.key:
+                continue
+            t = core.Target(name=f"{ctx.t.name}:{os.path.basename(path)}", api=ctx.t.api, key=key, allow=ctx.t.allow,
+                            template=ctx.t.template, shape=ctx.t.shape, budget_sandboxes=ctx.t.budget_sandboxes,
+                            meta=ctx.t.meta)
+            self.append(core.Ctx(t, ctx.run_id))
+
+    @property
+    def spread(self):
+        return len(self) > 1
+
+    def cleanup(self):
+        for c in self[1:]:
+            for sid in list(c.sandboxes):
+                try:
+                    c.delete(sid)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.cleanup()
+        return False
+
+
+# ----------------------------------------------------------------------------- leave nothing behind
+
+def _list_all(ctx, path):
+    rows, offset = [], 0
+    for _ in range(100):
+        sep = "&" if "?" in path else "?"
+        code, b, _ = ctx.req("GET", f"{path}{sep}paginated=true&limit=100&offset={offset}", timeout=60)
+        if code != 200:
+            return rows, code
+        if isinstance(b, list):
+            rows.extend(b)
+            return rows, code
+        page = (b or {}).get("rows") or (b or {}).get("data") or (b or {}).get("templates") or (b or {}).get("keys") or []
+        rows.extend(page)
+        if not (b or {}).get("has_more") or not page:
+            return rows, code
+        offset += len(page)
+    return rows, 200
+
+
+def sweep(ctx, settle_s=60, clients=None):
+    """Assert the run left nothing behind: no sandbox tagged with this run's giga_run still
+    alive, no template or API key whose name carries the run id. Deletes still in flight get
+    settle_s to finish. Raises Fail naming what leaked; returns the counts otherwise."""
+    clients = clients or [ctx]
+    run = ctx.run_id
+    deadline = time.time() + settle_s
+    leaked = {}
+    while True:
+        leaked = {"sandboxes": [], "templates": [], "keys": []}
+        for c in clients:
+            rows, _ = _list_all(c, "/v1/sandboxes")
+            leaked["sandboxes"] += [f"{r.get('id')}:{r.get('state')}" for r in rows
+                                    if (r.get("metadata") or {}).get("giga_run") == run
+                                    and r.get("state") not in ("deleted", "deleting")]
+            trows, _ = _list_all(c, "/v1/templates")
+            leaked["templates"] += [str(r.get("name")) for r in trows if run in str(r.get("name", ""))]
+            krows, _ = _list_all(c, "/v1/auth/api-keys")
+            leaked["keys"] += [str(r.get("name")) for r in krows
+                               if run in str(r.get("name", "")) and not r.get("revoked_at") and not r.get("revokedAt")]
+        if not any(leaked.values()) or time.time() >= deadline:
+            break
+        time.sleep(5)
+    if any(leaked.values()):
+        raise Fail("left behind: " + "; ".join(f"{k} {v[:8]}" for k, v in leaked.items() if v))
+    return {k: 0 for k in leaked}
+
+
+# ----------------------------------------------------------------------------- same machine
+
+def arm_state(ctx, sid, mb=128):
+    """RAM bytes + a running process a cold boot cannot fake. Returns (sha, pid)."""
+    import checks_startkind as sk
+    return sk.arm_state(ctx, sid, mb)
+
+
+def verify_state(ctx, sid, sha, pid, what="resume"):
+    """Fail unless the box came back as the same machine (RAM sha, live process, clock within
+    2.5 s). Returns the clock skew in seconds."""
+    import checks_startkind as sk
+    return sk.verify_same_machine(ctx, sid, sha, pid, what)
+
+
+# ----------------------------------------------------------------------------- scale
+
+def scale(ctx, key, small, large):
+    """A scenario's size: meta.load[key] wins, then meta.load_scale ('large' on the load lane,
+    else 'small'), then env GIGA_LOAD_<KEY>."""
+    load = ctx.t.meta.get("load") or {}
+    if key in load:
+        return load[key]
+    env = os.environ.get(f"GIGA_LOAD_{key.upper()}")
+    if env:
+        return type(small)(env) if not isinstance(small, (list, tuple)) else [int(x) for x in env.split(",")]
+    return large if ctx.t.meta.get("load_scale") == "large" else small
+
+
+def load_dir(ctx, scenario):
+    d = os.path.join(os.environ.get("GIGA_LOAD_DIR", "/var/lib/giga/load"), ctx.run_id)
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError:
+        d = os.path.join("/tmp", "giga-load", ctx.run_id)
+        os.makedirs(d, exist_ok=True)
+    return os.path.join(d, f"{scenario}.jsonl")
