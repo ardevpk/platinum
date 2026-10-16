@@ -261,8 +261,19 @@ def main():
         dev_cp = fut_d.result()
     state = json.load(open(STATE)) if os.path.exists(STATE) else {}
     rows = [stage(n, p, lb, hosts, cp, calib, track.get(str(n), {}), state, dev_cp) for n, p in sorted(views.items()) if p]
+    # Train freeze during a canary: deploy-hosts can only roll the prod branch's HEAD,
+    # so promoting new host-side code while a canary soaks would make the full roll
+    # ship a build nobody canaried. Hold host-side promotions until the canary build
+    # is on every host (or rolled back).
+    canary = next((r for r in rows if "/" in r["live"].get("agent_hosts", "")
+                   and 0 < int(r["live"]["agent_hosts"].split("/")[0]) < int(r["live"]["agent_hosts"].split("/")[1])), None)
+    if canary:
+        for r in rows:
+            if r["next"].startswith("promote") and set(r["kind"].split("+")) & {"agent", "guest"}:
+                r["next"] = (f"hold: a canary is soaking ({canary['live']['agent_hosts']} hosts); promoting new host code now "
+                             f"would make the full roll ship an un-canaried build")
     json.dump(state, open(STATE, "w"), indent=1)
-    order = ["mark ready", "CI", "merge", "Dev deploy", "promote", "release gate", "canary", "measure", "roll", "deploy", "queue", "wait", "rate", "eval said",
+    order = ["mark ready", "CI", "merge", "Dev deploy", "promote", "release gate", "canary", "measure", "roll", "hold", "deploy", "queue", "wait", "rate", "eval said",
              "confirmation said", "closed", "done"]
     rows.sort(key=lambda r: next((i for i, k in enumerate(order) if r["next"].startswith(k)), 99))
     for r in rows:
