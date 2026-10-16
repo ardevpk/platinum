@@ -13,7 +13,7 @@ from core import Fail, check
 def parallel_delete(ctx):
     """5 parallel DELETEs of one sandbox: at least one 2xx, the rest 2xx/4xx, never 5xx (e2e-deep 20)."""
     sid, _ = ctx.create()
-    codes = g.parallel(5, lambda i: ctx.req("DELETE", f"/v1/sandboxes/{sid}", retry_503=False)[0])
+    codes = g.parallel(5, lambda i: ctx.req("DELETE", f"/v1/sandboxes/{sid}", retry_503=False, retry_429=False)[0])
     ctx.metric("codes", sorted(codes))
     if not any(200 <= c < 300 for c in codes) or any(c >= 500 or c == 0 for c in codes):
         raise Fail(f"parallel DELETE codes {sorted(codes)}")
@@ -23,7 +23,7 @@ def parallel_delete(ctx):
 def parallel_stop(ctx):
     """5 parallel stops of one running sandbox: 200|202|409 only, and it ends stopped (e2e-deep 21)."""
     sid, _ = ctx.create()
-    codes = g.parallel(5, lambda i: ctx.req("POST", f"/v1/sandboxes/{sid}/stop", {}, retry_503=False)[0])
+    codes = g.parallel(5, lambda i: ctx.req("POST", f"/v1/sandboxes/{sid}/stop", {}, retry_503=False, retry_429=False)[0])
     ctx.metric("codes", sorted(codes))
     if any(c not in (200, 202, 409) for c in codes):
         raise Fail(f"parallel stop codes {sorted(codes)}")
@@ -49,7 +49,7 @@ def burst_20(ctx):
     """20 simultaneous creates: each gets an id or a 429/503 with a machine code; nothing else (e2e-deep 22)."""
     body = {"template": ctx.t.template, "cpu": ctx.t.shape[0], "ram_mb": ctx.t.shape[1], "disk_gb": ctx.t.shape[2],
             "metadata": {"giga_run": ctx.run_id, "giga_burst": "1"}}
-    res = g.parallel(20, lambda i: ctx.req("POST", "/v1/sandboxes", body, timeout=180, retry_503=False))
+    res = g.parallel(20, lambda i: ctx.req("POST", "/v1/sandboxes", body, timeout=180, retry_503=False, retry_429=False))
     ok, refused, other = 0, 0, []
     for code, b, _ in res:
         if isinstance(b, dict) and b.get("id"):

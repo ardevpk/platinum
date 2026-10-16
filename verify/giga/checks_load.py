@@ -177,7 +177,7 @@ def create_ttfc(ctx, lock, shape=SHAPE, template=None):
             "metadata": {"giga_run": ctx.run_id, "giga_load": "1"}}
     t0, shed = time.perf_counter(), 0
     for attempt in range(10):
-        code, b, _ = ctx.req("POST", "/v1/sandboxes", body, timeout=180, retry_503=False)
+        code, b, _ = ctx.req("POST", "/v1/sandboxes", body, timeout=180, retry_503=False, retry_429=False)
         if code not in (429, 503):
             break
         shed += 1
@@ -193,7 +193,7 @@ def create_ttfc(ctx, lock, shape=SHAPE, template=None):
         return {"sid": sid, "outcome": f"error:create {code} {str(err)[:60]}{' (' + why + ')' if why else ''}",
                 "shed": shed, "create_ms": create_ms}
     for attempt in range(10):
-        code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": "true", "timeout_ms": 30000}, timeout=90, retry_503=False)
+        code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": "true", "timeout_ms": 30000}, timeout=90, retry_503=False, retry_429=False)
         if code not in (429, 503):
             break
         shed += 1
@@ -294,7 +294,7 @@ def sustained_prod_mix(ctx):
 
     def call(op, method, path, body=None, timeout=60):
         for attempt in range(6):
-            code, b, ms = ctx.req(method, path, body, timeout=timeout, retry_503=False)
+            code, b, ms = ctx.req(method, path, body, timeout=timeout, retry_503=False, retry_429=False)
             if code not in (429, 503):
                 return code, b, ms
             with lock:
