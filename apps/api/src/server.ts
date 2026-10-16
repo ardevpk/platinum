@@ -43,6 +43,7 @@ import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
 import { startVolumeLoops } from './vol/gc';
 import { sandboxRegionRouter } from './crossRegionProxy';
 import { terminalPreflight } from './terminalPreflight';
+import { OVERFLOW_CLOSE_CODE, TerminalUpstream } from './terminalUpstream';
 import { releaseResidencyCopies } from './templateResidency';
 import { mergeSiblingRegions } from './regionFanout';
 import { hostsRoute } from './api/hosts';
@@ -3397,11 +3398,11 @@ const server = Bun.serve({
         try { ws.ping(); } catch { /* socket already going away */ }
       }, 25_000);
       const { sandboxId, authRole, authOrgId } = (ws.data as any);
-      // Buffer keystrokes that arrive before the in-VM TCP socket is ready.
-      // Without this, the user types as soon as they see "connected" (WS handshake
-      // done) but our Bun.connect to 10.42.x.x is still in-flight — keystrokes
-      // get dropped silently. Buffer & flush on socket open.
-      (ws.data as any).pendingWrites = [];
+      // Keystrokes that arrive before the tunnel to the guest PTY is up are
+      // queued, not dropped: terminalUpstream.ts says why a plain buffer flushed
+      // after the connect was not enough. Created before the first await, because
+      // message() can run while open() is still awaiting.
+      (ws.data as any).upstream = new TerminalUpstream();
       try {
         const { db } = await import('./db/client');
         const { sandboxes } = await import('./db/schema');
@@ -3505,12 +3506,14 @@ const server = Bun.serve({
                   if (len > 64 * 1024) {
                     st.ackStripped = true; st.ackBuf = null;
                     (ws.data as any) = st;
+                    st.upstream?.markReady();
                     try { wsRef.send(merged); } catch {}
                     return;
                   }
                   if (merged.length < 4 + len) { st.ackBuf = merged; return; }
                   st.ackStripped = true; st.ackBuf = null;
                   (ws.data as any) = st;
+                  st.upstream?.markReady();
                   const tail = merged.subarray(4 + len);
                   if (tail.length) try { wsRef.send(tail); } catch {}
                   return;
@@ -3519,6 +3522,7 @@ const server = Bun.serve({
               } catch {}
             },
             close() { try { wsRef.close(1000, 'remote closed'); } catch {} },
+            drain() { (wsRef.data as any)?.upstream?.drain(); },
             error(_s, err) { try { wsRef.close(1011, String(err)); } catch {} },
             open(s) {
               const req =
@@ -3528,15 +3532,16 @@ const server = Bun.serve({
                 `Upgrade: aec-pty\r\n` +
                 `Connection: Upgrade\r\n` +
                 `\r\n`;
-              s.write(new TextEncoder().encode(req));
+              // `open` runs after the TLS handshake, so this is the first moment a
+              // write is not discarded. The request leads; keystrokes follow once
+              // the PTY is attached.
+              const up = (wsRef.data as any)?.upstream as TerminalUpstream | undefined;
+              up?.attach((b) => s.write(b));
+              up?.sendControl(new TextEncoder().encode(req));
             },
           },
         });
         (ws.data as any).sock = sock;
-        // Drain any keystrokes that came in while we were connecting.
-        const pending = (ws.data as any).pendingWrites as Uint8Array[];
-        for (const b of pending) sock.write(b);
-        (ws.data as any).pendingWrites = null;
       } catch (e) {
         try { ws.close(1011, String(e)); } catch {}
       }
@@ -3552,13 +3557,13 @@ const server = Bun.serve({
       const bytes = typeof message === 'string'
         ? new TextEncoder().encode(message)
         : (message instanceof ArrayBuffer ? new Uint8Array(message) : new Uint8Array(message as any));
-      const sock = (ws.data as any).sock;
-      if (sock) {
-        try { sock.write(bytes); } catch {}
-      } else {
-        // Connect not finished yet — queue.
-        const pending = (ws.data as any).pendingWrites as Uint8Array[] | null;
-        if (pending) pending.push(bytes);
+      const up = (ws.data as any).upstream as TerminalUpstream | undefined;
+      if (up && !up.push(bytes)) {
+        try {
+          ws.close(OVERFLOW_CLOSE_CODE, up.isReady
+            ? 'terminal input backlog full: the guest is not reading'
+            : 'too much input before the terminal was ready');
+        } catch {}
       }
     },
     close(ws, code, reason) {
@@ -3572,6 +3577,7 @@ const server = Bun.serve({
         closeSandboxProxyUpstream(ws as any, code, reason);
         return;
       }
+      (ws.data as any)?.upstream?.close();
       try { (ws.data as any).sock?.end(); } catch {}
     },
   },
