@@ -25,6 +25,7 @@ export const PLATFORM_METADATA_KEYS: ReadonlySet<string> = new Set([
   'pool',                // warm-pool marker
   'maintenance',         // drain / force-stop marker
   'diskGrow',            // live disk grow state (diskGrow.ts)
+  'envUnset',            // keys PATCH /env removed (sandboxEnvExec.ts)
   'migratingSince',      // migration.ts
   'autoRestoredAt',      // reconciler.ts
   'snapshotBuilder',     // seed baker VMs
