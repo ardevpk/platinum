@@ -184,7 +184,8 @@ def score(rows, profile="default", exam=EXAM_VERSION, suite_rows=None):
 # pooled per-create Mann-Whitney rejects solo in 7 % of A/A ratings at p<0.01,
 # because the unit of independence is the block, not the create.
 
-RESUME_FLOOR = 0.03   # per-pair sd of a scenario with no A/A history yet (resume until the suite has some)
+RESUME_FLOOR = 0.06   # per-pair sd of a scenario with no A/A history yet: resume_remote's measured A/A spread
+                      # (2026-10-16, 3 same-binary twin runs: per-pair ratios 0.94..1.07); 0.03 was a guess
 BURSTS = ("burst4", "burst6")
 
 
@@ -247,7 +248,7 @@ def aa_pool(suite_rows, weights):
     W = sum(weights.values())
     pooled, per = [], {s: [] for s in weights}
     for a, b in zip(runs, runs[1:]):
-        tot, any_s = 0.0, False
+        tot, n_s = 0.0, 0
         for s, w in weights.items():
             ra, rb = (a.get("scenarios") or {}).get(s), (b.get("scenarios") or {}).get(s)
             if not ra or not rb or ra.get("invalid") or rb.get("invalid"):
@@ -258,8 +259,13 @@ def aa_pool(suite_rows, weights):
                 continue
             per[s].append(h)
             tot += w * h
-            any_s = True
-        if any_s:
+            n_s += 1
+        # Only a pair that measured EVERY weighted scenario is a sample of the composite's
+        # noise. A pair without resume_remote (0.863 of the weight) has almost none of it,
+        # and pooling such pairs put sigma0 at 2.6 % against ~7 % between real A/A runs
+        # (red-team, 2026-10-16): a 1-pair A/A then claimed "faster, CI [0.9, 11.9] %",
+        # and only the client cross-check stopped it from being a WIN.
+        if weights and n_s == len(weights):
             pooled.append(tot / W)
     missing = [s for s, v in per.items() if len(v) < 3]
     return {"sigma0": qn_scale(pooled), "nu0": max(0, len(pooled) - 1), "n_pairs": len(pooled),
@@ -321,8 +327,11 @@ def score_hl(rows, profile="default", exam=EXAM_VERSION, suite_rows=None):
             d.append(tot / W)
     n_p = len(d)
     if not n_p:
-        return {"exam": exam, "profile": profile, "verdict": "INVALID", "invalid": ["no complete A/B block pair"],
-                "gates": gates, "per_scenario": {}}
+        # A candidate that failed every trial of a scenario leaves no units to pair.
+        # That is the loudest FAIL there is, not a harness problem (red-team BROKEN,
+        # 2026-10-16: a resume that always cold-boots read INVALID).
+        return {"exam": exam, "profile": profile, "verdict": "FAIL" if gates else "INVALID",
+                "invalid": [] if gates else ["no complete A/B block pair"], "gates": gates, "per_scenario": {}}
     s_r2 = statistics.variance(d) if n_p > 1 else 0.0
     nu0, sigma0 = aa["nu0"], aa["sigma0"]
     # Scenarios the A/A pool lacks: their part of the pair variance comes from the
@@ -397,9 +406,27 @@ def score_hl(rows, profile="default", exam=EXAM_VERSION, suite_rows=None):
             gates.append(f"{s_}: the client sees {-client_impr:.0f} ms slower (95% CI {-hi:.0f}..{-lo:.0f} ms), "
                          f"whatever the host's own timing says")
     win_score = EXAMS[exam].get("win_score", WIN_SCORE)
+    # The composite is a gate too. Per-scenario gates need each scenario's own CI to
+    # clear +5 %, which the noisy dominant one (resume_remote) rarely does at 1-2
+    # pairs: +300 ms on resume_remote alone, an 8.8 % slower composite with its CI
+    # wholly above 1, rated NEUTRAL (red-team, 2026-10-16). Mirror of the WIN bar.
+    if S_lo > 1 and S >= 2 - win_score:
+        gates.append(f"composite: {100 * (S - 1):+.1f}% slower prod-weighted, 95% CI "
+                     f"[{100 * (S_lo - 1):+.1f}, {100 * (S_hi - 1):+.1f}]%")
+    # A WIN rests on what the client saw. Improvements the client did not confirm (no
+    # client samples, e.g. hotgate, or a client CI reaching 0) are taken out of the
+    # score for the WIN decision; regressions always count. The 25 ms "unconfirmed"
+    # rule above covers big claims; this covers the many small ones a hill-climb can
+    # stack below it (host-only claims are what moving work past a log line buys).
+    L_conf = L
+    legacy = not any(r.get("client_samples") for r in rows)  # a ledger from before client samples: judged as it was
+    for s_, x in ((s_, statistics.mean(h[s_])) for s_ in w if h[s_] and not legacy):
+        tm = timing.get(s_)
+        if x < 0 and not (tm and tm["client_impr_ci_ms"][0] > 0):
+            L_conf -= (w[s_] / W) * x
     if gates:
         verdict = "FAIL"
-    elif S_hi < 1 and S <= win_score and not unconfirmed:
+    elif S_hi < 1 and S <= win_score and not unconfirmed and math.exp(L_conf) <= win_score:
         verdict = "WIN"
     else:
         verdict = "NEUTRAL"  # incl. a host-timed win the client has not confirmed: more pairs, never a WIN on host timing alone
@@ -410,6 +437,7 @@ def score_hl(rows, profile="default", exam=EXAM_VERSION, suite_rows=None):
             "speedup_pct": round(100 * (1 - S), 2), "ci_pct": [round(100 * (1 - S_hi), 2), round(100 * (1 - S_lo), 2)],
             "tail_speedup_pct": None, "certifies_pct": round(mde, 2), "pairs": n_p, "per_scenario": per, "gates": gates,
             "scenarios_not_measured": dropped, "screening_only": screening, "timing": timing, "unconfirmed": unconfirmed,
+            "score_client_confirmed": math.exp(L_conf),
             **_pws(exam, profile, per, S, S_lo, S_hi),
             "noise": {"pair_sd_pct": round(100 * math.sqrt(var), 3), "aa_sigma0_pct": round(100 * sigma0, 3), "aa_nu0": nu0,
                       "own_sd_pct": round(100 * math.sqrt(s_r2), 3) if n_p > 1 else None, "missing_from_aa": aa.get("missing", [])}}

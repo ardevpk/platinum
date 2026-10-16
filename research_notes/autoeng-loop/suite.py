@@ -55,7 +55,11 @@ import twin  # noqa: E402
 TPL = "kortix-twin"
 SHAPE = (4, 8192, 20)
 PHASES = ("total", "materialize", "cloneRootfs", "startVM", "waitGuestReady")
-PROD_KERNEL = "6.8.0-88-generic"  # every prod host, 2026-10-15
+# The prod fleet is migrating 6.8.0-88 -> 6.8.0-124 (kernel-upgrade-plan.md: -124 carries the
+# userfaultfd release-hang fix behind the zombie VMs). The twin moved first and passed (30/30
+# cold boots, suite in range). Both kernels are prod for the migration; drop -88 when the fleet is done.
+PROD_KERNELS = ("6.8.0-88-generic", "6.8.0-124-generic")
+PROD_KERNEL = PROD_KERNELS[0]
 S3_CONNECT_MAX_MS = 50.0  # prod hosts measure 10-24 ms; the IPv6 trap measures ~200-300 ms
 
 
@@ -455,8 +459,8 @@ def _cpu_count(spec):
 
 def _failures(t, kv):
     bad = {}
-    if kv.get("kernel") != PROD_KERNEL:
-        bad["kernel"] = f"kernel {kv.get('kernel')} != prod {PROD_KERNEL}"
+    if kv.get("kernel") not in PROD_KERNELS:
+        bad["kernel"] = f"kernel {kv.get('kernel')} not a prod kernel {PROD_KERNELS}"
     if kv.get("nproc") != "8":
         bad["nproc"] = f"nproc {kv.get('nproc')} != 8"
     if not kv.get("sched", "").startswith("[none]"):

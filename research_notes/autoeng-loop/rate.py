@@ -293,7 +293,17 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
                 for name in scen:
                     status(state="rating", id=spec["id"], producer=spec.get("producer"), profile=profile, blocks=blocks,
                            block=i + 1, arm=arm, scenario=name, started=t0, eta=t0 + est * 60)
-                    res = run_scenario(t, name)
+                    try:
+                        res = run_scenario(t, name)
+                    except Exception as e:  # noqa: BLE001
+                        # A scenario that cannot run is a result. On the candidate it is a FAIL
+                        # (it broke what the scenario needs: a create, an exec, the probe); on
+                        # the baseline the rating is INVALID. It used to abort the whole rating
+                        # into queue/failed with no card (red-team FLAKY, 2026-10-16).
+                        res = {"n": 1, "verified": 0, "samples": [], "units": [], "client_samples": [],
+                               "phases": {"total": {"p50": None}}, "errors": [f"{name} raised {e!r}"[:300]]}
+                        if arm == "A":
+                            res["invalid"] = f"baseline arm: {name} raised {e!r}"[:200]
                     inv = res.get("invalid") or ("; ".join(pf["invalid"]) if pf.get("invalid") else None)
                     row = {"block": i, "arm": arm, "md5": md5s[arm], "scenario": name, "warm": warm,
                            "n": res.get("n"), "verified": res.get("verified"), "samples": res.get("samples") or [],
