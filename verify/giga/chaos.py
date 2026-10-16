@@ -187,16 +187,20 @@ def _systemd_show(ctx, unit, *props):
     return d
 
 
-def _health(port, timeout=2):
+def _health(ctx, port, path="/", timeout=2):
+    """A colour's own health listener (or the API's /health) as seen ON the CP box."""
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=timeout) as r:
-            return json.loads(r.read() or b"{}")
+        if _local_cp(ctx):
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=timeout) as r:
+                return json.loads(r.read() or b"{}")
+        out = cp_run(ctx, f"curl -s -m {timeout} http://127.0.0.1:{port}{path}", timeout=timeout + 15)
+        return json.loads(out or "{}")
     except Exception:  # noqa: BLE001
         return {}
 
 
 class CpBlueGreen(Fault):
-    """The bench CP is one systemd unit (meta.cp_unit, default platinum-bench-cp) serving :3000
+    """The CP is one systemd unit (meta.cp_unit, default platinum-bench-cp) serving :3000
     with reusePort. A real swap, twice: start GREEN (a transient unit, same env, health :3002),
     gate it, stop BLUE (SIGTERM drain), hold, start BLUE again (health :3001 through a runtime
     drop-in), gate it, stop GREEN. Users must see no failure at either cut."""
@@ -212,10 +216,10 @@ class CpBlueGreen(Fault):
     def _run(self, c, check=False):
         return cp_run(self.ctx, c, check=check)
 
-    def _gate(self, port, want_pid_count=None, timeout=90):
+    def _gate(self, port, path="/", timeout=90):
         t0 = time.time()
         while time.time() - t0 < timeout:
-            h = _health(port)
+            h = _health(self.ctx, port, path)
             if h.get("status") == "ok":
                 return round(time.time() - t0, 1)
             time.sleep(0.5)
@@ -227,8 +231,6 @@ class CpBlueGreen(Fault):
         return sorted(set(re.findall(r"pid=(\d+)", out)))
 
     def preflight(self):
-        if not _local_cp(self.ctx):
-            raise Skip("cp_bluegreen needs the runner on the CP box (bench)")
         show = _systemd_show(self.ctx, self.unit, "ExecStart", "EnvironmentFiles", "WorkingDirectory", "ActiveState")
         if show.get("ActiveState") != "active":
             raise Skip(f"{self.unit} is not active")
@@ -279,7 +281,7 @@ class CpBlueGreen(Fault):
     def restore(self):
         if self._run(f"systemctl is-active {self.unit}").strip() != "active":
             self._run(f"systemctl start {self.unit}", check=True)
-            self._gate(urllib.parse.urlparse(self.ctx.t.api).port or 3000, timeout=120)
+            self._gate(urllib.parse.urlparse(self.ctx.t.api).port or 3000, path="/health", timeout=120)
         self._run(f"systemctl stop {self.GREEN} 2>/dev/null; systemctl reset-failed {self.GREEN} 2>/dev/null; "
                   f"rm -f {self.dropin}; systemctl daemon-reload; true")
         _cancel(self._run, "giga-chaos-cp-blue")
