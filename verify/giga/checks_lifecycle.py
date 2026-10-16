@@ -90,7 +90,28 @@ def pause_resume(ctx):
     code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/resume", {})
     if code not in (200, 202):
         raise Fail(f"resume -> {code}: {str(b)[:160]}")
-    ctx.wait_state(sid, {"running"}, timeout=60, step=0.2)
+    said = (b or {}).get("state") if isinstance(b, dict) else None
+    # A 2xx resume must END running. Dev 2026-10-16: /resume answered 200 'migrating'
+    # for a move that could not happen (the pause had not uploaded its snapshot yet),
+    # and the box quietly fell back to 'stopped' 30 s later. A handoff can show
+    # 'stopped' for a few milliseconds, so only a stop that persists counts.
+    end, stopped_since = time.time() + 60, None
+    while True:
+        st = g.state_of(ctx, sid)
+        if st == "running":
+            break
+        if st in ("stopped", "failed-start", "error"):
+            stopped_since = stopped_since or time.time()
+            if time.time() - stopped_since >= 5:
+                raise Fail(f"resume answered {code} {said!r}, then the box fell back to {st!r}: "
+                           "the platform accepted a resume it could not carry out")
+        else:
+            stopped_since = None
+        if time.time() > end:
+            raise Fail(f"resume answered {code} {said!r}; state {st!r} after 60 s, wanted running")
+        time.sleep(0.2)
+    if said == "migrating":
+        ctx.note("resume relocated the box to another host")
     if ctx.exec(sid, "echo back")[0].strip() != "back":
         raise Fail("guest does not answer after pause/resume")
     ctx.time("resume_to_exec", (clock() - t0) * 1000)
