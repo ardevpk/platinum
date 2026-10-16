@@ -4211,6 +4211,12 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = fmt.Sprintf("fetch_snap: %v", ferr)
 			break
 		}
+		// The fetched stop-meta carries the box's guest IP: register the claim,
+		// as unarchive does, or the sandbox.start that follows is refused over an
+		// address only stopped boxes hold (see precheckArrivingResumeIP).
+		if !reserveStoppedIPFromJail(p.SandboxID, jailDir) {
+			log.Printf("[host-agent] sandbox %s fetched without an IP hold (no memory stop-meta, or its address is live here)", p.SandboxID)
+		}
 		result = map[string]any{
 			"ok":          true,
 			"took_ms":     time.Since(t0).Milliseconds(),
@@ -4444,7 +4450,12 @@ func handle(ctx context.Context, c hostCommand) {
 			log.Printf("[host-agent] sandbox %s: local stop-snap is missing or from another capture; fetching authoritative S3 snap_refs", p.SandboxID)
 			fctx, fcancel := context.WithTimeout(chunkclass.With(context.Background(), chunkclass.Labels{Cause: chunkclass.CauseResume}), 30*time.Minute)
 			defer fcancel()
-			return downloadVMDirFromS3WithLifecycle(fctx, p.SandboxID, jailDir, *p.SnapRefs, true, true, false)
+			if err := downloadVMDirFromS3WithLifecycle(fctx, p.SandboxID, jailDir, *p.SnapRefs, true, true, false); err != nil {
+				return err
+			}
+			// Same as sandbox.fetch_snap: the fetched image's address is this box's claim.
+			reserveStoppedIPFromJail(p.SandboxID, jailDir)
+			return nil
 		}
 		recoveredStopMeta := false
 		startLifecycle, err := runSnapshotStartLifecycle(p.SandboxID, jailDir, p.SnapRefs, fetchAuthoritative, func() (string, error) {
@@ -6604,7 +6615,9 @@ func startResumeIPPrecheck(sandboxID, hint string, refs *SnapRefs) error {
 	if ip == "" {
 		return nil
 	}
-	return precheckResumeIP(sandboxID, ip)
+	// Asked only right before an authoritative fetch, whose stop-meta registers
+	// this box's claim on ip: answer for the box as it will be after the fetch.
+	return precheckArrivingResumeIP(sandboxID, ip)
 }
 
 // reserveStoppedIPFromJail registers a stop-snap that appeared after startup,
