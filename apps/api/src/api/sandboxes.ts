@@ -72,6 +72,7 @@ import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../ru
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, cellTemplateRefusal, storageIsHostManaged } from '../cellStorage';
 import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest } from '../defaultTemplate';
+import { EnvKeyError, envArgv, envUnsetKeys, nextEnvUnset } from '../sandboxEnvExec';
 import { requiredCapability, runtimeRefusal, createCapabilityRefusal } from '../runtimeGate';
 import { resolveLogSource, parseTailQuery, tailArgv, parseLogTail, MAX_TAIL, LOG_MISSING_EXIT } from '../sandboxLogs';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion, landingRegionFor } from '../regions';
@@ -4510,7 +4511,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const oversizedEnv = oversizedGuestEnv(next);
     if (oversizedEnv.length) return c.json(guestEnvTooLargeBody(oversizedEnv), 400);
 
-    await db.update(sandboxes).set({ envVars: next }).where(eq(sandboxes.id, id));
+    // Removals are recorded so the command paths can unset them over the guest's
+    // boot environment (sandboxEnvExec.ts); a key set again leaves the list.
+    const unset = nextEnvUnset(sbx.metadata, body.env);
+    await db.update(sandboxes).set({
+      envVars: next,
+      metadata: unset.length
+        ? sqlExpr`jsonb_set(coalesce(${sandboxes.metadata}, '{}'::jsonb), '{envUnset}', ${JSON.stringify(unset)}::jsonb)`
+        : sqlExpr`coalesce(${sandboxes.metadata}, '{}'::jsonb) - 'envUnset'`,
+    }).where(eq(sandboxes.id, id));
     // This node's row and env caches drop now; every other control plane sees the
     // trigger's env_version bump on its next row read (at most CACHE_TTL_MS).
     invalidateSbx(id);
@@ -4526,10 +4535,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({
       id,
       env_var_keys: Object.keys(next).sort(),
-      applies: sbx.state === 'running' || sbx.state === 'starting' ? 'next_cold_boot' : 'next_start',
+      applies: sbx.state === 'running' || sbx.state === 'starting' ? 'next_exec' : 'next_start',
       detail:
         sbx.state === 'running' || sbx.state === 'starting'
-          ? 'the running guest keeps the environment it was exec\'d with; this lands on its next cold boot'
+          ? 'new commands and processes see this now, removals included; processes already running, and anything started from the guest\'s boot environment (services started at boot, terminal shells), keep the old environment until the next cold boot'
           : 'this lands when the sandbox next starts',
     });
   })
@@ -4633,20 +4642,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Inject sandbox.envVars in front of the user's argv. /run-code already
     // does this; /exec did not, so envVars set at create time silently
     // weren't visible to /exec callers — verified bug, surprising DX.
-    // Same key validation + `env --` end-of-options sentinel as /run-code.
-    const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-    // From the version-keyed env cache, not the row: the row cache carries no
-    // env_vars (see sandboxEnvCached).
+    // Same key validation + `env --` end-of-options sentinel as /run-code
+    // (envArgv). From the version-keyed env cache, not the row: the row cache
+    // carries no env_vars (see sandboxEnvCached). Keys a PATCH removed are unset
+    // first: the guest's boot environment still carries them (sandboxEnvExec.ts).
     const ev = await sandboxEnvCached(sbx);
     let cmdToRun = body.cmd;
-    if (ev && Object.keys(ev).length) {
-      const envArgs = ['env', '--'];
-      for (const [k, v] of Object.entries(ev)) {
-        if (!ENV_KEY_RE.test(k)) return c.json({ error: `invalid env var key: ${k}` }, 400);
-        if (typeof v !== 'string')  return c.json({ error: `invalid env var value for ${k}` }, 400);
-        envArgs.push(`${k}=${v}`);
-      }
-      cmdToRun = [...envArgs, ...body.cmd];
+    try {
+      cmdToRun = [...envArgv(ev ?? {}, envUnsetKeys(sbx.metadata, ev ?? {})), ...body.cmd];
+    } catch (e) {
+      if (e instanceof EnvKeyError) return c.json({ error: e.message }, 400);
+      throw e;
     }
 
     // Accept whatever deadline the caller asked for and bring it inside what is
@@ -4872,10 +4878,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       env.push(`${k}=${v}`);
     }
 
+    // proc_start can set env but not unset it, so a key a PATCH removed is
+    // dropped by running the command under `env -u` (the only case cmd[0] is not
+    // the caller's own).
+    const unsetKeys = envUnsetKeys(sbx.metadata, merged);
+    const procCmd = unsetKeys.length ? [...envArgv({}, unsetKeys), ...body.cmd] : body.cmd;
+
     let r: Awaited<ReturnType<typeof procStart>>;
     try {
       r = await procStart(sbx.id, {
-        cmd: body.cmd,
+        cmd: procCmd,
         ...(cwd !== undefined ? { cwd } : {}),
         ...(env.length ? { env } : {}),
         ...(body.pty !== undefined ? { pty: body.pty } : {}),
@@ -7527,16 +7539,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     //   2. A key containing `=`, whitespace, or starting with a digit would
     //      be silently dropped or misparsed by env. Validate on insert
     //      semantics here too — reject the whole call rather than guess.
-    const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-    const envArgs: string[] = [];
-    const ev = (sbx as any).envVars as Record<string, string> | undefined;
-    if (ev && Object.keys(ev).length) {
-      envArgs.push('env', '--');
-      for (const [k, v] of Object.entries(ev)) {
-        if (!ENV_KEY_RE.test(k)) return c.json({ error: `invalid env var key: ${k}` }, 400);
-        if (typeof v !== 'string')  return c.json({ error: `invalid env var value for ${k}` }, 400);
-        envArgs.push(`${k}=${v}`);
-      }
+    // Both live in envArgv, which also unsets the keys a PATCH removed.
+    const ev = ((sbx as any).envVars ?? {}) as Record<string, string>;
+    let envArgs: string[];
+    try { envArgs = envArgv(ev, envUnsetKeys(sbx.metadata, ev)); }
+    catch (e) {
+      if (e instanceof EnvKeyError) return c.json({ error: e.message }, 400);
+      throw e;
     }
     const cmd = lang === 'python' ? [...envArgs, 'python3', '-c', body.code]
               : lang === 'node'   ? [...envArgs, 'node', '-e', body.code]
