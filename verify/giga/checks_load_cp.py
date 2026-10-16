@@ -13,11 +13,15 @@
                                    templates; then each new template's first and second create
 
 OPT-IN and BENCH-FIRST. These fill the host and drive the CP at its limits, so they never run
-unless GIGA_LOAD_CP=1 is set, never on prod, and on any target without `meta.twin_host` (dev)
-only at small scale with GIGA_LOAD_ALLOW_DEV=1. On the twin, run them under the lock:
+unless GIGA_LOAD=1 is set (GIGA_LOAD_CP=1 is an alias), never on prod, and on any target without
+`meta.twin_host` (dev) only at small scale with GIGA_LOAD_ALLOW_DEV=1. On the twin, through the
+plan that yields to release gates and suite/giga-bench slots (deploy/storm-plan.sh):
 
-  GIGA_LOAD_CP=1 /usr/local/bin/twin-run loadcp --wait 1800 -- \
-      python3 giga.py run --target bench --cost destructive --check load.rate_limits
+  PLAN="load.rate_limits load.stream_firehose ..." OUT=/var/lib/giga/load-cp.jsonl \
+      LOG=/var/lib/giga/load-cp.log GIGA_LOAD_SPAWN=1 /opt/giga/deploy/storm-plan.sh
+
+GIGA_LOAD_SPAWN=1 adds L19's spawn-bucket / in-flight-cap probe, which sets two bench config keys
+to their code defaults for a minute and restores them (admin token, local CP only).
 
 Load is spread across the orgs in `meta.org_key_files` (loadkit.Orgs), so the per-org write
 limit (20/s) is what L19 measures and what nothing else does (LOAD.md section 1.3). Every
@@ -54,8 +58,8 @@ EXEC_GUARD_DOC = (50, 100)                         # sandboxes.ts execFlood: per
 
 def guard(ctx, large_orgs, small_orgs=2):
     """Opt-in, never prod; dev only small and only when asked. Returns (orgs, large?)."""
-    if os.environ.get("GIGA_LOAD_CP") != "1":
-        raise Skip("opt-in: set GIGA_LOAD_CP=1 (fills the host and drives the CP at its limits)")
+    if "1" not in (os.environ.get("GIGA_LOAD"), os.environ.get("GIGA_LOAD_CP")):
+        raise Skip("opt-in: GIGA_LOAD=1 (the load run sets it); these fill the host and drive the CP at its limits")
     host = urllib.parse.urlparse(ctx.t.api).hostname or ""
     if ctx.t.name.startswith("prod") or host == "api.platinum.dev":
         raise Skip("never on prod")

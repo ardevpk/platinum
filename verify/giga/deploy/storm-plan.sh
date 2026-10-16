@@ -6,8 +6,8 @@ set -u
 cd /opt/giga
 set -a; . /etc/bench-suite.env; set +a
 export GIGA_LOAD=1 GIGA_TARGETS=/opt/giga/targets.json
-OUT=/var/lib/giga/load-storms.jsonl
-LOG=/var/lib/giga/load-storms.log
+OUT=${OUT:-/var/lib/giga/load-storms.jsonl}
+LOG=${LOG:-/var/lib/giga/load-storms.log}
 # item = check[@resume variants]; two rounds, each scenario >= 2 runs (resume split so each window fits 30 min)
 PLAN=${PLAN:-"load.resume_storm@local,remote load.stop_storm load.fork_storm load.cold_template_wave load.resume_storm@mix load.resume_storm@local,remote load.stop_storm load.fork_storm load.cold_template_wave load.resume_storm@mix"}
 log() { echo "$(date -u +%FT%TZ) $*" >> "$LOG"; }
