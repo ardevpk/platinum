@@ -2,15 +2,16 @@
 #
 # Prod: Caddy on the CP terminates TLS for *.<region>.sbx.platinum.dev and proxies to Bun :3000
 # (infra/caddy/Caddyfile, snippet proxy_to_bun); Bun sandboxProxy -> host edge :80 -> guest.
-# Bench: the same hop over plain HTTP, because sslip.io names cannot get a wildcard certificate.
-# The CP env carries PT_SBX_DOMAIN=78.232.61.137.sslip.io and PT_SBX_PUBLIC_PORT=80, so
-# preview URLs are http://<port>-<id>.78.232.61.137.sslip.io/ and resolve here.
+# Bench: the same hop and the same TLS termination, with certificates from Caddy's LOCAL CA
+# (sslip.io names cannot get a public wildcard). The bench CP trusts that CA system-wide
+# (/usr/local/share/ca-certificates/bench-caddy-local.crt), so giga verifies TLS like a client
+# of prod does. CP env: PT_SBX_DOMAIN=78.232.61.137.sslip.io (public port 443, the default).
 {
 	admin localhost:2019
-	auto_https off
+	auto_https disable_redirects
 }
 
-http://*.78.232.61.137.sslip.io, http://*.*.78.232.61.137.sslip.io {
+(proxy_to_bun) {
 	encode zstd gzip
 	header X-Robots-Tag "noindex, nofollow"
 	reverse_proxy 127.0.0.1:3000 {
@@ -25,4 +26,14 @@ http://*.78.232.61.137.sslip.io, http://*.*.78.232.61.137.sslip.io {
 		}
 		flush_interval -1
 	}
+}
+
+*.eu-west.78.232.61.137.sslip.io, *.78.232.61.137.sslip.io {
+	tls internal
+	import proxy_to_bun
+}
+
+# Plain HTTP stays served for URLs minted while bench ran PT_SBX_PUBLIC_PORT=80.
+http://*.eu-west.78.232.61.137.sslip.io, http://*.78.232.61.137.sslip.io {
+	import proxy_to_bun
 }
