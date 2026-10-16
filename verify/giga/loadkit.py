@@ -305,6 +305,7 @@ def host_journal(ctx, since, pattern, timeout=120):
 # ----------------------------------------------------------------------------- telemetry
 
 _HOST_LOOP = r"""
+nic=$(ip -o route get 1.1.1.1 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p')
 while :; do
   printf 'T %s\n' "$(date +%s.%N)"
   head -1 /proc/stat
@@ -313,6 +314,7 @@ while :; do
   awk '$3 ~ /^(nvme[0-9]+n[0-9]+|sd[a-z]+|vd[a-z]+)$/ {printf "dsk %s %d %d %d\n", $3, $6, $10, $13}' /proc/diskstats
   sudo -n df -B1 --output=used,size /var/platinum/data 2>/dev/null | tail -1 | awk '{print "df", $1, $2}'
   grep -c ^processor /proc/cpuinfo | awk '{print "cpus", $1}'
+  [ -n "$nic" ] && printf 'net %s %s\n' "$(cat /sys/class/net/$nic/statistics/rx_bytes)" "$(cat /sys/class/net/$nic/statistics/tx_bytes)"
   printf 'E\n'
   sleep %INTERVAL%
 done
@@ -377,6 +379,8 @@ class Telemetry:
                 cur["df_used"], cur["df_size"] = int(f[1]), int(f[2])
             elif f[0] == "cpus":
                 cur["cpus"] = int(f[1])
+            elif f[0] == "net" and len(f) == 3:
+                cur["net_rx"], cur["net_tx"] = int(f[1]), int(f[2])
             elif len(f) == 5 and "/" in f[3]:
                 cur["load1"] = float(f[0])
             elif f[0] == "E":
@@ -397,6 +401,10 @@ class Telemetry:
                                  disk_w_mbs=round(sum(a[d][1] - b[d][1] for d in both) * 512 / 1e6 / dt, 1),
                                  # the busiest physical disk (the data disk is an md RAID over them)
                                  disk_busy_pct=round(min(100.0, max([(a[d][2] - b[d][2]) / 10.0 / dt for d in both] or [0])), 1))
+                    if "net_rx" in cur and "net_rx" in prev:
+                        h.update(net_rx_mbs=round((cur["net_rx"] - prev["net_rx"]) / 1e6 / dt, 1),
+                                 net_tx_mbs=round((cur["net_tx"] - prev["net_tx"]) / 1e6 / dt, 1),
+                                 net_rx_total_mb=round(cur["net_rx"] / 1e6, 1))
                     if "df_used" in cur:
                         h.update(data_disk_used_gb=round(cur["df_used"] / 1e9, 1),
                                  data_disk_used_pct=round(100.0 * cur["df_used"] / max(1, cur["df_size"]), 1))
@@ -575,6 +583,7 @@ def sweep(ctx, settle_s=60, clients=None):
     settle_s to finish. Raises Fail naming what leaked; returns the counts otherwise."""
     clients = clients or [ctx]
     run = ctx.run_id
+    low = run.lower()
     deadline = time.time() + settle_s
     leaked = {}
     while True:
@@ -585,10 +594,11 @@ def sweep(ctx, settle_s=60, clients=None):
                                     if (r.get("metadata") or {}).get("giga_run") == run
                                     and r.get("state") not in ("deleted", "deleting")]
             trows, _ = _list_all(c, "/v1/templates")
-            leaked["templates"] += [str(r.get("name")) for r in trows if run in str(r.get("name", ""))]
+            leaked["templates"] += [str(r.get("name")) for r in trows if low in str(r.get("name", "")).lower()
+                                    and r.get("state") not in ("deprecated", "deleted", "failed")]
             krows, _ = _list_all(c, "/v1/auth/api-keys")
             leaked["keys"] += [str(r.get("name")) for r in krows
-                               if run in str(r.get("name", "")) and not r.get("revoked_at") and not r.get("revokedAt")]
+                               if low in str(r.get("name", "")).lower() and not r.get("revoked_at") and not r.get("revokedAt")]
         if not any(leaked.values()) or time.time() >= deadline:
             break
         time.sleep(5)
