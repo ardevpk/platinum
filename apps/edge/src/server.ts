@@ -383,7 +383,8 @@ const server = Bun.serve<WSData>({
     // sandbox is woken on the first inbound HTTP (E2B's "auto-resume on
     // tunneled port"), bounded by AUTO_RESUME_MS, unless its owner turned
     // auto_resume off. The order is the contract; it lives in ./previewGate.
-    // The token arrives as `?t=`, `x-pt-token`, or `x-pt-preview-token`
+    // The token arrives as `?t=`, `x-pt-token`, `x-pt-preview-token` or the
+    // Daytona SDKs' `x-daytona-preview-token`
     // (./previewToken, extractPreviewToken).
     const gate = await gatePreviewRequest({
       route, port: parsed.port,
