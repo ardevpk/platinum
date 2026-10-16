@@ -134,3 +134,31 @@ What we promise, to be proven cell by cell.
   - **Twin:** `deploy/continuity-plan.sh` (unit `giga-continuity-plan`) runs one column per twin window (W1, W5, W6, W7, W8 × C1, C2, C3, C6, C14), following storm-plan's rules: release gates first, ≤30 min, no suite slot within 35 min.
   - **Lane:** the fleet matrix (C1, C2, C3, C6, C7, C8, C14) runs once `lifecycle.create_exec_delete` passes on the lane.
 - **Release gate:** `rate.py` runs the release subset once per arm. Turning a ✓ or ~ cell into ✗, or any state loss on the candidate, fails the rating (`evalspec`: scenario `giga_continuity`). It is off until its twin wall time is measured: enable it with `GIGA_CONTINUITY_GATE=1` in `/etc/bench-suite.env`. The time budget is `GIGA_CONT_MIN` per arm, default 20.
+
+## Results
+
+### Dev, 2026-10-16 21:15 UTC (run `20261016T211524-9997f0`, 12 min, small intensity, 3 reps, 36 sandboxes)
+
+The reduced matrix. The aggressor is org B on Dev's 2 hosts.
+
+|    | C0 | C1 create storm | C2 resume storm | C6 tenant flood |
+|---|---|---|---|---|
+| W1 agent quick session | ✓ | ~ | ~ | ✓ |
+| W5 interactive terminal | ✗ | ✓ | ✓ | ✓ |
+| W6 live preview + WebSockets | ✓ | ✓ | ✓ | ✓ |
+| W7 log stream | ✗ | ✓ | ✓ | ✓ |
+| W8 long-lived agent (3 resumes) | ✓ | ~ | ~ | ✓ |
+
+- **C0 baselines:**
+  - **W1:** create→first exec 928 ms, stop 616 ms, start 810 ms, edge after resume 29 ms.
+  - **W5:** echo p99 197 ms. **W6:** TTFB p99 39 ms, WebSocket RTT p99 15 ms.
+  - **W8:** resume 1.3–3.0 s.
+- **W5 and W7 × C0 are ✗ in one of 3 reps.** In the same no-load slice (21:15:32–21:16:02), both process streams went silent for 1.6 s at once, against a 1 s budget. That slice began with W1 creating its box; the cause is unknown (giga-findings). The harness now records when each longest gap began (`max_gap_at`), so the next one can be lined up with what ran then.
+- **C1 (6 creates per 10 s from another org) and C2 (4 boxes resuming at once) degrade W1 and W8:**
+  - creates 1.9–7.8 s (C0: 0.93 s);
+  - resumes 6.6–12.9 s (C0: 1.3–3.0 s);
+  - stops up to 13 s.
+
+  Nothing was interrupted and nothing lost state.
+- **C6 isolates well:** org B ran 4,403 writes in 3 min, of which 808 were shed with 429, and every victim cell stayed ✓.
+- **Aggressors as run:** C1 108/108 create cycles ok; C2 10 storms, 37 of 40 starts ok, 3 shed (503); C6 shed 808 of 4,403 at org B's limit.
