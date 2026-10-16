@@ -5,13 +5,13 @@ from __future__ import annotations
 import time
 
 import gutil as g
-from core import Fail, Skip, check
+from core import Fail, Skip, check, clock
 
 
 @check("lifecycle.create_wait_running", "lifecycle")
 def create_wait_running(ctx):
     """create {"wait":true} blocks until running, and GET agrees (feature-matrix)."""
-    t0 = time.perf_counter()
+    t0 = clock()
     code, b, ms = ctx.req("POST", "/v1/sandboxes", {"template": ctx.t.template, "cpu": ctx.t.shape[0],
                                                     "ram_mb": ctx.t.shape[1], "disk_gb": ctx.t.shape[2],
                                                     "metadata": {"giga_run": ctx.run_id}, "wait": True}, timeout=180)
@@ -25,7 +25,7 @@ def create_wait_running(ctx):
         raise Fail(f"create wait returned state {b.get('state')!r}, not running")
     if g.state_of(ctx, b["id"]) != "running":
         raise Fail(f"GET after create wait reads {g.state_of(ctx, b['id'])!r}")
-    ctx.time("create_wait_to_get", (time.perf_counter() - t0) * 1000)
+    ctx.time("create_wait_to_get", (clock() - t0) * 1000)
 
 
 @check("lifecycle.get_and_list", "lifecycle")
@@ -86,14 +86,14 @@ def pause_resume(ctx):
         raise Fail(f"pause -> {code}: {str(b)[:160]}")
     time.sleep(1)
     ctx.metric("paused_state", g.state_of(ctx, sid))
-    t0 = time.perf_counter()
+    t0 = clock()
     code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/resume", {})
     if code not in (200, 202):
         raise Fail(f"resume -> {code}: {str(b)[:160]}")
     ctx.wait_state(sid, {"running"}, timeout=60, step=0.2)
     if ctx.exec(sid, "echo back")[0].strip() != "back":
         raise Fail("guest does not answer after pause/resume")
-    ctx.time("resume_to_exec", (time.perf_counter() - t0) * 1000)
+    ctx.time("resume_to_exec", (clock() - t0) * 1000)
 
 
 @check("lifecycle.delete_twice_then_404", "lifecycle")
@@ -139,7 +139,7 @@ def delete_stops_machine(ctx):
         g.until(serving, 45, 1, "the public port serving the marker before the delete")
     except Fail as e:
         raise Skip(f"the edge cannot reach this guest's port ({str(e)[:120]}); network.* owns that")
-    t0 = time.perf_counter()
+    t0 = clock()
     code, b, _ = ctx.req("DELETE", f"/v1/sandboxes/{sid}", retry_503=False)
     if code not in (200, 202, 204):
         raise Fail(f"DELETE -> {code}: {str(b)[:160]}")
@@ -152,7 +152,7 @@ def delete_stops_machine(ctx):
     except Fail:
         raise Fail(f"90 s after DELETE answered {code}, the sandbox's public port still serves its page: "
                    "the machine was never stopped")
-    ctx.time("delete_to_port_dark", (time.perf_counter() - t0) * 1000)
+    ctx.time("delete_to_port_dark", (clock() - t0) * 1000)
     ctx.metric("after_delete_status", c)
 
 
@@ -172,9 +172,9 @@ def three_cycles(ctx):
     ctx.exec(sid, "head -c 4M /dev/urandom > /root/cyc.bin && sha256sum /root/cyc.bin > /root/cyc.sha && sync")
     for i in range(3):
         g.stop(ctx, sid)
-        t0 = time.perf_counter()
+        t0 = clock()
         g.start(ctx, sid)
-        ctx.time("start_to_running", (time.perf_counter() - t0) * 1000)
+        ctx.time("start_to_running", (clock() - t0) * 1000)
         out, rc, _ = ctx.exec(sid, "sha256sum -c /root/cyc.sha", check_rc=False)
         if rc != 0 or "OK" not in out:
             raise Fail(f"cycle {i + 1}: checksum failed after stop/start: {out[:120]!r}")

@@ -29,7 +29,7 @@ import urllib.parse
 import urllib.request
 
 import gutil as g
-from core import Fail, Skip, check
+from core import Fail, Skip, check, clock
 
 TMP = "giga-tmp"
 SWEEP_AGE_S = 2 * 3600
@@ -50,7 +50,7 @@ def call(ctx, method, path, body=None, key=None, data=None, headers=None, timeou
     code, raw, ms = 0, b"", 0.0
     for attempt in range(4):
         req = urllib.request.Request(ctx.t.api + path, data=data, method=method, headers=h)
-        t0 = time.perf_counter()
+        t0 = clock()
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 code, raw = r.status, r.read()
@@ -58,7 +58,7 @@ def call(ctx, method, path, body=None, key=None, data=None, headers=None, timeou
             code, raw = e.code, e.read()
         except Exception as e:  # noqa: BLE001
             code, raw = 0, json.dumps({"error": str(e)[:200]}).encode()
-        ms = (time.perf_counter() - t0) * 1000.0
+        ms = (clock() - t0) * 1000.0
         if retry and code in (0, 429, 502, 503) and attempt < 3:
             time.sleep(1.5 * (attempt + 1))
             continue
@@ -293,7 +293,7 @@ class Receiver:
         sid, _ = ctx.create()
         g.put_file(ctx, sid, "/root/giga_recv.py", RECEIVER.encode())
         out, _, _ = ctx.exec(sid, f"command -v python3 >/dev/null 2>&1 || {{ echo NOPY; exit 0; }}; "
-                                  f"setsid python3 /root/giga_recv.py {port} </dev/null >/tmp/giga-recv.out 2>&1 & sleep 1; echo READY",
+                                  f"setsid python3 /root/giga_recv.py {port} </dev/null >/tmp/giga-recv.out 2>&1 & {g.sh_wait_port(port)}; echo READY",
                              check_rc=False)
         if "NOPY" in out:
             raise Skip(f"template {ctx.t.template} has no python3 for the receiver")
@@ -763,10 +763,10 @@ def secrets_binding_contract(ctx):
         undo.add(f"unbind {bid2}", lambda: call(ctx, "DELETE", f"/v1/secrets/bindings/{bid2}", record=False))
         code, dup, _ = call(ctx, "POST", "/v1/secrets/bindings", {"sandbox_id": cid, "secret_id": sec, "alias": "GIGA_TOKEN"})
         refusal(code, dup, 409, "a duplicate alias", "env_name_conflict")
-        t0 = time.perf_counter()
+        t0 = clock()
         view = g.until(lambda: (lambda r: r[1] if r[0] == 200 and r[1].get("state") == "armed" else None)(
             call(ctx, "GET", f"/v1/sandboxes/{cid}/secrets", record=False)[:2]), 60, 0.5, "the sandbox's secrets armed")
-        ctx.time("arm", (time.perf_counter() - t0) * 1000)
+        ctx.time("arm", (clock() - t0) * 1000)
         aliases = sorted(x.get("alias") for x in view.get("secrets", []))
         if aliases != ["GIGA_TOKEN", "GIGA_TOKEN_2"] or value in json.dumps(view):
             raise Fail(f"the sandbox's secrets view: aliases {aliases} (value {'present' if value in json.dumps(view) else 'absent'})")
@@ -854,9 +854,9 @@ def secrets_binding(ctx):
         def armed():
             c, b, _ = call(ctx, "GET", f"/v1/sandboxes/{cid}/secrets", record=False)
             return c == 200 and isinstance(b, dict) and b.get("state") == "armed" and b.get("leased_epoch") == b.get("epoch")
-        t0 = time.perf_counter()
+        t0 = clock()
         g.until(armed, 60, 0.5, "the sandbox's secrets armed")
-        ctx.time("arm", (time.perf_counter() - t0) * 1000)
+        ctx.time("arm", (clock() - t0) * 1000)
 
         out, st, hd = echo(ctx, cid, host)
         ctx.metric("block_mode_status", st)
@@ -896,9 +896,9 @@ def secrets_binding(ctx):
         expect(code, d, (200, 204), "DELETE /v1/secrets/bindings/{id}")
         code, d, _ = call(ctx, "DELETE", f"/v1/secrets/bindings/{bid}")
         refusal(code, d, (404, 409), "unbind twice", None)
-        t0 = time.perf_counter()
+        t0 = clock()
         g.until(lambda: injected(want=False), 60, 2, "no x-giga-token after unbind")
-        ctx.time("unbind_propagation", (time.perf_counter() - t0) * 1000)
+        ctx.time("unbind_propagation", (clock() - t0) * 1000)
         code, d, _ = call(ctx, "POST", "/v1/secrets/bindings", {"sandbox_id": "sbx_01GIGAGIGAGIGAGIGAGIGAGIGA", "secret_id": sec, "alias": "X"})
         refusal(code, d, 404, "bind to an unknown sandbox", None)
 
@@ -1276,10 +1276,10 @@ def billing_usage(ctx):
     def row():
         c, b, _ = call(ctx, "GET", f"/v1/billing/usage?group=sandbox&since_ms={since}&limit=1000", record=False)
         return next((r for r in (b or {}).get("by_sandbox", []) if r.get("sandbox_id") == sid), None) if c == 200 else None
-    t1 = time.perf_counter()
+    t1 = clock()
     r = g.until(lambda: (lambda x: x if x and x.get("ram_gb_hours", 0) > 0 else None)(row()), 240, 10,
                 "the sandbox in usage?group=sandbox")
-    ctx.time("usage_visible_after_delete", (time.perf_counter() - t1) * 1000)
+    ctx.time("usage_visible_after_delete", (clock() - t1) * 1000)
     call(ctx, "GET", f"/v1/billing/usage?group=sandbox&since_ms={since}&limit=5")
     want = ram / 1024 * lived / 3600
     ctx.metric("ram_gb_hours", r.get("ram_gb_hours"))

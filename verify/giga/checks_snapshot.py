@@ -6,18 +6,18 @@ from __future__ import annotations
 import time
 
 import gutil as g
-from core import Fail, check
+from core import Fail, check, clock
 
 
 def _snapshot(ctx, sid):
-    t0 = time.perf_counter()
+    t0 = clock()
     code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/snapshot", {}, timeout=240)
     snap = (b or {}).get("id") if isinstance(b, dict) else None
     if code not in (200, 201, 202) or not snap:
         raise Fail(f"snapshot -> {code}: {str(b)[:160]}")
     # 202 = the host is still writing it; the row appears when the command finishes (e2e-deep 34)
     g.until(lambda: snap in str(ctx.req("GET", f"/v1/sandboxes/{sid}/snapshots")[1]), 360, 2, f"snapshot {snap} listed")
-    ctx.time("snapshot_to_listed", (time.perf_counter() - t0) * 1000)
+    ctx.time("snapshot_to_listed", (clock() - t0) * 1000)
     return snap
 
 
@@ -29,12 +29,12 @@ def restore_rollback(ctx):
     ctx.exec(sid, "echo KEEP > /root/k.txt && sync")
     snap = _snapshot(ctx, sid)
     ctx.exec(sid, "echo JUNK > /root/j.txt && rm /root/k.txt && sync")
-    t0 = time.perf_counter()
+    t0 = clock()
     code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/restore", {"snapshot_id": snap}, timeout=240)
     if code not in (200, 201, 202):
         raise Fail(f"restore -> {code}: {str(b)[:160]}")
     ctx.wait_state(sid, {"running"}, timeout=600)
-    ctx.time("restore_to_running", (time.perf_counter() - t0) * 1000)
+    ctx.time("restore_to_running", (clock() - t0) * 1000)
     v = g.until(lambda: (lambda r: r[0] if r[1] == 0 else None)(
         ctx.exec(sid, "cat /root/k.txt 2>/dev/null; ls /root/j.txt 2>/dev/null; sync && echo SYNC-OK", check_rc=False)),
         30, 2, "the restored guest answering")
@@ -52,7 +52,7 @@ def clone(ctx):
     sid, _ = ctx.create()
     ctx.exec(sid, "echo CLONED > /root/c.txt && sync")
     snap = _snapshot(ctx, sid)
-    t0 = time.perf_counter()
+    t0 = clock()
     code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/clone", {"snapshot_id": snap}, timeout=240)
     cid = (b or {}).get("id") if isinstance(b, dict) else None
     if code not in (200, 201, 202) or not cid:
@@ -62,7 +62,7 @@ def clone(ctx):
     if cid == sid:
         raise Fail("clone returned the source sandbox's id")
     ctx.wait_state(cid, {"running"}, timeout=240)
-    ctx.time("clone_to_running", (time.perf_counter() - t0) * 1000)
+    ctx.time("clone_to_running", (clock() - t0) * 1000)
     if ctx.exec(cid, "cat /root/c.txt")[0].strip() != "CLONED":
         raise Fail("the clone lacks the snapshot's data")
 

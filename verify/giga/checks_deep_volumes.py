@@ -21,7 +21,7 @@ import uuid
 
 import gutil as g
 from checks_deep_template import NOPE_SBX, err_ok, raise_bad, rq, shared_template
-from core import Fail, Skip, check
+from core import Fail, Skip, check, clock
 
 _VOL = threading.Lock()
 MIB = 1024 * 1024
@@ -105,23 +105,23 @@ def wait_mounted(ctx, sid, mid, timeout=90):
 
 
 def attach(ctx, sid, vol, mount_path, **kw):
-    t0 = time.perf_counter()
+    t0 = clock()
     code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/volumes/_", {"volume": vol, "mount_path": mount_path, **kw}, timeout=90)
     if code not in (201, 202) or not (b or {}).get("id"):
         raise Fail(f"attach {vol} at {mount_path} -> {code}: {str(b)[:160]}")
     if b.get("mount_path") != mount_path or bool(b.get("read_only")) != bool(kw.get("read_only")):
         raise Fail(f"attach answer: {str(b)[:200]}")
     wait_mounted(ctx, sid, b["id"])
-    ctx.time("attach_to_mounted", (time.perf_counter() - t0) * 1000)
+    ctx.time("attach_to_mounted", (clock() - t0) * 1000)
     return b["id"]
 
 
 def sandbox_commit(ctx, sid, mid):
-    t0 = time.perf_counter()
+    t0 = clock()
     code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/volumes/{mid}/commit", {}, timeout=90)
     if code != 200 or not (b or {}).get("commit_id") or "overwritten" not in (b or {}):
         raise Fail(f"commit mount {mid} -> {code}: {str(b)[:160]}")
-    ctx.time("mount_commit", (time.perf_counter() - t0) * 1000)
+    ctx.time("mount_commit", (clock() - t0) * 1000)
     return b
 
 
@@ -267,9 +267,9 @@ def files_api(ctx):
 def _files(ctx, v):
     bad = []
     data = os.urandom(MIB)
-    t0 = time.perf_counter()
+    t0 = clock()
     code, w, h = put(ctx, v, "/data/bin.dat", data)
-    ctx.time("put_1mib", (time.perf_counter() - t0) * 1000)
+    ctx.time("put_1mib", (clock() - t0) * 1000)
     if code != 201 or (w or {}).get("path") != "/data/bin.dat" or (w or {}).get("size") != MIB or not (w or {}).get("commit_id"):
         raise Fail(f"PUT -> {code}: {str(w)[:200]}")
     etag = h.get("etag")
@@ -363,9 +363,9 @@ def single_write_cap(ctx):
             code, b, _ = put(ctx, v, "/too-big.bin", big)
             bad = []
             err_ok(bad, "single write of 64 MiB + 1", code, b, {413}, {"payload_too_large"})
-            t0 = time.perf_counter()
+            t0 = clock()
             code, b, _ = put(ctx, v, "/max.bin", big[:64 * MIB])
-            ctx.time("put_64mib", (time.perf_counter() - t0) * 1000)
+            ctx.time("put_64mib", (clock() - t0) * 1000)
             if code != 201 or (b or {}).get("size") != 64 * MIB:
                 bad.append(f"a write of exactly 64 MiB -> {code} {str(b)[:120]}")
             raise_bad(bad)
@@ -414,10 +414,10 @@ def _upload(ctx, v):
                 break
             time.sleep(2)
         return f"{s[:8]}: {code} {body[:80]!r}"
-    t0 = time.perf_counter()
+    t0 = clock()
     with cf.ThreadPoolExecutor(8) as ex:
         errs = [e for e in ex.map(send, p["missing"]) if e]
-    up_s = time.perf_counter() - t0
+    up_s = clock() - t0
     if errs:
         raise Fail(f"{len(errs)} block PUTs failed: {errs[:3]}")
     ctx.time("upload_100mib_blocks", up_s * 1000)
@@ -425,9 +425,9 @@ def _upload(ctx, v):
     code, c, _ = ctx.req("POST", f"/v1/volumes/{v}/files/upload/{up}/commit", {}, timeout=180)
     if code != 200 or not (c or {}).get("commit_id"):
         raise Fail(f"upload commit -> {code}: {str(c)[:200]}")
-    t0 = time.perf_counter()
+    t0 = clock()
     code, body, _ = get(ctx, v, "/big/blob.bin")
-    dn_s = time.perf_counter() - t0
+    dn_s = clock() - t0
     ctx.time("download_100mib", dn_s * 1000)
     ctx.metric("download_MBps", round(len(body) / MIB / max(dn_s, 1e-3), 1))
     if code != 200 or sha(body) != sha(data):
@@ -537,9 +537,9 @@ def _history(ctx, vols, v):
     code, b, _ = ctx.req("POST", f"/v1/volumes/{v}/restore", {}, retry_503=False)
     err_ok(bad, "restore without to", code, b, {400}, {"bad_request"})
     fname = f"giga-fork-{uuid.uuid4().hex[:8]}"
-    t0 = time.perf_counter()
+    t0 = clock()
     code, f, _ = ctx.req("POST", f"/v1/volumes/{v}/fork", {"name": fname, "at": c2})
-    ctx.time("volume_fork", (time.perf_counter() - t0) * 1000)
+    ctx.time("volume_fork", (clock() - t0) * 1000)
     if code != 201 or (f or {}).get("name") != fname:
         bad.append(f"fork -> {code} {str(f)[:120]}")
     else:
@@ -600,9 +600,9 @@ def _rw_ro(ctx, v, tpl):
     bad = []
     pre = os.urandom(2 * MIB)
     must_put(ctx, v, "/seed/pre.bin", pre)
-    t0 = time.perf_counter()
+    t0 = clock()
     a, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
-    ctx.time("create_with_volume_mount", (time.perf_counter() - t0) * 1000)
+    ctx.time("create_with_volume_mount", (clock() - t0) * 1000)
     ma = mount_of(ctx, a, "/data")
     if not ma or ma.get("read_only"):
         raise Fail(f"A's /data mount: {ma}")
@@ -632,9 +632,9 @@ def _rw_ro(ctx, v, tpl):
     if code != 200 or {m.get("id") for m in (ms or {}).get("mounts") or []} != {ma["id"], mb}:
         bad.append(f"volume mounts list: {code} {str(ms)[:160]}")
     ctx.exec(a, "echo published > /data/pub.txt")
-    t0 = time.perf_counter()
+    t0 = clock()
     code, pub, _ = ctx.req("POST", f"/v1/volumes/{v}/commit", {}, timeout=90)
-    ctx.time("publish", (time.perf_counter() - t0) * 1000)
+    ctx.time("publish", (clock() - t0) * 1000)
     if code != 200 or not (pub or {}).get("commit_id"):
         bad.append(f"publish -> {code} {str(pub)[:120]}")
     else:
@@ -675,9 +675,9 @@ def _rw_ro(ctx, v, tpl):
         bad.append(f"detach B -> {code} {str(r)[:100]}")
     g.until(lambda: ctx.req("GET", f"/v1/sandboxes/{b}/volumes/{mb}", retry_503=False)[0] == 404, 60, 2, "B's mount gone")
     ctx.exec(a, "echo final > /data/final.txt")
-    t0 = time.perf_counter()
+    t0 = clock()
     code, r, _ = ctx.req("DELETE", f"/v1/sandboxes/{a}/volumes/{ma['id']}", timeout=90)
-    ctx.time("detach_with_commit", (time.perf_counter() - t0) * 1000)
+    ctx.time("detach_with_commit", (clock() - t0) * 1000)
     if code not in (200, 202):
         bad.append(f"detach A -> {code} {str(r)[:100]}")
     g.until(lambda: get(ctx, v, "/final.txt")[1] == b"final\n", 60, 2, "A's last write committed by the detach")

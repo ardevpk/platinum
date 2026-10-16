@@ -34,7 +34,7 @@ import urllib.parse
 import urllib.request
 
 import gutil as g
-from core import Fail, Skip, check
+from core import Fail, Skip, check, clock
 
 SRV = r'''
 import base64, hashlib, http.server, json, socket, socketserver, struct, sys, threading, time
@@ -276,7 +276,7 @@ def _reach(r):
 
 def _until_reach(ctx, sid, items, want, timeout=20, what="policy"):
     """Poll the guest until every probe's reachability equals want[i]; returns ms taken."""
-    t0 = time.perf_counter()
+    t0 = clock()
     last, n = None, 0
 
     def ok():
@@ -289,7 +289,7 @@ def _until_reach(ctx, sid, items, want, timeout=20, what="policy"):
     except Fail:
         raise Fail(f"{what}: wanted reachable={want} for {[i[1] for i in items]}, got {[r.get('r') if isinstance(r, dict) else r for r in last]}")
     ctx.metrics.setdefault("probes_until_enforced", {})[what[:40]] = n
-    return (time.perf_counter() - t0) * 1000
+    return (clock() - t0) * 1000
 
 
 # ---------------------------------------------------------------- API side
@@ -355,12 +355,12 @@ def _edge(url, method="GET", data=None, headers=None, timeout=30):
 
 def _wait_edge(url, want=200, headers=None, timeout=45, what=None):
     """Poll until the edge answers `want` (route propagation takes a moment); returns (ms, body)."""
-    t0, last = time.perf_counter(), None
+    t0, last = clock(), None
     end = time.time() + timeout
     while time.time() < end:
         last = _edge(url, headers=headers, timeout=20)
         if last[0] == want:
-            return (time.perf_counter() - t0) * 1000, last[2]
+            return (clock() - t0) * 1000, last[2]
         time.sleep(0.5)
     raise Fail(f"{what or url.split('?')[0][-60:]}: edge never answered {want} in {timeout}s (last {last[0]} {last[2][:120]!r})")
 
@@ -385,21 +385,21 @@ def _ttfb(url, headers=None, timeout=20):
     """Fresh connection: (dns, tcp, tls, first byte, status) in ms, as a browser's first request feels it."""
     u = urllib.parse.urlparse(url)
     port = u.port or (443 if u.scheme == "https" else 80)
-    t0 = time.perf_counter()
+    t0 = clock()
     ai = socket.getaddrinfo(u.hostname, port, type=socket.SOCK_STREAM)[0]
-    t1 = time.perf_counter()
+    t1 = clock()
     s = socket.socket(ai[0], socket.SOCK_STREAM)
     s.settimeout(timeout)
     s.connect(ai[4])
-    t2 = time.perf_counter()
+    t2 = clock()
     if u.scheme == "https":
         s = ssl.create_default_context().wrap_socket(s, server_hostname=u.hostname)
-    t3 = time.perf_counter()
+    t3 = clock()
     c = http.client.HTTPConnection(u.hostname, port, timeout=timeout)
     c.sock = s
     c.request("GET", (u.path or "/") + ("?" + u.query if u.query else ""), headers={"User-Agent": "giga-eval/1", **(headers or {})})
     r = c.getresponse()
-    t4 = time.perf_counter()
+    t4 = clock()
     r.read()
     c.close()
     return {"dns": (t1 - t0) * 1000, "tcp": (t2 - t1) * 1000, "tls": (t3 - t2) * 1000, "ttfb": (t4 - t3) * 1000,
@@ -570,9 +570,9 @@ def expose_contract(ctx):
         bad.append(f"sandbox row lists exposed ports {sorted(listed)}, wanted 7000,7001,8081,8082")
     # Nothing listens on 8082: the edge must say so quickly rather than hang or invent a 200.
     if g.resolvable(pub["url"]):
-        t0 = time.perf_counter()
+        t0 = clock()
         c, _, body = _edge(g.url_with_path(pub["url"], "x"), timeout=30)
-        ms = (time.perf_counter() - t0) * 1000
+        ms = (clock() - t0) * 1000
         ctx.metric("edge_no_listener", c)
         ctx.time("edge_no_listener", ms)
         if c == 200 or c == 0 or ms > 25000:
@@ -716,18 +716,18 @@ def token_lifecycle(ctx):
     code, b, ms = ctx.req("POST", f"/v1/sandboxes/{sid}/expose/revoke", {"token": t1["token"], "reason": "giga leak drill"})
     if code != 200 or not (isinstance(b, dict) and b.get("ok") is True):
         raise Fail(f"revoke -> {code}: {str(b)[:160]}")
-    t0 = time.perf_counter()
+    t0 = clock()
     g.until(lambda: 400 <= _edge(u1)[0] < 500, 30, 0.5, "the revoked token being refused")
-    ctx.time("revoke_to_refused", (time.perf_counter() - t0) * 1000)
+    ctx.time("revoke_to_refused", (clock() - t0) * 1000)
     c, _, body = _edge(u2)
     if c != 200:
         raise Fail(f"revoking one token also killed its sibling: other token -> {c} {body[:60]!r}")
     code, b, _ = ctx.req("DELETE", f"/v1/sandboxes/{sid}/expose/8090")
     if code != 200:
         raise Fail(f"unexpose -> {code}: {str(b)[:160]}")
-    t0 = time.perf_counter()
+    t0 = clock()
     g.until(lambda: _edge(u2)[0] != 200, 30, 0.5, "the surviving token dying with unexpose")
-    ctx.time("unexpose_to_refused", (time.perf_counter() - t0) * 1000)
+    ctx.time("unexpose_to_refused", (clock() - t0) * 1000)
     t3 = _expose(ctx, sid, 8090)
     u3 = g.url_with_path(t3["url"], "hello")
     _wait_edge(u3, what="token minted after unexpose + re-expose")
@@ -764,13 +764,13 @@ def edge_first_byte(ctx):
     c.sock = s
     path = urllib.parse.urlparse(url).path
     for _ in range(50):
-        t0 = time.perf_counter()
+        t0 = clock()
         c.request("GET", path, headers={"User-Agent": "giga-eval/1"})
         r = c.getresponse()
         body = r.read()
         if r.status != 200 or body != b"ttfb":
             raise Fail(f"keep-alive GET -> {r.status} {body[:40]!r}")
-        ctx.time("edge_keepalive_ttfb", (time.perf_counter() - t0) * 1000)
+        ctx.time("edge_keepalive_ttfb", (clock() - t0) * 1000)
     c.close()
     med = sorted(ctx.timings["edge_ttfb"])[10]
     ctx.metric("edge_ttfb_p50_ms", med)
@@ -787,9 +787,9 @@ def edge_concurrency(ctx):
     _need_edge(pub["url"])
     _wait_edge(g.url_with_path(pub["url"], "hello"), what="public preview")
     slow = g.url_with_path(pub["url"], "sleep?s=1")
-    t0 = time.perf_counter()
+    t0 = clock()
     codes = g.parallel(64, lambda i: _edge(slow, timeout=60)[0])
-    wall = (time.perf_counter() - t0) * 1000
+    wall = (clock() - t0) * 1000
     ctx.time("64x_1s_wall", wall)
     if codes.count(200) != 64:
         raise Fail(f"64 concurrent slow requests: {64 - codes.count(200)} not 200 ({sorted(set(codes))})")
@@ -798,9 +798,9 @@ def edge_concurrency(ctx):
     hello = g.url_with_path(pub["url"], "hello")
 
     def one(_):
-        t = time.perf_counter()
+        t = clock()
         c, _, b = _edge(hello, timeout=30)
-        return c, b, (time.perf_counter() - t) * 1000
+        return c, b, (clock() - t) * 1000
     with cf.ThreadPoolExecutor(32) as ex:
         res = list(ex.map(one, range(256)))
     for c, b, ms in res:
@@ -823,26 +823,26 @@ def edge_large_bodies(ctx):
     n = 100 * MiB
     req = urllib.request.Request(g.url_with_path(pub["url"], f"big?n={n}"), headers={"User-Agent": "giga-eval/1"})
     h, got = hashlib.sha256(), 0
-    t0 = time.perf_counter()
+    t0 = clock()
     with urllib.request.urlopen(req, timeout=300) as r:
-        tfb = (time.perf_counter() - t0) * 1000
+        tfb = (clock() - t0) * 1000
         while True:
             chunk = r.read(MiB)
             if not chunk:
                 break
             h.update(chunk)
             got += len(chunk)
-    secs = time.perf_counter() - t0
+    secs = clock() - t0
     ctx.time("download_100mib", secs * 1000)
     ctx.time("download_first_byte", tfb)
     ctx.metric("download_MBps", round(got / secs / 1e6, 1))
     if got != n or h.hexdigest() != _sha_pattern(n):
         raise Fail(f"100 MiB download: got {got} bytes, sha256 {'matches' if h.hexdigest() == _sha_pattern(n) else 'differs'}")
     data = os.urandom(n)
-    t0 = time.perf_counter()
+    t0 = clock()
     c, _, body = _edge(g.url_with_path(pub["url"], "echo"), method="POST", data=data,
                        headers={"Content-Type": "application/octet-stream"}, timeout=300)
-    secs = time.perf_counter() - t0
+    secs = clock() - t0
     ctx.time("upload_100mib", secs * 1000)
     ctx.metric("upload_MBps", round(n / secs / 1e6, 1))
     rep = g.jbody(body) or {}
@@ -869,7 +869,7 @@ def edge_sse(ctx):
     s, host = _open(pub["url"], timeout=30)
     c = http.client.HTTPConnection(host, timeout=30)
     c.sock = s
-    t0 = time.perf_counter()
+    t0 = clock()
     c.request("GET", "/sse?n=5&gap=1", headers={"User-Agent": "giga-eval/1", "Accept": "text/event-stream"})
     r = c.getresponse()
     if r.status != 200:
@@ -882,7 +882,7 @@ def edge_sse(ctx):
         buf += chunk
         while b"\n\n" in buf:
             ev, buf = buf.split(b"\n\n", 1)
-            arrivals.append(((time.perf_counter() - t0) * 1000, ev))
+            arrivals.append(((clock() - t0) * 1000, ev))
     c.close()
     ids = [int(ev.split(b"\n")[0].split(b":")[1]) for _, ev in arrivals if ev.startswith(b"id:")]
     if ids != [0, 1, 2, 3, 4]:
@@ -905,25 +905,25 @@ def edge_websocket(ctx):
     priv = _expose(ctx, sid, 8141)
     _need_edge(pub["url"])
     _wait_edge(g.url_with_path(pub["url"], "hello"), what="public preview")
-    t0 = time.perf_counter()
+    t0 = clock()
     ws = _WS(g.url_with_path(pub["url"], "ws"))
-    ctx.time("ws_handshake", (time.perf_counter() - t0) * 1000)
+    ctx.time("ws_handshake", (clock() - t0) * 1000)
     try:
         if ws.status != 101 or not ws.accept_ok():
             raise Fail(f"WebSocket upgrade -> {ws.status}, accept {'ok' if ws.accept_ok() else 'wrong'} ({ws.headers})")
         for i in range(20):
             msg = f"giga-{i}-ünïcode-✓".encode()
-            t = time.perf_counter()
+            t = clock()
             ws.send(msg)
             op, data = ws.recv()
-            ctx.time("ws_rtt", (time.perf_counter() - t) * 1000)
+            ctx.time("ws_rtt", (clock() - t) * 1000)
             if op != 1 or data != msg:
                 raise Fail(f"text echo {i}: op {op} data {data[:40]!r}")
         blob = os.urandom(MiB)
-        t = time.perf_counter()
+        t = clock()
         ws.send(blob, op=2)
         op, data = ws.recv()
-        ctx.time("ws_1mib_echo", (time.perf_counter() - t) * 1000)
+        ctx.time("ws_1mib_echo", (clock() - t) * 1000)
         if op != 2 or data != blob:
             raise Fail(f"1 MiB binary echo: op {op}, {len(data)} bytes, {'equal' if data == blob else 'different'}")
         ws.send(b"ping", op=9)
@@ -982,23 +982,23 @@ def tcp_echo(ctx):
         raise Skip(f"tcp host {reg['host'][:60]} does not resolve from this runner")
 
     def roundtrip(host, port, label, n=10):
-        t0 = time.perf_counter()
+        t0 = clock()
         s = g.until(lambda: _tcp_echoing(host, port), 30, 1, f"{label}: a tcp connection to {host}:{port} that echoes")
-        ctx.time(f"{label}_first_echo", (time.perf_counter() - t0) * 1000)
+        ctx.time(f"{label}_first_echo", (clock() - t0) * 1000)
         try:
             for i in range(n):
                 msg = f"giga-{i}\n".encode()
-                t = time.perf_counter()
+                t = clock()
                 s.sendall(msg)
                 got = _recv_exact(s, len(msg))
-                ctx.time(f"{label}_rtt", (time.perf_counter() - t) * 1000)
+                ctx.time(f"{label}_rtt", (clock() - t) * 1000)
                 if got != msg:
                     raise Fail(f"{label}: echo {i} came back as {got!r}")
             blob = os.urandom(4 * MiB)
-            t = time.perf_counter()
+            t = clock()
             s.sendall(blob)
             got = _recv_exact(s, len(blob), timeout=60)
-            ctx.time(f"{label}_4mib_echo", (time.perf_counter() - t) * 1000)
+            ctx.time(f"{label}_4mib_echo", (clock() - t) * 1000)
             if got != blob:
                 raise Fail(f"{label}: 4 MiB echo differs ({len(got)} bytes back)")
         finally:
@@ -1123,14 +1123,14 @@ def expose_wake(ctx):
     ctx.metric("no_token_on_stopped", c)
     if c == 200 or st not in ("stopped", "stopping"):
         raise Fail(f"a token-less request to a stopped private port -> {c} and left the sandbox {st!r} (docs: token first, never starts it)")
-    t0 = time.perf_counter()
+    t0 = clock()
     end, last = time.time() + 150, None
     while time.time() < end:
         last = _edge(priv, timeout=90)
         if last[0] == 200:
             break
         time.sleep(1)
-    ctx.time("wake_on_request", (time.perf_counter() - t0) * 1000)
+    ctx.time("wake_on_request", (clock() - t0) * 1000)
     if last[0] != 200:
         raise Fail(f"a request with the token did not wake the stopped sandbox: last {last[0]} {last[2][:80]!r}, state {g.state_of(ctx, sid)!r}")
     if last[2] != b"wake-priv":

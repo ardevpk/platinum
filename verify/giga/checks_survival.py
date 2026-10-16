@@ -13,7 +13,7 @@ from __future__ import annotations
 import time
 
 import gutil as g
-from core import Fail, Skip, check
+from core import Fail, Skip, check, clock
 
 PUB, PRIV = 8768, 8769
 
@@ -97,10 +97,10 @@ def survives_stop_start(ctx):
     panel's public port came back private after a relocation, 2026-10-16)."""
     sid, urls, marker = _arm(ctx)
     g.stop(ctx, sid)
-    t0 = time.perf_counter()
+    t0 = clock()
     g.start(ctx, sid)
     _expect(ctx, sid, urls, marker, "after stop/start")
-    ctx.time("start_to_public_200", (time.perf_counter() - t0) * 1000)
+    ctx.time("start_to_public_200", (clock() - t0) * 1000)
     code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/pause", {})
     if code not in (200, 202):
         raise Fail(f"pause -> {code}: {str(b)[:160]}")
@@ -127,7 +127,7 @@ def survives_remote_resume(ctx):
     if g.until(published, 300, 3, "the stop snapshot's publication") != "elapsed":
         raise Fail("the stop snapshot failed to publish to S3 (sidecar/upload path)")
     g.host_ssh(f"sudo -n rm -rf /var/platinum/data/vms/{sid}/stop-snap /var/platinum/data/snap-upload/{sid}")
-    t0 = time.perf_counter()
+    t0 = clock()
     g.start(ctx, sid)
     _expect(ctx, sid, urls, marker, "after remote resume")
-    ctx.time("remote_resume_to_public_200", (time.perf_counter() - t0) * 1000)
+    ctx.time("remote_resume_to_public_200", (clock() - t0) * 1000)

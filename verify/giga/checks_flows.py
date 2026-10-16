@@ -18,7 +18,7 @@ import random
 import time
 
 import gutil as g
-from core import Fail, Skip, check
+from core import Fail, Skip, check, clock
 
 FLOW_TEMPLATE = os.environ.get("GIGA_FLOW_TEMPLATE", "giga-flow-py")
 FLOW_IMAGE = os.environ.get("GIGA_FLOW_IMAGE", "python:3.12-slim")
@@ -44,7 +44,7 @@ def ensure_template(ctx, name=FLOW_TEMPLATE, image=FLOW_IMAGE, size_mb=4096):
         if str(t.get("image") or "").endswith(image):
             return t.get("name")
     building = next((t for t in _templates(ctx) if t.get("name") == name and t.get("state") not in ("failed", "ready")), None)
-    t0 = time.perf_counter()
+    t0 = clock()
     if not building:
         code, b, _ = ctx.req("POST", "/v1/templates/from-image", {"name": name, "image": image, "size_mb": size_mb}, timeout=120)
         if code not in (200, 201, 202):
@@ -53,7 +53,7 @@ def ensure_template(ctx, name=FLOW_TEMPLATE, image=FLOW_IMAGE, size_mb=4096):
                                 and t.get("state") in ("ready", "failed")), None), 1200, 10, f"template {name} build")
     if st != "ready":
         raise Fail(f"template {name} from {image} ended {st}")
-    ctx.time("template_build", (time.perf_counter() - t0) * 1000)
+    ctx.time("template_build", (clock() - t0) * 1000)
     return name
 
 
@@ -74,11 +74,11 @@ def step(ctx, name):
     """with step(ctx, 'pip_install'): ... times one step of the journey."""
     class _S:
         def __enter__(self):
-            self.t0 = time.perf_counter()
+            self.t0 = clock()
             return self
 
         def __exit__(self, *exc):
-            ctx.time(name, (time.perf_counter() - self.t0) * 1000)
+            ctx.time(name, (clock() - self.t0) * 1000)
             return False
     return _S()
 
@@ -118,7 +118,7 @@ def edge_get(ctx, url, path="", want=None, timeout=60, what="edge", sid=None):
 
 def start_detached(ctx, sid, cmd, pidfile):
     """A long-lived process that survives the exec (exec kills its process group)."""
-    ctx.exec(sid, f"setsid sh -c 'echo $$ > {pidfile}; exec {cmd}' </dev/null >/tmp/giga-flow.log 2>&1 & sleep 0.5")
+    ctx.exec(sid, f"setsid sh -c 'echo $$ > {pidfile}; exec {cmd}' </dev/null >/tmp/giga-flow.log 2>&1 & {g.sh_wait_file(pidfile)}")
     pid = ctx.exec(sid, f"cat {pidfile}")[0].strip()
     if not pid.isdigit():
         raise Fail(f"detached process did not start ({cmd[:60]})")
@@ -256,12 +256,12 @@ def data_job(ctx):
     want = hashlib.sha256(blob).hexdigest()
     sid = make(ctx, shape=(1, 1024, 10))
     ctx.exec(sid, "mkdir -p /root/parts")
-    t0 = time.perf_counter()
+    t0 = clock()
     n = -(-size // part)
     g.parallel(4, lambda w: [g.put_file(ctx, sid, f"/root/parts/p{i:05d}", blob[i * part:(i + 1) * part], timeout=300)
                              for i in range(w, n, 4)])
     ctx.exec(sid, "cat /root/parts/p* > /root/in.bin && rm -rf /root/parts", timeout_ms=300000)
-    up = time.perf_counter() - t0
+    up = clock() - t0
     ctx.time("upload", up * 1000)
     ctx.metric("upload_MBps", round(size / 1048576 / up, 1))
     ctx.metric("upload_parts", n)
@@ -271,7 +271,7 @@ def data_job(ctx):
     if got[0] != want:
         raise Fail(f"the uploaded file's sha in the guest {got[0][:16]} != the client's {want[:16]}")
     total = int(got[1])
-    t0 = time.perf_counter()
+    t0 = clock()
     code, out = g.get_file(ctx, sid, "/root/out.gz", timeout=600, expect=None)
     mode = "single"
     if code != 200 or len(out) != total:
@@ -280,7 +280,7 @@ def data_job(ctx):
                                          for i in range(w, -(-total // chunk), 4)])
         out = b"".join(b for _, b in sorted(x for p in parts for x in p))
         ctx.note(f"single GET of {total} bytes -> HTTP {code} ({len(out)} bytes); fell back to ranged GETs")
-    down = time.perf_counter() - t0
+    down = clock() - t0
     ctx.time("download", down * 1000)
     ctx.metric("download_mode", mode)
     ctx.metric("download_MBps", round(total / 1048576 / max(down, 1e-3), 1))
@@ -300,10 +300,10 @@ def long_lived(ctx):
     pid = start_detached(ctx, sid, "sleep 1000000", "/run/giga-wake.pid")
     url = expose(ctx, sid, 8782)
     edge_get(ctx, url, "index.html", marker, sid=sid)
-    t0 = time.perf_counter()
+    t0 = clock()
     st = g.until(lambda: (lambda s: s if s in ("stopped", "archived") else None)(g.state_of(ctx, sid)),
                  int(os.environ.get("GIGA_AUTOSTOP_WAIT_S", "900")), 10, "the idle box auto-stopping")
-    ctx.time("idle_to_autostop", (time.perf_counter() - t0) * 1000)
+    ctx.time("idle_to_autostop", (clock() - t0) * 1000)
     ctx.metric("autostop_state", st)
     with step(ctx, "wake_on_edge_request"):
         edge_get(ctx, url, "index.html", marker, timeout=180, what="auto-resume through the preview URL")
@@ -321,7 +321,7 @@ def fork_fanout(ctx):
     sid = make(ctx, shape=(1, 1024, 10))
     ctx.exec(sid, f"mkdir -p /root/work && echo {ctx.run_id} > /root/work/base && sync")
     def fork(i):
-        t0 = time.perf_counter()
+        t0 = clock()
         code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/fork", {}, timeout=240)
         fid = (b or {}).get("id") if isinstance(b, dict) else None
         if code not in (200, 201, 202) or not fid:
@@ -330,10 +330,10 @@ def fork_fanout(ctx):
         ctx.created += 1
         ctx.wait_state(fid, {"running"}, timeout=300, step=0.5)
         ctx.exec(fid, "true")
-        return fid, None, (time.perf_counter() - t0) * 1000
-    t0 = time.perf_counter()
+        return fid, None, (clock() - t0) * 1000
+    t0 = clock()
     forks = g.parallel(5, fork)
-    ctx.time("fanout_all_running", (time.perf_counter() - t0) * 1000)
+    ctx.time("fanout_all_running", (clock() - t0) * 1000)
     errs = [e for _, e, _ in forks if e]
     if errs:
         raise Fail("; ".join(errs[:3]))

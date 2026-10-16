@@ -9,16 +9,16 @@ from __future__ import annotations
 import time
 
 import gutil as g
-from core import Fail, check
+from core import Fail, check, clock
 
 
 @check("lifecycle.create_exec_delete", "lifecycle")
 def create_exec_delete(ctx):
     """A created sandbox runs a command and returns its output; delete removes it."""
-    t0 = time.perf_counter()
+    t0 = clock()
     sid, _ = ctx.create()
     out, _, ms = ctx.exec(sid, "echo giga-$((6*7))")
-    ctx.time("create_to_first_exec", (time.perf_counter() - t0) * 1000)
+    ctx.time("create_to_first_exec", (clock() - t0) * 1000)
     ctx.time("exec_rtt", ms)
     if out.strip() != "giga-42":
         raise Fail(f"exec output {out.strip()!r}, wanted 'giga-42'")
@@ -42,11 +42,11 @@ def stop_start_keeps_state(ctx):
     ctx.req("POST", f"/v1/sandboxes/{sid}/stop", {}, timeout=120)
     ctx.wait_state(sid, {"stopped"})
     g.hold_stopped()
-    t0 = time.perf_counter()
+    t0 = clock()
     ctx.req("POST", f"/v1/sandboxes/{sid}/start", {}, timeout=180)
     ctx.wait_state(sid, {"running"}, step=0.1)
     ctx.exec(sid, "true")
-    ctx.time("resume_to_first_exec", (time.perf_counter() - t0) * 1000)
+    ctx.time("resume_to_first_exec", (clock() - t0) * 1000)
     got = ctx.exec(sid, "sha256sum /dev/shm/giga | cut -c1-64")[0].strip()
     if got != want:
         raise Fail("RAM changed across stop/start (a cold boot, or corruption)")

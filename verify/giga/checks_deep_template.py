@@ -24,7 +24,7 @@ import urllib.request
 
 import core
 import gutil as g
-from core import Fail, Skip, check
+from core import Fail, Skip, check, clock
 
 NOPE_TPL = "tpl_01JZZZZZZZZZZZZZZZZZZZZZZZ"
 NOPE_SBX = "sbx_01JZZZZZZZZZZZZZZZZZZZZZZZ"
@@ -121,7 +121,7 @@ def shared_template(ctx):
 
 def _build_shared(ctx):
     name = f"giga-deep-{ctx.run_id.lower()}"[:64]
-    t0 = time.perf_counter()
+    t0 = clock()
     code, b, _ = ctx.req("POST", "/v1/templates/from-image", {"name": name, "image": BASE_IMAGE, "size_mb": 1024,
                                                               "default_cpu": 1, "default_ram_mb": 1024, "default_disk_gb": 10}, timeout=120)
     tid = (b or {}).get("id") if isinstance(b, dict) else None
@@ -133,7 +133,7 @@ def _build_shared(ctx):
         return {"id": tid, "name": name, "err": str(e)}
     if st != "ready":
         return {"id": tid, "name": name, "err": f"build ended {st}"}
-    return {"id": tid, "name": name, "build_ms": (time.perf_counter() - t0) * 1000}
+    return {"id": tid, "name": name, "build_ms": (clock() - t0) * 1000}
 
 
 def _drop_shared(target, run_id, tid):
@@ -199,11 +199,11 @@ def presign(ctx):
 
 
 def upload_presigned(ctx, url, data):
-    t0 = time.perf_counter()
+    t0 = clock()
     code, body, _ = rq(ctx, "PUT", url, data=data, headers={"Content-Type": "application/octet-stream"}, timeout=180, absolute=True)
     if code not in (200, 201, 204):
         raise Fail(f"PUT to the presigned URL -> {code}: {body[:160]!r}")
-    ctx.time("presigned_upload", (time.perf_counter() - t0) * 1000)
+    ctx.time("presigned_upload", (clock() - t0) * 1000)
 
 
 def _gone_from_list(ctx, name):
@@ -337,10 +337,10 @@ def from_image_contract(ctx):
     if code != 200 or [t.get("id") for t in (rows or [])] != [tid]:
         bad.append(f"?name={name} -> {code} {str(rows)[:120]}")
     for label in ("create_first_from_new_template", "create_second_from_template"):
-        t0 = time.perf_counter()
+        t0 = clock()
         sid, _ = ctx.create(template=name)
         out = ctx.exec(sid, "cat /etc/debian_version")[0].strip()
-        ctx.time(label, (time.perf_counter() - t0) * 1000)
+        ctx.time(label, (clock() - t0) * 1000)
         if not out:
             bad.append(f"{label}: no /etc/debian_version")
         ctx.delete(sid)
@@ -388,9 +388,9 @@ def edit_defaults(ctx):
 
         cmds = []
         for i in range(2):
-            t0 = time.perf_counter()
+            t0 = clock()
             code, b, _ = ctx.req("POST", f"/v1/templates/{tid}/materialize", {}, timeout=60, retry_503=False)
-            ctx.time("materialize_answer", (time.perf_counter() - t0) * 1000)
+            ctx.time("materialize_answer", (clock() - t0) * 1000)
             if code not in (200, 202) or (b or {}).get("template_id") != tid or "status" not in (b or {}):
                 bad.append(f"materialize #{i + 1}: {code} {str(b)[:160]}")
             elif code == 202:
@@ -423,7 +423,7 @@ def from_spec(ctx):
     steps = [{"op": "env", "key": "GIGA_SPEC", "value": "spec-ok"}, {"op": "workdir", "path": "/opt/giga"},
              {"op": "run", "cmd": "echo built-by-run > /opt/giga/run.txt"},
              {"op": "copy", "content_b64": base64.b64encode(blob).decode(), "dst": "/opt/giga/blob.bin", "mode": "0755"}]
-    t0 = time.perf_counter()
+    t0 = clock()
     code, b, _ = ctx.req("POST", "/v1/templates/from-spec", {"name": name, "base_image": BASE_IMAGE, "steps": steps,
                                                              "default_ram_mb": 1024, "size_mb": 1024}, timeout=120)
     tid = (b or {}).get("id") if isinstance(b, dict) else None
@@ -431,7 +431,7 @@ def from_spec(ctx):
         raise Fail(f"from-spec -> {code}: {str(b)[:200]}")
     try:
         st = wait_template(ctx, tid, 900)
-        ctx.time("from_spec_build", (time.perf_counter() - t0) * 1000)
+        ctx.time("from_spec_build", (clock() - t0) * 1000)
         if st != "ready":
             raise Fail(f"from-spec build ended {st}")
         sid, _ = ctx.create(template=name)
@@ -467,14 +467,14 @@ def from_build(ctx):
     key, url = presign(ctx)
     upload_presigned(ctx, url, buf.getvalue())
     name = f"giga-ctx-{ctx.run_id.lower()}"[:64]
-    t0 = time.perf_counter()
+    t0 = clock()
     code, b, _ = ctx.req("POST", "/v1/templates/from-build", {"name": name, "context_s3_key": key, "size_mb": 1024, "default_ram_mb": 1024}, timeout=120)
     tid = (b or {}).get("id") if isinstance(b, dict) else None
     if code not in (200, 202) or not tid:
         raise Fail(f"from-build -> {code}: {str(b)[:200]}")
     try:
         st = wait_template(ctx, tid, 900)
-        ctx.time("from_build_build", (time.perf_counter() - t0) * 1000)
+        ctx.time("from_build_build", (clock() - t0) * 1000)
         if st != "ready":
             code, d, _ = ctx.req("GET", f"/v1/templates/{tid}")
             raise Fail(f"from-build ended {st}: {str((d or {}).get('buildLogs'))[-300:]}")
@@ -496,7 +496,7 @@ def from_patch(ctx):
     upload_presigned(ctx, url, gzip.compress(blob))  # the host gunzips each patch file
     name = f"giga-patch-{ctx.run_id.lower()}"[:64]
     body = {"name": name, "source_template_name": src, "files": [{"s3_key": key, "guest_path": "/opt/giga-patched.bin", "mode": 0o100640}]}
-    t0 = time.perf_counter()
+    t0 = clock()
     for _ in range(30):  # a fresh template is chunked to object storage just after it turns ready
         code, b, _ = ctx.req("POST", "/v1/templates/from-patch", body, timeout=120)
         if not (code == 409 and (b or {}).get("code") == "source_not_chunked"):
@@ -507,7 +507,7 @@ def from_patch(ctx):
         raise Fail(f"from-patch -> {code}: {str(b)[:200]}")
     try:
         st = wait_template(ctx, tid, 900)
-        ctx.time("from_patch_build", (time.perf_counter() - t0) * 1000)
+        ctx.time("from_patch_build", (clock() - t0) * 1000)
         if st != "ready":
             raise Fail(f"from-patch ended {st}")
         sid, _ = ctx.create(template=name)
@@ -539,9 +539,9 @@ def derive(ctx):
             bad.append(f"same-name derive did not adopt: {code} {str(b)[:120]}")
         code, b, _ = ctx.req("POST", f"/v1/templates/{tid}/derive", {"name": "bad name!"}, retry_503=False)
         err_ok(bad, "derive with a bad name", code, b, {400})
-        t0 = time.perf_counter()
+        t0 = clock()
         sid, _ = ctx.create(template=name)
-        ctx.time("create_from_derived", (time.perf_counter() - t0) * 1000)
+        ctx.time("create_from_derived", (clock() - t0) * 1000)
         if not ctx.exec(sid, "cat /etc/debian_version")[0].strip():
             bad.append("the derived template's sandbox lacks the parent's userland")
         ctx.delete(sid)

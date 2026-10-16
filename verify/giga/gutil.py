@@ -72,6 +72,20 @@ def get_file(ctx, sid, path, timeout=120, expect=200):
     return code, body
 
 
+def sh_wait_file(path, tries=100):
+    """Shell that waits up to tries x 50 ms for a non-empty file. A backgrounded process
+    writes it; a fixed sleep races a busy guest (prod resume.local_fresh, 2026-10-16)."""
+    return f"i=0; while [ ! -s {path} ] && [ $i -lt {tries} ]; do sleep 0.05; i=$((i+1)); done"
+
+
+def sh_wait_port(port, tries=100):
+    """Shell that waits up to tries x 100 ms until 127.0.0.1:port accepts. Uses python3,
+    which every guest server started this way already needs."""
+    probe = ("python3 -c 'import socket,sys; s=socket.socket(); s.settimeout(0.3); "
+             f"sys.exit(s.connect_ex((\"127.0.0.1\",{port})))'")
+    return f"i=0; until {probe} 2>/dev/null || [ $i -ge {tries} ]; do sleep 0.1; i=$((i+1)); done"
+
+
 def until(fn, timeout, step=1.0, what="condition"):
     """Poll fn() until it returns truthy; Fail with the last value on timeout."""
     end, last = time.time() + timeout, None

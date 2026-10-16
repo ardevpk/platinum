@@ -6,7 +6,7 @@ from __future__ import annotations
 import time
 
 import gutil as g
-from core import Fail, Skip, check
+from core import Fail, Skip, check, clock
 
 
 def _fetch_from_guest(ctx, sid, url):
@@ -45,10 +45,10 @@ def expose_public(ctx):
     if not g.resolvable(url):
         raise Skip(f"preview host of {url[:60]} does not resolve from this runner")
     hit = g.url_with_path(url, "index.html")
-    t0 = time.perf_counter()
+    t0 = clock()
     got = g.until(lambda: (lambda r: r[1].decode("utf-8", "replace") if r[0] == 200 else None)(
         g.raw(ctx, "GET", hit, auth=False, absolute=True, timeout=15)), 30, 1, "the public preview serving the marker")
-    ctx.time("preview_first_200", (time.perf_counter() - t0) * 1000)
+    ctx.time("preview_first_200", (clock() - t0) * 1000)
     if marker not in got:
         raise Fail(f"preview body {got[:60]!r} lacks the marker")
     code, b, _ = ctx.req("DELETE", f"/v1/sandboxes/{sid}/expose/8765")

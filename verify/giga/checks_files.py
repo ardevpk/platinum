@@ -8,7 +8,7 @@ import hashlib
 import os
 
 import gutil as g
-from core import Fail, check
+from core import Fail, check, clock
 
 
 @check("files.write_read_list_stat_delete", "files")
@@ -45,12 +45,12 @@ def binary_roundtrip(ctx):
     import time
     sid, _ = ctx.create()
     data = os.urandom(10 * 1024 * 1024)
-    t0 = time.perf_counter()
+    t0 = clock()
     g.put_file(ctx, sid, "/root/big.bin", data, timeout=300)
-    ctx.time("put_10mib", (time.perf_counter() - t0) * 1000)
-    t0 = time.perf_counter()
+    ctx.time("put_10mib", (clock() - t0) * 1000)
+    t0 = clock()
     _, back = g.get_file(ctx, sid, "/root/big.bin", timeout=300)
-    ctx.time("get_10mib", (time.perf_counter() - t0) * 1000)
+    ctx.time("get_10mib", (clock() - t0) * 1000)
     if hashlib.sha256(back).hexdigest() != hashlib.sha256(data).hexdigest():
         raise Fail(f"10 MiB round-trip changed bytes (got {len(back)} bytes)")
     out = ctx.exec(sid, "sha256sum /root/big.bin | cut -c1-64")[0].strip()
