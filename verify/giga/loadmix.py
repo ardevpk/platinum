@@ -63,9 +63,9 @@ def load_target(ctx):
 # ----------------------------------------------------------------------------- hosts
 
 def hosts_of(ctx):
-    """[(user@host, keyfile)] of every sandbox host behind the target: meta.hosts (the load
-    lane: [{"host": "ubuntu@ip", "key": "/path"}]) else the one host loadkit knows (the twin)."""
-    hs = ctx.t.meta.get("hosts")
+    """[(user@host, keyfile)] of every sandbox host behind the target: meta.hosts / meta.hosts_ssh
+    (the load lane: [{"host": "ubuntu@ip", "key": "/path"}]) else the one host loadkit knows (the twin)."""
+    hs = ctx.t.meta.get("hosts") or ctx.t.meta.get("hosts_ssh")
     if isinstance(hs, list) and hs:
         return [(h["host"], h.get("key", "")) for h in hs if isinstance(h, dict) and h.get("host")]
     ht = lk.host_target(ctx)
