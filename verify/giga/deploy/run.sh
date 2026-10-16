@@ -14,7 +14,7 @@ PROD_CHECKS=${GIGA_PROD_CHECKS:-lifecycle.create_exec_delete,integrity.stop_star
 case "$T" in
   bench)
     # Never overlap the suite or a rating: wait up to 30 min for the twin, else skip this slot.
-    flock -w 1800 /run/bench-twin.lock timeout 5400 python3 -u giga.py run --target bench --cost light,heavy,destructive --out "$OUT"
+    /usr/local/bin/twin-run giga-bench --wait 1800 -- timeout 5400 python3 -u giga.py run --target bench --cost light,heavy,destructive --out "$OUT"
     rc=$? ;;
   prod)
     timeout 1200 python3 -u giga.py run --target prod --cost light --check "$PROD_CHECKS" --out "$OUT"
