@@ -124,12 +124,16 @@ class Ctx:
         self.reserved = 0            # counted against the run budget by reserve()
 
     # ---- HTTP: what a user's client sees, retries a user's client would do ----
-    def req(self, method, path, body=None, timeout=60, retry_503=True, raw=False):
-        code, b, ms = self._req(method, path, body, timeout, retry_503, raw)
+    def req(self, method, path, body=None, timeout=60, retry_503=True, raw=False, retry_429=True):
+        """retry_503=False shows a check the platform's real refusals; a 429 is still retried,
+        because the org's rate limit is never the contract under test (a release gate FAILed
+        train 3 on a 429 where a 404 was expected, 2026-10-16). Load and concurrency checks,
+        which measure refusals, pass retry_429=False."""
+        code, b, ms = self._req(method, path, body, timeout, retry_503, raw, retry_429)
         self.calls.append((method.upper(), path.split('?')[0], code))
         return code, b, ms
 
-    def _req(self, method, path, body=None, timeout=60, retry_503=True, raw=False):
+    def _req(self, method, path, body=None, timeout=60, retry_503=True, raw=False, retry_429=True):
         data = json.dumps(body).encode() if body is not None else None
         for attempt in range(6):
             r = urllib.request.Request(self.t.api + path, data=data, method=method,
@@ -144,7 +148,7 @@ class Ctx:
             except Exception as e:  # noqa: BLE001 — connection failures are results too
                 payload, code = json.dumps({"error": str(e)[:200]}).encode(), 0
             ms = (time.perf_counter() - t0) * 1000.0
-            if code in (429, 503) and retry_503 and attempt < 5:
+            if ((code == 429 and retry_429) or (code == 503 and retry_503)) and attempt < 5:
                 pause = min(10.0, 1.5 * (attempt + 1))
                 if code == 429:
                     _tls.backoff = getattr(_tls, "backoff", 0.0) + pause + ms / 1000.0
