@@ -24,5 +24,13 @@ esac
 python3 giga.py summary --in "$OUT" --json /var/lib/giga/summary.json >/dev/null 2>&1 \
   && cp /var/lib/giga/summary.json /var/lib/bench-suite/giga-summary.json.tmp \
   && mv /var/lib/bench-suite/giga-summary.json.tmp /var/lib/bench-suite/giga-summary.json
+# Scorecard + diff against earlier results + the flaky list (report-<target>.json, served on :8080).
+# The bench flaky list is the release gate's quarantine (rate.py giga_flaky); its history includes
+# the BASELINE arms of ratings (giga-*-A.jsonl), never a candidate arm.
+EXTRA=""; [ "$T" = bench ] && EXTRA="/var/lib/bench-suite/giga-*-A.jsonl"
+python3 giga.py report --in "$OUT" $EXTRA --target "$T" --json "/var/lib/giga/report-$T.json" \
+  --flaky-out "/var/lib/giga/flaky-$T.json" > "/var/lib/giga/report-$T.txt" 2>&1
+cp "/var/lib/giga/report-$T.json" "/var/lib/bench-suite/giga-report-$T.json.tmp" 2>/dev/null \
+  && mv "/var/lib/bench-suite/giga-report-$T.json.tmp" "/var/lib/bench-suite/giga-report-$T.json"
 [ "$T" = prod ] && python3 /opt/giga/alert.py "$OUT" || true
 exit $rc

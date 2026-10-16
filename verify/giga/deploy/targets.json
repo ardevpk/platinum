@@ -1,0 +1,89 @@
+{
+ "bench": {
+  "api": "http://127.0.0.1:3000",
+  "key_file": "/root/bench-api-key",
+  "allow": [
+   "light",
+   "heavy",
+   "destructive"
+  ],
+  "template": "kortix-twin",
+  "shape": [
+   2,
+   4096,
+   20
+  ],
+  "budget_sandboxes": 200,
+  "meta": {
+   "twin_host": "ubuntu@195.154.103.247 /root/.ssh/bench_twin_ed25519",
+   "twin_key": "",
+   "lock": "/run/bench-twin.lock",
+   "webhook_receiver": {
+    "url": "http://78.232.61.137",
+    "ports": [
+     80,
+     443
+    ]
+   },
+   "samples": 3,
+   "min_shape": [
+    4,
+    8192,
+    20
+   ],
+   "host_ssh": {
+    "host": "ubuntu@195.154.103.247",
+    "key": "/root/.ssh/bench_twin_ed25519"
+   }
+  }
+ },
+ "prod": {
+  "api": "https://api.platinum.dev",
+  "key_file": "/etc/giga/prod.key",
+  "allow": [
+   "light"
+  ],
+  "template": "pt-base",
+  "shape": [
+   1,
+   1024,
+   10
+  ],
+  "budget_sandboxes": 4,
+  "meta": {
+   "org": "Vukasin Kubet's Workspace (Kortix-owned)",
+   "key_id": "key_01M52CN49DGK7QRCM5YD42MSZZ",
+   "tag": "giga_run"
+  }
+ },
+ "dev": {
+  "api": "https://api-dev.platinum.dev",
+  "key_file": "/etc/giga/dev.key",
+  "allow": [
+   "light",
+   "heavy"
+  ],
+  "template": "pt-base",
+  "shape": [
+   1,
+   1024,
+   10
+  ],
+  "budget_sandboxes": 60,
+  "meta": {
+   "org": "Vukasin org on Dev (giga-eval-dev key)",
+   "fleet": "2 dev hosts",
+   "other_key_file": "/etc/giga/dev-orgb.key",
+   "proc_template": "pt-celld",
+   "atomic_template": "grow-alpine",
+   "net_template": "pt-celld",
+   "webhook_receiver": {
+    "url": "http://78.232.61.137",
+    "ports": [
+     80,
+     443
+    ]
+   }
+  }
+ }
+}

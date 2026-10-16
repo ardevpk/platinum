@@ -1,0 +1,9 @@
+[Unit]
+Description=giga eval: per-deploy regression run on Dev (only when Dev's deployed version changed)
+After=network-online.target
+[Service]
+Type=oneshot
+# flock: never two at once. The run itself is capped at 60 min (devwatch --timeout), plus retries.
+ExecStart=/usr/bin/flock -n /run/giga-devwatch.lock /usr/bin/python3 /opt/giga/giga.py devwatch --target dev
+TimeoutStartSec=5400
+Nice=5

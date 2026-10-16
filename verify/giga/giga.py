@@ -5,6 +5,9 @@
   python3 verify/giga/giga.py run --target bench [--only correctness|perf] [--category integrity,startkind] [--check id,...]
   python3 verify/giga/giga.py run --target prod --cost light --out /var/lib/giga/results.jsonl
   python3 verify/giga/giga.py summary --in results.jsonl [--json summary.json]
+  python3 verify/giga/giga.py report --in results.jsonl --target dev [--run R] [--json f] [--flaky-out f]
+  python3 verify/giga/giga.py devwatch --target dev      (per-deploy regression run; giga-devwatch.timer)
+  python3 verify/giga/giga.py targets-check              (live targets.json vs deploy/targets.json)
 
 Every check is in checks_*.py (see core.py for the contract). A run writes one
 JSON line per check (status pass|fail|skip|error, timings, metrics) plus a run
@@ -57,7 +60,9 @@ def cmd_run(a):
     run_id = time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + "-" + uuid.uuid4().hex[:6]
     out = open(a.out, "a") if a.out else None
     header = {"run": run_id, "target": target.name, "header": True, "checks": [c.id for c in checks],
-              "ts": time.time(), "host": os.uname().nodename}
+              "ts": time.time(), "host": os.uname().nodename, "sha": a.sha or target_version(target)}
+    if a.rerun_of:
+        header["rerun_of"] = a.rerun_of
     if out:
         out.write(json.dumps(header) + "\n")
         out.flush()
@@ -194,6 +199,181 @@ def cmd_coverage(a):
         json.dump(out, open(a.json, "w"), indent=1)
 
 
+def target_version(target, reads=1):
+    """The deployed source version the target's API reports at GET / ("git:<sha12>"), or None.
+    reads > 1 asks that many times and answers only when all agree (a blue-green swap in flight)."""
+    import urllib.request
+    seen = set()
+    for _ in range(reads):
+        try:
+            req = urllib.request.Request(target.api + "/", headers={"User-Agent": "giga-eval/1"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                body = json.loads(r.read() or b"{}")
+            seen.add(body.get("sourceVersion") or body.get("version"))
+        except Exception:  # noqa: BLE001 — an unreachable target has no version
+            seen.add(None)
+        if reads > 1:
+            time.sleep(2)
+    return seen.pop() if len(seen) == 1 else None
+
+
+def _ops(src):
+    try:
+        return operations(load_openapi(src), ("internal", "admin"))  # the public surface, as `coverage` counts it
+    except Exception as e:  # noqa: BLE001 — coverage is optional in a report
+        print(f"(no coverage: {e})", file=sys.stderr)
+        return None
+
+
+def cmd_report(a):
+    """Scorecard of one run of a target, its diff against earlier results, and the flaky list."""
+    import report
+    runs = report.runs_of(report.load_rows(a.inp), a.target)
+    if not runs:
+        print(f"no runs of {a.target} in {a.inp}")
+        return 2
+    ids = [r for r, _ in runs]
+    rid = a.run or ids[-1]
+    if rid not in ids:
+        print(f"run {rid} not found; latest runs: {ids[-5:]}")
+        return 2
+    fl = report.flaky(runs, upto=rid)
+    d = report.diff(runs, rid, fl)
+    card = report.scorecard(rid, dict(runs)[rid], _ops(a.openapi) if a.openapi else None)
+    print(report.text(card, d, fl))
+    if a.json:
+        _write_json(a.json, {"ts": time.time(), "scorecard": card, "diff": d, "flaky": fl})
+    if a.flaky_out:
+        _write_json(a.flaky_out, {"ts": time.time(), "target": a.target, "window": report.FLAKY_WINDOW,
+                                  "min_flips": report.FLAKY_FLIPS, "checks": report.flaky(runs)})
+    return 1 if d["regression"] else 0
+
+
+def _write_json(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(obj, fh, indent=1)
+    os.replace(tmp, path)
+
+
+def cmd_targets_check(a):
+    """Drift between the live targets.json and the committed deploy/targets.json (no secrets in either)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    live_p = a.live or os.environ.get("GIGA_TARGETS", os.path.join(here, "targets.json"))
+    committed_p = a.committed or os.path.join(here, "deploy", "targets.json")
+    live, committed = json.load(open(live_p)), json.load(open(committed_p))
+    drift = []
+
+    def walk(x, y, path):
+        if isinstance(x, dict) and isinstance(y, dict):
+            for k in sorted(set(x) | set(y)):
+                if k not in y:
+                    drift.append(f"{path}{k}: only live = {json.dumps(x[k])[:120]}")
+                elif k not in x:
+                    drift.append(f"{path}{k}: only committed = {json.dumps(y[k])[:120]}")
+                else:
+                    walk(x[k], y[k], f"{path}{k}.")
+        elif x != y:
+            drift.append(f"{path[:-1]}: live {json.dumps(x)[:80]} != committed {json.dumps(y)[:80]}")
+    walk(live, committed, "")
+    print(f"targets drift {live_p} vs {committed_p}: " + ("none" if not drift else f"{len(drift)}"))
+    for line in drift:
+        print("  " + line)
+    return 1 if drift else 0
+
+
+def cmd_version(a):
+    v = target_version(core.Target.load(a.target), reads=3)
+    print(v or "")
+    return 0 if v else 1
+
+
+DEVWATCH_STATE = "/var/lib/giga/dev-watch.state.json"
+DEVWATCH_OUT = "/var/lib/giga/dev-regressions.json"
+SERVE_DIR = "/var/lib/bench-suite"  # bench-suite-http serves it on :8080 (the panel and `pae status` read there)
+REPO = "kortix-ai/platinum"
+
+
+def cmd_devwatch(a):
+    """One pass of the per-deploy regression run: when the target's deployed version changed since the
+    last pass, run the eval, retry what newly failed once, diff against the previous version's results,
+    publish dev-regressions.json and alert on confirmed (non-flaky) regressions. Run under flock."""
+    import subprocess
+    import report
+    target = core.Target.load(a.target)
+    sha = target_version(target, reads=3)
+    state = json.load(open(a.state)) if os.path.exists(a.state) else {}
+    if not sha:
+        print(f"{a.target}: no stable version at {target.api}/ — nothing to do")
+        return 0
+    if state.get("sha") == sha and not a.force:
+        return 0
+    me = os.path.abspath(__file__)
+    log = open(a.log, "a")
+    log.write(f"\n==== {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())} {a.target} {state.get('sha')} -> {sha}\n")
+    log.flush()
+    timed_out = False
+    try:
+        subprocess.run([sys.executable, "-u", me, "run", "--target", a.target, "--cost", a.cost, "--sha", sha,
+                        "--out", a.out], stdout=log, stderr=subprocess.STDOUT, timeout=a.timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+    runs = report.runs_of(report.load_rows([a.out]), a.target)
+    mine = [rid for rid, e in runs if (e["header"] or {}).get("sha") == sha]
+    if not mine:
+        print(f"{a.target} {sha}: the run produced no results (see {a.log})")
+        return 1
+    rid = mine[-1]
+    d = report.diff(runs, rid)
+    redo = [i["check"] for i in d["regression"]] + [i["check"] for i in d["new_failing"]]
+    redo = redo[:a.max_retry]
+    if redo:  # a failure that passes on an immediate retry is a flake, not a regression
+        try:
+            subprocess.run([sys.executable, "-u", me, "run", "--target", a.target, "--cost", a.cost, "--sha", sha,
+                            "--check", ",".join(redo), "--rerun-of", rid, "--out", a.out],
+                           stdout=log, stderr=subprocess.STDOUT, timeout=1200)
+        except subprocess.TimeoutExpired:
+            pass
+        runs = report.runs_of(report.load_rows([a.out]), a.target)
+    fl = report.flaky(runs, upto=rid)
+    d = report.diff(runs, rid, fl)
+    card = report.scorecard(rid, dict(runs)[rid], _ops(a.openapi) if a.openapi else None)
+    card["timed_out"] = card.get("timed_out") or timed_out
+    sha_from = state.get("sha")
+    short = lambda v: (v or "").replace("git:", "")
+    res = {"ts": time.time(), "target": a.target, "sha_from": sha_from, "sha_to": sha, "run": rid,
+           "against": d["against"],
+           "compare": f"https://github.com/{REPO}/compare/{short(sha_from)}...{short(sha)}" if sha_from else None,
+           "newly_failing": d["regression"], "newly_passing": d["fixed"], "flaky": d["flaky"],
+           "new_failing": d["new_failing"], "known": d["known"], "drift": d["drift"],
+           "flaky_checks": fl, "scorecard": card}
+    _write_json(a.result, res)
+    with open(os.path.splitext(a.result)[0] + ".jsonl", "a") as fh:
+        fh.write(json.dumps({k: v for k, v in res.items() if k != "scorecard"} | {"counts": card["counts"]}) + "\n")
+    try:
+        _write_json(os.path.join(SERVE_DIR, "giga-" + os.path.basename(a.result)), res)
+    except OSError:
+        pass
+    print(report.text(card, d, fl))
+    if d["regression"] and not a.no_alert:
+        sys.path[:0] = [os.path.dirname(me), os.path.join(os.path.dirname(me), "deploy")]
+        import alert
+        rng = f"{short(sha_from)[:9] or '?'}..{short(sha)[:9]}"
+        for i in d["regression"]:
+            try:
+                code = alert.send(f"giga-eval: {i['check']} regressed on {a.target} {rng}",
+                                  tags={"alertKey": f"giga.{a.target}.{i['check']}", "severity": "warning",
+                                        "target": a.target},
+                                  extra={"detail": i["detail"], "retry": i.get("retry"), "run": rid,
+                                         "compare": res["compare"]})
+                print(f"alerted {i['check']} (HTTP {code})")
+            except Exception as e:  # noqa: BLE001
+                print(f"alert for {i['check']} FAILED: {e}")
+    state = {"sha": sha, "run": rid, "ts": time.time(), "regressions": len(d["regression"])}
+    _write_json(a.state, state)
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -206,6 +386,32 @@ def main():
     r.add_argument("--cost", help="comma list; default = what the target allows")
     r.add_argument("--parallel", type=int, default=4)
     r.add_argument("--out")
+    r.add_argument("--sha", help="record this as the target's version instead of reading GET /")
+    r.add_argument("--rerun-of", help="this run retries checks of an earlier run (report folds it in)")
+    rp = sub.add_parser("report")
+    rp.add_argument("--in", dest="inp", nargs="+", required=True, help="result files or globs")
+    rp.add_argument("--target", required=True)
+    rp.add_argument("--run", help="default: the latest run of the target")
+    rp.add_argument("--openapi", default="/var/lib/giga/openapi-prod.json", help="for API coverage; '' to skip")
+    rp.add_argument("--json")
+    rp.add_argument("--flaky-out", help="write the target's flaky list (the release gate reads it)")
+    tc = sub.add_parser("targets-check")
+    tc.add_argument("--live")
+    tc.add_argument("--committed")
+    vv = sub.add_parser("version")
+    vv.add_argument("--target", required=True)
+    dw = sub.add_parser("devwatch")
+    dw.add_argument("--target", default="dev")
+    dw.add_argument("--cost", default="light,heavy")
+    dw.add_argument("--out", default="/var/lib/giga/dev.jsonl")
+    dw.add_argument("--state", default=DEVWATCH_STATE)
+    dw.add_argument("--result", default=DEVWATCH_OUT)
+    dw.add_argument("--log", default="/var/lib/giga/dev-watch.log")
+    dw.add_argument("--openapi", default="/var/lib/giga/openapi-prod.json")
+    dw.add_argument("--timeout", type=int, default=3600, help="wall cap of the run, seconds")
+    dw.add_argument("--max-retry", type=int, default=30)
+    dw.add_argument("--force", action="store_true", help="run even if the version did not change")
+    dw.add_argument("--no-alert", action="store_true")
     cv = sub.add_parser("coverage")
     cv.add_argument("--openapi", default="https://api.platinum.dev/openapi.json")
     cv.add_argument("--in", dest="inp", required=True)
@@ -225,6 +431,14 @@ def main():
         return cmd_run(a)
     if a.cmd == "coverage":
         return cmd_coverage(a)
+    if a.cmd == "report":
+        return cmd_report(a)
+    if a.cmd == "targets-check":
+        return cmd_targets_check(a)
+    if a.cmd == "version":
+        return cmd_version(a)
+    if a.cmd == "devwatch":
+        return cmd_devwatch(a)
     return cmd_summary(a)
 
 
