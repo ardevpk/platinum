@@ -53,6 +53,8 @@ def load_target(ctx):
     host = urllib.parse.urlparse(ctx.t.api).hostname or ""
     if ctx.t.name.startswith("prod") or host == "api.platinum.dev" or (host.startswith("api.") and host.endswith(".platinum.dev")):
         raise Skip("never on prod")
+    if os.environ.get("GIGA_LOAD") != "1":
+        raise Skip("opt-in: GIGA_LOAD=1 (the load run sets it); the scheduled full runs must not soak, churn or inject faults")
     if "destructive" not in ctx.t.allow or not hosts_of(ctx):
         raise Skip(f"{ctx.t.name} has real users or no host access: this load runs on the bench twin or the load lane")
 
