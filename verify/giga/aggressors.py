@@ -40,8 +40,12 @@ def _tpl(c):
 
 
 def mk(c, template=None, shape=None, tag="aggressor", wait=True):
-    """POST a box (wait=True) in this org; (sid, code, why). A 429/503 is a shed, not an error."""
+    """POST a box (wait=True) in this org; (sid, code, why). A 429/503 is a shed, not an error.
+    A box of the target's own template is clamped to its meta.min_shape."""
     cpu, ram, disk = shape or _shape(c)
+    lo = c.t.meta.get("min_shape")
+    if lo and (template or _tpl(c)) == c.t.template:
+        cpu, ram, disk = max(cpu, lo[0]), max(ram, lo[1]), max(disk, lo[2])
     body = {"template": template or _tpl(c), "cpu": cpu, "ram_mb": ram, "disk_gb": disk,
             "metadata": {"giga_run": c.run_id, "giga_aggressor": tag}}
     if wait:
