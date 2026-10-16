@@ -537,6 +537,104 @@ Each scenario lists:
 - **Known before the first run:** deleted boxes keep their S3 snapshot objects. On bench, 6 boxes deleted 30 min–6 h earlier still own 4–16 objects each under `cas/vms/<sid>/`. Expect the reclaim guardrail to FAIL until something deletes them (giga-findings.md).
 - **Run plan:** `deploy/time-plan.sh` runs L3, L16, L17 and L18 twice each. It uses the lane when targets.json has one; otherwise twin windows of ≤30 min behind the release gates. Started on the bench CP as `giga-time-plan` on 2026-10-16 at 19:22 UTC.
 
+### F. More scenarios (spec)
+
+**L21 `continuity.matrix`, workflows under load**
+- **Why:** a user doesn't care about throughput; they care whether *their* terminal, preview or job keeps working while others load the platform.
+- **What:** every real workflow runs as a victim while every scenario above runs as an aggressor. The full spec, grades and contract are in [CONTINUITY.md](CONTINUITY.md).
+- **Pass:** the contract in CONTINUITY.md: no state loss anywhere, and W5, W6 and W7 stay ✓ through a CP deploy.
+
+**L22 `load.host_upgrade_roll`**
+- **Why:** `deploy-hosts` restarts the host-agent and swaps binaries (and CH, `ch=patched`) on live hosts. Running VMs must not notice.
+- **Load:** run L3 at 1×, then roll the host-agent (and CH) on the host(s) mid-run, the way deploy-hosts does.
+- **Measure:**
+  - user-visible errors;
+  - running VMs' continuity (W5, W6 and W7 as probes);
+  - claims orphaned by the restart;
+  - time until the new agent serves.
+- **Pass:** 0 running VMs disturbed, 0 failed user requests beyond retryable codes, and nothing stuck after 2 min.
+
+**L23 `load.density`**
+- **Why:** the host-agent heartbeat has taken 17 s to build under the VM-list lock (`vmsMu`), and reconcile cost grows with the box count.
+- **Load:** 300 stopped and 60 idle running boxes per host (lane), then the L3 mix on top.
+- **Measure:**
+  - heartbeat build time and gap;
+  - reconcile duration;
+  - host-agent CPU and RSS;
+  - CP-side per-host query cost;
+  - op latency vs the same mix at low density.
+- **Pass:** heartbeat build under 1 s; op p99 ≤ 1.3× low density.
+
+**L24 `load.long_connections`**
+- **Why:** previews hold WebSockets and SSE for hours, through the edge and Caddy.
+- **Load:** 2,000 concurrent WebSockets plus 500 SSE streams across 20 boxes for 30 min, with 5% reconnect churn.
+- **Measure:**
+  - drops;
+  - message latency p99;
+  - edge and Caddy memory and FDs;
+  - new-connection TTFB during the hold.
+- **Pass:** 0 unexpected drops; edge memory bounded; new-connection TTFB ≤ 1.5× baseline.
+
+**L25 `load.thundering_herd`**
+- **Why:** after a CP restart or a network blip, every host-agent reconnects and every SDK retries at once. The h2 wedge (#1474) was a reconnect bug.
+- **Load:** cut the CP for 20 s while L3 runs with SDK-like retry clients (exponential backoff, jitter), then restore.
+- **Measure:**
+  - time to full service;
+  - peak CP event-loop lag;
+  - DB pool saturation;
+  - shed counts;
+  - reconnects per host.
+- **Pass:** full service within 30 s of restore; no host stays disconnected; no retry storm that keeps the CP saturated.
+
+**L26 `load.s3_saturation`**
+- **Why:** remote resumes (88% of prod starts) and stop snapshot uploads share the hosts' S3 bandwidth, and the Scaleway S3 GET-0-bytes lost object (2026-10-15) shows S3 can misbehave.
+- **Load:** L5 remote resume storm and L6 stop storm at the same time on all hosts.
+- **Measure:**
+  - fetch and upload MB/s per host;
+  - resume TTFC tail;
+  - publish time;
+  - S3 error and retry counts;
+  - integrity of every resumed box.
+- **Pass:** 0 state losses; remote resume p99 ≤ 3× solo; every snapshot published within 10 min.
+
+**L27 `load.fragmentation`**
+- **Why:** mixed shapes fragment hosts. A 16 GB create can be refused although the fleet has 40 GB free, in 4 GB holes.
+- **Load:** fill hosts with random shapes (1–8 vCPU, 1–16 GB), delete a random half, then ask for large shapes.
+- **Measure:**
+  - large-shape refusal rate vs total free capacity;
+  - `/v1/capacity` truthfulness (does `maxOneHost` match what is admitted?);
+  - placement spread.
+- **Pass:** `/v1/capacity` predicts admission exactly (#1623). A refusal says *why* (`ram_allocation_limit`, …) with the largest shape that would fit.
+
+**L28 `load.drain_under_load`**
+- **Why:** hosts are cordoned for kernel upgrades (the 6.8.0-124 plan) and host recovery while users keep creating and resuming.
+- **Load:** run L3, then cordon a host and drain it (relocate its stopped boxes) mid-run.
+- **Measure:**
+  - creates or resumes placed on the cordoned host (must be 0);
+  - relocation time per box;
+  - resumes of relocated boxes (state kept);
+  - user errors.
+- **Pass:** 0 placements on the cordoned host; 0 state loss; drain completes; no user error beyond retryable codes.
+
+**L29 `load.autostop_wake_cycles`**
+- **Why:** agent boxes idle and wake all day. Every wake is a resume, and every idle is a stop snapshot.
+- **Load:** 100 boxes with a 1-min autostop, woken by preview requests on a random 2–5 min cycle, for 1 h.
+- **Measure:**
+  - wake latency p50/p99;
+  - failed wakes;
+  - process survival across wakes;
+  - snapshot count and disk churn.
+- **Pass:** 0 failed wakes; 0 lost processes; wake p99 ≤ 2× solo.
+
+**L30 `load.clock_and_timers`**
+- **Why:** guest clocks froze on resume and drifted 14 ppm before #1439. Timers and cron in guests must survive stop and resume.
+- **Load:** 50 boxes running cron-like timers, through repeated stop/resume cycles and memory pressure.
+- **Measure:**
+  - clock skew after every resume;
+  - missed or doubled timer firings;
+  - monotonic clock jumps.
+- **Pass:** skew under 1 s after every resume; no doubled firing; no backwards monotonic jump.
+
 ## 4. Which scenarios gate what
 
 | gate | scenarios | how |
@@ -545,7 +643,9 @@ Each scenario lists:
 | **nightly, twin** | L1–L7, L11, L13, L14, L15, L19, L20 | report + diff vs the last 5 nights; a guardrail break pages |
 | **nightly, load lane** | L3 (open loop, 8 orgs), L8, L9, L10, L12, L17 (one fault per night, rotating), L18 | same |
 | **weekly, load lane** | L16 24 h soak | same |
-| **after every Dev deploy** (devwatch) | small versions: L2 with 8, L5 with 4, L8 with 2 orgs | regression diff vs the previous deploy |
+| **after every Dev deploy** (devwatch) | small versions: L2 with 8, L5 with 4, L8 with 2 orgs; the reduced continuity matrix (CONTINUITY.md) | regression diff vs the previous deploy |
+| **release gate, continuity** | W1, W5, W6, W7 and W8 × C1, C2, C3 and C6 on the twin (CONTINUITY.md) | a candidate that turns a ✓/~ cell into ✗ FAILs |
+| **nightly, load lane, continuity** | the full matrix, rotating columns so every cell runs ≥3× a week; L22–L30 | report + diff; any ✗ pages; a state-loss ✗ is SEVERITY-1 |
 
 ## 5. Output
 
