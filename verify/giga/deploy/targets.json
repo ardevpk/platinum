@@ -43,7 +43,19 @@
     "host": "ubuntu@195.154.103.247",
     "key": "/root/.ssh/bench_twin_ed25519"
    },
-   "other_key_file": "/etc/giga/bench-orgb.key"
+   "other_key_file": "/etc/giga/bench-orgb.key",
+   "org_key_files": [
+    "/etc/giga/bench-org-01.key",
+    "/etc/giga/bench-org-02.key",
+    "/etc/giga/bench-org-03.key",
+    "/etc/giga/bench-org-04.key",
+    "/etc/giga/bench-org-05.key",
+    "/etc/giga/bench-org-06.key",
+    "/etc/giga/bench-org-07.key",
+    "/etc/giga/bench-org-08.key",
+    "/etc/giga/bench-org-09.key",
+    "/etc/giga/bench-org-10.key"
+   ]
   }
  },
  "prod": {
