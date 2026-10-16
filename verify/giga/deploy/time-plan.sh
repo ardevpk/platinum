@@ -64,7 +64,7 @@ for round in $(seq 1 "$ROUNDS"); do
     # SIGINT, not TERM: Python unwinds, so every fault's restore and the pool's cleanup run;
     # the dead-man timers on each machine restore anyway; then sweep whatever is left.
     env $(echo "$envs" | tr ';' ' ') $RUN "$label" --wait 60 -- sh -c \
-      "timeout -s INT -k 300 $CAP python3 -u giga.py run --target $TARGET --cost destructive --check $chk --parallel 1 --out $OUT; \
+      "cd /opt/giga && timeout -s INT -k 300 $CAP python3 -u giga.py run --target $TARGET --cost destructive --check $chk --parallel 1 --out $OUT; \
        python3 giga.py sweep --target $TARGET --older-min 0" >> "$LOG" 2>&1
     rc=$?
     log "done r$round $item rc=$rc"

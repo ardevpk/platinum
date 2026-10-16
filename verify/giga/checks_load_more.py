@@ -1123,10 +1123,10 @@ def autostop_wake_cycles(ctx):
 
 # ----------------------------------------------------------------------------- L30 clocks and timers
 
-TIMER = (r"setsid sh -c 'last=$(date +%s); while :; do now=$(date +%s); "
-         r"b=$((now / 10 * 10)); [ $b -gt $((last / 10 * 10)) ] && echo \"fire $b $(cut -d\" \" -f1 /proc/uptime)\" >> /root/giga-timer; "
-         r"last=$now; echo \"tick $(date +%s.%N) $(cut -d\" \" -f1 /proc/uptime)\" > /root/giga-tick; sleep 0.5; done' "
-         r"</dev/null >/dev/null 2>&1 &")
+TIMER = ("setsid sh -c 'last=$(date +%s); while :; do now=$(date +%s); read up rest < /proc/uptime; "
+         "b=$((now / 10 * 10)); [ $b -gt $((last / 10 * 10)) ] && echo \"fire $b $up\" >> /root/giga-timer; "
+         "last=$now; echo \"tick $(date +%s.%N) $up\" > /root/giga-tick; sleep 0.5; done' "
+         "</dev/null >/dev/null 2>&1 & ")
 
 
 @check("load.clock_and_timers", "load", kind="perf", cost="destructive")

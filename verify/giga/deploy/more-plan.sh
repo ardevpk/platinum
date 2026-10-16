@@ -28,7 +28,7 @@ run_item() {  # $1 = pass label, $2 = check, $3 = cap s, $4 = extra env
   while [ "$rc" = 75 ]; do
     log "run $1 $2"
     env $4 /usr/local/bin/lane-run "$label" --wait "$WAIT" -- sh -c \
-      "timeout -s INT -k 300 $3 python3 -u giga.py run --target lane --cost destructive --check $2 --parallel 1 --out $OUT; \
+      "cd /opt/giga && timeout -s INT -k 300 $3 python3 -u giga.py run --target lane --cost destructive --check $2 --parallel 1 --out $OUT; \
        python3 giga.py sweep --target lane --older-min 0" >> "$LOG" 2>&1
     rc=$?
     log "done $1 $2 rc=$rc"
