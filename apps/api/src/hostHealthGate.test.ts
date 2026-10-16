@@ -127,6 +127,11 @@ test('the measured RAM refuse gates NEW placement only, never the pinned-host pa
   const reserve = code.slice(code.indexOf('export async function reserveCapacity'), code.indexOf('export async function releaseCapacity'));
   expect(reserve).toMatch(/\(ram_total_mb - ram_allocated_mb\) >= \$\{req\.ramMb\}\s*\n\s*OR \$\{req\.newPlacement \? sql`FALSE`/);
   expect((reserve.match(/\$\{hostRamRefusePct\(\)\}/g) ?? []).length).toBe(1);
+  // residentStartFits is that same rule as a pure function, for /resume's
+  // "can the source take its own box back" decision. Same shape: the raw line
+  // first, the measured guard only on the overcommit alternative.
+  const fits = code.slice(code.indexOf('export function residentStartFits'), code.indexOf('\nexport ', code.indexOf('export function residentStartFits') + 1));
+  expect(fits).toMatch(/h\.ramTotalMb - h\.ramAllocatedMb >= box\.ramMb\s*\n\s*\|\| \(h\.ramTotalMb \* ramAllocRatio\(\) - h\.ramAllocatedMb >= box\.ramMb && memUsedPct < hostRamRefusePct\(\)\)/);
 });
 
 // Same contract as the load1 test below, for the memory key. This is the bug
