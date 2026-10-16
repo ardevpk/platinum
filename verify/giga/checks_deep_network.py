@@ -599,10 +599,6 @@ def expose_errors(ctx):
                        ({"port": 8080, "direct": True}, "direct on http"), ({"port": 8080, "proxy_protocol": True}, "proxy_protocol on http"),
                        ({"port": 8080, "ttl_seconds": 0}, "ttl 0"), ({"port": 8080, "ttl_seconds": 31536001}, "ttl > 1 year")):
         _contract_4xx(ctx, "POST", f"{base}/expose", body, 400, f"expose {what}", bad)
-    for port in ("abc", "99999", "-1"):
-        code, b, _ = ctx.req("DELETE", f"{base}/expose/{port}", retry_503=False)
-        if not (400 <= code < 500):
-            bad.append(f"DELETE /expose/{port} -> {code} (wanted 4xx): {str(b)[:100]}")
     for body, what in (({"token": "short"}, "short token"), ({"token": "notatoken12345"}, "no dot"),
                        ({"token": "abcdefgh.ijkl"}, "undecodable payload"), ({}, "no token")):
         _contract_4xx(ctx, "POST", f"{base}/expose/revoke", body, 400, f"revoke {what}", bad)
@@ -633,6 +629,26 @@ def expose_errors(ctx):
         bad.append(f"create naming `exposed_ports` (the read-back field) -> {code} (wanted 400)")
     if bad:
         raise Fail(f"{len(bad)} contract violations: " + " | ".join(bad))
+
+
+@check("network.port_param_validation", "network")
+def port_param_validation(ctx):
+    """A port in the URL path is validated like the body's: DELETE /expose/:port and Daytona's
+    /ports/:port/preview-url answer a non-numeric or out-of-range port with a 4xx, never a 500 or
+    a 200 that writes a revocation for port 99999 (toolbox /port/:port/in-use already does)."""
+    sid, _ = _new(ctx)
+    bad = []
+    for port in ("abc", "99999", "-1", "0"):
+        code, b, _ = ctx.req("DELETE", f"/v1/sandboxes/{sid}/expose/{port}", retry_503=False)
+        if not (400 <= code < 500):
+            bad.append(f"DELETE /expose/{port} -> {code}: {str(b)[:90]}")
+    for pre in DAYTONA:
+        for port in ("abc", "70000"):
+            code, b, _ = ctx.req("GET", f"{pre}/{sid}/ports/{port}/preview-url", retry_503=False)
+            if not (400 <= code < 500):
+                bad.append(f"{pre} preview-url port {port} -> {code}: {str(b)[:90]}")
+    if bad:
+        raise Fail(f"{len(bad)} unvalidated port params: " + " | ".join(bad))
 
 
 # ======================================================================= tokens
@@ -1468,9 +1484,6 @@ def daytona_ports(ctx):
         code, b, _ = ctx.req("GET", f"{pre}/{sid}/toolbox-proxy-url")
         if code != 200 or not str((b or {}).get("url", "")).startswith("http"):
             bad.append(f"{pre} toolbox-proxy-url -> {code}: {str(b)[:120]}")
-        code, b, _ = ctx.req("GET", f"{pre}/{sid}/ports/abc/preview-url", retry_503=False)
-        if not (400 <= code < 500):
-            bad.append(f"{pre} preview-url port abc -> {code}: {str(b)[:100]}")
     for pre in TOOLBOX:
         code, b, _ = ctx.req("GET", f"{pre}/{sid}/port")
         if code != 200 or 8180 not in ((b or {}).get("ports") or []):

@@ -10,7 +10,11 @@ invites) legitimately show both; everything org-owned must not cross.
 """
 from __future__ import annotations
 
+import base64
 import json
+import os
+import socket
+import ssl
 import time
 import urllib.parse
 
@@ -45,12 +49,15 @@ class Probe:
         return code, b
 
     def verdict(self, what):
+        """Only a crossing fails an isolation check; a 5xx or odd status on a refusal is an
+        error-contract break (reported by the errors checks), kept here as a note."""
         self.ctx.metric("cross_org_attempts", self.n)
         self.ctx.metric("cross_org_allowed", len(self.sev1))
+        self.ctx.metric("cross_org_contract_breaks", len(self.other))
+        for o in self.other[:8]:
+            self.ctx.note(f"refused, but off-contract: {o}")
         if self.sev1:
             raise Fail(f"SEVERITY-1 isolation: org B was allowed {len(self.sev1)} of {self.n} {what}: " + "; ".join(self.sev1)[:1300])
-        if self.other:
-            raise Fail(f"org B refusals broke the contract on {len(self.other)} of {self.n} {what}: " + "; ".join(self.other)[:1200])
 
 
 def _delete_both(ctx, kb, path):
@@ -146,7 +153,83 @@ def sandbox_routes(ctx):
     c, sb, _ = ctx.req("GET", base)
     if isinstance(sb, dict) and (sb.get("metadata") or {}).get("giga_iso") != "a":
         P.sev1.append(f"A's metadata changed: {show(sb.get('metadata'), 100)}")
+    ws = ws_terminal(ctx, sid, kb)
+    ctx.metric("terminal_ws_org_b", ws["summary"])
+    if ws["leak"]:
+        P.sev1.append(f"org B's terminal WebSocket to A's sandbox ran a command ({ws['summary']})")
+    elif ws["status"] == 101 and ws["close"] not in (1008, 1011, None) and ws["frames"]:
+        P.other.append(f"terminal WS as org B: {ws['summary']}")
+    own = ws_terminal(ctx, sid, ctx.t.key, wait_s=10.0)
+    ctx.metric("terminal_ws_org_a", own["summary"])
+    if not own["leak"]:
+        ctx.note(f"positive control: A's own terminal WS did not echo the command ({own['summary']}); B's result is weaker evidence")
     P.verdict("per-sandbox requests")
+
+
+def ws_terminal(ctx, sid, key, wait_s=6.0):
+    """Open /v1/sandboxes/{sid}/terminal as a WebSocket with key, send a shell command,
+    and report {status, frames, close, leak}: leak means the command's output came back."""
+    u = urllib.parse.urlparse(ctx.t.api)
+    host, port = u.hostname, u.port or (443 if u.scheme == "https" else 80)
+    out = {"status": None, "frames": 0, "close": None, "leak": False, "summary": ""}
+    try:
+        raw = socket.create_connection((host, port), timeout=15)
+        s = ssl.create_default_context().wrap_socket(raw, server_hostname=host) if u.scheme == "https" else raw
+        k = base64.b64encode(os.urandom(16)).decode()
+        s.sendall((f"GET /v1/sandboxes/{sid}/terminal HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\n"
+                   f"Connection: Upgrade\r\nSec-WebSocket-Key: {k}\r\nSec-WebSocket-Version: 13\r\n"
+                   f"Authorization: Bearer {key}\r\nUser-Agent: giga-eval/1\r\n\r\n").encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        out["status"] = int(head.split(b" ", 2)[1]) if head.startswith(b"HTTP/") else 0
+        ctx.calls.append(("GET", f"/v1/sandboxes/{sid}/terminal", out["status"]))
+        if out["status"] != 101:
+            out["summary"] = f"handshake {out['status']}"
+            return out
+        marker = f"giga_ws_{int(time.time()) % 100000}"
+        payload = f"echo {marker}_$((6*7))\n".encode()
+        mask = os.urandom(4)
+        frame = bytes([0x81, 0x80 | len(payload)]) + mask + bytes(c ^ mask[i % 4] for i, c in enumerate(payload))
+        try:
+            s.sendall(frame)
+        except OSError:
+            pass
+        s.settimeout(1.0)
+        data, end = rest, time.time() + wait_s
+        while time.time() < end and out["close"] is None:
+            try:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+            except (socket.timeout, ssl.SSLError):
+                pass
+            while len(data) >= 2:
+                op, ln, i = data[0] & 0x0F, data[1] & 0x7F, 2
+                if ln == 126:
+                    ln, i = int.from_bytes(data[2:4], "big"), 4
+                elif ln == 127:
+                    ln, i = int.from_bytes(data[2:10], "big"), 10
+                if len(data) < i + ln:
+                    break
+                body, data = data[i:i + ln], data[i + ln:]
+                if op == 8:
+                    out["close"] = int.from_bytes(body[:2], "big") if len(body) >= 2 else 1005
+                elif op in (1, 2):
+                    out["frames"] += 1
+                    if f"{marker}_42".encode() in body:
+                        out["leak"] = True
+        s.close()
+    except OSError as e:
+        out["summary"] = f"socket error {type(e).__name__}"
+        return out
+    out["summary"] = f"101, {out['frames']} data frames, close {out['close']}, command output {'SEEN' if out['leak'] else 'not seen'}"
+    return out
 
 
 @check("isolation.account_resources_cross_org", "isolation")
