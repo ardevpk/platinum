@@ -13,6 +13,7 @@ import { toNeutralState } from './state';
 import type { AuthCtx, NeutralCreateSpec, NeutralSandbox } from './types';
 import { actorTypeOf, auditRaw } from '../../audit';
 import { scopeAllows } from '../../scopes';
+import { displayTemplateName } from '../../defaultTemplate';
 
 const shortId = (fullId: string) => fullId.replace(/^sbx_/, '').toLowerCase();
 const candidateId = (id: string) => (id.startsWith('sbx_') ? id : 'sbx_' + id);
@@ -39,7 +40,7 @@ export function rowToNeutral(row: any): NeutralSandbox {
     id: shortId(id),
     fullId: candidateId(id),
     name: row.name ?? null,
-    template: row.templateName ?? row.template ?? null,
+    template: displayTemplateName(row.templateName ?? row.template ?? null),
     state: toNeutralState(row.state),
     cpu: row.cpu ?? null,
     ramMb: row.ramMb ?? row.ram_mb ?? null,
