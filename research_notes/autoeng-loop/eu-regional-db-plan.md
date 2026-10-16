@@ -120,3 +120,29 @@ Cutover window (writes frozen):
   - Scaleway PITR coverage;
   - a WAL-slot alert on PlanetScale;
   - the reverse replication stream for rollback.
+
+## Execution log (phases 0–2, no cutover)
+- 2026-10-16 phase 0: CI already runs api-int, db-migrations and the quality DB jobs on postgres:16 (prod is 18.6). Probe PR #1611 (`ci/pg17-probe`, ec77ec358) swaps every CI postgres:16 service for postgres:17. Gate: all Platinum checks green on 17.
+- Phase 0: #1611 was a draft, which the CI controller skips (no checks after 40 min). Marked ready; its title says do not merge.
+- **Phase 1 BLOCKED: no prod Scaleway API credential is reachable.**
+  - (a) The Production profile (`apps/api/.env.prod`) holds NO Scaleway API key, only S3 data-plane keys (`PT_S3_*`, `PT_VOLUME_S3_*`, `PT_JUICEFS_S3_*`).
+  - (b) The local `DOTENV_PRIVATE_KEY_PROD` in `.env.keys` and `apps/api/.env.keys` is stale: dotenvx returns WRONG_PRIVATE_KEY, most likely since the #1433 prod key rotation. Prod is not decryptable from this laptop, and dotenvx's error echoed a 7-character prefix of that stale key.
+  - (c) The only Scaleway API key, `SCW_*` in the dev profile, is scoped to the isolated bench project (7ac92d5e…). It was not used against prod.
+  - **Needed:** a Scaleway IAM API key for the PROD project with RelationalDatabasesFullAccess plus PrivateNetworksFullAccess (or VPCFullAccess), stored in the Production profile or Dotenv Armor, and a fresh `DOTENV_PRIVATE_KEY_PROD` (`dotenvx armor pull -f apps/api/.env.prod --team kortix`).
+- **Phase 2 groundwork done without the Paris DB:**
+  - **Regional tables:** 87 real tables, 6.7 GB on prod. Only `sandbox_idempotency_keys` has no primary key, so it needs a replica identity migration before publishing.
+  - **Prod publisher state:** `wal_level=logical`; slots are pt_us_east (12 MB) plus PlanetScale's 2 HA physical slots; **`max_slot_wal_keep_size=-1`** (unlimited).
+  - **WAL alert:** PR #1613 (`ops/alert-wal-slot-retention`, 31a4c5d8a). alert-cron pages on retained WAL (2/5 GB) and slot inactivity (10/60 min). It protects pt_us_east today.
+- **Phase 0 PASSED (postgres:17 compatibility).**
+  - **CI probe #1611 (`ci/pg17-probe`):** 27/27 Platinum checks green, api-int and both migration lanes included. The controller builds its service list from the PR head's workflows (`infra/ci/run.ts:146/227`), so they ran on postgres:17.
+  - **Direct check on local postgres:17.11:** both lanes pass. Drizzle is up to date; `migrations/*.sql` gives 0 failures and the re-run 0 failures (idempotent); the schema has 134 tables.
+  - **Version-sensitive int suites on 17:** regionHealth 2/2, alert-cron.regional 5/5, alert-cron-queries 46/46, liveDiskIndex 4/4, reconcilerLatestCmd 8/8, scheduler.resumeOvercommit 7/7, scheduler.placement 9/9.
+  - **No PG 17 incompatibility in our code.**
+- **Phase 2 kit** (`research_notes/autoeng-loop/eu-move/`):
+  - **Scripts:** `regional_tables.txt` (87), `01_publisher.sql`, `02_paris_setup.md`, `03_cutover.md`, `04_rollback.md`.
+  - **Tested on postgres:17 with all 87 tables:** `01_publisher.sql` refuses ("deploy #1615 first") while sandbox_idempotency_keys lacks a replica identity, then publishes 87 tables after #1615's migration.
+  - **Found:** creating the regional publication BEFORE #1615 would make every UPDATE/DELETE on that create-path table fail (reproduced: "cannot update table ... does not have a replica identity and publishes updates"). So the publication must NOT be created on prod until #1615 is deployed.
+  - **PR #1615** (`db/regional-replica-identity`, b6562c945): migration plus an int guard on every REGIONAL table.
+  - **Rollback design:** the reverse slot `pt_eu_regional_back` is created on Paris during the freeze, and Frankfurt subscribes with copy_data=false. Frankfurt stays a warm copy, so rollback is lossless.
+  - **Cutover env:** set per node in `/etc/platinum/node.env`, as us-east does, so the freeze window needs no redeploy.
+- **Phase 1 still BLOCKED** on the prod Scaleway API key (see above). Phase 2's live steps depend on the Paris DB, and the publisher step also on #1615 being deployed. Nothing was created on prod PlanetScale.
