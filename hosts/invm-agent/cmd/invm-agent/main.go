@@ -558,7 +558,7 @@ func handlePTY(c net.Conn, r req) {
 	if len(r.Cmd) > 0 {
 		cmd = exec.Command(r.Cmd[0], r.Cmd[1:]...)
 	} // caller-specified command overrides the default shell
-	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
+	cmd.Env = append(childEnv(os.Environ()), "TERM=xterm-256color")
 	ptmx, err := pty.Start(cmd)
 	if err != nil {
 		writeJSON(c, resp{OK: false, Error: err.Error()})
@@ -620,6 +620,7 @@ func doExec(args []string, timeoutMs int) resp {
 		timeoutMs = 30000
 	}
 	cmd := exec.Command(args[0], args[1:]...)
+	cmd.Env = childEnv(os.Environ())
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	outR, outW, e1 := os.Pipe()
