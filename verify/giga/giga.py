@@ -104,7 +104,7 @@ def _series(results, path):
             fh.write(json.dumps({"ts": round(r["ts"]), "run": r["run"], "target": r["target"], "label": r.get("label"),
                                  "check": r["check"], "category": r["category"], "kind": r["kind"],
                                  "status": r["status"], "wall_ms": r["wall_ms"], "sandboxes": r["sandboxes"],
-                                 "t": r["timings"]}) + "\n")
+                                 "t": r["timings"], "rate_limited": r.get("rate_limited")}) + "\n")
 
 
 def _pct(v, q):
