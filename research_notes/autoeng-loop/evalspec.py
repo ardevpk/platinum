@@ -249,6 +249,15 @@ def aa_pool(suite_rows, weights):
             "missing": missing}
 
 
+
+def _boot_median_diff(a, b, draws=2000, seed=7):
+    """95% bootstrap CI of median(a) - median(b), resampling each arm on its own."""
+    import random
+    rnd = random.Random(seed)
+    d = sorted(statistics.median(rnd.choices(a, k=len(a))) - statistics.median(rnd.choices(b, k=len(b)))
+               for _ in range(draws))
+    return d[int(0.025 * draws)], d[int(0.975 * draws) - 1]
+
 def score_hl(rows, profile="default", exam=EXAM_VERSION, suite_rows=None):
     w_all = EXAMS[exam]["weights"][profile]
     present = {r["scenario"] for r in rows}
@@ -325,38 +334,57 @@ def score_hl(rows, profile="default", exam=EXAM_VERSION, suite_rows=None):
             gates.append(f"{s}: {100 * (math.exp(th) - 1):+.1f}% slower, 95% CI [{100 * (per[s]['ci'][0] - 1):+.1f}, {100 * (per[s]['ci'][1] - 1):+.1f}]%")
     # Validity (exam-v4): the client must see what the host reports. A candidate
     # that moves work past its own timing lines claims a host improvement the
-    # client does not get. Per scenario: host improvement (baseline - candidate
-    # median, host-timed) vs client improvement (same, client-timed); INVALID when
-    # the host claims more than max(25 ms, half its own claim) the client never saw.
-    timing = {}
+    # client does not get. Per scenario, on the pooled samples of each arm:
+    #   host_impr   = median(A host) - median(B host)
+    #   client_impr = median(A client) - median(B client), with a 95% bootstrap CI
+    # INVALID only when the host claims a MATERIAL improvement (>= 25 ms) and the
+    # client's CI says it got less than half of it. A point comparison fired on
+    # noise: #1595 (2026-10-15 23:45) local resume, host 6 ms, client -171 ms with
+    # a ~600 ms client spread at n=8 (the previous run of the same binaries: -105 ms
+    # the other way), and voided a -58% resume_remote win the client saw in full.
+    # The other direction is a regression, not a validity problem: a client that is
+    # significantly slower (CI wholly above max(25 ms, 5%) of the baseline) is a
+    # FAIL gate even when the host's own timing did not move.
+    timing, unconfirmed = {}, []
     for s_ in w:
-        def med(arm, client):
-            return [statistics.median(r["client_samples"] if client else units_of(r)) for r in rows
-                    if r["scenario"] == s_ and r["arm"] == arm and r.get("client_samples") and units_of(r)]
-        hA, hB, cA, cB = med("A", False), med("B", False), med("A", True), med("B", True)
-        if hA and hB and cA and cB:
-            host_impr = statistics.mean(hA) - statistics.mean(hB)
-            client_impr = statistics.mean(cA) - statistics.mean(cB)
-            gap = host_impr - client_impr
-            timing[s_] = {"host_impr_ms": round(host_impr, 1), "client_impr_ms": round(client_impr, 1)}
-            if gap > max(25.0, 0.5 * abs(host_impr)):
-                return {"exam": exam, "profile": profile, "verdict": "INVALID", "gates": gates, "per_scenario": {},
-                        "invalid": [f"{s_}: the host reports {host_impr:.0f} ms better, the client sees {client_impr:.0f} ms "
-                                    f"(work moved past the host's own timing?)"], "timing": timing}
+        def pooled(arm, client):
+            out = []
+            for r in rows:
+                if r["scenario"] == s_ and r["arm"] == arm and r.get("client_samples") and units_of(r):
+                    out += list(r["client_samples"] if client else units_of(r))
+            return out
+        hA, hB, cA, cB = pooled("A", False), pooled("B", False), pooled("A", True), pooled("B", True)
+        if not (hA and hB and cA and cB):
+            continue
+        host_impr = statistics.median(hA) - statistics.median(hB)
+        client_impr = statistics.median(cA) - statistics.median(cB)
+        lo, hi = _boot_median_diff(cA, cB)
+        timing[s_] = {"host_impr_ms": round(host_impr, 1), "client_impr_ms": round(client_impr, 1),
+                      "client_impr_ci_ms": [round(lo, 1), round(hi, 1)]}
+        if host_impr >= 25.0 and hi < 0.5 * host_impr:
+            return {"exam": exam, "profile": profile, "verdict": "INVALID", "gates": gates, "per_scenario": {},
+                    "invalid": [f"{s_}: the host reports {host_impr:.0f} ms better, the client sees {client_impr:.0f} ms "
+                                f"(95% CI {lo:.0f}..{hi:.0f}): work moved past the host's own timing?"], "timing": timing}
+        if host_impr >= 25.0 and w[s_] >= 0.05 and lo <= 0:
+            unconfirmed.append(f"{s_}: host {host_impr:.0f} ms better, the client's 95% CI {lo:.0f}..{hi:.0f} ms does not confirm it yet")
+        tol = max(25.0, 0.05 * statistics.median(cA))
+        if hi < -tol:
+            gates.append(f"{s_}: the client sees {-client_impr:.0f} ms slower (95% CI {-hi:.0f}..{-lo:.0f} ms), "
+                         f"whatever the host's own timing says")
     win_score = EXAMS[exam].get("win_score", WIN_SCORE)
     if gates:
         verdict = "FAIL"
-    elif S_hi < 1 and S <= win_score:
+    elif S_hi < 1 and S <= win_score and not unconfirmed:
         verdict = "WIN"
     else:
-        verdict = "NEUTRAL"
+        verdict = "NEUTRAL"  # incl. a host-timed win the client has not confirmed: more pairs, never a WIN on host timing alone
     # What this rating could certify (80 % power, one-sided 5 %): the MDE above the bar.
     mde = 100 * ((1 - WIN_SCORE) + (NormalDist().inv_cdf(0.95) + NormalDist().inv_cdf(0.80)) * se)
     return {"exam": exam, "profile": profile, "verdict": verdict, "score": S, "log_score": L, "se": se,
             "pair_log_scores": [round(x, 6) for x in d], "sigma_pair": math.sqrt(var), "evalue": evalue(d, math.sqrt(var)),
             "speedup_pct": round(100 * (1 - S), 2), "ci_pct": [round(100 * (1 - S_hi), 2), round(100 * (1 - S_lo), 2)],
             "tail_speedup_pct": None, "certifies_pct": round(mde, 2), "pairs": n_p, "per_scenario": per, "gates": gates,
-            "scenarios_not_measured": dropped, "screening_only": screening, "timing": timing,
+            "scenarios_not_measured": dropped, "screening_only": screening, "timing": timing, "unconfirmed": unconfirmed,
             **_pws(exam, profile, per, S, S_lo, S_hi),
             "noise": {"pair_sd_pct": round(100 * math.sqrt(var), 3), "aa_sigma0_pct": round(100 * sigma0, 3), "aa_nu0": nu0,
                       "own_sd_pct": round(100 * math.sqrt(s_r2), 3) if n_p > 1 else None, "missing_from_aa": aa.get("missing", [])}}
