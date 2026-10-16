@@ -293,7 +293,7 @@ class Receiver:
         sid, _ = ctx.create()
         g.put_file(ctx, sid, "/root/giga_recv.py", RECEIVER.encode())
         out, _, _ = ctx.exec(sid, f"command -v python3 >/dev/null 2>&1 || {{ echo NOPY; exit 0; }}; "
-                                  f"setsid python3 /root/giga_recv.py {port} </dev/null >/tmp/giga-recv.out 2>&1 & sleep 1; echo READY",
+                                  f"setsid python3 /root/giga_recv.py {port} </dev/null >/tmp/giga-recv.out 2>&1 & {g.sh_wait_port(port)}; echo READY",
                              check_rc=False)
         if "NOPY" in out:
             raise Skip(f"template {ctx.t.template} has no python3 for the receiver")

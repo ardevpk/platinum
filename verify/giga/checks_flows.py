@@ -118,7 +118,7 @@ def edge_get(ctx, url, path="", want=None, timeout=60, what="edge", sid=None):
 
 def start_detached(ctx, sid, cmd, pidfile):
     """A long-lived process that survives the exec (exec kills its process group)."""
-    ctx.exec(sid, f"setsid sh -c 'echo $$ > {pidfile}; exec {cmd}' </dev/null >/tmp/giga-flow.log 2>&1 & sleep 0.5")
+    ctx.exec(sid, f"setsid sh -c 'echo $$ > {pidfile}; exec {cmd}' </dev/null >/tmp/giga-flow.log 2>&1 & {g.sh_wait_file(pidfile)}")
     pid = ctx.exec(sid, f"cat {pidfile}")[0].strip()
     if not pid.isdigit():
         raise Fail(f"detached process did not start ({cmd[:60]})")

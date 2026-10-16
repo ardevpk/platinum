@@ -732,7 +732,7 @@ def daytona_preview_token(ctx):
     as returned must serve the page."""
     sid = _dcreate(ctx)["id"]
     _upload_raw(ctx, sid, "/root/index.html", b"giga-preview-ok")
-    _dexec(ctx, sid, "cd /root && setsid python3 -m http.server 3000 --bind 0.0.0.0 </dev/null >/dev/null 2>&1 & sleep 1")
+    _dexec(ctx, sid, "cd /root && setsid python3 -m http.server 3000 --bind 0.0.0.0 </dev/null >/dev/null 2>&1 & " + gutil.sh_wait_port(3000))
     code, pv, _ = ctx.req("GET", f"{D}/sandbox/{sid}/ports/3000/preview-url")
     if code != 200 or not pv.get("url") or not pv.get("token"):
         raise Fail(f"preview-url -> HTTP {code}: {str(pv)[:160]}")
