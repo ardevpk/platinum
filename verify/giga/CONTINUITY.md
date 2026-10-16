@@ -90,17 +90,47 @@ What we promise, to be proven cell by cell.
 
 ## How it runs
 
-- `checks_continuity.py`:
-  - `continuity.matrix` runs a chosen subset of rows × columns, with ≥3 repetitions per cell.
-  - `continuity.cell` runs one cell (a row, a column, the placement) for debugging.
-- The victim and the aggressor start together. The aggressor warms up for 30 s, the victim then runs for the aggressor's duration, and both stop together.
-- The no-load baseline (C0) for every workflow is measured in the same window. Budgets compare against it, not against yesterday.
+- **Code:**
+  - `checks_continuity.py`: the victims, grading and the two checks.
+  - `aggressors.py`: one adapter per column, C1–C20, built on the LOAD.md scenario helpers.
+  - `loadkit.aggressor(col, ctx)`: runs an adapter's rounds in a background thread, in the target's *other* orgs (`meta.org_key_files`, else `meta.other_key_file`).
+- **Checks:**
+  - `continuity.matrix`: `GIGA_CONT_ROWS`, `GIGA_CONT_COLS` and `GIGA_CONT_REPS` pick the matrix. The default is the release subset: W1, W5, W6, W7, W8 × C1, C2, C3, C6, 3 reps.
+  - `continuity.cell`: `GIGA_CONT_CELL=W5:C2`, for debugging one cell.
+  - Both are opt-in (`GIGA_CONTINUITY=1`) and cost `heavy`.
+  - Intensity is `small` on Dev (≤6 aggressor boxes), `knee` on the twin and `large` on the lane (`GIGA_CONT_INTENSITY` overrides it).
+- **One column = one window:**
+  1. The continuous victims (W5, W6, W7) start their boxes and samplers, and W16 parks its stopped boxes.
+  2. The aggressor starts and warms up for 30 s (`GIGA_CONT_WARMUP_S`).
+  3. Each repetition runs the episodic rows one after another (W1, W8, …) and lasts at least `GIGA_CONT_SLICE_S`: 30 s on Dev, 60 s elsewhere. That time slice is the continuous rows' repetition.
+  4. The aggressor stops, W16 resumes its boxes, and everything is deleted.
+  5. C0 (no aggressor) always runs first in the same run, and every budget compares against it.
+- **Victims:**
+  - Episodic rows run the existing giga check as the workflow (`core.run_check`); its step timings are the steps.
+  - Row mapping:
+    - W1 `flow.agent_quick_session`
+    - W2 `flow.agent_coding_session`
+    - W3 `flow.ci_job`
+    - W4 `flow.data_job_200mb`
+    - W9 `flow.fork_fanout_5`
+    - W10 `snapshot.clone_from_snapshot`: a template from a snapshot is admin-only, so the user-facing snapshot→clone path stands in.
+    - W11 `flow.docker_in_sandbox`
+    - W12 `flow.long_lived_autostop_wake`
+    - W13 `volume.deep.mounts_rw_ro_two_sandboxes`
+    - W14 `secrets.binding_injects_on_egress`
+    - W15 `compat.e2b_py_sdk` + `compat.daytona_py_sdk`
+  - W8 is its own sequence: RAM sha, a live process and a ticking counter through 3 stop/resume cycles.
+  - Continuous rows sample every 100–500 ms:
+    - **W5:** PTY stdin → `E:<n>` echo over the process stream.
+    - **W6:** `GET /hello` through the edge from 4 workers (20 req/s), plus 4 WebSockets echoing every 500 ms.
+    - **W7:** numbered lines over the process stream, with reconnects resuming from the last offset.
+- **Grading noise floor:** a step is degraded only if it is over budget × its C0 median **and** more than `SLACK_MS` (150 ms) over it. A 40 ms step going to 70 ms is noise.
 - **Output:**
-  - one row per cell: grade, reasons, step timings (victim), gap histogram (continuous), the aggressor's achieved intensity, and host/CP telemetry;
-  - `giga.py report` renders the matrix;
-  - the per-deploy diff flags any cell that got worse.
-- **Where:**
-  - twin (*same host*);
-  - load lane (*same host* via pinning, and *fleet*);
-  - Dev for a reduced matrix after every deploy: W1, W5, W6, W7, W8 × C0, C1, C2, C6 and C16 when a deploy happens.
-- **Release gate:** a candidate that turns a ✓ or ~ cell into ✗ fails. The gated cells are W1, W5, W6, W7 and W8 × C1, C2, C3 and C6 on the twin.
+  - **Result row:** the check's row carries `metrics.continuity`: grades, reasons, C0 baselines, the aggressors' achieved intensity (rounds, ok/shed/errors), SEVERITY-1 items and a log. `metrics.continuity_text` is the rendered matrix.
+  - **Evidence:** per-repetition evidence (steps, gaps, latency distributions) goes to `$GIGA_LOAD_DIR/<run>/continuity.jsonl`.
+  - **Report and diff:** `giga.py report` renders the matrix. The diff lists `CONTINUITY WORSE` cells (✓→~, ✓→✗, ~→✗) against the latest earlier matrix of the same check and intensity.
+- **Schedule:**
+  - **After every Dev deploy:** devwatch runs the reduced matrix W1, W5, W6, W7, W8 × C0, C1, C2, C6 in the same run (`--continuity`). A cell that turns ✗ raises a Better Stack alert like a regressed check.
+  - **Twin:** `deploy/continuity-plan.sh` (unit `giga-continuity-plan`) runs one column per twin window (W1, W5, W6, W7, W8 × C1, C2, C3, C6, C14), following storm-plan's rules: release gates first, ≤30 min, no suite slot within 35 min.
+  - **Lane:** the fleet matrix (C1, C2, C3, C6, C7, C8, C14) runs once `lifecycle.create_exec_delete` passes on the lane.
+- **Release gate:** `rate.py` runs the release subset once per arm. Turning a ✓ or ~ cell into ✗, or any state loss on the candidate, fails the rating (`evalspec`: scenario `giga_continuity`). It is off until its twin wall time is measured: enable it with `GIGA_CONTINUITY_GATE=1` in `/etc/bench-suite.env`. The time budget is `GIGA_CONT_MIN` per arm, default 20.
