@@ -305,14 +305,13 @@ def host_journal(ctx, since, pattern, timeout=120):
 # ----------------------------------------------------------------------------- telemetry
 
 _HOST_LOOP = r"""
-dev=$(lsblk -no PKNAME "$(findmnt -no SOURCE /var/platinum/data 2>/dev/null || findmnt -no SOURCE /)" 2>/dev/null | head -1)
 while :; do
   printf 'T %s\n' "$(date +%s.%N)"
   head -1 /proc/stat
   grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree|Dirty|Writeback):' /proc/meminfo
   cat /proc/loadavg
-  awk -v d="$dev" '$3 ~ /^(nvme[0-9]+n[0-9]+|sd[a-z]+|vd[a-z]+|md[0-9]+)$/ {r+=$6; w+=$10; t+=$13; if ($3==d) {dr=$6; dw=$10; dt=$13}} END {print "disk", r+0, w+0, t+0, dr+0, dw+0, dt+0}' /proc/diskstats
-  df -B1 --output=used,size /var/platinum/data 2>/dev/null | tail -1 | awk '{print "df", $1, $2}'
+  awk '$3 ~ /^(nvme[0-9]+n[0-9]+|sd[a-z]+|vd[a-z]+)$/ {printf "dsk %s %d %d %d\n", $3, $6, $10, $13}' /proc/diskstats
+  sudo -n df -B1 --output=used,size /var/platinum/data 2>/dev/null | tail -1 | awk '{print "df", $1, $2}'
   grep -c ^processor /proc/cpuinfo | awk '{print "cpus", $1}'
   printf 'E\n'
   sleep %INTERVAL%
@@ -323,7 +322,7 @@ done
 class Telemetry:
     """Per-second samples while a scenario runs:
       host  CPU busy %, memory available / swap, loadavg, disk read/write MB/s and IO busy %
-            (the data disk and all disks), data-disk used bytes        (needs host access)
+            (all physical disks; busy = the busiest one), data-disk used bytes        (needs host access)
       cp    API process CPU %, RSS MB, open FDs, and /health latency as the event-loop lag
             proxy (the CP answers /health from the loop with no DB work)  (runner on the CP box)
       db    connections active / total (local postgres of the bench CP), every 5th sample
@@ -372,8 +371,8 @@ class Telemetry:
                 cur["cpu_total"], cur["cpu_busy"], cur["cpu_iowait"] = sum(v), sum(v) - v[3] - v[4], v[4]
             elif f[0].endswith(":") and len(f) >= 2:
                 cur[f[0][:-1].lower() + "_kb"] = int(f[1])
-            elif f[0] == "disk":
-                cur.update(dr=int(f[1]), dw=int(f[2]), dt=int(f[3]), ddr=int(f[4]), ddw=int(f[5]), ddt=int(f[6]))
+            elif f[0] == "dsk" and len(f) == 5:
+                cur.setdefault("dsk", {})[f[1]] = (int(f[2]), int(f[3]), int(f[4]))
             elif f[0] == "df" and len(f) == 3:
                 cur["df_used"], cur["df_size"] = int(f[1]), int(f[2])
             elif f[0] == "cpus":
@@ -391,10 +390,13 @@ class Telemetry:
                          "swap_used_mb": (cur.get("swaptotal_kb", 0) - cur.get("swapfree_kb", 0)) // 1024,
                          "dirty_mb": (cur.get("dirty_kb", 0) + cur.get("writeback_kb", 0)) // 1024,
                          "load1": cur.get("load1"), "cpus": cur.get("cpus")}
-                    if "dr" in cur and "dr" in prev:
-                        h.update(disk_r_mbs=round((cur["dr"] - prev["dr"]) * 512 / 1e6 / dt, 1),
-                                 disk_w_mbs=round((cur["dw"] - prev["dw"]) * 512 / 1e6 / dt, 1),
-                                 data_disk_busy_pct=round(min(100.0, (cur["ddt"] - prev["ddt"]) / 10.0 / dt), 1))
+                    if cur.get("dsk") and prev.get("dsk"):
+                        a, b = cur["dsk"], prev["dsk"]
+                        both = [d for d in a if d in b]
+                        h.update(disk_r_mbs=round(sum(a[d][0] - b[d][0] for d in both) * 512 / 1e6 / dt, 1),
+                                 disk_w_mbs=round(sum(a[d][1] - b[d][1] for d in both) * 512 / 1e6 / dt, 1),
+                                 # the busiest physical disk (the data disk is an md RAID over them)
+                                 disk_busy_pct=round(min(100.0, max([(a[d][2] - b[d][2]) / 10.0 / dt for d in both] or [0])), 1))
                     if "df_used" in cur:
                         h.update(data_disk_used_gb=round(cur["df_used"] / 1e9, 1),
                                  data_disk_used_pct=round(100.0 * cur["df_used"] / max(1, cur["df_size"]), 1))
