@@ -1,30 +1,12 @@
-# giga eval findings
+# giga eval: real platform bugs found by checks
 
-Real platform bugs found by the giga eval: check id, repro, evidence, and suspected cause.
+One entry per bug: the check that fails because of it, a repro, the evidence, and the suspected cause.
+A failing check stays in the catalog until the bug is fixed.
 
 ## network: dev's global pt-base boots every microVM with eth0 DOWN (2026-10-16, dev)
 
 - **Checks:** every network check on `--target dev`: `network.egress_https_and_dns`, `network.expose_public_reachable_and_unexpose`, and all `checks_deep_network.py` checks that touch the edge or egress.
 - **Repro:** create from `pt-base` on dev, then exec `cat /sys/class/net/eth0/operstate; ip addr show eth0`. The answer is `down` with no address and 0 packets, on both dev hosts. A preview URL gets `502 upstream unreachable: Failed to connect`, and the guest cannot resolve example.com.
-
-## SEVERITY-1 (isolation)
-
-None found so far. Cross-org coverage on Dev, with org B `org_01M52EZV1P7EFJAG572JERRBPQ`
-("giga-iso-b") against org A:
-- every per-sandbox route (`isolation.sandbox_routes_cross_org`): 55 requests, 0 allowed,
-  plus a real terminal WebSocket, closed 1008 with no output;
-- secrets, webhooks, API keys, workers, templates, volumes, audit, and billing `?org_id=`
-  (`isolation.account_resources_cross_org`);
-- the reverse direction (`isolation.org_b_resources_invisible_to_a`).
-
-Caveat: on Dev both orgs belong to the same user. A route that wrongly authorizes by
-user instead of org would not show up here. Closing that gap needs a second user.
-
-## Files, processes, PTY, exec (checks_deep_files.py, checks_deep_process.py), dev 2026-10-16
-
-### F1. SIGINT and SIGHUP are ignored in every guest process: ^C in a PTY does nothing
-- **Check:** `process.deep.ctrl_c_and_sigint_interrupt`
-- **Repro:** start `POST /processes {"cmd":["python3","-c","import time;time.sleep(300)"],"pty":true}`, then send stdin `"\u0003"`. The process keeps running and raises no KeyboardInterrupt. `POST /processes/{h}/signal {"signal":"INT"}` is ignored too.
 - **Evidence:**
   - Template `tpl_01KTRDPDN5ZDHTP81D2M2WQTPZ` (global `pt-base`) was created 2026-06-10. The guest's `/sbin/pt-init` is dated Jun 10 and parses only `dnah_ip=`, at lines 75-95.
   - The host writes `pt_ip= pt_gw= pt_mask=` (`hosts/host-agent/cmd/host-agent/main.go:5568`). The guest cmdline does carry `pt_ip=10.42.x.x`.
@@ -64,6 +46,50 @@ user instead of org would not show up here. Closing that gap needs a second user
 - **Why it matters:** a browser fires `onopen` and then `onclose(1011)`, which looks like a server crash, not "unauthorized". Plain HTTP on the same URL is a clean `404 token-required`.
 - **Suspected cause:** `apps/api/src/sandboxProxy.ts:497-583` (`resolveSandboxWebSocketUpgrade`) upgrades the client before the host edge's `gatePreviewRequest` runs (`apps/edge/src/previewGate.ts`).
 - **Fix:** have the CP verify a private port's token (or dial the edge) before `srv.upgrade`, and answer 404 when it fails.
+## SEVERITY-1 (isolation)
+
+None found so far. Cross-org coverage on Dev, with org B `org_01M52EZV1P7EFJAG572JERRBPQ`
+("giga-iso-b") against org A:
+- every per-sandbox route (`isolation.sandbox_routes_cross_org`): 55 requests, 0 allowed,
+  plus a real terminal WebSocket, closed 1008 with no output;
+- secrets, webhooks, API keys, workers, templates, volumes, audit, and billing `?org_id=`
+  (`isolation.account_resources_cross_org`);
+- the reverse direction (`isolation.org_b_resources_invisible_to_a`).
+
+Caveat: on Dev both orgs belong to the same user. A route that wrongly authorizes by
+user instead of org would not show up here. Closing that gap needs a second user.
+
+## Files, processes, PTY, exec (checks_deep_files.py, checks_deep_process.py), dev 2026-10-16
+
+### F1. SIGINT and SIGHUP are ignored in every guest process: ^C in a PTY does nothing
+- **Check:** `process.deep.ctrl_c_and_sigint_interrupt`
+- **Repro:** start `POST /processes {"cmd":["python3","-c","import time;time.sleep(300)"],"pty":true}`, then send stdin `"\u0003"`. The process keeps running and raises no KeyboardInterrupt. `POST /processes/{h}/signal {"signal":"INT"}` is ignored too.
+- **Evidence:**
+  - `grep SigIgn /proc/self/status` shows `0000000000000003` in exec, in managed processes, in PTYs, and in invm-agent itself. PID 1 shows `0`.
+  - `stty -a` shows `intr = ^C` and the process holds the controlling tty (TPGID = its PGID), so the line discipline is fine; the signal is ignored.
+- **Suspected cause:**
+  - `infra/scripts/template-from-docker.sh:891` and `:964` start the agent with `nohup /usr/local/bin/invm-agent … &` from pt-init (`/bin/sh`). nohup ignores HUP, and an async list ignores INT.
+  - Ignored dispositions survive `exec`, so the agent hands them to every child.
+- **Fix:** have the agent reset SIGINT and SIGHUP before it starts children. For example, call `signal.Notify` for both at start, because caught signals reset to the default on exec.
+
+### F2. Wrong-type paths and `DELETE /` answer 500 "internal"
+- **Check:** `files.deep.misuse_is_4xx_not_500`
+- **Repro and evidence:**
+  - `POST /files/mkdir?path=<file>/sub` returns `500 {"error":"mkdir …: not a directory","code":"internal"}`.
+  - `PUT /files?path=<dir>` returns `500 "open …: is a directory"`.
+  - `PUT /files?path=<file>/child` returns 500.
+  - `DELETE /files?path=/&recurse=true` returns `500 {"error":"refusing","code":"internal"}`. The refusal itself is correct; only the status is wrong.
+- **Suspected cause:**
+  - `apps/api/src/api/sandboxes.ts:5636`: mkdir maps every guest error to 500.
+  - The `putSandboxFile` catch at `sandboxes.ts:2554` does not map ENOTDIR or EISDIR.
+  - `apps/api/src/api/guestFileErrors.ts:18` falls through to 500 for the root refusal.
+
+### F3. `files/replace` reports ok:true when sed failed and nothing changed
+- **Check:** `files.deep.replace_never_silently_noops`
+- **Repro:** `POST /files/replace {"path":"/root/rp","find":"old","replace":"u/r#l|x!y@z%"}` returns `200 {"ok":true,"stdout":"sed: -e expression #1, char 13: unknown option to `s'"}`. The file is unchanged.
+- **Suspected cause:**
+  - `sandboxes.ts:5478`: when the text contains all six delimiters, the delimiter falls back to `|`, which is in the text.
+  - `ok` is the transport's ok, not sed's exit status (xargs exits 123).
 
 ### F4. `GET /files/stat` of an empty file has no `size`
 - **Check:** `files.deep.stat_empty_file_has_size`
