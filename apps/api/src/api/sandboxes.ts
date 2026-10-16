@@ -37,7 +37,7 @@ const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
 import { finalizeInterval, isComputeState, ensureWatermark, noteDeferredSettlement } from '../billingFinalize';
 import { closeOpenSegments } from '../billingSegmentWriter';
-import { snapRefsPayloadFor, hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop } from '../migration';
+import { snapRefsPayloadFor, hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop, crossHostTransferRefusal } from '../migration';
 import { rateAllow, envFloat, envInt } from '../rateLimit';
 import { MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import { acquireBodyTransfer, BodyBudgetExhausted, BODY_BUDGET_WAIT_MS } from '../bodyBudget';
@@ -55,7 +55,7 @@ function fileClientGone(message: string) {
   return new Response(JSON.stringify({ error: message }), { status: 499, headers: { 'content-type': 'application/json' } });
 }
 import {
-  schedule, scheduleOnHost, reserveCapacity, releaseCapacity,
+  schedule, scheduleOnHost, reserveCapacity, releaseCapacity, residentStartFits,
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
   hostCpuRefusePct, hostRamRefusePct, placementExclusions,
   reconcileHostCapacity, newCapacityReconcileDeferral,
@@ -1818,6 +1818,14 @@ const TERMINAL_FAIL_STATES = new Set(['failed-start', 'deleted', 'lost']);
 // How long /resume holds for an in-flight pause/stop to settle before giving up
 // with a typed in_progress 409. Under the server's 60 s wait cap.
 const RESUME_SETTLE_WAIT_MS = 45_000;
+// A /resume that has to move the box waits this long for a stop-snapshot upload
+// that is plausibly in flight (the source can upload, and the stop is younger
+// than RESUME_SNAPSHOT_UPLOAD_RECENT_MS) before refusing with
+// relocation_snapshot_pending. An upload takes ~30 s for a small box and minutes
+// for a large one, so a short wait covers the common case and Retry-After the rest.
+const RESUME_SNAPSHOT_WAIT_MS = 15_000;
+const RESUME_SNAPSHOT_UPLOAD_RECENT_MS = 10 * 60_000;
+const RESUME_SNAPSHOT_RETRY_AFTER_S = 10;
 // bodyWait: `{"wait": true}` in the create body — SDK/callers used it expecting
 // a blocking create, but only `?wait_for_state=` was honored, so they silently
 // got `provisioning` back and had to poll anyway. Body wait == wait for running.
@@ -7827,9 +7835,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         }, 503);
       }
       const cantStartHere = ipConflict || sourceUnavailable
-        || (srcHost.cpuTotal    - srcHost.cpuAllocated)    < sbx.cpu
-        || (srcHost.ramTotalMb  - srcHost.ramAllocatedMb)  < sbx.ramMb
-        || (srcHost.diskTotalGb - srcHost.diskAllocatedGb) < sbx.diskGb
+        // The admission rule reserveCapacity() applies to a resident /start, not
+        // the raw totals: a host filled past its raw line under an alloc ratio > 1
+        // can still take its own box back, and must not push it across hosts.
+        || !residentStartFits(srcHost, sbx)
         || (cpuPct != null && Number(cpuPct) >= hostCpuRefusePct())
         // CP can't reach this host's data plane → resuming here is a black hole
         // (exec/files would fail). Force a migrate to a reachable host instead.
@@ -7957,6 +7966,56 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // target has already been refusing placements for up to a cycle.
           const unbookTarget = () =>
             releaseCapacity(target, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+          // NEVER 200 A MOVE THAT CANNOT HAPPEN. Between hosts the only transport
+          // is the box's CURRENT stop-snapshot in S3 (crossHostTransferRefusal: no
+          // host-to-host rsync on this fleet). A box stopped or paused moments ago
+          // has not finished uploading it (~30 s for a small box), and this branch
+          // used to answer 200 'migrating' regardless: migrateSandbox waited its
+          // 30 s, refused, and rolled the box back to 'stopped' while the caller
+          // believed it was coming up (Dev 2026-10-16: pause, then resume on a full
+          // source, 1 run in 4 of lifecycle.pause_resume). Give an upload that is
+          // plausibly in flight a bounded chance to land; otherwise refuse now with
+          // a retryable 503 and leave the box exactly where it was.
+          let moveRow = sbx;
+          const [tgtAddr] = await db.select({ publicIp: hosts.publicIp, internalIp: hosts.internalIp })
+            .from(hosts).where(eq(hosts.id, target)).limit(1);
+          // migrateSandbox's own same-box test: equal internal IPs count only when both are set.
+          const sameBox = !!srcHost && !!tgtAddr && (srcHost.publicIp === tgtAddr.publicIp
+            || (!!srcHost.internalIp && !!tgtAddr.internalIp && srcHost.internalIp === tgtAddr.internalIp));
+          const transferRefusal = () => crossHostTransferRefusal({
+            sameBox,
+            haveRootfsKey: !!moveRow.snapRefsRootfsKey,
+            haveMemKey: !!moveRow.snapRefsMemKey,
+            refsFresh: snapRefsFreshForCurrentStop(moveRow),
+            sandboxId: id,
+          });
+          let refusal = transferRefusal();
+          const uploadPlausible = !!(srcHost?.metadata as any)?.s3Configured && !!moveRow.stoppedAt
+            && Date.now() - new Date(moveRow.stoppedAt).getTime() < RESUME_SNAPSHOT_UPLOAD_RECENT_MS;
+          if (refusal && uploadPlausible) {
+            const deadline = Date.now() + RESUME_SNAPSHOT_WAIT_MS;
+            while (refusal && Date.now() < deadline) {
+              await Bun.sleep(250);
+              const [r] = await db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+              if (!r || r.deletedAt) break;
+              moveRow = r;
+              refusal = transferRefusal();
+            }
+          }
+          if (refusal) {
+            await unbookTarget();
+            await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
+            invalidateSbx(id);
+            c.header('Retry-After', String(spreadRetryAfterSeconds(RESUME_SNAPSHOT_RETRY_AFTER_S)));
+            return c.json({
+              error: 'this sandbox\'s host cannot take it back right now, and its latest snapshot is not '
+                + 'off-host yet (it uploads within about a minute of a stop); retry shortly',
+              code: 'relocation_snapshot_pending', state: 'stopped',
+            }, 503);
+          }
+          // The upload may have landed during the wait: the start below names the
+          // refs as they are NOW, not as the claim read them.
+          const moveHasOffHostSnapshot = snapRefsFreshForCurrentStop(moveRow) && hasCompleteImmutableResumeRefs(moveRow);
           (async () => {
             // Hand the resume claim over to migrateSandbox instead of pre-setting
             // 'migrating' here. migrateSandbox accepts a row in 'running' or
@@ -7991,17 +8050,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               // Same fields as the in-place start above — this is the
               // CROSS-HOST arm, which is precisely where they matter.
               // Refs only when they are complete and describe the current stop
-              // (hasOffHostSnapshot); otherwise the migrated local capture is
+              // (moveHasOffHostSnapshot); otherwise the migrated local capture is
               // the only copy the target may resume.
               await enqueueHostCommand({ hostId: target, sandboxId: id, op: 'sandbox.start',
                 payload: { sandboxId: id, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
-                  ...(hasOffHostSnapshot ? { snapRefs: {
-                    rootfsManifestKey: sbx.snapRefsRootfsKey, rootfsSizeBytes: sbx.snapRefsRootfsSize ?? 0,
-                    memManifestKey: sbx.snapRefsMemKey, memSizeBytes: sbx.snapRefsMemSize ?? 0,
-                    sidecarS3Key: sbx.snapRefsSidecarKey ?? '', sidecarSizeBytes: sbx.snapRefsSidecarSize ?? 0,
-                    s3Bucket: sbx.snapRefsBucket ?? '', descriptorKey: sbx.snapRefsDescriptorKey ?? '',
-                    descriptorETag: sbx.snapRefsDescriptorEtag ?? '', generation: sbx.snapRefsGeneration ?? '',
-                    captureToken: sbx.snapCaptureToken ?? '',
+                  ...(moveHasOffHostSnapshot ? { snapRefs: {
+                    rootfsManifestKey: moveRow.snapRefsRootfsKey, rootfsSizeBytes: moveRow.snapRefsRootfsSize ?? 0,
+                    memManifestKey: moveRow.snapRefsMemKey, memSizeBytes: moveRow.snapRefsMemSize ?? 0,
+                    sidecarS3Key: moveRow.snapRefsSidecarKey ?? '', sidecarSizeBytes: moveRow.snapRefsSidecarSize ?? 0,
+                    s3Bucket: moveRow.snapRefsBucket ?? '', descriptorKey: moveRow.snapRefsDescriptorKey ?? '',
+                    descriptorETag: moveRow.snapRefsDescriptorEtag ?? '', generation: moveRow.snapRefsGeneration ?? '',
+                    captureToken: moveRow.snapCaptureToken ?? '',
                   } } : {}) } });
             } catch (e: any) {
               console.warn(`[resume] async migrate+start ${id}: ${e?.message ?? e}`);

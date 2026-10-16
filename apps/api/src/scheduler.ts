@@ -1302,6 +1302,34 @@ export async function releaseCapacity(hostId: string, cpu: number, ramMb: number
 // serializes same-org spawns, so a collision only escapes cross-org (or via the
 // admin path, which skips that lock). The partial unique index is the arbiter;
 // the loser raises 23505 and must re-roll its cid rather than 500.
+/**
+ * Would reserveCapacity() admit a RESIDENT start (newPlacement unset) of `box` on
+ * this host row? The same cpu / ram / disk clauses, as a pure function, for a
+ * caller that has to decide BEFORE reserving.
+ *
+ * /resume needs exactly this. It used to compare against the RAW totals
+ * (cpu_total - cpu_allocated, ram_total_mb - ram_allocated_mb), so a host the
+ * scheduler had legitimately filled past its raw line under cpu_alloc_ratio or
+ * ram_alloc_ratio > 1 read as "cannot take this box back", and every resume of a
+ * box living there was pushed into a cross-host relocation: an S3 fetch instead
+ * of a local restore when it worked, a 503 or a doomed move when it did not.
+ * Health (heartbeat, cpu_used_pct, proxy reach) is not in here: the caller has
+ * its own, deliberately fail-OPEN, version of those.
+ */
+export function residentStartFits(
+  h: { cpuTotal: number; cpuAllocated: number; ramTotalMb: number; ramAllocatedMb: number;
+       diskTotalGb: number; diskAllocatedGb: number; metadata?: unknown },
+  box: { cpu: number; ramMb: number; diskGb: number },
+): boolean {
+  const memUsed = (h.metadata as any)?.mem_used_pct;
+  const memUsedPct = memUsed == null ? 100 : Number(memUsed);   // missing reads as full, like the SQL
+  const cpuOk = h.cpuTotal * cpuAllocRatio() - h.cpuAllocated >= box.cpu;
+  const ramOk = h.ramTotalMb - h.ramAllocatedMb >= box.ramMb
+    || (h.ramTotalMb * ramAllocRatio() - h.ramAllocatedMb >= box.ramMb && memUsedPct < hostRamRefusePct());
+  const diskOk = h.diskTotalGb - h.diskAllocatedGb >= box.diskGb;
+  return cpuOk && ramOk && diskOk;
+}
+
 export function isVsockCidCollision(e: any): boolean {
   return isUniqueViolation(e) && !!pgConstraintName(e)?.includes('host_vsock_cid');
 }
