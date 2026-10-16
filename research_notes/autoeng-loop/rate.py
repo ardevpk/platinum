@@ -94,7 +94,7 @@ def next_suite_slot(now):
 
 
 def estimate_min(profile, blocks):
-    giga = 2 * GIGA_MIN if os.path.exists(GIGA) else 0.0  # one giga correctness pass per arm
+    giga = (2 * GIGA_MIN + (2 * CONT_MIN if GIGA_CONT else 0.0)) if os.path.exists(GIGA) else 0.0  # one giga pass per arm
     return blocks * (sum(EST_MIN[s] for s in evalspec.PROFILES[profile]) + 1.5) + 3 + giga
 
 
@@ -205,6 +205,54 @@ def giga_correctness(label):
             for r in rows if r.get("run") == run and not r.get("header")}
 
 
+# Continuity release gate (verify/giga/CONTINUITY.md): the release subset of the workflow × load
+# matrix, once per arm. Off until its wall time on the twin is measured (GIGA_CONTINUITY_GATE=1).
+GIGA_CONT = os.environ.get("GIGA_CONTINUITY_GATE") == "1"
+CONT_MIN = float(os.environ.get("GIGA_CONT_MIN", "20"))
+CONT_ROWS = os.environ.get("GIGA_CONT_GATE_ROWS", "W1,W5,W6,W7,W8")
+CONT_COLS = os.environ.get("GIGA_CONT_GATE_COLS", "C1,C2,C3,C6")
+
+
+def giga_continuity(label):
+    """{cell: grade} of the continuity release subset on the twin as it is now (this arm), plus
+    "_severity1" (state losses) and "_error"; {} when giga is not installed."""
+    if not os.path.exists(GIGA):
+        return {}
+    out = f"{STATE}/giga-cont-{label}.jsonl"
+    env = dict(os.environ, GIGA_CONTINUITY="1", GIGA_CONT_ROWS=CONT_ROWS, GIGA_CONT_COLS=CONT_COLS,
+               GIGA_CONT_REPS=os.environ.get("GIGA_CONT_GATE_REPS", "3"),
+               GIGA_CONT_SLICE_S=os.environ.get("GIGA_CONT_GATE_SLICE_S", "30"))
+    try:
+        subprocess.run(["python3", GIGA, "run", "--target", "bench", "--check", "continuity.matrix", "--cost", "heavy",
+                        "--out", out], timeout=CONT_MIN * 60 * 1.5, capture_output=True, text=True, env=env)
+    except subprocess.TimeoutExpired:
+        return {"_error": f"continuity matrix timed out ({CONT_MIN * 1.5:.0f} min)"}
+    try:
+        rows = [json.loads(x) for x in open(out) if x.strip()]
+        run = [r for r in rows if r.get("header")][-1]["run"]
+        m = next(r for r in rows if r.get("run") == run and r.get("check") == "continuity.matrix")["metrics"]["continuity"]
+    except (OSError, IndexError, ValueError, StopIteration, KeyError, TypeError) as e:
+        return {"_error": f"continuity produced no matrix: {e}"}
+    got = {k: v["grade"] for k, v in m["cells"].items()}
+    got["_severity1"] = m.get("severity1") or []
+    got["_reasons"] = {k: (v.get("reasons") or [])[:2] for k, v in m["cells"].items()}
+    return got
+
+
+def continuity_row(i, a, b):
+    """A cell the baseline arm keeps uninterrupted (✓/~) and the candidate interrupts (✗) is the
+    candidate's; ✗ on both arms is pre-existing; a state loss on the candidate always counts."""
+    cells = [c for c in b if not c.startswith("_")]
+    broke = sorted(c for c in cells if b[c] == "✗" and a.get(c) in ("✓", "~"))
+    pre = sorted(c for c in cells if b[c] == "✗" and a.get(c) == "✗")
+    sev = list(b.get("_severity1") or [])
+    why = b.get("_reasons") or {}
+    return {"block": i, "arm": "B", "scenario": "giga_continuity", "n": len(cells), "verified": len(cells) - len(broke),
+            "continuity_broken": [{"cell": c.replace("|", "×"), "baseline": a.get(c), "why": why.get(c)} for c in broke],
+            "continuity_preexisting": [c.replace("|", "×") for c in pre], "continuity_severity1": sev,
+            "giga_error": b.get("_error") or a.get("_error"), "units": [], "samples": [], "stat": None, "invalid": None}
+
+
 GIGA_FLAKY = os.environ.get("GIGA_FLAKY", "/var/lib/giga/flaky-bench.json")
 
 
@@ -297,7 +345,7 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
         # Restore to the live value, or the registry default when the key was never set.
         saved_cfg = {k: (live.get(k) or {}).get("value", (live.get(k) or {}).get("default")) for k in spec["app_config"]}
     ledger = ledger or f"{STATE}/rate-{spec['id']}.jsonl"
-    rows, md5s, looks, giga = [], {}, [], {}
+    rows, md5s, looks, giga, cont = [], {}, [], {}, {}
     order = (("B", "A", "A", "B", "B", "A", "A", "B") if spec.get("order") == "BAAB"
              else ("A", "B", "B", "A", "A", "B", "B", "A"))[:blocks]
     K = blocks // 2  # planned looks: one per ABBA block pair
@@ -349,6 +397,18 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
                               f"{' NEW FAILURES ' + ','.join(f['check'] for f in row['giga_failed']) if row['giga_failed'] else ''}"
                               f"{' (pre-existing: ' + ','.join(row['giga_preexisting']) + ')' if row['giga_preexisting'] else ''}"
                               f"{' (flaky, not charged: ' + ','.join(f['check'] for f in row['giga_flaky']) + ')' if row['giga_flaky'] else ''}", flush=True)
+                if GIGA_CONT and arm not in cont and not spec.get("no_giga"):
+                    status(state="rating", id=spec["id"], producer=spec.get("producer"), profile=profile, blocks=blocks,
+                           block=i + 1, arm=arm, scenario="giga_continuity", started=t0, eta=t0 + est * 60)
+                    cont[arm] = giga_continuity(f"{spec['id']}-{arm}")
+                    if "A" in cont and "B" in cont and cont["A"] != {} and cont["B"] != {}:
+                        row = continuity_row(i, cont["A"], cont["B"])
+                        rows.append(row)
+                        led.write(json.dumps(row) + "\n")
+                        led.flush()
+                        print(f"[rate {spec['id']}] giga continuity: {row['verified']}/{row['n']} cells kept on the candidate"
+                              f"{' NEWLY INTERRUPTED ' + ','.join(f['cell'] for f in row['continuity_broken']) if row['continuity_broken'] else ''}"
+                              f"{' SEVERITY-1 ' + '; '.join(row['continuity_severity1']) if row['continuity_severity1'] else ''}", flush=True)
                 if i % 2 == 1 and evalspec.EXAMS[evalspec.EXAM_VERSION].get("method") == "hl" and not spec.get("no_early_stop"):
                     look = evalspec.interim(evalspec.score(rows, profile, evalspec.EXAM_VERSION, suite_rows()), (i + 1) // 2, K)
                     looks.append(look)

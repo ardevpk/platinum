@@ -301,6 +301,15 @@ def score_hl(rows, profile="default", exam=EXAM_VERSION, suite_rows=None):
                 gates.append("giga correctness: the candidate breaks " + "; ".join(
                     f"{f['check']} ({f['detail'][:120]})" for f in r["giga_failed"]))
             continue
+        if r.get("scenario") == "giga_continuity":
+            # Continuity gate (verify/giga/CONTINUITY.md): a workflow the baseline keeps uninterrupted
+            # under a load condition and the candidate interrupts; any state loss on the candidate.
+            if r.get("continuity_broken"):
+                gates.append("giga continuity: the candidate interrupts " + "; ".join(
+                    f"{f['cell']} ({'; '.join(f.get('why') or [])[:100]})" for f in r["continuity_broken"]))
+            if r.get("continuity_severity1"):
+                gates.append("giga continuity SEVERITY-1 state loss: " + "; ".join(r["continuity_severity1"])[:300])
+            continue
         if r.get("n") is not None and r.get("verified") is not None and r["verified"] < r["n"]:
             msg = f"{r['scenario']} block {r['block']} arm {r['arm']}: {r['verified']}/{r['n']} verified"
             (invalid if r["arm"] == "A" else gates).append(msg)
