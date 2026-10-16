@@ -372,9 +372,17 @@ def cmd_devwatch(a):
     log.write(f"\n==== {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())} {a.target} {state.get('sha')} -> {sha}\n")
     log.flush()
     timed_out = False
+    env = dict(os.environ)
+    extra_s = 0
+    if a.continuity:  # the reduced continuity matrix (CONTINUITY.md) rides in the same run, after the checks
+        env.update(GIGA_CONTINUITY="1", GIGA_CONT_ROWS=os.environ.get("GIGA_CONT_ROWS", "W1,W5,W6,W7,W8"),
+                   GIGA_CONT_COLS=os.environ.get("GIGA_CONT_COLS", "C1,C2,C6"),
+                   GIGA_CONT_REPS=os.environ.get("GIGA_CONT_REPS", "3"),
+                   GIGA_CONT_SLICE_S=os.environ.get("GIGA_CONT_SLICE_S", "20"))
+        extra_s = 1500
     try:
         subprocess.run([sys.executable, "-u", me, "run", "--target", a.target, "--cost", a.cost, "--sha", sha,
-                        "--out", a.out], stdout=log, stderr=subprocess.STDOUT, timeout=a.timeout)
+                        "--out", a.out], stdout=log, stderr=subprocess.STDOUT, timeout=a.timeout + extra_s, env=env)
     except subprocess.TimeoutExpired:
         timed_out = True
     runs = report.runs_of(report.load_rows([a.out]), a.target)
@@ -393,7 +401,7 @@ def cmd_devwatch(a):
     rid = mine[-1]
     d = report.diff(runs, rid)
     redo = [i["check"] for i in d["regression"]] + [i["check"] for i in d["new_failing"]]
-    redo = redo[:a.max_retry]
+    redo = [c for c in redo if not c.startswith("continuity.")][:a.max_retry]  # a matrix already repeats every cell
     if redo:  # a failure that passes on an immediate retry is a flake, not a regression
         try:
             subprocess.run([sys.executable, "-u", me, "run", "--target", a.target, "--cost", a.cost, "--sha", sha,
@@ -413,6 +421,7 @@ def cmd_devwatch(a):
            "compare": f"https://github.com/{REPO}/compare/{short(sha_from)}...{short(sha)}" if sha_from else None,
            "newly_failing": d["regression"], "newly_passing": d["fixed"], "flaky": d["flaky"],
            "new_failing": d["new_failing"], "known": d["known"], "drift": d["drift"],
+           "continuity_worse": d.get("continuity_worse") or [], "continuity_better": d.get("continuity_better") or [],
            "flaky_checks": fl, "scorecard": card}
     _write_json(a.result, res)
     with open(os.path.splitext(a.result)[0] + ".jsonl", "a") as fh:
@@ -422,10 +431,21 @@ def cmd_devwatch(a):
     except OSError:
         pass
     print(report.text(card, d, fl))
-    if d["regression"] and not a.no_alert:
+    # A continuity cell that became interrupted (✓/~ -> ✗) is a regression of a user workflow under load.
+    broke = [i for i in (d.get("continuity_worse") or []) if i["now"] == "✗"]
+    if (d["regression"] or broke) and not a.no_alert:
         sys.path[:0] = [os.path.dirname(me), os.path.join(os.path.dirname(me), "deploy")]
         import alert
         rng = f"{short(sha_from)[:9] or '?'}..{short(sha)[:9]}"
+        for i in broke:
+            try:
+                code = alert.send(f"giga-eval: continuity {i['cell']} now interrupted on {a.target} {rng}",
+                                  tags={"alertKey": f"giga.{a.target}.continuity.{i['cell']}", "severity": "warning",
+                                        "target": a.target},
+                                  extra={"prev": i["prev"], "reasons": i["reasons"], "run": rid, "compare": res["compare"]})
+                print(f"alerted continuity {i['cell']} (HTTP {code})")
+            except Exception as e:  # noqa: BLE001
+                print(f"alert for continuity {i['cell']} FAILED: {e}")
         for i in d["regression"]:
             try:
                 code = alert.send(f"giga-eval: {i['check']} regressed on {a.target} {rng}",
@@ -513,6 +533,8 @@ def main():
     dw.add_argument("--max-retry", type=int, default=30)
     dw.add_argument("--force", action="store_true", help="run even if the version did not change")
     dw.add_argument("--no-alert", action="store_true")
+    dw.add_argument("--continuity", action="store_true",
+                    help="also run the reduced continuity matrix (W1,W5,W6,W7,W8 × C1,C2,C6; CONTINUITY.md) in the same run")
     r.add_argument("--label", help="name of this check set in summaries (default: the target), e.g. prod-journey")
     r.add_argument("--max-sandboxes", type=int, help="hard cap on sandboxes for the whole run")
     r.add_argument("--series", help="append one compact timing row per check here (prod time series)")

@@ -81,6 +81,20 @@ def _vctx(ctx):
     return core.Ctx(ctx.t, ctx.run_id)
 
 
+def continuity_ctx(ctx):
+    """The matrix's client. GIGA_CONT_TEMPLATE / meta.continuity_template swap the target's template
+    for one with a small minimum shape: the twin's kortix-twin needs 4 vCPU / 8 GB a box, so its
+    one 8-CPU host fits the victims or a storm, never both. The swap drops min_shape (it belongs
+    to the target's own template) and uses a 1c / 1 GB shape; aggressors inherit it."""
+    tpl = os.environ.get("GIGA_CONT_TEMPLATE") or ctx.t.meta.get("continuity_template")
+    if not tpl or tpl == ctx.t.template:
+        return ctx
+    t = ctx.t
+    nt = core.Target(name=t.name, api=t.api, key=t.key, allow=t.allow, template=tpl, shape=(1, 1024, 10),
+                     budget_sandboxes=t.budget_sandboxes, meta={**t.meta, "min_shape": None}, run_budget=t.run_budget)
+    return core.Ctx(nt, ctx.run_id)
+
+
 def _med(v):
     v = sorted(x for x in v if x is not None)
     return v[len(v) // 2] if v else None
@@ -534,6 +548,7 @@ def grade_cell(reps):
 
 def run_matrix(ctx, rows, cols, reps, cont_s=None, warmup_s=None, out_path=None):
     import aggressors  # noqa: F401 — registers C1–C20
+    ctx = continuity_ctx(ctx)
     intensity = _intensity(ctx)
     cont_s = float(cont_s or os.environ.get("GIGA_CONT_SLICE_S") or (30 if intensity == "small" else 60))
     warmup_s = float(warmup_s if warmup_s is not None else os.environ.get("GIGA_CONT_WARMUP_S", "30"))

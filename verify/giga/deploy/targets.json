@@ -55,7 +55,8 @@
     "/etc/giga/bench-org-08.key",
     "/etc/giga/bench-org-09.key",
     "/etc/giga/bench-org-10.key"
-   ]
+   ],
+   "continuity_template": "pt-base"
   }
  },
  "prod": {
