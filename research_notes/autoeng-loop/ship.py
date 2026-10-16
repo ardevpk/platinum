@@ -184,7 +184,9 @@ def stage(n, p, lb, hosts, cp, calib, track, state, dev_cp=None):
     v = (row.get("eval") or {}).get("verdict")
     agent_all = live.get("agent_hosts", "").split("/")
     agent_done = len(agent_all) == 2 and agent_all[0] == agent_all[1]
-    if p.get("state") == "CLOSED":
+    if track.get("blocked"):
+        nxt = "BLOCKED: " + track["blocked"]
+    elif p.get("state") == "CLOSED":
         nxt = "closed — nothing to ship"
     elif track.get("gate") == "release" and p.get("isDraft"):
         nxt = "mark ready + label ready-for-test"
@@ -280,7 +282,7 @@ def main():
                 r["next"] = (f"hold: a canary is soaking ({canary['live']['agent_hosts']} hosts); promoting new host code now "
                              f"would make the full roll ship an un-canaried build")
     json.dump(state, open(STATE, "w"), indent=1)
-    order = ["mark ready", "CI", "merge", "Dev deploy", "promote", "release gate", "canary", "measure", "roll", "hold", "deploy", "queue", "wait", "rate", "eval said",
+    order = ["BLOCKED", "mark ready", "CI", "merge", "Dev deploy", "promote", "release gate", "canary", "measure", "roll", "hold", "deploy", "queue", "wait", "rate", "eval said",
              "confirmation said", "closed", "done"]
     rows.sort(key=lambda r: next((i for i, k in enumerate(order) if r["next"].startswith(k)), 99))
     for r in rows:

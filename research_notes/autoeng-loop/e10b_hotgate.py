@@ -54,18 +54,32 @@ def state(t, sid, states, timeout=300):
 
 
 def arm(t, sid):
-    """running → stopped, snapshot uploaded, local stop-snap removed."""
+    """running -> stopped, snapshot PUBLISHED, local stop-snap removed.
+
+    Waits for the agent's publication line ("sandbox <id> snap → S3 elapsed="),
+    not just the chunk uploads: the sidecar PUT and snap_refs land after them.
+    Evicting before publication deleted the only complete copy and the start
+    cold-booted (twin 2026-10-16 11:11, release-prod-a35360a-confirm: a sidecar PUT
+    timed out, RAM lost, scored as the candidate's failure). Prod's evictor only
+    drops pushed snapshots, so this mirrors prod. Returns False when publication
+    is not confirmed: the caller skips the trial as a harness event."""
     since = host_now()
     t.req("POST", f"/v1/sandboxes/{sid}/stop", {}, timeout=120)
     if not state(t, sid, {"stopped", "archived"}):
         return False
     end = time.time() + 300
+    published = False
     while time.time() < end:
-        n = twin.ssh("epyc", f"sudo -n journalctl -u platinum-host-agent --since '{since}' --no-pager | "
-                             f"grep -c '\\[cas\\] uploaded id={sid} '").strip()
-        if n.isdigit() and int(n) >= 2:
+        out = twin.ssh("epyc", f"sudo -n journalctl -u platinum-host-agent --since '{since}' --no-pager | "
+                               f"grep -E 'sandbox {sid} (snap → S3 elapsed=|snap→S3 failed)' | tail -1")
+        if "snap → S3 elapsed=" in out:
+            published = True
+            break
+        if "snap→S3 failed" in out:
             break
         time.sleep(2)
+    if not published:
+        return False
     twin.ssh("epyc", f"sudo -n rm -rf {VMS}/{sid}/stop-snap")
     return True
 

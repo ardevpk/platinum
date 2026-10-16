@@ -209,15 +209,20 @@ def resume_remote_scenario(t, trials=6, pool=3, dirty_gb=2):
         if isinstance(b, dict) and b.get("id"):
             ids.append(b["id"])
     since = twin.ssh("epyc", "date '+%Y-%m-%d %H:%M:%S'").strip()
-    probes, client, starts, ok, errs = {}, [], [], 0, []
+    probes, client, starts, ok, errs, skipped = {}, [], [], 0, [], 0
     try:
         for sid in ids:
             _state(t, sid, {"running"}, step=1.0)
             probes[sid] = _resume_probe_setup(t, sid, dirty_gb, "suite")
         for k in range(trials):
             sid = ids[k % len(ids)]
-            if not e10b_hotgate.arm(t, sid):  # stop + upload + evict the local stop-snap
-                errs.append(f"{sid} could not be armed")
+            if not e10b_hotgate.arm(t, sid):  # stop + PUBLISHED upload + evict the local stop-snap
+                # A harness event, not the candidate's resume: the snapshot never published
+                # (S3 timeout), so evicting would force a lossy cold boot. Skip the trial;
+                # two or more in one run make the row invalid (an upload regression must
+                # not hide behind skips).
+                skipped += 1
+                errs.append(f"harness: {sid} snapshot publication not confirmed; trial skipped")
                 continue
             # exactly what prod's evictor leaves (stopsnap_evict.go, 15 min after the push):
             # no stop-snap, no staged upload copy; the jail's rootfs.ext4 stays
@@ -254,11 +259,13 @@ def resume_remote_scenario(t, trials=6, pool=3, dirty_gb=2):
         used_s.add(i)
         used_r.add(j)
         host.append(round((rs_lines[j][0] - st_lines[i][0]) * 1000.0, 1))
-    out = {"n": trials, "verified": ok, "samples": sorted(host), "units": host, "client_samples": sorted(client),
-           "errors": errs[:20], "phases": {"total": {"p50": q(host, .5), "p90": q(host, .9),
+    out = {"n": trials - skipped, "verified": ok, "samples": sorted(host), "units": host, "client_samples": sorted(client),
+           "errors": errs[:20], "skipped": skipped, "phases": {"total": {"p50": q(host, .5), "p90": q(host, .9),
                                                     "max": max(host) if host else None, "n": len(host)}}}
     if len(host) < ok:
         out["invalid"] = f"{ok - len(host)}/{ok} verified resumes without host start/resumed lines"
+    if skipped >= 2:
+        out["invalid"] = f"snapshot publication failed {skipped}/{trials} (S3 or the upload path): resume_remote not measurable"
     return out
 
 

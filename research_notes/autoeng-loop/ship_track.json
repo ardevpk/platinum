@@ -346,7 +346,8 @@
    "cores_spinning": 8,
    "rss_gb": 17.5
   },
-  "ships_with": "CH roll: rebuild with infra/ch/build-patched-ch.sh (hard-gates on 0005) and replace /usr/local/bin/cloud-hypervisor per host; deploy-hosts never replaces CH; running VMs unaffected"
+  "ships_with": "CH roll: rebuild with infra/ch/build-patched-ch.sh (hard-gates on 0005) and replace /usr/local/bin/cloud-hypervisor per host; deploy-hosts never replaces CH; running VMs unaffected",
+  "blocked": "CH+0005 SIGSYS-kills restored VMs (seccomp) on the twin; fix seccomp and re-prove before merge"
  },
  "_train12": {
   "after_full_roll": [
@@ -407,5 +408,25 @@
    "median_gap_s": 5.0
   },
   "measure": "CP journal [req] POST /v1/sandboxes/*/expose p50 (before 106 ms); pg_stat_user_tables n_tup_upd on sandboxes per hour before/after"
+ },
+ "1612": {
+  "gate": "release",
+  "note": "env_vars off the CP hot path: exec + GET /:id select no env_vars; exec env cached by trigger-derived env_version (drizzle 0137 + hand-lane backfill)",
+  "baseline": {
+   "exec_p50_ms": 44,
+   "exec_per_day": 238000,
+   "get_p50_ms": 31,
+   "get_per_day": 1000000,
+   "env_vars_avg_kb": 24,
+   "db_hit_ratio_pct": 97.0
+  },
+  "measure": "CP journal [req] POST /v1/sandboxes/*/exec and GET /v1/sandboxes/:id p50/p90, 24 h before vs after on matched hours with placebo days (prod_cp_metric.py-style); DB buffer hit ratio from pg_stat_database"
+ },
+ "1614": {
+  "gate": "release",
+  "note": "CH roll path + deploy-hosts.sh pgrep hang fix: REQUIRED on the prod ref before any roll to a host with zombie VMs",
+  "canary": "dispatch.mjs --workflow deploy-hosts.yml --ref prod --sha <prod head> --input environment=Production --input hosts=51.158.248.122 --input ch=patched (needs #1614 and #1605 on prod)",
+  "metric": "zombies",
+  "measure": "wedged VMMs (zombie_vms.sh) and kvm kworker CPU on .122 vs controls; resume success and stop_snapshot_resume latency (prod_effect.py --metric restore)"
  }
 }
