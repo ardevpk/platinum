@@ -24,7 +24,7 @@ LOAD.md section 1, as applied here:
     RSS/CPU/FDs, /health latency, host-agent heartbeat age, DB connections) goes to
     /var/lib/giga/load/<run>/<scenario>.jsonl and is summarized into the result.
 
-Opt-in: GIGA_PRESSURE=1. The scheduled giga-bench run selects every destructive check; these
+Opt-in: GIGA_LOAD=1 (shared with the other load scenarios) or GIGA_PRESSURE=1. The scheduled giga-bench run selects every destructive check; these
 belong in the nightly load slot (LOAD.md section 4), not in a 4x-daily correctness pass.
 
   set -a; . /etc/bench-suite.env; set +a
@@ -70,8 +70,8 @@ def _env_int(name, default, smoke=None):
 # ---------------------------------------------------------------- where this may run
 
 def _lane(ctx, dangerous=False):
-    if os.environ.get("GIGA_PRESSURE") != "1" and not SMOKE:
-        raise Skip("resource-pressure load is opt-in: GIGA_PRESSURE=1 (nightly load slot, LOAD.md section 4)")
+    if "1" not in (os.environ.get("GIGA_PRESSURE"), os.environ.get("GIGA_LOAD")) and not SMOKE:
+        raise Skip("resource-pressure load is opt-in: GIGA_LOAD=1 or GIGA_PRESSURE=1 (nightly load slot, LOAD.md section 4)")
     if ctx.t.meta.get("twin_host") and "destructive" in ctx.t.allow:
         return
     if SMOKE and not dangerous:
