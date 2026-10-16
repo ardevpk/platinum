@@ -287,5 +287,17 @@
  "1600": {
   "gate": "release",
   "note": "CI de-flake: boot-preflight SIGPIPE under pipefail (blocked main deploys 1 in 7)"
+ },
+ "1601": {
+  "gate": "release",
+  "note": "reconciler: latestCmdCte (LATERAL per candidate sandbox) replaces 6 DISTINCT ON scans of host_commands",
+  "measure": "pg_stat_activity sampler (40 x 1.5 s, active >150 ms): selectStuckTransitionRows seen 20/40, median 9.2 s, max 17.6 s before (2026-10-16 ~08:00 UTC); placement DataFileRead waits median 5.6 s (7/40); GET /v1/sandboxes p90 2,086 ms (was 775). After deploy: same sampler + CP journal [req] GET /v1/sandboxes p90.",
+  "baseline": {
+   "selectStuckTransitionRows_median_s": 9.2,
+   "seen_of_40": 20,
+   "explain_cost_old": 40984,
+   "explain_cost_new": 534,
+   "sandboxes_list_p90_ms": 2086
+  }
  }
 }

@@ -268,8 +268,15 @@ def main():
     canary = next((r for r in rows if "/" in r["live"].get("agent_hosts", "")
                    and 0 < int(r["live"]["agent_hosts"].split("/")[0]) < int(r["live"]["agent_hosts"].split("/")[1])), None)
     if canary:
+        # Main is linear: promoting even a CP-only PR carries every host commit main has.
+        # If main's host code differs from the canary build's, ANY promotion would move the
+        # prod head off the canaried build.
+        build = next((v["sha"] for v in hosts.values() if v["sha"] and has_commit(v["sha"]) and
+                      int(canary["live"]["agent_hosts"].split("/")[0]) > 0 and
+                      sum(1 for w in hosts.values() if w["sha"] == v["sha"]) == int(canary["live"]["agent_hosts"].split("/")[0])), None)
+        host_drift = bool(build) and sh("git", "diff", "--quiet", build, "gh/main", "--", "hosts/")[0] != 0
         for r in rows:
-            if r["next"].startswith("promote") and set(r["kind"].split("+")) & {"agent", "guest"}:
+            if r["next"].startswith("promote") and (host_drift or set(r["kind"].split("+")) & {"agent", "guest"}):
                 r["next"] = (f"hold: a canary is soaking ({canary['live']['agent_hosts']} hosts); promoting new host code now "
                              f"would make the full roll ship an un-canaried build")
     json.dump(state, open(STATE, "w"), indent=1)
