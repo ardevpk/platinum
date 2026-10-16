@@ -248,7 +248,7 @@ def main():
     lb = json.loads(urllib.request.urlopen(BENCH + "/leaderboard.json", timeout=20).read())
     track = json.load(open(TRACK)) if os.path.exists(TRACK) else {}
     prs = {int(x) for x in a.prs.split(",")} if a.prs else (
-        {int(k) for k in track} | {e["pr"] for e in lb.get("entries") or [] if e.get("pr")}
+        {int(k) for k in track if k.isdigit()} | {e["pr"] for e in lb.get("entries") or [] if e.get("pr")}
         | {q["pr"] for q in lb.get("queue") or [] if q.get("pr")})
     calib = [json.loads(x) for x in open(CALIB)] if os.path.exists(CALIB) else []
     sh("git", "fetch", "-q", "gh", "main", "staging", "prod", timeout=180)
