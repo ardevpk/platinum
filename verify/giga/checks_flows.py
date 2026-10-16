@@ -14,6 +14,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import os
+import random
 import time
 
 import gutil as g
@@ -31,11 +32,17 @@ def _templates(ctx):
 
 
 def ensure_template(ctx, name=FLOW_TEMPLATE, image=FLOW_IMAGE, size_mb=4096):
-    """A ready template named `name`, built from `image` the first time a target needs it
-    (kept afterwards: building is a user flow of its own, timed as template_build)."""
-    for t in _templates(ctx):
-        if t.get("name") == name and t.get("state") == "ready":
+    """A ready template named `name`, or any ready template already built from `image`
+    (dev's pt-base IS python:3.12-slim, and an org has a template quota), else built from
+    `image` once and kept (building is a user flow of its own, timed as template_build)."""
+    ready = [t for t in _templates(ctx) if t.get("state") == "ready"]
+    for t in ready:
+        if t.get("name") == name:
             return name
+    # newest first (ids are ULIDs): an old build may carry a stale guest init
+    for t in sorted(ready, key=lambda t: str(t.get("id")), reverse=True):
+        if str(t.get("image") or "").endswith(image):
+            return t.get("name")
     building = next((t for t in _templates(ctx) if t.get("name") == name and t.get("state") not in ("failed", "ready")), None)
     t0 = time.perf_counter()
     if not building:
@@ -48,6 +55,19 @@ def ensure_template(ctx, name=FLOW_TEMPLATE, image=FLOW_IMAGE, size_mb=4096):
         raise Fail(f"template {name} from {image} ended {st}")
     ctx.time("template_build", (time.perf_counter() - t0) * 1000)
     return name
+
+
+def make(ctx, **kw):
+    """create + first exec, and the box really runs: a 2xx create whose box then sits in
+    failed-start is a broken promise, not a slow one."""
+    sid, _ = ctx.create(**kw)
+    st = g.state_of(ctx, sid)
+    if st != "running":
+        st = ctx.wait_state(sid, {"running", "failed-start", "failed", "error"}, timeout=120, step=0.5)
+    if st != "running":
+        raise Fail(f"create answered 2xx but {sid} is {st!r} ({kw.get('template') or ctx.t.template})")
+    ctx.exec(sid, "true")
+    return sid
 
 
 def step(ctx, name):
@@ -73,16 +93,27 @@ def expose(ctx, sid, port, public=True):
     return url
 
 
-def edge_get(ctx, url, path="", want=None, timeout=60, what="edge"):
+def edge_get(ctx, url, path="", want=None, timeout=60, what="edge", sid=None):
     """First 200 through the edge whose body contains `want` (polls: a fresh route
-    or a waking box takes a moment)."""
+    or a waking box takes a moment). On failure, says what the edge answered and,
+    given the sandbox, whether its guest network is even up."""
     hit = g.url_with_path(url, path) if path else url
+    last = [None]
+
     def once():
         c, body = g.raw(ctx, "GET", hit, auth=False, absolute=True, timeout=30)
+        last[0] = (c, body[:120])
         if c == 200 and (want is None or want.encode() in body):
             return body
         return None
-    return g.until(once, timeout, 1.0, f"{what} serving {want!r}")
+    try:
+        return g.until(once, timeout, 1.0, f"{what} serving {want!r}")
+    except Fail:
+        net = ""
+        if sid:
+            net = ctx.exec(sid, "cat /sys/class/net/eth0/operstate 2>&1; tr ' ' '\\n' </proc/cmdline | grep -E '^(pt|dnah)_ip='",
+                           check_rc=False)[0].replace("\n", " ").strip()
+        raise Fail(f"{what}: no 200 with {want!r} in {timeout}s; last edge answer {last[0]}; guest eth0/cmdline: {net or '?'}")
 
 
 def start_detached(ctx, sid, cmd, pidfile):
@@ -101,8 +132,7 @@ def agent_quick_session(ctx):
     output on a port, read it through the edge, stop + start, and the SAME server answers
     again without being restarted (a resume keeps processes)."""
     with step(ctx, "create_to_first_exec"):
-        sid, _ = ctx.create()
-        ctx.exec(sid, "true")
+        sid = make(ctx, template=os.environ.get("GIGA_QUICK_TEMPLATE"))
     marker = f"giga-quick-{ctx.run_id}"
     with step(ctx, "write_and_run"):
         g.put_file(ctx, sid, "/root/site/job.sh", f"#!/bin/sh\necho {marker} > /root/site/index.html\n".encode())
@@ -111,7 +141,7 @@ def agent_quick_session(ctx):
         g.serve_http(ctx, sid, 8780, "/root/site")
         url = expose(ctx, sid, 8780)
     with step(ctx, "edge_first_200"):
-        edge_get(ctx, url, "index.html", marker)
+        edge_get(ctx, url, "index.html", marker, sid=sid)
     with step(ctx, "stop"):
         g.stop(ctx, sid)
     with step(ctx, "start"):
@@ -128,8 +158,7 @@ def agent_coding_session(ctx):
     server are all still there."""
     tpl = ensure_template(ctx)
     with step(ctx, "create_to_first_exec"):
-        sid, _ = ctx.create(template=tpl, shape=(2, 2048, 10))
-        ctx.exec(sid, "python3 --version")
+        sid = make(ctx, template=tpl, shape=(2, 2048, 10))
     app = (
         "import json, http.server, six\n"
         "class H(http.server.BaseHTTPRequestHandler):\n"
@@ -156,7 +185,7 @@ def agent_coding_session(ctx):
     with step(ctx, "expose"):
         url = expose(ctx, sid, 8781)
     with step(ctx, "edge_first_200"):
-        edge_get(ctx, url, want=marker)
+        edge_get(ctx, url, want=marker, sid=sid)
     with step(ctx, "stop"):
         g.stop(ctx, sid)
     with step(ctx, "start"):
@@ -177,8 +206,7 @@ def ci_job(ctx):
     its tests, pack an artifact and download it intact, delete the box."""
     tpl = ensure_template(ctx)
     with step(ctx, "create_to_first_exec"):
-        sid, _ = ctx.create(template=tpl, shape=(2, 2048, 10))
-        ctx.exec(sid, "true")
+        sid = make(ctx, template=tpl, shape=(2, 2048, 10))
     with step(ctx, "install_git"):
         out, rc, _ = ctx.exec(sid, "command -v git >/dev/null || (apt-get update -qq >/dev/null 2>&1 && "
                                    "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends git ca-certificates >/dev/null 2>&1); "
@@ -193,7 +221,7 @@ def ci_job(ctx):
                  timeout_ms=300000)
     with step(ctx, "run_tests"):
         out, rc, _ = ctx.exec(sid, "cd /root/repo && python3 -m pytest -q -x -p no:cacheprovider tests 2>&1 | tail -3",
-                              timeout_ms=600000, check_rc=False)
+                              timeout_ms=300000, check_rc=False)
         if rc != 0 or " passed" not in out:
             raise Fail(f"the repo's test suite did not pass in the sandbox (rc {rc}): {out[-240:]!r}")
         ctx.note(out.strip().splitlines()[-1][:120])
@@ -208,33 +236,56 @@ def ci_job(ctx):
         ctx.delete(sid)
 
 
+def ranged(ctx, sid, path, offset, limit):
+    code, body = g.raw(ctx, "GET", f"/v1/sandboxes/{sid}/files?path={g.q(path)}&offset={offset}&limit={limit}", timeout=300)
+    if code not in (200, 206):
+        raise Fail(f"ranged GET {path} @{offset}+{limit} -> HTTP {code}: {body[:120]!r}")
+    return body
+
+
 @check("flow.data_job_200mb", "flow", cost="heavy")
 def data_job(ctx):
-    """A data job: upload 200 MB, process it in the sandbox, download the result, and the
-    bytes are exactly right end to end (upload/download throughput are metrics)."""
+    """A data job: upload 200 MB, process it in the sandbox, download the 200 MB result,
+    and the bytes are exactly right end to end. A single PUT is capped (16 MiB through the
+    host proxy, answered 413), so the client does what a user must: PUT 15 MiB parts
+    and join them in the guest; it downloads in one GET, else in ranged GETs
+    (?offset=&limit=). Throughput both ways is a metric."""
     size = int(os.environ.get("GIGA_DATA_MB", "200")) * 1024 * 1024
-    rnd = hashlib.sha256(ctx.run_id.encode()).digest()
-    blob = (rnd * (size // len(rnd) + 1))[:size]                      # deterministic, fast to build
-    blob = bytes(b ^ (i & 0xFF) for i, b in enumerate(blob[:4096])) + blob[4096:]  # not trivially compressible at the head
+    part = 15 * 1024 * 1024
+    blob = random.Random(ctx.run_id).randbytes(size)          # incompressible, reproducible
     want = hashlib.sha256(blob).hexdigest()
-    sid, _ = ctx.create(shape=(1, 1024, 10))
+    sid = make(ctx, shape=(1, 1024, 10))
+    ctx.exec(sid, "mkdir -p /root/parts")
     t0 = time.perf_counter()
-    g.put_file(ctx, sid, "/root/in.bin", blob, timeout=900)
+    n = -(-size // part)
+    g.parallel(4, lambda w: [g.put_file(ctx, sid, f"/root/parts/p{i:05d}", blob[i * part:(i + 1) * part], timeout=300)
+                             for i in range(w, n, 4)])
+    ctx.exec(sid, "cat /root/parts/p* > /root/in.bin && rm -rf /root/parts", timeout_ms=300000)
     up = time.perf_counter() - t0
-    ctx.time("upload_200mb", up * 1000)
+    ctx.time("upload", up * 1000)
     ctx.metric("upload_MBps", round(size / 1048576 / up, 1))
+    ctx.metric("upload_parts", n)
     with step(ctx, "process"):
-        got = ctx.exec(sid, "sha256sum /root/in.bin | cut -c1-64 && gzip -1 -c /root/in.bin > /root/out.gz && ls -l /root/out.gz | awk '{print $5}'",
-                       timeout_ms=600000)[0].split()
+        got = ctx.exec(sid, "sha256sum /root/in.bin | cut -c1-64; gzip -1 -c /root/in.bin > /root/out.gz; wc -c </root/out.gz",
+                       timeout_ms=300000)[0].split()
     if got[0] != want:
         raise Fail(f"the uploaded file's sha in the guest {got[0][:16]} != the client's {want[:16]}")
+    total = int(got[1])
     t0 = time.perf_counter()
-    _, out = g.get_file(ctx, sid, "/root/out.gz", timeout=900)
+    code, out = g.get_file(ctx, sid, "/root/out.gz", timeout=600, expect=None)
+    mode = "single"
+    if code != 200 or len(out) != total:
+        mode, chunk = "ranged", 15 * 1024 * 1024
+        parts = g.parallel(4, lambda w: [(i, ranged(ctx, sid, "/root/out.gz", i * chunk, chunk))
+                                         for i in range(w, -(-total // chunk), 4)])
+        out = b"".join(b for _, b in sorted(x for p in parts for x in p))
+        ctx.note(f"single GET of {total} bytes -> HTTP {code} ({len(out)} bytes); fell back to ranged GETs")
     down = time.perf_counter() - t0
-    ctx.time("download_result", down * 1000)
-    ctx.metric("download_MBps", round(len(out) / 1048576 / max(down, 1e-3), 1))
-    if hashlib.sha256(gzip.decompress(out)).hexdigest() != want:
-        raise Fail("the downloaded result does not decompress to the uploaded bytes")
+    ctx.time("download", down * 1000)
+    ctx.metric("download_mode", mode)
+    ctx.metric("download_MBps", round(total / 1048576 / max(down, 1e-3), 1))
+    if len(out) != total or hashlib.sha256(gzip.decompress(out)).hexdigest() != want:
+        raise Fail(f"the downloaded result ({len(out)} of {total} bytes, {mode}) does not decompress to the uploaded bytes")
 
 
 @check("flow.long_lived_autostop_wake", "flow", cost="heavy")
@@ -242,13 +293,13 @@ def long_lived(ctx):
     """A long-lived agent: an ephemeral box with a 1-minute idle timer auto-stops; a request
     to its preview URL wakes it (auto-resume), the request is answered, and the agent's
     state (a running process, a file) is still there."""
-    sid, _ = ctx.create(type="ephemeral", auto_stop_minutes=1, auto_resume=True)
+    sid = make(ctx, template=os.environ.get("GIGA_QUICK_TEMPLATE"), type="ephemeral", auto_stop_minutes=1, auto_resume=True)
     marker = f"giga-wake-{ctx.run_id}"
     g.put_file(ctx, sid, "/root/site/index.html", marker.encode())
     g.serve_http(ctx, sid, 8782, "/root/site")
     pid = start_detached(ctx, sid, "sleep 1000000", "/run/giga-wake.pid")
     url = expose(ctx, sid, 8782)
-    edge_get(ctx, url, "index.html", marker)
+    edge_get(ctx, url, "index.html", marker, sid=sid)
     t0 = time.perf_counter()
     st = g.until(lambda: (lambda s: s if s in ("stopped", "archived") else None)(g.state_of(ctx, sid)),
                  int(os.environ.get("GIGA_AUTOSTOP_WAIT_S", "900")), 10, "the idle box auto-stopping")
@@ -267,7 +318,7 @@ def fork_fanout(ctx):
     """Fork fan-out: prepare a box, fork it 5 times in parallel, each fork does its own
     work; every fork sees the parent's prepared data, none sees a sibling's, and the
     parent is untouched."""
-    sid, _ = ctx.create(shape=(1, 1024, 10))
+    sid = make(ctx, shape=(1, 1024, 10))
     ctx.exec(sid, f"mkdir -p /root/work && echo {ctx.run_id} > /root/work/base && sync")
     def fork(i):
         t0 = time.perf_counter()
@@ -303,14 +354,23 @@ def fork_fanout(ctx):
 
 @check("flow.docker_in_sandbox", "flow", cost="heavy")
 def docker_in_sandbox(ctx):
-    """Docker inside a sandbox (kernel modules): `docker run hello-world` works on a
-    template that ships docker (kmod-ubuntu or the target's GIGA_DOCKER_TEMPLATE)."""
+    """Docker inside a sandbox (kernel modules): on an Ubuntu template the user installs
+    docker.io if the image lacks it, starts dockerd, and `docker run hello-world` works
+    (image pull = egress, overlayfs + bridge = the guest kernel's modules)."""
     names = [t.get("name") for t in _templates(ctx) if t.get("state") == "ready"]
     tpl = os.environ.get("GIGA_DOCKER_TEMPLATE") or next((n for n in ("kmod-ubuntu", "kortix-twin") if n in names), None)
     if not tpl:
         raise Skip("no docker-capable template on this target")
-    sid, _ = ctx.create(template=tpl, shape=(2, 4096, 20))
-    g.need(ctx, sid, "docker")
+    sid = make(ctx, template=tpl, shape=(2, 2048, 20))
+    if not g.has(ctx, sid, "docker"):
+        with step(ctx, "apt_install_docker"):
+            out, rc, _ = ctx.exec(sid, "command -v apt-get >/dev/null || exit 3; apt-get update -qq >/dev/null 2>&1; "
+                                       "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends docker.io ca-certificates >/tmp/apt.log 2>&1; "
+                                       "rc=$?; tail -n 3 /tmp/apt.log; exit $rc", timeout_ms=300000, check_rc=False)
+        if rc == 3:
+            raise Skip(f"template {tpl} has neither docker nor apt-get")
+        if rc != 0:
+            raise Fail(f"apt-get install docker.io failed (rc {rc}): {out[-200:]!r}")
     with step(ctx, "dockerd_ready"):
         ctx.exec(sid, "docker info >/dev/null 2>&1 || (setsid dockerd >/tmp/dockerd.log 2>&1 </dev/null & "
                       "for i in $(seq 1 60); do docker info >/dev/null 2>&1 && break; sleep 1; done); docker info >/dev/null",
