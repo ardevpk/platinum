@@ -169,7 +169,7 @@ State: `running → migrating → starting → running` (migration.ts).
 - **CP-signed route hint** (`x-pt-route` + `x-pt-route-sig`): lets the CP gateway pass the route inline so firewalled hosts skip the Postgres lookup; falls back to local DB query.
 - **Subdomain routing**: `<port>-<shortId>.sbx.<dom>` (regex parse, 200 ms route cache).
 - **Auto-resume**: inbound HTTP to a stopped/archived exposed port fires `/resume` and polls until running (`AUTO_RESUME_MS` 30 s). Only after the port and token checks pass (`previewGate.ts`), and only when the sandbox's `auto_resume` is true; the CP refuses the host key's `/resume` with 403 `auto_resume_disabled` otherwise.
-- **Token inputs**: `?t=`, `x-pt-token`, and `x-pt-preview-token` (preview header). Public exposures skip the token. Bad token → 50 ms delay then 404.
+- **Token inputs**: `?t=`, `x-pt-token`, `x-pt-preview-token` (preview header), and `x-daytona-preview-token` (what the Daytona SDKs send). Public exposures skip the token. Bad token → 50 ms delay then 404.
 - **Raw-TCP HTTP forward**: hand-parses HTTP/1.1 to accept >16 KiB headers (Bun `fetch` rejects them); `PT_EDGE_MAX_HEADERS_BYTES` (1 MiB). WebSocket upgrade with pre-open buffering (≤4 MiB).
 
 ---
