@@ -1,0 +1,17 @@
+#!/bin/sh
+# giga-sync.sh: install verify/giga from gh/feat-giga-eval (or GIGA_REF) onto the bench CP at /opt/giga.
+# Re-run after any checks_*.py lands; the bench timers pick up the new code on their next run.
+set -eu
+REF=${GIGA_REF:-gh/feat/giga-eval}
+KEY=${BENCH_KEY:-$HOME/.ssh/pt_bench_ed25519}
+CP=${BENCH_CP:-root@78.232.61.137}
+cd "$(dirname "$0")/../.."
+git fetch -q gh "${REF#gh/}" 2>/dev/null || true
+git archive --format=tar "$REF" verify/giga | ssh -i "$KEY" -o BatchMode=yes "$CP" \
+  'set -e; rm -rf /opt/giga.new && mkdir -p /opt/giga.new && tar -x -C /opt/giga.new --strip-components=2 &&
+   [ -f /opt/giga/targets.json ] && cp -p /opt/giga/targets.json /opt/giga.new/ || true;
+   [ -f /opt/giga.new/deploy/run.sh ] && cp /opt/giga.new/deploy/run.sh /opt/giga.new/run.sh && chmod +x /opt/giga.new/run.sh || true;
+   [ -f /opt/giga.new/deploy/alert.py ] && cp /opt/giga.new/deploy/alert.py /opt/giga.new/alert.py || true;
+   rm -rf /opt/giga.prev; [ -d /opt/giga ] && mv /opt/giga /opt/giga.prev; mv /opt/giga.new /opt/giga;
+   ls /opt/giga | tr "\n" " "; echo'
+echo "synced $(git rev-parse --short "$REF") -> $CP:/opt/giga"

@@ -14,5 +14,5 @@ try { eval(src); } catch (e) { console.log('EVAL ERROR', e && e.stack); process.
 (async () => {
   try { await globalThis.__tick(); } catch (e) { console.log('TICK ERROR', e && e.stack); process.exit(1); }
   const out = id => (els[id] || {}).innerHTML || '';
-  for (const id of ['wins', 'pw', 'lb', 'suite', 'exps', 'props', 'twin']) console.log(id.padEnd(6), String(out(id).length).padStart(6), 'chars', out(id).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').slice(0, 150));
+  for (const id of ['giga', 'wins', 'pw', 'lb', 'suite', 'exps', 'props', 'twin']) console.log(id.padEnd(6), String(out(id).length).padStart(6), 'chars', out(id).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').slice(0, 150));
 })();

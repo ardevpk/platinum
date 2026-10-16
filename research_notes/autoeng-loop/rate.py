@@ -78,18 +78,24 @@ def sh(cmd, timeout=180):
     return twin.ssh("epyc", cmd, timeout=timeout)
 
 
+GIGA_SLOTS = ((1, 5), (7, 5), (13, 5), (19, 5))  # giga-bench.timer: the full giga eval twin run (verify/giga)
+
+
 def next_suite_slot(now):
+    """The next time the twin is reserved: a suite run (00/3:15) or a giga eval run
+    (01/07/13/19:05). A rating starts only if a block pair fits before it."""
+    slots = []
     for d in range(2):
         day = (now + dt.timedelta(days=d)).date()
-        for h in SUITE_HOURS:
-            slot = dt.datetime(day.year, day.month, day.day, h, 15, tzinfo=dt.timezone.utc)
-            if slot > now:
-                return slot
-    return now + dt.timedelta(hours=3)
+        slots += [dt.datetime(day.year, day.month, day.day, h, 15, tzinfo=dt.timezone.utc) for h in SUITE_HOURS]
+        slots += [dt.datetime(day.year, day.month, day.day, h, m, tzinfo=dt.timezone.utc) for h, m in GIGA_SLOTS]
+    nxt = sorted(s for s in slots if s > now)
+    return nxt[0] if nxt else now + dt.timedelta(hours=3)
 
 
 def estimate_min(profile, blocks):
-    return blocks * (sum(EST_MIN[s] for s in evalspec.PROFILES[profile]) + 1.5) + 3
+    giga = 2 * GIGA_MIN if os.path.exists(GIGA) else 0.0  # one giga correctness pass per arm
+    return blocks * (sum(EST_MIN[s] for s in evalspec.PROFILES[profile]) + 1.5) + 3 + giga
 
 
 def check_spec(spec):
@@ -174,6 +180,44 @@ def fresh_template(t, label, overlay=None):
     return outs if overlay is None else {"warm": outs, "overlay": landed}
 
 
+GIGA = os.environ.get("GIGA_PY", "/opt/giga/giga.py")
+GIGA_MIN = 10.0  # minutes per giga correctness pass (light + heavy), counted once per arm in estimate_min
+
+
+def giga_correctness(label):
+    """giga eval correctness (verify/giga) against the twin AS IT IS NOW, i.e. the arm
+    just installed. Returns {check: {status, detail}}, {} when giga is not installed,
+    or {"_error": ...}. Runs inside the rating, which already holds the twin lock."""
+    if not os.path.exists(GIGA):
+        return {}
+    out = f"{STATE}/giga-{label}.jsonl"
+    try:
+        subprocess.run(["python3", GIGA, "run", "--target", "bench", "--only", "correctness", "--cost", "light,heavy",
+                        "--out", out], timeout=1800, capture_output=True, text=True)
+    except subprocess.TimeoutExpired:
+        return {"_error": "giga correctness timed out (30 min)"}
+    try:
+        rows = [json.loads(x) for x in open(out) if x.strip()]
+        run = [r for r in rows if r.get("header")][-1]["run"]
+    except (OSError, IndexError, ValueError) as e:
+        return {"_error": f"giga produced no results: {e}"}
+    return {r["check"]: {"status": r["status"], "detail": (r.get("detail") or "")[:300]}
+            for r in rows if r.get("run") == run and not r.get("header")}
+
+
+def giga_row(i, a, b):
+    """The release gate row: checks that PASS on the baseline arm and FAIL on the
+    candidate are the candidate's; a check failing on both is pre-existing (noted,
+    not charged)."""
+    bad = ("fail", "error")
+    new = sorted(c for c, v in b.items() if not c.startswith("_") and v["status"] in bad and a.get(c, {}).get("status") == "pass")
+    pre = sorted(c for c, v in b.items() if not c.startswith("_") and v["status"] in bad and a.get(c, {}).get("status") in bad)
+    n = len([c for c in b if not c.startswith("_")])
+    return {"block": i, "arm": "B", "scenario": "giga", "n": n, "verified": n - len(new),
+            "giga_failed": [{"check": c, "detail": b[c]["detail"]} for c in new], "giga_preexisting": pre,
+            "giga_error": b.get("_error") or a.get("_error"), "units": [], "samples": [], "stat": None, "invalid": None}
+
+
 def run_scenario(t, name):
     if name in ("solo", "burst4", "hotgate", "churn", "resume", "resume_remote"):
         return suite.scenario(t, name)
@@ -235,7 +279,7 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
         # Restore to the live value, or the registry default when the key was never set.
         saved_cfg = {k: (live.get(k) or {}).get("value", (live.get(k) or {}).get("default")) for k in spec["app_config"]}
     ledger = ledger or f"{STATE}/rate-{spec['id']}.jsonl"
-    rows, md5s, looks = [], {}, []
+    rows, md5s, looks, giga = [], {}, [], {}
     order = (("B", "A", "A", "B", "B", "A", "A", "B") if spec.get("order") == "BAAB"
              else ("A", "B", "B", "A", "A", "B", "B", "A"))[:blocks]
     K = blocks // 2  # planned looks: one per ABBA block pair
@@ -262,6 +306,20 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
                     led.flush()
                     print(f"[rate {spec['id']}] block {i} {arm} {name:8s} {row['verified']}/{row['n']} stat {row['stat']}"
                           f"{' INVALID ' + inv if inv else ''}", flush=True)
+                # Release gate: giga correctness once per arm (on the twin with that arm installed);
+                # the row lands with the first pair, before the sequential look can stop the rating.
+                if arm not in giga and not spec.get("no_giga"):
+                    status(state="rating", id=spec["id"], producer=spec.get("producer"), profile=profile, blocks=blocks,
+                           block=i + 1, arm=arm, scenario="giga", started=t0, eta=t0 + est * 60)
+                    giga[arm] = giga_correctness(f"{spec['id']}-{arm}")
+                    if "A" in giga and "B" in giga and giga["A"] != {} and giga["B"] != {}:
+                        row = giga_row(i, giga["A"], giga["B"])
+                        rows.append(row)
+                        led.write(json.dumps(row) + "\n")
+                        led.flush()
+                        print(f"[rate {spec['id']}] giga correctness: {row['verified']}/{row['n']} on the candidate"
+                              f"{' NEW FAILURES ' + ','.join(f['check'] for f in row['giga_failed']) if row['giga_failed'] else ''}"
+                              f"{' (pre-existing: ' + ','.join(row['giga_preexisting']) + ')' if row['giga_preexisting'] else ''}", flush=True)
                 if i % 2 == 1 and evalspec.EXAMS[evalspec.EXAM_VERSION].get("method") == "hl" and not spec.get("no_early_stop"):
                     look = evalspec.interim(evalspec.score(rows, profile, evalspec.EXAM_VERSION, suite_rows()), (i + 1) // 2, K)
                     looks.append(look)

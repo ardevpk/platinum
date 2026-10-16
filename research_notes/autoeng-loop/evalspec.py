@@ -288,6 +288,13 @@ def score_hl(rows, profile="default", exam=EXAM_VERSION, suite_rows=None):
     gates = []
     invalid = sorted({r["invalid"] for r in rows if r.get("invalid")})
     for r in rows:
+        if r.get("scenario") == "giga":
+            # Release gate (verify/giga): checks that pass on the baseline arm and fail on the
+            # candidate. A check failing on both arms is pre-existing and not charged.
+            if r.get("giga_failed"):
+                gates.append("giga correctness: the candidate breaks " + "; ".join(
+                    f"{f['check']} ({f['detail'][:120]})" for f in r["giga_failed"]))
+            continue
         if r.get("n") is not None and r.get("verified") is not None and r["verified"] < r["n"]:
             msg = f"{r['scenario']} block {r['block']} arm {r['arm']}: {r['verified']}/{r['n']} verified"
             (invalid if r["arm"] == "A" else gates).append(msg)

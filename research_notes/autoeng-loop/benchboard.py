@@ -51,12 +51,15 @@ _suite: dict = {}
 # The eval leaderboard (rate.py on the bench CP): every candidate rated by the same exam.
 LB_URL = os.environ.get("BENCH_LB_URL", SUITE_URL.rsplit("/", 1)[0] + "/leaderboard.json")
 _lb: dict = {}
+# The giga eval (verify/giga on the bench CP): correctness + every start kind, twin and prod synthetic.
+GIGA_URL = os.environ.get("BENCH_GIGA_URL", SUITE_URL.rsplit("/", 1)[0] + "/giga-summary.json")
+_giga: dict = {}
 
 
 def _suite_poller():
-    global _suite, _lb
+    global _suite, _lb, _giga
     while True:
-        for url, name in ((SUITE_URL, "_suite"), (LB_URL, "_lb")):
+        for url, name in ((SUITE_URL, "_suite"), (LB_URL, "_lb"), (GIGA_URL, "_giga")):
             try:
                 with urllib.request.urlopen(url, timeout=8) as r:
                     globals()[name] = json.loads(r.read().decode())
@@ -209,6 +212,8 @@ code{color:var(--cy);font-size:11px}
    <svg id=knee viewBox="0 0 640 200"></svg>
    <div class=leg><b style="background:#f87171"></b>ready p95 (ms)<b style="background:#36d399"></b>success rate<span id=kneetxt></span></div></div>
 
+ <div class="card span12"><h2>GIGA EVAL · does Platinum work, and how fast does every kind of start feel · twin every 6 h (all checks) · prod synthetic every 15 min (light, real api.platinum.dev) · a release whose candidate breaks a check the baseline passes is a FAIL</h2><div id=giga class=tw></div></div>
+
  <div class="card span12"><h2>WINS PIPELINE · every candidate that beat prod, walked to users: rated → confirmed → CI → merged → staging → prod → measured on prod · refreshed by <code>pae wins</code></h2><div id=wins class=tw></div></div>
 
  <div class="card span12"><h2>PROD WATCH · read-only health of api.platinum.dev (creates, failures, hosts) · refreshed by <code>pae observe</code></h2><div id=pw class=tw></div></div>
@@ -326,6 +331,29 @@ async function tick(){
    `<table style="margin-top:6px"><thead><tr><th>slow-create cause</th><th>n</th><th>p50 ms</th><th>max ms</th><th>share of slow time</th></tr></thead><tbody>`+
    (pw.causes||[]).map(c=>`<tr><td>${c.cause}</td><td>${c.n}</td><td>${r(c.p50)}</td><td>${r(c.max)}</td><td>${c.share_pct}%</td></tr>`).join('')+`</tbody></table>`;
  } else $('pw').innerHTML='<span class=sub>no prod snapshot yet — run <code>pae observe</code></span>';
+ const gg=d.giga||{}, gt=gg.targets||{};
+ if(Object.keys(gt).length){
+   const age=r=>{const m=/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)/.exec(r||'');if(!m)return null;
+     return Math.round((Date.now()-Date.UTC(+m[1],m[2]-1,+m[3],+m[4],+m[5],+m[6]))/60000);};
+   const tnames=Object.keys(gt).sort();
+   const head=tnames.map(t=>{const x=gt[t],a=age(x.run),stale=a!=null&&a>(t==='prod'?45:480);
+     const ok=!x.fail&&!x.error;
+     return `<span class="chip ${ok?'ok':''}" ${ok?'':'style="background:#ef444433;color:#ef4444"'}>${t}: ${x.pass} pass · ${x.fail} fail · ${x.error} err · ${x.skip} skip</span> <span class=sub>${a==null?'':a+' min ago'}${stale?' <b>STALE</b>':''}</span>`;}).join(' &nbsp; ');
+   const cats={};tnames.forEach(t=>Object.values(gt[t].checks||{}).forEach(c=>{cats[c.category]=1;}));
+   const cell=(t,cat)=>{const cs=Object.values(gt[t].checks||{}).filter(c=>c.category===cat);if(!cs.length)return '<td class=sub>—</td>';
+     const p=cs.filter(c=>c.status==='pass').length,f=cs.filter(c=>c.status==='fail'||c.status==='error').length;
+     return `<td style="color:${f?'var(--red)':'var(--grn)'}">${p}/${cs.length}${f?' ✗'+f:''}</td>`;};
+   const matrix=`<table><thead><tr><th>category</th>${tnames.map(t=>`<th>${t}</th>`).join('')}</tr></thead><tbody>`+
+     Object.keys(cats).sort().map(cat=>`<tr><td>${cat}</td>${tnames.map(t=>cell(t,cat)).join('')}</tr>`).join('')+`</tbody></table>`;
+   const fails=tnames.flatMap(t=>(gt[t].failed||[]).map(f=>`<tr><td>${t}</td><td><code>${f.check}</code></td><td class=sub>${(f.detail||'').replace(/</g,'&lt;').slice(0,220)}</td></tr>`));
+   const kinds={};tnames.forEach(t=>Object.keys(gt[t].start_kinds||{}).forEach(k=>{kinds[k]=1;}));
+   const sk=Object.keys(kinds).sort().map(k=>`<tr><td><code>${k}</code></td>`+tnames.map(t=>{const v=(gt[t].start_kinds||{})[k];
+     return v?`<td>${Math.round(v.p50)}</td><td>${Math.round(v.p90)}</td><td class=sub>${v.n}</td>`:'<td class=sub>—</td><td class=sub>—</td><td class=sub>—</td>';}).join('')+'</tr>').join('');
+   $('giga').innerHTML=`<div style="margin-bottom:8px">${head}</div>`+
+     (fails.length?`<table style="margin-bottom:8px"><thead><tr><th>target</th><th>failing check</th><th>detail</th></tr></thead><tbody>${fails.join('')}</tbody></table>`:'<div class="chip ok" style="margin-bottom:8px">every correctness check passes on every target</div>')+
+     `<div style="display:flex;gap:18px;flex-wrap:wrap"><div>${matrix}</div>`+
+     (sk?`<div><table><thead><tr><th>start kind (ms to first command)</th>${tnames.map(t=>`<th>${t} p50</th><th>p90</th><th>n</th>`).join('')}</tr></thead><tbody>${sk}</tbody></table></div>`:'')+`</div>`;
+ } else $('giga').innerHTML='<span class=sub>no giga eval run yet (bench CP :8080/giga-summary.json)</span>';
  const wn=d.wins||{};
  if(wn.ts){const rows=wn.rows||[],age=Math.round((Date.now()/1000-wn.ts)/60),stg={};
    rows.forEach(r=>{const k=r.next.split(':')[0].split(' (')[0];stg[k]=(stg[k]||0)+1;});
@@ -448,7 +476,7 @@ class H(BaseHTTPRequestHandler):
                                    "last_records": last, "knee": _read_json(KNEE),
                                    "fidelity": FIDELITY, "experiments": _read_json(EXPERIMENTS),
                                    "twin": _read_json(TWIN), "proposals": _proposals(), "suite": _suite,
-                                   "leaderboard": _lb, "prodwatch": _read_json(PRODWATCH), "wins": _read_json(WINS)}).encode()
+                                   "leaderboard": _lb, "prodwatch": _read_json(PRODWATCH), "wins": _read_json(WINS), "giga": _giga}).encode()
             self.send_response(200); self.send_header("content-type", "application/json")
             self.end_headers(); self.wfile.write(body)
         else:

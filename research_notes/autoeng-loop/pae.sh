@@ -49,6 +49,18 @@ regs = s.get("regressions") or {}
 vals = " ".join(f"{k}={(v.get('stat') or {}).get('value') or (v.get('phases') or {}).get('total', {}).get('p50')}" for k, v in (s.get("scenarios") or {}).items())
 flags = [k for k, r in regs.items() if r.get("flag")]
 print(f"SUITE   last {f(s.get('ts'))}  {vals}  " + ("INVALID " + "; ".join(s["invalid"]) if s.get("invalid") else "") + ("FLAGGED " + ",".join(flags) if flags else "no regression"))
+try:
+    g = get("/giga-summary.json").get("targets") or {}
+    for tgt in sorted(g):
+        x = g[tgt]
+        bad = "; ".join(f"{e['check']}: {e['detail'][:80]}" for e in (x.get("failed") or [])[:3])
+        print(f"GIGA    {tgt:5s} run {x.get('run')}  {x.get('pass')} pass {x.get('fail')} fail {x.get('error')} err {x.get('skip')} skip" + (f"  FAILING {bad}" if bad else ""))
+except Exception as e:  # noqa: BLE001
+    print(f"GIGA    no summary ({e})")
+try:
+    print("GIGA    watch: " + urllib.request.urlopen(base + "/giga-watch.txt", timeout=10).read().decode().strip()[:300])
+except Exception:  # noqa: BLE001
+    pass
 PY
   ;;
 
