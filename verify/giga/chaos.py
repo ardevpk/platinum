@@ -328,7 +328,16 @@ class KillVmm(Fault):
             if u:
                 self.details.update(host=h[0], unit=u[0])
                 self.t_inject = time.time()
-                host_run(h, f"systemctl kill -s SIGKILL {u[0]}", check=True)
+                # `systemctl kill` on a pt-vm scope can refuse ("Failed to send signal SIGKILL to
+                # auxiliary processes: Invalid argument", load lane 2026-10-16): then kill every pid
+                # in the scope's cgroup directly — what a host OOM-kill or a crash does to the VMM.
+                cg = f"/sys/fs/cgroup/pt.slice/pt-vms.slice/{u[0]}/cgroup.procs"
+                out = host_run(h, f"systemctl kill -s SIGKILL {u[0]} 2>&1 && echo KILLED || "
+                                  f"{{ for p in $(cat {cg} 2>/dev/null || cat $(find /sys/fs/cgroup -name {u[0]} -type d | head -1)/cgroup.procs); "
+                                  f"do kill -9 $p && n=$((n+1)); done; echo KILLED_PIDS=${{n:-0}}; }}", timeout=60)
+                self.details["kill"] = out.strip()[-120:]
+                if "KILLED" not in out or "KILLED_PIDS=0" in out:
+                    raise Fail(f"kill_vmm: could not kill {u[0]}: {out.strip()[-200:]}")
                 self.t_restored = time.time()
                 return
         raise Fail(f"kill_vmm: no VMM scope for {self.sid} on any host")

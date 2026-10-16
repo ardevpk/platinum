@@ -108,6 +108,27 @@ Each scenario lists:
   - **Solo baseline first:** get ×20, exec ×20, expose ×10, local and remote resumes ×4 each, create ×3.
   - **Harness rows:** an arrival with no ready box is a harness row, not a platform error. Above 1%, the run is INVALID (skip with the reason).
   - **Deviation:** expose is verified by its response (a URL), not fetched through the edge; L12 owns the edge.
+- **Results, load lane, 2026-10-16** (run `20261016T212708-795f40`): prod code e4ebc8cd8, 2 hosts, 11 orgs, 88% remote starts, 10 min per level. **FAIL** on the remote resume tail.
+
+  | level | ok ops/s | hard errors | create p50 / p99 (sheds) | remote resume p50 / p99 (sheds) | local resume p99 | exec p99 | GET p99 |
+  |---|---|---|---|---|---|---|---|
+  | solo | — | 0 | 928 / 932 | 418 / 465 | 385 | 20 | 18 |
+  | 1× (18/s) | 18.1 | 0 | 820 / 851 (3/15 × 503) | 454 / **2,993** (16/108 × 503) | 575 | 25 | 21 |
+  | 2× (36/s) | 35.7 | 0 | 823 / 1,099 (0) | 476 / 1,031 (0) | 467 | 24 | 23 |
+  | 4× (72/s) | 71.8 | 1 / 38,926 | 893 / 1,082 (15/61 × 503) | 633 / **8,785** (81/366 × 503) | 1,764 | 45 | 43 |
+
+  - **The remote resume tail is the only guardrail break:** p99 is 6.4× solo at 1× and 2.2× at 2×. It is prod's most-weighted start kind (exam weight .863).
+  - **Cause (host `[resume-timing]`):** the restore itself stays under 0.65 s. The tail is the S3 fetch's `memory_materialize` phase, whose slowest fetches cluster at 8.2–8.6 s on both hosts. A fixed stall, likely a chunk-GET timeout plus retry (giga-findings.md).
+  - **503 sheds on starts:**
+    - 15% of remote resumes at 1× (the first level, just after the pool filled);
+    - 0 at 2×;
+    - 22% at 4×.
+
+    Prod's `/start` 503 share is 15.6% (#1596).
+  - **Everything else:**
+    - exec, GET and expose stay ≤1.3× solo at 1× and 2×;
+    - local resume p99 is 4.6× at 4×;
+    - hard errors: 1 in about 68k ops.
 
 **L4 `load.noisy_neighbour`, host contention** (built)
 - **Why:** one tenant must not slow another on the same host.
