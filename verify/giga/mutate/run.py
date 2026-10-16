@@ -70,7 +70,7 @@ SETS = {
     "exposure_flip_on_resume": ["network.exposure_mode_survives_stop_start"],
     "latency_create_800": PERF + ["lifecycle.create_wait_running"],
     "latency_start_800": PERF + ["lifecycle.stop_start_wait_params"],
-    "latency_exec_300": PERF,
+    "latency_exec_300": PERF + ["exec.rtt"],
 }
 LATENCY_MS = {"latency_create_800": 800, "latency_start_800": 800, "latency_exec_300": 300}
 RESOURCE_ROUTES = {"sec_": "/v1/secrets/", "wh_": "/v1/webhooks/", "key_": "/v1/auth/api-keys/",

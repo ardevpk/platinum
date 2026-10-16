@@ -113,3 +113,26 @@ def managed_process(ctx):
         raise Fail(f"DELETE /processes/{handle} -> {code}: {str(b)[:160]}")
     out, _, _ = ctx.exec(sid, "pgrep -x sleep >/dev/null && echo alive || echo gone", check_rc=False)
     ctx.metric("after_delete", out.strip())
+
+
+@check("exec.rtt", "exec", kind="perf", cost="light")
+def exec_rtt(ctx):
+    """Steady-state round trip of the op users call most: exec on a running box, plus a small
+    file read. Start-kind timings are too noisy on a shared fleet to show a +300 ms exec path
+    (MUTATION.md: latency_exec_300 was missed); 30 sequential execs on one warm box are not."""
+    sid, _ = ctx.create()
+    ctx.wait_state(sid, {"running"}, timeout=180)
+    for _ in range(5):  # warm the agent connection and the API's sandbox cache
+        ctx.exec(sid, "true")
+    for _ in range(30):
+        out, _, ms = ctx.exec(sid, "echo rtt")
+        if out.strip() != "rtt":
+            raise Fail(f"exec answered {out[:60]!r}, wanted 'rtt'")
+        ctx.time("exec_rtt", ms)
+    g.put_file(ctx, sid, "/root/giga-rtt.txt", b"r" * 64)
+    for _ in range(10):
+        t0 = time.perf_counter()
+        _, body = g.get_file(ctx, sid, "/root/giga-rtt.txt")
+        ctx.time("file_read_rtt", (time.perf_counter() - t0) * 1000.0)
+        if body != b"r" * 64:
+            raise Fail(f"small file read back {body[:20]!r}")
