@@ -248,6 +248,10 @@ func main() {
 	// (legacy.go). Also before any side effect.
 	maybeRunLegacyEntry()
 
+	// Every child inherits these from the agent (childenv.go). Only the agent
+	// itself: the helpers above are short-lived commands a user may ^C.
+	handleJobControlSignals()
+	fixLoginEnv()
 	if os.Getenv("PATH") == "" {
 		os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
 	}
