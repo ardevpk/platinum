@@ -100,7 +100,8 @@
      18088,
      18089
     ]
-   }
+   },
+   "admin_key_file": "/etc/giga/dev-admin.key"
   }
  }
 }
