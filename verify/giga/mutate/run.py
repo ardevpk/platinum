@@ -193,17 +193,23 @@ def score(out):
                 cells[c] = "CAUGHT"
                 continue
             if mut in LATENCY_MS:
+                # A shift counts when the median moved by half the injected delay AND by more
+                # than the control's own spread (2 x MAD): one lucky sample is not a detection.
                 moved = []
                 for k, v in r.get("timings", {}).items():
-                    b = med(base.get("timings", {}).get(k, []))
-                    m = med(v)
+                    bv = base.get("timings", {}).get(k, [])
+                    b, m = med(bv), med(v)
                     if b is not None and m is not None:
-                        moved.append((k, m - b))
-                best = max(moved, key=lambda kv: kv[1]) if moved else None
-                if best and best[1] >= LATENCY_MS[mut] / 2:
-                    cells[c] = f"CAUGHT (+{best[1]:.0f} ms {best[0]})"
+                        floor = 2 * med([abs(x - b) for x in bv]) if len(bv) > 1 else 0.0
+                        moved.append((k, m - b, floor, len(bv)))
+                hits = [x for x in moved if x[1] >= LATENCY_MS[mut] / 2 and x[1] > x[2]]
+                if hits:
+                    k, d, fl, n = max(hits, key=lambda x: x[1])
+                    cells[c] = f"CAUGHT (+{d:.0f} ms {k}, n={n}, noise {fl:.0f} ms)"
                     continue
-                cells[c] = f"missed (max +{best[1]:.0f} ms {best[0]})" if best else "missed (no timing)"
+                best = max(moved, key=lambda x: x[1]) if moved else None
+                cells[c] = (f"missed (best {best[1]:+.0f} ms {best[0]}, n={best[3]}, noise {best[2]:.0f} ms)" if best
+                            else "missed (no timing)")
                 continue
             cells[c] = "missed"
         valid = [v for v in cells.values() if not v.startswith("n/a")]
@@ -261,7 +267,7 @@ def main():
     runs_path = os.path.join(a.out, "runs.json")
     meta = json.load(open(runs_path)) if os.path.exists(runs_path) else {"base": a.base, "runs": {}}
     if "none" not in meta["runs"]:
-        allc = uniq(c for m in SETS.values() for c in m)
+        allc = uniq(c for k, m in SETS.items() for c in m if a.mutations == "all" or k in muts)
         meta["runs"]["none"] = run_one("none", allc, base, keyfiles, a.out, a.port, a.parallel, a.timeout * 2)
         json.dump(meta, open(runs_path, "w"), indent=1)
         print(json.dumps(meta["runs"]["none"]), flush=True)

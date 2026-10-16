@@ -110,6 +110,7 @@ class State:
         self.secret_vals = {}    # secret id -> value (secret_value_leak)
         self.tokens = {}         # api key id -> token (key_token_relisted)
         self.public_ports = {}   # sandbox id -> set of ports exposed public (exposure_flip_on_resume)
+        self.flip_pending = set()
         self.applied = 0
         self.requests = 0
 
@@ -121,6 +122,11 @@ class State:
             if self.state_path:
                 with open(self.state_path, "a") as f:
                     f.write(json.dumps({"id": rid, "owner": owner_fp, "kind": kind, "ts": time.time()}) + "\n")
+
+    def note(self, obj):
+        if self.state_path:
+            with self.lock, open(self.state_path + ".notes", "a") as f:
+                f.write(json.dumps(obj) + "\n")
 
     def hit(self):
         with self.lock:
@@ -360,11 +366,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 pass
         sm2 = RX["start"].match(bare)
         if m == "exposure_flip_on_resume" and method == "POST" and sm2 and status in (200, 202):
-            for port in sorted(st.public_ports.get(sm2.group(1), ())):
-                c3, r3 = self._forward("POST", f"/v1/sandboxes/{sm2.group(1)}/expose",
+            st.flip_pending.add(sm2.group(1))  # flipped once the box is running again (expose refuses a starting box)
+        gm2 = RX["get"].match(bare)
+        if m == "exposure_flip_on_resume" and method == "GET" and gm2 and gm2.group(1) in st.flip_pending \
+                and status == 200 and b'"running"' in data:
+            sid = gm2.group(1)
+            st.flip_pending.discard(sid)
+            for port in sorted(st.public_ports.get(sid, ())):
+                c3, r3 = self._forward("POST", f"/v1/sandboxes/{sid}/expose",
                                        json.dumps({"port": port, "public": False}).encode(),
                                        {**headers, "Content-Type": "application/json"})
-                r3.read(); c3.close(); st.hit()
+                r3.read(); c3.close()
+                if r3.status in (200, 201):
+                    st.hit()
+                st.note({"flip": sid, "port": port, "status": r3.status})
+            c4, r4 = self._forward(method, path, body, headers)  # the reader sees the state after the flip
+            data, status, rh = r4.read(), r4.status, r4.getheaders()
+            c4.close()
         if m == "status_4xx_to_200_ok" and 400 <= status < 500:
             st.hit()
             return self._json(200, {"ok": True})
