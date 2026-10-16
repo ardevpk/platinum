@@ -41,6 +41,7 @@ import { sandboxesRoute } from './api/sandboxes';
 import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
 import { startVolumeLoops } from './vol/gc';
 import { sandboxRegionRouter } from './crossRegionProxy';
+import { terminalPreflight } from './terminalPreflight';
 import { releaseResidencyCopies } from './templateResidency';
 import { mergeSiblingRegions } from './regionFanout';
 import { hostsRoute } from './api/hosts';
@@ -3496,10 +3497,24 @@ const server = Bun.serve({
           return new Response('forbidden: this API key is scoped to another sandbox', { status: 403 });
         }
       }
-      // Sandbox ownership check — org callers can only terminal into their own
-      // sandboxes. Admin bypasses (sees every org).
+      // Ownership, runtime, state and the Upgrade header are all refused HERE,
+      // with an HTTP status, rather than as a close frame after the 101 — see
+      // terminalPreflight.ts. websocket.open re-reads the row and repeats the
+      // ownership and runtime checks for whatever changed in between.
+      {
+        const { sandboxes } = await import('./db/schema');
+        const { eq } = await import('drizzle-orm');
+        const [row] = await db.select({
+          orgId: sandboxes.orgId, state: sandboxes.state, runtime: sandboxes.runtime, deletedAt: sandboxes.deletedAt,
+        }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+        const refused = terminalPreflight(sandboxId, row, auth, req.headers.get('upgrade'));
+        if (refused) return refused;
+      }
       const ok = srv.upgrade(req, { data: { sandboxId, authRole: auth.role, authOrgId: auth.orgId } as any });
-      return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
+      // The Upgrade header was checked above, so a refused upgrade is a malformed
+      // handshake (no Sec-WebSocket-Key, wrong version): the caller's, not ours.
+      return ok ? (undefined as any) : new Response(JSON.stringify({ error: 'invalid websocket handshake', code: 'bad_request' }),
+        { status: 400, headers: { 'content-type': 'application/json' } });
     }
     return app.fetch(reqWithPeer, srv);
   },
