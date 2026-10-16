@@ -647,6 +647,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // missing/wrong-shape/wrong-host snapshot or attached volumes just give a
   // normal cold-boot. See docs/stateful-templates.md.
   'flags.stateful_templates': { type: 'boolean', default: true, category: 'flags', description: 'Spawn capture=stateful templates via warm-snapshot CoW-fork (restore_clone). ON by default; cold-boot is always the fallback (missing snapshot, shape mismatch, volumes attached).' },
+  'flags.inline_guest_contract': { type: 'boolean', default: false, category: 'flags', description: 'Default and inline-image templates (`inline-<spec hash>`, what a create with no template or `pt-base` boots) include GUEST_CONTRACT (apps/api/src/guestContract.ts) in their cache key, so a guest-facing change to template-from-docker.sh (pt-init, env files, sysctl.d, entrypoint) reaches them. Without it they never rebuild: the cache is keyed by the image spec alone (giga eval 2026-10-16: ^C, HOME and snapshot scrub fixes merged and never reached any default template). On a bump the next create is served the previous ready build at once while the new one builds in the background; nobody waits a build. The in-VM agent itself reaches old templates through PT_PLATFORM_AGENT=1 on the host, not through this. Read per-call; OFF keeps the old names byte for byte.' },
   // ── feature flags. Operator kill-switch: default true == no change.
   'flags.sandbox_creation_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master switch for new customer sandbox creation (POST /v1/sandboxes). Admins exempt. Set false to pause creation fleet-wide during an incident without a deploy.' },
   // EXPERIMENTAL on-demand app deployments (/v1/apps). OFF by default → the whole
@@ -999,6 +1000,7 @@ export const K = {
   BACKUP_MAX_NEW_CLAIMS_PER_HOST_PER_CYCLE: 'backup.max_new_claims_per_host_per_cycle',
   ONDEMAND_RESTORE: 'flags.ondemand_restore',
   STATEFUL_TEMPLATES: 'flags.stateful_templates',
+  INLINE_GUEST_CONTRACT: 'flags.inline_guest_contract',
   SANDBOX_CREATE:   'flags.sandbox_creation_enabled',
   GITHUB_APP_ID:          'github.app_id',
   GITHUB_APP_SLUG:        'github.app_slug',
