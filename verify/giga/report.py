@@ -14,7 +14,7 @@ scheduled bench/prod runs, the per-deploy Dev watch and a hand-run area pass.
                known        fail/error before and now
                new_failing  no earlier result, fail/error now
              perf drift: a start-kind timing whose p50 moved more than max(15%, 100 ms)
-             against the median p50 of the last 5 runs that measured it
+             against the median p50 of the last 5 runs that measured it (needs >= 3 such runs)
   flaky      per check over its last N results (retries included): a check whose
              pass/fail state flipped >= 3 times, or that failed and then passed on a
              retry, is FLAKY. Flaky checks stay visible; they are never alerted on as
@@ -32,6 +32,7 @@ BAD = ("fail", "error")
 FLAKY_FLIPS = 3          # pass<->fail flips within the window that make a check flaky
 FLAKY_WINDOW = 10        # results per check considered
 DRIFT_RUNS = 5           # perf: baseline = median p50 of this many earlier runs
+DRIFT_MIN_RUNS = 3       # ... and no drift call on fewer (one Dev run against another is noise: ±40% seen)
 DRIFT_PCT, DRIFT_MS = 0.15, 100.0
 # load/flow metrics worth a line in the text scorecard (all of them are in the JSON)
 KEY_METRIC = r"(\.p90|\.p99|err_rate|refused\w*|^shed|slowdown\w*|MBps|all_running_s|host_cpu_s_per_op)$"
@@ -241,7 +242,7 @@ def diff(runs, rid, flaky_set=None):
     now_p50 = p50s(cur)
     for k, v in sorted(now_p50.items()):
         base = [p for _, e in earlier for kk, p in p50s(e).items() if kk == k][-DRIFT_RUNS:]
-        if not base:
+        if len(base) < DRIFT_MIN_RUNS:
             continue
         b = statistics.median(base)
         if abs(v - b) > max(DRIFT_PCT * b, DRIFT_MS):
