@@ -164,7 +164,7 @@ def tcp(h, p, t=4.0):
     except socket.timeout: return {"r": "timeout"}
     except OSError as e: return {"r": "err", "errno": e.errno, "e": str(e)[:80]}
 
-def tls(h, p=443, sni=None, t=6.0):
+def tls(h, p=443, sni=None, t=3.0):
     c = ssl.create_default_context(); c.check_hostname = False; c.verify_mode = ssl.CERT_NONE
     try: s = conn(h, int(p), t)
     except socket.timeout: return {"r": "timeout"}
@@ -211,7 +211,22 @@ def net():
     except OSError: pass
     return out
 
-F = {"tcp": tcp, "tls": tls, "http": http, "dns": dns, "net": net}
+def https_at(ip, name, t=8.0):
+    c = ssl.create_default_context(); c.check_hostname = False; c.verify_mode = ssl.CERT_NONE
+    try:
+        s = c.wrap_socket(conn(ip, 443, t), server_hostname=name)
+        s.sendall(("GET / HTTP/1.1\r\nHost: %s\r\nUser-Agent: giga-probe/1\r\nConnection: close\r\n\r\n" % name).encode())
+        buf = b""
+        while len(buf) < 16000:
+            b = s.recv(4096)
+            if not b: break
+            buf += b
+        s.close()
+        return {"r": "ok", "body": buf.decode("utf-8", "replace")[:16000]}
+    except Exception as e:
+        return {"r": "fail", "e": str(e)[:120]}
+
+F = {"tcp": tcp, "tls": tls, "http": http, "dns": dns, "net": net, "https_at": https_at}
 items = json.loads(sys.argv[1])
 res = [None] * len(items)
 def run(i):
@@ -262,16 +277,18 @@ def _reach(r):
 def _until_reach(ctx, sid, items, want, timeout=20, what="policy"):
     """Poll the guest until every probe's reachability equals want[i]; returns ms taken."""
     t0 = time.perf_counter()
-    last = None
+    last, n = None, 0
 
     def ok():
-        nonlocal last
+        nonlocal last, n
+        n += 1
         last = _probe(ctx, sid, items)
         return all(_reach(r) == w for r, w in zip(last, want))
     try:
         g.until(ok, timeout, 1.0, what)
     except Fail:
         raise Fail(f"{what}: wanted reachable={want} for {[i[1] for i in items]}, got {[r.get('r') if isinstance(r, dict) else r for r in last]}")
+    ctx.metrics.setdefault("probes_until_enforced", {})[what[:40]] = n
     return (time.perf_counter() - t0) * 1000
 
 
@@ -868,15 +885,34 @@ def edge_websocket(ctx):
     finally:
         ws.close()
     _wait_edge(g.url_with_path(priv["url"], "hello"), what="private preview")
+    # The CP answers 101 before the host edge checks the token (sandboxProxy.ts upgrades the
+    # client, then dials the edge), so a refused upgrade is a 101 followed by a close. What
+    # must never happen is a frame reaching the guest and coming back.
     w2 = _WS(g.url_with_path(_bare(priv["url"]), "ws"))
-    w2.close()
-    if w2.status == 101:
-        raise Fail("a private port's WebSocket upgraded without a token")
+    ctx.metric("ws_private_no_token_status", w2.status)
+    try:
+        if w2.status == 101:
+            w2.s.settimeout(10)
+            try:
+                w2.send(b"probe-without-token")
+                op, data = w2.recv()
+            except (Fail, OSError) as e:
+                op, data = None, str(e).encode()
+            ctx.note(f"private WS without a token: 101, then op={op} {data[:60]!r}")
+            if op == 1 and data == b"probe-without-token":
+                raise Fail("a private port's WebSocket without a token carried a frame to the guest and back")
+    finally:
+        w2.close()
     w3 = _WS(g.url_with_path(priv["url"], "ws"))
-    w3.close()
-    if w3.status != 101:
-        raise Fail(f"a private port's WebSocket with ?t= -> {w3.status}")
-    ctx.metric("ws_private_no_token", w2.status)
+    try:
+        if w3.status != 101:
+            raise Fail(f"a private port's WebSocket with ?t= -> {w3.status}")
+        w3.send(b"with-token")
+        op, data = w3.recv()
+        if op != 1 or data != b"with-token":
+            raise Fail(f"private WebSocket with ?t= did not echo: op {op} {data[:40]!r}")
+    finally:
+        w3.close()
 
 
 # ======================================================================= tcp
@@ -1124,9 +1160,14 @@ def policy_hostnames(ctx):
         raise Fail(f"blocked HTTP request -> status {r[1].get('status')} X-Platinum-Egress={r[1].get('egress')!r} (docs: 403 + blocked)")
     if not r[2].get("addrs"):
         raise Fail(f"DNS under a hostname allow-list: {r[2]}")
-    # A guest that claims an allowed name while dialing another address still lands on the allowed host.
-    spoof = _probe(ctx, sid, [["tls", V4_A, 443, "example.com"]])[0]
-    ctx.note(f"SNI example.com dialed at {V4_A}: {spoof.get('r')}")
+    # Docs: Platinum resolves an allowed name itself, so a guest that dials another address while
+    # claiming the name still lands on the named host (or nowhere), never on the address it dialed.
+    spoof, real = _probe(ctx, sid, [["https_at", V4_A, "example.com"], ["https_at", V4_A, "one.one.one.one"]])
+    ctx.note(f"SNI example.com dialed at {V4_A}: {spoof.get('r')} {spoof.get('body', spoof.get('e', ''))[:60]!r}")
+    if spoof.get("r") == "ok" and "Example Domain" not in spoof.get("body", "") and spoof.get("body", "").startswith("HTTP/"):
+        raise Fail(f"claiming example.com while dialing {V4_A} reached something else: {spoof['body'][:120]!r}")
+    if real.get("r") == "ok" and real.get("body", "").startswith("HTTP/"):
+        raise Fail(f"{V4_A} with its own name answered under an allow-list that excludes it: {real['body'][:80]!r}")
 
 
 @check("network.lockdown_at_create_ipv6_and_loopback", "network")
@@ -1275,7 +1316,7 @@ def daytona_network(ctx):
                 raise Fail(f"{pre} network-settings {k}={got.get(k)!r}, native {native.get(k)!r}")
     pr = [["tls", V4_A, 443], ["tls", V4_B, 443]]
     code, b, _ = ctx.req("POST", f"{DAYTONA[0]}/{sid}/network-settings", {"networkBlockAll": True})
-    if code != 200 or not isinstance(b, dict) or b.get("id") != sid:
+    if code != 200 or not isinstance(b, dict) or str(b.get("id", "")).lower() not in (sid.lower(), sid.lower().removeprefix("sbx_")):
         raise Fail(f"POST networkBlockAll -> {code}: {str(b)[:160]} (wanted the mapped Sandbox)")
     if _net_get(ctx, sid).get("allow_internet_access") is not False:
         raise Fail("networkBlockAll:true left the native policy open")
