@@ -549,6 +549,9 @@ def main():
     cv.add_argument("--latest", action="store_true", help="only the latest run of the target")
     cv.add_argument("--include", help="also count these normally skipped tags, e.g. admin")
     cv.add_argument("--json")
+    ll = sub.add_parser("loadlab-run", help="one Load Lab run (LOADLAB.md); started by loadlab.py via systemd-run")
+    ll.add_argument("--spec", required=True)
+    ll.add_argument("--id", required=True)
     s = sub.add_parser("summary")
     s.add_argument("--in", dest="inp", required=True)
     s.add_argument("--json")
@@ -558,6 +561,9 @@ def main():
         for c in load_checks().values():
             print(f"{c.id:44s} {c.kind:11s} {c.category:12s} {c.cost:11s} {c.doc.splitlines()[0][:70] if c.doc else ''}")
         return 0
+    if a.cmd == "loadlab-run":
+        import loadlab_engine
+        return loadlab_engine.main(a.spec, a.id)
     if a.cmd == "run":
         return cmd_run(a)
     if a.cmd == "coverage":

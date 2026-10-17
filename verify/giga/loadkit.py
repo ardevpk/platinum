@@ -344,6 +344,7 @@ while :; do
   [ -n "$nic" ] && printf 'net %s %s\n' "$(cat /sys/class/net/$nic/statistics/rx_bytes)" "$(cat /sys/class/net/$nic/statistics/tx_bytes)"
   cg=/sys/fs/cgroup/pt.slice/pt-vms.slice
   [ -r $cg/memory.current ] && printf 'vms %s %s\n' "$(cat $cg/memory.current)" "$(awk '{a[$1]=$2} END {print a["high"]+0, a["max"]+0, a["oom_kill"]+0}' $cg/memory.events)"
+  printf 'nvm %s\n' "$(ls -d $cg/pt-vm-* 2>/dev/null | wc -l)"
   printf 'E\n'
   sleep %INTERVAL%
 done
@@ -432,6 +433,8 @@ class Telemetry:
                 cur["net_rx"], cur["net_tx"] = int(f[1]), int(f[2])
             elif f[0] == "vms" and len(f) == 5:
                 cur["vms"] = [int(x) for x in f[1:]]
+            elif f[0] == "nvm" and len(f) == 2 and f[1].isdigit():
+                cur["nvm"] = int(f[1])
             elif len(f) == 5 and "/" in f[3]:
                 cur["load1"] = float(f[0])
             elif f[0] == "E":
@@ -459,6 +462,8 @@ class Telemetry:
                     if "df_used" in cur:
                         h.update(data_disk_used_gb=round(cur["df_used"] / 1e9, 1),
                                  data_disk_used_pct=round(100.0 * cur["df_used"] / max(1, cur["df_size"]), 1))
+                    if "nvm" in cur:  # running VM cgroups under pt-vms.slice (the Load Lab's per-host VM count)
+                        h["vms_n"] = cur["nvm"]
                     if "vms" in cur:  # pt-vms.slice: memory, and cumulative MemoryHigh / MemoryMax / OOM-kill events
                         h.update(vms_slice_mb=cur["vms"][0] // 1048576, slice_high_total=cur["vms"][1],
                                  slice_max_total=cur["vms"][2], slice_oom_kill_total=cur["vms"][3])

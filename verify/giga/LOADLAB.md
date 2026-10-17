@@ -88,6 +88,65 @@ The Load Lab is a **runner + API on the bench CP** and **a page in the panel**.
  "state_loss": 0, "leaked": 0}
 ```
 
+## API response shapes (as built)
+
+All times are unix seconds (float). Every error is a JSON object `{"error": "...", "code": "..."}`:
+`unauthorized` (401), `not_found` (404), `invalid_spec` (400), `rate_limited` (429, with
+`Retry-After`), `payload_too_large` (413), `internal` (500). `GET /health` needs no token.
+
+- `GET /v1/catalog` returns:
+  - `targets`: `[{id, giga_target, scale, lock, holder, busy, hosts, cpus_note, max_mix_rate_x, queued}]`.
+    `holder` is who holds the lane's lock, or `"release gate queued (…)"` on the twin.
+  - `generators`: `[{id, name, what, kind (load|fault|scenario), needs_host, dangerous, targets, intensity{min,max,default} | rate_x{min,default,max{target:x}}}]`.
+  - `workflows`: `[{id, name, kind, gap_budget_ms, latency_budget_x, what}]`.
+  - `checks`: `[{id, category, kind, cost, what}]`.
+  - `presets`: `[{id, name, spec}]`.
+  - `limits`: the caps.
+- `POST /v1/runs` → 201 `{id, state: "queued", warnings: [...], spec: <the clean, clamped spec>}`.
+- `GET /v1/runs?limit=50` → `{runs: [{id, label, target, state, created, started, ended, summary, error}]}`, newest first.
+  Here `summary` is the short form: `{grades, shed_pct, err_pct, achieved_ops_s, state_loss, leaked, checks{id:{pass,fail}}}`.
+- `GET /v1/runs/{id}` → the status (`id, state, phase, holder, created, launched, started, running_since, ended, warnings, error, target`) plus `spec` and the full `summary` once done.
+- `GET /v1/runs/{id}/series?since=<t>` → `{id, state, now, points: [<Series>]}`: every point with `t > since`, at most 3600 per call.
+- `GET /v1/runs/{id}/events?since=<t>` → `{id, now, events: [{t, type, ...}]}`.
+  - `type` is one of: `phase`, `generator`, `baseline`, `workflow`, `check`, `shed_burst`, `fault`, `state_loss`, `brake`, `note`, `error`.
+- `POST /v1/runs/{id}/stop` → 202 `{id, state: "stopping"}` for a running run; 200 `{id, state: "stopped"}` for a queued one.
+- `GET /v1/compare?a=&b=` → `{a: <summary>, b: <summary>, delta: {achieved_ops_s, shed_pct, err_pct, host_cpu_peak, cp_loop_lag_ms_peak, state_loss, p99_ms{op}, grades{row: [a, b]}}}`.
+
+**States:** `queued` → `launching` (the API handed the run to systemd; a few seconds) → `waiting` (for the lock; `holder` says why) → `warmup` → `running` → `cooldown` → `done` | `failed` | `stopped`.
+- `phase` during `warmup` is one of:
+  - `setup`: continuous victims start;
+  - `baseline`: C0 is measured;
+  - `load`: generators start, then the warm-up wait.
+- A run whose runner unit vanished without writing a final state is reported as `failed`.
+
+**Series fields, as built:**
+- `load`: the generators' requests in that second.
+  - Every request the generator orgs send counts, both the aggressor columns and `mix`.
+  - `by_op` keys are `create, start, stop, exec, get, list, expose, fork, process, files, delete, template, read, other`.
+  - `p50_ms`/`p99_ms` are over the trailing 10 s of successful requests.
+  - `shed_s` is keyed by status code; `err_s` counts code 0 and 5xx other than 503.
+- `host`: per host. `cpu`, `mem_used`, `iowait` and `disk_busy` are fractions 0..1; `vms` is the running VM cgroups.
+- `cp`:
+  - `loop_lag_ms`: `/health` latency, the event-loop proxy;
+  - `rss_mb`, `db_conns`, `cpu_pct`, `hb_age_s`: when the CP box is reachable (twin: local; lane: `cp_ssh`; Dev: `/health` only);
+  - `req_s`: the requests *this run* sent that second, not CP-wide traffic.
+- `victims`:
+  - W5/W7: `{ok, gap_ms}`.
+  - W6: `{ok, ttfb_p99_ms, gap_ms, ws_ok}`.
+  - Episodic workflows: `{ok, running, rep, last}`.
+  - Checks: `{ok, pass, fail}`, keyed by check id.
+- `phase`: the run's state at that second.
+
+**Intensity:** 0.1–1.0. At ≥ 0.75 a generator runs at the target's own level (Dev small, twin knee, lane large); 0.4–0.75 is one level below; below 0.4 is small. `mix` takes `rate_x` instead, capped per target: Dev 0.5, twin 4, lane 8.
+
+**Where generators may run:**
+- Faults C15–C20 and the dangerous C12/C13: twin or lane only.
+- C16 and C18 (they need the target's own CP box): lane only.
+- C12/C13 and the memory/disk `scenario:` generators also need `"dangerous": true` in the spec.
+- `scenario:<id>`: twin or lane only.
+
+**Checks under load:** any check outside the `load` and `continuity` categories whose cost the target allows (light and heavy on Dev; everything on the twin and the lane). Perf checks such as `exec.rtt` are allowed.
+
 ## Storage
 
 Each run lives under `/var/lib/giga/loadlab/<id>/`:
