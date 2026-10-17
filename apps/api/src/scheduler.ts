@@ -1192,6 +1192,12 @@ export async function reserveCapacity(
     // probation cordons come and go on their own; they must never strand the
     // boxes already on the host.
     newPlacement?: boolean;
+    // A resident start (newPlacement unset) that startAdmission.ts admitted into one
+    // of the host's bounded start slots. The slot bound replaces the measured-CPU
+    // clause for it: that sample is transient in a resume storm (every restore
+    // spikes it) and refusing on it turned a storm into a wave of 503s. Allocation
+    // limits below still apply. Ignored for new placement.
+    residentAdmitted?: boolean;
   },
   tx?: DBOrTx,
 ): Promise<boolean> {
@@ -1241,7 +1247,7 @@ export async function reserveCapacity(
        -- containment boundary than a normal cordon.  It applies to existing
        -- residents too: a stopped sandbox must not restart on a selected host
        -- while the owned absence/recovery protocol is unresolved.
-       AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
+       AND ${req.residentAdmitted && !req.newPlacement ? sql`TRUE` : sql`COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}`}
        AND COALESCE(proxy_reachable, true)
        -- Cordon gate, NEW placement only (see req.newPlacement above). Reads the
        -- same metadata flag the reconciler's disk-pressure / slow-boot cordon,

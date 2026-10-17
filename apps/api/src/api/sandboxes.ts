@@ -66,6 +66,7 @@ import {
 } from '../scheduler';
 import { withSpawnSlot, SpawnBusyError } from '../spawnAdmission';
 import { capacityRelocationEligible, startRelocateOnCapacity } from '../startCapacityRelocation';
+import { reserveResidentStart, startAdmissionWaitMs } from '../startAdmission';
 import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY_AFTER_S } from '../wedgedSandbox';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, poolIsUnlimited, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volV1Enabled, rootVolumeEnabled } from '../config';
@@ -6367,6 +6368,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // resume; the plain reservation further down must then not book it again,
     // and an early return in between must give it back.
     let reservedOnSource = false;
+    // Resident-start admission (startAdmission.ts, placement.start_admission_queue):
+    // both reservations below for a box on its own host go through the bounded
+    // start-slot queue instead of the instant measured-CPU refusal.
+    const admitCtx = {
+      orgId: sbx.orgId, sandboxId: id,
+      waitMs: startAdmissionWaitMs(Number.parseInt(c.req.query('wait_timeout_ms') ?? '') || null),
+    };
+    let admissionRefusal: Awaited<ReturnType<typeof reserveResidentStart>>['refusal'] = null;
     // WEDGED VMM (wedgedSandbox.ts): the source host reports that this box's
     // previous cloud-hypervisor survived SIGKILL and still holds its IP, tap and
     // disk. A box with no S3 stop-snap cannot move: answer now, instead of
@@ -6478,10 +6487,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         enabled: startRelocateOnCapacity(), origAlive: !!origAlive, ipConflict, refsFresh, immutableRefs,
         volumeMounts: volNeeds.minVolV, gpus: sbx.gpus ?? 0,
       })) {
-        reservedOnSource = await reserveCapacity(sbx.hostId, {
+        const src = await reserveResidentStart(sbx.hostId, {
           cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
           gpus: sbx.gpus ?? 0, minSecretPolicyV, ...volNeeds,
-        });
+        }, admitCtx);
+        reservedOnSource = src.ok;
+        admissionRefusal = src.refusal;
         // The same anti-flap rule a stale IP refusal follows: a box that already
         // started on resume_flap_host_cap distinct hosts in 10 min stays put.
         if (!reservedOnSource && (await resumeHostHops(db, id)) < resumeFlapHostCap()) {
@@ -6536,8 +6547,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             await dropStartClaim(id, claim);
             // Full here AND nowhere else fits: the same retryable answer as before.
             if (capacityRefused) {
-              return c.json({ error: 'host saturated — cannot start sandbox right now', code: 'capacity', state: 'stopped', retry_after: 10 },
-                503, { 'Retry-After': '10' });
+              const ra = admissionRefusal?.retryAfterS ?? 10;
+              return c.json({ error: 'host saturated — cannot start sandbox right now', code: 'capacity', state: 'stopped', retry_after: ra,
+                ...(admissionRefusal ? { reason: admissionRefusal.reason, queued_ms: admissionRefusal.waitedMs } : {}) },
+                503, { 'Retry-After': String(ra) });
             }
             return c.json({
               error: 'no compatible host currently has enough capacity to resume this sandbox',
@@ -6645,11 +6658,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // archived sandbox was rescheduled cross-host above: schedule() already
     // reserved on the new host (fresh.hostId != sbx.hostId means that happened).
     if (fresh!.hostId === sbx.hostId && !reservedOnSource) {
-      const ok = await reserveCapacity(fresh!.hostId!, {
+      const res = await reserveResidentStart(fresh!.hostId!, {
         cpu: fresh!.cpu, ramMb: fresh!.ramMb, diskGb: fresh!.diskGb,
         gpus: fresh!.gpus ?? 0, minSecretPolicyV, ...volNeeds,
-      });
-      if (!ok) {
+      }, admitCtx);
+      if (!res.ok) {
         // Roll the state claim back before 503ing. Returning with the row
         // left in 'starting' stranded the sandbox: no host command was ever
         // enqueued, and every retry hit the claim's 409 in_progress. Rolled
@@ -6659,8 +6672,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         await dropStartClaim(id, claim);
         // Say when to come back: without it the client retried every ~2.5 s
         // (prod 2026-10-15: 4,156 storms in 30 h, up to 881 503s on one box).
-        return c.json({ error: 'host saturated — cannot start sandbox right now', code: 'capacity', state: 'stopped', retry_after: 10 },
-          503, { 'Retry-After': '10' });
+        // A refusal from the start queue (full, or its bounded wait ran out) says so.
+        const ra = res.refusal?.retryAfterS ?? 10;
+        return c.json({ error: 'host saturated — cannot start sandbox right now', code: 'capacity', state: 'stopped', retry_after: ra,
+          ...(res.refusal ? { reason: res.refusal.reason, queued_ms: res.refusal.waitedMs } : {}) },
+          503, { 'Retry-After': String(ra) });
       }
     }
     // RE-CHECK THE TOMBSTONE. The claim at the top of this route took
