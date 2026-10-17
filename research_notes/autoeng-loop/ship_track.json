@@ -449,5 +449,10 @@
  "1654": {
   "gate": "release",
   "evidence": "safety: placement refuses before pt-vms.slice throttles (vmSliceMemPct >= overcommit.vm_slice_refuse_pct 95, fails open); giga L14 latent SEVERITY-2; twin NEUTRAL +58.4%, no gates"
+ },
+ "1662": {
+  "gate": "release",
+  "metric": "restore",
+  "evidence": "latency/correctness: a stop that supersedes an in-flight upload no longer waits for its unwind (unit model 951->24 ms; prod 98/3,612 stops (2.7%) superseded, wait max 1.8-6.6 s); twin NEUTRAL +53.8%, no gates"
  }
 }
