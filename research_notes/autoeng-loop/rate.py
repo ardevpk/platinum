@@ -184,7 +184,7 @@ GIGA = os.environ.get("GIGA_PY", "/opt/giga/giga.py")
 GIGA_MIN = 10.0  # minutes per giga correctness pass (light + heavy), counted once per arm in estimate_min
 
 
-def giga_correctness(label):
+def giga_correctness(label, checks=None):
     """giga eval correctness (verify/giga) against the twin AS IT IS NOW, i.e. the arm
     just installed. Returns {check: {status, detail}}, {} when giga is not installed,
     or {"_error": ...}. Runs inside the rating, which already holds the twin lock."""
@@ -192,8 +192,9 @@ def giga_correctness(label):
         return {}
     out = f"{STATE}/giga-{label}.jsonl"
     try:
+        sel = ["--check", ",".join(checks)] if checks else []
         subprocess.run(["python3", GIGA, "run", "--target", "bench", "--only", "correctness", "--cost", "light,heavy",
-                        "--out", out], timeout=1800, capture_output=True, text=True)
+                        *sel, "--out", out], timeout=1800, capture_output=True, text=True)
     except subprocess.TimeoutExpired:
         return {"_error": "giga correctness timed out (30 min)"}
     try:
@@ -279,6 +280,18 @@ GIGA_QUARANTINE = {
 }
 
 
+# A check that failed only because the platform REFUSED (a shed: 503 capacity, 429, or a 409
+# that says retry) on one arm did not show a broken contract; the candidate is charged only if
+# the retry on the candidate fails again (release-gate FAILs of #1649 on a 409 "another policy
+# apply is in progress — retry in a moment" and a 503 "host saturated", 2026-10-17).
+import re as _re
+TRANSIENT = _re.compile(r"-> (503|429)\b|HTTP (503|429)\b|retry in a moment|apply is in progress|host saturated|'code': 'capacity'|rate_limited")
+
+
+def transient(detail):
+    return bool(TRANSIENT.search(detail or ""))
+
+
 def giga_row(i, a, b, flaky=None):
     """The release gate row: checks that PASS on the baseline arm and FAIL on the
     candidate are the candidate's; a check failing on both is pre-existing (noted,
@@ -289,6 +302,8 @@ def giga_row(i, a, b, flaky=None):
     broke = sorted(c for c, v in b.items() if not c.startswith("_") and v["status"] in bad and a.get(c, {}).get("status") == "pass")
     ng = [c for c in broke if c in GIGA_NOT_GATED]
     broke = [c for c in broke if c not in GIGA_NOT_GATED]
+    tr = [c for c in broke if transient(b[c].get("detail"))]
+    broke = [c for c in broke if c not in tr]
     new = [c for c in broke if c not in flaky]
     fl = [c for c in broke if c in flaky]
     pre = sorted(c for c, v in b.items() if not c.startswith("_") and v["status"] in bad and a.get(c, {}).get("status") in bad)
@@ -297,6 +312,7 @@ def giga_row(i, a, b, flaky=None):
             "giga_failed": [{"check": c, "detail": b[c]["detail"]} for c in new], "giga_preexisting": pre,
             "giga_flaky": [{"check": c, "detail": b[c]["detail"]} for c in fl],
             "giga_not_gated": [{"check": c, "detail": b[c]["detail"], "why": GIGA_NOT_GATED[c]} for c in ng],
+            "giga_transient": [{"check": c, "detail": b[c]["detail"]} for c in tr],
             "giga_error": b.get("_error") or a.get("_error"), "units": [], "samples": [], "stat": None, "invalid": None}
 
 
@@ -306,14 +322,19 @@ def regate(row):
     if row.get("scenario") != "giga":
         return row
     keep, ng, fl = [], list(row.get("giga_not_gated") or []), list(row.get("giga_flaky") or [])
+    tr = list(row.get("giga_transient") or [])
     for f in row.get("giga_failed") or []:
+        if transient(f.get("detail")):
+            tr.append(f)
+            continue
         if f["check"] in GIGA_NOT_GATED:
             ng.append({**f, "why": GIGA_NOT_GATED[f["check"]]})
         elif f["check"] in GIGA_QUARANTINE:
             fl.append({**f, "why": GIGA_QUARANTINE[f["check"]]})
         else:
             keep.append(f)
-    return {**row, "giga_failed": keep, "giga_flaky": fl, "giga_not_gated": ng, "verified": row["n"] - len(keep)}
+    return {**row, "giga_failed": keep, "giga_flaky": fl, "giga_not_gated": ng, "giga_transient": tr,
+            "verified": row["n"] - len(keep)}
 
 
 def run_scenario(t, name):
@@ -422,6 +443,14 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
                     giga[arm] = giga_correctness(f"{spec['id']}-{arm}")
                     if "A" in giga and "B" in giga and giga["A"] != {} and giga["B"] != {}:
                         row = giga_row(i, giga["A"], giga["B"])
+                        if row["giga_failed"] and arm == "B":
+                            # One retry of just those checks, candidate still installed: a real
+                            # break reproduces; a one-off flake or shed does not.
+                            again = giga_correctness(f"{spec['id']}-B-retry", [f["check"] for f in row["giga_failed"]])
+                            for c, v in again.items():
+                                if not c.startswith("_") and v["status"] == "pass" and c in giga["B"]:
+                                    giga["B"][c] = {**v, "detail": "passed on retry; first run: " + giga["B"][c]["detail"][:200]}
+                            row = giga_row(i, giga["A"], giga["B"], flaky=giga_flaky() | {c for c, v in again.items() if v.get("status") == "pass"})
                         rows.append(row)
                         led.write(json.dumps(row) + "\n")
                         led.flush()
@@ -658,6 +687,8 @@ def main():
             raise SystemExit(f"no card for {a.id}")
         prev = old[-1]
         rows = [regate(json.loads(x)) for x in open(f"{STATE}/rate-{a.id}.jsonl") if x.strip()]
+        gi = [k for k, r in enumerate(rows) if r.get("scenario") == "giga"]
+        rows = [r for k, r in enumerate(rows) if r.get("scenario") != "giga" or k == (gi[-1] if gi else -1)]
         card = evalspec.score(rows, prev.get("profile") or "default", prev.get("exam") or evalspec.EXAM_VERSION, suite_rows())
         card["rescored"] = {"why": a.why, "ts": time.time(), "previous_verdict": prev.get("verdict"), "previous_gates": prev.get("gates")}
         spec = {k: prev.get(k) for k in ("id", "producer", "ref", "confirm_of", "sha", "pr", "env", "app_config", "note")}

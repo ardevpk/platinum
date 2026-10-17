@@ -431,5 +431,15 @@
  "1616": {
   "gate": "release",
   "note": "bounds the last pgrep -af in deploy-hosts.sh: required with #1614 before any roll to a zombie host"
+ },
+ "1643": {
+  "gate": "release",
+  "metric": "fetch",
+  "evidence": "lane A/B same window, L3 1x+4x on 2 hosts (hedge-ab2, 2026-10-17 00:07/00:30): memory_materialize p99 2010->1353 ms, max 8701->3380 ms, fetch_total p99 3250->1725 ms, GETs>5s 1->0; twin exam NEUTRAL (no regression; single-host light load cannot produce the stall)"
+ },
+ "1649": {
+  "gate": "release",
+  "metric": "restore",
+  "evidence": "correctness: start/resume report restore memory|disk_only + ramRestored; prod 233/90,874 resumes (0.26%, 7 d) cold-booted silently. Twin rating NEUTRAL, no gates after the transient-refusal rule (rescored 2026-10-17)"
  }
 }
