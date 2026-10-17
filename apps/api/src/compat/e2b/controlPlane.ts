@@ -83,11 +83,19 @@ const createHandler = async (c: any) => {
   try {
     const body = await c.req.json().catch(() => ({}));
     created = await svc.createSandbox(auth, toNeutralCreate(body));
+    // e2b's Sandbox.create() hands back a sandbox the caller uses at once, and every
+    // non-running state maps to "paused" (map.ts). A create whose native wait ran out
+    // before running is a retryable refusal, never a ready-looking 201; the catch below
+    // destroys the box, so nothing the caller cannot name outlives the request.
+    if (created.state !== 'running') {
+      throw new CompatError(503, `the sandbox was not ready before the create's wait ran out (state ${created.state}); nothing was kept — retry`, 'sandbox_not_ready');
+    }
     return c.json(toE2bCreateResponse(created, e2bDomainConfigured(), auth), 201);
   } catch (e) {
     // The caller gets an error and no id, so nothing it owns may outlive this
     // request: destroy what was made before answering.
     if (created) await svc.deleteSandbox(auth, created.id).catch(() => {});
+    if (e instanceof CompatError && e.code === 'sandbox_not_ready') c.header('Retry-After', '5');
     return fail(c, e);
   }
 };

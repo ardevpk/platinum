@@ -1508,7 +1508,7 @@ async function startRootVolumeSandbox(c: any, auth: AuthCtx, sbx: typeof sandbox
   wakeHost(placement.hostId);
   await audit(auth, o.route === 'start' ? 'sandbox.start' : 'sandbox.resume', id, c);
   const finalState = await maybeWait(c, id, 'provisioning', undefined, { since: o.waitSince });
-  return c.json({ id, state: finalState, host_id: placement.hostId });
+  return waitedLifecycleResponse(c, { id, state: finalState, host_id: placement.hostId }, ['provisioning', ...START_JOINABLE_STATES]);
 }
 
 /**
@@ -1867,6 +1867,18 @@ async function startRestoreFields(id: string, state: string, since: number) {
 // first exec 409 sandbox_not_running (giga chaos, a 30 s host↔CP link cut on the
 // load lane, 2026-10-16: 3 starts answered 200 after their 30 s wait, then 409).
 // A call that did not ask to wait keeps its answer.
+// The same rule for a create: a create that asked to wait (`?wait_for_state=` or body
+// `wait`) and whose wait ran out with the box still on its way answers 202 +
+// Retry-After + wait_timed_out, never 201/200 — the body still names the box, so the
+// caller keeps polling it. Giga prod pulse, 2026-10-17 00:17: a create placed on a host
+// whose agent was restarting (deploy-hosts canary roll) answered 201 after its 30 s wait
+// with state `provisioning`, and its first exec got 409 sandbox_not_running. A create
+// that did not ask to wait keeps its 201; one that ended failed keeps its answer.
+function createWaitExpired(c: any, bodyWait: boolean | undefined, state: string): boolean {
+  const target = normalizeWaitTarget(c.req.query('wait_for_state') ?? (bodyWait ? 'running' : undefined));
+  return !!target && state !== target && !TERMINAL_FAIL_STATES.has(state);
+}
+
 function waitedLifecycleResponse(c: any, body: { id: string; state: string } & Record<string, unknown>, inFlight: readonly string[]) {
   const target = normalizeWaitTarget(c.req.query('wait_for_state'));
   const pending = !!target && body.state !== target && inFlight.includes(body.state);
@@ -2789,10 +2801,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // MANDATORY: /v1/sandboxes is not in the audit safety net's skip list, so
       // a mutation that returns without audit() lands an unaudited_mutation row.
       await audit(auth, 'sandbox.create.replayed', row.id, c);
-      return c.json({
-        ...(stored ?? { id: row.id, name: row.name ?? null, state, host_id: row.hostId }),
-        id: row.id, state, replayed: true,
-      }, 200);
+      const replay = { ...(stored ?? { id: row.id, name: row.name ?? null, state, host_id: row.hostId }), id: row.id, state, replayed: true };
+      return createWaitExpired(c, raw.wait, state)
+        ? c.json({ ...replay, wait_timed_out: true }, 202, { 'Retry-After': '5' })
+        : c.json(replay, 200);
     };
     if (idemKey) {
       // Optimisation for the sequential-retry case only (it avoids taking the
@@ -4261,7 +4273,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // idempotency record: a replay re-reads it, which is the only way it can be
     // current.
     const attached = attachSet.length ? await sandboxSecretsState(sbxId) : undefined;
-    return c.json({ ...created, ...(exposed ? { exposed } : {}), ...(attached ? { secrets: attached } : {}) }, 201);
+    const createBody = { ...created, ...(exposed ? { exposed } : {}), ...(attached ? { secrets: attached } : {}) };
+    return createWaitExpired(c, body.wait, finalState)
+      ? c.json({ ...createBody, wait_timed_out: true }, 202, { 'Retry-After': '5' })
+      : c.json(createBody, 201);
   })
 
   // GET /v1/sandboxes — list, scoped by org (admins see all if ?org_id= passed; otherwise own).
