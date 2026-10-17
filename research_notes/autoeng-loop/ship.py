@@ -231,7 +231,28 @@ def stage(n, p, lb, hosts, cp, calib, track, state, dev_cp=None):
         nxt = (f"measure canary now: {cmd}" if time.time() >= due
                else f"wait: canary soaking until {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(due))}, then {cmd} (also --metric fetch, restore, create)")
     elif "agent" in kinds and not agent_done:
-        nxt = f"roll the rest (deploy-hosts.yml environment=Production): canary measured {meas[-1].get('prod_pct')}%, live on {live.get('agent_hosts')}"
+        # The full-roll gate (owner's rule, 2026-10-16): measured >= 24 h; the PR's PRIMARY
+        # metric 95% CI upper <= +2%; every SECONDARY metric point <= +3% and CI upper <= +15%.
+        # A looser "canary measured -76%" let ship.py recommend a roll the rule forbids.
+        prim = track.get("metric", "fetch")
+        last = {}
+        for c in meas:
+            last[c.get("metric")] = c
+        why = []
+        for m, c in sorted(last.items()):
+            ci = c.get("prod_ci") or [None, None]
+            if (c.get("hours") or 24) < 24:
+                why.append(f"{m} measured {c.get('hours')} h < 24 h")
+            if ci[1] is None:
+                why.append(f"{m} has no CI")
+            elif m == prim and ci[1] > 2:
+                why.append(f"primary {m} CI upper {ci[1]:+.1f}% > +2%")
+            elif m != prim and (c.get("prod_pct", 0) > 3 or ci[1] > 15):
+                why.append(f"secondary {m} {c.get('prod_pct'):+.1f}% CI upper {ci[1]:+.1f}% (rule <= +3% / <= +15%)")
+        if prim not in last:
+            why.append(f"primary {prim} not measured")
+        nxt = (f"full-roll gate BLOCKED: {'; '.join(why)} — re-measure the current canary build after 24 h"
+               if why else f"roll the rest (deploy-hosts.yml environment=Production): full-roll gate passed on {live.get('agent_hosts')}")
     elif "cp" in kinds and live.get("cp") is False:
         nxt = "deploy-cp to prod: the CP is behind"
     elif not meas:
