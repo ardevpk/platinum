@@ -8,6 +8,8 @@ SB=sbx_01M4VPT5H44XHDSNBHHFN6JXHW
 SRC=$(cd "$(dirname "$0")" && pwd)
 umask 077
 cd "$SRC"
+# Plain names for check ids come from the checks' own docstrings: refresh them when the source is here.
+[ -d "$SRC/../../verify/giga" ] && python3 "$SRC/gen_check_docs.py" "$SRC/../../verify/giga" "$SRC/check_docs.json" >/dev/null
 # Never ship a board that cannot render: parse its script, then run one tick
 # against empty data and against the last real /data payload (board_check.js).
 python3 -c "import re,sys; sys.path.insert(0,'$SRC'); import benchboard; open('$S/board.js','w').write(chr(10).join(re.findall(r'<script>(.*?)</script>', benchboard.HTML, re.S)))"
@@ -24,13 +26,17 @@ node "$SRC/loadlab_check.js" "$S/loadlab-fixtures.json" "$S/loadlab.js" >/dev/nu
 # and against real finished runs captured from the engine, when the scratch dir holds them
 [ -s "$S/loadlab-real.json" ] && node "$SRC/loadlab_check.js" "$S/loadlab-real.json" "$S/loadlab.js" >/dev/null
 echo "loadlab render check ok"
-tar --exclude='*.db' --exclude='__pycache__' --exclude='*.pyc' -czf "$S/benchkit.tgz" ascent benchloop.py benchboard.py loadlab_panel.py stress_cp.py
-pt --profile prod sandbox cp "$S/benchkit.tgz" "$SB:/root/benchkit.tgz" >/dev/null
+tar --exclude='*.db' --exclude='__pycache__' --exclude='*.pyc' -czf "$S/benchkit.tgz" ascent benchloop.py benchboard.py loadlab_panel.py stress_cp.py \
+  panel_labels.py labels.json check_docs.json findings.json
+# The org write limit (429, 20/s) refuses a request before it runs, so every sandbox call is retried.
+retry() { for i in $(seq 1 20); do "$@" 2>/dev/null && return 0; sleep 3; done; echo "FAILED after 20 tries: $2 $3" >&2; return 1; }
+retry pt --profile prod sandbox cp "$S/benchkit.tgz" "$SB:/root/benchkit.tgz" >/dev/null
 # [p]ython: the pattern must not match this exec's own shell command line
-pt --profile prod sandbox exec "$SB" 'set -e
+retry pt --profile prod sandbox exec "$SB" 'set -e
 pkill -f "[p]ython3 -u benchboard.py" || true; [ "'"$MODE"'" = board ] || pkill -f "[p]ython3 -u benchloop.py" || true; sleep 1
 rm -rf /root/kit.new && mkdir -p /root/kit.new && tar xzf /root/benchkit.tgz -C /root/kit.new
-mv /root/kit.new/benchloop.py /root/kit.new/benchboard.py /root/kit.new/loadlab_panel.py /root/kit.new/stress_cp.py /root/kit.new/ascent/
+mv /root/kit.new/benchloop.py /root/kit.new/benchboard.py /root/kit.new/loadlab_panel.py /root/kit.new/stress_cp.py \
+   /root/kit.new/panel_labels.py /root/kit.new/labels.json /root/kit.new/check_docs.json /root/kit.new/findings.json /root/kit.new/ascent/
 rm -rf /root/kit && mv /root/kit.new /root/kit && echo "kit unpacked"'
 [ -s "$S/.bench-admin-token" ] || ssh -i ~/.ssh/pt_bench_ed25519 root@78.232.61.137 'set -a; . /etc/platinum/control-plane.env; printf %s "$ADMIN_TOKEN"' > "$S/.bench-admin-token"
 [ -s "$S/.bench-api-key" ] || ssh -i ~/.ssh/pt_bench_ed25519 root@78.232.61.137 'cat /root/bench-api-key' > "$S/.bench-api-key"
@@ -38,8 +44,8 @@ rm -rf /root/kit && mv /root/kit.new /root/kit && echo "kit unpacked"'
 # panel's proxy; it never goes into the page or a process command line.
 [ -s "$S/.loadlab-token" ] || ssh -i ~/.ssh/pt_bench_ed25519 root@78.232.61.137 'cat /etc/giga/loadlab.token 2>/dev/null' > "$S/.loadlab-token" || true
 if [ -s "$S/.loadlab-token" ]; then
-  pt --profile prod sandbox cp "$S/.loadlab-token" "$SB:/root/.loadlab-token" >/dev/null
-  pt --profile prod sandbox exec "$SB" 'chmod 600 /root/.loadlab-token && echo "loadlab token in place"'
+  retry pt --profile prod sandbox cp "$S/.loadlab-token" "$SB:/root/.loadlab-token" >/dev/null
+  retry pt --profile prod sandbox exec "$SB" 'chmod 600 /root/.loadlab-token && echo "loadlab token in place"'
 else
   echo "loadlab token not on the bench CP yet: the Load Lab page will say the engine token is missing" >&2
 fi
@@ -63,9 +69,10 @@ for kv in extra:
 board = {**base, "BENCH_USER": "admin", "BENCH_PASS": pw, "PORT": "8080",
          "CP_URL": "http://78.232.61.137:3000", "BENCH_ADMIN_TOKEN": tok,
          "LOADLAB_URL": "http://78.232.61.137:8090/v1", "LOADLAB_TOKEN_FILE": "/root/.loadlab-token",
-         "BENCH_FIDELITY_NOTE": "bench twin = EPYC 8024P (Zen 4c, same family as prod's 8434P), 8 cores nosmt, 64 GB, 2x NVMe RAID0 XFS, prod kernel 6.8.0-88, prod code. "
-                                "Create latency was measured flat from 8 to 32 cores; the 32-core twin passed the prod fidelity gate 7/7 and this one matches its solo create (1.41-1.45 s vs 1.44-1.47 s). the twin's host is EMPTY, prod's carries hundreds of VMs, so twin numbers sit ~15-20% under prod's p50 and do not show prod's multi-second tail. "
-                                "Spawn POLICY limits are lifted on the bench to expose capacity (prod: in-flight free 10/pro 25/enterprise 50, per-IP 5/s burst 20)."}
+         "BENCH_FIDELITY_NOTE": "The test machine is an AMD EPYC 8024P (the same family as production's 8434P) with 8 cores, 64 GB of memory and fast NVMe disks, "
+                                "running production's kernel and code. Create times were the same from 8 to 32 cores, and a 32-core version matched production on all 7 compared steps. "
+                                "Its host is empty while production hosts carry hundreds of sandboxes, so its times run about 15-20% below production's and do not show production's rare multi-second delays. "
+                                "Per-customer limits are lifted here to find the real capacity (production allows 10, 25 or 50 starts at once by plan, and 5 per second per address)."}
 json.dump({"cmd": loop_cmd, "cwd": "/root/kit/ascent", "timeout_ms": 0, "env": loop},
           open(f"{S}/.proc-loop.json", "w"))
 json.dump({"cmd": "exec python3 -u benchboard.py", "cwd": "/root/kit/ascent", "timeout_ms": 0, "env": board},

@@ -23,6 +23,13 @@ global.fetch = async (url) => {
   return { ok, status: ok ? 200 : 404, text: async () => JSON.stringify(ok ? body : { error: 'not found' }) };
 };
 let src = fs.readFileSync(process.argv[3], 'utf8');
+// Plain language: a workflow/load code (W5, C2, W1×C0, mix) or a grade glyph (✓ ~ ✗) may only appear
+// (the load code `mix` counts when used like one: "mix 2x", "C2 + mix") as the small muted id after its plain name (<span class=cid>); anywhere else it is an untranslated code.
+const plainText = (html) => String(html || '').replace(/<span class=cid>[^<]*<\/span>/g, ' ').replace(/<[^>]+>/g, ' ')
+  .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+const rawCodes = (html) => { const t = plainText(html); const hits = [];
+  for (const re of [/\b[WC]\d{1,2}\b/g, /\bmix\s*[×x]?\s*\d|\+\s*mix\b|\bmix\s*\+/g, /(^|\s)[✓✗~](?=\s|$)/g]) { const m = t.match(re); if (m) hits.push(...m.map(s => s.trim())); }
+  return hits; };
 try { eval(src + '\n;globalThis.__ll = {tick, select, renderLive, compare};'); } catch (e) { console.log('EVAL ERROR', e && e.stack); process.exit(1); }
 (async () => {
   const L = globalThis.__ll;
@@ -41,6 +48,13 @@ try { eval(src + '\n;globalThis.__ll = {tick, select, renderLive, compare};'); }
       const d = fx.routes[`runs/${id}`] || {}, hosts = byId('c_hosts').innerHTML;
       if (d.host_access === false && (!hosts.includes('no host access') || hosts.includes('<svg'))) { console.log('HOST NOTE MISSING', id); process.exit(1); }
       if (d.host_access !== false && !hosts.includes('id=c_h0')) { console.log('HOST CHARTS MISSING', id); process.exit(1); }
+      // the result leads with a plain paragraph, and nothing on the page shows a bare code or grade glyph
+      const sumHtml = (live.match(/<p class=summary id=llsum>([\s\S]*?)<\/p>/) || [])[1] || '';
+      if (plainText(sumHtml).trim().length < 60) { console.log('NO PLAIN SUMMARY', id, JSON.stringify(plainText(sumHtml))); process.exit(1); }
+      if (live.indexOf('id=llsum') > live.indexOf('id=c_load')) { console.log('SUMMARY NOT ABOVE THE CHARTS', id); process.exit(1); }
+      for (const el of ['live', 'board', 'c_hosts', 'evlog']) { const r = rawCodes(byId(el).innerHTML); if (r.length) { console.log('RAW CODES in', el, id, [...new Set(r)].slice(0, 6)); process.exit(1); } }
+      for (const w of Object.keys(((d.summary || {}).grades) || {})) if (!byId('board').innerHTML.includes('<span class=cid>' + w + '</span>')) { console.log('GRADED TASK NOT NAMED', id, w); process.exit(1); }
+      console.log('  summary:', plainText(sumHtml).replace(/\s+/g, ' ').trim().slice(0, 260));
       const slow = ((d.summary || {}).load || {}).slow || [];
       if (slow.some(x => x.client_wait) && !live.includes('client back-off')) { console.log('CLIENT WAIT NOT MARKED', id); process.exit(1); }
       if (slow.some(x => !x.client_wait) && !live.includes('slow response')) { console.log('SLOW RESPONSE NOT MARKED', id); process.exit(1); }
@@ -49,5 +63,6 @@ try { eval(src + '\n;globalThis.__ll = {tick, select, renderLive, compare};'); }
     console.log('targets', byId('targets').innerHTML.length, 'gens', byId('addgen').innerHTML.length, 'wfs', byId('wfs').innerHTML.length,
       'checks', byId('cks').innerHTML.length, 'hist', byId('hist').innerHTML.length, 'start', JSON.stringify(byId('start').textContent));
     if (!byId('hist').innerHTML.includes('<table')) { console.log('NO HISTORY'); process.exit(1); }
+    for (const el of ['hist', 'targets', 'addgen', 'gens', 'wfs', 'cks', 'presets', 'why']) { const r = rawCodes(byId(el).innerHTML || byId(el).textContent); if (r.length) { console.log('RAW CODES in', el, [...new Set(r)].slice(0, 6)); process.exit(1); } }
   } catch (e) { console.log('TICK ERROR', e && e.stack); process.exit(1); }
 })();
