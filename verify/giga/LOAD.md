@@ -372,7 +372,7 @@ Each scenario lists:
 
 ### D. Resource pressure
 
-**L12 `load.network`** (built: `checks_load_pressure.py`, opt-in `GIGA_LOAD=1`; twin results pending)
+**L12 `load.network`** (built: `checks_load_pressure.py`, opt-in `GIGA_LOAD=1`; twin results below)
 - **Why:**
   - previews are the product for agent apps;
   - #1474: a dead HTTP/2 connection to Cloudflare wedged a healthy host's link to the CP;
@@ -393,7 +393,16 @@ Each scenario lists:
   - no heartbeat gap over 5 s;
   - per-box egress within ±30% of the fair share.
 
-**L13 `load.file_io`** (built: `checks_load_pressure.py`, opt-in `GIGA_LOAD=1`; twin results pending)
+- **Twin, 2026-10-17 00:09:**
+  - **Load:** 8 boxes × 50 req/s open loop for 120 s, 64 WebSockets, 8 × 500 MB egress.
+  - **Preview, admitted:** p50 5.6 ms, p99 117 ms (solo p99 18 ms).
+  - **WebSockets:** 0 of 64 dropped; echo p99 497 ms.
+  - **Egress:** 11–47 MB/s per box, 224 MB/s aggregate. Source-limited: speedtest.tele2.net; the speed.cloudflare.com fallback failed.
+  - **Heartbeat:** age ≤ 4.8 s.
+  - **Error rate INVALID (client):** 54% `http 0`. The generator opened up to 2,048 keep-alive sockets under a 1,024-FD soft limit; Caddy and the CP logged 0 errors, and the failures were spread evenly across boxes. Since fixed: bounded per-host pool + RLIMIT_NOFILE.
+  - **The bench CP is also the preview hop** (Caddy + Bun on 4 vCPU, `/health` p99 341 ms under load). Loaded p99 measures that topology, not a prod host edge.
+
+**L13 `load.file_io`** (built: `checks_load_pressure.py`, opt-in `GIGA_LOAD=1`; twin results below)
 - **Why:** the files API carries agents' code and data. The upload spool refuses at <1 GiB free disk (seen on bench 2026-10-16). The single PUT cap is 16 MiB.
 - **Load:** 16 concurrent clients, each uploading 200 MB in parts and downloading it back, across 8 boxes.
 - **Measure:**
@@ -408,7 +417,9 @@ Each scenario lists:
   - CP RSS stays bounded (no growth with bytes);
   - refusals are 503 with a code and later succeed.
 
-**L14 `load.memory_pressure`** (built: `checks_load_pressure.py`, opt-in `GIGA_LOAD=1`; twin results pending)
+- **Twin:** pending. The 2026-10-17 00:13 runs are INVALID: every create was refused `cpu_saturated` right after L12. A settle gate is now in. **Dev smoke:** 2 clients × 20 MB, up 24 MB/s solo / 52 MB/s aggregate, every sha correct.
+
+**L14 `load.memory_pressure`** (built: `checks_load_pressure.py`, opt-in `GIGA_LOAD=1`; twin results below)
 - **Why:**
   - prod overcommits RAM at 1.3×, safe only because of the measured `mem_used_pct` guard;
   - a RAM bump spilled to disk and hit ENOSPC on 2026-10-11.
@@ -426,7 +437,12 @@ Each scenario lists:
   - a guest OOM kills only inside that guest;
   - stops still publish.
 
-**L15 `load.disk_pressure`** (built: `checks_load_pressure.py`, opt-in `GIGA_LOAD=1`; twin results pending)
+- **Twin, run 20261017T002319-aaedc9:**
+  - **Phase A:** the CP admitted boxes 1–7 at host 16→86% used (the CP's view lagged by ≤1 beat), correct below the 90% line. The harness then stopped asking at its own margin, so the 90% edge was not tested; the re-run asks past it.
+  - **Phase B:** 8 boxes were admitted idle, then all touched 90% of their RAM. pt-vms.slice logged **204k MemoryHigh events** and **every exec returned 504/409**. Host MemAvailable fell to **2.0 GB with the slice at 52 GB, under its 57 GB MemoryMax**, because the twin's 8 GiB hugetlb reservation sits outside the slice. The scenario's brake killed the VMMs; the API then reported them `failed-start`, which is honest.
+  - **Verdict for prod:** SEVERITY-2 latent, PR #1654 (giga-findings.md).
+
+**L15 `load.disk_pressure`** (built: `checks_load_pressure.py`, opt-in `GIGA_LOAD=1`; twin results below)
 - **Why:**
   - live disk autogrow (#1470) and its journal credits (#1473);
   - stop snapshots fill the host disk (5.5 TiB of stopped snaps on prod).
@@ -445,6 +461,13 @@ Each scenario lists:
   - refusals carry codes.
 
 ### E. Time and failure
+
+- **Twin, phase A (run 76da96):**
+  - `dd` hit ENOSPC cleanly: 10 GB at 403 MB/s.
+  - exec still answered (13 ms).
+  - **A files PUT on the full disk returned 500 `internal`** (finding: wanted a 4xx with a code).
+  - Files survived removal and a restart.
+  - Phases B and C were INVALID (harness: data-dir commands without sudo, now fixed).
 
 **L16 `load.soak`** (built, `checks_load_time.py`; opt-in `GIGA_LOAD=1`)
 - **Why:**

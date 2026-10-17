@@ -112,7 +112,7 @@ def _settle(ctx, max_wait_s=600):
             ctx.metric("settled", {"cpu_used_pct": cpu, "mem_used_pct": mem})
             return
         time.sleep(15)
-    raise Fail(f"the host never settled (CP sees cpu/mem used % {last}) within {max_wait_s}s: a scenario started now measures leftovers")
+    raise Skip(f"INVALID: the host never settled (CP sees cpu/mem used % {last}) within {max_wait_s}s; a run started now measures leftovers")
 
 
 def _host(ctx, cmd, timeout=60, check=False):
@@ -254,6 +254,12 @@ def _sweep(ctx, problems):
         lk.sweep(ctx, settle_s=90)
     except Fail as e:
         problems.append(str(e))
+
+
+def _invalid_if_busy(outcomes, what):
+    """A run whose very first creates are refused for CPU never measured anything: INVALID, not FAIL."""
+    if outcomes and all(re.search(r"cpu_saturated|cpu_allocation", o or "") for o in outcomes):
+        raise Skip(f"INVALID: {what}: every create refused for CPU before the scenario began ({outcomes[0]})")
 
 
 def _verdict(ctx, problems, what):
@@ -411,6 +417,7 @@ def load_network(ctx):
     made = g.parallel(n, lambda i: _mk(ctx, lock, template=nd._tpl(ctx), shape=shape))
     boxes = [r["sid"] for r in made if r["outcome"] == "ok"]
     if len(boxes) < 2:
+        _invalid_if_busy([r["outcome"] for r in made if r["outcome"] != "ok"], "network")
         raise Fail(f"only {len(boxes)}/{n} boxes came up: {[r['outcome'] for r in made][:3]}")
     targets, ws_urls = [], []
     for i, sid in enumerate(boxes):
@@ -593,9 +600,11 @@ def load_file_io(ctx):
     if n < 1:
         raise Skip(f"room for {n} boxes of {shape} on the host ({cap})")
     problems = []
-    boxes = [r["sid"] for r in g.parallel(n, lambda i: _mk(ctx, lock, shape=shape)) if r["outcome"] == "ok"]
+    made = g.parallel(n, lambda i: _mk(ctx, lock, shape=shape))
+    boxes = [r["sid"] for r in made if r["outcome"] == "ok"]
     if not boxes:
-        raise Fail("no box came up")
+        _invalid_if_busy([r["outcome"] for r in made], "file I/O")
+        raise Fail(f"no box came up: {[r['outcome'] for r in made][:3]}")
     cores = os.cpu_count() or 4
     with _telemetry(ctx, "load.file_io") as tm:
         st_solo = {}
@@ -858,6 +867,9 @@ def load_memory_pressure(ctx):
             problems.append(f"A: no placement refusal within {max_boxes + 4} boxes ({steps[-1] if steps else 'no steps'})")
         else:
             problems.append(f"A: the host reached this scenario's own 6 GiB stop margin before the CP refused a placement: {steps[-1]}")
+    elif re.search(r"cpu_saturated|cpu_allocation", refusal["outcome"]) and refusal["after_boxes"] == 0:
+        _drop_all(ctx, mine)
+        raise Skip(f"INVALID: memory pressure: the first create was refused for CPU ({refusal['outcome']})")
     elif re.search(r"cpu_saturated|cpu_allocation", refusal["outcome"]):
         problems.append(f"A: INVALID — refused for CPU ({refusal['outcome']}) after {refusal['after_boxes']} boxes, so the memory "
                         f"guard was never reached (more boxes than vCPU, or a busy host)")
@@ -995,6 +1007,7 @@ def load_disk_pressure(ctx):
             # ---------------- A: a guest fills its own disk
             r = _mk(ctx, lock, shape=shape, metadata={"giga_disk": "A"})
             if r["outcome"] != "ok":
+                _invalid_if_busy([r["outcome"]], "disk pressure")
                 raise Fail(f"A: create: {r['outcome']}")
             sid = r["sid"]
             mine.append(sid)
