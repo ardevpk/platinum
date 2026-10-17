@@ -74,8 +74,8 @@ def cmd_run(a):
     # Correctness checks run in parallel (they are independent and cheap); destructive
     # ones (host-side tricks, fleet-wide accounting) and perf checks run one at a time
     # afterwards so they neither disturb nor measure each other.
-    corr = [c for c in checks if c.kind == "correctness" and c.cost != "destructive"]
-    serial = [c for c in checks if c.kind == "correctness" and c.cost == "destructive"]
+    corr = [c for c in checks if c.kind == "correctness" and c.cost != "destructive" and not c.serial]
+    serial = [c for c in checks if c.kind == "correctness" and (c.cost == "destructive" or c.serial)]
     perf = [c for c in checks if c.kind == "perf"]
     with cf.ThreadPoolExecutor(max(1, a.parallel)) as ex:
         for r in ex.map(lambda c: core.run_check(c, target, run_id), corr):

@@ -60,13 +60,15 @@ class Check:
     kind: str              # correctness | perf
     cost: str              # light | heavy | destructive
     doc: str = ""
+    serial: bool = False   # runs alone after the parallel pass (it loads the host), whatever its cost
 
 
-def check(id, category, kind="correctness", cost="light"):
+def check(id, category, kind="correctness", cost="light", serial=False):
     def deco(fn):
         if id in REGISTRY:
             raise ValueError(f"duplicate check id {id}")
-        REGISTRY[id] = Check(id=id, fn=fn, category=category, kind=kind, cost=cost, doc=(fn.__doc__ or "").strip())
+        REGISTRY[id] = Check(id=id, fn=fn, category=category, kind=kind, cost=cost, doc=(fn.__doc__ or "").strip(),
+                             serial=serial)
         return fn
     return deco
 
