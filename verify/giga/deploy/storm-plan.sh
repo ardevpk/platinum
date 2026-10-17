@@ -58,15 +58,18 @@ for item in $PLAN; do
       if w=$(high_prio_waiting); then logw "wait: release gate queued ($w)"; sleep 60; continue; fi
       if s=$(slot_soon); then logw "wait: $s"; sleep 60; continue; fi
     fi
-    if ! flock -n "$LOCK" true 2>/dev/null; then logw "wait: $MODE held by $(cat "$OWNER" 2>/dev/null)"; sleep 60; continue; fi
+    # twin: poll, so the release-gate check runs right before taking it. lane: queue on the lock itself
+    # (lane-run --wait below): other plans hand it over back to back, and a 60-s poll lost every release.
+    if [ "$MODE" = twin ] && ! flock -n "$LOCK" true 2>/dev/null; then logw "wait: $MODE held by $(cat "$OWNER" 2>/dev/null)"; sleep 60; continue; fi
     break
   done
-  log "run $item"
+  log "try $item"
   # SIGINT, not TERM: Python unwinds, so the check's own cleanup deletes its boxes; then sweep whatever is left
   # sweep only THIS run's boxes (other plans share the lane): its id is the last header row in $OUT,
   # which only this plan writes (it is there even when the 30-min SIGINT cut the run short)
   tmp=$(mktemp)
-  GIGA_LOAD_RESUME_VARIANTS="$variants" "$RUN" "storm-${chk#load.}" --wait 60 -- sh -c \
+  if [ "$MODE" = lane ]; then WAIT=1800; logw "wait: queued on the lane lock (held by $(cat "$OWNER" 2>/dev/null))"; else WAIT=60; fi
+  GIGA_LOAD_RESUME_VARIANTS="$variants" "$RUN" "storm-${chk#load.}" --wait $WAIT -- sh -c \
     "cd /opt/giga && timeout -s INT -k 120 1800 python3 -u giga.py run --target $TARGET --cost destructive --check $chk --parallel 1 --out $OUT > $tmp 2>&1; \
      r=\$(grep '\"header\": true' $OUT | tail -1 | python3 -c 'import json,sys; print(json.loads(sys.stdin.read() or \"{}\").get(\"run\",\"\"))'); \
      [ -n \"\$r\" ] && cd /opt/giga && python3 giga.py sweep --target $TARGET --run \"\$r\""
