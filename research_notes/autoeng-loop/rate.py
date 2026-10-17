@@ -193,8 +193,10 @@ def giga_correctness(label, checks=None):
     out = f"{STATE}/giga-{label}.jsonl"
     try:
         sel = ["--check", ",".join(checks)] if checks else []
+        # --parallel 2: every bench create is kortix-twin 4 vCPU; 4 checks at once oversubscribed the
+        # 8-CPU twin and the gate charged the resulting capacity sheds to candidates (#1649, #1651).
         subprocess.run(["python3", GIGA, "run", "--target", "bench", "--only", "correctness", "--cost", "light,heavy",
-                        *sel, "--out", out], timeout=1800, capture_output=True, text=True)
+                        "--parallel", "2", *sel, "--out", out], timeout=2400, capture_output=True, text=True)
     except subprocess.TimeoutExpired:
         return {"_error": "giga correctness timed out (30 min)"}
     try:
@@ -202,7 +204,25 @@ def giga_correctness(label, checks=None):
         run = [r for r in rows if r.get("header")][-1]["run"]
     except (OSError, IndexError, ValueError) as e:
         return {"_error": f"giga produced no results: {e}"}
-    return {r["check"]: {"status": r["status"], "detail": (r.get("detail") or "")[:300]}
+    return {r["check"]: {"status": r["status"], "detail": _clip(r.get("detail") or "")}
+            for r in rows if r.get("run") == run and not r.get("header")}
+
+
+def _clip(d, head=140, tail=200):
+    """Head AND tail: a traceback's last line is where the cause is (an SDK's '-> 503 no capacity'
+    sat past a 300-char head cut, so a capacity refusal read as a broken check, #1651)."""
+    return d if len(d) <= head + tail + 5 else d[:head] + " … " + d[-tail:]
+
+
+def giga_arm_file(label):
+    """{check: {status, detail}} from a finished rating's stored giga arm file (latest run in it)."""
+    path = f"{STATE}/giga-{label}.jsonl"
+    try:
+        rows = [json.loads(x) for x in open(path) if x.strip()]
+        run = [r for r in rows if r.get("header")][-1]["run"]
+    except (OSError, IndexError, ValueError):
+        return None
+    return {r["check"]: {"status": r["status"], "detail": _clip(r.get("detail") or "")}
             for r in rows if r.get("run") == run and not r.get("header")}
 
 
@@ -689,6 +709,9 @@ def main():
         rows = [regate(json.loads(x)) for x in open(f"{STATE}/rate-{a.id}.jsonl") if x.strip()]
         gi = [k for k, r in enumerate(rows) if r.get("scenario") == "giga"]
         rows = [r for k, r in enumerate(rows) if r.get("scenario") != "giga" or k == (gi[-1] if gi else -1)]
+        ga, gb = giga_arm_file(f"{a.id}-A"), giga_arm_file(f"{a.id}-B")
+        if ga and gb:  # rebuild the gate from the full stored arm results (details head+tail)
+            rows = [giga_row(r["block"], ga, gb) if r.get("scenario") == "giga" else r for r in rows]
         card = evalspec.score(rows, prev.get("profile") or "default", prev.get("exam") or evalspec.EXAM_VERSION, suite_rows())
         card["rescored"] = {"why": a.why, "ts": time.time(), "previous_verdict": prev.get("verdict"), "previous_gates": prev.get("gates")}
         spec = {k: prev.get(k) for k in ("id", "producer", "ref", "confirm_of", "sha", "pr", "env", "app_config", "note")}

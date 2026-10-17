@@ -441,5 +441,9 @@
   "gate": "release",
   "metric": "restore",
   "evidence": "correctness: start/resume report restore memory|disk_only + ramRestored; prod 233/90,874 resumes (0.26%, 7 d) cold-booted silently. Twin rating NEUTRAL, no gates after the transient-refusal rule (rescored 2026-10-17)"
+ },
+ "1651": {
+  "gate": "release",
+  "evidence": "correctness: agent restart no longer orphans in-flight claims (prod: create orphaned at 2026-10-17 00:17 canary roll); twin NEUTRAL +57.9%, no gates after capacity-shed rescore"
  }
 }
