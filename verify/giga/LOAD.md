@@ -267,7 +267,11 @@ Each scenario lists:
   - **lane, round 2**, run `20261017T223230-b00529`: **invalid**, because the cache was not cold.
     - **Symptoms:** a 35 s build, 18 MB fetched, materialize 59 ms. The identical spec was served from round 1's build.
     - **Measured anyway:** cold p50 2.48 s vs warm 2.29 s.
-    - **Fix (`ab539bc7c`):** a per-run unique spec, and the cold rules report "not measured" unless the hosts really pulled the template. Reruns queued.
+    - **Fix (`ab539bc7c`):** a per-run unique spec, and the cold rules report "not measured" unless the hosts really pulled the template.
+  - **lane, valid ×2** (provably cold: each host pulled the template once):
+    - `20261017T224603-1de988`: **FAIL**. Cold TTFC p50 10.4 s / p99 12.2 s vs warm 2.30 / 3.09 s (**4.0×**). Materialize p50 8.8 s cold vs 4 ms warm. rx 2.32 GB per host.
+    - `20261017T225027-3364af`: **FAIL**. Cold p50 12.8 s / p99 15.9 s vs warm 2.39 / 2.99 s (**5.3×**). Materialize p50 9.5 s (p99 13.3 s). rx 2.11 / 2.29 GB per host.
+    - Every create had the right bytes. One fetch per host held (peak 437–467 MB/s). The cost is the ~9–13 s materialize that every create in the wave waits for (giga-findings.md).
   - Twin: queued.
 
 ### C. Fairness, limits and the control plane
