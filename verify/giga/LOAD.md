@@ -532,6 +532,18 @@ Each scenario lists:
   - the green unit's environment, working dir and health port;
   - all 6 preflights pass.
 - **Time:** each phase is 60 s before, the fault, 120 s after. On the twin it runs in three windows: a,c,f; then b,e; then d.
+- **Results, load lane, 2026-10-16** (run `20261016T215939-421d55`, prod code e4ebc8cd8, L3 mix at 1×, 36 min). The environment was fully restored after every phase (`restored_final` all ok).
+
+  | fault | verdict | user ops in the fault window | notes |
+  |---|---|---|---|
+  | (a) host-agent restart | ✓ | 0 errors / 92 | 0 orphaned claims, nothing stuck |
+  | (b) CP blue-green swap | ✓ | **0 failed / 1,351** across the swap | the release-blocker cell holds |
+  | (c) VMM SIGKILL | harness | — | `systemctl kill` on the pt-vm scope is refused on these hosts ("auxiliary processes: Invalid argument"); now falls back to SIGKILL of the scope's pids |
+  | (d) S3 +500 ms / 5% loss | ~ | 1 GET 404 / 5,327 | likely the harness retiring a box under the GET |
+  | (e) DB +20 ms | ✓ | 0 / 3,187 | |
+  | (f) host↔CP cut 30 s | ✗ | 25 errors / 421; 9 after | 20 retryable 504s; **13 × 409 `sandbox_not_running` (state `starting`)** on boxes `/start` had just reported running (giga-findings.md); 1 cold-booted resume caused by the HARNESS evicting an unacked snapshot (fixed, `loadmix.refs_acked`) |
+
+  Rerun with the harness fixes is queued first in the time-plan.
 
 **L18 `load.lifecycle_churn`** (built, `checks_load_time.py`; opt-in `GIGA_LOAD=1`)
 - **Why:**
