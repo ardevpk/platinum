@@ -218,3 +218,36 @@ func TestStopPreflushSkipsWhatTheFreezeCanFlush(t *testing.T) {
 		t.Fatalf("outcome %s, want unreadable", pf.Outcome)
 	}
 }
+
+// On a saturated host one meminfo read can miss its deadline while the flush is fine: that
+// read is no verdict, and the flush still completes. Two misses in a row hand the guest to
+// the freeze at once instead of holding the stop for the whole budget.
+func TestStopPreflushRidesOutOneSlowRead(t *testing.T) {
+	g := &slowGuest{dirty: 1 << 30, rate: 100 << 20}
+	reads := 0
+	flaky := func() (int64, error) {
+		reads++
+		if reads == 3 {
+			g.sleep(5 * time.Second) // the read that timed out
+			return 0, errors.New("read unix: i/o timeout")
+		}
+		return g.readDirty()
+	}
+	if pf := preflushGuestForStopWith(flaky, g.startSync, g.now, g.sleep); pf.Outcome != "flushed" {
+		t.Fatalf("one slow read: %+v, want flushed", pf)
+	}
+
+	dead := &slowGuest{dirty: 1 << 30, rate: 100 << 20}
+	n := 0
+	gone := func() (int64, error) {
+		if n++; n == 1 {
+			return dead.readDirty()
+		}
+		dead.sleep(5 * time.Second)
+		return 0, errors.New("guest vsock unreachable")
+	}
+	pf := preflushGuestForStopWith(gone, dead.startSync, dead.now, dead.sleep)
+	if pf.Outcome != "unreadable" || pf.Elapsed > 15*time.Second {
+		t.Fatalf("agent gone: %+v, want unreadable within ~12 s", pf)
+	}
+}
