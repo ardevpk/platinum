@@ -2716,6 +2716,22 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
   })
 
+  // A host agent that just started gives back what its previous process held: acked
+  // claims that process never finished (hostCommandReaper.ts releasePreviousAgentClaims).
+  // Called once, before the agent's first poll.
+  .post('/:id/commands/release-claims', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    // Lazy: several hosts.ts unit tests mock db/client without dbControl.
+    const { releasePreviousAgentClaims } = await import('../hostCommandReaper');
+    const { retried, failed } = await releasePreviousAgentClaims(id);
+    if (retried.length + failed.length) {
+      console.warn(`[hosts] ${id}: the restarted agent released ${retried.length + failed.length} claim(s) its predecessor never finished: ` +
+        `${retried.length} re-queued, ${failed.length} failed (${[...retried, ...failed].map((r) => r.op).join(', ')})`);
+    }
+    return c.json({ ok: true, retried: retried.length, failed: failed.length, ops: [...retried, ...failed].map((r) => r.op) });
+  })
+
   // Delivery receipt: the host-agent confirms it RECEIVED these commands.
   // Unacked commands get redelivered by the poll query above.
   .post('/:id/commands/ack', async (c) => {

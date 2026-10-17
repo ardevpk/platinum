@@ -33,10 +33,11 @@ let current: NeutralSandbox = neutral();
 let resumeCalls: Array<{ id: string; opts: unknown }> = [];
 let timerCalls: Array<{ id: string; timers: unknown }> = [];
 let responseThrows = false;
+let createdState: NeutralSandbox['state'] = 'running';
 
 mock.module('../core/sandboxService', () => ({
   ...actualSvc,
-  createSandbox: async (_a: any, spec: NeutralCreateSpec) => { createSpecs.push(spec); return neutral({ id: 'new1' }); },
+  createSandbox: async (_a: any, spec: NeutralCreateSpec) => { createSpecs.push(spec); return neutral({ id: 'new1', state: createdState }); },
   deleteSandbox: async (_a: any, id: string) => { deleted.push(id); },
   getSandbox: async (_a: any, id: string) => ({ ...current, id }),
   resumeSandbox: async (_a: any, id: string, opts?: unknown) => {
@@ -74,7 +75,7 @@ const post = (path: string, body?: unknown) =>
 beforeEach(() => {
   process.env.PT_COMPAT_TOKEN_SECRET = 'test-compat-secret';
   createSpecs = []; deleted = []; resumeCalls = []; timerCalls = [];
-  current = neutral(); responseThrows = false;
+  current = neutral(); responseThrows = false; createdState = 'running';
 });
 
 afterAll(() => {
@@ -133,6 +134,23 @@ describe('create', () => {
     expect(createSpecs.length).toBe(1);
     expect(deleted).toEqual(['new1']);
   });
+});
+
+describe('create whose wait ran out', () => {
+  // The native create answers 202 + wait_timed_out when its wait runs out before the
+  // box runs (a host agent restarting mid-roll, giga prod pulse 2026-10-17). e2b's
+  // Sandbox.create() hands back a sandbox to use at once, and every non-running state
+  // maps to "paused": a ready-looking 201 here is a lie the caller acts on.
+  for (const state of ['provisioning', 'starting'] as const) {
+    it(`a create still ${state} is a retryable 503 and the box is destroyed`, async () => {
+      createdState = state;
+      const res = await post('/v2/sandboxes', { templateID: 'pt-base' });
+      expect(res.status).toBe(503);
+      expect(res.headers.get('retry-after')).toBe('5');
+      expect(((await res.json()) as any).message).toContain('not ready');
+      expect(deleted).toEqual(['new1']);
+    });
+  }
 });
 
 describe('connect', () => {
