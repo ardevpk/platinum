@@ -6,11 +6,13 @@ set -u
 cd /  # /opt/giga is replaced wholesale by giga-sync: every window cd's into the current one
 set -a; . /etc/bench-suite.env; set +a
 export GIGA_LOAD=1 GIGA_TARGETS=/opt/giga/targets.json
-OUT=${OUT:-/var/lib/giga/load-storms.jsonl}
-LOG=${LOG:-/var/lib/giga/load-storms.log}
+OUT=/var/lib/giga/load-storms.jsonl
+LOG=/var/lib/giga/load-storms.log
 # item = check[@resume variants]; two rounds, each scenario >= 2 runs (resume split so each window fits 30 min)
 PLAN=${PLAN:-"load.resume_storm@local,remote load.stop_storm load.fork_storm load.cold_template_wave load.resume_storm@mix load.resume_storm@local,remote load.stop_storm load.fork_storm load.cold_template_wave load.resume_storm@mix"}
+last=""
 log() { echo "$(date -u +%FT%TZ) $*" >> "$LOG"; }
+logw() { [ "$1" = "$last" ] || log "$1"; last=$1; }
 high_prio_waiting() {
   python3 - <<'PY'
 import glob, json, sys
@@ -38,10 +40,10 @@ for item in $PLAN; do
  rc=75
  while [ "$rc" = 75 ]; do  # 75 = twin-run lost the race for the lock: wait and try again
   while :; do
-    if w=$(high_prio_waiting); then log "wait: release gate queued ($w)"; sleep 300; continue; fi
+    if w=$(high_prio_waiting); then logw "wait: release gate queued ($w)"; sleep 60; continue; fi
     if [ -s /run/bench-twin.owner ] && flock -n /run/bench-twin.lock true 2>/dev/null; then :; fi
-    if ! flock -n /run/bench-twin.lock true 2>/dev/null; then log "wait: twin held by $(cat /run/bench-twin.owner 2>/dev/null)"; sleep 300; continue; fi
-    if s=$(slot_soon); then log "wait: $s"; sleep 300; continue; fi
+    if ! flock -n /run/bench-twin.lock true 2>/dev/null; then logw "wait: twin held by $(cat /run/bench-twin.owner 2>/dev/null)"; sleep 60; continue; fi
+    if s=$(slot_soon); then logw "wait: $s"; sleep 60; continue; fi
     break
   done
   log "run $item"
