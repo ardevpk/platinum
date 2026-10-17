@@ -8007,6 +8007,12 @@ func snapshotStartCompletionResult(lifecycle snapshotStartLifecycleResult) map[s
 			result[key] = value
 		}
 	}
+	// What the start restored: a disk_only start answered running with every
+	// guest process gone, and nothing told the caller (start_restore.go).
+	if lifecycle.Restore != "" {
+		result["restore"] = lifecycle.Restore
+		result["ramRestored"] = lifecycle.Restore != startRestoreDiskOnly
+	}
 	return result
 }
 
