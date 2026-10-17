@@ -21,6 +21,8 @@ python3 -c "import re,sys; sys.path.insert(0,'$SRC'); import loadlab_panel; open
 node --check "$S/loadlab.js"
 (cd "$SRC" && python3 loadlab_fixtures.py "$S/loadlab-fixtures.json")
 node "$SRC/loadlab_check.js" "$S/loadlab-fixtures.json" "$S/loadlab.js" >/dev/null
+# and against real finished runs captured from the engine, when the scratch dir holds them
+[ -s "$S/loadlab-real.json" ] && node "$SRC/loadlab_check.js" "$S/loadlab-real.json" "$S/loadlab.js" >/dev/null
 echo "loadlab render check ok"
 tar --exclude='*.db' --exclude='__pycache__' --exclude='*.pyc' -czf "$S/benchkit.tgz" ascent benchloop.py benchboard.py loadlab_panel.py stress_cp.py
 pt --profile prod sandbox cp "$S/benchkit.tgz" "$SB:/root/benchkit.tgz" >/dev/null

@@ -1,10 +1,14 @@
+// Render check for the bench panel (benchboard.HTML): run its script against a DOM stub and one /data
+// payload; exit 1 on any exception, on an empty section, or when data that is present does not reach the page.
+// Usage: node board_check.js <data.json> <page.js>
 const fs = require('fs');
 const data = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const els = {};
 const mk = (id) => els[id] || (els[id] = { id, innerHTML: '', textContent: '', style: {}, classList: { add() {}, remove() {}, toggle() {} },
-  setAttribute() {}, appendChild() {}, querySelector: () => mk(id + '>q'), querySelectorAll: () => [], addEventListener() {} });
+  setAttribute() {}, getAttribute() { return null; }, appendChild() {}, querySelector: () => mk(id + '>q'), querySelectorAll: () => [], addEventListener() {} });
 global.document = { getElementById: mk, querySelector: (s) => mk(s), querySelectorAll: () => [], createElement: (t) => mk('new-' + t), addEventListener() {}, body: mk('body') };
-global.window = global; global.location = { search: '?t=x' };
+global.window = global; global.location = { search: '?t=x', hash: '' };
+global.history = { replaceState() {} };
 global.localStorage = { getItem: () => null, setItem() {} };
 global.fetch = async () => ({ json: async () => data, ok: true });
 global.setInterval = () => 0; global.setTimeout = () => 0;
@@ -14,5 +18,31 @@ try { eval(src); } catch (e) { console.log('EVAL ERROR', e && e.stack); process.
 (async () => {
   try { await globalThis.__tick(); } catch (e) { console.log('TICK ERROR', e && e.stack); process.exit(1); }
   const out = id => (els[id] || {}).innerHTML || '';
-  for (const id of ['giga', 'wins', 'pw', 'lb', 'suite', 'exps', 'props', 'twin']) console.log(id.padEnd(6), String(out(id).length).padStart(6), 'chars', out(id).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').slice(0, 150));
+  const txt = id => (els[id] || {}).textContent || '';
+  const bad = [];
+  const need = (ok, what) => { if (!ok) bad.push(what); };
+  // every section renders something, data or a placeholder
+  const SECTIONS = ['pw', 'd_syn', 'd_can', 'd_twin', 'd_dev', 'd_alerts', 'winlist', 'giga', 'lb', 'suite', 'sut', 'fidelity', 'runs', 'opt', 'props', 'exps'];
+  for (const id of SECTIONS) need(out(id).length > 20, `${id} empty`);
+  // the six overview numbers are always set; open alerts is always a count
+  for (const k of ['fail', 'syn', 'can', 'twin', 'dev', 'alerts']) need(txt('k_' + k).length > 0, `k_${k} unset`);
+  need(/^\d+$/.test(txt('k_alerts')), 'k_alerts not a count');
+  // data that is present must reach the page
+  const pw = data.prodwatch || {}, wn = data.wins || {}, gt = (data.giga || {}).targets || {}, lb = data.leaderboard || {}, dr = data.devreg || {};
+  if (pw.ts) { need(/%$/.test(txt('k_fail')), 'k_fail not a percentage'); need(out('pw').includes('<table'), 'prod hosts table missing');
+    for (const h of pw.hosts || []) need(out('pw').includes(h.ip), `host ${h.ip} missing`); }
+  if (wn.ts) { need(out('winlist').includes('<table'), 'wins table missing'); for (const r of wn.rows || []) need(out('winlist').includes(`#${r.pr}<`), `win #${r.pr} missing`);
+    if (Object.keys(wn.hosts || {}).length) need(txt('k_can') !== '—', 'canary KPI empty with hosts present'); }
+  if (gt.prod || gt['prod-journey']) need(/^\d+\/\d+$/.test(txt('k_syn')), 'prod synthetic KPI not pass/total');
+  for (const t of Object.keys(gt)) need(out('giga').includes(t), `giga target ${t} missing`);
+  for (const t of Object.keys(gt)) for (const f of gt[t].failed || []) need(out('giga_fail').includes(f.check), `failing check ${f.check} missing`);
+  for (const e of lb.entries || []) need(out('lb').includes(e.id), `leaderboard entry ${e.id} missing`);
+  if (lb.now && lb.now.state) need(txt('k_twin') !== '—', 'twin KPI empty with a leaderboard present');
+  if (dr.ts) need(/^\d+$/.test(txt('k_dev')), 'dev regression KPI not a count');
+  if ((data.suite || {}).latest) need(out('suite').includes('<table'), 'suite table missing');
+  if (((data.twin || {}).rows || []).length) need(out('fidelity').includes('<table'), 'fidelity table missing');
+  if ((data.runs || []).length) need(out('runs').includes('<table'), 'runs table missing');
+  for (const id of ['k_fail', 'k_syn', 'k_can', 'k_twin', 'k_dev', 'k_alerts']) console.log(id.padEnd(9), txt(id).padEnd(10), txt('kc_' + id.slice(2)).slice(0, 90));
+  for (const id of SECTIONS) console.log(id.padEnd(9), String(out(id).length).padStart(6), 'chars', out(id).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').slice(0, 110));
+  if (bad.length) { console.log('RENDER CHECK FAILED:', bad.slice(0, 20).join('; ')); process.exit(1); }
 })();

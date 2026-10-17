@@ -56,12 +56,15 @@ _lb: dict = {}
 # The giga eval (verify/giga on the bench CP): correctness + every start kind, twin and prod synthetic.
 GIGA_URL = os.environ.get("BENCH_GIGA_URL", SUITE_URL.rsplit("/", 1)[0] + "/giga-summary.json")
 _giga: dict = {}
+# The per-deploy Dev regression diff (giga-sync on the bench CP): what the last Dev deploy broke or fixed.
+DEVREG_URL = os.environ.get("BENCH_DEVREG_URL", SUITE_URL.rsplit("/", 1)[0] + "/giga-dev-regressions.json")
+_devreg: dict = {}
 
 
 def _suite_poller():
-    global _suite, _lb, _giga
+    global _suite, _lb, _giga, _devreg
     while True:
-        for url, name in ((SUITE_URL, "_suite"), (LB_URL, "_lb"), (GIGA_URL, "_giga")):
+        for url, name in ((SUITE_URL, "_suite"), (LB_URL, "_lb"), (GIGA_URL, "_giga"), (DEVREG_URL, "_devreg")):
             try:
                 with urllib.request.urlopen(url, timeout=8) as r:
                     globals()[name] = json.loads(r.read().decode())
@@ -157,300 +160,371 @@ def _ledger_tail(max_runs=40, max_bytes=4_000_000):
 
 HTML = r"""<!doctype html><html lang=en><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
-<title>Platinum Bench Panel</title>
+<title>Platinum</title>
+<link rel=preconnect href="https://fonts.googleapis.com"><link rel=preconnect href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel=stylesheet>
 <style>
-:root{color-scheme:dark;--bg:#0b0e14;--p:#141a23;--ln:#232c3a;--fg:#e6edf3;--mut:#8b98a9;
- --blue:#4f9dff;--grn:#36d399;--amb:#fbbf24;--red:#f87171;--pur:#a78bfa;--cy:#22d3ee}
+:root{color-scheme:dark;--bg:#000;--card:#0a0a0a;--line:#1f1f1f;--ring:#27272a;--fg:#fafafa;--mut:#a1a1aa;--dim:#71717a;
+ --ok:#22c55e;--bad:#ef4444;--warn:#f59e0b;--run:#3b82f6;--r:8px;
+ --sans:Geist,Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;--mono:"Geist Mono",ui-monospace,SFMono-Regular,Menlo,monospace}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.5 ui-sans-serif,system-ui,Segoe UI,Roboto,sans-serif;padding:18px}
-h1{font-size:15px;margin:0;font-weight:650;display:flex;gap:10px;align-items:center}
-.badge{font-size:10px;padding:2px 8px;border-radius:99px;font-weight:600;letter-spacing:.5px}
-.sub{color:var(--mut);font-size:11px;margin:2px 0 14px}
-.grid{display:grid;grid-template-columns:repeat(12,1fr);gap:12px}
-.card{background:var(--p);border:1px solid var(--ln);border-radius:12px;padding:13px 15px;min-width:0}
-.card h2{font-size:11px;color:var(--mut);margin:0 0 10px;text-transform:uppercase;letter-spacing:.6px;font-weight:600}
-.span2{grid-column:span 2}.span3{grid-column:span 3}.span4{grid-column:span 4}.span6{grid-column:span 6}.span8{grid-column:span 8}.span12{grid-column:span 12}
-@media(max-width:900px){.span3,.span4,.span6,.span8{grid-column:span 12}.span2{grid-column:span 6}body{padding:16px}}
-.kpi .v{font-size:23px;font-weight:650;letter-spacing:-.5px;font-variant-numeric:tabular-nums}
-.kpi .l{color:var(--mut);font-size:10px;text-transform:uppercase;letter-spacing:.5px}
-.bar{height:22px;border-radius:5px;background:#0d1117;position:relative;margin:5px 0;overflow:hidden}
-.bar>i{position:absolute;left:0;top:0;bottom:0;border-radius:5px;opacity:.85}
-.bar>span{position:absolute;left:8px;top:0;line-height:22px;font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap}
-.bar>em{position:absolute;right:8px;top:0;line-height:22px;font-size:11px;color:var(--mut);font-style:normal}
-svg{width:100%;display:block}
-.tw{overflow-x:auto}
-table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
-td,th{padding:3px 7px;text-align:left;font-size:12px;white-space:nowrap}
-th{color:var(--mut);font-weight:500;font-size:10px;text-transform:uppercase}
-tr+tr td{border-top:1px solid #1b2330}
-.cut{color:var(--red);text-decoration:line-through;opacity:.6}
-.win{color:var(--grn);font-weight:600}
-.log{font-size:11px;color:var(--mut);max-height:92px;overflow:auto;margin-top:6px}
-.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px}
-.chip{display:inline-block;font-size:10px;padding:0 6px;border-radius:4px;margin-right:3px;background:#3a1d1d;color:var(--red)}
-.chip.ok{background:#12301f;color:var(--grn)}
-.leg{font-size:11px;color:var(--mut)}.leg b{display:inline-block;width:10px;height:3px;vertical-align:middle;margin:0 4px 0 10px}
-code{color:var(--cy);font-size:11px}
+html,body{background:var(--bg)}
+body{margin:0;color:var(--fg);font:14px/1.5 var(--sans);-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums}
+a{color:var(--fg);text-decoration:none}a:hover{text-decoration:underline}
+header{position:sticky;top:0;z-index:10;background:rgba(0,0,0,.9);border-bottom:1px solid var(--line)}
+.bar{max-width:1280px;margin:0 auto;padding:0 24px;height:52px;display:flex;align-items:center;gap:12px}
+.brand{font-weight:600;font-size:14px;letter-spacing:-.01em}
+.env{font:12px var(--mono);color:var(--mut);border:1px solid var(--line);border-radius:6px;padding:1px 8px}
+.upd{margin-left:auto;color:var(--dim);font-size:12px}
+nav{max-width:1280px;margin:0 auto;padding:0 16px;display:flex;gap:4px;overflow-x:auto}
+nav a{color:var(--mut);font-size:13px;padding:8px 8px 10px;border-bottom:1px solid transparent;white-space:nowrap}
+nav a:hover{color:var(--fg);text-decoration:none}
+nav a.on{color:var(--fg);border-bottom-color:var(--fg)}
+main{max-width:1280px;margin:0 auto;padding:24px}
+section.tab{display:none}section.tab.on{display:block}
+h2{font-size:14px;font-weight:600;margin:0}
+.h{display:flex;align-items:baseline;gap:12px;margin:32px 0 12px;flex-wrap:wrap}.tab>.h:first-child{margin-top:0}
+.h .s{color:var(--dim);font-size:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);min-width:0}
+.pad{padding:16px}
+.kpis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+@media(max-width:900px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:520px){.kpis{grid-template-columns:minmax(0,1fr)}}
+.kpi{padding:16px;cursor:pointer;text-align:left;color:inherit;font:inherit;background:var(--card);border:1px solid var(--line);border-radius:var(--r);min-width:0}
+.kpi:hover{border-color:var(--ring)}.kpi.on{border-color:#52525b}
+.kpi .l{font-size:12px;color:var(--mut);display:flex;align-items:center;gap:8px}
+.kpi .v{font-size:28px;font-weight:600;letter-spacing:-.02em;margin:8px 0 4px;line-height:1.1}
+.kpi .c{font-size:12px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:#3f3f46;flex:none}
+.dot.ok{background:var(--ok)}.dot.bad{background:var(--bad)}.dot.warn{background:var(--warn)}.dot.run{background:var(--run)}
+.t-ok{color:var(--ok)}.t-bad{color:var(--bad)}.t-warn{color:var(--warn)}.t-run{color:var(--run)}
+.badge{display:inline-flex;align-items:center;gap:6px;font-size:12px;line-height:20px;padding:0 8px;border:1px solid var(--line);border-radius:6px;color:var(--mut);white-space:nowrap}
+.badge.ok{color:var(--ok)}.badge.bad{color:var(--bad)}.badge.warn{color:var(--warn)}.badge.run{color:var(--run)}
+.detail{margin-top:12px}.detail>div{display:none}.detail>div.on{display:block}
+table{width:100%;border-collapse:collapse}
+th,td{padding:9px 12px;text-align:left;font-size:13px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--dim);font-weight:500;font-size:12px;white-space:nowrap}
+tbody tr:last-child td{border-bottom:0}
+td.n,th.n{text-align:right}
+tbody tr.x{cursor:pointer}tbody tr.x:hover td{background:#0f0f0f}
+tr.more{display:none}tr.more.on{display:table-row}tr.more td{background:#050505;color:var(--mut);font-size:12px;padding:12px 16px}
+.mono,code{font-family:var(--mono);font-size:12px}code{color:var(--mut)}
+.trunc{max-width:440px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+table.fixed{table-layout:fixed;min-width:1000px}table.fixed .trunc{max-width:none}table.fixed tr.more td{white-space:normal}
+.muted{color:var(--mut)}.dim{color:var(--dim)}.sm{font-size:12px}
+.stats{display:flex;gap:32px;flex-wrap:wrap;padding:16px}
+.stat .l{font-size:12px;color:var(--dim)}.stat .v{font-size:20px;font-weight:600}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:12px}
+.list{padding:4px 0}.list div{padding:8px 16px;display:flex;gap:10px;align-items:baseline;font-size:13px;border-bottom:1px solid var(--line)}.list div:last-child{border-bottom:0}
+details{border:1px solid var(--line);border-radius:var(--r);background:var(--card);margin-top:12px}
+details>summary{cursor:pointer;padding:12px 16px;font-size:13px;color:var(--mut);list-style:none}
+details>summary .dim{margin-left:8px}
+details>summary::-webkit-details-marker{display:none}
+details>summary::after{content:"+";float:right;color:var(--dim)}details[open]>summary::after{content:"\2212"}
+details[open]>summary{border-bottom:1px solid var(--line);color:var(--fg)}
+.empty{padding:16px;color:var(--dim);font-size:13px}
+.stages{display:inline-flex;gap:4px;align-items:center}
+.stages i{width:6px;height:6px;border-radius:50%;background:#27272a}.stages i.y{background:var(--ok)}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}
+.chip{font:12px var(--sans);color:var(--mut);background:transparent;border:1px solid var(--line);border-radius:6px;padding:3px 10px;cursor:pointer}
+.chip:hover{border-color:var(--ring)}.chip.on{color:var(--fg);border-color:#52525b}
+svg{display:block;width:100%}
+.scroll{overflow-x:auto}
+.note{color:var(--dim);font-size:12px;padding:0 16px 16px;line-height:1.6}
+@media(max-width:720px){.bar,main{padding-left:16px;padding-right:16px}nav{padding:0 8px}.trunc{max-width:180px}}
 </style></head><body>
-<h1>Platinum bench <span class=badge id=mode>—</span> <a href="/loadlab" style="font-size:12px;font-weight:600;color:#22d3ee;margin-left:8px">Load Lab →</a></h1>
-<div class=sub id=sub>loading…</div>
-<div class=sub id=fid style="margin-top:-10px;color:#fbbf24"></div>
-<div class=grid>
- <div class="card span2 kpi"><div class=v id=k_done>—</div><div class=l>trials done</div></div>
- <div class="card span2 kpi"><div class=v id=k_pruned>—</div><div class=l>cut early (pruned)</div></div>
- <div class="card span2 kpi"><div class=v id=k_feas>—</div><div class=l>feasible %</div></div>
- <div class="card span2 kpi"><div class=v id=k_best>—</div><div class=l>best €/1k verified tasks</div></div>
- <div class="card span2 kpi"><div class=v id=k_vs>—</div><div class=l>best vs prod config</div></div>
- <div class="card span2 kpi"><div class=v id=k_cv>—</div><div class=l>control noise (CV)</div></div>
-
- <div class="card span12"><h2>real runs · every workload against the bench, with its gate verdicts</h2>
-   <div class=tw><table id=runs><thead><tr><th>when</th><th>run</th><th>conc</th><th>verified / n</th>
-   <th>ready p50</th><th>ready p95</th><th>server p95</th><th>exec p95</th><th>tasks/s</th><th>€/1k</th><th>gates</th></tr></thead><tbody></tbody></table></div></div>
-
- <div class="card span6"><h2>spawn latency · latest run (CDF)</h2>
-   <svg id=cdf viewBox="0 0 640 200"></svg>
-   <div class=leg><b style="background:#4f9dff"></b>client-observed ready<b style="background:#fbbf24"></b>server created→started</div></div>
- <div class="card span6"><h2>stress knee · concurrency until it breaks</h2>
-   <svg id=knee viewBox="0 0 640 200"></svg>
-   <div class=leg><b style="background:#f87171"></b>ready p95 (ms)<b style="background:#36d399"></b>success rate<span id=kneetxt></span></div></div>
-
- <div class="card span12"><h2>GIGA EVAL · does Platinum work, and how fast does every kind of start feel · twin every 6 h (all checks) · prod synthetic every 15 min (light, real api.platinum.dev) · a release whose candidate breaks a check the baseline passes is a FAIL</h2><div id=giga class=tw></div></div>
-
- <div class="card span12"><h2>WINS PIPELINE · every candidate that beat prod, walked to users: rated → confirmed → CI → merged → staging → prod → measured on prod · refreshed by <code>pae wins</code></h2><div id=wins class=tw></div></div>
-
- <div class="card span12"><h2>PROD WATCH · read-only health of api.platinum.dev (creates, failures, hosts) · refreshed by <code>pae observe</code></h2><div id=pw class=tw></div></div>
-
- <div class="card span12"><h2>EVAL LEADERBOARD · every candidate, whoever made it (agent swarm, Codex proposer, human PR, branch), rated by the same exam vs prod's agent on the twin</h2><div id=lb class=tw></div></div>
-
- <div class="card span12"><h2>24/7 twin suite · prod code on the prod-twin, every 3 h · regression = stat above its gate (5× own run-to-run MAD, 5–15%) vs last 5 valid runs at p&lt;0.01 · bursts use the median of burst means · a run on a drifted twin is shown, never flagged</h2><div id=suite class=tw></div></div>
-
- <div class="card span12"><h2>twin fidelity · does the bench predict prod? (fitted across cores, evaluated at prod's 48)</h2><div id=twin class=tw></div></div>
-
- <div class="card span12"><h2>proposer · candidate patches written by Codex, gated before they get bench time</h2><div id=props class=tw></div></div>
-
- <div class="card span12"><h2>code experiments · paired A/B of candidate patches on the bench</h2><div id=exps class=tw></div></div>
-
- <div class="card span6"><h2>multi-armed bandit · which search strategy is winning</h2><div id=bandit></div></div>
- <div class="card span6"><h2>cut-early race · empirical-Bernstein elimination</h2>
-   <table id=racetbl><thead><tr><th>candidate</th><th>mean</th><th>state</th></tr></thead><tbody></tbody></table>
-   <div class=log id=racelog></div></div>
-
- <div class="card span6"><h2>convergence · best feasible objective</h2>
-   <svg id=conv viewBox="0 0 640 180" preserveAspectRatio=none></svg></div>
- <div class="card span6"><h2>pareto front · cost vs spawn-latency</h2>
-   <svg id=pareto viewBox="0 0 640 180"></svg></div>
-
- <div class="card span12"><h2>system under test · bench control plane + fleet</h2>
-   <div class=grid style="gap:10px">
-     <div class="card span3 kpi" style="background:#0d1117"><div class=v id=s_status>—</div><div class=l>CP status</div></div>
-     <div class="card span3 kpi" style="background:#0d1117"><div class=v id=s_hosts>—</div><div class=l>hosts healthy / total</div></div>
-     <div class="card span3 kpi" style="background:#0d1117"><div class=v id=s_sb>—</div><div class=l>sandboxes</div></div>
-     <div class="card span3 kpi" style="background:#0d1117"><div class=v id=s_mem>—</div><div class=l>host mem used % (max)</div></div>
-   </div>
-   <svg id=latchart viewBox="0 0 640 90" preserveAspectRatio=none style="margin-top:10px"></svg>
-   <div class=leg>CP /health latency, last 6 min · p50 <span id=s_lat>—</span> ms</div></div>
-</div>
+<header><div class=bar><span class=brand>Platinum</span><span class=env id=env>—</span><span class=upd id=upd>loading…</span></div>
+<nav id=nav><a href="#overview" data-t=overview>Overview</a><a href="#wins" data-t=wins>Wins</a><a href="#eval" data-t=eval>Eval</a><a href="/loadlab" id=ll>Load Lab</a><a href="#twin" data-t=twin>Twin</a></nav></header>
+<main>
+<section class=tab id=tab-overview>
+ <div class=kpis>
+  <button class=kpi data-d=pw><div class=l><span class=dot id=kd_fail></span>Prod failed creates</div><div class=v id=k_fail>—</div><div class=c id=kc_fail>&nbsp;</div></button>
+  <button class=kpi data-d=d_syn><div class=l><span class=dot id=kd_syn></span>Prod synthetic</div><div class=v id=k_syn>—</div><div class=c id=kc_syn>&nbsp;</div></button>
+  <button class=kpi data-d=d_can><div class=l><span class=dot id=kd_can></span>Canary</div><div class=v id=k_can>—</div><div class=c id=kc_can>&nbsp;</div></button>
+  <button class=kpi data-d=d_twin><div class=l><span class=dot id=kd_twin></span>Twin</div><div class=v id=k_twin>—</div><div class=c id=kc_twin>&nbsp;</div></button>
+  <button class=kpi data-d=d_dev><div class=l><span class=dot id=kd_dev></span>Dev regressions</div><div class=v id=k_dev>—</div><div class=c id=kc_dev>&nbsp;</div></button>
+  <button class=kpi data-d=d_alerts><div class=l><span class=dot id=kd_alerts></span>Open alerts</div><div class=v id=k_alerts>—</div><div class=c id=kc_alerts>&nbsp;</div></button>
+ </div>
+ <div class="sm dim" id=hint style="margin-top:12px">Select a card for its details.</div>
+ <div class=detail id=detail><div id=pw></div><div id=d_syn></div><div id=d_can></div><div id=d_twin></div><div id=d_dev></div><div id=d_alerts></div></div>
+</section>
+<section class=tab id=tab-wins><div class=h><h2>Wins</h2><span class=s id=wins_s></span></div><div id=winlist></div></section>
+<section class=tab id=tab-eval>
+ <div class=h><h2>Giga eval</h2><span class=s id=giga_s></span></div><div id=giga></div>
+ <details><summary>Failing checks <span class=dim id=gf_n></span></summary><div class=scroll id=giga_fail></div></details>
+ <details><summary>Checks by category <span class=dim id=gc_n></span></summary><div class=scroll id=giga_cat></div></details>
+ <details><summary>Start kinds <span class=dim id=gs_n></span></summary><div class=scroll id=giga_sk></div></details>
+ <div class="sm dim" style="margin-top:8px">Twin every 6 h, all checks. Prod synthetic every 15 min, light, against api.platinum.dev. A release whose candidate breaks a check the baseline passes is a FAIL.</div>
+ <div class=h><h2>Leaderboard</h2><span class=s id=lb_s></span></div><div id=lb></div>
+ <details><summary>How the exam scores</summary><div class=note id=lbhow style="padding-top:12px"></div></details>
+</section>
+<section class=tab id=tab-twin>
+ <div class=h><h2>Suite</h2><span class=s id=suite_s></span></div><div id=suite></div>
+ <div class=h><h2>Bench control plane</h2><span class=s>live, every 2 s</span></div><div id=sut class=card></div>
+ <div class=h><h2>Fidelity</h2><span class=s>does the twin predict prod</span></div><div id=fidelity></div>
+ <div class=h><h2>Bench runs</h2><span class=s id=runs_s></span></div><div id=runs></div>
+ <details><summary>Spawn latency and stress knee</summary><div class="grid2 pad"><div><div class="sm muted">Spawn latency, latest run (CDF)</div><svg id=cdf viewBox="0 0 640 200"></svg><div class="sm dim" id=cdfleg></div></div><div><div class="sm muted">Stress knee</div><svg id=knee viewBox="0 0 640 200"></svg><div class="sm dim" id=kneetxt></div></div></div></details>
+ <details><summary>Optimizer (simulator)</summary><div id=opt></div></details>
+ <details><summary>Proposals</summary><div id=props></div></details>
+ <details><summary>Code experiments</summary><div id=exps></div></details>
+</section>
+</main>
 <script>
 const $=i=>document.getElementById(i);
-const COLORS={random:'#8b98a9',lahc:'#fbbf24',tpe:'#4f9dff','warm+portfolio':'#a78bfa',surrogate:'#22d3ee'};
-const f0=v=>v==null?'—':Math.round(v).toLocaleString();
-function line(vals,w,h,pad,color){if(!vals||vals.length<2)return'';const lo=Math.min(...vals),hi=Math.max(...vals),r=(hi-lo)||1;
- const d=vals.map((v,i)=>`${i?'L':'M'}${(pad+i/(vals.length-1)*(w-2*pad)).toFixed(1)},${(h-pad-(v-lo)/r*(h-2*pad)).toFixed(1)}`).join(' ');
- return `<path d="${d}" fill=none stroke="${color}" stroke-width=2/>`;}
-function cdf(series,w,h){ // series: [{vals,color}] on a shared x axis (ms)
- const all=series.flatMap(s=>s.vals);if(!all.length)return `<text x=10 y=20 fill="#8b98a9" font-size=11>no runs yet — waiting for the first workload</text>`;
- const lo=0,hi=Math.max(...all)*1.05||1,P=34;let out='';
- for(let k=0;k<=4;k++){const x=P+k/4*(w-P-10);out+=`<line x1=${x} x2=${x} y1=10 y2=${h-24} stroke="#232c3a"/><text x=${x} y=${h-8} fill="#8b98a9" font-size=10 text-anchor=middle>${Math.round(hi*k/4)}ms</text>`;}
- for(const q of [0.5,0.95]){const y=10+(1-q)*(h-34);out+=`<line x1=${P} x2=${w-10} y1=${y} y2=${y} stroke="#232c3a" stroke-dasharray=3/><text x=2 y=${y+3} fill="#8b98a9" font-size=10>p${q*100}</text>`;}
+const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
+const L=v=>Array.isArray(v)?v.length:(+v||0);
+const f0=v=>v==null||isNaN(v)?'—':Math.round(v).toLocaleString();
+const sha=s=>String(s||'').replace('git:','').slice(0,9);
+const ago=ts=>{if(!ts)return null;const m=Math.round((Date.now()/1000-ts)/60);return m<1?'just now':m<60?m+' min ago':Math.round(m/60)+' h ago';};
+const mins=ts=>ts?(Date.now()/1000-ts)/60:1e9;
+const runAge=r=>{const m=/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)/.exec(r||'');if(!m)return null;return (Date.now()-Date.UTC(+m[1],m[2]-1,+m[3],+m[4],+m[5],+m[6]))/60000;};
+const hm=ts=>ts?new Date(ts*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}):'—';
+const pct=v=>v==null?'—':`<span class="${v>0?'t-ok':v<0?'t-bad':''}">${v>0?'+':''}${(+v).toFixed(1)}%</span>`;
+const dotc=s=>`<span class="dot ${s||''}"></span>`;
+const badge=(t,s)=>`<span class="badge ${s||''}">${esc(t)}</span>`;
+const empty=t=>`<div class="card empty">${esc(t)}</div>`;
+const tbl=(head,rows,cls,w)=>`<div class="card scroll ${cls||''}"><table${w?' class=fixed':''}>${w?`<colgroup>${w.map(x=>`<col${x?` style="width:${x}"`:''}>`).join('')}</colgroup>`:''}<thead><tr>${head.map(h=>typeof h==='string'?`<th>${h}</th>`:`<th class=n>${h[0]}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
+let D={}, TAB='overview', OPEN=null, WF=null, EXP=new Set();
+
+function spark(vals,w,h,color){vals=(vals||[]).filter(v=>v!=null&&!isNaN(v));if(vals.length<2)return '';const lo=Math.min(...vals),hi=Math.max(...vals),r=(hi-lo)||1;
+ const d=vals.map((v,i)=>`${i?'L':'M'}${(i/(vals.length-1)*(w-2)+1).toFixed(1)},${(h-2-(v-lo)/r*(h-4)).toFixed(1)}`).join(' ');
+ return `<svg viewBox="0 0 ${w} ${h}" style="width:${w}px;height:${h}px" preserveAspectRatio=none><path d="${d}" fill=none stroke="${color||'#a1a1aa'}" stroke-width=1.5 stroke-linejoin=round /></svg>`;}
+function cdf(series,w,h){const all=series.flatMap(s=>s.vals);if(!all.length)return `<text x=8 y=20 fill="#71717a" font-size=12>no runs yet</text>`;
+ const hi=Math.max(...all)*1.05||1,P=40;let out='';
+ for(let k=0;k<=2;k++){const x=P+k/2*(w-P-10);out+=`<text x=${x} y=${h-6} fill="#71717a" font-size=11 text-anchor=${k===0?'start':k===2?'end':'middle'}>${Math.round(hi*k/2)} ms</text>`;}
+ for(const q of [0.5,0.95]){const y=10+(1-q)*(h-34);out+=`<line x1=${P} x2=${w-10} y1=${y} y2=${y} stroke="#1f1f1f"/><text x=2 y=${y+4} fill="#71717a" font-size=11>p${q*100}</text>`;}
  for(const s of series){if(!s.vals.length)continue;const v=[...s.vals].sort((a,b)=>a-b);
-  const d=v.map((x,i)=>`${i?'L':'M'}${(P+(x-lo)/(hi-lo)*(w-P-10)).toFixed(1)},${(10+(1-(i+1)/v.length)*(h-34)).toFixed(1)}`).join(' ');
-  out+=`<path d="${d}" fill=none stroke="${s.color}" stroke-width=2/>`;}
+  out+=`<path d="${v.map((x,i)=>`${i?'L':'M'}${(P+x/hi*(w-P-10)).toFixed(1)},${(10+(1-(i+1)/v.length)*(h-34)).toFixed(1)}`).join(' ')}" fill=none stroke="${s.color}" stroke-width=1.5/>`;}
  return out;}
-function kneeChart(rows,knee,w,h){
- if(!rows||!rows.length)return `<text x=10 y=20 fill="#8b98a9" font-size=11>no stress ramp yet</text>`;
- const P=34,xs=rows.map(r=>r.concurrency),ys=rows.map(r=>r.ready_p95||0),ymax=Math.max(...ys,1)*1.1;
+function kneeChart(rows,knee,w,h){if(!rows||!rows.length)return `<text x=8 y=20 fill="#71717a" font-size=12>no stress ramp yet</text>`;
+ const P=40,ys=rows.map(r=>r.ready_p95||0),ymax=Math.max(...ys,1)*1.1;
  const X=i=>P+(rows.length<2?0.5:i/(rows.length-1))*(w-P-14),Y=v=>10+(1-v/ymax)*(h-34),S=v=>10+(1-v)*(h-34);
- let out='';rows.forEach((r,i)=>{out+=`<text x=${X(i)} y=${h-8} fill="#8b98a9" font-size=10 text-anchor=middle>c=${r.concurrency}</text>`;});
- out+=`<path d="${rows.map((r,i)=>`${i?'L':'M'}${X(i)},${Y(r.ready_p95||0)}`).join(' ')}" fill=none stroke="#f87171" stroke-width=2/>`;
- out+=`<path d="${rows.map((r,i)=>`${i?'L':'M'}${X(i)},${S(r.success_rate)}`).join(' ')}" fill=none stroke="#36d399" stroke-width=2/>`;
- rows.forEach((r,i)=>{out+=`<circle cx=${X(i)} cy=${Y(r.ready_p95||0)} r=4 fill="${r.broke?'#f87171':'#e6edf3'}"/>`;
-  if(r.concurrency===knee)out+=`<line x1=${X(i)} x2=${X(i)} y1=10 y2=${h-24} stroke="#a78bfa" stroke-dasharray=4/><text x=${X(i)+4} y=22 fill="#a78bfa" font-size=11>knee</text>`;});
- out+=`<text x=2 y=16 fill="#8b98a9" font-size=10>${Math.round(ymax)}ms</text>`;return out;}
-function gchips(s){const n=Math.max(1,s.n),o=s.outcomes||{},c=[];
- const fs=(o['failed-start']||0)+(o['timeout']||0);if(fs)c.push(`failed-start ${fs}`);
- if(o.rejected)c.push(`rejected ${o.rejected}`);if(o.unverified)c.push(`unverified ${o.unverified}`);
- if((s.leaks||[]).length)c.push(`leaked ${s.leaks.length}`);if(!s.cp_ok)c.push('cp down');
- return c.length?c.map(x=>`<span class=chip>${x}</span>`).join(''):'<span class="chip ok">all green</span>';}
+ let out=`<line x1=${P} x2=${w-10} y1=${Y(ymax/2)} y2=${Y(ymax/2)} stroke="#1f1f1f"/>`;
+ rows.forEach((r,i)=>{out+=`<text x=${X(i)} y=${h-6} fill="#71717a" font-size=11 text-anchor=middle>c=${r.concurrency}</text>`;});
+ out+=`<path d="${rows.map((r,i)=>`${i?'L':'M'}${X(i)},${Y(r.ready_p95||0)}`).join(' ')}" fill=none stroke="#fafafa" stroke-width=1.5/>`;
+ out+=`<path d="${rows.map((r,i)=>`${i?'L':'M'}${X(i)},${S(r.success_rate)}`).join(' ')}" fill=none stroke="#22c55e" stroke-width=1.5 stroke-dasharray="4 3"/>`;
+ rows.forEach((r,i)=>{if(r.broke)out+=`<circle cx=${X(i)} cy=${Y(r.ready_p95||0)} r=3 fill="#ef4444"/>`;
+  if(r.concurrency===knee)out+=`<line x1=${X(i)} x2=${X(i)} y1=10 y2=${h-24} stroke="#52525b" stroke-dasharray="3 3"/><text x=${X(i)+4} y=20 fill="#a1a1aa" font-size=11>knee</text>`;});
+ return out+`<text x=2 y=16 fill="#71717a" font-size=11>${Math.round(ymax)} ms</text>`;}
+
+// ---------------- overview ----------------
+function alerts(){const out=[];const pw=D.prodwatch||{},fl=pw.failures||{},gt=(D.giga||{}).targets||{},dr=D.devreg||{};
+ if(fl.total){const p=100*fl.failed/fl.total;if(p>1)out.push(['bad',`Prod failed creates ${p.toFixed(2)}% (${fl.failed} of ${fl.total})`]);}
+ (fl.dead||[]).forEach(x=>out.push(['bad',`Every create fails on ${x.host} × ${x.tpl} (${x.failed} failed)`]));
+ (pw.hosts||[]).forEach(h=>{if((h.disk_pct||0)>=88)out.push(['bad',`Host ${h.ip} disk ${h.disk_pct}%`]);else if((h.disk_pct||0)>=80)out.push(['warn',`Host ${h.ip} disk ${h.disk_pct}%`]);
+  if(h.cordon)out.push(['warn',`Host ${h.ip} cordoned: ${h.cordon}`]);if(h.state&&h.state!=='ready')out.push(['warn',`Host ${h.ip} state ${h.state}`]);});
+ ['prod','prod-journey'].forEach(t=>{const x=gt[t];if(!x)return;if(x.fail||x.error)out.push(['bad',`${t}: ${x.fail+x.error} check(s) failing`]);
+  const a=runAge(x.run);if(a!=null&&a>(t==='prod'?45:150))out.push(['warn',`${t} synthetic stale (${Math.round(a)} min)`]);});
+ if(L(dr.newly_failing))out.push(['bad',`Dev: ${L(dr.newly_failing)} newly failing after deploy ${sha(dr.sha_to)}: ${dr.newly_failing.slice(0,3).map(x=>x.check).join(', ')}`]);
+ if(L(dr.continuity_worse))out.push(['warn',`Dev continuity worse in ${L(dr.continuity_worse)} cell(s): ${dr.continuity_worse.slice(0,4).map(x=>x.cell).join(', ')}`]);
+ const su=(D.suite||{}).latest;if(su){Object.entries(su.regressions||{}).forEach(([n,r])=>{if(r&&r.flag&&!r.suppressed)out.push(['bad',`Twin suite regression: ${n} ${r.delta>0?'+':''}${(100*r.delta).toFixed(1)}%`]);});
+  if((su.invalid||[]).length)out.push(['warn',`Twin drift: ${su.invalid.join('; ')}`]);}
+ if(pw.ts&&mins(pw.ts)>180)out.push(['warn',`Prod watch stale (${ago(pw.ts)})`]);
+ const wn=D.wins||{};if(wn.ts&&mins(wn.ts)>120)out.push(['warn',`Wins table stale (${ago(wn.ts)})`]);
+ return out;}
+function canary(){const wn=D.wins||{},rows=wn.rows||[],hosts=Object.values(wn.hosts||{}),by={};
+ hosts.forEach(h=>{const k=sha(h.sha);by[k]=(by[k]||0)+1;});
+ const hold=rows.map(r=>/canary is soaking \((\d+)\/(\d+) hosts\)/.exec(r.next||'')).find(Boolean);
+ const counts=Object.values(by).sort((a,b)=>a-b);const n=hold?+hold[1]:(counts.length>1?counts[0]:0);
+ const soak=rows.map(r=>/until (\d{4}-\d\d-\d\d \d\d:\d\d) UTC/.exec(r.next||'')).find(Boolean);
+ const major=Object.entries(by).sort((a,b)=>b[1]-a[1])[0];
+ const treated=new Set(rows.flatMap(r=>[...String(r.next||'').matchAll(/--treated ([\d.]+)/g)].map(m=>m[1])));
+ return {n,by,treated,major:major?major[0]:'',gate:soak?soak[1]:null,blocked:rows.some(r=>/^full-roll gate BLOCKED/.test(r.next||'')),ready:rows.some(r=>/^roll the rest/.test(r.next||''))};}
+function setK(k,v,c,s){$('k_'+k).textContent=v;$('kc_'+k).textContent=c||'\u00a0';const d=$('kd_'+k);if(d)d.className='dot '+(s||'');}
+function renderOverview(){const pw=D.prodwatch||{},fl=pw.failures||{},gt=(D.giga||{}).targets||{},wn=D.wins||{},lb=D.leaderboard||{},dr=D.devreg||{};
+ if(fl.total!=null){const p=100*fl.failed/Math.max(1,fl.total);setK('fail',p.toFixed(2)+'%',`${fl.failed} of ${fl.total} · ${pw.hours} h · ${ago(pw.ts)}`,p>1?'bad':p>0.3?'warn':'ok');}
+ else setK('fail','—','no prod snapshot yet','');
+ const syn=['prod','prod-journey'].map(t=>gt[t]).filter(Boolean);
+ if(syn.length){const ok=syn.reduce((a,x)=>a+x.pass,0),n=syn.reduce((a,x)=>a+x.pass+x.fail+x.error,0),bad=n-ok;
+  setK('syn',`${ok}/${n}`,['prod','prod-journey'].filter(t=>gt[t]).map(t=>`${t==='prod'?'pulse':'journey'} ${gt[t].pass}/${gt[t].pass+gt[t].fail+gt[t].error}`).join(' · ')+(syn[0]?` · ${ago(Date.now()/1000-60*(runAge(syn[0].run)||0))}`:''),bad?'bad':'ok');}
+ else setK('syn','—','no synthetic run yet','');
+ const hosts=Object.values(wn.hosts||{}),cp=sha(wn.cp);
+ if(hosts.length){const c=canary();
+  setK('can',c.n?`${c.n}/${hosts.length}`:'none',c.n?(c.gate?`soaking · gate ${c.gate.slice(5)} UTC`:c.blocked?'full-roll gate blocked':c.ready?'gate passed, ready to roll':'soaking'):`one host-agent build on all ${hosts.length} hosts`,c.n?(c.ready?'ok':'run'):'ok');}
+ else setK('can','—','no wins data','');
+ const nw=lb.now||{};
+ if(nw.state==='rating')setK('twin','rating',`${nw.id} · ${nw.block}/${nw.blocks} · ETA ${hm(nw.eta)}`,'run');
+ else if(nw.state)setK('twin','idle',nw.last?`last ${nw.last} · ${nw.last_verdict||''}`:'queue '+(lb.plan||[]).length,'');
+ else setK('twin','—','no leaderboard','');
+ if(dr.ts){const n=L(dr.newly_failing);setK('dev',String(n),`newly failing · ${sha(dr.sha_to)} · ${L(dr.newly_passing)} fixed · ${L(dr.flaky)} flaky`,n?'bad':L(dr.continuity_worse)?'warn':'ok');}
+ else setK('dev','—','no deploy diff yet','');
+ const al=alerts(),nb=al.filter(a=>a[0]==='bad').length;
+ setK('alerts',String(al.length),al.length?al[0][1]:'all clear',nb?'bad':al.length?'warn':'ok');
+ // details
+ $('d_alerts').innerHTML=al.length?`<div class="card list">${al.map(([s,t])=>`<div>${dotc(s)}<span>${esc(t)}</span></div>`).join('')}</div>`:empty('Nothing needs attention.');
+ renderProd(); renderSyn(); renderCanary(); renderTwinNow(); renderDev();
+ document.querySelectorAll('.kpi').forEach(b=>b.classList.toggle('on',b.getAttribute('data-d')===OPEN));
+ ['pw','d_syn','d_can','d_twin','d_dev','d_alerts'].forEach(id=>$(id).classList.toggle('on',id===OPEN));
+ $('hint').style.display=OPEN?'none':'';}
+function renderProd(){const pw=D.prodwatch||{};if(!pw.ts){$('pw').innerHTML=empty('No prod snapshot yet: run pae observe.');return;}
+ const fl=pw.failures||{},dead=fl.dead||[],r=v=>v==null?'—':f0(v);
+ const st=[['creates',f0(pw.creates_db)],['p50',r(pw.p50)+' ms'],['p90',r(pw.p90)+' ms'],['p99',r(pw.p99)+' ms'],['p99.9',r(pw.p999)+' ms'],[`slow ≥ ${(pw.slow_ms||5000)/1000} s`,`${pw.slow} · ${pw.slow_pct}%`],['failed',`${fl.failed??'—'} / ${fl.total??'—'}`]];
+ $('pw').innerHTML=`<div class=card><div class=stats>${st.map(([l,v])=>`<div class=stat><div class=l>${l}</div><div class=v>${v}</div></div>`).join('')}</div>`+
+  `<div class=note>${pw.hours} h window · measured ${ago(pw.ts)} · ${dead.length?`<span class=t-bad>every create fails on ${dead.map(x=>esc(x.host+' × '+x.tpl)).join(', ')}</span>`:'no host × template where every create fails'}</div></div>`+
+  `<div class=h><h2>Hosts</h2></div>`+tbl(['Host','State','Disk','Guest kernel','Agent',['Heartbeat']],(pw.hosts||[]).map(h=>
+   `<tr><td class=mono>${esc(h.ip)}</td><td>${h.state==='ready'?'ready':badge(h.state,'warn')}${h.cordon?' '+badge('cordoned','warn'):''}</td><td class="${h.disk_pct>=88?'t-bad':h.disk_pct>=80?'t-warn':''}">${h.disk_pct??'—'}%</td><td class="mono dim">${esc(h.guest_kernel||'unreported')}</td><td class=mono>${esc(sha(h.agent))}</td><td class=n>${h.hb_age_s} s</td></tr>`))+
+  ((pw.causes||[]).length?`<div class=h><h2>Slow-create causes</h2></div>`+tbl(['Cause',['n'],['p50 ms'],['max ms'],['Share of slow time']],(pw.causes||[]).map(c=>`<tr><td>${esc(c.cause)}</td><td class=n>${c.n}</td><td class=n>${r(c.p50)}</td><td class=n>${r(c.max)}</td><td class=n>${c.share_pct}%</td></tr>`)):'');}
+function renderSyn(){const g=D.giga||{},gt=g.targets||{};const ts=Object.keys(gt).sort();
+ if(!ts.length){$('d_syn').innerHTML=empty('No giga eval results yet.');return;}
+ const fails=ts.flatMap(t=>(gt[t].failed||[]).map(f=>[t,f]));
+ const ps=(g.prod_series||{}).timings||{};const pst=Object.keys(ps).filter(k=>k.endsWith('_ttfc')).sort();
+ $('d_syn').innerHTML=tbl(['Target',['Pass'],['Fail'],['Error'],['Skip'],['Last run']],ts.map(t=>{const x=gt[t],a=runAge(x.run);return `<tr><td>${dotc(x.fail||x.error?'bad':'ok')} ${esc(t)}</td><td class=n>${x.pass}</td><td class="n ${x.fail?'t-bad':''}">${x.fail}</td><td class="n ${x.error?'t-bad':''}">${x.error}</td><td class="n dim">${x.skip}</td><td class="n dim">${a==null?'—':Math.round(a)+' min ago'}</td></tr>`;}))+
+  (pst.length?`<div class=h><h2>Prod, last 24 h</h2><span class=s>ms to first command · red when p90 is over 2× its 7-day median</span></div>`+tbl(['Start kind',['p50'],['p90'],['n'],['7-day median']],pst.map(k=>{const v=ps[k],slow=v.base_runs>=12&&v.p90>2*v.base_median;
+   return `<tr><td class=mono>${esc(k.slice(0,-5))}</td><td class=n>${f0(v.p50)}</td><td class="n ${slow?'t-bad':''}">${f0(v.p90)}</td><td class="n dim">${v.n}</td><td class="n dim">${f0(v.base_median)}</td></tr>`;})):'')+
+  (fails.filter(([t])=>t.startsWith('prod')).length?`<div class=h><h2>Failing on prod</h2></div>`+tbl(['Target','Check','Detail'],fails.filter(([t])=>t.startsWith('prod')).map(([t,f])=>`<tr><td>${esc(t)}</td><td class=mono>${esc(f.check)}</td><td class="dim trunc" title="${esc(f.detail)}">${esc(f.detail)}</td></tr>`)):'');}
+function renderCanary(){const wn=D.wins||{},cp=sha(wn.cp),hosts=Object.values(wn.hosts||{});
+ if(!hosts.length){$('d_can').innerHTML=empty('No wins data yet: run pae wins.');return;}
+ const why={};(wn.rows||[]).forEach(r=>{const k=(r.next||'').replace(/#\d+/g,'').slice(0,240);if(/^(full-roll gate|hold: a canary|wait: canary|roll the rest|canary)/.test(k))why[k]=(why[k]||0)+1;});
+ const c=canary();
+ $('d_can').innerHTML=tbl(['Host','Host agent',''],hosts.sort((a,b)=>String(a.ip).localeCompare(String(b.ip))).map(h=>`<tr><td class=mono>${esc(h.ip)}</td><td class=mono>${esc(sha(h.sha))}</td><td>${c.treated.has(h.ip)?`${dotc('run')} canary, measured by prod_effect`:''}</td></tr>`))+
+  (Object.keys(why).length?`<div class=h><h2>Rollout state</h2><span class=s>prod CP ${esc(cp)}</span></div><div class="card list">${Object.entries(why).sort((a,b)=>b[1]-a[1]).map(([k,n])=>`<div>${dotc(/BLOCKED/.test(k)?'warn':/roll the rest/.test(k)?'ok':'run')}<span>${esc(k)} <span class=dim>· ${n} PR${n>1?'s':''}</span></span></div>`).join('')}</div>`:'');}
+function renderTwinNow(){const lb=D.leaderboard||{},nw=lb.now||{},pl=lb.plan||[];
+ $('d_twin').innerHTML=`<div class=card><div class=stats>`+
+  (nw.state==='rating'?`<div class=stat><div class=l>Rating</div><div class=v>${esc(nw.id)}</div></div><div class=stat><div class=l>Block</div><div class=v>${nw.block}/${nw.blocks}${nw.arm?' · '+esc(nw.arm):''}</div></div><div class=stat><div class=l>Scenario</div><div class=v>${esc(nw.scenario||'—')}</div></div><div class=stat><div class=l>ETA</div><div class=v>${hm(nw.eta)}</div></div>`
+   :`<div class=stat><div class=l>State</div><div class=v>idle</div></div>${nw.last?`<div class=stat><div class=l>Last</div><div class=v>${esc(nw.last)}</div></div><div class=stat><div class=l>Verdict</div><div class=v>${esc(nw.last_verdict||'—')}</div></div>`:''}`)+
+  `<div class=stat><div class=l>Next suite</div><div class=v>${hm(lb.next_suite)}</div></div></div></div>`+
+  (pl.length?`<div class=h><h2>Queue</h2><span class=s>${pl.length} waiting</span></div>`+tbl(['Candidate',['Starts'],['Minutes']],pl.map(p=>`<tr><td class=mono>${esc(p.id)}</td><td class=n>${hm(p.start)}</td><td class="n dim">${p.minutes}</td></tr>`)):'');}
+function renderDev(){const dr=D.devreg||{};if(!dr.ts){$('d_dev').innerHTML=empty('No per-deploy Dev diff yet.');return;}
+ const st=[['Newly failing',L(dr.newly_failing),L(dr.newly_failing)?'t-bad':''],['Fixed',L(dr.newly_passing),''],['Known failing',L(dr.known),''],['Flaky',L(dr.flaky),''],['Timing drift',L(dr.drift),''],['Continuity worse',L(dr.continuity_worse),L(dr.continuity_worse)?'t-warn':'']];
+ $('d_dev').innerHTML=`<div class=card><div class=stats>${st.map(([l,v,c])=>`<div class=stat><div class=l>${l}</div><div class="v ${c}">${v}</div></div>`).join('')}</div>`+
+  `<div class=note>deploy ${dr.compare?`<a href="${esc(dr.compare)}" target=_blank>${esc(sha(dr.sha_from))}..${esc(sha(dr.sha_to))}</a>`:esc(sha(dr.sha_from)+'..'+sha(dr.sha_to))} · run <span class=mono>${esc(dr.run||'')}</span> · ${ago(dr.ts)}</div></div>`+
+  devList('Newly failing',dr.newly_failing,'bad')+devList('Continuity worse',(dr.continuity_worse||[]).map(x=>({check:x.cell,detail:(x.reasons||[]).join('; ')})),'warn')+
+  devList('Fixed',dr.newly_passing,'ok')+devList('Flaky',dr.flaky,'')+
+  (L(dr.drift)?`<div class=h><h2>Timing drift</h2><span class=s>p50 vs its baseline</span></div>`+tbl(['Timing',['p50'],['Baseline'],['Change']],dr.drift.map(x=>`<tr><td class=mono>${esc(x.timing)}</td><td class=n>${f0(x.p50)}</td><td class="n dim">${f0(x.baseline_p50)}</td><td class="n ${x.pct<0?'t-ok':'t-bad'}">${x.pct>0?'+':''}${x.pct}%</td></tr>`)):'')+
+  devList('Known failing',dr.known,'');}
+function devList(t,rows,s){rows=Array.isArray(rows)?rows:[];if(!rows.length)return '';
+ return `<div class=h><h2>${t}</h2><span class=s>${rows.length}</span></div>`+tbl(['Check','Detail'],rows.map(x=>`<tr><td class=mono style="white-space:nowrap">${dotc(s)} ${esc(x.check||x.cell)}</td><td class="dim trunc" title="${esc(x.detail)}">${esc(x.detail||'')}</td></tr>`));}
+
+// ---------------- wins ----------------
+function stageOf(r){return (r.next||'').split(':')[0].split(' (')[0];}
+function renderWins(){const wn=D.wins||{},rows=wn.rows||[];
+ if(!wn.ts){$('winlist').innerHTML=empty('No wins table yet: run pae wins.');$('wins_s').textContent='';return;}
+ const onp=rows.filter(r=>r.on_prod).length;
+ $('wins_s').textContent=`${rows.length} tracked · ${onp} on prod · prod CP ${sha(wn.cp)} · ${ago(wn.ts)}`;
+ const stg={};rows.forEach(r=>{const k=stageOf(r);stg[k]=(stg[k]||0)+1;});
+ const vis=rows.filter(r=>!WF||stageOf(r)===WF);
+ $('winlist').innerHTML=`<div class=chips><button class="chip ${WF?'':'on'}" data-wf="">All ${rows.length}</button>${Object.entries(stg).sort((a,b)=>b[1]-a[1]).map(([k,n])=>`<button class="chip ${WF===k?'on':''}" data-wf="${esc(k)}">${esc(k)} ${n}</button>`).join('')}</div>`+
+  tbl(['PR','Change','Eval','CI','Main · staging · prod','Next'],vis.flatMap(r=>{const e=r.eval||{},key='w'+r.pr;
+   const v=e.verdict?`${badge(e.verdict,e.verdict==='WIN'?'ok':e.verdict==='FAIL'?'bad':'')} ${e.speedup_pct!=null?pct(e.speedup_pct):''}`:'<span class=dim>—</span>';
+   const ci=r.ci==='green'?`${dotc('ok')} green`:String(r.ci||'').startsWith('red')?`${dotc('bad')} ${esc(r.ci)}`:`${dotc('')} <span class=dim>${esc(r.ci||'—')}</span>`;
+   const nx=r.next||'',ns=/^BLOCKED|^full-roll gate BLOCKED|^eval said FAIL/.test(nx)?'t-warn':'';
+   return [`<tr class=x data-x="${key}"><td><a href="https://github.com/kortix-ai/platinum/pull/${r.pr}" target=_blank class=mono>#${r.pr}</a></td><td class=trunc title="${esc(r.title)}">${esc(r.title)}</td><td class=trunc>${v}</td><td style="white-space:nowrap">${ci}</td>`+
+    `<td><span class=stages><i class="${r.merged?'y':''}"></i><i class="${r.on_staging?'y':''}"></i><i class="${r.on_prod?'y':''}"></i></span></td><td class="trunc ${ns}" title="${esc(nx)}">${esc(nx)}</td></tr>`,
+    `<tr class="more ${EXP.has(key)?'on':''}" data-m="${key}"><td colspan=6>${esc(r.title)}<br>${esc(nx)}<br><span class=dim>kind ${esc(r.kind||'—')} · ${esc(r.state||'')}${r.confirm?' · confirm '+esc(r.confirm):''}${e.user_h_per_day!=null?' · '+e.user_h_per_day+' user-h/day':''}${e.exam?' · '+esc(e.exam):''} · live ${esc(Object.entries(r.live||{}).map(([k,x])=>k+' '+x).join(' · ')||'—')}</span>${r.note?`<br><span class=dim>${esc(r.note)}</span>`:''}</td></tr>`];}),'',['72px','','150px','104px','128px','36%']);}
+
+// ---------------- eval ----------------
+function renderGiga(){const g=D.giga||{},gt=g.targets||{},ts=Object.keys(gt).sort();
+ if(!ts.length){$('giga').innerHTML=empty('No giga eval run yet.');$('giga_s').textContent='';['giga_fail','giga_cat','giga_sk'].forEach(i=>{$(i).innerHTML='';});['gf_n','gc_n','gs_n'].forEach(i=>{$(i).textContent='';});return;}
+ const tot=ts.reduce((a,t)=>a+gt[t].fail+gt[t].error,0);
+ $('giga_s').textContent=tot?`${tot} failing across ${ts.length} targets`:`every check passes on ${ts.length} targets`;
+ const fails=ts.flatMap(t=>(gt[t].failed||[]).map(f=>[t,f]));
+ const cats={};ts.forEach(t=>Object.values(gt[t].checks||{}).forEach(c=>{cats[c.category]=1;}));
+ const cell=(t,cat)=>{const cs=Object.values(gt[t].checks||{}).filter(c=>c.category===cat);if(!cs.length)return '<td class="n dim">—</td>';
+  const p=cs.filter(c=>c.status==='pass').length,f=cs.filter(c=>c.status==='fail'||c.status==='error').length;return `<td class="n ${f?'t-bad':''}">${p}/${cs.length}</td>`;};
+ const kinds={};ts.forEach(t=>Object.keys(gt[t].start_kinds||{}).forEach(k=>{kinds[k]=1;}));
+ const skT=ts.filter(t=>Object.keys(gt[t].start_kinds||{}).length);
+ $('giga').innerHTML=tbl(['Target',['Pass'],['Fail'],['Error'],['Skip'],['Last run']],ts.map(t=>{const x=gt[t],a=runAge(x.run);return `<tr><td>${dotc(x.fail||x.error?'bad':'ok')} ${esc(t)}</td><td class=n>${x.pass}</td><td class="n ${x.fail?'t-bad':''}">${x.fail}</td><td class="n ${x.error?'t-bad':''}">${x.error}</td><td class="n dim">${x.skip}</td><td class="n dim">${a==null?'—':Math.round(a)+' min ago'}</td></tr>`;}));
+ $('gf_n').textContent=fails.length?String(fails.length):'none';
+ $('giga_fail').innerHTML=fails.length?`<table class=fixed><colgroup><col style="width:120px"><col style="width:36%"><col></colgroup><thead><tr><th>Target</th><th>Check</th><th>Detail</th></tr></thead><tbody>${fails.flatMap(([t,f],i)=>[`<tr class=x data-x="gf${i}"><td>${dotc('bad')} ${esc(t)}</td><td class="mono trunc" title="${esc(f.check)}">${esc(f.check)}</td><td class="dim trunc">${esc(f.detail)}</td></tr>`,`<tr class="more ${EXP.has('gf'+i)?'on':''}" data-m="gf${i}"><td colspan=3 class=mono>${esc(f.detail)}</td></tr>`]).join('')}</tbody></table>`:'<div class=empty>Every check passes on every target.</div>';
+ $('gc_n').textContent=`${Object.keys(cats).length} categories`;
+ $('giga_cat').innerHTML=`<table><thead><tr><th>Category</th>${ts.map(t=>`<th class=n>${esc(t)}</th>`).join('')}</tr></thead><tbody>${Object.keys(cats).sort().map(cat=>`<tr><td>${esc(cat)}</td>${ts.map(t=>cell(t,cat)).join('')}</tr>`).join('')}</tbody></table>`;
+ $('gs_n').textContent=skT.length?`${Object.keys(kinds).length} kinds · ms to first command`:'none';
+ $('giga_sk').innerHTML=skT.length?`<table><thead><tr><th>Start kind</th>${skT.map(t=>`<th class=n>${esc(t)} p50</th><th class=n>p90</th>`).join('')}</tr></thead><tbody>${Object.keys(kinds).sort().map(k=>`<tr><td class=mono>${esc(k)}</td>${skT.map(t=>{const v=(gt[t].start_kinds||{})[k];return v?`<td class=n>${f0(v.p50)}</td><td class="n dim">${f0(v.p90)}</td>`:'<td class="n dim">—</td><td class="n dim">—</td>';}).join('')}</tr>`).join('')}</tbody></table>`:'';}
+function renderLb(){const lb=D.leaderboard||{},le=lb.entries||[],W=(lb.weights||{}).default||{},scen=Object.keys(W),nw=lb.now||{};
+ const G=lb.gates||{},pw=lb.power||{};
+ $('lbhow').innerHTML=`<b>${esc(lb.exam||'exam')}</b>. Objective: ${lb.exam>='exam-v4'?'prod user-wait seconds saved per day; each scenario weighted by its measured share of prod user wait':'prod-weighted time a user waits for a sandbox, creates and resumes'} (${scen.map(s=>`${esc(s)} ${Math.round(100*W[s])}%`).join(', ')}).<br>`+
+  `Speedup: ${(lb.exam||'')>='exam-v3'?'weighted Hodges-Lehmann shift of log latency per ABBA block pair, 95% CI pooled with the suite’s own A/A history':'1 − weighted geometric mean of candidate/prod p50'}.<br>`+
+  `Gates first: every create verified, no scenario more than ${Math.round(100*(G.regression_tol||0.05))}% slower with its CI above 1. WIN = at least ${Math.round(100*(1-(G.win_score||0.99)))}% faster and the whole 95% CI faster. ABBA blocks, fresh template each.<br>`+
+  (pw.certifies_pct_by_pairs?`Resolution: certifies speedups ≥ ${pw.certifies_pct_by_pairs[2]}% with 2 pairs, ≥ ${pw.certifies_pct_by_pairs[4]}% with 4 (80% power), pair sd ${pw.pair_sd_pct}%${(pw.no_history||[]).length?`; no A/A history yet for ${pw.no_history.map(esc).join(', ')}`:''}.<br>`:'')+
+  `Submit: <code>pae submit &lt;git-ref&gt; [FLAG=1]</code>`;
+ $('lb_s').textContent=`${lb.exam||'exam'} · `+(nw.state==='rating'?`now rating ${nw.id} (${nw.block}/${nw.blocks}, ETA ${hm(nw.eta)})`:'idle')+` · ${(lb.plan||[]).length} queued`;
+ if(!le.length){$('lb').innerHTML=empty('No candidate rated yet.');return;}
+ $('lb').innerHTML=tbl(['#','Candidate','Producer','Verdict',['Speedup'],['User-h/day'],'Gates',['When']],le.flatMap((e,i)=>{const key='lb'+i,ps=e.per_scenario||{};
+  const v=badge(`${e.confirm_of?'replication ':''}${e.verdict}${e.exam!==lb.exam?' · '+(e.exam||'').replace('exam-',''):''}`,e.verdict==='WIN'?'ok':e.verdict==='FAIL'?'bad':e.verdict==='INVALID'?'warn':'');
+  const g=(e.gates||[]).length?badge(e.gates.length+' gate'+(e.gates.length>1?'s':''),'bad'):(e.invalid||[]).length?badge('drift','warn'):'<span class=dim>none</span>';
+  return [`<tr class=x data-x="${key}"><td class="dim">${i+1}</td><td><span class=mono>${esc(e.id)}</span>${e.pr?` <a class="dim mono" href="https://github.com/kortix-ai/platinum/pull/${e.pr}" target=_blank>#${e.pr}</a>`:''}</td><td class="dim trunc" style="max-width:200px">${esc(e.producer||'—')}</td><td>${v}${e.status?' '+badge(e.status,e.status==='CONFIRMED'?'ok':''):''}</td>`+
+   `<td class=n>${pct(e.speedup_pct)}${e.ci_pct?`<div class="dim sm">${e.ci_pct[0].toFixed(1)} … ${e.ci_pct[1].toFixed(1)}</div>`:''}</td><td class=n>${e.wait_s_saved_per_day!=null?(e.wait_s_saved_per_day/3600).toFixed(1):'—'}</td><td>${g}</td><td class="n dim">${e.ts?new Date(e.ts*1000).toLocaleDateString([], {month:'short',day:'numeric'})+' '+hm(e.ts):'—'}</td></tr>`,
+   `<tr class="more ${EXP.has(key)?'on':''}" data-m="${key}"><td colspan=8>${scen.length?`<table style="margin-bottom:8px"><thead><tr><th>Scenario</th><th class=n>Speedup</th><th class=n>Prod p50</th><th class=n>Candidate p50</th><th class=n>Interval</th><th class=n>n</th></tr></thead><tbody>${scen.map(s=>{const x=ps[s];return x?`<tr><td>${esc(s)} <span class=dim>${Math.round(100*W[s])}%</span></td><td class=n>${pct(100*(1-x.ratio))}</td><td class=n>${f0(x.base_p50)}</td><td class=n>${f0(x.cand_p50)}</td><td class="n dim">${x.ci?`CI ${(100*(1-x.ci[1])).toFixed(1)} … ${(100*(1-x.ci[0])).toFixed(1)}%${x.aa?'':' (no A/A)'}`:x.p!=null?'p='+x.p.toPrecision(2):''}</td><td class="n dim">${(x.n||[]).join('/')}</td></tr>`:'';}).join('')}</tbody></table>`:''}`+
+    `<div style="margin-bottom:6px">${[e.tail_speedup_pct!=null?'tail p90 '+pct(e.tail_speedup_pct):'',e.wait_s_saved_ci?`user-h/day CI ${(e.wait_s_saved_ci[0]/3600).toFixed(1)} … ${(e.wait_s_saved_ci[1]/3600).toFixed(1)}`:'',e.certifies_pct!=null?`certifies ≥ ${e.certifies_pct}%`:'',e.combined_speedup_pct!=null?`combined ${e.combined_speedup_pct}%`:'',e.evalue!=null?`e = ${e.evalue>1e6?e.evalue.toExponential(1):e.evalue.toPrecision(3)}${e.fdr?` (needs ≥ ${e.fdr.e_needed}, ${e.fdr.discovery?'FDR discovery':'not yet'})`:''}`:'',e.sequential&&e.sequential.stopped?`stopped after ${e.sequential.pairs_run}/${e.sequential.planned_pairs} pairs (${esc(e.sequential.stopped.replace('STOP_',''))})`:'',`${e.blocks||'?'} blocks · ${e.duration_min||'?'} min`].filter(Boolean).join(' · ')}</div>`+
+    `${esc(e.ref||'')} <span class=mono>${esc(sha(e.sha))}</span> ${esc(Object.entries(e.env||{}).map(([k,v])=>k+'='+v).join(' '))}${e.note?`<br>${esc(e.note)}`:''}${(e.gates||[]).length?`<br><span class=t-bad>${e.gates.map(esc).join('<br>')}</span>`:''}${e.rescored?`<br>rescored: ${esc(e.rescored.why)}`:''}</td></tr>`];}));}
+
+// ---------------- twin ----------------
+function renderSuite(){const su=(D.suite||{}).latest,sh=(D.suite||{}).history||[];
+ if(!su){$('suite').innerHTML=empty('No suite run yet.');$('suite_s').textContent='';return;}
+ const fp=su.fingerprint||{},inv=su.invalid||[];
+ const spf=su.preflight||{};
+ $('suite_s').textContent=`prod code on the prod twin, every 3 h · last ${new Date(su.ts*1000).toLocaleString()} · ${sh.length} runs`;
+ $('suite').innerHTML=(inv.length?`<div class="card list" style="margin-bottom:12px"><div>${dotc('warn')}<span>Twin drift, this run cannot accuse the code: ${esc(inv.join('; '))}</span></div></div>`:'')+
+  tbl(['Scenario',['OK'],['p50'],['p90'],['max'],'vs last 5','Trend'],Object.entries(su.scenarios||{}).flatMap(([n,x],i)=>{if(x.error)return [`<tr><td>${esc(n)}</td><td colspan=6 class=t-bad>${esc(x.error)}</td></tr>`];
+   const t=(x.phases||{}).total||{},rg=(su.regressions||{})[n],tr=sh.filter(h=>(h.p50||{})[n]!=null&&!(h.invalid||[]).length).slice(-16).map(h=>h.p50[n]);
+   const vs=rg?(rg.suppressed?badge('drift '+(rg.delta>0?'+':'')+(100*rg.delta).toFixed(1)+'%','warn'):badge((rg.flag?'regression ':'')+(rg.delta>0?'+':'')+(100*rg.delta).toFixed(1)+'%',rg.flag?'bad':'')):'<span class=dim>building baseline</span>';
+   const ph=x.phases||{},cs=(su.cusum||{})[n],key='su'+i;
+   return [`<tr class=x data-x="${key}"><td>${esc(n)}</td><td class=n>${x.verified}/${x.n}</td><td class=n>${f0(t.p50)}</td><td class="n dim">${f0(t.p90)}</td><td class="n dim">${f0(t.max)}</td><td>${vs}${cs&&cs.alarm?' '+badge('CUSUM alarm','bad'):''}</td><td>${spark(tr,120,20)}</td></tr>`,
+    `<tr class="more ${EXP.has(key)?'on':''}" data-m="${key}"><td colspan=7>materialize p90 ${f0((ph.materialize||{}).p90)} ms · clone p50 ${f0((ph.cloneRootfs||{}).p50)} ms · guest boot p50 ${f0((ph.waitGuestReady||{}).p50)} ms`+
+     (rg&&!rg.suppressed?` · ${esc(rg.stat||'p50')} ${f0(rg.now_p50)} vs ${f0(rg.baseline_p50)}, gate ${rg.gate!=null?(100*rg.gate).toFixed(0)+'%':'15%'}, p=${rg.p!=null?rg.p.toPrecision(2):'—'}`:rg&&rg.suppressed?` · ${esc(rg.suppressed)}`:'')+
+     (cs?`<br>CUSUM vs frozen reference ${cs.ref} (first ${cs.ref_n} runs), sigma ${cs.sigma_pct}% · S+ ${cs.s_plus}/${cs.h} · S− ${cs.s_minus}${cs.improved?' · sustained improvement':''}`:'')+`</td></tr>`];}))+
+  `<div class="sm dim" style="margin-top:8px">agent ${esc(fp.agent_md5||'?')} · kernel ${esc(fp.kernel||'?')} · scheduler ${esc(fp.scheduler||'?')} · twin S3 connect ${(spf.probe||{}).s3_ms??'?'} ms${(spf.healed||[]).length?' · healed '+spf.healed.map(esc).join(', '):''} · ${sh.filter(h=>(h.invalid||[]).length).length} invalid runs · regression = stat above its gate (5× own run-to-run MAD, 5–15%) vs last 5 valid runs at p &lt; 0.01; a drifted twin is shown, never flagged</div>`;}
+function renderSut(){const cp=D.cp||[],cur=cp[cp.length-1]||{g:{}},g=cur.g||{};const lats=cp.map(x=>x.lat).filter(x=>x!=null).sort((a,b)=>a-b);
+ $('sut').innerHTML=`<div class=stats><div class=stat><div class=l>CP</div><div class="v ${cur.ok?'t-ok':'t-bad'}">${cur.ok?'up':'down'}</div></div>`+
+  `<div class=stat><div class=l>Hosts healthy</div><div class=v>${g.aec_hosts_total!=null?`${g.aec_hosts_healthy.toFixed(0)} / ${g.aec_hosts_total.toFixed(0)}`:'—'}</div></div>`+
+  `<div class=stat><div class=l>Sandboxes</div><div class=v>${g.aec_sandboxes!=null?g.aec_sandboxes.toFixed(0):'—'}</div></div>`+
+  `<div class=stat><div class=l>Host memory, max</div><div class=v>${g.aec_host_mem_used_pct!=null?g.aec_host_mem_used_pct.toFixed(1)+'%':'—'}</div></div>`+
+  `<div class=stat><div class=l>/health p50</div><div class=v>${lats.length?lats[Math.floor(lats.length/2)].toFixed(0)+' ms':'—'}</div></div>`+
+  `<div class=stat style="flex:1;min-width:200px"><div class=l>/health, last 6 min</div>${spark(cp.map(x=>x.lat),360,32,'#fafafa')}</div></div>`;}
+function renderFid(){const tw=D.twin||{},rows=tw.rows||[];
+ if(!rows.length){$('fidelity').innerHTML=empty('Twin surface not fitted yet.');return;}
+ const ks=[...new Set(rows.map(r=>r.k))].sort((a,b)=>a-b),ph=[...new Set(rows.map(r=>r.phase))];
+ $('fidelity').innerHTML=tbl(['Phase'].concat(ks.map(k=>['burst '+k]),['Verdict']),ph.flatMap((p,i)=>{const rs=rows.filter(r=>r.phase===p),gd=rs.filter(r=>r.fidelity!=null),bad=gd.filter(r=>!r.fidelity).length;
+   const v=gd.length?badge(bad?`mismatch ${bad}/${gd.length}`:`OK ${gd.length}/${gd.length}`,bad?'bad':'ok'):'<span class=dim>stress only</span>';
+   return [`<tr class=x data-x="tw${i}"><td>${esc(p)}</td>${ks.map(k=>{const r=rs.find(x=>x.k===k);return `<td class="n ${r&&r.fidelity===false?'t-bad':''}">${r?f0(r.pred):'—'}</td>`;}).join('')}<td>${v}</td></tr>`,
+    `<tr class="more ${EXP.has('tw'+i)?'on':''}" data-m="tw${i}"><td colspan=${ks.length+2}>${rs.map(r=>`burst ${r.k}: predicted ${f0(r.pred)} [${f0(r.ci[0])} … ${f0(r.ci[1])}]${r.prod!=null?` · prod ${r.prod} · ${r.fidelity?'OK':'mismatch'}`:' · stress, no prod ref'} · ${esc(r.form||'')} · ${(tw.cores||[]).map(c=>`c=${c} ${r.by_c&&r.by_c[c]!=null?f0(r.by_c[c]):'—'}`).join(' ')}`).join('<br>')}</td></tr>`];}))+
+  `<div class="sm dim" style="margin-top:8px">ms, predicted at prod's 48 cores. Select a row for each cell's 95% CI, the prod reference and the per-core fit.</div>`+
+  (tw.note?`<div class=note style="padding:8px 0 0">${esc(tw.note)}</div>`:'')+(D.fidelity?`<div class=note style="padding:8px 0 0">${esc(D.fidelity)}</div>`:'');}
+function gstate(s){const o=s.outcomes||{},c=[];const fs=(o['failed-start']||0)+(o['timeout']||0);if(fs)c.push(`failed-start ${fs}`);if(o.rejected)c.push(`rejected ${o.rejected}`);if(o.unverified)c.push(`unverified ${o.unverified}`);if((s.leaks||[]).length)c.push(`leaked ${s.leaks.length}`);if(!s.cp_ok)c.push('CP down');
+ return c.length?badge(c.join(' · '),'bad'):'<span class=dim>green</span>';}
+function renderRuns(){const runs=D.runs||[],recs=D.last_records||[],kn=D.knee||{};
+ $('runs_s').textContent=runs.length?`${runs.length} in ledger`:'';
+ $('runs').innerHTML=runs.length?tbl(['When','Run',['Conc'],['Verified'],['Ready p50'],['Ready p95'],'Gates'],runs.slice().reverse().slice(0,14).flatMap((s,i)=>[`<tr class=x data-x="rn${i}"><td class=dim>${new Date(s.ts*1000).toLocaleTimeString()}</td><td class=mono>${esc(s.label)}</td><td class=n>${s.concurrency}</td><td class=n>${s.verified}/${s.n}</td><td class=n>${f0(s.ready_p50)}</td><td class=n>${f0(s.ready_p95)}</td><td>${gstate(s)}</td></tr>`,`<tr class="more ${EXP.has('rn'+i)?'on':''}" data-m="rn${i}"><td colspan=7>server p95 ${f0(s.srv_p95)} ms · exec p95 ${f0(s.exec_p95)} ms · ${(s.throughput_per_s||0).toFixed(2)} tasks/s · €/1k ${s.cost_per_ktask!=null?s.cost_per_ktask.toFixed(3):'—'}</td></tr>`])):empty('No bench runs in the ledger. The harness writes here the moment the bench fleet serves its first sandbox.');
+ $('cdf').innerHTML=cdf([{vals:recs.filter(r=>r.ready_ms!=null).map(r=>r.ready_ms),color:'#fafafa'},{vals:recs.filter(r=>r.srv_ms!=null).map(r=>r.srv_ms),color:'#71717a'}],640,200);
+ $('cdfleg').textContent=recs.length?'white: client-observed ready · gray: server created → started':'';
+ $('knee').innerHTML=kneeChart(kn.rows,kn.knee,640,200);
+ $('kneetxt').textContent=kn.rows&&kn.rows.length?`white: ready p95 · green dashed: success rate · knee ${kn.knee??'none held'}${kn.done?'':' (ramping)'}`:'';}
+function renderOpt(){const o=D.opt||{},c=o.counts||{},b=o.bandit||{},r=o.race,ct=o.control||{};
+ const vs=ct.best_vs_prod,cv=ct.cv_cost,live=o.mode==='live';
+ const vsT=vs==null?(live?'measuring':'n/a'):(cv!=null&&Math.abs(vs)<=2*cv)?'within noise':`<span class="${vs<0?'t-ok':'t-bad'}">${vs<0?'−':'+'}${Math.abs(100*vs).toFixed(1)}%</span>`;
+ const st=[['Mode',o.mode==='live'?'live':'simulator'],['Spent',(o.cost||0).toFixed(0)+' units'],['Best vs prod',vsT],['Trials',c.done??'—'],['Cut early',c.pruned??'—'],['Feasible',o.feasible_pct!=null?o.feasible_pct.toFixed(0)+'%':'—'],['Best €/1k tasks',o.best&&o.best.objectives&&o.best.objectives.cost_per_ktask!=null?o.best.objectives.cost_per_ktask.toFixed(2):'—'],['Control noise',ct.cv_cost!=null?(100*ct.cv_cost).toFixed(1)+'%':'—']];
+ const names=Object.keys(b),mx=Math.max(1,...names.map(n=>b[n].pulls));
+ $('opt').innerHTML=`<div class=stats>${st.map(([l,v])=>`<div class=stat><div class=l>${l}</div><div class=v>${v}</div></div>`).join('')}</div>`+
+  (names.length?`<table><thead><tr><th>Search strategy</th><th class=n>Pulls</th><th class=n>Wins</th><th class=n>Credit</th><th>Share</th></tr></thead><tbody>${names.map(n=>`<tr><td>${esc(n)}</td><td class=n>${b[n].pulls}</td><td class=n>${b[n].wins}</td><td class="n dim">${b[n].credit??'—'}</td><td><div style="height:4px;background:#1f1f1f;border-radius:2px;max-width:240px"><div style="height:4px;width:${(100*b[n].pulls/mx).toFixed(0)}%;background:#a1a1aa;border-radius:2px"></div></div></td></tr>`).join('')}</tbody></table>`:'')+
+  (r?`<table><thead><tr><th>Race candidate</th><th class=n>Mean</th><th>State</th></tr></thead><tbody>${Array.from({length:r.n},(_,i)=>{const cut=!r.survivors.includes(i),win=i===r.winner_index;return `<tr><td class=mono>#${i}</td><td class=n>${r.means[i]??'—'}</td><td class="${win?'t-ok':cut?'dim':''}">${cut?'eliminated':win?'winner':'racing'} <span class=dim>· ${r.samples[i]||0} evals</span></td></tr>`;}).join('')}</tbody></table>${(r.cuts||[]).length?`<div class=note style="padding-top:8px">${r.cuts.map(x=>`round ${x.round}: cut #${x.candidate} (mean ${x.mean} vs leader ${x.leader_mean})`).join('<br>')}</div>`:''}`:'<div class=note style="padding-top:12px">The cut-early race starts after 25 trials.</div>')+
+  ((o.pareto||[]).length?`<div class=pad><div class="sm dim">Pareto front, cost per 1k tasks (x) vs spawn latency (y)</div>${pareto(o.pareto)}</div>`:'')+
+  ((o.convergence||[]).length>1?`<div class=pad><div class="sm dim">Convergence, best feasible objective</div>${spark(o.convergence,640,60,'#fafafa')}</div>`:'');}
+function pareto(pf){const xs=pf.map(p=>p[0]),ys=pf.map(p=>p[1]||0),xl=Math.min(...xs),yl=Math.min(...ys),xr=(Math.max(...xs)-xl)||1,yr=(Math.max(...ys)-yl)||1;
+ return `<svg viewBox="0 0 640 160">${pf.map(p=>`<circle cx=${(20+(p[0]-xl)/xr*600).toFixed(1)} cy=${(150-((p[1]||0)-yl)/yr*140).toFixed(1)} r=3 fill="#a1a1aa"/>`).join('')}</svg>`;}
+function renderProps(){const pr=D.proposals||[];
+ $('props').innerHTML=pr.length?`<table><thead><tr><th>When</th><th>Hypothesis</th><th>Base</th><th>Change</th><th>Gates</th><th>Verdict</th></tr></thead><tbody>${pr.slice().reverse().map(p=>`<tr><td class=dim>${p.ts?new Date(p.ts*1000).toLocaleTimeString():'—'}</td><td>${esc(p.hypothesis)} <span class=dim>${esc(p.title||'')}</span>${(p.tests||[]).length?`<div class="sm dim">tests: ${p.tests.map(esc).join(', ')}</div>`:''}</td><td class="mono dim">${esc(p.base||'')}</td><td class="mono dim">${esc((p.diff_stat||[]).join(' '))}</td><td>${Object.entries(p.gates||{}).map(([k,v])=>`<span title="${esc(v)}" style="margin-right:8px">${dotc(v==='ok'?'ok':'bad')} <span class=sm>${esc(k)}</span></span>`).join('')}</td><td>${badge(p.verdict,p.verdict==='READY_FOR_BENCH'?'ok':'')}</td></tr>`).join('')}</tbody></table>`:'<div class=empty>No proposals yet.</div>';}
+function renderExps(){const ex=(D.experiments||{}).experiments||[];
+ $('exps').innerHTML=ex.length?ex.map(e=>`<div class=pad style="border-bottom:1px solid var(--line)"><div class=row style="display:flex;gap:8px;align-items:center"><b>${esc(e.id)}</b> <span class=muted>${esc(e.title)}</span> ${badge(e.verdict||'',/ACCEPT/i.test(e.verdict||'')?'ok':'')}</div><div class="sm dim" style="margin:4px 0 8px">${esc(e.hypothesis||'')}</div>`+
+  `<table><thead><tr><th>Metric</th><th class=n>A</th><th class=n>B</th><th class=n>Δ median</th><th class=n>95% CI</th><th class=n>p</th></tr></thead><tbody>${(e.rows||[]).map(r=>`<tr><td>${esc(r.metric)}</td><td class=n>${esc(r.a)}</td><td class=n>${esc(r.b)}</td><td class="n ${r.delta_pct<0?'t-ok':'t-bad'}">${r.delta_pct==null?'—':(r.delta_pct>0?'+':'')+r.delta_pct+'%'}</td><td class="n dim">${esc(r.ci)}</td><td class="n dim">${esc(r.p)}</td></tr>`).join('')}</tbody></table>${e.conclusion?`<div class="sm dim" style="margin-top:8px">${esc(e.conclusion)}</div>`:''}</div>`).join(''):'<div class=empty>No code experiments yet.</div>';}
+
+// ---------------- shell ----------------
+function show(t){TAB=t||'overview';['overview','wins','eval','twin'].forEach(x=>{const s=$('tab-'+x);if(s)s.classList.toggle('on',x===TAB);});
+ document.querySelectorAll('#nav a[data-t]').forEach(a=>a.classList.toggle('on',a.getAttribute('data-t')===TAB));}
+// #tab or #overview:<card> (a link can open one overview card's details)
+function hashState(){let h='';try{h=String(location.hash||'').replace('#','');}catch(e){}const [t,o]=h.split(':');return {tab:['overview','wins','eval','twin'].includes(t)?t:'overview',open:o||null};}
+function render(){const wn=D.wins||{};$('env').textContent=wn.cp?'prod '+sha(wn.cp):'prod —';
+ $('upd').textContent='updated '+new Date().toLocaleTimeString();
+ const ll=$('ll');if(ll&&location.search)ll.setAttribute('href','/loadlab'+location.search);
+ renderOverview(); renderWins(); renderGiga(); renderLb(); renderSuite(); renderSut(); renderFid(); renderRuns(); renderOpt(); renderProps(); renderExps();}
+document.addEventListener('click',ev=>{let el=ev.target;for(let i=0;el&&i<6;i++,el=el.parentNode){if(!el.getAttribute)continue;
+  const d=el.getAttribute('data-d');if(d){OPEN=OPEN===d?null:d;try{history.replaceState(null,'','#overview'+(OPEN?':'+OPEN:''));}catch(e){}renderOverview();return;}
+  const wf=el.getAttribute('data-wf');if(wf!==null){WF=wf||null;renderWins();return;}
+  const x=el.getAttribute('data-x');if(x&&!(ev.target.tagName==='A')){if(EXP.has(x))EXP.delete(x);else EXP.add(x);const m=document.querySelector(`tr[data-m="${x}"]`);if(m)m.classList.toggle('on',EXP.has(x));return;}}});
+window.onhashchange=()=>{const h=hashState();OPEN=h.open;show(h.tab);renderOverview();};
+OPEN=hashState().open;
 async function tick(){
  let d; try{d=await(await fetch('/data'+location.search,{cache:'no-store'})).json();}catch(e){return;}  // the sandbox edge wants ?t= on every request
- const o=d.opt||{}, cp=d.cp||[], runs=d.runs||[], recs=d.last_records||[], kn=d.knee||{};
- const live=o.mode==='live';
- $('mode').textContent=live?'LIVE · bench fleet':'SIM'; $('mode').style.background=live?'#12301f':'#2a2410'; $('mode').style.color=live?'#36d399':'#fbbf24';
- $('sub').textContent=`updated ${new Date().toLocaleTimeString()} · ${live?'optimizing real knobs on the isolated bench':'optimizer running on the simulator'} · ${runs.length} real runs in ledger · ${(o.cost||0).toFixed(0)} eval-units spent`;
- $('fid').textContent=d.fidelity?('⚠ '+d.fidelity):'';
- const c=o.counts||{};
- $('k_done').textContent=c.done??'—'; $('k_pruned').textContent=c.pruned??'—';
- $('k_feas').textContent=(o.feasible_pct!=null?o.feasible_pct.toFixed(0)+'%':'—');
- $('k_best').textContent=o.best?o.best.objectives.cost_per_ktask?.toFixed(live?3:1):'—';
- const ct=o.control||{},cv=ct.cv_cost,vs=ct.best_vs_prod;
- $('k_cv').textContent=cv!=null?(100*cv).toFixed(1)+'%':(live?'measuring…':'n/a (sim)');
- // a gain inside the control's own noise band is not a gain: show it only once |vs| > 2·CV
- if(vs==null){$('k_vs').textContent=live?'measuring…':'n/a (sim)';$('k_vs').style.color='';}
- else if(cv!=null&&Math.abs(vs)<=2*cv){$('k_vs').textContent='within noise';$('k_vs').style.color='var(--mut)';}
- else{$('k_vs').textContent=(vs<0?'−':'+')+Math.abs(100*vs).toFixed(1)+'%';$('k_vs').style.color=vs<0?'var(--grn)':'var(--red)';}
- // real runs (newest first)
- $('runs').querySelector('tbody').innerHTML=runs.slice().reverse().slice(0,14).map(s=>
-  `<tr><td>${new Date(s.ts*1000).toLocaleTimeString()}</td><td><code>${s.label}</code></td><td>${s.concurrency}</td>`+
-  `<td>${s.verified} / ${s.n}</td><td>${f0(s.ready_p50)}</td><td>${f0(s.ready_p95)}</td><td>${f0(s.srv_p95)}</td><td>${f0(s.exec_p95)}</td>`+
-  `<td>${(s.throughput_per_s||0).toFixed(2)}</td><td>${s.cost_per_ktask!=null?s.cost_per_ktask.toFixed(3):'—'}</td><td>${gchips(s)}</td></tr>`).join('')
-  ||'<tr><td colspan=11 class=sub>no real runs yet — the harness writes here the moment the bench fleet serves its first sandbox</td></tr>';
- $('cdf').innerHTML=cdf([{vals:recs.filter(r=>r.ready_ms!=null).map(r=>r.ready_ms),color:'#4f9dff'},
-                        {vals:recs.filter(r=>r.srv_ms!=null).map(r=>r.srv_ms),color:'#fbbf24'}],640,200);
- $('knee').innerHTML=kneeChart(kn.rows,kn.knee,640,200);
- const su=(d.suite||{}).latest, sh=(d.suite||{}).history||[];
- const spf=su&&su.preflight||{},inv=(su&&su.invalid)||[];
- $('suite').innerHTML=su?`<div class=sub style="margin-bottom:6px">last run ${new Date(su.ts*1000).toLocaleString()} · agent <code>${(su.fingerprint||{}).agent_md5||'?'}</code> · kernel ${(su.fingerprint||{}).kernel||'?'} · scheduler ${(su.fingerprint||{}).scheduler||'?'} · twin S3 connect ${(spf.probe||{}).s3_ms??'?'} ms${(spf.healed||[]).length?' · healed: '+spf.healed.join(', '):''} · ${sh.length} runs on record (${sh.filter(h=>(h.invalid||[]).length).length} invalid)</div>`+
-   (inv.length?`<div class="chip" style="background:#f59e0b33;color:#f59e0b;margin-bottom:6px">TWIN DRIFT — this run cannot accuse the code: ${inv.join('; ')}</div>`:'')+
-   `<table><thead><tr><th>scenario</th><th>ok</th><th>host total p50</th><th>p90</th><th>max</th><th>materialize p90</th><th>clone p50</th><th>guest boot p50</th><th>vs last 5</th><th>trend (p50, oldest→newest)</th></tr></thead><tbody>`+
-   Object.entries(su.scenarios||{}).map(([n,x])=>{if(x.error)return `<tr><td>${n}</td><td colspan=9 class=sub>error: ${x.error}</td></tr>`;
-     const cs=(su.cusum||{})[n], csChip=cs?` <span class="chip ${cs.alarm?'':'ok'}" title="CUSUM vs frozen reference ${cs.ref} (first ${cs.ref_n} runs of this fingerprint), sigma ${cs.sigma_pct}% · S- ${cs.s_minus}${cs.improved?' (sustained improvement)':''}">${cs.alarm?'CUSUM ALARM':'cusum'} S+ ${cs.s_plus}/${cs.h}</span>`:'';
-     const ph=x.phases||{},rg=(su.regressions||{})[n],tr=sh.filter(h=>(h.p50||{})[n]!=null).slice(-12).map(h=>(h.invalid||[]).length?`<s title="invalid: ${h.invalid.join('; ')}">${(h.p50||{})[n]}</s>`:(h.p50||{})[n]);
-     const f=v=>v==null?'—':Math.round(v);
-     return `<tr><td><b>${n}</b></td><td>${x.verified}/${x.n}</td><td>${f((ph.total||{}).p50)}</td><td>${f((ph.total||{}).p90)}</td><td>${f((ph.total||{}).max)}</td><td>${f((ph.materialize||{}).p90)}</td><td>${f((ph.cloneRootfs||{}).p50)}</td><td>${f((ph.waitGuestReady||{}).p50)}</td>`+
-     `<td>${csChip}${rg?(rg.suppressed?`<span class=chip style="background:#f59e0b33;color:#f59e0b" title="${rg.suppressed}">drift ${rg.delta>0?'+':''}${(100*rg.delta).toFixed(1)}%</span>`:`<span class="chip ${rg.flag?'':'ok'}" title="${rg.stat||'p50'} ${Math.round(rg.now_p50)} vs ${Math.round(rg.baseline_p50)} · gate ${rg.gate!=null?(100*rg.gate).toFixed(0)+'%':'15%'} · p=${rg.p.toPrecision(2)}">${rg.flag?'REGRESSION ':''}${rg.delta>0?'+':''}${(100*rg.delta).toFixed(1)}%</span>`):'<span class=sub>building baseline</span>'}</td><td class=sub>${tr.join(' · ')}</td></tr>`;}).join('')+`</tbody></table>`
-   :'<span class=sub>no suite run yet (bench CP :8080/suite-latest.json)</span>';
- const pw=d.prodwatch||{};
- if(pw.ts){const fl=pw.failures||{},dead=fl.dead||[],age=Math.round((Date.now()/1000-pw.ts)/60);
-   const r=v=>v==null?'—':Math.round(v);
-   $('pw').innerHTML=`<div class=sub style="margin-bottom:6px">${pw.hours} h window · measured ${age} min ago${age>180?' <span class=chip>STALE</span>':''}</div>`+
-   `<div style="display:flex;gap:18px;flex-wrap:wrap;margin-bottom:8px">`+
-   [['creates',pw.creates_db],['p50 ms',r(pw.p50)],['p90',r(pw.p90)],['p99',r(pw.p99)],['p99.9',r(pw.p999)],[`slow ≥${(pw.slow_ms||5000)/1000}s`,`${pw.slow} (${pw.slow_pct}%)`],
-    ['failed creates',`${fl.failed??'—'} / ${fl.total??'—'}`]].map(([k,v])=>`<div><div class=sub>${k}</div><div style="font-size:18px"><b>${v}</b></div></div>`).join('')+`</div>`+
-   (dead.length?`<div class=chip style="background:#ef444433;color:#ef4444;margin-bottom:6px">EVERY CREATE FAILS: ${dead.map(x=>`${x.host} × ${x.tpl} (${x.failed} failed, tpl kernel ${x.tk}, host kernel ${x.hk})`).join(' · ')}</div>`:'<span class="chip ok">no host×template where every create fails</span>')+
-   `<table style="margin-top:6px"><thead><tr><th>host</th><th>state</th><th>cordon</th><th>disk</th><th>guest kernel</th><th>agent</th><th>heartbeat</th></tr></thead><tbody>`+
-   (pw.hosts||[]).map(h=>`<tr><td>${h.ip}</td><td>${h.state==='ready'?h.state:`<span class=chip>${h.state}</span>`}</td><td>${h.cordon?`<span class=chip>${h.cordon}</span>`:'—'}</td>`+
-     `<td style="color:${h.disk_pct>=85?'var(--red)':h.disk_pct>=80?'#f59e0b':'inherit'}">${h.disk_pct??'—'}%</td><td>${h.guest_kernel||'<span class=sub>unreported</span>'}</td><td><code>${(h.agent||'').replace('git:','').slice(0,9)}</code></td><td>${h.hb_age_s}s</td></tr>`).join('')+`</tbody></table>`+
-   `<table style="margin-top:6px"><thead><tr><th>slow-create cause</th><th>n</th><th>p50 ms</th><th>max ms</th><th>share of slow time</th></tr></thead><tbody>`+
-   (pw.causes||[]).map(c=>`<tr><td>${c.cause}</td><td>${c.n}</td><td>${r(c.p50)}</td><td>${r(c.max)}</td><td>${c.share_pct}%</td></tr>`).join('')+`</tbody></table>`;
- } else $('pw').innerHTML='<span class=sub>no prod snapshot yet — run <code>pae observe</code></span>';
- const gg=d.giga||{}, gt=gg.targets||{};
- if(Object.keys(gt).length){
-   const age=r=>{const m=/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)/.exec(r||'');if(!m)return null;
-     return Math.round((Date.now()-Date.UTC(+m[1],m[2]-1,+m[3],+m[4],+m[5],+m[6]))/60000);};
-   const tnames=Object.keys(gt).sort();
-   const head=tnames.map(t=>{const x=gt[t],a=age(x.run),stale=a!=null&&a>(t==='prod'?45:480);
-     const ok=!x.fail&&!x.error;
-     return `<span class="chip ${ok?'ok':''}" ${ok?'':'style="background:#ef444433;color:#ef4444"'}>${t}: ${x.pass} pass · ${x.fail} fail · ${x.error} err · ${x.skip} skip</span> <span class=sub>${a==null?'':a+' min ago'}${stale?' <b>STALE</b>':''}</span>`;}).join(' &nbsp; ');
-   const cats={};tnames.forEach(t=>Object.values(gt[t].checks||{}).forEach(c=>{cats[c.category]=1;}));
-   const cell=(t,cat)=>{const cs=Object.values(gt[t].checks||{}).filter(c=>c.category===cat);if(!cs.length)return '<td class=sub>—</td>';
-     const p=cs.filter(c=>c.status==='pass').length,f=cs.filter(c=>c.status==='fail'||c.status==='error').length;
-     return `<td style="color:${f?'var(--red)':'var(--grn)'}">${p}/${cs.length}${f?' ✗'+f:''}</td>`;};
-   const matrix=`<table><thead><tr><th>category</th>${tnames.map(t=>`<th>${t}</th>`).join('')}</tr></thead><tbody>`+
-     Object.keys(cats).sort().map(cat=>`<tr><td>${cat}</td>${tnames.map(t=>cell(t,cat)).join('')}</tr>`).join('')+`</tbody></table>`;
-   const fails=tnames.flatMap(t=>(gt[t].failed||[]).map(f=>`<tr><td>${t}</td><td><code>${f.check}</code></td><td class=sub>${(f.detail||'').replace(/</g,'&lt;').slice(0,220)}</td></tr>`));
-   const kinds={};tnames.forEach(t=>Object.keys(gt[t].start_kinds||{}).forEach(k=>{kinds[k]=1;}));
-   const sk=Object.keys(kinds).sort().map(k=>`<tr><td><code>${k}</code></td>`+tnames.map(t=>{const v=(gt[t].start_kinds||{})[k];
-     return v?`<td>${Math.round(v.p50)}</td><td>${Math.round(v.p90)}</td><td class=sub>${v.n}</td>`:'<td class=sub>—</td><td class=sub>—</td><td class=sub>—</td>';}).join('')+'</tr>').join('');
-   const ps=(gg.prod_series||{}).timings||{};
-   const pst=Object.keys(ps).filter(k=>k.endsWith('_ttfc')).sort().map(k=>{const v=ps[k],slow=v.base_runs>=12&&v.p90>2*v.base_median;
-     return `<tr><td><code>${k.slice(0,-5)}</code></td><td>${Math.round(v.p50)}</td><td style="${slow?'color:var(--red)':''}">${Math.round(v.p90)}</td><td class=sub>${v.n}</td><td class=sub>${Math.round(v.base_median)}</td></tr>`;}).join('');
-   $('giga').innerHTML=`<div style="margin-bottom:8px">${head}</div>`+
-     (fails.length?`<table style="margin-bottom:8px"><thead><tr><th>target</th><th>failing check</th><th>detail</th></tr></thead><tbody>${fails.join('')}</tbody></table>`:'<div class="chip ok" style="margin-bottom:8px">every correctness check passes on every target</div>')+
-     `<div style="display:flex;gap:18px;flex-wrap:wrap"><div>${matrix}</div>`+
-     (sk?`<div><table><thead><tr><th>start kind (ms to first command)</th>${tnames.map(t=>`<th>${t} p50</th><th>p90</th><th>n</th>`).join('')}</tr></thead><tbody>${sk}</tbody></table></div>`:'')+
-     (pst?`<div><table><thead><tr><th>prod synthetic, last 24 h (ms to first command)</th><th>p50</th><th>p90</th><th>n</th><th>7-day median</th></tr></thead><tbody>${pst}</tbody></table></div>`:'')+`</div>`;
- } else $('giga').innerHTML='<span class=sub>no giga eval run yet (bench CP :8080/giga-summary.json)</span>';
- const wn=d.wins||{};
- if(wn.ts){const rows=wn.rows||[],age=Math.round((Date.now()/1000-wn.ts)/60),stg={};
-   rows.forEach(r=>{const k=r.next.split(':')[0].split(' (')[0];stg[k]=(stg[k]||0)+1;});
-   const onp=rows.filter(r=>r.on_prod).length,uh=rows.reduce((a,r)=>a+(((r.eval||{}).user_h_per_day)||0),0);
-   const tick=b=>b?'<span class="chip ok">✓</span>':'<span class=sub>·</span>';
-   $('wins').innerHTML=`<div class=sub style="margin-bottom:6px">${rows.length} PRs tracked · <b>${onp} on prod</b>${uh?` · ${uh.toFixed(1)} user-h/day rated (exam-v4)`:''} · prod CP <code>${wn.cp||'?'}</code> · measured ${age} min ago${age>120?' <span class=chip>STALE</span>':''}</div>`+
-   `<div style="margin-bottom:6px">${Object.entries(stg).sort((a,b)=>b[1]-a[1]).map(([k,n])=>`<span class=chip>${k} ${n}</span>`).join(' ')}</div>`+
-   `<table><thead><tr><th>PR</th><th>what</th><th>kind</th><th>eval</th><th>confirm</th><th>CI</th><th>main</th><th>staging</th><th>prod</th><th>live</th><th>next action</th></tr></thead><tbody>`+
-   rows.map(r=>{const e=r.eval||{};const v=e.verdict?`<span class="chip ${e.verdict==='WIN'?'ok':''}">${e.verdict}</span> ${e.speedup_pct!=null?(e.speedup_pct>0?'+':'')+e.speedup_pct+'%':''} <span class=sub>${(e.exam||'').replace('exam-','')}</span>${e.user_h_per_day!=null?` · ${e.user_h_per_day} user-h/d`:''}`:'<span class=sub>—</span>';
-     return `<tr><td><a href="https://github.com/kortix-ai/platinum/pull/${r.pr}" target=_blank>#${r.pr}</a></td><td>${r.title}</td><td>${r.kind}</td><td>${v}</td><td>${r.confirm||'—'}</td>`+
-       `<td>${r.ci==='green'?'<span class="chip ok">green</span>':r.ci.startsWith('red')?`<span class=chip style="background:#ef444433;color:#ef4444">${r.ci}</span>`:`<span class=sub>${r.ci}</span>`}</td>`+
-       `<td>${tick(r.merged)}</td><td>${tick(r.on_staging)}</td><td>${tick(r.on_prod)}</td><td class=sub>${Object.entries(r.live||{}).map(([k,x])=>`${k} ${x}`).join(' · ')||'—'}</td><td><b>${r.next}</b></td></tr>`;}).join('')+`</tbody></table>`;
- } else $('wins').innerHTML='<span class=sub>no wins table yet — run <code>pae wins</code></span>';
- const lb=d.leaderboard||{}, le=lb.entries||[], lq=lb.queue||[];
- const W=(lb.weights||{}).default||{}, G=lb.gates||{};
- const pct=v=>v==null?'—':`<span style="color:${v>0?'var(--grn)':v<0?'var(--red)':'inherit'}">${v>0?'+':''}${v.toFixed(1)}%</span>`;
- const VC={WIN:'ok',NEUTRAL:'',FAIL:'',INVALID:''};
- const scen=Object.keys(W);
- $('lb').innerHTML=`<div class=sub style="margin-bottom:6px"><b>${lb.exam||'exam'}</b> · objective = ${lb.exam>='exam-v4'?'prod user-wait seconds saved per day (OEC v4): each scenario weighted by its measured share of prod user wait':'prod-weighted time a user waits for a sandbox, creates + resumes'} (${scen.map(s=>`${s} ${Math.round(100*W[s])}%`).join(' · ')}) · speedup = ${lb.exam==='exam-v3'||(lb.exam||'')>'exam-v3'?'weighted Hodges-Lehmann shift of log latency per ABBA block pair, 95% CI pooled with the suite\'s own A/A history':'1 − weighted geometric mean of candidate/prod p50'} · `+
-   `gates first: every create verified, no scenario &gt;${Math.round(100*(G.regression_tol||0.05))}% slower with its CI above 1 · WIN = ≥${Math.round(100*(1-(G.win_score||0.99)))}% faster AND the whole 95% CI faster · ABBA blocks, fresh template each · submit: <code>pae submit &lt;git-ref&gt; [FLAG=1]</code></div>`+
-   ((lb.power||{}).certifies_pct_by_pairs?`<div class=sub style="margin-bottom:6px"><b>resolution:</b> this exam certifies speedups ≥${lb.power.certifies_pct_by_pairs[2]}% with 2 pairs, ≥${lb.power.certifies_pct_by_pairs[4]}% with 4 (80% power) · pair sd ${lb.power.pair_sd_pct}%${(lb.power.no_history||[]).length?` · still conservative: no A/A history yet for ${lb.power.no_history.join(', ')}`:''}</div>`:'')+
-   (()=>{const nw=lb.now||{},pl=lb.plan||[],tm=x=>x?new Date(x*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}):'?';
-     const cur=nw.state==='rating'?`<b>NOW</b> rating <code>${nw.id}</code> (${nw.producer||'?'}) · block ${nw.block}/${nw.blocks}${nw.arm?' arm '+nw.arm:''} · ${nw.scenario} · ETA ${tm(nw.eta)}`
-       :`<b>NOW</b> idle${nw.last?` · last rated <code>${nw.last}</code> → ${nw.last_verdict}`:''}`;
-     return `<div class=sub style="margin-bottom:6px">${cur} · next suite run ${tm(lb.next_suite)}`+
-       (pl.length?` · queue: ${pl.map(p=>`<code>${p.id}</code> starts ~${tm(p.start)} (${p.minutes} min)`).join(', ')}`:' · queue empty')+`</div>`;})()+
-   (le.length?`<table><thead><tr><th>#</th><th>candidate</th><th>producer</th><th>verdict</th><th>prod-weighted speedup</th><th>tail (p90)</th>${scen.map(s=>`<th>${s}</th>`).join('')}<th>gates</th><th>when</th></tr></thead><tbody>`+
-   le.map((e,i)=>{const ps=e.per_scenario||{};
-     return `<tr><td>${i+1}</td><td><b>${e.id}</b>${e.pr?` <a href="https://github.com/kortix-ai/platinum/pull/${e.pr}" target=_blank>#${e.pr}</a>`:''}<div class=sub>${e.ref||''} ${e.sha?('<code>'+e.sha.slice(0,9)+'</code>'):''} ${Object.entries(e.env||{}).map(([k,v])=>k+'='+v).join(' ')}</div>${e.note?`<div class=sub>${e.note}</div>`:''}</td>`+
-     `<td>${e.producer||'—'}</td><td><span class="chip ${VC[e.verdict]||''}" ${e.exam!==lb.exam?'title="older exam version"':''}>${e.confirm_of?'replication ':''}${e.verdict}${e.exam!==lb.exam?' ('+e.exam+')':''}</span>${e.status?`<div class=sub><span class="chip ${e.status==='CONFIRMED'?'ok':''}">${e.status}</span>${e.combined_speedup_pct!=null?' combined '+e.combined_speedup_pct+'%':''}</div>`:''}${e.evalue!=null?`<div class=sub title="e-value against 'no faster than the WIN bar'; a replication is an FDR-controlled discovery (e-LOND, 5%) when its e-value clears the stream's current threshold">e=${e.evalue>1e6?e.evalue.toExponential(1):e.evalue.toPrecision(3)}${e.fdr?` · needs ≥${e.fdr.e_needed} · ${e.fdr.discovery?'FDR discovery':'not yet'}`:''}</div>`:''}${e.sequential&&e.sequential.stopped?`<div class=sub>stopped early after ${e.sequential.pairs_run}/${e.sequential.planned_pairs} pairs (${e.sequential.stopped.replace('STOP_','')})</div>`:''}</td>`+
-     `<td style="font-size:15px"><b>${pct(e.speedup_pct)}</b>${e.wait_s_saved_per_day!=null?`<div class=sub title="prod user-wait seconds saved per day, from each scenario's twin speedup x prod volume x seconds">≈ <b>${(e.wait_s_saved_per_day/3600).toFixed(1)} user-hours/day</b> [${(e.wait_s_saved_ci[0]/3600).toFixed(1)}…${(e.wait_s_saved_ci[1]/3600).toFixed(1)}]</div>`:''}${e.ci_pct?`<div class=sub>95% CI ${e.ci_pct[0].toFixed(1)}…${e.ci_pct[1].toFixed(1)}%</div>`:''}${e.certifies_pct!=null?`<div class=sub>certifies ≥${e.certifies_pct}%</div>`:''}</td><td>${pct(e.tail_speedup_pct)}</td>`+
-     scen.map(s=>{const x=ps[s];if(!x)return '<td>—</td>';const dlt=100*(1-x.ratio);
-       const stat=x.ci?`CI ${(100*(1-x.ci[1])).toFixed(1)}…${(100*(1-x.ci[0])).toFixed(1)}%${x.aa?'':' (no A/A yet)'}`:(x.p!=null?`p=${x.p.toPrecision(2)}`:'');
-       return `<td title="prod p50 ${Math.round(x.base_p50)} → ${Math.round(x.cand_p50)} ms · p90 ${Math.round(x.base_p90)} → ${Math.round(x.cand_p90)} · n ${x.n.join('/')}">${pct(dlt)}<div class=sub>${Math.round(x.base_p50)}→${Math.round(x.cand_p50)} ms · ${stat}</div></td>`;}).join('')+
-     `<td>${(e.gates||[]).length?e.gates.map(g=>`<span class=chip title="${g.replace(/"/g,'&quot;')}">gate</span>`).join(''):(e.invalid||[]).length?`<span class=chip title="${e.invalid.join('; ').replace(/"/g,'&quot;')}">twin drift</span>`:'<span class="chip ok">all green</span>'}</td>`+
-     `<td>${e.ts?new Date(e.ts*1000).toLocaleString():'—'}<div class=sub>${e.blocks||'?'} blocks · ${e.duration_min||'?'} min</div></td></tr>`;}).join('')+`</tbody></table>`
-   :'<span class=sub>no candidate rated yet</span>');
- const tw=d.twin||{};
- $('twin').innerHTML=(tw.rows||[]).length?
-   `<div class=sub style="margin-bottom:6px">${tw.note||''}</div><table><thead><tr><th>phase</th><th>burst k</th>${(tw.cores||[]).map(c=>`<th>c=${c}</th>`).join('')}<th>model</th><th>pred @48</th><th>95% CI</th><th>prod</th><th>verdict</th></tr></thead><tbody>`+
-   tw.rows.map(r=>`<tr><td>${r.phase}</td><td>${r.k}</td>${(tw.cores||[]).map(c=>`<td>${r.by_c[c]!=null?Math.round(r.by_c[c]):'—'}</td>`).join('')}<td>${r.form}</td><td>${Math.round(r.pred)}</td><td>[${Math.round(r.ci[0])}, ${Math.round(r.ci[1])}]</td><td>${r.prod??'—'}</td>`+
-   `<td>${r.fidelity==null?'<span class=sub>stress · no prod ref</span>':`<span class="chip ${r.fidelity?'ok':''}">${r.fidelity?'OK':'MISMATCH'}</span>`}</td></tr>`).join('')+`</tbody></table>`
-   :'<span class=sub>twin surface not fitted yet</span>';
- const pr=d.proposals||[];
- $('props').innerHTML=pr.length?`<table><thead><tr><th>when</th><th>hypothesis</th><th>base</th><th>change</th><th>new tests</th><th>gates</th><th>verdict</th></tr></thead><tbody>`+
-   pr.slice().reverse().map(p=>{const g=p.gates||{};const ok=p.verdict==='READY_FOR_BENCH';
-     return `<tr><td>${p.ts?new Date(p.ts*1000).toLocaleTimeString():'—'}</td><td><b>${p.hypothesis}</b> <span class=sub>${p.title||''}</span></td><td><code>${p.base||''}</code></td>`+
-     `<td>${(p.diff_stat||[]).join(' ')}</td><td>${(p.tests||[]).join(', ')||'—'}</td>`+
-     `<td>${Object.entries(g).map(([k,v])=>`<span class="chip ${v==='ok'?'ok':''}" title="${String(v).replace(/"/g,'&quot;')}">${k}</span>`).join('')}</td>`+
-     `<td><span class="chip ${ok?'ok':''}">${p.verdict}</span></td></tr>`;}).join('')+`</tbody></table>`
-   :'<span class=sub>no proposals yet</span>';
- const ex=(d.experiments||{}).experiments||[];
- $('exps').innerHTML=ex.length?ex.map(e=>{const v=e.verdict||'';const ok=/ACCEPT/i.test(v);
-   return `<div style="margin:4px 0 10px"><b>${e.id}</b> · ${e.title} <span class="chip ${ok?'ok':''}">${v}</span>`+
-   `<div class=sub style="margin:2px 0 6px">${e.hypothesis||''}</div>`+
-   `<table><thead><tr><th>metric</th><th>A</th><th>B</th><th>Δ median</th><th>95% CI</th><th>p</th></tr></thead><tbody>`+
-   (e.rows||[]).map(r=>`<tr><td>${r.metric}</td><td>${r.a}</td><td>${r.b}</td><td style="color:${r.delta_pct<0?'var(--grn)':'var(--red)'}">${r.delta_pct==null?'—':(r.delta_pct>0?'+':'')+r.delta_pct+'%'}</td><td>${r.ci}</td><td>${r.p}</td></tr>`).join('')+
-   `</tbody></table><div class=sub style="margin-top:4px">${e.conclusion||''}</div></div>`;}).join('')
-   :'<span class=sub>no code experiments yet</span>';
- $('kneetxt').innerHTML=kn.rows&&kn.rows.length?` · knee <b style="width:auto;height:auto;background:none;color:#a78bfa">${kn.knee??'none held'}</b>${kn.done?'':' (ramping…)'}`:'';
- // bandit
- const b=o.bandit||{}; const names=Object.keys(b); const maxp=Math.max(1,...names.map(n=>b[n].pulls));
- $('bandit').innerHTML=names.map(n=>{const x=b[n];const col=COLORS[n]||'#4f9dff';
-   return `<div class=bar><i style="width:${(100*x.pulls/maxp).toFixed(0)}%;background:${col}"></i>`+
-     `<span>${n}</span><em>${x.pulls} pulls · ${x.wins} wins · credit ${x.credit}</em></div>`;}).join('')||'<span class=sub>warming up…</span>';
- // race
- const r=o.race;
- if(r){const tb=$('racetbl').querySelector('tbody');
-  tb.innerHTML=Array.from({length:r.n},(_,i)=>{const cut=!r.survivors.includes(i);const win=i===r.winner_index;
-   return `<tr class="${cut?'cut':''}"><td class="${win?'win':''}">#${i}${win?' ★':''}</td><td>${r.means[i]??'—'}</td>`+
-    `<td>${cut?'eliminated':(win?'winner':'racing')} <span class=sub>(${r.samples[i]||0} evals)</span></td></tr>`;}).join('');
-  $('racelog').innerHTML=(r.cuts||[]).map(x=>`round ${x.round}: cut #${x.candidate} (mean ${x.mean} vs leader ${x.leader_mean})`).join('<br>')||'no eliminations yet — contenders too close';
- } else {$('racetbl').querySelector('tbody').innerHTML='<tr><td class=sub colspan=3>race starts after 25 trials…</td></tr>';}
- $('conv').innerHTML=line(o.convergence,640,180,10,'#36d399')+
-   (o.convergence&&o.convergence.length?`<text x=10 y=16 fill="#8b98a9" font-size=11>start ${o.convergence[0]} → best ${o.convergence[o.convergence.length-1]}</text>`:'');
- const pf=o.pareto||[];
- if(pf.length){const xs=pf.map(p=>p[0]),ys=pf.map(p=>p[1]||0);const xl=Math.min(...xs),xh=Math.max(...xs),yl=Math.min(...ys),yh=Math.max(...ys);
-  const xr=(xh-xl)||1,yr=(yh-yl)||1;
-  $('pareto').innerHTML=pf.map(p=>`<circle cx=${(30+(p[0]-xl)/xr*580).toFixed(1)} cy=${(160-(p[1]-yl)/yr*140).toFixed(1)} r=4 fill="#a78bfa"/>`).join('')+
-    `<text x=10 y=175 fill="#8b98a9" font-size=10>cost_per_ktask →</text>`;
- } else $('pareto').innerHTML='<text x=10 y=20 fill="#8b98a9" font-size=11>no Pareto points yet</text>';
- const cur=cp[cp.length-1]||{g:{}}; const g=cur.g||{};
- $('s_status').innerHTML=`<span class=dot style="background:${cur.ok?'var(--grn)':'var(--red)'}"></span>${cur.ok?'up':'down'}`;
- $('s_hosts').textContent=g.aec_hosts_total!=null?`${g.aec_hosts_healthy.toFixed(0)} / ${g.aec_hosts_total.toFixed(0)}`:'— (no metrics token)';
- $('s_sb').textContent=g.aec_sandboxes!=null?g.aec_sandboxes.toFixed(0):'—';
- $('s_mem').textContent=g.aec_host_mem_used_pct!=null?g.aec_host_mem_used_pct.toFixed(1):'—';
- const lats=cp.map(x=>x.lat).filter(x=>x!=null).sort((a,b)=>a-b);
- $('s_lat').textContent=lats.length?lats[Math.floor(lats.length/2)].toFixed(0):'—';
- $('latchart').innerHTML=line(cp.map(x=>x.lat),640,90,6,'#4f9dff');
-}
-tick(); setInterval(tick,2000);
+ D=d||{}; render(); show(hashState().tab);}
+tick(); setInterval(tick,5000);
 </script></body></html>"""
 
 
@@ -488,7 +562,7 @@ class H(BaseHTTPRequestHandler):
                                    "last_records": last, "knee": _read_json(KNEE),
                                    "fidelity": FIDELITY, "experiments": _read_json(EXPERIMENTS),
                                    "twin": _read_json(TWIN), "proposals": _proposals(), "suite": _suite,
-                                   "leaderboard": _lb, "prodwatch": _read_json(PRODWATCH), "wins": _read_json(WINS), "giga": _giga}).encode()
+                                   "leaderboard": _lb, "prodwatch": _read_json(PRODWATCH), "wins": _read_json(WINS), "giga": _giga, "devreg": _devreg}).encode()
             self.send_response(200); self.send_header("content-type", "application/json")
             self.end_headers(); self.wfile.write(body)
         else:

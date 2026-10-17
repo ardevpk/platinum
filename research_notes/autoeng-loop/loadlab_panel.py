@@ -350,114 +350,152 @@ MOCK_ENGINE = _Mock()
 
 
 # ---------------------------------------------------------------------------------------------
-# The page. Self-contained: inline CSS/JS, hand-drawn SVG charts, no external scripts.
-# Palette: the dataviz reference categorical set (dark steps), validated on this surface #141a23;
-# status colours are reserved for state and always ship with a glyph + label.
+# The page. Self-contained: inline CSS/JS, hand-drawn SVG charts, no external scripts (Geist from
+# Google Fonts, system font when it does not load). Same tokens as the bench panel: pure black,
+# hairline borders, neutral series colours; green/amber/red/blue only ever mean ok/warn/fail/running.
 # ---------------------------------------------------------------------------------------------
 HTML = r"""<!doctype html><html lang=en><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>Load Lab</title>
+<link rel=preconnect href="https://fonts.googleapis.com"><link rel=preconnect href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel=stylesheet>
 <style>
-:root{color-scheme:dark;--bg:#0b0e14;--p:#141a23;--p2:#18202b;--ln:#232c3a;--fg:#e6edf3;--mut:#8b98a9;--axis:#383835;
- --good:#0ca30c;--warn:#fab219;--serious:#ec835a;--crit:#d03b3b;--blue:#3987e5;--cy:#22d3ee}
+:root{color-scheme:dark;--bg:#000;--card:#0a0a0a;--line:#1f1f1f;--ring:#27272a;--fg:#fafafa;--mut:#a1a1aa;--dim:#71717a;--in:#09090b;
+ --ok:#22c55e;--bad:#ef4444;--warn:#f59e0b;--run:#3b82f6;--r:8px;
+ --sans:Geist,Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;--mono:"Geist Mono",ui-monospace,SFMono-Regular,Menlo,monospace}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.45 ui-sans-serif,system-ui,Segoe UI,Roboto,sans-serif;padding:16px}
-a{color:var(--cy)}
-h1{font-size:16px;margin:0;font-weight:650;display:flex;gap:10px;align-items:center}
-.sub{color:var(--mut);font-size:11px}
-.grid{display:grid;grid-template-columns:minmax(330px,380px) 1fr;gap:12px;margin-top:12px}
-@media(max-width:1000px){.grid{grid-template-columns:1fr}}
-.card{background:var(--p);border:1px solid var(--ln);border-radius:12px;padding:12px 14px;min-width:0}
-.card h2{font-size:11px;color:var(--mut);margin:0 0 8px;text-transform:uppercase;letter-spacing:.6px;font-weight:600;display:flex;justify-content:space-between;align-items:center}
-.badge{font-size:11px;padding:2px 9px;border-radius:99px;font-weight:650;letter-spacing:.3px;border:1px solid var(--ln)}
+html,body{background:var(--bg)}
+body{margin:0;color:var(--fg);font:14px/1.5 var(--sans);-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums}
+a{color:var(--fg);text-decoration:none}a:hover{text-decoration:underline}
+header{position:sticky;top:0;z-index:10;background:rgba(0,0,0,.9);border-bottom:1px solid var(--line)}
+.bar{max-width:1440px;margin:0 auto;padding:0 24px;height:52px;display:flex;align-items:center;gap:12px}
+.brand{font-weight:600;font-size:14px}
+.env{font:12px var(--mono);color:var(--mut);border:1px solid var(--line);border-radius:6px;padding:1px 8px;display:inline-flex;align-items:center;gap:6px}
+.upd{margin-left:auto;color:var(--dim);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+nav{max-width:1440px;margin:0 auto;padding:0 16px;display:flex;gap:4px;overflow-x:auto}
+nav a{color:var(--mut);font-size:13px;padding:8px 8px 10px;border-bottom:1px solid transparent;white-space:nowrap}
+nav a:hover{color:var(--fg);text-decoration:none}nav a.on{color:var(--fg);border-bottom-color:var(--fg)}
+main{max-width:1440px;margin:0 auto;padding:24px;display:grid;grid-template-columns:340px minmax(0,1fr);gap:24px;align-items:start}
+@media(max-width:1060px){main{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:720px){.bar,main{padding-left:16px;padding-right:16px}.upd{display:none}}
+h2{font-size:14px;font-weight:600;margin:0}
+.h{display:flex;align-items:center;gap:12px;margin:0 0 12px;min-height:28px}.h .s{color:var(--dim);font-size:12px}.h .end{margin-left:auto}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);min-width:0}
+.sub{color:var(--dim);font-size:12px}.mut{color:var(--mut)}
+.mono,code{font-family:var(--mono);font-size:12px}code{color:var(--mut)}
+.dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:#3f3f46;flex:none;vertical-align:middle}
+.badge{display:inline-flex;align-items:center;gap:6px;font-size:12px;line-height:20px;padding:0 8px;border:1px solid var(--line);border-radius:6px;color:var(--mut);white-space:nowrap}
+/* builder */
+.sec{padding:16px;border-bottom:1px solid var(--line)}.sec:last-child{border-bottom:0}
+.sec h3{margin:0 0 12px;font-size:13px;font-weight:600;display:flex;align-items:center;gap:8px}.sec h3 .sub{font-weight:400;margin-left:auto}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.tgt{flex:1;min-width:96px;border:1px solid var(--ln);border-radius:9px;padding:7px 9px;cursor:pointer;background:var(--p2)}
-.tgt.sel{border-color:var(--blue);box-shadow:0 0 0 1px var(--blue) inset}
-.tgt b{font-size:13px}.tgt .sub{display:block}.row>.tgt{max-width:33%}
-.gen{border:1px solid var(--ln);border-radius:9px;padding:7px 9px;margin:6px 0;background:var(--p2)}
-.gen .h{display:flex;justify-content:space-between;gap:6px;align-items:baseline}
-.gen input[type=range]{width:100%}
-button{background:#1f2937;color:var(--fg);border:1px solid var(--ln);border-radius:8px;padding:6px 10px;font:inherit;cursor:pointer}
-button:hover{border-color:#3b4a60}
-button.primary{background:var(--blue);border-color:var(--blue);color:#fff;font-weight:650;font-size:14px;padding:9px 14px;width:100%}
-button.primary:disabled{background:#273242;border-color:var(--ln);color:var(--mut);cursor:not-allowed}
-button.stop{background:#3a1616;border-color:var(--crit);color:#ffd1d1;font-weight:650}
-button.x{padding:0 6px;font-size:12px;background:none;border:none;color:var(--mut)}
-select,input[type=text],input[type=number],input[type=search]{background:#0f141c;color:var(--fg);border:1px solid var(--ln);border-radius:7px;padding:5px 7px;font:inherit}
-.chips{display:flex;flex-wrap:wrap;gap:5px}
-.chip{border:1px solid var(--ln);border-radius:99px;padding:2px 9px;cursor:pointer;font-size:12px;background:var(--p2);user-select:none}
-.chip.on{border-color:var(--blue);background:#13243b}
-.chip .sub{margin-left:4px}
-.lst{max-height:150px;overflow:auto;border:1px solid var(--ln);border-radius:8px;padding:4px 6px;margin-top:5px}
-.lst label{display:flex;gap:6px;align-items:center;font-size:12px;padding:1px 0}
-.big{display:flex;gap:14px;align-items:center;flex-wrap:wrap}
-.state{font-size:22px;font-weight:750;letter-spacing:.3px}
-.prog{height:6px;background:#0f141c;border-radius:99px;overflow:hidden;flex:1;min-width:120px}
-.prog>i{display:block;height:100%;background:var(--blue)}
-.charts{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-@media(max-width:1300px){.charts{grid-template-columns:1fr}}
-.ch{position:relative;background:var(--p2);border:1px solid var(--ln);border-radius:10px;padding:8px 10px 4px}
-.ch .t{font-size:12px;font-weight:600;display:flex;justify-content:space-between;gap:8px}
-.leg{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:11px;color:var(--mut);margin:2px 0 2px}
-.leg i{display:inline-block;width:14px;height:0;border-top:2px solid;vertical-align:middle;margin-right:4px}
-.leg i.d{border-top-style:dashed}
+.tgts{display:flex;flex-direction:column;gap:6px}
+.tgt{border:1px solid var(--line);border-radius:6px;padding:7px 10px;cursor:pointer;min-width:0;display:flex;align-items:center;gap:8px}
+.tgt:hover{border-color:var(--ring)}.tgt.sel{border-color:#71717a;background:#111}
+.tgt b{font-size:13px;font-weight:500}.tgt .sub{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.tgt .lk{margin-left:auto;display:flex;align-items:center;gap:6px;flex:none}
+.gen{border:1px solid var(--line);border-radius:6px;padding:10px 12px;margin-top:8px}
+.gen .gh{display:flex;justify-content:space-between;gap:8px;align-items:baseline;font-size:13px}
+.gen .gd{color:var(--dim);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin:2px 0 6px}
+.gen .warnl{color:var(--warn);font-size:12px;margin-bottom:6px}
+.gen .row{flex-wrap:nowrap}.gen .val{font-size:12px;color:var(--mut);min-width:68px;text-align:right;white-space:nowrap}
+input[type=range]{width:100%;accent-color:#fafafa;height:16px;margin:0}
+button{background:transparent;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:5px 12px;font:13px var(--sans);cursor:pointer}
+button:hover{border-color:var(--ring);background:#111}button:disabled{opacity:.45;cursor:not-allowed;background:transparent}
+button.primary{background:#fafafa;border-color:#fafafa;color:#09090b;font-weight:500;width:100%;padding:8px 12px}
+button.primary:hover{background:#e4e4e7}button.primary:disabled{background:#27272a;border-color:#27272a;color:var(--dim);opacity:1}
+button.stop{color:var(--bad)}
+button.x{border:0;padding:0 4px;color:var(--dim);background:none;font-size:14px;line-height:1}button.x:hover{color:var(--fg)}
+select,input[type=text],input[type=number],input[type=search]{background:var(--in);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 10px;font:13px var(--sans);outline:none;min-width:0}
+select:focus,input:focus{border-color:#52525b}
+.field{display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--mut)}
+.f2{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{border:1px solid var(--line);border-radius:6px;padding:2px 8px;cursor:pointer;font-size:12px;color:var(--mut);user-select:none;white-space:nowrap}
+.chip:hover{border-color:var(--ring)}.chip.on{color:var(--fg);border-color:#71717a;background:#111}
+.lst{max-height:168px;overflow:auto;border:1px solid var(--line);border-radius:6px;padding:4px 0;margin-top:8px}
+.lst label{display:flex;gap:8px;align-items:center;font-size:12px;padding:3px 10px;cursor:pointer}.lst label:hover{background:#111}
+.lst label .sub{margin-left:auto;white-space:nowrap}.lst label .mono{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lst label input{flex:none}
+input[type=checkbox]{accent-color:#fafafa;margin:0}
+.err{border:1px solid #7f1d1d;color:#fca5a5;border-radius:6px;padding:8px 10px;margin-top:8px;font-size:12px;display:none}
+.empty{color:var(--dim);padding:32px 16px;text-align:center;font-size:13px}
+/* live */
+.status{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.status .state{font-size:20px;font-weight:600;display:flex;align-items:center;gap:10px}.status .state .dot{width:8px;height:8px}
+.status .ttl{font-size:14px;color:var(--mut);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.meta{color:var(--dim);font-size:12px;margin-top:4px}
+.prog{height:2px;background:var(--line);border-radius:2px;overflow:hidden;margin-top:12px}.prog>i{display:block;height:100%}
+.stats{display:flex;gap:32px;flex-wrap:wrap;margin-top:16px}
+.stat .l{font-size:12px;color:var(--dim)}.stat .v{font-size:20px;font-weight:600}
+.grades{display:flex;gap:6px;flex-wrap:wrap;margin-top:16px}
+.g{display:inline-flex;align-items:center;gap:4px;font-size:12px;line-height:20px;padding:0 8px;border:1px solid var(--line);border-radius:6px;color:var(--mut);white-space:nowrap}
+.g.ok{color:var(--ok)}.g.mid{color:var(--warn)}.g.bad{color:var(--bad)}.g.na{color:var(--dim)}
+.charts{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:12px;margin-top:24px}
+#c_hosts{display:contents}
+.ch{position:relative;background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:12px 12px 8px;min-width:0}
+.ch .t{font-size:13px;font-weight:500;display:flex;justify-content:space-between;gap:8px;align-items:baseline}.ch .t .sub{font-weight:400}
+.leg{display:flex;flex-wrap:wrap;gap:2px 12px;font-size:12px;color:var(--dim);margin:4px 0 6px}
+.leg span{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}.leg b{color:var(--mut);font-weight:500}
+.leg i{display:inline-block;width:10px;height:0;border-top:1.5px solid}.leg i.d{border-top-style:dashed}
 svg{display:block;width:100%}
-.tip{position:absolute;pointer-events:none;background:#0b0f16;border:1px solid #2c3746;border-radius:8px;padding:6px 8px;font-size:11px;z-index:5;white-space:nowrap;display:none}
-.tip .v{font-weight:700;color:var(--fg);font-variant-numeric:tabular-nums}
-.tip i{display:inline-block;width:12px;height:0;border-top:2px solid;vertical-align:middle;margin-right:5px}
-table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
-th,td{text-align:left;padding:4px 6px;border-bottom:1px solid var(--ln);font-size:12px;vertical-align:middle}
-th{color:var(--mut);font-weight:600;font-size:11px}
-tr.click{cursor:pointer}tr.click:hover{background:#18212c}tr.cur{background:#132034}
-.g{display:inline-block;min-width:22px;text-align:center;border-radius:5px;padding:0 5px;font-weight:700;margin-right:3px;font-size:12px}
-.g.ok{background:#0c2a0c;color:#8ee38e}.g.mid{background:#33280a;color:var(--warn)}.g.bad{background:#3a1414;color:#ff9b9b}.g.na{background:#1c2430;color:var(--mut)}
-.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px;vertical-align:middle}
-.board td.name,.board td.sub{white-space:nowrap}.board td:last-child{width:45%}
-.ev{max-height:220px;overflow:auto;font-size:12px}
-.ev div{padding:2px 0;border-bottom:1px solid #1a222e}
-.ev .k{display:inline-block;min-width:54px;color:var(--mut)}
-.err{background:#2a1212;border:1px solid var(--crit);color:#ffc9c9;border-radius:8px;padding:6px 9px;margin-top:6px;font-size:12px;display:none}
-.empty{color:var(--mut);padding:24px;text-align:center}
-code{color:var(--cy);font-size:11px}
+.tip{position:absolute;pointer-events:none;background:#0a0a0a;border:1px solid var(--ring);border-radius:6px;padding:6px 8px;font-size:12px;z-index:5;white-space:nowrap;display:none}
+.tip .v{font-weight:600;color:var(--fg)}
+.tip i{display:inline-block;width:10px;height:0;border-top:1.5px solid;vertical-align:middle;margin-right:6px}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:8px 12px;border-bottom:1px solid var(--line);font-size:13px;vertical-align:middle}
+th{color:var(--dim);font-weight:500;font-size:12px;white-space:nowrap}
+tbody tr:last-child td{border-bottom:0}td.n,th.n{text-align:right}
+tr.click{cursor:pointer}tr.click:hover td{background:#0f0f0f}tr.cur td{background:#111}
+.board td{padding:7px 12px}.board td.name{white-space:nowrap}.board td.strip{width:42%;min-width:140px}
+.board td.det{color:var(--dim);font-size:12px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+details{border:1px solid var(--line);border-radius:var(--r);background:var(--card);margin-top:12px}
+details>summary{cursor:pointer;padding:10px 16px;font-size:13px;color:var(--mut);list-style:none;display:flex;gap:8px}
+details>summary::-webkit-details-marker{display:none}
+details>summary::after{content:"+";margin-left:auto;color:var(--dim)}details[open]>summary::after{content:"\2212"}
+details[open]>summary{border-bottom:1px solid var(--line);color:var(--fg)}
+.ev{max-height:280px;overflow:auto;font-size:12px}
+.ev div{padding:4px 16px;border-bottom:1px solid #141414;display:flex;gap:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ev .k{min-width:84px;color:var(--dim)}.ev .tm{color:var(--dim);font-family:var(--mono)}
+.scroll{overflow-x:auto}
+.mt{margin-top:32px}
 </style></head><body>
-<h1>Load Lab <span class=badge id=eng>engine …</span> <span class=sub>start any load, mixed, and see what holds — <a href="/">← bench panel</a></span></h1>
-<div class=sub id=tagline>targets: twin · lane · dev (small). prod is never a target — it only gets the synthetic pulse/journey.</div>
-<div class=grid>
- <div>
-  <div class=card><h2>1 · target</h2><div class=row id=targets></div></div>
-  <div class=card style="margin-top:12px"><h2>2 · load <span class=sub>add several = a mixed load</span></h2><select id=addgen style="width:100%"></select>
-   <div id=gens><div class=sub>no load yet — add a generator above, or run workflows/checks alone</div></div></div>
-  <div class=card style="margin-top:12px"><h2>3 · workflows under load <span class=sub id=wfsel></span></h2><div class=chips id=wfs></div>
-   <div class=sub id=wfhint style="margin-top:5px">continuous workflows (terminal, preview, log stream) are sampled every 100 ms against their gap budget</div></div>
-  <div class=card style="margin-top:12px"><h2>4 · checks looped under load <span class=sub id=cksel></span></h2>
-   <input type=search id=ckq placeholder="filter checks…" style="width:100%">
+<header><div class=bar><span class=brand>Platinum</span><span class=env id=eng>engine …</span><span class=upd id=tagline>Targets: twin · lane · dev. Prod is never a target.</span></div>
+<nav id=nav><a data-h="#overview" href="/#overview">Overview</a><a data-h="#wins" href="/#wins">Wins</a><a data-h="#eval" href="/#eval">Eval</a><a class=on href="/loadlab">Load Lab</a><a data-h="#twin" href="/#twin">Twin</a></nav></header>
+<main>
+ <aside class="card form">
+  <div class=sec><h3>Target</h3><div class=tgts id=targets></div></div>
+  <div class=sec><h3>Load <span class=sub>several run together as a mix</span></h3><select id=addgen style="width:100%"></select>
+   <div id=gens></div></div>
+  <div class=sec><h3>Workflows &amp; checks</h3>
+   <div class=sub style="margin-bottom:8px">Workflows under load <span id=wfsel></span></div><div class=chips id=wfs></div>
+   <div class=sub id=wfhint style="margin-top:8px">Continuous workflows (terminal, preview, log stream) are sampled every 100 ms against their gap budget.</div>
+   <div class=sub style="margin:16px 0 8px">Checks looped under load <span id=cksel></span></div>
+   <input type=search id=ckq placeholder="Filter checks" style="width:100%">
    <div class=lst id=cks></div></div>
-  <div class=card style="margin-top:12px"><h2>5 · run</h2>
-   <div class=row><label class=sub>label <input type=text id=label placeholder="what is this run for" style="width:210px"></label></div>
-   <div class=row style="margin-top:6px"><label class=sub>duration <b id=durv></b> <input type=range id=dur min=60 max=1800 step=30 value=300></label>
-     <label class=sub>reps <input type=number id=reps min=1 max=5 value=3 style="width:52px"></label>
-     <label class=sub>warmup s <input type=number id=warm min=0 max=120 value=30 style="width:60px"></label></div>
-   <div class=row style="margin-top:6px"><span class=sub>presets</span><span class=chips id=presets></span></div>
-   <div style="margin-top:10px"><button class=primary id=start>Start</button></div>
-   <div class=sub id=why style="margin-top:5px"></div>
-   <div class=err id=starterr></div>
-  </div>
+  <div class=sec><h3>Settings</h3>
+   <label class=field>Label<input type=text id=label placeholder="What is this run for"></label>
+   <label class=field style="margin-top:12px"><span style="display:flex;justify-content:space-between">Duration <b id=durv style="color:var(--fg);font-weight:500"></b></span><input type=range id=dur min=60 max=1800 step=30 value=300></label>
+   <div class=f2><label class=field>Reps<input type=number id=reps min=1 max=5 value=3></label><label class=field>Warmup, s<input type=number id=warm min=0 max=120 value=30></label></div>
+   <div class=sub style="margin:16px 0 8px">Presets</div><div class=chips id=presets></div></div>
+  <div class=sec><button class=primary id=start>Start</button>
+   <div class=sub id=why style="margin-top:8px"></div>
+   <div class=err id=starterr></div></div>
+ </aside>
+ <div style="min-width:0">
+  <div class=h><h2>Run</h2><span class=end><button class=stop id=stop style="display:none">Stop</button></span></div>
+  <div id=live><div class="card empty">Start a run, or pick one from the history.</div></div>
+  <div class="h mt"><h2>History</h2><span class=s>select two to compare</span><span class=end><button id=cmp disabled>Compare</button></span></div>
+  <div id=hist class="card scroll"><div class=empty>Loading…</div></div><div id=cmpout></div>
  </div>
- <div>
-  <div class=card><h2>live run <span><button class=stop id=stop style="display:none">■ Stop</button></span></h2>
-   <div id=live><div class=empty>start a run, or click one in the history below</div></div>
-  </div>
-  <div class=card style="margin-top:12px"><h2>history <span><button id=cmp disabled>Compare 2 selected</button></span></h2>
-   <div id=hist class=sub>loading…</div><div id=cmpout style="margin-top:8px"></div></div>
- </div>
-</div>
+</main>
 <script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
-const PAL=['#3987e5','#d95926','#199e70','#c98500','#d55181','#008300','#9085e9','#e66767'];
-const ST={good:'#0ca30c',warn:'#fab219',serious:'#ec835a',crit:'#d03b3b',idle:'#56657a',run:'#3987e5'};
-const COL={}; let colN=0; const colorFor=k=>COL[k]||(COL[k]=PAL[(colN++)%PAL.length]);
+// Series colours are neutral; green/amber/red/blue are kept for state.
+const PAL=['#fafafa','#60a5fa','#a78bfa','#71717a'];
+const ST={good:'#22c55e',warn:'#f59e0b',serious:'#f59e0b',crit:'#ef4444',idle:'#52525b',run:'#3b82f6'};
 const MAXPTS=2400;
+var OPENS={};
 let CAT=null, RUNS=[], SEL=null, RUN=null, SER=[], EVT=[], lastT=0, lastE=0, CMP=new Set();
 const spec={target:null,duration_s:300,label:'',load:[],workflows:[],checks:[],reps:3,warmup_s:30};
 
@@ -474,6 +512,8 @@ const ACTIVE=['queued','launching','waiting','warmup','running','cooldown'];
 const holderOf=t=>t&&(t.lock_holder||t.holder)||null; const busyOf=t=>!!(t&&(t.busy||holderOf(t)));
 const LIM=k=>CAT&&((CAT.limits&&CAT.limits[k]!=null)?CAT.limits[k]:CAT[k]);
 const nLoss=x=>Array.isArray(x)?x.length:(x|0);
+const dot=c=>`<span class=dot style="background:${c}"></span>`;
+const keep=(k)=>`${OPENS[k]?'open':''} ontoggle="OPENS['${k}']=this.open"`;
 function normEvent(e){const k=e.kind||e.type||''; const o=Object.assign({},e,{kind:k}); o.name=e.name||e.check||e.row||e.gen||'';
   const st=e.status||e.state;
   if(e.ok===undefined){ if(k==='check'||(k==='workflow'&&st&&st!=='up')) o.ok=st==='pass'?true:st==='skip'?null:false;
@@ -487,46 +527,44 @@ function normEvent(e){const k=e.kind||e.type||''; const o=Object.assign({},e,{ki
   return o;}
 function stateColor(st,sum){if(st==='done')return (sum&&(nLoss(sum.state_loss)>0||Object.values(sum.grades||{}).includes('✗')))?ST.crit:ST.good;
   if(st==='failed')return ST.crit; if(st==='stopped')return ST.idle; if(st==='waiting'||st==='queued'||st==='launching')return ST.warn; return ST.run;}
-function stateGlyph(st,sum){const c=stateColor(st,sum);return c===ST.good?'✓':c===ST.crit?'✗':c===ST.warn?'…':'▶';}
+function stateLabel(st,sum){const s=String(st||'unknown'); const l=s.charAt(0).toUpperCase()+s.slice(1);
+  return st==='done'&&stateColor(st,sum)===ST.crit?l+', with failures':l;}
 
 // ---------------- builder ----------------
 function renderTargets(){const ts=(CAT&&CAT.targets)||[];
-  $('targets').innerHTML=ts.map(t=>{const busy=busyOf(t), h=holderOf(t); return `<div class="tgt ${spec.target===t.id?'sel':''}" data-t="${esc(t.id)}">`+
-   `<b>${esc(t.id)}</b> <span class=badge>${esc(t.scale||'')}</span><span class=sub>${esc(t.note||t.cpus_note||'')}</span>`+
-   `<span class=sub style="color:${busy?ST.warn:ST.good};white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(h||'')}">${busy?'● busy: '+esc(String(h||'lock held').split(' pid=')[0]):'● lock free'}${t.queued?' · '+t.queued+' queued':''}</span></div>`;}).join('')||'<span class=sub>no targets</span>';
+  $('targets').innerHTML=ts.map(t=>{const busy=busyOf(t), h=holderOf(t); return `<div class="tgt ${spec.target===t.id?'sel':''}" data-t="${esc(t.id)}" title="${esc(t.note||t.cpus_note||'')}${h?' · busy: '+esc(h):''}">`+
+   `<b>${esc(t.id)}</b><span class=sub>${esc(t.scale||'')}</span><span class="sub lk">${dot(busy?ST.warn:ST.good)}${busy?'busy':'free'}${t.queued?' · '+t.queued+' queued':''}</span></div>`;}).join('')||'<span class=sub>No targets.</span>';
   document.querySelectorAll('.tgt').forEach(el=>el.onclick=()=>{spec.target=el.getAttribute('data-t');renderTargets();renderGenPicker();renderGens();renderStart();});}
 const genOK=d=>!d||!Array.isArray(d.targets)||!spec.target||d.targets.includes(spec.target);
 const rmax=(r)=>typeof r.max==='object'&&r.max?(+(r.max[spec.target]??Math.max(...Object.values(r.max)))):r.max;
 function genDef(id){return ((CAT&&CAT.generators)||[]).find(g=>g.id===id)}
 function renderGenPicker(){const gs=(CAT&&CAT.generators)||[];
-  const grp={load:'load',fault:'faults (restored after)',scenario:'load scenarios'};
-  $('addgen').innerHTML='<option value="">+ add load generator</option>'+Object.entries(grp).map(([k,lab])=>{const xs=gs.filter(g=>(g.kind||'load')===k); return xs.length?
-    `<optgroup label="${esc(lab)}">${xs.map(g=>`<option value="${esc(g.id)}" ${genOK(g)?'':'disabled'}>${esc(g.id)} · ${esc(g.name||'')}${g.dangerous?' ⚠':''}${genOK(g)?'':' (not on '+esc(spec.target)+')'}</option>`).join('')}</optgroup>`:'';}).join('');
+  const grp={load:'Load',fault:'Faults, restored after',scenario:'Load scenarios'};
+  $('addgen').innerHTML='<option value="">Add a load generator</option>'+Object.entries(grp).map(([k,lab])=>{const xs=gs.filter(g=>(g.kind||'load')===k); return xs.length?
+    `<optgroup label="${esc(lab)}">${xs.map(g=>`<option value="${esc(g.id)}" ${genOK(g)?'':'disabled'}>${esc(g.id)} · ${esc(g.name||'')}${g.dangerous?' (pushes host guards)':''}${genOK(g)?'':' (not on '+esc(spec.target)+')'}</option>`).join('')}</optgroup>`:'';}).join('');
   $('addgen').onchange=e=>{const id=e.target.value; if(!id)return; const d=genDef(id)||{}; const k=genKey(d); const r=rng(d[k]);
     spec.load.push({gen:id,[k]:Math.min(r.default,rmax(r)||r.default)}); e.target.value=''; renderGens(); renderStart();};}
 function renderGens(){
-  if(!spec.load.length){$('gens').innerHTML='<div class=sub>no load yet — add a generator above, or run workflows/checks alone</div>';return;}
+  if(!spec.load.length){$('gens').innerHTML='<div class=sub style="margin-top:8px">No load yet. Workflows and checks can also run alone.</div>';return;}
   $('gens').innerHTML=spec.load.map((g,i)=>{const d=genDef(g.gen)||{}; const k=g.rate_x!=null?'rate_x':'intensity'; const r=rng(d[k]); const mx=rmax(r); const v=Math.min(g[k],mx); g[k]=v;
-    const warn=!genOK(d)?`<div class=sub style="color:${ST.crit}">not allowed on ${esc(spec.target)} — allowed: ${esc((d.targets||[]).join(', '))}</div>`:(d.dangerous?`<div class=sub style="color:${ST.warn}">⚠ pushes host guards (memory/disk) — runs with an emergency brake</div>`:'');
-    return `<div class=gen><div class=h><span><b>${esc(g.gen)}</b> ${esc(d.name||'')}${d.kind==='fault'?' <span class=badge style="color:'+ST.warn+'">fault</span>':''}</span><button class=x data-rm="${i}" title="remove">✕</button></div>`+
-     `<div class=sub>${esc(d.what||'')}</div>${warn}<div class=row><input type=range data-i="${i}" data-k="${k}" min="${r.min}" max="${mx}" step="0.1" value="${v}">`+
-     `<span class=sub>${k==='rate_x'?'× prod rate':'intensity'} <b id="gv${i}">${(+v).toFixed(1)}</b></span></div></div>`;}).join('')+
-    (spec.load.length>1?`<div class=sub>${spec.load.length} generators run at the same time = a mixed load</div>`:'');
+    const warn=!genOK(d)?`<div class=warnl>Not allowed on ${esc(spec.target)}. Allowed: ${esc((d.targets||[]).join(', '))}</div>`:(d.dangerous?`<div class=warnl>Pushes host guards (memory, disk). Runs with an emergency brake.</div>`:'');
+    return `<div class=gen><div class=gh><span><b style="font-weight:500">${esc(d.name||g.gen)}</b> <span class=sub>${esc(g.gen)}${d.kind==='fault'?' · fault':''}</span></span><button class=x data-rm="${i}" title="Remove">×</button></div>`+
+     `<div class=gd title="${esc(d.what||'')}">${esc(d.what||'')}</div>${warn}<div class=row><input type=range data-i="${i}" data-k="${k}" min="${r.min}" max="${mx}" step="0.1" value="${v}">`+
+     `<span class=val><b id="gv${i}" style="color:var(--fg);font-weight:500">${(+v).toFixed(1)}</b>${k==='rate_x'?'× prod':''}</span></div></div>`;}).join('');
   document.querySelectorAll('#gens input[type=range]').forEach(el=>el.oninput=()=>{const i=+el.getAttribute('data-i');const k=el.getAttribute('data-k');
     spec.load[i][k]=+el.value; const o=$('gv'+i); if(o)o.textContent=(+el.value).toFixed(1);});
   document.querySelectorAll('#gens [data-rm]').forEach(el=>el.onclick=()=>{spec.load.splice(+el.getAttribute('data-rm'),1);renderGens();renderStart();});}
 function renderWfs(){const ws=(CAT&&CAT.workflows)||[];
-  $('wfs').innerHTML=ws.map(w=>`<span class="chip ${spec.workflows.includes(w.id)?'on':''}" data-w="${esc(w.id)}" title="${esc(w.name)} · ${esc(w.kind||'')}${w.gap_budget_ms?' · gap budget '+w.gap_budget_ms+' ms':''}">`+
-    `${esc(w.id)}<span class=sub>${esc(w.name)}</span>${w.kind==='continuous'?' ⟳':''}</span>`).join('');
-  $('wfsel').textContent=spec.workflows.length?spec.workflows.length+' selected':'';
+  $('wfs').innerHTML=ws.map(w=>`<span class="chip ${spec.workflows.includes(w.id)?'on':''}" data-w="${esc(w.id)}" title="${esc(w.id)} · ${esc(w.name)} · ${esc(w.kind||'')}${w.gap_budget_ms?' · gap budget '+w.gap_budget_ms+' ms':''}">${esc(w.name||w.id)}</span>`).join('');
+  $('wfsel').textContent=spec.workflows.length?'· '+spec.workflows.length+' selected':'';
   document.querySelectorAll('#wfs .chip').forEach(el=>el.onclick=()=>{const id=el.getAttribute('data-w');const i=spec.workflows.indexOf(id);
     if(i<0)spec.workflows.push(id);else spec.workflows.splice(i,1); renderWfs(); renderStart();});}
 function renderChecks(){const q=($('ckq').value||'').toLowerCase(); const cs=((CAT&&CAT.checks)||[]).filter(c=>!q||c.id.toLowerCase().includes(q)||(c.category||'').includes(q));
-  $('cks').innerHTML=cs.slice(0,300).map(c=>`<label><input type=checkbox data-c="${esc(c.id)}" ${spec.checks.includes(c.id)?'checked':''}>`+
-    `<code>${esc(c.id)}</code><span class=sub>${esc(c.category||'')} · ${esc(c.cost||'')}</span></label>`).join('')||'<span class=sub>no match</span>';
-  $('cksel').textContent=spec.checks.length?spec.checks.length+' selected':'';
+  $('cks').innerHTML=cs.slice(0,300).map(c=>`<label title="${esc(c.category||'')} · ${esc(c.cost||'')}"><input type=checkbox data-c="${esc(c.id)}" ${spec.checks.includes(c.id)?'checked':''}>`+
+    `<span class=mono>${esc(c.id)}</span><span class=sub>${esc(c.cost||'')}</span></label>`).join('')||'<div class=sub style="padding:4px 10px">No match.</div>';
+  $('cksel').textContent=spec.checks.length?'· '+spec.checks.length+' selected':'';
   document.querySelectorAll('#cks input').forEach(el=>el.onchange=()=>{const id=el.getAttribute('data-c');const i=spec.checks.indexOf(id);
-    if(el.checked&&i<0)spec.checks.push(id); if(!el.checked&&i>=0)spec.checks.splice(i,1); $('cksel').textContent=spec.checks.length?spec.checks.length+' selected':''; renderStart();});}
+    if(el.checked&&i<0)spec.checks.push(id); if(!el.checked&&i>=0)spec.checks.splice(i,1); $('cksel').textContent=spec.checks.length?'· '+spec.checks.length+' selected':''; renderStart();});}
 const PRESETS=[
  {name:'prod mix 2× + terminal/preview/log', s:{load:[{gen:'mix',rate_x:2}],workflows:['W5','W6','W7'],checks:['exec.rtt']}},
  {name:'resume storm vs everything', s:{load:[{gen:'C2',intensity:1}],workflows:['W1','W5','W6','W7','W8','W12'],checks:['lifecycle.create_exec_delete']}},
@@ -552,139 +590,151 @@ function blockers(){readForm(); const b=[]; const t=((CAT&&CAT.targets)||[]).fin
   const lim=[['max_generators',spec.load.length,'generators'],['max_workflows',spec.workflows.length,'workflows'],['max_checks',spec.checks.length,'checks']];
   for(const [k,n,lab] of lim){const m=LIM(k); if(m!=null&&n>m)b.push(`max ${m} ${lab}`);}
   const mx=LIM('max_duration_s')||1800; if(spec.duration_s>mx)b.push('max '+dur(mx)); return b;}
-function renderStart(){const b=blockers(); $('start').disabled=b.length>0; $('why').textContent=b.join(' · ');
-  $('start').textContent=b.length?'Start':`Start · ${spec.target} · ${spec.load.length} load · ${spec.workflows.length} workflows · ${spec.checks.length} checks · ${dur(spec.duration_s)}`;}
+function renderStart(){const b=blockers(); $('start').disabled=b.length>0; $('why').textContent=b.length?b.join(' · '):`${spec.target} · ${spec.load.length} load · ${spec.workflows.length} workflows · ${spec.checks.length} checks · ${dur(spec.duration_s)}`;
+  $('start').textContent='Start run';}
 async function startRun(){const e=$('starterr'); e.style.display='none'; readForm(); if(blockers().length)return;
-  $('start').disabled=true; $('start').textContent='starting…';
-  try{const r=await post('runs',JSON.parse(JSON.stringify(spec))); if(r.warnings&&r.warnings.length){e.textContent='engine adjusted the spec: '+r.warnings.join('; '); e.style.display='block'; e.style.borderColor=ST.warn;}
+  $('start').disabled=true; $('start').textContent='Starting…';
+  try{const r=await post('runs',JSON.parse(JSON.stringify(spec))); if(r.warnings&&r.warnings.length){e.textContent='The engine adjusted the spec: '+r.warnings.join('; '); e.style.display='block'; e.style.borderColor='#78350f'; e.style.color='#fcd34d';}
     await select(r.id); await loadRuns();}
-  catch(x){e.textContent='refused: '+x.message+(x.body&&x.body.detail?' ('+x.body.detail+')':''); e.style.display='block';}
+  catch(x){e.textContent='Refused: '+x.message+(x.body&&x.body.detail?' ('+x.body.detail+')':''); e.style.display='block';}
   renderStart();}
 
 // ---------------- charts ----------------
 function niceMax(v){if(!(v>0))return 1; const p=Math.pow(10,Math.floor(Math.log10(v))); for(const m of [1,2,2.5,5,10])if(v<=m*p)return m*p; return 10*p;}
-function chartHTML(el,o){ // o: {title, unit, series:[{name,color,dash,pts}], log, max, pct}
-  const W=Math.max(320,el.clientWidth||640), H=o.h||150, L=44, R=10, T=8, B=20, iw=W-L-R, ih=H-T-B;
-  const t0=o.t0, t1=Math.max(o.t1, t0+10); const X=t=>L+(t-t0)/(t1-t0)*iw;
+function lastVal(sr){for(let i=sr.pts.length-1;i>=0;i--){if(sr.pts[i][1]!=null)return sr.pts[i][1];} return null;}
+function peakVal(sr){let m=null; for(const p of sr.pts)if(p[1]!=null&&(m==null||p[1]>m))m=p[1]; return m;}
+var LEGEND='now';  // a live run's legend shows the latest value; a finished run's shows its peak
+function bucket(pts,t0,t1,n,agg){if(pts.length<=n*1.25)return pts; const w=(t1-t0)/n, out=[]; let cur=-1,ts=0,vs=[],c=0;
+  const flush=()=>{if(c){const v=vs.length?(agg==='max'?Math.max(...vs):vs.reduce((a,b)=>a+b,0)/vs.length):null; out.push([ts/c,v]);}};
+  for(const [t,v] of pts){const b=Math.floor((t-t0)/w); if(b!==cur){flush(); cur=b; ts=0; vs=[]; c=0;} ts+=t; c++; if(v!=null)vs.push(v);} flush(); return out;}
+function chartHTML(el,o){ // o: {title, unit, series:[{name,color,dash,pts}] (at most 4), log, max, pct, agg}
+  const W=Math.max(300,el.clientWidth||640), H=o.h||124, L=38, R=6, T=6, B=18, iw=W-L-R, ih=H-T-B;
+  const t0=o.t0, t1=Math.max(o.t1, t0+10); const X=t=>L+(t-t0)/(t1-t0)*iw; const gap=Math.max(5,2.5*(t1-t0)/(o.n||160));
+  o.series=o.series.map(sr=>Object.assign({},sr,{pts:bucket(sr.pts,t0,t1,o.n||160,o.agg)}));
   let vmax=o.max!=null?o.max:niceMax(Math.max(0,...o.series.flatMap(s=>s.pts.map(p=>p[1]))));
   const lg=!!o.log, lo=lg?Math.log10(Math.max(1,o.lmin||1)):0, hi=lg?Math.log10(Math.max(10,vmax)):vmax;
   const Y=v=>{const y=lg?Math.log10(Math.max(1,v)):v; return T+ih-(Math.max(lo,Math.min(hi,y))-lo)/((hi-lo)||1)*ih;};
-  const ticks=lg?[...Array(Math.ceil(hi)-Math.floor(lo)+1)].map((_,i)=>Math.pow(10,Math.floor(lo)+i)).filter(v=>Math.log10(v)<=hi+1e-9):[0,vmax/4,vmax/2,3*vmax/4,vmax];
+  let ticks; if(lg){const d=[];for(let e=Math.floor(lo);e<=Math.ceil(hi);e++)if(e<=hi+1e-9)d.push(Math.pow(10,e)); ticks=d.length<=3?d:[d[0],d[Math.floor(d.length/2)],d[d.length-1]];}
+  else ticks=[0,vmax/2,vmax];
   const fv=v=>o.pct?Math.round(v*100)+'%':(v>=1000?(v/1000).toFixed(v>=10000?0:1)+'k':(+v).toFixed(v<10&&v%1?1:0));
   let s=`<svg viewBox="0 0 ${W} ${H}" height=${H} preserveAspectRatio=none>`;
-  for(const v of ticks){const y=Y(v).toFixed(1); s+=`<line x1=${L} x2=${W-R} y1=${y} y2=${y} stroke="#222b38" stroke-width=1 /><text x=${L-6} y=${(+y+3.5).toFixed(1)} fill="#8b98a9" font-size=10 text-anchor=end>${fv(v)}</text>`;}
-  const nT=Math.min(6,Math.max(2,Math.floor(iw/110))); for(let i=0;i<=nT;i++){const t=t0+(t1-t0)*i/nT; s+=`<text x=${X(t).toFixed(1)} y=${H-5} fill="#8b98a9" font-size=10 text-anchor=${i===0?'start':i===nT?'end':'middle'}>${fmtT(t)}</text>`;}
-  (o.marks||[]).forEach(m=>{const x=X(m.t).toFixed(1); s+=`<line x1=${x} x2=${x} y1=${T} y2=${T+ih} stroke="#4b5563" stroke-dasharray="2 3" /><text x=${(+x+3)} y=${T+9} fill="#8b98a9" font-size=9>${esc(m.label)}</text>`;});
+  for(const v of ticks){const y=Y(v).toFixed(1); s+=`<line x1=${L} x2=${W-R} y1=${y} y2=${y} stroke="#1a1a1a" stroke-width=1 /><text x=${L-8} y=${(+y+4).toFixed(1)} fill="#71717a" font-size=11 text-anchor=end>${fv(v)}</text>`;}
+  for(let i=0;i<=2;i++){const t=t0+(t1-t0)*i/2; s+=`<text x=${X(t).toFixed(1)} y=${H-3} fill="#71717a" font-size=11 text-anchor=${i===0?'start':i===2?'end':'middle'}>${fmtT(t)}</text>`;}
+  (o.marks||[]).forEach(m=>{const x=X(m.t).toFixed(1); s+=`<line x1=${x} x2=${x} y1=${T} y2=${T+ih} stroke="#3f3f46" stroke-dasharray="2 3" /><text x=${(+x+4)} y=${T+10} fill="#71717a" font-size=10>${esc(m.label)}</text>`;});
   for(const sr of o.series){ if(!sr.pts.length)continue; let d=''; let prev=null;
-    for(const [t,v] of sr.pts){ if(v==null){prev=null;continue;} d+=(prev==null||t-prev>5?'M':'L')+X(t).toFixed(1)+','+Y(v).toFixed(1); prev=t;}
-    s+=`<path d="${d}" fill=none stroke="${sr.color}" stroke-width=${sr.dash?1.5:2} ${sr.dash?'stroke-dasharray="5 3"':''} stroke-linejoin=round stroke-linecap=round />`;}
-  if(o.series.length<=4){const lab=[]; for(const sr of o.series){let p=null; for(let i=sr.pts.length-1;i>=0;i--){if(sr.pts[i][1]!=null){p=sr.pts[i];break;}}
-      if(p) lab.push({x:Math.min(W-R-2,X(p[0])+30), y:Math.max(T+9,Y(p[1])-3), v:p[1], c:sr.color});}
-    lab.sort((a,b)=>a.y-b.y); for(let i=1;i<lab.length;i++) if(lab[i].y-lab[i-1].y<11) lab[i].y=lab[i-1].y+11;
-    for(const l of lab) s+=`<text x=${l.x.toFixed(1)} y=${Math.min(T+ih,l.y).toFixed(1)} fill="#c3ccd8" font-size=10 text-anchor=end><tspan fill="${l.c}">▪</tspan> ${fv(l.v)}</text>`;}
-  s+=`<line class=xh x1=0 x2=0 y1=${T} y2=${T+ih} stroke="#9aa6b8" stroke-width=1 style="display:none" /><rect x=${L} y=${T} width=${iw} height=${ih} fill=transparent class=hit /></svg>`;
-  el._chart={o,X,t0,t1,L,iw,W,fv};
-  const legend=o.series.length>1?`<div class=leg>${o.series.map(sr=>`<span><i class="${sr.dash?'d':''}" style="border-top-color:${sr.color}"></i>${esc(sr.name)}</span>`).join('')}</div>`:'';
+    for(const [t,v] of sr.pts){ if(v==null){prev=null;continue;} d+=(prev==null||t-prev>gap?'M':'L')+X(t).toFixed(1)+','+Y(v).toFixed(1); prev=t;}
+    s+=`<path d="${d}" fill=none stroke="${sr.color}" stroke-width=1.5 ${sr.dash?'stroke-dasharray="4 3"':''} stroke-linejoin=round stroke-linecap=round vector-effect=non-scaling-stroke />`;}
+  s+=`<line class=xh x1=0 x2=0 y1=${T} y2=${T+ih} stroke="#52525b" stroke-width=1 style="display:none" /><rect x=${L} y=${T} width=${iw} height=${ih} fill=transparent class=hit /></svg>`;
+  el._chart={o,X,t0,t1,L,iw,W,fv,gap};
+  const legend=`<div class=leg><span>${LEGEND}</span>${o.series.map(sr=>{const v=LEGEND==='peak'?peakVal(sr):lastVal(sr);return `<span><i class="${sr.dash?'d':''}" style="border-top-color:${sr.color}"></i>${esc(sr.name)}${v!=null?` <b>${fv(v)}</b>`:''}</span>`;}).join('')}</div>`;
   return `<div class=t><span>${esc(o.title)}</span><span class=sub>${esc(o.unit||'')}</span></div>${legend}${s}<div class=tip></div>`;}
 function bindHover(el){ if(el._hb)return; el._hb=1;
   el.addEventListener('pointermove',ev=>{const c=el._chart; if(!c)return; const svg=el.querySelector('svg'); const tip=el.querySelector('.tip'); if(!svg||!tip)return;
     const r=svg.getBoundingClientRect(); const px=(ev.clientX-r.left)/r.width*c.W; if(px<c.L||px>c.L+c.iw){tip.style.display='none';return;}
     const t=c.t0+(px-c.L)/c.iw*(c.t1-c.t0); const rows=[]; let tt=null;
-    for(const sr of c.o.series){let best=null,bd=1e9; for(const p of sr.pts){const d=Math.abs(p[0]-t); if(d<bd){bd=d;best=p;}} if(best&&bd<=5){tt=best[0]; rows.push([sr,best[1]]);}}
+    for(const sr of c.o.series){let best=null,bd=1e9; for(const p of sr.pts){const d=Math.abs(p[0]-t); if(d<bd){bd=d;best=p;}} if(best&&bd<=c.gap){tt=best[0]; rows.push([sr,best[1]]);}}
     const xh=svg.querySelector('.xh'); if(tt==null){tip.style.display='none'; if(xh)xh.style.display='none'; return;}
     if(xh){const x=c.X(tt).toFixed(1); xh.setAttribute('x1',x); xh.setAttribute('x2',x); xh.style.display='';}
-    tip.innerHTML=`<div class=sub>${fmtT(tt)}</div>`+rows.map(([sr,v])=>`<div><i style="border-top-color:${sr.color}"></i><span class=v>${v==null?'—':c.fv(v)}</span> <span class=sub>${esc(sr.name)}</span></div>`).join('');
-    tip.style.display='block'; const lx=ev.clientX-el.getBoundingClientRect().left; tip.style.left=Math.min(lx+12,el.clientWidth-tip.offsetWidth-4)+'px'; tip.style.top='26px';});
+    tip.innerHTML=`<div class=sub style="margin-bottom:2px">${fmtT(tt)}</div>`+rows.map(([sr,v])=>`<div><i style="border-top-color:${sr.color}"></i><span class=v>${v==null?'—':c.fv(v)}</span> <span class=sub>${esc(sr.name)}</span></div>`).join('');
+    tip.style.display='block'; const lx=ev.clientX-el.getBoundingClientRect().left; tip.style.left=Math.max(4,Math.min(lx+12,el.clientWidth-tip.offsetWidth-4))+'px'; tip.style.top='34px';});
   el.addEventListener('pointerleave',()=>{const tip=el.querySelector('.tip'); if(tip)tip.style.display='none'; const xh=el.querySelector('.xh'); if(xh)xh.style.display='none';});}
 function drawChart(id,o){const el=$(id); if(!el)return; const any=o.series.some(sr=>sr.pts.some(p=>p[1]!=null));
-  if(!any){el._chart=null; el.innerHTML=`<div class=t><span>${esc(o.title)}</span><span class=sub>${esc(o.unit||'')}</span></div><div class=empty style="padding:18px">no data from this target yet</div>`; return;}
+  if(!any){el._chart=null; el.innerHTML=`<div class=t><span>${esc(o.title)}</span><span class=sub>${esc(o.unit||'')}</span></div><svg viewBox="0 0 300 20" height=20></svg><div class=empty style="padding:24px 8px">No data from this target yet.</div>`; return;}
   el.innerHTML=chartHTML(el,o); bindHover(el);}
 
 // ---------------- live run ----------------
 function seriesOf(f){return SER.map(p=>{let v; try{v=f(p)}catch(e){v=null} return [p.t, v==null||isNaN(v)?null:+v];});}
 function keysOf(f){const s=new Set(); for(const p of SER){try{Object.keys(f(p)||{}).forEach(k=>s.add(k))}catch(e){}} return [...s].sort();}
+function sumOf(keys,f){return seriesOf(p=>{let a=null; for(const k of keys){const v=+((f(p)||{})[k]); if(!isNaN(v)&&(f(p)||{})[k]!=null)a=(a||0)+v;} return a;});}
 function runWindow(){const sp=(RUN&&RUN.spec)||{}; const t0=(RUN&&RUN.started)||(SER[0]&&SER[0].t)||Date.now()/1000;
   const plan=t0+(+sp.warmup_s||0)+(+sp.duration_s||300); const last=SER.length?SER[SER.length-1].t:t0;
   if(RUN&&RUN.ended) return [t0, Math.max(RUN.ended, last)];
   // live: the axis grows with the run (at least 2 min, never past the planned end) so early data is readable
   return [t0, Math.min(plan, Math.max(t0+120, last+20))];}
 function renderLive(){
-  if(!RUN){$('live').innerHTML='<div class=empty>start a run, or click one in the history below</div>'; $('stop').style.display='none'; return;}
+  if(!RUN){$('live').innerHTML='<div class="card empty">Start a run, or pick one from the history.</div>'; $('stop').style.display='none'; return;}
   const st=RUN.state, sum=RUN.summary, sp=RUN.spec||{}; const [t0,t1]=runWindow(); const now=Date.now()/1000;
   const planned=(+sp.warmup_s||0)+(+sp.duration_s||0); const el=Math.max(0,(RUN.ended||Math.min(now,t0+planned+3600))-t0);
-  const col=stateColor(st,sum);
+  const col=stateColor(st,sum); LEGEND=ACTIVE.includes(st)?'now':'peak';
   $('stop').style.display=ACTIVE.includes(st)?'':'none';
   try{if(history&&history.replaceState)history.replaceState(null,'','/loadlab?run='+encodeURIComponent(RUN.id));}catch(e){}
-  const gens=(sp.load||[]).map(g=>`<span class=badge>${esc(g.gen)} ${g.rate_x!=null?g.rate_x+'×':(+g.intensity).toFixed(1)}</span>`).join(' ');
-  let h=`<div class=big><span class=state style="color:${col}">${stateGlyph(st,sum)} ${esc(String(st||'').toUpperCase())}</span>`+
-    `<span><b>${esc(RUN.label||sp.label||RUN.id)}</b><div class=sub>${esc(RUN.id)} · ${esc(RUN.target||sp.target)} · ${gens||'no load'}${(RUN.holder||RUN.lock_holder)?' · waiting for '+esc(RUN.holder||RUN.lock_holder):''}${RUN.phase?' · phase '+esc(RUN.phase):''}${st==='launching'?' · handing to systemd':''}</div></span>`+
-    `<span class=prog title="${dur(el)} / ${dur(planned)}"><i style="width:${Math.min(100,planned?100*el/planned:0).toFixed(1)}%;background:${col}"></i></span><span class=sub>${dur(el)} / ${dur(planned)}</span></div>`;
+  const gens=(sp.load||[]).map(g=>`${esc(g.gen)} ${g.rate_x!=null?g.rate_x+'×':(+g.intensity).toFixed(1)}`).join(' + ');
+  let h=`<div class=status><span class=state>${dot(col)}${esc(stateLabel(st,sum))}</span><span class=ttl>${esc(RUN.label||sp.label||RUN.id)}</span><span class=sub style="margin-left:auto">${dur(el)} / ${dur(planned)}</span></div>`+
+    `<div class=meta><span class=mono>${esc(RUN.id)}</span> · ${esc(RUN.target||sp.target)} · ${gens||'no load'}${(RUN.holder||RUN.lock_holder)?' · waiting for '+esc(RUN.holder||RUN.lock_holder):''}${RUN.phase?' · phase '+esc(RUN.phase):''}${st==='launching'?' · handing to systemd':''}</div>`+
+    `<div class=prog><i style="width:${Math.min(100,planned?100*el/planned:0).toFixed(1)}%;background:${col}"></i></div>`;
   if(RUN.error)h+=`<div class=err style="display:block">${esc(RUN.error)}</div>`;
-  if(sum){const g=sum.grades||{}; h+=`<div style="margin-top:8px" class=row>`+Object.entries(g).map(([w,v])=>`<span class="g ${gradeCls(v)}" title="${esc((sum.why||{})[w]||'')}">${esc(v)} ${esc(w)}</span>`).join('')+
-    `<span class=sub>state loss <b style="color:${nLoss(sum.state_loss)?ST.crit:'inherit'}" title="${esc(Array.isArray(sum.state_loss)?sum.state_loss.join('\n'):'')}">${nLoss(sum.state_loss)}</b> · leaked ${nLoss(sum.leaked)} · ops/s ${esc((sum.load||{}).achieved_ops_s??'—')} · shed ${esc((sum.load||{}).shed_pct??'—')}% · err ${esc((sum.load||{}).err_pct??'—')}% · peak host cpu ${sum.peaks&&sum.peaks.host_cpu!=null?Math.round(100*sum.peaks.host_cpu)+'%':(sum.host_access===false?'not measured':'—')}</span></div>`;}
+  if(sum){const g=sum.grades||{}, Ls=sum.load||{}, sl=nLoss(sum.state_loss);
+    const stv=[['Ops/s',Ls.achieved_ops_s??'—',''],['Shed',(Ls.shed_pct??'—')+'%',''],['Errors',(Ls.err_pct??'—')+'%',(+Ls.err_pct>1)?'var(--bad)':''],
+      ['State loss',sl,sl?'var(--bad)':''],['Leaked',nLoss(sum.leaked),nLoss(sum.leaked)?'var(--warn)':''],
+      ['Peak host CPU',sum.peaks&&sum.peaks.host_cpu!=null?Math.round(100*sum.peaks.host_cpu)+'%':(sum.host_access===false?'not measured':'—'),'']];
+    h+=`<div class=stats>${stv.map(([l,v,c])=>`<div class=stat><div class=l>${l}</div><div class=v style="${c?'color:'+c:''}" ${l==='State loss'&&Array.isArray(sum.state_loss)?`title="${esc(sum.state_loss.join('\n'))}"`:''}>${esc(v)}</div></div>`).join('')}</div>`+
+      (Object.keys(g).length?`<div class=grades>${Object.entries(g).map(([w,v])=>`<span class="g ${gradeCls(v)}" title="${esc((sum.why||{})[w]||'')}">${esc(v)} ${esc(w)}</span>`).join('')}</div>`:'');}
+  h+=`<div class=charts><div class=ch id=c_load></div><div class=ch id=c_shed></div><div class=ch id=c_lat></div><div class=ch id=c_lag></div><div class=ch id=c_db></div><div class=ch id=c_net></div><div id=c_hosts></div></div>`;
+  h+=`<div class="h mt"><h2>Workflows &amp; checks</h2><span class=s>dot = now · strip = the run, red = failed, amber = over its gap budget</span></div><div class="card scroll" id=board></div>`;
   if(sum&&sum.load&&(sum.load.n||sum.load.p99_ms)){const L=sum.load; const ops2=Object.keys(L.n||L.p99_ms||{}).sort((a,b)=>((L.n||{})[b]||0)-((L.n||{})[a]||0));
-    const slow=L.slow||[]; const pk=(sum.peaks||{}); const ph=pk.hosts||{};
-    h+=`<div class=charts style="margin-top:10px"><div class=ch><div class=t><span>requests over the running window</span><span class=sub>successful only · ms</span></div>`+
-      `<table><thead><tr><th>op</th><th>n</th><th>p50</th><th>p99</th><th>max</th></tr></thead><tbody>`+ops2.map(o=>`<tr><td>${esc(o)}</td><td>${esc((L.n||{})[o]??'—')}</td><td>${esc((L.p50_ms||{})[o]??'—')}</td><td>${esc((L.p99_ms||{})[o]??'—')}</td><td>${esc((L.max_ms||{})[o]??'—')}</td></tr>`).join('')+`</tbody></table></div>`+
-      `<div class=ch><div class=t><span>slow requests (≥ 5 s)</span><span class=sub>${slow.length?slow.length+' shown':'none'}</span></div>`+
-      (slow.length?`<table><thead><tr><th>when</th><th>op</th><th>code</th><th>total</th><th>last attempt</th><th>what it was</th></tr></thead><tbody>`+slow.map(x=>`<tr><td class=sub>${fmtT(x.t)}</td><td>${esc(x.op)}</td><td>${esc(x.code)}</td><td><b>${Math.round(x.ms||0)}</b></td><td>${Math.round(x.attempt_ms||0)}</td>`+
-        `<td>${x.client_wait?`<span class="g mid" title="most of the time was the client's 429/503 back-off">client back-off</span>`:`<span class="g bad" title="one slow response from the platform">slow response</span>`}</td></tr>`).join('')+`</tbody></table>`:'<div class=sub style="padding:8px">no request took 5 s or more</div>')+`</div>`+
-      `<div class=ch><div class=t><span>peaks</span><span class=sub>${esc(pk.window||'')}</span></div>`+
-      (Object.keys(ph).length?`<table><thead><tr><th>host</th><th>cpu</th><th>memory</th><th>iowait</th><th>disk busy</th><th>vms</th></tr></thead><tbody>`+Object.entries(ph).map(([hh,v])=>{const pc=x=>x==null?'—':Math.round(100*x)+'%'; return `<tr><td>${esc(hh)}</td><td style="color:${(v.cpu||0)>=.9?ST.crit:'inherit'}">${pc(v.cpu)}</td><td>${pc(v.mem_used)}</td><td>${pc(v.iowait)}</td><td>${pc(v.disk_busy)}</td><td>${esc(v.vms??'—')}</td></tr>`;}).join('')+`</tbody></table>`:
-        `<div class=sub style="padding:8px;color:${sum.host_access===false?ST.warn:'inherit'}">${esc(sum.host_access===false?(sum.host_note||'no host access on this target'):'no host peaks recorded')}</div>`)+
-      `<div class=sub style="padding:4px 6px">CP event-loop lag peak ${esc(pk.cp_loop_lag_ms??'—')} ms</div></div></div>`;}
-  h+=`<div class=charts style="margin-top:10px"><div class=ch id=c_load></div><div class=ch id=c_shed></div><div class=ch id=c_lat></div><div id=c_hosts></div><div class=ch id=c_net></div><div class=ch id=c_lag></div><div class=ch id=c_db></div></div>`;
-  h+=`<div class=charts style="margin-top:10px"><div class=ch><div class=t><span>workflows & checks under load</span><span class=sub>dot = now · strip = run timeline</span></div><div id=board></div></div>`+
-     `<div class=ch><div class=t><span>events</span><span class=sub id=evn></span></div><div class=ev id=evlog></div></div></div>`;
+    const slow=L.slow||[]; const pk=(sum.peaks||{}); const ph=pk.hosts||{}; const pc=x=>x==null?'—':Math.round(100*x)+'%';
+    h+=`<details ${keep('req')}><summary>Requests <span class=sub>${ops2.length} ops · successful only, ms</span></summary><div class=scroll><table><thead><tr><th>Op</th><th class=n>n</th><th class=n>p50</th><th class=n>p99</th><th class=n>max</th></tr></thead><tbody>`+
+      ops2.map(o=>`<tr><td class=mono>${esc(o)}</td><td class=n>${esc((L.n||{})[o]??'—')}</td><td class=n>${esc((L.p50_ms||{})[o]??'—')}</td><td class=n>${esc((L.p99_ms||{})[o]??'—')}</td><td class=n>${esc((L.max_ms||{})[o]??'—')}</td></tr>`).join('')+`</tbody></table></div></details>`+
+      `<details ${keep('slow')}><summary>Slow requests, 5 s or more <span class=sub>${slow.length?slow.length+' shown':'none'}</span></summary>`+
+      (slow.length?`<div class=scroll><table><thead><tr><th>When</th><th>Op</th><th>Code</th><th class=n>Total ms</th><th class=n>Last attempt</th><th>What it was</th></tr></thead><tbody>`+slow.map(x=>`<tr><td class="sub mono">${fmtT(x.t)}</td><td class=mono>${esc(x.op)}</td><td>${esc(x.code)}</td><td class=n>${Math.round(x.ms||0)}</td><td class=n>${Math.round(x.attempt_ms||0)}</td>`+
+        `<td>${x.client_wait?`<span class="g mid" title="most of the time was the client's 429/503 back-off">client back-off</span>`:`<span class="g bad" title="one slow response from the platform">slow response</span>`}</td></tr>`).join('')+`</tbody></table></div>`:'<div class=empty style="padding:16px">No request took 5 s or more.</div>')+`</details>`+
+      `<details ${keep('peaks')}><summary>Peaks <span class=sub>${esc(pk.window||'')} · CP event-loop lag peak ${esc(pk.cp_loop_lag_ms??'—')} ms</span></summary>`+
+      (Object.keys(ph).length?`<div class=scroll><table><thead><tr><th>Host</th><th class=n>CPU</th><th class=n>Memory</th><th class=n>iowait</th><th class=n>Disk busy</th><th class=n>VMs</th></tr></thead><tbody>`+Object.entries(ph).map(([hh,v])=>`<tr><td class=mono>${esc(hh)}</td><td class=n style="${(v.cpu||0)>=.9?'color:var(--bad)':''}">${pc(v.cpu)}</td><td class=n>${pc(v.mem_used)}</td><td class=n>${pc(v.iowait)}</td><td class=n>${pc(v.disk_busy)}</td><td class=n>${esc(v.vms??'—')}</td></tr>`).join('')+`</tbody></table></div>`:
+        `<div class=empty style="padding:16px;${sum.host_access===false?'color:var(--warn)':''}">${esc(sum.host_access===false?(sum.host_note||'no host access on this target'):'No host peaks recorded.')}</div>`)+`</details>`;}
+  h+=`<details ${keep('ev')}><summary>Events <span class=sub id=evn></span></summary><div class=ev id=evlog></div></details>`;
   $('live').innerHTML=h;
   const marks=[]; const lon=RUN.running_since||RUN.warmup_until; if(lon)marks.push({t:lon,label:'load on'});
   EVT.filter(e=>e.kind==='fault'||e.kind==='inject').forEach(e=>marks.push({t:e.t,label:e.name||'fault'}));
   const vol={}; for(const p of SER)for(const [o,v] of Object.entries((p.load&&p.load.by_op)||{}))vol[o]=(vol[o]||0)+(+v||0);
-  const byVol=Object.keys(vol).sort((a,b)=>vol[b]-vol[a]); const top=byVol.slice(0,7), rest=byVol.slice(7);
-  const oser=top.map(o=>({name:o,color:colorFor('op:'+o),pts:seriesOf(p=>p.load.by_op[o])}));
-  if(rest.length)oser.push({name:'other ('+rest.length+')',color:'#7d8796',pts:seriesOf(p=>rest.reduce((a,o)=>a+(+(p.load.by_op||{})[o]||0),0))});
-  drawChart('c_load',{title:'load — ops/s by op',unit:'ops/s',t0,t1,marks,series:[{name:'total',color:'#c3ccd8',dash:1,pts:seriesOf(p=>p.load.ops_s)}].concat(oser)});
-  const sheds=keysOf(p=>p.load.shed_s);
-  drawChart('c_shed',{title:'refusals & errors',unit:'per s',t0,t1,marks,series:sheds.map(k=>({name:'shed '+k,color:colorFor('shed:'+k),pts:seriesOf(p=>p.load.shed_s[k])})).concat([{name:'errors',color:ST.crit,pts:seriesOf(p=>p.load.err_s)}])});
-  const lk=keysOf(p=>Object.assign({},p.load.p99_ms,p.load.p50_ms)); const lops=lk.sort((a,b)=>(vol[b]||0)-(vol[a]||0)).slice(0,4);
-  drawChart('c_lat',{title:'latency — p99 (solid) / p50 (dashed), busiest ops',unit:'ms, log · trailing 10 s',log:1,t0,t1,marks,series:lops.flatMap(o=>[{name:o+' p99',color:colorFor('op:'+o),pts:seriesOf(p=>p.load.p99_ms[o])},{name:o+' p50',color:colorFor('op:'+o),dash:1,pts:seriesOf(p=>p.load.p50_ms[o])}])});
+  const byVol=Object.keys(vol).sort((a,b)=>vol[b]-vol[a]); const top=byVol.slice(0,2), rest=byVol.slice(2);
+  // at most 4 series per chart: the total, the two busiest ops, everything else
+  const oser=top.map((o,i)=>({name:o,color:PAL[i+1],pts:seriesOf(p=>p.load.by_op[o])}));
+  if(rest.length)oser.push({name:'other '+rest.length,color:PAL[3],pts:sumOf(rest,p=>p.load.by_op)});
+  drawChart('c_load',{title:'Load',unit:'ops/s',t0,t1,marks,series:[{name:'total',color:PAL[0],pts:seriesOf(p=>p.load.ops_s)}].concat(oser)});
+  const sheds=keysOf(p=>p.load.shed_s), sv={}; for(const p of SER)for(const [k,v] of Object.entries((p.load&&p.load.shed_s)||{}))sv[k]=(sv[k]||0)+(+v||0);
+  const sTop=sheds.sort((a,b)=>(sv[b]||0)-(sv[a]||0)).slice(0,2), sRest=sheds.filter(k=>!sTop.includes(k));
+  drawChart('c_shed',{title:'Refusals and errors',unit:'per s',agg:'max',t0,t1,marks,series:sTop.map((k,i)=>({name:'shed '+k,color:ST.warn,dash:i>0,pts:seriesOf(p=>p.load.shed_s[k])}))
+    .concat(sRest.length?[{name:'shed other',color:PAL[3],pts:sumOf(sRest,p=>p.load.shed_s)}]:[]).concat([{name:'errors',color:ST.crit,pts:seriesOf(p=>p.load.err_s)}])});
+  const lk=keysOf(p=>Object.assign({},p.load.p99_ms,p.load.p50_ms)); const lops=lk.sort((a,b)=>(vol[b]||0)-(vol[a]||0)).slice(0,2);
+  drawChart('c_lat',{title:'Latency',unit:'ms, log · p99 solid, p50 dashed',log:1,agg:'max',t0,t1,marks,series:lops.flatMap((o,i)=>[{name:o+' p99',color:PAL[i+1],pts:seriesOf(p=>p.load.p99_ms[o])},{name:'p50',color:PAL[i+1],dash:1,pts:seriesOf(p=>p.load.p50_ms[o])}])});
   const lastP=SER[SER.length-1]||{}; const noHost=RUN.host_access===false||(sum&&sum.host_access===false)||lastP.host_access===false;
   const hnote=RUN.host_note||(sum&&sum.host_note)||'no host access on this target';
   const hosts=noHost?[]:keysOf(p=>p.host);
-  $('c_hosts').innerHTML=noHost?`<div class=ch><div class=t><span>hosts</span><span class=sub>not measured</span></div><div class=empty style="padding:14px;color:${ST.warn}">${esc(hnote)}</div><div class=sub style="padding:0 6px 8px">host charts are hidden on purpose: an empty host here means "not measured", never "idle"</div></div>`:
-    (hosts.map((hh,i)=>`<div class=ch id=c_h${i} style="margin-bottom:10px"></div>`).join('')||'<div class=ch><div class=sub>no host telemetry yet</div></div>');
+  $('c_hosts').innerHTML=noHost?`<div class=ch><div class=t><span>Hosts</span><span class=sub>no host access</span></div><div class=empty style="padding:20px 8px;color:var(--warn)">${esc(hnote)}</div><div class=sub style="padding:0 4px 4px">Host charts are hidden on purpose: an empty host here means not measured, never idle.</div></div>`:
+    (hosts.map((hh,i)=>`<div class=ch id=c_h${i}></div>`).join('')||'<div class=ch><div class=t><span>Hosts</span></div><div class=empty>No host telemetry yet.</div></div>');
   const HM=[['cpu','cpu'],['mem_used','memory'],['iowait','iowait'],['disk_busy','disk busy']];
-  hosts.forEach((hh,i)=>drawChart('c_h'+i,{title:'host '+hh,unit:'% · vms '+((SER.length&&SER[SER.length-1].host[hh]||{}).vms??'—'),pct:1,max:1,t0,t1,marks,
-    series:HM.map(([k,n])=>({name:n,color:colorFor('hm:'+k),pts:seriesOf(p=>p.host[hh][k])}))}));
-  if(noHost){const el=$('c_net'); if(el)el.innerHTML=`<div class=t><span>network</span><span class=sub>MB/s</span></div><div class=empty style="padding:14px">not measured: ${esc(hnote)}</div>`;}
-  else drawChart('c_net',{title:'network',unit:'MB/s',t0,t1,series:hosts.flatMap(hh=>[{name:hh+' rx',color:colorFor('net:'+hh),pts:seriesOf(p=>p.host[hh].net_rx_mbs)},{name:hh+' tx',color:colorFor('net:'+hh),dash:1,pts:seriesOf(p=>p.host[hh].net_tx_mbs)}])});
-  drawChart('c_lag',{title:'CP event-loop lag',unit:'ms',t0,t1,marks,series:[{name:'loop lag',color:colorFor('cp:lag'),pts:seriesOf(p=>p.cp.loop_lag_ms)}]});
-  drawChart('c_db',{title:'CP DB connections',unit:'conns',t0,t1,series:[{name:'db conns',color:colorFor('cp:db'),pts:seriesOf(p=>p.cp.db_conns)}]});
+  hosts.forEach((hh,i)=>drawChart('c_h'+i,{title:'Host '+hh,unit:'% · '+((SER.length&&SER[SER.length-1].host[hh]||{}).vms??'—')+' VMs',pct:1,max:1,t0,t1,marks,
+    series:HM.map(([k,n],j)=>({name:n,color:PAL[j],pts:seriesOf(p=>p.host[hh][k])}))}));
+  if(noHost){const el=$('c_net'); if(el)el.innerHTML=`<div class=t><span>Network</span><span class=sub>MB/s</span></div><div class=empty style="padding:24px 8px">Not measured: ${esc(hnote)}</div>`;}
+  else if(hosts.length<=2) drawChart('c_net',{title:'Network',unit:'MB/s · rx solid, tx dashed',t0,t1,series:hosts.flatMap((hh,i)=>[{name:hh+' rx',color:PAL[i],pts:seriesOf(p=>p.host[hh].net_rx_mbs)},{name:'tx',color:PAL[i],dash:1,pts:seriesOf(p=>p.host[hh].net_tx_mbs)}])});
+  else drawChart('c_net',{title:'Network',unit:'MB/s · all '+hosts.length+' hosts',t0,t1,series:[{name:'rx',color:PAL[0],pts:sumOf(hosts,p=>Object.fromEntries(Object.entries(p.host||{}).map(([k,v])=>[k,v.net_rx_mbs])))},{name:'tx',color:PAL[0],dash:1,pts:sumOf(hosts,p=>Object.fromEntries(Object.entries(p.host||{}).map(([k,v])=>[k,v.net_tx_mbs])))}]});
+  drawChart('c_lag',{title:'CP event-loop lag',unit:'ms',agg:'max',t0,t1,marks,series:[{name:'loop lag',color:PAL[0],pts:seriesOf(p=>p.cp.loop_lag_ms)}]});
+  drawChart('c_db',{title:'CP DB connections',unit:'connections',t0,t1,series:[{name:'connections',color:PAL[0],pts:seriesOf(p=>p.cp.db_conns)}]});
   renderBoard(t0,t1); renderEvents();}
 function renderBoard(t0,t1){const sp=(RUN&&RUN.spec)||{}; const sum=RUN&&RUN.summary; const rows=[];
-  const W=420,H=14; const X=t=>((t-t0)/((t1-t0)||1)*W);
+  const W=420,H=12; const X=t=>((t-t0)/((t1-t0)||1)*W);
   const wfdef=id=>((CAT&&CAT.workflows)||[]).find(w=>w.id===id)||{};
+  const svgS=s=>`<svg viewBox="0 0 ${W} ${H}" height=${H} preserveAspectRatio=none style="background:#111;border-radius:2px">${s}</svg>`;
   for(const w of sp.workflows||[]){const pts=SER.filter(p=>p.victims&&p.victims[w]); const last=pts[pts.length-1]; const budget=wfdef(w).gap_budget_ms;
     let strip=''; for(const p of pts){const v=p.victims[w]; if(v.ok==null&&v.gap_ms==null)continue; const bad=v.ok===false; const gap=budget&&v.gap_ms>budget;
-      strip+=`<rect x=${X(p.t).toFixed(1)} y=${bad||gap?0:4} width=${Math.max(1.5,W/((t1-t0)||1)).toFixed(1)} height=${bad||gap?H:6} fill="${bad?ST.crit:gap?ST.warn:ST.good}" opacity=${bad||gap?1:.55} />`;}
+      strip+=`<rect x=${X(p.t).toFixed(1)} y=${bad||gap?0:4} width=${Math.max(1.5,W/((t1-t0)||1)).toFixed(1)} height=${bad||gap?H:4} fill="${bad?ST.crit:gap?ST.warn:ST.good}" opacity=${bad||gap?1:.45} />`;}
     for(const e of EVT.filter(e=>e.name===w)) strip+=`<rect x=${X(e.t).toFixed(1)} y=0 width=2 height=${H} fill="${e.ok===false?ST.crit:ST.good}" />`;
-    const g=sum&&sum.grades?sum.grades[w]:null; const lv=last&&last.victims[w]; const dot=!lv||lv.ok==null?ST.idle:(lv.ok===false?ST.crit:ST.good);
-    rows.push(`<tr><td class=name><span class=dot style="background:${dot}"></span><b>${esc(w)}</b> <span class=sub>${esc(wfdef(w).name||'')}</span></td>`+
-      `<td>${g?`<span class="g ${gradeCls(g)}">${esc(g)}</span>`:'<span class=sub>live</span>'}</td>`+
-      `<td class=sub>${lv?[lv.gap_ms!=null?'gap '+lv.gap_ms+' ms':'',lv.ttfb_p99_ms!=null?'ttfb p99 '+lv.ttfb_p99_ms+' ms':'',lv.running?'rep '+lv.rep+' running':'',lv.last&&!lv.running?'rep '+lv.rep+' '+lv.last:''].filter(Boolean).join(' · ')||'—':'—'}</td>`+
-      `<td><svg viewBox="0 0 ${W} ${H}" height=${H} preserveAspectRatio=none style="background:#0f141c;border-radius:3px">${strip}</svg></td></tr>`);}
+    const g=sum&&sum.grades?sum.grades[w]:null; const lv=last&&last.victims[w]; const dc=!lv||lv.ok==null?ST.idle:(lv.ok===false?ST.crit:ST.good);
+    const det=lv?[lv.gap_ms!=null?'gap '+lv.gap_ms+' ms':'',lv.ttfb_p99_ms!=null?'ttfb p99 '+lv.ttfb_p99_ms+' ms':'',lv.running?'rep '+lv.rep+' running':'',lv.last&&!lv.running?'rep '+lv.rep+' '+lv.last:''].filter(Boolean).join(' · ')||'—':'—';
+    rows.push(`<tr><td class=name>${dot(dc)} <span style="margin-left:6px">${esc(wfdef(w).name||w)}</span> <span class="sub mono">${esc(w)}</span></td>`+
+      `<td>${g?`<span class="g ${gradeCls(g)}">${esc(g)}</span>`:'<span class=sub>live</span>'}</td><td class=det title="${esc(det)}">${esc(det)}</td><td class=strip>${svgS(strip)}</td></tr>`);}
   for(const c of sp.checks||[]){const ev=EVT.filter(e=>e.kind==='check'&&e.name===c); const last=ev[ev.length-1]; const s=sum&&sum.checks?sum.checks[c]:null;
     const pass=s?s.pass:ev.filter(e=>e.ok===true).length, fail=s?s.fail:ev.filter(e=>e.ok===false).length;
-    let strip=''; for(const e of ev) strip+=`<rect x=${X(e.t).toFixed(1)} y=${e.ok===false?0:3} width=2.5 height=${e.ok===false?H:8} fill="${e.ok===false?ST.crit:ST.good}" />`;
-    const dot=!last?ST.idle:(last.ok===false?ST.crit:ST.good);
-    rows.push(`<tr><td class=name><span class=dot style="background:${dot}"></span><code>${esc(c)}</code></td>`+
-      `<td><span class="g ${fail?'bad':pass?'ok':'na'}">${fail?'✗':pass?'✓':'·'}</span></td><td class=sub>${pass} pass · ${fail} fail${s&&s.last_fail?' · last: '+esc(s.last_fail).slice(0,90):(last&&last.ok===false&&last.msg?' · last: '+esc(last.msg).slice(0,90):'')}</td>`+
-      `<td><svg viewBox="0 0 ${W} ${H}" height=${H} preserveAspectRatio=none style="background:#0f141c;border-radius:3px">${strip}</svg></td></tr>`);}
-  $('board').innerHTML=rows.length?`<table class=board><tbody>${rows.join('')}</tbody></table>`:'<div class=sub>no workflows or checks in this run</div>';}
+    let strip=''; for(const e of ev) strip+=`<rect x=${X(e.t).toFixed(1)} y=${e.ok===false?0:3} width=2.5 height=${e.ok===false?H:6} fill="${e.ok===false?ST.crit:ST.good}" opacity=${e.ok===false?1:.6} />`;
+    const dc=!last?ST.idle:(last.ok===false?ST.crit:ST.good);
+    const det=`${pass} pass · ${fail} fail${s&&s.last_fail?' · last: '+String(s.last_fail).slice(0,90):(last&&last.ok===false&&last.msg?' · last: '+String(last.msg).slice(0,90):'')}`;
+    rows.push(`<tr><td class=name>${dot(dc)} <span class=mono style="margin-left:6px">${esc(c)}</span></td>`+
+      `<td><span class="g ${fail?'bad':pass?'ok':'na'}">${fail?'✗':pass?'✓':'·'}</span></td><td class=det title="${esc(det)}">${esc(det)}</td><td class=strip>${svgS(strip)}</td></tr>`);}
+  $('board').innerHTML=rows.length?`<table class=board><tbody>${rows.join('')}</tbody></table>`:'<div class=empty>No workflows or checks in this run.</div>';}
 function renderEvents(){const ev=EVT.slice(-300).reverse();
   $('evn').textContent=EVT.length?EVT.length+' events':'';
-  $('evlog').innerHTML=ev.map(e=>{const c=e.ok===false||e.kind==='error'||e.kind==='state_loss'||e.kind==='brake'||(e.kind==='slow_request'&&!e.clientWait)?ST.crit:e.kind==='fault'||e.kind==='inject'||e.kind==='shed_burst'||e.kind==='slow_request'?ST.warn:'inherit';
-    return `<div><span class=sub>${fmtT(e.t)}</span> <span class=k>${esc(e.kind||'')}</span> <span style="color:${c}">${esc(e.name||'')} ${esc(e.msg||'')}</span></div>`;}).join('')||'<div class=sub>no events yet</div>';}
+  $('evlog').innerHTML=ev.map(e=>{const c=e.ok===false||e.kind==='error'||e.kind==='state_loss'||e.kind==='brake'||(e.kind==='slow_request'&&!e.clientWait)?ST.crit:e.kind==='fault'||e.kind==='inject'||e.kind==='shed_burst'||e.kind==='slow_request'?ST.warn:'';
+    return `<div title="${esc((e.name||'')+' '+(e.msg||''))}"><span class=tm>${fmtT(e.t)}</span><span class=k>${esc(e.kind||'')}</span><span style="${c?'color:'+c:''}">${esc(e.name||'')} <span class=mut>${esc(e.msg||'')}</span></span></div>`;}).join('')||'<div class=sub>No events yet.</div>';}
 function ingestSeries(r){const pts=(r&&(r.points||r.series))||(Array.isArray(r)?r:[]); for(const p of pts){if(p&&p.t>lastT){SER.push(p);lastT=p.t;}}
   if(SER.length>MAXPTS)SER=SER.slice(-MAXPTS);}
 function ingestEvents(r){const ev=(r&&r.events)||(Array.isArray(r)?r:[]); for(const e of ev){if(e&&e.t>=lastE){EVT.push(normEvent(e));}} if(ev.length)lastE=Math.max(lastE,...ev.map(e=>e.t||0))+0.001;
@@ -700,40 +750,41 @@ async function stopRun(){if(!SEL||!confirm('Stop this run? Cleanup runs either w
 
 // ---------------- history + compare ----------------
 async function loadRuns(){try{const r=await api('runs?limit=50'); RUNS=(r&&r.runs)||(Array.isArray(r)?r:[]);}catch(x){RUNS=null;} renderHist();}
-function renderHist(){if(RUNS===null){$('hist').innerHTML='<span class=sub>engine offline</span>';return;}
-  if(!RUNS.length){$('hist').innerHTML='<span class=sub>no runs yet</span>';return;}
-  $('hist').innerHTML=`<table><thead><tr><th></th><th>state</th><th>run</th><th>target</th><th>started</th><th>grades</th><th>checks</th><th>ops/s · shed</th></tr></thead><tbody>`+
+function renderHist(){if(RUNS===null){$('hist').innerHTML='<div class=empty>Engine offline.</div>';return;}
+  if(!RUNS.length){$('hist').innerHTML='<div class=empty>No runs yet.</div>';return;}
+  $('hist').innerHTML=`<table><thead><tr><th></th><th>State</th><th>Run</th><th>Target</th><th>Started</th><th>Grades</th><th class=n>Checks</th><th class=n>Ops/s · shed</th></tr></thead><tbody>`+
    RUNS.map(r=>{const s=r.summary||{}; const g=s.grades||{}; const ck=Object.values(s.checks||{}); const cp=ck.reduce((a,c)=>a+(c.pass|0),0), cf=ck.reduce((a,c)=>a+(c.fail|0),0);
-    return `<tr class="click ${r.id===SEL?'cur':''}" data-r="${esc(r.id)}" title="${esc(r.error||'')}"><td><input type=checkbox data-cmp="${esc(r.id)}" ${CMP.has(r.id)?'checked':''}></td>`+
-     `<td style="color:${stateColor(r.state,r.summary)};font-weight:700">${stateGlyph(r.state,r.summary)} ${esc(r.state)}</td><td><b>${esc(r.label||'')}</b><div class=sub>${esc(r.id)}</div></td>`+
-     `<td>${esc(r.target||'')}</td><td class=sub>${r.started?new Date(r.started*1000).toLocaleString():'—'}</td>`+
-     `<td>${Object.entries(g).map(([w,v])=>`<span class="g ${gradeCls(v)}">${esc(v)}${esc(w)}</span>`).join('')||'<span class=sub>—</span>'}</td>`+
-     `<td class=sub>${ck.length?`${cp} ✓ · <span style="color:${cf?ST.crit:'inherit'}">${cf} ✗</span>`:'—'}</td><td class=sub>${esc(s.achieved_ops_s??(s.load||{}).achieved_ops_s??'—')} · ${esc(s.shed_pct??(s.load||{}).shed_pct??'—')}%${nLoss(s.state_loss)?` · <b style="color:${ST.crit}">${nLoss(s.state_loss)} state loss</b>`:''}</td></tr>`;}).join('')+`</tbody></table>`;
+    return `<tr class="click ${r.id===SEL?'cur':''}" data-r="${esc(r.id)}" title="${esc(r.error||'')}"><td style="width:28px"><input type=checkbox data-cmp="${esc(r.id)}" ${CMP.has(r.id)?'checked':''}></td>`+
+     `<td style="white-space:nowrap">${dot(stateColor(r.state,r.summary))} <span style="margin-left:4px">${esc(stateLabel(r.state,r.summary))}</span></td><td>${esc(r.label||'')}<div class="sub mono">${esc(r.id)}</div></td>`+
+     `<td>${esc(r.target||'')}</td><td class=sub style="white-space:nowrap">${r.started?new Date(r.started*1000).toLocaleString([], {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):'—'}</td>`+
+     `<td><span style="display:inline-flex;gap:4px;flex-wrap:wrap">${Object.entries(g).map(([w,v])=>`<span class="g ${gradeCls(v)}" title="${esc(w)}">${esc(v)} ${esc(w)}</span>`).join('')||'<span class=sub>—</span>'}</span></td>`+
+     `<td class=n style="white-space:nowrap">${ck.length?`${cp} <span class=sub>pass</span> · <span style="${cf?'color:var(--bad)':''}">${cf}</span> <span class=sub>fail</span>`:'<span class=sub>—</span>'}</td><td class=n style="white-space:nowrap">${(()=>{const o=s.achieved_ops_s??(s.load||{}).achieved_ops_s,sh=s.shed_pct??(s.load||{}).shed_pct;return o==null&&sh==null?'<span class=sub>—</span>':`${esc(o??'—')} · ${esc(sh??'—')}%`;})()}${nLoss(s.state_loss)?`<div style="color:var(--bad);font-size:12px">${nLoss(s.state_loss)} state loss</div>`:''}</td></tr>`;}).join('')+`</tbody></table>`;
   document.querySelectorAll('#hist tr.click').forEach(tr=>tr.onclick=ev=>{if(ev.target&&ev.target.getAttribute&&ev.target.getAttribute('data-cmp'))return; select(tr.getAttribute('data-r'));});
   document.querySelectorAll('#hist [data-cmp]').forEach(cb=>cb.onchange=()=>{const id=cb.getAttribute('data-cmp'); if(cb.checked){CMP.add(id); if(CMP.size>2)CMP.delete([...CMP][0]);} else CMP.delete(id); $('cmp').disabled=CMP.size!==2; renderHist();});
   $('cmp').disabled=CMP.size!==2;}
-async function compare(){const [a,b]=[...CMP]; $('cmpout').innerHTML='<span class=sub>comparing…</span>';
+async function compare(){const [a,b]=[...CMP]; $('cmpout').innerHTML='<div class=sub style="margin-top:12px">Comparing…</div>';
   try{const r=await api(`compare?a=${encodeURIComponent(a)}&b=${encodeURIComponent(b)}`); const A=r.a||{}, B=r.b||{}; const sa=A.summary||A, sb=B.summary||B;
    const la=(RUNS||[]).find(x=>x.id===a)||{}, lb=(RUNS||[]).find(x=>x.id===b)||{};
    const wf=[...new Set(Object.keys(sa.grades||{}).concat(Object.keys(sb.grades||{})))].sort();
    const d=r.delta||{}; const num=v=>typeof v==='number'?(v>0?'+':'')+(+v).toFixed(2):'—';
    const val=(s,k)=>{const L=s.load||{}, P=s.peaks||{}; if(k in L)return L[k]; if(k==='host_cpu_peak')return P.host_cpu; if(k==='cp_loop_lag_ms_peak')return P.cp_loop_lag_ms; if(k==='state_loss')return nLoss(s.state_loss); return null;};
    const rows=[];
-   wf.forEach(w=>{const ga=(sa.grades||{})[w], gb=(sb.grades||{})[w]; rows.push(`<tr><td>${esc(w)}</td><td><span class="g ${gradeCls(ga)}">${esc(ga||'—')}</span></td><td><span class="g ${gradeCls(gb)}">${esc(gb||'—')}</span></td><td class=sub>${ga===gb?'same':'<b style="color:'+ST.warn+'">changed</b>'}</td></tr>`);});
+   wf.forEach(w=>{const ga=(sa.grades||{})[w], gb=(sb.grades||{})[w]; rows.push(`<tr><td>${esc(w)}</td><td><span class="g ${gradeCls(ga)}">${esc(ga||'—')}</span></td><td><span class="g ${gradeCls(gb)}">${esc(gb||'—')}</span></td><td class=n>${ga===gb?'<span class=sub>same</span>':'<span style="color:var(--warn)">changed</span>'}</td></tr>`);});
    for(const [k,v] of Object.entries(d)){ if(k==='grades')continue;
-     if(v&&typeof v==='object'&&!Array.isArray(v)){ for(const [op,dv] of Object.entries(v)) rows.push(`<tr><td>${esc(k)} · ${esc(op)}</td><td>${esc(((sa.load||{})[k]||{})[op]??'—')}</td><td>${esc(((sb.load||{})[k]||{})[op]??'—')}</td><td>${num(dv&&typeof dv==='object'?dv.delta:dv)}</td></tr>`);}
-     else rows.push(`<tr><td>${esc(k)}</td><td>${esc(v&&v.a!=null?v.a:(val(sa,k)??'—'))}</td><td>${esc(v&&v.b!=null?v.b:(val(sb,k)??'—'))}</td><td>${num(v&&typeof v==='object'?v.delta:v)}</td></tr>`);}
-   $('cmpout').innerHTML=`<table><thead><tr><th></th><th>${esc(la.label||a)}<div class=sub>${esc(a)}</div></th><th>${esc(lb.label||b)}<div class=sub>${esc(b)}</div></th><th>Δ (b − a)</th></tr></thead><tbody>${rows.join('')}</tbody></table>`;}
-  catch(x){$('cmpout').innerHTML=`<div class=err style="display:block">compare failed: ${esc(x.message)}</div>`;}}
+     if(v&&typeof v==='object'&&!Array.isArray(v)){ for(const [op,dv] of Object.entries(v)) rows.push(`<tr><td>${esc(k)} · ${esc(op)}</td><td>${esc(((sa.load||{})[k]||{})[op]??'—')}</td><td>${esc(((sb.load||{})[k]||{})[op]??'—')}</td><td class=n>${num(dv&&typeof dv==='object'?dv.delta:dv)}</td></tr>`);}
+     else rows.push(`<tr><td>${esc(k)}</td><td>${esc(v&&v.a!=null?v.a:(val(sa,k)??'—'))}</td><td>${esc(v&&v.b!=null?v.b:(val(sb,k)??'—'))}</td><td class=n>${num(v&&typeof v==='object'?v.delta:v)}</td></tr>`);}
+   $('cmpout').innerHTML=`<div class="card scroll" style="margin-top:12px"><table><thead><tr><th></th><th>${esc(la.label||a)}<div class="sub mono">${esc(a)}</div></th><th>${esc(lb.label||b)}<div class="sub mono">${esc(b)}</div></th><th class=n>Δ (b − a)</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;}
+  catch(x){$('cmpout').innerHTML=`<div class=err style="display:block">Compare failed: ${esc(x.message)}</div>`;}}
 
 // ---------------- boot ----------------
-async function loadCatalog(){try{CAT=await api('catalog'); $('eng').textContent=CAT.mock?'engine: MOCK data':'engine online'; $('eng').style.color=CAT.mock?ST.warn:ST.good;
+async function loadCatalog(){try{CAT=await api('catalog'); $('eng').innerHTML=`${dot(CAT.mock?ST.warn:ST.good)}Load Lab · ${CAT.mock?'mock engine':'engine online'}`;
    if(!spec.target){const t=(CAT.targets||[]).find(x=>!busyOf(x))||(CAT.targets||[])[0]; if(t)spec.target=t.id;}}
-  catch(x){CAT=null; $('eng').textContent='engine offline: '+x.message; $('eng').style.color=ST.crit;}
+  catch(x){CAT=null; $('eng').innerHTML=`${dot(ST.crit)}Load Lab · engine offline: ${esc(x.message)}`;}
   renderTargets(); renderGenPicker(); renderGens(); renderWfs(); renderChecks(); renderPresets(); renderStart();}
 async function tick(){await loadCatalog(); await loadRuns(); let s=null; try{s=localStorage.getItem('ll_sel')}catch(e){}
   let q=null; try{q=new URLSearchParams(location.search).get('run')}catch(e){}
   if(!SEL){const act=(RUNS||[]).find(r=>r.state==='running')||(RUNS||[]).find(r=>ACTIVE.includes(r.state)); SEL=q||(act&&act.id)||s||((RUNS||[])[0]||{}).id||null;} await refreshRun();}
+try{const qs=String(location.search||'').replace(/([?&])run=[^&]*&?/,'$1').replace(/[?&]$/,''); document.querySelectorAll('#nav a[data-h]').forEach(a=>a.setAttribute('href','/'+qs+a.getAttribute('data-h')));}catch(e){}
 $('start').onclick=startRun; $('stop').onclick=stopRun; $('cmp').onclick=compare; $('ckq').oninput=renderChecks;
 ['label','dur','reps','warm'].forEach(id=>$(id).oninput=renderStart);
 let n=0; setInterval(async()=>{n++; if(RUN&&ACTIVE.includes(RUN.state))await refreshRun(); if(n%3===0)await loadRuns(); if(n%8===0)await loadCatalog();},2000);
