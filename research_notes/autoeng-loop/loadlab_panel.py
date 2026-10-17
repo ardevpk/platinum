@@ -166,8 +166,10 @@ class _Mock:
         e = w + min(int(sp.get("duration_s", 300)), 240)
         if r["stopped"] and now >= r["stopped"]:
             return "stopped", q, w, min(e, r["stopped"])
-        if now < q:
+        if now < q - 2:
             return "queued", q, w, e
+        if now < q:
+            return "launching", q, w, e
         if now < w:
             return "warmup", q, w, e
         if now < e:
@@ -178,6 +180,7 @@ class _Mock:
 
     def _point(self, r, t):
         sp = r["spec"]
+        noh = sp.get("target") == "dev"  # the engine has no host SSH on Dev: host {} means "not measured"
         rng = random.Random(f"{r['id']}{int(t)}")
         intensity = sum(float(g.get("intensity", g.get("rate_x", 1.0))) for g in sp.get("load") or []) or 0.2
         wave = 1 + 0.35 * math.sin(t / 37.0)
@@ -189,12 +192,15 @@ class _Mock:
                      "disk_busy": round(min(1.0, 0.2 * intensity * wave), 3), "net_rx_mbs": round(60 * intensity * wave, 1),
                      "net_tx_mbs": round(18 * intensity, 1), "vms": 20 + int(10 * intensity)}
                  for i, h in enumerate(["195.154.103.233", "195.154.103.228"][: (2 if sp.get("target") == "lane" else 1)])}
+        if noh:
+            hosts = {}
         hot = cpu > 0.9
         victims = {}
         for w in sp.get("workflows") or []:
             bad = hot and rng.random() < (0.35 if w in ("W5", "W7") else 0.08)
             victims[w] = {"ok": not bad, "gap_ms": int(rng.uniform(80, 260) * (8 if bad else 1))}
-        return {"t": int(t), "load": {"ops_s": round(sum(by.values()), 2), "by_op": by,
+        st = self._phase(r, t)[0]
+        return {"t": int(t), "phase": st, "host_access": not noh, "load": {"ops_s": round(sum(by.values()), 2), "by_op": by,
                                       "p50_ms": {"exec": int(9 + 6 * cpu), "start": int(380 + 400 * cpu), "create": int(900 + 700 * cpu)},
                                       "p99_ms": {"exec": int(30 + 300 * cpu ** 3), "start": int(900 + 2500 * cpu ** 3), "create": int(1800 + 3000 * cpu ** 3)},
                                       "shed_s": {"429": round(max(0.0, 0.4 * intensity - 0.3), 2), "503": round(1.5 if hot else 0.0, 2)},
@@ -208,9 +214,13 @@ class _Mock:
         if not r:
             return None
         st, q, w, e = self._phase(r)
+        noh = r["spec"].get("target") == "dev"
         out = {"id": rid, "label": r["spec"].get("label") or "", "target": r["spec"].get("target"), "spec": r["spec"],
-               "state": st, "created": r["created"], "started": q, "running_since": w if st not in ("queued", "warmup") else None,
-               "ended": e if st in ("done", "stopped") else None, "holder": None}
+               "state": st, "phase": ("load" if st == "warmup" else None), "created": r["created"], "started": q,
+               "running_since": w if st not in ("queued", "launching", "warmup") else None,
+               "ended": e if st in ("done", "stopped") else None, "holder": None, "host_access": not noh,
+               "hosts": [] if noh else ["195.154.103.233", "195.154.103.228"][: (2 if r["spec"].get("target") == "lane" else 1)],
+               "host_note": "no host access: Dev hosts are not reachable from the bench CP (CP-side metrics only)" if noh else None}
         if st in ("done", "stopped"):
             out["summary"] = self.summary(r, q, e)
         return out
@@ -225,10 +235,26 @@ class _Mock:
                 why[w] = [f"gap {bad[0]['victims'][w]['gap_ms']} ms at {time.strftime('%H:%M:%S', time.gmtime(bad[0]['t']))} (host cpu {max(h['cpu'] for h in bad[0]['host'].values()):.2f})"]
         checks = {c: {"pass": len(pts) // 15, "fail": 1 if c == "lifecycle.create_exec_delete" else 0} for c in r["spec"].get("checks") or []}
         ops = [p["load"]["ops_s"] for p in pts] or [0]
+        noh = r["spec"].get("target") == "dev"
+        hosts = {}
+        for p in pts:
+            for h, v in p["host"].items():
+                m = hosts.setdefault(h, {"cpu": 0, "mem_used": 0, "iowait": 0, "disk_busy": 0, "vms": 0})
+                for k in m:
+                    m[k] = max(m[k], v.get(k) or 0)
+        p50 = {o: int(min(p["load"]["p50_ms"].get(o, 9e9) for p in pts)) for o in ("exec", "start", "create")} if pts else {}
+        p99 = {o: int(max(p["load"]["p99_ms"].get(o, 0) for p in pts)) for o in ("exec", "start", "create")} if pts else {}
+        slow = [{"t": int(start) + 40, "op": "create", "code": 201, "ms": 7420, "attempt_ms": 1910, "client_wait": True},
+                {"t": int(start) + 90, "op": "get", "code": 200, "ms": 11499, "attempt_ms": 11499, "client_wait": False}]
         return {"grades": grades, "why": why, "checks": checks,
-                "load": {"achieved_ops_s": round(sum(ops) / len(ops), 1), "shed_pct": 2.7, "err_pct": 0.0},
-                "peaks": {"host_cpu": max((max(h["cpu"] for h in p["host"].values()) for p in pts), default=0),
-                          "cp_loop_lag_ms": max((p["cp"]["loop_lag_ms"] for p in pts), default=0)},
+                "load": {"achieved_ops_s": round(sum(ops) / len(ops), 1), "shed_pct": 2.7, "err_pct": 0.0,
+                         "p50_ms": p50, "p99_ms": p99, "max_ms": {o: v * 2 for o, v in p99.items()},
+                         "n": {o: 40 * len(pts) // 60 + 1 for o in p50}, "slow": slow},
+                "peaks": {"host_cpu": None if noh else max((h["cpu"] for h in hosts.values()), default=0),
+                          "cp_loop_lag_ms": max((p["cp"]["loop_lag_ms"] for p in pts), default=0),
+                          "hosts": hosts, "window": "whole run"},
+                "host_access": not noh,
+                "host_note": "no host access: Dev hosts are not reachable from the bench CP (CP-side metrics only)" if noh else None,
                 "state_loss": [], "leaked": 0}
 
     def series(self, rid, since):
@@ -260,6 +286,12 @@ class _Mock:
                     ev.append({"t": t, "type": "workflow", "row": wf, "rep": 1 + (t // 36) % 3, "status": "pass"})
             if t % 60 == 0 and len(r["spec"].get("load") or []) > 1:
                 ev.append({"t": t, "type": "shed_burst", "sheds_s": 7, "codes": [503]})
+            if t % 84 == 0:
+                ev.append({"t": t, "type": "slow_request", "source": "load", "op": "create", "code": 201, "ms": 7420,
+                           "attempt_ms": 1910, "backoff_ms": 5400, "started": t - 7.4})
+            if t % 96 == 0:
+                ev.append({"t": t, "type": "slow_request", "source": "victim", "op": "get", "code": 200, "ms": 11499,
+                           "attempt_ms": 11499, "backoff_ms": 0, "started": t - 11.5})
         if st in ("done", "stopped"):
             ev.append({"t": int(e), "type": "phase", "state": st})
         return {"events": [x for x in ev if x["t"] > (since or 0)]}
@@ -275,7 +307,14 @@ class _Mock:
                 if spec.get("target") not in ("twin", "lane", "dev"):
                     return _err(400, "unknown target")
                 return 201, json.dumps({**self.start(spec), "warnings": [], "spec": spec}).encode()
-            runs = [self.detail(k) for k in sorted(self.runs, reverse=True)[: int(q.get("limit", 50))]]
+            runs = []
+            for k in sorted(self.runs, reverse=True)[: int(q.get("limit", 50))]:
+                d = self.detail(k)
+                full = d.get("summary")
+                short = None if not full else {"grades": full["grades"], "shed_pct": full["load"]["shed_pct"], "err_pct": full["load"]["err_pct"],
+                                               "achieved_ops_s": full["load"]["achieved_ops_s"], "state_loss": len(full["state_loss"]),
+                                               "leaked": full["leaked"], "checks": {c: {"pass": v["pass"], "fail": v["fail"]} for c, v in full["checks"].items()}}
+                runs.append({k2: d.get(k2) for k2 in ("id", "label", "target", "state", "created", "started", "ended", "error")} | {"summary": short})
             return 200, json.dumps({"runs": runs}).encode()
         if len(parts) >= 2 and parts[0] == "runs":
             rid = parts[1]
@@ -442,10 +481,12 @@ function normEvent(e){const k=e.kind||e.type||''; const o=Object.assign({},e,{ki
   if(!o.msg) o.msg=e.message||e.detail||e.why||(k==='phase'?[e.state,e.phase,e.holder].filter(Boolean).join(' · '):'')||
     (k==='generator'?[st,e.errors?JSON.stringify(e.errors):'',e.why].filter(Boolean).join(' '):'')||
     (k==='shed_burst'?`${e.sheds_s}/s shed (${(e.codes||[]).join(',')})`:'')||(k==='workflow'?`${st||''}${e.rep?' rep '+e.rep:''}`:'')||
-    (k==='check'?`${st||''}${e.wall_ms?' · '+e.wall_ms+' ms':''}`:'')||(k==='note'?(e.warnings||[]).join('; '):'')||st||'';
+    (k==='check'?`${st||''}${e.wall_ms?' · '+e.wall_ms+' ms':''}`:'')||(k==='note'?(e.warnings||[]).join('; '):'')||
+    (k==='slow_request'?`${e.source||''} ${e.op||''} → ${e.code??'?'} in ${Math.round(e.ms||0)} ms (last attempt ${Math.round(e.attempt_ms||0)} ms${e.backoff_ms?', client back-off '+Math.round(e.backoff_ms)+' ms':''})`:'')||st||'';
+  if(k==='slow_request'){o.name=e.op||''; o.clientWait=(e.backoff_ms||0)>(e.ms||0)/2;}
   return o;}
 function stateColor(st,sum){if(st==='done')return (sum&&(nLoss(sum.state_loss)>0||Object.values(sum.grades||{}).includes('✗')))?ST.crit:ST.good;
-  if(st==='failed')return ST.crit; if(st==='stopped')return ST.idle; if(st==='waiting'||st==='queued')return ST.warn; return ST.run;}
+  if(st==='failed')return ST.crit; if(st==='stopped')return ST.idle; if(st==='waiting'||st==='queued'||st==='launching')return ST.warn; return ST.run;}
 function stateGlyph(st,sum){const c=stateColor(st,sum);return c===ST.good?'✓':c===ST.crit?'✗':c===ST.warn?'…':'▶';}
 
 // ---------------- builder ----------------
@@ -576,29 +617,47 @@ function renderLive(){
   try{if(history&&history.replaceState)history.replaceState(null,'','/loadlab?run='+encodeURIComponent(RUN.id));}catch(e){}
   const gens=(sp.load||[]).map(g=>`<span class=badge>${esc(g.gen)} ${g.rate_x!=null?g.rate_x+'×':(+g.intensity).toFixed(1)}</span>`).join(' ');
   let h=`<div class=big><span class=state style="color:${col}">${stateGlyph(st,sum)} ${esc(String(st||'').toUpperCase())}</span>`+
-    `<span><b>${esc(RUN.label||sp.label||RUN.id)}</b><div class=sub>${esc(RUN.id)} · ${esc(RUN.target||sp.target)} · ${gens||'no load'}${(RUN.holder||RUN.lock_holder)?' · waiting for '+esc(RUN.holder||RUN.lock_holder):''}${RUN.phase?' · '+esc(RUN.phase):''}</div></span>`+
+    `<span><b>${esc(RUN.label||sp.label||RUN.id)}</b><div class=sub>${esc(RUN.id)} · ${esc(RUN.target||sp.target)} · ${gens||'no load'}${(RUN.holder||RUN.lock_holder)?' · waiting for '+esc(RUN.holder||RUN.lock_holder):''}${RUN.phase?' · phase '+esc(RUN.phase):''}${st==='launching'?' · handing to systemd':''}</div></span>`+
     `<span class=prog title="${dur(el)} / ${dur(planned)}"><i style="width:${Math.min(100,planned?100*el/planned:0).toFixed(1)}%;background:${col}"></i></span><span class=sub>${dur(el)} / ${dur(planned)}</span></div>`;
   if(RUN.error)h+=`<div class=err style="display:block">${esc(RUN.error)}</div>`;
   if(sum){const g=sum.grades||{}; h+=`<div style="margin-top:8px" class=row>`+Object.entries(g).map(([w,v])=>`<span class="g ${gradeCls(v)}" title="${esc((sum.why||{})[w]||'')}">${esc(v)} ${esc(w)}</span>`).join('')+
-    `<span class=sub>state loss <b style="color:${nLoss(sum.state_loss)?ST.crit:'inherit'}" title="${esc(Array.isArray(sum.state_loss)?sum.state_loss.join('\n'):'')}">${nLoss(sum.state_loss)}</b> · leaked ${nLoss(sum.leaked)} · ops/s ${esc((sum.load||{}).achieved_ops_s??'—')} · shed ${esc((sum.load||{}).shed_pct??'—')}% · err ${esc((sum.load||{}).err_pct??'—')}% · peak host cpu ${sum.peaks&&sum.peaks.host_cpu!=null?Math.round(100*sum.peaks.host_cpu)+'%':'—'}</span></div>`;}
+    `<span class=sub>state loss <b style="color:${nLoss(sum.state_loss)?ST.crit:'inherit'}" title="${esc(Array.isArray(sum.state_loss)?sum.state_loss.join('\n'):'')}">${nLoss(sum.state_loss)}</b> · leaked ${nLoss(sum.leaked)} · ops/s ${esc((sum.load||{}).achieved_ops_s??'—')} · shed ${esc((sum.load||{}).shed_pct??'—')}% · err ${esc((sum.load||{}).err_pct??'—')}% · peak host cpu ${sum.peaks&&sum.peaks.host_cpu!=null?Math.round(100*sum.peaks.host_cpu)+'%':(sum.host_access===false?'not measured':'—')}</span></div>`;}
+  if(sum&&sum.load&&(sum.load.n||sum.load.p99_ms)){const L=sum.load; const ops2=Object.keys(L.n||L.p99_ms||{}).sort((a,b)=>((L.n||{})[b]||0)-((L.n||{})[a]||0));
+    const slow=L.slow||[]; const pk=(sum.peaks||{}); const ph=pk.hosts||{};
+    h+=`<div class=charts style="margin-top:10px"><div class=ch><div class=t><span>requests over the running window</span><span class=sub>successful only · ms</span></div>`+
+      `<table><thead><tr><th>op</th><th>n</th><th>p50</th><th>p99</th><th>max</th></tr></thead><tbody>`+ops2.map(o=>`<tr><td>${esc(o)}</td><td>${esc((L.n||{})[o]??'—')}</td><td>${esc((L.p50_ms||{})[o]??'—')}</td><td>${esc((L.p99_ms||{})[o]??'—')}</td><td>${esc((L.max_ms||{})[o]??'—')}</td></tr>`).join('')+`</tbody></table></div>`+
+      `<div class=ch><div class=t><span>slow requests (≥ 5 s)</span><span class=sub>${slow.length?slow.length+' shown':'none'}</span></div>`+
+      (slow.length?`<table><thead><tr><th>when</th><th>op</th><th>code</th><th>total</th><th>last attempt</th><th>what it was</th></tr></thead><tbody>`+slow.map(x=>`<tr><td class=sub>${fmtT(x.t)}</td><td>${esc(x.op)}</td><td>${esc(x.code)}</td><td><b>${Math.round(x.ms||0)}</b></td><td>${Math.round(x.attempt_ms||0)}</td>`+
+        `<td>${x.client_wait?`<span class="g mid" title="most of the time was the client's 429/503 back-off">client back-off</span>`:`<span class="g bad" title="one slow response from the platform">slow response</span>`}</td></tr>`).join('')+`</tbody></table>`:'<div class=sub style="padding:8px">no request took 5 s or more</div>')+`</div>`+
+      `<div class=ch><div class=t><span>peaks</span><span class=sub>${esc(pk.window||'')}</span></div>`+
+      (Object.keys(ph).length?`<table><thead><tr><th>host</th><th>cpu</th><th>memory</th><th>iowait</th><th>disk busy</th><th>vms</th></tr></thead><tbody>`+Object.entries(ph).map(([hh,v])=>{const pc=x=>x==null?'—':Math.round(100*x)+'%'; return `<tr><td>${esc(hh)}</td><td style="color:${(v.cpu||0)>=.9?ST.crit:'inherit'}">${pc(v.cpu)}</td><td>${pc(v.mem_used)}</td><td>${pc(v.iowait)}</td><td>${pc(v.disk_busy)}</td><td>${esc(v.vms??'—')}</td></tr>`;}).join('')+`</tbody></table>`:
+        `<div class=sub style="padding:8px;color:${sum.host_access===false?ST.warn:'inherit'}">${esc(sum.host_access===false?(sum.host_note||'no host access on this target'):'no host peaks recorded')}</div>`)+
+      `<div class=sub style="padding:4px 6px">CP event-loop lag peak ${esc(pk.cp_loop_lag_ms??'—')} ms</div></div></div>`;}
   h+=`<div class=charts style="margin-top:10px"><div class=ch id=c_load></div><div class=ch id=c_shed></div><div class=ch id=c_lat></div><div id=c_hosts></div><div class=ch id=c_net></div><div class=ch id=c_lag></div><div class=ch id=c_db></div></div>`;
   h+=`<div class=charts style="margin-top:10px"><div class=ch><div class=t><span>workflows & checks under load</span><span class=sub>dot = now · strip = run timeline</span></div><div id=board></div></div>`+
      `<div class=ch><div class=t><span>events</span><span class=sub id=evn></span></div><div class=ev id=evlog></div></div></div>`;
   $('live').innerHTML=h;
   const marks=[]; const lon=RUN.running_since||RUN.warmup_until; if(lon)marks.push({t:lon,label:'load on'});
   EVT.filter(e=>e.kind==='fault'||e.kind==='inject').forEach(e=>marks.push({t:e.t,label:e.name||'fault'}));
-  const ops=keysOf(p=>p.load.by_op);
-  drawChart('c_load',{title:'load — ops/s by op',unit:'ops/s',t0,t1,marks,series:[{name:'total',color:'#c3ccd8',dash:1,pts:seriesOf(p=>p.load.ops_s)}].concat(ops.map(o=>({name:o,color:colorFor('op:'+o),pts:seriesOf(p=>p.load.by_op[o])})))});
+  const vol={}; for(const p of SER)for(const [o,v] of Object.entries((p.load&&p.load.by_op)||{}))vol[o]=(vol[o]||0)+(+v||0);
+  const byVol=Object.keys(vol).sort((a,b)=>vol[b]-vol[a]); const top=byVol.slice(0,7), rest=byVol.slice(7);
+  const oser=top.map(o=>({name:o,color:colorFor('op:'+o),pts:seriesOf(p=>p.load.by_op[o])}));
+  if(rest.length)oser.push({name:'other ('+rest.length+')',color:'#7d8796',pts:seriesOf(p=>rest.reduce((a,o)=>a+(+(p.load.by_op||{})[o]||0),0))});
+  drawChart('c_load',{title:'load — ops/s by op',unit:'ops/s',t0,t1,marks,series:[{name:'total',color:'#c3ccd8',dash:1,pts:seriesOf(p=>p.load.ops_s)}].concat(oser)});
   const sheds=keysOf(p=>p.load.shed_s);
   drawChart('c_shed',{title:'refusals & errors',unit:'per s',t0,t1,marks,series:sheds.map(k=>({name:'shed '+k,color:colorFor('shed:'+k),pts:seriesOf(p=>p.load.shed_s[k])})).concat([{name:'errors',color:ST.crit,pts:seriesOf(p=>p.load.err_s)}])});
-  const lops=keysOf(p=>Object.assign({},p.load.p99_ms,p.load.p50_ms));
-  drawChart('c_lat',{title:'latency — p99 (solid) / p50 (dashed)',unit:'ms, log',log:1,t0,t1,marks,series:lops.flatMap(o=>[{name:o+' p99',color:colorFor('op:'+o),pts:seriesOf(p=>p.load.p99_ms[o])},{name:o+' p50',color:colorFor('op:'+o),dash:1,pts:seriesOf(p=>p.load.p50_ms[o])}])});
-  const hosts=keysOf(p=>p.host);
-  $('c_hosts').innerHTML=hosts.map((hh,i)=>`<div class=ch id=c_h${i} style="margin-bottom:10px"></div>`).join('')||'<div class=ch><div class=sub>no host telemetry yet</div></div>';
+  const lk=keysOf(p=>Object.assign({},p.load.p99_ms,p.load.p50_ms)); const lops=lk.sort((a,b)=>(vol[b]||0)-(vol[a]||0)).slice(0,4);
+  drawChart('c_lat',{title:'latency — p99 (solid) / p50 (dashed), busiest ops',unit:'ms, log · trailing 10 s',log:1,t0,t1,marks,series:lops.flatMap(o=>[{name:o+' p99',color:colorFor('op:'+o),pts:seriesOf(p=>p.load.p99_ms[o])},{name:o+' p50',color:colorFor('op:'+o),dash:1,pts:seriesOf(p=>p.load.p50_ms[o])}])});
+  const lastP=SER[SER.length-1]||{}; const noHost=RUN.host_access===false||(sum&&sum.host_access===false)||lastP.host_access===false;
+  const hnote=RUN.host_note||(sum&&sum.host_note)||'no host access on this target';
+  const hosts=noHost?[]:keysOf(p=>p.host);
+  $('c_hosts').innerHTML=noHost?`<div class=ch><div class=t><span>hosts</span><span class=sub>not measured</span></div><div class=empty style="padding:14px;color:${ST.warn}">${esc(hnote)}</div><div class=sub style="padding:0 6px 8px">host charts are hidden on purpose: an empty host here means "not measured", never "idle"</div></div>`:
+    (hosts.map((hh,i)=>`<div class=ch id=c_h${i} style="margin-bottom:10px"></div>`).join('')||'<div class=ch><div class=sub>no host telemetry yet</div></div>');
   const HM=[['cpu','cpu'],['mem_used','memory'],['iowait','iowait'],['disk_busy','disk busy']];
   hosts.forEach((hh,i)=>drawChart('c_h'+i,{title:'host '+hh,unit:'% · vms '+((SER.length&&SER[SER.length-1].host[hh]||{}).vms??'—'),pct:1,max:1,t0,t1,marks,
     series:HM.map(([k,n])=>({name:n,color:colorFor('hm:'+k),pts:seriesOf(p=>p.host[hh][k])}))}));
-  drawChart('c_net',{title:'network',unit:'MB/s',t0,t1,series:hosts.flatMap(hh=>[{name:hh+' rx',color:colorFor('net:'+hh),pts:seriesOf(p=>p.host[hh].net_rx_mbs)},{name:hh+' tx',color:colorFor('net:'+hh),dash:1,pts:seriesOf(p=>p.host[hh].net_tx_mbs)}])});
+  if(noHost){const el=$('c_net'); if(el)el.innerHTML=`<div class=t><span>network</span><span class=sub>MB/s</span></div><div class=empty style="padding:14px">not measured: ${esc(hnote)}</div>`;}
+  else drawChart('c_net',{title:'network',unit:'MB/s',t0,t1,series:hosts.flatMap(hh=>[{name:hh+' rx',color:colorFor('net:'+hh),pts:seriesOf(p=>p.host[hh].net_rx_mbs)},{name:hh+' tx',color:colorFor('net:'+hh),dash:1,pts:seriesOf(p=>p.host[hh].net_tx_mbs)}])});
   drawChart('c_lag',{title:'CP event-loop lag',unit:'ms',t0,t1,marks,series:[{name:'loop lag',color:colorFor('cp:lag'),pts:seriesOf(p=>p.cp.loop_lag_ms)}]});
   drawChart('c_db',{title:'CP DB connections',unit:'conns',t0,t1,series:[{name:'db conns',color:colorFor('cp:db'),pts:seriesOf(p=>p.cp.db_conns)}]});
   renderBoard(t0,t1); renderEvents();}
@@ -624,7 +683,7 @@ function renderBoard(t0,t1){const sp=(RUN&&RUN.spec)||{}; const sum=RUN&&RUN.sum
   $('board').innerHTML=rows.length?`<table class=board><tbody>${rows.join('')}</tbody></table>`:'<div class=sub>no workflows or checks in this run</div>';}
 function renderEvents(){const ev=EVT.slice(-300).reverse();
   $('evn').textContent=EVT.length?EVT.length+' events':'';
-  $('evlog').innerHTML=ev.map(e=>{const c=e.ok===false||e.kind==='error'||e.kind==='state_loss'||e.kind==='brake'?ST.crit:e.kind==='fault'||e.kind==='inject'||e.kind==='shed_burst'?ST.warn:'inherit';
+  $('evlog').innerHTML=ev.map(e=>{const c=e.ok===false||e.kind==='error'||e.kind==='state_loss'||e.kind==='brake'||(e.kind==='slow_request'&&!e.clientWait)?ST.crit:e.kind==='fault'||e.kind==='inject'||e.kind==='shed_burst'||e.kind==='slow_request'?ST.warn:'inherit';
     return `<div><span class=sub>${fmtT(e.t)}</span> <span class=k>${esc(e.kind||'')}</span> <span style="color:${c}">${esc(e.name||'')} ${esc(e.msg||'')}</span></div>`;}).join('')||'<div class=sub>no events yet</div>';}
 function ingestSeries(r){const pts=(r&&(r.points||r.series))||(Array.isArray(r)?r:[]); for(const p of pts){if(p&&p.t>lastT){SER.push(p);lastT=p.t;}}
   if(SER.length>MAXPTS)SER=SER.slice(-MAXPTS);}
@@ -649,7 +708,7 @@ function renderHist(){if(RUNS===null){$('hist').innerHTML='<span class=sub>engin
      `<td style="color:${stateColor(r.state,r.summary)};font-weight:700">${stateGlyph(r.state,r.summary)} ${esc(r.state)}</td><td><b>${esc(r.label||'')}</b><div class=sub>${esc(r.id)}</div></td>`+
      `<td>${esc(r.target||'')}</td><td class=sub>${r.started?new Date(r.started*1000).toLocaleString():'—'}</td>`+
      `<td>${Object.entries(g).map(([w,v])=>`<span class="g ${gradeCls(v)}">${esc(v)}${esc(w)}</span>`).join('')||'<span class=sub>—</span>'}</td>`+
-     `<td class=sub>${ck.length?`${cp} ✓ · <span style="color:${cf?ST.crit:'inherit'}">${cf} ✗</span>`:'—'}</td><td class=sub>${esc((s.load||{}).achieved_ops_s??'—')} · ${esc((s.load||{}).shed_pct??'—')}%</td></tr>`;}).join('')+`</tbody></table>`;
+     `<td class=sub>${ck.length?`${cp} ✓ · <span style="color:${cf?ST.crit:'inherit'}">${cf} ✗</span>`:'—'}</td><td class=sub>${esc(s.achieved_ops_s??(s.load||{}).achieved_ops_s??'—')} · ${esc(s.shed_pct??(s.load||{}).shed_pct??'—')}%${nLoss(s.state_loss)?` · <b style="color:${ST.crit}">${nLoss(s.state_loss)} state loss</b>`:''}</td></tr>`;}).join('')+`</tbody></table>`;
   document.querySelectorAll('#hist tr.click').forEach(tr=>tr.onclick=ev=>{if(ev.target&&ev.target.getAttribute&&ev.target.getAttribute('data-cmp'))return; select(tr.getAttribute('data-r'));});
   document.querySelectorAll('#hist [data-cmp]').forEach(cb=>cb.onchange=()=>{const id=cb.getAttribute('data-cmp'); if(cb.checked){CMP.add(id); if(CMP.size>2)CMP.delete([...CMP][0]);} else CMP.delete(id); $('cmp').disabled=CMP.size!==2; renderHist();});
   $('cmp').disabled=CMP.size!==2;}

@@ -6,9 +6,11 @@ spec = {"target": "lane", "duration_s": 120, "warmup_s": 10, "label": "fixture m
         "load": [{"gen": "C2", "intensity": 1.0}, {"gen": "mix", "rate_x": 2.0}], "workflows": ["W1", "W5", "W7"], "checks": ["exec.rtt"]}
 done = m.start(dict(spec, label="finished fixture"))["id"]; m.runs[done]["created"] = time.time() - 400
 live = m.start(spec)["id"]; m.runs[live]["created"] = time.time() - 40
-routes = {"catalog": m.catalog(), "runs": {"runs": [m.detail(live), m.detail(done)]}}
-for rid in (live, done):
+dev = m.start(dict(spec, target="dev", label="dev fixture (no host access)", load=[{"gen": "C1", "intensity": 0.5}, {"gen": "mix", "rate_x": 0.5}]))["id"]
+m.runs[dev]["created"] = time.time() - 400
+routes = {"catalog": m.catalog(), "runs": json.loads(m.handle("GET", "runs", "limit=50", None)[1])}
+for rid in (live, done, dev):
     routes[f"runs/{rid}"] = m.detail(rid)
     routes[f"runs/{rid}/series"] = m.series(rid, 0)
     routes[f"runs/{rid}/events"] = m.events(rid, 0)
-json.dump({"routes": routes, "check_runs": [live, done]}, open(sys.argv[1], "w"))
+json.dump({"routes": routes, "check_runs": [live, done, dev]}, open(sys.argv[1], "w"))
