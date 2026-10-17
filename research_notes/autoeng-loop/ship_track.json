@@ -445,5 +445,9 @@
  "1651": {
   "gate": "release",
   "evidence": "correctness: agent restart no longer orphans in-flight claims (prod: create orphaned at 2026-10-17 00:17 canary roll); twin NEUTRAL +57.9%, no gates after capacity-shed rescore"
+ },
+ "1654": {
+  "gate": "release",
+  "evidence": "safety: placement refuses before pt-vms.slice throttles (vmSliceMemPct >= overcommit.vm_slice_refuse_pct 95, fails open); giga L14 latent SEVERITY-2; twin NEUTRAL +58.4%, no gates"
  }
 }
