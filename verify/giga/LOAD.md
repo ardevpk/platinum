@@ -160,7 +160,14 @@ Each scenario lists:
 
 - **Results:**
   - Dev smoke 2026-10-16 (4 boxes, local only, `GIGA_LOAD_SMOKE=1`): PASS, TTFC ~1.1 s, 0 state losses.
-  - Twin: queued behind the release gates (`storm-plan` on the bench CP).
+  - **twin** (`bench`, 1 host × 8 CPUs, 24 × 1c/1 GB boxes, 256 MB dirty RAM each), run `20261017T140938-f99e85`: **PASS**.
+    - **Local:** 24/24 running on the first try. TTFC p50 339 ms, p99 908 ms. Last box running 5.7 s after the first `/start`.
+    - **Remote** (published, local copy evicted): 24/24. TTFC p50 915 ms, p99 1,235 ms (solo remote 794 ms). Host fetch p50 541 ms.
+    - 0 state losses; host CPU peak 86%. The solo first resume after create is slower (p50 1,056 ms) than storm resumes.
+  - **lane** (`lane`, 2 hosts × 8 CPUs, 36 boxes), run `20261017T124145-3d5e95`, local: **FAIL**.
+    - **Started (22):** p50 900 ms, p99 1,259 ms, against 294 ms solo; 0 state losses.
+    - **Refused (14):** `503 host saturated` (`capacity`, `cpu_saturated`). Host CPU peaked at 98%, and they were still refused after ~22 s of client retries.
+    - Same mechanism as prod's `/start` 503s (giga-findings.md). That run predates the shed-aware harness; reruns retry sheds up to 120 s.
 
 **L6 `load.stop_storm`, snapshot upload storm** (built, `checks_load_storms.py`; opt-in `GIGA_LOAD=1`)
 - **Why:**
