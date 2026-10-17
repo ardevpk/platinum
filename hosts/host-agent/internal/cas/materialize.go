@@ -687,10 +687,17 @@ func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, 
 			case herr == nil:
 				log.Printf("[cas] template=%s manifest changed (etag %q → %q) — re-materializing",
 					templateID, cachedEtag, curEtag)
-				if expectedManifestSHA == "" {
-					_ = os.Remove(rootfsPath)
-					_ = os.Remove(sidecarPath)
-				} else {
+				// Nothing is deleted here. This check runs OUTSIDE the per-path
+				// singleflight below, so what it saw can be stale by the time it
+				// acts: a concurrent caller may have published a fresh rootfs (and
+				// its sidecar) between this caller's stat and its HEAD. Deleting
+				// then removed the file the other caller's create was about to
+				// boot from — both creates of a just-built template failed with
+				// "rootfs missing on this host (not built here)" on the build host
+				// itself (giga, dev 2026-10-16). doMaterialize publishes with an
+				// atomic rename over the old bytes, so the stale copy never needs
+				// removing first; the sidecar is rewritten after the rename.
+				if expectedManifestSHA != "" {
 					// Descriptor-pinned restores validate the remote manifest before
 					// creating their replacement. Preserve the last complete local
 					// generation until that proof succeeds.
@@ -716,9 +723,9 @@ func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, 
 			// truncated file. Remove and re-materialize.
 			log.Printf("[cas] template=%s rootfs at %s has wrong size (%d, want %d) — re-materializing",
 				templateID, rootfsPath, fi.Size(), expectedSize)
-			_ = os.Remove(rootfsPath)
-			_ = os.Remove(sidecarPath)
-			_ = os.Remove(manifestSHAPath)
+			// Not deleted here either (see the manifest-changed case): the atomic
+			// rename in doMaterialize replaces it, and a concurrent caller may
+			// already be publishing the right bytes at this path.
 		}
 	}
 
