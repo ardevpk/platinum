@@ -4,6 +4,7 @@ One entry per bug: the check that fails because of it, a repro, the evidence, an
 A failing check stays in the catalog until the bug is fixed.
 
 ## network: dev's global pt-base boots every microVM with eth0 DOWN (2026-10-16, dev)
+- **FIX (Dev, 2026-10-16 14:33Z, no PR):** the stale global `pt-base` row (`tpl_01KTRDPDN5ZDHTP81D2M2WQTPZ`, built 2026-06-10, pre-rename pt-init) was renamed to `pt-base__stale_20260610`; state stays `ready` because pinned and archived boxes still use it. Dev's `pt-base` now resolves the way prod's does (prod has no `pt-base` row): a per-org default-image build with the current pt-init. `network.target_template_guest_network` and `network.egress_https_and_dns` PASS on dev. Rollback: `UPDATE templates SET name='pt-base' WHERE id='tpl_01KTRDPDN5ZDHTP81D2M2WQTPZ'`. I rejected having the host also write `dnah_ip=`: prod has 1 pre-rename template, unused, with 0 live sandboxes, and old templates also miss `/etc/pt-env`.
 
 - **Checks:** every network check on `--target dev`: `network.egress_https_and_dns`, `network.expose_public_reachable_and_unexpose`, and all `checks_deep_network.py` checks that touch the edge or egress.
 - **Repro:** create from `pt-base` on dev, then exec `cat /sys/class/net/eth0/operstate; ip addr show eth0`. The answer is `down` with no address and 0 packets, on both dev hosts. A preview URL gets `502 upstream unreachable: Failed to connect`, and the guest cannot resolve example.com.
@@ -17,6 +18,8 @@ A failing check stays in the catalog until the bug is fixed.
 
 ## network: DELETE /v1/sandboxes/:id/expose/:port never validates :port (2026-10-16, dev)
 
+- **FIX:** PR #1618 (parsePortParam 1..65535 → 400 before the row is touched). All four PRs are merged into gh/bench/main e58cfa11c.
+
 - **Check:** `network.port_param_validation`.
 - **Repro and evidence:**
   - `DELETE /v1/sandboxes/$ID/expose/abc` returns `500 {"error":"invalid input syntax for type integer: \"NaN\"","code":"internal"}`.
@@ -26,13 +29,17 @@ A failing check stays in the catalog until the bug is fixed.
 
 ## volume: an oversize single write answers 502, not 413, to a client that sends its whole body (2026-10-16, dev)
 
+- **FIX:** PR #1624 (drainBeforeRefusal: unread body discarded, bounded, before any 4xx/5xx; also sandbox PUT /files). All four PRs are merged into gh/bench/main e58cfa11c.
+
 - **Check:** `volume.deep.single_write_cap_413` (`verify/giga/checks_deep_volumes.py`).
-- **Repro:** Python `urllib` `PUT /v1/volumes/$V/files/content?path=/x` with a 64 MiB + 1 byte body answers `502` (Cloudflare's page, no JSON), 2 runs of 2. The same request from curl answers `413 {"code":"payload_too_large","max_bytes":67108864}` in 0.18 s, with and without `Expect: 100-continue`. Exactly 64 MiB answers 201.
+- **Repro:** Python `urllib` `PUT /v1/volumes/$V/files/content?path=/x` with a 64 MiB + 1 byte body answered `502` (Cloudflare's page, no JSON) in 2 of 3 runs. The third answered `413`. The same request from curl answers `413 {"code":"payload_too_large","max_bytes":67108864}` in 0.18 s, with and without `Expect: 100-continue`. Exactly 64 MiB answers 201.
 - **Suspected cause:** `apps/api/src/api/volumes.ts:548-550` answers 413 from the declared Content-Length without reading the body. The origin then closes the connection while the edge is still forwarding the body, and Cloudflare turns that into a 502. curl stops sending when it sees the early answer; urllib (and most SDK HTTP stacks) keep sending.
 - **Effect:** the documented `payload_too_large` code (docs/volumes.md "Error codes") never reaches such clients, so they cannot learn to switch to the upload protocol.
 - **Fix:** drain or discard the body up to a bound before answering. Or reject at the edge with a JSON 413.
 
 ## network: Daytona `GET /:id/ports/:port/preview-url` returns 500 for a non-numeric port (2026-10-16, dev)
+
+- **FIX:** PR #1618 (same parsePortParam → 400 invalid_request). All four PRs are merged into gh/bench/main e58cfa11c.
 
 - **Check:** `network.port_param_validation`.
 - **Repro:** `GET /api/daytona/sandbox/$ID/ports/abc/preview-url` returns `500 {"statusCode":500,"message":"request failed (500)","code":"error"}`. `/sandbox/$ID/ports/abc/preview-url` gives the same answer.
@@ -46,6 +53,8 @@ A failing check stays in the catalog until the bug is fixed.
 - **Why it matters:** a browser fires `onopen` and then `onclose(1011)`, which looks like a server crash, not "unauthorized". Plain HTTP on the same URL is a clean `404 token-required`.
 - **Suspected cause:** `apps/api/src/sandboxProxy.ts:497-583` (`resolveSandboxWebSocketUpgrade`) upgrades the client before the host edge's `gatePreviewRequest` runs (`apps/edge/src/previewGate.ts`).
 - **Fix:** have the CP verify a private port's token (or dial the edge) before `srv.upgrade`, and answer 404 when it fails.
+- **FIX: PR #1661.** One shared verifier (`verifyPreviewToken`, apps/edge/src/previewToken.ts) for the edge AND the CP. The CP now answers a private port's WebSocket upgrade with the edge's own verdict (`404 token-required` / `bad-token` / `port-not-exposed`) before the 101. This closes the GH #332 residual that `sandboxProxy.wsauth.test.ts` had pinned.
+
 ## SEVERITY-1 (isolation)
 
 None found so far. Cross-org coverage on Dev, with org B `org_01M52EZV1P7EFJAG572JERRBPQ`
@@ -66,6 +75,7 @@ user instead of org would not show up here. Closing that gap needs a second user
 ## Files, processes, PTY, exec (checks_deep_files.py, checks_deep_process.py), dev 2026-10-16
 
 ### F1. SIGINT and SIGHUP are ignored in every guest process: ^C in a PTY does nothing
+- **FIX: PR #1621.** The agent handles SIGHUP and SIGINT, so its children get the defaults back, and pt-init starts the entrypoint via `env --default-signal=INT,QUIT`. It reaches templates built after the host deploy (`PT_PLATFORM_AGENT` is off on every host). Twin proof (2026-10-16 14:54–14:59Z, kortix-twin with #1619+#1621's pt-init and agent overlaid; runs `ac9fb8` base and `9061c7` candidate): FAIL on the base, PASS on the candidate; template restored afterwards.
 - **Check:** `process.deep.ctrl_c_and_sigint_interrupt`
 - **Repro:** start `POST /processes {"cmd":["python3","-c","import time;time.sleep(300)"],"pty":true}`, then send stdin `"\u0003"`. The process keeps running and raises no KeyboardInterrupt. `POST /processes/{h}/signal {"signal":"INT"}` is ignored too.
 - **Evidence:**
@@ -77,6 +87,8 @@ user instead of org would not show up here. Closing that gap needs a second user
 - **Fix:** have the agent reset SIGINT and SIGHUP before it starts children. For example, call `signal.Notify` for both at start, because caught signals reset to the default on exec.
 
 ### F2. Wrong-type paths and `DELETE /` answer 500 "internal"
+
+- **FIX:** PR #1618 (409 not_a_directory / not_a_file; 400 root_delete_refused for every spelling of /, refused before the guest). All four PRs are merged into gh/bench/main e58cfa11c.
 - **Check:** `files.deep.misuse_is_4xx_not_500`
 - **Repro and evidence:**
   - `POST /files/mkdir?path=<file>/sub` returns `500 {"error":"mkdir …: not a directory","code":"internal"}`.
@@ -89,6 +101,8 @@ user instead of org would not show up here. Closing that gap needs a second user
   - `apps/api/src/api/guestFileErrors.ts:18` falls through to 500 for the root refusal.
 
 ### F3. `files/replace` reports ok:true when sed failed and nothing changed
+
+- **FIX:** PR #1618 (always-/ delimiter with escaping; failed sed = 422 replace_failed, ok:false). All four PRs are merged into gh/bench/main e58cfa11c.
 - **Check:** `files.deep.replace_never_silently_noops`
 - **Repro:** `POST /files/replace {"path":"/root/rp","find":"old","replace":"u/r#l|x!y@z%"}` returns `200 {"ok":true,"stdout":"sed: -e expression #1, char 13: unknown option to `s'"}`. The file is unchanged.
 - **Suspected cause:**
@@ -96,11 +110,13 @@ user instead of org would not show up here. Closing that gap needs a second user
   - `ok` is the transport's ok, not sed's exit status (xargs exits 123).
 
 ### F4. `GET /files/stat` of an empty file has no `size`
+- **FIX: PR #1622.** The CP route fills in `size`/`mode`/`is_dir`/`mtime`, treating absent as 0. That covers every existing guest; the agent is unchanged.
 - **Check:** `files.deep.stat_empty_file_has_size`
 - **Repro:** PUT a 0-byte file, then `GET /files/stat` returns `{"ok":true,"exit_code":0,"mode":420,"mtime":…}`. There is no `size`, so SDKs read `undefined`/`None`. `list` does report `size: 0`.
 - **Suspected cause:** `hosts/invm-agent/cmd/invm-agent/main.go:131` declares `Size int64 json:"size,omitempty"`, and `sandboxes.ts:5402` passes it through unchanged.
 
 ### F5. exec and processes run with HOME=/ while root's home is /root
+- **FIX: PR #1621.** The agent sets HOME, USER and LOGNAME from passwd, and pt-init sets HOME for root. Both keep a HOME that the image or create-time env sets. Twin proof (2026-10-16 14:54–14:59Z, kortix-twin with #1619+#1621's pt-init and agent overlaid; runs `ac9fb8` base and `9061c7` candidate): FAIL on the base, PASS on the candidate; template restored afterwards.
 - **Check:** `exec.deep.home_is_users_home`
 - **Repro:** `POST /exec {"cmd":"echo $HOME"}` prints `/`. Root's home is `/root` in both `getent passwd root` and toolbox `user-home-dir`.
 - **Impact:** `~`, `git config --global`, `pip --user` and npm's cache land in `/`.
@@ -109,6 +125,8 @@ user instead of org would not show up here. Closing that gap needs a second user
   - So everything inherits the kernel's `HOME=/` for init.
 
 ### F6. `/terminal` upgrades before it validates: a plain GET is a 500, an unknown sandbox gets a 101
+
+- **FIX:** PR #1620 (terminalPreflight: 404/409/426/501 before the 101; foreign org = same 404 as missing). All four PRs are merged into gh/bench/main e58cfa11c.
 - **Check:** `pty.terminal_refusals_are_http`
 - **Repro:**
   - `GET /v1/sandboxes/{id}/terminal` without `Upgrade: websocket` returns `500 text/plain "upgrade failed"`. The route promises 426.
@@ -119,6 +137,8 @@ user instead of org would not show up here. Closing that gap needs a second user
   - From the code, not verified: `open()` closes `1008 'forbidden'` for another org's id and `1011 'no sandbox'` for a missing one, so a caller can tell the two apart.
 
 ### F7. Toolbox `process/execute` without a command runs an empty shell (200) instead of 400
+
+- **FIX:** PR #1618 (400 invalid_request, nothing runs). All four PRs are merged into gh/bench/main e58cfa11c.
 - **Check:** `toolbox.process.execute_requires_command`
 - **Repro:**
   - `POST /toolbox/{id}/process/execute {"cwd":"/tmp"}` returns `200 {"exitCode":2,"result":"sh: 1: Syntax error: end of file unexpected"}`.
@@ -129,6 +149,8 @@ user instead of org would not show up here. Closing that gap needs a second user
 ## Account surface
 
 ### A1. Mutations on an unknown or foreign id answer 200 `{ok:true}` and write audit rows
+
+- **FIX:** PR #1623 (404 api_key_not_found / member_not_found / invite_not_found, no audit row). All four PRs are merged into gh/bench/main e58cfa11c.
 
 - **Check:** `errors.account_routes_machine_codes`.
 - **Repro:** with any owner key, send each of:
@@ -149,6 +171,8 @@ user instead of org would not show up here. Closing that gap needs a second user
 
 ### A2. `/v1/capacity` says a host fits a shape that the scheduler refuses
 
+- **FIX:** PR #1623 (publicCapacity.ts reuses the scheduler's ratios + health/heartbeat/pool gates). All four PRs are merged into gh/bench/main e58cfa11c.
+
 - **Check:** `account.capacity_predicts_placement`.
 - **Repro (Dev, 2026-10-16 13:58Z):**
   - `GET /v1/capacity` returns `ramMb.maxOneHost` 6967 (and 5943 earlier).
@@ -163,6 +187,8 @@ user instead of org would not show up here. Closing that gap needs a second user
   then get 503s.
 
 ### A3. The terminal WebSocket: see F6, with its cross-org case verified live
+
+- **FIX:** PR #1620. All four PRs are merged into gh/bench/main e58cfa11c.
 
 - **Seen in:** `isolation.sandbox_routes_cross_org`, as a note.
 - **What was measured on Dev:** org B's real WebSocket to org A's sandbox gets 101, then
@@ -301,3 +327,728 @@ both on.
   bytes by the host proxy. Over the cap is a typed 413 and the file is untouched (checked). The
   Daytona SDK does not split, so a larger `uploadFile` fails.
 - **Archiving an `archiving` sandbox** answers 409 with `code: "error"`, not a specific code.
+## snapshot: the scrub flags leave the create-time env secret and private SSH keys in clones (2026-10-16, dev)
+- **FIX: PR #1619.**
+- **FIX: PR #1632, the refusal's status.** A scrub refused for an old template agent was `500 snapshot failed`. It is now `409 scrub_unsupported_agent`, or `503 scrub_unverifiable` when the agent doesn't answer. The check now names that refusal and fails a 500 outright. It keeps failing until the target template is rebuilt with the new agent.
+  - `scrub_env` filters `/etc/pt-env`, `/etc/environment` and the s6 envdir when it is on disk.
+  - `clear_ssh_keys` removes private keys for every user and empties `authorized_keys`.
+  - The agent advertises `snap.scrub2`, and the host refuses a scrubbed snapshot from an older agent.
+  - Exposure (read-only counts): prod has 0 scrubbed snapshots since 2026-09-20 and 0 templates ever made from a snapshot; 5 of its 36 snapshots predate the log (1 live clone). Dev has 3, all giga runs, with 0 live clones.
+  - Twin proof (2026-10-16 14:54–14:59Z, kortix-twin with #1619+#1621's pt-init and agent overlaid; runs `ac9fb8` base and `9061c7` candidate): FAIL on the base, PASS on the candidate; template restored afterwards. The clone's exec env no longer carries the secret either.
+
+- **Check:** `snapshot.deep.scrub_flags_keep_secrets_out_of_clones` (`verify/giga/checks_deep_snapshot.py`).
+- **Repro:**
+  1. Create with `env: {"GIGA_SCRUB": "<secret>"}`.
+  2. Write `/root/.ssh/id_ed25519`.
+  3. `POST /snapshot {"scrub_env": ["GIGA_SCRUB"], "clear_ssh_keys": true, "clear_tmp": true}`.
+  4. `POST /clone {"snapshot_id"}`.
+- **Evidence:** in the clone, `grep -rl <secret> /etc` finds `/etc/pt-env`, and `~/.ssh/id_ed25519` is still there. The docs say these flags "wipe secrets before a snapshot goes into a clone or fork" (docs/snapshots.md:50).
+- **Suspected cause:** `hosts/invm-agent/cmd/invm-agent/main.go` `doPrepSnapshot` (~l.736-760) has two gaps:
+  - `scrub_env` filters only `/etc/environment`. The platform writes create-time env to `/etc/pt-env` (host-agent debugfs before boot, `apps/api/src/api/sandboxes.ts:3826`), so the secret ships in the snapshot.
+  - `clear_ssh_keys` only truncates `/root/.ssh/authorized_keys` and never touches private keys.
+- **Fix:**
+  - `scrub_env` also drops the matching keys from `/etc/pt-env`, including b64-marker lines.
+  - `clear_ssh_keys` removes `~/.ssh/id_*` and `/home/*/.ssh/id_*`. Otherwise, document exactly what each flag wipes.
+
+## template: the first create from a fresh template fails on its own build host, "rootfs missing on this host (not built here)" (2026-10-16, dev)
+
+- **Checks:** `template.deep.from_image_contract_and_warmth` and `template.deep.edit_defaults_running_sandbox_keeps` (`verify/giga/checks_deep_template.py`). Run `20261016T141328-14c66c` failed; it passed in run `20261016T135845-515bf4`, so it is placement-dependent.
+- **Repro:** build `POST /v1/templates/from-image {debian:12-slim}`, wait for `ready`, then create two sandboxes from it at once. Both land on the host that built it and end `failed-start`. `exec` then answers `409 sandbox_not_running state=failed-start`.
+- **Evidence (dev DB):**
+  - Template `tpl_01M52GZ4ZEXTTM8QNMBPC1HAYY`: `template.build_from_image` finished `done` on `host_PCEXPTXW50F9BEYY71K2GRKZ62` at 14:14:54.
+  - At 14:14:57, `sandbox.create` for `sbx_01M52H1RW451HYG8JE3DYCJ2VJ` and `sbx_01M52H1RYH5E3JP7R21W447JMT` failed on that same host with `template rootfs /var/platinum/data/templates/org_01krkawtmaqwxcz9ypvc0apqwn__giga-deep-20261016t141328-14c66c/rootfs.ext4 missing on this host (not built here)`.
+  - At 14:14:59, a `template.materialize` on the other host succeeded, and every later create there worked. A create on the build host at 14:15:21 also worked.
+- **Suspected cause:**
+  - The scheduler treats the build host as already holding the rootfs. Yet the flat `rootfs.ext4` is absent there for a few seconds after `ready` (the post-build chunk/publish step?).
+  - Nothing retries the create on another host or materializes it first. Host pre-flight is at `hosts/host-agent/cmd/host-agent/main.go:5256`.
+- **Effect:** "build a template, then create from it" (docs/templates.md) intermittently returns a dead sandbox on the first try.
+- **ROOT CAUSE + FIX: PR #1663 (host-agent; twin rating `gh-fix-fresh-template-rootfs-on-build-ho-db5ae2b` queued).** Neither placement nor the pre-flight is at fault:
+  - **Trigger:** the build host's flat rootfs has no `.manifest-etag` sidecar, so both creates' `MaterializeFrom` saw "manifest changed" (host journal 14:14:57).
+  - **The race:** that freshness check, and its `os.Remove(rootfsPath)`, ran OUTSIDE the per-path singleflight. The caller whose HEAD answered later deleted the rootfs the other caller had just re-published.
+  - **Fix:** remove nothing outside the singleflight. `doMaterialize`'s atomic rename replaces stale bytes.
+  - **Test:** a regression test with a stalled HEAD saw the published file vanish 2,345 times on the old code; 0 with the fix.
+
+## placement: one tenant's CPU burn makes its host refuse every create and start (2026-10-16, bench)
+
+- **Checks:**
+  - `load.noisy_neighbour` (`verify/giga/checks_load.py`), runs `20261016T140336-ce2443` and `20261016T144212-785f63`;
+  - `load.sustained_prod_mix` (`restart:503`).
+- **Repro:** on the twin (one host, 8 CPUs), create two 4-vCPU pt-base boxes and spin `while :; do :; done` on every vCPU. The host reads 99.7% CPU. A third, 1-vCPU create then answers `503 {"error":"no capacity","excluded_hosts":[{"reason":"cpu_saturated"}]}` on every retry, 27.7 s in both runs. Under the prod op mix, with host CPU averaging 42 to 49%, `POST /start` of a box stopped on that host answers `503 {"error":"host saturated — cannot start sandbox right now","code":"capacity","state":"stopped"}`. 10 of 232 restarts still failed after 6 retries.
+- **Why it matters:** placement treats *measured* host CPU as capacity, so a single org's busy loop denies placement to every other org on that host. Prod has other hosts to spill to, but:
+  - a stopped box's start is held on its source host (`placement.resume_flap_host_cap`, #1532), so its owner gets the 503;
+  - in any one-host pool or region, everyone gets it.
+- **Isolation itself held:** the victim's CPU loop slowed 1.14 to 1.24×, and an fsync'd 256 MB write 1.28 to 1.51×.
+- **Suggested:** let a start that is pinned to a saturated source host queue, or fetch-resume elsewhere, instead of 503. Have the CPU guard weigh the requesting org's own share before refusing others.
+
+## files: a sandbox file PUT of 100 MB or more gets Cloudflare's HTML 502/413, not the API's JSON 413 (2026-10-16, dev)
+
+- **Check:** `flow.data_job_200mb` (it now uploads in 15 MiB parts).
+- **Repro:** `PUT /v1/sandboxes/$ID/files?path=/root/u.bin` from Python urllib:
+  - 32 MB and 64 MB answer `413 {"code":"payload_too_large","max_bytes":16773120}` in 0.2 to 0.3 s;
+  - 100 MB and 128 MB answer `502` (Cloudflare's HTML page);
+  - 101 MB answers Cloudflare's HTML `413`.
+- **Single GETs are not capped:** a single `GET` of a 200 MB file works (56 MB/s).
+- **Cause:** likely the same as the volume entry above: an early 413 while the edge is still forwarding the body. The 16 MiB single-write cap is not in the OpenAPI description of `PUT /v1/sandboxes/{id}/files`, so SDK users find it by failing.
+- **Fix:**
+  - read and discard the body, or answer 413 before the edge buffers it;
+  - document the cap and a supported chunked or append upload path.
+
+Also confirmed: `flow.agent_quick_session` fails on dev's default `pt-base` with the eth0-DOWN bug above. The guest cmdline carries `pt_ip=` and `/sbin/pt-init` parses only `dnah_ip=`. The rename landed in 458c9b28b (2026-06-19); the template was built 2026-06-10. The same flow passes on `pt-celld` in 5.2 s.
+
+## Compat fixes for C1–C9: PRs, and what turning on E2B in prod takes (2026-10-16)
+
+The C-findings themselves live in the "Compatibility APIs and real clients" section (feat/giga-eval).
+All three branches are merged into `bench/main` (5cf3ee262).
+
+- **FIX: PR #1625, C1 + C9.** E2B create and connect refuse with a typed 503 (`reason: e2b_compat_not_configured`) **before** creating anything when no envd token secret is set.
+  - A failure after create deletes the sandbox before answering.
+  - A blank secret counts as unset.
+  - `POST /v2/sandboxes` and `POST /v2/sandboxes/:id/connect` are routed; the current Python e2b uses them.
+  - `connect` on a paused, stopped or archived sandbox resumes it and waits for `running` (201), as `Sandbox.connect(id)` documents. `/resume` waits too.
+  - Tests: `compat/e2b/controlPlane.test.ts` fails 11/12 before the fix and passes 12/12 after.
+  - Should flip: `compat.e2b_rest` and `compat.e2b_py_sdk`, on Dev once it has the secret (#1627).
+- **FIX: PR #1626, C3 + C5 + C2 + C8 (the `/config` part).**
+  - C3: the compat dispatcher installs the API boundary's `apiOnError` (moved out of `server.ts`), so native ZodErrors reach vendors as 400s.
+  - C5: Daytona `labels` and E2B `metadata` hold only the caller's keys, as str→str (`compat/core/userMetadata.ts`).
+  - C2: Daytona `Sandbox.kvm=false`.
+  - C8: `GET /api/daytona/config` exists with no `analyticsApiUrl`, so `getMetrics()` falls back to `/telemetry/metrics`.
+  - Tests fail before the fix and pass after: `adapters.test.ts` (3 new), `core/dispatch.onError.test.ts` (3), `daytona/config.test.ts` (2).
+  - Should flip: `compat.metadata_roundtrip`, `compat.daytona_py_sdk`, the getMetrics row of `compat.daytona_ts_sdk`, and the port 0/70000 rows of `compat.daytona_rest_sandbox`.
+- **FIX: PR #1627, Dev only.** `PT_COMPAT_TOKEN_SECRET` is in `apps/api/.env.dev`: a fresh random value, encrypted from stdin; `env.sh check` decrypts it. Staging and prod stay unset on purpose.
+- **Not fixed here:**
+  - C4 (`x-daytona-preview-token` alias, `apps/edge`). **FIX: PR #1635.** The header was dropped in #78 as a rename, with no security reason. It is now read last, on the same HMAC verify, and the CP's WebSocket forward carries it. Check: `compat.daytona_preview_token`.
+  - C6 (Dev pt-base is stale: rebuild).
+  - C7 (no `PT_E2B_DOMAIN`: the launch list below).
+  - Native `/v1` resolving lowercase compat ids. **FIX: PR #1631.** The ingress canonicalizes a ULID-shaped `/v1/sandboxes/:id` segment to `sbx_<ULID>` before the terminal upgrade and Hono (`sandboxIdPath.ts`). Check: `compat.e2b_rest`.
+  - Template alias echo (Daytona `snapshot` / E2B `templateID` showed `inline-<hash>` for a `pt-base` create). **FIX: PR #1631**, via `displayTemplateName()`. Checks: `compat.native_parity`, `compat.daytona_rest_sandbox`, the get_info row of `compat.e2b_py_sdk`.
+  - The start-from-archived 404 seen once.
+- **Leaked boxes:** 0 to clean. No live sandbox in the giga org carries an E2B/giga tag older than the current run. The check runner had already deleted the C1 leaks; 848 giga-org sandboxes were deleted on Dev in 12 h. The other 6 running boxes in that org are untagged and date from 2026-09-05, so they are not giga's and I left them alone.
+- **Prod today:** `flags.compat_e2b_enabled=true` with no secret and no domain. The CP journal shows 0 `/api/e2b` requests in 7 days, so C1 is latent there. Until #1625 is on prod, any E2B create on prod would 500 and strand a running box. If E2B is not about to launch, turning the flag off is the safer interim, but that is the owner's call.
+
+### Turning on E2B in prod: checklist
+1. **#1625 on prod first,** so a half-configured lane refuses cleanly instead of leaking.
+2. **`PT_COMPAT_TOKEN_SECRET` in `apps/api/.env.prod`:** a fresh value, never Dev's, set from stdin (`openssl rand -base64 48 | node set-from-stdin …`, not `env:set`, which takes the value in argv). Then `env.sh check`.
+3. **`PT_E2B_DOMAIN`** (e.g. `e2b.platinum.dev`) in `.env.prod`. `host.ts` derives three host shapes from it, and server.ts routes them before the preview gateway:
+   - `api.<domain>` → control plane;
+   - `49983-<id>.<domain>` → envd RPC at the CP;
+   - `<port>-<id>.<domain>` → re-hosted onto `<port>-<id>.<PT_SBX_DOMAIN>`, the existing preview gateway.
+4. **DNS (Cloudflare):** `api.e2b.platinum.dev` and `*.e2b.platinum.dev` → the prod CP origin.
+   - TLS: Universal SSL covers only `*.platinum.dev`, not a second-level `*.e2b.platinum.dev`.
+   - Either buy an Advanced Certificate for `*.e2b.platinum.dev` and keep the records proxied, or make them DNS-only and have the CP's Caddy terminate TLS with a DNS-01 wildcard (as the sandbox wildcards do).
+   - WebSocket and long-lived envd streams must pass, so check Cloudflare's proxy timeouts.
+5. **CP Caddy:** accept those hostnames and pass the Host header through unchanged (the CP routes on it).
+6. **Prove on staging, then prod-light:** `compat.e2b_rest`, `compat.e2b_py_sdk` and `compat.e2b_envd_domain` (SDK commands/files over envd), then add one E2B create/kill to the 15-min prod light run.
+
+## prod synthetic: first journey runs (2026-10-16, prod)
+
+- **Result:** `run.sh prod-journey` (10 checks, 7 sandboxes, 180 s) passed 10/10 on api.platinum.dev (run `20261016T150809-379da1`), with 0 sandboxes left behind. The new 15-min pulse passed 5/5 (4 sandboxes).
+- **No prod bug found.** The first run's 4 failures were harness problems, since fixed:
+  - `template.catalogue_lists_target_template`: on prod `pt-base` is the default ALIAS (`apps/api/src/defaultTemplate.ts`), not a catalogue row. The check now accepts the alias.
+  - Two 429s: the org write limit (20/s sustained). File PUT/GET now retry 429/503 like a client and note each retry. Prod runs use `--parallel 2`.
+  - One failure was mine: a manual sweep with `--older-min 0` deleted a sandbox mid-check.
+- **Concern (needs a decision):** the prod key `giga-eval synthetic` lives in a busy real workspace, org_01KVE0DCVECHXQCJYDPNVKMF9C.
+  - That org's own traffic already took 937 write 429s in 7 days (prod CP journal, `/processes/*/stdin`).
+  - The synthetic's writes share its 20/s budget, so they can push that workload into 429s and the reverse.
+  - Fix: a dedicated synthetic org plus key on prod. That is a prod mutation, so it waits for the owner's go.
+- **Observation:** TTFC after a create is well above the create API time on a non-warm path:
+  - `create_small`: TTFC 3.4 s vs API 1.47 s; the first run was 6.7 s vs 1.43 s.
+  - `create_hot`: 1.43 s vs 1.31 s.
+  - The 2–5 s gap between "running" and the first exec answering is what the series now tracks per hour.
+
+## prod: a public exposure came back private (token-required) — seen on the panel sandbox (2026-10-16)
+
+- **Seen:** the prod panel sandbox `sbx_01M4VPT5H44XHDSNBHHFN6JXHW` had port 8080 exposed **public**, with basic auth inside. On 2026-10-16 ~15:20 UTC the edge answered `404 "This sandbox URL is not active" (token-required)`, and `metadata.exposures` read `{"8080":{"public":false,"has_token":true,"generation":0}}`.
+- **Context:** `metadata.migratingSince` = 1792042629 (2026-10-15 05:37 UTC). The box had been relocated, so a migration or resume path probably re-registered the exposure as private. Not proven.
+- **Fix applied to the panel:** `POST /v1/sandboxes/:id/expose {"port":8080,"public":true}` → 200, and the panel serves again (401 without basic auth, 200 with it).
+- **Eval gap:** no check asserts that `public` survives stop/start, resume on another host, or migration. Add one: expose public → stop → start (and, on bench, a relocate) → unauthenticated GET must still reach the guest.
+- **VERDICT (2026-10-16, relocation fork): no mechanism found, and a move keeps the mode.**
+  - **Code:** nothing but expose and unexpose writes `metadata.exposures` (`sandboxes.ts` `exposePorts`, `DELETE /expose`). `migrateSandbox` only stamps `migratingSince`.
+  - **Dev, forced admin move between the 2 hosts, twice:** port 8080 stayed `{"public":true,"has_token":false}`. A private port stayed token-gated (404 without a token) before and after.
+  - **Prod panel:** its 05:37 move was a reconciler rebalance (`[migrate] … via=fast … final=stopped`). The sandbox (created 2026-10-13 22:40) has no create or expose rows in `audit_events`, while its org's audit goes back to 2026-10-11, so whether it was ever public cannot be shown. `pt sandbox expose` has no `--public` flag, so it may always have been private.
+  - **Count of other public→private flips after a move on prod in 7 days:** not measurable, because no history of the exposure mode is kept.
+- **GUARD:** `relocation.exposure_survives_move` (heavy, network; needs `meta.admin_key_file` and two ready hosts, i.e. Dev; skips without them). It passed on Dev 2026-10-16. On Dev, public reachability was not asserted, because the edge answers 502 for every guest there, moved or not.
+
+## env: PATCH /env with null cannot remove a create-time variable (2026-10-16, dev)
+
+- **Check:** `env.patch_merges_and_reaches_new_exec` fails on every Dev run since it first ran there (14:57, 14:59, mutation control).
+- **Repro:** create with `envVars {"GIGA_DROP":"d"}`, then `PATCH /env {"env":{"GIGA_DROP":null}}` → 200, and the API's envVars no longer hold it. `exec env` still prints `GIGA_DROP=d`, and so does a login shell.
+- **Cause:** create-time env is written into the guest at boot (`/etc/pt-env` and `/etc/environment` both carry the key). exec overlays the current envVars per call, so a PATCH can add or change a key, but it never unsets one the guest's base environment already exports.
+- **Fix direction:** exec/process env construction must unset keys that were removed (track removed keys, or have the in-VM agent start from a clean env plus the per-call overlay), and the guest files should be rewritten on PATCH or stop carrying user env.
+- **FIX: PR #1634.** PATCH records removed keys in `metadata.envUnset`. `/exec`, `/run-code` and `/processes` run `env -u K` before the stored env. The receipt says `applies: next_exec`, and the docs and SDK comment match. The check now also asserts the receipt.
+- **Side note:** `GET /v1/sandboxes/:id` no longer returns `envVars` keys on Dev (#1612 took env_vars off the row load). If any client reads env back from GET, that is a contract change.
+
+## eval: giga's own blind spots, found by the mutation proxy (2026-10-16, dev)
+
+`verify/giga/mutate/` puts a lying proxy between giga and the API, one lie per run (`verify/giga/MUTATION.md`). The first full run caught 24 of 26 lies. The two it missed were real holes, both closed:
+- **A stop that never stopped:** the API says stopped and GET agrees, but the VM keeps running. RAM, processes, clock and disk all survive a stop that never happened, so every stop/start check passed. **Fix:** a guest freeze witness (a 100 ms clock-stamp loop in the guest; a real stop leaves a gap ≥ the 3 s hold). Now in `integrity.stop_start_keeps_ram_process_clock`, `integrity.disk_file_survives_stop_start`, `lifecycle.stop_start_wait_params`, and the integrity RAM helpers. Real Dev stops show gaps of 3.7–4.1 s.
+- **A delete that never deleted:** the API forgets the box, but the VM keeps running, billed and serving. **Fix:** `lifecycle.delete_stops_the_machine`: a public port the box served must go dark within 90 s of DELETE (Dev: 10 s).
+- **Perf detection floor on Dev:** `startkind.resume.local_fresh` did not see +800 ms injected on every start. Dev resume TTFC ranges 0.7–3.0 s across 6 samples, so Dev cannot gate resume perf below ~1 s. Perf gates belong on the bench twin (p50 348 ms, tight); Dev perf is informational.
+- **Exposure mode across lifecycle** (prod panel, above): `network.exposure_mode_survives_stop_start` (light) and `network.exposure_mode_survives_remote_resume` (twin, destructive), plus the mutation `exposure_flip_on_resume`, which really re-registers public ports as private after each start.
+
+## env: PATCH /env applies adds and changes to the next exec but not removals (2026-10-16, dev)
+
+- **Check:** `env.patch_merges_and_reaches_new_exec`. It fails on every dev run (14:50 and 15:20).
+- **Repro:**
+  1. Create with `envVars {GIGA_KEEP:k, GIGA_DROP:d, GIGA_CHG:old}`.
+  2. `PATCH /env {"env":{"GIGA_NEW":"n","GIGA_CHG":"new","GIGA_DROP":null}}` returns 200.
+  3. The next exec sees `GIGA_NEW=n` and `GIGA_CHG=new`, but still `GIGA_DROP=d`.
+- **Why:** the route doc (`sandboxes.ts` PATCH `/:id/env`) says a running guest is not touched and the change lands in `/etc/pt-env` at the next cold boot. Exec still layers the stored `envVars` over `/etc/pt-env`, so a set key shows up at once, while a removed key keeps coming from `/etc/pt-env`. Users see half-applied semantics.
+- **Fix options:** have exec unset the keys a PATCH removed (`env -u`, or a tombstone list next to `envVars`), or rewrite `/etc/pt-env` live on PATCH. At minimum, the response should say which keys take effect when.
+- **Watch:** #1612 (exec stops reading `envVars`) may also stop adds and changes from reaching a running guest. Re-run this check after Dev runs ≥ 7ce1a0bfd.
+- **FIX: PR #1634.** Chosen contract: every change, removals included, applies to the next command; the boot environment follows at the next cold boot. #1612 kept exec reading env through `sandboxEnvCached`, so adds and changes still arrive.
+
+## isolation: "org B disturbed A's process" (2026-10-16, Dev) — NOT a crossing; an unexplained early process exit
+
+- **Seen:** `isolation.sandbox_routes_cross_org` failed twice as SEVERITY-1: run 20261016T145003-0a4483 at 14:55 (sbx_01M52KBZAPNW7QA13RDZ6TVR6M) and iso-rerun 20261016T145716-8792d1 at 14:57 (sbx_01M52KF8K2V7EXDSTNB3GJW1T5). Both times, A's `sleep 900` (pid 142 / 145) was `running != true` 4 s after it started. Both ran on host 62.210.94.136, template inline-193026da22036ea5 (python:3.12-slim), CP 97fb55d8d.
+- **Verdict: not an isolation crossing.**
+  1. **CP journal:** every org-B request on both sandboxes was refused (55/55 and 54/54 refused with 404/403/400, none 2xx).
+  2. **Code path:** the four B calls that name the handle (stdin, resize, signal KILL, DELETE) go through `loadProcTarget` → `loadSbxCached`, which is org-scoped (cache key `orgId:id`). They return 404 before any guest RPC.
+  3. **Host-agent journal:** no command touched either sandbox between its create and its delete.
+  4. **Terminal WebSocket:** B's WS runs *after* the liveness read. Dev already ran #1620 then.
+  5. **Process record:** it was still present (same agent boot), so neither the sandbox nor the agent restarted. The guest really saw the process exit, but `exit_code`/`signal` were cut off by the check's 100-character truncation.
+- **Repro:**
+  - **0 of 80 later runs:**
+    - 3 sequential runs;
+    - 16 runs (4×4) beside a light run;
+    - 1 run of the tightened check;
+    - 44 runs (12 rounds × 4) beside a full light+heavy correctness run.
+  - **No org B at all:** 0 of 16 runs (create, start `sleep 900`, poll every 0.5 s for 8 s).
+  - **Pattern:** both failures fall in one 2-minute window, 14:55–14:57 UTC.
+  - **Separate harness artefact:** 4 of the 48 heavy runs failed differently. Create's 30 s wait returned `provisioning` under load, so the next PUT got 409. The check now waits for running.
+- **The check, tightened:**
+  - **Evidence:** it starts a control process that org B never names, and keeps the full before/after process records, the B probe window, the target's logs and a guest snapshot (uptime, ps, dmesg, invm-agent.log).
+  - **SEVERITY-1** only for:
+    - a handle-targeted SIGKILL (signal 9 / 137, or -1 = unknown) while the control lives;
+    - a vanished record;
+    - any org-B 2xx.
+  - **FAIL, explicitly "NOT attributable to org B":** any other death (before B's first call, both processes dead, a non-KILL exit). Commits 7ed1f1119 and bf1a2c670 on feat/giga-eval.
+- **Open (platform):** a fresh guest's managed process exited within ~4 s of start, twice in 2 minutes on Dev, with cause unknown. The next occurrence will carry the exit code, signal and guest state. Prod exposure to a crossing: none found. Prod (a35360a0, pre-#1620) checks org ownership in the terminal `open()` before dialling the guest, and its process routes use the same org-scoped `loadProcTarget`.
+- **Narrowed (2026-10-16 ~16:45 UTC):** `network.exposure_mode_survives_stop_start` passes on both **Dev** and **prod** (one public and one private port, across stop/start and pause/resume; public reachable 1.0–1.3 s after start). So a plain stop/start or pause/resume keeps the mode. The prod loss happened after a **relocation** (`metadata.migratingSince`), so look at the migrate/relocate path's exposure re-registration (`#1604` relocate, `#1606` wedged-VMM relocate, and the migrate route). The bench variant `network.exposure_mode_survives_remote_resume` is queued on the twin, which can't relocate across hosts.
+
+## resume: /resume answers 200, then a doomed async relocation leaves the box stopped (2026-10-16, dev; found by the flake baseline)
+
+- **Check:** `lifecycle.pause_resume`, flaky 1 in 4 rounds of the light flake baseline (`/var/lib/giga/flakes/20261016T1548`). It failed with `state 'stopped' after 60s, wanted running`.
+- **Trace (Dev CP journal, sbx_01M52PM5V7388TP409F94CAC51):**
+  1. 15:52:24 pause → 200.
+  2. 15:52:25 resume → **200** (17 ms).
+  3. `[migrate] host_01KYD0AA… → host_PCEXPTX…`.
+  4. 15:52:55 `[resume] async migrate+start …: sandbox … has no usable cross-host snapshot, so it cannot move between hosts`.
+  5. Row set back to `stopped`. The caller already had its 200 and never gets an error.
+- **Cause:** `sandboxes.ts` POST `/:id/resume`, stopped branch (~7829 on main, ~7616 on prod). When the source host is *available* but `cantStartHere` (allocation, or `cpu_used_pct ≥ hostCpuRefusePct`), it starts an async `migrateSandbox` **without requiring `hasOffHostSnapshot`**. The `relocation_snapshot_unavailable` guard covers only `sourceUnavailable`. A box paused a second earlier has no published snapshot, so the move is doomed.
+- **Prod:** same code. 768 `[migrate]` lines and 0 `async migrate+start` failures in the last 24 h, so it is latent there (prod publishes faster, or rarely sees pause → resume against a busy source).
+- **Fix:** in that branch, relocate only when `hasOffHostSnapshot`, the same rule #1604 applies to `/start` (`capacityRelocationEligible`). Otherwise answer the capacity 503 with Retry-After, or wait for the stop-snap publish. Never 200 for a resume that cannot happen.
+- **FIX: PR #1628** (`fix/resume-no-doomed-relocate`).
+  - `/resume` applies `crossHostTransferRefusal` before answering. It waits up to 15 s when an upload is plausibly in flight; otherwise it returns 503 `relocation_snapshot_pending` with Retry-After, and the box stays put.
+  - It also fixes a second cause in the same branch: `cantStartHere` compared raw cpu/ram totals while `reserveCapacity` admits a resident start under `cpu_alloc_ratio`, and under `ram_alloc_ratio` with the memory guard (new `residentStartFits`).
+  - Tests: 3 new int tests fail on main and pass on the branch.
+  - Guard: `lifecycle.pause_resume` now fails on a 2xx resume that falls back to stopped (c61a277e7).
+
+## ops: the Dev operator credential giga uses to force relocations (2026-10-16)
+
+- **What:** a dedicated Dev platform-admin identity for `relocation.exposure_survives_move`.
+  - **User:** `user_giga_eval_dev_operator` (`giga-eval-dev-operator@dev.invalid`, `bauth_user.role='admin'`, no password, no email).
+  - **Session:** one better-auth session, `sess_giga_eval_dev_operator_20261016`, which expires **2027-01-14 17:07 UTC** (90 days).
+  - **Membership:** a plain `member` of the giga eval org `org_01KRKAWTMAQWXCZ9YPVC0APQWN`, which is also the session's active org.
+  - **Token location:** only at `/etc/giga/dev-admin.key` on the bench CP (mode 600, root). Named by `dev.meta.admin_key_file` in both `/opt/giga/targets.json` and `verify/giga/deploy/targets.json`.
+- **Why a session and not an API key:** API keys always resolve to role `org` (`apps/api/src/auth.ts:426`). Admin comes only from the shared `ADMIN_TOKEN` (`auth.ts:334`) or from a session of a `role='admin'` user (`auth.ts:711`, `bearer()` plugin in `auth/index.ts`). A session is the only admin credential that is dedicated, named, expiring and revocable on its own.
+- **Why the membership:** a session admin is org-scoped (`loadSbxCached`: only the bare `ADMIN_TOKEN` is a cross-org actor). The migrate route cannot see a giga sandbox unless the operator works in the giga org.
+- **Scope:** Dev only. Through `/v1/admin/*` it has Dev-wide operator reach, like any Dev platform admin.
+- **Proof:** `GET /v1/admin/hosts` returned 200, and `relocation.exposure_survives_move` ran through `/opt/giga` on Dev as run `20261016T170908-86376f`: PASS, moved to `host_PCEXPTXW50F9BEYY71K2GRKZ62`.
+- **Revoke** (Dev CP, `ssh -i ~/.ssh/daytonah_ed25519 ubuntu@151.115.144.133`, then `sudo sh -c '. /etc/platinum.env; psql "$DATABASE_URL"'`):
+  ```sql
+  BEGIN;
+  DELETE FROM bauth_session WHERE user_id = 'user_giga_eval_dev_operator';   -- kills the token; enough on its own
+  DELETE FROM bauth_member  WHERE user_id = 'user_giga_eval_dev_operator';
+  UPDATE bauth_user SET role = 'user', banned = true, ban_reason = 'giga operator revoked' WHERE id = 'user_giga_eval_dev_operator';
+  COMMIT;
+  ```
+  - Then on the bench CP: `shred -u /etc/giga/dev-admin.key`. The check then skips, saying it needs an operator key.
+  - The CP caches a session row positively for a short TTL (`TTL_SESSION_MS`), so revocation lands within that TTL.
+- **Renew before 2027-01-14:** run `research_notes/autoeng-loop/dev-operator-mk.sh` as root on the Dev CP. It replaces the session, and its token is piped to `/etc/giga/dev-admin.key`. Then re-apply the active org: the `research_notes/autoeng-loop/dev-operator-member.sh`.
+
+## terminal: keystrokes sent right after the /terminal 101 are dropped when the client is close to the CP (2026-10-16, bench)
+
+- **Check:** `pty.terminal_websocket`. It fails on bench every time and passes on Dev.
+- **Repro, bench (`/root/bench-probes.py term0`, `/root/term-tpl-probe.py`):**
+  - Open `/v1/sandboxes/:id/terminal` and send `echo PT_$((6*7))_OK\n` immediately after the 101.
+  - The shell prompt arrives, but the line is never echoed or run.
+  - A second line typed later runs. The same line sent 3 s after the 101 runs.
+- **Scope:**
+  - **Templates:** happens with both kortix-twin and a fresh `python:3.12-slim` from-image template.
+  - **Ruled out:**
+    - Bun version: 1.4.3 and the pinned 1.4.2 behave the same.
+    - Host-agent build: prod a35360a0 and the train-3 candidate behave the same.
+    - CP↔host latency: bench is 0.58 ms against Dev's 1.10 ms, yet Dev passes.
+  - **The variable is client latency:**
+    - Client on the CP box itself (<1 ms): 0 of 9 delivered.
+    - Client 36 ms away (laptop) against the same bench sandbox: 3 of 3.
+    - Dev, client 1–2 ms away: 4 of 4.
+- **Suspected cause:** the CP terminal `open()` path (`apps/api/src/server.ts`, websocket open, the `pendingWrites` buffer, then `await Bun.connect` TLS to the host vsock proxy, then the request written in the socket's `open` callback). Bytes that arrive while that connection is coming up are lost. One possibility is writes issued before the TLS socket is writable; another is the flush ordering around the `open` callback.
+- **Prod exposure:** a client whose first frame reaches the CP within that window loses it. Prod's `open()` does DB lookups at ~14 ms RTT, which widens the window. Agents and SDKs that send a command right after connecting are the realistic victims. Not proven on prod.
+- **Fix direction:** queue writes until the host's `101` (`upgradedSeen`) has been seen and the ack stripped, then flush. Test with a same-host client that sends in the same tick as the 101.
+- **FIX: PR #1639** (merged `9a1f48d76`).
+  - **Root cause:** `await Bun.connect({tls})` resolves before the TLS handshake, and a write in that window returns 0 and is discarded. `server.ts` flushed the queued keystrokes right there.
+  - **Second bug, same root cause:** writes ignored short returns, so a paste larger than one socket write lost its tail.
+  - **What changed:** `terminalUpstream.ts` holds bytes until the host's 101 and the agent ack have been seen, keeps short-write tails for `drain`, and bounds both queues (close 1013).
+  - **Integration test:** `terminalEarlyKeys.int.test.ts` fails 2/4 on main and passes 4/4 with the fix.
+  - **Dev, client on the CP box itself, before:** immediate lines 0/5, the same lines after a 3 s delay 2/2.
+  - **Dev, after (Dev on `b93919ba7`, which contains #1639):**
+    - `pty.terminal_websocket` from the Dev CP box itself, client at 127.0.0.1:3000 (the zero-latency case): **5/5 PASS**, first output 13–21 ms (2026-10-16 ~21:10 UTC).
+    - From the bench CP (36 ms away): PASS, run `20261016T210337-4571a0`.
+  - **Bench:** the bench CP still runs /opt/platinum from main 2026-10-15, so the bench check stays red until that is redeployed. Prod gets it with the next promotion; prod's `e4ebc8cd8` predates the merge.
+
+## secrets: egress injection over TLS fails for /exec'd clients on images without /usr/lib/ssl/cert.pem (2026-10-16, bench kortix-twin)
+
+- **Check:** `secrets.binding_injects_on_egress`. It fails on bench and passes on Dev.
+- **Repro (`/root/bench-probes.py redact`, `/root/egress-ca-probe.py`):** bind a secret for httpbin.org, wait for `armed`, then run `python3 giga_echo.py https://httpbin.org/headers` via `/exec`. The result is `CERTIFICATE_VERIFY_FAILED: self signed certificate in certificate chain`, in block mode and in redact mode.
+- **Why:**
+  - **Same on both images:** `/etc/pt-egress-ca.crt` is installed, and `/etc/pt-env` carries `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS` and `CURL_CA_BUNDLE`.
+  - **`/exec` drops the trust vars:** the `/exec` environment carries none of the four variables (`env | grep` is empty).
+  - **What differs is Python's default verify path:**
+    - kortix-twin: `cafile=None`, capath `/usr/lib/ssl/certs` only.
+    - Dev's pt-base: `cafile=/usr/lib/ssl/cert.pem`.
+
+    The host's CA reaches the system bundle file (`# platinum-egress-ca`), not the hashed capath. So `/exec`'d OpenSSL clients on such images never trust the proxy.
+- **Impact:** kortix-twin mirrors the Kortix prod template. Secret injection over TLS from `/exec`'d Python (and other OpenSSL-default clients) likely fails there. Not proven on prod.
+- **Fix direction:**
+  - `/exec` and processes should carry the four trust variables that `/etc/pt-env` already holds; or
+  - the host should also install the CA into the hashed capath (`c_rehash` / `update-ca-certificates`).
+- **FIX: PR #1640** (merged `b93919ba7`).
+  - **Host:** the runtime install now stages the CA for `update-ca-certificates`, makes the `<hash>.N` link, writes the stable `/etc/pt-egress-ca-bundle.crt`, and points the variables at it. Removal drops the links.
+  - **Agent:** every child gets the current host trust variables from `/etc/pt-env`.
+  - **Docker proof:** python:3.12-slim with `cert.pem` removed fails with main's script and passes with the new one. Debian slim and Alpine pass with both.
+  - **Dev, capath-only template `tpl_01M532KG6JNEF6RB61N4VXHXC5`, before:** FAIL.
+  - **Prod (read-only):** 2 orgs, 41 sandboxes ever bound, 9 of them bound after start, 0 new bindings in 30 days.
+  - **Dev default template after the fix (regression check):** `secrets.binding_injects_on_egress` **PASS** (bind 1.3 s, arm 15.5 s, unbind 0.6 s), run `20261016T210337-4571a0`, Dev on `b93919ba7`.
+  - **Prod recount, 2026-10-16 ~21:15 UTC** (`sandbox_secret_bindings` joined to `sandboxes`, BEGIN READ ONLY):
+    - 186 bindings ever (42 not revoked), 3 orgs, 114 sandboxes;
+    - all created 2026-08-02 → 08-19; 0 in the last 30 days;
+    - 7 bindings in 2 orgs were made ≥60 s after their sandbox's create, i.e. the runtime-install path that hit the bug;
+    - **0 running sandboxes hold an active binding today.**
+  - **Impact now:** none live. The bug was historic only. Prod gets the fix with the next promotion (prod `e4ebc8cd8` predates `b93919ba7`).
+
+## check strictness: auth.identity_and_org_reads rejects an unlimited org's quota (2026-10-16, bench)
+
+- **Detail:** `quota.sandboxes is not {used, cap} ints: {"used": 1, "cap": null}`.
+- **Why the API is right:** `apps/api/src/api/auth.ts` (org quota) documents that cap is derived from the aggregate pool, and is `null` (unlimited) for enterprise-pool orgs. The bench org is enterprise, so the API is behaving as documented and the check is too strict.
+- **Fix:** accept `cap: null` when the org's pool is unlimited. Not changed here, because this pass was bench-env-only.
+- **FIX: feat/giga-eval `5bef0fc4f`.** `quota.sandboxes.cap: null` is accepted only when the pool is unlimited on every dimension, and the check now asserts that consistency. PASS on bench.
+
+## load: after a stop storm, a resumed guest's clock was 2.82 s off (2026-10-16, dev, 1 of 3)
+
+- **Check:** `load.stop_storm`, Dev smoke run `20261016T190717-ed235d`.
+- **What happened:** 3 boxes, each 1c/2 GB holding 512 MB of dirty RAM, stopped at once; each stop took about 13.3 s. After they were started again, one box (`sbx_01M531SFX3GVK2MDAG501ATT05`) had its RAM and its process intact, but its guest clock was 2.82 s off. The state check allows 2.5 s. The 4-box local `load.resume_storm` smoke on Dev had no skew.
+- **Status:** one sample, on Dev, with main's native clock_set (#1609). Watch for it in the twin storm runs (`storm-plan`, `/var/lib/giga/load-storms.jsonl`). If it repeats there, it's a resume clock-sync regression under concurrent resumes.
+
+## limits: the per-sandbox exec guard and the per-org spawn bucket never answer — the org write limit always refuses first (2026-10-16, dev; L19 load.rate_limits)
+
+- **Check:** `load.rate_limits` (`verify/giga/checks_load_cp.py`), run `20261016T190736-2db0a1` on Dev.
+- **Measured:** `POST /exec` at 70/s on one box from one org.
+  - All 564 refusals were `429 too many write requests for this org (20/s sustained)`.
+  - The per-sandbox exec guard never refused once. That guard is `execFlood`, 50/s burst 100, `sandboxes.ts:2379`.
+  - Admitted ran at 20.0/s.
+- **Why:** the per-org mutation ceiling (`PT_ORG_MUT_RATE` 20/s, burst 60, `server.ts` `/v1/*` middleware) runs before routing. It covers every POST, so it is always the first limiter to trip:
+  - **Exec guard:** 50/s per box can't be reached through an API key while the org allows 20/s in total.
+  - **Spawn bucket:** `limits.spawn_org_rate_per_s` 20/s with burst 100 is behind the write limit's 20/s with burst 60 for every create. Bench raises the spawn bucket to 1000 anyway.
+- **Impact:**
+  - These limiters are dead code for org-role keys under default config. Tuning them during an incident changes nothing.
+  - The docs suggest a box can take 50 execs/s, but one org can only send 20 writes/s in total, across all its boxes and including stdin writes. That is the ceiling a stdin-heavy agent hits on prod: one workspace took 937 sheds in 7 days.
+- **Options:**
+  - Exempt guest-RPC reads and writes that are already per-sandbox-guarded (exec, stdin) from the org write budget.
+  - Or raise the org write rate for the exec lane.
+  - At minimum, document that the effective per-org exec rate is 20/s.
+- **Prod size (CP journal, 7 days to 2026-10-17, read-only):** the earlier "937" was an undercount.
+  - **Refusals:** 171,989 429s; **170,860 (99.3%) were `POST /v1/sandboxes/:id/processes/:handle/stdin`**, almost all from one workspace.
+  - **That workspace:** 1.40 M stdin writes across 1,077 sandboxes, 12.2% refused.
+  - **Rates:** the org's total stdin was ≥20/s for 40,608 s and peaked at 79/s. The busiest single sandbox peaked at 54/s, inside the exec guard's 100 burst.
+  - **Other refusals:** exec 279, process start 277, delete 165, create 127.
+- **FIX: PR #1657** (`fix/process-io-not-org-mutation`). `stdin`/`resize`/`signal` now draw from their own per-org budget, `PT_ORG_PROC_IO_RATE`/`_BURST` 200/400: 2.5× the 79/s peak and 10× the mutation rate.
+  - **Per-sandbox guard:** made configurable (`PT_SBX_RPC_RATE`/`_BURST`, still 50/100), and now the one that answers a one-box flood.
+  - **Refusals:** every 429 now carries `code` and `bucket` (`org_mutation`, `org_proc_io` or `sandbox_rpc`).
+  - **Unchanged:** mutations (exec, process start, create and the rest) keep the 20/s budget.
+  - **L19 tightened** (`86903ccae`) to assert the new contract. Before the deploy it FAILS on Dev, run `20261017T140825-2e3d35`:
+    - stdin at 40/s on one box was shed 209 of 462 times by `org_mutation`, and mutations beside it 25 times;
+    - a one-box stdin flood was refused 1,238 times by `org_mutation`, admitting 20/s.
+  - **After the Dev deploy** (Dev on `d338ee177`), run `20261017T142641-2aa71c` **PASSES**:
+    - stdin at 40/s: 0 of 462 shed, and 0 mutations shed beside it;
+    - a one-box flood at 150/s was refused only by `sandbox_rpc` (898 times), admitting 50.2/s against the documented 50;
+    - mutations are unchanged: burst ~61 (documented 60), sustained 20.08/s, 0 sheds at 0.8×, and the 429 contract is intact.
+  - **Still open:** the spawn bucket stays shadowed for creates.
+
+## storage: a deleted sandbox keeps its S3 snapshot objects (2026-10-16, bench; found by the L18 reclaim probe)
+
+- **Probe:** `checks_load_time.s3_objects()`, a read-only LIST of `<PT_S3_PREFIX>/vms/<sid>/` with the CP's own credentials.
+- **Evidence (bench, 19:10 UTC):** 6 sandboxes deleted 30 min to 6 h earlier that had published stop snapshots (`snap_refs_uploaded_at` set) still own 5, 8, 8, 8, 16 and 16 objects. A box that never stopped owns 0.
+  - The objects are per-generation `memory.manifest`, `rootfs.manifest` and `sidecar.tar` under `cas/vms/<sid>/generations/…`.
+  - cas-gc only deletes chunks no live manifest references. These manifests are never deleted, so the chunks they reference look live too.
+- **Effect:** every stopped-then-deleted box leaks its manifests plus every chunk only those manifests reference. This matches the prod S3 growth note (267 TB, "reaper unwired").
+- **Guard:** `load.lifecycle_churn` FAILS its reclaim guardrail while this stands, with the counts in `metrics.reclaim`.
+- **Fix direction (not done here):** on delete, or in a reaper after a retention window, remove `vms/<sid>/` once no other row (fork, clone or template) references its generations. Then cas-gc reclaims the chunks.
+
+## observation (no check fails): bench host-agent RSS is 989 MB with 2 VMs (2026-10-16 19:10 UTC)
+
+- `host_probe` read `platinum-host-agent` at VmRSS 989 MB, 93 threads, 15 FDs on the twin.
+- `load.soak` now samples it every minute and fails on growth that the live boxes don't explain. Whether ~1 GB is a steady state or a leak comes out of the first soak.
+
+## perf (Dev, 2026-10-16): a guest-contract rebuild makes the default template cold for ~1 h
+
+- **Seen:** giga `create_hot` TTFC on Dev was 700–800 ms at 14:50–16:34, then 1,268–1,346 ms in the 17:20 and 18:30 devwatch runs (+70–83%).
+- **Source (Dev DB `host_commands`, giga creates, host time per template per hour):**
+  - the `-g1` default build (`tpl_01M52ZCQW1BZ8T8BPVPHW8QNWT`, ready 18:26) ran at host p50 **1,313 ms in 18h** and **747 ms in 19h**;
+  - it recovers once its chunks are hot on both hosts;
+  - pickup stayed 7 ms all day, so this is not the CP.
+- **Meaning:** #1633 makes sure nobody *waits for a build* after a guest-contract bump. Everyone still pays the cold-chunk path on each host until the new build is warm.
+- **Before the prod rollout** (`flags.inline_guest_contract`):
+  - pre-warm the new build on every host (the idle-template warmer) before the default flips to it;
+  - or flip per host only when its cache holds the new build.
+- **Measure on prod:** `prod_tail.py` create p50/p90 for 2 h after the flag.
+
+## harness: a sweep run outside the target's lock deleted a running proof's boxes (2026-10-16, lane)
+
+- **Seen:** lane proof run `20261016T211505-8ddbca`. `archive.deep.contract_and_errors` and `files.deep.native_crud_contract` waited on boxes that were deleted 1 s after they were created; every later call got 404.
+- **Cause:** found by the lane agent (load-lane.md). A `giga.py sweep --target lane --older-min 0` ran outside `lane-run` while the proof ran. A sweep deletes every giga-tagged box on the target, whatever run made it.
+- **Rule:** never sweep a target without holding its lock. The load plans sweep inside `lane-run` / `twin-run`.
+- **Also seen in that run:** `lifecycle.stop_start_wait_params` reported "the VM kept running through the stop". It is not reproduced: 4/4 pass alone, and the guest clock after a real stop/start on the lane is ±30 ms. The host's own record shows the stop (436 ms) and the start (238 ms). Watch it in the scheduled runs.
+
+## continuity (Dev, 2026-10-16 21:15 UTC): two independent process streams stalled 1.6 s together at no load
+
+- **Check:** `continuity.matrix`, cells W5×C0 and W7×C0 (CONTINUITY.md). Run `20261016T211524-9997f0`, rep 1 of C0, slice 21:15:32–21:16:02 UTC.
+- **Seen:** the PTY echo stream (W5) and a 20 lines/s log stream (W7) both went 1.6 s without a byte, against a 1 s budget, in the same slice. Different boxes, same org, no aggressor running. No stream error events. The other 2 C0 reps and all 9 loaded reps stayed under 0.5 s.
+- **What else ran:**
+  - that slice starts with W1's create (flow.agent_quick_session) on Dev;
+  - devwatch's full Dev run (203 checks, 4 at a time, 21:10–) ran for the whole matrix, so "no load" was not idle.
+  - The stall may be devwatch's own load (burst/storm checks), not a single create.
+- **Hypothesis (unproven):** a create on the same host holds the host-agent's VM lock (`vmsMu`, see memory "Agent HTTP/2 wedge": 17 s heartbeat builds) and stalls other boxes' `procLogs` reads.
+- **Next:** the matrix now records `max_gap_at`. Line it up with the host-agent journal's create timings on the next occurrence. A direct repro: one W7 stream plus a create on the same host, repeated.
+
+## continuity (Dev, 2026-10-16): a box's 2nd and 3rd stop take 7–9× its first
+
+- **Check:** `continuity.matrix` W8 (long-lived agent: 128 MB of RAM state plus a ticking process, through 3 stop/resume cycles), at C0 with no load.
+- **Seen:** median stop_1 610 ms, stop_2 4,346 ms, stop_3 5,439 ms. Under load the same steps reach 11.9–13.0 s.
+- **Hypothesis:** the next stop waits for the previous stop snapshot's upload or publication still in flight. See the stop-snap TTL (#1602) and the stop-snap upload pipeline.
+- **Why it matters:** agents stop and resume the same box all day (autostop/wake). Each cycle after the first is 4–5 s slower to stop, and with cold starts close behind, that is user-visible.
+- **Root cause (2026-10-17, Dev host journal, sbx_01M556C5KMESZVDQ9EM7GN7GEF):**
+  1. **Superseded-upload unwind wait** (all lanes). `upload lock acquired after 3.047s` / `2.379s` on stops 2 and 3: the stop waits for the cancelled previous upload to return (`pause.go` `acquireSnapUploadLockForStop`), and `cas.ChunkAndUpload` drained every queued cache primer first. One unbounded goroutine per dedup-hit chunk, and the producer loop never checked ctx. Unit model: 951 ms → 24 ms.
+  2. **Dense memory image after the first resume** (Dev only). pause+save 2,585 → 5,790 / 6,357 ms; the image went from 684 MiB sparse to 2,048 MiB in one extent. Dev's CH lacks hole-aware prefault patch 0004 (`no SEEK_HOLE` absent from both Dev hosts' binary); all 5 prod hosts have it. Installing a patched CH on Dev waits on #1605: `deploy-ch.sh` requires the 0005 marker.
+- **Prod (read-only, 24 h, 5 EU hosts):** 98 of 3,612 stops (2.7%) superseded an in-flight upload; wait p50 0.09–0.38 s, max 1.8–6.6 s. Separately, big boxes' stop time follows how much RAM the guest has filled: a 12 GiB Kortix box with a 12,165 MiB image paused+saved in 9–18.6 s, and after a cold boot (2,360 MiB image) in 1.7 s. Lever: free page reporting / dropping guest page cache before the dump (not done).
+- **FIX:** PR #1662 (cas: prompt cancel, bounded primers). Check `lifecycle.repeated_stop_latency` (Dev pre-fix FAIL: 494 → 3,903 → 5,598 ms). Twin rating `gh-fix-stop-supersede-prompt-cancel-51b324e` queued at priority 0.
+
+## harness (2026-10-16): "the VM kept running through the stop" on twin/lane was a witness race, not a platform bug
+
+- **Seen:** `lifecycle.stop_start_wait_params` failed with a freeze gap of 0.157 s on the twin (run 20261016T190500-afec2a, `sbx_01M5327QFCXTVNXHHBEJHK7A9Q`) and 0.139 s on the lane (run 20261016T211505-8ddbca, `sbx_01M539ANDCG6NX87X91P26F095`). Prod passed (3.83 / 4.24 s) and so did Dev.
+- **The stops were real:** both host journals show `paused+saved in ~400ms` and then `resumed from stop-snap`.
+- **Cause:**
+  - The old `gutil.verify_froze` measured the largest gap between guest wall-clock stamps. A client next to the API (bench CP → 127.0.0.1 / the lane CP) read the tick file ~80 ms after the resume, before the guest ticker had written any post-resume stamp (its `sleep 0.1` was frozen mid-way). The file held only pre-stop stamps, so the max gap was one tick (~0.14 s).
+  - Dev and prod clients go over the internet (~100 ms per call), so a stamp always landed first.
+- **Fix:** `feat/giga-eval` 2fbb713df, deployed to /opt/giga.
+  - The witness now **counts** stamps against host time: a running guest writes one every ~0.105 s, a frozen one writes none. It also waits for 2 fresh stamps before reading, and it reports separately a frozen guest whose clock was not stepped forward afterwards (a real bug class).
+  - `startkind.resume.*` cycles now require both a counted freeze (≥ 0.5 × the hold) and the host's `[resume-timing]` line. Before this, a stop that never stopped passed start-kind as a fast resume (RAM, process and clock all survive it).
+  - **Proof:**
+    - Dev passes: frozen 4.67 s, 4.00 s; resume_fresh min 2.41 s.
+    - Through the `stop_lie` mutation proxy, both `lifecycle.stop_start_wait_params` and `startkind.resume.local_fresh` FAIL ("33 stamps … only -0.03 s unaccounted"), as they should.
+    - Twin and lane reruns are queued under twin-run / lane-run (`/var/lib/giga/freeze-twin.log`, `stopwait-lane.log`).
+- **Past numbers:** none invalidated.
+  - Suite and rating resume units are the host's `resumed from stop-snap in N ms` lines, matched per verified start (`suite.py` resume_scenario marks the run invalid otherwise).
+  - Every past twin start-kind resume row carries host `resume_total` with mode `memory_snapshot`.
+- **Minor platform note:**
+  - The pre-#1609 clock-sync script runs `sh -lc`. On kortix-twin (conda), the login profile prints `/opt/conda/bin/xz`, so `parseClockSync` logs `result=FAILED` although the set landed (`after == host_now`).
+  - It also puts ~225 ms of login-shell time on the resume path: the twin's 481 ms resume vs the lane's 214 ms with native clock_set.
+  - main's native `clock_set` (#1609) removes both for guests with the cap. The script fallback still uses `sh -lc` and would still mis-log on such images.
+
+## perf (load lane, prod code e4ebc8cd8, 2026-10-16): the remote resume tail collapses under prod's own mix
+
+- **Check:** `load.prod_mix_open` (L3), run `20261016T212708-795f40` on the 2-host load lane: 11 orgs, 88% of starts remote (evicted after publication), open loop.
+- **Numbers:**
+  - remote resume p99 is 465 ms solo, **2,993 ms at 1×** prod's average rate, 1,031 ms at 2×, and **8,785 ms at 4×**;
+  - p50 barely moves (418 → 454 → 476 → 633 ms): the damage is all in the tail;
+  - start 503 sheds: 16/108 at 1×, 0 at 2×, 81/366 at 4×.
+- **Why it matters:** remote resume carries 86% of prod's user wait (exam weight .863). A tail that grows 6× at prod's average rate, on hosts doing nothing else, means prod users see multi-second resumes whenever starts cluster.
+- **Where the time goes:** host journals, `[resume-timing]`, 21:28–21:59 UTC, both lane hosts.
+  - `stop_snapshot_resume` (restore + boot) stays flat at p50 207 / p99 442–549 / max 633 ms.
+  - `stop_snapshot_fetch` (`cas_tiered`) is p50 136–139 ms, but p99 is 1,448 / 8,295 ms and max 8,479 / 8,577 ms.
+  - Every slow fetch spends it in **`memory_materialize`**: 8,202–8,409 ms, while `rootfs_materialize` takes 216–513 ms.
+  - The slow ones cluster at **8.2–8.6 s**: a fixed stall, which smells like a per-request timeout of about 8 s on a memory-chunk GET followed by a retry, not bandwidth.
+- **Next:**
+  - find the timeout or hedge on the CAS memory-chunk GET path (host-agent cas_tiered materialize) and hedge the slow GET instead of waiting it out;
+  - L26 `load.s3_saturation` (queued in giga-more-plan) tests the same path with uploads at the same time.
+
+## chaos (load lane, prod code e4ebc8cd8, 2026-10-16): after a 30 s host↔CP cut, boxes /start said "running" answer 409 `sandbox_not_running` (state `starting`)
+
+- **Check:** `load.chaos` fault (f) `cp_link_drop`, run `20261016T215939-421d55`, rows in `/var/lib/giga/load/20261016T215939-421d55/chaos-f.jsonl` on the bench CP.
+- **Seen:**
+  - 3 starts returned 200, then their first exec got 409 (each took 30 s);
+  - 30–33 s after the cut ended, exec/expose on 3 boxes got `409 {"code":"sandbox_not_running","state":"starting"}`, 13 times;
+  - the 20 exec 504s during the cut are retryable and expected.
+- **Why it matters:** `sandbox_not_running` is a 409 that SDKs treat as final. During and just after a CP↔host blip, users are told a box they just started is not running.
+- **To find:** the CP's state transitions for those boxes around 22:32:30–22:33:20 UTC on the lane: `host_commands` and `sandboxes.state`, plus the host agent's re-sync after it reconnects.
+- **Not a platform bug in the same run:** a remote resume that came back cold (RAM lost). The load harness evicted the local stop snapshot when the S3 upload finished, but the snap-refs POST to the CP failed under the cut. Prod's evictor waits for the CP (`snap_refs_uploaded_at >= stopped_at`). The harness now applies the same rule (`loadmix.refs_acked`, commit 78f44d4fd).
+- **Gap the run exposed:** with no local stop-meta and no CP refs, the host "recovered as a disk-only stop (cold boot)" and `/start` answered 200. The resume response doesn't say the RAM is gone (`resumedFrom: "legacy"` is only in host_commands.result). A client can't tell.
+- **Root cause, 409 after the cut (2026-10-17):** not a state regression. `/start` and `/resume` (`apps/api/src/api/sandboxes.ts`, the main start and resume paths' final `c.json({id, state: finalState})`) answered **200** whatever state the `wait_for_state=running` wait ended on. The 30 s wait expired during the cut with the row still `starting`, and the client got 200 `{state: starting}`. The join path (`joinOrRefuseStart`) already answered 202. `/stop` and `/pause` had the same shape.
+- **FIX: PR #1648 (control plane):** an expired wait on a box still on its way answers 202 + `Retry-After: 5` + `wait_timed_out: true` on `/start`, `/resume`, `/stop` and `/pause`. The same PR adds the restore signal below.
+- **Root cause, silent cold boot:** `loadAndResumeLocked` (`hosts/host-agent/cmd/host-agent/pause.go`) decides `disk_only` vs `memory_snapshot` (resume timing mode), but the `sandbox.start` result (`snapshotStartCompletionResult`, `main.go`) carried only the capture identity. **Prod prevalence (host journals, 7 days, five EU hosts):** 233 of 90,874 stop-snapshot resumes (0.26%) were `disk_only`. 220 of them followed "wedged guest — stopping disk-only"; 5 "final commit never landed", 5 "cold-booting on head", 4 "cold-booting on the current mounts".
+- **FIX: PR #1649 (host agent):** the start result carries `restore` (memory | disk_only | running) and `ramRestored`. Twin rating `gh-fix-host-start-restore-result-e0f327a` queued; unmerged until WIN/NEUTRAL.
+- **FIX: PR #1648 (control plane):** stores `metadata.last_start`, emits a `start_ram_not_restored` event, and the `/start`, `/resume`, Daytona start and E2B connect/resume answers carry `restore` + `ram_restored`.
+- **Checks** (`verify/giga/checks_restore.py`): `lifecycle.expired_wait_is_202` FAILs on Dev pre-fix (reproduces it in 1.5 s with `wait_timeout_ms=1`); `lifecycle.start_reports_restore` (light); `lifecycle.cold_start_reports_ram_lost` (destructive: marks one test box's stop-meta `disk_only` on its host).
+
+## infra: every VM host reserves 8 GiB of 2 MB hugepages that no VM uses (2026-10-17, prod read-only + twin)
+
+- **Seen:** prod `.121` and `.125` (and the twin) report `HugePages_Total 4096`, `HugePages_Free 4096`, `Hugetlb 8388608 kB`: 8 GiB reserved, 0 used.
+- **Cause:** `infra/01-bootstrap.sh:130` writes `vm.nr_hugepages = 4096` with the comment "Hugepages back microVM guest RAM". But the host-agent starts Cloud Hypervisor with `--memory size=…,thp=on,shared=on` (transparent huge pages on a shared memfd), not `hugepages=on`, so hugetlbfs is never touched.
+- **Cost:**
+  - **Fleet:** ~48 GiB of RAM across 6 hosts that no tenant can use.
+  - **Twin (64 GB):** 13% of its RAM. The measured RAM guard (`mem_used_pct = 1 - MemAvailable/MemTotal`) counts the reservation as used, so the twin hits it ~13 points early. `pt-vms.slice` MemoryMax=90% also leaves less real headroom than intended, because the reservation sits outside the slice too (L14 phase B: host MemAvailable 2.0 GB while the slice was still at 52 GB of its 57 GB max).
+- **Fix options:** drop the reservation (`vm.nr_hugepages = 0`) on VM hosts, or actually back guests with hugetlbfs (`hugepages=on`) and size the pool to the workload. Either is a host roll; measure on a canary.
+
+## load L14: when tenants use RAM the platform overcommitted, every box on the host freezes (2026-10-17, twin)
+
+- **Check:** `load.memory_pressure` phase B. The twin runs prod's `overcommit.ram_alloc_ratio=1.3` and prod's `pt-vms.slice` (MemoryHigh=80%, MemoryMax=90%, installed 2026-10-16, see bench-env.md).
+- **Repro:** 8 × 4c/8 GB boxes are admitted while idle (64 GB allocated on a 63.6 GB host). Each then touches 90% of its RAM.
+  - pt-vms.slice reaches MemoryHigh, logging 204k `high` events in ~2 min, with no OOM kill and no `max` event.
+  - Every box's exec then times out (504) or answers 409.
+  - Host MemAvailable falls to 2.0 GB with the slice at 52 GB, below its 57 GB MemoryMax, because of the 8 GiB hugepage reservation above.
+  - The scenario's brake then SIGKILLed the VMMs, and the API reported them `failed-start`, honestly.
+- **Why it matters:** overcommit 1.3 is safe only while tenants don't use what they were sold. When they do, the response is not "one box OOM-killed": every box on the host stalls under MemoryHigh reclaim. With no swap, nothing can be reclaimed from guest memory, so the stall lasts until something dies.
+- **Phase A, the placement guard:** admitting one box at a time with its RAM touched, the CP admitted box 7 at 86% host used (CP saw 85.9%), which is correct below the 90% line. The re-run measures the boundary itself (an ask at ≥90% must be refused).
+
+## load L15: a files PUT on a full guest disk answers 500 `internal` (2026-10-17, twin)
+
+- **Check:** `load.disk_pressure` phase A.
+- **Repro:** fill the guest's root disk to ENOSPC with `dd`, then `PUT /v1/sandboxes/:id/files?path=/root/x` (64 KiB). The answer is `500 {"error":"write /root/after-full.txt: no space left on device","code":"internal"}`.
+- **Want:** a 4xx (e.g. 507 Insufficient Storage) with a machine code (`no_space`), so SDKs can tell the user's full disk from a platform fault.
+- **Everything else in that phase behaved:**
+  - exec still answers on the full disk (13 ms);
+  - `dd` gets ENOSPC cleanly (10 GB at 403 MB/s);
+  - files written before survive removal and a stop/start (sha-checked).
+- **FIX: PR #1660 (merged `49a2fc640`).** Guest ENOSPC/EDQUOT naming the written path → `507 disk_full` with how to grow the disk (`POST /resize {disk_gb}`). The same words from the host or transport stay 500. PUT and mkdir; docs/filesystem.md.
+
+## prod: a host-agent restart orphans the command it just claimed; create's expired wait answers 201 (2026-10-17, prod .122 canary roll)
+
+- **Caught by:** the giga prod pulse, `startkind.resume.local_fresh` at 00:17. Its create answered 201 after 30 s with state `provisioning`, and the first exec got 409.
+- **Box:** `sbx_01M53KGWEXY0ZAA81MH991H1SE`. The command `cmd_01M53KGWEXA6ZXY5XAQGNWTNX2` stayed `in_progress` for 40 min, its visibility timeout.
+- **.122 journal:**
+
+  | time | event |
+  |---|---|
+  | 00:17:23.98 | SIGTERM |
+  | .011205 | "shutdown: no command in flight" |
+  | .011973 | the old agent logs the create it claimed in its last poll |
+  | .278 | the process exits |
+
+- **Root causes:**
+  1. The long poll ignored the shutdown context (`main.go` pollLoop, `postJSONClient` without ctx).
+  2. `trackCommandStart` ran inside the spawned goroutine, so `drainInFlightCommands` could count 0 before that goroutine was scheduled.
+  3. Nothing released a dead agent's acked claims before their visibility timeout. `command_recover.go` only knows long ops with markers.
+  4. `POST /v1/sandboxes` (wait) answered 201 for an expired wait. #1648 had fixed /start, /resume, /stop and /pause only.
+- **Prod prevalence (read-only, 30 days, 5 EU hosts):**
+  - 176 agent restarts, and exactly 1 timed-out orphan near a restart (this create).
+  - Claims re-queued with attempts left leave no trace, so 1 is a lower bound.
+  - The reaper timed out 141 other commands with the agent ALIVE (118 sandbox.start, 12 stop, 6 archive at 54 min each). That is the wedged-VMM hang class, not this bug.
+- **FIX: PR #1650** (CP, merge when green):
+  - `POST /internal/hosts/:id/commands/release-claims`: acked claims older than the call are re-queued or failed now.
+  - A create whose wait expired answers 202 + `wait_timed_out` (cold create, replay, root-volume start).
+  - The E2B create answers a 503 `sandbox_not_ready` and destroys the box.
+- **FIX: PR #1651** (host-agent): the poll runs on the shutdown context, `dispatchHostCommand` counts before spawning, and a new agent calls release-claims before its first poll. Twin rating `gh-fix-agent-restart-releases-claims-e7a6b44` is queued at priority 0.
+- **Guard:**
+  - L22 `load.host_upgrade_roll` now bounds orphans by `t_restored`, not `t_inject`; the old bound missed the post-SIGTERM claim. Every create during the roll must complete or shed.
+  - loadmix and `core.create` follow a 202 like a client, and flag a 2xx that is not running.
+- **Lane A/B queued:** `giga-restartfix-proof` (prod build vs #1650+#1651, then L22). Log: `/var/lib/giga/restartfix-proof.log` on the bench CP.
+
+## SEVERITY-2 (latent, prod): the placement guard admits new RAM into a host whose VM slice is already throttling every tenant (2026-10-17)
+
+The memory-guard verdict asked for after L14 run `20261017T002319-aaedc9`. Read-only replay from prod's own numbers.
+
+- **Prod config:**
+  - `overcommit.ram_alloc_ratio = 1.3`;
+  - `host_ram_refuse_pct` = 90 (default);
+  - `pt-vms.slice` MemoryHigh 80% = **309 GB** and MemoryMax 90% = **347.7 GB** on 386.3 GB hosts;
+  - 8 GiB hugetlb reserved and unused (see the hugepages finding).
+- **Guard code:**
+  - `scheduler.ts` `hostHealthGate()` refuses NEW placement when `metadata.mem_used_pct ≥ 90`;
+  - host-agent `memUsedPctFrom` computes it as `(MemTotal − MemAvailable)/MemTotal`;
+  - guest RAM is Shmem (memfd), so it counts as used;
+  - `reserveCapacity` (resident starts) uses the same line.
+- **Ordering of the lines on a prod host:**
+  - The VM slice reaches MemoryHigh when its non-reclaimable memory (guest Shmem + anon) is ~309 GB. Its page cache, 105–176 GB on prod today, is reclaimed first. At that point the host is at ~309 + 8 (hugetlb) + ~6 (system anon) + ~6 (kernel) ≈ 329 GB = **~85% used**.
+  - The placement guard refuses only at **90% used** ≈ 347.7 GB, i.e. guest memory ≈ 327 GB.
+  - So in the band 85–90% host used, the CP keeps admitting boxes while every tenant on that host is in MemoryHigh reclaim. With no swap and guest RAM non-reclaimable, that is a stall, not a slowdown: L14 phase B on the twin turned every exec into 504/409.
+  - At MemoryMax (347.7 GB), cgroup OOM kills a VM, a whole sandbox. Host OOM itself is not reachable on prod: ~18 GB of headroom remains outside the slice. The twin's 64 GB geometry is the exception: it had none, and that is why the scenario's brake fired at 2.0 GB.
+- **Is it reachable with today's tenants?** Guest Shmem ÷ allocated RAM, per host: .121 0.51, .122 **0.68**, .124 0.54, .125 0.51, .126 0.42.
+  - With .122's mix, the slice reaches MemoryHigh at ~454 GB allocated (309 / 0.68). The measured guard fires at ~482 GB. The accounting line is 502 GB (1.3 × 386.3), and the CPU line at its 2.0 GB/vCPU is ~489 GB.
+  - So a .122-like host is admitted 28 GB (~14 boxes of 2 GB) into the throttle band before anything refuses.
+  - Today .122 has 173 GB allocated (35% of the line) and the fleet is at 0.33–0.63 of raw RAM, so this is latent, not live.
+- **Fix:** PR (below). The host-agent reports the VM slice's non-reclaimable memory as a % of its MemoryHigh (`vmSliceMemPct`). `hostHealthGate()` refuses new placement at `overcommit.vm_slice_refuse_pct` (default 95), failing open for agents that don't report it. The guard then fires before MemoryHigh, whatever the host size, hugepage reservation or system overhead.
+- **FIX: PR #1654** (`fix/placement-guard-vm-slice`). The host-agent reports `vmSliceMemPct` (slice anon+shmem ÷ memory.high). `hostHealthGate()` refuses new placement at `overcommit.vm_slice_refuse_pct` (95), failing open; resident starts are untouched. No effect today: prod slices read 17–40%.
+
+## load (lane): a resume storm reproduces prod's /start 503 — 14 of 36 refused "host saturated" for more than 22 s (2026-10-17)
+
+- **Check:** `load.resume_storm` (local variant), target `lane` (2 hosts × 8 CPUs, prod code `git:e4ebc8cd8386`), run `20261017T124145-3d5e95`.
+- **What happened:** 36 stopped 1c/1 GB boxes, each holding 256 MB of dirty RAM and a live process, were all sent `/start` within 5 s.
+  - **Started (22):** p50 900 ms, p99 1,259 ms, against 294 ms solo; 0 state losses; all `memory_snapshot`.
+  - **Refused (14):** `503 {"error":"host saturated — cannot start sandbox right now","code":"capacity","state":"stopped","retry_after":10}`. They were still refused after the client's 5 retries over about 22 s, and stayed stopped.
+- **Host:** CPU peaked at 97.7% (mean 88.9%) during the storm. Disk busy peaked at 65–72%. NIC transmit hit 256 MB/s per host from stop-snapshot uploads.
+- **Mechanism:** the start path (`sandboxes.ts:6498`/`:6621` on prod) refuses when the host's `cpu_used_pct` passes `hostCpuRefusePct()` (`scheduler.ts:243`, `cpu_saturated`). Resuming boxes drive host CPU up for a few seconds, so the later starts in a wave are refused rather than queued. The refusal is already a fast, retryable 503 with a code.
+- **Relation to prod:** this is the same 503 that prod's start path answers 15.6–25.6% of the time (see the #1596 measurements), and the same mechanism behind ~3,400 SDK give-ups a day. The lane now reproduces it on demand.
+- **Next:**
+  1. The rerun retries sheds the way an SDK does, honouring Retry-After for up to 120 s. It measures whether every box eventually gets in, and the time-to-running including sheds.
+  2. Then try the fixes on the lane: queue starts behind a short CPU-recovery wait instead of refusing; smooth the CPU signal; place resumes on the less-busy host.
+- **Root cause:** the second resident reservation in `/start` calls `reserveCapacity()`, and its `AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}` clause (`apps/api/src/scheduler.ts`, in `reserveCapacity`; default 85) reads the last 5 s heartbeat sample, which is instantaneous. Freshly stopped boxes have no generation-bound S3 stop-snap yet, so #1604's relocation is not eligible and the start falls through to that clause and its instant 503.
+- **Prod, read-only:** `/start` 503s went from 16.6% (07:00–19:12, before CP `e4ebc8cd8`; .121 29.6%) to 0.1% (19:14 → 2026-10-17 12:40). Those were the **allocation** ceiling (.121 at 239/240 vCPU), which the CP deploy cleared. The relocation log line appeared 0 times in both windows. Canary .122 and the control hosts are within 0–0.3% of each other after the deploy. The measured-CPU gate this lane run hits has not fired on prod since then; it is a burst risk (morning rush, mass resume after a host restart).
+- **FIX: PR #1656** (`fix/start-admission-queue`): with `placement.start_admission_queue` on (default off), a resident start waits for a per-host start slot instead of refusing:
+  - 8 slots, or 2 while measured CPU is over the line;
+  - per-org fair;
+  - bounded wait (30 s, or the call's `wait_timeout_ms`) and depth (64).
+
+  Allocation limits still apply. Past the bound it relocates if eligible, else answers 503 + `Retry-After: 5` with `reason: start_queue_timeout | start_queue_full`. Merged as `b57aacb8b`, default off.
+- **Lane A/B** (2026-10-17 19:01–19:27 UTC, `/var/lib/giga/admit-proof3/`): a 72-box local resume storm over 10 s on the prod CP `e4ebc8cd8`, vs the same CP plus a backport of #1656 with the flag on. Restored to prod's hashes afterwards.
+  - **Prod CP:** 0/72 first try, 228 sheds (503 capacity), time to first command p50 30.5 s, p99 40.7 s, last box running at 43.1 s.
+  - **Admission:** 64/72 first try, 8 sheds, p50 3.9 s, p99 18.7 s, last box at 28.5 s.
+  - **Both:** 0 state losses; host CPU mean 78% (prod) and 92% (admission).
+  - **L3 prod mix 1×/4× with admission:** PASS. Sheds 1 / 54, against 17 / 202 in an earlier prod-CP window (00:08); 0 hard errors; remote resume p99 864 / 1,682 ms.
+- **Harness traps hit on the way:**
+  - A 36-box storm did not reproduce reliably: the starts reserved before the 5 s heartbeat CPU sample rose.
+  - CPU burners on the hosts also starved the storm's own setup creates.
+  - `pkill -f` and plain `pgrep` HANG on both lane hosts: zombie VMMs in exit_mm, the same kernel 6.8.0-88 bug as prod.
+- **Next:** turn the flag on in prod after the train carrying it is live, watching `/start` 503 share and the start p99 in `prod_tail.py`. Tune `start_admission_slots_saturated` (2) up if the lane shows headroom.
+
+## volume: `two_writers_merge` was a CHECK race, not a platform bug (2026-10-17)
+
+- **Seen:** `volume.deep.two_writers_merge` flaky, 2 of 4 on Dev today. Every failure: B's explicit commit `outcome: noop`, and the volume ends with A's `same.txt`.
+- **Cause:** vold commits a mount's writes in the background on its own debounce (cadence commits).
+  1. B's write was carried by B's cadence commit before A's explicit commit landed.
+  2. A's commit was then the last to land and won. That is the documented rule (docs/volumes.md "the last commit to land wins").
+  3. B's explicit commit was a correct `noop`.
+  The check assumed the explicit commits set the order.
+- **FIX (check, `feat/giga-eval` 333f6b7c6):** A writes and commits; only then does B write, from its stale base, and commit. B's change lands after A's whichever commit carries it. Tightened: it also asserts A's commit is on the volume first.
+- **Start-from-archived 404 (compat C8):** closed, not reproduced.
+  - **Evidence:** seen once (dev 2026-10-16 14:01, before #1631 canonicalized compat ids on /v1). Since then `compat.daytona_rest_fork_archive` passed its archive→start step in 32 of 32 runs that reached it (17 dev, 15 bench).
+  - **Other failures:** 3 more dev runs failed earlier, at create (503 no capacity).
+
+## load (twin): a stop storm stalls co-located execs — victim exec p99 20 → 217 ms (10.7x) while 20 snapshots hit the disk at 3 GB/s (2026-10-17)
+
+- **Check:** `load.stop_storm`, target `bench` (twin, 1 host × 8 CPUs, prod host build), run `20261017T142703-a45e0d`.
+- **What happened:** 20 × 1c/2 GB boxes, each with 512 MB of dirty RAM, stopped at once. A victim box on the same host ran `exec true` every 200 ms plus a create cycle.
+  - **Stops:** p50 3.5 s; all 20 stopped within 4.7 s.
+  - **Host during the storm:**
+    - disk write peaked at **3,024 MB/s**, the busiest disk at **98%**, iowait at **82%**;
+    - Dirty+Writeback peaked at **6.5 GB**;
+    - NIC transmit sat at a 256 MB/s ceiling while uploading.
+  - **Victim exec:** p50 unchanged (6.0 → 6.4 ms); p90 10.5 → 40 ms; **p99 20.3 → 216.5 ms**; max 426 ms.
+  - **Victim create:** TTFC p50 816 → 916 ms, fine. One create in the storm was refused `503 no capacity`.
+  - **Publication:** every snapshot published to S3, at p50 **120 s** and max 143 s after its stop call (`snap → S3 elapsed` p50 114 s). They queue behind one ~2 Gbit/s upload.
+  - **State:** every box resumed as the same machine (0 state losses).
+- **Why it matters:** a burst of stops, such as an org's agents finishing or auto-stop sweeps, stalls everyone else's commands on that host for ~0.2–0.4 s at the tail. #1560's ionice is meant to prevent exactly this. The stall comes from the page-cache writeback (6.5 GB dirty) hitting the md RAID, not from the guests.
+- **Next:**
+  - Check whether the snapshot write path is ionice'd on this build (#1560) and whether it writes through the page cache. Bounded dirty memory for the snapshot writer (O_DIRECT, or `sync_file_range` pacing) would cap the stall.
+  - Re-run `load.stop_storm` with the candidate.
+- **Status of the obvious remedy:** #1560 ("optionally idle-class the stop-snap CAS read", flag, default off) is still **OPEN**, so prod and the twin run the stop-snapshot path without ionice. It also covers only the CAS *read* side. The 6.5 GB of dirty writeback seen here is the write side. This check is the before/after measurement for any fix there.
+
+## load (lane) + prod: "state loss under a resume storm" was two bugs — the harness deleted unpublished snapshots, and prod discards RAM when a guest flushes slower than 10 s (2026-10-17)
+
+- **Run:** Load Lab `ll-20261017T185208-e22c`, lane (2 hosts, prod build e4ebc8cd8, prod CH + kernel), C2 resume storm at 0.3 small + prod mix 1×. Host CPU peaked at 0.99 on both hosts. **state_loss 98.** The lane CP journal showed `prefault-ram-discarded`.
+- **Cause 1, harness (all 98 on the lane):** C2's remote round evicted right after the stop call. Stop returns before the upload, so the evict's `rm -rf stop-snap snap-upload/<sid>` deleted each box's only snapshot.
+  - The upload of the now-empty staging dir logged `snap→S3 partial … rootfs=0B mem=0B`.
+  - The next start found no stop-meta: `recoverMissingStopMeta` cold boot, RAM lost.
+  - The host's CPU-saturation hypothesis was **not** the lane cause.
+  - **FIX (harness, `feat/giga-eval` bd327c6c2):**
+    - `aggressors.C2.round` waits for `published()` and evicts only proven boxes;
+    - `checks_load_storms.evict(..., proven=)` refuses the rest;
+    - every evictor (integrity, startkind, survival, storms) now treats a `partial` or `mem=0B` line as *not* published.
+- **Cause 2, prod (real):**
+  - **Where:** `hosts/host-agent/cmd/host-agent/stop_quiesce.go`: `stopFreezeRPCTimeout` = 10 s, and `classifyStopFreeze` gives any timeout `stopQuiesceRefused`. Then `pause.go` (the `freezeGuestForStopSnapshot` call, ~l.1255) stops disk-only and the RAM is discarded.
+  - **Why:** FIFREEZE returns only after every dirty page is flushed, so a guest that is slow to flush got the verdict meant for dead block I/O.
+  - **Prod, read-only, 7 days to 2026-10-17:** **227** such stops: .122 57, .124 48, .125 47, .121 44, .126 31. Each logs two lines; a first scan counted ~420 by counting both.
+    - **Spike:** 125 of the 227 on 2026-10-13, the disk-I/O incident day: .122 33, .124 32, .125 30, .121 19, .126 11.
+    - **Errors:** mostly `vsock.sock: i/o timeout`, a minority `unreachable`.
+  - **CPU correlation (sar, 10-min samples, each event joined to its host's sample):**
+    - busy % at event p50 57 vs 43 for all samples;
+    - iowait at events about **2×** the host median (11–13% vs 6–9%);
+    - load1/core about 2×;
+    - only .122 has most events (30/57) in its busiest 10% of samples; the others 0–13%.
+    - **Reading:** a slow flush on a busy data disk, not CPU saturation.
+  - **Dev:** 1.5–1.7 GB dirty stopped in 10.8–22 s with RAM kept.
+  - **FIX (host, PR #1669, f09a887):** progress-aware pre-flush before the freeze.
+    - Guest `sync` while Dirty+Writeback drains (above 128 MiB), up to 60 s.
+    - No progress for 6 s means dead I/O: abandoned, and the stop stays disk-only.
+    - Go tests fail-before/pass-after; 4a3be62 adds tolerance for one slow meminfo read (a CPU-saturated host) and fails on f09a887.
+- **Check:** `startkind.resume.local_under_host_load` (correctness, heavy, `serial=True`, `feat/giga-eval` 20bc36f0f + fc50d5884).
+  - **Setup:** every host's CPU spun, 4 direct-write streams on the data disk, ~1.5 GB dirty in the guest at each stop.
+  - **Pass:** the same machine comes back, and no host logs `stopping disk-only`.
+  - **Twin:** the rating runs it (light,heavy) on both arms.
+  - **Lane A/B:** `/root/preflush-ab.sh` (A-prod / B-1669 / A2 / B2) under `lane-run preflush-ab`; results in `/var/lib/giga/preflush-ab/summary.jsonl`.
+- **Rating:** `gh-fix-stop-preflush-before-freeze-4a3be62`, `--base prod`, priority 0 (f09a887 superseded). PR head 33f68d1e7 differs by a comment only.
+
+## perf: freed guest RAM rides in every stop snapshot — free page reporting removes it (2026-10-17, lane A/B)
+
+- **Mechanism:** the sparse stop snapshot (CH `write_region_sparse`) skips memfd holes, but freed guest pages stay data. With `--balloon size=0,free_page_reporting=on` (`PT_CH_FREE_PAGE_REPORTING=1`), CH punches reported free 2 MiB blocks out of the memfd (`balloon.rs` `release_memory_range`).
+- **Lane A/B** (prod head e4ebc8cd8 + flag, same binary in both arms, 8 GiB box, 2 reps, every resume state-verified 16/16):
+
+  | Workload | Image | 1st stop | 2nd stop | Remote resume |
+  |---|---|---|---|---|
+  | 5 GiB anon freed | 5,602 → 608 MiB | 3.91 → 0.66 s | 10.1 → 0.75 s | 1,883 → 843 ms |
+  | 3 GiB file deleted | 3,644 → 501 MiB | 2.68 → 0.57 s | 6.55 → 0.71 s | 1,576 → 1,056 ms |
+  | live page cache / idle | unchanged, no regression | | | |
+
+- **Prod read-only** (24 h, 5 hosts, 547 remote resumes): the snapshot data share of RAM is p50 0.48 and p90 0.99. 12 GiB boxes (222 resumes): 88% data, served from host caches. 4 GiB boxes (251): 47% data, S3 p90 1.5 GB, memory materialize p50 2.3 s / p90 5.9 s.
+- **FIX:** PR #1673 (default off). Twin rating gh-perf-ch-free-page-reporting-d597073 with the flag on, priority 0.
+- **Guard:** `snapshot.freed_memory_leaves_the_image`.
+
+## load (lane + twin): forks of one parent are served one after another — ~190 ms per extra child; a fan-out of 20 waits 10.9 s for its last child (2026-10-17)
+
+- **Check:** `load.fork_storm`, target `lane` (2 hosts), run `20261017T220358-03d59a`. Twin run `20261017T143836-c3a904` agrees.
+- **What happened:** the parent was 1c/2 GB with a 768 MB working set on disk. Forks were fired at once from a barrier.
+
+  | children | TTFC p50 | TTFC p99 | ms per extra child |
+  |---|---|---|---|
+  | 1 (warm single) | 3.28 s | — | — |
+  | 5 | 3.55 s | 3.64 s | 29 |
+  | 10 | 5.16 s | 5.53 s | 176 |
+  | 20 | 10.05 s | **10.92 s (3.3x single; guardrail ≤ 3x broken)** | 190 |
+  | 36 | 15.4 s | 16.9 s | 195 (+6 shed `503 host saturated — cannot place fork`) |
+
+  Every child had the parent's bytes; siblings were isolated; disk was 3.0–3.8 MB per child; parent exec p99 stayed at or under 103 ms. On the twin: p50 2.6 / 3.6 / 6.7 s at 5 / 10 / 20, about 270 ms per child.
+- **Reading:** child TTFC grows linearly with fan-out at a constant per-child cost. The children are created one after another, not side by side. A cause in the fork path (a per-parent lock or a sequential clone step) is the next thing to read. Agents that fan out 10–20 workers wait 5–11 s for the last one.
+
+## load (lane): the stop-storm exec stall reproduces on 2 hosts — victim p99 16 → 216 ms (13x), disk 99.9% busy (2026-10-17)
+
+- **Check:** `load.stop_storm`, target `lane`, run `20261017T215215-f793c4`. 32 × 1c/2 GB boxes with 512 MB dirty RAM, stopped at once.
+- **Result:**
+  - Stop p50 4.3 s.
+  - Victim exec p50 7.8 → 8.9 ms; **p99 16.4 → 215.5 ms; max 618 ms**.
+  - Host: 3.0 GB/s writes, the busiest disk at **99.9%**, 7.1 GB dirty, iowait at 71%.
+  - Publication p50 118 s, max 211 s.
+  - Victim create unaffected (792 → 793 ms).
+- Same mechanism as the twin finding above. The host baseline was 20–39% CPU from the shared lane.
+
+## harness (fixed): the first lane cold-wave numbers timed a 2 GB sha256, not the start (2026-10-17)
+
+- The lane's `load.cold_template_wave` run `20261017T220700-b99a0e` reported cold TTFC p50 37 s and warm 26 s. "TTFC" ended at `sha256sum` of the 2 GB blob, in 32 guests at once, on 100% host CPU.
+- **Fixed in `94b6b56ba`:**
+  - TTFC ends at `echo ttfc`.
+  - The bytes are checked after the clock stops: a 64 MB prefix on every box, the full 2 GB on 4.
+  - The fetch rule judges each host, since one fetch per host is correct. The lane pulled 4.6 GB for a 2 GB template over 2 hosts, which is ~1 fetch per host.
+- Usable from that run: materialize took p50 10.2 s cold vs 4 ms warm, with no hot-gate wait (`gate=None`).
+
+### update (lane round 2, idle lane): the resume-storm sheds are the platform's own, and a shed start waits ~40 s
+
+- Run `20261017T221629-9c5ece` started with the lane idle: host baseline 13% CPU on both hosts. The harness now retries sheds the way an SDK does (Retry-After 10 s).
+- **Result:** 36/36 eventually running, 0 state losses.
+  - **First try (23):** TTFC p50 760 ms, p99 1,084 ms.
+  - **Shed (13):** refused **52 times** (`capacity`) between them, and reached running only after **p50 40.5 s** (p90 40.7 s).
+- So about 1 in 3 starts in a 36-box local resume wave costs its user ~40 s instead of under 1 s. The idle baseline rules out other plans' load.
+- The remote and mix waves on the same lane shed **0**: fetch latency spreads the restores out in time. A local wave restores all its memory snapshots in the same second.
+
+## load (lane): the first creates after a new 2 GB template wait 10–16 s (4–5x warm); one fetch per host holds (2026-10-17)
+
+- **Check:** `load.cold_template_wave`, target `lane`, runs `20261017T224603-1de988` and `20261017T225027-3364af`. Both had a provably cold cache (`cache_was_cold: true`). Lane idle, 13% baseline CPU.
+- **What happened:** a fresh from-spec template with 2 GB of unique data. Each host's chunks and prepared rootfs were dropped. Then 32 × 1c/1 GB creates at once (16 per host), then 32 warm.
+
+  | | cold run 1 | cold run 2 | warm |
+  |---|---|---|---|
+  | TTFC p50 | 10.4 s | 12.8 s | 2.3–2.4 s |
+  | TTFC p99 | 12.2 s (**4.0x** warm) | 15.9 s (**5.3x**) | 3.0–3.1 s |
+  | materialize p50 | 8.8 s | 9.5 s (p99 13.3 s) | 4 ms |
+  | rx per host | 2.32 / 2.32 GB | 2.11 / 2.29 GB | 0 |
+
+- **Correct parts:** every create had the right bytes (a 64 MB prefix on 32 boxes, the full sha on 4). Each host pulled the template **once** (dedup holds), peaking at 437–467 MB/s.
+- **Slow part:** materializing 2 GB takes 9–13 s, about 2x its raw transfer time. Every create in the wave waits for it (no hot-template gate). The first users after a template publish see 10–16 s creates. Kortix publishes 1,306 templates per 30 days.
+- **Next:** for a template whose org is creating, pre-warm its chunks on candidate hosts at publish time; prod has an idle-template warmer, so check whether it covers new versions. Then measure the materialize pipeline itself: chunk fetch concurrency, and decompress (`PT_CAS_COMPRESS=zstd`) against 99% host CPU in the wave.
