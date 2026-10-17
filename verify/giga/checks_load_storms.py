@@ -101,24 +101,43 @@ def stop_box(ctx, sid):
     return sid, (clock() - t0) * 1000.0, code, t_call
 
 
-def start_box(ctx, sid):
-    """POST /start (wait), then the first exec: TTFC ms and the answer, never raising."""
+def start_box(ctx, sid, deadline_s=None):
+    """POST /start (wait), then the first exec: TTFC ms and the answer, never raising.
+
+    A 429/503 with a code is a SHED (LOAD.md §1.3): with deadline_s, the box is retried the way an
+    SDK does, honouring Retry-After (capped at 10 s), until it starts or the deadline passes.
+    `first_ok` says whether the first attempt was admitted; `ttfc` always runs from the first call,
+    so it is what the user waited, sheds included; `sheds` counts the refusals."""
     t0 = clock()
-    code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/start?wait_for_state=running", {}, timeout=300)
+    end = time.time() + (deadline_s or 0)
+    sheds, codes = 0, []
+    while True:
+        code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/start?wait_for_state=running", {}, timeout=300,
+                             retry_503=deadline_s is None, retry_429=deadline_s is None)
+        if deadline_s is None or code not in (429, 503):
+            break
+        sheds += 1
+        codes.append(str((b or {}).get("code") if isinstance(b, dict) else code))
+        if time.time() >= end:
+            return {"sid": sid, "ok": False, "shed_out": True, "code": code, "sheds": sheds, "shed_codes": codes,
+                    "error": f"shed {sheds}x until the {deadline_s:.0f}s deadline: {str((b or {}).get('error') if isinstance(b, dict) else b)[:100]}"}
+        ra = (b or {}).get("retry_after") if isinstance(b, dict) else None
+        time.sleep(min(10.0, float(ra) if isinstance(ra, (int, float)) and ra > 0 else 2.0))
     if code == 202:
         try:
             ctx.wait_state(sid, {"running"}, timeout=300, step=0.1)
         except Fail as e:
-            return {"sid": sid, "ok": False, "code": code, "error": f"never running: {e}"[:200]}
+            return {"sid": sid, "ok": False, "code": code, "sheds": sheds, "error": f"never running: {e}"[:200]}
     elif code != 200:
-        return {"sid": sid, "ok": False, "code": code, "error": f"start -> {code}: {str(b)[:160]}"}
+        return {"sid": sid, "ok": False, "code": code, "sheds": sheds, "error": f"start -> {code}: {str(b)[:160]}"}
     try:
         out, rc, _ = ctx.exec(sid, "echo ttfc", check_rc=False)
     except Fail as e:
         return {"sid": sid, "ok": False, "code": code, "error": f"first exec: {e}"[:200]}
     if out.strip() != "ttfc":
         return {"sid": sid, "ok": False, "code": code, "error": f"first exec printed {out.strip()[:40]!r} rc={rc}"}
-    return {"sid": sid, "ok": True, "code": code, "ttfc": (clock() - t0) * 1000.0, "running_at": time.time()}
+    return {"sid": sid, "ok": True, "code": code, "ttfc": (clock() - t0) * 1000.0, "running_at": time.time(),
+            "sheds": sheds, "first_ok": sheds == 0, "shed_codes": codes}
 
 
 def check_states(ctx, armed, what):
@@ -133,8 +152,12 @@ def check_states(ctx, armed, what):
     return [x for x in par_map(one, list(armed), par=8) if x]
 
 
-def settle_states(ctx, sids, want=("running",), timeout=120):
-    """Poll until every box reports one of `want`; the boxes still elsewhere after timeout."""
+TRANSITIONAL = ("starting", "stopping", "resuming", "pausing", "creating", "pending", "migrating", "restoring", "provisioning")
+
+
+def settle_states(ctx, sids, want=("running", "stopped", "paused", "failed", "error"), timeout=120):
+    """Poll until no box is mid-transition (LOAD.md L5: nothing left transitional after 120 s); a box a
+    shed left 'stopped' is settled, not stuck. Returns the boxes still in another state."""
     end, left = time.time() + timeout, set(sids)
     while left and time.time() < end:
         for sid in list(left):
@@ -319,24 +342,35 @@ def resume_storm(ctx):
                 sid = sids[ix]
                 gate.wait()
                 time.sleep(ix * spread_s / max(1, len(sids)))
-                r = start_box(ctx, sid)
+                r = start_box(ctx, sid, deadline_s=120.0)
                 r["remote"] = sid in evict_set
                 return r
             with cf.ThreadPoolExecutor(len(sids)) as ex:
                 rs = list(ex.map(fire, range(len(sids))))
             t_end = time.time()
             ok = [r for r in rs if r["ok"]]
-            errs = [r for r in rs if not r["ok"]]
-            stuck = settle_states(ctx, sids, ("running",), timeout=120) if errs else {}
+            first_ok = [r for r in ok if r.get("first_ok")]
+            shed_out = [r for r in rs if r.get("shed_out")]
+            errs = [r for r in rs if not r["ok"] and not r.get("shed_out")]
+            stuck = settle_states(ctx, sids, timeout=120)
             losses = check_states(ctx, {s: armed[s] for s in (r["sid"] for r in ok)}, f"resume storm {v}")
             ev = resume_events(ctx, since, sids) if host_ok else {}
             modes = {}
             for e in ev.values():
                 modes[str(e.get("resume_mode"))] = modes.get(str(e.get("resume_mode")), 0) + 1
-            remote_t = [r["ttfc"] for r in ok if r["remote"]]
-            local_t = [r["ttfc"] for r in ok if not r["remote"]]
+            # latency guardrails judge admitted (first-try) starts; sheds have their own rule above
+            remote_t = [r["ttfc"] for r in first_ok if r["remote"]]
+            local_t = [r["ttfc"] for r in first_ok if not r["remote"]]
+            shed_codes = {}
+            for r in rs:
+                for c in r.get("shed_codes") or []:
+                    shed_codes[c] = shed_codes.get(c, 0) + 1
             row.update(ttfc_all=lk.dist([r["ttfc"] for r in ok]), ttfc_local=lk.dist(local_t), ttfc_remote=lk.dist(remote_t),
-                       ok=len(ok), errors=[r["error"] for r in errs][:5], error_n=len(errs),
+                       ttfc_admitted_first=lk.dist([r["ttfc"] for r in first_ok]),
+                       ttfc_after_shed=lk.dist([r["ttfc"] for r in ok if not r.get("first_ok")]),
+                       ok=len(ok), first_try_ok=len(first_ok), shed_boxes=sum(1 for r in rs if r.get("sheds")),
+                       shed_n=sum(r.get("sheds") or 0 for r in rs), shed_codes=shed_codes, shed_out=len(shed_out),
+                       errors=[r["error"] for r in errs + shed_out][:5], error_n=len(errs),
                        state_losses=[f"{s}: {e}" for s, e in losses][:5], state_loss_n=len(losses),
                        stuck_after_120s=stuck, first_running_s=round(min((r["running_at"] for r in ok), default=t_end) - t_storm, 2),
                        last_running_s=round(max((r["running_at"] for r in ok), default=t_end) - t_storm, 2),
@@ -347,14 +381,18 @@ def resume_storm(ctx):
                 ctx.time(f"resume_storm_{v}_ttfc", r["ttfc"])
             report[v] = row
             rules.append((f"{v}: 0 state losses", len(losses) == 0 and not errs,
-                          f"{len(losses)} lost state, {len(errs)} failed: {(row['state_losses'] + row['errors'])[:2]}"))
+                          f"{len(losses)} lost state, {len(errs)} hard errors: {(row['state_losses'] + [r['error'] for r in errs])[:2]}"))
+            rules.append((f"{v}: every box running within 120 s (sheds retried like an SDK)", not shed_out,
+                          f"{len(shed_out)} of {len(sids)} still refused after 120 s; {row['shed_boxes']} boxes shed {row['shed_n']}x {shed_codes}"))
             rules.append((f"{v}: nothing mid-transition after 120 s", not stuck, f"stuck: {stuck}"))
             if remote_t:
                 base = sorted(solo_remote)[len(solo_remote) // 2] if solo_remote else None
                 p99 = lk.pct(remote_t, 99)
                 rules.append((f"{v}: remote p99 <= 3x solo remote", None if base is None else p99 <= 3 * base,
                               f"p99 {p99} ms vs solo {base} ms ({ratio(p99, base)}x)"))
-            ctx.note(f"{v}: {len(ok)}/{len(sids)} ok, ttfc p50 {row['ttfc_all']['p50']} p99 {row['ttfc_all']['p99']} ms, "
+            ctx.note(f"{v}: {len(ok)}/{len(sids)} running ({len(first_ok)} on the first try, {row['shed_boxes']} shed {row['shed_n']}x {shed_codes}, "
+                     f"{len(shed_out)} never got in), ttfc p50 {row['ttfc_all']['p50']} p99 {row['ttfc_all']['p99']} ms "
+                     f"(first-try p99 {row['ttfc_admitted_first']['p99']}, after shed p50 {row['ttfc_after_shed']['p50']}), "
                      f"last running at {row['last_running_s']} s, {len(losses)} state losses, modes {modes}")
         for s in list(ctx.sandboxes):
             ctx.delete(s)
@@ -464,7 +502,7 @@ def stop_storm(ctx):
                       victim_solo=solo, victim_storm=storm, victim_errors=v.errors[:10],
                       host=win)
         # every box comes back as the same machine
-        starts = par_map(lambda s: start_box(ctx, s), sids, par=8)
+        starts = par_map(lambda s: start_box(ctx, s, deadline_s=180.0), sids, par=8)
         start_errs = [r["error"] for r in starts if not r["ok"]]
         losses = check_states(ctx, {r["sid"]: armed[r["sid"]] for r in starts if r["ok"]}, "after the stop storm")
         report.update(resume_errors=start_errs[:5], state_losses=[f"{s}: {e}" for s, e in losses][:5])
