@@ -216,15 +216,17 @@ Each scenario lists:
 
 **L11 `load.fork_storm`** (built, `checks_load_storms.py`; opt-in `GIGA_LOAD=1`)
 - **Why:** agents fan out: `flow.fork_fanout_5` takes 1.5–3.1 s for 5 forks.
-- **Load:** one 4 GB parent with a 1 GB working set forks 5, 10, 20 and 40 children at once.
+- **Load:** one 1c/2 GB pt-base parent with a working set on disk (twin 512 MiB, lane 768 MiB) forks 5, 10, 20 (and 36 on the lane) children at once.
 - **Measure:**
-  - TTFC per child;
+  - TTFC per child, ending at a trivial `echo ttfc`, and its phases: the fork call (`post_ms`: the parent's snapshot plus admission) and time to `running`;
+  - the working-set hash per child, checked AFTER the clock (`hash_ms`);
   - host disk used per child (reflink/CoW sharing);
   - parent exec latency during the fan-out.
 - **Pass:**
   - each child sees the parent's files, and siblings don't see each other's writes;
   - per-child disk ≤10% of the parent's;
-  - child p99 at 20 ≤ 3× a single fork.
+  - no fork shed (a 503 is not retried: it is reported as a shed);
+  - child p99 at 20 ≤ 1.5× a single fork (was 3×).
 
 - **Results:**
   - Dev smoke 2026-10-16: a single fork succeeded; 3 forks at once were all refused 503 `host saturated`, reported as sheds.
@@ -243,6 +245,29 @@ Each scenario lists:
     - **Fan-out TTFC p50 / p99:** 3.56 / 3.61 s at 5; 4.87 / 5.54 s at 10; 9.89 / **10.89 s (3.34×)** at 20; 15.1 / 16.7 s at 36.
     - **Serialisation:** 152–241 ms per extra child.
     - **Sheds:** 6 at 36.
+  - **Those two runs timed the wrong thing.** Their TTFC ended after `sha256sum` of the 768 MiB working set in every child at once: 20 children read 15 GiB through the parent host's disk at ~2.1 GB/s while its 8 cores were saturated. Fixed 2026-10-17: TTFC ends at `echo ttfc`, and the hash is checked after the clock (the same fix L20 needed).
+  - **lane, corrected harness, prod build**, run `20261017T223445-1d3409`:
+    - **Single fork:** 955 ms (call 93 ms, running at 945 ms).
+    - **TTFC p99:** 1.02 s at 5, 1.64 s at 10, **3.56 s at 20 (3.73×)**, 4.74 s at 36. Hashing the working set afterwards took 2.3 s alone and 3.0 s p50 at 20.
+    - **Where a child's time went at 20:**
+      - the fork call, p99 1.0 s. The parent's 20 snapshot commands ran one after another behind the per-source mutex, finishing over 0.95 s.
+      - the cold boot, 2.4 s p50 per clone vs 0.75 s alone. A pt-base child burns ~0.81 CPU-s to `running` (its VM scope's cpu.stat; ~0.47 s of that inside the guest). 20 of them are 16 CPU-s on the parent host's 8 cores, which ran at 100%. No lock is involved: the clones run concurrently.
+    - **Sheds at 36:** 6, refused at the raw RAM line (31 × 2 GB of 63.6 GB) on a host a create could fill to 1.3×.
+  - **lane A/B, 2026-10-17 23:09–23:20**: arms A B B A, where A is the prod build and B is prod + #1679 (forks share one snapshot capture) + #1680 (fork RAM headroom = a create's). Runs `…230929-57b6b4`, `…231224-6e2926`, `…231530-aed454`, `…231841-1d615f`:
+
+    | | A (prod) | B (fix) |
+    |---|---|---|
+    | single fork | 991 / 953 ms | 979 / 952 ms |
+    | n=20 fork call p99 | 1147 / 1093 ms | **492 / 438 ms** |
+    | n=20 TTFC p99 | 3402 / 3244 ms (3.4×) | 3371 / 3570 ms (3.4–3.75×) |
+    | n=36 placed / shed | 30 / 6, 30 / 6 | **36 / 0, 36 / 0** |
+    | n=36 fork call p99 | 2000 / 1993 ms | **646 / 558 ms** |
+    | n=36 TTFC p99 | 4835 / 4809 ms (30 children) | 5614 / 5605 ms (36 children) |
+    | isolation, disk per child | held, 3.8 MB | held, 3.8 MB |
+
+    - **Fixed:** the snapshot serialisation (fork call p99 at 20: −0.65 s; at 36: −1.4 s) and the sheds (0 of 36).
+    - **Not fixed:** the 1.5× rule at 20 still fails. The children's cold boots are CPU-bound on the parent's host: 20 × 0.81 CPU-s on 8 cores is ≥ 2.0 s before any overhead, about 2.1× the single fork. The fix only moved the clones' start earlier; the last child is ready when the host's CPU finishes all 20 boots.
+    - **Levers:** a cheaper guest boot (the generic 6.8 guest kernel spends ~0.4 s before init: ftrace, kprobes, the W+X check, the serial probe), or spreading the children over hosts. Spreading needs the parent's disk on the other host. The only cross-host path is the S3 CAS upload, which reads and hashes the whole 20 GB rootfs serially, slower than the contended local boot.
 
 **L20 `load.cold_template_wave`** (built, `checks_load_storms.py`; opt-in `GIGA_LOAD=1`)
 - **Why:**

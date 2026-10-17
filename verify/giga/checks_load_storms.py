@@ -6,8 +6,9 @@
   load.stop_storm           M boxes with dirty RAM stop at once while a victim box on the same
                             host keeps an exec loop and a create loop going: stop latency,
                             snapshot publication time, host disk, the victim's tail.
-  load.fork_storm           one parent forks 5 / 10 / 20 (/ 40 on the lane) children at once:
-                            child TTFC, per-child host disk (reflink sharing), parent latency.
+  load.fork_storm           one parent forks 5 / 10 / 20 (/ 36 on the lane) children at once:
+                            child TTFC and its phases, per-child host disk (reflink sharing),
+                            parent latency.
   load.cold_template_wave   a fresh template with 2 GB of unique data: 16 creates at once on a
                             host that has none of its chunks, then 16 with a warm cache.
 
@@ -565,9 +566,16 @@ def stop_storm(ctx):
 
 # ----------------------------------------------------------------------------- L11
 
-def _fork(ctx, parent, sha):
+def _fork(ctx, parent):
+    """One fork, timed to a trivial first command. Phases (ms from the POST): post (the fork
+    call returned: the parent's snapshot plus admission), running (the child first read
+    running), ttfc (`echo ttfc` answered). The working set is checked by _verify_ws AFTER the
+    clock: hashing 768 MiB in 20 guests at once is the host's disk and CPU, not fork latency
+    (the first lane run timed it and read ~190 ms per extra child as serialisation, 2026-10-17).
+    A 503 is not retried: a fork the platform refused is a shed, reported, never hidden."""
     t0 = clock()
-    code, b, _ = ctx.req("POST", f"/v1/sandboxes/{parent}/fork", {}, timeout=300)
+    code, b, _ = ctx.req("POST", f"/v1/sandboxes/{parent}/fork", {}, timeout=300, retry_503=False)
+    t_post = clock()
     child = sk.new_sandbox_id(b)
     if code in (429, 503):  # a refusal with a code is a shed (LOAD.md §1.3), reported apart from errors
         return {"ok": False, "shed": True, "code": code, "error": f"shed {code}: {str((b or {}).get('error') if isinstance(b, dict) else b)[:80]}"}
@@ -577,20 +585,37 @@ def _fork(ctx, parent, sha):
     ctx.created += 1
     try:
         ctx.wait_state(child, {"running"}, timeout=300, step=0.2)
-        out, _, _ = ctx.exec(child, "sha256sum /root/giga-ws | cut -c1-64", check_rc=False)
+        t_run = clock()
+        out, _, _ = ctx.exec(child, "echo ttfc", check_rc=False)
     except Fail as e:
         return {"ok": False, "child": child, "error": str(e)[:200]}
-    ttfc = (clock() - t0) * 1000.0
+    t1 = clock()
+    if out.strip() != "ttfc":
+        return {"ok": False, "child": child, "error": f"first exec printed {out.strip()[:40]!r}"}
+    return {"ok": True, "child": child, "ttfc": (t1 - t0) * 1000.0, "post_ms": (t_post - t0) * 1000.0,
+            "running_ms": (t_run - t0) * 1000.0, "snapshot_took_ms": (b or {}).get("snapshot_took_ms")}
+
+
+def _verify_ws(ctx, r, sha):
+    """The child holds the parent's working set, byte for byte (after the clock stopped)."""
+    if not r["ok"]:
+        return r
+    t0 = clock()
+    try:
+        out, _, _ = ctx.exec(r["child"], "sha256sum /root/giga-ws | cut -c1-64", check_rc=False, timeout_ms=300000)
+    except Fail as e:
+        return {**r, "ok": False, "error": f"working-set check: {str(e)[:180]}"}
+    r["hash_ms"] = (clock() - t0) * 1000.0
     if out.strip() != sha:
-        return {"ok": False, "child": child, "error": f"child working set sha {out.strip()[:16]} != parent {sha[:16]}"}
-    return {"ok": True, "child": child, "ttfc": ttfc}
+        return {**r, "ok": False, "error": f"child working set sha {out.strip()[:16]} != parent {sha[:16]}"}
+    return r
 
 
 @check("load.fork_storm", "load", kind="perf", cost="destructive")
 def fork_storm(ctx):
-    """One parent with a working set on disk forks 5/10/20 (lane: 40) children at once: each
+    """One parent with a working set on disk forks 5/10/20 (lane: 36) children at once: each
     child has the parent's bytes, siblings don't see each other, per-child host disk <= 10% of
-    the parent's, child p99 at 20 <= 3x a single fork, the parent keeps answering."""
+    the parent's, child p99 at 20 <= 1.5x a single fork, the parent keeps answering."""
     host_ok = lane_only(ctx)
     levels = [int(x) for x in lk.scale(ctx, "fork_levels", [5, 10, 20], [5, 10, 20, 36])]  # lane: 37 x 1c/2GB
     ws_mb = int(lk.scale(ctx, "fork_ws_mb", 512, 768))
@@ -601,22 +626,24 @@ def fork_storm(ctx):
     with lk.Telemetry(ctx, lk.load_dir(ctx, "fork_storm")) as tm:
         report["host_baseline"] = baseline(ctx, tm)
         parent = make_boxes(ctx, 1, shape, what="fork parent")[0]
+        report["parent"] = parent  # host_commands correlate by sandboxes.forked_from_id
         ctx.exec(parent, f"head -c {ws_mb}M /dev/urandom > /root/giga-ws && sync", timeout_ms=300000)
         sha = ctx.exec(parent, "sha256sum /root/giga-ws | cut -c1-64")[0].strip()
         used = ctx.exec(parent, "df -B1 --output=used / | tail -1")[0].strip()
         parent_disk = int(used) if used.isdigit() else None
         # the parent's FIRST fork also pays its first memory snapshot (11.7 s on the twin, 2026-10-17):
         # time it apart, then a second single fork is the baseline the storm is compared with
-        first = _fork(ctx, parent, sha)
+        first = _verify_ws(ctx, _fork(ctx, parent), sha)
         if not first["ok"]:
             raise Fail(f"first fork: {first['error']}")
         ctx.delete(first["child"])
         report["first_fork_ttfc"] = round(first["ttfc"], 1)
-        solo = _fork(ctx, parent, sha)
+        solo = _verify_ws(ctx, _fork(ctx, parent), sha)
         if not solo["ok"]:
             raise Fail(f"single fork: {solo['error']}")
         ctx.delete(solo["child"])
         report["single_fork_ttfc"] = round(solo["ttfc"], 1)
+        report["single_fork"] = {k: round(solo[k], 1) for k in ("post_ms", "running_ms", "ttfc", "hash_ms")}
         for n in levels:
             before, _ = host_df_used(ctx) if host_ok else (None, None)
             lat, stop_p = [], threading.Event()
@@ -634,13 +661,15 @@ def fork_storm(ctx):
 
             def go(_):
                 gate.wait()
-                return _fork(ctx, parent, sha)
+                return _fork(ctx, parent)
             t0 = time.time()
             with cf.ThreadPoolExecutor(n) as ex:
                 rs = list(ex.map(go, range(n)))
             t1 = time.time()
             stop_p.set()
             pt.join(timeout=60)
+            # TTFC is in; now every admitted child's bytes, off the clock
+            rs = par_map(lambda r: _verify_ws(ctx, r, sha), rs, par=8)
             after, _ = host_df_used(ctx) if host_ok else (None, None)
             ok = [r for r in rs if r["ok"]]
             per_child = (after - before) / max(1, len(ok)) if before is not None and after is not None else None
@@ -659,6 +688,11 @@ def fork_storm(ctx):
                    "ms_per_extra_child": per_child_ms,  # ~constant => the children are served one after another
                    "errors": [r["error"] for r in hard][:5],
                    "ttfc": lk.dist([r["ttfc"] for r in ok]), "wall_s": round(t1 - t0, 1),
+                   # where each child's time went: the fork call, then boot to running, then the first command
+                   "phases": {k: lk.dist([r[k] for r in ok if r.get(k) is not None])
+                              for k in ("post_ms", "running_ms", "snapshot_took_ms", "hash_ms")},
+                   "children": [{"id": r["child"], **{k: round(r[k], 1) for k in ("post_ms", "running_ms", "ttfc") if r.get(k) is not None}}
+                                for r in ok],
                    "per_child_disk_mb": None if per_child is None else round(per_child / 1e6, 1),
                    "parent_exec": lk.dist(lat), "isolated": iso, "host": tm.window(t0, t1).get("host", {})}
             report[f"n{n}"] = row
@@ -673,7 +707,7 @@ def fork_storm(ctx):
                               f"{round(per_child / 1e6, 1)} MB per child vs parent {round(parent_disk / 1e6)} MB"))
             if n == 20 or (n == max(levels) and 20 not in levels):
                 p99 = row["ttfc"]["p99"]
-                rules.append((f"n={n}: child p99 <= 3x a single fork", None if p99 is None else p99 <= 3 * solo["ttfc"],
+                rules.append((f"n={n}: child p99 <= 1.5x a single fork", None if p99 is None else p99 <= 1.5 * solo["ttfc"],
                               f"{p99} vs {round(solo['ttfc'], 1)} ms ({ratio(p99, solo['ttfc'])}x)"))
             ctx.note(f"n={n}: {len(ok)}/{n} ok, ttfc p50 {row['ttfc']['p50']} p99 {row['ttfc']['p99']} ms (single {round(solo['ttfc'])}), "
                      f"per child {row['per_child_disk_mb']} MB, parent exec p99 {row['parent_exec']['p99']} ms")
