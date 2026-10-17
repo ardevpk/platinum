@@ -574,6 +574,13 @@ def fork_storm(ctx):
         sha = ctx.exec(parent, "sha256sum /root/giga-ws | cut -c1-64")[0].strip()
         used = ctx.exec(parent, "df -B1 --output=used / | tail -1")[0].strip()
         parent_disk = int(used) if used.isdigit() else None
+        # the parent's FIRST fork also pays its first memory snapshot (11.7 s on the twin, 2026-10-17):
+        # time it apart, then a second single fork is the baseline the storm is compared with
+        first = _fork(ctx, parent, sha)
+        if not first["ok"]:
+            raise Fail(f"first fork: {first['error']}")
+        ctx.delete(first["child"])
+        report["first_fork_ttfc"] = round(first["ttfc"], 1)
         solo = _fork(ctx, parent, sha)
         if not solo["ok"]:
             raise Fail(f"single fork: {solo['error']}")
@@ -615,7 +622,10 @@ def fork_storm(ctx):
                 iso = seen_b == "none" and seen_p == "none"
             shed = [r for r in rs if r.get("shed")]
             hard = [r for r in rs if not r["ok"] and not r.get("shed")]
+            ts = sorted(r["ttfc"] for r in ok)
+            per_child_ms = round((ts[-1] - ts[0]) / max(1, len(ts) - 1), 1) if len(ts) >= 2 else None
             row = {"n": n, "ok": len(ok), "shed": len(shed), "shed_reasons": sorted({r["error"] for r in shed})[:3],
+                   "ms_per_extra_child": per_child_ms,  # ~constant => the children are served one after another
                    "errors": [r["error"] for r in hard][:5],
                    "ttfc": lk.dist([r["ttfc"] for r in ok]), "wall_s": round(t1 - t0, 1),
                    "per_child_disk_mb": None if per_child is None else round(per_child / 1e6, 1),
