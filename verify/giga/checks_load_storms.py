@@ -755,7 +755,10 @@ def cold_template_wave(ctx):
     marker = f"/tmp/giga-cold-{ctx.run_id}"
     if host_ok:
         lk.host_run_all(ctx, f"touch {marker}", timeout=30)
-    steps = [{"op": "run", "cmd": f"head -c {blob_mb}M /dev/urandom > /opt/giga-blob && sha256sum /opt/giga-blob | cut -c1-16 > /opt/giga-blob.sha"}]
+    # the run id makes the spec unique: an identical spec is served from an earlier build (round 2 on
+    # the lane, 2026-10-17, got a 35 s "build", 18 MB of fetch and 59 ms materialize — not cold at all)
+    steps = [{"op": "run", "cmd": f"echo {ctx.run_id} > /opt/giga-run && head -c {blob_mb}M /dev/urandom > /opt/giga-blob "
+                                  f"&& sha256sum /opt/giga-blob | cut -c1-16 > /opt/giga-blob.sha"}]
     t0 = clock()
     code, b, _ = ctx.req("POST", "/v1/templates/from-spec", {"name": name, "base_image": "debian:12-slim", "steps": steps,
                                                              "default_ram_mb": 1024, "size_mb": blob_mb + 1536}, timeout=120)
@@ -819,14 +822,23 @@ def cold_template_wave(ctx):
                 time.sleep(10)
         cold, warm = report["cold"], report["warm"]
         cp99, wp99 = cold["ttfc"]["p99"], warm["ttfc"]["p99"]
+        # was the cold wave cold? its hosts must have pulled a real share of the template, or the
+        # cold-vs-warm and one-fetch rules have nothing to judge (reported as not measured, never passed)
+        rx_hosts = [v for v in (cold["net_rx_mb_by_host"] or {}).values() if isinstance(v, (int, float))] or \
+                   ([cold["net_rx_mb"]] if isinstance(cold["net_rx_mb"], (int, float)) else [])
+        was_cold = None if not host_ok else bool(rx_hosts) and max(rx_hosts) >= 0.5 * blob_mb
+        report["cache_was_cold"] = was_cold
+        if was_cold is False:
+            ctx.note(f"the cold wave was NOT cold: its busiest host pulled {max(rx_hosts or [0])} MB of a {blob_mb} MB template "
+                     f"(materialize p50 {cold['materialize_ms']['p50']} ms); cold rules not measured")
         rules += [
             ("every create succeeded with the template's bytes",
              cold["ok"] == n and warm["ok"] == n and not cold["wrong_bytes"] and not warm["wrong_bytes"],
              f"cold {cold['ok']}/{n} ({cold['wrong_bytes']} wrong), warm {warm['ok']}/{n} ({warm['wrong_bytes']} wrong): {cold['errors'][:1]}"),
-            ("cold p99 <= 3x warm p99", None if not (cp99 and wp99) else cp99 <= 3 * wp99, f"{cp99} vs {wp99} ms ({ratio(cp99, wp99)}x)"),
+            ("cold p99 <= 3x warm p99", None if not (cp99 and wp99) or not was_cold else cp99 <= 3 * wp99, f"{cp99} vs {wp99} ms ({ratio(cp99, wp99)}x)"),
             # each host may pull the template once: judge the worst host, not the sum over hosts
             ("one fetch of the template per host (each host's rx <= 1.5x the unique bytes)",
-             None if not host_ok or not (cold["net_rx_mb_by_host"] or cold["net_rx_mb"] is not None) else
+             None if not host_ok or not was_cold or not (cold["net_rx_mb_by_host"] or cold["net_rx_mb"] is not None) else
              max([v for v in (cold["net_rx_mb_by_host"] or {}).values() if isinstance(v, (int, float))] or [cold["net_rx_mb"] or 0]) <= 1.5 * blob_mb,
              f"cold wave pulled {cold['net_rx_mb']} MB in all ({cold['net_rx_mb_by_host'] or 'one host'}) for {blob_mb} MB of unique data; chunks dropped {dropped}"),
         ]
