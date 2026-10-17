@@ -233,6 +233,28 @@ class Pool:
             why = (b.get("code") or b.get("error")) if isinstance(b, dict) else ""
             return ({"op": "create", "code": code, "shed": _shed(code), "ok": False,
                      **({} if _shed(code) else {"error": f"create {code} {str(why)[:60]}"})}, None)
+        state = b.get("state") if isinstance(b, dict) else None
+        waited_out = code == 202 or (isinstance(b, dict) and b.get("wait_timed_out"))
+        if state != "running" and not waited_out:
+            # A create that asked to wait answered 2xx with the box not running: every SDK
+            # takes that for running, and its first exec is a 409 (giga prod pulse, 2026-10-17;
+            # the contract since #1650 is 202 + wait_timed_out). Counted as a broken answer.
+            self._drop(Box(sid, org), why="create 2xx not running")
+            return ({"op": "create", "code": code, "shed": False, "ok": False,
+                     "error": f"create_not_running: {code} with state {state}"}, None)
+        if waited_out:
+            # What a correct client does with a 202: poll the box it names until it runs.
+            deadline = time.time() + 120
+            while time.time() < deadline and state != "running":
+                time.sleep(1)
+                c1, b1, _ = org.req("GET", f"/v1/sandboxes/{sid}", timeout=20)
+                state = b1.get("state") if c1 == 200 and isinstance(b1, dict) else state
+                if state in ("failed-start", "lost", "deleted"):
+                    break
+            if state != "running":
+                self._drop(Box(sid, org), why="never ran after its 202")
+                return ({"op": "create", "code": 202, "shed": False, "ok": False, "wait_timed_out": True,
+                         "error": f"create 202 then state {state} 120 s later"}, None)
         create_ms = (time.time() - t0) * 1000
         tok = f"t{random.randrange(1 << 30)}"
         c2, b2, _ = org.req("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": f"echo {tok}", "timeout_ms": 30000},
@@ -255,7 +277,8 @@ class Pool:
         with self.lock:
             self.boxes.append(box)
         return ({"op": "create", "code": 200, "ok": True, "sid": sid, "create_ms": round(create_ms, 1),
-                 "ttfc_ms": round(ttfc_ms, 1), "post_ms": (time.time() - p0) * 1000}, box)
+                 "ttfc_ms": round(ttfc_ms, 1), "post_ms": (time.time() - p0) * 1000,
+                 **({"wait_timed_out": True} if waited_out else {})}, box)
 
     def fill(self, n, parallel=8):
         """Stand up n boxes; Fail if fewer than 90% come up (the run would measure nothing)."""

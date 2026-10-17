@@ -180,6 +180,11 @@ class Ctx:
             raise Fail(f"create {template or self.t.template} {cpu}c/{ram}MB -> HTTP {code}: {str(b)[:200]}")
         self.created += 1
         self.sandboxes.append(b["id"])
+        if wait and (code == 202 or b.get("wait_timed_out")):
+            # The create's wait ran out before the box ran (#1650: 202 + wait_timed_out). A
+            # correct client polls the box it names; so do we, and say so in the notes.
+            self.note(f"create {b['id']}: 202 wait_timed_out (state {b.get('state')}); polled to running")
+            self.wait_state(b["id"], {"running"}, timeout=180)
         return b["id"], ms
 
     def reserve(self, n=1):

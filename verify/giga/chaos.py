@@ -168,11 +168,14 @@ class AgentRestart(Fault):
         """Commands the restarted agent's PREDECESSOR claimed and nobody finished: still
         in_progress with picked_at before the restart (the 2026-09-26 wedge)."""
         hid = self.details.get("host_id")
-        if not hid or not self.t_inject:
+        t_new = getattr(self, "t_restored", None) or self.t_inject
+        if not hid or not t_new:
             return None
+        # Bounded by when the NEW agent was up, not by the SIGTERM: the old agent can still
+        # claim in its last poll (prod .122, 2026-10-17 00:17:24, #1651).
         rows = db(self.ctx, "SELECT id, op, round(extract(epoch FROM now() - picked_at)) FROM host_commands "
                             f"WHERE host_id = '{hid}' AND status = 'in_progress' "
-                            f"AND picked_at < to_timestamp({self.t_inject:.3f}) ORDER BY picked_at LIMIT 50")
+                            f"AND picked_at < to_timestamp({t_new:.3f}) ORDER BY picked_at LIMIT 50")
         return [{"id": r[0], "op": r[1], "age_s": int(float(r[2] or 0))} for r in rows]
 
 
