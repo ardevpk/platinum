@@ -229,5 +229,9 @@ export function toDaytonaSandbox(
     updatedAt: sbx.updatedAt,
     runnerDomain,
     toolboxProxyUrl,
+    // Only on a start's answer: whether the start restored the guest's memory or
+    // cold-booted its kept disk (startRestore.ts). Unknown keys are ignored by
+    // both Daytona SDKs' models.
+    ...(sbx.lastRestore ? { restore: sbx.lastRestore.restore, ramRestored: sbx.lastRestore.ramRestored } : {}),
   };
 }
