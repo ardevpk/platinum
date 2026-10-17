@@ -195,25 +195,37 @@ def published(ctx, sids, since, timeout=600):
     journal once for all of them. {sid: (wall time of the line, elapsed ms)}, failed set."""
     want, done, failed = set(sids), {}, set()
     end = time.time() + timeout
-    pat = re.compile(r"sandbox (sbx_\w+) (snap → S3 elapsed=(\d+)ms|snap→S3 failed)")
+    # "snap → S3 elapsed=… mem=0B" is the line a PARTIAL upload logs just before "not persisting
+    # refs": nothing was published, so it must not count (it let a harness evict the only copy).
+    pat = re.compile(r"sandbox (sbx_\w+) (snap → S3 elapsed=(\d+)ms rootfs=(\S+) mem=(\S+)|snap→S3 failed|snap→S3 partial)")
     while time.time() < end and want - set(done) - failed:
         out = lk.host_run_all(ctx, f"sudo -n journalctl -u platinum-host-agent --since '{since}' --no-pager -o short-iso-precise "
-                               f"| grep -E 'snap → S3 elapsed=|snap→S3 failed'", timeout=120)
+                               f"| grep -E 'snap → S3 elapsed=|snap→S3 failed|snap→S3 partial'", timeout=120)
         for line in out.splitlines():
             m = pat.search(line)
             if not m or m.group(1) not in want:
                 continue
-            if m.group(3):
+            if m.group(3) and m.group(5) not in ("0B", "0"):
                 done.setdefault(m.group(1), (_jts(line), int(m.group(3))))
-            else:
+            elif not m.group(3) or m.group(5) in ("0B", "0"):
                 failed.add(m.group(1))
+                done.pop(m.group(1), None)
         if want - set(done) - failed:
             time.sleep(3)
     return done, failed
 
 
-def evict(ctx, sids):
-    """What prod's evictor does after publication: drop the local stop snapshot."""
+def evict(ctx, sids, *, proven):
+    """What prod's evictor does after publication: drop the local stop snapshot.
+
+    `proven` is published()'s done map: only those boxes are evicted. Evicting a box whose
+    snapshot has not reached S3 deletes its only copy; the next start finds no stop-meta and
+    cold-boots (the C2 aggressor did exactly that: 98 'state losses' on the load lane,
+    2026-10-17, that were the harness's own rm -rf)."""
+    unproven = [s for s in sids if s not in proven]
+    if unproven:
+        ctx.note(f"evict: {len(unproven)} box(es) not proven published, kept local: {unproven[:3]}")
+    sids = [s for s in sids if s in proven]
     if not sids:
         return
     paths = " ".join(f"{VMS}/{s}/stop-snap /var/platinum/data/snap-upload/{s}" for s in sids)
@@ -302,7 +314,7 @@ def _cycle(ctx, sid, sha, pid, evict_it, host_ok):
             ctx.req("POST", f"/v1/sandboxes/{sid}/start?wait_for_state=running", {}, timeout=300)
             ctx.wait_state(sid, {"running"}, timeout=300)
             return None
-        evict(ctx, [sid])
+        evict(ctx, [sid], proven=done)
     r = start_box(ctx, sid)
     if not r["ok"]:
         raise Fail(f"solo resume of {sid}: {r['error']}")
@@ -350,7 +362,7 @@ def resume_storm(ctx):
                 row["unpublished"] = len(not_pub)
                 if failed:
                     row["publish_failed"] = sorted(failed)[:5]
-                evict(ctx, sorted(evict_set & set(done)))
+                evict(ctx, sorted(evict_set & set(done)), proven=done)
                 evict_set &= set(done)
             gate = threading.Barrier(len(sids))
             t_storm = time.time()

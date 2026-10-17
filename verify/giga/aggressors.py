@@ -183,11 +183,18 @@ class ResumeStorm(_Boxes):
 
     def round(self):
         boxes = [(c, sid) for sid, (c, _, _) in self.armed.items()]
-        pmap(lambda b: self.st.stop_box(b[0], b[1]), boxes, par=len(boxes))
         remote = self.remote_ok and self.k % 2 == 1
         self.k += 1
+        since = lk.host_now(self.ctx) if remote else None
+        pmap(lambda b: self.st.stop_box(b[0], b[1]), boxes, par=len(boxes))
+        unpublished = 0
         if remote:
-            self.st.evict(self.ctx, [sid for _, sid in boxes])
+            # Evict only what reached S3. The stop API returns before the upload; evicting then
+            # deleted each box's only snapshot and every remote round cold-booted them all.
+            sids = [sid for _, sid in boxes]
+            done, _failed = self.st.published(self.ctx, sids, since, timeout=600)
+            unpublished = len(set(sids) - set(done))
+            self.st.evict(self.ctx, sids, proven=done)
         res = pmap(lambda b: self.st.start_box(b[0], b[1]), boxes, par=len(boxes))
         out = tally(res)
         started = {r.get("sid") for r in res if r.get("ok")}
@@ -205,6 +212,7 @@ class ResumeStorm(_Boxes):
                 except Exception:  # noqa: BLE001
                     self.armed.pop(sid, None)
         out["remote"] = remote
+        out["unpublished"] = unpublished
         return out
 
 
