@@ -177,8 +177,13 @@ async function lifecycle(
 ): Promise<NeutralSandbox> {
   const full = await resolveFullId(auth, id);
   const res = unwrap<any>(await internalRequest(auth, 'POST', `/${full}/${action}`, body ?? {}, query));
+  // A start/resume answer says what it restored; carry it to the vendor answer.
+  const lastRestore = typeof res?.restore === 'string' && typeof res?.ram_restored === 'boolean'
+    ? { restore: res.restore as string, ramRestored: res.ram_restored as boolean } : undefined;
   // Some lifecycle endpoints return {id,state}; re-fetch for a full neutral row.
-  try { return await getSandbox(auth, full); } catch { return rowToNeutral({ id: full, ...res }); }
+  let row: NeutralSandbox;
+  try { row = await getSandbox(auth, full); } catch { row = rowToNeutral({ id: full, ...res }); }
+  return lastRestore ? { ...row, lastRestore } : row;
 }
 
 export const startSandbox = (auth: AuthCtx, id: string) => lifecycle(auth, id, 'start');
