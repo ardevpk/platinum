@@ -3,7 +3,7 @@
 # Takes the twin only when no queued rating has priority <= 0, the lock is free, and no suite /
 # giga-bench slot starts within 35 min. One scenario per window, each capped at 30 min.
 set -u
-cd /opt/giga
+cd /  # /opt/giga is replaced wholesale by giga-sync: every window cd's into the current one
 set -a; . /etc/bench-suite.env; set +a
 export GIGA_LOAD=1 GIGA_TARGETS=/opt/giga/targets.json
 OUT=${OUT:-/var/lib/giga/load-storms.jsonl}
@@ -47,8 +47,8 @@ for item in $PLAN; do
   log "run $item"
   # SIGINT, not TERM: Python unwinds, so the check's own cleanup deletes its boxes; then sweep whatever is left
   GIGA_LOAD_RESUME_VARIANTS="$variants" /usr/local/bin/twin-run "storm-${chk#load.}" --wait 60 -- sh -c \
-    "timeout -s INT -k 120 1800 python3 -u giga.py run --target bench --cost destructive --check $chk --parallel 1 --out $OUT; \
-     python3 giga.py sweep --target bench --older-min 0" >> "$LOG" 2>&1
+    "cd /opt/giga && timeout -s INT -k 120 1800 python3 -u giga.py run --target bench --cost destructive --check $chk --parallel 1 --out $OUT; \
+     cd /opt/giga && python3 giga.py sweep --target bench --older-min 0" >> "$LOG" 2>&1
   rc=$?
   log "done $item rc=$rc"
   sleep 60

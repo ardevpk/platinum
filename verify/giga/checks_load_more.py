@@ -330,11 +330,16 @@ def host_upgrade_roll(ctx):
             lk.save_rows(rows, path)
             # orphaned claims of the old agents, 2 min after the last restart
             time.sleep(max(0, 120 - (time.time() - (per[-1].get("t_restored") or time.time()))))
+            # Everything picked before the NEW agent was up belongs to the old one, including
+            # a claim it made AFTER SIGTERM: prod, 2026-10-17 00:17:24 on .122, the old agent
+            # claimed a create 20 ms after systemd's SIGTERM and exited without running it
+            # (#1651). Bounding by t_inject, as this did, misses exactly that case.
             orphans = []
             for rec in per:
-                if rec.get("host_id") and rec.get("t_inject"):
+                t_new = rec.get("t_restored") or rec.get("t_inject")
+                if rec.get("host_id") and t_new:
                     q = chaos.db(ctx, "SELECT id, op FROM host_commands WHERE host_id = '%s' AND status = 'in_progress' "
-                                      "AND picked_at < to_timestamp(%.3f)" % (rec["host_id"], rec["t_inject"]))
+                                      "AND picked_at < to_timestamp(%.3f)" % (rec["host_id"], t_new))
                     orphans += [f"{r[0]}:{r[1]}" for r in q]
             ctx.metric("orphaned_claims", orphans)
             if orphans:
@@ -360,6 +365,19 @@ def host_upgrade_roll(ctx):
                         lost_state.append(f"{b.sid}: {e}"[:160])
             if lost_state:
                 problems.append(f"SEVERITY-1 state lost across the roll: {lost_state[:3]}")
+            # Every create issued during the roll either completed (running, first exec ok) or
+            # answered a retryable code. A 2xx that left the box not running is the contract
+            # break the prod pulse caught (#1650): loadmix records it as create_not_running.
+            t_roll0 = min((r.get("t_inject") or time.time()) for r in per) if per else None
+            t_roll1 = max((r.get("t_restored") or 0) for r in per) + 120 if per else None
+            bad_creates = [r for r in rows if r.get("op") == "create" and not r.get("ok") and not r.get("shed")
+                           and (t_roll0 is None or t_roll0 <= r["intended"] <= t_roll1)]
+            ctx.metric("roll_creates", {"n": sum(1 for r in rows if r.get("op") == "create" and t_roll0 is not None
+                                                  and t_roll0 <= r["intended"] <= t_roll1),
+                                        "failed": len(bad_creates), "wait_timed_out": sum(1 for r in rows if r.get("wait_timed_out"))})
+            if bad_creates:
+                problems.append(f"{len(bad_creates)} create(s) during the roll neither completed nor answered a retryable code: "
+                                f"{[r.get('error') for r in bad_creates[:3]]}")
             nerr, n, kinds = _user_errors(rows)
             ctx.metric("user_ops", n)
             ctx.metric("user_errors", {"n": nerr, "kinds": kinds})

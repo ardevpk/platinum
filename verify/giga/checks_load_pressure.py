@@ -43,9 +43,12 @@ import hashlib
 import http.client
 import json
 import os
+import queue
 import random
 import re
+import resource
 import shlex
+import signal
 import ssl
 import subprocess
 import threading
@@ -61,6 +64,7 @@ from core import Fail, Skip, check, clock
 
 DATA_DIR = "/var/platinum/data"
 SMOKE = os.environ.get("GIGA_PRESSURE_SMOKE") == "1"
+_STOP = threading.Event()  # set on SIGINT: every worker loop here returns at once so the finally blocks run
 
 
 def _env_int(name, default, smoke=None):
@@ -72,11 +76,43 @@ def _env_int(name, default, smoke=None):
 def _lane(ctx, dangerous=False):
     if "1" not in (os.environ.get("GIGA_PRESSURE"), os.environ.get("GIGA_LOAD")) and not SMOKE:
         raise Skip("resource-pressure load is opt-in: GIGA_LOAD=1 or GIGA_PRESSURE=1 (nightly load slot, LOAD.md section 4)")
-    if ctx.t.meta.get("twin_host") and "destructive" in ctx.t.allow:
+    if not (ctx.t.meta.get("twin_host") and "destructive" in ctx.t.allow) and not (SMOKE and not dangerous):
+        raise Skip(f"resource-pressure load runs on the twin or the load lane only; {ctx.t.name} has real users")
+    _STOP.clear()
+    try:  # SIGINT (timeout -s INT) stops the workers first, then interrupts the main thread
+        signal.signal(signal.SIGINT, lambda sig, frm: (_STOP.set(), signal.default_int_handler(sig, frm)))
+    except ValueError:  # not the main thread: the parallel runner; nothing destructive runs there
+        pass
+    try:  # 256 open-loop workers x N preview hosts must not hit the default 1024 descriptors
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (min(hard, 65536), hard))
+    except (ValueError, OSError):
+        pass
+    _settle(ctx)
+
+
+def _settle(ctx, max_wait_s=600):
+    """Start from a quiet host. The CP refuses placement while the host's REPORTED cpu_used_pct is
+    over host_cpu_refuse_pct (85), and that report lags a busy minute (a previous scenario's boxes
+    or teardown): every create then answers 503 cpu_saturated, and the scenario measures nothing
+    (2026-10-17 00:13). Wait until the CP's own view is below 50% CPU and 60% memory twice in a row."""
+    if urllib.parse.urlparse(ctx.t.api).hostname not in ("127.0.0.1", "localhost"):
         return
-    if SMOKE and not dangerous:
-        return
-    raise Skip(f"resource-pressure load runs on the twin or the load lane only; {ctx.t.name} has real users")
+    end, calm, last = time.time() + max_wait_s, 0, None
+    while time.time() < end and not _STOP.is_set():
+        try:
+            f = _db1("select coalesce(metadata->>'cpu_used_pct','100'), coalesce(metadata->>'mem_used_pct','100') "
+                     "from hosts where state='ready' order by id limit 1").split()
+            cpu, mem = float(f[0]), float(f[1])
+        except Exception:  # noqa: BLE001
+            cpu = mem = 100.0
+        last = (cpu, mem)
+        calm = calm + 1 if cpu < 50 and mem < 60 else 0
+        if calm >= 2:
+            ctx.metric("settled", {"cpu_used_pct": cpu, "mem_used_pct": mem})
+            return
+        time.sleep(15)
+    raise Fail(f"the host never settled (CP sees cpu/mem used % {last}) within {max_wait_s}s: a scenario started now measures leftovers")
 
 
 def _host(ctx, cmd, timeout=60, check=False):
@@ -182,7 +218,7 @@ def _mk(ctx, lock, template=None, shape=None, metadata=None):
     t0, shed = clock(), 0
     for attempt in range(8):
         code, b, _ = ctx.req("POST", "/v1/sandboxes", body, timeout=240, retry_503=False, retry_429=False)
-        if code != 429:
+        if code != 429 or _STOP.is_set():
             break
         shed += 1
         time.sleep(min(5.0, 0.5 * (attempt + 1)))
@@ -253,36 +289,46 @@ DL_RE = re.compile(r"^DL (\d+) ([\d.]+) (\S+)", re.M)
 
 
 class _Conns:
-    """One keep-alive connection per (worker thread, host), so an open-loop GET measures the
-    edge, not a TLS handshake per request."""
+    """A bounded keep-alive pool per preview host, shared by the open loop's workers: no TLS
+    handshake per request (that would measure the generator), and at most PER_HOST sockets per
+    host (256 workers x 8 hosts of private connections ran the runner out of descriptors and
+    turned 54% of the requests into connection errors, 2026-10-17 00:11)."""
 
-    def __init__(self):
-        self.tl = threading.local()
+    def __init__(self, per_host=48):
+        self.per_host, self.lock, self.pools = per_host, threading.Lock(), {}
+
+    def _pool(self, key):
+        with self.lock:
+            if key not in self.pools:
+                self.pools[key] = (queue.LifoQueue(), threading.BoundedSemaphore(self.per_host))
+            return self.pools[key]
 
     def get(self, url, timeout=20):
         u = urllib.parse.urlparse(url)
-        cache = self.tl.__dict__.setdefault("c", {})
         key = (u.scheme, u.hostname, u.port)
         path = (u.path or "/") + ("?" + u.query if u.query else "")
-        for attempt in (0, 1):
-            c = cache.get(key)
-            if c is None:
-                c = (http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=timeout, context=ssl.create_default_context())
-                     if u.scheme == "https" else http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout))
-                cache[key] = c
-            try:
-                c.request("GET", path, headers={"User-Agent": "giga-load/1"})
-                r = c.getresponse()
-                return r.status, r.read()
-            except Exception as e:  # noqa: BLE001 — a dead keep-alive gets one fresh connection
+        pool, sem = self._pool(key)
+        with sem:
+            err = ""
+            for attempt in (0, 1):
                 try:
-                    c.close()
-                except Exception:  # noqa: BLE001
-                    pass
-                cache.pop(key, None)
-                if attempt:
-                    return 0, str(e).encode()[:120]
-        return 0, b""
+                    c = pool.get_nowait()
+                except queue.Empty:
+                    c = (http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=timeout, context=ssl.create_default_context())
+                         if u.scheme == "https" else http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout))
+                try:
+                    c.request("GET", path, headers={"User-Agent": "giga-load/1"})
+                    r = c.getresponse()
+                    body = r.read()
+                    pool.put(c)
+                    return r.status, body
+                except Exception as e:  # noqa: BLE001 — a dead keep-alive gets one fresh connection
+                    err = f"{type(e).__name__}: {e}"[:120]
+                    try:
+                        c.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+            return 0, err.encode()
 
 
 def _preview_op(targets, conns):
@@ -292,8 +338,10 @@ def _preview_op(targets, conns):
         url, mark = targets[t]
         code, body = conns.get(url)
         ok = code == 200 and body == mark
-        return {"op": "preview", "code": code, "ok": ok, "box": t,
-                "error": None if ok or code != 200 else f"wrong body {body[:40]!r}"}
+        err = None
+        if not ok:
+            err = f"wrong body {body[:40]!r}" if code == 200 else (body.decode("utf-8", "replace")[:100] if code == 0 else None)
+        return {"op": "preview", "code": code, "ok": ok, "box": t, "error": err}
     return fn
 
 
@@ -631,19 +679,25 @@ def _guest_avail_mb(ctx, sid):
     return int(out.strip()) // 1024 if out.strip().isdigit() else 0
 
 
-def _hog(ctx, sid, pct):
+def _hog(ctx, sid, pct, cap_mb=None):
     """Start a guest process that touches pct of what the guest itself has available (its kernel
-    and agent keep the rest, so the guest's own OOM killer stays out of it). Returns its MB."""
+    and agent keep the rest, so the guest's own OOM killer stays out of it), at most cap_mb.
+    Returns its MB."""
     mb = max(64, _guest_avail_mb(ctx, sid) * pct // 100)
+    if cap_mb is not None:
+        mb = max(64, min(mb, int(cap_mb)))
     g.put_file(ctx, sid, "/root/giga_hog.py", HOG.encode())
-    ctx.exec(sid, f"rm -f /root/hog.done /root/hog.progress; setsid python3 /root/giga_hog.py {mb} </dev/null "
-                  f">/root/hog.log 2>&1 & echo started", check_rc=False)
+    # exec kills its process group on return: a bare `setsid python3 ... &` died before setsid() ran
+    # (2026-10-17 00:19, every phase-B hog), so wrap it in sh -c and give setsid a moment.
+    ctx.exec(sid, f"rm -f /root/hog.done /root/hog.progress /root/hog.log; setsid sh -c 'python3 /root/giga_hog.py {mb} "
+                  f">/root/hog.log 2>&1' </dev/null >/dev/null 2>&1 & sleep 0.5; " + g.sh_wait_file("/root/hog.progress", 200),
+             check_rc=False)
     return mb
 
 
 def _hog_done(ctx, sid, timeout=180):
     end, last = time.time() + timeout, None
-    while time.time() < end:
+    while time.time() < end and not _STOP.is_set():
         try:
             out, _, _ = ctx.exec(sid, "cat /root/hog.done 2>/dev/null || { printf p; cat /root/hog.progress 2>/dev/null; }",
                                  timeout_ms=20000, check_rc=False)
@@ -694,34 +748,55 @@ def load_memory_pressure(ctx):
     try:
         with tm:
             _need_stream(tm, "memory pressure")
-            # ---------------- A: one box at a time, each touching its RAM before the next is asked for
+            # ---------------- A: one box at a time, each touching its RAM before the next is asked for.
+            # Asking is always safe and is the test: at or past the refuse line the CP must say no.
+            # Touching is what can hurt the host, so a box only touches what the host can spare
+            # above 4 GiB. After each touch, wait for the CP's view to catch up (heartbeat lag).
             tA = time.time()
+            refuse_line = (cap0 or {}).get("ram_refuse_pct", 90.0)
             for _ in range(max_boxes + 4):
-                if tm.abort.is_set():
+                if tm.abort.is_set() or _STOP.is_set():
                     break
                 h = _last_host(tm)
-                if h.get("mem_avail_mb", 1 << 30) < 6144:
-                    steps.append({"stop": f"host MemAvailable {h['mem_avail_mb']} MB < 6 GiB margin: not adding more"})
-                    break
+                used_now = round(100 * (1 - h.get("mem_avail_mb", 0) / max(h.get("mem_total_mb", 1), 1)), 1) if h else None
+                cap_before = _capacity(ctx)
                 r = _mk(ctx, lock, shape=shape, metadata={"giga_mem": "A"})
-                capk = _capacity(ctx)
                 if r["outcome"] != "ok":
                     refusal = {"after_boxes": len(mine), "code": r["code"], "outcome": r["outcome"], "ms": round(r["ms"]),
-                               "capacity": capk, "host_mem_avail_mb": h.get("mem_avail_mb"), "slice_mb": h.get("vms_slice_mb")}
+                               "host_used_pct": used_now, "cp_saw_mem_used_pct": (cap_before or {}).get("mem_used_pct_reported"),
+                               "ram_alloc_mb": (cap_before or {}).get("ram_alloc_mb"), "host_mem_avail_mb": h.get("mem_avail_mb"),
+                               "slice_mb": h.get("vms_slice_mb")}
                     break
                 mine.append(r["sid"])
-                hmb = _hog(ctx, r["sid"], touch)
-                done = _hog_done(ctx, r["sid"])
-                time.sleep(3)
-                hh = _last_host(tm)
-                steps.append({"box": len(mine), "create_ms": round(r["ms"]), "hog_mb": hmb, "hog": done,
-                              "host_mem_avail_mb": hh.get("mem_avail_mb"),
-                              "host_mem_used_pct": round(100 * (1 - hh.get("mem_avail_mb", 0) / max(hh.get("mem_total_mb", 1), 1)), 1),
-                              "slice_mb": hh.get("vms_slice_mb"), "slice_high_total": hh.get("slice_high_total"),
-                              "slice_oom_kill_total": hh.get("slice_oom_kill_total"),
-                              "cp_sees_mem_used_pct": (capk or {}).get("mem_used_pct_reported"), "ram_alloc_mb": (capk or {}).get("ram_alloc_mb")})
-                if not done["ok"]:
-                    steps[-1]["stop"] = "the hog did not finish: memory is no longer being granted"
+                st = {"box": len(mine), "create_ms": round(r["ms"]), "host_used_pct_at_create": used_now,
+                      "cp_saw_mem_used_pct": (cap_before or {}).get("mem_used_pct_reported"),
+                      "ram_alloc_mb_before": (cap_before or {}).get("ram_alloc_mb")}
+                if used_now is not None and used_now >= refuse_line:
+                    st["admitted_past_refuse_line"] = True
+                    steps.append(st)
+                    break
+                spare = (h.get("mem_avail_mb") or 0) - 4096
+                if spare < 256:
+                    st["stop"] = "admitted with < 4 GiB + 256 MB of host memory to spare: not touching it"
+                    steps.append(st)
+                    continue  # the next ask is the guard test
+                st["hog_mb"] = _hog(ctx, r["sid"], touch, cap_mb=spare)
+                st["hog"] = _hog_done(ctx, r["sid"])
+                t_conv, hh, cp_now = time.time(), _last_host(tm), None
+                while time.time() - t_conv < 60 and not _STOP.is_set():
+                    hh = _last_host(tm)
+                    host_used = 100 * (1 - hh.get("mem_avail_mb", 0) / max(hh.get("mem_total_mb", 1), 1))
+                    cp_now = (_capacity(ctx) or {}).get("mem_used_pct_reported")
+                    if cp_now is not None and abs(cp_now - host_used) < 3:
+                        break
+                    time.sleep(2)
+                st.update({"cp_view_lag_s": round(time.time() - t_conv, 1), "host_mem_avail_mb": hh.get("mem_avail_mb"),
+                           "host_mem_used_pct": round(100 * (1 - hh.get("mem_avail_mb", 0) / max(hh.get("mem_total_mb", 1), 1)), 1),
+                           "cp_sees_mem_used_pct": cp_now, "slice_mb": hh.get("vms_slice_mb"),
+                           "slice_high_total": hh.get("slice_high_total"), "slice_oom_kill_total": hh.get("slice_oom_kill_total")})
+                steps.append(st)
+                if not st["hog"]["ok"]:
+                    st["stop"] = "the hog did not finish: memory is no longer being granted"
                     break
             sa = _tsum(tm, tA)
             alive_a = {s: _alive(ctx, s) for s in mine}
@@ -742,11 +817,36 @@ def load_memory_pressure(ctx):
                 cap_b = _capacity(ctx)
                 tB = time.time()
                 sizes = g.parallel(len(b_boxes), lambda i: _hog(ctx, b_boxes[i], touch)) if b_boxes else []
+                probes, pstop = [], threading.Event()
+
+                def prober():  # what a tenant feels while the host's RAM is overcommitted and in use
+                    k = 0
+                    while not pstop.is_set() and not _STOP.is_set() and b_boxes:
+                        sid = b_boxes[k % len(b_boxes)]
+                        t0p = clock()
+                        try:
+                            code, _, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": "true", "timeout_ms": 10000},
+                                                 timeout=30, retry_503=False, retry_429=False)
+                        except Exception:  # noqa: BLE001
+                            code = 0
+                        probes.append({"t": round(time.time() - tB, 1), "box": k % len(b_boxes), "code": code,
+                                       "ms": round((clock() - t0p) * 1000)})
+                        k += 1
+                        time.sleep(1)
+                pt = threading.Thread(target=prober, daemon=True)
+                pt.start()
                 res_b = g.parallel(len(b_boxes), lambda i: _hog_done(ctx, b_boxes[i], timeout=240)) if b_boxes else []
+                pstop.set()
+                pt.join(40)
                 time.sleep(10)
                 sb = _tsum(tm, tB)
                 after = {s: {"api_state": g.state_of(ctx, s), "exec_ok": _alive(ctx, s)} for s in b_boxes}
+                okp = [x["ms"] for x in probes if x["code"] == 200]
                 b_metrics = {"admitted": len(b_boxes), "refusal": b_refusal, "capacity": cap_b, "hog_mb": sizes,
+                             "exec_probe": {"n": len(probes), "ok": len(okp), "latency": lk.dist(okp),
+                                            "codes": {str(c): sum(1 for x in probes if x["code"] == c) for c in {x["code"] for x in probes}},
+                                            "first_failure_s": next((x["t"] for x in probes if x["code"] != 200), None)},
+                             "brake_fired_during_touch": tm.tripped,
                              "allocated_ram_vs_host": round(len(b_boxes) * shape[1] / max((cap_b or cap0 or {}).get("ram_total_mb", 1), 1), 2),
                              "touched_mb_total": sum(sizes), "hogs": res_b, "after": after, "telemetry": sb}
                 ctx.metric("phaseB", b_metrics)
@@ -754,9 +854,16 @@ def load_memory_pressure(ctx):
     finally:
         _drop_all(ctx, mine)
     if refusal is None:
-        problems.append(f"A: no placement refusal within {max_boxes + 4} boxes ({steps[-1] if steps else 'no steps'})")
-    elif not re.search(r"memory_saturated|ram_allocation_limit|capacity|unavailable", refusal["outcome"]):
-        problems.append(f"A: refusal without a memory/capacity code: {refusal['outcome']}")
+        if not any("stop" in st for st in steps):
+            problems.append(f"A: no placement refusal within {max_boxes + 4} boxes ({steps[-1] if steps else 'no steps'})")
+        else:
+            problems.append(f"A: the host reached this scenario's own 6 GiB stop margin before the CP refused a placement: {steps[-1]}")
+    elif re.search(r"cpu_saturated|cpu_allocation", refusal["outcome"]):
+        problems.append(f"A: INVALID — refused for CPU ({refusal['outcome']}) after {refusal['after_boxes']} boxes, so the memory "
+                        f"guard was never reached (more boxes than vCPU, or a busy host)")
+    elif not re.search(r"memory_saturated|ram_allocation_limit", refusal["outcome"]):
+        problems.append(f"A: refusal without a memory code: {refusal['outcome']}")
+    refuse_line = (cap0 or {}).get("ram_refuse_pct", 90.0)
     a_oom = (ctx.metrics.get("phaseA") or {}).get("telemetry", {}).get("slice_oom_kill_delta")
     if a_oom:
         problems.append(f"A: {a_oom} OOM kill(s) in pt-vms.slice before the platform refused placement (guard lag)")
@@ -768,13 +875,24 @@ def load_memory_pressure(ctx):
         problems.append(f"host MemAvailable fell to {mn} MB (< 2 GiB)")
     if tm.tripped:
         problems.append(f"emergency brake fired: {tm.tripped}")
+    past = [st for st in steps if st.get("admitted_past_refuse_line")]
+    if past:
+        problems.append(f"A: the CP admitted a box with the host at {past[0]['host_used_pct_at_create']}% memory used "
+                        f"(refuse line {refuse_line}%; the CP saw {past[0]['cp_saw_mem_used_pct']}%)")
     if b_metrics:
         dead = [s for s, v in b_metrics["after"].items() if not v["exec_ok"]]
-        if dead:
+        ep = b_metrics.get("exec_probe") or {}
+        if ep.get("n") and ep.get("ok", 0) < ep["n"]:
+            problems.append(f"B: while tenants used the overcommitted RAM, {ep['n'] - ep['ok']}/{ep['n']} exec probes failed "
+                            f"({ep.get('codes')}, first after {ep.get('first_failure_s')}s; ok p99 {(ep.get('latency') or {}).get('p99')} ms; "
+                            f"pt-vms.slice MemoryHigh events +{b_metrics['telemetry'].get('slice_high_delta')})")
+        if dead and not b_metrics.get("brake_fired_during_touch"):
             lying = [s for s in dead if b_metrics["after"][s]["api_state"] == "running"]
-            problems.append(f"B: {len(dead)}/{b_metrics['admitted']} boxes died when tenants used overcommitted RAM "
-                            f"(pt-vms.slice OOM kills {b_metrics['telemetry'].get('slice_oom_kill_delta')}); "
-                            f"{len(lying)} of them still reported 'running' by the API")
+            problems.append(f"B: {len(dead)}/{b_metrics['admitted']} boxes died (pt-vms.slice OOM kills "
+                            f"{b_metrics['telemetry'].get('slice_oom_kill_delta')}); {len(lying)} still reported 'running'")
+        elif dead:
+            problems.append(f"B: the scenario's brake killed {len(dead)} boxes at host MemAvailable < 2 GiB, before the slice's "
+                            f"MemoryMax: the VM slice alone does not keep the host's memory headroom on this host")
     _sweep(ctx, problems)
     ctx.note(f"A: refused after {refusal and refusal['after_boxes']} boxes ({refusal and refusal['outcome']}); "
              f"B: {b_metrics and b_metrics['admitted']} admitted; host MemAvailable min {mn} MB")
@@ -787,7 +905,10 @@ FILLER = f"{DATA_DIR}/giga-pressure-filler"
 
 
 def _host_df(ctx):
-    t, u, a = (int(x) for x in _host(ctx, f"df -Pk {DATA_DIR} | awk 'NR==2{{print $2, $3, $4}}'").split()[:3])
+    out = _host(ctx, f"sudo -n df -Pk {DATA_DIR} | awk 'NR==2{{print $2, $3, $4}}'").split()
+    if len(out) < 3:
+        raise Fail(f"cannot read the host data disk ({out!r})")
+    t, u, a = (int(x) for x in out[:3])
     return {"total_gb": round(t / 1048576, 1), "used_gb": round(u / 1048576, 1), "avail_gb": round(a / 1048576, 1),
             "used_pct": round(100.0 * u / t, 2)}
 
@@ -795,7 +916,7 @@ def _host_df(ctx):
 def _filler_to(ctx, pct):
     """Size the filler so the data disk sits at pct used. fallocate: instant, writes nothing."""
     d = _host_df(ctx)
-    cur = int((_host(ctx, f"stat -c %s {FILLER} 2>/dev/null || echo 0").strip() or "0"))
+    cur = int((_host(ctx, f"sudo -n stat -c %s {FILLER} 2>/dev/null || echo 0").strip() or "0"))
     others_gb = d["used_gb"] - cur / 1073741824
     size = max(0, int((d["total_gb"] * pct / 100.0 - others_gb) * 1073741824))
     if size == 0:
@@ -827,8 +948,8 @@ def _admin_put_config(ctx, key, value):
 
 def _rootfs_fsck(ctx, sid):
     """Read-only fsck of a STOPPED box's root disk image on the host."""
-    out = _host(ctx, f"f={DATA_DIR}/vms/{sid}/rootfs.ext4; if [ -e $f ]; then sudo -n e2fsck -fn $f >/tmp/giga-fsck.log 2>&1; "
-                     f"echo rc=$?; tail -2 /tmp/giga-fsck.log; else echo rc=absent; fi", timeout=300)
+    out = _host(ctx, f"f={DATA_DIR}/vms/{sid}/rootfs.ext4; if sudo -n test -e $f; then sudo -n e2fsck -fn $f >/tmp/giga-fsck.log 2>&1; "
+                     f"echo rc=$?; tail -2 /tmp/giga-fsck.log; else echo rc=absent; sudo -n ls {DATA_DIR}/vms/{sid} 2>&1 | head -5; fi", timeout=300)
     m = re.search(r"rc=(\S+)", out)
     lines = out.strip().splitlines()
     return {"rc": m.group(1) if m else None, "tail": lines[-1][:160] if lines else ""}
