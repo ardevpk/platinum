@@ -306,6 +306,8 @@ A start that must copy the snapshot to another host can take longer than one req
 
 A wait that runs out before the target state is never a `200`. `/start` or `/resume` with `?wait_for_state=running`, and `/stop` or `/pause` with `?wait_for_state=stopped`, answer `202` with `wait_timed_out: true`, `Retry-After: 5` and the state the sandbox is still in (`starting`, `stopping`). Call again, or poll `state`. A call without `wait_for_state` answers as before.
 
+Create follows the same rule. `POST /v1/sandboxes` with `?wait_for_state=running` or `"wait": true` whose wait runs out while the sandbox is still `provisioning` answers `202` with `wait_timed_out: true` and `Retry-After: 5`, not `201`. The body names the sandbox, so poll it by `id` and do not create it again. A create that did not ask to wait answers `201` as before. The E2B-compatible create, whose `Sandbox.create()` promises a ready sandbox, answers a retryable `503 sandbox_not_ready` in that case and deletes the sandbox it made.
+
 ### What a start restored
 
 A start that reaches `running` says what it brought back:
