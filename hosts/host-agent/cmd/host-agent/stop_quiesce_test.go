@@ -154,7 +154,7 @@ func (g *slowGuest) stopFreeze() (stopQuiesce, error) {
 	return freezeGuestForStopSnapshotWith(g.freeze, func() {}, g.sleep)
 }
 
-// The prod case (2026-10-13: up to 66 such stops per host per day): 2 GiB dirty on
+// The prod case (2026-10-13: up to 33 such stops per host per day): 2 GiB dirty on
 // a host disk that drains this guest at 50 MiB/s is a 41 s flush. The freeze alone
 // times out and the stop discards the RAM; flushed first, the same guest freezes.
 func TestStopSlowFlushingGuestKeepsItsRAM(t *testing.T) {

@@ -110,12 +110,13 @@ func thawGuestFS(sandboxID string) error {
 // freeze RPC above is bounded at stopFreezeRPCTimeout (10 s). So the verdict
 // "refused" — the disk-only stop that DISCARDS THE GUEST'S RAM — was handed to any
 // guest whose dirty data took more than ten seconds to reach the host disk, not
-// only to guests whose block I/O is dead. On prod that was every refusal for a
-// week: 7 days to 2026-10-17, ~420 stops across the five EU hosts lost their RAM,
-// every one with "read unix @->…/vsock.sock: i/o timeout" (the 10 s read), peaking
-// at 22-66 per host on 2026-10-13, the disk-I/O incident day — a flush-speed
-// problem, not a wedge. The same guests on a quiet NVMe host freeze inside the
-// budget: Dev, 1.5 GB dirty, stop 10.8 s, RAM kept.
+// only to guests whose block I/O is dead. On prod, in the 7 days to 2026-10-17,
+// 227 stops across the five EU hosts lost their RAM this way, most of them with
+// "read unix @->…/vsock.sock: i/o timeout" (the 10 s read); 125 fell on 2026-10-13,
+// the disk-I/O incident day. At those stops the host's iowait ran about twice its
+// median while its CPU was mostly not saturated (sar, 10-min samples): a
+// flush-speed problem, not a wedge. On a quiet NVMe host the same kind of guest
+// freezes inside the budget: Dev, 1.5 GB dirty, stop 10.8 s, RAM kept.
 //
 // The fix keeps the gate and gives it the right input. Before the freeze, flush
 // with a plain `sync` while the guest is still running, and watch the guest's
