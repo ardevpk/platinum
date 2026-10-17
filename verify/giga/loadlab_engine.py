@@ -284,10 +284,15 @@ def op_of(method, path):
 class Tap:
     """Every request a generator (or a continuous victim) makes, bucketed per second."""
 
+    SLOW_MS = 5000.0
+
     def __init__(self):
         self.lock = threading.Lock()
-        self.events = []          # (end_t, source, op, code, ms)
+        self.events = []          # (end_t, source, op, code, ms): trimmed to the last 30 s
+        self.load_all = []        # (end_t, op, code, ms, attempt_ms) of every "load" request: the summary's
+                                  # percentiles (a max of the series' 10 s p99s inflates one outlier to "p99")
         self.n = 0
+        self.on_slow = None
 
     def wrap(self, ctx, source):
         if getattr(ctx, "_ll_tapped", False):
@@ -297,11 +302,21 @@ class Tap:
         def req(method, path, *a, **kw):
             t0 = time.time()
             out = orig(method, path, *a, **kw)
-            code = out[0] if isinstance(out, tuple) and out else 0
+            t1 = time.time()
+            code = int((out[0] if isinstance(out, tuple) and out else 0) or 0)
+            ms = (t1 - t0) * 1000.0
+            # Ctx.req returns the LAST attempt's time; the wall time also holds its 429/503 back-off
+            # sleeps (≥1.5 s each). attempt_ms ≈ ms: one slow attempt; ms ≫ attempt_ms: the client waited.
+            attempt = out[2] if isinstance(out, tuple) and len(out) > 2 and isinstance(out[2], (int, float)) else ms
+            op = op_of(method.upper(), path)
             with self.lock:
-                self.events.append((time.time(), source, op_of(method.upper(), path), int(code or 0),
-                                    (time.time() - t0) * 1000.0))
+                self.events.append((t1, source, op, code, ms))
+                if source == "load":
+                    self.load_all.append((t1, op, code, ms, attempt))
                 self.n += 1
+            if ms >= self.SLOW_MS and self.on_slow:
+                self.on_slow(source=source, op=op, code=code, ms=round(ms), attempt_ms=round(attempt),
+                             backoff_ms=round(ms - attempt), started=round(t0, 3))
             return out
         ctx.req = req
         ctx._ll_tapped = True
@@ -606,6 +621,8 @@ class Run:
         self.load_stop = threading.Event()   # set when the load phase ends (scenario generators stop)
         self.stopped_by = None
         self.tap = Tap()
+        self.tap.on_slow = lambda **kv: self.rd.event("slow_request", **kv)
+        self.host_access = None     # None until telemetry starts; False: the target has no host SSH
         self.gens = []
         self.victims = {}           # continuous row -> object
         self.ep_reps = {}           # row -> [rep dicts]
@@ -683,7 +700,7 @@ class Run:
             victims[row] = dict(st)
         return {"t": t, "phase": self.rd.status.get("state"),
                 "load": {"ops_s": len(ev), "by_op": by_op, "p50_ms": p50, "p99_ms": p99, "shed_s": shed, "err_s": err},
-                "host": host, "cp": cp, "victims": victims}
+                "host": host, "host_access": self.host_access, "cp": cp, "victims": victims}
 
     def _watch(self, t):
         """Discrete events from the stream: shed bursts, aggressor errors, faults."""
@@ -749,7 +766,13 @@ class Run:
                 self.tap.wrap(c, "load")
             rd.set(state="warmup", phase="setup", started=time.time(), holder=None)
             rd.event("phase", state="warmup", phase="setup", target=target, aggressor_orgs=len(agg_orgs))
-            has_host = bool(lk.host_targets(ctx))
+            hosts = [h.split("@")[-1] for h, _ in lk.host_targets(ctx)]
+            has_host = bool(hosts)
+            # Host telemetry comes from the target's own meta only (targets.json): Dev has no host SSH
+            # from the bench CP, so its points carry host={} and host_access=false — never another box's.
+            self.host_access = has_host
+            rd.set(host_access=has_host, hosts=hosts,
+                   host_note=None if has_host else f"no host access: {target} has no host SSH from the bench CP")
             tm = lk.Telemetry(ctx, rd.path("telemetry.jsonl"),
                               limits={"mem_avail_min_mb": 2048, "data_disk_max_pct": 95} if has_host else None,
                               on_trip=lambda why: (rd.event("brake", why=why), self.stop.set()))
@@ -996,32 +1019,55 @@ class Run:
             if reasons:
                 why[r] = reasons
         t0, t1 = self.t_run0 or 0, self.t_run1 or time.time()
-        series = []
+        allpts = []
         try:
             for line in open(self.rd.path("series.jsonl")):
-                p = json.loads(line)
-                if t0 <= p["t"] <= t1:
-                    series.append(p)
+                allpts.append(json.loads(line))
         except (OSError, ValueError):
             pass
+        series = [p for p in allpts if t0 <= p["t"] <= t1]
         n = sum(p["load"]["ops_s"] for p in series)
         shed = sum(sum(p["load"]["shed_s"].values()) for p in series)
         err = sum(p["load"]["err_s"] for p in series)
-        p99 = {}
-        for p in series:
-            for op, v in p["load"]["p99_ms"].items():
-                p99.setdefault(op, []).append(v)
-        host_cpu = max([h.get("cpu") or 0 for p in series for h in p["host"].values()] or [0])
-        lag = max([p["cp"].get("loop_lag_ms") or 0 for p in series] or [0])
+        # Latency over every successful request of the running window, not the max of 10 s p99s:
+        # one 26 s request among ~60 in a window interpolated to an 11.5 s "p99" (Dev, 2026-10-17).
+        with self.tap.lock:
+            reqs = [r for r in self.tap.load_all if t0 <= r[0] <= t1]
+        lat = {}
+        for _, op, code, ms, _ in reqs:
+            if 200 <= code < 300:
+                lat.setdefault(op, []).append(ms)
+        slow = sorted((r for r in reqs if r[3] >= Tap.SLOW_MS), key=lambda r: -r[3])
+        # Peaks over the whole series.jsonl (setup through cooldown), per host. A target without host
+        # access has no host peak (None), not a 0 that reads as "idle".
+        hpk = {}
+        for p in allpts:
+            for h, v in (p.get("host") or {}).items():
+                d = hpk.setdefault(h, {})
+                for k in ("cpu", "mem_used", "iowait", "disk_busy", "vms"):
+                    if isinstance(v.get(k), (int, float)):
+                        d[k] = max(d.get(k, v[k]), v[k])
+        cpus = [d["cpu"] for d in hpk.values() if "cpu" in d]
+        host_cpu = round(max(cpus), 3) if cpus else None
+        lags = [p["cp"].get("loop_lag_ms") for p in allpts if isinstance((p.get("cp") or {}).get("loop_lag_ms"), (int, float))]
+        lag = max(lags) if lags else None
         dur = max(1.0, t1 - t0) if t0 else 1.0
         return {
             "id": self.id, "target": self.spec["target"], "label": self.spec.get("label"),
             "grades": grades, "why": why,
             "checks": self.checks,
-            "load": {"achieved_ops_s": round(n / dur, 2), "p99_ms": {op: round(max(v), 1) for op, v in p99.items()},
+            "load": {"achieved_ops_s": round(n / dur, 2),
+                     "p50_ms": {op: lk.pct(v, 50) for op, v in sorted(lat.items())},
+                     "p99_ms": {op: lk.pct(v, 99) for op, v in sorted(lat.items())},
+                     "max_ms": {op: round(max(v), 1) for op, v in sorted(lat.items())},
+                     "n": {op: len(v) for op, v in sorted(lat.items())},
+                     "slow": [{"t": round(r[0], 1), "op": r[1], "code": r[2], "ms": round(r[3]), "attempt_ms": round(r[4]),
+                               "client_wait": r[3] - r[4] >= 1400} for r in slow[:10]],
                      "shed_pct": round(100.0 * shed / max(1, n), 2), "err_pct": round(100.0 * err / max(1, n), 3),
                      "generators": gstats},
-            "peaks": {"host_cpu": round(host_cpu, 3), "cp_loop_lag_ms": lag},
+            "host_access": self.host_access,
+            "host_note": self.rd.status.get("host_note"),
+            "peaks": {"host_cpu": host_cpu, "cp_loop_lag_ms": lag, "hosts": hpk, "window": "whole run"},
             "state_loss": len(self.state_loss), "state_loss_detail": self.state_loss[:10],
             "leaked": leaked or 0,
             "running_s": round(t1 - t0) if t0 else 0, "stopped_by": self.stopped_by,
