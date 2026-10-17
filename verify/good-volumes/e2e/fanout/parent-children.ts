@@ -190,10 +190,17 @@ try {
   out.wave1_s = (now() - w1) / 1000;
   await midWave;
   const end = now() + 120_000;
-  while (now() < end && [...wrote.keys()].some((k) => !seenRW.has(k))) await sleep(1000);
+  // Both views: the read-only one trails the read/write one, and stopping at
+  // the first would count its tail as missing.
+  while (now() < end && [...wrote.keys()].some((k) => !seenRW.has(k) || !seenRO.has(k))) await sleep(1000);
   await sleep(4000);
   watching = false; sampling = false; await watcher; await sampler;
 
+  // A view still behind after the wait: which paths, and does it converge or stay stuck?
+  const roDiff = async () => (await exec(parent, `cd ${parentRW}/children && n=0; for c in */; do c=\${c%/}; for f in progress.json result.json; do a=$(cat $c/$f 2>/dev/null | md5sum | cut -c1-8); b=$(cat ${parentRO}/children/$c/$f 2>/dev/null | md5sum | cut -c1-8); [ "$a" = "$b" ] || { n=$((n+1)); [ $n -le 5 ] && echo "$c/$f"; }; done; done; echo "n=$n"`, 60_000)).stdout.trim().split('\n');
+  out.ro_view_missing_keys = [...wrote.keys()].filter((k) => !seenRO.has(k)).slice(0, 10);
+  out.ro_view_diff = await roDiff();
+  if (out.ro_view_missing_keys.length) { await sleep(60_000); out.ro_view_diff_after_60s = await roDiff(); }
   const lag = (seen: Map<string, number>, f: (k: string) => boolean) => pct([...wrote].filter(([k]) => f(k) && seen.has(k)).map(([k, t]) => Math.max(0, seen.get(k)! - t)));
   const missing = (seen: Map<string, number>) => [...wrote.keys()].filter((k) => !seen.has(k));
   out.wave1 = {
