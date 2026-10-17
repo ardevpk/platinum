@@ -105,10 +105,17 @@ All times are unix seconds (float). Every error is a JSON object `{"error": "...
 - `POST /v1/runs` → 201 `{id, state: "queued", warnings: [...], spec: <the clean, clamped spec>}`.
 - `GET /v1/runs?limit=50` → `{runs: [{id, label, target, state, created, started, ended, summary, error}]}`, newest first.
   Here `summary` is the short form: `{grades, shed_pct, err_pct, achieved_ops_s, state_loss, leaked, checks{id:{pass,fail}}}`.
-- `GET /v1/runs/{id}` → the status (`id, state, phase, holder, created, launched, started, running_since, ended, warnings, error, target`) plus `spec` and the full `summary` once done.
+- `GET /v1/runs/{id}` → the status (`id, state, phase, holder, created, launched, started, running_since, ended, warnings, error, target, host_access, hosts, host_note`) plus `spec` and the full `summary` once done.
+  - `host_access` is `false` on a target without host SSH from the bench CP (Dev): `host_note` then says `"no host access: …"`, the series' `host` is `{}` and `peaks.host_cpu` is `null`. Show the note, not an idle host.
+- The full summary, beyond the Results example above:
+  - `load.p50_ms`/`p99_ms`/`max_ms`/`n` per op: over every successful request of the running window (not the series' 10 s windows).
+  - `load.slow`: up to 10 requests of ≥ 5 s, `{t, op, code, ms, attempt_ms, client_wait}`. `attempt_ms` is the last attempt alone; `client_wait: true` means most of `ms` was the client's 429/503 back-off, not one slow response.
+  - `peaks`: `{host_cpu, cp_loop_lag_ms, hosts: {host: {cpu, mem_used, iowait, disk_busy, vms}}, window: "whole run"}`, maxima over every series point, setup through cooldown.
+  - `host_access`, `host_note`: as in the status.
 - `GET /v1/runs/{id}/series?since=<t>` → `{id, state, now, points: [<Series>]}`: every point with `t > since`, at most 3600 per call.
 - `GET /v1/runs/{id}/events?since=<t>` → `{id, now, events: [{t, type, ...}]}`.
-  - `type` is one of: `phase`, `generator`, `baseline`, `workflow`, `check`, `shed_burst`, `fault`, `state_loss`, `brake`, `note`, `error`.
+  - `type` is one of: `phase`, `generator`, `baseline`, `workflow`, `check`, `shed_burst`, `fault`, `state_loss`, `brake`, `note`, `error`, `slow_request`.
+  - `slow_request`: one request of ≥ 5 s, `{source (load|victim), op, code, ms, attempt_ms, backoff_ms, started}`.
 - `POST /v1/runs/{id}/stop` → 202 `{id, state: "stopping"}` for a running run; 200 `{id, state: "stopped"}` for a queued one.
 - `GET /v1/compare?a=&b=` → `{a: <summary>, b: <summary>, delta: {achieved_ops_s, shed_pct, err_pct, host_cpu_peak, cp_loop_lag_ms_peak, state_loss, p99_ms{op}, grades{row: [a, b]}}}`.
 
@@ -125,7 +132,8 @@ All times are unix seconds (float). Every error is a JSON object `{"error": "...
   - `by_op` keys are `create, start, stop, exec, get, list, expose, fork, process, files, delete, template, read, other`.
   - `p50_ms`/`p99_ms` are over the trailing 10 s of successful requests.
   - `shed_s` is keyed by status code; `err_s` counts code 0 and 5xx other than 503.
-- `host`: per host. `cpu`, `mem_used`, `iowait` and `disk_busy` are fractions 0..1; `vms` is the running VM cgroups.
+- `host`: per host, from the target's own hosts only (the lane has 2, the twin 1, Dev none). `cpu`, `mem_used`, `iowait` and `disk_busy` are fractions 0..1; `vms` is the running VM cgroups.
+- `host_access`: `false` when the target has no host SSH (Dev), so `host: {}` means "not measured", not "idle".
 - `cp`:
   - `loop_lag_ms`: `/health` latency, the event-loop proxy;
   - `rss_mb`, `db_conns`, `cpu_pct`, `hb_age_s`: when the CP box is reachable (twin: local; lane: `cp_ssh`; Dev: `/health` only);
