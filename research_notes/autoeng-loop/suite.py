@@ -472,9 +472,16 @@ def _failures(t, kv):
     if kv.get("s3_ms") is None or kv["s3_ms"] > S3_CONNECT_MAX_MS:
         bad["s3"] = f"S3 connect {kv.get('s3_ms')} ms > {S3_CONNECT_MAX_MS:.0f} (IPv6 source trap, BENCH.md #7)"
     if t.admin:
-        code, b, _ = t.req("GET", "/v1/admin/hosts", admin=True, timeout=15)
-        rows = b if isinstance(b, list) else (b or {}).get("hosts", []) if isinstance(b, dict) else []
-        ready = [h for h in rows if isinstance(h, dict) and h.get("state") == "ready"]
+        # 0 ready right after an arm swap is the host-agent re-registering (its restart is part of
+        # installing an arm), not a cordon: wait up to 90 s for it before calling the run invalid.
+        # A rating of #1664 went INVALID on exactly that, 9 s after the restart (2026-10-17 19:49).
+        for _ in range(19):
+            code, b, _ = t.req("GET", "/v1/admin/hosts", admin=True, timeout=15)
+            rows = b if isinstance(b, list) else (b or {}).get("hosts", []) if isinstance(b, dict) else []
+            ready = [h for h in rows if isinstance(h, dict) and h.get("state") == "ready"]
+            if code != 200 or len(ready) != 0:
+                break
+            time.sleep(5)
         if code == 200 and len(ready) != 1:
             bad["hosts"] = f"{len(ready)} ready hosts, want only the twin (P10 cordon trap)"
     return bad
