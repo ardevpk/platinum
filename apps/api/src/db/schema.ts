@@ -1533,6 +1533,11 @@ export const volumeMounts = pgTable('volume_mounts', {
   // A read-only mount opened at a tag or commit instead of the head: every
   // generation (start, resume, pull) serves this commit and never the head.
   pinnedCommitId: text('pinned_commit_id'),
+  // Drive mode, a sub_path mount: a later head it shows as well, because no
+  // change since mounted_commit_id reached its subtree (driveSync.ts
+  // markSubCurrent). Only valid next to the mounted commit it was set beside:
+  // every write of a different mounted commit clears it (clearSubCurrent).
+  subCurrentCommitId: text('sub_current_commit_id'),
   lastCommitId: text('last_commit_id'),
   lastCommitAt: timestamp('last_commit_at', { withTimezone: true }),
   dirtyBytes: bigint('dirty_bytes', { mode: 'number' }).notNull().default(0),
@@ -1576,6 +1581,10 @@ export const volumeDriveLog = pgTable('volume_drive_log', {
   srcPath: text('src_path').notNull().default(''),
   srcBaseVid: text('src_base_vid').notNull().default(''),
   mountId: text('mount_id').notNull(),
+  // The writer's sub_path ('' a whole-volume mount). path and src_path are
+  // always volume-absolute; the writer's commit indexes them with this prefix
+  // cut off, which is what a receiver looks them up by.
+  commitSubPath: text('commit_sub_path').notNull().default(''),
   contested: boolean('contested').notNull().default(false),
   // Inline entries (a small file's put, a new folder's mkdir): {mode, uid,
   // gid, mtimeNs (a decimal string), holes}, and a put's bytes (at most
