@@ -266,14 +266,29 @@ def giga_flaky():
         return set()
 
 
+# Checks that describe the DEPLOYMENT, not the candidate's behaviour: they say whether the
+# fleet runs what we ship, so any candidate that ships a guest fix "breaks" them on a
+# template built before it (release-prod-e4ebc8c, 2026-10-17). Reported, never gated.
+GIGA_NOT_GATED = {
+    "guest.target_template_runs_current_agent": "deployment state: pre-built templates boot the agent they were built with (#1633 / PT_PLATFORM_AGENT close it on the fleet)",
+}
+# Curated quarantine on top of the measured one: a check with documented flakiness and a
+# finding logged, until its fix lands. Each entry names its evidence.
+GIGA_QUARANTINE = {
+    "volume.deep.two_writers_merge": "flaky on dev: failed then passed on retry (devwatch 2026-10-16 16:04, 97fb55d8d..cc40c26d8); last-commit-wins race, giga-findings.md",
+}
+
+
 def giga_row(i, a, b, flaky=None):
     """The release gate row: checks that PASS on the baseline arm and FAIL on the
     candidate are the candidate's; a check failing on both is pre-existing (noted,
     not charged); a quarantined-flaky check failing only on the candidate is noted
     as giga_flaky, not charged."""
     bad = ("fail", "error")
-    flaky = giga_flaky() if flaky is None else flaky
+    flaky = (giga_flaky() if flaky is None else set(flaky)) | set(GIGA_QUARANTINE)
     broke = sorted(c for c, v in b.items() if not c.startswith("_") and v["status"] in bad and a.get(c, {}).get("status") == "pass")
+    ng = [c for c in broke if c in GIGA_NOT_GATED]
+    broke = [c for c in broke if c not in GIGA_NOT_GATED]
     new = [c for c in broke if c not in flaky]
     fl = [c for c in broke if c in flaky]
     pre = sorted(c for c, v in b.items() if not c.startswith("_") and v["status"] in bad and a.get(c, {}).get("status") in bad)
@@ -281,7 +296,24 @@ def giga_row(i, a, b, flaky=None):
     return {"block": i, "arm": "B", "scenario": "giga", "n": n, "verified": n - len(new),
             "giga_failed": [{"check": c, "detail": b[c]["detail"]} for c in new], "giga_preexisting": pre,
             "giga_flaky": [{"check": c, "detail": b[c]["detail"]} for c in fl],
+            "giga_not_gated": [{"check": c, "detail": b[c]["detail"], "why": GIGA_NOT_GATED[c]} for c in ng],
             "giga_error": b.get("_error") or a.get("_error"), "units": [], "samples": [], "stat": None, "invalid": None}
+
+
+def regate(row):
+    """Re-apply today's gate rules to a stored giga row (rescore): move not-gated and
+    quarantined checks out of giga_failed. Never adds a failure the row didn't have."""
+    if row.get("scenario") != "giga":
+        return row
+    keep, ng, fl = [], list(row.get("giga_not_gated") or []), list(row.get("giga_flaky") or [])
+    for f in row.get("giga_failed") or []:
+        if f["check"] in GIGA_NOT_GATED:
+            ng.append({**f, "why": GIGA_NOT_GATED[f["check"]]})
+        elif f["check"] in GIGA_QUARANTINE:
+            fl.append({**f, "why": GIGA_QUARANTINE[f["check"]]})
+        else:
+            keep.append(f)
+    return {**row, "giga_failed": keep, "giga_flaky": fl, "giga_not_gated": ng, "verified": row["n"] - len(keep)}
 
 
 def run_scenario(t, name):
@@ -568,7 +600,12 @@ def queue_once(t, force=False, profile="default", blocks=4):
     # takes the twin lock non-blocking) — throughput over a 3-hourly A/A point.
     need = estimate_min(profile, 2)
     slot = next_suite_slot(now)
-    if not force and now + dt.timedelta(minutes=need + 5) > slot:
+    # A release gate or fix rating (priority <= 0) outranks a 3-hourly A/A suite point: it may
+    # start over a suite/giga slot and that one run is skipped (the suite takes the lock non-
+    # blocking). Without this, slots every 1-3 h left no 76-min window and the twin sat idle
+    # with 4 fix ratings queued (2026-10-17 02:09).
+    urgent = json.load(open(ready[0])).get("priority", 5) <= 0
+    if not force and not urgent and now + dt.timedelta(minutes=need + 5) > slot:
         print(f"[rate] waiting: next suite run {slot:%H:%M} UTC is closer than the {need:.0f} min a rating needs", flush=True)
         return None
     lock = open(LOCK, "w")
@@ -609,9 +646,22 @@ def main():
     im.add_argument("--profile", default="default")
     im.add_argument("--exam", default=evalspec.EXAM_VERSION, choices=sorted(evalspec.EXAMS))
     sub.add_parser("rebuild")
+    rs = sub.add_parser("rescore", help="re-score a finished rating from its ledger under today's gate rules")
+    rs.add_argument("--id", required=True)
+    rs.add_argument("--why", required=True, help="the rule change that justifies the re-score (kept on the card)")
     a = ap.parse_args()
     if a.cmd == "rebuild":
         return rebuild()
+    if a.cmd == "rescore":
+        old = [json.loads(x) for x in open(LB_JSONL) if x.strip() and json.loads(x).get("id") == a.id]
+        if not old:
+            raise SystemExit(f"no card for {a.id}")
+        prev = old[-1]
+        rows = [regate(json.loads(x)) for x in open(f"{STATE}/rate-{a.id}.jsonl") if x.strip()]
+        card = evalspec.score(rows, prev.get("profile") or "default", prev.get("exam") or evalspec.EXAM_VERSION, suite_rows())
+        card["rescored"] = {"why": a.why, "ts": time.time(), "previous_verdict": prev.get("verdict"), "previous_gates": prev.get("gates")}
+        spec = {k: prev.get(k) for k in ("id", "producer", "ref", "confirm_of", "sha", "pr", "env", "app_config", "note")}
+        return publish(spec, card, prev.get("md5") or {}, prev.get("blocks") or len({r["block"] for r in rows}), (prev.get("duration_min") or 0) * 60)
     if a.cmd == "import-ab":
         spec = json.load(open(a.spec))
         rows = [json.loads(x) for x in open(a.ledger)]
