@@ -2,6 +2,7 @@
 // Reference: BUILD.md §8.2.
 
 import { guestDeleteErrorResponse, guestFileErrorResponse, isGuestRoot } from './guestFileErrors';
+import { restoreFieldsFromRecord, LAST_START_KEY } from '../startRestore';
 import { sedSubstExpr } from './sedExpr';
 import { parsePortParam } from '../portParam';
 import { publicSnapshot } from './publicShape';
@@ -1288,7 +1289,8 @@ async function joinOrRefuseStart(c: any, id: string, waitSince: number): Promise
   if (START_JOINABLE_STATES.includes(cur.state)) {
     const finalState = await maybeWait(c, id, cur.state, undefined, { since: waitSince });
     const inFlight = START_JOINABLE_STATES.includes(finalState);
-    return c.json({ id, state: finalState, host_id: cur.hostId }, inFlight ? 202 : 200, inFlight ? { 'Retry-After': '5' } : {});
+    return c.json({ id, state: finalState, host_id: cur.hostId, ...(await startRestoreFields(id, finalState, waitSince)) },
+      inFlight ? 202 : 200, inFlight ? { 'Retry-After': '5' } : {});
   }
   if (cur.state === 'stopped' || cur.state === 'archived' || (cur.state === 'failed-start' && !!cur.startedAt)) return null;
   const transient = START_TRANSIENT_STATES.includes(cur.state);
@@ -1847,6 +1849,30 @@ async function maybeWait(c: any, sbxId: string, currentState: string, bodyWait?:
   if (!target || target === currentState || TERMINAL_FAIL_STATES.has(currentState)) return currentState;
   const timeoutMs = Math.min(Number.parseInt(c.req.query('wait_timeout_ms') ?? '30000') || 30000, 60000);
   return waitForSandboxTarget(sbxId, currentState, target, timeoutMs, opts);
+}
+
+// The restore fields of this request's start once the box is running (startRestore.ts):
+// what the host restored, memory or disk only. Absent when the box is not running
+// yet, or when its host agent does not report it.
+async function startRestoreFields(id: string, state: string, since: number) {
+  if (state !== 'running') return {};
+  const [r] = await db.select({ metadata: sandboxes.metadata }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+  return restoreFieldsFromRecord((r?.metadata as any)?.[LAST_START_KEY], since);
+}
+
+// The answer to a lifecycle call after its optional wait. A caller that asked to
+// wait (`?wait_for_state=`) and whose wait ran out while the box was still on its
+// way gets 202 + Retry-After, never 200: every SDK reads a 200 to
+// `?wait_for_state=running` as "running", and a box still `starting` answers its
+// first exec 409 sandbox_not_running (giga chaos, a 30 s host↔CP link cut on the
+// load lane, 2026-10-16: 3 starts answered 200 after their 30 s wait, then 409).
+// A call that did not ask to wait keeps its answer.
+function waitedLifecycleResponse(c: any, body: { id: string; state: string } & Record<string, unknown>, inFlight: readonly string[]) {
+  const target = normalizeWaitTarget(c.req.query('wait_for_state'));
+  const pending = !!target && body.state !== target && inFlight.includes(body.state);
+  return pending
+    ? c.json({ ...body, wait_timed_out: true }, 202, { 'Retry-After': '5' })
+    : c.json(body);
 }
 
 async function waitForSandboxTarget(sbxId: string, currentState: string, target: string, timeoutMs: number, opts: { since?: number } = {}): Promise<string> {
@@ -6075,7 +6101,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // (same long-poll create has had; /stop and /start were the odd ones out
     // and every client ended up hand-rolling the poll).
     const finalState = await maybeWait(c, id, 'stopping', undefined, { since: waitSince });
-    return c.json({ id, state: finalState });
+    return waitedLifecycleResponse(c, { id, state: finalState }, ['stopping']);
   })
   .post('/:id/start', async (c) => {
     const auth = c.get('auth');
@@ -6736,7 +6762,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     await audit(auth, 'sandbox.start', id, c);
     const finalState = await maybeWait(c, id, 'starting', undefined, { since: waitSince });
-    return c.json({ id, state: finalState, host_id: fresh!.hostId });
+    return waitedLifecycleResponse(c, { id, state: finalState, host_id: fresh!.hostId, ...(await startRestoreFields(id, finalState, waitSince)) }, START_JOINABLE_STATES);
   })
 
   // In-place resize: change cpu / ram_mb / disk_gb of a STOPPED sandbox and
@@ -7623,7 +7649,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Same opt-in hold as /stop: ?wait_for_state=stopped (or =paused) returns
     // once the host confirms. A paused sandbox IS a stopped one.
     const finalState = await maybeWait(c, id, 'stopping', undefined, { since: waitSince });
-    return c.json({ id, state: finalState });
+    return waitedLifecycleResponse(c, { id, state: finalState }, ['stopping']);
   })
 
   // POST /:id/resume — alias for /start. E2B SDK calls this.
@@ -8177,7 +8203,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
     await audit(auth, 'sandbox.resume', id, c);
     const finalState = await maybeWait(c, id, 'starting', undefined, { since: waitSince });
-    return c.json({ id, state: finalState, host_id: fresh!.hostId });
+    return waitedLifecycleResponse(c, { id, state: finalState, host_id: fresh!.hostId, ...(await startRestoreFields(id, finalState, waitSince)) }, START_JOINABLE_STATES);
   })
 
   // POST /:id/egress-policy — per-sandbox outbound network policy. Translates to

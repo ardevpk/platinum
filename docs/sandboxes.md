@@ -304,6 +304,27 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" -H "Au
 
 A start that must copy the snapshot to another host can take longer than one request. It answers `202` with `code: "relocating"` and finishes in the background. Poll `state` or call `/start` again: the call joins the copy in flight.
 
+A wait that runs out before the target state is never a `200`. `/start` or `/resume` with `?wait_for_state=running`, and `/stop` or `/pause` with `?wait_for_state=stopped`, answer `202` with `wait_timed_out: true`, `Retry-After: 5` and the state the sandbox is still in (`starting`, `stopping`). Call again, or poll `state`. A call without `wait_for_state` answers as before.
+
+### What a start restored
+
+A start that reaches `running` says what it brought back:
+
+| Field | Value | Meaning |
+| --- | --- | --- |
+| `restore` | `"memory"` | The stop snapshot was resumed: memory, processes and the clock are as they were at the stop. |
+| | `"disk_only"` | The sandbox cold-booted its kept disk. Files are intact. **Every process, and anything held only in memory, from before the stop is gone.** This happens when the stop could not save memory (for example a guest that stopped responding mid-stop), or when the memory image could not be used on this host. |
+| | `"running"` | It was already running; nothing was restored and nothing lost. |
+| `ram_restored` | `true` / `false` | `false` exactly when `restore` is `"disk_only"`. |
+
+The fields are absent when the sandbox is not `running` yet (a `202`), and on hosts whose agent does not report them yet. The Daytona start and E2B connect/resume answers carry the same information as `restore` and `ramRestored`. The latest value is also kept on the sandbox as `metadata.last_start`. A `disk_only` start is recorded as a `start_ram_not_restored` host event.
+
+```curl
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" -H "Authorization: Bearer $PT_TOKEN"
+# {"id":"sbx_01K…","state":"running","host_id":"host_…","restore":"disk_only","ram_restored":false}
+# ram_restored=false: restart whatever the sandbox should be running before using it
+```
+
 ## Resize
 
 `disk_gb` can only grow.

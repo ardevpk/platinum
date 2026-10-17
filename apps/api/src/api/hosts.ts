@@ -28,6 +28,7 @@ import { CasTierTotalsBody, ingestHostCasTierTotals } from '../hostCasTierStats'
 import { getAdminOrgId } from '../auth';
 import { audit } from '../audit';
 import { recordHostEvent } from '../hostEvents';
+import { LAST_START_KEY, lastStartRecord, startRestoreFromResult, type StartRestoreInfo } from '../startRestore';
 import { rateAllow } from '../rateLimit';
 import { peerGroupsForHost } from '../peerGroups';
 import { RUNNER_KINDS } from '../runtimes';
@@ -3039,6 +3040,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       && attemptsAfter < effMaxAttempts && !buildTerminal && !benignFailure;
     let staleSnapshotStartCompletion = false;
     let snapshotEpochMismatch: SnapshotEpochMismatch | null = null;
+    // What a sandbox.start this completion records restored (startRestore.ts).
+    let startRestored: { sandboxId: string; info: StartRestoreInfo } | null = null;
     if (willRetry) {
       // The retry gets a FRESH id. The host-agent dedupes deliveries by command
       // id and keeps each id for 30s AFTER completion (inflightCmds grace), and
@@ -3440,6 +3443,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           upd.metadata = sql`COALESCE(${sandboxes.metadata}, '{}'::jsonb) - 'resize_prev'`;
         }
         if (u.state === 'running' && !upd.startedAt) upd.startedAt = new Date();
+        // What this start restored, memory or the disk only, kept on the row in the
+        // same write that makes it running so /start's answer can carry it.
+        if (u.state === 'running' && origCmd?.op === 'sandbox.start') {
+          const info = startRestoreFromResult(body.result);
+          if (info) {
+            startRestored = { sandboxId: u.sandboxId, info };
+            upd.metadata = sql`jsonb_set(COALESCE(${sandboxes.metadata}, '{}'::jsonb), ${'{' + LAST_START_KEY + '}'}::text[], ${JSON.stringify(lastStartRecord(info, body.commandId))}::jsonb)`;
+          }
+        }
         // The guest runs again, so the disk moves on from the stop the refs were
         // published under. Mark that epoch consumed: 'ran:<token>' never equals
         // snap_capture_token, and the snap-refs POST will not re-bind it if the
@@ -3720,6 +3732,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         kind: 'snapshot_epoch_mismatch', severity: 'error',
         message: `${origCmd.op}: resumed capture ${m.reported} but the current stop is ${m.expected ?? 'none'}`,
         context: { commandId: origCmd.id, ...m },
+      });
+    }
+
+    // A start that cold-booted the kept disk lost the guest's processes. Queryable,
+    // never paging: it is the platform working as designed, but the tenant will
+    // notice, and until now nothing outside the host's journal recorded it.
+    const restored = startRestored as { sandboxId: string; info: StartRestoreInfo } | null;
+    if (restored && !restored.info.ramRestored) {
+      recordHostEvent({
+        hostId, sandboxId: restored.sandboxId, kind: 'start_ram_not_restored', severity: 'warn',
+        message: `started by cold-booting the kept disk (restore=${restored.info.restore}): files are intact, processes and memory from before the stop are gone`,
+        context: { commandId: body.commandId, restore: restored.info.restore },
       });
     }
 
