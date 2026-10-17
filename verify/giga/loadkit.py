@@ -290,6 +290,33 @@ def host_run(ctx, cmd, timeout=120):
     return r.stdout
 
 
+def host_targets(ctx):
+    """Every sandbox host of the target: meta.hosts_ssh [{host, key}, ...] (the load lane has 2),
+    else the single host_target(), else []."""
+    hs = ctx.t.meta.get("hosts_ssh")
+    if isinstance(hs, list) and hs:
+        return [(h["host"], h.get("key", "")) for h in hs if isinstance(h, dict) and h.get("host")]
+    ht = host_target(ctx)
+    return [ht] if ht else []
+
+
+def host_run_all(ctx, cmd, timeout=120):
+    """stdout of cmd on EVERY host of the target, concatenated (journal lines carry the hostname).
+    A box can land on any host, so journal reads, evictions and cache drops go to all of them."""
+    hts = host_targets(ctx)
+    if not hts:
+        return ""
+
+    def one(ht):
+        try:
+            return subprocess.run(["ssh", "-i", ht[1], "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ht[0], cmd],
+                                  capture_output=True, text=True, timeout=timeout).stdout
+        except Exception:  # noqa: BLE001 — one unreachable host must not hide the others' output
+            return ""
+    with cf.ThreadPoolExecutor(len(hts)) as ex:
+        return "".join(ex.map(one, hts))
+
+
 def host_now(ctx):
     return host_run(ctx, "date '+%Y-%m-%d %H:%M:%S'", timeout=30).strip()
 
@@ -325,10 +352,12 @@ done
 
 class Telemetry:
     """Per-second samples while a scenario runs:
-      host  CPU busy %, memory available / swap, loadavg, disk read/write MB/s and IO busy %
+      host  (every host of the target: meta.hosts_ssh, else the one host; samples carry h=<ip>)
+            CPU busy %, memory available / swap, loadavg, disk read/write MB/s and IO busy %
             (all physical disks; busy = the busiest one), data-disk used bytes        (needs host access)
       cp    API process CPU %, RSS MB, open FDs, and /health latency as the event-loop lag
-            proxy (the CP answers /health from the loop with no DB work)  (runner on the CP box)
+            proxy (the CP answers /health from the loop with no DB work)  (runner on the CP box,
+            or over meta.cp_ssh + meta.cp_unit when the CP is its own box, like the load lane's)
       db    connections active / total (local postgres of the bench CP), every 5th sample
 
     with Telemetry(ctx, "/var/lib/giga/load/<run>/<scenario>.jsonl") as tm:
@@ -346,7 +375,7 @@ class Telemetry:
         self.out_path = out_path or os.path.join("/var/lib/giga/load", ctx.run_id, "telemetry.jsonl")
         self.samples, self.summary = [], {}
         self._stop = threading.Event()
-        self._threads, self._ssh = [], None
+        self._threads, self._ssh, self._sshs = [], None, []
         self._lock = threading.Lock()
         u = urllib.parse.urlparse(ctx.t.api)
         self._local_cp = u.hostname in ("127.0.0.1", "localhost")
@@ -354,20 +383,33 @@ class Telemetry:
 
     # -- host: one ssh session streaming samples (no per-sample ssh handshake)
     def _host_reader(self):
-        ht = host_target(self.ctx)
-        if not ht:
+        """One streaming reader per host (meta.hosts_ssh on the 2-host lane, else the one host)."""
+        hts = host_targets(self.ctx)
+        if len(hts) <= 1:
+            if hts:
+                self._host_reader_one(hts[0])
             return
+        ths = [threading.Thread(target=self._host_reader_one, args=(ht,), daemon=True) for ht in hts]
+        for th in ths:
+            th.start()
+        for th in ths:
+            th.join()
+
+    def _host_reader_one(self, ht):
+        hname = ht[0].split("@")[-1]
         script = _HOST_LOOP.replace("%INTERVAL%", str(self.interval))
         try:
-            self._ssh = subprocess.Popen(["ssh", "-i", ht[1], "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-                                          "-o", "ServerAliveInterval=10", ht[0], "bash -s"],
-                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-            self._ssh.stdin.write(script)
-            self._ssh.stdin.close()
+            proc = subprocess.Popen(["ssh", "-i", ht[1], "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                                     "-o", "ServerAliveInterval=10", ht[0], "bash -s"],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            proc.stdin.write(script)
+            proc.stdin.close()
         except Exception:  # noqa: BLE001 — no host telemetry; the scenario still runs
             return
+        self._sshs.append(proc)
+        self._ssh = self._ssh or proc
         prev, cur = None, {}
-        for line in self._ssh.stdout:
+        for line in proc.stdout:
             if self._stop.is_set():
                 break
             f = line.split()
@@ -420,6 +462,7 @@ class Telemetry:
                     if "vms" in cur:  # pt-vms.slice: memory, and cumulative MemoryHigh / MemoryMax / OOM-kill events
                         h.update(vms_slice_mb=cur["vms"][0] // 1048576, slice_high_total=cur["vms"][1],
                                  slice_max_total=cur["vms"][2], slice_oom_kill_total=cur["vms"][3])
+                    h["h"] = hname
                     self._add("host", cur["t"], h)
                     self._guard(h)
                 prev = cur
@@ -489,6 +532,57 @@ class Telemetry:
             n += 1
             self._stop.wait(max(0.0, self.interval - (time.time() - t)))
 
+    def _cp_remote_reader(self):
+        """CP process CPU/RSS/FDs, DB connections and host heartbeat age on a CP that is not this
+        box (meta.cp_ssh {host, key} + meta.cp_unit, e.g. the load lane's own CP)."""
+        cs, unit = self.ctx.t.meta.get("cp_ssh"), self.ctx.t.meta.get("cp_unit")
+        if self._local_cp or not isinstance(cs, dict) or not cs.get("host") or not unit:
+            return
+        q = ("select count(*) filter (where state='active'), count(*), count(*) filter (where wait_event_type='Lock') "
+             "from pg_stat_activity where datname=current_database()")
+        hb = "select coalesce(round(max(extract(epoch from now() - last_heartbeat))::numeric, 1), -1) from hosts where state = 'ready'"
+        script = f"""hz=$(getconf CLK_TCK); n=0
+while :; do
+  pid=$(systemctl show -p MainPID --value {unit})
+  if [ -n "$pid" ] && [ "$pid" != 0 ] && [ -r /proc/$pid/stat ]; then
+    printf 'P %s %s %s %s\n' "$(date +%s.%N)" "$(awk '{{print $14+$15}}' /proc/$pid/stat)" "$(awk '/VmRSS/{{print $2}}' /proc/$pid/status)" "$(ls /proc/$pid/fd | wc -l)"
+  fi
+  if [ $((n % {self.db_every})) -eq 0 ]; then
+    printf 'D %s %s %s\n' "$(date +%s.%N)" "$(runuser -u postgres -- psql -X -A -t -d platinum -c "{q}" 2>/dev/null | tr '|' ' ')" "$(runuser -u postgres -- psql -X -A -t -d platinum -c "{hb}" 2>/dev/null)"
+  fi
+  n=$((n+1)); sleep {self.interval}
+done
+"""
+        try:
+            proc = subprocess.Popen(["ssh", "-i", cs.get("key", ""), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                                     "-o", "ServerAliveInterval=10", cs["host"], "bash -s"],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            proc.stdin.write(script)
+            proc.stdin.close()
+        except Exception:  # noqa: BLE001
+            return
+        self._sshs.append(proc)
+        hz, prev = 100, None
+        for line in proc.stdout:
+            if self._stop.is_set():
+                break
+            f = line.split()
+            try:
+                if f and f[0] == "P" and len(f) == 5:
+                    t, ticks = float(f[1]), int(f[2])
+                    smp = {"rss_mb": int(f[3]) // 1024, "fds": int(f[4])}
+                    if prev:
+                        smp["cpu_pct"] = round(100.0 * (ticks - prev[1]) / hz / max(1e-6, t - prev[0]), 1)
+                    prev = (t, ticks)
+                    self._add("cp", t, smp)
+                elif f and f[0] == "D" and len(f) == 6:
+                    smp = {"db_active": int(f[2]), "db_conns": int(f[3]), "db_lock_waits": int(f[4])}
+                    if float(f[5]) >= 0:
+                        smp["hb_age_s"] = float(f[5])
+                    self._add("cp", float(f[1]), smp)
+            except ValueError:
+                continue
+
     def _db(self):
         cmd = self.ctx.t.meta.get("db_cmd") or ["runuser", "-u", "postgres", "--", "psql", "-X", "-A", "-t", "-d", "platinum", "-c"]
         q = "select count(*) filter (where state='active'), count(*), count(*) filter (where wait_event_type='Lock') from pg_stat_activity where datname=current_database()"
@@ -515,7 +609,7 @@ class Telemetry:
 
     def __enter__(self):
         self.t0 = time.time()
-        for fn in (self._host_reader, self._cp_reader):
+        for fn in (self._host_reader, self._cp_reader, self._cp_remote_reader):
             th = threading.Thread(target=fn, daemon=True)
             th.start()
             self._threads.append(th)
@@ -523,9 +617,9 @@ class Telemetry:
 
     def __exit__(self, *exc):
         self._stop.set()
-        if self._ssh:
+        for proc in self._sshs:
             try:
-                self._ssh.kill()
+                proc.kill()
             except Exception:  # noqa: BLE001
                 pass
         for th in self._threads:
@@ -559,10 +653,25 @@ class Telemetry:
         if out["host"].get("mem_avail_mb"):
             out["host"]["mem_avail_mb"]["min"] = min(s["mem_avail_mb"] for s in samples if s["src"] == "host" and "mem_avail_mb" in s)
         hs = [s for s in samples if s["src"] == "host"]
-        for k in ("slice_high_total", "slice_max_total", "slice_oom_kill_total"):
-            v = [s[k] for s in hs if k in s]
-            if v:
-                out["host"][k.replace("_total", "_delta")] = v[-1] - v[0]
+        names = sorted({s.get("h") for s in hs if s.get("h")})
+        for k in ("slice_high_total", "slice_max_total", "slice_oom_kill_total", "net_rx_total_mb"):
+            tot, seen = 0, False
+            for hn in (names or [None]):
+                v = [s[k] for s in hs if k in s and (hn is None or s.get("h") == hn)]
+                if v:
+                    tot, seen = tot + (v[-1] - v[0]), True
+            if seen:
+                out["host"][k.replace("_total", "_delta")] = round(tot, 1)
+        if len(names) > 1:  # the merged "host" block above is the max/mean over all hosts' samples
+            out["by_host"] = {}
+            for hn in names:
+                sub = [s for s in hs if s.get("h") == hn]
+                d = {}
+                for k in ("cpu_pct", "mem_avail_mb", "disk_busy_pct", "data_disk_used_pct", "net_rx_mbs", "net_tx_mbs"):
+                    vals = [s[k] for s in sub if isinstance(s.get(k), (int, float))]
+                    if vals:
+                        d[k] = {"max": round(max(vals), 1), "mean": round(sum(vals) / len(vals), 1)}
+                out["by_host"][hn] = d
         if self.tripped:
             out["brake"] = self.tripped
         return out
