@@ -169,6 +169,7 @@ Each scenario lists:
     - **Refused (14):** `503 host saturated` (`capacity`, `cpu_saturated`). Host CPU peaked at 98%, and they were still refused after ~22 s of client retries.
     - Same mechanism as prod's `/start` 503s (giga-findings.md). That run predates the shed-aware harness; reruns retry sheds up to 120 s.
   - **lane**, run `20261017T125041-dad6a4`, remote: **PASS**. 36/36 on the first try; TTFC p50 477 ms, p99 562 ms (solo 532 ms). Host fetch p50 149 ms on the lane's NVMe hosts, against the twin's 541 ms. 0 state losses.
+  - **lane**, run `20261017T221154-51e8f6`, mix (18 local + 18 remote): **PASS**. 36/36 on the first try; TTFC local p50 389 / p99 551 ms, remote p50 512 / p99 766 ms; fetch p50 164 ms; 0 state losses; host baseline 13% CPU.
 
 **L6 `load.stop_storm`, snapshot upload storm** (built, `checks_load_storms.py`; opt-in `GIGA_LOAD=1`)
 - **Why:**
@@ -196,6 +197,12 @@ Each scenario lists:
     - **Host:** disk write 3,024 MB/s, busiest disk 98%, iowait 82%, 6.5 GB dirty.
     - **Publication:** p50 120 s, max 143 s (all ≤ 5 min), at a 256 MB/s upload ceiling.
     - **After:** every box resumed as the same machine. Finding in giga-findings.md (#1560 is still open).
+  - **lane**, run `20261017T215215-f793c4`: **FAIL**, the same stall at 32 boxes.
+    - **Stops:** p50 4.3 s.
+    - **Victim exec:** p99 16.4 → 215.5 ms (13.1×), max 618 ms.
+    - **Victim create:** 792 → 793 ms.
+    - **Host:** busiest disk 99.9%, 3.0 GB/s writes, 7.1 GB dirty.
+    - **Publication:** p50 118 s, max 211 s.
 
 **L11 `load.fork_storm`** (built, `checks_load_storms.py`; opt-in `GIGA_LOAD=1`)
 - **Why:** agents fan out: `flow.fork_fanout_5` takes 1.5–3.1 s for 5 forks.
@@ -216,6 +223,11 @@ Each scenario lists:
     - **Disk:** 2.7–3.3 MB per child (reflink sharing).
     - **Parent and isolation:** parent exec p99 ≤ 57 ms; siblings isolated.
     - **Baseline:** its single fork (11.7 s) was the parent's FIRST fork, which also pays the first memory snapshot, so the 3× rule passed trivially. Fixed in `5c27904fe`: the first fork is timed apart and a warm single fork is the baseline.
+  - **lane**, run `20261017T220358-03d59a`: **FAIL** on the 3× rule.
+    - **Warm single fork:** 3.28 s.
+    - **Fan-out TTFC p50:** 3.55 s at 5, 5.16 s at 10, 10.05 s at 20 (p99 10.92 s = 3.3×), 15.4 s at 36. About **190 ms per extra child**, so forks are serialised (giga-findings.md).
+    - **Sheds:** 6 of 36 shed `503 host saturated — cannot place fork`.
+    - **Disk:** 3–4 MB per child; isolation held.
 
 **L20 `load.cold_template_wave`** (built, `checks_load_storms.py`; opt-in `GIGA_LOAD=1`)
 - **Why:**
@@ -235,6 +247,8 @@ Each scenario lists:
 
 - **Results:**
   - Dev smoke 2026-10-16 (3 creates, 64 MB blob): PASS, cold p99 2,380 ms vs warm 1,575 ms. On Dev the cache can't be emptied (no host access), so this is API-only.
+  - **lane**, run `20261017T220700-b99a0e`: **invalid** as a latency result. Its TTFC timed a 2 GB `sha256sum` in 32 guests (fixed in `94b6b56ba`; rerun queued).
+    - Valid from that run: materialize p50 10.2 s cold vs 4 ms warm; no hot-gate wait; 32/32 created with the right bytes; 4.6 GB pulled over 2 hosts for a 2 GB template (~1 fetch per host).
   - Twin: queued.
 
 ### C. Fairness, limits and the control plane
