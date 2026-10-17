@@ -295,8 +295,9 @@ GIGA_NOT_GATED = {
 }
 # Curated quarantine on top of the measured one: a check with documented flakiness and a
 # finding logged, until its fix lands. Each entry names its evidence.
-GIGA_QUARANTINE = {
-    "volume.deep.two_writers_merge": "flaky on dev: failed then passed on retry (devwatch 2026-10-16 16:04, 97fb55d8d..cc40c26d8); last-commit-wins race, giga-findings.md",
+GIGA_QUARANTINE: dict = {
+    # volume.deep.two_writers_merge left 2026-10-17: the flake was the check's race with vold's
+    # background cadence commit, fixed in the check (feat/giga-eval 333f6b7c6, 10/10 on dev).
 }
 
 
