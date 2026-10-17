@@ -774,14 +774,23 @@ def _two_writers(ctx, v, tpl):
             bad.append(f"{nm} sees {out} after both commits and a pull")
     if get(ctx, v, "/a.txt")[1] != b"from-a\n" or get(ctx, v, "/b.txt")[1] != b"from-b\n":
         bad.append("the files API lacks one writer's file")
+    # Last-commit-wins, with an order the platform cannot reorder. Writing both
+    # first and committing A then B raced vold's background (cadence) commit:
+    # B's write often landed on its own before A's explicit commit, A's commit
+    # then really was the last to land, and B's explicit commit was a correct
+    # noop — the documented rule held, the check's assumption did not (flaky
+    # 2 in 4 on dev, 2026-10-17). Now A's write is committed before B even
+    # writes, while B's mount still sits on the base without A's file: B's
+    # change lands after A's whichever commit carries it (explicit or cadence).
     ctx.exec(a, "echo same-from-a > /data/same.txt")
-    ctx.exec(b, "echo same-from-b > /data/same.txt")
     sandbox_commit(ctx, a, ma)
-    time.sleep(1)
+    if get(ctx, v, "/same.txt")[1] != b"same-from-a\n":
+        bad.append("A's committed same.txt is not on the volume")
+    ctx.exec(b, "echo same-from-b > /data/same.txt")
     rb = sandbox_commit(ctx, b, mb)
     final = get(ctx, v, "/same.txt")[1]
     if final != b"same-from-b\n":
-        bad.append(f"same file from two writers ended {final!r}, not the later commit's (last-commit-wins); B's result {str(rb)[:120]}")
+        bad.append(f"same file from two writers ended {final!r}, not the later commit's (last-commit-wins); B's result {str(rb)[:160]}")
     pull(ctx, a, ma)
     if ctx.exec(a, "cat /data/same.txt")[0].strip() != "same-from-b":
         bad.append("A does not converge on the merged file after pull")
