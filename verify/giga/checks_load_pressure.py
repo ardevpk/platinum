@@ -550,7 +550,7 @@ def _client(ctx, sid, idx, size, stats, lock):
         for attempt in range(8):
             ts = clock()
             code, body = g.raw(ctx, "PUT", f"/v1/sandboxes/{sid}/files?path={g.q(f'{d}/p/{i:05d}')}", data=chunk,
-                               headers={"Content-Type": "application/octet-stream"}, timeout=300)
+                               headers={"Content-Type": "application/octet-stream"}, timeout=300, retry_429=False)
             if code in (200, 201, 204):
                 part_ms.append((clock() - ts) * 1000)
                 break

@@ -16,11 +16,32 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import core
+
 from core import Fail, Skip
 
 
-def raw(ctx, method, path, data=None, headers=None, timeout=60, auth=True, absolute=False):
-    """(status, body bytes) for any request: raw bodies, no JSON coercion, no retries."""
+def raw(ctx, method, path, data=None, headers=None, timeout=60, auth=True, absolute=False, retry_429=True):
+    """(status, body bytes) for any request: raw bodies, no JSON coercion. Like core's client,
+    a 429 (the org write limit, never the contract under test) is retried with its back-off
+    excluded from timings and counted in rate_limited; pass retry_429=False to see the 429
+    (a prod journey check failed on a co-tenant's 429 through this helper, 2026-10-17)."""
+    for attempt in range(6):
+        t0 = time.perf_counter()
+        code, body = _raw_once(ctx, method, path, data, headers, timeout, auth, absolute)
+        if code != 429 or not retry_429 or attempt == 5:
+            return code, body
+        pause = min(10.0, 1.5 * (attempt + 1))
+        ms = (time.perf_counter() - t0) * 1000.0
+        core._tls.backoff = getattr(core._tls, "backoff", 0.0) + pause + ms / 1000.0
+        if hasattr(ctx, "rate_limited"):
+            ctx.rate_limited[0] += 1
+            ctx.rate_limited[1] += pause * 1000.0 + ms
+        time.sleep(pause)
+    return code, body
+
+
+def _raw_once(ctx, method, path, data, headers, timeout, auth, absolute):
     url = path if absolute else ctx.t.api + path
     h = {"User-Agent": "giga-eval/1", **(headers or {})}
     if auth:
