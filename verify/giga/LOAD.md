@@ -170,6 +170,12 @@ Each scenario lists:
     - Same mechanism as prod's `/start` 503s (giga-findings.md). That run predates the shed-aware harness; reruns retry sheds up to 120 s.
   - **lane**, run `20261017T125041-dad6a4`, remote: **PASS**. 36/36 on the first try; TTFC p50 477 ms, p99 562 ms (solo 532 ms). Host fetch p50 149 ms on the lane's NVMe hosts, against the twin's 541 ms. 0 state losses.
   - **lane**, run `20261017T221154-51e8f6`, mix (18 local + 18 remote): **PASS**. 36/36 on the first try; TTFC local p50 389 / p99 551 ms, remote p50 512 / p99 766 ms; fetch p50 164 ms; 0 state losses; host baseline 13% CPU.
+  - **lane, round 2** (idle lane, 13% baseline; harness retries sheds like an SDK):
+    - **local** `20261017T221629-9c5ece`: PASS on the rules, but **13 of 36 starts shed** (52 × `capacity`).
+      - First-try starts: p50 760 ms, p99 1,084 ms.
+      - **Shed starts reached running only after ~40.5 s.**
+    - **remote** `20261017T221902-df4ecb`: PASS, 36/36 first try, p50 527 / p99 986 ms, fetch p50 169 ms.
+    - **mix** `20261017T223642-572ba2`: PASS, 36/36 first try, p50 465 / p99 660 ms.
 
 **L6 `load.stop_storm`, snapshot upload storm** (built, `checks_load_storms.py`; opt-in `GIGA_LOAD=1`)
 - **Why:**
@@ -203,6 +209,10 @@ Each scenario lists:
     - **Victim create:** 792 → 793 ms.
     - **Host:** busiest disk 99.9%, 3.0 GB/s writes, 7.1 GB dirty.
     - **Publication:** p50 118 s, max 211 s.
+  - **lane, round 2**, run `20261017T222411-2762f6`: **FAIL** again on an idle lane.
+    - **Victim exec:** p99 19.7 → 215.4 ms (10.9×).
+    - **Stops:** p50 2.5 s.
+    - **Publication:** p50 115 s, max 148 s.
 
 **L11 `load.fork_storm`** (built, `checks_load_storms.py`; opt-in `GIGA_LOAD=1`)
 - **Why:** agents fan out: `flow.fork_fanout_5` takes 1.5–3.1 s for 5 forks.
@@ -228,6 +238,11 @@ Each scenario lists:
     - **Fan-out TTFC p50:** 3.55 s at 5, 5.16 s at 10, 10.05 s at 20 (p99 10.92 s = 3.3×), 15.4 s at 36. About **190 ms per extra child**, so forks are serialised (giga-findings.md).
     - **Sheds:** 6 of 36 shed `503 host saturated — cannot place fork`.
     - **Disk:** 3–4 MB per child; isolation held.
+  - **lane, round 2**, run `20261017T222927-81bc62`: **FAIL** again.
+    - **Warm single fork:** 3.26 s.
+    - **Fan-out TTFC p50 / p99:** 3.56 / 3.61 s at 5; 4.87 / 5.54 s at 10; 9.89 / **10.89 s (3.34×)** at 20; 15.1 / 16.7 s at 36.
+    - **Serialisation:** 152–241 ms per extra child.
+    - **Sheds:** 6 at 36.
 
 **L20 `load.cold_template_wave`** (built, `checks_load_storms.py`; opt-in `GIGA_LOAD=1`)
 - **Why:**
@@ -249,6 +264,14 @@ Each scenario lists:
   - Dev smoke 2026-10-16 (3 creates, 64 MB blob): PASS, cold p99 2,380 ms vs warm 1,575 ms. On Dev the cache can't be emptied (no host access), so this is API-only.
   - **lane**, run `20261017T220700-b99a0e`: **invalid** as a latency result. Its TTFC timed a 2 GB `sha256sum` in 32 guests (fixed in `94b6b56ba`; rerun queued).
     - Valid from that run: materialize p50 10.2 s cold vs 4 ms warm; no hot-gate wait; 32/32 created with the right bytes; 4.6 GB pulled over 2 hosts for a 2 GB template (~1 fetch per host).
+  - **lane, round 2**, run `20261017T223230-b00529`: **invalid**, because the cache was not cold.
+    - **Symptoms:** a 35 s build, 18 MB fetched, materialize 59 ms. The identical spec was served from round 1's build.
+    - **Measured anyway:** cold p50 2.48 s vs warm 2.29 s.
+    - **Fix (`ab539bc7c`):** a per-run unique spec, and the cold rules report "not measured" unless the hosts really pulled the template.
+  - **lane, valid ×2** (provably cold: each host pulled the template once):
+    - `20261017T224603-1de988`: **FAIL**. Cold TTFC p50 10.4 s / p99 12.2 s vs warm 2.30 / 3.09 s (**4.0×**). Materialize p50 8.8 s cold vs 4 ms warm. rx 2.32 GB per host.
+    - `20261017T225027-3364af`: **FAIL**. Cold p50 12.8 s / p99 15.9 s vs warm 2.39 / 2.99 s (**5.3×**). Materialize p50 9.5 s (p99 13.3 s). rx 2.11 / 2.29 GB per host.
+    - Every create had the right bytes. One fetch per host held (peak 437–467 MB/s). The cost is the ~9–13 s materialize that every create in the wave waits for (giga-findings.md).
   - Twin: queued.
 
 ### C. Fairness, limits and the control plane
