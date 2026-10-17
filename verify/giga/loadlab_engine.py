@@ -351,46 +351,72 @@ def _release_gate_waiting():
     return None
 
 
+def _twin_blocker(need_min):
+    g = _release_gate_waiting()
+    if g:
+        return f"release gate queued ({g})"
+    sl = _reserved_slot_soon(need_min)
+    if sl:
+        return f"reserved twin slot at {sl:%H:%M} UTC inside this run"
+    return None
+
+
 def acquire(rd, target, label, wait_s, need_min, stop):
-    """Take the target's lock (twin-run / lane-run semantics) within wait_s; returns the open lock
-    file (keep it open for the run) or None. On the twin also waits while a release-gate rating is
-    queued or a reserved suite/giga slot falls inside the run."""
+    """Take the target's lock with twin-run / lane-run semantics (a BLOCKING flock, so a Load Lab
+    run queues fairly with the plans that use flock -w; a non-blocking poll would always lose the
+    wake-up race to them) within wait_s. Returns the open lock file (keep it open for the run) or
+    None. On the twin, a queued release-gate rating or a reserved suite/giga slot inside the run
+    keeps the run waiting, before and after the lock is taken."""
     _, lock, owner, _, _ = TARGETS[target]
     deadline = time.time() + wait_s
-    fh = open(lock, "a+")
     last = None
-    while not stop.is_set():
-        why = None
-        if target == "twin":
-            g = _release_gate_waiting()
-            if g:
-                why = f"release gate queued ({g})"
-            else:
-                s = _reserved_slot_soon(need_min)
-                if s:
-                    why = f"reserved twin slot at {s:%H:%M} UTC inside this run"
-        if not why:
-            try:
-                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                with open(owner, "w") as o:
-                    o.write(f"loadlab-{rd.id} pid={os.getpid()} since={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n")
-                return fh
-            except BlockingIOError:
-                try:
-                    why = "held by " + open(owner).read().strip()
-                except OSError:
-                    why = "held"
+
+    def say(why):
+        nonlocal last
         if why != last:
             rd.set(state="waiting", holder=why)
             rd.event("phase", state="waiting", holder=why)
             last = why
-        if time.time() >= deadline:
-            rd.set(state="failed", error=f"gave up waiting {wait_s}s for {target}: {why}")
-            rd.event("error", message=f"gave up waiting for {target}: {why}")
-            fh.close()
-            return None
-        stop.wait(5)
-    fh.close()
+
+    while not stop.is_set() and time.time() < deadline:
+        if target == "twin":
+            why = _twin_blocker(need_min)
+            if why:
+                say(why)
+                stop.wait(10)
+                continue
+        fh = open(lock, "a+")
+        got = threading.Event()
+
+        def take(fh=fh, got=got):
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX)
+                got.set()
+            except Exception:  # noqa: BLE001 — the file was closed under us: give up quietly
+                pass
+        threading.Thread(target=take, daemon=True).start()
+        while not got.is_set() and not stop.is_set() and time.time() < deadline:
+            if not got.wait(5):
+                try:
+                    say("held by " + (open(owner).read().strip() or "?"))
+                except OSError:
+                    say("held")
+        if not got.is_set():
+            break  # the flock thread may still be blocked: the runner exits next, which ends it
+        if target == "twin":
+            why = _twin_blocker(need_min)
+            if why:  # a release gate arrived while we waited: hand the twin back and wait again
+                fcntl.flock(fh, fcntl.LOCK_UN)
+                fh.close()
+                say(why)
+                stop.wait(10)
+                continue
+        with open(owner, "w") as o:
+            o.write(f"loadlab-{rd.id} pid={os.getpid()} since={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n")
+        return fh
+    if not stop.is_set():
+        rd.set(state="failed", error=f"gave up waiting {wait_s}s for {target}: {last}")
+        rd.event("error", message=f"gave up waiting for {target}: {last}")
     return None
 
 
@@ -698,6 +724,11 @@ class Run:
         if spec.get("dangerous"):
             os.environ["GIGA_CONTINUITY_DANGEROUS"] = "1"
         os.environ.setdefault("GIGA_LOAD", "1")
+        if target != "twin":
+            # loadkit.host_target falls back to TWIN_HOST/TWIN_KEY (from /etc/bench-suite.env): on the
+            # lane or Dev that would sample — and inject faults on — the twin's host instead.
+            os.environ.pop("TWIN_HOST", None)
+            os.environ.pop("TWIN_KEY", None)
         rd.set(state="waiting", target=target, started=None, pid=os.getpid())
         need_min = int((spec["duration_s"] + spec["warmup_s"] + MAX_BASELINE_S + 600) / 60)
         lockfh = acquire(rd, target, spec.get("label"), spec["wait_s"], need_min, self.stop)
