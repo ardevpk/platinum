@@ -168,6 +168,7 @@ Each scenario lists:
     - **Started (22):** p50 900 ms, p99 1,259 ms, against 294 ms solo; 0 state losses.
     - **Refused (14):** `503 host saturated` (`capacity`, `cpu_saturated`). Host CPU peaked at 98%, and they were still refused after ~22 s of client retries.
     - Same mechanism as prod's `/start` 503s (giga-findings.md). That run predates the shed-aware harness; reruns retry sheds up to 120 s.
+  - **lane**, run `20261017T125041-dad6a4`, remote: **PASS**. 36/36 on the first try; TTFC p50 477 ms, p99 562 ms (solo 532 ms). Host fetch p50 149 ms on the lane's NVMe hosts, against the twin's 541 ms. 0 state losses.
 
 **L6 `load.stop_storm`, snapshot upload storm** (built, `checks_load_storms.py`; opt-in `GIGA_LOAD=1`)
 - **Why:**
@@ -188,7 +189,13 @@ Each scenario lists:
 
 - **Results:**
   - Dev smoke 2026-10-16 (3 boxes, 512 MB dirty RAM each): stop p50 **13.3 s**; victim create p50 715 → 1,884 ms (2.6×, 3 samples); after resume, **one guest clock was 2.82 s off** (state check limit 2.5 s).
-  - Twin: queued.
+  - **twin**, run `20261017T142703-a45e0d`: **FAIL** on the victim's exec tail.
+    - **Stops:** 20 × 1c/2 GB with 512 MB dirty RAM each. Stop p50 3.5 s; all stopped in 4.7 s.
+    - **Victim exec:** p50 6.0 → 6.4 ms; **p99 20.3 → 216.5 ms (10.7×)**.
+    - **Victim create:** p50 816 → 916 ms (1.12×, passes).
+    - **Host:** disk write 3,024 MB/s, busiest disk 98%, iowait 82%, 6.5 GB dirty.
+    - **Publication:** p50 120 s, max 143 s (all ≤ 5 min), at a 256 MB/s upload ceiling.
+    - **After:** every box resumed as the same machine. Finding in giga-findings.md (#1560 is still open).
 
 **L11 `load.fork_storm`** (built, `checks_load_storms.py`; opt-in `GIGA_LOAD=1`)
 - **Why:** agents fan out: `flow.fork_fanout_5` takes 1.5–3.1 s for 5 forks.
@@ -204,7 +211,11 @@ Each scenario lists:
 
 - **Results:**
   - Dev smoke 2026-10-16: a single fork succeeded; 3 forks at once were all refused 503 `host saturated`, reported as sheds.
-  - Twin: queued.
+  - **twin**, run `20261017T143836-c3a904`: **PASS**. Parent 1c/2 GB with a 512 MB working set on disk.
+    - **TTFC p50:** 2.6 s at 5 children, 3.6 s at 10, 6.7 s at 20, growing ~0.3 s per extra child, so children are served one after another.
+    - **Disk:** 2.7–3.3 MB per child (reflink sharing).
+    - **Parent and isolation:** parent exec p99 ≤ 57 ms; siblings isolated.
+    - **Baseline:** its single fork (11.7 s) was the parent's FIRST fork, which also pays the first memory snapshot, so the 3× rule passed trivially. Fixed in `5c27904fe`: the first fork is timed apart and a warm single fork is the baseline.
 
 **L20 `load.cold_template_wave`** (built, `checks_load_storms.py`; opt-in `GIGA_LOAD=1`)
 - **Why:**

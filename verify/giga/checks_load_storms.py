@@ -258,6 +258,22 @@ def host_df_used(ctx):
     return sum(nums[0::2]), sum(nums[1::2])
 
 
+def baseline(ctx, tm, seconds=15.0):
+    """The hosts' own load before the scenario creates anything (the lane is shared: other plans'
+    boxes may still be running). Recorded in the report and as a note when a host is busy, so a
+    result on a loaded host is never read as the platform's idle behaviour."""
+    t0 = time.time()
+    time.sleep(seconds)
+    w = tm.window(t0, time.time())
+    out = {"cpu_mean": (w.get("host", {}).get("cpu_pct") or {}).get("mean"),
+           "by_host": {h: (v.get("cpu_pct") or {}).get("mean") for h, v in (w.get("by_host") or {}).items()}}
+    busy = [h for h, c in out["by_host"].items() if isinstance(c, (int, float)) and c > 25] or \
+           (["host"] if isinstance(out["cpu_mean"], (int, float)) and out["cpu_mean"] > 25 and not out["by_host"] else [])
+    if busy:
+        ctx.note(f"baseline: host CPU already busy before the scenario ({out}); results include that load")
+    return out
+
+
 def ratio(a, b):
     return round(a / b, 2) if a is not None and b else None
 
@@ -310,6 +326,7 @@ def resume_storm(ctx):
     shape = shape_of(ctx, (1, 1024, 10))
     rules, report = [], {"boxes": n, "dirty_mb": mb, "spread_s": spread_s}
     with lk.Telemetry(ctx, lk.load_dir(ctx, "resume_storm")) as tm:
+        report["host_baseline"] = baseline(ctx, tm)
         sids = make_boxes(ctx, n, shape)
         armed = dict(zip(sids, par_map(lambda s: lk.arm_state(ctx, s, mb), sids)))
         # solo baselines on the same boxes, before any storm
@@ -476,6 +493,7 @@ def stop_storm(ctx):
     guard = float(ctx.t.meta.get("disk_guard_pct") or DISK_GUARD_PCT)
     rules, report = [], {"boxes": m, "dirty_mb": mb}
     with lk.Telemetry(ctx, lk.load_dir(ctx, "stop_storm")) as tm:
+        report["host_baseline"] = baseline(ctx, tm)
         victim_sid = make_boxes(ctx, 1, (1, 1024, 10), what="victim")[0]
         sids = make_boxes(ctx, m, shape)
         armed = dict(zip(sids, par_map(lambda s: lk.arm_state(ctx, s, mb), sids)))
@@ -569,6 +587,7 @@ def fork_storm(ctx):
     shape = shape_of(ctx, (1, 2048, 20))
     rules, report = [], {"levels": levels, "working_set_mb": ws_mb}
     with lk.Telemetry(ctx, lk.load_dir(ctx, "fork_storm")) as tm:
+        report["host_baseline"] = baseline(ctx, tm)
         parent = make_boxes(ctx, 1, shape, what="fork parent")[0]
         ctx.exec(parent, f"head -c {ws_mb}M /dev/urandom > /root/giga-ws && sync", timeout_ms=300000)
         sha = ctx.exec(parent, "sha256sum /root/giga-ws | cut -c1-64")[0].strip()
@@ -724,6 +743,7 @@ def cold_template_wave(ctx):
         if st != "ready":
             raise Fail(f"setup: template build ended {st!r}")
         with lk.Telemetry(ctx, lk.load_dir(ctx, "cold_template_wave")) as tm:
+            report["host_baseline"] = baseline(ctx, tm)
             # first create (also proves the bytes), then make the host cold for this template
             probe = _wave(ctx, name, 1, shape)[0]
             if not probe["ok"]:
