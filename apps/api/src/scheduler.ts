@@ -1234,11 +1234,18 @@ export async function reserveCapacity(
        -- headroom new placement gets, under the same measured guard that makes
        -- that headroom safe for creates (host_ram_refuse_pct). Below the raw
        -- line nothing changes; a missing mem_used_pct reads as full, so the
-       -- extension fails closed. New placement through here (clone/fork) keeps
-       -- the raw line.
+       -- extension fails closed.
+       --
+       -- New placement through here (clone/fork) gets that headroom too. It used
+       -- to keep the raw line, which made a fork STRICTER than a create on the
+       -- same host: a create of the same shape was admitted up to the ratio while
+       -- the fork, which can only land on its parent's host, was shed. Load lane
+       -- 2026-10-17, 36 forks of a 1c/2 GB parent at once: 6 shed 503 "host
+       -- saturated" at 63.5 of 63.6 GB raw, on a host a create would have filled
+       -- to 82.7 GB (ram_alloc_ratio 1.3); measured memory peaked at 61%.
        AND ((ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
-            OR ${req.newPlacement ? sql`FALSE` : sql`((ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb) >= ${req.ramMb}
-                AND COALESCE((metadata->>'mem_used_pct')::float, 100) < ${hostRamRefusePct()})`})
+            OR ((ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb) >= ${req.ramMb}
+                AND COALESCE((metadata->>'mem_used_pct')::float, 100) < ${hostRamRefusePct()}))
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
