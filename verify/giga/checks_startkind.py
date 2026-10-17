@@ -83,7 +83,12 @@ def host_phases(ctx, sid, since, op):
     resume's [resume-timing] v2 events (fetch + resume)."""
     if not has_host(ctx) or not since:
         return {}
-    out = host(ctx, f"sudo -n journalctl -u platinum-host-agent --since '{since}' --no-pager -o cat | grep -F '{sid}'", timeout=90)
+    cmd = f"sudo -n journalctl -u platinum-host-agent --since '{since}' --no-pager -o cat | grep -F '{sid}'"
+    if ctx.t.meta.get("hosts_ssh"):   # the load lane: the box can be on either host
+        import loadkit
+        out = loadkit.host_run_all(ctx, cmd, timeout=90)
+    else:
+        out = host(ctx, cmd, timeout=90)
     ph = {}
     if op == "create":
         for line in out.splitlines():
@@ -183,16 +188,21 @@ def timed_start(ctx, sid):
     return (clock() - t0) * 1000
 
 
-def resume_cycles(ctx, kind, n, wait_s=0.0, evict=False, mb=128, shape=None):
-    """n stop/start cycles on ONE sandbox, each verified as the same machine."""
+def resume_cycles(ctx, kind, n, wait_s=0.0, evict=False, mb=128, shape=None, before_stop=None, after_stop=None):
+    """n stop/start cycles on ONE sandbox, each verified as the same machine. before_stop(sid, i)
+    runs just before each stop; after_stop(sid, i, since) just after it, before the start."""
     sid, _ = ctx.create(shape=fit(ctx, shape or ctx.t.shape))
     sha, pid = arm_state(ctx, sid, mb)
     g.arm_freeze_witness(ctx, sid)
     phases, skews, frozen = [], [], []
     for i in range(n):
         since = host_now(ctx) if has_host(ctx) else None
+        if before_stop:
+            before_stop(sid, i)
         mark = g.freeze_mark(ctx, sid)
         stop(ctx, sid)
+        if after_stop:
+            after_stop(sid, i, since)
         if evict and not evict_local_stopsnap(ctx, sid, since):
             ctx.note(f"{kind} cycle {i}: snapshot publication not confirmed; cycle skipped (harness, not a resume result)")
             ctx.req("POST", f"/v1/sandboxes/{sid}/start?wait_for_state=running", {}, timeout=300)
@@ -323,6 +333,79 @@ def resume_local_aged_2(ctx):
 def resume_local_aged_10(ctx):
     """stop, wait 10 min, start: inside prod's 15-min local keep, mostly out of cache."""
     resume_cycles(ctx, "resume_aged10m", 2, wait_s=600)
+
+
+class host_load:
+    """Saturate every target host's CPU (one spinner per core) and keep its data disk busy
+    with direct writes, for at most `seconds`. Runs as a transient systemd unit so a crashed
+    run cannot leave it behind; leaving the block stops it and removes the scratch file."""
+
+    def __init__(self, ctx, seconds=600):
+        self.ctx, self.seconds = ctx, int(seconds)
+        self.unit = f"giga-hostload-{int(time.time())}"
+
+    def __enter__(self):
+        f = "/var/platinum/data/giga-hostload.bin"
+        body = (f"for i in $(seq $(nproc)); do (while :; do :; done) & done; "
+                f"while :; do dd if=/dev/zero of={f} bs=4M count=1024 oflag=direct conv=notrunc status=none; done")
+        all_hosts(self.ctx, f"sudo -n systemd-run --quiet --collect --unit {self.unit} -p RuntimeMaxSec={self.seconds} "
+                            f"/bin/sh -c '{body}'")
+        time.sleep(20)
+        cpu = [float(v) for v in all_hosts(self.ctx, "vmstat 1 2 | tail -1 | awk '{print 100-$15}'").split()
+               if v.replace(".", "", 1).isdigit()]
+        if cpu:
+            self.ctx.metric("host_cpu_busy_pct_min", round(min(cpu), 1))
+        return self
+
+    def __exit__(self, *exc):
+        all_hosts(self.ctx, f"sudo -n systemctl stop {self.unit} 2>/dev/null; sudo -n rm -f /var/platinum/data/giga-hostload.bin")
+        return False
+
+
+def all_hosts(ctx, cmd, timeout=90):
+    """cmd on every sandbox host of the target (the lane has 2), stdout concatenated."""
+    if ctx.t.meta.get("hosts_ssh"):
+        import loadkit
+        return loadkit.host_run_all(ctx, cmd, timeout=timeout)
+    return host(ctx, cmd, timeout=timeout)
+
+
+@check("startkind.resume.local_under_host_load", "startkind", kind="correctness", cost="heavy", serial=True)
+def resume_local_under_host_load(ctx):
+    """stop/start while the host's CPU is saturated and its disk is busy, with the guest
+    holding ~1.5 GB of dirty page cache at the stop: the box must come back as the SAME
+    machine (RAM, process, clock), not as a disk-only cold boot.
+
+    The stop freezes the guest filesystem before the snapshot, and FIFREEZE must flush every
+    dirty page first. The freeze RPC is bounded at 10 s, so a guest that was merely slow to
+    flush was classed as wedged and the stop went disk-only, discarding its RAM: ~420 prod
+    stops in the 7 days to 2026-10-17 (up to 66 per host on the 2026-10-13 disk-I/O day).
+    The host pre-flushes now (#1669); this check fails on any agent that does not."""
+    if not has_host(ctx):
+        raise Skip("needs host access to load the host's CPU and disk")
+    dirty = {}
+
+    def make_dirty(sid, i):
+        # Raise the guest's dirty limits so the data stays in page cache until the stop, as
+        # it does in a busy prod box between writeback intervals.
+        out = ctx.exec(sid, "sysctl -qw vm.dirty_ratio=80 vm.dirty_background_ratio=60 vm.dirty_expire_centisecs=360000; "
+                            "dd if=/dev/urandom of=/root/giga-dirty bs=1M count=1536 status=none; "
+                            "awk '/^(Dirty|Writeback):/{s+=$2} END{print int(s/1024)}' /proc/meminfo",
+                       timeout_ms=300000)[0].strip()
+        dirty[i] = int(out) if out.isdigit() else -1
+
+    def no_disk_only(sid, i, since):
+        line = all_hosts(ctx, f"sudo -n journalctl -u platinum-host-agent --since '{since}' --no-pager -o cat | "
+                         f"grep -E 'sandbox {sid}.*(stopping disk-only|stop pre-flush)' | tail -2")
+        if "stopping disk-only" in line:
+            raise Fail(f"resume_under_load cycle {i}: the stop discarded the RAM with {dirty.get(i)} MiB dirty: "
+                       f"{line.strip()[-300:]}")
+
+    with host_load(ctx, seconds=900):
+        resume_cycles(ctx, "resume_under_load", max(1, min(2, samples(ctx) // 2)), wait_s=1.0,
+                      shape=fit(ctx, (2, 8192, 20)), before_stop=make_dirty, after_stop=no_disk_only)
+    if dirty:
+        ctx.metric("resume_under_load_dirty_mib_min", min(dirty.values()))
 
 
 @check("startkind.resume.remote", "startkind", kind="perf", cost="destructive")
