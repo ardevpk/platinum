@@ -5725,6 +5725,9 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	// TCP 0.0.0.0:18047 — the agent is no longer reachable from anything on
 	// the L2 bridge (`/exec` / `/files` / `/run-code` previously could be
 	// hit by anything on pt-br0).
+	// Free page reporting (PT_CH_FREE_PAGE_REPORTING=1, chballoon.go): freed guest pages
+	// become holes in the guest-RAM memfd, so the sparse stop snapshot stops carrying them.
+	args = append(args, chFreePageReportingArgs()...)
 	vsockSock := filepath.Join(jailDir, "vsock.sock")
 	args = append(args, "--vsock", fmt.Sprintf("cid=%d,socket=%s", vsockCid, vsockSock))
 
