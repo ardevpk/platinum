@@ -1057,6 +1057,11 @@ func main() {
 	// builds). Every marker still on disk is such an orphan → mark it 'failed' now so
 	// the CP terminalizes it in seconds and the caller can retry. See command_recover.go.
 	reconcileOrphanedCommands()
+	// 1.555. Give back whatever the PREVIOUS agent process still holds on the CP:
+	// commands it claimed and acked but never finished (a crash, or a drain that hit
+	// its bound). After the markers above (those are terminal now) and before pollLoop,
+	// so nothing this process claims can be mistaken for the predecessor's.
+	releasePreviousAgentClaims()
 	// 1.56. Reclaim stop-snap upload clones stranded by whatever killed the last
 	// agent. Must run BEFORE pollLoop (1.9) — that is what makes a blanket
 	// RemoveAll provably safe, since no upload of ours can be in flight yet.
@@ -2440,7 +2445,15 @@ func pollLoop(ctx context.Context) {
 		// connection and the retry opens a fresh one.
 		start := time.Now()
 		url := fmt.Sprintf("/internal/hosts/%s/commands/poll?max=4&wait_ms=%d", hostID, pollWaitMs)
-		if err := postJSONClient(pollClient, url, nil, &cmds); err != nil {
+		// ON the shutdown context. SIGTERM aborts a long poll the CP is still holding, and
+		// the CP claims nothing for a client that has gone (hosts.ts /commands/poll), so
+		// the command stays pending for the next agent instead of being handed to one that
+		// is exiting. A batch the CP already wrote but we never decoded is unacked, and the
+		// poll's redelivery hands it to the next agent.
+		if err := postJSONClientCtx(ctx, pollClient, url, nil, &cmds); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			log.Printf("[host-agent] poll error: %v", err)
 			// A 403 on our OWN command queue is not a transport problem and is
 			// never going to clear on its own: this control plane does not
@@ -2510,22 +2523,39 @@ func pollLoop(ctx context.Context) {
 				}
 				continue
 			}
-			go func(c hostCommand) {
-				// NOT the shutdown context. SIGTERM cancels `ctx`, and a handler
-				// that was mid-materialize on the old agent died with "context
-				// canceled" (node-1, 2026-09-15 19:17:56) - the create failed
-				// for the tenant so that the roll could proceed a second
-				// sooner. Commands run to completion; drainInFlightCommands
-				// bounds how long main waits for them after the poll loop ends.
-				trackCommandStart(c)
-				defer trackCommandDone(c)
-				executeHostCommand(context.WithoutCancel(ctx), c)
-			}(c)
+			dispatchHostCommand(ctx, c, hostCommandRunner)
 		}
 	}
 }
 
+// dispatchHostCommand starts c's handler.
+//
+// The count goes up HERE, before the goroutine exists. pollLoop returns on SIGTERM and
+// main calls drainInFlightCommands right after; a goroutine spawned a moment earlier
+// may not have been scheduled yet, so a count taken inside it can still be 0 and the
+// drain lets the process exit with the command claimed, acked and never run. Prod,
+// 2026-10-17 00:17:24, the deploy-hosts canary roll of 51.158.248.122: "shutdown: no
+// command in flight" at .011205, the create it had just claimed logged at .011973, the
+// process exited at .278 and the create stayed in_progress with the client's wait
+// running out on a box that never booted (sbx_01M53KGWEXY0ZAA81MH991H1SE).
+//
+// NOT the shutdown context. SIGTERM cancels `ctx`, and a handler that was
+// mid-materialize on the old agent died with "context canceled" (node-1, 2026-09-15
+// 19:17:56) - the create failed for the tenant so that the roll could proceed a second
+// sooner. Commands run to completion; drainInFlightCommands bounds how long main waits
+// for them after the poll loop ends.
+func dispatchHostCommand(ctx context.Context, c hostCommand, run func(context.Context, hostCommand)) {
+	trackCommandStart(c)
+	go func() {
+		defer trackCommandDone(c)
+		run(context.WithoutCancel(ctx), c)
+	}()
+}
+
 var egressPolicyCommandQueue = make(chan hostCommand, 128)
+
+// hostCommandRunner runs one command; a seam for the poll-loop tests.
+var hostCommandRunner = executeHostCommand
 
 func executeHostCommand(ctx context.Context, c hostCommand) {
 	// Keep the id in the dedupe map for a grace period after the completion
@@ -7156,11 +7186,17 @@ func isHTTPStatus(err error, want int) bool {
 // can use a transport with its own ResponseHeaderTimeout without changing every other
 // call site.
 func postJSONClient(client *http.Client, path string, body, out any) error {
+	return postJSONClientCtx(context.Background(), client, path, body, out)
+}
+
+// postJSONClientCtx is postJSONClient bound to ctx: cancelling ctx aborts the request,
+// including a long poll the CP is still holding open.
+func postJSONClientCtx(ctx context.Context, client *http.Client, path string, body, out any) error {
 	var buf bytes.Buffer
 	if body != nil {
 		_ = json.NewEncoder(&buf).Encode(body)
 	}
-	req, err := http.NewRequest("POST", cpURL+path, &buf)
+	req, err := http.NewRequestWithContext(ctx, "POST", cpURL+path, &buf)
 	if err != nil {
 		return err
 	}
