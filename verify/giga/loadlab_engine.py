@@ -885,8 +885,10 @@ class Run:
                     self.ep_reps["W16"] = idle.finish()
                 except Exception as ex:  # noqa: BLE001
                     self.ep_reps["W16"] = [{"status": "fail", "detail": str(ex)[:200]}]
-            for v in self.victims.values():
+            for r, v in list(self.victims.items()):
                 v.teardown()
+                self.live_ep[r] = {"ok": None, "done": True}
+            self.victims = {}
             if idle:
                 idle.teardown()
             leaked = 0
