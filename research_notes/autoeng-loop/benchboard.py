@@ -192,6 +192,7 @@ h2{font-size:14px;font-weight:600;margin:0}
 .kpi{padding:16px;cursor:pointer;text-align:left;color:inherit;font:inherit;background:var(--card);border:1px solid var(--line);border-radius:var(--r);min-width:0}
 .kpi:hover{border-color:var(--ring)}.kpi.on{border-color:#52525b}
 .kpi .l{font-size:12px;color:var(--mut);display:flex;align-items:center;gap:8px}
+.kpi .kb{margin-left:auto;font-size:12px;white-space:nowrap}
 .kpi .v{font-size:28px;font-weight:600;letter-spacing:-.02em;margin:8px 0 4px;line-height:1.1}
 .kpi .c{font-size:12px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:#3f3f46;flex:none}
@@ -222,6 +223,9 @@ details>summary::-webkit-details-marker{display:none}
 details>summary::after{content:"+";float:right;color:var(--dim)}details[open]>summary::after{content:"\2212"}
 details[open]>summary{border-bottom:1px solid var(--line);color:var(--fg)}
 .empty{padding:16px;color:var(--dim);font-size:13px}
+.detail,.detail [id]{scroll-margin-top:112px}
+.alh{display:flex;gap:10px;align-items:center;padding:12px 16px;font-size:13px;border-bottom:1px solid var(--line)}.alh:last-child{border-bottom:0}
+.alh .go{margin-left:auto;color:var(--mut);font-size:12px;white-space:nowrap}.alh .go+.go{margin-left:12px}.alh .go:hover{color:var(--fg)}
 .stages{display:inline-flex;gap:4px;align-items:center}
 .stages i{width:6px;height:6px;border-radius:50%;background:#27272a}.stages i.y{background:var(--ok)}
 .chips{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}
@@ -239,7 +243,7 @@ svg{display:block;width:100%}
  <div class=kpis>
   <button class=kpi data-d=pw><div class=l><span class=dot id=kd_fail></span>Prod failed creates</div><div class=v id=k_fail>—</div><div class=c id=kc_fail>&nbsp;</div></button>
   <button class=kpi data-d=d_syn><div class=l><span class=dot id=kd_syn></span>Prod synthetic</div><div class=v id=k_syn>—</div><div class=c id=kc_syn>&nbsp;</div></button>
-  <button class=kpi data-d=d_can><div class=l><span class=dot id=kd_can></span>Canary</div><div class=v id=k_can>—</div><div class=c id=kc_can>&nbsp;</div></button>
+  <button class=kpi data-d=d_can><div class=l><span class=dot id=kd_can></span><span id=kl_can>Canary</span><span class=kb id=kb_can></span></div><div class=v id=k_can>—</div><div class=c id=kc_can>&nbsp;</div></button>
   <button class=kpi data-d=d_twin><div class=l><span class=dot id=kd_twin></span>Twin</div><div class=v id=k_twin>—</div><div class=c id=kc_twin>&nbsp;</div></button>
   <button class=kpi data-d=d_dev><div class=l><span class=dot id=kd_dev></span>Dev regressions</div><div class=v id=k_dev>—</div><div class=c id=kc_dev>&nbsp;</div></button>
   <button class=kpi data-d=d_alerts><div class=l><span class=dot id=kd_alerts></span>Open alerts</div><div class=v id=k_alerts>—</div><div class=c id=kc_alerts>&nbsp;</div></button>
@@ -308,27 +312,35 @@ function kneeChart(rows,knee,w,h){if(!rows||!rows.length)return `<text x=8 y=20 
 
 // ---------------- overview ----------------
 function alerts(){const out=[];const pw=D.prodwatch||{},fl=pw.failures||{},gt=(D.giga||{}).targets||{},dr=D.devreg||{};
- if(fl.total){const p=100*fl.failed/fl.total;if(p>1)out.push(['bad',`Prod failed creates ${p.toFixed(2)}% (${fl.failed} of ${fl.total})`]);}
- (fl.dead||[]).forEach(x=>out.push(['bad',`Every create fails on ${x.host} × ${x.tpl} (${x.failed} failed)`]));
- (pw.hosts||[]).forEach(h=>{if((h.disk_pct||0)>=88)out.push(['bad',`Host ${h.ip} disk ${h.disk_pct}%`]);else if((h.disk_pct||0)>=80)out.push(['warn',`Host ${h.ip} disk ${h.disk_pct}%`]);
-  if(h.cordon)out.push(['warn',`Host ${h.ip} cordoned: ${h.cordon}`]);if(h.state&&h.state!=='ready')out.push(['warn',`Host ${h.ip} state ${h.state}`]);});
- ['prod','prod-journey'].forEach(t=>{const x=gt[t];if(!x)return;if(x.fail||x.error)out.push(['bad',`${t}: ${x.fail+x.error} check(s) failing`]);
-  const a=runAge(x.run);if(a!=null&&a>(t==='prod'?45:150))out.push(['warn',`${t} synthetic stale (${Math.round(a)} min)`]);});
- if(L(dr.newly_failing))out.push(['bad',`Dev: ${L(dr.newly_failing)} newly failing after deploy ${sha(dr.sha_to)}: ${dr.newly_failing.slice(0,3).map(x=>x.check).join(', ')}`]);
- if(L(dr.continuity_worse))out.push(['warn',`Dev continuity worse in ${L(dr.continuity_worse)} cell(s): ${dr.continuity_worse.slice(0,4).map(x=>x.cell).join(', ')}`]);
- const su=(D.suite||{}).latest;if(su){Object.entries(su.regressions||{}).forEach(([n,r])=>{if(r&&r.flag&&!r.suppressed)out.push(['bad',`Twin suite regression: ${n} ${r.delta>0?'+':''}${(100*r.delta).toFixed(1)}%`]);});
-  if((su.invalid||[]).length)out.push(['warn',`Twin drift: ${su.invalid.join('; ')}`]);}
- if(pw.ts&&mins(pw.ts)>180)out.push(['warn',`Prod watch stale (${ago(pw.ts)})`]);
- const wn=D.wins||{};if(wn.ts&&mins(wn.ts)>120)out.push(['warn',`Wins table stale (${ago(wn.ts)})`]);
+ const A=(sev,text,go,more)=>out.push({sev,text,go,more:more||[]});
+ if(fl.total){const p=100*fl.failed/fl.total;if(p>1)A('bad',`Prod failed creates ${p.toFixed(2)}% (${fl.failed} of ${fl.total})`,'pw');}
+ (fl.dead||[]).forEach(x=>A('bad',`Every create fails on ${x.host} × ${x.tpl} (${x.failed} failed)`,'pw',[[`template kernel ${x.tk||'?'}`,`host kernel ${x.hk||'?'}`]]));
+ (pw.hosts||[]).forEach(h=>{if((h.disk_pct||0)>=88)A('bad',`Host ${h.ip} disk ${h.disk_pct}%`,'pw');else if((h.disk_pct||0)>=80)A('warn',`Host ${h.ip} disk ${h.disk_pct}%`,'pw');
+  if(h.cordon)A('warn',`Host ${h.ip} cordoned: ${h.cordon}`,'pw');if(h.state&&h.state!=='ready')A('warn',`Host ${h.ip} state ${h.state}`,'pw');});
+ ['prod','prod-journey'].forEach(t=>{const x=gt[t];if(!x)return;if(x.fail||x.error)A('bad',`${t}: ${x.fail+x.error} check(s) failing`,'d_syn',(x.failed||[]).map(f=>[f.check,f.detail]));
+  const a=runAge(x.run);if(a!=null&&a>(t==='prod'?45:150))A('warn',`${t} synthetic stale (${Math.round(a)} min)`,'d_syn');});
+ if(L(dr.newly_failing))A('bad',`Dev: ${L(dr.newly_failing)} newly failing after deploy ${sha(dr.sha_to)}`,'d_dev#dev-newfail',dr.newly_failing.map(x=>[x.check,x.detail]));
+ if(L(dr.continuity_worse))A('warn',`Dev continuity worse in ${L(dr.continuity_worse)} cell(s) after deploy ${sha(dr.sha_to)}`,'d_dev#dev-cont',dr.continuity_worse.map(x=>[`${x.cell} ${x.prev||''} → ${x.now||''}`,(x.reasons||[]).join('; ')]));
+ const su=(D.suite||{}).latest;if(su){Object.entries(su.regressions||{}).forEach(([n,r])=>{if(r&&r.flag&&!r.suppressed)A('bad',`Twin suite regression: ${n} ${r.delta>0?'+':''}${(100*r.delta).toFixed(1)}%`,'#twin');});
+  if((su.invalid||[]).length)A('warn',`Twin drift: ${su.invalid.join('; ')}`,'#twin');}
+ if(pw.ts&&mins(pw.ts)>180)A('warn',`Prod watch stale (${ago(pw.ts)})`,'pw');
+ const wn=D.wins||{};if(wn.ts&&mins(wn.ts)>120)A('warn',`Wins table stale (${ago(wn.ts)})`,'#wins');
+ const c=canary();if(c&&c.verdict==='BLOCKED'&&c.gate_ts&&Date.now()/1000>=c.gate_ts)A('warn',`Full-roll gate BLOCKED for ${sha(c.build)}`,'d_can',(c.why||[]).map(w=>[w,'']));
  return out;}
-function canary(){const wn=D.wins||{},rows=wn.rows||[],hosts=Object.values(wn.hosts||{}),by={};
- hosts.forEach(h=>{const k=sha(h.sha);by[k]=(by[k]||0)+1;});
- const hold=rows.map(r=>/canary is soaking \((\d+)\/(\d+) hosts\)/.exec(r.next||'')).find(Boolean);
- const counts=Object.values(by).sort((a,b)=>a-b);const n=hold?+hold[1]:(counts.length>1?counts[0]:0);
- const soak=rows.map(r=>/until (\d{4}-\d\d-\d\d \d\d:\d\d) UTC/.exec(r.next||'')).find(Boolean);
- const major=Object.entries(by).sort((a,b)=>b[1]-a[1])[0];
- const treated=new Set(rows.flatMap(r=>[...String(r.next||'').matchAll(/--treated ([\d.]+)/g)].map(m=>m[1])));
- return {n,by,treated,major:major?major[0]:'',gate:soak?soak[1]:null,blocked:rows.some(r=>/^full-roll gate BLOCKED/.test(r.next||'')),ready:rows.some(r=>/^roll the rest/.test(r.next||''))};}
+const SRC={pw:'Prod failed creates',d_syn:'Prod synthetic',d_can:'Canary',d_dev:'Dev regressions','#twin':'Twin tab','#wins':'Wins tab'};
+function goTo(go){const i=go.indexOf('#'),t=i<0?go:go.slice(0,i),anchor=i<0?null:go.slice(i+1);
+ if(!t){location.hash=anchor;return;}  // a tab
+ OPEN=t;try{history.replaceState(null,'','#overview:'+t);}catch(e){}renderOverview();
+ const el=anchor?$(anchor):$(t);if(el&&el.scrollIntoView)el.scrollIntoView({block:'start',behavior:'smooth'});}
+function canary(){const wn=D.wins||{},hosts=Object.values(wn.hosts||{});
+ if(wn.canary)return wn.canary;
+ if(!hosts.length)return null;
+ // a wins.json from before ship.py wrote `canary`: the prod CP's build on the host agents, undated
+ const on=hosts.filter(h=>h.sha&&String(wn.cp||'').startsWith(h.sha)).map(h=>h.ip).sort();
+ return {build:wn.cp,hosts:on,total:hosts.length,state:!on.length?'none':on.length===hosts.length?'rolled':'soaking',since:null,gate_ts:null,verdict:null,why:[],undated:true};}
+const utc=t=>t?new Date(t*1000).toISOString().slice(5,16).replace('T',' ')+' UTC':'—';
+const left=t=>{const m=Math.round((t-Date.now()/1000)/60);return m<=0?'due':m<60?m+' min':Math.floor(m/60)+' h '+String(m%60).padStart(2,'0')+' m';};
+function canaryNow(c){if(!c)return null;let st=c.state;if(st==='soaking'&&c.gate_ts&&Date.now()/1000>=c.gate_ts)st=c.verdict==='BLOCKED'?'blocked':c.verdict==='PASS'?'pass':'measure';return st;}
 function setK(k,v,c,s){$('k_'+k).textContent=v;$('kc_'+k).textContent=c||'\u00a0';const d=$('kd_'+k);if(d)d.className='dot '+(s||'');}
 function renderOverview(){const pw=D.prodwatch||{},fl=pw.failures||{},gt=(D.giga||{}).targets||{},wn=D.wins||{},lb=D.leaderboard||{},dr=D.devreg||{};
  if(fl.total!=null){const p=100*fl.failed/Math.max(1,fl.total);setK('fail',p.toFixed(2)+'%',`${fl.failed} of ${fl.total} · ${pw.hours} h · ${ago(pw.ts)}`,p>1?'bad':p>0.3?'warn':'ok');}
@@ -339,7 +351,12 @@ function renderOverview(){const pw=D.prodwatch||{},fl=pw.failures||{},gt=(D.giga
  else setK('syn','—','no synthetic run yet','');
  const hosts=Object.values(wn.hosts||{}),cp=sha(wn.cp);
  if(hosts.length){const c=canary();
-  setK('can',c.n?`${c.n}/${hosts.length}`:'none',c.n?(c.gate?`soaking · gate ${c.gate.slice(5)} UTC`:c.blocked?'full-roll gate blocked':c.ready?'gate passed, ready to roll':'soaking'):`one host-agent build on all ${hosts.length} hosts`,c.n?(c.ready?'ok':'run'):'ok');}
+  const st=canaryNow(c),hs=(c.hosts||[]).join(', ');
+  const cap=st==='none'?`no host runs the prod head ${sha(c.build)} yet`:st==='rolled'?`${sha(c.build)} on all ${c.total} hosts`:
+   `${sha(c.build)} · ${hs} · ${c.since?utc(c.since).slice(0,-4):'since unknown'} → ${c.gate_ts?utc(c.gate_ts):'gate unknown'}`;
+  setK('can',st==='soaking'&&c.gate_ts?left(c.gate_ts):st,cap,{soaking:'run',pass:'ok',rolled:'ok',blocked:'warn',measure:'warn'}[st]||'');
+  $('kl_can').textContent=st==='soaking'&&c.gate_ts?'Canary · gate in':'Canary';
+  const kb=$('kb_can');kb.textContent=c.verdict?'full-roll gate '+c.verdict:'';kb.className='kb '+(c.verdict==='BLOCKED'?'t-warn':c.verdict==='PASS'?'t-ok':'');}
  else setK('can','—','no wins data','');
  const nw=lb.now||{};
  if(nw.state==='rating')setK('twin','rating',`${nw.id} · ${nw.block}/${nw.blocks} · ETA ${hm(nw.eta)}`,'run');
@@ -347,10 +364,11 @@ function renderOverview(){const pw=D.prodwatch||{},fl=pw.failures||{},gt=(D.giga
  else setK('twin','—','no leaderboard','');
  if(dr.ts){const n=L(dr.newly_failing);setK('dev',String(n),`newly failing · ${sha(dr.sha_to)} · ${L(dr.newly_passing)} fixed · ${L(dr.flaky)} flaky`,n?'bad':L(dr.continuity_worse)?'warn':'ok');}
  else setK('dev','—','no deploy diff yet','');
- const al=alerts(),nb=al.filter(a=>a[0]==='bad').length;
- setK('alerts',String(al.length),al.length?al[0][1]:'all clear',nb?'bad':al.length?'warn':'ok');
+ const al=alerts(),nb=al.filter(a=>a.sev==='bad').length;
+ setK('alerts',String(al.length),al.length?al[0].text+(al.length>1?` · +${al.length-1} more`:''):'all clear',nb?'bad':al.length?'warn':'ok');
  // details
- $('d_alerts').innerHTML=al.length?`<div class="card list">${al.map(([s,t])=>`<div>${dotc(s)}<span>${esc(t)}</span></div>`).join('')}</div>`:empty('Nothing needs attention.');
+ $('d_alerts').innerHTML=al.length?al.map((a,i)=>`<div class=card style="margin-bottom:12px"><div class=alh>${dotc(a.sev)}<span>${esc(a.text)}</span><a class=go href="#" data-go="${esc(a.go)}">${esc(SRC[a.go.split('#')[0]]||SRC[a.go]||'details')} →</a>${a.go.startsWith('d_dev')?`<a class=go href="/giga-dev-regressions.json${esc(location.search||'')}" target=_blank>raw JSON</a>`:''}</div>`+
+   (a.more.length?`<table class=fixed style="min-width:0"><colgroup><col style="width:34%"><col></colgroup><tbody>${a.more.slice(0,12).map(([k,v])=>`<tr><td class=mono style="white-space:normal">${esc(k)}</td><td class=dim style="white-space:normal">${esc(String(v||'').slice(0,400))}</td></tr>`).join('')}</tbody></table>${a.more.length>12?`<div class=note style="padding-top:8px">and ${a.more.length-12} more in the source</div>`:''}`:'')+`</div>`).join(''):empty('Nothing needs attention.');
  renderProd(); renderSyn(); renderCanary(); renderTwinNow(); renderDev();
  document.querySelectorAll('.kpi').forEach(b=>b.classList.toggle('on',b.getAttribute('data-d')===OPEN));
  ['pw','d_syn','d_can','d_twin','d_dev','d_alerts'].forEach(id=>$(id).classList.toggle('on',id===OPEN));
@@ -371,12 +389,16 @@ function renderSyn(){const g=D.giga||{},gt=g.targets||{};const ts=Object.keys(gt
   (pst.length?`<div class=h><h2>Prod, last 24 h</h2><span class=s>ms to first command · red when p90 is over 2× its 7-day median</span></div>`+tbl(['Start kind',['p50'],['p90'],['n'],['7-day median']],pst.map(k=>{const v=ps[k],slow=v.base_runs>=12&&v.p90>2*v.base_median;
    return `<tr><td class=mono>${esc(k.slice(0,-5))}</td><td class=n>${f0(v.p50)}</td><td class="n ${slow?'t-bad':''}">${f0(v.p90)}</td><td class="n dim">${v.n}</td><td class="n dim">${f0(v.base_median)}</td></tr>`;})):'')+
   (fails.filter(([t])=>t.startsWith('prod')).length?`<div class=h><h2>Failing on prod</h2></div>`+tbl(['Target','Check','Detail'],fails.filter(([t])=>t.startsWith('prod')).map(([t,f])=>`<tr><td>${esc(t)}</td><td class=mono>${esc(f.check)}</td><td class="dim trunc" title="${esc(f.detail)}">${esc(f.detail)}</td></tr>`)):'');}
-function renderCanary(){const wn=D.wins||{},cp=sha(wn.cp),hosts=Object.values(wn.hosts||{});
- if(!hosts.length){$('d_can').innerHTML=empty('No wins data yet: run pae wins.');return;}
- const why={};(wn.rows||[]).forEach(r=>{const k=(r.next||'').replace(/#\d+/g,'').slice(0,240);if(/^(full-roll gate|hold: a canary|wait: canary|roll the rest|canary)/.test(k))why[k]=(why[k]||0)+1;});
- const c=canary();
- $('d_can').innerHTML=tbl(['Host','Host agent',''],hosts.sort((a,b)=>String(a.ip).localeCompare(String(b.ip))).map(h=>`<tr><td class=mono>${esc(h.ip)}</td><td class=mono>${esc(sha(h.sha))}</td><td>${c.treated.has(h.ip)?`${dotc('run')} canary, measured by prod_effect`:''}</td></tr>`))+
-  (Object.keys(why).length?`<div class=h><h2>Rollout state</h2><span class=s>prod CP ${esc(cp)}</span></div><div class="card list">${Object.entries(why).sort((a,b)=>b[1]-a[1]).map(([k,n])=>`<div>${dotc(/BLOCKED/.test(k)?'warn':/roll the rest/.test(k)?'ok':'run')}<span>${esc(k)} <span class=dim>· ${n} PR${n>1?'s':''}</span></span></div>`).join('')}</div>`:'');}
+function renderCanary(){const wn=D.wins||{},hosts=Object.values(wn.hosts||{}),c=canary();
+ if(!hosts.length||!c){$('d_can').innerHTML=empty('No wins data yet: run pae wins.');return;}
+ const st=canaryNow(c),on=new Set(c.hosts||[]);
+ const gate=c.verdict==='BLOCKED'?`<span class=t-warn>BLOCKED</span>`:c.verdict==='PASS'?`<span class=t-ok>PASS</span>`:'<span class=dim>not measured</span>';
+ const stats=[['Build',`<span class=mono>${esc(sha(c.build))}</span>`],['Canary hosts',on.size?`${on.size} of ${c.total}`:'none'],['Since',c.since?utc(c.since):'unknown'],['Gate',c.gate_ts?utc(c.gate_ts):'unknown'],['Full-roll gate',gate]];
+ $('d_can').innerHTML=`<div class=card><div class=stats>${stats.map(([l,v])=>`<div class=stat><div class=l>${l}</div><div class=v style="font-size:16px">${v}</div></div>`).join('')}</div>`+
+  `<div class=note>The canary is the hosts running exactly the prod head's agent build. Since = when the first of them got it (${esc(c.since_src||(c.undated?'not dated: this wins table predates canary dating':'unknown'))}); the gate is due 24 h later. ${st==='soaking'?`Soaking, ${left(c.gate_ts)} to the gate.`:st==='measure'?'The gate is due: measure the canary (prod_effect.py).':''}</div></div>`+
+  ((c.why||[]).length?`<div class=h><h2>Full-roll gate BLOCKED</h2><span class=s>as ship.py last applied it${(c.blocked_prs||[]).length?` · PRs ${c.blocked_prs.map(n=>'#'+n).join(', ')}`:''}</span></div><div class="card list">${c.why.map(w=>`<div>${dotc('warn')}<span>${esc(w)}</span></div>`).join('')}</div>`:'')+
+  `<div class=h><h2>Host agents</h2><span class=s>prod CP ${esc(sha(wn.cp))}</span></div>`+
+  tbl(['Host','Agent build','Since',''],hosts.sort((a,b)=>String(a.ip).localeCompare(String(b.ip))).map(h=>`<tr><td class=mono>${esc(h.ip)}</td><td class=mono>${esc(sha(h.sha))}</td><td class=dim>${h.since?utc(h.since):'—'}</td><td>${on.has(h.ip)?`${dotc('run')} canary · prod head`:String(c.build||'').startsWith(h.sha)?'':'<span class=dim>other build</span>'}</td></tr>`));}
 function renderTwinNow(){const lb=D.leaderboard||{},nw=lb.now||{},pl=lb.plan||[];
  $('d_twin').innerHTML=`<div class=card><div class=stats>`+
   (nw.state==='rating'?`<div class=stat><div class=l>Rating</div><div class=v>${esc(nw.id)}</div></div><div class=stat><div class=l>Block</div><div class=v>${nw.block}/${nw.blocks}${nw.arm?' · '+esc(nw.arm):''}</div></div><div class=stat><div class=l>Scenario</div><div class=v>${esc(nw.scenario||'—')}</div></div><div class=stat><div class=l>ETA</div><div class=v>${hm(nw.eta)}</div></div>`
@@ -387,7 +409,9 @@ function renderDev(){const dr=D.devreg||{};if(!dr.ts){$('d_dev').innerHTML=empty
  const st=[['Newly failing',L(dr.newly_failing),L(dr.newly_failing)?'t-bad':''],['Fixed',L(dr.newly_passing),''],['Known failing',L(dr.known),''],['Flaky',L(dr.flaky),''],['Timing drift',L(dr.drift),''],['Continuity worse',L(dr.continuity_worse),L(dr.continuity_worse)?'t-warn':'']];
  $('d_dev').innerHTML=`<div class=card><div class=stats>${st.map(([l,v,c])=>`<div class=stat><div class=l>${l}</div><div class="v ${c}">${v}</div></div>`).join('')}</div>`+
   `<div class=note>deploy ${dr.compare?`<a href="${esc(dr.compare)}" target=_blank>${esc(sha(dr.sha_from))}..${esc(sha(dr.sha_to))}</a>`:esc(sha(dr.sha_from)+'..'+sha(dr.sha_to))} · run <span class=mono>${esc(dr.run||'')}</span> · ${ago(dr.ts)}</div></div>`+
-  devList('Newly failing',dr.newly_failing,'bad')+devList('Continuity worse',(dr.continuity_worse||[]).map(x=>({check:x.cell,detail:(x.reasons||[]).join('; ')})),'warn')+
+  `<div id=dev-newfail></div>`+devList('Newly failing',dr.newly_failing,'bad')+
+  (L(dr.continuity_worse)?`<div class=h id=dev-cont><h2>Continuity worse</h2><span class=s>${L(dr.continuity_worse)} cells · workflow × condition, previous run → this run</span></div>`+
+   tbl(['Cell','Was → now','Why'],dr.continuity_worse.map(x=>`<tr><td class=mono style="white-space:nowrap">${dotc('warn')} ${esc(x.cell)}</td><td style="white-space:nowrap">${esc(x.prev||'')} → ${esc(x.now||'')}</td><td class=dim>${(x.reasons||[]).map(r=>`<div style="margin-bottom:4px;word-break:break-word">${esc(r)}</div>`).join('')||'—'}<div class=sm style="margin-top:4px">vs run ${esc(x.prev_run||'')}</div></td></tr>`),'',['150px','110px','']):'')+
   devList('Fixed',dr.newly_passing,'ok')+devList('Flaky',dr.flaky,'')+
   (L(dr.drift)?`<div class=h><h2>Timing drift</h2><span class=s>p50 vs its baseline</span></div>`+tbl(['Timing',['p50'],['Baseline'],['Change']],dr.drift.map(x=>`<tr><td class=mono>${esc(x.timing)}</td><td class=n>${f0(x.p50)}</td><td class="n dim">${f0(x.baseline_p50)}</td><td class="n ${x.pct<0?'t-ok':'t-bad'}">${x.pct>0?'+':''}${x.pct}%</td></tr>`)):'')+
   devList('Known failing',dr.known,'');}
@@ -517,6 +541,7 @@ function render(){const wn=D.wins||{};$('env').textContent=wn.cp?'prod '+sha(wn.
  renderOverview(); renderWins(); renderGiga(); renderLb(); renderSuite(); renderSut(); renderFid(); renderRuns(); renderOpt(); renderProps(); renderExps();}
 document.addEventListener('click',ev=>{let el=ev.target;for(let i=0;el&&i<6;i++,el=el.parentNode){if(!el.getAttribute)continue;
   const d=el.getAttribute('data-d');if(d){OPEN=OPEN===d?null:d;try{history.replaceState(null,'','#overview'+(OPEN?':'+OPEN:''));}catch(e){}renderOverview();return;}
+  const go=el.getAttribute('data-go');if(go){ev.preventDefault&&ev.preventDefault();goTo(go);return;}
   const wf=el.getAttribute('data-wf');if(wf!==null){WF=wf||null;renderWins();return;}
   const x=el.getAttribute('data-x');if(x&&!(ev.target.tagName==='A')){if(EXP.has(x))EXP.delete(x);else EXP.add(x);const m=document.querySelector(`tr[data-m="${x}"]`);if(m)m.classList.toggle('on',EXP.has(x));return;}}});
 window.onhashchange=()=>{const h=hashState();OPEN=h.open;show(h.tab);renderOverview();};
@@ -554,6 +579,10 @@ class H(BaseHTTPRequestHandler):
             return
         if self.path.startswith("/loadlab/api/"):
             self._loadlab("GET", None)
+            return
+        if self.path == "/giga-dev-regressions.json" or self.path.startswith("/giga-dev-regressions.json?"):
+            # the Dev deploy diff the panel polls from the bench CP, so an alert can link its raw source
+            self._send(200, json.dumps(_devreg, indent=1).encode(), "application/json")
             return
         if self.path.startswith("/data"):
             runs, last = _ledger_tail()

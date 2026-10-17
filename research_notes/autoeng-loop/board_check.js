@@ -33,6 +33,21 @@ try { eval(src); } catch (e) { console.log('EVAL ERROR', e && e.stack); process.
     for (const h of pw.hosts || []) need(out('pw').includes(h.ip), `host ${h.ip} missing`); }
   if (wn.ts) { need(out('winlist').includes('<table'), 'wins table missing'); for (const r of wn.rows || []) need(out('winlist').includes(`#${r.pr}<`), `win #${r.pr} missing`);
     if (Object.keys(wn.hosts || {}).length) need(txt('k_can') !== '—', 'canary KPI empty with hosts present'); }
+  // the canary card comes from ship.py's wins.canary: its build, its hosts, since, gate; never a PR row's text
+  const cn = wn.canary;
+  if (cn && cn.hosts && cn.hosts.length && cn.state !== 'rolled') {
+    const cap = txt('kc_can');
+    need(cap.includes(String(cn.build).slice(0, 9)), 'canary caption lacks the build');
+    for (const ip of cn.hosts) need(cap.includes(ip), `canary caption lacks host ${ip}`);
+    if (cn.gate_ts) need(cap.includes(new Date(cn.gate_ts * 1000).toISOString().slice(5, 16).replace('T', ' ')), 'canary caption lacks the gate time');
+    if (cn.verdict === 'BLOCKED') for (const w of cn.why || []) need(out('d_can').includes(w.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')), `gate reason missing: ${w}`);
+  }
+  // every open alert links to its source; the Dev continuity alert carries its cells and why
+  const nAlerts = +txt('k_alerts') || 0;
+  need((out('d_alerts').match(/data-go=/g) || []).length === nAlerts, 'an alert without a source link');
+  if (nAlerts) need(txt('kc_alerts').trim().length > 0, 'open alerts card has no caption');
+  for (const x of dr.continuity_worse || []) { need(out('d_alerts').includes(x.cell), `alert lacks continuity cell ${x.cell}`); need(out('d_dev').includes(x.cell), `dev details lack cell ${x.cell}`); }
+  if ((dr.continuity_worse || []).length) need(out('d_dev').includes('id=dev-cont'), 'dev continuity anchor missing');
   if (gt.prod || gt['prod-journey']) need(/^\d+\/\d+$/.test(txt('k_syn')), 'prod synthetic KPI not pass/total');
   for (const t of Object.keys(gt)) need(out('giga').includes(t), `giga target ${t} missing`);
   for (const t of Object.keys(gt)) for (const f of gt[t].failed || []) need(out('giga_fail').includes(f.check), `failing check ${f.check} missing`);

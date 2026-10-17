@@ -72,6 +72,72 @@ def prod_versions():
     return hosts, cp
 
 
+def agent_installed_ts(ip):
+    """When this host's agent binary was installed, read-only: deploy-hosts installs it with
+    `install` (no -p), which stamps the file's mtime, so this is the roll time of the build."""
+    _, out = sh("ssh", "-i", KEY, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", f"ubuntu@{ip}",
+                "stat -c %Y /usr/local/bin/host-agent", timeout=25)
+    try:
+        return float(out.split()[0])
+    except (IndexError, ValueError):
+        return None
+
+
+def host_builds(hosts, state):
+    """Since when each host runs its agent build, kept in ship_state["_hosts"]. A changed (or never
+    dated) build is dated by its binary's install time; a host we cannot read is dated by the first
+    run that saw the change (at most one pae wins interval late), or left undated on first sight."""
+    known = state.setdefault("_hosts", {})
+    for v in hosts.values():
+        k = known.get(v["ip"])
+        if k and k.get("sha") == v["sha"] and k.get("since"):
+            v.update(since=k["since"], since_src=k.get("src"))
+            continue
+        ts = agent_installed_ts(v["ip"])
+        if ts:
+            src = "agent binary installed"
+        elif k and k.get("sha") and k.get("sha") != v["sha"]:
+            ts, src = time.time(), "first seen by ship.py"
+        else:
+            src = None
+        known[v["ip"]] = {"sha": v["sha"], "since": ts, "src": src}
+        v.update(since=ts, since_src=src)
+
+
+def canary_state(rows, hosts, head):
+    """The canary = the hosts running exactly the prod head's agent build while the others do not.
+    Its gate is due CANARY_HOURS after the first canary host got the build; the verdict is the
+    full-roll gate ship.py applied to the measured PRs a full roll would ship."""
+    if not head or not hosts:
+        return None
+    on = sorted((v for v in hosts.values() if v["sha"] and head.startswith(v["sha"])), key=lambda v: v["ip"])
+    c = {"build": head[:12], "hosts": [v["ip"] for v in on], "total": len(hosts),
+         "others": sorted({v["sha"] for v in hosts.values() if v not in on})}
+    if not on:
+        return dict(c, state="none")
+    if len(on) == len(hosts):
+        return dict(c, state="rolled")
+    dated = [v["since"] for v in on if v.get("since")]
+    c["since"] = min(dated) if dated else None
+    c["since_src"] = next((v.get("since_src") for v in on if v.get("since") == c["since"]), None)
+    c["gate_ts"] = c["since"] + CANARY_HOURS * 3600 if c["since"] else None
+    ship = [r for r in rows if r.get("on_prod") and "agent" in r["kind"].split("+")]
+    blocked = [r for r in ship if r["next"].startswith("full-roll gate BLOCKED")]
+    passed = [r for r in ship if r["next"].startswith("roll the rest")]
+    why = []
+    for r in blocked:
+        for w in r["next"].split(":", 1)[1].split(" — ")[0].split(";"):
+            if w.strip() and w.strip() not in why:
+                why.append(w.strip())
+    c["verdict"] = "BLOCKED" if blocked else "PASS" if passed else None
+    c["why"], c["blocked_prs"], c["passed_prs"] = why, [r["pr"] for r in blocked], [r["pr"] for r in passed]
+    if c["gate_ts"] and time.time() < c["gate_ts"]:
+        c["state"] = "soaking"
+    else:
+        c["state"] = {"BLOCKED": "blocked", "PASS": "pass"}.get(c["verdict"], "measure")
+    return c
+
+
 def dev_cp_version():
     """The Development CP's deployed source sha (stamped only by a successful blue-green swap)."""
     _, out = sh("ssh", "-i", os.path.expanduser("~/.ssh/daytonah_ed25519"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
@@ -283,6 +349,7 @@ def main():
         hosts, cp = fut_v.result()
         dev_cp = fut_d.result()
     state = json.load(open(STATE)) if os.path.exists(STATE) else {}
+    host_builds(hosts, state)
     rows = [stage(n, p, lb, hosts, cp, calib, track.get(str(n), {}), state, dev_cp) for n, p in sorted(views.items()) if p]
     # Train freeze during a canary: deploy-hosts can only roll the prod branch's HEAD,
     # so promoting new host-side code while a canary soaks would make the full roll
@@ -306,6 +373,7 @@ def main():
     order = ["BLOCKED", "mark ready", "CI", "merge", "Dev deploy", "promote", "release gate", "canary", "measure", "roll", "hold", "deploy", "queue", "wait", "rate", "eval said",
              "confirmation said", "closed", "done"]
     rows.sort(key=lambda r: next((i for i, k in enumerate(order) if r["next"].startswith(k)), 99))
+    canary = canary_state(rows, hosts, sh("git", "rev-parse", "gh/prod")[1].strip())
     for r in rows:
         ev = r.get("eval") or {}
         eff = f"{ev.get('verdict', '-'):8s} {ev.get('speedup_pct') if ev.get('speedup_pct') is not None else '-':>6}% [{(ev.get('exam') or '-')[-2:]}]"
@@ -316,8 +384,13 @@ def main():
     shipped = sum(1 for r in rows if r["on_prod"])
     print(f"{len(rows)} PRs tracked · {shipped} on prod · prod CP {cp} · host agents "
           f"{sorted(set(v['sha'] for v in hosts.values()))}")
+    if canary:
+        at = lambda t: time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(t)) if t else "?"
+        print(f"canary {canary['state']}: {canary['build'][:9]} on {','.join(canary['hosts']) or '-'} of {canary['total']}"
+              f" · since {at(canary.get('since'))} · gate {at(canary.get('gate_ts'))}"
+              f"{' · full-roll gate ' + canary['verdict'] if canary.get('verdict') else ''}")
     if a.json:
-        json.dump({"ts": time.time(), "rows": rows, "cp": cp, "hosts": hosts}, open(a.json, "w"))
+        json.dump({"ts": time.time(), "rows": rows, "cp": cp, "hosts": hosts, "canary": canary}, open(a.json, "w"))
 
 
 if __name__ == "__main__":
