@@ -381,8 +381,9 @@ def resume_local_under_host_load(ctx):
 
     The stop freezes the guest filesystem before the snapshot, and FIFREEZE must flush every
     dirty page first. The freeze RPC is bounded at 10 s, so a guest that was merely slow to
-    flush was classed as wedged and the stop went disk-only, discarding its RAM: ~420 prod
-    stops in the 7 days to 2026-10-17 (up to 66 per host on the 2026-10-13 disk-I/O day).
+    flush was classed as wedged and the stop went disk-only, discarding its RAM: 227 prod
+    stops in the 7 days to 2026-10-17 (up to 33 per host on the 2026-10-13 disk-I/O day, at
+    about twice the host's median iowait).
     The host pre-flushes now (#1669); this check fails on any agent that does not."""
     if not has_host(ctx):
         raise Skip("needs host access to load the host's CPU and disk")
