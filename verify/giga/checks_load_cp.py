@@ -167,8 +167,13 @@ def local_cp(ctx):
 
 
 def admin_token(ctx):
-    """The CP's ADMIN_TOKEN when the runner sits on the target's own CP box (read, never
-    printed). Never for a remote target: this box's token must not travel to another CP."""
+    """An admin credential FOR THIS TARGET, read, never printed:
+      meta.admin_key_file   the target's own operator token (the load lane, dev);
+      the CP env file       only when the target's API is this box (the bench CP).
+    Never this box's token for a remote target: it must not travel to another CP."""
+    f = ctx.t.meta.get("admin_key_file")
+    if f and os.path.exists(f):
+        return open(f).read().strip()
     if not local_cp(ctx):
         return None
     p = os.environ.get("GIGA_ADMIN_TOKEN_FILE")
@@ -214,12 +219,18 @@ def metrics(ctx):
 
 
 def psql(sql, ctx=None):
-    """Local postgres of the bench CP (runner on the CP box); None for a remote target."""
+    """The target CP's own postgres: local when the runner sits on it (bench), over
+    meta.cp_ssh otherwise (the load lane); None when neither applies (dev)."""
+    argv = ["runuser", "-u", "postgres", "--", "psql", "-X", "-A", "-t", "-F", "|", "-d", "platinum", "-c", sql]
     if ctx is not None and not local_cp(ctx):
-        return None
+        cs = ctx.t.meta.get("cp_ssh")
+        if not isinstance(cs, dict) or not cs.get("host"):
+            return None
+        import shlex
+        argv = ["ssh", "-i", cs.get("key", ""), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", cs["host"],
+                " ".join(shlex.quote(x) for x in argv)]
     try:
-        r = subprocess.run(["runuser", "-u", "postgres", "--", "psql", "-X", "-A", "-t", "-F", "|", "-d", "platinum", "-c", sql],
-                           capture_output=True, text=True, timeout=30)
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=60)
         return r.stdout if r.returncode == 0 else None
     except Exception:  # noqa: BLE001
         return None
