@@ -345,9 +345,12 @@ class host_load:
         self.unit = f"giga-hostload-{int(time.time())}"
 
     def __enter__(self):
-        f = "/var/platinum/data/giga-hostload.bin"
+        # Four direct-write streams: prod's slow stops came on a data disk shared by dozens of
+        # busy guests, not on an otherwise idle one.
+        f = "/var/platinum/data/giga-hostload"
         body = (f"for i in $(seq $(nproc)); do (while :; do :; done) & done; "
-                f"while :; do dd if=/dev/zero of={f} bs=4M count=1024 oflag=direct conv=notrunc status=none; done")
+                f"for j in 1 2 3 4; do (while :; do dd if=/dev/zero of={f}.$j bs=4M count=1024 oflag=direct "
+                f"conv=notrunc status=none; done) & done; wait")
         all_hosts(self.ctx, f"sudo -n systemd-run --quiet --collect --unit {self.unit} -p RuntimeMaxSec={self.seconds} "
                             f"/bin/sh -c '{body}'")
         time.sleep(20)
@@ -358,7 +361,7 @@ class host_load:
         return self
 
     def __exit__(self, *exc):
-        all_hosts(self.ctx, f"sudo -n systemctl stop {self.unit} 2>/dev/null; sudo -n rm -f /var/platinum/data/giga-hostload.bin")
+        all_hosts(self.ctx, f"sudo -n systemctl stop {self.unit} 2>/dev/null; sudo -n rm -f /var/platinum/data/giga-hostload.*")
         return False
 
 
