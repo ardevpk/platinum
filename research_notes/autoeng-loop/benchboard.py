@@ -25,6 +25,8 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import loadlab_panel  # the Load Lab page + its server-side proxy to the bench-CP engine (verify/giga/LOADLAB.md)
+
 CP = os.environ.get("CP_URL", "http://127.0.0.1:3000").rstrip("/")
 TOKEN = os.environ.get("BENCH_ADMIN_TOKEN", "")
 PORT = int(os.environ.get("PORT", "8080"))
@@ -190,7 +192,7 @@ tr+tr td{border-top:1px solid #1b2330}
 .leg{font-size:11px;color:var(--mut)}.leg b{display:inline-block;width:10px;height:3px;vertical-align:middle;margin:0 4px 0 10px}
 code{color:var(--cy);font-size:11px}
 </style></head><body>
-<h1>Platinum bench <span class=badge id=mode>—</span></h1>
+<h1>Platinum bench <span class=badge id=mode>—</span> <a href="/loadlab" style="font-size:12px;font-weight:600;color:#22d3ee;margin-left:8px">Load Lab →</a></h1>
 <div class=sub id=sub>loading…</div>
 <div class=sub id=fid style="margin-top:-10px;color:#fbbf24"></div>
 <div class=grid>
@@ -473,6 +475,12 @@ class H(BaseHTTPRequestHandler):
             self.send_response(401)
             self.send_header("WWW-Authenticate", 'Basic realm="platinum bench panel"')
             self.end_headers(); self.wfile.write(b"auth required"); return
+        if self.path == "/loadlab" or self.path.startswith("/loadlab?"):
+            self._send(200, loadlab_panel.HTML.encode(), "text/html; charset=utf-8")
+            return
+        if self.path.startswith("/loadlab/api/"):
+            self._loadlab("GET", None)
+            return
         if self.path.startswith("/data"):
             runs, last = _ledger_tail()
             with _lock:
@@ -486,6 +494,31 @@ class H(BaseHTTPRequestHandler):
         else:
             self.send_response(200); self.send_header("content-type", "text/html; charset=utf-8")
             self.end_headers(); self.wfile.write(HTML.encode())
+
+
+    def _send(self, code, body, ctype="application/json"):
+        self.send_response(code); self.send_header("content-type", ctype)
+        self.send_header("cache-control", "no-store"); self.end_headers(); self.wfile.write(body)
+
+    def _loadlab(self, method, body):
+        path, _, query = self.path[len("/loadlab/api/"):].partition("?")
+        code, out = loadlab_panel.proxy(method, path, query, body)
+        self._send(code, out)
+
+    def do_POST(self):
+        if not self._authed():
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="platinum bench panel"')
+            self.end_headers(); self.wfile.write(b"auth required"); return
+        if not self.path.startswith("/loadlab/api/"):
+            self._send(404, b'{"error":"not found"}'); return
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = -1
+        if n < 0 or n > loadlab_panel.MAX_BODY:
+            self._send(413, b'{"error":"body too large"}'); return
+        self._loadlab("POST", self.rfile.read(n) if n else b"")
 
 
 if __name__ == "__main__":
