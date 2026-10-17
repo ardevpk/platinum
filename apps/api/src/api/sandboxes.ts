@@ -1867,6 +1867,14 @@ async function startRestoreFields(id: string, state: string, since: number) {
 // first exec 409 sandbox_not_running (giga chaos, a 30 s host↔CP link cut on the
 // load lane, 2026-10-16: 3 starts answered 200 after their 30 s wait, then 409).
 // A call that did not ask to wait keeps its answer.
+function waitedLifecycleResponse(c: any, body: { id: string; state: string } & Record<string, unknown>, inFlight: readonly string[]) {
+  const target = normalizeWaitTarget(c.req.query('wait_for_state'));
+  const pending = !!target && body.state !== target && inFlight.includes(body.state);
+  return pending
+    ? c.json({ ...body, wait_timed_out: true }, 202, { 'Retry-After': '5' })
+    : c.json(body);
+}
+
 // The same rule for a create: a create that asked to wait (`?wait_for_state=` or body
 // `wait`) and whose wait ran out with the box still on its way answers 202 +
 // Retry-After + wait_timed_out, never 201/200 — the body still names the box, so the
@@ -1877,14 +1885,6 @@ async function startRestoreFields(id: string, state: string, since: number) {
 function createWaitExpired(c: any, bodyWait: boolean | undefined, state: string): boolean {
   const target = normalizeWaitTarget(c.req.query('wait_for_state') ?? (bodyWait ? 'running' : undefined));
   return !!target && state !== target && !TERMINAL_FAIL_STATES.has(state);
-}
-
-function waitedLifecycleResponse(c: any, body: { id: string; state: string } & Record<string, unknown>, inFlight: readonly string[]) {
-  const target = normalizeWaitTarget(c.req.query('wait_for_state'));
-  const pending = !!target && body.state !== target && inFlight.includes(body.state);
-  return pending
-    ? c.json({ ...body, wait_timed_out: true }, 202, { 'Retry-After': '5' })
-    : c.json(body);
 }
 
 async function waitForSandboxTarget(sbxId: string, currentState: string, target: string, timeoutMs: number, opts: { since?: number } = {}): Promise<string> {
