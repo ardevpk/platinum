@@ -1906,7 +1906,13 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	timing := newResumePhaseRecorder("stop_snapshot_resume", sandboxID, "metadata_read")
 	timing.startedAt = resumeStartedAt
 	timing.setPhaseMS("snapshot_fence", time.Since(resumeStartedAt))
-	defer func() { timing.emit(retErr) }()
+	defer func() {
+		timing.emit(retErr)
+		// What this resume restored, for the start's completion result.
+		if retErr == nil {
+			noteResumeRestore(sandboxID, timing.mode)
+		}
+	}()
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	snapDir := filepath.Join(jailDir, "stop-snap")
 	mb, err := os.ReadFile(filepath.Join(snapDir, "stop-meta.json"))
