@@ -676,6 +676,9 @@ done
                     vals = [s[k] for s in sub if isinstance(s.get(k), (int, float))]
                     if vals:
                         d[k] = {"max": round(max(vals), 1), "mean": round(sum(vals) / len(vals), 1)}
+                rx = [s["net_rx_total_mb"] for s in sub if "net_rx_total_mb" in s]
+                if len(rx) >= 2:
+                    d["net_rx_delta_mb"] = round(rx[-1] - rx[0], 1)
                 out["by_host"][hn] = d
         if self.tripped:
             out["brake"] = self.tripped

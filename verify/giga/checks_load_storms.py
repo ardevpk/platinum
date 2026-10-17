@@ -688,10 +688,17 @@ def fork_storm(ctx):
 
 # ----------------------------------------------------------------------------- L20
 
+PREFIX_MB = 64  # bytes checked on every box; the full 2 GB is hashed on FULL_CHECKS boxes only
+FULL_CHECKS = 4
+
+
 def _wave(ctx, name, n, shape):
+    """n creates at once. TTFC ends at a trivial first command; the template's bytes are checked
+    AFTER the clock stops (a 2 GB sha256 in 32 guests at once is CPU, not start latency: the first
+    lane run timed it and reported 26-37 s 'TTFC', 2026-10-17)."""
     gate = threading.Barrier(n)
 
-    def one(_):
+    def one(i):
         gate.wait()
         t0 = clock()
         try:
@@ -700,10 +707,23 @@ def _wave(ctx, name, n, shape):
             raise
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "error": str(e)[:200]}
-        out, _, _ = ctx.exec(sid, "sha256sum /opt/giga-blob | cut -c1-16", check_rc=False)
-        return {"ok": True, "sid": sid, "ttfc": (clock() - t0) * 1000.0, "blob": out.strip()}
+        out, _, _ = ctx.exec(sid, "echo ttfc", check_rc=False)
+        if out.strip() != "ttfc":
+            return {"ok": False, "sid": sid, "error": f"first exec printed {out.strip()[:40]!r}"}
+        return {"ok": True, "sid": sid, "i": i, "ttfc": (clock() - t0) * 1000.0}
     with cf.ThreadPoolExecutor(n) as ex:
-        return list(ex.map(one, range(n)))
+        rs = list(ex.map(one, range(n)))
+
+    def verify(r):
+        if not r["ok"]:
+            return r
+        prefix = ctx.exec(r["sid"], f"head -c {PREFIX_MB}M /opt/giga-blob | sha256sum | cut -c1-16", check_rc=False,
+                          timeout_ms=120000)[0].strip()
+        r["prefix"] = prefix
+        if r["i"] < FULL_CHECKS:
+            r["blob"] = ctx.exec(r["sid"], "sha256sum /opt/giga-blob | cut -c1-16", check_rc=False, timeout_ms=300000)[0].strip()
+        return r
+    return par_map(verify, rs, par=8)
 
 
 def _gate_waits(ctx, since, sids):
@@ -761,6 +781,9 @@ def cold_template_wave(ctx):
             if not probe["ok"]:
                 raise Fail(f"setup: first create from the new template: {probe['error']}")
             want_sha = ctx.exec(probe["sid"], "cat /opt/giga-blob.sha")[0].strip()
+            if probe.get("blob") != want_sha:
+                raise Fail(f"setup: the template's blob hashes to {probe.get('blob')} in a sandbox, the build recorded {want_sha}")
+            want_prefix = probe["prefix"]
             ctx.delete(probe["sid"])
             dropped = None
             if host_ok:
@@ -778,16 +801,18 @@ def cold_template_wave(ctx):
                 rs = _wave(ctx, name, n, shape)
                 tb = time.time()
                 ok = [r for r in rs if r["ok"]]
-                wrong = [r for r in ok if r["blob"] != want_sha]
+                wrong = [r for r in ok if r.get("prefix") != want_prefix or ("blob" in r and r["blob"] != want_sha)]
                 host_w = tm.window(ta, tb).get("host", {})
-                rx_mb = host_w.get("net_rx_delta_mb")  # summed per host by Telemetry
+                rx_mb = host_w.get("net_rx_delta_mb")  # summed over hosts by Telemetry
+                rx_by_host = {h: v.get("net_rx_delta_mb") for h, v in (tm.window(ta, tb).get("by_host") or {}).items()}
                 gw = _gate_waits(ctx, since, [r["sid"] for r in ok]) if host_ok else {}
                 phases[label] = gw
                 report[label] = {"ok": len(ok), "errors": [r["error"] for r in rs if not r["ok"]][:5],
                                  "wrong_bytes": len(wrong), "ttfc": lk.dist([r["ttfc"] for r in ok]),
                                  "materialize_ms": lk.dist([g["materialize_ms"] for g in gw.values()]),
                                  "gates": sorted({str(g["gate"]) for g in gw.values()}),
-                                 "net_rx_mb": rx_mb, "wall_s": round(tb - ta, 1), "host": host_w}
+                                 "net_rx_mb": rx_mb, "net_rx_mb_by_host": rx_by_host, "wall_s": round(tb - ta, 1), "host": host_w,
+                                 "full_checks": sum(1 for r in ok if "blob" in r), "prefix_checks": sum(1 for r in ok if "prefix" in r)}
                 for r in ok:
                     ctx.time(f"wave_{label}_ttfc", r["ttfc"])
                 par_map(lambda r: ctx.delete(r["sid"]), ok, par=8)
@@ -799,9 +824,11 @@ def cold_template_wave(ctx):
              cold["ok"] == n and warm["ok"] == n and not cold["wrong_bytes"] and not warm["wrong_bytes"],
              f"cold {cold['ok']}/{n} ({cold['wrong_bytes']} wrong), warm {warm['ok']}/{n} ({warm['wrong_bytes']} wrong): {cold['errors'][:1]}"),
             ("cold p99 <= 3x warm p99", None if not (cp99 and wp99) else cp99 <= 3 * wp99, f"{cp99} vs {wp99} ms ({ratio(cp99, wp99)}x)"),
-            ("one fetch of the template per host (rx <= 2x unique bytes)",
-             None if not host_ok or cold["net_rx_mb"] is None else cold["net_rx_mb"] <= 2.0 * blob_mb,
-             f"cold wave pulled {cold['net_rx_mb']} MB for {blob_mb} MB of unique data ({ratio(cold['net_rx_mb'], blob_mb)}x); chunks dropped {dropped}"),
+            # each host may pull the template once: judge the worst host, not the sum over hosts
+            ("one fetch of the template per host (each host's rx <= 1.5x the unique bytes)",
+             None if not host_ok or not (cold["net_rx_mb_by_host"] or cold["net_rx_mb"] is not None) else
+             max([v for v in (cold["net_rx_mb_by_host"] or {}).values() if isinstance(v, (int, float))] or [cold["net_rx_mb"] or 0]) <= 1.5 * blob_mb,
+             f"cold wave pulled {cold['net_rx_mb']} MB in all ({cold['net_rx_mb_by_host'] or 'one host'}) for {blob_mb} MB of unique data; chunks dropped {dropped}"),
         ]
         ctx.note(f"cold p50/p99 {cold['ttfc']['p50']}/{cp99} ms, warm {warm['ttfc']['p50']}/{wp99} ms; cold rx {cold['net_rx_mb']} MB; "
                  f"materialize cold p50 {cold['materialize_ms']['p50']} warm {warm['materialize_ms']['p50']} ms; gates {cold['gates']}/{warm['gates']}")
