@@ -51,7 +51,8 @@ TPL = os.environ.get("GIGA_LOAD_TEMPLATE", "pt-base")
 SMALL = (1, 1024, 10)
 WRITE_RATE_DOC, WRITE_BURST_DOC = 20, 60          # OPS.md: PT_ORG_MUT_RATE / PT_ORG_MUT_BURST
 SPAWN_ORG_RATE_DOC, SPAWN_ORG_BURST_DOC = 20, 100  # config.ts: limits.spawn_org_rate_per_s / _burst
-EXEC_GUARD_DOC = (50, 100)                         # sandboxes.ts execFlood: per sandbox, 50/s, 100 burst
+EXEC_GUARD_DOC = (50, 100)                         # OPS.md PT_SBX_RPC_RATE / _BURST: per-sandbox guest RPC (exec, /processes)
+PROC_IO_DOC = (200, 400)                           # OPS.md PT_ORG_PROC_IO_RATE / _BURST: per-org stdin/resize/signal (#1657)
 
 
 # ----------------------------------------------------------------------------- guards, clients
@@ -291,7 +292,10 @@ def _admitted_rate(rows, t_from, t_to):
 def rate_limits(ctx):
     """L19: the per-org write limit's burst and sustained rate against OPS.md (±10%), every 429's
     code and Retry-After, recovery within Retry-After + 1 s, another org untouched; which limiter
-    answers an exec flood on one box; and (GIGA_LOAD_SPAWN=1, admin) the per-org spawn bucket
+    answers an exec flood on one box; process I/O (stdin) drawing from its own org budget, not the
+    mutation one (#1657): stdin at 2x the mutation rate never shed, mutations beside it untouched, a
+    one-box stdin flood answered by the per-sandbox guard at its documented rate, and (large targets)
+    the org process-I/O ceiling reachable; and (GIGA_LOAD_SPAWN=1, admin) the per-org spawn bucket
     and in-flight cap at their config defaults."""
     orgs, large = guard(ctx, 5)
     flood, other = pick(orgs, 1), orgs[2] if len(orgs) > 2 else orgs[0]
@@ -427,6 +431,93 @@ def rate_limits(ctx):
                 bad.append(f"exec-flood 429s without the documented shape: {ebroken}")
             ex_org.delete(sid)
             ex_org.sandboxes.remove(sid)
+
+            # 6b. process I/O has its own org budget (writeLimit.ts, #1657). On prod, 170,860 of a
+            # week's 171,989 refusals were stdin keystrokes charged to the 20/s mutation budget.
+            io_org = pick(orgs, 3)
+            time.sleep(4)
+            boxes = [make_box(io_org, tag="l19-stdin")]
+            hs = {boxes[0]: _proc(io_org, boxes[0], {"cmd": ["sh", "-c", "cat > /dev/null"]})}
+
+            def stdin_on(sid):
+                def op(i, intended):
+                    r = hreq(io_org, "POST", f"/v1/sandboxes/{sid}/processes/{hs[sid]}/stdin", {"data": "x\n"}, timeout=30)
+                    row = {"op": "stdin", "code": r.code, "shed": r.code in (429, 503), "ok": r.code == 200}
+                    if r.code == 429:
+                        row["contract"] = contract_429(r)
+                        b = r.body if isinstance(r.body, dict) else {}
+                        row["bucket"] = b.get("bucket") or ("org_mutation" if "write requests" in str(b.get("error")) else str(b.get("error"))[:40])
+                    return row
+                return op
+
+            def buckets(rows):
+                out = {}
+                for r in rows:
+                    if r.get("shed"):
+                        out[r.get("bucket")] = out.get(r.get("bucket"), 0) + 1
+                return out
+
+            # (a) stdin at 2x the mutation rate on one box, mutations at 5/s beside it
+            mut = {}
+            th2 = threading.Thread(target=lambda: mut.__setitem__("rows", lk.OpenLoop(5, 12, _delete_nope(io_org), seed=7).run()))
+            th2.start()
+            srows = lk.OpenLoop(2 * rate_doc, 12, stdin_on(boxes[0]), seed=6).run()
+            th2.join()
+            m_s = lk.summarize(mut["rows"], warmup_s=1)["ops"].get("write", {})
+            s_b = buckets(srows)
+            notes["stdin_io"] = {"offered_per_s": 2 * rate_doc, "sheds": sum(s_b.values()), "of": len(srows), "refused_by": s_b,
+                                 "mutations_beside_sheds": m_s.get("shed_n"), "mutations_beside_errors": m_s.get("error_n")}
+            if s_b:
+                bad.append(f"stdin at {2 * rate_doc}/s on one box was shed {sum(s_b.values())}x by {s_b}: "
+                           f"process I/O must not draw from the org mutation budget")
+            if m_s.get("shed_n"):
+                bad.append(f"mutations at 5/s beside a stdin stream were shed {m_s.get('shed_n')}x: the budgets must be separate")
+
+            # (b) a one-box stdin flood: the per-sandbox guard answers, at its documented rate
+            time.sleep(3)
+            frows = lk.OpenLoop(3 * EXEC_GUARD_DOC[0], 10, stdin_on(boxes[0]), seed=8).run()
+            f0 = min(r["intended"] for r in frows)
+            late_ok = sum(1 for r in frows if r.get("ok") and r["intended"] >= f0 + 4) / 6.0
+            f_b = buckets(frows)
+            f_broken = sorted({r["contract"] for r in frows if r.get("contract")})
+            notes["stdin_flood"] = {"offered_per_s": 3 * EXEC_GUARD_DOC[0], "admitted_per_s_late": round(late_ok, 1),
+                                    "documented": EXEC_GUARD_DOC, "refused_by": f_b, "contract_broken": f_broken}
+            if not f_b:
+                bad.append(f"a one-box stdin flood at {3 * EXEC_GUARD_DOC[0]}/s was never refused: the per-sandbox guard is unreachable")
+            elif set(f_b) != {"sandbox_rpc"}:
+                bad.append(f"a one-box stdin flood was refused by {f_b}; only the per-sandbox guard (sandbox_rpc) may answer it")
+            elif abs(late_ok - EXEC_GUARD_DOC[0]) > 0.15 * EXEC_GUARD_DOC[0]:
+                bad.append(f"the per-sandbox guard admitted {late_ok:.1f}/s under a stdin flood, documented {EXEC_GUARD_DOC[0]}/s (±15%)")
+            if f_broken:
+                bad.append(f"stdin-flood 429s without the documented shape: {f_broken}")
+
+            # (c) large targets: 6 boxes x 45/s (each under its own guard) exceed the org process-I/O ceiling
+            if large:
+                time.sleep(3)
+                for _ in range(5):
+                    b2 = make_box(io_org, tag="l19-stdin")
+                    hs[b2] = _proc(io_org, b2, {"cmd": ["sh", "-c", "cat > /dev/null"]})
+                    boxes.append(b2)
+                per = {}
+                ths = [threading.Thread(target=lambda b=b, k=k: per.__setitem__(b, lk.OpenLoop(45, 10, stdin_on(b), seed=20 + k).run()))
+                       for k, b in enumerate(boxes)]
+                for t in ths:
+                    t.start()
+                for t in ths:
+                    t.join()
+                allr = [r for rows in per.values() for r in rows]
+                a0 = min(r["intended"] for r in allr)
+                org_late = sum(1 for r in allr if r.get("ok") and r["intended"] >= a0 + 4) / 6.0
+                c_b = buckets(allr)
+                notes["proc_io_ceiling"] = {"offered_per_s": 45 * len(boxes), "admitted_per_s_late": round(org_late, 1),
+                                            "documented": PROC_IO_DOC, "refused_by": c_b}
+                if "org_proc_io" not in c_b:
+                    bad.append(f"{len(boxes)} boxes x 45/s stdin was never refused by the org process-I/O ceiling (refused_by {c_b})")
+                elif abs(org_late - PROC_IO_DOC[0]) > 0.15 * PROC_IO_DOC[0]:
+                    bad.append(f"the org process-I/O ceiling admitted {org_late:.1f}/s, documented {PROC_IO_DOC[0]}/s (±15%)")
+            for b in boxes:
+                io_org.delete(b)
+                io_org.sandboxes.remove(b)
 
             # 7. spawn bucket + in-flight cap at their defaults (bench raises both to 1000)
             if os.environ.get("GIGA_LOAD_SPAWN") == "1" and admin_token(ctx):
