@@ -158,7 +158,7 @@ func preflushGuestForStopWith(dirty func() (int64, error), startSync func() <-ch
 		return stopPreflush{Outcome: "skipped", DirtyBefore: before, DirtyAfter: before, Elapsed: now().Sub(t0)}
 	}
 	done := startSync()
-	last, lastProgress := before, now()
+	last, lastProgress, misses := before, now(), 0
 	for {
 		select {
 		case <-done:
@@ -171,12 +171,19 @@ func preflushGuestForStopWith(dirty func() (int64, error), startSync func() <-ch
 		}
 		sleep(stopPreflushPoll)
 		cur, derr := dirty()
-		if derr == nil {
-			if last-cur >= stopPreflushProgress {
-				lastProgress = now()
+		if derr != nil {
+			// One slow read is the CPU-saturated host this exists for: no verdict on it. Two in a
+			// row is an agent that stopped answering; the freeze decides that guest.
+			if misses++; misses >= 2 {
+				return stopPreflush{Outcome: "unreadable", DirtyBefore: before, DirtyAfter: last, Elapsed: now().Sub(t0)}
 			}
-			last = cur
+			continue
 		}
+		misses = 0
+		if last-cur >= stopPreflushProgress {
+			lastProgress = now()
+		}
+		last = cur
 		if now().Sub(lastProgress) >= stopPreflushStall {
 			return stopPreflush{Outcome: "stalled", DirtyBefore: before, DirtyAfter: last, Elapsed: now().Sub(t0)}
 		}
@@ -185,7 +192,7 @@ func preflushGuestForStopWith(dirty func() (int64, error), startSync func() <-ch
 
 // guestDirtyBytes reads Dirty+Writeback from the guest's /proc/meminfo.
 func guestDirtyBytes(sandboxID string) (int64, error) {
-	res, err := guestExec(sandboxID, []string{"sh", "-c", "awk '/^(Dirty|Writeback):/{s+=$2} END{print s+0}' /proc/meminfo"}, 3*time.Second)
+	res, err := guestExec(sandboxID, []string{"sh", "-c", "awk '/^(Dirty|Writeback):/{s+=$2} END{print s+0}' /proc/meminfo"}, 5*time.Second)
 	if err != nil {
 		return 0, err
 	}
