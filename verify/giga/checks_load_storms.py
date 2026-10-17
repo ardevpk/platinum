@@ -174,7 +174,7 @@ def published(ctx, sids, since, timeout=600):
     end = time.time() + timeout
     pat = re.compile(r"sandbox (sbx_\w+) (snap → S3 elapsed=(\d+)ms|snap→S3 failed)")
     while time.time() < end and want - set(done) - failed:
-        out = lk.host_run(ctx, f"sudo -n journalctl -u platinum-host-agent --since '{since}' --no-pager -o short-iso-precise "
+        out = lk.host_run_all(ctx, f"sudo -n journalctl -u platinum-host-agent --since '{since}' --no-pager -o short-iso-precise "
                                f"| grep -E 'snap → S3 elapsed=|snap→S3 failed'", timeout=120)
         for line in out.splitlines():
             m = pat.search(line)
@@ -194,7 +194,7 @@ def evict(ctx, sids):
     if not sids:
         return
     paths = " ".join(f"{VMS}/{s}/stop-snap /var/platinum/data/snap-upload/{s}" for s in sids)
-    lk.host_run(ctx, f"sudo -n rm -rf {paths}", timeout=120)
+    lk.host_run_all(ctx, f"sudo -n rm -rf {paths}", timeout=120)
     time.sleep(1.0)
 
 
@@ -202,8 +202,8 @@ def resume_events(ctx, since, sids):
     """The host's [resume-timing] v2 events for these boxes: {sid: {resume_*, fetch_*}}."""
     if not since:
         return {}
-    out = lk.host_run(ctx, f"sudo -n journalctl -u platinum-host-agent --since '{since}' --no-pager -o cat "
-                           f"| grep -F '[resume-timing]'", timeout=120)
+    out = lk.host_run_all(ctx, f"sudo -n journalctl -u platinum-host-agent --since '{since}' --no-pager -o cat "
+                               f"| grep -F '[resume-timing]'", timeout=120)
     want, ev = set(sids), {}
     for line in out.splitlines():
         try:
@@ -227,8 +227,12 @@ def resume_events(ctx, since, sids):
 
 
 def host_df_used(ctx):
-    out = lk.host_run(ctx, "sudo -n df -B1 --output=used,size /var/platinum/data | tail -1", timeout=30).split()
-    return (int(out[0]), int(out[1])) if len(out) == 2 and out[0].isdigit() else (None, None)
+    """Data-disk used / size bytes, summed over every host of the target."""
+    out = lk.host_run_all(ctx, "sudo -n df -B1 --output=used,size /var/platinum/data | tail -1", timeout=30).split()
+    nums = [int(x) for x in out if x.isdigit()]
+    if len(nums) < 2 or len(nums) % 2:
+        return None, None
+    return sum(nums[0::2]), sum(nums[1::2])
 
 
 def ratio(a, b):
@@ -273,7 +277,7 @@ def resume_storm(ctx):
     remote (published + evicted, prod's 88% case) and a 50/50 mix. 0 state losses, remote
     p99 within 3x the solo remote resume, nothing left mid-transition after 120 s."""
     host_ok = lane_only(ctx)
-    n = int(lk.scale(ctx, "resume_boxes", 24, 60))
+    n = int(lk.scale(ctx, "resume_boxes", 24, 36))  # lane: 40 vCPU / 83 GB allocatable
     mb = int(lk.scale(ctx, "resume_dirty_mb", 256, 256))
     spread_s = float(lk.scale(ctx, "resume_spread_s", 5.0, 5.0))
     variants = [v for v in os.environ.get("GIGA_LOAD_RESUME_VARIANTS", "local,remote,mix").split(",") if v]
@@ -426,7 +430,7 @@ def stop_storm(ctx):
     snapshot published within 5 min, the data disk under its guard, the victim's exec p99
     within 3x and create TTFC within 2x of solo, and every box resumes as the same machine."""
     host_ok = lane_only(ctx)
-    m = int(lk.scale(ctx, "stop_boxes", 20, 60))
+    m = int(lk.scale(ctx, "stop_boxes", 20, 32))  # lane: 32 x 1c/2GB + victim fits 40 vCPU / 83 GB
     mb = int(lk.scale(ctx, "stop_dirty_mb", 512, 512))
     if not host_ok:
         m = min(m, 3)
@@ -520,11 +524,11 @@ def fork_storm(ctx):
     child has the parent's bytes, siblings don't see each other, per-child host disk <= 10% of
     the parent's, child p99 at 20 <= 3x a single fork, the parent keeps answering."""
     host_ok = lane_only(ctx)
-    levels = [int(x) for x in lk.scale(ctx, "fork_levels", [5, 10, 20], [5, 10, 20, 40])]
-    ws_mb = int(lk.scale(ctx, "fork_ws_mb", 512, 1024))
+    levels = [int(x) for x in lk.scale(ctx, "fork_levels", [5, 10, 20], [5, 10, 20, 36])]  # lane: 37 x 1c/2GB
+    ws_mb = int(lk.scale(ctx, "fork_ws_mb", 512, 768))
     if not host_ok:
         levels = [min(levels[0], 3)]
-    shape = shape_of(ctx, (1, 2048, 20)) if not ctx.t.meta.get("load_scale") == "large" else (2, 4096, 20)
+    shape = shape_of(ctx, (1, 2048, 20))
     rules, report = [], {"levels": levels, "working_set_mb": ws_mb}
     with lk.Telemetry(ctx, lk.load_dir(ctx, "fork_storm")) as tm:
         parent = make_boxes(ctx, 1, shape, what="fork parent")[0]
@@ -625,7 +629,7 @@ def _wave(ctx, name, n, shape):
 
 def _gate_waits(ctx, since, sids):
     """materialize ms and the hot-template gate outcome per create, from the host's [perf] lines."""
-    out = lk.host_run(ctx, f"sudo -n journalctl -u platinum-host-agent --since '{since}' --no-pager -o cat | grep -F '[perf]'", timeout=120)
+    out = lk.host_run_all(ctx, f"sudo -n journalctl -u platinum-host-agent --since '{since}' --no-pager -o cat | grep -F '[perf]'", timeout=120)
     want, rows = set(sids), {}
     for line in out.splitlines():
         m = re.search(r"\[perf\] (sbx_\w+) materialize=(\d+)ms \(([^)]*)\)", line)
@@ -642,7 +646,7 @@ def cold_template_wave(ctx):
     bytes, and the host pulls the template's bytes once (NIC rx ~ 1x the unique size), not
     once per create."""
     host_ok = lane_only(ctx)
-    n = int(lk.scale(ctx, "wave_creates", 16, 32))
+    n = int(lk.scale(ctx, "wave_creates", 16, 32))  # lane: 32 x 1c fits 40 vCPU
     blob_mb = int(lk.scale(ctx, "wave_blob_mb", 2048, 2048))
     if not host_ok:
         n, blob_mb = min(n, 3), 64
@@ -651,7 +655,7 @@ def cold_template_wave(ctx):
     rules, report = [], {"creates": n, "blob_mb": blob_mb}
     marker = f"/tmp/giga-cold-{ctx.run_id}"
     if host_ok:
-        lk.host_run(ctx, f"touch {marker}", timeout=30)
+        lk.host_run_all(ctx, f"touch {marker}", timeout=30)
     steps = [{"op": "run", "cmd": f"head -c {blob_mb}M /dev/urandom > /opt/giga-blob && sha256sum /opt/giga-blob | cut -c1-16 > /opt/giga-blob.sha"}]
     t0 = clock()
     code, b, _ = ctx.req("POST", "/v1/templates/from-spec", {"name": name, "base_image": "debian:12-slim", "steps": steps,
@@ -681,11 +685,11 @@ def cold_template_wave(ctx):
             dropped = None
             if host_ok:
                 time.sleep(15)  # deletes settle; nothing may hold the template's rootfs open
-                out = lk.host_run(ctx, (
+                out = lk.host_run_all(ctx, (
                     f"sudo -n sh -c 'n=0; for d in {TEMPLATES}/*{name}*; do [ -d \"$d\" ] || continue; "
                     f"rm -f \"$d\"/rootfs.ext4 \"$d\"/rootfs.ext4.*; done; "
                     f"find {CHUNKS} -type f -newer {marker} | while read f; do rm -f \"$f\"; n=$((n+1)); echo x; done | wc -l'"), timeout=300)
-                dropped = out.strip()
+                dropped = sum(int(x) for x in out.split() if x.isdigit())
                 report["chunks_dropped"] = dropped
             phases = {}
             for label in ("cold", "warm"):
@@ -696,8 +700,7 @@ def cold_template_wave(ctx):
                 ok = [r for r in rs if r["ok"]]
                 wrong = [r for r in ok if r["blob"] != want_sha]
                 host_w = tm.window(ta, tb).get("host", {})
-                rx = [s for s in tm.samples if s.get("src") == "host" and ta <= s["t"] <= tb and "net_rx_total_mb" in s]
-                rx_mb = round(rx[-1]["net_rx_total_mb"] - rx[0]["net_rx_total_mb"], 1) if len(rx) >= 2 else None
+                rx_mb = host_w.get("net_rx_delta_mb")  # summed per host by Telemetry
                 gw = _gate_waits(ctx, since, [r["sid"] for r in ok]) if host_ok else {}
                 phases[label] = gw
                 report[label] = {"ok": len(ok), "errors": [r["error"] for r in rs if not r["ok"]][:5],
@@ -732,6 +735,6 @@ def cold_template_wave(ctx):
                 break
             time.sleep(5)
         if host_ok:
-            lk.host_run(ctx, f"rm -f {marker}", timeout=30)
+            lk.host_run_all(ctx, f"rm -f {marker}", timeout=30)
     ctx.metric("cold_template_wave", report)
     verdict(ctx, rules)
