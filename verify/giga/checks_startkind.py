@@ -232,8 +232,8 @@ def evict_local_stopsnap(ctx, sid, since, timeout=300):
     end = time.time() + timeout
     while time.time() < end:
         out = host(ctx, f"sudo -n journalctl -u platinum-host-agent --since '{since}' --no-pager -o cat | "
-                        f"grep -E 'sandbox {sid} (snap → S3 elapsed=|snap→S3 failed)' | tail -1")
-        if "snap → S3 elapsed=" in out:
+                        f"grep -E 'sandbox {sid} (snap → S3 elapsed=|snap→S3 failed|snap→S3 partial)' | tail -1")
+        if ("snap → S3 elapsed=" in out and " mem=0B" not in out):
             import loadmix
             if loadmix.refs_acked(ctx, sid) != "ok":   # uploaded, but the CP never got the refs
                 return False
