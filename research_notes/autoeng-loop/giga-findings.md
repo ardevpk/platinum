@@ -1528,3 +1528,15 @@ Platform bugs are the three sections above: #1695, #1696 and #1705.
   - compat.daytona_preview_token: the twin's edge proxy dates from 10-14, before #1635.
   - compat.e2b_envd_domain: there is no E2B domain on the bench.
 - **template.deep.from_build_context, template.deep.from_patch_new_template_source_untouched:** PLATFORM, #1696. They stay failing until the fix is on the bench CP.
+
+### Results after the triage (2026-10-18 17:00 UTC)
+- **Dev: 204 pass / 8 fail → 211 / 1.**
+  - Run `20261018T142033-b74a10` (git:55d3bf317351) has #1695 and #1697 deployed.
+  - The 1 failure left, `compat.e2b_envd_domain`, was a probe bug: no access token on envd `/health`. Fixed in #1714 (harness). It passes in `20261018T150837-62547c`, and a forged token gets 401.
+  - The real e2b SDK now passes 10/10 rows with envd over `e2b.sbx-dev.platinum.dev`.
+  - A forced run at 15:25, `20261018T152513-75d6e8`, failed 6 start-kind checks with capacity 503s. Two hosts were full on paper and the big host was excluded (cpu_saturated / disk_commitment_limit) under another org's load. All 6 pass alone in `20261018T164239-b1139d`.
+  - `startkind.unarchive` passed that time with `unarchive_ttfc` = 78 s. That is #1705's stall again, now inside the start.
+- **bench: 184 / 30 → 207 / 10 after the CP move (`20261018T134916-4f55f4`) → 209 / 2 with #1713 (`20261018T165634-448aec`).**
+  - The two SDK checks pass on pt-base.
+  - Six checks skip as n/a.
+  - The 2 still failing are `template.deep.from_build_context` and `template.deep.from_patch_new_template_source_untouched`. They are #1696, which is merged to main but not yet in prod, so the bench CP does not have it.
