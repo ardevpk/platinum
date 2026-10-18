@@ -58,3 +58,12 @@ Eval and bench meanwhile: the load plans run on the twin and the lane, and the D
 - #1605 (CH 0005 seccomp) is in this build: merged by the other session after its proof. Dev CH round passed (3 hosts × 8 local + 6 remote, 0 SIGSYS), and the prod CH fleet roll showed 0 SIGSYS / 0 VM deaths.
 - The train 3 48 h re-measure is superseded: .122 no longer runs e4ebc8cd8.
 - Gate at **2026-10-19 06:14 UTC**: fetch/warm/restore/create DiD with `--exclude '2026-10-18 01:53,2026-10-18 04:28'` (ship.py adds it), plus canary_counts on all hosts.
+
+## 2026-10-18 ~14:30 UTC: train 4 canary superseded by an urgent prod CP fix
+- Another session promoted `f16ca051e` to prod (CP deploy only, no host roll). One org's stdin flood wrote an audit row per keystroke: 199.8 rows/s, 96% of all audit writes. The prod DB went I/O-bound, and every org saw 503s, 60–70 s creates and 502s.
+- Effect: the prod head moves past `62b3e0c7e`, so the .122 canary (62b3e0c, since 06:12) can no longer be full-rolled; deploy-hosts rolls only a ref's head.
+- Plan, once that session confirms prod is green:
+  1. Queue `release-prod-f16ca05` at priority -1.
+  2. If it rates WIN or NEUTRAL with 0 gates, canary .122 with f16ca051e.
+  3. Measure 24 h, excluding the CVE CH window. Then do the full roll under the same gate.
+- The CP deploy also brings #1690, #1694 (migration 0142), #1695, #1696, #1699 (flag off) and #1702 to prod. Measure each read-only, 24 h before vs after.
