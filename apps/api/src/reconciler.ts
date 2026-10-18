@@ -47,6 +47,7 @@ import { poolPlacementForSandbox } from './hostPools';
 import { guestKernelCompatible } from './guestKernel';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
+import { settleBuild } from './buildPlacement';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
 import { claimAndEnqueueSandboxArchive } from './sandboxArchiveAdmission';
 import {
@@ -5607,6 +5608,8 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
       // POST-COMMIT WAKE: the enqueue above runs inside the transaction, so
       // enqueueHostCommand stays silent (row invisible until COMMIT). Signal here.
       wakeHost(host.id);
+      // Committed: the pick's placement reservation can stop counting (buildPlacement.ts).
+      settleBuild(host.id);
       const attempt = attemptsSoFar + 1;
       recordHostEvent({
         hostId: host.id,
