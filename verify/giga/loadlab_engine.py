@@ -1100,6 +1100,15 @@ class Run:
 
     # ---- summary
     def _summary(self, cc, base, cont_reps, gstats, leaked, tm):
+        # A generator that did not run (setup or a round skipped) leaves the victims graded under a
+        # lighter load than asked for: say so, or a ✓ reads as a pass under that load.
+        for gid, st in (gstats or {}).items():
+            if isinstance(st, dict) and st.get("skipped"):
+                n = st.get("rounds") or 0
+                how = "never ran" if not n else f"stopped after {n} round(s)"
+                msg = f"generator {gid} {how}: {str(st['skipped'])[:160]} — grades are not under the load asked for"
+                if msg not in self.suspect:
+                    self.suspect.append(msg)
         grades, why, rep_grades = {}, {}, {}
         for r in self.spec["workflows"]:
             reps = cont_reps.get(r) or self.ep_reps.get(r) or []
