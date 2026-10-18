@@ -270,10 +270,15 @@ def daytona_ts_sdk(ctx):
     create, exec, codeRun, sessions, fs incl. move/upload/permissions, preview link, autostop,
     metrics, network, fork, archive and every documented GAP answering 501. Any FAIL row fails."""
     _need_bun_pkg("@daytona/sdk")
-    src = os.path.join(HERE, "..", "compat", "daytona_ts.mjs")
+    # The repo's copy wins over whatever sits in SDK_DIR: verify/compat next to verify/giga in a
+    # checkout, or compat/ inside the deployed /opt/giga (giga-sync.sh ships it there). Before
+    # that, the bench CP ran a hand-copied 2026-10-16 harness and no daytona_ts.mjs fix reached it.
+    src = next((p for p in (os.path.join(HERE, "compat", "daytona_ts.mjs"), os.path.join(HERE, "..", "compat", "daytona_ts.mjs"))
+                if os.path.exists(p)), None)
     dst = os.path.join(SDK_DIR, "daytona_ts.mjs")
-    if os.path.exists(src):
+    if src:
         shutil.copyfile(src, dst)
+        ctx.metric("daytona_ts_harness", hashlib.sha256(open(src, "rb").read()).hexdigest()[:12])
     if not os.path.exists(dst):
         raise Skip(f"no daytona_ts.mjs in {SDK_DIR} or verify/compat")
     t0 = clock()
