@@ -10,6 +10,16 @@
  },
  "items": [
   {
+   "title": "The first sandboxes from a just-built template could fail to start",
+   "users_saw": "Right after building a template, the first creates on the host that built it ended in failed-start with \"rootfs missing (not built here)\".",
+   "size": "Intermittent: hit 2 of 2 first creates in one Dev run; later creates and other hosts were fine",
+   "status": "shipping",
+   "where": "main f69782a9f: a stale freshness check no longer deletes the rootfs another create just published",
+   "prs": [
+    1663
+   ]
+  },
+  {
    "title": "Fast program output was lost in live streams",
    "users_saw": "Following a process's output live (logs, build output) silently skipped data whenever the program wrote faster than ~640 KB/s.",
    "size": "Dev, one stream for 20 s: lost 4.9% at 256 KB/s, 34% at 1 MB/s, 66% at 2 MB/s before → 0 bytes lost at all four rates after (every byte sha-checked)",
