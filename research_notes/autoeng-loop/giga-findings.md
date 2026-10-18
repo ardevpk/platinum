@@ -1132,3 +1132,67 @@ Corrects the two stop-storm entries above, which blamed page-cache writeback.
   - **Side notes:**
     - `ratelimit_would_deny{preauth_default}` counted 27,248 of ~36k reads, all from one source IP.
     - `host_commands` took 102 seq scans of its 29.5k rows (3.0 M tuples) in 180 s, ~0.6/s whatever the mix: a periodic query, worth an index check.
+
+## processes: the SSE stream tops out at ~640 KB/s per process; faster output is dropped (2026-10-17, twin; L7 load.stream_firehose)
+
+- **Check:** `load.stream_firehose`, twin run `20261017T142501-0c...`.
+  - **Setup:** 8 boxes in 8 orgs, two 1 MB/s output streams each, read over `GET /processes/:h/stream`.
+  - **Result:** every stream delivered ~38.5 of 60 MB. The rest was dropped by the guest ring (`dropped` ≈ 21.3 MB per stream, reported in-band, so it is not silent).
+  - **Unaffected:** stdin (409 ordered chunks per box, sha match) and PTY echo (0 missing).
+- **Cause (code, verified):** the SSE loop (`sandboxes.ts`, `/processes/:handle/stream`) reads at most `PROC_STREAM_LIMIT = 64 KiB` per `proc_logs` poll. It then naps `PROC_STREAM_MIN_MS = 100` ms after every poll that produced bytes, including a poll that hit the limit with more data already waiting.
+  - **Ceiling:** 64 KiB / (100 ms + RPC) ≈ 0.6–0.65 MB/s per stream. Measured: 0.64 MB/s.
+  - **Loss:** past that rate the guest's ring (`defaultProcBufBytes = 256 KiB`, `invm-agent procmgr.go:49`) overwrites unread output.
+- **Impact:** a build, test run or training log over ~640 KB/s loses lines in every SSE client (SDK `stream()`, dashboard). Here that was 36% of the bytes at 1 MB/s.
+- **Fix:** when a poll returns `limit` bytes, poll again immediately instead of napping (drain until short), and/or raise the per-poll limit. The guest already caps a read at 4 MiB. A test: an emitter at 2 MB/s for 10 s must arrive byte-exact.
+
+## control plane: the event loop lags 155 ms p99 under 16 concurrent process streams; unrelated reads 2.8x slower (2026-10-17, twin; L7)
+
+- **Same run:**
+  - **Load:** 16 SSE streams (~0.64 MB/s each, ~616 MB total), 8 stdin sinks and 8 PTYs, from 8 orgs.
+  - **Event loop:** `/health` went from p50 1.9 ms idle to p99 156 ms. CP CPU averaged 43% with a 71% peak (one Bun thread).
+  - **Unrelated org:** `GET /v1/sandboxes/:id` p99 rose from 15.1 to 42.7 ms (2.8x).
+- **Why it matters:** the CP serves every tenant from one event loop. The SSE tail moves every streamed byte through the CP: a vsock RPC every 100 ms per stream, JSON-encoded. A handful of chatty processes therefore shows up as latency for everyone.
+- **Next:** profile the SSE path (string conversion and `JSON.stringify` per chunk). Consider binary frames, or proxying the guest stream instead of polling.
+
+## control plane: 200 reads/s slow the write path — expose p99 23 → 66 ms (2026-10-17, twin; L9 load.api_read_saturation)
+
+- **Check:** `load.api_read_saturation`, twin run `20261017T143443-0c8edc`.
+  - **Load:** 200 reads/s open loop (get/list/usage/metrics/capacity) from 10 orgs for 180 s, beside exec+expose at 4/s.
+  - **Reads:** all served, 0 errors, 198.3 ok/s, p99 21–34 ms.
+  - **Writes:** exec p99 15.4 → 28.9 ms, expose p99 23.3 → 66.5 ms (fails 1.5x + 20 ms).
+  - **CP:** CPU mean 52%, max 75%; RSS ~410 MB.
+  - **DB:** not the bottleneck. Active connections max 3, 0 lock waits.
+- **Reading:** single-thread CPU queueing in the CP, not the DB. At 200 req/s the loop is half busy, and a write waits behind reads.
+- **Side observations:**
+  - **Pre-auth:** in log mode it would have denied 27,248 of these requests (`platinum_ratelimit_denied_total{reason="preauth_default"}`). All came from one IP at 200/s against a 50/s per-IP default, so one dashboard host polling at that rate would be throttled once `PT_PREAUTH_MODE=enforce`.
+  - **`host_commands`:** sequentially scanned 102 times in 228 s (29.5k rows, about 3 M tuples). That is a background loop, not the read load. The bench CP runs main of 10-15, before #1601 (reconciler LATERAL); check whether prod still does it.
+
+## limits: the per-org in-flight cap is racy on prod — `limits.spawn_skip_lock_unlimited_orgs=true` removes the lock it depends on (2026-10-18, load lane; L19)
+
+- **Check:** `load.rate_limits`, spawn probe. 40 simultaneous `wait:false` creates from one org whose override is `inflight: 20`, with the org's boxes in `provisioning`/`starting` sampled every 50 ms on the CP's own postgres.
+  - **Load lane (prod code, flag ON):** 40/40 admitted, **peak 40 in flight at once**, 0 refusals (run `20261018T102209-b3f5ad`). Earlier lane runs: 39/40 admitted.
+  - **Twin (bench CP, flag unset → OFF):** exactly 20 admitted and 20 refused with `429 too many starts in flight (20/20)`.
+- **Cause (code, gh/prod):** in `sandboxes.ts`, the inflight gate counts `state IN ('provisioning','starting')` inside the create transaction. That count is race-free only under the per-org `pg_advisory_xact_lock(sbx-spawn:<org>:<region>)`. `shouldSkipSpawnLock()` skips that lock for unlimited-pool orgs when `limits.spawn_skip_lock_unlimited_orgs` is on. The flag's own rationale (config.ts:877–880) lists name, vsock and capacity as backstopped without the lock, but **not** the inflight cap. Unlocked creates all count before any insert commits, so every one passes.
+- **Prod (read-only, 2026-10-18):** `limits.spawn_skip_lock_unlimited_orgs = true`. On prod, the default and enterprise tiers are unlimited-pool, which covers Kortix and the "Company factory" floods. For those orgs the stampede guard (`org_max_inflight`, default 10) does not bound anything.
+- **Fix options:**
+  - Keep the lock whenever the inflight cap is finite.
+  - Or make the inflight admission itself atomic without the lock: a per-org counter row, `UPDATE … SET inflight = inflight + 1 WHERE inflight < cap RETURNING`, decremented on leaving `provisioning`/`starting`.
+  - Turning the flag off restores the cap but brings back the create serialization it was added to remove. That trade is the owner's to make.
+
+## templates: 8 concurrent builds take 3x a solo build while hosts sit at ~30% CPU — builds queue, they don't contend (2026-10-18, load lane; L10)
+
+- **Check:** `load.template_build_storm`, lane runs `20261018T011810` and `…013245`.
+  - **Builds:** solo from-spec build 12.1 s. 8 concurrent builds from 8 orgs: p50 24–27 s, p90 36–38 s, max 42 s (3.0–3.2x, fails ≤2x).
+  - **Hosts during the storm:** CPU mean 29–31%, iowait < 3%.
+  - **Unaffected:** creates from an existing template (p90 810 vs 800 ms, 993 vs 886 ms), and each new template's first create (~1.0 s).
+- **Reading:** the build time distribution steps by ~12 s with low host utilisation, which means build slots, not resource contention. Likely the per-host heavy-op gate or a build concurrency cap. At ~2–3 builds at a time per host, a burst of default-template rebuilds (#1633 guest-contract bump: every org at once) queues for minutes.
+- **Next:** find the cap (host-agent heavy gate / build semaphore) and decide whether it can admit more while hosts are idle.
+
+## lane: host 195.154.103.233 has a kernel worker spinning ~92% CPU, load ~26, with no VM running (2026-10-18)
+
+- `top` on the lane host: `kworker/4:7+events` at 91.7% CPU, 32 h of CPU time, load average 24–26. 0 running sandboxes on the lane.
+- **Effect on giga:** that host reads ~70% busy at idle, so L8 cannot use it as the cool host and lane latency numbers carry its noise. Reboot or diagnose before trusting lane latency comparisons. It could be the same family as the exit_mm zombie VMs (memory `platinum-zombie-vms`).
+
+- **Cause (2026-10-18 10:30 UTC):** a zombie cloud-hypervisor, pid 583218, stuck in D state. This is the known uffd vs async-PF exit_mm hang (memory: platinum-zombie-vms). 8 `pgrep`/`pkill`/`ps` and `needrestart` pile up behind it in D state, also as on prod.
+- **Fix:** rebooted the lane host with the lane lock held, so no plan could start.
+- **Effect:** lane latency comparisons taken while it spun are suspect. This includes L8 victims' start p90 1.37×.
