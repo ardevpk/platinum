@@ -587,5 +587,10 @@
   "gate": "release",
   "noop": true,
   "note": "CI: go test -timeout 18m + go job 25 min (cmd/host-agent -race timed out at the 10 min default under CI load, 3x on 10-18)"
+ },
+ "1738": {
+  "gate": "release",
+  "noop": true,
+  "note": "Load Lab leak fix (eval-only): refused (429) deletes kept on the books, sweep on every end path incl. SIGKILL/startup recovery, multi-org giga sweep, nightly leak guard"
  }
 }

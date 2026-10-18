@@ -1551,3 +1551,7 @@ Platform bugs are the three sections above: #1695, #1696 and #1705.
   - Load Lab creates should carry `metadata.giga_run=<ll id>`;
   - `giga.py sweep` should take a multi-org key list for the lane;
   - LOADLAB.md's 'leave nothing behind' rule needs a nightly assertion: 0 `ll-*` boxes older than their run's end.
+- **Correction (root cause, PR #1738):** the boxes *were* tagged with `metadata.giga_run`, and their names were empty.
+  - **Cause:** under C6's flood their DELETEs drew 429 six times in a row. `aggressors.py:62-68` then dropped them from the books, and the end-of-run sweep (`loadlab_engine.py:1040-1047`) only checked.
+  - **Other exit paths:** an exception mid-run, a stop that outlasted the grace period (SIGKILL), crash or reboot with no startup recovery, and a single-key `giga.py sweep`.
+  - **Proof on the lane:** 0 boxes left in all 12 orgs across a normal run, a SIGKILL plus restart, and a stop with 6 refused deletes.
