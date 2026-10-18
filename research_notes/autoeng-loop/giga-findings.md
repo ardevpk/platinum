@@ -1052,3 +1052,29 @@ The memory-guard verdict asked for after L14 run `20261017T002319-aaedc9`. Read-
 - **Correct parts:** every create had the right bytes (a 64 MB prefix on 32 boxes, the full sha on 4). Each host pulled the template **once** (dedup holds), peaking at 437–467 MB/s.
 - **Slow part:** materializing 2 GB takes 9–13 s, about 2x its raw transfer time. Every create in the wave waits for it (no hot-template gate). The first users after a template publish see 10–16 s creates. Kortix publishes 1,306 templates per 30 days.
 - **Next:** for a template whose org is creating, pre-warm its chunks on candidate hosts at publish time; prod has an idle-template warmer, so check whether it covers new versions. Then measure the materialize pipeline itself: chunk fetch concurrency, and decompress (`PT_CAS_COMPRESS=zstd`) against 99% host CPU in the wave.
+
+## load (lane, root cause): the stop-storm exec stall is TCP RTOs on the policed public uplink, not disk or CPU (2026-10-18)
+
+Corrects the two stop-storm entries above, which blamed page-cache writeback.
+
+- **Signature:** victim exec p99 is 216–220 ms and max 422–430 ms in every unshaped run (5 of 5 on the lane), while p50 barely moves (8 → 9 ms). Linux's minimum RTO is 200 ms; 400 ms is the second one after backoff. The twin's 216.5 / 426 ms is the same.
+- **Mechanism:** about 40 s after the stops, the 20 snapshot pushes pin `.233`'s public egress at exactly **1.04 Gb/s**, with **6.1–6.3%** of segments retransmitted and **80–90 RTOs/s**.
+  - The NIC is 25G and the host's qdisc dropped 0, so an upstream policer (EM-I120E-NVME's public bandwidth) drops above 1 Gb/s.
+  - The lane CP reaches the agent over that same public uplink, so the agent's answers to the CP are dropped too.
+- **Ruled out:**
+  - agent CPU was 1.9–2.0 of 8 cores in the window;
+  - niceing the upload threads (nice 10) gave p99 216.5 vs 218.5 ms with it off, and grew the agent from ~52 to 1,057 threads, so it was dropped;
+  - scheduler and dirty-limit variants moved p99 by noise only;
+  - read await stayed ≤ 0.5 ms on the lane's NVMe.
+- **Fix:** #1687 (merged here) adds an opt-in `cake` shaper just under the cap, `PT_PUBLIC_EGRESS_MBIT`, run as the agent unit's `ExecStartPre`. At 900 Mbit/s, 3 lane runs:
+  - retransmits 0.5–0.6%, RTOs 0;
+  - exec p99 50–56 ms, max 85–93 ms;
+  - guardrail 2.4× / 3.2× / 3.4×, so a residual remains, still being located;
+  - publish p50 +3–16%, with every snapshot well inside 5 min;
+  - stop latency, create TTFC and resume (20/20, 0 state loss) unchanged.
+- **Enable on a bench host:** add `PT_PUBLIC_EGRESS_MBIT=<just under the measured cap>` to `/etc/platinum/host.env`, then restart `platinum-host-agent`. Use 900 on the lane hosts. The twin's ceiling looked like ~2 Gb/s (256 MB/s), so measure it before choosing its value.
+- **Prod:** not set, and probably not needed for exec.
+  - The CP reaches agents over the private network (`172.16.4.2 → :18048`, 0 retransmits), and public egress was measured up to 3.2 Gb/s.
+  - Stop bursts are common: in 7 days, each host had 129–333 episodes of ≥ 5 uploads starting within 10 s (max 14), and ≥ 5 uploads were in flight 23–30% of the time.
+  - Prod's public sockets retransmit about 4% since boot. Whether edge and guest traffic suffers from that is open.
+- **Side finding, fixed separately:** 4 of 5 prod hosts run NVMe `[none]`, so every ionice is a no-op there. #1688 pins `mq-deadline` from bootstrap, host-install and every roll.
