@@ -214,6 +214,7 @@ class Terminal(Continuous):
         self.h = _proc(self.c, self.sid, {"cmd": ["sh", "-c", 'while IFS= read -r l; do echo "E:$l"; done'], "pty": True})
         self.sent, self.got, self.send_err = {}, {}, []
         self.wrote = {}   # n -> when that line's stdin write returned (the typer waits for it)
+        self.shed = {}    # n -> seconds that write spent in 429 back-off before it was accepted
         self.buf = ""
 
         def on_data(t, text):
@@ -232,6 +233,7 @@ class Terminal(Continuous):
         n = 0
         while not self.stop.is_set():
             t = time.time()
+            b0 = getattr(core._tls, "backoff", 0.0)   # Ctx.req adds every 429 back-off it slept here
             code, b, _ = self.c.req("POST", f"/v1/sandboxes/{self.sid}/processes/{self.h}/stdin",
                                     {"data": f"{n}\n"}, timeout=30)
             done = time.time()
@@ -239,6 +241,9 @@ class Terminal(Continuous):
                 if code == 200:
                     self.sent[n] = t
                     self.wrote[n] = done
+                    shed = getattr(core._tls, "backoff", 0.0) - b0
+                    if shed > 0:
+                        self.shed[n] = shed
                 else:
                     self.send_err.append((t, code))
             n += 1
@@ -250,12 +255,16 @@ class Terminal(Continuous):
         2026-10-18 nightly: W5 went 1.4–2.1 s silent ~10 times under the 2× prod mix and nothing
         said whether the write (POST /stdin) or the echo (the SSE stream) had stalled."""
         with self.lock:
-            spans = [(self.sent[n], self.wrote[n]) for n in self.sent if n in self.wrote]
+            spans = [(self.sent[n], self.wrote[n], self.shed.get(n, 0.0)) for n in self.sent if n in self.wrote]
             errs = [e for e in self.follow.errors if ga - 1 <= e[0] <= gb + 1]
-        blocked = sum(max(0.0, min(b, gb) - max(a, ga)) for a, b in spans)
-        slowest = max(((b - a) for a, b in spans if a < gb and b > ga), default=0.0)
+        blocked = sum(max(0.0, min(b, gb) - max(a, ga)) for a, b, _ in spans)
+        inside = [(b - a, sh) for a, b, sh in spans if a < gb and b > ga]
+        slowest, shed = max(inside, default=(0.0, 0.0))
         gap = max(1e-6, gb - ga)
-        if blocked >= 0.5 * gap:
+        if blocked >= 0.5 * gap and shed > 0:
+            leg = (f"the stdin write (POST /processes/:h/stdin) was refused 429 rate_limited and accepted after "
+                   f"{shed:.1f} s of client back-off ({slowest * 1000:.0f} ms in all)")
+        elif blocked >= 0.5 * gap:
             leg = f"the stdin write (POST /processes/:h/stdin) took {slowest * 1000:.0f} ms"
         else:
             leg = (f"the lines were written within {slowest * 1000:.0f} ms but the echo stream "

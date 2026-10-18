@@ -368,6 +368,28 @@ echo "ch=$n zombie_ch=$z load1=$(cut -d' ' -f1 /proc/loadavg) cpus=$(grep -c ^pr
 '''
 
 
+def version_drift(ctx, target):
+    """The lane is meant to run prod's code. Its CP's sourceVersion against prod's public GET /
+    (read-only, unauthenticated: the same document any visitor gets). On 2026-10-18 the lane ran
+    e4ebc8cd8386 while prod ran 62b3e0c7e288: 39 commits, among them #1657 (stdin out of the org's
+    20/s write budget), so every W5 under exec.rtt was ✗ on a 429 prod no longer sends."""
+    if target != "lane":
+        return None
+    import urllib.request as ur
+
+    def ver(url):
+        try:
+            with ur.urlopen(ur.Request(url, headers={"User-Agent": "giga-eval/1"}), timeout=10) as r:
+                return (json.loads(r.read() or b"{}") or {}).get("sourceVersion")
+        except Exception:  # noqa: BLE001 — unknown is not drift
+            return None
+    mine, prod = ver(ctx.t.api.rstrip("/") + "/"), ver("https://api.platinum.dev/")
+    if mine and prod and mine != prod:
+        return (f"the lane CP runs {mine}, prod runs {prod}: the lane is not at prod parity, so a ✗ here "
+                f"may be one prod has already fixed (roll the lane to prod's ref)")
+    return None
+
+
 def host_health(ctx):
     """{host: {ch, zombie_ch, load1, cpus, blocked, uptime_s}} for every host of the target, and the
     reasons a run on them is suspect. A cloud-hypervisor stuck in exit_mm (the uffd release vs KVM
@@ -866,8 +888,12 @@ class Run:
             self.host_access = has_host
             rd.set(host_access=has_host, hosts=hosts,
                    host_note=None if has_host else f"no host access: {target} has no host SSH from the bench CP")
+            drift = version_drift(ctx, target)
             if has_host:
                 self.host_health, self.suspect = host_health(ctx)
+            if drift:
+                self.suspect.append(drift)
+            if has_host or drift:
                 rd.set(host_health=self.host_health, suspect=self.suspect)
                 rd.event("note", host_health=self.host_health, suspect=self.suspect)
             tm = lk.Telemetry(ctx, rd.path("telemetry.jsonl"),
