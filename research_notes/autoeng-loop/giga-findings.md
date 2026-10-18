@@ -1205,6 +1205,20 @@ Corrects the two stop-storm entries above, which blamed page-cache writeback.
   - **Unaffected:** creates from an existing template (p90 810 vs 800 ms, 993 vs 886 ms), and each new template's first create (~1.0 s).
 - **Reading:** the build time distribution steps by ~12 s with low host utilisation, which means build slots, not resource contention. Likely the per-host heavy-op gate or a build concurrency cap. At ~2–3 builds at a time per host, a burst of default-template rebuilds (#1633 guest-contract bump: every org at once) queues for minutes.
 - **Next:** find the cap (host-agent heavy gate / build semaphore) and decide whether it can admit more while hosts are idle.
+- **Root cause (2026-10-18, from lane `host_commands` and the .228 journal):** two limits. Neither was the heavy-op gate.
+  - **One host got the whole burst.** Both storms put 8 of 8 builds on .228; .233 got none. `pickHealthyBuildHost` (apps/api/src/api/templates.ts:164 on main) ordered by `last_heartbeat DESC LIMIT 1`, so a burst inside one ~15 s heartbeat window lands on one host.
+  - **That host runs 2 builds at a time.** `buildGate` (hosts/host-agent/cmd/host-agent/buildio.go:589) is a flat 2 on every host.
+  - **Slot waits:** 0.9 / 8.5 / 16.4 / 24.3 s, in pairs.
+  - **Nothing contended:** each build's `buildActiveMs` stayed 10.0–11.0 s, against 10.0 s solo. The 3x is all queueing: ~8 s in-slot (podman build + bake), then a ~0.8 s boot test and a 1–2 s chunk upload outside the slot.
+  - **Prod, 14 days:** 21 of 872 builds waited > 5 s for a slot (max 226 s), from bursts of 4–6 builds on 1–4 of the 5 general hosts.
+- **Fix:** PR #1698 (ready-for-test; twin rating queued as `build-width-1698`).
+  - **CP:** orders build hosts by live build commands. A per-process reservation makes a simultaneous burst split evenly.
+  - **Host:** derives the width from the host: one slot per 4 CPUs and per 8 GiB, clamped to 2–8. Lane/twin stay at 2; prod general hosts get 8. It drops back to 2 while the disk is under 20% free.
+- **Lane after-equivalent (12:39 UTC):** I ran 4 concurrent builds on one host, which is each host's share once the burst splits. p90 19.2 s vs solo 13.2 s (1.46x), slot waits 0.35 / 0.35 / 7.9 / 7.9 s. The same 8-build burst on current code was p90 76.6 s, again 8/0, with slot waits up to 37.9 s plus two 30 s S3 chunk uploads.
+- **Width probe on one idle 8-CPU lane host** (concurrent podman build + bake):
+  - W=1/2/4/8: 7.4 / 7.5 / 8.3 / 10.7 s in-slot per build;
+  - host 15 / 28 / 51 / 83% busy;
+  - 8 builds at W=8 finish in 10.9 s, against ~30 s through 2 slots.
 
 ## lane: host 195.154.103.233 has a kernel worker spinning ~92% CPU, load ~26, with no VM running (2026-10-18)
 
