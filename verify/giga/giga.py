@@ -367,6 +367,17 @@ def cmd_devwatch(a):
         return 0
     if state.get("sha") == sha and not a.force:
         return 0
+    # A new CP version means a push to main, which also rolls the Dev HOSTS (deploy-hosts runs beside
+    # deploy-cp). Our stop/resume churn during that roll tripped its VM-count gate ("9 -> 0", reported by
+    # the CH-roll session 2026-10-18). Wait until the version has been stable for a quiet period first.
+    quiet = int(os.environ.get("GIGA_DEVWATCH_QUIET_S", "1500"))
+    seen = state.get("pending") or {}
+    if seen.get("sha") != sha:
+        _write_json(a.state, {**state, "pending": {"sha": sha, "first_seen": time.time()}})
+        print(f"{a.target}: {sha} first seen; waiting {quiet}s for its host roll to finish before running")
+        return 0
+    if time.time() - seen.get("first_seen", 0) < quiet and not a.force:
+        return 0
     me = os.path.abspath(__file__)
     log = open(a.log, "a")
     log.write(f"\n==== {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())} {a.target} {state.get('sha')} -> {sha}\n")
