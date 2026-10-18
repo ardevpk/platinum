@@ -778,6 +778,24 @@ guest touched it (`TestCrashReplayWithoutFsync`).
 The host's share of a cross-node change on the runner's ext4 disk went from
 12 / 54 ms (p50 / p99) to 1.6 / 6.2 ms (`TestStreamHostShareLatency`).
 
+**The commit hold.** The tail stayed after the fsync went (cross p99 212–352
+ms; single-entry pushes taking 105–456 ms, one 2.5 s). The cause was the
+commit hold each apply takes so that no commit freezes the replica between a
+copy's record and its rename. A new hold waited for the commit in flight to
+end (vold `HoldFor` locked `commitMu`), and a replica commits about once a
+second: index, block upload and submit, 100–500 ms. A push that landed during
+a commit waited for all of it.
+
+The step only needs a commit that can still freeze to be out of the way. A
+commit past its epoch switch freezes nothing any more. A commit that has not
+reached its switch either waits for the step (`awaitCopySteps`) or, a cadence
+commit, sees the hold and stops. So a stream holder (`StreamHolderPrefix`)
+waits on `switchMu`, which a commit holds only until its switch is done (guest
+thawed). Every other holder (a sync's, a change-log batch's) still waits for
+the whole commit. Each push's `[perf]` line now names its stages: admit,
+lock, gate, hold, stat, write, record, rename, placed, notify, unhold,
+cursor, read.
+
 Rollback: turn the flag off. The pump then holds no connection. A host's
 producers stop at its next poll, or after 90 s with no poll at all. The P2
 path is untouched throughout.
@@ -814,9 +832,22 @@ back to the source like any migration. The rehome runs in this order:
    holds the barrier.
 3. A source replica left with no attachment is released and closes with a
    final commit.
-4. A live target replica is given up to 10 s to apply the source's last
-   change-log rows (`applied_seq`), so the guest reads its own writes when it
-   resumes. After that the move goes on, and the rows still arrive.
+4. A live target replica is given up to 20 s to catch up, so the guest reads
+   its own writes when it resumes. It counts as caught up when the source's
+   rows have stopped arriving for 1.5 s, the barrier commit's own rows are in
+   (a drive-log append trails its commit), and its change-log cursor
+   (`applied_seq`) is at the volume's newest row. A target behind it is sent
+   a logapply of its own: stream pushes do not move the cursor. Its
+   `mounted_commit_id` does not count, because a replica's own merged commit
+   reports head as mounted while its files lack the other side's changes.
+   It must also be settled: at head (`mounted_commit_id` equal to head), with
+   no `volume.sync` or `volume.logapply` of the volume running into it, for
+   300 ms. A target behind head is sent a sync. A sync or logapply that runs
+   after the guest resumes plans against the replica's files before the
+   guest's first write and replaces the file after it. On Development that
+   lost exactly the first append after a move: the writer's events show the
+   write succeed, and the next line went to a copy without it. The barrier's
+   merge moves head, and that sends the target the sync.
 5. Without node share across nodes, the target may open a replica only once
    the source's has closed, so the move waits for that close (up to 30 s).
 
