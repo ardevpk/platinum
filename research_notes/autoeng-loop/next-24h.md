@@ -76,3 +76,7 @@ Eval and bench meanwhile: the load plans run on the twin and the lane, and the D
   - It finishes (~16:55) and the twin is restored. Then `release-prod-<new head>` is queued at priority -1, and the canary uses that.
   - #1716 (invm-agent: /exec closed pipe read ends after its 1 s drain, so a setsid'd child that later wrote stdout was SIGPIPE-killed) should be in that promote if it merges in time; otherwise it rides the next train.
   - The 24 h after-windows for the CP-win measurements from 14:46 now overlap this second CP deploy. Measure each fix against the deploy that first carried it, and note the overlap.
+- **Plan change 16:0x UTC:** the other session promotes exactly `c48504921` (#1712); #1709 had superseded 6fe4feb4d. Prod delta vs f16ca05: #1703, #1707, #1711, #1712. No migration, no vol code.
+  - `hosts/` is identical f16ca05..c48504921; only infra/egress-shape (inert without the env) differs.
+  - So `release-prod-f16ca05` gates a .122 canary of `c48504921`.
+  - #1716 (invm-agent) is merged (8e7d001d) for the next train.
