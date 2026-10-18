@@ -322,7 +322,12 @@ Each scenario lists:
   - **The "28 s hang" may be a harness artifact.** `load.noisy_neighbour`'s create loop itself retries a 503 ten times (0.5 → 4.5 s back-off, about 22.5 s plus request time). The twin run of L8 times the platform's own first refusal and settles it.
 - **Results:**
   - Dev small, 2026-10-16: 1 victim journey, 2 × 2 vCPU flooder. No refusals and 0 errors. Create p90 1,422 vs 753 ms is one sample per step, so the small version now runs 2 rounds. Flooder org: 25.6 ok/s, 34 sheds.
-  - Twin: queued (`load-cp` plan, behind the release gates).
+  - **Load lane, 2026-10-18 (prod code, 2 × 8-CPU hosts):**
+    - **Runs 1–2:** victims' p90 within 1.0x of baseline on every step, 0 errors, 0 refusals. These ran with the first flood design, which saturated neither host (~50% CPU), so they are not a saturation result.
+    - **Redesign:** managed busy loops, a whole-host flooder and per-host CPU sampling.
+    - **Verify run `20261018T10…`:** the flooder host was at 99.8–100%. Victims' start p90 was 684 vs 498 ms (1.37x, FAIL), with 0 errors and 0 refusals.
+    - **Placement not judged:** the second host (.233) was itself 70–85% busy from a spinning kernel worker (giga-findings "lane: host … kworker").
+  - **Twin:** queued.
 
 **L19 `load.rate_limits`** (built, `checks_load_cp.py`)
 - **Why:** limits are a contract. Every SDK's retry logic depends on their shape.
@@ -366,7 +371,15 @@ Each scenario lists:
 
   - Every 429 carried `code: rate_limited` and `Retry-After` (1–3 s).
   - **The exec guard never answers.** At 70/s on one box, all 564 refusals came from the org write limit (20/s). The per-sandbox exec guard (50/s) is unreachable for an API key while the org limit is 20/s. By the same arithmetic, the per-org spawn bucket (20/s, burst 100) sits behind the write limit (20/s, burst 60).
-  - Twin: queued.
+  - **Twin, 2026-10-17 (`20261017T140531`): PASS**
+    - burst 60.3, sustained 19.95/s, 0 sheds at 0.8x, recovery 0.0 s;
+    - other org p99 9.4 → 18.8 ms, under the 20 ms floor;
+    - exec flood all refused by the org limit;
+    - spawn probe: 40 at once gave 20 admitted and 20 coded 429 "too many starts in flight (20/20)" in ≤ 349 ms.
+  - **Load lane, 2026-10-18, 3 runs:**
+    - **Core write limit:** burst 58.9–59.0, sustained 19.91–19.95/s, recovery ≤ 0.02 s, other org untouched.
+    - **Fails on #1657's process-I/O contract:** not deployed on the lane yet. Stdin is shed by `org_mutation`.
+    - **In-flight cap bypassed:** 39–40 of 40 admitted, and the sampled peak in flight was **40 against a cap of 20**. Prod runs with `limits.spawn_skip_lock_unlimited_orgs=true`, which drops the lock the cap depends on (giga-findings).
 
 **L7 `load.stream_firehose`** (built, `checks_load_cp.py`)
 - **Why:** agents stream: stdin writes, process output streams, PTY. One prod process wrote stdin 3,831 times in 7 days and was shed 937 times.
@@ -400,7 +413,11 @@ Each scenario lists:
     - unrelated GET p99 258 vs 248 ms solo, across the internet.
 
     The first run's absolute /health threshold failed on network latency, not the CP (60 ms idle from the bench to Dev). It is now lag-based.
-  - Twin: queued.
+  - **Twin, 2026-10-17, FAIL (real):**
+    - Each 1 MB/s stream arrived at 38.5 of 60 MB; the rest was `dropped` by the guest ring. The cause is a ~640 KB/s per-stream SSE ceiling: 64 KiB per poll plus a 100 ms nap (fixed on main by #1690).
+    - CP event-loop lag p99 155 ms; unrelated GET p99 15 → 43 ms.
+    - Stdin (409 chunks per box) and PTY were exact.
+  - **Load lane, 2026-10-18, 2 runs, same failure:** 613 MB moved, lag p99 246–326 ms, unrelated GET p99 2.0–2.5x.
 
 **L9 `load.api_read_saturation`** (built, `checks_load_cp.py`)
 - **Why:**
@@ -425,7 +442,12 @@ Each scenario lists:
   - The CP exposes no pool-wait metric, so `db_active` (Telemetry) stands in. DB and admin reads happen only when the runner sits on the target's CP box; a remote target never gets the bench CP's token.
 - **Results:**
   - Dev small, 2026-10-16 (30 reads/s × 60 s): PASS. 0 read errors, 29.97 ok/s, read p99 60–74 ms (internet). Write p99: exec 69 → 75 ms, expose 61 → 92 ms.
-  - Twin: queued.
+  - **Twin, 2026-10-17: FAIL.**
+    - Reads: 198.3 ok/s at 200 offered, 0 errors, p99 21–34 ms.
+    - Writes: exec p99 15 → 29 ms, expose p99 23 → 66.5 ms.
+    - CP CPU mean 52% (one thread). DB active connections max 3, so the DB is not the cause.
+    - Pre-auth would deny 27,248 of these requests in enforce mode (one IP at 200/s).
+  - **Load lane, 2026-10-18, 2 runs: PASS.** Writes: exec 16.6 → 35.0 / 16.8 → 22.1 ms, expose 17.5 → 35.6 / 15.6 → 33.0 ms. Read p99 21–37 ms.
 
 **L10 `load.template_build_storm`** (built, `checks_load_cp.py`)
 - **Why:**
@@ -448,7 +470,10 @@ Each scenario lists:
   - Afterwards, each new template's first and second create are timed, and the box must carry its build step.
 - **Results:**
   - Dev small, 2026-10-16: PASS. Solo build 18.3 s; 2 concurrent builds 24.4 s each (1.33×). Creates during the builds: p90 914 vs 1,355 ms solo. New templates' first create 9.9 s / 1.6 s; second 1.9 / 1.6 s. The 9.9 s first create is cold placement off the build host.
-  - Twin: queued.
+  - **Load lane, 2026-10-18, 2 runs: FAIL (real).**
+    - Solo build 12.1 s; 8 concurrent: p50 24–27 s, p90 36–38 s (3x) while hosts sat at ~30% CPU. Builds queue for slots, they don't contend.
+    - Creates from existing templates unaffected (p90 810 vs 800, 993 vs 886 ms). Each new template's first create ~1.0 s.
+  - **Twin:** queued.
 
 ### D. Resource pressure
 
