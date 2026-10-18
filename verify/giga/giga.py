@@ -67,6 +67,7 @@ def cmd_run(a):
               "ts": time.time(), "host": os.uname().nodename, "sha": a.sha or target_version(target)}
     if a.rerun_of:
         header["rerun_of"] = a.rerun_of
+    target.version = header["sha"] or ""
     if out:
         out.write(json.dumps(header) + "\n")
         out.flush()
@@ -503,6 +504,10 @@ def cmd_sweep(a):
         deleted += code in (200, 202, 204, 404)
         print(f"swept {sid} (giga_run {run}, {st}) -> HTTP {code}")
     print(f"{target.name}: {len(found)} giga sandboxes left behind, {deleted} deleted")
+    if not a.run:  # volumes carry no run tag: giga-* names older than any check (>= 2 h)
+        import gutil
+        gone = gutil.sweep_stale_volumes(ctx, older_min=max(a.older_min, gutil.STALE_VOLUME_MIN), once=False)
+        print(f"{target.name}: {len(gone)} stale giga volumes swept" + (f" ({', '.join(gone)})" if gone else ""))
     return 1 if len(found) != deleted else 0
 
 

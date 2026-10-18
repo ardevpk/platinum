@@ -67,6 +67,55 @@ def q(path):
     return urllib.parse.quote(path, safe="/")
 
 
+# ---- volumes: one org-wide count quota shared by every check that makes one ----
+# The org may hold only a few volumes (free tier: 3). Every check that creates a volume holds
+# this lock while its volumes exist, so two checks never split the quota between them
+# (volume.deep.* and isolation.account_resources_cross_org did, in one parallel pass).
+import threading as _threading  # noqa: E402
+
+VOLUME_LOCK = _threading.Lock()
+STALE_VOLUME_MIN = 120  # no giga check holds a volume this long; a run killed mid-check does
+_swept_volumes: set = set()
+
+
+def sweep_stale_volumes(ctx, older_min=STALE_VOLUME_MIN, once=True):
+    """Delete giga-named volumes (giga-*) older than older_min: what a run killed mid-check left
+    behind. One leaked volume took a slot of Dev's 3-volume quota for 16 h and failed both
+    volume.deep.crud_contract_quota_errors and volume.deep.history_tags_restore_fork with 403
+    quota_exceeded (2026-10-17 15:22 → 2026-10-18). Never touches a volume giga did not name, or
+    one younger than any check. Call with VOLUME_LOCK held. Returns the names deleted."""
+    key = (ctx.t.name, ctx.t.key[-6:])
+    if once and key in _swept_volumes:
+        return []
+    _swept_volumes.add(key)
+    code, page, _ = ctx.req("GET", "/v1/volumes?limit=200", timeout=60)
+    gone = []
+    for v in (page or {}).get("volumes") or [] if code == 200 and isinstance(page, dict) else []:
+        name, created = str(v.get("name") or ""), str(v.get("created_at") or "")
+        if not name.startswith("giga-"):
+            continue
+        try:
+            age_min = (time.time() - _iso_ts(created)) / 60
+        except ValueError:
+            continue
+        if age_min < older_min:
+            continue
+        c, _, _ = ctx.req("DELETE", f"/v1/volumes/{v.get('id') or name}?missing_ok=true", timeout=60)
+        if c in (204, 404):
+            gone.append(name)
+            ctx.note(f"swept a stale giga volume {name} ({age_min:.0f} min old)")
+        else:
+            ctx.note(f"stale giga volume {name} ({age_min:.0f} min old) could not be deleted: HTTP {c}")
+    return gone
+
+
+def _iso_ts(s):
+    """'2026-10-17T15:22:43.868Z' -> epoch seconds (UTC)."""
+    import calendar
+    base = s.rstrip("Z").split(".")[0]
+    return calendar.timegm(time.strptime(base, "%Y-%m-%dT%H:%M:%S"))
+
+
 def raw_retry(ctx, method, path, tries=6, **kw):
     """raw(), retrying a 429/503 the way a user's client does (the org write limit says
     "retry shortly"); any other answer is returned as is."""

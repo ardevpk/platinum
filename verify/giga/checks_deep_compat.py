@@ -390,8 +390,11 @@ def daytona_rest_sandbox(ctx):
         if code != 200 or not str(pv.get("url", "")).startswith("https://") or pv.get("sandboxId") != sid or "token" not in pv:
             raise Fail(f"preview-url via {m or '/'} -> HTTP {code}: {str(pv)[:200]}")
         code, tp, _ = ctx.req("GET", f"{m}/sandbox/{sid}/toolbox-proxy-url", timeout=60)
-        if code != 200 or not str(tp.get("url", "")).startswith("https://"):
-            raise Fail(f"toolbox-proxy-url via {m or '/'} -> HTTP {code}: {str(tp)[:200]}")
+        # The proxy URL must be the API the caller reached (scheme included): https on dev/prod,
+        # and the plain-http loopback the bench harness itself calls (it failed on a bare
+        # "https://" test there, 2026-10-17, while answering exactly the caller's origin).
+        if code != 200 or not str(tp.get("url", "")).startswith(ctx.t.api + "/"):
+            raise Fail(f"toolbox-proxy-url via {m or '/'} -> HTTP {code}, wanted a URL under {ctx.t.api}: {str(tp)[:200]}")
         code, v, _ = ctx.req("GET", tp["url"].replace(ctx.t.api, "").rstrip("/") + f"/{sid}/version", timeout=60)
         if code != 200:
             raise Fail(f"the advertised toolbox proxy {tp['url']} does not serve /{{id}}/version: HTTP {code}")

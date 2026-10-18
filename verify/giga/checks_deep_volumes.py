@@ -6,8 +6,9 @@ history, tags, restore and fork by commit and tag; mounts at create and by attac
 read-only from two sandboxes, commit/pull/publish/wait, volume_busy while mounted, data surviving
 stop->start and the sandbox's deletion, sub-path mounts, and two writers merging.
 
-The org may hold only a few volumes (free tier: 3), so the checks here run one at a time (a module
-lock) and delete what they make; names are unique per run.
+The org may hold only a few volumes (free tier: 3), so the checks here run one at a time (the
+gutil.VOLUME_LOCK every volume-making check shares) and delete what they make; names are unique
+per run, and giga volumes a killed run left behind (older than 2 h) are swept first.
 """
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ import gutil as g
 from checks_deep_template import NOPE_SBX, err_ok, raise_bad, rq, shared_template
 from core import Fail, Skip, check, clock
 
-_VOL = threading.Lock()
+_VOL = g.VOLUME_LOCK  # shared with isolation.account_resources_cross_org: one org-wide quota
 MIB = 1024 * 1024
 
 
@@ -32,6 +33,7 @@ class Vols:
 
     def __init__(self, ctx):
         self.ctx, self.names = ctx, []
+        g.sweep_stale_volumes(ctx)  # made under _VOL: a leaked giga volume must not eat the quota
 
     def make(self, tag, **body):
         name = f"giga-{tag}-{uuid.uuid4().hex[:8]}"

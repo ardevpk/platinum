@@ -86,7 +86,24 @@ class Target:
     meta: dict = field(default_factory=dict)  # free-form: region, notes, host ssh for host-side timings
     run_budget: int | None = None             # hard cap per RUN (giga.py run --max-sandboxes); None = none
     run_created: int = 0
+    version: str = ""                         # what GET / said at the start of the run (the run header's sha)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def not_applicable(self, check_id):
+        """Why check_id does not apply to this target, or None. meta.not_applicable maps a check id
+        to {"reason": str, "while_version": "git:<sha12>" (optional), "class": "bench-env" ...}
+        (or a bare reason string). With while_version the entry holds only while GET / reports
+        exactly that version: an environment pinned to old code stops hiding the check the moment
+        it is upgraded, so nothing stays n/a by accident."""
+        ent = (self.meta.get("not_applicable") or {}).get(check_id)
+        if not ent:
+            return None
+        if isinstance(ent, str):
+            ent = {"reason": ent}
+        pinned = ent.get("while_version")
+        if pinned and pinned != self.version:
+            return None
+        return str(ent.get("reason") or "not applicable on this target") + (f" [while {pinned}]" if pinned else "")
 
     def reserve(self, n=1):
         """Count n sandboxes against the run's budget, or refuse (Skip) without creating anything."""
@@ -244,7 +261,10 @@ def run_check(chk: Check, target: Target, run_id: str) -> dict:
     ctx = Ctx(target, run_id)
     t0 = time.time()
     status, detail = "pass", ""
+    na = target.not_applicable(chk.id)
     try:
+        if na:  # recorded like a Skip, so reports never count it as a failure or a pass
+            raise Skip(f"n/a on {target.name}: {na}")
         chk.fn(ctx)
     except Skip as e:
         status, detail = "skip", str(e)
@@ -266,4 +286,5 @@ def run_check(chk: Check, target: Target, run_id: str) -> dict:
             "timings": ctx.timings, "metrics": ctx.metrics, "notes": ctx.notes, "sandboxes": ctx.created,
             "calls": sorted({f"{m} {p} {c}" for m, p, c in ctx.calls}),
             "rate_limited": {"n": ctx.rate_limited[0], "ms": round(ctx.rate_limited[1])},
+            **({"na": True} if na else {}),
             "ts": time.time()}
