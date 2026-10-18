@@ -411,30 +411,36 @@ def account_resources(ctx):
               created_cleanup=lambda new: _delete_both(ctx, kb, f"/v1/sandboxes/{new}"))
         ctx.metric("a_templates_probed", len(probe_tpls))
 
-        vols = []
-        code, va, _ = call(ctx, "GET", "/v1/volumes")
-        if code == 200:
-            vname = f"{TMP}-iso-{ctx.run_id}".lower()[:60]
-            code, vb, _ = call(ctx, "POST", "/v1/volumes", {"name": vname})
-            if code in (200, 201) and isinstance(vb, dict):
-                vref = vb.get("id") or vname
-                undo.add(f"delete volume {vref}", lambda: call(ctx, "DELETE", f"/v1/volumes/{vref}", record=False))
-                vols = [vb]
-            else:
-                ctx.note(f"could not create a volume in A ({code}); probing existing ones")
-                vols = (va or {}).get("volumes", [])
-            code, vlb, _ = call(ctx, "GET", "/v1/volumes", key=kb)
-            ctx.metric("org_b_volumes_enabled", code == 200)
-            if code == 200 and any((v.get("id") or v.get("name")) in json.dumps(vlb) for v in vols):
-                P.sev1.append("org B's volume list shows A's volume")
-        for v in vols[:2]:
-            vid = v.get("id") or v.get("name")
-            for m, p, body in (("GET", f"/v1/volumes/{vid}", None), ("GET", f"/v1/volumes/{vid}/files?path=/", None),
-                               ("GET", f"/v1/volumes/{vid}/files/content?path=/README", None), ("GET", f"/v1/volumes/{vid}/commits", None),
-                               ("PATCH", f"/v1/volumes/{vid}", {"name": "pwned"}), ("POST", f"/v1/volumes/{vid}/fork", {}),
-                               ("PUT", f"/v1/volumes/{vid}/files/content?path=/pwned", None)):
-                P(m, p, body)
-        ctx.metric("a_volumes_probed", min(2, len(vols)))
+        # A's volume exists only while B probes it, under the lock every volume-making check
+        # holds: the org's volume quota (free tier: 3) is shared with volume.deep.*, which ran
+        # in the same parallel pass and got 403 quota_exceeded for a slot held here.
+        with g.VOLUME_LOCK:
+            vols, made = [], None
+            code, va, _ = call(ctx, "GET", "/v1/volumes")
+            if code == 200:
+                vname = f"{TMP}-iso-{ctx.run_id}".lower()[:60]
+                code, vb, _ = call(ctx, "POST", "/v1/volumes", {"name": vname})
+                if code in (200, 201) and isinstance(vb, dict):
+                    made = vb.get("id") or vname
+                    undo.add(f"delete volume {made}", lambda: call(ctx, "DELETE", f"/v1/volumes/{made}?missing_ok=true", record=False))
+                    vols = [vb]
+                else:
+                    ctx.note(f"could not create a volume in A ({code}); probing existing ones")
+                    vols = (va or {}).get("volumes", [])
+                code, vlb, _ = call(ctx, "GET", "/v1/volumes", key=kb)
+                ctx.metric("org_b_volumes_enabled", code == 200)
+                if code == 200 and any((v.get("id") or v.get("name")) in json.dumps(vlb) for v in vols):
+                    P.sev1.append("org B's volume list shows A's volume")
+            for v in vols[:2]:
+                vid = v.get("id") or v.get("name")
+                for m, p, body in (("GET", f"/v1/volumes/{vid}", None), ("GET", f"/v1/volumes/{vid}/files?path=/", None),
+                                   ("GET", f"/v1/volumes/{vid}/files/content?path=/README", None), ("GET", f"/v1/volumes/{vid}/commits", None),
+                                   ("PATCH", f"/v1/volumes/{vid}", {"name": "pwned"}), ("POST", f"/v1/volumes/{vid}/fork", {}),
+                                   ("PUT", f"/v1/volumes/{vid}/files/content?path=/pwned", None)):
+                    P(m, p, body)
+            ctx.metric("a_volumes_probed", min(2, len(vols)))
+            if made:  # give the slot back now, not at the end of the check (the undo stays as a backstop)
+                call(ctx, "DELETE", f"/v1/volumes/{made}?missing_ok=true", record=False)
 
         c, one, _ = call(ctx, "GET", f"/v1/secrets/{sec}")
         if c != 200 or one.get("description") != "giga eval" or one.get("current_gen") != 1:
