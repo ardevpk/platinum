@@ -466,8 +466,15 @@ OBF_C = {1: 1.645, 2: 1.68, 3: 1.71, 4: 1.73}
 
 def interim(card, k, K):
     """Decision after look k of K planned (each look = one more ABBA pair)."""
-    if card.get("verdict") == "INVALID":
+    # A look comes every 2 blocks, so look 1 has seen only "A then B": arm and position are
+    # the same thing there, and whatever the second block gains (a warmer cache) lands on B.
+    # The host-vs-client check voided two unrelated ratings that way on 2026-10-18 (#1673,
+    # #1679: host ~30 ms better on resume, client ~0, at one block per arm). INVALID stops a
+    # rating only once both arms have run in both positions; the final card still decides.
+    if card.get("verdict") == "INVALID" and (k >= 2 or k >= K):
         return {"decision": "STOP_INVALID", "k": k, "K": K}
+    if card.get("verdict") == "INVALID":
+        return {"decision": "CONTINUE", "k": k, "K": K, "invalid_unbalanced": card.get("invalid")}
     if card.get("se") is None or k >= K:
         return {"decision": "CONTINUE" if k < K else "FINAL", "k": k, "K": K}
     z = (-card["log_score"] - math.log(1 / WIN_SCORE)) / card["se"] if card["se"] > 0 else 0.0
