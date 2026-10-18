@@ -257,6 +257,16 @@ def merge_ready(state, dry):
              and str(r.get("next", "")).startswith("merge to main") and "BLOCKED" not in str(r.get("next", ""))]
     busy = any(not p.get("noop") for p in state["pending"])
     merged = 0
+    # Our own eval-sync PRs are eval-only by construction: merge them on green without needing a
+    # ship_track row (a row written only to the local copy was lost to a later sync, 2026-10-18 #1723).
+    syncs = json.loads(run(["gh", "pr", "list", "--state", "open", "--search", "head:eval/sync-", "--json", "number,headRefName"]) or "[]")
+    for sp in syncs:
+        if sp["headRefName"].startswith("eval/sync-") and ci_green(sp["number"]) and merged < MAX_MERGES:
+            sha = squash(sp["number"], dry)
+            log(event="merged" if not dry else "would_merge", pr=sp["number"], sha=(sha or "")[:9], kind="eval-sync", noop=True)
+            if not dry:
+                state["pending"].append({"pr": sp["number"], "sha": sha, "ts": time.time(), "noop": True, "host_code": False})
+            merged += 1
     for r in ready:
         if merged >= MAX_MERGES:
             break
