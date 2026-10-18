@@ -1214,3 +1214,11 @@ Corrects the two stop-storm entries above, which blamed page-cache writeback.
 - **Cause (2026-10-18 10:30 UTC):** a zombie cloud-hypervisor, pid 583218, stuck in D state. This is the known uffd vs async-PF exit_mm hang (memory: platinum-zombie-vms). 8 `pgrep`/`pkill`/`ps` and `needrestart` pile up behind it in D state, also as on prod.
 - **Fix:** rebooted the lane host with the lane lock held, so no plan could start.
 - **Effect:** lane latency comparisons taken while it spun are suspect. This includes L8 victims' start p90 1.37×.
+- **The second lane host had it too (2026-10-18 11:50 UTC):** `195.154.103.228` (pt-load-h2) carried a cloud-hypervisor in `exit_mm` since **2026-10-16 23:58 UTC**.
+  - VM: `sbx_01M53HQS5SXRCSVPSNH1ATGSC8`; its `uffd-handler` thread was in `userfaultfd_release`, `vcpu0` in `hva_to_pfn`.
+  - `kworker/0:1+events` spun 100% of CPU 0 for 36 h, and load stayed ~19 with 0 VMs.
+  - The host-agent's main thread sat in D state in `__access_remote_vm`, reading the zombie's cmdline.
+  - Hard-rebooted at 11:52 with the lane lock held. It came back at 0 D tasks, on kernel 6.8.0-88 and CH v52.
+- **Effect on the first Load Lab nightly (02:30–03:32 UTC):** both lane hosts lost 1 of their 8 CPUs (12.5%) for the whole battery.
+  - That lowers the CP's 85% `cpu_saturated` refusal threshold to an effective ~72% for real work.
+  - Every lane grade from that night is suspect. The engine now records `host_health` and `suspect` per run (feat/giga-eval 54823aa58).
