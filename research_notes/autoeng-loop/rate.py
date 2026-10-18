@@ -232,6 +232,39 @@ def giga_correctness(label, checks=None):
             for r in rows if r.get("run") == run and not r.get("header")}
 
 
+GIGA_CACHE_DIR = f"{STATE}/giga-cache"
+GIGA_CACHE_H = 8  # a baseline's giga results are reused this long; any change to them misses
+
+
+def giga_baseline_key(agent_md5):
+    """Everything arm A's giga results depend on that can differ between ratings: the
+    host-agent binary, the template's guest init, and the giga code itself."""
+    import hashlib
+    ptinit = sh(f"sudo -n debugfs -R 'cat /sbin/pt-init' {TPL_FILE} 2>/dev/null | sha256sum | cut -c1-16").strip()
+    gv = int(os.path.getmtime(GIGA)) if os.path.exists(GIGA) else 0
+    return hashlib.sha1(f"{agent_md5}|{ptinit}|{gv}".encode()).hexdigest()[:16]
+
+
+def giga_baseline_cached(key, label):
+    """A fresh cached baseline, copied to this rating's own arm file (rescore reads it by label)."""
+    try:
+        c = json.load(open(f"{GIGA_CACHE_DIR}/{key}.json"))
+    except (OSError, ValueError):
+        return None
+    if time.time() - c.get("ts", 0) > GIGA_CACHE_H * 3600 or not os.path.exists(c.get("file", "")):
+        return None
+    shutil.copy(c["file"], f"{STATE}/giga-{label}.jsonl")
+    return giga_arm_file(label)
+
+
+def giga_baseline_store(key, label, res):
+    if not res or "_error" in res:
+        return
+    os.makedirs(GIGA_CACHE_DIR, exist_ok=True)
+    with open(f"{GIGA_CACHE_DIR}/{key}.json", "w") as f:
+        json.dump({"ts": time.time(), "file": f"{STATE}/giga-{label}.jsonl", "label": label}, f)
+
+
 def _clip(d, head=140, tail=200):
     """Head AND tail: a traceback's last line is where the cause is (an SDK's '-> 503 no capacity'
     sat past a 300-char head cut, so a capacity refusal read as a broken check, #1651)."""
@@ -485,7 +518,18 @@ def rate(t, spec, profile="default", blocks=4, ledger=None):
                 if arm not in giga and not spec.get("no_giga"):
                     status(state="rating", id=spec["id"], producer=spec.get("producer"), profile=profile, blocks=blocks,
                            block=i + 1, arm=arm, scenario="giga", started=t0, eta=t0 + est * 60)
-                    giga[arm] = giga_correctness(f"{spec['id']}-{arm}")
+                    if arm == "A":
+                        # The baseline is usually the same build rating after rating (prod head, or one
+                        # main): reuse its giga results instead of spending ~25 min re-running them.
+                        gkey = giga_baseline_key(md5s["A"])
+                        giga["A"] = giga_baseline_cached(gkey, f"{spec['id']}-A")
+                        if giga["A"] is not None:
+                            print(f"[rate {spec['id']}] giga baseline reused from cache {gkey}", flush=True)
+                        else:
+                            giga["A"] = giga_correctness(f"{spec['id']}-A")
+                            giga_baseline_store(gkey, f"{spec['id']}-A", giga["A"])
+                    else:
+                        giga[arm] = giga_correctness(f"{spec['id']}-{arm}")
                     if "A" in giga and "B" in giga and giga["A"] != {} and giga["B"] != {}:
                         row = giga_row(i, giga["A"], giga["B"])
                         if row["giga_failed"] and arm == "B":
