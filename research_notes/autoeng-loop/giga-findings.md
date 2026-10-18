@@ -1298,3 +1298,34 @@ The lead was: prod hosts lose 4–5% of TCP segments to S3 over IPv6 but ~0.1% o
   - Tool and scripts: `research_notes/autoeng-loop/s3fam/`, run under `lane-run` from the bench CP. To build, copy `hosts/host-agent/go.sum` next to it, then `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build`.
   - Raw data: `results.jsonl` and `load.jsonl` there, plus `/root/s3fam/` on the bench CP.
   - Prod probes: `ss_window.py`, `prod_rate.sh` (both read-only; `nice -n 19`).
+
+## placement: cpu_used_pct counts guest time twice and niced backups as busy, so hosts refuse starts while their guests idle (2026-10-18, Load Lab nightly + rerun on the healthy lane; PR #1700)
+
+- **What a user sees:** `POST /start` → `503 host saturated — cannot start sandbox right now` (retry_after 10), a fork → `503 host saturated — cannot place fork`, and a create → `503 no capacity` with `excluded_hosts: [{reason: cpu_saturated}]`. These come while the host's VMs use ~3% of its CPU, because the host is running its own background work.
+- **Size:**
+  - **Lane (2 × 8 CPUs, prod code `e4ebc8cd8386`)**, Load Lab rerun `ll-20261018T115748-5f99` (resume-storm preset, healthy hosts, `suspect: []`):
+    - each host sat at ≥ 85% (the CP's refuse line) for **275 s / 290 s of 940 s**;
+    - without the niced backup `tar`+`zstd` share it would have been **35 s / 55 s**;
+    - victims W8 (`start → 503 host saturated`) and `lifecycle.create_exec_delete` (11 of 390 `503 no capacity: cpu_saturated`) failed in other orgs.
+  - **Prod (48 CPUs/host)**, read-only `/proc/stat` over 20 s, 2026-10-18 12:45 UTC. Guests are counted twice, so every host over-reports, and nice was 0–5% at that hour.
+
+    | host | real busy | guest | published |
+    |---|---|---|---|
+    | node-2 | 26.9% | 15.8% | **36.9%** |
+    | node-4 | 13.4% | 6.5% | 18.7% |
+    | node-1 | 15.9% | 5.9% | 20.5% |
+    | node-5 | 11.4% | 4.4% | 15.1% |
+    | node-6 | 6.6% | 1.5% | 8.0% |
+
+    On a guest-heavy host the 85% line fires at about 77% real CPU.
+- **Evidence:**
+  - A `/proc/*/stat` sampler on both lane hosts (5 s; no cmdline, no ps) attributed the ≥ 85% samples: backup `tar|zstd` 41–44% of the host, host-agent 39–43%, VMs 3–4%.
+  - Host-agent journal: `op=sandbox.backup`, 2.9 GB tarballs, 4 in flight per host (`BACKUP_INFLIGHT_PER_HOST`, reconciler.ts:251), the first one 3 min after a box starts (`FIRST_BACKUP_AFTER_MIN`, reconciler.ts:172).
+  - The host-agent share is the stop-snapshot push hashing whole rootfs files, holes included. That is the known #1691 (open), not this bug.
+- **Cause:** `hosts/host-agent/cmd/host-agent/main.go` `readCPUStat` (gh/main :7991–8025) sums all ten `/proc/stat` columns and treats only idle+iowait as free.
+  - `guest`/`guest_nice` are already inside `user`/`nice` (kernel `account_guest_time`), so they are counted twice.
+  - `nice` counts as busy, though `stageBackupTarball` (:5948), `archiveTarArgs`/`restoreTarArgs` (:8266, :8289) and fsck run at nice 19 and builds at nice 10, precisely so they yield to guests.
+  - The CP refuses on it in `scheduler.ts:247` (`cpu_saturated`) and `api/sandboxes.ts:8014` (resident start).
+- **Fix:** PR #1700 (`ready-for-test`, not merged).
+  - `parseCPUStatLine` makes total = user…steal and idle = idle + iowait + (nice − guest_nice). A niced vCPU still counts as busy. 5 unit tests, one of them the node-2 sample.
+  - **Behaviour change:** the effective refuse point on guest-heavy hosts moves from ~77% to 85% real CPU. To keep the old line, set `overcommit.host_cpu_refuse_pct` ≈ 78 (live app_config).
