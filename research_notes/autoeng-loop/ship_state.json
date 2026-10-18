@@ -142,11 +142,36 @@
   "first_live_ts_raw": 1792188590.788707,
   "note": "canary = .122 since 2026-10-17 00:17 (deliberate train 3 canary); 45.81.254.124 runs e76f6d30c (an unmanaged main roll, no journal access) and is excluded"
  },
- "1643": {},
- "1649": {},
- "1651": {},
- "1654": {},
- "1662": {},
+ "1643": {
+  "first_live_ts": 1792304078.342488,
+  "first_live_ips": [
+   "51.158.248.122"
+  ]
+ },
+ "1649": {
+  "first_live_ts": 1792304078.538669,
+  "first_live_ips": [
+   "51.158.248.122"
+  ]
+ },
+ "1651": {
+  "first_live_ts": 1792304078.731389,
+  "first_live_ips": [
+   "51.158.248.122"
+  ]
+ },
+ "1654": {
+  "first_live_ts": 1792304078.940904,
+  "first_live_ips": [
+   "51.158.248.122"
+  ]
+ },
+ "1662": {
+  "first_live_ts": 1792304079.1481721,
+  "first_live_ips": [
+   "51.158.248.122"
+  ]
+ },
  "_hosts": {
   "51.158.248.126": {
    "sha": "7e0be4e564bd",
@@ -154,8 +179,8 @@
    "src": "agent binary installed"
   },
   "51.158.248.122": {
-   "sha": "e4ebc8cd8386",
-   "since": 1792196237.0,
+   "sha": "62b3e0c7e288",
+   "since": 1792303926.0,
    "src": "agent binary installed"
   },
   "51.158.248.124": {
@@ -178,5 +203,18 @@
    "since": null,
    "src": null
   }
- }
+ },
+ "1605": {
+  "first_live_ts": 1792304077.235393,
+  "first_live_ips": [
+   "51.158.248.122"
+  ]
+ },
+ "1664": {
+  "first_live_ts": 1792304079.5444522,
+  "first_live_ips": [
+   "51.158.248.122"
+  ]
+ },
+ "1663": {}
 }

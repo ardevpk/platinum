@@ -51,3 +51,10 @@ Control hosts must not change while a canary is being measured.
 8. **#1605 CH patch 0005:** blocked by the owner's guardrail. Not merged, not rolled.
 
 Eval and bench meanwhile: the load plans run on the twin and the lane, and the Dev regression timer runs per deploy. The prod synthetic runs every 15 min (pulse) and hourly (journey).
+
+## 2026-10-18 06:13 UTC: train 4 canary on .122
+- Build: prod head `62b3e0c7e` (trains 1–4: adds #1605 #1643 #1649 #1651 #1654 #1662 #1664 on top of e4ebc8cd8). Release rating `release-prod-62b3e0c`: **WIN +60.3%**, e-value 242, 0 gates, giga_failed [].
+- Rolled with deploy-hosts hosts=51.158.248.122, ch=none (run d51be270, success 06:13). .122 reports `git:62b3e0c7e288`, CH still 34667cc23b8a (0001–0006), 0 panics.
+- #1605 (CH 0005 seccomp) is in this build: merged by the other session after its proof. Dev CH round passed (3 hosts × 8 local + 6 remote, 0 SIGSYS), and the prod CH fleet roll showed 0 SIGSYS / 0 VM deaths.
+- The train 3 48 h re-measure is superseded: .122 no longer runs e4ebc8cd8.
+- Gate at **2026-10-19 06:14 UTC**: fetch/warm/restore/create DiD with `--exclude '2026-10-18 01:53,2026-10-18 04:28'` (ship.py adds it), plus canary_counts on all hosts.
