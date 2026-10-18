@@ -31,6 +31,16 @@
    ]
   },
   {
+   "title": "New sandboxes waited in line before a host picked them up",
+   "users_saw": "A create sat queued for seconds before any host started working on it; 1 in 10 waited over 12 s.",
+   "size": "Wait before pickup: typical 1.38 s → 0.35 s, slowest 10% 12.3 s → 0.8 s (prod, 25 h before vs after)",
+   "status": "live",
+   "where": "control-plane deploy a35360a0 (2026-10-16 01:04): a database index on the command queue",
+   "prs": [
+    1598
+   ]
+  },
+  {
    "title": "Resuming a sandbox from storage was slow",
    "users_saw": "Waiting ~3 s or more when reopening a sandbox that had been stopped for a while.",
    "size": "The memory-warming step is 83% faster on the canary host than on the rest of the fleet (24 h, prod)",
