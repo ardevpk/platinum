@@ -67,3 +67,6 @@ Eval and bench meanwhile: the load plans run on the twin and the lane, and the D
   2. If it rates WIN or NEUTRAL with 0 gates, canary .122 with f16ca051e.
   3. Measure 24 h, excluding the CVE CH window. Then do the full roll under the same gate.
 - The CP deploy also brings #1690, #1694 (migration 0142), #1695, #1696, #1699 (flag off) and #1702 to prod. Measure each read-only, 24 h before vs after.
+- **14:46:20 UTC: prod CP on `f16ca051e7a6`.** US swapped first (45 s), then EU (73 s); smoke passed. Migrations 0141 (volume_directory) and 0142 (sandbox_spawn_admissions) are in the journal. stdin audit dropped 199.8 → 0.04 rows/s.
+  - CP wins now live, to measure 24 h before/after from 14:46: #1690 stream loss, #1694 in-flight cap, #1702 CPU per request, #1695 / #1696 / #1697.
+  - `release-prod-f16ca05` queued at priority -1, then canary .122.
