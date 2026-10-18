@@ -27,6 +27,12 @@ Control hosts must not change while a canary is being measured.
      - #1607's sync warm costs p50 1.7 s on 76% of the canary's resumes, and its guest_ready falls to 0.44 s. The net effect is unproven either way.
      - The mix shift is a customer workload change, not our code. Fleet stop-snapshot resumes fell from ~1,900 to ~200 per 2 h between 10-16 10:00 and 12:00 UTC (fast < 800 ms ones: ~1,300 → ~100), before any change of ours that day: the CP deploy came at 19:13 and train 3 at 00:17. On .124 the restoring boxes went from 120 Kortix boxes (`org_01KVE121…`, kortix.com) per 2 h to 19 Kortix + 5 others. Since then the fleet restore p50 flips between ~600 and ~1,700 ms per 2 h. A median DiD on restore cannot pass a +3% rule at this mix in 24 h; it needs 48 h or a per-kind split (local vs fetched).
    - Next: keep .122 soaking and re-measure at 48 h (2026-10-19 00:17), unless the prod head moves first. Another session is promoting main (CVE #1678 CH patch) through staging, so train 4's canary on .122 is the likelier next measurement.
+   - **CVE CH roll (other session) landed between the measurements.** ch_only, binary 34667cc23b8a (patches 0001–0006), no agent changes. Flip times (UTC, 2026-10-18):
+     - .126 01:53:20, .125 02:17:48, .124 02:41:07, .122 03:04:24, .121 03:28:03, US 23.29.127.142 03:51:56;
+     - 45.81.254.124 (fast pool) NOT flipped: unreachable. It is not in prod_effect's host set.
+     - VMs started before a flip (51 fleet-wide) keep the old binary until they stop or resume.
+     - Since the flips: 1,567 starts, 105 resumes, 0 SIGSYS, 0 csum drops, 0 VM deaths, 0 failed creates.
+     - Any DiD window that spans it: `prod_effect.py ... --exclude '2026-10-18 01:53,2026-10-18 04:28'` (last flip + 1 h).
 2. **S3 key rotation, first after the fleet roll (SECURITY).** Every prod host and the CP hold an org-admin user API key (Administrators + Billing Administrators). The least-privilege replacement `platinum-prod-hosts-s3` (S3-only, project platinum-prod) is verified; its secret is only at `/etc/platinum/prod-hosts-s3.env` on the CI controller.
    - Steps: canary one host (swap via stdin, restart via deploy-hosts), watch 1 h, roll the fleet, then the CP via dotenvx, then revoke the old key after 24 h with 0 403s. Plan: `s3-key-rotation.md`.
    - A credential swap does not change performance, so it can sit between the fleet roll and the train 4 canary.

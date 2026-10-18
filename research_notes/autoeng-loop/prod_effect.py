@@ -124,6 +124,9 @@ def main():
     ap.add_argument("--hours", type=int, default=24, help="window on each side")
     ap.add_argument("--base", help="UTC end of the before window, 'YYYY-MM-DD HH:MM' (default --at); "
                     "events between --base and --at are dropped")
+    ap.add_argument("--exclude", action="append", default=[],
+                    help="'YYYY-MM-DD HH:MM,YYYY-MM-DD HH:MM' (UTC): drop every host's events in this window, e.g. a "
+                         "fleet-wide change rolled host by host (2026-10-18 CH 0001-0006: '2026-10-18 01:53,2026-10-18 04:28'); repeatable")
     ap.add_argument("--boot", type=int, default=2000)
     a = ap.parse_args()
     t_at = dt.datetime.strptime(a.at, "%Y-%m-%d %H:%M").replace(tzinfo=dt.timezone.utc)
@@ -138,6 +141,10 @@ def main():
     if t_base < t_at:
         gap = (t_base.timestamp(), t_at.timestamp())
         events = {ip: [e for e in ev if not gap[0] <= e[0] < gap[1]] for ip, ev in events.items()}
+    for w in a.exclude:
+        lo, hi = (dt.datetime.strptime(x.strip(), "%Y-%m-%d %H:%M").replace(tzinfo=dt.timezone.utc).timestamp()
+                  for x in w.split(","))
+        events = {ip: [e for e in ev if not lo <= e[0] < hi] for ip, ev in events.items()}
     meds = cells(events, t_at.timestamp())
     est = did(meds, treated)
     if est is None:
