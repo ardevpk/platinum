@@ -1,0 +1,4 @@
+{
+ "until": 1792346538.6294038,
+ "why": "urgent CP fix 6fe4feb4d (#1712, audit-row leak) is in main's pipeline toward prod: a main push would supersede it; lift when its prod deploy-cp is green"
+}

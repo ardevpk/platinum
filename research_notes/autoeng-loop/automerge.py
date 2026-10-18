@@ -43,6 +43,7 @@ BENCH = ["ssh", "-i", os.path.expanduser("~/.ssh/pt_bench_ed25519"), "-o", "Batc
 DEV_CP = ["ssh", "-i", os.path.expanduser("~/.ssh/daytonah_ed25519"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
           "ubuntu@151.115.144.133"]
 MAX_MERGES = 3
+FREEZE = os.path.join(HERE, "automerge_freeze.json")  # {"until": epoch, "why": "..."}: verify only, push nothing to main
 STALE_H = 4  # a merge whose Dev build has not landed after this long is reported
 
 
@@ -333,8 +334,17 @@ def main():
     a = ap.parse_args()
     state = load_state()
     verify(state, a.dry_run)
-    merge_ready(state, a.dry_run)
-    eval_sync(a.dry_run)
+    try:
+        fz = json.load(open(FREEZE))
+    except (OSError, ValueError):
+        fz = {}
+    if fz.get("until", 0) > time.time():
+        # Any push to main supersedes main's queued pipeline (CI controller): an urgent fix on its way
+        # to prod waits a whole extra pipeline for each merge made now.
+        log(event="frozen", why=fz.get("why"), until=time.strftime("%H:%M UTC", time.gmtime(fz["until"])))
+    else:
+        merge_ready(state, a.dry_run)
+        eval_sync(a.dry_run)
     if not a.dry_run:
         save_state(state)
     pend = ", ".join(f"#{p['pr']}" for p in state["pending"]) or "none"
