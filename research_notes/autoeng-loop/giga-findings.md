@@ -1344,7 +1344,7 @@ The lead was: prod hosts lose 4–5% of TCP segments to S3 over IPv6 but ~0.1% o
   - The drops hit every public flow on the host, including S3 GET requests and their ACKs.
 - **Correction to the stop-storm entry above:** prod's public egress does **not** run past 3 Gb/s. It is pinned at ~1.05 Gb/s, and 2–3 Gb/s appears only in 1 s bursts.
 - **What would help instead:**
-  - **The shaper:** #1687's `PT_PUBLIC_EGRESS_MBIT`, at about 1000 on prod. It is **not prod-safe as written**. `egress-shape.sh` puts cake on `eno12399np0`, and the private VLAN `pn2832` (L2 cache pushes up to 819 Mb/s seen on .125, plus CP and DB traffic) transmits through that same root qdisc. The private traffic would be throttled under a cap it is not subject to. It needs a classful root that leaves 802.1Q-tagged frames unshaped first.
+  - **The shaper:** #1687's `PT_PUBLIC_EGRESS_MBIT`, at about 1000 on prod. It is **not prod-safe as written**. `egress-shape.sh` puts cake on `eno12399np0`, and the private VLAN `pn2832` (L2 cache pushes up to 819 Mb/s seen on .125, plus CP and DB traffic) transmits through that same root qdisc. The private traffic would be throttled under a cap it is not subject to. It needs a classful root that leaves 802.1Q-tagged frames unshaped first. **Made prod-safe in #1703** (see "Prod-safe shaper" at the end of this section).
   - **The real ceiling:** buy more public bandwidth on the EM offer, or send snapshot pushes through the private network (via the L2 nodes).
 - **Side finding, family-independent:** 10 of 28,160 chunk GETs took ~30 s.
   - The 10: 5 v4 and 5 v6, with the shaper on and off.
@@ -1354,6 +1354,38 @@ The lead was: prod hosts lose 4–5% of TCP segments to S3 over IPv6 but ~0.1% o
   - Tool and scripts: `research_notes/autoeng-loop/s3fam/`, run under `lane-run` from the bench CP. To build, copy `hosts/host-agent/go.sum` next to it, then `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build`.
   - Raw data: `results.jsonl` and `load.jsonl` there, plus `/root/s3fam/` on the bench CP.
   - Prod probes: `ss_window.py`, `prod_rate.sh` (both read-only; `nice -n 19`).
+- **Prod-safe shaper: PR #1703 (`ready-for-test`, not merged, 2026-10-18).**
+  - **Prod layout** (read-only, node-1 51.158.248.121):
+    - `pn2832` is an 802.1Q VLAN sub-interface (id 2832) of `eno12399np0`, and it is `noqueue`, so its frames queue in the NIC's root qdisc. `tx-vlan-offload` is on.
+    - Public sources are `51.158.248.121` and the SLAAC GUA `2001:bc8:50c0:314:…`.
+    - Guests leave through `eno12399np0` after `masquerade` and NAT66, which run before the qdisc.
+    - The prod unit has no `ExecStartPre` hook yet; the hosts predate #1687.
+  - **Classifier:** a 2-band `prio` root.
+    - `e5:1` is cake at `PT_PUBLIC_EGRESS_MBIT`, and takes only untagged IPv4/IPv6 to internet destinations.
+    - `e5:2` is `fq_codel`, unshaped. It takes VLAN-tagged frames, private destinations (the meter's `meterInternal4/6` list), non-IP, and everything unmatched (the priomap default).
+    - Private rules go in first, and any `tc` failure removes the tree, so a failure can only under-shape.
+  - **Band order matters.** With the unshaped band first, a ~15 Gb/s private flood (the root's dequeue ceiling on the lane's 8 cores) starved the cake band from 966 to 0–470 Mbit/s, and the upload beside it fell from 119 to 83 MB/s (`run1-private-first/`).
+    - With cake first, its own rate caps it, and `prio` falls through to `e5:2` while cake is throttled.
+    - Same flood: public held 962–971 Mbit/s and the upload 111.8 MB/s.
+  - **Lane at 950** (.228, ABBA × 2, v4 + v6, 16-stream 4 GiB PUT plus 1 MiB GETs inside the upload window):
+    - upload 120.5 / 118.4–119.0 → 113.2 / 111.6–111.8 MB/s (−6%), retr 2.95–3.61% → 0.02–0.04%;
+    - **GET-socket retr 2.14% / 2.48% → 0.00%** (0/2,917 and 0/2,701);
+    - c1s64 p99 260–330 → 143–234 ms.
+    - One v6 shaped run read 80.3 MB/s: 15 s of S3-side start stall (0 bytes out), then 965 Mbit/s.
+  - **Private path:** test VLAN 3999 on `eno12399np0` with a static neighbour (the lane has no private network, and the hosts have no L2 path between them), GSO UDP.
+    - alone: 18.2 → 16.1 Gb/s;
+    - beside the saturating upload: 17.3 → 12.5 Gb/s;
+    - cake +0 bytes from it.
+    - That is the cost of one root qdisc instead of `mq`, against a prod private peak of ~0.8 Gb/s.
+  - **Real kernel** (`sudo bash infra/test/egress-shape.test.sh` on the lane, 6.8.0-88 + iproute2 6.1.0, netns + veth + VLAN): 7/7 probes classified right; `0` restores the default.
+  - **Agent-start wiring** (temporary drop-in with the merged `ExecStartPre=-` line): 950 shaped, 50 refused, unset back to `mq`, tc broken logged as `FAILED … restoring the kernel default`. The agent was `active` every time.
+  - **Not viable:** keeping `mq` and steering public traffic to one cake TX queue (clsact `skbedit queue_mapping`). Prod's iproute2 6.1 lacks `skbedit … hash-type`, so private traffic cannot be spread over the other queues.
+  - **Prod canary (later, one host):** `PT_PUBLIC_EGRESS_MBIT=950` in `/etc/platinum/host.env` + agent restart, after a roll ships the hook. Watch:
+    - S3 GET-socket retrans;
+    - `[cas] materialized … fetch_ms` p99 as a DiD against the controls;
+    - publish time `snap_refs_uploaded_at − stopped_at`;
+    - guardrails: pn2832 retrans and throughput, and `e52:` drops.
+  - **Evidence:** `research_notes/autoeng-loop/egress-shape/` holds the driver, sampler, analysis, the `netblast` source, and both runs' raw JSONL and per-second samples. Lane lock held 12:53–13:41 UTC; both hosts were restored to their recorded state.
 
 ## placement: cpu_used_pct counts guest time twice and niced backups as busy, so hosts refuse starts while their guests idle (2026-10-18, Load Lab nightly + rerun on the healthy lane; PR #1700)
 
