@@ -114,11 +114,18 @@ def plain(reason):
 
 def explain(row, name, grade, reasons, reps, suspect):
     """'W5 interactive terminal ✗ in 3 of 3 reps: went silent for 2.1 s (budget 1.0 s) …'."""
-    words = []
+    groups = {}   # the same kind of reason from several reps collapses to its worst instance, ×n
     for x in reasons or []:
         p = plain(x)
-        if p and p not in words:
-            words.append(p)
+        if not p:
+            continue
+        key = re.sub(r"\s+", " ", re.sub(r"\(hosts excluded[^)]*\)", "", re.sub(r"\d+(\.\d+)?", "#", p))).strip()
+        num = float((re.findall(r"\d+(?:\.\d+)?", p) or ["0"])[0])
+        best, n, bnum = groups.get(key, (p, 0, -1.0))
+        if num > bnum or (num == bnum and len(p) > len(best)):
+            best, bnum = p, num
+        groups[key] = (best, n + 1, bnum)
+    words = [b + (f" (×{n})" if n > 1 else "") for b, n, _ in groups.values()]
     # what interrupted the user first, then what only slowed them down
     hard = ("refused", "silent", "no answer", "wrong", "without an echo", "never echoed", "lost", "failed")
     words.sort(key=lambda w: 0 if any(h in w for h in hard) else 1)
@@ -180,7 +187,7 @@ def main():
     ap.add_argument("--target", default=os.environ.get("LOADLAB_NIGHTLY_TARGET", "lane"),
                     help="run every preset here (default lane); 'preset' keeps each preset's own target")
     ap.add_argument("--rebuild", metavar="DATE", help="re-derive that night's report from its runs (no alert)")
-    ap.add_argument("--suspect", action="append", default=[], help="with --rebuild: a confounder to attach to every run")
+    ap.add_argument("--suspect", action="append", default=[], help="with --rebuild: a confounder to attach to every finished run")
     a = ap.parse_args()
     if a.rebuild:
         return rebuild(a.rebuild, a.suspect)
@@ -230,7 +237,7 @@ def build_report(date, jobs, names, extra_suspect=None):
         prev_id = previous(j["preset"], j["id"], j["target"])
         prev = unwrap(call("GET", f"/runs/{prev_id}"), "run") if prev_id else None
         s = r.get("summary") or {}
-        suspect = (s.get("suspect") or r.get("suspect") or []) + list(extra_suspect or [])
+        suspect = (s.get("suspect") or r.get("suspect") or []) + (list(extra_suspect or []) if r.get("state") == "done" else [])
         why = {}
         if r.get("state") == "done":
             regs = regressions(r, prev)
