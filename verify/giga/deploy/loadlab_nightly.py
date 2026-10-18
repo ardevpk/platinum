@@ -133,7 +133,7 @@ def explain(row, name, grade, reasons, reps, suspect):
     head = f"{row} {name} {grade}" + (f" in {n_bad} of {len(reps)} reps" if reps else "")
     text = head + (": " + "; ".join(words[:3]) if words else "")
     if suspect:
-        text += " — SUSPECT, not graded on a healthy target: " + "; ".join(suspect)[:300]
+        text += " — SUSPECT: " + "; ".join(suspect)[:400]
     return text
 
 
@@ -244,6 +244,8 @@ def build_report(date, jobs, names, extra_suspect=None):
             for w, g in (s.get("grades") or {}).items():
                 if g == "✗":
                     why[w] = explain(w, names.get(w, ""), g, (s.get("why") or {}).get(w), (s.get("rep_grades") or {}).get(w), suspect)
+            if suspect and not why:
+                why["run"] = "no ✗, but SUSPECT: " + "; ".join(suspect)[:400]
         else:
             regs = [f"run ended {r.get('state')}"]
             why["run"] = failed_why(r)

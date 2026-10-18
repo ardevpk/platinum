@@ -244,11 +244,21 @@ class CpBlueGreen(Fault):
             raise Skip(f"cannot read {self.unit}'s ExecStart/EnvironmentFiles/WorkingDirectory")
         if self._run(f"systemctl is-active {self.GREEN}").strip() == "active":
             raise Skip(f"{self.GREEN} is already running (a previous run's leftover?)")
-        if len(self._pids_on_api()) != 1:
-            raise Skip(f"expected exactly one CP process on the API port, found {self._pids_on_api()}")
+        api_pids = self._pids_on_api()
+        if len(api_pids) != 1:
+            raise Skip(f"expected exactly one CP process on the API port, found {api_pids}")
         for port in (3001, 3002):
-            if cp_run(self.ctx, f"ss -ltnH 'sport = :{port}' | head -1").strip():
-                raise Skip(f"port {port} is taken; the colours' health ports must be free")
+            held = cp_run(self.ctx, f"ss -ltnpH 'sport = :{port}' | head -1").strip()
+            if not held:
+                continue
+            # Blue itself on :3001 is this fault's own leftover: the previous swap restarted blue
+            # with PT_HEALTH_PORT=3001 and restore() only removes the drop-in, so the running blue
+            # keeps that port until its next restart. Treating it as "taken" made every C16 after
+            # the first one Skip — the 2026-10-18 nightly got 1 deploy in 600 s, and the rerun got
+            # none and graded W5/W6/W7 ✓ "under a CP deploy" that never happened.
+            if port == 3001 and set(re.findall(r"pid=(\d+)", held)) <= set(api_pids) and re.search(r"pid=\d+", held):
+                continue
+            raise Skip(f"port {port} is taken; the colours' health ports must be free")
         self.details["argv"], self.details["env_file"], self.details["wd"] = m.group(1).strip(), envf, wd
         return m.group(1).strip(), envf, wd
 
