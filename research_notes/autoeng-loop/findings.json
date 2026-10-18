@@ -61,6 +61,16 @@
    ]
   },
   {
+   "title": "Building several templates at once was 3× slower than one",
+   "users_saw": "Teams publishing a few templates together waited three times as long; one prod build waited 226 s just for a free slot.",
+   "size": "8 builds: 36–38 s p90 vs 12 s alone (lane); prod 21 of 872 builds waited > 5 s in 14 days",
+   "status": "testing",
+   "where": "PR #1698: builds spread across hosts and use more slots on big hosts; test-host rating queued",
+   "prs": [
+    1698
+   ]
+  },
+  {
    "title": "Resuming a sandbox from storage was slow",
    "users_saw": "Waiting ~3 s or more when reopening a sandbox that had been stopped for a while.",
    "size": "The memory-warming step is 83% faster on the canary host than on the rest of the fleet (24 h, prod)",

@@ -493,5 +493,10 @@
   "note": "per-org in-flight cap (20) did not hold with limits.spawn_skip_lock_unlimited_orgs=true (prod): count-then-insert raced; lane admitted 40/40. sandbox_spawn_admit() (migration 0142) admits under a ~0.4 ms per-org lock; slots released on commit/exit, 60 s expiry + hourly reconcile",
   "evidence": "int test sandboxes.inflight-cap.int.test.ts: main 40/40 admitted (peak 40) -> fix 20/20 refused, peak 20; with 14.4 ms DB RTT proxy main 29-33 admitted + ~11 503s, fix 20 and 0 503s; single create p50 210.7 vs 210.1 ms; burst p99 2768 -> 1997 ms; Dev after merge (CP d26a032cc, 11:57 UTC): /health 200, sandbox_spawn_admit present, giga load.rate_limits PASS run 20261018T115736-8eb949 (Dev flag off: locked path)",
   "measure": "prod (read-only) after the CP deploy: per-org peak in-flight creates per minute vs the cap (sandboxes created_at/state), before vs after; Dev has the flag OFF so Dev L19 only proves the locked path + migration"
+ },
+ "1698": {
+  "metric": "create",
+  "note": "template build storm: CP sent a whole burst to one host (templates.ts:164 ORDER BY last_heartbeat DESC LIMIT 1) and hosts had a flat 2 build slots (buildio.go:589); fix = least-loaded host pick + slots from CPU/RAM (2..8, 2 below 20% free disk)",
+  "measure": "prod: build slot wait (21/872 builds > 5 s in 14 d, worst 226 s) and create latency on hosts while builds run (pt-builds.slice keeps VMs ahead); canary one host; twin rating build-width-1698"
  }
 }
