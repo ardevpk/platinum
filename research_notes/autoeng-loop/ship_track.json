@@ -524,5 +524,11 @@
   "gate": "release",
   "note": "template publish prewarm fan-out (CP), flag flags.template_publish_prewarm default OFF (+ per-org override): no behaviour change on merge",
   "measure": "Dev before: first-wave creates on non-builder hosts 23.2-24.8 s (2 GB template); prod 7 d: first create on a non-builder host >10 s in 27/521 (5.2%) vs 1.8% later; flag-on lane A/B pending; then a Kortix-org override canary"
+ },
+ "1702": {
+  "gate": "release",
+  "note": "CP read cost: drizzle re-rendered the ~70-column sandbox lookup on every request (30% of JS time), Sentry request span + breadcrumbs with tracing off (19%), eager retry log label; /metrics,/usage,/expose read env_vars (~24 KB/row on prod)",
+  "evidence": "Dev profile at 200 reads/s: 1.53 ms CPU/request (0.98 ms JS); fix local: CPU/request -30..52% at 200/s, -30..36% at 600-1000/s, JS 0.359 -> 0.202 ms; expose p99 beside 200 reads/s 18.5 -> 11.6 / 68.6 -> 15.0 ms; api-unit 5228/0, api-int 2379/1 (known flake)",
+  "measure": "prod after CP deploy: CP journal [req] GET /v1/sandboxes/:id and list p50/p90, CP process CPU per request (pidstat), POST expose p99 \u2014 24 h before vs after"
  }
 }

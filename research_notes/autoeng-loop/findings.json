@@ -61,6 +61,16 @@
    ]
   },
   {
+   "title": "Heavy API reading slowed everyone's writes",
+   "users_saw": "When many clients polled sandbox status, exposes and other writes got up to 3× slower.",
+   "size": "Control-plane CPU per request −30–52% with the fix (local); expose p99 beside 200 reads/s 18.5 → 11.6 ms",
+   "status": "testing",
+   "where": "PR #1702: cheaper per-request work in the control plane",
+   "prs": [
+    1702
+   ]
+  },
+  {
    "title": "Idle hosts refused starts as \"host saturated\"",
    "users_saw": "Starts, forks and creates came back 503 host saturated / no capacity while the host's sandboxes were nearly idle, whenever the host ran its own background work (backups, restores, builds).",
    "size": "Prod CPU reading inflated by double-counted guest time (e.g. 36.9% reported vs 26.9% real); load lane: hosts read ≥85% for 275 of 290 s while sandboxes used ~3%",
