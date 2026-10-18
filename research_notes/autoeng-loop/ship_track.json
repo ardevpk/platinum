@@ -582,5 +582,10 @@
   "gate": "release",
   "noop": true,
   "note": "giga harness: compat.e2b_envd_domain probes envd /health with the create's access token (eval-only)"
+ },
+ "1727": {
+  "gate": "release",
+  "noop": true,
+  "note": "CI: go test -timeout 18m + go job 25 min (cmd/host-agent -race timed out at the 10 min default under CI load, 3x on 10-18)"
  }
 }
