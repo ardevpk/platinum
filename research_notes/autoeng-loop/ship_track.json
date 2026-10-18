@@ -538,5 +538,17 @@
   "evidence": "lane .228 at 950: upload 118-120 -> 111-113 MB/s (-6%), upload retrans 3-3.6% -> 0.02-0.04%, S3 GET-socket retrans 2.1-2.5% -> 0.00%; private path 18.2 -> 16.1 Gb/s alone (prod private peak ~0.8 Gb/s); public held 962-971 Mbit/s under a 15 Gb/s private flood",
   "measure": "ENABLE on prod only as its own one-host canary AFTER the train 4 full roll: PT_PUBLIC_EGRESS_MBIT=950 on one host; S3 GET-socket retrans, fetch_ms p99 DiD vs controls, publish time (snap_refs_uploaded_at - stopped_at), 24 h",
   "noop": true
+ },
+ "1617": {
+  "gate": "release",
+  "noop": true,
+  "note": "the giga eval itself (verify/giga, 88 files): eval/benchmark code only, no product runtime change; owner 2026-10-18: land it on main (no hill-climbing)",
+  "measure": "after merge: giga-sync from main still deploys the same /opt/giga; devwatch keeps running"
+ },
+ "1706": {
+  "gate": "release",
+  "noop": true,
+  "note": "giga coverage 311/311: 13 checks for the 16 uncovered endpoints (meta/health/status/metrics/install/oauth/e2b v2/daytona config/sweep-failed); eval code only",
+  "measure": "Dev run of the 13 checks PASS; coverage 100%"
  }
 }
