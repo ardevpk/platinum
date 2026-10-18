@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures as cf
+import calendar
 import json
 import os
 import subprocess
@@ -37,6 +38,8 @@ CALIB = os.path.join(HERE, "calibration.jsonl")
 STATE = os.path.join(HERE, "ship_state.json")  # when each PR was first seen live on prod, and where
 CANARY = "51.158.248.122"  # general-pool prod host that takes an agent build first; the other hosts are the DiD control
 CANARY_HOURS = 24
+# Fleet-wide changes rolled host by host (no canary/control split): any DiD window overlapping one drops it.
+FLEET_EXCLUDES = [("2026-10-18 01:53", "2026-10-18 04:28")]  # CVE CH 0001-0006, ch_only, last flip + 1 h
 TRACK = os.path.join(HERE, "ship_track.json")  # {"<pr>": {"note": ..., "measure": "<prod metric/command>"}}
 PROD_WAIT_S_PER_DAY = 130_000  # evalspec exam-v4: the prod user-wait the score is a share of
 
@@ -294,6 +297,11 @@ def stage(n, p, lb, hosts, cp, calib, track, state, dev_cp=None):
         at = time.strftime("%Y-%m-%d %H:%M", time.gmtime(st.get("first_live_ts", time.time())))
         due = st.get("first_live_ts", time.time()) + CANARY_HOURS * 3600
         cmd = f"prod_effect.py --metric {track.get('metric', 'fetch')} --treated {','.join(st.get('first_live_ips', [CANARY]))} --at '{at}' --hours {CANARY_HOURS}"
+        t0 = st.get("first_live_ts", time.time())
+        for lo, hi in FLEET_EXCLUDES:
+            lo_t, hi_t = (calendar.timegm(time.strptime(x, "%Y-%m-%d %H:%M")) for x in (lo, hi))
+            if lo_t < t0 + CANARY_HOURS * 3600 and hi_t > t0 - CANARY_HOURS * 3600:
+                cmd += f" --exclude '{lo},{hi}'"
         nxt = (f"measure canary now: {cmd}" if time.time() >= due
                else f"wait: canary soaking until {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(due))}, then {cmd} (also --metric fetch, restore, create)")
     elif "agent" in kinds and not agent_done:
