@@ -469,7 +469,9 @@
  "1691": {
   "metric": "restore",
   "note": "stop-storm noisy neighbour (giga L6): the S3 push SHA-256s the whole rootfs incl. sparse holes; skipping all-zero chunks cuts the rootfs phase ~31 s -> 0.3-2.3 s on the lane; prod hashes 17-30 GiB of holes per stop",
-  "measure": "prod: [snap-upload] rootfs phase per stop + agent CPU during stop bursts (129-333 bursts of >=5 uploads/host/week); lane L6 exec p99 216 -> 27/17 ms with #1687 shaper"
+  "measure": "prod: [snap-upload] rootfs phase per stop + agent CPU during stop bursts (129-333 bursts of >=5 uploads/host/week); lane L6 exec p99 216 -> 27/17 ms with #1687 shaper",
+  "ship_anyway": true,
+  "evidence": "twin NEUTRAL +54.2% e-value 84, 0 gates (the exam has no large sparse-rootfs stop storm); lane L6 stop storm with the #1703 shaper: exec p99 216 -> 27/17 ms, publish p50 117-120 -> 89-106 s, rootfs phase ~31 s -> 0.3-2.3 s; manifest byte-identical to a full read (test fails without the change); prod hashes 17-30 GiB of holes per stop"
  },
  "1687": {
   "gate": "release",
