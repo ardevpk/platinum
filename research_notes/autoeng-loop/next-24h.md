@@ -14,6 +14,18 @@ Control hosts must not change while a canary is being measured.
      - the canary build is still the prod head.
    - PASS → full roll of the prod head: `deploy-hosts.yml --ref prod --sha <head> environment=Production`, all hosts.
    - FAIL → no roll; investigate the failing metric.
+   - **Result 2026-10-18 00:40 UTC: BLOCKED** (ship.py). Against the fleet build (`--base '2026-10-16 02:54'`):
+     - warm −83.2% [−84.0, −78.6];
+     - fetch −5.2% [−33.6, +77.6];
+     - restore +36.5% [−77.5, +199.1];
+     - create +3.8% [−12.5, +29.9];
+     - correctness: 0 user-visible failures on .122.
+   - Why it is inconclusive:
+     - Fetch-resumes fell ~20× on **every** host on 2026-10-17 (canary 1,395 → 56 per day; controls 1,341–2,120 → 61–146). Starts fell ~5×, and local resumes rose from ~33% to 71–89%.
+     - The fetch median now rides on the few large fetches left. Per remote GiB the canary fetch got 47% faster (3,865 → 2,062 ms/GiB); the controls also improved, by 30–57%.
+     - Restore: the canary's slow-resume p50 is 2,545 ms against 1,745–2,998 on the controls, i.e. within the control range.
+     - #1607's sync warm costs p50 1.7 s on 76% of the canary's resumes, and its guest_ready falls to 0.44 s. The net effect is unproven either way.
+   - Next: keep .122 soaking and re-measure at 48 h (2026-10-19 00:17), unless the prod head moves first. Another session is promoting main (CVE #1678 CH patch) through staging, so train 4's canary on .122 is the likelier next measurement.
 2. **S3 key rotation, first after the fleet roll (SECURITY).** Every prod host and the CP hold an org-admin user API key (Administrators + Billing Administrators). The least-privilege replacement `platinum-prod-hosts-s3` (S3-only, project platinum-prod) is verified; its secret is only at `/etc/platinum/prod-hosts-s3.env` on the CI controller.
    - Steps: canary one host (swap via stdin, restart via deploy-hosts), watch 1 h, roll the fleet, then the CP via dotenvx, then revoke the old key after 24 h with 0 403s. Plan: `s3-key-rotation.md`.
    - A credential swap does not change performance, so it can sit between the fleet roll and the train 4 canary.
