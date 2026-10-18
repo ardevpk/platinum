@@ -19,6 +19,7 @@ import datetime as dt
 import fcntl
 import json
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -132,6 +133,13 @@ def validate(spec):
     wait_s = max(0, min(int(spec.get("wait_s", 1800) or 0), MAX_WAIT_S))
     reps = max(1, min(int(spec.get("reps", 3) or 3), 5))
     label = str(spec.get("label") or "")[:120]
+    # The victims' and aggressors' template (checks_continuity.continuity_ctx): on the lane every
+    # box is otherwise the target's kortix-twin at its 4 vCPU / 8 GB minimum, and a 'large' storm
+    # (C2: 40 boxes = 160 vCPU) alone outgrows the lane's 2 × 40 allocatable vCPU, so the victims
+    # are refused for capacity the aggressor took (2026-10-18 nightly: '23 of 40 boxes refused').
+    template = str(spec.get("template") or "").strip()
+    if template and not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", template):
+        raise SpecError("template must be a template name ([a-z0-9._-], at most 64)")
     dangerous_ok = bool(spec.get("dangerous"))
     load = []
     raw_load = spec.get("load") or []
@@ -187,7 +195,8 @@ def validate(spec):
     if not load and not wfs and not chks:
         raise SpecError("nothing to run: add a generator, a workflow or a check")
     clean = {"target": target, "duration_s": duration, "warmup_s": warmup, "wait_s": wait_s, "reps": reps,
-             "label": label, "load": load, "workflows": wfs, "checks": chks, "dangerous": dangerous_ok}
+             "label": label, "load": load, "workflows": wfs, "checks": chks, "dangerous": dangerous_ok,
+             **({"template": template} if template else {})}
     return clean, warn
 
 
@@ -820,6 +829,8 @@ class Run:
         self._done = threading.Event()
         target = spec["target"]
         tname = TARGETS[target][0]
+        if spec.get("template"):
+            os.environ["GIGA_CONT_TEMPLATE"] = spec["template"]   # continuity_ctx reads it first
         if spec.get("dangerous"):
             os.environ["GIGA_CONTINUITY_DANGEROUS"] = "1"
         os.environ.setdefault("GIGA_LOAD", "1")
