@@ -306,9 +306,24 @@ def eval_sync(dry):
         try:
             r = subprocess.run(["git", "merge", "--no-edit", "-q", "gh/main"], cwd=wt, capture_output=True, text=True)
             if r.returncode:
-                git("merge", "--abort", cwd=wt)
-                log(event="eval_sync_blocked", why="merging main into bench/main conflicts; run pae sync and resolve", detail=r.stdout[-300:] + r.stderr[-300:])
-                return
+                # Each sync squash-merges bench/main's eval files onto main, so the next catch-up sees the
+                # same edits twice. research_notes/ is authored on bench/main: keep ours. verify/ fixes land
+                # on main by PR: keep theirs. Anything else is a real conflict for a human.
+                bad = []
+                for f in git("diff", "--name-only", "--diff-filter=U", cwd=wt).split():
+                    if f.startswith("research_notes/"):
+                        git("checkout", "--ours", "--", f, cwd=wt)
+                    elif f.startswith("verify/"):
+                        git("checkout", "--theirs", "--", f, cwd=wt)
+                    else:
+                        bad.append(f)
+                        continue
+                    git("add", "--", f, cwd=wt)
+                if bad:
+                    git("merge", "--abort", cwd=wt)
+                    log(event="eval_sync_blocked", why="merging main into bench/main conflicts outside the eval paths", detail=" ".join(bad)[:300])
+                    return
+                git("commit", "-q", "--no-edit", cwd=wt, check=True)
             git("push", "-q", "gh", "HEAD:bench/main", cwd=wt, check=True)
             log(event="bench_main_caught_up", sha=git("rev-parse", "--short=9", "HEAD", cwd=wt).strip())
         finally:
