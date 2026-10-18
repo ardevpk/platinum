@@ -188,10 +188,13 @@ def timed_start(ctx, sid):
     return (clock() - t0) * 1000
 
 
-def resume_cycles(ctx, kind, n, wait_s=0.0, evict=False, mb=128, shape=None, before_stop=None, after_stop=None):
+def resume_cycles(ctx, kind, n, wait_s=0.0, evict=False, mb=128, shape=None, before_stop=None, after_stop=None,
+                  sid=None, before_start=None):
     """n stop/start cycles on ONE sandbox, each verified as the same machine. before_stop(sid, i)
-    runs just before each stop; after_stop(sid, i, since) just after it, before the start."""
-    sid, _ = ctx.create(shape=fit(ctx, shape or ctx.t.shape))
+    runs just before each stop; after_stop(sid, i, since) just after it; before_start(sid, i) just
+    before the start. sid: a sandbox the caller already made (else one is created here)."""
+    if sid is None:
+        sid, _ = ctx.create(shape=fit(ctx, shape or ctx.t.shape))
     sha, pid = arm_state(ctx, sid, mb)
     g.arm_freeze_witness(ctx, sid)
     phases, skews, frozen = [], [], []
@@ -210,6 +213,8 @@ def resume_cycles(ctx, kind, n, wait_s=0.0, evict=False, mb=128, shape=None, bef
             continue
         if wait_s:
             time.sleep(wait_s)
+        if before_start:
+            before_start(sid, i)
         ttfc = timed_start(ctx, sid)
         skews.append(verify_same_machine(ctx, sid, sha, pid, f"{kind} cycle {i}"))
         # A stop that never stopped keeps RAM, process and clock, so the checks above pass it
@@ -405,9 +410,29 @@ def resume_local_under_host_load(ctx):
             raise Fail(f"resume_under_load cycle {i}: the stop discarded the RAM with {dirty.get(i)} MiB dirty: "
                        f"{line.strip()[-300:]}")
 
-    with host_load(ctx, seconds=900):
+    # The box exists BEFORE the load, and the load ends after each stop, before its start: the
+    # behaviour under test is the stop (the guest's dirty pages flushed through FIFREEZE on a
+    # saturated host). With the load already on, placement refuses the create (503 cpu_saturated)
+    # and the CP refuses the start on the source host ("host saturated", the known CPU-guard
+    # behaviour that load.noisy_neighbour covers): every run on the lane and the bench, 2026-10-17
+    # and -18, ended at that create and never measured a stop.
+    sid, _ = ctx.create(shape=fit(ctx, (2, 8192, 20)))
+    load = {"cm": None}
+
+    def load_on(sid, i):
+        load["cm"] = host_load(ctx, seconds=900).__enter__()
+        make_dirty(sid, i)
+
+    def load_off(sid, i):
+        if load["cm"]:
+            load["cm"].__exit__(None, None, None)
+            load["cm"] = None
+
+    try:
         resume_cycles(ctx, "resume_under_load", max(1, min(2, samples(ctx) // 2)), wait_s=1.0,
-                      shape=fit(ctx, (2, 8192, 20)), before_stop=make_dirty, after_stop=no_disk_only)
+                      sid=sid, before_stop=load_on, after_stop=no_disk_only, before_start=load_off)
+    finally:
+        load_off(sid, -1)
     if dirty:
         ctx.metric("resume_under_load_dirty_mib_min", min(dirty.values()))
 
