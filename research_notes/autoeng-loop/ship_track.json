@@ -454,5 +454,10 @@
   "gate": "release",
   "metric": "restore",
   "evidence": "latency/correctness: a stop that supersedes an in-flight upload no longer waits for its unwind (unit model 951->24 ms; prod 98/3,612 stops (2.7%) superseded, wait max 1.8-6.6 s); twin NEUTRAL +53.8%, no gates"
+ },
+ "1664": {
+  "gate": "release",
+  "metric": "fetch",
+  "evidence": "latency: remote chunk fetches get their own host budget and zero chunks take none; prod .122 13.5 s remote resume spent 6.45 s waiting for one of 64 shared slots; twin NEUTRAL +54.7% [-13.7,+81.9], e-value 90, no gates; merged main 7105001c6 2026-10-18"
  }
 }

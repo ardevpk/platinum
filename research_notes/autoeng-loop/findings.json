@@ -23,12 +23,22 @@
   {
    "title": "Resuming a sandbox from storage was slow",
    "users_saw": "Waiting ~3 s or more when reopening a sandbox that had been stopped for a while.",
-   "size": "The slow fetch step got 48–62% faster on the test host and on prod",
+   "size": "The memory-warming step is 83% faster on the canary host than on the rest of the fleet (24 h, prod)",
    "status": "testing",
-   "where": "canary host .122 since 2026-10-17; fleet decision 2026-10-18 00:17 UTC",
+   "where": "canary host .122 only. The fleet rollout was held on 2026-10-18 because the whole-resume numbers were inconclusive: resumes from storage dropped about 20× fleet-wide on 2026-10-17, so 24 h gave too little data. The next canary carries it again.",
    "prs": [
     1595,
     1599
+   ]
+  },
+  {
+   "title": "Reopening a sandbox from storage waited for a free download slot",
+   "users_saw": "Some reopens took 10 s or more. Each download was fast, but every piece waited its turn for one of 64 slots shared by the whole host.",
+   "size": "One prod reopen took 13.5 s, 6.45 s of it waiting for a slot. Test host: about 55% faster on average (range −14% to +82%, not yet conclusive)",
+   "status": "shipping",
+   "where": "main 7105001c6 (2026-10-18)",
+   "prs": [
+    1664
    ]
   },
   {

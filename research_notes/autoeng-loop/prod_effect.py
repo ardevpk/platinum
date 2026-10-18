@@ -20,6 +20,9 @@ Metrics (per event, from the host-agent journal):
   python3 prod_effect.py --metric create --treated 51.158.248.122 --at "2026-10-16 09:00" --hours 24
   python3 prod_effect.py --metric resume --treated 51.158.248.121,51.158.248.124 --at "..." --hours 48
   python3 prod_effect.py --metric fetch|warm|rootfs|restore ...   # [resume-timing] v2 phases
+  # a canary re-rolled to a second build: compare the new build with the fleet's build, not with
+  # the first canary build (before = the hours up to --base, after = the hours from --at)
+  python3 prod_effect.py --metric fetch --treated 51.158.248.122 --at "2026-10-17 00:17" --base "2026-10-16 02:54"
 """
 from __future__ import annotations
 
@@ -119,14 +122,22 @@ def main():
     ap.add_argument("--treated", required=True, help="comma-separated host IPs that got the change")
     ap.add_argument("--at", required=True, help="UTC time the change landed, 'YYYY-MM-DD HH:MM'")
     ap.add_argument("--hours", type=int, default=24, help="window on each side")
+    ap.add_argument("--base", help="UTC end of the before window, 'YYYY-MM-DD HH:MM' (default --at); "
+                    "events between --base and --at are dropped")
     ap.add_argument("--boot", type=int, default=2000)
     a = ap.parse_args()
     t_at = dt.datetime.strptime(a.at, "%Y-%m-%d %H:%M").replace(tzinfo=dt.timezone.utc)
-    since = (t_at - dt.timedelta(hours=a.hours)).strftime("%Y-%m-%d %H:%M:%S")
+    t_base = dt.datetime.strptime(a.base, "%Y-%m-%d %H:%M").replace(tzinfo=dt.timezone.utc) if a.base else t_at
+    if t_base > t_at:
+        raise SystemExit("--base must not be after --at")
+    since = (t_base - dt.timedelta(hours=a.hours)).strftime("%Y-%m-%d %H:%M:%S")
     until = (t_at + dt.timedelta(hours=a.hours)).strftime("%Y-%m-%d %H:%M:%S")
     treated = set(a.treated.split(","))
     with cf.ThreadPoolExecutor(len(HOSTS)) as ex:
         events = dict(ex.map(lambda ip: host_events(ip, a.metric, since, until), HOSTS))
+    if t_base < t_at:
+        gap = (t_base.timestamp(), t_at.timestamp())
+        events = {ip: [e for e in ev if not gap[0] <= e[0] < gap[1]] for ip, ev in events.items()}
     meds = cells(events, t_at.timestamp())
     est = did(meds, treated)
     if est is None:
@@ -150,7 +161,8 @@ def main():
     lo, hi = draws[int(0.025 * len(draws))], draws[int(0.975 * len(draws)) - 1]
     n = {ip: len(ev) for ip, ev in events.items()}
     pct = lambda x: 100 * (math.exp(x) - 1)
-    print(f"{a.metric}: treated {sorted(treated)} at {a.at} UTC, ±{a.hours} h; events per host {n}")
+    base = f" (before ends {a.base})" if a.base else ""
+    print(f"{a.metric}: treated {sorted(treated)} at {a.at} UTC{base}, ±{a.hours} h; events per host {n}")
     print(f"DiD effect on the median {a.metric} latency: {pct(est):+.1f}%  (95% cluster-bootstrap CI {pct(lo):+.1f}% .. {pct(hi):+.1f}%)"
           f"  [negative = faster]  host-hour cells {len(meds)}")
 
