@@ -69,14 +69,27 @@ def previous(preset_id, before_id, target):
     return None
 
 
+def _twin_template():
+    """The twin's continuity template (targets.json bench.meta.continuity_template, pt-base today)."""
+    try:
+        return (json.load(open(os.environ.get("GIGA_TARGETS", "/opt/giga/targets.json")))["bench"].get("meta") or {}).get("continuity_template")
+    except (OSError, ValueError, KeyError):
+        return "pt-base"
+
+
 def for_target(spec, target):
     """The preset's spec on the nightly target. A twin preset keeps the twin's level on the lane
-    (intensity 0.6 = one below the lane's own 'large' = the twin's 'knee')."""
+    (intensity 0.6 = one below the lane's own 'large' = the twin's 'knee') and the twin's small
+    continuity template: with the lane's 4 vCPU / 8 GB kortix-twin boxes its four storms plus the
+    victims outgrow the lane's 2 × 40 allocatable vCPU, and the victims are graded on refusals."""
     spec = dict(spec)
     if spec.get("target") != target:
         if spec.get("target") == "twin" and target == "lane":
             spec["load"] = [{**e, "intensity": min(float(e.get("intensity", 1.0)), 0.6)} if e.get("gen") != "mix" else e
                             for e in spec.get("load") or []]
+            tpl = _twin_template()
+            if tpl and not spec.get("template"):
+                spec["template"] = tpl
         spec["target"] = target
     return spec
 
@@ -202,7 +215,7 @@ def main():
         spec["preset"] = p["id"]
         spec["wait_s"] = max(int(spec.get("wait_s") or 0), 3600)   # the engine's cap: outwait a lane plan item
         if a.dry_run:
-            print("would submit", p["id"], spec["target"], spec.get("duration_s"), [(e["gen"], e.get("intensity")) for e in spec["load"]])
+            print("would submit", p["id"], spec["target"], spec.get("duration_s"), spec.get("template"), [(e["gen"], e.get("intensity")) for e in spec["load"]])
             continue
         r = unwrap(call("POST", "/runs", spec), "run")
         moved = p["spec"]["target"] != spec["target"]
