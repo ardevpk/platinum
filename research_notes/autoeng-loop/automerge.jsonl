@@ -27,3 +27,5 @@
 {"event": "verified", "pr": 1697, "sha": "a546eb6fd", "devwatch_run": "20261018T152513-75d6e8", "verdict": "PASS (flaky checks only)", "ts": 1792341213.547621}
 {"event": "merged", "pr": 1691, "sha": "61216285f", "kind": "agent", "noop": false, "ts": 1792341241.9562721}
 {"event": "eval_sync_blocked", "why": "merging main into bench/main conflicts; run pae sync and resolve", "detail": "cks_deep_isolation.py\nAuto-merging verify/giga/deploy/targets.json\nCONFLICT (add/add): Merge conflict in verify/giga/deploy/targets.json\nAuto-merging verify/giga/loadlab.py\nCONFLICT (add/add): Merge conflict in verify/giga/loadlab.py\nAutomatic merge failed; fix conflicts and then commit the result.\n", "ts": 1792341244.185971}
+{"event": "eval_sync_opened", "pr": 1723, "files": 12, "ts": 1792341401.648322}
+{"event": "bench_main_caught_up", "sha": "995c9b6c9", "ts": 1792342584.841698}
