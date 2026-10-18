@@ -10,6 +10,16 @@
  },
  "items": [
   {
+   "title": "Fast program output was lost in live streams",
+   "users_saw": "Following a process's output live (logs, build output) silently skipped data whenever the program wrote faster than ~640 KB/s.",
+   "size": "Dev: 34% of output lost at 1 MB/s, 66% at 2 MB/s. With the fix: 0 bytes lost at 1 and 2 MB/s (16 streams, local test)",
+   "status": "testing",
+   "where": "PR #1690: the control plane now reads as fast as the program writes; proof on Dev after merge",
+   "prs": [
+    1690
+   ]
+  },
+  {
    "title": "Starting a stopped sandbox often failed with \"host saturated\"",
    "users_saw": "About 1 in 6 restarts failed and SDKs gave up (~3,400 times a day).",
    "size": "16.6% of starts failed before → 0.1% after",
