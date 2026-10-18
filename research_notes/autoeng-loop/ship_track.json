@@ -465,5 +465,19 @@
   "note": "L7 stream data loss: the CP SSE tail read 64 KiB then slept 100 ms (~640 KB/s cap) while the guest ring (256 KiB) overwrites; output above that was lost (Dev: 34% lost at 1 MB/s, 66% at 2 MB/s). procTail reads up to 1 MiB, re-reads at once after a full read.",
   "evidence": "unit tests drop 376,888 / 378,888 bytes on main and 0 with the fix; local 16 streams x 20 s at 1 and 2 MB/s: 320/320 and 640/640 MB exact (main 202 MB); CP-only, correctness",
   "measure": "Dev after merge: giga L7 (checks_load_cp) sha-verified bytes at 1 and 2 MB/s per stream; prod CP journal has no metric for it (no prod stream volume measured)"
+ },
+ "1691": {
+  "metric": "restore",
+  "note": "stop-storm noisy neighbour (giga L6): the S3 push SHA-256s the whole rootfs incl. sparse holes; skipping all-zero chunks cuts the rootfs phase ~31 s -> 0.3-2.3 s on the lane; prod hashes 17-30 GiB of holes per stop",
+  "measure": "prod: [snap-upload] rootfs phase per stop + agent CPU during stop bursts (129-333 bursts of >=5 uploads/host/week); lane L6 exec p99 216 -> 27/17 ms with #1687 shaper"
+ },
+ "1687": {
+  "gate": "release",
+  "note": "opt-in cake egress shaper (PT_PUBLIC_EGRESS_MBIT); unset on prod = no-op; for the lane/twin whose public link drops above ~1 Gb/s",
+  "measure": "lane L6 with PT_PUBLIC_EGRESS_MBIT=900 on .228/.233"
+ },
+ "1688": {
+  "note": "NVMe I/O scheduler none -> mq-deadline on every host (4 of 5 prod hosts run none, so ionice/ioprio does nothing). Host-wide I/O behaviour change: needs its OWN one-host canary with DiD on restore/fetch/create and stop latency before any full roll; do not bundle with another host change",
+  "measure": "canary one host: prod_effect restore/fetch/create + stop latency + iostat await, 24 h"
  }
 }
