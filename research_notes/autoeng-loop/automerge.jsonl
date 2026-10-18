@@ -1,1 +1,3 @@
 {"event": "merged", "pr": 1703, "sha": "06b88f47a", "kind": "other", "noop": true, "ts": 1792333445.4777632}
+{"event": "wait", "pr": 1691, "why": "a behaviour-changing merge is still waiting for its Dev verdict", "ts": 1792335389.00458}
+{"event": "merged", "pr": 1707, "sha": "58805e809", "kind": "other", "noop": true, "ts": 1792335395.532928}
