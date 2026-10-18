@@ -44,7 +44,8 @@ DEV_CP = ["ssh", "-i", os.path.expanduser("~/.ssh/daytonah_ed25519"), "-o", "Bat
           "ubuntu@151.115.144.133"]
 MAX_MERGES = 3
 FREEZE = os.path.join(HERE, "automerge_freeze.json")  # {"until": epoch, "why": "..."}: verify only, push nothing to main
-STALE_H = 4  # a merge whose Dev build has not landed after this long is reported
+STALE_H = 4
+CAPACITY = re.compile(r"no capacity|host saturated|cannot place|'code': 'capacity'|ram_allocation_limit|cpu_saturated|memory_saturated")  # a merge whose Dev build has not landed after this long is reported
 
 
 def run(argv, cwd=REPO, inp=None, timeout=300, check=False):
@@ -156,6 +157,16 @@ def verify(state, dry):
             continue  # Dev runs it, devwatch has not compared that build yet
         frm = dw.get("sha_from", "").replace("git:", "")
         fails = [x for x in dw.get("newly_failing") or [] if x.get("retry") in ("fail", "error", None)]
+        cap = [x for x in fails if CAPACITY.search(x.get("detail") or "")]
+        if fails and len(cap) >= max(3, len(fails) // 2):
+            # Dev was full (another org's load test: 2026-10-18 18:20, 268 boxes and 4,297 refusals/h made
+            # 148 checks "newly fail"). Capacity refusals say nothing about our code; re-running them would
+            # only hammer a saturated Dev. Wait for the next devwatch run instead.
+            if not p.get("saturated_reported"):
+                log(event="dev_saturated", pr=p["pr"], devwatch_run=dw.get("run"), capacity_fails=len(cap), fails=len(fails),
+                    why="most newly failing checks are capacity refusals; the verdict waits for a run on an unsaturated Dev")
+                p["saturated_reported"] = dw.get("run")
+            continue
         if not fails:
             log(event="verified", pr=p["pr"], sha=sha[:9], devwatch_run=dw.get("run"), range=f"{frm}..{to}",
                 newly_passing=len(dw.get("newly_passing") or []), verdict="PASS")
