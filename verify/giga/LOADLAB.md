@@ -18,7 +18,7 @@ The Load Lab is a **runner + API on the bench CP** and **a page in the panel**.
 ## Safety rules (hard)
 
 - **Targets:** `twin`, `lane` and `dev` (small scale) only. **Never `prod`**: the API rejects it, and the runner refuses it again.
-- **Locks:** every run takes its lane's lock (`twin-run` / `lane-run`) with a bounded wait. It never preempts a rating, the suite or another run. A queued run shows as `waiting for <lock holder>`.
+- **Locks:** every run takes its lane's lock (`twin-run` / `lane-run`) with a bounded wait. It never preempts a rating, the suite or another run. A queued run shows as `waiting for <lock holder>`. On the lane a waiting run registers in `/run/giga-lane.waiters`, so background plans yield to it between their items, as they do for any `lane-run` caller.
 - **Duration:** capped at 30 min per run. The runner enforces it with SIGINT, then SIGKILL after 2 min, and the cleanup always runs.
 - **Cleanup:** every sandbox is tagged `giga_run=<run id>` and swept at the end. Chaos faults (C15–C20) restore the environment in `finally`.
 - **Intensity:** bounded per target (`scale`: small for Dev, normal for the twin, large for the lane). The API clamps it.
@@ -112,6 +112,10 @@ All times are unix seconds (float). Every error is a JSON object `{"error": "...
   - `load.slow`: up to 10 requests of ≥ 5 s, `{t, op, code, ms, attempt_ms, client_wait}`. `attempt_ms` is the last attempt alone; `client_wait: true` means most of `ms` was the client's 429/503 back-off, not one slow response.
   - `peaks`: `{host_cpu, cp_loop_lag_ms, hosts: {host: {cpu, mem_used, iowait, disk_busy, vms}}, window: "whole run"}`, maxima over every series point, setup through cooldown.
   - `host_access`, `host_note`: as in the status.
+  - `rep_grades`: `{row: ["✓", "✗", "✓"]}`, each repetition's grade (the cell grade is ✗ if any is).
+  - `host_health`: `{host: {ch, zombie_ch, load1, cpus, blocked, uptime_s}}`, read at setup without ps/pgrep.
+  - `suspect`: why this run's grades may not be the platform's, e.g. a host with a cloud-hypervisor stuck in `exit_mm`
+    (a zombie VM keeps a kvm kworker spinning one of the lane's 8 CPUs per host). The 2026-10-18 nightly ran on two such hosts.
 - `GET /v1/runs/{id}/series?since=<t>` → `{id, state, now, points: [<Series>]}`: every point with `t > since`, at most 3600 per call.
 - `GET /v1/runs/{id}/events?since=<t>` → `{id, now, events: [{t, type, ...}]}`.
   - `type` is one of: `phase`, `generator`, `baseline`, `workflow`, `check`, `shed_burst`, `fault`, `state_loss`, `brake`, `note`, `error`, `slow_request`.
@@ -154,6 +158,13 @@ All times are unix seconds (float). Every error is a JSON object `{"error": "...
 - `scenario:<id>`: twin or lane only.
 
 **Checks under load:** any check outside the `load` and `continuity` categories whose cost the target allows (light and heavy on Dev; everything on the twin and the lane). Perf checks such as `exec.rtt` are allowed.
+
+## Nightly battery (`deploy/loadlab_nightly.py`, 02:30 UTC)
+
+- Every preset runs on **one target, the lane** (`--target`). The twin presets run there at the knee (intensity 0.6): the twin's rating queue nearly always holds a priority ≤ 0 release gate, and the engine never takes the twin while one waits, so on 2026-10-18 both twin presets ended `failed` after 30 min without starting.
+- A night is compared with the previous night of the same preset **on the same target**. On a preset's first night every ✗ counts as a regression.
+- `latest.json` gives each ✗ and each failed run a plain-language `why`, e.g. *"W5 interactive terminal ✗ in 3 of 3 reps: went silent for 2.1 s (budget 1.0 s) at 02:32:01 UTC: <the leg it was spent in>"*. A run on an unhealthy host says `SUSPECT` and names the host.
+- `--rebuild <date> [--suspect "…"]` re-derives a night's report from its runs without alerting.
 
 ## Storage
 

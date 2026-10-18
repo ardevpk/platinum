@@ -146,6 +146,14 @@ class _Follow(threading.Thread):
             self.reconnects += 1
 
 
+class _Closed(Exception):
+    """The server sent a WebSocket close frame (code, reason)."""
+
+    def __init__(self, code, reason=""):
+        super().__init__(f"closed {code} {reason}")
+        self.code, self.reason = code, reason
+
+
 def _proc(c, sid, body):
     code, b, _ = c.req("POST", f"/v1/sandboxes/{sid}/processes", body, timeout=60)
     if code not in (200, 201) or not isinstance(b, dict) or not b.get("handle"):
@@ -205,6 +213,7 @@ class Terminal(Continuous):
         self.sid = fl.make(self.c)
         self.h = _proc(self.c, self.sid, {"cmd": ["sh", "-c", 'while IFS= read -r l; do echo "E:$l"; done'], "pty": True})
         self.sent, self.got, self.send_err = {}, {}, []
+        self.wrote = {}   # n -> when that line's stdin write returned (the typer waits for it)
         self.buf = ""
 
         def on_data(t, text):
@@ -225,13 +234,35 @@ class Terminal(Continuous):
             t = time.time()
             code, b, _ = self.c.req("POST", f"/v1/sandboxes/{self.sid}/processes/{self.h}/stdin",
                                     {"data": f"{n}\n"}, timeout=30)
+            done = time.time()
             with self.lock:
                 if code == 200:
                     self.sent[n] = t
+                    self.wrote[n] = done
                 else:
                     self.send_err.append((t, code))
             n += 1
             self.stop.wait(max(0.0, 0.2 - (time.time() - t)))
+
+    def gap_cause(self, ga, gb):
+        """Which leg a silence [ga, gb] was spent in. The typer sends the next line only after the
+        previous stdin write returned, so a slow write shows up as a gap too: say which it was.
+        2026-10-18 nightly: W5 went 1.4–2.1 s silent ~10 times under the 2× prod mix and nothing
+        said whether the write (POST /stdin) or the echo (the SSE stream) had stalled."""
+        with self.lock:
+            spans = [(self.sent[n], self.wrote[n]) for n in self.sent if n in self.wrote]
+            errs = [e for e in self.follow.errors if ga - 1 <= e[0] <= gb + 1]
+        blocked = sum(max(0.0, min(b, gb) - max(a, ga)) for a, b in spans)
+        slowest = max(((b - a) for a, b in spans if a < gb and b > ga), default=0.0)
+        gap = max(1e-6, gb - ga)
+        if blocked >= 0.5 * gap:
+            leg = f"the stdin write (POST /processes/:h/stdin) took {slowest * 1000:.0f} ms"
+        else:
+            leg = (f"the lines were written within {slowest * 1000:.0f} ms but the echo stream "
+                   f"(SSE /processes/:h/stream) delivered nothing")
+        if errs:
+            leg += f"; the stream broke and reconnected ({errs[0][1][:60]})"
+        return leg
 
     def slice(self, t0, t1):
         with self.lock:
@@ -240,14 +271,17 @@ class Terminal(Continuous):
             errs = [e for e in self.send_err if t0 <= e[0] <= t1]
         lat = [(got[n] - t) * 1000.0 for n, t in sent.items() if n in got]
         lost = [n for n, t in sent.items() if n not in got and t < t1 - 3.0]
-        gaps = _gaps([got[n] for n in sent if n in got], t0, t1)
+        echoes = [got[n] for n in sent if n in got]
+        gaps = _gaps(echoes, t0, t1)
         why = []
         if lost:
             why.append(f"{len(lost)} typed line(s) never echoed (first #{min(lost)})")
         if errs:
             why.append(f"{len(errs)} stdin write(s) refused ({errs[0][1]})")
-        return {"lat": lk.dist(lat), "max_gap_ms": max(gaps) if gaps else None, "n": len(sent),
-                "max_gap_at": _gap_at([got[n] for n in sent if n in got], t0, t1),
+        at = _gap_at(echoes, t0, t1)
+        mg = max(gaps) if gaps else None
+        cause = self.gap_cause(at, at + mg / 1000.0) if (at is not None and mg and mg > ROWS["W5"][3]) else None
+        return {"lat": lk.dist(lat), "max_gap_ms": mg, "n": len(sent), "max_gap_at": at, "gap_cause": cause,
                 "wrong": why, "errors": [e[1] for e in self.follow.errors if t0 <= e[0] <= t1][:3]}
 
 
@@ -309,7 +343,7 @@ class Preview(Continuous):
         self.url = nw._expose(self.c, sid, 8795, public=True)["url"]
         nw._need_edge(self.url)
         nw._wait_edge(g.url_with_path(self.url, "hello"), 200, timeout=60, what="the preview")
-        self.http, self.ws = [], {}
+        self.http, self.ws, self.closes = [], {}, []
         for w in range(4):
             self._thread(lambda w=w: self._http_worker(w))
         for k in range(4):
@@ -330,6 +364,26 @@ class Preview(Continuous):
                 self.http.append((t, time.time(), ok, code, ms))
             self.stop.wait(max(0.0, 0.2 - (time.time() - t)))
 
+    @staticmethod
+    def _echo(ws, msg):
+        """Send msg and return the next DATA frame. Control frames are not echoes: a ping is
+        answered and skipped, a pong skipped, and a close raises _Closed. Before 2026-10-18 the
+        first frame was compared whatever its opcode, so the CP's 1012 "server restarting" close
+        at a blue-green cut (server.ts closes every live WebSocket 1012 on SIGTERM so clients
+        reconnect) was graded "echo came back wrong", as if the app had answered garbage."""
+        ws.send(msg)
+        while True:
+            op, data = ws.recv()
+            if op == 9:
+                ws.send(data, op=10)
+                continue
+            if op == 10:
+                continue
+            if op == 8:
+                code = int.from_bytes(data[:2], "big") if len(data) >= 2 else None
+                raise _Closed(code, data[2:].decode("utf-8", "replace")[:60])
+            return data
+
     def _ws_worker(self, k):
         url = g.url_with_path(self.url, "ws")
         ws, n = None, 0
@@ -342,12 +396,23 @@ class Preview(Continuous):
                         raise Fail(f"ws upgrade {ws.status}")
                 msg = f"{k}:{n}".encode()
                 c0 = clock()
-                ws.send(msg)
-                op, data = ws.recv()
+                data = self._echo(ws, msg)
                 ok = data == msg
                 with self.lock:
                     self.ws[k].append((time.time(), ok, (clock() - c0) * 1000.0, None))
                 n += 1
+            except _Closed as e:
+                # The server asked this client to reconnect: a browser does so at once, so do we
+                # (no 0.5 s pause). Whether the reconnect fits the gap budget is the measurement.
+                now = time.time()
+                with self.lock:
+                    again = any(now - tc < 2.0 for tc, _, kk in self.closes if kk == k)
+                    self.ws[k].append((now, False, None, f"closed by the server ({e.code} {e.reason})".strip()))
+                    self.closes.append((now, e.code, k))
+                ws.close()
+                ws = None
+                if not again:   # a server that closes every new socket at once gets the normal pace
+                    continue
             except Exception as e:  # noqa: BLE001 — a drop is the measurement; reconnect
                 with self.lock:
                     self.ws[k].append((time.time(), False, None, f"{type(e).__name__}: {str(e)[:80]}"))
@@ -371,14 +436,19 @@ class Preview(Continuous):
             why.append(f"{len(wrong)} preview answer(s) without this app's marker")
         ws_bad = [r for v in ws.values() for r in v if not r[1] and r[3] is None]
         if ws_bad:
-            why.append(f"{len(ws_bad)} WebSocket echo(es) came back wrong")
+            why.append(f"{len(ws_bad)} WebSocket echo(es) came back wrong (a data frame that is not what was sent)")
         ws_max = max(ws_gaps) if ws_gaps else 0
+        closes = [c for c in self.closes if t0 <= c[0] <= t1]
         if ws_max > self.WS_GAP_MS:
-            why.append(f"a WebSocket went {ws_max:.0f} ms without an echo (budget {self.WS_GAP_MS})")
+            close_note = (f", across {len(closes)} server close(s) ({', '.join(sorted({str(c[1]) for c in closes}))})"
+                          if closes else "")
+            why.append(f"a WebSocket went {ws_max:.0f} ms without an echo (budget {self.WS_GAP_MS}){close_note}")
+        notes = [f"{len(closes)} WebSocket(s) closed by the server ({', '.join(sorted({str(c[1]) for c in closes}))}) "
+                 f"and reconnected; longest WebSocket silence {ws_max:.0f} ms"] if closes else []
         fails = [r for r in h if not r[2]]
         return {"lat": lk.dist([r[4] for r in h if r[2]]), "ws_rtt": lk.dist([r[2] for v in ws.values() for r in v if r[1]]),
                 "max_gap_ms": max(gaps) if gaps else None, "ws_max_gap_ms": ws_max, "n": len(h),
-                "max_gap_at": _gap_at(ok_t, t0, t1),
+                "max_gap_at": _gap_at(ok_t, t0, t1), "ws_closes": len(closes), "notes": notes,
                 "http_errors": len(fails), "codes": sorted({r[3] for r in fails})[:5], "wrong": why,
                 "errors": [r[3] for v in ws.values() for r in v if r[3]][:3]}
 
@@ -529,7 +599,10 @@ def grade_rep(row, rep, base):
         if cont.get("wrong"):
             return "✗", cont["wrong"][:3], None
         if gap_budget and (cont.get("max_gap_ms") or 0) > gap_budget:
-            return "✗", [f"gap {cont['max_gap_ms']:.0f} ms > {gap_budget} ms budget"], None
+            at = cont.get("max_gap_at")
+            when = f" at {time.strftime('%H:%M:%S', time.gmtime(at))} UTC" if at else ""
+            cause = f": {cont['gap_cause']}" if cont.get("gap_cause") else ""
+            return "✗", [f"gap {cont['max_gap_ms']:.0f} ms > {gap_budget} ms budget{when}{cause}"], None
         lat = (cont.get("lat") or {}).get("p99")
         b = base.get("_lat_p99")
         if lat is not None and b and lat > max(b * factor, b + SLACK_MS):
@@ -544,7 +617,10 @@ def grade_rep(row, rep, base):
         b = base.get(k)
         if b and v > max(b * factor, b + SLACK_MS):
             why.append(f"{k} {v:.0f} ms vs C0 {b:.0f} ms (> {factor}×)")
-    return ("~" if why else "✓"), why[:4], None
+    # notes (e.g. W6's server-initiated WebSocket closes that reconnected in budget) explain a
+    # grade; they never make one worse.
+    notes = (cont or {}).get("notes") or []
+    return ("~" if why else "✓"), (why[:4] + notes)[:5], None
 
 
 def grade_cell(reps):
