@@ -61,6 +61,26 @@
    ]
   },
   {
+   "title": "The first sandboxes from a new template were slow on every other host",
+   "users_saw": "After publishing a template, the first creates on hosts other than the builder waited 23–25 s (Dev, 2 GB template).",
+   "size": "Prod: 5.2% of first creates on a non-builder host took > 10 s vs 1.8% of later ones",
+   "status": "testing",
+   "where": "PR #1699: warm a new template on every host at publish (switch, off by default)",
+   "prs": [
+    1699
+   ]
+  },
+  {
+   "title": "Idle hosts refused starts as \"host saturated\"",
+   "users_saw": "Starts, forks and creates came back 503 host saturated / no capacity while the host's sandboxes were nearly idle, whenever the host ran its own background work (backups, restores, builds).",
+   "size": "Prod CPU reading inflated by double-counted guest time (e.g. 36.9% reported vs 26.9% real); load lane: hosts read ≥85% for 275 of 290 s while sandboxes used ~3%",
+   "status": "testing",
+   "where": "PR #1700: count guest time once and ignore niced background work; test-host rating queued",
+   "prs": [
+    1700
+   ]
+  },
+  {
    "title": "Building several templates at once was 3× slower than one",
    "users_saw": "Teams publishing a few templates together waited three times as long; one prod build waited 226 s just for a free slot.",
    "size": "8 builds at once: 3.0–3.2× a solo build before → 1.46× with builds split across hosts (lane); prod 21 of 872 builds waited > 5 s in 14 days, worst 226 s",
