@@ -1,6 +1,7 @@
 // Sandbox lifecycle API.
 // Reference: BUILD.md §8.2.
 
+import { PROC_IO_AUDIT_WINDOW_MS, procIoAuditRowFor } from '../procIoAuditFold';
 import { guestDeleteErrorResponse, guestFileErrorResponse, isGuestRoot } from './guestFileErrors';
 import { restoreFieldsFromRecord, LAST_START_KEY } from '../startRestore';
 import { sedSubstExpr } from './sedExpr';
@@ -25,7 +26,8 @@ import { templateNameById } from '../templateNames';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { audit as writeAudit } from '../audit';
-import { desc, inArray, isNull, ne, or, getTableColumns } from 'drizzle-orm';
+import { desc, inArray, isNull, ne, or, getTableColumns, is } from 'drizzle-orm';
+import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken } from '../hmac';
 import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes } from '../invmAgent';
 import {
@@ -66,6 +68,7 @@ import {
   hostInflightUnarchiveCount, unarchiveHomeSpillMax,
 } from '../scheduler';
 import { withSpawnSlot, SpawnBusyError } from '../spawnAdmission';
+import { admitInflight, consumeInflight, releaseInflight } from '../spawnInflightGate';
 import { capacityRelocationEligible, startRelocateOnCapacity } from '../startCapacityRelocation';
 import { reserveResidentStart, startAdmissionWaitMs } from '../startAdmission';
 import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY_AFTER_S } from '../wedgedSandbox';
@@ -1928,29 +1931,86 @@ async function waitForSandboxTarget(sbxId: string, currentState: string, target:
   return state;
 }
 
+/**
+ * The by-id sandbox read behind loadSbx, loadSbxLite and loadSbxCached, rendered
+ * to SQL ONCE per process instead of once per request.
+ *
+ * drizzle renders a query from the schema every time it runs. For `sandboxes`
+ * that means walking, quoting and joining ~70 columns plus the WHERE tree, for
+ * text that never changes. CPU profile of the Dev control plane under the L9
+ * read load (200 reads/s, 2026-10-18): drizzle was 30% of the JavaScript time on
+ * the read path, ~0.2 ms of it per by-id row load. That made it the largest
+ * single cost on GET /:id, /metrics and /usage, and on every write that loads
+ * its row first (expose, and exec on a cache miss). The single control-plane
+ * thread serves both, so a write queued behind that work.
+ *
+ * A prepared drizzle query keeps the rendered text and binds only `id` (and
+ * `orgId`). The rows are the same as before:
+ *   - scoped caller:  `id = $id AND org_id = $orgId`, which is orgScope() for
+ *     everyone but bare ADMIN_TOKEN;
+ *   - cross-org:      `id = $id`, which is orgScope()'s `true` for bare
+ *     ADMIN_TOKEN.
+ * The branch is isCrossOrgActor(), the predicate orgScope() itself uses, so the
+ * two cannot drift apart.
+ *
+ * A `db` that is not a drizzle database (the route unit tests stub the client
+ * with a bare select→from→where→limit chain) takes the per-call build, exactly
+ * the query this replaced.
+ */
+let preparable: boolean | undefined;
+const canPrepare = () => preparable ??= is(db, PgDatabase);
+const byIdWhere = (crossOrg: boolean) => crossOrg
+  ? eq(sandboxes.id, sqlExpr.placeholder('id'))
+  : and(eq(sandboxes.id, sqlExpr.placeholder('id')), eq(sandboxes.orgId, sqlExpr.placeholder('orgId')));
+const prepFull = (crossOrg: boolean) => db.select().from(sandboxes)
+  .where(byIdWhere(crossOrg)).limit(1).prepare(crossOrg ? 'sbx_by_id_full_any' : 'sbx_by_id_full_org');
+const prepLite = (crossOrg: boolean) => db.select(SANDBOX_LIST_COLUMNS).from(sandboxes)
+  .where(byIdWhere(crossOrg)).limit(1).prepare(crossOrg ? 'sbx_by_id_lite_any' : 'sbx_by_id_lite_org');
+const sbxByIdQ: { full: Partial<Record<'any' | 'org', ReturnType<typeof prepFull>>>; lite: Partial<Record<'any' | 'org', ReturnType<typeof prepLite>>> } = { full: {}, lite: {} };
+const byIdParams = (auth: AuthCtx, id: string, crossOrg: boolean) => crossOrg ? { id } : { id, orgId: auth.orgId };
+
+/** Every column, env_vars included. */
+export async function sandboxRowById(auth: AuthCtx, id: string): Promise<typeof sandboxes.$inferSelect | undefined> {
+  if (!canPrepare()) {
+    const [row] = await db.select().from(sandboxes).where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1);
+    return row;
+  }
+  const crossOrg = isCrossOrgActor(auth);
+  const q = sbxByIdQ.full[crossOrg ? 'any' : 'org'] ??= prepFull(crossOrg);
+  const [row] = await q.execute(byIdParams(auth, id, crossOrg));
+  return row;
+}
+
+/** Every column but env_vars (SANDBOX_LIST_COLUMNS). */
+export async function sandboxLiteRowById(auth: AuthCtx, id: string): Promise<SandboxRow | undefined> {
+  if (!canPrepare()) {
+    const [row] = await db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1);
+    return row;
+  }
+  const crossOrg = isCrossOrgActor(auth);
+  const q = sbxByIdQ.lite[crossOrg ? 'any' : 'org'] ??= prepLite(crossOrg);
+  const [row] = await q.execute(byIdParams(auth, id, crossOrg));
+  return row;
+}
+
 // Owner-scoped fetch — admins see everything, normal callers see only their org.
+// Super-admin via SESSION (cookie / dashboard) scopes to active org — a
+// logged-in operator browsing as themselves should see what their current org
+// sees, not every org's data. ADMIN_TOKEN bearer still bypasses (ops scripts /
+// SDK need cross-org access). Both rules live in orgScope()/isCrossOrgActor().
 async function loadSbx(c: any) {
   const auth = c.get('auth');
   const id = c.req.param('id');
-  const [sbx] = await db.select().from(sandboxes).where(and(
-    eq(sandboxes.id, id),
-    // Super-admin via SESSION (cookie / dashboard) scopes to active org —
-    // a logged-in operator browsing as themselves should see what their
-    // current org sees, not every org's data. ADMIN_TOKEN bearer still
-    // bypasses (ops scripts / SDK need cross-org access).
-    orgScope(auth, sandboxes),
-  )).limit(1);
+  const sbx = await sandboxRowById(auth, id);
   return { sbx, auth, id };
 }
 
-// loadSbx without env_vars, for routes that never use the values (GET /:id).
+// loadSbx without env_vars, for routes that never use the values (GET /:id,
+// /metrics, /usage, /expose).
 async function loadSbxLite(c: any) {
   const auth = c.get('auth');
   const id = c.req.param('id');
-  const [sbx] = await db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(and(
-    eq(sandboxes.id, id),
-    orgScope(auth, sandboxes),
-  )).limit(1);
+  const sbx = await sandboxLiteRowById(auth, id);
   return { sbx, auth, id };
 }
 
@@ -2193,14 +2253,9 @@ async function loadSbxCached(c: any) {
   const key = `${isCrossOrgActor(auth) ? '*' : auth.orgId}:${id}`;
   const hit = sbxCache.get(key);
   if (hit && hit.expires > Date.now()) return { sbx: hit.row, auth, id };
-  const [sbx] = await db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(and(
-    eq(sandboxes.id, id),
-    // Super-admin via SESSION (cookie / dashboard) scopes to active org —
-    // a logged-in operator browsing as themselves should see what their
-    // current org sees, not every org's data. ADMIN_TOKEN bearer still
-    // bypasses (ops scripts / SDK need cross-org access).
-    orgScope(auth, sandboxes),
-  )).limit(1);
+  // Same org scope as the key above (orgScope/isCrossOrgActor), every column but
+  // env_vars.
+  const sbx = await sandboxLiteRowById(auth, id);
   sbxCache.set(key, { row: sbx, expires: Date.now() + CACHE_TTL_MS });
   // Bound the map; 10k entries is plenty for any realistic burst.
   if (sbxCache.size > 10_000) {
@@ -2290,6 +2345,14 @@ async function loadProcTarget(c: any): Promise<{ sbx: any; auth: AuthCtx; id: st
   }
   bumpActivity(id);
   return { sbx, auth, id };
+}
+
+// stdin/resize audit is folded per process and window (procIoAuditFold.ts):
+// one row per call saturated the shared database on 2026-10-18.
+function auditProcIo(auth: AuthCtx, action: string, sbxId: string, handle: string, c: any): void {
+  const row = procIoAuditRowFor(c, action, sbxId, handle);
+  if (!row) return;
+  fireForget('audit', audit(auth, action, sbxId, c, { handle, calls_since_last_row: row.callsSinceLastRow, window_ms: PROC_IO_AUDIT_WINDOW_MS }));
 }
 
 // Handles are opaque to the control plane — the guest mints them (`p_<16 hex>`,
@@ -3447,6 +3510,34 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // is its own outage.
     let reconcileRetriesLeft = 1;
 
+    const inflightExceeded = (inflight: number, cap: number) =>
+      c.json({ error: `too many starts in flight (${inflight}/${cap}) — wait a few seconds, or ask the operator to raise PT_ORG_MAX_INFLIGHT`, inflight, cap }, 429);
+
+    // Decided once per request, so the in-flight admission below and the lock
+    // decision inside the transaction (and its retries) always agree.
+    const skipSpawnLock = auth.role !== 'admin' && shouldSkipSpawnLock(auth.orgId);
+
+    // THE IN-FLIGHT CAP WHEN THE SPAWN LOCK IS SKIPPED. The in-transaction count
+    // below is only race-free under the per-org lock: without it, concurrent
+    // creates cannot see each other's uncommitted rows and all of them pass (40
+    // of 40 admitted against a cap of 20 on the load lane). So a create that
+    // skips the lock is admitted HERE instead, by one short statement on its own
+    // connection that counts and records the admission atomically, and the
+    // transaction never serializes on it. The admission is consumed by the
+    // sandbox INSERT's own commit or given back in the finally below; a crashed
+    // create's admission expires. See spawnInflightGate.ts.
+    let inflightAdmissionId: string | null = null;
+    let inflightAdmissionConsumed = false;
+    // True when the admission above actually counted this create; false (the
+    // statement failed and the gate let it through) keeps the in-tx count.
+    let inflightGated = false;
+    if (skipSpawnLock) {
+      const adm = await admitInflight(auth.orgId, orgLimits(auth.orgId).inflight);
+      if (!adm.admitted) return inflightExceeded(adm.inflight, adm.cap);
+      inflightAdmissionId = adm.id;
+      inflightGated = adm.gated;
+    }
+
     try {
     while (true) {
     // Bounded concurrency for the spawn transaction — see spawnAdmission.ts.
@@ -3485,10 +3576,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // it (unique indexes with post-tx 409/503; schedule()'s FOR UPDATE) —
         // which is exactly why the admin path skips it. Behind a fail-safe flag
         // (default OFF = always lock), skip it for such an org so its creates
-        // stop serializing. Finite-pool orgs always keep the lock. Everything
-        // else in this block (idempotency resolution, inflight + pool gates)
-        // still runs unchanged.
-        if (!shouldSkipSpawnLock(auth.orgId)) {
+        // stop serializing. Finite-pool orgs always keep the lock. The in-flight
+        // cap is NOT backstopped by anything here, so a create that skips the
+        // lock was already admitted against it before this transaction (see
+        // inflightAdmissionId above) and skips the count below. Idempotency
+        // resolution and the pool gate still run unchanged.
+        if (!skipSpawnLock) {
           const spawnLockKey = `sbx-spawn:${auth.orgId}:${effectiveRegion ?? 'any'}`;
           await tx.execute(sqlExpr`select pg_advisory_xact_lock(hashtext(${spawnLockKey}))`);
         }
@@ -3544,8 +3637,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // may hold RUNNING at once. 0 = unlimited (enterprise/default → skipped, so Kortix
         // is never gated). Race-safe: inside the same per-org advisory lock as the count /
         // inflight gates, so SUM+INSERT is atomic.
+        //
+        // Without the lock (skipSpawnLock) this count would race, and the create
+        // was already admitted against the cap before the transaction, so the
+        // query is not sent at all. Only if that admission could not run
+        // (inflightGated false, it failed open) does the old count still apply.
         const [inflightRows, pv] = await Promise.all([
-          tx.execute(sqlExpr`
+          inflightGated ? Promise.resolve(null) : tx.execute(sqlExpr`
             SELECT count(*)::int AS inflight FROM sandboxes
              WHERE org_id = ${auth.orgId}
                AND deleted_at IS NULL
@@ -3553,8 +3651,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           `) as any,
           poolViolation(tx, auth.orgId, body.cpu, body.ram_mb, body.disk_gb),
         ]);
-        const inflight = inflightRows[0].inflight as number;
-        if (inflight >= inflightCap) { outcome = { kind: 'inflight_exceeded', inflight, cap: inflightCap }; return; }
+        if (inflightRows) {
+          const inflight = inflightRows[0].inflight as number;
+          if (inflight >= inflightCap) { outcome = { kind: 'inflight_exceeded', inflight, cap: inflightCap }; return; }
+        }
         if (pv) { outcome = { kind: 'pool_exceeded', ...pv }; return; }
         // (Prepaid-credit gate runs PRE-tx above — an in-tx copy here poisoned
         // the transaction on transient query errors; see the gate's comment.)
@@ -3747,6 +3847,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // avoids an unhandled rejection.
       const watermarkWrite = ensureWatermark(sbxId, new Date(), tx);
       watermarkWrite.catch(() => {});
+      // The in-flight admission ends in the SAME commit that makes this row
+      // provisioning, so the org's in-flight count never sees both or neither.
+      // Lazy, like the INSERT: it rides the same pipelined round trip.
+      const admissionConsume = inflightAdmissionId ? consumeInflight(tx, auth.orgId, inflightAdmissionId) : null;
       // Plain path (no secret bindings, no mounts, no idempotency key): the
       // sandbox row, its billing watermark, and the host_commands enqueue below
       // are three INDEPENDENT INSERTs with no read-back, so they pipeline on the
@@ -3759,9 +3863,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         && attachSet.length === 0 && preparedMounts.length === 0 && !idemKey;
       let pendingSpawnWrites: Promise<unknown> | null = null;
       if (collapseSpawnWrites) {
-        pendingSpawnWrites = Promise.all([sandboxInsert, watermarkWrite]);
+        pendingSpawnWrites = Promise.all([sandboxInsert, watermarkWrite, admissionConsume]);
       } else {
-        await Promise.all([sandboxInsert, watermarkWrite]);
+        await Promise.all([sandboxInsert, watermarkWrite, admissionConsume]);
       }
 
       // ── THE BINDING ROWS, BEFORE THE COMMAND ────────────────────────────────
@@ -4010,6 +4114,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
       outcome = { kind: 'cold', sbxId, placement, useRestore, placedPool: hostRow?.pool ?? placement.pool ?? null };
     }), { alsoRetry: isVsockCidCollision }));
+    // Committed with the sandbox INSERT, so the admission was deleted with it.
+    // Any other outcome committed nothing that holds the slot.
+    if (outcome?.kind === 'cold') inflightAdmissionConsumed = true;
     // THE DEFERRED RECOMPUTE, run here and only here: the transaction has ended,
     // so the advisory lock is released and this request holds no pooled
     // connection. Retry the whole admission once — a leaked allocation dropped
@@ -4084,6 +4191,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         return c.json({ error: 'host saturated — could not allocate a vsock cid', code: 'capacity' }, 503);
       }
       throw e;
+    } finally {
+      // Every exit that did not commit a sandbox gives its in-flight slot back
+      // now: a refusal from inside the transaction, a shed, an error. Awaited,
+      // so the next create from this org already sees the slot free.
+      if (inflightAdmissionId && !inflightAdmissionConsumed) await releaseInflight(inflightAdmissionId);
     }
 
     // POST-COMMIT WAKE. The sandbox.create/restore_clone enqueue above runs INSIDE the
@@ -4125,9 +4237,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (outcome.kind === 'name_taken') {
       return c.json({ error: `name '${outcome.name}' is already in use by another active sandbox in this org`, code: 'name_taken', name: outcome.name }, 409);
     }
-    if (outcome.kind === 'inflight_exceeded') {
-      return c.json({ error: `too many starts in flight (${outcome.inflight}/${outcome.cap}) — wait a few seconds, or ask the operator to raise PT_ORG_MAX_INFLIGHT`, inflight: outcome.inflight, cap: outcome.cap }, 429);
-    }
+    if (outcome.kind === 'inflight_exceeded') return inflightExceeded(outcome.inflight, outcome.cap);
     if (outcome.kind === 'pool_exceeded') {
       const unit = outcome.resource === 'cpu' ? 'vCPU' : outcome.resource === 'disk_gb' ? 'GB disk' : 'MB RAM';
       return c.json({
@@ -5138,7 +5248,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     try { r = await procStdin(t.sbx.id, handle, data, body.close); }
     catch (e: any) { return guestTransportError(c, e); }
     if (!r.ok) return procError(c, r);
-    fireForget('audit', audit(t.auth, 'sandbox.proc_stdin', t.id, c));
+    auditProcIo(t.auth, 'sandbox.proc_stdin', t.id, handle, c);
     return c.json({ written: r.written ?? 0, closed: body.close });
   })
 
@@ -5176,7 +5286,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     try { r = await procResize(t.sbx.id, handle, body.cols, body.rows); }
     catch (e: any) { return guestTransportError(c, e); }
     if (!r.ok) return procError(c, r);
-    fireForget('audit', audit(t.auth, 'sandbox.proc_resize', t.id, c));
+    auditProcIo(t.auth, 'sandbox.proc_resize', t.id, handle, c);
     return c.json({ ok: true, cols: body.cols, rows: body.rows });
   })
 
@@ -5696,7 +5806,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // SAME source as /:id/usage, so the two endpoints never disagree — and no
   // per-call guest exec. E2B Sandbox.getMetrics()-ish shape.
   .get('/:id/metrics', async (c) => {
-    const { sbx } = await loadSbx(c);
+    const { sbx } = await loadSbxLite(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // Metrics poll = user action → reset the auto-stop timer so a dashboard
     // left open on the metrics panel doesn't auto-stop an ephemeral sandbox.
@@ -5731,7 +5841,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // by the heartbeat, so the caller gets storage pressure for free.
   .get('/:id/usage', async (c) => {
     const id = c.req.param('id');
-    const { sbx, auth } = await loadSbx(c);
+    const { sbx, auth } = await loadSbxLite(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     const since = c.req.query('since_ms') ? parseInt(c.req.query('since_ms')!) : undefined;
     const usage = await getSandboxUsage(auth.orgId, id, since);
@@ -8411,7 +8521,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const body = exposeReqSchema.parse(await c.req.json());
 
-    const { sbx } = await loadSbx(c);
+    // Lite: the handler reads state and deletedAt, and exposePorts reads the row
+    // itself. The full row carried env_vars (prod: ~24 KB average) on every
+    // re-expose, which clients send every ~5 s.
+    const { sbx } = await loadSbxLite(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running' }, 409);
 

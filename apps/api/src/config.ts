@@ -156,7 +156,7 @@ const TIER_NUMERIC_FIELDS = new Set([
 // appsEnabled() reads `apps !== false` (config.ts, and the flags.apps_enabled
 // description). A validator that only understood numbers would reject the
 // documented dark-launch value {"apps": false}.
-const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'volumes', 'volV1', 'rootVolume', 'volNodeShare', 'volNodeShareXnode', 'volPrewarm']);
+const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'volumes', 'volV1', 'rootVolume', 'volNodeShare', 'volNodeShareXnode', 'volSeqStream', 'volPrewarm', 'templatePublishPrewarm']);
 
 // Fields which the Admin UI may patch on one organization.  This is deliberately
 // an allow-list for *writes*, while validateOrgOverrides remains forward
@@ -175,7 +175,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
   'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb', 'maxRetentionDays',
   'auditMaxRows', 'auditMaxAgeDays', 'maxTemplateSizeMb',
-  'volumes', 'volV1', 'rootVolume', 'volNodeShare', 'volNodeShareXnode', 'volPrewarm', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB',
+  'volumes', 'volV1', 'rootVolume', 'volNodeShare', 'volNodeShareXnode', 'volSeqStream', 'volPrewarm', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB',
+  'templatePublishPrewarm',
 ]);
 
 /**
@@ -672,7 +673,9 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.vol_root_volume_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Sandboxes may boot from a volume (create option root_volume): the root disk is a volume, a stop is a final commit and nothing stays on the host, a start cold-boots the head on any host. Requires volumes v1 for the org. Per-org: limits.org_overrides[orgId].rootVolume = true enables one org while this is off, false disables one org while it is on. While on, every template build also builds its root-volume seed.' },
   'flags.vol_node_share_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Node share (docs/internal/volume-node-share-plan.md): a mount attached with share "node" is served from one replica per compute node instead of a private disk. A request only; the control plane records share_effective and falls back to private when the host, guest or mount does not allow it. Requires volumes v1 for the org. Per-org: limits.org_overrides[orgId].volNodeShare = true enables one org while this is off, false disables one org while it is on. In P1 a volume is node-shared on one host at a time; a node request on another host runs private (replica_elsewhere).' },
   'flags.vol_node_share_xnode': { type: 'boolean', default: false, category: 'flags', description: 'Node share across nodes (docs/internal/volume-node-share-plan.md, P2). On: a node replica on a host at vol_v >= 9 is a full drive-sync participant (other writers\' changes reach it through volume.logapply / volume.sync, applied into the host filesystem), and a volume may have one replica per such host, so node attachments on several hosts converge through the drive change log. Off: P1 (one replica host per volume, replica_elsewhere elsewhere; replicas see other writers only after they reopen). Needs flags.vol_node_share_enabled (or the org\'s volNodeShare). Per-org: limits.org_overrides[orgId].volNodeShareXnode = true / false. To revert fully once replicas on several hosts exist, turn on flags.vol_node_share_drain.' },
+  'flags.vol_seq_stream': { type: 'boolean', default: false, category: 'flags', description: 'Sequencer stream for node replicas (docs/internal/volume-node-share-plan.md, P3). On: a node-shared volume whose every replica host is at vol_v >= 10 streams each closed small-file change (put of a file up to 64 KiB, delete, empty folder made or removed) from the writer replica to the control plane as it happens, which orders it in the volume\'s drive change log and pushes it to every other replica at once (cross-node visibility in tens of ms instead of ~1.2 s). Everything else, and every change\'s durability, still goes through the commit and the merge, which stay the authority. Off: the P2 path alone. Needs flags.vol_node_share_xnode (or the org\'s volNodeShareXnode). Per-org: limits.org_overrides[orgId].volSeqStream = true / false.' },
   'flags.vol_node_share_drain': { type: 'boolean', default: false, category: 'flags', description: 'Node share drain: every new attachment runs private (share_fallback_reason "draining") regardless of flags.vol_node_share_enabled, and existing node attachments are converted back to private by the region leader every 15 s (vol/nodeReplicas.ts reconcileNodeShareDrain; on demand: POST /internal/admin/vol/node-share/drain).' },
+  'flags.template_publish_prewarm': { type: 'boolean', default: false, category: 'flags', description: 'Pre-assemble a NEW template on every eligible host when it is published (templatePrewarm.ts prewarmFreshTemplates), so the first create on each host clones a ready rootfs instead of fetching and assembling it. Lane 2026-10-17: the first creates after a new 2 GB template took 10-16 s (4-5x warm) because every host pulled it inside the first wave. Bounded: templates created in the last 2 h whose org spawned from any of its templates in the last 24 h (or global ones), newest first; general-pool, healthy hosts under 75% data disk; one template.materialize in flight per host; at most 6 publish prewarms per host per hour and 8 in flight per region; once per (host, template). The host runs it in its background heavy-op slot, behind any user create. Per-org: limits.org_overrides[orgId].templatePublishPrewarm = true/false.' },
   'flags.vol_prewarm_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Volume prewarm (P4, docs/internal/volume-node-share-plan.md): when a node replica opens, or a create or hot attach places a volume on a host, the control plane sends that host volume.prewarm, which pulls the commit\'s blocks (ext4 metadata first) into its block cache in the background, ahead of the first reads. Advisory: nothing waits on it. Only hosts that advertise volPrewarmV >= 1. Per-org: limits.org_overrides[orgId].volPrewarm = true/false.' },
   'flags.vol_l2_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Volume blocks are read and filled through the regional L2 cache. Sent to hosts in every mount payload as policy.l2.' },
   'flags.vol_fast_commit_ack': { type: 'boolean', default: false, category: 'flags', description: 'A volume commit acks once its blocks sit on host L1 plus L2 NVMe and the S3 PUT follows behind. No effect unless flags.vol_l2_enabled is on.' },
@@ -879,7 +882,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // high-volume unlimited-pool org. For such an org the lock guards nothing
   // (see shouldSkipSpawnLock / the create-tx comment), which is exactly why
   // the admin path already skips it.
-  'limits.spawn_skip_lock_unlimited_orgs': { type: 'boolean', default: false, category: 'limits', description: 'PERF: skip the per-org/region sbx-spawn advisory lock on create for an org whose AGGREGATE resource pool is UNLIMITED on every dimension (enterprise/default, e.g. Kortix). OFF (default) = every non-admin create takes the lock — current behaviour, FAIL-SAFE. The lock only serializes same-org same-region creates; for an unlimited-pool org it protects nothing: poolViolation is a no-op (orgPoolUnlimited), name uniqueness is backstopped by sandboxes_org_name_uniq (post-tx 23505 -> 409 name_taken), vsock-cid by sandboxes_host_vsock_cid_uniq + withRetry (post-tx 503), host capacity by schedule() SELECT..FOR UPDATE + atomic UPDATE hosts, pool-connection exhaustion by withSpawnSlot. That invariant set is identical to the admin path, which already skips the lock. Finite-pool orgs always keep it. Turning it ON lowers create pickup for a high-volume unlimited-pool org; after enabling, watch create pickup p90 and the name_taken/vsock 409/503 rates.' },
+  'limits.spawn_skip_lock_unlimited_orgs': { type: 'boolean', default: false, category: 'limits', description: 'PERF: skip the per-org/region sbx-spawn advisory lock on create for an org whose AGGREGATE resource pool is UNLIMITED on every dimension (enterprise/default, e.g. Kortix). OFF (default) = every non-admin create takes the lock — current behaviour, FAIL-SAFE. The lock only serializes same-org same-region creates; for an unlimited-pool org it protects nothing: poolViolation is a no-op (orgPoolUnlimited), name uniqueness is backstopped by sandboxes_org_name_uniq (post-tx 23505 -> 409 name_taken), vsock-cid by sandboxes_host_vsock_cid_uniq + withRetry (post-tx 503), host capacity by schedule() SELECT..FOR UPDATE + atomic UPDATE hosts, pool-connection exhaustion by withSpawnSlot, the per-org in-flight cap by sandbox_spawn_admit() (spawnInflightGate.ts: one short admission statement before the create tx, not the lock). That invariant set is identical to the admin path, which already skips the lock. Finite-pool orgs always keep it. Turning it ON lowers create pickup for a high-volume unlimited-pool org; after enabling, watch create pickup p90 and the name_taken/vsock 409/503 rates.' },
   'create.collapse_spawn_tx': { type: 'boolean', default: false, category: 'limits', description: 'PERF: collapse the spawn transaction\'s round trips. Reuses the already-read host row for the snapshot-presence check, and on the plain create path (no secret bindings, no mounts, no idempotency key) pipelines the sandbox INSERT, billing watermark and host command on the transaction\'s connection. OFF (default) = the sequential path, current behaviour.' },
   // EXPERIMENTAL apps quota (flags.apps_enabled). Default max live apps per org.
   'limits.org_max_apps': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_APPS ?? '5'), min: 0, max: 1_000_000, category: 'limits', description: 'Default max live apps per org (EXPERIMENTAL /v1/apps). Per-org overrides via limits.org_overrides[orgId].apps.' },
@@ -1048,7 +1051,9 @@ export const K = {
   VOL_NODE_SHARE:   'flags.vol_node_share_enabled',
   VOL_NODE_SHARE_DRAIN: 'flags.vol_node_share_drain',
   VOL_NODE_SHARE_XNODE: 'flags.vol_node_share_xnode',
+  VOL_SEQ_STREAM:   'flags.vol_seq_stream',
   VOL_PREWARM:      'flags.vol_prewarm_enabled',
+  TEMPLATE_PUBLISH_PREWARM: 'flags.template_publish_prewarm',
   VOL_PREWARM_MAX_BYTES: 'vol.prewarm_max_bytes',
   VOL_NODE_SHARE_REPLICA_CAP: 'vol.node_share_replica_cap',
   VOL_FAST_COMMIT_ACK: 'flags.vol_fast_commit_ack',
@@ -1727,6 +1732,23 @@ export function volNodeShareXnode(orgId: string): boolean {
 }
 
 /**
+ * The sequencer stream (P3, vol/seqStream.ts): an org with node share across
+ * nodes (volNodeShareXnode) AND (its volSeqStream override, else
+ * flags.vol_seq_stream). Only the org's half of the rule: a volume streams
+ * when this holds and every host with a live replica of it is at
+ * VOL_V_SEQ_STREAM.
+ */
+export function volSeqStream(orgId: string): boolean {
+  if (!volNodeShareXnode(orgId)) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { volSeqStream?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.volSeqStream; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  return cfgBool(K.VOL_SEQ_STREAM);
+}
+
+/**
  * Volume prewarm (vol/prewarm.ts): volumes v1 for the org AND (the org's
  * volPrewarm override, else flags.vol_prewarm_enabled).
  */
@@ -1738,6 +1760,26 @@ export function volPrewarmEnabled(orgId: string): boolean {
   if (override === true) return true;
   if (override === false) return false;
   return cfgBool(K.VOL_PREWARM);
+}
+
+/**
+ * Who gets a new template pre-assembled on every host at publish
+ * (templatePrewarm.ts prewarmFreshTemplates): `all` is
+ * flags.template_publish_prewarm, `on` / `off` are the orgs whose
+ * limits.org_overrides[orgId].templatePublishPrewarm is true / false. A global
+ * template (no org) follows the flag alone. Read per call, so it retunes live.
+ */
+export function templatePublishPrewarmScope(): { all: boolean; on: string[]; off: string[] } {
+  const on: string[] = [];
+  const off: string[] = [];
+  let overrides: Record<string, { templatePublishPrewarm?: unknown }> = {};
+  try { overrides = cfgJson<Record<string, { templatePublishPrewarm?: unknown }>>(K.ORG_OVERRIDES) || {}; }
+  catch { overrides = {}; }
+  for (const [orgId, o] of Object.entries(overrides)) {
+    if (o?.templatePublishPrewarm === true) on.push(orgId);
+    else if (o?.templatePublishPrewarm === false) off.push(orgId);
+  }
+  return { all: cfgBool(K.TEMPLATE_PUBLISH_PREWARM), on, off };
 }
 
 /** flags.vol_node_share_drain: every attachment runs private. */

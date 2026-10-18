@@ -1526,7 +1526,17 @@ async function cycle(): Promise<void> {
   // not spend p50 11s / p95 13.6s assembling ~20k chunks inside a user's session
   // start. Not awaited and never fatal — it is an optimisation, and the host
   // runs it under heavyOp so a booting guest always wins the disk.
-  void (await import('./templatePrewarm')).prewarmTemplates()
+  //
+  // NEW templates first (flags.template_publish_prewarm): a template nobody has
+  // spawned yet is not "hot", so the pass below never warms it, and its first
+  // wave of creates fetched and assembled it on every host at once (lane
+  // 2026-10-17: 10-16 s). Sequential, so the two passes never race for the
+  // same host's one materialize slot. Inert, with no query, while the flag and
+  // every org override are off.
+  const prewarm = await import('./templatePrewarm');
+  void prewarm.prewarmFreshTemplates()
+    .catch((e: any) => console.warn(`[prewarm] publish pass failed: ${e?.message ?? e}`))
+    .then(() => prewarm.prewarmTemplates())
     .catch((e: any) => console.warn(`[prewarm] pass failed: ${e?.message ?? e}`));
 
   // (h3) FOLLOW THE ORG. Copy a new template into this region as soon as it is
@@ -2108,6 +2118,27 @@ async function cycle(): Promise<void> {
         }
       } catch (e: any) {
         console.warn(`[reconciler] idempotency-key purge err: ${e?.message ?? e}`);
+      }
+      // sandbox_spawn_admissions: an expired admission (a create that died
+      // between admission and commit) already stopped counting at expires_at,
+      // and the org's next create deletes it. This catches the orgs that never
+      // create again. SKIP LOCKED: never wait on a row a create is consuming.
+      try {
+        const reapedAdmissions = await db.execute(sql`
+          DELETE FROM sandbox_spawn_admissions
+           WHERE id IN (
+             SELECT id FROM sandbox_spawn_admissions
+              WHERE expires_at < NOW()
+              LIMIT 5000
+                FOR UPDATE SKIP LOCKED
+           )
+           RETURNING id
+        `);
+        if ((reapedAdmissions as any[]).length > 0) {
+          console.log(`[reconciler] purged ${(reapedAdmissions as any[]).length} expired in-flight admissions`);
+        }
+      } catch (e: any) {
+        console.warn(`[reconciler] in-flight admission purge err: ${e?.message ?? e}`);
       }
     }
 

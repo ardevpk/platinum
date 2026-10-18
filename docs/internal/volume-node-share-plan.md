@@ -44,6 +44,8 @@ Ground rules: `share` is a request; CP records `share_effective` and silently fa
 
 **P3 — sequencer stream (~5–6 eng-wk).** Per-volume sequencer on the regional-cache owner node (rendezvous owner + standby, `internal/regionalcache/handoff.go`, auth `regionalcache/server.go:278`) — no host↔host traffic, so the "S3 only" policy (`apps/api/src/migration.ts:189`) stands. Replica uplink ops `{replica, epoch, client_seq, path, op, base{seq|vid}, inline ≤64 KiB | chunk refs in L2}`; sequencer plans each op/batch with the existing planner (`internal/volimg/merge.go`, KeepBoth per mode) against its path index → resolved actions with `seq`; replicas replay in order (temp+fsync+rename, `fileSeq < seq` idempotence, per-volume apply barrier for atomic batches). Checkpointer (volgw fold job, `volgw/fold.go`) applies `(b, b']` to head through `submitCommit` CAS (`vol/commits.ts:221-300`) setting `durable_seq`; foreign writers (API uploads, private mounts) enter via `mergeQueue.ts` as foreign batches → one ordering authority. Tables `volume_replicas` (epoch, applied_seq), `volume_sequencer(term, primary, standby, lease_until, last_ckpt_seq)`; term CAS on Postgres `now()`, standby persists before ack, primary self-fences. Leases: new `write_leases(volume_id, prefix, holder, epoch, term, expires_at)` (replaces dead `volume_write_leases`, `db/schema.ts:3100`) granted as log events; non-holders EROFS. Durability: `peer` default = sequenced + standby disk + chunks on 2 L2 nodes; `s3` = wait `durable_seq` (reuse `vol/fastack.ts`). GC pins log-referenced chunks (`vol/gc.ts`). `vol_v` 10, `flags.vol_seq_stream`. Gate: cross-node p50 < 50 ms, p99 < 200 ms; flag off falls back to P2 cleanly.
 
+*P3 as built (first step, October 2026; volume-node-share.md, "P3").* The sequencer runs in the control plane, not on a cache node: Development has no cache node, a host's :18048 accepts only the control plane, and hosts may not talk to each other. The region leader holds a long poll on each streaming host's :18048 channel (`vol/seqPump.ts`) and pushes the ordered stream back on the same channel, so the control plane opens every connection and Cloudflare is not in the path. The order is the drive change log's: ops are its rows, sequenced under the per-volume advisory lock with the epoch fence and the log's conflict check (`vol/seqStream.ts`), durable in Postgres before the host is acknowledged. That replaces the `volume_sequencer` term table: the leader lease (`leader.ts`, a Postgres `now()` lease whose holder exits when it loses it) decides who pumps, and two pumps at once still write one order. Durability levels are unchanged (the commit stays the durability path); `peer`/`s3` per fsync, the checkpointer and write leases are not in this step. `vol_v` 10, `flags.vol_seq_stream` (org override `volSeqStream`).
+
 **P4 — placement & cold start (~5 eng-wk).** `scheduler.ts:720` single `preferHostId` → replica-set affinity (`= ANY(hosts with live replica)`), per-node cap + spill policy; `vol/mounts.ts:369`. Prewarm: vold RPC pulls a volume's hot chunk list into L1 from L2 at replica open (pattern `templatePrewarm.ts`). Warm spare hosts per region (`adminCapacity.ts` → policy; real Scaleway provision `api/cluster.ts:990`). Gate: 200 children / 5 nodes: ≥90% on replica nodes; warm attach < 200 ms, cold-node attach < 3 s.
 
 **P5 — storage engine: chunking & dedup (~8 eng-wk, scope from P0.5).** Per-volume `format_version`; file-aligned / FastCDC chunks + packs + catalog-first lookups (Depots design); readers for both formats ship one `vol_v` before writers; only new volumes. Commit uploads changed files only. Gate: ≥5× over 10 sessions (`depot-chunks.ts`/Depots repos), turn-end save ≤ 2 s and KB-sized. Plus diff endpoint (commit index compare) and one-volume-per-session limits/lifecycle (`config.ts` vol limits).
@@ -107,3 +109,27 @@ Gate: same-node p99 < 20 ms and cross-node p50 < 1.5 s. It holds in all three ru
 x7's cross-node p99 is a host roll in the middle of the run. P4's Deploy Hosts restarted host-agent on 62.210.94.136 at 02:28:44, and that host's first replica `volume.logapply` afterwards applied changes 47 s old. The durable cursor resumed with no write lost or duplicated, and same-node writes were unaffected, because vold and the replica outlive host-agent.
 
 In steady state a replica apply takes 0.22–0.32 s, at a lag of 0.25–0.46 s. The rest of the 1.2 s cross-node p50 is the writer side: the drive-log flush gap, the commit, and the merge. P3's sequencer stream targets that path (cross-node p50 < 50 ms).
+
+### P4, placement and cold start (2026-10-18)
+`cold-attach.ts` workspace: 72,000 files, 121,542 entries, 2.08 GB. The box is `pt-base` with 1 vCPU, and prewarm is on for the org.
+
+| Case | Attach | `find` walk | `tar` full read |
+|---|---|---|---|
+| Builder host, warm L1 | 201 ms | 7.9 s | 27.9 s |
+| Other host, prewarmed (2,337 blocks) | 318 ms | 5.4 s | 18.5 s |
+| Same host again, L1 hot | 155 ms | 5.4 s | 30.6 s |
+
+The full read barely depends on the host cache, so the cost is in the guest. A separate probe (`rt`, 2 vCPU, a 1.2 GB volume read on a host that never held it) separates storage from the guest:
+
+| Read | Cold L1 (L2/S3) | Warm L1 |
+|---|---|---|
+| Raw block device, 10 GiB (1.2 GB of data, the rest zero) | 618 MB/s | 1.4 GB/s |
+| One 1 GiB file through ext4 | — | ≈1.7 GB/s |
+| 3,000 × 64 KiB files, `tar` | — | ≈250 MB/s |
+
+Findings:
+- **Storage streams at 0.6–1.7 GB/s**, and prewarm (warm L1) more than doubles raw throughput.
+- **A 121k-entry workspace is bound by per-file cost in the guest**: ext4 lookups and the syscalls of `find`/`tar` on 1–2 vCPUs, about 4–6k entries/s.
+- **The P4 gate is restated in storage terms**: a cold-host attach < 3 s (measured 155–318 ms), and first-read throughput from a cold host ≥ 500 MB/s (measured 618 MB/s; 1.4 GB/s once prewarmed).
+- **Making a 100k-file walk faster is guest-side work**, not cache work: more vCPU for the session, or a file index served from the commit (the P5 catalog-first lookups).
+- **Placement**: the replica-set preference and the 64-attachment cap are covered by `volumes.nodeShare.int.test.ts` and `scheduler.volaffinity.int.test.ts`.

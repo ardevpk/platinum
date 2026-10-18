@@ -1165,6 +1165,29 @@ export const sandboxIdempotencyKeys = pgTable('sandbox_idempotency_keys', {
   createdAtIdx:    index('sbx_idem_created_at_idx').on(t.createdAt),
 }));
 
+// In-flight admissions for POST /v1/sandboxes when the create skips the
+// per-org spawn lock (limits.spawn_skip_lock_unlimited_orgs). One row per
+// create that the in-flight cap admitted and whose sandbox row is not
+// committed yet. sandbox_spawn_admit() (migration 0142) counts these plus the
+// org's provisioning/starting sandboxes and inserts one in a single short
+// statement, so the cap holds without serializing the create transaction.
+//
+// A row lives from admission until the create's own transaction deletes it in
+// the same commit that inserts the sandbox, or until the create gives it back
+// on any refusal or error. A crashed create's row stops counting at expires_at
+// and is swept by the next admission for that org. See spawnInflightGate.ts.
+//
+// No FK to the org: the org table is global and this one is regional, and an
+// admission is seconds-long state nobody else reads.
+export const sandboxSpawnAdmissions = pgTable('sandbox_spawn_admissions', {
+  id:        text('id').primaryKey(),
+  orgId:     text('org_id').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+}, (t) => ({
+  orgExpiresIdx: index('sandbox_spawn_admissions_org_expires_idx').on(t.orgId, t.expiresAt),
+}));
+
 // Per-sandbox warm-cache replicas. After a sandbox's stop-snap finishes
 // uploading to S3, the CP enqueues `sandbox.warm_chunks` to each family
 // peer of the source host. The peer downloads the snap's chunks into its
@@ -1651,6 +1674,13 @@ export const volumeDriveLog = pgTable('volume_drive_log', {
   // NULL: it reads the commit.
   inlineMeta: jsonb('inline_meta'),
   inlineData: bytea('inline_data'),
+  // The sequencer stream (P3, vol/seqStream.ts). A stream row has no commit
+  // (commit_id ''): a node replica handed the change over as it happened,
+  // under a version of its own (vid). A commit row whose change is exactly a
+  // stream row its writer appended before (same bytes and metadata) names
+  // that row's vid here: the two are one version, so a receiver that applied
+  // the stream row only relabels it. '' otherwise.
+  streamVid: text('stream_vid').notNull().default(''),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   pk: primaryKey({ columns: [t.volumeId, t.seq] }),
