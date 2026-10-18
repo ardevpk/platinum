@@ -478,6 +478,7 @@
  },
  "1688": {
   "note": "NVMe I/O scheduler none -> mq-deadline on every host (4 of 5 prod hosts run none, so ionice/ioprio does nothing). Host-wide I/O behaviour change: needs its OWN one-host canary with DiD on restore/fetch/create and stop latency before any full roll; do not bundle with another host change",
-  "measure": "canary one host: prod_effect restore/fetch/create + stop latency + iostat await, 24 h"
+  "measure": "canary one host: prod_effect restore/fetch/create + stop latency + iostat await, 24 h",
+  "blocked": "hold the merge until the train 4 full roll is done: it changes every host's NVMe I/O scheduler, so it must be the ONLY host change in its train and get its own one-host canary (restore/fetch/create DiD + stop latency + iostat await, 24 h)"
  }
 }
