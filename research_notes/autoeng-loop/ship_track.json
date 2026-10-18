@@ -459,5 +459,11 @@
   "gate": "release",
   "metric": "fetch",
   "evidence": "latency: remote chunk fetches get their own host budget and zero chunks take none; prod .122 13.5 s remote resume spent 6.45 s waiting for one of 64 shared slots; twin NEUTRAL +54.7% [-13.7,+81.9], e-value 90, no gates; merged main 7105001c6 2026-10-18"
+ },
+ "1690": {
+  "gate": "release",
+  "note": "L7 stream data loss: the CP SSE tail read 64 KiB then slept 100 ms (~640 KB/s cap) while the guest ring (256 KiB) overwrites; output above that was lost (Dev: 34% lost at 1 MB/s, 66% at 2 MB/s). procTail reads up to 1 MiB, re-reads at once after a full read.",
+  "evidence": "unit tests drop 376,888 / 378,888 bytes on main and 0 with the fix; local 16 streams x 20 s at 1 and 2 MB/s: 320/320 and 640/640 MB exact (main 202 MB); CP-only, correctness",
+  "measure": "Dev after merge: giga L7 (checks_load_cp) sha-verified bytes at 1 and 2 MB/s per stream; prod CP journal has no metric for it (no prod stream volume measured)"
  }
 }
