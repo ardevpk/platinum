@@ -1078,3 +1078,51 @@ Corrects the two stop-storm entries above, which blamed page-cache writeback.
   - Stop bursts are common: in 7 days, each host had 129–333 episodes of ≥ 5 uploads starting within 10 s (max 14), and ≥ 5 uploads were in flight 23–30% of the time.
   - Prod's public sockets retransmit about 4% since boot. Whether edge and guest traffic suffers from that is open.
 - **Side finding, fixed separately:** 4 of 5 prod hosts run NVMe `[none]`, so every ionice is a no-op there. #1688 pins `mq-deadline` from bootstrap, host-install and every roll.
+
+## load (twin + Dev, root cause, PR #1690): process output streams dropped every byte above ~640 KB/s; L9 not root-caused (2026-10-18)
+
+- **L7 `load.stream_firehose`, seen:**
+  - Twin run `20261017T142501-de1abe`: 8 boxes x 2 streams at 1 MB/s for 60 s. Every stream delivered ~38.5 of 60 MB (36% dropped, each hole reported as `dropped`), 642 KB/s per stream.
+  - Dev repro, one box and one stream for 20 s (`l7_repro.py`, run from the bench CP):
+
+    | rate | delivered | lost |
+    |---|---|---|
+    | 256, 512, 640 KB/s | all, byte-exact | 0 |
+    | 1 MB/s | 13.2 / 20 MB | 33.8% |
+    | 2 MB/s | 13.4 / 40 MB | 66% |
+
+    Every frame was exactly 65,536 B, and the first drop came at 0.53 s.
+- **Root cause:** the CP's SSE tail read 64 KiB per stream, then slept a fixed 100 ms: `apps/api/src/api/sandboxes.ts:2314,2318`, with the same constants in `compat/core/processService.ts:278-282`. That caps a stream at 64 KiB / (100 ms + 1 RPC). The guest ring is 256 KiB and never blocks the writer (`procmgr.go:49`, `procRing.Write :124`), so it evicts the rest. The guest behaves as designed.
+- **Fix, PR #1690 (not merged):**
+  - a 1 MiB read window;
+  - an immediate re-read after a full window;
+  - pacing that targets ~64 KiB per read, waiting 25-100 ms (unchanged at or below 640 KB/s);
+  - the first empty read keeps the flowing pace;
+  - a stream the RPC budget throttles retries after 25 ms, not 1 s.
+- **Proof so far:** the new route and compat tests drop 376,888 and 378,888 bytes on main, and 0 with the fix. A local A/B used the real route and transport against a fake host with `procRing` semantics, 16 streams for 20 s:
+
+  | rate per stream | main delivered | fix delivered |
+  |---|---|---|
+  | 1 MB/s | 202.4 / 320 MB | 320 / 320 MB, 16/16 exact |
+  | 2 MB/s | 202.4 / 640 MB | 640 / 640 MB, 16/16 exact |
+  | 4 MB/s | 202.4 / 1280 MB | 1268 / 1280 MB |
+
+  CP lag p99 was 2.7 ms on main and 2.9 ms with the fix; CPU went 6.5% -> 8.8%.
+- **Twin after-proof:** pending. The queue held priority-0 specs, so the twin was not taken.
+- **Harness caveat for L7's "event-loop lag 155 ms p99":**
+  - `/health` is timed by a thread inside the giga Python process, which shares the GIL with the 16 SSE reader threads.
+  - Locally, with the same client shape: the in-process probe p99 was 22-26 ms, a separate-process probe 3.2-3.4 ms at the same moment, and the CP's own timer lag p99 2.7 ms.
+  - So the 155 ms is most likely the harness. With the fix it parses ~60% more bytes/s, so the number can rise for the same reason.
+  - Suggest probing `/health` from a separate process.
+- **Seen once:** on Dev, a box's first stream at 256 KB/s lost 249,856 B (4.9%), a ~1-2 s stall. Three more runs on a second box were byte-exact. Cause unknown. With a bounded ring, any reader or guest stall longer than ring/rate drops bytes.
+- **L9 `load.api_read_saturation`:** twin `20261017T143443-0c8edc`, 198 reads/s.
+  - **Effect on writes:** expose p50 went 11.5 -> 15.3 ms and p99 23.3 -> 66.5 ms. exec p99 went 15.4 -> 28.9 ms.
+  - **Not root-caused, not fixed.**
+  - **DB is not the limit:** `db_active` max 3 of 28 conns, 0 lock waits.
+  - **CP CPU:** the CP process ran at 52% mean / 73% p99 CPU, about 2.6 ms of CPU per read. The 4-core bench box also runs Postgres and the giga runner.
+  - **The client alone does not explain it:** L9's client shape against a constant-latency server kept write p99 flat beside 200 reads/s (Mac).
+  - **Likely mechanism:** expose's sequential DB round trips each queue behind read handlers on a ~60-70%-busy single event loop.
+  - **Next:** `bun --cpu-prof` the CP during L9 to find the ~2.6 ms per GET, and run the generator off-box.
+  - **Side notes:**
+    - `ratelimit_would_deny{preauth_default}` counted 27,248 of ~36k reads, all from one source IP.
+    - `host_commands` took 102 seq scans of its 29.5k rows (3.0 M tuples) in 180 s, ~0.6/s whatever the mix: a periodic query, worth an index check.
