@@ -622,9 +622,12 @@ test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades
   // share_effective/replica_id/share_fallback_reason, the node-share model):
   // 1792268614953.
   //
+  // Moved for 0141 (volume_directory, the global record of where each volume
+  // lives): 1792305149570.
+  //
   // Updating this pin is the deliberate act the guard exists to force: a chain
   // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1792268614953);
+  expect(finalMigration.folderMillis).toBe(1792305149570);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
