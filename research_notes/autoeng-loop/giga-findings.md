@@ -1406,6 +1406,11 @@ The lead was: prod hosts lose 4–5% of TCP segments to S3 over IPv6 but ~0.1% o
     - without the niced backup `tar`+`zstd` share it would have been **35 s / 55 s**;
     - victims W8 (`start → 503 host saturated`) and `lifecycle.create_exec_delete` (11 of 390 `503 no capacity: cpu_saturated`) failed in other orgs.
     - W12 (autostop and wake): the preview-URL wake took **93.7 s** against 0.6 s in C0. Between 12:26:24 and 12:27:57 the hosts were ≥ 85% for 64–69% of the samples, backup `tar|zstd` was ~50% of the host and VMs 3–4%. Reps 2 and 3, with no backup running, woke in 0.57 s and 0.60 s.
+  - **Second run**, the release subset (`ll-20261018T144108-ae50`: C1+C2+C3+C6 at knee, 1 GB `pt-base` boxes, healthy lane):
+    - the hosts were ≥ 85% for 300 s / 540 s of ~1,600 s;
+    - without the niced backup share it would have been 55 s / 140 s;
+    - VMs used 14–15% of the host in those samples;
+    - W1 and W8 were ✗ on `start → 503 host saturated` and `create → 503 no capacity: cpu_saturated`.
   - **Prod (48 CPUs/host)**, read-only `/proc/stat` over 20 s, 2026-10-18 12:45 UTC. Guests are counted twice, so every host over-reports, and nice was 0–5% at that hour.
 
     | host | real busy | guest | published |
