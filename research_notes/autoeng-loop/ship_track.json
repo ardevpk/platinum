@@ -486,7 +486,8 @@
   "evidence": "correctness: fresh template's first creates on the build host failed-start 'rootfs missing (not built here)' (giga template.deep, Dev 2026-10-16); unit test materialize_concurrent_publish_test.go; twin NEUTRAL +52.5% e-value 64.7, 0 gates, giga_failed [] (template.deep identical A/B)"
  },
  "1673": {
-  "note": "2026-10-18 07:5x: flag-ON twin rating INVALID by the consistency check (host restore -28 ms, client -0 ms CI -15..+3): the exam frees no guest RAM, so FPR has nothing to drop. Path: flag-OFF rating (gh-perf-ch-free-page-reporting-d597073-flagoff, head 964b76c) is the merge gate; if NEUTRAL with 0 gates -> gate release + merge with the flag off; the flag gets its own one-host canary later."
+  "note": "2026-10-18 07:5x: flag-ON twin rating INVALID by the consistency check (host restore -28 ms, client -0 ms CI -15..+3): the exam frees no guest RAM, so FPR has nothing to drop. Path: flag-OFF rating (gh-perf-ch-free-page-reporting-d597073-flagoff, head 964b76c) is the merge gate; if NEUTRAL with 0 gates -> gate release + merge with the flag off; the flag gets its own one-host canary later.",
+  "noop": true
  },
  "1694": {
   "gate": "release",
@@ -535,6 +536,7 @@
   "gate": "release",
   "note": "prod-safe public egress shaper: prio root, band 1 = cake at PT_PUBLIC_EGRESS_MBIT for untagged IPv4/IPv6 to internet destinations, band 2 unshaped for VLAN pn2832/private destinations/non-IP; tc failure tears down (can only under-shape); unset = kernel default. Merge is a no-op everywhere (env unset).",
   "evidence": "lane .228 at 950: upload 118-120 -> 111-113 MB/s (-6%), upload retrans 3-3.6% -> 0.02-0.04%, S3 GET-socket retrans 2.1-2.5% -> 0.00%; private path 18.2 -> 16.1 Gb/s alone (prod private peak ~0.8 Gb/s); public held 962-971 Mbit/s under a 15 Gb/s private flood",
-  "measure": "ENABLE on prod only as its own one-host canary AFTER the train 4 full roll: PT_PUBLIC_EGRESS_MBIT=950 on one host; S3 GET-socket retrans, fetch_ms p99 DiD vs controls, publish time (snap_refs_uploaded_at - stopped_at), 24 h"
+  "measure": "ENABLE on prod only as its own one-host canary AFTER the train 4 full roll: PT_PUBLIC_EGRESS_MBIT=950 on one host; S3 GET-socket retrans, fetch_ms p99 DiD vs controls, publish time (snap_refs_uploaded_at - stopped_at), 24 h",
+  "noop": true
  }
 }

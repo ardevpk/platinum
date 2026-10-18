@@ -100,6 +100,9 @@ observe)
   done
   rm -rf "$OUT" ;;
 
+automerge)  # self-merge ready PRs, one behaviour change at a time, each verified end to end on Dev (automerge.py)
+  python3 "$HERE/automerge.py" "$@" ;;
+
 wins)  # the wins pipeline: every PR from rated to measured on prod -> the panel's WINS card
   OUT=$(mktemp -d)
   python3 "$HERE/ship.py" --json "$OUT/wins.json"
