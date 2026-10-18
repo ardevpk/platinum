@@ -114,7 +114,10 @@
      18089
     ]
    },
-   "admin_key_file": "/etc/giga/dev-admin.key"
+   "admin_key_file": "/etc/giga/dev-admin.key",
+   "org_key_files": [
+    "/etc/giga/dev-orgb.key"
+   ]
   }
  },
  "lane": {
