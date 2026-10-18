@@ -1222,3 +1222,65 @@ Corrects the two stop-storm entries above, which blamed page-cache writeback.
 - **Effect on the first Load Lab nightly (02:30–03:32 UTC):** both lane hosts lost 1 of their 8 CPUs (12.5%) for the whole battery.
   - That lowers the CP's 85% `cpu_saturated` refusal threshold to an effective ~72% for real work.
   - Every lane grade from that night is suspect. The engine now records `host_health` and `suspect` per run (feat/giga-eval 54823aa58).
+
+## network (lane + prod, root cause): S3 over IPv4 is not faster; the 4–6% "IPv6 loss" is the ~1 Gb/s public egress policer, which drops both families (2026-10-18)
+
+The lead was: prod hosts lose 4–5% of TCP segments to S3 over IPv6 but ~0.1% over IPv4, so S3 over IPv4 should be faster. It isn't. That ~0.1% "IPv4" sample was **private-network** traffic, the L2 cache at `172.16.4.x:8082` and Postgres, carried on `pn2832`, which never crosses the public policer. No PR, no flag, no twin rating.
+
+- **Lane A/B** (195.154.103.228 and .233, both freshly rebooted with 0 D-state tasks; lane lock held 11:56–12:19 UTC; bucket `platinum-load-cas`, which is fr-par from fr-par-1, the same-region shape prod has).
+  - Client: `s3fam`, which uses the host-agent's own minio-go v7.0.66 transport with `MaxIdleConnsPerHost=256`, with the dial forced to `tcp4` or `tcp6`, and reads `TCP_INFO` on every socket.
+  - Design: 3 rounds per host in ABBA order, so each cell is the median of 6 runs; 84 runs, 0 errors.
+  - The CAS chunk is **1 MiB**, not 4 MiB (`internal/cas/manifest.go:72`), so both sizes were measured.
+
+| test | IPv4 | IPv6 |
+|---|---|---|
+| PUT, 1 stream, 1 GiB in 64 MiB PUTs | 125 MB/s, retr 0.89% | 124 MB/s, retr 2.89% |
+| PUT, 16 streams, 2 GiB | 122 MB/s, retr 3.53% | 120 MB/s, retr 3.77% |
+| GET, 1 stream, 1 GiB | 244 MB/s | 270 MB/s |
+| GET, 16 streams, 2 GiB | 1,600 MB/s | 1,509 MB/s |
+| 1 MiB GET ×1024 @64 (CAS default fan-out) | batch 1.4 s, p50 45 / p99 230 ms | batch 1.4 s, p50 59 / p99 216 ms |
+| 1 MiB GET ×128 @1 (sequential) | p50 16 / p99 63 ms | p50 13 / p99 46 ms |
+| 4 MiB GET ×256 @16 | p50 70 / p99 220 ms | p50 45 / p99 202 ms |
+
+  - **Uploads:** both families are pinned at the same ~1 Gb/s (120–125 MB/s), whether 1 stream or 16, and retransmit 3.5–3.8% at 16 streams. The policer does not care about the family.
+  - **Downloads:** inbound is not policed (1.5–1.6 GB/s), with 0% retransmits on the GET sockets in both families.
+  - **Chunk latency:** the families trade places from test to test. v4's 64-way p50 is lower, but the batch takes the same time and p99 is no better. Nothing reaches the 20% bar.
+
+- **Fetch while the same host saturates its egress** (.228, 2 rounds; a 16-stream 4 GiB upload in the background, chunk GETs beside it):
+  - **Open uplink:** upload 120 / 119 MB/s (v4 / v6), retr 3.2% for both. The GET sockets' own outbound packets (requests, ACKs) are dropped too: 1.5–2.9% retr on both families. c1s8 p99 178 / 111 ms.
+  - **`cake bandwidth 950mbit`:** upload 113 / 110 MB/s (−6 to −8%), retr 0.02–0.03%, GET-socket retr 0. c1s8 p99 117 / 52 ms. Single-stream and 64-way p99 are mixed in 2 rounds.
+  - Both families behave the same in both modes.
+
+- **Prod, read-only** (`ss -tin` without `-p`, sysfs counters, ICMP at 5/s; 11:52–12:03 UTC):
+  - **Where S3 traffic goes:** every S3 socket on all 5 hosts goes to **s3.nl-ams** (`2001:bc8:1410::`, `::1`, `::2`), and `PT_S3_ENDPOINT=s3.nl-ams.scw.cloud`. `2001:bc8:408:4::/64` is fr-par, and no prod socket was talking to it.
+  - **Loss by kind, same 60 s window:**
+    - .122: public v6 S3 3.21% (5.0 GB out); private v4 L2 cache 0.00% (0.98 GB).
+    - .124: public v6 S3 4.96% (6.2 GB); private v4 0.01% (1.36 GB).
+    - In an earlier 120 s window, .124's S3 uploads ran at ~77 Mb/s with **0.00%**. Loss tracks the egress rate, not the family.
+  - **Public egress, per second over 120 s** (uplink minus `pn2832`):
+    - .122 p50 1,066 Mb/s, .124 1,057, .126 1,026.
+    - Pinned there for ~110 of 120 s, with 1 s bursts to 2.0–2.5 Gb/s.
+    - Host-wide retransmits on those three: 5.9–6.5%. The idle .121 (16 Mb/s): 0.02%.
+  - **ICMP to the S3 frontends, v4 and v6 sent together:** identical loss. Idle .121: 0% / 0%. Busy .124: 0.67% / 0.67%. A policer drops both families alike.
+  - **Not PMTU and not offload:**
+    - the route MTU is 1500, and 1500-byte DF pings pass on both families;
+    - MSS is 1428 (v6) and 1448 (v4);
+    - `Icmp6InPktTooBigs` is 117–868 over 23–120 days of uptime;
+    - `fq_codel` dropped 0;
+    - the NIC is a 25G `bnxt_en`, with TSO and tx-csum on, the same as the lane.
+- **Cause:** an upstream per-server public bandwidth policer at ~1.05 Gb/s sustained, the same one #1687 found on the lane.
+  - Scaleway S3 counts as public traffic.
+  - Stop-snapshot and backup pushes pin the policer, and cubic overshoots into it, so 3–6% of segments are retransmitted.
+  - The drops hit every public flow on the host, including S3 GET requests and their ACKs.
+- **Correction to the stop-storm entry above:** prod's public egress does **not** run past 3 Gb/s. It is pinned at ~1.05 Gb/s, and 2–3 Gb/s appears only in 1 s bursts.
+- **What would help instead:**
+  - **The shaper:** #1687's `PT_PUBLIC_EGRESS_MBIT`, at about 1000 on prod. It is **not prod-safe as written**. `egress-shape.sh` puts cake on `eno12399np0`, and the private VLAN `pn2832` (L2 cache pushes up to 819 Mb/s seen on .125, plus CP and DB traffic) transmits through that same root qdisc. The private traffic would be throttled under a cap it is not subject to. It needs a classful root that leaves 802.1Q-tagged frames unshaped first.
+  - **The real ceiling:** buy more public bandwidth on the EM offer, or send snapshot pushes through the private network (via the L2 nodes).
+- **Side finding, family-independent:** 10 of 28,160 chunk GETs took ~30 s.
+  - The 10: 5 v4 and 5 v6, with the shaper on and off.
+  - One was on a single reused connection (`conns=1`), so it is an S3-side stall, not a dial or loss stall.
+  - Prod bounds it with the 1 s CAS hedge (`internal/cas/hedge.go:32`) and the 8 s chunk timeout (`internal/cas/materialize.go:60`).
+- **Reproduce:**
+  - Tool and scripts: `research_notes/autoeng-loop/s3fam/`, run under `lane-run` from the bench CP. To build, copy `hosts/host-agent/go.sum` next to it, then `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build`.
+  - Raw data: `results.jsonl` and `load.jsonl` there, plus `/root/s3fam/` on the bench CP.
+  - Prod probes: `ss_window.py`, `prod_rate.sh` (both read-only; `nice -n 19`).
