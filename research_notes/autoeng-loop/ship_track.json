@@ -567,5 +567,20 @@
   "gate": "release",
   "noop": true,
   "note": "Load Lab resume-storm preset uses 1 GB boxes (eval-only)"
+ },
+ "1705": {
+  "metric": "restore",
+  "note": "unarchived box stalled ~50-57 s on its first flush (Dev 251 GB host): archives kept the rootfs in a state that made the first write expensive; host-agent fix, needs a twin rating",
+  "measure": "giga startkind.unarchive TTFC on Dev after the host roll (44-69 s today); prod unarchive first-write latency read-only"
+ },
+ "1713": {
+  "gate": "release",
+  "noop": true,
+  "note": "giga harness: bench runs vendor-SDK checks on pt-base; marks six guest/edge checks n/a on bench while it reports git:62b3e0c7e288 (eval-only)"
+ },
+ "1714": {
+  "gate": "release",
+  "noop": true,
+  "note": "giga harness: compat.e2b_envd_domain probes envd /health with the create's access token (eval-only)"
  }
 }

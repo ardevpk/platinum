@@ -1540,3 +1540,14 @@ Platform bugs are the three sections above: #1695, #1696 and #1705.
   - The two SDK checks pass on pt-base.
   - Six checks skip as n/a.
   - The 2 still failing are `template.deep.from_build_context` and `template.deep.from_patch_new_template_source_untouched`. They are #1696, which is merged to main but not yet in prod, so the bench CP does not have it.
+
+## Load Lab: finished runs left 62 sandboxes behind on the lane (2026-10-18)
+
+- **What:** runs `ll-20261018T121207-f5c9` and `ll-20261018T144108-ae50` ended, but 62 of their boxes stayed running across 5 lane orgs, holding 62 of the lane's 80 vCPU. Every later lane number was skewed by them.
+- **Why giga's sweep missed them:** the boxes carry the run id in their *name*, not in `metadata.giga_run`. They are also spread over several orgs, while `giga.py sweep` lists with a single target key.
+- **Cleanup:** 62 deleted per org with each lane org's own key under the lane lock (`/root/ll-sweep.py` on the bench CP).
+- **Fix wanted:**
+  - the Load Lab engine's own end-of-run sweep must cover every org it created boxes in;
+  - Load Lab creates should carry `metadata.giga_run=<ll id>`;
+  - `giga.py sweep` should take a multi-org key list for the lane;
+  - LOADLAB.md's 'leave nothing behind' rule needs a nightly assertion: 0 `ll-*` boxes older than their run's end.
