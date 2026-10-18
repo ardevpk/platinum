@@ -80,3 +80,8 @@ Eval and bench meanwhile: the load plans run on the twin and the lane, and the D
   - `hosts/` is identical f16ca05..c48504921; only infra/egress-shape (inert without the env) differs.
   - So `release-prod-f16ca05` gates a .122 canary of `c48504921`.
   - #1716 (invm-agent) is merged (8e7d001d) for the next train.
+- **Guest fixes need a template rebuild to reach sandboxes.**
+  - Why: `PT_PLATFORM_AGENT` is unset on prod and Dev, so guests run the invm-agent / pt-init their template was built with.
+  - What is waiting on it: #1716 (setsid child SIGPIPE), #1633 (Ctrl-C, HOME), and every other guest-side fix.
+  - New step after each host train's full roll: rebuild the platform base templates (pt-base and friends) as their own staged change. Rebuild one template first and verify a fresh sandbox (setsid tick repro, Ctrl-C, HOME, giga guest checks), then the rest. Never inside a canary window.
+  - This changes what every new prod sandbox boots, so it needs **owner sign-off**.
