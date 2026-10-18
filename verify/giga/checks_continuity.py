@@ -487,6 +487,9 @@ def long_lived_agent(ctx, cycles=3):
     c = _vctx(ctx)
     steps, status, detail, severity = {}, "pass", "", None
     mb = int(os.environ.get("GIGA_CONT_W8_MB") or {"small": 128, "knee": 512, "large": 1024}[_intensity(ctx)])
+    # The state must fit the box: with a small continuity template (1 GB) the lane's 'large'
+    # 1 GB of state would OOM the guest and read as lost state.
+    mb = min(mb, max(64, int(c.t.shape[1]) // 2))
     try:
         t = clock()
         sid = fl.make(c)

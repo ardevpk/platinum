@@ -51,6 +51,7 @@ The Load Lab is a **runner + API on the bench CP** and **a page in the panel**.
   Several generators run **at the same time**: that is how a mixed load is made.
 - **`workflows`:** victims W1–W16, graded ✓ / ~ / ✗ against a no-load baseline measured in the same window. The baseline is skipped if one was measured on that target within the last 2 h.
 - **`checks`:** any giga correctness check id, repeated in a loop while the load runs. Each pass or fail is timestamped.
+- **`template`** (optional): the victims' and aggressors' template, e.g. `"pt-base"` (1 vCPU / 1 GB boxes; `meta.continuity_template` in targets.json is the target's default). Without it the lane's boxes are kortix-twin at 4 vCPU / 8 GB, and a `large` C2 storm (40 boxes) alone outgrows the lane's 2 × 40 allocatable vCPU, so victims are refused for capacity the aggressor took.
 
 ## API (bench CP, `loadlab.py`, HTTP on :8090, bearer token)
 
