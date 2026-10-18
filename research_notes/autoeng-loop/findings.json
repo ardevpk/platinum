@@ -333,7 +333,7 @@
    "users_saw": "Right after a new 2 GB template is published, the first wave of creates is 4–5× slower than usual.",
    "size": "Each host downloads the template once (9–13 s), then creates are fast; Dev: 23–25 s on non-builder hosts; prod: 5.2% of first creates on another host take > 10 s",
    "status": "testing",
-   "where": "PR #1699: warm a new template on every host at publish (switch, off by default)",
+   "where": "PR #1699: new templates are pre-assembled on every host at publish (flag off by default). Dev: first wave 23-25 s before, 1.5-3.4 s when the prewarm finishes before the first create",
    "prs": [
     1699
    ]

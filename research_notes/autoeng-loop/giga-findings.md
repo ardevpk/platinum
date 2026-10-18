@@ -1053,6 +1053,35 @@ The memory-guard verdict asked for after L14 run `20261017T002319-aaedc9`. Read-
 - **Slow part:** materializing 2 GB takes 9–13 s, about 2x its raw transfer time. Every create in the wave waits for it (no hot-template gate). The first users after a template publish see 10–16 s creates. Kortix publishes 1,306 templates per 30 days.
 - **Next:** for a template whose org is creating, pre-warm its chunks on candidate hosts at publish time; prod has an idle-template warmer, so check whether it covers new versions. Then measure the materialize pipeline itself: chunk fetch concurrency, and decompress (`PT_CAS_COMPRESS=zstd`) against 99% host CPU in the wave.
 
+
+### update (2026-10-18): pre-warm at publish, PR #1699 (flag off by default)
+
+- **Why the existing warmers miss it:**
+  - `prewarmTemplates()` only warms a template that has already been spawned from, then one host at a time (one active materialization per template).
+  - The heartbeat chunk warmer ("Popularity gate", api/hosts.ts) also waits for a first spawn, and it fetches chunks only.
+  - So a new template is on its builder and nowhere else until the first wave arrives.
+- **Fix:** `prewarmFreshTemplates()` (templatePrewarm.ts) sends `template.materialize` with `reason: publish` to every eligible host when a build or patch completes, and again each reconciler cycle for hosts that were busy. Flag `flags.template_publish_prewarm` (default off), per-org override `templatePublishPrewarm`.
+- **Bounds:**
+  - templates created in the last 2 h whose org spawns (`templates.last_used_at` within 24 h), newest first;
+  - healthy general-pool hosts under 75% data disk;
+  - one materialize in flight per host, 6 publish prewarms per host per hour, 8 in flight per region;
+  - once per (host, template), and never the builder;
+  - the hot pass's failure backoff.
+- **I/O priority:** 4 of 5 prod EU hosts run the `none` NVMe scheduler, which ignores ioprio, so the idle class bounds nothing there. Only .121 runs mq-deadline.
+- **Dev, `main` d26a032cc:** 2 GB unique template, builder cordoned, 45 s gap after ready, 6 creates at once.
+  - **Before:** all 6 host-waves took 23.2–24.8 s (host 22.7–24.6 s), against ~2 s warm.
+  - **After, emulated.** Dev deploys from main only, so the driver inserted the pass's exact `template.materialize` rows at ready.
+    - Where the prewarm finished first (20.5–21.2 s), the wave took 1.5 / 2.6 / 3.4 s.
+    - On the busy big host (backup upload + restore beside it, S3 ~30 MB/s) the prewarm took 59–75 s. The wave joined it through the singleflight: 24.5 s and 39 s.
+    - The other host joined mid-prewarm at 6.7 s.
+  - **Lesson:** the fix wins when the publish-to-first-create gap exceeds the prewarm. A foreground create that joins a background materialize should raise its priority. That is a host follow-up, not in #1699.
+- **Prod sizing (7 days to 2026-10-18, read-only):**
+  - 527 new ready chunked templates (~75/day), 20 GiB apparent;
+  - per-host template materializes fetch p50 ~240 MB, p90 3.3–3.7 GB, and run p50 0.6 s, p90 7–8 s (mostly L2);
+  - 336 were used. For 81 the first create came within 10 s of ready, for 104 within 60 s;
+  - the first create on a non-builder host was over 10 s in 27 of 521 cases (5.2%, against 1.8% later). Within 10 min of publish its p90 was 6.6 s against 3.3 s.
+- **Still to do:** a lane A/B of the real code (prod e4ebc8cd8 plus #1699, flag off/on) is queued under `lane-run` (`/root/pubwarm` on the bench CP, results in `lane.jsonl`; it restores the lane CP itself).
+
 ## load (lane, root cause): the stop-storm exec stall is TCP RTOs on the policed public uplink, not disk or CPU (2026-10-18)
 
 Corrects the two stop-storm entries above, which blamed page-cache writeback.
