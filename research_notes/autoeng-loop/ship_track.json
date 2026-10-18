@@ -497,6 +497,7 @@
  "1698": {
   "metric": "create",
   "note": "template build storm: CP sent a whole burst to one host (templates.ts:164 ORDER BY last_heartbeat DESC LIMIT 1) and hosts had a flat 2 build slots (buildio.go:589); fix = least-loaded host pick + slots from CPU/RAM (2..8, 2 below 20% free disk)",
-  "measure": "prod: build slot wait (21/872 builds > 5 s in 14 d, worst 226 s) and create latency on hosts while builds run (pt-builds.slice keeps VMs ahead); canary one host; twin rating build-width-1698"
+  "measure": "prod: build slot wait (21/872 builds > 5 s in 14 d, worst 226 s) and create latency on hosts while builds run (pt-builds.slice keeps VMs ahead); canary one host; twin rating build-width-1698",
+  "evidence": "int test 8 concurrent /from-spec: main 8/0 on one host, fix 4/4; lane: 4 builds on one host p90 19.2 s = 1.46x solo (was 3.0-3.2x, L10 passes at <=2x); 8 at once on one 8-CPU host 10.9 s total vs ~30 s through 2 slots; CI 25/25 green; twin rating build-width-1698 queued"
  }
 }
