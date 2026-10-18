@@ -127,7 +127,7 @@
 "load.disk_pressure": "L15, three phases.",
 "load.drain_under_load": "L28: prod's mix at 1× across ≥ 2 hosts, then host A is drained (POST /v1/admin/hosts/:id/ drain mode=lazy: no new placements, stopped boxes evacuate).",
 "load.file_io": "L13: one client's MB/s alone, then CLIENTS clients each uploading MB in 15 MiB parts and downloading it back across BOXES boxes.",
-"load.fork_storm": "One parent with a working set on disk forks 5/10/20 (lane: 40) children at once: each child has the parent's bytes, siblings don't see each other, per-child host disk <= 10% of the parent's, child p99 at 20 <= 3x a singl",
+"load.fork_storm": "One parent with a working set on disk forks 5/10/20 (lane: 36) children at once: each child has the parent's bytes, siblings don't see each other, per-child host disk <= 10% of the parent's, child p99 at 20 <= 1.5x a sin",
 "load.fragmentation": "L27: random shapes fill the fleet until creates are refused, half of them (random) are deleted, then /v1/capacity is read and large shapes are asked for.",
 "load.host_upgrade_roll": "L22: prod's mix at 1× while each host in turn gets what deploy-hosts does to it — the host-agent and CH binaries replaced by rename (new inodes, the running VMMs keep theirs) and the agent restarted behind a health gate.",
 "load.lifecycle_churn": "N boxes, each looping create → use → stop → resume → pause → resume → fork → delete with 1-5 s think time.",
