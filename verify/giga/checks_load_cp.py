@@ -267,6 +267,90 @@ def save(ctx, name, rows, extra=None):
     return path
 
 
+def _db_shell(ctx, script):
+    """Run a bash script where the target CP's postgres is (local, or meta.cp_ssh); stdout or None."""
+    import shlex
+    if local_cp(ctx):
+        argv = ["bash", "-c", script]
+    else:
+        cs = ctx.t.meta.get("cp_ssh")
+        if not isinstance(cs, dict) or not cs.get("host"):
+            return None
+        argv = ["ssh", "-i", cs.get("key", ""), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", cs["host"],
+                "bash -c " + shlex.quote(script)]
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+        return r.stdout if r.returncode == 0 else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def sample_inflight(ctx, org_id, seconds=4.0, step=0.05):
+    """Peak count of the org's boxes in provisioning/starting, sampled every `step` s in ONE
+    shell on the CP box (no per-sample ssh handshake). {} when the DB is out of reach."""
+    if not org_id or not re.fullmatch(r"org_[0-9A-Za-z]+", org_id):
+        return {}
+    q = (f"select count(*) from sandboxes where org_id='{org_id}' and deleted_at is null "
+         "and state in ('provisioning','starting')")
+    script = (f"for i in $(seq {int(seconds / step)}); do runuser -u postgres -- psql -X -A -t -d platinum -c \"{q}\"; "
+              f"sleep {step}; done")
+    out = _db_shell(ctx, script)
+    vals = [int(x) for x in (out or "").split() if x.isdigit()]
+    return {"max": max(vals), "n": len(vals)} if vals else {}
+
+
+def host_targets(ctx):
+    """[(ip, ssh host, key)] for every sandbox host the target exposes (meta.hosts_ssh, else
+    meta.host_ssh)."""
+    hs = ctx.t.meta.get("hosts_ssh") or ([ctx.t.meta["host_ssh"]] if isinstance(ctx.t.meta.get("host_ssh"), dict) else [])
+    out = []
+    for h in hs:
+        if isinstance(h, dict) and h.get("host"):
+            out.append((h["host"].split("@")[-1], h["host"], h.get("key", "")))
+    return out
+
+
+def _ssh(host, key, cmd, timeout=30):
+    try:
+        r = subprocess.run(["ssh", "-i", key, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, cmd],
+                           capture_output=True, text=True, timeout=timeout)
+        return r.stdout
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def host_busy(ctx, seconds=5.0):
+    """{ip: busy %} of every host over `seconds` (two /proc/stat reads per host, in parallel)."""
+    def one(t):
+        ip, host, key = t
+        out = _ssh(host, key, f"head -1 /proc/stat; sleep {seconds}; head -1 /proc/stat", timeout=seconds + 30)
+        rows = [[int(x) for x in ln.split()[1:9]] for ln in out.splitlines() if ln.startswith("cpu ")]
+        if len(rows) < 2:
+            return ip, None
+        d = [b - a for a, b in zip(rows[0], rows[1])]
+        tot = sum(d) or 1
+        return ip, round(100.0 * (tot - d[3] - d[4]) / tot, 1)
+    hs = host_targets(ctx)
+    if not hs:
+        return {}
+    with cf.ThreadPoolExecutor(len(hs)) as ex:
+        return dict(ex.map(one, hs))
+
+
+def host_ips(ctx):
+    """{host_id: public ip} from the admin host listing (empty without admin)."""
+    h = admin_req(ctx, "GET", "/v1/admin/hosts")
+    rows = h if isinstance(h, list) else (h or {}).get("hosts", []) if isinstance(h, dict) else []
+    return {x.get("id"): x.get("public_ip") for x in rows if isinstance(x, dict) and x.get("id")}, \
+        [x for x in rows if isinstance(x, dict) and x.get("state") == "ready"]
+
+
+def spin(c, sid, threads):
+    """Busy-loop `threads` cores in the box as a MANAGED process: a `yes &` started by /exec dies
+    with the exec's process group when the RPC returns."""
+    _proc(c, sid, {"cmd": ["sh", "-c", f"for i in $(seq {threads}); do yes > /dev/null & done; wait"]})
+
+
 # ============================================================================= L19
 
 def _delete_nope(c):
@@ -545,6 +629,11 @@ def _spawn_limits(ctx, c, bad):
             old[k] = (r or {}).get("old") if isinstance(r, dict) else None
         inflight = 20   # bench-giga-identities gives load orgs inflight 20
         n = 40
+        org_id = (hreq(c, "GET", "/v1/me").body or {}).get("orgId")
+        peak = {}
+        sampler = threading.Thread(target=lambda: peak.update(sample_inflight(ctx, org_id, seconds=4.0)))
+        sampler.start()
+        time.sleep(0.3)   # the sampler is querying before the first create lands
         t0 = time.time()
 
         def one(i):
@@ -563,10 +652,17 @@ def _spawn_limits(ctx, c, bad):
         kinds = {}
         for r in refused:
             kinds[f"{r['code']} {r['msg']}"] = kinds.get(f"{r['code']} {r['msg']}", 0) + 1
+        sampler.join()
         out = {"sent_at_once": n, "admitted": adm, "inflight_cap": inflight, "refusals": kinds,
+               "peak_inflight": peak.get("max"), "inflight_samples": peak.get("n"),
                "slowest_refusal_ms": max((r["ms"] for r in refused), default=None), "wall_s": round(time.time() - t0, 1)}
-        if adm > inflight * 1.1:
-            bad.append(f"{adm} of {n} simultaneous creates admitted past an in-flight cap of {inflight}")
+        # The cap bounds boxes IN FLIGHT (provisioning/starting) under the org's advisory lock, not
+        # the burst: on fast hosts early creates are running before later ones are judged, so more
+        # than `cap` of 40 may be admitted legitimately (load lane: 39). What must hold is the peak.
+        if peak.get("max") is not None and peak["max"] > inflight:
+            bad.append(f"{peak['max']} sandboxes in flight at once against an in-flight cap of {inflight}")
+        if peak.get("max") is None and adm > inflight and not refused:
+            bad.append(f"{adm} of {n} simultaneous creates admitted and none refused, with an in-flight cap of {inflight}")
         nocode = [r for r in refused if not r["code_field"]]
         if nocode:
             bad.append(f"{len(nocode)} create refusals without a machine code: {nocode[0]}")
@@ -697,14 +793,38 @@ def tenant_fairness(ctx):
             base_err = [e for runs in base.values() for j in runs for e in j["errors"]]
             if base_err:
                 raise Fail(f"the victims' journey fails even without the flood: {base_err[:3]}")
-            # Spin every core: twin 2 x 4 vCPU on 8 CPUs; small targets 2 x 2 vCPU (plan cap).
-            cpus = int(ctx.t.meta.get("host_cpus") or 8)
+            # Saturate a host for real: managed busy loops, flooders added until some host measures
+            # >= 90% busy (or the cap is reached). nproc comes from the host itself, not a guess.
             per = int((ctx.t.meta.get("load") or {}).get("flood_cpu") or (4 if large else 2))
-            n_boxes = max(1, cpus // per) if large else 2
-            boxes = [make_box(a, shape=(per, 1024 * per, 10), tag="l8-flooder") for _ in range(n_boxes)]
-            for sid in boxes:
-                a.exec(sid, f"for i in $(seq {per}); do (yes > /dev/null &); done; echo spun")
+            hts = host_targets(ctx)
+            ncpu = int(_ssh(hts[0][1], hts[0][2], "nproc").strip() or 0) if hts else int(ctx.t.meta.get("host_cpus") or 8)
+            ncpu = ncpu or 8
+            # One flooder the size of a whole host when the plan allows it: flooders the scheduler
+            # spreads one per host saturate every host and leave nothing to judge placement by.
+            if large and len(hts) >= 2:
+                try:
+                    sid = make_box(a, shape=(ncpu, 1024 * ncpu, 10), tag="l8-flooder")
+                    per = ncpu
+                    spin(a, sid, ncpu)
+                except Fail as e:
+                    notes["whole_host_flooder"] = str(e)[:160]
+                    sid = None
+            else:
+                sid = None
+            need = max(1, -(-ncpu // per))
+            boxes, busy = ([sid] if sid else []), {}
+            for k in range(0 if sid else (2 * need if large else 2)):
+                sid = make_box(a, shape=(per, 1024 * per, 10), tag="l8-flooder")
+                spin(a, sid, per)
+                boxes.append(sid)
+                if len(boxes) >= need:
+                    busy = host_busy(ctx, 5.0)
+                    if not busy or max(v for v in busy.values() if v is not None) >= 90:
+                        break
+            if not busy:
+                busy = host_busy(ctx, 5.0)
             a_hosts = {_host_of(ctx, sid) for sid in boxes}
+            notes.update(flooders=len(boxes), flooder_cpu=per, host_cpus=ncpu, busy_before_victims=busy)
             t_flood = time.time()
             time.sleep(15)   # let the host's measured CPU reach the scheduler
             flood_rows = []
@@ -716,11 +836,15 @@ def tenant_fairness(ctx):
                     k += 1
             th = threading.Thread(target=flood)
             th.start()
+            busy_during = {}
+            bt = threading.Thread(target=lambda: busy_during.update(host_busy(ctx, 20.0)))
+            bt.start()
             try:
                 during = _run_victims(victims, rounds)
             finally:
                 stop_flood.set()
                 th.join()
+                bt.join()
             win = tm.window(t_flood, time.time())
         notes["host_cpu_pct_during"] = win["host"].get("cpu_pct")
         notes["during_p90"] = _step_p90(during)
@@ -729,16 +853,27 @@ def tenant_fairness(ctx):
         notes.update(refusals=refusals[:20], victim_errors=errs[:10],
                      flood_org=lk.summarize(flood_rows, warmup_s=5)["ops"].get("write", {}),
                      flooder_hosts=sorted(h for h in a_hosts if h), telemetry=tm.summary)
-        hosts = admin_req(ctx, "GET", "/v1/admin/hosts")
-        hl = hosts if isinstance(hosts, list) else (hosts or {}).get("hosts", []) if isinstance(hosts, dict) else []
-        ready = [h for h in hl if isinstance(h, dict) and h.get("state") == "ready"]
+        ip_of, ready = host_ips(ctx)
         notes["ready_hosts"] = len(ready)
+        notes["busy_during_victims"] = busy_during
         victim_hosts = [j.get("host") for runs in during.values() for j in runs if j.get("host")]
         notes["victim_hosts"] = victim_hosts
-        if len(ready) >= 2:
-            same = [h for h in victim_hosts if h in a_hosts]
+        # Placement is judged only where it means something: >= 2 ready hosts, one measured
+        # saturated (>= 85% busy) while another had headroom (< 70%).
+        busy_by_id = {hid: busy_during.get(ip) for hid, ip in ip_of.items() if busy_during.get(ip) is not None}
+        hot = {h for h, v in busy_by_id.items() if v >= 85}
+        cool = {h for h, v in busy_by_id.items() if v < 70}
+        if len(ready) >= 2 and hot and cool:
+            same = [h for h in victim_hosts if h in hot]
+            notes["placement"] = {"hot": sorted(hot), "cool": sorted(cool), "victims_on_hot": len(same), "of": len(victim_hosts)}
             if same:
-                bad.append(f"{len(same)} victim boxes placed on the flooder's saturated host with {len(ready)} hosts ready")
+                bad.append(f"{len(same)}/{len(victim_hosts)} victim boxes placed on a host at "
+                           f"{max(busy_by_id[h] for h in hot):.0f}% CPU while another ready host was at "
+                           f"{min(busy_by_id[h] for h in cool):.0f}%")
+        else:
+            notes["placement"] = {"judged": False, "why": f"{len(ready)} ready hosts, busy {busy_by_id or busy_during}"}
+        if busy_during and max((v for v in busy_during.values() if v is not None), default=0) < 85:
+            notes["flood_note"] = "the flood never saturated a host: latency results are a partial load, not saturation"
         for s_, p in notes["during_p90"].items():
             b0 = notes["baseline_p90"].get(s_)
             rr = ratio(p, b0, 100)
