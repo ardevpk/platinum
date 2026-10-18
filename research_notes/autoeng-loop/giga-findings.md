@@ -1292,6 +1292,16 @@ Corrects the two stop-storm entries above, which blamed page-cache writeback.
 - **Effect on the first Load Lab nightly (02:30–03:32 UTC):** both lane hosts lost 1 of their 8 CPUs (12.5%) for the whole battery.
   - That lowers the CP's 85% `cpu_saturated` refusal threshold to an effective ~72% for real work.
   - Every lane grade from that night is suspect. The engine now records `host_health` and `suspect` per run (feat/giga-eval 54823aa58).
+- **Lane drift, not a platform break (2026-10-18):** the lane CP runs `e4ebc8cd8386`, and prod ran `62b3e0c7e288` at 12:45 UTC, 39 commits later. #1657 is among them: it moved process I/O out of the org's 20/s write budget.
+  - On the lane, W5's typed lines share that budget with the victim org's `exec.rtt` loop and get `POST …/stdin 429`. The client backs off 1.5–4.5 s each time.
+  - Every W5 ✗ so far is that 429:
+    - nightly prod-mix: 8 of 8 gaps began 2 s after a stdin 429 in the lane CP journal;
+    - healthy-lane rerun `…3e1c`: 2 gaps, 2 429s;
+    - noisy-neighbour rerun `…19a0`: 3 of 3 reps, 13 429s.
+  - The engine now marks a lane run `suspect` when the lane CP's `sourceVersion` differs from prod's. Roll the lane CP to prod's ref once the A/Bs running on it are done.
+- **Lane uplink at a CP-deploy cut:** in the fixed cp-deploy rerun (`…ff9b`, 4 real blue-green swaps, 8 cuts), 7 cuts reconnected every WebSocket within 0.66 s. The cut at 14:59:23 took 1.66 s.
+  - At that cut both hosts' uplinks sat at the ~1.04 Gb/s policer: 5–8k retransmits and 22–57 RTOs per 2 s, plus SYN retransmits on the lane CP and on .233.
+  - The lane routes previews CP → host over that public uplink, which prod does not (see the uplink entry above).
 
 ## network (lane + prod, root cause): S3 over IPv4 is not faster; the 4–6% "IPv6 loss" is the ~1 Gb/s public egress policer, which drops both families (2026-10-18)
 
