@@ -123,10 +123,18 @@ try {
   if (!node.length) throw new Error('no child got a node share');
 
   // rtt: a responder in the parent, a pinger in every node child, all at once.
-  await startJob(parent.id, `python3 - ${R / 5 + 120} ${node.map((k) => `c${k.i}`).join(',')} ${R} ${process.env.LISTDIR === '1' ? 1 : 0} <<'EOF'\n${RESPOND}\nEOF`, '/tmp/resp');
-  for (let i = 0; i < 50; i++) { if ((await exec(parent.id, 'test -f /tmp/responder.ready && echo y')).out.trim() === 'y') break; await sleep(200); }
-  await Promise.all(node.map((k) => startJob(k.id, `python3 - c${k.i} ${R} <<'EOF'\n${PING}\nEOF`, '/tmp/ping')));
-  const rtts = (await Promise.all(node.map((k) => waitJob(k.id, '/tmp/ping')))).flatMap((s) => JSON.parse(s) as number[]);
+  // PAIRS=1: children pair up (c0 pings, c1 answers, ...), so every ping has its
+  // own responder and the number is visibility under N concurrent writers, not
+  // one 1-vCPU responder serving N pingers in turn. Otherwise the parent answers all.
+  const pairs = process.env.PAIRS === '1' && node.length >= 2;
+  const resp = pairs ? node.filter((_, j) => j % 2 === 1).map((k, j) => ({ box: k.id, kids: [node[2 * j]] }))
+    : [{ box: parent.id, kids: node }];
+  const pingers = resp.flatMap((r) => r.kids);
+  await Promise.all(resp.map((r) => startJob(r.box, `python3 - ${R / 5 + 120} ${r.kids.map((k) => `c${k.i}`).join(',')} ${R} ${process.env.LISTDIR === '1' ? 1 : 0} <<'EOF'\n${RESPOND}\nEOF`, '/tmp/resp')));
+  for (const r of resp) for (let i = 0; i < 50; i++) { if ((await exec(r.box, 'test -f /tmp/responder.ready && echo y')).out.trim() === 'y') break; await sleep(200); }
+  out.mode = pairs ? `pairs x${pingers.length}` : `parent serves ${pingers.length}`;
+  await Promise.all(pingers.map((k) => startJob(k.id, `python3 - c${k.i} ${R} <<'EOF'\n${PING}\nEOF`, '/tmp/ping')));
+  const rtts = (await Promise.all(pingers.map((k) => waitJob(k.id, '/tmp/ping')))).flatMap((s) => JSON.parse(s) as number[]);
   out.rtt_ms = { n: rtts.length, p50: pct(rtts, 0.5), p90: pct(rtts, 0.9), p99: pct(rtts, 0.99), max: pct(rtts, 1), timeouts: rtts.filter((x) => x >= 10_000).length };
   out.one_way_upper_ms = { p50: out.rtt_ms.p50 / 2, p99: out.rtt_ms.p99 / 2 };
 
@@ -147,8 +155,13 @@ try {
 } catch (e: any) { out.fatal = e.message; out.ok = false; }
 finally {
   for (const id of owned) await call('DELETE', `/v1/sandboxes/${id}`).catch(() => {});
-  await sleep(5000);
-  await call('DELETE', `/v1/volumes/${run}`).catch((e) => (out.volume_delete = e.message));
+  // A deleted sandbox's attachment detaches on its own schedule: retry the
+  // volume delete while it is still busy, for up to a minute.
+  for (let i = 0; i < 12; i++) {
+    await sleep(5000);
+    const e = await call('DELETE', `/v1/volumes/${run}`).then(() => null, (e) => e.message as string);
+    out.volume_delete = e; if (!e || !/volume_busy/.test(e)) break;
+  }
   console.log('RESULT ' + JSON.stringify(out));
 }
 

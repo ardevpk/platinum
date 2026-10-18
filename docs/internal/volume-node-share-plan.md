@@ -65,3 +65,30 @@ Same file two nodes → higher seq wins, loser kept as conflict copy (R2). Renam
 - Per-phase E2E: `verify/good-volumes/e2e/fanout/parent-children.ts` (`--share node`, subdir/whole modes) run from the dev driver sandbox; staging for ≥32/200-child gates; 3 consecutive clean rounds per lane before promote.
 - Unit/int: `apps/api` `bun test src/vol/` against Postgres 16 (both migration lanes), `tsc --noEmit`; Go `go vet` + `go test` for `internal/vold`, `internal/volgw`, `internal/nodefs`, `cmd/host-agent` in Linux (never `--privileged` FUSE tests on Docker Desktop that abort foreign FUSE connections).
 - Rollout per phase: main → Development (one internal org override → global dev) → promote-staging (one org, 48 h watch) → promote-prod (flag off) → canary org → widen. Watch: nodefs op p50/p99, reconnects, relay aborts, FUSE timeouts, D-state guests, fallback-reason breakdown, freeze duration, sequencer term changes, lag (head seq − applied_seq), pause/restore success.
+
+## Gate results on Development
+
+### P1d, one node (2026-10-18)
+The harnesses are in `verify/good-volumes/e2e/fanout/`. They ran from the dev driver sandbox, except `node-share-chaos.ts`, which needs ssh to the hosts. The guests used template `ns-python`, which has the current in-VM agent.
+
+| Gate | Result |
+|---|---|
+| Parent + 4 children attach `share: "node"` | All 5 `share_effective=node`, 0 fallbacks; nodefs mounted at `/shared` |
+| `flock -x` across guests, 2×100 increments | 200/200 |
+| Content, 256 KiB per child, read back in the parent | 0 mismatches |
+| Cross-guest visibility, stat ping-pong RTT, 1 pair (before #1681) | 2.39 ms p50 (≈1.2 ms one-way), 47 ms p99 |
+| 4 children → `listdir`-loop responder RTT (before #1681) | 43 ms p50, 91 ms p99; readdir cost, fixed in #1681 |
+| **Same-node visibility after #1681**: 8 node children, 4 pairs pinging concurrently (`PAIRS=1`, 300 RTTs each), ×3 consecutive | one-way ≤ RTT/2: p50 2.8 / 2.8 / 3.1 ms, **p99 14.5 / 12.8 / 9.9 ms** (gate < 20 ms); 0 timeouts; `flock` 400/400; content 8/8 |
+| The same, with the parent as the only responder for 8 pingers | RTT 27 ms p50, 64 ms p99. This measures one 1-vCPU responder serving 8 pingers in turn, not visibility. |
+| Host-agent restart on the replica's host with a writer running (`node-share-chaos.ts`) | Both shares remounted in 5.0–5.1 s; no written line lost; 0 D-state; shares stay `node`; a new writer flows. **The writer that was running dies**: the nodefs hub lives in host-agent, so a restart aborts live relays (ENOTCONN). Follow-up: serve nodefs from vold, which survives host-agent restarts. |
+| Drain (`POST /internal/admin/vol/node-share/drain {volume_id, force:true}`) | Both attachments become private ext4 disks in 1.2 s, with identical content (sha256 equal to the pre-drain content); 0 D-state |
+| Pause → resume (memory), 100 cycles with a file held open, ×3 consecutive | 0 failures in each of l3, l5 and l7. 1871, 2270 and 2050 log lines, gapless. Pause p50 540–595 ms, resume p50 871–951 ms, data flowing again 84–172 ms p50 after a resume |
+| `/snapshot` → `/restore`, 50 cycles | 0 failures. The share comes back on every cold boot; a restarted writer flows again in 666 ms p50 |
+
+Findings along the way:
+- **Every `/snapshot` is disk-only** (host-agent `snapshot.go`, because of two CH v52 bugs), so a restore is a cold boot. The memory path is pause → resume, which the 100-cycle gate covers.
+- **Rollout prerequisite: node share needs a guest with the current in-VM agent** (cap `vol1.nodefs`). Hosts run with `PT_PLATFORM_AGENT` off, so templates built before P1d (`pt-base`) keep an agent without nodefs, and every node request falls back with `guest_lacks_nodefs`. Turn on `PT_PLATFORM_AGENT=1`, or rebuild templates, before widening node share.
+- **Placement:** with parallel creates and no replica yet, children landed on other hosts and ran with `replica_elsewhere`. #1677 makes placement prefer the live replica's host.
+- **Handle leak:** a guest that disappeared mid-`listdir` left a directory fd open under the replica, so `volume.replica.close` failed `volume_busy` every 2 min. Fixed in #1681.
+- **A host-agent restart during a pause/resume cycle** (a host roll at 23:25 on 2026-10-17) cold-booted the child it was resuming, and a resume answered 503 `relocation_snapshot_pending` until the snapshot was off-host. The data stayed intact.
+- **The drain endpoint acts only while `flags.vol_node_share_drain` is on**, unless the call passes `force: true`.
