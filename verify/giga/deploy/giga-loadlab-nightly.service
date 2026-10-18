@@ -1,0 +1,9 @@
+[Unit]
+Description=giga Load Lab nightly battery: every preset, compared with the previous night (alerts on regression)
+After=giga-loadlab.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/giga
+ExecStart=/usr/bin/python3 -u /opt/giga/deploy/loadlab_nightly.py
+TimeoutStartSec=12h

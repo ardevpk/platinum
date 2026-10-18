@@ -1,0 +1,201 @@
+# Load Lab: start any load, see what breaks, live
+
+From the panel, a user:
+1. picks a target, one or more load generators (a mix) and any set of user workflows / checks to run under that load;
+2. presses Start;
+3. watches live graphs of the load and the platform, plus a pass/fail board for every workflow and check, as it runs.
+
+When the run ends it is saved and comparable with earlier runs.
+
+Building blocks that already exist:
+- `loadkit.py`: OpenLoop/ClosedLoop, Telemetry, Orgs, sweep.
+- `aggressors.py`: C1–C20 as context managers.
+- `checks_continuity.py`: victim workflows W1–W16 and grading.
+- `checks_load_*.py`: the scenarios.
+
+The Load Lab is a **runner + API on the bench CP** and **a page in the panel**.
+
+## Safety rules (hard)
+
+- **Targets:** `twin`, `lane` and `dev` (small scale) only. **Never `prod`**: the API rejects it, and the runner refuses it again.
+- **Locks:** every run takes its lane's lock (`twin-run` / `lane-run`) with a bounded wait. It never preempts a rating, the suite or another run. A queued run shows as `waiting for <lock holder>`. On the lane a waiting run registers in `/run/giga-lane.waiters`, so background plans yield to it between their items, as they do for any `lane-run` caller.
+- **Duration:** capped at 30 min per run. The runner enforces it with SIGINT, then SIGKILL after 2 min, and the cleanup always runs.
+- **Cleanup:** every sandbox is tagged `giga_run=<run id>` and swept at the end. Chaos faults (C15–C20) restore the environment in `finally`.
+- **Intensity:** bounded per target (`scale`: small for Dev, normal for the twin, large for the lane). The API clamps it.
+- **Auth:** a bearer token from `/etc/giga/loadlab.token` (mode 600) on the bench CP. The panel backend holds it and proxies; the browser never sees it. Requests are rate-limited, and every start/stop is written to an audit log (`/var/lib/giga/loadlab/audit.jsonl`).
+
+## Run spec (what the panel POSTs)
+
+```json
+{
+  "target": "lane",
+  "duration_s": 600,
+  "label": "resume storm + tenant flood vs terminal",
+  "load": [
+    {"gen": "C2", "intensity": 1.0},
+    {"gen": "C6", "intensity": 0.5},
+    {"gen": "mix", "rate_x": 2.0}
+  ],
+  "workflows": ["W1", "W5", "W6", "W7", "W8"],
+  "checks": ["lifecycle.create_exec_delete", "exec.rtt"],
+  "reps": 3,
+  "warmup_s": 30
+}
+```
+
+- **`load[].gen`:**
+  - any aggressor `C1`–`C20` (CONTINUITY.md columns);
+  - `mix`: the prod-mix open loop (L3), sized by `rate_x` × prod's average rate;
+  - `scenario:<id>`: any `load.*` check run as a generator.
+
+  Several generators run **at the same time**: that is how a mixed load is made.
+- **`workflows`:** victims W1–W16, graded ✓ / ~ / ✗ against a no-load baseline measured in the same window. The baseline is skipped if one was measured on that target within the last 2 h.
+- **`checks`:** any giga correctness check id, repeated in a loop while the load runs. Each pass or fail is timestamped.
+- **`template`** (optional): the victims' and aggressors' template, e.g. `"pt-base"` (1 vCPU / 1 GB boxes; `meta.continuity_template` in targets.json is the target's default). Without it the lane's boxes are kortix-twin at 4 vCPU / 8 GB, and a `large` C2 storm (40 boxes) alone outgrows the lane's 2 × 40 allocatable vCPU, so victims are refused for capacity the aggressor took.
+
+## API (bench CP, `loadlab.py`, HTTP on :8090, bearer token)
+
+| method | path | returns |
+|---|---|---|
+| GET | `/v1/catalog` | targets with their scale and lock; generators (id, name, what it does, intensity range); workflows (id, name, kind, gap budget); checks (id, category, cost) |
+| POST | `/v1/runs` | body: run spec → `{id, state: "queued"}`. 400 if the spec is invalid or targets prod |
+| GET | `/v1/runs?limit=50` | runs: id, label, target, state (`queued`/`waiting`/`warmup`/`running`/`cooldown`/`done`/`failed`/`stopped`), started, ended, summary |
+| GET | `/v1/runs/{id}` | spec, state, lock holder if waiting, timestamps, summary (see Results) |
+| GET | `/v1/runs/{id}/series?since=<ts>` | live time series since `ts`, 1 point per second (see Series), for polling every 2 s |
+| GET | `/v1/runs/{id}/events?since=<ts>` | discrete events: workflow step done/failed, check pass/fail, shed bursts, fault injected/restored, phase changes |
+| POST | `/v1/runs/{id}/stop` | graceful stop: SIGINT → cleanup |
+| GET | `/v1/compare?a=<id>&b=<id>` | side-by-side summaries plus a per-metric delta |
+
+### Series (one point per second)
+
+```json
+{"t": 1792200000,
+ "load":   {"ops_s": 41.2, "by_op": {"create": 0.4, "start": 2.1, "exec": 30.5, "get": 8.2},
+            "p50_ms": {"exec": 11, "start": 520}, "p99_ms": {"exec": 240, "start": 2100},
+            "shed_s": {"429": 0.3, "503": 1.1}, "err_s": 0.0},
+ "host":   {"<host>": {"cpu": 0.86, "mem_used": 0.71, "iowait": 0.12, "disk_busy": 0.4, "net_rx_mbs": 120, "net_tx_mbs": 30, "vms": 31}},
+ "cp":     {"loop_lag_ms": 4, "rss_mb": 610, "db_conns": 18, "req_s": 55},
+ "victims":{"W5": {"ok": true, "gap_ms": 120}, "W6": {"ok": true, "ttfb_p99_ms": 41}}}
+```
+
+### Results (run summary)
+
+```json
+{"grades": {"W1": "~", "W5": "✓", "W6": "✓", "W7": "✗", "W8": "✓"},
+ "why":    {"W7": ["gap 1.6 s > 1 s budget at 12:03:41 (host cpu 0.99)"]},
+ "checks": {"exec.rtt": {"pass": 41, "fail": 0}, "lifecycle.create_exec_delete": {"pass": 18, "fail": 2, "last_fail": "..."}},
+ "load":   {"achieved_ops_s": 40.8, "p99_ms": {...}, "shed_pct": 2.7, "err_pct": 0.0},
+ "peaks":  {"host_cpu": 0.99, "cp_loop_lag_ms": 38},
+ "state_loss": 0, "leaked": 0}
+```
+
+## API response shapes (as built)
+
+All times are unix seconds (float). Every error is a JSON object `{"error": "...", "code": "..."}`:
+`unauthorized` (401), `not_found` (404), `invalid_spec` (400), `rate_limited` (429, with
+`Retry-After`), `payload_too_large` (413), `internal` (500). `GET /health` needs no token.
+
+- `GET /v1/catalog` returns:
+  - `targets`: `[{id, giga_target, scale, lock, holder, busy, hosts, cpus_note, max_mix_rate_x, queued}]`.
+    `holder` is who holds the lane's lock, or `"release gate queued (…)"` on the twin.
+  - `generators`: `[{id, name, what, kind (load|fault|scenario), needs_host, dangerous, targets, intensity{min,max,default} | rate_x{min,default,max{target:x}}}]`.
+  - `workflows`: `[{id, name, kind, gap_budget_ms, latency_budget_x, what}]`.
+  - `checks`: `[{id, category, kind, cost, what}]`.
+  - `presets`: `[{id, name, spec}]`.
+  - `limits`: the caps.
+- `POST /v1/runs` → 201 `{id, state: "queued", warnings: [...], spec: <the clean, clamped spec>}`.
+- `GET /v1/runs?limit=50` → `{runs: [{id, label, target, state, created, started, ended, summary, error}]}`, newest first.
+  Here `summary` is the short form: `{grades, shed_pct, err_pct, achieved_ops_s, state_loss, leaked, checks{id:{pass,fail}}}`.
+- `GET /v1/runs/{id}` → the status (`id, state, phase, holder, created, launched, started, running_since, ended, warnings, error, target, host_access, hosts, host_note`) plus `spec` and the full `summary` once done.
+  - `host_access` is `false` on a target without host SSH from the bench CP (Dev): `host_note` then says `"no host access: …"`, the series' `host` is `{}` and `peaks.host_cpu` is `null`. Show the note, not an idle host.
+- The full summary, beyond the Results example above:
+  - `load.p50_ms`/`p99_ms`/`max_ms`/`n` per op: over every successful request of the running window (not the series' 10 s windows).
+  - `load.slow`: up to 10 requests of ≥ 5 s, `{t, op, code, ms, attempt_ms, client_wait}`. `attempt_ms` is the last attempt alone; `client_wait: true` means most of `ms` was the client's 429/503 back-off, not one slow response.
+  - `peaks`: `{host_cpu, cp_loop_lag_ms, hosts: {host: {cpu, mem_used, iowait, disk_busy, vms}}, window: "whole run"}`, maxima over every series point, setup through cooldown.
+  - `host_access`, `host_note`: as in the status.
+  - `rep_grades`: `{row: ["✓", "✗", "✓"]}`, each repetition's grade (the cell grade is ✗ if any is).
+  - `host_health`: `{host: {ch, zombie_ch, load1, cpus, blocked, uptime_s}}`, read at setup without ps/pgrep.
+  - `suspect`: why this run's grades may not be the platform's, e.g. a host with a cloud-hypervisor stuck in `exit_mm`
+    (a zombie VM keeps a kvm kworker spinning one of the lane's 8 CPUs per host). The 2026-10-18 nightly ran on two such hosts.
+- `GET /v1/runs/{id}/series?since=<t>` → `{id, state, now, points: [<Series>]}`: every point with `t > since`, at most 3600 per call.
+- `GET /v1/runs/{id}/events?since=<t>` → `{id, now, events: [{t, type, ...}]}`.
+  - `type` is one of: `phase`, `generator`, `baseline`, `workflow`, `check`, `shed_burst`, `fault`, `state_loss`, `brake`, `note`, `error`, `slow_request`.
+  - `slow_request`: one request of ≥ 5 s, `{source (load|victim), op, code, ms, attempt_ms, backoff_ms, started}`.
+- `POST /v1/runs/{id}/stop` → 202 `{id, state: "stopping"}` for a running run; 200 `{id, state: "stopped"}` for a queued one.
+- `GET /v1/compare?a=&b=` → `{a: <summary>, b: <summary>, delta: {achieved_ops_s, shed_pct, err_pct, host_cpu_peak, cp_loop_lag_ms_peak, state_loss, p99_ms{op}, grades{row: [a, b]}}}`.
+
+**States:** `queued` → `launching` (the API handed the run to systemd; a few seconds) → `waiting` (for the lock; `holder` says why) → `warmup` → `running` → `cooldown` → `done` | `failed` | `stopped`.
+- `phase` during `warmup` is one of:
+  - `setup`: continuous victims start;
+  - `baseline`: C0 is measured;
+  - `load`: generators start, then the warm-up wait.
+- A run whose runner unit vanished without writing a final state is reported as `failed`.
+
+**Series fields, as built:**
+- `load`: the generators' requests in that second.
+  - Every request the generator orgs send counts, both the aggressor columns and `mix`.
+  - `by_op` keys are `create, start, stop, exec, get, list, expose, fork, process, files, delete, template, read, other`.
+  - `p50_ms`/`p99_ms` are over the trailing 10 s of successful requests.
+  - `shed_s` is keyed by status code; `err_s` counts code 0 and 5xx other than 503.
+- `host`: per host, from the target's own hosts only (the lane has 2, the twin 1, Dev none). `cpu`, `mem_used`, `iowait` and `disk_busy` are fractions 0..1; `vms` is the running VM cgroups.
+- `host_access`: `false` when the target has no host SSH (Dev), so `host: {}` means "not measured", not "idle".
+- `cp`:
+  - `loop_lag_ms`: `/health` latency, the event-loop proxy;
+  - `rss_mb`, `db_conns`, `cpu_pct`, `hb_age_s`: when the CP box is reachable (twin: local; lane: `cp_ssh`; Dev: `/health` only);
+  - `req_s`: the requests *this run* sent that second, not CP-wide traffic.
+- `victims`:
+  - W5/W7: `{ok, gap_ms}`.
+  - W6: `{ok, ttfb_p99_ms, gap_ms, ws_ok}`.
+  - Episodic workflows: `{ok, running, rep, last}`.
+  - Checks: `{ok, pass, fail}`, keyed by check id.
+- `phase`: the run's state at that second.
+
+**Intensity:** 0.1–1.0. At ≥ 0.75 a generator runs at the target's own level (Dev small, twin knee, lane large); 0.4–0.75 is one level below; below 0.4 is small. `mix` takes `rate_x` instead, capped per target: Dev 0.5, twin 4, lane 8.
+
+**Where generators may run:**
+- Faults C15–C20 and the dangerous C12/C13: twin or lane only.
+- C16 and C18 (they need the target's own CP box): lane only.
+- C12/C13 and the memory/disk `scenario:` generators also need `"dangerous": true` in the spec.
+- `scenario:<id>`: twin or lane only.
+
+**Checks under load:** any check outside the `load` and `continuity` categories whose cost the target allows (light and heavy on Dev; everything on the twin and the lane). Perf checks such as `exec.rtt` are allowed.
+
+## Nightly battery (`deploy/loadlab_nightly.py`, 02:30 UTC)
+
+- Every preset runs on **one target, the lane** (`--target`). The twin presets run there at the knee (intensity 0.6): the twin's rating queue nearly always holds a priority ≤ 0 release gate, and the engine never takes the twin while one waits, so on 2026-10-18 both twin presets ended `failed` after 30 min without starting.
+- A night is compared with the previous night of the same preset **on the same target**. On a preset's first night every ✗ counts as a regression.
+- `latest.json` gives each ✗ and each failed run a plain-language `why`, e.g. *"W5 interactive terminal ✗ in 3 of 3 reps: went silent for 2.1 s (budget 1.0 s) at 02:32:01 UTC: <the leg it was spent in>"*. A run on an unhealthy host says `SUSPECT` and names the host.
+- `--rebuild <date> [--suspect "…"]` re-derives a night's report from its runs without alerting.
+
+## Storage
+
+Each run lives under `/var/lib/giga/loadlab/<id>/`:
+- `spec.json`, `status.json`;
+- `series.jsonl`: one line per second, the shape above;
+- `events.jsonl`, `summary.json`;
+- `giga.jsonl`: raw result rows, so `giga.py report` works on a run.
+
+## Panel page ("Load Lab" tab)
+
+- **Builder:**
+  - a target picker;
+  - generators as add-able cards, each with an intensity slider, so several make a mix;
+  - workflow and check multi-selects with the catalog descriptions;
+  - duration and reps;
+  - Start, which is disabled while the target lock is busy and shows the holder.
+- **Live view:**
+  - stacked time-series graphs, refreshed every 2 s:
+    1. load: ops/s by op, sheds and errors;
+    2. latency: p50/p99 per op;
+    3. host: CPU, memory, iowait, disk and network per host;
+    4. CP: event-loop lag and DB connections;
+  - a workflow/check board, one row each, with a live status dot and a timeline strip of passes/fails and gaps;
+  - an event log;
+  - a Stop button.
+- **Runs:** a history table with grades, and Compare for any two runs.
+- **Presets:** one-click specs, e.g.:
+  - "prod mix 2× + terminal/preview/log victims";
+  - "resume storm vs everything";
+  - "CP deploy under load";
+  - "noisy neighbour vs interactive";
+  - "the release continuity subset".
