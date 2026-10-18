@@ -1195,6 +1195,33 @@ Corrects the two stop-storm entries above, which blamed page-cache writeback.
 - **Side observations:**
   - **Pre-auth:** in log mode it would have denied 27,248 of these requests (`platinum_ratelimit_denied_total{reason="preauth_default"}`). All came from one IP at 200/s against a 50/s per-IP default, so one dashboard host polling at that rate would be throttled once `PT_PREAUTH_MODE=enforce`.
   - **`host_commands`:** sequentially scanned 102 times in 228 s (29.5k rows, about 3 M tuples). That is a background loop, not the read load. The bench CP runs main of 10-15, before #1601 (reconciler LATERAL); check whether prod still does it.
+- **Root cause (CPU profile, Dev, 2026-10-18, main `d26a032cc`):** per-request library overhead on the single CP thread, not the route's work and not the DB.
+  - **Repro:** the L9 shape at 200 reads/s, run from the bench CP straight at the Dev origin (Cloudflare bypassed). CP used 0.34 cores, **1.53 ms CPU per request** net of idle. Expose p50/p99 went 6.3/10.6 → 5.4/16.5 ms, exec 9.7/17.8 → 8.7/19.0 ms.
+  - **Per route at 100/s (CP ms per request, statements per request from `pg_stat_statements`):** get 1.73 / 2, list 2.55 / 1.5, usage 1.75 / 2, metrics 1.71 / 1, capacity 1.29 / 1.
+    - No N+1, and auth issues 0 queries because the key cache hits.
+    - About 1.3 ms of every read is fixed overhead: metrics makes one query and still costs 1.71 ms.
+  - **`bun --cpu-prof` on the active colour, L9 mix:** 0.98 ms of JS per request.
+    - drizzle 0.29 ms (30%), mostly re-rendering the ~70-column by-id `SELECT` on `sandboxes` each call.
+    - Sentry 0.18 ms (19%), from the `BunServer` span, isolation scope and header conversion per request, plus a `Console` breadcrumb per access-log line, all with tracing **off**.
+    - postgres.js 0.13 ms (13%), hono 0.11 ms (11%).
+    - readOnlyRetry `brief()` 2–4%: a regex over the SQL text before every statement.
+    - Auth ~0.05 ms.
+- **Fix: PR [#1702](https://github.com/kortix-ai/platinum/pull/1702)** (`perf/read-path-cpu`, labelled `ready-for-test`, not merged):
+  - prepared by-id sandbox reads, org scope unchanged;
+  - Sentry `BunServer` and `Console` dropped while tracing is off;
+  - lazy retry label;
+  - `/metrics`, `/usage` and `/expose` read the row without `env_vars` (~24 KB average on prod).
+  - Caches no data: the staleness bound is 0 and auth is untouched.
+- **After (local, same script, main vs branch alternated, Postgres 16, Sentry DSN set):**
+  - **CP ms per request:** −30 to −52% at 200 reads/s (e.g. 0.92 → 0.44, 0.63 → 0.39), −36% at 600, −30% at 1000.
+  - **JS per request:** 0.359 → 0.202 ms. Sentry went to 0, and drizzle fell 0.106 → 0.050.
+  - **Expose p99 beside 200 reads/s:** 18.5 → 11.6, 68.6 → 15.0 and 14.9 → 12.4 ms. The laptop has spare cores, so its higher rates do not show the twin's contention.
+  - **Dev after is pending the merge.** Rerun L9 on Dev and on the twin. The twin should drop from 52% to ~31% CP at the same load.
+  - Dev-scale L9 on main (30 reads/s via Cloudflare) passed: expose p99 133 → 146 ms, network-dominated.
+- **Not fixed, next:**
+  - postgres.js and hono (~24% together) are framework floors.
+  - `/v1/capacity` costs 2.3 ms of Postgres CPU per call (hosts CTE).
+  - The list query is still rendered per call, about 0.1 ms.
 
 ## limits: the per-org in-flight cap is racy on prod — `limits.spawn_skip_lock_unlimited_orgs=true` removes the lock it depends on (2026-10-18, load lane; L19)
 
