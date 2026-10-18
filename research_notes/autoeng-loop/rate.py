@@ -30,6 +30,7 @@ than a wrong number. At the end prod's agent, config and template are restored.
 from __future__ import annotations
 
 import argparse
+import calendar
 import datetime as dt
 import fcntl
 import glob
@@ -91,6 +92,29 @@ def next_suite_slot(now):
         slots += [dt.datetime(day.year, day.month, day.day, h, m, tzinfo=dt.timezone.utc) for h, m in GIGA_SLOTS]
     nxt = sorted(s for s in slots if s > now)
     return nxt[0] if nxt else now + dt.timedelta(hours=3)
+
+
+SUITE_MAX_GAP_H = 9    # the A/A suite runs every 3 h; 3 missed slots in a row = starved
+GIGA_MAX_GAP_H = 12    # the giga twin run is every 6 h; 2 missed = starved
+
+
+def starved_runs(now):
+    """The twin's own regression runs that fix ratings have crowded out for too long."""
+    out = []
+    try:
+        last = json.loads(open(SUITE_LEDGER).read().strip().splitlines()[-1]).get("ts") or 0
+        if (now.timestamp() - last) / 3600 > SUITE_MAX_GAP_H:
+            out.append(f"suite last ran {(now.timestamp() - last) / 3600:.0f} h ago")
+    except (OSError, IndexError, ValueError):
+        pass
+    try:
+        run = json.load(open(f"{STATE}/giga-report-bench.json"))["scorecard"]["run"]
+        t0 = calendar.timegm(time.strptime(run[:15], "%Y%m%dT%H%M%S"))
+        if (now.timestamp() - t0) / 3600 > GIGA_MAX_GAP_H:
+            out.append(f"giga bench last ran {(now.timestamp() - t0) / 3600:.0f} h ago")
+    except (OSError, KeyError, ValueError, TypeError):
+        pass
+    return out
 
 
 def estimate_min(profile, blocks):
@@ -654,7 +678,16 @@ def queue_once(t, force=False, profile="default", blocks=4):
     # start over a suite/giga slot and that one run is skipped (the suite takes the lock non-
     # blocking). Without this, slots every 1-3 h left no 76-min window and the twin sat idle
     # with 4 fix ratings queued (2026-10-17 02:09).
-    urgent = json.load(open(ready[0])).get("priority", 5) <= 0
+    prio = json.load(open(ready[0])).get("priority", 5)
+    urgent = prio <= 0
+    # ... but not forever: on 2026-10-18 fix ratings had pre-empted every slot for 22 h, so the
+    # 3-hourly A/A suite (the regression baseline) and the 6-hourly giga correctness run had not
+    # run since 10-17 15:15 / 13:05. Once either is starved, only a release gate (priority < 0)
+    # may still take its slot; a fix rating waits for that one run.
+    starved = starved_runs(now)
+    if not force and urgent and prio >= 0 and starved and now + dt.timedelta(minutes=need + 5) > slot:
+        print(f"[rate] waiting: {', '.join(starved)}; the {slot:%H:%M} UTC slot is theirs", flush=True)
+        return None
     if not force and not urgent and now + dt.timedelta(minutes=need + 5) > slot:
         print(f"[rate] waiting: next suite run {slot:%H:%M} UTC is closer than the {need:.0f} min a rating needs", flush=True)
         return None
