@@ -163,9 +163,17 @@ def verify_same_machine(ctx, sid, sha, pid, what):
         raise Fail(f"{what}: the process started before the stop (pid {pid}) is gone")
     t1 = time.time()
     guest = float(ctx.exec(sid, "date +%s.%N")[0].strip())
-    skew = abs(guest - (t1 + time.time()) / 2)
+    t2 = time.time()
+    skew = abs(guest - (t1 + t2) / 2)
     if skew > 2.5:
-        raise Fail(f"{what}: guest clock off by {skew:.2f}s")
+        # The guest's clock lies anywhere inside the exec's own round trip: a skew within
+        # it cannot be told from a slow exec. Dev 2026-10-18: after an unarchive a `date`
+        # exec took 57 s and printed the right time at the end, reported here as "clock off
+        # by 23 s" (the guest's writes were blocked behind a stalled fs thaw, #1705).
+        if guest >= t1 - 0.5 and guest <= t2 + 0.5:
+            raise Fail(f"{what}: the first exec after the restore took {t2 - t1:.1f}s (the guest clock read inside "
+                       f"it, so the clock is not the problem): the guest could not run a command for that long")
+        raise Fail(f"{what}: guest clock off by {skew:.2f}s (exec round trip {t2 - t1:.2f}s)")
     return skew
 
 
