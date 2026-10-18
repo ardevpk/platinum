@@ -1077,6 +1077,12 @@ Corrects the two stop-storm entries above, which blamed page-cache writeback.
   - The CP reaches agents over the private network (`172.16.4.2 → :18048`, 0 retransmits), and public egress was measured up to 3.2 Gb/s.
   - Stop bursts are common: in 7 days, each host had 129–333 episodes of ≥ 5 uploads starting within 10 s (max 14), and ≥ 5 uploads were in flight 23–30% of the time.
   - Prod's public sockets retransmit about 4% since boot. Whether edge and guest traffic suffers from that is open.
+- **Residual, found and fixed (#1691, merged here):** with the shaper on, the leftover p99 was a CPU phase from 4 to 35 s after the stops. Each push SHA-256'd its whole 10 GiB rootfs (156 MiB allocated), the agent held 5.6 of 8 cores, and exec p50 rose to 16–27 ms.
+  - #1691 names hole chunks via `SEEK_DATA` without reading them.
+  - **Shaper + holes, 2 of 2 lane runs PASS:** exec p99 27.3 / 17.4 ms (1.5× / 0.9× solo), max 44 / 36 ms, agent 0.5 cores.
+  - Publish p50 dropped to 89–106 s (from 117–138 s): each rootfs phase took 0.3–2.3 s instead of 31 s.
+  - Create TTFC rose 1.2× during the storm; 20/20 resumed with 0 state loss.
+  - Prod rootfs is 40 GiB logical with 10.6–23.8 GiB allocated, so every prod stop skips 17–30 GiB of hashing.
 - **Side finding, fixed separately:** 4 of 5 prod hosts run NVMe `[none]`, so every ionice is a no-op there. #1688 pins `mq-deadline` from bootstrap, host-install and every roll.
 
 ## load (twin + Dev, root cause, PR #1690): process output streams dropped every byte above ~640 KB/s; L9 not root-caused (2026-10-18)
