@@ -14,11 +14,13 @@ chaos faults restore in finally (aggressors.py); intensity is clamped per target
 """
 from __future__ import annotations
 
+import concurrent.futures as cf
 import datetime as dt
 import fcntl
 import json
 import os
 import signal
+import subprocess
 import threading
 import time
 import traceback
@@ -339,6 +341,57 @@ def _err(code):
     return code == 0 or (code >= 500 and code != 503)
 
 
+# ============================================================================= host health
+
+# Read-only, never ps/pgrep/cmdline (they block forever behind a VMM wedged in exit_mm): walk
+# /proc/*/comm with per-read timeouts, as research_notes/autoeng-loop/zombie_vms.sh does.
+_HOST_HEALTH_SH = r'''
+n=0; z=0; for f in /proc/[0-9]*/comm; do
+  c=$(timeout 0.1 cat "$f" 2>/dev/null) || continue
+  case "$c" in cloud-hyperviso*) ;; *) continue;; esac
+  p=${f#/proc/}; p=${p%/comm}; n=$((n+1))
+  s=$(timeout 0.2 awk '/^State:/{print $2; exit}' /proc/$p/status 2>/dev/null)
+  [ "$s" = D ] || continue
+  w=$(sudo -n timeout 0.3 cat /proc/$p/wchan 2>/dev/null)
+  [ "$w" = exit_mm ] && z=$((z+1))
+done
+echo "ch=$n zombie_ch=$z load1=$(cut -d' ' -f1 /proc/loadavg) cpus=$(grep -c ^processor /proc/cpuinfo) blocked=$(awk '/^procs_blocked/{print $2}' /proc/stat) uptime_s=$(cut -d' ' -f1 /proc/uptime | cut -d. -f1)"
+'''
+
+
+def host_health(ctx):
+    """{host: {ch, zombie_ch, load1, cpus, blocked, uptime_s}} for every host of the target, and the
+    reasons a run on them is suspect. A cloud-hypervisor stuck in exit_mm (the uffd release vs KVM
+    async-PF hang) keeps a kvm kworker spinning one core — 1 of the lane's 8 per host — and parks
+    D-state readers on the box: the 2026-10-18 nightly ran on both lane hosts in that state (.228
+    since 10-16 23:58, .233 until its 10:50 reboot) and every lane grade it produced was suspect."""
+    out, suspect = {}, []
+
+    def one(ht):
+        try:
+            r = subprocess.run(["ssh", "-i", ht[1], "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ht[0], "sh -s"],
+                                  input=_HOST_HEALTH_SH, capture_output=True, text=True, timeout=60)
+            kv = dict(x.split("=", 1) for x in (r.stdout.strip().splitlines() or [""])[-1].split() if "=" in x)
+            return ht[0].split("@")[-1], {k: (float(v) if "." in v else int(v)) for k, v in kv.items() if v.replace(".", "", 1).isdigit()}
+        except Exception as e:  # noqa: BLE001 — an unreachable host is itself a finding
+            return ht[0].split("@")[-1], {"error": f"{type(e).__name__}: {str(e)[:80]}"}
+    hts = lk.host_targets(ctx)
+    if not hts:
+        return out, suspect
+    with cf.ThreadPoolExecutor(len(hts)) as ex:
+        for h, v in ex.map(one, hts):
+            out[h] = v
+            if v.get("error"):
+                suspect.append(f"host {h} unreachable for the health check ({v['error']})")
+                continue
+            if v.get("zombie_ch"):
+                suspect.append(f"host {h} has {v['zombie_ch']} cloud-hypervisor stuck in exit_mm (zombie VM: a kvm kworker spins "
+                               f"one of its {v.get('cpus', '?')} CPUs and process scans hang) — reboot it before trusting this run")
+            elif v.get("cpus") and (v.get("load1") or 0) > 2 * v["cpus"]:
+                suspect.append(f"host {h} load {v['load1']} on {v['cpus']} CPUs before the run started")
+    return out, suspect
+
+
 # ============================================================================= locks
 
 def _reserved_slot_soon(minutes):
@@ -385,6 +438,26 @@ def acquire(rd, target, label, wait_s, need_min, stop):
     _, lock, owner, _, _ = TARGETS[target]
     deadline = time.time() + wait_s
     last = None
+    # lane-run's queue: background plans (more-*, storm-*, continuity-*, …) yield the lane to any
+    # live waiter listed in /run/giga-lane.waiters. A Load Lab run never registered, so a plan
+    # re-took the lane between its items while a run (the nightly battery included) waited out
+    # its whole wait_s behind it.
+    waiter = None
+    if target == "lane":
+        try:
+            os.makedirs("/run/giga-lane.waiters", exist_ok=True)
+            waiter = f"/run/giga-lane.waiters/{os.getpid()}"
+            with open(waiter, "w") as w:
+                w.write(f"loadlab-{rd.id}\n")
+        except OSError:
+            waiter = None
+
+    def unwait():
+        if waiter:
+            try:
+                os.remove(waiter)
+            except OSError:
+                pass
 
     def say(why):
         nonlocal last
@@ -393,6 +466,13 @@ def acquire(rd, target, label, wait_s, need_min, stop):
             rd.event("phase", state="waiting", holder=why)
             last = why
 
+    try:
+        return _acquire_loop(rd, target, lock, owner, wait_s, need_min, stop, deadline, say, lambda: last)
+    finally:
+        unwait()
+
+
+def _acquire_loop(rd, target, lock, owner, wait_s, need_min, stop, deadline, say, last_why):
     while not stop.is_set() and time.time() < deadline:
         if target == "twin":
             why = _twin_blocker(need_min)
@@ -430,6 +510,7 @@ def acquire(rd, target, label, wait_s, need_min, stop):
             o.write(f"loadlab-{rd.id} pid={os.getpid()} since={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n")
         return fh
     if not stop.is_set():
+        last = last_why()
         rd.set(state="failed", error=f"gave up waiting {wait_s}s for {target}: {last}")
         rd.event("error", message=f"gave up waiting for {target}: {last}")
     return None
@@ -633,6 +714,7 @@ class Run:
         self._shed_streak = 0
         self._fault_seen = {}
         self._err_seen = {}
+        self.host_health, self.suspect = {}, []   # host_health() at setup; suspect: why grades may not be the platform's
 
     # ---- signals
     def on_signal(self, signum, _frame):
@@ -773,6 +855,10 @@ class Run:
             self.host_access = has_host
             rd.set(host_access=has_host, hosts=hosts,
                    host_note=None if has_host else f"no host access: {target} has no host SSH from the bench CP")
+            if has_host:
+                self.host_health, self.suspect = host_health(ctx)
+                rd.set(host_health=self.host_health, suspect=self.suspect)
+                rd.event("note", host_health=self.host_health, suspect=self.suspect)
             tm = lk.Telemetry(ctx, rd.path("telemetry.jsonl"),
                               limits={"mem_avail_min_mb": 2048, "data_disk_max_pct": 95} if has_host else None,
                               on_trip=lambda why: (rd.event("brake", why=why), self.stop.set()))
@@ -1003,7 +1089,7 @@ class Run:
 
     # ---- summary
     def _summary(self, cc, base, cont_reps, gstats, leaked, tm):
-        grades, why = {}, {}
+        grades, why, rep_grades = {}, {}, {}
         for r in self.spec["workflows"]:
             reps = cont_reps.get(r) or self.ep_reps.get(r) or []
             graded = []
@@ -1013,6 +1099,7 @@ class Run:
                 if sev and not any(x.startswith(r) for x in self.state_loss):
                     self.state_loss.append(f"{r}: {(w or [''])[0]}")
             grades[r] = cc.grade_cell(graded) if graded else "—"
+            rep_grades[r] = [x["grade"] for x in graded]
             reasons = sorted({x for g in graded for x in (g.get("why") or [])})[:5]
             if not base.get(r) and grades[r] in ("✓", "~"):
                 reasons.append("no baseline: graded on interruption only")
@@ -1054,7 +1141,8 @@ class Run:
         dur = max(1.0, t1 - t0) if t0 else 1.0
         return {
             "id": self.id, "target": self.spec["target"], "label": self.spec.get("label"),
-            "grades": grades, "why": why,
+            "grades": grades, "why": why, "rep_grades": rep_grades,
+            "host_health": self.host_health, "suspect": self.suspect,
             "checks": self.checks,
             "load": {"achieved_ops_s": round(n / dur, 2),
                      "p50_ms": {op: lk.pct(v, 50) for op, v in sorted(lat.items())},
@@ -1098,7 +1186,7 @@ def _f(v, div):
 def _short(s):
     return {"grades": s.get("grades"), "shed_pct": (s.get("load") or {}).get("shed_pct"),
             "err_pct": (s.get("load") or {}).get("err_pct"), "achieved_ops_s": (s.get("load") or {}).get("achieved_ops_s"),
-            "state_loss": s.get("state_loss"), "leaked": s.get("leaked"),
+            "state_loss": s.get("state_loss"), "leaked": s.get("leaked"), "suspect": s.get("suspect") or [],
             "checks": {k: {"pass": v["pass"], "fail": v["fail"]} for k, v in (s.get("checks") or {}).items()}}
 
 

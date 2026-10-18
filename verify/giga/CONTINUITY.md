@@ -122,7 +122,8 @@ What we promise, to be proven cell by cell.
   - W8 is its own sequence: RAM sha, a live process and a ticking counter through 3 stop/resume cycles.
   - Continuous rows sample every 100–500 ms:
     - **W5:** PTY stdin → `E:<n>` echo over the process stream.
-    - **W6:** `GET /hello` through the edge from 4 workers (20 req/s), plus 4 WebSockets echoing every 500 ms.
+    - **W6:** `GET /hello` through the edge from 4 workers (20 req/s), plus 4 WebSockets echoing every 500 ms. Control frames are not echoes: a ping is answered, and a server close (the CP closes every live WebSocket with 1012 when it drains for a deploy) is a drop the client reconnects from at once. Only the reconnect time counts, against the 1 s budget.
+    - **W5 gap cause:** a gap over budget says which leg it was spent in: the stdin write (`POST …/stdin`, the typer waits for it) or the echo stream (SSE).
     - **W7:** numbered lines over the process stream, with reconnects resuming from the last offset.
 - **Grading noise floor:** a step is degraded only if it is over budget × its C0 median **and** more than `SLACK_MS` (150 ms) over it. A 40 ms step going to 70 ms is noise.
 - **Output:**
