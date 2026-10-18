@@ -265,9 +265,9 @@ def merge_ready(state, dry):
     me = run(["gh", "api", "user", "--jq", ".login"]).strip()
     tracked = {str(r["pr"]) for r in rows}
     for op in json.loads(run(["gh", "pr", "list", "--state", "open", "--author", me, "--label", "ready-for-test",
-                              "--json", "number,files,isDraft", "--limit", "60"]) or "[]"):
+                              "--json", "number,files,isDraft,headRefName", "--limit", "60"]) or "[]"):
         files = [f["path"] for f in op.get("files") or []]
-        if op.get("isDraft") or not files or str(op["number"]) in tracked:
+        if op.get("isDraft") or not files or str(op["number"]) in tracked or op.get("headRefName", "").startswith("eval/sync-"):
             continue
         if all(f.startswith(("verify/", "research_notes/", "docs/")) for f in files) and ci_green(op["number"]) and merged < MAX_MERGES:
             sha = squash(op["number"], dry)
