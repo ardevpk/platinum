@@ -72,6 +72,18 @@ done
 # every restored VM stalls ~35% — don't ship a binary that silently lacks it.
 grep -q "FAA patch (Platinum)\|register the TAP RX" "$WORK/virtio-devices/src/net.rs" 2>/dev/null \
   || { echo "[!] FATAL: net.rs RX-stall fix absent after reconciliation"; exit 2; }
+# HARD gate: the UFFD unregister-before-close fix (patches/0005) MUST be present.
+# Without it, on kernels older than Ubuntu 6.8.0-98, a resume whose hole-aware
+# prefault ends while KVM's async page-fault worker touches a hole wedges the VMM
+# for good (it can never exit) and pins a kworker at 100% CPU until reboot.
+grep -q "fn unregister_uffd_ranges" "$WORK/vmm/src/memory_manager.rs" 2>/dev/null \
+  || { echo "[!] FATAL: UFFD unregister-before-close fix (patches/0005) absent after reconciliation"; exit 2; }
+# ...and the seccomp rule that lets the uffd-handler thread issue that ioctl. The
+# handler runs under the vmm thread's filter; without UFFDIO_UNREGISTER on its
+# ioctl allow-list the unregister traps and seccomp kills the VMM right after
+# every on-demand restore's prefault (twin 2026-10-16). Never ship one without it.
+grep -q "Eq, UFFDIO_UNREGISTER" "$WORK/vmm/src/seccomp_filters.rs" 2>/dev/null \
+  || { echo "[!] FATAL: seccomp allow-list lacks UFFDIO_UNREGISTER (patches/0005): every restored VM would be SIGSYS-killed"; exit 2; }
 # HARD gate: patches/0006 MUST be present, or a guest can hand the host kernel
 # a checksum offload that overwrites an IPv4 header (CVE-2026-99999, PwnEscape).
 grep -q "tx_guard::check" "$WORK/net_util/src/queue_pair.rs" 2>/dev/null \

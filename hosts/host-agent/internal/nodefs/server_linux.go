@@ -161,12 +161,14 @@ type Session struct {
 	ch     channel
 
 	filesMu sync.Mutex
-	files   map[*file]struct{}
+	files   map[*file]struct{}      // nil once torn down
+	dirs    map[*dirStream]struct{} // nil once torn down
 
 	events  chan event
 	dropped atomic.Uint64
 
-	byPath sync.Map // cancel channel of a GETATTR sent without a handle
+	byPath  sync.Map // cancel channel of a GETATTR sent without a handle
+	dirOpen sync.Map // cancel channel of an OPENDIR -> *uint32 open flags
 
 	torn     sync.Once
 	done     chan struct{}
@@ -357,6 +359,7 @@ func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
 		rootFd:   rootFd,
 		rootDev:  st.Dev,
 		files:    make(map[*file]struct{}),
+		dirs:     make(map[*dirStream]struct{}),
 		events:   make(chan event, 4096),
 		done:     make(chan struct{}),
 		served:   make(chan struct{}),
@@ -458,6 +461,28 @@ func (r *rawFS) GetAttr(cancel <-chan struct{}, in *fuse.GetAttrIn, out *fuse.At
 	return r.RawFileSystem.GetAttr(cancel, in, out)
 }
 
+// OpenDir sets the reply's open flags to exactly what the node chose: the
+// bridge turns FOPEN_CACHE_DIR into FOPEN_CACHE_DIR|FOPEN_KEEP_CACHE, and
+// a guest whose listing changed must refill its cache, not keep it.
+func (r *rawFS) OpenDir(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut) fuse.Status {
+	var flags uint32
+	r.s.dirOpen.Store(cancel, &flags)
+	defer r.s.dirOpen.Delete(cancel)
+	st := r.RawFileSystem.OpenDir(cancel, in, out)
+	if st == fuse.OK {
+		out.OpenFlags = flags
+	}
+	return st
+}
+
+func (s *Session) setOpendirFlags(ctx context.Context, flags uint32) {
+	if fc, ok := ctx.(*fuse.Context); ok {
+		if p, ok := s.dirOpen.Load(fc.Cancel); ok {
+			*p.(*uint32) = flags
+		}
+	}
+}
+
 // getattrByPath says whether the GETATTR running under ctx came without a
 // file handle from the kernel (see rawFS).
 func (s *Session) getattrByPath(ctx context.Context) bool {
@@ -483,6 +508,14 @@ func (s *Session) mountOptions() *fuse.MountOptions {
 		// /dev/fuse; on a seqpacket socket it could split one reply into
 		// several messages.
 		DisableSplice: true,
+		// No READDIRPLUS. It answers each listing page with a host lookup
+		// and a new inode (and a FORGET later) per entry, about 22 entries
+		// per 4 KiB page instead of about 128: a 300-entry listdir took 14
+		// round trips and 7 ms. What it saves is a LOOKUP per entry when
+		// the guest then stats them, but file attributes are never cached
+		// here, so every stat is a GETATTR anyway (ls -l of 300 entries:
+		// 300 GETATTRs either way, same time).
+		DisableReadDirPlus: true,
 		// No AUTO_INVAL_DATA: with file attrs never cached it makes the
 		// kernel send a GETATTR before every read(2) (measured: a 1 MiB
 		// read went from 8 ms to under 1 ms without it). It is not needed
@@ -527,11 +560,16 @@ func (s *Session) tearDown() {
 		s.hub.leave(s)
 		close(s.teardown)
 		s.filesMu.Lock()
-		files := s.files
-		s.files = nil
+		files, dirs := s.files, s.dirs
+		s.files, s.dirs = nil, nil
 		s.filesMu.Unlock()
 		for f := range files {
 			f.close()
+		}
+		// go-fuse closes a directory stream only on RELEASEDIR, which a
+		// guest that went away never sends.
+		for d := range dirs {
+			d.close()
 		}
 	})
 }
@@ -643,17 +681,42 @@ func (s *Session) removeFile(f *file) {
 	}
 }
 
+func (s *Session) addDir(d *dirStream) bool {
+	s.filesMu.Lock()
+	defer s.filesMu.Unlock()
+	if s.dirs == nil {
+		return false
+	}
+	s.dirs[d] = struct{}{}
+	return true
+}
+
+func (s *Session) removeDir(d *dirStream) {
+	s.filesMu.Lock()
+	defer s.filesMu.Unlock()
+	if s.dirs != nil {
+		delete(s.dirs, d)
+	}
+}
+
 // suspendFiles closes the host fd of every open file (releasing its locks)
-// and leaves the file to be reopened by path on its next use.
+// and directory, and leaves each to be reopened by path on its next use.
 func (s *Session) suspendFiles() {
 	s.filesMu.Lock()
 	files := make([]*file, 0, len(s.files))
 	for f := range s.files {
 		files = append(files, f)
 	}
+	dirs := make([]*dirStream, 0, len(s.dirs))
+	for d := range s.dirs {
+		dirs = append(dirs, d)
+	}
 	s.filesMu.Unlock()
 	for _, f := range files {
 		f.suspend()
+	}
+	for _, d := range dirs {
+		d.suspend()
 	}
 }
 
