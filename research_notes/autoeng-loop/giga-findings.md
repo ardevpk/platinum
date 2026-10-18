@@ -1178,6 +1178,24 @@ Corrects the two stop-storm entries above, which blamed page-cache writeback.
   - Keep the lock whenever the inflight cap is finite.
   - Or make the inflight admission itself atomic without the lock: a per-org counter row, `UPDATE … SET inflight = inflight + 1 WHERE inflight < cap RETURNING`, decremented on leaving `provisioning`/`starting`.
   - Turning the flag off restores the cap but brings back the create serialization it was added to remove. That trade is the owner's to make.
+- **Root cause, file:line (main `61b09e45b`):**
+  - `apps/api/src/api/sandboxes.ts:3491` skips `pg_advisory_xact_lock(sbx-spawn:<org>:<region>)` when `shouldSkipSpawnLock()` (`config.ts:1629`) is true.
+  - `sandboxes.ts:3547-3557` then runs `count(*) … state IN ('provisioning','starting')` and refuses at the cap, and the sandbox INSERT comes later in the same transaction.
+  - Under READ COMMITTED no concurrent create's row is visible until it commits, so all of them count the same number.
+  - Reproduced at the route against Postgres 16 with the flag on: 25 of 40 admitted at the test pool size (8), **40/40, peak 40** at prod's `PT_DB_POOL_MAX=24`. Flag off: exactly 20.
+- **Fix: PR [#1694](https://github.com/kortix-ai/platinum/pull/1694)** (`fix/inflight-cap-atomic`, not merged). Neither option above: the flag stays on and the lock stays skipped.
+  - A create that skips the lock is admitted before its transaction by one autocommit statement, `sandbox_spawn_admit()` (migration 0142). It takes a per-org advisory lock, counts provisioning/starting rows plus live `sandbox_spawn_admissions` rows, and inserts one admission if the count is below the cap.
+  - The lock is held server side for that count and insert only, with `synchronous_commit=off` (measured: 0 WAL syncs per 50 admissions). Same-org admissions serialize for about 0.4 ms each.
+  - No leaked slots. The admission is deleted in the same commit as the sandbox INSERT, deleted in a `finally` on every other exit, and expires after 60 s if the create crashes. The org's next admission and the reconciler sweep the expired rows.
+  - A failed admission statement falls back to the old in-transaction count.
+  - Test: `apps/api/src/api/sandboxes.inflight-cap.int.test.ts`.
+- **After (same test, flag on):** 20 admitted, 20 × 429, peak 20, at both pool sizes.
+  - At 14.6 ms RTT (a delay proxy at prod's CP→DB round trip), pool 24, 10 warm bursts of 40: main admitted 29 to 33 (peak 33) and shed about 11 as 503 `spawn_busy`. The fix admitted 20 every burst, with 0 sheds.
+  - Latency: solo create p50 210.7 → 210.1 ms, so no per-create cost; the admission statement replaces the in-transaction count round trip.
+  - Burst at N=40: admitted p50/p99 1494/2768 → 1048/1997 ms; all requests p50 1114 → 78 ms, since refusals return fast.
+  - The lock path (flag off) is unchanged: p50 1.13 s, p99 2.7 s, about 13 of 40 shed as `spawn_busy`. That serialization is what the flag removes.
+- **Dev (read-only, 2026-10-18):** `limits.spawn_skip_lock_unlimited_orgs` is **unset, so OFF** (`create.collapse_spawn_tx=true`). An L19 run on Dev takes the lock and holds at 20 even on main, so it does not exercise this bug. After the merge it proves only the locked path and the migration. The skip path is proven on the load lane, or on Dev only if the owner enables the flag there.
+  - Re-run after the merge, on the bench CP in `/opt/giga`: `GIGA_LOAD_CP=1 GIGA_LOAD_ALLOW_DEV=1 python3 giga.py run --target dev --check load.rate_limits --cost destructive`.
 
 ## templates: 8 concurrent builds take 3x a solo build while hosts sit at ~30% CPU — builds queue, they don't contend (2026-10-18, load lane; L10)
 
