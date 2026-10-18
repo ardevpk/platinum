@@ -64,10 +64,12 @@ def guard(ctx, large_orgs, small_orgs=2):
     host = urllib.parse.urlparse(ctx.t.api).hostname or ""
     if ctx.t.name.startswith("prod") or host == "api.platinum.dev":
         raise Skip("never on prod")
-    twin = bool(ctx.t.meta.get("twin_host")) and "destructive" in ctx.t.allow
-    if not twin and os.environ.get("GIGA_LOAD_ALLOW_DEV") != "1":
+    # A dedicated load target: the twin (meta.twin_host) or the load lane (meta.lane), both of
+    # which allow destructive checks and have no other users while their lock is held.
+    dedicated = bool(ctx.t.meta.get("twin_host") or ctx.t.meta.get("lane")) and "destructive" in ctx.t.allow
+    if not dedicated and os.environ.get("GIGA_LOAD_ALLOW_DEV") != "1":
         raise Skip(f"{ctx.t.name} has other users: set GIGA_LOAD_ALLOW_DEV=1 for the small-scale version")
-    large = twin and ctx.t.meta.get("load_scale", "large") == "large"
+    large = dedicated and ctx.t.meta.get("load_scale", "large") == "large"
     orgs = lk.Orgs(ctx)
     need = large_orgs if large else small_orgs
     if len(orgs) < need:
