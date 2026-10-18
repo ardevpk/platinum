@@ -316,7 +316,11 @@ def score_hl(rows, profile="default", exam=EXAM_VERSION, suite_rows=None):
     if invalid:
         return {"exam": exam, "profile": profile, "verdict": "INVALID", "invalid": invalid, "gates": gates, "per_scenario": {}}
     by = {(r["block"], r["scenario"]): r for r in rows}
-    arm = {r["block"]: r["arm"] for r in rows}
+    # Only the timed scenarios say which arm a block ran. The giga correctness and continuity rows
+    # always say arm B (they test the candidate) and carry the block they ran after: in a BAAB
+    # confirmation that is block 1 = arm A, so they relabelled it B, left no A/B pair, and voided
+    # every BAAB confirmation as "no complete A/B block pair" (release-prod-62b3e0c-confirm, 2026-10-18).
+    arm = {r["block"]: r["arm"] for r in rows if r.get("scenario") in w}
     blocks = sorted(arm)
     pairs = [(b0, b1) for b0, b1 in zip(blocks[0::2], blocks[1::2]) if {arm[b0], arm[b1]} == {"A", "B"}]
     h = {s: [] for s in w}      # per scenario, one HL per pair
