@@ -545,10 +545,10 @@
   "note": "the giga eval itself (verify/giga, 88 files): eval/benchmark code only, no product runtime change; owner 2026-10-18: land it on main (no hill-climbing)",
   "measure": "after merge: giga-sync from main still deploys the same /opt/giga; devwatch keeps running"
  },
- "1706": {
+ "1707": {
   "gate": "release",
   "noop": true,
-  "note": "giga coverage 311/311: 13 checks for the 16 uncovered endpoints (meta/health/status/metrics/install/oauth/e2b v2/daytona config/sweep-failed); eval code only",
+  "note": "giga coverage 311/311 (13 contract checks), cherry-picked onto main; supersedes #1706",
   "measure": "Dev run of the 13 checks PASS; coverage 100%"
  }
 }
