@@ -112,3 +112,11 @@
 {"event": "merged", "pr": 1750, "sha": "4617b8425", "kind": "eval-sync", "noop": true, "ts": 1792358673.147074}
 {"event": "bench_main_caught_up", "sha": "129571e5a", "ts": 1792358677.7382982}
 {"event": "eval_sync_opened", "pr": 1754, "files": 2, "ts": 1792358686.5161521}
+{"event": "would_merge", "pr": 1754, "sha": "", "kind": "eval-only", "noop": true, "ts": 1792359646.3279371}
+{"event": "would_merge", "pr": 1754, "sha": "", "kind": "eval-sync", "noop": true, "ts": 1792359648.168016}
+{"event": "would_merge", "pr": 1700, "sha": "", "kind": "agent", "noop": false, "ts": 1792359649.411118}
+{"event": "would_merge_main_into_bench", "ts": 1792359650.4083562}
+{"event": "merged", "pr": 1754, "sha": "a9db9e601", "kind": "eval-sync", "noop": true, "ts": 1792359708.90401}
+{"event": "merged", "pr": 1700, "sha": "0f96a8605", "kind": "agent", "noop": false, "ts": 1792359714.869931}
+{"event": "bench_main_caught_up", "sha": "96ee1e2b6", "ts": 1792359718.5951948}
+{"event": "eval_sync_opened", "pr": 1756, "files": 4, "ts": 1792359728.632256}
