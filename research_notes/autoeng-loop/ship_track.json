@@ -530,5 +530,11 @@
   "note": "CP read cost: drizzle re-rendered the ~70-column sandbox lookup on every request (30% of JS time), Sentry request span + breadcrumbs with tracing off (19%), eager retry log label; /metrics,/usage,/expose read env_vars (~24 KB/row on prod)",
   "evidence": "Dev profile at 200 reads/s: 1.53 ms CPU/request (0.98 ms JS); fix local: CPU/request -30..52% at 200/s, -30..36% at 600-1000/s, JS 0.359 -> 0.202 ms; expose p99 beside 200 reads/s 18.5 -> 11.6 / 68.6 -> 15.0 ms; api-unit 5228/0, api-int 2379/1 (known flake)",
   "measure": "prod after CP deploy: CP journal [req] GET /v1/sandboxes/:id and list p50/p90, CP process CPU per request (pidstat), POST expose p99 \u2014 24 h before vs after"
+ },
+ "1703": {
+  "gate": "release",
+  "note": "prod-safe public egress shaper: prio root, band 1 = cake at PT_PUBLIC_EGRESS_MBIT for untagged IPv4/IPv6 to internet destinations, band 2 unshaped for VLAN pn2832/private destinations/non-IP; tc failure tears down (can only under-shape); unset = kernel default. Merge is a no-op everywhere (env unset).",
+  "evidence": "lane .228 at 950: upload 118-120 -> 111-113 MB/s (-6%), upload retrans 3-3.6% -> 0.02-0.04%, S3 GET-socket retrans 2.1-2.5% -> 0.00%; private path 18.2 -> 16.1 Gb/s alone (prod private peak ~0.8 Gb/s); public held 962-971 Mbit/s under a 15 Gb/s private flood",
+  "measure": "ENABLE on prod only as its own one-host canary AFTER the train 4 full roll: PT_PUBLIC_EGRESS_MBIT=950 on one host; S3 GET-socket retrans, fetch_ms p99 DiD vs controls, publish time (snap_refs_uploaded_at - stopped_at), 24 h"
  }
 }

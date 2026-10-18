@@ -61,6 +61,16 @@
    ]
   },
   {
+   "title": "Snapshot uploads filled each host's internet link and slowed reopening sandboxes",
+   "users_saw": "While a host uploaded snapshots, reopening sandboxes from storage on that host got slower: their downloads lost packets to the full link.",
+   "size": "Prod hosts sit at their ~1.05 Gb/s cap for minutes with ~6% packet loss; with the shaper (lane): download-side loss 2.1–2.5% → 0%, uploads 6% slower",
+   "status": "testing",
+   "where": "PR #1703: shape only internet traffic just under the cap; enable on one prod host as its own canary",
+   "prs": [
+    1703
+   ]
+  },
+  {
    "title": "Heavy API reading slowed everyone's writes",
    "users_saw": "When many clients polled sandbox status, exposes and other writes got up to 3× slower.",
    "size": "Control-plane CPU per request −30–52% with the fix (local); expose p99 beside 200 reads/s 18.5 → 11.6 ms",
