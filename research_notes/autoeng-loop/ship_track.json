@@ -487,5 +487,11 @@
  },
  "1673": {
   "note": "2026-10-18 07:5x: flag-ON twin rating INVALID by the consistency check (host restore -28 ms, client -0 ms CI -15..+3): the exam frees no guest RAM, so FPR has nothing to drop. Path: flag-OFF rating (gh-perf-ch-free-page-reporting-d597073-flagoff, head 964b76c) is the merge gate; if NEUTRAL with 0 gates -> gate release + merge with the flag off; the flag gets its own one-host canary later."
+ },
+ "1694": {
+  "gate": "release",
+  "note": "per-org in-flight cap (20) did not hold with limits.spawn_skip_lock_unlimited_orgs=true (prod): count-then-insert raced; lane admitted 40/40. sandbox_spawn_admit() (migration 0142) admits under a ~0.4 ms per-org lock; slots released on commit/exit, 60 s expiry + hourly reconcile",
+  "evidence": "int test sandboxes.inflight-cap.int.test.ts: main 40/40 admitted (peak 40) -> fix 20/20 refused, peak 20; with 14.4 ms DB RTT proxy main 29-33 admitted + ~11 503s, fix 20 and 0 503s; single create p50 210.7 vs 210.1 ms; burst p99 2768 -> 1997 ms",
+  "measure": "prod (read-only) after the CP deploy: per-org peak in-flight creates per minute vs the cap (sandboxes created_at/state), before vs after; Dev has the flag OFF so Dev L19 only proves the locked path + migration"
  }
 }

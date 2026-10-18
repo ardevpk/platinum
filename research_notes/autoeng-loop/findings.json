@@ -51,6 +51,16 @@
    ]
   },
   {
+   "title": "One organisation could exceed its limit of creates in flight",
+   "users_saw": "Not visible to the org itself: a burst from one org could start far more sandboxes at once than its limit (20), crowding other orgs on the same hosts.",
+   "size": "40 simultaneous creates: all 40 admitted (prod settings, load lane) → exactly 20 with the fix; no extra latency for a single create",
+   "status": "testing",
+   "where": "PR #1694: admission is counted atomically; CI, then main",
+   "prs": [
+    1694
+   ]
+  },
+  {
    "title": "Resuming a sandbox from storage was slow",
    "users_saw": "Waiting ~3 s or more when reopening a sandbox that had been stopped for a while.",
    "size": "The memory-warming step is 83% faster on the canary host than on the rest of the fleet (24 h, prod)",
