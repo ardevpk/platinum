@@ -8,8 +8,11 @@ KEY=${BENCH_KEY:-$HOME/.ssh/pt_bench_ed25519}
 CP=${BENCH_CP:-root@78.232.61.137}
 cd "$(dirname "$0")/../.."
 git fetch -q gh "${REF#gh/}" 2>/dev/null || true
-git archive --format=tar "$REF" verify/giga | ssh -i "$KEY" -o BatchMode=yes "$CP" \
-  'set -e; rm -rf /opt/giga.new && mkdir -p /opt/giga.new && tar -x -C /opt/giga.new --strip-components=2 &&
+# verify/compat rides along as /opt/giga/compat: compat.daytona_ts_sdk runs its daytona_ts.mjs
+# (without it the CP kept a hand copy from 2026-10-16 and no driver fix reached it).
+git archive --format=tar "$REF" verify/giga verify/compat | ssh -i "$KEY" -o BatchMode=yes "$CP" \
+  'set -e; rm -rf /opt/giga.new /opt/giga.stage && mkdir -p /opt/giga.stage && tar -x -C /opt/giga.stage &&
+   mv /opt/giga.stage/verify/giga /opt/giga.new && mv /opt/giga.stage/verify/compat /opt/giga.new/compat && rm -rf /opt/giga.stage &&
    if [ -f /opt/giga/targets.json ]; then cp -p /opt/giga/targets.json /opt/giga.new/;
    elif [ -f /opt/giga.new/deploy/targets.json ]; then cp /opt/giga.new/deploy/targets.json /opt/giga.new/targets.json; echo "installed deploy/targets.json (the CP had none)"; fi;
    for f in /opt/giga/checks_*.py; do [ -e "$f" ] || continue; [ -e "/opt/giga.new/${f##*/}" ] && continue; cp -p "$f" /opt/giga.new/; echo "kept ${f##*/} (on the CP, not in the ref)"; done;
