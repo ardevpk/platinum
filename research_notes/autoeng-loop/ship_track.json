@@ -484,5 +484,8 @@
  "1663": {
   "gate": "release",
   "evidence": "correctness: fresh template's first creates on the build host failed-start 'rootfs missing (not built here)' (giga template.deep, Dev 2026-10-16); unit test materialize_concurrent_publish_test.go; twin NEUTRAL +52.5% e-value 64.7, 0 gates, giga_failed [] (template.deep identical A/B)"
+ },
+ "1673": {
+  "note": "2026-10-18 07:5x: flag-ON twin rating INVALID by the consistency check (host restore -28 ms, client -0 ms CI -15..+3): the exam frees no guest RAM, so FPR has nothing to drop. Path: flag-OFF rating (gh-perf-ch-free-page-reporting-d597073-flagoff, head 964b76c) is the merge gate; if NEUTRAL with 0 gates -> gate release + merge with the flag off; the flag gets its own one-host canary later."
  }
 }
