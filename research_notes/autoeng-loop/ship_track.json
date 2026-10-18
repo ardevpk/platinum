@@ -592,5 +592,10 @@
   "gate": "release",
   "noop": true,
   "note": "Load Lab leak fix (eval-only): refused (429) deletes kept on the books, sweep on every end path incl. SIGKILL/startup recovery, multi-org giga sweep, nightly leak guard"
+ },
+ "1737": {
+  "gate": "release",
+  "noop": true,
+  "note": "CI de-flake (test-only): vol/directory.int.test.ts fixture ids could collide (HERE==GONE or FAR in 2/32 draws); 9/101 CI failures before, 300/300 after"
  }
 }
