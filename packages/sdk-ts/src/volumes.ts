@@ -165,7 +165,12 @@ export interface VolumeLimits {
   /** Organization budget for stored volume bytes, history included. null = unlimited. */
   max_stored_bytes?: number | null;
   commits_per_minute: number;
+  /** Private mounts per sandbox: each is a disk in the VM. Mounts with share "node" do not count. */
   max_mounts_per_sandbox: number;
+  /** Mounts per sandbox of any share. Absent from an API older than node-share counting. */
+  max_total_mounts_per_sandbox?: number;
+  /** True when share "node" mounts can run node-shared for this organization now. Absent from an older API. */
+  node_share?: boolean;
   subdir_max_bytes: number;
   used_volumes: number;
 }
