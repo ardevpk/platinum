@@ -397,11 +397,142 @@ The exact receipts and ownership proof are recorded in
 | Stop/snapshot churn | FAIL | PASS | Fork/clone capacity refusals; generator restart lifecycle also incomplete |
 | Mixed arrivals/read/file | FAIL | PASS | Generator GET returned HTTP404; this observation alone does not establish data loss or its cause |
 
-Every receipt recorded zero API-visible owned leftovers and no unverified
+Every receipt recorded zero API-visible owned sandbox leftovers and no unverified
 cleanup. Both original frozen campaign process IDs were unchanged. Recovery
 success does not erase stress failures. These short-run receipts predate
 host-identity collection and cannot acquire that provenance retroactively or
 certify a new larger case bank.
+
+## Shared baseline, additive features and correctness-first objective
+
+`benchmark_catalog.json` is the strict, dependency-free declarative entry point.
+The common baseline inherits existing offline suites and eval-honesty references;
+feature entries add existing flow, suite, check and scenario references. Commands,
+recorders and measured results are not copied into the catalog. Files and
+snapshots are worked examples; selecting them does not duplicate the baseline.
+
+```sh
+python3 verify/giga/giga.py benchmark plan files snapshots
+python3 verify/giga/deploy/loadlab_nightly.py \
+  --benchmark-profile baseline --feature files --feature snapshots --dry-run
+```
+
+The bounded discovery domain defines **10,752 distinct executable payloads**.
+These are configurations, not completed runs. The native bank defines **528
+consumed-input oracle cases** across five implementations: byte ranges (96),
+file mutation boundaries (96), file metadata (48), execution (144), and snapshot
+lineage/isolation (144). Other feature entries expose their existing executable
+references; zero native definitions never means that feature is certified.
+
+The optimization cohort is separate from the larger discovery domain: all eight
+canonical nominal loads, each with a fixed 1,800-second running window, the
+complete bank, and twenty scheduled W1 journeys. Ordinary C0 and independent
+recovery retain their original repetition counts. Native admission requires an
+explicitly isolated, heavy-enabled, non-Production lane and its configured
+resource allowance. The bank has a shared cumulative budget of 77 creates and
+at most six active owned sandboxes, with five independent oracle families.
+Planning never increases permissions or target budgets.
+
+Every required case must pass under every fixed load: **4,224 case/load
+observations per arm**. Fail, skip, error, duplicate, missing, out-of-window,
+unknown identity or unverified cleanup cannot earn a metric. Independent
+generator progress must cover the measured window; C11 credits verified file
+roundtrips, not generic operations or lifetime byte totals.
+
+The lower-is-better descriptive objective is the maximum, across all eight
+loads, of candidate W1 p95 divided by pinned-reference W1 p95. Each load needs
+at least twenty homogeneous, oracle-verified, client end-to-end samples;
+scheduled dispatch wait, retries and backoff remain in the journey latency.
+No C0 renormalization, missing-load reweighting, pooled heterogeneous requests,
+or statistically certified WIN is inferred from this scalar.
+
+For live work, the nightly runner first reads `/benchmark/runtime` and binds its
+actual source/archive and configured CP/host identity. Reference cohorts omit
+`--pin-id`; `giga.py benchmark pin` commits eight actual stored reference run IDs
+and the observed candidate identity. Candidate nightly cohorts require that
+existing `--pin-id`. The server binds one immutable attempt to each pinned load
+before queueing: a failed attempt cannot be replaced by a later green retry.
+`giga.py benchmark decide` reads eight stored candidate IDs and the independently
+obtained manifest SHA256; it persists every decision, including FAIL/INVALID.
+Client-supplied passing receipts are never accepted.
+
+Authenticated `/benchmark/plan`, `/benchmark/variations`, `/benchmark/cases`,
+`/benchmark/pins/{id}`, `/benchmark/decisions/{id}` and `/runs/{id}/cases`
+expose definitions or actual stored evidence. Definition pages are capped at
+100 rows. The read-only viewer refuses runtime probes and every POST; its
+catalog only reads disk. An API/CLI plan smoke observed all definitions, zero
+recorded new-bank cases, 528 unproven cases, and a null objective. Those zeros
+are not a claim that the native bank has passed.
+
+### Native C7 diagnostic evidence (2026-10-19)
+
+The first full-bank attempt under API-read pressure, `ll-20261019T213153-2ce8`,
+recorded 102 executed cases: 32 local passes and 70 failures; 426 cases remained
+raw per-run unproven. Final case-fixture cleanup proved zero owned sandboxes and
+snapshots. This does not certify the full load window or any of the other loads.
+The immutable producer was backend commit `682d8eb22`, source archive
+`5c2bbc2ae33fbb9d8b757134a901c6cff8ba67b9ec9d0f4cbf2ce8c6450407fd`.
+
+Inspection established two harness contract defects: empty exec streams may be
+omitted by the guest agent, and streamed HTTP responses need not send
+Content-Length. Their corrections retain mandatory exit-code, independent
+byte/size/mode/range/EOF oracles and validate Content-Length when present.
+Historical headers/statuses were not retained, so not every old failure can be
+assigned a cause. A separate saved workflow observation explicitly recorded
+HTTP429 `org_mutation`, 20/s sustained; this alone is not a product bug or proof
+that every refused operation had that status. No retry, throttling or load/count
+reduction was introduced. Failed C7 evidence remains retained; its own cohort
+was interrupted to replace the faulty oracle protocol, not to claim a green retry.
+New failure records retain bounded safe request status/code/framing comparisons,
+not guest output or arbitrary response dumps.
+
+The live baseline source reads persisted partial banks before terminal summary
+creation. Known failures appear immediately; passing credit still requires all
+eight qualified loads. This partial bank has `executed=102`, `passed=0`,
+`failed=70` and `unproven=458`: its 32 local passes remain unproven across the
+other required loads. Missing or malformed source data is unavailable, not zero.
+Historical journey identity is reconstructed from the recorded producer
+instrument; upgrading a viewer does not silently bind old samples to its code.
+
+Status-only progress is provisional: local reported outcomes may be shown, but
+unique cohort totals remain unavailable until their per-case IDs are persisted.
+Missing or duplicate required-load intent makes the cohort unavailable while
+retaining known failure diagnostics. Malformed evidence clears affected
+measurement fields; it never becomes a healthy zero. A stored older eligible
+score cannot clear a different, failed or unproven latest native cohort.
+
+C7 declared eight load jobs but only six were admitted: the control API refused
+the last two submissions with HTTP429. These are control-queue submission errors,
+separate from the target's `org_mutation` quota. The benchmark runner now reads
+the producer's `admission.minimum_interval_s` and spaces each one-time queue POST
+accordingly. It does not replay an ambiguous submission. This setup admission
+spacing changes neither the declared scenario pressure, case concurrency,
+running duration nor measured journey timing.
+
+The corrected producer (`f4f700765`, archive
+`c0c95466ed16ad753e97ab614a804d031e50ae70dfce9e94a886860026b24644`)
+actually admitted all eight declared jobs without submission errors; the
+minimum observed admission gap was 10.104 seconds. Its wrong-context negative
+control again recorded zero births and zero cleanup residue. Admission is not
+execution, a full-bank pass, or an optimization verdict.
+
+The first corrected API-read run (`ll-20261019T221722-45da`) persisted 12
+executed cases: four local passes, six failures and two errors. All six failure
+receipts explicitly recorded HTTP429 `rate_limited`. This proves refusal, not
+file corruption or a new platform bug. Family quarantine still blocks cleanup
+qualification despite zero reported remaining sandboxes and snapshots.
+The observed cohort therefore has zero all-load passes, six failed cases and
+522 unproven cases; it is not a 528-case pass. The default native panel source
+now follows this corrected cohort; the earlier C7 diagnostic remains retained
+through the separate campaign evidence source.
+
+Catalog evidence also exposes the five case families, all eight load rows,
+bounded actual failure examples and typed diagnostic metric rows. Every metric
+states its unit, measured window, meaning and qualification. Request completion
+rate is not correctness goodput; intermediate refused attempts are not the final
+logical-call failure count; retry wait sums are not wall utilization. Only the
+separately eligible pinned objective can be used as an optimization score.
+
 
 ## Storage
 
@@ -412,13 +543,27 @@ Each run lives under `/var/lib/giga/loadlab/<id>/`:
 - `events.jsonl`, `summary.json`;
 - `giga.jsonl`: raw result rows, so `giga.py report` works on a run.
 
-## Panel page ("Load Lab" tab)
+## Panel evidence views
 
-- **Overview inventory:** the complete registered Giga catalog is shown first, with
-  correctness/performance counts, workflow and generator definitions, and an expandable
-  list of every registered ID. `catalog.inventory` comes from the runner registry,
-  including load/continuity definitions; `catalog.checks` remains the feature/API
-  subset accepted by the builder. Neither count means those definitions passed.
+- **Overview (`/#overview`):** latest cohort outcomes, leading failure families,
+  required-load coverage and the separately gated optimization objective.
+  Operations health is not presented as benchmark correctness.
+- **Tests (`/#tests`):** the five native oracle families explain what is compared.
+  Defined, executed, all-load passed, failed and unproven cases stay distinct;
+  wider feature references and registered definitions are available in disclosures.
+  `catalog.checks` remains the feature/API subset accepted by the advanced builder.
+- **Loads (`/loadlab`):** eight required conditions show attempt state, local
+  outcomes and qualification separately. Recorded metrics expose meaning, unit,
+  window and scope in details. Throughput is not correctness goodput. Detailed
+  run evidence remains accessible; custom construction is advanced and unavailable
+  on read-only sources.
+- **Evaluations (`/#eval`):** historical evaluator replay and actual paired
+  candidate ratings are separate from native correctness and its objective.
+  Replay sensitivity does not establish live A/A calibration or statistical power.
+- **Operations:** existing health, findings, changes, test-machine views and
+  operational detail deep links remain accessible outside the primary evidence story.
+  Its menu closes when returning to a primary evidence view; Escape dismisses it
+  and returns keyboard focus to the menu summary.
 - **Campaign coverage:** `catalog.campaign` reads the latest recorded manifest and
   its exact run receipts, not a truncated history page. It separates planned/accepted
   runs, distinct selected/excluded checks, and proven/failed/unproven check IDs.
@@ -432,15 +577,19 @@ Each run lives under `/var/lib/giga/loadlab/<id>/`:
   Legacy/unavailable measurements never become healthy zeros.
   File-journey pass/fail/skip/error observations are shown separately from successful
   checkpoint counters: a refused fork/clone can fail a journey without a byte mismatch.
-- **Production smoke:** the small production probe subset has its own label below
-  the benchmark inventory. Its pass ratio is not the total test catalog or campaign coverage.
+- **Production smoke:** the small production probe subset retains its own label.
+  Its pass ratio is not the total test catalog or campaign coverage.
 
 - **Evidence sources:** `GET /loadlab/api/sources` advertises configured datasets without
   exposing engine URLs or credentials. Requests use `/loadlab/api/source/<id>/<path>`.
   `canonical` retains its original history and controls. Setting `LOADLAB_CAMPAIGN_URL`
-  adds a separate default `campaign` view; its dedicated
+  adds a separate `campaign` view, default when no native baseline is configured; its dedicated
   `LOADLAB_CAMPAIGN_TOKEN_FILE` defaults to `/root/.loadlab-campaign-token`.
   Campaign writes are refused by both the panel proxy and the independent read-only API.
+  `LOADLAB_BASELINE_URL` adds the read-only `baseline` source and selects it by default;
+  `LOADLAB_BASELINE_TOKEN_FILE` defaults to `/root/.loadlab-baseline-token`.
+  Supply `.loadlab-baseline-token` in the private deployment scratch directory.
+  Baseline mutations and live runtime probes are refused by both proxy and viewer.
   The source selector reloads the page and preserves source-specific run selections.
   Existing historical receipts are never rewritten or erased during a panel update.
   Newly produced independent native receipts may be published unchanged alongside
