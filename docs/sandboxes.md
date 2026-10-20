@@ -245,6 +245,16 @@ curl -X PATCH "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKE
 Merge variables into a sandbox after it was created. A `null` value removes that
 key; keys you do not mention are left untouched.
 
+Concurrent patches merge against the latest committed environment without losing
+successful disjoint additions or removals. The complete merged result is checked
+under the same row lock: individually valid patches can return `413 env_too_large`
+when their combined values would exceed 256 KiB. A rejected patch changes nothing.
+Request-body upload does not hold that lock; deletion during upload returns `404`.
+
+Each `KEY=VALUE` string including its terminating NUL must also fit Linux's
+128 KiB per-string limit. Create and patch return `400 env_var_too_large` for an
+oversized string even when the complete environment is below the total limit.
+
 **New commands see the change at once, removals included.** Every `exec`,
 `processes` start and `run-code` after the call runs with the new environment.
 Two things keep the old one until the sandbox's next cold boot: processes that
