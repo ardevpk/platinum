@@ -17,6 +17,10 @@ need a migrated database, and host tests need Linux capabilities.
 6. Run live mutation only in the dedicated Development QA organization.
 7. Tag and delete every live resource. Treat cleanup proof as an assertion.
 8. Never default a mutating suite to Production.
+9. Resource-budget regressions preserve workload boundaries and memory limits;
+   fixture synthesis must not dominate the structure being measured. The GC
+   repeated-manifest regression generates distinct 64-character SHA fixtures
+   without per-byte conversion loops or a retained million-string cache.
 
 ## Running everything against a region
 
@@ -71,10 +75,50 @@ made.
 bun run test:flows
 bun run test:flows:list
 bun tests/test.ts list cli
+bun --no-env-file tests/test.ts inventory
 bun tests/test.ts run sdk-ts cli mcp
 bun run test:flows:offline
 bun tests/test.ts recorder sandbox-lifecycle > /tmp/flow.mjs
 ```
+
+### Read-only journey inventory
+
+`bun tests/test.ts inventory` exports the canonical `flows` and `suites` registries
+as structured JSON; it does not select, validate against live fixtures, or run a
+suite. Prefer the `--no-env-file` invocation above for observer tooling so Bun
+does not automatically load repository environment files. No QA key, target
+configuration, personal CLI profile, or recording is needed.
+
+The v1 object contains `availability`, `source: {path, sha256}`, `scope`, `rows`,
+and `suites`. Every journey includes its surfaces, suite references, edge cases,
+explicit gap or `null`, recorder-mapping availability, and canonical
+`recorder_steps` (action/caption plus path or selector where applicable).
+Journeys without a recorder have an empty steps array. Suite definitions include
+tier, description, command tokens and working directory. Counts follow the
+registries; there is no second journey/suite list in the observer.
+
+Every journey is explicitly `UNPROVEN`, with execution evidence `unavailable`.
+A recorder mapping is not a recording, an offline pass is not live proof, and
+missing QA/live receipts never become a passing status. Existing `list`, `plan`,
+`run` and `recorder` commands keep their separate behavior.
+
+`verify/giga/journey_inventory.py` loads this export for read-only panels, strips
+inherited credentials and Bun options, and disables automatic environment-file
+loading. It caches owned snapshots by registry/static-import and Bun executable
+disk identity, including unavailable results; frequent unchanged refreshes do
+not spawn Bun. Missing source/tooling, failed or malformed exports, and a source
+SHA256 mismatch produce explicit `unavailable` data with a reason, not a
+successful empty registry. Source/tool changes trigger rediscovery.
+
+The inventory's `source.sha256` identifies the raw `tests/test.ts` definition
+bytes only. It is not a product, execution, oracle or frozen C8 instrument hash,
+and is never substituted for a saved receipt's source authority. Observer
+metadata cannot re-certify historical native records: their own pinned
+catalog/instrument/case-set identities still govern qualification. The native
+instrument fingerprint includes every non-test Giga Python module, so adding an
+observer module changes the current instrument identity too. That policy is
+unchanged: historical records with a different identity remain unqualified;
+neither hash exclusions nor archived-receipt rewrites conceal the mismatch.
 
 ### Shared baseline and additive features
 
