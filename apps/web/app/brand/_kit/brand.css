@@ -101,7 +101,8 @@
  * jbm    today's platinum.dev, tuned: JetBrains Mono Light, tighter
  *        tracking and leading, contextual alternates off.
  * plex   IBM Plex Sans Light + Plex Mono: engineering-manual warmth.
- * tight  Inter Tight display + JetBrains Mono labels: the lab look. */
+ * tight  Inter Tight display + JetBrains Mono labels: the lab look.
+ * hybrid Geist display + IBM Plex Mono labels: Geist's calm, Plex's character. */
 .bb.book, .bb.book[data-type='geist'] {
   --display: var(--font-geist), 'Geist', ui-sans-serif, system-ui, sans-serif;
   --display-wt: 400; --display-track: -0.035em; --display-ff: 'ss01' 0;
@@ -113,6 +114,12 @@
   --display-wt: 300; --display-track: -0.045em; --display-ff: 'calt' 0;
   --mono: var(--font-jetbrains), 'JetBrains Mono', ui-monospace, Menlo, monospace;
   --sans: var(--font-inter), Inter, ui-sans-serif, system-ui, sans-serif;
+}
+.bb.book[data-type='hybrid'] {
+  --display: var(--font-geist), 'Geist', ui-sans-serif, system-ui, sans-serif;
+  --display-wt: 400; --display-track: -0.035em; --display-ff: normal;
+  --mono: var(--font-plex-mono), 'IBM Plex Mono', ui-monospace, monospace;
+  --sans: var(--font-geist), 'Geist', ui-sans-serif, system-ui, sans-serif;
 }
 .bb.book[data-type='plex'] {
   --display: var(--font-plex-sans), 'IBM Plex Sans', ui-sans-serif, sans-serif;

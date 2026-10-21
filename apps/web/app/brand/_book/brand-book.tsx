@@ -348,26 +348,25 @@ function Color({ accent, setAccent }: { accent: string; setAccent: (h: string) =
 }
 
 export const PAIRINGS: { id: string; name: string; display: string; mono: string; body: string; note: string; pick?: boolean }[] = [
-  { id: 'geist', name: 'Geist', display: 'Geist 400', mono: 'Geist Mono', body: 'Geist', note: 'Recommended. A calm grotesk for headlines; a mono quieter than JetBrains for every label. Reads modern, not “developer tool”.', pick: true },
-  { id: 'jbm', name: 'JetBrains, tuned', display: 'JetBrains Mono 300', mono: 'JetBrains Mono', body: 'Inter', note: 'Today’s platinum.dev, optimised: Light weight, −4.5% tracking, tighter leading, ligatures off.' },
-  { id: 'tight', name: 'Inter Tight', display: 'Inter Tight 400', mono: 'JetBrains Mono', body: 'Inter', note: 'A research-lab feel: compact grotesk headlines over mono labels.' },
-  { id: 'plex', name: 'IBM Plex', display: 'Plex Sans 300', mono: 'Plex Mono', body: 'Plex Sans', note: 'Engineering-manual warmth; the most humane of the four.' },
-];
+  { id: 'geist', name: 'Geist', display: 'Geist 400', mono: 'Geist Mono', body: 'Geist', note: 'A calm grotesk for headlines; a quiet mono for every label. Modern, but shared with much of the Vercel ecosystem.' },
+  { id: 'hybrid', name: 'Geist + Plex Mono', display: 'Geist 400', mono: 'IBM Plex Mono', body: 'Geist', note: 'The runner-up: Geist’s clean headlines with Plex Mono’s character in tabs, labels and code.' },
+  { id: 'plex', name: 'IBM Plex', display: 'Plex Sans 300', mono: 'Plex Mono', body: 'Plex Sans', note: 'Leading. Engineering-manual warmth; the most humane of the three. Also IBM’s own corporate face.', pick: true },
+]
 
 function Type({ type, setType }: { type: string; setType: (t: string) => void }) {
   const cur = PAIRINGS.find((p) => p.id === type) ?? PAIRINGS[0];
   return (
     <Sect id="type" n="04" title="Typography" kicker="Pairings · switch live">
       <Lead title="A grotesk speaks, a mono labels." soft="Doto reads out. The name is drawn.">
-        JetBrains Mono carried every headline on platinum.dev; at display sizes it reads clunky. Pick a pairing below: the whole book re-sets
-        in it. Geist is the recommendation.
+        JetBrains Mono carried every headline on platinum.dev; at display sizes it reads clunky. Three finalists below; the switch in the corner re-sets
+        the whole book in each. IBM Plex leads.
       </Lead>
       <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 250px), 1fr))' }}>
         {PAIRINGS.map((p) => (
           <button key={p.id} onClick={() => setType(p.id)} data-type={p.id} className="bb book" style={{ minHeight: 0, textAlign: 'left', cursor: 'pointer', padding: 20, border: 0, color: 'inherit', outline: type === p.id ? '1px solid var(--paper)' : 'none', outlineOffset: -1, display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
               <span className="hud" style={{ color: 'var(--mute)' }}>{p.mono}</span>
-              {p.pick && <span className="tag" style={{ color: 'var(--paper)' }}>Recommended</span>}
+              {p.pick && <span className="tag" style={{ color: 'var(--paper)' }}>Leading</span>}
             </div>
             <span className="h-mono" style={{ fontSize: 30 }}>Isolation, by design.</span>
             <span style={{ fontFamily: 'var(--sans)', fontSize: 14, color: 'var(--dim)', lineHeight: 1.5 }}>Small, powerful computers for AI agents.</span>
@@ -647,7 +646,7 @@ function TypeDock({ type, setType }: { type: string; setType: (t: string) => voi
 
 export default function BrandBook() {
   const [accent, setAccent] = useState<string>(VIOLET);
-  const [type, setType] = useState<string>('geist');
+  const [type, setType] = useState<string>('plex');
   return (
     <div className="bb book" data-type={type} style={{ ['--accent' as string]: accent }}>
       <Header />
