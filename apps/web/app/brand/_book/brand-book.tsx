@@ -1,102 +1,104 @@
 'use client';
 
-// The Platinum brand book, v2. One scrolling document: idea, mark,
-// wordmark, color, type, interface, imagery, covers, posters, voice,
-// downloads. Every picture on it is drawn live by app/brand/_kit/gen.ts.
+// The Platinum brand book. One scrolling document in platinum.dev's own
+// grammar (split hero, underline tabs, SCALE readouts): the idea, the mark,
+// the drawn wordmark, color, type, interface, imagery, covers, posters,
+// Supply, voice and downloads. Every picture is drawn live by _kit/.
 
 import { useState } from 'react';
 import Plate, { exportPng } from '../_kit/plate';
 import { ACCENTS, GENERATORS, GEN_IDS, type GenId } from '../_kit/gen';
-import { PtMark, Wordmark, markPath, type MarkVariant } from '../_kit/mark';
+import { Letters, PtMark, Wordmark, markPath, type MarkVariant } from '../_kit/mark';
+import { CAP, GAP, STROKE, layoutWord } from '../_kit/wordmark-geometry.mjs';
 import { ElementTile, FigPlate, Lead, Sect } from './parts';
 import CoverStudio from './cover-studio';
 
+const VIOLET = ACCENTS[0].hex;
+
 const NAV = [
-  { id: 'identity', label: 'Identity', ix: '01' },
-  { id: 'color', label: 'Color & type', ix: '02' },
-  { id: 'imagery', label: 'Imagery', ix: '03' },
-  { id: 'applications', label: 'Applications', ix: '04' },
+  ['idea', 'Idea'], ['mark', 'Mark'], ['wordmark', 'Wordmark'], ['type', 'Type'], ['imagery', 'Imagery'], ['supply', 'Supply'],
 ];
 
 function Header() {
   return (
     <header style={{ position: 'sticky', top: 0, zIndex: 20, background: 'var(--ink)', borderBottom: '1px solid var(--hair)' }}>
-      <div className="wrap" style={{ display: 'flex', alignItems: 'center', gap: 24, height: 56 }}>
-        <a href="/brand" style={{ color: 'var(--paper)' }}><Wordmark size={12} suffix="Brand" /></a>
-        <nav className="bb-tabs" style={{ display: 'flex', gap: 4, marginLeft: 16 }}>
-          {NAV.map((n) => (
-            <a key={n.id} href={`#${n.id}`} className="tab"><span>{n.label}</span><span className="ix">{n.ix}</span></a>
-          ))}
+      <div style={{ display: 'flex', alignItems: 'stretch', height: 56 }}>
+        <a href="/brand" style={{ color: 'var(--paper)', display: 'flex', alignItems: 'center', padding: '0 24px' }}><Wordmark size={12} suffix="brand" /></a>
+        <nav className="ptabs bb-tabs" style={{ marginLeft: 'auto' }}>
+          {NAV.map(([id, l]) => <a key={id} href={`#${id}`} className="ptab">{l}</a>)}
+          <a href="/brand/explorations" className="ptab" style={{ color: 'var(--paper)' }}>Explorations</a>
         </nav>
-        <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 20 }}>
-          <a href="/brand/site" className="navlink bb-hide-sm">Site concept</a>
-          <a href="/brand/supply" className="navlink bb-hide-sm">Supply</a>
-          <a href="#downloads" className="btn btn-solid">Downloads <span className="chev">›</span></a>
-        </div>
+        <a href="#downloads" className="cta-block bb-cta" style={{ marginLeft: 0 }}>Downloads <span aria-hidden>→</span></a>
       </div>
-      <style>{`@media (max-width: 980px){ .bb .bb-tabs{display:none!important} } @media (max-width: 620px){ .bb .bb-hide-sm{display:none} }`}</style>
+      <style>{`@media (max-width: 1100px){ .bb .bb-tabs{display:none!important} .bb .bb-cta{margin-left:auto!important} } @media (max-width: 480px){ .bb .bb-cta{padding:0 16px!important; letter-spacing:.12em!important} }`}</style>
     </header>
   );
 }
 
 function Hero({ accent }: { accent: string }) {
   return (
-    <section style={{ position: 'relative', height: 'min(92vh, 900px)', minHeight: 620, borderBottom: '1px solid var(--hair)' }}>
-      <div className="plate bb-hero-plate" style={{ position: 'absolute', top: 0, bottom: 0, right: 0, left: '28%' }}>
-        <Plate gen="lattice" seed={78} accent={accent} />
-      </div>
-      <style>{`@media (max-width: 860px){ .bb .bb-hero-plate{left:0!important; opacity:.6} }`}</style>
-      <div style={{ position: 'absolute', inset: 0, background: 'linear-gradient(90deg, rgba(11,11,13,.92) 0%, rgba(11,11,13,.55) 42%, rgba(11,11,13,0) 70%)' }} />
-      <div className="wrap" style={{ position: 'relative', height: '100%', display: 'flex', alignItems: 'flex-end', paddingBottom: 56 }}>
-        <div style={{ flex: 1, minWidth: 0 }}>
-          <div className="label" style={{ marginBottom: 18 }}>Brand system · v2 · October 2026</div>
-          <h1 className="h-display" style={{ fontSize: 'clamp(40px, 6.4vw, 92px)', margin: 0 }}>
-            Platinum is element 78.<br />
-            <span className="serif" style={{ color: 'var(--dim)', fontSize: '0.92em' }}>Everything else follows from the crystal.</span>
-          </h1>
-          <p className="lede" style={{ marginTop: 22 }}>
-            The identity, the imagery and the voice of the sandbox cloud for agents, drawn from one physical fact:
-            platinum crystallises as identical cells, repeated without end. So does our product.
-          </p>
-          <div style={{ display: 'flex', gap: 6, marginTop: 26, flexWrap: 'wrap' }}>
-            <a href="#identity" className="btn btn-solid">Read the system <span className="chev">›</span></a>
-            <a href="#covers" className="btn btn-ghost">Cover studio</a>
-            <a href="/brand/supply" className="btn btn-ghost">Supply</a>
-          </div>
+    <section className="bb-hero" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 5fr) minmax(0, 6fr)', borderBottom: '1px solid var(--hair)', minHeight: 'min(88vh, 860px)' }}>
+      <div className="plate" style={{ position: 'relative', minHeight: 420, borderRight: '1px solid var(--hair)' }}>
+        <Plate gen="satellite" seed={78} accent={accent} />
+        <div className="hud" style={{ position: 'absolute', top: 20, right: 24, textAlign: 'right', zIndex: 2 }}>
+          Scale<br /><span className="doto" style={{ fontSize: 22, color: 'var(--paper)' }}>1.0 m</span>
         </div>
-        <div className="bb-hide-md" style={{ marginLeft: 40 }}><ElementTile size={210} accent={accent} /></div>
+        <div style={{ position: 'absolute', left: 28, right: 28, bottom: 26, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 16, zIndex: 2 }}>
+          <a href="#idea" className="cta-quiet">Read the system <span aria-hidden>→</span></a>
+          <span className="mono" style={{ fontSize: 14, color: 'var(--fg)' }}>Isolation, by design.</span>
+        </div>
       </div>
-      <style>{`@media (max-width: 860px){ .bb .bb-hide-md{display:none} }`}</style>
+      <div style={{ padding: 'clamp(28px, 5vw, 72px)', display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
+        <div className="hud" style={{ paddingBottom: 14, borderBottom: '1px solid var(--hair)', marginBottom: 32 }}>Brand · v2 · October 2026</div>
+        <h1 className="h-mono" style={{ fontSize: 'clamp(36px, 4.6vw, 64px)', margin: 0 }}>The Platinum brand.</h1>
+        <p className="lede" style={{ marginTop: 20 }}>
+          A compute unit in orbit, and the metal it is named after. How Platinum looks, sounds and draws — from the mark
+          on a favicon to a hoodie — in one document, with every file to download.
+        </p>
+        <div className="cells" style={{ gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', marginTop: 36 }}>
+          {[['00', 'From orbit to atom', '#idea'], ['01', 'The face-centred mark', '#mark'], ['02', 'A drawn wordmark', '#wordmark'], ['04', 'Doto, the readout face', '#type'], ['06', 'Twelve plates, a cover studio', '#imagery'], ['08', 'Supply', '#supply']].map(([n, t, href]) => (
+            <a key={n} href={href} style={{ display: 'flex', gap: 14, padding: '14px 16px', fontSize: 13, color: 'var(--fg)' }}>
+              <span className="mono" style={{ color: 'var(--mute)' }}>{n}</span>{t}
+            </a>
+          ))}
+        </div>
+      </div>
+      <style>{`@media (max-width: 900px){ .bb .bb-hero{grid-template-columns:1fr!important} }`}</style>
     </section>
   );
 }
 
 const IDEA = [
-  { n: '1.1', t: 'The element', d: 'Platinum is noble: it does not corrode and barely reacts with anything. It is what you use when the thing inside must stay exactly as it was. That is isolation.' },
-  { n: '1.2', t: 'The crystal', d: 'Platinum is face-centred cubic: one identical cell, 3.92 Å on a side, repeated through the whole solid. A sandbox fleet is that lattice. Every cell is the same, and every cell is sealed.' },
-  { n: '1.3', t: 'The specimen', d: 'We present work like a lab presents evidence: numbered plates, measured captions, hairline frames. No mascots, no gradients for their own sake. If a picture is on the page, it shows something real.' },
+  { n: '1', t: 'The compute unit', d: 'Every sandbox is a sealed machine: its own kernel, its own disk, its own network. We draw it as hardware — a CAD-wireframe satellite — because that is what an agent actually gets.' },
+  { n: '2', t: 'The fleet', d: 'Agents work in swarms: one agent, one box, thousands at once, none touching. Fleets in orbit are how we draw scale, forks and parallel runs.' },
+  { n: '3', t: 'The element', d: 'At the far end of the zoom is platinum itself: noble, dense, unreactive. Isolation is a property of the material, all the way down.' },
 ];
 
-function Idea() {
+const STRIP: { g: GenId; seed: number }[] = [{ g: 'rocket', seed: 2 }, { g: 'satellite', seed: 78 }, { g: 'swarm', seed: 9 }, { g: 'lattice', seed: 78 }, { g: 'boot', seed: 400 }];
+
+function Idea({ accent }: { accent: string }) {
   return (
-    <Sect id="identity" n="00" title="The idea" kicker="Pt · 78 · 195.084 u">
-      <Lead title="One cell, repeated." soft="Sealed, identical, measured.">
-        The brand is a specimen sheet for a material. The material is compute that agents cannot break out of.
-      </Lead>
-      <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 280px), 1fr))' }}>
+    <Sect id="idea" n="00" title="The idea" kicker="From orbit to atom">
+      <Lead title="From orbit to atom." soft="The homepage zooms from a compute unit in orbit to a single platinum atom. The brand lives along that line." />
+      <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 200px), 1fr))' }}>
+        {STRIP.map(({ g, seed }) => (
+          <div key={g}><FigPlate gen={g} seed={seed} accent={accent} h={240} caption={false} /><div className="hud" style={{ padding: '10px 12px', borderTop: '1px solid var(--hair)' }}>{GENERATORS[g].name}</div></div>
+        ))}
+      </div>
+      <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 280px), 1fr))', borderTop: 0 }}>
         {IDEA.map((i) => (
-          <div key={i.n} style={{ padding: 24, minHeight: 220, display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <span className="mono" style={{ fontSize: 11, color: 'var(--mute)' }}>{i.n}</span>
-            <div style={{ fontSize: 20, color: 'var(--paper)' }}>{i.t}</div>
+          <div key={i.n} style={{ padding: 24, minHeight: 200, display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <span className="doto" style={{ fontSize: 26, color: accent }}>0{i.n}</span>
+            <div className="mono" style={{ fontSize: 17, color: 'var(--paper)' }}>{i.t}</div>
             <p style={{ margin: 0, fontSize: 14, lineHeight: 1.6, color: 'var(--dim)' }}>{i.d}</p>
           </div>
         ))}
       </div>
-      <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 160px), 1fr))', borderTop: 0 }}>
-        {[['Atomic number', '78'], ['Atomic mass', '195.084 u'], ['Structure', 'FCC'], ['Lattice constant', '3.9242 Å'], ['Density', '21.45 g/cm³'], ['Melting point', '1768 °C']].map(([k, v]) => (
+      <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 150px), 1fr))', borderTop: 0 }}>
+        {[['Boot', '400 ms'], ['Billing', 'per second'], ['Isolation', 'microVM'], ['Element', 'Pt 78'], ['Lattice', '3.92 Å'], ['Melting point', '1768 °C']].map(([k, v]) => (
           <div key={k} style={{ padding: '16px 18px' }}>
-            <div className="label label-dim" style={{ fontSize: 10 }}>{k}</div>
-            <div className="mono" style={{ fontSize: 20, color: 'var(--paper)', marginTop: 6 }}>{v}</div>
+            <div className="hud" style={{ color: 'var(--mute)' }}>{k}</div>
+            <div className="doto" style={{ fontSize: 24, color: 'var(--paper)', marginTop: 8 }}>{v}</div>
           </div>
         ))}
       </div>
@@ -105,14 +107,12 @@ function Idea() {
 }
 
 function MarkConstruction() {
-  // 24-unit grid; knockout 4u = 1/6 of the side, centred.
   const u = 12;
   return (
     <svg viewBox={`-${u * 4} -${u * 4} ${u * 32} ${u * 33}`} style={{ width: '100%', height: '100%' }}>
       {Array.from({ length: 25 }, (_, i) => (
         <g key={i} stroke="#2c2c33" strokeWidth={0.6}>
-          <line x1={i * u} y1={0} x2={i * u} y2={24 * u} />
-          <line x1={0} y1={i * u} x2={24 * u} y2={i * u} />
+          <line x1={i * u} y1={0} x2={i * u} y2={24 * u} /><line x1={0} y1={i * u} x2={24 * u} y2={i * u} />
         </g>
       ))}
       <path d={markPath('face')} transform={`scale(${u})`} fill="#e8e8ec" fillRule="evenodd" opacity={0.92} />
@@ -121,53 +121,50 @@ function MarkConstruction() {
       <text x={12 * u} y={-u * 2} fill="#a3a3ab" fontSize={10} textAnchor="middle" fontFamily="var(--mono)">24 u</text>
       <line x1={10 * u} y1={25.5 * u} x2={14 * u} y2={25.5 * u} stroke="var(--accent)" strokeWidth={0.8} />
       <text x={12 * u} y={27.4 * u} fill="var(--accent)" fontSize={10} textAnchor="middle" fontFamily="var(--mono)">4 u · 1/6 · the face atom</text>
-      <line x1={-u * 1.5} y1={0} x2={-u * 1.5} y2={24 * u} stroke="#86868d" strokeWidth={0.8} />
-      {/* FCC face: the four corner atoms + the centre one */}
       {[[0, 0], [24, 0], [0, 24], [24, 24]].map(([x, y]) => <circle key={`${x}${y}`} cx={x * u} cy={y * u} r={4} fill="none" stroke="var(--accent)" strokeWidth={1} />)}
     </svg>
   );
 }
 
 const MARK_ALTS: { v: MarkVariant; name: string; note: string; pick?: boolean }[] = [
-  { v: 'face', name: 'Face-centred', note: 'Chosen. The face of a platinum unit cell with its centre atom. Reads as a plain square from across a room; rewards a closer look.', pick: true },
+  { v: 'face', name: 'Face-centred', note: 'Chosen. The face of a platinum unit cell, its centre atom knocked out. A plain square from across a room; a porthole up close.', pick: true },
   { v: 'plain', name: 'Plain square (v1)', note: 'Kept as the fallback below 16 px, where a 1/6 knockout would blur.' },
-  { v: 'port', name: 'Port', note: 'A notch cut out of one corner. Too much like a broken pixel or a cropped icon.' },
-  { v: 'shell', name: 'Shell', note: 'A cell within a frame. Literal about isolation, but busy at small sizes. Lives on as the app-icon idea.' },
+  { v: 'port', name: 'Port', note: 'A notch cut from one corner. Reads as a broken pixel.' },
+  { v: 'shell', name: 'Shell', note: 'A cell within a frame. Literal about isolation, busy when small.' },
 ];
 
 function Mark({ accent }: { accent: string }) {
   return (
     <Sect id="mark" n="01" title="The mark" kicker="Face-centred square">
-      <Lead title="Still the square." soft="Now with the atom at its centre.">
-        A platinum crystal holds one atom at the centre of every face of every cell. The mark is that face. The square stays flat,
-        sharp and silent; the knockout is 1/6 of the side and sits exactly in the middle.
+      <Lead title="Still the square." soft="Now with an atom at its centre.">
+        A platinum crystal holds one atom at the centre of every face of every cell. The mark is that face: flat, sharp, silent,
+        with the centre knocked out at 1/6 of the side. On the compute unit it is the porthole; in the wordmark it sits inside the A.
       </Lead>
       <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 300px), 1fr))' }}>
-        <div style={{ background: 'var(--paper)', color: 'var(--ink)', display: 'grid', placeItems: 'center', minHeight: 380 }}>
-          <PtMark size={168} />
+        <div style={{ background: 'var(--paper)', color: 'var(--ink)', display: 'grid', placeItems: 'center', minHeight: 360 }}><PtMark size={160} /></div>
+        <div className="plate" style={{ minHeight: 360 }}>
+          <Plate gen="grain" seed={3} accent={accent} animate={false} />
+          <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', color: 'var(--paper)' }}><PtMark size={160} /></div>
         </div>
-        <div style={{ display: 'grid', placeItems: 'center', minHeight: 380, color: 'var(--paper)' }}>
-          <PtMark size={168} />
-        </div>
-        <div style={{ padding: 28, minHeight: 380, position: 'relative', ['--accent' as string]: accent }}>
-          <span className="fig" style={{ top: 12, left: 14 }}>Construction</span>
+        <div style={{ padding: 28, minHeight: 360, position: 'relative', ['--accent' as string]: accent }}>
+          <span className="hud" style={{ position: 'absolute', top: 14, left: 16 }}>Construction</span>
           <MarkConstruction />
         </div>
       </div>
       <div className="cells" style={{ gridTemplateColumns: '1fr', borderTop: 0 }}>
-        <div style={{ display: 'flex', alignItems: 'flex-end', gap: 36, padding: '28px 24px', flexWrap: 'wrap', color: 'var(--paper)' }}>
+        <div style={{ display: 'flex', alignItems: 'flex-end', gap: 32, padding: '28px 24px', flexWrap: 'wrap', color: 'var(--paper)' }}>
           {[96, 64, 48, 32, 24, 16, 12].map((s) => (
             <div key={s} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}>
               <PtMark size={s} />
               <span className="mono" style={{ fontSize: 10, color: s < 16 ? accent : 'var(--mute)' }}>{s}px{s < 16 ? ' · plain' : ''}</span>
             </div>
           ))}
-          <p style={{ margin: '0 0 0 auto', fontSize: 13, color: 'var(--dim)', maxWidth: 360, lineHeight: 1.6 }}>
-            Size ladder. At 12 px and below the mark draws as the plain square, automatically. Favicons use the plain square.
+          <p style={{ margin: '0 0 0 auto', fontSize: 13, color: 'var(--dim)', maxWidth: 340, lineHeight: 1.6 }}>
+            At 12 px and below the mark draws as the plain square, automatically. Favicons use the plain square.
           </p>
         </div>
       </div>
-      <div className="label" style={{ margin: '36px 0 12px' }}>Explored</div>
+      <div className="hud" style={{ margin: '36px 0 12px' }}>Explored</div>
       <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))' }}>
         {MARK_ALTS.map((m) => (
           <div key={m.v} style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -175,7 +172,7 @@ function Mark({ accent }: { accent: string }) {
               <PtMark size={64} variant={m.v} />
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span style={{ fontSize: 15, color: 'var(--paper)' }}>{m.name}</span>
+              <span className="mono" style={{ fontSize: 14, color: 'var(--paper)' }}>{m.name}</span>
               {m.pick && <span className="tag tag-accent" style={{ ['--accent' as string]: accent }}>Chosen</span>}
             </div>
             <p style={{ margin: 0, fontSize: 13, lineHeight: 1.55, color: 'var(--dim)' }}>{m.note}</p>
@@ -186,48 +183,80 @@ function Mark({ accent }: { accent: string }) {
   );
 }
 
+/** The word on its construction grid: cap box, stroke, gap, the A's atom. */
+function WordConstruction({ accent }: { accent: string }) {
+  const { strokes, rects, width } = layoutWord('PLATINUM');
+  const pad = 40;
+  return (
+    <svg viewBox={`${-pad} ${-pad} ${width + pad * 2} ${CAP + pad * 2.2}`} style={{ width: '100%', display: 'block' }}>
+      {[0, CAP].map((y) => <line key={y} x1={-pad} x2={width + pad} y1={y} y2={y} stroke="#34343b" strokeWidth={0.8} />)}
+      {strokes.map((s, i) => <line key={i} x1={s.x} x2={s.x} y1={-pad * 0.6} y2={CAP + pad * 0.6} stroke="#26262c" strokeWidth={0.8} />)}
+      <svg x={0} y={0} width={width} height={CAP} viewBox={`0 0 ${width} ${CAP}`} overflow="hidden">
+        <g fill="none" stroke="#e8e8ec" strokeWidth={STROKE} strokeLinejoin="miter" strokeMiterlimit={10}>
+          {strokes.map((s, i) => <path key={i} transform={`translate(${s.x} 0)`} d={s.d} />)}
+        </g>
+        <g fill="none" stroke={accent} strokeWidth={0.8}>
+          {strokes.map((s, i) => <path key={i} transform={`translate(${s.x} 0)`} d={s.d} />)}
+        </g>
+        {rects.map(([x, y, w, h], i) => <rect key={i} x={x} y={y} width={w} height={h} fill={accent} />)}
+      </svg>
+      <text x={-8} y={CAP / 2 + 4} fill="#86868d" fontSize={11} textAnchor="end" fontFamily="var(--mono)">{CAP} u</text>
+      <text x={strokes[2].x + 46} y={CAP + 26} fill={accent} fontSize={11} textAnchor="middle" fontFamily="var(--mono)">the atom, not a crossbar</text>
+      <text x={strokes[0].x + 5} y={-14} fill="#86868d" fontSize={11} textAnchor="middle" fontFamily="var(--mono)">stroke {STROKE} u</text>
+      <text x={strokes[1].x - GAP / 2} y={CAP + 26} fill="#86868d" fontSize={11} textAnchor="middle" fontFamily="var(--mono)">gap {GAP} u</text>
+    </svg>
+  );
+}
+
 const FACES = [
-  { id: 'michroma', name: 'Michroma', css: 'var(--font-michroma)', track: '0.16em', note: 'Chosen. Wide, machined, engineered: it reads like a stamp on an ingot. Square counters echo the mark.', pick: true },
-  { id: 'jbm', name: 'JetBrains Mono (v1)', css: 'var(--font-jetbrains)', track: '0.22em', note: 'Honest, but it is a code font: the wordmark disappeared into our own UI labels.' },
-  { id: 'sync', name: 'Syncopate', css: 'var(--font-syncopate)', track: '0.12em', note: 'Wide too, but its round O and M feel like a 2010 startup.' },
-  { id: 'unb', name: 'Unbounded', css: 'var(--font-unbounded)', track: '0.04em', note: 'Strong, but soft and bubbly. Platinum is cold metal.' },
+  { id: 'drawn', name: 'Drawn (chosen)', note: 'One 10-unit line on a 100-unit cap. Wide like Syncopate, light like Unbounded Light, and nobody else can set it: the A carries our atom.', pick: true },
+  { id: 'sync', name: 'Syncopate 400', css: 'var(--font-syncopate)', track: '0.14em', note: 'The closest typeface: wide, light, technical. But it is a font — anyone can type it.' },
+  { id: 'unb', name: 'Unbounded 300', css: 'var(--font-unbounded)', track: '0.06em', note: 'Lovely geometry; still soft and a touch heavy for a metal.' },
+  { id: 'mic', name: 'Michroma', css: 'var(--font-michroma)', track: '0.16em', note: 'Machined, but everywhere in tech branding already.' },
+  { id: 'jbm', name: 'JetBrains Mono (v1)', css: 'var(--font-jetbrains)', track: '0.22em', note: 'Honest, but the name vanished into our own UI labels.' },
 ];
 
-const SUBS = ['Sandboxes', 'Volumes', 'Inference', 'Research', 'Supply'];
+const SUBS = ['sandboxes', 'volumes', 'inference', 'research', 'supply'];
 
 function Wordmarks({ accent }: { accent: string }) {
   return (
-    <Sect id="wordmark" n="02" title="The wordmark" kicker="Michroma + Instrument Serif">
-      <Lead title="A new face for the name." soft="Wide like a hallmark stamped into metal.">
-        PLATINUM is set in Michroma, tracked +160, always uppercase. Product and editorial names follow in Instrument Serif italic:
-        the one warm, human note in a cold system.
+    <Sect id="wordmark" n="02" title="The wordmark" kicker="Drawn, not typeset">
+      <Lead title="Drawn, not typeset." soft="A light, wide monoline with our atom in the A.">
+        PLATINUM is drawn on a 100-unit cap height with one 10-unit stroke, square ends and 25-unit turns. The A drops its crossbar
+        and carries the mark&apos;s atom instead. Product names follow in Doto, the readout face, always lowercase.
       </Lead>
       <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 420px), 1fr))' }}>
-        <div style={{ minHeight: 280, display: 'grid', placeItems: 'center', background: 'var(--paper)', color: 'var(--ink)' }}><Wordmark size={34} /></div>
-        <div style={{ minHeight: 280, display: 'grid', placeItems: 'center', color: 'var(--paper)' }}><Wordmark size={34} /></div>
+        <div style={{ minHeight: 260, display: 'grid', placeItems: 'center', background: 'var(--paper)', color: 'var(--ink)', padding: 24 }}><Wordmark size={34} /></div>
+        <div className="plate" style={{ minHeight: 260 }}>
+          <Plate gen="grain" seed={11} accent={accent} animate={false} />
+          <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', color: 'var(--paper)' }}><Wordmark size={34} /></div>
+        </div>
       </div>
-      <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 380px), 1fr))', borderTop: 0 }}>
+      <div className="cells" style={{ gridTemplateColumns: '1fr', borderTop: 0 }}>
+        <div style={{ padding: 'clamp(16px, 4vw, 48px)' }}><WordConstruction accent={accent} /></div>
+      </div>
+      <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 360px), 1fr))', borderTop: 0 }}>
         {SUBS.map((s) => (
-          <div key={s} style={{ minHeight: 120, display: 'grid', placeItems: 'center', color: 'var(--paper)' }}><Wordmark size={14} suffix={s} /></div>
+          <div key={s} style={{ minHeight: 120, display: 'grid', placeItems: 'center', color: 'var(--paper)' }}><Wordmark size={15} suffix={s} /></div>
         ))}
         <div style={{ minHeight: 120, display: 'grid', placeItems: 'center', color: 'var(--paper)' }}>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 14 }}>
-            <span className="wide" style={{ fontSize: 14, letterSpacing: '0.16em' }}>PLATINUM</span>
+            <Letters size={15} />
             <span style={{ width: 1, height: 22, background: 'var(--hair-2)' }} />
             <span className="mono" style={{ fontSize: 13, color: 'var(--dim)' }}>× PARTNER</span>
           </span>
         </div>
       </div>
-      <div className="label" style={{ margin: '36px 0 12px' }}>Typefaces considered</div>
-      <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 300px), 1fr))' }}>
+      <div className="hud" style={{ margin: '36px 0 12px' }}>Considered</div>
+      <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))' }}>
         {FACES.map((f) => (
           <div key={f.id} style={{ padding: 22, display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <div style={{ height: 96, display: 'flex', alignItems: 'center', gap: 16, color: 'var(--paper)', borderBottom: '1px solid var(--hair)' }}>
-              <PtMark size={22} />
-              <span style={{ fontFamily: f.css, fontSize: 24, letterSpacing: f.track, whiteSpace: 'nowrap' }}>PLATINUM</span>
+            <div style={{ height: 90, display: 'flex', alignItems: 'center', gap: 14, color: 'var(--paper)', borderBottom: '1px solid var(--hair)', overflow: 'hidden' }}>
+              <PtMark size={20} />
+              {f.css ? <span style={{ fontFamily: f.css, fontSize: 21, letterSpacing: f.track, whiteSpace: 'nowrap' }}>PLATINUM</span> : <Letters size={17} />}
             </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span style={{ color: 'var(--paper)', fontSize: 14 }}>{f.name}</span>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span className="mono" style={{ color: 'var(--paper)', fontSize: 13 }}>{f.name}</span>
               {f.pick && <span className="tag tag-accent" style={{ ['--accent' as string]: accent }}>Chosen</span>}
             </div>
             <p style={{ margin: 0, fontSize: 13, color: 'var(--dim)', lineHeight: 1.55 }}>{f.note}</p>
@@ -239,140 +268,136 @@ function Wordmarks({ accent }: { accent: string }) {
 }
 
 const INKS = [
-  ['Ink', '#0b0b0d', 'Canvas. 90% of every surface.'], ['Ink 2', '#111114', 'Cards, raised panels.'], ['Hairline', '#232328', 'Every frame and divider.'],
-  ['Steel', '#6e6e76', 'Indices, captions.'], ['Platinum', '#a3a3ab', 'Secondary text.'], ['Bright', '#e8e8ec', 'Primary text, plates.'], ['Paper', '#f4f4f7', 'Solid buttons, light surfaces.'],
+  ['Ink', '#0b0b0d', 'Canvas. Most of every surface.'], ['Ink 2', '#111114', 'Cards, raised panels.'], ['Hairline', '#232328', 'Every frame and divider.'],
+  ['Steel', '#6e6e76', 'Indices, HUD labels.'], ['Platinum', '#a3a3ab', 'Secondary text.'], ['Bright', '#e8e8ec', 'Primary text, line art.'], ['Paper', '#f4f4f7', 'Sign-in block, light surfaces.'],
 ];
 
 function Color({ accent, setAccent }: { accent: string; setAccent: (h: string) => void }) {
   return (
-    <Sect id="color" n="03" title="Color" kicker="Ink, metal, one spectral line">
-      <Lead title="Metal on ink." soft="Plus exactly one spectral line per surface.">
-        Seven neutrals carry everything. Four spectral accents exist for imagery and live state, and a surface uses one of them, never two.
-        Click an accent: the whole book re-tints.
+    <Sect id="color" n="03" title="Color" kicker="Metal, ink and ion violet">
+      <Lead title="Metal on ink, lit violet." soft="One colour, two status lights.">
+        Seven neutrals carry the system. Ion violet — the grain field, the engine glow — is the only brand colour.
+        Go and Abort are status lights: they mark state and never decorate.
       </Lead>
-      <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 150px), 1fr))' }}>
+      <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 140px), 1fr))' }}>
         {INKS.map(([n, h, u]) => (
           <div key={n}>
             <div className="swatch" style={{ background: h }} />
             <div style={{ padding: '12px 14px' }}>
-              <div style={{ fontSize: 13, color: 'var(--paper)' }}>{n}</div>
+              <div className="mono" style={{ fontSize: 13, color: 'var(--paper)' }}>{n}</div>
               <div className="mono" style={{ fontSize: 11, color: 'var(--dim)', marginTop: 2 }}>{h}</div>
               <div style={{ fontSize: 12, color: 'var(--mute)', marginTop: 6, lineHeight: 1.45 }}>{u}</div>
             </div>
           </div>
         ))}
       </div>
-      <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 200px), 1fr))', marginTop: 24 }}>
+      <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))', marginTop: 24 }}>
         {ACCENTS.map((a) => (
           <button key={a.id} onClick={() => setAccent(a.hex)} style={{ textAlign: 'left', cursor: 'pointer', border: 0, padding: 0, color: 'inherit', font: 'inherit', outline: accent === a.hex ? `1px solid ${a.hex}` : 'none', outlineOffset: -1 }}>
-            <div className="plate" style={{ height: 120 }}><Plate gen="boot" seed={a.hex.length * 31 + a.id.length} accent={a.hex} animate={false} /></div>
+            <div className="plate" style={{ height: 120 }}><Plate gen={a.id === 'violet' ? 'grain' : 'boot'} seed={a.id.length * 31} accent={a.hex} animate={false} /></div>
             <div style={{ padding: '12px 14px', borderTop: `2px solid ${a.hex}` }}>
-              <div style={{ fontSize: 13, color: 'var(--paper)' }}>{a.name}</div>
+              <div className="mono" style={{ fontSize: 13, color: 'var(--paper)' }}>{a.name}</div>
               <div className="mono" style={{ fontSize: 11, color: 'var(--dim)', marginTop: 2 }}>{a.hex}</div>
               <div style={{ fontSize: 12, color: 'var(--mute)', marginTop: 6 }}>{a.use}</div>
             </div>
           </button>
         ))}
       </div>
-      <div style={{ display: 'flex', height: 14, marginTop: 24, border: '1px solid var(--hair)' }}>
-        <div style={{ flex: 90, background: '#0b0b0d' }} /><div style={{ flex: 8, background: '#a3a3ab' }} /><div style={{ flex: 2, background: accent }} />
-      </div>
-      <div className="mono" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--mute)', marginTop: 8 }}>
-        <span>90 ink</span><span>8 metal · 2 accent</span>
-      </div>
     </Sect>
   );
 }
 
 const TYPES = [
-  { role: 'Wordmark & stamps', face: 'Michroma 400', css: 'var(--wide)', sample: 'PLATINUM', size: 30, ls: '0.16em', note: 'The name, hallmarks, poster headlines. Uppercase only. Never in running text.' },
-  { role: 'Headlines & body', face: 'Inter 400 / 500', css: 'var(--sans)', sample: 'Isolation, by design.', size: 40, ls: '-0.025em', note: 'Everything people read. Tight tracking at display sizes, never bold above 500.' },
-  { role: 'Interface & covers', face: 'JetBrains Mono 400 / 600', css: 'var(--mono)', sample: 'SANDBOXES 01 · 400 MS', size: 22, ls: '0.04em', note: 'Labels, indices, buttons, code, and the big titles on cover images.' },
-  { role: 'Editorial accent', face: 'Instrument Serif Italic', css: 'var(--serif)', sample: 'by design.', size: 44, ls: '-0.01em', italic: true, note: 'One phrase per page, at most. Sub-brand suffixes. The human note.' },
+  { role: 'The name', face: 'Drawn wordmark', sample: <Letters size={26} />, note: 'Not a font. Use the component or the files; never retype it.' },
+  { role: 'Headlines & interface', face: 'JetBrains Mono 400', sample: <span className="mono" style={{ fontSize: 32, letterSpacing: '-0.02em' }}>The sandbox cloud for AI agents.</span>, note: 'As on platinum.dev today: headlines, tabs, buttons, code, HUD labels.' },
+  { role: 'Body', face: 'Inter 400 / 500', sample: <span style={{ fontSize: 20 }}>Small, powerful computers for AI agents.</span>, note: 'Everything people read at length.' },
+  { role: 'Readouts & accent', face: 'Doto 700, rounded', sample: <span className="doto" style={{ fontSize: 42 }}>400 ms · 1.0 m</span>, note: 'Numbers, SCALE values, product suffixes, one accent phrase a page. Never below 18 px.' },
 ];
 
 function Type() {
   return (
-    <Sect id="type" n="04" title="Typography" kicker="Four faces, four jobs">
-      <Lead title="A stamp, a voice, a readout and a signature." />
+    <Sect id="type" n="04" title="Typography" kicker="A drawing, a voice, a body, a readout">
+      <Lead title="Mono speaks. Doto reads out." soft="The name is drawn." />
       <div className="cells" style={{ gridTemplateColumns: '1fr' }}>
         {TYPES.map((t) => (
-          <div key={t.role} className="bb-type-row" style={{ display: 'grid', gridTemplateColumns: '220px 1fr 280px', gap: 24, alignItems: 'center', padding: '28px 24px' }}>
+          <div key={t.role} className="bb-type-row" style={{ display: 'grid', gridTemplateColumns: '210px 1fr 280px', gap: 24, alignItems: 'center', padding: '28px 24px' }}>
             <div>
-              <div className="label label-dim" style={{ fontSize: 10 }}>{t.role}</div>
-              <div style={{ fontSize: 13, color: 'var(--fg)', marginTop: 6 }}>{t.face}</div>
+              <div className="hud" style={{ color: 'var(--mute)' }}>{t.role}</div>
+              <div className="mono" style={{ fontSize: 13, color: 'var(--fg)', marginTop: 6 }}>{t.face}</div>
             </div>
-            <div style={{ fontFamily: t.css, fontSize: t.size, letterSpacing: t.ls, fontStyle: t.italic ? 'italic' : 'normal', color: 'var(--paper)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t.sample}</div>
+            <div style={{ color: 'var(--paper)', overflow: 'hidden', whiteSpace: 'nowrap' }}>{t.sample}</div>
             <div style={{ fontSize: 13, color: 'var(--dim)', lineHeight: 1.55 }}>{t.note}</div>
           </div>
         ))}
       </div>
-      <div className="frame" style={{ marginTop: 24, padding: '40px 28px' }}>
-        <div className="label label-dim" style={{ marginBottom: 18 }}>In use</div>
-        <div className="label" style={{ marginBottom: 12 }}>The sandbox cloud for agents</div>
-        <div className="h-display" style={{ fontSize: 'clamp(34px, 5vw, 64px)' }}>Isolate everything, <span className="serif" style={{ color: 'var(--dim)' }}>by design.</span></div>
-        <p className="lede" style={{ marginTop: 16 }}>MicroVMs that boot in 400 ms, stop and resume at any time, and bill by the second.</p>
-        <div className="code" style={{ marginTop: 18 }}><span className="p">$</span> npm i -g @platinum-dev/cli</div>
+      <div className="frame" style={{ marginTop: 24, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gap: 24, padding: '40px 28px', alignItems: 'end' }}>
+        <div>
+          <div className="hud" style={{ marginBottom: 14 }}>Readme</div>
+          <div className="h-mono" style={{ fontSize: 'clamp(28px, 4vw, 52px)' }}>The sandbox cloud for AI agents.</div>
+          <p className="lede" style={{ marginTop: 16 }}>Small, powerful computers for AI agents. They boot in 400 ms, stop and resume at any time, and bill by the second.</p>
+          <div className="code" style={{ marginTop: 18 }}><span className="p">$</span> npm install -g @platinum-dev/cli</div>
+        </div>
+        <div className="bb-hide-sm" style={{ textAlign: 'right' }}>
+          <div className="hud">Cold start</div>
+          <div className="doto" style={{ fontSize: 64, color: 'var(--accent)', lineHeight: 1 }}>400 ms</div>
+        </div>
       </div>
-      <style>{`@media (max-width: 900px){ .bb .bb-type-row{grid-template-columns:1fr!important; gap:12px!important} }`}</style>
+      <style>{`@media (max-width: 900px){ .bb .bb-type-row{grid-template-columns:1fr!important; gap:12px!important} } @media (max-width: 620px){ .bb .bb-hide-sm{display:none} }`}</style>
     </Sect>
   );
 }
 
 function Interface({ accent }: { accent: string }) {
   return (
-    <Sect id="interface" n="05" title="Interface kit" kicker="Hairline · square · indexed">
-      <Lead title="The parts every surface is built from." soft="Square corners, 1 px frames, numbered everything." />
-      <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 340px), 1fr))', ['--accent' as string]: accent }}>
-        <div style={{ padding: 24 }}>
-          <div className="label label-dim" style={{ marginBottom: 16 }}>Indexed navigation</div>
-          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-            <span className="tab" data-on="1"><span>Sandboxes</span><span className="ix">01</span></span>
-            <span className="tab"><span>Volumes</span><span className="ix">02</span></span>
-            <span className="tab"><span>Inference</span><span className="ix">03</span></span>
-            <span className="tab"><span>Research</span><span className="ix">04</span></span>
+    <Sect id="interface" n="05" title="Interface" kicker="platinum.dev grammar">
+      <Lead title="The parts every surface is built from." soft="Square, hairline, underlined, read out." />
+      <div className="cells" style={{ gridTemplateColumns: '1fr' }}>
+        <div style={{ display: 'flex', alignItems: 'stretch', overflowX: 'auto' }}>
+          <div className="ptabs" style={{ flex: 1 }}>
+            {['Readme', 'Sandboxes', 'Volumes', 'Inference', 'Pricing', 'Docs'].map((t, i) => <span key={t} className="ptab" data-on={i === 0 ? '1' : '0'}>{t}</span>)}
           </div>
-          <div style={{ display: 'flex', gap: 20, marginTop: 20, alignItems: 'center', flexWrap: 'wrap' }}>
-            <span className="navlink">Docs</span><span className="navlink">Blog</span><span className="navlink">Careers<span className="count">12</span></span>
+          <span className="cta-block">Sign in <span aria-hidden>→</span></span>
+        </div>
+      </div>
+      <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 320px), 1fr))', borderTop: 0, ['--accent' as string]: accent }}>
+        <div style={{ padding: 24 }}>
+          <div className="hud" style={{ marginBottom: 16, color: 'var(--mute)' }}>Actions</div>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+            <span className="btn btn-solid">Create sandbox <span className="chev">→</span></span>
+            <span className="btn btn-line">Read the docs</span>
+          </div>
+          <div style={{ marginTop: 20 }}><span className="cta-quiet">Get started <span aria-hidden>→</span></span></div>
+          <div className="hud" style={{ margin: '24px 0 12px', color: 'var(--mute)' }}>State</div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <span className="tag" style={{ color: '#4dff9a' }}>● running</span><span className="tag">○ paused</span><span className="tag">◌ archived</span><span className="tag" style={{ color: '#ff5b35' }}>● failed</span>
           </div>
         </div>
         <div style={{ padding: 24 }}>
-          <div className="label label-dim" style={{ marginBottom: 16 }}>Buttons</div>
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            <span className="btn btn-solid">Start building <span className="chev">›</span></span>
-            <span className="btn btn-ghost">Book a call</span>
-            <span className="btn btn-line">Log in</span>
-            <span className="btn btn-accent">Live</span>
-          </div>
-          <div className="label label-dim" style={{ margin: '22px 0 12px' }}>Tags & meta</div>
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-            <span className="tag">Research</span><span className="tag">Engineering</span><span className="tag tag-accent">Running</span>
-            <span className="meta" style={{ marginLeft: 8 }}>Oct 21st, 2026</span>
+          <div className="hud" style={{ marginBottom: 16, color: 'var(--mute)' }}>Readouts</div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 18 }}>
+            {[['Scale', '1.0 m'], ['Boot', '400 ms'], ['Fleet', '1,024'], ['Billed', '00:03:12']].map(([k, v]) => (
+              <div key={k}><div className="hud">{k}</div><div className="doto" style={{ fontSize: 28, color: 'var(--paper)', marginTop: 6 }}>{v}</div></div>
+            ))}
           </div>
         </div>
         <div style={{ padding: 24 }}>
-          <div className="label label-dim" style={{ marginBottom: 16 }}>Numbered feature</div>
-          <div style={{ display: 'flex', gap: 10, alignItems: 'baseline' }}>
-            <span className="mono" style={{ color: 'var(--mute)', fontSize: 14 }}>01</span>
-            <span style={{ fontSize: 20, color: 'var(--paper)' }}>Cold start</span>
-          </div>
-          <p style={{ fontSize: 15, color: 'var(--dim)', margin: '8px 0 14px' }}>A fresh microVM in 400 ms, from any template.</p>
-          {['Cloud Hypervisor microVMs', 'Restored from a warm snapshot', 'Per-second billing from boot'].map((s, i) => (
-            <div key={s} style={{ display: 'flex', gap: 14, fontSize: 13, padding: '7px 0', borderTop: '1px solid var(--hair)', color: 'var(--fg)' }}>
-              <span className="mono" style={{ color: 'var(--mute)' }}>1.{i + 1}</span>{s}
-            </div>
+          <div className="hud" style={{ marginBottom: 16, color: 'var(--mute)' }}>Feature</div>
+          <div className="mono" style={{ fontSize: 18, color: 'var(--paper)' }}>Snapshot &amp; fork</div>
+          <p style={{ fontSize: 14, color: 'var(--dim)', margin: '8px 0 14px', lineHeight: 1.55 }}>Freeze one sandbox and fork it into hundreds of identical runs.</p>
+          {['pt sandbox snapshot <id>', 'pt sandbox fork <id>'].map((s) => (
+            <div key={s} className="code" style={{ padding: '7px 0', borderTop: '1px solid var(--hair)' }}><span className="p">$</span> {s}</div>
           ))}
         </div>
       </div>
       <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 300px), 1fr))', borderTop: 0 }}>
-        {([['streaks', 'Research', 'Oct 21st, 2026', 'A stranded host fences its old data mount instead of paging forever'], ['circuit', 'Engineering', 'Oct 20th, 2026', 'Secrets a running sandbox can trust: the per-sandbox egress CA'], ['ridges', 'Announcements', 'Oct 19th, 2026', 'Every inference request recorded, billed like every other meter']] as const).map(([g, tag, date, title], i) => (
+        {([['satellite', 'Engineering', 'Oct 21, 2026', 'A stranded host fences its old data mount'], ['swarm', 'Sandboxes', 'Oct 20, 2026', 'A secret bound to a sandbox, trusted by what it runs'], ['rocket', 'Inference', 'Oct 19, 2026', 'Every inference request, recorded and metered']] as const).map(([g, tag, date, title], i) => (
           <article key={title} className="card" style={{ border: 0 }}>
             <div className="plate" style={{ aspectRatio: '16/9' }}>
-              <Plate gen={g} seed={300 + i * 7} accent={accent} animate={false} cover={{ title: ['FENCED\nMOUNTS', 'EGRESS CA', 'METERED'][i], kicker: 'Platinum' }} />
+              <Plate gen={g} seed={300 + i * 7} accent={accent} animate={false} cover={{ title: ['Fenced mounts', 'Bound secrets', 'Metered tokens'][i], kicker: tag }} />
             </div>
             <div style={{ padding: '14px 16px 20px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}><span className="tag">{tag}</span><span className="meta">{date}</span></div>
-              <div style={{ fontSize: 15, color: 'var(--paper)', marginTop: 12, lineHeight: 1.4 }}>{title}</div>
+              <div style={{ display: 'flex', justifyContent: 'space-between' }}><span className="hud">{tag}</span><span className="hud" style={{ color: 'var(--mute)' }}>{date}</span></div>
+              <div className="mono" style={{ fontSize: 14, color: 'var(--paper)', marginTop: 12, lineHeight: 1.45 }}>{title}</div>
             </div>
           </article>
         ))}
@@ -383,34 +408,33 @@ function Interface({ accent }: { accent: string }) {
 
 function Imagery({ accent }: { accent: string }) {
   return (
-    <Sect id="imagery" n="06" title="Imagery" kicker="Eight generative plates">
-      <Lead title="Every picture is a measurement." soft="Eight plates, drawn by code, seeded and repeatable.">
-        No stock photos, no 3D blobs. Each plate is a small program in <span className="mono" style={{ fontSize: 14 }}>_kit/gen.ts</span>:
-        the same generator, seed and accent always draw the same picture. Plates sit on ink, in platinum white, with one accent at most.
-        Download any of them at 2400 × 1350.
+    <Sect id="imagery" n="06" title="Imagery" kicker="Twelve plates">
+      <Lead title="Hardware in orbit, drawn in code." soft="Every plate is seeded, repeatable, and carries its scale.">
+        The first four are our subject: the compute unit, the launch, the fleet, the grain field they float on. The rest are
+        supporting textures. Platinum line art on ink, violet at most. Download any plate at 2400 × 1350.
       </Lead>
       <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 320px), 1fr))' }}>
         {GEN_IDS.map((g, i) => (
           <div key={g} style={{ position: 'relative' }}>
-            <FigPlate gen={g} seed={78 + i * 11} accent={accent} h={280} />
-            <button className="btn btn-ghost" style={{ position: 'absolute', top: 8, right: 8, height: 24, fontSize: 10 }}
+            <FigPlate gen={g} seed={78 + i * 11} accent={accent} h={i < 4 ? 340 : 240} />
+            <button className="btn btn-ghost" style={{ position: 'absolute', top: 10, left: 10, height: 24, fontSize: 10, zIndex: 3 }}
               onClick={() => exportPng({ gen: g, seed: 78 + i * 11, accent, title: '', plain: true, t: 3 }, 2400, 1350, `platinum-plate-${g}.png`)}>
               PNG ↓
             </button>
           </div>
         ))}
       </div>
-      <div className="label" style={{ margin: '40px 0 12px' }}>Photography direction</div>
+      <div className="hud" style={{ margin: '40px 0 12px' }}>Photography direction</div>
       <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 300px), 1fr))' }}>
         {[
-          { g: 'dither' as GenId, t: 'The cube in the landscape', d: 'A single matte platinum cube, two metres tall, alone in a vast real place: a salt flat at dawn, a flooded quarry, a glacier. One thin seam of accent light. Shot wide, natural light, heavy atmosphere.' },
-          { g: 'contour' as GenId, t: 'Specimen trays', d: 'Overhead, flat-lit lab photography: ingots, wafers, crystal samples on black felt with paper labels and rulers. Every frame is evidence.' },
-          { g: 'streaks' as GenId, t: 'Machine halls', d: 'Data halls and cable trays shot like cathedrals: symmetrical, long lens, no people, cold light. Then dithered or duotoned into the plate system.' },
+          { g: 'rocket' as GenId, t: 'Launch nights', d: 'Real launch photography: towers under floodlight, long exposures, exhaust lit from below. Graded cold, then grain-dithered into the violet field.' },
+          { g: 'satellite' as GenId, t: 'Hardware, close', d: 'Macro shots of real machines: boards, cable looms, heat sinks, rack rails. Cold light, shallow focus, no people, no glowing brains.' },
+          { g: 'swarm' as GenId, t: 'Earth from orbit', d: 'Night-side Earth and orbital imagery (NASA photography is public domain). City lights as a fleet; always duotoned violet-on-ink.' },
         ].map((p, i) => (
           <div key={p.t}>
-            <div className="plate" style={{ height: 200 }}><span className="fig">Ref. {i + 1}</span><Plate gen={p.g} seed={500 + i} accent={accent} animate={false} /></div>
+            <div className="plate" style={{ height: 200 }}><span className="hud" style={{ position: 'absolute', top: 12, left: 14, zIndex: 2 }}>Ref {i + 1}</span><Plate gen={p.g} seed={500 + i} accent={accent} animate={false} /></div>
             <div style={{ padding: 18 }}>
-              <div style={{ color: 'var(--paper)', fontSize: 15 }}>{p.t}</div>
+              <div className="mono" style={{ color: 'var(--paper)', fontSize: 15 }}>{p.t}</div>
               <p style={{ fontSize: 13, color: 'var(--dim)', lineHeight: 1.6, margin: '8px 0 0' }}>{p.d}</p>
             </div>
           </div>
@@ -421,30 +445,30 @@ function Imagery({ accent }: { accent: string }) {
 }
 
 const POSTERS = [
-  { gen: 'lattice' as GenId, seed: 78, head: 'ISOLATION,\nBY DESIGN.', sub: 'One cell, repeated. Sealed, identical, measured.', series: 'Specimen series / 01' },
-  { gen: 'boot' as GenId, seed: 400, head: '400 MS.', sub: 'From nothing to a running computer. Every time.', series: 'Specimen series / 02' },
-  { gen: 'globe' as GenId, seed: 7, head: 'THE ELEMENT\nOF COMPUTE.', sub: 'Pt · 78 · 195.084 · face-centred cubic.', series: 'Specimen series / 03' },
+  { gen: 'satellite' as GenId, seed: 78, head: 'Isolation,\nby design.', read: '1.0 m', sub: 'One compute unit per agent.' },
+  { gen: 'rocket' as GenId, seed: 4, head: 'Zero to running.', read: '400 ms', sub: 'Every sandbox, every time.' },
+  { gen: 'swarm' as GenId, seed: 9, head: 'One agent.\nOne box.', read: '10⁴', sub: 'Fleets that never touch.' },
 ];
 
 function Posters({ accent }: { accent: string }) {
   return (
-    <Sect id="applications" n="07" title="Posters" kicker="A-series · print at A2 / A3">
-      <Lead title="Wall-sized plates." soft="For the office, events, and the ambient display." />
+    <Sect id="applications" n="07" title="Posters" kicker="Mission series · A2 / A3">
+      <Lead title="Mission posters." soft="For the office wall, launch events and the ambient display." />
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 280px), 1fr))', gap: 24 }}>
         {POSTERS.map((p, i) => (
-          <div key={p.head} style={{ aspectRatio: '1 / 1.414', position: 'relative', border: '1px solid var(--hair)', background: 'var(--ink)', overflow: 'hidden' }}>
-            <div className="plate" style={{ position: 'absolute', left: '6%', right: '6%', top: '9%', height: '50%' }}>
-              <Plate gen={p.gen} seed={p.seed} accent={accent} />
+          <div key={p.head} style={{ aspectRatio: '1 / 1.414', position: 'relative', border: '1px solid var(--hair)', overflow: 'hidden' }}>
+            <div className="plate" style={{ position: 'absolute', inset: 0 }}><Plate gen={p.gen} seed={p.seed} accent={accent} /></div>
+            <div style={{ position: 'absolute', inset: 0, background: 'linear-gradient(180deg, rgba(11,11,13,0) 45%, rgba(11,11,13,.92) 78%)' }} />
+            <div style={{ position: 'absolute', top: '5%', left: '7%', right: '7%', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', color: 'var(--paper)' }}>
+              <Wordmark size={9} />
+              <span className="hud" style={{ textAlign: 'right', fontSize: 8 }}>Scale<br /><span className="doto" style={{ fontSize: 14, color: 'var(--paper)' }}>{GENERATORS[p.gen].scale}</span></span>
             </div>
-            <span className="corner-tick tl" /><span className="corner-tick tr" /><span className="corner-tick bl" /><span className="corner-tick br" />
-            <div className="mono" style={{ position: 'absolute', top: '4%', left: '6%', right: '6%', display: 'flex', justifyContent: 'space-between', fontSize: 9, letterSpacing: '0.12em', color: 'var(--mute)', textTransform: 'uppercase' }}>
-              <span>{p.series}</span><span style={{ color: 'var(--paper)' }}><PtMark size={14} /></span>
-            </div>
-            <div style={{ position: 'absolute', left: '6%', right: '6%', bottom: '8%' }}>
-              <div className="wide" style={{ fontSize: 'clamp(20px, 2.6vw, 34px)', lineHeight: 1.12, color: 'var(--paper)', whiteSpace: 'pre-line', letterSpacing: '0.02em' }}>{p.head}</div>
-              <div className="mono" style={{ fontSize: 11, color: 'var(--dim)', marginTop: 14, textTransform: 'uppercase', letterSpacing: '0.06em' }}>{p.sub}</div>
-              <div className="mono" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 9, color: 'var(--mute)', marginTop: 18, paddingTop: 8, borderTop: '1px solid var(--hair)', letterSpacing: '0.1em' }}>
-                <span>PLATINUM.DEV</span><span>0{i + 1} / 03</span>
+            <div style={{ position: 'absolute', left: '7%', right: '7%', bottom: '6%' }}>
+              <div className="doto" style={{ fontSize: 'clamp(26px, 3vw, 40px)', color: accent, lineHeight: 1 }}>{p.read}</div>
+              <div className="h-mono" style={{ fontSize: 'clamp(22px, 2.5vw, 32px)', marginTop: 12, whiteSpace: 'pre-line' }}>{p.head}</div>
+              <div className="mono" style={{ fontSize: 11, color: 'var(--dim)', marginTop: 12 }}>{p.sub}</div>
+              <div className="hud" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 8, marginTop: 16, paddingTop: 8, borderTop: '1px solid var(--hair-2)' }}>
+                <span>platinum.dev</span><span>0{i + 1} / 03</span>
               </div>
             </div>
           </div>
@@ -458,37 +482,37 @@ function SupplyTeaser({ accent }: { accent: string }) {
   return (
     <Sect id="supply" n="08" title="Supply" kicker="Merchandise">
       <a href="/brand/supply" className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 320px), 1fr))', marginTop: 40 }}>
-        <div style={{ padding: 32, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', minHeight: 320 }}>
-          <div style={{ color: 'var(--paper)' }}><Wordmark size={18} suffix="Supply" /></div>
+        <div className="plate" style={{ minHeight: 340 }}><Plate gen="rocket" seed={21} accent={accent} /></div>
+        <div style={{ padding: 32, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', minHeight: 340 }}>
+          <div style={{ color: 'var(--paper)' }}><Wordmark size={16} suffix="supply" /></div>
           <div>
-            <p className="lede" style={{ marginBottom: 20 }}>Washed-black garments printed with plates, specimen labels and the face-centred square. Research collage hoodie, the Isolation Stack tee, a field notebook.</p>
-            <span className="btn btn-solid">Enter Supply <span className="chev">›</span></span>
+            <p className="lede" style={{ marginBottom: 20 }}>Garments, patches and stickers from the sandbox program: the compute unit, the launch, the scale journey, the fleet.</p>
+            <span className="cta-quiet">Enter Supply <span aria-hidden>→</span></span>
           </div>
         </div>
-        <div className="plate" style={{ minHeight: 320 }}><Plate gen="circuit" seed={21} accent={accent} /></div>
       </a>
     </Sect>
   );
 }
 
 const VOICE = [
-  ['Measured, not hyped.', '"Boots in 400 ms."', '"Blazing-fast, next-gen sandboxes."'],
-  ['Name the mechanism.', '"Each sandbox is a microVM with its own kernel."', '"Enterprise-grade security."'],
-  ['Short declaratives.', '"Stop it. Resume it. Fork it."', '"Seamlessly manage the lifecycle of your environments."'],
-  ['One serif phrase, max.', 'Isolation, by design.', 'Every heading in italics.'],
+  ['Measured, not hyped.', 'Boots in 400 ms.', 'Blazing-fast, next-gen sandboxes.'],
+  ['Name the mechanism.', 'Each sandbox is a microVM with its own kernel.', 'Enterprise-grade security.'],
+  ['Short declaratives.', 'Stop it. Resume it. Fork it.', 'Seamlessly manage the lifecycle of your environments.'],
+  ['Calm under load.', 'Snapshot saved. Fork it any time.', 'Woohoo! 🎉 Your snapshot is ready!'],
 ];
 
 function Voice() {
   return (
     <Sect id="voice" n="09" title="Voice" kicker="How Platinum talks">
-      <Lead title="Speak like a lab notebook." soft="Numbers first, adjectives never." />
+      <Lead title="Speak like mission control." soft="Numbers first. Calm, exact, brief." />
       <div className="cells" style={{ gridTemplateColumns: '1fr' }}>
         <div className="bb-voice" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', padding: '10px 20px' }}>
-          <span className="label label-dim">Rule</span><span className="label label-dim">Write</span><span className="label label-dim">Not</span>
+          <span className="hud" style={{ color: 'var(--mute)' }}>Rule</span><span className="hud" style={{ color: 'var(--mute)' }}>Write</span><span className="hud" style={{ color: 'var(--mute)' }}>Not</span>
         </div>
         {VOICE.map(([r, y, n]) => (
           <div key={r} className="bb-voice" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', padding: '18px 20px', gap: 16, fontSize: 14 }}>
-            <span style={{ color: 'var(--paper)' }}>{r}</span>
+            <span className="mono" style={{ color: 'var(--paper)' }}>{r}</span>
             <span style={{ color: 'var(--fg)' }}>{y}</span>
             <span style={{ color: 'var(--mute)', textDecoration: 'line-through' }}>{n}</span>
           </div>
@@ -499,37 +523,35 @@ function Voice() {
   );
 }
 
-const B = '/brand';
+const B = '/brand/v2';
 const DOWNLOADS = [
-  { name: 'Wordmark, black', bg: '#f4f4f7', src: `${B}/v2/platinum-wordmark-black.svg`, files: ['platinum-wordmark-black.svg', 'platinum-wordmark-black-2400.png'] },
-  { name: 'Wordmark, white', bg: '#0b0b0d', src: `${B}/v2/platinum-wordmark-white.svg`, files: ['platinum-wordmark-white.svg', 'platinum-wordmark-white-2400.png'] },
-  { name: 'Mark, black', bg: '#f4f4f7', src: `${B}/v2/platinum-mark-black.svg`, files: ['platinum-mark-black.svg', 'platinum-mark-black-1024.png'] },
-  { name: 'Mark, white', bg: '#0b0b0d', src: `${B}/v2/platinum-mark-white.svg`, files: ['platinum-mark-white.svg', 'platinum-mark-white-1024.png'] },
-  { name: 'App icon, dark', bg: '#f4f4f7', src: `${B}/v2/platinum-app-icon-dark.svg`, files: ['platinum-app-icon-dark.svg', 'platinum-app-icon-dark-1024.png'] },
-  { name: 'App icon, light', bg: '#0b0b0d', src: `${B}/v2/platinum-app-icon-light.svg`, files: ['platinum-app-icon-light.svg', 'platinum-app-icon-light-1024.png'] },
+  { name: 'Wordmark, black', bg: '#f4f4f7', src: `${B}/platinum-wordmark-black.svg`, files: ['platinum-wordmark-black.svg', 'platinum-wordmark-black-2400.png'] },
+  { name: 'Wordmark, white', bg: '#0b0b0d', src: `${B}/platinum-wordmark-white.svg`, files: ['platinum-wordmark-white.svg', 'platinum-wordmark-white-2400.png'] },
+  { name: 'Mark, black', bg: '#f4f4f7', src: `${B}/platinum-mark-black.svg`, files: ['platinum-mark-black.svg', 'platinum-mark-black-1024.png'] },
+  { name: 'Mark, white', bg: '#0b0b0d', src: `${B}/platinum-mark-white.svg`, files: ['platinum-mark-white.svg', 'platinum-mark-white-1024.png'] },
+  { name: 'App icon, dark', bg: '#f4f4f7', src: `${B}/platinum-app-icon-dark.svg`, files: ['platinum-app-icon-dark.svg', 'platinum-app-icon-dark-1024.png'] },
+  { name: 'App icon, light', bg: '#0b0b0d', src: `${B}/platinum-app-icon-light.svg`, files: ['platinum-app-icon-light.svg', 'platinum-app-icon-light-1024.png'] },
 ];
 
 function Downloads() {
   return (
     <Sect id="downloads" n="10" title="Downloads" kicker="SVG + PNG">
       <Lead title="Use the files." soft="Never retype the wordmark.">
-        Every file is outlined from the same geometry the components draw. Clear space is one mark-width on every side.
+        Every file comes from the same geometry the components draw. Clear space is one mark-width on every side.
         Never rotate, outline, shadow, gradient or round the mark.
       </Lead>
-      <a href={`${B}/v2/platinum-brand-v2.zip`} download className="btn btn-solid" style={{ marginBottom: 20 }}>Download all (.zip) <span className="chev">↓</span></a>
+      <a href={`${B}/platinum-brand-v2.zip`} download className="btn btn-solid" style={{ marginBottom: 20 }}>Download all (.zip) <span className="chev">↓</span></a>
       <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 300px), 1fr))' }}>
         {DOWNLOADS.map((d) => (
           <figure key={d.name} style={{ margin: 0 }}>
             <div style={{ height: 180, display: 'grid', placeItems: 'center', background: d.bg, padding: 28 }}>
               {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src={d.src} alt={d.name} style={d.name.startsWith('Wordmark') ? { width: '78%', maxWidth: 320 } : { width: 72, height: 72 }} />
+              <img src={d.src} alt={d.name} style={d.name.startsWith('Wordmark') ? { width: '82%', maxWidth: 340 } : { width: 72, height: 72 }} />
             </div>
             <figcaption style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, padding: '10px 14px', borderTop: '1px solid var(--hair)' }}>
-              <span style={{ fontSize: 13 }}>{d.name}</span>
+              <span className="mono" style={{ fontSize: 13 }}>{d.name}</span>
               <span style={{ display: 'flex', gap: 6 }}>
-                {d.files.map((f) => (
-                  <a key={f} href={`${B}/v2/${f}`} download className="tag">{f.endsWith('.svg') ? 'SVG' : 'PNG'}</a>
-                ))}
+                {d.files.map((f) => <a key={f} href={`${B}/${f}`} download className="tag">{f.endsWith('.svg') ? 'SVG' : 'PNG'}</a>)}
               </span>
             </figcaption>
           </figure>
@@ -539,27 +561,31 @@ function Downloads() {
   );
 }
 
-function Footer() {
+function Footer({ accent }: { accent: string }) {
   return (
-    <footer style={{ marginTop: 120, borderTop: '1px solid var(--hair)', background: '#0e0e11' }}>
-      <div className="wrap" style={{ padding: '72px 16px 40px', display: 'grid', gap: 40 }}>
-        <div className="dot-type" style={{ fontSize: 'clamp(48px, 9vw, 132px)' }}>Isolation,<br />by design.</div>
+    <footer style={{ marginTop: 120, borderTop: '1px solid var(--hair)', position: 'relative', overflow: 'hidden' }}>
+      <div className="plate" style={{ position: 'absolute', inset: 0 }}><Plate gen="grain" seed={21} accent={accent} animate={false} /></div>
+      <div className="wrap" style={{ position: 'relative', padding: '96px 16px 40px', display: 'grid', gap: 56, color: 'var(--paper)' }}>
+        <div style={{ width: '100%', maxWidth: 1100 }}>
+          <Letters size={Math.round(Math.min(120, 1100 / 7.5))} />
+        </div>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 16 }}>
-          <span style={{ color: 'var(--paper)' }}><Wordmark size={11} /></span>
-          <span className="meta">© 2026 Kortix · Platinum brand system v2</span>
+          <span className="mono" style={{ fontSize: 14 }}>Isolation, by design.</span>
+          <span className="hud">© 2026 Kortix · Platinum brand v2</span>
         </div>
       </div>
+      <style>{`.bb footer svg[role=img]{max-width:100%;height:auto!important;width:100%!important}`}</style>
     </footer>
   );
 }
 
 export default function BrandBook() {
-  const [accent, setAccent] = useState<string>(ACCENTS[0].hex);
+  const [accent, setAccent] = useState<string>(VIOLET);
   return (
     <div className="bb" style={{ ['--accent' as string]: accent }}>
       <Header />
       <Hero accent={accent} />
-      <Idea />
+      <Idea accent={accent} />
       <Mark accent={accent} />
       <Wordmarks accent={accent} />
       <Color accent={accent} setAccent={setAccent} />
@@ -567,9 +593,9 @@ export default function BrandBook() {
       <Interface accent={accent} />
       <Imagery accent={accent} />
       <Sect id="covers" n="06.1" title="Cover studio" kicker="Blog, launch and social images">
-        <Lead title="A plate with a title over it." soft="That is the whole cover system.">
-          Pick a plate, a seed and an accent, type a title. Export at 1600 × 900 for the blog or 2400 × 1350 for launches.
-          {' '}{GENERATORS.lattice.name} is the default; use the others to separate series.
+        <Lead title="A viewfinder over a plate." soft="That is the whole cover system.">
+          Corner brackets, the wordmark, the plate&apos;s SCALE readout, a short title on the baseline. Export at 1600 × 900 for the
+          blog or 2400 × 1350 for launches.
         </Lead>
         <CoverStudio accent={accent} />
       </Sect>
@@ -577,7 +603,7 @@ export default function BrandBook() {
       <SupplyTeaser accent={accent} />
       <Voice />
       <Downloads />
-      <Footer />
+      <Footer accent={accent} />
     </div>
   );
 }

@@ -1,10 +1,17 @@
-// PLATINUM Supply: drop 001. Product copy, prices and specs; the pictures
-// live in mockups.tsx and prints.ts.
+// PLATINUM Supply, drop 002 "Sandbox Program": product copy, prices, specs,
+// and how each view is made: a real photo blank with print placements
+// (mockup-engine.ts), a zoomed detail of another view, or the flat print.
+// Quads are hand-measured on the blanks in public/brand/supply/blanks.
 
+import type { Blank, Placement } from './mockup-engine';
 import type { PrintKey } from './prints';
 
-export type Kind = 'tee' | 'hoodie' | 'cap' | 'notebook' | 'stickers';
-export type ViewId = 'back' | 'front' | 'side' | 'print' | 'detail' | 'spread';
+export type Kind = 'tee' | 'hoodie' | 'cap' | 'stickers' | 'notebook';
+
+export type View =
+  | { id: string; label: string; photo: Blank }
+  | { id: string; label: string; detail: { of: string; cx: number; cy: number; zoom: number } }
+  | { id: string; label: string; flat: PrintKey; bg: string };
 
 export type Product = {
   slug: string;
@@ -12,187 +19,211 @@ export type Product = {
   price: number;
   kind: Kind;
   colorway: string;
-  /** garment base colour for the mockup */
-  cotton: string;
   sizes: string[];
-  views: { id: ViewId; label: string }[];
-  /** the view shown on the store grid */
-  hero: ViewId;
+  views: View[];
   blurb: string;
   description: string[];
   specs: [string, string][];
-  figs: string[];
   printFile: { key: PrintKey; scale: number; label: string };
 };
 
 const APPAREL = ['XS', 'S', 'M', 'L', 'XL', 'XXL'];
 const ONE = ['One size'];
+const B = '/brand/supply/blanks';
+
+const TEE_BACK = { src: `${B}/tee-back.jpg`, w: 1500, h: 1488 };
+const TEE_FRONT = { src: `${B}/tee-front.jpg`, w: 1500, h: 1488 };
+const HOODIE = { src: `${B}/hoodie-front.jpg`, w: 1100, h: 1467 };
+const CAP = { src: `${B}/cap.jpg`, w: 1400, h: 1400 };
+const LAPTOP = { src: `${B}/laptop.jpg`, w: 2000, h: 1333 };
+const NOTEBOOK = { src: `${B}/notebook.jpg`, w: 2000, h: 1333 };
+
+/** A rectangle quad: x, y, width, height. */
+const rect = (x: number, y: number, w: number, h: number): Placement['quad'] => [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+
+const backPrint = (print: PrintKey, ratio = 1.25): Placement => ({ print, mode: 'ink', quad: rect(472, 262, 540, 540 * ratio) });
+const chestMark: Placement = { print: 'chest-mark', mode: 'ink', quad: rect(800, 330, 250, 125) };
+
+// paper is near-neutral and bright; the pencil is warm wood or graphite
+const paper = (r: number, g: number, b: number) => {
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+  return mx - mn < 34 && (r + g + b) / 3 > 140 ? 1 : 0;
+};
 
 export const PRODUCTS: Product[] = [
   {
-    slug: 'specimen-78-hoodie',
-    name: 'Specimen 78 Hoodie',
+    slug: 'compute-unit-hoodie',
+    name: 'Compute Unit Hoodie',
     price: 110,
     kind: 'hoodie',
     colorway: 'Washed Black',
-    cotton: '#2c2c2e',
     sizes: APPAREL,
-    views: [{ id: 'back', label: 'Back' }, { id: 'front', label: 'Front' }, { id: 'print', label: 'Print artwork' }, { id: 'detail', label: 'Hood detail' }],
-    hero: 'back',
-    blurb: 'A research collage of the element we are named after.',
+    views: [
+      { id: 'front', label: 'Front', photo: { ...HOODIE, placements: [{ print: 'pcu-blueprint', mode: 'ink', quad: rect(370, 520, 360, 450) }] } },
+      { id: 'detail', label: 'Print detail', detail: { of: 'front', cx: 0.5, cy: 0.5, zoom: 2.4 } },
+      { id: 'print', label: 'Print file', flat: 'pcu-blueprint', bg: '#26262a' },
+    ],
+    blurb: 'The machine every agent gets, drawn to scale.',
     description: [
-      'The back is a lab notebook pasted onto cotton: eleven seeded plates from the Platinum image system, a lifecycle grammar, a host-to-process tree and a few lines of field notes on what a crystal has to do with a fleet.',
-      'Up the hood runs the structure factor of a face-centred cubic lattice, the reason platinum packs as tightly as it does. The green patch carries element 78.',
+      'A blueprint of the Platinum compute unit, plotted across the chest the way it would sit in a drawing set: isometric, dimensioned, with a title block that reads like the product does.',
+      'Boots in 400 ms. Isolated by a microVM. Billed by the second. Solar wings optional.',
     ],
     specs: [
-      ['Body', '480 gsm heavyweight brushed-back fleece'],
+      ['Body', '450 gsm brushed-back fleece, 100% cotton'],
       ['Wash', 'Garment-dyed, stone-washed black'],
-      ['Print', 'Back + sleeve: DTG on pretreated cotton. Hood: water-based screen, ember red'],
-      ['Patch', 'Printed twill, edge-stitched'],
-      ['Fit', 'Boxy, dropped shoulder. Size down for regular'],
+      ['Print', 'Chest: water-based screen print, platinum white + one violet spot'],
+      ['Fit', 'Boxy, dropped shoulder'],
     ],
-    figs: ['fig. 1 Dither, seed 31, cobalt', 'fig. 2 Lattice, seed 7, violet', 'fig. 3–7 Lattice, Streaks, Contour, Circuit, Globe', 'Sleeve: Ridges, Lattice, Globe'],
-    printFile: { key: 'hoodie-back', scale: 3.6, label: 'Back print, PNG 3600 × 4500' },
+    printFile: { key: 'pcu-blueprint', scale: 3.6, label: 'Chest print, PNG 3600 × 4500' },
   },
   {
-    slug: 'isolation-stack-tee',
-    name: 'The Isolation Stack Tee',
+    slug: 'sandbox-program-tee',
+    name: 'Sandbox Program Tee',
     price: 48,
     kind: 'tee',
     colorway: 'Faded Black',
-    cotton: '#2a2a2b',
     sizes: APPAREL,
-    views: [{ id: 'back', label: 'Back' }, { id: 'front', label: 'Front' }, { id: 'print', label: 'Print artwork' }, { id: 'detail', label: 'Detail' }],
-    hero: 'back',
-    blurb: 'Eight layers between an agent and the metal.',
+    views: [
+      { id: 'back', label: 'Back', photo: { ...TEE_BACK, placements: [backPrint('patch-back', 1.1)] } },
+      { id: 'front', label: 'Front', photo: { ...TEE_FRONT, placements: [{ print: 'patch-chest', mode: 'embroidery', quad: rect(865, 318, 150, 150) }] } },
+      { id: 'detail', label: 'Patch detail', detail: { of: 'front', cx: 0.627, cy: 0.264, zoom: 4.5 } },
+      { id: 'print', label: 'Print file', flat: 'patch-back', bg: '#26262a' },
+    ],
+    blurb: 'A mission patch for everyone who ships agents.',
     description: [
-      'A diagram of everything a sandbox stands on, from the kernel to the human who asked for it. The planet in the middle is a point cloud; its green shell is every sandbox in flight.',
-      'Each of the eight layers below is a seeded plate, numbered like figures in a paper.',
+      'Mission PT-01: the rocket on its tower, an orbit ring with one sandbox riding it, and the program name around the rim. Embroidered small on the chest, printed large across the back.',
+      'Every agent gets its own computer. This is the patch for the crew that hands them out.',
     ],
     specs: [
       ['Body', '260 gsm heavyweight jersey, 100% cotton'],
       ['Wash', 'Pigment-dyed, enzyme-washed'],
-      ['Print', 'Back: DTG. Front: small mark, screen printed'],
+      ['Front', 'Embroidered patch, 3 in, merrowed edge'],
+      ['Back', 'Water-based screen print'],
       ['Fit', 'Oversized, dropped shoulder'],
     ],
-    figs: ['Globe, seed 41, phosphor (keyed)', 'fig.1–8 Contour, Lattice, Circuit, Streaks, Boot, Ridges, Dither, Globe'],
-    printFile: { key: 'stack-back', scale: 3.6, label: 'Back print, PNG 3600 × 5220' },
+    printFile: { key: 'patch-back', scale: 3.6, label: 'Back print, PNG 3600 × 3960' },
   },
   {
-    slug: 'lattice-tee',
-    name: 'Lattice Tee',
+    slug: 'scale-tee',
+    name: 'Scale Tee',
     price: 48,
     kind: 'tee',
     colorway: 'Faded Black',
-    cotton: '#29292b',
     sizes: APPAREL,
-    views: [{ id: 'back', label: 'Back' }, { id: 'front', label: 'Front' }, { id: 'print', label: 'Print artwork' }, { id: 'detail', label: 'Detail' }],
-    hero: 'back',
-    blurb: 'Four unit cells on a side. Three of them are running.',
+    views: [
+      { id: 'back', label: 'Back', photo: { ...TEE_BACK, placements: [backPrint('scale-back')] } },
+      { id: 'front', label: 'Front', photo: { ...TEE_FRONT, placements: [chestMark] } },
+      { id: 'detail', label: 'Print detail', detail: { of: 'back', cx: 0.5, cy: 0.42, zoom: 2.6 } },
+      { id: 'print', label: 'Print file', flat: 'scale-back', bg: '#26262a' },
+    ],
+    blurb: 'From orbit to the Planck length. Isolated at every step.',
     description: [
-      'The crystal of platinum, drawn as a point cloud: corners, face centres and the bonds between them. Three cells are lit violet. In the Platinum image system a lit cell is a running sandbox.',
-      'On the chest, the face-centred square: the mark, with its centre atom knocked out.',
+      'The scroll on platinum.dev, printed. A readout ladder that starts at the compute unit, one metre across, and zooms through the platinum lattice, its face-centred unit cell, a nucleus of quarks, and down to Planck foam.',
+      'Every station is a line drawing; every number is set in our readout face.',
     ],
     specs: [
       ['Body', '260 gsm heavyweight jersey, 100% cotton'],
       ['Wash', 'Pigment-dyed, enzyme-washed'],
-      ['Print', 'Back: DTG. Chest: screen printed, 1 colour'],
+      ['Print', 'Back: water-based screen. Front: small mark'],
       ['Fit', 'Oversized, dropped shoulder'],
     ],
-    figs: ['FIG. 01 Lattice, seed 78, violet (keyed)'],
-    printFile: { key: 'lattice-back', scale: 3.6, label: 'Back print, PNG 3600 × 4680' },
+    printFile: { key: 'scale-back', scale: 3.6, label: 'Back print, PNG 3600 × 4500' },
   },
   {
-    slug: 'cold-start-tee',
-    name: 'Cold Start Tee',
+    slug: 'swarm-tee',
+    name: 'Swarm Tee',
     price: 48,
     kind: 'tee',
     colorway: 'Faded Black',
-    cotton: '#2b2b2c',
     sizes: APPAREL,
-    views: [{ id: 'back', label: 'Back' }, { id: 'front', label: 'Front' }, { id: 'print', label: 'Print artwork' }, { id: 'detail', label: 'Detail' }],
-    hero: 'back',
-    blurb: 'A field of cells, booting in waves.',
+    views: [
+      { id: 'back', label: 'Back', photo: { ...TEE_BACK, placements: [backPrint('swarm-back')] } },
+      { id: 'front', label: 'Front', photo: { ...TEE_FRONT, placements: [chestMark] } },
+      { id: 'detail', label: 'Print detail', detail: { of: 'back', cx: 0.5, cy: 0.4, zoom: 2.4 } },
+      { id: 'print', label: 'Print file', flat: 'swarm-back', bg: '#26262a' },
+    ],
+    blurb: 'Ten thousand agents. Ten thousand boxes.',
     description: [
-      'The boot plate: every square is a sandbox, every wave a batch of cold starts. The green ones are already running.',
-      'Underneath, the number. Set in Michroma, the wordmark face.',
+      'An agent swarm in orbit: three shells of sandboxes around a planet, every one its own computer, none of them touching. A few run hot in violet.',
+      'One agent, one box. That is the whole product, on a shirt.',
     ],
     specs: [
       ['Body', '260 gsm heavyweight jersey, 100% cotton'],
       ['Wash', 'Pigment-dyed, enzyme-washed'],
-      ['Print', 'Back: DTG with phosphor-green spot. Chest: screen printed'],
+      ['Print', 'Back: water-based screen. Front: small mark'],
       ['Fit', 'Oversized, dropped shoulder'],
     ],
-    figs: ['FIG. 08 Boot, seed 400, phosphor (keyed)'],
-    printFile: { key: 'cold-back', scale: 3.6, label: 'Back print, PNG 3600 × 4500' },
+    printFile: { key: 'swarm-back', scale: 3.6, label: 'Back print, PNG 3600 × 4500' },
   },
   {
-    slug: 'cap',
+    slug: 'platinum-cap',
     name: 'PLATINUM Cap',
-    price: 36,
+    price: 38,
     kind: 'cap',
-    colorway: 'Black / Platinum thread',
-    cotton: '#1d1d1f',
+    colorway: 'Black',
     sizes: ONE,
-    views: [{ id: 'front', label: 'Front' }, { id: 'side', label: 'Side' }, { id: 'detail', label: 'Embroidery' }],
-    hero: 'front',
-    blurb: 'The wordmark, in thread.',
+    views: [
+      { id: 'front', label: 'Three-quarter', photo: { ...CAP, placements: [{ print: 'cap-front', mode: 'embroidery', quad: [[430, 600], [860, 618], [858, 700], [430, 690]], bow: -0.35, displace: 0.004 }] } },
+      { id: 'detail', label: 'Embroidery', detail: { of: 'front', cx: 0.46, cy: 0.46, zoom: 3 } },
+      { id: 'print', label: 'Embroidery file', flat: 'cap-front', bg: '#26262a' },
+    ],
+    blurb: 'The drawn wordmark, in thread.',
     description: [
-      'An unstructured six-panel cap with the PLATINUM wordmark embroidered across the front in platinum-grey thread, and the face-centred square on the left side.',
+      'Six-panel, unstructured, low crown. The PLATINUM wordmark stitched across the front in platinum-grey thread; the A carries the atom, as it does everywhere.',
     ],
     specs: [
-      ['Body', 'Washed cotton twill, unstructured six-panel'],
-      ['Embroidery', 'Front: Michroma wordmark, 3D flat stitch. Side: mark'],
-      ['Closure', 'Brass-buckle strap, adjustable'],
+      ['Body', 'Washed cotton twill'],
+      ['Front', 'Flat embroidery, platinum grey'],
+      ['Back', 'Brass slide buckle'],
     ],
-    figs: ['Wordmark: Michroma, tracked +160'],
-    printFile: { key: 'chest-mark', scale: 6, label: 'Side mark, PNG 2400 × 1200' },
+    printFile: { key: 'cap-front', scale: 3, label: 'Embroidery art, PNG 3000 × 780' },
   },
   {
-    slug: 'unit-cell-notebook',
-    name: 'The Unit Cell — Field Notebook',
-    price: 24,
-    kind: 'notebook',
-    colorway: 'Paper white',
-    cotton: '#fafaf8',
-    sizes: ONE,
-    views: [{ id: 'front', label: 'Cover' }, { id: 'spread', label: 'Inside' }, { id: 'print', label: 'Cover artwork' }],
-    hero: 'front',
-    blurb: 'For the next thing you draw before you build it.',
-    description: [
-      'A 160-page A5 notebook with a 5 mm dot grid, set in Instrument Serif. The cover drawing is one unit cell of platinum: eight corner atoms and six face centres.',
-    ],
-    specs: [
-      ['Format', 'A5, 160 pages, lay-flat binding'],
-      ['Paper', '100 gsm off-white, 5 mm dot grid'],
-      ['Cover', '350 gsm uncoated, one-colour letterpress'],
-    ],
-    figs: ['Cover: isometric FCC unit cell, hand-set'],
-    printFile: { key: 'notebook-cover', scale: 3, label: 'Cover artwork, PNG 3000 × 4200' },
-  },
-  {
-    slug: 'plate-stickers',
-    name: 'Plate Stickers',
+    slug: 'mission-stickers',
+    name: 'Mission Stickers',
     price: 12,
     kind: 'stickers',
-    colorway: 'Sheet 01',
-    cotton: '#f7f7f5',
+    colorway: 'Seven die-cut vinyl',
     sizes: ONE,
-    views: [{ id: 'front', label: 'Sheet' }, { id: 'detail', label: 'Detail' }],
-    hero: 'front',
-    blurb: 'All eight plates, and the mark, for your laptop lid.',
+    views: [
+      { id: 'laptop', label: 'On a lid', photo: { ...LAPTOP, placements: [{ print: 'laptop-stickers', mode: 'sticker', quad: [[470, 300], [1490, 292], [1610, 1225], [610, 1100]], displace: 0 }] } },
+      { id: 'sheet', label: 'The set', flat: 'sticker-sheet', bg: '#e9e9e6' },
+    ],
+    blurb: 'The program, peeled and stuck.',
     description: [
-      'Twelve kiss-cut vinyl stickers: the eight seeded plates of the Platinum image system, the mark in ink and in paper, the element tile, and the wordmark.',
+      'Seven die-cut vinyl stickers: the mission patch, the mark, the rocket on its tower, the compute unit, 400 ms, `pt sandbox create`, and Isolation, by design.',
     ],
     specs: [
-      ['Material', 'Matte vinyl, kiss-cut on one sheet'],
-      ['Size', '6 × 6 cm plates, 9 × 3 cm wordmark'],
+      ['Material', 'Matte vinyl, white die-cut border'],
+      ['Sizes', '2 in to 4 in'],
     ],
-    figs: ['FIG. 01–08 at their default seeds'],
-    printFile: { key: 'sticker-sheet', scale: 3, label: 'Sheet, PNG 3600 × 4800' },
+    printFile: { key: 'sticker-sheet', scale: 3, label: 'Sheet, PNG 3000 × 3300' },
+  },
+  {
+    slug: 'flight-log',
+    name: 'Flight Log',
+    price: 24,
+    kind: 'notebook',
+    colorway: 'Ink cover, dot grid',
+    sizes: ONE,
+    views: [
+      { id: 'inside', label: 'Inside', photo: { ...NOTEBOOK, placements: [{ print: 'log-page', mode: 'paper', quad: [[640, 190], [1530, 150], [1640, 640], [930, 800]], displace: 0, surface: paper }] } },
+      { id: 'cover', label: 'Cover', flat: 'notebook-cover', bg: '#e9e9e6' },
+    ],
+    blurb: 'Every launch, logged by hand.',
+    description: [
+      'An A5 notebook for the people who run the fleet. The cover carries the launch tower; every page carries a dot grid, and the first one a pre-flight checklist.',
+    ],
+    specs: [
+      ['Format', 'A5, 160 pages, dot grid'],
+      ['Cover', 'Black board, platinum foil'],
+    ],
+    printFile: { key: 'notebook-cover', scale: 3, label: 'Cover, PNG 3000 × 4200' },
   },
 ];
 
-export const bySlug = (s: string) => PRODUCTS.find((p) => p.slug === s);
+export function bySlug(slug: string) {
+  return PRODUCTS.find((p) => p.slug === slug);
+}
 
 export const usd = (n: number) => `$${n.toFixed(2)}`;

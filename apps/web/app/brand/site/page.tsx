@@ -1,13 +1,19 @@
-// /brand/site — the Prime-inspired homepage concept (work in progress). Page
-// grammar (indexed tabs, hairline cells, FIG. plates, banner + visual per
-// product) carried into Platinum, with only Platinum's own facts: no
-// customer logos, investors or quotes we do not have.
+// /brand/site — the homepage concept, v3. The live landing's own skeleton
+// (split pane, the scale journey on the left, a README-style document on the
+// right with its underline tabs) carrying the v2 brand: the drawn wordmark,
+// Doto readouts, viewfinder plates, and copy about only what we sell —
+// sandboxes, agent swarms on them, volumes and inference.
 
 import type { Metadata } from 'next';
-import Plate from '../_kit/plate';
-import { ConceptBar, Header, Footer } from './_parts/chrome';
-import { BootFig, LifecycleFig, ForkFig, EgressFig, VolumeFig } from './_parts/diagrams';
-import { PostCard } from './_parts/post-card';
+import '../../_landing/landing.css';
+import InstallCode from '../../_landing/install-code';
+import Economics from '../../_landing/economics';
+import { highlight } from '../../_landing/highlight';
+import { SNIPPETS, type Tab } from '../../_landing/snippets';
+import LeftPane from './_parts/left-pane';
+import SitePane from './_parts/site-pane';
+import Viewfinder from './_parts/viewfinder';
+import { ForkFig, EgressFig, VolumeFig } from './_parts/diagrams';
 import { POSTS } from './_parts/posts';
 import './site.css';
 
@@ -17,240 +23,204 @@ export const metadata: Metadata = {
   robots: { index: false },
 };
 
-const SPECS = [
-  { v: '400 ms', k: 'Cold start, create to running', c: 'Docs' },
-  { v: '1 s', k: 'Billed by the second', c: 'Pricing' },
-  { v: 'Pause ⇄ Resume', k: 'Stop at any time, pick up where it was', c: 'Docs' },
-  { v: 'Snapshot → Fork', k: 'One state, hundreds of identical runs', c: 'Docs' },
-  { v: 'Egress', k: 'Allowlists; secrets reach only their host', c: 'Docs' },
-  { v: 'Codex · Claude Code', k: 'Any agent harness runs as-is', c: 'Agents' },
-  { v: 'OpenCode · Pi', k: 'Bring the harness, keep the box', c: 'Agents' },
-  { v: 'Any image', k: 'Templates from an image or a Dockerfile', c: 'Docs' },
-  { v: 'TS · Python', k: 'SDKs, plus the pt CLI', c: 'SDK' },
-  { v: 'Ports → URLs', k: 'Expose a port, share the URL', c: 'Docs' },
+const PAD = 'px-6 sm:px-10 lg:px-14';
+
+const SANDBOX = [
+  { k: 'Boot', v: 'A fresh microVM from any template, running in 400 ms.', c: 'pt sandbox create -t pt-base' },
+  { k: 'Stop & resume', v: 'Stop it at any time and resume it exactly where it was. Compute billing stops with it.', c: 'pt sandbox stop <id>' },
+  { k: 'Snapshot & fork', v: 'Point-in-time snapshots. Fork a running sandbox into a new one.', c: 'pt sandbox fork <id>' },
+  { k: 'Egress', v: 'Allow or deny outbound traffic by host or CIDR, per sandbox.', c: 'pt sandbox egress <id> --mode allow' },
+  { k: 'Secrets', v: 'A credential the sandbox can spend but never holds. The value is written at the boundary.', c: 'pt sandbox create --secret <name>' },
+  { k: 'Preview URLs', v: 'Expose a port and share it. Signed unless you make it public.', c: 'pt sandbox expose <id> 8080' },
 ];
 
-const FEATURES = [
-  {
-    n: '01', h: 'Boot', fig: 'FIG. 1', Art: BootFig,
-    p: 'A full microVM, not a container: its own kernel, its own disk, running in 400 ms.',
-    pts: ['Hardware isolation per sandbox', 'Templates from any image or Dockerfile', 'CPU, RAM and disk sized per sandbox'],
-    cta: 'Create a sandbox',
-  },
-  {
-    n: '02', h: 'Pause & resume', fig: 'FIG. 2', Art: LifecycleFig,
-    p: 'Stop a sandbox when the agent thinks. Resume it when it acts. Pay only while it runs.',
-    pts: ['Pause, resume, stop, start, archive', 'Per-second billing for running time', 'Exposed ports wake a paused sandbox'],
-    cta: 'Read the lifecycle',
-  },
-  {
-    n: '03', h: 'Snapshot & fork', fig: 'FIG. 3', Art: ForkFig,
-    p: 'Freeze one state and fork it into identical parallel runs for evals and search.',
-    pts: ['Point-in-time disk snapshots', 'Fork a running sandbox', 'Clone or restore from any snapshot'],
-    cta: 'Fork a sandbox',
-  },
-  {
-    n: '04', h: 'Egress control', fig: 'FIG. 4', Art: EgressFig,
-    p: 'Decide what a sandbox can reach. Bind a secret and only its exact HTTPS host ever sees it.',
-    pts: ['Allowlists by host, CIDR or wildcard', 'Secrets bound per sandbox', 'Signed preview URLs per port'],
-    cta: 'Lock down egress',
-  },
+const DAY = [
+  { t: '0 ms', s: 'create' },
+  { t: '400 ms', s: 'running', on: true },
+  { t: 'stop', s: 'disk only' },
+  { t: 'resume', s: 'where it was', on: true },
+  { t: '× 100', s: 'forked' },
 ];
 
-export default function SiteConcept() {
-  const featured = POSTS.find((p) => p.slug === 'egress-ca')!;
-  const list = POSTS.filter((p) => ['ram-overcommit', 'first-cell-headroom', 'eval-v7'].includes(p.slug));
-  const latest = POSTS.slice(0, 3);
+const HARNESSES = ['Codex', 'Claude Code', 'OpenCode', 'Pi', 'your own'];
+
+export default async function HomeConcept() {
+  const codeHtml = Object.fromEntries(
+    await Promise.all((Object.keys(SNIPPETS) as Tab[]).map(async (t) => [t, await highlight(SNIPPETS[t].code, SNIPPETS[t].lang)])),
+  ) as Record<Tab, string>;
+
   return (
-    <div className="bb">
-      <ConceptBar />
-      <Header />
+    <div className="landing-root pt-site" style={{ display: 'flex', height: '100vh', overflow: 'hidden' }}>
+      <LeftPane />
+      <SitePane>
+        {/* ── README ─────────────────────────────────────────────────── */}
+        <section id="readme" className={`${PAD} py-16`} style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">README</span><span className="pt-concept">Concept · not live</span></div>
+          <h1 className="pt-hero-h1" style={{ color: 'var(--pt-100)', marginBottom: 20 }}>The sandbox cloud for AI agents.</h1>
+          <p className="pt-lede">
+            Small, powerful computers for AI agents. Each one is its own microVM with its own kernel. They <strong>boot in 400 ms</strong>,
+            stop and resume <strong>at any time</strong>, and bill by the second.
+          </p>
+          <div className="pt-readouts">
+            <div><div className="doto">400 ms</div><div className="k">Cold start</div></div>
+            <div><div className="doto">1 s</div><div className="k">Billing granularity</div></div>
+            <div><div className="doto">$10</div><div className="k">Free credit</div></div>
+          </div>
+          <div className="pt-frame" style={{ maxWidth: 760 }}><InstallCode html={codeHtml} /></div>
+        </section>
 
-      {/* ── hero ─────────────────────────────────────────────────────── */}
-      <section className="hero">
-        <div className="hero-art"><Plate gen="lattice" seed={78} accent="#8b7bff" t0={6} /></div>
-        <div className="hero-fade" />
-        <div className="wrap hero-in">
-          <div className="hero-row">
-            <div style={{ maxWidth: 600 }}>
-              <div className="label">The sandbox cloud for agents</div>
-              <h1 className="h-display">Isolation, <span className="serif" style={{ fontSize: '1.08em', letterSpacing: '-0.01em' }}>by design.</span></h1>
-              <p className="lede" style={{ margin: 0 }}>
-                Small, powerful computers for AI agents. MicroVMs that boot in 400 ms, pause and resume at any time, and bill by the second.
+        {/* ── SANDBOXES ──────────────────────────────────────────────── */}
+        <section id="sandboxes" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">Sandboxes</span><span className="pt-band-meta">Cloud Hypervisor microVMs</span></div>
+          <h2 className="pt-h2">Small computers, <span className="dim">sealed at the boundary.</span></h2>
+          <p className="pt-lede">Give every agent its own machine. Nothing it runs can reach the host or the next sandbox, and its network reaches only what you allow.</p>
+          <Viewfinder g="rocket" seed={78} tag={<>Launch · <b>400 ms to running</b></>} label="template · pt-base" style={{ aspectRatio: '16 / 8', marginBottom: 28 }} />
+          <div className="pt-rail" aria-label="A sandbox's day">
+            {DAY.map((d) => (
+              <div key={d.s} className={d.on ? 'on' : ''}><div className="doto">{d.t}</div><div className="st">{d.on ? <b>{d.s}</b> : d.s}</div></div>
+            ))}
+          </div>
+          <div className="pt-specs">
+            {SANDBOX.map((s) => (
+              <div key={s.k} className="pt-spec">
+                <div className="pt-spec-k">{s.k}</div>
+                <div className="pt-spec-v">{s.v}</div>
+                <div className="pt-spec-c">$ {s.c}</div>
+              </div>
+            ))}
+          </div>
+
+          {/* agent swarms live on sandboxes, so they sit in this section */}
+          <div className="pt-sub"><span className="pt-label">Agent swarms</span></div>
+          <h3 className="pt-h2" style={{ fontSize: 'clamp(22px, 2.1vw, 28px)' }}>One snapshot. <span className="dim">A hundred agents.</span></h3>
+          <p className="pt-lede">
+            Get one sandbox exactly right, then fork it. Every copy starts from the same disk, so a swarm of agents runs in
+            parallel from identical state, and a failed run is just one box you throw away.
+          </p>
+          <div className="pt-two" style={{ marginBottom: 20 }}>
+            <Viewfinder g="swarm" seed={100} tag={<>Fleet · <b>100 forks</b></>} label="one sandbox per agent" style={{ minHeight: 300 }} />
+            <div style={{ padding: '22px 22px 18px', display: 'flex', flexDirection: 'column', gap: 18 }}>
+              <div style={{ height: 190, ['--pt-violet' as string]: '#8b7bff' }}><ForkFig /></div>
+              <div className="pt-label">Any harness</div>
+              <div className="pt-chips">{HARNESSES.map((h) => <span key={h} className="pt-chip">{h}</span>)}</div>
+            </div>
+          </div>
+          <div className="pt-term">
+            <div className="pt-term-h"><span>fork.sh</span><span>bash</span></div>
+            <pre>
+              <span className="p">$</span> BASE=$(pt sandbox create -t pt-base -q){'\n'}
+              <span className="p">$</span> pt sandbox exec $BASE <span className="s">&apos;git clone … &amp;&amp; npm ci&apos;</span>{'\n'}
+              <span className="p">$</span> <span className="m">for</span> i <span className="m">in</span> $(seq 100); <span className="m">do</span> pt sandbox fork $BASE -q &amp; <span className="m">done</span>
+            </pre>
+          </div>
+
+          <div className="pt-sub"><span className="pt-label">Egress</span></div>
+          <div className="pt-two">
+            <div style={{ padding: 22, height: 260 }}><EgressFig /></div>
+            <div style={{ padding: '24px 24px', display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: 12 }}>
+              <div className="pt-spec-k">Open only what you name.</div>
+              <p className="pt-spec-v" style={{ margin: 0 }}>
+                Set an allowlist and an agent reaches those hosts and nothing else. Bind a secret and only its exact HTTPS host ever sees
+                it, written into the request at the boundary, never into the sandbox.
               </p>
-              <div style={{ display: 'flex', gap: 4, marginTop: 28 }}>
-                <a href="/dashboard" className="btn btn-solid">Start building <span className="chev">›</span></a>
-                <a href="/contact" className="btn btn-ghost">Book a call</a>
-              </div>
-              <div className="code" style={{ marginTop: 22 }}><span className="p">$</span> npm i -g @platinum-dev/cli</div>
             </div>
-            <dl className="specimen" style={{ margin: 0 }}>
-              <dt>Element</dt><dd>Pt · 78</dd>
-              <dt>Atomic mass</dt><dd>195.084 u</dd>
-              <dt>Structure</dt><dd>FCC</dd>
-              <dt>Lattice</dt><dd>a = 3.92 Å</dd>
-              <dt style={{ color: 'var(--accent)' }}>Lit cells</dt><dd style={{ color: 'var(--accent)' }}>running</dd>
-            </dl>
           </div>
-        </div>
-      </section>
+        </section>
 
-      <div className="wrap">
-        {/* ── spec wall ──────────────────────────────────────────────── */}
-        <div className="cells spec-wall" style={{ marginTop: 40 }}>
-          {SPECS.map((s) => (
-            <a key={s.v} href="/docs" className="spec">
-              <span className="corner">{s.c} ↗</span>
-              <span className="v">{s.v}</span>
-              <span className="k">{s.k}</span>
-            </a>
-          ))}
-        </div>
+        {/* ── VOLUMES ────────────────────────────────────────────────── */}
+        <section id="volumes" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">Volumes</span><span className="pt-band-meta">Versioned disks</span></div>
+          <h2 className="pt-h2">A filesystem <span className="dim">that outlives the sandbox.</span></h2>
+          <p className="pt-lede">Mount the same volume into any sandbox. Commit what it changed, pull what everyone else did. Read and write it with no sandbox running at all.</p>
+          <div className="pt-two" style={{ marginBottom: 20 }}>
+            <div style={{ padding: 22, height: 250 }}><VolumeFig /></div>
+            <Viewfinder g="contour" seed={1268} tag={<>Volume · <b>data</b></>} label="commit · pull · per file" style={{ minHeight: 250 }} animate={false} />
+          </div>
+          <div className="pt-cells">
+            <div><h4>Mount anywhere</h4><p>Attach at create. Every sandbox that mounts it sees the same files.</p><code><b>$</b> pt sandbox create -v data:/data</code></div>
+            <div><h4>Commit and pull</h4><p>Last writer wins, per file. History you can tag, fork and restore.</p><code><b>$</b> pt vol log data</code></div>
+            <div><h4>No sandbox required</h4><p>Copy files in and out straight from the API, with nothing running.</p><code><b>$</b> pt vol cp -r ./ds data:/</code></div>
+          </div>
+        </section>
 
-        {/* ── sandboxes ──────────────────────────────────────────────── */}
-        <section id="sandboxes" style={{ scrollMarginTop: 80 }}>
-          <div className="banner">
-            <div className="banner-head">
-              <h2 className="h-display">Sandboxes. <span className="soft">MicroVMs that boot in 400 ms, for every agent you run.</span></h2>
-              <div style={{ display: 'flex', gap: 4 }}>
-                <a href="/dashboard" className="btn btn-solid">Start building <span className="chev">›</span></a>
-                <a href="/docs" className="btn btn-ghost">Read the docs</a>
-              </div>
+        {/* ── INFERENCE ──────────────────────────────────────────────── */}
+        <section id="inference" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">Inference</span><span className="pt-concept">Early access</span></div>
+          <h2 className="pt-h2">Open models, <span className="dim">next to your sandboxes.</span></h2>
+          <p className="pt-lede">One OpenAI-compatible API on the same key and the same bill. <strong>Zero retention</strong>, and the model maker&apos;s standard price at every hour of the day.</p>
+          <div className="pt-two pt-two-wide" style={{ marginBottom: 20 }}>
+            <div className="pt-term" style={{ border: 0 }}>
+              <div className="pt-term-h"><span>agent.ts</span><span>openai sdk</span></div>
+              <pre>
+                <span className="m">import</span> OpenAI <span className="m">from</span> <span className="s">&apos;openai&apos;</span>;{'\n\n'}
+                <span className="m">const</span> ai = <span className="m">new</span> OpenAI({'{'}{'\n'}
+                {'  '}baseURL: <span className="s">&apos;https://api.platinum.dev/v1/inference&apos;</span>,{'\n'}
+                {'  '}apiKey: process.env.PLATINUM_API_KEY,{'\n'}
+                {'}'});{'\n\n'}
+                <span className="m">await</span> ai.chat.completions.create({'{'}{'\n'}
+                {'  '}model: <span className="s">&apos;glm-5.3-flash&apos;</span>,{'\n'}
+                {'  '}messages,{'\n'}
+                {'}'});
+              </pre>
             </div>
-            <div className="banner-art"><Plate gen="streaks" seed={400} accent="#8b7bff" /></div>
+            <Viewfinder g="streaks" seed={1839} tag={<>Inference · <b>streaming</b></>} label="one column per request" style={{ minHeight: 280 }} />
           </div>
-          <div className="cells feat-grid">
-            {FEATURES.map(({ n, h, fig, Art, p, pts, cta }, i) => (
-              <div key={n} className="feat">
-                <span className="fig">{fig}</span>
-                <div className="art"><Art /></div>
-                <div className="body">
-                  <div>
-                    <h3><span className="n">{n}</span>{h}</h3>
-                    <p>{p}</p>
-                  </div>
-                  <ul className="subpts">
-                    {pts.map((t, j) => <li key={t}><span>{i + 1}.{j + 1}</span>{t}</li>)}
-                  </ul>
-                </div>
-                <div className="act"><a href="/docs" className="btn btn-solid">{cta} <span className="chev">›</span></a></div>
+          <div className="pt-models">
+            {[['deepseek-v4.1-flash', '0.30', '1.20'], ['glm-5.3-flash', '0.15', '0.50']].map(([id, i, o]) => (
+              <div key={id} className="pt-model">
+                <span className="id">{id}</span>
+                <span className="doto">${i}<small>in / 1M</small></span>
+                <span className="doto">${o}<small>out / 1M</small></span>
               </div>
             ))}
           </div>
         </section>
 
-        {/* ── volumes ────────────────────────────────────────────────── */}
-        <section id="volumes" style={{ scrollMarginTop: 80, ['--accent' as string]: '#3d6bff' }}>
-          <div className="banner banner-side">
-            <div className="banner-head">
-              <h2 className="h-display">Volumes. <span className="soft">One filesystem, mounted into any sandbox, kept when the sandbox is gone.</span></h2>
-              <div style={{ display: 'flex', gap: 4 }}>
-                <a href="/docs" className="btn btn-solid">Create a volume <span className="chev">›</span></a>
-              </div>
-              <div style={{ height: 200, marginTop: 28, maxWidth: 460 }}><VolumeFig /></div>
-            </div>
-            <div className="banner-art"><Plate gen="contour" seed={1268} accent="#3d6bff" /></div>
-          </div>
-          <div className="cells tri">
-            <div>
-              <h4>Mount anywhere</h4>
-              <p>Attach a volume at create time. Every sandbox that mounts it sees the same files.</p>
-              <pre><span style={{ color: 'var(--phosphor)' }}>$</span> pt sandbox create -v data:/data</pre>
-            </div>
-            <div>
-              <h4>Commit and pull</h4>
-              <p>Commit a sandbox&apos;s changes, pull everyone else&apos;s. The last writer wins, file by file.</p>
-              <pre><span style={{ color: 'var(--phosphor)' }}>$</span> pt vol create data</pre>
-            </div>
-            <div>
-              <h4>No sandbox required</h4>
-              <p>Read and write a volume&apos;s files straight from the API, with nothing running.</p>
-              <pre><span style={{ color: 'var(--phosphor)' }}>$</span> pt vol info data</pre>
-            </div>
-          </div>
+        {/* ── PRICING (the live calculator) ─────────────────────────── */}
+        <section id="pricing" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">Pricing</span></div>
+          <h2 className="pt-h2" style={{ marginBottom: 40 }}>Same sandboxes. <span className="pt-metal">Lower bill.</span></h2>
+          <Economics />
         </section>
 
-        {/* ── inference ──────────────────────────────────────────────── */}
-        <section id="inference" style={{ scrollMarginTop: 80, ['--accent' as string]: '#4dff9a' }}>
-          <div className="banner">
-            <div className="banner-art" style={{ position: 'absolute', inset: 0, height: 'auto', margin: 0 }}>
-              <Plate gen="dither" seed={1839} accent="#4dff9a" />
-            </div>
-            <div className="inf-veil" />
-            <div className="banner-head" style={{ padding: '30px 24px 34px', minHeight: 260 }}>
-              <span className="tag tag-accent">Early access</span>
-              <h2 className="h-display" style={{ marginTop: 16 }}>Inference. <span className="soft">Open models through one OpenAI-compatible API, next to your sandboxes.</span></h2>
-              <div style={{ display: 'flex', gap: 4 }}>
-                <a href="/dashboard" className="btn btn-solid">Try the API <span className="chev">›</span></a>
-                <a href="/contact" className="btn btn-ghost">Book a call</a>
-              </div>
-            </div>
-          </div>
-          <div className="cells tri">
-            <div><h4>One API</h4><p>Point any OpenAI SDK at Platinum. Streaming, tools and reasoning efforts per model.</p></div>
-            <div><h4>Zero retention</h4><p>Named models run with no data retention and no data collection.</p></div>
-            <div><h4>One price per model</h4><p>A fixed per-token price per model, every hour of the day, on one bill with your sandboxes.</p></div>
-          </div>
-        </section>
-
-        {/* ── research ───────────────────────────────────────────────── */}
-        <section id="research" style={{ scrollMarginTop: 80 }}>
-          <div className="banner" style={{ borderBottom: 0 }}>
-            <div className="banner-head" style={{ paddingBottom: 26 }}>
-              <h2 className="h-display">Research. <span className="soft">Notes from running a sandbox cloud in production.</span></h2>
-              <a href="/brand/site/blog" className="btn btn-solid">Discover <span className="chev">›</span></a>
-            </div>
-          </div>
-          <div className="cells research">
-            <a href={`/brand/site/blog#${featured.slug}`} className="feature-cover" style={{ ['--accent' as string]: featured.accent }}>
-              <div className="plate"><Plate gen={featured.gen} seed={featured.seed} accent={featured.accent} cover={{ title: featured.cover, sub: featured.sub }} /></div>
-              <div className="txt">
-                <span className="tag">Research</span>
-                <div style={{ fontSize: 20, color: 'var(--paper)', marginTop: 14, maxWidth: 520, lineHeight: 1.3 }}>{featured.title}</div>
-                <div className="code" style={{ marginTop: 14, display: 'inline-block', padding: '8px 10px', border: '1px solid var(--hair-2)', background: 'rgba(11,11,13,0.8)' }}>
-                  <span className="p">$</span>{" "}pt sandbox egress &lt;id&gt; --mode allow
-                </div>
-              </div>
-            </a>
-            <div className="rlist">
-              {list.map((p) => (
-                <a key={p.slug} href={`/brand/site/blog#${p.slug}`}>
-                  <div><div className="t">{p.title}</div><div className="d">{p.tag.toLowerCase()} · {p.date.toLowerCase()}</div></div>
-                  <span className="go">›</span>
-                </a>
-              ))}
-              <a href="/brand/site/blog" style={{ display: 'flex', justifyContent: 'center', borderBottom: 0 }}>
-                <span className="navlink">View all posts ›</span>
+        {/* ── LOG ────────────────────────────────────────────────────── */}
+        <section id="log" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">Log</span><a href="/brand/site/blog" className="pt-band-meta" style={{ color: 'var(--pt-400)' }}>All entries →</a></div>
+          <h2 className="pt-h2" style={{ marginBottom: 28 }}>Notes from running it. <span className="dim">Every one a real change.</span></h2>
+          <div className="pt-log">
+            {POSTS.slice(0, 4).map((p) => (
+              <a key={p.slug} href={`/brand/site/blog#${p.slug}`} className="pt-entry">
+                <div className="date"><span className="doto">{p.day}</span><span>{p.month} 2026</span></div>
+                <div style={{ minWidth: 0 }}><div className="tag">{p.tag}</div><div className="title">{p.title}</div></div>
+                <Viewfinder g={p.g} seed={p.seed} accent={p.accent} animate={false} label={p.from} />
               </a>
-            </div>
-          </div>
-
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '64px 0 18px' }}>
-            <h3 className="h-display" style={{ margin: 0, fontSize: 22 }}>Latest research.</h3>
-            <a href="/brand/site/blog" className="btn btn-solid">See all <span className="chev">›</span></a>
-          </div>
-          <div className="cells latest">
-            {latest.map((p) => <PostCard key={p.slug} p={p} />)}
+            ))}
           </div>
         </section>
 
-        {/* ── hiring ─────────────────────────────────────────────────── */}
-        <section className="banner banner-side" style={{ marginTop: 120 }}>
-          <div className="banner-head" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
-            <span className="label">We&apos;re hiring</span>
-            <div>
-              <h2 className="h-display" style={{ fontSize: 26 }}>Join Platinum</h2>
-              <p className="lede" style={{ fontSize: 14, margin: '0 0 22px' }}>
-                Kernel, storage, networking and product engineers who want to build the computers agents run on. Remote or in person.
-              </p>
-              <a href="/contact" className="btn btn-solid">Join us <span className="chev">›</span></a>
-            </div>
+        {/* ── GET STARTED ───────────────────────────────────────────── */}
+        <section id="start" className={`${PAD} py-20 pt-frame-t`} style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">Get started</span></div>
+          <h2 className="pt-h2" style={{ marginBottom: 40 }}>Start building.</h2>
+          <div className="grid sm:grid-cols-3" style={{ maxWidth: 940, borderTop: '1px solid var(--pt-800)', borderLeft: '1px solid var(--pt-800)' }}>
+            {[
+              { k: 'Cloud', t: 'Open the dashboard', href: '/dashboard#login', cta: 'Dashboard' },
+              { k: 'Migrate', t: 'Switch in an afternoon', href: '/docs', cta: 'Read the docs' },
+              { k: 'Enterprise', t: 'Talk to us', href: '/contact', cta: 'Get in touch' },
+            ].map((c) => (
+              <a key={c.k} href={c.href} className="group block p-6 pt-frame-r pt-frame-b" style={{ background: 'var(--pt-950)' }}>
+                <div className="pt-label mb-4" style={{ fontSize: 9.5 }}>{c.k}</div>
+                <div className="text-[15px] mb-6" style={{ color: 'var(--pt-100)' }}>{c.t}</div>
+                <div className="text-[12px] flex items-center gap-1.5" style={{ color: 'var(--pt-300)' }}>{c.cta}<span className="transition-transform group-hover:translate-x-1">→</span></div>
+              </a>
+            ))}
           </div>
-          <div className="banner-art"><Plate gen="circuit" seed={42} accent="#8b7bff" /></div>
+          <div className="pt-foot">
+            <span>© 2026 Kortix · Platinum</span>
+            <span style={{ display: 'flex', gap: 18 }}><a href="/docs">Docs</a><a href="/brand">Brand</a><a href="/brand/supply">Supply</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a></span>
+          </div>
         </section>
-      </div>
-
-      <Footer />
+      </SitePane>
     </div>
   );
 }

@@ -4,17 +4,17 @@
 // narrow screens they fold into a MENU sheet so the bar never wraps.
 
 import { useState } from 'react';
-import { Wordmark } from '../../_kit/mark';
+import { Wordmark } from '../../../_kit/mark';
 
 export const TABS = [
-  { k: 'Sandboxes', ix: '01', href: '/brand/site#sandboxes' },
-  { k: 'Volumes', ix: '02', href: '/brand/site#volumes' },
-  { k: 'Inference', ix: '03', href: '/brand/site#inference' },
-  { k: 'Research', ix: '04', href: '/brand/site#research' },
+  { k: 'Sandboxes', ix: '01', href: '/brand/concepts/lab#sandboxes' },
+  { k: 'Volumes', ix: '02', href: '/brand/concepts/lab#volumes' },
+  { k: 'Inference', ix: '03', href: '/brand/concepts/lab#inference' },
+  { k: 'Research', ix: '04', href: '/brand/concepts/lab#research' },
 ];
 const LINKS = [
   { k: 'Docs', href: '/docs' },
-  { k: 'Blog', href: '/brand/site/blog' },
+  { k: 'Blog', href: '/brand/concepts/lab/blog' },
   { k: 'Pricing', href: '/#pricing' },
   { k: 'Careers', href: '/contact' },
 ];
@@ -33,7 +33,7 @@ export function Header({ active }: { active?: string }) {
   return (
     <header style={{ position: 'sticky', top: 0, zIndex: 40, background: 'rgba(11,11,13,0.92)', backdropFilter: 'blur(8px)', borderBottom: '1px solid var(--hair)' }}>
       <div className="wrap head-row">
-        <a href="/brand/site" aria-label="Platinum home" style={{ color: 'var(--paper)' }}><Wordmark size={13} /></a>
+        <a href="/brand/concepts/lab" aria-label="Platinum home" style={{ color: 'var(--paper)' }}><Wordmark size={13} /></a>
         <nav className="only-lg" style={{ display: 'flex', gap: 4 }}>
           {TABS.map((t) => (
             <a key={t.k} href={t.href} className="tab" data-on={active === t.k ? '1' : undefined}>

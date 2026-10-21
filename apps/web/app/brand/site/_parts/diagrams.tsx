@@ -1,15 +1,15 @@
-// Hairline FIG. diagrams for the homepage concept. Pure SVG, platinum on ink,
-// one accent through `var(--accent)`. Every label is a real `pt` command.
+// Hairline diagrams for the homepage concept. Pure SVG, platinum on ink,
+// one accent through `var(--pt-violet)`. Every label is a real `pt` command.
 
 const S = { stroke: 'currentColor', fill: 'none', strokeWidth: 1, vectorEffect: 'non-scaling-stroke' } as const;
-const T = { fill: 'currentColor', fontFamily: 'var(--mono)', fontSize: 10, letterSpacing: '0.06em' } as const;
-const A = 'var(--accent)';
+const T = { fill: 'currentColor', fontFamily: 'var(--font-mono), monospace', fontSize: 10, letterSpacing: '0.06em' } as const;
+const A = 'var(--pt-violet)';
 
-/** FIG. 1 — a boot histogram on a 0–1000 ms axis, the 400 ms line in accent. */
+/** a boot histogram on a 0–1000 ms axis, the 400 ms line in accent. */
 export function BootFig() {
   const bars = [2, 5, 11, 22, 34, 28, 17, 9, 5, 3, 2, 1];
   return (
-    <svg viewBox="0 0 420 220" style={{ width: '100%', height: '100%', color: 'var(--dim)' }}>
+    <svg viewBox="0 0 420 220" style={{ width: '100%', height: '100%', color: 'var(--pt-500)' }}>
       <text x="20" y="22" {...T}>COLD START, SCHEMATIC</text>
       <text x="400" y="22" {...T} textAnchor="end" style={{ ...T, fill: A }}>P50 · 400 MS</text>
       <line x1="20" y1="180" x2="400" y2="180" {...S} />
@@ -29,7 +29,7 @@ export function BootFig() {
   );
 }
 
-/** FIG. 2 — the lifecycle diamond: create → exec → pause → resume. */
+/** the lifecycle diamond: create → exec → pause → resume. */
 export function LifecycleFig() {
   const n = [
     { x: 210, y: 46, k: 'CREATE', c: 'pt sandbox create' },
@@ -38,16 +38,16 @@ export function LifecycleFig() {
     { x: 90, y: 120, k: 'RESUME', c: 'pt sandbox resume' },
   ];
   return (
-    <svg viewBox="0 0 420 240" style={{ width: '100%', height: '100%', color: 'var(--dim)' }}>
+    <svg viewBox="0 0 420 240" style={{ width: '100%', height: '100%', color: 'var(--pt-500)' }}>
       <circle cx="210" cy="120" r="96" {...S} opacity="0.25" />
-      <path d="M210 46 L330 120 L210 194 L90 120 Z" {...S} style={{ color: 'var(--fg)' }} />
+      <path d="M210 46 L330 120 L210 194 L90 120 Z" {...S} style={{ color: 'var(--pt-200)' }} />
       <path d="M202 112 L218 128 M218 112 L202 128" {...S} />
       {n.map((p) => (
         <g key={p.k}>
-          <rect x={p.x - 5} y={p.y - 5} width="10" height="10" fill="var(--ink)" stroke="currentColor" style={{ color: p.k === 'EXEC' ? A : 'var(--fg)' }} />
-          <text x={p.x} y={p.y + (p.y < 120 ? -26 : p.y > 120 ? 24 : -14)} {...T} textAnchor="middle" style={{ ...T, fill: 'var(--fg)' }}>{p.k}</text>
-          <text x={p.x} y={p.y + (p.y < 120 ? -13 : p.y > 120 ? 37 : 22)} {...T} textAnchor="middle" style={{ ...T, fill: p.k === 'EXEC' ? A : 'var(--mute)' }}>
-            <tspan style={{ fill: 'var(--phosphor)' }}>$ </tspan>{p.c}
+          <rect x={p.x - 5} y={p.y - 5} width="10" height="10" fill="var(--pt-950)" stroke="currentColor" style={{ color: p.k === 'EXEC' ? A : 'var(--pt-200)' }} />
+          <text x={p.x} y={p.y + (p.y < 120 ? -26 : p.y > 120 ? 24 : -14)} {...T} textAnchor="middle" style={{ ...T, fill: 'var(--pt-200)' }}>{p.k}</text>
+          <text x={p.x} y={p.y + (p.y < 120 ? -13 : p.y > 120 ? 37 : 22)} {...T} textAnchor="middle" style={{ ...T, fill: p.k === 'EXEC' ? A : 'var(--pt-500)' }}>
+            <tspan style={{ fill: '#4dff9a' }}>$ </tspan>{p.c}
           </text>
         </g>
       ))}
@@ -55,13 +55,13 @@ export function LifecycleFig() {
   );
 }
 
-/** FIG. 3 — one snapshot forked into identical runs. */
+/** one snapshot forked into identical runs. */
 export function ForkFig() {
   const leaves = Array.from({ length: 9 }, (_, i) => 40 + i * 42.5);
   return (
-    <svg viewBox="0 0 420 220" style={{ width: '100%', height: '100%', color: 'var(--dim)' }}>
-      <rect x="170" y="24" width="80" height="26" {...S} style={{ color: 'var(--fg)' }} />
-      <text x="210" y="41" {...T} textAnchor="middle" style={{ ...T, fill: 'var(--fg)' }}>SNAPSHOT</text>
+    <svg viewBox="0 0 420 220" style={{ width: '100%', height: '100%', color: 'var(--pt-500)' }}>
+      <rect x="170" y="24" width="80" height="26" {...S} style={{ color: 'var(--pt-200)' }} />
+      <text x="210" y="41" {...T} textAnchor="middle" style={{ ...T, fill: 'var(--pt-200)' }}>SNAPSHOT</text>
       <line x1="210" y1="50" x2="210" y2="86" {...S} />
       <line x1={leaves[0]} y1="86" x2={leaves[8]} y2="86" {...S} />
       {leaves.map((x, i) => (
@@ -71,22 +71,22 @@ export function ForkFig() {
           <line x1={x} y1="154" x2={x} y2={160 + ((i * 37) % 30)} {...S} opacity="0.5" />
         </g>
       ))}
-      <text x="20" y="200" {...T}><tspan style={{ fill: 'var(--phosphor)' }}>$ </tspan>pt sandbox fork &lt;id&gt;</text>
+      <text x="20" y="200" {...T}><tspan style={{ fill: '#4dff9a' }}>$ </tspan>pt sandbox fork &lt;id&gt;</text>
       <text x="400" y="200" {...T} textAnchor="end">× N, REPRODUCIBLE STATE</text>
     </svg>
   );
 }
 
-/** FIG. 4 — egress: the sandbox, the boundary, the allowlist, the secret's host. */
+/** egress: the sandbox, the boundary, the allowlist, the secret's host. */
 export function EgressFig() {
   return (
-    <svg viewBox="0 0 420 220" style={{ width: '100%', height: '100%', color: 'var(--dim)' }}>
-      <rect x="24" y="70" width="104" height="80" {...S} style={{ color: 'var(--fg)' }} />
-      <rect x="68" y="102" width="16" height="16" fill="var(--fg)" />
-      <rect x="74" y="108" width="4" height="4" fill="var(--ink)" />
+    <svg viewBox="0 0 420 220" style={{ width: '100%', height: '100%', color: 'var(--pt-500)' }}>
+      <rect x="24" y="70" width="104" height="80" {...S} style={{ color: 'var(--pt-200)' }} />
+      <rect x="68" y="102" width="16" height="16" fill="var(--pt-200)" />
+      <rect x="74" y="108" width="4" height="4" fill="var(--pt-950)" />
       <text x="76" y="166" {...T} textAnchor="middle">SANDBOX</text>
-      <line x1="196" y1="30" x2="196" y2="190" {...S} strokeDasharray="3 3" style={{ color: 'var(--fg)' }} />
-      <text x="196" y="22" {...T} textAnchor="middle" style={{ ...T, fill: 'var(--fg)' }}>EGRESS</text>
+      <line x1="196" y1="30" x2="196" y2="190" {...S} strokeDasharray="3 3" style={{ color: 'var(--pt-200)' }} />
+      <text x="196" y="22" {...T} textAnchor="middle" style={{ ...T, fill: 'var(--pt-200)' }}>EGRESS</text>
       <line x1="128" y1="96" x2="196" y2="96" {...S} />
       <line x1="128" y1="124" x2="196" y2="124" {...S} />
       <line x1="196" y1="64" x2="300" y2="64" stroke={A} />
@@ -99,7 +99,7 @@ export function EgressFig() {
       <text x="348" y="114" {...T} textAnchor="middle">*.allowed.dev</text>
       <text x="256" y="160" {...T}>DENIED</text>
       <text x="208" y="56" {...T} style={{ ...T, fill: A }}>+ CREDENTIAL</text>
-      <text x="24" y="206" {...T}><tspan style={{ fill: 'var(--phosphor)' }}>$ </tspan>pt sandbox egress &lt;id&gt; --mode allow</text>
+      <text x="24" y="206" {...T}><tspan style={{ fill: '#4dff9a' }}>$ </tspan>pt sandbox egress &lt;id&gt; --mode allow</text>
     </svg>
   );
 }
@@ -108,13 +108,13 @@ export function EgressFig() {
 export function VolumeFig() {
   const xs = [70, 210, 350];
   return (
-    <svg viewBox="0 0 420 200" style={{ width: '100%', height: '100%', color: 'var(--dim)' }}>
-      <rect x="150" y="20" width="120" height="34" {...S} style={{ color: 'var(--fg)' }} />
-      <text x="210" y="41" {...T} textAnchor="middle" style={{ ...T, fill: 'var(--fg)' }}>VOLUME · data</text>
+    <svg viewBox="0 0 420 200" style={{ width: '100%', height: '100%', color: 'var(--pt-500)' }}>
+      <rect x="150" y="20" width="120" height="34" {...S} style={{ color: 'var(--pt-200)' }} />
+      <text x="210" y="41" {...T} textAnchor="middle" style={{ ...T, fill: 'var(--pt-200)' }}>VOLUME · data</text>
       {xs.map((x, i) => (
         <g key={x}>
           <path d={`M210 54 L210 80 L${x} 80 L${x} 120`} {...S} />
-          <rect x={x - 40} y="120" width="80" height="40" {...S} style={{ color: i === 1 ? 'var(--accent)' : 'currentColor' }} />
+          <rect x={x - 40} y="120" width="80" height="40" {...S} style={{ color: i === 1 ? 'var(--pt-violet)' : 'currentColor' }} />
           <text x={x} y="144" {...T} textAnchor="middle">{['/data', '/mnt/a', '/srv'][i]}</text>
         </g>
       ))}

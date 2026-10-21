@@ -1,30 +1,26 @@
-// /brand/site/blog — the blog index in the v2 system: filter chips on the
-// left, two columns of generative covers. Titles come from real changes.
+// /brand/site/blog — the log, concept v3. Same split pane as the homepage
+// concept: the left pane holds one still plate (the launch stack) instead of
+// the scroll journey; the right pane is the filterable list of entries.
 
 import type { Metadata } from 'next';
-import { ConceptBar, Header, Footer } from '../_parts/chrome';
-import BlogGrid from './blog-grid';
+import '../../../_landing/landing.css';
+import LeftPane from '../_parts/left-pane';
+import LogList from './log-list';
 import '../site.css';
 
 export const metadata: Metadata = {
-  title: 'Blog concept',
-  description: 'The Platinum blog index in the v2 brand system. A concept, not live.',
+  title: 'Log concept',
+  description: 'The Platinum log in the v2 brand system. A concept, not live.',
   robots: { index: false },
 };
 
-export default function BlogConcept() {
+export default function LogConcept() {
   return (
-    <div className="bb">
-      <ConceptBar />
-      <Header active="Research" />
-      <div className="wrap">
-        <div className="blog-head">
-          <span className="label">Blog</span>
-          <h1 className="h-display">Latest from Platinum.<br /><span className="soft">Engineering notes, research and releases.</span></h1>
-        </div>
-        <BlogGrid />
-      </div>
-      <Footer />
+    <div className="landing-root pt-site" style={{ display: 'flex', height: '100vh', overflow: 'hidden' }}>
+      <LeftPane still={{ g: 'rocket', seed: 7 }} quote="Notes from the pad." />
+      <main className="pt-right pt-scroll" style={{ flex: '1 1 auto', height: '100vh', overflowY: 'auto', overflowX: 'hidden' }}>
+        <LogList />
+      </main>
     </div>
   );
 }

@@ -1,13 +1,17 @@
 'use client';
 
-// The Supply shell: header, cart state and the cart drawer. The cart lives
-// in React state and is mirrored to localStorage as a convenience; checkout
-// stays closed until the store launches.
+// The Supply shell, laid out like platinum.dev: a sticky left pane (the
+// violet grain field with the drop's hero, or the open product's print) and
+// the store on the right. Cart state lives here, mirrored to localStorage as
+// a convenience; checkout stays closed until the store launches.
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
+import { usePathname } from 'next/navigation';
 import { Wordmark } from '../_kit/mark';
-import { bySlug, usd } from './products';
+import { grainField } from '../_kit/space';
+import { bySlug, PRODUCTS, usd } from './products';
+import { ProductImage } from './mockups';
 
 type Line = { slug: string; size: string; qty: number };
 type Cart = {
@@ -27,8 +31,6 @@ export function useCart() {
   if (!c) throw new Error('useCart outside SupplyShell');
   return c;
 }
-
-
 
 export default function SupplyShell({ children }: { children: React.ReactNode }) {
   const [lines, setLines] = useState<Line[]>([]);
@@ -63,32 +65,87 @@ export default function SupplyShell({ children }: { children: React.ReactNode })
 
   const cart = useMemo(() => ({ lines, open, setOpen, add, remove, setQty }), [lines, open, add, remove, setQty]);
   const count = lines.reduce((n, l) => n + l.qty, 0);
+  const path = usePathname();
 
   return (
     <Ctx.Provider value={cart}>
-      <div className="bb bb-paper" style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column' }}>
-        <header className="supply-head">
-          <Link href="/brand" className="meta supply-back" aria-label="Brand">←<span className="supply-back-t"> Brand</span></Link>
-          <Link href="/brand/supply" aria-label="PLATINUM Supply" style={{ color: '#111' }}>
-            <Wordmark size={15} suffix="Supply" />
-          </Link>
-          <button className="supply-cart" onClick={() => setOpen(true)} aria-label={`Cart, ${count} items`}>
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden>
-              <path d="M5 8h14l-1.2 12H6.2L5 8Z" /><path d="M9 8V6.5a3 3 0 0 1 6 0V8" />
-            </svg>
-            {count > 0 && <span className="supply-count">{count}</span>}
-          </button>
-        </header>
-        <div style={{ flex: 1 }}>{children}</div>
-        <footer className="supply-foot">
-          <span>© 2026 Platinum</span>
-          <span>Drop 001 · Every print drawn from a seeded plate</span>
-          <Link href="/brand">Brand system</Link>
-        </footer>
+      <div className="bb sp">
+        <Pane path={path} />
+        <div className="sp-main">
+          <header className="sp-head">
+            <nav className="sp-tabs">
+              <Link href="/brand/supply" data-on={path === '/brand/supply' ? 1 : 0}>Drop 002</Link>
+              <Link href="/brand/supply/files" data-on={path === '/brand/supply/files' ? 1 : 0}>Print files</Link>
+              <Link href="/brand">Brand</Link>
+            </nav>
+            <button className="sp-cart" onClick={() => setOpen(true)} aria-label={`Cart, ${count} items`}>
+              Cart <span className="doto" style={{ fontSize: 15 }}>{String(count).padStart(2, '0')}</span>
+            </button>
+          </header>
+          <div style={{ flex: 1 }}>{children}</div>
+          <footer className="sp-foot">
+            <span>© 2026 Platinum</span>
+            <span>Drop 002 · Sandbox Program</span>
+            <span>Every print drawn in code</span>
+          </footer>
+        </div>
         <Drawer />
       </div>
       <style>{SUPPLY_CSS}</style>
     </Ctx.Provider>
+  );
+}
+
+/** The left pane: violet grain, the drop's hero cycling, or the open product. */
+function Pane({ path }: { path: string }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  const slug = path.split('/')[3];
+  const product = slug ? bySlug(slug) : undefined;
+  const [i, setI] = useState(0);
+
+  useEffect(() => {
+    const c = ref.current;
+    if (!c) return;
+    const draw = () => {
+      const r = c.getBoundingClientRect();
+      const w = Math.max(1, Math.round(r.width)), h = Math.max(1, Math.round(r.height));
+      c.width = w; c.height = h;
+      c.getContext('2d')!.drawImage(grainField(w, h, 2026, '#7d6cf0'), 0, 0);
+    };
+    draw();
+    const ro = new ResizeObserver(draw);
+    ro.observe(c);
+    return () => ro.disconnect();
+  }, []);
+  useEffect(() => {
+    if (product || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const t = setInterval(() => setI((n) => (n + 1) % PRODUCTS.length), 4200);
+    return () => clearInterval(t);
+  }, [product]);
+
+  const hero = product ?? PRODUCTS[i];
+  const heroView = product ? hero.views.find((v) => 'flat' in v)?.id ?? hero.views[0].id : hero.views[0].id;
+  return (
+    <aside className="sp-pane">
+      <canvas ref={ref} className="sp-grain" aria-hidden />
+      <div className="sp-pane-top">
+        <Link href="/brand/supply" style={{ color: 'var(--paper)' }} aria-label="PLATINUM Supply"><Wordmark size={13} suffix="supply" /></Link>
+        <div className="hud" style={{ textAlign: 'right', lineHeight: 1.6 }}>
+          Drop<br /><span className="doto" style={{ fontSize: 18, color: 'var(--paper)' }}>002</span>
+        </div>
+      </div>
+      <Link href={`/brand/supply/${hero.slug}`} className="sp-hero" key={`${hero.slug}:${heroView}`}>
+        <span className="corner-tick tl" /><span className="corner-tick tr" /><span className="corner-tick bl" /><span className="corner-tick br" />
+        <div className="sp-hero-img"><ProductImage slug={hero.slug} viewId={heroView} priority /></div>
+      </Link>
+      <div className="sp-pane-bot">
+        <div>
+          <div className="hud">{product ? 'Print file' : `Object ${String(PRODUCTS.indexOf(hero) + 1).padStart(2, '0')} / ${String(PRODUCTS.length).padStart(2, '0')}`}</div>
+          <div className="mono" style={{ fontSize: 14, color: 'var(--paper)', marginTop: 6 }}>{hero.name}</div>
+        </div>
+        <div className="mono" style={{ fontSize: 13, color: 'var(--dim)' }}>{usd(hero.price)}</div>
+      </div>
+    </aside>
   );
 }
 
@@ -97,26 +154,26 @@ function Drawer() {
   const total = lines.reduce((n, l) => n + (bySlug(l.slug)?.price ?? 0) * l.qty, 0);
   return (
     <>
-      <div className="supply-scrim" data-open={open ? 1 : 0} onClick={() => setOpen(false)} />
-      <aside className="supply-drawer" data-open={open ? 1 : 0} aria-hidden={!open} aria-label="Cart">
-        <div className="supply-drawer-head">
-          <span className="mono" style={{ fontSize: 13, letterSpacing: '0.06em' }}>CART</span>
-          <button className="meta" onClick={() => setOpen(false)}>Close ✕</button>
+      <div className="sp-scrim" data-open={open ? 1 : 0} onClick={() => setOpen(false)} />
+      <aside className="sp-drawer" data-open={open ? 1 : 0} aria-hidden={!open} aria-label="Cart">
+        <div className="sp-drawer-head">
+          <span className="hud" style={{ color: 'var(--fg)' }}>Cart</span>
+          <button className="hud" onClick={() => setOpen(false)}>Close ✕</button>
         </div>
         <div style={{ flex: 1, overflowY: 'auto' }}>
-          {lines.length === 0 && <p className="mono" style={{ padding: 24, fontSize: 13, color: '#8a8a85' }}>Your cart is empty.</p>}
+          {lines.length === 0 && <p className="mono" style={{ padding: 24, fontSize: 13, color: 'var(--mute)' }}>Nothing in the hold yet.</p>}
           {lines.map((l) => {
             const p = bySlug(l.slug)!;
             return (
-              <div key={`${l.slug}-${l.size}`} className="supply-line">
+              <div key={`${l.slug}-${l.size}`} className="sp-line">
                 <div>
-                  <Link href={`/brand/supply/${p.slug}`} onClick={() => setOpen(false)} className="mono" style={{ fontSize: 13 }}>{p.name}</Link>
+                  <Link href={`/brand/supply/${p.slug}`} onClick={() => setOpen(false)} className="mono" style={{ fontSize: 13, color: 'var(--paper)' }}>{p.name}</Link>
                   <div className="meta" style={{ marginTop: 4 }}>{p.colorway} · {l.size}</div>
-                  <div className="supply-qty">
+                  <div className="sp-qty">
                     <button onClick={() => setQty(l.slug, l.size, l.qty - 1)} aria-label="Decrease">−</button>
                     <span className="mono">{l.qty}</span>
                     <button onClick={() => setQty(l.slug, l.size, l.qty + 1)} aria-label="Increase">+</button>
-                    <button className="meta" style={{ marginLeft: 12, textDecoration: 'underline' }} onClick={() => remove(l.slug, l.size)}>Remove</button>
+                    <button className="meta sp-rm" onClick={() => remove(l.slug, l.size)}>Remove</button>
                   </div>
                 </div>
                 <span className="mono" style={{ fontSize: 13 }}>{usd(p.price * l.qty)}</span>
@@ -124,7 +181,7 @@ function Drawer() {
             );
           })}
         </div>
-        <div className="supply-drawer-foot">
+        <div className="sp-drawer-foot">
           <div className="mono" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, marginBottom: 14 }}>
             <span>SUBTOTAL</span><span>{usd(total)}</span>
           </div>
@@ -139,31 +196,46 @@ function Drawer() {
 }
 
 const SUPPLY_CSS = `
-.bb-paper .supply-head { position: sticky; top: 0; z-index: 20; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; height: 84px; padding: 0 16px; background: rgba(251,251,250,0.92); backdrop-filter: blur(8px); }
-@media (min-width: 720px) { .bb-paper .supply-head { padding: 0 40px; } }
-.bb-paper .supply-back { justify-self: start; color: #8a8a85; }
-@media (max-width: 520px) { .bb-paper .supply-back-t { display: none; } }
-.bb-paper .supply-back:hover { color: #141414; }
-.bb-paper .supply-cart { justify-self: end; position: relative; background: none; border: 0; color: #141414; cursor: pointer; padding: 6px; }
-.bb-paper .supply-count { position: absolute; top: -2px; right: -4px; min-width: 16px; height: 16px; padding: 0 4px; background: #141414; color: #fbfbfa; font: 500 10px/16px var(--mono); text-align: center; }
-.bb-paper .supply-foot { display: flex; flex-wrap: wrap; gap: 8px 28px; justify-content: space-between; padding: 28px 16px 36px; border-top: 1px solid var(--hair); font: 400 11px var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: #8a8a85; }
-@media (min-width: 720px) { .bb-paper .supply-foot { padding: 28px 40px 40px; } }
-.bb-paper .supply-scrim { position: fixed; inset: 0; z-index: 40; background: rgba(10,10,10,0.25); opacity: 0; pointer-events: none; transition: opacity .2s; }
-.bb-paper .supply-scrim[data-open='1'] { opacity: 1; pointer-events: auto; }
-.bb-paper .supply-drawer { position: fixed; top: 0; right: 0; bottom: 0; z-index: 41; width: min(420px, 100vw); background: #fbfbfa; border-left: 1px solid var(--hair); display: flex; flex-direction: column; transform: translateX(100%); transition: transform .25s cubic-bezier(.2,.7,.2,1); }
-.bb-paper .supply-drawer[data-open='1'] { transform: none; }
-.bb-paper .supply-drawer-head { display: flex; justify-content: space-between; align-items: center; height: 64px; padding: 0 24px; border-bottom: 1px solid var(--hair); }
-.bb-paper .supply-drawer-head button { background: none; border: 0; cursor: pointer; }
-.bb-paper .supply-line { display: flex; justify-content: space-between; gap: 16px; padding: 20px 24px; border-bottom: 1px solid var(--hair); }
-.bb-paper .supply-qty { display: flex; align-items: center; gap: 10px; margin-top: 12px; font-size: 13px; }
-.bb-paper .supply-qty button { background: none; border: 1px solid var(--hair-2); width: 24px; height: 24px; cursor: pointer; color: #141414; }
-.bb-paper .supply-qty button.meta { border: 0; width: auto; }
-.bb-paper .supply-drawer-foot { padding: 20px 24px 28px; border-top: 1px solid var(--hair); }
-.bb-paper .supply-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 40px 14px; padding: 24px 16px 80px; max-width: 1440px; margin: 0 auto; }
-@media (min-width: 900px) { .bb-paper .supply-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 56px 32px; padding: 40px 60px 120px; } }
-.bb-paper .supply-tile { position: relative; aspect-ratio: 1 / 1; background: #f1f1ef; overflow: hidden; }
-.bb-paper .supply-card .supply-tile > div { transition: transform .5s cubic-bezier(.2,.7,.2,1); }
-.bb-paper .supply-card:hover .supply-tile > div { transform: scale(1.035); }
-.bb-paper .supply-name { margin-top: 16px; text-align: center; font: 400 13px var(--mono); letter-spacing: 0.04em; color: #141414; }
-.bb-paper .supply-price { margin-top: 4px; text-align: center; font: 400 12px var(--mono); color: #8a8a85; }
+.bb.sp { display: grid; grid-template-columns: 1fr; min-height: 100vh; }
+@media (min-width: 1024px) { .bb.sp { grid-template-columns: minmax(380px, 40vw) minmax(0, 1fr); } }
+.bb .sp-pane { position: relative; height: 62vh; min-height: 440px; overflow: hidden; border-bottom: 1px solid var(--hair); display: flex; flex-direction: column; justify-content: space-between; }
+@media (min-width: 1024px) { .bb .sp-pane { position: sticky; top: 0; height: 100vh; border-bottom: 0; border-right: 1px solid var(--hair); } }
+.bb .sp-grain { position: absolute; inset: 0; width: 100%; height: 100%; image-rendering: pixelated; }
+.bb .sp-pane-top, .bb .sp-pane-bot { position: relative; z-index: 2; display: flex; justify-content: space-between; align-items: flex-start; padding: 22px 24px; }
+.bb .sp-pane-bot { align-items: flex-end; }
+.bb .sp-hero { position: relative; z-index: 2; align-self: center; width: min(78%, 62vh); aspect-ratio: 1 / 1; display: block; padding: 14px; }
+.bb .sp-hero-img { position: relative; width: 100%; height: 100%; box-shadow: 0 30px 80px rgba(0,0,0,.55); animation: sp-in .6s cubic-bezier(.2,.7,.2,1); }
+@keyframes sp-in { from { opacity: 0; transform: translateY(8px) scale(.985); } to { opacity: 1; transform: none; } }
+.bb .sp-main { display: flex; flex-direction: column; min-width: 0; }
+.bb .sp-head { position: sticky; top: 0; z-index: 20; display: flex; align-items: stretch; justify-content: space-between; height: 56px; background: var(--ink); border-bottom: 1px solid var(--hair); }
+.bb .sp-tabs { display: flex; }
+.bb .sp-tabs a { display: flex; align-items: center; padding: 0 20px; font: 400 11px var(--mono); letter-spacing: .16em; text-transform: uppercase; color: var(--dim); border-right: 1px solid var(--hair); box-shadow: inset 0 -2px 0 transparent; }
+.bb .sp-tabs a[data-on='1'] { color: var(--paper); box-shadow: inset 0 -2px 0 var(--paper); }
+.bb .sp-tabs a:hover { color: var(--paper); }
+@media (max-width: 520px) { .bb .sp-tabs a { padding: 0 12px; letter-spacing: .1em; } }
+.bb .sp-cart { display: flex; align-items: center; gap: 10px; padding: 0 22px; background: var(--paper); color: var(--ink); border: 0; font: 500 11px var(--mono); letter-spacing: .18em; text-transform: uppercase; cursor: pointer; }
+.bb .sp-cart .doto { color: var(--ink); }
+.bb .sp-foot { display: flex; flex-wrap: wrap; gap: 8px 28px; justify-content: space-between; padding: 28px 24px 36px; border-top: 1px solid var(--hair); font: 400 10px var(--mono); letter-spacing: .16em; text-transform: uppercase; color: var(--mute); }
+.bb .sp-scrim { position: fixed; inset: 0; z-index: 40; background: rgba(0,0,0,.5); opacity: 0; pointer-events: none; transition: opacity .2s; }
+.bb .sp-scrim[data-open='1'] { opacity: 1; pointer-events: auto; }
+.bb .sp-drawer { position: fixed; top: 0; right: 0; bottom: 0; z-index: 41; width: min(420px, 100vw); background: var(--ink); border-left: 1px solid var(--hair); display: flex; flex-direction: column; transform: translateX(100%); transition: transform .25s cubic-bezier(.2,.7,.2,1); }
+.bb .sp-drawer[data-open='1'] { transform: none; }
+.bb .sp-drawer-head { display: flex; justify-content: space-between; align-items: center; height: 56px; padding: 0 24px; border-bottom: 1px solid var(--hair); }
+.bb .sp-drawer-head button { background: none; border: 0; cursor: pointer; }
+.bb .sp-line { display: flex; justify-content: space-between; gap: 16px; padding: 20px 24px; border-bottom: 1px solid var(--hair); }
+.bb .sp-qty { display: flex; align-items: center; gap: 10px; margin-top: 12px; font-size: 13px; }
+.bb .sp-qty button { background: none; border: 1px solid var(--hair-2); width: 24px; height: 24px; cursor: pointer; color: var(--fg); }
+.bb .sp-qty .sp-rm { border: 0; width: auto; margin-left: 12px; text-decoration: underline; }
+.bb .sp-drawer-foot { padding: 20px 24px 28px; border-top: 1px solid var(--hair); }
+.bb .sp-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border-left: 1px solid var(--hair); }
+@media (min-width: 1400px) { .bb .sp-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.bb .sp-card { display: block; border-right: 1px solid var(--hair); border-bottom: 1px solid var(--hair); }
+.bb .sp-tile { position: relative; aspect-ratio: 1 / 1; overflow: hidden; background: #141417; }
+.bb .sp-tile > div { transition: transform .6s cubic-bezier(.2,.7,.2,1); }
+.bb .sp-card:hover .sp-tile > div { transform: scale(1.03); }
+.bb .sp-card-meta { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 14px 16px 18px; }
+.bb .sp-card-name { font: 400 13px var(--mono); color: var(--paper); letter-spacing: .01em; }
+.bb .sp-card-price { font: 400 12px var(--mono); color: var(--dim); white-space: nowrap; }
+.bb .pv-loading { background-image: linear-gradient(110deg, transparent 40%, rgba(255,255,255,.04) 50%, transparent 60%); background-size: 200% 100%; animation: sp-shim 1.4s linear infinite; }
+@keyframes sp-shim { to { background-position: -200% 0; } }
 `;

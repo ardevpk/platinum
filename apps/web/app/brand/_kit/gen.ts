@@ -1,4 +1,7 @@
-// Platinum generative imagery — the eight "plates" every cover, banner,
+import { satellite, rocket, swarm, grain } from './space';
+import { CAP, MARK_GAP, STROKE, layoutWord, markPathAt } from './wordmark-geometry.mjs';
+
+// Platinum generative imagery — the twelve "plates" every cover, banner,
 // poster and garment print is drawn from. Pure canvas-2D, seeded, no assets:
 // the same (generator, seed, accent, t) always draws the same picture, so a
 // cover exported today re-renders identically tomorrow.
@@ -19,22 +22,25 @@ export type Generator = {
   id: GenId;
   name: string;
   fig: string;
+  /** the SCALE readout shown with the plate, as on the landing's HUD */
+  scale: string;
   caption: string;
   animated: boolean;
   draw: (a: DrawArgs) => void;
 };
 
-export type GenId = 'lattice' | 'contour' | 'dither' | 'streaks' | 'circuit' | 'ridges' | 'globe' | 'boot';
+export type GenId = 'satellite' | 'rocket' | 'swarm' | 'grain' | 'lattice' | 'contour' | 'dither' | 'streaks' | 'circuit' | 'ridges' | 'globe' | 'boot';
 
 export const INK = '#0b0b0d';
 export const PAPER = '#f4f4f7';
 
+// Violet is the brand's one colour (the landing's grain field, the ion
+// engine's glow). The rest are status lights: they mark state, never decorate.
 export const ACCENTS = [
-  { id: 'violet', name: 'Signal Violet', hex: '#8b7bff', use: 'The default. Live state, the running cell.' },
-  { id: 'phosphor', name: 'Phosphor', hex: '#4dff9a', use: 'Telemetry, success, terminals.' },
-  { id: 'cobalt', name: 'Cobalt', hex: '#3d6bff', use: 'Research plates, depth, water.' },
-  { id: 'ember', name: 'Ember', hex: '#ff5b35', use: 'Heat, warnings, the rare alarm.' },
-  { id: 'none', name: 'Bare Metal', hex: '#e8e8ec', use: 'No accent. Platinum on ink.' },
+  { id: 'violet', name: 'Ion Violet', hex: '#8b7bff', use: 'The brand colour. Grain fields, the live cell, the one highlight.' },
+  { id: 'none', name: 'Bare Metal', hex: '#e8e8ec', use: 'No accent. Platinum line art on ink.' },
+  { id: 'phosphor', name: 'Go', hex: '#4dff9a', use: 'Status only: running, healthy, shipped.' },
+  { id: 'ember', name: 'Abort', hex: '#ff5b35', use: 'Status only: errors, alarms, abort.' },
 ] as const;
 
 // ── seeded randomness + value noise ─────────────────────────────────────────
@@ -505,19 +511,26 @@ function boot(a: DrawArgs) {
 }
 
 export const GENERATORS: Record<GenId, Generator> = {
-  lattice: { id: 'lattice', name: 'Lattice', fig: 'FIG. 01', caption: 'Face-centred cubic, a = 3.92 Å. Lit cells are running sandboxes.', animated: true, draw: lattice },
-  contour: { id: 'contour', name: 'Contour', fig: 'FIG. 02', caption: 'Survey of a load field. Valleys in accent.', animated: false, draw: contour },
-  dither: { id: 'dither', name: 'Dither', fig: 'FIG. 03', caption: 'Ordered-dither light field, Bayer 4×4.', animated: true, draw: dither },
-  streaks: { id: 'streaks', name: 'Streaks', fig: 'FIG. 04', caption: 'Data columns receding: one column per host.', animated: true, draw: streaks },
-  circuit: { id: 'circuit', name: 'Circuit', fig: 'FIG. 05', caption: 'Routed swarm. Packets in flight between cells.', animated: true, draw: circuit },
-  ridges: { id: 'ridges', name: 'Ridges', fig: 'FIG. 06', caption: 'Telemetry ridgelines, one line per node.', animated: true, draw: ridges },
-  globe: { id: 'globe', name: 'Globe', fig: 'FIG. 07', caption: 'Planetary point cloud and its orbital shell.', animated: true, draw: globe },
-  boot: { id: 'boot', name: 'Boot', fig: 'FIG. 08', caption: 'Cold starts propagating in 400 ms waves.', animated: true, draw: boot },
+  satellite: { id: 'satellite', name: 'Compute unit', fig: 'OBJ. 01', scale: '1.0 m', caption: 'The Platinum compute unit over the grain field.', animated: true, draw: satellite },
+  rocket: { id: 'rocket', name: 'Launch', fig: 'OBJ. 02', scale: '42 m', caption: 'The stack on its tower, rolling exhaust.', animated: true, draw: rocket },
+  swarm: { id: 'swarm', name: 'Swarm', fig: 'OBJ. 03', scale: '10⁴ boxes', caption: 'A fleet of agents, one sandbox each, in orbit.', animated: true, draw: swarm },
+  grain: { id: 'grain', name: 'Grain field', fig: 'OBJ. 04', scale: '∞', caption: 'The violet field everything floats on.', animated: false, draw: grain },
+  lattice: { id: 'lattice', name: 'Lattice', fig: 'OBJ. 05', scale: '3.92 Å', caption: 'Face-centred cubic platinum. Lit cells are running sandboxes.', animated: true, draw: lattice },
+  boot: { id: 'boot', name: 'Boot', fig: 'OBJ. 06', scale: '400 ms', caption: 'Cold starts propagating in 400 ms waves.', animated: true, draw: boot },
+  globe: { id: 'globe', name: 'Globe', fig: 'OBJ. 07', scale: '12,742 km', caption: 'Point-cloud planet and its orbital shell.', animated: true, draw: globe },
+  circuit: { id: 'circuit', name: 'Circuit', fig: 'OBJ. 08', scale: '1.0 cm', caption: 'Routed network. Packets in flight between cells.', animated: true, draw: circuit },
+  contour: { id: 'contour', name: 'Contour', fig: 'OBJ. 09', scale: '10 km', caption: 'Survey of a load field.', animated: false, draw: contour },
+  dither: { id: 'dither', name: 'Dither', fig: 'OBJ. 10', scale: '1.0 mm', caption: 'Ordered-dither light field.', animated: true, draw: dither },
+  streaks: { id: 'streaks', name: 'Streaks', fig: 'OBJ. 11', scale: '1 host', caption: 'Data columns receding, one per host.', animated: true, draw: streaks },
+  ridges: { id: 'ridges', name: 'Ridges', fig: 'OBJ. 12', scale: '24 h', caption: 'Telemetry ridgelines, one line per node.', animated: true, draw: ridges },
 };
 
 export const GEN_IDS = Object.keys(GENERATORS) as GenId[];
 
-// ── covers: a plate with a title over it ───────────────────────────────────
+// ── covers: a viewfinder over a plate ──────────────────────────────────────
+// Not a poster title: a camera frame. Corner brackets, the wordmark top-left,
+// the plate's SCALE readout top-right (as on the landing HUD), a crosshair,
+// and the title set small and left on the bottom baseline.
 
 export type CoverSpec = {
   gen: GenId;
@@ -530,65 +543,94 @@ export type CoverSpec = {
   boxed?: boolean;
 };
 
-/** The family name next/font registered for JetBrains Mono / Michroma. */
+/** The family next/font registered under `varName` (vars live on the brand layout). */
 export function cssFamily(varName: string, fallback: string) {
   if (typeof document === 'undefined') return fallback;
-  const v = getComputedStyle(document.body).getPropertyValue(varName).trim();
+  const el = document.querySelector('.bb') ?? document.body;
+  const v = getComputedStyle(el).getPropertyValue(varName).trim();
   return v ? `${v}, ${fallback}` : fallback;
 }
 
+type LS = CanvasRenderingContext2D & { letterSpacing: string };
+
+/** The drawn PLATINUM lockup into a canvas, cap height `cap`, top-left at (x, y). */
+export function drawWordmark(ctx: CanvasRenderingContext2D, x: number, y: number, cap: number, color: string, mark = true) {
+  const k = cap / CAP;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(k, k);
+  ctx.fillStyle = color;
+  if (mark) ctx.fill(new Path2D(markPathAt(0, 0, CAP)), 'evenodd');
+  const { strokes, rects } = layoutWord('PLATINUM', mark ? CAP + MARK_GAP : 0);
+  ctx.beginPath(); ctx.rect(0, 0, 1e5, CAP); ctx.clip();
+  ctx.strokeStyle = color; ctx.lineWidth = STROKE; ctx.lineCap = 'butt'; ctx.lineJoin = 'miter'; ctx.miterLimit = 10;
+  for (const s of strokes) { ctx.save(); ctx.translate(s.x, 0); ctx.stroke(new Path2D(s.d)); ctx.restore(); }
+  for (const [rx, ry, rw, rh] of rects) ctx.fillRect(rx, ry, rw, rh);
+  ctx.restore();
+}
+
 export function drawCover(ctx: CanvasRenderingContext2D, w: number, h: number, c: CoverSpec) {
-  GENERATORS[c.gen].draw({ ctx, w, h, seed: c.seed, t: c.t ?? 4, accent: c.accent });
-  const vg = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.2, w / 2, h / 2, Math.max(w, h) * 0.75);
-  vg.addColorStop(0, 'rgba(11,11,13,0)');
-  vg.addColorStop(1, 'rgba(11,11,13,0.55)');
-  ctx.fillStyle = vg;
+  const g = GENERATORS[c.gen];
+  g.draw({ ctx, w, h, seed: c.seed, t: c.t ?? 4, accent: c.accent });
+  const shade = ctx.createLinearGradient(0, h * 0.45, 0, h);
+  shade.addColorStop(0, 'rgba(11,11,13,0)');
+  shade.addColorStop(1, 'rgba(11,11,13,0.82)');
+  ctx.fillStyle = shade;
   ctx.fillRect(0, 0, w, h);
 
   const mono = cssFamily('--font-jetbrains', "'JetBrains Mono', ui-monospace, monospace");
-  const lines = c.title.toUpperCase().split('\n');
-  const size = Math.min(w / (Math.max(...lines.map((l) => l.length)) * 0.68), h / (lines.length * 1.9), w * 0.075);
-  ctx.font = `600 ${size}px ${mono}`;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  (ctx as CanvasRenderingContext2D & { letterSpacing: string }).letterSpacing = `${size * 0.06}px`;
-  const lh = size * 1.12;
-  const total = lh * lines.length + (c.sub ? size * 0.9 : 0);
-  let y = h / 2 - total / 2 + lh / 2;
-  if (c.boxed) {
-    const bw = Math.max(...lines.map((l) => ctx.measureText(l).width)) + size * 1.4;
-    ctx.fillStyle = 'rgba(11,11,13,0.9)';
-    ctx.fillRect(w / 2 - bw / 2, y - lh / 2 - size * 0.35, bw, total + size * 0.7);
-    ctx.strokeStyle = rgba(WHITE, 0.8);
-    ctx.lineWidth = 1.5;
-    ctx.strokeRect(w / 2 - bw / 2, y - lh / 2 - size * 0.35, bw, total + size * 0.7);
+  const doto = cssFamily('--font-doto', 'ui-monospace, monospace');
+  const u = Math.min(w, h) / 100, m = 6 * u, L = 4.5 * u;
+  const ls = (v: number) => { (ctx as LS).letterSpacing = `${v}px`; };
+
+  // viewfinder brackets + crosshair
+  ctx.strokeStyle = rgba(WHITE, 0.85);
+  ctx.lineWidth = Math.max(1, u * 0.22);
+  ctx.beginPath();
+  for (const [x, y, dx, dy] of [[m, m, 1, 1], [w - m, m, -1, 1], [m, h - m, 1, -1], [w - m, h - m, -1, -1]]) {
+    ctx.moveTo(x, y + dy * L); ctx.lineTo(x, y); ctx.lineTo(x + dx * L, y);
   }
-  ctx.shadowColor = 'rgba(0,0,0,0.85)';
-  ctx.shadowBlur = size * 0.5;
+  const cx = w / 2, cy = h / 2, ch = 1.6 * u;
+  ctx.moveTo(cx - ch, cy); ctx.lineTo(cx - ch * 0.35, cy); ctx.moveTo(cx + ch * 0.35, cy); ctx.lineTo(cx + ch, cy);
+  ctx.moveTo(cx, cy - ch); ctx.lineTo(cx, cy - ch * 0.35); ctx.moveTo(cx, cy + ch * 0.35); ctx.lineTo(cx, cy + ch);
+  ctx.stroke();
+
+  const pad = m + 3 * u;
+  drawWordmark(ctx, pad, pad, 2.1 * u, PAPER);
+
+  // SCALE readout, top right
+  ctx.textAlign = 'right'; ctx.textBaseline = 'top';
+  ctx.font = `500 ${1.7 * u}px ${mono}`; ls(0.3 * u);
+  ctx.fillStyle = rgba(WHITE, 0.7);
+  ctx.fillText('SCALE', w - pad, pad - 0.2 * u);
+  ctx.font = `700 ${4.4 * u}px ${doto}`; ls(0.1 * u);
   ctx.fillStyle = PAPER;
-  for (const l of lines) { ctx.fillText(l, w / 2, y); y += lh; }
-  if (c.sub) {
-    ctx.font = `500 ${size * 0.36}px ${mono}`;
-    (ctx as CanvasRenderingContext2D & { letterSpacing: string }).letterSpacing = `${size * 0.08}px`;
-    ctx.fillStyle = c.accent;
-    ctx.fillText(c.sub.toUpperCase(), w / 2, y + size * 0.05);
-  }
-  ctx.shadowBlur = 0;
+  ctx.fillText(g.scale, w - pad, pad + 2.4 * u);
+
+  // title on the bottom baseline, left
+  const lines = c.title.split('\n');
+  const size = 4.6 * u;
+  ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+  let y = h - pad;
   if (c.kicker) {
-    const k = Math.max(10, w * 0.011);
-    ctx.font = `500 ${k}px ${mono}`;
-    (ctx as CanvasRenderingContext2D & { letterSpacing: string }).letterSpacing = `${k * 0.14}px`;
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'alphabetic';
-    ctx.fillStyle = rgba(WHITE, 0.75);
-    ctx.fillText(c.kicker.toUpperCase(), k * 2.4, h - k * 2.2);
-    ctx.textAlign = 'right';
-    ctx.fillText(`${GENERATORS[c.gen].fig} · ${c.seed}`, w - k * 2.4, h - k * 2.2);
-    ctx.fillStyle = PAPER;
-    const m = k * 1.1;
-    ctx.fillRect(k * 2.4, k * 2.2, m, m);
-    ctx.fillStyle = INK;
-    ctx.fillRect(k * 2.4 + m * 5 / 12, k * 2.2 + m * 5 / 12, m / 6, m / 6);
+    ctx.font = `500 ${1.7 * u}px ${mono}`; ls(0.3 * u);
+    ctx.fillStyle = rgba(WHITE, 0.72);
+    ctx.fillText(c.kicker.toUpperCase(), pad, y - lines.length * size * 1.18 - 1.6 * u);
   }
-  (ctx as CanvasRenderingContext2D & { letterSpacing: string }).letterSpacing = '0px';
+  ctx.font = `500 ${size}px ${mono}`; ls(-0.02 * size);
+  ctx.fillStyle = PAPER;
+  for (let i = lines.length - 1; i >= 0; i--) { ctx.fillText(lines[i], pad, y); y -= size * 1.18; }
+
+  // sub as a Doto readout in the accent, bottom right
+  if (c.sub) {
+    ctx.textAlign = 'right';
+    ctx.font = `700 ${3.4 * u}px ${doto}`; ls(0.1 * u);
+    ctx.fillStyle = c.accent;
+    ctx.fillText(c.sub, w - pad, h - pad);
+  }
+  if (c.boxed) {
+    ctx.strokeStyle = rgba(c.accent, 0.9); ctx.lineWidth = Math.max(1, u * 0.25);
+    ctx.strokeRect(cx - 9 * u, cy - 9 * u, 18 * u, 18 * u);
+  }
+  ls(0);
 }
