@@ -32,7 +32,6 @@ function Header() {
         </nav>
         <nav className="bb-links" style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 20 }}>
           {LINKS.map(([id, l]) => <a key={id} href={`#${id}`} className="navlink">{l}</a>)}
-          <a href="/brand/explorations" className="navlink">Explorations<span className="count">5</span></a>
         </nav>
         <a href="#downloads" className="btn btn-solid bb-dl">Downloads <span className="chev">›</span></a>
       </div>
@@ -349,24 +348,24 @@ function Color({ accent, setAccent }: { accent: string; setAccent: (h: string) =
 
 export const PAIRINGS: { id: string; name: string; display: string; mono: string; body: string; note: string; pick?: boolean }[] = [
   { id: 'geist', name: 'Geist', display: 'Geist 400', mono: 'Geist Mono', body: 'Geist', note: 'A calm grotesk for headlines; a quiet mono for every label. Modern, but shared with much of the Vercel ecosystem.' },
-  { id: 'hybrid', name: 'Geist + Plex Mono', display: 'Geist 400', mono: 'IBM Plex Mono', body: 'Geist', note: 'The runner-up: Geist’s clean headlines with Plex Mono’s character in tabs, labels and code.' },
-  { id: 'plex', name: 'IBM Plex', display: 'Plex Sans 300', mono: 'Plex Mono', body: 'Plex Sans', note: 'Leading. Engineering-manual warmth; the most humane of the three. Also IBM’s own corporate face.', pick: true },
+  { id: 'hybrid', name: 'Geist + Plex Mono', display: 'Geist 400', mono: 'IBM Plex Mono', body: 'Geist', note: 'Chosen. Geist’s clean headlines and body; Plex Mono’s character in tabs, labels and code.', pick: true },
+  { id: 'plex', name: 'IBM Plex', display: 'Plex Sans 300', mono: 'Plex Mono', body: 'Plex Sans', note: 'Runner-up. Engineering-manual warmth, the most humane; but it is IBM’s own corporate face.' },
 ]
 
 function Type({ type, setType }: { type: string; setType: (t: string) => void }) {
   const cur = PAIRINGS.find((p) => p.id === type) ?? PAIRINGS[0];
   return (
     <Sect id="type" n="04" title="Typography" kicker="Pairings · switch live">
-      <Lead title="A grotesk speaks, a mono labels." soft="Doto reads out. The name is drawn.">
-        JetBrains Mono carried every headline on platinum.dev; at display sizes it reads clunky. Three finalists below; the switch in the corner re-sets
-        the whole book in each. IBM Plex leads.
+      <Lead title="Geist speaks, Plex Mono labels." soft="Doto reads out. The name is drawn.">
+        JetBrains Mono carried every headline on platinum.dev; at display sizes it reads clunky. Geist sets headlines and text; IBM Plex Mono sets every label, tab
+        and line of code. Click a finalist to preview the book in it.
       </Lead>
       <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 250px), 1fr))' }}>
         {PAIRINGS.map((p) => (
           <button key={p.id} onClick={() => setType(p.id)} data-type={p.id} className="bb book" style={{ minHeight: 0, textAlign: 'left', cursor: 'pointer', padding: 20, border: 0, color: 'inherit', outline: type === p.id ? '1px solid var(--paper)' : 'none', outlineOffset: -1, display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
               <span className="hud" style={{ color: 'var(--mute)' }}>{p.mono}</span>
-              {p.pick && <span className="tag" style={{ color: 'var(--paper)' }}>Leading</span>}
+              {p.pick && <span className="tag" style={{ color: 'var(--paper)' }}>Chosen</span>}
             </div>
             <span className="h-mono" style={{ fontSize: 30 }}>Isolation, by design.</span>
             <span style={{ fontFamily: 'var(--sans)', fontSize: 14, color: 'var(--dim)', lineHeight: 1.5 }}>Small, powerful computers for AI agents.</span>
@@ -393,7 +392,7 @@ function Type({ type, setType }: { type: string; setType: (t: string) => void })
           </div>
         ))}
       </div>
-      <p className="hud" style={{ marginTop: 14, color: 'var(--mute)' }}>Now setting: {cur.name} — {cur.note}</p>
+      <p className="hud" style={{ marginTop: 14, color: 'var(--mute)' }}>Previewing: {cur.name}{cur.id !== 'hybrid' ? ' — click Geist + Plex Mono to return to the chosen set' : ''}</p>
       <style>{`@media (max-width: 900px){ .bb .bb-type-row{grid-template-columns:1fr!important; gap:12px!important} }`}</style>
     </Sect>
   );
@@ -631,22 +630,9 @@ function Footer({ accent }: { accent: string }) {
   );
 }
 
-/** A small fixed control so the whole book can be read in any pairing. */
-function TypeDock({ type, setType }: { type: string; setType: (t: string) => void }) {
-  return (
-    <div className="bb-dock" style={{ position: 'fixed', right: 16, bottom: 16, zIndex: 30, display: 'flex', alignItems: 'center', gap: 2, padding: 4, background: 'rgba(17,17,20,.92)', border: '1px solid var(--hair-2)', backdropFilter: 'blur(6px)' }}>
-      <span className="hud" style={{ padding: '0 8px', color: 'var(--mute)' }}>Type</span>
-      {PAIRINGS.map((p) => (
-        <button key={p.id} onClick={() => setType(p.id)} className="mono" style={{ cursor: 'pointer', border: 0, fontSize: 11, padding: '6px 9px', background: type === p.id ? 'var(--paper)' : 'transparent', color: type === p.id ? 'var(--ink)' : 'var(--dim)' }}>{p.name}</button>
-      ))}
-      <style>{`@media (max-width: 620px){ .bb .bb-dock{left:16px; right:16px; overflow-x:auto} }`}</style>
-    </div>
-  );
-}
-
 export default function BrandBook() {
   const [accent, setAccent] = useState<string>(VIOLET);
-  const [type, setType] = useState<string>('plex');
+  const [type, setType] = useState<string>('hybrid');
   return (
     <div className="bb book" data-type={type} style={{ ['--accent' as string]: accent }}>
       <Header />
@@ -671,7 +657,6 @@ export default function BrandBook() {
       <Voice />
       <Downloads />
       <Footer accent={accent} />
-      <TypeDock type={type} setType={setType} />
     </div>
   );
 }
