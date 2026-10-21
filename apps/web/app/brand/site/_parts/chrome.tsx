@@ -22,7 +22,7 @@ const LINKS = [
 export function ConceptBar() {
   return (
     <div className="mono" style={{ height: 34, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 10, fontSize: 12, color: 'var(--fg)', borderBottom: '1px solid var(--hair)', background: 'var(--ink)', padding: '0 16px', textAlign: 'center' }}>
-      <span className="tag tag-accent">Concept · not live</span>
+      <span className="tag tag-accent">Prime-inspired · work in progress</span>
       <span className="hide-sm">Platinum Inference: one OpenAI-compatible API for open models ↗</span>
     </div>
   );

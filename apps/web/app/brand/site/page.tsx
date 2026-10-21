@@ -1,4 +1,4 @@
-// /brand/site — the switch-over homepage concept. The primeintellect.ai page
+// /brand/site — the Prime-inspired homepage concept (work in progress). Page
 // grammar (indexed tabs, hairline cells, FIG. plates, banner + visual per
 // product) carried into Platinum, with only Platinum's own facts: no
 // customer logos, investors or quotes we do not have.
