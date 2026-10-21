@@ -8,29 +8,35 @@
 import { useState } from 'react';
 import Plate, { exportPng } from '../_kit/plate';
 import { ACCENTS, GENERATORS, GEN_IDS, type GenId } from '../_kit/gen';
-import { Letters, PtMark, Wordmark, markPath, type MarkVariant } from '../_kit/mark';
-import { CAP, GAP, STROKE, layoutWord } from '../_kit/wordmark-geometry.mjs';
+import { Letters, PtMark, Wordmark, markPath, type Cut, type MarkVariant } from '../_kit/mark';
+import { CAP, CUTS, GAP, STROKE, layoutWord } from '../_kit/wordmark-geometry.mjs';
 import { ElementTile, FigPlate, Lead, Sect } from './parts';
 import CoverStudio from './cover-studio';
+import Products, { PRODUCTS } from './products';
 
 const VIOLET = ACCENTS[0].hex;
 
-const NAV = [
-  ['idea', 'Idea'], ['mark', 'Mark'], ['wordmark', 'Wordmark'], ['type', 'Type'], ['imagery', 'Imagery'], ['supply', 'Supply'],
-];
+const LINKS = [['mark', 'Mark'], ['wordmark', 'Wordmark'], ['type', 'Type'], ['imagery', 'Imagery'], ['supply', 'Supply']];
 
 function Header() {
   return (
     <header style={{ position: 'sticky', top: 0, zIndex: 20, background: 'var(--ink)', borderBottom: '1px solid var(--hair)' }}>
-      <div style={{ display: 'flex', alignItems: 'stretch', height: 56 }}>
-        <a href="/brand" style={{ color: 'var(--paper)', display: 'flex', alignItems: 'center', padding: '0 24px' }}><Wordmark size={12} suffix="brand" /></a>
-        <nav className="ptabs bb-tabs" style={{ marginLeft: 'auto' }}>
-          {NAV.map(([id, l]) => <a key={id} href={`#${id}`} className="ptab">{l}</a>)}
-          <a href="/brand/explorations" className="ptab" style={{ color: 'var(--paper)' }}>Explorations</a>
+      <a href="#inference" className="bb-annc mono" style={{ display: 'block', textAlign: 'center', fontSize: 12, padding: '8px 16px', borderBottom: '1px solid var(--hair)', color: 'var(--fg)', background: '#101013' }}>
+        Platinum Inference: open models through one OpenAI-compatible API, next to your sandboxes <span style={{ color: 'var(--mute)' }}>↗</span>
+      </a>
+      <div className="wrap" style={{ display: 'flex', alignItems: 'center', gap: 22, height: 56 }}>
+        <a href="/brand" style={{ color: 'var(--paper)', flexShrink: 0 }}><Wordmark size={12} suffix="brand" /></a>
+        <nav className="bb-tabs" style={{ display: 'flex', gap: 4, marginLeft: 10 }}>
+          {PRODUCTS.map((p) => <a key={p.id} href={`#${p.id}`} className="tab"><span>{p.name}</span><span className="ix">{p.ix}</span></a>)}
+          <a href="#idea" className="tab"><span>Brand</span><span className="ix">04</span></a>
         </nav>
-        <a href="#downloads" className="cta-block bb-cta" style={{ marginLeft: 0 }}>Downloads <span aria-hidden>→</span></a>
+        <nav className="bb-links" style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 20 }}>
+          {LINKS.map(([id, l]) => <a key={id} href={`#${id}`} className="navlink">{l}</a>)}
+          <a href="/brand/explorations" className="navlink">Explorations<span className="count">5</span></a>
+        </nav>
+        <a href="#downloads" className="btn btn-solid bb-dl">Downloads <span className="chev">›</span></a>
       </div>
-      <style>{`@media (max-width: 1100px){ .bb .bb-tabs{display:none!important} .bb .bb-cta{margin-left:auto!important} } @media (max-width: 480px){ .bb .bb-cta{padding:0 16px!important; letter-spacing:.12em!important} }`}</style>
+      <style>{`@media (max-width: 1240px){ .bb .bb-links{display:none!important} .bb .bb-dl{margin-left:auto} } @media (max-width: 860px){ .bb .bb-tabs{display:none!important} .bb .bb-annc{font-size:11px!important} }`}</style>
     </header>
   );
 }
@@ -218,6 +224,13 @@ const FACES = [
 
 const SUBS = ['sandboxes', 'volumes', 'inference', 'research', 'supply'];
 
+const CUT_NOTES: Record<Cut, string> = {
+  drawn: '10 u stroke, mitre joins, 25 u turns. Engineered and light; the default everywhere.',
+  orbit: '12 u stroke, round joins, wider bowls and a soft apex. Unbounded’s warmth, still a drawing.',
+  wide: '8 u stroke, letters a fifth wider, open tracking. Syncopate’s stance for posters and merch.',
+  hairline: '6 u stroke on the drawn skeleton, tracked out. For large sizes and metal stamping only.',
+};
+
 function Wordmarks({ accent }: { accent: string }) {
   return (
     <Sect id="wordmark" n="02" title="The wordmark" kicker="Drawn, not typeset">
@@ -247,7 +260,25 @@ function Wordmarks({ accent }: { accent: string }) {
           </span>
         </div>
       </div>
-      <div className="hud" style={{ margin: '36px 0 12px' }}>Considered</div>
+      <div className="hud" style={{ margin: '36px 0 12px' }}>Drawn cuts</div>
+      <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 320px), 1fr))' }}>
+        {(Object.keys(CUTS) as Cut[]).map((c) => (
+          <div key={c}>
+            <div style={{ display: 'grid', gridTemplateRows: '1fr 1fr' }}>
+              <div style={{ height: 120, display: 'grid', placeItems: 'center', background: 'var(--paper)', color: 'var(--ink)' }}><Wordmark size={20} cut={c} /></div>
+              <div style={{ height: 120, display: 'grid', placeItems: 'center', color: 'var(--paper)', borderTop: '1px solid var(--hair)' }}><Wordmark size={20} cut={c} /></div>
+            </div>
+            <div style={{ padding: '14px 16px', borderTop: '1px solid var(--hair)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span className="mono" style={{ fontSize: 13, color: 'var(--paper)' }}>{CUTS[c].name}</span>
+                {c === 'drawn' && <span className="tag tag-accent" style={{ ['--accent' as string]: accent }}>Chosen</span>}
+              </div>
+              <p style={{ margin: '8px 0 0', fontSize: 13, color: 'var(--dim)', lineHeight: 1.55 }}>{CUT_NOTES[c]}</p>
+            </div>
+          </div>
+        ))}
+      </div>
+      <div className="hud" style={{ margin: '36px 0 12px' }}>Typefaces considered</div>
       <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))' }}>
         {FACES.map((f) => (
           <div key={f.id} style={{ padding: 22, display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -303,46 +334,68 @@ function Color({ accent, setAccent }: { accent: string; setAccent: (h: string) =
           </button>
         ))}
       </div>
+      <div className="hud" style={{ margin: '28px 0 12px' }}>Product lights · one per product, like a status lamp</div>
+      <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))' }}>
+        {PRODUCTS.map((p) => (
+          <a key={p.id} href={`#${p.id}`} style={{ display: 'flex', alignItems: 'center', gap: 14, padding: 16 }}>
+            <span style={{ width: 34, height: 34, background: p.light, flexShrink: 0 }} />
+            <span><span className="mono" style={{ fontSize: 13, color: 'var(--paper)', display: 'block' }}>{p.name} · {p.lightName}</span><span className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>{p.light}</span></span>
+          </a>
+        ))}
+      </div>
     </Sect>
   );
 }
 
-const TYPES = [
-  { role: 'The name', face: 'Drawn wordmark', sample: <Letters size={26} />, note: 'Not a font. Use the component or the files; never retype it.' },
-  { role: 'Headlines & interface', face: 'JetBrains Mono 400', sample: <span className="mono" style={{ fontSize: 32, letterSpacing: '-0.02em' }}>The sandbox cloud for AI agents.</span>, note: 'As on platinum.dev today: headlines, tabs, buttons, code, HUD labels.' },
-  { role: 'Body', face: 'Inter 400 / 500', sample: <span style={{ fontSize: 20 }}>Small, powerful computers for AI agents.</span>, note: 'Everything people read at length.' },
-  { role: 'Readouts & accent', face: 'Doto 700, rounded', sample: <span className="doto" style={{ fontSize: 42 }}>400 ms · 1.0 m</span>, note: 'Numbers, SCALE values, product suffixes, one accent phrase a page. Never below 18 px.' },
+export const PAIRINGS: { id: string; name: string; display: string; mono: string; body: string; note: string; pick?: boolean }[] = [
+  { id: 'geist', name: 'Geist', display: 'Geist 400', mono: 'Geist Mono', body: 'Geist', note: 'Recommended. A calm grotesk for headlines; a mono quieter than JetBrains for every label. Reads modern, not “developer tool”.', pick: true },
+  { id: 'jbm', name: 'JetBrains, tuned', display: 'JetBrains Mono 300', mono: 'JetBrains Mono', body: 'Inter', note: 'Today’s platinum.dev, optimised: Light weight, −4.5% tracking, tighter leading, ligatures off.' },
+  { id: 'tight', name: 'Inter Tight', display: 'Inter Tight 400', mono: 'JetBrains Mono', body: 'Inter', note: 'A research-lab feel: compact grotesk headlines over mono labels.' },
+  { id: 'plex', name: 'IBM Plex', display: 'Plex Sans 300', mono: 'Plex Mono', body: 'Plex Sans', note: 'Engineering-manual warmth; the most humane of the four.' },
 ];
 
-function Type() {
+function Type({ type, setType }: { type: string; setType: (t: string) => void }) {
+  const cur = PAIRINGS.find((p) => p.id === type) ?? PAIRINGS[0];
   return (
-    <Sect id="type" n="04" title="Typography" kicker="A drawing, a voice, a body, a readout">
-      <Lead title="Mono speaks. Doto reads out." soft="The name is drawn." />
-      <div className="cells" style={{ gridTemplateColumns: '1fr' }}>
-        {TYPES.map((t) => (
-          <div key={t.role} className="bb-type-row" style={{ display: 'grid', gridTemplateColumns: '210px 1fr 280px', gap: 24, alignItems: 'center', padding: '28px 24px' }}>
-            <div>
-              <div className="hud" style={{ color: 'var(--mute)' }}>{t.role}</div>
-              <div className="mono" style={{ fontSize: 13, color: 'var(--fg)', marginTop: 6 }}>{t.face}</div>
+    <Sect id="type" n="04" title="Typography" kicker="Pairings · switch live">
+      <Lead title="A grotesk speaks, a mono labels." soft="Doto reads out. The name is drawn.">
+        JetBrains Mono carried every headline on platinum.dev; at display sizes it reads clunky. Pick a pairing below: the whole book re-sets
+        in it. Geist is the recommendation.
+      </Lead>
+      <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 250px), 1fr))' }}>
+        {PAIRINGS.map((p) => (
+          <button key={p.id} onClick={() => setType(p.id)} data-type={p.id} className="bb book" style={{ minHeight: 0, textAlign: 'left', cursor: 'pointer', padding: 20, border: 0, color: 'inherit', outline: type === p.id ? '1px solid var(--paper)' : 'none', outlineOffset: -1, display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+              <span className="hud" style={{ color: 'var(--mute)' }}>{p.mono}</span>
+              {p.pick && <span className="tag" style={{ color: 'var(--paper)' }}>Recommended</span>}
             </div>
-            <div style={{ color: 'var(--paper)', overflow: 'hidden', whiteSpace: 'nowrap' }}>{t.sample}</div>
-            <div style={{ fontSize: 13, color: 'var(--dim)', lineHeight: 1.55 }}>{t.note}</div>
+            <span className="h-mono" style={{ fontSize: 30 }}>Isolation, by design.</span>
+            <span style={{ fontFamily: 'var(--sans)', fontSize: 14, color: 'var(--dim)', lineHeight: 1.5 }}>Small, powerful computers for AI agents.</span>
+            <span className="mono" style={{ fontSize: 12, color: 'var(--fg)' }}>$ pt sandbox create -t pt-base</span>
+            <span className="mono" style={{ fontSize: 13, color: 'var(--paper)', marginTop: 'auto', paddingTop: 10, borderTop: '1px solid var(--hair)' }}>{p.name}</span>
+          </button>
+        ))}
+      </div>
+      <div className="cells" style={{ gridTemplateColumns: '1fr', borderTop: 0 }}>
+        {[
+          ['The name', 'Drawn wordmark', <Letters key="l" size={26} />, 'Not a font. Use the component or the files; never retype it.'],
+          ['Headlines', cur.display, <span key="h" className="h-mono" style={{ fontSize: 36 }}>The sandbox cloud for AI agents.</span>, 'Sentence case, tight tracking, one weight. Never bold.'],
+          ['Interface & labels', cur.mono, <span key="m" className="mono" style={{ fontSize: 15, letterSpacing: '0.04em', textTransform: 'uppercase' }}>Sandboxes 01 · Start building ›</span>, 'Tabs, buttons, code, HUD labels, cover titles.'],
+          ['Body', cur.body, <span key="b" style={{ fontFamily: 'var(--sans)', fontSize: 18 }}>They boot in 400 ms and bill by the second.</span>, 'Everything people read at length.'],
+          ['Readouts', 'Doto 700, rounded', <span key="d" className="doto" style={{ fontSize: 40 }}>400 ms · 1.0 m</span>, 'Numbers, SCALE values, product suffixes. Never below 18 px.'],
+        ].map(([role, face, sample, note]) => (
+          <div key={role as string} className="bb-type-row" style={{ display: 'grid', gridTemplateColumns: '200px 1fr 260px', gap: 24, alignItems: 'center', padding: '24px' }}>
+            <div>
+              <div className="hud" style={{ color: 'var(--mute)' }}>{role}</div>
+              <div className="mono" style={{ fontSize: 13, color: 'var(--fg)', marginTop: 6 }}>{face}</div>
+            </div>
+            <div style={{ color: 'var(--paper)', overflow: 'hidden', whiteSpace: 'nowrap' }}>{sample}</div>
+            <div style={{ fontSize: 13, color: 'var(--dim)', lineHeight: 1.55 }}>{note}</div>
           </div>
         ))}
       </div>
-      <div className="frame" style={{ marginTop: 24, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gap: 24, padding: '40px 28px', alignItems: 'end' }}>
-        <div>
-          <div className="hud" style={{ marginBottom: 14 }}>Readme</div>
-          <div className="h-mono" style={{ fontSize: 'clamp(28px, 4vw, 52px)' }}>The sandbox cloud for AI agents.</div>
-          <p className="lede" style={{ marginTop: 16 }}>Small, powerful computers for AI agents. They boot in 400 ms, stop and resume at any time, and bill by the second.</p>
-          <div className="code" style={{ marginTop: 18 }}><span className="p">$</span> npm install -g @platinum-dev/cli</div>
-        </div>
-        <div className="bb-hide-sm" style={{ textAlign: 'right' }}>
-          <div className="hud">Cold start</div>
-          <div className="doto" style={{ fontSize: 64, color: 'var(--accent)', lineHeight: 1 }}>400 ms</div>
-        </div>
-      </div>
-      <style>{`@media (max-width: 900px){ .bb .bb-type-row{grid-template-columns:1fr!important; gap:12px!important} } @media (max-width: 620px){ .bb .bb-hide-sm{display:none} }`}</style>
+      <p className="hud" style={{ marginTop: 14, color: 'var(--mute)' }}>Now setting: {cur.name} — {cur.note}</p>
+      <style>{`@media (max-width: 900px){ .bb .bb-type-row{grid-template-columns:1fr!important; gap:12px!important} }`}</style>
     </Sect>
   );
 }
@@ -579,17 +632,32 @@ function Footer({ accent }: { accent: string }) {
   );
 }
 
+/** A small fixed control so the whole book can be read in any pairing. */
+function TypeDock({ type, setType }: { type: string; setType: (t: string) => void }) {
+  return (
+    <div className="bb-dock" style={{ position: 'fixed', right: 16, bottom: 16, zIndex: 30, display: 'flex', alignItems: 'center', gap: 2, padding: 4, background: 'rgba(17,17,20,.92)', border: '1px solid var(--hair-2)', backdropFilter: 'blur(6px)' }}>
+      <span className="hud" style={{ padding: '0 8px', color: 'var(--mute)' }}>Type</span>
+      {PAIRINGS.map((p) => (
+        <button key={p.id} onClick={() => setType(p.id)} className="mono" style={{ cursor: 'pointer', border: 0, fontSize: 11, padding: '6px 9px', background: type === p.id ? 'var(--paper)' : 'transparent', color: type === p.id ? 'var(--ink)' : 'var(--dim)' }}>{p.name}</button>
+      ))}
+      <style>{`@media (max-width: 620px){ .bb .bb-dock{left:16px; right:16px; overflow-x:auto} }`}</style>
+    </div>
+  );
+}
+
 export default function BrandBook() {
   const [accent, setAccent] = useState<string>(VIOLET);
+  const [type, setType] = useState<string>('geist');
   return (
-    <div className="bb" style={{ ['--accent' as string]: accent }}>
+    <div className="bb book" data-type={type} style={{ ['--accent' as string]: accent }}>
       <Header />
       <Hero accent={accent} />
+      <Products />
       <Idea accent={accent} />
       <Mark accent={accent} />
       <Wordmarks accent={accent} />
       <Color accent={accent} setAccent={setAccent} />
-      <Type />
+      <Type type={type} setType={setType} />
       <Interface accent={accent} />
       <Imagery accent={accent} />
       <Sect id="covers" n="06.1" title="Cover studio" kicker="Blog, launch and social images">
@@ -604,6 +672,7 @@ export default function BrandBook() {
       <Voice />
       <Downloads />
       <Footer accent={accent} />
+      <TypeDock type={type} setType={setType} />
     </div>
   );
 }

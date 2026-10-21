@@ -26,6 +26,8 @@
   --sans: var(--font-inter), Inter, ui-sans-serif, system-ui, sans-serif;
   --wide: var(--font-michroma), 'Michroma', sans-serif;
   --serif: var(--font-instrument), 'Instrument Serif', Georgia, serif;
+  /* headline tokens; the brand book overrides them per type pairing */
+  --display: var(--mono); --display-wt: 400; --display-track: -0.02em; --display-ff: normal;
 
   background: var(--ink);
   color: var(--fg);
@@ -91,7 +93,40 @@
 }
 .bb .cta-quiet:hover { color: var(--paper); border-color: var(--dim); }
 .bb .hud { font-family: var(--mono); font-size: 10px; letter-spacing: 0.22em; text-transform: uppercase; color: var(--dim); }
-.bb .h-mono { font-family: var(--mono); font-weight: 400; letter-spacing: -0.02em; line-height: 1.1; color: var(--paper); }
+.bb .h-mono { font-family: var(--display); font-weight: var(--display-wt); letter-spacing: var(--display-track); line-height: 1.06; color: var(--paper); font-feature-settings: var(--display-ff); }
+
+/* ── type pairings (the book's switcher sets data-type on .bb) ───────────
+ * geist  Geist display + Geist Mono UI — the recommended upgrade: a calm
+ *        grotesk for headlines, a mono that is quieter than JetBrains'.
+ * jbm    today's platinum.dev, tuned: JetBrains Mono Light, tighter
+ *        tracking and leading, contextual alternates off.
+ * plex   IBM Plex Sans Light + Plex Mono: engineering-manual warmth.
+ * tight  Inter Tight display + JetBrains Mono labels: the lab look. */
+.bb.book, .bb.book[data-type='geist'] {
+  --display: var(--font-geist), 'Geist', ui-sans-serif, system-ui, sans-serif;
+  --display-wt: 400; --display-track: -0.035em; --display-ff: 'ss01' 0;
+  --mono: var(--font-geist-mono), 'Geist Mono', ui-monospace, Menlo, monospace;
+  --sans: var(--font-geist), 'Geist', ui-sans-serif, system-ui, sans-serif;
+}
+.bb.book[data-type='jbm'] {
+  --display: var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
+  --display-wt: 300; --display-track: -0.045em; --display-ff: 'calt' 0;
+  --mono: var(--font-jetbrains), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  --sans: var(--font-inter), Inter, ui-sans-serif, system-ui, sans-serif;
+}
+.bb.book[data-type='plex'] {
+  --display: var(--font-plex-sans), 'IBM Plex Sans', ui-sans-serif, sans-serif;
+  --display-wt: 300; --display-track: -0.02em; --display-ff: normal;
+  --mono: var(--font-plex-mono), 'IBM Plex Mono', ui-monospace, monospace;
+  --sans: var(--font-plex-sans), 'IBM Plex Sans', ui-sans-serif, sans-serif;
+}
+.bb.book[data-type='tight'] {
+  --display: var(--font-inter-tight), 'Inter Tight', ui-sans-serif, sans-serif;
+  --display-wt: 400; --display-track: -0.035em; --display-ff: normal;
+  --mono: var(--font-jetbrains), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  --sans: var(--font-inter), Inter, ui-sans-serif, system-ui, sans-serif;
+}
+.bb.book .mono, .bb.book .hud, .bb.book .label, .bb.book .meta, .bb.book .tag, .bb.book .btn, .bb.book .ptab, .bb.book .cta-block, .bb.book .cta-quiet, .bb.book .code { font-feature-settings: 'calt' 0, 'zero' 1; }
 
 /* ── buttons ─────────────────────────────────────────────────────────── */
 .bb .btn {

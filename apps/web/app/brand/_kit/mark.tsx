@@ -11,7 +11,9 @@
 //
 // Everything draws in currentColor, exactly like the v1 PtLogo.
 
-import { CAP, MARK_GAP, STROKE, layoutWord, markPathAt } from './wordmark-geometry.mjs';
+import { CAP, CUTS, MARK_GAP, layoutWord, markPathAt } from './wordmark-geometry.mjs';
+
+export type Cut = keyof typeof CUTS;
 
 export type MarkVariant = 'face' | 'plain' | 'port' | 'shell';
 
@@ -33,30 +35,31 @@ export function PtMark({ size = 24, variant = 'face', style }: { size?: number; 
   );
 }
 
-const WORD = layoutWord('PLATINUM');
-
-/** The drawn PLATINUM letters alone, `size` px tall (cap height). */
-export function Letters({ size = 14, stroke = STROKE }: { size?: number; stroke?: number }) {
+/** The drawn PLATINUM letters alone, `size` px tall (cap height), in one of the cuts. */
+export function Letters({ size = 14, cut = 'drawn', stroke }: { size?: number; cut?: Cut; stroke?: number }) {
+  const { join } = CUTS[cut];
+  const sw = stroke ?? CUTS[cut].stroke;
+  const word = layoutWord('PLATINUM', 0, cut);
   return (
-    <svg height={size} viewBox={`0 0 ${WORD.width} ${CAP}`} aria-label="Platinum" role="img"
-      style={{ display: 'block', width: (size * WORD.width) / CAP, overflow: 'hidden', flexShrink: 0 }}>
-      <g fill="none" stroke="currentColor" strokeWidth={stroke} strokeLinecap="butt" strokeLinejoin="miter" strokeMiterlimit={10}>
-        {WORD.strokes.map((s, i) => <path key={i} transform={`translate(${s.x} 0)`} d={s.d} />)}
+    <svg height={size} viewBox={`0 0 ${word.width} ${CAP}`} aria-label="Platinum" role="img"
+      style={{ display: 'block', width: (size * word.width) / CAP, overflow: 'hidden', flexShrink: 0 }}>
+      <g fill="none" stroke="currentColor" strokeWidth={sw} strokeLinecap="butt" strokeLinejoin={join as 'miter' | 'round'} strokeMiterlimit={10}>
+        {word.strokes.map((s, i) => <path key={i} transform={`translate(${s.x} 0)`} d={s.d} />)}
       </g>
-      {WORD.rects.map(([x, y, w, h], i) => <rect key={i} x={x} y={y} width={w} height={h} fill="currentColor" />)}
+      {word.rects.map(([x, y, w, h], i) => <rect key={i} x={x} y={y} width={w} height={h} fill="currentColor" />)}
     </svg>
   );
 }
 
 /** Mark + PLATINUM, cap height `size` px, with an optional Doto suffix. */
-export function Wordmark({ size = 14, suffix, mark = true }: { size?: number; suffix?: string; mark?: boolean }) {
+export function Wordmark({ size = 14, suffix, mark = true, cut = 'drawn' }: { size?: number; suffix?: string; mark?: boolean; cut?: Cut }) {
   // below 16 px the mark falls back to the plain square, so let it run a
   // touch larger than the letters there: the atom stays visible in headers
   const m = Math.max(size, 16);
   return (
     <span style={{ display: 'inline-flex', alignItems: 'center', gap: (size * MARK_GAP) / CAP, lineHeight: 1, whiteSpace: 'nowrap' }}>
       {mark && <PtMark size={m} />}
-      <Letters size={size} />
+      <Letters size={size} cut={cut} />
       {suffix && (
         <span style={{ fontFamily: 'var(--font-doto), monospace', fontWeight: 700, fontSize: size * 1.5, letterSpacing: '0.02em', lineHeight: 1, marginLeft: size * 0.15, textTransform: 'lowercase', fontVariationSettings: '"ROND" 100' }}>
           {suffix}
