@@ -3,8 +3,9 @@
 // labels and code, Doto readouts, the drawn wordmark, one light per product).
 // The AI agent cloud, told as three products: Sandboxes, Volumes,
 // Inference. One visual per section. The split-pane variant with the scale
-// journey lives at /brand/site/split. ?hero=a|b|c|d picks one of four hero
-// compositions (see _parts/heroes.tsx) for comparison.
+// journey lives at /brand/site/split. Hero A is the hero. B (the compute
+// unit over the grain) is kept, unlinked: open it with ?hero=b
+// (see _parts/heroes.tsx).
 
 import type { Metadata } from 'next';
 import '../../_landing/landing.css';
@@ -16,7 +17,7 @@ import FleetPricing from './_parts/fleet-pricing';
 import ProductVisual from './_parts/product-visual';
 import RevealFooter from '../_kit/reveal-footer';
 import SiteFooter from './_parts/site-footer';
-import Hero, { HERO_IDS, HeroChooser, type HeroId } from './_parts/heroes';
+import Hero, { HERO_IDS, type HeroId } from './_parts/heroes';
 import { ContactButton, ContactDialog } from './_parts/contact';
 import { MODELS, product } from './_parts/products';
 import './site.css';
@@ -289,7 +290,6 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
       </div>
       <RevealFooter base={false} />
       <ContactDialog />
-      <HeroChooser v={hero} />
     </div>
   );
 }

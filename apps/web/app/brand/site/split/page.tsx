@@ -22,7 +22,6 @@ import RevealFooter from '../../_kit/reveal-footer';
 import SiteFooter from '../_parts/site-footer';
 import { POSTS } from '../_parts/posts';
 import SwarmGrid from '../_parts/swarm-grid';
-import { HeroChooser } from '../_parts/heroes';
 import '../site.css';
 import '../full.css';
 
@@ -291,7 +290,6 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
         <RevealFooter base={false} />
       </SitePane>
       <ContactDialog />
-      <HeroChooser v={hero} ids={SPLIT_HEROES} />
     </div>
   );
 }
