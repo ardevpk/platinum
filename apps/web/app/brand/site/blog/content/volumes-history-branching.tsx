@@ -1,26 +1,26 @@
 // Volumes: history, tags, restore and branching. Sources (origin/main): docs/volumes.md
-// (history retention, tag/untag, restore, fork, `at` reads, limits); apps/api/src/config.ts:1036
-// (flags.vol_fork_grow, default on). Measured on production 2026-10-22: pt vol log,
-// tag → rm → restore, fork in 1.3 s for 199 files, a fork keeps its source's sync mode.
+// (history retention, tag, restore, fork, `at` reads, limits). Measured on production
+// 2026-10-22: pt vol log, tag → delete → restore, fork in 1.3 s for 199 files, a fork
+// keeps its source's sync mode.
 
-import { Call, Code, Fig, H2, T, TB } from './prose';
+import { Call, Code, Fig, H2, LINE, Short, T, TB } from './prose';
 
 function Branches() {
+  const xs = [40, 130, 220, 310, 400, 490];
   return (
-    <svg viewBox="0 0 680 220" role="img" aria-label="A volume's history with a tag, a restore and a fork">
-      <line x1={30} x2={650} y1={70} y2={70} stroke="#3d6bff" strokeWidth={1.4} />
-      {[60, 150, 240, 330, 420, 510, 600].map((x, i) => (
+    <svg viewBox="0 0 680 170" role="img" aria-label="A volume's history with a tag, a restore and a fork">
+      <line x1={40} y1={60} x2={600} y2={60} stroke={LINE} />
+      {xs.map((x, i) => (
         <g key={x}>
-          <rect x={x - 6} y={64} width={12} height={12} fill={i === 3 ? '#3d6bff' : '#0b0b0d'} stroke="#3d6bff" />
-          <text x={x} y={52} textAnchor="middle" {...T}>c{40 + i}</text>
+          <rect x={x - 7} y={53} width={14} height={14} fill={i === 3 ? '#3d6bff' : '#0d0d10'} stroke={i === 3 ? '#3d6bff' : '#86868d'} />
+          <text x={x} y={40} textAnchor="middle" {...T}>c{40 + i}</text>
         </g>
       ))}
-      <text x={330} y={32} textAnchor="middle" {...TB}>tag: before-migration</text>
-      <text x={600} y={100} textAnchor="middle" {...T}>restore → c46 = c43</text>
-      <path d="M330 76 V150 H560" fill="none" stroke="#a3a3ab" strokeWidth={1.2} strokeDasharray="4 4" />
-      <rect x={560} y={136} width={100} height={28} fill="#0b0b0d" stroke="#a3a3ab" />
-      <text x={610} y={154} textAnchor="middle" {...TB}>fork: data-exp</text>
-      <text x={30} y={196} {...T}>volume “data”: one ordered line of commits. A fork is a new, independent volume from any commit.</text>
+      <text x={310} y={92} textAnchor="middle" {...TB}>tag: before-migration</text>
+      <text x={520} y={92} {...T}>restore → c46 = c43</text>
+      <path d="M310 67 V128 H460" fill="none" stroke="#3d6bff" />
+      <rect x={460} y={118} width={150} height={22} fill="none" stroke="#3d6bff" />
+      <text x={472} y={133} {...TB}>fork: data-exp</text>
     </svg>
   );
 }
@@ -28,111 +28,61 @@ function Branches() {
 export default function VolumesHistoryBranching() {
   return (
     <>
-      <H2 id="versions">Every commit is a version of the whole volume</H2>
       <p>
-        A volume is not just a folder that happens to persist. Every commit, from any mount, from the file API or from a merge, is a complete
-        version of the whole volume, and the volume keeps a line of them. That gives agents something a plain disk never does: a way back, and
-        a way sideways.
+        Every commit to a volume, from any mount, the file API or a merge, is a complete version of the whole volume. That gives agents what a
+        plain disk never does: a way back, and a way sideways. Read the past, pin it with a tag, make it current with a restore, or branch it
+        into a new volume with a fork.
       </p>
-      <Fig caption="History, a tag that pins a version, a restore that makes it current again, and a fork that branches from it.">
+      <Short items={[
+        'Every read can take at: a commit id or a tag. No restore needed to look back.',
+        'Restore adds a new commit; nothing is rewritten, so you can restore the restore.',
+        'Fork makes a new, independent volume from any version: 1.3 s for 199 files on production.',
+      ]} />
+      <Fig caption="FIG. 1 — One ordered line of commits. A tag pins c43, a restore makes it current again, and a fork branches from it.">
         <Branches />
       </Fig>
-      <Code label="Read the history" lang="bash">{`
-$ pt vol log data
-ID                             KIND   WHEN                 AUTHOR              FILES  OVERWROTE  TAGS
-vc_01M5GHR3YA0AMDP8CV9RKNC2D2  api    2026-10-22 00:56:32  api_key:key_…       199    -          -
-vc_01M5GHP34FEBWFQMA0KZP8JZFR  merge  2026-10-22 00:55:30  system              197    -          -
-vc_01M5GHNNWZ5N53CRFMY1WBRR11  merge  2026-10-22 00:55:18  system              194    -          -
-`}</Code>
-      <p>
-        That is real output from our production test: merges folding many sandboxes’ commits into head, then one write through the file API,
-        each with its author and its file count. The dashboard shows the same history and lets you browse the files as of any commit.
-      </p>
-      <p>
-        History keeps the newest 50 commits and the last 7 days of commits, thinned to one per 10 minutes once they are older than an hour.
-        Anything you want to keep longer, you tag.
-      </p>
 
-      <H2 id="read-at">Reading the past without changing anything</H2>
+      <H2 id="history">History and tags</H2>
       <p>
-        Every read takes an <code>at</code>: a commit id or a tag. List, stat or read a file as it was, with no restore and no new commit. This
-        is the cheapest way to compare what an agent produced before and after a change.
+        History keeps the newest 50 commits and the last 7 days, thinned to one per 10 minutes once older than an hour. A tag pins a commit
+        for as long as the tag exists, up to 100 per volume. Read any file as it was with <code>at</code>, without changing anything:
       </p>
-      <Code label="TypeScript SDK" lang="ts">{`
-const before = await vol.files.readText("/report.md", { at: "before-migration" });
-const now    = await vol.files.readText("/report.md");
-const tree   = await vol.files.list("/", { recursive: true, at: "vc_01M5GHP34F…" });
+      <Code label="TypeScript" lang="ts">{`
+await vol.files.readText("/report.md", { at: "before-migration" });
+await vol.files.list("/", { recursive: true, at: "vc_01M5GHP34F…" });
 `}</Code>
 
-      <H2 id="tags">Tags pin a version</H2>
+      <H2 id="restore">Restore</H2>
       <p>
-        A tag points a name at a commit, head by default, and moves if you tag the name again. A tagged commit is kept until the tag is removed,
-        whatever the retention window says. A volume holds up to 100 tags.
+        Restore adds a commit whose contents match the version you name; the version you replaced stays in history. Mounts pick it up like any
+        other change. On production we tagged head, deleted a folder through the file API, restored the tag, and all nine files were back.
       </p>
-      <Code label="CLI" lang="bash">{`
-pt vol tag data before-migration         # pin head
-pt vol tag data nightly-2026-10-22       # one per run, if you like
+      <Code label="Terminal" lang="bash">{`
+pt vol tag data before-cleanup
+pt vol restore data before-cleanup
 `}</Code>
-
-      <H2 id="restore">Restore makes an old version current, without losing the new one</H2>
-      <p>
-        <code>restore</code> adds a new commit whose contents match the version you name. Nothing is rewritten and nothing is lost: the version
-        you replaced stays in history and can be restored in turn. Running mounts pick up the restore like any other change: drive mounts on
-        their own, git mounts at their next pull.
-      </p>
-      <Call title="Measured on production, Oct 22, 2026">
-        We tagged head as <code>before-cleanup</code>, deleted the directory <code>/w10</code> through the file API (a later list returned{' '}
-        <code>path_not_found</code>), then ran <code>pt vol restore … before-cleanup</code>: all 9 files of <code>/w10</code> were back.
-      </Call>
 
       <H2 id="fork">Fork is branching</H2>
       <p>
-        <code>fork</code> creates a new, independent volume from any commit of another. It is instant whatever the volume’s size, because a fork
-        shares the source’s blocks and only stores what changes afterwards. The fork keeps the source’s sync mode, and is made at your
-        organization’s current per-volume size limit if the source was smaller; its filesystem takes the extra space the next time it is mounted
-        writable.
+        A fork is a new, writable volume from any commit, made by sharing the source’s blocks, so its cost does not grow with the volume’s
+        size. It keeps the source’s sync mode and has its own history from there. There is no automatic merge between volumes: copy back the
+        files you want.
       </p>
-      <Code label="CLI" lang="bash">{`
-pt vol fork data data-experiment --at before-migration
-pt sandbox create -t my-template -v data-experiment:/data
+      <Code label="Terminal" lang="bash">{`
+pt vol fork data data-exp --at before-migration
+pt sandbox create -t my-template -v data-exp:/data
 `}</Code>
-      <Call title="Measured on production, Oct 22, 2026">
-        Forking a 199-file volume at a tag took <strong>1.3 s</strong> end to end from the CLI. The fork reported 199 files, the same logical
-        size, a <code>forked_from</code> reference and the source’s <code>sync_mode: drive</code>.
-      </Call>
-      <p>
-        A fork is a branch in the sense that matters for agents: a full, writable copy that diverges freely without touching the original. It is
-        not a branch in the git sense of something you merge back automatically: volumes have no merge between volumes. To bring results back,
-        copy the files you want into the original (<code>pt vol cp</code> down from the fork, then up into the original), or mount both and
-        copy inside a sandbox.
-      </p>
 
       <H2 id="swarms">Patterns for agent swarms</H2>
       <ul>
-        <li>
-          <strong>Checkpoint before anything risky.</strong> Tag head before a migration, a refactor or a long autonomous run. If it goes wrong,
-          restore the tag; if it goes right, the tag is a free record of the starting point.
-        </li>
-        <li>
-          <strong>One branch per experiment.</strong> Fork the prepared dataset or workspace once per variant, mount each fork into its own
-          fleet, and compare outputs with <code>at</code> reads or by mounting the forks side by side read-only.
-        </li>
-        <li>
-          <strong>A shared trunk with private folders.</strong> Keep one drive volume as the trunk, give every agent a <code>subdir</code> to
-          write, and let a coordinator read the whole volume. Conflicts cannot happen, and history still records every agent’s every commit.
-        </li>
-        <li>
-          <strong>Reproducible evaluations.</strong> Use a git-mode volume, tag the version every run starts from, and mount it read-only. Every
-          agent in the fleet sees exactly the same files until you decide otherwise.
-        </li>
+        <li><strong>Checkpoint before anything risky.</strong> Tag head before a long autonomous run; restore if it goes wrong.</li>
+        <li><strong>One branch per experiment.</strong> Fork a prepared dataset once per variant and give each fork its own fleet.</li>
+        <li><strong>Reproducible evaluations.</strong> A commit-and-pull volume, a tag every run starts from, mounted read-only.</li>
       </ul>
-
-      <H2 id="limits">Limits</H2>
-      <p>
-        Stored data per volume, counting history and tags, is capped at four times the volume’s size, so a volume that churns through large
-        files will thin its own history sooner. Tags per volume: 100. Deleting a volume deletes its history too, and is refused while any sandbox
-        has it mounted. A fork is a volume in its own right, with its own name, history and tags.
-      </p>
+      <Call title="Limits">
+        Stored data per volume, history and tags included, is capped at four times its size, so heavy churn thins history sooner. Deleting a
+        volume deletes its history.
+      </Call>
     </>
   );
 }

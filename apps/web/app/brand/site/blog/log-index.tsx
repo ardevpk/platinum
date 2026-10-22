@@ -38,7 +38,7 @@ export default function LogIndex() {
       <div className="lg-title">
         <div>
           <div className="lg-kicker"><span>Log</span></div>
-          <h1>How Platinum works. <span className="dim">Written by the people who build it.</span></h1>
+          <h1>How Platinum works.</h1>
           <p>Long-form notes on sandboxes, volumes and inference: the mechanisms, the numbers, and the trade-offs. Plus a changelog of what shipped.</p>
         </div>
         <span className="lg-date">{ARTICLES.length} articles · {CHANGELOG.length} changes</span>

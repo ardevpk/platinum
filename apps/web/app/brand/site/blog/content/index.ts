@@ -2,7 +2,6 @@
 
 import type { ComponentType } from 'react';
 import ColdStart from './cold-start';
-import EgressSecrets from './egress-secrets';
 import EgressArchitecture from './egress-architecture';
 import EgressCaSecrets from './egress-ca-secrets';
 import EgressRecipes from './egress-recipes';
@@ -23,7 +22,6 @@ export const BODIES: Record<string, ComponentType> = {
   'cold-start': ColdStart,
   'snapshot-fork': SnapshotFork,
   'inference-zero-retention': Inference,
-  'egress-secrets': EgressSecrets,
   'egress-architecture': EgressArchitecture,
   'egress-ca-secrets': EgressCaSecrets,
   'egress-recipes': EgressRecipes,

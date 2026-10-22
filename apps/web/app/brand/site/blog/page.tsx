@@ -2,7 +2,7 @@
 // locked brand system. Long-form articles first, the changelog beneath.
 
 import type { Metadata } from 'next';
-import { Footer, Header } from './chrome';
+import LogChrome from './chrome';
 import LogIndex from './log-index';
 import './blog.css';
 
@@ -14,10 +14,8 @@ export const metadata: Metadata = {
 
 export default function LogConcept() {
   return (
-    <div className="bb lg">
-      <Header />
+    <LogChrome>
       <LogIndex />
-      <Footer />
-    </div>
+    </LogChrome>
   );
 }
