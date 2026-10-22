@@ -5,12 +5,13 @@
 // element on every resize, animated only on screen and frozen to a still
 // frame under prefers-reduced-motion. Edges fade out through a CSS mask on
 // the wrapper (.pa), so nothing ends in a hard panel cut.
-//   volumes    one volume feeding a field of sandboxes: paths fan out, commit
-//              pulses travel back, a few cells light cobalt as they commit
+//   volumes    one glowing volume as the vanishing point of a receding fleet:
+//              sync pulses run out, commits run back, a branch forks off
 //   sandboxes  a field of cells cold-starting in calm waves
 //   inference  token streams: columns of tokens flowing out, phosphor heads
 
 import { useEffect, useRef } from 'react';
+import { drawVolumes } from './volumes-art';
 
 type Kind = 'volumes' | 'sandboxes' | 'inference';
 type Draw = (c: CanvasRenderingContext2D, w: number, h: number, t: number, light: string) => void;
@@ -23,50 +24,9 @@ function rgba(hex: string, a: number) {
 }
 function hash(i: number) { let x = Math.imul(i ^ 0x9e3779b9, 0x85ebca6b); x ^= x >>> 13; x = Math.imul(x, 0xc2b2ae35); return ((x ^ (x >>> 16)) >>> 0) / 4294967296; }
 
-// ── volumes: one volume, many sandboxes ────────────────────────────────────
-const volumes: Draw = (c, w, h, t, light) => {
-  c.fillStyle = INK; c.fillRect(0, 0, w, h);
-  const vx = w * 0.46, vy = h / 2, vs = Math.min(60, h * 0.19);
-  // the field of sandboxes, right of the volume
-  const cell = Math.max(8, Math.round(h / 28)), gap = Math.round(cell * 0.75), p = cell + gap;
-  const x0 = w * 0.62, cols = Math.max(4, Math.floor((w * 0.36) / p)), rows = Math.max(4, Math.floor((h * 0.8) / p));
-  const y0 = (h - rows * p + gap) / 2;
-  const cells: { x: number; y: number; i: number }[] = [];
-  for (let r = 0; r < rows; r++) for (let k = 0; k < cols; k++) cells.push({ x: x0 + k * p, y: y0 + r * p, i: r * cols + k });
-  // paths: a fan from the volume's right edge to the first column of each row
-  c.lineWidth = 1;
-  for (let r = 0; r < rows; r++) {
-    const ty = y0 + r * p + cell / 2;
-    c.strokeStyle = `rgba(${LINE},${0.08 + 0.04 * Math.sin(r)})`;
-    c.beginPath(); c.moveTo(vx + vs / 2, vy);
-    c.bezierCurveTo(vx + vs / 2 + (x0 - vx) * 0.45, vy, x0 - (x0 - vx) * 0.35, ty, x0 - 4, ty); c.stroke();
-    // a pulse along this path: down (pull) or back (commit)
-    const ph = (t * 0.22 + hash(r) * 5) % 1, back = hash(r + 99) < 0.35;
-    const u = back ? 1 - ph : ph;
-    const bx = (s: number) => { const a = vx + vs / 2, b = vx + vs / 2 + (x0 - vx) * 0.45, d = x0 - (x0 - vx) * 0.35, e = x0 - 4; const m = 1 - s; return m * m * m * a + 3 * m * m * s * b + 3 * m * s * s * d + s * s * s * e; };
-    const by = (s: number) => { const m = 1 - s; return m * m * m * vy + 3 * m * m * s * vy + 3 * m * s * s * ty + s * s * s * ty; };
-    c.fillStyle = back ? light : `rgba(${LINE},.7)`;
-    c.fillRect(bx(u) - 1.5, by(u) - 1.5, 3, 3);
-  }
-  // the cells: hairline boxes; some running (filled dim), a few committing (lit)
-  for (const s of cells) {
-    const run = hash(s.i * 7 + 3) < 0.4;
-    const commit = ((t * 0.6 + hash(s.i) * 9) % 4) < 0.5 && hash(s.i + 5) < 0.3;
-    if (commit) { c.fillStyle = light; c.fillRect(s.x, s.y, cell, cell); }
-    else if (run) { c.fillStyle = `rgba(${LINE},.18)`; c.fillRect(s.x, s.y, cell, cell); }
-    else { c.strokeStyle = `rgba(${LINE},.16)`; c.strokeRect(s.x + 0.5, s.y + 0.5, cell - 1, cell - 1); }
-  }
-  // the volume: a stacked block with its commit head readout
-  c.fillStyle = INK; c.fillRect(vx - vs / 2, vy - vs / 2, vs, vs);
-  c.strokeStyle = light; c.lineWidth = 1.5; c.strokeRect(vx - vs / 2 + 0.5, vy - vs / 2 + 0.5, vs - 1, vs - 1);
-  for (let k = 1; k < 4; k++) { c.strokeStyle = rgba(light, 0.5 - k * 0.12); c.strokeRect(vx - vs / 2 + 0.5 - k * 5, vy - vs / 2 + 0.5 + k * 5, vs - 1, vs - 1); }
-  const n = 41 + (Math.floor(t * 0.5) % 9);
-  c.font = `500 11px ${getComputedStyle(document.body).getPropertyValue('--font-plex-mono') || 'ui-monospace'}, monospace`;
-  c.fillStyle = `rgba(${LINE},.75)`; c.textAlign = 'center';
-  c.fillText('volume "data"', vx, vy + vs / 2 + 26);
-  c.fillStyle = rgba(light, 0.95);
-  c.fillText(`head c${n} → c${n + 1}`, vx, vy + vs / 2 + 44);
-};
+// ── volumes: one volume, an endless fleet in sync (volumes-art.ts) ─────────
+const volumes: Draw = (c, w, h, t, light) =>
+  drawVolumes(c, w, h, t, light, getComputedStyle(document.body).getPropertyValue('--font-plex-mono') || 'ui-monospace');
 
 // ── sandboxes: cells cold-starting in calm waves ───────────────────────────
 const sandboxes: Draw = (c, w, h, t, light) => {
