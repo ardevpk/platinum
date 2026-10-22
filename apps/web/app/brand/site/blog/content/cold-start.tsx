@@ -1,8 +1,11 @@
-// Booting a sandbox in 400 ms. Sources: docs/FEATURES.md (warm-claim create,
-// cold-boot create, warm pool refill by restore_clone ~50–100 ms vs ~1.1 s cold),
-// docs/LIMITATIONS.md (definitions, the phase breakdown measured on one test host,
-// the pool-exhaustion cliff), docs/stateful-fork-snapshots.md (stateful templates,
-// cold-boot fallback).
+// Booting a sandbox in 400 ms. Sources: apps/api/src/seedBaker.ts (no pools:
+// nothing idles, zero pre-booted spares — hard product rule 2026-06-10, commit
+// 7440d2d1c; templates baked into snapshot files on every ready host; spawns
+// CoW-fork the snapshot on demand, create→running ~0.4 s, fully-ready runtime
+// ~0.9 s), apps/api/src/restoreColdFallback.ts (one cold boot when a restore
+// fails), docs/stateful-fork-snapshots.md (stateful templates; /fork is
+// disk-only and cold-boots). docs/FEATURES.md and LIMITATIONS.md still
+// describe the deleted warm pool: do not source pool claims from them.
 
 import { Call, Code, Fig, H2, LINE, Short, T, TB } from './prose';
 
@@ -15,15 +18,15 @@ function PathDiagram() {
     </g>
   );
   return (
-    <svg viewBox="0 0 680 186" role="img" aria-label="The warm path and the cold path of a create">
-      {step(0, 24, 150, 'pool has a VM?', 'one DB transaction')}
-      <text x={162} y={44} {...T}>yes · warm</text>
-      <line x1={150} y1={48} x2={250} y2={48} stroke="#8b7bff" />
-      {step(250, 24, 190, 'claim pre-booted VM', 're-own it, inject env', true)}
-      <line x1={440} y1={48} x2={470} y2={48} stroke="#8b7bff" />
-      {step(470, 24, 200, 'running', 'first command next', true)}
-      <line x1={75} y1={72} x2={75} y2={118} stroke={LINE} />
-      <text x={84} y={100} {...T}>no · cold</text>
+    <svg viewBox="0 0 680 186" role="img" aria-label="Two ways a create starts a sandbox: restore a baked snapshot, or boot">
+      {step(0, 24, 160, 'baked snapshot?', 'stateful template')}
+      <text x={172} y={44} {...T}>yes · restore</text>
+      <line x1={160} y1={48} x2={260} y2={48} stroke="#8b7bff" />
+      {step(260, 24, 190, 'CoW-fork the image', 'memory + disk, on demand', true)}
+      <line x1={450} y1={48} x2={480} y2={48} stroke="#8b7bff" />
+      {step(480, 24, 190, 'running', 'processes already up', true)}
+      <line x1={80} y1={72} x2={80} y2={118} stroke={LINE} />
+      <text x={89} y={100} {...T}>no · boot</text>
       {step(0, 118, 140, 'reflink rootfs', 'no bytes copied')}
       {step(155, 118, 120, 'network', 'TAP device')}
       {step(290, 118, 165, 'Cloud Hypervisor', 'own kernel boots')}
@@ -37,62 +40,52 @@ export default function ColdStart() {
     <>
       <p>
         Every sandbox is a full computer with its own kernel, run by Cloud Hypervisor: a stronger boundary than a container, which shares
-        the host’s kernel. A real VM usually costs boot time. We promise a running sandbox about 400 ms after the create call, and most
-        creates never boot a kernel at all.
+        the host’s kernel. We start each one on demand. There is no pool of idle machines waiting for you: nothing is booted ahead of time,
+        and nothing idles on your bill or ours.
       </p>
       <Short items={[
-        'Most creates claim a VM booted ahead of demand, in one database transaction.',
-        'Pools refill by restoring a snapshot, about 50–100 ms instead of about a second for a cold boot.',
-        'When a pool runs dry, creates fall back to a real boot; that is the edge of the promise.',
+        'No warm pools: every sandbox starts when you ask for it.',
+        'A stateful template restores from a snapshot baked on every host, about 0.4 s to running.',
+        'Anything else boots for real, from a copy-on-write clone of the template’s disk.',
       ]} />
 
-      <H2 id="warm">Claim, don’t boot</H2>
+      <H2 id="bake">Bake once, restore on demand</H2>
       <p>
-        Each host keeps a warm pool per template: VMs started ahead of demand, idle, owned by an internal account that is never listed or
-        billed. A create that can use one re-owns it for your organization, injects your environment and returns. No hypervisor starts.
+        A <strong>stateful</strong> template is baked once: a short-lived builder VM boots, waits for your readiness check, and the host
+        snapshots the running VM, memory included, then deletes the builder. The snapshot is a file, kept on every ready host.
       </p>
       <p>
-        The pool refills in the background with <code>restore_clone</code>: a host snapshots a ready VM once per template and restores new
-        members from it, roughly 50 to 100 ms each. Clones of one snapshot share identical memory pages, so a full pool costs less RAM than
-        its VMs added up.
+        A create from that template copy-on-write forks the snapshot. The sandbox comes up mid-flight, with your dev server or language
+        server already running: about 0.4 s from create to running, and about 0.9 s to a fully ready runtime.
       </p>
-      <Fig caption="FIG. 1 — A create takes the warm path when the pool has a VM, and boots for real only when it does not.">
+      <Fig caption="FIG. 1 — A create restores a baked snapshot when the template has one, and boots a kernel when it does not. Neither waits on an idle machine.">
         <PathDiagram />
       </Fig>
 
-      <H2 id="cold">The cold path</H2>
+      <H2 id="boot">The boot path</H2>
       <p>
-        With an empty pool, the host clones the template’s root filesystem with a copy-on-write reflink, sets up a network interface, starts
-        Cloud Hypervisor and waits for the in-VM agent to answer over vsock. Environment variables are written in before boot, so the first
-        process sees them.
+        Without a baked snapshot, the host clones the template’s root filesystem with a copy-on-write reflink (no bytes copied), sets up a
+        network interface, starts Cloud Hypervisor and waits for the in-VM agent to answer over vsock. Environment variables are written in
+        before boot, so the first process sees them.
       </p>
       <p>
-        A template can also be <strong>stateful</strong>: the build waits for your readiness check, then snapshots the running VM, memory
-        included, so every sandbox resumes with your dev server or language server already up. If a memory restore fails, the create retries
-        once as a cold boot and records the fallback in the sandbox’s metadata.
-      </p>
-
-      <H2 id="measure">How we measure</H2>
-      <p>
-        We keep three terms apart. <strong>Warm allocation</strong> claims a pool VM. A <strong>cold boot</strong> starts a hypervisor.{' '}
-        <strong>First-exec ready</strong> runs from the create call to the first command returning, the number a user feels. On one test
-        host, warm allocation took 14 ms at the median, a cold boot 98 ms, first-exec ready 22 ms, and a command round trip 4 ms. The 400 ms
-        we quote is the end-to-end figure through the public API, network included.
+        The boot path is also the safety net. If a snapshot restore fails, the same sandbox gets one cold boot on the same host instead of a
+        failed start.
       </p>
       <Code label="Terminal" lang="bash">{`
 SBX=$(pt sandbox create -t pt-base -q)
 pt sandbox exec $SBX 'python3 -c "print(2+2)"'
 `}</Code>
 
-      <H2 id="cliff">Where the cliff is</H2>
+      <H2 id="why">Why no pool</H2>
       <p>
-        A pool can run dry. When a burst drains a host’s pool, creates go through cold boot until it refills, and on the same test host
-        throughput dropped from about 26 sandboxes a second to about one. Placement spreads a fleet across hosts so a burst draws on many pools
-        at once, and prewarming templates on publish is behind a flag today.
+        A pool of pre-booted machines makes one number fast and everything else worse: idle VMs cost memory on every host, a burst drains them
+        and falls off a cliff, and someone pays for machines nobody is using. Snapshots are files. They cost disk, not RAM, and a host can fork
+        the same one as many times as it has room for.
       </p>
-      <Call title="After the first boot">
-        A sandbox rarely boots twice. <code>stop</code> saves memory where it can, so <code>start</code> resumes with processes intact, and{' '}
-        <code>auto_stop_minutes</code> stops idle boxes for you.
+      <Call title="After the first start">
+        A sandbox rarely starts from scratch twice. <code>stop</code> keeps its state so <code>start</code> picks up where it left off,
+        and <code>auto_stop_minutes</code> stops idle boxes for you.
       </Call>
     </>
   );
