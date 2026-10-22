@@ -5,8 +5,8 @@
 // element on every resize, animated only on screen and frozen to a still
 // frame under prefers-reduced-motion. Edges fade out through a CSS mask on
 // the wrapper (.pa), so nothing ends in a hard panel cut.
-//   volumes    one glowing volume as the vanishing point of a receding fleet:
-//              sync pulses run out, commits run back, a branch forks off
+//   volumes    one volume seen from above, the fleet tiled around it in square
+//              rings: a sync wave ripples out, commits hop in, a fork slides off
 //   sandboxes  a field of cells cold-starting in calm waves
 //   inference  token streams: columns of tokens flowing out, phosphor heads
 
@@ -24,7 +24,7 @@ function rgba(hex: string, a: number) {
 }
 function hash(i: number) { let x = Math.imul(i ^ 0x9e3779b9, 0x85ebca6b); x ^= x >>> 13; x = Math.imul(x, 0xc2b2ae35); return ((x ^ (x >>> 16)) >>> 0) / 4294967296; }
 
-// ── volumes: one volume, an endless fleet in sync (volumes-art.ts) ─────────
+// ── volumes: one volume, the shared floor of the fleet (volumes-art.ts) ────
 const volumes: Draw = (c, w, h, t, light) =>
   drawVolumes(c, w, h, t, light, getComputedStyle(document.body).getPropertyValue('--font-plex-mono') || 'ui-monospace');
 
