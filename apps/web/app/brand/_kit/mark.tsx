@@ -60,6 +60,7 @@ export function Letters({ size = 14, cut = 'drawn', stroke }: { size?: number; c
  */
 export const FACES = {
   syncopate: { name: 'Syncopate', css: '', track: '0', scale: 1 },
+  jbm: { name: 'JetBrains Mono (v1)', css: 'var(--font-jetbrains)', track: '0.22em', scale: 1.36 },
   drawn: { name: 'Drawn', css: '', track: '0', scale: 1 },
   unbounded: { name: 'Unbounded', css: 'var(--font-unbounded)', track: '0.12em', scale: 1.36 },
   michroma: { name: 'Michroma', css: 'var(--font-michroma)', track: '0.18em', scale: 1.38 },
@@ -79,21 +80,50 @@ export function SyncopateLetters({ size = 14 }: { size?: number }) {
   );
 }
 
-/** Mark + PLATINUM, cap height `size` px, with an optional Doto suffix. */
-export function Wordmark({ size = 14, suffix, mark = true, cut = 'drawn', face = 'syncopate' }: { size?: number; suffix?: string; mark?: boolean; cut?: Cut; face?: Face }) {
+/** The logo faces the Tweaks panel can switch between (see TWEAKS in tweaks.ts). */
+export const LOGO_FACES = ['syncopate', 'drawn', 'jbm', 'unbounded', 'michroma'] as const;
+export type LogoFace = (typeof LOGO_FACES)[number];
+
+function Lockup({ size, face, mark, cut, markVariant }: { size: number; face: LogoFace; mark: boolean; cut: Cut; markVariant?: MarkVariant }) {
   // The mark is LOCKUP.mark cap heights tall and the letters' box is exactly
   // the cap height, so flex centring puts the caps on the mark's centre line.
   // Below 16 px the mark would lose its atom; it never goes smaller here.
-  const m = Math.max(16, Math.round(size * LOCKUP.mark));
-  const drawnGap = (size * MARK_GAP) / CAP;
+  const m = face === 'syncopate' ? Math.max(16, Math.round(size * LOCKUP.mark)) : Math.max(size, 16);
+  const gap = face === 'syncopate' ? size * LOCKUP.gap : face === 'jbm' ? size : (size * MARK_GAP) / CAP;
+  const marks = markVariant
+    ? <PtMark size={m} variant={markVariant} />
+    : <><span className="wm-m-face"><PtMark size={m} variant="face" /></span><span className="wm-m-plain"><PtMark size={m} variant="plain" /></span></>;
   return (
-    <span style={{ display: 'inline-flex', alignItems: 'center', gap: face === 'syncopate' ? size * LOCKUP.gap : drawnGap, lineHeight: 1, whiteSpace: 'nowrap' }}>
-      {mark && <PtMark size={face === 'syncopate' ? m : Math.max(size, 16)} />}
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap }}>
+      {mark && (markVariant ? marks : <span className="wm-marks">{marks}</span>)}
       {face === 'syncopate'
         ? <SyncopateLetters size={size} />
         : face === 'drawn'
           ? <Letters size={size} cut={cut} />
-          : <span style={{ fontFamily: FACES[face].css, fontSize: size * FACES[face].scale, letterSpacing: FACES[face].track, lineHeight: 1, fontWeight: face === 'unbounded' ? 300 : 400 }}>PLATINUM</span>}
+          : face === 'jbm'
+            ? <span style={{ fontFamily: "var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace", fontSize: size * 1.36, letterSpacing: '0.22em', lineHeight: 1 }}>PLATINUM</span>
+            : <span style={{ fontFamily: FACES[face].css, fontSize: size * FACES[face].scale, letterSpacing: FACES[face].track, lineHeight: 1, fontWeight: face === 'unbounded' ? 300 : 400 }}>PLATINUM</span>}
+    </span>
+  );
+}
+
+/**
+ * Mark + PLATINUM, cap height `size` px, with an optional Doto suffix.
+ * Without `face`, every logo face renders and CSS shows the one the Tweaks
+ * panel picked (html[data-tw-logo], default Syncopate; html[data-tw-mark]
+ * picks the face-centred or the plain square). Pass `face` (and
+ * `markVariant`) to pin one, as the brand book's comparisons do.
+ */
+export function Wordmark({ size = 14, suffix, mark = true, cut = 'drawn', face, markVariant }: {
+  size?: number; suffix?: string; mark?: boolean; cut?: Cut; face?: LogoFace; markVariant?: MarkVariant;
+}) {
+  return (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: size * 0.15, lineHeight: 1, whiteSpace: 'nowrap' }}>
+      {face
+        ? <Lockup size={size} face={face} mark={mark} cut={cut} markVariant={markVariant ?? 'face'} />
+        : <span className="wm-auto">
+            {LOGO_FACES.map((f) => <span key={f} className={`wm-v wm-v-${f}`}><Lockup size={size} face={f} mark={mark} cut={cut} markVariant={markVariant} /></span>)}
+          </span>}
       {suffix && (
         <span style={{ fontFamily: 'var(--font-doto), monospace', fontWeight: 700, fontSize: size * 1.5, letterSpacing: '0.02em', lineHeight: 1, marginLeft: size * 0.15, textTransform: 'lowercase', fontVariationSettings: '"ROND" 100' }}>
           {suffix}

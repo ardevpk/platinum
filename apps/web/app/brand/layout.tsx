@@ -6,6 +6,7 @@
 // Syncopate, Unbounded and Michroma load only for the wordmark comparison.
 
 import { Doto, Geist, Geist_Mono, IBM_Plex_Mono, IBM_Plex_Sans, Inter_Tight, Michroma, Syncopate, Unbounded } from 'next/font/google';
+import Tweaks from './_kit/tweaks';
 import './_kit/brand.css';
 
 const doto = Doto({ subsets: ['latin'], weight: 'variable', axes: ['ROND'], variable: '--font-doto', display: 'swap' });
@@ -21,5 +22,5 @@ const unbounded = Unbounded({ subsets: ['latin'], weight: '300', variable: '--fo
 const VARS = [doto, geist, geistMono, plexSans, plexMono, interTight, michroma, syncopate, unbounded].map((f) => f.variable).join(' ');
 
 export default function BrandLayout({ children }: { children: React.ReactNode }) {
-  return <div className={VARS}>{children}</div>;
+  return <div className={VARS}>{children}<Tweaks /></div>;
 }
