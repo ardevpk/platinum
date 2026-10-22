@@ -58,7 +58,66 @@ const rect = (x: number, y: number, w: number, h: number): Placement['quad'] => 
 const backPrint = (print: PrintKey, ratio = 1.25): Placement => ({ print, mode: 'ink', quad: rect(472, 262, 540, 540 * ratio) });
 const chestMark: Placement = { print: 'chest-mark', mode: 'ink', quad: rect(800, 330, 250, 125) };
 
+/** Drop 002 is sold out: every product shows it, and nothing can be added. */
+export const SOLD_OUT = true;
+
+const lockupChest: Placement = { print: 'lockup-chest', mode: 'ink', quad: rect(770, 352, 300, 90) };
+
 export const PRODUCTS: Product[] = [
+  {
+    slug: 'ai-agent-cloud-tee',
+    name: 'The AI Agent Cloud Tee',
+    price: 54,
+    kind: 'tee',
+    colorway: 'Faded Black',
+    sizes: APPAREL,
+    views: [
+      { id: 'back', label: 'Back', photo: { ...TEE_BACK, placements: [backPrint('cloud-back', 1.25)] } },
+      { id: 'front', label: 'Front', photo: { ...TEE_FRONT, placements: [lockupChest] } },
+      { id: 'detail', label: 'Print detail', detail: { of: 'back', cx: 0.5, cy: 0.42, zoom: 2.2 } },
+      { id: 'print', label: 'Print file', flat: 'cloud-back', bg: '#1b1b1d' },
+    ],
+    blurb: 'The homepage hero, on your back.',
+    description: [
+      'A field of agent cells receding to a violet horizon, every one its own computer, with THE AI AGENT CLOUD set above it in the logo’s own Syncopate.',
+      'The lockup sits small on the chest.',
+    ],
+    specs: [
+      ['Body', '260 gsm heavyweight jersey, 100% cotton'],
+      ['Wash', 'Pigment-dyed, enzyme-washed'],
+      ['Back', 'Water-based screen print, platinum white + one violet'],
+      ['Front', 'Lockup, screen printed'],
+      ['Fit', 'Oversized, dropped shoulder'],
+    ],
+    printFile: { key: 'cloud-back', scale: 3.6, label: 'Back print, PNG 3600 × 4500' },
+    line: SANDBOXES,
+  },
+  {
+    slug: 'reveal-hoodie',
+    name: 'Reveal Hoodie',
+    price: 120,
+    kind: 'hoodie',
+    colorway: 'Washed Black',
+    sizes: APPAREL,
+    views: [
+      { id: 'back', label: 'Back', photo: { ...HOODIE_BACK, placements: [{ print: 'reveal-back', mode: 'ink', quad: rect(262, 590, 576, 323) }] } },
+      { id: 'front', label: 'Front', photo: { ...HOODIE, placements: [{ print: 'lockup-chest', mode: 'ink', quad: rect(600, 600, 210, 63) }] } },
+      { id: 'detail', label: 'Print detail', detail: { of: 'back', cx: 0.5, cy: 0.54, zoom: 2.2 } },
+      { id: 'print', label: 'Print file', flat: 'reveal-back', bg: '#1b1b1d' },
+    ],
+    blurb: 'The bottom of the site, across your back.',
+    description: [
+      'PLATINUM in the logo’s Syncopate, edge to edge across the shoulders, with the violet grain rising behind it, the way the site ends.',
+    ],
+    specs: [
+      ['Body', '450 gsm brushed-back fleece, 100% cotton'],
+      ['Wash', 'Garment-dyed, stone-washed black'],
+      ['Back', 'Water-based screen print, white + violet halftone'],
+      ['Front', 'Lockup, screen printed'],
+      ['Fit', 'Boxy, dropped shoulder'],
+    ],
+    printFile: { key: 'reveal-back', scale: 3.6, label: 'Back print, PNG 3600 × 2016' },
+  },
   {
     slug: 'platinum-dev-tee',
     name: 'Platinum Dev Tee',
@@ -287,6 +346,7 @@ export const PRODUCTS: Product[] = [
       ['Sizes', '2 in to 4 in'],
     ],
     printFile: { key: 'sticker-sheet', scale: 3, label: 'Sheet, PNG 3000 × 3300' },
+    tile: 'sheet',
   },
 ];
 

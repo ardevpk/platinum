@@ -5,7 +5,10 @@
 // brand violet used sparingly; numbers are set in Doto, labels in IBM Plex
 // Mono, text in Geist, and the name is always the drawn wordmark.
 
-import { drawWordmark, rgba, rng } from '../_kit/gen';
+import { rgba, rng } from '../_kit/gen';
+import { markPathAt } from '../_kit/wordmark-geometry.mjs';
+import { SYNC_CAP, SYNC_PATH, SYNC_WIDTH } from '../_kit/syncopate-wordmark.mjs';
+import { GLYPHS, SPACE } from './syncopate-glyphs';
 import { DEV_ASSETS, devBack, devPoster, loadAssets } from './dev-print';
 
 export type Fonts = { mono: string; doto: string; sans: string };
@@ -31,6 +34,40 @@ export const INK = '#0b0b0d';
 type C = CanvasRenderingContext2D;
 type LS = C & { letterSpacing: string };
 type P = [number, number];
+
+// ── the logo and Syncopate lines, as paths ────────────────────────────────
+
+/** The logo lockup (mark + outlined Syncopate), cap height `cap`, top-left at
+ *  the mark's top edge. Returns its width. Same geometry as <Wordmark>. */
+export function lockup(ctx: C, x: number, y: number, cap: number, color: string, withMark = true): number {
+  const M = 1.45 * cap, G = 0.95 * cap, k = cap / SYNC_CAP;
+  ctx.save(); ctx.fillStyle = color;
+  if (withMark) ctx.fill(new Path2D(markPathAt(x, y, M)), 'evenodd');
+  ctx.translate(withMark ? x + M + G : x, withMark ? y + (M - cap) / 2 : y); ctx.scale(k, k);
+  ctx.fill(new Path2D(SYNC_PATH)); ctx.restore();
+  return (withMark ? M + G : 0) + SYNC_WIDTH * k;
+}
+export const lockupWidth = (cap: number, withMark = true) => (withMark ? 2.4 * cap : 0) + SYNC_WIDTH * (cap / SYNC_CAP);
+
+/** Width of an uppercase Syncopate line at cap height `cap`, tracking in em-ish cap units. */
+export function syncWidth(s: string, cap: number, track = 0.18) {
+  const k = cap / 100; let w = 0;
+  for (let i = 0; i < s.length; i++) w += (s[i] === ' ' ? SPACE : GLYPHS[s[i]]?.a ?? SPACE) * k + (i < s.length - 1 ? track * cap * 1.49 : 0);
+  return w;
+}
+/** Sets an uppercase line in Syncopate as paths; `y` is the cap line. */
+export function syncText(ctx: C, s: string, x: number, y: number, cap: number, color: string, align: CanvasTextAlign = 'left', track = 0.18) {
+  const k = cap / 100, w = syncWidth(s, cap, track);
+  let cx = align === 'center' ? x - w / 2 : align === 'right' ? x - w : x;
+  ctx.save(); ctx.fillStyle = color;
+  for (let i = 0; i < s.length; i++) {
+    const g = GLYPHS[s[i]];
+    if (g) { ctx.save(); ctx.translate(cx, y); ctx.scale(k, k); ctx.fill(new Path2D(g.d)); ctx.restore(); }
+    cx += (s[i] === ' ' ? SPACE : g?.a ?? SPACE) * k + track * cap * 1.49;
+  }
+  ctx.restore();
+  return w;
+}
 
 // ── primitives ────────────────────────────────────────────────────────────
 
@@ -369,7 +406,7 @@ function pcuBlueprint(ctx: C, W: number, _H: number, F: Fonts) {
   ctx.strokeStyle = rgba(WHITE, 0.85); ctx.lineWidth = 2 * u;
   ctx.strokeRect(tx, ty, tw, th);
   line(ctx, [[tx, ty + 110 * u], [tx + tw, ty + 110 * u]], rgba(WHITE, 0.85), 2 * u);
-  drawWordmark(ctx, tx + 28 * u, ty + 34 * u, 40 * u, WHITE);
+  lockup(ctx, tx + 28 * u, ty + 30 * u, 28 * u, WHITE);
   text(ctx, 'COMPUTE UNIT', tx + tw - 28 * u, ty + 70 * u, { font: `500 ${30 * u}px ${F.mono}`, color: WHITE, align: 'right', ls: 6 * u });
   const cells: [string, string][] = [['MODEL', 'PCU-1'], ['BOOT', '400 MS'], ['ISOLATION', 'MICROVM'], ['BILLING', 'PER SECOND']];
   const cw = tw / 4;
@@ -485,7 +522,7 @@ function scaleBack(ctx: C, W: number, _H: number, F: Fonts) {
     if (i < rows.length - 1) for (let t = 1; t < 5; t++) line(ctx, [[rail - 6 * u, y + (step * t) / 5], [rail + 6 * u, y + (step * t) / 5]], rgba(WHITE, 0.5), 1.2 * u);
   });
   line(ctx, [[80 * u, 1170 * u], [920 * u, 1170 * u]], rgba(WHITE, 0.8), 2 * u);
-  drawWordmark(ctx, 80 * u, 1195 * u, 26 * u, WHITE);
+  lockup(ctx, 80 * u, 1192 * u, 18 * u, WHITE);
   text(ctx, 'ISOLATION AT EVERY SCALE', 920 * u, 1219 * u, { font: `500 ${16 * u}px ${F.mono}`, color: rgba(WHITE, 0.7), ls: 3 * u, align: 'right' });
 }
 
@@ -543,7 +580,7 @@ function swarmBack(ctx: C, W: number, _H: number, F: Fonts) {
   }
   text(ctx, '1,000,000,000', 500 * u, 1030 * u, { font: `800 ${70 * u}px ${F.doto}`, color: WHITE, align: 'center', ls: 2 * u });
   text(ctx, 'AGENTS. ONE FILESYSTEM.', 500 * u, 1100 * u, { font: `500 ${26 * u}px ${F.mono}`, color: WHITE, align: 'center', ls: 6 * u });
-  drawWordmark(ctx, 500 * u - (1132 * 22 * u / 100) / 2, 1160 * u, 22 * u, rgba(WHITE, 0.75));
+  lockup(ctx, 500 * u - lockupWidth(16 * u) / 2, 1160 * u, 16 * u, rgba(WHITE, 0.75));
 }
 
 // ── 5. Cap ────────────────────────────────────────────────────────────────
@@ -552,6 +589,96 @@ function swarmBack(ctx: C, W: number, _H: number, F: Fonts) {
 function capFront(ctx: C, W: number) {
   mark(ctx, W * 0.14, W * 0.14, W * 0.72, '#e4e4e8');
   embroider(ctx, 0, 0, W, W, W * 2);
+}
+
+// ── 8. The AI Agent Cloud (the homepage hero, as a back print) ───────────
+
+/** A tilted plane of agent cells receding to a violet horizon, the way hero A
+ *  draws it; THE AI AGENT CLOUD set in Syncopate above. 1000 × 1250. */
+function cloudBack(ctx: C, W: number, _H: number, F: Fonts) {
+  const u = W / 1000;
+  // horizon glow: fine violet stipple in a soft ellipse, feathered on every side
+  const hz = 420 * u, r = rng(78), gx = 500 * u, rx = 470 * u, ry = 150 * u;
+  for (let i = 0; i < 42000; i++) {
+    const a = r() * Math.PI * 2, d = Math.sqrt(r());
+    const x = gx + Math.cos(a) * d * rx, y = hz - 30 * u + Math.sin(a) * d * ry * (Math.sin(a) < 0 ? 1.15 : 0.55);
+    const w = Math.pow(1 - d, 1.6);
+    if (r() > w) continue;
+    ctx.fillStyle = rgba(VIOLET, 0.25 + 0.7 * w);
+    const sz = (0.8 + r() * 1.0) * u; ctx.fillRect(x, y, sz, sz);
+  }
+  // the plane, in true perspective: world cells (X, Z) projected toward a
+  // vanishing point on the horizon; near rows large, far rows hairline. It is
+  // drawn on its own layer, then masked: an ellipse so no straight edge shows,
+  // and a fade at the horizon so the far rows melt into the glow.
+  const L = document.createElement('canvas'); L.width = ctx.canvas.width; L.height = ctx.canvas.height;
+  const lc = L.getContext('2d')!; lc.setTransform(ctx.getTransform());
+  const f = 330 * u, camH = 1.6, vx = 500 * u;
+  const proj = (X: number, Z: number): [number, number] => [vx + (X * f) / Z, hz + (camH * f) / Z];
+  const cw = 0.5, cd = 0.2, sx = 0.74, sz = 0.3;
+  for (let zi = 120; zi >= 0; zi--) {
+    const z0 = 0.78 + zi * sz, z1 = z0 + cd;
+    const near = Math.min(1, 1.6 / z0);
+    for (let xi = -70; xi <= 70; xi++) {
+      const x0 = xi * sx + (zi % 2 ? sx / 2 : 0) - cw / 2, x1 = x0 + cw;
+      const p0 = proj(x0, z1), p1 = proj(x1, z1), p2 = proj(x1, z0), p3 = proj(x0, z0);
+      if (p2[0] < -40 * u || p3[0] > W + 40 * u) continue;
+      const h = Math.sin(xi * 127.1 + zi * 311.7) * 43758.5453, lit = h - Math.floor(h) < 0.022 && zi > 2;
+      lc.beginPath(); lc.moveTo(p0[0], p0[1]); lc.lineTo(p1[0], p1[1]); lc.lineTo(p2[0], p2[1]); lc.lineTo(p3[0], p3[1]); lc.closePath();
+      if (lit) { lc.fillStyle = rgba(VIOLET, 0.25 + 0.3 * near); lc.fill(); }
+      lc.strokeStyle = lit ? VIOLET : rgba(WHITE, 0.12 + 0.8 * near);
+      lc.lineWidth = Math.max(0.9 * u, 2.2 * u * near);
+      lc.stroke();
+    }
+  }
+  lc.save();
+  lc.globalCompositeOperation = 'destination-in';
+  lc.translate(500 * u, 640 * u); lc.scale(1, 0.8);
+  const vg = lc.createRadialGradient(0, 0, 0, 0, 0, 560 * u);
+  vg.addColorStop(0, 'rgba(0,0,0,1)'); vg.addColorStop(0.55, 'rgba(0,0,0,1)'); vg.addColorStop(1, 'rgba(0,0,0,0)');
+  lc.fillStyle = vg; lc.fillRect(-2000 * u, -2000 * u, 4000 * u, 4000 * u);
+  lc.restore();
+  lc.save(); lc.globalCompositeOperation = 'destination-out';
+  const hf = lc.createLinearGradient(0, hz - 2 * u, 0, hz + 90 * u); hf.addColorStop(0, 'rgba(0,0,0,0.85)'); hf.addColorStop(1, 'rgba(0,0,0,0)');
+  lc.fillStyle = hf; lc.fillRect(0, hz - 2 * u, W, 92 * u);
+  lc.restore();
+  ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(L, 0, 0); ctx.restore();
+  // the title, drawn last so the masks above never touch it
+  syncText(ctx, 'THE AI AGENT CLOUD', 500 * u, 64 * u, 40 * u, WHITE, 'center', 0.16);
+  text(ctx, 'SANDBOXES · VOLUMES · INFERENCE', 500 * u, 160 * u, { font: `500 ${17 * u}px ${F.mono}`, color: rgba(WHITE, 0.72), ls: 5 * u, align: 'center' });
+}
+
+/** Left chest: the lockup, small. 400 × 120. */
+function lockupChest(ctx: C, W: number) {
+  const cap = W / lockupWidth(1) * 0.94;
+  lockup(ctx, W * 0.03, (W * 0.3 - 1.45 * cap) / 2, cap, '#ececef');
+}
+
+// ── 9. Reveal (the site's footer, worn) ───────────────────────────────────
+
+/** PLATINUM across the back, edge to edge, with the grain glowing up behind
+ *  it and one small line under. 1000 × 560. */
+function revealBack(ctx: C, W: number, H: number, F: Fonts) {
+  const u = W / 1000, r = rng(21);
+  // grain rising from below the word: a soft ellipse, feathered everywhere
+  const cx = 500 * u, cy = H * 0.86, rx = 560 * u, ry = H * 0.55;
+  for (let i = 0; i < 52000; i++) {
+    const a = r() * Math.PI * 2, d = Math.sqrt(r());
+    const x = cx + Math.cos(a) * d * rx, y = cy + Math.sin(a) * d * ry;
+    if (y > H || x < 0 || x > W) continue;
+    const w = Math.pow(1 - d, 1.4);
+    if (r() > w) continue;
+    ctx.fillStyle = rgba(VIOLET, 0.2 + 0.7 * w);
+    const s = (0.8 + r() * 1.1) * u; ctx.fillRect(x, y, s, s);
+  }
+  ctx.save(); ctx.globalCompositeOperation = 'destination-out';
+  const g = ctx.createLinearGradient(0, H * 0.82, 0, H); g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(1, 'rgba(0,0,0,1)');
+  ctx.fillStyle = g; ctx.fillRect(0, H * 0.82, W, H * 0.18); ctx.restore();
+  const cap = (W * 0.96) / SYNC_WIDTH * SYNC_CAP, top = 150 * u;
+  ctx.save(); ctx.translate(W * 0.02, top); ctx.scale(cap / SYNC_CAP, cap / SYNC_CAP);
+  ctx.fillStyle = '#f2f2f5'; ctx.fill(new Path2D(SYNC_PATH)); ctx.restore();
+  text(ctx, 'THE AI AGENT CLOUD', 20 * u, top + cap + 64 * u, { font: `500 ${15 * u}px ${F.mono}`, color: rgba(WHITE, 0.85), ls: 4 * u });
+  text(ctx, 'PLATINUM.DEV', W - 20 * u, top + cap + 64 * u, { font: `500 ${15 * u}px ${F.mono}`, color: rgba(WHITE, 0.85), ls: 4 * u, align: 'right' });
 }
 
 // ── 7. Mission stickers (each a die-cut piece on transparency) ────────────
@@ -654,7 +781,8 @@ function stickerSheet(ctx: C, W: number, H: number, F: Fonts) {
 
 export type PrintKey =
   | 'pcu-blueprint' | 'chest-mark' | 'laptop-stickers' | 'patch-back' | 'patch-chest' | 'scale-back'
-  | 'swarm-back' | 'cap-front' | 'sticker-sheet' | 'dev-back' | 'dev-poster';
+  | 'swarm-back' | 'cap-front' | 'sticker-sheet' | 'dev-back' | 'dev-poster'
+  | 'cloud-back' | 'lockup-chest' | 'reveal-back';
 
 type PrintSpec = { w: number; h: number; draw: (ctx: C, W: number, H: number, F: Fonts) => void; assets?: string[] };
 
@@ -670,6 +798,9 @@ export const PRINTS: Record<PrintKey, PrintSpec> = {
   'swarm-back': { w: 1000, h: 1250, draw: swarmBack },
   'cap-front': { w: 400, h: 400, draw: (c, W) => capFront(c, W) },
   'sticker-sheet': { w: 1000, h: 1100, draw: stickerSheet },
+  'cloud-back': { w: 1000, h: 1250, draw: cloudBack },
+  'lockup-chest': { w: 400, h: 120, draw: (c, W) => lockupChest(c, W) },
+  'reveal-back': { w: 1000, h: 560, draw: revealBack },
 };
 
 export function printSize(key: PrintKey) { return PRINTS[key]; }
