@@ -15,7 +15,7 @@ const GROUPS = [
 
 type Key = (typeof GROUPS)[number]['key'];
 type State = Record<Key, string>;
-const DEFAULTS: State = { logo: 'syncopate', mark: 'face', font: 'geist' };
+const DEFAULTS: State = { logo: 'drawn', mark: 'face', font: 'geist' };
 const STORE = 'pt-tweaks';
 
 function apply(s: State) {

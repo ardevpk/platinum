@@ -1176,13 +1176,13 @@ html.pt-boot-light body { background: #ffffff; }
 
 /* ── Logo + type tweaks (evaluation, 2026-10-22) ─────────────────────────
  * <Wordmark> without a pinned face renders every logo face; these rules show
- * the one picked in the Tweaks panel (html[data-tw-logo], default Syncopate)
+ * the one picked in the Tweaks panel (html[data-tw-logo], default drawn)
  * and the face-centred or plain square (html[data-tw-mark], default face).
  * html[data-tw-font] swaps the site's and the brand book's type pairing. */
 .wm-auto { display: inline-flex; align-items: center; }
 .wm-auto > .wm-v { display: none; }
-html:not([data-tw-logo]) .wm-auto > .wm-v-syncopate,
 html[data-tw-logo='syncopate'] .wm-auto > .wm-v-syncopate,
+html:not([data-tw-logo]) .wm-auto > .wm-v-drawn,
 html[data-tw-logo='drawn'] .wm-auto > .wm-v-drawn,
 html[data-tw-logo='jbm'] .wm-auto > .wm-v-jbm,
 html[data-tw-logo='unbounded'] .wm-auto > .wm-v-unbounded,
