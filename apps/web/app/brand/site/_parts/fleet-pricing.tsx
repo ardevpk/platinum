@@ -3,23 +3,20 @@
 // Competitive pricing, kept to two questions: how big is each sandbox, and
 // how many run at once. Each runs 160 h a month with a 10 GB disk (said in one
 // line under the total); every provider's bill comes from its own published
-// per-unit list rates. The five nearest providers show; the rest fold away.
+// per-unit list rates. Six well-known clouds, Daytona among them.
 //
 // BASIS (identical for everyone, as on the live page): vCPU, RAM and disk all
 // billed per running hour; CPU at 100% utilisation (so active-CPU billers are
 // not flattered); disk $/GB·month prorated ÷ 730; base-plan fees, egress,
 // per-request charges, included allowances and free credits excluded.
 //
-// The first eight rows are copied from app/_landing/economics.tsx (researched
-// 2026-07-23) and must stay in sync with it. The other six were read off each
-// provider's own pricing page on 2026-10-22 (sources in NOTES below).
+// Rows are copied from app/_landing/economics.tsx (researched 2026-07-23)
+// and must stay in sync with it.
 //
-// CLAIM CHECK: the sizes offered here are the ones where Platinum is cheaper
-// than every provider listed, in every combination with every disk option
-// (2026-10-22: closest is Tensorlake's Pro-plan rate at 1.03× on 8 vCPU ·
-// 32 GB). Do not add a size without re-running that check: above ~5.3 GB of
-// RAM per vCPU, Tensorlake Pro's cheaper RAM wins; above ~23 GB/vCPU so does
-// Cloudflare's.
+// CLAIM CHECK: at every size offered here Platinum is cheaper than every
+// provider listed (2026-10-22: closest is E2B at ~1.5×). Re-run the check
+// before adding a size or a provider: very RAM-heavy shapes (above ~23 GB of
+// RAM per vCPU) favour Cloudflare's cheaper memory.
 
 import { useMemo, useState } from 'react';
 
@@ -43,26 +40,8 @@ const PROVIDERS: Provider[] = [
     note: 'Lambda MicroVMs, us-east-1 ARM; disk is snapshot storage; per-event snapshot reads and writes excluded.' },
   { name: 'Vercel Sandbox', rates: { cpu: 0.128, ram: 0.0212, disk: 0.08, diskFree: 32 }, url: 'https://vercel.com/docs/sandbox/pricing',
     note: 'Active CPU at 100% utilisation; memory billed for the full duration; 32 GB disk included.' },
-  { name: 'Fly Sprites', rates: { cpu: 0.07, ram: 0.04375, disk: 0.52 }, url: 'https://sprites.dev',
-    note: 'Storage $0.02/GB·mo base plus $0.50/GB·mo hot NVMe while awake.' },
   { name: 'Cloudflare', rates: { cpu: 0.072, ram: 0.009, disk: 0.184 }, url: 'https://developers.cloudflare.com/containers/pricing/',
     note: 'Containers (what the Sandbox SDK runs on); active CPU at 100%; Workers Paid base fee excluded.' },
-  { name: 'Tensorlake', rates: { cpu: 0.042, ram: 0.009, disk: 0.073 }, url: 'https://www.tensorlake.ai/pricing',
-    note: 'Pro-plan rates, its lowest: $0.042/core·h active CPU, $0.009/GB·h, $0.0001/GB·h disk ($250/mo commitment excluded). Pay-as-you-go is $0.07, $0.015, $0.0002.' },
-  { name: 'Freestyle', rates: { cpu: 0.04032, ram: 0.0129, disk: 0.0628 }, url: 'https://www.freestyle.sh/pricing',
-    note: '$0.04032/vCPU·h, $0.0129/GiB·h, $0.000086/GiB·h storage; monthly included usage excluded.' },
-  { name: 'CodeSandbox', rates: { cpu: 0.0446, ram: 0.0149, disk: 0 }, url: 'https://www.together.ai/pricing',
-    note: 'Now Together Code Sandbox: $0.0446/vCPU·h, $0.0149/GiB·h; sandbox disk unpriced, modelled at $0.' },
-  { name: 'Blaxel',
-    // billed per GB of memory only; CPU comes with memory (8 GB → 4 cores,
-    // 16 GB → 6), so a size costs the memory it needs for its cores, min 2 GB
-    price: (cpu, ram) => 0.0414 * Math.max(ram, cpu <= 4 ? 2 * cpu : 16, 2),
-    url: 'https://blaxel.ai/pricing',
-    note: '$0.0000115/GB·s of memory, CPU included (8 GB → 4 cores, 16 GB → 6); priced at the memory each size needs; disk not billed while running.' },
-  { name: 'Runloop', rates: { cpu: 0.108, ram: 0.0252, disk: 0.25, diskFree: 100 }, url: 'https://www.runloop.ai/pricing',
-    note: '$0.108/CPU·h, $0.0252/GB·h, $0.00034236/GB·h storage; 100 GB free on Basic.' },
-  { name: 'Railway', rates: { cpu: 0.0694, ram: 0.0694, disk: 0 }, url: 'https://railway.com/pricing',
-    note: 'Sandbox rates: $0.00001929/vCPU·s and /GB·s; sandbox disk unpriced, modelled at $0.' },
 ];
 
 // Four standard sizes (≤ 4 GB RAM per vCPU) and one disk: inside the range
@@ -70,7 +49,6 @@ const PROVIDERS: Provider[] = [
 const SIZES = [{ cpu: 1, ram: 2 }, { cpu: 2, ram: 4 }, { cpu: 4, ram: 8 }, { cpu: 8, ram: 16 }];
 const DISK = 10;
 const HOURS = 160;
-const SHOWN = 6;
 
 const usd = (n: number) => (n >= 100 ? '$' + Math.round(n).toLocaleString('en-US') : '$' + n.toFixed(2));
 const fleetFromSlider = (x: number) => {
@@ -82,7 +60,6 @@ const fleetFromSlider = (x: number) => {
 export default function FleetPricing() {
   const [size, setSize] = useState(SIZES[1]);
   const [slider, setSlider] = useState(3);
-  const [all, setAll] = useState(false);
   const fleet = fleetFromSlider(slider);
 
   const rows = useMemo(() => PROVIDERS.map((p) => {
@@ -92,7 +69,6 @@ export default function FleetPricing() {
   const ours = rows.find((r) => r.p.us)!;
   const next = rows.find((r) => !r.p.us)!;
   const max = rows[rows.length - 1].month;
-  const shown = all ? rows : rows.slice(0, SHOWN);
 
   return (
     <div className="fp">
@@ -125,7 +101,7 @@ export default function FleetPricing() {
 
       <div className="fp-r">
         <div className="fp-bars" role="list" aria-label="Monthly cost by provider">
-          {shown.map((r) => (
+          {rows.map((r) => (
             <div key={r.p.name} className="fp-bar" data-us={r.p.us ? '1' : '0'} role="listitem">
               <span className="nm">{r.p.name}</span>
               <span className="track"><span className="fill" style={{ width: `${Math.max(1.2, (r.month / max) * 100)}%` }} /></span>
@@ -134,9 +110,6 @@ export default function FleetPricing() {
             </div>
           ))}
         </div>
-        <button type="button" className="fp-more" onClick={() => setAll((v) => !v)}>
-          {all ? 'Show fewer' : `Show all ${rows.length - 1} providers`} <span aria-hidden>{all ? '−' : '+'}</span>
-        </button>
         <details className="fp-src">
           <summary>How we compare · sources</summary>
           <p>
@@ -149,7 +122,7 @@ export default function FleetPricing() {
               <li key={p.name}><a href={p.url} target="_blank" rel="noreferrer">{p.name}</a>: {p.note}</li>
             ))}
           </ol>
-          <p>Rates for E2B through Cloudflare observed 2026-07-23; Tensorlake through Railway observed 2026-10-22.</p>
+          <p>Rates observed 2026-07-23 on each provider’s pricing page.</p>
         </details>
       </div>
     </div>

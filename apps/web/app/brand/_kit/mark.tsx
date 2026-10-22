@@ -51,15 +51,26 @@ export function Letters({ size = 14, cut = 'drawn', stroke }: { size?: number; c
   );
 }
 
+/** Typeset alternatives to the drawn letters, under review (2026-10-22). */
+export const FACES = {
+  drawn: { name: 'Drawn', css: '', track: '0', scale: 1 },
+  syncopate: { name: 'Syncopate', css: 'var(--font-syncopate)', track: '0.18em', scale: 1.42 },
+  unbounded: { name: 'Unbounded', css: 'var(--font-unbounded)', track: '0.12em', scale: 1.36 },
+  michroma: { name: 'Michroma', css: 'var(--font-michroma)', track: '0.18em', scale: 1.38 },
+} as const;
+export type Face = keyof typeof FACES;
+
 /** Mark + PLATINUM, cap height `size` px, with an optional Doto suffix. */
-export function Wordmark({ size = 14, suffix, mark = true, cut = 'drawn' }: { size?: number; suffix?: string; mark?: boolean; cut?: Cut }) {
+export function Wordmark({ size = 14, suffix, mark = true, cut = 'drawn', face = 'drawn' }: { size?: number; suffix?: string; mark?: boolean; cut?: Cut; face?: Face }) {
   // below 16 px the mark falls back to the plain square, so let it run a
   // touch larger than the letters there: the atom stays visible in headers
   const m = Math.max(size, 16);
   return (
     <span style={{ display: 'inline-flex', alignItems: 'center', gap: (size * MARK_GAP) / CAP, lineHeight: 1, whiteSpace: 'nowrap' }}>
       {mark && <PtMark size={m} />}
-      <Letters size={size} cut={cut} />
+      {face === 'drawn'
+        ? <Letters size={size} cut={cut} />
+        : <span style={{ fontFamily: FACES[face].css, fontSize: size * FACES[face].scale, letterSpacing: FACES[face].track, lineHeight: 1, fontWeight: face === 'unbounded' ? 300 : 400 }}>PLATINUM</span>}
       {suffix && (
         <span style={{ fontFamily: 'var(--font-doto), monospace', fontWeight: 700, fontSize: size * 1.5, letterSpacing: '0.02em', lineHeight: 1, marginLeft: size * 0.15, textTransform: 'lowercase', fontVariationSettings: '"ROND" 100' }}>
           {suffix}
