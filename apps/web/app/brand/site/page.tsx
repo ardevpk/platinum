@@ -261,7 +261,7 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
       <section id="log" className="fl-sec">
         <div className="fl-wrap">
           <div className="pt-band"><span className="pt-label">Log</span><a href="/brand/site/blog" className="pt-band-meta" style={{ color: 'var(--pt-400)' }}>All entries →</a></div>
-          <h2 className="ps-h2">How it works. <span className="dim">Written by the people who built it.</span></h2>
+          <h2 className="ps-h2">How Platinum works.</h2>
           <div className="fl-log">
             {LOG.map((p) => (
               <a key={p.slug} href={`/brand/site/blog/${p.slug}`} className="fl-post">
