@@ -1,0 +1,128 @@
+// The long-form articles on the log: metadata only. Bodies live in
+// ./content/<slug>.tsx and are written from this repo's docs and source
+// (docs/volumes.md, billing.md, snapshots.md, networking.md, inference.md,
+// LIMITATIONS.md, FEATURES.md; app/_landing/economics.tsx;
+// apps/api/src/config.ts and inferenceModels.ts). Drafts, not published.
+
+import type { GenId } from '../../_kit/gen';
+
+export type Product = 'Sandboxes' | 'Volumes' | 'Inference';
+
+export type Article = {
+  slug: string;
+  title: string;
+  dek: string;
+  /** short, for the cover's viewfinder */
+  cover: string;
+  tag: Product | 'Pricing';
+  date: string;
+  minutes: number;
+  gen: GenId;
+  seed: number;
+  light: string;
+  sections: { id: string; title: string }[];
+};
+
+const V = '#8b7bff', C = '#3d6bff', P = '#4dff9a', METAL = '#e8e8ec';
+
+export const ARTICLES: Article[] = [
+  {
+    slug: 'volumes', title: 'How Platinum Volumes work', cover: 'How volumes work',
+    dek: 'One filesystem, mounted into any number of sandboxes: private working copies, commits every few seconds, a per-file merge, and file access with no sandbox running at all.',
+    tag: 'Volumes', date: 'Oct 22, 2026', minutes: 9, gen: 'lattice', seed: 1268, light: C,
+    sections: [
+      { id: 'why', title: 'Why a sandbox needs a volume' },
+      { id: 'working-copy', title: 'Every mount is a working copy' },
+      { id: 'commit', title: 'Commits happen on their own' },
+      { id: 'merge', title: 'The per-file merge' },
+      { id: 'pull', title: 'Pull, and the busy rule' },
+      { id: 'files', title: 'Files without a sandbox' },
+      { id: 'history', title: 'History, tags, restore and fork' },
+      { id: 'fleets', title: 'One volume, a whole fleet' },
+      { id: 'limits', title: 'What volumes are not' },
+    ],
+  },
+  {
+    slug: 'pricing', title: 'How Platinum prices compute, and where it can still get better', cover: 'How we price compute',
+    dek: 'Per-second rates for vCPU and memory, an hourly rate for disk, nothing for a stopped box’s CPU. The arithmetic, a worked fleet, the comparison, and what we want to fix next.',
+    tag: 'Pricing', date: 'Oct 21, 2026', minutes: 9, gen: 'boot', seed: 909, light: METAL,
+    sections: [
+      { id: 'units', title: 'Three units, one bill' },
+      { id: 'states', title: 'What each state costs' },
+      { id: 'example', title: 'A worked fleet' },
+      { id: 'compare', title: 'Against the other sandbox clouds' },
+      { id: 'credits', title: 'Credits, limits and zero balance' },
+      { id: 'read', title: 'Reading the bill' },
+      { id: 'better', title: 'Where pricing can still improve' },
+    ],
+  },
+  {
+    slug: 'cold-start', title: 'Booting a microVM in 400 ms', cover: 'Zero to running',
+    dek: 'A sandbox is a Cloud Hypervisor microVM with its own kernel. Here is the path from a create call to a running machine, and why most creates never boot a kernel at all.',
+    tag: 'Sandboxes', date: 'Oct 20, 2026', minutes: 8, gen: 'rocket', seed: 400, light: V,
+    sections: [
+      { id: 'what', title: 'What a sandbox is' },
+      { id: 'warm', title: 'The warm path: claim, don’t boot' },
+      { id: 'cold', title: 'The cold path' },
+      { id: 'stateful', title: 'Templates that start warm' },
+      { id: 'measure', title: 'How we measure' },
+      { id: 'first', title: 'The first command' },
+      { id: 'after', title: 'After the first boot' },
+      { id: 'limits', title: 'Where the cliff is' },
+    ],
+  },
+  {
+    slug: 'snapshot-fork', title: 'Snapshot & fork: one state into many agents', cover: 'One state, many agents',
+    dek: 'Snapshot a sandbox once, then restore, clone or fork it. What each operation keeps, what it drops, and how to fan a prepared machine out to a fleet.',
+    tag: 'Sandboxes', date: 'Oct 18, 2026', minutes: 8, gen: 'swarm', seed: 1773, light: V,
+    sections: [
+      { id: 'snapshot', title: 'A snapshot is a disk at an instant' },
+      { id: 'four', title: 'Restore, clone, fork, backup' },
+      { id: 'scrub', title: 'Scrub secrets before you share' },
+      { id: 'fanout', title: 'Fanning out' },
+      { id: 'undo', title: 'Checkpoints as undo' },
+      { id: 'eval', title: 'A worked example: an evaluation fleet' },
+      { id: 'survives', title: 'What survives what' },
+      { id: 'memory', title: 'Memory: what carries over' },
+      { id: 'volumes', title: 'Snapshots and volumes' },
+    ],
+  },
+  {
+    slug: 'inference-zero-retention', title: 'Inference: models from China, with zero data retention', cover: 'Zero retention',
+    dek: 'DeepSeek V4.1 Flash and GLM 5.3 Flash behind one OpenAI-compatible API, next to your sandboxes. One fixed price per model, at every hour, and nothing stored.',
+    tag: 'Inference', date: 'Oct 22, 2026', minutes: 8, gen: 'streaks', seed: 1839, light: P,
+    sections: [
+      { id: 'why', title: 'Why inference, here' },
+      { id: 'models', title: 'The two models' },
+      { id: 'retention', title: 'Zero data retention' },
+      { id: 'price', title: 'One price, every hour' },
+      { id: 'use', title: 'Using it' },
+      { id: 'stream', title: 'Streaming and tools' },
+      { id: 'choose', title: 'Choosing between them' },
+      { id: 'usage', title: 'Watching usage' },
+      { id: 'inside', title: 'Calling it from inside a sandbox' },
+      { id: 'access', title: 'Early access' },
+    ],
+  },
+  {
+    slug: 'egress-secrets', title: 'Egress control, and a secret bound to one sandbox', cover: 'Bound secrets',
+    dek: 'Every sandbox can reach the internet by default. Here is how to narrow that to a list of hosts, and how a credential reaches exactly one host without ever being readable inside the box.',
+    tag: 'Sandboxes', date: 'Oct 19, 2026', minutes: 8, gen: 'circuit', seed: 1640, light: V,
+    sections: [
+      { id: 'default', title: 'Open by default' },
+      { id: 'allow', title: 'Allow only some destinations' },
+      { id: 'headers', title: 'Headers, and the per-sandbox CA' },
+      { id: 'secrets', title: 'Secrets bound to one sandbox' },
+      { id: 'boundary', title: 'Where the boundary is' },
+      { id: 'live', title: 'Changing a live policy' },
+      { id: 'preview', title: 'The inbound side: preview URLs' },
+    ],
+  },
+];
+
+export const TAGS = ['Sandboxes', 'Volumes', 'Inference', 'Pricing'] as const;
+export const TAG_LIGHT: Record<string, string> = { Sandboxes: V, Volumes: C, Inference: P, Pricing: METAL };
+
+export function article(slug: string) {
+  return ARTICLES.find((a) => a.slug === slug);
+}

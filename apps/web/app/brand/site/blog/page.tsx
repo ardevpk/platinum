@@ -1,27 +1,23 @@
-// /brand/site/blog — the log, concept v4. Same split pane as the homepage
-// concept: the left pane holds one still plate (the launch stack) instead of
-// the scroll journey; the right pane is the filterable list of entries.
+// /brand/site/blog — the log, concept v5: a full page (no side pane) in the
+// locked brand system. Long-form articles first, the changelog beneath.
 
 import type { Metadata } from 'next';
-import '../../../_landing/landing.css';
-import LeftPane from '../_parts/left-pane';
-import LogList from './log-list';
-import LogPane from './log-pane';
-import '../site.css';
+import { Footer, Header } from './chrome';
+import LogIndex from './log-index';
+import './blog.css';
 
 export const metadata: Metadata = {
   title: 'Log concept',
-  description: 'The Platinum log in the v2 brand system. A concept, not live.',
+  description: 'How Platinum works: long-form articles and a changelog. A concept, not live.',
   robots: { index: false },
 };
 
 export default function LogConcept() {
   return (
-    <div className="landing-root pt-site" style={{ display: 'flex', height: '100vh', overflow: 'hidden' }}>
-      <LeftPane still={{ g: 'rocket', seed: 7 }} quote="Notes from the pad." />
-      <LogPane>
-        <LogList />
-      </LogPane>
+    <div className="bb lg">
+      <Header />
+      <LogIndex />
+      <Footer />
     </div>
   );
 }
