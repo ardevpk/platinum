@@ -37,23 +37,23 @@ const PAD = 'px-6 sm:px-10 lg:px-14';
 const SBX = product('sandboxes'), VOL = product('volumes'), INF = product('inference');
 
 const SANDBOX = [
-  { k: 'A computer per agent', v: 'Every sandbox is a full Linux computer with its own kernel, disk and network: isolated like a virtual machine, started on demand.', c: 'pt sandbox create -t pt-base' },
-  { k: 'Stop and resume', v: 'Stop it at any time and resume it where it was. Pause, start, archive: the lifecycle is yours.', c: 'pt sandbox stop <id>' },
-  { k: 'Egress and secrets', v: 'Set an allowlist per sandbox. Bind a secret and only its exact HTTPS host ever sees it.', c: 'pt sandbox egress <id> --mode allow' },
-  { k: 'Preview URLs', v: 'Expose a port and share the link. Signed unless you make it public. Billed by the second.', c: 'pt sandbox expose <id> 8080' },
+  { k: 'On demand', v: 'Started when you ask, billed by the second.', c: 'pt sandbox create -t pt-base' },
+  { k: 'Stop and resume', v: 'Resume where it stopped.', c: 'pt sandbox stop <id>' },
+  { k: 'Egress and secrets', v: 'Allowlists, and secrets only their host sees.', c: 'pt sandbox egress <id> --mode allow' },
+  { k: 'Preview URLs', v: 'Expose a port as a signed link.', c: 'pt sandbox expose <id> 8080' },
 ];
 
 const VOLUME = [
-  { k: 'Always in sync', v: 'Every agent, one shared state. Writes reach the other mounts on their own.', c: 'pt sandbox create -v data:/data' },
-  { k: 'Commit and pull', v: 'Or private working copies, merged per file. Last writer wins.', c: 'pt vol log data' },
-  { k: 'Branch any version', v: 'Fork a new volume from any commit or tag.', c: 'pt vol fork data exp --at v1' },
-  { k: 'No sandbox needed', v: 'Read and write files straight from the CLI or the API.', c: 'pt vol cp -r ./ds data:/' },
+  { k: 'Always in sync', v: 'One shared state. Writes reach every mount.', c: 'pt sandbox create -v data:/data' },
+  { k: 'Commit and pull', v: 'Private copies, merged per file.', c: 'pt vol log data' },
+  { k: 'Branch any version', v: 'Fork a volume from any commit or tag.', c: 'pt vol fork data exp --at v1' },
+  { k: 'No sandbox needed', v: 'Read and write from the CLI or API.', c: 'pt vol cp -r ./ds data:/' },
 ];
 
 const INFERENCE = [
-  { k: 'Any OpenAI client', v: 'Set the base URL and an API key, then call chat completions. Tools on every model; images and reasoning effort where the model lists them.' },
-  { k: 'Zero data retention', v: 'Prompts and outputs are never stored or used for training.' },
-  { k: 'One price per model', v: 'The model maker’s standard list price, at every hour of the day. Billed per token.' },
+  { k: 'Any OpenAI client', v: 'Set the base URL and a Platinum key.' },
+  { k: 'Tools and vision', v: 'Function calling on every model; images where listed.' },
+  { k: 'One price per model', v: 'The maker’s list price, at every hour.' },
 ];
 
 const HARNESSES = ['Codex', 'Claude Code', 'OpenCode', 'Pi', 'your own'];
@@ -107,10 +107,7 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
           <div className="pt-band"><span className="pt-label">README</span></div>
           {hero === 'a' && <div className="sp-hero sp-swarm" aria-hidden><SwarmGrid /></div>}
           <h1 className="ps-h1">The AI agent cloud.</h1>
-          <p className="pt-lede">
-            Sandboxes, volumes and inference for billions of agents: every agent gets its own computer,
-            <strong> started on demand</strong>, all sharing one filesystem, thinking with models that keep nothing.
-          </p>
+          <p className="pt-lede">Sandboxes, volumes and inference for billions of agents.</p>
           <div className="pt-readouts">
             <div><div className="doto">2.1 s</div><div className="k">Create</div></div>
             <div><div className="doto">1.5 s</div><div className="k">Resume</div></div>
@@ -129,8 +126,8 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
         {/* ── SANDBOXES ──────────────────────────────────────────────── */}
         <section id="sandboxes" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60, ['--light' as string]: SBX.light }}>
           <Band name="Sandboxes" ix={SBX.ix} light={SBX.light} meta="A computer per agent" />
-          <h2 className="ps-h2">Small computers, <span className="dim">sealed at the boundary.</span></h2>
-          <p className="pt-lede">Give every agent its own machine. Nothing it runs can reach the host or the next sandbox, and its network reaches only what you allow.</p>
+          <h2 className="ps-h2">A computer per agent. <span className="dim">Sealed at the boundary.</span></h2>
+          <p className="pt-lede">Its own kernel, disk and network, isolated like a virtual machine.</p>
           <Viewfinder g="boot" seed={400} accent={SBX.light} tag={<>Cold starts · <b style={{ color: SBX.light }}>on demand</b></>} label="template · pt-base" className="ps-plate" />
           <Rows rows={SANDBOX} ix="1" light={SBX.light} />
           <p className="fl-tech" style={{ margin: '12px 0 0', fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--pt-500)' }}>Under the hood: each sandbox is a Cloud Hypervisor microVM.</p>
@@ -140,10 +137,7 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
         <section id="swarms" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60, ['--light' as string]: SBX.light }}>
           <Band name="Agent swarms" light={SBX.light} meta="Built on sandboxes" />
           <h2 className="ps-h2">One snapshot. <span className="dim">Billions of agents.</span></h2>
-          <p className="pt-lede">
-            Get one sandbox exactly right, snapshot it, then fork it. Every copy starts from the same disk, so a swarm of agents runs
-            in parallel from identical state, and a failed run is one box you throw away.
-          </p>
+          <p className="pt-lede">Fork one sandbox as often as you need. Every copy starts identical.</p>
           <div className="ps-split">
             <Viewfinder g="swarm" seed={100} accent={SBX.light} tag={<>Fleet · <b style={{ color: SBX.light }}>× billions</b></>} label="one sandbox per agent" className="ps-split-vf" />
             <div className="ps-split-b">
@@ -168,8 +162,8 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
         {/* ── VOLUMES ────────────────────────────────────────────────── */}
         <section id="volumes" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60, ['--light' as string]: VOL.light }}>
           <Band name="Volumes" ix={VOL.ix} light={VOL.light} meta="Versioned, shared disks" />
-          <h2 className="ps-h2">One filesystem, <span className="dim">shared by billions of agents.</span></h2>
-          <p className="pt-lede">Mount one volume into every sandbox: every agent works from the same files, in one shared state. Or commit and pull, and branch any version.</p>
+          <h2 className="ps-h2">One filesystem. <span className="dim">For every agent.</span></h2>
+          <p className="pt-lede">Mount one volume into every sandbox. Every agent sees the same files.</p>
           <div className="ps-plate ps-art"><ProductVisual kind="volumes" light={VOL.light} /></div>
           <Rows rows={VOLUME} ix="2" light={VOL.light} />
         </section>
@@ -177,11 +171,8 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
         {/* ── INFERENCE ──────────────────────────────────────────────── */}
         <section id="inference" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60, ['--light' as string]: INF.light }}>
           <Band name="Inference" ix={INF.ix} light={INF.light} />
-          <h2 className="ps-h2">Models from China, <span className="dim">with zero data retention.</span></h2>
-          <p className="pt-lede">
-            DeepSeek and GLM behind one OpenAI-compatible API, next to your sandboxes. Prompts and outputs are never stored or used for
-            training, and every model has one fixed price at every hour.
-          </p>
+          <h2 className="ps-h2">Models from China. <span className="dim">Zero retention.</span></h2>
+          <p className="pt-lede">DeepSeek and GLM through one OpenAI-compatible API, next to your sandboxes.</p>
           <div className="ps-plate ps-plate-short ps-art"><ProductVisual kind="inference" light={INF.light} /></div>
 
           <div className="ps-models">
@@ -207,7 +198,7 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
                   <div><span className="doto">${m.price.cached}</span><span className="u">cached</span></div>
                   <div><span className="doto">${m.price.output}</span><span className="u">output</span></div>
                 </div>
-                <div className="per">USD per 1M tokens · one price at all hours</div>
+                <div className="per">USD per 1M tokens</div>
               </article>
             ))}
           </div>
@@ -241,15 +232,15 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
         {/* ── PRICING (the live calculator) ─────────────────────────── */}
         <section id="pricing" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60 }}>
           <div className="pt-band"><span className="pt-label">Pricing</span><span className="pt-band-meta">Billed by the second</span></div>
-          <h2 className="ps-h2">Competitive pricing. <span className="dim">Cheaper than every sandbox cloud we compare.</span></h2>
-          <p className="pt-lede" style={{ marginBottom: 32 }}>Pick a size and a fleet. Every provider is priced from its own published rates, on one basis.</p>
+          <h2 className="ps-h2">Competitive pricing. <span className="dim">Cheaper than every cloud we compare.</span></h2>
+          <p className="pt-lede" style={{ marginBottom: 32 }}>Pick a size and a fleet. Every provider at its published rates.</p>
           <FleetPricing />
         </section>
 
         {/* ── LOG ────────────────────────────────────────────────────── */}
         <section id="log" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60 }}>
           <div className="pt-band"><span className="pt-label">Log</span><a href="/blog" className="pt-band-meta" style={{ color: 'var(--pt-400)' }}>All entries →</a></div>
-          <h2 className="ps-h2" style={{ marginBottom: 28 }}>Notes from running it. <span className="dim">Every one a real change.</span></h2>
+          <h2 className="ps-h2" style={{ marginBottom: 28 }}>How Platinum works.</h2>
           <div className="pt-log ps-log">
             {POSTS.slice(0, 4).map((p) => (
               <a key={p.slug} href={`/blog#${p.slug}`} className="pt-entry">

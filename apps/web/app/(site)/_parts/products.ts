@@ -28,7 +28,7 @@ export const PRODUCTS: Product[] = [
       { label: 'Snapshot & fork', note: 'Freeze one state, fork it at any time', href: '#swarms' },
       { label: 'Egress & secrets', note: 'Allowlists; secrets bound to one sandbox', href: '#sandboxes' },
     ],
-    card: { points: ['Its own computer and kernel, started on demand', 'Fork one state into billions', 'Billed by the second while it runs'], g: 'rocket', seed: 4 },
+    card: { points: ['Its own kernel, disk and network', 'Fork one state into billions', 'Billed by the second'], g: 'rocket', seed: 4 },
   },
   {
     id: 'volumes', ix: '02', name: 'Volumes', light: '#3d6bff', lightName: 'Cobalt',

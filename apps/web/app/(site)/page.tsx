@@ -33,23 +33,23 @@ export const metadata: Metadata = {
 const SBX = product('sandboxes'), VOL = product('volumes'), INF = product('inference');
 
 const SANDBOX = [
-  { k: 'A computer per agent', v: 'Every sandbox is a full Linux computer with its own kernel, disk and network: isolated like a virtual machine, started on demand.', c: 'pt sandbox create -t pt-base' },
-  { k: 'Stop, resume, fork', v: 'Stop it at any time and resume it where it was. Snapshot one state and fork it into billions of agents.', c: 'pt sandbox fork <id>' },
-  { k: 'Egress and secrets', v: 'Set an allowlist per sandbox. Bind a secret and only its exact HTTPS host ever sees it.', c: 'pt sandbox egress <id> --mode allow' },
-  { k: 'Preview URLs', v: 'Expose a port and share the link, signed unless you make it public. Billed by the second.', c: 'pt sandbox expose <id> 8080' },
+  { k: 'On demand', v: 'Started when you ask, billed by the second.', c: 'pt sandbox create -t pt-base' },
+  { k: 'Stop, resume, fork', v: 'Resume where it stopped. Fork any state.', c: 'pt sandbox fork <id>' },
+  { k: 'Egress and secrets', v: 'Allowlists, and secrets only their host sees.', c: 'pt sandbox egress <id> --mode allow' },
+  { k: 'Preview URLs', v: 'Expose a port as a signed link.', c: 'pt sandbox expose <id> 8080' },
 ];
 
 const VOLUME = [
-  { k: 'Always in sync', v: 'Every agent, one shared state. Writes reach the other mounts on their own.', c: 'pt sandbox create -v data:/data' },
-  { k: 'Commit and pull', v: 'Or private working copies, merged per file. Last writer wins.', c: 'pt vol log data' },
-  { k: 'Branch any version', v: 'Fork a new volume from any commit or tag.', c: 'pt vol fork data exp --at v1' },
-  { k: 'No sandbox needed', v: 'Read and write files straight from the CLI or the API.', c: 'pt vol cp -r ./ds data:/' },
+  { k: 'Always in sync', v: 'One shared state. Writes reach every mount.', c: 'pt sandbox create -v data:/data' },
+  { k: 'Commit and pull', v: 'Private copies, merged per file.', c: 'pt vol log data' },
+  { k: 'Branch any version', v: 'Fork a volume from any commit or tag.', c: 'pt vol fork data exp --at v1' },
+  { k: 'No sandbox needed', v: 'Read and write from the CLI or API.', c: 'pt vol cp -r ./ds data:/' },
 ];
 
 const INFERENCE = [
-  { k: 'Any OpenAI client', v: 'Set the base URL and a Platinum key, then call chat completions. Tools on every model; images and reasoning effort where the model lists them.' },
-  { k: 'Zero data retention', v: 'Prompts and outputs are never stored or used for training.' },
-  { k: 'One price per model', v: 'The model maker’s standard list price, at every hour of the day. Billed per token.' },
+  { k: 'Any OpenAI client', v: 'Set the base URL and a Platinum key.' },
+  { k: 'Tools and vision', v: 'Function calling on every model; images where listed.' },
+  { k: 'One price per model', v: 'The maker’s list price, at every hour.' },
 ];
 
 // one theme: how fast a sandbox moves through its life. Measured on
@@ -160,7 +160,7 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
         <div className="fl-wrap">
           <Band name="Products" />
           <h2 className="ps-h2">One cloud, <span className="dim">three products.</span></h2>
-          <p className="pt-lede">Give every agent a machine, a filesystem it shares with every other agent, and models to think with. Use one, or all three on one bill.</p>
+          <p className="pt-lede">One account, one bill. Use one, or all three.</p>
           <ProductCards />
         </div>
       </section>
@@ -169,15 +169,15 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
       <section id="sandboxes" className="fl-sec" style={{ ['--light' as string]: SBX.light }}>
         <div className="fl-wrap">
           <Band name="Sandboxes" ix={SBX.ix} light={SBX.light} />
-          <Banner id={SBX.ix} title="Sandboxes." dim="A computer per agent, sealed at the boundary." art="sandboxes" light={SBX.light}
-            lede="Every agent gets its own computer: its own kernel, disk and network, started when you ask. Nothing it runs reaches the host or the next sandbox, and its network reaches only what you allow." />
+          <Banner id={SBX.ix} title="Sandboxes." dim="A computer per agent." art="sandboxes" light={SBX.light}
+            lede="Its own kernel, disk and network, isolated like a virtual machine." />
           <Rows rows={SANDBOX} ix="1" light={SBX.light} />
           <p className="fl-tech">Under the hood: each sandbox is a Cloud Hypervisor microVM.</p>
           <div id="swarms" className="fl-swarm">
             <div className="fl-swarm-t">
               <div className="pt-label" style={{ color: SBX.light }}>Agent swarms</div>
               <h3>One snapshot. Billions of agents.</h3>
-              <p>Get one sandbox exactly right, snapshot it, then fork it. Every copy starts from the same disk, so the whole swarm runs from identical state, and a failed run is one box you throw away.</p>
+              <p>Fork one sandbox as often as you need. Every copy starts identical.</p>
               <div className="pt-chips">{HARNESSES.map((h) => <span key={h} className="pt-chip">{h}</span>)}</div>
             </div>
             <div className="ps-code">
@@ -198,8 +198,8 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
       <section id="volumes" className="fl-sec" style={{ ['--light' as string]: VOL.light }}>
         <div className="fl-wrap">
           <Band name="Volumes" ix={VOL.ix} light={VOL.light} />
-          <Banner id={VOL.ix} title="Volumes." dim="One filesystem, shared by billions of agents." art="volumes" light={VOL.light}
-            lede="Mount one volume into every sandbox: every agent works from the same files, in one shared state. Or commit and pull, and branch any version." />
+          <Banner id={VOL.ix} title="Volumes." dim="One filesystem for every agent." art="volumes" light={VOL.light}
+            lede="Mount one volume into every sandbox. Every agent sees the same files." />
           <Rows rows={VOLUME} ix="2" light={VOL.light} />
         </div>
       </section>
@@ -208,8 +208,8 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
       <section id="inference" className="fl-sec" style={{ ['--light' as string]: INF.light }}>
         <div className="fl-wrap">
           <Band name="Inference" ix={INF.ix} light={INF.light} />
-          <Banner id={INF.ix} title="Inference." dim="Models from China, with zero data retention." art="inference" light={INF.light}
-            lede="DeepSeek and GLM behind one OpenAI-compatible API, next to your sandboxes. Prompts and outputs are never stored or used for training, and every model has one fixed price at every hour." />
+          <Banner id={INF.ix} title="Inference." dim="Models from China, zero retention." art="inference" light={INF.light}
+            lede="DeepSeek and GLM through one OpenAI-compatible API, next to your sandboxes." />
           <div className="ps-models">
             {MODELS.map((m) => (
               <article key={m.id} id={m.anchor} className="ps-model" style={{ scrollMarginTop: 120 }}>
@@ -230,7 +230,7 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
                   <div><span className="doto">${m.price.cached}</span><span className="u">cached</span></div>
                   <div><span className="doto">${m.price.output}</span><span className="u">output</span></div>
                 </div>
-                <div className="per">USD per 1M tokens · one price at all hours</div>
+                <div className="per">USD per 1M tokens</div>
               </article>
             ))}
           </div>
@@ -252,10 +252,6 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
             </div>
             <div className="ps-split-b">
               <Rows rows={INFERENCE} ix="3" light={INF.light} />
-              <div className="ps-access">
-                <a href="/dashboard#signup" className="ps-btn">Start building <span aria-hidden>›</span></a>
-                <a href="/docs/inference" className="ps-btn ps-btn-q">Inference docs</a>
-              </div>
             </div>
           </div>
         </div>
@@ -282,8 +278,8 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
       <section id="pricing" className="fl-sec">
         <div className="fl-wrap">
           <Band name="Pricing" meta="Billed by the second" />
-          <h2 className="ps-h2">Competitive pricing. <span className="dim">Cheaper than every sandbox cloud we compare.</span></h2>
-          <p className="pt-lede">Pick a size and a fleet. Every provider is priced from its own published rates, on one basis.</p>
+          <h2 className="ps-h2">Competitive pricing. <span className="dim">Cheaper than every cloud we compare.</span></h2>
+          <p className="pt-lede">Pick a size and a fleet. Every provider at its published rates.</p>
           <FleetPricing />
         </div>
       </section>
