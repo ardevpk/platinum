@@ -26,14 +26,14 @@ import './full.css';
 
 export const metadata: Metadata = {
   title: { absolute: 'Platinum: the AI agent cloud' },
-  description: 'Sandboxes, volumes and inference for AI agents. A computer per agent in 400 ms, one filesystem shared by every agent, and models with zero data retention. Billed by the second.',
+  description: 'Sandboxes, volumes and inference for AI agents. A computer per agent, started when you ask; one filesystem shared by every agent, and models with zero data retention. Billed by the second.',
   alternates: { canonical: '/' },
 };
 
 const SBX = product('sandboxes'), VOL = product('volumes'), INF = product('inference');
 
 const SANDBOX = [
-  { k: 'A computer per agent', v: 'Every sandbox is a full Linux computer with its own kernel, disk and network: isolated like a virtual machine, fast like a container. Running in 400 ms.', c: 'pt sandbox create -t pt-base' },
+  { k: 'A computer per agent', v: 'Every sandbox is a full Linux computer with its own kernel, disk and network: isolated like a virtual machine, started on demand.', c: 'pt sandbox create -t pt-base' },
   { k: 'Stop, resume, fork', v: 'Stop it at any time and resume it where it was. Snapshot one state and fork it into billions of agents.', c: 'pt sandbox fork <id>' },
   { k: 'Egress and secrets', v: 'Set an allowlist per sandbox. Bind a secret and only its exact HTTPS host ever sees it.', c: 'pt sandbox egress <id> --mode allow' },
   { k: 'Preview URLs', v: 'Expose a port and share the link, signed unless you make it public. Billed by the second.', c: 'pt sandbox expose <id> 8080' },
@@ -66,7 +66,7 @@ const READOUTS = [
 const LOG = [
   { slug: 'volumes', tag: 'Volumes', title: 'How volumes work: one filesystem for billions of agents' },
   { slug: 'pricing', tag: 'Pricing', title: 'How we price a sandbox, to the second' },
-  { slug: 'cold-start', tag: 'Sandboxes', title: 'Inside a 400 ms cold start' },
+  { slug: 'cold-start', tag: 'Sandboxes', title: 'How a sandbox starts' },
 ];
 
 const HARNESSES = ['Codex', 'Claude Code', 'OpenCode', 'Pi', 'your own'];
@@ -126,7 +126,7 @@ const JSON_LD = {
     {
       '@type': 'SoftwareApplication', '@id': `${SITE_ORIGIN}/#app`, name: 'Platinum',
       applicationCategory: 'DeveloperApplication', operatingSystem: 'Cloud',
-      description: 'The AI agent cloud: sandboxes that boot in about 400 ms, volumes shared by every sandbox, and inference with zero data retention. Billed by the second.',
+      description: 'The AI agent cloud: sandboxes started on demand, volumes shared by every sandbox, and inference with zero data retention. Billed by the second.',
       offers: {
         '@type': 'Offer', price: '0.0324', priceCurrency: 'USD',
         description: '$0.0324 per vCPU-hour + $0.0108 per GB RAM-hour, billed per second.',
@@ -170,7 +170,7 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
         <div className="fl-wrap">
           <Band name="Sandboxes" ix={SBX.ix} light={SBX.light} />
           <Banner id={SBX.ix} title="Sandboxes." dim="A computer per agent, sealed at the boundary." art="sandboxes" light={SBX.light}
-            lede="Every agent gets its own computer: its own kernel, disk and network, running in 400 ms. Nothing it runs reaches the host or the next sandbox, and its network reaches only what you allow." />
+            lede="Every agent gets its own computer: its own kernel, disk and network, started when you ask. Nothing it runs reaches the host or the next sandbox, and its network reaches only what you allow." />
           <Rows rows={SANDBOX} ix="1" light={SBX.light} />
           <p className="fl-tech">Under the hood: each sandbox is a Cloud Hypervisor microVM.</p>
           <div id="swarms" className="fl-swarm">

@@ -211,7 +211,7 @@ export const PRODUCTS: Product[] = [
     blurb: 'The machine every agent gets, drawn to scale.',
     description: [
       'A blueprint of the Platinum compute unit, plotted across the chest the way it would sit in a drawing set: isometric, dimensioned, with a title block that reads like the product does.',
-      'Boots in 400 ms. Isolated by a microVM. Billed by the second. Solar wings optional.',
+      'Started on demand. Isolated by a microVM. Billed by the second. Solar wings optional.',
     ],
     specs: [
       ['Body', '450 gsm brushed-back fleece, 100% cotton'],
@@ -339,7 +339,7 @@ export const PRODUCTS: Product[] = [
     ],
     blurb: 'The program, peeled and stuck.',
     description: [
-      'Seven die-cut vinyl stickers: the mission patch, the mark, the rocket on its tower, the compute unit, 400 ms, `pt sandbox create`, and Isolation, by design.',
+      'Seven die-cut vinyl stickers: the mission patch, the mark, the rocket on its tower, the compute unit, On demand, `pt sandbox create`, and Isolation, by design.',
     ],
     specs: [
       ['Material', 'Matte vinyl, white die-cut border'],

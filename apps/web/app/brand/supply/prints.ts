@@ -408,13 +408,13 @@ function pcuBlueprint(ctx: C, W: number, _H: number, F: Fonts) {
   line(ctx, [[tx, ty + 110 * u], [tx + tw, ty + 110 * u]], rgba(WHITE, 0.85), 2 * u);
   lockup(ctx, tx + 28 * u, ty + 30 * u, 28 * u, WHITE);
   text(ctx, 'COMPUTE UNIT', tx + tw - 28 * u, ty + 70 * u, { font: `500 ${30 * u}px ${F.mono}`, color: WHITE, align: 'right', ls: 6 * u });
-  const cells: [string, string][] = [['MODEL', 'PCU-1'], ['BOOT', '400 MS'], ['ISOLATION', 'MICROVM'], ['BILLING', 'PER SECOND']];
+  const cells: [string, string][] = [['MODEL', 'PCU-1'], ['BOOT', 'ON DEMAND'], ['ISOLATION', 'MICROVM'], ['BILLING', 'PER SECOND']];
   const cw = tw / 4;
   cells.forEach(([kk, v], i) => {
     const x = tx + i * cw;
     if (i) line(ctx, [[x, ty + 110 * u], [x, ty + th]], rgba(WHITE, 0.85), 2 * u);
     text(ctx, kk, x + 22 * u, ty + 150 * u, { font: `500 ${15 * u}px ${F.mono}`, color: rgba(WHITE, 0.6), ls: 2 * u });
-    text(ctx, v, x + 22 * u, ty + 225 * u, { font: `700 ${42 * u}px ${F.doto}`, color: i === 1 ? VIOLET : WHITE, ls: 1 * u });
+    text(ctx, v, x + 22 * u, ty + 225 * u, { font: `700 ${(v.length > 7 ? 30 : 42) * u}px ${F.doto}`, color: i === 1 ? VIOLET : WHITE, ls: 1 * u });
   });
   text(ctx, 'STATE: STOP · RESUME · SNAPSHOT · FORK', tx + 22 * u, ty + th - 22 * u, { font: `500 ${14 * u}px ${F.mono}`, color: rgba(WHITE, 0.6), ls: 2 * u });
 }
@@ -718,7 +718,7 @@ function sticker(ctx: C, id: StickerId, x: number, y: number, s: number, F: Font
       break;
     case 'ms':
       a.fillStyle = VIOLET; a.fillRect(30, 110, 340, 180);
-      T('400 MS', 200, 230, `800 96px ${F.doto}`, INK);
+      T('ON DEMAND', 200, 230, `800 56px ${F.doto}`, INK);
       break;
     case 'iso':
       a.fillStyle = '#f4f4f7'; a.fillRect(20, 120, 360, 160);

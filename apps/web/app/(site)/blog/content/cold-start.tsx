@@ -1,4 +1,4 @@
-// Booting a sandbox in 400 ms. Sources: apps/api/src/seedBaker.ts (no pools:
+// How a sandbox starts. Sources: apps/api/src/seedBaker.ts (no pools:
 // nothing idles, zero pre-booted spares — hard product rule 2026-06-10, commit
 // 7440d2d1c; templates baked into snapshot files on every ready host; spawns
 // CoW-fork the snapshot on demand, create→running ~0.4 s, fully-ready runtime

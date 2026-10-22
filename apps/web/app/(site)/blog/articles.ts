@@ -71,7 +71,7 @@ export const ARTICLES: Article[] = [
     ],
   },
   {
-    slug: 'cold-start', title: 'Booting a sandbox in 400 ms', cover: 'Zero to running',
+    slug: 'cold-start', title: 'How a sandbox starts', cover: 'Zero to running',
     dek: 'No warm pools: every sandbox starts on demand, from a snapshot baked on every host or a real boot. How both paths work.',
     tag: 'Sandboxes', date: 'Oct 20, 2026', minutes: 3, gen: 'rocket', seed: 400, light: V,
     sections: [

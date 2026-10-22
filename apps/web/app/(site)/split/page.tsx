@@ -37,7 +37,7 @@ const PAD = 'px-6 sm:px-10 lg:px-14';
 const SBX = product('sandboxes'), VOL = product('volumes'), INF = product('inference');
 
 const SANDBOX = [
-  { k: 'A computer per agent', v: 'Every sandbox is a full Linux computer with its own kernel, disk and network: isolated like a virtual machine, fast like a container. Running in 400 ms.', c: 'pt sandbox create -t pt-base' },
+  { k: 'A computer per agent', v: 'Every sandbox is a full Linux computer with its own kernel, disk and network: isolated like a virtual machine, started on demand.', c: 'pt sandbox create -t pt-base' },
   { k: 'Stop and resume', v: 'Stop it at any time and resume it where it was. Pause, start, archive: the lifecycle is yours.', c: 'pt sandbox stop <id>' },
   { k: 'Egress and secrets', v: 'Set an allowlist per sandbox. Bind a secret and only its exact HTTPS host ever sees it.', c: 'pt sandbox egress <id> --mode allow' },
   { k: 'Preview URLs', v: 'Expose a port and share the link. Signed unless you make it public. Billed by the second.', c: 'pt sandbox expose <id> 8080' },
@@ -109,7 +109,7 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
           <h1 className="ps-h1">The AI agent cloud.</h1>
           <p className="pt-lede">
             Sandboxes, volumes and inference for billions of agents: every agent gets its own computer,
-            <strong> running in 400 ms</strong>, all sharing one filesystem, thinking with models that keep nothing.
+            <strong> started on demand</strong>, all sharing one filesystem, thinking with models that keep nothing.
           </p>
           <div className="pt-readouts">
             <div><div className="doto">2.1 s</div><div className="k">Create</div></div>
@@ -131,7 +131,7 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
           <Band name="Sandboxes" ix={SBX.ix} light={SBX.light} meta="A computer per agent" />
           <h2 className="ps-h2">Small computers, <span className="dim">sealed at the boundary.</span></h2>
           <p className="pt-lede">Give every agent its own machine. Nothing it runs can reach the host or the next sandbox, and its network reaches only what you allow.</p>
-          <Viewfinder g="boot" seed={400} accent={SBX.light} tag={<>Cold starts · <b style={{ color: SBX.light }}>400 ms</b></>} label="template · pt-base" className="ps-plate" />
+          <Viewfinder g="boot" seed={400} accent={SBX.light} tag={<>Cold starts · <b style={{ color: SBX.light }}>on demand</b></>} label="template · pt-base" className="ps-plate" />
           <Rows rows={SANDBOX} ix="1" light={SBX.light} />
           <p className="fl-tech" style={{ margin: '12px 0 0', fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--pt-500)' }}>Under the hood: each sandbox is a Cloud Hypervisor microVM.</p>
         </section>

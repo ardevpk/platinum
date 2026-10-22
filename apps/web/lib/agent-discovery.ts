@@ -13,7 +13,7 @@ export const HOMEPAGE_MARKDOWN = `# Platinum
 
 > The AI agent cloud: sandboxes, volumes and inference.
 
-- **Sandboxes:** hardware-isolated microVMs for agent-generated code. They boot in about 400 ms, stop and resume, snapshot and fork, and bill by the second.
+- **Sandboxes:** hardware-isolated microVMs for agent-generated code. They start on demand, stop and resume, snapshot and fork, and bill by the second.
 - **Volumes:** one filesystem mounted into any number of sandboxes, always in sync or with commit and pull, with history, tags and forks.
 - **Inference:** DeepSeek and GLM models through an OpenAI-compatible API at https://api.platinum.dev/v1/inference, with zero data retention.
 
