@@ -1,6 +1,6 @@
 // Inference: models from China, zero data retention. Sources: docs/inference.md
 // (base URL, auth, scopes, quickstart, streaming, tools, vision, reasoning,
-// model fields, usage and billing, early access) and apps/api/src/
+// model fields, usage and billing) and apps/api/src/
 // inferenceModels.ts (the two models, prices, context, max output, efforts;
 // one fixed price at the maker's list rate; every upstream zero-retention,
 // a new host only after its subprocessor notice). No open-weights claim.
@@ -162,10 +162,9 @@ pt sandbox create -t my-agent --secret platinum-inference
         with nothing worth stealing inside the box.
       </p>
 
-      <H2 id="access">Early access</H2>
+      <H2 id="access">Billing and limits</H2>
       <p>
-        Inference is in early access. An organization without access gets <code>404</code> or <code>403 inference_not_enabled</code>;
-        request access and tell us which models and what volume you need. Usage is charged from the same credits as your sandboxes, and
+        Usage is charged from the same credits as your sandboxes, and
         the same spend limits apply: an organization or member over its limit gets <code>402</code>, with every read still open.
       </p>
       <p>

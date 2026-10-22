@@ -176,7 +176,7 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
       {/* ── INFERENCE ─────────────────────────────────────────────────── */}
       <section id="inference" className="fl-sec" style={{ ['--light' as string]: INF.light }}>
         <div className="fl-wrap">
-          <Band name="Inference" ix={INF.ix} light={INF.light} meta={<span className="ps-early">Early access</span>} />
+          <Band name="Inference" ix={INF.ix} light={INF.light} />
           <Banner id={INF.ix} title="Inference." dim="Models from China, with zero data retention." art="inference" light={INF.light}
             lede="DeepSeek and GLM behind one OpenAI-compatible API, next to your sandboxes. Prompts and outputs are never stored or used for training, and every model has one fixed price at every hour." />
           <div className="ps-models">
@@ -222,7 +222,7 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
             <div className="ps-split-b">
               <Rows rows={INFERENCE} ix="3" light={INF.light} />
               <div className="ps-access">
-                <ContactButton className="ps-btn" topic="Inference access: ">Request access <span aria-hidden>→</span></ContactButton>
+                <a href="/dashboard#signup" className="ps-btn">Start building <span aria-hidden>›</span></a>
                 <a href="/docs" className="ps-btn ps-btn-q">Inference docs</a>
               </div>
             </div>

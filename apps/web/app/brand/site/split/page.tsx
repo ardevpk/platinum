@@ -175,7 +175,7 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
 
         {/* ── INFERENCE ──────────────────────────────────────────────── */}
         <section id="inference" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60, ['--light' as string]: INF.light }}>
-          <Band name="Inference" ix={INF.ix} light={INF.light} meta={<span className="ps-early">Early access</span>} />
+          <Band name="Inference" ix={INF.ix} light={INF.light} />
           <h2 className="ps-h2">Models from China, <span className="dim">with zero data retention.</span></h2>
           <p className="pt-lede">
             DeepSeek and GLM behind one OpenAI-compatible API, next to your sandboxes. Prompts and outputs are never stored or used for
@@ -230,7 +230,7 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
             <div className="ps-split-b">
               <Rows rows={INFERENCE} ix="3" light={INF.light} />
               <div className="ps-access">
-                <ContactButton className="ps-btn" topic="Inference access: ">Request access <span aria-hidden>→</span></ContactButton>
+                <a href="/dashboard#signup" className="ps-btn">Start building <span aria-hidden>›</span></a>
                 <a href="/docs" className="ps-btn ps-btn-q">Inference docs</a>
               </div>
             </div>

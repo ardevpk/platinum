@@ -142,7 +142,7 @@ export const ARTICLES: Article[] = [
       { id: 'choose', title: 'Choosing between them' },
       { id: 'usage', title: 'Watching usage' },
       { id: 'inside', title: 'Calling it from inside a sandbox' },
-      { id: 'access', title: 'Early access' },
+      { id: 'access', title: 'Billing and limits' },
     ],
   },
   { slug:'egress-architecture', title:'How traffic leaves a sandbox', cover:'How egress works', dek:'Three layers between an agent and the internet: an address chain on every packet, a proxy that reads names in the clear, and isolation underneath.', tag:'Sandboxes', date:'Oct 22, 2026', minutes:8, gen:'circuit', seed:1773, light:V, sections:[{id:'path',title:'Three layers'},{id:'chain',title:'The sandbox’s own chain'},{id:'proxy',title:'The proxy, and when it is in the path'},{id:'resolve',title:'Resolve, check, dial'},{id:'allow',title:'Writing an allow-list'},{id:'live',title:'Changing a live policy'},{id:'isolation',title:'Isolation and spoofing'},{id:'blocked',title:'What blocked looks like'}] },
