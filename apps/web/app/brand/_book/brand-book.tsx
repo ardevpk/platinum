@@ -5,14 +5,13 @@
 // The products, the site and the merch live on the site; this page is the
 // kit. Every file comes from the geometry _kit/ draws.
 //
-// The wordmark face is under review: the drawn letters or a typeset face
-// (Syncopate, Unbounded, Michroma). The picker re-sets every logo on the
-// page; the downloads stay the drawn files until a face is chosen.
+// The wordmark is Syncopate, outlined (_kit/syncopate-wordmark.mjs), so the
+// lockup is exact geometry everywhere. The page slides over the reveal footer.
 
-import { useState } from 'react';
 import Plate, { exportPng } from '../_kit/plate';
 import { GENERATORS, type GenId } from '../_kit/gen';
-import { FACES, PtMark, Wordmark, type Face } from '../_kit/mark';
+import { PtMark, Wordmark } from '../_kit/mark';
+import RevealFooter from '../_kit/reveal-footer';
 
 const B = '/brand/v2';
 const VIOLET = '#8b7bff';
@@ -36,7 +35,7 @@ const PLATES: { gen: GenId; seed: number }[] = [
 ];
 
 const RULES = [
-  'Use the files. Never retype the wordmark or set it in another font.',
+  'Use the files. The wordmark is outlined Syncopate: never retype it, track it or set it in another font.',
   'Clear space around the logo is at least the height of the mark on every side.',
   'Black on light surfaces, white on dark ones. No other colors, gradients, outlines or shadows.',
   'The mark is a sharp square with its centre knocked out. Never round, rotate or stretch it; below 16 px use the plain square.',
@@ -73,12 +72,12 @@ function Files({ name, files }: { name: string; files: [string, string][] }) {
 }
 
 export default function BrandBook() {
-  const [face, setFace] = useState<Face>('syncopate');
   return (
     <div className="bb book" data-type="hybrid" style={{ ['--accent' as string]: VIOLET }}>
+      <div className="reveal-page">
       <header style={{ position: 'sticky', top: 0, zIndex: 20, background: 'var(--ink)', borderBottom: '1px solid var(--hair)' }}>
         <div className="wrap" style={{ display: 'flex', alignItems: 'center', gap: 24, height: 56 }}>
-          <a href="/brand" style={{ color: 'var(--paper)' }}><Wordmark size={12} face={face} /></a>
+          <a href="/brand" style={{ color: 'var(--paper)' }}><Wordmark size={12} /></a>
           <nav className="bb-links" style={{ display: 'flex', gap: 20, marginLeft: 'auto' }}>
             {LINKS.map(([id, l]) => <a key={id} href={`#${id}`} className="navlink">{l}</a>)}
           </nav>
@@ -95,21 +94,9 @@ export default function BrandBook() {
         </section>
 
         <Head id="logo" n="01" title="Logo" note="Mark + wordmark" />
-        <div className="hud" style={{ margin: '4px 0 12px', color: 'var(--mute)' }}>Wordmark face · under review, pick one</div>
-        <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))', marginBottom: 20 }}>
-          {(Object.keys(FACES) as Face[]).map((f) => (
-            <button key={f} type="button" onClick={() => setFace(f)}
-              style={{ cursor: 'pointer', border: 0, padding: 0, textAlign: 'left', color: 'inherit', font: 'inherit', outline: face === f ? '1px solid var(--paper)' : 'none', outlineOffset: -1 }}>
-              <Tile h={120}><Wordmark size={18} face={f} /></Tile>
-              <span style={{ display: 'flex', justifyContent: 'space-between', padding: '10px 14px', borderTop: '1px solid var(--hair)', fontSize: 13 }}>
-                {FACES[f].name}{face === f && <span className="tag" style={{ color: 'var(--paper)' }}>Showing</span>}
-              </span>
-            </button>
-          ))}
-        </div>
         <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 380px), 1fr))' }}>
-          <figure style={{ margin: 0 }}><Tile paper><Wordmark size={30} face={face} /></Tile><Files name="Logo, black" files={[['SVG', 'platinum-wordmark-black.svg'], ['PNG', 'platinum-wordmark-black-2400.png']]} /></figure>
-          <figure style={{ margin: 0 }}><Tile><Wordmark size={30} face={face} /></Tile><Files name="Logo, white" files={[['SVG', 'platinum-wordmark-white.svg'], ['PNG', 'platinum-wordmark-white-2400.png']]} /></figure>
+          <figure style={{ margin: 0 }}><Tile paper><Wordmark size={30} /></Tile><Files name="Logo, black" files={[['SVG', 'platinum-wordmark-black.svg'], ['PNG', 'platinum-wordmark-black-2400.png']]} /></figure>
+          <figure style={{ margin: 0 }}><Tile><Wordmark size={30} /></Tile><Files name="Logo, white" files={[['SVG', 'platinum-wordmark-white.svg'], ['PNG', 'platinum-wordmark-white-2400.png']]} /></figure>
         </div>
         <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))', borderTop: 0 }}>
           <figure style={{ margin: 0 }}><Tile paper><PtMark size={96} /></Tile><Files name="Mark, black" files={[['SVG', 'platinum-mark-black.svg'], ['PNG', 'platinum-mark-black-1024.png']]} /></figure>
@@ -119,7 +106,7 @@ export default function BrandBook() {
         </div>
         <p style={{ fontSize: 13, color: 'var(--dim)', margin: '14px 0 0', maxWidth: 640, lineHeight: 1.6 }}>
           The mark is the face of a platinum crystal&apos;s unit cell: a square with its centre atom knocked out at 1/6 of the side.
-          {face !== 'drawn' && ' Logo downloads are the drawn version until a face is chosen.'}
+          {' '}The wordmark is Syncopate, outlined: the caps sit exactly on the mark&apos;s centre line.
         </p>
 
         <Head id="color" n="02" title="Color" note="Neutrals + one light per product" />
@@ -184,12 +171,8 @@ export default function BrandBook() {
         </ul>
       </main>
 
-      <footer style={{ borderTop: '1px solid var(--hair)' }}>
-        <div className="wrap" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 16, flexWrap: 'wrap', padding: '28px 16px' }}>
-          <span style={{ color: 'var(--paper)' }}><Wordmark size={11} face={face} /></span>
-          <span className="hud">© 2026 Kortix · Platinum</span>
-        </div>
-      </footer>
+      </div>
+      <RevealFooter accent={VIOLET} />
     </div>
   );
 }
