@@ -231,7 +231,7 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
               <Rows rows={INFERENCE} ix="3" light={INF.light} />
               <div className="ps-access">
                 <a href="/dashboard#signup" className="ps-btn">Start building <span aria-hidden>›</span></a>
-                <a href="/docs" className="ps-btn ps-btn-q">Inference docs</a>
+                <a href="/docs/inference" className="ps-btn ps-btn-q">Inference docs</a>
               </div>
             </div>
           </div>

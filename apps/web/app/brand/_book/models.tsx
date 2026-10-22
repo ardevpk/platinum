@@ -7,11 +7,12 @@
 
 import { useEffect, useRef } from 'react';
 import { MODELS } from '../_kit/models/models';
+import { HARDWARE_MODELS } from '../_kit/models/hardware';
 import { mountViewer } from '../_kit/models/viewer';
 
 type Handle = ReturnType<typeof mountViewer>;
 
-function Card({ m }: { m: (typeof MODELS)[number] }) {
+function Card({ m }: { m: (typeof MODELS)[number] | (typeof HARDWARE_MODELS)[number] }) {
   const ref = useRef<HTMLCanvasElement>(null);
   const handle = useRef<Handle | null>(null);
   useEffect(() => {
@@ -54,6 +55,10 @@ export default function Models({ n = '04' }: { n?: string }) {
       </p>
       <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 340px), 1fr))' }}>
         {MODELS.map((m) => <Card key={m.id} m={m} />)}
+      </div>
+      <div className="hud" style={{ margin: '28px 0 12px', color: 'var(--mute)' }}>Hardware · the compute under every sandbox</div>
+      <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 340px), 1fr))' }}>
+        {HARDWARE_MODELS.map((m) => <Card key={m.id} m={m} />)}
       </div>
     </section>
   );

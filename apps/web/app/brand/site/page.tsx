@@ -102,7 +102,7 @@ function Banner({ id, title, dim, lede, art, light, children }: {
         <h2 className="ps-h2">{title} <span className="dim">{dim}</span></h2>
         <p className="pt-lede">{lede}</p>
         <div className="fl-actions">
-          <a href="/docs" className="ps-btn ps-btn-q">Read the docs <span aria-hidden>→</span></a>
+          <a href={`/docs/${art}`} className="ps-btn ps-btn-q">Read the docs <span aria-hidden>→</span></a>
           {children}
         </div>
       </div>
@@ -225,7 +225,7 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
               <Rows rows={INFERENCE} ix="3" light={INF.light} />
               <div className="ps-access">
                 <a href="/dashboard#signup" className="ps-btn">Start building <span aria-hidden>›</span></a>
-                <a href="/docs" className="ps-btn ps-btn-q">Inference docs</a>
+                <a href="/docs/inference" className="ps-btn ps-btn-q">Inference docs</a>
               </div>
             </div>
           </div>

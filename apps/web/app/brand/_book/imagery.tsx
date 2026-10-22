@@ -6,6 +6,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { IMAGES, type Draw } from '../_kit/imagery/images';
+import { HARDWARE_IMAGES, HARDWARE_MARKS } from '../_kit/imagery/hardware';
 
 const LIGHTS = [
   { id: 'violet', name: 'Violet', hex: '#8b7bff' },
@@ -39,9 +40,9 @@ function Still({ draw, accent, seed }: { draw: Draw; accent: string; seed: numbe
   return <canvas ref={ref} style={{ display: 'block', width: '100%', height: '100%' }} aria-hidden />;
 }
 
-function exportPng(draw: Draw, accent: string, seed: number, name: string) {
+function exportPng(draw: Draw, accent: string, seed: number, name: string, square = false) {
   const c = document.createElement('canvas');
-  c.width = 2400; c.height = 1350;
+  c.width = square ? 1600 : 2400; c.height = square ? 1600 : 1350;
   const ctx = c.getContext('2d');
   if (!ctx) return;
   draw(ctx, c.width, c.height, accent, seed);
@@ -51,6 +52,30 @@ function exportPng(draw: Draw, accent: string, seed: number, name: string) {
     a.href = URL.createObjectURL(b); a.download = name; a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   }, 'image/png');
+}
+
+type Item = { id: string; name: string; use: string; draw: Draw };
+
+function Grid({ items, light, seed0, square }: { items: Item[]; light: (typeof LIGHTS)[number]; seed0: number; square?: boolean }) {
+  return (
+    <div className="cells" style={{ gridTemplateColumns: square ? 'repeat(auto-fill, minmax(min(100%, 220px), 280px))' : 'repeat(auto-fit, minmax(min(100%, 340px), 1fr))' }}>
+      {items.map((im, i) => (
+        <figure key={im.id} style={{ margin: 0 }}>
+          <div style={{ aspectRatio: square ? '1 / 1' : '16 / 9', background: 'var(--ink)' }}>
+            <Still draw={im.draw} accent={light.hex} seed={seed0 + i * 13} />
+          </div>
+          <figcaption style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, padding: '12px 14px', borderTop: '1px solid var(--hair)' }}>
+            <span style={{ minWidth: 0 }}>
+              <span style={{ fontSize: 13, display: 'block' }}>{im.name}</span>
+              <span style={{ fontSize: 12, color: 'var(--dim)' }}>{im.use}</span>
+            </span>
+            <button type="button" className="tag" style={{ cursor: 'pointer', border: 0, flexShrink: 0 }}
+              onClick={() => exportPng(im.draw, light.hex, seed0 + i * 13, `platinum-${im.id}-${light.id}.png`, square)}>PNG ↓</button>
+          </figcaption>
+        </figure>
+      ))}
+    </div>
+  );
 }
 
 export default function Imagery({ n = '05' }: { n?: string }) {
@@ -75,23 +100,11 @@ export default function Imagery({ n = '05' }: { n?: string }) {
           ))}
         </div>
       </div>
-      <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 340px), 1fr))' }}>
-        {IMAGES.map((im, i) => (
-          <figure key={im.id} style={{ margin: 0 }}>
-            <div style={{ aspectRatio: '16 / 9', background: 'var(--ink)' }}>
-              <Still draw={im.draw} accent={light.hex} seed={41 + i * 13} />
-            </div>
-            <figcaption style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, padding: '12px 14px', borderTop: '1px solid var(--hair)' }}>
-              <span style={{ minWidth: 0 }}>
-                <span style={{ fontSize: 13, display: 'block' }}>{im.name}</span>
-                <span style={{ fontSize: 12, color: 'var(--dim)' }}>{im.use}</span>
-              </span>
-              <button type="button" className="tag" style={{ cursor: 'pointer', border: 0, flexShrink: 0 }}
-                onClick={() => exportPng(im.draw, light.hex, 41 + i * 13, `platinum-${im.id}-${light.id}.png`)}>PNG ↓</button>
-            </figcaption>
-          </figure>
-        ))}
-      </div>
+      <Grid items={IMAGES} light={light} seed0={41} />
+      <div className="hud" style={{ margin: '28px 0 12px', color: 'var(--mute)' }}>Hardware · the compute under every sandbox</div>
+      <Grid items={HARDWARE_IMAGES} light={light} seed0={211} />
+      <div className="hud" style={{ margin: '28px 0 12px', color: 'var(--mute)' }}>Symbols · the mark as hardware, never the logo</div>
+      <Grid items={HARDWARE_MARKS} light={light} seed0={7} square />
     </section>
   );
 }

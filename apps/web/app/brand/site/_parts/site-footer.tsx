@@ -6,7 +6,7 @@ import { ContactButton } from './contact';
 export default function SiteFooter({ base = '/brand/site' }: { base?: string }) {
   const cols = [
     { h: 'Products', l: [['Sandboxes', `${base}#sandboxes`], ['Volumes', `${base}#volumes`], ['Inference', `${base}#inference`], ['Agent swarms', `${base}#swarms`], ['Pricing', `${base}#pricing`]] },
-    { h: 'Developers', l: [['Docs', '/docs'], ['CLI', '/docs'], ['API reference', '/docs'], ['Log', '/brand/site/blog']] },
+    { h: 'Developers', l: [['Docs', '/docs'], ['CLI', '/docs/cli'], ['API reference', '/docs/api'], ['Log', '/brand/site/blog']] },
     { h: 'Company', l: [['Brand', '/brand'], ['Supply', '/brand/supply'], ['Privacy', '/privacy'], ['Terms', '/terms']] },
   ];
   return (

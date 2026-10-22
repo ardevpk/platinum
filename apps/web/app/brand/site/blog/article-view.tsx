@@ -9,6 +9,9 @@ import Plate from '../../_kit/plate';
 import { ARTICLES, type Article } from './articles';
 import { BODIES } from './content';
 
+// The docs page each article's 'Read the docs' opens, by tag.
+const DOCS: Record<string, string> = { Sandboxes: '/docs/sandboxes', Volumes: '/docs/volumes', Inference: '/docs/inference', Pricing: '/docs/billing' };
+
 export default function ArticleView({ a }: { a: Article }) {
   const [on, setOn] = useState(a.sections[0]?.id);
   const Body = BODIES[a.slug];
@@ -74,8 +77,8 @@ export default function ArticleView({ a }: { a: Article }) {
         <div className="ar-start">
           <div className="h">Sandboxes, volumes and inference. <span>One account, one bill.</span></div>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            <a href="/dashboard" className="btn btn-solid">Start building <span className="chev">›</span></a>
-            <a href="/docs" className="btn btn-ghost">Read the docs</a>
+            <a href="/dashboard#signup" className="btn btn-solid">Start building <span className="chev">›</span></a>
+            <a href={DOCS[a.tag] ?? '/docs'} className="btn btn-ghost">Read the docs</a>
           </div>
         </div>
       </div>
