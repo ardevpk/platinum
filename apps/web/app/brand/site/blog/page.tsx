@@ -7,8 +7,8 @@ import LogIndex from './log-index';
 import './blog.css';
 
 export const metadata: Metadata = {
-  title: 'Log concept',
-  description: 'How Platinum works: long-form articles and a changelog. A concept, not live.',
+  title: 'Log',
+  description: 'How Platinum works: long-form articles and a changelog.',
   robots: { index: false },
 };
 

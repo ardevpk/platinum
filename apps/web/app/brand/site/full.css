@@ -237,21 +237,13 @@
 .fl .ha .fl-actions { justify-content: center; }
 @media (max-width: 760px) { .fl .ha-in { padding-top: 110px; padding-bottom: 120px; } }
 
-/* ── hero B: a centred stack over the unit, edge to edge ───────────── */
-/* The unit is drawn bigger by giving its stage more height (the ortho
- * frustum is height-based), never by CSS-scaling the canvas: the buffer is
- * always rendered at the element's own size × devicePixelRatio. */
-.fl .hb { min-height: 0; align-items: flex-start; text-align: center; }
-.fl .hb .fl-hero-stage { inset: auto 0 auto 0; top: -2%; height: 150%;
-  -webkit-mask-image: linear-gradient(180deg, transparent 14%, #000 34%, #000 58%, transparent 76%); mask-image: linear-gradient(180deg, transparent 14%, #000 34%, #000 58%, transparent 76%); }
+/* ── hero B: A's words over the live compute unit and its grain ────── */
+/* Same box, type and spacing as A; only the background differs. The unit
+ * is drawn bigger by giving its stage more height (the ortho frustum is
+ * height-based), never by CSS-scaling the canvas. */
+.fl .hb .fl-hero-stage { inset: -10% 0 -10% 0;
+  -webkit-mask-image: linear-gradient(180deg, transparent 0, #000 16%, #000 70%, transparent 96%); mask-image: linear-gradient(180deg, transparent 0, #000 16%, #000 70%, transparent 96%); }
 .fl .hb .pt-hud { display: none; }
-.fl .hb-shade { position: absolute; inset: 0; z-index: 1; pointer-events: none; background: radial-gradient(ellipse 54% 34% at 50% 26%, rgba(10,10,12,.82), rgba(10,10,12,0) 80%), linear-gradient(0deg, var(--pt-950) 0, rgba(10,10,12,0) 22%); }
-.fl .hb-in { position: relative; z-index: 2; display: flex; flex-direction: column; align-items: center; padding-top: 72px; padding-bottom: 300px; }
-.fl .hb-h1 { margin: 0 auto 14px !important; width: min(86%, 1180px); max-width: none !important; font-size: clamp(38px, 4.3vw, 64px) !important; line-height: 1.02 !important; }
-.fl .hb-lede { margin: 0 auto 20px !important; max-width: 640px !important; font-size: 16px !important; }
-.fl .hb-cmd { margin-top: 16px; font-family: var(--font-mono); font-size: 13px; color: var(--pt-300); }
-.fl .hb-cmd b { color: var(--pt-violet); font-weight: 400; }
-@media (max-width: 760px) { .fl .hb-h1 { width: 100%; } .fl .hb-in { padding-top: 40px; padding-bottom: 220px; } }
 
 /* ── hero chooser (concept page only) ───────────────────────────────── */
 .fl .hx { position: fixed; right: 16px; bottom: 16px; z-index: 60; display: flex; align-items: center; gap: 2px; padding: 4px; background: rgba(17,17,20,.92); border: 1px solid var(--pt-700); backdrop-filter: blur(6px); font-family: var(--font-mono); font-size: 11px; }
@@ -288,3 +280,6 @@
 /* the hero runs under the transparent header */
 .fl .fl-hero { margin-top: -60px; }
 @media (max-width: 760px) { .fl .fl-hero { margin-top: -54px; } }
+
+/* split: product visuals in a framed box */
+.pt-site .ps-art { position: relative; border: var(--pt-hair); overflow: hidden; }

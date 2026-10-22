@@ -13,6 +13,7 @@ import { SNIPPETS, type Tab } from '../../../_landing/snippets';
 import LeftPane from '../_parts/left-pane';
 import SitePane from '../_parts/site-pane';
 import Viewfinder from '../_parts/viewfinder';
+import ProductVisual from '../_parts/product-visual';
 import { MODELS, product } from '../_parts/products';
 import ProductCards from '../_parts/product-cards';
 import FleetPricing from '../_parts/fleet-pricing';
@@ -25,8 +26,8 @@ import '../site.css';
 import '../full.css';
 
 export const metadata: Metadata = {
-  title: 'Homepage concept · classic',
-  description: 'The Platinum homepage, split-pane variant. A concept, not live.',
+  title: 'Homepage · classic',
+  description: 'Platinum: the AI agent cloud. Sandboxes, volumes and inference for billions of agents.',
   robots: { index: false },
 };
 
@@ -42,10 +43,10 @@ const SANDBOX = [
 ];
 
 const VOLUME = [
-  { k: 'Always in sync', v: 'Every agent, one shared state. A write on any mount reaches all the others on its own within seconds; simultaneous writes keep the newer file and save the older as a conflict copy.', c: 'pt sandbox create -v data:/data' },
-  { k: 'Or commit and pull', v: 'Give each mount a private working copy instead: commit what one changed, pull what the others did, merged per file; the last writer wins.', c: 'pt vol log data' },
-  { k: 'Branch any version', v: 'Fork a new volume from any commit or tag, instantly, whatever its size.', c: 'pt vol fork data exp --at v1' },
-  { k: 'No sandbox needed', v: 'Copy files in and out straight from the CLI or the API, with nothing running.', c: 'pt vol cp -r ./ds data:/' },
+  { k: 'Always in sync', v: 'Every agent, one shared state. Writes reach the other mounts on their own.', c: 'pt sandbox create -v data:/data' },
+  { k: 'Commit and pull', v: 'Or private working copies, merged per file. Last writer wins.', c: 'pt vol log data' },
+  { k: 'Branch any version', v: 'Fork a new volume from any commit or tag.', c: 'pt vol fork data exp --at v1' },
+  { k: 'No sandbox needed', v: 'Read and write files straight from the CLI or the API.', c: 'pt vol cp -r ./ds data:/' },
 ];
 
 const INFERENCE = [
@@ -167,8 +168,8 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
         <section id="volumes" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60, ['--light' as string]: VOL.light }}>
           <Band name="Volumes" ix={VOL.ix} light={VOL.light} meta="Versioned, shared disks" />
           <h2 className="ps-h2">One filesystem, <span className="dim">shared by billions of agents.</span></h2>
-          <p className="pt-lede">Mount one volume into every sandbox and every agent works from the same files, in one shared state that stays in sync on its own. Prefer private working copies? Commit and pull instead, and branch any version. Read and write it with no sandbox running at all.</p>
-          <Viewfinder g="lattice" seed={1268} accent={VOL.light} tag={<>Volume · <b style={{ color: VOL.light }}>data</b></>} label="always in sync · or commit and pull" className="ps-plate" />
+          <p className="pt-lede">Mount one volume into every sandbox: every agent works from the same files, in one shared state. Or commit and pull, and branch any version.</p>
+          <div className="ps-plate ps-art"><ProductVisual kind="volumes" light={VOL.light} /></div>
           <Rows rows={VOLUME} ix="2" light={VOL.light} />
         </section>
 
@@ -180,7 +181,7 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
             DeepSeek and GLM behind one OpenAI-compatible API, next to your sandboxes. Prompts and outputs are never stored or used for
             training, and every model has one fixed price at every hour.
           </p>
-          <Viewfinder g="streaks" seed={1839} accent={INF.light} tag={<>Inference · <b style={{ color: INF.light }}>zero retention</b></>} label="one column per request" className="ps-plate ps-plate-short" />
+          <div className="ps-plate ps-plate-short ps-art"><ProductVisual kind="inference" light={INF.light} /></div>
 
           <div className="ps-models">
             {MODELS.map((m) => (
@@ -286,7 +287,7 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
         </section>
         <footer className="fl-foot fl-foot-s">
           <div style={{ display: 'flex', gap: 22, flexWrap: 'wrap', fontFamily: 'var(--font-plex-mono), monospace', fontSize: 11, letterSpacing: '.14em', textTransform: 'uppercase' }}>
-            <a href="/docs">Docs</a><a href="/brand/site/blog">Log</a><a href="/brand">Brand</a><a href="/brand/supply">Supply</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/brand/site">Full-page view →</a>
+            <a href="/docs">Docs</a><a href="/brand/site/blog">Log</a><a href="/brand">Brand</a><a href="/brand/supply">Supply</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a>
           </div>
         </footer>
         </div>

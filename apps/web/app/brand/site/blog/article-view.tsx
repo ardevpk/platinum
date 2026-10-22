@@ -37,7 +37,7 @@ export default function ArticleView({ a }: { a: Article }) {
     <main className="lg-wrap" style={{ ['--light' as string]: a.light }}>
       <header className="ar-hero">
         <div className="crumbs">
-          <a href="/brand/site/blog">Log</a><span>/</span><span>{a.tag}</span><span className="lg-draft" style={{ marginLeft: 'auto' }}>Draft · concept</span>
+          <a href="/brand/site/blog">Log</a><span>/</span><span>{a.tag}</span>
         </div>
         <h1>{a.title}</h1>
         <p className="dek">{a.dek}</p>

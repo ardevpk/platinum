@@ -14,7 +14,7 @@ export function generateStaticParams() {
 
 export async function generateMetadata({ params }: { params: Promise<{ slug: string }> }): Promise<Metadata> {
   const a = article((await params).slug);
-  return { title: a ? `${a.title} — log concept` : 'Log concept', description: a?.dek, robots: { index: false } };
+  return { title: a ? a.title : 'Log', description: a?.dek, robots: { index: false } };
 }
 
 export default async function ArticlePage({ params }: { params: Promise<{ slug: string }> }) {

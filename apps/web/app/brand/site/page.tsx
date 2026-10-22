@@ -22,8 +22,8 @@ import './site.css';
 import './full.css';
 
 export const metadata: Metadata = {
-  title: 'Homepage concept',
-  description: 'The Platinum homepage in the brand system: the AI agent cloud. A concept, not live.',
+  title: 'Homepage',
+  description: 'Platinum: the AI agent cloud. Sandboxes, volumes and inference for billions of agents.',
   robots: { index: false },
 };
 
@@ -37,10 +37,10 @@ const SANDBOX = [
 ];
 
 const VOLUME = [
-  { k: 'Always in sync', v: 'Every agent, one shared state. A write on any mount reaches all the others on its own within seconds; simultaneous writes keep the newer file and save the older as a conflict copy.', c: 'pt sandbox create -v data:/data' },
-  { k: 'Or commit and pull', v: 'Give each mount a private working copy instead: commit what one changed, pull what the others did, merged per file; the last writer wins.', c: 'pt vol log data' },
-  { k: 'Branch any version', v: 'Fork a new volume from any commit or tag, instantly, whatever its size.', c: 'pt vol fork data exp --at v1' },
-  { k: 'No sandbox needed', v: 'Copy files in and out straight from the CLI or the API, with nothing running.', c: 'pt vol cp -r ./ds data:/' },
+  { k: 'Always in sync', v: 'Every agent, one shared state. Writes reach the other mounts on their own.', c: 'pt sandbox create -v data:/data' },
+  { k: 'Commit and pull', v: 'Or private working copies, merged per file. Last writer wins.', c: 'pt vol log data' },
+  { k: 'Branch any version', v: 'Fork a new volume from any commit or tag.', c: 'pt vol fork data exp --at v1' },
+  { k: 'No sandbox needed', v: 'Read and write files straight from the CLI or the API.', c: 'pt vol cp -r ./ds data:/' },
 ];
 
 const INFERENCE = [
@@ -168,7 +168,7 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
         <div className="fl-wrap">
           <Band name="Volumes" ix={VOL.ix} light={VOL.light} />
           <Banner id={VOL.ix} title="Volumes." dim="One filesystem, shared by billions of agents." art="volumes" light={VOL.light}
-            lede="Mount one volume into every sandbox and every agent works from the same files, in one shared state that stays in sync on its own. Prefer private working copies? Commit and pull instead, and branch any version. Read and write it with no sandbox running at all." />
+            lede="Mount one volume into every sandbox: every agent works from the same files, in one shared state. Or commit and pull, and branch any version." />
           <Rows rows={VOLUME} ix="2" light={VOL.light} />
         </div>
       </section>
@@ -300,7 +300,6 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
             </div>
           ))}
         </div>
-        <div className="fl-foot-base"><a href="/brand/site/split" className="fl-classic">Classic view <span aria-hidden>→</span></a><span className="fl-concept-s">concept · not live</span></div>
         </div>
       </footer>
       </div>

@@ -25,9 +25,8 @@ export const PRODUCTS: Product[] = [
     line: 'A full computer per agent, running in 400 ms.',
     menu: [
       { label: 'Running in 400 ms', note: 'Its own Linux kernel, isolated like a VM', href: '#sandboxes' },
-      { label: 'Snapshot & fork', note: 'Freeze one state, fork it at any time', href: '#sandboxes' },
+      { label: 'Snapshot & fork', note: 'Freeze one state, fork it at any time', href: '#swarms' },
       { label: 'Egress & secrets', note: 'Allowlists; secrets bound to one sandbox', href: '#sandboxes' },
-      { label: 'Agent swarms', note: 'One snapshot, billions of agents', href: '#swarms' },
     ],
     card: { points: ['Its own computer and kernel, running in 400 ms', 'Fork one state into billions', 'Billed by the second while it runs'], g: 'rocket', seed: 4 },
   },
@@ -36,8 +35,8 @@ export const PRODUCTS: Product[] = [
     line: 'One filesystem, mounted into any sandbox.',
     menu: [
       { label: 'Always in sync', note: 'Every agent, one shared state', href: '#volumes' },
-      { label: 'Commit and pull', note: 'Private working copies, merged per file', href: '#volumes' },
-      { label: 'Branches', note: 'Fork from any commit or tag', href: '#volumes' },
+      { label: 'Commit, pull or branch', note: 'Private copies, merged per file', href: '#volumes' },
+      { label: 'No sandbox needed', note: 'Read and write straight from the API', href: '#volumes' },
     ],
     card: { points: ['One shared state for billions of agents', 'Always in sync, or commit and pull', 'Branch any version; no sandbox needed'], g: 'contour', seed: 12 },
   },
