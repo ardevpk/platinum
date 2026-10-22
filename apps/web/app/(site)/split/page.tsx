@@ -112,9 +112,9 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
             <strong> running in 400 ms</strong>, all sharing one filesystem, thinking with models that keep nothing.
           </p>
           <div className="pt-readouts">
-            <div><div className="doto">400 ms</div><div className="k">Create</div></div>
-            <div><div className="doto">104 ms</div><div className="k">Resume</div></div>
-            <div><div className="doto">1 call</div><div className="k">Fork</div></div>
+            <div><div className="doto">2.1 s</div><div className="k">Create</div></div>
+            <div><div className="doto">1.5 s</div><div className="k">Resume</div></div>
+            <div><div className="doto">0.2 s</div><div className="k">Command</div></div>
           </div>
           <div className="pt-frame" style={{ maxWidth: 760 }}><InstallCode html={codeHtml} /></div>
         </section>

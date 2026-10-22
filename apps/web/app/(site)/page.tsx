@@ -52,13 +52,15 @@ const INFERENCE = [
   { k: 'One price per model', v: 'The model maker’s standard list price, at every hour of the day. Billed per token.' },
 ];
 
-// one theme: how fast a sandbox moves through its life (docs/LIMITATIONS.md,
-// measured on our hosts; 400 ms is the published end-to-end figure)
+// one theme: how fast a sandbox moves through its life. Measured on
+// production from a client in eu-west, 2026-10-22, n=20 each, p50, network
+// included (scratchpad perf run; pt-base, 1 vCPU / 1 GB, cold boots). The old
+// 400 ms / 104 ms / 4 ms figures were host-side numbers from the warm-pool era.
 const READOUTS = [
-  { v: '400 ms', k: 'Create', s: 'From nothing to a running computer' },
-  { v: '104 ms', k: 'Resume', s: 'A paused sandbox, back where it stopped' },
-  { v: '4 ms', k: 'Run a command', s: 'Round trip into the sandbox' },
-  { v: '1 call', k: 'Fork', s: 'Snapshot one state, start many from it' },
+  { v: '2.1 s', k: 'Create', s: 'API call to first command, from a client' },
+  { v: '1.5 s', k: 'Resume', s: 'A paused sandbox, memory intact' },
+  { v: '0.2 s', k: 'Run a command', s: 'Round trip from a client, network included' },
+  { v: '2.1 s', k: 'Fork', s: 'To a running copy of the sandbox' },
 ]
 
 const LOG = [
@@ -262,8 +264,8 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
       {/* ── PERFORMANCE ───────────────────────────────────────────────── */}
       <section id="performance" className="fl-sec">
         <div className="fl-wrap">
-          <Band name="Performance" meta="Measured on our hosts" />
-          <h2 className="ps-h2">Fast where agents wait. <span className="dim">Every step of a sandbox&apos;s life, measured.</span></h2>
+          <Band name="Performance" meta="Measured on production · Oct 2026" />
+          <h2 className="ps-h2">Every step, measured. <span className="dim">From a client, network included.</span></h2>
           <div className="fl-readouts">
             {READOUTS.map((r) => (
               <div key={r.k}>
