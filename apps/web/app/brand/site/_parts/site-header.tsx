@@ -3,7 +3,8 @@
 // The right pane's sticky header: a Products button that opens the
 // mega-menu (one column per product: its light, one line, the entries under
 // it), the three products as indexed tabs (SANDBOXES 01 …) that track the
-// section under the bar, Pricing and Docs, and the Sign in block. `full`
+// section under the bar, Pricing and Docs, and a Sign in / Start building
+// pair the height of the tabs (on phones: Start, with Sign in in the menu). `full`
 // adapts it to the full-page variant (window scroll, wordmark always on).
 //
 // The menu opens on hover (desktop) or tap/click (everywhere), and closes on
@@ -16,7 +17,7 @@ import { Wordmark } from '../../_kit/mark';
 import { PRODUCTS } from './products';
 
 const BAR = 60;
-const SPY = ['readme', 'products', 'sandboxes', 'swarms', 'volumes', 'inference', 'pricing'];
+const SPY = ['readme', 'products', 'sandboxes', 'swarms', 'volumes', 'inference', 'performance', 'pricing', 'log'];
 
 export function jumpTo(hash: string, root: HTMLElement | null = document.querySelector<HTMLElement>('[data-pt-scroll-target]')) {
   const target = document.getElementById(hash.replace('#', ''));
@@ -33,7 +34,7 @@ export function jumpTo(hash: string, root: HTMLElement | null = document.querySe
 
 export default function SiteHeader({ scrollRoot, home = false, full = false }: {
   scrollRoot: React.RefObject<HTMLElement | null>; home?: boolean;
-  /** the full-page variant: the wordmark always shows, Start building is the CTA */
+  /** the full-page variant: the wordmark always shows */
   full?: boolean;
 }) {
   const [open, setOpen] = useState(false);
@@ -107,11 +108,11 @@ export default function SiteHeader({ scrollRoot, home = false, full = false }: {
           <a href={`${base}#pricing`} onClick={(e) => go(e, '#pricing')} data-on={active === 'pricing' ? '1' : '0'}>Pricing</a>
           <a href="/brand/site/blog">Log</a>
           <a href="/docs">Docs</a>
-          {full && <a href="/dashboard#login">Sign in</a>}
         </nav>
-        <a href="/dashboard#login" className="ps-cta">
-          {full ? <><span className="ps-cta-l">Start building</span><span className="ps-cta-s">Start</span></> : 'Sign in'} <span aria-hidden>{full ? '›' : '→'}</span>
-        </a>
+        <div className="ps-auth">
+          <a href="/dashboard#login" className="ps-btn-g">Sign in</a>
+          <a href="/dashboard#signup" className="ps-btn-s"><span className="ps-cta-l">Start building</span><span className="ps-cta-s">Start</span> <span aria-hidden>›</span></a>
+        </div>
       </div>
 
       <div id="ps-menu" className="ps-menu" data-open={open ? '1' : '0'} onMouseEnter={enter} role="region" aria-label="Products menu" hidden={!open}>
@@ -141,6 +142,8 @@ export default function SiteHeader({ scrollRoot, home = false, full = false }: {
           <a href={`${base}#swarms`} onClick={(e) => go(e, '#swarms')}>Agent swarms <span>→</span></a>
           <a href={`${base}#pricing`} onClick={(e) => go(e, '#pricing')}>Pricing <span>→</span></a>
           <a href="/docs">Docs <span>→</span></a>
+          <a href="/brand/site/blog" className="ps-menu-mob">Log <span>→</span></a>
+          <a href="/dashboard#login" className="ps-menu-mob">Sign in <span>→</span></a>
           <span className="ps-sp" />
           <span className="ps-note">One account, one bill, all three.</span>
         </div>

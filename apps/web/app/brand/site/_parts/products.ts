@@ -22,13 +22,13 @@ export type Product = {
 export const PRODUCTS: Product[] = [
   {
     id: 'sandboxes', ix: '01', name: 'Sandboxes', light: '#8b7bff', lightName: 'Ion Violet',
-    line: 'MicroVMs for agents that boot in 400 ms.',
+    line: 'A full computer per agent, running in 400 ms.',
     menu: [
-      { label: 'Boot in 400 ms', note: 'A Cloud Hypervisor microVM, its own kernel', href: '#sandboxes' },
+      { label: 'Running in 400 ms', note: 'Its own Linux kernel, isolated like a VM', href: '#sandboxes' },
       { label: 'Snapshot & fork', note: 'One state, hundreds of thousands of agents', href: '#swarms' },
       { label: 'Egress & secrets', note: 'Allowlists; secrets bound to one sandbox', href: '#sandboxes' },
     ],
-    card: { points: ['Its own microVM and kernel, running in 400 ms', 'Fork one state into hundreds of thousands', 'Billed by the second while it runs'], g: 'rocket', seed: 4 },
+    card: { points: ['Its own computer and kernel, running in 400 ms', 'Fork one state into hundreds of thousands', 'Billed by the second while it runs'], g: 'rocket', seed: 4 },
   },
   {
     id: 'volumes', ix: '02', name: 'Volumes', light: '#3d6bff', lightName: 'Cobalt',

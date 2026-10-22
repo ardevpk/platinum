@@ -15,6 +15,7 @@ import { Wordmark } from '../_kit/mark';
 import FullHeader from './_parts/full-header';
 import ProductCards from './_parts/product-cards';
 import FleetPricing from './_parts/fleet-pricing';
+import HeroJourney from './_parts/hero-journey';
 import { MODELS, product } from './_parts/products';
 import './site.css';
 import './full.css';
@@ -28,7 +29,7 @@ export const metadata: Metadata = {
 const SBX = product('sandboxes'), VOL = product('volumes'), INF = product('inference');
 
 const SANDBOX = [
-  { k: 'A machine per agent', v: 'Every sandbox is a Cloud Hypervisor microVM with its own kernel, disk and network, running in 400 ms.', c: 'pt sandbox create -t pt-base' },
+  { k: 'A computer per agent', v: 'Every sandbox is a full Linux computer with its own kernel, disk and network: isolated like a virtual machine, fast like a container. Running in 400 ms.', c: 'pt sandbox create -t pt-base' },
   { k: 'Stop, resume, fork', v: 'Stop it at any time and resume it where it was. Snapshot one state and fork it into hundreds of thousands of agents.', c: 'pt sandbox fork <id>' },
   { k: 'Egress and secrets', v: 'Set an allowlist per sandbox. Bind a secret and only its exact HTTPS host ever sees it.', c: 'pt sandbox egress <id> --mode allow' },
   { k: 'Preview URLs', v: 'Expose a port and share the link, signed unless you make it public. Billed by the second.', c: 'pt sandbox expose <id> 8080' },
@@ -46,12 +47,14 @@ const INFERENCE = [
   { k: 'One price per model', v: 'The model maker’s standard list price, at every hour of the day. Billed per token from your credits.' },
 ];
 
+// one theme: how fast a sandbox moves through its life (docs/LIMITATIONS.md,
+// measured on our hosts; 400 ms is the published end-to-end figure)
 const READOUTS = [
-  { v: '400 ms', k: 'Cold start', s: 'A fresh microVM from a template' },
-  { v: '1 s', k: 'Billing granularity', s: 'Pay for the seconds it runs' },
-  { v: '1M', k: 'Context, both models', s: 'DeepSeek V4.1 Flash · GLM 5.3 Flash' },
-  { v: 'zero', k: 'Data retained', s: 'Prompts and outputs never stored' },
-];
+  { v: '400 ms', k: 'Create', s: 'From nothing to a running computer' },
+  { v: '104 ms', k: 'Resume', s: 'A paused sandbox, back where it stopped' },
+  { v: '4 ms', k: 'Run a command', s: 'Round trip into the sandbox' },
+  { v: '1 call', k: 'Fork', s: 'Snapshot one state, start many from it' },
+]
 
 const LOG = [
   { slug: 'volumes', tag: 'Volumes', title: 'How volumes work: one filesystem for hundreds of thousands of agents' },
@@ -95,7 +98,7 @@ function Banner({ id, title, dim, lede, g, seed, light, children }: {
         <h2 className="ps-h2">{title} <span className="dim">{dim}</span></h2>
         <p className="pt-lede">{lede}</p>
         <div className="fl-actions">
-          <a href="/dashboard#login" className="ps-btn">Start building <span aria-hidden>›</span></a>
+          <a href="/dashboard#signup" className="ps-btn">Start building <span aria-hidden>›</span></a>
           <a href={`/docs`} className="ps-btn ps-btn-q">Read the docs</a>
           {children}
         </div>
@@ -121,22 +124,21 @@ export default async function HomeConcept() {
 
       {/* ── HERO ──────────────────────────────────────────────────────── */}
       <section id="readme" className="fl-hero">
-        <div className="fl-hero-art"><Plate gen="satellite" seed={78} accent={SBX.light} /></div>
+        <HeroJourney />
         <div className="fl-hero-shade" aria-hidden />
         <div className="fl-wrap fl-hero-in">
           <div className="fl-eyebrow">Sandboxes · Volumes · Inference</div>
           <h1 className="ps-h1 fl-h1">The cloud purpose-built for AI.</h1>
           <p className="pt-lede fl-hero-lede">
-            Sandboxes, volumes and inference for hundreds of thousands of agents: each in its own microVM that boots in
-            400 ms, all sharing one filesystem, thinking with zero-retention models.
+            Sandboxes, volumes and inference for hundreds of thousands of agents: every agent gets its own computer,
+            running in 400 ms, all sharing one filesystem, thinking with models that keep nothing.
           </p>
           <div className="fl-actions">
-            <a href="/dashboard#login" className="ps-btn">Start building <span aria-hidden>›</span></a>
+            <a href="/dashboard#signup" className="ps-btn">Start building <span aria-hidden>›</span></a>
             <a href="/contact" className="ps-btn ps-btn-q">Book a call</a>
           </div>
           <div className="fl-install pt-frame"><InstallCode html={codeHtml} /></div>
         </div>
-        <div className="fl-hero-hud" aria-hidden><span>Compute unit</span><span><small>Scale</small> <b className="doto">1.0 m</b></span></div>
       </section>
 
       {/* ── PRODUCTS ──────────────────────────────────────────────────── */}
@@ -152,10 +154,11 @@ export default async function HomeConcept() {
       {/* ── SANDBOXES ─────────────────────────────────────────────────── */}
       <section id="sandboxes" className="fl-sec" style={{ ['--light' as string]: SBX.light }}>
         <div className="fl-wrap">
-          <Band name="Sandboxes" ix={SBX.ix} light={SBX.light} meta="Cloud Hypervisor microVMs" />
+          <Band name="Sandboxes" ix={SBX.ix} light={SBX.light} meta="A computer per agent" />
           <Banner id={SBX.ix} title="Sandboxes." dim="A computer per agent, sealed at the boundary." g="boot" seed={400} light={SBX.light}
-            lede="Every agent gets its own microVM: its own kernel, disk and network, running in 400 ms. Nothing it runs reaches the host or the next sandbox, and its network reaches only what you allow." />
+            lede="Every agent gets its own computer: its own kernel, disk and network, running in 400 ms. Nothing it runs reaches the host or the next sandbox, and its network reaches only what you allow." />
           <Rows rows={SANDBOX} ix="1" light={SBX.light} />
+          <p className="fl-tech">Under the hood: each sandbox is a Cloud Hypervisor microVM.</p>
           <div id="swarms" className="fl-swarm">
             <div className="fl-swarm-t">
               <div className="pt-label" style={{ color: SBX.light }}>Agent swarms</div>
@@ -247,8 +250,8 @@ export default async function HomeConcept() {
       {/* ── PERFORMANCE ───────────────────────────────────────────────── */}
       <section id="performance" className="fl-sec">
         <div className="fl-wrap">
-          <Band name="Performance" meta="Measured, not promised" />
-          <h2 className="ps-h2">Fast where agents wait. <span className="dim">Exact where you pay.</span></h2>
+          <Band name="Performance" meta="Measured on our hosts" />
+          <h2 className="ps-h2">Fast where agents wait. <span className="dim">Every step of a sandbox&apos;s life, measured.</span></h2>
           <div className="fl-readouts">
             {READOUTS.map((r) => (
               <div key={r.k}>
@@ -265,8 +268,8 @@ export default async function HomeConcept() {
       <section id="pricing" className="fl-sec">
         <div className="fl-wrap">
           <Band name="Pricing" meta="Billed by the second" />
-          <h2 className="ps-h2">Competitive pricing. <span className="dim">A third under the sandbox clouds you know.</span></h2>
-          <p className="pt-lede">$10 of free credit to start. Pick a fleet: every provider below is priced from its own published list rates, on the same basis.</p>
+          <h2 className="ps-h2">Competitive pricing. <span className="dim">Cheaper than every sandbox cloud listed, in every configuration.</span></h2>
+          <p className="pt-lede">Start with $10 of credit: about 92 hours of a 2 vCPU · 4 GB sandbox. Pick a fleet below; every provider is priced from its own published list rates, on one basis.</p>
           <FleetPricing />
         </div>
       </section>
@@ -291,9 +294,9 @@ export default async function HomeConcept() {
       {/* ── CTA + FOOTER ──────────────────────────────────────────────── */}
       <section id="start" className="fl-sec fl-cta">
         <div className="fl-wrap">
-          <h2 className="ps-h2 fl-cta-h">Start building. <span className="dim">$10 of free credit.</span></h2>
+          <h2 className="ps-h2 fl-cta-h">Start building. <span className="dim">$10 of credit, about 92 sandbox-hours.</span></h2>
           <div className="fl-actions">
-            <a href="/dashboard#login" className="ps-btn">Start building <span aria-hidden>›</span></a>
+            <a href="/dashboard#signup" className="ps-btn">Start building <span aria-hidden>›</span></a>
             <a href="/contact" className="ps-btn ps-btn-q">Talk to us</a>
           </div>
         </div>

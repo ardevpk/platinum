@@ -8,7 +8,6 @@
 import type { Metadata } from 'next';
 import '../../../_landing/landing.css';
 import InstallCode from '../../../_landing/install-code';
-import Economics from '../../../_landing/economics';
 import { highlight } from '../../../_landing/highlight';
 import { SNIPPETS, type Tab } from '../../../_landing/snippets';
 import LeftPane from '../_parts/left-pane';
@@ -16,8 +15,10 @@ import SitePane from '../_parts/site-pane';
 import Viewfinder from '../_parts/viewfinder';
 import { MODELS, product } from '../_parts/products';
 import ProductCards from '../_parts/product-cards';
+import FleetPricing from '../_parts/fleet-pricing';
 import { POSTS } from '../_parts/posts';
 import '../site.css';
+import '../full.css';
 
 export const metadata: Metadata = {
   title: 'Homepage concept · classic',
@@ -30,7 +31,7 @@ const PAD = 'px-6 sm:px-10 lg:px-14';
 const SBX = product('sandboxes'), VOL = product('volumes'), INF = product('inference');
 
 const SANDBOX = [
-  { k: 'A machine per agent', v: 'Every sandbox is a Cloud Hypervisor microVM with its own kernel, disk and network. Running in 400 ms.', c: 'pt sandbox create -t pt-base' },
+  { k: 'A computer per agent', v: 'Every sandbox is a full Linux computer with its own kernel, disk and network: isolated like a virtual machine, fast like a container. Running in 400 ms.', c: 'pt sandbox create -t pt-base' },
   { k: 'Stop and resume', v: 'Stop it at any time and resume it where it was. Pause, start, archive: the lifecycle is yours.', c: 'pt sandbox stop <id>' },
   { k: 'Egress and secrets', v: 'Set an allowlist per sandbox. Bind a secret and only its exact HTTPS host ever sees it.', c: 'pt sandbox egress <id> --mode allow' },
   { k: 'Preview URLs', v: 'Expose a port and share the link. Signed unless you make it public. Billed by the second.', c: 'pt sandbox expose <id> 8080' },
@@ -92,13 +93,13 @@ export default async function HomeConcept() {
           <div className="pt-band"><span className="pt-label">README</span><span className="pt-concept">Concept · not live</span></div>
           <h1 className="ps-h1">The cloud purpose-built for AI.</h1>
           <p className="pt-lede">
-            Sandboxes, volumes and inference for hundreds of thousands of agents: each in its own microVM that
-            <strong> boots in 400 ms</strong>, all sharing one filesystem, thinking with zero-retention models.
+            Sandboxes, volumes and inference for hundreds of thousands of agents: every agent gets its own computer,
+            <strong> running in 400 ms</strong>, all sharing one filesystem, thinking with models that keep nothing.
           </p>
           <div className="pt-readouts">
-            <div><div className="doto">400 ms</div><div className="k">Cold start</div></div>
-            <div><div className="doto">1 s</div><div className="k">Billing granularity</div></div>
-            <div><div className="doto">$10</div><div className="k">Free credit</div></div>
+            <div><div className="doto">400 ms</div><div className="k">Create</div></div>
+            <div><div className="doto">104 ms</div><div className="k">Resume</div></div>
+            <div><div className="doto">1 call</div><div className="k">Fork</div></div>
           </div>
           <div className="pt-frame" style={{ maxWidth: 760 }}><InstallCode html={codeHtml} /></div>
         </section>
@@ -112,11 +113,12 @@ export default async function HomeConcept() {
 
         {/* ── SANDBOXES ──────────────────────────────────────────────── */}
         <section id="sandboxes" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60, ['--light' as string]: SBX.light }}>
-          <Band name="Sandboxes" ix={SBX.ix} light={SBX.light} meta="Cloud Hypervisor microVMs" />
+          <Band name="Sandboxes" ix={SBX.ix} light={SBX.light} meta="A computer per agent" />
           <h2 className="ps-h2">Small computers, <span className="dim">sealed at the boundary.</span></h2>
           <p className="pt-lede">Give every agent its own machine. Nothing it runs can reach the host or the next sandbox, and its network reaches only what you allow.</p>
           <Viewfinder g="boot" seed={400} accent={SBX.light} tag={<>Cold starts · <b style={{ color: SBX.light }}>400 ms</b></>} label="template · pt-base" className="ps-plate" />
           <Rows rows={SANDBOX} ix="1" light={SBX.light} />
+          <p className="fl-tech" style={{ margin: '12px 0 0', fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--pt-500)' }}>Under the hood: each sandbox is a Cloud Hypervisor microVM.</p>
         </section>
 
         {/* ── AGENT SWARMS ───────────────────────────────────────────── */}
@@ -224,8 +226,9 @@ export default async function HomeConcept() {
         {/* ── PRICING (the live calculator) ─────────────────────────── */}
         <section id="pricing" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60 }}>
           <div className="pt-band"><span className="pt-label">Pricing</span><span className="pt-band-meta">Billed by the second</span></div>
-          <h2 className="ps-h2" style={{ marginBottom: 40 }}>Same sandboxes. <span className="dim">Lower bill.</span></h2>
-          <Economics />
+          <h2 className="ps-h2">Competitive pricing. <span className="dim">Cheaper than every sandbox cloud listed, in every configuration.</span></h2>
+          <p className="pt-lede" style={{ marginBottom: 32 }}>Start with $10 of credit: about 92 hours of a 2 vCPU · 4 GB sandbox. Every provider is priced from its own published list rates, on one basis.</p>
+          <FleetPricing />
         </section>
 
         {/* ── LOG ────────────────────────────────────────────────────── */}
