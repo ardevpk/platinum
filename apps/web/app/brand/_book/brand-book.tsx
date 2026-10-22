@@ -77,7 +77,7 @@ export default function BrandBook() {
   return (
     <div className="bb book" data-type="hybrid" style={{ ['--accent' as string]: VIOLET }}>
       <div className="reveal-page">
-      <header style={{ position: 'sticky', top: 0, zIndex: 20, background: 'var(--ink)', borderBottom: '1px solid var(--hair)' }}>
+      <header style={{ position: 'sticky', top: 0, zIndex: 20, background: 'rgba(11,11,13,.6)', backdropFilter: 'blur(14px) saturate(140%)', WebkitBackdropFilter: 'blur(14px) saturate(140%)' }}>
         <div className="wrap" style={{ display: 'flex', alignItems: 'center', gap: 24, height: 56 }}>
           <a href="/brand" style={{ color: 'var(--paper)' }}><Wordmark size={12} /></a>
           <nav className="bb-links" style={{ display: 'flex', gap: 20, marginLeft: 'auto' }}>
