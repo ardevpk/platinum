@@ -1,25 +1,15 @@
 'use client';
 
 // The right, scrolling column of the homepage concept: the live landing's
-// RightPane (app/_landing/right-pane.tsx) with this page's tabs. It drives
+// RightPane (app/_landing/right-pane.tsx) with this page's header and
+// products mega-menu. It drives
 // the left-pane journey the same way: Lenis on desktop, window scroll on
 // tablet/phone, plain scroll under reduced motion.
 
 import { useEffect, useRef } from 'react';
 import Lenis from 'lenis';
-import ScrollSpyTabs, { type Tab } from '../../../_landing/scroll-spy-tabs';
 import { setLenis, setProgress } from '../../../_landing/journey-store';
-
-const TABS: Tab[] = [
-  { id: 'readme', label: 'README' },
-  { id: 'sandboxes', label: 'Sandboxes', short: 'Sbx' },
-  { id: 'volumes', label: 'Volumes', short: 'Vol' },
-  { id: 'inference', label: 'Inference', short: 'Inf' },
-  { id: 'pricing', label: 'Pricing', short: 'Price' },
-  { id: 'docs', label: 'Docs', href: '/docs' },
-];
-
-const CTA = { label: 'Sign in', href: '/dashboard#login' };
+import SiteHeader from './site-header';
 
 export default function SitePane({ children }: { children: React.ReactNode }) {
   const scrollRef = useRef<HTMLElement | null>(null);
@@ -63,7 +53,7 @@ export default function SitePane({ children }: { children: React.ReactNode }) {
       style={{ flex: '1 1 auto', height: '100vh', overflowY: 'auto', overflowX: 'hidden' }}>
       <div ref={contentRef}>
         <div className="pt-mobile-content">
-          <ScrollSpyTabs tabs={TABS} cta={CTA} scrollRoot={scrollRef} />
+          <SiteHeader scrollRoot={scrollRef} home />
           {children}
         </div>
       </div>

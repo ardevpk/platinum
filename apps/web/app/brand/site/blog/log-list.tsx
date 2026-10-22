@@ -21,12 +21,10 @@ export default function LogList() {
             {t}<span className="n">{t === 'All' ? POSTS.length : count(t)}</span>
           </button>
         ))}
-        <span className="sp" />
-        <a className="cta" href="/brand/site">Home</a>
       </nav>
-      <div className="px-6 sm:px-10 lg:px-14 py-14">
+      <div className="px-6 sm:px-10 lg:px-14 pt-12 pb-16">
         <div className="pt-band"><span className="pt-label">Log</span><span className="pt-concept">Concept · not live</span></div>
-        <h1 className="pt-hero-h1" style={{ color: 'var(--pt-100)', marginBottom: 14 }}>Notes from running a sandbox cloud.</h1>
+        <h1 className="ps-h1">Notes from running a sandbox cloud.</h1>
         <p className="pt-lede">What we changed, why, and what it measured. Every entry below is a real change to Platinum; the write-ups are on their way.</p>
 
         {first && (

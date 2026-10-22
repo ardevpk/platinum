@@ -32,7 +32,7 @@ export const PRODUCTS: {
   },
   {
     id: 'inference', ix: '03', name: 'Inference', suffix: 'inference', light: '#4dff9a', lightName: 'Phosphor',
-    line: 'Open models from China, with zero data retention.', banner: 'streaks', plate: 'swarm', seed: 9,
+    line: 'Models from China, with zero data retention.', banner: 'streaks', plate: 'swarm', seed: 9,
     cmd: 'base_url="https://api.platinum.dev/v1/inference"',
     specs: [['deepseek-v4.1-flash', '$0.30 · $1.20', 'per 1M in · out'], ['glm-5.3-flash', '$0.15 · $0.50', 'per 1M in · out'], ['Retention', 'zero', 'never stored or trained on']],
     points: ['DeepSeek V4.1 Flash and GLM 5.3 Flash: 1M context, vision, reasoning', 'Zero data retention: prompts and outputs are never stored or used for training', 'One fixed price per model, at all hours: the maker’s list price', 'Any OpenAI client: set the base URL and a Platinum key'],

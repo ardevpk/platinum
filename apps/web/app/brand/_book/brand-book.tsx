@@ -22,7 +22,7 @@ function Header() {
   return (
     <header style={{ position: 'sticky', top: 0, zIndex: 20, background: 'var(--ink)', borderBottom: '1px solid var(--hair)' }}>
       <a href="#inference" className="bb-annc mono" style={{ display: 'block', textAlign: 'center', fontSize: 12, padding: '8px 16px', borderBottom: '1px solid var(--hair)', color: 'var(--fg)', background: '#101013' }}>
-        Platinum Inference: open models through one OpenAI-compatible API, next to your sandboxes <span style={{ color: 'var(--mute)' }}>↗</span>
+        Platinum Inference: DeepSeek and GLM through one OpenAI-compatible API, next to your sandboxes <span style={{ color: 'var(--mute)' }}>↗</span>
       </a>
       <div className="wrap" style={{ display: 'flex', alignItems: 'center', gap: 22, height: 56 }}>
         <a href="/brand" style={{ color: 'var(--paper)', flexShrink: 0 }}><Wordmark size={12} suffix="brand" /></a>

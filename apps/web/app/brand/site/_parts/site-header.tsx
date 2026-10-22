@@ -1,0 +1,142 @@
+'use client';
+
+// The right pane's sticky header: a Products button that opens the
+// mega-menu (one column per product: its light, one line, the entries under
+// it), the three products as indexed tabs (SANDBOXES 01 …) that track the
+// section under the bar, Pricing and Docs, and the Sign in block.
+//
+// The menu opens on hover (desktop) or tap/click (everywhere), and closes on
+// Esc, on a click outside, or when focus leaves it. Jumps go through Lenis
+// when it owns the scroll, exactly like the live ScrollSpyTabs.
+
+import { useEffect, useRef, useState } from 'react';
+import { getLenis } from '../../../_landing/journey-store';
+import { Wordmark } from '../../_kit/mark';
+import { PRODUCTS } from './products';
+
+const BAR = 60;
+const SPY = ['readme', 'sandboxes', 'swarms', 'volumes', 'inference', 'pricing'];
+
+export function jumpTo(hash: string, root: HTMLElement | null = document.querySelector<HTMLElement>('[data-pt-scroll-target]')) {
+  const target = document.getElementById(hash.replace('#', ''));
+  if (!target) { window.location.hash = hash; return; }
+  if (!root || root.scrollHeight - root.clientHeight <= 4) {
+    window.scrollTo({ top: window.scrollY + target.getBoundingClientRect().top - BAR, behavior: 'smooth' });
+    return;
+  }
+  const top = target.getBoundingClientRect().top - root.getBoundingClientRect().top + root.scrollTop - BAR;
+  const lenis = getLenis();
+  if (lenis) lenis.scrollTo(top, { duration: 1.05 });
+  else root.scrollTo({ top, behavior: 'smooth' });
+}
+
+export default function SiteHeader({ scrollRoot, home = false }: { scrollRoot: React.RefObject<HTMLElement | null>; home?: boolean }) {
+  const [open, setOpen] = useState(false);
+  const [active, setActive] = useState('readme');
+  const wrap = useRef<HTMLDivElement>(null);
+  const hoverT = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // section under the bar → active tab
+  useEffect(() => {
+    if (!home) return;
+    const root = scrollRoot.current;
+    if (!root) return;
+    let raf = 0;
+    const pick = () => {
+      raf = 0;
+      const rootScrolls = root.scrollHeight - root.clientHeight > 4;
+      const top0 = rootScrolls ? root.getBoundingClientRect().top : 0;
+      let cur = SPY[0];
+      for (const id of SPY) {
+        const el = document.getElementById(id);
+        if (el && el.getBoundingClientRect().top - top0 <= BAR + 4) cur = id;
+      }
+      setActive(cur === 'swarms' ? 'sandboxes' : cur);
+    };
+    const on = () => { if (!raf) raf = requestAnimationFrame(pick); };
+    root.addEventListener('scroll', on, { passive: true });
+    window.addEventListener('scroll', on, { passive: true });
+    pick();
+    return () => { root.removeEventListener('scroll', on); window.removeEventListener('scroll', on); cancelAnimationFrame(raf); };
+  }, [home, scrollRoot]);
+
+  // Esc and outside click close the menu
+  useEffect(() => {
+    if (!open) return;
+    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
+    const down = (e: PointerEvent) => { if (wrap.current && !wrap.current.contains(e.target as Node)) setOpen(false); };
+    window.addEventListener('keydown', key);
+    window.addEventListener('pointerdown', down);
+    return () => { window.removeEventListener('keydown', key); window.removeEventListener('pointerdown', down); };
+  }, [open]);
+
+  const go = (e: React.MouseEvent, href: string) => {
+    if (!home || !href.startsWith('#')) return;
+    e.preventDefault();
+    setOpen(false);
+    jumpTo(href, scrollRoot.current);
+  };
+  const enter = () => { if (hoverT.current) clearTimeout(hoverT.current); hoverT.current = setTimeout(() => setOpen(true), 90); };
+  const leave = () => { if (hoverT.current) clearTimeout(hoverT.current); hoverT.current = setTimeout(() => setOpen(false), 160); };
+  const base = home ? '' : '/brand/site';
+
+  return (
+    <div ref={wrap} className="ps-head" onMouseLeave={leave}
+      onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setOpen(false); }}>
+      <div className="ps-bar">
+        <a href="/brand/site" className="ps-mark" aria-label="Platinum home"><Wordmark size={11} /></a>
+        <button type="button" className="ps-products" aria-expanded={open} aria-controls="ps-menu"
+          onClick={() => setOpen((o) => !o)} onMouseEnter={enter}>
+          Products <span aria-hidden className="chev">{open ? '−' : '+'}</span>
+        </button>
+        <nav className="ps-tabs" aria-label="Products">
+          {PRODUCTS.map((p) => (
+            <a key={p.id} href={`${base}#${p.id}`} onClick={(e) => go(e, `#${p.id}`)} onMouseEnter={enter}
+              className="ps-tab" data-on={active === p.id ? '1' : '0'} style={{ ['--light' as string]: p.light }}>
+              <span>{p.name}</span><span className="ix">{p.ix}</span>
+            </a>
+          ))}
+        </nav>
+        <span className="ps-sp" />
+        <nav className="ps-links">
+          <a href={`${base}#pricing`} onClick={(e) => go(e, '#pricing')} data-on={active === 'pricing' ? '1' : '0'}>Pricing</a>
+          <a href="/brand/site/blog">Log</a>
+          <a href="/docs">Docs</a>
+        </nav>
+        <a href="/dashboard#login" className="ps-cta">Sign in <span aria-hidden>→</span></a>
+      </div>
+
+      <div id="ps-menu" className="ps-menu" data-open={open ? '1' : '0'} onMouseEnter={enter} role="region" aria-label="Products menu" hidden={!open}>
+        <div className="ps-menu-grid">
+          {PRODUCTS.map((p) => (
+            <div key={p.id} className="ps-col" style={{ ['--light' as string]: p.light }}>
+              <a href={`${base}#${p.id}`} onClick={(e) => go(e, `#${p.id}`)} className="ps-col-head">
+                <span className="sq" />
+                <span>
+                  <span className="nm">{p.name} <span className="ix">{p.ix}</span></span>
+                  <span className="ln">{p.line}</span>
+                </span>
+              </a>
+              <ul>
+                {p.menu.map((m) => (
+                  <li key={m.label}>
+                    <a href={`${base}${m.href}`} onClick={(e) => go(e, m.href)}>
+                      <span className="lb">{m.label}</span><span className="nt">{m.note}</span>
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
+        </div>
+        <div className="ps-menu-foot">
+          <a href={`${base}#swarms`} onClick={(e) => go(e, '#swarms')}>Agent swarms <span>→</span></a>
+          <a href={`${base}#pricing`} onClick={(e) => go(e, '#pricing')}>Pricing <span>→</span></a>
+          <a href="/docs">Docs <span>→</span></a>
+          <span className="ps-sp" />
+          <span className="ps-note">One account, one bill, all three.</span>
+        </div>
+      </div>
+    </div>
+  );
+}
