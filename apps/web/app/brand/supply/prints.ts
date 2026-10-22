@@ -548,29 +548,10 @@ function swarmBack(ctx: C, W: number, _H: number, F: Fonts) {
 
 // ── 5. Cap ────────────────────────────────────────────────────────────────
 
-function capFront(ctx: C, W: number, H: number) {
-  const cap = H * 0.36;
-  const wWidth = (1132 - 160) * cap / 100;
-  drawWordmark(ctx, (W - wWidth) / 2, (H - cap) / 2, cap, '#e4e4e8', false);
-  embroider(ctx, 0, 0, W, H, H * 2);
-}
-
-function capSide(ctx: C, W: number) {
-  mark(ctx, W * 0.2, W * 0.2, W * 0.6, '#e4e4e8');
+/** The cap's one embroidery: the face-centred mark, alone, on the front panel. */
+function capFront(ctx: C, W: number) {
+  mark(ctx, W * 0.14, W * 0.14, W * 0.72, '#e4e4e8');
   embroider(ctx, 0, 0, W, W, W * 2);
-}
-
-// ── 6. Flight Log notebook ────────────────────────────────────────────────
-
-function notebookCover(ctx: C, W: number, H: number, F: Fonts) {
-  const u = W / 1000;
-  ctx.fillStyle = '#121216'; ctx.fillRect(0, 0, W, H);
-  corners(ctx, 50 * u, 50 * u, 900 * u, H - 100 * u, 40 * u, rgba(WHITE, 0.6), 2 * u);
-  text(ctx, 'FLIGHT LOG', 100 * u, 210 * u, { font: `800 ${120 * u}px ${F.doto}`, color: WHITE, ls: 2 * u });
-  text(ctx, 'SANDBOX PROGRAM · VOL. 01', 104 * u, 270 * u, { font: `500 ${24 * u}px ${F.mono}`, color: rgba(WHITE, 0.7), ls: 5 * u });
-  launchTower(ctx, 520 * u, 1150 * u, 760 * u, F, { cloud: true, lw: 3.4 * u, bg: '#121216' });
-  drawWordmark(ctx, 100 * u, H - 140 * u, 30 * u, WHITE);
-  text(ctx, 'T−00:00:00.400', 900 * u, H - 112 * u, { font: `700 ${30 * u}px ${F.doto}`, color: VIOLET, align: 'right', ls: 1 * u });
 }
 
 // ── 7. Mission stickers (each a die-cut piece on transparency) ────────────
@@ -653,24 +634,6 @@ function laptopStickers(ctx: C, W: number, _H: number, F: Fonts) {
   }
 }
 
-/** The Flight Log's inside page: a dot grid, a launch diagram, a checklist. */
-function logPage(ctx: C, W: number, H: number, F: Fonts) {
-  const u = W / 1000, ink = '#1d1d24';
-  ctx.fillStyle = 'rgba(29,29,36,0.5)';
-  for (let y = 40 * u; y < H - 20 * u; y += 36 * u) for (let x = 30 * u; x < W - 20 * u; x += 36 * u) ctx.fillRect(x, y, 2.2 * u, 2.2 * u);
-  text(ctx, 'FLIGHT LOG · ENTRY 001', 40 * u, 70 * u, { font: `600 ${26 * u}px ${F.mono}`, color: ink, ls: 3 * u });
-  text(ctx, 'T−0.400 S', W - 40 * u, 70 * u, { font: `800 ${34 * u}px ${F.doto}`, color: '#5b4bd6', align: 'right' });
-  line(ctx, [[40 * u, 92 * u], [W - 40 * u, 92 * u]], ink, 2 * u);
-  launchTower(ctx, 300 * u, 640 * u, 500 * u, F, { lw: 2.6 * u, color: ink });
-  const items = ['TEMPLATE  pt-base', 'VCPU      2', 'MEMORY    4 GiB', 'EGRESS    allowlist', 'BOOT      400 ms', 'STATE     running'];
-  items.forEach((it, i) => {
-    const y = 200 * u + i * 62 * u;
-    ctx.strokeStyle = ink; ctx.lineWidth = 2 * u; ctx.strokeRect(560 * u, y - 22 * u, 24 * u, 24 * u);
-    if (i < 5) line(ctx, [[564 * u, y - 10 * u], [571 * u, y - 2 * u], [582 * u, y - 20 * u]], '#5b4bd6', 3 * u);
-    text(ctx, it, 600 * u, y, { font: `500 ${21 * u}px ${F.mono}`, color: ink, ls: 1 * u });
-  });
-}
-
 function stickerSheet(ctx: C, W: number, H: number, F: Fonts) {
   const u = W / 1000;
   const lay: [StickerId, number, number, number, number][] = [
@@ -690,8 +653,8 @@ function stickerSheet(ctx: C, W: number, H: number, F: Fonts) {
 // ── registry ──────────────────────────────────────────────────────────────
 
 export type PrintKey =
-  | 'pcu-blueprint' | 'chest-mark' | 'laptop-stickers' | 'log-page' | 'patch-back' | 'patch-chest' | 'scale-back'
-  | 'swarm-back' | 'cap-front' | 'cap-side' | 'notebook-cover' | 'sticker-sheet' | 'dev-back' | 'dev-poster';
+  | 'pcu-blueprint' | 'chest-mark' | 'laptop-stickers' | 'patch-back' | 'patch-chest' | 'scale-back'
+  | 'swarm-back' | 'cap-front' | 'sticker-sheet' | 'dev-back' | 'dev-poster';
 
 type PrintSpec = { w: number; h: number; draw: (ctx: C, W: number, H: number, F: Fonts) => void; assets?: string[] };
 
@@ -700,15 +663,12 @@ export const PRINTS: Record<PrintKey, PrintSpec> = {
   'dev-poster': { w: 1000, h: 1414, draw: devPoster, assets: DEV_ASSETS },
   'pcu-blueprint': { w: 1000, h: 1250, draw: pcuBlueprint },
   'laptop-stickers': { w: 1000, h: 1000, draw: laptopStickers },
-  'log-page': { w: 1000, h: 760, draw: logPage },
   'chest-mark': { w: 400, h: 200, draw: (c, W) => chestMark(c, W) },
   'patch-back': { w: 1000, h: 1100, draw: patchBack },
   'patch-chest': { w: 400, h: 400, draw: patchChest },
   'scale-back': { w: 1000, h: 1250, draw: scaleBack },
   'swarm-back': { w: 1000, h: 1250, draw: swarmBack },
-  'cap-front': { w: 1000, h: 260, draw: (c, W, H) => capFront(c, W, H) },
-  'cap-side': { w: 300, h: 300, draw: (c, W) => capSide(c, W) },
-  'notebook-cover': { w: 1000, h: 1400, draw: notebookCover },
+  'cap-front': { w: 400, h: 400, draw: (c, W) => capFront(c, W) },
   'sticker-sheet': { w: 1000, h: 1100, draw: stickerSheet },
 };
 

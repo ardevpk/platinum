@@ -11,7 +11,7 @@
 // in by diffusion). On backdrop pixels the ratio is 1, so the old backdrop
 // becomes the sweep exactly; the garment, its folds and its floor shadow
 // carry over. Near the photo's own edges the result fades into the sweep so
-// no rectangle shows. Flat products (poster, sheets, covers) sit on the same
+// no rectangle shows. Flat products (the poster, the sticker sheet) sit on the same
 // sweep with a soft cast shadow.
 
 /** Subject bounding box per blank, in blank pixels (measured on the blanks),
@@ -22,6 +22,7 @@ const SUBJECT: Record<string, { box: [number, number, number, number]; w?: numbe
   'tee-back-studio.jpg': { box: [50, 63, 1413, 1441] },
   'tee-front-studio.jpg': { box: [50, 63, 1413, 1441] },
   'hoodie-front-studio.jpg': { box: [89, 120, 999, 1339] },
+  'hoodie-back-studio.jpg': { box: [89, 120, 999, 1339] },
   'cap.jpg': { box: [0, 246, 1400, 1153], w: 1 },
 };
 
@@ -80,7 +81,7 @@ const smooth = (e0: number, e1: number, x: number) => {
 const cache = new Map<string, Promise<string>>();
 
 /** Whether a blank is a studio shot this module can re-light (scene photos,
- *  like the laptop lid or the open notebook, stay as photographed). */
+ *  like the laptop lid, stay as photographed). */
 export function isStudioBlank(src: string) {
   return src.split('/').pop()! in SUBJECT;
 }

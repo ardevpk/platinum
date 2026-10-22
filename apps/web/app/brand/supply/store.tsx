@@ -162,7 +162,7 @@ const SUPPLY_CSS = `
   .bb .sp-head { grid-template-columns: auto 1fr auto; height: 64px; gap: 12px; }
   .bb .sp-nav { gap: 14px; }
   .bb .sp-nav a:nth-child(2) { display: none; }
-  .bb .sp-logo { justify-self: center; transform: scale(.86); }
+  .bb .sp-logo { justify-self: center; zoom: .72; }
 }
 .bb .sp-body { flex: 1; }
 .bb .sp-foot { margin-top: 120px; padding: 40px clamp(16px, 4vw, 56px) 48px; border-top: 1px solid var(--hair); display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px 32px; }

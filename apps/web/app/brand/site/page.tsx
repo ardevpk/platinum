@@ -3,19 +3,20 @@
 // labels and code, Doto readouts, the drawn wordmark, one light per product).
 // The cloud purpose-built for AI, told as three products: Sandboxes, Volumes,
 // Inference. One visual per section. The split-pane variant with the scale
-// journey lives at /brand/site/split.
+// journey lives at /brand/site/split. ?hero=a|b|c|d picks one of four hero
+// compositions (see _parts/heroes.tsx) for comparison.
 
 import type { Metadata } from 'next';
 import '../../_landing/landing.css';
-import InstallCode from '../../_landing/install-code';
 import { highlight } from '../../_landing/highlight';
 import { SNIPPETS, type Tab } from '../../_landing/snippets';
-import Plate from '../_kit/plate';
-import { Wordmark } from '../_kit/mark';
 import FullHeader from './_parts/full-header';
 import ProductCards from './_parts/product-cards';
 import FleetPricing from './_parts/fleet-pricing';
-import HeroJourney from './_parts/hero-journey';
+import ProductArt from './_parts/product-art';
+import RevealFooter from '../_kit/reveal-footer';
+import Hero, { HERO_IDS, HeroChooser, type HeroId } from './_parts/heroes';
+import { ContactButton, ContactDialog } from './_parts/contact';
 import { MODELS, product } from './_parts/products';
 import './site.css';
 import './full.css';
@@ -44,7 +45,7 @@ const VOLUME = [
 const INFERENCE = [
   { k: 'Any OpenAI client', v: 'Set the base URL and a Platinum key, then call chat completions. Tools on every model; images and reasoning effort where the model lists them.' },
   { k: 'Zero data retention', v: 'Prompts and outputs are never stored or used for training.' },
-  { k: 'One price per model', v: 'The model maker’s standard list price, at every hour of the day. Billed per token from your credits.' },
+  { k: 'One price per model', v: 'The model maker’s standard list price, at every hour of the day. Billed per token.' },
 ];
 
 // one theme: how fast a sandbox moves through its life (docs/LIMITATIONS.md,
@@ -88,18 +89,17 @@ function Rows({ rows, ix, light }: { rows: { k: string; v: string; c?: string }[
 }
 
 /** A product banner: name and one line over the product's single plate. */
-function Banner({ id, title, dim, lede, g, seed, light, children }: {
-  id: string; title: string; dim: string; lede: string; g: 'boot' | 'lattice' | 'streaks'; seed: number; light: string; children?: React.ReactNode;
+function Banner({ id, title, dim, lede, art, light, children }: {
+  id: string; title: string; dim: string; lede: string; art: 'sandboxes' | 'volumes' | 'inference'; light: string; children?: React.ReactNode;
 }) {
   return (
     <div className="fl-banner" style={{ ['--light' as string]: light }}>
-      <div className="fl-banner-art"><Plate gen={g} seed={seed} accent={light} /></div>
+      <div className="fl-banner-art"><ProductArt kind={art} light={light} /></div>
       <div className="fl-banner-txt">
         <h2 className="ps-h2">{title} <span className="dim">{dim}</span></h2>
         <p className="pt-lede">{lede}</p>
         <div className="fl-actions">
-          <a href="/dashboard#signup" className="ps-btn">Start building <span aria-hidden>›</span></a>
-          <a href={`/docs`} className="ps-btn ps-btn-q">Read the docs</a>
+          <a href="/docs" className="ps-btn ps-btn-q">Read the docs <span aria-hidden>→</span></a>
           {children}
         </div>
       </div>
@@ -108,43 +108,25 @@ function Banner({ id, title, dim, lede, g, seed, light, children }: {
   );
 }
 
-export default async function HomeConcept() {
+export default async function HomeConcept({ searchParams }: { searchParams: Promise<{ hero?: string }> }) {
+  const q = (await searchParams).hero;
+  const hero: HeroId = HERO_IDS.includes(q as HeroId) ? (q as HeroId) : 'a';
   const codeHtml = Object.fromEntries(
     await Promise.all((Object.keys(SNIPPETS) as Tab[]).map(async (t) => [t, await highlight(SNIPPETS[t].code, SNIPPETS[t].lang)])),
   ) as Record<Tab, string>;
 
   return (
     <div className="landing-root pt-site fl">
-      <a href="#inference" className="fl-annc">
-        <span className="fl-concept">Concept · not live</span>
-        <span className="fl-annc-l">Platinum Inference: DeepSeek and GLM through one OpenAI-compatible API, with zero data retention</span>
-        <span className="fl-annc-s">Inference: DeepSeek and GLM, zero retention</span> <span aria-hidden>↗</span>
-      </a>
+      <div className="reveal-page">
       <FullHeader />
 
       {/* ── HERO ──────────────────────────────────────────────────────── */}
-      <section id="readme" className="fl-hero">
-        <HeroJourney />
-        <div className="fl-hero-shade" aria-hidden />
-        <div className="fl-wrap fl-hero-in">
-          <div className="fl-eyebrow">Sandboxes · Volumes · Inference</div>
-          <h1 className="ps-h1 fl-h1">The cloud purpose-built for AI.</h1>
-          <p className="pt-lede fl-hero-lede">
-            Sandboxes, volumes and inference for hundreds of thousands of agents: every agent gets its own computer,
-            running in 400 ms, all sharing one filesystem, thinking with models that keep nothing.
-          </p>
-          <div className="fl-actions">
-            <a href="/dashboard#signup" className="ps-btn">Start building <span aria-hidden>›</span></a>
-            <a href="/contact" className="ps-btn ps-btn-q">Book a call</a>
-          </div>
-          <div className="fl-install pt-frame"><InstallCode html={codeHtml} /></div>
-        </div>
-      </section>
+      <Hero v={hero} codeHtml={codeHtml} />
 
       {/* ── PRODUCTS ──────────────────────────────────────────────────── */}
       <section id="products" className="fl-sec">
         <div className="fl-wrap">
-          <Band name="Products" meta="One account · one bill" />
+          <Band name="Products" />
           <h2 className="ps-h2">One cloud, <span className="dim">three products.</span></h2>
           <p className="pt-lede">Give every agent a machine, a filesystem it shares with every other agent, and models to think with. Use one, or all three on one bill.</p>
           <ProductCards />
@@ -154,8 +136,8 @@ export default async function HomeConcept() {
       {/* ── SANDBOXES ─────────────────────────────────────────────────── */}
       <section id="sandboxes" className="fl-sec" style={{ ['--light' as string]: SBX.light }}>
         <div className="fl-wrap">
-          <Band name="Sandboxes" ix={SBX.ix} light={SBX.light} meta="A computer per agent" />
-          <Banner id={SBX.ix} title="Sandboxes." dim="A computer per agent, sealed at the boundary." g="boot" seed={400} light={SBX.light}
+          <Band name="Sandboxes" ix={SBX.ix} light={SBX.light} />
+          <Banner id={SBX.ix} title="Sandboxes." dim="A computer per agent, sealed at the boundary." art="sandboxes" light={SBX.light}
             lede="Every agent gets its own computer: its own kernel, disk and network, running in 400 ms. Nothing it runs reaches the host or the next sandbox, and its network reaches only what you allow." />
           <Rows rows={SANDBOX} ix="1" light={SBX.light} />
           <p className="fl-tech">Under the hood: each sandbox is a Cloud Hypervisor microVM.</p>
@@ -183,8 +165,8 @@ export default async function HomeConcept() {
       {/* ── VOLUMES ───────────────────────────────────────────────────── */}
       <section id="volumes" className="fl-sec" style={{ ['--light' as string]: VOL.light }}>
         <div className="fl-wrap">
-          <Band name="Volumes" ix={VOL.ix} light={VOL.light} meta="Versioned, shared disks" />
-          <Banner id={VOL.ix} title="Volumes." dim="One filesystem, shared by hundreds of thousands of agents." g="lattice" seed={1268} light={VOL.light}
+          <Band name="Volumes" ix={VOL.ix} light={VOL.light} />
+          <Banner id={VOL.ix} title="Volumes." dim="One filesystem, shared by hundreds of thousands of agents." art="volumes" light={VOL.light}
             lede="Mount the same volume into every sandbox and every agent works from the same files, in the same state. Commit what one changed, pull what everyone else did, merged per file. Read and write it with no sandbox running at all." />
           <Rows rows={VOLUME} ix="2" light={VOL.light} />
         </div>
@@ -194,7 +176,7 @@ export default async function HomeConcept() {
       <section id="inference" className="fl-sec" style={{ ['--light' as string]: INF.light }}>
         <div className="fl-wrap">
           <Band name="Inference" ix={INF.ix} light={INF.light} meta={<span className="ps-early">Early access</span>} />
-          <Banner id={INF.ix} title="Inference." dim="Models from China, with zero data retention." g="streaks" seed={1839} light={INF.light}
+          <Banner id={INF.ix} title="Inference." dim="Models from China, with zero data retention." art="inference" light={INF.light}
             lede="DeepSeek and GLM behind one OpenAI-compatible API, next to your sandboxes. Prompts and outputs are never stored or used for training, and every model has one fixed price at every hour." />
           <div className="ps-models">
             {MODELS.map((m) => (
@@ -239,7 +221,7 @@ export default async function HomeConcept() {
             <div className="ps-split-b">
               <Rows rows={INFERENCE} ix="3" light={INF.light} />
               <div className="ps-access">
-                <a href="/contact" className="ps-btn">Request access <span>→</span></a>
+                <ContactButton className="ps-btn" topic="Inference access: ">Request access <span aria-hidden>→</span></ContactButton>
                 <a href="/docs" className="ps-btn ps-btn-q">Inference docs</a>
               </div>
             </div>
@@ -269,7 +251,7 @@ export default async function HomeConcept() {
         <div className="fl-wrap">
           <Band name="Pricing" meta="Billed by the second" />
           <h2 className="ps-h2">Competitive pricing. <span className="dim">Cheaper than every sandbox cloud we compare.</span></h2>
-          <p className="pt-lede">Start with $10 of credit: about 92 hours of a 2 vCPU · 4 GB sandbox. Pick a size and a fleet; every provider is priced from its own published rates.</p>
+          <p className="pt-lede">Pick a size and a fleet. Every provider is priced from its own published rates, on one basis.</p>
           <FleetPricing />
         </div>
       </section>
@@ -294,36 +276,33 @@ export default async function HomeConcept() {
       {/* ── CTA + FOOTER ──────────────────────────────────────────────── */}
       <section id="start" className="fl-sec fl-cta">
         <div className="fl-wrap">
-          <h2 className="ps-h2 fl-cta-h">Start building. <span className="dim">$10 of credit, about 92 sandbox-hours.</span></h2>
+          <h2 className="ps-h2 fl-cta-h">Start building. <span className="dim">Billed by the second.</span></h2>
           <div className="fl-actions">
             <a href="/dashboard#signup" className="ps-btn">Start building <span aria-hidden>›</span></a>
-            <a href="/contact" className="ps-btn ps-btn-q">Talk to us</a>
+            <ContactButton className="ps-btn ps-btn-q">Talk to us</ContactButton>
           </div>
         </div>
       </section>
-      <footer className="fl-foot">
-        <div className="fl-wrap fl-foot-grid">
-          <div className="fl-foot-brand">
-            <Wordmark size={13} />
-            <p>The cloud purpose-built for AI.</p>
-            <span className="fl-foot-motto">Isolation, by design.</span>
-          </div>
+      </div>
+      <RevealFooter>
+        <div className="fl-foot-grid">
+          <div className="fl-foot-brand"><p>The cloud purpose-built for AI.</p></div>
           {[
             { h: 'Products', l: [['Sandboxes', '#sandboxes'], ['Volumes', '#volumes'], ['Inference', '#inference'], ['Agent swarms', '#swarms'], ['Pricing', '#pricing']] },
             { h: 'Developers', l: [['Docs', '/docs'], ['CLI', '/docs'], ['API reference', '/docs'], ['Log', '/brand/site/blog']] },
-            { h: 'Company', l: [['Brand', '/brand'], ['Supply', '/brand/supply'], ['Contact', '/contact'], ['Privacy', '/privacy'], ['Terms', '/terms']] },
+            { h: 'Company', l: [['Brand', '/brand'], ['Supply', '/brand/supply'], ['Privacy', '/privacy'], ['Terms', '/terms']] },
           ].map((c) => (
             <div key={c.h} className="fl-foot-col">
               <div className="h">{c.h}</div>
               {c.l.map(([t, href]) => <a key={t} href={href}>{t}</a>)}
+              {c.h === 'Company' && <ContactButton className="fl-foot-btn">Contact</ContactButton>}
             </div>
           ))}
         </div>
-        <div className="fl-wrap fl-foot-base">
-          <span>© 2026 Kortix · Platinum</span>
-          <a href="/brand/site/split" className="fl-classic">Classic view <span aria-hidden>→</span></a>
-        </div>
-      </footer>
+        <div className="fl-foot-base"><a href="/brand/site/split" className="fl-classic">Classic view <span aria-hidden>→</span></a><span className="fl-concept-s">concept · not live</span></div>
+      </RevealFooter>
+      <ContactDialog />
+      <HeroChooser v={hero} />
     </div>
   );
 }

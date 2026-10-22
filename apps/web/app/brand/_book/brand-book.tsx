@@ -12,6 +12,8 @@ import Plate, { exportPng } from '../_kit/plate';
 import { GENERATORS, type GenId } from '../_kit/gen';
 import { PtMark, Wordmark } from '../_kit/mark';
 import RevealFooter from '../_kit/reveal-footer';
+import Models from './models';
+import Imagery from './imagery';
 
 const B = '/brand/v2';
 const VIOLET = '#8b7bff';
@@ -42,7 +44,7 @@ const RULES = [
   'Product colors mark their product (Sandboxes violet, Volumes cobalt, Inference phosphor), one per surface.',
 ];
 
-const LINKS = [['logo', 'Logo'], ['color', 'Color'], ['type', 'Type'], ['imagery', 'Imagery'], ['rules', 'Rules']];
+const LINKS = [['logo', 'Logo'], ['color', 'Color'], ['type', 'Type'], ['models', '3D models'], ['imagery', 'Imagery'], ['rules', 'Rules']];
 
 function Head({ id, n, title, note }: { id: string; n: string; title: string; note?: string }) {
   return (
@@ -145,23 +147,10 @@ export default function BrandBook() {
         </div>
         <style>{`@media (max-width: 760px){ .bb .bb-type-row{grid-template-columns:1fr!important; gap:12px!important} }`}</style>
 
-        <Head id="imagery" n="04" title="Imagery" note="Drawn in code · PNG 2400 × 1350" />
-        <div className="cells" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 320px), 1fr))' }}>
-          {PLATES.map(({ gen, seed }) => (
-            <figure key={gen} style={{ margin: 0 }}>
-              <div className="plate" style={{ height: 220 }}><Plate gen={gen} seed={seed} accent={VIOLET} /></div>
-              <figcaption style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 14px', borderTop: '1px solid var(--hair)' }}>
-                <span style={{ fontSize: 13 }}>{GENERATORS[gen].name}</span>
-                <button type="button" className="tag" style={{ cursor: 'pointer', border: 0 }}
-                  onClick={() => exportPng({ gen, seed, accent: VIOLET, title: '', plain: true, t: 3 }, 2400, 1350, `platinum-${gen}.png`)}>
-                  PNG ↓
-                </button>
-              </figcaption>
-            </figure>
-          ))}
-        </div>
+        <Models n="04" />
+        <Imagery n="05" />
 
-        <Head id="rules" n="05" title="Rules" />
+        <Head id="rules" n="06" title="Rules" />
         <ul style={{ listStyle: 'none', padding: 0, margin: 0, maxWidth: 820 }}>
           {RULES.map((r) => (
             <li key={r} style={{ display: 'flex', gap: 14, padding: '12px 0', borderBottom: '1px solid var(--hair)', fontSize: 14, lineHeight: 1.55, color: 'var(--fg)' }}>

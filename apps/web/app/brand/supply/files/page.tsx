@@ -6,7 +6,7 @@
 import { useEffect, useState } from 'react';
 import { PRINTS, downloadPrint, printUrl, type PrintKey } from '../prints';
 
-const LIGHT: PrintKey[] = ['notebook-cover', 'sticker-sheet', 'log-page', 'laptop-stickers'];
+const LIGHT: PrintKey[] = ['sticker-sheet', 'laptop-stickers'];
 
 function File({ k }: { k: PrintKey }) {
   const [url, setUrl] = useState<string | null>(null);

@@ -8,7 +8,7 @@
 import type { Blank, Placement } from './mockup-engine';
 import type { PrintKey } from './prints';
 
-export type Kind = 'tee' | 'hoodie' | 'cap' | 'stickers' | 'notebook' | 'poster';
+export type Kind = 'tee' | 'hoodie' | 'cap' | 'stickers' | 'poster';
 
 export type View =
   | { id: string; label: string; photo: Blank }
@@ -47,21 +47,16 @@ const B = '/brand/supply/blanks';
 const TEE_BACK = { src: `${B}/tee-back-studio.jpg`, w: 1500, h: 1488 };
 const TEE_FRONT = { src: `${B}/tee-front-studio.jpg`, w: 1500, h: 1488 };
 const HOODIE = { src: `${B}/hoodie-front-studio.jpg`, w: 1100, h: 1467 };
+/** Derived from the CC0 front blank: hood opening and pocket filled with fleece (see LICENSES.md). */
+const HOODIE_BACK = { src: `${B}/hoodie-back-studio.jpg`, w: 1100, h: 1467 };
 const CAP = { src: `${B}/cap.jpg`, w: 1400, h: 1400 };
 const LAPTOP = { src: `${B}/laptop.jpg`, w: 2000, h: 1333 };
-const NOTEBOOK = { src: `${B}/notebook.jpg`, w: 2000, h: 1333 };
 
 /** A rectangle quad: x, y, width, height. */
 const rect = (x: number, y: number, w: number, h: number): Placement['quad'] => [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
 
 const backPrint = (print: PrintKey, ratio = 1.25): Placement => ({ print, mode: 'ink', quad: rect(472, 262, 540, 540 * ratio) });
 const chestMark: Placement = { print: 'chest-mark', mode: 'ink', quad: rect(800, 330, 250, 125) };
-
-// paper is near-neutral and bright; the pencil is warm wood or graphite
-const paper = (r: number, g: number, b: number) => {
-  const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
-  return mx - mn < 34 && (r + g + b) / 3 > 140 ? 1 : 0;
-};
 
 export const PRODUCTS: Product[] = [
   {
@@ -100,21 +95,23 @@ export const PRODUCTS: Product[] = [
     colorway: 'Washed Black',
     sizes: APPAREL,
     views: [
-      { id: 'front', label: 'Front', photo: { ...HOODIE, placements: [{ print: 'dev-back', mode: 'ink', quad: rect(382, 560, 336, 380) }] } },
-      { id: 'detail', label: 'Print detail', detail: { of: 'front', cx: 0.5, cy: 0.5, zoom: 2.4 } },
+      { id: 'back', label: 'Back', photo: { ...HOODIE_BACK, placements: [{ print: 'dev-back', mode: 'ink', quad: rect(300, 555, 500, 565) }] } },
+      { id: 'front', label: 'Front', photo: { ...HOODIE, placements: [{ print: 'chest-mark', mode: 'ink', quad: rect(612, 600, 170, 85) }] } },
+      { id: 'detail', label: 'Print detail', detail: { of: 'back', cx: 0.5, cy: 0.52, zoom: 2.2 } },
       { id: 'print', label: 'Print file', flat: 'dev-back', bg: '#1b1b1d' },
     ],
-    blurb: 'The same grid, worn on the chest.',
+    blurb: 'The same grid, across the whole back.',
     description: [
-      'The Platinum Dev grid at chest size on a heavyweight washed fleece: the compute unit, the molecules, the quarks and PLATINUM DEV, with pt init underneath.',
+      'The full Platinum Dev grid across the back of a heavyweight washed fleece: the compute unit, the molecules, the quarks and PLATINUM DEV, with pt init underneath. The drawn lockup sits small on the chest.',
     ],
     specs: [
       ['Body', '450 gsm brushed-back fleece, 100% cotton'],
       ['Wash', 'Garment-dyed, stone-washed black'],
-      ['Print', 'Chest: direct-to-garment, full colour, 9 × 10 in'],
+      ['Back', 'Direct-to-garment, full colour, 12 × 13.5 in'],
+      ['Front', 'Small chest lockup, screen printed'],
       ['Fit', 'Boxy, dropped shoulder'],
     ],
-    printFile: { key: 'dev-back', scale: 3.6, label: 'Chest print, PNG 3600 × 4068' },
+    printFile: { key: 'dev-back', scale: 3.6, label: 'Back print, PNG 3600 × 4068' },
     credit: 'Original design by the Platinum team, redrawn for print',
   },
   {
@@ -233,7 +230,7 @@ export const PRODUCTS: Product[] = [
       { id: 'detail', label: 'Print detail', detail: { of: 'back', cx: 0.5, cy: 0.4, zoom: 2.4 } },
       { id: 'print', label: 'Print file', flat: 'swarm-back', bg: '#26262a' },
     ],
-    blurb: 'Ten thousand agents. Ten thousand boxes.',
+    blurb: 'A hundred thousand agents. A hundred thousand boxes.',
     description: [
       'An agent swarm in orbit: three shells of sandboxes around a planet, every one its own computer, none of them touching. A few run hot in violet.',
       'One agent, one box. That is the whole product, on a shirt.',
@@ -255,20 +252,20 @@ export const PRODUCTS: Product[] = [
     colorway: 'Black',
     sizes: ONE,
     views: [
-      { id: 'front', label: 'Three-quarter', photo: { ...CAP, placements: [{ print: 'cap-front', mode: 'embroidery', quad: [[430, 600], [860, 618], [858, 700], [430, 690]], bow: -0.35, displace: 0.004 }] } },
-      { id: 'detail', label: 'Embroidery', detail: { of: 'front', cx: 0.46, cy: 0.46, zoom: 3 } },
+      { id: 'front', label: 'Three-quarter', photo: { ...CAP, placements: [{ print: 'cap-front', mode: 'embroidery', quad: [[722, 500], [808, 489], [812, 584], [726, 597]], displace: 0.002 }] } },
+      { id: 'detail', label: 'Embroidery', detail: { of: 'front', cx: 0.548, cy: 0.388, zoom: 4 } },
       { id: 'print', label: 'Embroidery file', flat: 'cap-front', bg: '#26262a' },
     ],
-    blurb: 'The drawn wordmark, in thread.',
+    blurb: 'One square, in thread.',
     description: [
-      'Six-panel, unstructured, low crown. The PLATINUM wordmark stitched across the front in platinum-grey thread; the A carries the atom, as it does everywhere.',
+      'Six-panel, unstructured, low crown. One embroidery, centred on the front panel: the face-centred square in platinum-grey thread. Nothing on the sides.',
     ],
     specs: [
       ['Body', 'Washed cotton twill'],
-      ['Front', 'Flat embroidery, platinum grey'],
+      ['Front', 'Flat embroidery, the mark, 1.6 in'],
       ['Back', 'Brass slide buckle'],
     ],
-    printFile: { key: 'cap-front', scale: 3, label: 'Embroidery art, PNG 3000 × 780' },
+    printFile: { key: 'cap-front', scale: 3, label: 'Embroidery art, PNG 1200 × 1200' },
   },
   {
     slug: 'mission-stickers',
@@ -281,7 +278,6 @@ export const PRODUCTS: Product[] = [
       { id: 'laptop', label: 'On a lid', photo: { ...LAPTOP, placements: [{ print: 'laptop-stickers', mode: 'sticker', quad: [[470, 300], [1490, 292], [1610, 1225], [610, 1100]], displace: 0 }] } },
       { id: 'sheet', label: 'The set', flat: 'sticker-sheet', bg: STUDIO },
     ],
-    tile: 'sheet',
     blurb: 'The program, peeled and stuck.',
     description: [
       'Seven die-cut vinyl stickers: the mission patch, the mark, the rocket on its tower, the compute unit, 400 ms, `pt sandbox create`, and Isolation, by design.',
@@ -291,28 +287,6 @@ export const PRODUCTS: Product[] = [
       ['Sizes', '2 in to 4 in'],
     ],
     printFile: { key: 'sticker-sheet', scale: 3, label: 'Sheet, PNG 3000 × 3300' },
-  },
-  {
-    slug: 'flight-log',
-    name: 'Flight Log',
-    price: 24,
-    kind: 'notebook',
-    colorway: 'Ink cover, dot grid',
-    sizes: ONE,
-    views: [
-      { id: 'inside', label: 'Inside', photo: { ...NOTEBOOK, placements: [{ print: 'log-page', mode: 'paper', quad: [[640, 190], [1530, 150], [1640, 640], [930, 800]], displace: 0, surface: paper }] } },
-      { id: 'cover', label: 'Cover', flat: 'notebook-cover', bg: STUDIO },
-    ],
-    tile: 'cover',
-    blurb: 'Every launch, logged by hand.',
-    description: [
-      'An A5 notebook for the people who run the fleet. The cover carries the launch tower; every page carries a dot grid, and the first one a pre-flight checklist.',
-    ],
-    specs: [
-      ['Format', 'A5, 160 pages, dot grid'],
-      ['Cover', 'Black board, platinum foil'],
-    ],
-    printFile: { key: 'notebook-cover', scale: 3, label: 'Cover, PNG 3000 × 4200' },
   },
 ];
 

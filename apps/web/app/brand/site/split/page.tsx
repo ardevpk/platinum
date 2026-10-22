@@ -16,6 +16,8 @@ import Viewfinder from '../_parts/viewfinder';
 import { MODELS, product } from '../_parts/products';
 import ProductCards from '../_parts/product-cards';
 import FleetPricing from '../_parts/fleet-pricing';
+import { ContactButton, ContactDialog } from '../_parts/contact';
+import RevealFooter from '../../_kit/reveal-footer';
 import { POSTS } from '../_parts/posts';
 import '../site.css';
 import '../full.css';
@@ -46,7 +48,7 @@ const VOLUME = [
 const INFERENCE = [
   { k: 'Any OpenAI client', v: 'Set the base URL and an API key, then call chat completions. Tools on every model; images and reasoning effort where the model lists them.' },
   { k: 'Zero data retention', v: 'Prompts and outputs are never stored or used for training.' },
-  { k: 'One price per model', v: 'The model maker’s standard list price, at every hour of the day. Billed per token from your credits.' },
+  { k: 'One price per model', v: 'The model maker’s standard list price, at every hour of the day. Billed per token.' },
 ];
 
 const HARNESSES = ['Codex', 'Claude Code', 'OpenCode', 'Pi', 'your own'];
@@ -88,9 +90,10 @@ export default async function HomeConcept() {
     <div className="landing-root pt-site" style={{ display: 'flex', height: '100vh', overflow: 'hidden' }}>
       <LeftPane />
       <SitePane>
+        <div className="reveal-page">
         {/* ── README ─────────────────────────────────────────────────── */}
         <section id="readme" className={`${PAD} pt-14 pb-16`} style={{ scrollMarginTop: 60 }}>
-          <div className="pt-band"><span className="pt-label">README</span><span className="pt-concept">Concept · not live</span></div>
+          <div className="pt-band"><span className="pt-label">README</span></div>
           <h1 className="ps-h1">The cloud purpose-built for AI.</h1>
           <p className="pt-lede">
             Sandboxes, volumes and inference for hundreds of thousands of agents: every agent gets its own computer,
@@ -216,7 +219,7 @@ export default async function HomeConcept() {
             <div className="ps-split-b">
               <Rows rows={INFERENCE} ix="3" light={INF.light} />
               <div className="ps-access">
-                <a href="/contact" className="ps-btn">Request access <span>→</span></a>
+                <ContactButton className="ps-btn" topic="Inference access: ">Request access <span aria-hidden>→</span></ContactButton>
                 <a href="/docs" className="ps-btn ps-btn-q">Inference docs</a>
               </div>
             </div>
@@ -227,7 +230,7 @@ export default async function HomeConcept() {
         <section id="pricing" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60 }}>
           <div className="pt-band"><span className="pt-label">Pricing</span><span className="pt-band-meta">Billed by the second</span></div>
           <h2 className="ps-h2">Competitive pricing. <span className="dim">Cheaper than every sandbox cloud we compare.</span></h2>
-          <p className="pt-lede" style={{ marginBottom: 32 }}>Start with $10 of credit: about 92 hours of a 2 vCPU · 4 GB sandbox. Pick a size and a fleet; every provider is priced from its own published rates.</p>
+          <p className="pt-lede" style={{ marginBottom: 32 }}>Pick a size and a fleet. Every provider is priced from its own published rates, on one basis.</p>
           <FleetPricing />
         </section>
 
@@ -251,25 +254,34 @@ export default async function HomeConcept() {
           <div className="pt-band"><span className="pt-label">Get started</span></div>
           <h2 className="ps-h2" style={{ marginBottom: 40 }}>Start building.</h2>
           <div className="ps-start">
-            {[
-              { k: 'Cloud', t: 'Open the dashboard', s: '$10 of free credit to start.', href: '/dashboard#login', cta: 'Dashboard' },
-              { k: 'Migrate', t: 'Switch in an afternoon', s: 'The CLI, SDKs and API reference.', href: '/docs', cta: 'Read the docs' },
-              { k: 'Enterprise', t: 'Talk to us', s: 'Volume, regions, inference access.', href: '/contact', cta: 'Get in touch' },
-            ].map((c) => (
-              <a key={c.k} href={c.href} className="ps-start-c">
-                <div className="pt-label">{c.k}</div>
-                <div className="t">{c.t}</div>
-                <div className="s">{c.s}</div>
-                <div className="cta">{c.cta}<span>→</span></div>
-              </a>
-            ))}
-          </div>
-          <div className="pt-foot">
-            <span>© 2026 Kortix · Platinum</span>
-            <span style={{ display: 'flex', gap: 18, flexWrap: 'wrap' }}><a href="/docs">Docs</a><a href="/brand">Brand</a><a href="/brand/supply">Supply</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a></span>
+            <a href="/dashboard#signup" className="ps-start-c">
+              <div className="pt-label">Cloud</div>
+              <div className="t">Open the dashboard</div>
+              <div className="s">Create a sandbox in a minute. Billed by the second.</div>
+              <div className="cta">Start building<span>→</span></div>
+            </a>
+            <a href="/docs" className="ps-start-c">
+              <div className="pt-label">Migrate</div>
+              <div className="t">Switch in an afternoon</div>
+              <div className="s">The CLI, SDKs and API reference.</div>
+              <div className="cta">Read the docs<span>→</span></div>
+            </a>
+            <ContactButton className="ps-start-c">
+              <span className="pt-label">Enterprise</span>
+              <span className="t">Talk to us</span>
+              <span className="s">Volume, regions, inference access.</span>
+              <span className="cta">Get in touch<span>→</span></span>
+            </ContactButton>
           </div>
         </section>
+        </div>
+        <RevealFooter>
+          <div style={{ display: 'flex', gap: 22, flexWrap: 'wrap', fontFamily: 'var(--font-plex-mono), monospace', fontSize: 11, letterSpacing: '.14em', textTransform: 'uppercase' }}>
+            <a href="/docs">Docs</a><a href="/brand/site/blog">Log</a><a href="/brand">Brand</a><a href="/brand/supply">Supply</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/brand/site">Full-page view →</a>
+          </div>
+        </RevealFooter>
       </SitePane>
+      <ContactDialog />
     </div>
   );
 }
