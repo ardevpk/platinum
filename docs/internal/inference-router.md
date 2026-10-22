@@ -20,7 +20,7 @@ the Kortix API sends every managed-model request here with one `pt_live_` key.
 
 ## Chain and failover (`apps/api/src/inferenceModels.ts`)
 
-Each model lists Morph direct → OpenCode Zen → OpenRouter. The router moves to
+DeepSeek V4.1 Flash: Morph direct → OpenCode Zen → OpenRouter. GLM 5.3 Flash: OpenCode Zen → Morph direct → OpenRouter (benchmark 2026-10-22: Morph's GLM reasoned through the whole budget on short tasks and slowed to 27 tok/s at 32 concurrent; Zen held 154 tok/s). The router moves to
 the next upstream on:
 
 - a network error;
@@ -37,6 +37,48 @@ no usable step answers `503 model_unavailable`.
 OpenRouter is confined to a zero-data-retention endpoint pool (`only`,
 `zdr: true`, `data_collection: 'deny'`, `max_price`). A pool member with `from`
 is used only from that date: the end of its subprocessor notice.
+
+### Circuit breakers (`apps/api/src/inferenceBreaker.ts`)
+
+One breaker per (upstream, model), in each control-plane process.
+
+- **Opens** after 5 consecutive failures while ≥25% of the last 30 s failed,
+  or when ≥50% of ≥10 requests in the last 30 s failed. (Consecutive alone
+  opened at a 1% failure rate under a 100-concurrent burst and pushed the whole
+  load onto the next step.) Only the half-open probe closes it. A failure is a network error, header timeout, first-frame
+  error, unreadable body or a failover status. 400/413/422 are the caller's and
+  count as healthy answers.
+- **Open:** the step is skipped (`skipped_open` in the attempt trail) until the
+  cooldown ends: 30 s, doubled on each re-open up to 5 min.
+- **Half-open:** exactly one request probes it; concurrent requests still skip
+  it. Success closes the breaker, failure re-opens it with the longer cooldown.
+- **All open:** the request tries every step in order anyway. The breaker
+  reorders work; it never refuses it.
+- State and the last 50 transitions: `/admin` → inference (`breakers` in
+  `/internal/admin/inference.json`), per node.
+
+## Hot path and latency
+
+Every named-model request records where its time to first token goes
+(`inference_requests.phases`, ms from arrival; p50/p90 per upstream in
+`/admin` → inference):
+
+| Phase | What it covers |
+|---|---|
+| `middleware` | auth and every /v1 gate (cached org state) |
+| `parse` | reading the request body |
+| `gate` | the credit check: no database round trip unless billing is enforced for the org; one query (tombstone, suspension, balance, internal flag) when it is |
+| `prep` | building the upstream requests |
+| `upstreamHeaders` | the upstream's time to response headers (its TTFT plus the network from fr-par) |
+| `peek` | reading the first SSE frame (error frames fail over) |
+| `ttft` | arrival to the caller's first byte |
+
+Measured on dev 2026-10-22: the proxy's own phases (middleware + parse + gate
++ prep) are ~2.5 ms p50; everything else is the upstream and the network.
+`apps/api/src/inferenceWarm.ts` keeps one TLS connection per upstream open
+(an idle connection was gone after 90 s; a fresh one cost 500–770 ms against
+140–250 ms warm): every 20 s it sends one cheap authenticated GET to each
+upstream that served nothing in that time (`PT_INFERENCE_WARM_MS`, 0 = off).
 
 ## Price and metering
 

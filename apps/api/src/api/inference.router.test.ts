@@ -4,6 +4,7 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
 import { Hono } from 'hono';
 import { inferenceRoute } from './inference';
+import { __resetBreakersForTest } from '../inferenceBreaker';
 
 type Hit = { upstream: string; headers: Headers; body: any };
 let hits: Hit[] = [];
@@ -67,7 +68,7 @@ afterAll(() => {
   for (const s of servers) s.stop(true);
   for (const n of ['MORPH', 'ZEN', 'OPENROUTER']) { delete process.env[`PT_INFERENCE_${n}_URL`]; delete process.env[`PT_INFERENCE_${n}_API_KEY`]; }
 });
-beforeEach(() => { hits = []; plan = {}; });
+beforeEach(() => { hits = []; plan = {}; __resetBreakersForTest(); });
 
 // deepseek-v4.1-flash at µ$/1M 300_000 in, 6_000 cached, 1_200_000 out:
 // 600 uncached + 400 cached + 200 out = (600*0.3 + 400*0.006 + 200*1.2) / 1e6 USD.
@@ -99,25 +100,26 @@ test('Morph 429 fails over to Zen with a strict OpenAI body and the caller sessi
   expect(((await res.json()) as any).usage.cost).toBeCloseTo(DEEPSEEK_COST, 12);
 });
 
-test('GLM reaches OpenRouter last, confined to the cleared ZDR pool; OpenRouter cost is replaced by Platinum price', async () => {
-  plan.morph = 503; plan.zen = 402;
+test('GLM tries Zen first, then Morph, then the cleared ZDR OpenRouter pool; OpenRouter cost is replaced by Platinum price', async () => {
+  plan.zen = 503; plan.morph = 402;
   const res = await chat({ model: 'glm-5.3-flash' });
   expect(res.status).toBe(200);
-  expect(hits.map((h) => h.upstream)).toEqual(['morph', 'zen', 'openrouter']);
+  expect(hits.map((h) => h.upstream)).toEqual(['zen', 'morph', 'openrouter']);
   const or = hits[2]!;
   expect(or.body.model).toBe('z-ai/glm-5.3-flash');
   expect(or.body.provider.zdr).toBe(true);
   expect(or.body.provider.data_collection).toBe('deny');
   const today = new Date().toISOString().slice(0, 10);
   expect(or.body.provider.only).toEqual(today >= '2026-11-24'
-    ? ['fireworks', 'together'] : ['fireworks']);
+    ? ['fireworks/us', 'together'] : ['fireworks/us']);
+  expect(or.body.provider.max_price).toEqual({ prompt: 0.25, completion: 0.8 });
   const j = await res.json() as any;
   expect(j.usage.cost).toBeCloseTo((600 * 0.15 + 400 * 0.03 + 200 * 0.5) / 1e6, 12);
   expect(j.usage.is_byok).toBeUndefined();
 });
 
 test('every upstream failing returns the last status in the OpenAI error shape', async () => {
-  plan.morph = 503; plan.zen = 429; plan.openrouter = 429;
+  plan.zen = 503; plan.morph = 429; plan.openrouter = 429;
   const res = await chat({ model: 'glm-5.3-flash' });
   expect(res.status).toBe(429);
   const j = await res.json() as any;
@@ -224,28 +226,17 @@ test('a stream whose events arrive split across many small chunks is relayed who
   expect(JSON.parse(frames[1]!.slice(6)).usage.cost).toBeCloseTo(DEEPSEEK_COST, 12);
 }, 5_000);
 
-test('an org without the inference override cannot reach the named models (no free vendor inference)', async () => {
-  const member = new Hono<{ Variables: { auth: any } }>()
-    .use('*', async (c, next) => { c.set('auth', { orgId: 'org_other', userId: 'u2', role: 'org' }); await next(); })
-    .route('/v1/inference', inferenceRoute);
-  const res = await member.request('/v1/inference/chat/completions', {
-    method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'hi' }] }),
-  });
-  expect(res.status).toBe(403);
-  expect(((await res.json()) as any).error.code).toBe('inference_not_enabled');
-  expect(hits).toEqual([]);
-  const models = await (await member.request('/v1/inference/models')).json() as any;
-  expect(models.data.map((m: any) => m.id)).not.toContain('deepseek-v4.1-flash');
-});
+// Org access (default on, per-org `inference: false`) and always-on charging
+// are covered end to end in inference.ga.int.test.ts.
 
 // Nothing a caller receives may name or fingerprint the upstream.
 const VENDOR_TRACE = /openrouter|morph|zen|somehost|gen-|fp_|native_finish_reason|"provider"/i;
 
 test('no upstream identity reaches the caller: ids, fingerprints, provider fields, comments, error metadata', async () => {
-  for (const [route, setup] of [['morph', {}], ['zen', { morph: 429 }], ['openrouter', { morph: 503, zen: 402 }]] as const) {
+  for (const [route, setup] of [['zen', {}], ['morph', { zen: 429 }], ['openrouter', { zen: 503, morph: 402 }]] as const) {
     for (const stream of [false, true]) {
       plan = { ...setup } as any;
+      __resetBreakersForTest(); // this test is about identity, not the breaker
       const res = await chat({ model: 'glm-5.3-flash', stream, stream_options: stream ? { include_usage: true } : undefined });
       const text = await res.text();
       expect(res.status).toBe(200);
@@ -254,11 +245,13 @@ test('no upstream identity reaches the caller: ids, fingerprints, provider field
       if (stream && route === 'openrouter') expect(text).toContain(': keepalive');
     }
   }
-  plan = { morph: 503, zen: 402, openrouter: 403 };
+  plan = { zen: 503, morph: 402, openrouter: 403 };
+  __resetBreakersForTest();
   const failed = await chat({ model: 'glm-5.3-flash' });
   expect(failed.status).toBe(503);
   expect(await failed.text()).not.toMatch(VENDOR_TRACE);
-  plan = { morph: 400 };
+  plan = { zen: 400 };
+  __resetBreakersForTest();
   const bad = await chat({ model: 'glm-5.3-flash' });
   expect(bad.status).toBe(400);
   const badText = await bad.text();
