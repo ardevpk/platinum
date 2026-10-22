@@ -1,6 +1,7 @@
 import type { NextConfig } from "next";
 import { createMDX } from "fumadocs-mdx/next";
 import { AGENT_LINK_HEADER } from "./lib/agent-discovery";
+import { SECURITY_HEADERS } from "./lib/security-headers";
 
 // Every Vercel branch supplies its matching control-plane origin. Browser HTTP
 // stays same-origin while dev, staging, and production remain isolated.
@@ -25,16 +26,40 @@ const nextConfig: NextConfig = {
   // we run eslint as its own check via `bun run lint`.)
 
   async headers() {
-    return [{
-      source: "/",
-      headers: [
-        { key: "Link", value: AGENT_LINK_HEADER },
-        {
-          key: "Vary",
-          value: "Accept, RSC, Next-Router-State-Tree, Next-Router-Prefetch, Next-Router-Segment-Prefetch",
-        },
-      ],
-    }];
+    return [
+      // Every page, not just the homepage: /docs, /dashboard, /cli-auth and
+      // /admin carried no CSP, no clickjacking protection and no nosniff before
+      // the 2026-10-23 audit. See lib/security-headers.ts for the policy and
+      // its two deliberate limits (inline scripts, per-sandbox preview frames).
+      {
+        source: "/:path*",
+        headers: SECURITY_HEADERS.map(({ key, value }) => ({ key, value })),
+      },
+      {
+        source: "/",
+        headers: [
+          { key: "Link", value: AGENT_LINK_HEADER },
+          {
+            key: "Vary",
+            value: "Accept, RSC, Next-Router-State-Tree, Next-Router-Prefetch, Next-Router-Segment-Prefetch",
+          },
+        ],
+      },
+    ];
+  },
+
+  async redirects() {
+    // Login and signup are hash modes on /dashboard (app/dashboard/page.tsx),
+    // so a link to /login or /signup — which is what people and docs type —
+    // used to 404. These are permanent because the destinations are stable.
+    return [
+      { source: "/login", destination: "/dashboard#login", permanent: true },
+      { source: "/signin", destination: "/dashboard#login", permanent: true },
+      { source: "/sign-in", destination: "/dashboard#login", permanent: true },
+      { source: "/signup", destination: "/dashboard#signup", permanent: true },
+      { source: "/sign-up", destination: "/dashboard#signup", permanent: true },
+      { source: "/forgot-password", destination: "/dashboard#forgot", permanent: true },
+    ];
   },
 
   async rewrites() {
