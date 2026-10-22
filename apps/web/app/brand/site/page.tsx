@@ -15,6 +15,7 @@ import ProductCards from './_parts/product-cards';
 import FleetPricing from './_parts/fleet-pricing';
 import ProductVisual from './_parts/product-visual';
 import RevealFooter from '../_kit/reveal-footer';
+import SiteFooter from './_parts/site-footer';
 import Hero, { HERO_IDS, HeroChooser, type HeroId } from './_parts/heroes';
 import { ContactButton, ContactDialog } from './_parts/contact';
 import { MODELS, product } from './_parts/products';
@@ -284,24 +285,7 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
           </div>
         </div>
       </section>
-      <footer className="fl-foot">
-        <div className="fl-wrap">
-        <div className="fl-foot-grid">
-          <div className="fl-foot-brand"><p>The AI agent cloud.</p></div>
-          {[
-            { h: 'Products', l: [['Sandboxes', '#sandboxes'], ['Volumes', '#volumes'], ['Inference', '#inference'], ['Agent swarms', '#swarms'], ['Pricing', '#pricing']] },
-            { h: 'Developers', l: [['Docs', '/docs'], ['CLI', '/docs'], ['API reference', '/docs'], ['Log', '/brand/site/blog']] },
-            { h: 'Company', l: [['Brand', '/brand'], ['Supply', '/brand/supply'], ['Privacy', '/privacy'], ['Terms', '/terms']] },
-          ].map((c) => (
-            <div key={c.h} className="fl-foot-col">
-              <div className="h">{c.h}</div>
-              {c.l.map(([t, href]) => <a key={t} href={href}>{t}</a>)}
-              {c.h === 'Company' && <ContactButton className="fl-foot-btn">Contact</ContactButton>}
-            </div>
-          ))}
-        </div>
-        </div>
-      </footer>
+      <SiteFooter base="" />
       </div>
       <RevealFooter base={false} />
       <ContactDialog />

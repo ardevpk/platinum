@@ -19,6 +19,7 @@ import ProductCards from '../_parts/product-cards';
 import FleetPricing from '../_parts/fleet-pricing';
 import { ContactButton, ContactDialog } from '../_parts/contact';
 import RevealFooter from '../../_kit/reveal-footer';
+import SiteFooter from '../_parts/site-footer';
 import { POSTS } from '../_parts/posts';
 import SwarmGrid from '../_parts/swarm-grid';
 import { HeroChooser } from '../_parts/heroes';
@@ -285,11 +286,7 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
             </ContactButton>
           </div>
         </section>
-        <footer className="fl-foot fl-foot-s">
-          <div style={{ display: 'flex', gap: 22, flexWrap: 'wrap', fontFamily: 'var(--font-plex-mono), monospace', fontSize: 11, letterSpacing: '.14em', textTransform: 'uppercase' }}>
-            <a href="/docs">Docs</a><a href="/brand/site/blog">Log</a><a href="/brand">Brand</a><a href="/brand/supply">Supply</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a>
-          </div>
-        </footer>
+        <SiteFooter base="" />
         </div>
         <RevealFooter base={false} />
       </SitePane>

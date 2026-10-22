@@ -4,8 +4,8 @@
  * competitive pricing, the log, footer. Builds on site.css (.ps-*). */
 
 .landing-root.fl { min-height: 100vh; overflow-x: clip; }
-.fl .fl-wrap { max-width: 1320px; margin: 0 auto; padding: 0 40px; }
-@media (max-width: 760px) { .fl .fl-wrap { padding: 0 16px; } }
+.pt-site .fl-wrap { max-width: 1320px; margin: 0 auto; padding: 0 40px; }
+@media (max-width: 760px) { .pt-site .fl-wrap { padding: 0 16px; } }
 
 /* header: full-width, wordmark always on */
 .fl .ps-head[data-full='1'] .ps-mark { display: inline-flex; padding: 0 22px; }
@@ -163,18 +163,18 @@
 /* closing CTA + footer */
 .fl .fl-cta { text-align: left; }
 .fl .fl-cta-h { font-size: clamp(32px, 4vw, 56px) !important; margin-bottom: 26px !important; max-width: none !important; }
-.fl .fl-foot { padding: 64px 0 28px; background: #0c0c0f; }
-.fl .fl-foot-grid { display: grid; grid-template-columns: minmax(0, 2fr) repeat(3, minmax(0, 1fr)); gap: 32px; color: var(--pt-100); }
-.fl .fl-foot-brand p { margin: 18px 0 6px; font-size: 14px; color: var(--pt-400); }
-.fl .fl-foot-motto { font-family: var(--font-mono); font-size: 12px; color: var(--pt-500); }
-.fl .fl-foot-col { display: flex; flex-direction: column; gap: 10px; }
-.fl .fl-foot-col .h { font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--pt-500); margin-bottom: 4px; }
-.fl .fl-foot-col a { font-size: 14px; color: var(--pt-300); }
-.fl .fl-foot-col a:hover { color: var(--pt-50); }
-.fl .fl-foot-base { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-top: 56px; padding-top: 20px; border-top: var(--pt-hair); font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--pt-600); }
+.pt-site .fl-foot { padding: 64px 0 28px; background: #0c0c0f; }
+.pt-site .fl-foot-grid { display: grid; grid-template-columns: minmax(0, 2fr) repeat(3, minmax(0, 1fr)); gap: 32px; color: var(--pt-100); }
+.pt-site .fl-foot-brand p { margin: 18px 0 6px; font-size: 14px; color: var(--pt-400); }
+.pt-site .fl-foot-motto { font-family: var(--font-mono); font-size: 12px; color: var(--pt-500); }
+.pt-site .fl-foot-col { display: flex; flex-direction: column; gap: 10px; }
+.pt-site .fl-foot-col .h { font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--pt-500); margin-bottom: 4px; }
+.pt-site .fl-foot-col a { font-size: 14px; color: var(--pt-300); }
+.pt-site .fl-foot-col a:hover { color: var(--pt-50); }
+.pt-site .fl-foot-base { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-top: 56px; padding-top: 20px; border-top: var(--pt-hair); font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--pt-600); }
 .fl .fl-classic { color: var(--pt-400); }
 .fl .fl-classic:hover { color: var(--pt-50); }
-@media (max-width: 760px) { .fl .fl-foot-grid { grid-template-columns: 1fr 1fr; } .fl .fl-foot-brand { grid-column: 1 / -1; } }
+@media (max-width: 760px) { .pt-site .fl-foot-grid { grid-template-columns: 1fr 1fr; } .pt-site .fl-foot-brand { grid-column: 1 / -1; } }
 
 @media (max-width: 560px) { .fl .ps-head[data-full='1'] .ps-mark { padding: 0 14px; } }
 
@@ -186,8 +186,8 @@
 .pt-site details.fp-src ol { margin: 12px 0 0; padding-left: 18px; }
 
 /* footer contact button, concept marker */
-.fl .fl-foot-btn { background: none; border: 0; padding: 0; text-align: left; cursor: pointer; font: inherit; font-size: 14px; color: var(--pt-300); }
-.fl .fl-foot-btn:hover { color: var(--pt-50); }
+.pt-site .fl-foot-btn { background: none; border: 0; padding: 0; text-align: left; cursor: pointer; font: inherit; font-size: 14px; color: var(--pt-300); }
+.pt-site .fl-foot-btn:hover { color: var(--pt-50); }
 .fl .fl-concept-s { color: var(--pt-700); }
 .pt-site button.ps-start-c { font: inherit; color: inherit; text-align: left; border-top: 0; border-left: 0; cursor: pointer; }
 
@@ -246,11 +246,11 @@
 .fl .hb .pt-hud { display: none; }
 
 /* ── hero chooser (concept page only) ───────────────────────────────── */
-.fl .hx { position: fixed; right: 16px; bottom: 16px; z-index: 60; display: flex; align-items: center; gap: 2px; padding: 4px; background: rgba(17,17,20,.92); border: 1px solid var(--pt-700); backdrop-filter: blur(6px); font-family: var(--font-mono); font-size: 11px; }
-.fl .hx-k { padding: 0 8px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--pt-500); font-size: 10px; }
-.fl .hx a { padding: 6px 10px; color: var(--pt-300); }
-.fl .hx a:hover { color: var(--pt-50); }
-.fl .hx a[data-on='1'] { background: var(--pt-100); color: var(--pt-950); }
+.pt-site .hx { position: fixed; right: 16px; bottom: 16px; z-index: 60; display: flex; align-items: center; gap: 2px; padding: 4px; background: rgba(17,17,20,.92); border: 1px solid var(--pt-700); backdrop-filter: blur(6px); font-family: var(--font-mono); font-size: 11px; }
+.pt-site .hx-k { padding: 0 8px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--pt-500); font-size: 10px; }
+.pt-site .hx a { padding: 6px 10px; color: var(--pt-300); }
+.pt-site .hx a:hover { color: var(--pt-50); }
+.pt-site .hx a[data-on='1'] { background: var(--pt-100); color: var(--pt-950); }
 
 /* footer columns inside the shared reveal footer */
 .reveal-footer .fl-foot-grid { display: grid; grid-template-columns: minmax(0, 2fr) repeat(3, minmax(0, 1fr)); gap: 32px; }
