@@ -190,3 +190,10 @@
   .fl .fl-annc-l { display: none; }
   .fl .fl-annc-s { display: inline; }
 }
+
+/* pricing, simplified: show-all toggle + sources block */
+.pt-site .fp-more { margin-top: 10px; padding: 8px 0; background: none; border: 0; cursor: pointer; font-family: var(--font-mono); font-size: 11px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--pt-400); }
+.pt-site .fp-more:hover { color: var(--pt-100); }
+.pt-site details.fp-src { margin-top: 18px; padding-left: 0; }
+.pt-site details.fp-src p { margin: 12px 0 0; }
+.pt-site details.fp-src ol { margin: 12px 0 0; padding-left: 18px; }

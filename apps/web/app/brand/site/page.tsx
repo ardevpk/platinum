@@ -268,8 +268,8 @@ export default async function HomeConcept() {
       <section id="pricing" className="fl-sec">
         <div className="fl-wrap">
           <Band name="Pricing" meta="Billed by the second" />
-          <h2 className="ps-h2">Competitive pricing. <span className="dim">Cheaper than every sandbox cloud listed, in every configuration.</span></h2>
-          <p className="pt-lede">Start with $10 of credit: about 92 hours of a 2 vCPU · 4 GB sandbox. Pick a fleet below; every provider is priced from its own published list rates, on one basis.</p>
+          <h2 className="ps-h2">Competitive pricing. <span className="dim">Cheaper than every sandbox cloud we compare.</span></h2>
+          <p className="pt-lede">Start with $10 of credit: about 92 hours of a 2 vCPU · 4 GB sandbox. Pick a size and a fleet; every provider is priced from its own published rates.</p>
           <FleetPricing />
         </div>
       </section>

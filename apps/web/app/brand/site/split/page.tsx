@@ -226,8 +226,8 @@ export default async function HomeConcept() {
         {/* ── PRICING (the live calculator) ─────────────────────────── */}
         <section id="pricing" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60 }}>
           <div className="pt-band"><span className="pt-label">Pricing</span><span className="pt-band-meta">Billed by the second</span></div>
-          <h2 className="ps-h2">Competitive pricing. <span className="dim">Cheaper than every sandbox cloud listed, in every configuration.</span></h2>
-          <p className="pt-lede" style={{ marginBottom: 32 }}>Start with $10 of credit: about 92 hours of a 2 vCPU · 4 GB sandbox. Every provider is priced from its own published list rates, on one basis.</p>
+          <h2 className="ps-h2">Competitive pricing. <span className="dim">Cheaper than every sandbox cloud we compare.</span></h2>
+          <p className="pt-lede" style={{ marginBottom: 32 }}>Start with $10 of credit: about 92 hours of a 2 vCPU · 4 GB sandbox. Pick a size and a fleet; every provider is priced from its own published rates.</p>
           <FleetPricing />
         </section>
 

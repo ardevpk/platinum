@@ -1,8 +1,9 @@
 'use client';
 
-// Competitive pricing for a fleet. Pick a preset (or a size and a disk), how
-// many sandboxes run at once and how long each runs a month; every provider's
-// monthly bill is computed from its own published per-unit list rates.
+// Competitive pricing, kept to two questions: how big is each sandbox, and
+// how many run at once. Each runs 160 h a month with a 10 GB disk (said in one
+// line under the total); every provider's bill comes from its own published
+// per-unit list rates. The five nearest providers show; the rest fold away.
 //
 // BASIS (identical for everyone, as on the live page): vCPU, RAM and disk all
 // billed per running hour; CPU at 100% utilisation (so active-CPU billers are
@@ -64,16 +65,12 @@ const PROVIDERS: Provider[] = [
     note: 'Sandbox rates: $0.00001929/vCPU·s and /GB·s; sandbox disk unpriced, modelled at $0.' },
 ];
 
-const SIZES = [
-  { cpu: 1, ram: 2 }, { cpu: 2, ram: 4 }, { cpu: 2, ram: 8 }, { cpu: 4, ram: 8 }, { cpu: 4, ram: 16 }, { cpu: 8, ram: 16 }, { cpu: 8, ram: 32 },
-];
-const DISKS = [5, 10, 20, 50];
-const HOURS = [1, 8, 40, 160, 730];
-const PRESETS = [
-  { name: 'Coding agent', size: 1, disk: 10, fleet: 1_000, hours: 40, note: 'A harness per task' },
-  { name: 'Eval fleet', size: 0, disk: 5, fleet: 100_000, hours: 1, note: 'Forked from one snapshot' },
-  { name: 'Data agent', size: 4, disk: 50, fleet: 100, hours: 160, note: 'Big memory, long runs' },
-];
+// Four standard sizes (≤ 4 GB RAM per vCPU) and one disk: inside the range
+// where the claim check below holds.
+const SIZES = [{ cpu: 1, ram: 2 }, { cpu: 2, ram: 4 }, { cpu: 4, ram: 8 }, { cpu: 8, ram: 16 }];
+const DISK = 10;
+const HOURS = 160;
+const SHOWN = 6;
 
 const usd = (n: number) => (n >= 100 ? '$' + Math.round(n).toLocaleString('en-US') : '$' + n.toFixed(2));
 const fleetFromSlider = (x: number) => {
@@ -82,62 +79,38 @@ const fleetFromSlider = (x: number) => {
   return Math.max(1, Math.round(v / mag) * mag);
 };
 
-function Seg<T>({ label, opts, value, onChange, fmt }: { label: string; opts: T[]; value: T; onChange: (v: T) => void; fmt: (v: T) => string }) {
-  return (
-    <div className="fp-seg">
-      <span className="fp-k">{label}</span>
-      <div className="fp-opts">
-        {opts.map((o, i) => (
-          <button key={i} type="button" data-on={o === value ? '1' : '0'} onClick={() => onChange(o)}>{fmt(o)}</button>
-        ))}
-      </div>
-    </div>
-  );
-}
-
 export default function FleetPricing() {
-  const [preset, setPreset] = useState<number | null>(0);
-  const [size, setSize] = useState(SIZES[PRESETS[0].size]);
-  const [disk, setDisk] = useState(PRESETS[0].disk);
-  const [slider, setSlider] = useState(Math.log10(PRESETS[0].fleet));
-  const [hours, setHours] = useState(PRESETS[0].hours);
+  const [size, setSize] = useState(SIZES[1]);
+  const [slider, setSlider] = useState(3);
+  const [all, setAll] = useState(false);
   const fleet = fleetFromSlider(slider);
 
-  const pick = (i: number) => {
-    const p = PRESETS[i];
-    setPreset(i); setSize(SIZES[p.size]); setDisk(p.disk); setSlider(Math.log10(p.fleet)); setHours(p.hours);
-  };
-  const custom = <T,>(set: (v: T) => void) => (v: T) => { setPreset(null); set(v); };
-
   const rows = useMemo(() => PROVIDERS.map((p) => {
-    const h = p.price ? p.price(size.cpu, size.ram, disk) : perHour(p.rates!, size.cpu, size.ram, disk);
-    return { p, h, month: h * fleet * hours };
-  }).sort((a, b) => a.month - b.month), [size, disk, fleet, hours]);
+    const h = p.price ? p.price(size.cpu, size.ram, DISK) : perHour(p.rates!, size.cpu, size.ram, DISK);
+    return { p, h, month: h * fleet * HOURS };
+  }).sort((a, b) => a.month - b.month), [size, fleet]);
   const ours = rows.find((r) => r.p.us)!;
   const next = rows.find((r) => !r.p.us)!;
   const max = rows[rows.length - 1].month;
+  const shown = all ? rows : rows.slice(0, SHOWN);
 
   return (
     <div className="fp">
       <div className="fp-l">
-        <div className="fp-presets">
-          {PRESETS.map((p, i) => (
-            <button key={p.name} type="button" data-on={preset === i ? '1' : '0'} onClick={() => pick(i)}>
-              <span className="nm">{p.name}</span>
-              <span className="sp">{SIZES[p.size].cpu} vCPU · {SIZES[p.size].ram} GB · {p.fleet.toLocaleString('en-US')} × {p.hours} h</span>
-            </button>
-          ))}
-        </div>
-
         <div className="fp-seg">
-          <span className="fp-k">Sandboxes running at once <b>{fleet.toLocaleString('en-US')}</b></span>
+          <span className="fp-k">Each sandbox</span>
+          <div className="fp-opts">
+            {SIZES.map((o) => (
+              <button key={o.cpu} type="button" data-on={o === size ? '1' : '0'} onClick={() => setSize(o)}>{o.cpu} vCPU · {o.ram} GB</button>
+            ))}
+          </div>
+        </div>
+        <div className="fp-seg">
+          <span className="fp-k">Running at once <b>{fleet.toLocaleString('en-US')}</b></span>
           <input className="fp-range" type="range" min={0} max={5} step={0.01} value={slider}
-            onChange={(e) => { setPreset(null); setSlider(Number(e.target.value)); }} aria-label="Sandboxes running at once" />
+            onChange={(e) => setSlider(Number(e.target.value))} aria-label="Sandboxes running at once" />
           <div className="fp-ticks"><span>1</span><span>10</span><span>100</span><span>1k</span><span>10k</span><span>100k</span></div>
         </div>
-        <Seg label="Hours each runs, per month" opts={HOURS} value={hours} onChange={custom(setHours)} fmt={(h) => `${h} h`} />
-        <Seg label="Each sandbox" opts={SIZES} value={size} onChange={custom(setSize)} fmt={(s) => `${s.cpu} · ${s.ram} GB`} />
-        <Seg label="Disk each" opts={DISKS} value={disk} onChange={custom(setDisk)} fmt={(d) => `${d} GB`} />
 
         <div className="fp-total">
           <span className="doto">{usd(ours.month)}</span><span className="per">/ month on Platinum</span>
@@ -146,13 +119,13 @@ export default function FleetPricing() {
           <b>{(next.month / ours.month).toFixed(2)}×</b> cheaper than the next cheapest ({next.p.name}, {usd(next.month)})
         </div>
         <div className="fp-formula">
-          {fleet.toLocaleString('en-US')} × {hours} h × ${ours.h.toFixed(4)}/h ({size.cpu} vCPU · {size.ram} GB · {disk} GB disk)
+          {HOURS} h a month each · {DISK} GB disk · 9 µ$/vCPU·s · 3 µ$/GiB·s · billed by the second
         </div>
       </div>
 
       <div className="fp-r">
         <div className="fp-bars" role="list" aria-label="Monthly cost by provider">
-          {rows.map((r) => (
+          {shown.map((r) => (
             <div key={r.p.name} className="fp-bar" data-us={r.p.us ? '1' : '0'} role="listitem">
               <span className="nm">{r.p.name}</span>
               <span className="track"><span className="fill" style={{ width: `${Math.max(1.2, (r.month / max) * 100)}%` }} /></span>
@@ -161,21 +134,16 @@ export default function FleetPricing() {
             </div>
           ))}
         </div>
-        <p className="fp-basis">
-          Each provider&apos;s own published list rates, on one basis: vCPU, RAM and disk billed per running hour, CPU at
-          100% utilisation, disk prorated from $/GB·month. Base fees, included allowances, egress and free credits excluded.
-          Cheaper than every provider listed in every configuration on this calculator.
-        </p>
-        <table className="fp-units">
-          <thead><tr><th>Platinum rate</th><th>Per second</th><th>Per hour</th></tr></thead>
-          <tbody>
-            <tr><td>vCPU</td><td>9 µ$</td><td>$0.0324</td></tr>
-            <tr><td>Memory, per GiB</td><td>3 µ$</td><td>$0.0108</td></tr>
-            <tr><td>Disk, per GB</td><td>—</td><td>$0.000072</td></tr>
-          </tbody>
-        </table>
+        <button type="button" className="fp-more" onClick={() => setAll((v) => !v)}>
+          {all ? 'Show fewer' : `Show all ${rows.length - 1} providers`} <span aria-hidden>{all ? '−' : '+'}</span>
+        </button>
         <details className="fp-src">
-          <summary>Sources and notes ({PROVIDERS.length - 1} providers)</summary>
+          <summary>How we compare · sources</summary>
+          <p>
+            Each provider&apos;s own published list rates, on one basis: vCPU, RAM and disk billed per running hour, CPU at 100%
+            utilisation, disk prorated from $/GB·month. Base fees, included allowances, egress and free credits excluded.
+            Platinum is cheaper than every provider listed, at every size here.
+          </p>
           <ol>
             {PROVIDERS.filter((p) => !p.us).map((p) => (
               <li key={p.name}><a href={p.url} target="_blank" rel="noreferrer">{p.name}</a>: {p.note}</li>
