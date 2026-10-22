@@ -217,7 +217,7 @@
 .pt-site .ct-legal a { color: var(--pt-400); text-decoration: underline; }
 .pt-site .ct-done .ps-btn { align-self: flex-start; border: 0; cursor: pointer; }
 .pt-site button.ps-btn { border: 0; cursor: pointer; font-family: var(--font-mono); }
-.pt-site button.ps-btn-q { border: 1px solid var(--pt-700); }
+.pt-site button.ps-btn-q { border: 1px solid rgba(244,244,247,.42); }
 @media (max-width: 560px) { .pt-site .ct-row { grid-template-columns: 1fr; } }
 
 /* ── hero A: the fleet — an infinite floor of busy agent cells ─────── */
