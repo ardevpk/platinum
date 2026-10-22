@@ -37,7 +37,7 @@ export default function VolumesSharedState() {
         <Modes />
       </Fig>
 
-      <H2 id="drive">Drive mode: mounts that keep themselves in step</H2>
+      <H2 id="drive">Always in sync (drive mode): every mount, one state</H2>
       <p>
         Drive is the default for every new volume. Nobody runs a command: what one mount writes travels to the others on its own, in both
         directions.
@@ -82,7 +82,7 @@ shared.txt                               # from-s2, the newer write
         both too: the directory stays, and the file goes beside it as a conflict copy.
       </p>
 
-      <H2 id="git">Git mode: explicit commit and pull</H2>
+      <H2 id="git">Commit and pull (git mode)</H2>
       <p>
         A git volume makes every step yours. Each mount is a private working copy; your writes stay in that sandbox until they are committed,
         and other sandboxes’ commits reach you when you pull. Commits still happen on their own (about every five seconds while a mount has

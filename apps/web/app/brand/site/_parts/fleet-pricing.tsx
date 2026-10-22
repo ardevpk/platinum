@@ -92,7 +92,7 @@ export default function FleetPricing() {
           <span className="doto">{usd(ours.month)}</span><span className="per">/ month on Platinum</span>
         </div>
         <div className="fp-save">
-          <b>{(next.month / ours.month).toFixed(2)}×</b> cheaper than the next cheapest ({next.p.name}, {usd(next.month)})
+          <b>{Math.round((1 - ours.month / next.month) * 100)}% cheaper</b> than the next cheapest ({next.p.name}, {usd(next.month)})
         </div>
         <div className="fp-formula">
           {HOURS} h a month each · {DISK} GB disk · 9 µ$/vCPU·s · 3 µ$/GiB·s · billed by the second
@@ -106,7 +106,7 @@ export default function FleetPricing() {
               <span className="nm">{r.p.name}</span>
               <span className="track"><span className="fill" style={{ width: `${Math.max(1.2, (r.month / max) * 100)}%` }} /></span>
               <span className="v">{usd(r.month)}</span>
-              <span className="x">{r.p.us ? '—' : `${(r.month / ours.month).toFixed(1)}×`}</span>
+              <span className="x">{r.p.us ? '—' : `−${Math.round((1 - ours.month / r.month) * 100)}%`}</span>
             </div>
           ))}
         </div>

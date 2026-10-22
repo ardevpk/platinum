@@ -24,7 +24,7 @@ const MENU = [
   {
     id: 'volumes', name: 'Volumes', ix: '02', light: LIGHTS.Volumes, line: 'One filesystem, mounted into any sandbox.',
     items: [
-      { label: 'How volumes work', note: 'Commit, pull, per-file merge', href: '/brand/site/blog/volumes' },
+      { label: 'How volumes work', note: 'Always in sync, or commit and pull', href: '/brand/site/blog/volumes' },
       { label: 'Files without a sandbox', note: 'Read and write straight from the API', href: '/brand/site/blog/volumes#files' },
       { label: 'History and forks', note: 'Tag, restore, fork any commit', href: '/brand/site/blog/volumes#history' },
     ],

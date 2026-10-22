@@ -56,14 +56,14 @@ export const ARTICLES: Article[] = [
     ],
   },
   {
-    slug: 'volumes-shared-state', title: 'Shared state: sync, commit, pull and conflicts', cover: 'Shared state',
-    dek: 'Drive mode keeps mounts in step on its own and keeps both versions of a conflict; git mode makes commit and pull explicit. Exactly what each does, with production timings.',
+    slug: 'volumes-shared-state', title: 'Shared state: always in sync, or commit and pull', cover: 'Shared state',
+    dek: 'Two ways to share a volume: always in sync, where every mount sees one state within seconds and a conflict keeps both versions; or commit and pull, with private working copies merged per file. Exactly what each does, with production timings.',
     tag: 'Volumes', date: 'Oct 22, 2026', minutes: 9, gen: 'swarm', seed: 1304, light: C,
     sections: [
       { id: 'question', title: 'The question every shared folder answers' },
-      { id: 'drive', title: 'Drive mode: mounts that keep themselves in step' },
+      { id: 'drive', title: 'Always in sync (drive mode): every mount, one state' },
       { id: 'drive-conflicts', title: 'Drive mode conflicts: nothing is lost' },
-      { id: 'git', title: 'Git mode: explicit commit and pull' },
+      { id: 'git', title: 'Commit and pull (git mode)' },
       { id: 'readonly', title: 'Read-only mounts' },
       { id: 'guarantees', title: 'What is guaranteed, and what is not' },
       { id: 'choose', title: 'Choosing a mode' },
