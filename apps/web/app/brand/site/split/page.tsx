@@ -19,6 +19,8 @@ import FleetPricing from '../_parts/fleet-pricing';
 import { ContactButton, ContactDialog } from '../_parts/contact';
 import RevealFooter from '../../_kit/reveal-footer';
 import { POSTS } from '../_parts/posts';
+import SwarmGrid from '../_parts/swarm-grid';
+import { HeroChooser } from '../_parts/heroes';
 import '../site.css';
 import '../full.css';
 
@@ -40,9 +42,10 @@ const SANDBOX = [
 ];
 
 const VOLUME = [
-  { k: 'Mount anywhere', v: 'Attach a volume at create. Every sandbox that mounts it sees the same files.', c: 'pt sandbox create -v data:/data' },
-  { k: 'Commit and pull', v: 'Commit what a sandbox changed, pull what the others did. Merged per file; the last writer wins.', c: 'pt vol log data' },
-  { k: 'No sandbox required', v: 'Copy files in and out straight from the CLI or API, with nothing running.', c: 'pt vol cp -r ./ds data:/' },
+  { k: 'Always in sync', v: 'Every agent, one shared state. A write on any mount reaches all the others on its own within seconds; simultaneous writes keep the newer file and save the older as a conflict copy.', c: 'pt sandbox create -v data:/data' },
+  { k: 'Or commit and pull', v: 'Give each mount a private working copy instead: commit what one changed, pull what the others did, merged per file; the last writer wins.', c: 'pt vol log data' },
+  { k: 'Branch any version', v: 'Fork a new volume from any commit or tag, instantly, whatever its size.', c: 'pt vol fork data exp --at v1' },
+  { k: 'No sandbox needed', v: 'Copy files in and out straight from the CLI or the API, with nothing running.', c: 'pt vol cp -r ./ds data:/' },
 ];
 
 const INFERENCE = [
@@ -81,7 +84,13 @@ function Rows({ rows, ix, light }: { rows: { k: string; v: string; c?: string }[
   );
 }
 
-export default async function HomeConcept() {
+// Hero options for the right pane's README, picked with ?hero=: 'journey'
+// (the left pane alone, as live) or 'a' the fleet floor (default).
+const SPLIT_HEROES = ['journey', 'a'] as const;
+
+export default async function HomeConcept({ searchParams }: { searchParams: Promise<{ hero?: string }> }) {
+  const q = (await searchParams).hero;
+  const hero = (SPLIT_HEROES as readonly string[]).includes(q ?? '') ? q! : 'a';
   const codeHtml = Object.fromEntries(
     await Promise.all((Object.keys(SNIPPETS) as Tab[]).map(async (t) => [t, await highlight(SNIPPETS[t].code, SNIPPETS[t].lang)])),
   ) as Record<Tab, string>;
@@ -94,9 +103,10 @@ export default async function HomeConcept() {
         {/* ── README ─────────────────────────────────────────────────── */}
         <section id="readme" className={`${PAD} pt-14 pb-16`} style={{ scrollMarginTop: 60 }}>
           <div className="pt-band"><span className="pt-label">README</span></div>
-          <h1 className="ps-h1">The cloud purpose-built for AI.</h1>
+          {hero === 'a' && <div className="sp-hero sp-swarm" aria-hidden><SwarmGrid /></div>}
+          <h1 className="ps-h1">The AI agent cloud.</h1>
           <p className="pt-lede">
-            Sandboxes, volumes and inference for hundreds of thousands of agents: every agent gets its own computer,
+            Sandboxes, volumes and inference for billions of agents: every agent gets its own computer,
             <strong> running in 400 ms</strong>, all sharing one filesystem, thinking with models that keep nothing.
           </p>
           <div className="pt-readouts">
@@ -127,13 +137,13 @@ export default async function HomeConcept() {
         {/* ── AGENT SWARMS ───────────────────────────────────────────── */}
         <section id="swarms" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60, ['--light' as string]: SBX.light }}>
           <Band name="Agent swarms" light={SBX.light} meta="Built on sandboxes" />
-          <h2 className="ps-h2">One snapshot. <span className="dim">Hundreds of thousands of agents.</span></h2>
+          <h2 className="ps-h2">One snapshot. <span className="dim">Billions of agents.</span></h2>
           <p className="pt-lede">
             Get one sandbox exactly right, snapshot it, then fork it. Every copy starts from the same disk, so a swarm of agents runs
             in parallel from identical state, and a failed run is one box you throw away.
           </p>
           <div className="ps-split">
-            <Viewfinder g="swarm" seed={100} accent={SBX.light} tag={<>Fleet · <b style={{ color: SBX.light }}>× 100,000s</b></>} label="one sandbox per agent" className="ps-split-vf" />
+            <Viewfinder g="swarm" seed={100} accent={SBX.light} tag={<>Fleet · <b style={{ color: SBX.light }}>× billions</b></>} label="one sandbox per agent" className="ps-split-vf" />
             <div className="ps-split-b">
               <div className="ps-code">
                 <div className="ps-code-h"><span>fork.sh</span><span>bash</span></div>
@@ -156,9 +166,9 @@ export default async function HomeConcept() {
         {/* ── VOLUMES ────────────────────────────────────────────────── */}
         <section id="volumes" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60, ['--light' as string]: VOL.light }}>
           <Band name="Volumes" ix={VOL.ix} light={VOL.light} meta="Versioned, shared disks" />
-          <h2 className="ps-h2">One filesystem, <span className="dim">shared by hundreds of thousands of agents.</span></h2>
-          <p className="pt-lede">Mount the same volume into every sandbox and every agent works from the same files, in the same state. Commit what one changed, pull what everyone else did, merged per file. Read and write it with no sandbox running at all.</p>
-          <Viewfinder g="lattice" seed={1268} accent={VOL.light} tag={<>Volume · <b style={{ color: VOL.light }}>data</b></>} label="commit · pull · per file" className="ps-plate" />
+          <h2 className="ps-h2">One filesystem, <span className="dim">shared by billions of agents.</span></h2>
+          <p className="pt-lede">Mount one volume into every sandbox and every agent works from the same files, in one shared state that stays in sync on its own. Prefer private working copies? Commit and pull instead, and branch any version. Read and write it with no sandbox running at all.</p>
+          <Viewfinder g="lattice" seed={1268} accent={VOL.light} tag={<>Volume · <b style={{ color: VOL.light }}>data</b></>} label="always in sync · or commit and pull" className="ps-plate" />
           <Rows rows={VOLUME} ix="2" light={VOL.light} />
         </section>
 
@@ -274,14 +284,16 @@ export default async function HomeConcept() {
             </ContactButton>
           </div>
         </section>
-        </div>
-        <RevealFooter>
+        <footer className="fl-foot fl-foot-s">
           <div style={{ display: 'flex', gap: 22, flexWrap: 'wrap', fontFamily: 'var(--font-plex-mono), monospace', fontSize: 11, letterSpacing: '.14em', textTransform: 'uppercase' }}>
             <a href="/docs">Docs</a><a href="/brand/site/blog">Log</a><a href="/brand">Brand</a><a href="/brand/supply">Supply</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/brand/site">Full-page view →</a>
           </div>
-        </RevealFooter>
+        </footer>
+        </div>
+        <RevealFooter base={false} />
       </SitePane>
       <ContactDialog />
+      <HeroChooser v={hero} ids={SPLIT_HEROES} />
     </div>
   );
 }

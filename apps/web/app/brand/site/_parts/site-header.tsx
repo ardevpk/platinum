@@ -1,14 +1,16 @@
 'use client';
 
-// The right pane's sticky header: a Products button that opens the
-// mega-menu (one column per product: its light, one line, the entries under
-// it), the three products as indexed tabs (SANDBOXES 01 …) that track the
-// section under the bar, Pricing and Docs, and a Sign in / Start building
+// The sticky header: the three products as indexed tabs (SANDBOXES 01 …)
+// that track the section under the bar AND open the products panel (one
+// column per product: its light, one line, the entries under it) with the
+// hovered tab's column lit and the others dimmed; on phones one Menu button
+// opens the same panel stacked. Pricing and Docs, and a Sign in / Start building
 // pair the height of the tabs (on phones: Start, with Sign in in the menu). `full`
 // adapts it to the full-page variant (window scroll, wordmark always on).
 //
-// The menu opens on hover (desktop) or tap/click (everywhere), and closes on
-// Esc, on a click outside, or when focus leaves it. Jumps go through Lenis
+// The panel opens on hover or focus of a tab (desktop) and on the first tap
+// (touch: the second tap on the same tab navigates); it closes on Esc, on a
+// click outside, or when focus leaves it. Jumps go through Lenis
 // when it owns the scroll, exactly like the live ScrollSpyTabs.
 
 import { useEffect, useRef, useState } from 'react';
@@ -38,6 +40,16 @@ export default function SiteHeader({ scrollRoot, home = false, full = false }: {
   full?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const [hot, setHot] = useState<string | null>(null);
+  // full-page: the bar is fully transparent over the hero at the very top
+  const [atTop, setAtTop] = useState(true);
+  useEffect(() => {
+    if (!full) return;
+    const on = () => setAtTop(window.scrollY < 4);
+    on();
+    window.addEventListener('scroll', on, { passive: true });
+    return () => window.removeEventListener('scroll', on);
+  }, [full]);
   const [active, setActive] = useState('readme');
   const wrap = useRef<HTMLDivElement>(null);
   const hoverT = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -82,23 +94,30 @@ export default function SiteHeader({ scrollRoot, home = false, full = false }: {
     setOpen(false);
     jumpTo(href, scrollRoot.current);
   };
-  const enter = () => { if (hoverT.current) clearTimeout(hoverT.current); hoverT.current = setTimeout(() => setOpen(true), 90); };
+  const enter = (id?: string) => { if (id) setHot(id); if (hoverT.current) clearTimeout(hoverT.current); hoverT.current = setTimeout(() => setOpen(true), 90); };
+  // touch: the first tap on a tab opens the panel on it, a second tap navigates
+  const tabClick = (e: React.MouseEvent, id: string, coarse: boolean) => {
+    if (coarse && (!open || hot !== id)) { e.preventDefault(); setHot(id); setOpen(true); return; }
+    go(e, `#${id}`);
+  };
   const leave = () => { if (hoverT.current) clearTimeout(hoverT.current); hoverT.current = setTimeout(() => setOpen(false), 160); };
   const base = home ? '' : '/brand/site';
 
   return (
-    <div ref={wrap} className="ps-head" data-full={full ? '1' : '0'} onMouseLeave={leave}
+    <div ref={wrap} className="ps-head" data-full={full ? '1' : '0'} data-top={full && atTop && !open ? '1' : '0'} onMouseLeave={leave}
       onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setOpen(false); }}>
       <div className="ps-bar">
         <a href="/brand/site" className="ps-mark" aria-label="Platinum home"><Wordmark size={11} /></a>
-        <button type="button" className="ps-products" aria-expanded={open} aria-controls="ps-menu"
-          onClick={() => setOpen((o) => !o)} onMouseEnter={enter}>
-          Products <span aria-hidden className="chev">{open ? '−' : '+'}</span>
+        <button type="button" className="ps-products ps-menu-btn" aria-expanded={open} aria-controls="ps-menu"
+          onClick={() => { setHot(null); setOpen((o) => !o); }}>
+          Menu <span aria-hidden className="chev">{open ? '−' : '+'}</span>
         </button>
         <nav className="ps-tabs" aria-label="Products">
           {PRODUCTS.map((p) => (
-            <a key={p.id} href={`${base}#${p.id}`} onClick={(e) => go(e, `#${p.id}`)} onMouseEnter={enter}
-              className="ps-tab" data-on={active === p.id ? '1' : '0'} style={{ ['--light' as string]: p.light }}>
+            <a key={p.id} href={`${base}#${p.id}`} aria-haspopup="true" aria-expanded={open && hot === p.id}
+              onClick={(e) => tabClick(e, p.id, window.matchMedia('(hover: none)').matches)}
+              onMouseEnter={() => enter(p.id)} onFocus={() => enter(p.id)}
+              className="ps-tab" data-on={active === p.id || (open && hot === p.id) ? '1' : '0'} style={{ ['--light' as string]: p.light }}>
               <span>{p.name}</span><span className="ix">{p.ix}</span>
             </a>
           ))}
@@ -115,10 +134,10 @@ export default function SiteHeader({ scrollRoot, home = false, full = false }: {
         </div>
       </div>
 
-      <div id="ps-menu" className="ps-menu" data-open={open ? '1' : '0'} onMouseEnter={enter} role="region" aria-label="Products menu" hidden={!open}>
-        <div className="ps-menu-grid">
+      <div id="ps-menu" className="ps-menu" data-open={open ? '1' : '0'} onMouseEnter={() => enter()} role="region" aria-label="Products menu" hidden={!open}>
+        <div className="ps-menu-grid" data-hot={hot ?? ''}>
           {PRODUCTS.map((p) => (
-            <div key={p.id} className="ps-col" style={{ ['--light' as string]: p.light }}>
+            <div key={p.id} className="ps-col" data-dim={hot && hot !== p.id ? '1' : '0'} onMouseEnter={() => setHot(p.id)} style={{ ['--light' as string]: p.light }}>
               <a href={`${base}#${p.id}`} onClick={(e) => go(e, `#${p.id}`)} className="ps-col-head">
                 <span className="sq" />
                 <span>
@@ -139,13 +158,11 @@ export default function SiteHeader({ scrollRoot, home = false, full = false }: {
           ))}
         </div>
         <div className="ps-menu-foot">
-          <a href={`${base}#swarms`} onClick={(e) => go(e, '#swarms')}>Agent swarms <span>→</span></a>
-          <a href={`${base}#pricing`} onClick={(e) => go(e, '#pricing')}>Pricing <span>→</span></a>
-          <a href="/docs">Docs <span>→</span></a>
+          <span className="ps-note">One account, one bill, all three.</span>
+          <span className="ps-sp" />
           <a href="/brand/site/blog" className="ps-menu-mob">Log <span>→</span></a>
           <a href="/dashboard#login" className="ps-menu-mob">Sign in <span>→</span></a>
-          <span className="ps-sp" />
-          <span className="ps-note">One account, one bill, all three.</span>
+          <a href="/dashboard#signup" className="ps-btn-s ps-menu-cta">Start building <span aria-hidden>›</span></a>
         </div>
       </div>
     </div>

@@ -1,7 +1,7 @@
 // /brand/site — the homepage concept, v5: a regular full-page website, top
 // to bottom, in the /brand system (Geist headlines and body, IBM Plex Mono
 // labels and code, Doto readouts, the drawn wordmark, one light per product).
-// The cloud purpose-built for AI, told as three products: Sandboxes, Volumes,
+// The AI agent cloud, told as three products: Sandboxes, Volumes,
 // Inference. One visual per section. The split-pane variant with the scale
 // journey lives at /brand/site/split. ?hero=a|b|c|d picks one of four hero
 // compositions (see _parts/heroes.tsx) for comparison.
@@ -13,7 +13,7 @@ import { SNIPPETS, type Tab } from '../../_landing/snippets';
 import FullHeader from './_parts/full-header';
 import ProductCards from './_parts/product-cards';
 import FleetPricing from './_parts/fleet-pricing';
-import ProductArt from './_parts/product-art';
+import ProductVisual from './_parts/product-visual';
 import RevealFooter from '../_kit/reveal-footer';
 import Hero, { HERO_IDS, HeroChooser, type HeroId } from './_parts/heroes';
 import { ContactButton, ContactDialog } from './_parts/contact';
@@ -23,7 +23,7 @@ import './full.css';
 
 export const metadata: Metadata = {
   title: 'Homepage concept',
-  description: 'The Platinum homepage in the brand system: the cloud purpose-built for AI. A concept, not live.',
+  description: 'The Platinum homepage in the brand system: the AI agent cloud. A concept, not live.',
   robots: { index: false },
 };
 
@@ -31,15 +31,16 @@ const SBX = product('sandboxes'), VOL = product('volumes'), INF = product('infer
 
 const SANDBOX = [
   { k: 'A computer per agent', v: 'Every sandbox is a full Linux computer with its own kernel, disk and network: isolated like a virtual machine, fast like a container. Running in 400 ms.', c: 'pt sandbox create -t pt-base' },
-  { k: 'Stop, resume, fork', v: 'Stop it at any time and resume it where it was. Snapshot one state and fork it into hundreds of thousands of agents.', c: 'pt sandbox fork <id>' },
+  { k: 'Stop, resume, fork', v: 'Stop it at any time and resume it where it was. Snapshot one state and fork it into billions of agents.', c: 'pt sandbox fork <id>' },
   { k: 'Egress and secrets', v: 'Set an allowlist per sandbox. Bind a secret and only its exact HTTPS host ever sees it.', c: 'pt sandbox egress <id> --mode allow' },
   { k: 'Preview URLs', v: 'Expose a port and share the link, signed unless you make it public. Billed by the second.', c: 'pt sandbox expose <id> 8080' },
 ];
 
 const VOLUME = [
-  { k: 'One filesystem, every agent', v: 'Mount the same volume into every sandbox. Hundreds of thousands of agents read the same files, in the same state.', c: 'pt sandbox create -v data:/data' },
-  { k: 'Commit and pull', v: 'Commit what one sandbox changed, pull what the others did. Merged per file; the last writer wins.', c: 'pt vol log data' },
-  { k: 'No sandbox required', v: 'Copy files in and out straight from the CLI or the API, with nothing running.', c: 'pt vol cp -r ./ds data:/' },
+  { k: 'Always in sync', v: 'Every agent, one shared state. A write on any mount reaches all the others on its own within seconds; simultaneous writes keep the newer file and save the older as a conflict copy.', c: 'pt sandbox create -v data:/data' },
+  { k: 'Or commit and pull', v: 'Give each mount a private working copy instead: commit what one changed, pull what the others did, merged per file; the last writer wins.', c: 'pt vol log data' },
+  { k: 'Branch any version', v: 'Fork a new volume from any commit or tag, instantly, whatever its size.', c: 'pt vol fork data exp --at v1' },
+  { k: 'No sandbox needed', v: 'Copy files in and out straight from the CLI or the API, with nothing running.', c: 'pt vol cp -r ./ds data:/' },
 ];
 
 const INFERENCE = [
@@ -58,7 +59,7 @@ const READOUTS = [
 ]
 
 const LOG = [
-  { slug: 'volumes', tag: 'Volumes', title: 'How volumes work: one filesystem for hundreds of thousands of agents' },
+  { slug: 'volumes', tag: 'Volumes', title: 'How volumes work: one filesystem for billions of agents' },
   { slug: 'pricing', tag: 'Pricing', title: 'How we price a sandbox, to the second' },
   { slug: 'cold-start', tag: 'Sandboxes', title: 'Inside a 400 ms cold start' },
 ];
@@ -94,7 +95,7 @@ function Banner({ id, title, dim, lede, art, light, children }: {
 }) {
   return (
     <div className="fl-banner" style={{ ['--light' as string]: light }}>
-      <div className="fl-banner-art"><ProductArt kind={art} light={light} /></div>
+      <div className="fl-banner-art"><ProductVisual kind={art} light={light} /></div>
       <div className="fl-banner-txt">
         <h2 className="ps-h2">{title} <span className="dim">{dim}</span></h2>
         <p className="pt-lede">{lede}</p>
@@ -144,7 +145,7 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
           <div id="swarms" className="fl-swarm">
             <div className="fl-swarm-t">
               <div className="pt-label" style={{ color: SBX.light }}>Agent swarms</div>
-              <h3>One snapshot. Hundreds of thousands of agents.</h3>
+              <h3>One snapshot. Billions of agents.</h3>
               <p>Get one sandbox exactly right, snapshot it, then fork it. Every copy starts from the same disk, so the whole swarm runs from identical state, and a failed run is one box you throw away.</p>
               <div className="pt-chips">{HARNESSES.map((h) => <span key={h} className="pt-chip">{h}</span>)}</div>
             </div>
@@ -166,8 +167,8 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
       <section id="volumes" className="fl-sec" style={{ ['--light' as string]: VOL.light }}>
         <div className="fl-wrap">
           <Band name="Volumes" ix={VOL.ix} light={VOL.light} />
-          <Banner id={VOL.ix} title="Volumes." dim="One filesystem, shared by hundreds of thousands of agents." art="volumes" light={VOL.light}
-            lede="Mount the same volume into every sandbox and every agent works from the same files, in the same state. Commit what one changed, pull what everyone else did, merged per file. Read and write it with no sandbox running at all." />
+          <Banner id={VOL.ix} title="Volumes." dim="One filesystem, shared by billions of agents." art="volumes" light={VOL.light}
+            lede="Mount one volume into every sandbox and every agent works from the same files, in one shared state that stays in sync on its own. Prefer private working copies? Commit and pull instead, and branch any version. Read and write it with no sandbox running at all." />
           <Rows rows={VOLUME} ix="2" light={VOL.light} />
         </div>
       </section>
@@ -283,10 +284,10 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
           </div>
         </div>
       </section>
-      </div>
-      <RevealFooter>
+      <footer className="fl-foot">
+        <div className="fl-wrap">
         <div className="fl-foot-grid">
-          <div className="fl-foot-brand"><p>The cloud purpose-built for AI.</p></div>
+          <div className="fl-foot-brand"><p>The AI agent cloud.</p></div>
           {[
             { h: 'Products', l: [['Sandboxes', '#sandboxes'], ['Volumes', '#volumes'], ['Inference', '#inference'], ['Agent swarms', '#swarms'], ['Pricing', '#pricing']] },
             { h: 'Developers', l: [['Docs', '/docs'], ['CLI', '/docs'], ['API reference', '/docs'], ['Log', '/brand/site/blog']] },
@@ -300,7 +301,10 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
           ))}
         </div>
         <div className="fl-foot-base"><a href="/brand/site/split" className="fl-classic">Classic view <span aria-hidden>→</span></a><span className="fl-concept-s">concept · not live</span></div>
-      </RevealFooter>
+        </div>
+      </footer>
+      </div>
+      <RevealFooter base={false} />
       <ContactDialog />
       <HeroChooser v={hero} />
     </div>

@@ -482,3 +482,18 @@
   .pt-site .ps-card3 { border-right: 0; border-bottom: var(--pt-hair); }
   .pt-site .ps-card3:last-child { border-bottom: 0; }
 }
+
+/* merged nav: the tabs open the panel; Menu only where the tabs are hidden */
+.pt-site .ps-menu-btn { display: none; }
+.pt-site .ps-col { transition: opacity .15s; }
+.pt-site .ps-col[data-dim='1'] { opacity: .45; }
+@media (max-width: 1100px) { .pt-site .ps-menu-btn { display: inline-flex; } .pt-site .ps-col[data-dim='1'] { opacity: 1; } }
+.pt-site .ps-menu-foot .ps-menu-cta { height: 30px; display: inline-flex; align-items: center; padding: 0 12px; }
+.pt-site .ps-menu-foot a.ps-menu-cta { color: var(--pt-950); }
+.pt-site .ps-menu-foot a.ps-menu-cta span { color: inherit; }
+
+/* header: no hairlines; a translucent blurred bar (transparent at the top of the full page) */
+.pt-site .ps-bar { border-bottom: 0 !important; background: rgba(11,11,13,.6); -webkit-backdrop-filter: blur(14px) saturate(140%); backdrop-filter: blur(14px) saturate(140%); transition: background .2s; }
+.pt-site .ps-mark, .pt-site .ps-products { border-right: 0 !important; }
+.pt-site .ps-head[data-top='1'] .ps-bar { background: transparent; -webkit-backdrop-filter: none; backdrop-filter: none; }
+.pt-site .ps-menu { background: rgba(11,11,13,.92); -webkit-backdrop-filter: blur(14px) saturate(140%); backdrop-filter: blur(14px) saturate(140%); }
