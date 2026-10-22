@@ -5,11 +5,11 @@
 //      words dead-centred, one install line
 //   B  the same words over the live compute unit and its grain, edge to edge
 
-import type { Tab } from '../../../_landing/snippets';
+import type { Tab } from '../../_landing/snippets';
 import HeroJourney from './hero-journey';
 import SwarmGrid from './swarm-grid';
 import InstallLine from './copy-prompt';
-import JourneyNoiseBg from '../../../_landing/journey-noise-bg';
+import JourneyNoiseBg from '../../_landing/journey-noise-bg';
 import { ContactButton } from './contact';
 
 export type HeroId = 'a' | 'b';

@@ -3,12 +3,12 @@
 // scene quote), wearing the v2 wordmark. `still` swaps the journey for a
 // single viewfinder plate, for pages with no scroll story (the log).
 
-import JourneyMount from '../../../_landing/journey-mount';
-import JourneyNoiseBg from '../../../_landing/journey-noise-bg';
-import JourneyQuote from '../../../_landing/journey-quote';
-import ScaleHud from '../../../_landing/scale-hud';
-import WheelForwarder from '../../../_landing/wheel-forwarder';
-import { Wordmark } from '../../_kit/mark';
+import JourneyMount from '../../_landing/journey-mount';
+import JourneyNoiseBg from '../../_landing/journey-noise-bg';
+import JourneyQuote from '../../_landing/journey-quote';
+import ScaleHud from '../../_landing/scale-hud';
+import WheelForwarder from '../../_landing/wheel-forwarder';
+import { Wordmark } from '../../brand/_kit/mark';
 import Viewfinder from './viewfinder';
 
 export default function LeftPane({ still, quote }: { still?: { g: string; seed: number }; quote?: string }) {
@@ -27,7 +27,7 @@ export default function LeftPane({ still, quote }: { still?: { g: string; seed: 
       {!still && <ScaleHud />}
 
       <header className="flex items-center px-8" style={{ height: 60, flexShrink: 0, position: 'relative', zIndex: 3 }}>
-        <a href="/brand/site" style={{ color: 'var(--pt-100)' }} aria-label="Platinum home"><Wordmark size={12} /></a>
+        <a href="/" style={{ color: 'var(--pt-100)' }} aria-label="Platinum home"><Wordmark size={12} /></a>
       </header>
       <div style={{ flex: '1 1 auto', minHeight: 0 }} />
       <div className="px-6 pb-8 sm:px-12 sm:pb-12 flex items-end justify-between" style={{ flexShrink: 0, position: 'relative', zIndex: 3, gap: '1.5rem' }}>

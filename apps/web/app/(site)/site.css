@@ -1,4 +1,4 @@
-/* /brand/site — the homepage concept, v3. It is the live landing's own
+/* / — the homepage concept, v3. It is the live landing's own
  * skeleton (landing.css: split pane, journey, tabs, bands) plus the few new
  * parts the brand adds, scoped under .pt-site:
  *   • Doto readouts — the dot-matrix face for numbers worth reading twice
@@ -135,7 +135,7 @@
 .pt-site .pt-term .s { color: var(--pt-violet); }
 .pt-site .pt-term .p { color: #4dff9a; }
 
-/* the log (homepage teaser + /brand/site/blog) */
+/* the log (homepage teaser + /blog) */
 .pt-site .pt-log { border-top: var(--pt-hair); }
 .pt-site .pt-entry {
   display: grid; grid-template-columns: 92px minmax(0, 1fr) 200px; gap: 24px; align-items: center;

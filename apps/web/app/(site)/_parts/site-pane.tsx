@@ -8,7 +8,7 @@
 
 import { useEffect, useRef } from 'react';
 import Lenis from 'lenis';
-import { setLenis, setProgress } from '../../../_landing/journey-store';
+import { setLenis, setProgress } from '../../_landing/journey-store';
 import SiteHeader from './site-header';
 
 export default function SitePane({ children }: { children: React.ReactNode }) {

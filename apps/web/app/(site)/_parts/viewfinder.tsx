@@ -5,8 +5,8 @@
 // pane wears, so the imagery on the right reads as the left pane, zoomed.
 // The readout defaults to the generator's own scale.
 
-import Plate from '../../_kit/plate';
-import { GENERATORS, type GenId } from '../../_kit/gen';
+import Plate from '../../brand/_kit/plate';
+import { GENERATORS, type GenId } from '../../brand/_kit/gen';
 
 export const VIOLET = '#8b7bff';
 

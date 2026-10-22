@@ -1,21 +1,22 @@
-// /brand/site — the homepage concept, v5: a regular full-page website, top
+// / — the homepage concept, v5: a regular full-page website, top
 // to bottom, in the /brand system (Geist headlines and body, IBM Plex Mono
 // labels and code, Doto readouts, the drawn wordmark, one light per product).
 // The AI agent cloud, told as three products: Sandboxes, Volumes,
 // Inference. One visual per section. The split-pane variant with the scale
-// journey lives at /brand/site/split. Hero A is the hero. B (the compute
+// journey lives at /split. Hero A is the hero. B (the compute
 // unit over the grain) is kept, unlinked: open it with ?hero=b
 // (see _parts/heroes.tsx).
 
 import type { Metadata } from 'next';
-import '../../_landing/landing.css';
-import { highlight } from '../../_landing/highlight';
-import { SNIPPETS, type Tab } from '../../_landing/snippets';
+import { SITE_ORIGIN } from '@/lib/site';
+import '../_landing/landing.css';
+import { highlight } from '../_landing/highlight';
+import { SNIPPETS, type Tab } from '../_landing/snippets';
 import FullHeader from './_parts/full-header';
 import ProductCards from './_parts/product-cards';
 import FleetPricing from './_parts/fleet-pricing';
 import ProductVisual from './_parts/product-visual';
-import RevealFooter from '../_kit/reveal-footer';
+import RevealFooter from '../brand/_kit/reveal-footer';
 import SiteFooter from './_parts/site-footer';
 import Hero, { HERO_IDS, type HeroId } from './_parts/heroes';
 import { ContactButton, ContactDialog } from './_parts/contact';
@@ -24,9 +25,9 @@ import './site.css';
 import './full.css';
 
 export const metadata: Metadata = {
-  title: 'Homepage',
-  description: 'Platinum: the AI agent cloud. Sandboxes, volumes and inference for billions of agents.',
-  robots: { index: false },
+  title: { absolute: 'Platinum: the AI agent cloud' },
+  description: 'Sandboxes, volumes and inference for AI agents. A computer per agent in 400 ms, one filesystem shared by every agent, and models with zero data retention. Billed by the second.',
+  alternates: { canonical: '/' },
 };
 
 const SBX = product('sandboxes'), VOL = product('volumes'), INF = product('inference');
@@ -111,6 +112,28 @@ function Banner({ id, title, dim, lede, art, light, children }: {
   );
 }
 
+// Structured data: who Platinum is and what it sells (no FAQ: the page has none).
+const JSON_LD = {
+  '@context': 'https://schema.org',
+  '@graph': [
+    {
+      '@type': 'Organization', '@id': `${SITE_ORIGIN}/#org`, name: 'Platinum', url: SITE_ORIGIN,
+      parentOrganization: { '@type': 'Organization', name: 'Kortix', url: 'https://kortix.com' },
+      sameAs: ['https://github.com/kortix-ai/platinum'],
+    },
+    {
+      '@type': 'SoftwareApplication', '@id': `${SITE_ORIGIN}/#app`, name: 'Platinum',
+      applicationCategory: 'DeveloperApplication', operatingSystem: 'Cloud',
+      description: 'The AI agent cloud: sandboxes that boot in about 400 ms, volumes shared by every sandbox, and inference with zero data retention. Billed by the second.',
+      offers: {
+        '@type': 'Offer', price: '0.0324', priceCurrency: 'USD',
+        description: '$0.0324 per vCPU-hour + $0.0108 per GB RAM-hour, billed per second.',
+      },
+      provider: { '@id': `${SITE_ORIGIN}/#org` },
+    },
+  ],
+};
+
 export default async function HomeConcept({ searchParams }: { searchParams: Promise<{ hero?: string }> }) {
   const q = (await searchParams).hero;
   const hero: HeroId = HERO_IDS.includes(q as HeroId) ? (q as HeroId) : 'a';
@@ -120,6 +143,10 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
 
   return (
     <div className="landing-root pt-site fl">
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{ __html: JSON.stringify(JSON_LD) }}
+      />
       <div className="reveal-page">
       <FullHeader />
 
@@ -262,11 +289,11 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
       {/* ── LOG ───────────────────────────────────────────────────────── */}
       <section id="log" className="fl-sec">
         <div className="fl-wrap">
-          <div className="pt-band"><span className="pt-label">Log</span><a href="/brand/site/blog" className="pt-band-meta" style={{ color: 'var(--pt-400)' }}>All entries →</a></div>
+          <div className="pt-band"><span className="pt-label">Log</span><a href="/blog" className="pt-band-meta" style={{ color: 'var(--pt-400)' }}>All entries →</a></div>
           <h2 className="ps-h2">How Platinum works.</h2>
           <div className="fl-log">
             {LOG.map((p) => (
-              <a key={p.slug} href={`/brand/site/blog/${p.slug}`} className="fl-post">
+              <a key={p.slug} href={`/blog/${p.slug}`} className="fl-post">
                 <span className="tag">{p.tag}</span>
                 <span className="t">{p.title}</span>
                 <span className="go">Read <span aria-hidden>→</span></span>

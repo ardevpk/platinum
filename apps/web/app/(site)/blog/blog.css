@@ -1,4 +1,4 @@
-/* /brand/site/blog — the log, full page. Scoped under .bb.lg so it reads the
+/* /blog — the log, full page. Scoped under .bb.lg so it reads the
  * brand tokens (brand.css) and sets the locked type: Geist for headlines and
  * prose, IBM Plex Mono for labels, tabs and code, Doto for readouts only. */
 

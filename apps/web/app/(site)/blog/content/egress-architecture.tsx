@@ -93,7 +93,7 @@ pt sandbox network $SBX --allow-out api.example.com --deny-out all
       </p>
       <Call title="Next">
         Writing a header into HTTPS needs the TLS session opened, and that is where the per-sandbox CA and{' '}
-        <a href="/brand/site/blog/egress-ca-secrets">secrets a sandbox spends but never holds</a> come in.
+        <a href="/blog/egress-ca-secrets">secrets a sandbox spends but never holds</a> come in.
       </Call>
     </>
   );

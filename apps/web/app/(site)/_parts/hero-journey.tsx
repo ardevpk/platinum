@@ -9,10 +9,10 @@
 // below never shows the deeper scenes.
 
 import { useEffect, useRef } from 'react';
-import JourneyMount from '../../../_landing/journey-mount';
-import JourneyNoiseBg from '../../../_landing/journey-noise-bg';
-import ScaleHud from '../../../_landing/scale-hud';
-import { setProgress } from '../../../_landing/journey-store';
+import JourneyMount from '../../_landing/journey-mount';
+import JourneyNoiseBg from '../../_landing/journey-noise-bg';
+import ScaleHud from '../../_landing/scale-hud';
+import { setProgress } from '../../_landing/journey-store';
 
 /** How far into the journey the hero scroll goes (the satellite band is 0–1/3). */
 const MAX = 0.2;

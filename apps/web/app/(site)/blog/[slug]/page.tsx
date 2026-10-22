@@ -1,4 +1,4 @@
-// /brand/site/blog/[slug] — one article. Static per slug, noindex like the rest
+// /blog/[slug] — one article. Static per slug
 // of the concept; an old slug redirects to the article that absorbed it.
 
 import type { Metadata } from 'next';
@@ -15,12 +15,12 @@ export function generateStaticParams() {
 export async function generateMetadata({ params }: { params: Promise<{ slug: string }> }): Promise<Metadata> {
   const slug = (await params).slug;
   const a = article(ALIASES[slug] ?? slug);
-  return { title: a ? a.title : 'Log', description: a?.dek, robots: { index: false } };
+  return { title: a ? a.title : 'How Platinum works', description: a?.dek, alternates: { canonical: `/blog/${slug}` } };
 }
 
 export default async function ArticlePage({ params }: { params: Promise<{ slug: string }> }) {
   const slug = (await params).slug;
-  if (ALIASES[slug]) permanentRedirect(`/brand/site/blog/${ALIASES[slug]}`);
+  if (ALIASES[slug]) permanentRedirect(`/blog/${ALIASES[slug]}`);
   const a = article(slug);
   if (!a) notFound();
   return (

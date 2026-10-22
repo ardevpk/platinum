@@ -3,7 +3,7 @@
 // product cards, and the inference lineup. Model facts come from
 // apps/api/src/inferenceModels.ts and docs/inference.md on main.
 
-import type { GenId } from '../../_kit/gen';
+import type { GenId } from '../../brand/_kit/gen';
 
 export type ProductId = 'sandboxes' | 'volumes' | 'inference';
 

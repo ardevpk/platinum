@@ -1,12 +1,12 @@
 // The site's link footer, shared by the homepage and the log. `base` prefixes
-// the product anchors: '' on the homepage itself, '/brand/site' elsewhere.
+// the product anchors: '' on the homepage itself, '/' elsewhere.
 
 import { ContactButton } from './contact';
 
-export default function SiteFooter({ base = '/brand/site' }: { base?: string }) {
+export default function SiteFooter({ base = '/' }: { base?: string }) {
   const cols = [
     { h: 'Products', l: [['Sandboxes', `${base}#sandboxes`], ['Volumes', `${base}#volumes`], ['Inference', `${base}#inference`], ['Agent swarms', `${base}#swarms`], ['Pricing', `${base}#pricing`]] },
-    { h: 'Developers', l: [['Docs', '/docs'], ['CLI', '/docs/cli'], ['API reference', '/docs/api'], ['Log', '/brand/site/blog']] },
+    { h: 'Developers', l: [['Docs', '/docs'], ['CLI', '/docs/cli'], ['API reference', '/docs/api'], ['Log', '/blog']] },
     { h: 'Company', l: [['Brand', '/brand'], ['Supply', '/brand/supply'], ['Privacy', '/privacy'], ['Terms', '/terms']] },
   ];
   return (

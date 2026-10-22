@@ -1,15 +1,15 @@
-// /brand/site/split — the homepage concept's classic variant: the live
+// /split — the homepage concept's classic variant: the live
 // landing's own skeleton (split pane: the scale journey on the left, a
 // scrolling document on the right) set in the /brand system: Geist headlines
 // and body, IBM Plex Mono labels and code, Doto readouts, the drawn wordmark,
-// one light per product. The full-page variant at /brand/site leads; this one
+// one light per product. The full-page variant at / leads; this one
 // keeps the journey for the team that loves it.
 
 import type { Metadata } from 'next';
-import '../../../_landing/landing.css';
-import InstallCode from '../../../_landing/install-code';
-import { highlight } from '../../../_landing/highlight';
-import { SNIPPETS, type Tab } from '../../../_landing/snippets';
+import '../../_landing/landing.css';
+import InstallCode from '../../_landing/install-code';
+import { highlight } from '../../_landing/highlight';
+import { SNIPPETS, type Tab } from '../../_landing/snippets';
 import LeftPane from '../_parts/left-pane';
 import SitePane from '../_parts/site-pane';
 import Viewfinder from '../_parts/viewfinder';
@@ -18,7 +18,7 @@ import { MODELS, product } from '../_parts/products';
 import ProductCards from '../_parts/product-cards';
 import FleetPricing from '../_parts/fleet-pricing';
 import { ContactButton, ContactDialog } from '../_parts/contact';
-import RevealFooter from '../../_kit/reveal-footer';
+import RevealFooter from '../../brand/_kit/reveal-footer';
 import SiteFooter from '../_parts/site-footer';
 import { POSTS } from '../_parts/posts';
 import SwarmGrid from '../_parts/swarm-grid';
@@ -26,8 +26,9 @@ import '../site.css';
 import '../full.css';
 
 export const metadata: Metadata = {
-  title: 'Homepage · classic',
-  description: 'Platinum: the AI agent cloud. Sandboxes, volumes and inference for billions of agents.',
+  title: { absolute: 'Platinum: the AI agent cloud' },
+  description: 'Sandboxes, volumes and inference for AI agents.',
+  alternates: { canonical: '/' },
   robots: { index: false },
 };
 
@@ -247,11 +248,11 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
 
         {/* ── LOG ────────────────────────────────────────────────────── */}
         <section id="log" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60 }}>
-          <div className="pt-band"><span className="pt-label">Log</span><a href="/brand/site/blog" className="pt-band-meta" style={{ color: 'var(--pt-400)' }}>All entries →</a></div>
+          <div className="pt-band"><span className="pt-label">Log</span><a href="/blog" className="pt-band-meta" style={{ color: 'var(--pt-400)' }}>All entries →</a></div>
           <h2 className="ps-h2" style={{ marginBottom: 28 }}>Notes from running it. <span className="dim">Every one a real change.</span></h2>
           <div className="pt-log ps-log">
             {POSTS.slice(0, 4).map((p) => (
-              <a key={p.slug} href={`/brand/site/blog#${p.slug}`} className="pt-entry">
+              <a key={p.slug} href={`/blog#${p.slug}`} className="pt-entry">
                 <div className="date"><span className="doto">{p.day}</span><span>{p.month} 2026</span></div>
                 <div style={{ minWidth: 0 }}><div className="tag">{p.tag}</div><div className="title">{p.title}</div></div>
                 <span className="arrow" aria-hidden>→</span>

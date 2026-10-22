@@ -42,7 +42,7 @@ export default function SupplyShell({ children }: { children: React.ReactNode })
             <Link href="/brand/supply">Shop</Link>
             <Link href="/brand/supply/files">Print files</Link>
             <Link href="/brand">Brand</Link>
-            <Link href="/brand/site">platinum.dev</Link>
+            <Link href="/">platinum.dev</Link>
             <Link href="/contact">Contact</Link>
           </div>
           <div className="sp-foot-meta">Drop 002 · Sandbox Program · Every print drawn in code</div>

@@ -5,7 +5,7 @@
 // below. Covers are viewfinders over the brand plates, one light per product.
 
 import { useState } from 'react';
-import Plate from '../../_kit/plate';
+import Plate from '../../brand/_kit/plate';
 import { ARTICLES, TAGS, TAG_LIGHT, type Article } from './articles';
 import { CHANGELOG } from './changelog';
 
@@ -13,7 +13,7 @@ type Filter = 'All' | (typeof TAGS)[number] | 'Changelog';
 
 function Card({ a, wide }: { a: Article; wide?: boolean }) {
   return (
-    <a href={`/brand/site/blog/${a.slug}`} className={`lg-card${wide ? ' big' : ''}`} style={{ ['--light' as string]: a.light }}>
+    <a href={`/blog/${a.slug}`} className={`lg-card${wide ? ' big' : ''}`} style={{ ['--light' as string]: a.light }}>
       <div className="cv">
         <Plate gen={a.gen} seed={a.seed} accent={a.light} animate={wide} cover={{ title: a.cover, kicker: a.tag }} />
       </div>

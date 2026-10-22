@@ -8,8 +8,8 @@ import { useRef } from 'react';
 import SiteHeader from '../_parts/site-header';
 import SiteFooter from '../_parts/site-footer';
 import { ContactDialog } from '../_parts/contact';
-import RevealFooter from '../../_kit/reveal-footer';
-import '../../../_landing/landing.css';
+import RevealFooter from '../../brand/_kit/reveal-footer';
+import '../../_landing/landing.css';
 import '../site.css';
 import '../full.css';
 

@@ -7,8 +7,8 @@
 // region holds the page background until then and fades the choice in.
 
 import { useEffect, useState } from 'react';
-import Plate from '../../_kit/plate';
-import type { GenId } from '../../_kit/gen';
+import Plate from '../../brand/_kit/plate';
+import type { GenId } from '../../brand/_kit/gen';
 import ProductArt from './product-art';
 
 type Kind = 'sandboxes' | 'volumes' | 'inference';

@@ -14,8 +14,8 @@
 // when it owns the scroll, exactly like the live ScrollSpyTabs.
 
 import { useEffect, useRef, useState } from 'react';
-import { getLenis } from '../../../_landing/journey-store';
-import { Wordmark } from '../../_kit/mark';
+import { getLenis } from '../../_landing/journey-store';
+import { Wordmark } from '../../brand/_kit/mark';
 import { PRODUCTS } from './products';
 
 const BAR = 60;
@@ -101,13 +101,13 @@ export default function SiteHeader({ scrollRoot, home = false, full = false }: {
     go(e, `#${id}`);
   };
   const leave = () => { if (hoverT.current) clearTimeout(hoverT.current); hoverT.current = setTimeout(() => setOpen(false), 160); };
-  const base = home ? '' : '/brand/site';
+  const base = home ? '' : '/';
 
   return (
     <div ref={wrap} className="ps-head" data-full={full ? '1' : '0'} data-top={full && atTop && !open ? '1' : '0'} onMouseLeave={leave}
       onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setOpen(false); }}>
       <div className="ps-bar">
-        <a href="/brand/site" className="ps-mark" aria-label="Platinum home"><Wordmark size={11} /></a>
+        <a href="/" className="ps-mark" aria-label="Platinum home"><Wordmark size={11} /></a>
         <button type="button" className="ps-products ps-menu-btn" aria-expanded={open} aria-controls="ps-menu"
           onClick={() => { setHot(null); setOpen((o) => !o); }}>
           Menu <span aria-hidden className="chev">{open ? '−' : '+'}</span>
@@ -125,7 +125,7 @@ export default function SiteHeader({ scrollRoot, home = false, full = false }: {
         <span className="ps-sp" />
         <nav className="ps-links">
           <a href={`${base}#pricing`} onClick={(e) => go(e, '#pricing')} data-on={active === 'pricing' ? '1' : '0'}>Pricing</a>
-          <a href="/brand/site/blog">Log</a>
+          <a href="/blog">Log</a>
           <a href="/docs">Docs</a>
         </nav>
         <div className="ps-auth">
@@ -160,7 +160,7 @@ export default function SiteHeader({ scrollRoot, home = false, full = false }: {
         <div className="ps-menu-foot">
           <span className="ps-note">One account, one bill, all three.</span>
           <span className="ps-sp" />
-          <a href="/brand/site/blog" className="ps-menu-mob">Log <span>→</span></a>
+          <a href="/blog" className="ps-menu-mob">Log <span>→</span></a>
           <a href="/dashboard#login" className="ps-menu-mob">Sign in <span>→</span></a>
           <a href="/dashboard#signup" className="ps-btn-s ps-menu-cta">Start building <span aria-hidden>›</span></a>
         </div>

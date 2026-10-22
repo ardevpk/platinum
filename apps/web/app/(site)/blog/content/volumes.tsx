@@ -75,8 +75,8 @@ pt api POST /v1/volumes -d '{"name": "evals", "sync_mode": "git"}'
 pt api PATCH /v1/volumes/evals -d '{"sync_mode": "drive"}'
 `}</Code>
       <p>
-        <a href="/brand/site/blog/volumes-shared-state">Shared state</a> covers both modes in detail, and{' '}
-        <a href="/brand/site/blog/volumes-history-branching">history and branching</a> covers versions, tags and forks.
+        <a href="/blog/volumes-shared-state">Shared state</a> covers both modes in detail, and{' '}
+        <a href="/blog/volumes-history-branching">history and branching</a> covers versions, tags and forks.
       </p>
 
       <H2 id="files">Files without a sandbox</H2>
@@ -98,7 +98,7 @@ pt vol cp -r data:/results ./results
       </ul>
       <p>
         <code>pt vol limits</code> prints your organization’s values. Next:{' '}
-        <a href="/brand/site/blog/volumes-under-the-hood">how one volume mounts into hundreds of sandboxes</a>.
+        <a href="/blog/volumes-under-the-hood">how one volume mounts into hundreds of sandboxes</a>.
       </p>
     </>
   );

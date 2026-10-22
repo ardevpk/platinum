@@ -5,7 +5,7 @@
 // screens, a collapsible list on narrow ones), and previous/next at the end.
 
 import { useEffect, useState } from 'react';
-import Plate from '../../_kit/plate';
+import Plate from '../../brand/_kit/plate';
 import { ARTICLES, type Article } from './articles';
 import { BODIES } from './content';
 
@@ -40,7 +40,7 @@ export default function ArticleView({ a }: { a: Article }) {
     <main className="lg-wrap" style={{ ['--light' as string]: a.light }}>
       <header className="ar-hero">
         <div className="crumbs">
-          <a href="/brand/site/blog">Log</a><span>/</span><span>{a.tag}</span>
+          <a href="/blog">Log</a><span>/</span><span>{a.tag}</span>
         </div>
         <h1>{a.title}</h1>
         <p className="dek">{a.dek}</p>
@@ -71,8 +71,8 @@ export default function ArticleView({ a }: { a: Article }) {
 
       <div className="ar-foot">
         <div className="ar-pn">
-          <a href={`/brand/site/blog/${prev.slug}`}><div className="k">← Previous</div><div className="v">{prev.title}</div></a>
-          <a href={`/brand/site/blog/${next.slug}`}><div className="k">Next →</div><div className="v">{next.title}</div></a>
+          <a href={`/blog/${prev.slug}`}><div className="k">← Previous</div><div className="v">{prev.title}</div></a>
+          <a href={`/blog/${next.slug}`}><div className="k">Next →</div><div className="v">{next.title}</div></a>
         </div>
         <div className="ar-start">
           <div className="h">Sandboxes, volumes and inference. <span>One account, one bill.</span></div>

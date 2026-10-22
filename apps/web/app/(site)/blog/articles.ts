@@ -4,7 +4,7 @@
 // LIMITATIONS.md, FEATURES.md; app/_landing/economics.tsx;
 // apps/api/src/config.ts and inferenceModels.ts).
 
-import type { GenId } from '../../_kit/gen';
+import type { GenId } from '../../brand/_kit/gen';
 
 export type Product = 'Sandboxes' | 'Volumes' | 'Inference';
 
