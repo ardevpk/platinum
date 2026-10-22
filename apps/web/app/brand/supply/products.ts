@@ -230,7 +230,7 @@ export const PRODUCTS: Product[] = [
       { id: 'detail', label: 'Print detail', detail: { of: 'back', cx: 0.5, cy: 0.4, zoom: 2.4 } },
       { id: 'print', label: 'Print file', flat: 'swarm-back', bg: '#26262a' },
     ],
-    blurb: 'A hundred thousand agents. A hundred thousand boxes.',
+    blurb: 'A billion agents. A billion boxes. One filesystem.',
     description: [
       'An agent swarm in orbit: three shells of sandboxes around a planet, every one its own computer, none of them touching. A few run hot in violet.',
       'One agent, one box. That is the whole product, on a shirt.',
