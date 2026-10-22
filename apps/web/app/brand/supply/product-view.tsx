@@ -37,10 +37,18 @@ export default function ProductView({ slug }: { slug: string }) {
 
       <div className="pv-info">
         <Link href="/brand/supply" className="hud pv-back">← Drop 002</Link>
-        <h1 className="mono pv-name">{p.name}</h1>
+        <h1 className="pv-name">{p.name}</h1>
         <div className="mono pv-price">{usd(p.price)}</div>
         <p className="pv-blurb">{p.blurb}</p>
 
+        {p.line && (
+          <div className="pv-row">
+            <span className="meta">Line</span>
+            <span className="mono" style={{ fontSize: 13, display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              <span style={{ width: 9, height: 9, background: p.line.light }} />{p.line.name}
+            </span>
+          </div>
+        )}
         <div className="pv-row">
           <span className="meta">Colorway</span>
           <span className="mono" style={{ fontSize: 13 }}>{p.colorway}</span>
@@ -71,6 +79,7 @@ export default function ProductView({ slug }: { slug: string }) {
           Download print file <span className="chev">↓</span>
         </button>
         <div className="meta" style={{ marginTop: 6, textTransform: 'none', letterSpacing: 0 }}>{p.printFile.label}</div>
+        {p.credit && <p className="meta" style={{ marginTop: 18, textTransform: 'none', letterSpacing: 0, color: 'var(--mute)' }}>{p.credit}.</p>}
       </div>
       <style>{PV_CSS}</style>
     </main>
@@ -80,18 +89,18 @@ export default function ProductView({ slug }: { slug: string }) {
 const PV_CSS = `
 .bb .pv { display: grid; grid-template-columns: 1fr; gap: 28px; padding: 24px 24px 80px; }
 @media (min-width: 1280px) { .bb .pv { grid-template-columns: minmax(0, 1.3fr) minmax(300px, 1fr); gap: 40px; padding: 24px 32px 120px; } }
-.bb .pv-stage { position: relative; aspect-ratio: 1 / 1; background: #141417; overflow: hidden; }
-.bb .pv-label { position: absolute; left: 14px; bottom: 12px; z-index: 2; color: var(--mute); }
+.bb .pv-stage { position: relative; aspect-ratio: 1 / 1; background: #dededb; overflow: hidden; }
+.bb .pv-label { position: absolute; left: 12px; bottom: 12px; z-index: 2; padding: 4px 7px; background: rgba(11,11,13,.82); color: var(--paper); }
 .bb .pv-thumbs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-top: 10px; }
-.bb .pv-thumb { position: relative; aspect-ratio: 1 / 1; background: #141417; border: 1px solid transparent; cursor: pointer; overflow: hidden; padding: 0; }
+.bb .pv-thumb { position: relative; aspect-ratio: 1 / 1; background: #dededb; border: 1px solid transparent; cursor: pointer; overflow: hidden; padding: 0; }
 .bb .pv-thumb[data-on='1'] { border-color: var(--paper); }
 .bb .pv-info { align-self: start; }
 @media (min-width: 1280px) { .bb .pv-info { position: sticky; top: 80px; } }
 .bb .pv-back { color: var(--mute); }
 .bb .pv-back:hover { color: var(--paper); }
-.bb .pv-name { font-size: 22px; font-weight: 400; letter-spacing: 0.01em; margin: 22px 0 6px; line-height: 1.25; }
-.bb .pv-price { font-size: 15px; color: var(--dim); }
-.bb .pv-blurb { font-family: var(--mono); font-size: 17px; line-height: 1.45; margin: 22px 0 26px; color: var(--dim); }
+.bb .pv-name { font: 400 clamp(26px, 2.4vw, 34px)/1.1 var(--display); letter-spacing: -0.035em; color: var(--paper); margin: 22px 0 8px; }
+.bb .pv-price { font-size: 15px; color: var(--dim); font-family: var(--mono); }
+.bb .pv-blurb { font-family: var(--sans); font-size: 18px; line-height: 1.45; letter-spacing: -0.01em; margin: 20px 0 26px; color: var(--dim); }
 .bb .pv-row { display: flex; justify-content: space-between; align-items: center; padding: 14px 0; border-top: 1px solid var(--hair); }
 .bb .pv-sizes { display: flex; flex-wrap: wrap; gap: 6px; }
 .bb .pv-size { min-width: 52px; height: 36px; padding: 0 12px; background: transparent; border: 1px solid var(--hair-2); font: 400 12px var(--mono); color: var(--fg); cursor: pointer; }

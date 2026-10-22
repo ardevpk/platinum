@@ -15,3 +15,8 @@ resized. No attribution is required; credit is given anyway.
 | notebook.jpg | https://commons.wikimedia.org/wiki/File:A_notebook.jpg (orig. https://unsplash.com/photos/g3O5ZtRk2E4) | Jan Kahánek | CC0 1.0 | resized |
 
 Prints are composited client-side by app/brand/supply/mockup-engine.ts.
+
+`*-studio.jpg` are the same photos with the garment keyed off its original
+surface (wood, carpet) and set on a grey studio sweep with a soft contact
+shadow, so every product tile shares one backdrop. Same pixel geometry as the
+source blank, so the print quads in products.ts apply to both.

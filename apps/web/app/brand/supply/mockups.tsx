@@ -7,7 +7,7 @@
 import { useEffect, useState } from 'react';
 import { composeMockup } from './mockup-engine';
 import { printCanvas } from './prints';
-import { bySlug, type Product, type View } from './products';
+import { STUDIO, STUDIO_BG, bySlug, type Product, type View } from './products';
 
 function useViewUrl(p: Product, v: View | undefined) {
   const [url, setUrl] = useState<string | null>(null);
@@ -34,19 +34,24 @@ export function ProductImage({ slug, viewId, priority }: { slug: string; viewId:
   const v = p.views.find((x) => x.id === viewId) ?? p.views[0];
   const url = useViewUrl(p, v);
   const box: React.CSSProperties = { position: 'absolute', inset: 0, overflow: 'hidden' };
-  if (!url) return <div style={{ ...box, background: 'flat' in v ? v.bg : '#1b1b1f' }} className="pv-loading" aria-hidden />;
+  // the ground a view sits on: the studio sweep for photos and studio flats
+  // (all photo blanks are studio shots), dark for print files
+  const flatOf = 'detail' in v ? p.views.find((x) => x.id === v.detail.of) : v;
+  const ground = flatOf && 'flat' in flatOf && flatOf.bg !== STUDIO ? flatOf.bg : STUDIO_BG;
+  if (!url) return <div style={{ ...box, background: ground }} className="pv-loading" aria-hidden />;
 
   if ('flat' in v) {
+    const studio = v.bg === STUDIO;
     return (
-      <div style={{ ...box, background: v.bg, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '9%' }}>
+      <div style={{ ...box, background: studio ? STUDIO_BG : v.bg, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: studio ? '11%' : '9%' }}>
         {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img src={url} alt={`${p.name}, ${v.label}`} style={{ maxWidth: '100%', maxHeight: '100%', filter: v.bg === '#e9e9e6' ? 'drop-shadow(0 12px 24px rgba(0,0,0,.22))' : undefined }} loading={priority ? 'eager' : 'lazy'} />
+        <img src={url} alt={`${p.name}, ${v.label}`} style={{ maxWidth: '100%', maxHeight: '100%', filter: studio ? 'drop-shadow(0 18px 22px rgba(0,0,0,.28)) drop-shadow(0 2px 3px rgba(0,0,0,.18))' : undefined }} loading={priority ? 'eager' : 'lazy'} />
       </div>
     );
   }
   const d = 'detail' in v ? v.detail : null;
   return (
-    <div style={box}>
+    <div style={{ ...box, background: ground }}>
       {/* eslint-disable-next-line @next/next/no-img-element */}
       <img
         src={url}

@@ -445,3 +445,30 @@
 .pt-site .ps-blog .pt-filter button { height: 50px; }
 .pt-site .ps-blog .pt-feature-b .title { font-size: 24px; letter-spacing: -0.025em; }
 .pt-site .ps-blog .pt-entry .title { font-size: 16.5px; letter-spacing: -0.01em; }
+
+/* ── product cards: one cloud, three products (both variants) ───────── */
+.pt-site .ps-cards3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border: var(--pt-hair); }
+.pt-site .ps-card3 {
+  display: flex; flex-direction: column; gap: 10px; padding: 22px 22px 20px; border-right: var(--pt-hair); min-width: 0;
+  position: relative; transition: background .15s;
+}
+.pt-site .ps-card3:last-child { border-right: 0; }
+.pt-site .ps-card3::before { content: ''; position: absolute; left: 0; right: 0; top: 0; height: 2px; background: transparent; transition: background .15s; }
+.pt-site .ps-card3:hover { background: var(--pt-900); }
+.pt-site .ps-card3:hover::before { background: var(--light); }
+.pt-site .ps-card3 .top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
+.pt-site .ps-card3 .sq { width: 26px; height: 26px; background: var(--light); position: relative; }
+.pt-site .ps-card3 .sq::after { content: ''; position: absolute; left: 10.8px; top: 10.8px; width: 4.4px; height: 4.4px; background: var(--pt-950); }
+.pt-site .ps-card3 .ix { font-family: var(--font-mono); font-size: 11px; color: var(--light); letter-spacing: 0.08em; }
+.pt-site .ps-card3 .nm { font-size: 22px; color: var(--pt-50); letter-spacing: -0.03em; }
+.pt-site .ps-card3 .ln { font-size: 14px; color: var(--pt-400); line-height: 1.5; }
+.pt-site .ps-card3 ul { list-style: none; margin: 10px 0 0; padding: 0; border-top: var(--pt-hair); }
+.pt-site .ps-card3 li { font-size: 13.5px; color: var(--pt-200); padding: 9px 0 9px 16px; border-bottom: var(--pt-hair); position: relative; line-height: 1.45; }
+.pt-site .ps-card3 li::before { content: ''; position: absolute; left: 0; top: 15px; width: 5px; height: 5px; background: var(--light); }
+.pt-site .ps-card3 .go { margin-top: auto; padding-top: 16px; font-family: var(--font-mono); font-size: 11px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--pt-300); }
+.pt-site .ps-card3:hover .go { color: var(--light); }
+@media (max-width: 900px) {
+  .pt-site .ps-cards3 { grid-template-columns: 1fr; }
+  .pt-site .ps-card3 { border-right: 0; border-bottom: var(--pt-hair); }
+  .pt-site .ps-card3:last-child { border-bottom: 0; }
+}

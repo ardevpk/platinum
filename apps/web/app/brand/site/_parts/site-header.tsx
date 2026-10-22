@@ -3,7 +3,8 @@
 // The right pane's sticky header: a Products button that opens the
 // mega-menu (one column per product: its light, one line, the entries under
 // it), the three products as indexed tabs (SANDBOXES 01 …) that track the
-// section under the bar, Pricing and Docs, and the Sign in block.
+// section under the bar, Pricing and Docs, and the Sign in block. `full`
+// adapts it to the full-page variant (window scroll, wordmark always on).
 //
 // The menu opens on hover (desktop) or tap/click (everywhere), and closes on
 // Esc, on a click outside, or when focus leaves it. Jumps go through Lenis
@@ -15,7 +16,7 @@ import { Wordmark } from '../../_kit/mark';
 import { PRODUCTS } from './products';
 
 const BAR = 60;
-const SPY = ['readme', 'sandboxes', 'swarms', 'volumes', 'inference', 'pricing'];
+const SPY = ['readme', 'products', 'sandboxes', 'swarms', 'volumes', 'inference', 'pricing'];
 
 export function jumpTo(hash: string, root: HTMLElement | null = document.querySelector<HTMLElement>('[data-pt-scroll-target]')) {
   const target = document.getElementById(hash.replace('#', ''));
@@ -30,7 +31,11 @@ export function jumpTo(hash: string, root: HTMLElement | null = document.querySe
   else root.scrollTo({ top, behavior: 'smooth' });
 }
 
-export default function SiteHeader({ scrollRoot, home = false }: { scrollRoot: React.RefObject<HTMLElement | null>; home?: boolean }) {
+export default function SiteHeader({ scrollRoot, home = false, full = false }: {
+  scrollRoot: React.RefObject<HTMLElement | null>; home?: boolean;
+  /** the full-page variant: the wordmark always shows, Start building is the CTA */
+  full?: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState('readme');
   const wrap = useRef<HTMLDivElement>(null);
@@ -39,25 +44,25 @@ export default function SiteHeader({ scrollRoot, home = false }: { scrollRoot: R
   // section under the bar → active tab
   useEffect(() => {
     if (!home) return;
+    // no scroll pane (the full-page variant): the window scrolls
     const root = scrollRoot.current;
-    if (!root) return;
     let raf = 0;
     const pick = () => {
       raf = 0;
-      const rootScrolls = root.scrollHeight - root.clientHeight > 4;
-      const top0 = rootScrolls ? root.getBoundingClientRect().top : 0;
+      const rootScrolls = !!root && root.scrollHeight - root.clientHeight > 4;
+      const top0 = rootScrolls && root ? root.getBoundingClientRect().top : 0;
       let cur = SPY[0];
       for (const id of SPY) {
         const el = document.getElementById(id);
         if (el && el.getBoundingClientRect().top - top0 <= BAR + 4) cur = id;
       }
-      setActive(cur === 'swarms' ? 'sandboxes' : cur);
+      setActive(cur === 'swarms' ? 'sandboxes' : cur === 'products' ? 'readme' : cur);
     };
     const on = () => { if (!raf) raf = requestAnimationFrame(pick); };
-    root.addEventListener('scroll', on, { passive: true });
+    root?.addEventListener('scroll', on, { passive: true });
     window.addEventListener('scroll', on, { passive: true });
     pick();
-    return () => { root.removeEventListener('scroll', on); window.removeEventListener('scroll', on); cancelAnimationFrame(raf); };
+    return () => { root?.removeEventListener('scroll', on); window.removeEventListener('scroll', on); cancelAnimationFrame(raf); };
   }, [home, scrollRoot]);
 
   // Esc and outside click close the menu
@@ -81,7 +86,7 @@ export default function SiteHeader({ scrollRoot, home = false }: { scrollRoot: R
   const base = home ? '' : '/brand/site';
 
   return (
-    <div ref={wrap} className="ps-head" onMouseLeave={leave}
+    <div ref={wrap} className="ps-head" data-full={full ? '1' : '0'} onMouseLeave={leave}
       onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setOpen(false); }}>
       <div className="ps-bar">
         <a href="/brand/site" className="ps-mark" aria-label="Platinum home"><Wordmark size={11} /></a>
@@ -102,8 +107,11 @@ export default function SiteHeader({ scrollRoot, home = false }: { scrollRoot: R
           <a href={`${base}#pricing`} onClick={(e) => go(e, '#pricing')} data-on={active === 'pricing' ? '1' : '0'}>Pricing</a>
           <a href="/brand/site/blog">Log</a>
           <a href="/docs">Docs</a>
+          {full && <a href="/dashboard#login">Sign in</a>}
         </nav>
-        <a href="/dashboard#login" className="ps-cta">Sign in <span aria-hidden>→</span></a>
+        <a href="/dashboard#login" className="ps-cta">
+          {full ? <><span className="ps-cta-l">Start building</span><span className="ps-cta-s">Start</span></> : 'Sign in'} <span aria-hidden>{full ? '›' : '→'}</span>
+        </a>
       </div>
 
       <div id="ps-menu" className="ps-menu" data-open={open ? '1' : '0'} onMouseEnter={enter} role="region" aria-label="Products menu" hidden={!open}>

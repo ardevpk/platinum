@@ -69,7 +69,7 @@ export default function SupplyShell({ children }: { children: React.ReactNode })
 
   return (
     <Ctx.Provider value={cart}>
-      <div className="bb sp">
+      <div className="bb book sp" data-type="hybrid">
         <Pane path={path} />
         <div className="sp-main">
           <header className="sp-head">
@@ -124,7 +124,7 @@ function Pane({ path }: { path: string }) {
   }, [product]);
 
   const hero = product ?? PRODUCTS[i];
-  const heroView = product ? hero.views.find((v) => 'flat' in v)?.id ?? hero.views[0].id : hero.views[0].id;
+  const heroView = product ? hero.views.find((v) => 'flat' in v)?.id ?? hero.views[0].id : hero.tile ?? hero.views[0].id;
   return (
     <aside className="sp-pane">
       <canvas ref={ref} className="sp-grain" aria-hidden />
@@ -141,7 +141,7 @@ function Pane({ path }: { path: string }) {
       <div className="sp-pane-bot">
         <div>
           <div className="hud">{product ? 'Print file' : `Object ${String(PRODUCTS.indexOf(hero) + 1).padStart(2, '0')} / ${String(PRODUCTS.length).padStart(2, '0')}`}</div>
-          <div className="mono" style={{ fontSize: 14, color: 'var(--paper)', marginTop: 6 }}>{hero.name}</div>
+          <div style={{ fontSize: 15, color: 'var(--paper)', marginTop: 6, letterSpacing: '-0.01em' }}>{hero.name}</div>
         </div>
         <div className="mono" style={{ fontSize: 13, color: 'var(--dim)' }}>{usd(hero.price)}</div>
       </div>
@@ -166,7 +166,8 @@ function Drawer() {
             const p = bySlug(l.slug)!;
             return (
               <div key={`${l.slug}-${l.size}`} className="sp-line">
-                <div>
+                <div className="sp-line-img"><ProductImage slug={p.slug} viewId={p.tile ?? p.views[0].id} /></div>
+                <div style={{ flex: 1, minWidth: 0 }}>
                   <Link href={`/brand/supply/${p.slug}`} onClick={() => setOpen(false)} className="mono" style={{ fontSize: 13, color: 'var(--paper)' }}>{p.name}</Link>
                   <div className="meta" style={{ marginTop: 4 }}>{p.colorway} · {l.size}</div>
                   <div className="sp-qty">
@@ -223,18 +224,33 @@ const SUPPLY_CSS = `
 .bb .sp-drawer-head { display: flex; justify-content: space-between; align-items: center; height: 56px; padding: 0 24px; border-bottom: 1px solid var(--hair); }
 .bb .sp-drawer-head button { background: none; border: 0; cursor: pointer; }
 .bb .sp-line { display: flex; justify-content: space-between; gap: 16px; padding: 20px 24px; border-bottom: 1px solid var(--hair); }
+.bb .sp-line-img { position: relative; width: 64px; height: 64px; flex-shrink: 0; overflow: hidden; background: #dededb; }
 .bb .sp-qty { display: flex; align-items: center; gap: 10px; margin-top: 12px; font-size: 13px; }
 .bb .sp-qty button { background: none; border: 1px solid var(--hair-2); width: 24px; height: 24px; cursor: pointer; color: var(--fg); }
 .bb .sp-qty .sp-rm { border: 0; width: auto; margin-left: 12px; text-decoration: underline; }
 .bb .sp-drawer-foot { padding: 20px 24px 28px; border-top: 1px solid var(--hair); }
 .bb .sp-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border-left: 1px solid var(--hair); }
+@media (max-width: 560px) { .bb .sp-grid { grid-template-columns: 1fr; } }
 @media (min-width: 1400px) { .bb .sp-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 .bb .sp-card { display: block; border-right: 1px solid var(--hair); border-bottom: 1px solid var(--hair); }
-.bb .sp-tile { position: relative; aspect-ratio: 1 / 1; overflow: hidden; background: #141417; }
+.bb .sp-tile { position: relative; aspect-ratio: 1 / 1; overflow: hidden; background: #dededb; }
+.bb .sp-badge { position: absolute; top: 12px; left: 12px; z-index: 2; padding: 4px 7px; background: rgba(11,11,13,.86); color: var(--paper); font: 400 10px var(--mono); letter-spacing: .14em; text-transform: uppercase; }
+.bb .sp-intro { padding: 44px 24px 36px; border-bottom: 1px solid var(--hair); }
+.bb .sp-feature { display: grid; grid-template-columns: 1fr; border-bottom: 1px solid var(--hair); border-left: 1px solid var(--hair); }
+@media (min-width: 1100px) { .bb .sp-feature { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); } }
+.bb .sp-feature-img { position: relative; aspect-ratio: 1 / 1; overflow: hidden; background: #dededb; border-right: 1px solid var(--hair); }
+.bb .sp-feature-img > div { transition: transform .6s cubic-bezier(.2,.7,.2,1); }
+.bb .sp-feature:hover .sp-feature-img > div { transform: scale(1.02); }
+.bb .sp-feature-copy { display: flex; flex-direction: column; justify-content: flex-end; gap: 14px; padding: 28px 28px 32px; border-right: 1px solid var(--hair); }
+.bb .sp-feature-name { font: 400 clamp(28px, 2.6vw, 38px)/1.08 var(--display); letter-spacing: -0.035em; color: var(--paper); }
+.bb .sp-feature-blurb { margin: 0; font: 400 16px/1.5 var(--sans); color: var(--dim); max-width: 32em; }
+.bb .sp-feature-meta { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding-top: 16px; border-top: 1px solid var(--hair); font-size: 14px; color: var(--fg); }
+.bb .sp-credit { margin: 0; text-transform: none; letter-spacing: 0; color: var(--mute); }
 .bb .sp-tile > div { transition: transform .6s cubic-bezier(.2,.7,.2,1); }
 .bb .sp-card:hover .sp-tile > div { transform: scale(1.03); }
 .bb .sp-card-meta { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 14px 16px 18px; }
-.bb .sp-card-name { font: 400 13px var(--mono); color: var(--paper); letter-spacing: .01em; }
+.bb .sp-card-name { display: inline-flex; align-items: center; gap: 8px; font: 400 15px var(--sans); color: var(--paper); letter-spacing: -0.01em; }
+.bb .sp-light { width: 8px; height: 8px; flex-shrink: 0; }
 .bb .sp-card-price { font: 400 12px var(--mono); color: var(--dim); white-space: nowrap; }
 .bb .pv-loading { background-image: linear-gradient(110deg, transparent 40%, rgba(255,255,255,.04) 50%, transparent 60%); background-size: 200% 100%; animation: sp-shim 1.4s linear infinite; }
 @keyframes sp-shim { to { background-position: -200% 0; } }

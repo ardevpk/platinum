@@ -10,14 +10,14 @@ import { ACCENTS, GENERATORS, GEN_IDS, type CoverSpec, type GenId } from '../_ki
 const SAMPLES: CoverSpec[] = [
   { gen: 'satellite', seed: 78, accent: '#8b7bff', title: 'Isolation,\nby design', kicker: 'Platinum' },
   { gen: 'rocket', seed: 4, accent: '#8b7bff', title: 'Zero to running', sub: '400 ms', kicker: 'Engineering' },
-  { gen: 'swarm', seed: 9, accent: '#8b7bff', title: 'One snapshot,\na hundred agents', sub: '×100', kicker: 'Sandboxes' },
+  { gen: 'swarm', seed: 9, accent: '#8b7bff', title: 'One snapshot,\nhundreds of thousands\nof agents', sub: '×100k', kicker: 'Sandboxes' },
   { gen: 'lattice', seed: 12, accent: '#8b7bff', title: 'Volumes that merge\nper file', kicker: 'Volumes' },
   { gen: 'grain', seed: 33, accent: '#8b7bff', title: 'Secrets bound\nto one sandbox', kicker: 'Security' },
   { gen: 'boot', seed: 5, accent: '#4dff9a', title: 'Every node proves\nits build', sub: 'GO', kicker: 'Infrastructure' },
 ];
 
 export default function CoverStudio({ accent: bookAccent }: { accent: string }) {
-  const [spec, setSpec] = useState<CoverSpec>({ gen: 'satellite', seed: 78, accent: bookAccent, title: 'Snapshot & fork', sub: '×100', kicker: 'Sandboxes' });
+  const [spec, setSpec] = useState<CoverSpec>({ gen: 'satellite', seed: 78, accent: bookAccent, title: 'Snapshot & fork', sub: '×100k', kicker: 'Sandboxes' });
   const set = (p: Partial<CoverSpec>) => setSpec((s) => ({ ...s, ...p }));
   const file = `platinum-cover-${spec.gen}-${spec.seed}`;
 

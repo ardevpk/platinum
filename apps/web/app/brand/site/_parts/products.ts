@@ -1,6 +1,6 @@
 // What the homepage concept sells, in one place: the three products, their
 // lights (one colour each, as on /brand), the mega-menu entries, the
-// picker's summary, and the inference lineup. Model facts come from
+// product cards, and the inference lineup. Model facts come from
 // apps/api/src/inferenceModels.ts and docs/inference.md on main.
 
 import type { GenId } from '../../_kit/gen';
@@ -15,7 +15,8 @@ export type Product = {
   lightName: string;
   line: string;
   menu: { label: string; note: string; href: string }[];
-  pick: { title: string; points: string[]; code: string[]; file: string; g: GenId; seed: number };
+  /** the product card: three points and its section's plate */
+  card: { points: string[]; g: GenId; seed: number };
 };
 
 export const PRODUCTS: Product[] = [
@@ -24,30 +25,20 @@ export const PRODUCTS: Product[] = [
     line: 'MicroVMs for agents that boot in 400 ms.',
     menu: [
       { label: 'Boot in 400 ms', note: 'A Cloud Hypervisor microVM, its own kernel', href: '#sandboxes' },
-      { label: 'Snapshot & fork', note: 'One state, a hundred agents', href: '#swarms' },
+      { label: 'Snapshot & fork', note: 'One state, hundreds of thousands of agents', href: '#swarms' },
       { label: 'Egress & secrets', note: 'Allowlists; secrets bound to one sandbox', href: '#sandboxes' },
     ],
-    pick: {
-      title: 'A computer per agent.',
-      points: ['Its own microVM and kernel, running in 400 ms', 'Stop, resume, snapshot and fork at any time', 'Billed by the second while it runs'],
-      code: ['npm install -g @platinum-dev/cli', 'pt init', 'pt sandbox create -t pt-base'],
-      file: 'terminal', g: 'rocket', seed: 4,
-    },
+    card: { points: ['Its own microVM and kernel, running in 400 ms', 'Fork one state into hundreds of thousands', 'Billed by the second while it runs'], g: 'rocket', seed: 4 },
   },
   {
     id: 'volumes', ix: '02', name: 'Volumes', light: '#3d6bff', lightName: 'Cobalt',
     line: 'One filesystem, mounted into any sandbox.',
     menu: [
-      { label: 'Mount anywhere', note: 'Every sandbox sees the same files', href: '#volumes' },
+      { label: 'Shared at scale', note: 'Hundreds of thousands of agents, one filesystem', href: '#volumes' },
       { label: 'Commit & pull', note: 'Merged per file, last writer wins', href: '#volumes' },
       { label: 'No sandbox needed', note: 'Read and write straight from the API', href: '#volumes' },
     ],
-    pick: {
-      title: 'Files that outlive the box.',
-      points: ['Mount the same volume into any sandbox', 'Commit what changed; pull what others did', 'Copy files in and out with nothing running'],
-      code: ['pt vol create data', 'pt sandbox create -t pt-base -v data:/data', 'pt vol log data'],
-      file: 'terminal', g: 'contour', seed: 12,
-    },
+    card: { points: ['One filesystem for hundreds of thousands of agents', 'Commit and pull, merged per file', 'Read and write with nothing running'], g: 'contour', seed: 12 },
   },
   {
     id: 'inference', ix: '03', name: 'Inference', light: '#4dff9a', lightName: 'Phosphor',
@@ -57,12 +48,7 @@ export const PRODUCTS: Product[] = [
       { label: 'GLM 5.3 Flash', note: '1M context · $0.15 / $0.50 per 1M', href: '#model-glm' },
       { label: 'Zero data retention', note: 'Never stored, never trained on', href: '#inference' },
     ],
-    pick: {
-      title: 'Two models, one API.',
-      points: ['Point any OpenAI client at Platinum', 'Zero data retention on every request', 'One price per model, at every hour'],
-      code: ['client = OpenAI(', '  base_url="https://api.platinum.dev/v1/inference",', '  api_key=os.environ["PLATINUM_API_KEY"])'],
-      file: 'agent.py', g: 'globe', seed: 5,
-    },
+    card: { points: ['DeepSeek V4.1 Flash and GLM 5.3 Flash', 'Zero data retention on every request', 'One price per model, at every hour'], g: 'globe', seed: 5 },
   },
 ];
 

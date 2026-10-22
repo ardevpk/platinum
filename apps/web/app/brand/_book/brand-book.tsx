@@ -75,7 +75,7 @@ function Hero({ accent }: { accent: string }) {
 
 const IDEA = [
   { n: '1', t: 'The compute unit', d: 'Every sandbox is a sealed machine: its own kernel, its own disk, its own network. We draw it as hardware — a CAD-wireframe satellite — because that is what an agent actually gets.' },
-  { n: '2', t: 'The fleet', d: 'Agents work in swarms: one agent, one box, thousands at once, none touching. Fleets in orbit are how we draw scale, forks and parallel runs.' },
+  { n: '2', t: 'The fleet', d: 'Agents work in swarms: one agent, one box, hundreds of thousands at once, none touching, all sharing the same files. Fleets in orbit are how we draw scale, forks and parallel runs.' },
   { n: '3', t: 'The element', d: 'At the far end of the zoom is platinum itself: noble, dense, unreactive. Isolation is a property of the material, all the way down.' },
 ];
 
@@ -434,7 +434,7 @@ function Interface({ accent }: { accent: string }) {
         <div style={{ padding: 24 }}>
           <div className="hud" style={{ marginBottom: 16, color: 'var(--mute)' }}>Feature</div>
           <div className="mono" style={{ fontSize: 18, color: 'var(--paper)' }}>Snapshot &amp; fork</div>
-          <p style={{ fontSize: 14, color: 'var(--dim)', margin: '8px 0 14px', lineHeight: 1.55 }}>Freeze one sandbox and fork it into hundreds of identical runs.</p>
+          <p style={{ fontSize: 14, color: 'var(--dim)', margin: '8px 0 14px', lineHeight: 1.55 }}>Freeze one sandbox and fork it into hundreds of thousands of identical agents.</p>
           {['pt sandbox snapshot <id>', 'pt sandbox fork <id>'].map((s) => (
             <div key={s} className="code" style={{ padding: '7px 0', borderTop: '1px solid var(--hair)' }}><span className="p">$</span> {s}</div>
           ))}

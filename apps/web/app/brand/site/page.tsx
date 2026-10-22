@@ -1,51 +1,62 @@
-// /brand/site — the homepage concept, v4. The live landing's own skeleton
-// (split pane: the scale journey on the left, a scrolling document on the
-// right) set in the /brand system: Geist headlines and body, IBM Plex Mono
-// labels and code, Doto readouts, the drawn wordmark, one light per product.
-// A products mega-menu and a "what are you building?" picker up top; then
-// one section per product, each with exactly one plate.
+// /brand/site — the homepage concept, v5: a regular full-page website, top
+// to bottom, in the /brand system (Geist headlines and body, IBM Plex Mono
+// labels and code, Doto readouts, the drawn wordmark, one light per product).
+// The cloud purpose-built for AI, told as three products: Sandboxes, Volumes,
+// Inference. One visual per section. The split-pane variant with the scale
+// journey lives at /brand/site/split.
 
 import type { Metadata } from 'next';
 import '../../_landing/landing.css';
 import InstallCode from '../../_landing/install-code';
-import Economics from '../../_landing/economics';
 import { highlight } from '../../_landing/highlight';
 import { SNIPPETS, type Tab } from '../../_landing/snippets';
-import LeftPane from './_parts/left-pane';
-import SitePane from './_parts/site-pane';
-import Viewfinder from './_parts/viewfinder';
-import Picker from './_parts/picker';
+import Plate from '../_kit/plate';
+import { Wordmark } from '../_kit/mark';
+import FullHeader from './_parts/full-header';
+import ProductCards from './_parts/product-cards';
+import FleetPricing from './_parts/fleet-pricing';
 import { MODELS, product } from './_parts/products';
-import { POSTS } from './_parts/posts';
 import './site.css';
+import './full.css';
 
 export const metadata: Metadata = {
   title: 'Homepage concept',
-  description: 'The Platinum homepage in the brand system. A concept, not live.',
+  description: 'The Platinum homepage in the brand system: the cloud purpose-built for AI. A concept, not live.',
   robots: { index: false },
 };
-
-const PAD = 'px-6 sm:px-10 lg:px-14';
 
 const SBX = product('sandboxes'), VOL = product('volumes'), INF = product('inference');
 
 const SANDBOX = [
-  { k: 'A machine per agent', v: 'Every sandbox is a Cloud Hypervisor microVM with its own kernel, disk and network. Running in 400 ms.', c: 'pt sandbox create -t pt-base' },
-  { k: 'Stop and resume', v: 'Stop it at any time and resume it where it was. Pause, start, archive: the lifecycle is yours.', c: 'pt sandbox stop <id>' },
+  { k: 'A machine per agent', v: 'Every sandbox is a Cloud Hypervisor microVM with its own kernel, disk and network, running in 400 ms.', c: 'pt sandbox create -t pt-base' },
+  { k: 'Stop, resume, fork', v: 'Stop it at any time and resume it where it was. Snapshot one state and fork it into hundreds of thousands of agents.', c: 'pt sandbox fork <id>' },
   { k: 'Egress and secrets', v: 'Set an allowlist per sandbox. Bind a secret and only its exact HTTPS host ever sees it.', c: 'pt sandbox egress <id> --mode allow' },
-  { k: 'Preview URLs', v: 'Expose a port and share the link. Signed unless you make it public. Billed by the second.', c: 'pt sandbox expose <id> 8080' },
+  { k: 'Preview URLs', v: 'Expose a port and share the link, signed unless you make it public. Billed by the second.', c: 'pt sandbox expose <id> 8080' },
 ];
 
 const VOLUME = [
-  { k: 'Mount anywhere', v: 'Attach a volume at create. Every sandbox that mounts it sees the same files.', c: 'pt sandbox create -v data:/data' },
-  { k: 'Commit and pull', v: 'Commit what a sandbox changed, pull what the others did. Merged per file; the last writer wins.', c: 'pt vol log data' },
-  { k: 'No sandbox required', v: 'Copy files in and out straight from the CLI or API, with nothing running.', c: 'pt vol cp -r ./ds data:/' },
+  { k: 'One filesystem, every agent', v: 'Mount the same volume into every sandbox. Hundreds of thousands of agents read the same files, in the same state.', c: 'pt sandbox create -v data:/data' },
+  { k: 'Commit and pull', v: 'Commit what one sandbox changed, pull what the others did. Merged per file; the last writer wins.', c: 'pt vol log data' },
+  { k: 'No sandbox required', v: 'Copy files in and out straight from the CLI or the API, with nothing running.', c: 'pt vol cp -r ./ds data:/' },
 ];
 
 const INFERENCE = [
-  { k: 'Any OpenAI client', v: 'Set the base URL and an API key, then call chat completions. Tools on every model; images and reasoning effort where the model lists them.' },
+  { k: 'Any OpenAI client', v: 'Set the base URL and a Platinum key, then call chat completions. Tools on every model; images and reasoning effort where the model lists them.' },
   { k: 'Zero data retention', v: 'Prompts and outputs are never stored or used for training.' },
   { k: 'One price per model', v: 'The model maker’s standard list price, at every hour of the day. Billed per token from your credits.' },
+];
+
+const READOUTS = [
+  { v: '400 ms', k: 'Cold start', s: 'A fresh microVM from a template' },
+  { v: '1 s', k: 'Billing granularity', s: 'Pay for the seconds it runs' },
+  { v: '1M', k: 'Context, both models', s: 'DeepSeek V4.1 Flash · GLM 5.3 Flash' },
+  { v: 'zero', k: 'Data retained', s: 'Prompts and outputs never stored' },
+];
+
+const LOG = [
+  { slug: 'volumes', tag: 'Volumes', title: 'How volumes work: one filesystem for hundreds of thousands of agents' },
+  { slug: 'pricing', tag: 'Pricing', title: 'How we price a sandbox, to the second' },
+  { slug: 'cold-start', tag: 'Sandboxes', title: 'Inside a 400 ms cold start' },
 ];
 
 const HARNESSES = ['Codex', 'Claude Code', 'OpenCode', 'Pi', 'your own'];
@@ -53,9 +64,7 @@ const HARNESSES = ['Codex', 'Claude Code', 'OpenCode', 'Pi', 'your own'];
 function Band({ name, ix, light, meta }: { name: string; ix?: string; light?: string; meta?: React.ReactNode }) {
   return (
     <div className="pt-band ps-band" style={light ? { ['--light' as string]: light } : undefined}>
-      <span className="pt-label">
-        {light && <span className="ps-sq" aria-hidden />}{name}{ix && <span className="ps-ix">{ix}</span>}
-      </span>
+      <span className="pt-label">{light && <span className="ps-sq" aria-hidden />}{name}{ix && <span className="ps-ix">{ix}</span>}</span>
       {meta && <span className="pt-band-meta">{meta}</span>}
     </div>
   );
@@ -67,13 +76,31 @@ function Rows({ rows, ix, light }: { rows: { k: string; v: string; c?: string }[
       {rows.map((r, i) => (
         <div key={r.k} className="ps-row" data-code={r.c ? '1' : '0'}>
           <span className="n">{ix}.{i + 1}</span>
-          <div style={{ minWidth: 0 }}>
-            <div className="k">{r.k}</div>
-            <div className="v">{r.v}</div>
-          </div>
+          <div style={{ minWidth: 0 }}><div className="k">{r.k}</div><div className="v">{r.v}</div></div>
           {r.c && <code className="c"><b>$</b> {r.c}</code>}
         </div>
       ))}
+    </div>
+  );
+}
+
+/** A product banner: name and one line over the product's single plate. */
+function Banner({ id, title, dim, lede, g, seed, light, children }: {
+  id: string; title: string; dim: string; lede: string; g: 'boot' | 'lattice' | 'streaks'; seed: number; light: string; children?: React.ReactNode;
+}) {
+  return (
+    <div className="fl-banner" style={{ ['--light' as string]: light }}>
+      <div className="fl-banner-art"><Plate gen={g} seed={seed} accent={light} /></div>
+      <div className="fl-banner-txt">
+        <h2 className="ps-h2">{title} <span className="dim">{dim}</span></h2>
+        <p className="pt-lede">{lede}</p>
+        <div className="fl-actions">
+          <a href="/dashboard#login" className="ps-btn">Start building <span aria-hidden>›</span></a>
+          <a href={`/docs`} className="ps-btn ps-btn-q">Read the docs</a>
+          {children}
+        </div>
+      </div>
+      <span className="fl-banner-ix" aria-hidden>{id}</span>
     </div>
   );
 }
@@ -84,98 +111,94 @@ export default async function HomeConcept() {
   ) as Record<Tab, string>;
 
   return (
-    <div className="landing-root pt-site" style={{ display: 'flex', height: '100vh', overflow: 'hidden' }}>
-      <LeftPane />
-      <SitePane>
-        {/* ── README ─────────────────────────────────────────────────── */}
-        <section id="readme" className={`${PAD} pt-14 pb-16`} style={{ scrollMarginTop: 60 }}>
-          <div className="pt-band"><span className="pt-label">README</span><span className="pt-concept">Concept · not live</span></div>
-          <h1 className="ps-h1">The sandbox cloud for AI agents.</h1>
-          <p className="pt-lede">
-            Small, powerful computers for AI agents, a filesystem they share, and models to think with. Sandboxes
-            <strong> boot in 400 ms</strong>, stop and resume <strong>at any time</strong>, and bill by the second.
+    <div className="landing-root pt-site fl">
+      <a href="#inference" className="fl-annc">
+        <span className="fl-concept">Concept · not live</span>
+        <span className="fl-annc-l">Platinum Inference: DeepSeek and GLM through one OpenAI-compatible API, with zero data retention</span>
+        <span className="fl-annc-s">Inference: DeepSeek and GLM, zero retention</span> <span aria-hidden>↗</span>
+      </a>
+      <FullHeader />
+
+      {/* ── HERO ──────────────────────────────────────────────────────── */}
+      <section id="readme" className="fl-hero">
+        <div className="fl-hero-art"><Plate gen="satellite" seed={78} accent={SBX.light} /></div>
+        <div className="fl-hero-shade" aria-hidden />
+        <div className="fl-wrap fl-hero-in">
+          <div className="fl-eyebrow">Sandboxes · Volumes · Inference</div>
+          <h1 className="ps-h1 fl-h1">The cloud purpose-built for AI.</h1>
+          <p className="pt-lede fl-hero-lede">
+            Sandboxes, volumes and inference for hundreds of thousands of agents: each in its own microVM that boots in
+            400 ms, all sharing one filesystem, thinking with zero-retention models.
           </p>
-          <div className="pt-readouts">
-            <div><div className="doto">400 ms</div><div className="k">Cold start</div></div>
-            <div><div className="doto">1 s</div><div className="k">Billing granularity</div></div>
-            <div><div className="doto">$10</div><div className="k">Free credit</div></div>
+          <div className="fl-actions">
+            <a href="/dashboard#login" className="ps-btn">Start building <span aria-hidden>›</span></a>
+            <a href="/contact" className="ps-btn ps-btn-q">Book a call</a>
           </div>
-          <div className="pt-frame" style={{ maxWidth: 760 }}><InstallCode html={codeHtml} /></div>
-        </section>
+          <div className="fl-install pt-frame"><InstallCode html={codeHtml} /></div>
+        </div>
+        <div className="fl-hero-hud" aria-hidden><span>Compute unit</span><span><small>Scale</small> <b className="doto">1.0 m</b></span></div>
+      </section>
 
-        {/* ── PICKER ─────────────────────────────────────────────────── */}
-        <section id="build" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60 }}>
-          <div className="pt-band"><span className="pt-label">Products</span><span className="pt-band-meta">One account · one bill</span></div>
-          <h2 className="ps-h2">What are you building? <span className="dim">Start with one; add the others when you need them.</span></h2>
-          <Picker />
-        </section>
+      {/* ── PRODUCTS ──────────────────────────────────────────────────── */}
+      <section id="products" className="fl-sec">
+        <div className="fl-wrap">
+          <Band name="Products" meta="One account · one bill" />
+          <h2 className="ps-h2">One cloud, <span className="dim">three products.</span></h2>
+          <p className="pt-lede">Give every agent a machine, a filesystem it shares with every other agent, and models to think with. Use one, or all three on one bill.</p>
+          <ProductCards />
+        </div>
+      </section>
 
-        {/* ── SANDBOXES ──────────────────────────────────────────────── */}
-        <section id="sandboxes" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60, ['--light' as string]: SBX.light }}>
+      {/* ── SANDBOXES ─────────────────────────────────────────────────── */}
+      <section id="sandboxes" className="fl-sec" style={{ ['--light' as string]: SBX.light }}>
+        <div className="fl-wrap">
           <Band name="Sandboxes" ix={SBX.ix} light={SBX.light} meta="Cloud Hypervisor microVMs" />
-          <h2 className="ps-h2">Small computers, <span className="dim">sealed at the boundary.</span></h2>
-          <p className="pt-lede">Give every agent its own machine. Nothing it runs can reach the host or the next sandbox, and its network reaches only what you allow.</p>
-          <Viewfinder g="boot" seed={400} accent={SBX.light} tag={<>Cold starts · <b style={{ color: SBX.light }}>400 ms</b></>} label="template · pt-base" className="ps-plate" />
+          <Banner id={SBX.ix} title="Sandboxes." dim="A computer per agent, sealed at the boundary." g="boot" seed={400} light={SBX.light}
+            lede="Every agent gets its own microVM: its own kernel, disk and network, running in 400 ms. Nothing it runs reaches the host or the next sandbox, and its network reaches only what you allow." />
           <Rows rows={SANDBOX} ix="1" light={SBX.light} />
-        </section>
-
-        {/* ── AGENT SWARMS ───────────────────────────────────────────── */}
-        <section id="swarms" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60, ['--light' as string]: SBX.light }}>
-          <Band name="Agent swarms" light={SBX.light} meta="Built on sandboxes" />
-          <h2 className="ps-h2">One snapshot. <span className="dim">A hundred agents.</span></h2>
-          <p className="pt-lede">
-            Get one sandbox exactly right, snapshot it, then fork it. Every copy starts from the same disk, so a swarm of agents runs
-            in parallel from identical state, and a failed run is one box you throw away.
-          </p>
-          <div className="ps-split">
-            <Viewfinder g="swarm" seed={100} accent={SBX.light} tag={<>Fleet · <b style={{ color: SBX.light }}>× 100</b></>} label="one sandbox per agent" className="ps-split-vf" />
-            <div className="ps-split-b">
-              <div className="ps-code">
-                <div className="ps-code-h"><span>fork.sh</span><span>bash</span></div>
-                <pre>
-                  <span className="p">$</span> BASE=$(pt sandbox create -t pt-base -q){'\n'}
-                  <span className="p">$</span> pt sandbox snapshot $BASE{'\n'}
-                  <span className="p">$</span> <span className="m">for</span> i <span className="m">in</span> $(seq 100); <span className="m">do</span>{'\n'}
-                  {'    '}pt sandbox fork $BASE -q &amp;{'\n'}
-                  {'  '}<span className="m">done</span>
-                </pre>
-              </div>
-              <div className="ps-harness">
-                <span className="pt-label">Any harness</span>
-                <div className="pt-chips">{HARNESSES.map((h) => <span key={h} className="pt-chip">{h}</span>)}</div>
-              </div>
+          <div id="swarms" className="fl-swarm">
+            <div className="fl-swarm-t">
+              <div className="pt-label" style={{ color: SBX.light }}>Agent swarms</div>
+              <h3>One snapshot. Hundreds of thousands of agents.</h3>
+              <p>Get one sandbox exactly right, snapshot it, then fork it. Every copy starts from the same disk, so the whole swarm runs from identical state, and a failed run is one box you throw away.</p>
+              <div className="pt-chips">{HARNESSES.map((h) => <span key={h} className="pt-chip">{h}</span>)}</div>
+            </div>
+            <div className="ps-code">
+              <div className="ps-code-h"><span>fork.sh</span><span>bash</span></div>
+              <pre>
+                <span className="p">$</span> BASE=$(pt sandbox create -t pt-base -q){'\n'}
+                <span className="p">$</span> pt sandbox snapshot $BASE{'\n'}
+                <span className="p">$</span> <span className="m">for</span> i <span className="m">in</span> $(seq 1000); <span className="m">do</span>{'\n'}
+                {'    '}pt sandbox fork $BASE -q &amp;{'\n'}
+                {'  '}<span className="m">done</span>
+              </pre>
             </div>
           </div>
-        </section>
+        </div>
+      </section>
 
-        {/* ── VOLUMES ────────────────────────────────────────────────── */}
-        <section id="volumes" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60, ['--light' as string]: VOL.light }}>
+      {/* ── VOLUMES ───────────────────────────────────────────────────── */}
+      <section id="volumes" className="fl-sec" style={{ ['--light' as string]: VOL.light }}>
+        <div className="fl-wrap">
           <Band name="Volumes" ix={VOL.ix} light={VOL.light} meta="Versioned, shared disks" />
-          <h2 className="ps-h2">A filesystem <span className="dim">that outlives the sandbox.</span></h2>
-          <p className="pt-lede">Mount the same volume into any sandbox. Commit what it changed, pull what everyone else did. Read and write it with no sandbox running at all.</p>
-          <Viewfinder g="lattice" seed={1268} accent={VOL.light} tag={<>Volume · <b style={{ color: VOL.light }}>data</b></>} label="commit · pull · per file" className="ps-plate" />
+          <Banner id={VOL.ix} title="Volumes." dim="One filesystem, shared by hundreds of thousands of agents." g="lattice" seed={1268} light={VOL.light}
+            lede="Mount the same volume into every sandbox and every agent works from the same files, in the same state. Commit what one changed, pull what everyone else did, merged per file. Read and write it with no sandbox running at all." />
           <Rows rows={VOLUME} ix="2" light={VOL.light} />
-        </section>
+        </div>
+      </section>
 
-        {/* ── INFERENCE ──────────────────────────────────────────────── */}
-        <section id="inference" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60, ['--light' as string]: INF.light }}>
+      {/* ── INFERENCE ─────────────────────────────────────────────────── */}
+      <section id="inference" className="fl-sec" style={{ ['--light' as string]: INF.light }}>
+        <div className="fl-wrap">
           <Band name="Inference" ix={INF.ix} light={INF.light} meta={<span className="ps-early">Early access</span>} />
-          <h2 className="ps-h2">Models from China, <span className="dim">with zero data retention.</span></h2>
-          <p className="pt-lede">
-            DeepSeek and GLM behind one OpenAI-compatible API, next to your sandboxes. Prompts and outputs are never stored or used for
-            training, and every model has one fixed price at every hour.
-          </p>
-          <Viewfinder g="streaks" seed={1839} accent={INF.light} tag={<>Inference · <b style={{ color: INF.light }}>zero retention</b></>} label="one column per request" className="ps-plate ps-plate-short" />
-
+          <Banner id={INF.ix} title="Inference." dim="Models from China, with zero data retention." g="streaks" seed={1839} light={INF.light}
+            lede="DeepSeek and GLM behind one OpenAI-compatible API, next to your sandboxes. Prompts and outputs are never stored or used for training, and every model has one fixed price at every hour." />
           <div className="ps-models">
             {MODELS.map((m) => (
-              <article key={m.id} id={m.anchor} className="ps-model" style={{ scrollMarginTop: 80 }}>
+              <article key={m.id} id={m.anchor} className="ps-model" style={{ scrollMarginTop: 120 }}>
                 <header>
                   <span className="mono-sq" aria-hidden>{m.mono}</span>
-                  <span style={{ minWidth: 0 }}>
-                    <span className="nm">{m.name}</span>
-                    <span className="mk">{m.maker} · China</span>
-                  </span>
+                  <span style={{ minWidth: 0 }}><span className="nm">{m.name}</span><span className="mk">{m.maker} · China</span></span>
                   <span className="zdr">Zero retention</span>
                 </header>
                 <code className="id">{m.id}</code>
@@ -194,8 +217,7 @@ export default async function HomeConcept() {
               </article>
             ))}
           </div>
-
-          <div className="ps-split ps-split-code">
+          <div className="ps-split ps-split-code fl-inf-code">
             <div className="ps-code" style={{ border: 0 }}>
               <div className="ps-code-h"><span>agent.py</span><span>openai sdk</span></div>
               <pre>
@@ -219,54 +241,86 @@ export default async function HomeConcept() {
               </div>
             </div>
           </div>
-        </section>
+        </div>
+      </section>
 
-        {/* ── PRICING (the live calculator) ─────────────────────────── */}
-        <section id="pricing" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60 }}>
-          <div className="pt-band"><span className="pt-label">Pricing</span><span className="pt-band-meta">Billed by the second</span></div>
-          <h2 className="ps-h2" style={{ marginBottom: 40 }}>Same sandboxes. <span className="dim">Lower bill.</span></h2>
-          <Economics />
-        </section>
+      {/* ── PERFORMANCE ───────────────────────────────────────────────── */}
+      <section id="performance" className="fl-sec">
+        <div className="fl-wrap">
+          <Band name="Performance" meta="Measured, not promised" />
+          <h2 className="ps-h2">Fast where agents wait. <span className="dim">Exact where you pay.</span></h2>
+          <div className="fl-readouts">
+            {READOUTS.map((r) => (
+              <div key={r.k}>
+                <div className="doto">{r.v}</div>
+                <div className="k">{r.k}</div>
+                <div className="s">{r.s}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </section>
 
-        {/* ── LOG ────────────────────────────────────────────────────── */}
-        <section id="log" className={`${PAD} py-16 pt-frame-t`} style={{ scrollMarginTop: 60 }}>
+      {/* ── PRICING ───────────────────────────────────────────────────── */}
+      <section id="pricing" className="fl-sec">
+        <div className="fl-wrap">
+          <Band name="Pricing" meta="Billed by the second" />
+          <h2 className="ps-h2">Competitive pricing. <span className="dim">A third under the sandbox clouds you know.</span></h2>
+          <p className="pt-lede">$10 of free credit to start. Pick a fleet: every provider below is priced from its own published list rates, on the same basis.</p>
+          <FleetPricing />
+        </div>
+      </section>
+
+      {/* ── LOG ───────────────────────────────────────────────────────── */}
+      <section id="log" className="fl-sec">
+        <div className="fl-wrap">
           <div className="pt-band"><span className="pt-label">Log</span><a href="/brand/site/blog" className="pt-band-meta" style={{ color: 'var(--pt-400)' }}>All entries →</a></div>
-          <h2 className="ps-h2" style={{ marginBottom: 28 }}>Notes from running it. <span className="dim">Every one a real change.</span></h2>
-          <div className="pt-log ps-log">
-            {POSTS.slice(0, 4).map((p) => (
-              <a key={p.slug} href={`/brand/site/blog#${p.slug}`} className="pt-entry">
-                <div className="date"><span className="doto">{p.day}</span><span>{p.month} 2026</span></div>
-                <div style={{ minWidth: 0 }}><div className="tag">{p.tag}</div><div className="title">{p.title}</div></div>
-                <span className="arrow" aria-hidden>→</span>
+          <h2 className="ps-h2">How it works. <span className="dim">Written by the people who built it.</span></h2>
+          <div className="fl-log">
+            {LOG.map((p) => (
+              <a key={p.slug} href={`/brand/site/blog/${p.slug}`} className="fl-post">
+                <span className="tag">{p.tag}</span>
+                <span className="t">{p.title}</span>
+                <span className="go">Read <span aria-hidden>→</span></span>
               </a>
             ))}
           </div>
-        </section>
+        </div>
+      </section>
 
-        {/* ── GET STARTED ───────────────────────────────────────────── */}
-        <section id="start" className={`${PAD} py-20 pt-frame-t`} style={{ scrollMarginTop: 60 }}>
-          <div className="pt-band"><span className="pt-label">Get started</span></div>
-          <h2 className="ps-h2" style={{ marginBottom: 40 }}>Start building.</h2>
-          <div className="ps-start">
-            {[
-              { k: 'Cloud', t: 'Open the dashboard', s: '$10 of free credit to start.', href: '/dashboard#login', cta: 'Dashboard' },
-              { k: 'Migrate', t: 'Switch in an afternoon', s: 'The CLI, SDKs and API reference.', href: '/docs', cta: 'Read the docs' },
-              { k: 'Enterprise', t: 'Talk to us', s: 'Volume, regions, inference access.', href: '/contact', cta: 'Get in touch' },
-            ].map((c) => (
-              <a key={c.k} href={c.href} className="ps-start-c">
-                <div className="pt-label">{c.k}</div>
-                <div className="t">{c.t}</div>
-                <div className="s">{c.s}</div>
-                <div className="cta">{c.cta}<span>→</span></div>
-              </a>
-            ))}
+      {/* ── CTA + FOOTER ──────────────────────────────────────────────── */}
+      <section id="start" className="fl-sec fl-cta">
+        <div className="fl-wrap">
+          <h2 className="ps-h2 fl-cta-h">Start building. <span className="dim">$10 of free credit.</span></h2>
+          <div className="fl-actions">
+            <a href="/dashboard#login" className="ps-btn">Start building <span aria-hidden>›</span></a>
+            <a href="/contact" className="ps-btn ps-btn-q">Talk to us</a>
           </div>
-          <div className="pt-foot">
-            <span>© 2026 Kortix · Platinum</span>
-            <span style={{ display: 'flex', gap: 18, flexWrap: 'wrap' }}><a href="/docs">Docs</a><a href="/brand">Brand</a><a href="/brand/supply">Supply</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a></span>
+        </div>
+      </section>
+      <footer className="fl-foot">
+        <div className="fl-wrap fl-foot-grid">
+          <div className="fl-foot-brand">
+            <Wordmark size={13} />
+            <p>The cloud purpose-built for AI.</p>
+            <span className="fl-foot-motto">Isolation, by design.</span>
           </div>
-        </section>
-      </SitePane>
+          {[
+            { h: 'Products', l: [['Sandboxes', '#sandboxes'], ['Volumes', '#volumes'], ['Inference', '#inference'], ['Agent swarms', '#swarms'], ['Pricing', '#pricing']] },
+            { h: 'Developers', l: [['Docs', '/docs'], ['CLI', '/docs'], ['API reference', '/docs'], ['Log', '/brand/site/blog']] },
+            { h: 'Company', l: [['Brand', '/brand'], ['Supply', '/brand/supply'], ['Contact', '/contact'], ['Privacy', '/privacy'], ['Terms', '/terms']] },
+          ].map((c) => (
+            <div key={c.h} className="fl-foot-col">
+              <div className="h">{c.h}</div>
+              {c.l.map(([t, href]) => <a key={t} href={href}>{t}</a>)}
+            </div>
+          ))}
+        </div>
+        <div className="fl-wrap fl-foot-base">
+          <span>© 2026 Kortix · Platinum</span>
+          <a href="/brand/site/split" className="fl-classic">Classic view <span aria-hidden>→</span></a>
+        </div>
+      </footer>
     </div>
   );
 }

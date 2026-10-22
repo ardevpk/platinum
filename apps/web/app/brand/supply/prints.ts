@@ -2,10 +2,11 @@
 // drawn here as line art on a transparent canvas, so the photo mockup, the
 // flat artwork on the product page and the downloadable print file are one
 // picture at three sizes. Ink is platinum white on dark cotton, with the
-// brand violet used sparingly; numbers are set in Doto, labels in JetBrains
-// Mono, and the name is always the drawn wordmark (drawWordmark).
+// brand violet used sparingly; numbers are set in Doto, labels in IBM Plex
+// Mono, text in Geist, and the name is always the drawn wordmark.
 
 import { drawWordmark, rgba, rng } from '../_kit/gen';
+import { DEV_ASSETS, devBack, devPoster, loadAssets } from './dev-print';
 
 export type Fonts = { mono: string; doto: string; sans: string };
 
@@ -17,9 +18,9 @@ export function readFonts(): Fonts {
     return x ? `${x}, ${fb}` : fb;
   };
   return {
-    mono: v('--font-jetbrains', "'JetBrains Mono', ui-monospace, monospace"),
+    mono: v('--font-plex-mono', "'IBM Plex Mono', ui-monospace, monospace"),
     doto: v('--font-doto', 'ui-monospace, monospace'),
-    sans: v('--font-inter', 'Inter, Helvetica, sans-serif'),
+    sans: v('--font-geist', 'Geist, Helvetica, sans-serif'),
   };
 }
 
@@ -690,9 +691,13 @@ function stickerSheet(ctx: C, W: number, H: number, F: Fonts) {
 
 export type PrintKey =
   | 'pcu-blueprint' | 'chest-mark' | 'laptop-stickers' | 'log-page' | 'patch-back' | 'patch-chest' | 'scale-back'
-  | 'swarm-back' | 'cap-front' | 'cap-side' | 'notebook-cover' | 'sticker-sheet';
+  | 'swarm-back' | 'cap-front' | 'cap-side' | 'notebook-cover' | 'sticker-sheet' | 'dev-back' | 'dev-poster';
 
-export const PRINTS: Record<PrintKey, { w: number; h: number; draw: (ctx: C, W: number, H: number, F: Fonts) => void }> = {
+type PrintSpec = { w: number; h: number; draw: (ctx: C, W: number, H: number, F: Fonts) => void; assets?: string[] };
+
+export const PRINTS: Record<PrintKey, PrintSpec> = {
+  'dev-back': { w: 1000, h: 1130, draw: devBack, assets: DEV_ASSETS },
+  'dev-poster': { w: 1000, h: 1414, draw: devPoster, assets: DEV_ASSETS },
   'pcu-blueprint': { w: 1000, h: 1250, draw: pcuBlueprint },
   'laptop-stickers': { w: 1000, h: 1000, draw: laptopStickers },
   'log-page': { w: 1000, h: 760, draw: logPage },
@@ -719,14 +724,20 @@ export function renderPrint(key: PrintKey, scale = 1) {
   return c;
 }
 
+/** Fonts loaded and the print's image tiles decoded: renderPrint can run. */
+function ready(key: PrintKey) {
+  return Promise.all([document.fonts.ready, loadAssets(PRINTS[key].assets ?? [])]);
+}
+
 const cache = new Map<string, Promise<HTMLCanvasElement>>();
-/** The print at mockup resolution, once fonts are ready. Cached per key. */
+/** The print at mockup resolution, once fonts and tiles are ready. Cached per key. */
 export function printCanvas(key: PrintKey, scale = 2): Promise<HTMLCanvasElement> {
   const id = `${key}@${scale}`;
   let hit = cache.get(id);
   if (!hit) {
-    hit = document.fonts.ready.then(() => renderPrint(key, scale));
+    hit = ready(key).then(() => renderPrint(key, scale));
     cache.set(id, hit);
+    hit.catch(() => cache.delete(id));
   }
   return hit;
 }
@@ -738,7 +749,7 @@ export function printUrl(key: PrintKey, scale = 1): Promise<string> {
 }
 
 export function downloadPrint(key: PrintKey, scale: number, name: string) {
-  document.fonts.ready.then(() => {
+  ready(key).then(() => {
     renderPrint(key, scale).toBlob((b) => {
       if (!b) return;
       const a = document.createElement('a');
