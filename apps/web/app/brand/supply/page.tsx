@@ -2,54 +2,41 @@ import Link from 'next/link';
 import { PRODUCTS, usd } from './products';
 import { ProductImage } from './mockups';
 
-const [FEATURE, ...REST] = PRODUCTS;
+// The shop: one quiet line naming the drop, then every product on the same
+// studio sweep, four across, name and price beneath — nothing else.
 
 export default function SupplyPage() {
-  const tileOf = (p: (typeof PRODUCTS)[number]) => p.tile ?? p.views[0].id;
   return (
-    <main>
-      <section className="sp-intro">
-        <div className="hud">Drop 002 · Sandbox Program</div>
-        <h1 className="h-mono" style={{ fontSize: 'clamp(30px, 3.6vw, 46px)', margin: '14px 0 12px', maxWidth: 760 }}>
-          Every agent gets its own computer. <span style={{ color: 'var(--mute)' }}>Every crew gets the shirt.</span>
-        </h1>
-        <p className="lede" style={{ margin: 0 }}>Garments and objects from the Sandbox Program: the homepage as a grid, the compute unit, the launch, the scale, the swarm. Printed and stitched from art drawn in code.</p>
-      </section>
-
-      <Link href={`/brand/supply/${FEATURE.slug}`} className="sp-feature">
-        <div className="sp-feature-img">
-          <ProductImage slug={FEATURE.slug} viewId={tileOf(FEATURE)} priority />
-          <span className="sp-badge">New · Obj. 01</span>
-        </div>
-        <div className="sp-feature-copy">
-          <div className="hud">Featured</div>
-          <div className="sp-feature-name">{FEATURE.name}</div>
-          <p className="sp-feature-blurb">{FEATURE.blurb}</p>
-          <div className="sp-feature-meta">
-            <span className="mono">{usd(FEATURE.price)}</span>
-            <span className="cta-quiet">View the tee <span aria-hidden>→</span></span>
-          </div>
-          {FEATURE.credit && <p className="meta sp-credit">{FEATURE.credit}</p>}
-        </div>
-      </Link>
-
-      <div className="sp-grid">
-        {REST.map((p, i) => (
-          <Link key={p.slug} href={`/brand/supply/${p.slug}`} className="sp-card">
-            <div className="sp-tile">
-              <ProductImage slug={p.slug} viewId={tileOf(p)} priority={i < 3} />
-              <span className="sp-badge">Obj. {String(i + 2).padStart(2, '0')}</span>
+    <main className="sh">
+      <p className="sh-drop">Drop 002 — Sandbox Program</p>
+      <div className="sh-grid">
+        {PRODUCTS.map((p, i) => (
+          <Link key={p.slug} href={`/brand/supply/${p.slug}`} className="sh-card">
+            <div className="sh-tile">
+              <ProductImage slug={p.slug} viewId={p.tile ?? p.views[0].id} priority={i < 4} />
+              {i === 0 && <span className="sh-new">New</span>}
             </div>
-            <div className="sp-card-meta">
-              <span className="sp-card-name">
-                {p.line && <span className="sp-light" style={{ background: p.line.light }} title={p.line.name} />}
-                {p.name}
-              </span>
-              <span className="sp-card-price">{usd(p.price)}</span>
-            </div>
+            <div className="sh-name">{p.name}</div>
+            <div className="sh-price">{usd(p.price)}</div>
           </Link>
         ))}
       </div>
+      <style>{SHOP_CSS}</style>
     </main>
   );
 }
+
+const SHOP_CSS = `
+.bb .sh { padding: 12px clamp(16px, 4vw, 56px) 0; }
+.bb .sh-drop { margin: 28px 0 56px; text-align: center; font: 400 12px var(--mono); letter-spacing: .08em; color: var(--mute); }
+.bb .sh-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 56px 28px; max-width: 1440px; margin: 0 auto; }
+@media (max-width: 1100px) { .bb .sh-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 760px) { .bb .sh-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 36px 14px; } .bb .sh-drop { margin: 12px 0 32px; } }
+.bb .sh-card { display: block; text-align: center; }
+.bb .sh-tile { position: relative; aspect-ratio: 1 / 1; overflow: hidden; background: #e2e2df; }
+.bb .sh-tile > div:first-child { transition: transform .7s cubic-bezier(.2,.7,.2,1); }
+.bb .sh-card:hover .sh-tile > div:first-child { transform: scale(1.025); }
+.bb .sh-new { position: absolute; top: 12px; left: 12px; padding: 3px 7px; background: #0d0d0e; color: #f7f7f5; font: 400 10px var(--mono); letter-spacing: .08em; }
+.bb .sh-name { margin-top: 16px; font: 400 13px var(--mono); letter-spacing: .02em; color: var(--fg); }
+.bb .sh-price { margin-top: 6px; font: 400 12px var(--mono); color: var(--mute); }
+`;

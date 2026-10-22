@@ -14,14 +14,14 @@ function File({ k }: { k: PrintKey }) {
   const p = PRINTS[k];
   const scale = Math.round((3600 / Math.max(p.w, p.h)) * 10) / 10 || 3;
   return (
-    <figure style={{ margin: 0, borderRight: '1px solid var(--hair)', borderBottom: '1px solid var(--hair)' }}>
-      <div style={{ background: LIGHT.includes(k) ? '#e9e9e6' : '#1b1b1f', aspectRatio: '4 / 5', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '8%' }}>
+    <figure className="pf-card">
+      <div className="pf-tile" style={{ background: LIGHT.includes(k) ? '#e6e6e3' : '#1b1b1f' }}>
         {/* eslint-disable-next-line @next/next/no-img-element */}
-        {url && <img src={url} alt={k} style={{ maxWidth: '100%', maxHeight: '100%' }} />}
+        {url && <img src={url} alt={`${k} print file`} />}
       </div>
-      <figcaption style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, padding: '12px 16px' }}>
-        <span className="mono" style={{ fontSize: 12, color: 'var(--paper)' }}>{k}.png</span>
-        <button className="btn btn-line" onClick={() => downloadPrint(k, scale, `platinum-${k}.png`)}>
+      <figcaption className="pf-cap">
+        <span>{k}.png</span>
+        <button onClick={() => downloadPrint(k, scale, `platinum-${k}.png`)}>
           {Math.round(p.w * scale)} × {Math.round(p.h * scale)} ↓
         </button>
       </figcaption>
@@ -31,14 +31,26 @@ function File({ k }: { k: PrintKey }) {
 
 export default function PrintFiles() {
   return (
-    <main>
-      <section style={{ padding: '44px 24px 32px', borderBottom: '1px solid var(--hair)' }}>
-        <div className="hud">Print files · Drop 002</div>
-        <h1 className="h-mono" style={{ fontSize: 'clamp(26px, 3vw, 38px)', margin: '14px 0 0' }}>Production art, flat.</h1>
-      </section>
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 280px), 1fr))', borderLeft: '1px solid var(--hair)' }}>
+    <main className="pf">
+      <p className="pf-kicker">Print files — Drop 002</p>
+      <h1 className="pf-title">Production art, flat.</h1>
+      <p className="pf-lede">Every print in the drop at production resolution, on its garment colour.</p>
+      <div className="pf-grid">
         {(Object.keys(PRINTS) as PrintKey[]).map((k) => <File key={k} k={k} />)}
       </div>
+      <style>{`
+        .bb .pf { max-width: 1440px; margin: 0 auto; padding: 12px clamp(16px, 4vw, 56px) 0; }
+        .bb .pf-kicker { margin: 28px 0 0; text-align: center; font: 400 12px var(--mono); letter-spacing: .08em; color: var(--mute); }
+        .bb .pf-title { margin: 14px 0 0; text-align: center; font: 400 clamp(26px, 3vw, 38px)/1.1 var(--display); letter-spacing: -0.03em; color: #111; }
+        .bb .pf-lede { margin: 12px auto 56px; text-align: center; font: 400 15px var(--sans); color: var(--dim); }
+        .bb .pf-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr)); gap: 40px 28px; }
+        .bb .pf-card { margin: 0; }
+        .bb .pf-tile { aspect-ratio: 4 / 5; display: flex; align-items: center; justify-content: center; padding: 9%; }
+        .bb .pf-tile img { max-width: 100%; max-height: 100%; }
+        .bb .pf-cap { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding-top: 14px; font: 400 12px var(--mono); color: var(--fg); }
+        .bb .pf-cap button { height: 30px; padding: 0 10px; background: transparent; border: 1px solid var(--hair-2); font: 400 11px var(--mono); color: var(--fg); cursor: pointer; white-space: nowrap; }
+        .bb .pf-cap button:hover { border-color: #1a1a1a; }
+      `}</style>
     </main>
   );
 }

@@ -541,8 +541,8 @@ function swarmBack(ctx: C, W: number, _H: number, F: Fonts) {
       ctx.beginPath(); ctx.arc(cx, cy, R, 0, Math.PI * 2); ctx.stroke();
     }
   }
-  text(ctx, '10,000', 500 * u, 1030 * u, { font: `800 ${120 * u}px ${F.doto}`, color: WHITE, align: 'center', ls: 2 * u });
-  text(ctx, 'SANDBOXES, NONE TOUCHING.', 500 * u, 1100 * u, { font: `500 ${26 * u}px ${F.mono}`, color: WHITE, align: 'center', ls: 6 * u });
+  text(ctx, '100,000', 500 * u, 1030 * u, { font: `800 ${108 * u}px ${F.doto}`, color: WHITE, align: 'center', ls: 2 * u });
+  text(ctx, 'AGENTS. ONE FILESYSTEM.', 500 * u, 1100 * u, { font: `500 ${26 * u}px ${F.mono}`, color: WHITE, align: 'center', ls: 6 * u });
   drawWordmark(ctx, 500 * u - (1132 * 22 * u / 100) / 2, 1160 * u, 22 * u, rgba(WHITE, 0.75));
 }
 
