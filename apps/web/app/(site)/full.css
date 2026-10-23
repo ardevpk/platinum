@@ -287,7 +287,8 @@
 /* ── conversion pass (2026-10-24): larger CTAs, proof row, FAQ, mobile bar ── */
 .pt-site .ps-btn-g, .pt-site .ps-btn-s { height: 36px; padding: 0 16px; font-size: 12px; }
 .pt-site .ps-btn { height: 42px; padding: 0 18px; font-size: 12px; letter-spacing: .1em; gap: 10px; }
-.pt-site .ps-btn.ps-btn-lg { height: 50px; padding: 0 26px; font-size: 14px; letter-spacing: .09em; }
+.pt-site .ps-btn.ps-btn-lg { height: 46px; padding: 0 22px; font-size: 13px; letter-spacing: .09em; }
+.pt-site .ps-btn.ps-btn-md { height: 40px; padding: 0 16px; font-size: 12px; letter-spacing: .08em; }
 .pt-site .ps-menu-foot .ps-menu-cta { height: 40px; padding: 0 16px; }
 .fl .fl-actions { gap: 10px; }
 .pt-site .fl-cta-note { margin: 16px 0 0; font-family: var(--font-mono); font-size: 12px; letter-spacing: .06em; color: var(--pt-400); }
@@ -323,6 +324,6 @@
   .pt-site .fl-mbar .ps-btn { width: 100%; justify-content: center; }
   .pt-site .fl-mbar { transform: translateY(110%); transition: transform .25s ease; }
   .pt-site .fl-mbar[data-on='1'] { transform: none; }
-  .pt-site .ps-btn.ps-btn-lg { height: 48px; padding: 0 20px; font-size: 13px; }
+  .pt-site .ps-btn.ps-btn-lg { height: 46px; padding: 0 18px; font-size: 13px; }
   .tw { bottom: 84px !important; }
 }

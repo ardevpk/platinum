@@ -99,7 +99,7 @@ function Rows({ rows, ix, light }: { rows: { k: string; v: string; c?: string }[
 function SectionCta({ label, docs }: { label: string; docs: string }) {
   return (
     <div className="fl-sec-cta">
-      <a href="/dashboard#signup" className="ps-btn ps-btn-lg">{label} <span aria-hidden>›</span></a>
+      <a href="/dashboard#signup" className="ps-btn ps-btn-md">{label} <span aria-hidden>›</span></a>
       <a href={docs} className="fl-doclink">Read the docs <span aria-hidden>→</span></a>
     </div>
   );
@@ -324,7 +324,7 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
           <p className="pt-lede">Pick a size and a fleet. Every provider at its published rates.</p>
           <FleetPricing />
           <div className="fl-sec-cta">
-            <a href="/dashboard#signup" className="ps-btn ps-btn-lg">Start building <span aria-hidden>›</span></a>
+            <a href="/dashboard#signup" className="ps-btn ps-btn-md">Start building <span aria-hidden>›</span></a>
             <span className="fl-cta-note">Billed by the second.</span>
           </div>
         </div>
