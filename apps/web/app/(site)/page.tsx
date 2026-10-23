@@ -23,6 +23,7 @@ import { ContactButton, ContactDialog } from './_parts/contact';
 import { MODELS, product } from './_parts/products';
 import './site.css';
 import './full.css';
+import MobileBar from './_parts/mobile-bar';
 
 export const metadata: Metadata = {
   title: { absolute: 'Platinum: the AI agent cloud' },
@@ -94,6 +95,34 @@ function Rows({ rows, ix, light }: { rows: { k: string; v: string; c?: string }[
   );
 }
 
+/** The one call to action that closes each product section: a primary button and a quiet docs link. */
+function SectionCta({ label, docs }: { label: string; docs: string }) {
+  return (
+    <div className="fl-sec-cta">
+      <a href="/dashboard#signup" className="ps-btn ps-btn-lg">{label} <span aria-hidden>›</span></a>
+      <a href={docs} className="fl-doclink">Read the docs <span aria-hidden>→</span></a>
+    </div>
+  );
+}
+
+/** Why Platinum, in four true lines (pricing claim: _parts/fleet-pricing.tsx; billing: docs/billing.md). */
+const PROOF = [
+  { k: 'Cheaper', v: 'Than every cloud we compare, at every listed size.' },
+  { k: 'Per second', v: 'vCPU and memory metered by the second. Stop, and compute stops.' },
+  { k: 'A computer per agent', v: 'Its own kernel, disk and network.' },
+  { k: 'One filesystem', v: 'Mount one volume into every sandbox.' },
+];
+
+/** Answers from docs/billing.md, docs/inference.md and docs/volumes.md. */
+const FAQ = [
+  { q: 'What is a sandbox?', a: 'A full Linux computer for one agent, with its own kernel, disk and network. Start it, stop it, snapshot it and fork it from the CLI, the SDKs or the API.' },
+  { q: 'How does billing work?', a: 'Prepaid credits. Running sandboxes are metered per vCPU-second and GiB-second of memory; compute charges stop when a sandbox stops. Set spend limits per organization or member.' },
+  { q: 'Do you keep my prompts?', a: 'No. Inference has zero data retention: prompts and outputs are never stored or used for training.' },
+  { q: 'Which agents can I run?', a: 'Any. A sandbox is a full computer, so Codex, Claude Code, OpenCode or your own harness run as they do on your machine.' },
+  { q: 'Can sandboxes share files?', a: 'Yes. Mount one volume into any number of sandboxes. It stays in sync on its own, or you commit and pull, and every version stays in history.' },
+  { q: 'What models are available?', a: 'DeepSeek V4.1 Flash and GLM 5.3 Flash, through one OpenAI-compatible API, at one fixed price per model.' },
+];
+
 /** A product banner: name and one line over the product's single plate. */
 function Banner({ id, title, dim, lede, art, light, children }: {
   id: string; title: string; dim: string; lede: string; art: 'sandboxes' | 'volumes' | 'inference'; light: string; children?: React.ReactNode;
@@ -104,17 +133,14 @@ function Banner({ id, title, dim, lede, art, light, children }: {
       <div className="fl-banner-txt">
         <h2 className="ps-h2">{title} <span className="dim">{dim}</span></h2>
         <p className="pt-lede">{lede}</p>
-        <div className="fl-actions">
-          <a href={`/docs/${art}`} className="ps-btn ps-btn-q">Read the docs <span aria-hidden>→</span></a>
-          {children}
-        </div>
+        {children}
       </div>
       <span className="fl-banner-ix" aria-hidden>{id}</span>
     </div>
   );
 }
 
-// Structured data: who Platinum is and what it sells (no FAQ: the page has none).
+// Structured data: who Platinum is, what it sells, and the FAQ.
 const JSON_LD = {
   '@context': 'https://schema.org',
   '@graph': [
@@ -132,6 +158,10 @@ const JSON_LD = {
         description: '$0.0324 per vCPU-hour + $0.0108 per GB RAM-hour, billed per second.',
       },
       provider: { '@id': `${SITE_ORIGIN}/#org` },
+    },
+    {
+      '@type': 'FAQPage', '@id': `${SITE_ORIGIN}/#faq`,
+      mainEntity: FAQ.map((f) => ({ '@type': 'Question', name: f.q, acceptedAnswer: { '@type': 'Answer', text: f.a } })),
     },
   ],
 };
@@ -154,6 +184,15 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
 
       {/* ── HERO ──────────────────────────────────────────────────────── */}
       <Hero v={hero} codeHtml={codeHtml} />
+
+      {/* ── WHY ───────────────────────────────────────────────────────── */}
+      <section className="fl-proof" aria-label="Why Platinum">
+        <div className="fl-wrap">
+          <ul className="fl-proof-row">
+            {PROOF.map((p) => <li key={p.k}><span className="k">{p.k}</span><span className="v">{p.v}</span></li>)}
+          </ul>
+        </div>
+      </section>
 
       {/* ── PRODUCTS ──────────────────────────────────────────────────── */}
       <section id="products" className="fl-sec">
@@ -191,6 +230,7 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
               </pre>
             </div>
           </div>
+          <SectionCta label="Start a sandbox" docs="/docs/sandboxes" />
         </div>
       </section>
 
@@ -201,6 +241,7 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
           <Banner id={VOL.ix} title="Volumes." dim="One filesystem for every agent." art="volumes" light={VOL.light}
             lede="Mount one volume into every sandbox. Every agent sees the same files." />
           <Rows rows={VOLUME} ix="2" light={VOL.light} />
+          <SectionCta label="Create a volume" docs="/docs/volumes" />
         </div>
       </section>
 
@@ -254,6 +295,7 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
               <Rows rows={INFERENCE} ix="3" light={INF.light} />
             </div>
           </div>
+          <SectionCta label="Get an API key" docs="/docs/inference" />
         </div>
       </section>
 
@@ -281,6 +323,10 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
           <h2 className="ps-h2">Competitive pricing. <span className="dim">Cheaper than every cloud we compare.</span></h2>
           <p className="pt-lede">Pick a size and a fleet. Every provider at its published rates.</p>
           <FleetPricing />
+          <div className="fl-sec-cta">
+            <a href="/dashboard#signup" className="ps-btn ps-btn-lg">Start building <span aria-hidden>›</span></a>
+            <span className="fl-cta-note">Billed by the second.</span>
+          </div>
         </div>
       </section>
 
@@ -301,19 +347,37 @@ export default async function HomeConcept({ searchParams }: { searchParams: Prom
         </div>
       </section>
 
+      {/* ── FAQ ───────────────────────────────────────────────────────── */}
+      <section id="faq" className="fl-sec">
+        <div className="fl-wrap">
+          <Band name="FAQ" />
+          <h2 className="ps-h2">Questions.</h2>
+          <div className="fl-faq">
+            {FAQ.map((f) => (
+              <details key={f.q}>
+                <summary>{f.q}<span aria-hidden>+</span></summary>
+                <p>{f.a}</p>
+              </details>
+            ))}
+          </div>
+        </div>
+      </section>
+
       {/* ── CTA + FOOTER ──────────────────────────────────────────────── */}
       <section id="start" className="fl-sec fl-cta">
         <div className="fl-wrap">
-          <h2 className="ps-h2 fl-cta-h">Start building. <span className="dim">Billed by the second.</span></h2>
+          <h2 className="ps-h2 fl-cta-h">Give every agent a computer.</h2>
           <div className="fl-actions">
-            <a href="/dashboard#signup" className="ps-btn">Start building <span aria-hidden>›</span></a>
-            <ContactButton className="ps-btn ps-btn-q">Talk to us</ContactButton>
+            <a href="/dashboard#signup" className="ps-btn ps-btn-lg">Start building <span aria-hidden>›</span></a>
+            <ContactButton className="ps-btn ps-btn-q ps-btn-lg">Talk to us</ContactButton>
           </div>
+          <p className="fl-cta-note">Billed by the second. Stop a sandbox and compute billing stops.</p>
         </div>
       </section>
       <SiteFooter base="" />
       </div>
       <RevealFooter base={false} />
+      <MobileBar />
       <ContactDialog />
     </div>
   );

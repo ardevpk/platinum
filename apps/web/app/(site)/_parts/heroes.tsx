@@ -25,9 +25,10 @@ function Copy() {
       <h1 className="ps-h1 fl-h1 ha-h1">{H1_A}</h1>
       <p className="pt-lede fl-hero-lede ha-lede">{LEDE_A}</p>
       <div className="fl-actions">
-        <a href="/dashboard#signup" className="ps-btn">Start building <span aria-hidden>›</span></a>
-        <ContactButton className="ps-btn ps-btn-q">Talk to us</ContactButton>
+        <a href="/dashboard#signup" className="ps-btn ps-btn-lg">Start building <span aria-hidden>›</span></a>
+        <ContactButton className="ps-btn ps-btn-q ps-btn-lg">Talk to us</ContactButton>
       </div>
+      <p className="fl-cta-note">Billed by the second · Stop any time · Spend limits built in</p>
       <InstallLine />
     </div>
   );
