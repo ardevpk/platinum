@@ -70,10 +70,14 @@ export default function ProductView({ slug }: { slug: string }) {
           ))}
         </dl>
 
-        <button className="pv-dl" onClick={() => downloadPrint(p.printFile.key, p.printFile.scale, `platinum-${p.slug}-print.png`)}>
-          Download print file ↓
-        </button>
-        <div className="pv-note">{p.printFile.label}</div>
+        {[p.printFile, ...(p.extraFiles ?? [])].map((f, i) => (
+          <div key={f.key} style={{ marginTop: i ? 12 : 0 }}>
+            <button className="pv-dl" onClick={() => downloadPrint(f.key, f.scale, `platinum-${p.slug}-${f.key}.png`)}>
+              {p.extraFiles ? `Download ${f.label.split(',')[0].toLowerCase()} ↓` : 'Download print file ↓'}
+            </button>
+            <div className="pv-note">{f.label}</div>
+          </div>
+        ))}
         {p.credit && <p className="pv-note" style={{ marginTop: 18 }}>{p.credit}.</p>}
       </div>
       <style>{PV_CSS}</style>

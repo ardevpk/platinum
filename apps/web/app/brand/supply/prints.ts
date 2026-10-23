@@ -9,7 +9,7 @@ import { rgba, rng } from '../_kit/gen';
 import { markPathAt } from '../_kit/wordmark-geometry.mjs';
 import { SYNC_CAP, SYNC_PATH, SYNC_WIDTH } from '../_kit/syncopate-wordmark.mjs';
 import { GLYPHS, SPACE } from './syncopate-glyphs';
-import { DEV_ASSETS, devBack, devPoster, loadAssets } from './dev-print';
+import { DEV_ASSETS, devBack, devPoster, loadAssets, devZipBack, plainChest } from './dev-print';
 
 export type Fonts = { mono: string; doto: string; sans: string };
 
@@ -100,11 +100,11 @@ function corners(ctx: C, x: number, y: number, w: number, h: number, L: number, 
   }
 }
 
-/** The face-centred mark: solid square with a 1/6 knockout (kept transparent). */
+/** The mark: the plain filled square. */
 export function mark(ctx: C, x: number, y: number, s: number, fg: string) {
   ctx.save();
   ctx.fillStyle = fg;
-  ctx.fill(new Path2D(`M${x} ${y}h${s}v${s}h${-s}Z M${x + s * 5 / 12} ${y + s * 5 / 12}v${s / 6}h${s / 6}v${-s / 6}Z`), 'evenodd');
+  ctx.fillRect(x, y, s, s);
   ctx.restore();
 }
 
@@ -421,7 +421,7 @@ function pcuBlueprint(ctx: C, W: number, _H: number, F: Fonts) {
 
 function chestMark(ctx: C, W: number) {
   const u = W / 400;
-  mark(ctx, 150 * u, 50 * u, 100 * u, WHITE);
+  mark(ctx, 150 * u, 50 * u, 100 * u, '#ffffff');
 }
 
 // ── 2. Sandbox Program Patch Tee ──────────────────────────────────────────
@@ -782,7 +782,7 @@ function stickerSheet(ctx: C, W: number, H: number, F: Fonts) {
 export type PrintKey =
   | 'pcu-blueprint' | 'chest-mark' | 'laptop-stickers' | 'patch-back' | 'patch-chest' | 'scale-back'
   | 'swarm-back' | 'cap-front' | 'sticker-sheet' | 'dev-back' | 'dev-poster'
-  | 'cloud-back' | 'lockup-chest' | 'reveal-back';
+  | 'cloud-back' | 'lockup-chest' | 'reveal-back' | 'dev-zip-back' | 'plain-chest';
 
 type PrintSpec = { w: number; h: number; draw: (ctx: C, W: number, H: number, F: Fonts) => void; assets?: string[] };
 
@@ -801,6 +801,8 @@ export const PRINTS: Record<PrintKey, PrintSpec> = {
   'cloud-back': { w: 1000, h: 1250, draw: cloudBack },
   'lockup-chest': { w: 400, h: 120, draw: (c, W) => lockupChest(c, W) },
   'reveal-back': { w: 1000, h: 560, draw: revealBack },
+  'dev-zip-back': { w: 1000, h: 1120, draw: devZipBack, assets: DEV_ASSETS },
+  'plain-chest': { w: 400, h: 400, draw: (c, W) => plainChest(c, W) },
 };
 
 export function printSize(key: PrintKey) { return PRINTS[key]; }

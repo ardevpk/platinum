@@ -7,6 +7,7 @@
 
 import type { Blank, Placement } from './mockup-engine';
 import type { PrintKey } from './prints';
+import { DROP_003 } from './drop-003-products';
 
 export type Kind = 'tee' | 'hoodie' | 'cap' | 'stickers' | 'poster';
 
@@ -27,6 +28,8 @@ export type Product = {
   description: string[];
   specs: [string, string][];
   printFile: { key: PrintKey; scale: number; label: string };
+  /** more print files, offered after printFile */
+  extraFiles?: { key: PrintKey; scale: number; label: string }[];
   /** the view the grid tile shows (default: the first) */
   tile?: string;
   /** the product line it belongs to, with that line's light */
@@ -49,6 +52,8 @@ const TEE_FRONT = { src: `${B}/tee-front-studio.jpg`, w: 1500, h: 1488 };
 const HOODIE = { src: `${B}/hoodie-front-studio.jpg`, w: 1100, h: 1467 };
 /** Derived from the CC0 front blank: hood opening and pocket filled with fleece (see LICENSES.md). */
 const HOODIE_BACK = { src: `${B}/hoodie-back-studio.jpg`, w: 1100, h: 1467 };
+/** Full-zip front, built from both CC0 blanks by scripts/make-zip-hoodie.py (see LICENSES.md). */
+const HOODIE_ZIP = { src: `${B}/hoodie-zip-front-studio.jpg`, w: 1100, h: 1467 };
 const CAP = { src: `${B}/cap.jpg`, w: 1400, h: 1400 };
 const LAPTOP = { src: `${B}/laptop.jpg`, w: 2000, h: 1333 };
 
@@ -64,6 +69,37 @@ export const SOLD_OUT = true;
 const lockupChest: Placement = { print: 'lockup-chest', mode: 'ink', quad: rect(770, 352, 300, 90) };
 
 export const PRODUCTS: Product[] = [
+  {
+    slug: 'platinum-dev-zip-hoodie',
+    name: 'Platinum Dev Zip Hoodie',
+    price: 128,
+    kind: 'hoodie',
+    colorway: 'Washed Black',
+    sizes: APPAREL,
+    views: [
+      { id: 'back', label: 'Back', photo: { ...HOODIE_BACK, placements: [{ print: 'dev-zip-back', mode: 'ink', quad: rect(300, 548, 500, 560) }] } },
+      { id: 'front', label: 'Front', photo: { ...HOODIE_ZIP, placements: [{ print: 'plain-chest', mode: 'ink', quad: rect(641, 593, 74, 74), solid: 0.8 }] } },
+      { id: 'detail', label: 'Chest', detail: { of: 'front', cx: 0.58, cy: 0.44, zoom: 2.6 } },
+      { id: 'print', label: 'Back print', flat: 'dev-zip-back', bg: '#1b1b1d' },
+      { id: 'chest', label: 'Front print', flat: 'plain-chest', bg: '#1b1b1d' },
+    ],
+    blurb: 'The square on the chest. The whole grid on the back.',
+    description: [
+      'A full-zip in heavyweight washed fleece. One plain square on the left chest, nothing else on the front.',
+      'Across the back, the Platinum Dev grid: the compute unit, the molecules, the quarks, a cube on the violet grain, and PLATINUM DEV in Unbounded, with pt init underneath.',
+    ],
+    specs: [
+      ['Body', '450 gsm brushed-back fleece, 100% cotton'],
+      ['Wash', 'Garment-dyed, stone-washed black'],
+      ['Closure', 'Full-length metal zip, split kangaroo pockets'],
+      ['Back', 'Direct-to-garment, full colour, 12 × 13.4 in'],
+      ['Front', 'Plain square, 3.5 in, screen printed'],
+      ['Fit', 'Boxy, dropped shoulder'],
+    ],
+    printFile: { key: 'dev-zip-back', scale: 3.6, label: 'Back print, PNG 3600 × 4032' },
+    extraFiles: [{ key: 'plain-chest', scale: 3, label: 'Front print, PNG 1200 × 1200' }],
+    credit: 'Original grid by the Platinum team, redrawn for print',
+  },
   {
     slug: 'ai-agent-cloud-tee',
     name: 'The AI Agent Cloud Tee',
@@ -133,7 +169,7 @@ export const PRODUCTS: Product[] = [
     ],
     blurb: 'The homepage, as a grid. pt init on the back.',
     description: [
-      'Fourteen tiles from the scroll on platinum.dev: the compute unit, its orbit, the molecules, the atom, the quarks, the plume of the ion engine, a stone with Pt on it and a terminal that only says localhost.',
+      'Fourteen tiles from the scroll on platinum.dev: the compute unit, its orbit, the molecules, the atom, the quarks, the plume of the ion engine, a stone with Pt on it and a cube on the violet grain.',
       'PLATINUM DEV is lettered in the wordmark’s own construction. Printed full colour across the back; the drawn lockup sits small on the chest.',
     ],
     specs: [
@@ -348,6 +384,8 @@ export const PRODUCTS: Product[] = [
     printFile: { key: 'sticker-sheet', scale: 3, label: 'Sheet, PNG 3000 × 3300' },
     tile: 'sheet',
   },
+  // Drop 003 (drop-003-products.ts)
+  ...DROP_003,
 ];
 
 export function bySlug(slug: string) {

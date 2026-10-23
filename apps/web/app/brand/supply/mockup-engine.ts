@@ -29,6 +29,9 @@ export type Placement = {
   displace?: number;
   /** keep the print off pixels that aren't the surface (e.g. a pencil on paper) */
   surface?: (r: number, g: number, b: number) => number;
+  /** 0–1: how much of the cloth's grain and wash the ink ignores. A small solid
+   *  mark printed in plastisol sits on top of the fibres; default 0. */
+  solid?: number;
 };
 
 export type Blank = { src: string; w: number; h: number; placements: Placement[] };
@@ -194,10 +197,12 @@ async function place(base: CanvasRenderingContext2D, lum: Lum, pl: Placement) {
     const grain = (lum.L[gi] - lum.Lb[gi]) / med; // cotton texture, ≈ ±0.1
     let alpha = a / 255, k: number;
     switch (pl.mode) {
-      case 'ink':
-        k = clamp(0.58 + 0.42 * s, 0.4, 1.2);
-        alpha *= clamp(0.93 + grain * 0.9, 0.55, 1);
+      case 'ink': {
+        const so = pl.solid ?? 0;
+        k = clamp(0.58 + 0.42 * (s + (1 - s) * so * 0.75), 0.4, 1.2);
+        alpha *= clamp(0.93 + grain * 0.9 * (1 - so), 0.55, 1);
         break;
+      }
       case 'embroidery':
         k = clamp(0.5 + 0.55 * s, 0.38, 1.25);
         break;

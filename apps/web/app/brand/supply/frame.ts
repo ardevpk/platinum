@@ -21,8 +21,14 @@
 const SUBJECT: Record<string, { box: [number, number, number, number]; w?: number }> = {
   'tee-back-studio.jpg': { box: [50, 63, 1413, 1441] },
   'tee-front-studio.jpg': { box: [50, 63, 1413, 1441] },
+  // drop 003 colourways, recoloured from the black tee blanks (same geometry)
+  'tee-back-bone-studio.jpg': { box: [50, 63, 1413, 1441] },
+  'tee-front-bone-studio.jpg': { box: [50, 63, 1413, 1441] },
+  'tee-back-heather-studio.jpg': { box: [50, 63, 1413, 1441] },
+  'tee-front-heather-studio.jpg': { box: [50, 63, 1413, 1441] },
   'hoodie-front-studio.jpg': { box: [89, 120, 999, 1339] },
   'hoodie-back-studio.jpg': { box: [89, 120, 999, 1339] },
+  'hoodie-zip-front-studio.jpg': { box: [89, 120, 999, 1339] },
   'cap.jpg': { box: [0, 246, 1400, 1153], w: 1 },
 };
 

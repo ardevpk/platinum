@@ -12,18 +12,25 @@
 //   ├──────────┼──────────┼──────────┬──────────┤
 //   │ dither   │ >        │ Ж paper  │ Pt stone │
 //   ├──────────┴──────────┼──────────┼──────────┤
-//   │ compute unit, orbit │ plume    │ localhost│
+//   │ compute unit, orbit │ plume    │ cube     │
 //   └─────────────────────┴──────────┴──────────┘
 //   > pt init
 
 import { GENERATORS } from '../_kit/gen';
+import { UNB_CAP, UNB_DEV, UNB_PLATINUM } from './unbounded-glyphs';
 import { CUTS } from '../_kit/wordmark-geometry.mjs';
 import type { Fonts } from './prints';
 
 type C = CanvasRenderingContext2D;
 
 const T = '/brand/supply/tiles';
-export const DEV_ASSETS = ['contour', 'molecules', 'atom', 'quarks', 'plume', 'satellite', 'kortix', 'stone'].map((n) => `${T}/${n}.jpg`);
+export const DEV_ASSETS = ['contour', 'molecules', 'atom', 'quarks', 'plume', 'satellite', 'kortix', 'stone', 'cube'].map((n) => `${T}/${n}.jpg`);
+
+/** How the grid is drawn: v1 (the face-centred mark, the drawn lettering) or
+ *  the zip hoodie's (the plain filled square, PLATINUM DEV in Unbounded). */
+type Style = { plain: boolean; unbounded: boolean };
+const V1: Style = { plain: false, unbounded: false };
+const ZIP: Style = { plain: true, unbounded: true };
 
 // ── images, loaded once and read synchronously while drawing ─────────────
 
@@ -49,6 +56,8 @@ export function loadAssets(srcs: string[]): Promise<void> {
 }
 
 const tile = (n: string) => loaded.get(`${T}/${n}.jpg`);
+/** An image loaded by loadAssets, by src (drop-003.ts reads its photos here). */
+export const asset = (src: string) => loaded.get(src);
 
 /** Draw `im` cropped to cover the box, centred on (fx, fy) in 0–1. */
 function cover(ctx: C, im: HTMLImageElement | HTMLCanvasElement | undefined, x: number, y: number, w: number, h: number, fx = 0.5, fy = 0.5, zoom = 1) {
@@ -98,10 +107,10 @@ function wordWidth(word: string) {
 
 const INK = '#111114', PAPER = '#f4f4f2', VIOLET = '#8b7bff';
 
-function markAt(ctx: C, cx: number, cy: number, s: number, color: string) {
-  const x = cx - s / 2, y = cy - s / 2, k = s / 6, c = (s - k) / 2;
+/** The mark: the plain filled square (`plain` kept for existing callers). */
+function markAt(ctx: C, cx: number, cy: number, s: number, color: string, _plain = true) {
   ctx.fillStyle = color;
-  ctx.fill(new Path2D(`M${x} ${y}h${s}v${s}h${-s}Z M${x + c} ${y + c}v${k}h${k}v${-k}Z`), 'evenodd');
+  ctx.fillRect(cx - s / 2, cy - s / 2, s, s);
 }
 
 function label(ctx: C, s: string, x: number, y: number, size: number, color: string, F: Fonts, weight = 500, align: CanvasTextAlign = 'left', base: CanvasTextBaseline = 'alphabetic') {
@@ -117,9 +126,9 @@ function crosshair(ctx: C, cx: number, cy: number, r: number, color: string, lw:
   ctx.beginPath(); ctx.moveTo(cx - r, cy); ctx.lineTo(cx + r, cy); ctx.moveTo(cx, cy - r); ctx.lineTo(cx, cy + r); ctx.stroke();
 }
 
-function computeUnitTile(ctx: C, x: number, y: number, t: number, F: Fonts) {
+function computeUnitTile(ctx: C, x: number, y: number, t: number, F: Fonts, plain = false) {
   ctx.fillStyle = PAPER; ctx.fillRect(x, y, t, t);
-  markAt(ctx, x + t / 2, y + t * 0.44, t * 0.27, '#0b0b0d');
+  markAt(ctx, x + t / 2, y + t * 0.44, t * 0.27, '#0b0b0d', plain);
   label(ctx, 'COMPUTE UNIT', x + t / 2, y + t * 0.74, t * 0.056, '#0b0b0d', F, 500, 'center');
 }
 
@@ -147,6 +156,17 @@ function quarksTile(ctx: C, x: number, y: number, t: number) {
   ctx.globalAlpha = 0.28; ctx.fillStyle = '#000';
   for (let yy = 0; yy < t; yy += t / 90) ctx.fillRect(x, y + yy, t, t / 180);
   ctx.restore();
+}
+
+/** PLATINUM / DEV in outlined Unbounded Light, fitted to the tile's width. */
+function letteringUnbounded(ctx: C, x: number, y: number, w: number, t: number) {
+  ctx.fillStyle = INK; ctx.fillRect(x, y, w, t);
+  const pad = t * 0.12, k = (w - pad * 2) / UNB_PLATINUM.w, cap = UNB_CAP * k;
+  const gap = cap * 0.55, top = y + (t - (cap * 2 + gap)) / 2;
+  ctx.fillStyle = PAPER;
+  for (const [g, gy] of [[UNB_PLATINUM, top], [UNB_DEV, top + cap + gap]] as const) {
+    ctx.save(); ctx.translate(x + pad, gy); ctx.scale(k, k); ctx.fill(new Path2D(g.d)); ctx.restore();
+  }
 }
 
 function lettering(ctx: C, x: number, y: number, w: number, t: number) {
@@ -229,29 +249,30 @@ function darkStone() {
   return c;
 }
 
-function localhostTile(ctx: C, x: number, y: number, t: number, F: Fonts) {
-  ctx.fillStyle = PAPER; ctx.fillRect(x, y, t, t);
-  label(ctx, 'localhost', x + t * 0.06, y + t * 0.06, t * 0.07, '#0b0b0d', F, 700, 'left', 'top');
+/** The team's wireframe cube on the violet grain: one sandbox, drawn. */
+function cubeTile(ctx: C, x: number, y: number, t: number) {
+  cover(ctx, tile('cube'), x, y, t, t, 0.5, 0.5, 1.12);
 }
 
 /** The 4 × 4 grid, `size` wide, top-left at (x, y). Gutters stay transparent. */
-export function devGrid(ctx: C, x: number, y: number, size: number, F: Fonts) {
+export function devGrid(ctx: C, x: number, y: number, size: number, F: Fonts, st: Style = V1) {
   const g = size * 0.0025, t = (size - g * 3) / 4;
   const X = (c: number) => x + c * (t + g), Y = (r: number) => y + r * (t + g);
-  computeUnitTile(ctx, X(0), Y(0), t, F);
+  computeUnitTile(ctx, X(0), Y(0), t, F, st.plain);
   contourTile(ctx, X(1), Y(0), t);
   cover(ctx, tile('molecules'), X(2), Y(0), t, t, 0.5, 0.5, 1.05);
   gridTile(ctx, X(3), Y(0), t);
   cover(ctx, tile('atom'), X(0), Y(1), t, t, 0.5, 0.5, 1.35);
   quarksTile(ctx, X(1), Y(1), t);
-  lettering(ctx, X(2), Y(1), t * 2 + g, t);
+  if (st.unbounded) letteringUnbounded(ctx, X(2), Y(1), t * 2 + g, t);
+  else lettering(ctx, X(2), Y(1), t * 2 + g, t);
   ditherTile(ctx, X(0), Y(2), t);
   promptTile(ctx, X(1), Y(2), t, F);
   kortixTile(ctx, X(2), Y(2), t);
   stoneTile(ctx, X(3), Y(2), t, F);
   cover(ctx, tile('satellite'), X(0), Y(3), t * 2 + g, t, 0.5, 0.52, 1.05);
   cover(ctx, tile('plume'), X(2), Y(3), t, t, 0.45, 0.6, 1.1);
-  localhostTile(ctx, X(3), Y(3), t, F);
+  cubeTile(ctx, X(3), Y(3), t);
   return t;
 }
 
@@ -272,4 +293,20 @@ export function devPoster(ctx: C, W: number, H: number, F: Fonts) {
   label(ctx, 'PLATINUM.DEV', m, H - m * 0.62, W * 0.016, 'rgba(244,244,247,.7)', F, 500);
   label(ctx, 'THE SANDBOX CLOUD FOR AI AGENTS', W / 2, H - m * 0.62, W * 0.016, 'rgba(244,244,247,.7)', F, 500, 'center');
   label(ctx, 'A2 · 2026', W - m, H - m * 0.62, W * 0.016, 'rgba(244,244,247,.7)', F, 500, 'right');
+}
+
+/** Zip hoodie back: the grid with plain squares and Unbounded lettering,
+ *  `> pt init` beneath with a violet prompt. 1000 × 1120. */
+export function devZipBack(ctx: C, W: number, _H: number, F: Fonts) {
+  devGrid(ctx, 0, 0, W, F, ZIP);
+  const size = W * 0.042, y = W + W * 0.082;
+  label(ctx, '>', W * 0.004, y, size, VIOLET, F, 500);
+  label(ctx, 'pt init', W * 0.004 + size * 1.25, y, size, PAPER, F, 500);
+}
+
+/** Zip hoodie left chest: the plain filled square alone, pure white, edge to
+ *  edge (the print box on the garment sets its size). 400 × 400. */
+export function plainChest(ctx: C, W: number) {
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, W, W);
 }
