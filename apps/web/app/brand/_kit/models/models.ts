@@ -110,10 +110,10 @@ function monolith(): THREE.Group {
   g.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(etch), lmat(DIM, 0.35)));
   // the lit seam down the face, the one accent
   g.add(polyline([new THREE.Vector3(0, 0.02, D / 2 + 0.004), new THREE.Vector3(0, H - 0.02, D / 2 + 0.004)], VIOLET, 1));
-  // the face-centred mark, near the top
-  const m = 0.34, k = m / 6, cy = H - 0.42, z = D / 2 + 0.004;
+  // the mark, near the top
+  const m = 0.34, cy = H - 0.42, z = D / 2 + 0.004;
   const sq = (s: number) => [new THREE.Vector3(-s / 2, cy - s / 2, z), new THREE.Vector3(s / 2, cy - s / 2, z), new THREE.Vector3(s / 2, cy + s / 2, z), new THREE.Vector3(-s / 2, cy + s / 2, z)];
-  g.add(polyline(sq(m), WHITE, 1, true), polyline(sq(k), WHITE, 1, true));
+  g.add(polyline(sq(m), WHITE, 1, true));
   // plinth and a floor grid
   const plinth = solid(2.0, 0.12, 1.2, LINE, 0.8);
   plinth.position.y = -0.06;
@@ -215,9 +215,8 @@ function cloudTargets() {
   for (let i = 0; i < CLOUD_N; i++) {
     const y = 1 - (i / (CLOUD_N - 1)) * 2, r = Math.sqrt(1 - y * y);
     sphere.set([Math.cos(ga * i) * r * 1.6, y * 1.6, Math.sin(ga * i) * r * 1.6], i * 3);
-    // the face-centred square: a filled 3×3 square minus its 1/6 centre, a little depth
-    let x = 0, yy = 0;
-    do { x = (rnd() - 0.5) * 3; yy = (rnd() - 0.5) * 3; } while (Math.abs(x) < 0.25 && Math.abs(yy) < 0.25);
+    // the square mark: a filled 3×3 square, a little depth
+    const x = (rnd() - 0.5) * 3, yy = (rnd() - 0.5) * 3;
     mark.set([x, yy, (rnd() - 0.5) * 0.18], i * 3);
   }
   return { sphere, mark };

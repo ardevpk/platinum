@@ -1177,7 +1177,7 @@ html.pt-boot-light body { background: #ffffff; }
 /* ── Logo + type tweaks (evaluation, 2026-10-22) ─────────────────────────
  * <Wordmark> without a pinned face renders every logo face; these rules show
  * the one picked in the Tweaks panel (html[data-tw-logo], default drawn)
- * and the face-centred or plain square (html[data-tw-mark], default face).
+ * The mark is always the plain square.
  * html[data-tw-font] swaps the site's and the brand book's type pairing. */
 .wm-auto { display: inline-flex; align-items: center; }
 .wm-auto > .wm-v { display: none; }
@@ -1187,11 +1187,6 @@ html[data-tw-logo='drawn'] .wm-auto > .wm-v-drawn,
 html[data-tw-logo='jbm'] .wm-auto > .wm-v-jbm,
 html[data-tw-logo='unbounded'] .wm-auto > .wm-v-unbounded,
 html[data-tw-logo='michroma'] .wm-auto > .wm-v-michroma { display: inline-flex; }
-.wm-marks { display: inline-flex; }
-.wm-marks .wm-m-plain { display: none; }
-html[data-tw-mark='plain'] .wm-marks .wm-m-face { display: none; }
-html[data-tw-mark='plain'] .wm-marks .wm-m-plain { display: block; }
-
 html[data-tw-font='jbm'] .landing-root.pt-site, html[data-tw-font='jbm'] .bb.book {
   --geist: var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace;
   --font-geist: var(--font-jetbrains);

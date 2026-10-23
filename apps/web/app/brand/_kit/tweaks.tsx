@@ -1,7 +1,7 @@
 'use client';
 
 // Tweaks: a small fixed panel for evaluating the logo and the type live. It
-// writes html[data-tw-logo|data-tw-mark|data-tw-font] (CSS in globals.css
+// writes html[data-tw-logo|data-tw-font] (CSS in globals.css
 // does the switching) and remembers the choice per browser. An evaluation
 // aid: remove it once the logo and type are final.
 
@@ -9,13 +9,12 @@ import { useEffect, useState } from 'react';
 
 const GROUPS = [
   { key: 'logo', label: 'Logo', options: [['syncopate', 'Syncopate'], ['drawn', 'Drawn'], ['jbm', 'JetBrains (v1)'], ['unbounded', 'Unbounded'], ['michroma', 'Michroma']] },
-  { key: 'mark', label: 'Mark', options: [['face', 'With atom'], ['plain', 'Plain square']] },
   { key: 'font', label: 'Type', options: [['geist', 'Geist + Plex Mono'], ['jbm', 'JetBrains Mono'], ['inter', 'Inter + JetBrains (v1)'], ['plex', 'IBM Plex'], ['geist-mono', 'Geist + Geist Mono']] },
 ] as const;
 
 type Key = (typeof GROUPS)[number]['key'];
 type State = Record<Key, string>;
-const DEFAULTS: State = { logo: 'drawn', mark: 'face', font: 'geist' };
+const DEFAULTS: State = { logo: 'drawn', font: 'geist' };
 const STORE = 'pt-tweaks';
 
 function apply(s: State) {

@@ -45,14 +45,10 @@ function label(ctx: CanvasRenderingContext2D, s: string, x: number, y: number, s
   (ctx as LS).letterSpacing = '0px';
 }
 
-/** The face-centred mark: a square with its centre 1/6 knocked out. */
+/** The mark: the plain, filled square. */
 function mark(ctx: CanvasRenderingContext2D, x: number, y: number, s: number, fill: string) {
-  const k = s / 6, c = (s - k) / 2;
   ctx.fillStyle = fill;
-  ctx.beginPath();
-  ctx.rect(x, y, s, s);
-  ctx.rect(x + c + k, y + c, -k, k); // reverse winding → hole
-  ctx.fill('evenodd');
+  ctx.fillRect(x, y, s, s);
 }
 
 /** A soft radial glow in the accent, behind a focal point. */
@@ -300,8 +296,7 @@ const exploded: Draw = (ctx, w, h, accent) => {
   iso(ys[1], S * 0.42, accent, rgba(accent, 0.14), Math.max(1, u * 0.18));
   iso(ys[0], S * 0.86, rgba(METAL, 0.85), INK, Math.max(1, u * 0.16));
   // the mark engraved on the lid, in iso
-  const m = 0.22, k6 = m / 6;
-  for (const s of [m, k6]) iso(ys[0], S * s, rgba(METAL, 0.9), null, Math.max(1, u * 0.14));
+  iso(ys[0], S * 0.22, rgba(METAL, 0.9), null, Math.max(1, u * 0.14));
   const names = ['Heat spreader', 'Die', 'Substrate', 'Socket'];
   ys.forEach((y, i) => label(ctx, names[i], cx + S * 1.12, y, 1.4 * u, i === 1 ? accent : rgba(METAL, 0.55)));
   hud(ctx, w, h, 'Exploded · CPU', 'Lid, die, substrate, socket');
@@ -351,7 +346,6 @@ export const waferMark: Draw = (ctx, w, h, accent) => {
   }
   const s = d * 1.84, x = cx - d + d * 0.08, y = cy - d + d * 0.08;
   mark(ctx, x, y, s, '#e8e8ec');
-  ctx.fillStyle = accent; const k = s / 6; ctx.fillRect(x + (s - k) / 2, y + (s - k) / 2, k, k);
 };
 
 export const HARDWARE_MARKS: { id: string; name: string; use: string; draw: Draw }[] = [

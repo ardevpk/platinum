@@ -224,9 +224,8 @@ const halftone: Draw = (ctx, w, h, accent, seed) => {
     const lit = r() < 0.025;
     ctx.fillStyle = lit ? accent : rgba(METAL, 0.85);
     ctx.fillRect(x, y, s, s);
-    if (s > p * 0.5) { const k = s / 6; ctx.fillStyle = INK; ctx.fillRect(x + (s - k) / 2, y + (s - k) / 2, k, k); }
   }
-  hud(ctx, w, h, 'Halftone · fig. 08', 'Face-centred');
+  hud(ctx, w, h, 'Halftone · fig. 08', 'Plain squares');
 };
 
 // ── 9. orbits — an editorial orbit diagram ─────────────────────────────────

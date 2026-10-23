@@ -40,7 +40,7 @@ const RULES = [
   'Use the files. The wordmark is outlined Syncopate: never retype it, track it or set it in another font.',
   'Clear space around the logo is at least the height of the mark on every side.',
   'Black on light surfaces, white on dark ones. No other colors, gradients, outlines or shadows.',
-  'The mark is a sharp square with its centre knocked out. Never round, rotate or stretch it; below 16 px use the plain square.',
+  'The mark is a plain, filled square with sharp corners. Never round, rotate, outline or stretch it, and never cut anything out of it.',
   'Product colors mark their product (Sandboxes violet, Volumes cobalt, Inference phosphor), one per surface.',
 ];
 
@@ -107,8 +107,8 @@ export default function BrandBook() {
           <figure style={{ margin: 0 }}><Tile><span style={{ display: 'grid', placeItems: 'center', width: 96, height: 96, background: '#f4f4f7', color: '#0b0b0d' }}><PtMark size={56} /></span></Tile><Files name="App icon, light" files={[['SVG', 'platinum-app-icon-light.svg'], ['PNG', 'platinum-app-icon-light-1024.png']]} /></figure>
         </div>
         <p style={{ fontSize: 13, color: 'var(--dim)', margin: '14px 0 0', maxWidth: 640, lineHeight: 1.6 }}>
-          The mark is the face of a platinum crystal&apos;s unit cell: a square with its centre atom knocked out at 1/6 of the side.
-          {' '}The wordmark is Syncopate, outlined: the caps sit exactly on the mark&apos;s centre line.
+          The mark is a plain, filled square: the smallest unit of compute, one sandbox. It sits beside the wordmark, centred on its
+          cap height, and stands alone wherever there is no room for the name.
         </p>
 
         <Head id="color" n="02" title="Color" note="Neutrals + one light per product" />

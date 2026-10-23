@@ -105,9 +105,9 @@ export default function SwarmGrid() {
   return <canvas ref={ref} aria-hidden style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', display: 'block' }} />;
 }
 
-/** The orbit motif: the face-centred mark with one tilted orbit and a phosphor square riding it. */
+/** The orbit motif: the plain square mark with one tilted orbit and a phosphor square riding it. */
 export function OrbitMark({ size = 220, still = false }: { size?: number; still?: boolean }) {
-  const s = size, m = s * 0.26, k = m / 6, c = (s - m) / 2, sw = Math.max(1, s / 170);
+  const s = size, m = s * 0.26, c = (s - m) / 2, sw = Math.max(1, s / 170);
   const rx = s * 0.46, ry = s * 0.15, cx = s / 2, cy = s / 2;
   const ring = `M${cx + rx} ${cy} A ${rx} ${ry} 0 1 1 ${cx - rx} ${cy} A ${rx} ${ry} 0 1 1 ${cx + rx} ${cy}`;
   const id = `om-front-${s}`;
@@ -115,7 +115,7 @@ export function OrbitMark({ size = 220, still = false }: { size?: number; still?
     <svg width={s} height={s * 0.62} viewBox={`0 ${s * 0.19} ${s} ${s * 0.62}`} aria-hidden className="om">
       <defs><clipPath id={id}><rect x={0} y={cy} width={s} height={s} /></clipPath></defs>
       <g transform={`rotate(-9 ${cx} ${cy})`}><path d={ring} fill="none" stroke="#f4f4f7" strokeWidth={sw} /></g>
-      <path fillRule="evenodd" fill="#f4f4f7" d={`M${c} ${c}h${m}v${m}h-${m}Z M${c + (m - k) / 2} ${c + (m - k) / 2}v${k}h${k}v-${k}Z`} />
+      <path fill="#f4f4f7" d={`M${c} ${c}h${m}v${m}h-${m}Z`} />
       {/* the near half of the orbit passes in front of the mark */}
       <g transform={`rotate(-9 ${cx} ${cy})`}>
         <path d={ring} fill="none" stroke="#f4f4f7" strokeWidth={sw} clipPath={`url(#${id})`} />

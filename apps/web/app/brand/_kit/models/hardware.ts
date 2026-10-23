@@ -1,7 +1,7 @@
 // The hardware under every sandbox, as 3D models in the same CAD language as
 // models.ts: platinum hairline edges over near-black fills, one light each.
 //
-//   cpu    a package: substrate, the lid with the face-centred mark, BGA grid
+//   cpu    a package: substrate, the lid with the square mark, BGA grid
 //   gpu    a board: PCB, the die ringed by HBM stacks, two fans as rings
 //   blade  a 1U node: sled, two sockets, DIMM rows, fans, front LEDs
 //   rack   a rack of blades, status LEDs blinking as hosts take work
@@ -57,9 +57,8 @@ function cpu(): THREE.Group {
   g.add(lid);
   const top = T / 2 + 0.221;
   g.add(segs(sqXZ(0, 0, S * 0.7, top), DIM, 0.6));
-  // the face-centred mark engraved on the lid, its atom lit
+  // the square mark engraved on the lid
   g.add(segs(sqXZ(0, 0, 0.9, top + 0.002), WHITE, 1));
-  g.add(segs(sqXZ(0, 0, 0.15, top + 0.002), VIOLET, 1));
   // SMD caps around the lid
   for (let i = 0; i < 10; i++) {
     const c = solid(0.1, 0.05, 0.05, DIM, 0.7);
@@ -194,7 +193,7 @@ function rackTick(g: THREE.Group, t: number) {
 }
 
 export const HARDWARE_MODELS: { id: string; name: string; line: string; model: Model }[] = [
-  { id: 'cpu', name: 'CPU', line: 'A package: the mark on its lid, its atom lit.', model: { build: cpu, pitch: 0.5 } },
+  { id: 'cpu', name: 'CPU', line: 'A package: the square mark on its lid.', model: { build: cpu, pitch: 0.5 } },
   { id: 'gpu', name: 'GPU', line: 'A board: the die ringed by memory, two fans.', model: { build: gpu, pitch: 0.55 } },
   { id: 'blade', name: 'Node', line: 'A 1U blade: two sockets, memory, one live LED.', model: { build: blade, tick: bladeTick, pitch: 0.5 } },
   { id: 'rack', name: 'Rack', line: 'Sixteen nodes; LEDs light as hosts take work.', model: { build: rack, tick: rackTick, pitch: 0.2 } },

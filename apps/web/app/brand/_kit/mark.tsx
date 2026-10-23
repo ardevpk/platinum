@@ -1,9 +1,8 @@
 // The Platinum mark and wordmark, v2.
 //
-// Mark: the face-centred square. A platinum crystal is face-centred cubic:
-// every face of its unit cell holds one atom at its centre. The mark is that
-// face: the flat square with its centre atom knocked out at 1/6 of the side.
-// Below 16 px the knockout would blur, so the mark draws as the plain square.
+// Mark: the plain, filled square (decided 2026-10-23). The face-centred
+// version — the square with its centre atom knocked out — is retired; the
+// 'face' variant survives only for the brand book's history.
 //
 // Wordmark: drawn, not typeset (geometry in wordmark-geometry.mjs). A light
 // wide monoline whose A carries the mark's atom instead of a crossbar.
@@ -11,7 +10,7 @@
 //
 // Everything draws in currentColor, exactly like the v1 PtLogo.
 
-import { CAP, CUTS, MARK_GAP, layoutWord, markPathAt } from './wordmark-geometry.mjs';
+import { CAP, CUTS, MARK_GAP, faceMarkPathAt, layoutWord, markPathAt } from './wordmark-geometry.mjs';
 import { SYNC_CAP, SYNC_PATH, SYNC_WIDTH } from './syncopate-wordmark.mjs';
 
 export type Cut = keyof typeof CUTS;
@@ -20,14 +19,15 @@ export type MarkVariant = 'face' | 'plain' | 'port' | 'shell';
 
 export function markPath(v: MarkVariant) {
   switch (v) {
-    case 'face': return markPathAt(0, 0, 24);
+    case 'face': return faceMarkPathAt(0, 0, 24); // retired; shown only in the brand book's history
+    case 'plain': return markPathAt(0, 0, 24);
     case 'port': return 'M0 0H24V18H18V24H0Z';
     case 'shell': return 'M0 0H24V24H0Z M2 2V22H22V2Z M6 6H18V18H6Z';
     default: return 'M0 0H24V24H0Z';
   }
 }
 
-export function PtMark({ size = 24, variant = 'face', style }: { size?: number; variant?: MarkVariant; style?: React.CSSProperties }) {
+export function PtMark({ size = 24, variant = 'plain', style }: { size?: number; variant?: MarkVariant; style?: React.CSSProperties }) {
   const v = size < 16 && variant === 'face' ? 'plain' : variant;
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden style={{ display: 'block', flexShrink: 0, ...style }}>
@@ -92,10 +92,10 @@ function Lockup({ size, face, mark, cut, markVariant }: { size: number; face: Lo
   const gap = face === 'syncopate' ? size * LOCKUP.gap : face === 'jbm' ? size : (size * MARK_GAP) / CAP;
   const marks = markVariant
     ? <PtMark size={m} variant={markVariant} />
-    : <><span className="wm-m-face"><PtMark size={m} variant="face" /></span><span className="wm-m-plain"><PtMark size={m} variant="plain" /></span></>;
+    : <PtMark size={m} variant="plain" />;
   return (
     <span style={{ display: 'inline-flex', alignItems: 'center', gap }}>
-      {mark && (markVariant ? marks : <span className="wm-marks">{marks}</span>)}
+      {mark && marks}
       {face === 'syncopate'
         ? <SyncopateLetters size={size} />
         : face === 'drawn'
@@ -110,9 +110,9 @@ function Lockup({ size, face, mark, cut, markVariant }: { size: number; face: Lo
 /**
  * Mark + PLATINUM, cap height `size` px, with an optional Doto suffix.
  * Without `face`, every logo face renders and CSS shows the one the Tweaks
- * panel picked (html[data-tw-logo], default Syncopate; html[data-tw-mark]
- * picks the face-centred or the plain square). Pass `face` (and
- * `markVariant`) to pin one, as the brand book's comparisons do.
+ * panel picked (html[data-tw-logo], default drawn). The mark is the plain
+ * square. Pass `face` (and `markVariant`) to pin one, as the brand book's
+ * comparisons do.
  */
 export function Wordmark({ size = 14, suffix, mark = true, cut = 'drawn', face, markVariant }: {
   size?: number; suffix?: string; mark?: boolean; cut?: Cut; face?: LogoFace; markVariant?: MarkVariant;
@@ -120,7 +120,7 @@ export function Wordmark({ size = 14, suffix, mark = true, cut = 'drawn', face, 
   return (
     <span style={{ display: 'inline-flex', alignItems: 'center', gap: size * 0.15, lineHeight: 1, whiteSpace: 'nowrap' }}>
       {face
-        ? <Lockup size={size} face={face} mark={mark} cut={cut} markVariant={markVariant ?? 'face'} />
+        ? <Lockup size={size} face={face} mark={mark} cut={cut} markVariant={markVariant ?? 'plain'} />
         : <span className="wm-auto">
             {LOGO_FACES.map((f) => <span key={f} className={`wm-v wm-v-${f}`}><Lockup size={size} face={f} mark={mark} cut={cut} markVariant={markVariant} /></span>)}
           </span>}

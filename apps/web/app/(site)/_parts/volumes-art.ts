@@ -109,9 +109,9 @@ export function drawVolumes(c: CanvasRenderingContext2D, w: number, h: number, t
     c.beginPath(); c.arc(px, py, 1.6, 0, Math.PI * 2); c.fill();
   }
 
-  // the volume: the face-centred mark, lit, with a slow breathing bloom
+  // the volume: the plain square mark, lit, with a slow breathing bloom
   const breathe = 0.85 + 0.15 * Math.sin(t * 0.9);
-  const x0 = Math.round(cx - m / 2), y0 = Math.round(cy - m / 2), kn = Math.round(m / 6), k0 = Math.round((m - kn) / 2);
+  const x0 = Math.round(cx - m / 2), y0 = Math.round(cy - m / 2);
   const bloom = c.createRadialGradient(cx, cy, m * 0.4, cx, cy, m * 4.5);
   bloom.addColorStop(0, rgba(light, 0.55 * breathe));
   bloom.addColorStop(0.35, rgba(light, 0.14 * breathe));
@@ -126,8 +126,6 @@ export function drawVolumes(c: CanvasRenderingContext2D, w: number, h: number, t
   c.fillRect(x0 + 2, y0 + 2, m - 4, m - 4);
   c.fillStyle = rgba(light, 1);
   c.fillRect(x0 + 3, y0 + 3, m - 6, m - 6);
-  c.fillStyle = INK;
-  c.fillRect(x0 + k0, y0 + k0, kn, kn);
 
   c.font = `400 ${Math.max(10, Math.round(m * 0.3))}px ${mono.trim() || 'ui-monospace'}, ui-monospace, monospace`;
   c.textAlign = 'center';

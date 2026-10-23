@@ -78,8 +78,13 @@ export function layoutWord(word = 'PLATINUM', x0 = 0, cut = 'drawn') {
   return { strokes, rects, width: x - gap };
 }
 
-/** Face-centred mark path (evenodd) at (x, y), side m. */
+/** The mark at (x, y), side m: the plain, filled square (decided 2026-10-23). */
 export function markPathAt(x, y, m) {
+  return `M${x} ${y}H${x + m}V${y + m}H${x}Z`;
+}
+
+/** The retired face-centred mark (square with its centre atom knocked out), kept for the brand book's history. */
+export function faceMarkPathAt(x, y, m) {
   const k = m / 6, c = (m - k) / 2;
   return `M${x} ${y}H${x + m}V${y + m}H${x}Z M${x + c} ${y + c}V${y + c + k}H${x + c + k}V${y + c}Z`;
 }
