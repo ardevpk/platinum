@@ -28,7 +28,7 @@ const LIGHTS = [
 const TYPE = [
   { role: 'Headlines and text', face: 'Geist', href: 'https://fonts.google.com/specimen/Geist', sample: <span style={{ fontFamily: 'var(--font-geist)', fontSize: 34, letterSpacing: '-0.035em' }}>The cloud purpose-built for AI.</span> },
   { role: 'Labels, tabs and code', face: 'IBM Plex Mono', href: 'https://fonts.google.com/specimen/IBM+Plex+Mono', sample: <span style={{ fontFamily: 'var(--font-plex-mono)', fontSize: 16, letterSpacing: '0.06em', textTransform: 'uppercase' }}>Sandboxes 01 · Start building ›</span> },
-  { role: 'Numbers and readouts', face: 'Doto', href: 'https://fonts.google.com/specimen/Doto', sample: <span className="doto" style={{ fontSize: 40 }}>2.1 s · 0.2 s</span> },
+  { role: 'Logo and readouts', face: 'Unbounded Light', href: 'https://fonts.google.com/specimen/Unbounded', sample: <span className="doto" style={{ fontSize: 40 }}>2.1 s · 0.2 s</span> },
 ];
 
 const PLATES: { gen: GenId; seed: number }[] = [

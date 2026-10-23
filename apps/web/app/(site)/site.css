@@ -1,17 +1,17 @@
 /* / — the homepage concept, v3. It is the live landing's own
  * skeleton (landing.css: split pane, journey, tabs, bands) plus the few new
  * parts the brand adds, scoped under .pt-site:
- *   • Doto readouts — the dot-matrix face for numbers worth reading twice
+ *   • readouts — numbers worth reading twice, in Unbounded Light
  *   • viewfinders — a plate seen through the HUD: corner ticks + SCALE
  *   • spec rows — one capability per row, its command beside it
  * Everything reads the landing's --pt-* tokens, so the theme toggle works. */
 
 .pt-site { --pt-violet: #8b7bff; }
 .pt-site .doto {
-  font-family: var(--font-doto), var(--font-mono), monospace;
-  font-weight: 800;
-  font-variation-settings: 'ROND' 100;
-  letter-spacing: 0.01em;
+  /* readouts: Unbounded Light (the dotted Doto face is retired, 2026-10-23) */
+  font-family: var(--font-unbounded), 'Unbounded', var(--geist), sans-serif;
+  font-weight: 300;
+  letter-spacing: -0.01em;
   line-height: 1;
 }
 
@@ -79,7 +79,7 @@
   .pt-site .pt-spec { grid-template-columns: 1fr; gap: 6px; }
 }
 
-/* ── lifecycle rail: a sandbox's day, in Doto timestamps ────────────── */
+/* ── lifecycle rail: a sandbox's day, in readout timestamps ─────────── */
 .pt-site .pt-rail { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); border: var(--pt-hair); margin-bottom: 28px; }
 .pt-site .pt-rail > div { padding: 16px 16px 14px; border-right: var(--pt-hair); position: relative; min-width: 0; }
 .pt-site .pt-rail > div:last-child { border-right: 0; }
@@ -191,7 +191,7 @@
 /* ═══════════════════════════════════════════════════════════════════════
  * v4 — the /brand system on the live skeleton (prefix .ps-)
  * Geist for headlines and body, IBM Plex Mono for every machined surface
- * (labels, tabs, code), Doto for readouts only. One light per product.
+ * (labels, tabs, code), Unbounded for readouts. One light per product.
  * ═══════════════════════════════════════════════════════════════════════ */
 
 .landing-root.pt-site {

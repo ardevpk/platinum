@@ -8,13 +8,13 @@
 import { useEffect, useState } from 'react';
 
 const GROUPS = [
-  { key: 'logo', label: 'Logo', options: [['syncopate', 'Syncopate'], ['drawn', 'Drawn'], ['jbm', 'JetBrains (v1)'], ['unbounded', 'Unbounded'], ['michroma', 'Michroma']] },
+  { key: 'logo', label: 'Logo', options: [['unbounded', 'Unbounded'], ['syncopate', 'Syncopate'], ['drawn', 'Drawn'], ['jbm', 'JetBrains (v1)'], ['michroma', 'Michroma']] },
   { key: 'font', label: 'Type', options: [['geist', 'Geist + Plex Mono'], ['jbm', 'JetBrains Mono'], ['inter', 'Inter + JetBrains (v1)'], ['plex', 'IBM Plex'], ['geist-mono', 'Geist + Geist Mono']] },
 ] as const;
 
 type Key = (typeof GROUPS)[number]['key'];
 type State = Record<Key, string>;
-const DEFAULTS: State = { logo: 'drawn', font: 'geist' };
+const DEFAULTS: State = { logo: 'unbounded', font: 'geist' };
 const STORE = 'pt-tweaks';
 
 function apply(s: State) {

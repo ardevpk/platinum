@@ -9,17 +9,24 @@
 import Plate from './plate';
 import { PtMark } from './mark';
 import { SYNC_CAP, SYNC_PATH, SYNC_WIDTH } from './syncopate-wordmark.mjs';
+import { UNB_CAP, UNB_PATH, UNB_WIDTH } from './unbounded-wordmark.mjs';
 import { CAP, CUTS, layoutWord } from './wordmark-geometry.mjs';
 import { LOGO_FACES, type LogoFace } from './mark';
 
 const TEXT_FACE: Partial<Record<LogoFace, { family: string; weight: number }>> = {
   jbm: { family: "var(--font-jetbrains), 'JetBrains Mono', monospace", weight: 400 },
-  unbounded: { family: "var(--font-unbounded), 'Unbounded', sans-serif", weight: 300 },
   michroma: { family: "var(--font-michroma), 'Michroma', sans-serif", weight: 400 },
 };
 
 /** PLATINUM across the full width in one logo face (outlined, drawn, or set and fitted). */
 function BigWord({ face }: { face: LogoFace }) {
+  if (face === 'unbounded') {
+    return (
+      <svg viewBox={`0 0 ${UNB_WIDTH} ${UNB_CAP}`} role="img" aria-label="Platinum" className="reveal-word">
+        <path d={UNB_PATH} fill="currentColor" />
+      </svg>
+    );
+  }
   if (face === 'syncopate') {
     return (
       <svg viewBox={`0 0 ${SYNC_WIDTH} ${SYNC_CAP}`} role="img" aria-label="Platinum" className="reveal-word">

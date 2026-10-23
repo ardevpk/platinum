@@ -86,7 +86,7 @@ export default function RootLayout({
         <script
           dangerouslySetInnerHTML={{
             __html:
-              "(function(){try{var t=JSON.parse(localStorage.getItem('pt-tweaks')||'{}'),d={logo:'drawn',font:'geist'},e=document.documentElement;for(var k in d){if(t[k]&&t[k]!==d[k])e.setAttribute('data-tw-'+k,t[k]);}}catch(e){}})();",
+              "(function(){try{var t=JSON.parse(localStorage.getItem('pt-tweaks')||'{}'),d={logo:'unbounded',font:'geist'},e=document.documentElement;for(var k in d){if(t[k]&&t[k]!==d[k])e.setAttribute('data-tw-'+k,t[k]);}}catch(e){}})();",
           }}
         />
         <WebMcpTools />

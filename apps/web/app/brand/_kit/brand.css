@@ -71,7 +71,7 @@
 
 /* ── platinum.dev's own grammar (v3): underline tabs, the solid sign-in
  * block, the quiet underline CTA, Doto readouts and the HUD label ──────── */
-.bb .doto { font-family: var(--font-doto), ui-monospace, monospace; font-weight: 700; font-variation-settings: 'ROND' 100; letter-spacing: 0.02em; text-transform: none; }
+.bb .doto { font-family: var(--font-unbounded), 'Unbounded', sans-serif; font-weight: 300; letter-spacing: -0.01em; text-transform: none; }
 .bb .ptabs { display: flex; align-items: stretch; height: 56px; }
 .bb .ptab {
   display: inline-flex; align-items: center; justify-content: center; padding: 0 26px;

@@ -579,7 +579,7 @@ export function drawCover(ctx: CanvasRenderingContext2D, w: number, h: number, c
   ctx.fillRect(0, 0, w, h);
 
   const mono = cssFamily('--font-jetbrains', "'JetBrains Mono', ui-monospace, monospace");
-  const doto = cssFamily('--font-doto', 'ui-monospace, monospace');
+  const doto = cssFamily('--font-unbounded', 'sans-serif');
   const u = Math.min(w, h) / 100, m = 6 * u, L = 4.5 * u;
   const ls = (v: number) => { (ctx as LS).letterSpacing = `${v}px`; };
 
@@ -603,7 +603,7 @@ export function drawCover(ctx: CanvasRenderingContext2D, w: number, h: number, c
   ctx.font = `500 ${1.7 * u}px ${mono}`; ls(0.3 * u);
   ctx.fillStyle = rgba(WHITE, 0.7);
   ctx.fillText('SCALE', w - pad, pad - 0.2 * u);
-  ctx.font = `700 ${4.4 * u}px ${doto}`; ls(0.1 * u);
+  ctx.font = `300 ${4.4 * u}px ${doto}`; ls(0.1 * u);
   ctx.fillStyle = PAPER;
   ctx.fillText(g.scale, w - pad, pad + 2.4 * u);
 
@@ -624,7 +624,7 @@ export function drawCover(ctx: CanvasRenderingContext2D, w: number, h: number, c
   // sub as a Doto readout in the accent, bottom right
   if (c.sub) {
     ctx.textAlign = 'right';
-    ctx.font = `700 ${3.4 * u}px ${doto}`; ls(0.1 * u);
+    ctx.font = `300 ${3.4 * u}px ${doto}`; ls(0.1 * u);
     ctx.fillStyle = c.accent;
     ctx.fillText(c.sub, w - pad, h - pad);
   }

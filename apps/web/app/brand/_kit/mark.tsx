@@ -6,12 +6,13 @@
 //
 // Wordmark: drawn, not typeset (geometry in wordmark-geometry.mjs). A light
 // wide monoline whose A carries the mark's atom instead of a crossbar.
-// Suffixes (Sandboxes, Volumes, …) are set in Doto, the readout face.
+// Suffixes (supply, brand, …) are set lowercase in Unbounded.
 //
 // Everything draws in currentColor, exactly like the v1 PtLogo.
 
 import { CAP, CUTS, MARK_GAP, faceMarkPathAt, layoutWord, markPathAt } from './wordmark-geometry.mjs';
 import { SYNC_CAP, SYNC_PATH, SYNC_WIDTH } from './syncopate-wordmark.mjs';
+import { UNB_CAP, UNB_PATH, UNB_WIDTH } from './unbounded-wordmark.mjs';
 
 export type Cut = keyof typeof CUTS;
 
@@ -53,10 +54,10 @@ export function Letters({ size = 14, cut = 'drawn', stroke }: { size?: number; c
 }
 
 /**
- * The logo's wordmark faces. Syncopate is the logo (chosen 2026-10-22): its
- * letters are outlined geometry (syncopate-wordmark.mjs), not live text, so
- * the caps sit exactly on the mark's centre at every size. The others remain
- * for reference only.
+ * The logo's wordmark faces. Unbounded is the logo (chosen 2026-10-23): its
+ * letters are outlined geometry (unbounded-wordmark.mjs), not live text, so
+ * the caps sit exactly on the mark's centre at every size. Syncopate is
+ * outlined the same way; the others remain for the Tweaks comparison.
  */
 export const FACES = {
   syncopate: { name: 'Syncopate', css: '', track: '0', scale: 1 },
@@ -80,37 +81,50 @@ export function SyncopateLetters({ size = 14 }: { size?: number }) {
   );
 }
 
+/** PLATINUM in outlined Unbounded Light, `size` px cap height; the box is exactly the caps. */
+export function UnboundedLetters({ size = 14 }: { size?: number }) {
+  return (
+    <svg height={size} width={(size * UNB_WIDTH) / UNB_CAP} viewBox={`0 0 ${UNB_WIDTH} ${UNB_CAP}`} aria-label="Platinum" role="img"
+      style={{ display: 'block', overflow: 'visible', flexShrink: 0 }}>
+      <path d={UNB_PATH} fill="currentColor" />
+    </svg>
+  );
+}
+
 /** The logo faces the Tweaks panel can switch between (see TWEAKS in tweaks.ts). */
-export const LOGO_FACES = ['syncopate', 'drawn', 'jbm', 'unbounded', 'michroma'] as const;
+export const LOGO_FACES = ['unbounded', 'syncopate', 'drawn', 'jbm', 'michroma'] as const;
 export type LogoFace = (typeof LOGO_FACES)[number];
 
 function Lockup({ size, face, mark, cut, markVariant }: { size: number; face: LogoFace; mark: boolean; cut: Cut; markVariant?: MarkVariant }) {
   // The mark is LOCKUP.mark cap heights tall and the letters' box is exactly
   // the cap height, so flex centring puts the caps on the mark's centre line.
   // Below 16 px the mark would lose its atom; it never goes smaller here.
-  const m = face === 'syncopate' ? Math.max(16, Math.round(size * LOCKUP.mark)) : Math.max(size, 16);
-  const gap = face === 'syncopate' ? size * LOCKUP.gap : face === 'jbm' ? size : (size * MARK_GAP) / CAP;
+  const outlined = face === 'syncopate' || face === 'unbounded';
+  const m = outlined ? Math.max(16, Math.round(size * LOCKUP.mark)) : Math.max(size, 16);
+  const gap = outlined ? size * LOCKUP.gap : face === 'jbm' ? size : (size * MARK_GAP) / CAP;
   const marks = markVariant
     ? <PtMark size={m} variant={markVariant} />
     : <PtMark size={m} variant="plain" />;
   return (
     <span style={{ display: 'inline-flex', alignItems: 'center', gap }}>
       {mark && marks}
-      {face === 'syncopate'
+      {face === 'unbounded'
+        ? <UnboundedLetters size={size} />
+        : face === 'syncopate'
         ? <SyncopateLetters size={size} />
         : face === 'drawn'
           ? <Letters size={size} cut={cut} />
           : face === 'jbm'
             ? <span style={{ fontFamily: "var(--font-jetbrains), 'JetBrains Mono', ui-monospace, monospace", fontSize: size * 1.36, letterSpacing: '0.22em', lineHeight: 1 }}>PLATINUM</span>
-            : <span style={{ fontFamily: FACES[face].css, fontSize: size * FACES[face].scale, letterSpacing: FACES[face].track, lineHeight: 1, fontWeight: face === 'unbounded' ? 300 : 400 }}>PLATINUM</span>}
+            : <span style={{ fontFamily: FACES[face].css, fontSize: size * FACES[face].scale, letterSpacing: FACES[face].track, lineHeight: 1, fontWeight: 400 }}>PLATINUM</span>}
     </span>
   );
 }
 
 /**
- * Mark + PLATINUM, cap height `size` px, with an optional Doto suffix.
- * Without `face`, every logo face renders and CSS shows the one the Tweaks
- * panel picked (html[data-tw-logo], default drawn). The mark is the plain
+ * Mark + PLATINUM, cap height `size` px, with an optional lowercase suffix in
+ * Unbounded. Without `face`, every logo face renders and CSS shows the one the
+ * Tweaks panel picked (html[data-tw-logo], default Unbounded). The mark is the plain
  * square. Pass `face` (and `markVariant`) to pin one, as the brand book's
  * comparisons do.
  */
@@ -125,7 +139,7 @@ export function Wordmark({ size = 14, suffix, mark = true, cut = 'drawn', face, 
             {LOGO_FACES.map((f) => <span key={f} className={`wm-v wm-v-${f}`}><Lockup size={size} face={f} mark={mark} cut={cut} markVariant={markVariant} /></span>)}
           </span>}
       {suffix && (
-        <span style={{ fontFamily: 'var(--font-doto), monospace', fontWeight: 700, fontSize: size * 1.5, letterSpacing: '0.02em', lineHeight: 1, marginLeft: size * 0.15, textTransform: 'lowercase', fontVariationSettings: '"ROND" 100' }}>
+        <span style={{ fontFamily: "var(--font-unbounded), 'Unbounded', sans-serif", fontWeight: 300, fontSize: size * 1.3, letterSpacing: '0.02em', lineHeight: 1, marginLeft: size * 0.5, textTransform: 'lowercase', opacity: 0.6 }}>
           {suffix}
         </span>
       )}
