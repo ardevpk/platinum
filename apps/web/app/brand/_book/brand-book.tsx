@@ -5,7 +5,7 @@
 // The products, the site and the merch live on the site; this page is the
 // kit. Every file comes from the geometry _kit/ draws.
 //
-// The wordmark is Syncopate, outlined (_kit/syncopate-wordmark.mjs), so the
+// The wordmark is Unbounded Light, outlined (_kit/unbounded-wordmark.mjs), so the
 // lockup is exact geometry everywhere. The page slides over the reveal footer.
 
 import Plate, { exportPng } from '../_kit/plate';
@@ -37,7 +37,7 @@ const PLATES: { gen: GenId; seed: number }[] = [
 ];
 
 const RULES = [
-  'Use the files. The wordmark is outlined Syncopate: never retype it, track it or set it in another font.',
+  'Use the files. The wordmark is outlined Unbounded Light: never retype it, track it or set it in another font.',
   'Clear space around the logo is at least the height of the mark on every side.',
   'Black on light surfaces, white on dark ones. No other colors, gradients, outlines or shadows.',
   'The mark is a plain, filled square with sharp corners. Never round, rotate, outline or stretch it, and never cut anything out of it.',
