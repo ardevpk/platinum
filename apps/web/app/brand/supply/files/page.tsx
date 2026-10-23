@@ -32,7 +32,7 @@ function File({ k }: { k: PrintKey }) {
 export default function PrintFiles() {
   return (
     <main className="pf">
-      <p className="pf-kicker">Print files — Drop 002</p>
+      <p className="pf-kicker">Print files</p>
       <h1 className="pf-title">Production art, flat.</h1>
       <p className="pf-lede">Every print in the drop at production resolution, on its garment colour.</p>
       <div className="pf-grid">

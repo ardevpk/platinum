@@ -8,6 +8,7 @@
 import type { Blank, Placement } from './mockup-engine';
 import type { PrintKey } from './prints';
 import { DROP_003 } from './drop-003-products';
+import { DROP_004 } from './drop-004-products';
 
 export type Kind = 'tee' | 'hoodie' | 'cap' | 'stickers' | 'poster';
 
@@ -63,7 +64,7 @@ const rect = (x: number, y: number, w: number, h: number): Placement['quad'] => 
 const backPrint = (print: PrintKey, ratio = 1.25): Placement => ({ print, mode: 'ink', quad: rect(472, 262, 540, 540 * ratio) });
 const chestMark: Placement = { print: 'chest-mark', mode: 'ink', quad: rect(800, 330, 250, 125) };
 
-/** Drop 002 is sold out: every product shows it, and nothing can be added. */
+/** Everything is sold out: every product shows it, and nothing can be added. */
 export const SOLD_OUT = true;
 
 const lockupChest: Placement = { print: 'lockup-chest', mode: 'ink', quad: rect(770, 352, 300, 90) };
@@ -386,6 +387,8 @@ export const PRODUCTS: Product[] = [
   },
   // Drop 003 (drop-003-products.ts)
   ...DROP_003,
+  // The Platinum Dev family and new concepts (drop-004-products.ts)
+  ...DROP_004,
 ];
 
 export function bySlug(slug: string) {

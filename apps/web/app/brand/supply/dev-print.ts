@@ -161,7 +161,8 @@ function quarksTile(ctx: C, x: number, y: number, t: number) {
 /** PLATINUM / DEV in outlined Unbounded Light, fitted to the tile's width. */
 function letteringUnbounded(ctx: C, x: number, y: number, w: number, t: number) {
   ctx.fillStyle = INK; ctx.fillRect(x, y, w, t);
-  const pad = t * 0.12, k = (w - pad * 2) / UNB_PLATINUM.w, cap = UNB_CAP * k;
+  // fit the width, unless that would overflow the height (wide bands)
+  const pad = t * 0.12, k = Math.min((w - pad * 2) / UNB_PLATINUM.w, (t - pad * 2) / (UNB_CAP * 2.55)), cap = UNB_CAP * k;
   const gap = cap * 0.55, top = y + (t - (cap * 2 + gap)) / 2;
   ctx.fillStyle = PAPER;
   for (const [g, gy] of [[UNB_PLATINUM, top], [UNB_DEV, top + cap + gap]] as const) {
@@ -309,4 +310,38 @@ export function devZipBack(ctx: C, W: number, _H: number, F: Fonts) {
 export function plainChest(ctx: C, W: number) {
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, W, W);
+}
+
+// ── the tiles, one at a time (drop-004.ts recomposes the grid) ───────────
+
+/** The grid's tiles by id, in the order the original reads. */
+export const DEV_TILES = [
+  'compute', 'contour', 'molecules', 'grid', 'atom', 'quarks', 'lettering', 'dither',
+  'prompt', 'kortix', 'stone', 'satellite', 'plume', 'cube',
+] as const;
+export type DevTile = (typeof DEV_TILES)[number];
+
+/** Draw one tile of the grid into any box: photographic tiles crop to cover
+ *  it; drawn tiles render square at the box's larger side, clipped. */
+export function devTile(ctx: C, id: DevTile, x: number, y: number, w: number, h: number, F: Fonts) {
+  ctx.save();
+  ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip();
+  const s = Math.max(w, h), sx = x + (w - s) / 2, sy = y + (h - s) / 2;
+  switch (id) {
+    case 'compute': ctx.fillStyle = PAPER; ctx.fillRect(x, y, w, h); computeUnitTile(ctx, x + (w - Math.min(w, h)) / 2, y + (h - Math.min(w, h)) / 2, Math.min(w, h), F, true); break;
+    case 'contour': contourTile(ctx, sx, sy, s); break;
+    case 'molecules': cover(ctx, tile('molecules'), x, y, w, h, 0.5, 0.5, 1.05); break;
+    case 'grid': gridTile(ctx, sx, sy, s); break;
+    case 'atom': cover(ctx, tile('atom'), x, y, w, h, 0.5, 0.5, 1.35); break;
+    case 'quarks': quarksTile(ctx, sx, sy, s); break;
+    case 'lettering': letteringUnbounded(ctx, x, y, w, h); break;
+    case 'dither': ditherTile(ctx, sx, sy, s); break;
+    case 'prompt': ctx.fillStyle = '#18181b'; ctx.fillRect(x, y, w, h); promptTile(ctx, x + (w - Math.min(w, h)) / 2, y + (h - Math.min(w, h)) / 2, Math.min(w, h), F); break;
+    case 'kortix': kortixTile(ctx, sx, sy, s); break;
+    case 'stone': stoneTile(ctx, sx, sy, s, F); break;
+    case 'satellite': cover(ctx, tile('satellite'), x, y, w, h, 0.5, 0.52, 1.05); break;
+    case 'plume': cover(ctx, tile('plume'), x, y, w, h, 0.45, 0.6, 1.1); break;
+    case 'cube': cubeTile(ctx, sx, sy, s); break;
+  }
+  ctx.restore();
 }

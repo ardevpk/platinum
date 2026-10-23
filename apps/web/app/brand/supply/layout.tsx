@@ -3,7 +3,7 @@ import SupplyShell from './store';
 
 export const metadata: Metadata = {
   title: { default: 'Supply', template: '%s — Platinum Supply' },
-  description: 'PLATINUM Supply, drop 002 "Sandbox Program": garments and objects drawn from the Platinum compute unit, launch and swarm.',
+  description: 'PLATINUM Supply: garments, posters and objects drawn from the Platinum compute unit, the Platinum Dev grid and the agent cloud.',
   robots: { index: false },
 };
 

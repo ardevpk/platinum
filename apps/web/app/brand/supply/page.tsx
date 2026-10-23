@@ -3,13 +3,13 @@ import { PRODUCTS, SOLD_OUT, usd } from './products';
 import { ProductImage } from './mockups';
 
 // The shop: a short title block for the drop, then every product on the
-// same studio sweep, four across, name and price beneath. Drop 002 is sold out.
+// same studio sweep, four across, name and price beneath. Everything is sold out.
 
 export default function SupplyPage() {
   return (
     <main className="sh">
       <div className="sh-intro">
-        <span className="sh-kicker">Drop 002 · Sandbox Program</span>
+        <span className="sh-kicker">Platinum Supply · <a href="/brand/supply/designs" style={{ color: "inherit", borderBottom: "1px solid currentColor" }}>All designs</a></span>
         <h1 className="sh-h">Supply for the AI agent cloud.</h1>
         {SOLD_OUT && <p className="sh-status"><span className="sh-dot" />Sold out. The next drop is in the works.</p>}
       </div>

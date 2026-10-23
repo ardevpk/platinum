@@ -2,7 +2,7 @@
 // drawn here as line art on a transparent canvas, so the photo mockup, the
 // flat artwork on the product page and the downloadable print file are one
 // picture at three sizes. Ink is platinum white on dark cotton, with the
-// brand violet used sparingly; numbers are set in Doto, labels in IBM Plex
+// brand violet used sparingly; numbers are set in Unbounded Light, labels in IBM Plex
 // Mono, text in Geist, and the name is always the drawn wordmark.
 
 import { rgba, rng } from '../_kit/gen';
@@ -11,7 +11,7 @@ import { SYNC_CAP, SYNC_PATH, SYNC_WIDTH } from '../_kit/syncopate-wordmark.mjs'
 import { GLYPHS, SPACE } from './syncopate-glyphs';
 import { DEV_ASSETS, devBack, devPoster, loadAssets, devZipBack, plainChest } from './dev-print';
 
-export type Fonts = { mono: string; doto: string; sans: string };
+export type Fonts = { mono: string; display: string; sans: string };
 
 export function readFonts(): Fonts {
   const el = document.querySelector('.bb') as HTMLElement | null;
@@ -22,7 +22,7 @@ export function readFonts(): Fonts {
   };
   return {
     mono: v('--font-plex-mono', "'IBM Plex Mono', ui-monospace, monospace"),
-    doto: v('--font-doto', 'ui-monospace, monospace'),
+    display: v('--font-unbounded', "'Unbounded', sans-serif"),
     sans: v('--font-geist', 'Geist, Helvetica, sans-serif'),
   };
 }
@@ -414,7 +414,7 @@ function pcuBlueprint(ctx: C, W: number, _H: number, F: Fonts) {
     const x = tx + i * cw;
     if (i) line(ctx, [[x, ty + 110 * u], [x, ty + th]], rgba(WHITE, 0.85), 2 * u);
     text(ctx, kk, x + 22 * u, ty + 150 * u, { font: `500 ${15 * u}px ${F.mono}`, color: rgba(WHITE, 0.6), ls: 2 * u });
-    text(ctx, v, x + 22 * u, ty + 225 * u, { font: `700 ${(v.length > 7 ? 30 : 42) * u}px ${F.doto}`, color: i === 1 ? VIOLET : WHITE, ls: 1 * u });
+    text(ctx, v, x + 22 * u, ty + 225 * u, { font: `300 ${(v.length > 7 ? 30 : 42) * u}px ${F.display}`, color: i === 1 ? VIOLET : WHITE, ls: 1 * u });
   });
   text(ctx, 'STATE: STOP · RESUME · SNAPSHOT · FORK', tx + 22 * u, ty + th - 22 * u, { font: `500 ${14 * u}px ${F.mono}`, color: rgba(WHITE, 0.6), ls: 2 * u });
 }
@@ -429,7 +429,7 @@ function chestMark(ctx: C, W: number) {
 function patchBack(ctx: C, W: number, _H: number, F: Fonts) {
   const u = W / 1000;
   patch(ctx, 500 * u, 470 * u, 400 * u, F);
-  text(ctx, 'MISSION PT-01', 500 * u, 960 * u, { font: `700 ${64 * u}px ${F.doto}`, color: WHITE, align: 'center', ls: 2 * u });
+  text(ctx, 'MISSION PT-01', 500 * u, 960 * u, { font: `300 ${64 * u}px ${F.display}`, color: WHITE, align: 'center', ls: 2 * u });
   text(ctx, 'EVERY AGENT GETS ITS OWN COMPUTER.', 500 * u, 1020 * u, { font: `500 ${22 * u}px ${F.mono}`, color: rgba(WHITE, 0.85), align: 'center', ls: 4 * u });
 }
 
@@ -517,7 +517,7 @@ function scaleBack(ctx: C, W: number, _H: number, F: Fonts) {
     draw(y);
     line(ctx, [[rail - 14 * u, y], [rail + 14 * u, y]], WHITE, 3 * u);
     text(ctx, 'SCALE', rail + 40 * u, y - 34 * u, { font: `500 ${15 * u}px ${F.mono}`, color: rgba(WHITE, 0.6), ls: 3 * u });
-    text(ctx, v, rail + 38 * u, y + 26 * u, { font: `800 ${64 * u}px ${F.doto}`, color: i === 2 ? VIOLET : WHITE, ls: 1 * u });
+    text(ctx, v, rail + 38 * u, y + 26 * u, { font: `300 ${64 * u}px ${F.display}`, color: i === 2 ? VIOLET : WHITE, ls: 1 * u });
     text(ctx, name, 920 * u, y - 34 * u, { font: `500 ${15 * u}px ${F.mono}`, color: rgba(WHITE, 0.75), ls: 3 * u, align: 'right' });
     if (i < rows.length - 1) for (let t = 1; t < 5; t++) line(ctx, [[rail - 6 * u, y + (step * t) / 5], [rail + 6 * u, y + (step * t) / 5]], rgba(WHITE, 0.5), 1.2 * u);
   });
@@ -578,7 +578,7 @@ function swarmBack(ctx: C, W: number, _H: number, F: Fonts) {
       ctx.beginPath(); ctx.arc(cx, cy, R, 0, Math.PI * 2); ctx.stroke();
     }
   }
-  text(ctx, '1,000,000,000', 500 * u, 1030 * u, { font: `800 ${70 * u}px ${F.doto}`, color: WHITE, align: 'center', ls: 2 * u });
+  text(ctx, '1,000,000,000', 500 * u, 1030 * u, { font: `300 ${70 * u}px ${F.display}`, color: WHITE, align: 'center', ls: 2 * u });
   text(ctx, 'AGENTS. ONE FILESYSTEM.', 500 * u, 1100 * u, { font: `500 ${26 * u}px ${F.mono}`, color: WHITE, align: 'center', ls: 6 * u });
   lockup(ctx, 500 * u - lockupWidth(16 * u) / 2, 1160 * u, 16 * u, rgba(WHITE, 0.75));
 }
@@ -718,7 +718,7 @@ function sticker(ctx: C, id: StickerId, x: number, y: number, s: number, F: Font
       break;
     case 'ms':
       a.fillStyle = VIOLET; a.fillRect(30, 110, 340, 180);
-      T('ON DEMAND', 200, 230, `800 56px ${F.doto}`, INK);
+      T('ON DEMAND', 200, 230, `300 56px ${F.display}`, INK);
       break;
     case 'iso':
       a.fillStyle = '#f4f4f7'; a.fillRect(20, 120, 360, 160);
@@ -819,7 +819,9 @@ export function renderPrint(key: PrintKey, scale = 1) {
 
 /** Fonts loaded and the print's image tiles decoded: renderPrint can run. */
 function ready(key: PrintKey) {
-  return Promise.all([document.fonts.ready, loadAssets(PRINTS[key].assets ?? [])]);
+  // canvas text only uses a webfont once it is loaded: ask for the display face
+  const display = readFonts().display;
+  return Promise.all([document.fonts.load(`300 48px ${display}`).catch(() => []), document.fonts.ready, loadAssets(PRINTS[key].assets ?? [])]);
 }
 
 const cache = new Map<string, Promise<HTMLCanvasElement>>();

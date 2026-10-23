@@ -201,7 +201,7 @@ function sixteenBack(ctx: C, W: number, H: number, F: Fonts, p: Pal) {
   ctx.save(); ctx.translate(x0 + side + 30, y0 + side / 2); ctx.rotate(Math.PI / 2);
   txt(ctx, 'stateful', 0, 0, ax, p.fg, 'center', -0.4); ctx.restore();
   sixteenGrid(ctx, x0, y0, side, F);
-  foot(ctx, x0, x0 + side, H - 24, 'SIXTEEN FUTURES OF COMPUTE', 'PLATINUM · DROP 003', F, p);
+  foot(ctx, x0, x0 + side, H - 24, 'SIXTEEN FUTURES OF COMPUTE', 'PLATINUM · SUPPLY', F, p);
 }
 
 function sixteenPoster(ctx: C, W: number, H: number, F: Fonts) {
@@ -222,7 +222,7 @@ function sixteenPoster(ctx: C, W: number, H: number, F: Fonts) {
     x0, by + 22, 430, 14, F.sans, p.dim, 1.45);
   square(ctx, x0 + side - 22, by + 24, 22, p.fg);
   txt(ctx, 'PLATINUM.DEV', x0 + side - 34, by + 42, `500 13px ${F.mono}`, p.fg, 'right', 2.4);
-  foot(ctx, x0, x0 + side, H - 46, 'DROP 003', 'A2 · 420 × 594 MM', F, p);
+  foot(ctx, x0, x0 + side, H - 46, 'PLATINUM SUPPLY', 'A2 · 420 × 594 MM', F, p);
 }
 
 // ── 2. Agent Lab ──────────────────────────────────────────────────────────
@@ -436,7 +436,7 @@ function forkBack(ctx: C, W: number, H: number, F: Fonts, p: Pal) {
   const cy = gy + gh + 56;
   txt(ctx, '$ pt sandbox snapshot $SBX', x0, cy, `500 15px ${F.mono}`, p.fg);
   txt(ctx, '$ for i in $(seq 1024); do pt sandbox fork $SBX & done', x0, cy + 24, `500 15px ${F.mono}`, p.fg);
-  txt(ctx, '1,024', x1, cy + 22, `700 44px ${F.doto}`, p.accent, 'right');
+  txt(ctx, '1,024', x1, cy + 22, `300 44px ${F.display}`, p.accent, 'right');
   foot(ctx, x0, x1, H - 24, 'FORK BOMB', 'EVERY COPY STARTS IDENTICAL', F, p);
 }
 
@@ -469,7 +469,7 @@ function specimenBack(ctx: C, W: number, H: number, F: Fonts, p: Pal) {
     txt(ctx, g.scale, x0 + 330, y + 80, `300 40px ${F.sans}`, i === 5 ? p.accent : p.fg, 'left', -0.6);
     txt(ctx, g.note, x0 + 330, y + 118, `400 17px ${F.sans}`, p.dim);
   });
-  foot(ctx, x0, x1, H - 24, 'PT · 78 · 195.084', 'PLATINUM · DROP 003', F, p);
+  foot(ctx, x0, x1, H - 24, 'PT · 78 · 195.084', 'PLATINUM · SUPPLY', F, p);
 }
 
 /** The six scales, read down the sleeve. */
@@ -542,7 +542,7 @@ function zeroBack(ctx: C, W: number, H: number, F: Fonts, p: Pal) {
   const fy = y0 + LOG.length * lh + 20;
   hair(ctx, [[x0, fy], [x1, fy]], p.faint, 1.2);
   txt(ctx, 'PROMPTS AND OUTPUTS ARE NEVER STORED OR USED FOR TRAINING.', x0, fy + 36, `500 14px ${F.mono}`, p.fg, 'left', 1.6);
-  foot(ctx, x0, x1, H - 24, 'ZERO RETENTION', 'PLATINUM · DROP 003', F, p);
+  foot(ctx, x0, x1, H - 24, 'ZERO RETENTION', 'PLATINUM · SUPPLY', F, p);
 }
 
 // ── 6. The Lifecycle Tour ─────────────────────────────────────────────────
@@ -590,7 +590,7 @@ function tourBack(ctx: C, W: number, H: number, F: Fonts, p: Pal) {
   const y0 = 650, lh = 52;
   DATES.forEach(([d1, ev, venue, sold], i) => {
     const y = y0 + i * lh;
-    txt(ctx, d1, x0, y, `700 22px ${F.doto}`, p.dim);
+    txt(ctx, d1, x0, y, `300 22px ${F.display}`, p.dim);
     txt(ctx, ev, x0 + 120, y, `600 21px ${F.mono}`, p.fg, 'left', 1.2);
     ctx.font = `600 21px ${F.mono}`;
     const ew = ctx.measureText(ev).width + 1.2 * ev.length;

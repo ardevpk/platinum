@@ -47,7 +47,7 @@ const HOODIE_SPECS = (back: string): [string, string][] => [
   ['Back', back],
   ['Fit', 'Boxy, dropped shoulder'],
 ];
-const DROP = { name: 'Drop 003', light: '#8b7bff' };
+const DROP = { name: 'Sixteen Futures', light: '#8b7bff' };
 
 function tee(o: {
   slug: string; name: string; price?: number; g: Garment; back: string; ratio: number; front: Placement;
@@ -73,7 +73,7 @@ const SIXTEEN_COPY = [
   'Pictures from our own plates, the team’s homepage renders and NASA photographs of the planet. One plain square on the chest.',
 ];
 
-export const DROP_003: Product[] = [
+const RAW: Product[] = [
   tee({ slug: 'sixteen-futures-tee', name: 'Sixteen Futures Tee', g: TEE.black, back: 'd3-sixteen-back', ratio: 1.04, front: teeSquare(TEE.black),
     blurb: 'Sixteen futures of compute, captioned.', description: SIXTEEN_COPY, backSpec: 'Direct-to-garment, full colour, 12 × 12.5 in', frontSpec: 'Plain square, 1.5 in' }),
   tee({ slug: 'sixteen-futures-tee-bone', name: 'Sixteen Futures Tee', g: TEE.bone, back: 'd3-sixteen-back', ratio: 1.04, front: teeCaption('sixteen', TEE.bone),
@@ -181,3 +181,13 @@ export const DROP_003: Product[] = [
     printFile: { key: k('d3-sixteen-poster'), scale: 4.96, label: 'Poster, PNG 4960 × 7014' },
   },
 ];
+
+// Each piece belongs to its concept, not to a drop.
+const CONCEPT: [string, string, string][] = [
+  ['sixteen-futures', 'Sixteen Futures', '#8b7bff'], ['agent-lab', 'Agent Lab', '#4dff9a'], ['fork-bomb', 'Fork Bomb', '#8b7bff'],
+  ['specimen-sheet', 'Specimen Sheet', '#3d6bff'], ['zero-retention', 'Zero Retention', '#ff5b35'], ['lifecycle-tour', 'Lifecycle World Tour', '#8b7bff'],
+];
+export const DROP_003: Product[] = RAW.map((p) => {
+  const c = CONCEPT.find(([pre]) => p.slug.startsWith(pre));
+  return c ? { ...p, line: { name: c[1], light: c[2] } } : p;
+});

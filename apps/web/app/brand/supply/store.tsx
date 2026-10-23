@@ -2,7 +2,7 @@
 
 // The Supply shell, in the brand's own clothes: ink, a translucent header with
 // the PLATINUM supply lockup centred, the page, a clean link footer and the
-// site's reveal footer underneath. Drop 002 is sold out, so the bag only says
+// site's reveal footer underneath. Everything is sold out, so the bag only says
 // so; nothing can be added.
 
 import Link from 'next/link';
@@ -45,7 +45,7 @@ export default function SupplyShell({ children }: { children: React.ReactNode })
             <Link href="/">platinum.dev</Link>
             <Link href="/contact">Contact</Link>
           </div>
-          <div className="sp-foot-meta">Drop 002 · Sandbox Program · Every print drawn in code</div>
+          <div className="sp-foot-meta">Platinum Supply · Every print drawn in code</div>
         </footer>
       </div>
       <RevealFooter base={false} />
@@ -57,7 +57,7 @@ export default function SupplyShell({ children }: { children: React.ReactNode })
           <button className="sp-x" onClick={() => setOpen(false)} aria-label="Close">Close</button>
         </div>
         <div className="sp-empty">
-          <p className="sp-empty-h">Drop 002 is sold out.</p>
+          <p className="sp-empty-h">Everything is sold out.</p>
           <p>Every piece is gone. The next drop is in the works.</p>
           <Link href="/contact" className="sp-link" onClick={() => setOpen(false)}>Ask about the next drop →</Link>
         </div>
