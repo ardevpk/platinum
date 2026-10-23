@@ -1,8 +1,7 @@
 // The Platinum mark and wordmark, v2.
 //
 // Mark: the plain, filled square (decided 2026-10-23). The face-centred
-// version — the square with its centre atom knocked out — is retired; the
-// 'face' variant survives only for the brand book's history.
+// version with a centre hole is retired; 'face' now draws the plain square.
 //
 // Wordmark: drawn, not typeset (geometry in wordmark-geometry.mjs). A light
 // wide monoline whose A carries the mark's atom instead of a crossbar.
@@ -10,7 +9,7 @@
 //
 // Everything draws in currentColor, exactly like the v1 PtLogo.
 
-import { CAP, CUTS, MARK_GAP, faceMarkPathAt, layoutWord, markPathAt } from './wordmark-geometry.mjs';
+import { CAP, CUTS, MARK_GAP, layoutWord, markPathAt } from './wordmark-geometry.mjs';
 import { SYNC_CAP, SYNC_PATH, SYNC_WIDTH } from './syncopate-wordmark.mjs';
 import { UNB_CAP, UNB_PATH, UNB_WIDTH } from './unbounded-wordmark.mjs';
 
@@ -20,7 +19,6 @@ export type MarkVariant = 'face' | 'plain' | 'port' | 'shell';
 
 export function markPath(v: MarkVariant) {
   switch (v) {
-    case 'face': return faceMarkPathAt(0, 0, 24); // retired; shown only in the brand book's history
     case 'plain': return markPathAt(0, 0, 24);
     case 'port': return 'M0 0H24V18H18V24H0Z';
     case 'shell': return 'M0 0H24V24H0Z M2 2V22H22V2Z M6 6H18V18H6Z';
@@ -29,7 +27,7 @@ export function markPath(v: MarkVariant) {
 }
 
 export function PtMark({ size = 24, variant = 'plain', style }: { size?: number; variant?: MarkVariant; style?: React.CSSProperties }) {
-  const v = size < 16 && variant === 'face' ? 'plain' : variant;
+  const v = variant === 'face' ? 'plain' : variant;
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden style={{ display: 'block', flexShrink: 0, ...style }}>
       <path d={markPath(v)} fill="currentColor" fillRule="evenodd" />
