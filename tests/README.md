@@ -31,7 +31,17 @@ need a migrated database, and host tests need Linux capabilities.
     from the corrected clock without negative token debt. The preview protocol
     and token-bucket regressions use local servers/injected clocks, not fleet
     certification.
-12. Native HTTP streaming needs its own runtime/OS calibration, not just a
+12. The complete edge streaming suite runs through `bun run test`, including a
+    preflight against the production Bun floor. The local-development bypass
+    cannot authorize test evidence. Pure runtime-version unit tests may still
+    be invoked directly on older Bun; streaming results from it are not valid.
+13. A failed response must close both the upstream work and the downstream
+    connection, not merely release a semaphore. `proxy-streams` runs real
+    loopback socket/HTTP fixtures in separate processes, without a database.
+    Healthy buffered drains retain their long timeout; failed bodies get a
+    short finite teardown timeout. Neither these checks nor local runtime
+    preflights certify a live fleet.
+14. Native HTTP streaming needs its own runtime/OS calibration, not just a
     version floor. Run `bun --no-env-file tests/test.ts run native-http-calibration`
     or `bun --cwd apps/edge run calibrate:runtime`. The integration suite uses
     two competing processes and 32 complete 64 MiB downloads, without retries.
@@ -40,6 +50,11 @@ need a migrated database, and host tests need Linux capabilities.
     Local Darwin arm64 runs captured `InvalidHTTPResponse` on Bun 1.4.2 and
     independently inspected malformed chunk framing on 1.4.3/1.4.4. A passing
     cohort on another runtime/OS cannot erase those failures or certify a fleet.
+    Runtime pins stay unchanged until a replacement is independently proved.
+15. Healthy rate-limited fixtures need a finite no-demand budget longer than
+    their complete planned drain: native/socket buffering can hide application
+    pulls while the reader progresses. Failure routes retain their accelerated
+    deadlines; calibrating a fixture must not change the production timeout.
 
 ## Running everything against a region
 

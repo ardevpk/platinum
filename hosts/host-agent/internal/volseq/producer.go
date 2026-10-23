@@ -88,6 +88,9 @@ type ProducerStats struct {
 // Producer turns one replica's guest changes into ops.
 type Producer struct {
 	cfg ProducerConfig
+	// Timer.Reset may start another callback before its previous one returns.
+	// Serialize snapshots through queue publication, without blocking Note on I/O.
+	flushMu sync.Mutex
 
 	mu      sync.Mutex
 	dirty   map[string]time.Time // path -> first noted since its last read
@@ -146,8 +149,11 @@ func (p *Producer) armLocked(d time.Duration) {
 
 // Flush reads every dirty path now and queues its ops.
 func (p *Producer) Flush() {
+	p.flushMu.Lock()
+	defer p.flushMu.Unlock()
+
 	p.mu.Lock()
-	if p.closed {
+	if p.closed || len(p.dirty) == 0 {
 		p.mu.Unlock()
 		return
 	}
@@ -305,8 +311,11 @@ func (p *Producer) readOne(rel string, dirty map[string]time.Time, now time.Time
 		return nil, false
 	}
 	cur, hasRec := p.cfg.Versions.Get(rel)
-	if hasRec && !cur.Unknown && !cur.Gone && st.Exists && cur.At.Same(st) {
-		return nil, false // what this host already knows to be there
+	// A guest note can change same-size bytes within one timestamp tick, or
+	// restore mtime explicitly. Matching metadata cannot skip a regular-file
+	// snapshot; sync/apply still use Stat.Same for their guarded renames.
+	if hasRec && !cur.Unknown && !cur.Gone && st.Exists && !st.IsReg() && cur.At.Same(st) {
+		return nil, false
 	}
 	if hasRec && cur.Gone && !st.Exists {
 		return nil, false

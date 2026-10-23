@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "PT_EDGE_ALLOW_DEV_SECRET=1 bun --watch src/server.ts",
     "start": "bun src/server.ts",
+    "test": "bun src/testRuntime.ts && bun test",
     "calibrate:runtime": "bun --no-env-file src/bunRuntimeCalibration.ts"
   },
   "dependencies": {
