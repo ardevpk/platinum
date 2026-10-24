@@ -224,6 +224,13 @@ cleanup record. The unindexed self-FK probe scanned 33,373 buffers versus 2
 after indexing; this identifies a future investigation, not an additional
 production index or a qualified hard-delete performance claim.
 
+Deletion audit migration `0153` adds nullable descriptor and bucket locators
+and updates the existing tombstone/hard-delete recording function. It changes
+neither trigger firing rules nor 30/90-day retention. Existing history remains
+NULL where those locators were never recorded; do not backfill it from today's
+storage configuration. This transactional migration creates no hot-table index.
+The unqualified parent-FK experiment is not part of this correctness release.
+
 **lock_timeout.** The migrator sets `SET LOCAL lock_timeout` (default `10s`,
 override with `PT_MIGRATE_LOCK_TIMEOUT`, forwarded by `infra/deploy-bundle.sh`)
 as the first statement of the migration transaction. It bounds how long a

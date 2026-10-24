@@ -182,6 +182,46 @@ describe('the 30-day purge and the system-destroyed exemption', () => {
     expect(await alive(user)).toBe(true);
     expect(await alive(sys)).toBe(true);
   });
+
+  dbTest('purging a parent detaches live AND younger tombstoned children without changing their data', async () => {
+    const parent = await tombstoned({ ageDays: 31, cause: null });
+    const live = await makeSandbox(pg!, { orgId, templateId: tplId, hostId }, { state: 'archived' });
+    made.push(live);
+    const deleted = await tombstoned({ ageDays: 5, cause: null });
+    const children = [live, deleted];
+    const linked = await pg!`
+      UPDATE sandboxes SET parent_id = ${parent},
+             metadata = jsonb_build_object('purgeChild', id),
+             env_vars = '{"KEEP":"child data"}'::jsonb
+       WHERE id IN ${pg!(children)} RETURNING id`;
+    expect(linked.map((r) => r.id).sort()).toEqual([...children].sort());
+    const before = await pg!`
+      SELECT id, parent_id, to_jsonb(s) - 'parent_id' AS data
+        FROM sandboxes s WHERE id IN ${pg!(children)} ORDER BY id`;
+    expect(before.map((r) => r.parent_id)).toEqual([parent, parent]);
+
+    await purgeSoftDeletedSandboxes();
+
+    expect(await alive(parent)).toBe(false);
+    const after = await pg!`
+      SELECT id, parent_id, to_jsonb(s) - 'parent_id' AS data
+        FROM sandboxes s WHERE id IN ${pg!(children)} ORDER BY id`;
+    expect(after.map((r) => r.id)).toEqual(before.map((r) => r.id));
+    expect(after.map((r) => r.parent_id)).toEqual([null, null]);
+    expect(after.map((r) => r.data)).toEqual(before.map((r) => r.data));
+    for (const child of children) {
+      const hardDeletes = await pg!`
+        SELECT id FROM sandbox_deletions WHERE sandbox_id = ${child} AND hard_deleted`;
+      expect(hardDeletes.length, 'detaching a child is not deleting it').toBe(0);
+    }
+    const hardDeletes = await pg!`
+      SELECT org_id, backup_s3_key, hard_deleted FROM sandbox_deletions
+       WHERE sandbox_id = ${parent} AND hard_deleted`;
+    expect(hardDeletes.length).toBe(1);
+    expect(hardDeletes[0].org_id).toBe(orgId);
+    expect(hardDeletes[0].backup_s3_key).toBe(`prod/backups/${parent}.tar.zst`);
+  });
+
 });
 
 describe('the ledger the exemption is keyed on', () => {
