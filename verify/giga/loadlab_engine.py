@@ -1234,9 +1234,11 @@ def apply_verdict(summary, spec, state, error=None):
 
 class Run:
     def __init__(self, spec, rid):
+        import dynamic_cases
         self.spec, self.id = spec, rid
         self.rd = RunDir(rid)
         self.stop = threading.Event()
+        self.case_mutation_admission = dynamic_cases.MutationAdmission(8)
         self.load_stop = threading.Event()   # set when the load phase ends (scenario generators stop)
         self.stopped_by = None
         self.tap = Tap()
@@ -1828,7 +1830,7 @@ class Run:
             started = time.time()
             try:
                 result = core.run_check(core.REGISTRY[cid], ctx.t, self.id, deadline=deadline, stop=self.stop,
-                                        prepare=lambda client: self.tap.wrap(client, "case"))
+                                        prepare=self._prepare_case)
             except Exception as exc:  # noqa: BLE001
                 result = {"status": "fail" if isinstance(exc, core.Fail) else "error",
                           "detail": f"{type(exc).__name__}: {exc}", "metrics": {},
@@ -1888,19 +1890,46 @@ class Run:
                     with self._recovery_lock:
                         self.recovery["worker_errors"].append(f"{row} teardown: {type(exc).__name__}: {exc}")
 
+    def _prepare_case(self, ctx):
+        """Only registered correctness cases use transport-level admission.
+
+        Native bank fixtures receive the same budget directly; load generators and
+        measured workflow/victim, load-category and performance clients never inherit it.
+        """
+        import dynamic_cases
+        if ctx.check.kind != "correctness" or ctx.check.category in ("load", "continuity"):
+            return self.tap.wrap(ctx, "case")
+        deadline = (time.monotonic() + max(0, ctx.deadline - time.time())
+                    if ctx.deadline is not None else float("inf"))
+        ctx._case_guard = dynamic_cases.Guard(deadline, ctx.stop, request_timeout=float("inf"))
+        ctx._case_local = threading.local()
+        ctx._case_mutation_admission = self.case_mutation_admission
+        ctx._case_cleanup_guard = lambda timeout=None: dynamic_cases.Guard(
+            time.monotonic() + (120 if timeout is None else timeout), request_timeout=float("inf"))
+        return self.tap.wrap(ctx, "case")
+
     def _checks_loop(self, ctx, end):
         ids = self.spec["checks"]
         if not ids:
             return
         i = 0
+        reserve = {}
         while time.time() < end and not self.stop.is_set():
             cid = ids[i % len(ids)]
+            check = core.REGISTRY[cid]
+            remaining = end - time.time()
+            if (check.kind == "correctness" and check.category not in ("load", "continuity")
+                    and cid in reserve and remaining < reserve[cid]):
+                self.rd.event("check_admission", check=cid, status="insufficient_repeat_budget",
+                              remaining_s=remaining, observed_headroom_s=reserve[cid])
+                return
             i += 1
             st = self.checks.setdefault(cid, {"pass": 0, "fail": 0, "skip": 0, "error": 0, "last_fail": None})
             started = time.time()
+            clock0 = time.monotonic()
             try:
                 r = core.run_check(core.REGISTRY[cid], ctx.t, self.id, deadline=end, stop=self.stop,
-                                   prepare=lambda client: self.tap.wrap(client, "case"))
+                                   prepare=self._prepare_case)
             except Exception as exc:  # noqa: BLE001
                 st["error"] += 1
                 st["last_error"] = f"{type(exc).__name__}: {exc}"[:300]
@@ -1909,6 +1938,7 @@ class Run:
                 self.worker_errors.append(f"check {cid}: {st['last_error']}")
                 return
             ended = time.time()
+            reserve[cid] = max(reserve.get(cid, 0), 2 * (time.monotonic() - clock0))
             key = r["status"] if r["status"] in ("pass", "skip", "fail") else "error"
             st[key] += 1
             st.setdefault("observations", []).append({"status": key, "t": [started, ended],
@@ -1961,7 +1991,6 @@ class Run:
             import concurrent.futures as futures
             target = replace(ctx.t, budget_sandboxes=min(ctx.t.budget_sandboxes, self.spec["case_sandbox_budget"]),
                              run_budget=self.spec["case_sandbox_budget"], run_created=0)
-            mutation_admission = dynamic_cases.MutationAdmission(8)
             selected = set(ids)
             families = {}
             for definition in definitions:
@@ -1977,7 +2006,7 @@ class Run:
                 return dynamic_cases.run_cases(
                     case_ctx, case_ids, deadline_s=remaining, per_case_s=policy["per_case_s"],
                     cleanup_s=policy["cleanup_s"], cancel=self.stop, request_timeout=policy["request_timeout_s"],
-                    on_result=progress, mutation_admission=mutation_admission)
+                    on_result=progress, mutation_admission=self.case_mutation_admission)
 
             with futures.ThreadPoolExecutor(max_workers=policy["family_concurrency"]) as executor:
                 pending = [executor.submit(run_family, case_ids) for case_ids in families.values()]
