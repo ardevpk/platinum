@@ -193,7 +193,7 @@ class _Mock:
                      "iowait": round(max(0.0, 0.05 * intensity * wave + rng.uniform(-0.02, 0.02)), 3),
                      "disk_busy": round(min(1.0, 0.2 * intensity * wave), 3), "net_rx_mbs": round(60 * intensity * wave, 1),
                      "net_tx_mbs": round(18 * intensity, 1), "vms": 20 + int(10 * intensity)}
-                 for i, h in enumerate(["195.154.103.233", "195.154.103.228"][: (2 if sp.get("target") == "lane" else 1)])}
+                 for i, h in enumerate(["62.210.216.178", "62.210.216.164"][: (2 if sp.get("target") == "lane" else 1)])}
         if noh:
             hosts = {}
         hot = cpu > 0.9
@@ -221,7 +221,7 @@ class _Mock:
                "state": st, "phase": ("load" if st == "warmup" else None), "created": r["created"], "started": q,
                "running_since": w if st not in ("queued", "launching", "warmup") else None,
                "ended": e if st in ("done", "stopped") else None, "holder": None, "host_access": not noh,
-               "hosts": [] if noh else ["195.154.103.233", "195.154.103.228"][: (2 if r["spec"].get("target") == "lane" else 1)],
+               "hosts": [] if noh else ["62.210.216.178", "62.210.216.164"][: (2 if r["spec"].get("target") == "lane" else 1)],
                "host_note": "no host access: Dev hosts are not reachable from the bench CP (CP-side metrics only)" if noh else None}
         if st in ("done", "stopped"):
             out["summary"] = self.summary(r, q, e)

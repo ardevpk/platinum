@@ -146,7 +146,7 @@ set -euo pipefail
 SHA=$1; PROOF=${2:-0}; SHA12=${SHA:0:12}; WANT=git:$SHA12; CP_WANT=git:$SHA
 D=$(cd "$(dirname "$0")" && pwd)
 LANE_CP=root@78.232.61.154; CP_KEY=/root/.ssh/lane_cp_ed25519; CP_URL=http://78.232.61.154:3000
-LANE_HOSTS=(195.154.103.233 195.154.103.228); HOST_KEY=/root/.ssh/lane_hosts_ed25519
+LANE_HOSTS=(62.210.216.178 62.210.216.164); HOST_KEY=/root/.ssh/lane_hosts_ed25519
 SSHO=(-o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=40)
 log() { printf '[%s] %s\n' "$(date -u +%T)" "$*"; }
 die() { log "FAIL: $*"; echo "FAIL $*" > "$D/status"; exit 1; }
