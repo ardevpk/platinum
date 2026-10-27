@@ -142,8 +142,9 @@ cat > "$B/remote.sh" <<'REMOTE'
 #!/bin/bash
 # Runs on the bench CP, inside lane-run (the lane lock is held for all of it). Written by lane-roll.sh.
 set -euo pipefail
-# Host agents stamp git:<sha12>; the CP serves the full SHA, which the PR benchmark worker requires.
-SHA=$1; PROOF=${2:-0}; SHA12=${SHA:0:12}; WANT=git:$SHA12; CP_WANT=git:$SHA
+# The CP serves git:<sha12> like prod: the CP-served host installer only accepts a bundle whose
+# host-agent stamp (git:<sha12>) equals SOURCE_VERSION, and the PR benchmark accepts it (#2054).
+SHA=$1; PROOF=${2:-0}; SHA12=${SHA:0:12}; WANT=git:$SHA12; CP_WANT=$WANT
 D=$(cd "$(dirname "$0")" && pwd)
 LANE_CP=root@78.232.61.154; CP_KEY=/root/.ssh/lane_cp_ed25519; CP_URL=http://78.232.61.154:3000
 LANE_HOSTS=(62.210.216.178 62.210.216.164); HOST_KEY=/root/.ssh/lane_hosts_ed25519
@@ -181,7 +182,7 @@ Q
 log "cp: install, migrate, restart"
 cpsh "bash -s -- $SHA" <<'CP'
 set -euo pipefail
-SHA=$1; SHA12=${SHA:0:12}; WANT=git:$SHA
+SHA=$1; SHA12=${SHA:0:12}; WANT=git:$SHA12
 ENVF=/etc/platinum/control-plane.env; LEDGER=/etc/platinum/lane-hand-migrations.ledger
 STAGE=/tmp/lane-roll-$SHA12
 ver() { curl -s --max-time 5 http://127.0.0.1:3000/ | python3 -c 'import sys, json; print(json.load(sys.stdin).get("sourceVersion", ""))' 2>/dev/null || true; }
