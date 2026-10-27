@@ -36,6 +36,19 @@ import loadlab_metrics as metrics
 from core import Ctx, Skip, Target
 
 
+class _LocalHTTPServer(http.server.ThreadingHTTPServer):
+    # The fixture must accept the existing twenty-client burst without overflow.
+    request_queue_size = 64
+
+
+def _remove_owned_directory(directory):
+    try:
+        shutil.rmtree(directory)
+    except FileNotFoundError:
+        if directory.exists():
+            raise
+
+
 class LocalPlatform:
     def __init__(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -98,7 +111,7 @@ class LocalPlatform:
                 except (BrokenPipeError, ConnectionResetError):
                     pass  # The deadline regression intentionally disconnects.
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = _LocalHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = False
         self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         self.thread.start()
@@ -118,7 +131,7 @@ class LocalPlatform:
         elif source is None:
             destination.mkdir()
         else:
-            shutil.copytree(source, destination)
+            shutil.copytree(source, destination, symlinks=True)
         self.disks[sid], self.states[sid] = destination, "running"
         self.names[sid], self.metadata[sid] = name, metadata or {}
         return sid
@@ -160,6 +173,9 @@ class LocalPlatform:
                 if self.fault == "cleanup":
                     return 503, {"code": "busy"}, {}
                 self.deleted.append(sid)
+                directory = self.disks[sid]
+                if not any(other != sid and path == directory for other, path in self.disks.items()):
+                    _remove_owned_directory(directory)
                 del self.disks[sid]
                 del self.states[sid]
                 return 204, b"", {}
@@ -210,13 +226,16 @@ class LocalPlatform:
             dest = Path(self.tmp.name, snap)
             if dest.exists():
                 shutil.rmtree(dest)
-            shutil.copytree(self.disks[sid], dest)
+            shutil.copytree(self.disks[sid], dest, symlinks=True)
             self.snaps[(sid, snap)] = dest
             return 202, {"id": self.wrong_ids.get("snapshot", snap)}, {}
         if operation == "snapshots":
             if method == "DELETE":
                 self.deleted_snapshots.append((sid, parts[4]))
                 if self.fault != "snapshot_delete_noop":
+                    directory = self.snaps.get((sid, parts[4]))
+                    if directory is not None:
+                        _remove_owned_directory(directory)
                     self.snaps.pop((sid, parts[4]), None)
                 return 204, b"", {}
             return 200, [{"id": snap, "sandboxId": box} for box, snap in self.snaps if box == sid], {}
@@ -225,7 +244,7 @@ class LocalPlatform:
             self.restored_snapshots.append((sid, snap))
             if self.fault != "restore":
                 shutil.rmtree(self.disks[sid])
-                shutil.copytree(self.snaps[(sid, snap)], self.disks[sid])
+                shutil.copytree(self.snaps[(sid, snap)], self.disks[sid], symlinks=True)
             return 200, {"id": self.wrong_ids.get("restore", sid), "snapshot_id": snap}, {}
         if operation in ("fork", "clone"):
             snap = body.get("snapshot_id")
@@ -233,7 +252,7 @@ class LocalPlatform:
                 self.snapshot_serial += 1
                 snap = "snap_local_" + str(self.snapshot_serial)
                 destination = Path(self.tmp.name, snap)
-                shutil.copytree(self.disks[sid], destination)
+                shutil.copytree(self.disks[sid], destination, symlinks=True)
                 self.snaps[(sid, snap)] = destination
             source = self.snaps[(sid, snap)] if snap else self.disks[sid]
             if operation == "clone" and self.fault == "clone_live_head":
@@ -1238,8 +1257,8 @@ class DynamicCasesTests(unittest.TestCase):
                     return 429, {"code": "rate_limited"}, {}
             return original(method, path, data)
 
-        with patch.object(dynamic.time, "monotonic", side_effect=clock.monotonic), \
-             patch.object(dynamic.time, "sleep", side_effect=clock.sleep), \
+        with patch.object(dynamic, "time", SimpleNamespace(
+                monotonic=clock.monotonic, sleep=clock.sleep, time=time.time)), \
              patch.object(self.platform, "dispatch", side_effect=reject_cleanup):
             result = dynamic.run_cases(self.ctx, [self.case("ranges")["case_id"]],
                                        fixture=self.fixture, mutation_admission=admission,
@@ -2300,6 +2319,65 @@ class DynamicCasesTests(unittest.TestCase):
 
 
 class LocalPlatformLifetimeTests(unittest.TestCase):
+    def test_delete_accepts_owned_backing_directories_already_removed_by_case_cleanup(self):
+        platform = LocalPlatform()
+        self.addCleanup(platform.close)
+        ctx = Ctx(Target("offline", f"http://127.0.0.1:{platform.server.server_port}",
+                         "not-a-credential"), "already-cleaned-backing")
+        sid, _ = ctx.create()
+        code, result, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/snapshot", {})
+        self.assertEqual(code, 202)
+        snap = result["id"]
+        shutil.rmtree(platform.snaps[(sid, snap)])
+        self.assertEqual(ctx.req("DELETE", f"/v1/sandboxes/{sid}/snapshots/{snap}")[0], 204)
+        shutil.rmtree(platform.disks[sid])
+        self.assertEqual(ctx.delete(sid), 204)
+        self.assertFalse(platform.disks)
+        self.assertFalse(platform.snaps)
+
+    def test_real_backing_deletion_error_retains_ownership_and_does_not_acknowledge_success(self):
+        platform = LocalPlatform()
+        self.addCleanup(platform.close)
+        ctx = Ctx(Target("offline", f"http://127.0.0.1:{platform.server.server_port}",
+                         "not-a-credential"), "failed-backing-delete")
+        sid, _ = ctx.create()
+        directory = platform.disks[sid]
+        shutil.rmtree(directory)
+        directory.write_bytes(b"unexpected-backing-type")
+        self.assertEqual(ctx.delete(sid), 500)
+        self.assertIn(sid, platform.disks)
+        self.assertEqual(directory.read_bytes(), b"unexpected-backing-type")
+
+    def test_snapshot_delete_reclaims_files_without_deleting_source(self):
+        platform = LocalPlatform()
+        self.addCleanup(platform.close)
+        platform.root = "/root"
+        ctx = Ctx(Target("offline", f"http://127.0.0.1:{platform.server.server_port}",
+                         "not-a-credential"), "snapshot-delete-files")
+        sid, _ = ctx.create()
+        ctx.exec(sid, "printf retained-source > /root/data")
+        code, result, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/snapshot", {})
+        self.assertEqual(code, 202)
+        snap = result["id"]
+        directory = platform.snaps[(sid, snap)]
+        self.assertEqual(ctx.req("DELETE", f"/v1/sandboxes/{sid}/snapshots/{snap}")[0], 204)
+        self.assertFalse(directory.exists())
+        self.assertEqual((platform.disks[sid] / "data").read_bytes(), b"retained-source")
+
+    def test_sandbox_delete_reclaims_owned_files_without_following_external_links(self):
+        platform = LocalPlatform()
+        self.addCleanup(platform.close)
+        ctx = Ctx(Target("offline", f"http://127.0.0.1:{platform.server.server_port}",
+                         "not-a-credential"), "sandbox-delete-files")
+        sid, _ = ctx.create()
+        directory = platform.disks[sid]
+        protected = platform.disks[platform.new_box()]
+        (protected / "sentinel").write_bytes(b"independent-owned-state")
+        (directory / "external").symlink_to(protected, target_is_directory=True)
+        self.assertEqual(ctx.delete(sid), 204)
+        self.assertFalse(directory.exists())
+        self.assertEqual((protected / "sentinel").read_bytes(), b"independent-owned-state")
+
     def test_close_drains_request_users_before_removing_owned_files(self):
         platform = LocalPlatform()
         owned = Path(platform.tmp.name) / "request-owned"
