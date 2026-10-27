@@ -142,11 +142,12 @@ cat > "$B/remote.sh" <<'REMOTE'
 #!/bin/bash
 # Runs on the bench CP, inside lane-run (the lane lock is held for all of it). Written by lane-roll.sh.
 set -euo pipefail
-SHA=$1; PROOF=${2:-0}; SHA12=${SHA:0:12}; WANT=git:$SHA12
+# Host agents stamp git:<sha12>; the CP serves the full SHA, which the PR benchmark worker requires.
+SHA=$1; PROOF=${2:-0}; SHA12=${SHA:0:12}; WANT=git:$SHA12; CP_WANT=git:$SHA
 D=$(cd "$(dirname "$0")" && pwd)
 LANE_CP=root@78.232.61.154; CP_KEY=/root/.ssh/lane_cp_ed25519; CP_URL=http://78.232.61.154:3000
 LANE_HOSTS=(195.154.103.233 195.154.103.228); HOST_KEY=/root/.ssh/lane_hosts_ed25519
-SSHO=(-o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=40)
+SSHO=(-o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=40)
 log() { printf '[%s] %s\n' "$(date -u +%T)" "$*"; }
 die() { log "FAIL: $*"; echo "FAIL $*" > "$D/status"; exit 1; }
 trap 'rc=$?; if [ $rc -ne 0 ] && ! grep -q . "$D/status" 2>/dev/null; then echo "FAIL exit $rc" > "$D/status"; fi' EXIT
@@ -178,9 +179,9 @@ print("\n".join(f"export {k}={shlex.quote(str(v))}" for k, v in env.items()))')"
 exec psql -X -q -At -F'|' -v ON_ERROR_STOP=1 "$@"
 Q
 log "cp: install, migrate, restart"
-cpsh "bash -s -- $SHA12" <<'CP'
+cpsh "bash -s -- $SHA" <<'CP'
 set -euo pipefail
-SHA12=$1; WANT=git:$SHA12
+SHA=$1; SHA12=${SHA:0:12}; WANT=git:$SHA
 ENVF=/etc/platinum/control-plane.env; LEDGER=/etc/platinum/lane-hand-migrations.ledger
 STAGE=/tmp/lane-roll-$SHA12
 ver() { curl -s --max-time 5 http://127.0.0.1:3000/ | python3 -c 'import sys, json; print(json.load(sys.stdin).get("sourceVersion", ""))' 2>/dev/null || true; }
@@ -245,7 +246,7 @@ echo "cp: ${before:-unknown} -> $v, /health $h"
 rm -rf "$STAGE" "$STAGE.tar" "$STAGE-dist"
 CP
 pub=$(curl -s --max-time 10 "$CP_URL/" | python3 -c 'import sys, json; print(json.load(sys.stdin).get("sourceVersion", ""))' || true)
-[ "$pub" = "$WANT" ] || die "public GET $CP_URL/ reports '${pub:-nothing}', not $WANT"
+[ "$pub" = "$CP_WANT" ] || die "public GET $CP_URL/ reports '${pub:-nothing}', not $CP_WANT"
 log "cp: $CP_URL/ serves $pub"
 
 # ── 2. config parity with prod ──────────────────────────────────────────────
@@ -321,20 +322,26 @@ for ip in "${LANE_HOSTS[@]}"; do
 done
 
 log "lane: CP $pub; hosts: $(echo "select string_agg(public_ip || ' ' || state || ' ' || agent_version, '; ' order by public_ip) from hosts" | cpq)"
-echo "PASS roll $WANT" > "$D/status"
+echo "PASS roll $CP_WANT" > "$D/status"
 
 # ── 4. proof, same lock ─────────────────────────────────────────────────────
 if [ "$PROOF" = 1 ]; then
   log "proof: giga correctness (light, --parallel 2)"
+  gr=0
   ( cd /opt/giga && python3 giga.py run --target lane --only correctness --cost light --parallel 2 \
-      --out "/var/lib/giga/lane-roll-$SHA12.jsonl" --label "lane-roll-$SHA12" ) > "$D/giga.log" 2>&1 || true
+      --out "/var/lib/giga/lane-roll-$SHA12.jsonl" --label "lane-roll-$SHA12" ) > "$D/giga.log" 2>&1 || gr=$?
   grep -E '^(FAIL|ERROR)' "$D/giga.log" | cut -c1-220 | sed 's/^/    /' || true
   gsum=$(grep -E ' run [0-9T]+-[0-9a-f]+ .*pass' "$D/giga.log" | tail -1 || true)
   log "proof: $gsum"
   log "proof: ch_round --lane (3 local + 2 remote resumes per host)"
   cr=0; python3 -I "$D/ch_round.py" --lane --local 3 --remote 2 --alive 30 --out "$D/ch_round.json" > "$D/ch_round.log" 2>&1 || cr=$?
   sed 's/^/    /' "$D/ch_round.log" | tail -8
-  echo "PASS roll $WANT; giga: ${gsum#*: }; ch_round: $([ $cr = 0 ] && echo PASS || echo FAIL)" > "$D/status"
+  if [ "$gr" -ne 0 ] || [ "$cr" -ne 0 ]; then
+    echo "FAIL proof $CP_WANT; giga exit $gr; ch_round exit $cr" > "$D/status"
+    log "$(cat "$D/status")"
+    exit 1
+  fi
+  echo "PASS roll $CP_WANT; giga: ${gsum#*: }; ch_round: PASS" > "$D/status"
 fi
 log "$(cat "$D/status")"
 REMOTE
