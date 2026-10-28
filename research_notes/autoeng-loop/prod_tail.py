@@ -186,7 +186,12 @@ def main():
                 b["ph"]["clone." + k] = int(v)
         for k, v in re.findall(r"(\w[\w+]*)=(\d+)ms", head):
             if k == "total":
-                b["ph"]["total"] = max(b["ph"].get("total", 0), int(v))
+                # Only the boot line's total is the create's. volPrepareBoot,
+                # volAfterBoot and a later volume.sync (a 50 s commit inside the
+                # 600 s window, node-5 2026-10-28) print total= too, and max()
+                # made those the create's time.
+                if head.startswith("waitGuestReady="):
+                    b["ph"]["total"] = max(b["ph"].get("total", 0), int(v))
             elif k not in b["ph"]:
                 b["ph"][k] = int(v)  # first attempt's phase values
     rows = []
