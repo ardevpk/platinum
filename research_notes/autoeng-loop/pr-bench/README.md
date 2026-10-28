@@ -14,6 +14,8 @@ as main. These scripts do that part.
 | `lane-env.sh` | bench CP (piped) | the lane's performance-relevant facts, sorted: CP size, host rows, template kernels, placement/overcommit/limits config, host kernel, cores, governor, cmdline, disk scheduler, egress shaper, whitelisted `host.env` keys |
 | `reference-probe.sh <job> <release-sha>` | laptop | export a cohort's 8 native runs as a reference, offline, to see whether they qualify |
 | `watch-runs.sh <job> <epoch-loadlab-dir>` | laptop | one line per finished run: verdict and FAIL reasons |
+| `preview-decision.sh <job> <release-sha>` | laptop | once a benchmark cohort's 8 native loads are final, the speed decision the bot will post at the end, computed now by the installed `benchmark_receipts.decide()` with persistence disabled. Exit 0 win, 4 loss, 3 not decidable |
+| `stop-remaining.sh <job> <release-sha>` | laptop | after a loss, stop the cohort's unfinished runs (benchmark cohorts only); the coordinator stays up and still posts the regression |
 
 ## Order
 
@@ -22,6 +24,10 @@ as main. These scripts do that part.
    native loads pass.
 2. **Hillclimb.** For a candidate PR with the same benchmark code: `bench-candidate.sh <pr> benchmark`.
    The bot compares each load's W1 p95 with the reference; a worst-load ratio above 1.00 fails.
+   It posts that only after all 65 runs (~20 h), but the decision reads only the 8 native loads
+   (~4.4 h): run `preview-decision.sh` then. On exit 4 (loss) run `stop-remaining.sh` and start the
+   next candidate; the bot still publishes the regression. On exit 0 (win) let the correctness runs
+   finish, because `benchmark` success also requires the full correctness battery.
 3. **Benchmark code changed** (`verify/giga/*.py`, `benchmark_catalog.json`, `deploy/loadlab_nightly.py`):
    the old reference is void by design. Merge it, then go back to step 1.
 
