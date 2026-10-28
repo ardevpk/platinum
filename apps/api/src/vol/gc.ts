@@ -99,13 +99,17 @@ export function attributeUniqueBytes(volumesByAge: Array<{ id: string; shas: Set
 
 // ── retention pass (hourly) ───────────────────────────────────────────────
 
-async function pinnedCommitIds(volumeId: string): Promise<Set<string>> {
+export async function pinnedCommitIds(volumeId: string): Promise<Set<string>> {
   const pins = new Set<string>();
   const add = (v: string | null | undefined) => { if (v) pins.add(v); };
   const [tags, mounts, jobs, subs, intents] = await Promise.all([
     db.select({ c: volumeTags.commitId }).from(volumeTags).where(eq(volumeTags.volumeId, volumeId)),
+    // An ended row that still counts dirty bytes may be an orphan its host is
+    // draining (its unflushed report was lost and the delete ended the row):
+    // its commits merge against these, so they stay for a while.
     db.select({ b: volumeMounts.baseCommitId, m: volumeMounts.mountedCommitId, pb: volumeMounts.prevBaseCommitId, pm: volumeMounts.prevMountedCommitId }).from(volumeMounts)
-      .where(and(eq(volumeMounts.volumeId, volumeId), sql`${volumeMounts.state} NOT IN ('unmounted','lost','failed')`)),
+      .where(and(eq(volumeMounts.volumeId, volumeId), sql`(${volumeMounts.state} NOT IN ('unmounted','lost','failed')
+        OR (${volumeMounts.dirtyBytes} > 0 AND ${volumeMounts.unmountedAt} > now() - interval '14 days'))`)),
     // A parked (failed) job's side commit is committed data that is not on
     // the head yet: it stays pinned until an admin retry merges it, its mount
     // commits the same changes again (superseded), or the job row reaches its
@@ -676,16 +680,7 @@ export async function runReapers(): Promise<void> {
     `) as any[];
     for (const r of lost) await markHostMountsLost(r.host_id);
   });
-  await step('deleted-sandboxes', async () => {
-    // A sandbox deleted without a host completion (reconciler, tombstone) never
-    // told its mounts. Unflushed ones stay: the host is still draining them.
-    await db.execute(sql`
-      UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now()
-        FROM sandboxes s
-       WHERE s.id = m.sandbox_id AND s.deleted_at IS NOT NULL AND s.deleted_at < now() - interval '10 minutes'
-         AND m.unmounted_at IS NULL AND m.state <> 'unflushed'
-    `);
-  });
+  await step('deleted-sandboxes', reapDeletedSandboxMounts);
   await step('root-volumes', async () => (await import('./rootVolume')).reapRootVolumes());
   await step('root-seeds', async () => (await import('./rootVolume')).reapRootSeeds());
   await step('stuck-mount-commands', settleStuckMountCommands);
@@ -697,6 +692,27 @@ export async function runReapers(): Promise<void> {
   await step('late-index', async () => (await import('./lateIndex')).reconcilePendingIndexes());
   await step('fast-ack-lost-rows', reapLostPendingBlocks);
   await step('empty-images', bootstrapEmptyImages);
+}
+
+/**
+ * A sandbox deleted without a host completion (reconciler, tombstone) never
+ * told its mounts. Unflushed ones stay: the host is still draining them. So
+ * does a sandbox whose sandbox.delete is still queued or running: its
+ * completion ends the rows itself and names the mounts it left unflushed
+ * (volUnflushed), which an ended row no longer takes. A delete held behind a
+ * backup, or redelivered after a CP outage, finishes well past 10 minutes.
+ * Waited on for an hour: a delete queued to a host that never polls again
+ * must not keep the rows open for good.
+ */
+export async function reapDeletedSandboxMounts(): Promise<void> {
+  await db.execute(sql`
+    UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now()
+      FROM sandboxes s
+     WHERE s.id = m.sandbox_id AND s.deleted_at IS NOT NULL AND s.deleted_at < now() - interval '10 minutes'
+       AND m.unmounted_at IS NULL AND m.state <> 'unflushed'
+       AND NOT EXISTS (SELECT 1 FROM host_commands c WHERE c.sandbox_id = s.id AND c.op = 'sandbox.delete'
+                         AND c.status IN ('pending', 'in_progress') AND c.created_at > now() - interval '1 hour')
+  `);
 }
 
 /**
