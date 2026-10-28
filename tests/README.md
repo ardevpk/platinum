@@ -214,6 +214,9 @@ need a migrated database, and host tests need Linux capabilities.
     data-byte reads and measured page-cache residency. A constrained-memory
     counterpart must leave cold data untouched; do not lower production admission
     thresholds or count this local policy fixture as a live resume speedup.
+    Hot-image fixtures populate only the three real data extents, not sparse
+    holes that can evict those extents under a bounded cgroup. Preserve the
+    256MiB image, 24MiB data, measured hot fraction and zero-read hot skip.
 37. A one-shot fixture host must await drive-sync planning before reading its
     command queue. `completeMerge` starts that planner asynchronously; returning
     from the merge does not mean every sync command is visible. Use the existing
@@ -228,6 +231,25 @@ need a migrated database, and host tests need Linux capabilities.
     queue budgets, cache age and admission overlays. Keep the 50ms caller budget
     and real SQL/winner/loser assertions; slow fixture coordination must not
     silently turn the functional cache test into an unrelated latency SLO.
+40. Queued cancellation shares the scheduler's snapshot/launch lock. HTTP200
+    `stopped` must never dispatch later; if launch wins, return202 and interrupt
+    the active worker instead. Offline regressions use real HTTP, status files
+    and an owned Unix process, not a live tenant or a passing fleet claim.
+41. Heap retention needs one real snapshot publication, not four heap walks in
+    one test watchdog. Seed three historical JSON files with distinct mtimes;
+    keep the four-candidate/keep-three boundary and assert exact survivors plus
+    the new snapshot's real JSC format. Existing deadlines remain unchanged.
+42. Latest-command fixtures allocate sandboxes in joined batches of four, with
+    histories generated in deterministic order before concurrent SQL. Preserve
+    all 44 sandboxes, the 40000-command background, query/plan comparisons and
+    default five-second setup watchdog; join every producer before cleanup.
+43. Full-server host-resume checks own an instrumented child through readiness,
+    request/audit drain and physical exit before deleting SQL fixtures. Boot and
+    independent fixture roots share the unchanged setup watchdog; child LCOV
+    reports join the normal CI coverage glob. Ready fixture hosts answer a real
+    certificate-verified HTTPS proxy on an ephemeral loopback port, rather than
+    racing the real health worker with unreachable example addresses. Preserve
+    all six authentication, host-confinement, scope and resume/read consumers.
 
 ## Running everything against a region
 
