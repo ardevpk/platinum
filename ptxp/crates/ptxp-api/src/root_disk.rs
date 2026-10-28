@@ -39,6 +39,14 @@ pub struct RootDisk {
     pub used_pct: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_bytes: Option<u64>,
+    /// ptxp-v2 P1, the enforced RPO (present where the org has it on):
+    /// seconds since the oldest change not saved yet (0: all saved), and
+    /// whether the host slows writes until a save lands. The server's
+    /// `warning` (code `unsaved_age`) says so past the limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsaved_age_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backpressure: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -322,5 +330,30 @@ mod tests {
         assert_eq!(human_bytes(0), "0 B");
         assert_eq!(human_bytes(312_000_000), "312 MB");
         assert_eq!(human_bytes(14_600_000_000), "14.6 GB");
+    }
+}
+
+/// `scratch_disk` (ptxp-v2 P1): the box's never-saved local disk at /scratch.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ScratchDisk {
+    #[serde(default)]
+    pub size_gb: u32,
+    /// What it holds on its host (whole GiB, refreshed at most every 15 min).
+    #[serde(default)]
+    pub allocated_bytes: u64,
+    /// pending, present or evicted.
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub host_id: Option<String>,
+}
+
+impl ScratchDisk {
+    /// `scratch 100 GB, 12.0 GB used (never saved)`; `scratch evicted: rebuilt at the next start`.
+    pub fn line(&self) -> String {
+        match self.state.as_str() {
+            "evicted" => format!("scratch {} GB evicted (never saved): the next start makes a new empty one", self.size_gb),
+            _ => format!("scratch {} GB, {} used (never saved)", self.size_gb, human_bytes(self.allocated_bytes)),
+        }
     }
 }
