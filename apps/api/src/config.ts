@@ -2400,8 +2400,15 @@ export const VOL_TIER_DEFAULTS: Record<string, VolDefaults> = {
   // what an org can actually consume is bounded by stored bytes and mounts.
   ultra:      { volMaxCount: 0,  volMaxGiB: 100, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 51200 },
 };
-/** The size classes an empty image exists for. volMaxGiB always resolves to one of them. */
-export const VOL_SIZE_CLASSES_GIB = [10, 50, 100] as const;
+/**
+ * The size classes an empty image exists for. volMaxGiB always resolves to one
+ * of them. No tier defaults past 100: 250 and 500 are for per-org overrides.
+ * An empty image stores only its ext4 metadata, so a bigger class costs no
+ * more to fork or to hold.
+ */
+export const VOL_SIZE_CLASSES_GIB = [10, 50, 100, 250, 500] as const;
+/** The largest per-volume size an org override may ask for. */
+export const VOL_MAX_SIZE_CLASS_GIB = VOL_SIZE_CLASSES_GIB[VOL_SIZE_CLASSES_GIB.length - 1];
 /** Volume limit fields an org override may carry. */
 export const VOL_LIMIT_FIELDS = ['volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB'] as const;
 
@@ -2418,7 +2425,7 @@ function resolveVolLimits(tierName: string, explicit: Record<string, unknown>): 
   const pick = (k: keyof VolDefaults, zeroOk = false): number | undefined =>
     num(explicit[k], zeroOk) ?? num(tier[k], zeroOk) ?? def[k];
   const gib = pick('volMaxGiB')!;
-  const sizeClass = VOL_SIZE_CLASSES_GIB.find((c) => c >= gib) ?? VOL_SIZE_CLASSES_GIB[VOL_SIZE_CLASSES_GIB.length - 1];
+  const sizeClass = VOL_SIZE_CLASSES_GIB.find((c) => c >= gib) ?? VOL_MAX_SIZE_CLASS_GIB;
   const count = Math.floor(pick('volMaxCount', true)!);
   let stored = pick('volMaxStoredGiB', true);
   if (stored === undefined) {
@@ -2647,6 +2654,13 @@ export async function patchOrgOverride(
   }
   const unlimited = unlimitedPoolWriteError('set', set);
   if (unlimited) throw new Error(unlimited);
+  // volLimits caps a bigger value at the largest class without a word, so the
+  // operator would see their number stored and get less. Refused on this write
+  // path only: the stored-map validator stays lenient (a failure there drops
+  // every org's overrides, see validateOrgOverrides).
+  if (typeof set.volMaxGiB === 'number' && set.volMaxGiB > VOL_MAX_SIZE_CLASS_GIB) {
+    throw new Error(`set.volMaxGiB must be at most ${VOL_MAX_SIZE_CLASS_GIB} (size classes ${VOL_SIZE_CLASSES_GIB.join(', ')} GiB), got ${set.volMaxGiB}`);
+  }
 
   // app_config is a GLOBAL table. This was the fourth writer of it still on the
   // regional client, and the only one a test caught rather than a reader: from a

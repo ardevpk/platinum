@@ -81,3 +81,24 @@ dbTest('count and stored-bytes limits follow the tier, and an override wins over
   expect(volLimits(orgId).volMaxStoredGiB).toBeNull();
   expect(await code(assertStoredBudget(v, 2 * GIB))).toBe('ok');
 });
+
+dbTest('volMaxGiB rounds up to a size class through 500 GiB; a patch past the largest is refused', async () => {
+  const { patchOrgOverride, volLimits, volLimitsDetail, VOL_SIZE_CLASSES_GIB } = await import('../config');
+  expect([...VOL_SIZE_CLASSES_GIB]).toEqual([10, 50, 100, 250, 500]);
+  await patchOrgOverride(orgId, { set: { tier: 'pro' }, unset: ['volMaxStoredGiB'] }, 'test');
+  // No tier default moves: pro stays at 100.
+  expect(volLimits(orgId).volMaxGiB).toBe(100);
+  for (const [asked, cls] of [[100, 100], [101, 250], [200, 250], [250, 250], [251, 500], [500, 500]] as const) {
+    await patchOrgOverride(orgId, { set: { volMaxGiB: asked } }, 'test');
+    expect(volLimits(orgId).volMaxGiB).toBe(cls);
+  }
+  // The derived stored budget follows the class: count x class x factor (4).
+  await patchOrgOverride(orgId, { set: { volMaxGiB: 250, volMaxCount: 10 } }, 'test');
+  expect(volLimits(orgId)).toMatchObject({ volMaxGiB: 250, volMaxCount: 10, volMaxStoredGiB: 10 * 250 * 4 });
+  expect(volLimitsDetail(orgId)).toMatchObject({ tier: 'pro', override: { volMaxGiB: 250 }, tierDefaults: { volMaxGiB: 100 } });
+  // Past the largest class the operator would get less than they stored: refused, and the map is unchanged.
+  await expect(patchOrgOverride(orgId, { set: { volMaxGiB: 501 } }, 'test')).rejects.toThrow(/volMaxGiB must be at most 500/);
+  expect(volLimits(orgId).volMaxGiB).toBe(250);
+  await patchOrgOverride(orgId, { unset: ['volMaxGiB', 'volMaxCount'] }, 'test');
+  expect(volLimits(orgId).volMaxGiB).toBe(100);
+});
