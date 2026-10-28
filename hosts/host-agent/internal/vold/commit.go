@@ -604,6 +604,144 @@ func (ci *commitIntent) wait() (string, error) {
 	return ci.in.IntentID, ci.err
 }
 
+// keep renews the intent while the commit runs, once half of what is left of
+// its lease has passed: re-opening the same commit's intent renews it
+// (beginIntent in the control plane). A try can outlast a lease configured
+// shorter than commitCap. The returned func stops it.
+func (ci *commitIntent) keep(ctx context.Context, cp CPClient, r IntentReq) func() {
+	stop, floor := make(chan struct{}), intentRenewFloor
+	go func() {
+		select {
+		case <-ci.done:
+		case <-stop:
+			return
+		case <-ctx.Done():
+			return
+		}
+		if ci.err != nil || ci.in.IntentID == "" {
+			return
+		}
+		lease := ci.in.LeaseExpiresAt
+		for {
+			exp, err := time.Parse(time.RFC3339Nano, lease)
+			if err != nil {
+				return
+			}
+			t := time.NewTimer(max(time.Until(exp)/2, floor))
+			select {
+			case <-stop:
+				t.Stop()
+				return
+			case <-ctx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+			}
+			in, err := cp.BeginIntent(ctx, r)
+			if err != nil {
+				log.Printf("[vold] commit %s: renew intent: %v", r.CommitID, err)
+				continue
+			}
+			if in.LeaseExpiresAt == lease {
+				return // no longer active (submitted or abandoned): nothing renews it
+			}
+			lease = in.LeaseExpiresAt
+		}
+	}()
+	return sync.OnceFunc(func() { close(stop) })
+}
+
+// intentRenewFloor spaces intent renewals (and their retries) at least this far apart.
+var intentRenewFloor = 30 * time.Second
+
+// A commit try ends once it stops making progress, not at a fixed time: a
+// large format 2 commit behind a slow catalog needed more than the flat 10
+// minutes it was given, failed at the same point on every try and started
+// over. Progress is storage work done: an S3 request answered
+// (Config.Progress) or a block composed or uploaded (parallel). A control
+// plane round trip is not, so a try stuck on one still ends at commitStall.
+//
+// commitCap bounds a try that keeps progressing. Nothing that waits for a
+// commit counted on the old 10 minutes: every caller of Commit and Flush
+// waits under a deadline of its own (90 s for a stop's final commit, the
+// request's for a detach, a sync, a pull or an API commit) and, past it,
+// leaves the mount unflushed with the loop retrying. What does wait out the
+// try in flight is commitMu (a hold, a pause's flush, a side commit's
+// resubmit, a discarding close), and only while that try progresses: a
+// stuck one still frees them at commitStall. The intent lease (2 h unless
+// configured) outlasts the cap, and keep renews a shorter one.
+var (
+	commitStall = 10 * time.Minute
+	commitCap   = 90 * time.Minute
+)
+
+var (
+	errCommitStalled = errors.New("vold: commit stalled")
+	errCommitCap     = errors.New("vold: commit ran out of time")
+)
+
+type progressKey struct{}
+
+// progressed reports progress to the commit deadline under ctx, if any.
+func progressed(ctx context.Context) {
+	if fn, ok := ctx.Value(progressKey{}).(func()); ok {
+		fn()
+	}
+}
+
+// commitCtx is one commit try's context: cancelled with errCommitStalled
+// once commitStall passes without progress, and with errCommitCap at
+// commitCap. The returned func releases it.
+func (d *Daemon) commitCtx(parent context.Context) (context.Context, func()) {
+	stall, limit := commitStall, commitCap
+	ctx, cancel := context.WithCancelCause(parent)
+	ctx, cancelCap := context.WithTimeoutCause(ctx, limit, fmt.Errorf("%w: still running after %s", errCommitCap, limit))
+	var last atomic.Int64
+	last.Store(time.Now().UnixNano())
+	note := func() { last.Store(time.Now().UnixNano()) }
+	ctx = context.WithValue(ctx, progressKey{}, note)
+	if d.cfg.Progress != nil {
+		ctx = d.cfg.Progress(ctx, note)
+	}
+	stop := make(chan struct{})
+	go func() {
+		t := time.NewTimer(stall)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+			idle := time.Since(time.Unix(0, last.Load()))
+			if idle >= stall {
+				cancel(fmt.Errorf("%w: no storage progress in %s", errCommitStalled, stall))
+				return
+			}
+			t.Reset(stall - idle)
+		}
+	}()
+	return ctx, func() {
+		close(stop)
+		cancelCap()
+		cancel(nil)
+	}
+}
+
+// commitCause names why a failed try's context ended, when its deadline
+// ended it: the retry line then says whether the commit stalled or ran out
+// of time, not just "context canceled".
+func commitCause(ctx context.Context, err error) error {
+	cause := context.Cause(ctx)
+	if err == nil || cause == nil || errors.Is(err, cause) ||
+		!errors.Is(cause, errCommitStalled) && !errors.Is(cause, errCommitCap) {
+		return err
+	}
+	return fmt.Errorf("%w (%w)", err, cause)
+}
+
 // commitEpoch uploads one frozen epoch and swaps the head. Retrying it after
 // a failure repeats the same work under the same commit id.
 func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error) {
@@ -662,6 +800,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		lazy := time.AfterFunc(lazyIntentAfter, func() { intent.begin(ctx, cp, intentReq) })
 		defer lazy.Stop()
 	}
+	defer intent.keep(ctx, cp, intentReq)()
 	failIntent := func(err error) (CommitResult, error) {
 		if errors.Is(err, fs.ErrNotExist) {
 			// The base's files are in neither S3 nor the control plane: the
@@ -1293,6 +1432,8 @@ func (m *Mount) parallel(ctx context.Context, n int, fn func(i int, buf []byte) 
 					case errc <- err:
 					default:
 					}
+				} else {
+					progressed(ctx)
 				}
 			}
 		}()
@@ -1635,8 +1776,8 @@ func (m *Mount) setEpochState(id int, state string) {
 	}
 }
 
-// noteFailure records a failed commit; after 60 s the mount is reported
-// unflushed, and after 15 min it alerts.
+// noteFailure records a failed commit; after unflushedReportAfter the mount
+// is reported unflushed, and after unflushedAlertAfter it alerts.
 func (m *Mount) noteFailure(err error) {
 	s := err.Error()
 	m.lastErr.Store(&s)
@@ -1657,14 +1798,50 @@ func (m *Mount) noteFailure(err error) {
 		m.d.alert("vold.mount_tree_too_large", fmt.Errorf("a volume mount's folder tree is too large to save; its changes are not saved until the tree shrinks: %w", err),
 			map[string]string{"mountId": st.MountID, "volumeId": st.VolumeID, "generation": fmt.Sprint(st.Generation), "lastCommitId": st.LastCommitID})
 	}
-	if since > time.Minute || first {
+	m.noteUnflushed(since, err, first, tooLarge)
+}
+
+// noteRunning records a commit try that started at start and has not ended:
+// the mount is unflushed since then. A try runs until commitCap now, so
+// waiting for it to fail held off the unflushed report and the alert by up
+// to that long; this keeps them on the schedule a failed try sets.
+func (m *Mount) noteRunning(start time.Time) {
+	m.stMu.Lock()
+	if m.st.LastCommitAt.After(start) {
+		m.stMu.Unlock()
+		return // it landed while this was due
+	}
+	if m.st.UnflushedAt.IsZero() || m.st.UnflushedAt.After(start) {
+		m.st.UnflushedAt = start
+		_ = m.saveStateLocked()
+	}
+	since := time.Since(m.st.UnflushedAt)
+	m.stMu.Unlock()
+	err := fmt.Errorf("vold: commit still running after %s", time.Since(start).Round(time.Second))
+	if m.lastErr.Load() == nil {
+		s := err.Error()
+		m.lastErr.Store(&s)
+	}
+	log.Printf("[vold] %s %v (%s unflushed)", m.key(), err, since.Round(time.Second))
+	m.noteUnflushed(since, err, false, false)
+}
+
+// Past unflushedReportAfter an unflushed mount is reported to the control
+// plane; past unflushedAlertAfter it alerts.
+var (
+	unflushedReportAfter = time.Minute
+	unflushedAlertAfter  = 15 * time.Minute
+)
+
+func (m *Mount) noteUnflushed(since time.Duration, err error, first, tooLarge bool) {
+	if since > unflushedReportAfter || first {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			m.report(ctx)
 		}()
 	}
-	if since > 15*time.Minute && !tooLarge {
+	if since > unflushedAlertAfter && !tooLarge {
 		// One alert an hour per mount, under a message that does not change
 		// with the duration, so it groups instead of paging per retry.
 		now := time.Now().UnixNano()
@@ -1673,6 +1850,29 @@ func (m *Mount) noteFailure(err error) {
 				map[string]string{"mountId": m.st.MountID, "volumeId": m.st.VolumeID, "generation": fmt.Sprint(m.st.Generation),
 					"unflushedFor": since.Round(time.Minute).String()})
 		}
+	}
+}
+
+// watchTry calls noteRunning every commitStall while the try that started at
+// start runs. The returned func stops it and waits for a note in progress.
+func (m *Mount) watchTry(start time.Time) func() {
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		t := time.NewTicker(commitStall)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-t.C:
+				m.noteRunning(start)
+			}
+		}
+	}()
+	return func() {
+		close(stop)
+		<-done
 	}
 }
 
@@ -1998,8 +2198,11 @@ func (m *Mount) loop() {
 		flushAt = time.Time{}
 		batch := waiters
 		waiters = nil
-		ctx, cancel := context.WithTimeout(m.d.lane(m.d.ctx, "c/"+m.key()), 10*time.Minute)
+		ctx, cancel := m.d.commitCtx(m.d.lane(m.d.ctx, "c/"+m.key()))
+		unwatch := m.watchTry(now)
 		res, err := m.runCommit(ctx, o)
+		unwatch()
+		err = commitCause(ctx, err)
 		cancel()
 		if !waitFrom.IsZero() && m.st.Drive {
 			log.Printf("[perf] vold %s cadence %s: dirty=%s held=%s behind=%s commit=%s %s", m.key(), reason,
