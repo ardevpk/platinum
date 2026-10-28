@@ -109,7 +109,14 @@ func (m *Mount) FreezeForPause(ctx context.Context, g Guest) (thaw func(thawGues
 	if m.st.ReadOnly && !m.st.LocalWrites {
 		return func(bool) {}, true, nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, PauseFreezeTimeout)
+	defer cancel()
 	m.freezeMu.Lock()
+	if ctx.Err() != nil {
+		m.freezeMu.Unlock()
+		log.Printf("[vold] %s pause: gave up waiting for the freeze in flight (%v); no epoch taken", m.key(), ctx.Err())
+		return func(bool) {}, false, nil
+	}
 	if m.replica() {
 		g = m.guest() // a replica's "guest" is the host filesystem
 	}
@@ -118,7 +125,7 @@ func (m *Mount) FreezeForPause(ctx context.Context, g Guest) (thaw func(thawGues
 		log.Printf("[vold] %s pause: the guest cannot freeze this volume; no epoch taken", m.key())
 		return func(bool) {}, false, nil
 	}
-	if ferr := g.Freeze(ctx, m.st.SandboxID, m.device.Serial, PauseFreezeHold); ferr != nil {
+	if ferr := m.freezeGuest(ctx, g, PauseFreezeHold); ferr != nil {
 		m.freezeMu.Unlock()
 		log.Printf("[vold] %s pause freeze: %v; no epoch taken", m.key(), ferr)
 		return func(bool) {}, false, nil
@@ -268,18 +275,24 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 		serr := gs.Sync(ctx, m.st.SandboxID, m.device.Serial)
 		tSync = time.Since(ts)
 		if serr != nil {
+			// A sync that ran out of time is the guest writing faster than
+			// its device takes it: a freeze now would write all of that back
+			// with the guest's writers held, and outrun its own deadline.
+			if isTimeout(serr) && m.deferCommit(o, tSync, true) {
+				return nil, 0, nil
+			}
 			log.Printf("[vold] %s guest sync: %v; freezing without it", m.key(), serr)
 		} else if m.activeClean(true) {
 			m.deferSince = time.Time{}
 			m.cleanCut.Store(ts.UnixNano())
 			return nil, 0, nil
-		} else if m.deferCommit(o, tSync) {
+		} else if m.deferCommit(o, tSync, false) {
 			return nil, 0, nil
 		}
 	}
 	m.deferSince = time.Time{}
 	t0 := time.Now()
-	if err := g.Freeze(ctx, m.st.SandboxID, m.device.Serial, CommitFreezeHold); err != nil {
+	if err := m.freezeGuest(ctx, g, CommitFreezeHold); err != nil {
 		if m.activeClean(true) {
 			return nil, 0, nil
 		}
@@ -316,15 +329,94 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 	return e, pause, err
 }
 
+// freezeGuest freezes the guest's filesystem for hold. Callers hold freezeMu:
+// no other freeze of this volume is in flight, so a freeze the guest still
+// holds is one of ours that the host gave up on.
+//
+// A freeze that fails is always followed by a thaw. A freeze whose answer
+// timed out goes on in the guest (its syncfs and FIFREEZE cannot be called
+// off) and is then held by nobody until the guest's watchdog, every writer
+// stalled and every retry refused "already frozen". The guest serialises
+// its freezes and thaws, so the thaw waits there for that freeze to finish
+// and then ends it. A guest that answers "already frozen" holds such a
+// leftover: it is thawed and, while the caller still waits, frozen again.
+//
+// That thaw may time out too, and then it can still be queued in the guest,
+// where it would end the next freeze while its epoch is switched. Until a
+// thaw has answered (thawUnconfirmed), every freeze first sends one more and
+// is not sent unless that thaw answers: the guest took the queued one first.
+//
+// A replica's freeze is the host's FIFREEZE. hostFreezer bounds it and thaws
+// a late one itself, and a FITHAW waits on a stuck FIFREEZE with no limit,
+// so it gets none of this.
+func (m *Mount) freezeGuest(ctx context.Context, g Guest, hold time.Duration) error {
+	if m.replica() {
+		return g.Freeze(ctx, m.st.SandboxID, m.device.Serial, hold)
+	}
+	if m.thawUnconfirmed {
+		if terr := m.thawAfterFailedFreeze(g, errors.New("an earlier thaw never answered")); terr != nil {
+			return fmt.Errorf("an earlier thaw of this volume may still be queued in the guest: %w", terr)
+		}
+	}
+	err := g.Freeze(ctx, m.st.SandboxID, m.device.Serial, hold)
+	if err == nil {
+		return nil
+	}
+	if terr := m.thawAfterFailedFreeze(g, err); terr != nil || !strings.Contains(err.Error(), "already frozen") || ctx.Err() != nil {
+		return err
+	}
+	log.Printf("[vold] %s freeze: thawed a freeze left from an earlier attempt; freezing again", m.key())
+	if err = g.Freeze(ctx, m.st.SandboxID, m.device.Serial, hold); err != nil {
+		_ = m.thawAfterFailedFreeze(g, err)
+	}
+	return err
+}
+
+// thawAfterFailedFreeze ends whatever a failed freeze may have left frozen in
+// the guest. It waits as long again as the freeze did: in the guest it
+// queues behind that freeze's syncfs and FIFREEZE. A thaw that times out
+// sets thawUnconfirmed; one that answers clears it. Callers hold freezeMu.
+func (m *Mount) thawAfterFailedFreeze(g Guest, ferr error) error {
+	tctx, cancel := context.WithTimeout(context.Background(), GuestFreezeTimeout)
+	defer cancel()
+	t0 := time.Now()
+	err := g.Thaw(tctx, m.st.SandboxID, m.device.Serial)
+	if err != nil {
+		if isTimeout(err) {
+			m.thawUnconfirmed = true
+		}
+		log.Printf("[vold] %s thaw after a failed freeze (%v): %v (the guest watchdog thaws it)", m.key(), ferr, err)
+		return err
+	}
+	m.thawUnconfirmed = false
+	if d := time.Since(t0); d > time.Second {
+		log.Printf("[vold] %s thawed %s after a failed freeze (%v)", m.key(), d.Round(time.Millisecond), ferr)
+	}
+	return nil
+}
+
+// isTimeout reports whether err is a deadline running out (the guest's
+// answer did not come in time), not a refusal.
+func isTimeout(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var te interface{ Timeout() bool }
+	return errors.As(err, &te) && te.Timeout()
+}
+
 // deferCommit decides whether a cadence commit is put off because the guest
-// is writing hard: its sync took longer than the policy's budget. A freeze
-// now would hold every writer while the filesystem writes back what the sync
-// could not keep up with. The data stays in the active epoch and the next
+// is writing hard: its sync took longer than the policy's budget, or ran out
+// of time altogether (timedOut, whatever the budget). A freeze now would
+// hold every writer while the filesystem writes back what the sync could not
+// keep up with. The data stays in the active epoch and the next
 // cadence tries again; after MaxDeferMs of this the commit goes ahead anyway,
 // which bounds how much a crash of the host can lose. Callers hold commitMu.
-func (m *Mount) deferCommit(o CommitOpts, tSync time.Duration) bool {
+func (m *Mount) deferCommit(o CommitOpts, tSync time.Duration, timedOut bool) bool {
 	budget := time.Duration(m.st.Policy.SyncBudgetMs) * time.Millisecond
-	if budget <= 0 || o.explicit() || tSync <= budget {
+	// A timed-out sync puts off only a cadence commit: a drive sync diffs
+	// from its commit and must hold what the guest wrote up to now.
+	if o.explicit() || (timedOut && !o.cadenceCommit()) || (!timedOut && (budget <= 0 || tSync <= budget)) {
 		return false
 	}
 	now := time.Now()
@@ -339,7 +431,11 @@ func (m *Mount) deferCommit(o CommitOpts, tSync time.Duration) bool {
 		log.Printf("[vold] %s guest still writing hard (sync %s); committed %s late", m.key(), tSync.Round(time.Millisecond), now.Sub(m.deferSince).Round(time.Second))
 		return false
 	}
-	log.Printf("[vold] %s guest writing hard (sync %s > %s); commit put off", m.key(), tSync.Round(time.Millisecond), budget)
+	if timedOut {
+		log.Printf("[vold] %s guest writing hard (sync timed out after %s); commit put off", m.key(), tSync.Round(time.Millisecond))
+	} else {
+		log.Printf("[vold] %s guest writing hard (sync %s > %s); commit put off", m.key(), tSync.Round(time.Millisecond), budget)
+	}
 	return true
 }
 
