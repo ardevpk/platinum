@@ -62,6 +62,11 @@ as main. These scripts do that part.
   20-29 ms). The lane CP talks to its hosts over the public IP; prod uses a private VLAN for that.
 - The lane nightly is paused (`/root/NIGHTLY-PAUSED-lane-upgrade.txt` on the bench CP) while the lane is
   used for baselines; it compares against pre-upgrade nights.
+- Lane hosts run with `apt-daily.timer` and `apt-daily-upgrade.timer` disabled (prod keeps them). On
+  2026-10-28 unattended-upgrades replaced systemd on both hosts mid-cohort; its re-exec dropped the
+  scope request of a resuming VM ("Message recipient disconnected from message bus without replying"),
+  the resume failed and resume-burst went INVALID. Patch the lane deliberately between cohorts; the
+  package-set hash is part of `lane-env.sh`, so a patched lane needs a new baseline.
 - Templates `pt-base` and `kortix-twin` were rebuilt on the new hosts: guest kernel 6.8.0-88 like all
   six prod hosts (placement requires template and host guest kernels to match), current invm-agent.
 - To add a host: set the lane CP to serve `git:<sha12>`, mint a token

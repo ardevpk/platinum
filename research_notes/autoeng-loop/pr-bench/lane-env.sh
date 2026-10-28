@@ -8,6 +8,8 @@
 #
 # Facts, not code versions: the candidate's own commit is what is being measured, so agent and
 # CP versions are left out. Secrets are never read: host.env is filtered to a fixed key list.
+# The installed package set is hashed: on 2026-10-28 unattended-upgrades replaced systemd on both
+# hosts mid-cohort and its re-exec failed a VM launch, so lane hosts run with the apt timers off.
 set -euo pipefail
 LANE_CP=78.232.61.154
 SSHO=(-o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=15)
@@ -25,6 +27,9 @@ for s in /sys/block/nvme*n1/queue/scheduler; do
 done
 echo "cake=$(tc qdisc show 2>/dev/null | grep -o 'cake [0-9a-f:]* .*bandwidth [0-9a-zA-Z]*' | sed 's/ parent [^ ]*//' | sort | tr '\n' ';')"
 sudo grep -E '^(PT_PUBLIC_EGRESS_MBIT|PT_GUEST_KVER|PT_GUEST_KMOD|PT_CAS_COMPRESS)=' /etc/platinum/host.env | sort | sed 's/^/env /'
+echo "apt_timers=$(systemctl is-enabled apt-daily.timer 2>&1)/$(systemctl is-enabled apt-daily-upgrade.timer 2>&1)"
+echo "systemd=$(dpkg-query -W -f='${Version}' systemd)"
+echo "packages=$(dpkg-query -W -f='${Package} ${Version}\n' | sort | sha256sum | cut -c1-16)"
 HOST
 
 {
