@@ -44,6 +44,13 @@ as main. These scripts do that part.
   The 8-core EM-I120E hosts reached 100% CPU under `stop-snapshot-churn`, where clone/fork placement
   is refused by design. Auto-teardown: `lane-h34-teardown.timer` on the bench CP
   (`touch /root/KEEP-lane-h34` to keep).
+- Hosts run the opt-in public egress shaper, `PT_PUBLIC_EGRESS_MBIT=950` in `/etc/platinum/host.env`
+  (#1687/#1703), and mq-deadline (#2063). EM public egress is policed at 1 Gb/s; without the shaper a
+  stop storm's S3 uploads filled it and interactive streams waited out TCP timeouts (preview p99
+  1,040 ms, WebSocket p99 208 ms, 5.2% retransmits). With it, `stop-snapshot-churn` passes (preview p99
+  20-29 ms). The lane CP talks to its hosts over the public IP; prod uses a private VLAN for that.
+- The lane nightly is paused (`/root/NIGHTLY-PAUSED-lane-upgrade.txt` on the bench CP) while the lane is
+  used for baselines; it compares against pre-upgrade nights.
 - Templates `pt-base` and `kortix-twin` were rebuilt on the new hosts: guest kernel 6.8.0-88 like all
   six prod hosts (placement requires template and host guest kernels to match), current invm-agent.
 - To add a host: set the lane CP to serve `git:<sha12>`, mint a token
