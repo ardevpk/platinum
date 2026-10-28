@@ -16,7 +16,8 @@ import (
 // and keeps every file. The fixture is pt-volfs mkfs's own mke2fs line at the
 // 10 GiB of the old size class, grown to 100 GiB: the journal-credit limit of
 // an online grow (host-agent disk_grow.go onlineGrowJournalBlocker) is about
-// that step, so it is the one exercised.
+// that step, so it is the one exercised. It then grows on to 500 GiB, the
+// largest size class an org override can give a fork.
 func TestGrowMountedVolumeFillsABiggerDisk(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root (a loop device and a mount)")
@@ -110,6 +111,17 @@ func TestGrowMountedVolumeFillsABiggerDisk(t *testing.T) {
 		t.Fatalf("a file written before the grow changed: %v", err)
 	}
 	growMountedVolume("pv-test", mnt) // again: already full size
+
+	if err := os.Truncate(img, 500*gib); err != nil {
+		t.Fatal(err)
+	}
+	run("losetup", "-c", dev)
+	if err := growFS(mnt); err != nil {
+		t.Fatalf("grow 100 -> 500 GiB: %v", err)
+	}
+	if got := size(); got < 490*gib {
+		t.Fatalf("after the second grow the filesystem is %d bytes, want about 500 GiB", got)
+	}
 	if err := os.WriteFile(filepath.Join(mnt, "after"), data, 0o644); err != nil {
 		t.Fatalf("write after the grow: %v", err)
 	}
