@@ -192,6 +192,8 @@ fn dev_box() -> DevBox {
         root_disk: None,
             created_at: None,
             last_active_at: None,
+            role: None,
+            supersedes: None,
     }
 }
 
@@ -430,7 +432,7 @@ async fn a_gone_box_is_forgotten() {
     r.fake.fail.lock().unwrap().push_back(http(404));
     *r.fake.lookup_fail.lock().unwrap() = Some(http(404));
     let e = done(r.start(AttachOpts::default())).await.unwrap_err();
-    assert_eq!(cli(&e).message, "box main is gone");
+    assert_eq!(cli(&e).message, "machine main is gone");
     assert_eq!(r.fake.forgot.load(Ordering::SeqCst), 1);
 }
 
@@ -452,7 +454,7 @@ async fn an_unreachable_box_gives_up_quickly() {
             r.fake.fail.lock().unwrap().push_back(ApiError::Timeout("ws".into()));
         }
         let e = done(r.start(AttachOpts { from_hook, ..Default::default() })).await.unwrap_err();
-        assert_eq!(cli(&e).message, "cannot reach main");
+        assert_eq!(cli(&e).message, format!("cannot reach {}", ptxp_api::primary::label("main")));
         assert_eq!(10 - r.fake.fail.lock().unwrap().len(), used, "from_hook {from_hook}");
     }
 }
@@ -468,8 +470,9 @@ async fn a_lost_box_names_the_session_to_come_back_to() {
     }
     r.ctl(0, Ctl::Cut).await;
     let e = done(h).await.unwrap_err();
-    assert_eq!(cli(&e).message, "lost main; your session is still there");
-    assert_eq!(cli(&e).hint.as_deref(), Some("ptxp attach main --tab tab-t"));
+    // The primary reads "your computer" (its hint needs no name); another machine keeps its name.
+    assert_eq!(cli(&e).message, format!("lost {}; your session is still there", ptxp_api::primary::label("main")));
+    assert_eq!(cli(&e).hint.as_deref(), Some(format!("{} --tab tab-t", ptxp_api::primary::cmd("attach", "main")).as_str()));
 }
 
 #[tokio::test]
@@ -487,7 +490,7 @@ async fn ctrl_c_while_reconnecting_gives_up_and_keeps_the_session() {
     assert!(!h.is_finished(), "one Ctrl-C does not leave");
     r.key(b"\x03").await;
     let e = done(h).await.unwrap_err();
-    assert!(cli(&e).message.starts_with("lost main"));
+    assert!(cli(&e).message.starts_with(&format!("lost {}", ptxp_api::primary::label("main"))));
     assert!(r.execs().is_empty());
 }
 

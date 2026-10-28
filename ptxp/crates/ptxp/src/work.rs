@@ -665,7 +665,7 @@ fn here_or(path: Option<String>) -> anyhow::Result<PathBuf> {
 
 fn on_shared_box() -> anyhow::Result<PathBuf> {
     if !Path::new(spec::BOX_NAME_FILE).exists() {
-        return Err(CliError::new("this runs on a box").hint("ptxp exec main -- ptxp work …").code(2).into());
+        return Err(CliError::new("this runs on a box").hint("ptxp exec -- ptxp work …").code(2).into());
     }
     if !shared_here() {
         return Err(CliError::new("/work on this box is its own disk, not the shared workspace").hint("ptxp work status").code(2).into());
@@ -677,8 +677,8 @@ fn on_shared_box() -> anyhow::Result<PathBuf> {
 pub async fn status_line(c: &Ctx) -> Option<String> {
     let w = tokio::time::timeout(Duration::from_secs(3), boxes::work_for_create(c)).await.ok()?;
     Some(match w {
-        Work::Shared { volume } => format!("work  {volume} at {}, shared by every box (node share)", spec::WORK),
-        Work::Local { reason } => format!("work  each box's own disk at {} ({})", spec::WORK, reason.why()),
+        Work::Shared { volume } => format!("work  {volume} at {}, shared by every machine (node share)", spec::WORK),
+        Work::Local { reason } => format!("work  each machine's own disk at {} ({})", spec::WORK, reason.why()),
     })
 }
 
