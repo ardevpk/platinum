@@ -11,8 +11,10 @@
 #      reference runs were measured with it, so a harness change needs a new reference first;
 #   3. lane-roll.sh <sha> --proof; refuses to label unless the proof is 0 fail / 0 error and
 #      ch_round PASS;
-#   4. test-live mode: upgrade the worker when the instrument changed (upgrade-worker.sh);
-#   5. add the label; the controller submits on its next event or 10-minute schedule.
+#   4. record the lane's environment (lane-env.sh) for this job; benchmark mode refuses when it
+#      differs from the environment the reference was measured on;
+#   5. test-live mode: upgrade the worker when the instrument changed (upgrade-worker.sh);
+#   6. add the label; the controller submits on its next event or 10-minute schedule.
 set -euo pipefail
 PR=${1:?pr number}; MODE=${2:?test-live or benchmark}
 case "$MODE" in test-live|benchmark|prepare) ;; *) echo "mode must be test-live, benchmark or prepare" >&2; exit 2 ;; esac
@@ -40,6 +42,7 @@ git -C "$REPO" fetch -q origin main
 read -r merged merge_sha head_sha < <(gh api "repos/kortix-ai/platinum/pulls/$PR" --jq '"\(.merged) \(.merge_commit_sha) \(.head.sha)"')
 SHA=$([ "$merged" = true ] && echo "$merge_sha" || echo "$head_sha")
 git -C "$REPO" cat-file -e "$SHA^{commit}" 2>/dev/null || git -C "$REPO" fetch -q origin "$SHA"
+JOB="pr-$PR-$SHA"
 log "#$PR candidate $SHA ($([ "$merged" = true ] && echo merge commit || echo head)), mode $MODE"
 want=$(instrument "$SHA"); main=$(instrument origin/main)
 [ "$want" = "$main" ] || die "candidate instrument ${want:0:12} != main's ${main:0:12}: rebase or wait for main"
@@ -48,6 +51,7 @@ if [ "$MODE" = benchmark ]; then
   [ "$installed" = "$want" ] || die "benchmark needs the reference's instrument ${installed:0:12}; the candidate has ${want:0:12}. Run a test-live baseline on main first."
   refs=$(bench "python3 -c 'import json; print(len(json.load(open(\"/etc/giga/pr-benchmark.json\"))[\"reference_run_ids\"]))'")
   [ "$refs" = 8 ] || die "no qualified reference configured (reference_run_ids has $refs entries)"
+  bench "test -s /etc/giga/pr-benchmark-lane-env.ref" || die "the reference has no recorded lane environment (/etc/giga/pr-benchmark-lane-env.ref)"
 fi
 
 log "rolling the lane to $SHA (with proof)"
@@ -58,6 +62,16 @@ log "roll: $st"
 case "$st" in *" 0 fail, 0 error"*"ch_round: PASS"*) ;; *) die "proof not clean: $st" ;; esac
 pub=$(curl -s --max-time 10 "$CP_URL/" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sourceVersion"])')
 [ "$pub" = "git:${SHA:0:12}" ] || [ "$pub" = "git:$SHA" ] || die "lane serves $pub"
+
+bench 'bash -s' < "$HERE/lane-env.sh" > "$TMP/lane-env.txt"
+if [ "$MODE" = benchmark ]; then
+  bench "cat /etc/giga/pr-benchmark-lane-env.ref" > "$TMP/lane-env.ref"
+  diff -u "$TMP/lane-env.ref" "$TMP/lane-env.txt" > "$TMP/lane-env.diff" \
+    || die "the lane differs from the one the reference was measured on: $(grep -E '^[-+][^-+]' "$TMP/lane-env.diff" | head -12)"
+  log "lane environment matches the reference's"
+fi
+bench "mkdir -p /var/lib/giga/pr-bench/lane-env && cat > /var/lib/giga/pr-bench/lane-env/$JOB.txt" < "$TMP/lane-env.txt"
+log "lane environment recorded for $JOB ($(wc -l < "$TMP/lane-env.txt" | tr -d ' ') facts)"
 
 if [ "$installed" != "$want" ]; then
   read -r prev_root prev_want < <(bench "python3 -c 'import json,os; c=json.load(open(\"/etc/giga/pr-benchmark.json\")); print(os.path.realpath(c[\"source_root\"]), c[\"source_sha256\"])'")

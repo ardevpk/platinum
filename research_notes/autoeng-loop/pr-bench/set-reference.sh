@@ -2,6 +2,8 @@
 # usage: set-reference.sh <job-id> <release-sha>
 # When the cohort's 8 native loads are final: export them through the installed receipts code.
 # Only a PASS native verdict with a 'pass' receipt and no export errors becomes reference_run_ids.
+# The lane environment bench-candidate.sh recorded for the job becomes the reference's
+# (/etc/giga/pr-benchmark-lane-env.ref), so benchmark mode can refuse a lane that changed since.
 set -euo pipefail
 JOB=$1; REL=$2
 bench() { ssh -i ~/.ssh/pt_bench_ed25519 -o BatchMode=yes -o ConnectTimeout=20 root@78.232.61.137 "$@"; }
@@ -48,3 +50,6 @@ os.chmod(tmp, 0o600); os.replace(tmp, path)
 pr_benchmark_worker.load_config(path)
 print("REFERENCE SET:", ids)
 PY
+bench "install -m 0644 /var/lib/giga/pr-bench/lane-env/$JOB.txt /etc/giga/pr-benchmark-lane-env.ref" \
+  && log "reference lane environment: /etc/giga/pr-benchmark-lane-env.ref (from $JOB)" \
+  || log "WARNING: no lane environment recorded for $JOB; benchmark mode refuses until /etc/giga/pr-benchmark-lane-env.ref exists"

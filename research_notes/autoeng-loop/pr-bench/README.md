@@ -8,9 +8,10 @@ as main. These scripts do that part.
 
 | Script | Where it runs | What it does |
 |---|---|---|
-| `bench-candidate.sh <pr> <test-live\|benchmark>` | laptop | roll the lane to the PR's commit with a proof, refuse unless the proof is clean, upgrade the worker if the instrument changed, add the label |
+| `bench-candidate.sh <pr> <test-live\|benchmark\|prepare>` | laptop | roll the lane to the PR's commit with a proof, refuse unless the proof is clean, record the lane environment (benchmark: refuse if it differs from the reference's), upgrade the worker if the instrument changed, add the label |
 | `upgrade-worker.sh <sha> <tar-sha256> <prev-sha> <prev-sha256>` | bench CP | new worker release + loadlab epoch from lane-roll's `tree.tar`, guarded swap |
-| `set-reference.sh <job> <release-sha>` | laptop | when a cohort's 8 native loads are final, write them to `reference_run_ids` only if every one passed |
+| `set-reference.sh <job> <release-sha>` | laptop | when a cohort's 8 native loads are final, write them to `reference_run_ids` only if every one passed, and make the job's lane environment the reference's |
+| `lane-env.sh` | bench CP (piped) | the lane's performance-relevant facts, sorted: CP size, host rows, template kernels, placement/overcommit/limits config, host kernel, cores, governor, cmdline, disk scheduler, egress shaper, whitelisted `host.env` keys |
 | `reference-probe.sh <job> <release-sha>` | laptop | export a cohort's 8 native runs as a reference, offline, to see whether they qualify |
 | `watch-runs.sh <job> <epoch-loadlab-dir>` | laptop | one line per finished run: verdict and FAIL reasons |
 
@@ -32,6 +33,10 @@ as main. These scripts do that part.
 - The lane CP serves `git:<sha12>` like prod (lane-roll.sh). The CP-served host installer refuses a
   bundle otherwise, and since #2054 the worker accepts the short form of the exact candidate.
 - The loadlab API admits one POST every 10 s; stopping many runs needs ~11 s spacing or it answers 429.
+- A baseline holds only for the lane it was measured on. Each job's environment is kept in
+  `/var/lib/giga/pr-bench/lane-env/<job>.txt` on the bench CP, the reference's in
+  `/etc/giga/pr-benchmark-lane-env.ref`. Changing the lane (hosts, shaper, scheduler, kernel, app_config
+  limits) voids the reference the same way a benchmark-code change does: run a new test-live baseline.
 - The lane nightly skips while a `platinum-pr-bench-*` coordinator is active (#2033, `ExecCondition`).
 
 ## Lane state (2026-10-27)
