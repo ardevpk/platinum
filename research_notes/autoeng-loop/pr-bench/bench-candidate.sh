@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# bench-candidate.sh <pr> <test-live|benchmark>   — run from a platinum checkout (laptop)
+# bench-candidate.sh <pr> <test-live|benchmark|prepare>   — run from a platinum checkout (laptop)
+#   prepare: steps 1, 3 and 4 only (lane + worker on the PR's commit, no label), e.g. to run single
+#   loads with one-load experiments before spending a 65-run cohort.
 #
 # Put one PR's exact source on the load lane and label it, the only supported way to start a
 # Benchmaxxer cohort (README.md in this folder):
@@ -13,7 +15,7 @@
 #   5. add the label; the controller submits on its next event or 10-minute schedule.
 set -euo pipefail
 PR=${1:?pr number}; MODE=${2:?test-live or benchmark}
-case "$MODE" in test-live|benchmark) ;; *) echo "mode must be test-live or benchmark" >&2; exit 2 ;; esac
+case "$MODE" in test-live|benchmark|prepare) ;; *) echo "mode must be test-live, benchmark or prepare" >&2; exit 2 ;; esac
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(git -C "$HERE" rev-parse --show-toplevel)
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/bench-candidate.XXXXXX"); trap 'rm -rf "$TMP"' EXIT
@@ -64,5 +66,6 @@ if [ "$installed" != "$want" ]; then
   bench "bash /root/upgrade-worker.sh $SHA $tar_sha $prev_sha $prev_want" 2>&1 | tail -3 | while read -r l; do log "  $l"; done
   [ "$(worker_instr)" = "$want" ] || die "worker instrument still differs after the upgrade"
 fi
+if [ "$MODE" = prepare ]; then log "lane and worker on $SHA; no label (prepare)"; exit 0; fi
 gh pr edit "$PR" --repo kortix-ai/platinum --add-label "$MODE" >/dev/null
 log "labelled #$PR $MODE on $SHA"
