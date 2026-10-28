@@ -26,7 +26,7 @@ for s in /sys/block/nvme*n1/queue/scheduler; do
   d=${s#/sys/block/}; echo "sched ${d%%/*}=$(grep -o '\[[^]]*\]' "$s")"
 done
 echo "cake=$(tc qdisc show 2>/dev/null | grep -o 'cake [0-9a-f:]* .*bandwidth [0-9a-zA-Z]*' | sed 's/ parent [^ ]*//' | sort | tr '\n' ';')"
-sudo grep -E '^(PT_PUBLIC_EGRESS_MBIT|PT_GUEST_KVER|PT_GUEST_KMOD|PT_CAS_COMPRESS)=' /etc/platinum/host.env | sort | sed 's/^/env /'
+sudo grep -E '^(PT_PUBLIC_EGRESS_MBIT|PT_GUEST_KVER|PT_GUEST_KMOD|PT_CAS_COMPRESS|PT_TEMPLATE_COMPACTION|PT_TEMPLATE_PREGROW|PT_TEMPLATE_JOURNAL_ONCE)=' /etc/platinum/host.env | sort | sed 's/^/env /'
 echo "apt_timers=$(systemctl is-enabled apt-daily.timer 2>&1)/$(systemctl is-enabled apt-daily-upgrade.timer 2>&1)"
 echo "systemd=$(dpkg-query -W -f='${Version}' systemd)"
 echo "packages=$(dpkg-query -W -f='${Package} ${Version}\n' | sort | sha256sum | cut -c1-16)"
