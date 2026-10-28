@@ -18,7 +18,9 @@ PR=${1:?pr number}; MODE=${2:?test-live or benchmark}
 case "$MODE" in test-live|benchmark|prepare) ;; *) echo "mode must be test-live, benchmark or prepare" >&2; exit 2 ;; esac
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(git -C "$HERE" rev-parse --show-toplevel)
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/bench-candidate.XXXXXX"); trap 'rm -rf "$TMP"' EXIT
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/bench-candidate.XXXXXX")
+# A failed run keeps $TMP: roll.log is the only full record of a failed lane roll.
+trap 'rc=$?; if [ "$rc" = 0 ]; then rm -rf "$TMP"; else echo "kept $TMP (roll.log)" >&2; fi' EXIT
 CP_URL=http://78.232.61.154:3000
 SSHO=(-o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=15)
 bench() { ssh -i ~/.ssh/pt_bench_ed25519 "${SSHO[@]}" root@78.232.61.137 "$@"; }
@@ -50,7 +52,7 @@ fi
 
 log "rolling the lane to $SHA (with proof)"
 PROD_REMOTE=origin bash "$HERE/../lane-roll.sh" "$SHA" --proof > "$TMP/roll.log" 2>&1 \
-  || die "lane roll/proof failed: $(bench "cat /root/lane-roll/${SHA:0:12}/status; grep -E '^(FAIL|ERROR)' /root/lane-roll/${SHA:0:12}/giga.log | cut -c1-160 | head -8")"
+  || die "lane roll/proof failed (log $TMP/roll.log): $(bench "cat /root/lane-roll/${SHA:0:12}/status; grep -E '^(FAIL|ERROR)' /root/lane-roll/${SHA:0:12}/giga.log | cut -c1-160 | head -8")"
 st=$(bench "cat /root/lane-roll/${SHA:0:12}/status")
 log "roll: $st"
 case "$st" in *" 0 fail, 0 error"*"ch_round: PASS"*) ;; *) die "proof not clean: $st" ;; esac
