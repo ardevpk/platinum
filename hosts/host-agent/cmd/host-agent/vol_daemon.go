@@ -84,8 +84,8 @@ type volSaveMount struct {
 func volSaveList(mounts []vold.MountInfo) []volSaveMount {
 	save := []volSaveMount{}
 	for _, m := range mounts {
-		if m.ReadOnly {
-			continue
+		if m.ReadOnly || m.VolumeDeleted {
+			continue // a deleted volume has nothing left to save
 		}
 		e := volSaveMount{MountID: m.MountID, Generation: m.Generation, DirtyBytes: m.DirtyBytes}
 		if !m.LastCommitAt.IsZero() {
@@ -506,6 +506,9 @@ func startVolSupervisor(ctx context.Context) {
 			var unflushed []volUnflushedMount
 			save := volSaveList(st.Mounts)
 			for _, m := range st.Mounts {
+				if m.VolumeDeleted {
+					continue // nothing left to save: its volume was deleted
+				}
 				if m.ReadOnly || (m.Clean && len(m.PendingJobIDs) == 0) {
 					continue
 				}
