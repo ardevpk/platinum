@@ -2404,7 +2404,11 @@ export const VOL_TIER_DEFAULTS: Record<string, VolDefaults> = {
  * The size classes an empty image exists for. volMaxGiB always resolves to one
  * of them. No tier defaults past 100: 250 and 500 are for per-org overrides.
  * An empty image stores only its ext4 metadata, so a bigger class costs no
- * more to fork or to hold.
+ * more to fork or to hold. It does hold more files: one inode per 16 KiB
+ * (pt-volfs mkfs), so 16M at 250 and 32M at 500 against 6.5M at 100, and a
+ * fork grown into a class gets the same. A save indexes the whole tree in one
+ * walk capped by path bytes (host volimg MaxWalkPathBytes, about 8M files of
+ * 130-byte paths), so a tree past that stops saving whatever its class.
  */
 export const VOL_SIZE_CLASSES_GIB = [10, 50, 100, 250, 500] as const;
 /** The largest per-volume size an org override may ask for. */
