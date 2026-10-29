@@ -31,7 +31,13 @@ func newSynthWrite(cat ChunkCatalog, total int64, avg int, logf func(string, ...
 	}
 	w := &ChunkedWrite{Org: "org", VolumeID: "vol", Upload: "vc_synth", Store: NewMemStore(), Catalog: cat,
 		Parallel: 8, PendingWait: time.Millisecond, Logf: logf}
-		pb: NewPackBuilder(), pbIdx: map[SHA][]int{}, upSem: make(chan struct{}, w.Parallel)}
+	cw := &chunkWriter{w: w, ctx: context.Background(), gone: map[SHA]bool{}, claimed: map[SHA]error{},
+		pb: NewPackBuilder(), pbIdx: map[SHA][]int{}, packsAhead: make(chan struct{}, packsAheadMax)}
+	cw.repCond = sync.NewCond(&cw.repMu)
+	for range w.Parallel {
+		cw.reporters.Add(1)
+		go cw.reporter()
+	}
 	return &synthWrite{cw: cw, perBat: chunkBatchBytes / avg, n: int(total / int64(avg))}
 }
 
@@ -60,6 +66,8 @@ func (s *synthWrite) run(t testing.TB) {
 	s.cw.stopRegister()
 	s.cw.finishPack()
 	s.cw.uploads.Wait()
+	s.cw.closeReports()
+	s.cw.reporters.Wait()
 	if err := s.cw.upErrNow(); err != nil {
 		t.Fatal(err)
 	}
