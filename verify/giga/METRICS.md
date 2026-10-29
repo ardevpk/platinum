@@ -134,6 +134,28 @@ queueing them. A user then sees a 429/503 that their SDK must retry.
 - Prod's peak-hour create rate is not extracted yet, so the knee has no prod line to
   compare against.
 
+## CAS materialization phase benchmark
+
+`hosts/host-agent/internal/cas/materialize_sparse_bench_test.go` exercises the
+actual materializer with a local object endpoint, a fresh output file on every
+iteration, and warm data chunks. Run from `hosts/host-agent`:
+
+```sh
+go test ./internal/cas -run '^$' -bench '^BenchmarkMaterializeSparse/' -benchmem
+```
+
+All fixtures contain 10,240 chunks of 4 KiB: all zero (`dataEvery0`), one data
+chunk per 64 (`dataEvery64`, 98.4% zero), or all data (`dataEvery1`). Data chunks
+share a digest deliberately: this measures cached dispatch and assembly, not
+unique-object fetch throughput. The reduced chunk size bounds fixture storage;
+it does not reproduce a 10 GiB image's disk or network cost.
+
+Use time and allocations to diagnose restore CPU/dispatch overhead, with the
+dense fixture as a nonregression control and existing CAS integrity tests as a
+guard. These phase measurements do not establish sandbox TTFC, fixed-load
+capacity, efficiency per user operation, tenant isolation, or a fleet win.
+
+
 See also: `STARTKINDS.md` (start-kind definitions),
 `research_notes/autoeng-loop/wait-budget-0216.md` (the user-wait budget: about 31.5
 user-hours/day now, about 23.2 projected after the full fetch-resume roll), and
