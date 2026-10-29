@@ -23,7 +23,8 @@ const (
 	// GuestFreezeTimeout bounds the guest's answer to a freeze: its syncfs
 	// of the volume (writers keep going) and then FIFREEZE. A guest under a
 	// sustained writer takes more than the hold for that, and the hold only
-	// starts once FIFREEZE returns, so the two are separate.
+	// starts once FIFREEZE returns, so the two are separate. A guest with
+	// the refreeze op gets it once more (freezeGuest).
 	GuestFreezeTimeout = 30 * time.Second
 	// PauseFreezeTimeout bounds a pause freeze from its call to the guest's
 	// answer, wait for freezeMu included: the stop that asks for it gives
@@ -476,6 +477,20 @@ const GuestSyncCap = "vol1.sync"
 // GuestSyncer is a Guest that can syncfs one volume's filesystem.
 type GuestSyncer interface {
 	Sync(ctx context.Context, sandboxID, serial string) error
+}
+
+// GuestRefreezeCap is the guest capability for the refreeze op.
+const GuestRefreezeCap = "vol1.refreeze"
+
+// GuestRefreezer is a Guest whose freezes can be tagged with an id and kept.
+// Refreeze is Freeze tagged id; a volume the guest holds frozen under the
+// same id keeps that freeze, its watchdog re-armed for hold, and answers as
+// a freeze does. A freeze held under any other id, or none, is refused
+// "already frozen" as Freeze refuses it. The guest runs one freeze of a
+// volume at a time, so a refreeze sent while the freeze it names is still
+// in its syncfs or FIFREEZE answers once that freeze has frozen.
+type GuestRefreezer interface {
+	Refreeze(ctx context.Context, sandboxID, serial string, hold time.Duration, id string) error
 }
 
 // Guest is implemented by host-agent over the in-VM agent's vsock.

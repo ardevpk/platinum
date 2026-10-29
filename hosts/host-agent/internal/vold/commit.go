@@ -151,9 +151,10 @@ func (m *Mount) FreezeForPause(ctx context.Context, g Guest) (thaw func(thawGues
 	thaw = func(thawGuest bool) {
 		defer m.freezeMu.Unlock()
 		if thawGuest {
-			tctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			tctx, cancel := context.WithTimeout(context.Background(), thawTimeout)
 			defer cancel()
 			if terr := g.Thaw(tctx, m.st.SandboxID, m.device.Serial); terr != nil {
+				m.thawTimedOut(terr)
 				log.Printf("[vold] %s thaw after pause: %v (the guest watchdog thaws it)", m.key(), terr)
 			}
 			m.lastThaw.Store(time.Now().UnixNano())
@@ -342,7 +343,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 		m.cleanCut.Store(t0.UnixNano())
 	}
 	tSwitched := time.Since(t0)
-	tctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	tctx, cancel := context.WithTimeout(context.Background(), thawTimeout)
 	terr := g.Thaw(tctx, m.st.SandboxID, m.device.Serial)
 	cancel()
 	m.lastThaw.Store(time.Now().UnixNano())
@@ -352,6 +353,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 			tFrozen.Round(time.Millisecond), (tSwitched - tFrozen).Round(time.Millisecond), (pause - tSwitched).Round(time.Millisecond))
 	}
 	if terr != nil {
+		m.thawTimedOut(terr)
 		log.Printf("[vold] %s thaw: %v (the guest watchdog thaws it)", m.key(), terr)
 	}
 	if e != nil {
@@ -373,9 +375,30 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 // leftover: it is thawed and, while the caller still waits, frozen again.
 //
 // That thaw may time out too, and then it can still be queued in the guest,
-// where it would end the next freeze while its epoch is switched. Until a
-// thaw has answered (thawUnconfirmed), every freeze first sends one more and
-// is not sent unless that thaw answers: the guest took the queued one first.
+// where it would end the next freeze while its epoch is switched. So may the
+// thaw that ends a commit's or a pause's freeze, and a refreeze (below) would
+// keep that freeze for the next commit and answer at once, with the old thaw
+// still to come. Until a thaw has answered (thawUnconfirmed), every freeze
+// first sends one more and is not sent unless that thaw answers: the guest
+// took the queued one first.
+//
+// A guest with the refreeze op (GuestRefreezer) gets each freeze tagged
+// with an id of this call's own. A freeze that runs out of time under a
+// sustained writer is still writing back in the guest, and thawing it once
+// it lands threw that writeback away (the retry froze and wrote back again,
+// and timed out the same way). A refreeze naming that id is sent instead,
+// once: it waits in the guest behind that freeze and answers when it has
+// frozen, and the commit goes on with it. Only when that fails too, or the
+// caller has gone, or the agent does not answer at all (guestAnswers), is
+// the guest thawed. The guest keeps only the freeze the refreeze names: one
+// it holds from anything else (a pause, an earlier commit, another vold
+// process) may have a thaw still queued that this Mount never saw, and is
+// refused "already frozen" and thawed as above.
+//
+// The thaws here are bounded by the caller's deadline, with a floor of
+// thawTimeout: a pause's budget is PauseFreezeTimeout, and a thaw
+// that waited GuestFreezeTimeout would outlast the stop that asked for it.
+// A thaw cut short stays unconfirmed.
 //
 // A replica's freeze is the host's FIFREEZE. hostFreezer bounds it and thaws
 // a late one itself, and a FITHAW waits on a stuck FIFREEZE with no limit,
@@ -385,30 +408,89 @@ func (m *Mount) freezeGuest(ctx context.Context, g Guest, hold time.Duration) er
 		return g.Freeze(ctx, m.st.SandboxID, m.device.Serial, hold)
 	}
 	if m.thawUnconfirmed {
-		if terr := m.thawAfterFailedFreeze(g, errors.New("an earlier thaw never answered")); terr != nil {
+		if terr := m.thawAfterFailedFreeze(ctx, g, errors.New("an earlier thaw never answered")); terr != nil {
 			return fmt.Errorf("an earlier thaw of this volume may still be queued in the guest: %w", terr)
 		}
 	}
-	err := g.Freeze(ctx, m.st.SandboxID, m.device.Serial, hold)
+	// Nothing sent yet, so nothing to thaw.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	freeze := g.Freeze
+	rf, refreeze := g.(GuestRefreezer)
+	var id string
+	if refreeze = refreeze && m.guestHas(GuestRefreezeCap); refreeze {
+		id = newFreezeID()
+		freeze = func(ctx context.Context, sb, serial string, hold time.Duration) error {
+			return rf.Refreeze(ctx, sb, serial, hold, id)
+		}
+	}
+	t0 := time.Now()
+	err := freeze(ctx, m.st.SandboxID, m.device.Serial, hold)
 	if err == nil {
 		return nil
 	}
-	if terr := m.thawAfterFailedFreeze(g, err); terr != nil || !strings.Contains(err.Error(), "already frozen") || ctx.Err() != nil {
+	if refreeze && isTimeout(err) && ctx.Err() == nil && m.guestAnswers(ctx, g) {
+		log.Printf("[vold] %s freeze: no answer in %s (%v); waiting for the guest's write-back to end", m.key(), time.Since(t0).Round(time.Millisecond), err)
+		if err = freeze(ctx, m.st.SandboxID, m.device.Serial, hold); err == nil {
+			log.Printf("[vold] %s freeze: frozen after %s", m.key(), time.Since(t0).Round(time.Millisecond))
+			return nil
+		}
+	}
+	if terr := m.thawAfterFailedFreeze(ctx, g, err); terr != nil || !strings.Contains(err.Error(), "already frozen") || ctx.Err() != nil {
 		return err
 	}
 	log.Printf("[vold] %s freeze: thawed a freeze left from an earlier attempt; freezing again", m.key())
 	if err = g.Freeze(ctx, m.st.SandboxID, m.device.Serial, hold); err != nil {
-		_ = m.thawAfterFailedFreeze(g, err)
+		_ = m.thawAfterFailedFreeze(ctx, g, err)
 	}
 	return err
 }
 
+// thawTimeout bounds the thaw that ends a freeze the host still holds: the
+// guest has nothing queued ahead of it. It is also the least a thaw after a
+// failed freeze is given, whatever the caller has left.
+const thawTimeout = 5 * time.Second
+
+// newFreezeID tags one freezeGuest call's freezes (GuestRefreezer).
+func newFreezeID() string { return fmt.Sprintf("%016x", rand.Uint64()) }
+
+// guestAnswers reports whether the guest's agent answers a call that waits
+// on no freeze (its caps). A freeze that timed out behind write-back leaves
+// the agent answering; one that timed out because the agent is stalled (a
+// guest still resuming, starved of CPU) does not, and a refreeze would only
+// wait out GuestFreezeTimeout again before the thaw, with freezeMu and
+// commitMu held all the while.
+func (m *Mount) guestAnswers(ctx context.Context, g Guest) bool {
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if _, err := g.Caps(cctx, m.st.SandboxID); err != nil {
+		log.Printf("[vold] %s freeze: the guest agent does not answer (%v); thawing instead of waiting", m.key(), err)
+		return false
+	}
+	return true
+}
+
+// thawTimedOut notes a thaw that ended a freeze and timed out: it may still
+// be queued in the guest (see freezeGuest). Callers hold freezeMu.
+func (m *Mount) thawTimedOut(err error) {
+	if isTimeout(err) && !m.replica() {
+		m.thawUnconfirmed = true
+	}
+}
+
 // thawAfterFailedFreeze ends whatever a failed freeze may have left frozen in
-// the guest. It waits as long again as the freeze did: in the guest it
-// queues behind that freeze's syncfs and FIFREEZE. A thaw that times out
-// sets thawUnconfirmed; one that answers clears it. Callers hold freezeMu.
-func (m *Mount) thawAfterFailedFreeze(g Guest, ferr error) error {
-	tctx, cancel := context.WithTimeout(context.Background(), GuestFreezeTimeout)
+// the guest. It waits as long again as the freeze did (in the guest it
+// queues behind that freeze's syncfs and FIFREEZE), but no longer than the
+// caller has left, with a floor of thawTimeout so a freeze sent just
+// before the caller's deadline is still thawed. A thaw that times out sets
+// thawUnconfirmed; one that answers clears it. Callers hold freezeMu.
+func (m *Mount) thawAfterFailedFreeze(ctx context.Context, g Guest, ferr error) error {
+	wait := GuestFreezeTimeout
+	if dl, ok := ctx.Deadline(); ok {
+		wait = min(wait, max(time.Until(dl), thawTimeout))
+	}
+	tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
 	defer cancel()
 	t0 := time.Now()
 	err := g.Thaw(tctx, m.st.SandboxID, m.device.Serial)
