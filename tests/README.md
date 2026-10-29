@@ -307,6 +307,11 @@ need a migrated database, and host tests need Linux capabilities.
     across all 256 buckets, not two million unnecessary cryptographic hashes.
     Configured bounds, test watchdogs and independent under-load latency and
     correctness gates remain unchanged.
+50. Concurrent cap-segment merge fixtures wait for a committed sampler round
+    before the first merge and between unchanged three-sandbox chunks, not a
+    lucky number of writes within the merge's elapsed time. Keep all twelve
+    sandbox fixtures and exact monetary, deletion and open-segment invariants.
+    Propagate writer failures; stop, join and close the writer even on error.
 
 ## Running everything against a region
 
