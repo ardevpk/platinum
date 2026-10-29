@@ -1273,6 +1273,66 @@ export function phantomsAfterSustainedAbsence(
 }
 export function _resetPhantomTrackingForTests(): void { ownedLastListedAt.clear(); firstMissedAt.clear(); }
 
+// ── The stale list never names a sandbox its own host is booting ──────────────
+//
+// Prod node-5, 2026-10-29: sandbox.start resumed sbx_01M63SFM… at 13:07:51 and
+// was still remounting its volumes when the 13:08:04 beat listed it as stale.
+// The agent committed the volumes and killed the VM under the start, which then
+// failed with volume_mount_failed.
+//
+// A row leaves the live set mid-boot on more than one road: a delete accepted
+// while the start runs stamps deleted_at at once and queues its sandbox.delete
+// behind the start; a CH-death report or a reconciler pass flips it to
+// failed-start. Each is answered by something that runs after the boot (the
+// queued delete, the boot's own completion, a later beat), and none of them
+// needs the VM killed while the host is still building it. So an id with a boot
+// command in flight ON THIS HOST is held back and named again on the first beat
+// after that command ends. Bounded by the command's own visibility timeout; a
+// boot on another host (a restore_from_backup that moved it) shields nothing.
+// Kept in step with the agent's own guard (vmLifecycleOps, host-agent).
+export const STALE_DEFER_OPS = [
+  'sandbox.create', 'sandbox.start', 'sandbox.resume', 'sandbox.restore',
+  'sandbox.restore_from_backup', 'sandbox.restore_clone', 'sandbox.resize_boot', 'sandbox.clone',
+] as const;
+const STALE_DEFER_OPS_SQL = sql.raw(`(${STALE_DEFER_OPS.map(o => `'${o}'`).join(',')})`);
+
+// staleAmong returns the ids in `owned` that are not live rows on this host and
+// have no boot command in flight on it. ONE statement, so one snapshot: a
+// start's completion commits the command's 'done' and (disprovedVerdict) the
+// row's revival to running in the same transaction, and a read split across two
+// statements could see the row before it and the command after it, then name a
+// VM the control plane now records as running. Ids are unnested rather than
+// matched against sandboxes, so a row that was deleted or moved to another host
+// is still answered.
+async function staleAmong(hostId: string, owned: string[]): Promise<string[]> {
+  const arrLit = `{${owned.join(',')}}`;
+  // failed-start is NOT live: the host already gave up on that VM (or the
+  // phantom reaper marked it). Treating it as live kept a kernel-panicked
+  // guest's CH+virtiofsd running for hours on a prod host. The row stays for
+  // audit; only the VM gets reaped.
+  const rows = await db.execute(sql`
+    SELECT o.id,
+           EXISTS (SELECT 1 FROM ${hostCommands} hc
+                    WHERE hc.sandbox_id = o.id
+                      AND hc.host_id = ${hostId}
+                      AND hc.status = 'in_progress'
+                      AND hc.op IN ${STALE_DEFER_OPS_SQL}) AS booting
+      FROM unnest(${arrLit}::text[]) AS o(id)
+     WHERE NOT EXISTS (SELECT 1 FROM ${sandboxes} s
+                        WHERE s.id = o.id
+                          AND s.host_id = ${hostId}
+                          AND s.deleted_at IS NULL
+                          AND s.state NOT IN ('deleted', 'failed-start'))
+  `) as any[];
+  const booting = rows.filter(r => r.booting === true).map(r => String(r.id));
+  if (booting.length) {
+    console.log(`[hosts] ${hostId}: stale reap deferred for ${booting.length} sandbox(es) with a boot in flight: `
+      + booting.slice(0, 5).join(','));
+  }
+  const stale = new Set(rows.filter(r => r.booting !== true).map(r => String(r.id)));
+  return owned.filter(sid => stale.has(sid));
+}
+
 export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/register', async (c) => {
@@ -2247,20 +2307,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const owned = body.ownedSandboxes.slice(0, 2000)
         .filter(s => /^sbx_[A-Za-z0-9_-]+$/.test(s));
       if (owned.length) {
-        const arrLit = `{${owned.join(',')}}`;
-        // failed-start is NOT live: the host already gave up on that VM (or
-        // the phantom reaper marked it). Treating it as live kept a kernel-
-        // panicked guest's CH+virtiofsd running for hours on a prod host.
-        // The row stays for audit; only the VM gets reaped.
-        const rows = await db.execute(sql`
-          SELECT id FROM ${sandboxes}
-           WHERE id = ANY(${arrLit}::text[])
-             AND host_id = ${id}
-             AND deleted_at IS NULL
-             AND state NOT IN ('deleted', 'failed-start')
-        `);
-        const live = new Set((rows as any[]).map(r => r.id));
-        stale = owned.filter(sid => !live.has(sid));
+        stale = await staleAmong(id, owned);
       }
     }
     // Inverse direction: reap PHANTOMS — sandboxes the DB thinks are running
