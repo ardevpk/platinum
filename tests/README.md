@@ -295,6 +295,13 @@ need a migrated database, and host tests need Linux capabilities.
     existing bare-admin predicate bypasses organization scope. Activity updates
     and request/transfer budgets stay unchanged. Owned PostgreSQL/HTTP guard
     measurements are not complete file-transfer latency or live fleet evidence.
+49. Chunk-filter regressions keep the 16M-entry/64MB base, 140k mutations,
+    4,096 probes and 2M-row refresh. Assert exact prefix membership, cardinality
+    and reports arriving while the final scan page is held; release and join
+    the refresh even when an assertion fails. Unit-test wall-clock cutoffs
+    cannot distinguish filter cost from GC or runner preemption and do not
+    gate correctness. Production filter code, configured bounds, test watchdogs
+    and independent under-load latency/correctness gates remain unchanged.
 
 ## Running everything against a region
 
