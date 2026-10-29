@@ -1374,6 +1374,26 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 	chunked := st.Policy.Format >= FormatChunked && m.d.cfg.Chunks != nil
 	fastAck := st.Policy.FastAck && st.Policy.L2 && m.d.cfg.L2 != nil && !chunked
 	org := st.OrgID
+	// One hold of the host's commit memory for the try: what the index
+	// build keeps past its walk and what the chunk write plans stay charged
+	// until the wave ends, so the large commits of every mount (and the
+	// frozen ones recovery resumes together) take the pool in turn
+	// (ErrWalkBusy, retried) instead of all at once. It is taken before
+	// compose: a try the pool cannot hold (its blocks' chunk plan, or what
+	// its last try needed) is refused before it reads anything.
+	if e.holdSince.IsZero() {
+		e.holdSince = t0
+	}
+	hreq := HoldReq{Since: e.holdSince, Need: e.holdNeed}
+	if chunked {
+		hreq.Blocks = len(dirty)
+	}
+	hctx, release, herr := m.d.hold(ctx, hreq)
+	if herr != nil {
+		return failIntent(herr)
+	}
+	releaseHold := func() { e.holdNeed = max(e.holdNeed, release()) }
+	defer releaseHold()
 
 	// 1. Compose and hash every dirty block locally (into L1). A block the
 	// write-behind already stored, and not written since, is taken as is.
@@ -1514,7 +1534,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		} else {
 			err := safely(func() error {
 				var berr error
-				idx, berr = m.d.cfg.Index.Build(ctx, IndexReq{Org: org, VolumeID: st.VolumeID, CommitID: e.commitID,
+				idx, berr = m.d.cfg.Index.Build(hctx, IndexReq{Org: org, VolumeID: st.VolumeID, CommitID: e.commitID,
 					Base: st.BaseRef, Image: view{ls: pin, br: m}, Dirty: e.dirtyExtents(), Helper: m.d.cfg.Helper, NoUpload: true,
 					Adopt: adoptSent, DriveLog: st.Policy.DriveLog, Files: chunked})
 				return berr
@@ -1543,7 +1563,7 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			defer wg.Done()
 			defer func() { tChunks = time.Since(t0) }()
 			var err error
-			chunkRes, err = m.writeChunked(ctx, e, base, newMap, dirty, files)
+			chunkRes, err = m.writeChunked(hctx, e, base, newMap, dirty, files)
 			if err != nil {
 				err = fmt.Errorf("chunked blocks: %w", err)
 			}
@@ -1608,6 +1628,11 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 			// The upload owns the pages now, and lets each go once stored:
 			// a commit of millions of paths encodes gigabytes of them, and
 			// held here they outlived their upload by the whole chunk write.
+			// A built index is kept for a retry first (spilled to disk past
+			// idxKeepMemMax): a retry must never reuse it without its pages.
+			if idxBuilt {
+				e.keepIndex(m.dir, idxKey, idx, idxStored)
+			}
 			idx.Pages = nil
 			wg.Add(1)
 			go func() {
@@ -1622,6 +1647,11 @@ func (m *Mount) commitEpoch(ctx context.Context, e *epoch) (CommitResult, error)
 		}
 	}
 	wg.Wait()
+	// Nothing after the wave charges the hold, and what it counted (the
+	// pages, the chunk plan) is let go: the control plane's answer, which
+	// a blip can stretch to minutes, does not keep the host's other large
+	// commits waiting.
+	releaseHold()
 	close(errs)
 	m.d.commitUploads.Add(-1)
 	uploading = false
@@ -2960,8 +2990,13 @@ func (m *Mount) loop() {
 		waitFrom, heldFor, behindFor = time.Time{}, 0, 0
 		if err != nil {
 			backoff = commitBackoff(backoff, treeTooLarge(err))
-			retryAt = time.Now().Add(backoff)
-			log.Printf("[vold] %s %s commit: %v (retry in %s)", m.key(), reason, err, backoff)
+			wait := backoff
+			if walkBusy(err) {
+				// Commits refused together would retry together.
+				wait += rand.N(backoff/2 + 1)
+			}
+			retryAt = time.Now().Add(wait)
+			log.Printf("[vold] %s %s commit: %v (retry in %s)", m.key(), reason, err, wait.Round(time.Millisecond))
 		} else {
 			backoff, retryAt = 0, time.Time{}
 		}
@@ -3085,6 +3120,13 @@ var ErrTreeTooLarge = coded(TreeTooLargeCode, "the volume's folder tree is too l
 // too large to walk (volimg.ErrWalkTooLarge, whose text crosses the index).
 func treeTooLarge(err error) bool {
 	return err != nil && (errors.Is(err, ErrTreeTooLarge) || strings.Contains(err.Error(), "too large to index"))
+}
+
+// walkBusy reports a commit refused for the host's commit memory, which
+// its other commits hold now (volimg.ErrWalkBusy, whose text crosses the
+// index).
+func walkBusy(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "no memory to spare")
 }
 
 // commitBackoff is the wait before retrying a failed commit: up to 30 s,

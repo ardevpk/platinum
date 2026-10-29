@@ -138,9 +138,25 @@ type volIndexer struct{ st volimg.BlockStore }
 func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResult, error) {
 	// What the walk keeps and the pages it writes count in the host's pool
 	// of index memory until the build returns: the commits of every mount
-	// and the late index share it.
+	// and the late index share it. Under a commit's hold (vold
+	// Config.Hold) what the result keeps past the build stays charged to
+	// the commit (volKeptBytes).
+	outer := ctx
 	ctx, release := volimg.WithWalkHold(ctx)
 	defer release()
+	return x.build(ctx, outer, r)
+}
+
+func (x volIndexer) build(ctx, outer context.Context, r vold.IndexReq) (res vold.IndexResult, err error) {
+	defer func() {
+		if err == nil {
+			// Kept before the walk is given back: the changed files go
+			// from the walk's charge to their chunk plan's (KeepPlan)
+			// with nothing that can refuse them in between.
+			volimg.KeepHeld(outer, volKeptBytes(res))
+			volimg.KeepPlan(outer, len(res.Files))
+		}
+	}()
 	// With no base index the delta has nothing to be relative to: it would
 	// list only the changed inodes and drop every unchanged path. Such a
 	// commit indexes the whole filesystem instead.
@@ -211,7 +227,7 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 	}
 	adopted = append(adopted, settled...)
 	_, lfErr := fs.Stat(volimg.LostFound)
-	res := vold.IndexResult{Adopted: adopted, Removed: removed, Root: idx.Raw, LogicalBytes: sfs.UsedBytes(), FileCount: volimg.EntryFileCount(idx, lfErr == nil),
+	res = vold.IndexResult{Adopted: adopted, Removed: removed, Root: idx.Raw, LogicalBytes: sfs.UsedBytes(), FileCount: volimg.EntryFileCount(idx, lfErr == nil),
 		ChangedPaths: stats.ChangedPaths, DeletedPaths: stats.DeletedPaths}
 	if base != nil && len(r.Adopt) > 0 {
 		res.ForeignOnly = volForeignOnly(ctx, base, ops, r.CommitID, r.Adopt)
@@ -244,6 +260,21 @@ func (x volIndexer) Build(ctx context.Context, r vold.IndexReq) (vold.IndexResul
 	}
 	res.RootStored = true
 	return res, nil
+}
+
+// volKeptBytes is about what an index result holds past its build: the
+// pages it hands back unstored, the changed files' extents a format 2 commit
+// chunks from, and the drive log's changes.
+func volKeptBytes(r vold.IndexResult) int64 {
+	n := int64(len(r.Root))
+	for _, p := range r.Pages {
+		n += int64(len(p))
+	}
+	for _, f := range r.Files {
+		n += 48 + 24*int64(len(f.Extents))
+	}
+	n += 256 * int64(len(r.LogChanges))
+	return n
 }
 
 // volJournal replays the ext4 journal of an epoch taken without a guest

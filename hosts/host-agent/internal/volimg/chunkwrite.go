@@ -213,12 +213,46 @@ func WriteChunked(ctx context.Context, w ChunkedWrite) (ChunkedResult, error) {
 	if w.Logf == nil {
 		w.Logf = func(string, ...any) {}
 	}
+	// What the plan and its refs will hold is charged to the commit's hold
+	// before anything is read. Most of it was charged ahead (the commit's
+	// dirty blocks before it composed them, its files as its index build
+	// handed them over), so only a plan larger than that can still be
+	// refused here (ErrWalkBusy, retried).
+	charged := plannedChunks(w.Plan) * plannedChunkBytes
+	if err := chargePlan(ctx, charged); err != nil {
+		return ChunkedResult{}, err
+	}
 	cw := &chunkWriter{w: &w, ctx: ctx, gone: map[SHA]bool{}, claimed: map[SHA]error{},
 		pb: NewPackBuilder(), pbIdx: map[SHA][]int{}, upSem: make(chan struct{}, w.Parallel)}
 	err := cw.write(t0)
+	if h := holdOf(ctx); h != nil && cw.plan != nil {
+		// The plan's own count, for the rest of the commit.
+		if d := int64(len(cw.plan.Chunks))*plannedChunkBytes - charged; d > 0 {
+			KeepHeld(ctx, d)
+		} else {
+			h.root().release(-d)
+		}
+	}
 	cw.uploads.Wait()
 	cw.res.Stored = cw.stored
 	return cw.res, err
+}
+
+// plannedChunkBytes is what one planned chunk holds until the write ends:
+// its plan entry, its ref, its stored ref and the caller's copy of that
+// (measured at about 0.6 KB a chunk over millions of small files).
+const plannedChunkBytes = 640
+
+// chunksPerBlock is about how many chunks a block of large files' data is
+// cut into.
+var chunksPerBlock = int64(BlockSize / FileCDC.Avg)
+
+// plannedChunks is about how many chunks a plan of in lays out: a small
+// file is one chunk, and a block of large files' data chunksPerBlock. A
+// commit mixes both, so the two are added: a block a small file sits in is
+// counted twice, which errs on the side of holding more.
+func plannedChunks(in ChunkPlanIn) int64 {
+	return int64(len(in.Files)) + int64(len(in.Blocks))*chunksPerBlock
 }
 
 func (cw *chunkWriter) write(t0 time.Time) error {
