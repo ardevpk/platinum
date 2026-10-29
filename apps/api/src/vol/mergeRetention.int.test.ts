@@ -6,7 +6,7 @@
 // job ended at 30 days by age alone, unpinning committed data never merged.
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { dbTest, intPg, DB_READY } from '../test/integration';
-import { cleanupOrg, makeHost, makeOrg } from '../test/factories';
+import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 
 process.env.PT_S3_BUCKET ??= 'merge-retention-test';
 process.env.PT_S3_ENDPOINT ??= 'http://127.0.0.1:9';
@@ -347,4 +347,111 @@ dbTest('a parked job whose base row was reaped cannot be retried', async () => {
   const { abandonFailedMergeJob, retryFailedMergeJob } = await import('./commits');
   expect(await retryFailedMergeJob(j)).toBe('purged');
   await abandonFailedMergeJob(j, 'cleanup');
+});
+
+dbTest('drive mode: a mount whose host was declared lost keeps what it was given and its base', async () => {
+  // A host silent for five minutes is declared lost and its mounts are marked
+  // lost but not ended (markHostMountsLost): the host may come back with the
+  // VM still writing, and nothing reports such a mount mounted again until it
+  // next closes. Its side commit, made days later, merges against both.
+  const v = await busyVolume('drive');
+  const lostHost = await makeHost(pg, { state: 'ready' });
+  await pg`UPDATE volume_mounts SET state = 'mounted', unmounted_at = NULL, host_id = ${lostHost} WHERE id = ${v.mount}`;
+  await pg`UPDATE hosts SET state = 'lost' WHERE id = ${lostHost}`;
+  const { markHostMountsLost } = await import('./mounts');
+  expect(await markHostMountsLost(lostHost)).toBe(1);
+  expect((await pg`SELECT state, unmounted_at FROM volume_mounts WHERE id = ${v.mount}`)[0]).toEqual({ state: 'lost', unmounted_at: null });
+
+  // Retention now, and again past the trash window: the purge would delete
+  // whatever the first pass expired.
+  const { runRetention, retainVolume } = await import('./gc');
+  const only = async (id: string, now: number, opts: { keepLast: number; days: number }) => (id === v.id ? retainVolume(id, now, opts) : 0);
+  await runRetention(Date.now(), only);
+  await runRetention(Date.now() + 3 * 86_400_000, only);
+  const rows = await pg<{ id: string; e: boolean; p: boolean }[]>`
+    SELECT id, expired_at IS NOT NULL AS e, purged_at IS NOT NULL AS p FROM volume_commits WHERE id IN (${v.base}, ${v.given})`;
+  expect(Object.fromEntries(rows.map((r) => [r.id, [r.e, r.p]]))).toEqual({ [v.base]: [false, false], [v.given]: [false, false] });
+
+  // The host's commit then merges, given and all, instead of parking.
+  const s = await side(v.id, v.mount, v.base, {}, { daysAgo: 0 });
+  const j = await job(v.id, s, 'pending');
+  const { dispatchMerge, abandonFailedMergeJob } = await import('./commits');
+  await dispatchMerge(v.id);
+  const [row] = await pg`SELECT state, error FROM volume_merge_jobs WHERE id = ${j}`;
+  expect(row).toEqual({ state: 'running', error: null });
+  expect((await mergeCommands(v.id)).find((x) => x.jobId === j)?.given?.commitId).toBe(v.given);
+  await pg`UPDATE volume_merge_jobs SET state = 'failed', finished_at = now() WHERE id = ${j}`;
+  await abandonFailedMergeJob(j, 'cleanup');
+  await pg`DELETE FROM host_commands WHERE host_id = ${lostHost}`;
+  await pg`UPDATE volume_mounts SET host_id = NULL WHERE id = ${v.mount}`;
+  await pg`DELETE FROM hosts WHERE id = ${lostHost}`;
+});
+
+dbTest('drive mode: a lost mount its host comes back serving is mounted again and synced on', async () => {
+  // markHostMountsLost marked it lost; its host came back with the VM still
+  // writing and lists it in the heartbeat's volSave. Left lost, drive sync
+  // never moved its given on, so every later commit merged against a commit
+  // retention had purged by then: each one parked and its host gave it up.
+  const v = await busyVolume('drive');
+  const back = await makeHost(pg, { state: 'ready' });
+  await pg`UPDATE hosts SET vol_v = 3 WHERE id = ${back}`;
+  const tpl = await makeTemplate(pg);
+  const sbx = await makeSandbox(pg, { orgId, templateId: tpl, hostId: back });
+  // Two more of its mounts, which must stay lost: one its host restarted
+  // under (the uncommitted data went with it), one whose sandbox was failed.
+  const { newMountId } = await import('./paths');
+  const restarted = newMountId(), failedSbx = await makeSandbox(pg, { orgId, templateId: tpl, hostId: back }, { state: 'failed-start' }), other = newMountId();
+  await pg`UPDATE volume_mounts SET state = 'mounted', unmounted_at = NULL, host_id = ${back}, sandbox_id = ${sbx} WHERE id = ${v.mount}`;
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state, error)
+           VALUES (${restarted}, ${v.id}, ${orgId}, ${sbx}, ${back}, '/other', 1, ${v.base}, ${v.given}, 'lost', 'the host restarted; uncommitted data is gone'),
+                  (${other}, ${v.id}, ${orgId}, ${failedSbx}, ${back}, '/data', 1, ${v.base}, ${v.given}, 'mounted', NULL)`;
+  const { markHostMountsLost } = await import('./mounts');
+  expect(await markHostMountsLost(back)).toBe(2);
+  await pg`UPDATE sandboxes SET state = 'failed-start' WHERE id = ${failedSbx}`;
+
+  const { hostVolSave } = await import('./hostApi');
+  // A different generation is another device, not this one coming back.
+  await hostVolSave(back, [{ mountId: v.mount, generation: 2, dirtyBytes: 0 }], true);
+  expect((await pg`SELECT state FROM volume_mounts WHERE id = ${v.mount}`)[0]!.state).toBe('lost');
+  await hostVolSave(back, [v.mount, restarted, other].map((mountId) => ({ mountId, generation: 1, dirtyBytes: 4096 })), true);
+  const st = Object.fromEntries((await pg<{ id: string; state: string; error: string | null }[]>`
+    SELECT id, state, error FROM volume_mounts WHERE id IN (${v.mount}, ${restarted}, ${other})`).map((r) => [r.id, [r.state, r.error]]));
+  expect(st[v.mount]).toEqual(['mounted', null]);
+  expect(st[restarted]![0]).toBe('lost');
+  expect(st[other]![0]).toBe('lost');
+  // Drive sync picks it up again (the reapers' reconcile is the backstop):
+  // its given moves on to head.
+  const { reconcileDriveSync } = await import('./driveSync');
+  await reconcileDriveSync();
+  const syncs = await pg`SELECT DISTINCT payload->>'mountId' AS m FROM host_commands WHERE host_id = ${back} AND op = 'volume.sync'`;
+  expect(syncs.map((r: any) => r.m)).toEqual([v.mount]);
+
+  await pg`DELETE FROM host_commands WHERE host_id = ${back}`;
+  await pg`DELETE FROM volume_mounts WHERE id IN (${restarted}, ${other})`;
+  await pg`UPDATE volume_mounts SET host_id = NULL, state = 'unmounted', unmounted_at = now() WHERE id = ${v.mount}`;
+  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (${sbx}, ${failedSbx})`;
+  await pg`DELETE FROM sandboxes WHERE id IN (${sbx}, ${failedSbx})`;
+  await pg`DELETE FROM templates WHERE id = ${tpl}`;
+  await pg`DELETE FROM hosts WHERE id = ${back}`;
+});
+
+dbTest('an ended mount its host still commits through keeps its base, given and row', async () => {
+  // Ended (its sandbox deleted, say) while its host kept the mount and went
+  // on committing: the last dirty figure it reported was 0, so the dirty pin
+  // did not hold. Its next commit merges against the same base and given.
+  const v = await busyVolume('drive');
+  await pg`UPDATE volume_mounts SET unmounted_at = now() - interval '2 days', last_commit_at = now() - interval '1 hour', dirty_bytes = 0 WHERE id = ${v.mount}`;
+  await retainTwice(v.id);
+  expect(await expired([v.base, v.given])).toEqual({ [v.base]: false, [v.given]: false });
+
+  // Past the row's end of life it stays while those commits keep coming,
+  // and goes once they have stopped for as long.
+  const { runRetention } = await import('./gc');
+  const none = async () => 0;
+  await pg`UPDATE volume_mounts SET unmounted_at = now() - interval '40 days', last_commit_at = now() - interval '1 day' WHERE id = ${v.mount}`;
+  await runRetention(Date.now(), none);
+  expect((await pg`SELECT 1 FROM volume_mounts WHERE id = ${v.mount}`).length).toBe(1);
+  await pg`UPDATE volume_mounts SET last_commit_at = now() - interval '31 days' WHERE id = ${v.mount}`;
+  await runRetention(Date.now(), none);
+  expect((await pg`SELECT 1 FROM volume_mounts WHERE id = ${v.mount}`).length).toBe(0);
 });
