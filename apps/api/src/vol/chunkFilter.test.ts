@@ -8,6 +8,11 @@ import { ChunkFilters, FILTER_EARLY_PASSES, FILTER_REBUILD_MS, PrefixSet, type F
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 const key = (s: string) => s.slice(0, 10);
 
+// Scan fixtures receive opaque 40-bit prefixes, not file bytes to hash. Keep
+// every large-case row unique and spread over all 256 buckets without 2M hashes.
+const largePrefix = (i: number) => (i & 255).toString(16).padStart(2, '0')
+  + ((Math.imul(i, 1664525) + 1013904223) >>> 0).toString(16).padStart(8, '0');
+
 /** A table of pages, each holding pageRows (org, sha) rows; a dropped row leaves a hole a later insert reuses. */
 function table(pageRows = 4) {
   const rows: Array<{ org: string; sha: string } | null> = [];
@@ -294,6 +299,7 @@ describe('ChunkFilters', () => {
 
   test('more orgs than the bound holds, claiming in rotation for a day, cost a pass per rebuild plus a few for new orgs, not a pass per claim', async () => {
     const src: FilterSource = { pages: async () => 100, scan: async () => [] };
+    const needle = sha('x');
     const day = async (n: number, opts: FilterOptions) => {
       let now = 0;
       const f = new ChunkFilters(src, { pauseMs: 0, scanPages: 1000, now: () => now, log: () => {}, ...opts });
@@ -304,7 +310,7 @@ describe('ChunkFilters', () => {
         for (let o = 0; o < n; o++) {
           if (((o * 60) / n | 0) !== m % 60) continue;
           claims++;
-          if (f.probable(`org${o}`, [sha('x')]) !== null) filtered++;
+          if (f.probable(`org${o}`, [needle]) !== null) filtered++;
           await f.settled();
         }
         await f.settled();
@@ -363,6 +369,31 @@ describe('ChunkFilters', () => {
     expect(['a', 'b', 'c', 'd'].map((o) => f.state(o))).toEqual(['ready', 'ready', 'ready', 'ready']);
   });
 
+  test('reports into empty buckets and a drop survive a refresh yielding after real bucket work', async () => {
+    const stored = `80${'0'.repeat(62)}`;
+    const early = `00${'2'.repeat(62)}`, late = `ff${'3'.repeat(62)}`;
+    let observed!: () => void;
+    const during = new Promise<void>((resolve) => { observed = resolve; });
+    let pending: Set<string> | null | undefined;
+    const f: ChunkFilters = new ChunkFilters({
+      pages: async () => 1,
+      scan: async () => {
+        setImmediate(() => {
+          f.stored('org', [early, late]);
+          f.forgot('org', [stored]);
+          pending = f.probable('org', [early, late]);
+          observed();
+        });
+        return [{ o: 'org', p: key(stored) }];
+      },
+    }, { pauseMs: 0 });
+    expect(f.probable('org', [stored])).toBeNull();
+    await during;
+    await f.settled();
+    expect(pending).toBeNull();
+    expect([...f.probable('org', [stored, early, late])!]).toEqual([early, late]);
+  });
+
   test('a 2M-row pass preserves reports committed while its final page is pending', async () => {
     const n = 2_000_000;
     const per = 30_000;
@@ -373,7 +404,7 @@ describe('ChunkFilters', () => {
     const src: FilterSource = {
       pages: async () => Math.ceil(n / per),
       scan: async (_o, from) => {
-        const rows = Array.from({ length: Math.min(per, n - from * per) }, (_, i) => ({ o: 'big', p: sha(`b${from * per + i}`).slice(0, 10) }));
+        const rows = Array.from({ length: Math.min(per, n - from * per) }, (_, i) => ({ o: 'big', p: largePrefix(from * per + i) }));
         if (from + 1 === Math.ceil(n / per)) { lastPageReached(); await released; }
         return rows;
       },
@@ -391,9 +422,9 @@ describe('ChunkFilters', () => {
       await f.settled();
     }
     expect(f.state('big')).toBe('ready');
-    expect(f.entries()).toBeGreaterThan(n + late.length - 10); // 40 bits: a 2M set holds ~2 colliding pairs
+    expect(f.entries()).toBeGreaterThan(n + late.length - 10); // Allow valid 40-bit aliases, never missing reports.
     for (const s of late) expect(f.probable('big', [s])!.size).toBe(1);
-    const scanned = [0, per - 1, per, Math.floor(n / 2), n - 1].map((i) => sha(`b${i}`));
+    const scanned = [0, per - 1, per, Math.floor(n / 2), n - 1].map((i) => largePrefix(i).padEnd(64, '0'));
     expect([...f.probable('big', scanned)!]).toEqual(scanned);
   });
 });

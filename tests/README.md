@@ -300,8 +300,13 @@ need a migrated database, and host tests need Linux capabilities.
     and reports arriving while the final scan page is held; release and join
     the refresh even when an assertion fails. Unit-test wall-clock cutoffs
     cannot distinguish filter cost from GC or runner preemption and do not
-    gate correctness. Production filter code, configured bounds, test watchdogs
-    and independent under-load latency/correctness gates remain unchanged.
+    gate correctness. Empty filter buckets reuse the shared empty array without
+    allocation, sorting or an event-loop callback. Every nonempty bucket still
+    yields, and live additions to skipped buckets and drops are replayed before
+    publication. Large scan fixtures supply distinct opaque 40-bit prefixes
+    across all 256 buckets, not two million unnecessary cryptographic hashes.
+    Configured bounds, test watchdogs and independent under-load latency and
+    correctness gates remain unchanged.
 
 ## Running everything against a region
 
