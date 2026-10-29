@@ -268,7 +268,7 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 	go func() {
 		select {
 		case <-ctx.Done():
-			v.markKilled(ctx.Err())
+			v.markKilled(context.Cause(ctx))
 			_ = cmd.Process.Kill()
 		case <-v.done:
 		}
@@ -484,6 +484,12 @@ func (v *Volfs) callLocked(op byte, payload []byte) ([]byte, error) {
 // deadErr says how the helper ended: the pipe error alone ("broken pipe",
 // EOF) names neither the signal nor what the helper last wrote.
 func (v *Volfs) deadErr(op byte, err error) error {
+	// Killed because its run's context ended: that, not the broken pipe the
+	// kill left, is why the call failed (a merge past its deadline read as
+	// "helper gone: write |1: broken pipe"). The cause stays in the chain.
+	if cause := v.killedBy(); cause != nil && cause != errKilled {
+		return fmt.Errorf("volfs %s: helper stopped by the host: %w (%v)", opNames[op], cause, err)
+	}
 	if why := v.exitReason(); why != "" {
 		err = fmt.Errorf("%s (%w)", why, err)
 	}
@@ -524,6 +530,13 @@ func (v *Volfs) exitReason() string {
 func (v *Volfs) wait() error {
 	v.waitOnce.Do(func() { v.waitErr = v.cmd.Wait() })
 	return v.waitErr
+}
+
+// killedBy is why the host killed the helper, or nil if it did not.
+func (v *Volfs) killedBy() error {
+	v.ioMu.Lock()
+	defer v.ioMu.Unlock()
+	return v.killed
 }
 
 // errKilled is the reason a Kill call records.
