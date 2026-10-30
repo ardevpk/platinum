@@ -231,6 +231,32 @@ dense fixture as a nonregression control and existing CAS integrity tests as a
 guard. These phase measurements do not establish sandbox TTFC, fixed-load
 capacity, efficiency per user operation, tenant isolation, or a fleet win.
 
+### Matched Linux comparison to the initial source
+
+The CPU/allocation acceptance instrument uses native-architecture Linux at the
+production Go 1.22 floor, not Darwin filesystem syscall costs:
+
+```sh
+python3 verify/bench/cas-linux-reference-metric.py 64 cpu
+python3 verify/bench/cas-linux-reference-metric.py 64 bytes
+python3 verify/bench/cas-linux-reference-metric.py 1 ns
+```
+
+Each command prints candidate/reference ratio; lower is better. The reference
+is the immutable initial source `c9de7992b776f8a7b9ea64ab706f2bbf6da5e3e6`, which
+must be available locally. The candidate is this checkout's committed `HEAD`.
+Both archives receive the exact same frozen benchmark file, compiler, native
+architecture and container filesystem. Three alternating source pairs include
+the real materializer's checks, cache operations, publication and fsync.
+The adapter refuses mismatched daemon/compiler architecture or a non-1.22 Go
+compiler rather than measuring an emulated or different-toolchain fallback.
+
+Sparse CPU and allocated-byte ratio targets are 0.6: the original requirement
+of at least 40% reduction in the actual materialization. Dense wall time is the
+nonregression control. The former Darwin 12 ms diagnostic target is not claimed
+as achieved. These local container ratios do not certify native AMD64/XFS
+performance, fixed-load capacity, user journeys or fleet resource cost; those
+remain separate environment measurements.
 
 See also: `STARTKINDS.md` (start-kind definitions),
 `research_notes/autoeng-loop/wait-budget-0216.md` (the user-wait budget: about 31.5
