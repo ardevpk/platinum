@@ -24,12 +24,20 @@ import (
 // a 10 GiB rootfs; 4 KiB chunks keep the owned fixture small. Objects are served
 // locally so network variance cannot hide per-chunk CPU/allocation overhead.
 func BenchmarkMaterializeSparse(b *testing.B) {
+	benchmarkMaterializeSparse(b, 4096, []int{0, 64, 1})
+}
+
+func BenchmarkMaterializeProductionZeros(b *testing.B) {
+	benchmarkMaterializeSparse(b, ChunkSize, []int{0})
+}
+
+func benchmarkMaterializeSparse(b *testing.B, size int, scenarios []int) {
 	logger := log.Writer()
 	log.SetOutput(io.Discard)
 	b.Cleanup(func() { log.SetOutput(logger) })
-	for _, dataEvery := range []int{0, 64, 1} {
+	for _, dataEvery := range scenarios {
 		b.Run(fmt.Sprintf("dataEvery%d", dataEvery), func(b *testing.B) {
-			const chunks, size = 10240, 4096
+			const chunks = 10240
 			dir := b.TempDir()
 			oldCache := LocalChunkDir
 			LocalChunkDir = filepath.Join(dir, "chunks")
@@ -42,7 +50,7 @@ func BenchmarkMaterializeSparse(b *testing.B) {
 			dataSHA := hex.EncodeToString(sum[:])
 			fake.put(prefix+"/"+ChunkKeyPrefix+"/"+dataSHA[:2]+"/"+dataSHA, data)
 			manifest := &Manifest{Version: ManifestVersion, ChunkSize: size,
-				TotalSize: chunks * size, ChunkCount: chunks, HashAlgo: "sha256",
+				TotalSize: int64(chunks) * int64(size), ChunkCount: chunks, HashAlgo: "sha256",
 				Chunks: make([]string, chunks)}
 			zero := zeroChunkSHA(size)
 			for i := range manifest.Chunks {
@@ -63,7 +71,7 @@ func BenchmarkMaterializeSparse(b *testing.B) {
 				b.Fatal(err)
 			}
 			client, err := minio.New(endpoint.Host, &minio.Options{
-				Creds: credentials.NewStaticV4("test", "testtest", ""),
+				Creds:  credentials.NewStaticV4("test", "testtest", ""),
 				Region: "us-east-1", BucketLookup: minio.BucketLookupPath,
 			})
 			if err != nil {
@@ -72,7 +80,7 @@ func BenchmarkMaterializeSparse(b *testing.B) {
 			materializer := NewMaterializer(client, fake.bucket, prefix)
 			output := filepath.Join(dir, "rootfs.ext4")
 			request := MaterializeRequest{Bucket: fake.bucket, TemplateID: template,
-				ManifestS3Key: key, RootfsPath: output, ExpectedSize: chunks * size}
+				ManifestS3Key: key, RootfsPath: output, ExpectedSize: int64(chunks) * int64(size)}
 			// Populate data chunks before timing; every timed attempt still fetches
 			// and validates its manifest and creates a new sparse output file.
 			if err := materializer.MaterializeWith(context.Background(), request); err != nil {
@@ -100,5 +108,17 @@ func BenchmarkMaterializeSparse(b *testing.B) {
 			cpu := after.Utime.Nano() + after.Stime.Nano() - before.Utime.Nano() - before.Stime.Nano()
 			b.ReportMetric(float64(cpu)/float64(b.N), "cpu-ns/op")
 		})
+	}
+}
+
+func BenchmarkZeroChunkSHA(b *testing.B) {
+	sum := sha256.Sum256(make([]byte, ChunkSize))
+	want := hex.EncodeToString(sum[:])
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if got := zeroChunkSHA(ChunkSize); got != want {
+			b.Fatal("zero chunk identity changed")
+		}
 	}
 }

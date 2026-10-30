@@ -161,6 +161,8 @@ python3 verify/bench/cas-materialize-metric.py 64 bytes
 python3 verify/bench/cas-materialize-metric.py 64 cpu
 python3 verify/bench/cas-materialize-metric.py 1 cpu
 python3 verify/bench/cas-materialize-metric.py decode ns
+python3 verify/bench/cas-materialize-metric.py prod-zero bytes
+python3 verify/bench/cas-materialize-metric.py zero-hash ns
 ```
 
 The adapter fixes `GOMAXPROCS=2`, runs three 500 ms benchmark samples and prints
@@ -170,10 +172,18 @@ reported separately from wall time; `bytes` measures allocated bytes, not RSS.
 `decode` isolates `DecodeManifest` and its full validation using 10,240
 production-size chunk digests, excluding object and filesystem I/O. It diagnoses
 parser CPU cost without weakening or replacing the full materialization controls.
+
 The standard JSON decoder receives a digest-slice capacity hint derived from
 input bytes rather than the untrusted declared chunk count. This avoids repeated
 slice growth without changing JSON parsing or manifest validation.
 
+`prod-zero` uses the same materialization fixture with the production-default
+1 MiB chunks: a 10 GiB entirely sparse output, not 10 GiB of physical zero writes.
+The unchanged disk preflight still requires free space for the nominal size plus
+its safety margin. `zero-hash` separately measures retrieval of the default
+zero-chunk digest against an independently computed SHA-256. These instruments
+expose per-restore fixed-format allocation and hashing, not unique-object
+throughput or a fleet-performance result.
 
 Canonical SHA validation reuses a fixed stack decode buffer rather than allocating
 discarded digest bytes per manifest chunk. Length, lowercase and invalid-hex

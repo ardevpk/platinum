@@ -8,10 +8,15 @@ import sys
 from pathlib import Path
 
 scenario, metric = sys.argv[1:]
-if scenario not in {"0", "64", "1", "decode"}:
-    raise SystemExit("scenario must be 0, 64, 1, or decode")
-benchmark = ("BenchmarkDecodeManifest" if scenario == "decode"
-             else "BenchmarkMaterializeSparse/dataEvery" + scenario)
+benchmarks = {
+    "decode": "BenchmarkDecodeManifest",
+    "prod-zero": "BenchmarkMaterializeProductionZeros/dataEvery0",
+    "zero-hash": "BenchmarkZeroChunkSHA",
+    **{n: "BenchmarkMaterializeSparse/dataEvery" + n for n in ("0", "64", "1")},
+}
+if scenario not in benchmarks:
+    raise SystemExit("scenario must be 0, 64, 1, decode, prod-zero, or zero-hash")
+benchmark = benchmarks[scenario]
 units = {"ns": "ns/op", "cpu": "cpu-ns/op", "bytes": "B/op", "allocs": "allocs/op"}
 unit = units[metric]
 result = subprocess.run(
