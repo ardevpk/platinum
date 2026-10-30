@@ -170,6 +170,10 @@ reported separately from wall time; `bytes` measures allocated bytes, not RSS.
 `decode` isolates `DecodeManifest` and its full validation using 10,240
 production-size chunk digests, excluding object and filesystem I/O. It diagnoses
 parser CPU cost without weakening or replacing the full materialization controls.
+The standard JSON decoder receives a digest-slice capacity hint derived from
+input bytes rather than the untrusted declared chunk count. This avoids repeated
+slice growth without changing JSON parsing or manifest validation.
+
 
 Canonical SHA validation reuses a fixed stack decode buffer rather than allocating
 discarded digest bytes per manifest chunk. Length, lowercase and invalid-hex
