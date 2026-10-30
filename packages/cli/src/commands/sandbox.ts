@@ -151,6 +151,10 @@ export function publicSandbox(s: any): Record<string, unknown> {
   const mounts = pick('volume_mounts', 'volumeMounts');
   if (mounts) out.volume_mounts = mounts;
   if (s?.recoverable) out.recoverable = true;
+  // Whether the latest stop saved memory: false = the next start cold-boots and every
+  // process is gone. Only once a stop reported it, so a running sandbox's view is unchanged.
+  const memorySaved = pick('memory_saved', 'memorySaved');
+  if (typeof memorySaved === 'boolean') out.memory_saved = memorySaved;
   return out;
 }
 
@@ -183,6 +187,8 @@ const create = defineCommand({
     volume: { type: 'string', alias: 'v', description: 'Mount a volume: NAME:/mount[:ro][:subdir=/path]. Repeatable' },
     'no-wait': { type: 'boolean', description: 'Return immediately, do not wait for running' },
     timeout: { type: 'string', description: 'Wait timeout seconds (default 120)' },
+    'residential-proxy': { type: 'string', description: "Exit through a residential IP: 'on', or a country code (us, de, ...) for the exit country" },
+    'residential-bypass': { type: 'string', description: 'With --residential-proxy: comma-separated hosts dialed directly (package registries already are)' },
   },
   run: handler(async (ctx, args) => {
     // Resolve the template. No --template? Pick a real ready one from the org
@@ -224,6 +230,8 @@ const create = defineCommand({
     if (secrets.length) body.secrets = secrets;
     const volumes = volumeFlagsToMap(repeated(args.volume));
     if (volumes) body.volumes = volumes;
+    const residential = residentialFlag(args);
+    if (residential !== undefined) body.network = { residential_proxy: residential };
     const sp = spinner('creating sandbox');
     let sb;
     try {
@@ -829,6 +837,20 @@ const egressClear = defineCommand({
   }),
 });
 
+// --residential-proxy on|<country> [--residential-bypass a,b] → the API's
+// `residential_proxy` value. 'off' sends false; absent sends nothing.
+function residentialFlag(args: Record<string, unknown>): boolean | { country?: string; bypass?: string[] } | undefined {
+  const v = args['residential-proxy'] === undefined ? undefined : String(args['residential-proxy']).trim().toLowerCase();
+  const bypass = args['residential-bypass'] ? String(args['residential-bypass']).split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+  if (v === undefined) {
+    if (bypass) throw new CliError('--residential-bypass needs --residential-proxy', 'add --residential-proxy on (or a country code)');
+    return undefined;
+  }
+  if (v === 'off' || v === 'false') return false;
+  const country = v === 'on' || v === 'true' || v === '' ? undefined : v;
+  return country || bypass ? { ...(country ? { country } : {}), ...(bypass ? { bypass } : {}) } : true;
+}
+
 // POST /:id/network — the full policy surface: allow/deny lists that accept
 // hostnames as well as addresses, plus per-host header transforms.
 //
@@ -844,6 +866,8 @@ const network = defineCommand({
     'no-internet': { type: 'boolean', description: 'Block all outbound (same as --deny-out all)' },
     header: { type: 'string', description: "Repeatable 'host:Name:Value' — inject a header on requests to host" },
     show: { type: 'boolean', description: 'Print the policy in force and exit' },
+    'residential-proxy': { type: 'string', description: "Exit through a residential IP: 'on', or a country code (us, de, ...) for the exit country" },
+    'residential-bypass': { type: 'string', description: 'With --residential-proxy: comma-separated hosts dialed directly (package registries already are)' },
   },
   run: handler(async (ctx, args) => {
     if (args.show) {
@@ -876,6 +900,8 @@ const network = defineCommand({
     if (denyOut) body.deny_out = denyOut;
     if (Object.keys(rules).length) body.rules = rules;
     if (args['no-internet']) body.allow_internet_access = false;
+    const residential = residentialFlag(args);
+    if (residential !== undefined) body.residential_proxy = residential;
     render(await ctx.client.post(`/v1/sandboxes/${args.id}/network`, body), ctx.output);
   }),
 });
@@ -959,16 +985,27 @@ const ssh = defineCommand({
   }),
 });
 
+/** The terminal WebSocket URL for a sandbox. A WebSocket cannot be proxied
+ *  between control planes, so it opens at the origin that OWNS the sandbox
+ *  (its region's control plane, `api_url` on the sandbox object); on a
+ *  single-region deployment that is the same origin.
+ *
+ *  `api_url` is server-supplied and the socket carries the org bearer, so it
+ *  goes through the SDK's pin rule (forOrigin → sdk-ts src/origin.ts) instead
+ *  of being taken verbatim (security review 2026-10-22: a CP without
+ *  PT_PUBLIC_API_URL advertises https://api.platinum.dev, which sent a local
+ *  CLI's token to production). A refused origin stays on the configured API. */
+export function terminalWsUrl(ctx: Pick<Ctx, 'apiUrl' | 'token'>, id: string, sb: any): string {
+  const origin = sdk(ctx as Ctx).forOrigin(typeof sb?.api_url === 'string' ? sb.api_url : null).apiUrl;
+  return origin.replace(/\/+$/, '').replace(/^http/, 'ws') + `/v1/sandboxes/${id}/terminal`;
+}
+
 /** Attach this terminal to a running sandbox's PTY until the shell exits.
  *  `beforeExit` runs after the terminal is restored and before the process
  *  exits (pt shell uses it to commit and clean up). */
 async function openTerminal(ctx: Ctx, id: string, sb: any, beforeExit?: () => Promise<void>): Promise<void> {
   const { default: WebSocket } = await import('ws');
-  // A WebSocket cannot be proxied between control planes, so open it at the
-  // origin that OWNS the sandbox (its region's control plane, `api_url` on the
-  // sandbox object). On a single-region deployment that is the same origin.
-  const origin = typeof sb?.api_url === 'string' && sb.api_url ? sb.api_url : ctx.apiUrl;
-  const wsUrl = origin.replace(/\/+$/, '').replace(/^http/, 'ws') + `/v1/sandboxes/${id}/terminal`;
+  const wsUrl = terminalWsUrl(ctx, id, sb);
   const ws = new WebSocket(wsUrl, { headers: { authorization: `Bearer ${ctx.token}` } });
 
   const stdin = process.stdin as NodeJS.ReadStream & { setRawMode?: (v: boolean) => void };

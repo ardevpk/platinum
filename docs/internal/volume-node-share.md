@@ -394,6 +394,23 @@ under its replica id with its epoch as the generation, and are authorized by
 `volume_node_replicas` (host, epoch, live). A stale epoch, another host or a
 closed replica gets `409 mount_fenced`.
 
+**A replica commit is judged by what its epoch was given** (`vol/commits.ts`
+`givenOf`, `givenBase`, `givenRemovedCopies`, migration 0156), as a private
+mount's is by its row. A merge applies Diff(base, side) to head, so a base
+newer than anything the replica held deletes every file it never saw. The
+control plane records, for the current epoch only (a reopen resets all of
+it): the commit the open was dispatched at (`open_commit_id`, written with
+the epoch), the head its syncs moved it to (`mounted_commit_id`), the newest
+head a head read handed its host (`synced_head_seq`), the newest change-log
+row a log read or a sequencer push handed it (`drive_log_read_seq`), and its
+own commits of this epoch (`volume_commits.generation`). A named base that is
+none of those and newer than all of them (another replica's commit, a head
+it never synced to, its own commit of an earlier epoch) is merged against the
+newest one it was given, never fast-forwarded; with nothing recorded the
+commit is `409 base_not_given` (retryable). A removed copy is kept only for a
+version it made at this epoch, that reached head by what it was given, or
+that the log handed it; the rest are dropped and the files stay.
+
 Command and payload contracts:
 
 | Command | Payload | Result |
@@ -411,6 +428,17 @@ time. A node request on another host runs private
 (`share_fallback_reason: replica_elsewhere`), and so does one next to a
 replica that is closing (`replica_closing`).
 
+**No silent fallback at attach or create.** The request's `share_fallback`
+(`refuse` | `private`) decides whether a node request that would run private
+mounts at all. `refuse` answers 409 `share_unavailable` with `reason` and
+rolls the transaction back (no mount row, no command, no replica). Without
+the field, a volume with a live replica refuses and any other volume falls
+back (`nodeShare.ts` `enforceShareFallback`); `flag_off`, `draining` and
+`not_implemented` never refuse by default, so the kill switch and a drain
+never turn into failed attaches or creates. The policy is not stored on
+the row: a later boot or move that converts the row (below) still falls back
+silently, and drain converts every attachment regardless.
+
 **Moves.** A boot on the replica's host lists the attachment as a share and
 never re-points it. A boot anywhere else places the attachment again: it
 opens a replica on the new host when the volume has no live replica
@@ -423,8 +451,9 @@ replica) cold-boots, so a guest never comes back with a FUSE mount that
 nothing serves at a path that a private disk now needs.
 
 **Host** (`hosts/host-agent/cmd/host-agent/vol_share.go`). There is one
-`nodefs.Hub` per process and one listener per sandbox at
-`<jail>/vsock.sock_18050`. The listener path is the peer label, and the
+`nodefs.Hub` per host and one listener per sandbox at
+`<jail>/vsock.sock_18050`, both in the volume daemon since the hub moved
+there (see *Serving from vold* below). The listener path is the peer label, and the
 authorizer gives that sandbox only its own attachments, rooted at
 `<replica mnt root>/<volumeId>/mnt` and its subdir. The share registry is
 written to `<dataRoot>/vol-shares.json` on every change. Each boot's
@@ -434,8 +463,9 @@ entry. The host handles each stage this way:
 - Cold boot: it closes the old VM's sessions and mounts every share after the guest is up. A share that cannot be mounted refuses the boot, like a disk.
 - Pause: the shares stay registered and their sessions linger, then go dormant.
 - Memory resume on the same host: the relay resumes its session. Three seconds later the host re-issues `vol_share_mount`, which does nothing when the relay is alive and replaces it when it was aborted.
-- Agent restart: the host reloads the registry, rebinds the sockets and remounts the same way. The old sessions are gone, so the relays' resumes are refused and their mounts abort. Processes that held files there get `ENOTCONN`.
-- Replica close: the host first ends every session still rooted on the replica, dormant ones included, so the unmount is not busy.
+- Agent restart: the daemon keeps serving, so relays, sessions and the processes writing through them carry on (see *Serving from vold*). The new agent reloads the registry, pushes it to the daemon and re-issues each guest mount, which finds the relay alive and does nothing.
+- Daemon restart (a build handoff or a crash): the sessions go with the daemon. The agent gives the new daemon the registry and sockets and remounts every guest; relays' resumes are refused, their mounts abort, and processes that held files there get `ENOTCONN`.
+- Replica close: the daemon first ends every session still rooted on the replica, dormant ones included, so the unmount is not busy.
 - Delete: the host ends the sandbox's sessions and drops it from the registry.
 
 **Guest** (`hosts/invm-agent/cmd/invm-agent/volshare.go`). The guest dials
@@ -633,12 +663,30 @@ database or one of its sidecars, `.git`, and a file that is still open after
 
 - nodefs reports each change and each writable handle's close
   (`nodefs.Observer`), and counts writable handles per inode (`Hub.Writing`).
+  The hub runs in the volume daemon, so the producer hears both over the
+  daemon's RPC (see *Serving from vold*).
 - The producer reads a path 1 ms after its last change, and at most 5 ms after
   its first.
 - Each op is a version of its own (a ULID made on the host). It names the
   version it replaced: the host's own table first, then the change log's
   record, then the replica's committed index. When none of these knows, the
   change is not streamed.
+- Flushes serialize filesystem snapshots through queue publication. An older,
+  paused read cannot queue after a newer read or break its base-version chain.
+  Guest notes do not wait for snapshot reads or remote ownership RPCs.
+- A guest note resnapshots regular-file bytes even if inode, size and mtime
+  match the previous version. A same-size rewrite within one timestamp tick,
+  or an in-place tool restoring mtime, must not disappear behind cached metadata.
+- Incoming copies, removals and linked-commit relabels leave a reported guest
+  change alone while it is debounced or being snapshotted. The applier uses that
+  replica's producer and shared version table, not a separately wired table.
+- A per-path generation is checked again after the ownership RPC. A snapshot
+  published during that RPC invalidates the earlier decision even when size
+  and mtime match. The short producer state lock covers the final guarded
+  metadata operation and version publication, not the RPC or file snapshot.
+- Resident version records are reused under the table's mutex; every update
+  still advances its generation. Forgetting, evicting or recreating a watched
+  path invalidates an older placement decision.
 - Ops are keyed by (replica, epoch, boot, clientSeq) and stay queued until the
   control plane acknowledges them.
 
@@ -681,8 +729,7 @@ replica's change-log runs:
   replica's sync and its next commit treat it as the host's copy, never as the
   guest's.
 - The replica's guests are told (`volShareInvalidate`).
-- A stream apply takes the replica's file gate ahead of the change log's own
-  batches, and a change-log run or a sync lets it in between two of its steps.
+- A stream apply takes no file gate (see "The file gate" below).
 
 **Linked commits.** The writer's commit later appends the same change under the
 commit's version. When that commit row has exactly the bytes and metadata of
@@ -777,6 +824,30 @@ guest touched it (`TestCrashReplayWithoutFsync`).
 
 The host's share of a cross-node change on the runner's ext4 disk went from
 12 / 54 ms (p50 / p99) to 1.6 / 6.2 ms (`TestStreamHostShareLatency`).
+The current opt-in benchmark verifies all 300 destination payloads byte-for-byte
+before reporting p50/p90/p95/p99/max. It measures the local host component,
+not network, control-plane, guest, or fleet latency; one wrong payload fails it.
+
+The version-table update was measured separately at 20,000 offered updates/s,
+with four concurrent readers, 512 resident paths and 4,096 varying complete
+versions. A/B/B/A arms each acknowledged and validated 60,000 updates, checked
+every concurrent reader snapshot and every final path, and dropped no updates.
+Allocation is the primary component objective; service p95 is a pooled local
+observation, not a statistical API/VM/fleet WIN.
+
+| Component measurement | Reference | Reused resident records |
+|---|---:|---:|
+| Allocated bytes / validated update | 128.2155 | 0.2428 |
+| Version update + exact readback service p95 (ns) | 875 | 666 |
+
+The small residual allocation includes runtime bookkeeping; this is not a claim
+of zero allocation for the whole producer. A separate real-HTTP/file pressure
+cohort checked all twelve put/removal/relabel timing transitions, retained every
+local byte and handoff base, and drained both tenants' queues. A no-acknowledgement
+cohort that filled the bounded queue was rejected, not relabelled as passing;
+the valid fixture persisted and validated operations before acknowledging them.
+These fixtures do not qualify live vold, guests or the eight required fleet loads.
+
 
 **The commit hold.** The tail stayed after the fsync went (cross p99 212–352
 ms; single-entry pushes taking 105–456 ms, one 2.5 s). The cause was the
@@ -832,7 +903,7 @@ back to the source like any migration. The rehome runs in this order:
    holds the barrier.
 3. A source replica left with no attachment is released and closes with a
    final commit.
-4. A live target replica is given up to 20 s to catch up, so the guest reads
+4. A live target replica is given up to 5 s to catch up, so the guest reads
    its own writes when it resumes. It counts as caught up when the source's
    rows have stopped arriving for 1.5 s, the barrier commit's own rows are in
    (a drive-log append trails its commit), and its change-log cursor
@@ -844,6 +915,20 @@ back to the source like any migration. The rehome runs in this order:
    Development (#1732 and its follow-up).
 5. Without node share across nodes, the target may open a replica only once
    the source's has closed, so the move waits for that close (up to 30 s).
+
+**The lost first append (guest).** The P7 gate lost one acknowledged
+append every few moves, always the writer's first successful one after the
+move. Each lost line went to another inode: the root disk's own `/shared/log`.
+The relay that was refused on the new host was taken off before its
+replacement mounted, and for that moment `/shared` was a plain directory on the
+root disk. An `open(O_CREAT|O_APPEND)` there succeeded, so the next append went
+back to the share without the line. The in-VM agent now seals the mount point
+directory (`FS_IMMUTABLE_FL`) before the share mounts and unseals it when the
+share is unmounted for good. A write in the gap fails with `EPERM`, and a
+writer that retries reaches the share once it is back. The same gap existed
+on a same-host resume and after a host-agent restart. The control-plane
+catch-up conditions (#1732, #1740) stay. The settle wait of #1745, which
+assumed a sync landing after the resume, is reverted.
 
 **Host (`vol_v` 11).**
 
@@ -901,3 +986,105 @@ node share across nodes on for its org):
   cold-boots, the record travels in the sidecar, prompt remounts.
 
 The Development gate is `verify/good-volumes/e2e/fanout/node-share-move.ts`.
+
+**The file gate.** With the commit hold fixed, the stage timings showed the
+next tail under parallel P2 traffic (the P7 move gate on the same hosts):
+`gate=` 0.1–3.1 s on single-entry pushes, cross p99 0.25–7.2 s. The stream
+took the replica's file gate, which a change-log run or a sync holds through
+whole steps: jailed shell renames, index loads, guest staging. The stream
+does not need it:
+
+- every write on either side is guarded (a rename lands only over exactly
+  the version it was decided against);
+- a sync in progress still learns which paths the stream wrote
+  (`volLogTouch`) and leaves them alone;
+- the replica's synced files are the gate holder's map, so the stream's notes
+  for it wait and go in whenever anyone next takes the gate
+  (`volSyncedTake`); until then a sync takes a stream copy for the guest's
+  and leaves it, the safe way round;
+- the host's other writers' copies are mirrored into the stream's own table
+  as they are placed (`volSeqHostPut`, `volSeqHostGone`), so the stream reads
+  neither the synced files nor, for a path with nothing on it, the index.
+
+vold's placement report moved off the path too (it only decides whether a
+copy a guest later removes is carried as a removal). vold rewrites the
+mount's whole record files (`adopt.json`, the log-applied records) under its
+record lock on every record, placement and settled commit. Under the write
+load of a commit's upload, that write is what a `record=7572` push waited
+behind. The record before the rename stays on the path: it is what keeps the
+copy out of the replica's next commit.
+
+## Serving from vold (October 2026)
+
+On Development, a host-agent restart on the replica's host killed the guest
+process that was writing through a node share. The data was intact and the
+share was mounted again 5 s later, but the hub lived in host-agent, so the
+restart aborted every relay and their callers got `ENOTCONN`.
+
+The hub, the per-sandbox sockets and the grants now live in the volume
+daemon (`internal/vold/shares.go`). The daemon already outlives agent
+restarts: the unit uses `KillMode=process` and the daemon runs in its own
+session. So a guest's connection is never cut by an agent restart, and the
+writer does not notice it.
+
+Host-agent stays the authority and drives the daemon over its RPC:
+
+| Route | Body | What it does |
+|---|---|---|
+| `POST shares/grants` | `{grants: {<socket>: [{id, root, subdir, readOnly}]}}` | Replaces every socket's grants. A socket left with no grant stops listening. |
+| `POST shares/listen` | `{socket}` | Serves a socket that has a grant. If the socket is already served and its file is there, it is kept, with its connections. If the file is gone (the jail was recreated), the socket is served anew. |
+| `POST shares/unlisten` | `{socket}` | Stops serving the socket (the VM is down). The sessions stay. |
+| `POST shares/close` | `{peer, attachment?}` or `{root}`, `waitMs` | Ends sessions: a cold boot, a delete, a detach, a replica close. |
+| `POST shares/changed` | `{root, paths}` | Host-side change notifications (`Hub.Changed`): a P2 sync or change-log apply, and a P3 stream apply. |
+| `GET shares/observe` | | A stream of JSON lines `{events: [{root, path}]}`: what guests changed or closed after writing (`nodefs.Observer`), for the P3 producers. The first line is empty and means the listener is in place. A newer listener replaces the older one. |
+| `POST shares/writing` | `{dev, ino}` | `{writing}`: whether a guest holds that inode open for writing (`Hub.Writing`), the P3 producers' busy check. |
+| `GET shares` | | `{sessions, listening, peers}` |
+
+- Grants are pushed whole after every registry change and before every guest mount, and the supervisor pushes them again every minute. Nothing is pushed until the agent has read `vol-shares.json`. An empty registry would otherwise strip the grants that the daemon kept serving through the restart.
+- A grant is checked on every HELLO, a resume included, so a guest whose connection drops while no agent runs still resumes its session.
+- The daemon's replica unmount (`CloseReplica`, and the retirement of an epoch) ends the sessions on that root itself, before it unmounts.
+- The P3 producers stay in host-agent and hear the daemon's hub through `shares/observe` (`volShareObserve`), which follows the daemon the supervisor holds and listens again when the stream ends. A listener that falls behind keeps each path once, up to 65,536 paths; past that a change is dropped and the replica's next commit carries it, as it does for what guests change while no agent listens. A busy check the daemon does not answer counts as busy.
+- A daemon that the agent starts afresh (after a handoff to another build, a changed `host.env`, a crash or a wedge) holds no grant, socket or session. The agent runs `volShareResync`: it pushes the grants, listens for every running VM that has a share, and remounts each guest, as an agent restart did before.
+
+**Still open:** sessions do not survive the daemon itself. A deploy that
+changes the agent build hands the daemon off, so a host roll to a new build
+still ends live relays, and a process writing through a share gets
+`ENOTCONN`. The data is still not lost, and the share is mounted again
+within seconds. To close that gap, session state (go-fuse's node and handle
+tables, the reply cache, in-flight requests) must be handed to the new
+process, or nodefs must run in a process that is versioned apart from the
+agent build.
+
+**Tests** (`cmd/host-agent/vol_share_test.go`, real FUSE and the real relay,
+on the runner):
+
+- `TestVolShareWriterSurvivesAnAgentRestart`: a guest process keeps one file open on a share and appends numbered lines. The test drops all of the agent's in-memory share state and its daemon client, and cuts the guest's connection while no agent runs. Then it starts the agent again (`volShareStartup`). Result: no write error and every line on the host once, in order. The relay reconnected once and resumed, and the new agent's remount left it in place.
+- `TestVolShareNewDaemonGetsTheRegistryAndRemounts`: the daemon is replaced, the agent resyncs, and the guest is mounted again and writes.
+- `internal/vold/shares_test.go`: grant validation; a socket is served only while it has a grant; a second listen keeps the socket; a socket whose file went is served anew. The observe stream delivers each change once a listener is in place, and a newer listener ends the older stream.
+
+## The drive index check (October 2026)
+
+A drive merge trusts each side commit's index for what the mount changed,
+and the head's index for what the next sync sends. `BuildDelta` keys index
+objects by `(inode, i_generation)` so a path deleted and recreated on a
+reused inode stays in the index (`TestMergeFoldDeleteThenRecreate`).
+
+As a signal that an index lost a path anyway, the gateway checks a sample
+of drive merges (`hosts/host-agent/internal/volgw/indexcheck.go`). It
+compares each side index and the merged index with a full walk of the image.
+
+| Host env | Default | Effect |
+| --- | --- | --- |
+| `PT_VOL_INDEX_CHECK_EVERY` | `0` (= 1 in 32) | One drive merge in N is checked, chosen by its new commit id; `-1` turns the check off. |
+| `PT_VOL_INDEX_CHECK_MAX_ENTRIES` | `0` (= 200,000) | Heads with more entries are never checked. |
+| `PT_VOL_INDEX_CHECK_ENFORCE` | off | `1` fails a diverged merge with `index_diverged` (the job blamed). |
+
+By default the check only reports and never blocks. A difference is logged
+(`[volgw] <vol> index_diverged: …`) and counted in the merge's stats
+(`index_checked`, `index_diverged`), and the merge publishes as it would
+have unchecked. A walk that cannot run is logged and skipped. A difference
+the head already had is logged as `inherited`. Enforcing is opt-in for a
+reason: the CP mints a new commit id for each dispatch, so the retry of a
+refused merge is sampled afresh and most likely publishes anyway. The only
+lasting effect of a refusal would be a parked drive. The walk adds latency
+to a sampled merge, and that latency has not been measured on a real host.

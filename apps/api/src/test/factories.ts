@@ -20,11 +20,12 @@ type PG = ReturnType<typeof postgres>;
 let seq = 0;
 const uniq = (prefix: string) => `${prefix}_${process.pid}_${Date.now().toString(36)}_${seq++}`;
 
-export async function makeOrg(pg: PG, opts: { id?: string; internal?: boolean } = {}): Promise<string> {
+export async function makeOrg(pg: PG, opts: { id?: string; internal?: boolean; postpaid?: boolean } = {}): Promise<string> {
   const id = opts.id ?? uniq('org_test');
+  const md = { ...(opts.internal ? { internal: 'true' } : {}), ...(opts.postpaid ? { postpaid: 'true' } : {}) };
   await pg`INSERT INTO bauth_organization (id, name, slug, created_at, metadata)
            VALUES (${id}, ${'test org'}, ${id}, now(),
-                   ${opts.internal ? pg.json({ internal: 'true' }) : null})`;
+                   ${Object.keys(md).length ? pg.json(md) : null})`;
   return id;
 }
 
@@ -156,6 +157,7 @@ export async function cleanupOrg(pg: PG, orgId: string): Promise<void> {
   // audit_events references the org NO ACTION too, so it must go first or the
   // org DELETE raises 23503 and the fixture leaks into the dev DB, where the
   // next suite's auto-topup sweep happily treats it as a live candidate.
+  await pg`DELETE FROM inference_requests       WHERE org_id = ${orgId}`;
   await pg`DELETE FROM audit_events             WHERE org_id = ${orgId}`;
   // Settlement rows the org's flushes/receipts left behind (billingSettlementShip):
   // an unshipped row for a deleted org would fail every shipper pass forever.
@@ -195,5 +197,10 @@ export async function cleanupOrg(pg: PG, orgId: string): Promise<void> {
   // raised 23503 on this exact row while passing alone. Idempotent, so it is
   // free when nothing raced.
   await pg`DELETE FROM audit_events WHERE org_id = ${orgId}`;
+  // The tier engine writes these when a test's org verifies, saves a card or
+  // pays while flags.tier_auto_upgrade is on; they reference the org.
+  await pg`DELETE FROM billing_tier_grants      WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM billing_milestone_claims WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM org_auto_tier            WHERE org_id = ${orgId}`;
   await pg`DELETE FROM bauth_organization       WHERE id     = ${orgId}`;
 }

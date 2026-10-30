@@ -13,6 +13,7 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from './test/factories';
 import { claimHostCommands, ARCHIVE_CLAIM_INFLIGHT_PER_HOST as CAP } from './hostCommandClaim';
+import { DEFAULT_HOST_BUILD_SLOTS } from './buildOps';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', TPL = '', HOST = '';
@@ -58,6 +59,8 @@ afterAll(async () => {
   await pg`DELETE FROM hosts WHERE id = ${HOST}`;
   await pg`DELETE FROM templates WHERE id = ${TPL}`;
   await cleanupOrg(pg, ORG);
+  // Hard deletes retain history after the fixture organization is gone.
+  await pg`DELETE FROM sandbox_deletions WHERE org_id = ${ORG}`;
   await pg.end();
 });
 
@@ -137,4 +140,121 @@ dbTest('a user-facing boot is handed out before older background byte-movers', a
   const got = (await poll(2)).map((r) => r.id).sort();
   expect(got).toEqual([start, create].sort());
   for (const id of bg) expect(got).not.toContain(id);
+});
+
+dbTest('overlapping polls skip locked archives without exceeding the cap or crossing a delete fence', async () => {
+  await pg!`DELETE FROM host_commands WHERE host_id = ${HOST}`;
+  const archives: string[] = [];
+  for (let i = 0; i < 8; i++) archives.push(await enqueue('sandbox.archive', 1000 - i));
+  for (let i = 0; i < 6; i++) await enqueue('sandbox.backup', 500 - i);
+  const backup = await enqueue('sandbox.backup', 400);
+  const [{ sandbox_id: sbx }] = await pg!`SELECT sandbox_id FROM host_commands WHERE id = ${backup}`;
+  const del = `cmd_claimtest_locked_delete_${seq++}`;
+  const post = `cmd_claimtest_locked_post_${seq++}`;
+  await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at)
+            VALUES (${del}, ${HOST}, ${sbx}, 'sandbox.delete', ${pg!.json({ sandboxId: sbx })},
+                    'pending', now() - interval '300 seconds'),
+                   (${post}, ${HOST}, ${sbx}, 'sandbox.stop', ${pg!.json({ sandboxId: sbx })},
+                    'pending', now() - interval '200 seconds')`;
+
+  const pair = async () => {
+    const batches = await Promise.all([poll(4), poll(4)]);
+    const ids = batches.flat().map((row) => row.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(await held()).toBeLessThanOrEqual(CAP);
+    expect(ids).not.toContain(del);
+    expect(ids).not.toContain(post);
+    return ids;
+  };
+  let lock: postgres.ReservedSql | undefined = await pg!.reserve();
+  try {
+    // Keep a real competing transaction's row locks throughout both polls.
+    // No sleeps: neither poll may receive these two rows until COMMIT below.
+    await lock`BEGIN`;
+    await lock`SELECT id FROM host_commands WHERE id = ANY(${archives.slice(0, 2)}) FOR UPDATE`;
+    const first = await pair();
+    for (const id of archives.slice(0, 2)) expect(first).not.toContain(id);
+    expect(await held()).toBe(CAP - 2);
+
+    await lock`COMMIT`;
+    lock.release();
+    lock = undefined;
+    const second = await pair();
+    for (const id of archives.slice(0, 2)) expect(second).toContain(id);
+    expect(await held()).toBe(CAP);
+    const third = await pair();
+    for (const id of archives) expect(third).not.toContain(id);
+    const delivered = [...first, ...second, ...third];
+    expect(new Set(delivered).size).toBe(delivered.length);
+    expect(delivered).toContain(backup);
+
+    await pg!`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${backup}`;
+    expect((await poll(8)).map((row) => row.id)).toEqual([del]);
+    await pg!`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${del}`;
+    expect((await poll(8)).map((row) => row.id)).toEqual([post]);
+  } finally {
+    if (lock) {
+      try { await lock`ROLLBACK`; }
+      finally { lock.release(); }
+    }
+  }
+});
+
+// A build burst must queue in the control plane too.
+//
+// Prod 2026-10-24: a host with 2 build slots was handed every build placed on it
+// and marked each one in_progress on delivery. The extra builds waited on the
+// host for a slot, reporting nothing, with the 6000 s visibility clock running:
+// one waited 73 min, another hit the timeout before it ever started. Pending,
+// the same builds can be moved to an idle host and carry no deadline.
+async function enqueueBuild(op: string, ageS: number): Promise<string> {
+  const id = `cmd_claimtest_build_${Date.now().toString(36)}_${seq++}`;
+  await pg!`INSERT INTO host_commands (id, host_id, op, payload, status, created_at)
+            VALUES (${id}, ${HOST}, ${op}, ${pg!.json({ templateId: `tpl_claimtest_${seq}` })}, 'pending',
+                    now() - (${ageS} || ' seconds')::interval)`;
+  return id;
+}
+const buildsHeld = async () => Number((await pg!`
+  SELECT count(*)::int n FROM host_commands
+   WHERE host_id = ${HOST} AND op LIKE 'template.build_from_%' AND status = 'in_progress'`)[0]!.n);
+
+dbTest('a build burst reaches the host one build slot at a time', async () => {
+  await pg!`DELETE FROM host_commands WHERE host_id = ${HOST}`;
+  await pg!`UPDATE hosts SET metadata = '{}'::jsonb WHERE id = ${HOST}`;
+  const builds: string[] = [];
+  for (let i = 0; i < 6; i++) builds.push(await enqueueBuild(i % 2 ? 'template.build_from_spec' : 'template.build_from_context', 600 - i));
+
+  const got: string[] = [];
+  for (let i = 0; i < 4; i++) got.push(...(await poll(4)).map((r) => r.id));
+  expect(got.sort()).toEqual(builds.slice(0, DEFAULT_HOST_BUILD_SLOTS).sort());
+  expect(await buildsHeld()).toBe(DEFAULT_HOST_BUILD_SLOTS);
+  const [{ n: waiting }] = await pg!`SELECT count(*)::int n FROM host_commands
+     WHERE id = ANY(${builds}) AND status = 'pending' AND picked_at IS NULL`;
+  expect(waiting).toBe(6 - DEFAULT_HOST_BUILD_SLOTS);
+
+  // A slot frees: exactly the next oldest goes out.
+  await pg!`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${builds[0]}`;
+  expect((await poll(4)).map((r) => r.id)).toEqual([builds[DEFAULT_HOST_BUILD_SLOTS]]);
+});
+
+dbTest('the slot count the host reports wins, and a malformed one falls back to the default', async () => {
+  await pg!`DELETE FROM host_commands WHERE host_id = ${HOST}`;
+  for (let i = 0; i < 6; i++) await enqueueBuild('template.build_from_context', 600 - i);
+  await pg!`UPDATE hosts SET metadata = '{"buildSlots": 3}'::jsonb WHERE id = ${HOST}`;
+  expect((await poll(8)).length).toBe(3);
+
+  await pg!`DELETE FROM host_commands WHERE host_id = ${HOST}`;
+  for (let i = 0; i < 6; i++) await enqueueBuild('template.build_from_context', 600 - i);
+  await pg!`UPDATE hosts SET metadata = '{"buildSlots": "lots"}'::jsonb WHERE id = ${HOST}`;
+  expect((await poll(8)).length).toBe(DEFAULT_HOST_BUILD_SLOTS);
+  await pg!`UPDATE hosts SET metadata = '{}'::jsonb WHERE id = ${HOST}`;
+});
+
+dbTest('a cancel and a patch are never held behind full build slots', async () => {
+  await pg!`DELETE FROM host_commands WHERE host_id = ${HOST}`;
+  for (let i = 0; i < 4; i++) await enqueueBuild('template.build_from_context', 600 - i);
+  expect((await poll(8)).length).toBe(DEFAULT_HOST_BUILD_SLOTS);
+  const cancel = await enqueueBuild('template.build_cancel', 10);
+  const patch = await enqueueBuild('template.patch', 5);
+  expect((await poll(8)).map((r) => r.id).sort()).toEqual([cancel, patch].sort());
 });

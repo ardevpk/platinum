@@ -18,6 +18,7 @@ import { drizzle } from 'drizzle-orm/postgres-js';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import { readMigrationFiles } from 'drizzle-orm/migrator';
 import { unapplied, type Entry } from './assert-journal-applied';
+import { migrateRetrying } from './migrateRetry';
 import postgres from 'postgres';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -30,13 +31,23 @@ if (!url) {
   process.exit(2);
 }
 
+// Two GUCs, set for the migration transaction only, facing opposite ways:
+//
 // lock_timeout bounds how long a statement WAITS for its lock, never how long
 // it HOLDS one. It stops the migrator from parking a lock waiter behind a
 // long-running or idle-in-transaction session, because every conflicting query
-// on that table then queues behind US, mid-deploy. Deliberately NOT
-// statement_timeout: those two knobs face opposite ways, and a legitimate
-// 40-minute index build must not be killed mid-flight. Applied as a SET LOCAL
-// inside the migration transaction, see main() below.
+// on that table then queues behind US, mid-deploy.
+//
+// statement_timeout = 0 lifts the runaway-query cap for the migration. That cap
+// is not ours to inherit: it is set ON THE DATABASE ROLE (ALTER ROLE … SET
+// statement_timeout = '30000', see db/client.ts), so every session the role
+// opens gets it — this one included, whatever the driver options say. A
+// legitimate long migration must not be killed mid-flight by a limit meant for
+// request handlers. On 2026-10-27 the same inherited 30 s cancelled prod
+// eu-west's index build (run 40597650281). lock_timeout still bounds the only
+// wait a migration should give up on.
+//
+// Both are SET LOCAL inside the migration transaction, see main() below.
 // Empty string counts as unset: the deploy passes the variable through
 // unconditionally.
 const LOCK_TIMEOUT = process.env.PT_MIGRATE_LOCK_TIMEOUT || '10s';
@@ -46,8 +57,9 @@ if (!/^[0-9]+(ms|s)$/.test(LOCK_TIMEOUT)) {
 }
 
 // Dedicated short-lived connection — not the app pool. max:1 so the ordered
-// migrate runs on one session; no statement_timeout so a large CREATE INDEX
-// on a populated table isn't killed mid-flight.
+// migrate runs on one session. It carries NO statement_timeout of its own, but
+// it does inherit the role's: that is lifted per transaction in main(), never
+// by a startup parameter (a transaction pooler rejects those).
 const sql = postgres(url, {
   max: 1,
   idle_timeout: 5,
@@ -88,7 +100,7 @@ async function main() {
 
   // drizzle calls client.begin() for the single transaction that wraps every
   // pending migration (drizzle-orm/pg-core/dialect.cjs:62). Intercept it so the
-  // GUC is the first statement inside that transaction. `SET LOCAL` inside an
+  // GUCs are the first statements inside that transaction. `SET LOCAL` inside an
   // explicit transaction is the only form a transaction pooler tolerates: a
   // startup parameter is rejected outright (the 2026-06-18 incident, see
   // db/client.ts) and a plain session-level SET can land on a different backend
@@ -99,7 +111,13 @@ async function main() {
       if (prop === 'begin') {
         return (fn: any) =>
           (target as any).begin(async (tx: any) => {
+            const [{ statement_timeout: inherited }] = await tx.unsafe('show statement_timeout');
             await tx.unsafe(`set local lock_timeout = '${LOCK_TIMEOUT}'`);
+            await tx.unsafe(`set local statement_timeout = 0`);
+            const [{ statement_timeout: now }] = await tx.unsafe('show statement_timeout');
+            // The deploy log is where an operator checks this, so say it there.
+            console.log(`[migrate] statement_timeout=${now} for this migration (the role's ${inherited} lifted), `
+              + `lock_timeout=${LOCK_TIMEOUT}`);
             return fn(tx);
           });
       }
@@ -108,7 +126,7 @@ async function main() {
   });
   await realignRenumberedMigrations();
   const db = drizzle(lockBoundClient as any);
-  await migrate(db, { migrationsFolder });
+  await migrateRetrying(() => migrate(db, { migrationsFolder }));
   await assertNothingWasSkipped();
   console.log('[migrate] up to date');
 }
@@ -249,7 +267,7 @@ main()
   .then(() => sql.end({ timeout: 5 }))
   .then(() => process.exit(0))
   .catch(async (err) => {
-    if (err?.code === '55P03') {
+    if ((err?.code ?? err?.cause?.code) === '55P03') {
       console.error(
         `[migrate] ABORTED: could not acquire a lock within ${LOCK_TIMEOUT} (55P03 lock_not_available).\n` +
           `  Nothing was applied: the whole batch rolled back and the ledger is unchanged, so a re-run is a clean retry.\n` +

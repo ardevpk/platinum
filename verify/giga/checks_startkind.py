@@ -6,9 +6,9 @@ That is what a user's code waits for. A host's "resumed in 300 ms" means little
 when the first exec comes 2 s later.
 
 Every sample also checks what came back. A resume must return the SAME machine
-(the RAM bytes written before the stop, a process started before the stop, the
-clock within 2.5 s); a cold boot that pretends to be a resume fails the check
-instead of being timed as a fast start. A create must run a command.
+(the RAM bytes written before the stop and a process started before the stop).
+The guest clock must lie within 2.5 s of its request interval, not its midpoint.
+Incomplete or slow probes fail separately from proven state loss; a create must run a command.
 
 Samples per kind come from the target's meta.samples (default 6 where the
 target allows heavy checks, else 1-2). Resumes reuse one sandbox for all their
@@ -23,13 +23,14 @@ from __future__ import annotations
 
 import concurrent.futures as cf
 import json
+import math
 import re
 import statistics
 import subprocess
 import threading
 import time
 
-from core import Fail, Skip, check, clock
+from core import Fail, Skip, StateLoss, StateProbeIncomplete, StateProbeSlow, check, clock
 import gutil as g
 
 VMS = "/var/platinum/data/vms"
@@ -147,7 +148,8 @@ def arm_state(ctx, sid, mb=128):
     """Give the guest state a cold boot cannot fake: random bytes in RAM (tmpfs) and a
     running process. Returns (sha, pid)."""
     ctx.exec(sid, f"head -c {mb}M /dev/urandom > /dev/shm/giga && sync")
-    ctx.exec(sid, "setsid sh -c 'echo $$ > /run/giga.pid; exec sleep 1000000' </dev/null >/dev/null 2>&1 & i=0; while [ ! -s /run/giga.pid ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done")
+    # A previous probe's PID file is not readiness for its replacement process.
+    ctx.exec(sid, "set -e; rm -f /run/giga.pid; setsid sh -c 'echo $$ > /run/giga.pid; exec sleep 1000000' </dev/null >/dev/null 2>&1 & i=0; while [ ! -s /run/giga.pid ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done")
     pid = ctx.exec(sid, "cat /run/giga.pid")[0].strip()
     sha = ctx.exec(sid, "sha256sum /dev/shm/giga | cut -c1-64")[0].strip()
     if not pid.isdigit() or len(sha) != 64:
@@ -155,25 +157,60 @@ def arm_state(ctx, sid, mb=128):
     return sha, pid
 
 
+def _state_exec(ctx, sid, cmd, what):
+    """A failed command/HTTP response is unavailable evidence, never missing state."""
+    try:
+        out, rc, _ = ctx.exec(sid, cmd, check_rc=True)
+    except Fail as e:
+        raise StateProbeIncomplete(f"{what}: state probe incomplete: {e}") from e
+    if rc != 0:
+        raise StateProbeIncomplete(f"{what}: state probe exit {rc}: {cmd!r}; stdout={out[:120]!r}")
+    return out.strip()
+
+
 def verify_same_machine(ctx, sid, sha, pid, what):
-    got = ctx.exec(sid, "sha256sum /dev/shm/giga 2>/dev/null | cut -c1-64", check_rc=False)[0].strip()
-    if got != sha:
-        raise Fail(f"{what}: RAM changed (a cold boot or corruption): /dev/shm/giga {'missing' if not got or got.startswith('e3b0c442') else 'differs'}")
-    if ctx.exec(sid, f"kill -0 {pid}", check_rc=False)[1] != 0:
-        raise Fail(f"{what}: the process started before the stop (pid {pid}) is gone")
-    t1 = time.time()
-    guest = float(ctx.exec(sid, "date +%s.%N")[0].strip())
-    t2 = time.time()
+    """Verify RAM/process/clock with explicit loss, incomplete and latency failures.
+
+    A guest timestamp is sampled somewhere in its request interval, not necessarily
+    at the midpoint. Only distance outside that interval can prove clock skew.
+    """
+    if not re.fullmatch(r"[0-9a-f]{64}", sha or "") or not str(pid).isdigit():
+        raise StateProbeIncomplete(f"{what}: invalid RAM/process oracle")
+    got = _state_exec(ctx, sid, "if [ -r /dev/shm/giga ]; then sha256sum /dev/shm/giga; "
+                      "elif [ ! -e /dev/shm/giga ]; then echo missing; else exit 2; fi", what)
+    if got == "missing":
+        raise StateLoss(f"{what}: RAM changed: /dev/shm/giga missing")
+    match = re.fullmatch(r"([0-9a-f]{64})\s+/dev/shm/giga", got)
+    if not match:
+        raise StateProbeIncomplete(f"{what}: invalid RAM checksum response {got[:120]!r}")
+    if match[1] != sha:
+        raise StateLoss(f"{what}: RAM changed (a cold boot or corruption): /dev/shm/giga differs")
+    process = _state_exec(ctx, sid, f"if [ ! -d /proc/{pid} ]; then echo gone; "
+                          f"elif kill -0 {pid}; then record=$(cat /proc/{pid}/stat) || exit 2; "
+                          "state=${record##*) }; state=${state%% *}; "
+                          "case \"$state\" in Z|X|x) echo dead;; "
+                          "R|S|D|T|t|W|K|P|I) echo alive;; *) exit 2;; esac; else exit 2; fi", what)
+    if process in ("gone", "dead"):
+        raise StateLoss(f"{what}: the process started before the stop (pid {pid}) is {process}")
+    if process != "alive":
+        raise StateProbeIncomplete(f"{what}: invalid process response {process[:120]!r}")
+    t1, m1 = time.time(), time.monotonic()
+    sample = _state_exec(ctx, sid, "date +%s.%N", what)
+    t2, m2 = time.time(), time.monotonic()
+    try:
+        guest = float(sample)
+    except ValueError as e:
+        raise StateProbeIncomplete(f"{what}: invalid guest clock response {sample[:120]!r}") from e
+    if not math.isfinite(guest) or abs((t2 - t1) - (m2 - m1)) > 0.5:
+        raise StateProbeIncomplete(f"{what}: nonfinite guest clock or observer wall clock changed during probe")
     skew = abs(guest - (t1 + t2) / 2)
-    if skew > 2.5:
-        # The guest's clock lies anywhere inside the exec's own round trip: a skew within
-        # it cannot be told from a slow exec. Dev 2026-10-18: after an unarchive a `date`
-        # exec took 57 s and printed the right time at the end, reported here as "clock off
-        # by 23 s" (the guest's writes were blocked behind a stalled fs thaw, #1705).
-        if guest >= t1 - 0.5 and guest <= t2 + 0.5:
-            raise Fail(f"{what}: the first exec after the restore took {t2 - t1:.1f}s (the guest clock read inside "
-                       f"it, so the clock is not the problem): the guest could not run a command for that long")
-        raise Fail(f"{what}: guest clock off by {skew:.2f}s (exec round trip {t2 - t1:.2f}s)")
+    outside = max(t1 - guest, guest - t2, 0)
+    if outside > 2.5:
+        raise StateLoss(f"{what}: guest clock outside request interval by {outside:.2f}s "
+                        f"(exec round trip {t2 - t1:.2f}s)")
+    if t2 - t1 > 5:
+        raise StateProbeSlow(f"{what}: clock probe exec took {t2 - t1:.1f}s; guest timestamp is within "
+                             "the request interval tolerance, so this does not prove clock state loss")
     return skew
 
 
@@ -249,16 +286,17 @@ def resume_cycles(ctx, kind, n, wait_s=0.0, evict=False, mb=128, shape=None, bef
 
 
 def evict_local_stopsnap(ctx, sid, since, timeout=300):
-    """What prod's evictor does (stopsnap_evict.go), but only AFTER the snapshot is
-    published (sidecar + snap_refs): the agent's 'snap → S3 elapsed=' line. Evicting
-    earlier deletes the only complete copy and forces a lossy cold boot."""
+    """Evict only after a nonempty upload and fresh CP refs acknowledgement.
+
+    The upload completion line alone cannot authorize removal of the local copy.
+    """
     end = time.time() + timeout
     while time.time() < end:
         out = host(ctx, f"sudo -n journalctl -u platinum-host-agent --since '{since}' --no-pager -o cat | "
                         f"grep -E 'sandbox {sid} (snap → S3 elapsed=|snap→S3 failed|snap→S3 partial)' | tail -1")
         if ("snap → S3 elapsed=" in out and " mem=0B" not in out):
             import loadmix
-            if loadmix.refs_acked(ctx, sid) != "ok":   # uploaded, but the CP never got the refs
+            if loadmix.refs_acked(ctx, [sid]) != "ok":   # uploaded, but the CP never got the refs
                 return False
             host(ctx, f"sudo -n rm -rf {VMS}/{sid}/stop-snap /var/platinum/data/snap-upload/{sid}")
             time.sleep(1.0)

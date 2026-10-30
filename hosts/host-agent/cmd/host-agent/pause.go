@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"log"
 	"math/rand"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -688,7 +689,7 @@ func waitCHAPIReady(sandboxID, apiSock, chLogPath string, chPid int) error {
 	start := time.Now()
 	lastProgress, lastSize := start, logSize()
 	for {
-		if _, err := chRemoteCtx(apiSock, 3*time.Second, "ping"); err == nil {
+		if _, err := chAPIRequest(apiSock, 3*time.Second, http.MethodGet, "vmm.ping"); err == nil {
 			if elapsed := time.Since(start); elapsed > chAPIReadyStallWindow {
 				log.Printf("[host-agent] resume %s: hypervisor API answered after a slow restore (%s)", sandboxID, elapsed.Round(time.Millisecond))
 			}
@@ -704,7 +705,7 @@ func waitCHAPIReady(sandboxID, apiSock, chLogPath string, chPid int) error {
 		if why := chAPIReadyGiveUp(now.Sub(start), now.Sub(lastProgress)); why != "" {
 			return fmt.Errorf("ch api.sock never reached pingable state (%s)", why)
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(chAPIPollDelay(now.Sub(start)))
 	}
 }
 
@@ -797,7 +798,7 @@ func stopDiskOnly(sandboxID string, v *vmEntry, reason string, captureToken ...s
 // writeDiskOnlyStopMeta replaces snapDir with a disk-only stop-meta.json: no
 // memory image, so the next start cold-boots the kept rootfs.
 func writeDiskOnlyStopMeta(sandboxID string, v *vmEntry, snapDir string, cpu, ramMb int, token string) error {
-	if err := os.RemoveAll(snapDir); err != nil {
+	if err := trashStopSnapDir(sandboxID, snapDir); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(snapDir, 0755); err != nil {
@@ -964,6 +965,9 @@ func guestWedged(sandboxID string) (bool, error) {
 }
 
 func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
+	// Where a stop's time goes, one event per stop (resume_timing.go).
+	timing := newStopPhaseRecorder(sandboxID, "upload_lock")
+	defer func() { timing.emit(retErr) }()
 	token := ""
 	if len(captureToken) > 0 {
 		token = captureToken[0]
@@ -1106,6 +1110,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// Continuing with the stale apiSock is unsafe, and reporting a hard failure
 	// lets a late completion change an already-stopped row back to running.
 	// Revalidate immediately after the wait, before any guest or snapshot I/O.
+	timing.begin("checks")
 	if err := validateStopOwnershipAfterWait(sandboxID, v); err != nil {
 		return err
 	}
@@ -1135,6 +1140,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// 2026-09-05). Cold-booting the kept rootfs is the restart the activate
 	// contract promises, and it is what scale-to-zero means for a cell.
 	if stopsDiskOnly(sandboxID) {
+		stopCellGracefully(sandboxID)
 		return stopDiskOnly(sandboxID, v, "cell: state is in the bucket and the Worker version is read at boot; memory snap skipped, resume = cold boot", token)
 	}
 
@@ -1173,6 +1179,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		if ramMb <= 0 {
 			ramMb = ramMbFromStopMeta(v.jailDir)
 		}
+		timing.begin("prefault_gate")
 		budget := prefaultWaitBudget(ramMb)
 		capable := chHasPrefaultLog()
 		confirmed := false
@@ -1183,6 +1190,9 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 			waited = time.Since(t0)
 		}
 		if !confirmed {
+			if capable {
+				notePrefaultWaitSpent(v.jailDir) // the kill below must not wait it out again
+			}
 			reportPrefaultRAMLoss(sandboxID, ramMb, budget, waited, capable)
 			if !capable {
 				return stopDiskOnly(sandboxID, v, fmt.Sprintf(
@@ -1211,6 +1221,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// RESERVE GATE. A memory image is written in full to the data disk. Writing
 	// it into the reserve takes the space running guests need for their own
 	// writes, so a stop that would do that stops disk-only instead.
+	timing.begin("prepare")
 	ramForSnap := v.ramMb
 	if ramForSnap <= 0 {
 		ramForSnap = ramMbFromStopMeta(v.jailDir)
@@ -1221,12 +1232,18 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	}
 
 	snapDir := filepath.Join(v.jailDir, "stop-snap")
-	if err := os.RemoveAll(snapDir); err != nil {
+	if err := trashStopSnapDir(sandboxID, snapDir); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(snapDir, 0755); err != nil {
 		return err
 	}
+	// The running CH WRITES the memory image into this dir, so it must own it
+	// (the jail chown at launch predates this dir). Owned by the uid that CH
+	// actually runs as, not the PT_CH_UID configured now: a CH launched before
+	// PT_CH_UID was added is uid 0 with no capabilities and owns only root's
+	// dirs. See chOwnerForRunningCH.
+	chownForRunningCH(v.apiSock, snapDir)
 
 	t := time.Now()
 	// ch-remote talks to CH over its API socket; CombinedOutput() blocks until
@@ -1251,6 +1268,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// Volume mounts first: freeze each one's filesystem and switch its epoch,
 	// held through the pause and snapshot, so the memory image and the final
 	// commit are the same point in time.
+	timing.begin("quiesce")
 	volPause := volQuiesceForPause(sandboxID)
 	defer volPause.release()
 	// I/O QUIESCE GATE (2026-09-17, sbx_01M2KN2… on prod ams-3; the full account
@@ -1286,6 +1304,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		return out, err
 	}
 
+	timing.begin("hypervisor_pause")
 	if out, err := chRemote(30*time.Second, "pause"); err != nil {
 		// Can't pause → the VMM is wedged; a graceful snapshot is impossible and
 		// the VM is unusable. Force it down (bounded SIGTERM→SIGKILL via
@@ -1296,6 +1315,8 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		stopWedgedDiskOnly(sandboxID, v, "the VM could not be paused (VMM wedged)", token)
 		return nil
 	}
+	timing.begin("hypervisor_snapshot")
+	timing.mode = "memory_snapshot"
 	if out, err := chRemote(180*time.Second, "snapshot", "file://"+snapDir); err != nil {
 		// Snapshot failed but pause succeeded — try to resume (bounded) so the
 		// row returns to 'running' and the user can retry. If resume ALSO fails
@@ -1311,6 +1332,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// device. Strip it so the published snapshot never depends on a daemon this
 	// agent does not run. If the durable rewrite fails, resume the live VM and
 	// return an explicit error instead of publishing the snapshot.
+	timing.begin("snapshot_finalize")
 	if _, err := stripSnapshotFSDevices(filepath.Join(snapDir, "config.json")); err != nil {
 		if _, rerr := resumeVM(); rerr != nil {
 			log.Printf("[host-agent] sandbox %s: snapshot config fs strip and resume failed: %v", sandboxID, rerr)
@@ -1342,9 +1364,11 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// for the async S3 upload below.
 	jailDirSnap := v.jailDir
 
+	timing.begin("teardown")
 	// Tear down the CH process and TAP. The rootfs file stays where it is so
 	// loadAndResume can find it. The IP slot is freed; we'll re-reserve it on start.
 	stopVMKeepDisk(sandboxID)
+	timing.begin("volume_finish")
 	// The final commit of every frozen volume epoch, vol-meta.json for the
 	// resume, and the devices closed. Before the stop-snap upload below, which
 	// carries vol-meta.json to whichever host resumes it.
@@ -1354,6 +1378,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// whose prefault CONFIRMED full residency) — the new stop-snap is
 	// complete and canonical, so memory provenance resets here too.
 	_ = os.Remove(ondemandMarkerPath(v.jailDir))
+	timing.begin("post")
 	log.Printf("[host-agent] sandbox %s paused+saved in %dms (snap=%s)", sandboxID, time.Since(t).Milliseconds(), snapDir)
 
 	// Best-effort: ship rootfs + stop-snap to S3 via CAS so any host can
@@ -1708,7 +1733,7 @@ func holdGuestIPForSurvivingCH(sandboxID, ip string, survivors []int, where stri
 		ipMu.Unlock()
 	}
 	log.Printf("[host-agent] sandbox %s: cloud-hypervisor pid(s) %v SURVIVED SIGKILL (%s) — "+
-		"guest IP %q stays reserved and its tap stays up; the VM is still running",
+		"guest IP %q stays reserved; the VM is still running",
 		sandboxID, survivors, where, ip)
 	captureErr(fmt.Errorf("cloud-hypervisor pid(s) %v survived SIGKILL for sandbox %s; its guest IP %q "+
 		"is HELD (not released) because the VM is still running — a stop reported here would free an "+
@@ -2040,7 +2065,8 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 			}
 		}
 		vctx, vcancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		verr := volPrepareBoot(vctx, sandboxID, volTakeStart(sandboxID))
+		bootMounts := volTakeStart(sandboxID)
+		verr := volPrepareBoot(vctx, sandboxID, bootMounts)
 		vcancel()
 		if verr != nil {
 			_ = os.Rename(src, live)
@@ -2061,6 +2087,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 			volAbortBoot(sandboxID)
 			return "", fmt.Errorf("guest not ready post-resume (disk-only boot)")
 		}
+		go startGuestNetKeepalive(sandboxID) // a cold boot, as in sandbox.create
 		if refused := volAfterBoot(context.Background(), sandboxID, volBootFailStart); refused != nil && refused.mountFailed {
 			// Never run with an empty directory where a volume should be; the
 			// mounts are parked for the next start.
@@ -2069,6 +2096,12 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 			return "", fmt.Errorf("disk-only resume: %w", refused.CodedError)
 		}
 		_ = os.Remove(src)
+		// A start pulls each mount to the volume's latest version. These
+		// devices opened at the head the control plane read when it sent the
+		// start, or (an unflushed generation reopened with its overlays) at
+		// the mount's own last state: neither is head once other writers
+		// committed. Drive mounts catch up through the CP's volume.sync.
+		go volPullToHead(sandboxID, volBootPullTargets(bootMounts))
 		// (Cold boot = fully-resident memory. startVM already reset the ondemand
 		// provenance for us — it owns that invariant for every cold-boot path.)
 		timing.begin("post_ready")
@@ -2093,6 +2126,16 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// address is still its own; simply releasing it re-opens the create-steals-it
 	// window this fix closes, for the sandbox that has already proven it is
 	// having trouble starting.
+	// The sync warm (below, before CH starts) reads only the memory image, so it
+	// runs beside the network and config setup instead of after them: prod
+	// 2026-10-30, 12 GiB resumes spent warm 300-600 ms after network_setup +
+	// snapshot_config ~150 ms. A resume that fails before the join leaves the
+	// read pages cached for its retry; the warm stops at its budget either way.
+	syncWarmDone := make(chan struct{})
+	go func() {
+		defer close(syncWarmDone)
+		warmStopSnapMemorySync(sandboxID, snapDir, stopSnapSyncWarmBudget())
+	}()
 	timing.begin("network_setup")
 	ipIdx, ipErr := reclaimGuestIP(sandboxID, meta.IP)
 	if ipErr != nil {
@@ -2200,17 +2243,17 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	// off under memory pressure (resume_prefault.go / _linux.go).
 	// …but the async warm alone loses the race to the guest: resume=true starts
 	// the vCPUs ~100-300 ms from here, and a freshly stopped image is 0 % resident
-	// (resume_warm_sync_linux.go). Read the cold image's data first, within a
-	// budget; the async WILLNEED below covers whatever the budget leaves.
+	// (resume_warm_sync_linux.go). The sync warm started before network_setup
+	// reads the cold image's data within a budget; wait for it here. The async
+	// WILLNEED below covers whatever the budget leaves.
 	timing.begin("memory_pagecache_warm")
-	warmStopSnapMemorySync(sandboxID, snapDir, stopSnapSyncWarmBudget())
-	warmStopSnapMemoryAsync(sandboxID, snapDir)
+	<-syncWarmDone
+	if !resumeReadaheadAfterReady() {
+		warmStopSnapMemoryAsync(sandboxID, snapDir)
+	}
 	timing.begin("hypervisor_spawn")
-	cmd := launchCH(sandboxID, meta.Cpu, meta.RamMb, args)
-	chLog := openLogShared(jailDir, "ch.log")
-	cmd.Stdout, cmd.Stderr = chLog, chLog
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
+	cmd, err := startCH(sandboxID, meta.Cpu, meta.RamMb, args, openLogShared(jailDir, "ch.log"))
+	if err != nil {
 		if uerr := undoConsume(); uerr != nil {
 			log.Printf("[host-agent] resume %s: CH never started but the memory image stays consumed (next start cold-boots the disk): %v", sandboxID, uerr)
 		}
@@ -2241,6 +2284,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	vmsMu.Lock()
 	vms[sandboxID] = &vmEntry{cmd: cmd, jailDir: jailDir, apiSock: apiSock, vsockCid: cid, tapName: meta.Tap, ip: meta.IP, mac: meta.Mac, cpu: meta.Cpu, ramMb: meta.RamMb, resumedOndemand: true, epoch: epoch}
 	vmsMu.Unlock()
+	wakePeerReconcileIfMember(sandboxID)
 	go watchCHExit(sandboxID, cmd, epoch)
 	// CH v52 binds api.sock several hundred ms before the HTTP server is
 	// ready to handle requests. A simple file-existence poll lets ch-remote
@@ -2253,7 +2297,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 	}
 	step("api-pingable")
 	timing.begin("hypervisor_resume")
-	if out, err := chRemoteCtx(apiSock, 30*time.Second, "resume"); err != nil {
+	if out, err := chAPIRequest(apiSock, 30*time.Second, http.MethodPut, "vm.resume"); err != nil {
 		// A timeout means the VMM is wedged — fail fast (kill the half-resumed VM)
 		// instead of falling through to a 30s waitForGuestReady that can't succeed
 		// and would strand 'resuming'. A non-timeout "already running / not paused"
@@ -2266,6 +2310,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 			log.Printf("[host-agent] resume warn: %s", out)
 		}
 	}
+	openVsockSock(filepath.Join(jailDir, "vsock.sock"))
 	step("ch-resumed")
 	timing.begin("guest_ready")
 	if !waitForGuestReady(sandboxID, 30*time.Second) {
@@ -2280,15 +2325,21 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 		stopVMKeepDisk(sandboxID)
 		return "", fmt.Errorf("guest not ready post-resume")
 	}
+	if resumeReadaheadAfterReady() {
+		warmStopSnapMemoryAsync(sandboxID, snapDir)
+	}
 	// Re-arm the CH-v52 post-restore virtio-net RX-stall keepalive on THIS
 	// session. The resume path previously relied solely on the 30 s
 	// ensureNetKeepalives sweep, which can't help a guest that never reaches
 	// ready inside the CP's window — start it inline now that the guest is up,
 	// same as restoreClone/restoreVM do. guestSyncClock corrects the frozen
 	// wall clock the restore leaves behind. Both best-effort.
-	// Before anything thaws: a volume the image should have mounted and does
-	// not must not leave the guest writing into its root disk in its place.
-	// The stop-snap stays for a retried /start, and the mounts are parked.
+	// Before the root disk thaws: a volume the image should have mounted and
+	// does not must not leave the guest writing into its root disk in its
+	// place. The stop-snap stays for a retried /start, and the mounts are
+	// parked. The volumes themselves thaw first, or an older guest agent's
+	// vol_mount waits out their freeze (volThawBeforeMountCheck).
+	volThawBeforeMountCheck(sandboxID, snapDir)
 	if err := volEnsureMountedAfterRestore(sandboxID, snapDir); err != nil {
 		stopVMKeepDisk(sandboxID)
 		volCloseAll(sandboxID, false)
@@ -2360,3 +2411,12 @@ func waitForUFFDPrefault(jailDir string, timeout time.Duration) bool {
 		time.Sleep(200 * time.Millisecond)
 	}
 }
+
+// resumeReadaheadAfterReady (PT_RESUME_READAHEAD_AFTER_READY=1) issues a
+// resume's whole-image WILLNEED once the guest answers instead of just before
+// CH starts. On a 12 GiB image that readahead is ~12 GB of reads queued in the
+// same seconds the guest's first faults (the pages outside its hot set) read
+// the same disk (prod .121 2026-10-30: issued 30.063-30.213, guest ready at
+// 30.497). The hot set is already cached by the sync warm either way. Off by
+// default until a paired canary shows guest_ready gains and no later-fault cost.
+func resumeReadaheadAfterReady() bool { return os.Getenv("PT_RESUME_READAHEAD_AFTER_READY") == "1" }

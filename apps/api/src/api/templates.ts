@@ -20,14 +20,18 @@ import { err } from '../apiError';
 import { orgLimits, orgTemplateSizeCapMb, cfgBool, K } from '../config';
 import { GUEST_CONTRACT, contractedSpecHash, previousSpecHashes } from '../guestContract';
 import { enqueueHostCommand } from '../hostCommandPolicy';
-import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
+import { BUILD_PRODUCING_OPS_SQL, BUILD_GATED_OPS_SQL, HOST_BUILD_SLOTS_SQL } from '../buildOps';
+import { creditGateBlockReason } from '../billingGate';
+import { suspendedResponse } from '../orgSuspension';
 import { SANDBOX_PINS_TEMPLATE } from '../templatePins';
 import { isCrossOrgActor } from './_helpers';
 import { audit } from '../audit';
 import { createHash } from 'node:crypto';
+import { buildPathError } from '../buildPaths';
 import { open } from 'node:fs/promises';
 import { requestTemplateMaterialization } from '../templatePrewarm';
 import { GENERAL_POOL } from '../hostPools';
+import { lineageAvoidHosts } from '../buildScheduler';
 import { PT_REGION, PT_HOME_REGION } from '../cpRegion';
 import { inlineTemplateName } from '../inlineTemplateName';
 import { s3Cfg, presignObjectUrl } from '../s3';
@@ -110,7 +114,9 @@ export const BUILD_HOST_TOLERANCE_S = 300;
 export async function pickHealthyBuildHost(
   region?: string | null,
   excludeHostId?: string | null,
-): Promise<{ id: string; region: string | null } | null> {
+  opts: { avoidHostIds?: readonly string[] } = {},
+): Promise<{ id: string; region: string | null; freeSlots: number; cordoned: boolean; stale: boolean } | null> {
+  const avoid = [...(opts.avoidHostIds ?? [])];
   const dcs = region ? resolveRegionToDatacenters(region) : null;
   if (region && (!dcs || dcs.length === 0)) return null;
   // TWO-TIER liveness. Tier 1 is a fresh heartbeat; tier 2 tolerates a host that
@@ -154,26 +160,72 @@ export async function pickHealthyBuildHost(
   // minutes of joining. Each one was ratified with guest_kernel 6.8.0-100 and
   // then failed to boot on every general host ("cold-boot exhausted 3
   // host(s)"), and the builds ate capacity the pool exists to keep free.
+  // Then, in order (PROD 2026-10-24, one eu-west host took 8 builds in a row
+  // while others sat idle; one waited 73 min for a slot):
+  //   1. not a host this build's lineage keeps failing on (buildScheduler.ts);
+  //   2. a free build slot (slots minus pending + in_progress builds);
+  //   3. the fewest open builds;
+  //   4. the freshest heartbeat.
+  // A host with no free slot is still a valid answer: the build waits there as
+  // `pending` and reconcileQueuedBuilds moves it the moment another host frees.
+  // Concurrent picks read the same loads, so a parallel burst can land on one
+  // host (Development 2026-10-24: 9 parallel builds → 6, 3, 0); the same pass
+  // spreads it within one reconciler cycle of BUILD_REBALANCE_AFTER_S.
   const pick = async (withinSeconds: number) => {
     const rows = await db.execute(sqlExpr`
-      SELECT id, region FROM hosts
-       WHERE state='ready'
-         AND pool = ${GENERAL_POOL}
-         AND last_heartbeat > NOW() - (${withinSeconds} || ' seconds')::INTERVAL
-         ${excludeHostId ? sqlExpr`AND id <> ${excludeHostId}` : sqlExpr``}
-         AND ${dcs ? sqlExpr`region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
-       ORDER BY (COALESCE(metadata->>'cordoned','') = 'true') ASC, last_heartbeat DESC
+      SELECT hosts.id, hosts.region, (${HOST_BUILD_SLOTS_SQL} - load.open)::int AS "freeSlots",
+             (COALESCE(hosts.metadata->>'cordoned','') = 'true') AS cordoned
+        FROM hosts
+        CROSS JOIN LATERAL (
+          SELECT count(*)::int AS open FROM host_commands hc
+           WHERE hc.host_id = hosts.id
+             AND hc.status IN ('pending', 'in_progress')
+             AND hc.op IN ${BUILD_GATED_OPS_SQL}
+        ) load
+       WHERE hosts.state='ready'
+         AND hosts.pool = ${GENERAL_POOL}
+         AND hosts.last_heartbeat > NOW() - (${withinSeconds} || ' seconds')::INTERVAL
+         ${excludeHostId ? sqlExpr`AND hosts.id <> ${excludeHostId}` : sqlExpr``}
+         AND ${dcs ? sqlExpr`hosts.region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
+       ORDER BY (COALESCE(hosts.metadata->>'cordoned','') = 'true') ASC,
+                ${avoid.length ? sqlExpr`(hosts.id = ANY(ARRAY[${sqlExpr.join(avoid.map((h) => sqlExpr`${h}`), sqlExpr`, `)}]::text[])) ASC,` : sqlExpr``}
+                (${HOST_BUILD_SLOTS_SQL} - load.open > 0) DESC,
+                load.open ASC,
+                hosts.last_heartbeat DESC
        LIMIT 1`);
     return (rows as any[])[0] ?? null;
   };
   const fresh = await pick(BUILD_HOST_FRESH_S);
-  if (fresh) return fresh;
+  if (fresh) return { ...fresh, stale: false };
   const stale = await pick(BUILD_HOST_TOLERANCE_S);
   if (stale) {
     console.warn(`[build] no host with a fresh heartbeat; queueing on ${stale.id} `
       + `(last seen within ${BUILD_HOST_TOLERANCE_S}s) instead of 503ing the caller`);
   }
-  return stale;
+  return stale ? { ...stale, stale: true } : null;
+}
+
+// Prepaid-credit gate for a build path, mirroring native create
+// (api/sandboxes.ts): a build runs podman on the shared build fleet, so an org
+// that may not start new compute must not start a build either. The /v1 spend
+// gate (server.ts) already refuses a POST from a tombstoned/suspended/over-limit
+// org before the handler runs; this adds the one check it does NOT make — the
+// prepaid-credit balance — so an ENFORCED org with a $0/negative balance can't
+// get a free build in front of the 402 it would hit on create. When enforcement
+// is off (the shipped default) creditGateBlockReason returns null for balance,
+// so high-volume builders on default settings are unaffected (they still meter).
+// Admin builds (cluster-wide/global images) are exempt, like create. Returns a
+// Response to short-circuit, or null to proceed. Kept here, not only in the
+// middleware, so a future non-/v1 build caller inherits the same floor.
+async function buildCreditGate(c: Context, auth: AuthCtx): Promise<Response | null> {
+  if (auth.role === 'admin') return null;
+  const reason = await creditGateBlockReason(auth.orgId);
+  if (reason === 'org_deleted') return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+  if (reason === 'org_suspended') return suspendedResponse(c, auth.orgId);
+  if (reason === 'insufficient_credits') {
+    return c.json({ error: 'insufficient credits — add credits to build templates', code: 'insufficient_credits' }, 402);
+  }
+  return null;
 }
 
 // Shared prelude for every base-template build path: size cap + cheap collision
@@ -238,7 +290,9 @@ async function pickBuildHost(
   // the scheduler — hosts store DC codes (nl-ams), so a literal `region = 'eu-west'`
   // match finds nothing and 503s. null region = build anywhere. Delegates to
   // pickHealthyBuildHost (above) for the actual selection query.
-  const host = await pickHealthyBuildHost(args.region);
+  const host = await pickHealthyBuildHost(args.region, null, {
+    avoidHostIds: await lineageAvoidHosts(auth.orgId, args.name),
+  });
   if (!host) {
     // Retry-After: this is a liveness condition, not a permanent rejection —
     // tell the caller to come back rather than surfacing a dead end.
@@ -301,7 +355,13 @@ async function admitBaseTemplateBuild(
 
     // The admitting member pays for the build minutes in their per-member
     // total (buildMetering.ts); the org pays either way.
-    await tx.insert(templates).values({ ...values, createdBy: values.createdBy ?? auth.userId ?? null });
+    // A new build starts 'queued': it is a pending command until a host with a
+    // free build slot claims it. The host's first log post clears it.
+    await tx.insert(templates).values({
+      ...values,
+      createdBy: values.createdBy ?? auth.userId ?? null,
+      ...(values.state === 'building' && values.buildPhase === undefined ? { buildPhase: 'queued' } : {}),
+    });
     return { kind: 'created' };
   });
 }
@@ -866,6 +926,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   //     is auto-discovered if entrypoint is omitted (see template-from-docker.sh).
   .post('/from-image', async (c) => {
     const auth = c.get('auth');
+    const gate = await buildCreditGate(c, auth);
+    if (gate) return gate;
     const body = z.object({
       global:         z.boolean().optional(),   // admin-only global; see resolveTemplateScope
       name:           z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
@@ -993,6 +1055,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // existing template-from-docker.sh script.
   .post('/from-spec', async (c) => {
     const auth = c.get('auth');
+    const gate = await buildCreditGate(c, auth);
+    if (gate) return gate;
     const body = z.object({
       global:         z.boolean().optional(),   // admin-only global; see resolveTemplateScope
       name:           z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/),
@@ -1096,11 +1160,17 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // express as inline from-spec steps (large baked binaries).
   .post('/from-build', async (c) => {
     const auth = c.get('auth');
+    const gate = await buildCreditGate(c, auth);
+    if (gate) return gate;
     const body = z.object({
       global:          z.boolean().optional(),  // admin-only global; see resolveTemplateScope
       name:            z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
       context_s3_key:  z.string().min(1).max(256).regex(/^build-contexts\//, 'must be a build-contexts/ key from /from-build/presign'),
-      dockerfile:      z.string().min(1).max(256).default('Dockerfile'),
+      // Inside the uploaded context, never a ../ or absolute path (LM1, buildPaths.ts).
+      dockerfile:      z.string().min(1).max(256).default('Dockerfile').superRefine((v, ctx) => {
+        const e = buildPathError(v);
+        if (e) ctx.addIssue({ code: z.ZodIssueCode.custom, message: e });
+      }),
       // Auto-size (omit → host sizes from the built image) is paired with the
       // host-agent that understands --size-mb auto; until that host roll ships,
       // keep the safe default so an omitted size never reaches an old host as 0.
@@ -1180,6 +1250,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Powers apps' `source:{kind:'git'}` but is a general template primitive.
   .post('/from-git', async (c) => {
     const auth = c.get('auth');
+    const gate = await buildCreditGate(c, auth);
+    if (gate) return gate;
     const body = z.object({
       global:          z.boolean().optional(),  // admin-only global; see resolveTemplateScope
       name:            z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
@@ -1196,6 +1268,13 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       default_ram_mb:  z.number().int().min(128).max(32768).default(512),
       default_disk_gb: z.number().int().min(1).max(100).default(2),
       region:          z.string().min(1).max(64).optional(),
+    }).superRefine((b, ctx) => {
+      // LM1 (buildPaths.ts): the subdir, and the dockerfile RELATIVE TO it, must
+      // stay inside the clone. `../../Dockerfile` from a monorepo package is fine.
+      const sub = b.subdir ? buildPathError(b.subdir) : null;
+      if (sub) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['subdir'], message: sub });
+      const df = b.dockerfile ? buildPathError(b.dockerfile, sub ? '' : b.subdir ?? '') : null;
+      if (df) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['dockerfile'], message: df });
     }).parse(await c.req.json());
 
     const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `git:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region }, c);
@@ -1563,7 +1642,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // terminal (host lost / visibility timeout) has no live command — we still flip
     // the template to failed so it's deletable (parity with DELETE's escape hatch).
     const live = await db.execute(sqlExpr`
-      SELECT id, host_id FROM host_commands
+      SELECT id, host_id, op, picked_at FROM host_commands
        WHERE op IN ${BUILD_PRODUCING_OPS_SQL}
          AND payload->>'templateId' = ${id}
          AND status IN ('pending', 'in_progress')
@@ -1584,7 +1663,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            SET status = 'failed', finished_at = NOW(),
                error_message = 'cancelled by user'
          WHERE id = ${cmd.id} AND finished_at IS NULL
-         RETURNING host_id`) as any[];
+         RETURNING host_id, picked_at`) as any[];
       // Signal the host to SIGKILL the running build pgroup for this template.
       const hostId = term[0]?.host_id ?? cmd.host_id ?? tpl.hostId;
       if (hostId) {
@@ -1593,6 +1672,26 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           op: 'template.build_cancel',
           payload: { templateId: id },
         });
+      }
+      // Bill the CPU the build already burned before the SIGKILL. Without this,
+      // a start→cancel loop is unmetered free compute on the shared build fleet:
+      // the /commands/complete ratify path (hosts.ts) only meters ready /
+      // tenant-fault builds, and the finished_at we just set makes a late
+      // completion a no-op there. Only when WE won the terminalize race (term has
+      // a row) and the build had actually been picked up (picked_at set — a
+      // never-claimed 'pending' build burned nothing). Wall-clock picked_at→now;
+      // no host-reported active window survives the kill, so wall-clock stands,
+      // exactly as it does for an agent too old to report one. Idempotent on the
+      // command id, so a concurrent ratify/stall meter never double-bills. Fired
+      // off the response path (like ratify) — a metering slip must not fail a
+      // cancel the user asked for.
+      const pickedAt = term[0]?.picked_at ? new Date(term[0].picked_at) : null;
+      if (term.length && pickedAt) {
+        void import('../buildMetering').then(({ meterTemplateBuild }) => meterTemplateBuild({
+          commandId: cmd.id, op: cmd.op, templateId: id,
+          orgId: tpl.orgId ?? null, userId: tpl.createdBy ?? null,
+          pickedAt, finishedAt: new Date(), outcome: 'cancelled',
+        })).catch((e: any) => console.error(`[build-billing] cancel ${cmd.id} not metered: ${e?.message ?? e}`));
       }
     }
     // Flip the template to failed with a cancel note so it's now deletable. Guard

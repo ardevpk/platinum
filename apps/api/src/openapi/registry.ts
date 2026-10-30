@@ -36,6 +36,132 @@ const ImageSpec: JSON = {
 
 // ── shared component schemas (referenced by $ref) ──
 export const COMPONENTS: Record<string, JSON> = {
+  // ── Inference (OpenAI-compatible, /v1/inference) ──
+  InferenceModel: {
+    type: 'object',
+    description: 'A model Inference serves. One fixed price per model at all hours; zero data retention.',
+    properties: {
+      id: { type: 'string', description: 'Pass as `model` in chat completions.' },
+      object: { type: 'string', enum: ['model'] },
+      owned_by: { type: 'string', enum: ['platinum'] },
+      name: { type: 'string' },
+      context_length: { type: 'integer', description: 'Maximum prompt + output tokens.' },
+      max_output_tokens: { type: 'integer' },
+      modalities: {
+        type: 'object',
+        properties: { input: { type: 'array', items: { type: 'string', enum: ['text', 'image'] } }, output: { type: 'array', items: { type: 'string' } } },
+      },
+      capabilities: { type: 'object', properties: { tools: { type: 'boolean' }, reasoning: { type: 'boolean' } } },
+      reasoning_efforts: { type: 'array', items: { type: 'string' }, description: 'Accepted `reasoning_effort` values, in order. Empty: no effort control.' },
+      zdr: { type: 'boolean', description: 'Zero data retention: prompts and outputs are never stored or used for training.' },
+      data_collection: { type: 'string', enum: ['deny'] },
+      pricing: {
+        type: 'object',
+        description: 'USD per 1M tokens.',
+        properties: { input: { type: 'number' }, cached_input: { type: 'number' }, output: { type: 'number' } },
+        required: ['input', 'cached_input', 'output'],
+      },
+    },
+    required: ['id', 'object', 'owned_by', 'pricing'],
+  },
+  ChatRole: { type: 'string', enum: ['system', 'user', 'assistant', 'tool'] },
+  ChatMessage: {
+    type: 'object',
+    properties: {
+      role: ref('ChatRole'),
+      content: {
+        description: 'A string, or an array of content parts (`{type: "text", text}` and `{type: "image_url", image_url: {url}}` on vision models).',
+        oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'object', additionalProperties: true } }, { type: 'null' }],
+      },
+      tool_calls: { type: 'array', items: { type: 'object', additionalProperties: true } },
+      tool_call_id: { type: 'string' },
+      name: { type: 'string' },
+    },
+    required: ['role'],
+  },
+  ChatCompletionRequest: {
+    type: 'object',
+    description: 'The OpenAI chat completions request. Fields not listed are passed through to the model.',
+    properties: {
+      model: { type: 'string', description: 'A model id from GET /v1/inference/models.' },
+      messages: { type: 'array', items: ref('ChatMessage') },
+      stream: { type: 'boolean', description: 'Server-sent events, ending with `data: [DONE]`.' },
+      stream_options: { type: 'object', properties: { include_usage: { type: 'boolean', description: 'Send a final chunk with `usage` (including `cost`).' } } },
+      max_tokens: { type: 'integer' },
+      temperature: { type: 'number' },
+      top_p: { type: 'number' },
+      stop: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
+      tools: { type: 'array', items: { type: 'object', additionalProperties: true } },
+      tool_choice: { oneOf: [{ type: 'string' }, { type: 'object', additionalProperties: true }] },
+      response_format: { type: 'object', additionalProperties: true },
+      reasoning_effort: { type: 'string', description: "One of the model's `reasoning_efforts`." },
+    },
+    required: ['model', 'messages'],
+  },
+  InferenceUsageCounts: {
+    type: 'object',
+    properties: {
+      prompt_tokens: { type: 'integer' },
+      completion_tokens: { type: 'integer' },
+      total_tokens: { type: 'integer' },
+      prompt_tokens_details: { type: 'object', properties: { cached_tokens: { type: 'integer' } } },
+      completion_tokens_details: { type: 'object', properties: { reasoning_tokens: { type: 'integer' } } },
+      cost: { type: 'number', description: 'What this request costs, in USD, at the listed price.' },
+    },
+  },
+  ChatCompletion: {
+    type: 'object',
+    properties: {
+      id: { type: 'string' },
+      object: { type: 'string', enum: ['chat.completion'] },
+      created: { type: 'integer' },
+      model: { type: 'string' },
+      choices: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            index: { type: 'integer' },
+            message: { type: 'object', properties: { role: { type: 'string' }, content: { type: ['string', 'null'] }, reasoning_content: { type: ['string', 'null'] }, tool_calls: { type: 'array', items: { type: 'object', additionalProperties: true } } } },
+            finish_reason: { type: ['string', 'null'] },
+          },
+        },
+      },
+      usage: ref('InferenceUsageCounts'),
+    },
+    required: ['id', 'object', 'model', 'choices'],
+  },
+  InferenceUsageTotals: {
+    type: 'object',
+    properties: {
+      requests: { type: 'integer' }, input_tokens: { type: 'number' }, cached_input_tokens: { type: 'number' },
+      output_tokens: { type: 'number' }, cost_usd: { type: 'number' },
+    },
+    required: ['requests', 'input_tokens', 'cached_input_tokens', 'output_tokens', 'cost_usd'],
+  },
+  InferenceUsage: {
+    type: 'object',
+    properties: {
+      hours: { type: 'integer' }, days: { type: 'integer' },
+      bucket: { type: 'string', enum: ['hour', 'day'], description: 'Hourly up to 48 h, daily beyond.' },
+      totals: ref('InferenceUsageTotals'),
+      models: { type: 'array', items: { allOf: [ref('InferenceUsageTotals'), { type: 'object', properties: { model: { type: 'string' } }, required: ['model'] }] } },
+      series: { type: 'array', items: { allOf: [ref('InferenceUsageTotals'), { type: 'object', properties: { start: { type: 'string', format: 'date-time' } }, required: ['start'] }] } },
+    },
+    required: ['hours', 'bucket', 'totals', 'models', 'series'],
+  },
+  InferenceError: {
+    type: 'object',
+    description: 'OpenAI error shape.',
+    properties: {
+      error: {
+        type: 'object',
+        properties: { message: { type: 'string' }, type: { type: 'string' }, code: { oneOf: [{ type: 'integer' }, { type: 'string' }] } },
+        required: ['message'],
+      },
+    },
+    required: ['error'],
+  },
   Worker: {
     type: 'object',
     description: "A Worker: a folder under the org's storage prefix that cells created with `worker: <name>` boot from.",
@@ -62,9 +188,21 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: {
       name: { type: 'string' }, script_name: { type: 'string' }, version: { type: 'string' },
       cells: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, state: { type: 'string' } } } },
-      restart_required: { type: 'boolean', description: 'celld 0.3.0 loads a deployment at startup: stop/start each cell. 0.4.0 adopts the pointer in place.' },
+      restart_required: { type: 'boolean', description: 'Always false on celld 0.6: running cells adopt the new pointer in place within 30 s (CELLD_DEPLOY_POLL_S) — in-flight requests finish on the old version.' },
     },
     required: ['name', 'script_name', 'version', 'cells', 'restart_required'],
+  },
+  WorkerStorageCredentials: {
+    type: 'object',
+    description: 'An S3 credential for one worker\'s folder, for stock celld tooling: `celld deploy . --bucket <bucket> --endpoint <endpoint> --region <region>` with AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY set. Also `celld r2 …`, `celld cell list`, `celld cell gc --dry-run`.',
+    properties: {
+      worker: { type: 'string' },
+      access_key_id: { type: 'string' }, secret_access_key: { type: 'string' },
+      region: { type: 'string' }, endpoint: { type: 'string' },
+      bucket: { type: 'string', description: 's3://<worker> — the worker is the bucket.' },
+      expires_at: { type: 'string', format: 'date-time', description: 'Stateless and short-lived; it also dies with the API key that minted it.' },
+    },
+    required: ['worker', 'access_key_id', 'secret_access_key', 'region', 'endpoint', 'bucket', 'expires_at'],
   },
   ExposedPort: {
     type: 'object',
@@ -183,11 +321,67 @@ export const COMPONENTS: Record<string, JSON> = {
       createdAt: { type: 'string' },
       startedAt: { type: ['string', 'null'] },
       stoppedAt: { type: ['string', 'null'] },
+      memory_saved: { type: ['boolean', 'null'], description: 'Whether the latest stop saved memory. true=the next start resumes memory and processes, false=the stop saved only the disk and the next start cold-boots it (every process is gone), null=unknown (the sandbox has not stopped since it last ran, or its host does not report it).' },
       deletedAt: { type: ['string', 'null'] },
       autoResume: { type: 'boolean', description: 'Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. Set at create (auto_resume) or with PATCH.' },
       volume_mounts: { type: 'array', items: ref('VolumeMount'), description: 'Present when Volumes are enabled for the org.' },
+      root_disk: { oneOf: [ref('RootDisk'), { type: 'null' }], description: "The sandbox's root disk when it boots from a volume (root_volume); null otherwise. warning is non-null when the disk is not being saved." },
+      scratch_disk: { oneOf: [ref('ScratchDisk'), { type: 'null' }], description: "The sandbox's scratch disk (created with scratch_gb): a local disk at /scratch that is never saved or replicated; null when it has none." },
+      work_disk: { oneOf: [ref('WorkDisk'), { type: 'null' }], description: "The sandbox's exclusive (single-writer) work volume, usually at /work; null when it has none. Shaped like root_disk without its size fields. warning is non-null when it is not being saved." },
     },
     required: ['id', 'name', 'state', 'cpu', 'ramMb', 'diskGb', 'createdAt'],
+  },
+  RootDisk: {
+    type: 'object',
+    description: 'Whether a sandbox that boots from a volume is saving its disk.',
+    properties: {
+      volume_id: { type: 'string' },
+      mount_id: { type: 'string' },
+      state: { type: 'string', description: 'The root mount state as-is (mounted, unflushed, parked, pending, pulling, ...).' },
+      saved_at: { type: ['string', 'null'], description: 'When the disk was last saved (last commit), ISO 8601.' },
+      unsaved_bytes: { type: 'integer', description: 'Bytes changed since the last save; 0 when the only change is the filesystem bookkeeping every idle disk carries (8 KiB or less: its superblocks).' },
+      warning: { oneOf: [ref('RootDiskWarning'), { type: 'null' }], description: 'Non-null when the disk is not being saved, or has not finished saving.' },
+      unsaved_age_s: { type: ['integer', 'null'], description: 'Seconds since the oldest change that is not saved yet; 0 when everything is saved, null when the host does not report it. Present only where the enforced save limit (RPO) is on for the org.' },
+      backpressure: { type: 'boolean', description: 'The host is slowing the disk\'s writes until a save lands (the unsaved changes passed the RPO limit). Present only where the RPO is on for the org.' },
+    },
+    required: ['volume_id', 'mount_id', 'state', 'saved_at', 'unsaved_bytes', 'warning'],
+  },
+  ScratchDisk: {
+    type: 'object',
+    description: 'A never-saved, never-replicated local disk at /scratch for rebuildable data: caches, package stores, node_modules, build output, Docker and dev databases. Lost when its host is lost or it is evicted; the sandbox rebuilds it.',
+    properties: {
+      size_gb: { type: 'integer', description: 'Its size in GiB (the most it can hold).' },
+      allocated_bytes: { type: 'integer', description: 'What it is billed on: the bytes it holds on its host, rounded up to a whole GiB, refreshed at most every 15 minutes unless it moves by 10% or more.' },
+      host_id: { type: ['string', 'null'], description: 'The host that holds it. A start prefers this host; a start elsewhere begins with an empty disk.' },
+      state: { type: 'string', description: 'pending, present or evicted. pending: not yet reported by its host; present: on its host; evicted: gone (stopped 7 days, host disk pressure, or a start elsewhere), the next start makes a new empty one.' },
+      expires_at: { type: ['string', 'null'], description: 'When a stopped sandbox\'s disk is evicted (7 days after the stop), ISO 8601; null while it runs.' },
+    },
+    required: ['size_gb', 'allocated_bytes', 'host_id', 'state', 'expires_at'],
+  },
+  WorkDisk: {
+    type: 'object',
+    description: 'Whether a sandbox\'s exclusive work volume is saving (its single-writer data volume).',
+    properties: {
+      volume_id: { type: 'string' },
+      mount_id: { type: 'string' },
+      path: { type: 'string', description: 'Where it is mounted in the sandbox (usually /work).' },
+      state: { type: 'string', description: 'The mount state as-is (mounted, unflushed, parked, pending, ...).' },
+      saved_at: { type: ['string', 'null'], description: 'When it was last saved (last commit), ISO 8601.' },
+      unsaved_bytes: { type: 'integer', description: 'Bytes changed since the last save; 0 when the only change is the filesystem bookkeeping every idle disk carries (8 KiB or less: its superblocks).' },
+      warning: { oneOf: [ref('RootDiskWarning'), { type: 'null' }], description: 'Non-null when it is not being saved, or has not finished saving.' },
+      unsaved_age_s: { type: ['integer', 'null'], description: 'Seconds since the oldest change that is not saved yet; 0 when everything is saved, null when the host does not report it. Present only where the RPO is on for the org.' },
+      backpressure: { type: 'boolean', description: 'The host is slowing its writes until a save lands. Present only where the RPO is on for the org.' },
+    },
+    required: ['volume_id', 'mount_id', 'path', 'state', 'saved_at', 'unsaved_bytes', 'warning'],
+  },
+  RootDiskWarning: {
+    type: 'object',
+    properties: {
+      code: { type: 'string', description: "Machine-readable: the host error's leading token (e.g. tree_too_large), commit_failed, unflushed, or unsaved_age (changes older than the RPO limit are not saved yet)." },
+      message: { type: 'string', description: 'A sentence for humans that leads with the consequence and says how to recover.' },
+      detail: { type: ['string', 'null'], description: 'The raw error the host reported.' },
+    },
+    required: ['code', 'message', 'detail'],
   },
   SandboxCreated: {
     type: 'object',
@@ -368,6 +562,9 @@ export const COMPONENTS: Record<string, JSON> = {
       share: { type: 'string', enum: ['node', 'private'], description: 'The share mode the attach asked for ("private" when it named none).' },
       share_effective: { type: 'string', enum: ['node', 'private'], description: 'The share mode the mount actually runs.' },
       share_fallback_reason: { type: ['string', 'null'], description: 'Why a "node" request runs private (flag_off, draining, root, not_drive, host_too_old, guest_lacks_nodefs, not_implemented, replica_elsewhere, replica_closing, replica_host_full); null otherwise.' },
+      stale: { type: 'boolean', description: 'The volume\'s head holds a commit after the one this mount shows that the mount did not write: it does not see that change until a pull. A commit from a stale private mount is merged. Always false for node-shared, pinned and ended mounts.' },
+      durability: { type: 'string', enum: ['commit', 'node', 'peer'], description: 'When a write through the mount is safe from the loss of its host. "commit" (every mount today): once a commit carrying it is stored, not when fsync returns.' },
+      exclusive: { type: 'boolean', description: 'The volume\'s one writer (create option exclusive): no other mount of the volume exists while this one does, and its commits only move the head forward.' },
       created_at: { type: 'string' },
     },
     required: ['id', 'sandbox_id', 'volume_id', 'mount_path', 'read_only', 'state'],
@@ -384,7 +581,9 @@ export const COMPONENTS: Record<string, JSON> = {
       read_only: { type: 'boolean', default: false },
       subdir: { type: 'string', description: 'Mount only this directory of the volume; created if missing. "/" or empty = the whole volume.' },
       ref: { type: 'string', description: 'Read-only mounts only: a tag or commit id to serve instead of the head. The mount stays at that commit across stop, start and resume.' },
-      share: { type: 'string', enum: ['node', 'private'], default: 'private', description: 'Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request, and the mount runs "private" (its own disk, today\'s behaviour) whenever node share cannot serve it — see share_effective.' },
+      exclusive: { type: 'boolean', default: false, description: 'Preview, off unless enabled for the organization, and only with root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session\'s writes; a fork of the sandbox mounts a copy of it. Read/write, the whole volume (no subdir, no ref), share "private" only. Map form only.' },
+      delete_with_sandbox: { type: 'boolean', default: false, description: 'With exclusive only: the volume belongs to this sandbox and is deleted when the sandbox is.' },
+      share: { type: 'string', enum: ['node', 'private'], default: 'private', description: 'Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.' }, share_fallback: { type: 'string', enum: ['refuse', 'private'], description: 'What a "node" request does when node share cannot serve it: "refuse" answers 409 share_unavailable (with the reason) and mounts nothing; "private" mounts a private copy and says why in share_fallback_reason. Default: "refuse" when the volume is node-shared anywhere now, otherwise "private"; always "private" while node share is switched off or draining.' },
     },
     required: ['volume'],
   },
@@ -597,8 +796,10 @@ const CreateRequest: JSON = {
     pool: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,31}$', description: "Host pool to place on, e.g. 'fast'. Omitted or 'general' = the general fleet only; a dedicated pool is never used for a create that does not name it, and must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool." },
     pool_fallback: { type: 'string', enum: ['any', 'none'], default: 'any', description: "When `pool` has no room: 'any' places on the general fleet, 'none' fails with the no-capacity 503. Only valid with `pool`." },
     cpu: { type: 'integer', minimum: 1, maximum: 16 },
-    ram_mb: { type: 'integer', minimum: 128, maximum: 32768 },
-    disk_gb: { type: 'integer', minimum: 1, maximum: 100 },
+    ram_mb: { type: 'integer', minimum: 128, maximum: 65536, description: 'At most 32768, or up to 65536 (within your plan) when the root disk is a volume (root_volume).' },
+    disk_gb: { type: 'integer', minimum: 1, maximum: 1000, description: 'At most 100, or up to 1000 (within your plan) when the root disk is a volume (root_volume).' },
+    scratch_gb: { type: 'integer', minimum: 0, maximum: 400, description: 'A scratch disk of this many GiB at /scratch: never saved or replicated, for caches, package stores, node_modules, build output, Docker and dev databases. Only with root_volume, and only where scratch disks are enabled for the organization. Billed by the bytes it holds. 0 or omitted: none.' },
+    scratch_from: { type: 'string', description: 'A sandbox of this organization whose scratch disk this one starts as a copy of, when it is placed on the same host (preferred); empty otherwise. Needs scratch_gb.' },
     gpus: { type: 'integer', minimum: 0, maximum: 8 },
     env: { type: 'object', additionalProperties: { type: 'string' } },
     ssh_keys: { type: 'array', items: { type: 'string' } },
@@ -645,6 +846,7 @@ const CreateRequest: JSON = {
 
 // ── request bodies, keyed "METHOD path" ──
 export const REQUEST_BODIES: Record<string, JSON> = {
+  'POST /v1/inference/chat/completions': ref('ChatCompletionRequest'),
   'POST /v1/workers/{name}/versions': {
     type: 'object',
     description: 'multipart/form-data: the built module and the manifest celld needs. The server computes version and module digests.',
@@ -656,6 +858,9 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   },
   'POST /v1/workers/{name}/activate': {
     type: 'object', properties: { version: { type: 'string', description: '16 hex, from POST …/versions' } }, required: ['version'],
+  },
+  'POST /v1/workers/{name}/storage-credentials': {
+    type: 'object', properties: { ttl_seconds: { type: 'integer', minimum: 60, maximum: 43200, description: 'Default 3600.' } },
   },
   'POST /v1/sandboxes': CreateRequest,
   'POST /v1/templates/{id}/prepare': {
@@ -709,7 +914,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/sandboxes/{id}/volumes/{mount}': {
     type: 'object',
     description: '{mount} is the URL-encoded absolute mount path (e.g. %2Fdata).',
-    properties: { volume: { type: 'string' }, read_only: { type: 'boolean' }, subdir: { type: 'string' }, ref: { type: 'string', description: 'Read-only mounts only: a tag or commit id to serve instead of the head.' }, mount_path: { type: 'string', description: 'The mount path, when {mount} is not one.' }, share: { type: 'string', enum: ['node', 'private'], default: 'private', description: 'Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request, and the mount runs "private" (its own disk, today\'s behaviour) whenever node share cannot serve it — see share_effective.' } },
+    properties: { volume: { type: 'string' }, read_only: { type: 'boolean' }, subdir: { type: 'string' }, ref: { type: 'string', description: 'Read-only mounts only: a tag or commit id to serve instead of the head.' }, mount_path: { type: 'string', description: 'The mount path, when {mount} is not one.' }, share: { type: 'string', enum: ['node', 'private'], default: 'private', description: 'Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.' }, share_fallback: { type: 'string', enum: ['refuse', 'private'], description: 'What a "node" request does when node share cannot serve it: "refuse" answers 409 share_unavailable (with the reason) and mounts nothing; "private" mounts a private copy and says why in share_fallback_reason. Default: "refuse" when the volume is node-shared anywhere now, otherwise "private"; always "private" while node share is switched off or draining.' } },
     required: ['volume'],
   },
   'POST /v1/sandboxes/{id}/volumes/{mount}/commit': { type: 'object', properties: { wait: { type: 'boolean', default: true } } },
@@ -926,10 +1131,25 @@ export const RESPONSE_MEDIA_TYPES: Record<string, Record<string, string>> = {
 
 // ── responses: "METHOD path" -> { status -> schema } ──
 export const RESPONSES: Record<string, Record<string, JSON>> = {
+  'POST /v1/inference/chat/completions': {
+    '200': ref('ChatCompletion'),
+    '400': ref('InferenceError'),
+    '402': ref('InferenceError'),
+    '403': ref('InferenceError'),
+    '429': ref('InferenceError'),
+    '503': ref('InferenceError'),
+  },
+  'GET /v1/inference/models': { '200': { type: 'object', properties: { object: { type: 'string', enum: ['list'] }, data: { type: 'array', items: ref('InferenceModel') } }, required: ['object', 'data'] } },
+  'GET /v1/inference/usage': { '200': ref('InferenceUsage') },
   'GET /v1/workers': { '200': { type: 'object', properties: { workers: { type: 'array', items: ref('Worker') } }, required: ['workers'] } },
   'GET /v1/workers/{name}': { '200': ref('Worker') },
+  'DELETE /v1/workers/{name}': {
+    '200': { type: 'object', properties: { name: { type: 'string' }, deleted_objects: { type: 'integer' } }, required: ['name', 'deleted_objects'] },
+    '409': { type: 'object', description: 'code worker_has_cells: delete its cells first.' },
+  },
   'POST /v1/workers/{name}/versions': { '201': ref('WorkerVersion') },
   'POST /v1/workers/{name}/activate': { '200': ref('WorkerActivation') },
+  'POST /v1/workers/{name}/storage-credentials': { '201': ref('WorkerStorageCredentials') },
   'POST /v1/sandboxes': { '201': ref('SandboxCreated') },
   'GET /v1/sandboxes/{id}': { '200': ref('SandboxState') },
   'POST /v1/sandboxes/{id}/clone': { '201': ref('SandboxCloneResult') },
@@ -1175,7 +1395,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       properties: {
         max_volumes: { type: ['integer', 'null'], description: 'null = unlimited.' }, max_bytes_per_volume: { type: 'integer' }, commits_per_minute: { type: 'integer' },
         max_stored_bytes: { type: ['integer', 'null'], description: 'Organization budget for stored volume bytes, history and pending uploads included. null = unlimited.' },
-        max_mounts_per_sandbox: { type: 'integer' }, subdir_max_bytes: { type: 'integer' }, used_volumes: { type: 'integer' },
+        max_mounts_per_sandbox: { type: 'integer', description: 'Private mounts per sandbox (each is a disk in the VM). Mounts with share "node" do not count.' }, max_total_mounts_per_sandbox: { type: 'integer', description: 'Mounts per sandbox of any share.' }, node_share: { type: 'boolean', description: 'True when a share "node" mount can run node-shared for this organization (node share on and not draining). False: such a mount runs private and counts toward max_mounts_per_sandbox.' }, subdir_max_bytes: { type: 'integer' }, used_volumes: { type: 'integer' },
       },
       required: ['max_volumes', 'max_bytes_per_volume', 'used_volumes'],
     },
@@ -1186,6 +1406,41 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'DELETE /v1/volumes/{v}': { '204': { type: 'null' }, '404': ref('ApiError'), '409': ref('ApiError') },
   'POST /v1/volumes/{v}/heartbeat': { '204': { type: 'null' } },
   'GET /v1/volumes/{v}/mounts': { '200': { type: 'object', properties: { mounts: { type: 'array', items: ref('VolumeMount') } }, required: ['mounts'] } },
+  'GET /v1/volumes/{v}/health': {
+    '200': {
+      type: 'object',
+      description: 'Why a volume is stuck: its gateway lock, open intents, merge queue, mounts and fast-acked blocks, with a verdict. Read-only.',
+      properties: {
+        volume_id: { type: 'string' },
+        status: { type: 'string', enum: ['ok', 'degraded', 'stuck'] },
+        reason: { type: ['string', 'null'], description: 'The code of the worst reason; null when ok.' },
+        reasons: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              code: { type: 'string', description: 'gateway_lock_held, upload_intent_stale, write_intent_stale, commit_intent_stale, merge_queue_stalled, merge_backing_off, merge_job_parked, mount_stuck_pending, mount_stuck_pulling, mount_stuck_unmounting, mount_unflushed, mount_lost, mount_failed, mount_stale, fast_ack_blocks_stuck, fast_ack_lost, gateway_unhealthy, gateway_probe_failed' },
+              severity: { type: 'string', enum: ['stuck', 'degraded', 'notice'] },
+              message: { type: 'string' },
+              since: { type: ['string', 'null'], format: 'date-time' },
+              age_seconds: { type: ['integer', 'null'] },
+              ref: { type: 'object', additionalProperties: true },
+            },
+            required: ['code', 'severity', 'message', 'since', 'age_seconds'],
+          },
+        },
+        checked_at: { type: 'string', format: 'date-time' },
+        head: { type: 'object', additionalProperties: true },
+        gateway: { type: 'object', additionalProperties: true, description: 'host_id, healthy, probe (ok|skipped|unsupported|unreachable), lock {source (gateway|inferred), held, holder, waiters}.' },
+        intents: { type: 'object', additionalProperties: true },
+        merge_queue: { type: 'object', additionalProperties: true },
+        mounts: { type: 'object', additionalProperties: true },
+        pending_blocks: { type: 'object', additionalProperties: true },
+      },
+      required: ['volume_id', 'status', 'reason', 'reasons', 'checked_at', 'head', 'gateway', 'intents', 'merge_queue', 'mounts', 'pending_blocks'],
+    },
+    '404': ref('ApiError'),
+  },
   'POST /v1/volumes/{v}/commit': { '200': { type: 'object', properties: { commit_id: { type: 'string', description: 'The head commit that holds every commit below: wait on it.' }, head_commit_id: { type: 'string' }, commits: { type: 'array', items: { type: 'object', properties: { mount_id: { type: 'string' }, sandbox_id: { type: 'string' }, commit_id: { type: 'string' }, outcome: { type: 'string' } } } } }, required: ['commit_id', 'head_commit_id', 'commits'] } },
   'GET /v1/volumes/{v}/wait': { '200': { type: 'object', properties: { commit_id: { type: 'string' }, head_commit_id: { type: ['string', 'null'] }, applied: { type: 'boolean' }, mounts: { type: 'array', items: { type: 'object', properties: { mount_id: { type: 'string' }, sandbox_id: { type: 'string' }, mounted_commit_id: { type: ['string', 'null'] }, applied: { type: 'boolean' } } } } }, required: ['commit_id', 'applied', 'mounts'] }, '408': ref('ApiError') },
   'GET /v1/volumes/{v}/mounts/{mount}/wait': { '200': { type: 'object', properties: { commit_id: { type: 'string' }, head_commit_id: { type: ['string', 'null'] }, applied: { type: 'boolean' }, mounts: { type: 'array', items: { type: 'object', properties: { mount_id: { type: 'string' }, sandbox_id: { type: 'string' }, mounted_commit_id: { type: ['string', 'null'] }, applied: { type: 'boolean' } } } } }, required: ['commit_id', 'applied', 'mounts'] }, '408': ref('ApiError') },
@@ -1299,6 +1554,7 @@ const q = (name: string, type = 'string', required = false, extra: JSON = {}): J
   ({ name, in: 'query', required, schema: { type, ...extra } });
 
 export const QUERY_PARAMS: Record<string, JSON[]> = {
+  'GET /v1/inference/usage': [q('hours', 'integer', false, { minimum: 1, maximum: 2160, description: 'Window in hours (default 720 = 30 days).' })],
   'POST /v1/sandboxes': [
     q('wait_for_state'), q('wait_timeout_ms', 'integer'),
   ],
@@ -1336,6 +1592,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/volumes': [q('limit', 'integer'), q('before'), q('include_temporary', 'boolean'), q('include_legacy', 'boolean')],
   'DELETE /v1/volumes/{v}': [q('missing_ok', 'boolean')],
   'GET /v1/volumes/{v}/commits': [q('limit', 'integer'), q('before'), q('include_side', 'boolean')],
+  'GET /v1/volumes/{v}/health': [q('probe', 'boolean')],
   'GET /v1/volumes/{v}/wait': [q('commit'), q('timeout', 'number')],
   'GET /v1/volumes/{v}/mounts/{mount}/wait': [q('commit'), q('timeout', 'number')],
   'GET /v1/volumes/{v}/files': [q('path'), q('recursive', 'boolean'), q('limit', 'integer'), q('cursor'), q('at')],
@@ -1350,4 +1607,12 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
 export const HEADER_PARAMS: Record<string, JSON[]> = {
   'GET /v1/volumes/{v}/files/content': [{ name: 'Range', in: 'header', required: false, schema: { type: 'string' } }],
   'PUT /v1/volumes/{v}/files/content': [{ name: 'If-Match', in: 'header', required: false, schema: { type: 'string' }, description: 'Write only while the file is at this version (the ETag a read returned, or * for any existing file); otherwise 412 and nothing is written.' }],
+};
+
+// Operations served by a wildcard handler (`router.all('/*')`), which the live
+// route table cannot name. Keyed by the wildcard's OpenAPI path; an entry is
+// emitted only while that wildcard route is live, so it degrades like the
+// maps above.
+export const WILDCARD_OPERATIONS: Record<string, string[]> = {
+  '/v1/inference/{path}': ['POST /v1/inference/chat/completions'],
 };

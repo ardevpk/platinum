@@ -12,7 +12,7 @@ import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx, classifyBootstrapToken } from './auth';
-import { requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
+import { pathToResource, requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
 import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
 import { drainWaiters, wakeLocal } from './commandWake';
 import { installPeerWake } from './peerWake';
@@ -33,15 +33,17 @@ import {
   oauthProviderOpenIdConfigMetadata,
 } from '@better-auth/oauth-provider';
 import {
+  OAUTH_EXCLUDED_SCOPE_RESOURCES,
   OAUTH_RESOURCE_SCOPES,
   oauthAgentAuthMetadata,
+  oauthConsentRequest,
   renderOAuthConsentHtml,
   renderOAuthLoginHtml,
 } from './oauth';
 import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
 import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
-import { startVolumeLoops } from './vol/gc';
+import { startVolumeLoops, stopBlockSweep } from './vol/gc';
 import { sandboxRegionRouter } from './crossRegionProxy';
 import { terminalPreflight } from './terminalPreflight';
 import { OVERFLOW_CLOSE_CODE, TerminalUpstream } from './terminalUpstream';
@@ -52,11 +54,14 @@ import { templatesRoute } from './api/templates';
 import { adminRoute } from './api/admin';
 import { promotionsAdminRoute } from './api/promotionsAdmin';
 import { tierAdminRoute } from './api/tierAdmin';
+import { PTXP_ADMIN_PATH, ptxpAdminRoute } from './api/ptxpAdmin';
+import { PTXP_LINK_PATH, ptxpAgentLinkCheck, ptxpAgentLinkRoute } from './api/ptxpAgentLink';
 import { paymentsAdminRoute } from './api/paymentsAdmin';
 import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { providersRoute } from './api/providers';
 import { secretsRoute } from './api/secrets';
-import { inferenceRoute } from './api/inference';
+import { inferenceRoute, refreshBoxModels } from './api/inference';
+import { adminInferenceRoute } from './api/adminInference';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { daytonaCompatRoute } from './compat/daytona/router';
@@ -91,7 +96,9 @@ import { MAX_REQUEST_BODY_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { startStorageReclaimLoop } from './storageReclaim';
-import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady } from './config';
+import { startInferenceWarmer } from './inferenceWarm';
+import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled } from './config';
+import { startAuthInvalidationPoller, startAuthInvalidationRetention } from './authInvalidation';
 import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
 import { startBoundarySentinel, sentinelReport } from './billingCutover';
@@ -101,6 +108,7 @@ import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
 import { startMemoryWatch, registerInFlightProbe, memorySnapshot, previousPeak, peakPersistenceFailed, readHeap } from './memoryWatch';
 import { startCacheNodeStaleWatch } from './cacheNodeStaleWatch';
+import { startResidentialRefill } from './residentialRefill';
 import { startCellPairingWatch } from './cellPairingWatch';
 import { listRuntimes } from './runtimes';
 import { listRegions } from './regions';
@@ -121,6 +129,7 @@ import {
 } from './sandboxProxy';
 import { tlsAsk } from './tlsAsk';
 import { workersRoute } from './api/workers';
+import { handleWorkerStorage, WORKER_STORAGE_PATH, workerStorageServeOptions } from './api/workerStorage';
 import { startTcpIngress, stopTcpIngress } from './tcpIngress';
 import { fleetModulesBundle } from './guestKernelVersion';
 
@@ -156,6 +165,8 @@ const app = new Hono<{ Variables: Variables }>();
 const REQLOG_SKIP = /^\/(health|metrics)$|^\/internal\/hosts\/[^/]+\/(heartbeat|commands\/poll)$/;
 app.use('*', async (c: any, next: any) => {
   const started = performance.now();
+  // Request arrival, for the inference hot-path phase timings (api/inference.ts).
+  c.set('reqStart', started);
   try {
     await next();
   } finally {
@@ -746,10 +757,13 @@ echo "[install] edge-proxy active on :80 (loopback HTTP \$(curl -sS -o /dev/null
   const migrateStage = migrateKeyB64 ? `# ── Host↔host migration SSH key (cold-migration / drain over rsync) ───────────
 # ONE shared cluster keypair is the whole-fleet migration identity. The private
 # half (below, base64) is root's OUTBOUND rsync id; its public half goes in root
-# authorized_keys behind a forced command that permits ONLY \`rsync --server\`
-# (restrict blocks pty/forwarding) so a leaked key can rsync sandbox bytes but
-# never get a shell. Mirrors infra/scripts/host-install.sh's block.
-stage "6b/10 host↔host migration SSH key (root rsync identity + rsync-only authorized_keys)"
+# authorized_keys behind a CONFINED forced command (apply-migrate-rsync-guard.sh,
+# the one source of truth) that permits ONLY the \`rsync --version\` probe and a
+# receiver-side \`rsync --server … . <dir under the data root>\`. restrict blocks
+# pty/forwarding; the guard stops the old "first token is rsync → exec it"
+# behaviour from accepting \`rsync --server … . /etc\` (arbitrary root read/write
+# on a peer over the shared key). Mirrors infra/scripts/host-install.sh's block.
+stage "6b/10 host↔host migration SSH key (root rsync identity + confined rsync-only authorized_keys)"
 install -d -m 0700 -o root -g root /root/.ssh
 MIG_KEY=\$(printf %s '${migrateKeyB64}' | base64 -d 2>/dev/null || true)
 if [ -n "\$MIG_KEY" ]; then
@@ -758,12 +772,9 @@ if [ -n "\$MIG_KEY" ]; then
   chmod 0600 /root/.ssh/id_ed25519; chown root:root /root/.ssh/id_ed25519
   MIG_PUB=\$(ssh-keygen -y -f /root/.ssh/id_ed25519 2>/dev/null | awk '{print \$1" "\$2}')
   if [ -n "\$MIG_PUB" ]; then
-    touch /root/.ssh/authorized_keys
-    grep -vF 'pt-host-migrate' /root/.ssh/authorized_keys > /root/.ssh/ak.tmp || true
-    printf 'command="if [ \\\\"\${SSH_ORIGINAL_COMMAND%%%% *}\\\\" = rsync ]; then exec \$SSH_ORIGINAL_COMMAND; else echo pt-host-migrate: rsync only; exit 1; fi",restrict %s pt-host-migrate\\n' "\$MIG_PUB" >> /root/.ssh/ak.tmp
-    mv /root/.ssh/ak.tmp /root/.ssh/authorized_keys
-    chmod 0600 /root/.ssh/authorized_keys; chown root:root /root/.ssh/authorized_keys
-    echo "[install] migration key installed (id_ed25519 + rsync-only authorized_keys entry)"
+    bash "$INSTALL_DIR/infra/scripts/apply-migrate-rsync-guard.sh" "\$MIG_PUB" \\
+      && echo "[install] migration key installed (id_ed25519 + confined rsync-only authorized_keys entry)" \\
+      || echo "[install] WARN migration key written but the rsync guard failed to install — inbound migration rsync may be refused"
   else
     echo "[install] WARN could not derive public key from migration key — inbound migration rsync will fail"
   fi
@@ -1373,29 +1384,27 @@ app.post('/oauth/login', async (c) => {
 
 app.get('/oauth/consent', async (c) => {
   const params = new URL(c.req.url).searchParams;
-  const oauthQuery = params.toString();
-  const clientId = params.get('client_id') ?? '';
-  if (!clientId || !params.has('sig')) {
+  // The page shows the exact host the code is sent to (oauth.ts:
+  // describeOAuthRedirect), read from the provider-signed redirect_uri.
+  const request = oauthConsentRequest(params);
+  if (!request) {
     return c.html(renderOAuthConsentHtml({
-      clientId, clientName: 'Unknown client', oauthQuery: '', scopes: [],
+      clientId: params.get('client_id') ?? '', clientName: 'Unknown client', oauthQuery: '', scopes: [],
       error: 'Invalid or expired authorization request.',
     }), 400);
   }
   try {
     const client = await (betterAuth.api as any).getOAuthClientPublic({
       headers: c.req.raw.headers,
-      query: { client_id: clientId },
+      query: { client_id: request.clientId },
     });
-    const scopes = (params.get('scope') ?? '').split(/\s+/).filter(Boolean);
     return c.html(renderOAuthConsentHtml({
-      clientId,
-      clientName: client?.client_name ?? client?.name ?? clientId,
-      oauthQuery,
-      scopes,
+      ...request,
+      clientName: client?.client_name ?? client?.name ?? request.clientId,
     }), 200, { 'cache-control': 'no-store' });
   } catch {
     return c.html(renderOAuthConsentHtml({
-      clientId, clientName: clientId, oauthQuery, scopes: [],
+      ...request, clientName: request.clientId, scopes: [],
       error: 'Sign in again to review this authorization request.',
     }), 401, { 'cache-control': 'no-store' });
   }
@@ -1629,6 +1638,19 @@ app.get('/v1/apps/github/callback', handleGithubCallback);
 // endpoints above. Abuse-bounded by its own per-IP token bucket in the route.
 app.route('/v1/contact', contactRoute);
 
+// PTXP agent links — the check is PUBLIC (the web gate holds only the link,
+// verified by its HMAC and the org's PTXP flag), so it sits before the /v1/*
+// authMiddleware. Minting a link is authenticated (mounted below).
+app.post(`${PTXP_LINK_PATH}/check`, ptxpAgentLinkCheck);
+
+// Worker storage — an S3 endpoint over one worker's folder, so stock `celld
+// deploy` (and `celld r2`, `celld cell list`) work against Platinum. PUBLIC in
+// the sense the Stripe webhook is: registered BEFORE the bearer middleware,
+// because the caller is celld and authenticates with SigV4 against a
+// credential minted by POST /v1/workers/:name/storage-credentials. See
+// src/workerStorage.ts.
+app.all(`${WORKER_STORAGE_PATH}/*`, (c: any) => handleWorkerStorage(c.req.raw));
+
 app.use('/v1/*', authMiddleware);
 
 // Audit safety net — must sit BETWEEN authMiddleware (needs c.get('auth'))
@@ -1684,8 +1706,12 @@ app.use('/v1/*', async (c: any, next: any) => {
   // Process I/O on a sandbox the caller owns (stdin, resize, signal) draws from its
   // OWN org budget, not this one: 99.3% of prod's refusals over a week were stdin
   // keystrokes competing with creates for the same 20 tokens. See writeLimit.ts.
+  //
+  // Inference requests are exempt too: each is a priced, metered model call
+  // behind the spend gate, and one agent fleet sends far more than 20/s.
   if (auth && auth.role !== 'admin' && (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE')
-    && !(method === 'PUT' && VOL_UPLOAD_BLOCK_RE.test(c.req.path))) {
+    && !(method === 'PUT' && VOL_UPLOAD_BLOCK_RE.test(c.req.path))
+    && !c.req.path.startsWith('/v1/inference/')) {
     const d = orgWriteDecision(auth.orgId, method, c.req.path);
     if (!d.ok) {
       await brakeShed('ratelimit');
@@ -1768,7 +1794,7 @@ app.use('/v1/*', async (c: any, next: any) => {
 // (billing/org/admin/audit/key-management) require full access.
 app.use('/v1/*', async (c: any, next: any) => {
   const auth = c.get('auth') as AuthCtx | undefined;
-  if (!auth || auth.role === 'admin' || !Array.isArray(auth.scopes) || auth.scopes.includes('*')) return next();
+  if (!auth || auth.role === 'admin' || !Array.isArray(auth.scopes)) return next();
   // A host key's scopes are the literal ['host:*'], which no /v1 resource maps
   // to. Its allowlist is hostConfinement (above): a /v1 route that reached
   // this point with a host credential is one confinement admitted — today only
@@ -1778,6 +1804,20 @@ app.use('/v1/*', async (c: any, next: any) => {
   if (auth.role === 'host') return next();
   const method = c.req.method;
   const path = new URL(c.req.url).pathname;
+  // '*' is full access and fast-paths here, so every legacy key (default
+  // ['*']) and cookie session is unaffected. ONE exception: an OAuth-issued
+  // '*' is full account access the user consented to EXCEPT for the resources
+  // OAuth refuses to grant at all (OAUTH_EXCLUDED_SCOPE_RESOURCES: secrets,
+  // inference). Those fall through to the per-resource grading below — where
+  // scopeAllows is handed the exclusion list and denies the '*'. An anonymous,
+  // dynamically registered OAuth client that phished consent to a bare '*'
+  // must not thereby obtain secrets:use (irreversible credential disclosure)
+  // or inference spend. Non-OAuth '*' and account-level routes (resource null)
+  // still fast-path, so there is no behaviour change for them.
+  if (auth.scopes.includes('*')) {
+    const starRes = auth.oauth ? pathToResource(path) : null;
+    if (!(starRes && (OAUTH_EXCLUDED_SCOPE_RESOURCES as readonly string[]).includes(starRes))) return next();
+  }
   // Refuse a path this gate and Hono's router could read differently, BEFORE
   // grading it. The two read different strings (raw pathname here, percent-
   // decoded `getPath` there), so `/v1/sandboxes/sbx_A/%73ecrets` reaches the
@@ -1794,7 +1834,10 @@ app.use('/v1/*', async (c: any, next: any) => {
   }
   if (method === 'GET' && (path === '/v1/auth/me' || path === '/v1/auth/whoami')) return next();
   const { resource, action } = requiredScope(method, path);
-  if (resource && scopeAllows(auth.scopes, resource, action)) {
+  // Only an OAuth '*' reaches here on an excluded resource (carved out of the
+  // fast-path above); the exclusion list makes scopeAllows deny it.
+  const starExcept = auth.oauth ? OAUTH_EXCLUDED_SCOPE_RESOURCES : undefined;
+  if (resource && scopeAllows(auth.scopes, resource, action, starExcept)) {
     // Object-level confinement for `sandbox:<id>` keys. scopeAllows above only
     // answered "may this key touch the sandboxes route group"; this answers "may
     // it touch THIS sandbox", which needs the row. Anything addressing a
@@ -1902,8 +1945,10 @@ app.route('/v1/secrets', secretsRoute);
 app.use('/v1/apps', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/v1/apps/*', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.route('/v1/apps', appsRoute);
-app.use('/v1/inference', (c: any, next: any) => cfgBool(K.INFERENCE_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
-app.use('/v1/inference/*', (c: any, next: any) => cfgBool(K.INFERENCE_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+// Inference: the global flag or the org's `inference` override (config.ts inferenceEnabled).
+const inferenceGate = (c: any, next: any) => inferenceEnabled((c.get('auth') as AuthCtx).orgId) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404);
+app.use('/v1/inference', inferenceGate);
+app.use('/v1/inference/*', inferenceGate);
 app.route('/v1/inference', inferenceRoute);
 app.route('/v1/webhooks', webhooksRoute);
 app.route('/v1/billing', billingRoute);  // prepaid credits + Stripe checkout + usage roll-up
@@ -2150,7 +2195,7 @@ app.get('/metrics', async (c) => {
             -- the alert reported 2.
             AND started_at IS NOT NULL
             AND started_at < NOW() - INTERVAL '10 minutes'
-          GROUP BY host_id, org_id HAVING count(*) = 1
+          GROUP BY host_id, org_id, worker HAVING count(*) = 1
        ) unpaired) AS cells_unpaired,
       (SELECT count(*)::int FROM ${hcT} WHERE status = 'pending') AS commands_pending,
       (SELECT count(*)::int FROM ${hcT} WHERE status = 'in_progress') AS commands_in_progress,
@@ -2817,8 +2862,11 @@ app.route('/internal/hosts', hostsRoute);
 app.route('/internal/cache-nodes', cacheNodesInternalRoute);
 app.route('/internal/admin', adminRoute);
 app.route('/internal/admin', providersRoute);
+app.route('/internal/admin', adminInferenceRoute);
 app.route('/internal/admin/promotions', promotionsAdminRoute);
 app.route('/internal/admin/tiers', tierAdminRoute);
+app.route(PTXP_ADMIN_PATH, ptxpAdminRoute);
+app.route(PTXP_LINK_PATH, ptxpAgentLinkRoute);
 // Payments + operator-issued refunds. Mounted at the same prefix as adminRoute
 // (Hono falls through to the next router when the first does not match), so the
 // org-scoped levers here read as /internal/admin/orgs/:id/… alongside the
@@ -2867,6 +2915,15 @@ const hiddenApiPrefixes = (): string[] => [
   // Volumes: per-org gated at runtime; the spec hides the namespace unless the
   // switch and the v1 implementation are on globally.
   ...(cfgBool(K.VOLUMES_ENABLED) && cfgBool(K.VOL_V1_ENABLED) ? [] : ['/v1/volumes']),
+  // PTXP-only operations (flags.ptxp_enabled; per org at runtime, where they
+  // answer 404): out of the public spec, the docs and the SDKs unless PTXP is
+  // on for everyone.
+  ...(cfgBool(K.PTXP) ? [] : ['/v1/sandboxes/{id}/layout']),
+  // The PTXP internal-beta switch (api/ptxpAdmin.ts): an operator surface that
+  // names PTXP, so never in the public spec, whatever the flag says.
+  PTXP_ADMIN_PATH,
+  // PTXP agent links (api/ptxpAgentLink.ts): private beta, never in the public spec.
+  '/v1/ptxp',
   // marketing contact-form intake — a website implementation detail, not a
   // platform API; keep it out of the spec + generated SDKs permanently.
   '/v1/contact',
@@ -3000,7 +3057,16 @@ initSnapshotSig();
 // in sync.
 if (import.meta.main) await loadConfig();
 startConfigRefresh();
+// A key revoked or a member removed on ANOTHER control-plane process (the other
+// blue-green colour, the other region) leaves this process's auth cache within
+// about a second rather than at its 30 s TTL. Runs on every process, leader or
+// not: every process has its own cache. authInvalidation.ts.
+if (import.meta.main) startAuthInvalidationPoller();
 startRequestMeter();
+// Keeps a warm TLS connection to each inference upstream (inferenceWarm.ts).
+if (import.meta.main) startInferenceWarmer();
+// Fills the GPU box's model list so the first GET /v1/inference/models has it.
+if (import.meta.main) void refreshBoxModels();
 // THE SHADOW BACKLOG SAMPLER, DELIBERATELY OUTSIDE THE LEADER BLOCK.
 //
 // It feeds the ceiling that decides whether shadow capture adds a statement to
@@ -3029,6 +3095,8 @@ globalLeader.runAsLeader(() => {
   // database, so their retry loop runs where they are writable.
   startWebhookRetryLoop();
 });
+// auth_invalidations is global and append-only; the home-region leader prunes it.
+startAuthInvalidationRetention(() => globalLeader.isLeader());
 // The post-cutover sentinel. Leader-only, same 60s cadence as the sampler, and
 // it issues NO queries at all until billing.compact_read_from is set.
 //
@@ -3114,6 +3182,9 @@ startSpendLimitRefresher(() => false, dbControl);
 // fall through to object storage) and therefore tells nobody, which is how a
 // node stays down for days. See cacheNodeStaleWatch.ts.
 startCacheNodeStaleWatch(() => globalLeader.isLeader());
+// Leader-only: keeps the residential proxy sub-user of this deployment topped up
+// from the provider account pool, and pages when it cannot. See residentialRefill.ts.
+startResidentialRefill(() => globalLeader.isLeader());
 // Volume GC, retention and reapers: region-local data, one CP per region.
 startVolumeLoops(() => regionLeader.isLeader());
 // A cell with no peer is on BUCKET acks — ~90 ms per durable write, surviving
@@ -3605,6 +3676,11 @@ const server = Bun.serve({
   },
 });
 
+// Worker storage on its own listener, for bodies past the cap above (see
+// workerStorageServeOptions). The DNS-only PT_WORKER_STORAGE_URL site proxies here.
+const workerStoragePort = parseInt(process.env.PT_WORKER_STORAGE_PORT ?? '0') || 0;
+const workerStorageServer = workerStoragePort ? Bun.serve({ port: workerStoragePort, ...workerStorageServeOptions(app) }) : null;
+
 // Generate + write the OpenAPI spec once at boot (i.e. on every deploy), so
 // GET /openapi.json serves a static, always-fresh file instead of computing it
 // per request. All routes are registered by this point.
@@ -3760,10 +3836,15 @@ async function gracefulShutdown(signal: string) {
   // established keep-alive socket — which the gate above now serves rather
   // than rejecting.
   try { (server as any).stop?.(); } catch {}
+  try { workerStorageServer?.stop(); } catch {}
   // Same for raw TCP exposures: the new colour already holds every port.
   try { stopTcpIngress(); } catch {}
   shuttingDown = true;
   drainDeadline = Date.now() + DRAIN_TIMEOUT_MS;
+  // The block sweep stops at its next progress check, alongside the drain:
+  // it saves what it finished and lets its lease go, so the next control
+  // plane resumes it at once instead of after the lease and an hour's retry.
+  const sweepStopped = stopBlockSweep().catch(() => false);
   // Release held-open command polls immediately, or the swap sits behind up to
   // MAX_POLL_WAIT_MS of long-polling requests per host. Agents fall back to their own
   // poll interval for the few seconds the drain takes.
@@ -3801,6 +3882,7 @@ async function gracefulShutdown(signal: string) {
   // Flush buffered error events before the pool/process goes away, same reason
   // as the audit flush above — don't drop the tail on a blue-green swap.
   try { await flushSentry(); } catch {}
+  await sweepStopped;
   // Hand off leadership before closing the pool so a standby CP takes over the
   // singleton loops in ~one renew tick instead of waiting out the lease TTL.
   try { await releaseLeadership(); } catch {}

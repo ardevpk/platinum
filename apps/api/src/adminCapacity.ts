@@ -2,6 +2,7 @@ type Host = {
   cpu_total: number; cpu_allocated: number;
   ram_total_mb: number; ram_allocated_mb: number;
   placement_healthy: boolean;
+  pool?: string | null;
 };
 
 /** CPU/RAM allowance only. Template, disk, runtime and request-specific gates
@@ -12,9 +13,11 @@ type Host = {
 // a burst. Advisory: it only changes the recommendation, and 0 (the default,
 // placement.warm_spare_hosts) leaves it exactly as before. Nothing here buys or
 // provisions a server.
-export function allocationHeadroom(hosts: Host[], ramRatio: number, cpuRatio: number, ramMb: number, cpu: number, warmSpares = 0) {
+// `ramRatio` is one number for the whole fleet, or per host (a dedicated pool can
+// carry its own, overcommit.ram_alloc_ratio_by_pool → scheduler.ramAllocRatioFor).
+export function allocationHeadroom<H extends Host>(hosts: H[], ramRatio: number | ((h: H) => number), cpuRatio: number, ramMb: number, cpu: number, warmSpares = 0) {
   const inventory = hosts.map(h => {
-    const ram_limit_mb = h.ram_total_mb * ramRatio;
+    const ram_limit_mb = h.ram_total_mb * (typeof ramRatio === 'function' ? ramRatio(h) : ramRatio);
     const cpu_limit = h.cpu_total * cpuRatio;
     const slots = (ram: number, cores: number) => ramMb > 0 && cpu > 0
       ? Math.max(0, Math.min(Math.floor(ram / ramMb), Math.floor(cores / cpu))) : 0;
@@ -44,11 +47,21 @@ export function allocationHeadroom(hosts: Host[], ramRatio: number, cpuRatio: nu
   return { hosts: inventory.map(({ total_slots, ...h }) => h), headroom, recommendation, warm_spares: { want: warmSpares, have: spares } };
 }
 
-/** Input is newest-first, over-fetched by one. A bounded list is not a total. */
-export function rejectionSummary(rows: { created_at: string | Date }[], now = Date.now(), limit = 50) {
+/** Input is newest-first, over-fetched by one. A bounded list is not a total.
+ *
+ * `last_5_min_opted_out` counts the refusals whose caller pinned a dedicated
+ * pool with pool_fallback 'none': that pool was full and the caller declined
+ * the general fleet. It is not a fleet shortage. VULCAN (Kortix's CI runners)
+ * does this on purpose, asking `fast` for 4 vCPU first and retrying 2 vCPU on
+ * general ~0.3 s later, which put hundreds of these a day under the same
+ * amber banner as a real outage. */
+export function rejectionSummary(
+  rows: { created_at: string | Date; pool_fallback?: string | null }[], now = Date.now(), limit = 50,
+) {
   const recent = rows.filter(r => now - new Date(r.created_at).getTime() < 5 * 60_000);
   return {
     last_hour: Math.min(rows.length, limit), last_hour_exact: rows.length <= limit,
     last_5_min: Math.min(recent.length, limit), last_5_min_exact: recent.length <= limit,
+    last_5_min_opted_out: recent.slice(0, limit).filter(r => r.pool_fallback === 'none').length,
   };
 }

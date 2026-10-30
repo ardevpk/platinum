@@ -31,7 +31,7 @@
 // progress is kept so the next run resumes where this one stopped.
 
 import { createHash } from 'node:crypto';
-import { appendFile, mkdtemp, open, rm, writeFile, type FileHandle } from 'node:fs/promises';
+import { appendFile, mkdtemp, open, readdir, rm, stat, writeFile, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ObjKind } from './s3';
@@ -58,7 +58,11 @@ export type SweepVolume = {
    */
   chunked?: boolean;
 };
-export type SweepRoot = { imageKey: string; indexKey: string; commitId?: string; imageSha?: string; indexSha?: string };
+export type SweepRoot = {
+  imageKey: string; indexKey: string; commitId?: string; imageSha?: string; indexSha?: string;
+  /** The commit's index has not landed (ptxp-v2 P1): no index.bin is not a missing root. */
+  indexPending?: boolean;
+};
 /** A parsed commit root: its image's map segments and its index pages. */
 export type ParsedRoot = { segments: Array<string | null | undefined>; pages: string[] };
 
@@ -133,6 +137,13 @@ export type SweepOpts = {
   alive?: () => void;
   /** Start no further pass after this (epoch ms); what finished is kept and the next call resumes. */
   deadline?: number;
+  /**
+   * Start no further pass this long after the walk: the walk is redone by
+   * every call, so a slice counted from the call's start spent most of itself
+   * on the walk and did one pass (16 of 256 shards) per walk (prod 2026-10-30).
+   * Takes precedence over `deadline`.
+   */
+  sliceMs?: number;
   /** Where the pass spill files go (default: the OS temp dir). */
   tmpDir?: string;
 };
@@ -158,6 +169,14 @@ export type SweepOutcome = SweepCounters & {
 
 export const DEFAULT_SHARDS = 256;
 export const DEFAULT_SHARDS_PER_PASS = 16;
+/**
+ * A run's progress is resumed this long after it started. A big org's run is
+ * many calls of ORG_SLICE_MS (gc.ts) across runs a deploy may cut short, and
+ * it must not start over before it can finish. The resumed clock only makes
+ * it more careful: a candidate must be older than the trash window before
+ * that clock, and a trash object a full window older than it.
+ */
+export const DEFAULT_RESUME_MS = 72 * 3_600_000;
 const DEFAULT_MAP_CACHE_SHAS = 524_288;
 const KINDS: ObjKind[] = ['blocks', 'maps', 'idx'];
 const CHUNK_KINDS: ObjKind[] = ['recipes', 'packs'];
@@ -246,6 +265,25 @@ class Pool {
 }
 
 const SHA = 32;
+
+// The two 32-byte shas at a[ai..] and b[bi..], compared bytewise (<0, 0, >0).
+// Buffer#compare with offsets validates each of its four integer arguments,
+// and on the prod CP's Bun (1.4.2, linux-x64) that validation goes through a
+// software fmod: 27% of the control plane's CPU sat in it while a sweep ran
+// (perf, 2026-10-30), with the event loop pegged at 100% and every create,
+// resume and API call queued behind it. Bun 1.4.2 there: 2M offset compares
+// 468 ms, this loop 21 ms.
+function cmpSha(a: Uint8Array, ai: number, b: Uint8Array, bi: number): number {
+  for (let k = 0; k < SHA; k++) {
+    const d = a[ai + k]! - b[bi + k]!;
+    if (d !== 0) return d;
+  }
+  return 0;
+}
+
+// The run index packed under a sort key (see sortedUnique). Not `key % RUN_SHAS`:
+// a double modulo is the same software fmod (2M of them 101 ms vs 8 ms).
+const keyIndex = (key: number) => key - Math.floor(key / RUN_SHAS) * RUN_SHAS;
 const NO_PACKS = Buffer.alloc(0);
 /** Shas one volume dedups in memory before writing a sorted run to disk. */
 const RUN_SHAS = 65_536;
@@ -284,14 +322,14 @@ function sortedUnique(ws: Workspace, n: number): Uint32Array {
     const hi = Math.floor(keys[j]! / RUN_SHAS);
     let e = j + 1;
     while (e < n && Math.floor(keys[e]! / RUN_SHAS) === hi) e++;
-    if (e - j === 1) out[m++] = keys[j]! % RUN_SHAS;
+    if (e - j === 1) out[m++] = keyIndex(keys[j]!);
     else {
       const g: number[] = [];
-      for (let k = j; k < e; k++) g.push(keys[k]! % RUN_SHAS);
-      g.sort((a, b) => buf.compare(buf, b * SHA, b * SHA + SHA, a * SHA, a * SHA + SHA));
+      for (let k = j; k < e; k++) g.push(keyIndex(keys[k]!));
+      g.sort((a, b) => cmpSha(buf, a * SHA, buf, b * SHA));
       out[m++] = g[0]!;
       for (let k = 1; k < g.length; k++) {
-        if (buf.compare(buf, g[k - 1]! * SHA, g[k - 1]! * SHA + SHA, g[k]! * SHA, g[k]! * SHA + SHA) !== 0) out[m++] = g[k]!;
+        if (cmpSha(buf, g[k]! * SHA, buf, g[k - 1]! * SHA) !== 0) out[m++] = g[k]!;
       }
     }
     j = e;
@@ -409,7 +447,7 @@ class ShaRun {
     try {
       for (const [i, x] of inputs.entries()) readers.push(await Reader.open(x.path, x.start, x.end, this.ws.buf.subarray(i * size, (i + 1) * size)));
       const heap: Reader[] = [];
-      const less = (a: Reader, b: Reader) => a.buf.compare(b.buf, b.pos, b.pos + SHA, a.pos, a.pos + SHA) < 0;
+      const less = (a: Reader, b: Reader) => cmpSha(a.buf, a.pos, b.buf, b.pos) < 0;
       const up = (i: number) => {
         while (i > 0) {
           const p = (i - 1) >> 1;
@@ -434,7 +472,7 @@ class ShaRun {
       let have = false;
       while (heap.length) {
         const r = heap[0]!;
-        if (!have || r.buf.compare(last, 0, SHA, r.pos, r.pos + SHA) !== 0) {
+        if (!have || cmpSha(r.buf, r.pos, last, 0) !== 0) {
           r.buf.copy(last, 0, r.pos, r.pos + SHA);
           have = true;
           count++;
@@ -549,6 +587,52 @@ const NONE = 0xffffffff;
 const REC = 36;
 const CHUNK = REC * 32_768;
 
+const SPILL_PREFIX = 'pt-vol-sweep-';
+
+/** True when `pid` names a live process (EPERM: alive, just not ours). */
+function pidAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; }
+  catch (e) { return (e as NodeJS.ErrnoException)?.code === 'EPERM'; }
+}
+
+/**
+ * Remove the spills of sweeps that are no longer running.
+ *
+ * A spill holds one 36-byte record per reachable sha, gigabytes at production
+ * size, and it is removed only by close() in the sweep's finally. The sweep runs
+ * inside the API process, and every blue-green swap stops the outgoing colour:
+ * a swap, an OOM kill or a SIGKILL after TimeoutStopSec mid-sweep never reaches
+ * that finally. 2026-10-27: three such spills (1.2, 2.5 and 3.2 GB) filled 7 GB of
+ * pt-cp's 17 GB root disk, the upload spool fell under its 1 GiB floor, and every
+ * file upload answered 503 disk-short.
+ *
+ * A spill is named for the pid that owns it, so a dead owner is certain. A spill
+ * from before the pid was in the name is removed only when it is older than this
+ * process, which a sweep this process is running cannot be.
+ */
+export async function reapDeadSpills(base: string, self: number = process.pid, bootMs: number = Date.now() - process.uptime() * 1000): Promise<string[]> {
+  let names: string[];
+  try { names = await readdir(base); } catch { return []; }
+  const reaped: string[] = [];
+  for (const name of names) {
+    if (!name.startsWith(SPILL_PREFIX)) continue;
+    const m = /^(\d+)-/.exec(name.slice(SPILL_PREFIX.length));
+    const path = join(base, name);
+    let dead: boolean;
+    if (m) {
+      const pid = Number(m[1]);
+      dead = pid !== self && !pidAlive(pid);
+    } else {
+      const st = await stat(path).catch(() => null);
+      dead = !!st && st.isDirectory() && st.mtimeMs < bootMs;
+    }
+    if (!dead) continue;
+    await rm(path, { recursive: true, force: true }).then(() => reaped.push(name), () => {});
+  }
+  if (reaped.length) console.warn(`[vol-sweep] removed ${reaped.length} spill(s) left by sweeps that died mid-run: ${reaped.join(', ')}`);
+  return reaped;
+}
+
 class Spill {
   private cur: Buffer[] = [];
   private off: number[] = [];
@@ -559,7 +643,9 @@ class Spill {
   private spare: Buffer[] = [];
   private constructor(readonly dir: string, private pending: Pool, private meter: Meter) {}
   static async open(passes: number, pending: Pool, meter: Meter, base?: string): Promise<Spill> {
-    const s = new Spill(await mkdtemp(join(base ?? tmpdir(), 'pt-vol-sweep-')), pending, meter);
+    const root = base ?? tmpdir();
+    await reapDeadSpills(root);
+    const s = new Spill(await mkdtemp(join(root, `${SPILL_PREFIX}${process.pid}-`)), pending, meter);
     // Every pass has a buffer open at once: they share SPILL_OPEN_BYTES.
     s.size = Math.max(REC * 256, Math.min(CHUNK, Math.floor(SPILL_OPEN_BYTES / passes / REC) * REC));
     for (let p = 0; p < passes; p++) {
@@ -641,7 +727,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   let resumed = false;
   if (!opts.dryRun) {
     const p = await io.loadProgress();
-    if (p && p.shards === nShards && opts.now - p.now < (opts.resumeMs ?? 20 * 3_600_000) && p.now <= opts.now) {
+    if (p && p.shards === nShards && opts.now - p.now < (opts.resumeMs ?? DEFAULT_RESUME_MS) && p.now <= opts.now) {
       now = p.now;
       counters = { ...zero(), ...p.counters };
       for (const i of p.done) done.add(i);
@@ -649,11 +735,16 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
       resumed = true;
     }
   }
+  // Saved after each shard, in order. Each snapshot holds every shard done so
+  // far with exactly their bill, so a save that fails is made good by the
+  // next one; it must not stop the next ones (a rejected chain skipped every
+  // later save, and a run that finished shards left `done` as it started).
   let saving: Promise<void> = Promise.resolve();
+  let unsaved: unknown = null;
   const save = () => {
     if (opts.dryRun) return saving;
     const snap: SweepProgress = { now, shards: nShards, done: [...done].sort((a, b) => a - b), bill: Object.fromEntries(bill), counters: { ...counters } };
-    saving = saving.then(() => io.saveProgress(snap));
+    saving = saving.then(() => io.saveProgress(snap)).then(() => { unsaved = null; }, (e) => { unsaved = e; });
     return saving;
   };
   if (!resumed && !opts.dryRun) await save();
@@ -736,6 +827,8 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
     const walkRoots = async (v: SweepVolume, roots: SweepRoot[], into: ShaRun): Promise<void> => {
       const seenMaps = new Set<string>();
       const walk = async (r: SweepRoot) => {
+        // A big volume's walk is minutes of reads: progress, root by root.
+        alive();
         rootReads++;
         const root = await io.readRoot(r);
         if (!root) throw new SweepAbort(`commit root missing: ${r.imageKey}`);
@@ -860,9 +953,10 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
     if (!resumed) counters.deletedMissing = missing.n;
     await spill.seal();
     peakReachBytes = meter.peak;
+    const stopAt = opts.sliceMs !== undefined ? Date.now() + opts.sliceMs : opts.deadline;
 
     for (let pi = 0; pi < passes.length; pi++) {
-      if (pi > 0 && opts.deadline !== undefined && Date.now() > opts.deadline) break;
+      if (pi > 0 && stopAt !== undefined && Date.now() > stopAt) break;
       alive();
       const pass = passes[pi]!;
       // This pass's slice of the live set. Value: the volume billed for the
@@ -911,7 +1005,8 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
           let page: Array<{ key: string; kind: ObjKind; sha: string; mtimeMs: number }> = [];
           for await (const o of io.listObjects(kind, shard)) {
             const sha = o.key.slice(o.key.lastIndexOf('/') + 1);
-            counters.listed++;
+            // A listing with few candidates drains rarely: progress, a page at a time.
+            if (++counters.listed % 1000 === 0) alive();
             sizes.set(sha, o.size);
             if (!candidate(o, sha) || opts.dryRun) continue;
             page.push({ key: o.key, kind, sha, mtimeMs: o.mtimeMs });
@@ -966,6 +1061,9 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
     await spill.close().catch(() => {});
   }
   await saving;
+  // A last snapshot that did not land leaves an earlier one, as consistent:
+  // the next call redoes the shards it lacks.
+  if (unsaved) console.warn(`[vol-gc] sweep progress not saved: ${(unsaved as any)?.message ?? unsaved}`);
   return { ...counters, bill: done.size === nShards ? bill : null, complete: done.size === nShards, resumed, now, peakLive, peakMapCache: cache.peak, peakReachBytes, mapReads, recipeReads, rootReads, reachHits };
 }
 

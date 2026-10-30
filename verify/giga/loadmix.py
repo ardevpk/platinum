@@ -30,7 +30,7 @@ import threading
 import time
 
 import loadkit as lk
-from core import Fail
+from core import Fail, StateLoss
 
 TPL = os.environ.get("GIGA_LOAD_TEMPLATE", "pt-base")
 SHAPE = (1, 1024, 10)
@@ -97,18 +97,32 @@ def on_all_hosts(ctx, cmd, timeout=120):
     return out
 
 
-def refs_acked(ctx, sid, timeout=90):
-    """'ok' once the CP's row carries snapshot refs for the latest stop (what prod's evictor
-    requires), 'unacked' after timeout. Without a CP shell (no DB access), 'ok' as before."""
+def refs_acked(ctx, sids, timeout=90):
+    """Require fresh CP refs for every SID in a batch, with one read per poll.
+
+    Return 'unacked' at the deadline or 'unavailable' without CP access. Both
+    timestamps must exist; then accept the current capture identity or the
+    CP's legacy upload-after-stop fallback. Completion/reconciliation may
+    restamp stopped_at after the current capture was acknowledged.
+    An uploaded object is not an acknowledgement and unknown proof is never 'ok'.
+    """
     import chaos
     from core import Skip
+    sids = tuple(dict.fromkeys(sids))
+    if not sids:
+        return "unacked"
+    ids = ", ".join(f"'{sid}'" for sid in sids)
+    query = (f"SELECT count(*) = {len(sids)} FROM sandboxes WHERE id IN ({ids}) "
+             "AND snap_refs_uploaded_at IS NOT NULL AND stopped_at IS NOT NULL "
+             "AND ((snap_refs_capture_token IS NOT NULL AND snap_refs_capture_token <> '' "
+             "AND snap_refs_capture_token = snap_capture_token) "
+             "OR snap_refs_uploaded_at >= stopped_at)")
     end = time.time() + timeout
     while True:
         try:
-            rows = chaos.db(ctx, "SELECT (snap_refs_uploaded_at IS NOT NULL AND stopped_at IS NOT NULL "
-                                 f"AND snap_refs_uploaded_at >= stopped_at) FROM sandboxes WHERE id = '{sid}'")
+            rows = chaos.db(ctx, query)
         except Skip:
-            return "ok"
+            return "unavailable"
         if rows and rows[0][0] == "t":
             return "ok"
         if time.time() >= end:
@@ -262,7 +276,7 @@ class Pool:
         out = ((b2.get("result") or b2) if isinstance(b2, dict) else {})
         ttfc_ms = (time.time() - t0) * 1000
         box = Box(sid, org)
-        if c2 != 200 or str(out.get("stdout", "")).strip() != tok:
+        if c2 != 200 or out.get("stdout") != tok + "\n" or out.get("exit_code") != 0:
             self._drop(box, why="bad first exec")
             return ({"op": "create", "code": c2, "shed": _shed(c2), "ok": False, "create_ms": round(create_ms, 1),
                      **({} if _shed(c2) else {"error": f"first exec {c2} rc={out.get('exit_code')}"})}, None)
@@ -296,6 +310,8 @@ class Pool:
 
     def _drop(self, box, why=""):
         t0 = time.time()
+        with self.lock:
+            box.state = "deleting"      # get/checkout stop picking it before the DELETE is sent
         code, _, _ = box.org.req("DELETE", f"/v1/sandboxes/{box.sid}", timeout=90)
         with self.lock:
             if box.running_since:
@@ -445,9 +461,9 @@ class Pool:
             if st == "ok":
                 # The upload line is not publication: the host still has to POST the refs to the
                 # CP, and that can fail (host↔CP cut, chaos f, 2026-10-16: the harness evicted, the
-                # CP had no refs, the next start cold-booted). Prod's evictor asks the CP, which
-                # only offers a stop once snap_refs_uploaded_at >= stopped_at. Do the same.
-                st = refs_acked(self.ctx, box.sid)
+                # CP had no refs, the next start cold-booted). Require the CP's current capture
+                # acknowledgement or its legacy upload-after-stop proof before eviction.
+                st = refs_acked(self.ctx, [box.sid])
             row["publish_ms"] = round((time.time() - t0) * 1000 - stop_ms, 1)
             row["publish"] = st
             if st == "ok":
@@ -484,8 +500,13 @@ def op_get(pool, i, t):
     if not box:
         return {"op": "get", "code": 0, "ok": False, "harness": True, "error": "harness: no box"}
     code, b, _ = box.org.req("GET", f"/v1/sandboxes/{box.sid}", timeout=30, retry_503=False, retry_429=False)
+    if code == 404 and box.state not in ("running", "stopped"):
+        # The pool's own delete (a recreate, retire or close) reached the API while this GET was in
+        # flight. A 404 for a box the pool never started deleting stays a platform failure.
+        return {"op": "get", "code": code, "ok": False, "harness": True,
+                "error": "harness: the pool deleted this box while the GET was in flight"}
     if code != 200:
-        return {"op": "get", "code": code}
+        return {"op": "get", "code": code, "ok": False}
     if not isinstance(b, dict) or b.get("id") != box.sid:
         return {"op": "get", "code": code, "ok": False, "error": f"GET answered another box: {str(b)[:80]}"}
     return {"op": "get", "code": code, "ok": True}
@@ -503,7 +524,7 @@ def op_exec(pool, i, t):
             return {"op": "exec", "code": code, "sid": box.sid,
                     **({} if _shed(code) else {"error": f"exec {code}: {str(b)[:100]}"})}
         out = (b.get("result") or b) if isinstance(b, dict) else {}
-        if str(out.get("stdout", "")).strip() != tok or out.get("exit_code") != 0:
+        if out.get("stdout") != tok + "\n" or out.get("exit_code") != 0:
             return {"op": "exec", "code": code, "ok": False, "error": f"exec answered {str(out.get('stdout'))[:40]!r} rc={out.get('exit_code')}"}
         return {"op": "exec", "code": 200, "ok": True}
     finally:
@@ -549,19 +570,20 @@ def op_start(pool, i, t):
         out = (b2.get("result") or b2) if isinstance(b2, dict) else {}
         with pool.lock:
             box.state, box.kind, box.running_since = "running", None, time.time()
-        if c2 != 200 or str(out.get("stdout", "")).strip() != "up":
-            return {"op": name, "code": c2, "ok": False, "error": f"first exec after start {c2}"}
+        if c2 != 200 or out.get("stdout") != "up\n" or out.get("exit_code") != 0:
+            return {"op": name, "code": c2, "ok": False, "error": f"first exec after start {c2} rc={out.get('exit_code')}"}
         p0 = time.time()
         row = {"op": name, "code": 200, "ok": True, "sid": box.sid}
         if box.sha:
             try:
                 row["skew_s"] = round(lk.verify_state(box.org, box.sid, box.sha, box.pid, name), 3)
             except Fail as e:
-                row.update(ok=False, error=f"state lost: {e}"[:200])
-                try:                    # re-arm, so later resumes of this box are verified again
-                    box.sha, box.pid = lk.arm_state(box.org, box.sid, pool.arm_mb)
-                except Fail:
-                    pool.retire_later(box, "could not re-arm")
+                row.update(ok=False, error=f"state verification: {e}"[:300], failure_category=e.category)
+                if isinstance(e, StateLoss):
+                    try:  # A proven loss is recorded before replacing its broken oracle.
+                        box.sha, box.pid = lk.arm_state(box.org, box.sid, pool.arm_mb)
+                    except Fail:
+                        pool.retire_later(box, "could not re-arm")
         row["post_ms"] = (time.time() - p0) * 1000
         return row
     finally:
@@ -571,18 +593,21 @@ def op_start(pool, i, t):
 def op_recreate(pool, i, t):
     """A user's create (create → first exec); the pool stays the same size: an idle running
     box is deleted afterwards (outside the measured part)."""
-    row, box = pool.create()
-    p0 = time.time()
-    if box:
-        old = pool.checkout("running")
-        if old and old is not box:
+    old = pool.checkout("running")
+    if not old:
+        return {"op": "create", "code": 0, "ok": False, "harness": True,
+                "error": "harness: no running box to replace"}
+    try:
+        row, box = pool.create()
+        p0 = time.time()
+        if box:
             pool.delete(old)
-        elif old:
-            pool.release(old)
-    row["post_ms"] = row.get("post_ms", 0.0) + (time.time() - p0) * 1000
-    if row.get("ok") and row.get("ttfc_ms") is not None:
-        row["ttfc_only"] = True
-    return row
+        row["post_ms"] = row.get("post_ms", 0.0) + (time.time() - p0) * 1000
+        if row.get("ok") and row.get("ttfc_ms") is not None:
+            row["ttfc_only"] = True
+        return row
+    finally:
+        pool.release(old)
 
 
 OPS = {"get": op_get, "exec": op_exec, "expose": op_expose, "restart": op_start, "recreate": op_recreate}
@@ -601,16 +626,22 @@ def mix_fn(pool, mix=MIX, seed=None):
 
 
 def finish_rows(rows):
-    """Take post-measurement work back out of each row (verify_state, arming, deleting the
-    replaced box), and split harness rows out. Returns (platform_rows, harness_rows)."""
+    """Return measured platform/harness rows without destroying raw worker timings.
+
+    Post-work is excluded from TTFC, but raw_end/raw_ms/raw_service_ms retain its actual
+    cost and completion boundary. Reprocessing a finished row never subtracts it twice.
+    """
     plat, harn = [], []
-    for r in rows:
-        post = float(r.pop("post_ms", 0.0) or 0.0)
+    for base in rows:
+        r = dict(base)
+        post = float(r.get("post_ms", 0.0) or 0.0)
         if post:
-            r["end"] = round(r["end"] - post / 1000.0, 6)
-            r["ms"] = round(r["ms"] - post, 2)
-            r["service_ms"] = round(r["service_ms"] - post, 2)
-            r["post_ms"] = round(post, 1)
+            r.setdefault("raw_end", r["end"])
+            r.setdefault("raw_ms", r["ms"])
+            r.setdefault("raw_service_ms", r["service_ms"])
+            r["end"] = round(r["raw_end"] - post / 1000.0, 6)
+            r["ms"] = round(r["raw_ms"] - post, 2)
+            r["service_ms"] = round(r["raw_service_ms"] - post, 2)
         (harn if r.get("harness") else plat).append(r)
     return plat, harn
 
@@ -629,7 +660,7 @@ def run_mix(ctx, pool, rate_x, duration_s, seed=None, max_inflight=256):
     rows = lk.OpenLoop(rate_x * PROD_OPS_PER_S, duration_s, mix_fn(pool, seed=seed), max_inflight=max_inflight,
                        seed=seed).run()
     plat, harn = finish_rows(rows)
-    s = lk.summarize(plat, warmup_s=min(60, duration_s / 4))
+    s = lk.summarize(plat + harn, warmup_s=min(60, duration_s / 4))
     s["harness_rows"] = len(harn)
     s["harness_share"] = round(len(harn) / max(1, len(rows)), 4)
     s["offered_per_s"] = round(rate_x * PROD_OPS_PER_S, 2)

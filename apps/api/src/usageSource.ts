@@ -55,7 +55,15 @@ import { cfgString, K } from './config';
 export const USAGE_DIVISORS: Readonly<Record<string, number>> = {
   storage: 3600,
   egress_bytes: 1024 * 1024 * 1024,
+  // Bytes through the residential proxy, both directions (residentialProxy.ts).
+  residential_bytes: 1024 * 1024 * 1024,
+  // Worker object-storage bytes a PUT stores, priced per GiB (workerStorage.ts).
+  worker_storage_bytes: 1024 * 1024 * 1024,
   build_seconds: 60,
+  // Named-model inference (inferenceModels.ts): tokens against a per-1M-token price.
+  input_mtok: 1_000_000,
+  cached_input_mtok: 1_000_000,
+  output_mtok: 1_000_000,
 };
 
 /**
@@ -144,7 +152,7 @@ function rawSide(from: SQL, to: SQL | null): SQL {
   const upper = to ? sql` AND ts < ${to}` : sql``;
   return sql`
     SELECT org_id, sandbox_id, user_id, event_type, size_class,
-           quantity::numeric AS quantity, unit_price_micros, ts
+           quantity::numeric AS quantity, unit_price_micros, ts, storage_tier
       FROM billing_events
      WHERE ts >= ${from}${upper}${cut}`;
 }
@@ -154,7 +162,8 @@ function requestSide(from: SQL, to: SQL | null): SQL {
   const upper = to ? sql` AND ts < ${to}` : sql``;
   return sql`
     SELECT org_id, sandbox_id, user_id, 'sandbox.requests' AS event_type,
-           'requests' AS size_class, quantity::numeric AS quantity, unit_price_micros, ts
+           'requests' AS size_class, quantity::numeric AS quantity, unit_price_micros, ts,
+           NULL::text AS storage_tier
       FROM billing_request_watermarks
      WHERE NOT rows_enabled AND ts >= ${from}${upper}`;
 }
@@ -173,7 +182,7 @@ function segmentSide(where: SQL, share: SQL, tsExpr: SQL): SQL {
            q.size_class,
            (q.qty::numeric * (${share})) AS quantity,
            q.price AS unit_price_micros,
-           ${tsExpr} AS ts
+           ${tsExpr} AS ts, NULL::text AS storage_tier
       FROM billing_usage_segments g
       CROSS JOIN LATERAL (VALUES
               ('cpu',     g.cpu_secs,         g.cpu_price_micros),
@@ -323,7 +332,7 @@ export function usageSeries(fromMs: Date | number, toMs: Date | number, step: 'h
            'sandbox.uptime' AS event_type, q.size_class,
            (q.qty::numeric * s.share) AS quantity,
            q.price AS unit_price_micros,
-           s.bucket_start AS ts
+           s.bucket_start AS ts, NULL::text AS storage_tier
       FROM (
         SELECT g.org_id, g.sandbox_id, g.user_id,
                g.cpu_secs, g.ram_gib_secs, g.storage_gib_secs,

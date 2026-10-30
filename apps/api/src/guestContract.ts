@@ -27,10 +27,32 @@
 // guest. The guard test (guestContract.test.ts) fails when the script's bytes
 // change and GUEST_CONTRACT_SCRIPT_SHA256 was not updated alongside: update the
 // digest, and bump the number unless the change cannot affect a guest.
-export const GUEST_CONTRACT = 1;
+//
+// 2 (2026-10-28, #2137): pt-init builds /tmp in the background and waits for it
+// just before invm-agent starts, so the /tmp mkfs no longer sits on the boot path.
+// 3 (2026-10-29): the rootfs keeps the file capabilities its image ships
+// (security.capability: ping's cap_net_raw, newuidmap/newgidmap's
+// cap_setuid/cap_setgid), so a non-root user can ping and map a user namespace.
+export const GUEST_CONTRACT = 3;
 
-/** sha256 of infra/scripts/template-from-docker.sh that GUEST_CONTRACT covers. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = 'cca71aa5ef81cb4026abc124f3e5a8220b93a9df0d127af2fdeb7dc11f4edf7c';
+/** sha256 of infra/scripts/template-from-docker.sh that GUEST_CONTRACT covers.
+ *  Digest-only bump 2026-10-23: the build chroot now gets a synthetic /dev
+ *  instead of a bind of the host's (security hardening). That is entirely
+ *  build-host-side — the final rootfs /dev is empty before and after, and the
+ *  installed package set is unchanged — so nothing new lands in a guest and
+ *  GUEST_CONTRACT does not move.
+ *  Digest-only bump 2026-10-29: --userns (PT_BUILD_USERNS=1) runs that chroot in
+ *  a user and PID namespace through an idmapped bind. Off it is unchanged; on,
+ *  the built rootfs is identical in owner, group, mode and type for every entry
+ *  (measured on Dev against node:22, debian:12 and fedora:40), so
+ *  GUEST_CONTRACT does not move.
+ *  Digest-only bump 2026-10-29: --rootless (PT_BUILD_ROOTLESS=1) exports a
+ *  rootless `podman build`'s image from pt-builder's store. Off every podman
+ *  call is unchanged; on, the built rootfs is identical in owner, group, mode
+ *  and type for every entry (measured on Dev against alpine:3.20, debian:12,
+ *  ubuntu:24.04, node:22 and a multi-stage build), so GUEST_CONTRACT does not
+ *  move. */
+export const GUEST_CONTRACT_SCRIPT_SHA256 = '293ddaf37efba351af19d79c0a3d615123c259a0572a96def529cd4a3ba5d90a';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {

@@ -167,6 +167,8 @@ func initLaunchMode() {
 	m := probeLaunchMode(exec.LookPath, systemctlLoadState)
 	setLaunchMode(m)
 	logLaunchMode(m)
+	logCHPrivDrop()
+	chUIDStartup() // ch_pervm_uid.go: a no-op on a host that never set PT_CH_UID_PER_VM
 }
 
 // logLaunchMode keeps the original ENABLED/DISABLED lines verbatim and adds one
@@ -224,11 +226,31 @@ func refreshLaunchMode() {
 // cpu / ramMb may be 0 — paths that don't carry the spec (recovery, older
 // snapshots) get the slice-level controls only.
 func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
+	return launchCHAs(sandboxID, cpu, ramMb, chArgs, nil)
+}
+
+// launchCHAs is launchCH for a launch that startCH gave its own uid (id, under
+// PT_CH_UID_PER_VM; nil otherwise). chPerVMPrepareLaunch has already handed
+// that uid its jail and inputs.
+func launchCHAs(sandboxID string, cpu, ramMb int, chArgs []string, id *chVMIdentity) *exec.Cmd {
+	// With PT_CH_UID, CH opens its jail as the dedicated user: give it the jail
+	// first (rootfs, stop-snap, sockets, volume nodes, clone symlinks). Re-asserted
+	// every launch, so a jail that came from another host or from S3 with foreign
+	// uid numbers is corrected before CH touches it. A no-op when the flag is unset.
+	if id == nil {
+		chownJailForCH(jailDirFor(sandboxID))
+		// The scratch disk is outside the jail and kept across stops.
+		if err := chScratchForLaunch(sandboxID, chArgs); err != nil {
+			log.Printf("[scratch] %s: hand to the CH user: %v", sandboxID, err)
+		}
+	}
+	// chBinary, or chBinary behind the PT_CH_PRIVDROP setpriv drop (ch_privdrop.go).
+	exe := chExecArgvAs(chArgs, id)
 	if !useSystemdRun() {
 		// This VM is launched with no cgroup caps and will NEVER be re-parented,
 		// so count it: the heartbeat reports how many uncapped VMs this host bears.
 		noteUncappedVM()
-		cmd := exec.Command(chBinary, chArgs...)
+		cmd := exec.Command(exe[0], append(exe[1:], chArgs...)...)
 		// Cloud Hypervisor inherits its environment by default, so leaving Env
 		// nil would make the agent's credentials readable through the guest VMM.
 		cmd.Env = sandboxChildProcessEnv()
@@ -262,7 +284,7 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 	// systemd-run banner for forensics. Names are unique per process so
 	// systemd never tries to reuse one in its deactivation window.
 	unitName := fmt.Sprintf("pt-vm-%s-%d", sandboxID, time.Now().UnixNano())
-	wrap := append(vmScopeArgs(unitName, cpu, ramMb), "--", chBinary)
+	wrap := append(append(vmScopeArgs(unitName, cpu, ramMb), "--"), exe...)
 	args := append(wrap, chArgs...)
 	cmd := exec.Command("systemd-run", args...)
 	cmd.Env = sandboxChildProcessEnv()
@@ -328,14 +350,53 @@ func vmScopeArgs(unitName string, cpu, ramMb int) []string {
 // a non-nil return as fatal (host refuses to go ready → deploy roll aborts), so a
 // launch-breaking property can never serve live traffic.
 func verifyLaunchScopeAccepted() error {
+	// With PT_CH_PRIVDROP=1 every launch execs setpriv in front of the
+	// capability-free CH: prove exactly that runs, with the exact flags, as
+	// `cloud-hypervisor --version`. Proving it with /bin/true is how a CH binary
+	// the dropped exec could not run (file capabilities) passed this check and
+	// then failed every launch.
+	// PT_CH_UID that names no account on this host would silently fall back to a
+	// uid-0 launch (chPrivDropPrefix). Refuse to go ready instead, so the deploy
+	// roll stops rather than ship a host that runs CH as root thinking it does not.
+	if chUIDEnabled() {
+		if _, _, ok := chUIDForDrop(); !ok {
+			return fmt.Errorf("%s=%q but this host has no such user (install it, or unset %s)", chUIDEnv, chUIDValue(), chUIDEnv)
+		}
+	}
+	// PT_CH_UID_PER_VM: the range is free, a per-VM uid can reach the jails, ACLs
+	// work, and the exec below runs as the probe uid with exactly the groups and
+	// flags a VM launch gets (ch_pervm_uid.go).
+	var probe *chVMIdentity
+	if chPerVMEnabled() {
+		if err := chPerVMReadiness(); err != nil {
+			return err
+		}
+		probe = chPerVMIdentityFor(chPerVMProbeUID)
+	}
+	drop := chPrivDropPrefixAs(nil, probe)
+	target := []string{"/bin/true"}
+	if drop != nil {
+		bin, err := capFreeCH()
+		if err != nil {
+			return fmt.Errorf("no capability-free copy of %s for the CH privilege drop: %w", chPrivDropSource, err)
+		}
+		target = []string{bin, "--version"}
+	}
 	if !useSystemdRun() {
-		return nil // dev/fallback launches CH directly (no scope) — nothing to validate
+		if drop == nil {
+			return nil // dev/fallback launches CH directly (no scope) — nothing to validate
+		}
+		if out, err := exec.Command(drop[0], append(drop[1:], target...)...).CombinedOutput(); err != nil {
+			return fmt.Errorf("setpriv rejected the CH privilege drop: %v: %s", err, strings.TrimSpace(string(out)))
+		}
+		return nil
 	}
 	unit := fmt.Sprintf("pt-vm-preflight-%d", time.Now().UnixNano())
 	// A representative 1 vCPU / 512 MiB spec exercises every property NAME/format the
 	// real path uses (incl. the ramMb>0 Memory* branch) — and the names/format are
 	// exactly what systemd validates, independent of the numeric values.
-	args := append(vmScopeArgs(unit, 1, 512), "--", "/bin/true")
+	args := append(vmScopeArgs(unit, 1, 512), "--")
+	args = append(append(args, drop...), target...)
 	out, err := exec.Command("systemd-run", args...).CombinedOutput()
 	msg := strings.TrimSpace(string(out))
 	if err != nil {

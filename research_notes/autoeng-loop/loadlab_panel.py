@@ -8,6 +8,9 @@ holds the page, a server-side proxy to that API, and a mock of the same contract
                       the built-in mock instead (development, render checks)
   LOADLAB_TOKEN_FILE  the bearer token file (default /root/.loadlab-token, mode 600). The token is
                       added server-side on every proxied call; it never reaches the browser or a log.
+  LOADLAB_CAMPAIGN_URL optional read-only campaign API; canonical history stays on LOADLAB_URL.
+  LOADLAB_BASELINE_URL optional read-only native baseline API; when configured it is the default.
+  LOADLAB_BASELINE_TOKEN_FILE its server-side bearer file (default /root/.loadlab-baseline-token).
 
 Safety: the proxy refuses any spec whose target is prod before it is forwarded (the engine refuses
 it again); only /loadlab/api/<path> with a conservative character set is forwarded.
@@ -25,29 +28,43 @@ import urllib.error
 import urllib.request
 
 import panel_labels  # plain names for every internal code (labels.json + check_docs.json)
+import panel_evidence
+import panel_charts
 
 LOADLAB_URL = os.environ.get("LOADLAB_URL", "http://78.232.61.137:8090/v1").rstrip("/")
 TOKEN_FILE = os.environ.get("LOADLAB_TOKEN_FILE", "/root/.loadlab-token")
-MOCK = LOADLAB_URL == "mock"
+CAMPAIGN_URL = os.environ.get("LOADLAB_CAMPAIGN_URL", "").rstrip("/")
+BASELINE_URL = os.environ.get("LOADLAB_BASELINE_URL", "").rstrip("/")
+SOURCES = {"canonical": {"label": "Canonical history", "url": LOADLAB_URL, "read_only": False,
+                          "token_file": TOKEN_FILE}}
+if CAMPAIGN_URL:
+    SOURCES["campaign"] = {"label": "Deep correctness campaign", "url": CAMPAIGN_URL, "read_only": True,
+                           "token_file": os.environ.get("LOADLAB_CAMPAIGN_TOKEN_FILE", "/root/.loadlab-campaign-token")}
+if BASELINE_URL:
+    SOURCES["baseline"] = {"label": "Native baseline", "url": BASELINE_URL, "read_only": True,
+                           "token_file": os.environ.get("LOADLAB_BASELINE_TOKEN_FILE", "/root/.loadlab-baseline-token")}
 MAX_BODY = 64 * 1024
 
 _PATH = re.compile(r"^[A-Za-z0-9_\-./]{1,200}$")
 _QUERY = re.compile(r"^[A-Za-z0-9_\-.=&%:,]{0,400}$")
-_tok = {"mtime": None, "value": ""}
+_tok = {}
 
 
-def _token():
+def _token(path):
     try:
-        st = os.stat(TOKEN_FILE)
+        st = os.stat(path)
     except OSError:
         return ""
-    if _tok["mtime"] != st.st_mtime:
+    identity = (st.st_ino, st.st_mtime_ns, st.st_size)
+    cached = _tok.get(path)
+    if not cached or cached[0] != identity:
         try:
-            with open(TOKEN_FILE) as f:
-                _tok.update(value=f.read().strip(), mtime=st.st_mtime)
+            with open(path) as f:
+                cached = (identity, f.read().strip())
+                _tok[path] = cached
         except OSError:
             return ""
-    return _tok["value"]
+    return cached[1]
 
 
 def is_prod(spec) -> bool:
@@ -61,9 +78,24 @@ def _err(code, msg, **extra):
 
 
 def proxy(method: str, rest: str, query: str, body: bytes | None):
-    """(status, json bytes) for /loadlab/api/<rest>?<query>."""
-    if not _PATH.match(rest or "") or ".." in rest or not _QUERY.match(query or ""):
+    """(status, JSON bytes); sources are fixed server-side, never supplied as URLs by the client."""
+    if not _PATH.fullmatch(rest or "") or ".." in rest or not _QUERY.fullmatch(query or ""):
         return _err(400, "bad path")
+    if rest == "sources" and method == "GET":
+        return 200, json.dumps({
+            "default": "baseline" if BASELINE_URL else ("campaign" if CAMPAIGN_URL else "canonical"),
+            "sources": [{"id": name, "label": s["label"], "read_only": s["read_only"]}
+                        for name, s in SOURCES.items()],
+        }).encode()
+    parts = rest.split("/", 2)
+    if len(parts) != 3 or parts[0] != "source" or parts[1] not in SOURCES:
+        return _err(404, "unknown evidence source")
+    source = SOURCES[parts[1]]
+    rest = parts[2]
+    if source["read_only"] and method != "GET":
+        return _err(403, "evidence source is read-only; use canonical controls to schedule a new test")
+    if source["read_only"] and rest.rstrip("/") == "benchmark/runtime":
+        return _err(403, "read-only evidence sources do not allow live runtime probes")
     if method == "POST":
         if body is not None and len(body) > MAX_BODY:
             return _err(413, "spec too large")
@@ -76,22 +108,31 @@ def proxy(method: str, rest: str, query: str, body: bytes | None):
                 return _err(400, "spec must be an object")
             if is_prod(spec):
                 return _err(400, "prod is never a Load Lab target (synthetic only, never load)")
-    if MOCK:
-        return MOCK_ENGINE.handle(method, rest, query, body)
-    tok = _token()
-    if not tok:
-        return _err(503, "Load Lab token missing on the panel (LOADLAB_TOKEN_FILE)")
-    url = f"{LOADLAB_URL}/{rest}" + (f"?{query}" if query else "")
-    req = urllib.request.Request(url, data=(body or b"{}") if method == "POST" else None, method=method,
-                                 headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json",
-                                          "User-Agent": "benchboard-loadlab/1"})
-    try:
-        with urllib.request.urlopen(req, timeout=15) as r:
-            return r.status, r.read()
-    except urllib.error.HTTPError as e:
-        return e.code, e.read() or json.dumps({"error": f"engine answered {e.code}"}).encode()
-    except Exception as e:  # noqa: BLE001 — never echo the URL/token, only the failure class
-        return _err(502, "Load Lab engine unreachable", detail=type(e).__name__)
+    if source["url"] == "mock":
+        code, payload = MOCK_ENGINE.handle(method, rest, query, body)
+    else:
+        tok = _token(source["token_file"])
+        if not tok:
+            return _err(503, "Load Lab token missing on the panel for the selected evidence source")
+        url = f"{source['url']}/{rest}" + (f"?{query}" if query else "")
+        req = urllib.request.Request(url, data=(body or b"{}") if method == "POST" else None, method=method,
+                                     headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json",
+                                              "User-Agent": "benchboard-loadlab/1"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                code, payload = r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read() or json.dumps({"error": f"engine answered {e.code}"}).encode()
+        except Exception as e:  # noqa: BLE001 — never echo the URL/token
+            return _err(502, "Load Lab engine unreachable", detail=type(e).__name__)
+    if code == 200 and rest == "catalog":
+        try:
+            cat = json.loads(payload)
+            cat["read_only"] = bool(cat.get("read_only") or source["read_only"])
+            payload = json.dumps(cat).encode()
+        except (ValueError, TypeError, AttributeError):
+            return _err(502, "Load Lab catalog is not a valid object")
+    return code, payload
 
 
 # ---------------------------------------------------------------------------------------------
@@ -207,7 +248,7 @@ class _Mock:
                                       "p99_ms": {"exec": int(30 + 300 * cpu ** 3), "start": int(900 + 2500 * cpu ** 3), "create": int(1800 + 3000 * cpu ** 3)},
                                       "shed_s": {"429": round(max(0.0, 0.4 * intensity - 0.3), 2), "503": round(1.5 if hot else 0.0, 2)},
                                       "err_s": round(0.05 if hot and rng.random() < 0.2 else 0.0, 2)},
-                "host": hosts, "cp": {"loop_lag_ms": int(3 + 30 * cpu ** 4), "rss_mb": 600 + int(intensity * 40),
+                "host": hosts, "cp": {"health_ms": int(3 + 30 * cpu ** 4), "rss_mb": 600 + int(intensity * 40),
                                       "db_conns": 10 + int(8 * intensity), "req_s": round(sum(by.values()) * 1.3, 1)},
                 "victims": victims}
 
@@ -253,7 +294,7 @@ class _Mock:
                          "p50_ms": p50, "p99_ms": p99, "max_ms": {o: v * 2 for o, v in p99.items()},
                          "n": {o: 40 * len(pts) // 60 + 1 for o in p50}, "slow": slow},
                 "peaks": {"host_cpu": None if noh else max((h["cpu"] for h in hosts.values()), default=0),
-                          "cp_loop_lag_ms": max((p["cp"]["loop_lag_ms"] for p in pts), default=0),
+                          "cp_health_ms": max((p["cp"]["health_ms"] for p in pts), default=0),
                           "hosts": hosts, "window": "whole run"},
                 "host_access": not noh,
                 "host_note": "no host access: Dev hosts are not reachable from the bench CP (CP-side metrics only)" if noh else None,
@@ -356,11 +397,9 @@ MOCK_ENGINE = _Mock()
 # Google Fonts, system font when it does not load). Same tokens as the bench panel: pure black,
 # hairline borders, neutral series colours; green/amber/red/blue only ever mean ok/warn/fail/running.
 # ---------------------------------------------------------------------------------------------
-HTML = panel_labels.inject(r"""<!doctype html><html lang=en><head><meta charset=utf-8>
+HTML = panel_charts.inject(panel_evidence.inject(panel_labels.inject(r"""<!doctype html><html lang=en><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
-<title>Load Lab</title>
-<link rel=preconnect href="https://fonts.googleapis.com"><link rel=preconnect href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel=stylesheet>
+<title>Benchmaxxer · Loads</title>
 <style>
 :root{color-scheme:dark;--bg:#000;--card:#0a0a0a;--line:#1f1f1f;--ring:#27272a;--fg:#fafafa;--mut:#a1a1aa;--dim:#71717a;--in:#09090b;
  --ok:#22c55e;--bad:#ef4444;--warn:#f59e0b;--run:#3b82f6;--r:8px;
@@ -370,16 +409,15 @@ html,body{background:var(--bg)}
 body{margin:0;color:var(--fg);font:14px/1.5 var(--sans);-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums}
 a{color:var(--fg);text-decoration:none}a:hover{text-decoration:underline}
 header{position:sticky;top:0;z-index:10;background:rgba(0,0,0,.9);border-bottom:1px solid var(--line)}
-.bar{max-width:1440px;margin:0 auto;padding:0 24px;height:52px;display:flex;align-items:center;gap:12px}
+.bar{max-width:1200px;margin:0 auto;padding:0 24px;min-height:52px;display:flex;align-items:center;gap:12px}
 .brand{font-weight:600;font-size:14px}
-.env{font-size:12px;color:var(--mut);border:1px solid var(--line);border-radius:6px;padding:1px 8px;display:inline-flex;align-items:center;gap:6px}
-.upd{margin-left:auto;color:var(--dim);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-nav{max-width:1440px;margin:0 auto;padding:0 16px;display:flex;gap:4px;overflow-x:auto}
+.env{font-size:12px;color:var(--mut);border:1px solid var(--line);border-radius:6px;padding:1px 8px;display:inline-flex;align-items:center;gap:6px}.env:empty{display:none}
+nav{max-width:1200px;margin:0 auto;padding:0 16px;display:flex;gap:4px;align-items:center;flex-wrap:wrap}
 nav a{color:var(--mut);font-size:13px;padding:8px 8px 10px;border-bottom:1px solid transparent;white-space:nowrap}
 nav a:hover{color:var(--fg);text-decoration:none}nav a.on{color:var(--fg);border-bottom-color:var(--fg)}
-main{max-width:1440px;margin:0 auto;padding:24px;display:grid;grid-template-columns:340px minmax(0,1fr);gap:24px;align-items:start}
-@media(max-width:1060px){main{grid-template-columns:minmax(0,1fr)}}
-@media(max-width:720px){.bar,main{padding-left:16px;padding-right:16px}.upd{display:none}}
+main{max-width:1200px;margin:0 auto;padding:32px 24px 64px;display:flex;flex-direction:column;gap:32px;align-items:stretch}
+@media(max-width:720px){.bar,main{padding-left:16px;padding-right:16px}}
+.source-bar{height:auto;min-height:52px;flex-wrap:wrap;padding-top:8px;padding-bottom:8px}.source-bar label{flex:none}.source-bar select{max-width:100%}.env{min-width:0;overflow-wrap:anywhere}
 h2{font-size:14px;font-weight:600;margin:0}
 .h{display:flex;align-items:center;gap:12px;margin:0 0 12px;min-height:28px}.h .s{color:var(--dim);font-size:12px}.h .end{margin-left:auto}
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);min-width:0}
@@ -392,12 +430,12 @@ h2{font-size:14px;font-weight:600;margin:0}
 .sec h3{margin:0 0 12px;font-size:13px;font-weight:600;display:flex;align-items:center;gap:8px}.sec h3 .sub{font-weight:400;margin-left:auto}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .tgts{display:flex;flex-direction:column;gap:6px}
-.tgt{border:1px solid var(--line);border-radius:6px;padding:8px 10px;cursor:pointer;min-width:0;display:grid;grid-template-columns:1fr auto;gap:2px 8px;align-items:baseline}
+.tgt{width:100%;text-align:left;border:1px solid var(--line);border-radius:6px;padding:12px;cursor:pointer;min-width:0;display:grid;grid-template-columns:1fr auto;gap:2px 8px;align-items:baseline}
 .tgt:hover{border-color:var(--ring)}.tgt.sel{border-color:#71717a;background:#111}
 .tgt b{font-size:13px;font-weight:500}.tgt .sub{grid-column:1/-1;line-height:1.4}.tgt .lk{grid-column:2;grid-row:1;display:flex;align-items:center;gap:6px}
 .gen{border:1px solid var(--line);border-radius:6px;padding:10px 12px;margin-top:8px}
 .gen .gh{display:flex;justify-content:space-between;gap:8px;align-items:baseline;font-size:13px}
-.gen .gd{color:var(--dim);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin:2px 0 6px}
+.gen .gd{color:var(--mut);font-size:12px;overflow-wrap:anywhere;margin:4px 0 8px}
 .gen .warnl{color:var(--warn);font-size:12px;margin-bottom:6px}
 .gen .row{flex-wrap:nowrap}.gen .val{font-size:12px;color:var(--mut);min-width:68px;text-align:right;white-space:nowrap}
 input[type=range]{width:100%;accent-color:#fafafa;height:16px;margin:0}
@@ -408,7 +446,7 @@ button.primary:hover{background:#e4e4e7}button.primary:disabled{background:#2727
 button.stop{color:var(--bad)}
 button.x{border:0;padding:0 4px;color:var(--dim);background:none;font-size:14px;line-height:1}button.x:hover{color:var(--fg)}
 select,input[type=text],input[type=number],input[type=search]{background:var(--in);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 10px;font:13px var(--sans);outline:none;min-width:0}
-select:focus,input:focus{border-color:#52525b}
+select:focus,input:focus{border-color:#71717a}:focus-visible{outline:2px solid #a1a1aa;outline-offset:3px}
 .field{display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--mut)}
 .f2{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}
 .chips{display:flex;flex-wrap:wrap;gap:6px}
@@ -429,27 +467,20 @@ input[type=checkbox]{accent-color:#fafafa;margin:0}
 .prog{height:2px;background:var(--line);border-radius:2px;overflow:hidden;margin-top:12px}.prog>i{display:block;height:100%}
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(128px,1fr));gap:16px 24px;margin-top:16px}
 .stat{min-width:0}.stat .l{font-size:12px;color:var(--mut)}.stat .v{font-size:20px;font-weight:600}.stat .cap{font-size:12px;color:var(--dim);line-height:1.4;margin-top:2px}
-.grades{display:flex;gap:6px;flex-wrap:wrap;margin-top:16px}
 .g{display:inline-flex;align-items:center;gap:4px;font-size:12px;line-height:20px;padding:0 8px;border:1px solid var(--line);border-radius:6px;color:var(--mut);white-space:nowrap}
 .g.ok{color:var(--ok)}.g.mid{color:var(--warn)}.g.bad{color:var(--bad)}.g.na{color:var(--dim)}
-.charts{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:12px;margin-top:24px}
+.charts{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr));gap:12px;margin-top:24px}
 #c_hosts{display:contents}
-.ch{position:relative;background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:12px 12px 8px;min-width:0}
-.ch .t{font-size:13px;font-weight:500;display:flex;justify-content:space-between;gap:8px;align-items:baseline}.ch .t .sub{font-weight:400}
-.leg{display:flex;flex-wrap:wrap;gap:2px 12px;font-size:12px;color:var(--dim);margin:4px 0 6px}
-.leg span{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}.leg b{color:var(--mut);font-weight:500}
-.leg i{display:inline-block;width:10px;height:0;border-top:1.5px solid}.leg i.d{border-top-style:dashed}
-svg{display:block;width:100%}
-.tip{position:absolute;pointer-events:none;background:#0a0a0a;border:1px solid var(--ring);border-radius:6px;padding:6px 8px;font-size:12px;z-index:5;white-space:nowrap;display:none}
-.tip .v{font-weight:600;color:var(--fg)}
-.tip i{display:inline-block;width:10px;height:0;border-top:1.5px solid;vertical-align:middle;margin-right:6px}
+.ch:not(.terminal-chart){min-width:0;background:#000;border:1px solid var(--line);padding:12px;font-family:var(--mono)}
+.ch:not(.terminal-chart) .t{display:flex;justify-content:space-between;gap:8px;font-size:13px}
+svg{display:block;width:100%;overflow:visible;font-family:var(--mono)}
 table{width:100%;border-collapse:collapse}
 th,td{text-align:left;padding:8px 12px;border-bottom:1px solid var(--line);font-size:13px;vertical-align:middle}
 th{color:var(--dim);font-weight:500;font-size:12px;white-space:nowrap}
 tbody tr:last-child td{border-bottom:0}td.n,th.n{text-align:right}
 tr.click{cursor:pointer}tr.click:hover td{background:#0f0f0f}tr.cur td{background:#111}
-.board{table-layout:fixed;min-width:760px}.board td{padding:9px 12px;vertical-align:top}.board td.name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.board td.strip{padding-top:12px}
-.board td.det{color:var(--dim);font-size:12px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.board{table-layout:fixed}.board td{padding:16px;vertical-align:top}.board td.name{overflow-wrap:anywhere}.board td.strip{padding-top:16px}
+.board td.det{color:var(--mut);font-size:13px;overflow-wrap:anywhere}
 details{border:1px solid var(--line);border-radius:var(--r);background:var(--card);margin-top:12px}
 details>summary{cursor:pointer;padding:10px 16px;font-size:13px;color:var(--mut);list-style:none;display:flex;gap:8px}
 details>summary::-webkit-details-marker{display:none}
@@ -460,19 +491,37 @@ details[open]>summary{border-bottom:1px solid var(--line);color:var(--fg)}
 .ev .k{min-width:84px;color:var(--dim)}.ev .tm{color:var(--dim);font-family:var(--mono)}
 .scroll{overflow-x:auto}
 .mt{margin-top:32px}
-.hl{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;max-width:340px}
 .cid{font-family:var(--mono);font-size:11px;color:var(--dim);margin-left:6px;white-space:nowrap}
-.term{border-bottom:1px dotted #52525b;cursor:help}
-.summary{font-size:15px;line-height:1.6;color:var(--fg);margin:16px 0 0;max-width:900px}
-.summary .bad{color:#fca5a5}.summary .warn{color:#fcd34d}
-.chcap{font-size:12px;color:var(--dim);margin:2px 0 4px;line-height:1.4}
+.ll-run-details .ll-run-summary{line-height:1.6;color:var(--fg);margin:0 0 12px}
 .lst label .ck{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.board td.det{white-space:normal;max-width:none}.board td.det div{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.board td.det{white-space:normal}.board td.det div{line-height:1.6}
+.page-intro h1{font-size:28px;letter-spacing:-.8px;line-height:1.2;margin:4px 0 12px;font-weight:600}
+.page-intro>.ll-method,.ch>.ll-method{margin:0;border:0;background:none}.page-intro>.ll-method>summary,.ch>.ll-method>summary{padding:0;min-height:32px;align-items:center}.ll-method>.ll-method-copy{padding:8px 0;color:var(--mut);overflow-wrap:anywhere}.ll-method>.ll-method-copy p{margin:0 0 8px}.ll-method>.ll-method-copy p:last-child{margin-bottom:0}
+.section-head{margin-bottom:16px}.section-head h2{font-size:19px;letter-spacing:-.3px}
+#benchmark.card{padding:0;border:0;background:none}.run-section{min-width:0}.run-section>.h{margin-bottom:16px}.run-section>.h h2{font-size:19px}
+.run-hero{padding:24px;border:1px solid var(--line);border-radius:var(--r);background:var(--card)}.run-hero .meta{margin-top:16px;line-height:1.7;overflow-wrap:anywhere}
+.run-hero>.ll-run-details,.run-hero>.ll-diagnostics{border:0;border-top:1px solid var(--line);border-radius:0;background:none}.run-hero>.ll-run-details>summary,.run-hero>.ll-diagnostics>summary{padding:8px 0;min-height:36px}.ll-run-detail-copy,.ll-diagnostic-copy{padding:8px 0;overflow-wrap:anywhere}.ll-diagnostic-copy ul{padding-left:20px;margin:0}.ll-diagnostic-copy li{padding:4px 0}.ll-diagnostic-copy pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}.ll-diagnostics.has-records>summary{color:var(--warn)}
+.metric-details{padding:0 20px 20px}.metric-details .stats{grid-template-columns:repeat(3,minmax(0,1fr));gap:24px}.charts{margin:0;padding:16px}
+#builder{margin:0}#builder>summary{padding:20px;font-size:15px;color:var(--fg)}.builder-intro{padding:16px 20px;color:var(--mut);border-bottom:1px solid var(--line)}.form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start}.form>.sec{height:100%;padding:20px}.form>#scenarioDetails{grid-column:1/-1;padding:0 20px;margin:0!important}.form>.sec:last-child{grid-column:1/-1}
+.ops-nav{position:relative;margin:0 0 0 auto;background:transparent;border:0;border-radius:0}.ops-nav>summary{font-size:13px;padding:8px;color:var(--mut)}.ops-nav[open]>summary{border:0}.ops-links{position:absolute;right:0;top:100%;min-width:190px;padding:8px;background:#0a0a0a;border:1px solid var(--line);border-radius:8px;box-shadow:0 12px 30px #000}.ops-links a{display:block;border:0;padding:10px 12px}
+.history-table{table-layout:fixed}.history-table td{vertical-align:top;padding-top:16px;padding-bottom:16px}.history-open{border:0;padding:0;text-align:left;font-size:14px;font-weight:500;overflow-wrap:anywhere}.history-open:hover{background:none;text-decoration:underline}.history-meta{color:var(--mut);font-size:12px;margin-top:6px;line-height:1.7;overflow-wrap:anywhere}.history-evidence{margin-top:8px;color:var(--mut);font-size:12px;line-height:1.7}.history-table .cid{white-space:normal;overflow-wrap:anywhere}
+@media(max-width:720px){main{gap:28px;padding-top:24px}.bar{flex-wrap:wrap}.brand{padding:12px 0}.page-intro h1{font-size:25px}.run-hero{padding:18px}.status .state{font-size:18px}.status .ttl{width:100%;white-space:normal}.form{grid-template-columns:1fr}.form>.sec{height:auto}.metric-details .stats{grid-template-columns:repeat(2,minmax(0,1fr))}.board,.board tbody,.board tr,.board td{display:block;width:auto}.board colgroup{display:none}.board tr{padding:16px;border-bottom:1px solid var(--line)}.board tr:last-child{border-bottom:0}.board td{padding:4px 0!important;border:0}.board td.name{font-weight:500}.board td.strip{margin-top:8px}.history-table,.history-table tbody,.history-table tr,.history-table td{display:block;width:auto}.history-table thead{display:none}.history-table tr{padding:16px;border-bottom:1px solid var(--line)}.history-table td{border:0;padding:5px 0}.history-table td:first-child{float:right;margin-left:12px}.history-table td.n{text-align:left}.ops-nav{margin-left:0}.ops-links{right:auto;left:0}.ev div{white-space:normal;overflow-wrap:anywhere}.ev .k{min-width:72px}.f2{gap:8px}}
 </style></head><body>
-<header><div class=bar><span class=brand>Platinum</span><span class=env id=eng>Load Lab …</span><span class=upd id=tagline>Put the system under stress and watch whether users' work keeps going. Production is never used.</span></div>
-<nav id=nav><a data-h="#overview" href="/#overview">Overview</a><a data-h="#findings" href="/#findings">Findings</a><a data-h="#wins" href="/#wins">Changes</a><a data-h="#eval" href="/#eval">Checks</a><a class=on href="/loadlab">Load Lab</a><a data-h="#twin" href="/#twin">Test machine</a></nav></header>
+__BENCHMAXXER_SIDEBAR__
+<header class=panel-topbar><div class=bar><button type=button id=sidebar-toggle aria-controls=panel-sidebar aria-expanded=false aria-label="Open navigation">☰</button><span class=panel-crumb>BENCHMARK / <b id=panel-page-label>Loads</b></span><span class=env id=eng role=status></span><div class=panel-header-actions><a href="/#overview" data-h="#overview">Cohort</a><button type=button id=panel-refresh>Refresh evidence</button></div></div>
+<div class="bar source-bar"><label for=source>Source</label><select id=source aria-label="Evidence source"></select></div></header>
 <main>
- <aside class="card form">
+ <section class=page-intro><h1>Loads</h1><details class=ll-method><summary>Evidence scope [?]</summary><div class=ll-method-copy><p>Eight required conditions, their actual case outcomes, measured pressure and saved run evidence. Completion alone is not a pass.</p><p>Task grades and repeated check attempts are local to each run. Timeline strips show recorded observations; gaps are not proof of health.</p><p id=source-scope></p></div></details></section>
+ <section id=benchmark class=card aria-label="Eight-load benchmark coverage">Loading benchmark evidence…</section>
+ <section id=selected-run class=run-section aria-labelledby=selected-heading>
+  <div class=h><h2 id=selected-heading>Selected run</h2><span class=end><button class=stop id=stop style="display:none">Stop test</button></span></div>
+  <div id=live><div class="card empty">Loading recorded run…</div></div>
+ </section>
+ <section aria-labelledby=history-heading>
+  <div class="h section-head"><h2 id=history-heading>Run history</h2><span class=s>Select a run or choose two to compare.</span><span class=end><button id=cmp disabled>Compare</button></span></div>
+  <div id=hist class="card scroll"><div class=empty>Loading…</div></div><div id=cmpout></div>
+ </section>
+ <details id=builder style="display:none"><summary>Advanced · configure a custom test</summary><div class=builder-intro>Custom tests are separate from the required benchmark cohort. These controls run only against an available test target; production is never used.</div><div class=form>
   <div class=sec><h3>Where to run</h3><div class=tgts id=targets></div><div class=sub style="margin-top:8px">Production is never used for load. Only one test runs on a place at a time.</div></div>
   <div class=sec><h3>Load to apply <span class=sub>add several to mix them</span></h3><select id=addgen style="width:100%"></select>
    <div id=gens></div></div>
@@ -486,32 +535,32 @@ details[open]>summary{border-bottom:1px solid var(--line);color:var(--fg)}
    <label class=field>Name this test<input type=text id=label placeholder="What is this test for?"></label>
    <label class=field style="margin-top:12px"><span style="display:flex;justify-content:space-between">How long the load runs <b id=durv style="color:var(--fg);font-weight:500"></b></span><input type=range id=dur min=60 max=1800 step=30 value=300></label>
    <div class=f2><label class=field>Repeats of each task<input type=number id=reps min=1 max=5 value=3></label><label class=field>Quiet warm-up, seconds<input type=number id=warm min=0 max=120 value=30></label></div>
+   <label class=field style="margin-top:12px">Observe after pressure stops, seconds<input type=number id=recovery min=0 max=300 value=0></label>
+   <div class=sub id=recoveryhint>Recovery is measured separately; it cannot erase stress failures.</div>
    <div class=sub style="margin:16px 0 8px">Ready-made tests</div><div class=chips id=presets></div></div>
+   <div id=scenarioDetails class=sub style="margin-top:12px"></div>
   <div class=sec><button class=primary id=start>Start test</button>
    <div class=sub id=why style="margin-top:8px"></div>
    <div class=err id=starterr></div></div>
- </aside>
- <div style="min-width:0">
-  <div class=h><h2>Result</h2><span class=end><button class=stop id=stop style="display:none">Stop test</button></span></div>
-  <div id=live><div class="card empty">Loading…</div></div>
-  <div class="h mt"><h2>Past tests</h2><span class=s>tick two to compare them</span><span class=end><button id=cmp disabled>Compare</button></span></div>
-  <div id=hist class="card scroll"><div class=empty>Loading…</div></div><div id=cmpout></div>
- </div>
+ </div></details>
 </main>
 <script>
 const LBL=__LABELS__;
 const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
-// Series colours are neutral; green/amber/red/blue are kept for state.
-const PAL=['#fafafa','#60a5fa','#a78bfa','#71717a'];
+// Observed series use matte orange and neutral comparison tones; state retains its own colours.
+const PAL=['#c58b58','#b0a2ba','#a1a1aa','#71717a'];
 const ST={good:'#22c55e',warn:'#f59e0b',serious:'#f59e0b',crit:'#ef4444',idle:'#52525b',run:'#3b82f6'};
 const MAXPTS=2400;
 var OPENS={};
 let CAT=null, RUNS=[], SEL=null, RUN=null, SER=[], EVT=[], lastT=0, lastE=0, CMP=new Set();
-const spec={target:null,duration_s:300,label:'',load:[],workflows:[],checks:[],reps:3,warmup_s:30};
+const spec={target:null,duration_s:300,label:'',load:[],workflows:[],checks:[],reps:3,warmup_s:30,recovery_s:0};
+let SOURCE=null, SOURCE_READ_ONLY=true, BUILDER_READY=false;
+const selectionKey=()=>'ll_sel_'+SOURCE;
 
 async function api(path,opt){
-  const r=await fetch('/loadlab/api/'+path,opt); const tx=await r.text(); let j; try{j=JSON.parse(tx)}catch(e){j={raw:tx}}
+  const prefix=path==='sources'?'':'source/'+encodeURIComponent(SOURCE)+'/';
+  const r=await fetch('/loadlab/api/'+prefix+path,opt); const tx=await r.text(); let j; try{j=JSON.parse(tx)}catch(e){j={raw:tx}}
   if(!r.ok){const e=new Error((j&&j.error)||('HTTP '+r.status)); e.status=r.status; e.body=j; throw e;} return j;}
 const post=(p,b)=>api(p,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(b||{})});
 const fmtT=t=>t?new Date(t*1000).toISOString().slice(11,19):'—';
@@ -520,20 +569,28 @@ const durWords=s=>{s=Math.round(s||0);if(s<90)return s+' seconds';const m=Math.r
 const sec=ms=>ms==null||isNaN(ms)?'—':ms<1000?Math.round(ms)+' ms':(ms/1000).toFixed(ms<10000?1:0)+' s';
 const rng=o=>{if(!o)return{min:0.1,max:1,default:1}; if(Array.isArray(o))return{min:+o[0],max:+o[1],default:+(o[2]??1)}; return{min:+(o.min??0.1),max:(typeof o.max==='object'?o.max:+(o.max??1)),default:+(o.default??1)}};
 const genKey=g=>(g&&g.rate_x!=null&&g.intensity==null)?'rate_x':'intensity';
-const gradeCls=g=>g==='✓'?'ok':g==='~'?'mid':g==='✗'?'bad':'na';
-const ACTIVE=['queued','launching','waiting','warmup','running','cooldown'];
+const gradeCls=g=>g==='✓'?'ok':g==='~'||g==='?'?'mid':g==='✗'?'bad':'na';
+const ACTIVE=['queued','launching','waiting','warmup','running','cooldown','recovering'];
 const holderOf=t=>t&&(t.lock_holder||t.holder)||null; const busyOf=t=>!!(t&&(t.busy||holderOf(t)));
 const LIM=k=>CAT&&((CAT.limits&&CAT.limits[k]!=null)?CAT.limits[k]:CAT[k]);
 const nLoss=x=>Array.isArray(x)?x.length:(x|0);
 const dot=c=>`<span class=dot style="background:${c}"></span>`;
-const keep=(k)=>`${OPENS[k]?'open':''} ontoggle="OPENS['${k}']=this.open"`;
+const keep=(k)=>`data-disclosure="${k}" ${OPENS[k]?'open':''} ontoggle="OPENS['${k}']=this.open"`;
 const cid=c=>`<span class=cid>${esc(c)}</span>`;
-const term=(text,key)=>`<span class=term title="${esc((LBL.terms||{})[key]||'')}">${esc(text)}</span>`;
 const lc=s=>s&&/^[A-Z][a-z]/.test(s)?s[0].toLowerCase()+s.slice(1):s;
 const cap1=s=>s?s[0].toUpperCase()+s.slice(1):s;
 const joinAnd=a=>a.length<2?(a[0]||''):a.slice(0,-1).join(', ')+' and '+a[a.length-1];
 const humanize=s=>cap1(String(s||'').replace(/[._:]+/g,' ').trim());
 const stat=(l,v,cap,col)=>`<div class=stat><div class=l>${l}</div><div class=v style="${col?'color:'+col:''}">${v}</div>${cap?`<div class=cap>${cap}</div>`:''}</div>`;
+function replacePanel(id,html,render){const host=$(id),active=document.activeElement;
+  const focused=active&&host.contains?.(active)?active:null;
+  const focusKey=focused&&(focused.getAttribute('data-focus')||focused.closest?.('details')?.getAttribute('data-disclosure'));
+  const opened=new Map();const detailKey=d=>d.getAttribute('data-disclosure')||d.querySelector('summary')?.textContent;
+  host.querySelectorAll('details').forEach(d=>opened.set(detailKey(d),d.open));
+  host.innerHTML=html;
+  if(render)render();
+  host.querySelectorAll('details').forEach(d=>{const key=detailKey(d);if(opened.has(key))d.open=opened.get(key);});
+  if(focusKey){const next=[...host.querySelectorAll('[data-focus],details[data-disclosure]')].find(el=>(el.getAttribute('data-focus')||el.getAttribute('data-disclosure'))===focusKey);(next?.matches('details')?next.querySelector('summary'):next)?.focus({preventScroll:true});}}
 
 // ---------------- plain names: a code is never shown alone ----------------
 const catWf=id=>((CAT&&CAT.workflows)||[]).find(w=>w.id===id)||{};
@@ -550,10 +607,10 @@ const tgtDoes=t=>((LBL.targets||{})[t]||{}).does||'';
 const ckText=id=>codeWords((LBL.checks||{})[id]||((CAT&&CAT.checks)||[]).find(c=>c.id===id)?.what||humanize(String(id||'').split('.').slice(-1)[0])).replace(/production-like traffic/g,'mix');
 const ckShort=id=>{const t=ckText(id);return t.split(/[:;(]/)[0].trim().replace(/[.,]$/,'');};
 const ckH=id=>`${esc(ckText(id))}${cid(id)}`;
-const gradeName=g=>((LBL.grades||{})[g]||{}).name||'Not graded yet';
+const gradeName=g=>((LBL.grades||{})[g]||{}).name||(g==='?'?'Unproven':'Not graded yet');
 const gradeH=g=>`<span class="g ${gradeCls(g)}">${esc(gradeName(g))}</span>`;
 const opName=o=>(LBL.ops||{})[o]||String(o||'').replace(/_/g,' ');
-const stateLabel=(st,sum)=>{const c=stateColor(st,sum);return {done:c===ST.crit?'Finished, with problems':'Finished',running:'Running',warmup:'Warming up',cooldown:'Cooling down',queued:'Queued',launching:'Starting',waiting:'Waiting for the place to be free',failed:'Could not run',stopped:'Stopped'}[st]||humanize(st||'unknown');};
+const stateLabel=(st,sum)=>{const c=stateColor(st,sum);if(st==='done')return sum&&sum.verdict==='INVALID'?'Finished · INVALID':c===ST.crit?'Finished · FAIL':c===ST.warn?'Finished · unproven':'Finished · local PASS';return {running:'Running',recovering:'Recovering',warmup:'Warming up',cooldown:'Cooling down',queued:'Queued',launching:'Starting',waiting:'Waiting',failed:'Run failed',stopped:'Stopped · incomplete'}[st]||humanize(st||'unknown');};
 // "gap 2098 ms > 1000 ms budget", "start 5025 ms vs C0 917 ms (> 1.5×)" -> words
 function whyParts(list,wf){const by={},bud=wf?catWf(wf).gap_budget_ms:null;for(const w of list||[]){let m;
   if((m=/^gap (\d+) ms(?: > (\d+) ms budget)?(?: at ([\d:]+))?(?: \(host cpu ([\d.]+)\))?/.exec(w))){const k='gap',v=+m[1],lim=m[2]?+m[2]:bud;
@@ -566,9 +623,11 @@ const labelOf=r=>codeWords((r&&(r.label||(r.spec||{}).label))||'Untitled test');
 const failWords=s=>{s=String(s||'');let m=/HTTP (\d{3}):?\s*\{?'?error'?:\s*'([^']+)'/.exec(s);if(m)return `the platform answered "${m[2]}" (HTTP ${m[1]})`;return codeWords(s.slice(0,120));};
 
 function normEvent(e){const k=e.kind||e.type||''; const o=Object.assign({},e,{kind:k}); o.name=e.name||e.check||e.row||e.gen||'';
-  const st=e.status||e.state;
+  const st=e.status||e.state||(k==='dynamic_case'?e.result?.status:null);
   if(e.ok===undefined){ if(k==='check'||(k==='workflow'&&st&&st!=='up')) o.ok=st==='pass'?true:st==='skip'?null:false;
-    if(k==='state_loss'||k==='error'||k==='brake') o.ok=false; }
+    if(k==='dynamic_case')o.ok=st==='pass'?true:['fail','error'].includes(st)?false:null;
+    if(k==='state_loss'||k==='error'||k==='brake'||(k==='generator'&&(['failed','error','startup_failed'].includes(st)||Object.values(e.errors||{}).some(x=>typeof x==='number'?x>0:!!x)))) o.ok=false; }
+  if(k==='dynamic_case'){o.name='Native oracle';o.msg=e.result?.detail||'Native case '+(st||'outcome unavailable');}
   if(!o.msg) o.msg=e.message||e.detail||e.why||(k==='phase'?[e.state,e.phase,e.holder].filter(Boolean).join(' · '):'')||
     (k==='generator'?[st,e.errors?JSON.stringify(e.errors):'',e.why].filter(Boolean).join(' '):'')||
     (k==='shed_burst'?`${e.sheds_s}/s refused (${(e.codes||[]).join(',')})`:'')||(k==='workflow'?`${st||''}${e.rep?' repeat '+e.rep:''}`:'')||
@@ -576,13 +635,14 @@ function normEvent(e){const k=e.kind||e.type||''; const o=Object.assign({},e,{ki
     (k==='slow_request'?`${e.source||''} ${e.op||''} → ${e.code??'?'} in ${Math.round(e.ms||0)} ms (last attempt ${Math.round(e.attempt_ms||0)} ms${e.backoff_ms?', client back-off '+Math.round(e.backoff_ms)+' ms':''})`:'')||st||'';
   if(k==='slow_request'){o.name=e.op||''; o.clientWait=(e.backoff_ms||0)>(e.ms||0)/2;}
   return o;}
-function stateColor(st,sum){if(st==='done')return (sum&&(nLoss(sum.state_loss)>0||Object.values(sum.grades||{}).includes('✗')))?ST.crit:ST.good;
+function stateColor(st,sum){if(st==='done'){if(sum&&(sum.verdict==='FAIL'||nLoss(sum.state_loss)>0||Object.values(sum.grades||{}).includes('✗')||Object.values(sum.checks||{}).some(c=>c.fail>0)))return ST.crit;
+    if(!sum||sum.verdict!=='PASS')return ST.warn;return ST.good;}
   if(st==='failed')return ST.crit; if(st==='stopped')return ST.idle; if(st==='waiting'||st==='queued'||st==='launching')return ST.warn; return ST.run;}
 
 // ---------------- builder ----------------
 function renderTargets(){const ts=(CAT&&CAT.targets)||[];
-  $('targets').innerHTML=ts.map(t=>{const busy=busyOf(t), h=holderOf(t); return `<div class="tgt ${spec.target===t.id?'sel':''}" data-t="${esc(t.id)}" title="${esc(tgtDoes(t.id))}${h?' · in use by: '+esc(h):''}">`+
-   `<b>${esc(tgtName(t.id))}</b><span class="sub lk">${dot(busy?ST.warn:ST.good)}${busy?'in use':'free'}${t.queued?' · '+t.queued+' waiting':''}</span><span class=sub>${esc(cap1(tgtDoes(t.id)))}</span></div>`;}).join('')||'<span class=sub>No places to run on: the engine sent none.</span>';
+  replacePanel('targets',ts.map(t=>{const busy=busyOf(t), h=holderOf(t); return `<button type=button class="tgt ${spec.target===t.id?'sel':''}" data-t="${esc(t.id)}" data-focus="target-${esc(t.id)}" aria-pressed="${spec.target===t.id}" title="${esc(tgtDoes(t.id))}${h?' · in use by: '+esc(h):''}">`+
+   `<b>${esc(tgtName(t.id))}</b><span class="sub lk">${dot(busy?ST.warn:ST.good)}${busy?'in use':'free'}${t.queued?' · '+t.queued+' waiting':''}</span><span class=sub>${esc(cap1(tgtDoes(t.id)))}</span></button>`;}).join('')||'<span class=sub>No places to run on: the engine sent none.</span>');
   document.querySelectorAll('.tgt').forEach(el=>el.onclick=()=>{spec.target=el.getAttribute('data-t');renderTargets();renderGenPicker();renderGens();renderStart();});}
 const genOK=d=>!d||!Array.isArray(d.targets)||!spec.target||d.targets.includes(spec.target);
 const rmax=(r)=>typeof r.max==='object'&&r.max?(+(r.max[spec.target]??Math.max(...Object.values(r.max)))):r.max;
@@ -598,13 +658,13 @@ function renderGens(){
   $('gens').innerHTML=spec.load.map((g,i)=>{const d=genDef(g.gen)||{}; const k=g.rate_x!=null?'rate_x':'intensity'; const r=rng(d[k]); const mx=rmax(r); const v=Math.min(g[k],mx); g[k]=v;
     const warn=!genOK(d)?`<div class=warnl>Cannot run on ${esc(tgtName(spec.target))}. Works on: ${esc((d.targets||[]).map(tgtName).join(', '))}</div>`:(d.dangerous?`<div class=warnl>Pushes the host's safety limits (memory or disk). It stops itself if they trip.</div>`:'');
     return `<div class=gen><div class=gh><span><b style="font-weight:500">${esc(genName(g.gen))}</b>${cid(g.gen)}</span><button class=x data-rm="${i}" title="Remove">×</button></div>`+
-     `<div class=gd title="${esc(genDoes(g.gen))}">${esc(cap1(genDoes(g.gen)))}</div>${warn}<div class=row><input type=range data-i="${i}" data-k="${k}" min="${r.min}" max="${mx}" step="0.1" value="${v}">`+
+     `<div class=gd title="${esc(genDoes(g.gen))}">${esc(cap1(genDoes(g.gen)))}</div>${warn}<div class=row><input type=range aria-label="${esc(genName(g.gen))} strength" data-i="${i}" data-k="${k}" min="${r.min}" max="${mx}" step="0.1" value="${v}">`+
      `<span class=val id="gv${i}">${k==='rate_x'?(+v).toFixed(1)+'× production':'strength '+(+v).toFixed(1)+' ('+level({intensity:+v})+')'}</span></div></div>`;}).join('');
   document.querySelectorAll('#gens input[type=range]').forEach(el=>el.oninput=()=>{const i=+el.getAttribute('data-i');const k=el.getAttribute('data-k');
     spec.load[i][k]=+el.value; const o=$('gv'+i); if(o)o.textContent=k==='rate_x'?(+el.value).toFixed(1)+'× production':'strength '+(+el.value).toFixed(1)+' ('+level({intensity:+el.value})+')';});
   document.querySelectorAll('#gens [data-rm]').forEach(el=>el.onclick=()=>{spec.load.splice(+el.getAttribute('data-rm'),1);renderGens();renderStart();});}
 function renderWfs(){const ws=(CAT&&CAT.workflows)||[];
-  $('wfs').innerHTML=ws.map(w=>`<span class="chip ${spec.workflows.includes(w.id)?'on':''}" data-w="${esc(w.id)}" title="${esc(cap1(wfDoes(w.id)))}${w.gap_budget_ms?' · may freeze at most '+sec(w.gap_budget_ms):''}">${esc(wfName(w.id))}</span>`).join('');
+  replacePanel('wfs',ws.map(w=>`<button type=button class="chip ${spec.workflows.includes(w.id)?'on':''}" data-w="${esc(w.id)}" data-focus="workflow-${esc(w.id)}" aria-pressed="${spec.workflows.includes(w.id)}" title="${esc(cap1(wfDoes(w.id)))}${w.gap_budget_ms?' · may freeze at most '+sec(w.gap_budget_ms):''}">${esc(wfName(w.id))}</button>`).join(''));
   $('wfsel').textContent=spec.workflows.length?'· '+spec.workflows.length+' selected':'';
   document.querySelectorAll('#wfs .chip').forEach(el=>el.onclick=()=>{const id=el.getAttribute('data-w');const i=spec.workflows.indexOf(id);
     if(i<0)spec.workflows.push(id);else spec.workflows.splice(i,1); renderWfs(); renderStart();});}
@@ -623,17 +683,23 @@ const PRESETS=[
 ];
 const presetName=p=>(LBL.presets||{})[p.id]||humanize(p.name||p.id);
 function renderPresets(){const cp=((CAT&&CAT.presets)||[]).map(p=>({id:p.id,name:p.name,s:p.spec||p})); const ps=cp.length?cp:PRESETS;
-  $('presets').innerHTML=ps.map((p,i)=>`<span class=chip data-p="${i}">${esc(presetName(p))}</span>`).join('');
+  $('presets').innerHTML=ps.map((p,i)=>`<button type=button class=chip data-p="${i}">${esc(presetName(p))}</button>`).join('');
   document.querySelectorAll('#presets .chip').forEach(el=>el.onclick=()=>{const p=ps[+el.getAttribute('data-p')].s;
     const known=new Set(((CAT&&CAT.generators)||[]).map(g=>g.id));
     spec.load=(p.load||[]).filter(g=>!known.size||known.has(g.gen)).map(g=>Object.assign({},g));
     spec.workflows=(p.workflows||[]).slice(); spec.checks=(p.checks||[]).slice(); if(p.target)spec.target=p.target;
+    spec.scenario_id=p.scenario_id||null;spec.template=p.template||'';
+    $('dur').value=p.duration_s??300;$('warm').value=p.warmup_s??30;$('reps').value=p.reps??3;$('recovery').value=p.recovery_s??0;
     if(!$('label').value)$('label').value=presetName(ps[+el.getAttribute('data-p')]);
-    renderGens(); renderWfs(); renderChecks(); renderStart();});}
+    renderTargets();renderGenPicker();renderGens();renderWfs();renderChecks();renderScenario();renderStart();});}
+function renderScenario(){const p=(CAT?.scenario_matrix?.scenarios||[]).find(p=>p.id===spec.scenario_id);
+ $('scenarioDetails').innerHTML=p?`<strong>${esc(p.resource_hypothesis)}</strong><p>Starting point only: edited settings are fingerprinted as customized, not silently treated as the nominal scenario.</p><details><summary>What this condition measures and does not prove</summary><ul>${(p.measured_quantities||[]).map(x=>`<li>${esc(x)}</li>`).join('')}</ul><b>Positive evidence needed</b><ul>${(p.positive_evidence_needed||[]).map(x=>`<li>${esc(x)}</li>`).join('')}</ul><b>Still unproven</b><ul>${(p.unproven_coverage||[]).map(x=>`<li>${esc(x)}</li>`).join('')}</ul></details>`:'';}
 function readForm(){spec.label=$('label').value.trim(); spec.duration_s=+$('dur').value; spec.reps=Math.max(1,Math.min(5,+$('reps').value||1));
-  spec.warmup_s=Math.max(0,Math.min(120,+$('warm').value||0)); $('durv').textContent=durWords(spec.duration_s);}
+  spec.warmup_s=Math.max(0,Math.min(120,+$('warm').value||0));spec.recovery_s=Math.max(0,Math.min(LIM('max_recovery_s')??300,+$('recovery').value||0)); $('durv').textContent=durWords(spec.duration_s);}
 function blockers(){readForm(); const b=[]; const t=((CAT&&CAT.targets)||[]).find(x=>x.id===spec.target);
   if(!CAT)b.push('the Load Lab engine is not answering'); if(!spec.target)b.push('pick where to run'); else if(/^prod/i.test(spec.target))b.push('production is never used for load');
+  if(SOURCE_READ_ONLY||(CAT&&CAT.read_only))b.push('this evidence source is read-only; canonical history retains the test controls');
+  if(spec.recovery_s>0&&LIM('max_recovery_s')==null)b.push('this producer does not support recovery evidence');
   if(busyOf(t))b.push(tgtName(spec.target)+' is in use by another test');
   if(!spec.load.length&&!spec.workflows.length&&!spec.checks.length)b.push('add a load, a user task to watch, or a check');
   const bad=spec.load.filter(g=>!genOK(genDef(g.gen))).map(g=>genName(g.gen)); if(bad.length)b.push(bad.join(', ')+' cannot run on '+tgtName(spec.target));
@@ -650,157 +716,106 @@ async function startRun(){const e=$('starterr'); e.style.display='none'; readFor
   catch(x){e.textContent='Not started: '+x.message+(x.body&&x.body.detail?' ('+x.body.detail+')':''); e.style.display='block';}
   renderStart();}
 
-// ---------------- charts ----------------
-function niceMax(v){if(!(v>0))return 1; const p=Math.pow(10,Math.floor(Math.log10(v))); for(const m of [1,2,2.5,5,10])if(v<=m*p)return m*p; return 10*p;}
-function lastVal(sr){for(let i=sr.pts.length-1;i>=0;i--){if(sr.pts[i][1]!=null)return sr.pts[i][1];} return null;}
-function peakVal(sr){let m=null; for(const p of sr.pts)if(p[1]!=null&&(m==null||p[1]>m))m=p[1]; return m;}
-var LEGEND='now';  // a live run's legend shows the latest value; a finished run's shows its peak
-function bucket(pts,t0,t1,n,agg){if(pts.length<=n*1.25)return pts; const w=(t1-t0)/n, out=[]; let cur=-1,ts=0,vs=[],c=0;
-  const flush=()=>{if(c){const v=vs.length?(agg==='max'?Math.max(...vs):vs.reduce((a,b)=>a+b,0)/vs.length):null; out.push([ts/c,v]);}};
-  for(const [t,v] of pts){const b=Math.floor((t-t0)/w); if(b!==cur){flush(); cur=b; ts=0; vs=[]; c=0;} ts+=t; c++; if(v!=null)vs.push(v);} flush(); return out;}
-function chartHTML(el,o){ // o: {title, cap, unit, series:[{name,color,dash,pts}] (at most 4), log, max, pct, agg}
-  const W=Math.max(300,el.clientWidth||640), H=o.h||124, L=38, R=6, T=6, B=18, iw=W-L-R, ih=H-T-B;
-  const t0=o.t0, t1=Math.max(o.t1, t0+10); const X=t=>L+(t-t0)/(t1-t0)*iw; const gap=Math.max(5,2.5*(t1-t0)/(o.n||160));
-  o.series=o.series.map(sr=>Object.assign({},sr,{pts:bucket(sr.pts,t0,t1,o.n||160,o.agg)}));
-  let vmax=o.max!=null?o.max:niceMax(Math.max(0,...o.series.flatMap(s=>s.pts.map(p=>p[1]))));
-  const lg=!!o.log, lo=lg?Math.log10(Math.max(1,o.lmin||1)):0, hi=lg?Math.log10(Math.max(10,vmax)):vmax;
-  const Y=v=>{const y=lg?Math.log10(Math.max(1,v)):v; return T+ih-(Math.max(lo,Math.min(hi,y))-lo)/((hi-lo)||1)*ih;};
-  let ticks; if(lg){const d=[];for(let e=Math.floor(lo);e<=Math.ceil(hi);e++)if(e<=hi+1e-9)d.push(Math.pow(10,e)); ticks=d.length<=3?d:[d[0],d[Math.floor(d.length/2)],d[d.length-1]];}
-  else ticks=[0,vmax/2,vmax];
-  const fv=v=>o.pct?Math.round(v*100)+'%':(v>=1000?(v/1000).toFixed(v>=10000?0:1)+'k':(+v).toFixed(v<10&&v%1?1:0));
-  let s=`<svg viewBox="0 0 ${W} ${H}" height=${H} preserveAspectRatio=none>`;
-  for(const v of ticks){const y=Y(v).toFixed(1); s+=`<line x1=${L} x2=${W-R} y1=${y} y2=${y} stroke="#1a1a1a" stroke-width=1 /><text x=${L-8} y=${(+y+4).toFixed(1)} fill="#71717a" font-size=11 text-anchor=end>${fv(v)}</text>`;}
-  for(let i=0;i<=2;i++){const t=t0+(t1-t0)*i/2; s+=`<text x=${X(t).toFixed(1)} y=${H-3} fill="#71717a" font-size=11 text-anchor=${i===0?'start':i===2?'end':'middle'}>${fmtT(t)}</text>`;}
-  (o.marks||[]).forEach(m=>{const x=X(m.t).toFixed(1); s+=`<line x1=${x} x2=${x} y1=${T} y2=${T+ih} stroke="#3f3f46" stroke-dasharray="2 3" /><text x=${(+x+4)} y=${T+10} fill="#71717a" font-size=10>${esc(m.label)}</text>`;});
-  for(const sr of o.series){ if(!sr.pts.length)continue; let d=''; let prev=null;
-    for(const [t,v] of sr.pts){ if(v==null){prev=null;continue;} d+=(prev==null||t-prev>gap?'M':'L')+X(t).toFixed(1)+','+Y(v).toFixed(1); prev=t;}
-    s+=`<path d="${d}" fill=none stroke="${sr.color}" stroke-width=1.5 ${sr.dash?'stroke-dasharray="4 3"':''} stroke-linejoin=round stroke-linecap=round vector-effect=non-scaling-stroke />`;}
-  s+=`<line class=xh x1=0 x2=0 y1=${T} y2=${T+ih} stroke="#52525b" stroke-width=1 style="display:none" /><rect x=${L} y=${T} width=${iw} height=${ih} fill=transparent class=hit /></svg>`;
-  el._chart={o,X,t0,t1,L,iw,W,fv,gap};
-  const legend=`<div class=leg><span>${LEGEND==='peak'?'highest':'now'}</span>${o.series.map(sr=>{const v=LEGEND==='peak'?peakVal(sr):lastVal(sr);return `<span><i class="${sr.dash?'d':''}" style="border-top-color:${sr.color}"></i>${esc(sr.name)}${v!=null?` <b>${fv(v)}</b>`:''}</span>`;}).join('')}</div>`;
-  return `<div class=t><span>${esc(o.title)}</span><span class=sub>${esc(o.unit||'')}</span></div>${o.cap?`<div class=chcap>${esc(o.cap)}</div>`:''}${legend}${s}<div class=tip></div>`;}
-function bindHover(el){ if(el._hb)return; el._hb=1;
-  el.addEventListener('pointermove',ev=>{const c=el._chart; if(!c)return; const svg=el.querySelector('svg'); const tip=el.querySelector('.tip'); if(!svg||!tip)return;
-    const r=svg.getBoundingClientRect(); const px=(ev.clientX-r.left)/r.width*c.W; if(px<c.L||px>c.L+c.iw){tip.style.display='none';return;}
-    const t=c.t0+(px-c.L)/c.iw*(c.t1-c.t0); const rows=[]; let tt=null;
-    for(const sr of c.o.series){let best=null,bd=1e9; for(const p of sr.pts){const d=Math.abs(p[0]-t); if(d<bd){bd=d;best=p;}} if(best&&bd<=c.gap){tt=best[0]; rows.push([sr,best[1]]);}}
-    const xh=svg.querySelector('.xh'); if(tt==null){tip.style.display='none'; if(xh)xh.style.display='none'; return;}
-    if(xh){const x=c.X(tt).toFixed(1); xh.setAttribute('x1',x); xh.setAttribute('x2',x); xh.style.display='';}
-    tip.innerHTML=`<div class=sub style="margin-bottom:2px">${fmtT(tt)}</div>`+rows.map(([sr,v])=>`<div><i style="border-top-color:${sr.color}"></i><span class=v>${v==null?'—':c.fv(v)}</span> <span class=sub>${esc(sr.name)}</span></div>`).join('');
-    tip.style.display='block'; const lx=ev.clientX-el.getBoundingClientRect().left; tip.style.left=Math.max(4,Math.min(lx+12,el.clientWidth-tip.offsetWidth-4))+'px'; tip.style.top='34px';});
-  el.addEventListener('pointerleave',()=>{const tip=el.querySelector('.tip'); if(tip)tip.style.display='none'; const xh=el.querySelector('.xh'); if(xh)xh.style.display='none';});}
-function drawChart(id,o){const el=$(id); if(!el)return; const any=o.series.some(sr=>sr.pts.some(p=>p[1]!=null));
-  if(!any){el._chart=null; el.innerHTML=`<div class=t><span>${esc(o.title)}</span><span class=sub>${esc(o.unit||'')}</span></div><svg viewBox="0 0 300 20" height=20></svg><div class=empty style="padding:24px 8px">No numbers from this place yet.</div>`; return;}
-  el.innerHTML=chartHTML(el,o); bindHover(el);}
-
 // ---------------- the result in words ----------------
-function runSummary(){const sp=RUN.spec||{},sum=RUN.summary,st=RUN.state,active=ACTIVE.includes(st);
-  const loads=(sp.load||[]).map(g=>lc(genPhrase(g)));
-  const len=sum&&sum.running_s?sum.running_s:(+sp.duration_s||0);
-  const out=[];
-  const tg=RUN.target||sp.target;
-  let lead=(loads.length?`Under ${joinAnd(loads)}`:'With no extra load')+(active?`, so far`:` for ${durWords(len)}`)+` on ${tg==='dev'?'Development':'the '+lc(tgtName(tg))}`;
-  const the=w=>'the '+lc(wfName(w));
-  if(!sum){const ws=(sp.workflows||[]).map(w=>{const pts=SER.filter(p=>p.victims&&p.victims[w]);const v=pts.length?pts[pts.length-1].victims[w]:null;return [w,v];});
-    const bad=ws.filter(([w,v])=>v&&v.ok===false).map(([w])=>the(w)),ok=ws.filter(([w,v])=>v&&v.ok!==false).map(([w])=>the(w));
-    if(st==='failed')return `This test could not run${RUN.error?': '+esc(codeWords(RUN.error)):''}.`;
-    if(!SER.length)return `${esc(lead)}: waiting for the first numbers.${(RUN.holder||RUN.lock_holder)?' The place is busy with another test; this one starts when it is free.':''}`;
-    return esc(lead)+': '+[ok.length?`${esc(joinAnd(ok))} ${ok.length>1?'are':'is'} working`:'',bad.length?`<span class=bad>${esc(joinAnd(bad))} ${bad.length>1?'have':'has'} a problem right now</span>`:''].filter(Boolean).join('; ')+'. The full result appears when the test ends.';}
-  const g=sum.grades||{},why=sum.why||{};
-  const kept=Object.keys(g).filter(w=>g[w]==='✓').map(the);
-  const parts=[];
-  if(kept.length)parts.push(`${esc(joinAnd(kept))} kept working`);
-  for(const w of Object.keys(g).filter(w=>g[w]==='✗'))parts.push(`<span class=bad>${esc(the(w))} broke: ${esc(joinAnd(whyParts(why[w],w)))||'see below'}</span>`);
-  for(const w of Object.keys(g).filter(w=>g[w]==='~'))parts.push(`<span class=warn>${esc(the(w))} was slower: ${esc(whyParts(why[w],w)[0]||'see below')}</span>`);
-  out.push(esc(lead)+(parts.length?', '+parts.join('; '):'')+'.');
-  for(const [c,x] of Object.entries(sum.checks||{})){const n=(x.pass|0)+(x.fail|0);if(!n)continue;
-    out.push(`The check "${esc(ckShort(c))}" passed ${x.pass} of ${n} times${x.fail?`; ${x.fail===1?'the failure':'the last failure'}: ${esc(failWords(x.last_fail))}`:''}.`);}
-  const sl=nLoss(sum.state_loss),det=Array.isArray(sum.state_loss_detail)?sum.state_loss_detail:[];
-  if(!sl)out.push('No sandbox lost its memory or running programs.');
-  else{const srcs=[...new Set(det.map(d=>(/^(\w+):/.exec(d)||[])[1]).filter(Boolean))];const fromLoad=srcs.length&&srcs.every(s=>/^C/.test(s));
-    out.push(`<span class=bad>${fromLoad?`Sandboxes created by the load itself (${esc(lc(joinAnd(srcs.map(genName))))})`:'Sandboxes'} came back without their memory or running programs ${sl} times${fromLoad?'; no watched user task lost data':''}.</span>`);}
-  const Ls=sum.load||{};
-  if(Ls.shed_pct!=null)out.push(+Ls.shed_pct>0?`${Ls.shed_pct}% of requests were ${term('refused and retried','refused (try again)')}`+(+Ls.err_pct>0?`, and ${Ls.err_pct}% failed with an error.`:'; none failed outright.'):(+Ls.err_pct>0?`No request was refused, but ${Ls.err_pct}% failed with an error.`:'No request was refused or failed.'));
-  if(sum.host_access===false)out.push('Host load was not measured here.');
-  else if(sum.peaks&&sum.peaks.host_cpu!=null)out.push(sum.peaks.host_cpu>=0.9?`The busiest host reached ${Math.round(100*sum.peaks.host_cpu)}% CPU, so the host itself was the limit.`:`The busiest host peaked at ${Math.round(100*sum.peaks.host_cpu)}% CPU.`);
-  if(nLoss(sum.leaked))out.push(`<span class=warn>${nLoss(sum.leaked)} sandbox(es) were left behind after the test.</span>`);
-  return out.join(' ');}
+const brief=(value,max=180)=>{const text=String(value==null?'':value).replace(/\s+/g,' ');return text.length>max?text.slice(0,max)+'…':text;};
+function runSummary(){const sp=RUN.spec||{},sum=RUN.summary,active=ACTIVE.includes(RUN.state);
+  const loads=(sp.load||[]).map(genPhrase),tasks=(sp.workflows||[]).map(wfName),checks=(sp.checks||[]).map(ckShort);
+  const lead=(loads.length?joinAnd(loads):'No added pressure')+' on '+tgtName(RUN.target||sp.target)+'.';
+  const scope=[tasks.length?'User tasks: '+joinAnd(tasks):'No user tasks selected',checks.length?'Repeated checks: '+joinAnd(checks):'No repeated checks selected'].join('. ')+'.';
+  let result;
+  if(sum)result=sum.verdict==='PASS'?'The saved run verdict is PASS. This is local evidence, not proof that every required load passed.':`The saved run verdict is ${sum.verdict||'unavailable'}. It does not qualify as passing evidence.`;
+  else result=active?'Evidence is still arriving. There is no final verdict yet.':'No terminal summary was recorded. This run cannot establish a pass.';
+  return esc(lead)+' '+esc(result)+'<br><span class=mut>'+esc(scope)+'</span>';}
+function runAttention(){const sum=RUN.summary,items=[],seen=new Set();
+  const add=value=>{const text=typeof value==='string'?value:JSON.stringify(value,null,2);if(text&&!seen.has(text)){seen.add(text);items.push(text);}};
+  if(RUN.error)add(RUN.error);
+  for(const r of sum?.verdict_reasons||[])add(r);
+  for(const [w,g] of Object.entries(sum?.grades||{}))if(g!=='✓')add({workflow:w,name:wfName(w),grade:g,reasons:sum?.why?.[w]??null});
+  for(const [c,s] of Object.entries(sum?.checks||{}))if(s.fail>0)add({check:c,name:ckShort(c),...s});
+  for(const e of EVT)if(e.ok===false||['error','brake','state_loss'].includes(e.kind))add(e);
+  if(nLoss(sum?.state_loss))add({state_loss:sum.state_loss,state_loss_detail:sum.state_loss_detail??null});
+  if(nLoss(sum?.leaked))add({sandboxes_remaining_after_cleanup:sum.leaked});
+  if(!items.length&&sum?.verdict==='PASS')return '';
+  const empty=ACTIVE.includes(RUN.state)?'No failure diagnostic has been recorded yet. A running test is not a pass.':'No failure diagnostic is available. Missing evidence does not establish correctness.';
+  const saved=sum&&(sum.verdict_reasons||[]).length?`<details ${keep('raw')}><summary>Saved gate reasons and probe evidence</summary><div class=ll-diagnostic-copy><pre>${esc(JSON.stringify({verdict_reasons:sum.verdict_reasons,state_loss:sum.state_loss,state_loss_detail:sum.state_loss_detail,why:sum.why,checks:sum.checks},null,2))}</pre></div></details>`:'';
+  return `<details class="ll-diagnostics${items.length?' has-records':''}" ${keep('diagnostics')}><summary>Diagnostics · ${items.length} record${items.length===1?'':'s'}</summary><div class=ll-diagnostic-copy>${items.length?'<ul>'+items.map(x=>`<li><pre>${esc(x)}</pre></li>`).join('')+'</ul>':'<p>'+esc(empty)+'</p>'}${saved}</div></details>`;}
 
 // ---------------- live run ----------------
-function seriesOf(f){return SER.map(p=>{let v; try{v=f(p)}catch(e){v=null} return [p.t, v==null||isNaN(v)?null:+v];});}
+function seriesOf(f){return SER.map(p=>{let v; try{v=f(p)}catch(e){v=null} return [p.t, typeof v==='number'&&Number.isFinite(v)?v:null];});}
 function keysOf(f){const s=new Set(); for(const p of SER){try{Object.keys(f(p)||{}).forEach(k=>s.add(k))}catch(e){}} return [...s].sort();}
-function sumOf(keys,f){return seriesOf(p=>{let a=null; for(const k of keys){const v=+((f(p)||{})[k]); if(!isNaN(v)&&(f(p)||{})[k]!=null)a=(a||0)+v;} return a;});}
+function sumOf(keys,f){return seriesOf(p=>{let a=null; const values=f(p)||{}; for(const k of keys){const v=values[k]; if(typeof v!=='number'||!Number.isFinite(v))return null; a=(a??0)+v;} return a;});}
 function runWindow(){const sp=(RUN&&RUN.spec)||{}; const t0=(RUN&&RUN.started)||(SER[0]&&SER[0].t)||Date.now()/1000;
-  const plan=t0+(+sp.warmup_s||0)+(+sp.duration_s||300); const last=SER.length?SER[SER.length-1].t:t0;
+  const plan=t0+(+sp.warmup_s||0)+(+sp.duration_s||300)+(+sp.recovery_s||0); const last=SER.length?SER[SER.length-1].t:t0;
   if(RUN&&RUN.ended) return [t0, Math.max(RUN.ended, last)];
   // live: the axis grows with the run (at least 2 min, never past the planned end) so early data is readable
   return [t0, Math.min(plan, Math.max(t0+120, last+20))];}
-function emptyLive(){const nxt=(LBL.schedule||{}).loadlab;return `<div class="card empty">Nothing running.${nxt?` Next scheduled test: ${esc(nxt)}.`:''} Start a test on the left, or open a past one below.</div>`;}
+function emptyLive(){return `<div class="card empty">${RUNS===null?'Run history unavailable.':'Select a run from history.'}</div>`;}
 function renderLive(){
   if(!RUN){$('live').innerHTML=emptyLive(); $('stop').style.display='none'; return;}
   const st=RUN.state, sum=RUN.summary, sp=RUN.spec||{}; const [t0,t1]=runWindow(); const now=Date.now()/1000;
-  const planned=(+sp.warmup_s||0)+(+sp.duration_s||0); const el=Math.max(0,(RUN.ended||Math.min(now,t0+planned+3600))-t0);
-  const col=stateColor(st,sum); LEGEND=ACTIVE.includes(st)?'now':'peak';
-  $('stop').style.display=ACTIVE.includes(st)?'':'none';
-  try{if(history&&history.replaceState)history.replaceState(null,'','/loadlab?run='+encodeURIComponent(RUN.id));}catch(e){}
-  let h=`<div class=status><span class=state>${dot(col)}${esc(stateLabel(st,sum))}</span><span class=ttl>${esc(labelOf(RUN))}</span><span class=sub style="margin-left:auto">${dur(el)} of ${dur(planned)}</span></div>`+
+  const planned=(+sp.warmup_s||0)+(+sp.duration_s||0)+(+sp.recovery_s||0); const el=Math.max(0,(RUN.ended||Math.min(now,t0+planned+3600))-t0);
+  const col=stateColor(st,sum),legend=ACTIVE.includes(st)?'now':'peak';
+  $('stop').style.display=ACTIVE.includes(st)&&CAT&&!CAT.read_only&&!SOURCE_READ_ONLY?'':'none';
+  try{if(history&&history.replaceState){const q=new URLSearchParams(location.search);q.set('source',SOURCE);q.set('run',RUN.id);history.replaceState(null,'','/loadlab?'+q.toString()+location.hash);}}catch(e){}
+  let h=`<div class=run-hero><div class=status><span class=state>${dot(col)}${esc(stateLabel(st,sum))}</span><span class=ttl>${esc(labelOf(RUN))}</span><span class=sub style="margin-left:auto">${dur(el)} elapsed · ${dur(planned)} planned</span></div>`+
     `<div class=prog><i style="width:${Math.min(100,planned?100*el/planned:0).toFixed(1)}%;background:${col}"></i></div>`+
-    `<p class=summary id=llsum>${runSummary()}</p>`+
-    `<div class=meta>${esc(tgtName(RUN.target||sp.target))} · ${(sp.load||[]).map(g=>esc(genPhrase(g))+cid(g.gen)).join(' + ')||'no load'} · ${sp.warmup_s||0} s quiet warm-up, then ${durWords(sp.duration_s)} of load${(RUN.holder||RUN.lock_holder)?' · waiting for another test to finish':''}${RUN.phase?' · now: '+esc(RUN.phase):''}${cid(RUN.id)}</div>`;
-  if(RUN.error)h+=`<div class=err style="display:block">${esc(codeWords(RUN.error))}</div>`;
+    `<details class=ll-run-details ${keep('run-details')}><summary>Run details / scope</summary><div class=ll-run-detail-copy><p class=ll-run-summary>${runSummary()}</p>`+
+    `<div class=meta>${esc(tgtName(RUN.target||sp.target))} · ${(sp.load||[]).map(g=>esc(genPhrase(g))+cid(g.gen)).join(' + ')||'no load'} · ${sp.warmup_s||0} s quiet warm-up, then ${durWords(sp.duration_s)} of load · ${sp.recovery_s||0} s separately measured post-load recovery${(RUN.holder||RUN.lock_holder)?' · waiting for another test to finish':''}${RUN.phase?' · now: '+esc(RUN.phase):''}${cid(RUN.id)}</div></div></details>${runAttention()}</div>`;
+  h+=`<div class="section-head mt"><h2>Checks in this run</h2></div><div class="card scroll" id=board></div>`;
   if(sum){const Ls=sum.load||{}, sl=nLoss(sum.state_loss);
-    h+=`<div class=stats>`+
-      stat('Requests per second',esc(Ls.achieved_ops_s??'—'),'average while the load ran')+
-      stat(term('Refused (try again)','refused (try again)'),esc(Ls.shed_pct??'—')+'%','clients waited and retried; under 1% is fine')+
-      stat('Errors',esc(Ls.err_pct??'—')+'%','failed outright; should be 0',(+Ls.err_pct>0)?ST.crit:'')+
-      stat('Lost memory',esc(sl),'times a sandbox came back without its memory; should be 0',sl?ST.crit:'')+
-      stat('Left behind',esc(nLoss(sum.leaked)),'sandboxes not cleaned up; should be 0',nLoss(sum.leaked)?ST.warn:'')+
-      stat('Busiest host CPU',sum.peaks&&sum.peaks.host_cpu!=null?Math.round(100*sum.peaks.host_cpu)+'%':(sum.host_access===false?'not measured':'—'),'peak; over 90% means the host was the limit')+`</div>`;}
-  h+=`<div class="h mt"><h2>Did users' work keep going?</h2><span class=s>dot = now · strip = the whole test; red = failed, amber = froze longer than allowed</span></div><div class="card scroll" id=board></div>`;
-  h+=`<div class=charts><div class=ch id=c_load></div><div class=ch id=c_shed></div><div class=ch id=c_lat></div><div class=ch id=c_lag></div><div class=ch id=c_db></div><div class=ch id=c_net></div><div id=c_hosts></div></div>`;
+    h+=`<details ${keep('run-metrics')}><summary>Run measurements · traffic, errors and cleanup</summary><div class=metric-details><div class=stats>`+
+      stat('Tracked API requests per second',esc(Ls.achieved_ops_s??'unavailable'),'Completed Ctx.req calls per second; raw file/edge transfers are separate. This is not validated goodput.')+
+      stat('Final requests refused',Ls.shed_pct==null?'unavailable':esc(Ls.shed_pct)+'%','Share ending in HTTP 429/503; earlier refused retry attempts are excluded.')+
+      stat('Final requests with errors',Ls.err_pct==null?'unavailable':esc(Ls.err_pct)+'%','Share ending in transport/server errors; excludes earlier retries and correctness failures.',(+Ls.err_pct>0)?ST.crit:'')+
+      stat('Reported state-loss signals',sum.state_loss==null?'unavailable':esc(sl),'Instrument reports, not confirmed process or memory loss; inspect the saved probe evidence.',sl?ST.crit:'')+
+      stat('Sandboxes left after cleanup',sum.leaked==null?'unavailable':esc(nLoss(sum.leaked)),'Recorded remaining sandbox count; unavailable is not a clean result.',sum.leaked==null||nLoss(sum.leaked)?ST.warn:'')+
+      stat('Busiest host CPU',sum.peaks&&sum.peaks.host_cpu!=null?Math.round(100*sum.peaks.host_cpu)+'%':(sum.host_access===false?'not measured':'unavailable'),'Observed whole-run peak, not an average; CPU alone does not identify a bottleneck.')+`</div></div></details>`;
+    h+=`<details ${keep('measurement-evidence')}><summary>Measurement method · requests, retries, load and recovery</summary><div style="padding:16px">${BenchEvidence.render(sum.evidence,{detailed:true,workflowName:wfName,operationName:opName,generatorName:genName,checkName:ckText})}</div></details>`;}
+  h+=`<details ${keep('charts')}><summary>Telemetry timelines · traffic, latency and host pressure</summary><div class=charts><div class=ch id=c_load></div><div class=ch id=c_shed></div><div class=ch id=c_lat></div><div class=ch id=c_health></div><div class=ch id=c_db></div><div class=ch id=c_net></div><div id=c_hosts></div></div></details>`;
   if(sum&&sum.load&&(sum.load.n||sum.load.p99_ms)){const L=sum.load; const ops2=Object.keys(L.n||L.p99_ms||{}).sort((a,b)=>((L.n||{})[b]||0)-((L.n||{})[a]||0));
     const slow=L.slow||[]; const pk=(sum.peaks||{}); const ph=pk.hosts||{}; const pc=x=>x==null?'—':Math.round(100*x)+'%';
     h+=`<details ${keep('req')}><summary>Requests by kind <span class=sub>${ops2.length} kinds · successful ones only</span></summary><div class=scroll><table><thead><tr><th>Kind of request</th><th class=n>How many</th><th class=n title="half were faster">Typical</th><th class=n title="1 in 100 was slower">Slowest 1%</th><th class=n>Slowest</th></tr></thead><tbody>`+
       ops2.map(o=>`<tr><td>${esc(cap1(opName(o)))}${cid(o)}</td><td class=n>${esc((L.n||{})[o]??'—')}</td><td class=n>${sec((L.p50_ms||{})[o])}</td><td class=n>${sec((L.p99_ms||{})[o])}</td><td class=n>${sec((L.max_ms||{})[o])}</td></tr>`).join('')+`</tbody></table></div></details>`+
       `<details ${keep('slow')}><summary>Requests that took 5 s or more <span class=sub>${slow.length?slow.length+' shown':'none'}</span></summary>`+
       (slow.length?`<div class=scroll><table><thead><tr><th>When</th><th>Kind</th><th>Answer</th><th class=n>Total wait</th><th class=n>Last try</th><th>Where the time went</th></tr></thead><tbody>`+slow.map(x=>`<tr><td class="sub mono">${fmtT(x.t)}</td><td>${esc(cap1(opName(x.op)))}</td><td>${esc(x.code)}</td><td class=n>${sec(x.ms)}</td><td class=n>${sec(x.attempt_ms)}</td>`+
-        `<td>${x.client_wait?`<span class="g mid" title="most of the wait was the client pausing before retrying a refused request">client back-off before retrying</span>`:`<span class="g bad" title="one answer from the platform was slow">slow response from the platform</span>`}</td></tr>`).join('')+`</tbody></table></div>`:'<div class=empty style="padding:16px">No request took 5 s or more.</div>')+`</details>`+
-      `<details ${keep('peaks')}><summary>Busiest moments <span class=sub>${pk.window==='whole run'?'whole test':esc(pk.window||'')} · control plane delay peaked at ${esc(pk.cp_loop_lag_ms??'—')} ms</span></summary>`+
+        `<td>${x.client_wait?`<span class="g mid" title="wall time beyond the last attempt includes earlier attempts, retry waits and client overhead">earlier attempts / client waiting</span>`:`<span class="g bad" title="the recorded last attempt accounts for most of the wall time">slow last attempt</span>`}</td></tr>`).join('')+`</tbody></table></div>`:'<div class=empty style="padding:16px">No request took 5 s or more.</div>')+`</details>`+
+      `<details ${keep('peaks')}><summary>Busiest moments <span class=sub>${pk.window==='whole run'?'whole test':esc(pk.window||'')} · /health round-trip peaked at ${esc(pk.cp_health_ms??'—')} ms</span></summary>`+
       (Object.keys(ph).length?`<div class=scroll><table><thead><tr><th>Host</th><th class=n>CPU</th><th class=n>Memory</th><th class=n title="time spent waiting for the disk">Disk wait</th><th class=n>Disk busy</th><th class=n>Sandboxes</th></tr></thead><tbody>`+Object.entries(ph).map(([hh,v])=>`<tr><td class=mono>${esc(hh)}</td><td class=n style="${(v.cpu||0)>=.9?'color:var(--bad)':''}">${pc(v.cpu)}</td><td class=n>${pc(v.mem_used)}</td><td class=n>${pc(v.iowait)}</td><td class=n>${pc(v.disk_busy)}</td><td class=n>${esc(v.vms??'—')}</td></tr>`).join('')+`</tbody></table></div>`:
         `<div class=empty style="padding:16px;${sum.host_access===false?'color:var(--warn)':''}">${esc(sum.host_access===false?(sum.host_note||'no host access on this target'):'No host numbers recorded.')}</div>`)+`</details>`;}
-  h+=`<details ${keep('ev')}><summary>Everything that happened, in order <span class=sub id=evn></span></summary><div class=ev id=evlog></div></details>`;
-  $('live').innerHTML=h;
+  h+=`<details ${keep('ev')}><summary>Recorded event log <span class=sub id=evn></span></summary><div class=ev id=evlog></div></details>`;
+  replacePanel('live',h,()=>{
   const marks=[]; const lon=RUN.running_since||RUN.warmup_until; if(lon)marks.push({t:lon,label:'load starts'});
   EVT.filter(e=>e.kind==='fault'||e.kind==='inject').forEach(e=>marks.push({t:e.t,label:genName(e.name)||'fault'}));
+  EVT.filter(e=>e.kind==='phase'&&e.state==='recovering').forEach(e=>marks.push({t:e.t,label:'pressure stopped · recovery'}));
   const vol={}; for(const p of SER)for(const [o,v] of Object.entries((p.load&&p.load.by_op)||{}))vol[o]=(vol[o]||0)+(+v||0);
   const byVol=Object.keys(vol).sort((a,b)=>vol[b]-vol[a]); const top=byVol.slice(0,2), rest=byVol.slice(2);
   // at most 4 series per chart: the total, the two busiest kinds of request, everything else
   const oser=top.map((o,i)=>({name:opName(o),color:PAL[i+1],pts:seriesOf(p=>p.load.by_op[o])}));
   if(rest.length)oser.push({name:rest.length+' other kinds',color:PAL[3],pts:sumOf(rest,p=>p.load.by_op)});
-  drawChart('c_load',{title:'Requests per second',cap:'How hard the load pushed. Flat is good; a drop while the load runs means the platform slowed down.',unit:'per second',t0,t1,marks,series:[{name:'all',color:PAL[0],pts:seriesOf(p=>p.load.ops_s)}].concat(oser)});
+  BenchCharts.draw($('c_load'),{title:'Tracked API traffic',cap:'Tracked API requests per second: completed Ctx.req calls. Raw file/edge transfers have separate generator evidence; this is not total platform traffic.',unit:'per second',t0,t1,marks,legend,series:[{name:'tracked',color:PAL[0],pts:seriesOf(p=>p.load.ops_s)}].concat(oser)});
   const sheds=keysOf(p=>p.load.shed_s), sv={}; for(const p of SER)for(const [k,v] of Object.entries((p.load&&p.load.shed_s)||{}))sv[k]=(sv[k]||0)+(+v||0);
   const sTop=sheds.sort((a,b)=>(sv[b]||0)-(sv[a]||0)).slice(0,2), sRest=sheds.filter(k=>!sTop.includes(k));
-  drawChart('c_shed',{title:'Refused and failed requests',cap:'Refused = "busy, try again" (clients retry). Failed = an error. Both should stay near 0.',unit:'per second',agg:'max',t0,t1,marks,series:sTop.map((k,i)=>({name:'refused ('+k+')',color:ST.warn,dash:i>0,pts:seriesOf(p=>p.load.shed_s[k])}))
+  BenchCharts.draw($('c_shed'),{title:'Refusals and errors',cap:'Recorded refusal and error rates, per second. Refusals can trigger retries; these series are not a count of failed user tasks.',unit:'per second',agg:'max',t0,t1,marks,markLabels:false,legend,series:sTop.map((k,i)=>({name:'refused ('+k+')',color:ST.warn,dash:i>0,pts:seriesOf(p=>p.load.shed_s[k])}))
     .concat(sRest.length?[{name:'refused, other',color:PAL[3],pts:sumOf(sRest,p=>p.load.shed_s)}]:[]).concat([{name:'failed',color:ST.crit,pts:seriesOf(p=>p.load.err_s)}])});
   const lk=keysOf(p=>Object.assign({},p.load.p99_ms,p.load.p50_ms)); const lops=lk.sort((a,b)=>(vol[b]||0)-(vol[a]||0)).slice(0,2);
-  drawChart('c_lat',{title:'Response time',cap:'Solid: the slowest 1 in 100 answers. Dashed: a typical answer. Lower is better; the scale grows by ×10 per line.',unit:'ms',log:1,agg:'max',t0,t1,marks,series:lops.flatMap((o,i)=>[{name:opName(o)+', slowest 1%',color:PAL[i+1],pts:seriesOf(p=>p.load.p99_ms[o])},{name:'typical',color:PAL[i+1],dash:1,pts:seriesOf(p=>p.load.p50_ms[o])}])});
+  BenchCharts.draw($('c_lat'),{title:'Response time',cap:'Request response time. Solid: recorded 99th percentile (99% at or below). Dashed: median (50% at or below). These are interval measurements, not a whole-run percentile; vertical scale is logarithmic.',unit:'ms',log:1,agg:'max',t0,t1,marks,markLabels:false,legend,series:lops.flatMap((o,i)=>[{name:opName(o)+' p99',color:PAL[i+1],pts:seriesOf(p=>p.load.p99_ms[o])},{name:opName(o)+' median',color:PAL[i+1],dash:1,pts:seriesOf(p=>p.load.p50_ms[o])}])});
   const lastP=SER[SER.length-1]||{}; const noHost=RUN.host_access===false||(sum&&sum.host_access===false)||lastP.host_access===false;
   const hnote=RUN.host_note||(sum&&sum.host_note)||'no host access on this target';
   const hosts=noHost?[]:keysOf(p=>p.host);
-  $('c_hosts').innerHTML=noHost?`<div class=ch><div class=t><span>Hosts</span><span class=sub>no host access</span></div><div class=empty style="padding:20px 8px;color:var(--warn)">${esc(cap1(hnote))}</div><div class=sub style="padding:0 4px 4px">Host charts are hidden on purpose: an empty chart would look idle, but here nothing was measured.</div></div>`:
+  $('c_hosts').innerHTML=noHost?`<div class=ch><div class=t><span>Hosts</span><span class=sub>no host access</span></div><div class=empty style="padding:20px 8px;color:var(--warn)">${esc(cap1(hnote))}</div><details class=ll-method data-disclosure=host-measurement-scope><summary>Measurement scope [?]</summary><div class=ll-method-copy>Host charts are hidden on purpose: an empty chart would look idle, but here nothing was measured.</div></details></div>`:
     (hosts.map((hh,i)=>`<div class=ch id=c_h${i}></div>`).join('')||'<div class=ch><div class=t><span>Hosts</span></div><div class=empty>No host numbers yet.</div></div>');
   const HM=[['cpu','CPU'],['mem_used','memory'],['iowait','disk wait'],['disk_busy','disk busy']];
-  hosts.forEach((hh,i)=>drawChart('c_h'+i,{title:'Host '+hh,cap:'How busy the machine was. Near 100% CPU or disk means the host itself was the limit.',unit:((SER.length&&SER[SER.length-1].host[hh]||{}).vms??'—')+' sandboxes',pct:1,max:1,t0,t1,marks,
+  hosts.forEach((hh,i)=>BenchCharts.draw($('c_h'+i),{title:'Host '+hh,cap:'Observed host pressure. CPU or disk saturation suggests contention; it does not independently identify the limiting resource.',unit:'% · '+(lastP.host?.[hh]?.vms??'—')+' sandboxes',pct:1,max:1,t0,t1,marks,markLabels:false,legend,
     series:HM.map(([k,n],j)=>({name:n,color:PAL[j],pts:seriesOf(p=>p.host[hh][k])}))}));
   if(noHost){const el=$('c_net'); if(el)el.innerHTML=`<div class=t><span>Network traffic</span><span class=sub>MB per second</span></div><div class=empty style="padding:24px 8px">Not measured: ${esc(hnote)}</div>`;}
-  else if(hosts.length<=2) drawChart('c_net',{title:'Network traffic',cap:'Data in (solid) and out (dashed) of each host.',unit:'MB per second',t0,t1,series:hosts.flatMap((hh,i)=>[{name:hh+' in',color:PAL[i],pts:seriesOf(p=>p.host[hh].net_rx_mbs)},{name:'out',color:PAL[i],dash:1,pts:seriesOf(p=>p.host[hh].net_tx_mbs)}])});
-  else drawChart('c_net',{title:'Network traffic',cap:'Data in (solid) and out (dashed), all hosts together.',unit:'MB per second · '+hosts.length+' hosts',t0,t1,series:[{name:'in',color:PAL[0],pts:sumOf(hosts,p=>Object.fromEntries(Object.entries(p.host||{}).map(([k,v])=>[k,v.net_rx_mbs])))},{name:'out',color:PAL[0],dash:1,pts:sumOf(hosts,p=>Object.fromEntries(Object.entries(p.host||{}).map(([k,v])=>[k,v.net_tx_mbs])))}]});
-  drawChart('c_lag',{title:'Control plane delay',cap:'How long the API servers took to get to new work. Under 50 ms is healthy; spikes slow every request.',unit:'ms',agg:'max',t0,t1,marks,series:[{name:'delay',color:PAL[0],pts:seriesOf(p=>p.cp.loop_lag_ms)}]});
-  drawChart('c_db',{title:'Database connections in use',cap:'Connections the control plane holds open. Hitting its limit makes requests queue.',unit:'connections',t0,t1,series:[{name:'in use',color:PAL[0],pts:seriesOf(p=>p.cp.db_conns)}]});
-  renderBoard(t0,t1); renderEvents();}
+  else if(hosts.length<=2) BenchCharts.draw($('c_net'),{title:'Network traffic',cap:'Data in (solid) and out (dashed) of each host.',unit:'MB per second',t0,t1,legend,series:hosts.flatMap((hh,i)=>[{name:hh+' in',color:PAL[i],pts:seriesOf(p=>p.host[hh].net_rx_mbs)},{name:hh+' out',color:PAL[i],dash:1,pts:seriesOf(p=>p.host[hh].net_tx_mbs)}])});
+  else BenchCharts.draw($('c_net'),{title:'Network traffic',cap:'Data in (solid) and out (dashed), all hosts together.',unit:'MB per second · '+hosts.length+' hosts',t0,t1,legend,series:[{name:'in',color:PAL[0],pts:sumOf(hosts,p=>Object.fromEntries(Object.entries(p.host||{}).map(([k,v])=>[k,v.net_rx_mbs])))},{name:'out',color:PAL[0],dash:1,pts:sumOf(hosts,p=>Object.fromEntries(Object.entries(p.host||{}).map(([k,v])=>[k,v.net_tx_mbs])))}]});
+  BenchCharts.draw($('c_health'),{title:'Health round-trip',cap:'GET /health latency includes network, API and cached-or-live DB probe time; not event-loop delay.',unit:'ms',agg:'max',t0,t1,marks,markLabels:false,legend,series:[{name:'health',color:PAL[0],pts:seriesOf(p=>p.cp.health_ms)}]});
+  BenchCharts.draw($('c_db'),{title:'Database connections',cap:'Connections the control plane holds open. Hitting its limit makes requests queue.',unit:'connections',t0,t1,legend,series:[{name:'in use',color:PAL[0],pts:seriesOf(p=>p.cp.db_conns)}]});
+  renderBoard(t0,t1); renderEvents();});}
 function renderBoard(t0,t1){const sp=(RUN&&RUN.spec)||{}; const sum=RUN&&RUN.summary; const rows=[];
   const W=420,H=12; const X=t=>((t-t0)/((t1-t0)||1)*W);
-  const svgS=s=>`<svg viewBox="0 0 ${W} ${H}" height=${H} preserveAspectRatio=none style="background:#111;border-radius:2px">${s}</svg>`;
+  const svgS=s=>`<svg viewBox="0 0 ${W} ${H}" height=${H} preserveAspectRatio=none style="background:#111">${s}</svg>`;
   for(const w of sp.workflows||[]){const pts=SER.filter(p=>p.victims&&p.victims[w]); const last=pts[pts.length-1]; const budget=catWf(w).gap_budget_ms;
     let strip=''; for(const p of pts){const v=p.victims[w]; if(v.ok==null&&v.gap_ms==null)continue; const bad=v.ok===false; const gap=budget&&v.gap_ms>budget;
       strip+=`<rect x=${X(p.t).toFixed(1)} y=${bad||gap?0:4} width=${Math.max(1.5,W/((t1-t0)||1)).toFixed(1)} height=${bad||gap?H:4} fill="${bad?ST.crit:gap?ST.warn:ST.good}" opacity=${bad||gap?1:.45} />`;}
@@ -814,14 +829,14 @@ function renderBoard(t0,t1){const sp=(RUN&&RUN.spec)||{}; const sum=RUN&&RUN.sum
   for(const c of sp.checks||[]){const ev=EVT.filter(e=>e.kind==='check'&&e.name===c); const last=ev[ev.length-1]; const s=sum&&sum.checks?sum.checks[c]:null;
     const pass=s?s.pass:ev.filter(e=>e.ok===true).length, fail=s?s.fail:ev.filter(e=>e.ok===false).length;
     let strip=''; for(const e of ev) strip+=`<rect x=${X(e.t).toFixed(1)} y=${e.ok===false?0:3} width=2.5 height=${e.ok===false?H:6} fill="${e.ok===false?ST.crit:ST.good}" opacity=${e.ok===false?1:.6} />`;
-    const dc=!last?ST.idle:(last.ok===false?ST.crit:ST.good);
-    const det=`passed ${pass} of ${pass+fail} times${s&&s.last_fail?'; last failure: '+failWords(s.last_fail):(last&&last.ok===false&&last.msg?'; last failure: '+failWords(last.msg):'')}`;
+    const dc=!last||last.ok==null?ST.idle:(last.ok===false?ST.crit:ST.good);
+    const det=`passed ${pass} of ${pass+fail} executed attempts${s&&s.skip?'; skipped '+s.skip+'×':''}${s&&s.last_fail?'; last failure: '+failWords(s.last_fail):(last&&last.ok===false&&last.msg?'; last failure: '+failWords(last.msg):'')}`;
     rows.push(`<tr><td class=name title="${esc(ckText(c))}">${dot(dc)} <span style="margin-left:6px">Check: ${esc(ckShort(c))}</span>${cid(c)}</td>`+
-      `<td><span class="g ${fail?'bad':pass?'ok':'na'}">${fail?'Failed '+fail+'×':pass?'Passed':'Not run yet'}</span></td><td class=det title="${esc(det)}"><div>${esc(cap1(det))}</div></td><td class=strip>${svgS(strip)}</td></tr>`);}
+      `<td><span class="g ${fail?'bad':pass?'ok':'na'}">${fail?'Failed '+fail+'×':pass?'Passed':s&&s.skip?'Unproven (skipped)':'Not run yet'}</span></td><td class=det title="${esc(det)}"><div>${esc(cap1(det))}</div></td><td class=strip>${svgS(strip)}</td></tr>`);}
   $('board').innerHTML=rows.length?`<table class=board><colgroup><col style="width:30%"><col style="width:120px"><col style="width:36%"><col></colgroup><tbody>${rows.join('')}</tbody></table>`:'<div class=empty>This test watched no user task and ran no check.</div>';}
 function renderEvents(){const ev=EVT.slice(-300).reverse();
   $('evn').textContent=EVT.length?EVT.length+' events':'';
-  const kindName=k=>({check:'check',workflow:'user task',phase:'stage',generator:'load',slow_request:'slow request',shed_burst:'refusals',state_loss:'lost memory',fault:'fault',inject:'fault',note:'note',error:'error',brake:'safety stop'})[k]||k;
+  const kindName=k=>({check:'check',workflow:'user task',phase:'stage',generator:'load',slow_request:'slow request',shed_burst:'refusals',state_loss:'reported state loss',fault:'fault',inject:'fault',note:'note',error:'error',brake:'safety stop'})[k]||k;
   $('evlog').innerHTML=ev.map(e=>{const c=e.ok===false||e.kind==='error'||e.kind==='state_loss'||e.kind==='brake'||(e.kind==='slow_request'&&!e.clientWait)?ST.crit:e.kind==='fault'||e.kind==='inject'||e.kind==='shed_burst'||e.kind==='slow_request'?ST.warn:'';
     const nm=/^W\d+$/.test(e.name)?wfName(e.name):/^C\d+$/.test(e.name)||e.name==='mix'?genName(e.name):e.name;
     return `<div title="${esc((nm||'')+' '+codeWords(e.msg||''))}"><span class=tm>${fmtT(e.t)}</span><span class=k>${esc(kindName(e.kind||''))}</span><span style="${c?'color:'+c:''}">${esc(nm||'')} <span class=mut>${esc(codeWords(e.msg||''))}</span></span></div>`;}).join('')||'<div class=sub>Nothing yet.</div>';}
@@ -829,55 +844,95 @@ function ingestSeries(r){const pts=(r&&(r.points||r.series))||(Array.isArray(r)?
   if(SER.length>MAXPTS)SER=SER.slice(-MAXPTS);}
 function ingestEvents(r){const ev=(r&&r.events)||(Array.isArray(r)?r:[]); for(const e of ev){if(e&&e.t>=lastE){EVT.push(normEvent(e));}} if(ev.length)lastE=Math.max(lastE,...ev.map(e=>e.t||0))+0.001;
   if(EVT.length>5000)EVT=EVT.slice(-5000);}
-async function select(id){SEL=id; SER=[]; EVT=[]; lastT=0; lastE=0; RUN=null; try{localStorage.setItem('ll_sel',id)}catch(e){} await refreshRun(); renderHist();}
+function revealSelectedRun(){
+ const section=$('selected-run'),header=document.querySelector('header');
+ section.style.scrollMarginTop=(header.getBoundingClientRect().height+16)+'px';
+ section.scrollIntoView({block:'start',behavior:'instant'});
+}
+async function select(id){SEL=id; SER=[]; EVT=[]; lastT=0; lastE=0; RUN=null; try{localStorage.setItem(selectionKey(),id)}catch(e){} await refreshRun(); renderHist();revealSelectedRun();}
 async function refreshRun(){if(!SEL){renderLive();return;}
   try{RUN=await api('runs/'+encodeURIComponent(SEL));
     const [s,e]=await Promise.all([api(`runs/${encodeURIComponent(SEL)}/series?since=${lastT}`).catch(()=>null),api(`runs/${encodeURIComponent(SEL)}/events?since=${Math.floor(lastE)}`).catch(()=>null)]);
     if(s)ingestSeries(s); if(e)ingestEvents(e);}
   catch(x){if(x.status===404){SEL=null;RUN=null;}}
   renderLive();}
-async function stopRun(){if(!SEL||!confirm('Stop this test? Its sandboxes are cleaned up either way.'))return; try{await post('runs/'+encodeURIComponent(SEL)+'/stop');}catch(x){alert('Could not stop: '+x.message);} refreshRun();}
+async function stopRun(){if(SOURCE_READ_ONLY||!CAT||CAT.read_only||!SEL||!confirm('Stop this test? Cleanup will be attempted; inspect its recorded result afterward.'))return; try{await post('runs/'+encodeURIComponent(SEL)+'/stop');}catch(x){alert('Could not stop: '+x.message);} refreshRun();}
 
 // ---------------- history + compare ----------------
-async function loadRuns(){try{const r=await api('runs?limit=50'); RUNS=(r&&r.runs)||(Array.isArray(r)?r:[]);}catch(x){RUNS=null;} renderHist();}
+async function loadRuns(){try{const r=await api('runs?limit=200'); RUNS=(r&&r.runs)||(Array.isArray(r)?r:[]);}catch(x){RUNS=null;} renderHist();}
 function renderHist(){if(RUNS===null){$('hist').innerHTML='<div class=empty>The Load Lab engine is not answering; past tests will show when it is back.</div>';return;}
-  if(!RUNS.length){$('hist').innerHTML='<div class=empty>No tests yet. The nightly load battery adds one every night.</div>';return;}
-  $('hist').innerHTML=`<table><thead><tr><th></th><th>Result</th><th>Test</th><th>Where</th><th>Started</th><th>Users' work</th><th class=n>Checks</th><th class=n title="requests per second · share refused (try again)">Requests/s · refused</th></tr></thead><tbody>`+
-   RUNS.map(r=>{const s=r.summary||{}; const g=s.grades||{}; const ck=Object.values(s.checks||{}); const cp=ck.reduce((a,c)=>a+(c.pass|0),0), cf=ck.reduce((a,c)=>a+(c.fail|0),0);
-    return `<tr class="click ${r.id===SEL?'cur':''}" data-r="${esc(r.id)}" title="${esc(r.error||'')}"><td style="width:28px"><input type=checkbox data-cmp="${esc(r.id)}" ${CMP.has(r.id)?'checked':''}></td>`+
-     `<td style="white-space:nowrap">${dot(stateColor(r.state,r.summary))} <span style="margin-left:4px">${esc(stateLabel(r.state,r.summary))}</span></td><td title="${esc(labelOf(r))}"><div class=hl>${esc(labelOf(r))}</div>${cid(r.id)}</td>`+
-     `<td>${esc(tgtName(r.target||''))}</td><td class=sub style="white-space:nowrap">${r.started?new Date(r.started*1000).toLocaleString([], {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):'—'}</td>`+
-     `<td><span style="display:inline-flex;gap:4px;flex-wrap:wrap">${Object.entries(g).map(([w,v])=>`<span class="g ${gradeCls(v)}">${esc(wfName(w))}: ${esc(lc(gradeName(v)))}</span>`).join('')||'<span class=sub>—</span>'}</span></td>`+
-     `<td class=n style="white-space:nowrap">${ck.length?`${cp} <span class=sub>passed</span> · <span style="${cf?'color:var(--bad)':''}">${cf}</span> <span class=sub>failed</span>`:'<span class=sub>—</span>'}</td><td class=n style="white-space:nowrap">${(()=>{const o=s.achieved_ops_s??(s.load||{}).achieved_ops_s,sh=s.shed_pct??(s.load||{}).shed_pct;return o==null&&sh==null?'<span class=sub>—</span>':`${esc(o??'—')} · ${esc(sh??'—')}%`;})()}${nLoss(s.state_loss)?`<div style="color:var(--bad);font-size:12px">lost memory ${nLoss(s.state_loss)}×</div>`:''}</td></tr>`;}).join('')+`</tbody></table>`;
-  document.querySelectorAll('#hist tr.click').forEach(tr=>tr.onclick=ev=>{if(ev.target&&ev.target.getAttribute&&ev.target.getAttribute('data-cmp'))return; select(tr.getAttribute('data-r'));});
+  if(!RUNS.length){$('hist').innerHTML='<div class=empty>No recorded runs are available from this source. Required loads remain unproven until evidence is recorded.</div>';return;}
+  replacePanel('hist',`<table class=history-table><thead><tr><th style="width:44px"><span class=sub>Pick</span></th><th style="width:24%">Run status</th><th>Recorded run and user tasks</th><th style="width:23%">Check attempts / traffic</th></tr></thead><tbody>`+
+   RUNS.map(r=>{const s=r.summary||{},g=s.grades||{},ck=Object.values(s.checks||{}),cp=ck.reduce((a,c)=>a+(c.pass|0),0),cf=ck.reduce((a,c)=>a+(c.fail|0),0);
+    const o=s.achieved_ops_s??(s.load||{}).achieved_ops_s,sh=s.shed_pct??(s.load||{}).shed_pct;
+    return `<tr class="click ${r.id===SEL?'cur':''}" data-r="${esc(r.id)}"><td><input type=checkbox aria-label="Compare ${esc(labelOf(r))}" data-cmp="${esc(r.id)}" data-focus="compare-${esc(r.id)}" ${CMP.has(r.id)?'checked':''}></td>`+
+     `<td>${dot(stateColor(r.state,r.summary))} ${esc(stateLabel(r.state,r.summary))}${r.error?`<div class=history-evidence style="color:var(--bad)">${esc(brief(failWords(r.error)))}</div>`:''}${nLoss(s.state_loss)?`<div class=history-evidence style="color:var(--bad)">${nLoss(s.state_loss)} reported state-loss signals</div>`:''}</td>`+
+     `<td><button type=button class=history-open data-open="${esc(r.id)}" data-focus="run-${esc(r.id)}" ${r.id===SEL?'aria-current=true':''}>${esc(labelOf(r))}</button>${cid(r.id)}<div class=history-meta>${esc(tgtName(r.target||''))} · ${r.started?esc(new Date(r.started*1000).toLocaleString([], {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'})):'start time unavailable'}</div>`+
+     `<div class=history-evidence>${Object.entries(g).map(([w,v])=>`${esc(wfName(w))}: <span class="${gradeCls(v)}">${esc(lc(gradeName(v)))}</span>`).join('<br>')||'Task results unavailable'}</div></td>`+
+     `<td><div>${ck.length?`${cp} passed · <span style="${cf?'color:var(--bad)':''}">${cf} failed</span> attempts`:'Check results unavailable'}</div><div class=history-meta>${o==null?'Request rate unavailable':esc(o)+' tracked requests/s'}<br>${sh==null?'Refusal share unavailable':esc(sh)+'% final requests refused'}</div></td></tr>`;}).join('')+`</tbody></table>`);
+  document.querySelectorAll('#hist [data-open]').forEach(button=>button.onclick=()=>select(button.getAttribute('data-open')));
+  document.querySelectorAll('#hist tr.click').forEach(tr=>tr.onclick=ev=>{if(ev.target?.closest('button,input,a,details'))return; select(tr.getAttribute('data-r'));});
   document.querySelectorAll('#hist [data-cmp]').forEach(cb=>cb.onchange=()=>{const id=cb.getAttribute('data-cmp'); if(cb.checked){CMP.add(id); if(CMP.size>2)CMP.delete([...CMP][0]);} else CMP.delete(id); $('cmp').disabled=CMP.size!==2; renderHist();});
   $('cmp').disabled=CMP.size!==2;}
-const METRIC={achieved_ops_s:'Requests per second',shed_pct:'Refused (try again), %',err_pct:'Errors, %',host_cpu_peak:'Busiest host CPU',cp_loop_lag_ms_peak:'Control plane delay, highest (ms)',state_loss:'Lost memory',p99_ms:'Slowest 1% (ms)',p50_ms:'Typical (ms)',n:'Requests'};
+const METRIC={achieved_ops_s:'Tracked API requests per second',shed_pct:'Tracked API refusals, %',err_pct:'Tracked API errors, %',host_cpu_peak:'Busiest host CPU',cp_health_ms_peak:'Health round-trip, highest (ms)',state_loss:'Reported state-loss signals',p99_ms:'Slowest 1% (ms)',p50_ms:'Typical (ms)',n:'Tracked requests'};
 async function compare(){const [a,b]=[...CMP]; $('cmpout').innerHTML='<div class=sub style="margin-top:12px">Comparing…</div>';
   try{const r=await api(`compare?a=${encodeURIComponent(a)}&b=${encodeURIComponent(b)}`); const A=r.a||{}, B=r.b||{}; const sa=A.summary||A, sb=B.summary||B;
    const la=(RUNS||[]).find(x=>x.id===a)||{}, lb=(RUNS||[]).find(x=>x.id===b)||{};
    const wf=[...new Set(Object.keys(sa.grades||{}).concat(Object.keys(sb.grades||{})))].sort();
    const d=r.delta||{}; const num=v=>typeof v==='number'?(v>0?'+':'')+(+v).toFixed(2):'—';
-   const val=(s,k)=>{const L=s.load||{}, P=s.peaks||{}; if(k in L)return L[k]; if(k==='host_cpu_peak')return P.host_cpu; if(k==='cp_loop_lag_ms_peak')return P.cp_loop_lag_ms; if(k==='state_loss')return nLoss(s.state_loss); return null;};
+   const val=(s,k)=>{const L=s.load||{}, P=s.peaks||{}; if(k in L)return L[k]; if(k==='host_cpu_peak')return P.host_cpu; if(k==='cp_health_ms_peak')return P.cp_health_ms; if(k==='state_loss')return s.state_loss==null?null:nLoss(s.state_loss); return null;};
    const rows=[];
    wf.forEach(w=>{const ga=(sa.grades||{})[w], gb=(sb.grades||{})[w]; rows.push(`<tr><td>${esc(wfName(w))}${cid(w)}</td><td>${ga?gradeH(ga):'—'}</td><td>${gb?gradeH(gb):'—'}</td><td class=n>${ga===gb?'<span class=sub>same</span>':'<span style="color:var(--warn)">changed</span>'}</td></tr>`);});
    for(const [k,v] of Object.entries(d)){ if(k==='grades')continue;
      if(v&&typeof v==='object'&&!Array.isArray(v)){ for(const [op,dv] of Object.entries(v)) rows.push(`<tr><td>${esc(METRIC[k]||humanize(k))}, ${esc(opName(op))}</td><td>${esc(((sa.load||{})[k]||{})[op]??'—')}</td><td>${esc(((sb.load||{})[k]||{})[op]??'—')}</td><td class=n>${num(dv&&typeof dv==='object'?dv.delta:dv)}</td></tr>`);}
      else rows.push(`<tr><td>${esc(METRIC[k]||humanize(k))}</td><td>${esc(v&&v.a!=null?v.a:(val(sa,k)??'—'))}</td><td>${esc(v&&v.b!=null?v.b:(val(sb,k)??'—'))}</td><td class=n>${num(v&&typeof v==='object'?v.delta:v)}</td></tr>`);}
-   $('cmpout').innerHTML=`<div class="card scroll" style="margin-top:12px"><table><thead><tr><th></th><th>${esc(labelOf(la))}${cid(a)}</th><th>${esc(labelOf(lb))}${cid(b)}</th><th class=n>Difference (second − first)</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;}
+   const eligibility=r.comparison;
+   const note=eligibility?.eligible?'Compatible recorded conditions; these are observed differences, not a causal or statistical performance win.':'Regression interpretation unavailable. Inspect side by side only; incompatible or missing evidence cannot establish a performance win.';
+   const reasons=eligibility?.reasons||[];
+   const details=reasons.length?`<details><summary>${reasons.length} recorded comparison limits</summary><ul>${reasons.map(x=>`<li>${x.run_id?cid(x.run_id)+' ':''}${esc(x.detail||x.code)}</li>`).join('')}</ul></details>`:'';
+   $('cmpout').innerHTML=`<div class="card scroll" style="margin-top:12px"><p class=meta>${esc(note)}</p>${details}<table><thead><tr><th></th><th>${esc(labelOf(la))}${cid(a)}</th><th>${esc(labelOf(lb))}${cid(b)}</th><th class=n>Observed difference (second − first)</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;}
   catch(x){$('cmpout').innerHTML=`<div class=err style="display:block">Could not compare: ${esc(x.message)}</div>`;}}
 
 // ---------------- boot ----------------
-async function loadCatalog(){try{CAT=await api('catalog'); $('eng').innerHTML=`${dot(CAT.mock?ST.warn:ST.good)}Load Lab · ${CAT.mock?'practice data, not a real engine':'engine ready'}`;
-   if(!spec.target){const t=(CAT.targets||[]).find(x=>!busyOf(x))||(CAT.targets||[])[0]; if(t)spec.target=t.id;}}
-  catch(x){CAT=null; $('eng').innerHTML=`${dot(ST.crit)}Load Lab · engine not answering (${esc(x.message)})`;}
-  renderTargets(); renderGenPicker(); renderGens(); renderWfs(); renderChecks(); renderPresets(); renderStart();}
-async function tick(){await loadCatalog(); await loadRuns(); let s=null; try{s=localStorage.getItem('ll_sel')}catch(e){}
+let BUILDER_SIGNATURE='';
+async function loadCatalog(){try{CAT=await api('catalog'); $('eng').innerHTML=CAT.mock?`${dot(ST.warn)}Practice data · not measured evidence`:'';
+   if(!spec.target){const t=(CAT.targets||[]).find(x=>!busyOf(x))||(CAT.targets||[])[0]; if(t)spec.target=t.id;}
+   $('recovery').disabled=LIM('max_recovery_s')==null;$('recoveryhint').textContent=LIM('max_recovery_s')==null?'This producer has no recovery instrument; missing evidence is not a pass.':'Recovery is measured separately; it cannot erase stress failures.';}
+  catch(x){CAT=null; $('eng').innerHTML=`${dot(ST.crit)}Evidence unavailable (${esc(x.message)})`;}
+  const writable=CAT&&!CAT.read_only&&!SOURCE_READ_ONLY;
+  $('builder').style.display=writable?'':'none';
+  if(!writable)$('stop').style.display='none';
+  BenchEvidence.mountBenchmark($('benchmark'),CAT?.benchmark,{view:'loads',sourceId:SOURCE,sourceLabel:$('source').selectedOptions[0]?.textContent||SOURCE});
+  BenchShell.update({id:SOURCE,label:$('source').selectedOptions[0]?.textContent||SOURCE},CAT?.benchmark,CAT?.read_only,CAT||{});
+  const signature=CAT?JSON.stringify([CAT.generators,CAT.workflows,CAT.checks,CAT.presets,CAT.scenario_matrix,CAT.limits]):'';
+  if(writable&&(!BUILDER_READY||signature!==BUILDER_SIGNATURE)){
+   const active=document.activeElement,inside=active&&$('builder').contains(active);
+   const focus=inside?{id:active.id,tag:active.tagName,attrs:[...active.attributes].filter(x=>x.name.startsWith('data-')).map(x=>[x.name,x.value]),start:active.selectionStart,end:active.selectionEnd}:null;
+   renderTargets();renderGenPicker();renderGens();renderWfs();renderChecks();renderPresets();renderScenario();BUILDER_READY=true;BUILDER_SIGNATURE=signature;
+   const replacement=focus?.id?$(focus.id):focus?.attrs.length?[...$('builder').querySelectorAll(focus.tag)].find(el=>focus.attrs.every(([key,value])=>el.getAttribute(key)===value)):null;
+   if(replacement){replacement.focus({preventScroll:true});if(focus.start!=null&&replacement.setSelectionRange)try{replacement.setSelectionRange(focus.start,focus.end)}catch(_error){}}
+  }else if(writable)renderTargets();
+  renderStart();}
+async function loadSources(){
+  const config=await api('sources');
+  const sources=config.sources||[];
+  const requested=new URLSearchParams(location.search).get('source')||config.default;
+  const selected=sources.find(s=>s.id===requested);
+  if(!selected)throw new Error('Unknown evidence source');
+  SOURCE=selected.id;SOURCE_READ_ONLY=!!selected.read_only;
+  $('source').innerHTML=sources.map(s=>`<option value="${esc(s.id)}">${esc(s.label)}</option>`).join('');
+  $('source').value=SOURCE;
+  $('source-scope').textContent=selected.read_only?'Read-only recorded evidence; scheduling and stop controls are unavailable.':'Recorded evidence; custom test controls are available in Advanced.';
+  $('source').onchange=()=>{const q=new URLSearchParams(location.search);q.set('source',$('source').value);q.delete('run');location.assign('/loadlab?'+q.toString());};
+}
+async function tick(){if(!SOURCE)try{await loadSources();}catch(x){$('eng').textContent='Evidence unavailable: '+x.message;BenchEvidence.mountBenchmark($('benchmark'),null,{view:'loads'});return;}
+  await loadCatalog(); await loadRuns(); let s=null; try{s=localStorage.getItem(selectionKey())}catch(e){}
   let q=null; try{q=new URLSearchParams(location.search).get('run')}catch(e){}
   if(!SEL){const act=(RUNS||[]).find(r=>r.state==='running')||(RUNS||[]).find(r=>ACTIVE.includes(r.state)); SEL=q||(act&&act.id)||s||((RUNS||[])[0]||{}).id||null;} await refreshRun();}
 try{const qs=String(location.search||'').replace(/([?&])run=[^&]*&?/,'$1').replace(/[?&]$/,''); document.querySelectorAll('#nav a[data-h]').forEach(a=>a.setAttribute('href','/'+qs+a.getAttribute('data-h')));}catch(e){}
 $('start').onclick=startRun; $('stop').onclick=stopRun; $('cmp').onclick=compare; $('ckq').oninput=renderChecks;
-['label','dur','reps','warm'].forEach(id=>$(id).oninput=renderStart);
+['label','dur','reps','warm','recovery'].forEach(id=>$(id).oninput=renderStart);
 let n=0; setInterval(async()=>{n++; if(RUN&&ACTIVE.includes(RUN.state))await refreshRun(); if(n%3===0)await loadRuns(); if(n%8===0)await loadCatalog();},2000);
-tick();
-</script></body></html>""")
+const requestedRunAnchor=location.hash==='#selected-run';
+tick().then(()=>{if(requestedRunAnchor&&RUN)revealSelectedRun();});
+</script></body></html>""")))

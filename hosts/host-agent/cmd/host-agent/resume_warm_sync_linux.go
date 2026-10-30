@@ -3,9 +3,13 @@
 package main
 
 import (
+	"encoding/binary"
+	"encoding/json"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -41,6 +45,14 @@ const syncWarmHotFrac = 0.8
 // syncWarmReaders read disjoint chunks in parallel, enough to keep an NVMe
 // RAID's queue busy without monopolising it.
 const syncWarmReaders = 4
+
+// syncWarmHotReaders read the hot-only plan. Its runs are small and scattered
+// (1,400-25,000 runs of a few pages each), so the warm waits on per-request
+// latency, not bandwidth, and needs a deeper queue than the 4 MiB sequential
+// chunks. Prod 2026-10-30, cold stop-snaps on .121/.122/.124/.125/.126
+// (PM9A3 RAID1), the same plan read cold twice per count: 4 readers p50
+// 96 ms (max 854 ms at 798 MiB), 16 readers 41 ms (240 ms), 32 readers 39 ms.
+const syncWarmHotReaders = 16
 
 // syncWarmChunk is one ReadAt.
 const syncWarmChunk = 4 << 20 // 4 MiB
@@ -95,6 +107,160 @@ func residentDataFraction(f *os.File, exts []fileExtent, dataBytes int64) float6
 	return float64(resident) / float64(dataBytes)
 }
 
+// residencySampleAbove: an image with more data than this has its residency
+// sampled (residentDataSample) instead of walked page by page. A
+// residencySampleWindow is read every residencySampleStride bytes of data.
+// Vars for tests.
+var (
+	residencySampleAbove  int64 = 1 << 30
+	residencySampleWindow int64 = 1 << 20
+	residencySampleStride int64 = 64 << 20
+)
+
+// residentDataSample is residentDataFraction over a 1/64 sample of the data
+// extents (a 1 MiB window every 64 MiB) once there is more than 1 GiB of data.
+// The answer only decides whether a warm is worth doing (>= syncWarmHotFrac),
+// so an estimate is enough. Small images are still measured exactly.
+func residentDataSample(f *os.File, exts []fileExtent, dataBytes int64) float64 {
+	if dataBytes <= residencySampleAbove {
+		return residentDataFraction(f, exts, dataBytes)
+	}
+	var sample []fileExtent
+	var sampled int64
+	for _, e := range exts {
+		for off, end := e.off, e.off+e.length; off < end; off += residencySampleStride {
+			n := residencySampleWindow
+			if rem := end - off; n > rem {
+				n = rem
+			}
+			sample = append(sample, fileExtent{off: off, length: n})
+			sampled += n
+		}
+	}
+	return residentDataFraction(f, sample, sampled)
+}
+
+// HOT-ONLY WARM (PT_RESUME_SYNC_WARM_HOT=1). CH patch 0008 records the pages an
+// on-demand restore served first (the guest's wake-up set) in memory-hot, and
+// the next restore replays them before anything else. The sync warm above reads
+// every data byte so that replay hits the cache; on a 12 GiB guest that is
+// ~12 GB at ~10 GB/s, the bulk of a resume (prod 2026-10-30: warm p90 ~1.5 s),
+// while its memory-hot names at most 65,536 pages (256 MiB), 2-15% of the data
+// on .125's 15 images. With the flag the sync warm reads only those pages'
+// file ranges, merged across small gaps; the async WILLNEED still follows for
+// the rest. Any doubt (no or bad memory-hot, a memory table that does not add
+// up to the file) falls back to the full warm.
+func stopSnapHotWarmOn() bool { return os.Getenv("PT_RESUME_SYNC_WARM_HOT") == "1" }
+
+// hotWarmGap: hot pages closer than this are read as one run.
+const hotWarmGap = 64 << 10
+
+// hotWarmMaxPages is CH's own cap on memory-hot (patch 0008 HOT_MAX_PAGES).
+const hotWarmMaxPages = 65536
+
+// snapshotMemoryRanges returns the guest RAM ranges of a CH snapshot, in the
+// order memory-ranges stores them back to back (memory-manager's memory_ranges).
+func snapshotMemoryRanges(statePath string) ([][2]uint64, error) {
+	b, err := os.ReadFile(statePath)
+	if err != nil {
+		return nil, err
+	}
+	var st struct {
+		Snapshots map[string]struct {
+			SnapshotData *struct {
+				State string `json:"state"`
+			} `json:"snapshot_data"`
+		} `json:"snapshots"`
+	}
+	if err := json.Unmarshal(b, &st); err != nil {
+		return nil, err
+	}
+	mm, ok := st.Snapshots["memory-manager"]
+	if !ok || mm.SnapshotData == nil {
+		return nil, errors.New("no memory-manager state")
+	}
+	var mms struct {
+		MemoryRanges struct {
+			Data []struct {
+				Gpa    uint64 `json:"gpa"`
+				Length uint64 `json:"length"`
+			} `json:"data"`
+		} `json:"memory_ranges"`
+	}
+	if err := json.Unmarshal([]byte(mm.SnapshotData.State), &mms); err != nil {
+		return nil, err
+	}
+	out := make([][2]uint64, 0, len(mms.MemoryRanges.Data))
+	for _, r := range mms.MemoryRanges.Data {
+		out = append(out, [2]uint64{r.Gpa, r.Length})
+	}
+	return out, nil
+}
+
+// hotWarmRuns maps snapDir's memory-hot ("PTHOT001", u64 count, u64 LE
+// guest-physical page addresses) onto memory-ranges file offsets and merges
+// them into sorted [offset, length] runs. It returns the runs and their bytes.
+func hotWarmRuns(snapDir string, fileSize int64) ([][2]int64, int64, error) {
+	data, err := os.ReadFile(filepath.Join(snapDir, "memory-hot"))
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(data) < 16 || string(data[:8]) != "PTHOT001" {
+		return nil, 0, errors.New("not a memory-hot file")
+	}
+	count := binary.LittleEndian.Uint64(data[8:16])
+	if count == 0 || count > hotWarmMaxPages || uint64(len(data)) != 16+8*count {
+		return nil, 0, errors.New("memory-hot count does not match its size")
+	}
+	ranges, err := snapshotMemoryRanges(filepath.Join(snapDir, "state.json"))
+	if err != nil {
+		return nil, 0, err
+	}
+	var sum uint64
+	for _, r := range ranges {
+		sum += r[1]
+	}
+	if len(ranges) == 0 || int64(sum) != fileSize {
+		return nil, 0, errors.New("memory table does not add up to memory-ranges")
+	}
+	page := int64(os.Getpagesize())
+	offs := make([]int64, 0, count)
+	for i := uint64(0); i < count; i++ {
+		gpa := binary.LittleEndian.Uint64(data[16+8*i:])
+		var base uint64
+		for _, r := range ranges {
+			if gpa >= r[0] && gpa < r[0]+r[1] {
+				if off := int64(base + gpa - r[0]); off+page <= fileSize {
+					offs = append(offs, off&^(page-1))
+				}
+				break
+			}
+			base += r[1]
+		}
+	}
+	if len(offs) == 0 {
+		return nil, 0, errors.New("no memory-hot page maps into memory-ranges")
+	}
+	sort.Slice(offs, func(a, b int) bool { return offs[a] < offs[b] })
+	var runs [][2]int64
+	var total int64
+	start, end := offs[0], offs[0]+page
+	flush := func() { runs = append(runs, [2]int64{start, end - start}); total += end - start }
+	for _, o := range offs[1:] {
+		if o < end {
+			continue // a duplicate
+		}
+		if o <= end+hotWarmGap && o+page-start <= syncWarmChunk {
+			end = o + page
+			continue
+		}
+		flush()
+		start, end = o, o+page
+	}
+	flush()
+	return runs, total, nil
+}
+
 // warmStopSnapMemorySync reads snapDir/memory-ranges' data extents into the page
 // cache before the guest starts, when they are mostly cold. It returns the bytes
 // read, the resident fraction found before reading (-1 if unmeasured), and a
@@ -117,7 +283,31 @@ func warmStopSnapMemorySync(sandboxID, snapDir string, budget time.Duration) (re
 	if dataBytes <= 0 {
 		return 0, residentBefore, "no data extents"
 	}
-	residentBefore = residentDataFraction(f, exts, dataBytes)
+	// The plan: every data extent in syncWarmChunk pieces, or (hot-only) the
+	// runs memory-hot names.
+	var plan [][2]int64
+	mode := "data"
+	var hotBytes int64
+	if stopSnapHotWarmOn() {
+		if runs, hb, herr := hotWarmRuns(snapDir, fi.Size()); herr == nil && hb < dataBytes/2 {
+			plan, mode, hotBytes = runs, "hot", hb
+		} else if herr != nil {
+			log.Printf("[host-agent] %s: hot-only warm not used (%v); warming every data byte", sandboxID, herr)
+		}
+	}
+	// Residency of what this warm would read: the hot runs exactly, or a sample
+	// of the data. mincore over a whole 12 GiB image walks ~3M page-cache slots
+	// and took 211-320 ms on prod (2026-10-30), longer than the hot warm it
+	// gated (132-233 ms).
+	if mode == "hot" {
+		runExts := make([]fileExtent, len(plan))
+		for i, r := range plan {
+			runExts[i] = fileExtent{off: r[0], length: r[1]}
+		}
+		residentBefore = residentDataFraction(f, runExts, hotBytes)
+	} else {
+		residentBefore = residentDataSample(f, exts, dataBytes)
+	}
 	if residentBefore >= syncWarmHotFrac {
 		return 0, residentBefore, "hot"
 	}
@@ -127,13 +317,28 @@ func warmStopSnapMemorySync(sandboxID, snapDir string, budget time.Duration) (re
 	if limit <= 0 {
 		return 0, residentBefore, "memory tight"
 	}
+	if plan == nil {
+		for _, e := range exts {
+			for off, end := e.off, e.off+e.length; off < end; off += syncWarmChunk {
+				n := int64(syncWarmChunk)
+				if rem := end - off; n > rem {
+					n = rem
+				}
+				plan = append(plan, [2]int64{off, n})
+			}
+		}
+	}
 
+	readers := syncWarmReaders
+	if mode == "hot" {
+		readers = syncWarmHotReaders
+	}
 	type job struct{ off, n int64 }
-	jobs := make(chan job, syncWarmReaders*2)
+	jobs := make(chan job, readers*2)
 	deadline := time.Now().Add(budget)
 	var total atomic.Int64
 	var wg sync.WaitGroup
-	for i := 0; i < syncWarmReaders; i++ {
+	for i := 0; i < readers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -149,27 +354,21 @@ func warmStopSnapMemorySync(sandboxID, snapDir string, budget time.Duration) (re
 	}
 	t0 := time.Now()
 	var queued int64
-feed:
-	for _, e := range exts {
-		for off, end := e.off, e.off+e.length; off < end; off += syncWarmChunk {
-			if queued >= limit || time.Now().After(deadline) {
-				break feed
-			}
-			n := int64(syncWarmChunk)
-			if rem := end - off; n > rem {
-				n = rem
-			}
-			if rem := limit - queued; n > rem {
-				n = rem
-			}
-			jobs <- job{off, n}
-			queued += n
+	for _, r := range plan {
+		if queued >= limit || time.Now().After(deadline) {
+			break
 		}
+		n := r[1]
+		if rem := limit - queued; n > rem {
+			n = rem
+		}
+		jobs <- job{r[0], n}
+		queued += n
 	}
 	close(jobs)
 	wg.Wait()
 	read = total.Load()
-	log.Printf("[perf] %s memWarmSync read=%dMiB of data=%dMiB (resident before %.0f%%) in %dms budget=%dms",
-		sandboxID, read>>20, dataBytes>>20, 100*residentBefore, time.Since(t0).Milliseconds(), budget.Milliseconds())
+	log.Printf("[perf] %s memWarmSync mode=%s read=%dMiB of data=%dMiB (resident before %.0f%%) in %dms budget=%dms",
+		sandboxID, mode, read>>20, dataBytes>>20, 100*residentBefore, time.Since(t0).Milliseconds(), budget.Milliseconds())
 	return read, residentBefore, ""
 }

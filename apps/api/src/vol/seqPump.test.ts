@@ -81,7 +81,7 @@ describe('the pump', () => {
     const hosts = fakeHosts();
     const sq = fakeSequencer();
     const reps = [rep('vnr_A', 'h1'), rep('vnr_B', 'h2'), rep('vnr_C', 'h3')];
-    const pump = createSeqPump({ isLeader: () => true, transport: hosts.transport, list: async () => reps, sequence: sq.sequence, waitMs: 50, log: () => {} });
+    const pump = createSeqPump({ isLeader: () => true, transport: hosts.transport, list: async () => reps, sequence: sq.sequence, handed: async () => {}, waitMs: 50, log: () => {} });
     await pump.tick();
     await until(() => hosts.pulls.filter((p) => p.ip === 'ip-h1').length > 0);
     // Each poll names the host's streaming replicas.
@@ -105,12 +105,30 @@ describe('the pump', () => {
     await pump.stop();
   });
 
+  test('a slow hand-over is reported with where its time went', async () => {
+    const hosts = fakeHosts();
+    const sq = fakeSequencer({ delayMs: () => 120 });
+    const reps = [rep('vnr_A', 'h1'), rep('vnr_B', 'h2')];
+    const pump = createSeqPump({ isLeader: () => true, transport: hosts.transport, list: async () => reps, sequence: sq.sequence, handed: async () => {}, waitMs: 50, log: () => {} });
+    await pump.tick();
+    await until(() => hosts.pulls.some((p) => p.ip === 'ip-h1'));
+    hosts.hand('ip-h1', { replicaId: 'vnr_A', epoch: 1, boot: 'b', ops: [{ clientSeq: 1, path: 'x' }] });
+    await until(() => hosts.pushes.length >= 1);
+    await pump.drain();
+    const t = pump.timings();
+    expect(t.totalMs.n).toBe(1);
+    expect(t.slow).toHaveLength(1);
+    expect(t.slow[0]).toMatchObject({ replicaId: 'vnr_A', to: 'vnr_B' });
+    expect(t.slow[0].seqMs).toBeGreaterThanOrEqual(100);
+    await pump.stop();
+  });
+
   test('two writers at once: each replica is pushed in seq order, and a failed push restarts its chain', async () => {
     const hosts = fakeHosts();
     // A's hand-over is slower to sequence than B's: its seqs are still lower.
     const sq = fakeSequencer({ delayMs: (r) => (r === 'vnr_A' ? 40 : 0) });
     const reps = [rep('vnr_A', 'h1'), rep('vnr_B', 'h2'), rep('vnr_C', 'h3')];
-    const pump = createSeqPump({ isLeader: () => true, transport: hosts.transport, list: async () => reps, sequence: sq.sequence, waitMs: 50, log: () => {} });
+    const pump = createSeqPump({ isLeader: () => true, transport: hosts.transport, list: async () => reps, sequence: sq.sequence, handed: async () => {}, waitMs: 50, log: () => {} });
     await pump.tick();
     await until(() => hosts.pulls.length >= 3);
     for (let i = 0; i < 5; i++) {
@@ -141,7 +159,7 @@ describe('the pump', () => {
     const sq = fakeSequencer({ fenced: new Set(['vnr_A']) });
     let leader = true;
     const reps = [rep('vnr_A', 'h1'), rep('vnr_B', 'h2')];
-    const pump = createSeqPump({ isLeader: () => leader, transport: hosts.transport, list: async () => reps, sequence: sq.sequence, waitMs: 50, log: () => {} });
+    const pump = createSeqPump({ isLeader: () => leader, transport: hosts.transport, list: async () => reps, sequence: sq.sequence, handed: async () => {}, waitMs: 50, log: () => {} });
     await pump.tick();
     await until(() => hosts.pulls.length >= 2);
     hosts.hand('ip-h1', { replicaId: 'vnr_A', epoch: 1, boot: 'b', ops: [{ clientSeq: 4, path: 'x' }] });
@@ -161,7 +179,7 @@ describe('the pump', () => {
     const hosts = fakeHosts();
     const sq = fakeSequencer();
     let reps = [rep('vnr_A', 'h1')];
-    const pump = createSeqPump({ isLeader: () => true, transport: hosts.transport, list: async () => reps, sequence: sq.sequence, waitMs: 10_000, log: () => {} });
+    const pump = createSeqPump({ isLeader: () => true, transport: hosts.transport, list: async () => reps, sequence: sq.sequence, handed: async () => {}, waitMs: 10_000, log: () => {} });
     await pump.tick();
     await until(() => hosts.pulls.length === 1);
     reps = [rep('vnr_A', 'h1'), rep('vnr_X', 'h1', 'vol_W')];

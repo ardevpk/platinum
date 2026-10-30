@@ -41,13 +41,17 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
 
 // buildScratchDir is where template-from-docker.sh stages its WORK dir (see the
@@ -64,6 +68,7 @@ const buildScratchGrace = 6 * time.Hour
 // Best-effort and non-fatal — logs what it frees, never aborts the host-agent.
 func gcBuildStore() {
 	reapBuildScratch()
+	reapBuildLeaves(time.Now())
 	// Keep the layer cache unless the disk needs the space. A build that starts
 	// warm is worth hundreds of seconds; a build that ENOSPCs is worth nothing.
 	if free := layerCacheFreePct(); shouldEvictLayerCache(free) {
@@ -74,10 +79,81 @@ func gcBuildStore() {
 	}
 }
 
+// reapBuildLeaves removes the empty per-build cgroup leaves killed builds leave
+// in the build slice. crun removes a rootful build's b-<n> leaf when the build
+// ends, and the agent a rootless build's r-<n>, but a build SIGKILLed by a
+// cancel, a ceiling or an agent restart leaves its leaf behind (26 on one Dev
+// host's old top-level cgroup, 2026-10-29). A leaf is removed only once the
+// time in its own name is past twice buildWallCeiling, so a starting build's
+// still-empty leaf is never raced, and rmdir itself refuses one that holds a
+// process. Nothing else under the slice is touched: systemd's scopes and the
+// rootless launcher's shared leaf do not have that name. The top-level
+// pt-builds.slice cgroup the leaves were made in before 2026-10-29 is swept the
+// same way; nothing creates leaves there any more.
+func reapBuildLeaves(now time.Time) int {
+	n := 0
+	for _, rel := range []string{l2iso.BuildSlice, legacyBuildCgroup} {
+		dir := filepath.Join(buildCgroupRoot, rel)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		removed := 0
+		for _, e := range entries {
+			started, ok := buildLeafTime(e.Name())
+			if !e.IsDir() || !ok || now.Sub(started) < 2*buildWallCeiling {
+				continue
+			}
+			if os.Remove(filepath.Join(dir, e.Name())) == nil {
+				removed++
+			}
+		}
+		if removed > 0 {
+			log.Printf("[build-gc] removed %d empty cgroup leaf(s) killed builds left in %s", removed, dir)
+		}
+		n += removed
+	}
+	return n
+}
+
+// legacyBuildCgroup is the top-level cgroup podman's leaves were made in while
+// --cgroup-parent was "pt-builds.slice/b-<n>" (outside systemd's slice).
+const legacyBuildCgroup = "pt-builds.slice"
+
+// buildLeafTime parses a leaf name podmanCgroupParentArgs or rootlessBuildCgroup
+// made, b-<unix nanos>-<seq> or r-<unix nanos>-<seq>.
+func buildLeafTime(name string) (time.Time, bool) {
+	if !strings.HasPrefix(name, "b-") && !strings.HasPrefix(name, "r-") {
+		return time.Time{}, false
+	}
+	parts := strings.Split(name[2:], "-")
+	if len(parts) != 2 {
+		return time.Time{}, false
+	}
+	ns, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || ns <= 0 {
+		return time.Time{}, false
+	}
+	if _, err := strconv.ParseUint(parts[1], 10, 64); err != nil {
+		return time.Time{}, false
+	}
+	return time.Unix(0, ns), true
+}
+
 // reapBuildScratch removes build-tmp/* entries older than the grace window. These
 // are only ever created by template-from-docker.sh's mktemp; a live build's dir has
 // a fresh mtime and is skipped. On SIGKILL the script's EXIT trap doesn't run and
 // the dir leaks — this is the backstop.
+//
+// A dir leaked that way can still hold the build's chroot mounts: /proc, /sys and
+// a bind of the HOST'S /dev at <dir>/rfs/dev (scripts from before the chroot ran
+// in a mount namespace of its own leave them in the host's). os.RemoveAll walked
+// into that bind and unlinked every device node the host had (prod node-4,
+// 2026-10-21, see nocross.go), then failed EBUSY on the mount point, kept the dir,
+// and did it again every hour. So: detach whatever is mounted under the dir (it
+// is the debris of a build that died hours ago), refuse the dir if anything is
+// still mounted there, and delete with removeAllNoCross, which cannot descend
+// into another filesystem even if a mount appears after the check.
 func reapBuildScratch() {
 	root := buildScratchDir()
 	entries, err := os.ReadDir(root)
@@ -94,7 +170,17 @@ func reapBuildScratch() {
 		if time.Since(fi.ModTime()) < buildScratchGrace {
 			continue // possibly a live build — leave it
 		}
-		if err := os.RemoveAll(p); err != nil {
+		n, err := detachMountsUnder(p)
+		if n > 0 {
+			e := fmt.Errorf("detached %d mount(s) a killed build left under %s (its chroot /proc, /sys, /dev)", n, p)
+			log.Printf("[build-gc] WARNING %v", e)
+			captureErr(e, "build-gc", map[string]string{"host": hostID, "dir": p})
+		}
+		if err != nil {
+			log.Printf("[build-gc] scratch reap %s: NOT removed, a mount may remain under it: %v", p, err)
+			continue
+		}
+		if err := removeAllNoCross(p); err != nil {
 			log.Printf("[build-gc] scratch reap %s: %v", p, err)
 			continue
 		}
@@ -186,14 +272,26 @@ func podmanImagePrune(aggressive bool) {
 		return
 	}
 	defer releaseAllBuildSlots()
+	runPodmanPrune(podmanPruneArgs(aggressive, os.Geteuid() == 0), aggressive, "")
+	// PT_BUILD_ROOTLESS=1 builds commit to pt-builder's own store (build_rootless.go).
+	if buildRootless() {
+		if l, err := rootlessLauncher(); err == nil {
+			runPodmanPrune(rootlessPruneArgs(l, aggressive, os.Geteuid() == 0), aggressive, "rootless ")
+		}
+	}
+}
+
+func runPodmanPrune(args []string, aggressive bool, store string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-
-	args := podmanPruneArgs(aggressive, os.Geteuid() == 0)
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
-	out, err := cmd.CombinedOutput()
+	// stdout only for the count: a rootless podman warns on stderr when it
+	// starts its pause process, and a warning is not a pruned image.
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		log.Printf("[build-gc] podman image prune failed (retries next cycle): %v — %s", err, strings.TrimSpace(string(out)))
+		log.Printf("[build-gc] %spodman image prune failed (retries next cycle): %v — %s", store, err, strings.TrimSpace(stderr.String()+string(out)))
 		return
 	}
 	// prune prints one image ID per reclaimed image; count non-empty lines.
@@ -208,7 +306,7 @@ func podmanImagePrune(aggressive bool) {
 		if aggressive {
 			mode = "ALL (disk pressure)"
 		}
-		log.Printf("[build-gc] pruned %d unused podman image(s) [%s]", n, mode)
+		log.Printf("[build-gc] pruned %d unused %spodman image(s) [%s]", n, store, mode)
 	}
 }
 

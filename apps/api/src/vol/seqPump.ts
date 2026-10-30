@@ -23,6 +23,7 @@
 // flag off for every org, the pump holds no connection at all.
 
 import { sequenceStream, streamReplicas, type SequenceResult, type StreamReplica } from './seqStream';
+import { recordLogHanded } from './driveLog';
 import { VSOCK_PROXY_PORT_EXPORT, VSOCK_PROXY_TOKEN_EXPORT, vsockProxyTLSOpts } from '../invmAgent';
 
 export type SeqAck = { replicaId: string; epoch: number; boot: string; upTo: number; fenced?: boolean };
@@ -67,11 +68,43 @@ export type PumpStats = {
   pushes: number; pushErrors: number; gaps: number; fenced: number; refused: number; lastPushMs: number;
 };
 
+/** Where a hand-over's time went, from the poll that brought it to the push that delivered it. */
+export type HandOverTiming = { at: string; replicaId: string; to: string; lockMs: number; seqMs: number; queueMs: number; pushMs: number; totalMs: number };
+export type PumpTimings = {
+  seqMs: Pct; pushMs: Pct; totalMs: Pct;
+  /** The latest hand-overs that took SLOW_MS or more end to end. */
+  slow: HandOverTiming[];
+};
+type Pct = { n: number; p50: number | null; p99: number | null; max: number | null };
+
+const SLOW_MS = 100;
+const WINDOW = 1024;
+
+function window() {
+  const xs: number[] = [];
+  return {
+    add(x: number) { xs.push(x); if (xs.length > WINDOW) xs.shift(); },
+    pct(): Pct {
+      if (!xs.length) return { n: 0, p50: null, p99: null, max: null };
+      const s = [...xs].sort((a, b) => a - b);
+      return { n: s.length, p50: s[Math.floor(s.length / 2)], p99: s[Math.min(s.length - 1, Math.floor(s.length * 0.99))], max: s[s.length - 1] };
+    },
+  };
+}
+
 export type PumpOpts = {
   isLeader: () => boolean;
   transport?: Transport;
   list?: () => Promise<StreamReplica[]>;
   sequence?: (hostId: string, body: unknown) => Promise<SequenceResult>;
+  /**
+   * Record that a push hands a replica's epoch the log rows up to `last`,
+   * before it goes out (driveLog.ts recordLogHanded): a version handed to a
+   * replica is one its commit may remove a copy of (commits.ts
+   * givenRemovedCopies). A push whose record fails is not sent; the replica
+   * reads those rows from the log, which records them.
+   */
+  handed?: (replicaId: string, epoch: number, last: number) => Promise<void>;
   refreshMs?: number;
   waitMs?: number;
   log?: (msg: string) => void;
@@ -81,9 +114,13 @@ export function createSeqPump(opts: PumpOpts) {
   const transport = opts.transport ?? httpTransport;
   const list = opts.list ?? (() => streamReplicas());
   const sequence = opts.sequence ?? sequenceStream;
+  const handed = opts.handed ?? ((id: string, epoch: number, last: number) => recordLogHanded(id, last, epoch));
   const waitMs = opts.waitMs ?? PULL_WAIT_MS;
   const log = opts.log ?? ((m: string) => console.log(m));
   const stats: PumpStats = { hosts: 0, replicas: 0, pulls: 0, pullErrors: 0, batches: 0, ops: 0, pushes: 0, pushErrors: 0, gaps: 0, fenced: 0, refused: 0, lastPushMs: 0 };
+  const seqW = window(), pushW = window(), totalW = window();
+  const slow: HandOverTiming[] = [];
+  const now = () => performance.now();
 
   let replicas: StreamReplica[] = [];
   const byId = new Map<string, StreamReplica>();
@@ -113,14 +150,36 @@ export function createSeqPump(opts: PumpOpts) {
     }
   }
 
-  function queuePush(t: StreamReplica, r: Extract<SequenceResult, { kind: 'ok' }>) {
+  type Clock = { replicaId: string; polled: number; lockMs: number; seqMs: number; queued: number };
+  function timed(c: Clock, to: string, started: number) {
+    const done = now();
+    const t: HandOverTiming = {
+      at: new Date().toISOString(), replicaId: c.replicaId, to,
+      lockMs: +c.lockMs.toFixed(1), seqMs: +c.seqMs.toFixed(1), queueMs: +(started - c.queued).toFixed(1),
+      pushMs: +(done - started).toFixed(1), totalMs: +(done - c.polled).toFixed(1),
+    };
+    pushW.add(t.pushMs); totalW.add(t.totalMs);
+    if (t.totalMs >= SLOW_MS) { slow.push(t); if (slow.length > 32) slow.shift(); }
+  }
+
+  function queuePush(t: StreamReplica, r: Extract<SequenceResult, { kind: 'ok' }>, clock: Clock) {
     const run = async () => {
       const prev = pushed.get(t.id) ?? r.fresh[0].seq - 1;
       const t0 = Date.now();
+      const started = now();
+      try {
+        await handed(t.id, t.epoch, r.last);
+      } catch (e: any) {
+        stats.pushErrors++;
+        pushed.delete(t.id);
+        if (stats.pushErrors % 50 === 1) log(`[vol-seq] push to ${t.id} on ${t.hostId}: not recorded: ${e?.message ?? e}`);
+        return;
+      }
       try {
         const resp = await transport.push(t.ip, { replicaId: t.id, epoch: t.epoch, prev, last: r.last, entries: r.fresh });
         stats.pushes++;
         stats.lastPushMs = Date.now() - t0;
+        timed(clock, t.id, started);
         if (resp.gap) stats.gaps++;
         pushed.set(t.id, resp.cursor);
       } catch (e: any) {
@@ -136,16 +195,20 @@ export function createSeqPump(opts: PumpOpts) {
     void next.finally(() => { if (chains.get(t.id) === next) chains.delete(t.id); });
   }
 
-  async function handle(hostId: string, b: PullBatch): Promise<SeqAck> {
+  async function handle(hostId: string, b: PullBatch, polled: number): Promise<SeqAck> {
     const upTo = Math.max(0, ...b.ops.map((o) => Number(o.clientSeq) || 0));
     const ack: SeqAck = { replicaId: b.replicaId, epoch: b.epoch, boot: b.boot, upTo };
     const volumeId = byId.get(b.replicaId)?.volumeId ?? b.replicaId;
     stats.batches++;
     stats.ops += b.ops.length;
     const res = await withVolume(volumeId, async () => {
+      const locked = now();
       const r = await sequence(hostId, b);
+      const sequenced = now();
+      seqW.add(sequenced - locked);
       if (r.kind === 'ok' && r.fresh.length) {
-        for (const t of replicas) if (t.volumeId === r.volumeId && t.id !== b.replicaId) queuePush(t, r);
+        const clock: Clock = { replicaId: b.replicaId, polled, lockMs: locked - polled, seqMs: sequenced - locked, queued: sequenced };
+        for (const t of replicas) if (t.volumeId === r.volumeId && t.id !== b.replicaId) queuePush(t, r, clock);
       }
       return r;
     });
@@ -179,9 +242,10 @@ export function createSeqPump(opts: PumpOpts) {
         backoff = Math.min(backoff * 2, 10_000);
         continue;
       }
+      const polled = now();
       for (const b of resp.batches ?? []) {
         if (!b || !Array.isArray(b.ops) || !b.ops.length) continue;
-        try { acks.push(await handle(hostId, b)); } catch (e: any) {
+        try { acks.push(await handle(hostId, b, polled)); } catch (e: any) {
           // The database went away mid-hand-over: not acknowledged, so the
           // host sends it again (the log dedupes what was written).
           log(`[vol-seq] sequence ${b.replicaId}: ${e?.message ?? e}`);
@@ -233,6 +297,7 @@ export function createSeqPump(opts: PumpOpts) {
 
   return {
     stats: () => ({ ...stats }),
+    timings: (): PumpTimings => ({ seqMs: seqW.pct(), pushMs: pushW.pct(), totalMs: totalW.pct(), slow: [...slow] }),
     tick,
     start() {
       if (timer) return;
@@ -271,4 +336,8 @@ export function startSeqPump(isLeader: () => boolean): void {
 
 export function seqPumpStats(): PumpStats | null {
   return pump?.stats() ?? null;
+}
+
+export function seqPumpTimings(): PumpTimings | null {
+  return pump?.timings() ?? null;
 }

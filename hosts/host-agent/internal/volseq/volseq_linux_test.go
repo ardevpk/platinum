@@ -243,7 +243,8 @@ func newReplica(t *testing.T, id string, read Reader) *replica {
 		Hooks: hooks{busy: func(st Stat) bool { return r.busy != nil && r.busy(st) }}, Signal: r.sig,
 		// Flushed by hand (settle): the tests decide when a path is read.
 		Debounce: time.Hour, MaxDelay: time.Hour, BusyRetry: 5 * time.Millisecond, BusyGiveUp: time.Second})
-	r.app = NewApplier(ApplierConfig{ReplicaID: id, FS: r.fs, Versions: r.ver, Target: r.tgt, Cursors: r.cur, Read: read})
+	t.Cleanup(r.prod.Close)
+	r.app = NewApplier(ApplierConfig{ReplicaID: id, FS: r.fs, Producer: r.prod, Target: r.tgt, Cursors: r.cur, Read: read})
 	return r
 }
 
@@ -480,14 +481,16 @@ func TestPushTwiceOrAfterARestartAppliesNothingTwice(t *testing.T) {
 		t.Fatalf("again: %+v", r2)
 	}
 	// An agent restart: a new applier (and table) on the same cursor.
-	fresh := NewApplier(ApplierConfig{ReplicaID: b.id, FS: b.fs, Versions: NewVersions(), Target: b.tgt, Cursors: b.cur})
+	freshProducer := NewProducer(ProducerConfig{ReplicaID: b.id, FS: b.fs, Versions: NewVersions(), Hooks: hooks{}})
+	t.Cleanup(freshProducer.Close)
+	fresh := NewApplier(ApplierConfig{ReplicaID: b.id, FS: b.fs, Producer: freshProducer, Target: b.tgt, Cursors: b.cur})
 	r3, _ := fresh.Push(context.Background(), req)
 	if r3.Applied != 0 {
 		t.Fatalf("after a restart: %+v", r3)
 	}
 	// Even with no cursor at all the guard keeps it from applying twice:
 	// each file is there already, or no longer what the entry was based on.
-	blank := NewApplier(ApplierConfig{ReplicaID: b.id, FS: b.fs, Versions: b.ver, Target: b.tgt, Cursors: &memCursors{m: map[string]int64{}}})
+	blank := NewApplier(ApplierConfig{ReplicaID: b.id, FS: b.fs, Producer: b.prod, Target: b.tgt, Cursors: &memCursors{m: map[string]int64{}}})
 	r4, _ := blank.Push(context.Background(), req)
 	if r4.Applied != 0 || r4.There != 5 {
 		t.Fatalf("with no cursor: %+v", r4)
@@ -586,6 +589,125 @@ func TestARaceIsLeftToTheMergeAndNothingIsLost(t *testing.T) {
 	c.hand(a, false)
 	if read := func() string { x, _ := os.ReadFile(filepath.Join(d.root, "e")); return string(x) }(); read != "d edits" {
 		t.Fatalf("d's own edit was written over: %q", read)
+	}
+}
+
+type afterAdoptTarget struct {
+	Target
+	after func()
+}
+
+func (t afterAdoptTarget) Adopt(ctx context.Context, recs []Record) error {
+	if err := t.Target.Adopt(ctx, recs); err != nil {
+		return err
+	}
+	t.after()
+	return nil
+}
+
+func TestIncomingStreamKeepsSameMetadataGuestEdit(t *testing.T) {
+	for _, action := range []string{"put", "del", "relabel"} {
+		for _, phase := range []string{"debounced", "snapshot-reading", "during-record", "published-during-record"} {
+			t.Run(action+"/"+phase, func(t *testing.T) {
+				c := newCluster(t, 2)
+				a, b := c.reps[0], c.reps[1]
+				a.write(t, "f", "base")
+				a.settle()
+				c.hand(a, false)
+				base, ok := b.ver.Get("f")
+				if !ok {
+					t.Fatal("initial file version is missing")
+				}
+				before, err := b.fs.Lstat("f")
+				if err != nil {
+					t.Fatal(err)
+				}
+				full := filepath.Join(b.root, "f")
+				rewrite := func() {
+					if err := os.WriteFile(full, []byte("mine"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					stamp := time.Unix(0, before.MtimeNs)
+					if err := os.Chtimes(full, stamp, stamp); err != nil {
+						t.Fatal(err)
+					}
+					after, err := b.fs.Lstat("f")
+					if err != nil || !before.Same(after) {
+						t.Fatalf("fixture must retain cached metadata: before=%+v after=%+v err=%v", before, after, err)
+					}
+					b.prod.Note("f")
+				}
+				var release func()
+				switch phase {
+				case "debounced":
+					rewrite()
+				case "snapshot-reading":
+					fs := &pausedProducerSnapshotFS{
+						FS: b.fs, captured: make(chan struct{}), resume: make(chan struct{}),
+					}
+					b.prod.cfg.FS = fs // no snapshot has started on this producer
+					rewrite()
+					done := make(chan struct{})
+					go func() { b.prod.Flush(); close(done) }()
+					var once sync.Once
+					release = func() { once.Do(func() { close(fs.resume); <-done }) }
+					t.Cleanup(release)
+					select {
+					case <-fs.captured:
+					case <-time.After(5 * time.Second):
+						t.Fatal("guest snapshot did not reach the read barrier")
+					}
+				default:
+					b.app.cfg.Target = afterAdoptTarget{Target: b.tgt, after: func() {
+						rewrite()
+						if phase == "published-during-record" {
+							b.settle()
+						}
+					}}
+				}
+				var canonical string
+				if action == "relabel" {
+					canonical = NewVid()
+					seq := b.app.Cursor() + 1
+					e := Entry{Seq: seq, Path: "f", Op: "put", Vid: canonical, BaseVid: base.Vid, StreamVid: base.Vid,
+						Size: 4, MountID: a.id, Inline: true, Data: []byte("base")}
+					resp, err := b.app.Push(context.Background(), PushReq{ReplicaID: b.id, Epoch: 1, Prev: seq - 1, Last: seq, Entries: []Entry{e}})
+					if err != nil || resp.Applied != 0 || resp.Kept != 1 || resp.Cursor != seq {
+						t.Fatalf("relabel claimed a local edit: %+v %v", resp, err)
+					}
+				} else {
+					if action == "del" {
+						a.remove(t, "f")
+					} else {
+						a.write(t, "f", "next")
+					}
+					a.settle()
+					c.hand(a, false)
+				}
+				got, err := os.ReadFile(full)
+				if err != nil || string(got) != "mine" {
+					t.Fatalf("incoming stream overwrote a noted local edit: got %q err=%v", got, err)
+				}
+				if release != nil {
+					release()
+				}
+				b.settle()
+				ops := b.prod.Pending(10, 1<<20)
+				if len(ops) != 1 || string(ops[0].Data) != "mine" || ops[0].BaseVid != base.Vid {
+					t.Fatalf("local edit lost its bytes or handoff base: %+v", ops)
+				}
+				if canonical != "" {
+					seq := b.app.Cursor() + 1
+					e := Entry{Seq: seq, Path: "f", Op: "put", Vid: NewVid(), BaseVid: canonical,
+						Size: 4, MountID: a.id, Inline: true, Data: []byte("evil")}
+					resp, err := b.app.Push(context.Background(), PushReq{ReplicaID: b.id, Epoch: 1, Prev: seq - 1, Last: seq, Entries: []Entry{e}})
+					got, readErr := os.ReadFile(full)
+					if err != nil || resp.Kept != 1 || readErr != nil || string(got) != "mine" {
+						t.Fatalf("relabel exposed local bytes as the remote version: %+v %v bytes=%q read=%v", resp, err, got, readErr)
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -885,14 +1007,159 @@ func TestAChangeIsReadByItselfAfterTheDebounce(t *testing.T) {
 		_ = os.WriteFile(filepath.Join(root, "g"), []byte(fmt.Sprint(i)), 0o644)
 		p.Note("g")
 	}
-	time.Sleep(50 * time.Millisecond)
-	ops := p.Pending(100, 1<<20)
-	if len(ops) < 2 || len(ops) > 40 || string(ops[len(ops)-1].Data) != "49" {
-		t.Fatalf("%d ops, last %q", len(ops), ops[len(ops)-1].Data)
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	var ops []Op
+	for {
+		ops = p.Pending(100, 1<<20)
+		if len(ops) >= 2 && string(ops[len(ops)-1].Data) == "49" {
+			break
+		}
+		select {
+		case <-sig:
+		case <-deadline.C:
+			t.Fatalf("final write was not queued: %+v", ops)
+		}
 	}
 	p.Ack(ops[len(ops)-1].ClientSeq)
 	if s := p.Stats(); s.Queued != 0 || s.Acked != int64(len(ops)) {
 		t.Fatalf("%+v", s)
+	}
+}
+
+func TestNotedSameMetadataRewriteCarriesNewBytes(t *testing.T) {
+	root := t.TempDir()
+	fs := HostFS{Root: root}
+	p := NewProducer(ProducerConfig{
+		ReplicaID: "vnr_A", Epoch: 1, Boot: "b", FS: fs, Versions: NewVersions(),
+		Hooks: hooks{}, Debounce: time.Hour, MaxDelay: time.Hour,
+	})
+	defer p.Close()
+	full := filepath.Join(root, "f")
+	if err := os.WriteFile(full, []byte("48"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p.Note("f")
+	p.Flush()
+	first := p.Pending(10, 1<<20)
+	if len(first) != 1 || string(first[0].Data) != "48" {
+		t.Fatalf("initial snapshot: %+v", first)
+	}
+	previous := first[0]
+	p.Ack(previous.ClientSeq)
+	before, err := fs.Lstat("f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte("49"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// In-place tools may preserve mtime; rapid writes can also share a
+	// filesystem timestamp tick. Neither makes same-size bytes unchanged.
+	stamp := time.Unix(0, before.MtimeNs)
+	if err := os.Chtimes(full, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	after, err := fs.Lstat("f")
+	if err != nil || !before.Same(after) {
+		t.Fatalf("fixture must retain the cached metadata: before=%+v after=%+v err=%v", before, after, err)
+	}
+	p.Note("f")
+	p.Flush()
+	ops := p.Pending(10, 1<<20)
+	if len(ops) != 1 || string(ops[0].Data) != "49" {
+		t.Fatalf("noted rewrite was lost behind unchanged metadata: %+v", ops)
+	}
+	if ops[0].ClientSeq != previous.ClientSeq+1 || ops[0].BaseVid != previous.Vid {
+		t.Fatalf("rewrite does not replace the acknowledged version: %+v", ops[0])
+	}
+}
+
+// Pause only the first completed real filesystem snapshot, not subsequent reads.
+// This lets a competing flush finish first unless the producer orders its reads.
+type pausedProducerSnapshotFS struct {
+	FS
+	mu       sync.Mutex
+	paused   bool
+	captured chan struct{}
+	resume   chan struct{}
+}
+
+func (f *pausedProducerSnapshotFS) ReadFile(p string, max int64) ([]byte, Stat, error) {
+	data, st, err := f.FS.ReadFile(p, max)
+	if err != nil {
+		return data, st, err
+	}
+	f.mu.Lock()
+	pause := !f.paused
+	f.paused = true
+	f.mu.Unlock()
+	if pause {
+		close(f.captured)
+		<-f.resume
+	}
+	return data, st, nil
+}
+
+func TestConcurrentFlushesPreserveFileVersionOrder(t *testing.T) {
+	root := t.TempDir()
+	fs := &pausedProducerSnapshotFS{
+		FS: HostFS{Root: root}, captured: make(chan struct{}), resume: make(chan struct{}),
+	}
+	versions := NewVersions()
+	p := NewProducer(ProducerConfig{
+		ReplicaID: "vnr_A", Epoch: 1, Boot: "b", FS: fs, Versions: versions,
+		Hooks: hooks{}, Debounce: time.Hour, MaxDelay: time.Hour,
+	})
+	defer p.Close()
+	release := sync.OnceFunc(func() { close(fs.resume) })
+	defer release()
+	wait := func(label string, done <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s did not complete", label)
+		}
+	}
+	write := func(data string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, "g"), []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("48")
+	p.Note("g")
+	firstDone := make(chan struct{})
+	go func() { p.Flush(); close(firstDone) }()
+	wait("first snapshot", fs.captured)
+	write("49")
+	noted := make(chan struct{})
+	go func() { p.Note("g"); close(noted) }()
+	wait("note during a blocked read", noted)
+	secondDone := make(chan struct{})
+	go func() { p.Flush(); close(secondDone) }()
+	select {
+	case <-secondDone:
+		// An unordered flush can queue "49" while "48" is still paused.
+	case <-time.After(250 * time.Millisecond):
+		// An ordered flush waits for the first snapshot to queue.
+	}
+	release()
+	wait("first flush", firstDone)
+	wait("second flush", secondDone)
+	ops := p.Pending(10, 1<<20)
+	if len(ops) != 2 {
+		t.Fatalf("expected both real snapshots, got %+v", ops)
+	}
+	if string(ops[0].Data) != "48" || string(ops[1].Data) != "49" {
+		t.Fatalf("file snapshots queued backwards: %q then %q", ops[0].Data, ops[1].Data)
+	}
+	if ops[0].ClientSeq != 1 || ops[1].ClientSeq != 2 || ops[1].BaseVid != ops[0].Vid {
+		t.Fatalf("broken file version chain: %+v", ops)
+	}
+	if current, ok := versions.Get("g"); !ok || current.Vid != ops[1].Vid {
+		t.Fatalf("producer forgot the final queued version: %+v", current)
 	}
 }
 
@@ -914,10 +1181,11 @@ func TestStreamHostShareLatency(t *testing.T) {
 	a, b := c.reps[0], c.reps[1]
 	a.prod.cfg.Debounce, a.prod.cfg.MaxDelay = time.Millisecond, 5*time.Millisecond
 	var lat []time.Duration
-	for i := 0; i < 300; i++ {
+	for i := range 300 {
 		p := fmt.Sprintf("w-%d", i)
 		t0 := time.Now()
-		a.write(t, p, fmt.Sprintf("%d %d", i, t0.UnixNano()))
+		payload := fmt.Sprintf("%d %d", i, t0.UnixNano())
+		a.write(t, p, payload)
 		for len(a.prod.Pending(10, 1<<20)) == 0 {
 			select {
 			case <-a.sig:
@@ -926,14 +1194,15 @@ func TestStreamHostShareLatency(t *testing.T) {
 			}
 		}
 		c.hand(a, false)
-		if _, err := os.Stat(filepath.Join(b.root, p)); err != nil {
-			t.Fatal(err)
+		got, err := os.ReadFile(filepath.Join(b.root, p))
+		if err != nil || string(got) != payload {
+			t.Fatalf("replica bytes differ for %s: got %q, want %q, read error %v", p, got, payload, err)
 		}
 		lat = append(lat, time.Since(t0))
 	}
 	sort.Slice(lat, func(i, j int) bool { return lat[i] < lat[j] })
-	t.Logf("write on a -> visible on b, host share: p50 %s p90 %s p99 %s max %s",
-		lat[len(lat)/2], lat[len(lat)*9/10], lat[len(lat)*99/100], lat[len(lat)-1])
+	t.Logf("write on a -> verified bytes on b, host share: p50 %s p90 %s p95 %s p99 %s max %s",
+		lat[len(lat)/2], lat[len(lat)*9/10], lat[len(lat)*95/100], lat[len(lat)*99/100], lat[len(lat)-1])
 }
 
 func TestACursorFromAnEarlierBootIsNotOne(t *testing.T) {
@@ -978,7 +1247,11 @@ func TestCrashReplayWithoutFsync(t *testing.T) {
 	a, b := c.reps[0], c.reps[1]
 	curDir := t.TempDir()
 	mk := func(boot string, epoch int, ver *Versions) *Applier {
-		return NewApplier(ApplierConfig{ReplicaID: b.id, CursorKey: fmt.Sprintf("%s.e%d", b.id, epoch), FS: b.fs, Versions: ver,
+		b.prod.Close()
+		b.ver = ver
+		b.prod = NewProducer(ProducerConfig{ReplicaID: b.id, Epoch: epoch, Boot: boot, FS: b.fs, Versions: ver, Hooks: hooks{}})
+		t.Cleanup(b.prod.Close)
+		return NewApplier(ApplierConfig{ReplicaID: b.id, CursorKey: fmt.Sprintf("%s.e%d", b.id, epoch), FS: b.fs, Producer: b.prod,
 			Target: b.tgt, Cursors: &FileCursors{Dir: curDir, Stamp: boot}, Read: c.reader(b.id)})
 	}
 	b.app = mk("boot1", 1, b.ver)

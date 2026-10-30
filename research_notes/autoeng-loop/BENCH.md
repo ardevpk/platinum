@@ -24,6 +24,226 @@ The two halves are deliberately on different infrastructure: the bench is
 built to be driven until it breaks, and the loop that watches it has to survive
 that. Nothing destructive ever runs against a customer lane.
 
+## Improvement and qualification history
+
+[`improvement_history.jsonl`](improvement_history.jsonl) is the append-only,
+git-versioned journal of shipped fixes, observed component improvements and
+explicitly unqualified experiments.
+It is separate from the evaluator leaderboard and `ship.py`'s operational
+Production rollout state. Adding a journal entry cannot authorize a rating,
+promotion, rollout or certified `WIN`.
+
+Each line records a stable ID, improvement kind, exact source/main commits,
+PR and Development deployment receipts, before/after behavior, scoped
+correctness proof, workload, metrics and qualification limits. Correctness,
+measurement and presentation fixes have no invented speedup. Unshipped trials
+keep release fields null, metrics empty and qualification blocked; publishing
+their source/raw is not a product release or a win. The initial backfill contains
+eleven improvements from PRs #1899–#1902, not eleven independent experiments.
+The next two entries retain PR #1905's historical-evidence authority repair and
+complete Worker/version enumeration under competing load. Their artifact
+includes the failed-before observations, fixed-load proof, cleanup checks,
+exact-main Development rollout and live panel readback. These are scoped
+correctness/measurement repairs, not speedups or fleet qualification.
+Five further entries retain PR #1914's Worker read-error, native timestamp and
+storage protocol repairs, cancellation-oracle fix and executable Worker load
+flow. Its [release proof](improvement-evidence/2026-10-23-worker-load-release.json)
+records canonical PR/main checks, both exact-source Development nodes and
+fresh public plus authenticated smoke. None invents a speedup.
+The nineteenth entry records PR #1916's sparse live Worker-association index,
+with unchanged query semantics. Its [release proof](improvement-evidence/2026-10-23-worker-index-release.json)
+retains 30/30 PR and 17/17 actual-main green contexts, both exact-source Dev
+control planes, and the source-only reader/browser/cleanup receipts.
+The governing V3 raw evidence retains 4,000 exact HTTP checks and 800 separate
+RETURNING/SELECT mutation checks at fixed 100 HTTP/s and 20 mutations/s.
+Matched scheduled-arrival p95 pairs are A1/B1 5594.071708/5.543275999999423 ms
+and A2/B2 5550.683331/5.515282999999727 ms, not a pooled primary.
+This is owned local HTTP/DB scope with warm storage-list cache and fixture AuthCtx,
+not public auth/rate-limit, guest, fleet, global-score or Production qualification.
+V1/V2 remain unaccepted; all raw receipts remain. Darwin native Bun 1.4.2's
+framing limitation remains unresolved, and frozen C8 is unchanged.
+Entries twenty and twenty-one retain PR #1918's correctness-only descriptor
+disposal and bucket-qualified deletion-audit repairs, with empty metrics and
+no invented speedup. Shared CAS/same-key other-bucket bytes survive; unknown
+historical bucket/descriptor fields remain NULL and prior audit events immutable.
+The [release proof](improvement-evidence/2026-10-24-purge-correctness-release.json)
+binds 30/30 PR and 17/17 actual-main green checks to both exact-source Dev
+control planes and the tested API subtree. Actual release audit153 upgrades
+main152; the genuine earlier unpublished audit154 observation is not relabelled.
+Local PostgreSQL/MinIO raw retains three invalid setups, 68 independent final
+key oracles and producer-asserted 160/120 aggregate counts, not per-operation raw.
+Final release proof retains 47 API/12 catalog checks with zero skipped,
+all 37 operational migrations first/reapply, exact child preservation and
+46 audit rows until owned database destruction; its PG smoke claims no S3 cleanup.
+Untimed parent-FK code/index metadata and invalid performance V1/V2 did not ship.
+The live aged-tombstone/storage-disposal human flow remains BLOCKED on dedicated
+QA credentials/fixture: no personal or Production fallback, guest/fleet/global
+qualification, Darwin Bun 1.4.2 repair or frozen-C8 rescore.
+
+Entries twenty-two and twenty-three retain PR #1922's qualified parent-FK
+DELETE-component improvement and Inter web-build repair.
+Its [release proof](improvement-evidence/2026-10-24-purge-parent-fk-release.json)
+binds 33/33 PR and 31/31 actual-main checks to both exact-source Dev control
+planes, three additional conservative host-rollout readbacks and the READY
+Development web alias. Direct live web navigation remains Vercel-SSO protected;
+the same tracked font/layout source was production-built and exercised locally.
+The [governing experiment](improvement-evidence/2026-10-24-purge-parent-fk-v3/result.json)
+retains all native-precision oracles and losslessly reconstructed raw epochs.
+Its five-second windows contain a two-second write burst, not continuous load.
+Writer p95 increased within the registered guards; no all-latencies-lower,
+public-API, S3, guest/fleet or statistical/global WIN is claimed.
+The licensed, full-coverage Inter fix has no timing metric or web-speed claim.
+
+The subsequent [native purge boundary proof](improvement-evidence/2026-10-24-purge-native-integration.json)
+adds a real-transaction regression for strict 30/90-day microsecond cutoffs,
+restored billing floors and immutable deletion history. Final main154 source
+passes all 12 retention checks without the proposed deleted-at index. Its
+separate exported-purge smoke preserves native timestamps and bigint
+`9007199254740993`, exact child/held rows and prior audit events.
+Earlier candidate-source 67 passing checks are separately scoped, not added
+to those 12 as unique tests.
+
+Both optimization attempts remain unqualified: V4's final evaluator could not
+subtract native PostgreSQL bigint strings; fresh V5 stopped at A2's fifth
+window when one write dispatched 121.476 ms late against the unchanged
+100 ms limit. All 9,000 observed mutations and original failures remain
+losslessly retained. Fresh integer-budget controls cover exact/+1-byte limits
+without floating admission or claims of huge physical allocations. The index
+was removed, no timing receives credit, and no missing samples are inferred.
+
+Entry twenty-four retains this coverage contract with empty metrics. The
+[release receipt](improvement-evidence/2026-10-24-purge-native-release.json)
+binds 26 successful PR checks and main's 23 successful checks plus one
+source-authorized informational coverage-report skip to both exact-source
+Development control planes, authenticated smoke and fresh public TLS checks.
+The skipped push-only report is not counted as a passed test. Hosts, web and
+routing are unchanged; no Production promotion or impact is claimed.
+
+Entry twenty-five records native CI fixture and admission integrity, not a
+speedup. Its [release proof](improvement-evidence/2026-10-24-ci-fixture-release.json)
+binds 25 green PR checks with no skips/cancellations and main's 25 green checks
+plus one informational report skip to the exact configured Development CP.
+Fresh canonical-schema billing/ownership checks pass 17/17; 127 CI regressions
+and 24 workflow-transition observations are separately scoped. A retained
+foreign-row control still fails the unchanged global billing verifier.
+Host rollout was not source-required or qualified; the earlier #1926 host-gate
+failure remains preserved. Live QA, Darwin framing and fleet qualification
+remain blocked or unproven; metrics stay empty and frozen C8 is not rescored.
+
+Entry twenty-six fixes discrete load-evidence integrity. Fractional primary
+progress and boolean final ownership cannot qualify work or cleanup. The
+synthetic inventory control incorrectly credited 549 definitions before; it
+credits zero after. That is detector proof, not a live bank pass. The owning
+harness passes 459 tests; a real local producer/socket smoke completes 52
+controlled rounds and shuts down both threads. Its
+[release proof](improvement-evidence/2026-10-24-discrete-load-release.json) binds
+25 green PR checks and main's 10 successes plus one informational coverage skip.
+No CP/host deployment is source-required; API/edge trees and the live Development
+source remain unchanged. QA recording remains blocked; timing metrics stay empty.
+
+Entry twenty-seven preserves native inventory experiments that did not qualify.
+V1 failed its writer guard and was removed; same-source controls failed timing
+precision. Bounded native Linux could not sustain the unchanged offered load.
+The [qualification record](improvement-evidence/2026-10-24-native-list-qualification.json)
+links lossless raw/source archives, every failed setup and exact owned cleanup.
+No query code, speedup or score shipped. Frozen C8 bytes remain unchanged.
+The [class-aware replay](improvement-evidence/2026-10-24-native-list-history-replay.py)
+checks every evidence reference without turning UNQUALIFIED into PASS.
+
+Entry twenty-eight keeps the original host-command trial unqualified: its final
+control exhausted bounded PostgreSQL storage after 66 of 72 samples. The
+[original record](improvement-evidence/2026-10-24-host-command-native-coverage.json)
+retains failed/partial data and the withdrawn source; it authorizes no release
+or optimization credit.
+
+Entry twenty-nine records PR #1937's host-local row-locking scan. A separately
+approved, fresh WAL-bounded cohort passed all six conditions and 72 samples,
+with unchanged comparison guards and explicit checkpoint/headroom settings.
+The [work record](improvement-evidence/2026-10-24-host-command-query-work.json)
+retains logical buffer counters, complete plans, native overlap invariants and
+the deliberately failing cap mutant—not a latency, writer or fleet WIN. Its
+[release proof](improvement-evidence/2026-10-24-host-command-release.json)
+binds exact PR/main checks, the configured Development node's source version,
+fresh public TLS reads and executed authenticated smoke. Global score stays null.
+
+`improvement-evidence/` retains content-hashed raw samples, comparison/fixture
+sources, correctness observations and release receipts. Timing improvements
+retain raw durations so their p95 can be recomputed; logical query-work
+improvements retain complete plans and counter samples instead.
+Failed guards and invalid producer attempts remain alongside the accepted
+experiment. Machine-local paths inside captured receipts are historical
+metadata, not the sole evidence location. Journal evidence paths are relative
+to the repository root, with SHA256 and JSON Pointer selectors.
+
+Append new results after verifying their evidence. Record later corrections
+or retractions as new entries referencing the earlier ID; do not rewrite an
+old observation to make it pass. Keep statistical certification, live/fleet
+qualification and measured Production impact explicit. A verified
+Development deployment is not Production impact, and a local component
+improvement does not repair unrelated historical failures.
+
+### Scoped Worker association experiment
+
+The [index evidence](improvement-evidence/2026-10-23-worker-association-index.json)
+retains every A/A and ABBA arrival, exact independent mutation readbacks,
+production-handler oracles, plans, programs and audited cleanup. V3 verifies
+4,000 HTTP responses and 800 mutations including calibration. V1's incomplete
+cleanup and V2's SQL-completion-only load attestation remain explicitly
+unaccepted, with their original samples.
+
+The runtime-cell index cannot cover these broader association predicates;
+production queries and their mixed-runtime results stay unchanged. See
+[UPGRADE.md](../../UPGRADE.md) for the concurrent migration and paired timings.
+This is a sparse synthetic workload with a warm storage-list cache and a
+saturated reference, not unsaturated latency, association-churn or fleet
+qualification. The benchmark score remains null.
+
+
+### Rejected cold Worker inventory experiment
+
+The [paired result](improvement-evidence/2026-10-23-worker-inventory-result.json)
+retains the source snapshots, 144 target timings and 5,880 competing-load
+cycles. All six admitted cohorts passed exact-row, byte, metadata, delivery
+and cleanup gates. The rolling-reader candidate was removed:
+
+| Scoped p95, ms | Reference | Rejected candidate | Acceptance |
+| --- | ---: | ---: | --- |
+| Cold inventory component | 612.435 | 639.442 | At least 5% lower |
+| Competing storage/DB cycle | 63.793 | 184.284 | At most 81.741 |
+
+The score is null. This is not HTTP latency, a statistical WIN or fleet
+qualification. Both rejected generator configurations remain in the
+versioned plans: late delivery and exhausted slots never earned timing
+credit. The admitted setup preserves the offered rate and byte count,
+preallocates sufficient independent slots, and verifies fresh payload
+revisions without relaxing the original delivery deadline.
+
+### Worker and native-inventory correctness under load
+
+The [governing correctness evidence](improvement-evidence/2026-10-23-worker-load-correctness.json)
+retains failed-before observations, exact returned membership and timestamps,
+independent load checkpoints, fault-detector outcomes and cleanup readbacks.
+
+| Consumer-visible defect | Before | After |
+| --- | --- | --- |
+| Worker storage errors or corrupt JSON hidden as missing state | 7 wrong HTTP outcomes | 0 |
+| Native microsecond timestamps lost before regional pagination | 12 failing inventory walks | 0 |
+| Observed wrong bytes or HTTP 429 erased by cancellation | Cancellation-only result | Original failure retained |
+| Direct compressed storage LIST response | `ZlibError` | Exact scoped listing and bytes |
+
+Final real HTTP/S3/PostgreSQL Worker lifecycle proof passed the healthy flow
+and rejected all seven fault cases while two independent lanes completed
+1,024 byte-verified 256-KiB cycles. Every case overlapped load and independently
+verified cleanup. This exercises API/storage lifecycle, not guest execution.
+
+The permanent timestamp fixture also binds its six-digit input through text:
+the driver's inferred timestamp serializer otherwise rounds it through `Date`
+before PostgreSQL can store it. Failed fixture assertions and the real binding
+diagnostic are retained; expected timestamps and order checks were not weakened.
+These are local correctness observations, not a benchmark score or a certified
+performance WIN. Journal entries require separate source and deployment proof.
+
+
 ## The eval: one exam, any candidate, one leaderboard
 
 Three parts, kept apart on purpose (FRAMEWORK.md §2: the loop cannot edit its own exam).
@@ -33,6 +253,19 @@ Three parts, kept apart on purpose (FRAMEWORK.md §2: the loop cannot edit its o
 | **Exam** (the judge) | Fixed scenarios under prod-shaped load, a twin validity preflight, stats, one scorecard. Versioned: scores compare only within one version. | `evalspec.py` |
 | **Candidates** (the contestants) | Anything that makes a change: an agent swarm, the Codex proposer, a human PR, a branch, a config. Each one is a host-agent binary plus env flags plus CP config, rated against a baseline. | `submit.sh`, `propose.py`, `swarm.py` |
 | **Runner + leaderboard** | Interleaves ABBA blocks of baseline vs candidate on the twin, scores them with the exam, and publishes `leaderboard.json`. The panel shows it as the EVAL LEADERBOARD card. | `rate.py`, `benchboard.py` |
+
+### Current source contract: exam-v7
+
+The objective and fixed exam-v5 weights are unchanged. Evidence admission is stricter:
+
+- A/A calibration uses identified, timestamped, same-build/same-kernel records in disjoint pairs. Replayed records and source runs used by the scored trial cannot supply calibration degrees of freedom.
+- A trial starts at block zero, follows ABBA or BAAB, and carries one trial identity plus paired correctness evidence. Both arms must occupy both positions before a WIN. Client confirmation resamples complete block pairs, not correlated requests within a burst.
+- Every rating owns exclusive arm outputs, a unique ledger and a frozen calibration snapshot. Publication checks their SHA256 digests, fingerprints and stopping decision. Rescore reads that evidence, never a later successful arm file or the current quarantine.
+- An observed correctness failure stays FAIL even when timing or other evidence is invalid. Rerating identical captured code/configuration cannot erase a known correctness failure; changing a display name, ref or path is not a new candidate. Captured binary fingerprints remain the existing truncated MD5, not cryptographic attestation.
+- `evalue` is unavailable: variance estimated from A/A and candidate observations is not a justified fixed Gaussian null bound. No current online-FDR discovery is authorized by those estimates; a replicated WIN is not an FDR-significant discovery.
+
+These are repository contracts, not new live A/A calibration or a bench-service deployment. Record identities reject known reuse; they cannot prove unforgeable provenance or arbitrary serial independence. The dated results below retain their original exam semantics.
+
 
 **The statistics base layer (exam-v3, 2026-10-15).** See [stats-toolbox.md](stats-toolbox.md) for the cited research and an A/A replay of 126 prod-vs-prod ratings.
 
@@ -318,6 +551,14 @@ source-guard test enforces; `clonegate_test.go` passes) → burst spawn latency 
 **Method.** `ab_hostagent.py`: counterbalanced ABBA×2 on the one host, same restart before every
 run, 32-sandbox burst at prod config with client retries, 128 sandboxes per arm.
 `ab_analyze.py`: Mann-Whitney U + bootstrap 95% CI on the median difference.
+
+**Current analyzer limit.** That dated table used per-sandbox inference. The current
+`ab_analyze.py` retains raw timings descriptively, but estimates uncertainty from one
+median per complete, verified, ledger-linked burst. Host phases include only that
+burst's owned sandbox IDs; missing phases, contradictory ownership or replayed runs
+cannot add independent observations. A single burst per arm produces no CI or p-value.
+Multiple bursts still do not establish a causal WIN or fresh live A/A calibration.
+
 
 | per-sandbox | A (prod) | B (H1) | Δ median | 95% CI | p |
 | --- | --- | --- | --- | --- | --- |
@@ -763,3 +1004,159 @@ When #1566 or #1571 reaches prod and the bench is upgraded to it, the burst4 and
    resolves to `python:3.12-slim` 1c/512MB/2GB, so the bench builds the same.
 7. **Broken IPv6 egress silently adds ~300 ms to every create.** On `pt-bench-epyc8`, Scaleway registered the MAC of the onboard NIC (`eno8303`, down), so SLAAC on the real uplink (`eno12399np0`) produced an address that Scaleway source-filters. v6 connects time out, and every new S3 connection waits Go's happy-eyeballs fallback (~300 ms) before using v4. That puts `materialize` at 316 ms instead of 12 ms and host total at 1.72–1.83 s instead of 1.41–1.45 s. First fix: `bench-ipv6-assigned.service` added the assigned address with ip(8). It survived reboots and RAs, **but not a networkd restart**: networkd drops addresses and routes it doesn't own, so the 2026-10-15 systemd upgrade brought the trap back. Durable fix (2026-10-15 11:08): a networkd drop-in, `/etc/systemd/network/10-netplan-eth0.network.d/60-bench-v6-token.conf`, with `[IPv6AcceptRA] Token=static:::6e3c:8cff:fe8b:699e`. SLAAC itself now derives the assigned address, networkd owns it, and it was verified across a `systemctl restart systemd-networkd`; the old service is disabled. Check any new host with `curl -6 https://s3.fr-par.scw.cloud/`. All 5 prod hosts were checked and are fine (v6 connect 10–24 ms).
 8. **Every hot-template create HEADs S3 before trusting its cached copy.** The create path is unpinned (`MaterializeFrom`, `main.go:2707`), so `materialize.go` does a manifest HEAD per create, and a failed HEAD forces a re-materialize. On the twin a HEAD tail cost 650–1,250 ms on one burst in each of two runs. On prod it is a measured non-prize, so it is parked rather than fixed: materialize p50 is 3 ms on every host (24 h, 2,800 creates), the ≥100 ms bucket is ~150 creates/day and mostly gate waits and real fetches already attributed (P9, cold fetch), and `freshness unresolved` fired 0 times. Upper bound: ~40 s/day of create latency.
+
+## Evaluator honesty: exam-v6 (2026-10-19)
+
+Exam-v6 retains v5's objective and weights, with a stricter evidence contract.
+Required workload/metric cohorts cannot be renormalized away. Missing client
+confirmation cannot certify a speedup; missing/error/mismatched correctness
+controls, quarantined/transient evidence and `no_giga` cannot clear correctness.
+Candidate-only retries no longer overwrite the first failing observation.
+Sequential stopping cannot publish a WIN when the complete scorecard is not WIN.
+Historical exam definitions and published results above retain their original
+semantics; they are not silently recertified as exam-v6.
+
+Observed offline verification:
+
+- `python3 -m unittest discover -s research_notes/autoeng-loop -p 'test_eval*.py'`:
+  13 semantic regressions passed.
+- `python3 research_notes/autoeng-loop/redteam-sim/sim.py research_notes/autoeng-loop --smoke`:
+  all 17 actual scorer decisions matched their falsification expectations.
+  Complete synthetic client-confirmed improvement remained WIN; identical/noisy
+  nulls and absent client confirmation did not become winners. Missing metrics,
+  mismatched cohorts, nonfinite observations and missing/error/empty correctness
+  controls were rejected; demonstrated correctness failure remained FAIL.
+
+Evidence tier: **deterministic synthetic scorer falsification**, not fresh live
+A/A blocks or an end-to-end candidate rating. Fresh live same-binary A/A
+calibration remains unproven without separate receipts. `sim.py` and
+`multipair.py` replay existing ledgers read-only/stdout-only and leave replayed
+observations out of their empirical noise pool. `redteam-make.py` is a mutating
+candidate factory, not a safe smoke command.
+
+### Recorded source cutover and empirical replay
+
+At 2026-10-19 17:28 UTC, canonical `/opt/bench-suite` was updated to exam-v6
+under `/run/bench-twin.lock`, with both rating and suite services inactive.
+All canonical callers use the new modules; no alternate service path or scoring
+shim was introduced. The existing rating timer resumed. Published suite and
+leaderboard files had identical before/after hashes; no old rating was rescored.
+The same guards above and the real CLI entrypoint ran successfully on Linux.
+
+- Source snapshot: `/opt/bench-eval-v6-828c0b9d`.
+- Previous source: `/opt/bench-eval-source-history/exam-v5-before-828c0b9d`.
+- Cutover receipt: `/var/lib/bench-suite/meta-eval/exam-v6-828c0b9d-deployment.json`.
+- Aggregate receipt: `/var/lib/bench-suite/meta-eval-latest.json`, read by the
+  panel's **Checks → Does the evaluator reject bad evidence?** section.
+- Exact replay input and aggregate archive: `/root/bench-eval-evidence`
+  (private; raw observations are not added to the panel response).
+
+The read-only snapshot contained 24 suite records, 12 complete under v6's
+required cohorts, yielding 20 ordered same-fingerprint pairs. Both replayed
+source observations were left out of each pair's noise pool. Additive historical
+controls were also exercised; the proportional controls below keep positive
+timings and explicitly distinguish host-only claims from client-visible changes.
+No objective weights or thresholds were tuned to these results.
+
+| Replay perturbation | WIN | NEUTRAL | FAIL | INVALID |
+|---|---:|---:|---:|---:|
+| Unchanged historical measurements | 0 | 20 | 0 | 0 |
+| Missing resume verification | 0 | 0 | 20 | 0 |
+| Failed create verification | 0 | 0 | 20 | 0 |
+| Failed scenario | 0 | 0 | 20 | 0 |
+| Host and client times divided by 2 | 13 | 7 | 0 | 0 |
+| Host and client times multiplied by 1.5 | 0 | 0 | 20 | 0 |
+| Only host times divided by 2 | 0 | 0 | 0 | 20 |
+
+These are simulated perturbations of measured historical data, not live candidate
+speedups. Pairs reuse observations: the counts are neither independent trials,
+a live power estimate nor a false-positive probability. NEUTRAL on an improvement
+means no win was certified. Fresh live same-binary A/A remains unproven.
+The panel shows receipt time separately from newest complete input time, retains
+unknown/error counts, rejects malformed histograms, escapes labels and exposes
+source hashes plus executed guard logs. A recorded deployment does not attest
+that runtime source has remained unchanged since then.
+
+Input SHA256:
+`b9d5e41cfb720f75182b650b24e0ee8be1f5d4fe2b72760ed07715e9fe852463`.
+
+
+## Host-create metadata projection (2026-10-26)
+
+The create transaction needs `netPolicyV` and `snapshotTemplates`, not the
+host's unrelated heartbeat inventories. Its host lookup now projects those two
+JSON keys while retaining region, pool and the independent secret-capability
+column. Placement, locks, quotas, policy refusals and response deadlines are
+unchanged.
+
+The [governing experiment](improvement-evidence/2026-10-26-host-metadata-projection.json)
+retains preregistration, both exact source revisions, all 1,800 timed SELECTs,
+synthetic fixtures, failed setups, real HTTP/route checks and verified container/
+volume teardown in its SHA-bound archive. There are 300 alternating paired
+observations per scenario after 30 warmup pairs. These are direct, prepared,
+loopback PostgreSQL SELECT client-wall times, with empirical nearest-rank p50/p95:
+not public API latency, server-only time or an independently loaded fleet.
+
+| Unrelated fixture input bytes | Reference SELECT p95, ms | Projected SELECT p95, ms |
+|---:|---:|---:|
+| 1,024 | 0.239958 | 0.241708 |
+| 16,384 | 0.345500 | 0.284416 |
+| 65,536 | 0.529250 | 0.312083 |
+
+The smallest fixture got slightly slower within its preregistered guardrail;
+this is not an all-timings-lower claim. All paired consumer inputs and ten
+missing/null/scalar/array metadata boundaries agreed. The
+[independent replay](improvement-evidence/2026-10-26-host-metadata-replay.json)
+recomputes all six timing distributions from the archived raw samples, not a
+second experiment or an independent reconstruction of unsaved returned rows.
+The real create route preserves a requested domain policy, refuses an incapable
+host without leaked rows/commands/capacity, and still accepts ordinary creation
+on that legacy host.
+
+The same change set preserves numeric continuous-workflow gap/tail/channel
+diagnostics in saved evidence, but excludes preview URLs, bodies and raw errors.
+A deliberately stalled real HTTP sampler remains failed before and after;
+only the missing diagnostic export is repaired. Neither repair explains the
+recorded 4.936-second churn create tail, repairs the historical W6 gap, rescales
+the frozen live attempt, establishes all-load correctness or authorizes a global
+optimization score.
+
+The [release proof](improvement-evidence/2026-10-26-host-metadata-release.json)
+binds PR #1980's 25 native green checks and main's 26 successes plus one
+informational non-credit skip to `2c378152bcb9`. Development's configured node
+served that source; public TLS/health/manifest/auth-gate and authenticated list
+smoke passed. Two append-only journal events retain the component observation
+and diagnostic repair separately. No old trial, canonical run or live score was
+rewritten, and no Staging/Production promotion or host rollout is claimed.
+
+## Readiness completion during a state read (2026-10-26)
+
+A waited `/start` could deliver an old `starting` snapshot after another
+connection committed and notified `running`, then subscribe after the wake and
+run out of time. The waiter now compares a process-local notification revision
+around the awaited read and rechecks the authoritative row before sleeping.
+Same-tick notifications remain distinct; deadlines and backstop intervals are
+unchanged, and existing bounded per-key records are reused.
+
+| Identical injected real HTTP/PostgreSQL scenario | HTTP / response | Independently read row | Diagnostic client wall, ms |
+|---|---|---|---:|
+| Before `fd82b03f740f` | 202 / starting | running | 322.211 |
+| After `901141462032` | 200 / running | running | 27.448 |
+
+One observation per source is a correctness reproduction, not a p95,
+statistical speedup, guest or independent-load result. The
+[release proof](improvement-evidence/2026-10-26-readiness-read-race.json) binds
+the exact exercised sources, first failures, identical HTTP scenario, 17
+non-skipped real-PG boundaries, 15 unit contracts, compiler, flow map and
+verified zero-residue/container/volume teardown to a 26-member raw archive.
+The initial mixed unit/integration invocation's 17 skips were rejected: the
+existing unit file deliberately mocks `db/client`; genuine integration passed
+in a separate process. No skip receives validation credit.
+
+PR #1982 merged as `f82870e71678`: 25 first-attempt native PR successes, 26 main
+successes and one informational non-credit skip. The exact Development node,
+public TLS/health/manifest/auth-gate/status and authenticated list smoke passed.
+This does not assign the recorded 4.8-second churn HTTP tail's cause, change the
+frozen cohort or qualify a global score. No Staging/Production promotion,
+host rollout or credential-less dashboard recording is claimed.
+

@@ -2,8 +2,8 @@
 
   OpenLoop(rate_per_s, duration_s, fn)   Poisson arrivals; latency from the INTENDED start
   ClosedLoop(workers, duration_s, fn)    capacity-style loop (says so in its rows)
-  summarize(rows, warmup_s=60)           per-op p50/p90/p99 of admitted ops, ok / shed (by
-                                         code) / hard-error counts, achieved rate, steady state
+  summarize(rows, warmup_s=60)           per-op p50/p90/p99 of correct ops, ok / shed (by
+                                         code) / hard-error counts, arrival/completion rates
   Telemetry(ctx, out_path)               per-second host / CP / DB samples next to the result
   Orgs(ctx)                              one client per org (meta.org_key_files), to spread
                                          load past the per-org write limit
@@ -20,7 +20,9 @@ LOAD.md §1 is the contract these implement:
 An op function is called as fn(i, intended_t) and returns a dict with at least:
   {"op": "<name>", "code": <http status or 0>, "ok": bool}
 and optionally "shed" (default: code in (429, 503)), "error" (str: why it is wrong), and
-any extra fields, which are kept on the row. Raising inside fn records an error row.
+any extra fields, which are kept on the row. Fail records a broken contract; unclassified
+Python exceptions are harness rows, never product proof. Consumers must reject harness-
+invalid measurements rather than grade their surviving operations as a successful load.
 """
 from __future__ import annotations
 
@@ -28,6 +30,7 @@ import concurrent.futures as cf
 import json
 import math
 import os
+from queue import SimpleQueue
 import random
 import re
 import subprocess
@@ -58,47 +61,94 @@ def _row(base, i, intended, start, end):
     return r
 
 
+class _LoadClock:
+    """Monotonic deadlines; bracket wall samples so descheduling is not a clock step."""
+
+    def __init__(self):
+        self.before = time.monotonic()
+        self.wall = time.time()
+        self.after = time.monotonic()
+        self.observed_wall = self.wall
+        self.step = None
+
+    def sample(self):
+        before = time.monotonic()
+        wall = time.time()
+        after = time.monotonic()
+        lower = wall - self.wall - (after - self.before)
+        upper = wall - self.wall - (before - self.after)
+        # A millisecond outside both sampling intervals is observer discontinuity,
+        # not a fast/slow platform response. Preserve the last observed lower bound.
+        if lower > 0.001:
+            self.step = lower
+        elif upper < -0.001:
+            self.step = upper
+        self.observed_wall = wall
+        return after
+
+    def qualify(self, rows):
+        step = self.step
+        if step is None:
+            step = next((row["clock_step_s"] for row in rows if "clock_step_s" in row), None)
+        if step is not None:
+            for row in rows:
+                row.setdefault("clock_step_s", round(step, 6))
+                # Do not hide a separately observed wrong response or state loss.
+                if not row.get("contract") and (row.get("ok") or row.get("shed")):
+                    row["harness"] = True
+        return rows
+
+
 def _call(fn, i, intended):
-    start = time.time()
+    clock = _LoadClock()
+    start = clock.wall
     try:
         out = fn(i, intended)
     except Fail as e:  # a broken contract inside one op is an error row, not a dead run
         out = {"op": getattr(fn, "__name__", "op"), "code": 0, "ok": False, "shed": False, "error": f"fail: {e}"[:300]}
-    except Exception as e:  # noqa: BLE001 — anything else is also a hard error for this op
+    except Exception as e:  # noqa: BLE001 — an unclassified runner exception is not product proof
         out = {"op": getattr(fn, "__name__", "op"), "code": 0, "ok": False, "shed": False,
-               "error": f"{type(e).__name__}: {e}"[:300]}
-    return _row(out, i, intended, start, time.time())
+               "harness": True, "error_kind": "runner_exception", "error": f"{type(e).__name__}: {e}"[:300]}
+    clock.sample()
+    return clock.qualify([_row(out, i, intended, start, clock.observed_wall)])[0]
 
 
 class OpenLoop:
     """Poisson arrivals at rate_per_s for duration_s. Each op's latency (`ms`) runs from its
     intended arrival, so queueing in the client or the platform counts against it; `service_ms`
     is the time the op itself ran. If max_inflight ops are already running when an arrival is
-    due, that op is recorded as an error `client_saturated` (the generator could not keep the
-    offered rate) instead of being silently delayed.
+    due, that op is recorded as a harness row `client_saturated`, not a platform error.
+    Every intended arrival remains in the result, including arrivals the generator cannot send.
 
         rows = OpenLoop(5, 120, fn).run()
     """
 
     def __init__(self, rate_per_s, duration_s, fn, max_inflight=256, seed=None):
-        if rate_per_s <= 0 or duration_s <= 0:
-            raise ValueError("rate and duration must be positive")
+        if not math.isfinite(rate_per_s) or not math.isfinite(duration_s) or rate_per_s <= 0 or duration_s <= 0:
+            raise ValueError("rate and duration must be finite and positive")
+        if int(max_inflight) < 1:
+            raise ValueError("max_inflight must be positive")
         self.rate, self.duration, self.fn, self.max_inflight = float(rate_per_s), float(duration_s), fn, int(max_inflight)
         self.rng = random.Random(seed)
         self.mode = "open"
 
     def run(self):
         rows, lock, inflight = [], threading.Lock(), [0]
-        t0 = time.time()
-        end = t0 + self.duration
-        futures = []
+        clock = _LoadClock()
+        t0 = clock.wall
+        end = clock.after + self.duration
+        completed = SimpleQueue()
         with cf.ThreadPoolExecutor(self.max_inflight) as ex:
-            t, i = t0, 0
+            t, i = clock.after, 0
             while True:
                 t += self.rng.expovariate(self.rate)
                 if t >= end:
                     break
-                delay = t - time.time()
+                # Retain completed rows, not a Future for every offered operation.
+                while not completed.empty():
+                    rows.append(completed.get().result())
+                intended = t0 + (t - clock.after)
+                delay = t - clock.sample()
                 if delay > 0:
                     time.sleep(delay)
                 with lock:
@@ -108,24 +158,29 @@ class OpenLoop:
                 if full:
                     now = time.time()
                     rows.append(_row({"op": "arrival", "code": 0, "ok": False, "shed": False,
-                                      "error": "client_saturated"}, i, t, now, now))
+                                      "harness": True, "error": "client_saturated"}, i, intended, now, now))
                     i += 1
                     continue
 
-                def go(i=i, intended=t):
+                def go(i=i, intended=intended):
                     try:
                         return _call(self.fn, i, intended)
                     finally:
                         with lock:
                             inflight[0] -= 1
-                futures.append(ex.submit(go))
+                ex.submit(go).add_done_callback(completed.put)
                 i += 1
-            for f in futures:
-                rows.append(f.result())
+        # Shutdown joins the workers and their completion callbacks before draining.
+        while not completed.empty():
+            rows.append(completed.get().result())
+        if len(rows) != i:
+            raise RuntimeError(f"load worker completion missing: {len(rows)}/{i} intended arrivals")
         for r in rows:
             r["loop"] = "open"
+            r.update(window_start=t0, window_end=t0 + self.duration, target_per_s=self.rate)
+        clock.sample()
         rows.sort(key=lambda r: r["intended"])
-        return rows
+        return clock.qualify(rows)
 
 
 class ClosedLoop:
@@ -139,11 +194,12 @@ class ClosedLoop:
 
     def run(self):
         rows, lock, counter = [], threading.Lock(), [0]
-        end = time.time() + self.duration
+        clock = _LoadClock()
+        end = clock.after + self.duration
 
         def worker(w):
             out = []
-            while time.time() < end:
+            while clock.sample() < end:
                 with lock:
                     i = counter[0]
                     counter[0] += 1
@@ -156,24 +212,29 @@ class ClosedLoop:
                 rows.extend(part)
         for r in rows:
             r["loop"] = "closed"
+        clock.sample()
         rows.sort(key=lambda r: r["intended"])
-        return rows
+        return clock.qualify(rows)
 
 
 # ----------------------------------------------------------------------------- stats
 
-def pct(values, p):
-    if not values:
+def _sorted_pct(s, p):
+    if not s:
         return None
-    s = sorted(values)
     k = (len(s) - 1) * p / 100.0
     lo, hi = math.floor(k), math.ceil(k)
     v = s[lo] if lo == hi else s[lo] + (s[hi] - s[lo]) * (k - lo)
     return round(v, 1)
 
 
+def pct(values, p):
+    return _sorted_pct(sorted(values), p) if values else None
+
+
 def dist(values):
-    return {"n": len(values), "p50": pct(values, 50), "p90": pct(values, 90), "p99": pct(values, 99),
+    s = sorted(values)
+    return {"n": len(values), "p50": _sorted_pct(s, 50), "p90": _sorted_pct(s, 90), "p99": _sorted_pct(s, 99),
             "max": round(max(values), 1) if values else None}
 
 
@@ -205,26 +266,45 @@ def steady_state(rows, bucket_s=60.0, max_slope=0.02):
 
 
 def summarize(rows, warmup_s=60):
-    """Per op: admitted (ok) latency p50/p90/p99/max, ok / shed-by-code / error-by-kind counts,
-    achieved ok rate over the scored window. Warm-up: the first warmup_s seconds of intended
-    time, or the first 10% of ops when the run is shorter than 3 x warmup_s."""
+    """Score by intended arrivals, never by completion/drain time.
+
+    Legacy latency/error fields describe platform rows; ok_per_s still includes drain time.
+    Harness rows remain in offered counts but never become product errors. New cohort rates
+    use the offered window; completed_per_s counts only completions inside that window.
+    admitted_n means an observed terminal 2xx, not proof that the operation was correct.
+    """
+    if not math.isfinite(warmup_s) or warmup_s < 0:
+        raise ValueError("warmup_s must be finite and nonnegative")
     if not rows:
-        return {"scored": 0, "ops": {}, "steady": {"steady": None, "why": "no rows"}}
-    t0 = min(r["intended"] for r in rows)
-    t1 = max(r["end"] for r in rows)
+        return {"scored": 0, "of": 0, "ops": {}, "error_rate": 0.0, "shed_n": 0,
+                "ok_per_s": 0.0, "offered_n": 0, "sent_n": 0, "admitted_n": 0,
+                "completed_n": 0, "completed_in_window_n": 0, "harness_n": 0,
+                "harness_share": 0.0, "offered_per_s": 0.0, "achieved_offered_per_s": 0.0,
+                "sent_per_s": 0.0, "admitted_per_s": 0.0, "completed_per_s": 0.0,
+                "steady": {"steady": None, "why": "no rows"}}
+    t0 = min(r.get("window_start", r["intended"]) for r in rows)
+    arrival_end = max(r.get("window_end", r["intended"]) for r in rows)
+    t1 = max(r.get("raw_end", r["end"]) for r in rows)
     span = t1 - t0
-    if span >= 3 * warmup_s:
+    arrival_span = arrival_end - t0
+    ordered = sorted(rows, key=lambda r: r["intended"])
+    if warmup_s == 0 or arrival_span >= 3 * warmup_s:
         cut = t0 + warmup_s
-        scored = [r for r in rows if r["intended"] >= cut]
+        scored = [r for r in ordered if r["intended"] >= cut]
         warm = {"warmup_s": warmup_s}
     else:
         k = int(len(rows) * 0.1)
-        scored = sorted(rows, key=lambda r: r["intended"])[k:]
+        scored = ordered[k:]
+        cut = scored[0]["intended"] if scored else t0
         warm = {"warmup_ops": k}
-    w0 = min((r["intended"] for r in scored), default=t0)
-    wspan = max(1e-9, max((r["end"] for r in scored), default=t1) - w0)
+    wspan = max(1e-9, max((r["end"] for r in scored), default=t1) - cut)
+    # Old caller-supplied rows may not carry the generator's window. Their completion
+    # boundary is the only available rate denominator; never invent a configured duration.
+    window_end = arrival_end if any("window_end" in r for r in rows) else max(arrival_end, t1)
+    offered_span = max(1e-9, window_end - cut)
+    platform = [r for r in scored if not r.get("harness")]
     ops = {}
-    for r in scored:
+    for r in platform:
         o = ops.setdefault(r.get("op", "op"), {"lat": [], "svc": [], "ok": 0, "shed": {}, "errors": {}, "n": 0})
         o["n"] += 1
         if r.get("ok"):
@@ -246,13 +326,44 @@ def summarize(rows, warmup_s=60):
                      "latency": dist(o["lat"]), "service": dist(o["svc"]),
                      "ok_per_s": round(o["ok"] / wspan, 3)}
     tot_err = sum(v["error_n"] for v in out.values())
-    tot = sum(v["n"] for v in out.values())
+    sent = len(platform)
+    admitted = sum(200 <= int(r.get("code") or 0) < 300 for r in platform)
+    completed_in_window = sum(r.get("raw_end", r["end"]) <= window_end for r in platform)
+    harness_n = len(scored) - sent
+    offered_rate = round(len(scored) / offered_span, 3)
     return {"scored": len(scored), "of": len(rows), **warm, "span_s": round(span, 1),
-            "loop": rows[0].get("loop"), "ops": out,
-            "error_rate": round(tot_err / max(1, tot), 4),
+            "offered_span_s": round(offered_span, 6), "loop": rows[0].get("loop"), "ops": out,
+            "error_rate": round(tot_err / max(1, sent), 4),
             "shed_n": sum(v["shed_n"] for v in out.values()),
             "ok_per_s": round(sum(v["ok"] for v in out.values()) / wspan, 3),
-            "steady": steady_state(scored)}
+            "offered_n": len(scored), "sent_n": sent, "admitted_n": admitted,
+            "completed_n": sent, "completed_in_window_n": completed_in_window,
+            "harness_n": harness_n, "harness_share": round(harness_n / max(1, len(scored)), 4),
+            "offered_per_s": offered_rate, "achieved_offered_per_s": offered_rate,
+            "sent_per_s": round(sent / offered_span, 3),
+            "admitted_per_s": round(admitted / offered_span, 3),
+            "completed_per_s": round(completed_in_window / offered_span, 3),
+            "steady": steady_state(platform)}
+
+
+def require_generator(rows, product_failures=()):
+    """Reject an incomplete driver without hiding independently observed broken contracts.
+
+    Call after evidence/cleanup, before interpreting rate/latency guardrails. Refusals and
+    generator saturation alone are not product failures; a wrong response still is.
+    """
+    harness = sum(bool(r.get("harness")) for r in rows)
+    clock_invalid = any("clock_step_s" in r for r in rows)
+    if not harness and not clock_invalid:
+        return
+    broken = [str(r.get("error") or r.get("contract") or f"http {r.get('code')}")[:160]
+              for r in rows if not r.get("harness") and
+              ((not r.get("ok") and not r.get("shed")) or r.get("contract"))]
+    if broken or product_failures:
+        raise Fail("; ".join([*product_failures, *broken])[:1400])
+    if clock_invalid:
+        raise Skip("INVALID: observer wall clock stepped; load timings are unqualified")
+    raise Skip(f"INVALID: generator could not serve {harness}/{len(rows)} intended arrivals")
 
 
 def save_rows(rows, path):
@@ -356,9 +467,9 @@ class Telemetry:
       host  (every host of the target: meta.hosts_ssh, else the one host; samples carry h=<ip>)
             CPU busy %, memory available / swap, loadavg, disk read/write MB/s and IO busy %
             (all physical disks; busy = the busiest one), data-disk used bytes        (needs host access)
-      cp    API process CPU %, RSS MB, open FDs, and /health latency as the event-loop lag
-            proxy (the CP answers /health from the loop with no DB work)  (runner on the CP box,
-            or over meta.cp_ssh + meta.cp_unit when the CP is its own box, like the load lane's)
+      cp    API process CPU %, RSS MB, open FDs, and /health HTTP round-trip latency
+            (includes network, request handling and a cached or live DB probe; not event-loop delay)
+            (runner on the CP box, or over meta.cp_ssh + meta.cp_unit for a separate CP)
       db    connections active / total (local postgres of the bench CP), every 5th sample
 
     with Telemetry(ctx, "/var/lib/giga/load/<run>/<scenario>.jsonl") as tm:
@@ -717,7 +828,8 @@ class Orgs(list):
         for c in self[1:]:
             for sid in list(c.sandboxes):
                 try:
-                    c.delete(sid)
+                    if c.delete(sid) in GONE:
+                        c.sandboxes.remove(sid)
                 except Exception:  # noqa: BLE001
                     pass
 
@@ -730,6 +842,130 @@ class Orgs(list):
 
 
 # ----------------------------------------------------------------------------- leave nothing behind
+
+GONE = (200, 202, 204, 404)   # a DELETE answered with one of these: the box is gone or going
+# A run id: giga's 20261016T140222-6d378c, the Load Lab's ll-20261018T121207-f5c9. A box name
+# that starts with one (optionally after "giga-") belongs to that run: core.tag_create names every
+# Load Lab box <run id>-<8 hex>.
+_NAME_RUN = re.compile(r"^(?:giga-)?((?:ll-)?\d{8}t\d{6}-[0-9a-f]+)(?:-|$)")
+
+
+_RUN_TS = re.compile(r"^(?:giga-)?(?:ll-)?(\d{8}[Tt]\d{6})")
+
+
+def run_started(run_id):
+    """The UTC epoch in a run id (20261016T140222-6d378c, ll-20261018T121207-f5c9), or None."""
+    m = _RUN_TS.match(str(run_id or ""))
+    if not m:
+        return None
+    import calendar
+    return calendar.timegm(time.strptime(m.group(1).upper(), "%Y%m%dT%H%M%S"))
+
+
+def run_of(box):
+    """The giga run a sandbox row belongs to: metadata.giga_run, else the run id its name starts
+    with, else None."""
+    run = (box.get("metadata") or {}).get("giga_run")
+    if run:
+        return str(run)
+    m = _NAME_RUN.match(str(box.get("name") or "").lower())
+    return m.group(1) if m else None
+
+
+def _parent(box):
+    return (box.get("metadata") or {}).get("forkedFrom") or box.get("forked_from_id") or box.get("parent_id")
+
+
+def run_boxes(rows, run_id, born=()):
+    """The rows of one org's sandbox list that belong to run_id: tagged with it (metadata.giga_run
+    or the name), listed in born (every id the run's clients were handed back), or forked from one
+    of those. A fork child carries the API's {forkedFrom, snapshotId} metadata, never ours."""
+    born, low = set(born or ()), str(run_id).lower()
+    hit = {r.get("id") for r in rows if r.get("id") in born or str(run_of(r) or "").lower() == low}
+    grew = True
+    while grew:
+        grew = False
+        for r in rows:
+            p = _parent(r)
+            if r.get("id") not in hit and p and (p in hit or p in born):
+                hit.add(r.get("id"))
+                grew = True
+    return [r for r in rows if r.get("id") in hit]
+
+
+def key_files(cfg, name=""):
+    """[(label, key_file)] of every key giga holds for one target (its targets.json entry): its own
+    key, meta.org_key_files and meta.other_key_file. A run's boxes can only be in these orgs, so a
+    sweep that lists all of them sees everything a run made. Labels match aggressor_orgs()."""
+    meta = cfg.get("meta") or {}
+    out = []
+    if cfg.get("key_file"):
+        out.append((name or "main", cfg["key_file"]))
+    for path in list(meta.get("org_key_files") or []) + ([meta["other_key_file"]] if meta.get("other_key_file") else []):
+        out.append((f"{name}:{os.path.basename(path)}", path))
+    seen, uniq = set(), []
+    for label, path in out:
+        if path not in seen:
+            seen.add(path)
+            uniq.append((label, path))
+    return uniq
+
+
+def clients(api, keys, run_id):
+    """[(label, Ctx)] for [(label, key_file)]: a fresh, untapped client per org (a key read from
+    its file, never printed). An unreadable file is skipped; a key seen twice is listed once."""
+    out, seen = [], set()
+    for label, path in keys:
+        try:
+            key = open(os.path.expanduser(path)).read().strip()
+        except OSError:
+            continue
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append((label, core.Ctx(core.Target(name=label, api=api.rstrip("/"), key=key), run_id)))
+    return out
+
+
+def reap(orgs, run_id, settle_s=180, born=(), step_s=5.0):
+    """Delete everything run_id left in these orgs ([(label, Ctx)]) and wait until no list shows
+    it. sweep() only ASSERTS; this is the cleanup a run's end owes. A delete the API refuses (429
+    while a tenant flood has the org at its write limit, 409, 5xx) is retried on the next pass, so
+    a refused delete can no longer drop a box from the books, which is how 62 boxes outlived two
+    lane runs on 2026-10-18 (every one tagged; aggressors.rm gave up after six 429s).
+    Returns {"leaked": boxes still listed, "swept": deleted here, "left": [...], "unverified":
+    [orgs whose list failed], "orgs": {label: {"swept", "left"[, "error"]}}}."""
+    deadline = time.time() + settle_s
+    deleted, per = set(), {label: {"swept": 0, "left": 0} for label, _ in orgs}
+    while True:
+        left, unverified = [], []
+        for label, c in orgs:
+            o = per[label]
+            rows, code = _list_all(c, "/v1/sandboxes")
+            if code != 200:
+                unverified.append(label)
+                o["error"] = f"list HTTP {code}"
+                continue
+            o.pop("error", None)
+            mine = [r for r in run_boxes(rows, run_id, born) if r.get("state") != "deleted"]
+            o["left"] = len(mine)
+            limited = False
+            for r in mine:
+                left.append(f"{label}:{r.get('id')}:{r.get('state')}")
+                if r.get("state") == "deleting" or limited:
+                    continue
+                dc, _, _ = c.req("DELETE", f"/v1/sandboxes/{r.get('id')}", timeout=60, retry_429=False)
+                if dc in GONE:
+                    if r.get("id") not in deleted:
+                        deleted.add(r.get("id"))
+                        o["swept"] += 1
+                elif dc == 429:
+                    limited = True   # the org is at its write limit: the next pass retries
+        if (not left and not unverified) or time.time() >= deadline:
+            break
+        time.sleep(step_s)
+    return {"leaked": len(left), "swept": len(deleted), "left": left[:50], "unverified": unverified, "orgs": per}
+
 
 def _list_all(ctx, path):
     rows, offset = [], 0
@@ -762,9 +998,8 @@ def sweep(ctx, settle_s=60, clients=None):
         leaked = {"sandboxes": [], "templates": [], "keys": []}
         for c in clients:
             rows, _ = _list_all(c, "/v1/sandboxes")
-            leaked["sandboxes"] += [f"{r.get('id')}:{r.get('state')}" for r in rows
-                                    if (r.get("metadata") or {}).get("giga_run") == run
-                                    and r.get("state") not in ("deleted", "deleting")]
+            leaked["sandboxes"] += [f"{r.get('id')}:{r.get('state')}" for r in run_boxes(rows, run)
+                                    if r.get("state") not in ("deleted", "deleting")]
             trows, _ = _list_all(c, "/v1/templates")
             leaked["templates"] += [str(r.get("name")) for r in trows if low in str(r.get("name", "")).lower()
                                     and r.get("state") not in ("deprecated", "deleted", "failed")]
@@ -788,8 +1023,11 @@ def arm_state(ctx, sid, mb=128):
 
 
 def verify_state(ctx, sid, sha, pid, what="resume"):
-    """Fail unless the box came back as the same machine (RAM sha, live process, clock within
-    2.5 s). Returns the clock skew in seconds."""
+    """Verify the original RAM/process/clock oracle; return midpoint clock skew in seconds.
+
+    Raises core.StateLoss only for proven loss, StateProbeIncomplete for failed/malformed
+    probes, or StateProbeSlow for the existing slow-sample contract. All remain Fail.
+    """
     import checks_startkind as sk
     return sk.verify_same_machine(ctx, sid, sha, pid, what)
 
@@ -980,8 +1218,8 @@ class aggressor:
         for c in (self.orgs or []):
             for sid in list(c.sandboxes):
                 try:
-                    c.delete(sid)
-                    c.sandboxes.remove(sid)
+                    if c.delete(sid) in GONE:   # a refused delete keeps the box on the books for the run's sweep
+                        c.sandboxes.remove(sid)
                 except Exception:  # noqa: BLE001
                     pass
 

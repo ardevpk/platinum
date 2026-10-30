@@ -20,8 +20,11 @@ export async function reapExpiredHostCommands() {
            finished_at = NOW(), attempts = attempts + 1
      WHERE status = 'in_progress'
        AND COALESCE(picked_at, created_at) < NOW() - (visibility_timeout_s || ' seconds')::INTERVAL
-     RETURNING id, op, sandbox_id
+     RETURNING id, op, sandbox_id, picked_at, payload
   `);
+  // picked_at + payload ride along so the reconciler can bill a stalled template
+  // build for the CPU it burned before it was terminalized here (buildMetering.ts
+  // via reconciler §3.1). A non-build command carries them harmlessly.
   return { retried, expired };
 }
 
@@ -57,8 +60,8 @@ export async function releasePreviousAgentClaims(hostId: string) {
        AND status = 'in_progress'
        AND acked_at IS NOT NULL
        AND picked_at < NOW()
-     RETURNING id, op, sandbox_id
+     RETURNING id, op, sandbox_id, payload
   `);
-  return { retried: retried as unknown as Array<{ id: string; op: string }>, failed: failed as unknown as Array<{ id: string; op: string; sandbox_id: string | null }> };
+  return { retried: retried as unknown as Array<{ id: string; op: string }>, failed: failed as unknown as Array<{ id: string; op: string; sandbox_id: string | null; payload: unknown }> };
 }
 

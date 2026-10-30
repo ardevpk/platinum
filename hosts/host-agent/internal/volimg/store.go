@@ -185,6 +185,22 @@ func VolumeOf(ctx context.Context) string {
 	return v
 }
 
+type progressCtxKey struct{}
+
+// WithProgress has fn called each time a storage request under ctx gets its
+// answer (a PUT, GET, HEAD or copy that S3 completed, a missing key
+// included): a long job's watchdog tells a slow job from a stuck one by it.
+func WithProgress(ctx context.Context, fn func()) context.Context {
+	return context.WithValue(ctx, progressCtxKey{}, fn)
+}
+
+// Progressed reports progress to the WithProgress hook under ctx, if any.
+func Progressed(ctx context.Context) {
+	if fn, ok := ctx.Value(progressCtxKey{}).(func()); ok {
+		fn()
+	}
+}
+
 // GetFileSha reads a commit file (image.json or index.bin, kind "image" or
 // "index") whose bytes hash to sha. When S3 has no such object yet, a store
 // with a metadata fallback asks the control plane.
@@ -211,6 +227,13 @@ type knownKey struct {
 	org string
 	sha SHA
 }
+
+// PackTrustedFor is the longest a writer takes a pack for live without
+// asking S3: a claim that finds it touched within dedupRefreshAge does not
+// touch it again, and the known set then trusts it for knownTTL more. A
+// commit that reuses it lands up to its own time bound later, and the sum
+// must stay below the sweep's trash window (vold's commitCap check).
+const PackTrustedFor = dedupRefreshAge + knownTTL
 
 const (
 	dedupRefreshAge = 24 * time.Hour
@@ -343,6 +366,14 @@ func (s *S3Store) SetShare(n int) { s.sem.setLimit(n) }
 // Parallelism is the store's full request budget.
 func (s *S3Store) Parallelism() int { return s.sem.size }
 
+// Share is the requests the store keeps in flight now: its Parallelism, or
+// less while SetShare has lowered it.
+func (s *S3Store) Share() int {
+	s.sem.mu.Lock()
+	defer s.sem.mu.Unlock()
+	return s.sem.limit
+}
+
 func isNoSuchKey(err error) bool {
 	if err == nil {
 		return false
@@ -459,9 +490,11 @@ func (s *S3Store) getHedgedRange(ctx context.Context, key string, timeout time.D
 		case r := <-ch:
 			pending--
 			if r.err == nil {
+				Progressed(ctx)
 				return r.b, nil
 			}
 			if isNoSuchKey(r.err) {
+				Progressed(ctx)
 				return nil, ErrNotFound
 			}
 			lastErr = r.err
@@ -591,6 +624,7 @@ func (s *S3Store) putHedged(ctx context.Context, key string, body []byte, stall 
 		case err := <-ch:
 			pending--
 			if err == nil {
+				Progressed(ctx)
 				return nil
 			}
 			lastErr = err
@@ -661,6 +695,7 @@ func (s *S3Store) statHedged(ctx context.Context, key string) (minio.ObjectInfo,
 		case r := <-ch:
 			pending--
 			if r.err == nil {
+				Progressed(ctx)
 				return r.oi, r.ok, nil
 			}
 			lastErr = r.err
@@ -684,6 +719,9 @@ func (s *S3Store) refresh(ctx context.Context, key string) error {
 		minio.CopyDestOptions{Bucket: s.bucket, Object: key, ReplaceMetadata: true,
 			UserMetadata: map[string]string{"Content-Type": "application/octet-stream"}},
 		minio.CopySrcOptions{Bucket: s.bucket, Object: key})
+	if err == nil {
+		Progressed(ctx)
+	}
 	return err
 }
 
@@ -696,6 +734,9 @@ func (s *S3Store) copyObj(ctx context.Context, from, to string) error {
 	defer cancel()
 	_, err := s.mc.CopyObject(cctx, minio.CopyDestOptions{Bucket: s.bucket, Object: to},
 		minio.CopySrcOptions{Bucket: s.bucket, Object: from})
+	if err == nil {
+		Progressed(ctx)
+	}
 	return err
 }
 
@@ -743,15 +784,14 @@ func (s *S3Store) putObject(ctx context.Context, kind Kind, org string, raw []by
 			s.markKnown(org, sha)
 			return sha, false, nil
 		}
-		rerr := s.refresh(ctx, key)
-		if rerr == nil {
+		if s.refresh(ctx, key) == nil {
 			s.markKnown(org, sha)
 			return sha, false, nil
 		}
-		if !isNoSuchKey(rerr) {
-			return sha, false, rerr
-		}
-		// Swept between the HEAD and the copy: fall through and PUT.
+		// Swept between the HEAD and the copy, or the copy failed (a
+		// self-copy has one 10 s try, and one that hangs on a single key
+		// failed every seed build that held the block): we hold the bytes,
+		// and a PUT is a claim too, so fall through and PUT.
 	}
 	if err := s.put(ctx, key, Encode(raw)); err != nil {
 		return sha, false, err
@@ -1012,6 +1052,7 @@ func (s *S3Store) headBytes(ctx context.Context, key string, n int64) ([]byte, i
 	} else if oi.Size > total {
 		total = oi.Size
 	}
+	Progressed(ctx)
 	return b, total, oi.LastModified, true, nil
 }
 
@@ -1030,12 +1071,11 @@ func (s *S3Store) Claim(ctx context.Context, org, shaHex string) error {
 	}
 	if ok {
 		if time.Since(oi.LastModified) > dedupRefreshAge {
-			if rerr := s.refresh(ctx, key); rerr == nil {
+			if s.refresh(ctx, key) == nil {
 				s.markKnown(org, sha)
 				return nil
-			} else if !isNoSuchKey(rerr) {
-				return rerr
 			}
+			// Swept, or the copy failed: store a fresh copy below.
 		} else {
 			s.markKnown(org, sha)
 			return nil

@@ -358,8 +358,9 @@ import { deltaFor, deltasByPeriod, periodDeltas, periodStartMs, numLit, lit, ZER
 import { planSegments, settlementsFromRows,
          type SegmentPlan, type OpenSegment } from './billingSegments';
 import { applySegmentPlans } from './billingSegmentWriter';
-import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, computeSampleSecs, num,
+import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, catchUpCapSecs, computeSampleSecs, num,
          boundedSecs, meterBaseMs, applyArrearsBound, computeSettledThroughMs, anchorSubMs, parkedFloorMs,
+         settlementTruncated,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
          meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor, ARCHIVED_SETTLE_SECS } from './billingMeter';
 
@@ -597,6 +598,15 @@ export function buildSampleRows(
   storageSecs: number;
   computeFromMs: number;
   storageFromMs: number;
+  /**
+   * Whether each resource's settlement was TRUNCATED: the arrears bound wrote
+   * part of it off, or the cap left a remainder for the next cycle. Only a
+   * truncated settlement is isolated in its own segment (billingSegments
+   * isolates). `capped` is the catch-up counter and says nothing about this:
+   * a 960 s settlement that billed all 960 s is capped and not truncated.
+   */
+  computeTruncated: boolean;
+  storageTruncated: boolean;
   /** The per-GB-hour price this candidate's storage rows carry (archived differs). */
   storagePrice: number;
 } {
@@ -606,6 +616,7 @@ export function buildSampleRows(
   let capped = false;
   let forgivenSecs = 0;
   let computeSecs = 0, storageSecs = 0;
+  let computeTruncated = false, storageTruncated = false;
   // THE BASE COMES FROM THE METER, not from a second expression written here.
   // These two used to be spelled out again, one line apart from the
   // computeSampleSecs calls below that derive the seconds from the same rule —
@@ -623,6 +634,9 @@ export function buildSampleRows(
   const sb = applyArrearsBound(rawStorageFromMs, sampledAtMs, maxArrearsSecs);
   const computeFromMs = cb.baseMs;
   const storageFromMs = sb.baseMs;
+  // The arrears bound above already cut the base to within maxArrearsSecs, so
+  // this cap lets one settlement retire the whole remaining debt.
+  const capSecs = catchUpCapSecs(maxArrearsSecs);
   // Reported even for a resource this cycle does not bill: the write-off is a
   // property of how far behind the watermark is, not of what was metered.
   let computeToMs = sampledAtMs, storageToMs = sampledAtMs;
@@ -635,8 +649,9 @@ export function buildSampleRows(
   // about who owns those seconds.
   if (isComputeState(c.state)) {
     forgivenSecs += cb.forgivenSecs;
-    const secs = boundedSecs(computeFromMs, sampledAtMs);
+    const secs = boundedSecs(computeFromMs, sampledAtMs, capSecs);
     if (secs >= MAX_SAMPLE_SECS) capped = true;
+    computeTruncated = cb.forgivenSecs > 0 || settlementTruncated(computeFromMs, sampledAtMs, secs);
     computeSecs = secs;
     // The sub-millisecond correction applies only when the base is still the
     // stored watermark. Once the arrears bound has moved it, the base is derived
@@ -663,8 +678,9 @@ export function buildSampleRows(
     // because no compute row is built then, so the compute watermark never moves.
     // Steady state was a 15x over-bill on stopped storage.
     forgivenSecs += sb.forgivenSecs;
-    const secs = boundedSecs(storageFromMs, sampledAtMs);
+    const secs = boundedSecs(storageFromMs, sampledAtMs, capSecs);
     if (secs >= MAX_SAMPLE_SECS) capped = true;
+    storageTruncated = sb.forgivenSecs > 0 || settlementTruncated(storageFromMs, sampledAtMs, secs);
     storageSecs = secs;
     // Advanced by exactly the seconds billed, like compute: settling through the
     // sample instant stepped over the 0-999 ms floor() remainder every cycle
@@ -684,6 +700,7 @@ export function buildSampleRows(
     rows: rows.filter((r) => Number.isFinite(r.quantity) && r.quantity > 0),
     capped, forgivenSecs, computeSecs, storageSecs,
     computeFromMs, storageFromMs, computeToMs, storageToMs, storagePrice,
+    computeTruncated, storageTruncated,
   };
 }
 
@@ -1369,6 +1386,8 @@ export async function sampleUptime(
                   // settlement continues from or the planner reads a gap.
                   computeToMs: ctx.built.computeToMs,
                   storageToMs: ctx.built.storageToMs,
+                  computeTruncated: ctx.built.computeTruncated,
+                  storageTruncated: ctx.built.storageTruncated,
                   toMs: sampledAt.getTime(),
                   shape: ctx.shape,
                   prices: { cpu: prices.cpu, ram: prices.ram, storage: ctx.built.storagePrice },

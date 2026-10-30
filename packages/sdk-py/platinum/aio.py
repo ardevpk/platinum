@@ -25,6 +25,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Union, cast
 import httpx
 
 from . import (
+    _pinnable_origin,
     AtomicReplaceUnsupportedError,
     ConflictError,
     ExecResult,
@@ -108,8 +109,12 @@ class AsyncPlatinum:
 
     def _for_origin(self, origin: Optional[str]) -> "AsyncPlatinum":
         """This client, addressed at another API origin (see ``Platinum._for_origin``).
-        Sandbox handles pin themselves to the control plane that owns the sandbox."""
-        o = (origin or "").strip().rstrip("/")
+        Sandbox handles pin themselves to the control plane that owns the sandbox,
+        but only when ``_pinnable_origin`` accepts it (it gets the token)."""
+        raw = origin.strip().rstrip("/") if isinstance(origin, str) else ""
+        if not raw or raw == self.api_url:
+            return self
+        o = _pinnable_origin(self.api_url, raw)
         if not o or o == self.api_url:
             return self
         pinned = self._origins.get(o)
@@ -1229,6 +1234,12 @@ class _AsyncWorkers:
     async def activate(self, name: str, version: str) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/workers/{_resource_id_segment(name, 'worker name')}/activate", json={"version": version}))
+
+    async def storage_credentials(self, name: str, *, ttl_seconds: Optional[int] = None) -> dict[str, Any]:
+        """A short-lived S3 credential for this worker's folder, for stock celld tooling."""
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/workers/{_resource_id_segment(name, 'worker name')}/storage-credentials",
+            json={"ttl_seconds": ttl_seconds} if ttl_seconds else {}))
 
     async def deploy(self, name: str, *, wrangler: Dict[str, Any], bundle: bytes) -> dict[str, Any]:
         from . import manifest_from_wrangler

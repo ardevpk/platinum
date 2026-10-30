@@ -41,7 +41,6 @@ import (
 	"log"
 	"math/big"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -262,8 +261,9 @@ func prepareCAInOverlay(overlayPath, jailDir string, ca *sandboxCA) (map[string]
 		"/etc/ssl/cert.pem",
 	} {
 		_ = os.Remove(bundleStage)
-		cmd := exec.Command("debugfs", "-R", "dump "+candidate+" "+bundleStage, overlayPath)
-		if out, err := cmd.CombinedOutput(); err == nil {
+		dump := guestFS(overlayPath, "debugfs", "-R", "dump "+candidate+" "+bundleStage, overlayPath).readOnly()
+		dump.Writes = []string{bundleStage} // guestfs_jail.go: the one host file it may write
+		if out, err := dump.combinedOutput(); err == nil {
 			if fi, statErr := os.Stat(bundleStage); statErr == nil && fi.Size() > 0 {
 				if candidateBytes, readErr := os.ReadFile(bundleStage); readErr == nil &&
 					bytes.Contains(candidateBytes, []byte("-----BEGIN CERTIFICATE-----")) {
@@ -403,6 +403,18 @@ func (ca *sandboxCA) leafFor(host string) (*tls.Certificate, error) {
 // the runtimes that carry their own bundle and ignore the system store
 // entirely — Node and Python/requests being the two that matter in practice.
 func installCAInGuest(sandboxID string, ca *sandboxCA) error {
+	if bootsFromVolume(sandboxID) {
+		// A volume root keeps the authority in the agent's tmpfs, never on
+		// the disk every commit and fork carries (bootenv.go).
+		if err := runEnv(sandboxID, runEnvRequest{CACert: string(ca.pemCert)}); err != nil {
+			return fmt.Errorf("install CA in guest: %w", err)
+		}
+		if err := recordGuestCAReady(sandboxID, ca); err != nil {
+			return fmt.Errorf("record installed guest CA: %w", err)
+		}
+		log.Printf("[egress-ca] %s: run trust updated over vsock", sandboxID)
+		return nil
+	}
 	script := guestCAInstallScript(base64.StdEncoding.EncodeToString(ca.pemCert))
 	out, err := guestExec(sandboxID, []string{"sh", "-lc", script}, 20*time.Second)
 	if err != nil {
@@ -502,6 +514,12 @@ printf 'ok %s' "$BUNDLE"`
 // authority whose key is still on the host — a capability with no remaining
 // purpose, which is the definition of one that should not exist.
 func removeCAFromGuest(sandboxID string) {
+	if bootsFromVolume(sandboxID) {
+		if err := runEnv(sandboxID, runEnvRequest{ClearCA: true}); err != nil {
+			log.Printf("[egress-ca] %s: WARN could not remove CA from guest: %v", sandboxID, err)
+		}
+		return
+	}
 	script := `set +e
 rm -f ` + guestCAPath + ` /etc/pki/ca-trust/source/anchors/pt-egress.crt /etc/profile.d/pt-egress-ca.sh
 rm -f /usr/local/share/ca-certificates/pt-egress.crt

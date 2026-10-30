@@ -47,6 +47,7 @@ import { poolPlacementForSandbox } from './hostPools';
 import { guestKernelCompatible } from './guestKernel';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
+import { reconcileQueuedBuilds, lineageAvoidHosts } from './buildScheduler';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
 import { claimAndEnqueueSandboxArchive } from './sandboxArchiveAdmission';
 import {
@@ -146,6 +147,26 @@ async function settleTransition(args: {
 
 const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast under churn —
                             // 30s left a 503 window between bursts in the burst-e2e test.
+// The billing safety nets (3.53 close-outs, 3.54 watermark repair) run on THIS
+// cadence, not every cycle. They are nets: the delete handler finalizes its own
+// watermark and the create path writes one, and a net's window is 24 h. Each
+// reads all ~64k open watermarks or ~97k deleted sandboxes, and on prod's
+// database that is IO the cache cannot hold. Prod 2026-10-28: the stale close-out
+// alone is 61.5 s (44k blocks from disk) for ZERO matching rows; all four
+// statements hit the 30 s statement_timeout on every cycle (~40 an hour), so
+// they ran back to back, held a connection each, never completed, and starved
+// the queries behind them. Every 5 min keeps the nets with a fraction of the IO.
+// The repair adopts at now(), so an orphan's first <=5 min stay unmetered (was
+// one cycle, in practice ~2 min while every sweep ran into its timeout).
+export const BILLING_NET_EVERY_MS = 5 * 60_000;
+let billingNetLastAt = 0;
+/** True at most once per BILLING_NET_EVERY_MS; claims the slot when it is. */
+export function billingNetDue(now: number = Date.now()): boolean {
+  if (now - billingNetLastAt < BILLING_NET_EVERY_MS) return false;
+  billingNetLastAt = now;
+  return true;
+}
+export function __resetBillingNetForTest(): void { billingNetLastAt = 0; }
 const ORPHAN_CMD_AGE_MS = 10 * 60 * 1000;
 // Host-loss grace period: a host must be state='lost' (itself gated on >5 min
 // no heartbeat, set at the top of cycle()) for a FURTHER 10 min before we treat
@@ -936,7 +957,7 @@ export async function purgeSoftDeletedSandboxes(): Promise<{ purged: number; hel
      RETURNING id,
                archive_s3_key, archive_s3_bucket,
                backup_s3_key, backup_s3_bucket,
-               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_bucket
+               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_descriptor_key, snap_refs_bucket
   `);
   if ((reapedSbxs as any[]).length > 100) {
     console.log(`[reconciler] purged ${(reapedSbxs as any[]).length} soft-deleted sandboxes (>${PURGE_DAYS}d)`);
@@ -966,12 +987,13 @@ export async function purgeSoftDeletedSandboxes(): Promise<{ purged: number; hel
     // orphan immediately when the sandbox row is hard-deleted. The CHUNKS they
     // reference are shared across sandboxes (CAS keyed by content hash), so
     // deleting them here would silently break other sandboxes' snap restores —
-    // that's why we only reap the manifests + sidecar. Chunk-level GC is a
-    // separate sweeper (refcount walk).
+    // that's why we only reap the manifests + sidecar + immutable generation
+    // descriptor. Chunk-level GC is a separate sweeper (refcount walk).
     const snapBucket = (r.snap_refs_bucket as string | null) ?? null;
     if (r.snap_refs_rootfs_key)  s3Objects.push({ key: r.snap_refs_rootfs_key  as string, bucket: snapBucket });
     if (r.snap_refs_mem_key)     s3Objects.push({ key: r.snap_refs_mem_key     as string, bucket: snapBucket });
     if (r.snap_refs_sidecar_key) s3Objects.push({ key: r.snap_refs_sidecar_key as string, bucket: snapBucket });
+    if (r.snap_refs_descriptor_key) s3Objects.push({ key: r.snap_refs_descriptor_key as string, bucket: snapBucket });
   }
   if (s3Objects.length) void reapS3Objects(s3Objects);
   return { purged: (reapedSbxs as any[]).length, held: heldN };
@@ -987,7 +1009,20 @@ export function startReconciler(): void {
       await Bun.sleep(CYCLE_MS);
     }
   })();
+  // The build queue drains on its own clock, not after the whole cycle: in prod
+  // one cycle ran ~80 s, so a build queued behind a full host waited that long
+  // for the move (2026-10-25). One cheap query over pending builds; every move
+  // is a fenced UPDATE, so another CP running the same loop cannot double-move.
+  (async () => {
+    while (true) {
+      try { await reconcileQueuedBuilds(); }
+      catch (e: any) { console.warn(`[reconciler] reconcileQueuedBuilds: ${e?.message ?? e}`); }
+      await Bun.sleep(BUILD_QUEUE_LOOP_MS);
+    }
+  })();
 }
+
+const BUILD_QUEUE_LOOP_MS = 5_000;
 
 /**
  * "This host owes us a heartbeat and has not sent one."
@@ -1832,6 +1867,14 @@ async function cycle(): Promise<void> {
   }
   if ((stuckCmds as any[]).length) {
     console.log(`[reconciler] reaped ${(stuckCmds as any[]).length} stuck in_progress commands (max_attempts exhausted)`);
+    // Bill any terminally-stalled template build among them for the CPU it
+    // burned before it was terminalized here — otherwise a hang-until-stall loop
+    // is free compute on the shared build fleet (buildMetering.ts). Off the
+    // sweep; idempotent on the command id, so it never double-bills a build the
+    // cancel path or a racing completion also metered.
+    void import('./buildMetering')
+      .then(({ meterStalledBuildCommands }) => meterStalledBuildCommands(stuckCmds as any[]))
+      .catch((e: any) => console.error(`[build-billing] stalled-build metering failed: ${e?.message ?? e}`));
   }
 
   // (sandbox-state ⇆ cmd-status reconciliation lives in cycle's §1 — see
@@ -2222,9 +2265,13 @@ async function cycle(): Promise<void> {
   // stamped, all in one transaction), and the flush's compare-and-swap makes the
   // two paths mutually exclusive: whoever gets there second sees finalized_at set
   // and writes nothing.
-  await closeDeletedWatermarks();
-  // And the segments of live sandboxes parked where nothing settles them.
-  await closeParkedSegments();
+  // On BILLING_NET_EVERY_MS, not every cycle (see there).
+  const billingNet = billingNetDue();
+  if (billingNet) {
+    await closeDeletedWatermarks();
+    // And the segments of live sandboxes parked where nothing settles them.
+    await closeParkedSegments();
+  }
 
   // 3.54) REPAIR: adopt any live sandbox that has no watermark row.
   //
@@ -2239,7 +2286,8 @@ async function cycle(): Promise<void> {
   // Adopting at now() deliberately forfeits the un-anchored past rather than
   // guessing created_at, which would retro-bill up to MAX_SAMPLE_SECS per box on a
   // fleet that has just finished deploying. Under-bill once, then meter correctly.
-  try {
+  // Same BILLING_NET_EVERY_MS cadence as 3.53.
+  if (billingNet) try {
     const adopted = await db.execute(sql`
       INSERT INTO sandbox_billing_watermark (sandbox_id, billed_through, storage_billed_through, updated_at)
       SELECT s.id, now(), now(), now()
@@ -2269,16 +2317,17 @@ async function cycle(): Promise<void> {
   // landed (diskGrow.ts). The /tmp sweep below cannot free a tenant's own data.
   try { await (await import('./diskGrow')).autoGrowDisks(); }
   catch (e: any) { console.warn(`[reconciler] disk grow err: ${e?.message ?? e}`); }
+  const { guestDiskUsedPctSql } = await import('./diskGrow');
   const vmWarnPct = parseInt(process.env.PT_VM_DISK_WARN_PCT ?? '85');
   const vmCritPct = parseInt(process.env.PT_VM_DISK_CRIT_PCT ?? '95');
   const vmPressureRows = await db.execute(sql`
     SELECT id, host_id,
-           (metadata->'vmDisk'->>'usedPct')::int    AS used_pct,
+           ${guestDiskUsedPctSql(sql`metadata`)}    AS used_pct,
            (metadata->'vmDisk'->>'availBytes')::bigint AS avail_bytes
       FROM ${sandboxes}
      WHERE state = 'running'
        AND deleted_at IS NULL
-       AND (metadata->'vmDisk'->>'usedPct')::int >= ${vmWarnPct}
+       AND ${guestDiskUsedPctSql(sql`metadata`)} >= ${vmWarnPct}
        -- Region scope: the critical-band self-heal dials freeTempSpaceInvm on the
        -- guest (region-local); a foreign CP can't reach it. Single-region → no-op.
        AND (host_id IS NULL OR EXISTS (
@@ -3048,12 +3097,35 @@ export const RESIDUAL_BILL_MAX_AGE_HOURS = 24;
  * `flags` is the same DI seam as reapNegativeBalances: tests drive enforcement
  * against real rows without touching the process-global config cache.
  */
+/**
+ * Open watermarks whose sandbox was ever deleted: the candidate set for both
+ * close-out sweeps below. Read from two indexes alone -- the open-watermark
+ * partial index and the deletion ledger's sandbox_id index (the ledger is
+ * append-only, so both scans are index-only) -- because every deleted_at edge
+ * and every hard delete writes a ledger row (trg_record_sandbox_deletion,
+ * trg_record_sandbox_hard_delete). Callers re-check their own predicates
+ * against the sandbox row, so this only narrows, never decides.
+ */
+const DELETED_OPEN_WATERMARKS = sql`
+  SELECT ow.sandbox_id FROM sandbox_billing_watermark ow
+   WHERE ow.finalized_at IS NULL
+     AND EXISTS (SELECT 1 FROM sandbox_deletions sd WHERE sd.sandbox_id = ow.sandbox_id)`;
+
 export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
   try {
+    // CANDIDATES FIRST, FROM TWO SMALL INDEXES. Nearly every watermark of a
+    // deleted sandbox is already finalized by the delete's own flush, so the
+    // answer is almost always empty -- and proving that by walking a day of
+    // deleted sandboxes (25k on prod, each a cold heap row plus its metadata)
+    // took longer than the 30 s statement_timeout on every 10 s cycle. See
+    // DELETED_OPEN_WATERMARKS; the sandbox rows are fetched for the survivors
+    // only, under the unchanged predicates below.
     const open = await db.execute(sql`
+      WITH cand AS MATERIALIZED (${DELETED_OPEN_WATERMARKS})
       SELECT s.id, s.org_id, s.created_by, s.cpu, s.ram_mb, s.disk_gb, s.state,
              s.stopped_at, s.deleted_at, s.billable_since, d.prev_state
-        FROM sandbox_billing_watermark w
+        FROM cand
+        JOIN sandbox_billing_watermark w ON w.sandbox_id = cand.sandbox_id
         JOIN ${sandboxes} s ON s.id = w.sandbox_id
         -- The state the tombstone was written FROM. The row's own state is
         -- whatever the delete moved it to ('stopping', 'deleted'), which says
@@ -3132,11 +3204,15 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
     // whether segments exist to close.
     const accWrite = billingSinks().accumulators;
     await db.transaction(async (tx) => {
+      // Same candidates as the close-out above, so the join no longer reads
+      // every deleted sandbox (97k on prod) to find none.
       const closed = await tx.execute(sql`
+        WITH cand AS MATERIALIZED (${DELETED_OPEN_WATERMARKS})
         UPDATE sandbox_billing_watermark w
            SET finalized_at = now(), updated_at = now()
           FROM ${sandboxes} s
          WHERE s.id = w.sandbox_id
+           AND w.sandbox_id IN (SELECT sandbox_id FROM cand)
            AND s.deleted_at IS NOT NULL
            AND w.finalized_at IS NULL
            AND ((s.deleted_at <= now() - (${RESIDUAL_BILL_MAX_AGE_HOURS} || ' hours')::interval
@@ -3178,8 +3254,17 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
     });
   } catch (e: any) { console.warn(`[reconciler] stale watermark close err: ${e.message}`); }
 
-  await closeOrphanWatermarks();
+  // Orphans are rare (a live database had four) and only arise from a hard
+  // delete, so the sweep's full pass over the open watermarks runs hourly, not
+  // every cycle.
+  if (Date.now() - lastOrphanSweepMs >= ORPHAN_SWEEP_EVERY_MS) {
+    lastOrphanSweepMs = Date.now();
+    await closeOrphanWatermarks();
+  }
 }
+
+const ORPHAN_SWEEP_EVERY_MS = 3_600_000;
+let lastOrphanSweepMs = 0;
 
 /**
  * Stamp closed every watermark whose SANDBOX ROW IS GONE.
@@ -3386,6 +3471,8 @@ export async function reapNegativeBalances(flags: ReapFlags = liveReapFlags()): 
             AND ca.negative_since IS NOT NULL
             AND GREATEST(ca.negative_since, ${enfSinceIso}::timestamptz) < NOW() - (${graceMin} || ' minutes')::INTERVAL
             AND COALESCE(o.metadata->>'internal', '') <> 'true'
+            -- Postpaid (billingGate.ts): negative is money owed, never a stop.
+            AND COALESCE(o.metadata->>'postpaid', '') <> 'true'
             ${scoped ? sql`AND ca.org_id = ANY(${'{' + allow.join(',') + '}'}::text[])` : sql``}
        )
   `;
@@ -4236,7 +4323,7 @@ export async function enforceAutoArchive(): Promise<void> {
       SELECT host_id, COUNT(*) AS n
         FROM ${hostCommands}
        WHERE op = 'sandbox.archive'
-         AND status IN ('pending', 'in_progress')
+         AND status IN ('pending', 'in_progress') AND finished_at IS NULL
        GROUP BY host_id
     ), pressure AS (
       -- Host disk usage, straight from the heartbeat the agent already sends
@@ -4407,7 +4494,7 @@ export async function enforceAutoDelete(): Promise<void> {
       SELECT host_id, COUNT(*) AS n
         FROM ${hostCommands}
        WHERE op = 'sandbox.delete'
-         AND status IN ('pending', 'in_progress')
+         AND status IN ('pending', 'in_progress') AND finished_at IS NULL
        GROUP BY host_id
     ), eligible AS (
       SELECT s.id, s.host_id, s.billable_since,
@@ -5574,7 +5661,9 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
     const replacementRegion = row.template_region ?? row.dead_host_region ?? undefined;
     const budgetLeft = attemptsSoFar < maxTotal;
     const host = budgetLeft && !carriedSecret
-      ? await pickHealthyBuildHost(replacementRegion, deadHostId)
+      ? await pickHealthyBuildHost(replacementRegion, deadHostId, {
+          avoidHostIds: await lineageAvoidHosts(row.org_id, row.template_name),
+        })
       : null;
 
     // The atomic claim: terminalize the stuck command, conditional on it STILL
@@ -5828,6 +5917,9 @@ export const PT_BUILD_STALL_TIMEOUT_MS = safeIntEnv('PT_BUILD_STALL_TIMEOUT_MS',
 // supervisor is gone, not just quiet), but a host-agent restart is a normal,
 // frequent event (32 in 8 days on prod), so give a restart room to resume
 // before declaring the build dead.
+// Case (C) below: a delivered build that never sent a heartbeat. Longer than the
+// host's 15 min build-context download, which runs before the first heartbeat.
+export const PT_BUILD_START_GRACE_MS = safeIntEnv('PT_BUILD_START_GRACE_MS', 1_800_000, { min: 300_000, max: 6 * 3600_000 });
 export const PT_BUILD_ABANDON_TIMEOUT_MS = safeIntEnv('PT_BUILD_ABANDON_TIMEOUT_MS', 1_200_000, { min: 120_000, max: 12 * 3600_000 });
 
 // ENFORCEMENT GATE for the stall-detector (Phase-5 rollout control, 2026-07-23).
@@ -5911,7 +6003,8 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
     SELECT t.id AS template_id, t.org_id, t.name AS template_name,
            hc.id AS cmd_id, hc.host_id AS host_id,
            EXTRACT(EPOCH FROM (NOW() - t.build_last_output_at))::int    AS progress_age_s,
-           EXTRACT(EPOCH FROM (NOW() - t.build_last_heartbeat_at))::int AS heartbeat_age_s
+           EXTRACT(EPOCH FROM (NOW() - t.build_last_heartbeat_at))::int AS heartbeat_age_s,
+           (t.build_last_heartbeat_at IS NULL AND t.build_last_output_at IS NULL) AS never_started
       FROM templates t
       JOIN ${hostCommands} hc
         ON hc.payload->>'templateId' = t.id
@@ -5920,13 +6013,12 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
       JOIN ${hosts} h ON h.id = hc.host_id
      WHERE t.state = 'building'
        AND h.state <> 'lost'
-       AND t.build_last_output_at IS NOT NULL
-       AND t.build_last_heartbeat_at IS NOT NULL
        AND (
          -- (A) WEDGED CHILD, LIVE SUPERVISOR. The agent is still heartbeating
          -- for this build but the build itself has produced nothing: a hung
          -- fetch, a runaway RUN. The original case.
-         (    t.build_last_heartbeat_at > NOW() - (${PT_BUILD_STALL_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL
+         (    t.build_last_output_at IS NOT NULL AND t.build_last_heartbeat_at IS NOT NULL
+          AND t.build_last_heartbeat_at > NOW() - (${PT_BUILD_STALL_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL
           AND t.build_last_output_at    < NOW() - (${PT_BUILD_STALL_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL)
          -- (B) SUPERVISOR GONE, HOST ALIVE. The heartbeat itself stopped while
          -- the host kept running — a host-agent restart (deploy, roll, crash)
@@ -5937,7 +6029,19 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
          -- and the matching host-side podman orphans were 4.0-6.3 DAYS old).
          -- A longer grace than (A) so a brief restart blip cannot terminalize a
          -- build that was about to resume reporting.
-         OR   t.build_last_heartbeat_at < NOW() - (${PT_BUILD_ABANDON_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL
+         OR (     t.build_last_output_at IS NOT NULL
+              AND t.build_last_heartbeat_at < NOW() - (${PT_BUILD_ABANDON_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL)
+         -- (C) DELIVERED, NEVER STARTED. The host acked the build and never sent
+         -- one heartbeat. With the claim capped at the host's build slots
+         -- (hostCommandClaim.ts) a delivered build starts at once, so silence
+         -- past the grace (which covers the context download) means it never
+         -- will. Before this case nothing reaped it short of the 100 min
+         -- visibility timeout (PROD 2026-10-24).
+         -- Both columns NULL: an old agent's running build still streams output
+         -- (build_last_output_at), so this cannot catch one.
+         OR (     t.build_last_heartbeat_at IS NULL AND t.build_last_output_at IS NULL
+              AND hc.status = 'in_progress' AND hc.acked_at IS NOT NULL
+              AND hc.picked_at < NOW() - (${PT_BUILD_START_GRACE_MS / 1000} || ' seconds')::INTERVAL)
        )
        AND ${regionScope(sql`h.region`)}
      LIMIT 50
@@ -5946,6 +6050,8 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
 
   const { recordHostEvent } = await import('./hostEvents');
   const graceMin = Math.round(PT_BUILD_STALL_TIMEOUT_MS / 60_000);
+  const startGraceMin = Math.round(PT_BUILD_START_GRACE_MS / 60_000);
+  const neverStartedNote = `[reconcile: build delivered but no heartbeat for > ${startGraceMin} min — the host never started it]`;
 
   for (const row of (rows as any[])) {
     // OBSERVE-ONLY (rollout gate): enforcement globally disabled → detect + emit
@@ -5971,7 +6077,7 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
     const claimed = await db.execute(sql`
       UPDATE ${hostCommands}
          SET status = 'failed', finished_at = NOW(),
-             error_message = COALESCE(error_message || ' ', '') || '[reconcile: build produced no output for > ' || ${graceMin} || ' min on a live host — stalled/wedged build]'
+             error_message = COALESCE(error_message || ' ', '') || ${row.never_started ? neverStartedNote : `[reconcile: build produced no output for > ${graceMin} min on a live host — stalled/wedged build]`}
        WHERE id = ${row.cmd_id} AND status IN ('pending', 'in_progress')
        RETURNING id
     `);
@@ -5986,8 +6092,9 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
     const failedTpl = await dbGlobal.execute(sql`
       UPDATE templates
          SET state = 'failed',
-             build_logs = COALESCE(NULLIF(build_logs, ''), '')
-               || E'\n[reconcile] build produced no output for > ' || ${graceMin} || E' min while the host stayed live — terminalized as a stalled/wedged build (see host_commands for the underlying command).'
+             build_logs = COALESCE(NULLIF(build_logs, ''), '') || E'\n' || ${row.never_started
+               ? `${neverStartedNote} — terminalized so callers stop polling (see host_commands for the underlying command).`
+               : `[reconcile] build produced no output for > ${graceMin} min while the host stayed live — terminalized as a stalled/wedged build (see host_commands for the underlying command).`}
        WHERE id = ${row.template_id} AND state = 'building'
       RETURNING id
     `);
@@ -6013,9 +6120,11 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
     }
     recordHostEvent({
       hostId: row.host_id,
-      kind: 'template_build_stalled',
+      kind: row.never_started ? 'template_build_never_started' : 'template_build_stalled',
       severity: 'error',
-      message: `template ${row.template_name} build produced no output for > ${graceMin} min on a live host — terminalized to failed`,
+      message: row.never_started
+        ? `template ${row.template_name} build was delivered and never started (no heartbeat in ${startGraceMin} min) — terminalized to failed`
+        : `template ${row.template_name} build produced no output for > ${graceMin} min on a live host — terminalized to failed`,
       context: { templateId: row.template_id, orgId: row.org_id, name: row.template_name },
       dedupeWithinMinutes: 60,
     });

@@ -48,6 +48,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/procspawn"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 	"golang.org/x/sys/unix"
@@ -153,7 +154,12 @@ func volLocalExec(ctx context.Context, root string, argv []string, timeoutMs int
 	var stdout, stderr capWriter
 	stdout.max, stderr.max = volLocalExecOut, volLocalExecOut
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err := cmd.Run()
+	// Forked from the spawn thread: Pdeathsig would kill the jail when the
+	// thread that forked it exits, not when the agent does.
+	err := procspawn.Start(ctx, cmd)
+	if err == nil {
+		err = cmd.Wait()
+	}
 	out := volGuestFileResp{OK: true, Stdout: stdout.String(), Stderr: stderr.String()}
 	var ee *exec.ExitError
 	switch {
@@ -233,13 +239,17 @@ var volJailKeepCaps = []uintptr{unix.CAP_CHOWN, unix.CAP_DAC_OVERRIDE, unix.CAP_
 // capability outside volJailKeepCaps leaves the bounding set and the
 // effective, permitted and inheritable sets, so the exec'd root process holds
 // exactly those.
-func volJailDropPrivs() error {
+func volJailDropPrivs() error { return jailDropPrivs(volJailKeepCaps) }
+
+// jailDropPrivs is volJailDropPrivs for any keep list (guestfs_jail.go keeps
+// none). Per-thread state: the caller execs from the same OS thread.
+func jailDropPrivs(keepCaps []uintptr) error {
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 		return fmt.Errorf("no_new_privs: %w", err)
 	}
 	keep := map[uintptr]bool{}
 	var mask [2]uint32
-	for _, c := range volJailKeepCaps {
+	for _, c := range keepCaps {
 		keep[c] = true
 		mask[c/32] |= 1 << (c % 32)
 	}

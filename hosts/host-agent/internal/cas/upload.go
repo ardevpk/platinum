@@ -162,6 +162,15 @@ type UploadOptions struct {
 	// producer PUTs carry to L2, so a node can tell what it holds. Empty
 	// sends none, as before.
 	Class string
+	// DropReadCache drops each chunk from the page cache once it is read. Set
+	// for a stop snapshot's upload, which reads a reflink clone that is deleted
+	// after it: a clone shares extents, not page cache, so every byte read came
+	// in as a second cached copy of an image the host already holds. Prod
+	// 2026-10-29: uploads read 453 GiB/h through the cache on one host (395 of
+	// it snapshot clones) against ~144 GB of page cache, so a stopped sandbox's
+	// own memory image was gone from the cache 26-57 s after its stop (12 GB
+	// cached -> 4 MB) and every resume past ~10 min read it back from disk.
+	DropReadCache bool
 }
 
 // ChunkAndUpload reads localPath, splits it into 1 MiB chunks, uploads
@@ -333,6 +342,9 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 				readErr = fmt.Errorf("cas.upload read chunk %d: %w", i, rerr)
 				break
 			}
+			if opts.DropReadCache {
+				dropReadCache(f, offset, int64(n))
+			}
 			chunk = buf[:n]
 			if len(chunk) == 0 {
 				// Should never happen given the chunkCount math, but guard.
@@ -412,6 +424,11 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 						// under chunks/. This is the self-heal the old comment
 						// claimed already happened by accident.
 						dedup = false
+					case ctx.Err() != nil:
+						// The upload was abandoned mid-refresh; the chunk is not
+						// suspect, and a read-back would fail for the same reason.
+						firstErr.CompareAndSwap(nil, fmt.Errorf("cas.upload abandoned: %w", ctx.Err()))
+						return
 					default:
 						// Anything else — throttle, 5xx, timeout — USUALLY leaves the
 						// chunk where it was, and the dedup skip stays correct
@@ -727,14 +744,29 @@ func putWithRetry(ctx context.Context, s3 S3Uploader, bucket, key string, body [
 			}
 			return ctx.Err()
 		}
-		pctx, cancel := context.WithTimeout(ctx, perTry)
-		_, err := s3.Mc().PutObject(pctx, bucket, key,
-			bytes.NewReader(body), int64(len(body)),
-			minio.PutObjectOptions{ContentType: contentType})
-		cancel()
+		// When both select arms were ready the slot may have won: do not start
+		// a request for an upload that has already been abandoned.
+		err := ctx.Err()
+		if err == nil {
+			pctx, cancel := context.WithTimeout(ctx, perTry)
+			_, err = s3.Mc().PutObject(pctx, bucket, key,
+				bytes.NewReader(body), int64(len(body)),
+				minio.PutObjectOptions{ContentType: contentType})
+			cancel()
+		}
 		<-hostInflight
 		if err == nil {
 			return nil
+		}
+		if errors.Is(ctx.Err(), context.Canceled) {
+			// The CALLER abandoned the upload (a newer stop superseded this
+			// stop-snapshot push, pause.go supersedeInFlightSnapUpload), and the
+			// request was torn down with it. Nothing failed: no log line, no retry.
+			// Prod logged ~450 of these in 48 h as "attempt 1/3 failed: context
+			// canceled", indistinguishable from S3 refusing the PUT. A per-attempt
+			// timeout is still a failure — pctx expired, ctx did not — and is
+			// logged and retried below.
+			return ctx.Err()
 		}
 		last = err
 		log.Printf("[cas] PUT %s attempt %d/%d failed: %v", key, a+1, tries, err)

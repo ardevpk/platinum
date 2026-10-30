@@ -53,7 +53,7 @@ type SandboxRow = typeof sandboxes.$inferSelect;
 /** How long the barrier commit of one source replica may take. */
 export const REHOME_BARRIER_MS = 20_000;
 /** How long a live target replica is given to apply the source's last rows. */
-export const REHOME_CATCHUP_MS = 20_000;
+export const REHOME_CATCHUP_MS = 5_000;
 /** How long a move waits for a source replica to close where the target may not open a second one. */
 export const REHOME_CLOSE_WAIT_MS = 30_000;
 
@@ -325,7 +325,7 @@ async function stampMove(sandboxId: string, rec: Record<string, unknown>): Promi
  * Resolve and check a move before anything changes: the target host and why a
  * move there is safe. Throws MoveRefused.
  */
-export async function planMove(sbx: SandboxRow, to: MoveTargetSpec): Promise<{ targetHostId: string; nodeRows: MountRow[] }> {
+export async function planMove(sbx: Omit<SandboxRow, 'envVars'>, to: MoveTargetSpec): Promise<{ targetHostId: string; nodeRows: MountRow[] }> {
   if (sbx.state !== 'running' && sbx.state !== 'stopped') {
     throw new MoveRefused(409, 'sandbox_not_movable', `a ${sbx.state} sandbox cannot move; it moves when running or stopped`);
   }
