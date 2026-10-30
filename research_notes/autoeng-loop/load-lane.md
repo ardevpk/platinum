@@ -184,6 +184,22 @@ for its metadata, but rsync must not propagate a private `0700` code root to
 user. This normalizes public code only; credential files and private controller
 directories keep their restrictive permissions.
 
+The benchmark coordinator also needs its authority **before its first Python
+import**. The rollout atomically renders
+`/etc/systemd/system/platinum-pr-bench-.service.d/20-native-authority.conf` from
+the root-owned configuration: only `GIGA_LOADLAB_DIR`, `GIGA_TARGETS` and
+`GIGA_SOURCE_SHA256`, never credentials. The scoped systemd prefix applies to
+new coordinators, not unrelated Load Lab or twin services. A fresh unit proves
+that the configured epoch is active through the coordinator's actual early
+report-adapter import before any candidate submission.
+
+The first PR2271 benchmark attempt at `edb22f1bba39` qualified its reference pin
+but submitted no runs: the early import froze the legacy `/var/lib/giga/loadlab`
+root before `NativeBackend` set the configured epoch. Its terminal `INVALID`
+report is preserved. Do not copy pins into the legacy store, weaken pin
+validation, edit the protected exam, or replay the immutable first attempt.
+After repair, use a new exact candidate source and a new normal benchmark job.
+
 What it does:
 
 1. **Laptop.**

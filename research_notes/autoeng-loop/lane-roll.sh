@@ -175,11 +175,50 @@ trap 'rc=$?; if [ $rc -ne 0 ] && ! grep -q . "$D/status" 2>/dev/null; then echo 
 : > "$D/status"
 target_settings=$(python3 "$D/lane_target.py" --check --shell --ssh-config "$D/ssh_config")
 eval "$target_settings"
-export GIGA_TARGETS
+export GIGA_TARGETS GIGA_LOADLAB_DIR GIGA_SOURCE_SHA256
 cpsh() { ssh -i "$CP_KEY" "${SSHO[@]}" "$LANE_CP" "$@"; }
 cpq() { cpsh /root/lane-roll-q.sh; }   # SQL on stdin → rows 'a|b|c' (lane CP DB)
 log "lane roll to $WANT; lock: $(cat /run/giga-lane.owner 2>/dev/null)"
 log "configured targets: CP $CP_URL; hosts ${LANE_HOSTS[*]}"
+
+# The coordinator imports its report adapter before NativeBackend initializes.
+# Seed authority at process startup so import-time ROOT never selects the legacy store.
+python3 "$D/lane_target.py" --worker-environment > "$D/worker-authority.conf"
+worker_dir=/etc/systemd/system/platinum-pr-bench-.service.d
+worker_config=$worker_dir/20-native-authority.conf
+install -d -m 0755 "$worker_dir"
+if [ -e "$worker_config" ] && ! grep -Fqx '# Managed by lane_target.py: nonsecret benchmark authority.' "$worker_config"; then
+  die "refusing a conflicting benchmark worker environment"
+fi
+(
+  temporary=$(mktemp "$worker_dir/.native-authority.XXXXXX")
+  trap 'rm -f "$temporary"' EXIT
+  install -m 0644 "$D/worker-authority.conf" "$temporary"
+  mv -T "$temporary" "$worker_config"
+)
+systemctl daemon-reload
+cat > "$D/worker-authority-proof.py" <<'WORKER_AUTHORITY'
+import json
+import os
+from pathlib import Path
+import sys
+config = json.loads(Path("/etc/giga/pr-benchmark.json").read_text())
+expected_paths = {"GIGA_LOADLAB_DIR": config["loadlab_root"], "GIGA_TARGETS": config["targets_file"]}
+if (os.environ.get("GIGA_SOURCE_SHA256") != config["source_sha256"]
+        or any(not os.environ.get(key) or Path(os.environ[key]).resolve() != Path(value).resolve()
+               for key, value in expected_paths.items())):
+    raise SystemExit("worker authority was not configured before process startup")
+sys.path.insert(0, str(Path(config["source_root"]) / "verify/giga"))
+import pr_benchmark_worker as worker
+worker.unavailable("startup-authority-proof")  # The same early import as execute().
+backend = worker.NativeBackend(config)
+if Path(backend.engine.ROOT).resolve() != Path(config["loadlab_root"]).resolve():
+    raise SystemExit("worker import-time root does not match its configured epoch")
+WORKER_AUTHORITY
+systemd-run --quiet --wait --collect --unit="platinum-pr-bench-authority-$SHA12" \
+  --property=Type=oneshot --property=RuntimeMaxSec=90 --property=UMask=0077 \
+  /usr/bin/python3 "$D/worker-authority-proof.py"
+log "worker startup authority gate: configured epoch is active before first import"
 
 # rsync preserves the source root's mode. Keep public code traversable by service
 # users even when the durable controller protects its metadata with umask 0077.

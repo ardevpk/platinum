@@ -74,13 +74,25 @@ def resolve(config_path="/etc/giga/pr-benchmark.json"):
     addresses = [host["address"] for host in hosts]
     if len(set(addresses)) != len(addresses) or cp["address"] in addresses:
         raise ValueError("lane host identities are duplicated or include the control plane")
+    loadlab_root = config.get("loadlab_root")
+    source_hash = config.get("source_sha256")
+    if (not isinstance(loadlab_root, str) or not Path(loadlab_root).is_absolute()
+            or not Path(loadlab_root).is_dir()):
+        raise ValueError("benchmark configuration lacks its existing absolute Load Lab root")
+    if not isinstance(source_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", source_hash):
+        raise ValueError("benchmark configuration lacks its exact instrument source hash")
+    worker_env = {"GIGA_TARGETS": str(Path(targets_path).resolve()),
+                  "GIGA_LOADLAB_DIR": str(Path(loadlab_root).resolve()),
+                  "GIGA_SOURCE_SHA256": source_hash}
+    if any(c in value for value in worker_env.values() for c in "\0\r\n"):
+        raise ValueError("benchmark worker environment contains a control character")
     credentials = {}
     for name, value in (("key_file", lane.get("key_file")), ("admin_key_file", meta.get("admin_key_file"))):
         if not isinstance(value, str) or not Path(value).is_absolute() or not Path(value).is_file():
             raise ValueError(f"lane proof requires an existing absolute {name}")
         credentials[name] = str(Path(value).resolve())
     return {"api": api.rstrip("/"), "cp": cp, "unit": unit, "hosts": hosts,
-            "targets_file": str(Path(targets_path).resolve()), **credentials}
+            "targets_file": worker_env["GIGA_TARGETS"], "worker_env": worker_env, **credentials}
 
 
 def check(target):
@@ -109,7 +121,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="/etc/giga/pr-benchmark.json")
     parser.add_argument("--check", action="store_true")
-    parser.add_argument("--shell", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--shell", action="store_true")
+    modes.add_argument("--worker-environment", action="store_true")
     parser.add_argument("--ssh-config", type=Path)
     args = parser.parse_args()
     try:
@@ -118,10 +132,16 @@ def main():
             check(target)
         if args.ssh_config:
             write_ssh_config(args.ssh_config, target["hosts"])
-        if args.shell:
+        if args.worker_environment:
+            print("# Managed by lane_target.py: nonsecret benchmark authority.")
+            print("[Service]")
+            for name, value in target["worker_env"].items():
+                print("Environment=" + json.dumps(name + "=" + value.replace("%", "%%"), ensure_ascii=False))
+        elif args.shell:
             for name, value in (("LANE_CP", target["cp"]["host"]), ("CP_KEY", target["cp"]["key"]),
-                                ("CP_URL", target["api"]), ("CP_UNIT", target["unit"]),
-                                ("GIGA_TARGETS", target["targets_file"])):
+                                ("CP_URL", target["api"]), ("CP_UNIT", target["unit"])):
+                print(f"{name}={shlex.quote(value)}")
+            for name, value in target["worker_env"].items():
                 print(f"{name}={shlex.quote(value)}")
             print("LANE_HOSTS=(" + " ".join(shlex.quote(host["address"]) for host in target["hosts"]) + ")")
         else:
