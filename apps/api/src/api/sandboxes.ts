@@ -525,6 +525,8 @@ const ROOT_DISK_SCHEMA_MAX_GB = 1000;
 const NON_ROOT_RAM_MAX_MB = 32768;
 /** A root-volume sandbox's: a stop is a commit of its disk, never a memory image. */
 const ROOT_RAM_SCHEMA_MAX_MB = 65536;
+/** /resize's (and create's) ceiling on cpu. */
+const RESIZE_CPU_SCHEMA_MAX = 16;
 
 // Strip RESERVED keys the control plane writes and trusts. 'pool' exempts
 // a VM from the usage sampler AND the negative-balance reaper (perpetual
@@ -533,8 +535,10 @@ const ROOT_RAM_SCHEMA_MAX_MB = 65536;
 // last_start / last_stop are the records behind a sandbox's restore and
 // memory_saved fields, which a caller must not be able to forge. Silent strip,
 // not 400: SDKs pass metadata through opaquely and a reject would break them.
+// liveResize (an open live-resize claim) and liveResizeRange (what the host
+// says the VM can be resized to) are written by liveResize.ts and the heartbeat.
 export function stripReservedMetadata(m: Record<string, unknown>): Record<string, unknown> {
-  const { pool, maintenance, vmDisk, diskGrow, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, ...rest } = m;
+  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, ...rest } = m;
   return rest;
 }
 
@@ -1116,6 +1120,23 @@ function overSpecCap(orgId: string, cpu: number, ramMb: number, diskGb: number, 
   if (ramMb > lim.maxRamMb)  return { field: 'ram_mb',  value: ramMb, cap: lim.maxRamMb };
   if (diskGb > diskCap) return { field: 'disk_gb', value: diskGb, cap: diskCap };
   return null;
+}
+
+/**
+ * The sizes /resize accepts for this sandbox, which bound its live range
+ * (liveResize.ts liveResizeView): the template's minimums, the schema's and
+ * the org's per-sandbox caps. The same checks as /resize, minus the
+ * admin bypass (the range is shown to the org).
+ */
+function liveLimits(row: { orgId?: string }, root: boolean, tplMin: { cpu?: number | null; ramMb?: number | null } | null) {
+  const lim = row.orgId ? orgSpecLimits(row.orgId) : null;
+  const m = sandboxSpecMin();
+  return {
+    minCpu: Math.max(m.cpu, tplMin?.cpu ?? 0),
+    minRamMb: Math.max(m.ramMb, tplMin?.ramMb ?? 0),
+    maxCpu: Math.min(RESIZE_CPU_SCHEMA_MAX, lim?.maxCpu ?? RESIZE_CPU_SCHEMA_MAX),
+    maxRamMb: Math.min(root ? ROOT_RAM_SCHEMA_MAX_MB : NON_ROOT_RAM_MAX_MB, lim?.maxRamMb ?? Infinity),
+  };
 }
 
 /** A ram_mb past what a sandbox of this kind can ever have, admins included. */
@@ -5114,13 +5135,22 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (rows.length) {
       const tplIds = [...new Set(rows.map(r => r.templateId).filter((v): v is string => !!v))];
       if (tplIds.length) {
-        const tpls = await db.select({ id: templates.id, name: templates.name }).from(templates).where(inArray(templates.id, tplIds));
-        const m = new Map(tpls.map(t => [t.id, t.name]));
-        for (const r of rows as any[]) r.templateName = m.get(r.templateId) ?? null;
+        const tpls = await db.select({ id: templates.id, name: templates.name, defaultCpu: templates.defaultCpu, defaultRamMb: templates.defaultRamMb }).from(templates).where(inArray(templates.id, tplIds));
+        const m = new Map(tpls.map(t => [t.id, t]));
+        for (const r of rows as any[]) {
+          const t = m.get(r.templateId);
+          r.templateName = t?.name ?? null;
+          // Not a response field: liveLimits below reads it and drops it.
+          r.__tplMin = t ? { cpu: t.defaultCpu ?? 0, ramMb: t.defaultRamMb ?? 0 } : null;
+        }
       }
     }
     // root_disk: one batched lookup for the page (vol/rootDisk.ts).
     const out = await withScratchDisks(await withRootDisks((rows as any[]).map(withPublicRegion) as any[]));
+    // live_resize: pure, from each row's own metadata (liveResize.ts), held to
+    // what /resize would accept for it (liveLimits).
+    { const { liveResizeView } = await import('../liveResize');
+      for (const r of out as any[]) { r.live_resize = liveResizeView(r, Date.now(), liveLimits(r, !!r.root_disk, r.__tplMin)); delete r.__tplMin; } }
 
     // Multi-region organizations see one list automatically, preserving the
     // existing response shape. EU-only organizations stay local. regions=local
@@ -5228,7 +5258,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       safeWorkDisk(sbx.id),
     ]);
     if (tpl !== null) (fresh as any).templateName = tpl;
-    const body = { ...withPublicRegion(fresh), root_disk: rootDisk, scratch_disk: scratchDisk, work_disk: workDisk };
+    // live_resize: what this running box can change to without a restart
+    // (liveResize.ts liveResizeView), or null when that is not known.
+    const { liveResizeView } = await import('../liveResize');
+    const [tplMin] = sbx.templateId && (sbx as any).state === 'running'
+      ? await db.select({ cpu: templates.defaultCpu, ramMb: templates.defaultRamMb }).from(templates).where(eq(templates.id, sbx.templateId)).limit(1)
+      : [];
+    const live = liveResizeView(fresh as any, Date.now(), liveLimits(fresh as any, !!rootDisk, tplMin ?? null));
+    const body = { ...withPublicRegion(fresh), root_disk: rootDisk, scratch_disk: scratchDisk, work_disk: workDisk, live_resize: live };
     return c.json(mounts ? { ...body, volume_mounts: mounts } : body);
   })
 
@@ -7684,7 +7721,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const auth = c.get('auth');
     const id = c.req.param('id');
     const body = z.object({
-      cpu:     z.number().int().min(1).max(16).optional(),
+      cpu:     z.number().int().min(1).max(RESIZE_CPU_SCHEMA_MAX).optional(),
       ram_mb:  z.number().int().min(128).max(ROOT_RAM_SCHEMA_MAX_MB).optional(),
       disk_gb: z.number().int().min(1).max(ROOT_DISK_SCHEMA_MAX_GB).optional(),
       // The size this sandbox's disk may grow to by itself when it is nearly
@@ -7827,6 +7864,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           live: {
             max_cpu: r.maxCpu ?? null, max_ram_mb: r.maxRamMb ?? null,
             guest_cpus_online: r.guestCpusOnline ?? null, guest_mem_total_mb: r.guestMemTotalMb ?? null,
+            // A shrink that stopped short of the request because the guest
+            // is using the memory (it never takes memory in use).
+            in_use_mb: r.inUseMb ?? null,
           },
         });
       }
