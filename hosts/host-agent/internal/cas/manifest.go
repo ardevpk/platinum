@@ -111,11 +111,12 @@ func (m *Manifest) Validate() error {
 	if len(m.Chunks) != m.ChunkCount {
 		return fmt.Errorf("chunks length %d doesn't match chunkCount %d", len(m.Chunks), m.ChunkCount)
 	}
+	var decoded [sha256.Size]byte
 	for i, sha := range m.Chunks {
 		if len(sha) != sha256.Size*2 || strings.ToLower(sha) != sha {
 			return fmt.Errorf("chunk %d has invalid sha256 encoding", i)
 		}
-		if _, err := hex.DecodeString(sha); err != nil {
+		if _, err := hex.Decode(decoded[:], []byte(sha)); err != nil {
 			return fmt.Errorf("chunk %d has invalid sha256 encoding: %w", i, err)
 		}
 	}

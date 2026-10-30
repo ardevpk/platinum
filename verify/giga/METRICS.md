@@ -166,6 +166,10 @@ The adapter fixes `GOMAXPROCS=2`, runs three 500 ms benchmark samples and prints
 their median. `cpu` is process user plus system CPU time per materialization,
 reported separately from wall time; `bytes` measures allocated bytes, not RSS.
 
+Canonical SHA validation reuses a fixed stack decode buffer rather than allocating
+discarded digest bytes per manifest chunk. Length, lowercase and invalid-hex
+refusals remain unchanged.
+
 Use time and allocations to diagnose restore CPU/dispatch overhead, with the
 dense fixture as a nonregression control and existing CAS integrity tests as a
 guard. These phase measurements do not establish sandbox TTFC, fixed-load
