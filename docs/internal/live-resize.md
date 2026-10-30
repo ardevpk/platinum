@@ -36,9 +36,17 @@ its cold boot:
   2 GiB or less has no floor below its size). The ceiling is 8x the floor,
   capped by `PT_LIVE_RESIZE_MAX_RAM_MB`. A 64 GiB box: 16..128 GiB live; a
   16 GiB box: 4..32 GiB; a 4 GiB box: 2..16 GiB.
-- The floor only goes below the requested size when the host is sure the
-  guest loads `virtio_mem` at boot (platform agent and the module disk,
-  `liveResizePlugAtBoot`). Otherwise it boots at the requested size, as before.
+- The floor only goes below the requested size when the module disk is
+  attached (`liveResizePlugAtBoot`), so the guest can load `virtio_mem`. A
+  current guest agent loads it as it starts. An older one (every template and
+  root disk from before 2026-10-27 keeps its own agent while
+  `PT_PLATFORM_AGENT` is off, as on prod: the PTXP template `pt-experience-4`
+  was built 2026-10-24) does not, and has no `cpu_online`. For those the host
+  does the same through the agent's `exec` (`guestComputeViaExec`: `modprobe
+  virtio_mem`, online the vCPUs, read `/proc/meminfo`), at boot (the readiness
+  wait kicks it after 2 s) and on every resize. Found on the prod canary: with
+  the floor gated on the platform agent, prod boxes got no floor, and a PTXP
+  box could not be resized live at all.
 - The region and what is plugged are whole 128 MiB blocks.
 
 Flags and the guest command line:
@@ -240,7 +248,18 @@ Resize (16 GiB box, a PTY shell and a 1 GiB process running):
   also gives back while the box is `stopping`).
 - [x] No hypervisor, jail dir or cgroup scope left on the host after the boxes
   were deleted.
-- [x] The production canary: see the PR for the run.
+- [x] The production canary (51.158.248.126, rolled with `PT_LIVE_RESIZE=root`,
+  caps 32 vCPU / 128 GiB, free page reporting on; 30 VMs before and after the
+  agent restart), `verify/live-resize-e2e.ts` with `PT_E2E_HOST`, 2026-10-30:
+  grow 4c/16g → 8c/32g in 1.3 s, back to 2c/16g in 1.7 s, billed 32842
+  MB·s/s and 8.02 vCPU·s/s while at 8c/32g, stop and start come back with
+  headroom and resize live again. It also found that prod boxes got no floor
+  (prod runs without `PT_PLATFORM_AGENT`), and that an older guest agent
+  (the PTXP template's) could not be resized at all: fixed by the exec
+  fallback, checked on dev with a 2026-10-04 agent (boot plug 2.7 s; 8c/32g
+  2.8 s, down to the 4 GiB floor 5.6 s, back up 2.6 s). The admin
+  `hosts.json` allocation figures did not move on prod during the run (they
+  did on dev); not explained yet.
 
 Not covered (root mode has none of these paths): memory-snapshot stop/restore,
 cross-host migration and S3 snapshot push, fork/clone and user snapshots of a
