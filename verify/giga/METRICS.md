@@ -144,11 +144,22 @@ iteration, and warm data chunks. Run from `hosts/host-agent`:
 go test ./internal/cas -run '^$' -bench '^BenchmarkMaterializeSparse/' -benchmem
 ```
 
-All fixtures contain 10,240 chunks of 4 KiB: all zero (`dataEvery0`), one data
+The dispatch fixtures contain 10,240 chunks of 4 KiB: all zero (`dataEvery0`), one data
 chunk per 64 (`dataEvery64`, 98.4% zero), or all data (`dataEvery1`). Data chunks
 share a digest deliberately: this measures cached dispatch and assembly, not
 unique-object fetch throughput. The reduced chunk size bounds fixture storage;
 it does not reproduce a 10 GiB image's disk or network cost.
+
+Shared digests also permit in-flight L1-read coalescing, so their allocated bytes
+depend on scheduling. They are not a deterministic allocation ceiling.
+`coalescing` enables the existing per-call attribution to report physical L1 reads,
+coalesced followers and S3 hits. `serial-sparse` uses the same mixed input with
+one chunk worker, removing that sharing; its adapter refuses coalesced or S3-backed
+observations. The normal concurrent CPU scenarios retain their worker budgets.
+
+`python3 verify/bench/cas-allocation-guard.py` checks the deterministic serial
+allocation ceiling (2,780,000 B/op) and independent production-zero ceiling
+(1,600,000 B/op). Neither relies on a favorable concurrent coalescing ratio.
 
 The producer recognizes length-exact zero digests before launching chunk workers.
 Skipped chunks require neither worker allocation, concurrency slots nor background
@@ -163,6 +174,9 @@ python3 verify/bench/cas-materialize-metric.py 1 cpu
 python3 verify/bench/cas-materialize-metric.py decode ns
 python3 verify/bench/cas-materialize-metric.py prod-zero bytes
 python3 verify/bench/cas-materialize-metric.py zero-hash ns
+python3 verify/bench/cas-materialize-metric.py serial-sparse bytes
+python3 verify/bench/cas-materialize-metric.py coalescing l1_reads
+python3 verify/bench/cas-materialize-metric.py coalescing coalesced
 ```
 
 The adapter fixes `GOMAXPROCS=2`, runs three 500 ms benchmark samples and prints

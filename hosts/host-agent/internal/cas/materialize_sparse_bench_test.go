@@ -24,14 +24,22 @@ import (
 // a 10 GiB rootfs; 4 KiB chunks keep the owned fixture small. Objects are served
 // locally so network variance cannot hide per-chunk CPU/allocation overhead.
 func BenchmarkMaterializeSparse(b *testing.B) {
-	benchmarkMaterializeSparse(b, 4096, []int{0, 64, 1})
+	benchmarkMaterializeSparse(b, 4096, []int{0, 64, 1}, false, 0)
 }
 
 func BenchmarkMaterializeProductionZeros(b *testing.B) {
-	benchmarkMaterializeSparse(b, ChunkSize, []int{0})
+	benchmarkMaterializeSparse(b, ChunkSize, []int{0}, false, 0)
 }
 
-func benchmarkMaterializeSparse(b *testing.B, size int, scenarios []int) {
+func BenchmarkSparseCoalescing(b *testing.B) {
+	benchmarkMaterializeSparse(b, 4096, []int{64}, true, 0)
+}
+
+func BenchmarkSparseSerialAllocation(b *testing.B) {
+	benchmarkMaterializeSparse(b, 4096, []int{64}, true, 1)
+}
+
+func benchmarkMaterializeSparse(b *testing.B, size int, scenarios []int, attribution bool, parallelism int) {
 	logger := log.Writer()
 	log.SetOutput(io.Discard)
 	b.Cleanup(func() { log.SetOutput(logger) })
@@ -77,10 +85,14 @@ func benchmarkMaterializeSparse(b *testing.B, size int, scenarios []int) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			materializer := NewMaterializer(client, fake.bucket, prefix)
+			materializer := NewMaterializerWithOptions(client, fake.bucket, prefix, MaterializerOptions{Parallelism: parallelism})
 			output := filepath.Join(dir, "rootfs.ext4")
 			request := MaterializeRequest{Bucket: fake.bucket, TemplateID: template,
 				ManifestS3Key: key, RootfsPath: output, ExpectedSize: int64(chunks) * int64(size)}
+			var stats MaterializeStats
+			if attribution {
+				request.Stats = &stats
+			}
 			// Populate data chunks before timing; every timed attempt still fetches
 			// and validates its manifest and creates a new sparse output file.
 			if err := materializer.MaterializeWith(context.Background(), request); err != nil {
@@ -92,12 +104,18 @@ func benchmarkMaterializeSparse(b *testing.B, size int, scenarios []int) {
 			if err := syscall.Getrusage(syscall.RUSAGE_SELF, &before); err != nil {
 				b.Fatal(err)
 			}
+			var reads, coalesced, s3Hits int64
 			for range b.N {
 				if err := os.Remove(output); err != nil {
 					b.Fatal(err)
 				}
 				if err := materializer.MaterializeWith(context.Background(), request); err != nil {
 					b.Fatal(err)
+				}
+				if attribution {
+					reads += stats.L1Read - stats.Coalesced
+					coalesced += stats.Coalesced
+					s3Hits += stats.S3Hit
 				}
 			}
 			b.StopTimer()
@@ -107,6 +125,11 @@ func benchmarkMaterializeSparse(b *testing.B, size int, scenarios []int) {
 			}
 			cpu := after.Utime.Nano() + after.Stime.Nano() - before.Utime.Nano() - before.Stime.Nano()
 			b.ReportMetric(float64(cpu)/float64(b.N), "cpu-ns/op")
+			if attribution {
+				b.ReportMetric(float64(reads)/float64(b.N), "l1-read/op")
+				b.ReportMetric(float64(coalesced)/float64(b.N), "coalesced/op")
+				b.ReportMetric(float64(s3Hits)/float64(b.N), "s3-get/op")
+			}
 		})
 	}
 }

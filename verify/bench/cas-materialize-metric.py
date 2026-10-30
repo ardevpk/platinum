@@ -12,12 +12,15 @@ benchmarks = {
     "decode": "BenchmarkDecodeManifest",
     "prod-zero": "BenchmarkMaterializeProductionZeros/dataEvery0",
     "zero-hash": "BenchmarkZeroChunkSHA",
+    "coalescing": "BenchmarkSparseCoalescing/dataEvery64",
+    "serial-sparse": "BenchmarkSparseSerialAllocation/dataEvery64",
     **{n: "BenchmarkMaterializeSparse/dataEvery" + n for n in ("0", "64", "1")},
 }
 if scenario not in benchmarks:
-    raise SystemExit("scenario must be 0, 64, 1, decode, prod-zero, or zero-hash")
+    raise SystemExit("scenario must be 0, 64, 1, decode, prod-zero, zero-hash, coalescing, or serial-sparse")
 benchmark = benchmarks[scenario]
-units = {"ns": "ns/op", "cpu": "cpu-ns/op", "bytes": "B/op", "allocs": "allocs/op"}
+units = {"ns": "ns/op", "cpu": "cpu-ns/op", "bytes": "B/op", "allocs": "allocs/op",
+         "l1_reads": "l1-read/op", "coalesced": "coalesced/op", "s3_gets": "s3-get/op"}
 unit = units[metric]
 result = subprocess.run(
     ["go", "test", "./internal/cas", "-run", "^$", "-bench",
@@ -33,6 +36,10 @@ for line in result.stdout.splitlines():
     parts = line.split()
     if parts and re.fullmatch(re.escape(benchmark) + r"-\d+", parts[0]):
         measurements = dict(zip(parts[3::2], parts[2::2]))
+        if scenario == "serial-sparse" and any(
+                float(measurements.get(field, "nan")) != 0
+                for field in ("coalesced/op", "s3-get/op")):
+            raise SystemExit("serial allocation fixture must be warm L1 without coalescing")
         if unit in measurements:
             values.append(float(measurements[unit]))
 if len(values) != 3:
