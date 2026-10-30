@@ -8,7 +8,6 @@ require (
 	// a vsock seqpacket fd. v2.11.0 for its "/dev/fd/N" server mode; it
 	// needs x/sys >= v0.28.0, hence that bump.
 	github.com/hanwen/go-fuse/v2 v2.11.0
-	github.com/json-iterator/go v1.1.12
 	github.com/klauspost/compress v1.17.4
 	github.com/minio/minio-go/v7 v7.0.66
 	golang.org/x/crypto v0.16.0
@@ -18,6 +17,7 @@ require (
 require (
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/google/uuid v1.5.0 // indirect
+	github.com/json-iterator/go v1.1.12 // indirect
 	github.com/klauspost/cpuid/v2 v2.2.6 // indirect
 	github.com/minio/md5-simd v1.1.2 // indirect
 	github.com/minio/sha256-simd v1.0.1 // indirect
