@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"sync/atomic"
 	"testing"
 
@@ -73,6 +74,49 @@ func TestManifestFetchPreservesBodyAndRejectsIncompleteObjects(t *testing.T) {
 			}
 			if gets.Load() != 1 || heads.Load() != 0 {
 				t.Fatalf("one manifest fetch added network requests: GET=%d HEAD=%d", gets.Load(), heads.Load())
+			}
+		})
+	}
+}
+
+func TestMaterializeManifestJSONBoundaries(t *testing.T) {
+	for _, test := range []struct {
+		name, suffix    string
+		folded, refused bool
+	}{
+		{name: "second-value", suffix: "{}", refused: true},
+		{name: "whitespace", suffix: " \t\r\n"},
+		{name: "folded-and-escaped-fields", folded: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			r := newRig(t, "tpl-manifest-"+test.name)
+			content := []byte("manifest trailer integrity")
+			r.publish(content)
+			r.fake.mu.Lock()
+			body := append([]byte(nil), r.fake.objs[r.manifest]...)
+			r.fake.mu.Unlock()
+			if test.folded {
+				body = bytes.Replace(body, []byte(`"version"`), []byte(`"verſion"`), 1)
+				body = bytes.Replace(body, []byte(`"chunkSize"`), []byte(`"chunKSize"`), 1)
+				body = bytes.ReplaceAll(body, []byte("a"), []byte(`\u0061`))
+			}
+			r.fake.put(r.manifest, append(body, test.suffix...))
+			err := r.materialize(int64(len(content)))
+			if !test.refused {
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.assertRootfs(content, "manifest JSON semantics")
+				return
+			}
+			if err == nil {
+				t.Fatal("accepted a second manifest JSON value")
+			}
+			if _, err := os.Stat(r.rootfs); !os.IsNotExist(err) {
+				t.Fatalf("refused manifest published an output: %v", err)
+			}
+			if got := r.fake.getCount(); got != 1 {
+				t.Fatalf("refused manifest fetched chunks: GET=%d", got)
 			}
 		})
 	}
