@@ -1090,9 +1090,22 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	zeroFull := zeroChunkSHA(manifest.ChunkSize)
 	zeroTail := zeroChunkSHA(manifest.chunkSizeFor(manifest.ChunkCount - 1))
 
-	for i := 0; i < manifest.ChunkCount; i++ {
+	for i := range manifest.ChunkCount {
 		if e := firstErr.Load(); e != nil {
 			break
+		}
+		sha := manifest.Chunks[i]
+		expectedLen := manifest.chunkSizeFor(i)
+		zeroSHA := zeroFull
+		if expectedLen != manifest.ChunkSize {
+			zeroSHA = zeroTail
+		}
+		// The sparse output already contains these bytes. Skip before
+		// creating a worker, taking any slot, or pinning a background I/O
+		// thread; the short tail must match its own length's zero digest.
+		if sha == zeroSHA {
+			c.zeroed.Add(1)
+			continue
 		}
 		wg.Add(1)
 		sem <- struct{}{}
@@ -1119,28 +1132,8 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 					defer unlock()
 				}
 			}
-			sha := manifest.Chunks[idx]
-			expectedLen := manifest.chunkSizeFor(idx)
 
 			offset := int64(idx) * int64(manifest.ChunkSize)
-
-			// Zeros are already there (see zeroFull above). Compared against
-			// the digest for THIS chunk's length so the short tail is judged
-			// by its own length and not the full one.
-			//
-			// BEFORE any host-wide budget: comparing two digests needs no slot.
-			// It used to sit below the slot acquire, so every zero chunk took and
-			// returned a host-wide slot — 10,075 of a 10,240-chunk snapshot
-			// rootfs, 2,303 of a 4,096-chunk memory file — and a resume's real
-			// fetches queued behind its own zeros (prod .122, 2026-10-17).
-			zeroSHA := zeroFull
-			if expectedLen != manifest.ChunkSize {
-				zeroSHA = zeroTail
-			}
-			if sha == zeroSHA {
-				c.zeroed.Add(1)
-				return
-			}
 
 			// Host-wide budgets, held across ONE chunk operation. Per-chunk, not
 			// per-materialize: a slot comes back in milliseconds, so a queued

@@ -150,6 +150,22 @@ share a digest deliberately: this measures cached dispatch and assembly, not
 unique-object fetch throughput. The reduced chunk size bounds fixture storage;
 it does not reproduce a 10 GiB image's disk or network cost.
 
+The producer recognizes length-exact zero digests before launching chunk workers.
+Skipped chunks require neither worker allocation, concurrency slots nor background
+I/O-priority thread pinning; data chunks keep the same fetch and local-I/O budgets.
+
+For a numeric metric from the repository root:
+
+```sh
+python3 verify/bench/cas-materialize-metric.py 64 bytes
+python3 verify/bench/cas-materialize-metric.py 64 cpu
+python3 verify/bench/cas-materialize-metric.py 1 cpu
+```
+
+The adapter fixes `GOMAXPROCS=2`, runs three 500 ms benchmark samples and prints
+their median. `cpu` is process user plus system CPU time per materialization,
+reported separately from wall time; `bytes` measures allocated bytes, not RSS.
+
 Use time and allocations to diagnose restore CPU/dispatch overhead, with the
 dense fixture as a nonregression control and existing CAS integrity tests as a
 guard. These phase measurements do not establish sandbox TTFC, fixed-load
