@@ -166,7 +166,7 @@ cat > "$B/remote.sh" <<'REMOTE'
 #!/bin/bash
 # Runs on the bench CP, inside lane-run (the lane lock is held for all of it). Written by lane-roll.sh.
 set -euo pipefail
-SHA=$1; PROOF=${2:-0}; SHA12=${SHA:0:12}; WANT=git:$SHA12; CP_WANT=git:$SHA
+SHA=$1; PROOF=${2:-0}; SHA12=${SHA:0:12}; WANT=git:$SHA12; CP_WANT=$WANT
 D=$(cd "$(dirname "$0")" && pwd)
 SSHO=(-o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=40)
 log() { printf '[%s] %s\n' "$(date -u +%T)" "$*"; }
@@ -207,7 +207,7 @@ Q
 log "cp: install, migrate, restart"
 cpsh "bash -s -- $SHA $CP_UNIT" <<'CP'
 set -euo pipefail
-SHA=$1; CP_UNIT=$2; SHA12=${SHA:0:12}; WANT=git:$SHA
+SHA=$1; CP_UNIT=$2; SHA12=${SHA:0:12}; WANT=git:$SHA12
 ENVF=/etc/platinum/control-plane.env; LEDGER=/etc/platinum/lane-hand-migrations.ledger
 STAGE=/tmp/lane-roll-$SHA12
 ver() { curl -s --max-time 5 http://127.0.0.1:3000/ | python3 -c 'import sys, json; print(json.load(sys.stdin).get("sourceVersion", ""))' 2>/dev/null || true; }

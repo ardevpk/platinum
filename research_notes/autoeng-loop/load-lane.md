@@ -34,8 +34,9 @@ Resolve current addresses and SSH identities from the configured target authorit
     copied off prod host 51.158.248.121; the old `f3bd0ce07581` is kept as `cloud-hypervisor.prev`;
   - `PT_GUEST_KVER=6.8.0-88-generic`, `PT_GUEST_KMOD=1`, `PT_CAS_COMPRESS=zstd`.
 - **To move the lane to an exact candidate:** `research_notes/autoeng-loop/lane-roll.sh <sha> --proof`
-  (see "Rolling the lane" below). The CP records the full SHA; host binary stamps
-  retain the verified 12-character form. Both optional proof commands must
+  (see "Rolling the lane" below). The CP and host binaries publish the same verified
+  `git:<sha12>` marker; the selected request and archive retain the full commit.
+  Both optional proof commands must
   succeed: failed or unproven Giga correctness and failed resume checks return
   nonzero, never a `PASS roll` banner. Each SHA reserves its own evidence
   directory; an earlier attempt is not deleted or replayed. SSH trust remains
