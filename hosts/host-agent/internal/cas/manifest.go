@@ -24,6 +24,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	manifestjson "github.com/segmentio/encoding/json"
 )
 
 // defaultParallelism is the in-flight S3 request count used by both the
@@ -199,7 +201,7 @@ func DecodeManifest(body []byte) (*Manifest, error) {
 	// Bound the capacity hint by input bytes, not the untrusted chunkCount.
 	// A canonical digest occupies 64 hex bytes, two quotes and a separator.
 	m := Manifest{Chunks: make([]string, 0, len(body)/(sha256.Size*2+3))}
-	if err := json.Unmarshal(body, &m); err != nil {
+	if err := manifestjson.Unmarshal(body, &m); err != nil {
 		return nil, fmt.Errorf("manifest unmarshal: %w", err)
 	}
 	if err := m.Validate(); err != nil {

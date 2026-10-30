@@ -187,9 +187,13 @@ reported separately from wall time; `bytes` measures allocated bytes, not RSS.
 production-size chunk digests, excluding object and filesystem I/O. It diagnoses
 parser CPU cost without weakening or replacing the full materialization controls.
 
-The standard JSON decoder receives a digest-slice capacity hint derived from
-input bytes rather than the untrusted declared chunk count. This avoids repeated
-slice growth without changing JSON parsing or manifest validation.
+Manifest decoding uses `segmentio/encoding/json` v0.4.1; manifest encoding stays
+with the standard library, preserving emitted wire bytes and hashes. The pin
+retains Go 1.22 support. Compatibility guards cover malformed JSON, escaped and
+Unicode field matching, duplicate fields, complete decoded contents and caller
+input-buffer ownership. The digest-slice capacity hint remains bounded by input
+bytes rather than the untrusted declared chunk count; manifest validation is
+unchanged.
 
 `prod-zero` uses the same materialization fixture with the production-default
 1 MiB chunks: a 10 GiB entirely sparse output, not 10 GiB of physical zero writes.
