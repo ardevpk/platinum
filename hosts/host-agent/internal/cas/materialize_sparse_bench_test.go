@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/minio/minio-go/v7"
@@ -79,6 +80,10 @@ func BenchmarkMaterializeSparse(b *testing.B) {
 			}
 			b.ReportAllocs()
 			b.ResetTimer()
+			var before syscall.Rusage
+			if err := syscall.Getrusage(syscall.RUSAGE_SELF, &before); err != nil {
+				b.Fatal(err)
+			}
 			for range b.N {
 				if err := os.Remove(output); err != nil {
 					b.Fatal(err)
@@ -87,6 +92,13 @@ func BenchmarkMaterializeSparse(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
+			b.StopTimer()
+			var after syscall.Rusage
+			if err := syscall.Getrusage(syscall.RUSAGE_SELF, &after); err != nil {
+				b.Fatal(err)
+			}
+			cpu := after.Utime.Nano() + after.Stime.Nano() - before.Utime.Nano() - before.Stime.Nano()
+			b.ReportMetric(float64(cpu)/float64(b.N), "cpu-ns/op")
 		})
 	}
 }
