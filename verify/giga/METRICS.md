@@ -174,11 +174,6 @@ Manifest reads start the existing GET before consulting its cached length, then
 allocate known-size bodies once. This adds no HEAD request. Unknown-length
 responses retain bounded streaming; incomplete and oversized objects are refused.
 
-Disk preflight asks `Statfs` directly instead of doing an existence `Stat` first.
-Missing parents still walk to an existing ancestor; the free-space requirement
-and 256 MiB margin are unchanged. Other filesystem errors fail closed, and free
-space is never cached.
-
 Use time and allocations to diagnose restore CPU/dispatch overhead, with the
 dense fixture as a nonregression control and existing CAS integrity tests as a
 guard. These phase measurements do not establish sandbox TTFC, fixed-load

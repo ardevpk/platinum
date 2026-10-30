@@ -23,18 +23,20 @@ import (
 func checkDiskSpace(path string, needBytes int64) error {
 	const safetyMargin = 256 << 20 // 256 MiB
 
-	var st syscall.Statfs_t
 	dir := filepath.Dir(path)
 	for {
-		if dir == "" || dir == "." {
+		if dir == "" || dir == "/" || dir == "." {
 			dir = "/"
-		}
-		if err := syscall.Statfs(dir, &st); err == nil {
 			break
-		} else if dir == "/" || (!os.IsNotExist(err) && err != syscall.ENOTDIR) {
-			return fmt.Errorf("statfs %s: %w", dir, err)
+		}
+		if _, err := os.Stat(dir); err == nil {
+			break
 		}
 		dir = filepath.Dir(dir)
+	}
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		return fmt.Errorf("statfs %s: %w", dir, err)
 	}
 	avail := int64(st.Bavail) * int64(st.Bsize)
 	required := needBytes + safetyMargin
