@@ -35,11 +35,12 @@ func TestManifestEncodeDecodeRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if round.TotalSize != src.TotalSize || round.ChunkCount != src.ChunkCount {
-		t.Errorf("round-trip mismatch: %+v vs %+v", round, src)
+	// Decoder results must survive reuse of the caller's input buffer.
+	for i := range body {
+		body[i] = 0xff
 	}
-	if len(round.Chunks) != 4 || round.Chunks[2] != src.Chunks[2] {
-		t.Errorf("chunk list mismatch")
+	if !reflect.DeepEqual(round, src) {
+		t.Errorf("round-trip mismatch after input reuse: %+v vs %+v", round, src)
 	}
 }
 
@@ -196,12 +197,15 @@ func TestDecodeManifestAcceptsEquivalentJSON(t *testing.T) {
 	}
 	object := string(body)
 	for name, equivalent := range map[string]string{
-		"whitespace":             " \r\n\t" + object + "\n",
-		"escaped digest":         strings.Replace(object, want.Chunks[0], strings.Repeat(`\u0030`, 64), 1),
-		"escaped field":          strings.Replace(object, `"version"`, `"ver\u0073ion"`, 1),
-		"case-insensitive field": strings.Replace(object, `"version"`, `"VERSION"`, 1),
-		"unknown nested field":   object[:len(object)-1] + `,"future":{"v":[null,1e-3,{"k":"\u20ac"}]}}`,
-		"last duplicate wins":    strings.Replace(object[:len(object)-1], `"chunkCount":1`, `"chunkCount":2`, 1) + `,"chunkCount":1}`,
+		"whitespace":              " \r\n\t" + object + "\n",
+		"escaped digest":          strings.Replace(object, want.Chunks[0], strings.Repeat(`\u0030`, 64), 1),
+		"escaped field":           strings.Replace(object, `"version"`, `"ver\u0073ion"`, 1),
+		"case-insensitive field":  strings.Replace(object, `"version"`, `"VERSION"`, 1),
+		"unicode case-fold field": strings.Replace(object, `"version"`, `"verſion"`, 1),
+		"escaped case-fold field": strings.Replace(object, `"version"`, `"ver\u017fion"`, 1),
+		"kelvin case-fold field":  strings.Replace(object, `"chunkSize"`, `"chunKSize"`, 1),
+		"unknown nested field":    object[:len(object)-1] + `,"future":{"v":[null,1e-3,{"k":"\u20ac"}]}}`,
+		"last duplicate wins":     strings.Replace(object[:len(object)-1], `"chunkCount":1`, `"chunkCount":2`, 1) + `,"chunkCount":1}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, err := DecodeManifest([]byte(equivalent))
