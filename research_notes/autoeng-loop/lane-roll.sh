@@ -180,7 +180,9 @@ cpq() { cpsh /root/lane-roll-q.sh; }   # SQL on stdin → rows 'a|b|c' (lane CP 
 log "lane roll to $WANT; lock: $(cat /run/giga-lane.owner 2>/dev/null)"
 log "configured targets: CP $CP_URL; hosts ${LANE_HOSTS[*]}"
 
-T=$D/tree; rm -rf "$T"; mkdir -p "$T/dist"; tar -xf "$D/tree.tar" -C "$T"
+# rsync preserves the source root's mode. Keep public code traversable by service
+# users even when the durable controller protects its metadata with umask 0077.
+T=$D/tree; rm -rf "$T"; mkdir -p "$T/dist"; chmod 0755 "$T" "$T/dist"; tar -xf "$D/tree.tar" -C "$T"
 for b in host-agent cache-agent invm-agent pt-ka pt-volfs; do install -m0755 "$D/dist/$b" "$T/dist/$b"; done
 
 # ── 1. control plane ────────────────────────────────────────────────────────
@@ -209,7 +211,7 @@ SHA=$1; CP_UNIT=$2; SHA12=${SHA:0:12}; WANT=git:$SHA
 ENVF=/etc/platinum/control-plane.env; LEDGER=/etc/platinum/lane-hand-migrations.ledger
 STAGE=/tmp/lane-roll-$SHA12
 ver() { curl -s --max-time 5 http://127.0.0.1:3000/ | python3 -c 'import sys, json; print(json.load(sys.stdin).get("sourceVersion", ""))' 2>/dev/null || true; }
-rm -rf "$STAGE"; mkdir -p "$STAGE"; tar -xf "$STAGE.tar" -C "$STAGE"
+rm -rf "$STAGE"; mkdir -p "$STAGE"; chmod 0755 "$STAGE"; tar -xf "$STAGE.tar" -C "$STAGE"
 before=$(ver); echo "cp: was serving ${before:-unknown}"
 # The Bun prod's control plane runs: deploy-bundle.sh's PT_CP_BUN_VERSION.
 BUNV=$(sed -n 's/^PT_CP_BUN_VERSION="\${PT_CP_BUN_VERSION:-\([0-9.]*\)}"$/\1/p' "$STAGE/infra/deploy-bundle.sh")

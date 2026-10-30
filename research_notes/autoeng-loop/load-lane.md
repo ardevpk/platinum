@@ -176,6 +176,13 @@ while the configured lane hosts had changed. That partial attempt was recorded a
 failed. Target metadata, not the initial-allocation table, now drives both rollout
 and resume proof.
 
+Public source staging roots are explicitly `0755` before extraction and rsync,
+including the host-binary directory. A durable controller may use `umask 0077`
+for its metadata, but rsync must not propagate a private `0700` code root to
+`/opt/platinum`: edge dependencies are installed as the unprivileged `platinum`
+user. This normalizes public code only; credential files and private controller
+directories keep their restrictive permissions.
+
 What it does:
 
 1. **Laptop.**
