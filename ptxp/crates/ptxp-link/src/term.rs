@@ -143,6 +143,7 @@ pub(crate) async fn gone(s: &Session, t: &Transport) -> String {
     let mut tr = s.transport_rx();
     let mut boot = life.boot.subscribe();
     let mut closing = life.closing.subscribe();
+    let mut wakes = s.wakes.subscribe();
     let mut born = boot.borrow_and_update().clone();
     let since = Instant::now();
     let mut tick = tokio::time::interval(QUIET_CHECK);
@@ -163,6 +164,8 @@ pub(crate) async fn gone(s: &Session, t: &Transport) -> String {
             r = tr.changed() => if r.is_err() { return "the link stopped".into() },
             r = boot.changed() => if r.is_err() { return "the link stopped".into() },
             r = closing.changed() => if r.is_err() { return "the link stopped".into() },
+            // The window reconnects at once over a fresh connection.
+            _ = ptxp_api::wake::next(&mut wakes) => return super::protocol::WOKE.to_string(),
             _ = tick.tick() => {
                 let at = *life.beat_at.lock().unwrap();
                 if let Some(at) = at {
@@ -284,6 +287,12 @@ async fn one(s: Arc<Session>, mut sock: TcpStream, token: Arc<String>) {
             }
             return reply(sock, "502 Bad Gateway", "").await;
         }
+        Err(DialError::Unreachable(e)) => {
+            // No network to the box: the window takes the platform's terminal
+            // or tries again; the link is kept.
+            log(&format!("terminal: {e} (the link is kept)"));
+            return reply(sock, "502 Bad Gateway", "").await;
+        }
         Err(DialError::Other(e)) => {
             // The agent is not answering (a box that restarted): prepare again,
             // unless `/ports` proves this transport reaches it.
@@ -312,6 +321,9 @@ async fn one(s: Arc<Session>, mut sock: TcpStream, token: Arc<String>) {
             return reply(sock, "502 Bad Gateway", "").await;
         }
     };
+    // Dropped, it resets: keystrokes queued toward a box that went quiet are
+    // never delivered when the network comes back (the window has redialled).
+    ptxp_api::ws::abort_on_close(&up);
     let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
     let Some(mut down) = upgrade(sock, &accept, None, rest).await else { return };
     if down.send(first).await.is_err() {
@@ -344,9 +356,9 @@ where
 }
 
 /// How often the box side is pinged.
-const BOX_PING: Duration = Duration::from_secs(5);
+const BOX_PING: Duration = Duration::from_secs(2);
 /// Silence from the box side that means its connection is gone.
-const BOX_DEAD: Duration = Duration::from_secs(15);
+const BOX_DEAD: Duration = Duration::from_secs(6);
 
 async fn relay_with<A, B, G>(a: A, b: B, ping: Duration, dead: Duration, gone: G) -> Option<String>
 where

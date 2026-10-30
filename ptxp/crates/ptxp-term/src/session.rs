@@ -96,6 +96,9 @@ pub(crate) struct Term {
     /// Held so raw mode and the stdin reader end with the session.
     pub guard: Option<raw::RawGuard>,
     pub stop: Arc<AtomicBool>,
+    /// This computer's sleeps ([`ptxp_api::wake`]); None: watched from the
+    /// session's start.
+    pub wakes: Option<ptxp_api::wake::Wakes>,
 }
 
 impl Drop for Term {
@@ -124,7 +127,7 @@ impl Term {
         spawn_stdin(itx, stop.clone());
         let (etx, events) = mpsc::unbounded_channel();
         spawn_signals(etx)?;
-        Ok(Term { input, events, out: Box::new(Stdout), size: Box::new(raw::size), tty, guard, stop })
+        Ok(Term { input, events, out: Box::new(Stdout), size: Box::new(raw::size), tty, guard, stop, wakes: None })
     }
 }
 
@@ -138,13 +141,25 @@ fn spawn_stdin(tx: mpsc::Sender<Input>, stop: Arc<AtomicBool>) {
             let mut buf = vec![0u8; 64 * 1024];
             while !stop.load(Ordering::SeqCst) {
                 let mut p = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+                let (mono, wall) = (Instant::now(), std::time::SystemTime::now());
                 // SAFETY: one valid pollfd.
                 let r = unsafe { libc::poll(&mut p, 1, 200) };
+                // The poll came back far later than it could: this process was
+                // stopped (or the machine asleep), and what is there now was
+                // typed into a frozen window. It is read and dropped.
+                let stale = ptxp_api::wake::jumped(mono.elapsed(), std::time::SystemTime::now().duration_since(wall).ok(), Duration::from_millis(200)).is_some();
                 if r == 0 || (r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)) {
                     continue;
                 }
                 // SAFETY: buf is valid for its length.
                 let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
+                if n > 0 && stale {
+                    // All of it: the terminal hands a backlog over in pieces.
+                    let mut q = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+                    // SAFETY: one valid pollfd; buf is valid for its length.
+                    while unsafe { libc::poll(&mut q, 1, 50) } > 0 && unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+                    continue;
+                }
                 if n > 0 {
                     if tx.blocking_send(Input::Data(Bytes::copy_from_slice(&buf[..n as usize]))).is_err() {
                         return;
@@ -211,10 +226,14 @@ impl Default for Tuning {
         Tuning {
             reveal: crate::REVEAL_TIMEOUT,
             backoff: Duration::from_millis(300),
-            backoff_cap: Duration::from_secs(5),
+            // A network that is back is found within this (a link that comes
+            // back, or a wake, goes at once).
+            backoff_cap: Duration::from_secs(2),
             debounce: Duration::from_millis(RESIZE_DEBOUNCE_MS),
-            ping: Duration::from_secs(5),
-            dead: Duration::from_secs(15),
+            // Every 2 s, dead after 6 s without a frame: a window that went
+            // dead says "reconnecting" (and stops sending) within seconds.
+            ping: Duration::from_secs(2),
+            dead: Duration::from_secs(6),
             dead_unproven: Duration::from_secs(40),
             idle: Duration::from_millis(2500),
             kill: Duration::from_secs(5),
@@ -400,6 +419,10 @@ pub(crate) async fn run_timed_gated<R: Remote>(
         times: Timings::default(),
         held: Vec::new(),
         modes: crate::modes::Modes::default(),
+        filter: crate::modes::Filter::default(),
+        filter_at: None,
+        local_quiet: false,
+        catchup: None,
         stdin_ended: false,
         slow_at: Some(tokio::time::Instant::from_std(t0) + SLOW),
         slow_shown: false,
@@ -417,7 +440,11 @@ pub(crate) async fn run_timed_gated<R: Remote>(
         cost_shown: None,
         cost_usd: None,
         went_down: false,
+        wakes: None,
+        title_at: None,
+        discard_until: None,
     };
+    s.wakes = Some(s.term.wakes.get_or_insert_with(ptxp_api::wake::Wakes::spawn).subscribe());
     let r = s.run().await;
     s.untitle();
     s.uncost();
@@ -428,11 +455,24 @@ pub(crate) async fn run_timed_gated<R: Remote>(
 
 /// How long a ready session keeps reconnecting before it gives up (the
 /// session itself stays on the box: `ptxp attach` comes back to it).
-const RECONNECT_FOR: Duration = Duration::from_secs(30 * 60);
+/// A whole day: an open window keeps coming back through any outage (a
+/// train, a night's sleep on a machine whose clock runs while asleep);
+/// two Ctrl-C leave it sooner.
+const RECONNECT_FOR: Duration = Duration::from_secs(24 * 3600);
 /// How often a waiting reconnect asks whether the link came back.
 const LINK_POLL: Duration = Duration::from_millis(200);
+/// How long a reconnect waits to learn whether the box went to sleep.
+const PEEK_WAIT: Duration = Duration::from_millis(1500);
 /// A reconnect this long shows in the window title.
 const TITLE_AFTER: Duration = Duration::from_secs(1);
+/// Keys typed in a blip reach the box only if it is back within this.
+const HELD_FOR: Duration = Duration::from_secs(3);
+/// The connected loop runs at least this often…
+const STIR: Duration = Duration::from_millis(250);
+/// …so a gap this long means this process did not run.
+const STALLED: Duration = Duration::from_secs(2);
+/// After such a gap, input still arriving is the pile-up.
+const DISCARD_AFTER_STALL: Duration = Duration::from_millis(300);
 /// How often a window over a sleeping box looks whether it runs again.
 const ASLEEP_CHECK: Duration = Duration::from_secs(30);
 /// A machine that stopped under a live shell (a restart, a resize) is
@@ -463,8 +503,25 @@ struct Session<'a, R: Remote> {
     times: Timings,
     /// Keystrokes waiting for a ready connection.
     held: Vec<u8>,
-    /// Mouse and focus reports the box asked for (crate::modes).
+    /// The terminal modes the box's stream set (crate::modes): the reports
+    /// it asked for, and what a reconnect puts this window back in.
     modes: crate::modes::Modes,
+    /// This window's keystrokes, without the reports the box did not ask for.
+    filter: crate::modes::Filter,
+    /// When a report cut across two reads stops waiting for its end.
+    filter_at: Option<tokio::time::Instant>,
+    /// This terminal's reports are off for an outage (`modes.state.quiet()`).
+    local_quiet: bool,
+    /// A reconnect's replay: what it asked the terminal is stripped, for this
+    /// many more bytes of the stream.
+    catchup: Option<(crate::modes::Queries, u64)>,
+    /// This computer's sleeps.
+    wakes: Option<tokio::sync::watch::Receiver<u64>>,
+    /// When a reconnect still going on shows in the title.
+    title_at: Option<tokio::time::Instant>,
+    /// Until then, what is read from the terminal piled up while this
+    /// process was stopped: thrown away.
+    discard_until: Option<Instant>,
     /// Piped stdin ended (Ctrl-D sent or held).
     stdin_ended: bool,
     /// When to say "connecting to <box>…", until the first connection is ready.
@@ -517,6 +574,19 @@ impl<R: Remote> Session<'_, R> {
 
     fn ms(&self) -> u64 {
         self.t0.elapsed().as_millis() as u64
+    }
+
+    /// One line in `$PTXP_TRACE_ATTACH` (a file), when set: how this
+    /// window's connections went (diagnosis; nothing secret).
+    fn trace(&self, what: &str) {
+        if let Some(p) = std::env::var_os("PTXP_TRACE_ATTACH") {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+                let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+                // One write per line: windows share the file.
+                let _ = f.write_all(format!("{wall:.3} {} {} {what}\n", std::process::id(), self.session).as_bytes());
+            }
+        }
     }
 
     /// The window title while reconnecting (the title stack keeps the user's).
@@ -589,6 +659,8 @@ impl<R: Remote> Session<'_, R> {
             self.title(&format!("⬡ {} · asleep, a key wakes it", label(&self.b.name)));
             self.note(&format!("{} went to sleep: nothing happened on it for a while (it is not billed now). Press a key to wake it; Ctrl-C leaves.", label(&self.b.name)));
         }
+        // Its reports off: a mouse move is not a key (it woke an idle box).
+        self.quiet_local();
         let every = if went_down { WENT_DOWN_CHECK } else { ASLEEP_CHECK };
         let mut check = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
         let since = Instant::now();
@@ -602,7 +674,12 @@ impl<R: Remote> Session<'_, R> {
             tokio::select! {
                 i = self.term.input.recv(), if !self.stdin_ended => match i {
                     Some(Input::Data(d)) if self.term.tty && d.contains(&CTRL_C) => return Err(self.give_up(ever_ready)),
-                    Some(Input::Data(_)) => break,
+                    Some(Input::Data(d)) => {
+                        let quiet = self.modes.state.quiet();
+                        if !self.filter.keys(&quiet, &d).is_empty() {
+                            break;
+                        }
+                    }
                     Some(Input::Eof) | None if self.term.tty => return Err(self.hangup(ever_ready).await),
                     Some(Input::Eof) | None => self.stdin_ended = true,
                 },
@@ -629,6 +706,99 @@ impl<R: Remote> Session<'_, R> {
     fn note(&mut self, s: &str) {
         let line = format!("\r\n{}\r\n", self.remote.dim(s));
         self.term.out.write(line.as_bytes());
+    }
+
+    /// The modes this terminal is in now: the box's, with its reports off
+    /// during an outage.
+    fn local_state(&self) -> crate::modes::State {
+        if self.local_quiet {
+            self.modes.state.quiet()
+        } else {
+            self.modes.state.clone()
+        }
+    }
+
+    /// An outage: this terminal stops sending mouse, focus and theme reports
+    /// nobody reads (and the mouse selects text again). The screen stays.
+    fn quiet_local(&mut self) {
+        if self.local_quiet || !self.term.tty {
+            return;
+        }
+        let b = self.modes.state.to(&self.modes.state.quiet());
+        if !b.is_empty() {
+            self.term.out.write(&b);
+        }
+        self.local_quiet = true;
+    }
+
+    /// The window says it is reconnecting (its title) and its terminal stops
+    /// sending reports.
+    fn show_reconnecting(&mut self) {
+        self.title_at = None;
+        self.quiet_local();
+        if self.ctrl_c_at.is_none() {
+            self.title(&format!("⬡ {} · reconnecting…", label(&self.b.name)));
+        }
+    }
+
+    /// This terminal put in `st` (the box program's modes where the stream
+    /// resumes), and the stream followed from there.
+    fn sync_local(&mut self, st: crate::modes::State) {
+        let b = self.local_state().to(&st);
+        if !b.is_empty() && self.term.tty {
+            self.term.out.write(&b);
+        }
+        self.modes = crate::modes::Modes::new(st);
+        self.local_quiet = false;
+    }
+
+    /// A reconnect's replay without what it asked the terminal (its
+    /// answers would be typed into whatever runs now).
+    fn uncatch(&mut self, o: Vec<u8>) -> Vec<u8> {
+        let Some((q, left)) = self.catchup.as_mut() else { return o };
+        let n = (*left).min(o.len() as u64) as usize;
+        *left -= n as u64;
+        let mut out = q.strip(&o[..n]);
+        if *left == 0 {
+            out.extend(q.finish());
+            out.extend_from_slice(&o[n..]);
+            self.catchup = None;
+        }
+        out
+    }
+
+    /// This process ran again after it did not for a while (stopped, the
+    /// machine asleep): the connection from before is dropped, and what was
+    /// typed into the frozen window meanwhile is thrown away.
+    fn resumed(&mut self, ran_at: Instant) -> End {
+        self.trace(&format!("resumed after {} ms: dropping the connection and what piled up", ran_at.elapsed().as_millis()));
+        while self.term.input.try_recv().is_ok() {}
+        self.discard_until = Some(Instant::now() + DISCARD_AFTER_STALL);
+        End::Dropped
+    }
+
+    /// Keystrokes typed while nothing is attached. Reports are never kept
+    /// (they answer a screen that is gone: an outage's mouse moves were typed
+    /// into a shell all at once, prod 2026-10-30). Keys are kept for a new
+    /// window (type-ahead) and through a blip; once the window says it is
+    /// reconnecting, nothing typed reaches the box.
+    fn hold_typed(&mut self, d: &[u8], ever_ready: bool) {
+        if self.discard_until.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
+        let quiet = self.modes.state.quiet();
+        let d = self.filter.keys(&quiet, d);
+        if d.is_empty() {
+            return;
+        }
+        let blip = !ever_ready || self.down_since.is_none_or(|t| t.elapsed() < TITLE_AFTER);
+        if !blip {
+            return;
+        }
+        self.typed = true;
+        if self.held.len() + d.len() <= HOLD_INPUT_MAX {
+            self.held.extend_from_slice(&d);
+        }
     }
 
     fn slow(&mut self) {
@@ -687,8 +857,11 @@ impl<R: Remote> Session<'_, R> {
                     // agent's TUI) stays as it is; the window title says it.
                     let down = *self.down_since.get_or_insert_with(Instant::now);
                     // A blip shorter than this shows nowhere at all.
-                    if down.elapsed() >= TITLE_AFTER && self.ctrl_c_at.is_none() {
-                        self.title(&format!("⬡ {} · reconnecting…", label(&self.b.name)));
+                    if down.elapsed() >= TITLE_AFTER {
+                        self.show_reconnecting();
+                    } else {
+                        // Shown when the blip outlasts it, even mid-connect.
+                        self.title_at = Some(tokio::time::Instant::from_std(down + TITLE_AFTER));
                     }
                 }
                 let wait = (self.tune.backoff * attempt).min(self.tune.backoff_cap);
@@ -696,10 +869,22 @@ impl<R: Remote> Session<'_, R> {
                 // wait at once: the window never sits in "reconnecting" while a
                 // working transport is there.
                 let b = self.b.clone();
+                let mut wakes = self.wakes.clone();
                 let back = async {
-                    let mut was = remote.link_ready(&b).await;
+                    // This computer woke: the network is back or coming, go now.
+                    if let Some(w) = wakes.as_mut() {
+                        w.borrow_and_update();
+                    }
+                    let woke = async {
+                        match wakes.as_mut() {
+                            Some(w) => ptxp_api::wake::next(w).await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    tokio::pin!(woke);
+                    let mut was = tokio::select! { r = remote.link_ready(&b) => r, _ = &mut woke => return };
                     loop {
-                        tokio::time::sleep(LINK_POLL).await;
+                        tokio::select! { _ = tokio::time::sleep(LINK_POLL) => {}, _ = &mut woke => return }
                         let now = remote.link_ready(&b).await;
                         if now && !was {
                             return;
@@ -716,7 +901,17 @@ impl<R: Remote> Session<'_, R> {
                 let mut wake = !ever_ready;
                 if ever_ready {
                     let b = self.b.clone();
-                    if let Ok(nb) = guard!(self, remote.peek(&b), ever_ready) {
+                    // Advisory: a call that hangs (a pooled connection from before a
+                    // sleep) never holds the reconnect.
+                    let peeked = guard!(self, tokio::time::timeout(PEEK_WAIT, remote.peek(&b)), ever_ready);
+                    if peeked.is_err() {
+                        self.trace("peek timed out");
+                    }
+                    if let Ok(Ok(nb)) = peeked {
+                        // Deleted or failed under the window: nothing to come back to.
+                        if nb.state.is_dead() {
+                            return Err(self.lost());
+                        }
                         let asleep = matches!(nb.state, BoxState::Stopped | BoxState::Stopping | BoxState::Archived | BoxState::Paused);
                         self.b = nb;
                         if asleep {
@@ -738,9 +933,14 @@ impl<R: Remote> Session<'_, R> {
             }
             let size = (self.term.size)();
             let b = self.b.clone();
+            self.trace(&format!("connect attempt {attempt}"));
             let ws = match guard!(self, remote.connect(&b), ever_ready) {
-                Ok(ws) => ws,
+                Ok(ws) => {
+                    self.trace(&format!("connected via {}", if remote.via_link() { "link" } else { "api" }));
+                    ws
+                }
                 Err(e) => {
+                    self.trace(&format!("connect failed: {e}"));
                     if let Some(fatal) = fatal(&e, &self.b) {
                         return Err(fatal);
                     }
@@ -795,7 +995,10 @@ impl<R: Remote> Session<'_, R> {
             }
             match self.connected(ws, size, &mut ever_ready, &mut attempt).await {
                 End::Done(r) => return r,
-                End::Dropped => attempt += 1,
+                End::Dropped => {
+                    self.trace("dropped");
+                    attempt += 1
+                }
             }
         }
     }
@@ -901,18 +1104,15 @@ impl<R: Remote> Session<'_, R> {
         match i {
             Some(Input::Data(d)) => {
                 if self.term.tty && d.contains(&CTRL_C) {
-                    // Before the box ever answered: leave. During a reconnect the
-                    // key is for the box (an agent's Ctrl-C); a second one soon leaves.
+                    // Before the box ever answered: leave. During a blip the key
+                    // is for the box (an agent's Ctrl-C); a second one soon leaves.
                     if !ever_ready || self.ctrl_c_at.is_some_and(|t| t.elapsed() < CTRL_C_TWICE) {
                         return Some(self.give_up(ever_ready));
                     }
                     self.ctrl_c_at = Some(Instant::now());
                     self.title(&format!("⬡ {} · reconnecting… (Ctrl-C again to leave)", label(&self.b.name)));
                 }
-                self.typed = true;
-                if self.held.len() + d.len() <= HOLD_INPUT_MAX {
-                    self.held.extend_from_slice(&d);
-                }
+                self.hold_typed(&d, ever_ready);
                 None
             }
             Some(Input::Eof) | None => {
@@ -938,6 +1138,7 @@ impl<R: Remote> Session<'_, R> {
                 },
                 Some(ev) = self.term.events.recv() => if let Event::Hangup = ev { return Err(self.hangup(ever_ready).await) },
                 _ = sleep_until(self.slow_at) => self.slow(),
+                _ = sleep_until(self.title_at) => self.show_reconnecting(),
             }
         }
     }
@@ -960,6 +1161,13 @@ impl<R: Remote> Session<'_, R> {
             self.times.link = true;
         }
         self.echo_at = None;
+        // Dropped, it resets: keystrokes still queued in a connection that
+        // went dead are never delivered when the network comes back.
+        ptxp_api::ws::abort_on_close(&ws);
+        // A connection made now is newer than any sleep seen so far.
+        if let Some(w) = self.wakes.as_mut() {
+            w.borrow_and_update();
+        }
         let asked = self.stream;
         let init = init_line_via(self.session, size.0, size.1, link, self.opts.dir.as_deref(), asked);
         if !send(&mut ws, Message::Text(init.into()), self.tune.dead).await {
@@ -979,12 +1187,23 @@ impl<R: Remote> Session<'_, R> {
         let mut names = tokio::time::interval_at(tokio::time::Instant::now() + RENAME_CHECK, RENAME_CHECK);
         let mut last_rx = Instant::now();
         let mut pong_seen = false;
+        // This loop runs at least every STIR: a longer gap before an event
+        // means this process did not run (stopped, or the machine asleep).
+        let mut stir = tokio::time::interval(STIR);
+        stir.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut ran_at: Instant;
         let mut idle_at = self.stdin_ended.then(|| tokio::time::Instant::now() + tune.idle);
         // The last output (a box running tmux itself: `[exited]`, `[detached …]`).
         let mut tail: Vec<u8> = Vec::new();
 
         macro_rules! ready {
             ($self:ident) => {{
+                $self.trace(&format!("ready at {:?} (stream {:?}, modes {})", reveal.offset(), reveal.total(), reveal.modes().map(|m| m.encode()).unwrap_or_default()));
+                // Keys kept through a blip go only if the blip stayed one: a
+                // window back long after they were typed types nothing old.
+                if *ever_ready && $self.down_since.is_some_and(|t| t.elapsed() > HELD_FOR) {
+                    $self.held.clear();
+                }
                 *ever_ready = true;
                 *attempt = 0;
                 $self.slow_at = None;
@@ -992,6 +1211,7 @@ impl<R: Remote> Session<'_, R> {
                 $self.ready_at.get_or_insert_with(Instant::now);
                 $self.stream = reveal.offset();
                 $self.down_since = None;
+                $self.title_at = None;
                 $self.ctrl_c_at = None;
                 $self.untitle();
                 if $self.cost.is_none() {
@@ -1007,11 +1227,30 @@ impl<R: Remote> Session<'_, R> {
                         // before the new shell draws, so nothing is left half-drawn.
                         $self.term.out.write(TERMINAL_SANE);
                         $self.modes.observe(TERMINAL_SANE);
+                        $self.local_quiet = false;
                         $self.note(&format!("{} restarted{why}: running processes stopped; your files are kept", b.name));
                     }
                 }
+                // The terminal back in the program's modes where the stream
+                // resumes (the holder says which, a gap or a sleep included);
+                // from an older holder, at least its reports back on.
+                $self.filter.clear();
+                $self.filter_at = None;
+                match reveal.modes() {
+                    Some(st) => $self.sync_local(st),
+                    None if $self.local_quiet => {
+                        let st = $self.modes.state.clone();
+                        $self.sync_local(st);
+                    }
+                    None => {}
+                }
+                $self.catchup = match (reveal.offset(), reveal.total()) {
+                    (Some(from), Some(total)) if total > from => Some((crate::modes::Queries::default(), total - from)),
+                    _ => None,
+                };
                 if !$self.held.is_empty() {
-                    let keys = Bytes::from($self.modes.filter(&std::mem::take(&mut $self.held)));
+                    // Kept without reports (hold_typed): only keys.
+                    let keys = Bytes::from(std::mem::take(&mut $self.held));
                     if !send(&mut ws, Message::Binary(keys), $self.tune.dead).await {
                         return End::Dropped;
                     }
@@ -1025,8 +1264,13 @@ impl<R: Remote> Session<'_, R> {
         }
 
         loop {
+            ran_at = Instant::now();
             tokio::select! {
                 m = ws.next() => {
+                    // Whatever woke the loop first after a stop, it is a resume.
+                    if ran_at.elapsed() > STALLED {
+                        return self.resumed(ran_at);
+                    }
                     last_rx = Instant::now();
                     let data: Bytes = match m {
                         Some(Ok(Message::Binary(d))) => d,
@@ -1063,7 +1307,7 @@ impl<R: Remote> Session<'_, R> {
                         if let Some(st) = self.stream.as_mut() {
                             *st += o.len() as u64;
                         }
-                        o
+                        self.uncatch(o)
                     });
                     if let Some(o) = shown {
                         if !o.is_empty() {
@@ -1083,30 +1327,46 @@ impl<R: Remote> Session<'_, R> {
                         }
                     }
                 }
+                _ = stir.tick() => if ran_at.elapsed() > STALLED {
+                    return self.resumed(ran_at);
+                },
                 i = self.term.input.recv(), if !self.stdin_ended => match i {
+                    // The process just ran again after a stop: what piled up
+                    // meanwhile was typed into a frozen window. It goes nowhere,
+                    // and the connection from before is dropped.
+                    Some(Input::Data(_)) if ran_at.elapsed() > STALLED => return self.resumed(ran_at),
+                    Some(Input::Data(d)) if !reveal.is_open() => {
+                        if *ever_ready {
+                            self.hold_typed(&d, true);
+                        } else {
+                            // A new window's type-ahead, without reports.
+                            let quiet = self.modes.state.quiet();
+                            let d = self.filter.keys(&quiet, &d);
+                            if !d.is_empty() && self.held.len() + d.len() <= HOLD_INPUT_MAX {
+                                self.typed = true;
+                                self.held.extend_from_slice(&d);
+                            }
+                        }
+                    }
                     Some(Input::Data(d)) => {
                         // Mouse/focus reports the box never asked for (a local terminal left in
                         // tracking mode) would be typed into whatever reads the box's terminal.
-                        let d: Bytes = if d.contains(&0x1b) { Bytes::from(self.modes.filter(&d)) } else { d };
+                        let d = Bytes::from(self.filter.keys(&self.modes.state, &d));
+                        self.filter_at = self.filter.waiting().then(|| tokio::time::Instant::now() + crate::modes::Filter::WAIT);
                         if d.is_empty() {
                             continue;
                         }
-                        if reveal.is_open() {
-                            let key = d.len() <= ECHO_KEY_MAX;
-                            self.typed = true;
-                            if !send(&mut ws, Message::Binary(d.clone()), self.tune.dead).await {
-                                // Not delivered: it goes with the reconnect.
-                                if self.held.len() + d.len() <= HOLD_INPUT_MAX {
-                                    self.held.extend_from_slice(&d);
-                                }
-                                return End::Dropped;
+                        let key = d.len() <= ECHO_KEY_MAX;
+                        self.typed = true;
+                        if !send(&mut ws, Message::Binary(d.clone()), self.tune.dead).await {
+                            // Not delivered: it goes with the reconnect.
+                            if self.held.len() + d.len() <= HOLD_INPUT_MAX {
+                                self.held.extend_from_slice(&d);
                             }
-                            if key && self.echo_at.is_none() {
-                                self.echo_at = Some(Instant::now());
-                            }
-                        } else if self.held.len() + d.len() <= HOLD_INPUT_MAX {
-                            self.typed = true;
-                            self.held.extend_from_slice(&d);
+                            return End::Dropped;
+                        }
+                        if key && self.echo_at.is_none() {
+                            self.echo_at = Some(Instant::now());
                         }
                     }
                     Some(Input::Eof) | None => {
@@ -1138,12 +1398,29 @@ impl<R: Remote> Session<'_, R> {
                     }
                 },
                 _ = sleep_until(self.slow_at) => self.slow(),
+                _ = sleep_until(self.filter_at) => {
+                    self.filter_at = None;
+                    let d = self.filter.flush(&self.modes.state);
+                    if !d.is_empty() && reveal.is_open() && !send(&mut ws, Message::Binary(Bytes::from(d)), self.tune.dead).await {
+                        return End::Dropped;
+                    }
+                }
+                // This computer slept: this connection is from before, and
+                // its far end, the NAT or the Wi-Fi forgot it. Redial now.
+                _ = woke(&mut self.wakes) => {
+                    if ran_at.elapsed() > STALLED {
+                        return self.resumed(ran_at);
+                    }
+                    self.trace("woke: dropping the connection from before");
+                    return End::Dropped;
+                }
                 Some(usd) = next_cost(&mut self.cost) => self.cost_title(usd),
                 _ = names.tick() => self.follow_rename(),
                 _ = &mut reveal_at, if !reveal.is_open() => {
                     let o = reveal.flush();
                     ready!(self);
                     if !o.is_empty() {
+                        self.modes.observe(&o);
                         self.term.out.write(&o);
                     }
                 }
@@ -1162,8 +1439,12 @@ impl<R: Remote> Session<'_, R> {
                     }
                 }
                 _ = ping.tick() => {
+                    if ran_at.elapsed() > STALLED {
+                        return self.resumed(ran_at);
+                    }
                     let dead = if pong_seen { tune.dead } else { tune.dead_unproven };
                     if last_rx.elapsed() > dead {
+                        self.trace(&format!("dead: nothing for {} ms", last_rx.elapsed().as_millis()));
                         return End::Dropped;
                     }
                     if !send(&mut ws, Message::Ping(Bytes::new()), self.tune.dead).await {
@@ -1179,6 +1460,7 @@ impl<R: Remote> Session<'_, R> {
     }
 
     async fn closed(&mut self, code: u16, reason: &str, reveal: &Reveal, tail: &[u8]) -> End {
+        self.trace(&format!("closed {code} {reason}"));
         if self.ended {
             // The holder's end while the machine goes down (its idle timer, a
             // stop): its shells were stopped, the user did not exit. The window
@@ -1260,6 +1542,14 @@ async fn close(ws: &mut Ws) {
 async fn next_cost(c: &mut Option<mpsc::UnboundedReceiver<f64>>) -> Option<f64> {
     match c {
         Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The next wake of this computer, or never.
+async fn woke(w: &mut Option<tokio::sync::watch::Receiver<u64>>) {
+    match w {
+        Some(w) => ptxp_api::wake::next(w).await,
         None => std::future::pending().await,
     }
 }
