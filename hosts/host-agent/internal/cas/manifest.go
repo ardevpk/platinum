@@ -198,10 +198,30 @@ func (m *Manifest) Encode() (body []byte, sha string, err error) {
 
 // DecodeManifest unmarshals + validates a manifest read from S3.
 func DecodeManifest(body []byte) (*Manifest, error) {
+	return decodeManifest(body, false)
+}
+
+// decodeOwnedManifest borrows strings from an immutable, materializer-owned body.
+// Chunk keys must be cloned before any cache, report or background work retains them.
+func decodeOwnedManifest(body []byte) (*Manifest, error) {
+	return decodeManifest(body, true)
+}
+
+func decodeManifest(body []byte, borrowStrings bool) (*Manifest, error) {
 	// Bound the capacity hint by input bytes, not the untrusted chunkCount.
 	// A canonical digest occupies 64 hex bytes, two quotes and a separator.
 	m := Manifest{Chunks: make([]string, 0, len(body)/(sha256.Size*2+3))}
-	if err := manifestjson.Unmarshal(body, &m); err != nil {
+	var err error
+	if borrowStrings {
+		var rest []byte
+		rest, err = manifestjson.Parse(body, &m, manifestjson.DontCopyString)
+		if err == nil && len(rest) != 0 {
+			err = fmt.Errorf("unexpected data after manifest JSON value")
+		}
+	} else {
+		err = manifestjson.Unmarshal(body, &m)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("manifest unmarshal: %w", err)
 	}
 	if err := m.Validate(); err != nil {

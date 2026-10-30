@@ -992,7 +992,7 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	if expectedManifestSHA != "" && manifestSHA != expectedManifestSHA {
 		return fmt.Errorf("cas.materialize manifest sha256 mismatch (key=%s got=%s want=%s)", manifestS3Key, manifestSHA, expectedManifestSHA)
 	}
-	manifest, err := DecodeManifest(body)
+	manifest, err := decodeOwnedManifest(body)
 	if err != nil {
 		return fmt.Errorf("cas.materialize manifest decode (%s): %w", manifestS3Key, err)
 	}
@@ -1500,6 +1500,10 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 		log.Printf("[cas] local chunk %s has wrong length (%d, want %d) — refetching", sha, len(data), expectedLen)
 		_ = os.Remove(localPath)
 	}
+
+	// L2 read repair, fills, quarantine restores and reports may retain this key.
+	// Sever its borrowed manifest body only on a miss; L1 and zero chunks need no copy.
+	sha = strings.Clone(sha)
 
 	// Optional regional L2. Any miss, timeout, transport error, malformed
 	// envelope, length mismatch, or hash mismatch fails open to S3. The shared

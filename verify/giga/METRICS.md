@@ -195,6 +195,13 @@ input-buffer ownership. The digest-slice capacity hint remains bounded by input
 bytes rather than the untrusted declared chunk count; manifest validation is
 unchanged.
 
+Only the materializer's private decoder borrows digest strings from its fresh,
+immutable GET body. Public `DecodeManifest` retains caller-buffer ownership.
+L1 misses copy the digest before L2 read repair, fill queues, quarantine restores
+or reports can retain it; zeros and warm L1 hits avoid those copies. Streaming
+parse still rejects a second JSON value, and the actual materializer API guards
+cover trailing whitespace, Unicode-folded fields and escaped strings.
+
 `prod-zero` uses the same materialization fixture with the production-default
 1 MiB chunks: a 10 GiB entirely sparse output, not 10 GiB of physical zero writes.
 The unchanged disk preflight still requires free space for the nominal size plus
@@ -251,12 +258,13 @@ the real materializer's checks, cache operations, publication and fsync.
 The adapter refuses mismatched daemon/compiler architecture or a non-1.22 Go
 compiler rather than measuring an emulated or different-toolchain fallback.
 
-Sparse CPU and allocated-byte ratio targets are 0.6: the original requirement
-of at least 40% reduction in the actual materialization. Dense wall time is the
-nonregression control. The former Darwin 12 ms diagnostic target is not claimed
-as achieved. These local container ratios do not certify native AMD64/XFS
-performance, fixed-load capacity, user journeys or fleet resource cost; those
-remain separate environment measurements.
+The original sparse CPU and allocated-byte ratio targets were 0.6: at least 40%
+reduction in actual materialization. The active card preserves the measured CPU
+reduction and dense wall time as nonregression controls, and pushes allocated
+bytes to at most 0.15 of the initial source. The former Darwin 12 ms diagnostic
+target is not claimed as achieved. These local container ratios do not certify
+native AMD64/XFS performance, fixed-load capacity, user journeys or fleet resource
+cost; those remain separate environment measurements.
 
 See also: `STARTKINDS.md` (start-kind definitions),
 `research_notes/autoeng-loop/wait-budget-0216.md` (the user-wait budget: about 31.5
