@@ -24,6 +24,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	jsoniter "github.com/json-iterator/go"
 )
 
 // defaultParallelism is the in-flight S3 request count used by both the
@@ -171,8 +173,10 @@ func (m *Manifest) Encode() (body []byte, sha string, err error) {
 
 // DecodeManifest unmarshals + validates a manifest read from S3.
 func DecodeManifest(body []byte) (*Manifest, error) {
-	var m Manifest
-	if err := json.Unmarshal(body, &m); err != nil {
+	// Bound the capacity hint by input bytes, not the untrusted chunkCount.
+	// A canonical digest occupies 64 hex bytes, two quotes and a separator.
+	m := Manifest{Chunks: make([]string, 0, len(body)/(sha256.Size*2+3))}
+	if err := jsoniter.ConfigCompatibleWithStandardLibrary.Unmarshal(body, &m); err != nil {
 		return nil, fmt.Errorf("manifest unmarshal: %w", err)
 	}
 	if err := m.Validate(); err != nil {
