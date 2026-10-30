@@ -240,3 +240,25 @@ func BenchmarkDecodeManifest(b *testing.B) {
 		}
 	}
 }
+
+func TestManifestCanonicalDigestByteBounds(t *testing.T) {
+	for _, test := range []struct {
+		value byte
+		valid bool
+	}{
+		{'0', true}, {'9', true}, {'a', true}, {'f', true},
+		{'/', false}, {':', false}, {'`', false},
+		{0, false}, {0x80, false}, {0xff, false},
+	} {
+		for _, position := range []int{0, 63} {
+			digest := []byte(strings.Repeat("0", 64))
+			digest[position] = test.value
+			m := &Manifest{Version: ManifestVersion, ChunkSize: ChunkSize, HashAlgo: "sha256",
+				TotalSize: ChunkSize, ChunkCount: 1, Chunks: []string{string(digest)}}
+			if err := m.Validate(); (err == nil) != test.valid {
+				t.Fatalf("digest byte %#x at position %d: valid=%t, err=%v",
+					test.value, position, test.valid, err)
+			}
+		}
+	}
+}
