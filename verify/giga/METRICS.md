@@ -190,9 +190,10 @@ a new 1 MiB buffer for every lookup. Other positive lengths retain SHA-256
 computation. A full-sized tail reuses the full-chunk digest; only a genuinely
 short tail needs a separate length-exact digest.
 
-Canonical SHA validation reuses a fixed stack decode buffer rather than allocating
-discarded digest bytes per manifest chunk. Length, lowercase and invalid-hex
-refusals remain unchanged.
+Canonical SHA validation scans valid lower-hex digests once using a fixed byte
+class table, without case conversion or decoding discarded bytes. Invalid
+digests retain existing length, lowercase and detailed invalid-hex refusals,
+with stack scratch storage for diagnostics.
 
 Manifest reads start the existing GET before consulting its cached length, then
 allocate known-size bodies once. This adds no HEAD request. Unknown-length

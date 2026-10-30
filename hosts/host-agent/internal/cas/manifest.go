@@ -88,6 +88,12 @@ type Manifest struct {
 	Chunks     []string `json:"chunks"`   // hex SHA-256, length == ChunkCount
 }
 
+var canonicalDigestByte = [256]bool{
+	'0': true, '1': true, '2': true, '3': true, '4': true,
+	'5': true, '6': true, '7': true, '8': true, '9': true,
+	'a': true, 'b': true, 'c': true, 'd': true, 'e': true, 'f': true,
+}
+
 // Validate sanity-checks a manifest read from S3. Returns an error
 // describing the first inconsistency. Callers should refuse to use a
 // manifest that fails validation rather than start partial materialization.
@@ -113,7 +119,21 @@ func (m *Manifest) Validate() error {
 	}
 	var decoded [sha256.Size]byte
 	for i, sha := range m.Chunks {
-		if len(sha) != sha256.Size*2 || strings.ToLower(sha) != sha {
+		validLength := len(sha) == sha256.Size*2
+		if validLength {
+			canonical := true
+			for position := range len(sha) {
+				if !canonicalDigestByte[sha[position]] {
+					canonical = false
+					break
+				}
+			}
+			if canonical {
+				continue
+			}
+		}
+		// Retain the existing detailed diagnostics for refused digests.
+		if !validLength || strings.ToLower(sha) != sha {
 			return fmt.Errorf("chunk %d has invalid sha256 encoding", i)
 		}
 		if _, err := hex.Decode(decoded[:], []byte(sha)); err != nil {
