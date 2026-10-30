@@ -238,6 +238,33 @@ environment variables and takes SQL on stdin. `ch_round.py --lane` uses the same
 
 Prod access is read-only: one scp of the CH binary and one `READ ONLY` query.
 
+## Measuring candidate panel evidence
+
+From a clean candidate checkout, using the benchmark transport environment:
+
+```sh
+python verify/bench/native-panel-metric.py --metric unproven
+python verify/bench/native-panel-metric.py --metric w1-ratio
+```
+
+The read-only wrapper binds PR2271's job to the checkout's full committed SHA,
+the protected compiler/catalog, and the observed instrument. It reuses canonical
+source and qualification gates. `unproven` counts fixed checks without a
+qualified pass plus native case-loads without a qualified pass. Before the
+candidate job finishes, all declared evaluations are explicitly unproven, not
+failed or passed. A nonpassing qualification gate can never produce zero.
+
+The latency ratio is emitted only with complete correctness, exact candidate
+source and an eligible native W1 comparison. Missing, malformed, wrong-source
+or unqualified latency evidence is refused; historical reference timings are
+not candidate credit. Neither command dispatches a run or changes the exam.
+
+The historical PR2207 report's189required,184passed,2failed and0missing
+contained3observed-but-unproven checks, not3extra passes. Its extra requested
+check was `exec.rtt`; all188selected checks and every additional requested check
+must qualify. Native coverage remains8loads of the compiler-declared case bank.
+
+
 ## Roll to prod `c48504921870` (2026-10-18 16:55–17:02 UTC)
 
 Prod promoted `c48504921870` (#1712) at 16:43 UTC with deploy-cp green. The roll started after it
