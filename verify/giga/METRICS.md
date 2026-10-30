@@ -170,6 +170,10 @@ Canonical SHA validation reuses a fixed stack decode buffer rather than allocati
 discarded digest bytes per manifest chunk. Length, lowercase and invalid-hex
 refusals remain unchanged.
 
+Manifest reads start the existing GET before consulting its cached length, then
+allocate known-size bodies once. This adds no HEAD request. Unknown-length
+responses retain bounded streaming; incomplete and oversized objects are refused.
+
 Use time and allocations to diagnose restore CPU/dispatch overhead, with the
 dense fixture as a nonregression control and existing CAS integrity tests as a
 guard. These phase measurements do not establish sandbox TTFC, fixed-load

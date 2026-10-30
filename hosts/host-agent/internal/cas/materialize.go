@@ -1,6 +1,7 @@
 package cas
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -924,8 +925,34 @@ func (m *Materializer) fetchManifestOnce(ctx context.Context, bucket, manifestS3
 		return nil, fmt.Errorf("cas.materialize manifest GET: %w", err)
 	}
 	defer mObj.Close()
-	body, err := io.ReadAll(io.LimitReader(mObj, maxManifestBytes+1))
+	// Start the GET before asking for metadata: Stat before the first Read
+	// would issue a separate HEAD. Afterwards MinIO caches this response's
+	// size, so a bounded known-length body needs only one allocation.
+	var first [1]byte
+	n, err := mObj.Read(first[:])
+	if err == io.EOF {
+		return first[:n], nil
+	}
 	if err != nil {
+		return nil, fmt.Errorf("cas.materialize manifest read: %w", err)
+	}
+	info, err := mObj.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("cas.materialize manifest read: %w", err)
+	}
+	if info.Size < 0 {
+		body, err := io.ReadAll(io.LimitReader(io.MultiReader(bytes.NewReader(first[:n]), mObj), maxManifestBytes+1))
+		if err != nil {
+			return nil, fmt.Errorf("cas.materialize manifest read: %w", err)
+		}
+		return body, nil
+	}
+	if info.Size > maxManifestBytes {
+		return nil, fmt.Errorf("cas.materialize manifest exceeds %d bytes", maxManifestBytes)
+	}
+	body := make([]byte, info.Size)
+	copy(body, first[:n])
+	if _, err := io.ReadFull(mObj, body[n:]); err != nil {
 		return nil, fmt.Errorf("cas.materialize manifest read: %w", err)
 	}
 	return body, nil
