@@ -1115,7 +1115,10 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	// cache. It needs no re-upload — the manifest still names the zero chunk,
 	// so an older host-agent keeps cloning it and stays correct.
 	zeroFull := zeroChunkSHA(manifest.ChunkSize)
-	zeroTail := zeroChunkSHA(manifest.chunkSizeFor(manifest.ChunkCount - 1))
+	zeroTail := zeroFull
+	if tail := manifest.chunkSizeFor(manifest.ChunkCount - 1); tail != manifest.ChunkSize {
+		zeroTail = zeroChunkSHA(tail)
+	}
 
 	for i := range manifest.ChunkCount {
 		if e := firstErr.Load(); e != nil {

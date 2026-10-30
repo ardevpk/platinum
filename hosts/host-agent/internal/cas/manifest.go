@@ -140,6 +140,11 @@ func zeroChunkSHA(n int) string {
 	if n <= 0 {
 		return ""
 	}
+	// Immutable identity of the 1 MiB zero chunk used by the wire format.
+	// Keep the length literal so changing ChunkSize cannot reuse the wrong hash.
+	if n == 1<<20 {
+		return "30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58"
+	}
 	h := sha256.Sum256(make([]byte, n))
 	return hex.EncodeToString(h[:])
 }

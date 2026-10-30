@@ -185,6 +185,11 @@ zero-chunk digest against an independently computed SHA-256. These instruments
 expose per-restore fixed-format allocation and hashing, not unique-object
 throughput or a fleet-performance result.
 
+The exact 1 MiB zero identity is precomputed rather than allocating and hashing
+a new 1 MiB buffer for every lookup. Other positive lengths retain SHA-256
+computation. A full-sized tail reuses the full-chunk digest; only a genuinely
+short tail needs a separate length-exact digest.
+
 Canonical SHA validation reuses a fixed stack decode buffer rather than allocating
 discarded digest bytes per manifest chunk. Length, lowercase and invalid-hex
 refusals remain unchanged.
