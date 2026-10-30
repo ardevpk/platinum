@@ -175,6 +175,7 @@ trap 'rc=$?; if [ $rc -ne 0 ] && ! grep -q . "$D/status" 2>/dev/null; then echo 
 : > "$D/status"
 target_settings=$(python3 "$D/lane_target.py" --check --shell --ssh-config "$D/ssh_config")
 eval "$target_settings"
+export GIGA_TARGETS
 cpsh() { ssh -i "$CP_KEY" "${SSHO[@]}" "$LANE_CP" "$@"; }
 cpq() { cpsh /root/lane-roll-q.sh; }   # SQL on stdin → rows 'a|b|c' (lane CP DB)
 log "lane roll to $WANT; lock: $(cat /run/giga-lane.owner 2>/dev/null)"
@@ -316,15 +317,44 @@ CH_SHA=$(cat "$D/ch.sha256")
 want_invm=$(sha256sum "$T/dist/invm-agent" | cut -c1-12)
 want_ka=$(sha256sum "$T/dist/pt-ka" | cut -c1-12)
 want_vol=$(sha256sum "$T/dist/pt-volfs" | cut -c1-12)
+[ "$("$T/dist/invm-agent" --platform-boot-abi)" = 1 ] || die "candidate in-VM agent lacks the platform-boot ABI"
 hostrow() { echo "select id, state, agent_version, round(extract(epoch from now() - last_heartbeat)) from hosts where public_ip = '$1'" | cpq; }
 for ip in "${LANE_HOSTS[@]}"; do
   log "host $ip: before: $(hostrow "$ip"); CH $(ssh "$ip" 'sha256sum /usr/local/bin/cloud-hypervisor | cut -c1-12')"
   if ! bash "$T/infra/deploy-ch.sh" patched "$ip" "$D/cloud-hypervisor" 2>&1 | sed 's/^/    /'; then
     die "deploy-ch.sh patched failed on $ip"
   fi
+  # Lane policy only: preserve the named template and the independent twin's baseline.
+  # Install before the existing health-gated restart, without touching host.env secrets.
+  ssh "$ip" 'sudo -n bash -s' <<'PLATFORM'
+set -euo pipefail
+dir=/etc/systemd/system/platinum-host-agent.service.d
+file=$dir/90-platinum-lane-platform-agent.conf
+content='[Service]
+Environment=PT_PLATFORM_AGENT=1'
+install -d -m 0755 "$dir"
+if [ -e "$file" ] && ! cmp -s "$file" <(printf '%s\n' "$content"); then
+  echo "refusing a conflicting lane platform-agent drop-in" >&2
+  exit 1
+fi
+if [ ! -e "$file" ]; then
+  printf '%s\n' "$content" > "$file"
+  chmod 0644 "$file"
+fi
+systemctl daemon-reload
+PLATFORM
   if ! ( cd "$T" && PT_EXPECT_CONTROL_PLANE_URL=$CP_URL bash infra/deploy-hosts.sh "$ip" ) 2>&1 | sed 's/^/    /'; then
     die "deploy-hosts.sh failed on $ip (the gate output is above)"
   fi
+  ssh "$ip" 'sudo -n python3 -' <<'PLATFORM_GATE'
+from pathlib import Path
+import subprocess
+pid = int(subprocess.check_output(
+    ["systemctl", "show", "platinum-host-agent", "--property=MainPID", "--value"], text=True))
+if pid <= 0 or b"PT_PLATFORM_AGENT=1" not in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0"):
+    raise SystemExit("running lane host-agent does not have platform boot enabled")
+print("platform-agent gate: enabled in the running host process")
+PLATFORM_GATE
   bash "$T/infra/deploy-ch.sh" verify "$ip" 2>&1 | sed 's/^/    /' || true
   got=$(ssh "$ip" "sha256sum /usr/local/bin/cloud-hypervisor | cut -c1-64
     strings /usr/local/bin/host-agent | grep -oE 'git:[0-9a-f]{12}(-dirty)?' | awk 'NR == 1 { f = \$0 } END { print f }'
@@ -357,15 +387,21 @@ if [ "$PROOF" = 1 ]; then
   grep -E '^(FAIL|ERROR)' "$D/giga.log" | cut -c1-220 | sed 's/^/    /' || true
   gsum=$(grep -E ' run [0-9T]+-[0-9a-f]+ .*pass' "$D/giga.log" | tail -1 || true)
   log "proof: $gsum"
+  log "proof: configured template runs the current guest agent"
+  gp=0
+  ( cd /opt/giga && python3 giga.py run --target lane --only correctness --cost heavy --parallel 1 \
+      --check guest.target_template_runs_current_agent --out "/var/lib/giga/lane-guest-$SHA12.jsonl" \
+      --label "lane-guest-$SHA12" ) > "$D/guest.log" 2>&1 || gp=$?
+  grep -E '^(PASS|FAIL|ERROR)' "$D/guest.log" | cut -c1-220 | sed 's/^/    /' || true
   log "proof: ch_round --lane (3 local + 2 remote resumes per host)"
   cr=0; python3 -I "$D/ch_round.py" --lane --local 3 --remote 2 --alive 30 --out "$D/ch_round.json" > "$D/ch_round.log" 2>&1 || cr=$?
   sed 's/^/    /' "$D/ch_round.log" | tail -8
-  if [ "$gr" -ne 0 ] || [ "$cr" -ne 0 ]; then
-    echo "FAIL proof $CP_WANT; giga exit $gr; ch_round exit $cr" > "$D/status"
+  if [ "$gr" -ne 0 ] || [ "$gp" -ne 0 ] || [ "$cr" -ne 0 ]; then
+    echo "FAIL proof $CP_WANT; giga exit $gr; guest exit $gp; ch_round exit $cr" > "$D/status"
     log "$(cat "$D/status")"
     exit 1
   fi
-  echo "PASS roll $CP_WANT; giga: ${gsum#*: }; ch_round: PASS" > "$D/status"
+  echo "PASS roll $CP_WANT; giga: ${gsum#*: }; guest: PASS; ch_round: PASS" > "$D/status"
 fi
 log "$(cat "$D/status")"
 REMOTE

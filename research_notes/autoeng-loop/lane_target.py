@@ -79,7 +79,8 @@ def resolve(config_path="/etc/giga/pr-benchmark.json"):
         if not isinstance(value, str) or not Path(value).is_absolute() or not Path(value).is_file():
             raise ValueError(f"lane proof requires an existing absolute {name}")
         credentials[name] = str(Path(value).resolve())
-    return {"api": api.rstrip("/"), "cp": cp, "unit": unit, "hosts": hosts, **credentials}
+    return {"api": api.rstrip("/"), "cp": cp, "unit": unit, "hosts": hosts,
+            "targets_file": str(Path(targets_path).resolve()), **credentials}
 
 
 def check(target):
@@ -119,7 +120,8 @@ def main():
             write_ssh_config(args.ssh_config, target["hosts"])
         if args.shell:
             for name, value in (("LANE_CP", target["cp"]["host"]), ("CP_KEY", target["cp"]["key"]),
-                                ("CP_URL", target["api"]), ("CP_UNIT", target["unit"])):
+                                ("CP_URL", target["api"]), ("CP_UNIT", target["unit"]),
+                                ("GIGA_TARGETS", target["targets_file"])):
                 print(f"{name}={shlex.quote(value)}")
             print("LANE_HOSTS=(" + " ".join(shlex.quote(host["address"]) for host in target["hosts"]) + ")")
         else:

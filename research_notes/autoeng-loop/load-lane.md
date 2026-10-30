@@ -36,9 +36,9 @@ Resolve current addresses and SSH identities from the configured target authorit
 - **To move the lane to an exact candidate:** `research_notes/autoeng-loop/lane-roll.sh <sha> --proof`
   (see "Rolling the lane" below). The CP and host binaries publish the same verified
   `git:<sha12>` marker; the selected request and archive retain the full commit.
-  Both optional proof commands must
-  succeed: failed or unproven Giga correctness and failed resume checks return
-  nonzero, never a `PASS roll` banner. Each SHA reserves its own evidence
+  Every optional proof gate must succeed: failed or unproven Giga correctness,
+  stale guest agents and failed resume checks return nonzero, never a `PASS roll`
+  banner. Each SHA reserves its own evidence
   directory; an earlier attempt is not deleted or replayed. SSH trust remains
   strict and production configuration reads keep database credentials off argv.
 - **Access from the bench CP:**
@@ -218,6 +218,10 @@ What it does:
    The admin token reaches curl on stdin. Lane-only keys are listed and left alone.
 5. **Hosts, one at a time,** in the order prod's `deploy-hosts.yml` uses:
    - `infra/deploy-ch.sh patched` (the rename-swap; the old binary becomes `.prev`);
+   - verifies the candidate agent's platform-boot ABI1 and installs a lane-owned systemd
+     drop-in enabling `PT_PLATFORM_AGENT=1` before the normal host restart. This updates
+     cold-boot guest agents without rebuilding named templates or changing the independent
+     twin baseline; it does not edit the credential-bearing `host.env`.
    - `infra/deploy-hosts.sh` with `PT_EXPECT_CONTROL_PLANE_URL=http://78.232.61.154:3000`. It
      installs source, host-agent, invm-agent, pt-ka, pt-volfs, units and the edge, then does a
      health-gated restart that must re-adopt every running VM;
@@ -226,9 +230,16 @@ What it does:
    The roll then gates on the binaries on disk and on the lane CP's `hosts` row: `ready`,
    `agent_version = git:<sha12>`, heartbeat < 20 s. The tree is a `git archive`, not a checkout, so
    `deploy-hosts.sh` skips its own HEAD-stamp check and lane-roll.sh does that check itself.
+   The running host-agent's process environment must also confirm platform boot is on.
+   A conflicting lane-owned drop-in is refused, not overwritten. An explicit host.env
+   override is not silently masked. Giga uses the same authoritative target file exported
+   by `lane_target.py`, rather than an unrelated checkout's default targets.
 6. **`--proof`, same lock.**
    - `giga.py run --target lane --only correctness --cost light --parallel 2`, written to
      `/var/lib/giga/lane-roll-<sha12>.jsonl`;
+   - the unchanged heavy `guest.target_template_runs_current_agent` check, written to
+     `/var/lib/giga/lane-guest-<sha12>.jsonl`; source and host health alone do not prove
+     that a cached named template runs the current in-VM agent;
    - `ch_round.py --lane --local 3 --remote 2 --alive 30`: per host, the same RAM and process
      across 3 local and 2 S3 resumes, 0 `bad system call`/SIGSYS lines, and the box alive 30 s after
      its last resume.
