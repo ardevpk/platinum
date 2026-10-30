@@ -160,11 +160,16 @@ For a numeric metric from the repository root:
 python3 verify/bench/cas-materialize-metric.py 64 bytes
 python3 verify/bench/cas-materialize-metric.py 64 cpu
 python3 verify/bench/cas-materialize-metric.py 1 cpu
+python3 verify/bench/cas-materialize-metric.py decode ns
 ```
 
 The adapter fixes `GOMAXPROCS=2`, runs three 500 ms benchmark samples and prints
 their median. `cpu` is process user plus system CPU time per materialization,
 reported separately from wall time; `bytes` measures allocated bytes, not RSS.
+
+`decode` isolates `DecodeManifest` and its full validation using 10,240
+production-size chunk digests, excluding object and filesystem I/O. It diagnoses
+parser CPU cost without weakening or replacing the full materialization controls.
 
 Canonical SHA validation reuses a fixed stack decode buffer rather than allocating
 discarded digest bytes per manifest chunk. Length, lowercase and invalid-hex
