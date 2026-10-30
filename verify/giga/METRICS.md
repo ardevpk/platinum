@@ -174,6 +174,15 @@ Manifest reads start the existing GET before consulting its cached length, then
 allocate known-size bodies once. This adds no HEAD request. Unknown-length
 responses retain bounded streaming; incomplete and oversized objects are refused.
 
+The existing `TestE2EChunkUploadAndMaterializeRoundTrip` additionally verifies
+real Object Storage with `PT_TEST_S3_*` settings supplied through the environment.
+It uploads unique random chunks including a short tail, materializes into a fresh
+local cache, compares the complete SHA-256, exercises repeated materialization,
+and removes its objects. L2 is optional: without both `PT_TEST_CACHE_CONFIG_FILE`
+and `PT_TEST_CACHE_ENDPOINT`, no producer-cache interface is passed. Use an
+isolated object prefix and data directory; a single passing roundtrip is
+correctness evidence, not a fleet-performance improvement.
+
 Use time and allocations to diagnose restore CPU/dispatch overhead, with the
 dense fixture as a nonregression control and existing CAS integrity tests as a
 guard. These phase measurements do not establish sandbox TTFC, fixed-load
