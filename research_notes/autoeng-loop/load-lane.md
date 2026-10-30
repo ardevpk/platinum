@@ -2,9 +2,14 @@
 
 An isolated Platinum lane for multi-host load: its own CP and 2 Elastic Metal hosts in the
 Scaleway bench project (`7ac92d5e-…`, fr-par-1). It never shares capacity with the twin or its
-rating queue. Target `lane` is in `/opt/giga/targets.json` and in `verify/giga/deploy/targets.json`.
+rating queue. The protected runner's target authority is the `targets_file` named by
+`/etc/giga/pr-benchmark.json`; its committed deployment template is
+`verify/giga/deploy/targets.json`.
 
 ## Resources
+
+The table records the initial allocation, not current deployment destinations.
+Resolve current addresses and SSH identities from the configured target authority.
 
 | role | name | Scaleway id | type | IP |
 |---|---|---|---|---|
@@ -146,8 +151,30 @@ git fetch gh prod
 research_notes/autoeng-loop/lane-roll.sh "$(git rev-parse gh/prod)" --proof
 ```
 
-Wait until the prod deploy of that SHA is green and `https://api.platinum.dev/` reports it before
-rolling. `--prepare` builds and verifies the bundle without touching the lane.
+For a production-head refresh, wait until that SHA's prod deploy is green and
+`https://api.platinum.dev/` reports it. A feature candidate stays isolated to the
+bench lane; it does not promote or deploy production. `--prepare` builds and verifies
+the bundle without touching the lane.
+
+Before either kind of rollout, run:
+
+```sh
+research_notes/autoeng-loop/lane-roll.sh <sha> --preflight
+```
+
+`lane_target.py` reads the root-owned benchmark configuration and its lane target,
+requires the lane lock identity, and resolves the API, CP unit, credential-file
+references and each host's SSH user/key. The preflight checks real SSH access and
+deployment prerequisites without changing services or creating sandboxes. The
+remote rollout repeats this check before any CP mutation and writes a per-host
+SSH configuration; it does not assume shared keys or a fixed host address list.
+`ch_round.py --lane` reuses the same resolver and refuses missing configured proof
+hosts rather than silently proving a subset.
+
+On 2026-10-30 the old hardcoded destinations refused SSH after the CP had updated,
+while the configured lane hosts had changed. That partial attempt was recorded as
+failed. Target metadata, not the initial-allocation table, now drives both rollout
+and resume proof.
 
 What it does:
 

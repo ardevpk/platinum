@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # lane-roll.sh — put the giga load lane on ONE exact commit, everywhere (load-lane.md).
 #
-#   research_notes/autoeng-loop/lane-roll.sh <sha> [--proof | --prepare]
+#   research_notes/autoeng-loop/lane-roll.sh <sha> [--proof | --prepare | --preflight]
 #
 #   <sha>    normally the prod head: git fetch gh prod && git rev-parse gh/prod
 #   --proof  after the roll, still under the same lock: giga correctness (light, --parallel 2)
 #            and ch_round.py --lane (3 local + 2 remote resumes per host, 0 SIGSYS)
 #   --prepare  steps 1-3 only: build, verify and keep the bundle locally; the lane is not touched
+#   --preflight  resolve configured lane targets and verify SSH access, without building or mutating
 #
 # What it does, in this order:
 #   laptop  1. builds the host binaries at <sha> exactly as prod does (infra/build-host-binaries.sh:
@@ -43,11 +44,12 @@
 # when the unit ends, however it ends.
 set -euo pipefail
 
-REV=""; PROOF=0; PREPARE=0
+REV=""; PROOF=0; PREPARE=0; PREFLIGHT=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --proof) PROOF=1 ;;
     --prepare) PREPARE=1 ;;
+    --preflight) PREFLIGHT=1 ;;
     -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
     -*) echo "unknown flag: $1" >&2; exit 2 ;;
     *) REV=$1 ;;
@@ -76,6 +78,12 @@ SSHO=(-o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o Con
 bench() { ssh -i "$BENCH_KEY" "${SSHO[@]}" "$BENCH" "$@"; }
 first_stamp() { strings "$1" | grep -oE 'git:[0-9a-f]{12}(-dirty)?' | awk 'NR == 1 { f = $0 } END { print f }'; }
 sha256() { shasum -a 256 "$1" 2>/dev/null | cut -c1-64 || sha256sum "$1" | cut -c1-64; }
+
+if [ "$PREFLIGHT" = 1 ]; then
+  [ "$PROOF" = 0 ] && [ "$PREPARE" = 0 ] || die "--preflight cannot be combined with --proof or --prepare"
+  bench "python3 - --check" < "$HERE/lane_target.py"
+  exit 0
+fi
 
 prod_head=$(git -C "$REPO" ls-remote "$PROD_REMOTE" refs/heads/prod 2>/dev/null | cut -f1 || true)
 if [ -n "$prod_head" ] && [ "$prod_head" != "$SHA" ]; then
@@ -152,6 +160,7 @@ log "prod config: $(wc -l < "$B/prod-config.tsv" | tr -d ' ') parity keys read"
 git -C "$REPO" archive --format=tar "$SHA" -- . \
   ':(exclude)apps/api/.env.dev' ':(exclude)apps/api/.env.staging' ':(exclude)apps/api/.env.prod' > "$B/tree.tar"
 cp "$HERE/ch_round.py" "$B/ch_round.py"
+cp "$HERE/lane_target.py" "$B/lane_target.py"
 if [ -n "${LEDGER_SEED:-}" ]; then cp "$LEDGER_SEED" "$B/ledger.seed"; else : > "$B/ledger.seed"; fi
 cat > "$B/remote.sh" <<'REMOTE'
 #!/bin/bash
@@ -159,16 +168,17 @@ cat > "$B/remote.sh" <<'REMOTE'
 set -euo pipefail
 SHA=$1; PROOF=${2:-0}; SHA12=${SHA:0:12}; WANT=git:$SHA12; CP_WANT=git:$SHA
 D=$(cd "$(dirname "$0")" && pwd)
-LANE_CP=root@78.232.61.154; CP_KEY=/root/.ssh/lane_cp_ed25519; CP_URL=http://78.232.61.154:3000
-LANE_HOSTS=(195.154.103.233 195.154.103.228); HOST_KEY=/root/.ssh/lane_hosts_ed25519
 SSHO=(-o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=40)
 log() { printf '[%s] %s\n' "$(date -u +%T)" "$*"; }
 die() { log "FAIL: $*"; echo "FAIL $*" > "$D/status"; exit 1; }
 trap 'rc=$?; if [ $rc -ne 0 ] && ! grep -q . "$D/status" 2>/dev/null; then echo "FAIL exit $rc" > "$D/status"; fi' EXIT
 : > "$D/status"
+target_settings=$(python3 "$D/lane_target.py" --check --shell --ssh-config "$D/ssh_config")
+eval "$target_settings"
 cpsh() { ssh -i "$CP_KEY" "${SSHO[@]}" "$LANE_CP" "$@"; }
 cpq() { cpsh /root/lane-roll-q.sh; }   # SQL on stdin → rows 'a|b|c' (lane CP DB)
 log "lane roll to $WANT; lock: $(cat /run/giga-lane.owner 2>/dev/null)"
+log "configured targets: CP $CP_URL; hosts ${LANE_HOSTS[*]}"
 
 T=$D/tree; rm -rf "$T"; mkdir -p "$T/dist"; tar -xf "$D/tree.tar" -C "$T"
 for b in host-agent cache-agent invm-agent pt-ka pt-volfs; do install -m0755 "$D/dist/$b" "$T/dist/$b"; done
@@ -193,9 +203,9 @@ print("\n".join(f"export {k}={shlex.quote(str(v))}" for k, v in env.items()))')"
 exec psql -X -q -At -F'|' -v ON_ERROR_STOP=1 "$@"
 Q
 log "cp: install, migrate, restart"
-cpsh "bash -s -- $SHA" <<'CP'
+cpsh "bash -s -- $SHA $CP_UNIT" <<'CP'
 set -euo pipefail
-SHA=$1; SHA12=${SHA:0:12}; WANT=git:$SHA
+SHA=$1; CP_UNIT=$2; SHA12=${SHA:0:12}; WANT=git:$SHA
 ENVF=/etc/platinum/control-plane.env; LEDGER=/etc/platinum/lane-hand-migrations.ledger
 STAGE=/tmp/lane-roll-$SHA12
 ver() { curl -s --max-time 5 http://127.0.0.1:3000/ | python3 -c 'import sys, json; print(json.load(sys.stdin).get("sourceVersion", ""))' 2>/dev/null || true; }
@@ -210,8 +220,8 @@ if [ "$("$BUN" --version 2>/dev/null || true)" != "$BUNV" ]; then
     bash "$STAGE/infra/scripts/install-host-bun.sh" >/dev/null
 fi
 [ "$("$BUN" --version)" = "$BUNV" ] || { echo "cp: $BUN is not Bun $BUNV"; exit 1; }
-if ! systemctl cat platinum-lane-cp | grep -q "^ExecStart=$BUN "; then
-  sed -i "s#^ExecStart=[^ ]*bun #ExecStart=$BUN #" /etc/systemd/system/platinum-lane-cp.service
+if ! systemctl cat "$CP_UNIT" | grep -q "^ExecStart=$BUN "; then
+  sed -i "s#^ExecStart=[^ ]*bun #ExecStart=$BUN #" "/etc/systemd/system/$CP_UNIT.service"
   systemctl daemon-reload
 fi
 echo "cp: Bun $BUNV ($BUN)"
@@ -245,7 +255,7 @@ echo "cp: hand-run migrations applied:${applied:- none} (ledger: $(grep -c "^[0-
 echo "cp: invalid indexes: $(echo 'select count(*) from pg_index where not indisvalid' | /root/lane-roll-q.sh)"
 sed -i '/^PT_SOURCE_VERSION=/d' "$ENVF"; echo "PT_SOURCE_VERSION=$WANT" >> "$ENVF"
 echo "$WANT" > /root/lane-source-version
-systemctl restart platinum-lane-cp </dev/null
+systemctl restart "$CP_UNIT" </dev/null
 v=""; h=""
 for _ in $(seq 1 90); do
   v=$(ver); h=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:3000/health || true)
@@ -253,7 +263,7 @@ for _ in $(seq 1 90); do
   sleep 2
 done
 if [ "$v" != "$WANT" ] || [ "$h" != 200 ]; then
-  journalctl -u platinum-lane-cp -n 40 --no-pager -o cat | cut -c1-300
+  journalctl -u "$CP_UNIT" -n 40 --no-pager -o cat | cut -c1-300
   echo "cp: NOT healthy on $WANT (GET / ${v:-none}, /health ${h:-none})"; exit 1
 fi
 echo "cp: ${before:-unknown} -> $v, /health $h"
@@ -294,8 +304,6 @@ CFG
 
 # ── 3. hosts, one at a time ─────────────────────────────────────────────────
 mkdir -p "$D/bin"
-{ echo "Host ${LANE_HOSTS[*]}"; echo "  User ubuntu"; echo "  IdentityFile $HOST_KEY"; echo "  IdentitiesOnly yes"
-  echo "  BatchMode yes"; echo "  ConnectTimeout 15"; } > "$D/ssh_config"
 printf '#!/bin/sh\nexec /usr/bin/ssh -F %s "$@"\n' "$D/ssh_config" > "$D/bin/ssh"
 printf '#!/bin/sh\nexec /usr/bin/scp -F %s "$@"\n' "$D/ssh_config" > "$D/bin/scp"
 chmod +x "$D/bin/ssh" "$D/bin/scp"
@@ -367,7 +375,7 @@ fi
 R=/root/lane-roll/$SHA12
 bench "systemctl is-active --quiet lane-roll-$SHA12" && die "lane-roll-$SHA12 is already running on the bench CP"
 bench "mkdir -p /root/lane-roll && mkdir $R && mkdir $R/dist"
-scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$B/tree.tar" "$B/remote.sh" "$B/ch_round.py" "$B/cloud-hypervisor" \
+scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$B/tree.tar" "$B/remote.sh" "$B/ch_round.py" "$B/lane_target.py" "$B/cloud-hypervisor" \
   "$B/ch.sha256" "$B/prod-config.tsv" "$B/ledger.seed" "$BENCH:$R/"
 scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$B"/dist/* "$BENCH:$R/dist/"
 log "bundle on $BENCH:$R; waiting for the lane lock (up to ${LOCK_WAIT}s), then rolling"

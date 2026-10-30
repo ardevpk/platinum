@@ -12,18 +12,19 @@ Pass per host: local N/N, remote M/M (each one the same machine: RAM sha + proce
 after its last resume. Reads the Dev API key from the bench CP into memory (never printed);
 Dev host keys are pinned from the Development environment's HOSTS_KNOWN_HOSTS.
 
---lane runs the same round against the giga load lane (load-lane.md). It runs on the bench CP, where
-the lane's keys live: API http://78.232.61.154:3000 with /etc/giga/lane-user.key (operator migrate:
-/etc/giga/lane-admin.token), the lane CP's DB over /root/.ssh/lane_cp_ed25519 (its /root/lane-roll-q.sh,
-which lane-roll.sh installs), the hosts over
-/root/.ssh/lane_hosts_ed25519 with the bench CP's known_hosts. Hold the lane lock (lane-run) around it.
+--lane runs the same round against the configured isolated lane. It runs on the bench CP,
+where lane_target.py resolves its API, credential files and CP/host SSH identities from
+the root-owned benchmark target authority. lane-roll.sh installs /root/lane-roll-q.sh
+for read-only CP queries. Hold the lane lock (lane-run) around the entire round.
 """
 from __future__ import annotations
 
 import argparse
 import concurrent.futures as cf
+import importlib.util
 import json
 import os
+from pathlib import Path
 import subprocess
 import time
 import urllib.error
@@ -36,17 +37,24 @@ HOST_KEY = os.path.expanduser("~/.ssh/daytonah_ed25519")
 DB_CMD = "sudo sh -c '. /etc/platinum.env; psql \"$DATABASE_URL\" -At -F\"|\"'"
 KEY_FILE, ADMIN_FILE = "/etc/giga/dev.key", "/etc/giga/dev-admin.key"
 LOCAL_KEYS = False  # True: the key files are on this machine (the lane profile runs on the bench CP)
+LANE_HOSTS = None
 
 
 def use_lane():
     """Point every endpoint at the giga load lane. Called before anything connects."""
-    global API, DEV_CP, HOST_KEY, DB_CMD, KEY_FILE, ADMIN_FILE, LOCAL_KEYS
-    API = "http://78.232.61.154:3000"
-    DEV_CP = ["ssh", "-i", "/root/.ssh/lane_cp_ed25519", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-              "root@78.232.61.154"]
-    HOST_KEY = "/root/.ssh/lane_hosts_ed25519"
+    global API, DEV_CP, DB_CMD, KEY_FILE, ADMIN_FILE, LOCAL_KEYS, LANE_HOSTS
+    spec = importlib.util.spec_from_file_location("lane_target", Path(__file__).with_name("lane_target.py"))
+    if spec is None or spec.loader is None:
+        raise Fail("lane target resolver is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    target = module.resolve()
+    API = target["api"]
+    DEV_CP = ["ssh", "-i", target["cp"]["key"], "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+              "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes", target["cp"]["host"]]
+    LANE_HOSTS = {host["address"]: host for host in target["hosts"]}
     DB_CMD = "/root/lane-roll-q.sh"  # installed by lane-roll.sh: SQL on stdin, the DB URL never in argv
-    KEY_FILE, ADMIN_FILE = "/etc/giga/lane-user.key", "/etc/giga/lane-admin.token"
+    KEY_FILE, ADMIN_FILE = target["key_file"], target["admin_key_file"]
     LOCAL_KEYS = True
 
 
@@ -80,8 +88,10 @@ def db(sql):
 class Host:
     def __init__(self, hid, ip, kh):
         self.id, self.ip = hid, ip
-        self.ssh = (["ssh", "-i", HOST_KEY, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
-                    + (["-o", f"UserKnownHostsFile={kh}"] if kh else []) + [f"ubuntu@{ip}"])
+        target = LANE_HOSTS[ip] if LANE_HOSTS is not None else {"key": HOST_KEY, "host": f"ubuntu@{ip}"}
+        self.ssh = (["ssh", "-i", target["key"], "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+                    + (["-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes"] if LANE_HOSTS is not None else [])
+                    + (["-o", f"UserKnownHostsFile={kh}"] if kh else []) + [target["host"]])
 
     def run(self, cmd, timeout=120):
         return sh(self.ssh + [cmd], timeout=timeout)
@@ -301,7 +311,7 @@ def main():
     ap.add_argument("--ram-mb", type=int, default=1024)
     ap.add_argument("--disk-gb", type=int, default=10)
     ap.add_argument("--lane", action="store_true", help="the giga load lane instead of Dev (run on the bench CP)")
-    ap.add_argument("--hosts", help="comma-separated host IPs (default: every ready host)")
+    ap.add_argument("--hosts", help="comma-separated host IPs (default: all configured lane hosts, or every ready Dev host)")
     ap.add_argument("--out", default="ch_round.json")
     a = ap.parse_args()
     a.strays, a.mine = [], []
@@ -309,6 +319,13 @@ def main():
         use_lane()
     kh = None if a.lane else known_hosts()
     rows = db("SELECT id, public_ip FROM hosts WHERE state = 'ready' ORDER BY public_ip")
+    if LANE_HOSTS is not None:
+        expected = set(a.hosts.split(",")) if a.hosts else set(LANE_HOSTS)
+        if not expected or not expected <= set(LANE_HOSTS):
+            raise SystemExit("requested hosts are not in the configured lane")
+        rows = [row for row in rows if row[1] in expected]
+        if {row[1] for row in rows} != expected:
+            raise SystemExit("not every configured proof host is ready")
     hosts = [Host(r[0], r[1], kh) for r in rows if not a.hosts or r[1] in a.hosts.split(",")]
     read = (lambda f: open(f).read()) if LOCAL_KEYS else (lambda f: sh(BENCH + [f"cat {f}"]))
     key = read(KEY_FILE).strip()
