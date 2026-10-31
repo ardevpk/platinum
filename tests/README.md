@@ -531,6 +531,17 @@ preserve size/mtime, verify the local bytes and outgoing base, and reject a late
 update based on a falsely accepted relabel. These Linux component checks do not
 replace live volume entitlement, guest-mount or fleet evidence.
 
+Memory resume reconciles shared writable drive mounts before returning ready:
+the frozen device must include writes made through the volume API while the
+sandbox was stopped. An incomplete catch-up fails start rather than publishing a
+stale ready mount. Pull holds also drain the daemon's writeback probe; its guest
+`syncfs` descriptor must not cause a self-inflicted `EBUSY` during unmount.
+`host-volume-kernel` selects the `volumekernel` Go build tag in a private
+privileged Linux environment. It uses an actual tmpfs mount and kernel unmount,
+fails without mount capability, and verifies descriptor ownership and cleanup.
+The ordinary unprivileged suite does not claim this kernel proof. Neither tier
+replaces the source-bound live stop/start and two-writer merge checks.
+
 ### Full and incremental volume indexing
 
 `TestVolumeIndexPreservesFullAndDeltaContent` publishes real ext4 indexes through
