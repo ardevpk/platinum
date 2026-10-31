@@ -581,6 +581,11 @@ func (m *Mount) probeGuest() {
 		if !m.hasCap(ctx, g) || !m.guestHas(GuestSyncCap) {
 			return
 		}
+		m.probeMu.Lock()
+		defer m.probeMu.Unlock()
+		if m.held(time.Now()) || m.closed.Load() {
+			return
+		}
 		if err := gs.Sync(ctx, m.st.SandboxID, m.device.Serial); err != nil {
 			return // the commit's own sync and freeze still run
 		}

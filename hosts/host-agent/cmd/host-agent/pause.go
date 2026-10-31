@@ -2337,7 +2337,11 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire) (resumeIP 
 			log.Printf("[host-agent] sandbox %s: guest fs thawed after resume (snapshot was I/O-quiescent)", sandboxID)
 		}
 	}
-	volAfterRestore(sandboxID, snapDir)
+	if err := volAfterRestore(sandboxID, snapDir); err != nil {
+		stopVMKeepDisk(sandboxID)
+		volCloseAll(sandboxID, false)
+		return "", fmt.Errorf("resume: %w", err)
+	}
 	guestSyncClock(sandboxID)
 	// Off the critical path. This is a best-effort keepalive against the CH-v52
 	// post-restore virtio-net RX stall: it dials and launches immediately either

@@ -244,13 +244,16 @@ type Mount struct {
 	guestFlush atomic.Bool
 	// lastPause: how long the last commit freeze held the guest.
 	lastPause atomic.Int64
-	probing   atomic.Bool // a guest writeback probe is running (probeGuest)
-	awaiting  atomic.Bool // a follower waits for the oldest merge (awaitOldestJob)
-	commitCh  chan *commitWaiter
-	stopCh    chan struct{}
-	stopOnce  *sync.Once
-	loopDone  chan struct{}
-	closed    atomic.Bool
+	// A guest syncfs owns a mount descriptor. Holds drain that RPC too, so
+	// a pull cannot unmount underneath the daemon's own writeback probe.
+	probeMu  sync.Mutex
+	probing  atomic.Bool // a guest writeback probe is running (probeGuest)
+	awaiting atomic.Bool // a follower waits for the oldest merge (awaitOldestJob)
+	commitCh chan *commitWaiter
+	stopCh   chan struct{}
+	stopOnce *sync.Once
+	loopDone chan struct{}
+	closed   atomic.Bool
 	// reopened: a later Open took this closed generation over with a new
 	// Mount. This one's reports are stale from then on (an "unmounted" from
 	// its drain would park the live mount the reopen just reported), it is
@@ -1416,6 +1419,8 @@ func (m *Mount) Hold(d time.Duration) { m.HoldFor("", d) }
 // write). The hold counts from when that commit ends, so a commit slower than
 // the hold does not use it up. Renewing a live hold does not wait: an explicit
 // commit running under it would otherwise delay the renewer (and the release).
+// Guest writeback probes are drained too: syncfs pins the guest mount until
+// its RPC returns. probeGuest rechecks holds under probeMu before opening it.
 func (m *Mount) HoldFor(holder string, d time.Duration) {
 	m.holdMu.Lock()
 	if m.holdSeq == nil {
@@ -1450,6 +1455,8 @@ func (m *Mount) HoldFor(holder string, d time.Duration) {
 		m.commitMu.Lock()
 		m.commitMu.Unlock() //nolint:staticcheck // waits out the commit in flight
 	}
+	m.probeMu.Lock()
+	m.probeMu.Unlock() //nolint:staticcheck // waits out a guest writeback RPC
 	m.holdMu.Lock()
 	if m.holdSeq[holder] == seq {
 		m.setHoldLocked(holder, d)

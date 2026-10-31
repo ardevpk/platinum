@@ -1122,6 +1122,18 @@ func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.Comm
 		}
 		return volPullDone(ctx, sandboxID, mountID, mi, nmi, next, h, out, steps), nil
 	}
+	// Cadence probes run outside the host's mount-operation gate. Drain their
+	// guest syncfs descriptors, and prevent another probe or background commit
+	// from opening the mount until its device transition has finished.
+	holder := "pull:" + sandboxID
+	defer func() {
+		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = c.HoldAs(rctx, mountID, mi.Generation, holder, 0)
+	}()
+	if err := c.HoldAs(ctx, mountID, mi.Generation, holder, vold.MaxHold); err != nil {
+		return nil, fmt.Errorf("pull: hold writeback before unmount: %w", err)
+	}
 	if holders, err := g.Unmount(ctx, sandboxID, mi.Device.Serial, mi.MountPath); err != nil {
 		if len(holders) > 0 {
 			return nil, volBusy(holders)
@@ -1951,9 +1963,9 @@ func volEnsureMountedAfterRestore(sandboxID, snapDir string) error {
 	return nil
 }
 
-// volAfterRestore thaws what the pause froze. The guest's own watchdog may
-// have thawed it already; the verb is idempotent.
-func volAfterRestore(sandboxID, snapDir string) {
+// volAfterRestore thaws what the pause froze and reconciles shared drive
+// mounts before resume becomes ready. The guest's thaw is idempotent.
+func volAfterRestore(sandboxID, snapDir string) error {
 	// Node shares resume on their own (their sessions outlived the VM); a
 	// relay that gave up meanwhile is mounted again. Either way each is
 	// reported mounted (the start left its row pending).
@@ -1966,11 +1978,11 @@ func volAfterRestore(sandboxID, snapDir string) {
 	}
 	b, err := os.ReadFile(filepath.Join(snapDir, volMetaFile))
 	if err != nil {
-		return
+		return nil
 	}
 	var metas []volMeta
 	if json.Unmarshal(b, &metas) != nil {
-		return
+		return nil
 	}
 	for _, m := range metas {
 		if !m.ReadOnly || m.View {
@@ -1983,12 +1995,25 @@ func volAfterRestore(sandboxID, snapDir string) {
 		// Read-only mounts too: the start left every row pending.
 		volReport(sandboxID, m.Mount.MountID, vold.MountReport{State: "mounted", Generation: m.Mount.Generation,
 			MountedCommitID: m.Commit.CommitID, BaseCommitID: m.Mount.BaseCommitID, DeviceID: m.DeviceID, Serial: m.Serial})
+		if m.Mount.Drive && !m.ReadOnly && !m.Mount.Root && !m.Mount.Exclusive {
+			// The frozen device predates writes made through the API while
+			// stopped. Reporting it mounted alone only schedules a later sync,
+			// after running is visible; that is too late for the first read.
+			out, err := volSync(context.Background(), sandboxID, m.Mount.MountID)
+			if err != nil {
+				return fmt.Errorf("reconcile volume %s after resume: %w", m.Mount.MountID, err)
+			}
+			if id, ok := out["mountedCommitId"].(string); !ok || id == "" {
+				return fmt.Errorf("reconcile volume %s after resume: catch-up is incomplete", m.Mount.MountID)
+			}
+		}
 	}
 	// The memory image had to come back on the commit it was frozen at. Other
 	// mounts may have committed while the sandbox was stopped, and a merged
 	// final commit leaves the head past it, so each mount now pulls to head.
 	// Off the resume path; a mount with open files stays where it is.
 	go volPullAfterRestore(sandboxID, metas)
+	return nil
 }
 
 // volPullAfterResumeFn is the pull of a resumed mount (replaced in tests).
@@ -2000,10 +2025,9 @@ func volPullAfterRestore(sandboxID string, metas []volMeta) {
 		var out map[string]any
 		var err error
 		if m.Mount.Drive && !m.ReadOnly {
-			// A drive mount catches up through the control plane's
-			// volume.sync, in place. A pull would unmount it in the guest
-			// until its commit merged, and the guest's writes meanwhile
-			// would land in the bare directory on its root disk.
+			// Resume already caught this drive up in place. A pull would
+			// unmount it under the running guest and expose the bare rootfs
+			// directory to writes while its commit merged.
 			cancel()
 			continue
 		}
