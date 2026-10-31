@@ -1123,8 +1123,8 @@ func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.Comm
 		return volPullDone(ctx, sandboxID, mountID, mi, nmi, next, h, out, steps), nil
 	}
 	// Cadence probes run outside the host's mount-operation gate. Drain their
-	// guest syncfs descriptors, and prevent another probe or background commit
-	// from opening the mount until its device transition has finished.
+	// guest syncfs descriptors, and prevent another probe from opening the
+	// mount until the guest has unmounted it.
 	holder := "pull:" + sandboxID
 	defer func() {
 		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1141,6 +1141,13 @@ func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.Comm
 		return nil, err
 	}
 	steps.mark("unmount")
+	// An unmounted serial cannot be opened by a guest probe. Release before
+	// queuing the explicit commit: the queue respects holds too, and would
+	// otherwise wait for this pull's own lease to expire.
+	if err := c.HoldAs(ctx, mountID, mi.Generation, holder, 0); err != nil {
+		remount()
+		return nil, fmt.Errorf("pull: release writeback hold after unmount: %w", err)
+	}
 	if !mi.ReadOnly {
 		volReadopt(ctx, c, mountID, mi.Generation) // a drive sync's copies a stop cut short
 		res, err := c.Commit(ctx, mountID, mi.Generation, vold.CommitOpts{Reason: "pull", WaitMerge: true, Unmounted: true})
