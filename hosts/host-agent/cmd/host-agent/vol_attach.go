@@ -1126,7 +1126,11 @@ func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.Comm
 	// guest syncfs descriptors, and prevent another probe from opening the
 	// mount until the guest has unmounted it.
 	holder := "pull:" + sandboxID
+	released := false
 	defer func() {
+		if released {
+			return
+		}
 		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = c.HoldAs(rctx, mountID, mi.Generation, holder, 0)
@@ -1148,6 +1152,7 @@ func volPullOpts(ctx context.Context, sandboxID, mountID string, head *vold.Comm
 		remount()
 		return nil, fmt.Errorf("pull: release writeback hold after unmount: %w", err)
 	}
+	released = true
 	if !mi.ReadOnly {
 		volReadopt(ctx, c, mountID, mi.Generation) // a drive sync's copies a stop cut short
 		res, err := c.Commit(ctx, mountID, mi.Generation, vold.CommitOpts{Reason: "pull", WaitMerge: true, Unmounted: true})
