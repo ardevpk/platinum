@@ -539,7 +539,7 @@ stale ready mount. Pull holds also drain the daemon's writeback probe; its guest
 `host-volume-kernel` selects the `volumekernel` Go build tag in a private
 privileged Linux environment. It uses an actual tmpfs mount and kernel unmount,
 fails without mount capability, and verifies descriptor ownership and cleanup.
-The ordinary unprivileged suite does not claim this kernel proof. Neither tier
+The ordinary suite without that tag does not claim this kernel proof. Neither tier
 replaces the source-bound live stop/start and two-writer merge checks.
 
 ### Full and incremental volume indexing
