@@ -540,6 +540,8 @@ The pull releases that hold immediately after unmount, before queuing its
 explicit commit; otherwise the commit waits for its own hold's lease to expire.
 Guest probes resolve a mounted device serial and cannot reopen the unmounted
 filesystem.
+Replica fixtures also join commit loops and asynchronous base-snapshot writers
+before removing their temporary directories.
 `host-volume-kernel` selects the `volumekernel` Go build tag in a private
 privileged Linux environment. It uses an actual tmpfs mount and kernel unmount,
 fails without mount capability, and verifies descriptor ownership and cleanup.

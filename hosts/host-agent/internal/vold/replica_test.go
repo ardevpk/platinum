@@ -239,9 +239,12 @@ func (e *replicaEnv) daemon() *Daemon {
 	}
 	e.t.Cleanup(func() {
 		d.cancel()
-		// Cancellation is not a join: a commit may still be writing mount state.
+		// Join commit loops and their asynchronous base snapshots before
+		// the fixture's temporary directories are removed.
 		for _, m := range d.All() {
 			m.stopLoop()
+			m.closeFiles()
+			m.baseWG.Wait()
 		}
 	})
 	if _, err := d.Recover(context.Background()); err != nil {
