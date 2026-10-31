@@ -30,6 +30,14 @@ The create path with volume mounts is the clearest case:
 | CP part (created → acked) | ~0.12 s | ~0.45 s | ~0.6 s |
 | `[create-timing]` total p50 | 175 ms (n=599) | 967 ms for all mount creates (n=49) | |
 
+The CP's time inside the command's transaction, before a host can see the command, is wider than create. `host_commands.created_at` is `now()`, the transaction start, so `acked_at - created_at` is that transaction plus delivery. Prod, 2 h, 2026-10-31:
+
+| op | no mounts, p50 | with mounts, p50 / p90 |
+|---|---|---|
+| sandbox.create | 0.081 s (n=1,542) | 0.521 / 0.785 s (n=138) |
+| sandbox.start | 0.030 s (n=929) | 0.110 / 0.927 s (n=185) |
+| sandbox.stop | 0.033 s (n=931) | 0.063 / 1.291 s (n=232) |
+
 The top mount phases are `w_single_writer` 165 ms, `writes` 161, `reserve` 65, `p_mounts` 65, `pm_departing` 50, `schedule` 46, `w_mount_rows` 30, `pm_tplcaps` 27 and `pm_checks` 27. `assertSingleWriter` already sends everything before awaiting. At 165 ms it is the cold arithmetic: about 7 cold statements at about 2 round trips each.
 
 ## Options
