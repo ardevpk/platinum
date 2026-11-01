@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { attributeUniqueBytes, sweepCandidates, type Listed } from './gc';
 import { MapCache, MAX_RUN_AGE_MS, reapDeadSpills, sweepSharded, trashAction, SweepAbort, type SweepIO, type SweepProgress, type SweepRoot, type SweepVolume } from './sweep';
-import type { ObjKind } from './s3';
+import { listObjects, type ObjKind, type VolS3 } from './s3';
 
 const H = 3_600_000;
 const NOW = Date.UTC(2026, 8, 24, 12, 0, 0);
@@ -231,7 +231,7 @@ describe('sharded sweep equals the whole-org sweep', () => {
         const got = clone(base);
         const out = await sweepSharded(fakeIO(got, { p: null }), { now: NOW, trashMs: TRASH_MS, shards: l.shards, shardsPerPass: l.perPass, mapCacheShas: l.cache, parallel: 4 });
         expect(keys(got)).toEqual(keys(want));
-        const { bill, complete, resumed, now, peakLive, peakMapCache, peakReachBytes, mapReads, recipeReads, rootReads, reachHits, ...counters } = out;
+        const { bill, complete, resumed, now, peakLive, peakMapCache, peakReachBytes, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs, ...counters } = out;
         expect(counters).toEqual(ref.res);
         expect(complete).toBe(true);
         expect(new Map([...bill!].filter(([, b]) => b > 0))).toEqual(ref.bill);
@@ -401,6 +401,16 @@ describe('fail closed, resume', () => {
     expect(keys(got)).toEqual(keys(want));
     expect(new Map([...out.bill!].filter(([, b]) => b > 0))).toEqual(ref.bill);
     expect(out.quarantined).toBe(ref.res.quarantined);
+  });
+
+  test('a listing truncated without a token aborts the sweep and deletes nothing', async () => {
+    const base = world(5, 6, 10);
+    const got = clone(base);
+    const io = fakeIO(got, { p: null });
+    const s3 = { cfg: {} as any, client: { list: async () => ({ contents: [], isTruncated: true }) } } as VolS3;
+    io.listObjects = (_kind, shard) => listObjects(s3, `o/${shard}`);
+    await expect(sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, shardsPerPass: 4, mapCacheShas: 0, parallel: 1 })).rejects.toThrow('no continuation token');
+    expect(keys(got)).toEqual(keys(base));
   });
 
   test('a missing map of a live volume aborts before any shard deletes', async () => {

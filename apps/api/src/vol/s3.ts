@@ -126,7 +126,8 @@ export async function deleteObject(s3: VolS3, key: string): Promise<void> {
   await withS3Retry(() => s3.client.delete(key));
 }
 
-export type ListedObject = { key: string; size: number; mtimeMs: number };
+/** etag: as the store lists it, quotes removed; absent when it lists none. */
+export type ListedObject = { key: string; size: number; mtimeMs: number; etag?: string };
 /** Every object under `prefix`, page by page. A page error throws; callers fail closed. */
 export async function* listObjects(s3: VolS3, prefix: string): AsyncGenerator<ListedObject> {
   let token: string | undefined;
@@ -134,9 +135,15 @@ export async function* listObjects(s3: VolS3, prefix: string): AsyncGenerator<Li
     const page: any = await withS3Retry(() => s3.client.list({ prefix, maxKeys: 1000, continuationToken: token }));
     for (const obj of page?.contents ?? []) {
       const lm = obj.lastModified ? new Date(obj.lastModified).getTime() : NaN;
-      yield { key: String(obj.key), size: typeof obj.size === 'number' ? obj.size : 0, mtimeMs: lm };
+      const etag = typeof obj.eTag === 'string' && obj.eTag ? obj.eTag.replace(/^"|"$/g, '') : undefined;
+      yield { key: String(obj.key), size: typeof obj.size === 'number' ? obj.size : 0, mtimeMs: lm, ...(etag ? { etag } : {}) };
     }
-    token = page?.isTruncated ? page?.nextContinuationToken : undefined;
+    // A truncated page with no token would end the listing early. Callers treat
+    // a listing as complete (a sweep's live set, its candidates), so fail closed.
+    if (page?.isTruncated && !page?.nextContinuationToken) {
+      throw new Error(`s3 list under "${prefix}" is truncated but returned no continuation token; refusing a partial listing`);
+    }
+    token = page?.isTruncated ? page.nextContinuationToken : undefined;
   } while (token);
 }
 
