@@ -313,7 +313,9 @@ type Mount struct {
 
 	ra   readahead
 	meta metaState
-	wb   mountWB
+	// trace: the boot trace this mount records (boottrace.go).
+	trace bootTrace
+	wb    mountWB
 
 	// fdur: the dirty-since-flush set, made by the first flush under the
 	// node or peer level (flushdur.go). nil under commit.
@@ -646,13 +648,31 @@ func (m *Mount) readAt(ctx context.Context, p []byte, off int64) error {
 // "r/" (volimg.DemandLanePrefix): the store keeps slots for it that hedges,
 // commits and a lowered share cannot take.
 func (m *Mount) readBase(ctx context.Context, sha Sha, blk int64, p []byte, off int64) error {
+	return m.readBaseOf(ctx, sha, blk, p, off, true)
+}
+
+// readBaseOf is readBase; traced says the read is the guest's, which the
+// boot trace records (a commit's own reads of its image are not).
+func (m *Mount) readBaseOf(ctx context.Context, sha Sha, blk int64, p []byte, off int64, traced bool) error {
 	miss, err := m.d.readBlockAt(m.d.format(m.d.lane(ctx, "r/"+m.key()), m.st.Policy.Format), m.org(), m.ls.Load().base, blk, sha, p, off, m.st.Policy.L2, m.st.Policy.Format)
 	if miss {
 		m.coldReads.Add(1)
 		m.noteMetaMiss(blk)
 	}
+	if traced {
+		m.noteTrace(blk)
+	}
 	m.noteBaseRead(blk)
 	return err
+}
+
+// commitReader reads the mount's image for the host's own work (a commit's
+// index, chunks and journal replay, a durable flush's copies): as the guest's
+// reads do, but outside the boot trace.
+type commitReader struct{ m *Mount }
+
+func (r commitReader) readBase(ctx context.Context, sha Sha, blk int64, p []byte, off int64) error {
+	return r.m.readBaseOf(ctx, sha, blk, p, off, false)
 }
 
 func (m *Mount) stripe(blk int64) *sync.Mutex { return &m.stripes[blk%int64(len(m.stripes))] }

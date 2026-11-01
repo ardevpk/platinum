@@ -46,7 +46,7 @@ func (m *Mount) writeChunked(ctx context.Context, e *epoch, base, next *ImageMap
 	return m.d.cfg.Chunks.WriteChunked(m.d.format(ctx, format), ChunkedReq{
 		Whole: whole,
 		Org:   m.org(), VolumeID: m.st.VolumeID, CommitID: e.commitID,
-		Image:  view{ls: pin, br: m},
+		Image:  view{ls: pin, br: commitReader{m}},
 		Dirty:  func(u int64) bool { return e.bm.state(u) != unitNone || e.replay.Has(u) },
 		Blocks: blocks, Base: bases, Files: files,
 		Known: j.known, OnStored: j.add, Prefetch: prefetch,

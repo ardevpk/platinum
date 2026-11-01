@@ -34,7 +34,7 @@ import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './c
 import { mountKey, notifyVol, subimageKey } from './events';
 import { departingWaits, driveSubimageFallbacks, markHostMountsLost } from './mounts';
 import { optionalMountStats } from './optionalMounts';
-import { deleteVolume, emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES, recordSweep } from './service';
+import { BOOT_TRACE_FILE, deleteVolume, emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES, recordSweep } from './service';
 import { eachLimit, sweepSharded, SweepAbort, REACH_PART_BYTES, trashAction, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
 import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
 import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFastAck } from './fastack';
@@ -501,7 +501,7 @@ async function purgeExpired(before: number, skipVolumes: ReadonlySet<string> = n
     await eachLimit(todo, 16, async (r) => {
       const dir = commitDir(s3.cfg, r.org_id, r.volume_id, r.id);
       try {
-        await Promise.all(['commit.json', 'index.bin', 'image.json'].map((f) => deleteObject(s3, `${dir}${f}`)));
+        await Promise.all(['commit.json', 'index.bin', 'image.json', BOOT_TRACE_FILE].map((f) => deleteObject(s3, `${dir}${f}`)));
         await db.update(volumeCommits).set({ purgedAt: new Date(), expiredAt: sql`COALESCE(${volumeCommits.expiredAt}, now())` }).where(eq(volumeCommits.id, r.id));
         n++;
       } catch (e: any) {

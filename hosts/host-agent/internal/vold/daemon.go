@@ -575,6 +575,9 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 		}
 	}
 	m.startLoop()
+	if serr != nil && traceable(spec) {
+		m.startBootTrace()
+	}
 	if d.packed(spec.Policy.Format) {
 		go d.warmLocators(m.org(), m.ls.Load().base)
 	}
