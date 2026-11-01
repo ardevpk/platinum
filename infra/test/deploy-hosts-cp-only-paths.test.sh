@@ -45,6 +45,10 @@ fi
 
 # And the things that obviously must roll. grep -F: "hosts/**" is a glob, and
 # as a regex the ** is a repetition operator that makes grep error out.
+# A here-string, not `printf | grep -q`: grep -q exits at its first match, and
+# a printf still writing gets EPIPE, which pipefail turns into a FAIL for a path
+# that IS there. Prod deploy 41343922935 (2026-11-01) went red on exactly that:
+# "printf: write error: Broken pipe", then "apps/edge/** dropped".
 for keep in 'hosts/**' 'apps/edge/**' 'infra/build-host-binaries.sh'; do
   grep -qF "$keep" <<<"$PATHS" \
     && pass "still rolls on ${keep}" \
