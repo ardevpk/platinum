@@ -393,6 +393,12 @@ type CommitReq struct {
 	// another mount's change brought in, and merging each of those (one per
 	// receiver per change) is merge work that changes nothing.
 	ForeignOnly bool `json:"foreignOnly,omitempty"`
+	// Unchanged: the commit's file index is its base's (IndexResult.Unchanged),
+	// so a merge of it would change nothing on head. The image still moved
+	// (the mount and unmount rewrite ext4's own metadata), so the commit is
+	// recorded and becomes the mount's base, but a side commit is recorded
+	// with its job already done instead of queueing a merge.
+	Unchanged bool `json:"unchanged,omitempty"`
 	// IndexPending (Policy.AsyncIndex): IndexSha is empty and the file index
 	// follows (IndexCP.CommitIndexed). The control plane takes such a commit
 	// only as a fast-forward of a single-writer mount; anything else is
@@ -650,6 +656,16 @@ type IndexResult struct {
 	// moving with its children. Nothing in it is this mount's own, so there
 	// is nothing for a merge to fold in (see CommitReq.ForeignOnly).
 	ForeignOnly bool
+	// Unchanged: the delta against the base index is empty and no placed
+	// copy went missing. Every path is as the base's index has it, so a merge
+	// (which works from the index alone) has nothing to fold in; what moved
+	// is typically filesystem metadata (the superblock, the journal, group
+	// descriptors a mount or unmount rewrites). The index sees a write only
+	// through the inode (mtime, ctime, size, extents): an in-place write of
+	// the same size whose timestamp never reached the disk (lazytime, or the
+	// guest gone before jbd2 committed it) looks unchanged here, as it does
+	// to the merge.
+	Unchanged bool
 	// Removed are the placed copies (IndexReq.Adopt with PlacedAt) the
 	// image no longer holds and the delta does not decide: see RemovedCopy.
 	// Their paths are in Adopted too.
