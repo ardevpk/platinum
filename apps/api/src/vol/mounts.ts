@@ -314,9 +314,10 @@ export async function ensureSubimage(
     if (opts.reuseFailureS && existing[0]?.status === 'failed' && existing[0].recent === true) {
       throw deriveFailed(existing[0].error_message);
     }
+    const from = await subimageReuseSource(tx, vol.id, commit, subPath);
     const id = await enqueueHostCommand({
       hostId: gw.id, sandboxId: null, op: 'volume.gateway.subimage',
-      payload: { volumeId: vol.id, orgId: vol.orgId, commit: refOf(commit), subPath, maxBytes: subPathMaxBytes(vol) },
+      payload: { volumeId: vol.id, orgId: vol.orgId, commit: refOf(commit), subPath, maxBytes: subPathMaxBytes(vol), ...(from ? { from } : {}) },
     }, tx);
     return { cmdId: id, enqueued: true };
   });
@@ -356,6 +357,44 @@ const subPathTooLargeExtra = (r: any, cap: number, subPath: string) => {
 const subimageTooLarge = (cmd: any, cap: number): boolean =>
   cmd?.status === 'failed' && cmd.result?.code === 'sub_path_too_large'
   && Number(cmd.max_bytes) === cap;
+
+/** How recently a derived image must have been used to be offered for reuse. */
+const SUBIMAGE_REUSE_MAX_IDLE = sql`interval '1 day'`;
+
+/**
+ * The derived image of `subPath` the gateway may reuse for `commit`: the
+ * newest one at an earlier, still retained head commit that was used within
+ * the day. When nothing under the folder changed since, the gateway copies
+ * its two root objects instead of building (volgw reuseSub), and otherwise
+ * builds as before. Marked used here, in the enqueue's transaction: its row
+ * roots the blocks the copy names until the new row is recorded, and
+ * dropIdleSubimages only takes rows idle for the whole retention window.
+ */
+export async function subimageReuseSource(tx: Tx, volumeId: string, commit: CommitRecord, subPath: string): Promise<{
+  commit: CommitRef; sub: { imageSha: string; indexSha: string; sizeBytes: number; contentBytes: number };
+} | null> {
+  if (commit.seq == null || commit.indexSha == null) return null;
+  const [row] = await tx.execute(sql`
+    SELECT si.commit_id, si.image_sha, si.index_sha, si.size_bytes, si.content_bytes,
+           c.image_sha AS c_image_sha, c.index_sha AS c_index_sha, c.size_bytes AS c_size_bytes
+      FROM volume_subimages si JOIN volume_commits c ON c.id = si.commit_id
+     WHERE si.volume_id = ${volumeId} AND si.sub_path = ${subPath}
+       AND si.last_used_at > now() - ${SUBIMAGE_REUSE_MAX_IDLE} AND si.content_bytes > 0
+       AND c.volume_id = ${volumeId} AND c.on_head AND c.seq < ${commit.seq}
+       AND c.expired_at IS NULL AND c.purged_at IS NULL AND c.index_sha IS NOT NULL
+     ORDER BY c.seq DESC LIMIT 1
+  `) as Array<{ commit_id: string; image_sha: string; index_sha: string; size_bytes: number | string; content_bytes: number | string;
+    c_image_sha: string; c_index_sha: string; c_size_bytes: number | string }>;
+  if (!row) return null;
+  await tx.update(volumeSubimages).set({ lastUsedAt: new Date() }).where(and(
+    eq(volumeSubimages.volumeId, volumeId), eq(volumeSubimages.commitId, row.commit_id), eq(volumeSubimages.subPath, subPath),
+  ));
+  return {
+    commit: refOf({ id: row.commit_id, imageSha: row.c_image_sha, indexSha: row.c_index_sha, sizeBytes: Number(row.c_size_bytes) }),
+    sub: { imageSha: row.image_sha, indexSha: row.index_sha, sizeBytes: Number(row.size_bytes), contentBytes: Number(row.content_bytes) },
+  };
+}
+
 
 /**
  * Resolve every spec to a volume and an image, before any capacity is booked.
