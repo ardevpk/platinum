@@ -360,6 +360,10 @@ if [ -n "$STEPS" ] && grep -q '^PASS' "$D/status"; then
   log "steps (same lane hold): $STEPS"
   /bin/bash "$STEPS" || log "steps exit $?"
 fi
+# The build inputs are spent: ~660 MB a roll (the repo tarball and its extracted tree). On
+# 2026-11-02 eight rolls left 5.3 GB of them and filled the bench CP's 36 GB disk, which
+# failed every scp to it (a gate, and any other lane user). status, logs, ch_round.json stay.
+rm -rf "$T" "$D/tree.tar"
 REMOTE
 chmod +x "$B/remote.sh"
 if [ "$PREPARE" = 1 ]; then
