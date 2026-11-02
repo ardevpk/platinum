@@ -5,7 +5,9 @@
 
 <run-dir> holds what preprod-gate.sh collected for one candidate:
   meta.json      candidate/reference SHAs, timestamps, lane-roll status line, CH hash
-  giga.jsonl     giga correctness results on the lane (lane-roll --proof)
+  giga.jsonl     giga correctness, light tier, on the lane (lane-roll --proof)
+  giga-full.jsonl giga correctness, heavy + destructive tiers (absent with --quick)
+  parity.json    lane vs prod boot-path settings, informational
   ch_round.json  CH resume round (lane-roll --proof), optional
   perf.json      lane-perf.py output
   prod.json      the same probe against prod, optional (context, never gating)
@@ -30,20 +32,39 @@ def load(path, default=None):
         return default
 
 
-def load_giga(path):
-    out = {}
-    try:
-        for line in open(path):
-            try:
-                r = json.loads(line)
-            except ValueError:
-                continue
-            if "check" in r:
-                out[r["check"]] = {"status": r.get("status"), "category": r.get("category"),
-                                   "detail": str(r.get("detail") or r.get("reason") or r.get("error") or "")[:240]}
-    except OSError:
-        pass
-    return out
+GIGA_FILES = ("giga.jsonl", "giga-full.jsonl")
+TIERS = ("light", "heavy", "destructive")
+
+
+def load_giga(d):
+    """Every giga result in a run dir: the roll's light run, then the heavy + destructive run.
+    Returns (results, planned, versions): each check's result, every check a run header planned,
+    and (file, version) for each run header, so a run that saw another commit is caught."""
+    out, planned, versions = {}, set(), []
+    for name in GIGA_FILES:
+        try:
+            f = open(os.path.join(d, name))
+        except OSError:
+            continue
+        with f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if r.get("header"):
+                    planned.update(r.get("checks") or [])
+                    versions.append((name, str(r.get("sha") or "")))
+                elif "check" in r:
+                    out[r["check"]] = {"status": r.get("status"), "category": r.get("category"), "cost": r.get("cost"),
+                                       "detail": str(r.get("detail") or r.get("reason") or r.get("error") or "")[:240]}
+    return out, planned, versions
+
+
+def same_commit(seen, sha):
+    """'git:<12+ hex>' names the candidate when it is a prefix of the candidate's full SHA."""
+    v = (seen or "").removeprefix("git:")
+    return len(v) >= 12 and bool(sha) and sha.startswith(v)
 
 
 def load_known(path):
@@ -86,13 +107,16 @@ def judge(cand, ref, key):
 
 def build(run, refdir, knownpath):
     meta = load(os.path.join(run, "meta.json"), {})
-    giga = load_giga(os.path.join(run, "giga.jsonl"))
+    giga, planned, versions = load_giga(run)
     perf = load(os.path.join(run, "perf.json"))
     prod = load(os.path.join(run, "prod.json"))
     chr_ = load(os.path.join(run, "ch_round.json"))
+    parity = load(os.path.join(run, "parity.json"), []) or []
+    if perf or prod:
+        parity = parity + [{"key": "probe template", "lane": (perf or {}).get("template", "?"), "prod": (prod or {}).get("template", "?")}]
     known = load_known(knownpath) if knownpath else {}
     ref_meta = load(os.path.join(refdir, "meta.json"), {}) if refdir else {}
-    ref_giga = load_giga(os.path.join(refdir, "giga.jsonl")) if refdir else {}
+    ref_giga = load_giga(refdir)[0] if refdir else {}
     ref_perf = load(os.path.join(refdir, "perf.json")) if refdir else None
 
     counts = {}
@@ -102,6 +126,18 @@ def build(run, refdir, knownpath):
     new_fail = [k for k in fails if k not in known and (not ref_giga or ref_giga.get(k, {}).get("status") not in ("fail", "error"))]
     known_fail = [k for k in fails if k in known or (ref_giga and ref_giga.get(k, {}).get("status") in ("fail", "error"))]
     fixed = sorted(k for k, v in ref_giga.items() if v["status"] in ("fail", "error") and giga.get(k, {}).get("status") == "pass")
+    # A check the gate planned but never ran (a run that died, a sandbox budget skip) is a hole, not a pass.
+    budget = {k for k, v in giga.items() if v["status"] == "skip" and v["detail"].startswith("run budget")}
+    not_run = sorted((planned - set(giga)) | budget)
+    skipped = counts.get("skip", 0) - len(budget)
+    tiers = {}
+    for v in giga.values():
+        s = "pass" if v["status"] == "pass" else "skip" if v["status"] == "skip" else "fail"
+        tier = tiers.setdefault(v["cost"] or "other", {"checks": 0, "pass": 0, "fail": 0, "skip": 0})
+        tier["checks"] += 1; tier[s] += 1
+    suite = meta.get("suite", "full")
+    full_ran = any(n == "giga-full.jsonl" for n, _ in versions)
+    full_missing = suite == "full" and not full_ran
 
     rows = []
     for key in LIMITS:
@@ -113,12 +149,19 @@ def build(run, refdir, knownpath):
     roll_ok = roll.startswith("PASS")
     ch_ok = (chr_ or {}).get("ok", roll_ok and "ch_round: PASS" in roll) if chr_ is not None else ("ch_round: PASS" in roll)
     perf_errors = (perf or {}).get("errors", [])
+    # Every measurement must have seen the candidate: the lane is shared, and the lock is released between steps.
+    seen = versions + ([("perf.json", str((perf.get("version") or {}).get("sourceVersion") or ""))] if perf else [])
+    moved = [f"{n} saw {v or 'no version'}" for n, v in seen if not same_commit(v, meta.get("sha", ""))]
 
     gates = [
-        {"name": "Release", "ok": roll_ok and ch_ok,
-         "line": "Rolled, version proven on CP and hosts, CH resume round clean" if roll_ok and ch_ok else (roll or "no lane-roll status")},
-        {"name": "Tests", "ok": not new_fail,
-         "line": f"{counts.get('pass', 0)} pass, {len(fails)} fail ({len(new_fail)} new), {counts.get('skip', 0)} skipped"},
+        {"name": "Release", "ok": roll_ok and ch_ok and not moved,
+         "line": ("Lane moved off the candidate: " + "; ".join(moved)) if roll_ok and ch_ok and moved else
+                 "Rolled, version proven on CP, hosts and every measurement, CH resume round clean" if roll_ok and ch_ok else
+                 (roll or "no lane-roll status")},
+        {"name": "Tests", "ok": not new_fail and not not_run and not full_missing,
+         "line": (f"Heavy + destructive tiers did not run (exit {meta.get('full_rc', '?')}). " if full_missing else "")
+                 + f"{counts.get('pass', 0)} pass, {len(fails)} fail ({len(new_fail)} new), {len(not_run)} not run, {skipped} skipped"
+                 + ("" if suite == "full" else " · quick: light tier only")},
         {"name": "Latency", "ok": not regressed and not perf_errors,
          "line": ("No regression against the reference" if ref_perf else "No reference yet: measured, not compared")
                  if not regressed and not perf_errors else
@@ -132,10 +175,11 @@ def build(run, refdir, knownpath):
         verdict = "PASS"
     return {
         "verdict": verdict, "generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "meta": meta, "ref_meta": ref_meta, "gates": gates, "counts": counts,
+        "meta": meta, "ref_meta": ref_meta, "gates": gates, "counts": counts, "suite": suite,
+        "tiers": tiers, "not_run": not_run, "skipped": skipped, "lane_versions": seen,
         "fails": {k: giga[k]["detail"] for k in fails}, "new_fail": new_fail, "known_fail": known_fail,
         "known_reason": {k: known.get(k, "failed on the reference too") for k in known_fail}, "fixed": fixed,
-        "latency": rows, "perf": perf, "ref_perf": ref_perf, "prod": prod, "ch_round": chr_, "perf_errors": perf_errors,
+        "latency": rows, "parity": parity, "parity_diffs": sum(1 for p in parity if p["lane"] != p["prod"]), "perf": perf, "ref_perf": ref_perf, "prod": prod, "ch_round": chr_, "perf_errors": perf_errors,
     }
 
 
@@ -252,7 +296,8 @@ tr:last-child td{border-bottom:0}
 .st{font:600 12px/1 var(--f-body); padding:4px 8px; border-radius:5px}
 .st-steady{color:var(--muted); background:transparent; border:1px solid var(--line)}
 .st-improved{color:var(--pass); background:var(--pass-bg)} .st-regressed{color:var(--fail); background:var(--fail-bg)}
-.st-na{color:var(--muted)}
+.st-na{color:var(--muted)} .st-differs{color:var(--warn); background:var(--warn-bg)}
+td.mono{white-space:normal; overflow-wrap:anywhere; text-align:left}
 .list{display:grid; gap:8px; margin:0; padding:0; list-style:none}
 .list li{display:grid; gap:2px; padding:10px 12px; border-radius:8px; background:var(--bg); min-width:0}
 .list .name{font-family:var(--f-mono); font-size:13px; overflow-wrap:anywhere}
@@ -285,12 +330,21 @@ def render(m):
     new = "".join(f'<li><span class="name">{E(k)}</span><span class="why">{E(m["fails"].get(k, ""))}</span></li>' for k in m["new_fail"])
     known = "".join(f'<li><span class="name">{E(k)}</span><span class="why">{E(m["known_reason"].get(k, ""))}</span></li>' for k in m["known_fail"])
     fixed = "".join(f'<li><span class="name">{E(k)}</span></li>' for k in m["fixed"])
+    notrun = "".join(f'<li><span class="name">{E(k)}</span></li>' for k in m.get("not_run", []))
+    order = [t for t in TIERS if t in m.get("tiers", {})] + [t for t in m.get("tiers", {}) if t not in TIERS]
+    tier_rows = "".join(
+        f'<tr><td>{E(t.capitalize())}</td><td>{v["checks"]}</td><td>{v["pass"]}</td>'
+        f'<td>{v["fail"]}</td><td>{v["skip"]}</td></tr>' for t in order for v in [m["tiers"][t]])
     perf = m["perf"] or {}
     boot = perf.get("boot", {})
     boot_line = ", ".join(f"{k} {v:,} ms" for k, v in sorted(boot.items())) or "—"
     chr_ = m["ch_round"]
     ch_line = "—" if chr_ is None else E(json.dumps({k: chr_[k] for k in list(chr_)[:6]}))[:400]
     errs = "".join(f"<li><span class='why'>{E(e)}</span></li>" for e in m["perf_errors"])
+    par_rows = "".join(
+        f'<tr><td class="mono">{E(p["key"])}</td><td class="mono">{E(p["lane"])}</td><td class="mono">{E(p["prod"])}</td>'
+        f'<td><span class="st {"st-steady" if p["lane"] == p["prod"] else "st-differs"}">{"same" if p["lane"] == p["prod"] else "differs"}</span></td></tr>'
+        for p in m.get("parity", []))
     started, finished = meta.get("started", ""), meta.get("finished", "")
     return f"""<title>Pre-prod Gate</title>
 <meta name="claude:viewport-fit-sides" content="cover">
@@ -313,7 +367,7 @@ def render(m):
     <h2>Where the time goes</h2>
     <div class="card wfs">{waterfall(perf, "create")}{waterfall(perf, "start")}</div>
     <div class="card tablewrap"><table>
-      <thead><tr><th>Step (p50)</th><th>Candidate</th><th>Reference</th><th>Change</th><th>Prod now</th><th>State</th></tr></thead>
+      <thead><tr><th>Step (p50)</th><th>Candidate</th><th>Reference</th><th>Change</th><th>Prod now ({E((m["prod"] or {}).get("template", "?"))})</th><th>State</th></tr></thead>
       <tbody>{lat_rows}</tbody></table></div>
     <p class="empty">{perf.get("client", {}).get("create", {}).get("n", 0)} create → stop → resume cycles of a {E(str(perf.get("shape", "?")))} {E(perf.get("template", "?"))} sandbox, kept-alive connection. A step counts as regressed only past both its ratio and its absolute margin. Host boot phases: {E(boot_line)}.</p>
     {"<ul class='list new'>" + errs + "</ul>" if errs else ""}
@@ -325,18 +379,30 @@ def render(m):
       <div class="count"><b>{len(m["fails"])}</b><span>fail</span></div>
       <div class="count"><b>{len(m["new_fail"])}</b><span>new failures</span></div>
       <div class="count"><b>{len(m["fixed"])}</b><span>fixed since reference</span></div>
-      <div class="count"><b>{counts.get("skip", 0)}</b><span>skipped</span></div>
+      <div class="count"><b>{len(m.get("not_run", []))}</b><span>not run</span></div>
+      <div class="count"><b>{m.get("skipped", counts.get("skip", 0))}</b><span>skipped by the check</span></div>
     </div>
+    <div class="card tablewrap"><table>
+      <thead><tr><th>Tier</th><th>Checks</th><th>Pass</th><th>Fail</th><th>Skipped</th></tr></thead>
+      <tbody>{tier_rows}</tbody></table></div>
+    {"<div class='card'><h2>Not run</h2><ul class='list new'>" + notrun + "</ul></div>" if notrun else ""}
     <div class="card"><h2>New failures</h2>{"<ul class='list new'>" + new + "</ul>" if new else "<p class='empty'>None. Every failing check is known or failed on the reference too.</p>"}</div>
     <div class="card"><h2>Known failures</h2>{"<ul class='list'>" + known + "</ul>" if known else "<p class='empty'>None.</p>"}</div>
     {"<div class='card'><h2>Fixed since the reference</h2><ul class='list'>" + fixed + "</ul></div>" if fixed else ""}
+  </section>
+  <section>
+    <h2>Prod parity</h2>
+    <p class="empty">{m.get("parity_diffs", 0)} boot-path setting(s) differ between the lane and prod. Lane latency is compared with the lane's own reference; where a setting differs, the lane cannot catch a regression in that path, and its absolute times are not prod's.</p>
+    <div class="card tablewrap"><table>
+      <thead><tr><th>Setting</th><th>Lane</th><th>Prod</th><th>State</th></tr></thead>
+      <tbody>{par_rows}</tbody></table></div>
   </section>
   <section>
     <h2>Release proof</h2>
     <div class="card"><dl class="kv">
       <dt>Candidate</dt><dd class="mono">{E(meta.get("sha", "?"))}</dd>
       <dt>Lane roll</dt><dd>{E(meta.get("roll_status", "—"))}</dd>
-      <dt>Lane serves</dt><dd class="mono">{E(str(perf.get("version", {}).get("sourceVersion", "?")))}</dd>
+      <dt>Each step saw</dt><dd class="mono">{E(" · ".join(f"{n} {v}" for n, v in m.get("lane_versions", [])) or "—")}</dd>
       <dt>CH resume round</dt><dd class="mono">{ch_line}</dd>
       <dt>Source</dt><dd>{E(meta.get("source", ""))}</dd>
     </dl></div>

@@ -8,7 +8,12 @@ compare all of it with the last release that passed. One command, one verdict, o
 research_notes/autoeng-loop/preprod/preprod-gate.sh                 # the staging head, i.e. what promote-prod would ship
 research_notes/autoeng-loop/preprod/preprod-gate.sh <sha>           # any commit
 research_notes/autoeng-loop/preprod/preprod-gate.sh <sha> --no-roll # the lane already runs it: re-measure only
+research_notes/autoeng-loop/preprod/preprod-gate.sh <sha> --quick   # light tier only (~10 min); never a full PASS
 ```
+
+A full run takes about 35 minutes: roll and light tier ~8, latency ~2, heavy ~15, destructive ~10.
+`GIGA_DIR=/path/on/bench` runs the checks from a staged giga instead of `/opt/giga` (what `giga-sync.sh`
+deploys from `bench/main`), e.g. to prove a check fix before it merges.
 
 Exit 0 **PASS**, 1 **FAIL**, 3 **REVIEW** (no reference to compare with yet), 2 environment (prod CH hash
 unreadable, lane on the wrong commit with `--no-roll`).
@@ -18,15 +23,26 @@ unreadable, lane on the wrong commit with `--no-roll`).
 | Step | Tool | Proof |
 |---|---|---|
 | Release | `lane-roll.sh <sha> --proof` | host binaries built at `<sha>` as prod builds them; prod's Cloud Hypervisor (hash read off a prod host, passed as `CH_WANT`); lane CP migrated, restarted, serving `git:<sha12>`; every lane host rolled, health-gated, reporting `git:<sha12>`; prod's capacity/limits config mirrored |
-| Tests | giga correctness, light (`--proof`) | every light correctness check against the lane; a failure is **new** unless it is in `known-failures.txt` or failed on the reference too |
+| Tests, light | giga correctness, light (`--proof`) | the 142 light correctness checks against the lane |
+| Tests, heavy + destructive | `giga.py run --target lane --cost heavy` (parallel 2), then `--cost destructive` (alone) | the other 72: archive and backup round trips, remote resume after a published snapshot and an eviction, disk-only cold start, capacity returning after create/delete. Runs after the latency probe so a forced eviction never touches the numbers |
 | Stability | `ch_round.py --lane` (`--proof`) | 3 local and 2 remote resumes per host, no SIGSYS |
 | Latency | `lane-perf.py` | N create, stop, resume cycles on one kept-alive connection, joined to the lane CP's `[create-timing]`/`[start-timing]` phases, the host command queue (created, picked, finished) and the host-agent boot phases (`waitGuestReady`, `startVM`, `cloneRootfs`, `setupTAP`) |
 
 The same probe runs against prod as a **Prod now** column: context, never gating.
 
+A failure is **new** unless it is in `known-failures.txt` or failed on the reference too. A check a run
+header planned but no result reports (a run that died, a `run budget` skip) is **not run** and fails the
+Tests gate: a hole is never a pass. The lane lock is released between steps, so every giga header and the
+latency probe must have seen `git:<sha12>`; if any saw another commit the Release gate fails.
+
+**Prod parity** (informational): the guest kernel hash and every `PT_GUEST_*` / `PT_TEMPLATE_COMPACTION`
+setting, read off one prod host and one lane host, plus each side's probe template. Where they differ the
+lane cannot catch a regression in that path, and its absolute times are not prod's.
+
 ## Verdict
 
-- **FAIL** when the roll or its proof fails, a correctness check newly fails, or a latency step regresses
+- **FAIL** when the roll or its proof fails, the lane moved off the candidate, a correctness check newly
+  fails or did not run, or a latency step regresses
   against the reference past *both* its ratio and its absolute margin (`LIMITS` in `report.py`; for example a
   client resume p50 over +15% and over +40 ms). Both margins keep a noisy fast step from failing a release.
 - **REVIEW** when there is no reference yet. Triage the failures (add genuine lane-only ones to
@@ -35,8 +51,9 @@ The same probe runs against prod as a **Prod now** column: context, never gating
 
 ## Where things land
 
-- Laptop: `~/.cache/platinum-preprod/<sha12>/` holds `meta.json`, `giga.jsonl`, `ch_round.json`, `perf.json`,
-  `prod.json`, `metrics.json` and `report.html` (self-contained, light and dark).
+- Laptop: `~/.cache/platinum-preprod/<sha12>/` holds `meta.json`, `giga.jsonl`, `giga-full.jsonl`,
+  `ch_round.json`, `perf.json`, `prod.json`, `parity.json`, `metrics.json` and `report.html`
+  (self-contained, light and dark).
 - Bench CP: the same under `/var/lib/giga/preprod/<sha12>/`.
 
 ## Sharing the lane

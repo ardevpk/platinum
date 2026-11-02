@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # preprod-gate.sh — prove a release candidate on the load lane before it goes to prod.
 #
-#   research_notes/autoeng-loop/preprod/preprod-gate.sh [<rev>] [--no-roll] [--cycles N] [--set-reference]
+#   research_notes/autoeng-loop/preprod/preprod-gate.sh [<rev>] [--no-roll] [--quick] [--cycles N] [--set-reference]
 #
 #   <rev>            the candidate; default the staging head (what promote-prod.yml would ship)
 #   --no-roll        the lane already serves git:<sha12> (a re-measure); skip lane-roll
+#   --quick          light correctness tier only (the roll's 142 checks); a quick run never PASSes
+#                    as a full one would, its report says so
 #   --cycles N       create -> stop -> resume cycles for the latency breakdown (default 10)
 #   --set-reference  make this run the reference whatever its verdict (the first run, or after a
 #                    deliberate lane change); a PASS becomes the reference on its own
@@ -16,20 +18,23 @@
 #      lane lock (it refuses while a Benchmaxxer cohort or a climb run holds the lane)
 #   3. lane-perf.py: create / resume / stop on the lane, joined to the lane CP's phase lines, the host
 #      command queue and the host's boot phases; the same probe against prod as context
-#   4. report.py: verdict, metrics.json and report.html against the reference run (the last PASS)
+#   4. giga correctness, heavy + destructive tiers (72 checks, own sandbox budget), under the lock
+#   5. prod parity: the lane's and prod's boot-path settings, read from one host of each
+#   6. report.py: verdict, metrics.json and report.html against the reference run (the last PASS)
 #
 # Evidence lands in /var/lib/giga/preprod/<sha12>/ on the bench CP and in $OUT (default
 # ~/.cache/platinum-preprod/<sha12>/). Exit 0 PASS, 1 FAIL, 2 environment, 3 REVIEW (no reference
 # yet). Nothing here mutates prod: one scp-free read of a prod host's CH binary hash.
 set -euo pipefail
 
-REV=""; ROLL=1; CYCLES=10; SETREF=0
+REV=""; ROLL=1; CYCLES=10; SETREF=0; SUITE=full; FULL_RC=skipped
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-roll) ROLL=0 ;;
     --cycles) CYCLES=$2; shift ;;
     --set-reference) SETREF=1 ;;
-    -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
+    --quick) SUITE=quick ;;
+    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
     -*) echo "unknown flag: $1" >&2; exit 2 ;;
     *) REV=$1 ;;
   esac
@@ -51,6 +56,7 @@ PROD_KEY=${PROD_KEY:-$HOME/.ssh/platinum_prod_ed25519}
 PROD_CH_HOST=${PROD_CH_HOST:-ubuntu@51.158.248.121}
 OUT=${OUT:-$HOME/.cache/platinum-preprod/$SHA12}
 RUN=/var/lib/giga/preprod/$SHA12
+GIGA_DIR=${GIGA_DIR:-/opt/giga}   # giga on the bench CP (giga-sync.sh deploys bench/main there)
 SSHO=(-o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 -o ServerAliveInterval=15)
 bench() { ssh -i "$BENCH_KEY" "${SSHO[@]}" "$BENCH" "$@"; }
 log() { printf '[%s] %s\n' "$(date -u +%T)" "$*"; }
@@ -90,9 +96,43 @@ case "$ROLL_STATUS" in
       || log "lane-perf failed; the report shows it"
     log "prod context: $CYCLES client-only cycles"
     bench "cd /opt/giga && python3 -I $RUN/lane-perf.py $CYCLES prod > $RUN/prod.json" || log "prod probe failed; context only"
+    if [ "$SUITE" = full ]; then
+      # After the latency probe, so destructive checks (forced evictions, disk-only resumes) never
+      # touch the boxes or caches the latency numbers come from. Heavy runs two at a time; the
+      # destructive tier runs alone (capacity accounting needs a quiet lane). Both append to one file.
+      log "giga correctness: heavy tier (parallel 2), then destructive (serial); the roll ran light"
+      FULL_RC=0
+      GRUN="cd $GIGA_DIR && /usr/local/bin/lane-run preprod-full-$SHA12 --wait 1800 -- python3 giga.py run --target lane --only correctness --out $RUN/giga-full.jsonl --label preprod-full-$SHA12"
+      bench "rm -f $RUN/giga-full.jsonl $RUN/giga-full.log; $GRUN --cost heavy --parallel 2 --max-sandboxes 300 >> $RUN/giga-full.log 2>&1" || FULL_RC=$?
+      rc2=0; bench "$GRUN --cost destructive --parallel 1 --max-sandboxes 60 >> $RUN/giga-full.log 2>&1" || rc2=$?
+      [ "$FULL_RC" != 0 ] || FULL_RC=$rc2
+      bench "grep -E '^(FAIL|ERROR)' $RUN/giga-full.log | cut -c1-200; grep -E ' run [0-9T]+-[0-9a-f]+ .*pass' $RUN/giga-full.log" || true
+      log "full suite exit $FULL_RC"
+    fi
     ;;
   *) log "roll did not pass: skipping latency" ;;
 esac
+
+# 3b. prod parity: the boot-path facts that make lane latency differ from prod's (reads only)
+PFACTS='k=/var/platinum/data/templates/_kernel/vmlinux; echo "guest_kernel=$(sudo sha256sum $k | cut -c1-12)"; sudo grep -hE "^(PT_GUEST_[A-Z_]+|PT_TEMPLATE_COMPACTION)=" /etc/platinum/host.env | sort'
+ssh -i "$PROD_KEY" "${SSHO[@]}" "$PROD_CH_HOST" "$PFACTS" > "$OUT/parity-prod.txt" 2>/dev/null || true
+bench "ssh -i /root/.ssh/lane_hosts_ed25519 -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 ubuntu@62.210.216.178 '$PFACTS'" > "$OUT/parity-lane.txt" 2>/dev/null || true
+python3 - "$OUT" <<'PY'
+import json, os, sys
+d = sys.argv[1]
+def read(name):
+    out = {}
+    try:
+        for line in open(os.path.join(d, name)):
+            k, _, v = line.strip().partition("=")
+            if k: out[k] = v.strip().strip('"')
+    except OSError:
+        pass
+    return out
+lane, prod = read("parity-lane.txt"), read("parity-prod.txt")
+rows = [{"key": k, "lane": lane.get(k, "(unset)"), "prod": prod.get(k, "(unset)")} for k in sorted(set(lane) | set(prod))]
+json.dump(rows, open(os.path.join(d, "parity.json"), "w"), indent=1)
+PY
 
 # 4. report against the reference
 REF=$(bench "cat /var/lib/giga/preprod/REFERENCE 2>/dev/null" || true)
@@ -101,23 +141,24 @@ python3 - "$OUT/meta.json" <<EOF
 import json, sys
 json.dump({"sha": "$SHA", "sha12": "$SHA12", "rev": "$REV", "subject": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$SUBJECT"),
            "started": "$STARTED", "finished": "$FINISHED", "ch_want": "$CH_WANT",
+           "suite": "$SUITE", "full_rc": "$FULL_RC",
            "roll_status": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$ROLL_STATUS"),
            "reference": "$REF", "lane": "78.232.61.154 + 62.210.216.178, 62.210.216.164",
            "source": "preprod-gate.sh $REV"}, open(sys.argv[1], "w"), indent=1)
 EOF
 scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$OUT/meta.json" "$BENCH:$RUN/meta.json"
-for f in giga.jsonl ch_round.json perf.json prod.json; do
+for f in giga.jsonl giga-full.jsonl ch_round.json perf.json prod.json; do
   scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$BENCH:$RUN/$f" "$OUT/$f" 2>/dev/null || true
 done
 REFDIR=""
 if [ -n "$REF" ] && [ "$REF" != "$SHA12" ]; then
   REFDIR=$HOME/.cache/platinum-preprod/$REF; mkdir -p "$REFDIR"
-  for f in meta.json giga.jsonl perf.json; do
+  for f in meta.json giga.jsonl giga-full.jsonl perf.json; do
     scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$BENCH:/var/lib/giga/preprod/$REF/$f" "$REFDIR/$f" 2>/dev/null || true
   done
 fi
 vrc=0; python3 "$HERE/report.py" --dir "$OUT" ${REFDIR:+--ref "$REFDIR"} --known "$HERE/known-failures.txt" || vrc=$?
-scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$OUT/metrics.json" "$OUT/report.html" "$BENCH:$RUN/"
+scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$OUT/metrics.json" "$OUT/report.html" "$OUT/parity.json" "$BENCH:$RUN/" 2>/dev/null || true
 if [ "$vrc" = 0 ] || [ "$SETREF" = 1 ]; then
   bench "echo $SHA12 > /var/lib/giga/preprod/REFERENCE"
   log "reference is now $SHA12"
