@@ -234,6 +234,20 @@ def waterfall(perf, op):
             f'<ul class="legend">{"".join(legend)}</ul></div>')
 
 
+def ch_summary(chr_):
+    """One line per host from ch_round.json: local and remote resumes, their median first-command time."""
+    if not chr_:
+        return "—"
+    parts = []
+    for h in chr_.get("hosts") or []:
+        lo, re_ = h.get("local") or [0, 0], h.get("remote") or [0, 0]
+        tl, tr = sorted(h.get("ttfc_local_ms") or []), sorted(h.get("ttfc_remote_ms") or [])
+        med = lambda v: f"{v[len(v) // 2]:,} ms" if v else "—"
+        parts.append(f"{h.get('host', '?')}: local {lo[0]}/{lo[1]} ({med(tl)}), remote {re_[0]}/{re_[1]} ({med(tr)})"
+                     + (f", {len(h['errors'])} errors" if h.get("errors") else ""))
+    return E(("PASS" if chr_.get("pass") else "FAIL") + " · " + " · ".join(parts))
+
+
 CSS = """
 /* Layout: one column release sheet. Verdict band, three gate cards, then evidence sections. */
 :root{
@@ -339,7 +353,7 @@ def render(m):
     boot = perf.get("boot", {})
     boot_line = ", ".join(f"{k} {v:,} ms" for k, v in sorted(boot.items())) or "—"
     chr_ = m["ch_round"]
-    ch_line = "—" if chr_ is None else E(json.dumps({k: chr_[k] for k in list(chr_)[:6]}))[:400]
+    ch_line = ch_summary(chr_)
     errs = "".join(f"<li><span class='why'>{E(e)}</span></li>" for e in m["perf_errors"])
     par_rows = "".join(
         f'<tr><td class="mono">{E(p["key"])}</td><td class="mono">{E(p["lane"])}</td><td class="mono">{E(p["prod"])}</td>'
@@ -403,7 +417,7 @@ def render(m):
       <dt>Candidate</dt><dd class="mono">{E(meta.get("sha", "?"))}</dd>
       <dt>Lane roll</dt><dd>{E(meta.get("roll_status", "—"))}</dd>
       <dt>Each step saw</dt><dd class="mono">{E(" · ".join(f"{n} {v}" for n, v in m.get("lane_versions", [])) or "—")}</dd>
-      <dt>CH resume round</dt><dd class="mono">{ch_line}</dd>
+      <dt>CH resume round</dt><dd>{ch_line}</dd>
       <dt>Source</dt><dd>{E(meta.get("source", ""))}</dd>
     </dl></div>
   </section>
