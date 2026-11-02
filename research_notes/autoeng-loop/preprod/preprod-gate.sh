@@ -89,43 +89,57 @@ else
   GIGA_REV="custom:$GIGA_DIR"
 fi
 log "giga $GIGA_REV at $GIGA_DIR"
+# The lane steps after the roll, run on the bench CP inside the roll's own lane-run hold
+# (lane-roll.sh LANE_STEPS): another lane user (a Benchmaxxer cohort, a climb, another agent)
+# queues behind the whole gate instead of rolling the lane between its steps. Latency first,
+# so destructive checks (forced evictions, disk-only resumes) never touch the boxes or caches
+# the numbers come from; heavy two at a time; destructive alone (capacity accounting needs a
+# quiet lane); both append to one file.
+scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$HERE/lane-perf.py" "$BENCH:$RUN/lane-perf.py"
+cat > "$OUT/steps.sh" <<STEPS
+#!/bin/bash
+set -u
+cd $GIGA_DIR
+echo "[\$(date -u +%T)] lane-perf: $CYCLES cycles"
+GIGA_DIR=$GIGA_DIR python3 -I $RUN/lane-perf.py $CYCLES lane > $RUN/perf.json || echo "lane-perf failed"
+if [ "$SUITE" = full ]; then
+  echo "[\$(date -u +%T)] giga correctness: heavy (parallel 2), then destructive (serial)"
+  rm -f $RUN/giga-full.jsonl $RUN/giga-full.log
+  G="python3 giga.py run --target lane --only correctness --out $RUN/giga-full.jsonl --label preprod-full-$SHA12"
+  rc=0; \$G --cost heavy --parallel 2 --max-sandboxes 300 >> $RUN/giga-full.log 2>&1 || rc=\$?
+  rc2=0; \$G --cost destructive --parallel 1 --max-sandboxes 60 >> $RUN/giga-full.log 2>&1 || rc2=\$?
+  [ "\$rc" != 0 ] || rc=\$rc2
+  echo "\$rc" > $RUN/full_rc
+  grep -E '^(FAIL|ERROR)' $RUN/giga-full.log | cut -c1-200
+  grep -E ' run [0-9T]+-[0-9a-f]+ .*pass' $RUN/giga-full.log
+fi
+STEPS
+scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$OUT/steps.sh" "$BENCH:$RUN/steps.sh"
 if [ "$ROLL" = 1 ]; then
-  log "lane-roll $SHA12 --proof (build, deploy CP + hosts, giga correctness, CH round)"
-  rc=0; CH_WANT=$CH_WANT GIGA_DIR=$GIGA_DIR "$AUTO/lane-roll.sh" "$SHA" --proof || rc=$?
+  log "lane-roll $SHA12 --proof, then latency + heavy + destructive in the same lane hold"
+  rc=0; CH_WANT=$CH_WANT GIGA_DIR=$GIGA_DIR LANE_STEPS=$RUN/steps.sh "$AUTO/lane-roll.sh" "$SHA" --proof || rc=$?
   log "lane-roll exit $rc"
 else
   have=$(bench "curl -s --max-time 10 http://78.232.61.154:3000/ | python3 -c 'import sys,json; print(json.load(sys.stdin).get(\"sourceVersion\",\"\"))'" || true)
   [ "$have" = "git:$SHA12" ] || env_fail "--no-roll, but the lane serves '$have', not git:$SHA12"
+  log "latency + heavy + destructive in one lane hold"
+  bench "/usr/local/bin/lane-run preprod-$SHA12 --wait 3600 -- /bin/bash $RUN/steps.sh" || log "steps under lane-run exited non-zero"
 fi
 ROLL_STATUS=$(bench "cat /root/lane-roll/$SHA12/status 2>/dev/null" || true)
 [ -n "$ROLL_STATUS" ] || ROLL_STATUS="no lane-roll status for $SHA12"
 log "roll: $ROLL_STATUS"
 bench "cp -f /var/lib/giga/lane-roll-$SHA12.jsonl $RUN/giga.jsonl 2>/dev/null; cp -f /root/lane-roll/$SHA12/ch_round.json $RUN/ch_round.json 2>/dev/null; true"
 
-# 3. latency, lane then prod (context)
+# 3. prod context (no lane lock: it never touches the lane)
 case "$ROLL_STATUS" in
   PASS*)
-    scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$HERE/lane-perf.py" "$BENCH:$RUN/lane-perf.py"
-    log "lane-perf: $CYCLES cycles on the lane"
-    bench "cd $GIGA_DIR && GIGA_DIR=$GIGA_DIR /usr/local/bin/lane-run preprod-perf-$SHA12 --wait 1800 -- python3 -I $RUN/lane-perf.py $CYCLES lane > $RUN/perf.json" \
-      || log "lane-perf failed; the report shows it"
     log "prod context: $CYCLES client-only cycles"
     bench "cd $GIGA_DIR && GIGA_DIR=$GIGA_DIR python3 -I $RUN/lane-perf.py $CYCLES prod > $RUN/prod.json" || log "prod probe failed; context only"
-    if [ "$SUITE" = full ]; then
-      # After the latency probe, so destructive checks (forced evictions, disk-only resumes) never
-      # touch the boxes or caches the latency numbers come from. Heavy runs two at a time; the
-      # destructive tier runs alone (capacity accounting needs a quiet lane). Both append to one file.
-      log "giga correctness: heavy tier (parallel 2), then destructive (serial); the roll ran light"
-      FULL_RC=0
-      GRUN="cd $GIGA_DIR && /usr/local/bin/lane-run preprod-full-$SHA12 --wait 1800 -- python3 giga.py run --target lane --only correctness --out $RUN/giga-full.jsonl --label preprod-full-$SHA12"
-      bench "rm -f $RUN/giga-full.jsonl $RUN/giga-full.log; $GRUN --cost heavy --parallel 2 --max-sandboxes 300 >> $RUN/giga-full.log 2>&1" || FULL_RC=$?
-      rc2=0; bench "$GRUN --cost destructive --parallel 1 --max-sandboxes 60 >> $RUN/giga-full.log 2>&1" || rc2=$?
-      [ "$FULL_RC" != 0 ] || FULL_RC=$rc2
-      bench "grep -E '^(FAIL|ERROR)' $RUN/giga-full.log | cut -c1-200; grep -E ' run [0-9T]+-[0-9a-f]+ .*pass' $RUN/giga-full.log" || true
-      log "full suite exit $FULL_RC"
-    fi
+    [ "$SUITE" = full ] && FULL_RC=$(bench "cat $RUN/full_rc 2>/dev/null" || true)
+    [ -n "$FULL_RC" ] || FULL_RC=missing
+    log "full suite exit $FULL_RC"
     ;;
-  *) log "roll did not pass: skipping latency" ;;
+  *) log "roll did not pass: no lane steps ran" ;;
 esac
 
 # 3b. prod parity: the boot-path facts that make lane latency differ from prod's (reads only)

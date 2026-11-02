@@ -62,10 +62,18 @@ lane cannot catch a regression in that path, and its absolute times are not prod
 
 ## Sharing the lane
 
-`lane-roll.sh` and the latency step both take the lane lock (`/usr/local/bin/lane-run`,
-`/run/giga-lane.lock`), so the gate waits for a Benchmaxxer cohort or a climb run instead of
-cutting into it. A roll moves the lane to the candidate: a Benchmaxxer reference measured on another
-commit stays valid only for that commit's cohorts (see `pr-bench/README.md`).
+The lane has one queue, `lane-run` (`/run/giga-lane.lock`; `cat /run/giga-lane.owner` and
+`ls /run/giga-lane.waiters/` show who holds and who waits; background plans such as `more-*`,
+`storm-*`, `loadcp-*` yield to any other waiter). A gate run takes it **once**: the roll, its light
+tier and CH round, the latency probe and the heavy + destructive tiers all run inside the roll's own
+hold (`lane-roll.sh` `LANE_STEPS`), so a Benchmaxxer cohort, a climb or another agent queues behind the
+whole gate and can never roll the lane between its steps. `--no-roll` takes one hold for the same
+steps. The prod probe and the report run outside the lock (they never touch the lane). A roll moves
+the lane to the candidate: a Benchmaxxer reference measured on another commit stays valid only for
+that commit's cohorts (see `pr-bench/README.md`).
+
+`relocate_e2e.py` is the lane e2e for #2486 (a stopped box with a real drive mount on a full host):
+`lane-run relocate-e2e --wait 3600 -- python3 -I relocate_e2e.py`, from a giga checkout (`GIGA_DIR`).
 
 ## Feature evidence
 

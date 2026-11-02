@@ -70,6 +70,12 @@ CH_WANT=${CH_WANT:-34667cc23b8a}                       # prod's CH (patches 0001
 LOCK_WAIT=${LOCK_WAIT:-3600}
 # giga on the bench CP that --proof runs (the pre-prod gate passes the copy it staged from its own commit)
 GIGA_DIR=${GIGA_DIR:-/opt/giga}
+# A script on the bench CP that runs right after a PASSING roll, inside the SAME lane-run hold
+# (the pre-prod gate's latency + heavy/destructive tiers): no other lane user can roll the lane
+# between the roll and those steps. Empty: nothing more runs.
+LANE_STEPS=${LANE_STEPS:-}
+case "$LANE_STEPS" in ''|/*) ;; *) echo "LANE_STEPS must be an absolute path on the bench CP" >&2; exit 2 ;; esac
+case "$LANE_STEPS" in *[!A-Za-z0-9/._-]*) echo "LANE_STEPS: letters, digits and / . _ - only" >&2; exit 2 ;; esac
 case "$GIGA_DIR" in /*) ;; *) echo "GIGA_DIR must be an absolute path on the bench CP" >&2; exit 2 ;; esac
 case "$GIGA_DIR" in *[!A-Za-z0-9/._-]*) echo "GIGA_DIR: letters, digits and / . _ - only" >&2; exit 2 ;; esac
 PROD_REMOTE=${PROD_REMOTE:-gh}
@@ -148,7 +154,7 @@ cat > "$B/remote.sh" <<'REMOTE'
 set -euo pipefail
 # The CP serves git:<sha12> like prod: the CP-served host installer only accepts a bundle whose
 # host-agent stamp (git:<sha12>) equals SOURCE_VERSION, and the PR benchmark accepts it (#2054).
-SHA=$1; PROOF=${2:-0}; GIGA=${3:-/opt/giga}; SHA12=${SHA:0:12}; WANT=git:$SHA12; CP_WANT=$WANT
+SHA=$1; PROOF=${2:-0}; GIGA=${3:-/opt/giga}; STEPS=${4:-}; SHA12=${SHA:0:12}; WANT=git:$SHA12; CP_WANT=$WANT
 D=$(cd "$(dirname "$0")" && pwd)
 LANE_CP=root@78.232.61.154; CP_KEY=/root/.ssh/lane_cp_ed25519; CP_URL=http://78.232.61.154:3000
 LANE_HOSTS=(62.210.216.178 62.210.216.164); HOST_KEY=/root/.ssh/lane_hosts_ed25519
@@ -349,6 +355,11 @@ if [ "$PROOF" = 1 ]; then
   echo "PASS roll $CP_WANT; giga: ${gsum#*: }; ch_round: PASS" > "$D/status"
 fi
 log "$(cat "$D/status")"
+# Still under this lane-run hold: the caller's next steps, only after a roll that passed.
+if [ -n "$STEPS" ] && grep -q '^PASS' "$D/status"; then
+  log "steps (same lane hold): $STEPS"
+  /bin/bash "$STEPS" || log "steps exit $?"
+fi
 REMOTE
 chmod +x "$B/remote.sh"
 if [ "$PREPARE" = 1 ]; then
@@ -364,7 +375,7 @@ scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$B"/dist/* "$BENCH:$R/dist/"
 log "bundle on $BENCH:$R; waiting for the lane lock (up to ${LOCK_WAIT}s), then rolling"
 bench "systemd-run --quiet --collect --unit lane-roll-$SHA12 -p WorkingDirectory=$R \
   -p StandardOutput=append:$R/roll.log -p StandardError=append:$R/roll.log \
-  /usr/local/bin/lane-run lane-roll-$SHA12 --wait $LOCK_WAIT -- /bin/bash $R/remote.sh $SHA $PROOF $GIGA_DIR"
+  /usr/local/bin/lane-run lane-roll-$SHA12 --wait $LOCK_WAIT -- /bin/bash $R/remote.sh $SHA $PROOF $GIGA_DIR $LANE_STEPS"
 # Follow until the unit's main process (lane-run) exits. MainPID 0 = already over: print the log once.
 bench "pid=\$(systemctl show -p MainPID --value lane-roll-$SHA12 2>/dev/null); touch $R/roll.log
   if [ \"\${pid:-0}\" -gt 0 ]; then tail -n +1 -F --pid=\$pid $R/roll.log 2>/dev/null; else cat $R/roll.log; fi" || true
