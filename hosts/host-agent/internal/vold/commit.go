@@ -223,6 +223,20 @@ func (m *Mount) AwaitFlushed(ctx context.Context) (CommitResult, error) {
 
 func ptr[T any](v T) *T { return &v }
 
+// commitPinned is commitEpochFinish with a layer set that holds e pinned for
+// the whole try, which reads e's files outside any reader's pin. A retire
+// (a Close, a fence) does not take commitMu, so without the pin it could
+// close them under the try; the pin is released even when the try panics
+// (runCommit recovers). Retired before the pin: there is nothing to commit.
+func (m *Mount) commitPinned(ctx context.Context, e *epoch, fin *commitFinish) (CommitResult, error) {
+	ls := m.acquire()
+	defer m.release(ls)
+	if !slices.Contains(ls.frozen, e) {
+		return CommitResult{}, ErrClosed
+	}
+	return m.commitEpochFinish(ctx, e, fin)
+}
+
 // drainFrozen commits frozen epochs oldest first. Callers hold commitMu.
 func (m *Mount) drainFrozen(ctx context.Context) (CommitResult, error) {
 	base := m.BaseRef().CommitID
@@ -240,7 +254,7 @@ func (m *Mount) drainFrozen(ctx context.Context) (CommitResult, error) {
 			}
 			return res, nil
 		}
-		r, err := m.commitEpoch(ctx, e)
+		r, err := m.commitPinned(ctx, e, nil)
 		if err != nil {
 			return r, err
 		}
@@ -989,7 +1003,7 @@ func (m *Mount) runCommit(ctx context.Context, o CommitOpts) (res CommitResult, 
 	}
 	if e != nil {
 		e.pause = pause
-		if res, err = m.commitEpochFinish(ctx, e, fin); err != nil {
+		if res, err = m.commitPinned(ctx, e, fin); err != nil {
 			return res, err
 		}
 	} else if cut := m.cleanCut.Load(); m.carrierWanted(cut) {
@@ -3598,7 +3612,7 @@ func (m *Mount) loop() {
 		activeDirty := ls.active != nil && !ls.active.bm.empty()
 		// A thaw rewrites the superblock, so every commit leaves that unit
 		// behind in the new epoch. Only more than that is worth a commit.
-		realDirty := activeDirty && !onlyThawNoise(ls.active)
+		realDirty := activeDirty && !m.activeClean(true)
 		if !realDirty {
 			dirtySince = time.Time{}
 		} else if dirtySince.IsZero() {
@@ -4007,7 +4021,9 @@ func (o CommitOpts) syncsGuest() bool {
 // activeClean reports whether the active epoch holds nothing to commit. With
 // noise set, a lone superblock write (a freeze or thaw) does not count.
 func (m *Mount) activeClean(noise bool) bool {
-	a := m.ls.Load().active
+	ls := m.acquire()
+	defer m.release(ls)
+	a := ls.active
 	return a == nil || a.bm.empty() || (noise && onlyThawNoise(a))
 }
 
@@ -4048,7 +4064,8 @@ func isJournalSuper(e *epoch, u int64) bool {
 // isClean reports whether nothing is left to commit. The superblock write of
 // the last thaw alone does not count: the committed image is the frozen one.
 func (m *Mount) isClean() bool {
-	ls := m.ls.Load()
+	ls := m.acquire()
+	defer m.release(ls)
 	return len(ls.frozen) == 0 && (ls.active == nil || ls.active.bm.empty() || onlyThawNoise(ls.active))
 }
 
@@ -4246,13 +4263,7 @@ func (d *Daemon) retireOnce(m *Mount) {
 	if err := os.Rename(dir, gone); err != nil {
 		gone = ""
 	}
-	m.drainRetired(func() {
-		if cur.active != nil {
-			cur.active.close()
-		}
-		for _, e := range cur.frozen {
-			e.close()
-		}
+	releaseEpochs(cur.epochs(), (*epoch).close, func() {
 		if gone != "" {
 			_ = os.RemoveAll(gone)
 		}
