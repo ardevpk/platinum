@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # preprod-gate.sh — prove a release candidate on the load lane before it goes to prod.
 #
-#   research_notes/autoeng-loop/preprod/preprod-gate.sh [<rev>] [--no-roll] [--quick] [--cycles N] [--set-reference]
+#   research_notes/autoeng-loop/preprod/preprod-gate.sh [<rev>] [--no-roll] [--quick] [--cycles N] [--set-reference|--no-reference]
 #
 #   <rev>            the candidate; default the staging head (what promote-prod.yml would ship)
 #   --no-roll        the lane already serves git:<sha12> (a re-measure); skip lane-roll
@@ -10,6 +10,8 @@
 #   --cycles N       create -> stop -> resume cycles for the latency breakdown (default 10)
 #   --set-reference  make this run the reference whatever its verdict (the first run, or after a
 #                    deliberate lane change); a PASS becomes the reference on its own
+#   --no-reference   never become the reference: a PR head is judged against the last release
+#                    candidate's run, and the next release candidate is too
 #
 # What it does:
 #   1. reads prod's Cloud Hypervisor hash off one prod host (a read) as lane-roll's CH_WANT
@@ -33,6 +35,7 @@ while [ $# -gt 0 ]; do
     --no-roll) ROLL=0 ;;
     --cycles) CYCLES=$2; shift ;;
     --set-reference) SETREF=1 ;;
+    --no-reference) SETREF=-1 ;;
     --quick) SUITE=quick ;;
     -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
     -*) echo "unknown flag: $1" >&2; exit 2 ;;
@@ -190,7 +193,7 @@ vrc=0; python3 "$HERE/report.py" --dir "$OUT" ${REFDIR:+--ref "$REFDIR"} --known
 scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$OUT/metrics.json" "$OUT/report.html" "$OUT/parity.json" "$BENCH:$RUN/" 2>/dev/null || true
 # Only a full run can become the reference (a --quick run has no heavy/destructive results and
 # can never PASS); --set-reference forces it.
-if { [ "$vrc" = 0 ] && [ "$SUITE" = full ]; } || [ "$SETREF" = 1 ]; then
+if [ "$SETREF" != -1 ] && { { [ "$vrc" = 0 ] && [ "$SUITE" = full ]; } || [ "$SETREF" = 1 ]; }; then
   bench "echo $RUN_ID > /var/lib/giga/preprod/REFERENCE"
   log "reference is now $RUN_ID"
 fi
