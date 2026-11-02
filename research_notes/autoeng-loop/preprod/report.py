@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+"""report.py — the pre-prod gate's verdict, metrics.json and report.html from one run's evidence.
+
+  report.py --dir <run-dir> [--ref <reference-run-dir>] [--known known-failures.txt]
+
+<run-dir> holds what preprod-gate.sh collected for one candidate:
+  meta.json      candidate/reference SHAs, timestamps, lane-roll status line, CH hash
+  giga.jsonl     giga correctness results on the lane (lane-roll --proof)
+  ch_round.json  CH resume round (lane-roll --proof), optional
+  perf.json      lane-perf.py output
+  prod.json      the same probe against prod, optional (context, never gating)
+
+Writes <run-dir>/metrics.json and <run-dir>/report.html; exit 0 PASS, 1 FAIL, 3 REVIEW.
+"""
+import argparse, html, json, os, sys, time
+
+# Regression limits: a value is a regression only past BOTH the ratio and the absolute margin,
+# so noise on a fast step (a 4 ms pickup going to 6 ms) never fails a release.
+LIMITS = {
+    "client.create": (1.15, 40), "client.start": (1.15, 40), "client.stop": (1.25, 80),
+    "host.create": (1.20, 30), "host.start": (1.20, 30), "boot.waitGuestReady": (1.20, 30),
+}
+
+
+def load(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def load_giga(path):
+    out = {}
+    try:
+        for line in open(path):
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if "check" in r:
+                out[r["check"]] = {"status": r.get("status"), "category": r.get("category"),
+                                   "detail": str(r.get("detail") or r.get("reason") or r.get("error") or "")[:240]}
+    except OSError:
+        pass
+    return out
+
+
+def load_known(path):
+    known = {}
+    try:
+        for line in open(path):
+            line = line.strip()
+            if line and not line.startswith("#"):
+                name, _, why = line.partition(" ")
+                known[name] = why.strip()
+    except OSError:
+        pass
+    return known
+
+
+def metric(perf, key):
+    if not perf:
+        return None
+    side, name = key.split(".", 1)
+    if side == "client":
+        return (perf.get("client", {}).get(name) or {}).get("p50")
+    if side == "host":
+        op = {"create": "sandbox.create", "start": "sandbox.start", "stop": "sandbox.stop"}[name]
+        return (perf.get("host_commands", {}).get(op) or {}).get("exec_p50")
+    if side == "boot":
+        return perf.get("boot", {}).get(name)
+    return None
+
+
+def judge(cand, ref, key):
+    if cand is None or ref is None:
+        return "n/a"
+    ratio, margin = LIMITS[key]
+    if cand > ref * ratio and cand - ref > margin:
+        return "regressed"
+    if cand < ref / ratio and ref - cand > margin:
+        return "improved"
+    return "steady"
+
+
+def build(run, refdir, knownpath):
+    meta = load(os.path.join(run, "meta.json"), {})
+    giga = load_giga(os.path.join(run, "giga.jsonl"))
+    perf = load(os.path.join(run, "perf.json"))
+    prod = load(os.path.join(run, "prod.json"))
+    chr_ = load(os.path.join(run, "ch_round.json"))
+    known = load_known(knownpath) if knownpath else {}
+    ref_meta = load(os.path.join(refdir, "meta.json"), {}) if refdir else {}
+    ref_giga = load_giga(os.path.join(refdir, "giga.jsonl")) if refdir else {}
+    ref_perf = load(os.path.join(refdir, "perf.json")) if refdir else None
+
+    counts = {}
+    for v in giga.values():
+        counts[v["status"]] = counts.get(v["status"], 0) + 1
+    fails = sorted(k for k, v in giga.items() if v["status"] in ("fail", "error"))
+    new_fail = [k for k in fails if k not in known and (not ref_giga or ref_giga.get(k, {}).get("status") not in ("fail", "error"))]
+    known_fail = [k for k in fails if k in known or (ref_giga and ref_giga.get(k, {}).get("status") in ("fail", "error"))]
+    fixed = sorted(k for k, v in ref_giga.items() if v["status"] in ("fail", "error") and giga.get(k, {}).get("status") == "pass")
+
+    rows = []
+    for key in LIMITS:
+        c, r, p = metric(perf, key), metric(ref_perf, key), metric(prod, key)
+        rows.append({"key": key, "candidate": c, "reference": r, "prod": p, "state": judge(c, r, key)})
+    regressed = [x["key"] for x in rows if x["state"] == "regressed"]
+
+    roll = meta.get("roll_status", "")
+    roll_ok = roll.startswith("PASS")
+    ch_ok = (chr_ or {}).get("ok", roll_ok and "ch_round: PASS" in roll) if chr_ is not None else ("ch_round: PASS" in roll)
+    perf_errors = (perf or {}).get("errors", [])
+
+    gates = [
+        {"name": "Release", "ok": roll_ok and ch_ok,
+         "line": "Rolled, version proven on CP and hosts, CH resume round clean" if roll_ok and ch_ok else (roll or "no lane-roll status")},
+        {"name": "Tests", "ok": not new_fail,
+         "line": f"{counts.get('pass', 0)} pass, {len(fails)} fail ({len(new_fail)} new), {counts.get('skip', 0)} skipped"},
+        {"name": "Latency", "ok": not regressed and not perf_errors,
+         "line": ("No regression against the reference" if ref_perf else "No reference yet: measured, not compared")
+                 if not regressed and not perf_errors else
+                 ("Regressed: " + ", ".join(regressed) if regressed else f"{len(perf_errors)} probe errors")},
+    ]
+    if not all(g["ok"] for g in gates):
+        verdict = "FAIL"
+    elif not refdir or not ref_perf:
+        verdict = "REVIEW"
+    else:
+        verdict = "PASS"
+    return {
+        "verdict": verdict, "generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "meta": meta, "ref_meta": ref_meta, "gates": gates, "counts": counts,
+        "fails": {k: giga[k]["detail"] for k in fails}, "new_fail": new_fail, "known_fail": known_fail,
+        "known_reason": {k: known.get(k, "failed on the reference too") for k in known_fail}, "fixed": fixed,
+        "latency": rows, "perf": perf, "ref_perf": ref_perf, "prod": prod, "ch_round": chr_, "perf_errors": perf_errors,
+    }
+
+
+# ── HTML ──────────────────────────────────────────────────────────────────────
+LABEL = {
+    "client.create": "Create, client", "client.start": "Resume, client", "client.stop": "Stop, client",
+    "host.create": "Create, host run", "host.start": "Resume, host run", "boot.waitGuestReady": "Guest boot",
+}
+E = html.escape
+
+
+def ms(v):
+    return "—" if v is None else f"{v:,} ms"
+
+
+def delta(c, r):
+    if c is None or r is None or not r:
+        return ""
+    d = c - r
+    pct = 100.0 * d / r
+    sign = "+" if d > 0 else ""
+    return f"{sign}{d:,} ms ({sign}{pct:.0f}%)"
+
+
+def waterfall(perf, op):
+    """One stacked bar for create or resume: control plane, pickup, host run, the rest of the client wait."""
+    if not perf:
+        return ""
+    client = (perf.get("client", {}).get("create" if op == "create" else "start") or {}).get("p50")
+    hc = perf.get("host_commands", {}).get("sandbox." + ("create" if op == "create" else "start"), {})
+    cp_tag = "create-timing" if op == "create" else "start-timing"
+    cp_total = perf.get("cp", {}).get(cp_tag, {}).get("total")
+    if op == "start" and cp_total is not None:
+        cp_total = max(0, cp_total - (perf.get("cp", {}).get(cp_tag, {}).get("wait") or 0))
+    pick, run = hc.get("pick_p50"), hc.get("exec_p50")
+    if not client:
+        return ""
+    parts = [("Control plane", cp_total or 0, "seg-cp"), ("Queue pickup", pick or 0, "seg-pick"), ("Host run", run or 0, "seg-run")]
+    used = sum(p[1] for p in parts)
+    parts.append(("Network and response", max(0, client - used), "seg-net"))
+    total = max(client, used)
+    x, rects, legend = 0.0, [], []
+    for name, v, cls in parts:
+        w = 100.0 * v / total if total else 0
+        if w > 0:
+            rects.append(f'<rect class="{cls}" x="{x:.2f}%" y="0" width="{w:.2f}%" height="100%"><title>{E(name)}: {v:,} ms</title></rect>')
+        legend.append(f'<li><span class="sw {cls}"></span>{E(name)} <b>{v:,} ms</b></li>')
+        x += w
+    title = "Create" if op == "create" else "Resume"
+    return (f'<div class="wf"><div class="wf-head"><span>{title}</span><b>{client:,} ms</b></div>'
+            f'<svg class="bar" viewBox="0 0 100 10" preserveAspectRatio="none" role="img" aria-label="{title} breakdown">{"".join(rects)}</svg>'
+            f'<ul class="legend">{"".join(legend)}</ul></div>')
+
+
+CSS = """
+/* Layout: one column release sheet. Verdict band, three gate cards, then evidence sections. */
+:root{
+  --bg:#f4f6f8; --surface:#ffffff; --ink:#151a21; --muted:#5d6675; --line:#dfe4ea; --accent:#2f5d8a;
+  --pass:#1d7f55; --pass-bg:#e3f3ea; --fail:#b8322b; --fail-bg:#fae6e4; --warn:#9a6a12; --warn-bg:#f8efd9;
+  --seg-cp:#2f5d8a; --seg-pick:#7c93ad; --seg-run:#c58b2b; --seg-net:#cfd6df;
+  --f-display:"Archivo", "Helvetica Neue", Arial, sans-serif;
+  --f-body:"Source Sans 3", "Segoe UI", system-ui, sans-serif;
+  --f-mono:"JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){
+  --bg:#0f1318; --surface:#161b22; --ink:#e6e9ee; --muted:#9aa3b0; --line:#273039; --accent:#8fb5dc;
+  --pass:#52c48f; --pass-bg:#16301f; --fail:#ff7a70; --fail-bg:#3a1a18; --warn:#e2b35a; --warn-bg:#352a12;
+  --seg-cp:#6f9cc9; --seg-pick:#4b5f75; --seg-run:#d9a347; --seg-net:#2c3540; color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#0f1318; --surface:#161b22; --ink:#e6e9ee; --muted:#9aa3b0; --line:#273039; --accent:#8fb5dc;
+  --pass:#52c48f; --pass-bg:#16301f; --fail:#ff7a70; --fail-bg:#3a1a18; --warn:#e2b35a; --warn-bg:#352a12;
+  --seg-cp:#6f9cc9; --seg-pick:#4b5f75; --seg-run:#d9a347; --seg-net:#2c3540; color-scheme:dark}
+body{background:var(--bg); color:var(--ink); font-family:var(--f-body); font-size:15px; line-height:1.5}
+.page{max-width:980px; margin:0 auto; padding-block:28px 56px;
+  padding-left:max(16px, env(safe-area-inset-left, 0px)); padding-right:max(16px, env(safe-area-inset-right, 0px));
+  display:grid; gap:28px}
+h1,h2{font-family:var(--f-display); text-wrap:balance; margin:0; letter-spacing:-.01em}
+h1{font-size:clamp(26px,4vw,34px); font-weight:700}
+h2{font-size:19px; font-weight:650}
+.eyebrow{font:600 11px/1 var(--f-body); letter-spacing:.14em; text-transform:uppercase; color:var(--muted)}
+.mono{font-family:var(--f-mono); font-size:.92em}
+.head{display:grid; gap:14px}
+.headline{display:flex; flex-wrap:wrap; align-items:center; gap:14px}
+.verdict{font:700 13px/1 var(--f-display); letter-spacing:.08em; padding:8px 14px; border-radius:999px}
+.v-PASS{background:var(--pass-bg); color:var(--pass)} .v-FAIL{background:var(--fail-bg); color:var(--fail)} .v-REVIEW{background:var(--warn-bg); color:var(--warn)}
+.facts{display:flex; flex-wrap:wrap; gap:8px 22px; color:var(--muted); font-size:14px}
+.facts b{color:var(--ink); font-weight:600}
+.gates{display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:14px}
+@media (max-width:720px){.gates{grid-template-columns:1fr}}
+.gate{background:var(--surface); border:1px solid var(--line); border-radius:10px; padding:16px; display:grid; gap:8px; min-width:0}
+.gate .top{display:flex; justify-content:space-between; align-items:center; gap:10px}
+.chip{font:600 12px/1 var(--f-body); padding:5px 9px; border-radius:6px}
+.ok{background:var(--pass-bg); color:var(--pass)} .bad{background:var(--fail-bg); color:var(--fail)}
+.gate p{margin:0; color:var(--muted); font-size:14px}
+section{display:grid; gap:14px}
+.card{background:var(--surface); border:1px solid var(--line); border-radius:10px; padding:18px; min-width:0}
+.wfs{display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:22px}
+@media (max-width:720px){.wfs{grid-template-columns:1fr}}
+.wf{display:grid; gap:10px; min-width:0}
+.wf-head{display:flex; justify-content:space-between; font-family:var(--f-display); font-weight:650}
+.wf-head b{font-variant-numeric:tabular-nums}
+svg.bar{width:100%; height:18px; border-radius:4px; overflow:hidden; display:block}
+.seg-cp{fill:var(--seg-cp); background:var(--seg-cp)} .seg-pick{fill:var(--seg-pick); background:var(--seg-pick)}
+.seg-run{fill:var(--seg-run); background:var(--seg-run)} .seg-net{fill:var(--seg-net); background:var(--seg-net)}
+.legend{list-style:none; margin:0; padding:0; display:grid; gap:4px; font-size:13.5px; color:var(--muted)}
+.legend b{color:var(--ink); font-weight:600; font-variant-numeric:tabular-nums}
+.sw{display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:8px; vertical-align:-1px}
+.tablewrap{overflow-x:auto}
+table{width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; font-size:14px}
+th{font:600 11px/1.2 var(--f-body); letter-spacing:.1em; text-transform:uppercase; color:var(--muted); text-align:right; padding:8px 10px; border-bottom:1px solid var(--line)}
+th:first-child,td:first-child{text-align:left}
+td{padding:9px 10px; border-bottom:1px solid var(--line); text-align:right; white-space:nowrap}
+tr:last-child td{border-bottom:0}
+.st{font:600 12px/1 var(--f-body); padding:4px 8px; border-radius:5px}
+.st-steady{color:var(--muted); background:transparent; border:1px solid var(--line)}
+.st-improved{color:var(--pass); background:var(--pass-bg)} .st-regressed{color:var(--fail); background:var(--fail-bg)}
+.st-na{color:var(--muted)}
+.list{display:grid; gap:8px; margin:0; padding:0; list-style:none}
+.list li{display:grid; gap:2px; padding:10px 12px; border-radius:8px; background:var(--bg); min-width:0}
+.list .name{font-family:var(--f-mono); font-size:13px; overflow-wrap:anywhere}
+.list .why{color:var(--muted); font-size:13.5px; overflow-wrap:anywhere}
+.new li{background:var(--fail-bg)}
+.empty{color:var(--muted); margin:0}
+.counts{display:flex; flex-wrap:wrap; gap:10px 26px}
+.count{display:grid; gap:2px} .count b{font:700 26px/1 var(--f-display); font-variant-numeric:tabular-nums}
+.count span{color:var(--muted); font-size:13px}
+.kv{display:grid; grid-template-columns:max-content minmax(0,1fr); gap:6px 18px; margin:0; font-size:14px}
+.kv dt{color:var(--muted)} .kv dd{margin:0; overflow-wrap:anywhere}
+footer{color:var(--muted); font-size:13px}
+a{color:var(--accent)}
+:focus-visible{outline:2px solid var(--accent); outline-offset:2px}
+"""
+
+
+def render(m):
+    meta, ref = m["meta"], m["ref_meta"]
+    sha12 = meta.get("sha12", "?")
+    gates = "".join(
+        f'<div class="gate"><div class="top"><h2>{E(g["name"])}</h2><span class="chip {"ok" if g["ok"] else "bad"}">{"Pass" if g["ok"] else "Fail"}</span></div><p>{E(g["line"])}</p></div>'
+        for g in m["gates"])
+    lat_rows = "".join(
+        f'<tr><td>{E(LABEL[r["key"]])}</td><td>{ms(r["candidate"])}</td><td>{ms(r["reference"])}</td>'
+        f'<td>{E(delta(r["candidate"], r["reference"]))}</td><td>{ms(r["prod"])}</td>'
+        f'<td><span class="st st-{"na" if r["state"] == "n/a" else r["state"]}">{E(r["state"])}</span></td></tr>'
+        for r in m["latency"])
+    counts = m["counts"]
+    new = "".join(f'<li><span class="name">{E(k)}</span><span class="why">{E(m["fails"].get(k, ""))}</span></li>' for k in m["new_fail"])
+    known = "".join(f'<li><span class="name">{E(k)}</span><span class="why">{E(m["known_reason"].get(k, ""))}</span></li>' for k in m["known_fail"])
+    fixed = "".join(f'<li><span class="name">{E(k)}</span></li>' for k in m["fixed"])
+    perf = m["perf"] or {}
+    boot = perf.get("boot", {})
+    boot_line = ", ".join(f"{k} {v:,} ms" for k, v in sorted(boot.items())) or "—"
+    chr_ = m["ch_round"]
+    ch_line = "—" if chr_ is None else E(json.dumps({k: chr_[k] for k in list(chr_)[:6]}))[:400]
+    errs = "".join(f"<li><span class='why'>{E(e)}</span></li>" for e in m["perf_errors"])
+    started, finished = meta.get("started", ""), meta.get("finished", "")
+    return f"""<title>Pre-prod Gate</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;700&family=JetBrains+Mono:wght@400;500&family=Source+Sans+3:wght@400;600&display=swap">
+<style>{CSS}</style>
+<main class="page">
+  <header class="head">
+    <span class="eyebrow">Load lane · pre-prod gate</span>
+    <div class="headline"><h1>Release candidate <span class="mono">{E(sha12)}</span></h1><span class="verdict v-{E(m["verdict"])}">{E(m["verdict"])}</span></div>
+    <div class="facts">
+      <span>Compared with <b class="mono">{E(ref.get("sha12", "no reference"))}</b></span>
+      <span>Ran <b>{E(started)}</b> → <b>{E(finished)}</b></span>
+      <span>Lane <b>{E(meta.get("lane", "78.232.61.154 + 2 hosts"))}</b></span>
+      <span>Prod CH <b class="mono">{E(meta.get("ch_want", "?"))}</b></span>
+    </div>
+  </header>
+  <div class="gates">{gates}</div>
+  <section>
+    <h2>Where the time goes</h2>
+    <div class="card wfs">{waterfall(perf, "create")}{waterfall(perf, "start")}</div>
+    <div class="card tablewrap"><table>
+      <thead><tr><th>Step (p50)</th><th>Candidate</th><th>Reference</th><th>Change</th><th>Prod now</th><th>State</th></tr></thead>
+      <tbody>{lat_rows}</tbody></table></div>
+    <p class="empty">{perf.get("client", {}).get("create", {}).get("n", 0)} create → stop → resume cycles of a {E(str(perf.get("shape", "?")))} {E(perf.get("template", "?"))} sandbox, kept-alive connection. A step counts as regressed only past both its ratio and its absolute margin. Host boot phases: {E(boot_line)}.</p>
+    {"<ul class='list new'>" + errs + "</ul>" if errs else ""}
+  </section>
+  <section>
+    <h2>Dynamic tests</h2>
+    <div class="card counts">
+      <div class="count"><b>{counts.get("pass", 0)}</b><span>pass</span></div>
+      <div class="count"><b>{len(m["fails"])}</b><span>fail</span></div>
+      <div class="count"><b>{len(m["new_fail"])}</b><span>new failures</span></div>
+      <div class="count"><b>{len(m["fixed"])}</b><span>fixed since reference</span></div>
+      <div class="count"><b>{counts.get("skip", 0)}</b><span>skipped</span></div>
+    </div>
+    <div class="card"><h2>New failures</h2>{"<ul class='list new'>" + new + "</ul>" if new else "<p class='empty'>None. Every failing check is known or failed on the reference too.</p>"}</div>
+    <div class="card"><h2>Known failures</h2>{"<ul class='list'>" + known + "</ul>" if known else "<p class='empty'>None.</p>"}</div>
+    {"<div class='card'><h2>Fixed since the reference</h2><ul class='list'>" + fixed + "</ul></div>" if fixed else ""}
+  </section>
+  <section>
+    <h2>Release proof</h2>
+    <div class="card"><dl class="kv">
+      <dt>Candidate</dt><dd class="mono">{E(meta.get("sha", "?"))}</dd>
+      <dt>Lane roll</dt><dd>{E(meta.get("roll_status", "—"))}</dd>
+      <dt>Lane serves</dt><dd class="mono">{E(str(perf.get("version", {}).get("sourceVersion", "?")))}</dd>
+      <dt>CH resume round</dt><dd class="mono">{ch_line}</dd>
+      <dt>Source</dt><dd>{E(meta.get("source", ""))}</dd>
+    </dl></div>
+  </section>
+  <footer>Generated {E(m["generated"])} by research_notes/autoeng-loop/preprod/preprod-gate.sh. Evidence: /var/lib/giga/preprod/{E(sha12)}/ on the bench CP.</footer>
+</main>
+"""
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dir", required=True)
+    ap.add_argument("--ref")
+    ap.add_argument("--known")
+    a = ap.parse_args()
+    m = build(a.dir, a.ref, a.known)
+    with open(os.path.join(a.dir, "metrics.json"), "w") as f:
+        json.dump(m, f, indent=1)
+    with open(os.path.join(a.dir, "report.html"), "w") as f:
+        f.write(render(m))
+    print(f"{m['verdict']}  " + "  ".join(f"{g['name']}={'pass' if g['ok'] else 'FAIL'}" for g in m["gates"]))
+    sys.exit({"PASS": 0, "FAIL": 1, "REVIEW": 3}[m["verdict"]])
+
+
+if __name__ == "__main__":
+    main()

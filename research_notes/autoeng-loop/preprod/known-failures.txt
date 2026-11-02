@@ -1,0 +1,3 @@
+# Checks that fail on the load lane for a reason that is not the release candidate.
+# One per line: <check name> <why>. A failing check listed here is "known"; any other failing
+# check that also passed on the reference run fails the gate. Remove a line when it is fixed.
