@@ -1026,6 +1026,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       name: body.name,
       image: body.image,
       state: 'building',
+      global: scope.orgId === null,
       message: 'build queued — poll GET /v1/templates to see state=ready (or state=failed with build_logs)',
     }, 202);
   })
