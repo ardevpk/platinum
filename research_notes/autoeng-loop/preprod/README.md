@@ -12,8 +12,11 @@ research_notes/autoeng-loop/preprod/preprod-gate.sh <sha> --quick   # light tier
 ```
 
 A full run takes about 35 minutes: roll and light tier ~8, latency ~2, heavy ~15, destructive ~10.
-`GIGA_DIR=/path/on/bench` runs the checks from a staged giga instead of `/opt/giga` (what `giga-sync.sh`
-deploys from `bench/main`), e.g. to prove a check fix before it merges.
+The checks run from `verify/giga` at the gate checkout's own commit, staged once per commit under
+`/var/lib/giga/preprod/giga/<rev>/` on the bench CP (with `/opt/giga/targets.json`), and the report names
+that commit. Every step uses it: the roll's light tier, the latency probe, heavy and destructive. The
+bench's shared `/opt/giga` is never touched (on 2026-11-02 it was still the 10-18 code: `giga-sync.sh`
+had not run since). `GIGA_DIR=/path/on/bench` runs another copy.
 
 Exit 0 **PASS**, 1 **FAIL**, 3 **REVIEW** (no reference to compare with yet), 2 environment (prod CH hash
 unreadable, lane on the wrong commit with `--no-roll`).

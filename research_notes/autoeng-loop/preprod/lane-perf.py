@@ -22,9 +22,9 @@ Usage: lane-perf.py [N] [target] > perf.json   (N cycles, default 10; target def
 A target other than lane runs the client probe only (no CP / DB / host joins): the gate uses it for
 the "prod now" column, which is context and never gates.
 """
-import json, re, statistics as st, subprocess, sys, time
+import json, os, re, statistics as st, subprocess, sys, time
 
-sys.path.insert(0, "/opt/giga")
+sys.path.insert(0, os.environ.get("GIGA_DIR", "/opt/giga"))  # the gate's staged giga, else the bench's
 from core import Target  # noqa: E402
 
 import http.client, ssl, urllib.parse  # noqa: E402

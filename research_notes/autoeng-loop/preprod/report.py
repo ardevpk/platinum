@@ -416,6 +416,7 @@ def render(m):
     <div class="card"><dl class="kv">
       <dt>Candidate</dt><dd class="mono">{E(meta.get("sha", "?"))}</dd>
       <dt>Lane roll</dt><dd>{E(meta.get("roll_status", "—"))}</dd>
+      <dt>Test harness</dt><dd class="mono">verify/giga @ {E(meta.get("giga", "/opt/giga"))}</dd>
       <dt>Each step saw</dt><dd class="mono">{E(" · ".join(f"{n} {v}" for n, v in m.get("lane_versions", [])) or "—")}</dd>
       <dt>CH resume round</dt><dd>{ch_line}</dd>
       <dt>Source</dt><dd>{E(meta.get("source", ""))}</dd>

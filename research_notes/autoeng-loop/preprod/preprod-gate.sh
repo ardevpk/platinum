@@ -56,7 +56,7 @@ PROD_KEY=${PROD_KEY:-$HOME/.ssh/platinum_prod_ed25519}
 PROD_CH_HOST=${PROD_CH_HOST:-ubuntu@51.158.248.121}
 OUT=${OUT:-$HOME/.cache/platinum-preprod/$SHA12}
 RUN=/var/lib/giga/preprod/$SHA12
-GIGA_DIR=${GIGA_DIR:-/opt/giga}   # giga on the bench CP (giga-sync.sh deploys bench/main there)
+GIGA_REV=$(git -C "$REPO" rev-parse --short=12 HEAD)
 SSHO=(-o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 -o ServerAliveInterval=15)
 bench() { ssh -i "$BENCH_KEY" "${SSHO[@]}" "$BENCH" "$@"; }
 log() { printf '[%s] %s\n' "$(date -u +%T)" "$*"; }
@@ -72,11 +72,24 @@ CH_WANT=$(ssh -i "$PROD_KEY" "${SSHO[@]}" "$PROD_CH_HOST" 'sha256sum /usr/local/
   || env_fail "cannot read prod's Cloud Hypervisor hash from $PROD_CH_HOST"
 log "prod CH $CH_WANT"
 
-# 2. roll + proof
+# 2. the test harness: verify/giga from this checkout's HEAD, staged once per commit on the bench
+#    CP, so a verdict names the exact checks it ran (/opt/giga is whatever giga-sync last installed).
+#    GIGA_DIR=<path on the bench CP> runs another copy instead.
 bench "mkdir -p $RUN"
+if [ -z "${GIGA_DIR:-}" ]; then
+  GIGA_DIR=/var/lib/giga/preprod/giga/$GIGA_REV
+  git -C "$REPO" diff --quiet HEAD -- verify/giga || log "verify/giga has uncommitted edits; the gate runs the committed $GIGA_REV"
+  git -C "$REPO" archive --format=tar HEAD verify/giga verify/compat | bench "set -e; G=$GIGA_DIR
+    if [ ! -f \$G/giga.py ]; then rm -rf \$G.stage && mkdir -p \$G.stage && tar -x -C \$G.stage
+      mv \$G.stage/verify/giga \$G && mv \$G.stage/verify/compat \$G/compat && rm -rf \$G.stage; else cat > /dev/null; fi
+    cp -p /opt/giga/targets.json \$G/targets.json"
+else
+  GIGA_REV="custom:$GIGA_DIR"
+fi
+log "giga $GIGA_REV at $GIGA_DIR"
 if [ "$ROLL" = 1 ]; then
   log "lane-roll $SHA12 --proof (build, deploy CP + hosts, giga correctness, CH round)"
-  rc=0; CH_WANT=$CH_WANT "$AUTO/lane-roll.sh" "$SHA" --proof || rc=$?
+  rc=0; CH_WANT=$CH_WANT GIGA_DIR=$GIGA_DIR "$AUTO/lane-roll.sh" "$SHA" --proof || rc=$?
   log "lane-roll exit $rc"
 else
   have=$(bench "curl -s --max-time 10 http://78.232.61.154:3000/ | python3 -c 'import sys,json; print(json.load(sys.stdin).get(\"sourceVersion\",\"\"))'" || true)
@@ -92,10 +105,10 @@ case "$ROLL_STATUS" in
   PASS*)
     scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$HERE/lane-perf.py" "$BENCH:$RUN/lane-perf.py"
     log "lane-perf: $CYCLES cycles on the lane"
-    bench "cd /opt/giga && /usr/local/bin/lane-run preprod-perf-$SHA12 --wait 1800 -- python3 -I $RUN/lane-perf.py $CYCLES lane > $RUN/perf.json" \
+    bench "cd $GIGA_DIR && GIGA_DIR=$GIGA_DIR /usr/local/bin/lane-run preprod-perf-$SHA12 --wait 1800 -- python3 -I $RUN/lane-perf.py $CYCLES lane > $RUN/perf.json" \
       || log "lane-perf failed; the report shows it"
     log "prod context: $CYCLES client-only cycles"
-    bench "cd /opt/giga && python3 -I $RUN/lane-perf.py $CYCLES prod > $RUN/prod.json" || log "prod probe failed; context only"
+    bench "cd $GIGA_DIR && GIGA_DIR=$GIGA_DIR python3 -I $RUN/lane-perf.py $CYCLES prod > $RUN/prod.json" || log "prod probe failed; context only"
     if [ "$SUITE" = full ]; then
       # After the latency probe, so destructive checks (forced evictions, disk-only resumes) never
       # touch the boxes or caches the latency numbers come from. Heavy runs two at a time; the
@@ -141,7 +154,7 @@ python3 - "$OUT/meta.json" <<EOF
 import json, sys
 json.dump({"sha": "$SHA", "sha12": "$SHA12", "rev": "$REV", "subject": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$SUBJECT"),
            "started": "$STARTED", "finished": "$FINISHED", "ch_want": "$CH_WANT",
-           "suite": "$SUITE", "full_rc": "$FULL_RC",
+           "suite": "$SUITE", "full_rc": "$FULL_RC", "giga": "$GIGA_REV",
            "roll_status": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$ROLL_STATUS"),
            "reference": "$REF", "lane": "78.232.61.154 + 62.210.216.178, 62.210.216.164",
            "source": "preprod-gate.sh $REV"}, open(sys.argv[1], "w"), indent=1)
