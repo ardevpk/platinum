@@ -18,7 +18,7 @@ that commit. Every step uses it: the roll's light tier, the latency probe, heavy
 bench's shared `/opt/giga` is never touched (on 2026-11-02 it was still the 10-18 code: `giga-sync.sh`
 had not run since). `GIGA_DIR=/path/on/bench` runs another copy.
 
-Exit 0 **PASS**, 1 **FAIL**, 3 **REVIEW** (no reference to compare with yet), 2 environment (prod CH hash
+Exit 0 **PASS**, 1 **FAIL**, 3 **REVIEW** (no reference to compare with yet, or a `--quick` run), 2 environment (prod CH hash
 unreadable, lane on the wrong commit with `--no-roll`).
 
 ## What it proves
@@ -54,10 +54,11 @@ lane cannot catch a regression in that path, and its absolute times are not prod
 
 ## Where things land
 
-- Laptop: `~/.cache/platinum-preprod/<sha12>/` holds `meta.json`, `giga.jsonl`, `giga-full.jsonl`,
+- Laptop: `~/.cache/platinum-preprod/<sha12>-<UTC time>/` (one dir per run) holds `meta.json`, `giga.jsonl`, `giga-full.jsonl`,
   `ch_round.json`, `perf.json`, `prod.json`, `parity.json`, `metrics.json` and `report.html`
   (self-contained, light and dark).
-- Bench CP: the same under `/var/lib/giga/preprod/<sha12>/`.
+- Bench CP: the same under `/var/lib/giga/preprod/<sha12>-<UTC time>/`. `REFERENCE` there names the
+  reference run; only a full run (not `--quick`) becomes it.
 
 ## Sharing the lane
 

@@ -54,8 +54,10 @@ BENCH=${BENCH:-root@78.232.61.137}
 BENCH_KEY=${BENCH_KEY:-$HOME/.ssh/pt_bench_ed25519}
 PROD_KEY=${PROD_KEY:-$HOME/.ssh/platinum_prod_ed25519}
 PROD_CH_HOST=${PROD_CH_HOST:-ubuntu@51.158.248.121}
-OUT=${OUT:-$HOME/.cache/platinum-preprod/$SHA12}
-RUN=/var/lib/giga/preprod/$SHA12
+# One evidence dir per run (a re-measure of the same commit never overwrites a full run's evidence).
+RUN_ID=$SHA12-$(date -u +%Y%m%dT%H%M%SZ)
+OUT=${OUT:-$HOME/.cache/platinum-preprod/$RUN_ID}
+RUN=/var/lib/giga/preprod/$RUN_ID
 GIGA_REV=$(git -C "$REPO" rev-parse --short=12 HEAD)
 SSHO=(-o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 -o ServerAliveInterval=15)
 bench() { ssh -i "$BENCH_KEY" "${SSHO[@]}" "$BENCH" "$@"; }
@@ -152,7 +154,7 @@ REF=$(bench "cat /var/lib/giga/preprod/REFERENCE 2>/dev/null" || true)
 FINISHED=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 python3 - "$OUT/meta.json" <<EOF
 import json, sys
-json.dump({"sha": "$SHA", "sha12": "$SHA12", "rev": "$REV", "subject": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$SUBJECT"),
+json.dump({"sha": "$SHA", "sha12": "$SHA12", "run_id": "$RUN_ID", "rev": "$REV", "subject": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$SUBJECT"),
            "started": "$STARTED", "finished": "$FINISHED", "ch_want": "$CH_WANT",
            "suite": "$SUITE", "full_rc": "$FULL_RC", "giga": "$GIGA_REV",
            "roll_status": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$ROLL_STATUS"),
@@ -164,7 +166,7 @@ for f in giga.jsonl giga-full.jsonl ch_round.json perf.json prod.json; do
   scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$BENCH:$RUN/$f" "$OUT/$f" 2>/dev/null || true
 done
 REFDIR=""
-if [ -n "$REF" ] && [ "$REF" != "$SHA12" ]; then
+if [ -n "$REF" ] && [ "$REF" != "$RUN_ID" ]; then
   REFDIR=$HOME/.cache/platinum-preprod/$REF; mkdir -p "$REFDIR"
   for f in meta.json giga.jsonl giga-full.jsonl perf.json; do
     scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$BENCH:/var/lib/giga/preprod/$REF/$f" "$REFDIR/$f" 2>/dev/null || true
@@ -172,9 +174,11 @@ if [ -n "$REF" ] && [ "$REF" != "$SHA12" ]; then
 fi
 vrc=0; python3 "$HERE/report.py" --dir "$OUT" ${REFDIR:+--ref "$REFDIR"} --known "$HERE/known-failures.txt" || vrc=$?
 scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$OUT/metrics.json" "$OUT/report.html" "$OUT/parity.json" "$BENCH:$RUN/" 2>/dev/null || true
-if [ "$vrc" = 0 ] || [ "$SETREF" = 1 ]; then
-  bench "echo $SHA12 > /var/lib/giga/preprod/REFERENCE"
-  log "reference is now $SHA12"
+# Only a full run can become the reference (a --quick run has no heavy/destructive results and
+# can never PASS); --set-reference forces it.
+if { [ "$vrc" = 0 ] && [ "$SUITE" = full ]; } || [ "$SETREF" = 1 ]; then
+  bench "echo $RUN_ID > /var/lib/giga/preprod/REFERENCE"
+  log "reference is now $RUN_ID"
 fi
 log "report: $OUT/report.html (bench: $RUN/report.html)"
 exit "$vrc"

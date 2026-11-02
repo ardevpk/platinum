@@ -169,8 +169,8 @@ def build(run, refdir, knownpath):
     ]
     if not all(g["ok"] for g in gates):
         verdict = "FAIL"
-    elif not refdir or not ref_perf:
-        verdict = "REVIEW"
+    elif not refdir or not ref_perf or suite != "full":
+        verdict = "REVIEW"  # nothing to compare with, or a --quick run (light tier only)
     else:
         verdict = "PASS"
     return {
@@ -370,7 +370,7 @@ def render(m):
     <span class="eyebrow">Load lane · pre-prod gate</span>
     <div class="headline"><h1>Release candidate <span class="mono">{E(sha12)}</span></h1><span class="verdict v-{E(m["verdict"])}">{E(m["verdict"])}</span></div>
     <div class="facts">
-      <span>Compared with <b class="mono">{E(ref.get("sha12", "no reference"))}</b></span>
+      <span>Compared with <b class="mono">{E(ref.get("run_id") or ref.get("sha12", "no reference"))}</b></span>
       <span>Ran <b>{E(started)}</b> → <b>{E(finished)}</b></span>
       <span>Lane <b>{E(meta.get("lane", "78.232.61.154 + 2 hosts"))}</b></span>
       <span>Prod CH <b class="mono">{E(meta.get("ch_want", "?"))}</b></span>
@@ -422,7 +422,7 @@ def render(m):
       <dt>Source</dt><dd>{E(meta.get("source", ""))}</dd>
     </dl></div>
   </section>
-  <footer>Generated {E(m["generated"])} by research_notes/autoeng-loop/preprod/preprod-gate.sh. Evidence: /var/lib/giga/preprod/{E(sha12)}/ on the bench CP.</footer>
+  <footer>Generated {E(m["generated"])} by research_notes/autoeng-loop/preprod/preprod-gate.sh. Evidence: /var/lib/giga/preprod/{E(meta.get("run_id", sha12))}/ on the bench CP.</footer>
 </main>
 """
 
