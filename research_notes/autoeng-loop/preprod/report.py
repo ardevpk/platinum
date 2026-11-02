@@ -174,6 +174,8 @@ def build(run, refdir, knownpath):
     else:
         verdict = "PASS"
     return {
+        # evidence/gate_eval.py (main) turns this into a feature-evidence eval block.
+        "schema": "platinum.preprod-gate/v1",
         "verdict": verdict, "generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "meta": meta, "ref_meta": ref_meta, "gates": gates, "counts": counts, "suite": suite,
         "tiers": tiers, "not_run": not_run, "skipped": skipped, "lane_versions": seen,

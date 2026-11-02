@@ -67,6 +67,12 @@ lane cannot catch a regression in that path, and its absolute times are not prod
 cutting into it. A roll moves the lane to the candidate: a Benchmaxxer reference measured on another
 commit stays valid only for that commit's cohorts (see `pr-bench/README.md`).
 
+## Feature evidence
+
+`metrics.json` (`"schema": "platinum.preprod-gate/v1"`) is what a feature's evidence file cites: on main,
+`python3 evidence/gate_eval.py <run dir>/metrics.json` prints the `eval` block, and `evidence/check.py` refuses a
+run that is not PASS, left a check unrun, or regressed a latency step (AGENTS.md, evidence/README.md).
+
 ## Making it mandatory (later)
 
 The gate is manual for now. To require it before `promote-prod.yml`: run it from a workflow on the
