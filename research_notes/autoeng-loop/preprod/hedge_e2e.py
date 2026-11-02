@@ -94,6 +94,11 @@ try:
     out["silenced"] = {"ports": chosen, "of_connections": len(ports)}
     print(f"silenced {len(chosen)} of {len(ports)} CP DB connections: {chosen}", file=sys.stderr)
     out["silent"] = load(path, SECONDS)
+    # Before the rules come off: which silenced sockets are still established. A socket the CP
+    # ended (recycleSilent) is gone from the list; one nobody ended is still there.
+    est = cp(f"ss -tnH state established '( dport = :5432 )' | grep 'pid={pid},' || true")
+    alive = sorted({p for p in chosen if f"127.0.0.1:{p} " in est})
+    out["silenced_still_established"] = {"ports": alive, "count": len(alive), "of": len(chosen)}
     # Prove the fault was real: the DROP rules must have dropped packets.
     counts = cp("iptables -L OUTPUT -v -n -x | awk '/DROP/ && /5432/ {s+=$1} END {print s+0}'").strip()
     out["dropped_packets"] = int(counts or 0)
