@@ -52,6 +52,22 @@ package vold
 // the prefetch (1, 2, 4 ... traceMaxSkip mounts), while still recording. An
 // unhelpful trace costs one mount's prefetch, not every mount's.
 //
+// What was just written is prefetched too. A checkpoint handoff is a
+// writer saving a large file and a new sandbox, on any host, opening the
+// commit and reading the file back: its blocks were never read by any
+// mount, so no trace has them, and a cold sequential read of them goes at
+// the readahead's pace. The commit knows them: each commit stores, in the
+// same file, its recent blocks (the blocks the mount's commits wrote, the
+// newest commit's first, then the list the mount opened with, at most
+// traceMaxBlocks). A commit with an intent stores it while its blocks
+// upload, so it is usually in the commit's directory by the time the commit
+// is visible (a small commit without one stores it after landing, as the
+// rest of the trace always was); the control plane copies it with the
+// commit on a fork, and drops it with the intent of a commit that never
+// landed. A fresh mount fetches them after the stable blocks, in ascending
+// block order (the order a read of a file mostly goes in), under the same
+// bounds, backoff and verification as the rest of the trace.
+//
 // Prefetch: the chosen blocks run through the prewarm (prewarm.go) in trace
 // order, in a lane of its own ("pf/<volume>") that is not a demand lane, so
 // the store's slots kept for guest reads stay free. It is bounded by
@@ -71,6 +87,7 @@ import (
 	"math/bits"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -82,7 +99,7 @@ const (
 	traceFile = "boottrace.bin"
 	// traceMagic starts an encoded trace; traceVersion follows it.
 	traceMagic   = "PTBT"
-	traceVersion = 2
+	traceVersion = 3
 	// traceMaxBlocks bounds a trace (and so its prefetch: 4 GiB).
 	traceMaxBlocks = 4096
 	// A block is prefetched once traceStableMounts of the last
@@ -135,6 +152,9 @@ type bootTraceDoc struct {
 	// Skip: the mounts left that do not prefetch; Backoff: how many the
 	// next poor prefetch makes skip.
 	Skip, Backoff uint8
+	// Recent: the blocks the commit's lineage wrote last, newest first
+	// (version 3; a version 2 trace has none).
+	Recent []int64
 }
 
 // plan is what a mount with this trace prefetches, in order.
@@ -147,12 +167,25 @@ func (d *bootTraceDoc) plan() []int64 {
 		limit = min(limit, 2*int(d.Used)+traceGrowBlocks)
 	}
 	var out []int64
+	in := map[int64]bool{}
 	for _, e := range d.Entries {
 		if len(out) == limit {
 			break
 		}
 		if e.stable() {
 			out = append(out, e.Blk)
+			in[e.Blk] = true
+		}
+	}
+	recent := slices.Clone(d.Recent)
+	slices.Sort(recent)
+	for _, b := range recent {
+		if len(out) == traceMaxBlocks {
+			break
+		}
+		if !in[b] {
+			in[b] = true
+			out = append(out, b)
 		}
 	}
 	return out
@@ -160,7 +193,8 @@ func (d *bootTraceDoc) plan() []int64 {
 
 // encodeTrace: magic, version, Fetched, Used, Skip, Backoff, the entry
 // count, then per entry the zig-zag varint delta from the previous block
-// and its Seen byte, then a CRC-32 of everything before it.
+// and its Seen byte, then the recent count and each recent block's zig-zag
+// varint delta from the one before, then a CRC-32 of everything before it.
 func encodeTrace(d bootTraceDoc) []byte {
 	b := make([]byte, 0, 24+len(d.Entries)*4)
 	b = append(b, traceMagic...)
@@ -174,6 +208,12 @@ func encodeTrace(d bootTraceDoc) []byte {
 		b = binary.AppendVarint(b, e.Blk-prev)
 		b = append(b, e.Seen)
 		prev = e.Blk
+	}
+	b = binary.AppendUvarint(b, uint64(len(d.Recent)))
+	prev = 0
+	for _, blk := range d.Recent {
+		b = binary.AppendVarint(b, blk-prev)
+		prev = blk
 	}
 	return binary.LittleEndian.AppendUint32(b, crc32.ChecksumIEEE(b))
 }
@@ -191,8 +231,9 @@ func decodeTrace(b []byte) (*bootTraceDoc, error) {
 	if crc32.ChecksumIEEE(body) != sum {
 		return nil, errBadTrace
 	}
-	if body[len(traceMagic)] != traceVersion {
-		return nil, fmt.Errorf("vold: boot trace version %d", body[len(traceMagic)])
+	ver := body[len(traceMagic)]
+	if ver != traceVersion && ver != 2 {
+		return nil, fmt.Errorf("vold: boot trace version %d", ver)
 	}
 	p := body[len(traceMagic)+1:]
 	uv := func() (uint64, bool) {
@@ -228,6 +269,26 @@ func decodeTrace(b []byte) (*bootTraceDoc, error) {
 		}
 		d.Entries = append(d.Entries, traceEntry{Blk: prev, Seen: p[k]})
 		p = p[k+1:]
+	}
+	if ver >= 3 {
+		n, ok := uv()
+		if !ok || n > traceMaxBlocks {
+			return nil, errBadTrace
+		}
+		d.Recent = make([]int64, 0, n)
+		prev = 0
+		for range n {
+			dl, k := binary.Varint(p)
+			if k <= 0 {
+				return nil, errBadTrace
+			}
+			prev += dl
+			if prev < 0 {
+				return nil, errBadTrace
+			}
+			d.Recent = append(d.Recent, prev)
+			p = p[k:]
+		}
 	}
 	if len(p) != 0 {
 		return nil, errBadTrace
@@ -304,7 +365,10 @@ func mergeTrace(read []int64, inh *bootTraceDoc, prefetched []int64, nb int64) b
 type bootTrace struct {
 	// on: recording; set for a fresh mount, cleared once the window ends.
 	on atomic.Bool
-	mu sync.Mutex
+	// carry: the mount's commits carry a trace (a fresh open of a whole
+	// volume, traceable); a root disk's or a sub_path mount's do not.
+	carry atomic.Bool
+	mu    sync.Mutex
 	// start: the first base read; the window runs from it.
 	start time.Time
 	seen  map[int64]struct{}
@@ -313,6 +377,9 @@ type bootTrace struct {
 	// its prefetch took (nil: none ran).
 	inherited  *bootTraceDoc
 	prefetched []int64
+	// inheritedRecent: the opened commit's recent blocks; own: those of the
+	// mount's landed commits (nil: none wrote a block yet).
+	inheritedRecent, own []int64
 	// cur is what the mount's commits carry: the inherited trace until the
 	// window ends, the merged one after.
 	cur atomic.Pointer[bootTraceDoc]
@@ -339,6 +406,7 @@ func (m *Mount) startBootTrace() {
 	ctx, cancel := context.WithTimeout(m.d.ctx, tracePrefetchTimeout)
 	t.stop = cancel
 	t.mu.Unlock()
+	t.carry.Store(true)
 	t.on.Store(true)
 	st := m.snapshotState()
 	t.wg.Add(1)
@@ -379,6 +447,7 @@ func (m *Mount) prefetchTrace(ctx context.Context, st mountState) {
 	}
 	t := &m.trace
 	t.mu.Lock()
+	t.inheritedRecent = doc.Recent
 	if t.on.Load() {
 		t.inherited = doc
 		if len(blks) > 0 {
@@ -446,6 +515,7 @@ func (m *Mount) endTrace() {
 	var merged bootTraceDoc
 	if len(read) > 0 {
 		merged = mergeTrace(read, t.inherited, t.prefetched, int64(len(m.ls.Load().base.Blocks)))
+		merged.Recent = t.inheritedRecent
 		t.cur.Store(&merged)
 		t.wg.Add(1)
 	}
@@ -479,18 +549,62 @@ func (m *Mount) closeTrace() {
 	}
 }
 
-// carryTrace gives a commit the mount just landed the mount's trace, in the
-// background.
-func (m *Mount) carryTrace(ref CommitRef) {
-	p := m.trace.cur.Load()
-	if p == nil || len(p.Entries) == 0 || ref.CommitID == "" {
+// carryTrace gives a commit of the mount the mount's trace with recent as
+// its recent blocks, in the background. It is called while the commit's
+// blocks upload: a commit that never lands leaves a hint nothing reads.
+func (m *Mount) carryTrace(ref CommitRef, recent []int64) {
+	if !m.trace.carry.Load() {
+		return
+	}
+	var doc bootTraceDoc
+	if p := m.trace.cur.Load(); p != nil {
+		doc = *p
+	}
+	doc.Recent = recent
+	if (len(doc.Entries) == 0 && len(doc.Recent) == 0) || ref.CommitID == "" {
 		return
 	}
 	m.trace.wg.Add(1)
 	go func() {
 		defer m.trace.wg.Done()
-		m.storeTrace(m.snapshotState(), ref, *p)
+		m.storeTrace(m.snapshotState(), ref, doc)
 	}()
+}
+
+// recentAfter is the recent blocks of a commit that wrote dirty and made
+// img: its own non-zero blocks in ascending order, then those of the
+// mount's earlier commits, then the list the mount opened with, each once,
+// at most traceMaxBlocks, none past img's end. A reader that writes a little
+// (a log, the filesystem's own updates) keeps what its writer wrote behind
+// its own writes.
+func (m *Mount) recentAfter(img *ImageMap, dirty []int64) []int64 {
+	t := &m.trace
+	t.mu.Lock()
+	own, inherited := t.own, t.inheritedRecent
+	t.mu.Unlock()
+	nb := int64(len(img.Blocks))
+	out := make([]int64, 0, min(traceMaxBlocks, len(dirty)+len(own)+len(inherited)))
+	seen := make(map[int64]bool, cap(out))
+	for _, l := range [][]int64{dirty, own, inherited} {
+		for _, b := range l {
+			if len(out) == traceMaxBlocks {
+				return out
+			}
+			if b >= 0 && b < nb && !seen[b] && !img.Blocks[b].IsZero() {
+				seen[b] = true
+				out = append(out, b)
+			}
+		}
+	}
+	return out
+}
+
+// noteRecent records a landed commit's recent blocks as the mount's own.
+func (m *Mount) noteRecent(img *ImageMap, dirty []int64) {
+	r := m.recentAfter(img, dirty)
+	m.trace.mu.Lock()
+	m.trace.own = r
+	m.trace.mu.Unlock()
 }
 
 // storeTrace writes es as ref's trace: beside the image on this host and in
