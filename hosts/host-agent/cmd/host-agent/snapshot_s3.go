@@ -190,6 +190,30 @@ var sidecarFileNames = []string{"config.json", "state.json", "stop-meta.json"}
 // could not tell that a share the image holds is no longer served (VolCapability 11).
 var optionalSidecarFileNames = []string{volMetaFile, volShareSnapFile}
 
+// hotSidecarFileName is Cloud Hypervisor's wake-up page list (patch 0008): the
+// guest-physical pages its last on-demand restore served first, written beside
+// memory-ranges by the next snapshot (at most 65,536 pages, 512 KiB). A local
+// resume has it; a resume through CAS lost it, because the sidecar did not
+// carry it, so every remote restore warmed every data byte of the image (2.4 GB
+// for an 8 GiB guest on the bench twin) and CH had no wake-up set to replay.
+const hotSidecarFileName = "memory-hot"
+
+// sidecarCarriesHotPages reports whether the uploader packs memory-hot into the
+// sidecar. Readers accept it unconditionally; the writer waits for
+// PT_SIDECAR_MEMORY_HOT=1 because an older host refuses a sidecar with an entry
+// it does not know, so the flag goes on only once every host runs this reader.
+func sidecarCarriesHotPages() bool { return os.Getenv("PT_SIDECAR_MEMORY_HOT") == "1" }
+
+// sidecarNames lists the stop-snap files the uploader packs, in order: the
+// required trio, then the optional ones, then memory-hot when enabled.
+func sidecarNames() []string {
+	names := append(append([]string(nil), sidecarFileNames...), optionalSidecarFileNames...)
+	if sidecarCarriesHotPages() {
+		names = append(names, hotSidecarFileName)
+	}
+	return names
+}
+
 // uploadVMDirToS3 pushes the sandbox's rootfs + stop-snap to S3.
 // Returns partial refs on partial success — the caller writes whichever
 // keys are populated and the cross-host pull respects the same per-field
@@ -296,7 +320,7 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 	sidecarBuf := &bytes.Buffer{}
 	tw := tar.NewWriter(sidecarBuf)
 	var nIncluded int
-	for i, name := range append(append([]string(nil), sidecarFileNames...), optionalSidecarFileNames...) {
+	for i, name := range sidecarNames() {
 		optional := i >= len(sidecarFileNames)
 		p := filepath.Join(jailDir, "stop-snap", name)
 		data, rerr := os.ReadFile(p)
@@ -590,7 +614,22 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 				// Runs inside this goroutine so it overlaps with the rootfs
 				// materialize alongside it.
 				prefaultAt := time.Now()
-				warmOneSnapshot(snapDir)
+				if !background && fetchedHotPlan(snapDir) {
+					// A foreground fetch is followed at once by the resume, and
+					// this warm is on its critical path: the memory side
+					// (materialize + full warm, ~357 + ~390 ms on the bench
+					// twin) outlasted the rootfs materialize (~550 ms) beside
+					// it. With the guest's wake-up pages in hand (memory-hot,
+					// PT_RESUME_SYNC_WARM_HOT) the resume's own sync warm reads
+					// only those (≤256 MiB instead of every data byte), so run
+					// that one here; the resume then finds them resident.
+					// Without memory-hot keep the full sequential read: the
+					// parallel data warm only moved the time into the rootfs
+					// materialize it shares the disk with (twin ABBA, 2026-11-02).
+					warmStopSnapMemorySync(sandboxID, snapDir, stopSnapSyncWarmBudget())
+				} else {
+					warmOneSnapshot(snapDir)
+				}
 				prefaultMS = time.Since(prefaultAt).Milliseconds()
 			}
 			errs <- ferr{name: "memory", err: err, materializeMS: materializeMS, prefaultMS: prefaultMS}
@@ -823,6 +862,7 @@ func untarBytesInto(body []byte, destDir string) error {
 	for _, name := range optionalSidecarFileNames {
 		allowed[name] = struct{}{}
 	}
+	allowed[hotSidecarFileName] = struct{}{} // accepted whether or not this host writes it
 	seen := make(map[string]struct{}, len(sidecarFileNames))
 	for {
 		hdr, err := tr.Next()
