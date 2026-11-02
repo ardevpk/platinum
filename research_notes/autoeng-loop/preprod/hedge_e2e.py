@@ -24,6 +24,7 @@ CP_KEY = "/root/.ssh/lane_cp_ed25519"
 SSHO = ["-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=15"]
 SECONDS = int(os.environ.get("SECONDS_PER_PHASE", "40"))
 CONCURRENCY = int(os.environ.get("CONCURRENCY", "16"))
+SILENCE = int(os.environ.get("SILENCE", "5"))   # how many of the CP's DB connections go silent
 
 
 def cp(cmd):
@@ -59,7 +60,8 @@ def load(path, seconds):
     v = sorted(lat)
     q = lambda p: round(v[min(len(v) - 1, int(len(v) * p))]) if v else None
     return {"n": len(v), "p50": round(st.median(v)) if v else None, "p90": q(0.9), "p99": q(0.99), "max": round(v[-1]) if v else None,
-            "over_5s": sum(1 for x in v if x > 5000), "over_10s": sum(1 for x in v if x > 10000), "errors": len(errors),
+            "over_5s": sum(1 for x in v if x > 5000), "over_10s": sum(1 for x in v if x > 10000),
+            "answered_5_to_8s": sum(1 for x in v if 5000 < x <= 8000), "errors": len(errors),
             "error_codes": sorted(set(errors))[:5]}
 
 
@@ -77,22 +79,33 @@ try:
     out["baseline"] = load(path, SECONDS)
     print(f"baseline {out['baseline']}", file=sys.stderr)
     pid = cp("systemctl show -p MainPID --value platinum-lane-cp").strip()
-    conns = [l.split()[3] for l in cp(f"ss -tnp state established | grep 'pid={pid},' | grep ' 127.0.0.1:5432 '").splitlines() if l.strip()]
-    ports = [c.rsplit(":", 1)[1] for c in conns if c.startswith("127.0.0.1:")]
-    if not ports:
-        raise RuntimeError("no CP -> 127.0.0.1:5432 connection to silence")
-    port = ports[len(ports) // 2]
-    rules = [f"OUTPUT -o lo -p tcp --sport {port} --dport 5432 -j DROP", f"OUTPUT -o lo -p tcp --sport 5432 --dport {port} -j DROP"]
+    # `ss state established` drops the State column: Recv-Q Send-Q Local Peer Process.
+    rows = [l.split() for l in cp(f"ss -tnp state established '( dport = :5432 )' | grep 'pid={pid},'").splitlines() if l.strip()]
+    ports = sorted({r[2].rsplit(":", 1)[1] for r in rows if len(r) >= 4 and r[3].endswith(":5432") and r[2].startswith("127.0.0.1:")})
+    if len(ports) < 2:
+        raise RuntimeError(f"found {len(ports)} CP -> 127.0.0.1:5432 connections; need at least 2")
+    chosen = ports[:: max(1, len(ports) // SILENCE)][:SILENCE]
+    for port in chosen:
+        rules += [f"OUTPUT -o lo -p tcp --sport {port} --dport 5432 -j DROP", f"OUTPUT -o lo -p tcp --sport 5432 --dport {port} -j DROP"]
     undo = "; ".join(f"iptables -D {r} 2>/dev/null" for r in rules)
     cp(f"systemd-run --quiet --collect --on-active=120 /bin/sh -c '{undo}'")   # the safety net
     for r in rules:
         cp(f"iptables -I {r}")
-    out["silenced"] = {"port": port, "of_connections": len(ports)}
-    print(f"silenced 127.0.0.1:{port} (one of {len(ports)})", file=sys.stderr)
+    out["silenced"] = {"ports": chosen, "of_connections": len(ports)}
+    print(f"silenced {len(chosen)} of {len(ports)} CP DB connections: {chosen}", file=sys.stderr)
     out["silent"] = load(path, SECONDS)
+    # Prove the fault was real: the DROP rules must have dropped packets.
+    counts = cp("iptables -L OUTPUT -v -n -x | awk '/DROP/ && /5432/ {s+=$1} END {print s+0}'").strip()
+    out["dropped_packets"] = int(counts or 0)
+    if not out["dropped_packets"]:
+        out["error"] = "fault not applied: the DROP rules matched no packet"
     print(f"silent {out['silent']}", file=sys.stderr)
-    hedges = cp("journalctl -u platinum-lane-cp --since '-3min' --no-pager -o cat | grep -c '\\[db.hedge\\]' || true").strip()
-    out["hedge_log_lines"] = int(hedges or 0)
+    # journald drops a unit's lines past its rate limit ("Suppressed N messages"): every
+    # [req] line counts, so under this load the counts below are a floor.
+    log = cp("journalctl -u platinum-lane-cp --since '-3min' --no-pager -o cat | grep -E '\\[db\\.(hedge|silent)\\]|Suppressed' || true")
+    out["hedge_log_lines"] = sum(1 for l in log.splitlines() if "[db.hedge]" in l)
+    out["silent_recycled_log_lines"] = sum(1 for l in log.splitlines() if "[db.silent]" in l)
+    out["journald_suppressed"] = sum(int(w) for l in log.splitlines() if "Suppressed" in l for w in l.split() if w.isdigit())
 except Exception as e:  # noqa: BLE001
     out["error"] = f"{type(e).__name__}: {str(e)[:300]}"
 finally:
