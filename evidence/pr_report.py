@@ -279,10 +279,10 @@ def effect_chart(doc):
         top = max(pct)
         capped = top > RELATIVE_CAP
         return chart(f"Effect: {feature}, after as % of before (line 100 %{f', bars capped at {RELATIVE_CAP} %' if capped else ''})",
-                     [_words(m.get("name"), 24) for m in rel], [min(v, RELATIVE_CAP) for v in pct], [100] * len(rel), y="% of before")
+                     _axis_labels([m.get("name") for m in rel], 24), [min(v, RELATIVE_CAP) for v in pct], [100] * len(rel), y="% of before")
     group = group[:6]
     return chart(f"Effect: {feature} in {unit} (bars after, line before)",
-                 [_words(m.get("name"), 24) for m in group], [m["after"] for m in group], [m["before"] for m in group], y=unit)
+                 _axis_labels([m.get("name") for m in group], 24), [m["after"] for m in group], [m["before"] for m in group], y=unit)
 
 
 # A 30x change would flatten every other bar; the table below the panel keeps the exact numbers.
@@ -300,6 +300,27 @@ def tiers_chart(gate):
     note = ", ".join(x for x in [f"{lost} fail" if lost else "", f"{skipped} skip" if skipped else ""] if x)
     title = f"Pre-prod gate dynamic tests per tier ({_n(t.get('pass'))}/{_n(t.get('total'))} pass{'; ' + note if note else ''}; bars pass, line checks)"
     return chart(title, list(tiers), [int(v.get("pass") or 0) for v in tiers.values()], [int(v.get("checks") or 0) for v in tiers.values()], y="tests")
+
+
+def _axis_labels(names, limit):
+    """Axis labels for one chart's metrics: whole words up to `limit`, never two alike. Only when
+    two would read the same are the words every name starts with dropped (a shared
+    "cp-roundtrips", cut to `limit`, was all two of #2578's bars showed); a repeat left after
+    that gets #2, #3."""
+    plain = [_words(n or "", limit) for n in names]
+    if len(set(plain)) == len(plain):
+        return plain
+    toks = [" ".join(str(n or "").split()).split(" ") for n in names]
+    k = 0
+    if len(toks) > 1:
+        while all(len(t) > k + 1 for t in toks) and len({t[k] for t in toks}) == 1:
+            k += 1
+    out, seen = [], {}
+    for t in toks:
+        lab = _words(" ".join(t[k:]), limit)
+        seen[lab] = seen.get(lab, 0) + 1
+        out.append(lab if seen[lab] == 1 else f"{lab} #{seen[lab]}")
+    return out
 
 
 def _words(s, limit):
@@ -351,6 +372,9 @@ def summarize_jobs(jobs):
         "total": len(jobs), "ran": len(ran),
         "ok": sum(1 for j in ran if j.get("conclusion") == "success"),
         "failed": [j["name"] for j in ran if j.get("conclusion") in ("failure", "timed_out")],
+        # A cancelled job (a newer push superseded its run, or someone stopped it) proved
+        # nothing: counted neither ok nor failed, 15 of them read "✅ 0/15 CI jobs" (#2583).
+        "cancelled": [j["name"] for j in ran if j.get("status") == "completed" and j.get("conclusion") == "cancelled"],
         "pending": [j["name"] for j in jobs if j.get("status") != "completed"],
         "tests": t,
     }
@@ -376,6 +400,9 @@ def render(pr, run, jobs, evidence, generated=None):
     gt = (f"gate {gates[0].get('verdict')}" if gates else "no gate run")
     if s["pending"]:
         icon, head = "⏳", f"CI running: {s['ok']}/{s['ran']} jobs done · {ev} · {gt}"
+    elif s["cancelled"] and not s["failed"]:
+        icon, head = "⚠️", (f"{s['ok']}/{s['ran']} CI jobs passed, {_pl(len(s['cancelled']), 'job')} cancelled"
+                            f" (superseded or stopped: no result) · {ev} · {gt}")
     else:
         icon = "✅" if not s["failed"] and ev_ok and gate_ok else "❌"
         head = f"{ci} · {ev} · {gt}"
@@ -387,7 +414,7 @@ def render(pr, run, jobs, evidence, generated=None):
         if d.get("claim"):
             L += [f"> {_cell(d['claim'], 240)}", ""]
     # One table: the three verdicts.
-    ci_cell = (f"{'✅' if not s['failed'] and not s['pending'] else ('⏳' if s['pending'] else '❌')} "
+    ci_cell = (f"{'⏳' if s['pending'] else ('❌' if s['failed'] else ('⚠️' if s['cancelled'] else '✅'))} "
                f"{_n(tt['pass'])} pass · {_n(tt['fail'])} fail · {_n(tt['skip'])} skip")
     if docs:
         p, d, probs = docs[0]

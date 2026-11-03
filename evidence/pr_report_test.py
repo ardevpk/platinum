@@ -80,6 +80,16 @@ class RenderTests(unittest.TestCase):
         return pr_report.render(pr, RUN, jobs, [("evidence/2487-db-econnreset-transient.json", DOC, [])] if evidence is None else evidence,
                                 generated="2026-11-02 17:00 UTC")
 
+    def test_a_cancelled_run_is_no_result_not_green(self):
+        # #2583: a push superseded the first Tests run; its 15 cancelled jobs read "✅ 0/15 CI jobs".
+        md = self.render([job("api-int", "cancelled", tests={}), job("api-unit", "cancelled", tests={}), job("edge", "skipped", tests={})])
+        head = md.splitlines()[1]
+        self.assertTrue(head.startswith("## ⚠️ 0/2 CI jobs passed, 2 jobs cancelled (superseded or stopped: no result)"), head)
+        self.assertNotIn("✅ 0", md)
+        # One cancelled beside a failure: the failure is the headline.
+        md = self.render([job("api-int", "failure"), job("api-unit", "cancelled", tests={})])
+        self.assertTrue(md.splitlines()[1].startswith("## ❌ 1 CI job failing: api-int"), md.splitlines()[1])
+
     def test_all_green_fits_one_screen(self):
         md = self.render([job("api-int"), job("api-unit"), job("edge", "skipped", tests={})])
         self.assertTrue(md.startswith(pr_report.MARKER))
@@ -168,6 +178,23 @@ class RenderTests(unittest.TestCase):
         self.assertIn('title "Effect: db-hedge-silent-connection, after as % of before (line 100 %)"', c)
         self.assertIn('x-axis ["reads answered in the…", "clients hung", "p50 with no fault"]', c)
         self.assertIn("  bar [363.1, 0.0, 100.0]\n  line [100, 100, 100]", c)
+
+    def test_axis_labels_drop_the_shared_lead_and_never_repeat(self):
+        # #2578: three metrics named "cp-roundtrips ..." drew as "cp-roundtrips…" twice.
+        d = {"feature": "f", "metrics": [
+            {"name": "cp-roundtrips create_mounts_opt (Kortix's shape): sequential DB round trips", "unit": "round trips", "before": 27, "after": 21},
+            {"name": "cp-roundtrips create_mounts (two plain mounts): sequential DB round trips", "unit": "round trips", "before": 21, "after": 18},
+            {"name": "cp-roundtrips create (no mounts) and start: sequential DB round trips", "unit": "round trips", "before": 8, "after": 8},
+        ]}
+        c = pr_report.effect_chart(d)
+        self.assertIn('x-axis ["create_mounts_opt…", "create_mounts (two…", "create (no mounts) and…"]', c)
+        # Labels already apart keep every word; names alike past the limit stay apart.
+        self.assertEqual(pr_report._axis_labels(["answers in the silent phase", "answers over 10 s"], 24), ["answers in the silent…", "answers over 10 s"])
+        self.assertEqual(pr_report._axis_labels(["same long words here a", "same long words here b"], 10), ["a", "b"])
+        self.assertEqual(pr_report._axis_labels(["x aaaaaaaaaaaa 1", "y aaaaaaaaaaaa 2"], 6), ["x…", "y…"])
+        self.assertEqual(pr_report._axis_labels(["aaaaaaaaaa 1", "aaaaaaaaaa 2"], 6), ["1", "2"])
+        self.assertEqual(pr_report._axis_labels(["zzzzzzzz 1 q", "zzzzzzzz 2 q", "zzzzzzzz 1 q"], 6), ["1 q", "2 q", "1 q #2"])
+        self.assertEqual(pr_report._axis_labels(["only one"], 24), ["only one"])
 
     def test_a_huge_ratio_is_capped_and_says_so(self):
         d = {"metrics": [{"name": "a", "unit": "x", "before": 1, "after": 50}, {"name": "b", "unit": "y", "before": 10, "after": 5}]}
