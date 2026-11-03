@@ -219,6 +219,16 @@ type Daemon struct {
 	// idxManual (tests): no index workers; the test runs the queue.
 	idxManual bool
 
+	// handoff: the daemon is handing its mounts to the next one (Handoff).
+	// No commit or late index starts any more, and the server answers only
+	// version, config and handoff.
+	handoff atomic.Bool
+	// The commit tries and late-index reports in flight (handoff.go).
+	triesMu      sync.Mutex
+	tries        map[*commitTry]struct{}
+	triesCut     bool // past the drain: no try starts, none not yet submitting runs
+	idxReporting int
+
 	ctx    context.Context
 	cancel context.CancelFunc
 }
@@ -1415,7 +1425,7 @@ func (d *Daemon) recoverOne(dir string) (*Mount, error) {
 }
 
 // Shutdown stops serving without touching devices: they quiesce, and the next
-// daemon recovers them. Used for an upgrade handoff.
+// daemon recovers them. Handoff drains the commits in flight first.
 func (d *Daemon) Shutdown() {
 	for _, m := range d.All() {
 		m.freezeMu.Lock() // never leave mid-freeze
