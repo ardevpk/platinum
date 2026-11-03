@@ -271,6 +271,9 @@ while IFS=$'\t' read -r key _; do
 done < /tmp/lane-roll-prod-config.tsv
 while IFS=$'\t' read -r key val; do
   [ -n "$key" ] || continue
+  # Prod still stores 0 ("unlimited") in some tiers' pools. The write path refuses 0 since #2531
+  # (load keeps accepting it), so the lane gets an equally unreachable number instead.
+  val=$(printf '%s' "$val" | sed -E 's/("(maxTotalCpu|maxTotalRamMb|maxTotalDiskGb)": *)0([,}])/\11000000000\3/g')
   cur=$(echo "select value::text from app_config where key = '$key'" | /root/lane-roll-q.sh)
   if [ "$cur" = "$val" ]; then same=$((same + 1)); continue; fi
   printf '{"value":%s}' "$val" > /tmp/lane-roll-cfg.json
