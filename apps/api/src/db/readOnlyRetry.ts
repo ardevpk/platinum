@@ -250,15 +250,28 @@ export async function recycleSilent(client: any, q: any, since: number, unanswer
       // window" would then leave a silent socket alone by a fraction of a millisecond.
       await new Promise((r) => { const t = setTimeout(r, Math.ceil(hedge.ms - quietFor()) + 1); (t as any).unref?.(); });
     }
-    if (quietFor() < hedge.ms || !unanswered()) { silentStats.answered++; left('it answered'); return; }
+    if (!unanswered()) { silentStats.answered++; left('its first send ended (an answer, or an error that was retried)'); return; }
+    if (quietFor() < hedge.ms) { silentStats.answered++; left('bytes arrived on it'); return; }
     const rows: any = await Promise.race([
-      client.unsafe('select state from pg_stat_activity where pid = $1', [pid]),
+      // What it runs too, for the log: on prod the backend behind a hedge was mostly
+      // `active` (4 of 6 checks in the first 8 minutes of 362909291), a read queued
+      // behind a slow statement on the same connection, and the line could not say which.
+      client.unsafe(`select state, wait_event_type, wait_event, round(extract(epoch from now() - query_start) * 1000) as ms,
+        left(regexp_replace(query, '\\s+', ' ', 'g'), 140) as q from pg_stat_activity where pid = $1`, [pid]),
       new Promise((r) => { timer = setTimeout(() => r(null), hedge.checkMs); (timer as any).unref?.(); }),
     ]);
     if (rows === null) { silentStats.inconclusive++; left('the server did not answer the check'); return; }
     const state = rows[0]?.state;   // no row: the backend is gone
-    if (state !== undefined && state !== 'idle') { silentStats.busy++; left(`the server reports it ${state}`); return; }
-    if (quietFor() < hedge.ms || !unanswered()) { silentStats.answered++; left('it answered'); return; }
+    if (state !== undefined && state !== 'idle') {
+      silentStats.busy++;
+      const r0 = rows[0] ?? {};
+      const wait = r0.wait_event ? `, waiting on ${r0.wait_event_type}/${r0.wait_event}` : '';
+      const ran = r0.ms != null ? `, ${r0.ms}ms into` : '';
+      left(`the server reports it ${state}${wait}${ran}: ${r0.q ?? '?'}`);
+      return;
+    }
+    if (!unanswered()) { silentStats.answered++; left('its first send ended (an answer, or an error that was retried)'); return; }
+    if (quietFor() < hedge.ms) { silentStats.answered++; left('bytes arrived on it'); return; }
     if (conn.destroySilent()) {
       silentStats.recycled++;
       console.warn(`[db.silent] backend ${pid} is ${state ?? 'gone'} on the server, and its connection here received ` +
