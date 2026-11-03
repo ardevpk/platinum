@@ -177,3 +177,81 @@ func TestVolLogNSStaleRmdirSparesAFolderMadeAgain(t *testing.T) {
 		t.Fatalf("answers %v, still there %v", lines, g.exists("w/e05"))
 	}
 }
+
+// A receiver's record of a folder the log made names it by inode alone.
+// The writer removed that folder and made it again; the receiver's commit
+// since holds the folder under the same inode at a newer version, and the
+// guest's folder has changed after that commit (a folder made inside it).
+// A late rmdir of the record's old version must leave the folder alone:
+// planned against the record, it removed the folder, and the receiver's next
+// commit took it out of head for every mount, its writer's too.
+func TestVolLogNSStaleRecordSparesAFolderTheCommitHoldsNewer(t *testing.T) {
+	ctx := context.Background()
+	vOld, vNew := vidAt(1_000, 'a'), vidAt(4_000, 'b')
+	g := newNSGuest(t)
+	g.mkdir("w/e04")
+	locals := g.statC("w/e04")
+	l := locals["w/e04"]
+	if l.ctimeNs == 0 {
+		t.Skip("no ctime from this stat")
+	}
+	copied := map[string]vold.AdoptEntry{"w/e04": {Path: "w/e04", Vid: vOld, Dir: true, Ino: l.ino, LogAt: 1}}
+	entries := []volLogEntry{{Seq: 9, Op: "rmdir", Path: "w/e04", BaseVid: vOld}}
+	plan := func(mVid string, ctimeNs int64) ([]volNSStep, map[string]int) {
+		mIdx := nsIndex(t,
+			&volimg.Entry{Path: "w", Type: volimg.TypeDir, Mode: 0o40755},
+			&volimg.Entry{Path: "w/e04", Type: volimg.TypeDir, Mode: 0o40755, Ino: l.ino, CtimeNs: ctimeNs, Vid: nsVid(t, mVid)})
+		return volLogPlanNS(entries, locals, versions{}.cur, func(p string, l volLocal) volNSFolder {
+			return volLogFolderOf(ctx, copied, mIdx, p, l)
+		})
+	}
+	// The commit holds it newer, as it was before the guest changed it.
+	if steps, n := plan(vNew, l.ctimeNs-5*int64(time.Second)); len(steps) != 0 || n["kept"] != 1 {
+		t.Fatalf("a late rmdir of the record's old version planned against the folder the commit holds newer: %+v %v", steps, n)
+	}
+	// The record's own version, committed and changed since: still the
+	// record's folder, removed as before.
+	if steps, _ := plan(vOld, l.ctimeNs-5*int64(time.Second)); len(steps) != 1 || steps[0].kind != 'R' {
+		t.Fatalf("the record's folder is not removed: %+v", steps)
+	}
+	// The commit's newer folder, untouched since: its version decides (newer
+	// than the rmdir's base, so kept), as before.
+	if steps, n := plan(vNew, l.ctimeNs); len(steps) != 0 || n["kept"] != 1 {
+		t.Fatalf("the committed newer folder is not kept: %+v %v", steps, n)
+	}
+	if !g.exists("w/e04") {
+		t.Fatal("the folder is gone")
+	}
+}
+
+// A writer removes its folder and makes it again a moment later; ext4 gives
+// the new one the removed one's inode number. A sync whose head removed the
+// old folder (the mount's commit, from before the mkdir, still holds it) must
+// leave the new one alone: it removed it by the number, and the writer's next
+// commit took the folder out of head for every mount, its writer's too. The
+// committed folder itself, untouched, is still removed.
+func TestVolSyncSparesAFolderMadeAgainUnderItsInode(t *testing.T) {
+	g := newNSGuest(t)
+	g.mkdir("w/e04")
+	l := g.statC("w/e04")["w/e04"]
+	if l.ctimeNs == 0 {
+		t.Skip("no ctime from this stat")
+	}
+	committed := func(ino uint64, ctimeNs int64) *volimg.Entry {
+		return &volimg.Entry{Path: "w/e04", Type: volimg.TypeDir, Mode: 0o40755, Ino: ino, CtimeNs: ctimeNs}
+	}
+	for _, c := range []struct {
+		name string
+		b    *volimg.Entry
+		keep bool
+	}{
+		{"the committed folder, untouched", committed(l.ino, l.ctimeNs), false},
+		{"made again under the committed folder's inode", committed(l.ino, l.ctimeNs-5*int64(time.Second)), true},
+		{"made again under another inode", committed(l.ino+1, l.ctimeNs), true},
+		{"a commit that indexed no ctime", committed(l.ino, 0), false},
+	} {
+		if got := volSyncFolderMadeAgain(c.b, l); got != c.keep {
+			t.Errorf("%s: made again %v, want %v", c.name, got, c.keep)
+		}
+	}
+}
