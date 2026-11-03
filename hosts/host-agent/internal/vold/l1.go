@@ -49,6 +49,9 @@ type L1 struct {
 	extents func(f *os.File, off, n int64, max int) (int, error)
 
 	Hits, Misses, Fetches, Evictions, Refused atomic.Int64
+	// Waiting: reads (ReadAt) waiting on a fetch now. A boot-trace
+	// prefetch's optional blocks wait for it to be zero.
+	Waiting atomic.Int64
 }
 
 type l1Entry struct {
@@ -315,7 +318,7 @@ func (l *L1) ReadAt(ctx context.Context, org, sha string, p []byte, off int64, f
 		l.drop(key)
 	}
 	l.Misses.Add(1)
-	raw, err := l.Ensure(ctx, org, sha, fetch)
+	raw, err := l.ensureWaiting(ctx, org, sha, fetch)
 	if err != nil {
 		return true, err
 	}
@@ -328,6 +331,14 @@ func (l *L1) ReadAt(ctx context.Context, org, sha string, p []byte, off int64, f
 		return true, fmt.Errorf("l1 %s: missing after fetch", key)
 	}
 	return true, l.readEntry(e, p, off)
+}
+
+// ensureWaiting is Ensure counted in Waiting while it runs, a panic in the
+// fetch included.
+func (l *L1) ensureWaiting(ctx context.Context, org, sha string, fetch func(context.Context) ([]byte, error)) ([]byte, error) {
+	l.Waiting.Add(1)
+	defer l.Waiting.Add(-1)
+	return l.Ensure(ctx, org, sha, fetch)
 }
 
 // Ensure makes the block present. It returns the raw bytes when this call

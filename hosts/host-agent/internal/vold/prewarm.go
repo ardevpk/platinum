@@ -51,6 +51,11 @@ type PrewarmReq struct {
 	// Blocks, when set, are the only image blocks fetched, in this order: a
 	// mount's boot trace (boottrace.go). Never sent over the API.
 	Blocks []int64 `json:"-"`
+	// BootBlocks: how many of Blocks, the first, are the trace's boot set.
+	// The rest are fetched only while no read on the host waits on a fetch:
+	// the first one that finds a read waiting skips itself and all after
+	// it, so they never compete with what a guest is blocked on.
+	BootBlocks int `json:"-"`
 }
 
 // PrewarmResult says what a prewarm did.
@@ -218,20 +223,26 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 	type pickedBlock struct {
 		sha Sha
 		blk int64
+		// tail: past a boot trace's boot set (Blocks[BootBlocks:]).
+		tail bool
 	}
 	pick := func(blks []int64) []pickedBlock {
 		var out []pickedBlock
-		for _, blk := range blks {
+		for i, blk := range blks {
 			if blk < 0 || blk >= int64(len(m.Blocks)) {
 				continue
 			}
 			if s := m.Blocks[blk]; !s.IsZero() && !seen[s] {
 				seen[s] = true
-				out = append(out, pickedBlock{s, blk})
+				out = append(out, pickedBlock{s, blk, req.Blocks != nil && i >= req.BootBlocks})
 			}
 		}
 		return out
 	}
+	// tailOff: a read on the host waited on a fetch when a tail block came
+	// up, so the rest of the tail is skipped. Nothing waits: the prewarm
+	// ends, and gives back its slot, as soon as the boot set is in.
+	var tailOff atomic.Bool
 	// run fetches order with prewarmParallel workers and returns once every
 	// block is local, failed or skipped. It reports whether all are local.
 	run := func(order []pickedBlock) bool {
@@ -260,6 +271,11 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 					if d.l1.Has(req.OrgID, h) {
 						local.Add(1)
 						done.Add(1)
+						continue
+					}
+					if order[i].tail && (tailOff.Load() || d.l1.Waiting.Load() > 0) {
+						tailOff.Store(true)
+						skip.Add(1)
 						continue
 					}
 					if stop.Load() || ctx.Err() != nil || !d.l1.admits() || reserved.Add(BlockSize) > budget {
