@@ -61,7 +61,11 @@ PROD_CH_HOST=${PROD_CH_HOST:-ubuntu@51.158.248.121}
 RUN_ID=$SHA12-$(date -u +%Y%m%dT%H%M%SZ)
 OUT=${OUT:-$HOME/.cache/platinum-preprod/$RUN_ID}
 RUN=/var/lib/giga/preprod/$RUN_ID
-GIGA_REV=$(git -C "$REPO" rev-parse --short=12 HEAD)
+# GIGA_FROM=candidate runs the release's OWN verify/giga, so the dynamic tests a feature PR adds
+# ship and run with it; the default (head) runs this checkout's, which drifts from main.
+GIGA_FROM=${GIGA_FROM:-candidate}
+if [ "$GIGA_FROM" = candidate ]; then GIGA_TREE=$SHA; else GIGA_TREE=HEAD; fi
+GIGA_REV=$(git -C "$REPO" rev-parse --short=12 "$GIGA_TREE")
 SSHO=(-o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 -o ServerAliveInterval=15)
 bench() { ssh -i "$BENCH_KEY" "${SSHO[@]}" "$BENCH" "$@"; }
 log() { printf '[%s] %s\n' "$(date -u +%T)" "$*"; }
@@ -83,8 +87,8 @@ log "prod CH $CH_WANT"
 bench "mkdir -p $RUN"
 if [ -z "${GIGA_DIR:-}" ]; then
   GIGA_DIR=/var/lib/giga/preprod/giga/$GIGA_REV
-  git -C "$REPO" diff --quiet HEAD -- verify/giga || log "verify/giga has uncommitted edits; the gate runs the committed $GIGA_REV"
-  git -C "$REPO" archive --format=tar HEAD verify/giga verify/compat | bench "set -e; G=$GIGA_DIR
+  [ "$GIGA_TREE" != HEAD ] || git -C "$REPO" diff --quiet HEAD -- verify/giga || log "verify/giga has uncommitted edits; the gate runs the committed $GIGA_REV"
+  git -C "$REPO" archive --format=tar "$GIGA_TREE" verify/giga verify/compat | bench "set -e; G=$GIGA_DIR
     if [ ! -f \$G/giga.py ]; then rm -rf \$G.stage && mkdir -p \$G.stage && tar -x -C \$G.stage
       mv \$G.stage/verify/giga \$G && mv \$G.stage/verify/compat \$G/compat && rm -rf \$G.stage; else cat > /dev/null; fi
     cp -p /opt/giga/targets.json \$G/targets.json"
