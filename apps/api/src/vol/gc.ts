@@ -28,14 +28,14 @@ import { volS3, commitDir, commitTrashKey, commitTrashRoot, objKey, platformObjK
 import { captureMessage } from '../observability';
 import { isInfrastructureDbError } from '../dbErrors';
 import { VolConflict, mergeInputsLive, resubmitOf, type CommitRecord, type VolumeRecord } from './commits';
-import { mapSegmentRaw, parseImageJson, parseIndexRoot, parseMapSegment, recipePacksRaw } from './format';
+import { mapSegmentRaw, parseImageJson, parseIndexRoot, parseMapSegment, recipePacksRaw, recipeRefsRaw } from './format';
 import { forgetPacks, reapPendingChunks } from './chunks';
 import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './commits';
 import { mountKey, notifyVol, subimageKey } from './events';
 import { departingWaits, driveSubimageFallbacks, markHostMountsLost, subimageDerives, syncSubimageServed } from './mounts';
 import { optionalMountStats } from './optionalMounts';
 import { BOOT_TRACE_FILE, deleteVolume, emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES, recordSweep } from './service';
-import { eachLimit, sweepSharded, SweepAbort, REACH_PART_BYTES, trashAction, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
+import { eachLimit, sweepSharded, SweepAbort, REACH_PART_BYTES, trashAction, type HeadDedup, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
 import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
 import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFastAck } from './fastack';
 import { reconcileVolumeDirectory } from './directory';
@@ -864,6 +864,12 @@ export function setSweepBillRetryWaits(ms: number[]): void { billRetryWaitMs = m
 
 /** Bills a completed sweep run could not write yet: each volume's measurement as of its run's clock. */
 export const sweepBillPendingKey = (org: string) => `vol.gc.block_sweep.bill.${org}`;
+/**
+ * The org's dedup figure as its last completed sweep measured it (sweep.ts
+ * HeadDedup), for the public status page. Not billing: unique_bytes is.
+ */
+export const sweepDedupKey = (org: string) => `vol.gc.dedup.org.${org}`;
+export type SweepDedupRecord = HeadDedup;
 type PendingBill = { id: string; bytes: number; sweptAt: string };
 
 /** Add `bills` to the org's pending list; a volume keeps its newest run's figure. */
@@ -973,7 +979,16 @@ function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): Sweep
           from ? sql`(${volumes.createdAt}, ${volumes.id}) > (${from.at.toISOString()}::timestamptz, ${from.id})` : undefined))
           .orderBy(volumes.createdAt, volumes.id).limit(VOLUME_PAGE));
         if (!page.length) return;
-        yield page.map((v) => ({ id: v.id, ageKey: `${v.createdAt.toISOString()}|${v.id}`, deleted: !!v.deletedAt, chunked: Number(v.volFormat ?? 1) >= 2 }));
+        yield page.map((v) => {
+          const chunked = Number(v.volFormat ?? 1) >= 2;
+          // The dedup figure's volumes (sweep.ts HeadDedup): live format 2
+          // data volumes, not a sandbox's root disk.
+          const measured = chunked && !v.deletedAt && v.headCommitId && v.mountPath !== '/';
+          return {
+            id: v.id, ageKey: `${v.createdAt.toISOString()}|${v.id}`, deleted: !!v.deletedAt, chunked,
+            head: measured ? { commitId: v.headCommitId!, logicalBytes: Number(v.logicalBytes), fork: !!v.forkedFromVolumeId } : undefined,
+          };
+        });
         if (page.length < VOLUME_PAGE) return;
         const last = page[page.length - 1]!;
         after = { at: last.createdAt, id: last.id };
@@ -1041,7 +1056,9 @@ function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): Sweep
     // whole has none; one only on _platform is the empty image's, whole).
     async readRecipe(sha) {
       const body = await getObject(s3, objKey(s3.cfg, org, 'recipes', sha)) ?? await getObject(s3, trashKey(s3.cfg, org, 'recipes', sha));
-      return body ? recipePacksRaw(body) : null;
+      // The packs exactly as before; the chunk table only when the dedup
+      // figure asks, for a head's block.
+      return body ? { packs: recipePacksRaw(body), chunks: () => recipeRefsRaw(body).chunks } : null;
     },
     async chunked() {
       const [row] = await dbRetry(`${org} format`, () => sdb.select({ id: volumes.id }).from(volumes).where(and(eq(volumes.orgId, org), sql`${volumes.volFormat} >= 2`)).limit(1));
@@ -1081,26 +1098,32 @@ function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number): Sweep
     // A live volume's recorded reach, next to its commits. Outside the
     // blocks/maps/idx prefixes, so no sweep ever lists it as a candidate.
     // Streamed a part at a time: a big volume's record is tens of MiB.
-    async loadReach(v, dst) {
-      const key = reachKey(s3, org, v.id);
-      const fh = await open(dst, 'w');
-      try {
-        for (let at = 0; ;) {
-          const part = await getObjectRange(s3, key, at, at + REACH_PART_BYTES);
-          if (part === null) return false;
-          await fh.write(part);
-          // Short: the last part (or a server that ignored Range sent it whole).
-          if (part.length !== REACH_PART_BYTES) return true;
-          at += part.length;
-        }
-      } finally { await fh.close(); }
-    },
+    loadReach: (v, dst) => loadRecord(reachKey(s3, org, v.id), dst),
     saveReach: (v, src) => withS3Retry(() => putObject(s3, reachKey(s3, org, v.id), Bun.file(src))),
     dropReach: (v) => deleteObject(s3, reachKey(s3, org, v.id)),
+    // The dedup figure's record of a volume's head blocks, beside it.
+    loadHead: (v, dst) => loadRecord(headKey(s3, org, v.id), dst),
+    saveHead: (v, src) => withS3Retry(() => putObject(s3, headKey(s3, org, v.id), Bun.file(src))),
+    dropHead: (v) => deleteObject(s3, headKey(s3, org, v.id)),
   };
+  /** A record, streamed a part at a time to the local file `dst`; false when there is none. */
+  async function loadRecord(key: string, dst: string): Promise<boolean> {
+    const fh = await open(dst, 'w');
+    try {
+      for (let at = 0; ;) {
+        const part = await getObjectRange(s3, key, at, at + REACH_PART_BYTES);
+        if (part === null) return false;
+        await fh.write(part);
+        // Short: the last part (or a server that ignored Range sent it whole).
+        if (part.length !== REACH_PART_BYTES) return true;
+        at += part.length;
+      }
+    } finally { await fh.close(); }
+  }
 }
 
 const reachKey = (s3: VolS3, org: string, volumeId: string) => `${orgPrefix(s3.cfg, org)}${volumeId}/sweep-reach.bin`;
+const headKey = (s3: VolS3, org: string, volumeId: string) => `${orgPrefix(s3.cfg, org)}${volumeId}/sweep-head.bin`;
 
 /**
  * One org's sweep, a sha-prefix shard at a time (sweep.ts), so the org's
@@ -1123,6 +1146,8 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
     io.saveProgress = async () => {};
     io.saveReach = undefined;
     io.dropReach = undefined;
+    io.saveHead = undefined;
+    io.dropHead = undefined;
   }
   try {
     // Inline metadata that should have reached S3 long ago: something is
@@ -1145,6 +1170,14 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
       res.paused = true;
       res.ran = true;
       return res;
+    }
+    if (!opts.dryRun && !opts.detached && out.heads) {
+      // A figure for the status page only: written before the bill (a bill
+      // left pending must not lose it), and failing to write it fails nothing.
+      const value: SweepDedupRecord = out.heads;
+      await db.insert(regionState).values({ key: sweepDedupKey(org), value, updatedBy: hostname() })
+        .onConflictDoUpdate({ target: regionState.key, set: { value, updatedBy: hostname(), updatedAt: new Date() } })
+        .catch((e: any) => console.warn(`[vol-gc] sweep ${org}: dedup figure not saved: ${e?.message ?? e}`));
     }
     if (!opts.dryRun && !opts.detached && out.bill) {
       // Measured bytes, a page at a time, as of the run's clock (a resumed

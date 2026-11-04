@@ -5,7 +5,7 @@
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { recipePacksRaw } from './format';
-import { sweepSharded, type SweepIO, type SweepProgress, type SweepRoot, type SweepVolume } from './sweep';
+import { HeadChunks, sweepSharded, type SweepIO, type SweepProgress, type SweepRoot, type SweepVolume } from './sweep';
 import type { ObjKind } from './s3';
 
 const H = 3_600_000;
@@ -198,6 +198,73 @@ describe('recipePacksRaw', () => {
     b.writeUInt16LE(1, 4);
     b.writeUInt32LE(5, 8); // five packs, none there
     expect(() => recipePacksRaw(b)).toThrow('truncated');
+  });
+});
+
+describe('the dedup figure never changes or stops the sweep', () => {
+  const keys = (w: World) => [...w.store.keys()].sort();
+  const run = async (faults: { chunks?: boolean; segment?: boolean } | null) => {
+    const w = world();
+    if (faults) w.vols[0]!.head = { commitId: 'vc_volA', logicalBytes: 3 << 20, fork: false };
+    const seen = { recipeReads: [] as string[], forgotten: [] as string[], saved: [] as string[] };
+    const io = fakeIO(w, seen);
+    const readRecipe = io.readRecipe!;
+    // A chunk table that will not parse: only the figure asks for it.
+    io.readRecipe = async (s) => {
+      const packs = await readRecipe(s) as Uint8Array | null;
+      return packs && { packs, chunks: () => { if (faults?.chunks) throw new Error('recipe: truncated'); return Buffer.alloc(0); } };
+    };
+    // A segment that fails after the walk read it: only the head's read sees it.
+    const readMap = io.readMap.bind(io);
+    let reads = 0;
+    io.readMap = async (s) => { if (faults?.segment && s === sha('segA') && reads++ > 0) throw new Error('torn'); return readMap(s); };
+    const out = await sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, shardsPerPass: 4, parallel: 4, mapCacheShas: 0 });
+    return { w, out };
+  };
+
+  test('a corrupt chunk table or segment in the figure\'s path: the same live set, deletes and bill', async () => {
+    const base = await run(null);
+    expect(base.out.heads!.own.volumes).toBe(0);
+    for (const faults of [{ chunks: true }, { segment: true }, { chunks: true, segment: true }]) {
+      const got = await run(faults);
+      expect(got.out.complete).toBe(true);
+      expect(keys(got.w)).toEqual(keys(base.w));
+      expect(got.out.bill).toEqual(base.out.bill);
+      expect(got.out.quarantined).toBe(base.out.quarantined);
+      if (faults.segment) expect(got.out.heads!.own.volumes).toBe(0); // left out, not failed
+      else expect(got.out.heads!.own).toEqual({ volumes: 1, logical: 3 << 20, raw: 3 << 20 }); // b1, b2 counted whole, b3 whole
+    }
+  });
+});
+
+describe('the dedup figure\'s chunk count', () => {
+  const recs = (from: number, n: number, own: boolean) => {
+    const b = Buffer.alloc(n * 36);
+    for (let i = 0; i < n; i++) {
+      b.writeUInt32LE(8192 + ((from + i) % 31) * 8192, i * 36);
+      Buffer.from(sha(`c${from + i}`), 'hex').copy(b, i * 36 + 4);
+    }
+    return { b, own };
+  };
+  const exact = (from: number, n: number) => { let t = 0; for (let i = 0; i < n; i++) t += 8192 + ((from + i) % 31) * 8192; return t; };
+
+  test('exact below the cap: each chunk once, owned when any non-fork head references it', () => {
+    const h = new HeadChunks();
+    h.add(recs(0, 1000, true).b, true);
+    h.add(recs(500, 1000, false).b, false); // 500 shared, 500 only a fork's
+    h.add(recs(0, 1000, true).b, true); // again: no change
+    expect(h.level).toBe(0);
+    expect(h.raw()).toEqual([exact(0, 1000), exact(0, 1500)]);
+  });
+
+  test('past the cap, a hash sample within 1% of the exact bytes', () => {
+    const h = new HeadChunks();
+    const n = 1_200_000;
+    for (let at = 0; at < n; at += 100_000) h.add(recs(at, 100_000, true).b, true);
+    expect(h.level).toBeGreaterThan(0);
+    const [own, all] = h.raw();
+    expect(own).toBe(all);
+    expect(Math.abs(all / exact(0, n) - 1)).toBeLessThan(0.01);
   });
 });
 
