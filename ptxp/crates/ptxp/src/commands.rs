@@ -758,13 +758,23 @@ async fn dispatch(g: &Global, cmd: Command) -> anyhow::Result<i32> {
             let c = ctx(g)?;
             let b = boxes::must(&c, name.as_deref()).await?;
             let t0 = Instant::now();
-            boxes::stop(&c, &b).await?;
+            // A box that does not answer stops all the same (the host saves its
+            // disk as it stands); what was saved is said as it is.
+            let was_silent = crate::restart::known_silent(&b);
+            let ui = Ui::new(silent(g) || g.output == Output::Json, false, None);
+            let tk = ui.task(format!("Stopping {}", ptxp_api::primary::label(&b.name)));
+            tk.set("saving its disk and stopping");
+            let r = crate::restart::stop_and_report(&c, &tk, &b).await;
+            tk.clear();
+            ui.finish();
+            let after = r?;
             if g.output == Output::Json {
-                json(&json!({ "name": b.name, "state": "stopped", "ms": t0.elapsed().as_millis() as u64 }))?;
+                json(&json!({ "name": b.name, "state": after.state.as_str(), "was_answering": !was_silent, "ms": t0.elapsed().as_millis() as u64 }))?;
             }
-            step_ok(g, &ptxp_api::primary::label(&b.name), "asleep: its disks are saved (your next window wakes it)", Some(t0.elapsed()));
+            step_ok(g, &ptxp_api::primary::label(&b.name), crate::restart::stop_text(was_silent, &after), Some(t0.elapsed()));
             Ok(0)
         }
+        Command::Restart { name, force, elsewhere } => crate::restart::run(g, name, force, elsewhere).await,
         Command::Use { name } => use_box(g, name).await,
         Command::Rm { name, yes } => {
             let c = ctx(g)?;
@@ -1257,6 +1267,13 @@ async fn status(g: &Global, wide: bool, all: bool, machines: bool) -> anyhow::Re
     for w in computer_warnings(&list, primary) {
         ptxp_ui::warn(&w);
     }
+    // Not answering, restarting, healed: what it is and the next step.
+    for b in list.iter().filter(|b| !b.is_retired()) {
+        if let Some(l) = crate::restart::health_line(b, ptxp_metrics::time::now_ms()) {
+            let l = if primary.is_some_and(|p| p.id == b.id) || l.starts_with(&ptxp_api::primary::label(&b.name)) { l } else { format!("{}: {l}", b.name) };
+            ptxp_ui::warn(&l);
+        }
+    }
     if let Some(w) = primary.and_then(|p| box_build_lag(&p.name, crate::setup::recorded_box_build(&p.name).as_ref(), &ptxp_api::build::Build::this())) {
         ptxp_ui::warn(&w);
     }
@@ -1379,6 +1396,32 @@ async fn up(g: &Global, a: UpArgs) -> anyhow::Result<i32> {
     let mut woke = false;
     let r = async {
         let b = match existing {
+            Some(b) if b.is_running() && (crate::restart::known_silent(&b) || !crate::restart::answers(&c, &b).await) => {
+                // Up means usable: a box that runs but does not answer is restarted
+                // (its disk saved from the host first), never waited on.
+                tk.set("running but not answering: restarting it (its disk is saved first)");
+                woke = true;
+                match boxes::restart(&c, &b, false).await? {
+                    Some(_) => {
+                        let t = Instant::now();
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            let nb = boxes::get(&c, &b.id).await?;
+                            let rec = nb.health.as_ref().and_then(|h| h.restart.clone());
+                            match rec.as_ref().map(|r| r.phase.as_str()) {
+                                Some("done") => break nb,
+                                Some("failed") => return Err(CliError::new(format!("the restart did not finish: {}", rec.and_then(|r| r.error).unwrap_or_default())).hint(ptxp_api::primary::cmd("restart", &b.name)).into()),
+                                _ if t.elapsed() > Duration::from_secs(900) => return Err(CliError::new("still restarting").hint("ptxp status").into()),
+                                _ => {}
+                            }
+                        }
+                    }
+                    None => {
+                        boxes::stop(&c, &b).await?;
+                        boxes::wake(&c, boxes::get(&c, &b.id).await?).await?
+                    }
+                }
+            }
             Some(b) => {
                 tk.set(if b.is_running() { "running" } else { "waking" });
                 woke = !b.is_running();
@@ -1459,7 +1502,11 @@ async fn attach(g: &Global, a: AttachArgs) -> anyhow::Result<i32> {
                     }
                     b
                 }
-                None => boxes::find(&c, a.name.as_deref()).await?.ok_or_else(|| anyhow::anyhow!("your computer is not set up yet"))?,
+                // Bounded: an API that hangs never holds a new window.
+                None => tokio::time::timeout(HOOK_LOOKUP, boxes::find(&c, a.name.as_deref()))
+                    .await
+                    .map_err(|_| CliError::new("cannot reach Platinum").hint("ptxp status"))??
+                    .ok_or_else(|| anyhow::anyhow!("your computer is not set up yet"))?,
             };
             let b = warn_disk_on_attach(&c, b).await;
             if std::env::var("PT_LINK").as_deref() != Ok("0") {
@@ -1476,7 +1523,7 @@ async fn attach(g: &Global, a: AttachArgs) -> anyhow::Result<i32> {
         return Ok(match r {
             Ok(code) => code,
             Err(e) => {
-                eprintln!("{}", paint(Tone::Dim, format!("ptxp: {}", short(&e))));
+                eprintln!("{}", paint(Tone::Dim, hook_line(&e)));
                 1
             }
         });
@@ -1502,6 +1549,19 @@ async fn attach(g: &Global, a: AttachArgs) -> anyhow::Result<i32> {
         let _ = ptxp_link::daemon::ensure_with(&b.name, g.profile.as_deref());
     }
     attach_box(&c, b, ptxp_term::AttachOpts { tab: a.tab, keep: a.keep, quiet: g.quiet, from_hook: false, dir: start_dir(a.cwd.as_deref()) }).await
+}
+
+/// The box lookup a hooked window makes when nothing is cached.
+const HOOK_LOOKUP: Duration = Duration::from_secs(5);
+
+/// The one line a hooked window leaves before the local shell: what is
+/// wrong and the command that fixes it (the hook then says "staying local").
+pub(crate) fn hook_line(e: &anyhow::Error) -> String {
+    let hint = e.downcast_ref::<CliError>().and_then(|c| c.hint.clone());
+    match hint {
+        Some(h) => format!("ptxp: {} · {h}", short(e)),
+        None => format!("ptxp: {}", short(e)),
+    }
 }
 
 /// How old the primary record may be before a window lists the machines
@@ -1615,7 +1675,7 @@ fn start_dir(cwd: Option<&str>) -> Option<String> {
 /// A box that restarted (or became a new sandbox) took its link agent and
 /// secret with it: a running daemon is replaced, so the link prepares at
 /// once instead of waiting for its heartbeat to run out.
-fn relink(g: &Global, box_name: &str) {
+pub(crate) fn relink(g: &Global, box_name: &str) {
     if ptxp_link::daemon::running(box_name) {
         let _ = ptxp_link::daemon::stop(box_name);
         let _ = ptxp_link::daemon::ensure_with(box_name, g.profile.as_deref());
@@ -1675,7 +1735,15 @@ async fn attach_box_gated(c: &Ctx, b: DevBox, o: ptxp_term::AttachOpts, gate: Op
 async fn tabs(g: &Global, name: Option<String>) -> anyhow::Result<i32> {
     let c = ctx(g)?;
     let b = boxes::must(&c, name.as_deref()).await?;
-    let t = if b.is_running() { ptxp_term::list_tabs(&c, &b).await? } else { Vec::new() };
+    let t = if b.is_running() {
+        match ptxp_term::list_tabs(&c, &b).await {
+            Ok(t) => t,
+            Err(_) if !crate::restart::answers(&c, &b).await => return Err(crate::restart::not_answering(&b)),
+            Err(e) => return Err(e),
+        }
+    } else {
+        Vec::new()
+    };
     if g.output == Output::Json {
         json(&t)?;
         return Ok(0);
@@ -2360,14 +2428,33 @@ async fn move_secret(g: &Global, a: MoveSecretArgs) -> anyhow::Result<i32> {
 async fn exec_cmd(g: &Global, name: &str, command: &[String]) -> anyhow::Result<i32> {
     let c = ctx(g)?;
     let b = boxes::wake(&c, boxes::must(&c, Some(name)).await?).await?;
+    // A box the platform knows is not answering: say so now, never a 504 minutes later.
+    if crate::restart::known_silent(&b) && !crate::restart::answers(&c, &b).await {
+        return Err(crate::restart::not_answering(&b));
+    }
     let script = command_line(command);
     // Both streams arrive here line by line, as they are written; the
     // result's stderr is the same lines again, so it is not printed twice.
+    let said = std::sync::atomic::AtomicBool::new(false);
     let print = |l: &str| {
+        said.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = out(&format!("{l}\n"));
     };
-    let r = exec::run_long(&c, &b, &exec::as_dev(&script), &print, Duration::from_secs(6 * 3600)).await?;
-    Ok(r.code)
+    let as_dev = exec::as_dev(&script);
+    let run = exec::run_long(&c, &b, &as_dev, &print, Duration::from_secs(6 * 3600));
+    tokio::pin!(run);
+    // A box that hung before the platform saw it: a second, tiny exec beside
+    // this one; when that does not come back and this one said nothing, the
+    // box does not answer (a quiet command keeps running: its box answers).
+    tokio::select! {
+        r = &mut run => return Ok(r?.code),
+        ok = crate::restart::answers(&c, &b) => {
+            if !ok && !said.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(crate::restart::not_answering(&b));
+            }
+        }
+    }
+    Ok(run.await?.code)
 }
 
 /// [`command_line`] for the local computer: the box's shell already turned
