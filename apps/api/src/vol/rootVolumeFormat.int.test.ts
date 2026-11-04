@@ -95,7 +95,7 @@ dbTest('with no host that reads chunked blocks a new root disk is format 1, not 
   try {
     const r = await newRoot();
     expect(r.format).toBe(1);
-    expect([reader, plain]).toContain(r.gateway);
+    expect([reader, plain]).toContain(r.gateway ?? "");
   } finally {
     await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 3}'::jsonb WHERE id = ${reader}`;
   }
