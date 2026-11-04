@@ -154,8 +154,12 @@ SQL
 log "prod config: $(wc -l < "$B/prod-config.tsv" | tr -d ' ') parity keys read"
 
 # 4. bundle → bench CP, run under the lane lock
+# research_notes/ is ~2/3 of the archive (210 MB of 328 MB at eb1833516) and nothing on the lane
+# reads it; the rest is compressed. It goes up from a laptop: 328 MB took ~20 min per gate.
 git -C "$REPO" archive --format=tar "$SHA" -- . \
-  ':(exclude)apps/api/.env.dev' ':(exclude)apps/api/.env.staging' ':(exclude)apps/api/.env.prod' > "$B/tree.tar"
+  ':(exclude)apps/api/.env.dev' ':(exclude)apps/api/.env.staging' ':(exclude)apps/api/.env.prod' \
+  ':(exclude)research_notes' | zstd -q -T0 -3 > "$B/tree.tar.zst"
+log "tree: $(( $(wc -c < "$B/tree.tar.zst") / 1048576 )) MB compressed"
 cp "$HERE/ch_round.py" "$B/ch_round.py"
 if [ -n "${LEDGER_SEED:-}" ]; then cp "$LEDGER_SEED" "$B/ledger.seed"; else : > "$B/ledger.seed"; fi
 cat > "$B/remote.sh" <<'REMOTE'
@@ -177,6 +181,7 @@ cpsh() { ssh -i "$CP_KEY" "${SSHO[@]}" "$LANE_CP" "$@"; }
 cpq() { cpsh /root/lane-roll-q.sh; }   # SQL on stdin → rows 'a|b|c' (lane CP DB)
 log "lane roll to $WANT; lock: $(cat /run/giga-lane.owner 2>/dev/null)"
 
+zstd -dqf "$D/tree.tar.zst" -o "$D/tree.tar" && rm -f "$D/tree.tar.zst"
 T=$D/tree; rm -rf "$T"; mkdir -p "$T/dist"; tar -xf "$D/tree.tar" -C "$T"
 for b in host-agent cache-agent invm-agent pt-ka pt-volfs; do install -m0755 "$D/dist/$b" "$T/dist/$b"; done
 
@@ -411,7 +416,7 @@ fi
 R=/root/lane-roll/$SHA12
 bench "systemctl is-active --quiet lane-roll-$SHA12" && die "lane-roll-$SHA12 is already running on the bench CP"
 bench "rm -rf $R && mkdir -p $R/dist"
-scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$B/tree.tar" "$B/remote.sh" "$B/ch_round.py" "$B/cloud-hypervisor" \
+scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$B/tree.tar.zst" "$B/remote.sh" "$B/ch_round.py" "$B/cloud-hypervisor" \
   "$B/ch.sha256" "$B/prod-config.tsv" "$B/ledger.seed" "$B/boot.env" "$B/vmlinux" "$BENCH:$R/"
 scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$B"/dist/* "$BENCH:$R/dist/"
 log "bundle on $BENCH:$R; waiting for the lane lock (up to ${LOCK_WAIT}s), then rolling"
