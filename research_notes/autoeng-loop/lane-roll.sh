@@ -128,6 +128,16 @@ done
 printf '%s\n' "$ch_sha" > "$B/ch.sha256"
 log "CH ${ch_sha:0:12}: every patch marker present"
 
+# 2b. prod's guest boot path (reads): the PT_GUEST_* / PT_TEMPLATE_COMPACTION lines of a prod host's
+# host.env and the guest vmlinux it boots. The gate's parity table (preprod-gate.sh 3b) showed the
+# lane booting the stock Ubuntu kernel without THP or the cmdline trims, the very gap that made prod's
+# node-7 200 ms slower on 2026-11-04: a lane that differs there cannot see a regression there.
+ssh -i "$PROD_KEY" "${SSHO[@]}" "$PROD_CH_HOST" \
+  'sudo -n grep -hE "^(PT_GUEST_[A-Z_]+|PT_TEMPLATE_COMPACTION)=" /etc/platinum/host.env' > "$B/boot.env" || : > "$B/boot.env"
+ssh -i "$PROD_KEY" "${SSHO[@]}" "$PROD_CH_HOST" 'sudo -n cat /var/platinum/data/templates/_kernel/vmlinux' > "$B/vmlinux" || : > "$B/vmlinux"
+if [ -s "$B/vmlinux" ] && ! grep -aq 'Linux version 6\.' "$B/vmlinux"; then die "prod's guest vmlinux does not read as a Linux kernel"; fi
+log "prod boot path: $(wc -l < "$B/boot.env" | tr -d ' ') host.env keys, guest vmlinux $( [ -s "$B/vmlinux" ] && sha256 "$B/vmlinux" | cut -c1-12 || echo none)"
+
 # 3. prod's capacity and limit config, read-only
 ssh -i "$PROD_KEY" "${SSHO[@]}" "$PROD_CP" \
   'sudo -n bash -c "set -a; . /etc/platinum.env; set +a; psql \"\$DATABASE_URL\" -X -q -At -v ON_ERROR_STOP=1"' \
@@ -309,6 +319,31 @@ want_vol=$(sha256sum "$T/dist/pt-volfs" | cut -c1-12)
 hostrow() { echo "select id, state, agent_version, round(extract(epoch from now() - last_heartbeat)) from hosts where public_ip = '$1'" | cpq; }
 for ip in "${LANE_HOSTS[@]}"; do
   log "host $ip: before: $(hostrow "$ip"); CH $(ssh "$ip" 'sha256sum /usr/local/bin/cloud-hypervisor | cut -c1-12')"
+  # prod's guest boot path, before deploy-hosts.sh restarts the agent that reads it (2b).
+  if [ -s "$D/boot.env" ]; then
+    scp -q "$D/boot.env" "$ip:/tmp/pt-boot.env" || die "copying the boot env to $ip failed"
+    if [ -s "$D/vmlinux" ]; then scp -q "$D/vmlinux" "$ip:/tmp/pt-vmlinux" || die "copying the guest vmlinux to $ip failed"; fi
+    ssh "$ip" 'sudo -n bash -s' <<'EOS' || die "applying prod's boot path on $ip failed"
+set -eu
+E=/etc/platinum/host.env
+while IFS= read -r line; do
+  k=${line%%=*}; [ -n "$k" ] || continue
+  grep -v "^$k=" "$E" > "$E.pt-tmp" || true
+  printf '%s\n' "$line" >> "$E.pt-tmp"
+  cat "$E.pt-tmp" > "$E"; rm -f "$E.pt-tmp"
+done < /tmp/pt-boot.env
+K=/var/platinum/data/templates/_kernel
+if [ -s /tmp/pt-vmlinux ]; then
+  new=$(sha256sum /tmp/pt-vmlinux | cut -c1-12); cur=$(sha256sum "$K/vmlinux" | cut -c1-12)
+  if [ "$new" != "$cur" ]; then
+    [ -e "$K/vmlinux.lane-$cur" ] || cp -p "$K/vmlinux" "$K/vmlinux.lane-$cur"
+    install -m 644 -o root -g root /tmp/pt-vmlinux "$K/vmlinux.swap" && mv -f "$K/vmlinux.swap" "$K/vmlinux"
+  fi
+fi
+rm -f /tmp/pt-boot.env /tmp/pt-vmlinux
+echo "boot path: $(grep -cE '^(PT_GUEST_[A-Z_]+|PT_TEMPLATE_COMPACTION)=' "$E") keys, vmlinux $(sha256sum "$K/vmlinux" | cut -c1-12)"
+EOS
+  fi
   if ! bash "$T/infra/deploy-ch.sh" patched "$ip" "$D/cloud-hypervisor" 2>&1 | sed 's/^/    /'; then
     die "deploy-ch.sh patched failed on $ip"
   fi
@@ -377,7 +412,7 @@ R=/root/lane-roll/$SHA12
 bench "systemctl is-active --quiet lane-roll-$SHA12" && die "lane-roll-$SHA12 is already running on the bench CP"
 bench "rm -rf $R && mkdir -p $R/dist"
 scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$B/tree.tar" "$B/remote.sh" "$B/ch_round.py" "$B/cloud-hypervisor" \
-  "$B/ch.sha256" "$B/prod-config.tsv" "$B/ledger.seed" "$BENCH:$R/"
+  "$B/ch.sha256" "$B/prod-config.tsv" "$B/ledger.seed" "$B/boot.env" "$B/vmlinux" "$BENCH:$R/"
 scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$B"/dist/* "$BENCH:$R/dist/"
 log "bundle on $BENCH:$R; waiting for the lane lock (up to ${LOCK_WAIT}s), then rolling"
 bench "systemd-run --quiet --collect --unit lane-roll-$SHA12 -p WorkingDirectory=$R \
