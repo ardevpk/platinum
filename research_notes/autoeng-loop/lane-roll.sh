@@ -423,9 +423,25 @@ log "bundle on $BENCH:$R; waiting for the lane lock (up to ${LOCK_WAIT}s), then 
 bench "systemd-run --quiet --collect --unit lane-roll-$SHA12 -p WorkingDirectory=$R \
   -p StandardOutput=append:$R/roll.log -p StandardError=append:$R/roll.log \
   /usr/local/bin/lane-run lane-roll-$SHA12 --wait $LOCK_WAIT -- /bin/bash $R/remote.sh $SHA $PROOF $GIGA_DIR $LANE_STEPS"
-# Follow until the unit's main process (lane-run) exits. MainPID 0 = already over: print the log once.
-bench "pid=\$(systemctl show -p MainPID --value lane-roll-$SHA12 2>/dev/null); touch $R/roll.log
-  if [ \"\${pid:-0}\" -gt 0 ]; then tail -n +1 -F --pid=\$pid $R/roll.log 2>/dev/null; else cat $R/roll.log; fi" || true
+# Follow until the unit is over: systemd says inactive or failed. The follow is one ssh session
+# held for the whole roll (20-40 min with LANE_STEPS), and a session that dropped used to end
+# it there: 2026-11-04 the f3c9846a0 gate's follow ended at 23:34:55, the gate copied
+# giga-full.jsonl at 23:35 and reported its last heavy check (still running, it passed) as "not
+# run": Tests FAIL. The heavy run's last record and the whole destructive phase landed at
+# 23:37:12. So a dropped follow is retried from the next line it had not shown, and an
+# unreachable bench is never read as "over".
+seen="$B/roll.followed"; : > "$seen"
+for _ in $(seq 1 2880); do
+  bench "pid=\$(systemctl show -p MainPID --value lane-roll-$SHA12 2>/dev/null); touch $R/roll.log
+    if [ \"\${pid:-0}\" -gt 0 ]; then tail -n +$(( $(wc -l < "$seen") + 1 )) -F --pid=\$pid $R/roll.log 2>/dev/null
+    else tail -n +$(( $(wc -l < "$seen") + 1 )) $R/roll.log; fi" | tee -a "$seen" || true
+  state=$(bench "systemctl show -p ActiveState --value lane-roll-$SHA12" 2>/dev/null) || state=unreachable
+  case "$state" in inactive|failed) break ;; esac
+  log "lane-roll-$SHA12 is $state after the follow ended: following again"
+  sleep 5
+done
+# A follow that dropped as the unit ended: the lines it had not shown.
+bench "tail -n +$(( $(wc -l < "$seen") + 1 )) $R/roll.log" | tee -a "$seen" || true
 st=$(bench "cat $R/status 2>/dev/null" || true)
 echo "${st:-FAIL no verdict (lock wait timed out, or the unit was killed): see $R/roll.log}"
 case "$st" in PASS*) exit 0 ;; *) exit 1 ;; esac
