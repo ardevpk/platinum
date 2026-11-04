@@ -103,7 +103,15 @@ def main():
         print("test event HTTP", send("giga-eval: alert path test (ignore)", level="info", tags={"alertKey": "giga.test"}))
         return
     rows = [json.loads(x) for x in open(path) if x.strip()]
-    state = json.load(open(STATE)) if os.path.exists(STATE) else {}
+    # An empty or torn state file (the bench CP disk filled on 2026-11-03 13:37 and left it
+    # 0 bytes) must not kill the alert path: every prod pulse/journey run crashed here for
+    # 27 h and raised nothing. Unreadable = no alert history, so failing checks re-alert.
+    try:
+        state = json.load(open(STATE)) if os.path.exists(STATE) else {}
+        if not isinstance(state, dict):
+            state = {}
+    except (OSError, ValueError):
+        state = {}
     now = time.time()
     failing = [(chk, r["detail"], runs) for chk, r, runs in correctness_failures(rows)]
     if series and os.path.exists(series):
@@ -125,7 +133,12 @@ def main():
     for key in list(state):
         if key not in {k for k, _, _ in failing}:
             state.pop(key)
-    json.dump(state, open(STATE, "w"))
+    tmp = f"{STATE}.tmp.{os.getpid()}"  # atomic: a full disk leaves the old file, never a torn one
+    with open(tmp, "w") as f:
+        json.dump(state, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, STATE)
     heads = [r for r in rows if r.get("header") and r.get("target") == "prod"]
     parts = []
     for label in ("prod", "prod-journey"):
