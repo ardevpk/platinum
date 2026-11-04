@@ -125,8 +125,15 @@ const BOOT_GRACE_MS = 5 * 60_000;
 
 /** A mount error that says the guest could not be frozen or thawed (vold commit.go). */
 export function isFreezeTrouble(error: string | null | undefined): boolean {
-  // vold's strings (commit.go; #2615 adds guest_writing_hard / "writes faster than its device").
-  return /frozen|freeze|thaw|writing[_ ]hard|writes faster than its device|committed .* late/i.test(error ?? '');
+  // A write storm only: the guest is writing faster than its device takes it
+  // (vold, #2615: guest_writing_hard / "writes faster than its device", the
+  // guest's own sync timed out). That drains by itself, so the heal waits
+  // longer. A freeze or thaw that timed out is NOT one: a guest whose agent
+  // or kernel is hung fails every freeze the same way, and counting those
+  // held every hung box to the 15 min storm wait (prod e2e 2026-11-04: a
+  // SIGSTOPped agent healed after 1025 s instead of ~5 min). Since #2615 a
+  // storm no longer freezes the guest, so its signature is the sync timeout.
+  return /writing[_ ]hard|writes faster than its device/i.test(error ?? '');
 }
 
 /** The restart record of a row, when it has one. */
@@ -348,18 +355,36 @@ async function startOnce(row: { id: string; orgId: string }, move: boolean): Pro
   return { status: res.status, code: body?.code, body };
 }
 
-const driving = new Set<string>();
+/** The step in flight per box: steps of one box never overlap. */
+const driving = new Map<string, Promise<RestartRecord | null>>();
 
-/** One step of the restart of `id`. Safe to call from anywhere, any time. */
-export async function advanceRestart(id: string): Promise<RestartRecord | null> {
-  // Another call is stepping it now (the request's kick, the reconciler): the
-  // record as it stands, never a second step.
-  if (driving.has(id)) {
+/**
+ * One step of the restart of `id`. Safe to call from anywhere, any time:
+ * steps of one box run one after another, never two at once. A direct call
+ * (a request, a test) behind a step in flight waits for it and then takes its
+ * own, so it acts on the record as that step left it (it used to return the
+ * record unstepped: a flaky "done" in boxRestart.int.test.ts, whose own call
+ * raced requestRestart's kick). The reconciler's pass (`skipIfBusy`) leaves a
+ * box whose step is in flight to the next tick, so a slow step never queues
+ * up behind itself.
+ */
+export async function advanceRestart(id: string, opts: { skipIfBusy?: boolean } = {}): Promise<RestartRecord | null> {
+  const prev = driving.get(id);
+  if (prev && opts.skipIfBusy) {
     const [row] = (await db.execute(sql`SELECT metadata FROM ${sandboxes} WHERE id = ${id}`)) as any[];
     return row ? restartOf(row.metadata) : null;
   }
-  driving.add(id);
+  const run = (prev ?? Promise.resolve(null)).catch(() => null).then(() => stepOnce(id));
+  driving.set(id, run);
   try {
+    return await run;
+  } finally {
+    if (driving.get(id) === run) driving.delete(id);
+  }
+}
+
+async function stepOnce(id: string): Promise<RestartRecord | null> {
+  {
     const [row] = (await db.execute(sql`
       SELECT s.id, s.org_id, s.created_by, s.state, s.host_id, s.metadata, s.deleted_at, s.cpu, s.ram_mb, s.disk_gb, s.gpus,
              h.state AS host_state, h.metadata AS host_metadata,
@@ -409,8 +434,6 @@ export async function advanceRestart(id: string): Promise<RestartRecord | null> 
       case 'fail':
         return await finish(id, row, r, step);
     }
-  } finally {
-    driving.delete(id);
   }
 }
 
@@ -491,7 +514,7 @@ export async function advanceRestarts(scope: SQL = sql`TRUE`): Promise<void> {
      LIMIT 200
   `)) as any[];
   for (const r of rows) {
-    await advanceRestart(r.id).catch((e) => console.warn(`[restart] ${r.id}: ${e?.message ?? e}`));
+    await advanceRestart(r.id, { skipIfBusy: true }).catch((e) => console.warn(`[restart] ${r.id}: ${e?.message ?? e}`));
   }
 }
 
