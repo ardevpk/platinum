@@ -109,6 +109,19 @@ refuses it without valid evidence.
   the problem before the change and the effect after it.
 - At least one test must fail with the change reverted. Run it that way and
   write down what it saw. A test that passes either way proves nothing.
+- Every new feature ships a **dynamic test**: a registered giga check,
+  `@check("<area>.<what>", "<category>", kind="correctness", cost="light"|"heavy"|"destructive")`
+  in a `verify/giga/checks_<area>.py` module, that drives the feature end to
+  end against a live API and asserts what a user would see. Name it in
+  `tests` with `kind: "giga"` and `id: "verify/giga/checks_<area>.py::<check id>"`. The pre-prod
+  gate runs the release's own `verify/giga` on the load lane
+  (`GIGA_FROM=candidate`), and the release-gate comment on staging reports it
+  on every PR in the release. A feature that cannot run on the lane says why
+  in `not_measured` (`what` starting with `dynamic test`). `check.py` refuses
+  a new feature with neither (PRs from #2685 on).
+- A feature that changes a latency or throughput path also states the metric
+  it moves, measured on the lane by the gate (`latency_p50_ms`) or on prod, so
+  the release report can show it beside the reference.
 - Evals name the commit. For runtime changes (`apps/api/src`, `hosts/`, edge,
   guest), run the pre-prod gate on the PR head and paste
   `python3 evidence/gate_eval.py <run>/metrics.json` into `eval`. Until the gate
