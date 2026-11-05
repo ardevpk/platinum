@@ -114,12 +114,24 @@ def main():
         state = {}
     now = time.time()
     failing = [(chk, r["detail"], runs) for chk, r, runs in correctness_failures(rows)]
+    # A probe whose creates are refused by its OWN org's pool (429 pool_exhausted) tests nothing on
+    # the platform: one alert that says the monitor is blind, not one per check claiming the
+    # platform fails (2026-11-04: the pulse org filled with real workloads and four checks paged).
+    blind = [(chk, d, runs) for chk, d, runs in failing if "org resource pool exhausted" in str(d)]
+    if blind:
+        failing = [f for f in failing if f not in blind]
+        failing.append(("monitor.prod_probe_org_pool_full",
+                        f"prod E2E probe cannot create sandboxes: its org pool is full (HTTP 429 pool_exhausted); "
+                        f"{len(blind)} check(s) did not test the platform: {', '.join(c for c, _, _ in blind)}. "
+                        f"Free or raise the probe org's pool. First detail: {str(blind[0][1])[:300]}",
+                        blind[0][2]))
     if series and os.path.exists(series):
         failing += perf_regressions(series, now)
     lines = []
     for key, detail, runs in failing:
         last = state.get(key, 0)
-        what = "slower than 2x its 7-day median on prod" if key.startswith("perf.") else "failing on prod"
+        what = ("slower than 2x its 7-day median on prod" if key.startswith("perf.")
+                else "blind (probe org pool full)" if key.startswith("monitor.") else "failing on prod")
         if now - last >= REALERT_S:
             try:
                 code = send(f"giga-eval: {key} {what}", tags={"alertKey": f"giga.{key}", "severity": "critical"},
