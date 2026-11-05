@@ -129,7 +129,7 @@ What it does:
      docker `golang:1.22`, `CGO_ENABLED=0`, `-ldflags "-s -w -X main.agentVersion=git:<sha12>"`, plus
      pt-volfs from debian:trixie. It refuses a host-agent whose stamp is not `git:<sha12>`.
    - Copies prod's `/usr/local/bin/cloud-hypervisor` off one prod host with scp (a read). It refuses
-     the binary unless its sha256 starts with `$CH_WANT` (default `34667cc23b8a`) and it carries every
+     the binary unless its sha256 starts with `$CH_WANT` (unset: the hash installed on that host) and it carries every
      `deploy-ch.sh` patch marker. Set `CH_BIN=<file>` to use a `build-patched-ch.sh` build instead.
    - Reads prod's `limits.*`, `placement.*`, `overcommit.*`, `create.*` and `backup.*` config inside
      `BEGIN READ ONLY … ROLLBACK`. It skips `limits.org_overrides` (the lane has its own orgs) and

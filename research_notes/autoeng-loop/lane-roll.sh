@@ -13,7 +13,8 @@
 #              docker golang:1.22, CGO_ENABLED=0, -ldflags "-s -w -X main.agentVersion=git:<sha12>")
 #              and refuses a binary whose stamp is not git:<sha12>
 #           2. copies prod's Cloud Hypervisor off one prod host (scp, a read) and refuses it unless its
-#              sha256 starts with $CH_WANT and it carries every deploy-ch.sh patch marker
+#              sha256 starts with $CH_WANT (unset: the hash installed on that host, read over ssh) and
+#              it carries every deploy-ch.sh patch marker
 #           3. reads prod's capacity/limit config (BEGIN READ ONLY ... ROLLBACK)
 #           4. uploads the bundle to the bench CP and starts remote.sh there as a transient unit,
 #              inside ONE lane-run hold of /run/giga-lane.lock, then follows its log
@@ -66,7 +67,8 @@ BENCH_KEY=${BENCH_KEY:-$HOME/.ssh/pt_bench_ed25519}
 PROD_KEY=${PROD_KEY:-$HOME/.ssh/platinum_prod_ed25519}
 PROD_CP=${PROD_CP:-ubuntu@51.158.243.127}
 PROD_CH_HOST=${PROD_CH_HOST:-ubuntu@51.158.248.121}   # any prod host already on the patched CH
-CH_WANT=${CH_WANT:-34667cc23b8a}                       # prod's CH (patches 0001-0006) since 2026-10-18
+CH_WANT=${CH_WANT:-}   # sha256 prefix the CH must have; unset = what $PROD_CH_HOST runs now (a pinned
+                       # default went stale: 34667cc23b8a refused prod's d50411522d11 on 2026-11-05)
 LOCK_WAIT=${LOCK_WAIT:-3600}
 # giga on the bench CP that --proof runs (the pre-prod gate passes the copy it staged from its own commit)
 GIGA_DIR=${GIGA_DIR:-/opt/giga}
@@ -114,6 +116,13 @@ file "$B/dist/host-agent" | grep -q 'ELF.*x86-64' || die "dist/host-agent is not
 log "host-agent built: $stamp"
 
 # 2. prod's Cloud Hypervisor (a read: scp of the installed binary)
+if [ -z "$CH_WANT" ]; then
+  [ -z "${CH_BIN:-}" ] || die "CH_BIN=$CH_BIN needs CH_WANT (the sha256 prefix that build must have)"
+  CH_WANT=$(ssh -i "$PROD_KEY" "${SSHO[@]}" "$PROD_CH_HOST" 'sha256sum /usr/local/bin/cloud-hypervisor' | cut -c1-12)
+  case "$CH_WANT" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+    *) die "cannot read the CH hash installed on $PROD_CH_HOST (got '${CH_WANT}')" ;; esac
+  log "prod CH on $PROD_CH_HOST: $CH_WANT"
+fi
 if [ -n "${CH_BIN:-}" ]; then cp "$CH_BIN" "$B/cloud-hypervisor"
 else scp -q -i "$PROD_KEY" "${SSHO[@]}" "$PROD_CH_HOST:/usr/local/bin/cloud-hypervisor" "$B/cloud-hypervisor"; fi
 ch_sha=$(sha256 "$B/cloud-hypervisor")
