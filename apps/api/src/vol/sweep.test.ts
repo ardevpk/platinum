@@ -8,8 +8,8 @@ import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { attributeUniqueBytes, sweepCandidates, type Listed } from './gc';
-import { MapCache, reapDeadSpills, sweepSharded, trashAction, SweepAbort, type SweepIO, type SweepProgress, type SweepRoot, type SweepVolume } from './sweep';
-import type { ObjKind } from './s3';
+import { MapCache, MAX_RUN_AGE_MS, reapDeadSpills, sweepSharded, trashAction, SweepAbort, type SweepIO, type SweepProgress, type SweepRoot, type SweepVolume } from './sweep';
+import { listObjects, type ObjKind, type VolS3 } from './s3';
 
 const H = 3_600_000;
 const NOW = Date.UTC(2026, 8, 24, 12, 0, 0);
@@ -213,6 +213,17 @@ function wholeOrg(w: World) {
 
 const keys = (w: World) => [...w.store.keys()].sort();
 
+test('a census resumed from progress that lacks one stays absent, saved or not', async () => {
+  const progress: { p: SweepProgress | null } = { p: { now: NOW, shards: 16, done: [0, 1], bill: {}, counters: { live: 0, listed: 0, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0, deletedMissing: 0 } } };
+  const io = fakeIO(clone(world(1, 4, 6)), progress);
+  const a = await sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, shardsPerPass: 1, sliceMs: 0, parallel: 4 });
+  expect(a.complete).toBe(false);
+  expect(progress.p!.census).toBeUndefined();
+  const b = await sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, shardsPerPass: 1, parallel: 4 });
+  expect(b.complete).toBe(true);
+  expect(b.census).toBeUndefined();
+});
+
 describe('sharded sweep equals the whole-org sweep', () => {
   const layouts: Array<{ shards: number; perPass: number; cache: number }> = [
     { shards: 1, perPass: 1, cache: 1_000_000 },
@@ -231,9 +242,12 @@ describe('sharded sweep equals the whole-org sweep', () => {
         const got = clone(base);
         const out = await sweepSharded(fakeIO(got, { p: null }), { now: NOW, trashMs: TRASH_MS, shards: l.shards, shardsPerPass: l.perPass, mapCacheShas: l.cache, parallel: 4 });
         expect(keys(got)).toEqual(keys(want));
-        const { bill, complete, resumed, now, peakLive, peakMapCache, peakReachBytes, mapReads, recipeReads, rootReads, reachHits, ...counters } = out;
+        const { bill, census, complete, resumed, now, peakLive, peakMapCache, peakReachBytes, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs, ...counters } = out;
         expect(counters).toEqual(ref.res);
         expect(complete).toBe(true);
+        // The census adds up to the bill whatever the layout.
+        expect(Object.values(census!.kinds).reduce((n, k) => n + k!.billed, 0)).toBe(census!.billed);
+        expect(census!.billed).toBe([...bill!.values()].reduce((n, b) => n + b, 0));
         expect(new Map([...bill!].filter(([, b]) => b > 0))).toEqual(ref.bill);
         // Sanity: the dataset exercises every rule.
         expect(ref.res.quarantined).toBeGreaterThan(0);
@@ -403,6 +417,16 @@ describe('fail closed, resume', () => {
     expect(out.quarantined).toBe(ref.res.quarantined);
   });
 
+  test('a listing truncated without a token aborts the sweep and deletes nothing', async () => {
+    const base = world(5, 6, 10);
+    const got = clone(base);
+    const io = fakeIO(got, { p: null });
+    const s3 = { cfg: {} as any, client: { list: async () => ({ contents: [], isTruncated: true }) } } as VolS3;
+    io.listObjects = (_kind, shard) => listObjects(s3, `o/${shard}`);
+    await expect(sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, shardsPerPass: 4, mapCacheShas: 0, parallel: 1 })).rejects.toThrow('no continuation token');
+    expect(keys(got)).toEqual(keys(base));
+  });
+
   test('a missing map of a live volume aborts before any shard deletes', async () => {
     const base = world(5, 6, 10);
     base.maps.delete(base.vols[0]!.roots[1]!.segments[0]!);
@@ -425,8 +449,8 @@ describe('fail closed, resume', () => {
     expect(progress.p!.done).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
   });
 
-  test('stale progress from an older run is not resumed', async () => {
-    const progress = { p: { now: NOW - 80 * H, shards: 16, done: [0, 1, 2], bill: { vol000: 999 }, counters: { live: 1, listed: 1, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0, deletedMissing: 0 } } as SweepProgress };
+  test('progress of a run older than MAX_RUN_AGE_MS is not resumed', async () => {
+    const progress = { p: { now: NOW - MAX_RUN_AGE_MS - H, shards: 16, done: [0, 1, 2], bill: { vol000: 999 }, counters: { live: 1, listed: 1, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0, deletedMissing: 0 } } as SweepProgress };
     const out = await sweepSharded(fakeIO(world(2, 6, 10), progress), { now: NOW, trashMs: TRASH_MS, shards: 16 });
     expect(out.resumed).toBe(false);
     expect(out.now).toBe(NOW);

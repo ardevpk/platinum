@@ -9,6 +9,7 @@ import (
 	"net"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -115,6 +116,9 @@ type MergeReq struct {
 	// jobs and puts the rest back in the FIFO. A batch that would run past
 	// its deadline then lands what it applied instead of losing all of it.
 	AllowPartial bool `json:"allowPartial,omitempty"`
+	// Lease, when set, is the run's deadline, renewed while the merge makes
+	// progress (lease.go); ctx then carries no deadline of its own.
+	Lease *MergeLease `json:"-"`
 }
 
 // mergeApplyShare is the share of a merge's deadline its applies may use
@@ -167,12 +171,23 @@ type MergeCompleteResp struct {
 // Merge folds 1..64 side commits into head, in order, as one merged commit
 // (contract 8.3), then reports it to the CP. It is idempotent on
 // NewCommitID: a rerun redoes the same work into the same commit dir.
-func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error) {
+func (g *Gateway) Merge(ctx context.Context, r MergeReq) (_ *MergeComplete, err error) {
 	if len(r.Jobs) == 0 || len(r.Jobs) > MaxMergeJobs {
 		return nil, badRequest("1 to 64 jobs")
 	}
 	if r.NewCommitID == "" {
 		return nil, badRequest("newCommitId is required")
+	}
+	// The deadline the batch's partial hand-off is cut against: the one the
+	// control plane sent, whether or not the run is renewed past it.
+	cutBy, _ := ctx.Deadline()
+	if r.Lease != nil {
+		var stop func()
+		ctx, _, stop = runLease(ctx, r.Lease, g.cfg.Logf, "merge "+r.VolumeID+" "+r.NewCommitID)
+		defer stop()
+		cutBy = r.Lease.Until
+		lctx := ctx
+		defer func() { err = leaseErr(lctx, err) }()
 	}
 	// The deadline runs while the merge waits for the volume: one that ends
 	// there is retried, never started with no time left.
@@ -190,6 +205,14 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 		return nil, batchFailed(err)
 	}
 	defer s.abort()
+	defer func() {
+		if err != nil {
+			// What the run got through before it failed: the [perf] line is
+			// otherwise written only by a merge that publishes.
+			g.cfg.Logf("[perf] volgw %s %s failed%s applied=%d/%d total=%dms: %v", r.VolumeID, r.NewCommitID, s.steps.b,
+				s.applied, s.planned, time.Since(s.started).Milliseconds(), err)
+		}
+	}()
 	// A side commit's apply copies up as many blocks as it writes into, and
 	// its inputs never change: over the scratch budget, it failed the same
 	// way on every retry. Past the budget the copied-up blocks are stored
@@ -230,8 +253,8 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (*MergeComplete, error)
 	applied := make([]bool, len(r.Jobs))
 	folded, deferred, applies := 0, 0, 0
 	var cutAt time.Time
-	if dl, ok := ctx.Deadline(); ok && r.AllowPartial {
-		cutAt = start.Add(time.Duration(float64(dl.Sub(start)) * mergeApplyShare))
+	if !cutBy.IsZero() && r.AllowPartial {
+		cutAt = start.Add(time.Duration(float64(cutBy.Sub(start)) * mergeApplyShare))
 	}
 	for u := range units {
 		un := &units[u]
@@ -339,6 +362,38 @@ func foreignSkipped(jobs []JobResult) int {
 	}
 	return n
 }
+
+// leaseErr is a leased run's failure as its lease's end made it: a run the
+// lease ended fails with that cause (a deadline the control plane retries
+// with more time), whatever call noticed it first. A context cancelled with
+// a cause reports context.Canceled, and that alone did not say "deadline".
+func leaseErr(ctx context.Context, err error) error {
+	if err == nil || ctx.Err() == nil {
+		return err
+	}
+	cause := context.Cause(ctx)
+	if cause == nil || errors.Is(err, cause) || errors.Is(err, context.DeadlineExceeded) || !errors.Is(cause, context.DeadlineExceeded) {
+		return err
+	}
+	msg := err.Error()
+	var ae *Error
+	if errors.As(err, &ae) {
+		msg = ae.Msg
+	}
+	if !strings.Contains(msg, cause.Error()) {
+		msg += ": " + cause.Error()
+	}
+	return batchFailed(&causedErr{msg: msg, cause: cause})
+}
+
+// causedErr reads as msg and unwraps to cause.
+type causedErr struct {
+	msg   string
+	cause error
+}
+
+func (e *causedErr) Error() string { return e.msg }
+func (e *causedErr) Unwrap() error { return e.cause }
 
 // jobFailed blames one job of a batch, so the CP retries (and, if it keeps
 // failing, parks) that job alone instead of the whole batch. An error that
@@ -522,32 +577,59 @@ func (g *Gateway) loadJob(ctx context.Context, s *session, job MergeJob, sub str
 // at a time. Read ahead (Layered.Warm), they cost one wave per job; a
 // failure there is left for the apply to report.
 func sideReads(in jobInput) []int64 {
-	seen := map[int64]bool{}
-	var out []int64
-	add := func(off uint64) {
-		i := int64(off / volimg.BlockSize)
-		if sha, _ := in.sideMap.BlockSHA(i); !sha.IsZero() && !seen[i] {
-			seen[i] = true
-			out = append(out, i)
-		}
-	}
+	r := newEdgeReads(in.sideMap)
 	for _, c := range in.changes {
-		if c.M == nil || c.M.Type != volimg.TypeFile {
+		r.add(c.M)
+	}
+	return r.out
+}
+
+// edgeReads collects, in order and once each, the stored blocks of an image
+// that writing files out of it reads: the partial blocks at the edges of
+// each file's extents. A whole aligned block is shared by sha, never read.
+type edgeReads struct {
+	m    *volimg.ImageMap
+	seen map[int64]bool
+	out  []int64
+}
+
+func newEdgeReads(m *volimg.ImageMap) *edgeReads {
+	return &edgeReads{m: m, seen: map[int64]bool{}}
+}
+
+func (r *edgeReads) block(off uint64) {
+	i := int64(off / volimg.BlockSize)
+	if sha, _ := r.m.BlockSHA(i); !sha.IsZero() && !r.seen[i] {
+		r.seen[i] = true
+		r.out = append(r.out, i)
+	}
+}
+
+// add lists the blocks writing e reads (none unless e is a file).
+func (r *edgeReads) add(e *volimg.Entry) {
+	if e == nil || e.Type != volimg.TypeFile {
+		return
+	}
+	for _, x := range e.Extents {
+		if x.Len == 0 {
 			continue
 		}
-		for _, x := range c.M.Extents {
-			if x.Len == 0 {
-				continue
-			}
-			if x.ImageOff%volimg.BlockSize != 0 || x.Len < volimg.BlockSize {
-				add(x.ImageOff)
-			}
-			if end := x.ImageOff + x.Len; end%volimg.BlockSize != 0 && end/volimg.BlockSize != x.ImageOff/volimg.BlockSize {
-				add(end - 1)
-			}
+		if x.ImageOff%volimg.BlockSize != 0 || x.Len < volimg.BlockSize {
+			r.block(x.ImageOff)
+		}
+		if end := x.ImageOff + x.Len; end%volimg.BlockSize != 0 && end/volimg.BlockSize != x.ImageOff/volimg.BlockSize {
+			r.block(end - 1)
 		}
 	}
-	return out
+}
+
+// entryReads is edgeReads over a list of entries written in that order.
+func entryReads(entries []volimg.Entry, m *volimg.ImageMap) []int64 {
+	r := newEdgeReads(m)
+	for i := range entries {
+		r.add(&entries[i])
+	}
+	return r.out
 }
 
 // applyReadPar and applyReadWindow bound an apply's side read-ahead: reads
@@ -560,32 +642,13 @@ const (
 // applyReads lists the side blocks a plan's puts read, in apply order: the
 // partial blocks at the edges of each written file's extents (sideReads).
 func applyReads(plan *volimg.Plan, sideMap *volimg.ImageMap) []int64 {
-	seen := map[int64]bool{}
-	var out []int64
-	add := func(off uint64) {
-		i := int64(off / volimg.BlockSize)
-		if sha, _ := sideMap.BlockSHA(i); !sha.IsZero() && !seen[i] {
-			seen[i] = true
-			out = append(out, i)
-		}
-	}
+	r := newEdgeReads(sideMap)
 	for _, a := range plan.Actions {
-		if a.Kind != volimg.ActPut || a.Entry == nil || a.Entry.Type != volimg.TypeFile {
-			continue
-		}
-		for _, x := range a.Entry.Extents {
-			if x.Len == 0 {
-				continue
-			}
-			if x.ImageOff%volimg.BlockSize != 0 || x.Len < volimg.BlockSize {
-				add(x.ImageOff)
-			}
-			if end := x.ImageOff + x.Len; end%volimg.BlockSize != 0 && end/volimg.BlockSize != x.ImageOff/volimg.BlockSize {
-				add(end - 1)
-			}
+		if a.Kind == volimg.ActPut {
+			r.add(a.Entry)
 		}
 	}
-	return out
+	return r.out
 }
 
 // mergeJobSafe is mergeJob with a bug it trips (the side image is guest
@@ -751,11 +814,10 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 		return sqliteSame(bImg, oneImage(s.img), be, live)
 	}
 	sameBytes := func(ctx context.Context, a, b volimg.FileRef) (bool, error) {
-		if int64(a.E.Size) > maxSameBytesCompare {
-			return false, nil
-		}
 		// Head's version is read where the batch has it now: an earlier job
-		// of the batch may have written it, in the session's own image.
+		// of the batch may have written it, in the session's own image. Its
+		// clean blocks carry their shas, so a version an earlier job shared
+		// in compares with this job's by sha, not by a read.
 		file := func(r volimg.FileRef) (*volimg.ImageFile, error) {
 			if r.Side {
 				return &volimg.ImageFile{Img: side, BlockSHA: sideMap.BlockSHA, Entry: r.E}, nil
@@ -764,7 +826,7 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 			if err != nil || e.Type != volimg.TypeFile || e.Size != r.E.Size {
 				return nil, err
 			}
-			return &volimg.ImageFile{Img: s.img, Entry: e}, nil
+			return s.imageSource(e), nil
 		}
 		fa, err := file(a)
 		if err != nil || fa == nil {
@@ -774,7 +836,7 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 		if err != nil || fb == nil {
 			return false, nil
 		}
-		return volimg.SameFileBytes(fa, fb)
+		return volimg.SameFileBytes(fa, fb, maxSameBytesRead)
 	}
 	var sameBytesOpt func(context.Context, volimg.FileRef, volimg.FileRef) (bool, error)
 	var removed []volimg.RemovedCopy
@@ -804,7 +866,13 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 	// than Warm takes was otherwise read one block per file, a store round
 	// trip each, and a busy drive's batch ran for many minutes.
 	defer side.WarmStream(applyReads(plan, sideMap), applyReadPar, applyReadWindow)()
-	for _, a := range plan.Actions {
+	s.planned += len(plan.Actions)
+	for i, a := range plan.Actions {
+		// A run its deadline ended stops here, saying how far it got, not
+		// at its next pt-volfs call ("helper stopped by the host").
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("apply stopped before %s, after %d of %d actions: %w", a.Path, i, len(plan.Actions), context.Cause(ctx))
+		}
 		switch a.Kind {
 		case volimg.ActRemove:
 			if err := s.fs.Remove(a.Path, true); err != nil && !errors.Is(err, syscall.ENOENT) {
@@ -830,6 +898,10 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 			delete(s.keepVids, a.Path)
 			s.keepParent(a.Path)
 		}
+		s.applied++
+		// An applied action is progress: a run of small files whose blocks
+		// are warm makes no storage request for many of them.
+		volimg.Progressed(ctx)
 	}
 	return &JobResult{JobID: job.JobID, actions: len(plan.Actions), Overwritten: nonNil(plan.Overwritten), Skipped: nonNil(plan.Skipped),
 		OverwrittenCount: plan.OverwrittenCount, SkippedCount: plan.SkippedCount, ForeignSkipped: plan.ForeignCount,
@@ -943,9 +1015,11 @@ func (g *Gateway) jobBaseIndex(ctx context.Context, s *session, job MergeJob, su
 // database a mount changed is taken as written (last write wins decides it).
 const maxSQLiteCompare = 256 << 20
 
-// maxSameBytesCompare caps the file a merge reads twice to tell two
-// versions apart: a bigger one is kept as a conflict copy unread.
-const maxSameBytesCompare = 64 << 20
+// maxSameBytesRead caps what a merge reads of each of two versions to tell
+// them apart: the blocks both store are compared by sha first, and only the
+// rest counts. Past it the versions are taken as different and both are
+// kept. A var for the tests that lower it.
+var maxSameBytesRead int64 = 64 << 20
 
 // oneImage is an image every entry of a side lives in.
 func oneImage(l *volimg.Layered) func(*volimg.Entry) *volimg.Layered {

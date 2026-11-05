@@ -20,7 +20,8 @@ const cfg: Config = {
   spendGateStaleSec: 900,
   usageExportLagSec: 6 * 3600, usageExportNoRetentionDays: 30, usageExportDedupHours: 768,
   volUnflushedMin: 15, volMergeBacklogMin: 30, volSweepStaleHours: 36,
-  volSaveErrorMin: 15, volSaveStalledMin: 10, volSaveStalledBytes: 1048576,
+  volSaveErrorMin: 15, volSaveStalledMin: 10, volSaveStalledBytes: 1048576, guestUnreachableMisses: 3,
+  volRpoTargetS: 60, volRpoPageX: 5,
 };
 const zero: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
 
@@ -416,7 +417,7 @@ describe('alert region', () => {
     // and host.env alone, so a dead alert-cron or cas-gc run alerted nobody on any
     // control plane, and the bundle's seeded `PT_ONFAILURE_URL=` would have blanked
     // the profile's value even once it was loaded (a later empty line wins).
-    for (const name of ['platinum-alert-cron-alert.service', 'platinum-cas-gc-alert.service']) {
+    for (const name of ['platinum-alert-cron-alert.service', 'platinum-cas-gc-alert.service', 'platinum-vol-sweep-alert.service']) {
       const unit = readFileSync(join(import.meta.dir, '../../../infra/systemd', name), 'utf8');
       const files = [...unit.matchAll(/^EnvironmentFile=(.+)$/gm)].map((m) => m[1]);
       expect(files).toEqual(['-/etc/platinum.env', '-/etc/platinum/alert.env', '-/etc/platinum/host.env']);
@@ -466,15 +467,26 @@ const CHECK_KEYS = [
   'usageExportUnprunedAgeSec',
   'stuckStopping',
   // Volumes v1: committed data not where it should be.
-  'volUnflushedStale', 'volMergeFailed', 'volMergeBacklogAgeSec', 'volSweepStaleSec', 'volCommitJsonLag', 'volSweepAborted',
+  'volUnflushedStale', 'volMergeFailed', 'volMergeBacklogAgeSec', 'volSweepStaleSec', 'volSweepStallSec', 'volSweepVolumes', 'volCommitJsonLag', 'volSweepAborted',
   'volMetaFlushLag', 'volFastAckPendingStale', 'volFastAckLost',
   'heavyStalledHosts',
   'casGcStuckHosts',
   // Publisher-side WAL held back by logical replication slots (2026-10-16).
   'walSlotRetainedMb',
   'walSlotInactiveMin',
+  'volRpoBreached',
+  'volRpoBreachedLong',
   // A live root or work disk that is not saving (2026-10-27).
   'volLiveSaveStalled',
+  // A running guest its host cannot reach (2026-11-02).
+  'guestUnreachable',
+  'chStuckExits',
+  // The block sweep's pause switch, and who set it (2026-11-01).
+  'volSweepPausedSec', 'volSweepPausedDetail',
+  // Why the last sweep run's aborted orgs aborted.
+  'volSweepAbortedDetail',
+  // The capacity plan the region leader stores (capacitySampler.ts, 2026-11-02).
+  'capacityHostsToBuy', 'capacityCriticalPools', 'capacityPlanAgeSec', 'capacityDetail',
 ] as const;
 // adoptLegacyAlertState: the one-time copy of the home region's app_config
 // alert state into region_state. Bookkeeping, not a check, and order-free.
@@ -1200,17 +1212,50 @@ describe('failed builds', () => {
   });
 });
 
+describe('guest_unreachable', () => {
+  const cfg = readConfig({});
+  const m = (over: Partial<Metrics> = {}): Metrics => ({ ...zero, ...over } as Metrics);
+
+  test('a running guest its host cannot reach pages critical (prod 2026-11-02: CH out of descriptors)', () => {
+    const a = evaluate(m({ guestUnreachable: 1 }), cfg).find((x) => x.key === 'guest_unreachable');
+    expect(a?.severity).toBe('critical');
+    expect(a?.message).toContain('ch_fd_table');
+  });
+
+  test('none, no page; and the threshold is over a minute of 30 s probes', () => {
+    expect(evaluate(m(), cfg).map((x) => x.key)).not.toContain('guest_unreachable');
+    expect(cfg.guestUnreachableMisses * 30).toBeGreaterThan(60);
+  });
+});
+
 describe('volumes v1 alerts', () => {
   // Each is committed data that is not where it should be, and each must page
   // on its own with every other metric healthy.
   const cases: Array<[Partial<Metrics>, string | null]> = [
     [{ volUnflushedStale: 1 }, 'vol_unflushed'],
     [{ volLiveSaveStalled: 1 }, 'vol_live_save_stalled'],
+    // M0: past the RPO a warning; past five times it, the commit path is down.
+    [{ volRpoBreached: 2 }, 'vol_rpo_breach'],
+    [{ volRpoBreached: 2, volRpoBreachedLong: 1 }, 'vol_rpo_breach_sustained'],
     [{ volMergeFailed: 2 }, 'vol_merge_failed'],
     [{ volMergeBacklogAgeSec: 31 * 60 }, 'vol_merge_backlog'],
     [{ volMergeBacklogAgeSec: 29 * 60 }, null],
     [{ volSweepStaleSec: 37 * 3600 }, 'vol_sweep_stale'],
     [{ volSweepStaleSec: 25 * 3600 }, null],
+    // Past the window but advancing: quiet up to the ceiling for the fleet's
+    // size (36 h per 5000 live volumes), then it pages however it advances.
+    [{ volSweepStaleSec: 71 * 3600, volSweepStallSec: 600, volSweepVolumes: 13_864 }, null],
+    [{ volSweepStaleSec: 107 * 3600, volSweepStallSec: 600, volSweepVolumes: 13_864 }, null],
+    [{ volSweepStaleSec: 109 * 3600, volSweepStallSec: 600, volSweepVolumes: 13_864 }, 'vol_sweep_stale'],
+    [{ volSweepStaleSec: 37 * 3600, volSweepStallSec: 600, volSweepVolumes: 4000 }, 'vol_sweep_stale'],
+    // No progress for 6 h past the window: stuck, at any size.
+    [{ volSweepStaleSec: 71 * 3600, volSweepStallSec: 7 * 3600, volSweepVolumes: 13_864 }, 'vol_sweep_stale'],
+    [{ volSweepStaleSec: 25 * 3600, volSweepStallSec: 25 * 3600, volSweepVolumes: 13_864 }, null],
+    // Paused (prod 2026-10-31 to 11-01): the stale page names the pause, not a stall.
+    [{ volSweepPausedSec: 30 * 3600, volSweepStaleSec: 115 * 3600, volSweepStallSec: 41 * 3600, volSweepVolumes: 13_864 }, 'vol_sweep_stale'],
+    // Paused past H/6 with the sweep not stale yet: its own page.
+    [{ volSweepPausedSec: 7 * 3600 }, 'vol_sweep_paused'],
+    [{ volSweepPausedSec: 5 * 3600 }, null],
     [{ volCommitJsonLag: 3 }, 'vol_commit_json_lag'],
     [{ volSweepAborted: 2 }, 'vol_sweep_aborted'],
     [{ volMetaFlushLag: 1 }, 'vol_meta_flush_lag'],
@@ -1222,6 +1267,27 @@ describe('volumes v1 alerts', () => {
       expect(evaluate({ ...zero, ...delta } as Metrics, cfg).map((a) => a.key)).toEqual(key ? [key] : []);
     });
   }
+  test('a paused sweep\'s pages say it is paused, by whom, and how to undo it', () => {
+    const detail = 'set by admin at 2026-10-31 01:44 UTC';
+    const [stale] = evaluate({ ...zero, volSweepPausedSec: 30 * 3600, volSweepStaleSec: 115 * 3600, volSweepStallSec: 41 * 3600, volSweepVolumes: 13_864 } as Metrics,
+      cfg, Number.MAX_SAFE_INTEGER, '', '', '', '', '', detail);
+    expect(stale!.message).toContain('PAUSED');
+    expect(stale!.message).toContain(detail);
+    expect(stale!.message).toContain('DELETE /internal/admin/config/vol.gc.block_sweep_paused');
+    expect(stale!.message).not.toContain('stuck');
+    expect(stale!.count).toBe(115);
+    const [paused] = evaluate({ ...zero, volSweepPausedSec: 7 * 3600 + 120 } as Metrics, cfg, Number.MAX_SAFE_INTEGER, '', '', '', '', '', detail);
+    expect(paused!.message).toContain(detail);
+    expect(paused!.message).toContain('global');
+    // Counted in hours: still paused is not worse every tick.
+    expect(paused!.count).toBe(7);
+  });
+  test('the aborted page carries the reasons', () => {
+    const why = 'org_a: aborted, nothing deleted in this pass: maps/ab is referenced but missing';
+    const [a] = evaluate({ ...zero, volSweepAborted: 1 } as Metrics, cfg, Number.MAX_SAFE_INTEGER, '', '', '', '', '', '', why);
+    expect(a!.message).toContain(why);
+    expect(a!.message).toContain('journalctl -u platinum-vol-sweep');
+  });
 });
 
 // The literal `cfg` above must carry every key readConfig produces. When
@@ -1347,11 +1413,21 @@ describe('backup_stale', () => {
     // two queries are the same WHERE clause; assert they stay that way rather
     // than trusting a comment.
     const src = readFileSync(join(import.meta.dir, 'alert-cron.ts'), 'utf8');
-    const pred = /state = 'running' AND deleted_at IS NULL\s+AND runtime IN \$\{sql\(\[\.\.\.BACKUP_ELIGIBLE_RUNTIMES\]\)\}\s+AND backup_interval_min > 0\s+AND \(metadata->>'pool'\) IS DISTINCT FROM 'true'\s+AND GREATEST\(COALESCE\(last_backup_at, created_at\),\s+COALESCE\(started_at, created_at\)\) < now\(\) - make_interval\(mins =>\s+GREATEST\(/g;
+    const pred = /state = 'running' AND deleted_at IS NULL\s+AND runtime IN \$\{sql\(\[\.\.\.BACKUP_ELIGIBLE_RUNTIMES\]\)\}\s+AND backup_interval_min > 0\s+AND \(metadata->>'pool'\) IS DISTINCT FROM 'true'\s+AND NOT EXISTS \(SELECT 1 FROM volume_mounts rm WHERE rm\.sandbox_id = sandboxes\.id AND rm\.mount_path = '\/' AND rm\.unmounted_at IS NULL\)\s+AND GREATEST\(COALESCE\(last_backup_at, created_at\),\s+COALESCE\(started_at, created_at\)\) < now\(\) - make_interval\(mins =>\s+GREATEST\(/g;
     const hits = src.match(pred) ?? [];
     if (hits.length !== 2) {
       throw new Error(`expected the staleBackups count and staleBackupDetail to share one predicate, found ${hits.length} copies — they have drifted`);
     }
+  });
+
+  test('the detail query filters BEFORE its per-sandbox lateral (OFFSET 0 fence)', () => {
+    // Unfenced, the planner joined the host_commands lateral first and the
+    // root-volume anti-join after it: prod 2026-11-05, 3.9-12.7 s and 18.5k
+    // pages per 2-minute run for a box the predicate then dropped. Fenced,
+    // 2.95 ms. The fence is easy to "simplify" away; this pins it.
+    const src = readFileSync(join(import.meta.dir, 'alert-cron.ts'), 'utf8');
+    const detail = src.slice(src.indexOf("['staleBackupDetail'"));
+    expect(detail).toMatch(/FROM \(SELECT \* FROM sandboxes\s+WHERE state = 'running'[\s\S]*?OFFSET 0\) sandboxes\s+LEFT JOIN LATERAL/);
   });
 
   test('MUTANT: the threshold is not an env knob', () => {
@@ -1409,5 +1485,40 @@ describe('cp_root_disk — the control-plane node watches its own root filesyste
   test('thresholds are tunable and an unreadable disk raises nothing', () => {
     expect(cpRootDiskAlerts(disk(100, 20), 'n', { PT_ALERT_CP_DISK_WARN_FREE_PCT: '25' })).toHaveLength(1);
     expect(cpRootDiskAlerts(null, 'n', {})).toHaveLength(0);
+  });
+});
+
+// The capacity plan (capacityPlan.ts). Prod 2026-11-02: the fleet's 7-day peak
+// passed what it could place and nothing said "buy a host".
+describe('capacity plan alerts', () => {
+  const m = (over: Partial<Metrics>) => ({ ...zero, capacityHostsToBuy: 0, capacityCriticalPools: 0, capacityPlanAgeSec: 0, ...over }) as Metrics;
+  const detail = 'eu-west: 3 × 240 vCPU / 377 GB RAM / 3500 GB disk for eu-west/general (capped 7-day RAM peak 2402 GB)';
+  const run = (mm: Metrics, c = cfg) => evaluate(mm, c, 0, '', '', '', '', '', '', '', detail);
+
+  test('hosts to buy → a warning that names the order', () => {
+    const a = run(m({ capacityHostsToBuy: 3 })).find((x) => x.key === 'capacity_buy');
+    expect(a).toMatchObject({ severity: 'warning', count: 3 });
+    expect(a!.message).toContain('buy 3 host(s)');
+    expect(a!.message).toContain('3 × 240 vCPU / 377 GB RAM');
+  });
+
+  test('a critical pool → critical, and it replaces the buy warning', () => {
+    const alerts = run(m({ capacityHostsToBuy: 3, capacityCriticalPools: 1 }));
+    expect(alerts.find((x) => x.key === 'capacity_critical')).toMatchObject({ severity: 'critical', count: 1 });
+    expect(alerts.find((x) => x.key === 'capacity_buy')).toBeUndefined();
+  });
+
+  test('dev and staging fleets never page on the plan', () => {
+    const alerts = run(m({ capacityHostsToBuy: 3, capacityCriticalPools: 1 }), { ...cfg, fleetCheckEnabled: false });
+    expect(alerts.filter((x) => x.key.startsWith('capacity_'))).toEqual([]);
+  });
+
+  test('a plan older than 30 minutes → the planner is not running', () => {
+    expect(run(m({ capacityPlanAgeSec: 1700 })).find((x) => x.key === 'capacity_plan_stale')).toBeUndefined();
+    expect(run(m({ capacityPlanAgeSec: 3600 })).find((x) => x.key === 'capacity_plan_stale')).toMatchObject({ severity: 'warning', count: 60 });
+  });
+
+  test('nothing to buy, nothing critical, fresh plan → no capacity alert', () => {
+    expect(run(m({})).filter((x) => x.key.startsWith('capacity_'))).toEqual([]);
   });
 });

@@ -255,6 +255,13 @@ fi
 if [ -s /tmp/platinum-deploy/dist/invm-agent ]; then
   install -m 0755 /tmp/platinum-deploy/dist/invm-agent /opt/platinum/dist/invm-agent
 fi
+# pt-volfs + pt-ka ride in the /install bundle too, so a host installed from
+# the CP gets volumes and template builds get the keepalive.
+for b in pt-volfs pt-ka; do
+  if [ -s /tmp/platinum-deploy/dist/\$b ]; then
+    install -m 0755 /tmp/platinum-deploy/dist/\$b /opt/platinum/dist/\$b
+  fi
+done
 # vmlinux: optional in operator's local dist/. When present it bundles into
 # /install/source.tar.gz so fresh hosts get the canonical guest kernel
 # without depending on a public mirror (azureedge has 404'd). The --filter
@@ -396,6 +403,18 @@ install -m 0644 /opt/platinum/infra/systemd/platinum-cas-gc.service \
   /opt/platinum/infra/systemd/platinum-cas-gc-alert.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now platinum-cas-gc.timer
+
+# The volume block sweep runs as its own unit too: a big org's run lasts days
+# and the control plane is redeployed many times a day (prod 2026-10-30), so
+# in-process it never completed. The control plane does not schedule the sweep
+# where this timer is installed (apps/api/src/vol/gc.ts blockSweepOutOfProcess).
+# Installed before the swap: the new colour sees the timer at boot. A run in
+# progress is not restarted by this; its next start picks up the new code.
+install -m 0644 /opt/platinum/infra/systemd/platinum-vol-sweep.service \
+  /opt/platinum/infra/systemd/platinum-vol-sweep.timer \
+  /opt/platinum/infra/systemd/platinum-vol-sweep-alert.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now platinum-vol-sweep.timer
 EOF
 T_INSTALL=$(since "$t")
 log "$CP_HOST: install ${T_INSTALL}s"

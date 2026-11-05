@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 // Volume format 2: chunked block storage.
@@ -66,10 +68,15 @@ const (
 	FrameTarget = 256 << 10
 	// maxFrameRaw bounds a decoded frame.
 	maxFrameRaw = FrameTarget + MaxChunkRaw
-	// maxRecipeChunks bounds a decoded recipe's packs, chunks and spans: one
+	// maxRecipeChunks bounds a decoded recipe's packs and chunks: one
 	// per 256 bytes of the block, far above what FileCDC cuts (a span ends
 	// at a chunk cut or a 4 KiB unit) and still small.
 	maxRecipeChunks = BlockSize / 256
+	// maxRecipeSpans bounds a decoded recipe's spans: one per 32 bytes of
+	// the block. A git pack's ofs-delta entries each take two (packentry.go),
+	// and a block of small ones holds a few thousand; a block of pieces or
+	// file data stays under maxRecipeChunks.
+	maxRecipeSpans = BlockSize / 32
 )
 
 // ChunkRef locates one chunk: its sha, the frame that holds it (Stored
@@ -103,11 +110,16 @@ type RecipeSpan struct {
 type Recipe struct {
 	Chunks []ChunkRef
 	Spans  []RecipeSpan
+	// fromBundle: this recipe was read out of a recipe bundle, which is a
+	// hint (the block's own object is the truth). A read of its block follows
+	// it without restoring packs and drops it if it does not assemble the
+	// block (assembleBlock). Never encoded.
+	fromBundle bool
 }
 
 // Validate checks a recipe's internal consistency.
 func (r *Recipe) Validate() error {
-	if len(r.Chunks) > maxRecipeChunks || len(r.Spans) > maxRecipeChunks {
+	if len(r.Chunks) > maxRecipeChunks || len(r.Spans) > maxRecipeSpans {
 		return errors.New("volimg: recipe too large")
 	}
 	for _, c := range r.Chunks {
@@ -228,7 +240,7 @@ func DecodeRecipe(raw []byte) (*Recipe, error) {
 		rec.Chunks[i] = c
 	}
 	ns := r.u32()
-	if ns > maxRecipeChunks || uint64(ns)*recipeSpanLen > uint64(len(r.b)) {
+	if ns > maxRecipeSpans || uint64(ns)*recipeSpanLen > uint64(len(r.b)) {
 		return nil, errors.New("volimg: bad recipe span count")
 	}
 	rec.Spans = make([]RecipeSpan, ns)
@@ -314,6 +326,7 @@ type PackBuilder struct {
 	open    []byte
 	raw     int
 	target  int
+	flags   uint16
 }
 
 // NewPackBuilder starts an empty pack that frames chunks FrameTarget at a time.
@@ -321,6 +334,14 @@ func NewPackBuilder() *PackBuilder { return newPackBuilder(FrameTarget) }
 
 func newPackBuilder(frame int) *PackBuilder {
 	return &PackBuilder{seen: map[SHA]bool{}, target: max(frame, 1)}
+}
+
+// NewWholePackBuilder starts an empty format 3 pack: each chunk (a whole
+// block) is a frame of its own, and the footer says so (PackFlagWhole).
+func NewWholePackBuilder() *PackBuilder {
+	p := newPackBuilder(1)
+	p.flags = PackFlagWhole
+	return p
 }
 
 // Add stores raw, whose sha256 is sha; a chunk already in the pack is not
@@ -355,8 +376,11 @@ func (p *PackBuilder) Count() int { return len(p.entries) }
 // Finish compresses the frames, appends the footer and returns the pack
 // body, its sha and every chunk's ref in it.
 //
-//	frames · "PTPF" · u16 version=1 · u16 0 · u32 n · n × { sha · u64 off · u32 stored · u32 frameRaw · u32 at · u32 raw } · u32 footerLen · "PTPK"
-func (p *PackBuilder) Finish() ([]byte, SHA, []ChunkRef) {
+//	frames · "PTPF" · u16 version=1 · u16 flags · u32 n · n × { sha · u64 off · u32 stored · u32 frameRaw · u32 at · u32 raw } · u32 footerLen · "PTPK"
+func (p *PackBuilder) Finish() ([]byte, SHA, []ChunkRef) { return p.FinishAt(frameLevelTail) }
+
+// FinishAt is Finish compressing the frames at a zstd level (see packLevel).
+func (p *PackBuilder) FinishAt(level zstd.EncoderLevel) ([]byte, SHA, []ChunkRef) {
 	p.seal()
 	type sealed struct {
 		off      uint64
@@ -366,7 +390,7 @@ func (p *PackBuilder) Finish() ([]byte, SHA, []ChunkRef) {
 	var body []byte
 	fr := make([]sealed, len(p.frames))
 	for i, f := range p.frames {
-		enc := Encode(f)
+		enc := EncodeFrame(f, level)
 		fr[i] = sealed{off: uint64(len(body)), stored: uint32(len(enc)), frameRaw: uint32(len(f))}
 		body = append(body, enc...)
 	}
@@ -374,7 +398,7 @@ func (p *PackBuilder) Finish() ([]byte, SHA, []ChunkRef) {
 	start := len(body)
 	b := append(body, magicPackFooter[:]...)
 	b = le.AppendUint16(b, 1)
-	b = le.AppendUint16(b, 0)
+	b = le.AppendUint16(b, p.flags)
 	b = le.AppendUint32(b, uint32(len(p.entries)))
 	for i := range p.entries {
 		e := &p.entries[i]
@@ -403,22 +427,33 @@ const packEntryLen = 32 + 8 + 4 + 4 + 4 + 4
 
 // DecodePackFooter reads a pack's chunk list (Pack left zero).
 func DecodePackFooter(body []byte) ([]ChunkRef, error) {
+	refs, _, err := DecodePackFooterFlags(body)
+	return refs, err
+}
+
+// DecodePackFooterFlags is DecodePackFooter with the footer's flags.
+func DecodePackFooterFlags(body []byte) ([]ChunkRef, uint16, error) {
+	refs, flags, err := decodePackFooter(body)
+	return refs, flags, err
+}
+
+func decodePackFooter(body []byte) ([]ChunkRef, uint16, error) {
 	if len(body) < 8 || !bytes.Equal(body[len(body)-4:], magicPackEnd[:]) {
-		return nil, errors.New("volimg: bad pack trailer")
+		return nil, 0, errors.New("volimg: bad pack trailer")
 	}
 	n := int(binary.LittleEndian.Uint32(body[len(body)-8:]))
 	start := len(body) - 8 - n
 	if n < 12 || start < 0 {
-		return nil, errors.New("volimg: bad pack footer length")
+		return nil, 0, errors.New("volimg: bad pack footer length")
 	}
 	r := &reader{b: body[start : len(body)-8]}
 	if !bytes.Equal(r.take(4), magicPackFooter[:]) || r.u16() != 1 {
-		return nil, errors.New("volimg: bad pack footer")
+		return nil, 0, errors.New("volimg: bad pack footer")
 	}
-	r.u16()
+	flags := r.u16()
 	cnt := r.u32()
 	if uint64(cnt)*packEntryLen != uint64(len(r.b)) {
-		return nil, errors.New("volimg: bad pack footer count")
+		return nil, 0, errors.New("volimg: bad pack footer count")
 	}
 	out := make([]ChunkRef, cnt)
 	for i := range out {
@@ -426,10 +461,10 @@ func DecodePackFooter(body []byte) ([]ChunkRef, error) {
 		copy(e.Sha[:], r.take(32))
 		e.Off, e.Stored, e.FrameRaw, e.At, e.Raw = r.u64(), r.u32(), r.u32(), r.u32(), r.u32()
 		if e.Off+uint64(e.Stored) > uint64(start) || e.validate() != nil {
-			return nil, errors.New("volimg: pack entry out of range")
+			return nil, 0, errors.New("volimg: pack entry out of range")
 		}
 	}
-	return out, nil
+	return out, flags, nil
 }
 
 // DecodeFrame turns a frame's stored bytes into its raw bytes.
@@ -469,10 +504,18 @@ type packRange struct {
 }
 
 // Coalescing bounds for chunk reads: frames of one pack closer than
-// coalesceGap are read in one request, up to coalesceMax bytes.
-const (
-	coalesceGap = 64 << 10
-	coalesceMax = 4 << 20
+// coalesceGap are read in one request, up to coalesceMax bytes. A gap is
+// worth reading through when its bytes cost less than a request's first-byte
+// wait (about 8 ms, or roughly 1 MiB at one stream's rate), so the gap is
+// well under that, and a range is large enough that the request's wait is a
+// small part of its time yet small enough that a batch still spreads over
+// many streams. They are variables only so a benchmark can sweep them.
+var (
+	coalesceGap uint64 = 512 << 10
+	coalesceMax uint64 = 12 << 20
+	// readWidth bounds the ranged GETs one ReadChunks has in flight. The
+	// store's request budget (fairSem) still bounds the host as a whole.
+	readWidth = 32
 )
 
 // planReads groups refs into ranged reads, pack by pack.

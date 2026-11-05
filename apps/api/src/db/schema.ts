@@ -1023,6 +1023,12 @@ export const sandboxes = pgTable('sandboxes', {
   archiveS3Key:      text('archive_s3_key'),
   archiveS3Etag:     text('archive_s3_etag'),
   archivedSizeBytes: bigint('archived_size_bytes', { mode: 'number' }),
+  // When the latest archive completed (api/hosts.ts sandbox.archive completion,
+  // reconcileStuckArchive). NULL for an archive older than the column. The age
+  // archiveMemoryDrop.ts measures is GREATEST(archived_at, stopped_at): an
+  // archive always follows its stop, so a stale stamp from an earlier archive
+  // cycle can never make a box look older than its last stop.
+  archivedAt:        timestamp('archived_at', { withTimezone: true }),
   // Continuous backup of *running* sandboxes. The cron
   // every 60s queues sandbox.backup for STARTED rows whose lastBackupAt is
   // older than the configured interval. backupState is orthogonal to the
@@ -1046,6 +1052,19 @@ export const sandboxes = pgTable('sandboxes', {
   // Set on /restore-from-backup so we can show lineage in the panel and
   // unwind a bad migration ("which host was this on before?").
   prevHostId:         text('prev_host_id'),
+  // A memory resume moved to another host: the host it left, set in the same
+  // write that moves host_id, and kept until the new host reports the box
+  // running (relocationOrigin.ts). While set, that host keeps the sandbox's
+  // directory, and a start that fails on the new host sends the box back to it.
+  relocationOriginHostId: text('relocation_origin_host_id'),
+  // The CPU features (hosts.metadata.cpuFeatures, cpuFeatures.ts) and kernel of
+  // the host this box last stopped on, stamped by that stop. cloud-hypervisor
+  // compares a memory snapshot against the CPUID of the host it was taken on,
+  // so a memory resume elsewhere is placed by this, not by whatever that host
+  // reports later. Null for a stop from before the column (or a host that
+  // reported none): placement then reads the stop host's current report.
+  stopCpuFeatures: jsonb('stop_cpu_features').$type<Record<string, number>>(),
+  stopKernelRelease: text('stop_kernel_release'),
   // Cross-host fast-resume — S3 refs for this sandbox's pause-time state.
   // Set by the source host-agent's async upload after pauseAndSave. When
   // present, the migration path enqueues sandbox.fetch_snap on the target
@@ -1072,6 +1091,18 @@ export const sandboxes = pgTable('sandboxes', {
   // unknown (older host, or refs published before this column): time fallback.
   snapRefsCaptureToken:  text('snap_refs_capture_token'),
   snapRefsUploadedAt:    timestamp('snap_refs_uploaded_at', { withTimezone: true }),
+  // A DISK-ONLY generation (archiveMemoryDrop.ts, flags.archive_drop_memory):
+  // the memory manifest an old archive no longer references, recorded where the
+  // CAS live set does not read it (casGC.ts reads snap_refs_mem_key) so the
+  // chunk sweep reclaims its chunks, and so a mistake is undone by copying it
+  // back (restoreDroppedArchiveMemory) while those chunks are still in
+  // chunks/ or chunks-trash/. snap_refs_mem_dropped_gen is the generation it
+  // was dropped from: the row is disk-only only while it equals
+  // snap_refs_generation, so a later stop's refs void it with no extra write.
+  snapRefsMemDroppedKey:  text('snap_refs_mem_dropped_key'),
+  snapRefsMemDroppedSize: bigint('snap_refs_mem_dropped_size', { mode: 'number' }),
+  snapRefsMemDroppedGen:  text('snap_refs_mem_dropped_gen'),
+  snapRefsMemDroppedAt:   timestamp('snap_refs_mem_dropped_at', { withTimezone: true }),
   // Monotonic version number bumped on every /stop. The /internal/hosts/:hostId
   // /sandboxes/:sbxId/snap-refs endpoint bumps this atomically when the source
   // host reports its S3 upload completed — that's the moment a new snap is
@@ -1231,8 +1262,35 @@ export const sandboxSpawnAdmissions = pgTable('sandbox_spawn_admissions', {
   orgId:     text('org_id').notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  // The resources this create asks for, so a concurrent admission counts them
+  // against the org's aggregate pool before the sandbox row exists
+  // (sandbox_spawn_admit_pool, migration 0168). 0 on rows written by the
+  // in-flight-only sandbox_spawn_admit.
+  cpu:       integer('cpu').default(0).notNull(),
+  ramMb:     integer('ram_mb').default(0).notNull(),
+  diskGb:    integer('disk_gb').default(0).notNull(),
 }, (t) => ({
   orgExpiresIdx: index('sandbox_spawn_admissions_org_expires_idx').on(t.orgId, t.expiresAt),
+}));
+
+// Allocated compute per org, region and host pool, sampled every 5 minutes by
+// the leader (capacitySampler.ts). The demand side of the capacity plan: its
+// peak and p95 over 7 days, against the fleet's allocatable capacity, say how
+// many hosts to buy (capacityPlan.ts). pool is the pool the sandboxes LANDED in
+// (sandboxes.placed_pool), so a dedicated pool's spill onto the general fleet
+// counts against the general fleet. Kept 35 days.
+export const capacitySamples = pgTable('capacity_samples', {
+  ts:        timestamp('ts', { withTimezone: true }).notNull(),
+  region:    text('region').notNull(),
+  pool:      text('pool').notNull(),
+  orgId:     text('org_id').notNull(),
+  sandboxes: integer('sandboxes').notNull(),
+  cpu:       integer('cpu').notNull(),
+  ramMb:     bigint('ram_mb', { mode: 'number' }).notNull(),
+  diskGb:    integer('disk_gb').notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.ts, t.region, t.pool, t.orgId] }),
+  orgTsIdx: index('capacity_samples_org_ts_idx').on(t.orgId, t.ts),
 }));
 
 // Per-sandbox warm-cache replicas. After a sandbox's stop-snap finishes
@@ -1450,6 +1508,12 @@ export const volumes = pgTable('volumes', {
   // both versions of a file two writers changed; 'git' is explicit commit and
   // pull with per-file last-writer-wins. Rows from before the column are git.
   syncMode: text('sync_mode').notNull().default('git'),
+  // What an acknowledged fsync survives (docs/internal/shared-volumes.md,
+  // milestone A). 'async': a host loss loses at most the RPO (M0's bound);
+  // 'fsync': an acknowledged fsync survives the host, on a single-writer
+  // mount (root, exclusive) on a host at vol_v >= 15. Rows from before the
+  // column are async.
+  durability: text('durability').notNull().default('async'),
   // The member a volume's storage spend is attributed to for per-member caps
   // (userSpendLimits.ts); the org wallet still pays. Set once at create from
   // auth.userId; a sandbox's own root volume carries the sandbox's creator.
@@ -1583,6 +1647,20 @@ export const volumeCommits = pgTable('volume_commits', {
   kindCk: check('volume_commits_kind_ck', sql`${t.kind} in ('init','fast','side','merge','api','restore','fork','import','orphan')`),
 }));
 
+// Each commit's uploaded bytes (stats.uploadedBytes), one narrow row per commit
+// that uploaded any, written by a trigger on volume_commits (0166). The
+// stored-bytes measure sums a volume's uploads since its sweep
+// (vol/service.ts growthSinceSweep); read from volume_commits that is one wide
+// heap page per commit, here it is an index-only range.
+export const volumeCommitUploads = pgTable('volume_commit_uploads', {
+  commitId: text('commit_id').primaryKey().references(() => volumeCommits.id, { onDelete: 'cascade' }),
+  volumeId: text('volume_id').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull(),
+  uploadedBytes: bigint('uploaded_bytes', { mode: 'number' }).notNull(),
+}, (t) => ({
+  volCreatedIdx: index('volume_commit_uploads_volume_created_idx').on(t.volumeId, t.createdAt, t.uploadedBytes),
+}));
+
 // Commit metadata the host sent inline with the commit (image.json, index.bin,
 // map segments, index and ino pages), held until the same bytes are in S3.
 // Readers fall back to it on an S3 miss (GET /internal/hosts/:id/vol/meta);
@@ -1709,6 +1787,10 @@ export const volumeMounts = pgTable('volume_mounts', {
   unsavedSince: timestamp('unsaved_since', { withTimezone: true }),
   // The host is slowing this mount's writes (its RPO backpressure).
   backpressure: boolean('backpressure').notNull().default(false),
+  // An operator's override of this mount's bounded RPO (seconds, -1 off; NULL:
+  // the configured target): sent live (volume.rpo) and on every open
+  // (vol/mounts.ts volMountPayload). Migration 0172.
+  rpoTargetOverrideS: integer('rpo_target_override_s'),
   // The two marks above as they stood for prev_generation: a re-point of a
   // confirmed row moves them here and starts the new generation's empty.
   prevSyncedHeadSeq: bigint('prev_synced_head_seq', { mode: 'number' }),
@@ -1731,6 +1813,20 @@ export const volumeMounts = pgTable('volume_mounts', {
   serial: text('serial'),
   commandId: text('command_id'),
   error: text('error'),
+  // Optional mounts (vol/optionalMounts.ts). `required` false: the caller
+  // asked that this mount never fail its create or attach. A mount that
+  // could not be prepared or attached is HELD by the control plane instead:
+  // retry_at set, no host has a device for it, state 'pending' (it retries
+  // with backoff) or 'failed' (deterministic; a new head or cap retries it).
+  // error_code is the machine code of the last failure, error_detail its
+  // extra fields (bytes and max_bytes for sub_path_too_large, the head it
+  // failed at), attempts how many retries it took. All NULL / 0 / true on a
+  // mount that never failed: a required mount behaves as before.
+  required: boolean('required').notNull().default(true),
+  errorCode: text('error_code'),
+  errorDetail: jsonb('error_detail').$type<Record<string, unknown>>(),
+  retryAt: timestamp('retry_at', { withTimezone: true }),
+  attempts: integer('attempts').notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   unmountedAt: timestamp('unmounted_at', { withTimezone: true }),
@@ -4241,8 +4337,9 @@ export const orgSuspensions = pgTable('org_suspensions', {
 // A promo code grants a FIXED amount of prepaid wallet credit, redeemed through
 // the same applyCreditAdjustment primitive every other grant uses (atomic,
 // idempotent). It is NOT a Stripe Checkout discount: the credit lands in the
-// wallet and, once redeemed, never expires. The campaign's start/end window
-// controls only WHEN a code may be redeemed.
+// wallet. The campaign's start/end window controls only WHEN a code may be
+// redeemed; credit_ttl_seconds, when set, makes the CREDIT itself expire that
+// long after each redemption (promotionExpiry.ts takes back what is unspent).
 //
 // FINANCIAL-RETENTION RULE (same as the other billing tables): org_id/promotion_id
 // are NO ACTION, never CASCADE, and a campaign is archived (disabled_at), never
@@ -4268,6 +4365,20 @@ export const billingPromotions = pgTable('billing_promotions', {
   createdAt:       timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt:       timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   disabledAt:      timestamp('disabled_at', { withTimezone: true }),   // archive marker, never DELETE
+  // The credit expires this long after each redemption; NULL = never (the
+  // original behaviour, and what every pre-existing campaign keeps). Bounding
+  // the credit's life is what bounds a campaign's real cost: a free org's pools
+  // (limits.tiers.free) burn at most ~$37 of compute in 7 days, whatever the
+  // face value.
+  creditTtlSeconds: integer('credit_ttl_seconds'),
+  // Promotions sharing a claim group are ONE offer: a person (user, org or
+  // verified mailbox) redeems at most one of them. The roll-up and the flyer
+  // carry different codes for the same $100.
+  claimGroup:      text('claim_group'),
+  // A public code is printed (a QR on a banner): the claim page may look it up
+  // without signing in (GET /v1/auth/promotions/:code/preview) and its refusals
+  // may say why. A private code keeps the uniform, non-enumerable error.
+  isPublic:        boolean('is_public').notNull().default(false),
 }, (t) => ({
   // Admin list orders by recency; the window/status is computed, not indexed.
   createdIdx: index('billing_promotions_created_idx').on(t.createdAt.desc().nullsFirst()),
@@ -4285,6 +4396,18 @@ export const billingPromotionRedemptions = pgTable('billing_promotion_redemption
   // The credit_ledger row this redemption created, for reconciliation.
   ledgerId:     text('ledger_id'),
   redeemedAt:   timestamp('redeemed_at', { withTimezone: true }).defaultNow().notNull(),
+  // The redeemer's verified mailbox, folded the way the trial folds it (no
+  // +tag, no Gmail dots) and hashed: mailboxHash in credits.ts. NULL for a
+  // system redemption (actor_user_id NULL).
+  mailboxKey:   text('mailbox_key'),
+  // Copied from the promotion at redemption, so the group uniques below can
+  // bind across campaigns without a join.
+  claimGroup:   text('claim_group'),
+  // When the credit expires (redeemed_at + credit_ttl_seconds); NULL = never.
+  expiresAt:    timestamp('expires_at', { withTimezone: true }),
+  // Set once the expiry has run: when, and how much unspent credit it took back.
+  expiredAt:    timestamp('expired_at', { withTimezone: true }),
+  expiredMicros: bigint('expired_micros', { mode: 'number' }),
 }, (t) => ({
   oncePerOrg: unique('billing_promo_redemption_once').on(t.promotionId, t.orgId),
   // Once per USER as well as once per org. Orgs are free and uncapped, so
@@ -4296,6 +4419,16 @@ export const billingPromotionRedemptions = pgTable('billing_promotion_redemption
   // credential can already move credit directly, so it is not an escalation.
   oncePerUser: unique('billing_promo_redemption_user').on(t.promotionId, t.actorUserId),
   orgIdx:     index('billing_promo_redemption_org_idx').on(t.orgId),
+  // NOT declared here, built CONCURRENTLY in the hand lane
+  // (migrations/2026-11-05-promo-claim-indexes.sql, lint-migrations R1/R5):
+  //   billing_promo_redemption_mailbox_uniq (promotion_id, mailbox_key)
+  //   billing_promo_group_user_uniq         (claim_group, actor_user_id)
+  //   billing_promo_group_org_uniq          (claim_group, org_id)
+  //   billing_promo_group_mailbox_uniq      (claim_group, mailbox_key)
+  //   billing_promo_redemption_expiry_due_idx (expires_at) WHERE unexpired
+  // Postgres treats NULLs as distinct, so a NULL group or mailbox binds nothing
+  // and every pre-existing campaign behaves as before. redeemPromotion refuses
+  // (billing_not_ready) until the four uniques exist and are valid.
 }));
 
 // ── Automatic tier grants (tierUpgrade.ts) ────────────────────────────────
@@ -4784,6 +4917,16 @@ export const volumeBillingIntervals = pgTable('volume_billing_intervals', {
   endedAt:         timestamp('ended_at', { withTimezone: true }),
   settledThrough:  timestamp('settled_through', { withTimezone: true }).notNull(),
   lastAttemptAt:   timestamp('last_attempt_at', { withTimezone: true }).notNull(),
+  // The billing event this interval is accumulating (migration 0165): the
+  // settled slices since the last event, at one rate, inside one UTC day. The
+  // meter writes a volume_billing_events row and clears these at a UTC day
+  // boundary, a rate change, a gap, or the interval's end.
+  eventFrom:          timestamp('event_from', { withTimezone: true }),
+  eventTo:            timestamp('event_to', { withTimezone: true }),
+  eventByteMs:        numeric('event_byte_ms').notNull().default('0'),
+  eventRate:          numeric('event_rate'),
+  eventMicros:        bigint('event_micros', { mode: 'number' }).notNull().default(0),
+  eventDebitedMicros: bigint('event_debited_micros', { mode: 'number' }).notNull().default(0),
 }, (t) => ({
   openUq:  uniqueIndex('volume_billing_intervals_open_uq').on(t.sourceKind, t.resourceId).where(sql`${t.endedAt} is null`),
   pending: index('volume_billing_intervals_pending_idx').on(t.lastAttemptAt, t.settledThrough, t.id),
@@ -4870,6 +5013,70 @@ export const volumeBillingUsage = pgTable('volume_billing_usage', {
   pk:     primaryKey({ columns: [t.orgId, t.resourceKind, t.resourceId, t.usageDay] }),
   orgDay: index('volume_billing_usage_org_day_idx').on(t.orgId, t.usageDay),
   dayIdx: index('volume_billing_usage_day_idx').on(t.usageDay),
+}));
+
+/** REGIONAL. One immutable billing event per stored resource per UTC day (or
+ *  shorter, at a price change or the resource's end), written by the volume
+ *  meter in the transaction that settles it (volumeMetering.ts, migration
+ *  0165). GET /v1/billing/events serves these beside billing_events, so a
+ *  customer re-billing from the feed sees volumes, scratch disks and worker
+ *  storage. Never read by the spend readers: volume_billing_usage stays their
+ *  source, so nothing is counted twice. */
+export const volumeBillingEvents = pgTable('volume_billing_events', {
+  id:              text('id').primaryKey(),               // vbe_<interval id>_<started_at ms>
+  orgId:           text('org_id').notNull(),
+  resourceKind:    text('resource_kind').notNull(),       // volume | volume_snapshot | scratch | worker_storage
+  resourceId:      text('resource_id').notNull(),
+  resourceName:    text('resource_name'),
+  region:          text('region'),
+  billableBytes:   bigint('billable_bytes', { mode: 'number' }).notNull(),
+  startedAt:       timestamp('started_at', { withTimezone: true }).notNull(),
+  endedAt:         timestamp('ended_at', { withTimezone: true }).notNull(),
+  gibHours:        numeric('gib_hours').notNull(),
+  unitPriceMicros: numeric('unit_price_micros').notNull(),  // µ$ per GiB-hour
+  amountMicros:    bigint('amount_micros', { mode: 'number' }).notNull(),
+  debitedMicros:   bigint('debited_micros', { mode: 'number' }).notNull(),
+  ts:              timestamp('ts', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => ({
+  orgTs: index('volume_billing_events_org_ts_idx').on(t.orgId, t.ts, t.id),
+}));
+
+/** REGIONAL. The bytes a Worker's object-storage folder holds
+ *  (orgs/<org>/workers/<worker>/ at the bucket root), measured by listing it
+ *  (workerStorageMeter.ts). Billed by the volume meter at the volume rate
+ *  (volume_billing_record, resource_kind 'worker_storage', migration 0165)
+ *  while gone_at is NULL. `id` is `<org>/<worker>`. */
+export const workerStorageUsage = pgTable('worker_storage_usage', {
+  id:          text('id').primaryKey(),
+  orgId:       text('org_id').notNull(),
+  worker:      text('worker').notNull(),
+  storedBytes: bigint('stored_bytes', { mode: 'number' }).notNull().default(0),
+  objects:     integer('objects').notNull().default(0),
+  measuredAt:  timestamp('measured_at', { withTimezone: true }).notNull(),
+  goneAt:      timestamp('gone_at', { withTimezone: true }),
+}, (t) => ({
+  orgIdx: index('worker_storage_usage_org_idx').on(t.orgId),
+}));
+
+/** REGIONAL. Work Platinum does and absorbs, per org per UTC day: host commands
+ *  (derivations, merges, node-share replicas, boots, their failures and
+ *  retries) and the volume block sweep. Internal only, never billed: it makes
+ *  a runaway (a derivation re-enqueued every 45 s for 5 h) visible on
+ *  GET /v1/admin/billing/internal-costs. org_id '' = not attributable. */
+export const orgInternalCosts = pgTable('org_internal_costs', {
+  orgId:     text('org_id').notNull(),
+  usageDay:  text('usage_day').notNull(),   // YYYY-MM-DD, UTC
+  source:    text('source').notNull(),      // host_command | vol_gc
+  op:        text('op').notNull(),
+  outcome:   text('outcome').notNull(),
+  events:    integer('events').notNull().default(0),
+  retries:   integer('retries').notNull().default(0),
+  runSecs:   numeric('run_secs').notNull().default('0'),
+  units:     bigint('units', { mode: 'number' }).notNull().default(0),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => ({
+  pk:     primaryKey({ columns: [t.orgId, t.usageDay, t.source, t.op, t.outcome] }),
+  dayIdx: index('org_internal_costs_day_idx').on(t.usageDay),
 }));
 
 // One row per named-model inference request (api/inference.ts routeModel):

@@ -224,6 +224,7 @@ and no minted credential.
 | `PT_DB_POOL_MAX` | 64 | postgres-js pool max conns (request handlers) |
 | `PT_DB_POOL_CONTROL_MAX` | 8 | **separate** pool reserved for the timer-driven control loops (reconciler, leader lease, host reachability probe). Request load can never queue ahead of them, so a flood can no longer delay heartbeat processing until hosts flip to `lost`. Shows in `pg_stat_activity` as `platinum-cp-ctl-<pid>`. |
 | `PT_DB_POOL_MONITOR` | 1 | enables saturation alarm logs (`[pool:req]` and `[pool:ctl]`) |
+| `PT_DB_EGRESS` | 1 | database egress per statement (`db/egressMeter.ts`): the bytes each statement's reply carried, counted in the driver, logged on **stderr** as `[db.egress]` every `PT_DB_EGRESS_WINDOW_MIN` (5) min with the top `PT_DB_EGRESS_TOP` (10) statements, by the control plane (`src/server.ts`) and the cas-gc only: a process reports only when it calls `startEgressReporter()`, so importing `db/client.ts` prints nothing. Alert `db.egress.over_budget` (Sentry) when the rate over `PT_DB_EGRESS_BUDGET_SPAN_MIN` (15) min exceeds app_config `limits.db_egress_budget_mbps` (default `PT_DB_EGRESS_BUDGET_MBPS`, else 2 MB/s; 0 = no alert). `PT_DB_EGRESS_MAX_KEYS` (512) caps distinct statements. Totals on `/metrics` as `platinum_cp_db_egress_*`. 0 = no counting at all. |
 | `PT_DRAIN_TIMEOUT_MS` | 30000 | SIGTERM-drain ceiling |
 | `PT_ORG_MAX_TEMPLATES` | 10 | per-org template quota (non-admin) |
 | `PT_ORG_MAX_TEMPLATE_MB` | 8192 | per-org template size cap |
@@ -433,6 +434,8 @@ which lanes are braked.
 **Disk-fill on a host:** `du -shx /var/platinum/data/*` to identify; `archive` old stopped sandboxes; the orphan-jaildir reaper runs every 30s via heartbeat (commit `dd5d1a9`).
 
 **S3 backup an org's data:** `POST /v1/sandboxes/:id/backup` per sandbox; set `backup_interval_min` for continuous.
+
+**Absorbed work per org (never billed):** `GET /v1/admin/billing/internal-costs?days=7[&org_id=<org>][&limit=200]` lists, heaviest first, what Platinum does for an org and bills nobody for: every finished host command by op and outcome (`volume.gateway.subimage` derivations, `volume.gateway.merge`, node-share replica ops, `sandbox.create` boots that failed, and their `retries`), plus the volume block sweep (`vol_gc`, `units` = objects listed). `run_secs` is picked-to-finished time. The billing loop rolls `host_commands` into `org_internal_costs` every 10 minutes (`internalCosts.ts`, cursor `internal_costs.host_commands` in `region_state`); the first run backfills the 7 days `host_commands` keeps, one day per pass. A derivation re-enqueued every 45 s for 5 h (2026-11-01) reads as ~400 `volume.gateway.subimage` events on one org.
 
 **Pause the warm pool (e.g. during maintenance):** edit `POOL_CONFIGS` in `apps/api/src/warmPool.ts` (set `size: 0`) + restart CP.
 

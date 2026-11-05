@@ -27,24 +27,53 @@ func (c chunkStore) Put(ctx context.Context, org string, raw []byte) (string, bo
 func (c chunkStore) Has(ctx context.Context, org, sha string) (bool, error) {
 	return c.st.Has(ctx, org, sha)
 }
+func (c chunkStore) GetRecipe(ctx context.Context, org, sha string) (*volimg.Recipe, error) {
+	return c.st.GetRecipe(ctx, org, sha)
+}
 
 // testChunker is cmd/host-agent's volChunker in miniature: volimg.WriteChunked
 // over the same MemStore, no catalog.
 type testChunker struct {
-	st   *volimg.MemStore
-	mu   sync.Mutex
-	reqs []ChunkedReq
+	st *volimg.MemStore
+	// store, when set, is what the writer stores to (a wrapper over st).
+	store volimg.ChunkWriteStore
+	mu    sync.Mutex
+	reqs  []ChunkedReq
 }
 
 func (c *testChunker) WriteChunked(ctx context.Context, r ChunkedReq) (ChunkedResult, error) {
 	c.mu.Lock()
 	c.reqs = append(c.reqs, r)
 	c.mu.Unlock()
+	st := c.store
+	if st == nil {
+		st = c.st
+	}
+	// As cmd/host-agent's volChunker: seed recipes first, after their claims.
+	var prepared map[volimg.SHA]bool
+	if len(r.Prepared) > 0 {
+		raw := map[volimg.SHA][]byte{}
+		for _, s := range r.Blocks {
+			if b, ok := r.Prepared[s]; ok {
+				raw[volimg.SHA(s)] = b
+			}
+		}
+		var err error
+		if prepared, err = volimg.StorePreparedEncoded(ctx, st, r.Org, raw, 4); err != nil {
+			return ChunkedResult{}, err
+		}
+	}
 	shas := map[int64]volimg.SHA{}
 	var blocks []int64
 	for b, s := range r.Blocks {
+		if prepared[volimg.SHA(s)] {
+			continue
+		}
 		shas[b] = volimg.SHA(s)
 		blocks = append(blocks, b)
+	}
+	if len(blocks) == 0 {
+		return ChunkedResult{Recipes: len(prepared), Prepared: len(prepared)}, nil
 	}
 	sort.Slice(blocks, func(i, j int) bool { return blocks[i] < blocks[j] })
 	var files []volimg.FileExtents
@@ -62,7 +91,22 @@ func (c *testChunker) WriteChunked(ctx context.Context, r ChunkedReq) (ChunkedRe
 			return volimg.ChunkRef{Sha: volimg.SHA(k.Sha), Pack: volimg.SHA(k.Pack), Off: k.Off, Stored: k.Stored, FrameRaw: k.FrameRaw, At: k.At, Raw: k.Raw}, ok
 		}
 	}
-	res, err := volimg.WriteChunked(ctx, volimg.ChunkedWrite{Org: r.Org, VolumeID: r.VolumeID, Upload: r.CommitID, Store: c.st, Shas: shas, Known: known,
+	var onStored func([]volimg.ChunkRef) error
+	if r.OnStored != nil {
+		onStored = func(refs []volimg.ChunkRef) error {
+			out := make([]ChunkRef, len(refs))
+			for i, k := range refs {
+				out[i] = ChunkRef{Sha: Sha(k.Sha), Pack: Sha(k.Pack), Off: k.Off, Stored: k.Stored, FrameRaw: k.FrameRaw, At: k.At, Raw: k.Raw}
+			}
+			return r.OnStored(out)
+		}
+	}
+	var prefetch []volimg.SHA
+	for _, p := range r.Prefetch {
+		prefetch = append(prefetch, volimg.SHA(p))
+	}
+	res, err := volimg.WriteChunked(ctx, volimg.ChunkedWrite{Org: r.Org, VolumeID: r.VolumeID, Upload: r.CommitID, Store: st, Shas: shas, Known: known,
+		OnStored: onStored, Prefetch: prefetch, Keep: r.Seed,
 		Plan: volimg.ChunkPlanIn{Blocks: blocks, Files: files, Dirty: r.Dirty,
 			Read: func(off int64, p []byte) error { return r.Image.ReadAt(ctx, p, off) },
 			Base: func(blk int64) (*volimg.Recipe, error) {
@@ -73,12 +117,22 @@ func (c *testChunker) WriteChunked(ctx context.Context, r ChunkedReq) (ChunkedRe
 				if errors.Is(err, volimg.ErrNotFound) {
 					return nil, nil
 				}
+				if err == nil && r.ClaimBase {
+					for _, p := range rec.Packs() {
+						if cerr := st.ClaimPack(ctx, r.Org, p); cerr != nil {
+							return nil, nil
+						}
+					}
+				}
 				return rec, err
 			}}})
-	out := ChunkedResult{Recipes: res.Recipes, RawBlocks: res.RawBlocks, Packs: res.Packs, NewChunks: res.NewChunks,
+	out := ChunkedResult{Recipes: res.Recipes + len(prepared), Prepared: len(prepared), RawBlocks: res.RawBlocks, Packs: res.Packs, NewChunks: res.NewChunks,
 		DedupChunks: res.DedupChunks, NewBytes: res.NewBytes, UploadedBytes: res.UploadedBytes}
-	for _, k := range res.Stored {
-		out.Stored = append(out.Stored, ChunkRef{Sha: Sha(k.Sha), Pack: Sha(k.Pack), Off: k.Off, Stored: k.Stored, FrameRaw: k.FrameRaw, At: k.At, Raw: k.Raw})
+	if res.Kept != nil {
+		out.Seeded = map[int64][]byte{}
+		for blk, rec := range res.Kept {
+			out.Seeded[blk] = volimg.EncodeRecipe(rec)
+		}
 	}
 	return out, err
 }
@@ -242,7 +296,7 @@ func TestChunkedRetryReusesStoredChunks(t *testing.T) {
 		t.Fatal(err)
 	}
 	first, second := ch.res[0], ch.res[1]
-	if first.NewChunks == 0 || len(first.Stored) != first.NewChunks {
+	if first.NewChunks == 0 {
 		t.Fatalf("first try %+v", first)
 	}
 	if second.NewChunks != 0 || second.DedupChunks < first.NewChunks {

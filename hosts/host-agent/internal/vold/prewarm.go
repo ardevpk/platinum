@@ -48,6 +48,14 @@ type PrewarmReq struct {
 	// Drop evicts the image's blocks from L1 instead (pinned ones stay): a
 	// benchmark's way to make this host cold for the volume again.
 	Drop bool `json:"drop,omitempty"`
+	// Blocks, when set, are the only image blocks fetched, in this order: a
+	// mount's boot trace (boottrace.go). Never sent over the API.
+	Blocks []int64 `json:"-"`
+	// BootBlocks: how many of Blocks, the first, are the trace's boot set.
+	// The rest are fetched only while no read on the host waits on a fetch:
+	// the first one that finds a read waiting skips itself and all after
+	// it, so they never compete with what a guest is blocked on.
+	BootBlocks int `json:"-"`
 }
 
 // PrewarmResult says what a prewarm did.
@@ -119,6 +127,11 @@ func (d *Daemon) Prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 		return d.prewarmDrop(ctx, req)
 	}
 	key := fmt.Sprintf("%p|%s|%s", d, req.OrgID, req.Commit.ImageSha)
+	slots := prewarmSlots
+	if req.Blocks != nil {
+		key += "|trace"
+		slots = traceSlots
+	}
 	c := &prewarmCall{done: make(chan struct{})}
 	if v, loaded := prewarms.LoadOrStore(key, c); loaded {
 		other := v.(*prewarmCall)
@@ -136,8 +149,8 @@ func (d *Daemon) Prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 		close(c.done)
 	}()
 	select {
-	case prewarmSlots <- struct{}{}:
-		defer func() { <-prewarmSlots }()
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
 	case <-ctx.Done():
 		c.err = ctx.Err()
 		return PrewarmResult{}, c.err
@@ -185,6 +198,7 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 		return PrewarmResult{}, err
 	}
 	res := PrewarmResult{ImageSha: req.Commit.ImageSha}
+	d.hintBase(req.OrgID, m, req.Format)
 
 	budget := req.MaxBytes
 	if budget <= 0 {
@@ -193,7 +207,11 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 	if mx := d.l1.Max(); mx > 0 && budget > mx/4 {
 		budget = mx / 4
 	}
-	lctx := d.format(d.lane(ctx, "pw/"+req.VolumeID), req.Format)
+	lane := "pw/" + req.VolumeID
+	if req.Blocks != nil {
+		lane = "pf/" + req.VolumeID
+	}
+	lctx := d.format(d.lane(ctx, lane), req.Format)
 	var (
 		local, fetched, failed, skip atomic.Int64
 		fetchedBytes, reserved       atomic.Int64
@@ -201,23 +219,35 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 	)
 	seen := make(map[Sha]bool, len(m.Blocks))
 	// pick turns image blocks into the distinct non-zero blocks not yet
-	// taken by an earlier phase.
-	pick := func(blks []int64) []Sha {
-		var out []Sha
-		for _, blk := range blks {
+	// taken by an earlier phase (with the first block each is at: a format
+	// 3 image reads it through that block's pack).
+	type pickedBlock struct {
+		sha Sha
+		blk int64
+		// tail: past a boot trace's boot set (Blocks[BootBlocks:]).
+		tail bool
+	}
+	pick := func(blks []int64) []pickedBlock {
+		var out []pickedBlock
+		for i, blk := range blks {
 			if blk < 0 || blk >= int64(len(m.Blocks)) {
 				continue
 			}
 			if s := m.Blocks[blk]; !s.IsZero() && !seen[s] {
 				seen[s] = true
-				out = append(out, s)
+				out = append(out, pickedBlock{s, blk, req.Blocks != nil && i >= req.BootBlocks})
 			}
 		}
 		return out
 	}
+	// tailOff: a read on the host waited on a fetch when a tail block came
+	// up, so the rest of the tail is skipped. Nothing waits: the prewarm
+	// ends, and gives back its slot, as soon as the boot set is in.
+	var tailOff atomic.Bool
+	bb := d.batcher(req.Format, req.L2)
 	// run fetches order with prewarmParallel workers and returns once every
 	// block is local, failed or skipped. It reports whether all are local.
-	run := func(order []Sha) bool {
+	run := func(order []pickedBlock) bool {
 		var next, done atomic.Int64
 		var wg sync.WaitGroup
 		for w := 0; w < min(max(1, prewarmParallel), max(1, len(order))); w++ {
@@ -225,39 +255,96 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 			go func() {
 				defer wg.Done()
 				for {
-					i := next.Add(1) - 1
-					if i >= int64(len(order)) {
+					if req.Blocks != nil && w >= traceUploadWorkers {
+						// A boot trace gives way to the host's commit
+						// uploads: past its first few workers, it waits.
+						for d.commitUploads.Load() > 0 && ctx.Err() == nil {
+							select {
+							case <-ctx.Done():
+							case <-time.After(traceUploadPoll):
+							}
+						}
+					}
+					// A format 2 image is read in batches: the recipes of
+					// several blocks together and one planned set of ranged
+					// reads over their chunks.
+					n := int64(1)
+					if bb != nil {
+						n = batchBlocks
+					}
+					lo := next.Add(n) - n
+					if lo >= int64(len(order)) {
 						return
 					}
-					h := order[i].String()
-					if d.l1.Has(req.OrgID, h) {
-						local.Add(1)
-						done.Add(1)
-						continue
-					}
-					if stop.Load() || ctx.Err() != nil || !d.l1.admits() || reserved.Add(BlockSize) > budget {
-						stop.Store(true)
-						skip.Add(1)
-						continue
-					}
-					raw, err := d.l1.Ensure(lctx, req.OrgID, h, func(c context.Context) ([]byte, error) {
-						b, err := d.fetch(c, req.OrgID, h, req.L2)
-						if err != nil && !req.L2 && errors.Is(err, fs.ErrNotExist) && d.l2.c != nil {
-							// A fast-acked block is on the L2 before it is in S3.
-							return d.l2.get(c, req.OrgID, h)
+					var todo []pickedBlock
+					for i := lo; i < min(lo+n, int64(len(order))); i++ {
+						h := order[i].sha.String()
+						if d.l1.Has(req.OrgID, h) {
+							local.Add(1)
+							done.Add(1)
+							continue
 						}
-						return b, err
-					})
-					if err != nil {
-						failed.Add(1)
+						if order[i].tail && (tailOff.Load() || d.l1.Waiting.Load() > 0) {
+							tailOff.Store(true)
+							skip.Add(1)
+							continue
+						}
+						if stop.Load() || ctx.Err() != nil || !d.l1.admits() || reserved.Add(BlockSize) > budget {
+							stop.Store(true)
+							skip.Add(1)
+							continue
+						}
+						todo = append(todo, order[i])
+					}
+					fallback := func(org, h string) func(c context.Context) ([]byte, error) {
+						return func(c context.Context) ([]byte, error) {
+							b, err := d.fetch(c, org, h, req.L2)
+							if err != nil && !req.L2 && errors.Is(err, fs.ErrNotExist) && d.l2.c != nil {
+								// A fast-acked block is on the L2 before it is in S3.
+								return d.l2.get(c, org, h)
+							}
+							return b, err
+						}
+					}
+					if bb != nil && len(todo) > 1 {
+						shas := make([]Sha, len(todo))
+						for j, t := range todo {
+							shas[j] = t.sha
+						}
+						for _, r := range d.ensureBatch(lctx, bb, req.OrgID, shas, func(c context.Context, h string) ([]byte, error) {
+							return fallback(req.OrgID, h)(c)
+						}) {
+							switch {
+							case r.Err != nil:
+								failed.Add(1)
+							case r.Local:
+								local.Add(1)
+								done.Add(1)
+							default:
+								fetched.Add(1)
+								done.Add(1)
+								if r.Raw != nil {
+									fetchedBytes.Add(int64(len(r.Raw)))
+								} else {
+									fetchedBytes.Add(BlockSize)
+								}
+							}
+						}
 						continue
 					}
-					fetched.Add(1)
-					done.Add(1)
-					if raw != nil {
-						fetchedBytes.Add(int64(len(raw)))
-					} else {
-						fetchedBytes.Add(BlockSize)
+					for _, t := range todo {
+						raw, err := d.ensureAt(lctx, req.OrgID, m, t.blk, t.sha, req.L2, req.Format, fallback(req.OrgID, t.sha.String()))
+						if err != nil {
+							failed.Add(1)
+							continue
+						}
+						fetched.Add(1)
+						done.Add(1)
+						if raw != nil {
+							fetchedBytes.Add(int64(len(raw)))
+						} else {
+							fetchedBytes.Add(BlockSize)
+						}
 					}
 				}
 			}()
@@ -266,6 +353,15 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 		return done.Load() == int64(len(order))
 	}
 
+	if req.Blocks != nil {
+		run(pick(req.Blocks))
+		res.Blocks = len(seen)
+		res.Local, res.Fetched, res.Failed, res.Skipped = int(local.Load()), int(fetched.Load()), int(failed.Load()), int(skip.Load())
+		res.FetchedBytes = fetchedBytes.Load()
+		res.MetaMs, res.DirMs = -1, -1
+		res.ElapsedMs = time.Since(start).Milliseconds()
+		return res, ctx.Err()
+	}
 	plan := d.prewarmPlanFor(ctx, req, m)
 	meta := pick(plan.meta)
 	res.MetaBlocks = len(meta)

@@ -23,12 +23,44 @@ type volChunker struct {
 	cat func(volumeID string) volimg.ChunkCatalog // nil: no catalog
 }
 
+// splitSpans is ChunkPlanIn.SplitSpans for a commit: the planner cuts git packs
+// into more than 4096 spans a recipe only when the control plane said every
+// host reads them; otherwise it cuts them with FastCDC like any other file.
+func splitSpans(dense bool) int64 {
+	if dense {
+		return 0
+	}
+	return -1
+}
+
 func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.ChunkedResult, error) {
+	// Recipes a seed made ahead of the commit go first, each after the
+	// claims of its packs; only the blocks they do not cover are planned.
+	// A recipe is stored only for a block this write stores.
+	var prepared map[volimg.SHA]bool
+	if len(r.Prepared) > 0 {
+		raw := make(map[volimg.SHA][]byte, len(r.Prepared))
+		for _, s := range r.Blocks {
+			if b, ok := r.Prepared[s]; ok {
+				raw[volimg.SHA(s)] = b
+			}
+		}
+		var err error
+		if prepared, err = volimg.StorePreparedEncoded(ctx, c.st, r.Org, raw, 32); err != nil {
+			return vold.ChunkedResult{}, err
+		}
+	}
 	shas := make(map[int64]volimg.SHA, len(r.Blocks))
 	blocks := make([]int64, 0, len(r.Blocks))
 	for blk, s := range r.Blocks {
+		if prepared[volimg.SHA(s)] {
+			continue
+		}
 		shas[blk] = volimg.SHA(s)
 		blocks = append(blocks, blk)
+	}
+	if len(blocks) == 0 {
+		return vold.ChunkedResult{Recipes: len(prepared), Prepared: len(prepared)}, nil
 	}
 	sort.Slice(blocks, func(i, j int) bool { return blocks[i] < blocks[j] })
 	files := make([]volimg.FileExtents, 0, len(r.Files))
@@ -59,17 +91,52 @@ func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.C
 			return volimg.ChunkRef{Sha: volimg.SHA(k.Sha), Pack: volimg.SHA(k.Pack), Off: k.Off, Stored: k.Stored, FrameRaw: k.FrameRaw, At: k.At, Raw: k.Raw}, ok
 		}
 	}
+	var onStored func([]volimg.ChunkRef) error
+	if r.OnStored != nil {
+		onStored = func(refs []volimg.ChunkRef) error {
+			bytes := int64(len(refs)) * (32 + 32 + 8 + 4*4)
+			if err := volimg.ChargeHeld(ctx, bytes); err != nil {
+				volimg.ReleaseHeld(ctx, bytes)
+				return err
+			}
+			defer volimg.ReleaseHeld(ctx, bytes)
+			out := make([]vold.ChunkRef, len(refs))
+			for i, k := range refs {
+				out[i] = vold.ChunkRef{Sha: vold.Sha(k.Sha), Pack: vold.Sha(k.Pack), Off: k.Off, Stored: k.Stored, FrameRaw: k.FrameRaw, At: k.At, Raw: k.Raw}
+			}
+			return r.OnStored(out)
+		}
+	}
+	prefetchBytes := int64(len(r.Prefetch)) * 32
+	if err := volimg.ChargeHeld(ctx, prefetchBytes); err != nil {
+		volimg.ReleaseHeld(ctx, prefetchBytes)
+		return vold.ChunkedResult{}, err
+	}
+	defer volimg.ReleaseHeld(ctx, prefetchBytes)
+	prefetch := make([]volimg.SHA, len(r.Prefetch))
+	for i, p := range r.Prefetch {
+		prefetch[i] = volimg.SHA(p)
+	}
 	res, err := volimg.WriteChunked(ctx, volimg.ChunkedWrite{
 		Org: r.Org, VolumeID: r.VolumeID, Upload: r.CommitID, Store: c.st, Catalog: cat, Shas: shas, Logf: logf, Known: known,
+		OnStored: onStored, Prefetch: prefetch, Reported: r.Reported, Keep: r.Seed,
 		Plan: volimg.ChunkPlanIn{
-			Blocks: blocks, Files: files, Dirty: r.Dirty,
+			Blocks: blocks, Files: files, Dirty: r.Dirty, Whole: r.Whole, SplitSpans: splitSpans(r.DenseRecipes),
 			Read: func(off int64, p []byte) error { return r.Image.ReadAt(ctx, p, off) },
 			Base: func(blk int64) (*volimg.Recipe, error) {
 				b := r.Base[blk]
 				if b.IsZero() {
 					return nil, nil
 				}
-				rec, err := c.st.GetRecipe(ctx, r.Org, b.String())
+				// Fresh from the store, never from a recipe cache: the planner
+				// copies this recipe's chunk references into the new one.
+				var rec *volimg.Recipe
+				var err error
+				if fs, ok := c.st.(volimg.FreshRecipeStore); ok {
+					rec, err = fs.GetRecipeFresh(ctx, r.Org, b.String())
+				} else {
+					rec, err = c.st.GetRecipe(ctx, r.Org, b.String())
+				}
 				if err != nil {
 					if !errors.Is(err, volimg.ErrNotFound) {
 						// Only dedup is lost: the block's unchanged units are
@@ -78,20 +145,43 @@ func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.C
 					}
 					return nil, nil
 				}
+				if r.ClaimBase {
+					// After the ack nothing but this claim keeps the base's
+					// packs: the sweep fence for every pack the new recipe
+					// takes from the base. A pack that cannot be claimed (gone,
+					// or the store failed) is not inherited: the unchanged
+					// units are stored again as pieces.
+					for _, p := range rec.Packs() {
+						if cerr := c.st.ClaimPack(ctx, r.Org, p); cerr != nil {
+							logf("base recipe of block %d: pack %s: %v", blk, p, cerr)
+							return nil, nil
+						}
+					}
+				}
 				return rec, nil
 			},
 		},
 	})
-	stored := make([]vold.ChunkRef, len(res.Stored))
-	for i, k := range res.Stored {
-		stored[i] = vold.ChunkRef{Sha: vold.Sha(k.Sha), Pack: vold.Sha(k.Pack), Off: k.Off, Stored: k.Stored, FrameRaw: k.FrameRaw, At: k.At, Raw: k.Raw}
+	var placed map[int64]vold.ChunkRef
+	if res.Placed != nil {
+		placed = make(map[int64]vold.ChunkRef, len(res.Placed))
+		for blk, k := range res.Placed {
+			placed[blk] = vold.ChunkRef{Sha: vold.Sha(k.Sha), Pack: vold.Sha(k.Pack), Off: k.Off, Stored: k.Stored, FrameRaw: k.FrameRaw, At: k.At, Raw: k.Raw}
+		}
+	}
+	var seeded map[int64][]byte
+	if res.Kept != nil {
+		seeded = make(map[int64][]byte, len(res.Kept))
+		for blk, rec := range res.Kept {
+			seeded[blk] = volimg.EncodeRecipe(rec)
+		}
 	}
 	return vold.ChunkedResult{
-		Recipes: res.Recipes, RawBlocks: res.RawBlocks, Packs: res.Packs,
+		Placed: placed, Seeded: seeded, Prepared: len(prepared),
+		Recipes: res.Recipes + len(prepared), RawBlocks: res.RawBlocks, Packs: res.Packs,
 		NewChunks: res.NewChunks, DedupChunks: res.DedupChunks, WaitedChunks: res.WaitedChunks, CatalogErrors: res.CatalogErrors,
 		NewBytes: res.NewBytes, UploadedBytes: res.UploadedBytes,
 		PlanMs: res.PlanDur.Milliseconds(), WaitMs: res.WaitDur.Milliseconds(),
-		Stored: stored,
 	}, err
 }
 
@@ -199,4 +289,35 @@ func (c volCatalog) Stored(ctx context.Context, org, volumeID, upload string, re
 		refs = refs[n:]
 	}
 	return nil
+}
+
+// volPacks is the daemon's vold.PackStore (format 3, volimg/locator.go).
+type volPacks struct{ st *volimg.S3Store }
+
+func (p volPacks) GetLocator(ctx context.Context, org string, seg vold.Sha) (*vold.Locator, error) {
+	l, err := p.st.GetLocator(ctx, org, volimg.SHA(seg))
+	if err != nil {
+		return nil, err
+	}
+	out := &vold.Locator{Entries: make([]vold.LocEntry, len(l.Entries))}
+	for i, e := range l.Entries {
+		out.Entries[i] = vold.LocEntry{Pack: vold.Sha(e.Pack), Off: e.Off, Stored: e.Stored}
+	}
+	return out, nil
+}
+
+func (p volPacks) PutLocator(ctx context.Context, org string, seg vold.Sha, l *vold.Locator) error {
+	in := &volimg.Locator{Entries: make([]volimg.LocEntry, len(l.Entries))}
+	for i, e := range l.Entries {
+		in.Entries[i] = volimg.LocEntry{Pack: volimg.SHA(e.Pack), Off: e.Off, Stored: e.Stored}
+	}
+	return p.st.PutLocator(ctx, org, volimg.SHA(seg), in)
+}
+
+func (p volPacks) ReadBlocks(ctx context.Context, org string, refs []vold.ChunkRef) ([][]byte, error) {
+	in := make([]volimg.ChunkRef, len(refs))
+	for i, k := range refs {
+		in[i] = volimg.ChunkRef{Sha: volimg.SHA(k.Sha), Pack: volimg.SHA(k.Pack), Off: k.Off, Stored: k.Stored, FrameRaw: k.FrameRaw, At: k.At, Raw: k.Raw}
+	}
+	return p.st.ReadBlocks(ctx, org, in)
 }
