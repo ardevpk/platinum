@@ -212,6 +212,18 @@ type Daemon struct {
 	// behindS: format 2 commits acknowledged before their chunk write, and
 	// their unsaved bytes (chunkbehind.go).
 	behindS behindState
+	// stagedBytes: format 2 blocks the write-behind staged for an ack and
+	// no commit took yet (stagebehind.go).
+	stagedBytes atomic.Int64
+	// linger: staged L2 pins let go whose unpin failed, until they run out
+	// (stagebehind.go): counted against the bounds meanwhile.
+	lingerMu sync.Mutex
+	linger   map[string]time.Time
+	lingerQ  lingerQueue
+	// diskAt, diskFreeB: the data disk's free space, read at diskAt;
+	// statDisk (tests) reads it instead of statDataDisk.
+	diskAt, diskFreeB atomic.Int64
+	statDisk          func(dir string) (total, avail int64, err error)
 
 	// metaQ feeds the inline-metadata flushers (metaflush.go).
 	metaQ chan string
@@ -526,6 +538,7 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 		// nothing of the old one writes to it.
 		old.baseWG.Wait()
 		old.superseded.Store(true)
+		old.releaseStaged(0, true)
 	}
 	dir := d.mountDir(spec.MountID, spec.Generation)
 	var m *Mount
