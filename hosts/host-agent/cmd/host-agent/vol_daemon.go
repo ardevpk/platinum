@@ -453,7 +453,7 @@ func runVoldChild() {
 			regionalCacheHTTPConfig = hc
 		}
 	}
-	cfg.DeviceLost = voldFailVM
+	cfg.RootLost = voldFailRootVM
 	// A ublk device no mount serves is stopped and deleted (on), only
 	// reported (report), or left alone (off).
 	cfg.UblkReap = vold.ParseReapMode(os.Getenv("PT_VOLD_UBLK_REAP"))
@@ -539,22 +539,23 @@ func runVoldChild() {
 	select {}
 }
 
-// voldFailVM kills the hypervisor of a sandbox whose volume device did not
-// come back after a daemon restart (vold.Config.DeviceLost). The guest's disk
-// would never answer again: the VM fails, and the host-agent reports its death
-// as for any hypervisor that dies, instead of the sandbox reading as running
-// on a disk that hangs.
-func voldFailVM(sandboxID string) {
+// voldFailRootVM kills the hypervisor of a sandbox whose root disk is a
+// volume whose device did not come back after a daemon restart
+// (vold.Config.RootLost). With "/" failing its I/O the guest is gone in all but
+// name: the VM fails, and the host-agent reports its death as for any
+// hypervisor that dies, so its next start recovers it. A volume that is not
+// the root disk only fails its own I/O; its sandbox runs on.
+func voldFailRootVM(sandboxID string) {
 	procs, ok := scanCHProcs()
 	if !ok {
-		log.Printf("[vold] %s: its volume device is gone, but the hypervisors could not be listed; not failing the VM", sandboxID)
+		log.Printf("[vold] %s: its root disk's device is gone, but the hypervisors could not be listed; not failing the VM", sandboxID)
 		return
 	}
 	pid := procs[filepath.Join(jailDirFor(sandboxID), "api.sock")]
 	if pid <= 0 {
 		return
 	}
-	log.Printf("[vold] %s: its volume device is gone; failing the VM (hypervisor pid %d)", sandboxID, pid)
+	log.Printf("[vold] %s: its root disk's device is gone; failing the VM (hypervisor pid %d)", sandboxID, pid)
 	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
 		log.Printf("[vold] %s: kill hypervisor pid %d: %v", sandboxID, pid, err)
 	}
