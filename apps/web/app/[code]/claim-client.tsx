@@ -132,9 +132,6 @@ export default function ClaimClient({ promo }: { promo: PromoPreview }) {
   const ended = promo.status === 'ended';
   const scheduled = promo.status === 'scheduled';
   const struck = step.kind === 'claimed';
-  // What the credit buys, only where the sum is true: the free pools (4 vCPU, 8 GB,
-  // 40 GB) running flat out for 7 days cost ~$37 at list price.
-  const week = promo.credit_ttl_seconds === 604_800 && promo.credit_usd >= 37;
 
   return (
     <>
@@ -142,12 +139,7 @@ export default function ClaimClient({ promo }: { promo: PromoPreview }) {
 
       <div className="pt-claim-copy">
         <h1 className="tabular-nums">{usd(promo.credit_usd)} of compute,<br />on us.</h1>
-        <p className="pt-claim-sub">
-          {week ? 'Small, powerful computers for AI agents. Run four sandboxes around the clock for a week.'
-            : `Small, powerful computers for AI agents.${life ? ` The credit is yours for ${life} once you claim it.` : ''}`}
-        </p>
-
-        <Steps step={step} />
+        <p className="pt-claim-sub">Small, powerful computers for AI agents.</p>
 
         <div className="pt-claim-act" aria-live="polite">
           {ended ? (
@@ -194,24 +186,10 @@ export default function ClaimClient({ promo }: { promo: PromoPreview }) {
         </div>
 
         <p className="pt-claim-fine">
-          One per person{life ? `, for ${life} from your claim` : ''}. Compute only, on free-plan limits.
+          {life ? `${life}. ` : ''}Compute only, on free-plan limits.
         </p>
       </div>
     </>
-  );
-}
-
-function Steps({ step }: { step: Step }) {
-  const at = step.kind === 'signed-out' || step.kind === 'loading' ? 0
-    : step.kind === 'unverified' ? 1
-    : step.kind === 'ready' ? 2 : 3;
-  const names = ['Account', 'Verify', 'Claim'];
-  return (
-    <ol aria-label="Steps" className="pt-claim-steps">
-      {names.map((n, i) => (
-        <li key={n} className={i < at ? 'is-done' : i === at ? 'is-now' : ''}><i aria-hidden="true" />{n}</li>
-      ))}
-    </ol>
   );
 }
 
