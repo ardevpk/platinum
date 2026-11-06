@@ -170,6 +170,25 @@ rows = [{"key": k, "lane": lane.get(k, "(unset)"), "prod": prod.get(k, "(unset)"
 json.dump(rows, open(os.path.join(d, "parity.json"), "w"), indent=1)
 PY
 
+# 3c. what the control plane logged while the release ran (reads only). Faults a client never sees
+# (a backend stuck on a silent connection, a read re-sent past the hedge) show here and nowhere in
+# the dynamic tests. Never fails the gate: a read that does not work leaves the section out.
+SIGNALS='db.zombie db.lost db.hedge db.silent db.dropped db.unsent'
+JSINCE=${STARTED%Z}; JSINCE=${JSINCE/T/ }
+bench "ssh -i /root/.ssh/lane_cp_ed25519 -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 root@78.232.61.154 \"journalctl -u platinum-lane-cp --utc --since '$JSINCE' --no-pager -o cat 2>/dev/null\"" 2>/dev/null \
+  | SIGNALS="$SIGNALS" python3 -c '
+import json, os, sys
+names = os.environ["SIGNALS"].split()
+c = {n: 0 for n in names}; c["statement_timeout"] = 0; lines = 0
+for l in sys.stdin:
+    lines += 1
+    for n in names:
+        if "[" + n + "]" in l: c[n] += 1
+    if "SQLSTATE 57014" in l: c["statement_timeout"] += 1
+if lines: json.dump({"lines": lines, "counts": c}, sys.stdout)
+' > "$OUT/cp-signals.json" || true
+[ -s "$OUT/cp-signals.json" ] || rm -f "$OUT/cp-signals.json"
+
 # 4. report against the reference
 REF=$(bench "cat /var/lib/giga/preprod/REFERENCE 2>/dev/null" || true)
 FINISHED=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -189,12 +208,13 @@ done
 REFDIR=""
 if [ -n "$REF" ] && [ "$REF" != "$RUN_ID" ]; then
   REFDIR=$HOME/.cache/platinum-preprod/$REF; mkdir -p "$REFDIR"
-  for f in meta.json giga.jsonl giga-full.jsonl perf.json; do
+  for f in meta.json giga.jsonl giga-full.jsonl perf.json cp-signals.json; do
     scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$BENCH:/var/lib/giga/preprod/$REF/$f" "$REFDIR/$f" 2>/dev/null || true
   done
 fi
 vrc=0; python3 "$HERE/report.py" --dir "$OUT" ${REFDIR:+--ref "$REFDIR"} --known "$HERE/known-failures.txt" || vrc=$?
 scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$OUT/metrics.json" "$OUT/report.html" "$OUT/parity.json" "$BENCH:$RUN/" 2>/dev/null || true
+[ -f "$OUT/cp-signals.json" ] && scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$OUT/cp-signals.json" "$BENCH:$RUN/" 2>/dev/null || true
 # Only a full run can become the reference (a --quick run has no heavy/destructive results and
 # can never PASS); --set-reference forces it.
 if [ "$SETREF" != -1 ] && { { [ "$vrc" = 0 ] && [ "$SUITE" = full ]; } || [ "$SETREF" = 1 ]; }; then

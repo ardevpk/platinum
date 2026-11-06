@@ -105,6 +105,15 @@ def judge(cand, ref, key):
     return "steady"
 
 
+def signal_rows(sig, ref):
+    """Control plane log signals during the run, against the reference. Reported, not judged: no
+    threshold is set until a few gates have run at prod's database round trip."""
+    if not sig:
+        return []
+    now, was = sig.get("counts", {}), (ref or {}).get("counts", {})
+    return [{"key": k, "candidate": v, "reference": was.get(k)} for k, v in now.items()]
+
+
 def build(run, refdir, knownpath):
     meta = load(os.path.join(run, "meta.json"), {})
     giga, planned, versions = load_giga(run)
@@ -118,6 +127,8 @@ def build(run, refdir, knownpath):
     ref_meta = load(os.path.join(refdir, "meta.json"), {}) if refdir else {}
     ref_giga = load_giga(refdir)[0] if refdir else {}
     ref_perf = load(os.path.join(refdir, "perf.json")) if refdir else None
+    sig = load(os.path.join(run, "cp-signals.json"))
+    ref_sig = load(os.path.join(refdir, "cp-signals.json")) if refdir else None
 
     counts = {}
     for v in giga.values():
@@ -181,6 +192,7 @@ def build(run, refdir, knownpath):
         "tiers": tiers, "not_run": not_run, "skipped": skipped, "lane_versions": seen,
         "fails": {k: giga[k]["detail"] for k in fails}, "new_fail": new_fail, "known_fail": known_fail,
         "known_reason": {k: known.get(k, "failed on the reference too") for k in known_fail}, "fixed": fixed,
+        "cp_signals": signal_rows(sig, ref_sig), "cp_signal_lines": (sig or {}).get("lines", 0),
         "latency": rows, "parity": parity, "parity_diffs": sum(1 for p in parity if p["lane"] != p["prod"]), "perf": perf, "ref_perf": ref_perf, "prod": prod, "ch_round": chr_, "perf_errors": perf_errors,
     }
 
@@ -361,6 +373,16 @@ def render(m):
         f'<tr><td class="mono">{E(p["key"])}</td><td class="mono">{E(p["lane"])}</td><td class="mono">{E(p["prod"])}</td>'
         f'<td><span class="st {"st-steady" if p["lane"] == p["prod"] else "st-differs"}">{"same" if p["lane"] == p["prod"] else "differs"}</span></td></tr>'
         for p in m.get("parity", []))
+    sig_rows = "".join(
+        f'<tr><td class="mono">{E(r["key"])}</td><td>{r["candidate"]:,}</td>'
+        f'<td>{"—" if r["reference"] is None else format(r["reference"], ",")}</td></tr>' for r in m.get("cp_signals", []))
+    sig_section = f"""<section>
+    <h2>Control plane health</h2>
+    <p class="empty">What the lane control plane logged during this run ({m.get("cp_signal_lines", 0):,} lines). Reported, not judged.</p>
+    <div class="card tablewrap"><table>
+      <thead><tr><th>Signal</th><th>Candidate</th><th>Reference</th></tr></thead>
+      <tbody>{sig_rows}</tbody></table></div>
+  </section>""" if sig_rows else ""
     started, finished = meta.get("started", ""), meta.get("finished", "")
     return f"""<title>Pre-prod Gate</title>
 <meta name="claude:viewport-fit-sides" content="cover">
@@ -406,6 +428,7 @@ def render(m):
     <div class="card"><h2>Known failures</h2>{"<ul class='list'>" + known + "</ul>" if known else "<p class='empty'>None.</p>"}</div>
     {"<div class='card'><h2>Fixed since the reference</h2><ul class='list'>" + fixed + "</ul></div>" if fixed else ""}
   </section>
+  {sig_section}
   <section>
     <h2>Prod parity</h2>
     <p class="empty">{m.get("parity_diffs", 0)} boot-path setting(s) differ between the lane and prod. Lane latency is compared with the lane's own reference; where a setting differs, the lane cannot catch a regression in that path, and its absolute times are not prod's.</p>
