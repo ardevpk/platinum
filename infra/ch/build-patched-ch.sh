@@ -49,8 +49,8 @@ set -euo pipefail
 # d50411522d116731b6d7d0a707868d2f2a38a84db6f3532298de6dc2b2824db7.
 # patches/0011 (2026-10-31, a demand fault reads the 64 KiB block around its
 # page): 0001-0008 + 0010 + 0011 build sha256
-# 2e05527076528b743280c6fd8a0dcdde293c10df45b94e5d864738a2ca4ff52d
-# (Dev 51.159.110.159, podman, these pins).
+# 77315982a9b43c863fac0cfc38ab3196c7828daf4127df956e6e0abc2bea86b1
+# (GitHub Actions, docker, these pins).
 CH_REPO="${CH_REPO:-https://github.com/kortix-ai/cloud-hypervisor.git}"
 # A full 40-hex commit. A branch or tag name is refused (it can move).
 CH_REF="${CH_REF:-ae713bdeffdef73d32fc586b842767b8a10260bf}"
