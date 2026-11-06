@@ -133,6 +133,10 @@ STEPS
 scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$OUT/steps.sh" "$BENCH:$RUN/steps.sh"
 if [ "$ROLL" = 1 ]; then
   log "lane-roll $SHA12 --proof, then latency + heavy + destructive in the same lane hold"
+  # A roll that dies before its proof writes no status, and an earlier attempt's would be read as
+  # this run's verdict: 2026-11-06 19:32 the local build was killed (exit 137) and the gate reported
+  # the previous attempt's failed proof, so the watcher counted it as a real failure, not a retry.
+  bench "rm -f /root/lane-roll/$SHA12/status" || true
   rc=0; CH_WANT=$CH_WANT GIGA_DIR=$GIGA_DIR LANE_STEPS=$RUN/steps.sh "$AUTO/lane-roll.sh" "$SHA" --proof || rc=$?
   log "lane-roll exit $rc"
 else
