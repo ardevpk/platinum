@@ -96,6 +96,8 @@ export async function computeComponents(): Promise<Component[]> {
   // no-junk guarantee aborts them) and during template-generation rollovers.
   // Counting them painted a fake multi-day "major_outage" on the public page
   // (53% on 2026-06-11) while user-facing provisioning was 100% healthy.
+  // The status list is HOST_COMMAND_TERMINAL_STATUSES (hostCommandStatus.ts),
+  // spelled out because stallReadIndexes.int plans this statement from source.
   const prov = ((await statusDb().execute(sql`
     SELECT count(*) FILTER (WHERE hc.status IN ('done','failed','timeout','cancelled')) AS attempts,
            count(*) FILTER (WHERE hc.status = 'done')                                   AS ok
