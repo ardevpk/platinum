@@ -398,6 +398,7 @@ def render(m):
       <span>Ran <b>{E(started)}</b> → <b>{E(finished)}</b></span>
       <span>Lane <b>{E(meta.get("lane", "78.232.61.154 + 2 hosts"))}</b></span>
       <span>Prod CH <b class="mono">{E(meta.get("ch_want", "?"))}</b></span>
+      {f'<span>Database round trip <b>{E(str(meta["db_rtt_ms"]))} ms</b></span>' if meta.get("db_rtt_ms") else ""}
     </div>
   </header>
   <div class="gates">{gates}</div>

@@ -103,9 +103,18 @@ log "giga $GIGA_REV at $GIGA_DIR"
 # the numbers come from; heavy two at a time; destructive alone (capacity accounting needs a
 # quiet lane); both append to one file.
 scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$HERE/lane-perf.py" "$BENCH:$RUN/lane-perf.py"
+# The latency probe and the heavy and destructive tiers run at prod's database round trip, half each
+# way on loopback port 5432 of the lane CP (lane-db-latency.sh says why). Only inside this lane hold:
+# the delay goes when the steps end, however they end, so other lane users never see it.
+DB_RTT_MS=${DB_RTT_MS:-14}
+DB_DELAY_MS=$(awk -v r="$DB_RTT_MS" 'BEGIN { printf "%.1f", r / 2 }')
 cat > "$OUT/steps.sh" <<STEPS
 #!/bin/bash
 set -u
+LANE_CP="ssh -i /root/.ssh/lane_cp_ed25519 -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 root@78.232.61.154"
+trap '\$LANE_CP "tc qdisc del dev lo root" 2>/dev/null' EXIT
+\$LANE_CP "tc qdisc del dev lo root 2>/dev/null; tc qdisc add dev lo root handle 1: prio && tc qdisc add dev lo parent 1:3 handle 30: netem delay ${DB_DELAY_MS}ms && tc filter add dev lo protocol ip parent 1:0 prio 3 u32 match ip dport 5432 0xffff flowid 1:3 && tc filter add dev lo protocol ip parent 1:0 prio 3 u32 match ip sport 5432 0xffff flowid 1:3" || echo "db delay NOT applied"
+echo "[\$(date -u +%T)] lane database round trip $DB_RTT_MS ms"
 cd $GIGA_DIR
 echo "[\$(date -u +%T)] lane-perf: $CYCLES cycles"
 GIGA_DIR=$GIGA_DIR python3 -I $RUN/lane-perf.py $CYCLES lane > $RUN/perf.json || echo "lane-perf failed"
@@ -198,7 +207,7 @@ json.dump({"sha": "$SHA", "sha12": "$SHA12", "run_id": "$RUN_ID", "rev": "$REV",
            "started": "$STARTED", "finished": "$FINISHED", "ch_want": "$CH_WANT",
            "suite": "$SUITE", "full_rc": "$FULL_RC", "giga": "$GIGA_REV",
            "roll_status": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$ROLL_STATUS"),
-           "reference": "$REF", "lane": "78.232.61.154 + 62.210.216.178, 62.210.216.164",
+           "db_rtt_ms": $DB_RTT_MS, "reference": "$REF", "lane": "78.232.61.154 + 62.210.216.178, 62.210.216.164",
            "source": "preprod-gate.sh $REV"}, open(sys.argv[1], "w"), indent=1)
 EOF
 scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$OUT/meta.json" "$BENCH:$RUN/meta.json"
