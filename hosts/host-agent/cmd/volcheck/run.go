@@ -238,8 +238,9 @@ func (r *runner) del(ctx context.Context, w *writer, p string) {
 	e.Path = p
 	err := r.a.delFile(ctx, w.sbx, "/data"+p)
 	e.Res, e.Err = resOf(err)
-	if ae, ok := err.(*apiErr); ok && ae.Status == 404 {
+	if ae, ok := err.(*apiErr); ok && fileGone(ae) {
 		e.Res, e.Absent, e.Err = "ok", true, ""
+		e.Note = trunc(ae.Body, 200) // what said "absent", for triage
 	}
 	r.h.add(e)
 	r.count("delete." + e.Res)
@@ -252,8 +253,9 @@ func (r *runner) read(ctx context.Context, w *writer, p, note string) {
 	e := r.ev(w, "read")
 	e.Path, e.Note = p, note
 	b, err := r.a.guestRead(ctx, w.sbx, "/data"+p)
-	if ae, ok := err.(*apiErr); ok && ae.Status == 404 {
+	if ae, ok := err.(*apiErr); ok && fileGone(ae) {
 		e.Res, e.Absent = "ok", true
+		e.Note = strings.TrimSpace(e.Note + " " + trunc(ae.Body, 200))
 	} else if err != nil {
 		e.Res, e.Err = "unknown", err.Error()
 	} else {
@@ -529,4 +531,12 @@ func (r *runner) writeMeta(start time.Time) error {
 	meta := map[string]any{"volumes": vols, "sandboxes": sbxs, "start": start, "end": time.Now(), "prefix": r.cfg.Prefix, "ops": r.h.n.Load()}
 	b, _ := json.MarshalIndent(meta, "", "  ")
 	return os.WriteFile(filepath.Join(r.cfg.Out, "run.json"), b, 0o644)
+}
+
+// fileGone reports whether a 404 from the sandbox file API means the file is
+// not there. While the host agent restarts the API answers 404 not_found
+// for a connection it could not make ("Unable to connect"): that says
+// nothing about the file, and is an unknown outcome.
+func fileGone(ae *apiErr) bool {
+	return ae.Status == 404 && !strings.Contains(ae.Body, "Unable to connect")
 }
