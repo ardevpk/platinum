@@ -179,11 +179,22 @@ func (r *runner) setup(ctx context.Context) error {
 		r.vols.Store(v.ID, name)
 		r.h.add(&Ev{Fam: f, W: -1, Vol: v.ID, Op: "create-vol", T0: time.Now(), Res: "ok", Commit: v.Head, Note: name, Outcome: mode})
 		for w := 0; w < r.cfg.Writers; w++ {
-			tpl := r.cfg.Templates[(f*r.cfg.Writers+w)%len(r.cfg.Templates)]
+			// Spread over the templates; a host without room gives way to
+			// the next template.
 			t0 := time.Now()
-			s, err := r.a.createSandbox(ctx, tpl, v.ID)
-			if err != nil {
-				return fmt.Errorf("create sandbox on %s: %w", tpl, err)
+			var s sbxRow
+			var tpl string
+			for try := 0; ; try++ {
+				tpl = r.cfg.Templates[(f*r.cfg.Writers+w+try)%len(r.cfg.Templates)]
+				s, err = r.a.createSandbox(ctx, tpl, v.ID)
+				if err == nil {
+					break
+				}
+				if try >= 2*len(r.cfg.Templates) {
+					return fmt.Errorf("create sandbox on %s: %w", tpl, err)
+				}
+				log.Printf("create sandbox on %s: %v; trying the next template", tpl, err)
+				time.Sleep(5 * time.Second)
 			}
 			if len(s.Mounts) != 1 {
 				return fmt.Errorf("sandbox %s has %d mounts", s.ID, len(s.Mounts))
@@ -191,6 +202,7 @@ func (r *runner) setup(ctx context.Context) error {
 			m := s.Mounts[0]
 			wr := &writer{fam: fam, idx: w, sbx: s.ID, mnt: m.ID, host: hostName[s.HostID], rng: rand.New(rand.NewSource(r.cfg.Seed + int64(f*100+w)))}
 			r.ws = append(r.ws, wr)
+			r.writeMeta(time.Now())
 			r.h.add(&Ev{Fam: f, W: w, Vol: v.ID, Sbx: s.ID, Mount: m.ID, Op: "mount", T0: t0, Res: "ok", Mounted: m.Mounted, Host: wr.host, Note: tpl})
 			if _, err := r.a.exec(ctx, s.ID, []string{"mkdir", "-p", "/data/d0", "/data/d1", "/data/d2"}); err != nil {
 				return fmt.Errorf("mkdir in %s: %w", s.ID, err)
@@ -455,6 +467,7 @@ func runMain(ctx context.Context, a *api, cfg runCfg) error {
 	defer f.Close()
 	r := &runner{cfg: cfg, a: a, h: &history{f: f}}
 	if err := r.setup(ctx); err != nil {
+		r.writeMeta(time.Now()) // what was made, for cleanup
 		return err
 	}
 	var wg sync.WaitGroup
@@ -489,6 +502,11 @@ func runMain(ctx context.Context, a *api, cfg runCfg) error {
 	r.done.Store(true)
 	side.Wait()
 	wg.Wait()
+	return r.writeMeta(start)
+}
+
+// writeMeta records the run's volumes and sandboxes (run.json).
+func (r *runner) writeMeta(start time.Time) error {
 	var vols []string
 	r.vols.Range(func(k, _ any) bool { vols = append(vols, k.(string)); return true })
 	sort.Strings(vols)
@@ -496,7 +514,7 @@ func runMain(ctx context.Context, a *api, cfg runCfg) error {
 	for _, w := range r.ws {
 		sbxs = append(sbxs, w.sbx)
 	}
-	meta := map[string]any{"volumes": vols, "sandboxes": sbxs, "start": start, "end": time.Now(), "prefix": cfg.Prefix, "ops": r.h.n.Load()}
+	meta := map[string]any{"volumes": vols, "sandboxes": sbxs, "start": start, "end": time.Now(), "prefix": r.cfg.Prefix, "ops": r.h.n.Load()}
 	b, _ := json.MarshalIndent(meta, "", "  ")
-	return os.WriteFile(filepath.Join(cfg.Out, "run.json"), b, 0o644)
+	return os.WriteFile(filepath.Join(r.cfg.Out, "run.json"), b, 0o644)
 }

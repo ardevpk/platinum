@@ -475,6 +475,7 @@ func (c *checker) mounts() {
 		}
 		var reset string
 		var resetAt time.Time
+		recentDel := map[string]time.Time{}
 		var acks []ack
 		for _, e := range evs {
 			switch e.Op {
@@ -500,6 +501,14 @@ func (c *checker) mounts() {
 					reset, resetAt = e.Mounted, e.T1
 					if _, ok := c.trees[e.Mounted]; !ok {
 						c.cover["mount views unknown (no tree)"]++
+					}
+					// A delete made just before a pull can miss the pull's
+					// commit (reported by the ack check) and land later:
+					// such paths are unsure until the mount touches them.
+					for p, at := range recentDel {
+						if e.T0.Sub(at) < 10*time.Second {
+							delete(cur.sure, p)
+						}
 					}
 					push(e)
 				} else if e.Res != "fail" {
@@ -528,6 +537,7 @@ func (c *checker) mounts() {
 						}
 					}
 					cur.sure[e.Path] = ""
+					recentDel[e.Path] = e.T1
 				case "unknown":
 					delete(cur.sure, e.Path)
 				}
