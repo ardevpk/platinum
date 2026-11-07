@@ -60,6 +60,7 @@ type runCfg struct {
 	StopStart  float64
 	Prefix     string
 	Modes      []string
+	FaultGate  string // faults start once this file exists ("": at once)
 }
 
 type history struct {
@@ -419,6 +420,17 @@ func (r *runner) faulter(ctx context.Context, wg *sync.WaitGroup) {
 		return
 	}
 	rng := rand.New(rand.NewSource(r.cfg.Seed + 99))
+	if r.cfg.FaultGate != "" {
+		log.Printf("faults wait for %s", r.cfg.FaultGate)
+		for !r.done.Load() {
+			if _, err := os.Stat(r.cfg.FaultGate); err == nil {
+				break
+			}
+			time.Sleep(5 * time.Second)
+		}
+		r.h.add(&Ev{W: -2, Op: "faults-on", T0: time.Now(), Res: "ok"})
+		log.Printf("faults on")
+	}
 	i := 0
 	for !r.done.Load() && ctx.Err() == nil {
 		wait := r.cfg.FaultEvery/2 + time.Duration(rng.Int63n(int64(r.cfg.FaultEvery)))

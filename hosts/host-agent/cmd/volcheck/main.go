@@ -80,6 +80,7 @@ func main() {
 		ss := fs.Float64("stopstart", 0.02, "share of operations that stop and start the sandbox")
 		prefix := fs.String("prefix", "", "name prefix (default e7-<time>)")
 		modes := fs.String("modes", "git,drive", "sync modes the volumes take in turn")
+		gate := fs.String("fault-gate", "", "start faults only once this file exists")
 		fs.Parse(args)
 		if *out == "" {
 			log.Fatal("-out is required")
@@ -89,7 +90,7 @@ func main() {
 		}
 		a := &api{base: *cp, key: keyFrom(*keyfile), hc: &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 64}}}
 		cfg := runCfg{Families: *fams, Writers: *writers, Templates: strings.Split(*tpls, ","), Duration: *dur, Paths: *paths,
-			FaultEvery: *every, FaultHosts: strings.Split(*fhosts, ","), CPAddr: *cpAddr, Out: *out, Seed: *seed, StopStart: *ss, Prefix: *prefix}
+			FaultEvery: *every, FaultHosts: strings.Split(*fhosts, ","), CPAddr: *cpAddr, Out: *out, Seed: *seed, StopStart: *ss, Prefix: *prefix, FaultGate: *gate}
 		for _, m := range strings.Split(*modes, ",") {
 			// Short names: "p" (private working copies, sync_mode git) and "d" (drive).
 			cfg.Modes = append(cfg.Modes, map[string]string{"p": "git", "d": "drive"}[m]+map[bool]string{true: m}[m != "p" && m != "d"])
