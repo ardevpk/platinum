@@ -225,7 +225,9 @@ if [ -n "$REF" ] && [ "$REF" != "$RUN_ID" ]; then
     scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$BENCH:/var/lib/giga/preprod/$REF/$f" "$REFDIR/$f" 2>/dev/null || true
   done
 fi
-vrc=0; python3 "$HERE/report.py" --dir "$OUT" ${REFDIR:+--ref "$REFDIR"} --known "$HERE/known-failures.txt" || vrc=$?
+# Features: every PR in prod..candidate that ships evidence must have its named dynamic tests PASS in this run.
+vrc=0; python3 "$HERE/report.py" --dir "$OUT" ${REFDIR:+--ref "$REFDIR"} --known "$HERE/known-failures.txt" \
+  --repo "$REPO" --base "$REMOTE/prod" --head "$SHA" || vrc=$?
 scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$OUT/metrics.json" "$OUT/report.html" "$OUT/parity.json" "$BENCH:$RUN/" 2>/dev/null || true
 [ -f "$OUT/cp-signals.json" ] && scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$OUT/cp-signals.json" "$BENCH:$RUN/" 2>/dev/null || true
 # Only a full run can become the reference (a --quick run has no heavy/destructive results and

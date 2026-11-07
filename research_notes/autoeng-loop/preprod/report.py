@@ -2,6 +2,7 @@
 """report.py — the pre-prod gate's verdict, metrics.json and report.html from one run's evidence.
 
   report.py --dir <run-dir> [--ref <reference-run-dir>] [--known known-failures.txt]
+            [--repo <checkout> --base <prod sha> --head <candidate sha>]
 
 <run-dir> holds what preprod-gate.sh collected for one candidate:
   meta.json      candidate/reference SHAs, timestamps, lane-roll status line, CH hash
@@ -12,9 +13,18 @@
   perf.json      lane-perf.py output
   prod.json      the same probe against prod, optional (context, never gating)
 
+With --repo/--base/--head the Features gate reads every PR in base..head that ships an
+evidence/<pr>-<feature>.json and requires each dynamic test it names to have PASSED in this run.
+
 Writes <run-dir>/metrics.json and <run-dir>/report.html; exit 0 PASS, 1 FAIL, 3 REVIEW.
 """
-import argparse, html, json, os, sys, time
+import argparse, html, json, os, re, subprocess, sys, time
+
+# A feature's dynamic test: tests[] {"kind": "giga", "id": "verify/giga/checks_<area>.py::<check id>"}.
+GIGA_ID = re.compile(r"verify/giga/checks_[\w-]+\.py::([\w.:-]+)")
+PR_REF = re.compile(r"\(#(\d+)\)\s*$")
+# Mirrors evidence/check.py (main): from this PR on a feature without a dynamic test fails the release.
+STRICT_FROM_PR = 3058
 
 # Regression limits: a value is a regression only past BOTH the ratio and the absolute margin,
 # so noise on a fast step (a 4 ms pickup going to 6 ms) never fails a release.
@@ -59,6 +69,50 @@ def load_giga(d):
                     out[r["check"]] = {"status": r.get("status"), "category": r.get("category"), "cost": r.get("cost"),
                                        "detail": str(r.get("detail") or r.get("reason") or r.get("error") or "")[:240]}
     return out, planned, versions
+
+
+def release_features(repo, base, head):
+    """Every PR merged in base..head that ships evidence/<pr>-<feature>.json, with the dynamic tests it
+    names: {pr: {"file", "feature", "checks"}}. None when the range cannot be read (a FAIL, not a pass)."""
+    def git(*a):
+        return subprocess.run(["git", "-C", repo, *a], capture_output=True, text=True)
+    log = git("log", "--format=%s", f"{base}..{head}")
+    if log.returncode != 0:
+        return None
+    prs = [int(m.group(1)) for line in log.stdout.splitlines() for m in [PR_REF.search(line)] if m]
+    files = git("ls-tree", "--name-only", head, "evidence/").stdout.split()
+    out = {}
+    for pr in prs:
+        for f in files:
+            name = os.path.basename(f)
+            if not (name.startswith(f"{pr}-") and name.endswith(".json")):
+                continue
+            try:
+                doc = json.loads(git("show", f"{head}:{f}").stdout)
+            except ValueError:
+                continue
+            checks = [m.group(1) for t in doc.get("tests") or [] if isinstance(t, dict) and t.get("kind") == "giga"
+                      for m in [GIGA_ID.search(str(t.get("id", "")))] if m]
+            out[pr] = {"file": f, "feature": doc.get("feature"), "checks": checks}
+    return out
+
+
+def features_gate(feats, giga):
+    """(rows, problems): each feature's named dynamic tests as this run saw them. Any named test that
+    did not pass fails the release; a feature with none fails it from STRICT_FROM_PR on."""
+    rows, bad = [], []
+    for pr, f in sorted(feats.items()):
+        if not f["checks"]:
+            strict = pr >= STRICT_FROM_PR
+            rows.append({"pr": pr, "feature": f["feature"], "check": None, "status": "no dynamic test" + ("" if strict else " (before #3058)")})
+            if strict:
+                bad.append(f"#{pr} names no dynamic test")
+        for c in f["checks"]:
+            st = (giga.get(c) or {}).get("status") or "not run"
+            rows.append({"pr": pr, "feature": f["feature"], "check": c, "status": st, "detail": (giga.get(c) or {}).get("detail", "")})
+            if st != "pass":
+                bad.append(f"#{pr} {c}: {st}")
+    return rows, bad
 
 
 def same_commit(seen, sha):
@@ -114,7 +168,7 @@ def signal_rows(sig, ref):
     return [{"key": k, "candidate": v, "reference": was.get(k)} for k, v in now.items()]
 
 
-def build(run, refdir, knownpath):
+def build(run, refdir, knownpath, rng=None):
     meta = load(os.path.join(run, "meta.json"), {})
     giga, planned, versions = load_giga(run)
     perf = load(os.path.join(run, "perf.json"))
@@ -164,6 +218,8 @@ def build(run, refdir, knownpath):
     seen = versions + ([("perf.json", str((perf.get("version") or {}).get("sourceVersion") or ""))] if perf else [])
     moved = [f"{n} saw {v or 'no version'}" for n, v in seen if not same_commit(v, meta.get("sha", ""))]
 
+    feats = release_features(*rng) if rng else {}
+    feature_rows, feature_bad = features_gate(feats, giga) if feats is not None else ([], ["the release's PR range could not be read"])
     gates = [
         {"name": "Release", "ok": roll_ok and ch_ok and not moved,
          "line": ("Lane moved off the candidate: " + "; ".join(moved)) if roll_ok and ch_ok and moved else
@@ -177,6 +233,13 @@ def build(run, refdir, knownpath):
          "line": ("No regression against the reference" if ref_perf else "No reference yet: measured, not compared")
                  if not regressed and not perf_errors else
                  ("Regressed: " + ", ".join(regressed) if regressed else f"{len(perf_errors)} probe errors")},
+        {"name": "Features", "ok": not feature_bad,
+         "line": ("Not proven: " + "; ".join(feature_bad[:4])) if feature_bad else
+                 (f"{sum(1 for r in feature_rows if r['status'] == 'pass')} dynamic test(s) of "
+                  f"{len({r['pr'] for r in feature_rows})} feature PR(s) passed on the lane"
+                  + ("; " + ", ".join(f"#{r['pr']}" for r in feature_rows if r["check"] is None) + " predate the rule (#3058)"
+                     if any(r["check"] is None for r in feature_rows) else "") if feature_rows else
+                  ("No feature PR in this release" if rng else "Not checked: no release range given"))},
     ]
     if not all(g["ok"] for g in gates):
         verdict = "FAIL"
@@ -189,7 +252,7 @@ def build(run, refdir, knownpath):
         "schema": "platinum.preprod-gate/v1",
         "verdict": verdict, "generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "meta": meta, "ref_meta": ref_meta, "gates": gates, "counts": counts, "suite": suite,
-        "tiers": tiers, "not_run": not_run, "skipped": skipped, "lane_versions": seen,
+        "tiers": tiers, "not_run": not_run, "skipped": skipped, "lane_versions": seen, "features": feature_rows,
         "fails": {k: giga[k]["detail"] for k in fails}, "new_fail": new_fail, "known_fail": known_fail,
         "known_reason": {k: known.get(k, "failed on the reference too") for k in known_fail}, "fixed": fixed,
         "cp_signals": signal_rows(sig, ref_sig), "cp_signal_lines": (sig or {}).get("lines", 0),
@@ -295,7 +358,7 @@ h2{font-size:19px; font-weight:650}
 .v-PASS{background:var(--pass-bg); color:var(--pass)} .v-FAIL{background:var(--fail-bg); color:var(--fail)} .v-REVIEW{background:var(--warn-bg); color:var(--warn)}
 .facts{display:flex; flex-wrap:wrap; gap:8px 22px; color:var(--muted); font-size:14px}
 .facts b{color:var(--ink); font-weight:600}
-.gates{display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:14px}
+.gates{display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:14px}
 @media (max-width:720px){.gates{grid-template-columns:1fr}}
 .gate{background:var(--surface); border:1px solid var(--line); border-radius:10px; padding:16px; display:grid; gap:8px; min-width:0}
 .gate .top{display:flex; justify-content:space-between; align-items:center; gap:10px}
@@ -343,7 +406,21 @@ a{color:var(--accent)}
 """
 
 
+def feature_card_html(m):
+    rows = m.get("features") or []
+    if not rows:
+        return "<p class='empty'>No feature PR in this release.</p>"
+    def st(v):
+        ok = v == "pass" or v.endswith("(before #3058)")
+        return f"<span class='st st-{'steady' if ok else 'regressed'}'>{E(v)}</span>"
+    body = "".join(f"<tr><td class='mono'>#{r['pr']}</td><td class='mono'>{E(r.get('feature') or '')}</td>"
+                   f"<td class='mono'>{E(r['check'] or '—')}</td><td>{st(r['status'])}</td></tr>" for r in rows)
+    return ("<div class='card tablewrap'><table><thead><tr><th>PR</th><th>Feature</th><th>Dynamic test</th><th>This run</th></tr></thead>"
+            f"<tbody>{body}</tbody></table></div>")
+
+
 def render(m):
+    feature_card = feature_card_html(m)
     meta, ref = m["meta"], m["ref_meta"]
     sha12 = meta.get("sha12", "?")
     gates = "".join(
@@ -412,6 +489,11 @@ def render(m):
     {"<ul class='list new'>" + errs + "</ul>" if errs else ""}
   </section>
   <section>
+    <h2>Feature dynamic tests</h2>
+    <p class="empty">Each PR in this release that ships evidence names its dynamic tests; every one must pass here, on the lane, or the release fails.</p>
+    {feature_card}
+  </section>
+  <section>
     <h2>Dynamic tests</h2>
     <div class="card counts">
       <div class="count"><b>{counts.get("pass", 0)}</b><span>pass</span></div>
@@ -458,8 +540,12 @@ def main():
     ap.add_argument("--dir", required=True)
     ap.add_argument("--ref")
     ap.add_argument("--known")
+    ap.add_argument("--repo", help="a checkout holding base and head, for the Features gate")
+    ap.add_argument("--base", help="what prod runs: the release is base..head")
+    ap.add_argument("--head", help="the candidate")
     a = ap.parse_args()
-    m = build(a.dir, a.ref, a.known)
+    rng = (a.repo, a.base, a.head) if a.repo and a.base and a.head else None
+    m = build(a.dir, a.ref, a.known, rng)
     with open(os.path.join(a.dir, "metrics.json"), "w") as f:
         json.dump(m, f, indent=1)
     with open(os.path.join(a.dir, "report.html"), "w") as f:
