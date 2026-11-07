@@ -1556,6 +1556,21 @@ const cannotRestoreOn = (image: CpuFeatures | null, hostMetadata: unknown) =>
  */
 type StartClaim = { state: 'starting' | 'unarchiving'; token: string };
 
+/**
+ * The row's state while this request's claim still stands. An archived box's
+ * claim lands on 'unarchiving', and reconcileStuckArchive moves a finished
+ * restore to 'stopped' without touching the claim. Lane 2026-11-07 00:25:43: the
+ * host finished the restore at .445, the reconciler moved the row at .544, /start
+ * looked at .596 and told the owner of a healthy box 404 sandbox_not_found.
+ * The token is what says the claim is ours: a new claim stamps a new one, and a
+ * delete sets deleted_at. A failed archive and a resume migrate rollback do put a
+ * row back on 'stopped' without a stamp; both leave the bytes local, so starting
+ * it from there is safe.
+ */
+function startClaimHeld(claim: StartClaim) {
+  return claim.state === 'unarchiving' ? sqlExpr`state IN ('unarchiving', 'stopped')` : sqlExpr`state = ${claim.state}`;
+}
+
 /** Give the claim back (default: to 'stopped'). false = the row is no longer ours; nothing was written. */
 async function dropStartClaim(id: string, claim: StartClaim, to: SandboxState = 'stopped'): Promise<boolean> {
   const dropped = await transitionSandboxState(db, id, { from: claim.state, to, claimToken: claim.token });
@@ -8473,7 +8488,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const stillOurs = await db.execute(sqlExpr`
       UPDATE ${sandboxes}
          SET state = 'starting', lifecycle_claimed_at = NOW()
-       WHERE id = ${id} AND state = ${claim.state} AND deleted_at IS NULL
+       WHERE id = ${id} AND ${startClaimHeld(claim)} AND deleted_at IS NULL
          AND extract(epoch from lifecycle_claimed_at)::text = ${claim.token}
        RETURNING id, extract(epoch from lifecycle_claimed_at)::text AS claim_token`);
     timing.mark('owned');
@@ -10144,7 +10159,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const stillOurs = await db.execute(sqlExpr`
       UPDATE ${sandboxes}
          SET state = 'starting', lifecycle_claimed_at = NOW()
-       WHERE id = ${id} AND state = ${claim.state} AND deleted_at IS NULL
+       WHERE id = ${id} AND ${startClaimHeld(claim)} AND deleted_at IS NULL
          AND extract(epoch from lifecycle_claimed_at)::text = ${claim.token}
        RETURNING id`);
     if (!(stillOurs as any[]).length) {
