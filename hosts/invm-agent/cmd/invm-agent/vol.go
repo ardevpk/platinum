@@ -459,6 +459,7 @@ func doVolMount(r req) resp {
 	if !r.ReadOnly {
 		growMountedVolume(r.Serial, r.MountPath)
 	}
+	applyVolScratch(r.Serial, r.MountPath, r.ReadOnly)
 	return resp{OK: true, Device: d.node()}
 }
 
@@ -895,6 +896,11 @@ func doVolUnmount(r req) resp {
 	// A frozen filesystem cannot be torn down; the unmount is the end of any
 	// freeze, so thaw it here rather than wedge the umount.
 	volThawSerial(r.Serial, mps[0])
+	// Scratch paths bound over the volume go first: they sit on the guest's
+	// disk and would keep the volume's own unmount busy.
+	if err := releaseVolScratch(r.Serial); err != nil {
+		return resp{OK: false, Error: volErrBusy, Stderr: err.Error()}
+	}
 	// Innermost first when the disk is mounted more than once in one tree.
 	for i := len(mps) - 1; i >= 0; i-- {
 		// Never MNT_DETACH: a lazy unmount would report success while a
