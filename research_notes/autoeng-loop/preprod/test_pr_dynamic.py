@@ -41,13 +41,37 @@ class ShouldRun(unittest.TestCase):
 
     def test_no_status_runs_and_a_settled_one_does_not(self):
         self.assertTrue(prd.should_run(None, self.now))
-        for st in ("success", "failure", "error"):
-            self.assertFalse(prd.should_run((st, "", "2026-11-08T11:00:00Z"), self.now), st)
+        for st in ("success", "failure"):      # failure is the PR's own: it stays until a new head
+            self.assertFalse(prd.should_run((st, "", "2026-11-08T08:00:00Z"), self.now), st)
 
-    def test_a_pending_status_reruns_only_once_it_is_stale(self):
-        self.assertFalse(prd.should_run(("pending", "", "2026-11-08T11:30:00Z"), self.now))   # 30 min: running
-        self.assertTrue(prd.should_run(("pending", "", "2026-11-08T08:00:00Z"), self.now))    # 4 h: died
-        self.assertTrue(prd.should_run(("pending", "", "garbage"), self.now))                 # unreadable: rerun
+    def test_an_error_is_tried_again_after_twenty_minutes(self):
+        # error = the runner or the infrastructure failed, not the PR
+        self.assertFalse(prd.should_run(("error", "", "2026-11-08T11:50:00Z"), self.now))    # 10 min
+        self.assertTrue(prd.should_run(("error", "", "2026-11-08T11:30:00Z"), self.now))     # 30 min
+
+    def test_a_pending_status_reruns_once_no_live_run_owns_it(self):
+        # #3097 2026-11-08: the run died in a network outage and its failure was never posted; the head
+        # sat at pending, which used to wait 3 h.
+        self.assertFalse(prd.should_run(("pending", "", "2026-11-08T11:30:00Z"), self.now, alive=True))   # running
+        self.assertTrue(prd.should_run(("pending", "", "2026-11-08T11:30:00Z"), self.now, alive=False))   # orphaned
+        self.assertFalse(prd.should_run(("pending", "", "2026-11-08T11:58:00Z"), self.now, alive=False))  # just posted
+        self.assertFalse(prd.should_run(("pending", "", "2026-11-08T08:00:00Z"), self.now, alive=True))   # never two runs of one head
+        self.assertTrue(prd.should_run(("pending", "", "2026-11-08T08:00:00Z"), self.now, alive=False))   # 4 h, no owner
+        self.assertTrue(prd.should_run(("pending", "", "garbage"), self.now))                             # unreadable
+
+    def test_the_inflight_marker_is_live_only_for_a_running_pid(self):
+        import tempfile
+        old = prd.STATE
+        prd.STATE = tempfile.mkdtemp()
+        try:
+            self.assertFalse(prd.inflight_alive(SHA))
+            os.makedirs(os.path.dirname(prd.inflight_path(SHA)))
+            open(prd.inflight_path(SHA), "w").write(str(os.getpid()))
+            self.assertTrue(prd.inflight_alive(SHA))
+            open(prd.inflight_path(SHA), "w").write("999999")      # no such process
+            self.assertFalse(prd.inflight_alive(SHA))
+        finally:
+            prd.STATE = old
 
 
 class Summarize(unittest.TestCase):
@@ -92,6 +116,30 @@ class Summarize(unittest.TestCase):
         _, desc, _, _ = prd.summarize(PASS_ROLL, {c: ROW_OK for c in many}, many, SHA, 0)
         self.assertGreater(len(desc), 0)   # post_status cuts at 139; the head of the line carries the verdict
         self.assertTrue(desc.startswith("✅"))
+
+
+class RollInfra(unittest.TestCase):
+    """A roll that never reached the lane because the network or this machine failed is an error the
+    runner retries, not the PR's failure."""
+
+    def test_an_outage_before_the_lane_is_infrastructure(self):
+        text = "tree: 19 MB compressed\nRead from remote host 78.232.61.137: Can't assign requested address\nlost connection\n"
+        self.assertEqual(prd.roll_infra(text, "", 1), "lost connection")
+        self.assertEqual(prd.roll_infra("ssh: connect to host x port 22: Network is unreachable", "", 1), "Network is unreachable")
+
+    def test_the_run_posts_error_for_an_outage_and_failure_for_the_prs_own(self):
+        st, desc = prd.verdict_of(False, "❌ lane roll failed", "lost connection", "", 1, SHA)
+        self.assertEqual(st, "error")
+        self.assertIn("tries again", desc)
+        self.assertEqual(prd.verdict_of(False, "❌ x", "x", "FAIL proof git:abc; giga exit 1", 1, SHA), ("failure", "❌ x"))
+        self.assertEqual(prd.verdict_of(True, "✅ x", PASS_ROLL, PASS_ROLL, 0, SHA), ("success", "✅ x"))
+
+    def test_a_failure_the_bench_reports_or_a_failed_proof_is_the_prs(self):
+        bench = "[15:00:01] FAIL: deploy-hosts.sh failed on 62.210.216.178 (the gate output is above)\nlost connection"
+        self.assertIsNone(prd.roll_infra(bench, "[15:00:01] FAIL: deploy-hosts.sh failed on 62.210.216.178", 1))
+        self.assertIsNone(prd.roll_infra("x", "FAIL proof git:abc; giga exit 1; ch_round exit 0", 1))
+        self.assertIsNone(prd.roll_infra("x", PASS_ROLL, 0))
+        self.assertIsNone(prd.roll_infra("cp: NOT healthy on git:abc", "FAIL exit 1", 1))   # no outage named
 
 
 class ResultFile(unittest.TestCase):

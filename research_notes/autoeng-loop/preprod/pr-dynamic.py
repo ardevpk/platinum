@@ -36,6 +36,14 @@ BENCH = ["ssh", "-i", os.path.expanduser("~/.ssh/pt_bench_ed25519"), "-o", "Batc
 GIGA_ID = re.compile(r"verify/giga/checks_[\w-]+\.py::([\w.:-]+)")
 HEX = re.compile(r"[0-9a-f]{40}")
 PENDING_STALE_S = 3 * 3600
+ERROR_RETRY_S = 20 * 60      # an `error` (the runner or the infrastructure failed, not the PR) is tried again
+ORPHAN_GRACE_S = 5 * 60      # a `pending` no live run of this runner owns is a run that died
+# A roll that failed before it reached the lane, for a reason that is the network's or this machine's:
+# never the PR's failure. 2026-11-08 15:34 this machine went offline mid-upload and #3097's run ended
+# as a failure it could not even post.
+INFRA_MARKERS = ("Network is unreachable", "lost connection", "Connection timed out", "Connection reset",
+                 "Can't assign requested address", "Could not resolve", "failed to connect to the docker API",
+                 "kex_exchange_identification", "Broken pipe", "Connection refused")
 
 
 def log(*a):
@@ -98,22 +106,67 @@ def eligible(p):
 
 
 def needs_run(sha):
-    return should_run(status_of(sha), time.time())
+    return should_run(status_of(sha), time.time(), inflight_alive(sha))
 
 
-def should_run(st, now):
-    """From the head's newest status ((state, description, created_at) or None): no status, or a pending
-    one older than PENDING_STALE_S (a run that died with the watcher), runs; a settled one does not."""
+def inflight_path(sha):
+    return os.path.join(STATE, "inflight", sha[:12])
+
+
+def inflight_alive(sha):
+    """True while a live process of this runner owns the head's run (run_pr writes its pid)."""
+    try:
+        pid = int(open(inflight_path(sha)).read().strip())
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def should_run(st, now, alive=False):
+    """From the head's newest status ((state, description, created_at) or None) and whether a live run of
+    this runner owns it: no status runs; success and failure are settled (failure is the PR's); an error
+    (the runner or the infrastructure failed) runs again after ERROR_RETRY_S; a pending one runs again
+    once no live run owns it (after ORPHAN_GRACE_S); a head a live run owns never gets a second run."""
     if st is None:
         return True
     state, _, at = st
-    if state in ("success", "failure", "error"):
+    if state in ("success", "failure"):
         return False
     try:
         age = now - calendar.timegm(time.strptime(at, "%Y-%m-%dT%H:%M:%SZ"))  # GitHub times are UTC
     except ValueError:
         age = PENDING_STALE_S + 1
-    return age > PENDING_STALE_S
+    if state == "error":
+        return age > ERROR_RETRY_S
+    if alive:
+        return False
+    return age > ORPHAN_GRACE_S
+
+
+def verdict_of(ok, desc, text, roll, rc, sha):
+    """The status a run posts: success, failure (the PR's), or error (the infrastructure's: retried)."""
+    if ok:
+        return "success", desc
+    infra = roll_infra(text, roll, rc)
+    if infra:
+        return "error", f"⚠️ lane run did not happen ({infra}): the runner tries again in {ERROR_RETRY_S // 60} min · lane {sha[:9]}"
+    return "failure", desc
+
+
+def roll_infra(text, roll, rc):
+    """The reason a roll that did not pass is the infrastructure's, or None: it never reached a verdict
+    on the lane (no PASS roll, no FAIL proof, no FAIL from the bench) and the log names a network or
+    local-machine failure. A failure the bench reports (deploy-hosts.sh on a host, the CP's health) is
+    the PR's to answer for."""
+    if rc == 0 and "PASS roll" in roll:
+        return None
+    if "FAIL proof" in roll or re.search(r"\] FAIL: ", text):
+        return None
+    for m in INFRA_MARKERS:
+        if m in text:
+            return m
+    return None
 
 
 def gate_pending():
@@ -265,6 +318,19 @@ def run_pr(p):
         why = f"no dynamic test: {ev or f'evidence/{pr}-*.json'} names no verify/giga check"
         post_status(sha, "failure", why)
         return {"pr": pr, "sha": sha, "verdict": "failure", "reason": why, "checks": {}}
+    os.makedirs(os.path.dirname(inflight_path(sha)), exist_ok=True)
+    with open(inflight_path(sha), "w") as f:
+        f.write(str(os.getpid()))
+    try:
+        return _run_pr(p, pr, sha, checks)
+    finally:
+        try:
+            os.unlink(inflight_path(sha))
+        except OSError:
+            pass
+
+
+def _run_pr(p, pr, sha, checks):
     post_status(sha, "pending", f"rolling the lane to {sha[:9]}, then {', '.join(checks)}"[:139])
     run(["git", "-C", REPO, "fetch", "-q", "gh", "main"])
     main_sha = run(["git", "-C", REPO, "rev-parse", "gh/main"]).stdout.strip()
@@ -299,11 +365,12 @@ def run_pr(p):
                                 "timings": r.get("timings") or {}, "metrics": r.get("metrics") or {},
                                 "wall_ms": r.get("wall_ms")}
     ok, desc, roll, proof_s = summarize(text, rows, checks, sha, rc)
-    result = {"pr": pr, "sha": sha, "verdict": "success" if ok else "failure", "checks": rows, "named": checks,
+    verdict, desc = verdict_of(ok, desc, text, roll, rc, sha)
+    result = {"pr": pr, "sha": sha, "verdict": verdict, "checks": rows, "named": checks,
               "roll": roll[:240], "proof": proof_s, "rundir": outdir, "log": logf, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     with open(os.path.join(STATE, f"{pr}-{rev}.json"), "w") as f:
         json.dump(result, f, indent=1)
-    post_status(sha, "success" if ok else "failure", desc)
+    post_status(sha, verdict, desc)
     return result
 
 
