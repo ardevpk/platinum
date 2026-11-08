@@ -86,11 +86,24 @@ log "prod CH $CH_WANT"
 #    GIGA_DIR=<path on the bench CP> runs another copy instead.
 bench "mkdir -p $RUN"
 if [ -z "${GIGA_DIR:-}" ]; then
-  GIGA_DIR=/var/lib/giga/preprod/giga/$GIGA_REV
+  # A slice of the candidate's tree, per revision: verify/giga (compat inside it, as giga reads it)
+  # and, beside it, what a check imports by its repo path. checks_sdk_retry.py (#3077) reads the
+  # Python SDK at <giga>/../../packages/sdk-py; staged as giga/<rev> alone that path was a directory
+  # shared by every release, absent, and the check errored "No module named 'platinum'" (f4e7c6088).
+  # The staging below removes and rebuilds $GIGA_ROOT: never on a revision that is not a plain hex rev.
+  case "${GIGA_REV:?}" in *[!0-9a-f]*) echo "STOP: giga revision '$GIGA_REV' is not a hex rev"; exit 1 ;; esac
+  GIGA_ROOT=/var/lib/giga/preprod/tree/$GIGA_REV
+  GIGA_DIR=$GIGA_ROOT/verify/giga
   [ "$GIGA_TREE" != HEAD ] || git -C "$REPO" diff --quiet HEAD -- verify/giga || log "verify/giga has uncommitted edits; the gate runs the committed $GIGA_REV"
-  git -C "$REPO" archive --format=tar "$GIGA_TREE" verify/giga verify/compat | bench "set -e; G=$GIGA_DIR
-    if [ ! -f \$G/giga.py ]; then rm -rf \$G.stage && mkdir -p \$G.stage && tar -x -C \$G.stage
-      mv \$G.stage/verify/giga \$G && mv \$G.stage/verify/compat \$G/compat && rm -rf \$G.stage; else cat > /dev/null; fi
+  GIGA_PATHS="verify/giga verify/compat"
+  git -C "$REPO" cat-file -e "$GIGA_TREE:packages/sdk-py" 2>/dev/null && GIGA_PATHS="$GIGA_PATHS packages/sdk-py"
+  git -C "$REPO" archive --format=tar "$GIGA_TREE" $GIGA_PATHS | bench "set -e; T=$GIGA_ROOT; G=$GIGA_DIR
+    if [ ! -f \$G/giga.py ]; then rm -rf \$T.stage && mkdir -p \$T.stage && tar -x -C \$T.stage
+      rm -rf \$T && mkdir -p \$T/verify && mv \$T.stage/verify/giga \$G && mv \$T.stage/verify/compat \$G/compat
+      [ ! -d \$T.stage/packages ] || mv \$T.stage/packages \$T/packages
+      # The SDK's one runtime dependency (packages/sdk-py pyproject: httpx), for checks that drive it.
+      [ ! -d \$T/packages/sdk-py ] || python3 -I -c 'import httpx' 2>/dev/null || apt-get install -y -qq python3-httpx >/dev/null 2>&1 || pip3 install -q --break-system-packages httpx >/dev/null 2>&1 || true
+      rm -rf \$T.stage; else cat > /dev/null; fi
     cp -p /opt/giga/targets.json \$G/targets.json"
 else
   GIGA_REV="custom:$GIGA_DIR"
