@@ -182,11 +182,20 @@ class GatePending(unittest.TestCase):
 
     def staging(self, body=None, exc=None):
         import urllib.request
-        def fake(url, timeout=None):
+        self.seen = []
+        def fake(req, timeout=None):
+            self.seen.append(req)
             if exc:
                 raise exc
             return self.io.BytesIO(json.dumps(body).encode())
         urllib.request.urlopen = fake
+
+    def test_the_read_names_its_client(self):
+        # The API's edge answers Python's default User-Agent with 403: the read failed every time.
+        self.staging({"sourceVersion": "git:37531f4a2700"})
+        prd.gate_pending()
+        ua = self.seen[0].get_header("User-agent") if hasattr(self.seen[0], "get_header") else None
+        self.assertTrue(ua and ua.startswith("platinum-pr-dynamic/"), ua)
 
     def test_an_ungated_staging_sha_is_pending_and_a_gated_one_is_not(self):
         self.staging({"sourceVersion": "git:8aa02d5b3396"})

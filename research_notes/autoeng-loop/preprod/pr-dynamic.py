@@ -36,6 +36,7 @@ BENCH = ["ssh", "-i", os.path.expanduser("~/.ssh/pt_bench_ed25519"), "-o", "Batc
 GIGA_ID = re.compile(r"verify/giga/checks_[\w-]+\.py::([\w.:-]+)")
 HEX = re.compile(r"[0-9a-f]{40}")
 PENDING_STALE_S = 3 * 3600
+USER_AGENT = "platinum-pr-dynamic/1.0 (+https://github.com/kortix-ai/platinum)"
 ERROR_RETRY_S = 20 * 60      # an `error` (the runner or the infrastructure failed, not the PR) is tried again
 ORPHAN_GRACE_S = 5 * 60      # a `pending` no live run of this runner owns is a run that died
 # A roll that failed before it reached the lane, for a reason that is the network's or this machine's:
@@ -179,7 +180,10 @@ def gate_pending():
     # The loop asks again in 2 minutes.
     try:
         import urllib.request
-        with urllib.request.urlopen("https://api-staging.platinum.dev/", timeout=10) as r:
+        # The API's edge answers Python's default User-Agent with 403 (2026-11-08: every read failed,
+        # so the old fail-open answer had never yielded to an ungated staging SHA).
+        req = urllib.request.Request("https://api-staging.platinum.dev/", headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=10) as r:
             st = json.load(r).get("sourceVersion", "").replace("git:", "")
         gated = open(GATED).read()
     except Exception as e:
