@@ -155,12 +155,23 @@ def named_checks(pr, sha):
     return ids, (ev[0] if ev else None)
 
 
-def stage_giga(sha):
-    """The PR head's verify/giga (and packages/sdk-py) on the bench, as the release gate stages it."""
+# Where each giga tree runs. The light proof runs MAIN's giga, as root, from the release gate's tree
+# store: trusted, reviewed code. The PR head's own giga is unmerged code: it is staged under the giga-pr
+# user, whose targets.json names the lane alone and whose keys are copies of the lane's (prod, staging
+# and dev keys under /etc/giga, root's SSH keys and the loadlab tokens are unreadable to it). The lane
+# itself runs the PR's code during the run, so lane credentials give a PR nothing it does not have.
+TRUSTED_TREES = "/var/lib/giga/preprod/tree"
+PR_TREES = "/var/lib/giga-pr/tree"
+PR_RUNS = "/var/lib/giga-pr/runs"
+
+
+def stage_giga(sha, base=TRUSTED_TREES, owner=None):
+    """A commit's verify/giga (and packages/sdk-py) on the bench, as the release gate stages it. With
+    owner, the tree is that user's and its targets.json is the owner's lane-only one."""
     rev = run(["git", "-C", REPO, "rev-parse", "--short=12", sha]).stdout.strip()
     if not re.fullmatch(r"[0-9a-f]{12}", rev):
         raise RuntimeError(f"bad revision {rev!r}")
-    root = f"/var/lib/giga/preprod/tree/{rev}"
+    root = f"{base}/{rev}"
     g = f"{root}/verify/giga"
     paths = ["verify/giga", "verify/compat"]
     if run(["git", "-C", REPO, "cat-file", "-e", f"{sha}:packages/sdk-py"]).returncode == 0:
@@ -172,14 +183,15 @@ if [ ! -f $G/giga.py ]; then rm -rf $T.stage && mkdir -p $T.stage && tar -x -C $
   [ ! -d $T.stage/packages ] || mv $T.stage/packages $T/packages
   [ ! -d $T/packages/sdk-py ] || python3 -I -c 'import httpx' 2>/dev/null || apt-get install -y -qq python3-httpx >/dev/null 2>&1 || true
   rm -rf $T.stage; else cat > /dev/null; fi
-cp -p /opt/giga/targets.json $G/targets.json"""
+""" + (f"""cp /etc/{owner}/targets.json $G/targets.json && chown -R {owner}:{owner} $T && chmod -R go-rwx $T"""
+       if owner else "cp -p /opt/giga/targets.json $G/targets.json")
     r = subprocess.run(BENCH + [script], input=tar, capture_output=True, timeout=300)
     if r.returncode != 0:
         raise RuntimeError(f"staging giga failed: {r.stderr.decode()[-300:]}")
     return rev, g
 
 
-def write_steps(rundir, gdir, checks):
+def write_steps(rundir, gdir, checks, outdir):
     """The steps lane-roll.sh runs inside its own lane hold: the named checks, at prod's DB round trip."""
     lane_cp = ("ssh -i /root/.ssh/lane_cp_ed25519 -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 "
                "root@78.232.61.154")
@@ -189,13 +201,13 @@ def write_steps(rundir, gdir, checks):
              'tc qdisc add dev lo parent 1:3 handle 30: netem delay 7.0ms && tc filter add dev lo protocol ip parent 1:0 '
              'prio 3 u32 match ip dport 5432 0xffff flowid 1:3 && tc filter add dev lo protocol ip parent 1:0 prio 3 u32 '
              'match ip sport 5432 0xffff flowid 1:3" || echo "db delay NOT applied"',
-             f"cd {gdir}",
-             f"rm -f {rundir}/named.jsonl {rundir}/named.log"]
+             f"install -d -m 700 -o giga-pr -g giga-pr {outdir}",
+             f"cd {gdir}"]
     for c in checks:
-        lines.append(f"echo \"[$(date -u +%T)] dynamic test {c}\"")
-        lines.append(f"python3 giga.py run --target lane --check {shlex.quote(c)} --parallel 1 --out {rundir}/named.jsonl "
-                     f"--label pr-dynamic >> {rundir}/named.log 2>&1 || true")
-    lines.append(f"grep -E '^(PASS|FAIL|ERROR|SKIP) ' {rundir}/named.log | cut -c1-200")
+        lines.append(f"echo \"[$(date -u +%T)] dynamic test {c} (as giga-pr)\"")
+        lines.append(f"runuser -u giga-pr -- env HOME=/var/lib/giga-pr python3 -I giga.py run --target lane --check {shlex.quote(c)} "
+                     f"--parallel 1 --out {outdir}/named.jsonl --label pr-dynamic >> {outdir}/named.log 2>&1 || true")
+    lines.append(f"grep -E '^(PASS|FAIL|ERROR|SKIP) ' {outdir}/named.log | cut -c1-200")
     script = "\n".join(lines) + "\n"
     r = bench(f"mkdir -p {rundir} && cat > {rundir}/steps.sh && chmod +x {rundir}/steps.sh", stdin=script, timeout=60)
     if r.returncode != 0:
@@ -224,19 +236,24 @@ def run_pr(p):
         post_status(sha, "failure", why)
         return {"pr": pr, "sha": sha, "verdict": "failure", "reason": why, "checks": {}}
     post_status(sha, "pending", f"rolling the lane to {sha[:9]}, then {', '.join(checks)}"[:139])
-    rev, gdir = stage_giga(sha)
-    rundir = f"/var/lib/giga/preprod/pr-{pr}-{rev}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
-    steps = write_steps(rundir, gdir, checks)
+    run(["git", "-C", REPO, "fetch", "-q", "gh", "main"])
+    main_sha = run(["git", "-C", REPO, "rev-parse", "gh/main"]).stdout.strip()
+    _, proof_dir = stage_giga(main_sha)                                   # trusted: main's light suite
+    rev, gdir = stage_giga(sha, base=PR_TREES, owner="giga-pr")          # the PR's own checks, unprivileged
+    stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+    rundir = f"/var/lib/giga/preprod/pr-{pr}-{rev}-{stamp}"
+    outdir = f"{PR_RUNS}/pr-{pr}-{rev}-{stamp}"
+    steps = write_steps(rundir, gdir, checks, outdir)
     os.makedirs(STATE, exist_ok=True)
     logf = os.path.join(STATE, f"{pr}-{rev}.roll.log")
-    env = dict(os.environ, GIGA_DIR=gdir, LANE_STEPS=steps)
+    env = dict(os.environ, GIGA_DIR=proof_dir, LANE_STEPS=steps)
     log(f"#{pr} {sha[:9]}: lane-roll --proof, then {checks} ({logf})")
     with open(logf, "w") as out:
         rc = subprocess.run([os.path.join(AUTO, "lane-roll.sh"), sha, "--proof"], cwd=REPO, env=env,
                             stdout=out, stderr=subprocess.STDOUT).returncode
     text = open(logf, errors="replace").read()
     rows = {}
-    got = bench(f"cat {rundir}/named.jsonl 2>/dev/null || true", timeout=60).stdout
+    got = bench(f"cat {outdir}/named.jsonl 2>/dev/null || true", timeout=60).stdout
     for line in got.splitlines():
         try:
             r = json.loads(line)
