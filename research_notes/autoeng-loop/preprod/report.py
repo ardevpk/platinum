@@ -23,8 +23,10 @@ import argparse, html, json, os, re, subprocess, sys, time
 # A feature's dynamic test: tests[] {"kind": "giga", "id": "verify/giga/checks_<area>.py::<check id>"}.
 GIGA_ID = re.compile(r"verify/giga/checks_[\w-]+\.py::([\w.:-]+)")
 PR_REF = re.compile(r"\(#(\d+)\)\s*$")
-# Mirrors evidence/check.py (main): from this PR on a feature without a dynamic test fails the release.
-STRICT_FROM_PR = 3058
+# A feature is a feat/perf commit, or any PR that ships evidence. Every one in a release must name a
+# dynamic test and pass it here: no grandfathering by PR number (#3047 was opened before the rule and
+# merged after it, with a waiver, 2026-11-08), no waiver.
+FEATURE_TITLE = re.compile(r"^(feat|perf)(\(|:|!)")
 
 # Regression limits: a value is a regression only past BOTH the ratio and the absolute margin,
 # so noise on a fast step (a 4 ms pickup going to 6 ms) never fails a release.
@@ -79,10 +81,14 @@ def release_features(repo, base, head):
     log = git("log", "--format=%s", f"{base}..{head}")
     if log.returncode != 0:
         return None
-    prs = [int(m.group(1)) for line in log.stdout.splitlines() for m in [PR_REF.search(line)] if m]
+    titled = {int(m.group(1)): line for line in log.stdout.splitlines() for m in [PR_REF.search(line)] if m}
+    prs = list(titled)
     files = git("ls-tree", "--name-only", head, "evidence/").stdout.split()
     out = {}
     for pr in prs:
+        if FEATURE_TITLE.match(titled[pr]):
+            # A feature with no evidence file at all is still a feature: it fails below, it is not skipped.
+            out[pr] = {"file": None, "feature": titled[pr][:80], "checks": []}
         for f in files:
             name = os.path.basename(f)
             if not (name.startswith(f"{pr}-") and name.endswith(".json")):
@@ -98,15 +104,15 @@ def release_features(repo, base, head):
 
 
 def features_gate(feats, giga):
-    """(rows, problems): each feature's named dynamic tests as this run saw them. Any named test that
-    did not pass fails the release; a feature with none fails it from STRICT_FROM_PR on."""
+    """(rows, problems): each feature's named dynamic tests as this run saw them. A feature with no
+    evidence, or evidence that names no dynamic test, fails the release; so does any named test that
+    did not pass here (fail, error, skip or not run)."""
     rows, bad = [], []
     for pr, f in sorted(feats.items()):
         if not f["checks"]:
-            strict = pr >= STRICT_FROM_PR
-            rows.append({"pr": pr, "feature": f["feature"], "check": None, "status": "no dynamic test" + ("" if strict else " (before #3058)")})
-            if strict:
-                bad.append(f"#{pr} names no dynamic test")
+            why = "no evidence" if not f["file"] else "no dynamic test"
+            rows.append({"pr": pr, "feature": f["feature"], "check": None, "status": why})
+            bad.append(f"#{pr} {why}")
         for c in f["checks"]:
             st = (giga.get(c) or {}).get("status") or "not run"
             rows.append({"pr": pr, "feature": f["feature"], "check": c, "status": st, "detail": (giga.get(c) or {}).get("detail", "")})
