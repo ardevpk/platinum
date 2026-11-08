@@ -69,13 +69,16 @@ func (m *Mount) SetFormat(ctx context.Context, format int) (int, error) {
 	defer m.commitMu.Unlock()
 	m.stMu.Lock()
 	defer m.stMu.Unlock()
-	was := m.st.Policy.Format
-	m.st.Policy.Format = format
+	was := m.st.Policy
+	// What the control plane sends a format 2 data mount besides its format
+	// (mounts.ts mountPolicy): no write-behind, which stores whole blocks
+	// ahead of the commit.
+	m.st.Policy.Format, m.st.Policy.WriteBehind = format, false
 	if err := m.saveStateLocked(); err != nil {
-		m.st.Policy.Format = was
-		return was, err
+		m.st.Policy = was
+		return was.Format, err
 	}
-	log.Printf("[vold] %s format %d -> %d (from its next commit)", m.key(), max(was, 1), format)
+	log.Printf("[vold] %s format %d -> %d (from its next commit)", m.key(), max(was.Format, 1), format)
 	return format, nil
 }
 

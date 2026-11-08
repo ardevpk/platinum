@@ -127,3 +127,26 @@ bun scripts/vol-convert-bulk.ts --vulcan-org ... --kortix-org ... --execute \
 - Resume: run it again. Converted volumes are no longer candidates, in-flight ones are joined and counted
   against the caps. `--state-file` is only a progress snapshot for the operator. SIGINT/SIGTERM stop
   starting new ones; started conversions finish on their own.
+
+## Live writers
+
+A volume a running sandbox writes to commits every few seconds; its head never stands still for a
+round, and the bulk runner skips it (`mounted`). It converts live instead, with no pause:
+
+1. The head is converted while the sandbox writes (the host reads the commit, never the mount).
+2. The flip takes that verified commit even though the head moved, when every writer holding the volume
+   is a live writer (`mounted`, a data mount, not exclusive, on a host with `volConvertV` 2). It sends
+   each one `volume.format` in the same transaction. Any other writer keeps the volume format 1.
+3. vold `Mount.SetFormat` moves the mount at its next commit boundary (no commit in flight, no epoch
+   waiting): the next commit writes recipes. What it committed between step 1 and the move is whole
+   blocks, which a format 2 volume reads.
+4. Finish: the head is converted again (`finish`, `skipStored`): the whole blocks get recipes; a recipe
+   the moved mount stored is left as it is and verified.
+
+```
+bun scripts/vol-convert-live.ts --org <id>[,<id>]                                  # list: live / wait / owed
+bun scripts/vol-convert-live.ts --org <id> --volume <id>[,<id>] --execute [--host <id>]
+```
+
+`owed` rows are flipped volumes with a writer not moved at its current generation or no verified finish
+(derived from `host_commands`); `--execute` resumes them. Hosts must report `volConvertV` 2 first.
