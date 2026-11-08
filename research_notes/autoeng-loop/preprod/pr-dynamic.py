@@ -367,10 +367,17 @@ def one_pass(only=None):
         pr, sha = p["number"], p["headRefOid"]
         if only is None and not needs_run(sha):
             continue
-        if only is None and gate_pending():
+        # A head whose evidence names no dynamic test fails without touching the lane, so it never waits
+        # behind a release gate or another holder: #3084's e9efb6334 sat with no status (only a red gate
+        # with no reason) for a whole gate run on 2026-11-08.
+        try:
+            needs_lane = bool(named_checks(pr, sha)[0])
+        except Exception:
+            needs_lane = True   # unreadable: run_pr reads it again and reports what failed
+        if needs_lane and only is None and gate_pending():
             log(f"#{pr} waits: the release gate has a staging SHA to gate first")
             return
-        owner = lane_owner()
+        owner = lane_owner() if needs_lane else ""
         if owner:
             log(f"#{pr} waits: lane held ({owner[:80]})")
             return
@@ -382,7 +389,8 @@ def one_pass(only=None):
             continue
         rerun_gate(pr, sha)
         refresh_report(pr, result)
-        return  # one PR per pass: let the release gate in between
+        if needs_lane:
+            return  # one lane run per pass: let the release gate in between
 
 
 def main():

@@ -110,6 +110,45 @@ class ResultFile(unittest.TestCase):
             prd.STATE = old
 
 
+class OnePass(unittest.TestCase):
+    """Which head the loop serves, and when it waits for the lane."""
+
+    def setUp(self):
+        self.saved = {k: getattr(prd, k) for k in ("candidates", "needs_run", "named_checks", "gate_pending",
+                                                    "lane_owner", "run_pr", "rerun_gate", "refresh_report", "log")}
+        self.ran, self.lane_asked = [], []
+        prd.candidates = lambda only=None: [pr(number=1, headRefOid="a" * 40), pr(number=2, headRefOid="b" * 40)]
+        prd.needs_run = lambda sha: True
+        prd.gate_pending = lambda: True          # a release gate is running
+        prd.lane_owner = lambda: self.lane_asked.append(1) or "preprod-gate"
+        prd.run_pr = lambda p: self.ran.append(p["number"]) or {"pr": p["number"], "sha": p["headRefOid"], "verdict": "failure"}
+        prd.rerun_gate = lambda pr_, sha: None
+        prd.refresh_report = lambda pr_, r: None
+        prd.log = lambda *a: None
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(prd, k, v)
+
+    def test_a_head_with_no_dynamic_test_fails_now_even_while_the_lane_is_busy(self):
+        prd.named_checks = lambda n, sha: ([], None)
+        prd.one_pass()
+        self.assertEqual(self.ran, [1, 2])       # both answered, neither waited for the gate
+        self.assertEqual(self.lane_asked, [])
+
+    def test_a_head_with_a_dynamic_test_waits_for_the_release_gate(self):
+        prd.named_checks = lambda n, sha: ([CHECK], "evidence/x.json")
+        prd.one_pass()
+        self.assertEqual(self.ran, [])
+
+    def test_an_unreadable_head_is_treated_as_needing_the_lane(self):
+        def boom(n, sha):
+            raise RuntimeError("fetch failed")
+        prd.named_checks = boom
+        prd.one_pass()
+        self.assertEqual(self.ran, [])           # waits; run_pr reports the fetch failure once the lane is free
+
+
 class NothingRunsAsRoot(unittest.TestCase):
     """A PR head is unmerged code. Its steps run as giga-pr inside lane-roll's RUN_AS hold, with the lane
     keys giga-pr holds; root's keys (beside /etc/giga's prod and staging keys) never appear."""
