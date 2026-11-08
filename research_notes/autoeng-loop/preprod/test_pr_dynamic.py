@@ -93,5 +93,22 @@ class Summarize(unittest.TestCase):
         self.assertTrue(desc.startswith("✅"))
 
 
+class ResultFile(unittest.TestCase):
+    def test_a_head_with_no_named_check_still_gets_a_result_file(self):
+        # #3084's force-pushed head had no evidence: the status was posted, then the report refresh read a
+        # result file nobody wrote (FileNotFoundError).
+        import tempfile, json as _json
+        old = prd.STATE
+        prd.STATE = tempfile.mkdtemp()
+        try:
+            r = {"pr": 3084, "sha": "ed947da0279350b041c97b3746a0b5280733127c", "verdict": "failure",
+                 "reason": "no dynamic test", "checks": {}}
+            p = prd.result_path(3084, r)
+            self.assertTrue(p.endswith("3084-ed947da02793.json"))
+            self.assertEqual(_json.load(open(p))["verdict"], "failure")
+        finally:
+            prd.STATE = old
+
+
 if __name__ == "__main__":
     unittest.main()

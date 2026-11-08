@@ -315,8 +315,18 @@ def rerun_gate(pr, sha):
         log(f"#{pr}: re-ran gate (run {newest['id']}): {'ok' if r.returncode == 0 else r.stderr.strip()[:160]}")
 
 
-def refresh_report(pr, result):
+def result_path(pr, result):
+    """Where a head's result lives; written on every path (a head with no named check included), so the
+    report's --pr-dynamic always has a file to read."""
+    os.makedirs(STATE, exist_ok=True)
     path = os.path.join(STATE, f"{pr}-{result['sha'][:12]}.json")
+    with open(path, "w") as f:
+        json.dump(result, f, indent=1)
+    return path
+
+
+def refresh_report(pr, result):
+    path = result_path(pr, result)
     run(["git", "-C", REPORT_TREE, "fetch", "-q", "gh", "main"])
     run(["git", "-C", REPORT_TREE, "checkout", "-q", "--detach", "gh/main"])
     r = run(["python3", os.path.join(REPORT_TREE, "evidence", "pr_report.py"), "--repo", GH_REPO, "--pr", str(pr),
