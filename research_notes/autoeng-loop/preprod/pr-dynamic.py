@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""pr-dynamic.py: a feature PR's dynamic tests run on the load lane, on the PR's own head, before merge.
+
+The release gate (preprod-gate.sh) runs every feature's dynamic test, but after merge: a feature that
+fails there has already landed on main. This runs it before. For each open, non-draft, same-repository
+PR labelled `feature` and `ready-for-test` whose head has no settled `Benchmaxxer / dynamic` status:
+
+  1. read the giga checks its evidence names (evidence/<pr>-*.json at the head; none -> failure)
+  2. wait for the lane: a pending release gate goes first (staging is shipped work), then any holder
+  3. roll the lane to the head (lane-roll.sh <sha> --proof: the light correctness suite and the CH
+     resume round under the roll's own lane lock), then, inside the same hold, run the named checks at
+     prod's database round trip (the gate's 7 ms netem on the lane CP's loopback, 14 ms RTT)
+  4. post `Benchmaxxer / dynamic` on the head: success only when the roll, its proof and every named
+     check passed; the description names each check and what it measured
+  5. re-run the PR's `gate` job (tests.yml), whose verdict requires that status for a feature PR, and
+     refresh the PR report with the result (pr_report.py --pr-dynamic)
+
+A new push is a new head: it runs again. One PR at a time; the lane is shared with the release gate.
+
+  python3 pr-dynamic.py            # loop (the watcher)
+  python3 pr-dynamic.py --once     # one pass
+  python3 pr-dynamic.py --pr 3084  # that PR now, whatever its status
+"""
+import argparse, calendar, json, os, re, shlex, subprocess, sys, time
+
+GH_REPO = "kortix-ai/platinum"
+CONTEXT = "Benchmaxxer / dynamic"
+HERE = os.path.dirname(os.path.abspath(__file__))
+AUTO = os.path.dirname(HERE)
+REPO = subprocess.run(["git", "-C", HERE, "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+MAIN = os.environ.get("PT_MAIN_REPO", "/Users/vukasinkubet/dev/platinum-dev")
+REPORT_TREE = os.path.join(MAIN, ".worktrees", "report-gate")
+STATE = os.environ.get("PT_PR_DYNAMIC_DIR", "/Users/vukasinkubet/.claude/jobs/5c9c16f5/tmp/pr-dynamic")
+GATED = os.environ.get("PT_STAGING_GATED", "/Users/vukasinkubet/.claude/jobs/5c9c16f5/tmp/staging-gated.txt")
+BENCH = ["ssh", "-i", os.path.expanduser("~/.ssh/pt_bench_ed25519"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "root@78.232.61.137"]
+GIGA_ID = re.compile(r"verify/giga/checks_[\w-]+\.py::([\w.:-]+)")
+HEX = re.compile(r"[0-9a-f]{40}")
+PENDING_STALE_S = 3 * 3600
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S", time.gmtime()), *a, flush=True)
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def gh_json(*args):
+    r = run(["gh", *args])
+    if r.returncode != 0:
+        raise RuntimeError(f"gh {' '.join(args[:3])}: {r.stderr.strip()[:200]}")
+    return json.loads(r.stdout or "null")
+
+
+def bench(script, stdin=None, timeout=None):
+    return subprocess.run(BENCH + [script], input=stdin, capture_output=True, text=True, timeout=timeout)
+
+
+def status_of(sha):
+    """The newest `Benchmaxxer / dynamic` status on this commit: (state, description, created_at) or None."""
+    rows = gh_json("api", f"repos/{GH_REPO}/commits/{sha}/statuses?per_page=100")
+    mine = [r for r in rows or [] if r.get("context") == CONTEXT]
+    if not mine:
+        return None
+    r = max(mine, key=lambda r: r.get("created_at") or "")
+    return r.get("state"), r.get("description") or "", r.get("created_at") or ""
+
+
+def post_status(sha, state, description, url=""):
+    args = ["api", f"repos/{GH_REPO}/statuses/{sha}", "-f", f"state={state}", "-f", f"context={CONTEXT}",
+            "-f", f"description={description[:139]}"]
+    if url:
+        args += ["-f", f"target_url={url}"]
+    for _ in range(5):
+        if run(["gh", *args]).returncode == 0:
+            log(f"status {CONTEXT}={state} on {sha[:9]}: {description[:100]}")
+            return True
+        time.sleep(15)
+    log(f"STATUS NOT POSTED on {sha[:9]} ({state})")
+    return False
+
+
+def candidates(only=None):
+    prs = gh_json("pr", "list", "-R", GH_REPO, "--state", "open", "--label", "feature", "--limit", "50",
+                  "--json", "number,title,headRefOid,isDraft,labels,headRepositoryOwner,url")
+    out = []
+    for p in prs or []:
+        labels = {l["name"] for l in p.get("labels") or []}
+        if only is not None:
+            if p["number"] == only:
+                out.append(p)
+            continue
+        if p.get("isDraft") or "ready-for-test" not in labels:
+            continue
+        if (p.get("headRepositoryOwner") or {}).get("login") != GH_REPO.split("/")[0]:
+            continue  # a fork's code never runs here
+        out.append(p)
+    return out
+
+
+def needs_run(sha):
+    st = status_of(sha)
+    if st is None:
+        return True
+    state, _, at = st
+    if state in ("success", "failure", "error"):
+        return False
+    # pending: ours died mid-run (the watcher restarts) once it is old enough
+    try:
+        age = time.time() - calendar.timegm(time.strptime(at, "%Y-%m-%dT%H:%M:%SZ"))  # GitHub times are UTC
+    except ValueError:
+        age = PENDING_STALE_S + 1
+    return age > PENDING_STALE_S
+
+
+def gate_pending():
+    """True while the release gate has work: a running preprod-gate.sh, or a staging SHA it has not gated."""
+    if run(["pgrep", "-f", "[p]reprod-gate.sh"]).returncode == 0:
+        return True
+    try:
+        import urllib.request
+        with urllib.request.urlopen("https://api-staging.platinum.dev/", timeout=10) as r:
+            st = json.load(r).get("sourceVersion", "").replace("git:", "")
+        gated = open(GATED).read()
+    except Exception:
+        return False
+    return bool(st) and not any(line.startswith(st) for line in gated.splitlines())
+
+
+def lane_owner():
+    r = bench("cat /run/giga-lane.owner 2>/dev/null || true", timeout=30)
+    return r.stdout.strip()
+
+
+def named_checks(pr, sha):
+    """The giga checks the PR's evidence names at its head: ([check ids], evidence file or None)."""
+    run(["git", "-C", REPO, "fetch", "-q", "gh", f"pull/{pr}/head"])
+    if run(["git", "-C", REPO, "cat-file", "-e", f"{sha}^{{commit}}"]).returncode != 0:
+        raise RuntimeError(f"head {sha[:9]} of #{pr} is not fetchable")
+    files = run(["git", "-C", REPO, "ls-tree", "--name-only", sha, "evidence/"]).stdout.split()
+    ev = [f for f in files if os.path.basename(f).startswith(f"{pr}-") and f.endswith(".json")]
+    ids = []
+    for f in ev:
+        try:
+            doc = json.loads(run(["git", "-C", REPO, "show", f"{sha}:{f}"]).stdout)
+        except ValueError:
+            continue
+        for t in doc.get("tests") or []:
+            m = GIGA_ID.search(str(t.get("id", ""))) if isinstance(t, dict) and t.get("kind") == "giga" else None
+            if m and m.group(1) not in ids:
+                ids.append(m.group(1))
+    return ids, (ev[0] if ev else None)
+
+
+def stage_giga(sha):
+    """The PR head's verify/giga (and packages/sdk-py) on the bench, as the release gate stages it."""
+    rev = run(["git", "-C", REPO, "rev-parse", "--short=12", sha]).stdout.strip()
+    if not re.fullmatch(r"[0-9a-f]{12}", rev):
+        raise RuntimeError(f"bad revision {rev!r}")
+    root = f"/var/lib/giga/preprod/tree/{rev}"
+    g = f"{root}/verify/giga"
+    paths = ["verify/giga", "verify/compat"]
+    if run(["git", "-C", REPO, "cat-file", "-e", f"{sha}:packages/sdk-py"]).returncode == 0:
+        paths.append("packages/sdk-py")
+    tar = subprocess.run(["git", "-C", REPO, "archive", "--format=tar", sha, *paths], capture_output=True).stdout
+    script = f"""set -e; T={root}; G={g}
+if [ ! -f $G/giga.py ]; then rm -rf $T.stage && mkdir -p $T.stage && tar -x -C $T.stage
+  rm -rf $T && mkdir -p $T/verify && mv $T.stage/verify/giga $G && mv $T.stage/verify/compat $G/compat
+  [ ! -d $T.stage/packages ] || mv $T.stage/packages $T/packages
+  [ ! -d $T/packages/sdk-py ] || python3 -I -c 'import httpx' 2>/dev/null || apt-get install -y -qq python3-httpx >/dev/null 2>&1 || true
+  rm -rf $T.stage; else cat > /dev/null; fi
+cp -p /opt/giga/targets.json $G/targets.json"""
+    r = subprocess.run(BENCH + [script], input=tar, capture_output=True, timeout=300)
+    if r.returncode != 0:
+        raise RuntimeError(f"staging giga failed: {r.stderr.decode()[-300:]}")
+    return rev, g
+
+
+def write_steps(rundir, gdir, checks):
+    """The steps lane-roll.sh runs inside its own lane hold: the named checks, at prod's DB round trip."""
+    lane_cp = ("ssh -i /root/.ssh/lane_cp_ed25519 -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 "
+               "root@78.232.61.154")
+    lines = ["#!/bin/bash", "set -u", f'LANE_CP="{lane_cp}"',
+             "trap '$LANE_CP \"tc qdisc del dev lo root\" 2>/dev/null' EXIT",
+             '$LANE_CP "tc qdisc del dev lo root 2>/dev/null; tc qdisc add dev lo root handle 1: prio && '
+             'tc qdisc add dev lo parent 1:3 handle 30: netem delay 7.0ms && tc filter add dev lo protocol ip parent 1:0 '
+             'prio 3 u32 match ip dport 5432 0xffff flowid 1:3 && tc filter add dev lo protocol ip parent 1:0 prio 3 u32 '
+             'match ip sport 5432 0xffff flowid 1:3" || echo "db delay NOT applied"',
+             f"cd {gdir}",
+             f"rm -f {rundir}/named.jsonl {rundir}/named.log"]
+    for c in checks:
+        lines.append(f"echo \"[$(date -u +%T)] dynamic test {c}\"")
+        lines.append(f"python3 giga.py run --target lane --check {shlex.quote(c)} --parallel 1 --out {rundir}/named.jsonl "
+                     f"--label pr-dynamic >> {rundir}/named.log 2>&1 || true")
+    lines.append(f"grep -E '^(PASS|FAIL|ERROR|SKIP) ' {rundir}/named.log | cut -c1-200")
+    script = "\n".join(lines) + "\n"
+    r = bench(f"mkdir -p {rundir} && cat > {rundir}/steps.sh && chmod +x {rundir}/steps.sh", stdin=script, timeout=60)
+    if r.returncode != 0:
+        raise RuntimeError(f"writing steps failed: {r.stderr[-200:]}")
+    return f"{rundir}/steps.sh"
+
+
+def measured(row):
+    nums = []
+    for k, v in (row.get("timings") or {}).items():
+        if isinstance(v, list) and v and all(isinstance(x, (int, float)) for x in v):
+            nums.append(f"{k} {round(sorted(v)[len(v) // 2])}")
+    for k, v in (row.get("metrics") or {}).items():
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            nums.append(f"{k} {round(v, 1) if isinstance(v, float) else v}")
+    return " ".join(nums[:2])
+
+
+def run_pr(p):
+    pr, sha = p["number"], p["headRefOid"]
+    if not HEX.fullmatch(sha):
+        raise RuntimeError(f"bad head {sha!r}")
+    checks, ev = named_checks(pr, sha)
+    if not checks:
+        why = f"no dynamic test: {ev or f'evidence/{pr}-*.json'} names no verify/giga check"
+        post_status(sha, "failure", why)
+        return {"pr": pr, "sha": sha, "verdict": "failure", "reason": why, "checks": {}}
+    post_status(sha, "pending", f"rolling the lane to {sha[:9]}, then {', '.join(checks)}"[:139])
+    rev, gdir = stage_giga(sha)
+    rundir = f"/var/lib/giga/preprod/pr-{pr}-{rev}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+    steps = write_steps(rundir, gdir, checks)
+    os.makedirs(STATE, exist_ok=True)
+    logf = os.path.join(STATE, f"{pr}-{rev}.roll.log")
+    env = dict(os.environ, GIGA_DIR=gdir, LANE_STEPS=steps)
+    log(f"#{pr} {sha[:9]}: lane-roll --proof, then {checks} ({logf})")
+    with open(logf, "w") as out:
+        rc = subprocess.run([os.path.join(AUTO, "lane-roll.sh"), sha, "--proof"], cwd=REPO, env=env,
+                            stdout=out, stderr=subprocess.STDOUT).returncode
+    text = open(logf, errors="replace").read()
+    # lane-roll's verdict line: "PASS roll git:<sha12>; giga: N pass, M fail, E error, S skip; ch_round: PASS",
+    # "FAIL proof git:<sha12>; giga exit X; ch_round exit Y" (the steps then never run), or "FAIL: <why>".
+    verdicts = [l.strip() for l in text.splitlines() if re.search(r"\b(PASS roll git:|FAIL proof git:|FAIL: |FAIL exit )", l)]
+    roll = verdicts[-1] if verdicts else ""
+    rows = {}
+    got = bench(f"cat {rundir}/named.jsonl 2>/dev/null || true", timeout=60).stdout
+    for line in got.splitlines():
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(r, dict) and r.get("check") in checks:
+            rows[r["check"]] = {"status": r.get("status"), "detail": str(r.get("detail") or "")[:240],
+                                "timings": r.get("timings") or {}, "metrics": r.get("metrics") or {},
+                                "wall_ms": r.get("wall_ms")}
+    proof = re.search(r"giga: (\d+) pass, (\d+) fail, (\d+) error", roll)
+    proof_ok = bool(proof) and proof.group(2) == "0" and proof.group(3) == "0"
+    roll_ok = rc == 0 and "PASS roll" in roll
+    named_ok = all((rows.get(c) or {}).get("status") == "pass" for c in checks)
+    ok = roll_ok and proof_ok and named_ok
+    parts = []
+    for c in checks:
+        st = (rows.get(c) or {}).get("status") or "not run"
+        m = measured(rows.get(c) or {})
+        parts.append(f"{c.rsplit('.', 1)[-1]} {st.upper()}" + (f" ({m})" if m and st == "pass" else ""))
+    head = "✅" if ok else "❌"
+    why = ("" if roll_ok and proof_ok else
+           "light suite failed, dynamic tests not run · " if "FAIL proof" in roll else
+           f"lane roll failed ({roll.split('FAIL', 1)[-1].strip()[:50] or 'no verdict'}) · " if not roll_ok else
+           "light suite failed · ")
+    proof_s = f"light {proof.group(1)}/{int(proof.group(1)) + int(proof.group(2)) + int(proof.group(3))}" if proof else "no proof"
+    desc = f"{head} {why}{'; '.join(parts)} · {proof_s} · lane {sha[:9]}"
+    result = {"pr": pr, "sha": sha, "verdict": "success" if ok else "failure", "checks": rows, "named": checks,
+              "roll": roll[:240], "proof": proof_s, "rundir": rundir, "log": logf, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    with open(os.path.join(STATE, f"{pr}-{rev}.json"), "w") as f:
+        json.dump(result, f, indent=1)
+    post_status(sha, "success" if ok else "failure", desc)
+    return result
+
+
+def rerun_gate(pr, sha):
+    """Re-run the PR head's tests.yml `gate` job so the merge verdict sees the new status."""
+    runs = gh_json("api", f"repos/{GH_REPO}/actions/runs?head_sha={sha}&event=pull_request&per_page=20").get("workflow_runs") or []
+    runs = [r for r in runs if str(r.get("path") or "").endswith("/tests.yml") and r.get("status") == "completed"]
+    if not runs:
+        log(f"#{pr}: no completed tests.yml run on {sha[:9]} yet; its gate will read the status when it runs")
+        return
+    newest = max(runs, key=lambda r: r.get("created_at") or "")
+    jobs = gh_json("api", f"repos/{GH_REPO}/actions/runs/{newest['id']}/jobs?per_page=100").get("jobs") or []
+    gate = next((j for j in jobs if j.get("name") == "gate"), None)
+    if gate:
+        r = run(["gh", "run", "rerun", str(newest["id"]), "-R", GH_REPO, "--job", str(gate["id"])])
+        log(f"#{pr}: re-ran gate (run {newest['id']}): {'ok' if r.returncode == 0 else r.stderr.strip()[:160]}")
+
+
+def refresh_report(pr, result):
+    path = os.path.join(STATE, f"{pr}-{result['sha'][:12]}.json")
+    run(["git", "-C", REPORT_TREE, "fetch", "-q", "gh", "main"])
+    run(["git", "-C", REPORT_TREE, "checkout", "-q", "--detach", "gh/main"])
+    r = run(["python3", os.path.join(REPORT_TREE, "evidence", "pr_report.py"), "--repo", GH_REPO, "--pr", str(pr),
+             "--pr-dynamic", path, "--post"], cwd=os.path.join(REPORT_TREE, "evidence"))
+    log(f"#{pr}: report {(r.stdout.strip() or r.stderr.strip())[-160:]}")
+
+
+def one_pass(only=None):
+    for p in candidates(only):
+        pr, sha = p["number"], p["headRefOid"]
+        if only is None and not needs_run(sha):
+            continue
+        if only is None and gate_pending():
+            log(f"#{pr} waits: the release gate has a staging SHA to gate first")
+            return
+        owner = lane_owner()
+        if owner:
+            log(f"#{pr} waits: lane held ({owner[:80]})")
+            return
+        try:
+            result = run_pr(p)
+        except Exception as e:  # never leave a pending status behind a crash
+            log(f"#{pr} ERROR {e}")
+            post_status(sha, "error", f"runner error: {str(e)[:110]}")
+            continue
+        rerun_gate(pr, sha)
+        refresh_report(pr, result)
+        return  # one PR per pass: let the release gate in between
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--pr", type=int)
+    a = ap.parse_args()
+    if a.pr:
+        one_pass(a.pr)
+        return
+    while True:
+        try:
+            one_pass()
+        except Exception as e:
+            log(f"pass failed: {e}")
+        if a.once:
+            return
+        time.sleep(120)
+
+
+if __name__ == "__main__":
+    main()
