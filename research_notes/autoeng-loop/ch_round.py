@@ -48,6 +48,11 @@ def use_lane():
     DB_CMD = "/root/lane-roll-q.sh"  # installed by lane-roll.sh: SQL on stdin, the DB URL never in argv
     KEY_FILE, ADMIN_FILE = "/etc/giga/lane-user.key", "/etc/giga/lane-admin.token"
     LOCAL_KEYS = True
+    k = os.environ.get("PT_LANE_KEYS")
+    if k and k != "/root/.ssh":   # an unprivileged runner's lane-only copies (lane-roll.sh RUN_AS)
+        DEV_CP[2] = f"{k}/lane_cp_ed25519"
+        HOST_KEY = f"{k}/lane_hosts_ed25519"
+        KEY_FILE, ADMIN_FILE = f"{k}/lane-user.key", f"{k}/lane-admin.token"
 
 
 VMS = "/var/platinum/data/vms"

@@ -34,6 +34,16 @@
 # one scp and one read-only query). The lane keys never leave the bench CP. No secret is printed or
 # put in argv: the DB URL becomes PG* env vars, the admin token reaches curl on stdin.
 #
+# A PR head (pr-dynamic.py) is code nobody has merged, so two knobs keep it away from secrets:
+#   BUILD_WITH=<file>  the host binaries are built by this trusted copy of infra/build-host-binaries.sh
+#                      (main's), not by the head's own script, which would run on this laptop beside
+#                      the prod SSH key and the gh login. The tree is a git archive, not a worktree, so
+#                      no hook the head ships (core.hooksPath is the tracked .githooks) runs either.
+#   RUN_AS=giga-pr     the bench side (remote.sh, which runs the head's infra/deploy-ch.sh and
+#                      deploy-hosts.sh) runs as that unprivileged user with its lane-only keys from
+#                      /etc/giga-pr, never as root beside /etc/giga's prod and staging keys. Its work dir
+#                      is /var/lib/giga-pr-roll/<sha12> (a root-owned parent it cannot write).
+#
 # LEDGER_SEED=<file> adopts a CP whose dated SQL was applied without a ledger: the file ("<sha256> <name>"
 # lines) becomes /etc/platinum/lane-hand-migrations.ledger, only if the CP has no ledger yet.
 #
@@ -81,6 +91,10 @@ case "$LANE_STEPS" in *[!A-Za-z0-9/._-]*) echo "LANE_STEPS: letters, digits and 
 case "$GIGA_DIR" in /*) ;; *) echo "GIGA_DIR must be an absolute path on the bench CP" >&2; exit 2 ;; esac
 case "$GIGA_DIR" in *[!A-Za-z0-9/._-]*) echo "GIGA_DIR: letters, digits and / . _ - only" >&2; exit 2 ;; esac
 PROD_REMOTE=${PROD_REMOTE:-gh}
+BUILD_WITH=${BUILD_WITH:-}
+RUN_AS=${RUN_AS:-}
+case "$RUN_AS" in ''|giga-pr) ;; *) echo "RUN_AS: only giga-pr (the bench user with lane-only keys)" >&2; exit 2 ;; esac
+[ -z "$BUILD_WITH" ] || [ -s "$BUILD_WITH" ] || { echo "BUILD_WITH=$BUILD_WITH is not a file" >&2; exit 2; }
 
 log() { printf '\033[36m▶ %s\033[0m\n' "$*"; }
 die() { printf '\033[31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
@@ -97,15 +111,19 @@ log "lane roll to git:$SHA12 ($(git -C "$REPO" log -1 --format=%s "$SHA" | cut -
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/lane-roll.XXXXXX")
 cleanup() {
-  git -C "$REPO" worktree remove --force "$WORK/tree" >/dev/null 2>&1 || true
   [ "$PREPARE" = 1 ] || rm -rf "$WORK"
 }
 trap cleanup EXIT
 B="$WORK/bundle"; mkdir -p "$B/dist"
 
-# 1. host binaries at exactly <sha>
-git -C "$REPO" worktree add --detach "$WORK/tree" "$SHA" >/dev/null 2>&1
-( cd "$WORK/tree" && bash infra/build-host-binaries.sh ) | tail -1
+# 1. host binaries at exactly <sha>. A git archive, not a worktree: a checkout runs the tree's own hooks.
+mkdir -p "$WORK/tree"
+git -C "$REPO" archive --format=tar "$SHA" -- . ':(exclude)research_notes' | tar -x -C "$WORK/tree"
+if [ -n "$BUILD_WITH" ]; then
+  cp "$BUILD_WITH" "$WORK/tree/infra/build-host-binaries.sh"
+  log "build script: $BUILD_WITH (trusted), not the head's own"
+fi
+( cd "$WORK/tree" && VERSION=git:$SHA12 bash infra/build-host-binaries.sh ) | tail -1
 for bin in host-agent cache-agent invm-agent pt-ka pt-volfs; do
   [ -s "$WORK/tree/dist/$bin" ] || die "build left no dist/$bin"
   cp "$WORK/tree/dist/$bin" "$B/dist/$bin"
@@ -179,8 +197,10 @@ set -euo pipefail
 # host-agent stamp (git:<sha12>) equals SOURCE_VERSION, and the PR benchmark accepts it (#2054).
 SHA=$1; PROOF=${2:-0}; GIGA=${3:-/opt/giga}; STEPS=${4:-}; SHA12=${SHA:0:12}; WANT=git:$SHA12; CP_WANT=$WANT
 D=$(cd "$(dirname "$0")" && pwd)
-LANE_CP=root@78.232.61.154; CP_KEY=/root/.ssh/lane_cp_ed25519; CP_URL=http://78.232.61.154:3000
-LANE_HOSTS=(62.210.216.178 62.210.216.164); HOST_KEY=/root/.ssh/lane_hosts_ed25519
+LANE_CP=root@78.232.61.154; CP_URL=http://78.232.61.154:3000; LANE_HOSTS=(62.210.216.178 62.210.216.164)
+# RUN_AS (lane-roll.sh): an unprivileged user's lane-only key copies, and its own output dir.
+K=${PT_LANE_KEYS:-/root/.ssh}; CP_KEY=$K/lane_cp_ed25519; HOST_KEY=$K/lane_hosts_ed25519
+GOUT=${PT_GIGA_OUT:-/var/lib/giga}
 SSHO=(-o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=40)
 log() { printf '[%s] %s\n' "$(date -u +%T)" "$*"; }
 die() { log "FAIL: $*"; echo "FAIL $*" > "$D/status"; exit 1; }
@@ -188,7 +208,7 @@ trap 'rc=$?; if [ $rc -ne 0 ] && ! grep -q . "$D/status" 2>/dev/null; then echo 
 : > "$D/status"
 cpsh() { ssh -i "$CP_KEY" "${SSHO[@]}" "$LANE_CP" "$@"; }
 cpq() { cpsh /root/lane-roll-q.sh; }   # SQL on stdin → rows 'a|b|c' (lane CP DB)
-log "lane roll to $WANT; lock: $(cat /run/giga-lane.owner 2>/dev/null)"
+log "lane roll to $WANT as $(id -un); lock: $(cat /run/giga-lane.owner 2>/dev/null)"
 
 zstd -dqf "$D/tree.tar.zst" -o "$D/tree.tar" && rm -f "$D/tree.tar.zst"
 T=$D/tree; rm -rf "$T"; mkdir -p "$T/dist"; tar -xf "$D/tree.tar" -C "$T"
@@ -392,7 +412,7 @@ if [ "$PROOF" = 1 ]; then
   log "proof: giga correctness (light, --parallel 2) from $GIGA"
   gr=0
   ( cd "$GIGA" && python3 giga.py run --target lane --only correctness --cost light --parallel 2 \
-      --out "/var/lib/giga/lane-roll-$SHA12.jsonl" --label "lane-roll-$SHA12" ) > "$D/giga.log" 2>&1 || gr=$?
+      --out "$GOUT/lane-roll-$SHA12.jsonl" --label "lane-roll-$SHA12" ) > "$D/giga.log" 2>&1 || gr=$?
   grep -E '^(FAIL|ERROR)' "$D/giga.log" | cut -c1-220 | sed 's/^/    /' || true
   gsum=$(grep -E ' run [0-9T]+-[0-9a-f]+ .*pass' "$D/giga.log" | tail -1 || true)
   log "proof: $gsum"
@@ -422,16 +442,26 @@ if [ "$PREPARE" = 1 ]; then
   log "prepared (lane untouched): $B"; ls -l "$B" "$B/dist"; exit 0
 fi
 
-R=/root/lane-roll/$SHA12
+R=/root/lane-roll/$SHA12; RUNNER="/bin/bash $R/remote.sh"
+if [ -n "$RUN_AS" ]; then
+  P=/var/lib/$RUN_AS-roll; R=$P/$SHA12
+  RUNNER="/usr/sbin/runuser -u $RUN_AS -- /usr/bin/env HOME=/var/lib/$RUN_AS PT_LANE_KEYS=/etc/$RUN_AS PT_GIGA_OUT=$R /bin/bash $R/remote.sh"
+fi
 bench "systemctl is-active --quiet lane-roll-$SHA12" && die "lane-roll-$SHA12 is already running on the bench CP"
-bench "rm -rf $R && mkdir -p $R/dist"
+if [ -n "$RUN_AS" ]; then
+  # Nothing the last head left running as $RUN_AS outlives it; root builds the dir, then hands it over.
+  bench "pkill -KILL -u $RUN_AS || true; install -d -m 750 -o root -g $RUN_AS $P && rm -rf $R && install -d -m 700 $R $R/dist"
+else
+  bench "rm -rf $R && mkdir -p $R/dist"
+fi
 scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$B/tree.tar.zst" "$B/remote.sh" "$B/ch_round.py" "$B/cloud-hypervisor" \
   "$B/ch.sha256" "$B/prod-config.tsv" "$B/ledger.seed" "$B/boot.env" "$B/vmlinux" "$BENCH:$R/"
 scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$B"/dist/* "$BENCH:$R/dist/"
+[ -z "$RUN_AS" ] || bench "chown -R $RUN_AS:$RUN_AS $R"
 log "bundle on $BENCH:$R; waiting for the lane lock (up to ${LOCK_WAIT}s), then rolling"
 bench "systemd-run --quiet --collect --unit lane-roll-$SHA12 -p WorkingDirectory=$R \
   -p StandardOutput=append:$R/roll.log -p StandardError=append:$R/roll.log \
-  /usr/local/bin/lane-run lane-roll-$SHA12 --wait $LOCK_WAIT -- /bin/bash $R/remote.sh $SHA $PROOF $GIGA_DIR $LANE_STEPS"
+  /usr/local/bin/lane-run lane-roll-$SHA12 --wait $LOCK_WAIT -- $RUNNER $SHA $PROOF $GIGA_DIR $LANE_STEPS"
 # Follow until the unit is over: systemd says inactive or failed. The follow is one ssh session
 # held for the whole roll (20-40 min with LANE_STEPS), and a session that dropped used to end
 # it there: 2026-11-04 the f3c9846a0 gate's follow ended at 23:34:55, the gate copied

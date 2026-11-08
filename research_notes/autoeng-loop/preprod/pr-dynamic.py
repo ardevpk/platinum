@@ -155,13 +155,19 @@ def named_checks(pr, sha):
     return ids, (ev[0] if ev else None)
 
 
-# Where each giga tree runs. The light proof runs MAIN's giga, as root, from the release gate's tree
-# store: trusted, reviewed code. The PR head's own giga is unmerged code: it is staged under the giga-pr
-# user, whose targets.json names the lane alone and whose keys are copies of the lane's (prod, staging
-# and dev keys under /etc/giga, root's SSH keys and the loadlab tokens are unreadable to it). The lane
-# itself runs the PR's code during the run, so lane credentials give a PR nothing it does not have.
+# Where a head's code runs, and as whom. A PR head is code nobody has merged, so none of it runs as root
+# or beside a secret that outlives the lane:
+#   - this machine (prod SSH key, gh login): lane-roll builds the head's host binaries inside docker with
+#     main's build script (BUILD_WITH), from a git archive (a worktree checkout would run the head's own
+#     .githooks); the head's files are only read here (its evidence JSON)
+#   - the bench CP (/etc/giga: prod, staging, dev keys; root's SSH keys; loadlab tokens): everything of a
+#     run is the giga-pr user's (RUN_AS): lane-roll's remote.sh, which runs the head's infra/deploy-*.sh,
+#     the light proof (main's giga), and the head's named checks. giga-pr holds copies of the lane's keys
+#     alone (/etc/giga-pr) and a lane-only targets.json. Each run stages fresh under its own dir, and no
+#     giga-pr process outlives a run (pkill before and after).
+#   - the lane (CP and two hosts) runs the head's code as root: that is the test. Its credentials are
+#     the lane's own.
 TRUSTED_TREES = "/var/lib/giga/preprod/tree"
-PR_TREES = "/var/lib/giga-pr/tree"
 PR_RUNS = "/var/lib/giga-pr/runs"
 
 
@@ -191,9 +197,10 @@ if [ ! -f $G/giga.py ]; then rm -rf $T.stage && mkdir -p $T.stage && tar -x -C $
     return rev, g
 
 
-def write_steps(rundir, gdir, checks, outdir):
-    """The steps lane-roll.sh runs inside its own lane hold: the named checks, at prod's DB round trip."""
-    lane_cp = ("ssh -i /root/.ssh/lane_cp_ed25519 -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 "
+def steps_script(gdir, checks, outdir):
+    """The steps lane-roll.sh runs inside its own lane hold, as giga-pr (RUN_AS): the named checks, at
+    prod's DB round trip. Nothing here is root's: the lane CP key is giga-pr's lane-only copy."""
+    lane_cp = ("ssh -i /etc/giga-pr/lane_cp_ed25519 -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 "
                "root@78.232.61.154")
     lines = ["#!/bin/bash", "set -u", f'LANE_CP="{lane_cp}"',
              "trap '$LANE_CP \"tc qdisc del dev lo root\" 2>/dev/null' EXIT",
@@ -201,18 +208,34 @@ def write_steps(rundir, gdir, checks, outdir):
              'tc qdisc add dev lo parent 1:3 handle 30: netem delay 7.0ms && tc filter add dev lo protocol ip parent 1:0 '
              'prio 3 u32 match ip dport 5432 0xffff flowid 1:3 && tc filter add dev lo protocol ip parent 1:0 prio 3 u32 '
              'match ip sport 5432 0xffff flowid 1:3" || echo "db delay NOT applied"',
-             f"install -d -m 700 -o giga-pr -g giga-pr {outdir}",
              f"cd {gdir}"]
     for c in checks:
-        lines.append(f"echo \"[$(date -u +%T)] dynamic test {c} (as giga-pr)\"")
-        lines.append(f"runuser -u giga-pr -- env HOME=/var/lib/giga-pr python3 -I giga.py run --target lane --check {shlex.quote(c)} "
+        lines.append(f"echo \"[$(date -u +%T)] dynamic test {c} (as $(id -un))\"")
+        lines.append(f"python3 -I giga.py run --target lane --check {shlex.quote(c)} "
                      f"--parallel 1 --out {outdir}/named.jsonl --label pr-dynamic >> {outdir}/named.log 2>&1 || true")
     lines.append(f"grep -E '^(PASS|FAIL|ERROR|SKIP) ' {outdir}/named.log | cut -c1-200")
-    script = "\n".join(lines) + "\n"
-    r = bench(f"mkdir -p {rundir} && cat > {rundir}/steps.sh && chmod +x {rundir}/steps.sh", stdin=script, timeout=60)
+    return "\n".join(lines) + "\n"
+
+
+def write_steps(gdir, checks, outdir):
+    r = bench(f"cat > {outdir}/steps.sh && chmod 700 {outdir}/steps.sh && chown giga-pr:giga-pr {outdir}/steps.sh",
+              stdin=steps_script(gdir, checks, outdir), timeout=60)
     if r.returncode != 0:
         raise RuntimeError(f"writing steps failed: {r.stderr[-200:]}")
-    return f"{rundir}/steps.sh"
+    return f"{outdir}/steps.sh"
+
+
+def trusted_build_script(main_sha):
+    """main's infra/build-host-binaries.sh: lane-roll builds a PR head with it (BUILD_WITH), never with the
+    head's own copy, which would run on this machine."""
+    os.makedirs(STATE, exist_ok=True)
+    path = os.path.join(STATE, f"build-host-binaries.{main_sha[:12]}.sh")
+    body = run(["git", "-C", REPO, "show", f"{main_sha}:infra/build-host-binaries.sh"]).stdout
+    if "docker run" not in body:
+        raise RuntimeError("main's infra/build-host-binaries.sh does not read as the docker build")
+    with open(path, "w") as f:
+        f.write(body)
+    return path
 
 
 def measured(row):
@@ -238,19 +261,24 @@ def run_pr(p):
     post_status(sha, "pending", f"rolling the lane to {sha[:9]}, then {', '.join(checks)}"[:139])
     run(["git", "-C", REPO, "fetch", "-q", "gh", "main"])
     main_sha = run(["git", "-C", REPO, "rev-parse", "gh/main"]).stdout.strip()
-    _, proof_dir = stage_giga(main_sha)                                   # trusted: main's light suite
-    rev, gdir = stage_giga(sha, base=PR_TREES, owner="giga-pr")          # the PR's own checks, unprivileged
-    stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
-    rundir = f"/var/lib/giga/preprod/pr-{pr}-{rev}-{stamp}"
+    rev, stamp = sha[:12], time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+    # Everything of this run is giga-pr's and this run's alone: main's light suite and the head's checks
+    # are staged fresh under it, so no earlier head can have edited what this one runs.
     outdir = f"{PR_RUNS}/pr-{pr}-{rev}-{stamp}"
-    steps = write_steps(rundir, gdir, checks, outdir)
-    os.makedirs(STATE, exist_ok=True)
+    r = bench(f"pkill -KILL -u giga-pr || true; install -d -m 700 -o giga-pr -g giga-pr {outdir}", timeout=60)
+    if r.returncode != 0:
+        raise RuntimeError(f"run dir: {r.stderr[-200:]}")
+    _, proof_dir = stage_giga(main_sha, base=f"{outdir}/main", owner="giga-pr")   # main's light suite
+    _, gdir = stage_giga(sha, base=f"{outdir}/head", owner="giga-pr")             # the head's own checks
+    steps = write_steps(gdir, checks, outdir)
     logf = os.path.join(STATE, f"{pr}-{rev}.roll.log")
-    env = dict(os.environ, GIGA_DIR=proof_dir, LANE_STEPS=steps)
+    env = dict(os.environ, GIGA_DIR=proof_dir, LANE_STEPS=steps, RUN_AS="giga-pr",
+               BUILD_WITH=trusted_build_script(main_sha))
     log(f"#{pr} {sha[:9]}: lane-roll --proof, then {checks} ({logf})")
     with open(logf, "w") as out:
         rc = subprocess.run([os.path.join(AUTO, "lane-roll.sh"), sha, "--proof"], cwd=REPO, env=env,
                             stdout=out, stderr=subprocess.STDOUT).returncode
+    bench("pkill -KILL -u giga-pr || true", timeout=60)   # nothing the head started outlives its run
     text = open(logf, errors="replace").read()
     rows = {}
     got = bench(f"cat {outdir}/named.jsonl 2>/dev/null || true", timeout=60).stdout
@@ -265,7 +293,7 @@ def run_pr(p):
                                 "wall_ms": r.get("wall_ms")}
     ok, desc, roll, proof_s = summarize(text, rows, checks, sha, rc)
     result = {"pr": pr, "sha": sha, "verdict": "success" if ok else "failure", "checks": rows, "named": checks,
-              "roll": roll[:240], "proof": proof_s, "rundir": rundir, "log": logf, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+              "roll": roll[:240], "proof": proof_s, "rundir": outdir, "log": logf, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     with open(os.path.join(STATE, f"{pr}-{rev}.json"), "w") as f:
         json.dump(result, f, indent=1)
     post_status(sha, "success" if ok else "failure", desc)
