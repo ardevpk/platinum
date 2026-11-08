@@ -84,31 +84,33 @@ def post_status(sha, state, description, url=""):
 def candidates(only=None):
     prs = gh_json("pr", "list", "-R", GH_REPO, "--state", "open", "--label", "feature", "--limit", "50",
                   "--json", "number,title,headRefOid,isDraft,labels,headRepositoryOwner,url")
-    out = []
-    for p in prs or []:
-        labels = {l["name"] for l in p.get("labels") or []}
-        if only is not None:
-            if p["number"] == only:
-                out.append(p)
-            continue
-        if p.get("isDraft") or "ready-for-test" not in labels:
-            continue
-        if (p.get("headRepositoryOwner") or {}).get("login") != GH_REPO.split("/")[0]:
-            continue  # a fork's code never runs here
-        out.append(p)
-    return out
+    if only is not None:
+        return [p for p in prs or [] if p["number"] == only]
+    return [p for p in prs or [] if eligible(p)]
+
+
+def eligible(p):
+    """An open PR whose head this runner tests: labelled feature and ready-for-test, not a draft, and from
+    this repository (a fork's code never runs on the lane)."""
+    labels = {l.get("name") for l in p.get("labels") or [] if isinstance(l, dict)}
+    return (not p.get("isDraft") and {"feature", "ready-for-test"} <= labels
+            and (p.get("headRepositoryOwner") or {}).get("login") == GH_REPO.split("/")[0])
 
 
 def needs_run(sha):
-    st = status_of(sha)
+    return should_run(status_of(sha), time.time())
+
+
+def should_run(st, now):
+    """From the head's newest status ((state, description, created_at) or None): no status, or a pending
+    one older than PENDING_STALE_S (a run that died with the watcher), runs; a settled one does not."""
     if st is None:
         return True
     state, _, at = st
     if state in ("success", "failure", "error"):
         return False
-    # pending: ours died mid-run (the watcher restarts) once it is old enough
     try:
-        age = time.time() - calendar.timegm(time.strptime(at, "%Y-%m-%dT%H:%M:%SZ"))  # GitHub times are UTC
+        age = now - calendar.timegm(time.strptime(at, "%Y-%m-%dT%H:%M:%SZ"))  # GitHub times are UTC
     except ValueError:
         age = PENDING_STALE_S + 1
     return age > PENDING_STALE_S
@@ -233,10 +235,6 @@ def run_pr(p):
         rc = subprocess.run([os.path.join(AUTO, "lane-roll.sh"), sha, "--proof"], cwd=REPO, env=env,
                             stdout=out, stderr=subprocess.STDOUT).returncode
     text = open(logf, errors="replace").read()
-    # lane-roll's verdict line: "PASS roll git:<sha12>; giga: N pass, M fail, E error, S skip; ch_round: PASS",
-    # "FAIL proof git:<sha12>; giga exit X; ch_round exit Y" (the steps then never run), or "FAIL: <why>".
-    verdicts = [l.strip() for l in text.splitlines() if re.search(r"\b(PASS roll git:|FAIL proof git:|FAIL: |FAIL exit )", l)]
-    roll = verdicts[-1] if verdicts else ""
     rows = {}
     got = bench(f"cat {rundir}/named.jsonl 2>/dev/null || true", timeout=60).stdout
     for line in got.splitlines():
@@ -248,6 +246,23 @@ def run_pr(p):
             rows[r["check"]] = {"status": r.get("status"), "detail": str(r.get("detail") or "")[:240],
                                 "timings": r.get("timings") or {}, "metrics": r.get("metrics") or {},
                                 "wall_ms": r.get("wall_ms")}
+    ok, desc, roll, proof_s = summarize(text, rows, checks, sha, rc)
+    result = {"pr": pr, "sha": sha, "verdict": "success" if ok else "failure", "checks": rows, "named": checks,
+              "roll": roll[:240], "proof": proof_s, "rundir": rundir, "log": logf, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    with open(os.path.join(STATE, f"{pr}-{rev}.json"), "w") as f:
+        json.dump(result, f, indent=1)
+    post_status(sha, "success" if ok else "failure", desc)
+    return result
+
+
+def summarize(text, rows, checks, sha, rc):
+    """(ok, description, verdict line, proof summary) from lane-roll's log, the named checks' rows and
+    its exit code. ok only when the roll passed, its light proof had no fail or error, and every named
+    check passed."""
+    # lane-roll's verdict line: "PASS roll git:<sha12>; giga: N pass, M fail, E error, S skip; ch_round: PASS",
+    # "FAIL proof git:<sha12>; giga exit X; ch_round exit Y" (the steps then never run), or "FAIL: <why>".
+    verdicts = [l.strip() for l in text.splitlines() if re.search(r"\b(PASS roll git:|FAIL proof git:|FAIL: |FAIL exit )", l)]
+    roll = verdicts[-1] if verdicts else ""
     proof = re.search(r"giga: (\d+) pass, (\d+) fail, (\d+) error", roll)
     proof_ok = bool(proof) and proof.group(2) == "0" and proof.group(3) == "0"
     roll_ok = rc == 0 and "PASS roll" in roll
@@ -265,12 +280,7 @@ def run_pr(p):
            "light suite failed · ")
     proof_s = f"light {proof.group(1)}/{int(proof.group(1)) + int(proof.group(2)) + int(proof.group(3))}" if proof else "no proof"
     desc = f"{head} {why}{'; '.join(parts)} · {proof_s} · lane {sha[:9]}"
-    result = {"pr": pr, "sha": sha, "verdict": "success" if ok else "failure", "checks": rows, "named": checks,
-              "roll": roll[:240], "proof": proof_s, "rundir": rundir, "log": logf, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-    with open(os.path.join(STATE, f"{pr}-{rev}.json"), "w") as f:
-        json.dump(result, f, indent=1)
-    post_status(sha, "success" if ok else "failure", desc)
-    return result
+    return ok, desc, roll, proof_s
 
 
 def rerun_gate(pr, sha):
