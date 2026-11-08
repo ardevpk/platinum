@@ -3,6 +3,7 @@
 pr_verdict), so every branch here is a merge decision. Run: python3 -m unittest test_pr_dynamic"""
 import calendar
 import importlib.util
+import json
 import os
 import time
 import unittest
@@ -108,6 +109,50 @@ class ResultFile(unittest.TestCase):
             self.assertEqual(_json.load(open(p))["verdict"], "failure")
         finally:
             prd.STATE = old
+
+
+class GatePending(unittest.TestCase):
+    """The release gate goes first; when its state cannot be read, the runner waits (fail closed)."""
+
+    def setUp(self):
+        import tempfile, io
+        self.io = io
+        self.saved = (prd.run, prd.GATED, prd.log)
+        self.gated = tempfile.NamedTemporaryFile("w", delete=False)
+        self.gated.write("37531f4a2700 2026-11-08T12:12:50Z PASS\n"); self.gated.close()
+        prd.GATED = self.gated.name
+        prd.run = lambda cmd, **kw: type("R", (), {"returncode": 1, "stdout": "", "stderr": ""})()   # no gate process
+        prd.log = lambda *a: None
+        import urllib.request
+        self.urlopen = urllib.request.urlopen
+
+    def tearDown(self):
+        import urllib.request, os
+        prd.run, prd.GATED, prd.log = self.saved
+        urllib.request.urlopen = self.urlopen
+        os.unlink(self.gated.name)
+
+    def staging(self, body=None, exc=None):
+        import urllib.request
+        def fake(url, timeout=None):
+            if exc:
+                raise exc
+            return self.io.BytesIO(json.dumps(body).encode())
+        urllib.request.urlopen = fake
+
+    def test_an_ungated_staging_sha_is_pending_and_a_gated_one_is_not(self):
+        self.staging({"sourceVersion": "git:8aa02d5b3396"})
+        self.assertTrue(prd.gate_pending())
+        self.staging({"sourceVersion": "git:37531f4a2700"})
+        self.assertFalse(prd.gate_pending())
+
+    def test_staging_unreadable_or_versionless_is_pending(self):
+        # 2026-11-08 15:09: with the connection failing, the old answer was False and #3097's lane run
+        # started while staging waited for its gate.
+        self.staging(exc=OSError("unexpected EOF"))
+        self.assertTrue(prd.gate_pending())
+        self.staging({})
+        self.assertTrue(prd.gate_pending())
 
 
 class OnePass(unittest.TestCase):

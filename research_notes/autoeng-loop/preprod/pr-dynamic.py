@@ -120,14 +120,21 @@ def gate_pending():
     """True while the release gate has work: a running preprod-gate.sh, or a staging SHA it has not gated."""
     if run(["pgrep", "-f", "[p]reprod-gate.sh"]).returncode == 0:
         return True
+    # Unknown is pending. This used to answer False when staging could not be read: 2026-11-08 15:09,
+    # with this machine's connection failing (gh 'error connecting', 'unexpected EOF'), #3097's lane
+    # run started while staging's 8aa02d5b3 waited for its gate, and both uploaded over one slow link.
+    # The loop asks again in 2 minutes.
     try:
         import urllib.request
         with urllib.request.urlopen("https://api-staging.platinum.dev/", timeout=10) as r:
             st = json.load(r).get("sourceVersion", "").replace("git:", "")
         gated = open(GATED).read()
-    except Exception:
-        return False
-    return bool(st) and not any(line.startswith(st) for line in gated.splitlines())
+    except Exception as e:
+        log(f"gate state unknown (staging or {GATED} unreadable: {e.__class__.__name__}): waiting")
+        return True
+    if not st:
+        return True
+    return not any(line.startswith(st) for line in gated.splitlines())
 
 
 def lane_owner():
