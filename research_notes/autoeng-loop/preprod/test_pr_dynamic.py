@@ -229,6 +229,16 @@ class LaneRollHoldsThePrHeadAway(unittest.TestCase):
     def test_build_with_replaces_the_heads_build_script(self):
         self.assertIn('cp "$BUILD_WITH" "$WORK/tree/infra/build-host-binaries.sh"', self.src)
 
+    def test_the_kernel_and_ch_go_up_once_by_content_and_the_binaries_compressed(self):
+        # 2026-11-08: a roll's ~117 MB from a laptop at 80-150 KB/s took 13-25 min; 57 MB of it (prod's
+        # guest kernel and CH) was the same every roll.
+        self.assertIn('put_cached "$B/vmlinux" vmlinux', self.src)
+        self.assertIn('put_cached "$B/cloud-hypervisor" cloud-hypervisor', self.src)
+        self.assertIn("sha256sum -c --quiet && mv $CACHE/$h.part $CACHE/$h", self.src)   # checked before use
+        self.assertIn('| zstd -q -T0 -3 | bench "zstd -dq | tar -x --no-same-owner -C $R/dist"', self.src)
+        upload = self.src[self.src.index("put_cached() {"):self.src.index("lane-run lane-roll-$SHA12")]
+        self.assertNotIn('"$B/vmlinux" "$BENCH:$R/"', upload)
+
     def test_run_as_drops_to_the_user_with_its_lane_only_keys(self):
         self.assertIn("runuser -u $RUN_AS --", self.src)
         self.assertIn("PT_LANE_KEYS=/etc/$RUN_AS", self.src)

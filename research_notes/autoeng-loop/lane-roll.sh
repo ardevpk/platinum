@@ -454,9 +454,32 @@ if [ -n "$RUN_AS" ]; then
 else
   bench "rm -rf $R && mkdir -p $R/dist"
 fi
-scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$B/tree.tar.zst" "$B/remote.sh" "$B/ch_round.py" "$B/cloud-hypervisor" \
-  "$B/ch.sha256" "$B/prod-config.tsv" "$B/ledger.seed" "$B/boot.env" "$B/vmlinux" "$BENCH:$R/"
-scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$B"/dist/* "$BENCH:$R/dist/"
+# Prod's guest kernel (~52 MB) and Cloud Hypervisor (~5 MB) are the same files roll after roll, and
+# this upload runs from a laptop: 2026-11-08 a roll's ~117 MB took 13-25 min at 80-150 KB/s (one lost
+# its connection). So both go up once, into a cache on the bench keyed by their sha256, checked there
+# before it is used, and each roll copies them from it. The host binaries change every commit:
+# they travel as one zstd stream instead of five raw files.
+CACHE=/var/lib/lane-roll-cache
+bench "install -d -m 700 $CACHE && find $CACHE -type f -mtime +30 -delete"
+put_cached() {   # <local file> <name in $R>: the bench's copy by content, uploaded only if it has none
+  local f=$1 name=$2 h
+  if [ ! -s "$f" ]; then scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$f" "$BENCH:$R/$name"; return; fi
+  h=$(sha256 "$f")
+  if bench "test -s $CACHE/$h"; then
+    log "$name ${h:0:12}: from the bench cache"
+  else
+    scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$f" "$BENCH:$CACHE/$h.part"
+    bench "echo '$h  $CACHE/$h.part' | sha256sum -c --quiet && mv $CACHE/$h.part $CACHE/$h" \
+      || die "$name arrived on the bench damaged (sha256 is not $h)"
+    log "$name ${h:0:12}: uploaded to the bench cache"
+  fi
+  bench "cp $CACHE/$h $R/$name"
+}
+scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$B/tree.tar.zst" "$B/remote.sh" "$B/ch_round.py" \
+  "$B/ch.sha256" "$B/prod-config.tsv" "$B/ledger.seed" "$B/boot.env" "$BENCH:$R/"
+put_cached "$B/cloud-hypervisor" cloud-hypervisor
+put_cached "$B/vmlinux" vmlinux
+tar -C "$B/dist" -cf - . | zstd -q -T0 -3 | bench "zstd -dq | tar -x --no-same-owner -C $R/dist"
 [ -z "$RUN_AS" ] || bench "chown -R $RUN_AS:$RUN_AS $R"
 log "bundle on $BENCH:$R; waiting for the lane lock (up to ${LOCK_WAIT}s), then rolling"
 bench "systemd-run --quiet --collect --unit lane-roll-$SHA12 -p WorkingDirectory=$R \
