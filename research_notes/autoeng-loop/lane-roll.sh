@@ -163,8 +163,22 @@ if [ -n "$BUILD_NATIVE_AS" ]; then
   volfs_from_snapshot=0
   if [ -n "$PROD_SNAPSHOT" ] && [ -s "$PROD_SNAPSHOT/pt-volfs" ] && [ -n "$volfs_tree" ] \
      && [ "$volfs_tree" = "$(cat "$PROD_SNAPSHOT/pt-volfs.tree" 2>/dev/null)" ]; then volfs_from_snapshot=1; fi
+  # A changed pt-volfs source is compiled in debian trixie (infra/build-host-binaries.sh's image) under
+  # podman, as nobody, with no network and the source read-only: only main.c and the Makefile go in.
+  # 2026-11-09 on the bench: byte-identical to the gate's docker build, 2.4 s. The builder image is
+  # this script's own (trusted) recipe, made once.
+  volfs_podman=0
+  if [ "$volfs_from_snapshot" != 1 ] && command -v podman >/dev/null; then
+    if ! podman image exists localhost/pt-volfs-builder:trixie; then
+      ctx=$(mktemp -d); printf '%s\n' 'FROM docker.io/library/debian:trixie-slim' \
+        'RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gcc make libc6-dev libext2fs-dev >/dev/null && rm -rf /var/lib/apt/lists/*' > "$ctx/Containerfile"
+      podman build -q -t localhost/pt-volfs-builder:trixie "$ctx" >/dev/null || log "note: the pt-volfs builder image could not be made"
+      rm -rf "$ctx"
+    fi
+    podman image exists localhost/pt-volfs-builder:trixie && volfs_podman=1
+  fi
   runuser -u "$BUILD_NATIVE_AS" -- env -i PATH=/usr/local/go/bin:/usr/bin:/bin HOME="$(getent passwd "$BUILD_NATIVE_AS" | cut -d: -f6)" \
-    GOTOOLCHAIN=auto CGO_ENABLED=0 GOOS=linux GOARCH=amd64 VERSION="git:$SHA12" VOLFS_SKIP="$volfs_from_snapshot" bash -c '
+    GOTOOLCHAIN=auto CGO_ENABLED=0 GOOS=linux GOARCH=amd64 VERSION="git:$SHA12" VOLFS_SKIP="$(( volfs_from_snapshot || volfs_podman ))" bash -c '
     set -euo pipefail; cd "$1"; mkdir -p dist; D=$PWD/dist
     (cd hosts/host-agent && go build -buildvcs=false -ldflags="-s -w -X main.agentVersion=$VERSION" -o "$D/host-agent" ./cmd/host-agent)
     (cd hosts/host-agent && go build -buildvcs=false -ldflags="-s -w -X main.agentVersion=$VERSION" -o "$D/cache-agent" ./cmd/cache-agent)
@@ -178,6 +192,13 @@ if [ -n "$BUILD_NATIVE_AS" ]; then
   if [ "$volfs_from_snapshot" = 1 ]; then
     cp "$PROD_SNAPSHOT/pt-volfs" "$WORK/tree/dist/pt-volfs"
     log "pt-volfs: the release gate's build (source tree ${volfs_tree:0:12} unchanged)"
+  elif [ "$volfs_podman" = 1 ]; then
+    vo=$(mktemp -d); chmod 777 "$vo"
+    podman run --rm --network=none --user 65534:65534 -v "$WORK/tree/hosts/host-agent/cmd/pt-volfs:/src:ro" -v "$vo:/out" \
+      localhost/pt-volfs-builder:trixie sh -ec 'cp /src/main.c /src/Makefile /tmp/ && cd /tmp && make -s OUT=/out/pt-volfs' \
+      || die "pt-volfs did not build in the trixie builder"
+    install -m 755 "$vo/pt-volfs" "$WORK/tree/dist/pt-volfs"; rm -rf "$vo"
+    log "pt-volfs: built in debian trixie under podman (source tree ${volfs_tree:0:12})"
   fi
 else
   ( cd "$WORK/tree" && VERSION=git:$SHA12 bash infra/build-host-binaries.sh ) | tail -1
