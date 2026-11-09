@@ -300,6 +300,25 @@ def superseded(pr, sha, q=None):
     return max(newer)[1] if newer else None
 
 
+# What a roll tree carries only for the roll itself (~135 MB a commit); its logs and status stay. 2026-11-09:
+# 30 trees in a busy afternoon put /var/lib/giga-pr-roll at 4.1 GB and the 36 GB root at 92%.
+ROLL_ARTIFACTS = ("dist", "vmlinux", "tree.tar.zst", "cloud-hypervisor")
+
+
+def drop_roll_artifacts(tree):
+    for name in ROLL_ARTIFACTS:
+        p = os.path.join(tree, name)
+        if os.path.islink(p):
+            continue
+        if os.path.isdir(p):
+            shutil.rmtree(p, ignore_errors=True)
+        elif os.path.exists(p):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
 SDK_SRC = "/opt/giga-sdk"
 
 
@@ -337,6 +356,7 @@ def roll(sha, bundle, proof, steps, label, pr=None, head=None):
            f"PT_LANE_KEYS=/etc/{USER}", f"PT_GIGA_OUT={R}", "PT_PROOF_PARALLEL=4", f"GIGA_SDK_DIR={sdk_dir()}", "/bin/bash", f"{R}/remote.sh", sha, "1", proof, steps]
     with open(f"{R}/roll.log", "w") as out:
         rc = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, timeout=3 * 3600).returncode
+    drop_roll_artifacts(R)
     text = open(f"{R}/roll.log", errors="replace").read()
     try:
         text += "\n" + open(f"{R}/status").read()

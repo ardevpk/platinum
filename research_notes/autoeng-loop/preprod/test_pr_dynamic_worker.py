@@ -579,3 +579,15 @@ class SdkCopy(unittest.TestCase):
         sync = inspect.getsource(w.sync_sdk)
         self.assertIn('"--delete"', sync)               # PR code's edits never outlive its run
         self.assertIn('f"{SDK_SRC}/", f"{sdk_dir()}/"', sync)
+
+
+class RollArtifacts(unittest.TestCase):
+    def test_a_finished_roll_keeps_its_logs_and_drops_its_build(self):
+        with tempfile.TemporaryDirectory() as t:
+            os.makedirs(os.path.join(t, "dist"))
+            open(os.path.join(t, "dist", "host-agent"), "w").write("x")
+            for f in ("vmlinux", "tree.tar.zst", "cloud-hypervisor", "roll.log", "status", "remote.sh"):
+                open(os.path.join(t, f), "w").write("x")
+            w.drop_roll_artifacts(t)
+            self.assertEqual(sorted(os.listdir(t)), ["remote.sh", "roll.log", "status"])
+            w.drop_roll_artifacts(t)                    # twice: nothing left to drop, no error
