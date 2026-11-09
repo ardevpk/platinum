@@ -45,8 +45,11 @@ BUNDLE = ("tree.tar.zst", "remote.sh", "ch_round.py", "cloud-hypervisor", "ch.sh
 GO_CACHE_MAX = 2 << 30
 # Per-run outputs (the verdict is already in RES) and bun's code cache under /tmp grow without bound: on
 # 11-09 the cache alone was 5.9 GB and the bench root sat at 93 %.
-OLD_RUN_S = 2 * 86400
-KEEP_RUNS = 4
+# 3 h, not 2 days: one busy day left 28 per-commit roll trees (4.3 GB, 114-392 MB each) and the root at 91 %
+# (11-09 10:20; a climber's measurements went INVALID on low disk). The newest KEEP_RUNS stay whatever their
+# age: the run in progress is always among them.
+OLD_RUN_S = 3 * 3600
+KEEP_RUNS = 6
 BUN_CACHE = "/tmp/node-compile-cache"
 BUN_CACHE_S = 12 * 3600
 
@@ -506,6 +509,8 @@ def gate_pass():
         log(f"gate {key[:9]}{' (reference)' if key.endswith('.reference') else ''}: {state}: {desc}")
         sh(["pkill", "-KILL", "-u", USER])
         prune_files(BUN_CACHE, BUN_CACHE_S)
+        prune_old(ROLL)
+        prune_old(RUNS)
         return True
     return False
 
