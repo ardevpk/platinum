@@ -134,6 +134,23 @@ def fetch(pr, sha):
     return git("rev-parse", f"refs/pr/{pr}").stdout.strip()
 
 
+def merge_of(pr, sha):
+    """GitHub's merge of this head into main (refs/pull/<pr>/merge), the commit CI tests, when it is current:
+    its second parent must be this head (GitHub recomputes the ref after a push, not at once). None when there
+    is no merge (a conflict) or it is an older head's. 2026-11-09: #3167 and #3163 went red minutes after #3164
+    added events_timeline to main: their heads lacked the code main's light suite now checks."""
+    r = git("fetch", "-q", "--depth=1", "--filter=blob:none", "origin", f"+refs/pull/{pr}/merge:refs/prmerge/{pr}",
+            timeout=300)
+    if r.returncode != 0:
+        return None
+    m = git("rev-parse", f"refs/prmerge/{pr}").stdout.strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", m or ""):
+        return None
+    # The raw object, not m^2: in this shallow clone a commit's parents are grafted away, its header is not.
+    parents = re.findall(r"^parent ([0-9a-f]{40})$", git("cat-file", "commit", m).stdout, re.M)
+    return m if len(parents) == 2 and parents[1] == sha else None
+
+
 def named_checks(pr, sha):
     """The giga ids evidence/<pr>-*.json names at the head (read as data), and the first such file."""
     files = [f for f in git("ls-tree", "--name-only", f"{sha}:evidence").stdout.split()
@@ -215,8 +232,9 @@ def superseded(pr, sha, q=None):
     return max(newer)[1] if newer else None
 
 
-def roll(sha, bundle, proof, steps, label, pr=None):
-    """remote.sh as giga-pr in its own dir under lane-run; returns (exit code, roll log + status)."""
+def roll(sha, bundle, proof, steps, label, pr=None, head=None):
+    """remote.sh as giga-pr in its own dir under lane-run; returns (exit code, roll log + status). sha is what
+    rolls (a PR's merge into main, or its head); head names the PR's queue entry for the superseded guard."""
     rev = sha[:12]
     R = f"{ROLL}/{rev}"
     sh(["install", "-d", "-m", "750", "-o", "root", "-g", USER, ROLL])
@@ -227,7 +245,7 @@ def roll(sha, bundle, proof, steps, label, pr=None):
     for f in os.listdir(f"{bundle}/dist"):
         shutil.copy(f"{bundle}/dist/{f}", f"{R}/dist/{f}")
     sh(["chown", "-R", f"{USER}:{USER}", R])
-    guard = ["/bin/bash", "-c", _SUPERSEDED_SH, "superseded", f"{Q}/{pr}-{sha}", str(pr)] if pr else []
+    guard = ["/bin/bash", "-c", _SUPERSEDED_SH, "superseded", f"{Q}/{pr}-{head or sha}", str(pr)] if pr else []
     cmd = ["/usr/local/bin/lane-run", label, "--wait", "3600", "--", *guard,
            "/usr/sbin/runuser", "-u", USER, "--", "/usr/bin/env", "HOME=/var/lib/giga-pr",
            f"PT_LANE_KEYS=/etc/{USER}", f"PT_GIGA_OUT={R}", "PT_PROOF_PARALLEL=4", "/bin/bash", f"{R}/remote.sh", sha, "1", proof, steps]
@@ -412,6 +430,9 @@ def run_one(pr, sha, mode=""):
     if head != sha:
         write_result(pr, sha, "error", f"#{pr} moved to {head[:9]}: this head is no longer the PR's")
         return
+    tested = merge_of(pr, sha) or sha
+    if tested != sha:
+        log(f"#{pr} {sha[:9]}: rolling its merge into main, {tested[:9]} (the commit CI tests)")
     checks, ev = named_checks(pr, sha)
     if not checks and mode != "regress":
         write_result(pr, sha, "failure", f"no dynamic test: {ev or f'evidence/{pr}-*.json'} names no verify/giga check")
@@ -424,7 +445,7 @@ def run_one(pr, sha, mode=""):
     bundle = None
     try:
         proof = stage(main_sha, f"{outdir}/main")
-        gdir = stage(sha, f"{outdir}/head")
+        gdir = stage(tested, f"{outdir}/head")
         steps = f"{outdir}/steps.sh"
         with open(steps, "w") as f:
             f.write(prd.steps_script(gdir, checks, outdir, perf={"script": os.path.join(HERE, "lane-perf.py"),
@@ -432,9 +453,9 @@ def run_one(pr, sha, mode=""):
         sh(["chown", f"{USER}:{USER}", steps])
         os.chmod(steps, 0o700)
         log(f"#{pr} {sha[:9]}: preparing the bundle, then {checks}")
-        bundle, prep = prepare(sha)
+        bundle, prep = prepare(tested)
         log(f"#{pr} {sha[:9]}: rolling the lane")
-        rc, text = roll(sha, bundle, proof, steps, f"cont-prdyn-{pr}-{sha[:12]}", pr=pr)
+        rc, text = roll(tested, bundle, proof, steps, f"cont-prdyn-{pr}-{sha[:12]}", pr=pr, head=sha)
         if rc == SUPERSEDED_RC and "SUPERSEDED by" in text:
             newer = text.split("SUPERSEDED by", 1)[1].split()[0]
             write_result(pr, sha, "error", f"superseded by {newer[:9]} before the lane was free: not run")
@@ -446,15 +467,15 @@ def run_one(pr, sha, mode=""):
         for c, b in before.items():
             if c in rows:
                 rows[c]["before"] = b
-        ok, desc, verdict_line, proof_s = prd.summarize(prep + "\n" + text, rows, checks, sha, rc)
+        ok, desc, verdict_line, proof_s = prd.summarize(prep + "\n" + text, rows, checks, tested, rc)
         state, desc = prd.verdict_of(ok, desc, prep + "\n" + text, verdict_line, rc, sha)
-        if state == "failure" and "FAIL proof" in verdict_line:
+        if state == "failure" and "FAIL proof" in verdict_line and tested == sha:
             desc = behind_main_note(sha, text) or desc
         # Create / resume / stop / exec on the lane, this head vs the reference run's lane-perf. Informational.
         lifecycle = {"after": perf_of(f"{outdir}/perf.json"),
                      "before": perf_of(f"{PREPROD}/{ref}/perf.json") if ref else None}
         write_result(pr, sha, state, desc, checks=rows, named=checks, roll=verdict_line[:240], proof=proof_s,
-                     runner="bench", rundir=outdir, baseline=(ref or "")[:40], lifecycle=lifecycle, mode=mode or "feature")
+                     runner="bench", rundir=outdir, baseline=(ref or "")[:40], lifecycle=lifecycle, mode=mode or "feature", tested=tested)
         log(f"#{pr} {sha[:9]}: {state}: {desc}")
     finally:
         tidy(outdir, bundle)

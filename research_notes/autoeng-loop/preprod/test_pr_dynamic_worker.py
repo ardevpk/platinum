@@ -390,9 +390,10 @@ class RegressMode(unittest.TestCase):
 
     def test_a_head_with_no_named_check_runs_only_in_regress_mode(self):
         calls = []
-        saved = {k: getattr(w, k) for k in ("superseded", "write_result", "fetch", "named_checks", "git", "sh", "stage")}
+        saved = {k: getattr(w, k) for k in ("superseded", "write_result", "fetch", "named_checks", "git", "sh", "stage", "merge_of")}
         try:
             w.superseded = lambda pr, sha: None
+            w.merge_of = lambda pr, sha: None
             w.write_result = lambda pr, sha, state, desc, **k: calls.append((state, desc))
             w.fetch = lambda pr, sha: sha
             w.named_checks = lambda pr, sha: ([], "evidence/3154-x.json")
@@ -436,3 +437,52 @@ class RegressMode(unittest.TestCase):
             self.assertEqual(run(f"submit 3154 {b} rm").returncode, 2)
             self.assertEqual(run(f"submit 3154 {b} regress extra").returncode, 2)
             self.assertEqual(sorted(os.listdir(f"{t}/q")), [f"3141-{b}", f"3154-{a}"])   # no temp file left
+
+
+class MergeOf(unittest.TestCase):
+    """The lane rolls what CI tests: the PR's merge into main, when GitHub's merge ref is this head's."""
+    HEAD, BASE, M = "a" * 40, "b" * 40, "c" * 40
+
+    def fake(self, fetch_rc=0, merge=None, parents=None):
+        merge = self.M if merge is None else merge
+        parents = [self.BASE, self.HEAD] if parents is None else parents
+        calls = []
+        class R:
+            def __init__(self, rc=0, out=""):
+                self.returncode, self.stdout, self.stderr = rc, out, ""
+        def git(*a, **k):
+            calls.append(a)
+            if a[0] == "fetch":
+                return R(fetch_rc)
+            if a[0] == "rev-parse":
+                return R(0, merge + "\n")
+            if a[0] == "cat-file":
+                return R(0, "tree " + "d" * 40 + "\n" + "".join(f"parent {p}\n" for p in parents) + "author x\n\nmsg\n")
+            return R(1)
+        return git, calls
+
+    def run_with(self, git):
+        saved = w.git
+        w.git = git
+        try:
+            return w.merge_of(3167, self.HEAD)
+        finally:
+            w.git = saved
+
+    def test_a_current_merge_is_rolled(self):
+        git, calls = self.fake()
+        self.assertEqual(self.run_with(git), self.M)
+        self.assertIn("+refs/pull/3167/merge:refs/prmerge/3167", calls[0])
+
+    def test_a_merge_of_an_older_head_or_a_conflict_falls_back_to_the_head(self):
+        self.assertIsNone(self.run_with(self.fake(parents=[self.BASE, "e" * 40])[0]))   # GitHub not caught up
+        self.assertIsNone(self.run_with(self.fake(parents=[self.BASE])[0]))             # not a merge
+        self.assertIsNone(self.run_with(self.fake(fetch_rc=128)[0]))                    # no merge ref (conflict)
+        self.assertIsNone(self.run_with(self.fake(merge="not-a-sha")[0]))
+
+    def test_the_superseded_guard_names_the_heads_queue_entry_when_a_merge_rolls(self):
+        import inspect
+        src = inspect.getsource(w.roll)
+        self.assertIn('f"{Q}/{pr}-{head or sha}"', src)
+        run = inspect.getsource(w.run_one)
+        self.assertIn("roll(tested, bundle, proof, steps, f\"cont-prdyn-{pr}-{sha[:12]}\", pr=pr, head=sha)", run)
