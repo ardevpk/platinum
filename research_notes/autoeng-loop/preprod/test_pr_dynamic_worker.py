@@ -565,3 +565,17 @@ class MidrunSuperseded(unittest.TestCase):
             self.assertEqual(r.stdout.strip(), f"SUPERSEDED-MIDRUN by {b}")
             self.assertEqual(w.midrun_superseded("...\n" + r.stdout), b)
             self.assertIsNone(w.midrun_superseded("PASS roll git:aaaaaaaaaaaa"))
+
+
+class SdkCopy(unittest.TestCase):
+    def test_pr_runs_use_giga_prs_own_sdk_copy_never_roots(self):
+        # 2026-11-09: #3171's first full run failed two compat checks on 'Permission denied: /opt/giga-sdk/…'.
+        import inspect
+        self.assertEqual(w.sdk_dir(), f"/var/lib/{w.USER}/sdk")
+        self.assertNotEqual(w.sdk_dir(), w.SDK_SRC)
+        self.assertIn('f"GIGA_SDK_DIR={sdk_dir()}"', inspect.getsource(w.roll))
+        run = inspect.getsource(w.run_one)
+        self.assertLess(run.index("sync_sdk()"), run.index("rc, text = roll("))
+        sync = inspect.getsource(w.sync_sdk)
+        self.assertIn('"--delete"', sync)               # PR code's edits never outlive its run
+        self.assertIn('f"{SDK_SRC}/", f"{sdk_dir()}/"', sync)

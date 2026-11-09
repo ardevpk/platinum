@@ -300,6 +300,24 @@ def superseded(pr, sha, q=None):
     return max(newer)[1] if newer else None
 
 
+SDK_SRC = "/opt/giga-sdk"
+
+
+def sdk_dir():
+    return f"/var/lib/{USER}/sdk"
+
+
+def sync_sdk():
+    """giga-pr's own copy of the compat SDKs, reset from root's before each run. The compat checks write their
+    scripts into GIGA_SDK_DIR, and /opt/giga-sdk is root's: the release gate loads it, and giga-pr runs PR code,
+    so it must never write there. 2026-11-09: #3171's first full run failed compat.daytona_ts_sdk and
+    compat.own_clients_core_flow on 'Permission denied: /opt/giga-sdk/…mjs'."""
+    r = sh(["rsync", "-a", "--delete", f"{SDK_SRC}/", f"{sdk_dir()}/"], timeout=900)
+    if r.returncode != 0:
+        raise Infra(f"compat SDK copy failed: {(r.stderr or '').strip()[-100:]}")
+    sh(["chown", "-R", f"{USER}:{USER}", sdk_dir()])
+
+
 def roll(sha, bundle, proof, steps, label, pr=None, head=None):
     """remote.sh as giga-pr in its own dir under lane-run; returns (exit code, roll log + status). sha is what
     rolls (a PR's merge into main, or its head); head names the PR's queue entry for the superseded guard."""
@@ -316,7 +334,7 @@ def roll(sha, bundle, proof, steps, label, pr=None, head=None):
     guard = ["/bin/bash", "-c", _SUPERSEDED_SH, "superseded", f"{Q}/{pr}-{head or sha}", str(pr)] if pr else []
     cmd = ["/usr/local/bin/lane-run", label, "--wait", "3600", "--", *guard,
            "/usr/sbin/runuser", "-u", USER, "--", "/usr/bin/env", "HOME=/var/lib/giga-pr",
-           f"PT_LANE_KEYS=/etc/{USER}", f"PT_GIGA_OUT={R}", "PT_PROOF_PARALLEL=4", "/bin/bash", f"{R}/remote.sh", sha, "1", proof, steps]
+           f"PT_LANE_KEYS=/etc/{USER}", f"PT_GIGA_OUT={R}", "PT_PROOF_PARALLEL=4", f"GIGA_SDK_DIR={sdk_dir()}", "/bin/bash", f"{R}/remote.sh", sha, "1", proof, steps]
     with open(f"{R}/roll.log", "w") as out:
         rc = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, timeout=3 * 3600).returncode
     text = open(f"{R}/roll.log", errors="replace").read()
@@ -527,6 +545,7 @@ def run_one(pr, sha, mode=""):
         os.chmod(steps, 0o700)
         log(f"#{pr} {sha[:9]}: preparing the bundle, then {checks}")
         bundle, prep = prepare(tested)
+        sync_sdk()
         log(f"#{pr} {sha[:9]}: rolling the lane")
         rc, text = roll(tested, bundle, proof, steps, f"cont-prdyn-{pr}-{sha[:12]}", pr=pr, head=sha)
         if rc == SUPERSEDED_RC and "SUPERSEDED by" in text:
