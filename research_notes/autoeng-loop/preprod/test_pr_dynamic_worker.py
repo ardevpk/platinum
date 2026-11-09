@@ -218,5 +218,27 @@ class ReferenceRun(unittest.TestCase):
                 w.GQ, w.GRES = old_gq, old_gres
 
 
+class Baseline(unittest.TestCase):
+    def test_the_before_is_the_checks_row_in_the_reference_run_and_a_new_check_has_none(self):
+        import json
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "ref-1"))
+            open(os.path.join(root, "REFERENCE"), "w").write("ref-1\n")
+            with open(os.path.join(root, "ref-1", "giga.jsonl"), "w") as f:
+                f.write(json.dumps({"header": True, "checks": ["a.b"]}) + "\n")
+                f.write(json.dumps({"check": "a.b", "status": "pass", "timings": {"t": [10.0]}, "metrics": {}, "wall_ms": 5}) + "\n")
+            with open(os.path.join(root, "ref-1", "giga-full.jsonl"), "w") as f:
+                f.write(json.dumps({"check": "c.d", "status": "pass", "timings": {}, "metrics": {"m": 3}}) + "\n")
+            rows, ref = w.baseline_rows(["a.b", "c.d", "new.check"], root)
+        self.assertEqual(ref, "ref-1")
+        self.assertEqual(rows["a.b"]["timings"], {"t": [10.0]})
+        self.assertEqual(rows["c.d"]["metrics"], {"m": 3})
+        self.assertNotIn("new.check", rows)
+
+    def test_no_reference_means_no_before(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(w.baseline_rows(["a.b"], root), ({}, None))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -230,7 +230,7 @@ def roll(sha, bundle, proof, steps, label, pr=None):
     guard = ["/bin/bash", "-c", _SUPERSEDED_SH, "superseded", f"{Q}/{pr}-{sha}", str(pr)] if pr else []
     cmd = ["/usr/local/bin/lane-run", label, "--wait", "3600", "--", *guard,
            "/usr/sbin/runuser", "-u", USER, "--", "/usr/bin/env", "HOME=/var/lib/giga-pr",
-           f"PT_LANE_KEYS=/etc/{USER}", f"PT_GIGA_OUT={R}", "/bin/bash", f"{R}/remote.sh", sha, "1", proof, steps]
+           f"PT_LANE_KEYS=/etc/{USER}", f"PT_GIGA_OUT={R}", "PT_PROOF_PARALLEL=4", "/bin/bash", f"{R}/remote.sh", sha, "1", proof, steps]
     with open(f"{R}/roll.log", "w") as out:
         rc = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, timeout=3 * 3600).returncode
     text = open(f"{R}/roll.log", errors="replace").read()
@@ -262,6 +262,35 @@ def behind_main_note(sha, text, git_=None):
     names = ", ".join(c.rsplit(".", 1)[-1] for c in absent)[:80]
     return (f"❌ behind main: {len(absent)} light check(s) added on main since fail on this head ({names}); "
             f"update the branch · lane {sha[:9]}")
+
+
+PREPROD = "/var/lib/giga/preprod"
+
+
+def baseline_rows(checks, root=PREPROD):
+    """The 'before' of each named check, cached: its row in the release gate's reference run (the last full run
+    on the lane, every correctness tier, a commit that is on prod or going there). No lane time is spent on it.
+    A check the reference did not run (new in this PR) has no before. Returns ({check: row}, ref run id)."""
+    try:
+        ref = open(f"{root}/REFERENCE").read().strip()
+    except OSError:
+        return {}, None
+    rows = {}
+    for f in ("giga.jsonl", "giga-full.jsonl"):
+        try:
+            lines = open(f"{root}/{ref}/{f}").read().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(r, dict) and r.get("check") in checks:
+                rows[r["check"]] = {"status": r.get("status"), "timings": r.get("timings") or {},
+                                    "metrics": r.get("metrics") or {},
+                                    "wall_ms": r.get("wall_ms") if isinstance(r.get("wall_ms"), (int, float)) else None}
+    return rows, ref
 
 
 def rows_of(outdir, checks):
@@ -371,12 +400,17 @@ def run_one(pr, sha):
             log(f"#{pr} {sha[:9]}: superseded by {newer[:9]} at the lane; not run")
             return
         rows = rows_of(outdir, checks)
+        # Before/after, informational: a number that got worse never fails a head (only a check's status does).
+        before, ref = baseline_rows(checks)
+        for c, b in before.items():
+            if c in rows:
+                rows[c]["before"] = b
         ok, desc, verdict_line, proof_s = prd.summarize(prep + "\n" + text, rows, checks, sha, rc)
         state, desc = prd.verdict_of(ok, desc, prep + "\n" + text, verdict_line, rc, sha)
         if state == "failure" and "FAIL proof" in verdict_line:
             desc = behind_main_note(sha, text) or desc
         write_result(pr, sha, state, desc, checks=rows, named=checks, roll=verdict_line[:240], proof=proof_s,
-                     runner="bench", rundir=outdir)
+                     runner="bench", rundir=outdir, baseline=(ref or "")[:40])
         log(f"#{pr} {sha[:9]}: {state}: {desc}")
     finally:
         tidy(outdir, bundle)

@@ -518,9 +518,11 @@ echo "PASS roll $CP_WANT" > "$D/status"
 
 # ── 4. proof, same lock ─────────────────────────────────────────────────────
 if [ "$PROOF" = 1 ]; then
-  log "proof: giga correctness (light, --parallel 2) from $GIGA"
+  log "proof: giga correctness (light, --parallel ${PT_PROOF_PARALLEL:-2}) from $GIGA"
   gr=0
-  ( cd "$GIGA" && python3 giga.py run --target lane --only correctness --cost light --parallel 2 \
+  # PT_PROOF_PARALLEL: the PR worker runs the light proof 4 wide (3.2 → ~1.6 min of a ~9 min PR run; the lane
+  # hosts are 32 cores / 250 GB); the release gate keeps 2.
+  ( cd "$GIGA" && python3 giga.py run --target lane --only correctness --cost light --parallel "${PT_PROOF_PARALLEL:-2}" \
       --out "$GOUT/lane-roll-$SHA12.jsonl" --label "lane-roll-$SHA12" ) > "$D/giga.log" 2>&1 || gr=$?
   grep -E '^(FAIL|ERROR)' "$D/giga.log" | cut -c1-220 | sed 's/^/    /' || true
   gsum=$(grep -E ' run [0-9T]+-[0-9a-f]+ .*pass' "$D/giga.log" | tail -1 || true)
