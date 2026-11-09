@@ -61,6 +61,10 @@ GATE_TIMEOUT_S = 3 * 3600
 GATE_RETRY_S = 20 * 60
 GATE_TRIES = 3
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
+# A queue entry is <sha40> (a release gate: its result is the commit's verdict) or <sha40>.reference (a
+# deliberate re-baseline after a lane change: preprod-gate.sh --set-reference; its result is kept apart in
+# <sha40>.reference.json so no controller or watcher ever posts it as the commit's preprod-gate).
+GATE_KEY = re.compile(r"^([0-9a-f]{40})(\.reference)?$")
 VERDICT = re.compile(r"^(PASS|FAIL|REVIEW)  Release.*$", re.M)
 
 
@@ -381,7 +385,7 @@ def gate_queued(now=None):
     now = time.time() if now is None else now
     out = []
     for f in os.listdir(GQ) if os.path.isdir(GQ) else []:
-        if SHA40.match(f):
+        if GATE_KEY.match(f):
             p = os.path.join(GQ, f)
             try:
                 m = os.stat(p).st_mtime
@@ -401,7 +405,9 @@ def gate_result(sha):
 
 def gate_write(sha, state, description, **extra):
     os.makedirs(GRES, exist_ok=True)
-    d = {"sha": sha, "state": state, "description": description[:139], "at": utc(), **extra}
+    d = {"sha": sha[:40], "state": state, "description": description[:139], "at": utc(), **extra}
+    if sha.endswith(".reference"):
+        d["reference"] = True   # kept in <sha>.reference.json: never the commit's verdict
     tmp = f"{GRES}/{sha}.json.tmp"
     with open(tmp, "w") as f:
         json.dump(d, f)
@@ -444,8 +450,11 @@ def on_release_line(sha):
     return False
 
 
-def run_gate(sha):
-    gate_write(sha, "running", "pre-prod gate running on the load lane (bench worker)", tries=gate_result(sha).get("tries", 0))
+def run_gate(sha, key=None):
+    key = key or sha
+    reference = key.endswith(".reference")
+    gate_write(key, "running", "pre-prod gate running on the load lane (bench worker)" + (", setting the reference" if reference else ""),
+               tries=gate_result(key).get("tries", 0))
     gate_repo()
     if sh(["git", "-C", GREPO, "cat-file", "-e", f"{sha}^{{commit}}"]).returncode != 0 or not on_release_line(sha):
         return "failure", f"{sha[:9]} is not a commit on staging or main: not gated", None
@@ -458,7 +467,8 @@ def run_gate(sha):
     log(f"gate {sha[:9]}: preprod-gate.sh (log {logp})")
     with open(logp, "w") as lf:
         try:
-            subprocess.run(["bash", GATE_SH, sha], stdout=lf, stderr=subprocess.STDOUT, env=env, timeout=GATE_TIMEOUT_S)
+            subprocess.run(["bash", GATE_SH, sha] + (["--set-reference"] if reference else []),
+                           stdout=lf, stderr=subprocess.STDOUT, env=env, timeout=GATE_TIMEOUT_S)
         except subprocess.TimeoutExpired:
             lf.write(f"\ngate timed out after {GATE_TIMEOUT_S} s\n")
     text = open(logp, errors="replace").read()
@@ -469,15 +479,16 @@ def run_gate(sha):
 
 def gate_pass():
     """Gate the oldest due candidate, if any. True when one ran."""
-    for _, sha, path in gate_queued():
-        prev = gate_result(sha)
+    for _, key, path in gate_queued():
+        sha = key[:40]
+        prev = gate_result(key)
         if prev.get("state") in ("success", "failure"):
             os.unlink(path)
             continue
         tries = prev.get("tries", 0) + 1
         extra = None
         try:
-            state, desc, extra = run_gate(sha)
+            state, desc, extra = run_gate(sha, key)
         except Infra as e:
             state, desc = "error", f"⚠️ gate did not run ({e})"
         except Exception as e:
@@ -491,8 +502,8 @@ def gate_pass():
                 os.unlink(path)
             except OSError:
                 pass
-        gate_write(sha, state, desc, tries=tries, **(extra or {}))
-        log(f"gate {sha[:9]}: {state}: {desc}")
+        gate_write(key, state, desc, tries=tries, **(extra or {}))
+        log(f"gate {key[:9]}{' (reference)' if key.endswith('.reference') else ''}: {state}: {desc}")
         sh(["pkill", "-KILL", "-u", USER])
         prune_files(BUN_CACHE, BUN_CACHE_S)
         return True

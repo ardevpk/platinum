@@ -201,5 +201,22 @@ class BehindMain(unittest.TestCase):
         self.assertIsNone(w.behind_main_note("a" * 40, "no failures here", self.fake_git()))
 
 
+class ReferenceRun(unittest.TestCase):
+    def test_a_reference_entry_is_queued_and_its_result_never_lands_where_gate_status_reads(self):
+        with tempfile.TemporaryDirectory() as q, tempfile.TemporaryDirectory() as r:
+            old_gq, old_gres, w.GQ, w.GRES = w.GQ, w.GRES, q, r
+            try:
+                a = "a" * 40
+                for n in (a + ".reference", a + ".bogus", "x" * 40 + ".reference"):
+                    open(os.path.join(q, n), "w").close()
+                self.assertEqual([k for _, k, _ in w.gate_queued(time.time() + 1)], [a + ".reference"])
+                w.gate_write(a + ".reference", "success", "PASS (reference)")
+                self.assertFalse(os.path.exists(os.path.join(r, a + ".json")))   # the bridge's gate-status file
+                d = __import__("json").load(open(os.path.join(r, a + ".reference.json")))
+                self.assertEqual((d["sha"], d["reference"]), (a, True))
+            finally:
+                w.GQ, w.GRES = old_gq, old_gres
+
+
 if __name__ == "__main__":
     unittest.main()
