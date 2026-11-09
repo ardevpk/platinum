@@ -339,7 +339,7 @@ class QueueOrder(unittest.TestCase):
 
 
 class BridgeKeepsPlace(unittest.TestCase):
-    def test_a_resubmit_keeps_a_queued_entrys_mtime_and_a_new_one_is_queued(self):
+    def test_a_resubmit_or_a_new_head_keeps_the_prs_place_and_a_new_pr_is_queued_now(self):
         import subprocess
         src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "pr-dynamic-bridge.sh")).read()
         with tempfile.TemporaryDirectory() as t:
@@ -359,6 +359,11 @@ class BridgeKeepsPlace(unittest.TestCase):
                 os.utime(path, (1_000_000, 1_000_000))
                 run(*verb)
                 self.assertEqual(os.stat(path).st_mtime, 1_000_000)
+            # A new head of the same PR takes the PR's place; another PR (314: a prefix of 3145) does not.
+            run("submit", "3145", "b" * 40)
+            self.assertEqual(os.stat(os.path.join(q, "3145-" + "b" * 40)).st_mtime, 1_000_000)
+            run("submit", "314", "c" * 40)
+            self.assertGreater(os.stat(os.path.join(q, "314-" + "c" * 40)).st_mtime, time.time() - 60)
             later = time.time() + 1200                       # a retry the worker scheduled 20 min out
             os.utime(os.path.join(gq, sha), (later, later))
             run("gate-submit", sha)
