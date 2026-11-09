@@ -25,7 +25,8 @@ submit)
 status)
   [ "${#A[@]}" -eq 2 ] && [[ ${A[1]} =~ ^[0-9a-f]{40}$ ]] || { echo '{"error":"usage: status <sha40>"}'; exit 2; }
   SHA=${A[1]}
-  if [ -s "$R/$SHA.json" ]; then head -c 4096 "$R/$SHA.json"; echo
+  # 16 KiB: a result carries each named check's before (the reference run's row) beside its own numbers.
+  if [ -s "$R/$SHA.json" ]; then head -c 16384 "$R/$SHA.json"; echo
   elif compgen -G "$Q/*-$SHA" >/dev/null; then echo '{"state":"queued"}'
   else echo '{"state":"none"}'; fi ;;
 gate-submit)
