@@ -797,7 +797,11 @@ def one_pass():
     # run, nor a PR behind more than one gate. With every runtime PR running the whole suite (~27 min, owner
     # 2026-11-09), first come, first served put a gate behind every PR queued before it (4 runs = ~2 h before
     # prod could move). With no history, or only one kind waiting, the oldest goes first, as before.
-    heads = pr_heads()
+    # Among PR heads a feature goes first, oldest first within each kind. A feature PR names its dynamic test
+    # and waits on nothing else; a regress head is a non-feature PR's whole-suite check. 2026-11-09 climber
+    # #3168 (perf, evidence in, CI green but the lane) sat 6th behind five regress heads, ~3 h at ~27 min a run.
+    # Regress heads still take turns with gates, and the controller keeps at most 3 of them in flight.
+    heads = sorted(pr_heads(), key=lambda h: (mode_of(h[3]) == "regress", h[0]))
     gates = gate_queued()
     if heads and gates:
         last = last_kind()

@@ -298,6 +298,15 @@ class QueueOrder(unittest.TestCase):
         self.assertEqual(self.drain(), [("pr", 3200, h[0]), ("gate", g[0]), ("pr", 3201, h[1]), ("gate", g[1]),
                                         ("pr", 3202, h[2])])
 
+    def test_a_feature_head_goes_ahead_of_older_regress_heads(self):
+        r1, r2, f = "1" * 40, "2" * 40, "f" * 40
+        for pr, sha, age in ((3161, r1, 900), (3162, r2, 800)):
+            with open(self.put(self.q, f"{pr}-{sha}", age), "w") as fh:
+                fh.write("regress")
+            os.utime(os.path.join(self.q, f"{pr}-{sha}"), (self.now - age, self.now - age))
+        self.put(self.q, f"3168-{f}", 100)          # a feature, queued last
+        self.assertEqual(self.drain(), [("pr", 3168, f), ("pr", 3161, r1), ("pr", 3162, r2)])
+
     def test_with_no_head_waiting_the_gate_runs_and_with_no_gate_the_head_runs(self):
         g = "9" * 40
         self.put(self.gq, g, 60)
