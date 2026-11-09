@@ -172,5 +172,34 @@ class LaneRollScripts(unittest.TestCase):
         self.assertEqual(r.stdout.strip(), "root|131072|")
 
 
+class BehindMain(unittest.TestCase):
+    TEXT = ("    FAIL meta.automation_policy                        0.0s   GET / does not advertise\n"
+            "    FAIL volume.deep.retention_reads_only_what_changed    0.1s   gc/run ...\n")
+
+    def fake_git(self, behind=True, present=()):
+        class R:
+            def __init__(self, rc): self.returncode = rc
+        def g(*a, **kw):
+            if a[0] == "merge-base":
+                return R(1 if behind else 0)
+            if a[0] == "grep":
+                return R(0 if a[3] in present else 1)
+            return R(0)
+        return g
+
+    def test_a_head_behind_main_failing_only_checks_it_lacks_is_told_to_update(self):
+        note = w.behind_main_note("049b189d385b" + "0" * 28, self.TEXT, self.fake_git())
+        self.assertIn("behind main: 2 light check(s)", note)
+        self.assertIn("automation_policy, retention_reads_only_what_changed", note)
+        self.assertIn("update the branch", note)
+
+    def test_a_failure_on_a_check_the_head_has_stays_the_heads(self):
+        self.assertIsNone(w.behind_main_note("a" * 40, self.TEXT, self.fake_git(present=("automation_policy",))))
+
+    def test_a_head_that_contains_main_owns_its_failures(self):
+        self.assertIsNone(w.behind_main_note("a" * 40, self.TEXT, self.fake_git(behind=False)))
+        self.assertIsNone(w.behind_main_note("a" * 40, "no failures here", self.fake_git()))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -234,6 +234,29 @@ def roll(sha, bundle, proof, steps, label, pr=None):
     return rc, text
 
 
+FAILED_CHECK = re.compile(r"^\s+FAIL\s+([a-z0-9_]+(?:\.[a-z0-9_]+)+)\s", re.M)
+
+
+def behind_main_note(sha, text, git_=None):
+    """When the light proof failed only on checks the head does not have (main's harness runs on every head,
+    and a head behind main lacks the features main's newer checks test): what to say instead of 'light suite
+    failed'. None otherwise. #3141 049b189d3 (11-09): automation_policy, retention_reads_only_what_changed
+    and stored_budget_alert_levels were added on main after its base; all three failed on it."""
+    git_ = git_ or git
+    failed = sorted(set(FAILED_CHECK.findall(text)))
+    if not failed:
+        return None
+    if git_("merge-base", "--is-ancestor", "refs/heads/main", sha).returncode == 0:
+        return None                  # the head has main: its failures are its own
+    absent = [c for c in failed
+              if git_("grep", "-q", "-F", c.rsplit(".", 1)[-1], sha, "--", "verify/giga").returncode != 0]
+    if len(absent) != len(failed):
+        return None
+    names = ", ".join(c.rsplit(".", 1)[-1] for c in absent)[:80]
+    return (f"❌ behind main: {len(absent)} light check(s) added on main since fail on this head ({names}); "
+            f"update the branch · lane {sha[:9]}")
+
+
 def rows_of(outdir, checks):
     rows = {}
     try:
@@ -343,6 +366,8 @@ def run_one(pr, sha):
         rows = rows_of(outdir, checks)
         ok, desc, verdict_line, proof_s = prd.summarize(prep + "\n" + text, rows, checks, sha, rc)
         state, desc = prd.verdict_of(ok, desc, prep + "\n" + text, verdict_line, rc, sha)
+        if state == "failure" and "FAIL proof" in verdict_line:
+            desc = behind_main_note(sha, text) or desc
         write_result(pr, sha, state, desc, checks=rows, named=checks, roll=verdict_line[:240], proof=proof_s,
                      runner="bench", rundir=outdir)
         log(f"#{pr} {sha[:9]}: {state}: {desc}")
