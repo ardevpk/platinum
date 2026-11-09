@@ -392,7 +392,16 @@ def tidy(outdir, bundle):
     prune_files(BUN_CACHE, BUN_CACHE_S)
 
 
-def run_one(pr, sha):
+def mode_of(path):
+    """'regress' when the controller queued a PR that is not a feature (the light suite + lifecycle, no named
+    check required), else '' (a feature: it must name its dynamic test)."""
+    try:
+        return "regress" if open(path).read(64).strip() == "regress" else ""
+    except OSError:
+        return ""
+
+
+def run_one(pr, sha, mode=""):
     newer = superseded(pr, sha)
     if newer:
         write_result(pr, sha, "error", f"superseded by {newer[:9]} (queued after it): not run")
@@ -404,7 +413,7 @@ def run_one(pr, sha):
         write_result(pr, sha, "error", f"#{pr} moved to {head[:9]}: this head is no longer the PR's")
         return
     checks, ev = named_checks(pr, sha)
-    if not checks:
+    if not checks and mode != "regress":
         write_result(pr, sha, "failure", f"no dynamic test: {ev or f'evidence/{pr}-*.json'} names no verify/giga check")
         return
     main_sha = git("rev-parse", "refs/heads/main").stdout.strip()
@@ -445,7 +454,7 @@ def run_one(pr, sha):
         lifecycle = {"after": perf_of(f"{outdir}/perf.json"),
                      "before": perf_of(f"{PREPROD}/{ref}/perf.json") if ref else None}
         write_result(pr, sha, state, desc, checks=rows, named=checks, roll=verdict_line[:240], proof=proof_s,
-                     runner="bench", rundir=outdir, baseline=(ref or "")[:40], lifecycle=lifecycle)
+                     runner="bench", rundir=outdir, baseline=(ref or "")[:40], lifecycle=lifecycle, mode=mode or "feature")
         log(f"#{pr} {sha[:9]}: {state}: {desc}")
     finally:
         tidy(outdir, bundle)
@@ -621,7 +630,7 @@ def one_pass():
         return True
     for _, pr, sha, path in heads:
         try:
-            run_one(pr, sha)
+            run_one(pr, sha, mode_of(path))
         except Infra as e:
             log(f"#{pr} {sha[:9]}: infrastructure: {e}")
             write_result(pr, sha, "error", f"⚠️ lane run did not happen ({e}): resubmitted in 20 min")

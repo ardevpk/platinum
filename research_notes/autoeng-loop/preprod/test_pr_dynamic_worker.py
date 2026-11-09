@@ -254,7 +254,7 @@ class QueueOrder(unittest.TestCase):
         self.saved = {k: getattr(w, k) for k in ("Q", "GQ", "RES", "GRES", "run_one", "run_gate", "log", "sh",
                                                  "prune_files", "prune_old")}
         w.Q, w.GQ, w.RES, w.GRES = self.q, self.gq, self.res, self.gres
-        w.run_one = lambda pr, sha: self.ran.append(("pr", pr, sha))
+        w.run_one = lambda pr, sha, mode="": self.ran.append(("pr", pr, sha))
         w.run_gate = lambda sha, key=None: (self.ran.append(("gate", sha)) or ("success", "PASS", {}))
         w.log = lambda *_: None
         w.sh = lambda *_a, **_k: None          # never pkill anything from a test
@@ -377,3 +377,62 @@ class Lifecycle(unittest.TestCase):
         self.assertNotIn("/root/", s)
         self.assertIn("> /x/out/perf.json", s)
         self.assertNotIn("lane-perf", w.prd.steps_script("/g", ["a.b"], "/o"))
+
+
+class RegressMode(unittest.TestCase):
+    def test_the_queue_file_says_regress_and_anything_else_is_a_feature(self):
+        with tempfile.TemporaryDirectory() as t:
+            for body, want in (("regress", "regress"), ("", ""), ("regress\n", "regress"), ("other", "")):
+                p = os.path.join(t, "3154-" + "a" * 40)
+                open(p, "w").write(body)
+                self.assertEqual(w.mode_of(p), want)
+            self.assertEqual(w.mode_of(os.path.join(t, "missing")), "")
+
+    def test_a_head_with_no_named_check_runs_only_in_regress_mode(self):
+        calls = []
+        saved = {k: getattr(w, k) for k in ("superseded", "write_result", "fetch", "named_checks", "git", "sh", "stage")}
+        try:
+            w.superseded = lambda pr, sha: None
+            w.write_result = lambda pr, sha, state, desc, **k: calls.append((state, desc))
+            w.fetch = lambda pr, sha: sha
+            w.named_checks = lambda pr, sha: ([], "evidence/3154-x.json")
+            class Stop(Exception):
+                pass
+            def stop(*a, **k):
+                raise Stop()
+            w.git = stop                    # the first step after the named-check rule
+            w.run_one(3154, "a" * 40)
+            self.assertEqual(calls[-1][0], "failure")      # a feature must name its dynamic test
+            calls.clear()
+            with self.assertRaises(Stop):
+                w.run_one(3154, "a" * 40, "regress")       # regress goes on to the lane run
+            self.assertNotIn("failure", [c[0] for c in calls])
+        finally:
+            for k, v in saved.items():
+                setattr(w, k, v)
+
+    def test_a_regress_run_says_what_it_ran(self):
+        ok, desc, _, proof = w.prd.summarize("PASS roll git:aaaaaaaaaaaa; giga: 158 pass, 0 fail, 0 error, 6 skip; ch_round: PASS",
+                                             {}, [], "a" * 40, 0)
+        self.assertTrue(ok)
+        self.assertIn("light suite + lifecycle (no named check)", desc)
+        self.assertEqual(proof, "light 158/158")
+
+    def test_the_bridge_writes_regress_into_the_queue_file_and_refuses_another_word(self):
+        import subprocess
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "pr-dynamic-bridge.sh")).read()
+        with tempfile.TemporaryDirectory() as t:
+            body = (src.replace("/var/lib/pr-dynamic/queue", t + "/q").replace("/var/lib/release-gate/queue", t + "/gq")
+                    .replace("/var/lib/pr-dynamic/results", t + "/r").replace("/var/lib/release-gate/results", t + "/gr"))
+            script = os.path.join(t, "bridge.sh")
+            open(script, "w").write(body)
+            run = lambda c: subprocess.run(["/bin/bash", script], capture_output=True, text=True,
+                                           env={**os.environ, "SSH_ORIGINAL_COMMAND": c})
+            a, b = "a" * 40, "b" * 40
+            self.assertEqual(run(f"submit 3154 {a} regress").returncode, 0)
+            self.assertEqual(open(f"{t}/q/3154-{a}").read(), "regress")
+            self.assertEqual(run(f"submit 3141 {b}").returncode, 0)
+            self.assertEqual(open(f"{t}/q/3141-{b}").read(), "")
+            self.assertEqual(run(f"submit 3154 {b} rm").returncode, 2)
+            self.assertEqual(run(f"submit 3154 {b} regress extra").returncode, 2)
+            self.assertEqual(sorted(os.listdir(f"{t}/q")), [f"3141-{b}", f"3154-{a}"])   # no temp file left

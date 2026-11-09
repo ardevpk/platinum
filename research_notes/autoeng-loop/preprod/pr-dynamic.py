@@ -405,6 +405,8 @@ def summarize(text, rows, checks, sha, rc):
         st = (rows.get(c) or {}).get("status") or "not run"
         m = measured(rows.get(c) or {})
         parts.append(f"{c.rsplit('.', 1)[-1]} {st.upper()}" + (f" ({m})" if m and st == "pass" else ""))
+    if not checks:      # a PR that is not a feature: the light suite and the lifecycle probe are its run
+        parts.append("light suite + lifecycle (no named check)")
     head = "✅" if ok else "❌"
     why = ("" if roll_ok and proof_ok else
            "light suite failed, dynamic tests not run · " if "FAIL proof" in roll else
