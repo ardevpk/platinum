@@ -138,5 +138,17 @@ class Superseded(unittest.TestCase):
             self.assertIn("SUPERSEDED by " + "b" * 40, r.stdout)
 
 
+class Rows(unittest.TestCase):
+    def test_a_check_row_keeps_its_wall_time_for_the_panel(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "named.jsonl"), "w") as f:
+                f.write('{"header": true, "checks": ["a.b"]}\n')
+                f.write('{"check": "a.b", "status": "pass", "wall_ms": 3372, "timings": {}, "metrics": {}}\n')
+                f.write('{"check": "other", "status": "pass", "wall_ms": 1}\n')
+            rows = w.rows_of(d, ["a.b"])
+        self.assertEqual(list(rows), ["a.b"])
+        self.assertEqual(rows["a.b"]["wall_ms"], 3372)
+
+
 if __name__ == "__main__":
     unittest.main()

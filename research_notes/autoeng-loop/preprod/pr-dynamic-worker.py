@@ -246,8 +246,10 @@ def rows_of(outdir, checks):
         except ValueError:
             continue
         if isinstance(r, dict) and r.get("check") in checks:
+            # wall_ms: the PR report's panel draws a check's wall time when it records no timing or metric.
             rows[r["check"]] = {"status": r.get("status"), "detail": str(r.get("detail") or "")[:240],
-                                "timings": r.get("timings") or {}, "metrics": r.get("metrics") or {}}
+                                "timings": r.get("timings") or {}, "metrics": r.get("metrics") or {},
+                                "wall_ms": r.get("wall_ms") if isinstance(r.get("wall_ms"), (int, float)) else None}
     return rows
 
 
