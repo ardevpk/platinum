@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""pr-dynamic-worker.py: the bench CP's side of a feature PR's dynamic tests, so they no longer stop when
+the laptop sleeps (2026-11-08: the Mac runner was dark 15:35-17:40Z and most of the night).
+
+The controller (.github/workflows/pr-dynamic.yml, infra/ci/pr_dynamic_controller.py, #3117) decides which
+heads run and posts `Benchmaxxer / dynamic`; it reaches this machine only through the confined
+`submit`/`status` verbs (/opt/pr-dynamic-bridge/bridge.sh). Contract:
+  queue    /var/lib/pr-dynamic/queue/<pr>-<sha40>    an empty file; its mtime is the submit time
+  results  /var/lib/pr-dynamic/results/<sha40>.json  {"pr","sha","state","description","at", ...}
+           state: running | success | failure (the PR's) | error (the infrastructure's; resubmitted)
+
+For each queued head, oldest first, one at a time:
+  1. fetch the PR head into a shallow, partial mirror with a read-only deploy key; a head the PR has
+     moved past is dropped (the controller submits the new one)
+  2. read the giga checks its evidence names; none -> failure
+  3. stage main's giga (the light proof) and the head's giga, fresh, as giga-pr
+  4. lane-roll.sh --prepare on this machine: the host binaries built natively as giga-pr, prod's CH,
+     guest kernel, boot env and parity config from the snapshot the release gate leaves here
+  5. remote.sh as giga-pr with its lane-only keys, under lane-run with a plan-class label, so a release
+     gate waiting for the lane goes first; the named checks run in the same hold, at prod's DB round trip
+  6. the verdict (pr-dynamic.py's summarize and verdict_of: an outage is an error, not a failure)
+
+Nothing of a head runs as root here. Run by pr-dynamic-worker.service; `--once` handles one item.
+"""
+import argparse, importlib.util, json, os, re, shlex, shutil, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+AUTO = os.path.dirname(HERE)
+_spec = importlib.util.spec_from_file_location("prd", os.path.join(HERE, "pr-dynamic.py"))
+prd = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(prd)
+
+Q = "/var/lib/pr-dynamic/queue"
+RES = "/var/lib/pr-dynamic/results"
+G = "/var/lib/pr-dynamic/repo.git"
+RUNS = "/var/lib/giga-pr/runs"
+BUILD = "/var/lib/giga-pr/build"
+ROLL = "/var/lib/giga-pr-roll"
+SNAP = "/var/lib/lane-roll-cache/prod"
+USER = "giga-pr"
+NAME = re.compile(r"^([1-9][0-9]{0,6})-([0-9a-f]{40})$")
+BUNDLE = ("tree.tar.zst", "remote.sh", "ch_round.py", "cloud-hypervisor", "ch.sha256", "prod-config.tsv",
+          "ledger.seed", "boot.env", "vmlinux")
+GO_CACHE_MAX = 2 << 30
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S", time.gmtime()), *a, flush=True)
+
+
+def sh(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def git(*a, **kw):
+    return sh(["git", "-C", G, *a], **kw)
+
+
+def utc():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def write_result(pr, sha, state, description, **extra):
+    os.makedirs(RES, exist_ok=True)
+    d = {"pr": pr, "sha": sha, "state": state, "description": description[:139], "at": utc(), **extra}
+    tmp = f"{RES}/{sha}.json.tmp"
+    with open(tmp, "w") as f:
+        json.dump(d, f)
+    os.replace(tmp, f"{RES}/{sha}.json")
+
+
+def result_state(sha):
+    try:
+        return json.load(open(f"{RES}/{sha}.json")).get("state")
+    except (OSError, ValueError):
+        return None
+
+
+def queued():
+    """(mtime, pr, sha, path), oldest first."""
+    out = []
+    for f in os.listdir(Q) if os.path.isdir(Q) else []:
+        m = NAME.match(f)
+        if m:
+            p = os.path.join(Q, f)
+            try:
+                out.append((os.stat(p).st_mtime, int(m.group(1)), m.group(2), p))
+            except OSError:
+                pass
+    return sorted(out)
+
+
+class Infra(Exception):
+    """The infrastructure failed, not the PR: the result is an error, which the controller resubmits."""
+
+
+def fetch(pr, sha):
+    r = git("fetch", "-q", "--depth=1", "--filter=blob:none", "origin",
+            f"+refs/pull/{pr}/head:refs/pr/{pr}", "+refs/heads/main:refs/heads/main", "+refs/heads/prod:refs/heads/prod",
+            timeout=300)
+    if r.returncode != 0:
+        raise Infra(f"fetch failed: {r.stderr.strip()[-120:]}")
+    return git("rev-parse", f"refs/pr/{pr}").stdout.strip()
+
+
+def named_checks(pr, sha):
+    """The giga ids evidence/<pr>-*.json names at the head (read as data), and the first such file."""
+    files = [f for f in git("ls-tree", "--name-only", f"{sha}:evidence").stdout.split()
+             if re.fullmatch(rf"{pr}-[\w.-]+\.json", f)]
+    ids = []
+    for f in files:
+        try:
+            doc = json.loads(git("show", f"{sha}:evidence/{f}").stdout)
+        except ValueError:
+            continue
+        for t in doc.get("tests") or []:
+            m = prd.GIGA_ID.search(str(t.get("id", ""))) if isinstance(t, dict) and t.get("kind") == "giga" else None
+            if m and m.group(1) not in ids:
+                ids.append(m.group(1))
+    return ids, (f"evidence/{files[0]}" if files else None)
+
+
+def stage(sha, base):
+    """A commit's verify/giga (+ verify/compat, packages/sdk-py) under base/<rev>, giga-pr's, with its
+    lane-only targets.json. Returns the giga dir."""
+    rev = sha[:12]
+    root = f"{base}/{rev}"
+    paths = ["verify/giga", "verify/compat"]
+    if git("cat-file", "-e", f"{sha}:packages/sdk-py").returncode == 0:
+        paths.append("packages/sdk-py")
+    st = f"{root}.stage"
+    shutil.rmtree(st, ignore_errors=True)
+    os.makedirs(st)
+    a = subprocess.Popen(["git", "-C", G, "archive", "--format=tar", sha, *paths], stdout=subprocess.PIPE)
+    t = subprocess.run(["tar", "-x", "--no-same-owner", "-C", st], stdin=a.stdout)
+    if a.wait() != 0 or t.returncode != 0:
+        raise Infra(f"staging giga at {rev} failed")
+    os.makedirs(f"{root}/verify", exist_ok=True)
+    shutil.move(f"{st}/verify/giga", f"{root}/verify/giga")
+    if os.path.isdir(f"{st}/verify/compat"):
+        shutil.move(f"{st}/verify/compat", f"{root}/verify/giga/compat")
+    if os.path.isdir(f"{st}/packages"):
+        shutil.move(f"{st}/packages", f"{root}/packages")
+    shutil.rmtree(st, ignore_errors=True)
+    shutil.copy(f"/etc/{USER}/targets.json", f"{root}/verify/giga/targets.json")
+    sh(["chown", "-R", f"{USER}:{USER}", root])
+    sh(["chmod", "-R", "go-rwx", root])
+    return f"{root}/verify/giga"
+
+
+def prepare(sha):
+    """lane-roll.sh <sha> --prepare on this machine; returns (bundle dir, its stdout)."""
+    os.makedirs(BUILD, exist_ok=True)
+    # A systemd unit has no HOME, and lane-roll.sh (set -u) reads it for its default key paths.
+    env = dict(os.environ, HOME=os.environ.get("HOME") or "/root", LANE_REPO=G, BUILD_NATIVE_AS=USER,
+               PROD_SNAPSHOT=SNAP, PROD_REMOTE="origin", TMPDIR=BUILD, GIT_TERMINAL_PROMPT="0")
+    r = sh([os.path.join(AUTO, "lane-roll.sh"), sha, "--prepare"], env=env, timeout=2400)
+    out = re.sub(r"\x1b\[[0-9;]*m", "", r.stdout + r.stderr)   # lane-roll's log() colours its lines
+    m = re.search(r"prepared \(lane untouched\): (\S+)", out)
+    if r.returncode != 0 or not m:
+        raise Infra(f"bundle not prepared: {out.strip().splitlines()[-1][:110] if out.strip() else 'no output'}")
+    return m.group(1), out
+
+
+def roll(sha, bundle, proof, steps, label):
+    """remote.sh as giga-pr in its own dir under lane-run; returns (exit code, roll log + status)."""
+    rev = sha[:12]
+    R = f"{ROLL}/{rev}"
+    sh(["install", "-d", "-m", "750", "-o", "root", "-g", USER, ROLL])
+    shutil.rmtree(R, ignore_errors=True)
+    os.makedirs(f"{R}/dist")
+    for f in BUNDLE:
+        shutil.copy(f"{bundle}/{f}", f"{R}/{f}")
+    for f in os.listdir(f"{bundle}/dist"):
+        shutil.copy(f"{bundle}/dist/{f}", f"{R}/dist/{f}")
+    sh(["chown", "-R", f"{USER}:{USER}", R])
+    cmd = ["/usr/local/bin/lane-run", label, "--wait", "3600", "--",
+           "/usr/sbin/runuser", "-u", USER, "--", "/usr/bin/env", "HOME=/var/lib/giga-pr",
+           f"PT_LANE_KEYS=/etc/{USER}", f"PT_GIGA_OUT={R}", "/bin/bash", f"{R}/remote.sh", sha, "1", proof, steps]
+    with open(f"{R}/roll.log", "w") as out:
+        rc = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, timeout=3 * 3600).returncode
+    text = open(f"{R}/roll.log", errors="replace").read()
+    try:
+        text += "\n" + open(f"{R}/status").read()
+    except OSError:
+        pass
+    return rc, text
+
+
+def rows_of(outdir, checks):
+    rows = {}
+    try:
+        lines = open(f"{outdir}/named.jsonl").read().splitlines()
+    except OSError:
+        return rows
+    for line in lines:
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(r, dict) and r.get("check") in checks:
+            rows[r["check"]] = {"status": r.get("status"), "detail": str(r.get("detail") or "")[:240],
+                                "timings": r.get("timings") or {}, "metrics": r.get("metrics") or {}}
+    return rows
+
+
+def tidy(outdir, bundle):
+    """Disk is the bench's scarce thing (36 GB, the twin on it): every tree and bundle goes after a run."""
+    for d in (f"{outdir}/main", f"{outdir}/head"):
+        shutil.rmtree(d, ignore_errors=True)
+    if bundle:
+        shutil.rmtree(os.path.dirname(bundle), ignore_errors=True)
+    sh(["pkill", "-KILL", "-u", USER])
+    du = sh(["du", "-sb", "/var/lib/giga-pr/.cache/go-build"]).stdout.split()
+    if du and int(du[0]) > GO_CACHE_MAX:
+        sh(["runuser", "-u", USER, "--", "env", "HOME=/var/lib/giga-pr", "PATH=/usr/bin:/bin", "go", "clean", "-cache"])
+    git("gc", "--prune=now", "--quiet", timeout=600)
+
+
+def run_one(pr, sha):
+    write_result(pr, sha, "running", f"rolling the lane to {sha[:9]} (bench worker)")
+    head = fetch(pr, sha)
+    if head != sha:
+        write_result(pr, sha, "error", f"#{pr} moved to {head[:9]}: this head is no longer the PR's")
+        return
+    checks, ev = named_checks(pr, sha)
+    if not checks:
+        write_result(pr, sha, "failure", f"no dynamic test: {ev or f'evidence/{pr}-*.json'} names no verify/giga check")
+        return
+    main_sha = git("rev-parse", "refs/heads/main").stdout.strip()
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    outdir = f"{RUNS}/pr-{pr}-{sha[:12]}-{stamp}"
+    sh(["pkill", "-KILL", "-u", USER])
+    sh(["install", "-d", "-m", "700", "-o", USER, "-g", USER, outdir])
+    bundle = None
+    try:
+        proof = stage(main_sha, f"{outdir}/main")
+        gdir = stage(sha, f"{outdir}/head")
+        steps = f"{outdir}/steps.sh"
+        with open(steps, "w") as f:
+            f.write(prd.steps_script(gdir, checks, outdir))
+        sh(["chown", f"{USER}:{USER}", steps])
+        os.chmod(steps, 0o700)
+        log(f"#{pr} {sha[:9]}: preparing the bundle, then {checks}")
+        bundle, prep = prepare(sha)
+        log(f"#{pr} {sha[:9]}: rolling the lane")
+        rc, text = roll(sha, bundle, proof, steps, f"cont-prdyn-{pr}-{sha[:12]}")
+        rows = rows_of(outdir, checks)
+        ok, desc, verdict_line, proof_s = prd.summarize(prep + "\n" + text, rows, checks, sha, rc)
+        state, desc = prd.verdict_of(ok, desc, prep + "\n" + text, verdict_line, rc, sha)
+        write_result(pr, sha, state, desc, checks=rows, named=checks, roll=verdict_line[:240], proof=proof_s,
+                     runner="bench", rundir=outdir)
+        log(f"#{pr} {sha[:9]}: {state}: {desc}")
+    finally:
+        tidy(outdir, bundle)
+
+
+def one_pass():
+    for _, pr, sha, path in queued():
+        if result_state(sha) in ("success", "failure"):
+            os.unlink(path)          # settled: the controller has (or will post) it
+            continue
+        try:
+            run_one(pr, sha)
+        except Infra as e:
+            log(f"#{pr} {sha[:9]}: infrastructure: {e}")
+            write_result(pr, sha, "error", f"⚠️ lane run did not happen ({e}): resubmitted in 20 min")
+        except Exception as e:      # never leave a head at running
+            log(f"#{pr} {sha[:9]}: worker error: {e!r}")
+            write_result(pr, sha, "error", f"⚠️ worker error: {str(e)[:100]}")
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return True                 # one head per pass
+    return False
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--once", action="store_true")
+    a = ap.parse_args()
+    if os.geteuid() != 0:
+        sys.exit("pr-dynamic-worker runs as root (it drops to giga-pr for everything of a head)")
+    while True:
+        try:
+            worked = one_pass()
+        except Exception as e:
+            log(f"pass failed: {e!r}")
+            worked = False
+        if a.once:
+            return
+        time.sleep(5 if worked else 30)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,22 @@
+# /etc/systemd/system/pr-dynamic-worker.service on the bench CP (78.232.61.137).
+# The bench side of PR-level dynamic tests: pr-dynamic-worker.py takes heads from
+# /var/lib/pr-dynamic/queue (the controller's `submit`, .github/workflows/pr-dynamic.yml)
+# and writes /var/lib/pr-dynamic/results/<sha>.json (its `status`). Runs main's reviewed copy
+# from /opt/pr-dynamic-worker/current; everything of a head runs as giga-pr.
+[Unit]
+Description=pr-dynamic worker: feature PR heads on the load lane, unprivileged
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=HOME=/root
+ExecStart=/usr/bin/python3 -I /opt/pr-dynamic-worker/current/research_notes/autoeng-loop/preprod/pr-dynamic-worker.py
+Restart=always
+RestartSec=30
+Nice=10
+StandardOutput=append:/var/log/pr-dynamic-worker.log
+StandardError=append:/var/log/pr-dynamic-worker.log
+
+[Install]
+WantedBy=multi-user.target

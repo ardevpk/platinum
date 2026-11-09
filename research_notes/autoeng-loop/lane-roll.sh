@@ -68,7 +68,8 @@ done
 [ -n "$REV" ] || { sed -n '2,10p' "$0"; exit 2; }
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-REPO=$(git -C "$HERE" rev-parse --show-toplevel)
+# LANE_REPO: the git repository holding <sha> (the bench worker's mirror); default: the one this script is in.
+REPO=${LANE_REPO:-$(git -C "$HERE" rev-parse --show-toplevel)}
 SHA=$(git -C "$REPO" rev-parse --verify "${REV}^{commit}")
 SHA12=${SHA:0:12}
 
@@ -93,6 +94,20 @@ case "$GIGA_DIR" in *[!A-Za-z0-9/._-]*) echo "GIGA_DIR: letters, digits and / . 
 PROD_REMOTE=${PROD_REMOTE:-gh}
 BUILD_WITH=${BUILD_WITH:-}
 RUN_AS=${RUN_AS:-}
+# The bench worker (pr-dynamic-worker.py, --prepare on the bench CP itself):
+#   BUILD_NATIVE_AS=<user>  build the host binaries natively as that unprivileged user (the bench has no
+#                           docker), with the same go build lines as infra/build-host-binaries.sh
+#   PROD_SNAPSHOT=<dir>     prod's CH, guest kernel, boot env and parity config from the snapshot the
+#                           release gate leaves on the bench (no prod credential on the bench CP)
+BUILD_NATIVE_AS=${BUILD_NATIVE_AS:-}
+PROD_SNAPSHOT=${PROD_SNAPSHOT:-}
+case "$BUILD_NATIVE_AS" in ''|giga-pr) ;; *) echo "BUILD_NATIVE_AS: only giga-pr" >&2; exit 2 ;; esac
+if [ -n "$PROD_SNAPSHOT" ]; then
+  for f in cloud-hypervisor ch.sha256 boot.env prod-config.tsv; do
+    [ -s "$PROD_SNAPSHOT/$f" ] || { echo "PROD_SNAPSHOT: $PROD_SNAPSHOT/$f missing" >&2; exit 2; }
+  done
+  CH_BIN=$PROD_SNAPSHOT/cloud-hypervisor; CH_WANT=$(cut -c1-12 "$PROD_SNAPSHOT/ch.sha256")
+fi
 case "$RUN_AS" in ''|giga-pr) ;; *) echo "RUN_AS: only giga-pr (the bench user with lane-only keys)" >&2; exit 2 ;; esac
 [ -z "$BUILD_WITH" ] || [ -s "$BUILD_WITH" ] || { echo "BUILD_WITH=$BUILD_WITH is not a file" >&2; exit 2; }
 
@@ -110,8 +125,11 @@ fi
 log "lane roll to git:$SHA12 ($(git -C "$REPO" log -1 --format=%s "$SHA" | cut -c1-90))"
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/lane-roll.XXXXXX")
+PREPARED=0
 cleanup() {
-  [ "$PREPARE" = 1 ] || rm -rf "$WORK"
+  # --prepare keeps WORK (the bundle is in it) only when the bundle was prepared: a failed build on the
+  # bench worker left ~120 MB a time on a 36 GB disk.
+  [ "$PREPARE" = 1 ] && [ "$PREPARED" = 1 ] || rm -rf "$WORK"
 }
 trap cleanup EXIT
 B="$WORK/bundle"; mkdir -p "$B/dist"
@@ -123,7 +141,37 @@ if [ -n "$BUILD_WITH" ]; then
   cp "$BUILD_WITH" "$WORK/tree/infra/build-host-binaries.sh"
   log "build script: $BUILD_WITH (trusted), not the head's own"
 fi
-( cd "$WORK/tree" && VERSION=git:$SHA12 bash infra/build-host-binaries.sh ) | tail -1
+if [ -n "$BUILD_NATIVE_AS" ]; then
+  # The head's tree is the user's; only its Go and C sources are compiled (CGO off: go build runs none
+  # of them), its Makefile for pt-volfs runs as that user. No script of the head runs here.
+  chmod 711 "$WORK"   # mktemp -d is 0700: the user must reach its tree, and only its tree
+  chown -R "$BUILD_NATIVE_AS:$BUILD_NATIVE_AS" "$WORK/tree"
+  # pt-volfs links libext2fs statically, and this machine's (Ubuntu 24.04, e2fsprogs 1.47.0) lacks what
+  # its source calls (ext2fs_set_dtime): the release gate's own pt-volfs build (docker, debian trixie)
+  # is used when the head's pt-volfs source tree is the one it was built from.
+  volfs_tree=$(git -C "$REPO" rev-parse "$SHA:hosts/host-agent/cmd/pt-volfs" 2>/dev/null || true)
+  volfs_from_snapshot=0
+  if [ -n "$PROD_SNAPSHOT" ] && [ -s "$PROD_SNAPSHOT/pt-volfs" ] && [ -n "$volfs_tree" ] \
+     && [ "$volfs_tree" = "$(cat "$PROD_SNAPSHOT/pt-volfs.tree" 2>/dev/null)" ]; then volfs_from_snapshot=1; fi
+  runuser -u "$BUILD_NATIVE_AS" -- env -i PATH=/usr/local/go/bin:/usr/bin:/bin HOME="$(getent passwd "$BUILD_NATIVE_AS" | cut -d: -f6)" \
+    GOTOOLCHAIN=auto CGO_ENABLED=0 GOOS=linux GOARCH=amd64 VERSION="git:$SHA12" VOLFS_SKIP="$volfs_from_snapshot" bash -c '
+    set -euo pipefail; cd "$1"; mkdir -p dist; D=$PWD/dist
+    (cd hosts/host-agent && go build -buildvcs=false -ldflags="-s -w -X main.agentVersion=$VERSION" -o "$D/host-agent" ./cmd/host-agent)
+    (cd hosts/host-agent && go build -buildvcs=false -ldflags="-s -w -X main.agentVersion=$VERSION" -o "$D/cache-agent" ./cmd/cache-agent)
+    (cd hosts/invm-agent && go build -buildvcs=false -ldflags="-s -w" -o "$D/invm-agent" ./cmd/invm-agent)
+    (cd hosts/pt-ka && go build -buildvcs=false -ldflags="-s -w" -o "$D/pt-ka" .)
+    if [ "$VOLFS_SKIP" != 1 ]; then
+      t=$(mktemp -d); cp hosts/host-agent/cmd/pt-volfs/main.c hosts/host-agent/cmd/pt-volfs/Makefile "$t/"
+      make -s -C "$t" OUT="$D/pt-volfs"; rm -rf "$t"
+    fi
+    echo "built natively as $(id -un)"' _ "$WORK/tree" | tail -1
+  if [ "$volfs_from_snapshot" = 1 ]; then
+    cp "$PROD_SNAPSHOT/pt-volfs" "$WORK/tree/dist/pt-volfs"
+    log "pt-volfs: the release gate's build (source tree ${volfs_tree:0:12} unchanged)"
+  fi
+else
+  ( cd "$WORK/tree" && VERSION=git:$SHA12 bash infra/build-host-binaries.sh ) | tail -1
+fi
 for bin in host-agent cache-agent invm-agent pt-ka pt-volfs; do
   [ -s "$WORK/tree/dist/$bin" ] || die "build left no dist/$bin"
   cp "$WORK/tree/dist/$bin" "$B/dist/$bin"
@@ -159,13 +207,20 @@ log "CH ${ch_sha:0:12}: every patch marker present"
 # host.env and the guest vmlinux it boots. The gate's parity table (preprod-gate.sh 3b) showed the
 # lane booting the stock Ubuntu kernel without THP or the cmdline trims, the very gap that made prod's
 # node-7 200 ms slower on 2026-11-04: a lane that differs there cannot see a regression there.
+if [ -n "$PROD_SNAPSHOT" ]; then
+  cp "$PROD_SNAPSHOT/boot.env" "$B/boot.env"
+  if [ -s "$PROD_SNAPSHOT/vmlinux" ]; then cp "$PROD_SNAPSHOT/vmlinux" "$B/vmlinux"; else : > "$B/vmlinux"; fi
+  log "prod snapshot: $PROD_SNAPSHOT (taken $(cat "$PROD_SNAPSHOT/taken_at" 2>/dev/null || echo '?'))"
+else
 ssh -i "$PROD_KEY" "${SSHO[@]}" "$PROD_CH_HOST" \
   'sudo -n grep -hE "^(PT_GUEST_[A-Z_]+|PT_TEMPLATE_COMPACTION)=" /etc/platinum/host.env' > "$B/boot.env" || : > "$B/boot.env"
 ssh -i "$PROD_KEY" "${SSHO[@]}" "$PROD_CH_HOST" 'sudo -n cat /var/platinum/data/templates/_kernel/vmlinux' > "$B/vmlinux" || : > "$B/vmlinux"
+fi
 if [ -s "$B/vmlinux" ] && ! grep -aq 'Linux version 6\.' "$B/vmlinux"; then die "prod's guest vmlinux does not read as a Linux kernel"; fi
 log "prod boot path: $(wc -l < "$B/boot.env" | tr -d ' ') host.env keys, guest vmlinux $( [ -s "$B/vmlinux" ] && sha256 "$B/vmlinux" | cut -c1-12 || echo none)"
 
 # 3. prod's capacity and limit config, read-only
+if [ -n "$PROD_SNAPSHOT" ]; then cp "$PROD_SNAPSHOT/prod-config.tsv" "$B/prod-config.tsv"; else
 ssh -i "$PROD_KEY" "${SSHO[@]}" "$PROD_CP" \
   'sudo -n bash -c "set -a; . /etc/platinum.env; set +a; psql \"\$DATABASE_URL\" -X -q -At -v ON_ERROR_STOP=1"' \
   > "$B/prod-config.tsv" <<'SQL'
@@ -177,6 +232,7 @@ SELECT key || E'\t' || value::text FROM app_config
  ORDER BY key;
 ROLLBACK;
 SQL
+fi
 [ -s "$B/prod-config.tsv" ] || die "prod config read returned nothing"
 log "prod config: $(wc -l < "$B/prod-config.tsv" | tr -d ' ') parity keys read"
 
@@ -439,6 +495,7 @@ rm -rf "$T" "$D/tree.tar"
 REMOTE
 chmod +x "$B/remote.sh"
 if [ "$PREPARE" = 1 ]; then
+  PREPARED=1
   log "prepared (lane untouched): $B"; ls -l "$B" "$B/dist"; exit 0
 fi
 
@@ -481,6 +538,14 @@ put_cached "$B/cloud-hypervisor" cloud-hypervisor
 put_cached "$B/vmlinux" vmlinux
 tar -C "$B/dist" -cf - . | zstd -q -T0 -3 | bench "zstd -dq | tar -x --no-same-owner -C $R/dist"
 [ -z "$RUN_AS" ] || bench "chown -R $RUN_AS:$RUN_AS $R"
+if [ -z "$RUN_AS" ] && [ -z "$PROD_SNAPSHOT" ]; then
+  # The release gate's prod reads, kept for the bench worker, which holds no prod credential.
+  S=/var/lib/lane-roll-cache/prod
+  volfs_tree=$(git -C "$REPO" rev-parse "$SHA:hosts/host-agent/cmd/pt-volfs" 2>/dev/null || true)
+  bench "install -d -m 700 $S && cp $R/cloud-hypervisor $R/ch.sha256 $R/boot.env $R/prod-config.tsv $S/ && cp $R/vmlinux $S/vmlinux \
+         && cp $R/dist/pt-volfs $S/pt-volfs && echo '$volfs_tree' > $S/pt-volfs.tree && date -u +%FT%TZ > $S/taken_at" \
+    || log "note: the bench's prod snapshot was not refreshed"
+fi
 log "bundle on $BENCH:$R; waiting for the lane lock (up to ${LOCK_WAIT}s), then rolling"
 bench "systemd-run --quiet --collect --unit lane-roll-$SHA12 -p WorkingDirectory=$R \
   -p StandardOutput=append:$R/roll.log -p StandardError=append:$R/roll.log \
