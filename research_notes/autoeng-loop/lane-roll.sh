@@ -227,7 +227,10 @@ ssh -i "$PROD_KEY" "${SSHO[@]}" "$PROD_CP" \
 BEGIN READ ONLY;
 SELECT key || E'\t' || value::text FROM app_config
  WHERE (key LIKE 'limits.%' OR key LIKE 'placement.%' OR key LIKE 'overcommit.%'
-        OR key LIKE 'create.%' OR key LIKE 'backup.%')
+        OR key LIKE 'create.%' OR key LIKE 'backup.%'
+        -- product switches a feature PR's dynamic test needs on the lane as prod has them: the lane's
+        -- root-volume default (off) refused #3097's root_disk check with 404 while prod has it on
+        OR key IN ('flags.vol_root_volume_enabled'))
    AND key NOT IN ('limits.org_overrides', 'placement.regions')
  ORDER BY key;
 ROLLBACK;
