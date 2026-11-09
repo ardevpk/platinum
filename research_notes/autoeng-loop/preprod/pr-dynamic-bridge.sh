@@ -26,15 +26,7 @@ submit)
   # send it to the back.
   # regress (a PR that is not a feature): the file says so, and the worker runs the light suite + lifecycle
   # without a named check. Written aside and renamed in, so the worker never reads it half written.
-  # A new head of a PR already in line takes that PR's place (its oldest entry's mtime): a fix pushed while
-  # waiting must not send the PR behind PRs queued after it. The worker drops the superseded head.
-  # (#3193 2026-11-09: a giga fix pushed at 18:20 sent it from 17:58 to behind #3192, queued 18:02.)
-  if [ ! -e "$Q/$PR-$SHA" ]; then
-    printf '%s' "$MODE" > "$Q/.$PR-$SHA.tmp" || exit 1
-    old=$(ls -tr "$Q/$PR"-[0-9a-f]* 2>/dev/null | head -1 || true)
-    if [ -n "$old" ]; then touch -r "$old" "$Q/.$PR-$SHA.tmp"; fi
-    mv -f "$Q/.$PR-$SHA.tmp" "$Q/$PR-$SHA"
-  fi
+  if [ ! -e "$Q/$PR-$SHA" ]; then printf '%s' "$MODE" > "$Q/.$PR-$SHA.tmp" && mv -f "$Q/.$PR-$SHA.tmp" "$Q/$PR-$SHA"; fi
   printf '{"submitted":true,"pr":%s,"sha":"%s"}\n' "$PR" "$SHA" ;;
 status)
   [ "${#A[@]}" -eq 2 ] && [[ ${A[1]} =~ ^[0-9a-f]{40}$ ]] || { echo '{"error":"usage: status <sha40>"}'; exit 2; }
