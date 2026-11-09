@@ -390,10 +390,11 @@ class RegressMode(unittest.TestCase):
 
     def test_a_head_with_no_named_check_runs_only_in_regress_mode(self):
         calls = []
-        saved = {k: getattr(w, k) for k in ("superseded", "write_result", "fetch", "named_checks", "git", "sh", "stage", "merge_of")}
+        saved = {k: getattr(w, k) for k in ("superseded", "write_result", "fetch", "named_checks", "git", "sh", "stage", "merge_of", "changed_files")}
         try:
             w.superseded = lambda pr, sha: None
             w.merge_of = lambda pr, sha: None
+            w.changed_files = lambda tested, head: ["apps/api/src/x.ts"]
             w.write_result = lambda pr, sha, state, desc, **k: calls.append((state, desc))
             w.fetch = lambda pr, sha: sha
             w.named_checks = lambda pr, sha: ([], "evidence/3154-x.json")
@@ -486,3 +487,47 @@ class MergeOf(unittest.TestCase):
         self.assertIn('f"{Q}/{pr}-{head or sha}"', src)
         run = inspect.getsource(w.run_one)
         self.assertIn("roll(tested, bundle, proof, steps, f\"cont-prdyn-{pr}-{sha[:12]}\", pr=pr, head=sha)", run)
+
+
+class FullSuite(unittest.TestCase):
+    """Owner 2026-11-09: every PR runs the whole suite before merge; a PR with no runtime code stays light."""
+
+    def test_only_a_pr_that_touches_nothing_shipped_stays_light(self):
+        light = ["evidence/3171-x.json", "research_notes/a/b.md", "docs/x.md", ".github/workflows/q.yml",
+                 "infra/ci/test_lanes.py", "README.md", "reports/r.md"]
+        self.assertFalse(w.needs_full(light))
+        for f in ("apps/api/src/adminRollups.ts", "hosts/host-agent/main.go", "verify/giga/checks.py",
+                  "infra/deploy-hosts.sh", "packages/sdk-py/x.py", "apps/web/page.tsx"):
+            self.assertTrue(w.needs_full(light + [f]), f)
+        self.assertTrue(w.needs_full(None))       # cannot tell: the whole suite
+        self.assertTrue(w.needs_full([]))
+
+    def rows(self, d, name, statuses):
+        p = os.path.join(d, name)
+        os.makedirs(d, exist_ok=True)
+        with open(p, "w") as f:
+            f.write(__import__("json").dumps({"run": "x", "header": True, "checks": list(statuses)}) + "\n")
+            for c, st in statuses.items():
+                f.write(__import__("json").dumps({"check": c, "status": st}) + "\n")
+
+    def test_a_heavy_failure_counts_only_when_the_reference_passed_it_and_it_is_not_known(self):
+        with tempfile.TemporaryDirectory() as t:
+            run, ref, known = os.path.join(t, "run"), os.path.join(t, "ref"), os.path.join(t, "known.txt")
+            self.rows(run, "giga-full.jsonl", {"a.one": "pass", "a.two": "fail", "a.three": "error", "a.four": "fail", "a.skip": "skip"})
+            self.rows(ref, "giga-full.jsonl", {"a.one": "pass", "a.two": "pass", "a.three": "fail", "a.four": "pass"})
+            open(known, "w").write("# known\na.four flaky on the lane, tracked\n")
+            s = w.full_summary(run, ref, known)
+            self.assertEqual(s["new"], ["a.two"])                       # passed on the reference: the PR's
+            self.assertEqual(sorted(s["known"]), ["a.four", "a.three"])  # failed on the reference / known
+            self.assertEqual((s["pass"], s["fail"], s["skip"], s["total"]), (1, 3, 1, 5))
+            self.assertIsNone(w.full_summary(os.path.join(t, "empty"), ref, known))   # no rows: not a pass
+
+    def test_the_heavy_tiers_run_after_the_named_checks_from_mains_giga(self):
+        s = w.prd.steps_script("/x/head/verify/giga", ["lifecycle.delete_twice_then_404"], "/x/out",
+                               perf={"script": "/opt/w/lane-perf.py", "giga": "/x/main/verify/giga", "cycles": 10},
+                               full="/x/main/verify/giga")
+        self.assertLess(s.index("--check lifecycle.delete_twice_then_404"), s.index("--cost heavy"))
+        self.assertLess(s.index("--cost heavy"), s.index("--cost destructive"))
+        self.assertIn("cd /x/main/verify/giga\n", s[s.index("named.log | cut"):])
+        self.assertIn("--out /x/out/giga-full.jsonl", s)
+        self.assertNotIn("--cost heavy", w.prd.steps_script("/g", ["a.b"], "/o"))   # light-only run

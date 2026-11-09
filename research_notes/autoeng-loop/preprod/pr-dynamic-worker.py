@@ -151,6 +151,68 @@ def merge_of(pr, sha):
     return m if len(parents) == 2 and parents[1] == sha else None
 
 
+# A PR that changes only these runs the light suite and the lifecycle probe: heavy and destructive checks
+# exercise the product, and none of these paths ships in it. Anything else runs the whole suite.
+LIGHT_ONLY = re.compile(r"^(evidence/|research_notes/|docs/|reports/|\.github/|infra/ci/|[^/]+\.md$)")
+
+
+def changed_files(tested, head):
+    """The files the PR changes: from the merge's first parent (main when GitHub merged it) to the merge; for a
+    bare head, from main's tip (wider, which only errs toward the whole suite). None when it cannot tell."""
+    if tested != head:
+        parents = re.findall(r"^parent ([0-9a-f]{40})$", git("cat-file", "commit", tested).stdout, re.M)
+        if len(parents) != 2:
+            return None
+        base = parents[0]
+        if git("cat-file", "-e", f"{base}^{{tree}}").returncode != 0 and \
+                git("fetch", "-q", "--depth=1", "--filter=blob:none", "origin", base, timeout=300).returncode != 0:
+            return None
+    else:
+        base = "refs/heads/main"
+    r = git("diff", "--name-only", base, tested)
+    return r.stdout.split() if r.returncode == 0 else None
+
+
+def needs_full(files):
+    """True unless the PR provably changes only LIGHT_ONLY paths."""
+    return not files or any(not LIGHT_ONLY.match(f) for f in files)
+
+
+def full_summary(outdir, ref_dir, known_path=None):
+    """The heavy and destructive tiers of a PR run, judged as the release gate judges them: a check fails the PR
+    only when it is not a known failure and did not fail on the reference run. None when the tiers left no rows."""
+    def statuses(path):
+        out = {}
+        try:
+            for line in open(path):
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(r, dict) and r.get("check") and not r.get("header"):
+                    out[r["check"]] = r.get("status")
+        except OSError:
+            pass
+        return out
+    got = statuses(f"{outdir}/giga-full.jsonl")
+    if not got:
+        return None
+    ref = statuses(f"{ref_dir}/giga-full.jsonl") if ref_dir else {}
+    known = set()
+    try:
+        for line in open(known_path or os.path.join(HERE, "known-failures.txt")):
+            line = line.strip()
+            if line and not line.startswith("#"):
+                known.add(line.split()[0])
+    except OSError:
+        pass
+    fails = sorted(c for c, st in got.items() if st in ("fail", "error"))
+    new = [c for c in fails if c not in known and ref.get(c) not in ("fail", "error")]
+    return {"pass": sum(1 for st in got.values() if st == "pass"), "fail": len(fails),
+            "skip": sum(1 for st in got.values() if st == "skip"), "total": len(got), "new": new,
+            "known": [c for c in fails if c not in new]}
+
+
 def named_checks(pr, sha):
     """The giga ids evidence/<pr>-*.json names at the head (read as data), and the first such file."""
     files = [f for f in git("ls-tree", "--name-only", f"{sha}:evidence").stdout.split()
@@ -433,6 +495,10 @@ def run_one(pr, sha, mode=""):
     tested = merge_of(pr, sha) or sha
     if tested != sha:
         log(f"#{pr} {sha[:9]}: rolling its merge into main, {tested[:9]} (the commit CI tests)")
+    files = changed_files(tested, sha)
+    run_full = needs_full(files)
+    log(f"#{pr} {sha[:9]}: {'the whole suite' if run_full else 'light suite only (no runtime code changed)'}"
+        f"{'' if files is None else f' ({len(files)} file(s) changed)'}")
     checks, ev = named_checks(pr, sha)
     if not checks and mode != "regress":
         write_result(pr, sha, "failure", f"no dynamic test: {ev or f'evidence/{pr}-*.json'} names no verify/giga check")
@@ -449,7 +515,8 @@ def run_one(pr, sha, mode=""):
         steps = f"{outdir}/steps.sh"
         with open(steps, "w") as f:
             f.write(prd.steps_script(gdir, checks, outdir, perf={"script": os.path.join(HERE, "lane-perf.py"),
-                                                                 "giga": proof, "cycles": PERF_CYCLES}))
+                                                                 "giga": proof, "cycles": PERF_CYCLES},
+                                     full=proof if run_full else None))
         sh(["chown", f"{USER}:{USER}", steps])
         os.chmod(steps, 0o700)
         log(f"#{pr} {sha[:9]}: preparing the bundle, then {checks}")
@@ -469,13 +536,25 @@ def run_one(pr, sha, mode=""):
                 rows[c]["before"] = b
         ok, desc, verdict_line, proof_s = prd.summarize(prep + "\n" + text, rows, checks, tested, rc)
         state, desc = prd.verdict_of(ok, desc, prep + "\n" + text, verdict_line, rc, sha)
+        full = full_summary(outdir, f"{PREPROD}/{ref}" if ref else None) if run_full else None
+        if run_full and state == "success":
+            if not full:
+                state, desc = "error", f"⚠️ heavy and destructive tiers left no results: the runner tries again · lane {tested[:9]}"
+            elif full["new"]:
+                names = ", ".join(c.rsplit(".", 1)[-1] for c in full["new"][:4])
+                state = "failure"
+                desc = (f"❌ heavy/destructive: {len(full['new'])} failing that pass on the reference ({names}) · "
+                        + desc.lstrip("✅ "))
+            else:
+                desc = desc.replace(" · lane ", f" · heavy+destructive {full['pass']}/{full['total'] - full['skip']} · lane ", 1)
         if state == "failure" and "FAIL proof" in verdict_line and tested == sha:
             desc = behind_main_note(sha, text) or desc
         # Create / resume / stop / exec on the lane, this head vs the reference run's lane-perf. Informational.
         lifecycle = {"after": perf_of(f"{outdir}/perf.json"),
                      "before": perf_of(f"{PREPROD}/{ref}/perf.json") if ref else None}
         write_result(pr, sha, state, desc, checks=rows, named=checks, roll=verdict_line[:240], proof=proof_s,
-                     runner="bench", rundir=outdir, baseline=(ref or "")[:40], lifecycle=lifecycle, mode=mode or "feature", tested=tested)
+                     runner="bench", rundir=outdir, baseline=(ref or "")[:40], lifecycle=lifecycle, mode=mode or "feature", tested=tested,
+                     suite="full" if run_full else "light", full=full)
         log(f"#{pr} {sha[:9]}: {state}: {desc}")
     finally:
         tidy(outdir, bundle)

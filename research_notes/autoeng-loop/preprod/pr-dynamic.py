@@ -261,7 +261,7 @@ if [ ! -f $G/giga.py ]; then rm -rf $T.stage && mkdir -p $T.stage && tar -x -C $
     return rev, g
 
 
-def steps_script(gdir, checks, outdir, perf=None):
+def steps_script(gdir, checks, outdir, perf=None, full=None):
     """The steps lane-roll.sh runs inside its own lane hold, as giga-pr (RUN_AS): the named checks, at
     prod's DB round trip. Nothing here is root's: the lane CP key is giga-pr's lane-only copy.
     perf = {"script", "giga", "cycles"}: lane-perf first (create / exec / stop / resume / exec, the
@@ -287,6 +287,17 @@ def steps_script(gdir, checks, outdir, perf=None):
         lines.append(f"python3 -I giga.py run --target lane --check {shlex.quote(c)} "
                      f"--parallel 1 --out {outdir}/named.jsonl --label pr-dynamic >> {outdir}/named.log 2>&1 || true")
     lines.append(f"grep -E '^(PASS|FAIL|ERROR|SKIP) ' {outdir}/named.log | cut -c1-200")
+    if full:
+        # The release gate's heavy and destructive tiers, from main's giga (a PR cannot loosen the checks that
+        # judge it), heavy two at a time, destructive alone, both into one file (owner 2026-11-09: every PR runs
+        # the whole suite before merge).
+        g = (f"python3 -I giga.py run --target lane --only correctness --out {outdir}/giga-full.jsonl "
+             f"--label pr-full")
+        lines += [f"cd {shlex.quote(full)}",
+                  "echo \"[$(date -u +%T)] giga correctness: heavy (parallel 2), then destructive (serial)\"",
+                  f"{g} --cost heavy --parallel 2 --max-sandboxes 300 >> {outdir}/full.log 2>&1 || true",
+                  f"{g} --cost destructive --parallel 1 --max-sandboxes 60 >> {outdir}/full.log 2>&1 || true",
+                  f"grep -E '^(FAIL|ERROR) ' {outdir}/full.log | cut -c1-200"]
     return "\n".join(lines) + "\n"
 
 
