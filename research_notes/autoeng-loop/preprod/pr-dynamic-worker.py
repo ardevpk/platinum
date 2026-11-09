@@ -26,6 +26,7 @@ import argparse, importlib.util, json, os, re, shlex, shutil, subprocess, sys, t
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 AUTO = os.path.dirname(HERE)
+LINK = os.path.dirname(os.path.dirname(AUTO))  # /opt/pr-dynamic-worker/current on the bench (abspath keeps the link)
 _spec = importlib.util.spec_from_file_location("prd", os.path.join(HERE, "pr-dynamic.py"))
 prd = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(prd)
@@ -42,6 +43,12 @@ NAME = re.compile(r"^([1-9][0-9]{0,6})-([0-9a-f]{40})$")
 BUNDLE = ("tree.tar.zst", "remote.sh", "ch_round.py", "cloud-hypervisor", "ch.sha256", "prod-config.tsv",
           "ledger.seed", "boot.env", "vmlinux")
 GO_CACHE_MAX = 2 << 30
+# Per-run outputs (the verdict is already in RES) and bun's code cache under /tmp grow without bound: on
+# 11-09 the cache alone was 5.9 GB and the bench root sat at 93 %.
+OLD_RUN_S = 2 * 86400
+KEEP_RUNS = 4
+BUN_CACHE = "/tmp/node-compile-cache"
+BUN_CACHE_S = 12 * 3600
 
 
 def log(*a):
@@ -204,6 +211,39 @@ def rows_of(outdir, checks):
     return rows
 
 
+def prune_old(root, keep=KEEP_RUNS, age=OLD_RUN_S, now=None):
+    """Remove root's subdirectories older than `age`, never the `keep` newest. Returns what went."""
+    now = time.time() if now is None else now
+    try:
+        ds = [e for e in os.scandir(root) if e.is_dir(follow_symlinks=False)]
+    except FileNotFoundError:
+        return []
+    ds.sort(key=lambda e: e.stat(follow_symlinks=False).st_mtime, reverse=True)
+    gone = []
+    for e in ds[keep:]:
+        if now - e.stat(follow_symlinks=False).st_mtime > age:
+            shutil.rmtree(e.path, ignore_errors=True)
+            gone.append(e.name)
+    return gone
+
+
+def prune_files(root, age, now=None):
+    """Delete regular files under root older than `age` (a cache: whatever is still used is rewritten)."""
+    now = time.time() if now is None else now
+    n = 0
+    for d, _, fs in os.walk(root):
+        for f in fs:
+            p = os.path.join(d, f)
+            try:
+                st = os.lstat(p)
+                if os.path.isfile(p) and not os.path.islink(p) and now - st.st_mtime > age:
+                    os.unlink(p)
+                    n += 1
+            except OSError:
+                pass
+    return n
+
+
 def tidy(outdir, bundle):
     """Disk is the bench's scarce thing (36 GB, the twin on it): every tree and bundle goes after a run."""
     for d in (f"{outdir}/main", f"{outdir}/head"):
@@ -215,6 +255,9 @@ def tidy(outdir, bundle):
     if du and int(du[0]) > GO_CACHE_MAX:
         sh(["runuser", "-u", USER, "--", "env", "HOME=/var/lib/giga-pr", "PATH=/usr/bin:/bin", "go", "clean", "-cache"])
     git("gc", "--prune=now", "--quiet", timeout=600)
+    prune_old(ROLL)
+    prune_old(RUNS)
+    prune_files(BUN_CACHE, BUN_CACHE_S)
 
 
 def run_one(pr, sha):
@@ -276,12 +319,20 @@ def one_pass():
     return False
 
 
+def moved(started_from, link=LINK):
+    """True when the deploy link (/opt/pr-dynamic-worker/current) now names another release than this process
+    runs from. Checked only between passes, so a deploy never cuts a lane run short. A checkout that is not a
+    link (a dev tree) never moves."""
+    return os.path.islink(link) and os.path.realpath(link) != started_from
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--once", action="store_true")
     a = ap.parse_args()
     if os.geteuid() != 0:
         sys.exit("pr-dynamic-worker runs as root (it drops to giga-pr for everything of a head)")
+    started_from = os.path.realpath(LINK)
     while True:
         try:
             worked = one_pass()
@@ -290,6 +341,9 @@ def main():
             worked = False
         if a.once:
             return
+        if moved(started_from):
+            log(f"new release at {os.path.realpath(LINK)}: re-exec between passes")
+            os.execv(sys.executable, [sys.executable, "-I", os.path.join(LINK, "research_notes/autoeng-loop/preprod/pr-dynamic-worker.py")])
         time.sleep(5 if worked else 30)
 
 
