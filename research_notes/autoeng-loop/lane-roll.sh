@@ -428,8 +428,13 @@ CFG
 
 # ── 3. hosts, one at a time ─────────────────────────────────────────────────
 mkdir -p "$D/bin"
+# One SSH connection per host, reused by every ssh/scp of the roll (deploy-hosts.sh's too, through the
+# wrappers below). The lane hosts' sshd faces internet scans and throttles new handshakes past
+# MaxStartups: 2026-11-09 02:12 the bench gate's roll had its scp to .164 dropped ("drop connection #11
+# from 78.232.61.137 past MaxStartups") after dozens of fresh connections; a reused one is never dropped.
 { echo "Host ${LANE_HOSTS[*]}"; echo "  User ubuntu"; echo "  IdentityFile $HOST_KEY"; echo "  IdentitiesOnly yes"
-  echo "  BatchMode yes"; echo "  ConnectTimeout 15"; } > "$D/ssh_config"
+  echo "  BatchMode yes"; echo "  ConnectTimeout 15"
+  echo "  ControlMaster auto"; echo "  ControlPath $D/cm-%C"; echo "  ControlPersist 900"; } > "$D/ssh_config"
 printf '#!/bin/sh\nexec /usr/bin/ssh -F %s "$@"\n' "$D/ssh_config" > "$D/bin/ssh"
 printf '#!/bin/sh\nexec /usr/bin/scp -F %s "$@"\n' "$D/ssh_config" > "$D/bin/scp"
 chmod +x "$D/bin/ssh" "$D/bin/scp"
@@ -442,6 +447,12 @@ want_ka=$(sha256sum "$T/dist/pt-ka" | cut -c1-12)
 want_vol=$(sha256sum "$T/dist/pt-volfs" | cut -c1-12)
 hostrow() { echo "select id, state, agent_version, round(extract(epoch from now() - last_heartbeat)) from hosts where public_ip = '$1'" | cpq; }
 for ip in "${LANE_HOSTS[@]}"; do
+  # The master connection, opened with retries: the one handshake MaxStartups can still drop.
+  for t in 1 2 3 4 5 6; do
+    ssh "$ip" true 2>/dev/null && break
+    [ "$t" = 6 ] && die "ssh to $ip failed 6 times (sshd MaxStartups under internet scans, or the host is down)"
+    log "ssh $ip: connection $t refused or dropped; again in $((t * 5)) s"; sleep $((t * 5))
+  done
   log "host $ip: before: $(hostrow "$ip"); CH $(ssh "$ip" 'sha256sum /usr/local/bin/cloud-hypervisor | cut -c1-12')"
   # prod's guest boot path, before deploy-hosts.sh restarts the agent that reads it (2b).
   if [ -s "$D/boot.env" ]; then
