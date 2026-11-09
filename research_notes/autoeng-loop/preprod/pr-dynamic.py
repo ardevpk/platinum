@@ -261,7 +261,7 @@ if [ ! -f $G/giga.py ]; then rm -rf $T.stage && mkdir -p $T.stage && tar -x -C $
     return rev, g
 
 
-def steps_script(gdir, checks, outdir, perf=None, full=None):
+def steps_script(gdir, checks, outdir, perf=None, full=None, guard=None):
     """The steps lane-roll.sh runs inside its own lane hold, as giga-pr (RUN_AS): the named checks, at
     prod's DB round trip. Nothing here is root's: the lane CP key is giga-pr's lane-only copy.
     perf = {"script", "giga", "cycles"}: lane-perf first (create / exec / stop / resume / exec, the
@@ -293,6 +293,13 @@ def steps_script(gdir, checks, outdir, perf=None, full=None):
         # the whole suite before merge).
         g = (f"python3 -I giga.py run --target lane --only correctness --out {outdir}/giga-full.jsonl "
              f"--label pr-full")
+        if guard:
+            # A run takes ~27 min with these tiers. A newer head of the same PR queued meanwhile makes them moot:
+            # say so (lane-roll logs, it does not pass on, a step's exit code) and leave the lane.
+            q, pr, head = guard
+            own = f"{q}/{int(pr)}-{head}"
+            lines.append(f'for f in {q}/{int(pr)}-*; do if [ -e "$f" ] && [ "$f" != "{own}" ] && [ "$f" -nt "{own}" ]; '
+                         'then echo "SUPERSEDED-MIDRUN by ${f##*-}"; exit 0; fi; done')
         lines += [f"cd {shlex.quote(full)}",
                   "echo \"[$(date -u +%T)] giga correctness: heavy (parallel 2), then destructive (serial)\"",
                   f"{g} --cost heavy --parallel 2 --max-sandboxes 300 >> {outdir}/full.log 2>&1 || true",

@@ -531,3 +531,24 @@ class FullSuite(unittest.TestCase):
         self.assertIn("cd /x/main/verify/giga\n", s[s.index("named.log | cut"):])
         self.assertIn("--out /x/out/giga-full.jsonl", s)
         self.assertNotIn("--cost heavy", w.prd.steps_script("/g", ["a.b"], "/o"))   # light-only run
+
+
+class MidrunSuperseded(unittest.TestCase):
+    def test_the_steps_leave_before_the_heavy_tiers_when_a_newer_head_is_queued(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as q, tempfile.TemporaryDirectory() as out:
+            a, b = "a" * 40, "b" * 40
+            own = os.path.join(q, f"3171-{a}")
+            open(own, "w").close(); os.utime(own, (time.time() - 300, time.time() - 300))
+            s = w.prd.steps_script("/nonexistent/head", [], out, full="/nonexistent/main", guard=(q, 3171, a))
+            self.assertLess(s.index("SUPERSEDED-MIDRUN"), s.index("--cost heavy"))
+            # Only the guard line, run for real: quiet with no newer head, the marker with one.
+            guard = next(l for l in s.splitlines() if "SUPERSEDED-MIDRUN" in l)
+            r = subprocess.run(["/bin/bash", "-c", guard + "\necho CONTINUED"], capture_output=True, text=True)
+            self.assertEqual(r.stdout.strip(), "CONTINUED")
+            open(os.path.join(q, f"3171-{b}"), "w").close()
+            open(os.path.join(q, f"31710-{'c' * 40}"), "w").close()      # another PR whose number starts alike
+            r = subprocess.run(["/bin/bash", "-c", guard + "\necho CONTINUED"], capture_output=True, text=True)
+            self.assertEqual(r.stdout.strip(), f"SUPERSEDED-MIDRUN by {b}")
+            self.assertEqual(w.midrun_superseded("...\n" + r.stdout), b)
+            self.assertIsNone(w.midrun_superseded("PASS roll git:aaaaaaaaaaaa"))

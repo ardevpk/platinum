@@ -178,6 +178,12 @@ def needs_full(files):
     return not files or any(not LIGHT_ONLY.match(f) for f in files)
 
 
+def midrun_superseded(text):
+    """The newer head a run's steps stopped for (SUPERSEDED-MIDRUN by <sha>), else None."""
+    m = re.search(r"SUPERSEDED-MIDRUN by ([0-9a-f]{40})", text or "")
+    return m.group(1) if m else None
+
+
 def full_summary(outdir, ref_dir, known_path=None):
     """The heavy and destructive tiers of a PR run, judged as the release gate judges them: a check fails the PR
     only when it is not a known failure and did not fail on the reference run. None when the tiers left no rows."""
@@ -516,7 +522,7 @@ def run_one(pr, sha, mode=""):
         with open(steps, "w") as f:
             f.write(prd.steps_script(gdir, checks, outdir, perf={"script": os.path.join(HERE, "lane-perf.py"),
                                                                  "giga": proof, "cycles": PERF_CYCLES},
-                                     full=proof if run_full else None))
+                                     full=proof if run_full else None, guard=(Q, pr, sha)))
         sh(["chown", f"{USER}:{USER}", steps])
         os.chmod(steps, 0o700)
         log(f"#{pr} {sha[:9]}: preparing the bundle, then {checks}")
@@ -527,6 +533,11 @@ def run_one(pr, sha, mode=""):
             newer = text.split("SUPERSEDED by", 1)[1].split()[0]
             write_result(pr, sha, "error", f"superseded by {newer[:9]} before the lane was free: not run")
             log(f"#{pr} {sha[:9]}: superseded by {newer[:9]} at the lane; not run")
+            return
+        newer = midrun_superseded(text)
+        if newer:
+            write_result(pr, sha, "error", f"superseded by {newer[:9]} mid-run: heavy and destructive not run")
+            log(f"#{pr} {sha[:9]}: superseded by {newer[:9]} before the heavy tiers; left the lane")
             return
         rows = rows_of(outdir, checks)
         # Before/after, informational: a number that got worse never fails a head (only a check's status does).
