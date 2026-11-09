@@ -244,7 +244,7 @@ if [ -n "$PROD_SNAPSHOT" ]; then
   log "prod snapshot: $PROD_SNAPSHOT (taken $(cat "$PROD_SNAPSHOT/taken_at" 2>/dev/null || echo '?'))"
 else
 ssh -i "$PROD_KEY" "${SSHO[@]}" "$PROD_CH_HOST" \
-  'sudo -n grep -hE "^(PT_GUEST_[A-Z_]+|PT_TEMPLATE_COMPACTION)=" /etc/platinum/host.env' > "$B/boot.env" || : > "$B/boot.env"
+  'sudo -n grep -hE "^(PT_GUEST_[A-Z_]+|PT_TEMPLATE_COMPACTION|PT_LIVE_RESIZE[A-Z_]*)=" /etc/platinum/host.env' > "$B/boot.env" || : > "$B/boot.env"
 ssh -i "$PROD_KEY" "${SSHO[@]}" "$PROD_CH_HOST" 'sudo -n cat /var/platinum/data/templates/_kernel/vmlinux' > "$B/vmlinux" || : > "$B/vmlinux"
 fi
 if [ -s "$B/vmlinux" ] && ! grep -aq 'Linux version 6\.' "$B/vmlinux"; then die "prod's guest vmlinux does not read as a Linux kernel"; fi
@@ -476,13 +476,21 @@ if [ -s /tmp/pt-vmlinux ]; then
   fi
 fi
 rm -f /tmp/pt-boot.env /tmp/pt-vmlinux
-echo "boot path: $(grep -cE '^(PT_GUEST_[A-Z_]+|PT_TEMPLATE_COMPACTION)=' "$E") keys, vmlinux $(sha256sum "$K/vmlinux" | cut -c1-12)"
+echo "boot path: $(grep -cE '^(PT_GUEST_[A-Z_]+|PT_TEMPLATE_COMPACTION|PT_LIVE_RESIZE[A-Z_]*)=' "$E") keys, vmlinux $(sha256sum "$K/vmlinux" | cut -c1-12)"
 EOS
   fi
   if ! bash "$T/infra/deploy-ch.sh" patched "$ip" "$D/cloud-hypervisor" 2>&1 | sed 's/^/    /'; then
     die "deploy-ch.sh patched failed on $ip"
   fi
-  if ! ( cd "$T" && PT_EXPECT_CONTROL_PLANE_URL=$CP_URL bash infra/deploy-hosts.sh "$ip" ) 2>&1 | sed 's/^/    /'; then
+  # deploy-hosts.sh writes PT_LIVE_RESIZE* and PT_GUEST_FREE_PAGE_REPORTING from its env (the lane's GitHub
+  # variables in the real roll; default off), over the boot env applied above: the gate's parity table showed the
+  # lane at live resize off and free page reporting 0 while prod runs root/32/131072 and 1 (11-09), so the lane
+  # could not see a regression in either boot path. They are prod's values from the boot env here.
+  bv() { sed -n "s/^$1=//p" "$D/boot.env" | tail -1 | tr -d "\"'"; }
+  case "$(bv PT_GUEST_FREE_PAGE_REPORTING)" in 1|on|true) fpr=on ;; *) fpr=off ;; esac
+  if ! ( cd "$T" && PT_EXPECT_CONTROL_PLANE_URL=$CP_URL PT_GUEST_FREE_PAGE_REPORTING=$fpr \
+         PT_LIVE_RESIZE_MODE="$(bv PT_LIVE_RESIZE)" PT_LIVE_RESIZE_MAX_CPU="$(bv PT_LIVE_RESIZE_MAX_CPU)" \
+         PT_LIVE_RESIZE_MAX_RAM_MB="$(bv PT_LIVE_RESIZE_MAX_RAM_MB)" bash infra/deploy-hosts.sh "$ip" ) 2>&1 | sed 's/^/    /'; then
     die "deploy-hosts.sh failed on $ip (the gate output is above)"
   fi
   bash "$T/infra/deploy-ch.sh" verify "$ip" 2>&1 | sed 's/^/    /' || true

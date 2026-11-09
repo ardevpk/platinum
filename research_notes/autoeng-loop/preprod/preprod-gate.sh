@@ -203,10 +203,10 @@ case "$ROLL_STATUS" in
 esac
 
 # 3b. prod parity: the boot-path facts that make lane latency differ from prod's (reads only)
-PFACTS='k=/var/platinum/data/templates/_kernel/vmlinux; echo "guest_kernel=$(sudo sha256sum $k | cut -c1-12)"; sudo grep -hE "^(PT_GUEST_[A-Z_]+|PT_TEMPLATE_COMPACTION)=" /etc/platinum/host.env | sort'
+PFACTS='k=/var/platinum/data/templates/_kernel/vmlinux; echo "guest_kernel=$(sudo sha256sum $k | cut -c1-12)"; sudo grep -hE "^(PT_GUEST_[A-Z_]+|PT_TEMPLATE_COMPACTION|PT_LIVE_RESIZE[A-Z_]*)=" /etc/platinum/host.env | sort'
 if [ -n "$PROD_SNAPSHOT" ]; then
   { echo "guest_kernel=$(sha256sum "$PROD_SNAPSHOT/vmlinux" | cut -c1-12)"
-    grep -hE "^(PT_GUEST_[A-Z_]+|PT_TEMPLATE_COMPACTION)=" "$PROD_SNAPSHOT/boot.env" | sort; } > "$OUT/parity-prod.txt" 2>/dev/null || true
+    grep -hE "^(PT_GUEST_[A-Z_]+|PT_TEMPLATE_COMPACTION|PT_LIVE_RESIZE[A-Z_]*)=" "$PROD_SNAPSHOT/boot.env" | sort; } > "$OUT/parity-prod.txt" 2>/dev/null || true
 else
   ssh -i "$PROD_KEY" "${SSHO[@]}" "$PROD_CH_HOST" "$PFACTS" > "$OUT/parity-prod.txt" 2>/dev/null || true
 fi

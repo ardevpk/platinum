@@ -150,5 +150,27 @@ class Rows(unittest.TestCase):
         self.assertEqual(rows["a.b"]["wall_ms"], 3372)
 
 
+class LaneRollScripts(unittest.TestCase):
+    def test_the_remote_script_inside_lane_roll_parses(self):
+        # bash -n lane-roll.sh does not parse the quoted REMOTE heredoc (remote.sh, run on the bench): a broken
+        # quote in it (11-09, the boot-env reader) passed every syntax check and would have failed the next roll.
+        import subprocess
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lane-roll.sh")).read()
+        start = src.index("<<'REMOTE'\n") + len("<<'REMOTE'\n")
+        body = src[start:src.index("\nREMOTE\n", start)]
+        r = subprocess.run(["bash", "-n"], input=body, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_the_boot_env_reader_strips_quotes(self):
+        import subprocess
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lane-roll.sh")).read()
+        line = next(l for l in src.splitlines() if l.strip().startswith("bv() {"))
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d, "boot.env"), "w").write('PT_LIVE_RESIZE=root\nPT_LIVE_RESIZE_MAX_RAM_MB="131072"\n')
+            r = subprocess.run(["bash", "-c", f'D={d}\n{line}\necho "$(bv PT_LIVE_RESIZE)|$(bv PT_LIVE_RESIZE_MAX_RAM_MB)|$(bv NOPE)"'],
+                               capture_output=True, text=True)
+        self.assertEqual(r.stdout.strip(), "root|131072|")
+
+
 if __name__ == "__main__":
     unittest.main()

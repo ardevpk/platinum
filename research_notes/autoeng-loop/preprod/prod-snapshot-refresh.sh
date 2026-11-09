@@ -29,7 +29,7 @@ TMP=$(mktemp -d "${TMPDIR:-/tmp}/prod-snap.XXXXXX"); trap 'rm -rf "$TMP"' EXIT
 # Prod, by hash and text.
 facts=$(prod 'sha256sum /usr/local/bin/cloud-hypervisor | cut -c1-64
   sudo -n sha256sum /var/platinum/data/templates/_kernel/vmlinux | cut -c1-64
-  sudo -n grep -hE "^(PT_GUEST_[A-Z_]+|PT_TEMPLATE_COMPACTION)=" /etc/platinum/host.env')
+  sudo -n grep -hE "^(PT_GUEST_[A-Z_]+|PT_TEMPLATE_COMPACTION|PT_LIVE_RESIZE[A-Z_]*)=" /etc/platinum/host.env')
 ch=$(sed -n 1p <<< "$facts"); vm=$(sed -n 2p <<< "$facts")
 hex64 "$ch" || { echo "cannot read prod's CH hash (got '$ch')" >&2; exit 2; }
 hex64 "$vm" || { echo "cannot read prod's guest vmlinux hash (got '$vm')" >&2; exit 2; }
