@@ -392,6 +392,17 @@ def behind_main_note(sha, text, git_=None):
             f"update the branch · lane {sha[:9]}")
 
 
+def failure_note(state, verdict_line, tested, text, git_=None):
+    """The behind-main note for a failed light proof, on what the lane actually rolled: the head, or the
+    merge into main GitHub computed for it. A merge GitHub has not recomputed sits on the main of the PR's
+    last read: #3162's d53cb8fa7 (2026-11-09) was on 9361b6129, without #3164, and failed main's newer
+    events_timeline check; checked only when the head itself rolled, it read as 'light suite failed' and
+    nothing updated the branch."""
+    if state != "failure" or "FAIL proof" not in verdict_line:
+        return None
+    return behind_main_note(tested, text, git_)
+
+
 PREPROD = "/var/lib/giga/preprod"
 
 
@@ -601,8 +612,7 @@ def run_one(pr, sha, mode=""):
                         + desc.lstrip("✅ "))
             else:
                 desc = desc.replace(" · lane ", f" · heavy+destructive {full['pass']}/{full['total'] - full['skip']} · lane ", 1)
-        if state == "failure" and "FAIL proof" in verdict_line and tested == sha:
-            desc = behind_main_note(sha, text) or desc
+        desc = failure_note(state, verdict_line, tested, text) or desc
         # Create / resume / stop / exec on the lane, this head vs the reference run's lane-perf. Informational.
         lifecycle = {"after": perf_of(f"{outdir}/perf.json"),
                      "before": perf_of(f"{PREPROD}/{ref}/perf.json") if ref else None}

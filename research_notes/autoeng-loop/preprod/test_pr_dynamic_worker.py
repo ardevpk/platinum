@@ -1,6 +1,7 @@
 """The bench worker's disk hygiene: run outputs and bun's cache must not fill the 36 GB root."""
 import importlib.util
 import os
+import subprocess
 import tempfile
 import time
 import unittest
@@ -347,6 +348,34 @@ class QueueOrder(unittest.TestCase):
         os.utime(later, (self.now + 1200, self.now + 1200))
         self.assertEqual(self.drain(), [])
         self.assertFalse(os.path.exists(p))
+
+
+class FailureNote(unittest.TestCase):
+    """The behind-main note is judged on what the lane rolled, the merge included (#3162, 2026-11-09)."""
+
+    def fake_git(self, has_main, has_check):
+        def g(*a, **_k):
+            if a[0] == "merge-base":
+                return subprocess.CompletedProcess(a, 0 if has_main else 1)
+            if a[0] == "grep":
+                return subprocess.CompletedProcess(a, 0 if has_check else 1)
+            raise AssertionError(a)
+        return g
+
+    TEXT = "    FAIL lifecycle.events_timeline                     0.6s   GET /:id/events -> 404\n"
+
+    def test_a_stale_merge_that_lacks_mains_new_check_says_behind_main(self):
+        note = w.failure_note("failure", "FAIL proof git:d53cb8fa746f", "d53cb8fa746f", self.TEXT, self.fake_git(False, False))
+        self.assertIn("behind main: 1 light check(s)", note)
+        self.assertIn("events_timeline", note)
+        self.assertIn("lane d53cb8fa7", note)
+
+    def test_a_merge_that_has_main_keeps_its_failure(self):
+        self.assertIsNone(w.failure_note("failure", "FAIL proof git:x", "abc123def456", self.TEXT, self.fake_git(True, False)))
+
+    def test_no_note_unless_the_light_proof_failed(self):
+        self.assertIsNone(w.failure_note("success", "PASS roll git:x", "abc", self.TEXT, self.fake_git(False, False)))
+        self.assertIsNone(w.failure_note("failure", "PASS roll git:x", "abc", self.TEXT, self.fake_git(False, False)))
 
 
 class BridgeKeepsPlace(unittest.TestCase):
