@@ -796,6 +796,10 @@ def set_last_kind(kind):
         pass
 
 
+# A regress head waits behind newer features at most this long (one_pass).
+REGRESS_MAX_WAIT_S = 2 * 3600
+
+
 def one_pass():
     # When release gates and PR heads both wait, they take turns: a gate never waits behind more than one PR
     # run, nor a PR behind more than one gate. With every runtime PR running the whole suite (~27 min, owner
@@ -805,7 +809,10 @@ def one_pass():
     # and waits on nothing else; a regress head is a non-feature PR's whole-suite check. 2026-11-09 climber
     # #3168 (perf, evidence in, CI green but the lane) sat 6th behind five regress heads, ~3 h at ~27 min a run.
     # Regress heads still take turns with gates, and the controller keeps at most 3 of them in flight.
-    heads = sorted(pr_heads(), key=lambda h: (mode_of(h[3]) == "regress", h[0]))
+    # A regress head that has waited REGRESS_MAX_WAIT_S goes with the features, oldest first: features kept
+    # arriving all evening 2026-11-09 and #3162/#3171/#3173 sat queued from 13:10-14:10 for 7 h.
+    now = time.time()
+    heads = sorted(pr_heads(), key=lambda h: (mode_of(h[3]) == "regress" and now - h[0] < REGRESS_MAX_WAIT_S, h[0]))
     gates = gate_queued()
     if heads and gates:
         last = last_kind()

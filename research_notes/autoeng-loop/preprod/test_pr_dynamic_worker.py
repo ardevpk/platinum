@@ -307,6 +307,17 @@ class QueueOrder(unittest.TestCase):
         self.put(self.q, f"3168-{f}", 100)          # a feature, queued last
         self.assertEqual(self.drain(), [("pr", 3168, f), ("pr", 3161, r1), ("pr", 3162, r2)])
 
+    def test_a_regress_head_waiting_past_the_bound_goes_with_the_features_oldest_first(self):
+        old, young, f = "1" * 40, "2" * 40, "f" * 40
+        for pr, sha, age in ((3162, old, w.REGRESS_MAX_WAIT_S + 3600), (3189, young, 3600)):
+            p = self.put(self.q, f"{pr}-{sha}", age)
+            with open(p, "w") as fh:
+                fh.write("regress")
+            os.utime(p, (self.now - age, self.now - age))
+        self.put(self.q, f"3196-{f}", 100)          # a feature, queued last
+        # 3162 has waited past the bound: it runs first; 3189 (1 h) still waits behind the feature.
+        self.assertEqual(self.drain(), [("pr", 3162, old), ("pr", 3196, f), ("pr", 3189, young)])
+
     def test_with_no_head_waiting_the_gate_runs_and_with_no_gate_the_head_runs(self):
         g = "9" * 40
         self.put(self.gq, g, 60)
