@@ -118,7 +118,9 @@ SSHO=(-o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerA
 # here, and the uploads are copies.
 if [ "$BENCH" = local ]; then
   bench() { bash -c "$*"; }
-  bput() { local dst=${*: -1}; cp "${@:1:$#-1}" "$dst"; }
+  # A copy onto itself (the evidence dir is the run dir here) is skipped, not an error under set -e.
+  bput() { local dst=${*: -1} f; for f in "${@:1:$#-1}"; do
+    [ "$f" -ef "$dst" ] || { [ -d "$dst" ] && [ "$f" -ef "$dst/${f##*/}" ]; } || cp "$f" "$dst"; done; }
 else
   bench() { ssh -i "$BENCH_KEY" "${SSHO[@]}" "$BENCH" "$@"; }
   bput() { local dst=${*: -1}; scp -q -i "$BENCH_KEY" "${SSHO[@]}" "${@:1:$#-1}" "$BENCH:$dst"; }

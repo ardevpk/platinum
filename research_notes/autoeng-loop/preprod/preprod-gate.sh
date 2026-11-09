@@ -80,7 +80,9 @@ GIGA_REV=$(git -C "$REPO" rev-parse --short=12 "$GIGA_TREE")
 SSHO=(-o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 -o ServerAliveInterval=15)
 if [ "$BENCH" = local ]; then
   bench() { bash -c "$*"; }
-  bput() { local dst=${*: -1}; cp "${@:1:$#-1}" "$dst"; }
+  # A copy onto itself (the evidence dir is the run dir here) is skipped, not an error under set -e.
+  bput() { local dst=${*: -1} f; for f in "${@:1:$#-1}"; do
+    [ "$f" -ef "$dst" ] || { [ -d "$dst" ] && [ "$f" -ef "$dst/${f##*/}" ]; } || cp "$f" "$dst"; done; }
   bget() { cp "$1" "$2"; }
 else
   bench() { ssh -i "$BENCH_KEY" "${SSHO[@]}" "$BENCH" "$@"; }
