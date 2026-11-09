@@ -33,9 +33,10 @@ N = int(sys.argv[1]) if len(sys.argv) > 1 else 10
 TARGET = sys.argv[2] if len(sys.argv) > 2 else "lane"
 JOIN = TARGET == "lane"
 LANE_CP = "root@78.232.61.154"
-CP_KEY = "/root/.ssh/lane_cp_ed25519"
+# Root's keys for the gate; a PR run (as giga-pr) passes its own lane-only copies.
+CP_KEY = os.environ.get("LANE_CP_KEY", "/root/.ssh/lane_cp_ed25519")
 LANE_HOSTS = ["62.210.216.178", "62.210.216.164"]
-HOST_KEY = "/root/.ssh/lane_hosts_ed25519"
+HOST_KEY = os.environ.get("LANE_HOSTS_KEY", "/root/.ssh/lane_hosts_ed25519")
 SSHO = ["-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=15"]
 
 T = Target.load(TARGET)

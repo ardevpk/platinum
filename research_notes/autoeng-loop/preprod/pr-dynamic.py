@@ -261,9 +261,11 @@ if [ ! -f $G/giga.py ]; then rm -rf $T.stage && mkdir -p $T.stage && tar -x -C $
     return rev, g
 
 
-def steps_script(gdir, checks, outdir):
+def steps_script(gdir, checks, outdir, perf=None):
     """The steps lane-roll.sh runs inside its own lane hold, as giga-pr (RUN_AS): the named checks, at
-    prod's DB round trip. Nothing here is root's: the lane CP key is giga-pr's lane-only copy."""
+    prod's DB round trip. Nothing here is root's: the lane CP key is giga-pr's lane-only copy.
+    perf = {"script", "giga", "cycles"}: lane-perf first (create / exec / stop / resume / exec, the
+    release gate's own probe, before any check can touch the lane), into outdir/perf.json."""
     lane_cp = ("ssh -i /etc/giga-pr/lane_cp_ed25519 -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 "
                "root@78.232.61.154")
     lines = ["#!/bin/bash", "set -u", f'LANE_CP="{lane_cp}"',
@@ -272,7 +274,14 @@ def steps_script(gdir, checks, outdir):
              'tc qdisc add dev lo parent 1:3 handle 30: netem delay 7.0ms && tc filter add dev lo protocol ip parent 1:0 '
              'prio 3 u32 match ip dport 5432 0xffff flowid 1:3 && tc filter add dev lo protocol ip parent 1:0 prio 3 u32 '
              'match ip sport 5432 0xffff flowid 1:3" || echo "db delay NOT applied"',
-             f"cd {gdir}"]
+             ]
+    if perf:
+        lines.append(f"echo \"[$(date -u +%T)] lane-perf: {int(perf['cycles'])} cycles\"")
+        lines.append(f"(cd {shlex.quote(perf['giga'])} && LANE_CP_KEY=/etc/giga-pr/lane_cp_ed25519 "
+                     f"LANE_HOSTS_KEY=/etc/giga-pr/lane_hosts_ed25519 GIGA_DIR={shlex.quote(perf['giga'])} "
+                     f"python3 -I {shlex.quote(perf['script'])} {int(perf['cycles'])} lane > {outdir}/perf.json "
+                     f"2> {outdir}/perf.log) || echo \"lane-perf failed (informational)\"")
+    lines.append(f"cd {gdir}")
     for c in checks:
         lines.append(f"echo \"[$(date -u +%T)] dynamic test {c} (as $(id -un))\"")
         lines.append(f"python3 -I giga.py run --target lane --check {shlex.quote(c)} "

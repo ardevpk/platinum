@@ -341,3 +341,39 @@ class BridgeKeepsPlace(unittest.TestCase):
             os.utime(os.path.join(gq, sha), (later, later))
             run("gate-submit", sha)
             self.assertLess(os.stat(os.path.join(gq, sha)).st_mtime, time.time() + 5)
+
+
+class Lifecycle(unittest.TestCase):
+    PERF = {"client": {"create": {"n": 10, "p50": 704, "p90": 762}, "exec1": {"n": 10, "p50": 58, "p90": 65},
+                       "stop": {"n": 10, "p50": 513, "p90": 592}, "start": {"n": 10, "p50": 285, "p90": 338},
+                       "exec2": {"n": 0, "p50": None}},
+            "cp": {"create-timing": {"total": 67, "_n": 10}, "start-timing": {"total": 263, "_n": 10}},
+            "host_commands": {"sandbox.create": {"exec_p50": 599, "n": 10}}, "errors": []}
+
+    def test_a_lane_perf_result_becomes_the_reports_lifecycle_rows(self):
+        with tempfile.TemporaryDirectory() as t:
+            p = os.path.join(t, "perf.json")
+            open(p, "w").write(__import__("json").dumps(self.PERF))
+            r = w.perf_of(p)
+            self.assertEqual(r["create"], {"p50": 704, "p90": 762, "n": 10})
+            self.assertEqual(r["start"]["p50"], 285)
+            self.assertNotIn("exec2", r)                     # nothing measured: no row, never a zero
+            self.assertEqual((r["cp_create"]["p50"], r["cp_start"]["p50"], r["host_create"]["p50"]), (67, 263, 599))
+            self.assertNotIn("_errors", r)
+
+    def test_a_probe_that_did_not_run_gives_none(self):
+        with tempfile.TemporaryDirectory() as t:
+            self.assertIsNone(w.perf_of(os.path.join(t, "perf.json")))
+            p = os.path.join(t, "bad.json")
+            open(p, "w").write("lane-perf failed")
+            self.assertIsNone(w.perf_of(p))
+
+    def test_pr_steps_run_lane_perf_first_with_giga_prs_own_keys(self):
+        s = w.prd.steps_script("/x/head/verify/giga", ["lifecycle.delete_twice_then_404"], "/x/out",
+                               perf={"script": "/opt/w/lane-perf.py", "giga": "/x/main/verify/giga", "cycles": 10})
+        self.assertLess(s.index("lane-perf.py"), s.index("--check lifecycle.delete_twice_then_404"))
+        self.assertLess(s.index("netem delay"), s.index("lane-perf.py"))     # at prod's DB round trip
+        self.assertIn("LANE_CP_KEY=/etc/giga-pr/lane_cp_ed25519", s)
+        self.assertNotIn("/root/", s)
+        self.assertIn("> /x/out/perf.json", s)
+        self.assertNotIn("lane-perf", w.prd.steps_script("/g", ["a.b"], "/o"))

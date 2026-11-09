@@ -293,6 +293,37 @@ def baseline_rows(checks, root=PREPROD):
     return rows, ref
 
 
+PERF_CYCLES = 10
+
+
+def perf_of(path):
+    """A lane-perf.py result as the PR report's lifecycle rows: the client's p50 / p90 / n of create, first
+    exec, stop, resume (start) and exec after resume, plus the CP's own create / start totals and the
+    host's exec time per op. None when the probe did not run or recorded nothing."""
+    try:
+        d = json.load(open(path))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict):
+        return None
+    out = {}
+    for k, v in (d.get("client") or {}).items():
+        if isinstance(v, dict) and isinstance(v.get("p50"), (int, float)):
+            out[k] = {"p50": v["p50"], "p90": v.get("p90"), "n": v.get("n")}
+    for tag, key in (("create-timing", "cp_create"), ("start-timing", "cp_start")):
+        t = (d.get("cp") or {}).get(tag) or {}
+        if isinstance(t.get("total"), (int, float)):
+            out[key] = {"p50": t["total"], "n": t.get("_n")}
+    for op, v in (d.get("host_commands") or {}).items():
+        if isinstance(v, dict) and isinstance(v.get("exec_p50"), (int, float)):
+            out["host_" + op.split(".")[-1]] = {"p50": v["exec_p50"], "n": v.get("n")}
+    if not out:
+        return None
+    if d.get("errors"):
+        out["_errors"] = len(d["errors"])
+    return out
+
+
 def rows_of(outdir, checks):
     rows = {}
     try:
@@ -387,7 +418,8 @@ def run_one(pr, sha):
         gdir = stage(sha, f"{outdir}/head")
         steps = f"{outdir}/steps.sh"
         with open(steps, "w") as f:
-            f.write(prd.steps_script(gdir, checks, outdir))
+            f.write(prd.steps_script(gdir, checks, outdir, perf={"script": os.path.join(HERE, "lane-perf.py"),
+                                                                 "giga": proof, "cycles": PERF_CYCLES}))
         sh(["chown", f"{USER}:{USER}", steps])
         os.chmod(steps, 0o700)
         log(f"#{pr} {sha[:9]}: preparing the bundle, then {checks}")
@@ -409,8 +441,11 @@ def run_one(pr, sha):
         state, desc = prd.verdict_of(ok, desc, prep + "\n" + text, verdict_line, rc, sha)
         if state == "failure" and "FAIL proof" in verdict_line:
             desc = behind_main_note(sha, text) or desc
+        # Create / resume / stop / exec on the lane, this head vs the reference run's lane-perf. Informational.
+        lifecycle = {"after": perf_of(f"{outdir}/perf.json"),
+                     "before": perf_of(f"{PREPROD}/{ref}/perf.json") if ref else None}
         write_result(pr, sha, state, desc, checks=rows, named=checks, roll=verdict_line[:240], proof=proof_s,
-                     runner="bench", rundir=outdir, baseline=(ref or "")[:40])
+                     runner="bench", rundir=outdir, baseline=(ref or "")[:40], lifecycle=lifecycle)
         log(f"#{pr} {sha[:9]}: {state}: {desc}")
     finally:
         tidy(outdir, bundle)
