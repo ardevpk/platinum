@@ -77,5 +77,37 @@ class Redeploy(unittest.TestCase):
             self.assertFalse(w.moved(start, a))
 
 
+class ReleaseGate(unittest.TestCase):
+    def test_a_verdict_is_success_or_failure_and_a_gate_that_never_reached_the_lane_is_an_error(self):
+        ok = "[01:00:00] roll: PASS\nPASS  Release=pass  Tests=pass  Latency=pass  Features=pass\n"
+        self.assertEqual(w.gate_classify(ok), ("success", "PASS Release=pass Tests=pass Latency=pass Features=pass"))
+        bad = "FAIL proof git:30ef60b36\nroll did not pass: no lane steps ran\nFAIL  Release=FAIL  Tests=FAIL\n"
+        self.assertEqual(w.gate_classify(bad)[0], "failure")   # the release's own checks failed in the proof
+        infra = "lane-roll exit 1\nroll did not pass: no lane steps ran\nFAIL  Release=FAIL  Tests=FAIL\n"
+        self.assertEqual(w.gate_classify(infra)[0], "error")
+        self.assertEqual(w.gate_classify("failed to connect to the docker API\nFAIL  Release=FAIL\n")[0], "error")
+        self.assertEqual(w.gate_classify("ENVIRONMENT: cannot read\n")[0], "error")
+        self.assertEqual(w.gate_classify("REVIEW  Release=pass  (no reference)\n")[0], "failure")
+
+    def test_the_last_verdict_counts(self):
+        text = "FAIL  Release=FAIL\n...\nPASS  Release=pass  Tests=pass\n"
+        self.assertEqual(w.gate_classify(text)[0], "success")
+
+    def test_a_retry_waits_for_its_time_and_only_full_shas_are_queued(self):
+        with tempfile.TemporaryDirectory() as t:
+            old_gq, w.GQ = w.GQ, t
+            try:
+                now = time.time()
+                a, b = "a" * 40, "b" * 40
+                for n in (a, b, "c" * 39, "not-a-sha"):
+                    open(os.path.join(t, n), "w").close()
+                os.utime(os.path.join(t, a), (now - 60, now - 60))
+                os.utime(os.path.join(t, b), (now + 1200, now + 1200))   # a retry, 20 min out
+                self.assertEqual([x[1] for x in w.gate_queued(now)], [a])
+                self.assertEqual([x[1] for x in w.gate_queued(now + 1300)], [a, b])
+            finally:
+                w.GQ = old_gq
+
+
 if __name__ == "__main__":
     unittest.main()

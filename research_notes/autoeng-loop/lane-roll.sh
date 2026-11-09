@@ -114,7 +114,15 @@ case "$RUN_AS" in ''|giga-pr) ;; *) echo "RUN_AS: only giga-pr (the bench user w
 log() { printf '\033[36m▶ %s\033[0m\n' "$*"; }
 die() { printf '\033[31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
 SSHO=(-o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=8)
-bench() { ssh -i "$BENCH_KEY" "${SSHO[@]}" "$BENCH" "$@"; }
+# BENCH=local: this script runs ON the bench CP (the release gate's bench worker): the same commands, run
+# here, and the uploads are copies.
+if [ "$BENCH" = local ]; then
+  bench() { bash -c "$*"; }
+  bput() { local dst=${*: -1}; cp "${@:1:$#-1}" "$dst"; }
+else
+  bench() { ssh -i "$BENCH_KEY" "${SSHO[@]}" "$BENCH" "$@"; }
+  bput() { local dst=${*: -1}; scp -q -i "$BENCH_KEY" "${SSHO[@]}" "${@:1:$#-1}" "$BENCH:$dst"; }
+fi
 first_stamp() { strings "$1" | grep -oE 'git:[0-9a-f]{12}(-dirty)?' | awk 'NR == 1 { f = $0 } END { print f }'; }
 sha256() { shasum -a 256 "$1" 2>/dev/null | cut -c1-64 || sha256sum "$1" | cut -c1-64; }
 
@@ -523,20 +531,20 @@ CACHE=/var/lib/lane-roll-cache
 bench "install -d -m 700 $CACHE && find $CACHE -type f -mtime +30 -delete"
 put_cached() {   # <local file> <name in $R>: the bench's copy by content, uploaded only if it has none
   local f=$1 name=$2 h
-  if [ ! -s "$f" ]; then scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$f" "$BENCH:$R/$name"; return; fi
+  if [ ! -s "$f" ]; then bput "$f" "$R/$name"; return; fi
   h=$(sha256 "$f")
   if bench "test -s $CACHE/$h"; then
     log "$name ${h:0:12}: from the bench cache"
   else
-    scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$f" "$BENCH:$CACHE/$h.part"
+    bput "$f" "$CACHE/$h.part"
     bench "echo '$h  $CACHE/$h.part' | sha256sum -c --quiet && mv $CACHE/$h.part $CACHE/$h" \
       || die "$name arrived on the bench damaged (sha256 is not $h)"
     log "$name ${h:0:12}: uploaded to the bench cache"
   fi
   bench "cp $CACHE/$h $R/$name"
 }
-scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$B/tree.tar.zst" "$B/remote.sh" "$B/ch_round.py" \
-  "$B/ch.sha256" "$B/prod-config.tsv" "$B/ledger.seed" "$B/boot.env" "$BENCH:$R/"
+bput "$B/tree.tar.zst" "$B/remote.sh" "$B/ch_round.py" \
+  "$B/ch.sha256" "$B/prod-config.tsv" "$B/ledger.seed" "$B/boot.env" "$R/"
 put_cached "$B/cloud-hypervisor" cloud-hypervisor
 put_cached "$B/vmlinux" vmlinux
 tar -C "$B/dist" -cf - . | zstd -q -T0 -3 | bench "zstd -dq | tar -x --no-same-owner -C $R/dist"

@@ -50,6 +50,19 @@ KEEP_RUNS = 4
 BUN_CACHE = "/tmp/node-compile-cache"
 BUN_CACHE_S = 12 * 3600
 
+# The release gate (preprod-gate.sh), run here instead of on a laptop that sleeps: a staging candidate is
+# queued as GQ/<sha40> (bridge gate-submit, or the Mac watcher) and gated before any PR head waits.
+GQ = "/var/lib/release-gate/queue"
+GRES = "/var/lib/release-gate/results"
+GREPO = "/var/lib/release-gate/repo.git"    # full bare clone of main, staging, prod: report.py walks prod..candidate
+GLOGS = "/var/lib/release-gate/logs"
+GATE_SH = os.path.join(HERE, "preprod-gate.sh")
+GATE_TIMEOUT_S = 3 * 3600
+GATE_RETRY_S = 20 * 60
+GATE_TRIES = 3
+SHA40 = re.compile(r"^[0-9a-f]{40}$")
+VERDICT = re.compile(r"^(PASS|FAIL|REVIEW)  Release.*$", re.M)
+
 
 def log(*a):
     print(time.strftime("%H:%M:%S", time.gmtime()), *a, flush=True)
@@ -298,7 +311,133 @@ def run_one(pr, sha):
         tidy(outdir, bundle)
 
 
+def gate_queued(now=None):
+    """(mtime, sha, path) of the candidates due now, oldest first. A retry is a queue file whose mtime was
+    set into the future: it waits until then."""
+    now = time.time() if now is None else now
+    out = []
+    for f in os.listdir(GQ) if os.path.isdir(GQ) else []:
+        if SHA40.match(f):
+            p = os.path.join(GQ, f)
+            try:
+                m = os.stat(p).st_mtime
+            except OSError:
+                continue
+            if m <= now:
+                out.append((m, f, p))
+    return sorted(out)
+
+
+def gate_result(sha):
+    try:
+        return json.load(open(f"{GRES}/{sha}.json"))
+    except (OSError, ValueError):
+        return {}
+
+
+def gate_write(sha, state, description, **extra):
+    os.makedirs(GRES, exist_ok=True)
+    d = {"sha": sha, "state": state, "description": description[:139], "at": utc(), **extra}
+    tmp = f"{GRES}/{sha}.json.tmp"
+    with open(tmp, "w") as f:
+        json.dump(d, f)
+    os.replace(tmp, f"{GRES}/{sha}.json")
+
+
+def gate_classify(text):
+    """(state, description) of a gate log, by the watcher's rules: a gate that never reached the lane says
+    nothing about the release (no verdict; local docker down; 'no lane steps ran' without a proof that
+    failed the release's own checks) and is an error, retried; a verdict is success (PASS) or failure."""
+    v = VERDICT.findall(text) and [m.group(0) for m in VERDICT.finditer(text)][-1]
+    if not v:
+        return "error", "⚠️ the gate ended with no verdict (infrastructure): retried"
+    if "failed to connect to the docker API" in text or ("no lane steps ran" in text and "FAIL proof git:" not in text):
+        return "error", "⚠️ the gate never reached the lane (infrastructure): retried"
+    return ("success" if v.startswith("PASS") else "failure"), " ".join(v.split())
+
+
+def gate_repo():
+    """The full clone the gate reads (created once with the worker mirror's read-only deploy key)."""
+    if not os.path.isdir(GREPO):
+        os.makedirs(os.path.dirname(GREPO), exist_ok=True)
+        url = sh(["git", "-C", G, "config", "--get", "remote.origin.url"]).stdout.strip()
+        ssh_cmd = sh(["git", "-C", G, "config", "--get", "core.sshCommand"]).stdout.strip()
+        for cmd in (["git", "init", "-q", "--bare", GREPO],
+                    ["git", "-C", GREPO, "remote", "add", "origin", url],
+                    ["git", "-C", GREPO, "config", "core.sshCommand", ssh_cmd]):
+            if sh(cmd).returncode != 0:
+                raise Infra(f"gate repo: {' '.join(cmd[:4])} failed")
+    r = sh(["git", "-C", GREPO, "fetch", "-q", "origin", "main", "staging", "prod"], timeout=900)
+    if r.returncode != 0:
+        raise Infra(f"gate repo fetch failed: {r.stderr.strip()[-120:]}")
+
+
+def on_release_line(sha):
+    """Only merged code is gated (it runs as root on the lane): the candidate must be on staging or main."""
+    for ref in ("refs/remotes/origin/staging", "refs/remotes/origin/main"):
+        if sh(["git", "-C", GREPO, "merge-base", "--is-ancestor", sha, ref]).returncode == 0:
+            return True
+    return False
+
+
+def run_gate(sha):
+    gate_write(sha, "running", "pre-prod gate running on the load lane (bench worker)", tries=gate_result(sha).get("tries", 0))
+    gate_repo()
+    if sh(["git", "-C", GREPO, "cat-file", "-e", f"{sha}^{{commit}}"]).returncode != 0 or not on_release_line(sha):
+        return "failure", f"{sha[:9]} is not a commit on staging or main: not gated", None
+    os.makedirs(GLOGS, exist_ok=True)
+    logp = f"{GLOGS}/{sha[:12]}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.log"
+    env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8",
+           "BENCH": "local", "GATE_REPO": GREPO, "REMOTE": "origin", "PROD_SNAPSHOT": SNAP,
+           "BUILD_NATIVE_AS": USER, "GIGA_FROM": "candidate", "TMPDIR": BUILD}
+    sh(["install", "-d", "-m", "711", BUILD])
+    log(f"gate {sha[:9]}: preprod-gate.sh (log {logp})")
+    with open(logp, "w") as lf:
+        try:
+            subprocess.run(["bash", GATE_SH, sha], stdout=lf, stderr=subprocess.STDOUT, env=env, timeout=GATE_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            lf.write(f"\ngate timed out after {GATE_TIMEOUT_S} s\n")
+    text = open(logp, errors="replace").read()
+    state, desc = gate_classify(text)
+    m = re.search(r"report: (\S+)/report\.html", text)
+    return state, desc, {"log": logp, "run_dir": m.group(1) if m else None}
+
+
+def gate_pass():
+    """Gate the oldest due candidate, if any. True when one ran."""
+    for _, sha, path in gate_queued():
+        prev = gate_result(sha)
+        if prev.get("state") in ("success", "failure"):
+            os.unlink(path)
+            continue
+        tries = prev.get("tries", 0) + 1
+        extra = None
+        try:
+            state, desc, extra = run_gate(sha)
+        except Infra as e:
+            state, desc = "error", f"⚠️ gate did not run ({e})"
+        except Exception as e:
+            state, desc = "error", f"⚠️ gate worker error: {str(e)[:100]}"
+        if state == "error" and tries < GATE_TRIES:
+            desc += f": try {tries + 1}/{GATE_TRIES} in {GATE_RETRY_S // 60} min"
+            later = time.time() + GATE_RETRY_S
+            os.utime(path, (later, later))
+        else:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        gate_write(sha, state, desc, tries=tries, **(extra or {}))
+        log(f"gate {sha[:9]}: {state}: {desc}")
+        sh(["pkill", "-KILL", "-u", USER])
+        prune_files(BUN_CACHE, BUN_CACHE_S)
+        return True
+    return False
+
+
 def one_pass():
+    if gate_pass():
+        return True
     for _, pr, sha, path in queued():
         if result_state(sha) in ("success", "failure"):
             os.unlink(path)          # settled: the controller has (or will post) it

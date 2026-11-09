@@ -46,7 +46,8 @@ done
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 AUTO=$(cd "$HERE/.." && pwd)
-REPO=$(git -C "$HERE" rev-parse --show-toplevel)
+# GATE_REPO: the repository holding the candidate (the bench worker's clone); default the one this script is in.
+REPO=${GATE_REPO:-$(git -C "$HERE" rev-parse --show-toplevel)}
 REMOTE=${REMOTE:-origin}
 git -C "$REPO" fetch -q "$REMOTE" staging prod main
 REV=${REV:-$REMOTE/staging}
@@ -55,11 +56,21 @@ SHA12=${SHA:0:12}
 
 BENCH=${BENCH:-root@78.232.61.137}
 BENCH_KEY=${BENCH_KEY:-$HOME/.ssh/pt_bench_ed25519}
+# BENCH=local: the gate runs ON the bench CP (its worker, no laptop): every bench step runs here, copies
+# replace scp, and prod's CH hash and boot facts come from PROD_SNAPSHOT (the cached prod reads; the bench
+# holds no prod credential). lane-roll.sh gets the same switches.
+PROD_SNAPSHOT=${PROD_SNAPSHOT:-}
+if [ "$BENCH" = local ]; then
+  [ -n "$PROD_SNAPSHOT" ] || { echo "BENCH=local needs PROD_SNAPSHOT" >&2; exit 2; }
+  for f in ch.sha256 boot.env vmlinux; do [ -s "$PROD_SNAPSHOT/$f" ] || { echo "PROD_SNAPSHOT: $f missing" >&2; exit 2; }; done
+fi
+# On the bench the evidence dir IS the run dir (nothing to copy back).
+if [ "$BENCH" = local ]; then CACHE_BASE=${CACHE_BASE:-/var/lib/giga/preprod}; else CACHE_BASE=${CACHE_BASE:-$HOME/.cache/platinum-preprod}; fi
 PROD_KEY=${PROD_KEY:-$HOME/.ssh/platinum_prod_ed25519}
 PROD_CH_HOST=${PROD_CH_HOST:-ubuntu@51.158.248.121}
 # One evidence dir per run (a re-measure of the same commit never overwrites a full run's evidence).
 RUN_ID=$SHA12-$(date -u +%Y%m%dT%H%M%SZ)
-OUT=${OUT:-$HOME/.cache/platinum-preprod/$RUN_ID}
+OUT=${OUT:-$CACHE_BASE/$RUN_ID}
 RUN=/var/lib/giga/preprod/$RUN_ID
 # GIGA_FROM=candidate runs the release's OWN verify/giga, so the dynamic tests a feature PR adds
 # ship and run with it; the default (head) runs this checkout's, which drifts from main.
@@ -67,7 +78,15 @@ GIGA_FROM=${GIGA_FROM:-candidate}
 if [ "$GIGA_FROM" = candidate ]; then GIGA_TREE=$SHA; else GIGA_TREE=HEAD; fi
 GIGA_REV=$(git -C "$REPO" rev-parse --short=12 "$GIGA_TREE")
 SSHO=(-o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 -o ServerAliveInterval=15)
-bench() { ssh -i "$BENCH_KEY" "${SSHO[@]}" "$BENCH" "$@"; }
+if [ "$BENCH" = local ]; then
+  bench() { bash -c "$*"; }
+  bput() { local dst=${*: -1}; cp "${@:1:$#-1}" "$dst"; }
+  bget() { cp "$1" "$2"; }
+else
+  bench() { ssh -i "$BENCH_KEY" "${SSHO[@]}" "$BENCH" "$@"; }
+  bput() { local dst=${*: -1}; scp -q -i "$BENCH_KEY" "${SSHO[@]}" "${@:1:$#-1}" "$BENCH:$dst"; }
+  bget() { scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$BENCH:$1" "$2"; }
+fi
 log() { printf '[%s] %s\n' "$(date -u +%T)" "$*"; }
 env_fail() { log "ENVIRONMENT: $*"; exit 2; }
 
@@ -77,9 +96,14 @@ SUBJECT=$(git -C "$REPO" log -1 --format='%s' "$SHA" | cut -c1-120)
 log "candidate $SHA12 ($REV): $SUBJECT"
 
 # 1. prod's CH, by hash only
-CH_WANT=$(ssh -i "$PROD_KEY" "${SSHO[@]}" "$PROD_CH_HOST" 'sha256sum /usr/local/bin/cloud-hypervisor' | cut -c1-12) \
-  || env_fail "cannot read prod's Cloud Hypervisor hash from $PROD_CH_HOST"
-log "prod CH $CH_WANT"
+if [ -n "$PROD_SNAPSHOT" ]; then
+  CH_WANT=$(cut -c1-12 "$PROD_SNAPSHOT/ch.sha256")
+  log "prod CH $CH_WANT (snapshot taken $(cat "$PROD_SNAPSHOT/taken_at" 2>/dev/null || echo '?'))"
+else
+  CH_WANT=$(ssh -i "$PROD_KEY" "${SSHO[@]}" "$PROD_CH_HOST" 'sha256sum /usr/local/bin/cloud-hypervisor' | cut -c1-12) \
+    || env_fail "cannot read prod's Cloud Hypervisor hash from $PROD_CH_HOST"
+  log "prod CH $CH_WANT"
+fi
 
 # 2. the test harness: verify/giga from this checkout's HEAD, staged once per commit on the bench
 #    CP, so a verdict names the exact checks it ran (/opt/giga is whatever giga-sync last installed).
@@ -115,7 +139,7 @@ log "giga $GIGA_REV at $GIGA_DIR"
 # so destructive checks (forced evictions, disk-only resumes) never touch the boxes or caches
 # the numbers come from; heavy two at a time; destructive alone (capacity accounting needs a
 # quiet lane); both append to one file.
-scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$HERE/lane-perf.py" "$BENCH:$RUN/lane-perf.py"
+bput "$HERE/lane-perf.py" "$RUN/lane-perf.py"
 # The latency probe and the heavy and destructive tiers run at prod's database round trip, half each
 # way on loopback port 5432 of the lane CP (lane-db-latency.sh says why). Only inside this lane hold:
 # the delay goes when the steps end, however they end, so other lane users never see it.
@@ -143,14 +167,15 @@ if [ "$SUITE" = full ]; then
   grep -E ' run [0-9T]+-[0-9a-f]+ .*pass' $RUN/giga-full.log
 fi
 STEPS
-scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$OUT/steps.sh" "$BENCH:$RUN/steps.sh"
+bput "$OUT/steps.sh" "$RUN/steps.sh"
 if [ "$ROLL" = 1 ]; then
   log "lane-roll $SHA12 --proof, then latency + heavy + destructive in the same lane hold"
   # A roll that dies before its proof writes no status, and an earlier attempt's would be read as
   # this run's verdict: 2026-11-06 19:32 the local build was killed (exit 137) and the gate reported
   # the previous attempt's failed proof, so the watcher counted it as a real failure, not a retry.
   bench "rm -f /root/lane-roll/$SHA12/status" || true
-  rc=0; CH_WANT=$CH_WANT GIGA_DIR=$GIGA_DIR LANE_STEPS=$RUN/steps.sh "$AUTO/lane-roll.sh" "$SHA" --proof || rc=$?
+  rc=0; BENCH=$BENCH PROD_SNAPSHOT=$PROD_SNAPSHOT LANE_REPO=$REPO PROD_REMOTE=$REMOTE \
+    CH_WANT=$CH_WANT GIGA_DIR=$GIGA_DIR LANE_STEPS=$RUN/steps.sh "$AUTO/lane-roll.sh" "$SHA" --proof || rc=$?
   log "lane-roll exit $rc"
 else
   have=$(bench "curl -s --max-time 10 http://78.232.61.154:3000/ | python3 -c 'import sys,json; print(json.load(sys.stdin).get(\"sourceVersion\",\"\"))'" || true)
@@ -177,7 +202,12 @@ esac
 
 # 3b. prod parity: the boot-path facts that make lane latency differ from prod's (reads only)
 PFACTS='k=/var/platinum/data/templates/_kernel/vmlinux; echo "guest_kernel=$(sudo sha256sum $k | cut -c1-12)"; sudo grep -hE "^(PT_GUEST_[A-Z_]+|PT_TEMPLATE_COMPACTION)=" /etc/platinum/host.env | sort'
-ssh -i "$PROD_KEY" "${SSHO[@]}" "$PROD_CH_HOST" "$PFACTS" > "$OUT/parity-prod.txt" 2>/dev/null || true
+if [ -n "$PROD_SNAPSHOT" ]; then
+  { echo "guest_kernel=$(sha256sum "$PROD_SNAPSHOT/vmlinux" | cut -c1-12)"
+    grep -hE "^(PT_GUEST_[A-Z_]+|PT_TEMPLATE_COMPACTION)=" "$PROD_SNAPSHOT/boot.env" | sort; } > "$OUT/parity-prod.txt" 2>/dev/null || true
+else
+  ssh -i "$PROD_KEY" "${SSHO[@]}" "$PROD_CH_HOST" "$PFACTS" > "$OUT/parity-prod.txt" 2>/dev/null || true
+fi
 bench "ssh -i /root/.ssh/lane_hosts_ed25519 -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15 ubuntu@62.210.216.178 '$PFACTS'" > "$OUT/parity-lane.txt" 2>/dev/null || true
 python3 - "$OUT" <<'PY'
 import json, os, sys
@@ -227,22 +257,30 @@ json.dump({"sha": "$SHA", "sha12": "$SHA12", "run_id": "$RUN_ID", "rev": "$REV",
            "db_rtt_ms": $DB_RTT_MS, "reference": "$REF", "lane": "78.232.61.154 + 62.210.216.178, 62.210.216.164",
            "source": "preprod-gate.sh $REV"}, open(sys.argv[1], "w"), indent=1)
 EOF
-scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$OUT/meta.json" "$BENCH:$RUN/meta.json"
-for f in giga.jsonl giga-full.jsonl ch_round.json perf.json prod.json; do
-  scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$BENCH:$RUN/$f" "$OUT/$f" 2>/dev/null || true
-done
+[ "$OUT" = "$RUN" ] || bput "$OUT/meta.json" "$RUN/meta.json"
+if [ "$OUT" != "$RUN" ]; then
+  for f in giga.jsonl giga-full.jsonl ch_round.json perf.json prod.json; do
+    bget "$RUN/$f" "$OUT/$f" 2>/dev/null || true
+  done
+fi
 REFDIR=""
 if [ -n "$REF" ] && [ "$REF" != "$RUN_ID" ]; then
-  REFDIR=$HOME/.cache/platinum-preprod/$REF; mkdir -p "$REFDIR"
-  for f in meta.json giga.jsonl giga-full.jsonl perf.json cp-signals.json; do
-    scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$BENCH:/var/lib/giga/preprod/$REF/$f" "$REFDIR/$f" 2>/dev/null || true
-  done
+  if [ "$BENCH" = local ]; then
+    REFDIR=/var/lib/giga/preprod/$REF
+  else
+    REFDIR=$CACHE_BASE/$REF; mkdir -p "$REFDIR"
+    for f in meta.json giga.jsonl giga-full.jsonl perf.json cp-signals.json; do
+      bget "/var/lib/giga/preprod/$REF/$f" "$REFDIR/$f" 2>/dev/null || true
+    done
+  fi
 fi
 # Features: every PR in prod..candidate that ships evidence must have its named dynamic tests PASS in this run.
 vrc=0; python3 "$HERE/report.py" --dir "$OUT" ${REFDIR:+--ref "$REFDIR"} --known "$HERE/known-failures.txt" \
   --repo "$REPO" --base "$REMOTE/prod" --head "$SHA" || vrc=$?
-scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$OUT/metrics.json" "$OUT/report.html" "$OUT/parity.json" "$BENCH:$RUN/" 2>/dev/null || true
-[ -f "$OUT/cp-signals.json" ] && scp -q -i "$BENCH_KEY" "${SSHO[@]}" "$OUT/cp-signals.json" "$BENCH:$RUN/" 2>/dev/null || true
+if [ "$OUT" != "$RUN" ]; then
+  bput "$OUT/metrics.json" "$OUT/report.html" "$OUT/parity.json" "$RUN/" 2>/dev/null || true
+  [ ! -f "$OUT/cp-signals.json" ] || bput "$OUT/cp-signals.json" "$RUN/" 2>/dev/null || true
+fi
 # Only a full run can become the reference (a --quick run has no heavy/destructive results and
 # can never PASS); --set-reference forces it.
 if [ "$SETREF" != -1 ] && { { [ "$vrc" = 0 ] && [ "$SUITE" = full ]; } || [ "$SETREF" = 1 ]; }; then
