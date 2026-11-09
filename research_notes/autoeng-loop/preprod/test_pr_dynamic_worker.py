@@ -524,6 +524,15 @@ class FullSuite(unittest.TestCase):
         self.assertTrue(w.needs_full(None))       # cannot tell: the whole suite
         self.assertTrue(w.needs_full([]))
 
+    def test_a_pr_that_touches_only_tests_stays_light(self):
+        tests = ["apps/api/src/db/readOnlyRetry.test.ts", "apps/api/src/vol/bootImageOpening.int.test.ts",
+                 "apps/web/x.test.tsx", "hosts/host-agent/cmd/host-agent/egress_absent_native_test.go",
+                 "packages/sdk-py/tests/test_client.py"]
+        self.assertFalse(w.needs_full(tests))
+        for f in ("apps/api/src/test/helpers.ts", "apps/api/src/db/readOnlyRetry.ts", "hosts/host-agent/main.go",
+                  "apps/api/src/x.test.ts.snap", "packages/sdk-py/testing.py"):
+            self.assertTrue(w.needs_full(tests + [f]), f)
+
     def rows(self, d, name, statuses):
         p = os.path.join(d, name)
         os.makedirs(d, exist_ok=True)

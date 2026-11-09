@@ -153,7 +153,11 @@ def merge_of(pr, sha):
 
 # A PR that changes only these runs the light suite and the lifecycle probe: heavy and destructive checks
 # exercise the product, and none of these paths ships in it. Anything else runs the whole suite.
-LIGHT_ONLY = re.compile(r"^(evidence/|research_notes/|docs/|reports/|\.github/|infra/ci/|[^/]+\.md$)")
+# Test files never ship in the product either (the rule is "every PR that changes RUNTIME code"): a PR that
+# touches only *.test.ts(x), *_test.go or test_*.py stays light. 2026-11-09 #3191, a one-test flake fix, sat
+# behind four regress heads for a 27 min whole-suite run. Test helpers (e.g. src/test/*.ts) still run it all.
+LIGHT_ONLY = re.compile(r"^(evidence/|research_notes/|docs/|reports/|\.github/|infra/ci/|[^/]+\.md$"
+                        r"|.*\.test\.tsx?$|.*_test\.go$|(?:.*/)?test_[^/]+\.py$)")
 
 
 def changed_files(tested, head):
