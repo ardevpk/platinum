@@ -733,11 +733,40 @@ def _unlink(path):
         pass
 
 
+LAST_KIND = "/var/lib/release-gate/last_kind"
+
+
+def last_kind():
+    try:
+        return open(LAST_KIND).read().strip()
+    except OSError:
+        return ""
+
+
+def set_last_kind(kind):
+    try:
+        tmp = LAST_KIND + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(kind)
+        os.replace(tmp, LAST_KIND)
+    except OSError:
+        pass
+
+
 def one_pass():
-    # First come, first served across both queues: a release gate goes ahead only of the PR heads queued
-    # after it. 2026-11-09: #3145's head (10:20) waited behind the 236f28cf3 gate queued at 10:33.
+    # When release gates and PR heads both wait, they take turns: a gate never waits behind more than one PR
+    # run, nor a PR behind more than one gate. With every runtime PR running the whole suite (~27 min, owner
+    # 2026-11-09), first come, first served put a gate behind every PR queued before it (4 runs = ~2 h before
+    # prod could move). With no history, or only one kind waiting, the oldest goes first, as before.
     heads = pr_heads()
-    if gate_pass(before=heads[0][0] if heads else None):
+    gates = gate_queued()
+    if heads and gates:
+        last = last_kind()
+        gate_first = (last == "pr") if last in ("pr", "gate") else gates[0][0] <= heads[0][0]
+    else:
+        gate_first = bool(gates)
+    if gate_first and gate_pass():
+        set_last_kind("gate")
         return True
     for _, pr, sha, path in heads:
         try:
@@ -749,7 +778,11 @@ def one_pass():
             log(f"#{pr} {sha[:9]}: worker error: {e!r}")
             write_result(pr, sha, "error", f"⚠️ worker error: {str(e)[:100]}")
         _unlink(path)
+        set_last_kind("pr")
         return True                 # one head per pass
+    if gate_pass():
+        set_last_kind("gate")
+        return True
     return False
 
 

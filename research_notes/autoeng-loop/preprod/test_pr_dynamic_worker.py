@@ -252,8 +252,9 @@ class QueueOrder(unittest.TestCase):
         self.q, self.gq, self.res, self.gres = (t.name for t in self.t)
         self.ran = []
         self.saved = {k: getattr(w, k) for k in ("Q", "GQ", "RES", "GRES", "run_one", "run_gate", "log", "sh",
-                                                 "prune_files", "prune_old")}
+                                                 "prune_files", "prune_old", "LAST_KIND")}
         w.Q, w.GQ, w.RES, w.GRES = self.q, self.gq, self.res, self.gres
+        w.LAST_KIND = os.path.join(self.gres, "last_kind")
         w.run_one = lambda pr, sha, mode="": self.ran.append(("pr", pr, sha))
         w.run_gate = lambda sha, key=None: (self.ran.append(("gate", sha)) or ("success", "PASS", {}))
         w.log = lambda *_: None
@@ -284,6 +285,18 @@ class QueueOrder(unittest.TestCase):
         self.put(self.gq, g, 1440)                 # 10:33
         self.put(self.q, f"3150-{b}", 600)         # 10:47
         self.assertEqual(self.drain(), [("pr", 3145, a), ("gate", g), ("pr", 3150, b)])
+
+    def test_gates_and_heads_take_turns_when_both_wait(self):
+        # Three PR heads queued before two gates: first come, first served ran all three PRs (~27 min each with
+        # the whole suite) before either gate. Taking turns: PR, gate, PR, gate, PR.
+        h = ["1" * 40, "2" * 40, "3" * 40]
+        g = ["8" * 40, "9" * 40]
+        for i, sha in enumerate(h):
+            self.put(self.q, f"{3200 + i}-{sha}", 600 - i)
+        for i, sha in enumerate(g):
+            self.put(self.gq, sha, 300 - i)
+        self.assertEqual(self.drain(), [("pr", 3200, h[0]), ("gate", g[0]), ("pr", 3201, h[1]), ("gate", g[1]),
+                                        ("pr", 3202, h[2])])
 
     def test_with_no_head_waiting_the_gate_runs_and_with_no_gate_the_head_runs(self):
         g = "9" * 40
