@@ -98,11 +98,15 @@ def result_state(sha):
 
 def queued():
     """(mtime, pr, sha, path), oldest first."""
+    return queued_in(Q)
+
+
+def queued_in(q):
     out = []
-    for f in os.listdir(Q) if os.path.isdir(Q) else []:
+    for f in os.listdir(q) if os.path.isdir(q) else []:
         m = NAME.match(f)
         if m:
-            p = os.path.join(Q, f)
+            p = os.path.join(q, f)
             try:
                 out.append((os.stat(p).st_mtime, int(m.group(1)), m.group(2), p))
             except OSError:
@@ -182,7 +186,29 @@ def prepare(sha):
     return m.group(1), out
 
 
-def roll(sha, bundle, proof, steps, label):
+SUPERSEDED_RC = 75
+# Run when lane-run hands over the lane, as root, before anything of the head: a head whose PR has a newer
+# head queued since gives the lane back at once. 11-09: #3124's 60e06d9c7 waited ~40 min behind a gate,
+# then would have rolled for 15 more, two pushes after it stopped being the PR's head.
+_SUPERSEDED_SH = (
+    'own=$1; pr=$2; shift 2; for f in "${own%/*}/$pr"-*; do '
+    '[ -e "$f" ] && [ "$f" != "$own" ] && [ "$f" -nt "$own" ] && { echo "SUPERSEDED by ${f##*-}"; exit ' + str(SUPERSEDED_RC) + '; }; '
+    'done; exec "$@"')
+
+
+def superseded(pr, sha, q=None):
+    """The newest head queued for `pr` after this one, or None."""
+    q = Q if q is None else q
+    own = f"{q}/{pr}-{sha}"
+    try:
+        mine = os.stat(own).st_mtime
+    except OSError:
+        return None
+    newer = [(m, s2) for m, p2, s2, _ in queued_in(q) if p2 == pr and s2 != sha and m > mine]
+    return max(newer)[1] if newer else None
+
+
+def roll(sha, bundle, proof, steps, label, pr=None):
     """remote.sh as giga-pr in its own dir under lane-run; returns (exit code, roll log + status)."""
     rev = sha[:12]
     R = f"{ROLL}/{rev}"
@@ -194,7 +220,8 @@ def roll(sha, bundle, proof, steps, label):
     for f in os.listdir(f"{bundle}/dist"):
         shutil.copy(f"{bundle}/dist/{f}", f"{R}/dist/{f}")
     sh(["chown", "-R", f"{USER}:{USER}", R])
-    cmd = ["/usr/local/bin/lane-run", label, "--wait", "3600", "--",
+    guard = ["/bin/bash", "-c", _SUPERSEDED_SH, "superseded", f"{Q}/{pr}-{sha}", str(pr)] if pr else []
+    cmd = ["/usr/local/bin/lane-run", label, "--wait", "3600", "--", *guard,
            "/usr/sbin/runuser", "-u", USER, "--", "/usr/bin/env", "HOME=/var/lib/giga-pr",
            f"PT_LANE_KEYS=/etc/{USER}", f"PT_GIGA_OUT={R}", "/bin/bash", f"{R}/remote.sh", sha, "1", proof, steps]
     with open(f"{R}/roll.log", "w") as out:
@@ -274,6 +301,11 @@ def tidy(outdir, bundle):
 
 
 def run_one(pr, sha):
+    newer = superseded(pr, sha)
+    if newer:
+        write_result(pr, sha, "error", f"superseded by {newer[:9]} (queued after it): not run")
+        log(f"#{pr} {sha[:9]}: superseded by {newer[:9]}; not run")
+        return
     write_result(pr, sha, "running", f"rolling the lane to {sha[:9]} (bench worker)")
     head = fetch(pr, sha)
     if head != sha:
@@ -300,7 +332,12 @@ def run_one(pr, sha):
         log(f"#{pr} {sha[:9]}: preparing the bundle, then {checks}")
         bundle, prep = prepare(sha)
         log(f"#{pr} {sha[:9]}: rolling the lane")
-        rc, text = roll(sha, bundle, proof, steps, f"cont-prdyn-{pr}-{sha[:12]}")
+        rc, text = roll(sha, bundle, proof, steps, f"cont-prdyn-{pr}-{sha[:12]}", pr=pr)
+        if rc == SUPERSEDED_RC and "SUPERSEDED by" in text:
+            newer = text.split("SUPERSEDED by", 1)[1].split()[0]
+            write_result(pr, sha, "error", f"superseded by {newer[:9]} before the lane was free: not run")
+            log(f"#{pr} {sha[:9]}: superseded by {newer[:9]} at the lane; not run")
+            return
         rows = rows_of(outdir, checks)
         ok, desc, verdict_line, proof_s = prd.summarize(prep + "\n" + text, rows, checks, sha, rc)
         state, desc = prd.verdict_of(ok, desc, prep + "\n" + text, verdict_line, rc, sha)

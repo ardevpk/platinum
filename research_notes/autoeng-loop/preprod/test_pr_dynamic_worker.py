@@ -109,5 +109,34 @@ class ReleaseGate(unittest.TestCase):
                 w.GQ = old_gq
 
 
+class Superseded(unittest.TestCase):
+    def test_a_newer_head_of_the_same_pr_supersedes_and_another_pr_does_not(self):
+        with tempfile.TemporaryDirectory() as q:
+            now = time.time()
+            a, b, c = "a" * 40, "b" * 40, "c" * 40
+            for name, age in ((f"3124-{a}", 300), (f"3124-{b}", 60), (f"3108-{c}", 10)):
+                open(os.path.join(q, name), "w").close()
+                os.utime(os.path.join(q, name), (now - age, now - age))
+            self.assertEqual(w.superseded(3124, a, q), b)
+            self.assertIsNone(w.superseded(3124, b, q))
+            self.assertIsNone(w.superseded(3108, c, q))
+            self.assertIsNone(w.superseded(3124, "d" * 40, q))   # not queued at all
+
+    def test_the_lane_guard_exits_for_a_superseded_head_and_runs_the_command_otherwise(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as q:
+            now = time.time()
+            own, new = os.path.join(q, "3124-" + "a" * 40), os.path.join(q, "3124-" + "b" * 40)
+            open(own, "w").close(); os.utime(own, (now - 300, now - 300))
+            run = lambda: subprocess.run(["/bin/bash", "-c", w._SUPERSEDED_SH, "x", own, "3124", "echo", "RAN"],
+                                         capture_output=True, text=True)
+            r = run()
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, "RAN"))
+            open(new, "w").close()
+            r = run()
+            self.assertEqual(r.returncode, w.SUPERSEDED_RC)
+            self.assertIn("SUPERSEDED by " + "b" * 40, r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
