@@ -514,9 +514,12 @@ def run_gate(sha, key=None):
     return state, desc, {"log": logp, "run_dir": m.group(1) if m else None}
 
 
-def gate_pass():
-    """Gate the oldest due candidate, if any. True when one ran."""
-    for _, key, path in gate_queued():
+def gate_pass(before=None):
+    """Gate the oldest due candidate, if any; with `before`, only one queued no later than that mtime (the
+    oldest PR head waiting). True when one ran."""
+    for m, key, path in gate_queued():
+        if before is not None and m > before:
+            return False
         sha = key[:40]
         prev = gate_result(key)
         if prev.get("state") in ("success", "failure"):
@@ -549,13 +552,39 @@ def gate_pass():
     return False
 
 
-def one_pass():
-    if gate_pass():
-        return True
-    for _, pr, sha, path in queued():
+def pr_heads():
+    """The PR heads that will run, oldest first. A settled head leaves the queue, and so does an older head
+    of a PR queued again: its "superseded" result is written now, not when it reaches the front.
+    2026-11-09: #3145's 0e506f1d (10:18) sat queued behind a 3 h release gate beside its own newer head."""
+    live = []
+    for m, pr, sha, path in queued():
         if result_state(sha) in ("success", "failure"):
-            os.unlink(path)          # settled: the controller has (or will post) it
+            _unlink(path)            # settled: the controller has (or will post) it
             continue
+        newer = superseded(pr, sha)
+        if newer:
+            write_result(pr, sha, "error", f"superseded by {newer[:9]} (queued after it): not run")
+            log(f"#{pr} {sha[:9]}: superseded by {newer[:9]}; dropped from the queue")
+            _unlink(path)
+            continue
+        live.append((m, pr, sha, path))
+    return live
+
+
+def _unlink(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def one_pass():
+    # First come, first served across both queues: a release gate goes ahead only of the PR heads queued
+    # after it. 2026-11-09: #3145's head (10:20) waited behind the 236f28cf3 gate queued at 10:33.
+    heads = pr_heads()
+    if gate_pass(before=heads[0][0] if heads else None):
+        return True
+    for _, pr, sha, path in heads:
         try:
             run_one(pr, sha)
         except Infra as e:
@@ -564,10 +593,7 @@ def one_pass():
         except Exception as e:      # never leave a head at running
             log(f"#{pr} {sha[:9]}: worker error: {e!r}")
             write_result(pr, sha, "error", f"⚠️ worker error: {str(e)[:100]}")
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+        _unlink(path)
         return True                 # one head per pass
     return False
 

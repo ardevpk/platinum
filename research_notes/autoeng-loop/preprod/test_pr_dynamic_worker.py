@@ -242,3 +242,102 @@ class Baseline(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class QueueOrder(unittest.TestCase):
+    """One lane, two queues: first come, first served, and a head that will never run leaves at once."""
+
+    def setUp(self):
+        self.t = [tempfile.TemporaryDirectory() for _ in range(4)]
+        self.q, self.gq, self.res, self.gres = (t.name for t in self.t)
+        self.ran = []
+        self.saved = {k: getattr(w, k) for k in ("Q", "GQ", "RES", "GRES", "run_one", "run_gate", "log", "sh",
+                                                 "prune_files", "prune_old")}
+        w.Q, w.GQ, w.RES, w.GRES = self.q, self.gq, self.res, self.gres
+        w.run_one = lambda pr, sha: self.ran.append(("pr", pr, sha))
+        w.run_gate = lambda sha, key=None: (self.ran.append(("gate", sha)) or ("success", "PASS", {}))
+        w.log = lambda *_: None
+        w.sh = lambda *_a, **_k: None          # never pkill anything from a test
+        w.prune_files = w.prune_old = lambda *_a, **_k: None
+        self.now = time.time()
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(w, k, v)
+        for t in self.t:
+            t.cleanup()
+
+    def put(self, d, name, age):
+        p = os.path.join(d, name)
+        open(p, "w").close()
+        os.utime(p, (self.now - age, self.now - age))
+        return p
+
+    def drain(self):
+        while w.one_pass():
+            pass
+        return self.ran
+
+    def test_a_gate_goes_ahead_only_of_the_heads_queued_after_it(self):
+        a, b, g = "a" * 40, "b" * 40, "9" * 40
+        self.put(self.q, f"3145-{a}", 2220)        # 10:20
+        self.put(self.gq, g, 1440)                 # 10:33
+        self.put(self.q, f"3150-{b}", 600)         # 10:47
+        self.assertEqual(self.drain(), [("pr", 3145, a), ("gate", g), ("pr", 3150, b)])
+
+    def test_with_no_head_waiting_the_gate_runs_and_with_no_gate_the_head_runs(self):
+        g = "9" * 40
+        self.put(self.gq, g, 60)
+        self.assertEqual(self.drain(), [("gate", g)])
+        self.ran.clear()
+        self.put(self.q, "3145-" + "a" * 40, 60)
+        self.assertEqual(self.drain(), [("pr", 3145, "a" * 40)])
+
+    def test_an_older_head_of_a_pr_queued_again_leaves_the_queue_with_its_result_before_anything_runs(self):
+        old, new, g = "0" * 40, "3" * 40, "9" * 40
+        p_old = self.put(self.q, f"3145-{old}", 2340)   # 10:18
+        self.put(self.gq, g, 2280)                      # older than the new head, younger than the old one
+        self.put(self.q, f"3145-{new}", 2220)           # 10:20
+        heads = w.pr_heads()
+        self.assertEqual([s for _, _, s, _ in heads], [new])
+        self.assertFalse(os.path.exists(p_old))
+        self.assertEqual(w.result_state(old), "error")
+        self.assertIn("superseded by 333333333", __import__("json").load(open(f"{self.res}/{old}.json"))["description"])
+        # The dropped head no longer holds the gate back: the gate was queued before the head that runs.
+        self.assertEqual(self.drain(), [("gate", g), ("pr", 3145, new)])
+
+    def test_a_settled_head_leaves_and_a_retry_not_yet_due_holds_no_place(self):
+        a, g = "a" * 40, "9" * 40
+        p = self.put(self.q, f"3145-{a}", 600)
+        w.write_result(3145, a, "success", "done")
+        later = self.put(self.gq, g, 0)
+        os.utime(later, (self.now + 1200, self.now + 1200))
+        self.assertEqual(self.drain(), [])
+        self.assertFalse(os.path.exists(p))
+
+
+class BridgeKeepsPlace(unittest.TestCase):
+    def test_a_resubmit_keeps_a_queued_entrys_mtime_and_a_new_one_is_queued(self):
+        import subprocess
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "pr-dynamic-bridge.sh")).read()
+        with tempfile.TemporaryDirectory() as t:
+            q, gq = os.path.join(t, "q"), os.path.join(t, "gq")
+            body = (src.replace("/var/lib/pr-dynamic/queue", q).replace("/var/lib/release-gate/queue", gq)
+                    .replace("/var/lib/pr-dynamic/results", t + "/r").replace("/var/lib/release-gate/results", t + "/gr"))
+            self.assertNotEqual(body, src)
+            script = os.path.join(t, "bridge.sh")
+            open(script, "w").write(body)
+            sha = "a" * 40
+            run = lambda *a: subprocess.run(["/bin/bash", script, *a], capture_output=True, text=True,
+                                            env={**os.environ, "SSH_ORIGINAL_COMMAND": " ".join(a)})
+            for verb, path in ((["submit", "3145", sha], os.path.join(q, f"3145-{sha}")),
+                               (["gate-submit", sha], os.path.join(gq, sha))):
+                r = run(*verb)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                os.utime(path, (1_000_000, 1_000_000))
+                run(*verb)
+                self.assertEqual(os.stat(path).st_mtime, 1_000_000)
+            later = time.time() + 1200                       # a retry the worker scheduled 20 min out
+            os.utime(os.path.join(gq, sha), (later, later))
+            run("gate-submit", sha)
+            self.assertLess(os.stat(os.path.join(gq, sha)).st_mtime, time.time() + 5)
