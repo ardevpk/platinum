@@ -151,6 +151,24 @@ def merge_of(pr, sha):
     return m if len(parents) == 2 and parents[1] == sha else None
 
 
+def merge_main_parent(m):
+    """The main side (first parent) of a merge GitHub computed, read from the raw object (shallow clone)."""
+    parents = re.findall(r"^parent ([0-9a-f]{40})$", git("cat-file", "commit", m).stdout, re.M)
+    return parents[0] if len(parents) == 2 else None
+
+
+def stale_merge_note(state, tested, sha, base, main_now):
+    """A failure on GitHub's merge of this head into an older main: what to say instead of blaming the head,
+    with the result turned into an error, so the controller re-submits it (RESUBMIT_ERROR_MIN) and its read
+    of the PR makes GitHub compute a fresh merge. None otherwise; a pass on an older main stays a pass.
+    #3206 f87f711cb (2026-11-10): requeued at 10:29:35, a minute after #3207 fixed main's webhook check; it
+    rolled 57e529191 = "Merge f87f711cb into 4c8ca9086", the main before the fix, and failed the fixed check."""
+    if state != "failure" or tested == sha or not base or not main_now or base == main_now:
+        return None
+    return (f"⚠️ ran on a merge with main {base[:9]}, main is now {main_now[:9]}: re-submitted for a fresh "
+            f"merge · ")
+
+
 # A PR that changes only these runs the light suite and the lifecycle probe: heavy and destructive checks
 # exercise the product, and none of these paths ships in it. Anything else runs the whole suite.
 # Test files never ship in the product either (the rule is "every PR that changes RUNTIME code"): a PR that
@@ -629,6 +647,15 @@ def run_one(pr, sha, mode=""):
             else:
                 desc = desc.replace(" · lane ", f" · heavy+destructive {full['pass']}/{full['total'] - full['skip']} · lane ", 1)
         desc = failure_note(state, verdict_line, tested, text) or desc
+        if state == "failure" and tested != sha:
+            # The merge GitHub computed may sit on an older main than main is now: a failure there can be one
+            # main has since fixed. Main as it is at the end of the run, not as the run began.
+            git("fetch", "-q", "--depth=1", "--filter=blob:none", "origin", "+refs/heads/main:refs/heads/main",
+                timeout=120)
+            note = stale_merge_note(state, tested, sha, merge_main_parent(tested),
+                                    git("rev-parse", "refs/heads/main").stdout.strip())
+            if note:
+                state, desc = "error", note + desc.lstrip("❌ ")
         # Create / resume / stop / exec on the lane, this head vs the reference run's lane-perf. Informational.
         lifecycle = {"after": perf_of(f"{outdir}/perf.json"),
                      "before": perf_of(f"{PREPROD}/{ref}/perf.json") if ref else None}

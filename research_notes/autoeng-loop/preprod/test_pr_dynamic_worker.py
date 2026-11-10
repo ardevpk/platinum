@@ -411,6 +411,36 @@ class BehindMainFull(unittest.TestCase):
         self.assertIsNone(w.behind_main_full_note("21fe0c6bc198", [], self.fake_git(False)))
 
 
+class StaleMerge(unittest.TestCase):
+    """A failure on a merge into an older main is re-submitted, not blamed on the head (#3206, 2026-11-10)."""
+    HEAD, MERGE = "f87f711cb" + "0" * 31, "57e529191" + "0" * 31
+    OLD, NOW = "4c8ca9086" + "0" * 31, "3f87ba13b" + "0" * 31
+
+    def test_a_failure_on_an_older_main_becomes_an_error_that_names_both_mains(self):
+        note = w.stale_merge_note("failure", self.MERGE, self.HEAD, self.OLD, self.NOW)
+        self.assertIn("ran on a merge with main 4c8ca9086, main is now 3f87ba13b", note)
+        self.assertIn("re-submitted", note)
+
+    def test_a_pass_a_current_main_or_the_bare_head_is_left_alone(self):
+        self.assertIsNone(w.stale_merge_note("success", self.MERGE, self.HEAD, self.OLD, self.NOW))
+        self.assertIsNone(w.stale_merge_note("failure", self.MERGE, self.HEAD, self.NOW, self.NOW))
+        self.assertIsNone(w.stale_merge_note("failure", self.HEAD, self.HEAD, None, self.NOW))
+        self.assertIsNone(w.stale_merge_note("failure", self.MERGE, self.HEAD, None, self.NOW))
+        self.assertIsNone(w.stale_merge_note("failure", self.MERGE, self.HEAD, self.OLD, ""))
+
+    def test_the_main_parent_is_the_first_of_two(self):
+        class R:
+            def __init__(self, out): self.stdout = out
+        old = w.git
+        try:
+            w.git = lambda *a, **k: R(f"tree {'a' * 40}\nparent {self.OLD}\nparent {self.HEAD}\nauthor x\n")
+            self.assertEqual(w.merge_main_parent(self.MERGE), self.OLD)
+            w.git = lambda *a, **k: R(f"tree {'a' * 40}\nparent {self.OLD}\nauthor x\n")
+            self.assertIsNone(w.merge_main_parent(self.MERGE))
+        finally:
+            w.git = old
+
+
 class BridgeKeepsPlace(unittest.TestCase):
     def test_a_resubmit_keeps_a_queued_entrys_mtime_and_a_new_one_is_queued(self):
         import subprocess
