@@ -405,6 +405,10 @@ def _run_pr(p, pr, sha, checks):
     return result
 
 
+LIGHT_FAILED = re.compile(r"^\s+(?:FAIL|ERROR)\s+([a-z0-9_]+(?:\.[a-z0-9_]+)+)\s", re.M)
+PROOF_COUNTS = re.compile(r"proof: .*\): (\d+) pass, (\d+) fail, (\d+) error")
+
+
 def summarize(text, rows, checks, sha, rc):
     """(ok, description, verdict line, proof summary) from lane-roll's log, the named checks' rows and
     its exit code. ok only when the roll passed, its light proof had no fail or error, and every named
@@ -426,10 +430,17 @@ def summarize(text, rows, checks, sha, rc):
     if not checks:      # a PR that is not a feature: the light suite and the lifecycle probe are its run
         parts.append("light suite + lifecycle (no named check)")
     head = "✅" if ok else "❌"
+    # Which light checks failed, from giga's indented "    FAIL <check>" lines: the status is all an author
+    # sees, and "light suite failed" alone sent #3186 (2026-11-10, webhooks.create_validation) to a bench log.
+    failed = sorted(set(LIGHT_FAILED.findall(text)))
+    named = ", ".join(c.rsplit(".", 1)[-1] for c in failed[:3]) + (f" +{len(failed) - 3}" if len(failed) > 3 else "")
+    which = f" ({named})" if named else ""
     why = ("" if roll_ok and proof_ok else
-           "light suite failed, dynamic tests not run · " if "FAIL proof" in roll else
+           f"light suite failed{which}, dynamic tests not run · " if "FAIL proof" in roll else
            f"lane roll failed ({roll.split('FAIL', 1)[-1].strip()[:50] or 'no verdict'}) · " if not roll_ok else
-           "light suite failed · ")
+           f"light suite failed{which} · ")
+    # A FAIL proof line carries giga's exit code, not its counts; lane-roll logs them on its "proof:" line.
+    proof = proof or PROOF_COUNTS.search(text)
     proof_s = f"light {proof.group(1)}/{int(proof.group(1)) + int(proof.group(2)) + int(proof.group(3))}" if proof else "no proof"
     desc = f"{head} {why}{'; '.join(parts)} · {proof_s} · lane {sha[:9]}"
     return ok, desc, roll, proof_s

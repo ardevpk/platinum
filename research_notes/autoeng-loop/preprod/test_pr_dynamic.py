@@ -97,6 +97,24 @@ class Summarize(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("light suite failed, dynamic tests not run", desc)
 
+    def test_a_light_failure_names_its_checks_and_counts(self):
+        # #3186 c70c63db5 (2026-11-10): the status said "light suite failed ... no proof"; the roll log had both.
+        text = ("[08:07:02] proof: giga correctness (light, --parallel 4) from /x/main/verify/giga\n"
+                "    FAIL webhooks.create_validation                    0.1s   PATCH webhook (empty) -> HTTP 200 (wanted 400)\n"
+                "[08:08:43] proof: lane-roll-9b858c8c7551 run 20261110T080703-368e92 (111 sandboxes): 163 pass, 1 fail, 0 error, 6 skip\n"
+                "[08:09:36] FAIL proof git:9b858c8c7551; giga exit 1; ch_round exit 0")
+        ok, desc, _, proof = prd.summarize(text, {}, [], SHA, 1)
+        self.assertFalse(ok)
+        self.assertIn("light suite failed (create_validation), dynamic tests not run", desc)
+        self.assertEqual(proof, "light 163/164")
+        many = "".join(f"    FAIL a.check{i}   0.1s   x\n" for i in range(5))
+        _, desc, _, _ = prd.summarize("PASS roll git:3f2b0c8be598; giga: 150 pass, 5 fail, 0 error, 6 skip; ch_round: PASS\n" + many,
+                                      {CHECK: ROW_OK}, [CHECK], SHA, 0)
+        self.assertIn("light suite failed (check0, check1, check2 +2)", desc)
+        # Unindented FAIL lines (the heavy tiers' grep of full.log) are not light checks.
+        _, desc, _, _ = prd.summarize("FAIL heavy.thing  1s  x\n[1] FAIL proof git:3f2b0c8be598; giga exit 1; ch_round exit 0", {}, [], SHA, 1)
+        self.assertIn("light suite failed, dynamic tests not run", desc)
+
     def test_a_proof_with_failures_is_not_a_pass_even_if_the_roll_line_says_pass(self):
         text = "PASS roll git:3f2b0c8be598; giga: 150 pass, 2 fail, 0 error, 6 skip; ch_round: PASS"
         ok, desc, _, proof = prd.summarize(text, {CHECK: ROW_OK}, [CHECK], SHA, 0)
