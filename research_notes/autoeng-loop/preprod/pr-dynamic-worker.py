@@ -377,19 +377,34 @@ def behind_main_note(sha, text, git_=None):
     and a head behind main lacks the features main's newer checks test): what to say instead of 'light suite
     failed'. None otherwise. #3141 049b189d3 (11-09): automation_policy, retention_reads_only_what_changed
     and stored_budget_alert_levels were added on main after its base; all three failed on it."""
-    git_ = git_ or git
     failed = sorted(set(FAILED_CHECK.findall(text)))
-    if not failed:
+    if not failed or len(absent_on(sha, failed, git_)) != len(failed):
         return None
-    if git_("merge-base", "--is-ancestor", "refs/heads/main", sha).returncode == 0:
-        return None                  # the head has main: its failures are its own
-    absent = [c for c in failed
-              if git_("grep", "-q", "-F", c.rsplit(".", 1)[-1], sha, "--", "verify/giga").returncode != 0]
-    if len(absent) != len(failed):
-        return None
-    names = ", ".join(c.rsplit(".", 1)[-1] for c in absent)[:80]
-    return (f"❌ behind main: {len(absent)} light check(s) added on main since fail on this head ({names}); "
+    names = ", ".join(c.rsplit(".", 1)[-1] for c in failed)[:80]
+    return (f"❌ behind main: {len(failed)} light check(s) added on main since fail on this head ({names}); "
             f"update the branch · lane {sha[:9]}")
+
+
+def absent_on(sha, checks, git_=None):
+    """The checks `sha`'s own verify/giga does not define: [] when sha has main (its failures are its own)."""
+    git_ = git_ or git
+    if git_("merge-base", "--is-ancestor", "refs/heads/main", sha).returncode == 0:
+        return []
+    return [c for c in checks
+            if git_("grep", "-q", "-F", c.rsplit(".", 1)[-1], sha, "--", "verify/giga").returncode != 0]
+
+
+def behind_main_full_note(tested, new, git_=None):
+    """behind_main_note for the heavy and destructive tiers: every new failure is a check the rolled build does
+    not define, so the build lacks the feature it tests. The full suite is main's at run time, the build the
+    merge GitHub computed at the PR's last read. #3198 8157202a0 (2026-11-10): its merge 4293ea0b0 sat on
+    99247143b, before #3193; main f46e75ff8's catalog_cache_same_bytes_two_volumes ran on a host agent without
+    the cache and read as '1 failing that pass on the reference'. None otherwise."""
+    if not new or len(absent_on(tested, new, git_)) != len(new):
+        return None
+    names = ", ".join(c.rsplit(".", 1)[-1] for c in new[:4])
+    return (f"❌ behind main: {len(new)} heavy/destructive check(s) added on main since are not in this build "
+            f"({names}); update the branch")
 
 
 def failure_note(state, verdict_line, tested, text, git_=None):
@@ -608,8 +623,9 @@ def run_one(pr, sha, mode=""):
             elif full["new"]:
                 names = ", ".join(c.rsplit(".", 1)[-1] for c in full["new"][:4])
                 state = "failure"
-                desc = (f"❌ heavy/destructive: {len(full['new'])} failing that pass on the reference ({names}) · "
-                        + desc.lstrip("✅ "))
+                head = (behind_main_full_note(tested, full["new"])
+                        or f"❌ heavy/destructive: {len(full['new'])} failing that pass on the reference ({names})")
+                desc = head + " · " + desc.lstrip("✅ ")
             else:
                 desc = desc.replace(" · lane ", f" · heavy+destructive {full['pass']}/{full['total'] - full['skip']} · lane ", 1)
         desc = failure_note(state, verdict_line, tested, text) or desc

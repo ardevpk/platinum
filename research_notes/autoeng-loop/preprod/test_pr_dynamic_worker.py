@@ -378,6 +378,39 @@ class FailureNote(unittest.TestCase):
         self.assertIsNone(w.failure_note("failure", "PASS roll git:x", "abc", self.TEXT, self.fake_git(False, False)))
 
 
+class BehindMainFull(unittest.TestCase):
+    """A heavy/destructive failure on a check the rolled build does not define says behind main (#3198
+    8157202a0, 2026-11-10: merge 4293ea0b0 on 99247143b ran main f46e75ff8's #3193 cache check without #3193)."""
+
+    def fake_git(self, has_main, present=()):
+        def g(*a, **_k):
+            if a[0] == "merge-base":
+                return subprocess.CompletedProcess(a, 0 if has_main else 1)
+            if a[0] == "grep":
+                return subprocess.CompletedProcess(a, 0 if a[3] in present else 1)
+            raise AssertionError(a)
+        return g
+
+    NEW = ["volume.deep.catalog_cache_same_bytes_two_volumes"]
+
+    def test_a_build_without_the_feature_its_failing_check_tests_is_told_to_update(self):
+        note = w.behind_main_full_note("4293ea0b09ec", self.NEW, self.fake_git(False))
+        self.assertIn("behind main: 1 heavy/destructive check(s)", note)
+        self.assertIn("catalog_cache_same_bytes_two_volumes", note)
+        self.assertIn("update the branch", note)
+        self.assertNotIn("pass on the reference", note)
+
+    def test_a_failure_on_a_check_the_build_defines_stays_the_prs(self):
+        self.assertIsNone(w.behind_main_full_note("4293ea0b09ec", self.NEW + ["concurrency.burst_20_admitted_or_refused_cleanly"],
+                                                  self.fake_git(False, present=("burst_20_admitted_or_refused_cleanly",))))
+        self.assertIsNone(w.behind_main_full_note("4293ea0b09ec", self.NEW,
+                                                  self.fake_git(False, present=("catalog_cache_same_bytes_two_volumes",))))
+
+    def test_a_build_that_has_main_owns_its_heavy_failures(self):
+        self.assertIsNone(w.behind_main_full_note("21fe0c6bc198", self.NEW, self.fake_git(True)))
+        self.assertIsNone(w.behind_main_full_note("21fe0c6bc198", [], self.fake_git(False)))
+
+
 class BridgeKeepsPlace(unittest.TestCase):
     def test_a_resubmit_keeps_a_queued_entrys_mtime_and_a_new_one_is_queued(self):
         import subprocess
