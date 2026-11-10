@@ -1,3 +1,4 @@
 # Checks that fail on the load lane for a reason that is not the release candidate.
 # One per line: <check name> <why>. A failing check listed here is "known"; any other failing
 # check that also passed on the reference run fails the gate. Remove a line when it is fixed.
+guest.control_memory_locked_across_resume  probe artifact, not the candidate: the exec that reads the agent's /proc status is served by that agent, so VmLck counts its own transient 4 MiB (failed 4 of 9 lane runs 2026-11-10, every PR). Fixed by #3224 (slack max(16 MiB, 2%)): remove this line when #3224 is on main.
