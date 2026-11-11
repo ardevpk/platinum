@@ -4217,7 +4217,7 @@ const CAP_FIELDS = [
 const VOL_LIMIT_ROWS = [
   { f: 'volMaxCount', label: 'volumes', unlimited: true, hint: '0 = unlimited' },
   { f: 'volMaxStoredGiB', label: 'stored GiB', unlimited: true, hint: 'all volumes, history included · 0 = unlimited' },
-  { f: 'volMaxGiB', label: 'GiB per volume', hint: 'rounds up to 10, 50, 100, 250 or 500' },
+  { f: 'volMaxGiB', label: 'GiB per volume', hint: 'rounds up to 10, 50, 100, 250, 500 or 1024; above 100 set stored GiB too' },
   { f: 'volMaxMountsPerSandbox', label: 'mounts per sandbox', hint: 'at most 8' },
   { f: 'volCommitsPerMinute', label: 'commits per minute' },
 ];

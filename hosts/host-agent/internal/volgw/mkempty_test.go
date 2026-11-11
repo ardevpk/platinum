@@ -9,7 +9,7 @@ import (
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
-// The 250 and 500 GiB size classes (control plane VOL_SIZE_CLASSES_GIB) end
+// The 250, 500 and 1024 GiB size classes (control plane VOL_SIZE_CLASSES_GIB) end
 // to end on the real helper: the empty image is built sparse, a volume
 // created from it saves a commit, and that commit reads back whole.
 func TestMkEmptyLargeSizeClasses(t *testing.T) {
@@ -17,7 +17,7 @@ func TestMkEmptyLargeSizeClasses(t *testing.T) {
 	g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: t.Logf})
 	r.must(err)
 	ctx := r.ctx
-	for _, gib := range []int{250, 500} {
+	for _, gib := range []int{250, 500, 1024} {
 		size := int64(gib) << 30
 		res, err := g.MkEmpty(ctx, gib)
 		if err != nil {

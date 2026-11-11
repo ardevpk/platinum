@@ -2402,17 +2402,21 @@ export const VOL_TIER_DEFAULTS: Record<string, VolDefaults> = {
 };
 /**
  * The size classes an empty image exists for. volMaxGiB always resolves to one
- * of them. No tier defaults past 100: 250 and 500 are for per-org overrides.
- * An empty image stores only its ext4 metadata, so a bigger class costs no
- * more to fork or to hold. It does hold more files: one inode per 16 KiB
- * (pt-volfs mkfs), so 16M at 250 and 32M at 500 against 6.5M at 100, and a
- * fork grown into a class gets the same. A save indexes the whole tree in one
- * walk capped by path bytes (host volimg MaxWalkPathBytes, about 8M files of
- * 130-byte paths), so a tree past that stops saving whatever its class.
+ * of them. No tier defaults past 100: 250, 500 and 1024 are for per-org
+ * overrides. An empty image stores only its ext4 metadata, so a bigger class
+ * costs no more to fork or to hold. It does hold more files: one inode per
+ * 16 KiB (pt-volfs mkfs), so 16M at 250, 32M at 500 and 64M at 1024 against
+ * 6.5M at 100. The ratio is the same in every class because a fork grown into
+ * one (resize2fs) keeps its source's ratio anyway. A save indexes the whole
+ * tree in one walk held to the host's walk budget (volimg walkcap.go, about
+ * 8M paths of 136 bytes at its floor), so a tree past that stops saving
+ * whatever its class.
  */
-export const VOL_SIZE_CLASSES_GIB = [10, 50, 100, 250, 500] as const;
+export const VOL_SIZE_CLASSES_GIB = [10, 50, 100, 250, 500, 1024] as const;
 /** The largest per-volume size an org override may ask for. */
 export const VOL_MAX_SIZE_CLASS_GIB = VOL_SIZE_CLASSES_GIB[VOL_SIZE_CLASSES_GIB.length - 1];
+/** The largest per-volume size a tier gives by default. */
+const VOL_TIER_MAX_GIB = Math.max(...Object.values(VOL_TIER_DEFAULTS).map((d) => d.volMaxGiB));
 /** Volume limit fields an org override may carry. */
 export const VOL_LIMIT_FIELDS = ['volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB'] as const;
 
@@ -2689,6 +2693,15 @@ export async function patchOrgOverride(
     const old = { ...(next[orgId] ?? {}) };
     const entry = { ...old, ...set };
     for (const field of unset) delete entry[field];
+    // Past the tier sizes the derived stored budget (count x class x factor)
+    // grows with the class: 25 volumes at 1024 GiB derive 100 TiB. An override
+    // that raises the size names its stored budget (0 = unlimited) itself.
+    // Judged only when the patch touches either field, so an unrelated patch
+    // is never held up by an entry written before this rule.
+    if ((fields.includes('volMaxGiB') || fields.includes('volMaxStoredGiB'))
+      && Number(entry.volMaxGiB) > VOL_TIER_MAX_GIB && (entry.volMaxStoredGiB ?? '') === '') {
+      throw new Error(`volMaxGiB above ${VOL_TIER_MAX_GIB} needs an explicit volMaxStoredGiB on the same override (0 = unlimited)`);
+    }
     if (Object.keys(entry).length) next[orgId] = entry;
     else delete next[orgId];
     const why = configValidationError(REGISTRY[K.ORG_OVERRIDES], next);

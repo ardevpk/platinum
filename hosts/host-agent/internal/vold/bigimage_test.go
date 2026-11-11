@@ -11,11 +11,11 @@ import (
 	"testing"
 )
 
-// A mount of the 500 GiB size class: the overlay and its bitmaps are sparse
+// A mount of the 1024 GiB size class, the largest: the overlay and its bitmaps are sparse
 // files sized to the image, so a write at either end costs what it wrote,
 // and both ends commit and read back.
 func TestMountOfTheLargestSizeClass(t *testing.T) {
-	const size = int64(500) << 30
+	const size = int64(1024) << 30
 	m := newTestMount(t, size)
 	ctx := context.Background()
 	if n := int64(len(m.ls.Load().base.Blocks)); n != size/BlockSize {
