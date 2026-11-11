@@ -435,6 +435,45 @@ curl -X POST "$PT_API_URL/v1/volumes/data/fork" -H "Authorization: Bearer $PT_TO
 
 History keeps the newest 50 commits and the last 7 days of commits, thinned to one per 10 minutes once they are older than an hour. Tag any version you want to keep longer.
 
+## Connect your own bucket
+
+A connected bucket fills a volume from your objects and takes your changes back. Its objects under a prefix become the volume's files (import). Files you change in the volume are copied back to the bucket (export). Supported providers are Amazon S3, Cloudflare R2, Google Cloud Storage (HMAC keys), Tigris, and any https S3 endpoint. Access keys are the only credential.
+
+```ts
+const vol = await client.volumes.create("datasets", {
+  source: { provider: "aws", bucket: "my-bucket", prefix: "train/", region: "eu-west-1", accessKeyId, secretAccessKey },
+});
+await vol.syncSource("export");                       // or "import"
+const s = await vol.source();                         // state, last_run, conflicts
+await vol.disconnectSource();
+```
+```python
+# The Python SDK does not connect buckets yet. Use the TypeScript SDK, the CLI or the REST API.
+```
+```bash
+export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
+pt vol create datasets --bucket my-bucket --prefix train/ --region eu-west-1
+pt vol source sync datasets --export
+pt vol source show datasets
+pt vol source disconnect datasets
+```
+```curl
+curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "datasets", "source": {"provider": "aws", "bucket": "my-bucket", "prefix": "train/", "region": "eu-west-1",
+       "access_key_id": "'"$AWS_ACCESS_KEY_ID"'", "secret_access_key": "'"$AWS_SECRET_ACCESS_KEY"'"}}'
+curl -X POST "$PT_API_URL/v1/volumes/datasets/source/sync" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"direction": "export"}'
+curl "$PT_API_URL/v1/volumes/datasets/source" -H "Authorization: Bearer $PT_TOKEN"
+curl -X DELETE "$PT_API_URL/v1/volumes/datasets/source" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+- **Keys** are tested before they are stored. They are stored encrypted and never returned. To rotate them, disconnect and connect again. Give them the least access: `s3:ListBucket` and `s3:GetObject` on the prefix to import, plus `s3:PutObject` to export.
+- **A sync is a copy, not a mirror.** Each run copies what changed since the last run. A file changed on both sides is a conflict: neither side is written, and the run lists the path. Deletes are never copied in either direction.
+- **One run at a time** per volume (`409 source_busy`). A run copies at most 10,000 objects and 10 GiB; a larger one is refused before any byte moves (`413 source_too_large`). Use a narrower prefix.
+- **Keys that cannot be files** are skipped and listed: keys ending in `/`, and keys with empty, `.` or `..` segments, control characters, or more than the volume's path limits.
+- **Endpoints** must be https and resolve to public addresses. A private, loopback or link-local address is refused (`source_endpoint_not_allowed`). Redirects are not followed.
+- **Errors** name the cause: `source_access_denied`, `source_bucket_not_found`, `source_unreachable`, `source_endpoint_not_allowed`, `source_too_large`, `source_busy`.
+
 ## Find out why a volume is stuck
 
 `health()` says whether writes, commits, or detaches on a volume are waiting on something, and on what. It changes nothing.
