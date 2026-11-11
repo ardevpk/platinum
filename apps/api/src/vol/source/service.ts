@@ -294,7 +294,7 @@ async function drive(run: RunRow): Promise<void> {
     if (e instanceof SourceError || e instanceof VolConflict) return fail(e.code, e.message);
     // The volume's own refusals (full, over budget) are worth naming; a
     // transport failure's message can carry a host address and is not.
-    if (e instanceof GatewayError && e.status < 500) return fail(e.code, e.message);
+    if (e instanceof GatewayError) return fail(e.code, e.status < 500 ? e.message : 'the volume\'s host could not be reached; start the sync again');
     // Anything else (the gateway, the database): a public word only, no detail
     // that could carry an address or a key. The run can be started again.
     console.warn(`[vol-source] run ${run.id} failed: ${e?.code ?? e?.name ?? 'error'}`);
