@@ -8,11 +8,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { PaneTabs } from '@/components/pane-tabs';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { useIsMobile } from '@/lib/use-is-mobile';
+import { BucketFields, SourceBadge, SourceSection } from './VolumeSource';
 import {
   attachMountUrl, buildAttach, collectDrop, commitAuthor, detachMountUrl, mountErrorText, suggestMountPath, commitKindLabel, commitResultLine, fmtVolBytes, hashChunks, joinVolPath,
   looksBinary, normalizeVolPath, planBatches, previewKind, shortCommit, uploadPlan, volBase, volCrumbs,
   volErrorText, volFileUrl, volPath, volQuery, volumeNameError, VOL_PREVIEW_TEXT_BYTES,
-  type HashedItem, type UploadPhase,
+  type HashedItem, type UploadPhase, emptySourceForm, sourceBody, sourceFormError, type SourceForm,
 } from '@/lib/volumes';
 const h = React.createElement as any;
 
@@ -231,7 +232,7 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
                   const mounts = Number(v.live_mounts ?? 0);
                   return h('tr', { key: v.id, onClick: () => setOpen(v.id), className: 'cursor-pointer hover:bg-zinc-900/40' },
                     h('td', { className: 'text-[13px] min-w-0' },
-                      h('div', { className: 'truncate text-zinc-100', title: v.name }, v.name),
+                      h('div', { className: 'flex items-center min-w-0' }, h('span', { className: 'truncate text-zinc-100', title: v.name }, v.name), h(SourceBadge, { source: v.source })),
                       h('div', { className: 'hidden sm:block truncate text-zinc-600 font-mono text-[11px]', title: v.id }, v.id)),
                     h('td', { className: 'whitespace-nowrap' },
                       h('div', { className: 'flex items-center gap-2.5' },
@@ -318,6 +319,7 @@ function VolumeDetail({ api, ui, volume, initial, onClose, onChanged, onOpen }: 
           kv('Last commit', v.last_commit_at ? fmtDate(v.last_commit_at) : 'never', absTime(v.last_commit_at)),
           h(SyncModeRow, { api, ui, v, onChanged: (nv: any) => { setV(nv); onChanged?.(); } }),
         ),
+    v !== null && h(SourceSection, { key: 'src-' + vid, api, ui, vol: vid, initial: v.source ?? null, onChanged: committed }),
     h(MountsSection, { api, ui, vol: vid, volName: v?.name, nonce, onChanged: committed }),
   );
 
@@ -1160,16 +1162,20 @@ function CreateVolumeModal({ api, ui, onClose, onCreated }: any) {
   const [mode, setMode] = useState('drive');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
+  // Start from a bucket: its objects are imported once the volume exists.
+  const [fromBucket, setFromBucket] = useState(false);
+  const [src, setSrc] = useState<SourceForm>(emptySourceForm());
   const nameErr = name.trim() ? volumeNameError(name.trim()) : 'Enter a name.';
+  const srcErr = fromBucket ? sourceFormError(src) : null;
   const submit = async () => {
-    if (nameErr || busy) return;
+    if (nameErr || srcErr || busy) return;
     setBusy(true); setErr('');
-    try { onCreated(await api.post('/v1/volumes', { name: name.trim(), sync_mode: mode }, { quiet: true })); }
+    try { onCreated(await api.post('/v1/volumes', { name: name.trim(), sync_mode: mode, ...(fromBucket ? { source: sourceBody(src) } : {}) }, { quiet: true })); }
     catch (e: any) { setErr(volErrorText(e)); setBusy(false); }
   };
   const footer = h(React.Fragment, null,
     h('button', { className: 'btn-ghost', onClick: onClose, disabled: busy }, 'Cancel'),
-    h('button', { className: 'btn-primary', onClick: submit, disabled: busy || !!nameErr }, busy ? 'Creating…' : 'Create volume'));
+    h('button', { className: 'btn-primary', onClick: submit, disabled: busy || !!nameErr || !!srcErr }, busy ? 'Creating…' : 'Create volume'));
   return h(Modal, { title: 'New volume', subtitle: 'Sandboxes mount it as a folder, and the files stay after every sandbox is gone.', onClose: () => { if (!busy) onClose(); }, footer },
     h('div', { className: 'flex flex-col gap-4' },
       h('div', null,
@@ -1183,6 +1189,10 @@ function CreateVolumeModal({ api, ui, onClose, onCreated }: any) {
       h('div', null,
         h('div', { className: labelCls }, 'Sync'),
         h(SyncModePicker, { value: mode, onChange: setMode })),
+      h('label', { className: 'flex items-center gap-2 text-[13px] text-zinc-200 cursor-pointer select-none' },
+        h('input', { type: 'checkbox', className: 'accent-brand-500', checked: fromBucket, disabled: busy, onChange: (e: any) => setFromBucket(e.target.checked) }),
+        'Start from your bucket'),
+      fromBucket ? h(BucketFields, { api, value: src, onChange: setSrc, disabled: busy }) : null,
       err ? h('div', { className: 'text-[12px] text-red-300' }, err) : null));
 }
 
