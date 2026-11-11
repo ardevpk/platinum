@@ -1207,3 +1207,78 @@ def _folder_cap(ctx, v, cap):
     code, b, _ = ctx.req("GET", f"/v1/volumes/{v}/files/usage?path=/held")
     if code != 200 or b.get("mountable") is not True:
         raise Fail(f"files/usage of a folder -> {code}: {str(b)[:200]}")
+
+
+@check("volume.deep.override_size_class_1tib", "volume", kind="correctness", cost="heavy")
+def override_size_class_1tib(ctx):
+    """An org override raises the per-volume size to the 1024 GiB class (PATCH
+    /internal/admin/org-overrides/:org): past 100 GiB it is refused without its own stored budget,
+    past the largest class it is refused, and with one it lands; GET /v1/volumes/limits then
+    reports 1 TiB per volume, a new volume mounts as a filesystem of about that size, and a file
+    written there commits and reads back. The org's override is put back as it was. Needs the
+    target's admin token (skipped without one)."""
+    from checks_load_cp import admin_req
+    if not g.admin_token(ctx):
+        raise Skip("no admin token for this target")
+    org = ctx.req("GET", "/v1/me")[1].get("orgId")
+    detail = admin_req(ctx, "GET", f"/internal/admin/orgs/{g.q(org)}/volume-limits")
+    if not isinstance(detail, dict) or "effective" not in detail:
+        raise Fail(f"volume-limits -> {str(detail)[:200]}")
+    fields = ("volMaxGiB", "volMaxStoredGiB")
+    was = {f: (detail.get("override") or {}).get(f) for f in fields}
+    # The org's budget now, written explicitly (0 = unlimited): the check raises the size, never the budget.
+    stored = detail["effective"].get("volMaxStoredGiB") or 0
+
+    def patch(body):
+        r = admin_req(ctx, "PATCH", f"/internal/admin/org-overrides/{g.q(org)}", body)
+        return isinstance(r, dict) and r.get("ok") is True, r
+
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            bad = []
+            ok, r = patch({"set": {"volMaxGiB": 1024}, "unset": ["volMaxStoredGiB"]})
+            if ok:
+                bad.append(f"volMaxGiB 1024 without a stored budget was accepted: {str(r)[:160]}")
+            ok, r = patch({"set": {"volMaxGiB": 2000, "volMaxStoredGiB": stored}})
+            if ok:
+                bad.append(f"volMaxGiB 2000, past the largest class, was accepted: {str(r)[:160]}")
+            ok, r = patch({"set": {"volMaxStoredGiB": stored, "volMaxGiB": 1024}})
+            if not ok:
+                raise Fail(f"volMaxGiB 1024 with a stored budget -> {str(r)[:200]}")
+            _, lim, _ = ctx.req("GET", "/v1/volumes/limits")
+            if int(lim.get("max_bytes_per_volume") or 0) != 1024 << 30:
+                bad.append(f"limits report {lim.get('max_bytes_per_volume')} bytes per volume, not 1 TiB")
+            # The 1024 GiB empty image may still be building on this object store: a create 503s until it is.
+            end = time.time() + 300
+            while True:
+                try:
+                    v, _ = vols.make("tib")
+                    break
+                except Fail as e:
+                    if "503" not in str(e) or time.time() > end:
+                        raise
+                    time.sleep(10)
+            sid, _ = ctx.create(volumes={"/data": {"volume": v}})
+            # statfs leaves out ext4's metadata (16 GiB of inode tables per TiB): about 1007 GiB.
+            size = int(ctx.exec(sid, "df -B1 --output=size /data | tail -1")[0].strip() or 0)
+            ctx.metric("tib_volume_statfs_gib", round(size / (1 << 30), 1))
+            if not 1000 << 30 <= size <= 1024 << 30:
+                bad.append(f"the mounted volume is {size} bytes, not about 1 TiB")
+            ctx.exec(sid, "head -c 8388608 /dev/urandom > /data/tib.bin && sha256sum /data/tib.bin > /root/tib.sum && sync")
+            want = ctx.exec(sid, "cut -d' ' -f1 /root/tib.sum")[0].strip()
+            code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/volumes/%2Fdata/commit", {"wait": True}, timeout=120)
+            if code != 200:
+                bad.append(f"commit -> {code}: {str(b)[:160]}")
+            elif hashlib.sha256(get(ctx, v, "/tib.bin")[1]).hexdigest() != want:
+                bad.append("the file written on the 1 TiB volume did not read back")
+            raise_bad(bad)
+        finally:
+            vols.cleanup()
+            back = {"set": {f: x for f, x in was.items() if x is not None},
+                    "unset": [f for f, x in was.items() if x is None]}
+            if not back["set"]:
+                back.pop("set")
+            ok, r = patch(back)
+            if not ok:
+                ctx.note(f"the org override could not be put back ({str(r)[:160]}): {was}")
