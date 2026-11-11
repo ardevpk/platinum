@@ -261,6 +261,13 @@ if [ ! -f $G/giga.py ]; then rm -rf $T.stage && mkdir -p $T.stage && tar -x -C $
     return rev, g
 
 
+# PR lanes run the heavy tier three wide (the release gate stays two). 2026-11-10: the lane was the push
+# bottleneck (12 heads queued, ~27 min a run, 21 of them in heavy+destructive) while the lane CP sat at load
+# 0.0-0.2 through a heavy tier: the checks mostly wait. Three wide takes heavy from ~18 to ~12 min. Revert to 2
+# if a heavy check starts failing in ways that do not reproduce alone (burst_20 is the concurrency-sensitive one).
+HEAVY_PARALLEL = 3
+
+
 def steps_script(gdir, checks, outdir, perf=None, full=None, guard=None):
     """The steps lane-roll.sh runs inside its own lane hold, as giga-pr (RUN_AS): the named checks, at
     prod's DB round trip. Nothing here is root's: the lane CP key is giga-pr's lane-only copy.
@@ -301,8 +308,8 @@ def steps_script(gdir, checks, outdir, perf=None, full=None, guard=None):
             lines.append(f'for f in {q}/{int(pr)}-*; do if [ -e "$f" ] && [ "$f" != "{own}" ] && [ "$f" -nt "{own}" ]; '
                          'then echo "SUPERSEDED-MIDRUN by ${f##*-}"; exit 0; fi; done')
         lines += [f"cd {shlex.quote(full)}",
-                  "echo \"[$(date -u +%T)] giga correctness: heavy (parallel 2), then destructive (serial)\"",
-                  f"{g} --cost heavy --parallel 2 --max-sandboxes 300 >> {outdir}/full.log 2>&1 || true",
+                  f"echo \"[$(date -u +%T)] giga correctness: heavy (parallel {HEAVY_PARALLEL}), then destructive (serial)\"",
+                  f"{g} --cost heavy --parallel {HEAVY_PARALLEL} --max-sandboxes 300 >> {outdir}/full.log 2>&1 || true",
                   f"{g} --cost destructive --parallel 1 --max-sandboxes 60 >> {outdir}/full.log 2>&1 || true",
                   f"grep -E '^(FAIL|ERROR) ' {outdir}/full.log | cut -c1-200"]
     return "\n".join(lines) + "\n"
