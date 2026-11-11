@@ -54,7 +54,7 @@ const (
 // written bits along, so writes the guest had already fsynced read back as
 // zeros after the restart.
 //
-// Leaf layout (new epochs once createLeaves is on): 4 KiB header, a directory with one bit per leaf
+// Leaf layout (new epochs): 4 KiB header, a directory with one bit per leaf
 // (allocated up front, a few KiB), then one 4 KiB page per leaf of 64 blocks
 // at a fixed offset, written bitset then zero bitset. A leaf's page is
 // allocated (fallocate) the first time a unit in it is set, before the bit
@@ -63,8 +63,8 @@ const (
 // allocation and before any of its unit bits, so a reopen finds every leaf
 // that can hold a set bit by reading the directory alone.
 //
-// Dense layout (what every vold before the leaf layout wrote, and still
-// what new epochs get while createLeaves is off): 4 KiB header, one summary byte per 1 MiB block, then the written and
+// Dense layout (what every vold before the leaf layout wrote, and what a
+// host without 4 KiB pages still creates): 4 KiB header, one summary byte per 1 MiB block, then the written and
 // zero bitsets, the whole file allocated at open. Its leaves point into the
 // dense bitsets.
 type epochBitmap struct {
@@ -102,11 +102,10 @@ type leafDir struct {
 	seq     [dirFanout]atomic.Pointer[[leafBlocks]atomic.Uint64]
 }
 
-// createLeaves: new epoch bitmaps get the leaf layout. Off while some host
-// may still run a vold that opens only the dense layout: every daemon must
-// read both before any writes the leaf layout, so a rollback never meets a
-// file it can not open.
-const createLeaves = false
+// createLeaves: new epoch bitmaps get the leaf layout. A daemon that opens
+// only the dense layout refuses these files, so a rollback from this build
+// goes to one that reads both, never to an older one.
+const createLeaves = true
 
 // leafPageOK: the leaf layout allocates its leaves 4 KiB at a time, so it
 // is only used where a page is 4 KiB; elsewhere every epoch stays dense.
