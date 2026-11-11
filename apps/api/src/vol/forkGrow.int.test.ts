@@ -177,6 +177,10 @@ s3Test('a volume past half full grows one class at a writable mount, only while 
     expect([head!.kind, head!.base_id, Number(head!.size_bytes), head!.index_sha]).toEqual(['restore', src.at.id, 50 * GIB, src.at.indexSha]);
     expect(Number(head!.logical_bytes)).toBe(5);
     expect(Number(head!.stats.grown_from_bytes)).toBe(10 * GIB);
+    // The commits API says why the commit is there.
+    const { commitById } = await import('./commits');
+    const { serializeCommit } = await import('./service');
+    expect((serializeCommit((await commitById(head!.id))!) as any).stats.grown_from_bytes).toBe(10 * GIB);
     const s3 = volS3()!;
     const dir = commitDir(s3.cfg, orgId, src.vol.id, head!.id);
     const d = parseImageJson((await getObject(s3, `${dir}image.json`))!);

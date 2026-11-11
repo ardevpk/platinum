@@ -104,6 +104,8 @@ export function serializeCommit(c: CommitRecord, tags: string[] = [], withOverwr
       changed_paths: Number(st.changedPaths ?? st.changed_paths ?? 0), deleted_paths: Number(st.deletedPaths ?? st.deleted_paths ?? 0),
       dirty_blocks: Number(st.dirtyBlocks ?? st.dirty_blocks ?? 0), uploaded_blocks: Number(st.uploadedBlocks ?? st.uploaded_blocks ?? 0),
       uploaded_bytes: Number(st.uploadedBytes ?? st.uploaded_bytes ?? 0), duration_ms: Number(st.durationMs ?? st.duration_ms ?? 0),
+      // Only on the restore commit that grew the volume (growOnDemand): the image size it grew from.
+      ...(st.grown_from_bytes != null ? { grown_from_bytes: Number(st.grown_from_bytes) } : {}),
     },
   };
   if (withOverwritten) {
