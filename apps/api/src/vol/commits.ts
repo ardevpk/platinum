@@ -995,7 +995,14 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     const writes: Array<SQL | PromiseLike<unknown>> = [];
     const landed: Array<(rows: any[]) => void> = []; // by write, for each that answers rows
     let out: SubmitResult;
-    if (vol.headCommitId === baseId && !busy && subPath === '' && (!foreignOnly || foldersOnly)) {
+    // A writer on an image smaller than the head (a mount opened before its
+    // volume grew, service.ts growOnDemand) is merged onto the head, never
+    // fast-forwarded over it: the head would shrink back, and a commit of a
+    // writer on the bigger image would then be merged into an image too small
+    // for it. A sole writer is never merged; a volume never grows under one.
+    const headRow: CommitRecord | null = judged.clampedFrom ? judged.base : base;
+    const shrinks = !root && headRow?.id === vol.headCommitId && Number(args.sizeBytes) < Number(headRow.sizeBytes);
+    if (vol.headCommitId === baseId && !busy && subPath === '' && (!foreignOnly || foldersOnly) && !shrinks) {
       const seq = Number(vol.commitSeq) + 1;
       writes.push(tx.insert(volumeCommits).values({
         ...common, seq, onHead: true, kind: args.headKind ?? 'fast', parentId: vol.headCommitId,
@@ -1008,7 +1015,6 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
       out = { outcome: 'fast', headCommitId: args.commitId, seq, commitId: args.commitId };
       // The same files as the head it replaces: its index is that head's,
       // or its delta against that head (its base, unless clamped) is empty.
-      const headRow: CommitRecord | null = judged.clampedFrom ? judged.base : base;
       if (vol.headCommitId && ((args.indexSha != null && headRow?.id === vol.headCommitId && headRow.indexSha === args.indexSha)
         || (unchanged && !judged.clampedFrom && base?.id === vol.headCommitId))) {
         sameTreeFrom = vol.headCommitId;
