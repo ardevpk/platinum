@@ -923,6 +923,7 @@ export type {
   VolumeUploadOptions, VolumeUploadInfo, VolumeFilePage, VolumeWriteData,
   VolumeDiffSide, VolumeDiffChange, VolumeDiffPage, VolumeDiffOptions,
   VolumeOwnLimits, VolumeMountedFolder, VolumeTransfer, VolumeFolderUsage,
+  VolumeSource, VolumeSourceInput, VolumeSourceProvider, VolumeSourceRun,
 } from './volumes.js';
 export { SandboxProcesses, ProcessHandle, isManagedProcessesUnsupported } from './process.js';
 export type {

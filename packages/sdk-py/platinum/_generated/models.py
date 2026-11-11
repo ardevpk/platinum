@@ -502,25 +502,92 @@ class ForkedFrom(BaseModel):
     commit_id: str | None = None
 
 
-class Volume(BaseModel):
+class Direction(Enum):
+    import_ = 'import'
+    export = 'export'
+
+
+class State1(Enum):
+    queued = 'queued'
+    running = 'running'
+    done = 'done'
+    failed = 'failed'
+
+
+class Problem(BaseModel):
+    path: str
+    reason: str
+
+
+class Error1(BaseModel):
+    code: str | None = None
+    message: str | None = None
+
+
+class VolumeSourceRun(BaseModel):
     """
-    A persistent volume: a chain of commits. Mounts are private working copies; nobody sees a write until it is committed.
+    One sync run of a connected bucket: what it copied, kept and refused.
     """
-    id: str = Field(..., description='vol_<ulid>')
-    name: str
-    kind: Kind
-    temporary: bool = Field(..., description='Deleted 10 minutes after its last heartbeat or live mount.')
-    head_commit_id: str | None
-    size_limit_bytes: int = Field(..., description='The filesystem size; the tier cap.')
-    logical_bytes: int | None = Field(None, description='Bytes used by files at the head.')
-    unique_bytes: int | None = Field(None, description='Stored bytes billed to this volume, sampled daily.')
-    file_count: int | None = None
-    region: str | None = None
-    forked_from: ForkedFrom | None = None
+    id: str = Field(..., description='vsr_<ulid>')
+    direction: Direction
+    state: State1
     created_at: str
-    updated_at: str | None = None
-    last_commit_at: str | None = None
-    live_mounts: int | None = None
+    started_at: str | None = None
+    finished_at: str | None = None
+    copied: int
+    copied_bytes: int | None = None
+    unchanged: int | None = None
+    skipped: int | None = Field(None, description='Keys that cannot be files, and paths only on one side (deletes are never copied).')
+    conflicts: int = Field(..., description='Changed in both the bucket and the volume since the last sync; neither side was written.')
+    failed: int | None = None
+    problems: list[Problem] | None = Field(None, max_length=100)
+    error: Error1 | None = None
+
+
+class Provider(Enum):
+    aws = 'aws'
+    r2 = 'r2'
+    gcs = 'gcs'
+    tigris = 'tigris'
+    custom = 'custom'
+
+
+class State2(Enum):
+    importing = 'importing'
+    exporting = 'exporting'
+    ready = 'ready'
+    error = 'error'
+
+
+class VolumeSource(BaseModel):
+    """
+    A bucket connected to a volume. Its access keys are never returned.
+    """
+    id: str = Field(..., description='vsrc_<ulid>')
+    provider: Provider
+    endpoint: str
+    region: str
+    bucket: str
+    prefix: str = Field(..., description='Keys under it are the volume files; empty for the whole bucket.')
+    state: State2
+    error: Error1 | None = None
+    last_import_at: str | None = None
+    last_export_at: str | None = None
+    created_at: str
+    last_run: VolumeSourceRun | None = None
+
+
+class VolumeSourceInput(BaseModel):
+    """
+    A bucket to connect. Amazon S3, Google Cloud Storage and Tigris fill the endpoint; Cloudflare R2 takes the account endpoint; custom takes any https S3 endpoint.
+    """
+    provider: Provider
+    bucket: str
+    prefix: str | None = None
+    region: str | None = Field(None, description='Default us-east-1 for aws, auto otherwise.')
+    endpoint: str | None = Field(None, description='https origin; r2 and custom only.')
+    access_key_id: str
+    secret_access_key: str
 
 
 class Legacy(Enum):
@@ -655,7 +722,7 @@ class CommitResult(BaseModel):
     duration_ms: int | None = None
 
 
-class State1(Enum):
+class State3(Enum):
     pending = 'pending'
     mounted = 'mounted'
     pulling = 'pulling'
@@ -700,7 +767,7 @@ class VolumeMount(BaseModel):
     mount_path: str
     read_only: bool
     subdir: str | None = Field(None, description='"/" for the whole volume.')
-    state: State1
+    state: State3
     generation: int | None = None
     base_commit_id: str | None = None
     mounted_commit_id: str | None = None
@@ -830,13 +897,6 @@ class Folder(BaseModel):
     mountable: bool | None
 
 
-class VolumeDetail(Volume):
-    limits: VolumeLimitsOfVolume
-    usage: Usage
-    folders: list[Folder] = Field(..., description='Folders sandboxes mount by sub_path (a live mount, or a derived image used within 7 days), with the size their newest derived image counted. bytes null: never derived yet.')
-    transfer: VolumeTransfer
-
-
 class Type4(Enum):
     """
     null: nothing at the path (a sub_path mount of it starts empty).
@@ -871,7 +931,7 @@ class VolumeFolderUsage(BaseModel):
     mountable: bool | None = Field(..., description='Whether a sub_path mount of this folder fits; null when the walk ended at the entry budget under the cap.')
 
 
-class State2(Enum):
+class State4(Enum):
     ready = 'ready'
 
 
@@ -885,11 +945,11 @@ class TemplatePreparationReady(BaseModel):
     """
     template_id: str
     region: str
-    state: State2
+    state: State4
     status: Status1
 
 
-class State3(Enum):
+class State5(Enum):
     absent = 'absent'
     replicating = 'replicating'
     failed = 'failed'
@@ -907,7 +967,7 @@ class TemplatePreparationPending(BaseModel):
     """
     template_id: str
     region: str
-    state: State3
+    state: State5
     status: Status2
     retry_after_ms: conint(ge=1)
 
@@ -952,7 +1012,7 @@ class Health(BaseModel):
     ts: str
 
 
-class State4(Enum):
+class State6(Enum):
     resuming = 'resuming'
 
 
@@ -960,14 +1020,14 @@ class SandboxCloneResult(BaseModel):
     id: str
     cloned_from: str
     snapshot_id: str
-    state: State4
+    state: State6
 
 
 class SandboxForkResult(BaseModel):
     id: str
     forked_from: str
     snapshot_id: str
-    state: State4
+    state: State6
     snapshot_size_bytes: conint(ge=0) | None = None
     snapshot_took_ms: conint(ge=0) | None = None
 
@@ -1017,7 +1077,7 @@ class OnEcho1(Enum):
     NoneType_None = None
 
 
-class State6(Enum):
+class State8(Enum):
     """
     armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.
     """
@@ -1036,10 +1096,10 @@ class AttachedSecret(BaseModel):
     header: str | None = Field(None, description='Header the derive actually placed it in — the outcome, not the request.')
     on_echo: OnEcho1 | None = None
     gen: int | None = None
-    state: State6 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
+    state: State8 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
 
 
-class State7(Enum):
+class State9(Enum):
     """
     Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.
     """
@@ -1072,7 +1132,7 @@ class SandboxSecrets(BaseModel):
     sandbox_id: str
     epoch: int = Field(..., description='Configuration version the control plane wants the host to carry.')
     leased_epoch: int = Field(..., description='What the host last leased. Behind `epoch` on a running sandbox means still arming.')
-    state: State7 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
+    state: State9 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
     policy_blocked: list[str] | None = Field(None, description='Compatibility field. Secret routing supports open, restricted, and custom network policies, so v2 normally returns an empty list.')
     implied_egress: ImpliedEgress = Field(..., description='The host-managed credential overlay. Nothing here is stored in the user-owned network policy.')
     secrets: list[AttachedSecret]
@@ -1122,6 +1182,35 @@ class SandboxCreated(BaseModel):
     volume_mounts: list[VolumeMount] | None = None
     mounts_unavailable: bool | None = Field(None, description='Present (true) only when the volume mounts could not be read just now; the sandbox exists. Read GET /v1/sandboxes/{id} for them.')
     volume_mount_failures: list[VolumeMountFailure] | None = Field(None, description='Present only when an optional mount (required: false) has no mount because its volume did not resolve.')
+
+
+class Volume(BaseModel):
+    """
+    A persistent volume: a chain of commits. Mounts are private working copies; nobody sees a write until it is committed.
+    """
+    id: str = Field(..., description='vol_<ulid>')
+    name: str
+    kind: Kind
+    temporary: bool = Field(..., description='Deleted 10 minutes after its last heartbeat or live mount.')
+    head_commit_id: str | None
+    size_limit_bytes: int = Field(..., description='The filesystem size; the tier cap.')
+    logical_bytes: int | None = Field(None, description='Bytes used by files at the head.')
+    unique_bytes: int | None = Field(None, description='Stored bytes billed to this volume, sampled daily.')
+    file_count: int | None = None
+    region: str | None = None
+    forked_from: ForkedFrom | None = None
+    created_at: str
+    updated_at: str | None = None
+    last_commit_at: str | None = None
+    live_mounts: int | None = None
+    source: VolumeSource | None = Field(None, description='The connected bucket, when one is.')
+
+
+class VolumeDetail(Volume):
+    limits: VolumeLimitsOfVolume
+    usage: Usage
+    folders: list[Folder] = Field(..., description='Folders sandboxes mount by sub_path (a live mount, or a derived image used within 7 days), with the size their newest derived image counted. bytes null: never derived yet.')
+    transfer: VolumeTransfer
 
 
 class SandboxState(BaseModel):
