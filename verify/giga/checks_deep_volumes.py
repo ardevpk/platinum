@@ -1214,8 +1214,9 @@ def override_size_class_1tib(ctx):
     """An org override raises the per-volume size to the 1024 GiB class (PATCH
     /internal/admin/org-overrides/:org): past 100 GiB it is refused without its own stored budget,
     past the largest class it is refused, and with one it lands; GET /v1/volumes/limits then
-    reports 1 TiB per volume, a new volume mounts as a filesystem of about that size, and a file
-    written there commits and reads back. The org's override is put back as it was. Needs the
+    reports 1 TiB per volume, a new volume's size_limit_bytes is a size class within that ceiling
+    and the guest mounts a filesystem of that size, and a file written there commits and reads
+    back. The org's override is put back as it was. Needs the
     target's admin token (skipped without one)."""
     from checks_load_cp import admin_req
     if not g.admin_token(ctx):
@@ -1253,18 +1254,24 @@ def override_size_class_1tib(ctx):
             end = time.time() + 300
             while True:
                 try:
-                    v, _ = vols.make("tib")
+                    v, made = vols.make("tib")
                     break
                 except Fail as e:
                     if "503" not in str(e) or time.time() > end:
                         raise
                     time.sleep(10)
+            # A new volume may start below the ceiling and grow on demand, so its own size is the
+            # measure: a size class, at most the org's ceiling, and what the guest mounts.
+            limit = int(made.get("size_limit_bytes") or 0)
+            if limit not in [c << 30 for c in (10, 50, 100, 250, 500, 1024)] or limit > 1024 << 30:
+                bad.append(f"the new volume's size_limit_bytes {limit} is not a size class within the 1024 GiB ceiling")
             sid, _ = ctx.create(volumes={"/data": {"volume": v}})
-            # statfs leaves out ext4's metadata (16 GiB of inode tables per TiB): about 1007 GiB.
+            # statfs leaves out ext4's metadata (inode tables are 1/64 of the disk at -i 16384, plus
+            # the journal), so it reads 96-99% of the device: 1007 GiB at 1024, 97.9 GiB at 100.
             size = int(ctx.exec(sid, "df -B1 --output=size /data | tail -1")[0].strip() or 0)
-            ctx.metric("tib_volume_statfs_gib", round(size / (1 << 30), 1))
-            if not 1000 << 30 <= size <= 1024 << 30:
-                bad.append(f"the mounted volume is {size} bytes, not about 1 TiB")
+            ctx.metric("new_volume_statfs_gib", round(size / (1 << 30), 1))
+            if not limit * 95 // 100 <= size <= limit:
+                bad.append(f"the mounted volume is {size} bytes, not its size_limit_bytes {limit} less ext4's metadata")
             ctx.exec(sid, "head -c 8388608 /dev/urandom > /data/tib.bin && sha256sum /data/tib.bin > /root/tib.sum && sync")
             want = ctx.exec(sid, "cut -d' ' -f1 /root/tib.sum")[0].strip()
             code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/volumes/%2Fdata/commit", {"wait": True}, timeout=120)

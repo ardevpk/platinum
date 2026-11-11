@@ -3,7 +3,7 @@
   "feature": "vol-size-classes-1tib",
   "pr": 3256,
   "commit": "ae13b8746f860a99860e9498b82c68eab0d8117b",
-  "claim": "An org override can size volumes at 250, 500 or 1024 GiB (was at most 100); a 1024 GiB volume mounts as 1007G in the guest with create, write, commit and fork times within 0.12 s of 100 GiB.",
+  "claim": "A volume can be up to 1024 GiB (was 100) via an org override; measured with this PR alone, a 1024 GiB volume mounts as 1007G with create, write, commit and fork within 0.12 s of 100 GiB.",
   "metrics": [
     {
       "name": "guest_df_size_largest_class",
@@ -12,7 +12,7 @@
       "after": 1007,
       "n": 5,
       "where": "bench",
-      "source": "PATCH /internal/admin/org-overrides/$ORG {\"set\":{\"volMaxStoredGiB\":2048,\"volMaxGiB\":1024}}; POST /v1/volumes; POST /v1/sandboxes {cpu:2, memory 2 GiB, volumes:{\"/vol\":{volume}}}; in the guest: df -h /vol. before = 100 GiB class, after = 1024 GiB class; median of 5."
+      "source": "PATCH /internal/admin/org-overrides/$ORG {\"set\":{\"volMaxStoredGiB\":2048,\"volMaxGiB\":1024}}; POST /v1/volumes; POST /v1/sandboxes {cpu:2, memory 2 GiB, volumes:{\"/vol\":{volume}}}; in the guest: df -h /vol. before = 100 GiB class, after = 1024 GiB class; median of 5. Measured on this PR alone, where a new volume is made at the org's ceiling."
     },
     {
       "name": "volume_create_s",
