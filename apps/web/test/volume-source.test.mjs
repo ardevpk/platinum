@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { emptySourceForm, runSummary, sourceBody, sourceFormError, withProvider } from '../lib/volumes';
+import { emptySourceForm, runSummary, sourceBody, sourceFormError, withProvider } from '../lib/volumes.ts';
 
 test('presets decide which of region and endpoint are sent', () => {
   const aws = { ...emptySourceForm('aws'), bucket: 'b12', accessKeyId: 'id', secretAccessKey: 'sk' };

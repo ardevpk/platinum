@@ -166,7 +166,10 @@ export function SourceSection({ api, ui, vol, initial, onChanged }: any) {
     row('Source', h('span', { className: 'truncate font-mono text-[12px]', title: `${sourceProviderLabel(s.provider)} · ${s.endpoint}` }, sourceLabel(s))),
     row('State', stateBadge(s), s.error?.message),
     row('Last sync', lastAt ? fmtDate(lastAt) : 'never'),
-    last && row('Last run', h('span', { className: 'tabular-nums truncate' }, `${last.direction} · ${runSummary(last)}`)),
+    // The summary can be longer than the column: it wraps, right-aligned, rather than being cut.
+    last && h('div', { className: 'flex items-start justify-between gap-4 py-1.5 text-[12.5px]' },
+      h('span', { className: 'text-zinc-500 shrink-0' }, 'Last run'),
+      h('span', { className: 'text-zinc-200 tabular-nums text-right min-w-0 break-words' }, `${last.direction} · ${runSummary(last)}`)),
     s.error?.message && h('div', { className: 'text-[12px] text-red-300 py-1' }, s.error.message),
     last?.conflicts > 0 && h('ul', { className: 'py-1 max-h-32 overflow-y-auto' },
       last.problems.filter((p: any) => /both/.test(p.reason)).slice(0, 20).map((p: any) =>
