@@ -429,7 +429,7 @@ curl -X POST "$PT_API_URL/v1/volumes/data/fork" -H "Authorization: Bearer $PT_TO
 ```
 
 - **`restore`** adds a new commit whose contents match the one you name. The replaced version stays in history. Running mounts see it after their next pull.
-- **`fork`** creates a new, independent volume from any commit. It is instant, whatever the volume's size. A fork of a volume made under a smaller per-volume limit gets your organization's current limit; its filesystem takes the extra space the next time it is mounted writable.
+- **`fork`** creates a new, independent volume from any commit. It is instant, whatever the volume's size. A fork keeps its source's size (at least the size a new volume gets) and grows on demand like any volume; its filesystem takes any extra space the next time it is mounted writable.
 - A **`fork` at `head`** of a sandbox's root disk (or work volume) right after the sandbox stopped waits up to 15 seconds for the stop's last save to land, so the copy has every write. While those writes are still being saved it answers `409 root_volume_flushing` (or `root_volume_busy` while the stop is still closing the disk) with `retry_after`; a fork at a named commit or tag never waits.
 - **`tag`** points a name at a commit (head by default) and moves an existing tag. `untag` removes one. A tagged commit is kept until you remove the tag.
 
@@ -496,13 +496,14 @@ They are not a live shared folder:
 
 | Limit | `free` | `t1` | `t2` and up |
 |---|---|---|---|
-| Volumes per organization | 3 | 10 | 25 |
-| Size of one volume | 10 GiB | 50 GiB | 100 GiB |
+| Volumes per organization | 3 | unlimited | unlimited |
+| Size of one volume | 10 GiB | grows to 1 TiB | grows to 1 TiB |
+| Stored data per organization, all volumes, history included | 120 GiB | 2,000 GiB | 10,000 GiB |
 | Commits per minute, per mount | 30 | 120 | 600 |
 | Private volume mounts per sandbox (each is a disk in the VM; share `node` mounts do not count) | 8 | 8 | 8 |
 | Volume mounts per sandbox, any share | 64 | 64 | 64 |
 
-An organization's volume size can be raised past its tier to 250 GiB, 500 GiB or 1 TiB (1024 GiB) on request; `max_bytes_per_volume` in `client.volumes.limits()` is the size a new volume gets.
+On `t1` and up you never pick a volume's size. A new volume starts at 100 GiB and grows automatically up to your plan's ceiling, 1 TiB (`max_bytes_per_volume` in `client.volumes.limits()`), through 250 GiB and 500 GiB. It grows when a sandbox mounts it writable and its filesystem is at least half full (in bytes or in files); the sandbox then sees the bigger disk at once. A running mount keeps the size it opened with: one session can fill what was free when it mounted, and the next writable mount gets the next size. A volume grows only while no other sandbox has it mounted writable, so a volume that is always in use grows at the first writable mount after its writers have stopped. Growing stores no extra data, and a volume never shrinks. A volume's current size is `size_limit_bytes` in `client.volumes.get()`.
 
 | Other limits | Value |
 |---|---|
