@@ -109,6 +109,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'volume_commits', 'volume_tags', 'volume_mounts', 'volume_node_replicas', 'volume_commit_intents', 'volume_merge_jobs',
   'volume_drive_log', 'volume_retention_marks',
   'volume_subimages', 'volume_commit_meta', 'volume_pending_blocks', 'volume_commit_uploads',
+  // A volume's connected bucket, its per-object sync records and its sync runs.
+  'volume_sources', 'volume_source_objects', 'volume_source_runs',
   // Format 2's chunk catalog: per org, the packs a region's volumes store chunks in.
   'volume_chunks',
   // metering, produced where the sandboxes run; settled into the global ledger

@@ -576,6 +576,14 @@ async function deleteVolumeRow(vol: VolumeRecord, opts: { ownerReap?: boolean })
     const now = new Date();
     // DESTROY(volume-delete)
     await tx.update(volumes).set({ deletedAt: now, state: 'deleted', updatedAt: now }).where(eq(volumes.id, vol.id));
+    // A connected bucket goes with it: its keys are forgotten now, not when
+    // the row is purged, and a run still going stops at its next progress
+    // write. The rows themselves cascade with the volume's hard delete.
+    await tx.execute(sql`UPDATE volume_sources SET disconnected_at = now(), keys_enc = NULL, pending_batch = NULL
+                          WHERE volume_id = ${vol.id} AND disconnected_at IS NULL`);
+    await tx.execute(sql`UPDATE volume_source_runs SET state = 'failed', finished_at = now(),
+                                error = '{"code": "volume_deleted", "message": "the volume was deleted"}'::jsonb
+                          WHERE volume_id = ${vol.id} AND state IN ('queued', 'running')`);
     return { ok: true } as const;
   });
 }

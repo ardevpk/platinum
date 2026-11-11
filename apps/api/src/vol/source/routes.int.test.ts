@@ -378,3 +378,14 @@ bucketTest('a run whose control plane died is resumed by the next claim', async 
   expect((await pg`SELECT state, lease_owner FROM volume_source_runs WHERE id LIKE 'vsr_crashed_%'`)[0]).toMatchObject({ state: 'done', lease_owner: null });
   await a.request(`/v1/volumes/${volId}/source`, { method: 'DELETE' });
 });
+
+bucketTest('deleting the volume forgets its bucket keys at once', async () => {
+  __resetBucketsForTest();
+  viaLoopback();
+  const a = await app();
+  expect((await a.request(`/v1/volumes/${volId}/source`, json(source()))).status).toBe(201);
+  await waitIdle(a);
+  expect((await a.request(`/v1/volumes/${volId}`, { method: 'DELETE' })).status).toBeLessThan(300);
+  const rows = await pg`SELECT keys_enc, disconnected_at FROM volume_sources WHERE volume_id = ${volId}`;
+  expect(rows.every((r: any) => r.keys_enc === null && r.disconnected_at !== null)).toBe(true);
+});
