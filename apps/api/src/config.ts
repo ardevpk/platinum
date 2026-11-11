@@ -2404,7 +2404,11 @@ export const VOL_TIER_DEFAULTS: Record<string, VolDefaults> = {
  * The size classes an empty image exists for. volMaxGiB always resolves to one
  * of them. No tier defaults past 100: 250, 500 and 1024 are for per-org
  * overrides. An empty image stores only its ext4 metadata, so a bigger class
- * costs no more to fork or to hold. It does hold more files: one inode per
+ * stores no more bytes when forked or held. Building the 1024 GiB one stores
+ * 537 of its 1,048,576 blocks, but its scratch file briefly takes about 18 GiB
+ * on the gateway host (mke2fs zero-ranges the inode tables under
+ * lazy_itable_init=0), and a mount of it keeps a fully allocated dirty bitmap
+ * of about 65 MiB per epoch on its host. It does hold more files: one inode per
  * 16 KiB (pt-volfs mkfs), so 16M at 250, 32M at 500 and 64M at 1024 against
  * 6.5M at 100. The ratio is the same in every class because a fork grown into
  * one (resize2fs) keeps its source's ratio anyway. A save indexes the whole

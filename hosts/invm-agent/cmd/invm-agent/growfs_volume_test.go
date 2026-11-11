@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -73,6 +74,27 @@ func TestGrowMountedVolumeFillsABiggerDisk(t *testing.T) {
 		return int64(st.Blocks) * st.Bsize
 	}
 	before := size()
+	// The filesystem's own size, from its superblock: blocks x block size.
+	// statfs is no measure of a grow filling the disk, as it leaves out
+	// ext4's metadata (an inode table of 16 GiB per TiB at -i 16384).
+	fsBytes := func() int64 {
+		t.Helper()
+		unix.Sync()
+		f, err := os.Open(dev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		sb := make([]byte, 1024)
+		if _, err := f.ReadAt(sb, 1024); err != nil {
+			t.Fatal(err)
+		}
+		blocks := int64(binary.LittleEndian.Uint32(sb[0x04:]))
+		if binary.LittleEndian.Uint32(sb[0x60:])&0x80 != 0 { // INCOMPAT_64BIT
+			blocks |= int64(binary.LittleEndian.Uint32(sb[0x150:])) << 32
+		}
+		return blocks << (10 + binary.LittleEndian.Uint32(sb[0x18:]))
+	}
 
 	// The disk is the filesystem's size: a no-op, and one that writes
 	// nothing. A resize ioctl with nothing to add rewrote the superblock and
@@ -103,8 +125,8 @@ func TestGrowMountedVolumeFillsABiggerDisk(t *testing.T) {
 	if err := growFS(mnt); err != nil {
 		t.Fatalf("grow 10 -> 100 GiB: %v", err)
 	}
-	if got := size(); got < 95*gib {
-		t.Fatalf("after the grow the filesystem is %d bytes, want about 100 GiB (was %d)", got, before)
+	if got := fsBytes(); got != 100*gib {
+		t.Fatalf("after the grow the filesystem is %d bytes, want 100 GiB (statfs was %d)", got, before)
 	}
 	got, err := os.ReadFile(filepath.Join(mnt, "kept"))
 	if err != nil || !bytes.Equal(got, data) {
@@ -119,8 +141,8 @@ func TestGrowMountedVolumeFillsABiggerDisk(t *testing.T) {
 	if err := growFS(mnt); err != nil {
 		t.Fatalf("grow 100 -> 500 GiB: %v", err)
 	}
-	if got := size(); got < 490*gib {
-		t.Fatalf("after the second grow the filesystem is %d bytes, want about 500 GiB", got)
+	if got := fsBytes(); got != 500*gib {
+		t.Fatalf("after the second grow the filesystem is %d bytes, want 500 GiB", got)
 	}
 	if err := os.Truncate(img, 1024*gib); err != nil {
 		t.Fatal(err)
@@ -129,8 +151,8 @@ func TestGrowMountedVolumeFillsABiggerDisk(t *testing.T) {
 	if err := growFS(mnt); err != nil {
 		t.Fatalf("grow 500 -> 1024 GiB: %v", err)
 	}
-	if got := size(); got < 1010*gib {
-		t.Fatalf("after the third grow the filesystem is %d bytes, want about 1024 GiB", got)
+	if got := fsBytes(); got != 1024*gib {
+		t.Fatalf("after the third grow the filesystem is %d bytes, want 1024 GiB", got)
 	}
 	if err := os.WriteFile(filepath.Join(mnt, "after"), data, 0o644); err != nil {
 		t.Fatalf("write after the grow: %v", err)

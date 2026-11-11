@@ -11,9 +11,11 @@ import (
 	"testing"
 )
 
-// A mount of the 1024 GiB size class, the largest: the overlay and its bitmaps are sparse
-// files sized to the image, so a write at either end costs what it wrote,
-// and both ends commit and read back.
+// A mount of the 1024 GiB size class, the largest: the overlay is a sparse
+// file sized to the image, so a write at either end costs what it wrote, and
+// both ends commit and read back. The epoch bitmap is allocated in full by
+// design (openBitmap: a hole would SIGBUS on a full disk), which at 1024 GiB
+// is about 65 MiB of host disk per epoch per mount.
 func TestMountOfTheLargestSizeClass(t *testing.T) {
 	const size = int64(1024) << 30
 	m := newTestMount(t, size)
@@ -29,7 +31,8 @@ func TestMountOfTheLargestSizeClass(t *testing.T) {
 	if err := m.writeAt(ctx, tail, size-int64(len(tail))); err != nil {
 		t.Fatal(err)
 	}
-	var allocated int64
+	_, _, _, bitmapBytes := bitmapLayout(size / BlockSize)
+	var bitmaps, other int64
 	if err := filepath.WalkDir(m.dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
@@ -38,13 +41,25 @@ func TestMountOfTheLargestSizeClass(t *testing.T) {
 		if err := syscall.Stat(p, &st); err != nil {
 			return err
 		}
-		allocated += st.Blocks * 512
+		if filepath.Ext(p) != ".bitmap" {
+			other += st.Blocks * 512
+			return nil
+		}
+		// Allocated in full: its bytes, plus at most the host filesystem's
+		// own extent blocks.
+		if a := st.Blocks * 512; st.Size != bitmapBytes || a < bitmapBytes || a > bitmapBytes+1<<20 {
+			t.Errorf("%s: size %d, allocated %d, want %d", filepath.Base(p), st.Size, a, bitmapBytes)
+		}
+		bitmaps++
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if allocated > 64<<20 {
-		t.Fatalf("two unit writes allocated %d bytes on the host", allocated)
+	if bitmaps == 0 {
+		t.Fatal("no epoch bitmap in the mount's directory")
+	}
+	if other > 1<<20 {
+		t.Fatalf("two unit writes allocated %d bytes on the host besides the bitmaps", other)
 	}
 	if _, err := m.switchEpoch(false); err != nil {
 		t.Fatal(err)
