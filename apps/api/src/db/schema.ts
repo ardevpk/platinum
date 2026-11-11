@@ -1698,6 +1698,86 @@ export const volumeRetentionMarks = pgTable('volume_retention_marks', {
   nextAt: timestamp('next_at', { withTimezone: true }).notNull(),
 });
 
+// A customer's bucket connected to a volume (vol/source): its objects are
+// copied in as files (import) and changed files copied back (export).
+// keys_enc is the access key pair, sealed with the org-secrets keyring under
+// its own purpose and bound to this row and its endpoint host (vol/source/keys.ts);
+// it is cleared on disconnect and never read by any API.
+export const volumeSources = pgTable('volume_sources', {
+  id: text('id').primaryKey(), // vsrc_<ulid>
+  orgId: text('org_id').notNull(),
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
+  provider: text('provider').notNull(), // aws|r2|gcs|tigris|custom
+  endpoint: text('endpoint').notNull(),
+  region: text('region').notNull(),
+  bucket: text('bucket').notNull(),
+  prefix: text('prefix').notNull().default(''),
+  keysEnc: jsonb('keys_enc'),
+  // The commit both sides last agreed at: changes after it (the commit diff)
+  // count as changed in the volume.
+  watermarkCommitId: text('watermark_commit_id'),
+  // An import batch whose commit may have landed before its records were
+  // saved: {commitId, rows}. The next run finishes it (vol/source/mover.ts).
+  pendingBatch: jsonb('pending_batch'),
+  lastImportAt: timestamp('last_import_at', { withTimezone: true }),
+  lastExportAt: timestamp('last_export_at', { withTimezone: true }),
+  createdBy: text('created_by'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  disconnectedAt: timestamp('disconnected_at', { withTimezone: true }),
+}, (t) => ({
+  // One connected bucket per volume.
+  volumeLive: uniqueIndex('volume_sources_volume_live_uniq').on(t.volumeId).where(sql`${t.disconnectedAt} IS NULL`),
+  org: index('volume_sources_org_idx').on(t.orgId),
+}));
+
+// What each object and its file looked like when the two sides last agreed:
+// the sync rules compare both sides against it (vol/source/decide.ts).
+export const volumeSourceObjects = pgTable('volume_source_objects', {
+  sourceId: text('source_id').notNull().references(() => volumeSources.id, { onDelete: 'cascade' }),
+  key: text('key').notNull(),
+  etag: text('etag'),
+  size: bigint('size', { mode: 'number' }),
+  lastModified: timestamp('last_modified', { withTimezone: true }),
+  // The file as it stood after the sync (null = treat as changed in the volume).
+  fileSize: bigint('file_size', { mode: 'number' }),
+  fileMtime: bigint('file_mtime', { mode: 'number' }),
+  syncedCommitId: text('synced_commit_id'),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ name: 'volume_source_objects_pkey', columns: [t.sourceId, t.key] }),
+}));
+
+// One sync run. Postgres is the queue: a run is claimed with a lease and
+// resumed by whichever control plane finds the lease lapsed (vol/source/runs.ts).
+export const volumeSourceRuns = pgTable('volume_source_runs', {
+  id: text('id').primaryKey(), // vsr_<ulid>
+  sourceId: text('source_id').notNull().references(() => volumeSources.id, { onDelete: 'cascade' }),
+  orgId: text('org_id').notNull(),
+  volumeId: text('volume_id').notNull(),
+  direction: text('direction').notNull(), // import|export
+  state: text('state').notNull().default('queued'), // queued|running|done|failed
+  leaseOwner: text('lease_owner'),
+  leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
+  attempts: integer('attempts').notNull().default(0),
+  copied: integer('copied').notNull().default(0),
+  copiedBytes: bigint('copied_bytes', { mode: 'number' }).notNull().default(0),
+  unchanged: integer('unchanged').notNull().default(0),
+  skipped: integer('skipped').notNull().default(0),
+  conflicts: integer('conflicts').notNull().default(0),
+  failed: integer('failed').notNull().default(0),
+  // The first problem paths ({path, reason}), bounded by the runner.
+  problems: jsonb('problems').notNull().default([]),
+  error: jsonb('error'),
+  createdBy: text('created_by'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  startedAt: timestamp('started_at', { withTimezone: true }),
+  finishedAt: timestamp('finished_at', { withTimezone: true }),
+}, (t) => ({
+  // One run at a time per volume.
+  volumeActive: uniqueIndex('volume_source_runs_volume_active_uniq').on(t.volumeId).where(sql`${t.state} IN ('queued', 'running')`),
+  source: index('volume_source_runs_source_idx').on(t.sourceId, t.createdAt),
+}));
+
 export const volumeCommits = pgTable('volume_commits', {
   id: text('id').primaryKey(),
   volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),

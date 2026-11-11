@@ -63,6 +63,12 @@ import { UPLOAD_LEASE_MS, UPLOAD_MAX_BLOCKS, UPLOAD_MAX_FILES } from '../vol/fil
 import { storedBytesEstimate, orgStoredBytes } from '../vol/service';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { volumeFileRate } from '../vol/fileRate';
+import { SourceError } from '../vol/source/providers';
+import {
+  connectSource, disconnectSource, enqueueRun, listRuns, normalizeSourceInput, serializeRun, sourceOf, sourceView, sourceViews, testSource, type Direction,
+} from '../vol/source/service';
+import { openSourceKeys } from '../vol/source/keys';
+import { rateCheck } from '../rateLimit';
 
 
 /**
@@ -155,8 +161,26 @@ function fail(c: any, e: unknown) {
     return err(c, e.status, e.code, e.message, e.extra);
   }
   if (e instanceof VolPathError) return err(c, 400, 'bad_request', e.message);
+  if (e instanceof SourceError) return err(c, e.status, e.code, e.message, e.extra);
   throw e;
 }
+
+// Connecting a bucket and testing one each make requests to an endpoint the
+// caller names: a per-org budget so neither becomes a scanner or a hammer.
+const SOURCE_PROBE_RATE_PER_S = 0.2;
+const SOURCE_PROBE_BURST = 10;
+function sourceProbeLimited(c: any): Response | null {
+  const r = rateCheck(`vol-source-probe:${c.get('auth').orgId}`, SOURCE_PROBE_RATE_PER_S, SOURCE_PROBE_BURST);
+  if (r.ok) return null;
+  c.header('Retry-After', String(r.retryAfterS));
+  return err(c, 429, 'rate_limited', `connecting or testing a bucket is limited; retry after ${r.retryAfterS} s`, { retry_after: r.retryAfterS });
+}
+
+/** What an audit row says about a source: where it is, never its keys. */
+const sourceAudit = (s: { provider: string; bucket: string; prefix: string; endpoint: string }) =>
+  ({ provider: s.provider, bucket: s.bucket, prefix: s.prefix, endpoint_host: new URL(s.endpoint).host });
+
+const actorId = (auth: AuthCtx) => (auth.apiKeyId ? `api_key:${auth.apiKeyId}` : auth.userId ? `user:${auth.userId}` : null);
 
 function wrap(h: (c: any) => Promise<Response>) {
   return async (c: any) => { try { return await h(c); } catch (e) { return fail(c, e); } };
@@ -329,9 +353,36 @@ export const volumesRoute = new Hono<Env>()
     if (nameProblem) return err(c, 400, 'bad_request', nameProblem);
     const syncMode = parseSyncMode(body?.sync_mode);
     if (!syncMode) return err(c, 400, 'bad_request', 'sync_mode must be "drive" or "git"');
+    // A bucket to start from: checked and tested before the volume exists,
+    // so a typo or a wrong key creates nothing.
+    const source = body.source === undefined || body.source === null ? null : normalizeSourceInput(body.source);
+    if (source) {
+      const limited = sourceProbeLimited(c);
+      if (limited) return limited;
+      await testSource(source);
+    }
     const vol = await createVolume(auth.orgId, { name: body?.name, temporary, syncMode, author: authorOf(auth) });
-    await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, temporary, sync_mode: syncMode } });
-    return c.json(serializeVolume(vol), 201);
+    await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, temporary, sync_mode: syncMode, ...(source ? { source: sourceAudit(source) } : {}) } });
+    if (!source) return c.json(serializeVolume(vol), 201);
+    const view = await connectSource(auth.orgId, vol.id, source, actorId(auth), { tested: true });
+    await audit(c, 'volume.source.connect', { resourceType: 'volume', resourceId: vol.id, metadata: sourceAudit(source) });
+    return c.json({ ...serializeVolume(vol), source: view }, 201);
+  }))
+
+  // Test connection before a volume exists (the create dialog).
+  .post('/sources/test', wrap(async (c) => {
+    const limited = sourceProbeLimited(c);
+    if (limited) return limited;
+    const body = await jsonObjectBody(c.req, { allowEmpty: false });
+    const input = normalizeSourceInput(body.source ?? body);
+    try {
+      const r = await testSource(input);
+      await audit(c, 'volume.source.test', { metadata: { ...sourceAudit(input), outcome: 'ok' } });
+      return c.json(r);
+    } catch (e) {
+      await audit(c, 'volume.source.test', { metadata: { ...sourceAudit(input), outcome: e instanceof SourceError ? e.code : 'error' } });
+      throw e;
+    }
   }))
 
   .get('/', wrap(async (c) => {
@@ -340,6 +391,9 @@ export const volumesRoute = new Hono<Env>()
       limit: clampInt(c.req.query('limit'), 50, 1, 200), before: c.req.query('before') || null,
       includeTemporary: boolQ(c.req.query('include_temporary')), q: c.req.query('q') || null,
     });
+    // A connected bucket shows on its volume's row: one query for the page.
+    const sources = await sourceViews(auth.orgId, page.volumes.map((v: { id: string }) => v.id));
+    if (sources.size) page.volumes = page.volumes.map((v: any) => (sources.has(v.id) ? { ...v, source: sources.get(v.id) } : v));
     // Volumes of the retired engines, read-only, so an owner can see what
     // still awaits import. Never paginated with v1 rows: a separate list.
     if (boolQ(c.req.query('include_legacy'))) return c.json({ ...page, legacy_volumes: await listLegacyVolumes(auth.orgId) });
@@ -432,11 +486,13 @@ export const volumesRoute = new Hono<Env>()
 
   .get('/:v', wrap(async (c) => {
     const vol = await loadVolume(c);
-    const [counts, stored, folders] = await Promise.all([liveMountCounts([vol.id]), storedBytesEstimate(vol), mountedFolderSizes(vol)]);
+    const [counts, stored, folders, source] = await Promise.all([liveMountCounts([vol.id]), storedBytesEstimate(vol), mountedFolderSizes(vol), sourceView(vol.orgId, vol.id)]);
     const factor = Math.max(1, cfgNumber(K.VOL_STORED_BYTES_FACTOR) || 4);
     const size = volumeSizeCap(vol);
     return c.json({
       ...serializeVolume(vol, counts.get(vol.id) ?? 0),
+      // The connected bucket, without its keys; null when none is.
+      source,
       limits: volumeLimitsOf(vol, factor),
       usage: {
         logical_bytes: Number(vol.logicalBytes), free_bytes: Math.max(0, size - Number(vol.logicalBytes)),
@@ -485,6 +541,76 @@ export const volumesRoute = new Hono<Env>()
     }
     await audit(c, 'volume.delete', { resourceType: 'volume', resourceId: vol.id });
     return c.body(null, 204);
+  }))
+
+  // ── a connected bucket (vol/source) ──────────────────────────────────────
+  .get('/:v/source', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    const view = await sourceView(vol.orgId, vol.id);
+    if (!view) return err(c, 404, 'source_not_found', 'no bucket is connected to this volume');
+    return c.json(view);
+  }))
+
+  .post('/:v/source', wrap(async (c) => {
+    const auth = c.get('auth');
+    const vol = await loadVolume(c);
+    const blocked = await volumeSpendGate(c);
+    if (blocked) return blocked;
+    const input = normalizeSourceInput(await jsonObjectBody(c.req, { allowEmpty: false }));
+    const limited = sourceProbeLimited(c);
+    if (limited) return limited;
+    const view = await connectSource(auth.orgId, vol.id, input, actorId(auth));
+    await audit(c, 'volume.source.connect', { resourceType: 'volume', resourceId: vol.id, metadata: sourceAudit(input) });
+    return c.json(view, 201);
+  }))
+
+  .delete('/:v/source', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    const r = await disconnectSource(vol.orgId, vol.id);
+    await audit(c, 'volume.source.disconnect', { resourceType: 'volume', resourceId: vol.id, metadata: { source_id: r.id } });
+    return c.json(r);
+  }))
+
+  // Test the connected bucket's stored keys (they never leave the server).
+  .post('/:v/source/test', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    const limited = sourceProbeLimited(c);
+    if (limited) return limited;
+    const s = await sourceOf(vol.orgId, vol.id);
+    if (!s) return err(c, 404, 'source_not_found', 'no bucket is connected to this volume');
+    try {
+      const r = await testSource({ provider: s.provider as any, endpoint: s.endpoint, region: s.region, bucket: s.bucket, prefix: s.prefix, keys: openSourceKeys(s) });
+      await audit(c, 'volume.source.test', { resourceType: 'volume', resourceId: vol.id, metadata: { source_id: s.id, outcome: 'ok' } });
+      return c.json(r);
+    } catch (e) {
+      await audit(c, 'volume.source.test', { resourceType: 'volume', resourceId: vol.id, metadata: { source_id: s.id, outcome: e instanceof SourceError ? e.code : 'error' } });
+      throw e;
+    }
+  }))
+
+  .post('/:v/source/sync', wrap(async (c) => {
+    const auth = c.get('auth');
+    const vol = await loadVolume(c);
+    const body = await jsonObjectBody(c.req);
+    const direction = (body.direction ?? 'import') as Direction;
+    if (direction !== 'import' && direction !== 'export') return err(c, 400, 'bad_request', 'direction must be "import" or "export"');
+    // An import adds stored bytes; an export only reads the volume.
+    if (direction === 'import') {
+      const blocked = await volumeSpendGate(c);
+      if (blocked) return blocked;
+    }
+    const s = await sourceOf(vol.orgId, vol.id);
+    if (!s) return err(c, 404, 'source_not_found', 'no bucket is connected to this volume');
+    const run = await enqueueRun(s, direction, actorId(auth));
+    await audit(c, 'volume.source.sync', { resourceType: 'volume', resourceId: vol.id, metadata: { source_id: s.id, run_id: run.id, direction } });
+    return c.json(serializeRun(run), 202);
+  }))
+
+  .get('/:v/source/runs', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    const s = await sourceOf(vol.orgId, vol.id);
+    if (!s) return err(c, 404, 'source_not_found', 'no bucket is connected to this volume');
+    return c.json({ runs: await listRuns(s.id, clampInt(c.req.query('limit'), 20, 1, 100)) });
   }))
 
   .post('/:v/heartbeat', wrap(async (c) => {
