@@ -151,6 +151,39 @@ def merge_of(pr, sha):
     return m if len(parents) == 2 and parents[1] == sha else None
 
 
+def merge_onto_main(pr, sha, main_sha):
+    """This head merged onto CURRENT main, built here when GitHub's merge ref sits on an older main.
+    Returns (commit, None), (None, "conflict"), or (None, why) when it could not be built (the caller then keeps
+    GitHub's merge, as before).
+
+    2026-11-12 17:17-19:10: GitHub never refreshed refs/pull/<n>/merge after main moved, and reading the PR did not
+    make it either. Every run then failed "behind main" on the stale merge, the result became an error, the
+    controller re-submitted, and the next run rolled the SAME stale merge: #3236, #3238, #3273-#3275, #3281-#3283
+    looped, 26 lane minutes a lap. The Mac waiter's update-branch used to break the loop.
+    The mirror is shallow (--depth=1, blob:none), so first deepen both sides to find their merge base."""
+    if not (re.fullmatch(r"[0-9a-f]{40}", sha or "") and re.fullmatch(r"[0-9a-f]{40}", main_sha or "")):
+        return None, "not a sha"
+    git("fetch", "-q", "--filter=blob:none", "--shallow-since=21 days ago", "origin",
+        "+refs/heads/main:refs/heads/main", f"+refs/pull/{pr}/head:refs/pr/{pr}", timeout=300)
+    base = git("merge-base", main_sha, sha).stdout.strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", base or ""):
+        return None, "no merge base within 21 days"
+    r = git("merge-tree", "--write-tree", "--no-messages", main_sha, sha, timeout=300)
+    tree = (r.stdout or "").split("\n", 1)[0].strip()
+    if r.returncode == 1:
+        return None, "conflict"
+    if r.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", tree):
+        return None, f"merge-tree failed ({r.returncode})"
+    env = dict(os.environ, GIT_AUTHOR_NAME="pr-dynamic", GIT_AUTHOR_EMAIL="pr-dynamic@bench.invalid",
+               GIT_COMMITTER_NAME="pr-dynamic", GIT_COMMITTER_EMAIL="pr-dynamic@bench.invalid")
+    c = git("commit-tree", tree, "-p", main_sha, "-p", sha, "-m",
+            f"Merge {sha[:12]} into main {main_sha[:12]} (pr-dynamic: GitHub's merge ref was on an older main)", env=env)
+    commit = c.stdout.strip()
+    if c.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        return None, f"commit-tree failed ({c.returncode})"
+    return commit, None
+
+
 def merge_main_parent(m):
     """The main side (first parent) of a merge GitHub computed, read from the raw object (shallow clone)."""
     parents = re.findall(r"^parent ([0-9a-f]{40})$", git("cat-file", "commit", m).stdout, re.M)
@@ -595,8 +628,23 @@ def run_one(pr, sha, mode=""):
         write_result(pr, sha, "error", f"#{pr} moved to {head[:9]}: this head is no longer the PR's")
         return
     tested = merge_of(pr, sha) or sha
+    fresh = None
     if tested != sha:
-        log(f"#{pr} {sha[:9]}: rolling its merge into main, {tested[:9]} (the commit CI tests)")
+        main_now = git("rev-parse", "refs/heads/main").stdout.strip()
+        base = merge_main_parent(tested)
+        if base and re.fullmatch(r"[0-9a-f]{40}", main_now or "") and base != main_now:
+            fresh, why = merge_onto_main(pr, sha, main_now)
+            if why == "conflict":
+                write_result(pr, sha, "failure", f"❌ conflicts with main {main_now[:9]}: update the branch (merge or rebase main), then it runs")
+                log(f"#{pr} {sha[:9]}: conflicts with main {main_now[:9]}; not run")
+                return
+            if fresh:
+                log(f"#{pr} {sha[:9]}: GitHub's merge {tested[:9]} is on main {base[:9]}, main is {main_now[:9]}: rolling {fresh[:9]}, this head merged onto current main")
+                tested = fresh
+            else:
+                log(f"#{pr} {sha[:9]}: could not merge onto current main ({why}); rolling GitHub's merge {tested[:9]}")
+        if not fresh:
+            log(f"#{pr} {sha[:9]}: rolling its merge into main, {tested[:9]} (the commit CI tests)")
     files = changed_files(tested, sha)
     run_full = needs_full(files)
     log(f"#{pr} {sha[:9]}: {'the whole suite' if run_full else 'light suite only (no runtime code changed)'}"

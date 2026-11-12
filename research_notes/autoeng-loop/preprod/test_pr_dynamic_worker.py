@@ -640,6 +640,57 @@ class MergeOf(unittest.TestCase):
         self.assertIn("roll(tested, bundle, proof, steps, f\"cont-prdyn-{pr}-{sha[:12]}\", pr=pr, head=sha)", run)
 
 
+class MergeOntoMain(unittest.TestCase):
+    """GitHub's merge ref on an older main: the worker merges the head onto current main itself (2026-11-12 loop)."""
+
+    def setUp(self):
+        import subprocess
+        self.t = tempfile.TemporaryDirectory()
+        self.saved = w.G
+        w.G = self.t.name
+        self.run = lambda *a: subprocess.run(["git", "-C", self.t.name, *a], capture_output=True, text=True, check=True).stdout.strip()
+        self.run("init", "-q", "-b", "main")
+        self.run("config", "user.email", "t@t"); self.run("config", "user.name", "t")
+        open(os.path.join(self.t.name, "a.txt"), "w").write("one\ntwo\n")
+        self.run("add", "."); self.run("commit", "-qm", "base")
+        self.base = self.run("rev-parse", "HEAD")
+
+    def tearDown(self):
+        w.G = self.saved
+        self.t.cleanup()
+
+    def commit(self, name, text, parent):
+        self.run("checkout", "-q", parent)
+        open(os.path.join(self.t.name, name), "w").write(text)
+        self.run("add", "."); self.run("commit", "-qm", name)
+        return self.run("rev-parse", "HEAD")
+
+    def test_a_head_merges_onto_a_main_that_moved(self):
+        head = self.commit("pr.txt", "pr\n", self.base)
+        main = self.commit("main.txt", "main\n", self.base)
+        commit, why = w.merge_onto_main(3281, head, main)
+        self.assertIsNone(why)
+        parents = self.run("show", "-s", "--format=%P", commit).split()
+        self.assertEqual(parents, [main, head])
+        files = set(self.run("ls-tree", "--name-only", commit).split())
+        self.assertEqual(files, {"a.txt", "pr.txt", "main.txt"})
+
+    def test_a_conflict_is_reported_not_built(self):
+        head = self.commit("a.txt", "one\nPR\n", self.base)
+        main = self.commit("a.txt", "one\nMAIN\n", self.base)
+        self.assertEqual(w.merge_onto_main(3281, head, main), (None, "conflict"))
+
+    def test_not_a_sha_builds_nothing(self):
+        self.assertEqual(w.merge_onto_main(3281, "HEAD", "main")[1], "not a sha")
+
+    def test_run_one_builds_the_merge_only_when_githubs_is_on_an_older_main(self):
+        import inspect
+        src = inspect.getsource(w.run_one)
+        self.assertIn("base != main_now", src)
+        self.assertIn("merge_onto_main(pr, sha, main_now)", src)
+        self.assertIn('write_result(pr, sha, "failure", f"❌ conflicts with main', src)
+
+
 class FullSuite(unittest.TestCase):
     """Owner 2026-11-09: every PR runs the whole suite before merge; a PR with no runtime code stays light."""
 
