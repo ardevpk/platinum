@@ -756,6 +756,16 @@ class TestedYourChange(unittest.TestCase):
         self.assertEqual(calls[-1][-1], "apps/api/src/x.ts")
         self.assertNotIn("apps/api/src/x.test.ts", calls[-1])
 
+    def test_a_light_only_pr_has_no_relevant_change(self):
+        # #3282: evidence/pr_report.py prints 'volume', 'resume', 'exec'; none of it ships in the product
+        saved = w.git
+        w.git = lambda *a, **k: (_ for _ in ()).throw(AssertionError("no diff for light-only files"))
+        try:
+            self.assertEqual(w.pr_diff("h" * 40, "h" * 40, ["evidence/pr_report.py", "docs/x.md", ".github/workflows/a.yml",
+                                                           "infra/ci/pr_dynamic_controller.py", "research_notes/n.py"]), "")
+        finally:
+            w.git = saved
+
 
 class FullSuite(unittest.TestCase):
     """Owner 2026-11-09: every PR runs the whole suite before merge; a PR with no runtime code stays light."""

@@ -241,13 +241,16 @@ def midrun_superseded(text):
 
 def pr_diff(tested, head, files):
     """The PR's own changes as a unified diff (the merge's first parent to the merge; for a bare head, main's
-    tip to the head), runtime files only: tests name every category and say nothing about what ships."""
+    tip to the head), runtime files only: tests name every category and say nothing about what ships, and
+    neither do LIGHT_ONLY paths (#3282, 2026-11-12: a PR report change was 'tested' as volume/startkind/exec
+    because evidence/pr_report.py prints those words)."""
     base = None
     if tested != head:
         parents = re.findall(r"^parent ([0-9a-f]{40})$", git("cat-file", "commit", tested).stdout, re.M)
         base = parents[0] if len(parents) == 2 else None
     base = base or "refs/heads/main"
-    shipped = [f for f in (files or []) if not re.search(r"(\.test\.[jt]sx?|_test\.go|(^|/)test_[^/]*\.py|\.int\.test\.ts)$", f)]
+    shipped = [f for f in (files or []) if not LIGHT_ONLY.match(f)
+               and not re.search(r"(\.test\.[jt]sx?|_test\.go|(^|/)test_[^/]*\.py|\.int\.test\.ts)$", f)]
     if not shipped:
         return ""
     r = git("diff", "-U0", base, tested, "--", *shipped[:200], timeout=120)
