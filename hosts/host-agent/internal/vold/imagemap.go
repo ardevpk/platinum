@@ -582,54 +582,6 @@ func (m *ImageMap) segmentRaw(ctx context.Context, si int, buf []byte) ([]byte, 
 	return out, nil
 }
 
-// marshal and unmarshalImageMap are the local base.bin format: the raw sha
-// array, preceded by the image size.
-func (m *ImageMap) marshal() ([]byte, error) {
-	b := make([]byte, 8+32*m.NBlocks())
-	binary.LittleEndian.PutUint64(b, uint64(m.SizeBytes))
-	buf := make([]byte, 32*SegmentBlocks)
-	for si := range m.slots {
-		raw, err := m.segmentRaw(context.Background(), si, buf)
-		if err != nil {
-			return nil, err
-		}
-		copy(b[8+32*int64(si)*SegmentBlocks:], raw)
-	}
-	return b, nil
-}
-
-func unmarshalImageMap(b []byte, d *ImageDesc) (*ImageMap, error) {
-	if len(b) < 8 {
-		return nil, errors.New("base.bin: short")
-	}
-	size := int64(binary.LittleEndian.Uint64(b))
-	nb := size / BlockSize
-	if size <= 0 || size%BlockSize != 0 || int64(len(b)) != 8+32*nb {
-		return nil, fmt.Errorf("base.bin: size %d len %d", size, len(b))
-	}
-	m := &ImageMap{SizeBytes: size, slots: make([]*segSlot, nSegments(nb))}
-	for si := range m.slots {
-		lo := 8 + 32*int64(si)*SegmentBlocks
-		raw := b[lo : lo+32*min(nb-int64(si)*SegmentBlocks, SegmentBlocks)]
-		if !isZero(raw) {
-			m.slots[si] = loadedSlot(segmentFromRaw(raw))
-		}
-	}
-	if d != nil {
-		m.FS = d.FS
-	}
-	// The descriptor's segment shas describe this map only at its size: a
-	// root disk's base.bin is grown past the image it was opened from
-	// (Daemon.create), and reusing that image's last, shorter segment would
-	// name the wrong blocks.
-	if d != nil && d.SizeBytes == size {
-		m.adoptSegments(d)
-	} else {
-		m.segShas = make([]*string, nSegments(nb))
-	}
-	return m, nil
-}
-
 // heldBytes is about what the map holds in memory: its slots and the
 // segments loaded (what a host pays per open map).
 func (m *ImageMap) heldBytes() int64 {

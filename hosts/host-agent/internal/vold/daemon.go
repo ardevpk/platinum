@@ -4,9 +4,11 @@ package vold
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -1026,11 +1028,7 @@ func writeBase(dir string, img *ImageMap, imageSha string, synced bool) error {
 	if synced {
 		write = writeFileSynced
 	}
-	b, err := img.marshal()
-	if err != nil {
-		return err
-	}
-	if err := write(filepath.Join(dir, "base.bin"), b); err != nil {
+	if err := writeBaseBin(filepath.Join(dir, "base.bin"), img, synced); err != nil {
 		return err
 	}
 	if imageSha == "" {
@@ -1062,15 +1060,136 @@ func (d *Daemon) loadBase(dir string, st mountState) (*ImageMap, error) {
 		}
 		return img, nil
 	}
-	bb, err := os.ReadFile(filepath.Join(dir, "base.bin"))
-	if err != nil {
-		return nil, err
-	}
-	m, err := unmarshalImageMap(bb, desc)
+	m, err := readBaseBin(filepath.Join(dir, "base.bin"), desc)
 	if err != nil {
 		return nil, err
 	}
 	m.growTo(st.DeviceBytes)
+	return m, nil
+}
+
+// writeBaseBin replaces p with img's base.bin, the local base map: the image
+// size (u64), then every block's raw sha (zero: a hole). It replaces the file
+// as writeFileDurable (synced: writeFileSynced) does, a segment at a time
+// instead of from one buffer of the whole map, and leaves a hole segment a
+// hole in the file: it reads back as the zeros it is.
+func writeBaseBin(p string, img *ImageMap, synced bool) error {
+	tmp := fmt.Sprintf("%s.%d.tmp", p, time.Now().UnixNano())
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	fail := func(err error) error {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	var hdr [8]byte
+	binary.LittleEndian.PutUint64(hdr[:], uint64(img.SizeBytes))
+	if _, err := f.WriteAt(hdr[:], 0); err != nil {
+		return fail(err)
+	}
+	nb := img.NBlocks()
+	buf := make([]byte, 32*SegmentBlocks)
+	for si := 0; si < nSegments(nb); si++ {
+		raw, err := img.segmentRaw(context.Background(), si, buf)
+		if err != nil {
+			return fail(err)
+		}
+		if raw == nil {
+			continue
+		}
+		// One write per segment that holds a block, whole. Writing only the
+		// pages of it that hold one costs a write per page: on a fresh ext4
+		// image two per segment, 2.5 s a commit at 16 TiB on XFS against
+		// 0.15 s, and XFS's speculative preallocation fills the gaps between
+		// such writes anyway.
+		if _, err := f.WriteAt(raw, 8+32*int64(si)*SegmentBlocks); err != nil {
+			return fail(err)
+		}
+	}
+	if err := f.Truncate(8 + 32*nb); err != nil {
+		return fail(err)
+	}
+	if synced {
+		if err := f.Sync(); err != nil {
+			return fail(err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if !synced {
+		return nil
+	}
+	dd, err := os.Open(filepath.Dir(p))
+	if err != nil {
+		return err
+	}
+	defer dd.Close()
+	return dd.Sync()
+}
+
+// readBaseBin loads base.bin a segment at a time: an all-zero segment is a
+// hole (a hole in the file is skipped unread), the others keep only their
+// non-zero blocks.
+func readBaseBin(p string, d *ImageDesc) (*ImageMap, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	var hdr [8]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return nil, errors.New("base.bin: short")
+	}
+	size := int64(binary.LittleEndian.Uint64(hdr[:]))
+	nb := size / BlockSize
+	if size <= 0 || size%BlockSize != 0 || fi.Size() != 8+32*nb {
+		return nil, fmt.Errorf("base.bin: size %d len %d", size, fi.Size())
+	}
+	m := &ImageMap{SizeBytes: size, slots: make([]*segSlot, nSegments(nb))}
+	buf := make([]byte, 32*SegmentBlocks)
+	for si := range m.slots {
+		off := 8 + 32*int64(si)*SegmentBlocks
+		n := min(nb-int64(si)*SegmentBlocks, SegmentBlocks)
+		next, err := unix.Seek(int(f.Fd()), off, unix.SEEK_DATA)
+		if errors.Is(err, unix.ENXIO) {
+			break // nothing but holes from off on
+		}
+		if err == nil && next >= off+32*n {
+			continue // a hole in the file over the whole segment
+		}
+		raw := buf[:32*n]
+		if _, err := f.ReadAt(raw, off); err != nil {
+			return nil, fmt.Errorf("base.bin: %w", err)
+		}
+		if isZero(raw) {
+			continue
+		}
+		m.slots[si] = loadedSlot(segmentFromRaw(raw))
+	}
+	if d != nil {
+		m.FS = d.FS
+	}
+	// The descriptor's segment shas describe this map only at its size: a
+	// root disk's base.bin is grown past the image it was opened from
+	// (Daemon.create), and reusing that image's last, shorter segment would
+	// name the wrong blocks.
+	if d != nil && d.SizeBytes == size {
+		m.adoptSegments(d)
+	} else {
+		m.segShas = make([]*string, nSegments(nb))
+	}
 	return m, nil
 }
 

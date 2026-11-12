@@ -214,7 +214,7 @@ func TestImageMapMatchesFlat(t *testing.T) {
 			if !bytes.Equal(raw, f.marshal()) {
 				t.Fatalf("op %d: base.bin differs from the flat map's", op)
 			}
-			back, err := unmarshalImageMap(raw, nil)
+			back, err := readBaseBin(filepath.Join(dir, "base.bin"), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
