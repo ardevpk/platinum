@@ -568,9 +568,19 @@ def mode_of(path):
     """'regress' when the controller queued a PR that is not a feature (the light suite + lifecycle, no named
     check required), else '' (a feature: it must name its dynamic test)."""
     try:
-        return "regress" if open(path).read(64).strip() == "regress" else ""
+        return "regress" if "regress" in open(path).read(64).split() else ""
     except OSError:
         return ""
+
+
+def wants_rerun(path):
+    """A hand re-run of a head that already has a result: the queue file carries the word `rerun`
+    (`printf 'regress rerun'`, or `rerun` for a feature). Only root writes it; the bridge still refuses any word
+    but regress."""
+    try:
+        return "rerun" in open(path).read(64).split()
+    except OSError:
+        return False
 
 
 def run_one(pr, sha, mode=""):
@@ -809,9 +819,23 @@ def pr_heads():
     2026-11-09: #3145's 0e506f1d (10:18) sat queued behind a 3 h release gate beside its own newer head."""
     live = []
     for m, pr, sha, path in queued():
-        if result_state(sha) in ("success", "failure"):
-            _unlink(path)            # settled: the controller has (or will post) it
-            continue
+        st = result_state(sha)
+        if st in ("success", "failure"):
+            # 2026-11-12: #3278's head was queued again by hand after a heavy failure and vanished here without
+            # a word, so nobody knew the re-run never happened. A `rerun` queue file moves the old verdict aside
+            # and runs; anything else is still dropped, but says so.
+            if wants_rerun(path):
+                prev = f"{RES}/{sha}.json.prev-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+                try:
+                    os.replace(f"{RES}/{sha}.json", prev)
+                except OSError:
+                    pass
+                log(f"#{pr} {sha[:9]}: re-run asked ('rerun' in the queue file); the {st} verdict moved to {os.path.basename(prev)}."
+                    f" GitHub keeps showing it until someone posts Benchmaxxer / dynamic = pending on the head")
+            else:
+                log(f"#{pr} {sha[:9]}: queued again but already settled ({st}); dropped. To run it again, write 'rerun' into the queue file")
+                _unlink(path)        # settled: the controller has (or will post) it
+                continue
         newer = superseded(pr, sha)
         if newer:
             write_result(pr, sha, "error", f"superseded by {newer[:9]} (queued after it): not run")

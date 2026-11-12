@@ -350,6 +350,31 @@ class QueueOrder(unittest.TestCase):
         self.assertFalse(os.path.exists(p))
 
 
+    def test_a_settled_head_queued_with_rerun_runs_again_and_its_old_verdict_is_kept_aside(self):
+        a = "a" * 40
+        p = self.put(self.q, f"3278-{a}", 600)
+        open(p, "w").write("regress rerun")
+        w.write_result(3278, a, "failure", "heavy/destructive: 1 failing")
+        heads = w.pr_heads()
+        self.assertEqual([s for _, _, s, _ in heads], [a])
+        self.assertTrue(os.path.exists(p))
+        self.assertIsNone(w.result_state(a))
+        kept = [f for f in os.listdir(self.res) if f.startswith(f"{a}.json.prev-")]
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(w.mode_of(p), "regress")
+
+    def test_a_settled_head_queued_again_without_rerun_is_dropped_and_says_so(self):
+        a = "b" * 40
+        p = self.put(self.q, f"3278-{a}", 600)
+        w.write_result(3278, a, "success", "done")
+        said = []
+        w.log = lambda *a: said.append(" ".join(map(str, a)))
+        self.assertEqual(w.pr_heads(), [])
+        self.assertFalse(os.path.exists(p))
+        self.assertEqual(w.result_state(a), "success")
+        self.assertTrue(any("queued again but already settled (success); dropped" in x for x in said), said)
+
+
 class FailureNote(unittest.TestCase):
     """The behind-main note is judged on what the lane rolled, the merge included (#3162, 2026-11-09)."""
 
@@ -507,7 +532,8 @@ class Lifecycle(unittest.TestCase):
 class RegressMode(unittest.TestCase):
     def test_the_queue_file_says_regress_and_anything_else_is_a_feature(self):
         with tempfile.TemporaryDirectory() as t:
-            for body, want in (("regress", "regress"), ("", ""), ("regress\n", "regress"), ("other", "")):
+            for body, want in (("regress", "regress"), ("", ""), ("regress\n", "regress"), ("other", ""),
+                               ("regress rerun", "regress"), ("rerun", "")):
                 p = os.path.join(t, "3154-" + "a" * 40)
                 open(p, "w").write(body)
                 self.assertEqual(w.mode_of(p), want)
