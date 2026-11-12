@@ -5,10 +5,11 @@ block). Each open logs what the map holds: `[vold] <mount> image map: <n> MiB im
 hold blocks, <p> blocks present, held <h> KiB (flat <f> KiB)`, f being one sha per block of the image."""
 import hashlib
 import re
+import time
 
 import gutil as g
 from checks_deep_volumes import _VOL, Vols, _host_log, get, mount_of
-from core import Fail, check
+from core import Fail, Skip, check
 
 MIB = 1 << 20
 MOUNTS = "/var/platinum/data/vol/mounts"
@@ -90,5 +91,106 @@ def image_map_follows_data(ctx):
             write_commit_read(ctx, sid, vol, "map1.bin")
             write_commit_read(ctx, sid, vol, "map2.bin")
             ctx.note("two 8 MiB files written through the mount committed and read back")
+        finally:
+            vols.cleanup()
+
+
+class TibVolume:
+    """A volume of the 1024 GiB size class, made with the org's per-volume ceiling raised to it by an org
+    override (as volume.deep.override_size_class_1tib does), the override put back as it was on exit.
+    Needs the target's admin token (skipped without one)."""
+
+    def __init__(self, ctx, vols, tag):
+        self.ctx, self.vols, self.tag = ctx, vols, tag
+
+    def _patch(self, body):
+        from checks_load_cp import admin_req
+        r = admin_req(self.ctx, "PATCH", f"/internal/admin/org-overrides/{g.q(self.org)}", body)
+        return isinstance(r, dict) and r.get("ok") is True, r
+
+    def __enter__(self):
+        from checks_load_cp import admin_req
+        if not g.admin_token(self.ctx):
+            raise Skip("no admin token for this target: a 1 TiB volume needs an org override")
+        self.org = self.ctx.req("GET", "/v1/me")[1].get("orgId")
+        detail = admin_req(self.ctx, "GET", f"/internal/admin/orgs/{g.q(self.org)}/volume-limits")
+        if not isinstance(detail, dict) or "effective" not in detail:
+            raise Fail(f"volume-limits -> {str(detail)[:200]}")
+        self.was = {f: (detail.get("override") or {}).get(f) for f in ("volMaxGiB", "volMaxStoredGiB")}
+        stored = detail["effective"].get("volMaxStoredGiB") or 0
+        ok, r = self._patch({"set": {"volMaxStoredGiB": stored, "volMaxGiB": 1024}})
+        if not ok:
+            raise Fail(f"volMaxGiB 1024 with a stored budget -> {str(r)[:200]}")
+        end = time.time() + 300
+        while True:  # the 1024 GiB empty image may still be building on this object store
+            try:
+                _, made = self.vols.make(self.tag)
+                break
+            except Fail as e:
+                if "503" not in str(e) or time.time() > end:
+                    raise
+                time.sleep(10)
+        self.vol = made.get("id") or made["name"]
+        self.size = int(made.get("size_limit_bytes") or 0)
+        return self
+
+    def __exit__(self, *exc):
+        back = {"set": {f: x for f, x in self.was.items() if x is not None},
+                "unset": [f for f, x in self.was.items() if x is None]}
+        if not back["set"]:
+            back.pop("set")
+        ok, r = self._patch(back)
+        if not ok:
+            self.ctx.note(f"the org override could not be put back ({str(r)[:160]}): {self.was}")
+        return False
+
+
+def base_bin(ctx, sid, mount_id):
+    """The mount's newest generation's base.bin on sid's host: apparent and allocated bytes and its header
+    (the image size). Read as root, as vold owns it."""
+    if not re.fullmatch(r"[\w-]+", str(mount_id)):
+        raise Fail(f"mount id {mount_id!r}")
+    script = (f"d=$(ls -d {MOUNTS}/{mount_id}/g* 2>/dev/null | sort -V | tail -1); f=\"$d/base.bin\"; "
+              "[ -f \"$f\" ] || exit 0; echo size=$(stat -c %s \"$f\"); echo alloc=$(( $(stat -c %b \"$f\") * 512 )); "
+              "echo hdr=$(od -An -t u8 -N 8 \"$f\" | tr -d \" \")")
+    out = g.host_ssh(f"sudo -n sh -c '{script}'", timeout=60, ctx=ctx, sid=sid)
+    vals = dict(re.findall(r"^(size|alloc|hdr)=(\d+)$", out, re.M))
+    return {k: int(v) for k, v in vals.items()} if set(vals) == {"size", "alloc", "hdr"} else None
+
+
+@check("volume.base_bin_streamed", "volume", kind="correctness", cost="heavy")
+def base_bin_streamed(ctx):
+    """A 1 TiB volume's mount writes base.bin behind each commit without holding a copy of the whole map: the
+    volume daemon's peak RSS over three one-block commits (each followed by its base.bin write) grows by less
+    than half of base.bin's 32 MiB, and base.bin keeps its format (the image size, then 32 bytes per block)
+    and the files read back. Where vold's heap already has 32 MiB free the old build passes this too; it
+    never fails a build that streams."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            with TibVolume(ctx, vols, "basebin") as tv:
+                sid, _ = ctx.create(volumes={"/data": {"volume": tv.vol}})
+                g.until(lambda: (mount_of(ctx, sid, "/data") or {}).get("state") == "mounted", 120, 1, "/data mounted")
+                mount = mount_of(ctx, sid, "/data")
+                bb = g.until(lambda: base_bin(ctx, sid, mount["id"]), 60, 2, f"{mount['id']}: base.bin on the host")
+                nb = tv.size // MIB
+                if bb["size"] != 8 + 32 * nb or bb["hdr"] != tv.size:
+                    raise Fail(f"base.bin {bb} of a {tv.size >> 30} GiB image, want {8 + 32 * nb} bytes headed by the size")
+                g.host_ssh("sudo -n sh -c 'echo 5 > /proc/$(pgrep -of \"host-agent __vold\")/clear_refs'", timeout=30, ctx=ctx, sid=sid)
+                rss0, _ = vold_rss_kib(ctx, sid)
+                for i in range(3):
+                    write_commit_read(ctx, sid, tv.vol, f"bb{i}.bin", mib=1)
+                time.sleep(5)  # base.bin is written behind the commit
+                _, hwm = vold_rss_kib(ctx, sid)
+                grow = hwm - rss0
+                after = base_bin(ctx, sid, mount["id"]) or {}
+                ctx.note(f"{mount['id']}: base.bin {bb['size'] / MIB:.1f} MiB ({bb['alloc'] / MIB:.1f} MiB allocated); vold RSS "
+                         f"{rss0 >> 10} MiB, peak {hwm >> 10} MiB over three commits")
+                ctx.metric("vold_peak_growth_mib_3_commits_1tib", round(grow / 1024, 1))
+                if after.get("size") != bb["size"]:
+                    raise Fail(f"base.bin after the commits: {after}, want {bb['size']} bytes")
+                if grow * 1024 * 2 >= bb["size"]:
+                    raise Fail(f"vold's peak RSS grew {grow >> 10} MiB over three commits of a {tv.size >> 30} GiB volume: "
+                               f"want under half its {bb['size'] >> 20} MiB base.bin")
         finally:
             vols.cleanup()
