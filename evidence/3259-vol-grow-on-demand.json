@@ -111,6 +111,13 @@
       "command": "cd apps/api && bun test src/vol/volLimits.int.test.ts (3/3)",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_vol_grow.py::volume.grows_at_mount_when_half_full",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target rig --check volume.grows_at_mount_when_half_full --parallel 1 (target rig: template volgap-base, shape 2 vCPU / 2048 MB, org key via key_env, org override volMaxGiB 1024)",
+      "result": "pass",
+      "fails_without_change": false
     }
   ],
   "eval": [
@@ -120,6 +127,13 @@
       "result": "pass",
       "detail": "rig CP plus two hosts, real S3: grows at 52-60% full (10 to 50, 50 to 100), none at 26% or at a 10 GiB ceiling, ENOSPC at the ceiling; with a live writer no grow and both commits merged; a mount left on the 10 GiB image after a grow to 50 committed as side commits, merged, head stayed 50 GiB",
       "source": "https://github.com/kortix-ai/platinum/pull/3259#issuecomment-6808592158"
+    },
+    {
+      "kind": "giga",
+      "commit": "a85c892e3b8daf241b9fc2c1357cf8ece1c4a9be",
+      "result": "pass",
+      "detail": "volume.grows_at_mount_when_half_full passed (1 pass, 0 fail, 8.2 s, run 20261112T003514-7fc30d; create_with_grow_to_mounted 766 ms, mount_commit 859 ms) on the test rig running volgap/integration at 9b1a3ceceb20, which contains this PR's head a85c892e3 (with a6920679a, stats.grown_from_bytes).",
+      "source": "on the rig control plane: GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target rig --check volume.grows_at_mount_when_half_full --parallel 1"
     }
   ],
   "not_measured": [
@@ -129,7 +143,7 @@
     },
     {
       "what": "dynamic test verify/giga/checks_vol_grow.py::volume.grows_at_mount_when_half_full on the lane",
-      "why": "registered on this branch but not run yet: the lane run is submitted by the bench system, which this session cannot reach; it skips on an org whose ceiling is its starting size (free tier)"
+      "why": "Ran on the test rig instead (the tests[] and eval[] entries above). The lane run is submitted by the bench system, which this session cannot reach; it skips on an org whose ceiling is its starting size (free tier)."
     },
     {
       "what": "grow while a mount runs",
