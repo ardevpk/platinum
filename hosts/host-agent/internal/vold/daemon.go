@@ -185,6 +185,8 @@ type Daemon struct {
 	cfg    Config
 	l1     *L1
 	bootID string
+	// segs: the loaded map segments of every open image, by sha (segcache.go).
+	segs segCache
 
 	mu     sync.Mutex
 	mounts map[string]*Mount // mountId/gN
@@ -1122,6 +1124,10 @@ func (d *Daemon) loadImage(ctx context.Context, org, volumeID string, ref Commit
 			continue
 		}
 		sha, want := *s, int(min(nb-int64(i)*SegmentBlocks, SegmentBlocks))
+		if s := d.segs.get(sha, want); s != nil {
+			m.slots[i] = loadedSlot(s) // shared with an image already loaded
+			continue
+		}
 		m.slots[i] = &segSlot{load: d.segmentLoader(org, volumeID, sha, want)}
 	}
 	// Every segment in one wave, as before the map was paged: base.bin,
@@ -1149,6 +1155,7 @@ func (d *Daemon) segmentLoader(org, volumeID, sha string, want int) func(context
 			if seg, err = decodeSegmentBody(body, want); err != nil {
 				return fmt.Errorf("segment %s: %w", sha, err)
 			}
+			d.segs.put(sha, want, seg)
 			return nil
 		})
 		return seg, err
