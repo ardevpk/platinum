@@ -905,6 +905,7 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 		m.st.DeviceBytes = img.SizeBytes
 		log.Printf("[vold] %s: root disk device %d -> %d MiB (the filesystem grows into it online)", spec.MountID, from>>20, img.SizeBytes>>20)
 	}
+	logImageMap(spec.MountID, img)
 	ls := &layerSet{base: img}
 	if m.st.writable() {
 		e, err := openEpoch(dir, 1, img.SizeBytes)
@@ -956,6 +957,7 @@ func (d *Daemon) load(dir string) (*Mount, error) {
 	if err != nil {
 		return nil, err
 	}
+	logImageMap(m.st.MountID, base)
 	ls := &layerSet{base: base}
 	recs := make([]epochRec, 0, len(m.st.Epochs))
 	var frozen []*epoch
@@ -1024,7 +1026,11 @@ func writeBase(dir string, img *ImageMap, imageSha string, synced bool) error {
 	if synced {
 		write = writeFileSynced
 	}
-	if err := write(filepath.Join(dir, "base.bin"), img.marshal()); err != nil {
+	b, err := img.marshal()
+	if err != nil {
+		return err
+	}
+	if err := write(filepath.Join(dir, "base.bin"), b); err != nil {
 		return err
 	}
 	if imageSha == "" {
@@ -1109,51 +1115,44 @@ func (d *Daemon) loadImage(ctx context.Context, org, volumeID string, ref Commit
 		return nil, nil, fmt.Errorf("image %s is %d bytes, commit says %d", ref.ImageSha, desc.SizeBytes, ref.SizeBytes)
 	}
 	nb := desc.SizeBytes / BlockSize
-	m := &ImageMap{SizeBytes: desc.SizeBytes, FS: desc.FS, blocks: make([]Sha, nb)}
+	m := &ImageMap{SizeBytes: desc.SizeBytes, FS: desc.FS, slots: make([]*segSlot, len(desc.Segments))}
 	m.adoptSegments(desc)
-	var wg sync.WaitGroup
-	errs := make(chan error, len(desc.Segments))
-	// One wave for a 100 GiB image (25 segments of 4 GiB); 16 lanes took two,
-	// a second S3 round trip on a cold open. Each GET still takes a host-wide
-	// slot of the store, so concurrent opens do not widen the total.
-	sem := make(chan struct{}, 32)
 	for i, s := range desc.Segments {
 		if s == nil {
 			continue
 		}
-		wg.Add(1)
-		go func(i int, sha string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			// Outside the caller's recover: a segment that trips a decoder
-			// bug fails this open, never the daemon.
-			if err := safely(func() error {
-				body, err := d.getSegment(ctx, org, volumeID, sha)
-				if err != nil {
-					return err
-				}
-				shas, err := DecodeSegment(body)
-				if err != nil {
-					return fmt.Errorf("segment %s: %w", sha, err)
-				}
-				lo := int64(i) * SegmentBlocks
-				if lo+int64(len(shas)) > nb {
-					return fmt.Errorf("segment %s overruns the image", sha)
-				}
-				copy(m.blocks[lo:], shas)
-				return nil
-			}); err != nil {
-				errs <- err
-			}
-		}(i, *s)
+		sha, want := *s, int(min(nb-int64(i)*SegmentBlocks, SegmentBlocks))
+		m.slots[i] = &segSlot{load: d.segmentLoader(org, volumeID, sha, want)}
 	}
-	wg.Wait()
-	close(errs)
-	if err := <-errs; err != nil {
+	// Every segment in one wave, as before the map was paged: base.bin,
+	// written at open, holds them all. One wave for a 100 GiB image (25
+	// segments of 4 GiB); 16 lanes took two, a second S3 round trip on a
+	// cold open. Each GET still takes a host-wide slot of the store, so
+	// concurrent opens do not widen the total.
+	if err := m.loadAll(ctx, 32); err != nil {
 		return nil, nil, err
 	}
 	return m, desc, nil
+}
+
+// segmentLoader loads map segment sha of an image (want blocks long), through
+// the local map cache, for a lazy map slot.
+func (d *Daemon) segmentLoader(org, volumeID, sha string, want int) func(context.Context) (*segment, error) {
+	return func(ctx context.Context) (seg *segment, err error) {
+		// Outside the caller's recover: a segment that trips a decoder bug
+		// fails this load, never the daemon.
+		err = safely(func() error {
+			body, err := d.getSegment(ctx, org, volumeID, sha)
+			if err != nil {
+				return err
+			}
+			if seg, err = decodeSegmentBody(body, want); err != nil {
+				return fmt.Errorf("segment %s: %w", sha, err)
+			}
+			return nil
+		})
+		return seg, err
+	}
 }
 
 func validSha(s string) error {

@@ -280,7 +280,7 @@ func runRestart(t *testing.T, c restartCase) {
 	// The restart: the mount comes back from its directory, its store
 	// has claimed no pack.
 	m.closeFiles()
-	if err := writeFileDurable(filepath.Join(m.dir, "base.bin"), m.ls.Load().base.marshal()); err != nil {
+	if err := writeFileDurable(filepath.Join(m.dir, "base.bin"), m.ls.Load().base.marshalT()); err != nil {
 		t.Fatal(err)
 	}
 	got, err := m.d.load(m.dir)

@@ -475,7 +475,7 @@ func TestThawBookkeepingReportsNoDirtyBytes(t *testing.T) {
 func reloadMount(t *testing.T, m *Mount) *Mount {
 	t.Helper()
 	m.closeFiles()
-	if err := writeFileDurable(filepath.Join(m.dir, "base.bin"), m.ls.Load().base.marshal()); err != nil {
+	if err := writeFileDurable(filepath.Join(m.dir, "base.bin"), m.ls.Load().base.marshalT()); err != nil {
 		t.Fatal(err)
 	}
 	got, err := m.d.load(m.dir)

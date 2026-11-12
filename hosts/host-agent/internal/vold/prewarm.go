@@ -295,7 +295,9 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 		fetchedBytes, reserved       atomic.Int64
 		stop                         atomic.Bool
 	)
-	seen := make(map[Sha]bool, m.NBlocks())
+	// Sized by the blocks the image holds, not by its size.
+	nPresent, _ := m.presentLoaded()
+	seen := make(map[Sha]bool, nPresent)
 	// pick turns image blocks into the distinct non-zero blocks not yet
 	// taken by an earlier phase (with the first block each is at: a format
 	// 3 image reads it through that block's pack).

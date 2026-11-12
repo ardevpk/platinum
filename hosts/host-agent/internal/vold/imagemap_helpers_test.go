@@ -2,6 +2,7 @@ package vold
 
 import (
 	"context"
+	"encoding/binary"
 )
 
 // Test helpers over ImageMap: they panic where the production methods
@@ -48,9 +49,20 @@ func (m *ImageMap) describeT(dirty map[int]bool) (*ImageDesc, map[int][]byte) {
 	return d, b
 }
 
+// marshalT is base.bin's bytes in one buffer.
+func (m *ImageMap) marshalT() []byte {
+	b := make([]byte, 8+32*m.NBlocks())
+	binary.LittleEndian.PutUint64(b, uint64(m.SizeBytes))
+	for i, s := range m.blocksT() {
+		copy(b[8+32*i:], s[:])
+	}
+	return b
+}
+
 // imageOfT is a map of exactly these blocks.
 func imageOfT(shas []Sha) *ImageMap {
 	m := EmptyImage(int64(len(shas)) * BlockSize)
 	m.setBlocksT(0, shas)
+	m.seal()
 	return m
 }

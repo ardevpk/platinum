@@ -786,6 +786,7 @@ func RebuildFromFlushes(base *ImageMap, baseEpoch int, mfs []*FlushManifest) (*I
 			}
 		}
 	}
+	next.seal()
 	return next, nil
 }
 

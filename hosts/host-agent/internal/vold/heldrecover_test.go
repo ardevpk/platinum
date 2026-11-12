@@ -66,7 +66,7 @@ func openMountOnDisk(t *testing.T, d *Daemon, id string, gen, devID int) string 
 		t.Fatal(err)
 	}
 	m.ls.Store(&layerSet{active: e, base: EmptyImage(size)})
-	if err := writeFileDurable(filepath.Join(dir, "base.bin"), m.ls.Load().base.marshal()); err != nil {
+	if err := writeFileDurable(filepath.Join(dir, "base.bin"), m.ls.Load().base.marshalT()); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.writeAt(context.Background(), []byte("guest data"), 0); err != nil {
