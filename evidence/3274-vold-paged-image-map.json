@@ -6,6 +6,24 @@
   "claim": "vold holds an image map by 4 GiB segment, shared between commits: an open 64 TiB map holds 0.26 MiB empty or 11.5 MiB as fresh ext4, not 2048 MiB; a commit's copy takes 0.1 ms, not 1060 ms.",
   "metrics": [
     {
+      "name": "allocated in vold by a one-block commit, format 2 behind the ack, 1 TiB image, two blocks per 4 GiB segment",
+      "unit": "MiB",
+      "before": 173.98,
+      "after": 44.11,
+      "n": 3,
+      "where": "local",
+      "source": "~/volgap-exp3/commitalloc.sh and pr2b.sh on the scratch host: VOLD_COMMITALLOC_GIB=1024 ./ca-base.test and ./ca-pr2b.test -test.run ^TestCommitAllocScale$ (base = #3272's vold; pr2b = 9e444f7b9, this PR with its segment cache), TotalAlloc over 3 commits / 3; the 32 MiB left is base.bin's buffer, which #3275 removes"
+    },
+    {
+      "name": "allocated in vold by a one-block commit, the same mount at 100 GiB",
+      "unit": "MiB",
+      "before": 27.38,
+      "after": 14.91,
+      "n": 3,
+      "where": "local",
+      "source": "VOLD_COMMITALLOC_GIB=100 ./ca-base.test and ./ca-pr2b.test -test.run ^TestCommitAllocScale$"
+    },
+    {
       "name": "heap held by an open image map, 1 TiB image, all holes",
       "unit": "MiB",
       "before": 32.01,
@@ -145,6 +163,13 @@
       "id": "hosts/host-agent/internal/vold/imagemap_test.go: TestImageMapMatchesFlat, TestImageMapCopyOnWrite, TestImageMapReadersDuringCommitSwap, TestImageMapLazySegmentLoadFailure, TestLoadImageSegmentMissingFailsOpen",
       "kind": "unit",
       "command": "cd ~/volgap-exp3/pr2/hosts/host-agent && go test -race -count=1 -run 'ImageMap|LoadImageSegment|BaseBin|Rebuild|FlushDur|Replay' ./internal/vold/ (20000 random operations byte-identical to the flat map; 6 readers against 2000 commit swaps; a failed lazy load is EIO on that read)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/internal/vold/imagemap_test.go: TestCommitImageSharesSegments, TestLoadImageSegmentMissingFailsOpen (the segment cache)",
+      "kind": "unit",
+      "command": "cd ~/volgap-exp3/pr2b/hosts/host-agent && go test -count=1 -run 'TestLoadImageSegmentMissingFailsOpen|TestCommitImageSharesSegments' -v ./internal/vold/",
       "result": "pass",
       "fails_without_change": false
     },
