@@ -10,11 +10,13 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold/ublk"
 )
@@ -505,7 +507,72 @@ func TestLoadImageSegmentMissingFailsOpen(t *testing.T) {
 	for _, e := range ents {
 		_ = os.Remove(filepath.Join(d.cfg.DataDir, "maps", e.Name()))
 	}
+	// While a map holds its segments, a load of the image takes them from it,
+	// reading no file.
+	again, _, err := d.loadImage(context.Background(), "org", "vol", ref)
+	if err != nil || again.slots[0].seg.Load() != img.slots[0].seg.Load() || again.slots[1].seg.Load() != img.slots[1].seg.Load() {
+		t.Fatalf("a second load of an open image: %v, or its segments are copies", err)
+	}
+	// Once no map holds them, the cache lets them go and the load reads the
+	// (missing) files.
+	runtime.KeepAlive(img)
+	runtime.KeepAlive(again)
+	img, again = nil, nil
+	for i := 0; d.segs.size() > 0; i++ {
+		if i == 200 {
+			t.Fatalf("the segment cache still names %d segments no map holds", d.segs.size())
+		}
+		runtime.GC()
+		time.Sleep(10 * time.Millisecond)
+	}
 	if _, _, err := d.loadImage(context.Background(), "org", "vol", ref); err == nil {
 		t.Fatal("an image whose segments are gone loaded")
+	}
+}
+
+// A commit's image shares every segment the commit did not write with the
+// map it was made from: a load of it (the chunk write behind the ack, the
+// index job) reads only the segments the commit rewrote.
+func TestCommitImageSharesSegments(t *testing.T) {
+	r := newBehindRig(t, 2*SegmentBlocks*BlockSize)
+	m, d := r.m, r.m.d
+	ctx := context.Background()
+	for _, sub := range []string{"images", "maps"} {
+		if err := os.MkdirAll(filepath.Join(d.cfg.DataDir, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	blocks := map[int64]Sha{1: shaOf(1), SegmentBlocks + 2: shaOf(2)}
+	ref := writeMapScaleImage(t, d, 2*SegmentBlocks, blocks)
+	img, _, err := d.loadImage(ctx, m.org(), m.st.VolumeID, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.st.BaseRef, m.st.BaseCommitID = ref, ref.CommitID
+	ls := m.ls.Load()
+	m.ls.Store(&layerSet{active: ls.active, base: img})
+	p := bytes.Repeat([]byte{9}, BlockSize)
+	if err := m.writeAt(ctx, p, 3*BlockSize); err != nil { // in segment 0
+		t.Fatal(err)
+	}
+	e := takeEpoch(t, m)
+	res, err := m.commitEpoch(ctx, e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.waitIdle(t)
+	next := m.ls.Load().base
+	if res.Ref == nil {
+		t.Fatalf("commit %+v names no image", res)
+	}
+	loaded, _, err := d.loadImage(ctx, m.org(), m.st.VolumeID, *res.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.slots[1].seg.Load() != img.slots[1].seg.Load() {
+		t.Fatal("the commit's image does not share the segment the commit left alone")
+	}
+	if loaded.slots[0].seg.Load() != next.slots[0].seg.Load() || loaded.blockT(3) != sum(p) {
+		t.Fatal("the commit's image does not share the segment the commit wrote with the mount's new base")
 	}
 }

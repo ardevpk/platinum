@@ -95,10 +95,19 @@ def image_map_follows_data(ctx):
             vols.cleanup()
 
 
+TIB = 1024 << 30
+
+
 class TibVolume:
-    """A volume of the 1024 GiB size class, made with the org's per-volume ceiling raised to it by an org
-    override (as volume.deep.override_size_class_1tib does), the override put back as it was on exit.
-    Needs the target's admin token (skipped without one)."""
+    """A volume of the 1024 GiB size class. The org's per-volume ceiling is raised to it by an org override
+    (as volume.deep.override_size_class_1tib does), put back as it was on exit. A new volume may start below
+    its ceiling and grow a class at a time on demand (a writable mount grows a volume its head finds at least
+    half full by data), so the volume is grown to 1 TiB here: each round mounts it, and while it is smaller
+    commits a sparse file of over half its size (no data stored) for the next mount to grow it. It fails,
+    loudly, unless the volume ends at exactly 1 TiB: a check that asked for one tests nothing smaller. Needs
+    the target's admin token (skipped without one)."""
+
+    ROUNDS = 6
 
     def __init__(self, ctx, vols, tag):
         self.ctx, self.vols, self.tag = ctx, vols, tag
@@ -107,6 +116,33 @@ class TibVolume:
         from checks_load_cp import admin_req
         r = admin_req(self.ctx, "PATCH", f"/internal/admin/org-overrides/{g.q(self.org)}", body)
         return isinstance(r, dict) and r.get("ok") is True, r
+
+    def _size(self):
+        code, b, _ = self.ctx.req("GET", f"/v1/volumes/{self.vol}")
+        if code != 200 or not isinstance(b, dict):
+            raise Fail(f"GET volume {self.vol} -> {code}: {str(b)[:160]}")
+        return int(b.get("size_limit_bytes") or 0), b
+
+    def _grow(self):
+        sizes = []
+        for i in range(self.ROUNDS):
+            sid, _ = self.ctx.create(volumes={"/data": {"volume": self.vol}})
+            g.until(lambda: (mount_of(self.ctx, sid, "/data") or {}).get("state") == "mounted", 120, 1, "/data mounted")
+            size, _ = self._size()
+            sizes.append(size >> 30)
+            if size >= TIB:
+                self.ctx.delete(sid)
+                return sizes
+            # Over half the volume's size in one sparse file: the head's data for the next mount's grow.
+            self.ctx.exec(sid, f"truncate -s {size // 2 + (1 << 30)} /data/.giga-grow-{i} && sync", timeout_ms=60000)
+            code, b, _ = self.ctx.req("POST", f"/v1/sandboxes/{sid}/volumes/%2Fdata/commit", {"wait": True}, timeout=180)
+            if code != 200:
+                raise Fail(f"growing {self.vol}: commit at {size >> 30} GiB -> {code}: {str(b)[:160]}")
+            self.ctx.delete(sid)
+            # The next mount grows the volume once no mount holds it and its head is durable and indexed.
+            g.until(lambda: int((self._size()[1] or {}).get("live_mounts") or 0) == 0, 120, 3, f"{self.vol}: no live mount")
+            time.sleep(5)
+        return sizes
 
     def __enter__(self):
         from checks_load_cp import admin_req
@@ -121,17 +157,28 @@ class TibVolume:
         ok, r = self._patch({"set": {"volMaxStoredGiB": stored, "volMaxGiB": 1024}})
         if not ok:
             raise Fail(f"volMaxGiB 1024 with a stored budget -> {str(r)[:200]}")
-        end = time.time() + 300
-        while True:  # the 1024 GiB empty image may still be building on this object store
-            try:
-                _, made = self.vols.make(self.tag)
-                break
-            except Fail as e:
-                if "503" not in str(e) or time.time() > end:
-                    raise
-                time.sleep(10)
-        self.vol = made.get("id") or made["name"]
-        self.size = int(made.get("size_limit_bytes") or 0)
+        try:
+            end = time.time() + 300
+            while True:  # an empty image of the volume's class may still be building on this object store
+                try:
+                    _, made = self.vols.make(self.tag)
+                    break
+                except Fail as e:
+                    if "503" not in str(e) or time.time() > end:
+                        raise
+                    time.sleep(10)
+            self.vol = made.get("id") or made["name"]
+            self.size = int(made.get("size_limit_bytes") or 0)
+            if self.size != TIB:
+                sizes = self._grow()
+                self.size, _ = self._size()
+                if self.size != TIB:
+                    raise Fail(f"{self.vol} is {self.size >> 30} GiB, not 1024: made at {made.get('size_limit_bytes', 0) >> 30} GiB "
+                               f"and still {sizes} GiB after {len(sizes)} mounts; this check needs a 1 TiB volume")
+                self.ctx.note(f"{self.vol}: made at {int(made.get('size_limit_bytes') or 0) >> 30} GiB, grown on demand to 1024 GiB ({sizes})")
+        except BaseException:
+            self.__exit__()
+            raise
         return self
 
     def __exit__(self, *exc):
@@ -158,13 +205,29 @@ def base_bin(ctx, sid, mount_id):
     return {k: int(v) for k, v in vals.items()} if set(vals) == {"size", "alloc", "hdr"} else None
 
 
+BASE_BIN_LINE = re.compile(r"\[vold\] (\S+)/(g\d+) base\.bin: (\d+) MiB image, (\d+) of (\d+) segments written, "
+                           r"(\d+) bytes, held (\d+) KiB, (\d+) ms")
+
+
+def parse_base_bin_lines(text, mount_id):
+    """The base.bin write lines of mount_id in text, in order, as dicts."""
+    out = []
+    for line in text.splitlines():
+        m = BASE_BIN_LINE.search(line)
+        if m and m.group(1) == mount_id:
+            out.append({"gen": m.group(2), "image_mib": int(m.group(3)), "written": int(m.group(4)), "segs": int(m.group(5)),
+                        "bytes": int(m.group(6)), "held_kib": int(m.group(7)), "ms": int(m.group(8))})
+    return out
+
+
 @check("volume.base_bin_streamed", "volume", kind="correctness", cost="heavy")
 def base_bin_streamed(ctx):
-    """A 1 TiB volume's mount writes base.bin behind each commit without holding a copy of the whole map: the
-    volume daemon's peak RSS over three one-block commits (each followed by its base.bin write) grows by less
-    than half of base.bin's 32 MiB, and base.bin keeps its format (the image size, then 32 bytes per block)
-    and the files read back. Where vold's heap already has 32 MiB free the old build passes this too; it
-    never fails a build that streams."""
+    """A 1 TiB volume's mount writes base.bin, at open and behind each of three one-block commits, a segment
+    at a time: each write's host log line says it held at most one segment's buffer (128 KiB, against the
+    32 MiB file a write of the whole map holds) and wrote exactly the bytes of the segments it names, and
+    base.bin keeps its format (the image size, then 32 bytes per block), allocating at most what was
+    written. vold's peak RSS over the commits is recorded, not judged: it moves with what else the daemon
+    collects."""
     with _VOL:
         vols = Vols(ctx)
         try:
@@ -172,6 +235,8 @@ def base_bin_streamed(ctx):
                 sid, _ = ctx.create(volumes={"/data": {"volume": tv.vol}})
                 g.until(lambda: (mount_of(ctx, sid, "/data") or {}).get("state") == "mounted", 120, 1, "/data mounted")
                 mount = mount_of(ctx, sid, "/data")
+                if not re.fullmatch(r"[\w-]+", str(mount["id"])):
+                    raise Fail(f"mount id {mount['id']!r}")
                 bb = g.until(lambda: base_bin(ctx, sid, mount["id"]), 60, 2, f"{mount['id']}: base.bin on the host")
                 nb = tv.size // MIB
                 if bb["size"] != 8 + 32 * nb or bb["hdr"] != tv.size:
@@ -180,18 +245,42 @@ def base_bin_streamed(ctx):
                 rss0, _ = vold_rss_kib(ctx, sid)
                 for i in range(3):
                     write_commit_read(ctx, sid, tv.vol, f"bb{i}.bin", mib=1)
-                time.sleep(5)  # base.bin is written behind the commit
                 _, hwm = vold_rss_kib(ctx, sid)
-                grow = hwm - rss0
+                ctx.metric("vold_peak_growth_mib_3_commits_1tib", round((hwm - rss0) / 1024, 1))
+                got = {}
+
+                def lines():
+                    got["v"] = parse_base_bin_lines(_host_log(ctx, sid, "30 min ago", f"{mount['id']}/"), mount["id"])
+                    return len(got["v"]) >= 2
+                g.until(lines, 60, 3, f"{mount['id']}: the host's base.bin lines (the open's and the commits')")
+                ws = got["v"]
+                worst = max(w["held_kib"] for w in ws)
+                ctx.metric("base_bin_write_held_kib_1tib", worst)
+                ctx.note(f"{mount['id']}: {len(ws)} base.bin writes of a {tv.size >> 30} GiB image; written "
+                         f"{[w['written'] for w in ws]} of {ws[0]['segs']} segments, held at most {worst} KiB, "
+                         f"{max(w['ms'] for w in ws)} ms at most; vold RSS {rss0 >> 10} MiB, peak {hwm >> 10} MiB over the commits")
+                bad = []
+                for w in ws:
+                    if w["image_mib"] != tv.size // MIB or w["segs"] != (nb + 4095) // 4096 or w["written"] > w["segs"]:
+                        bad.append(f"line {w}: not of the {tv.size >> 30} GiB image's {(nb + 4095) // 4096} segments")
+                    if w["bytes"] != 8 + w["written"] * 32 * 4096:
+                        bad.append(f"line {w}: {w['bytes']} bytes for {w['written']} whole segments and the header")
+                    if w["held_kib"] * 1024 * 64 > bb["size"]:
+                        bad.append(f"line {w}: held {w['held_kib']} KiB writing a {bb['size'] >> 20} MiB base.bin; "
+                                   f"want at most a 64th (a segment's buffer)")
                 after = base_bin(ctx, sid, mount["id"]) or {}
-                ctx.note(f"{mount['id']}: base.bin {bb['size'] / MIB:.1f} MiB ({bb['alloc'] / MIB:.1f} MiB allocated); vold RSS "
-                         f"{rss0 >> 10} MiB, peak {hwm >> 10} MiB over three commits")
-                ctx.metric("vold_peak_growth_mib_3_commits_1tib", round(grow / 1024, 1))
-                if after.get("size") != bb["size"]:
-                    raise Fail(f"base.bin after the commits: {after}, want {bb['size']} bytes")
-                if grow * 1024 * 2 >= bb["size"]:
-                    raise Fail(f"vold's peak RSS grew {grow >> 10} MiB over three commits of a {tv.size >> 30} GiB volume: "
-                               f"want under half its {bb['size'] >> 20} MiB base.bin")
+                if after.get("size") != bb["size"] or after.get("hdr") != tv.size:
+                    bad.append(f"base.bin after the commits: {after}, want {bb['size']} bytes headed by the size")
+                # The segments the last write wrote are on disk; the others are holes in the file. (A fresh ext4
+                # volume holds blocks in every segment, so there is no hole to see here; and an XFS data dir may
+                # preallocate around holes, so only the lower bound is judged.)
+                last = ws[-1]
+                if after.get("alloc", 0) + MIB < last["bytes"]:
+                    bad.append(f"base.bin allocates {after.get('alloc')} bytes, less than the {last['bytes']} its last write wrote")
+                if last["written"] < last["segs"]:
+                    ctx.note(f"{last['segs'] - last['written']} hole segments; base.bin allocates {after.get('alloc')} of {after.get('size')} bytes")
+                if bad:
+                    raise Fail("; ".join(bad))
         finally:
             vols.cleanup()
 

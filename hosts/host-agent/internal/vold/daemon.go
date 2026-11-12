@@ -187,6 +187,8 @@ type Daemon struct {
 	cfg    Config
 	l1     *L1
 	bootID string
+	// segs: the loaded map segments of every open image, by sha (segcache.go).
+	segs segCache
 
 	mu     sync.Mutex
 	mounts map[string]*Mount // mountId/gN
@@ -1028,9 +1030,15 @@ func writeBase(dir string, img *ImageMap, imageSha string, synced bool) error {
 	if synced {
 		write = writeFileSynced
 	}
-	if err := writeBaseBin(filepath.Join(dir, "base.bin"), img, synced); err != nil {
+	t0 := time.Now()
+	ws, err := writeBaseBin(filepath.Join(dir, "base.bin"), img, synced)
+	if err != nil {
 		return err
 	}
+	// What the write held and wrote, for the host's log: a mount's base.bin
+	// costs its host a buffer of one segment, whatever the image's size.
+	log.Printf("[vold] %s/%s base.bin: %d MiB image, %d of %d segments written, %d bytes, held %d KiB, %d ms",
+		filepath.Base(filepath.Dir(dir)), filepath.Base(dir), img.SizeBytes>>20, ws.segs, nSegments(img.NBlocks()), ws.bytes, ws.held>>10, time.Since(t0).Milliseconds())
 	if imageSha == "" {
 		_ = os.Remove(filepath.Join(dir, "base.tag"))
 		return nil
@@ -1073,7 +1081,20 @@ func (d *Daemon) loadBase(dir string, st mountState) (*ImageMap, error) {
 // as writeFileDurable (synced: writeFileSynced) does, a segment at a time
 // instead of from one buffer of the whole map, and leaves a hole segment a
 // hole in the file: it reads back as the zeros it is.
-func writeBaseBin(p string, img *ImageMap, synced bool) error {
+func writeBaseBin(p string, img *ImageMap, synced bool) (baseBinWrite, error) {
+	var ws baseBinWrite
+	err := writeBaseBinTo(p, img, synced, &ws)
+	return ws, err
+}
+
+// baseBinWrite is what one base.bin write did: the segments and bytes it
+// wrote and the most it held in memory doing it.
+type baseBinWrite struct {
+	segs        int
+	bytes, held int64
+}
+
+func writeBaseBinTo(p string, img *ImageMap, synced bool, ws *baseBinWrite) error {
 	tmp := fmt.Sprintf("%s.%d.tmp", p, time.Now().UnixNano())
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -1091,6 +1112,7 @@ func writeBaseBin(p string, img *ImageMap, synced bool) error {
 	}
 	nb := img.NBlocks()
 	buf := make([]byte, 32*SegmentBlocks)
+	ws.bytes, ws.held = int64(len(hdr)), int64(len(hdr)+len(buf))
 	for si := 0; si < nSegments(nb); si++ {
 		raw, err := img.segmentRaw(context.Background(), si, buf)
 		if err != nil {
@@ -1107,6 +1129,8 @@ func writeBaseBin(p string, img *ImageMap, synced bool) error {
 		if _, err := f.WriteAt(raw, 8+32*int64(si)*SegmentBlocks); err != nil {
 			return fail(err)
 		}
+		ws.segs++
+		ws.bytes += int64(len(raw))
 	}
 	if err := f.Truncate(8 + 32*nb); err != nil {
 		return fail(err)
@@ -1241,6 +1265,10 @@ func (d *Daemon) loadImage(ctx context.Context, org, volumeID string, ref Commit
 			continue
 		}
 		sha, want := *s, int(min(nb-int64(i)*SegmentBlocks, SegmentBlocks))
+		if s := d.segs.get(sha, want); s != nil {
+			m.slots[i] = loadedSlot(s) // shared with an image already loaded
+			continue
+		}
 		m.slots[i] = &segSlot{load: d.segmentLoader(org, volumeID, sha, want)}
 	}
 	// Every segment in one wave, as before the map was paged: base.bin,
@@ -1268,6 +1296,7 @@ func (d *Daemon) segmentLoader(org, volumeID, sha string, want int) func(context
 			if seg, err = decodeSegmentBody(body, want); err != nil {
 				return fmt.Errorf("segment %s: %w", sha, err)
 			}
+			d.segs.put(sha, want, seg)
 			return nil
 		})
 		return seg, err

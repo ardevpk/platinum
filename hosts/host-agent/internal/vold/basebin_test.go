@@ -43,6 +43,12 @@ func TestBaseBinStreamedWithHoleSegments(t *testing.T) {
 	if used := st.Blocks * 512; used > 16<<20 {
 		t.Fatalf("base.bin allocates %.1f MiB of its %.1f MiB: its hole segments were written", float64(used)/(1<<20), float64(st.Size)/(1<<20))
 	}
+	// What the write reports (vold logs it): the two segments, their bytes
+	// and the header, and one segment's buffer held.
+	ws, err := writeBaseBin(filepath.Join(t.TempDir(), "base.bin"), m, false)
+	if err != nil || ws.segs != 2 || ws.bytes != 8+2*32*SegmentBlocks || ws.held != 8+32*SegmentBlocks {
+		t.Fatalf("base.bin write %+v (%v), want 2 segments, %d bytes, %d held", ws, err, 8+2*32*SegmentBlocks, 8+32*SegmentBlocks)
+	}
 	d := &Daemon{cfg: Config{DataDir: dir}}
 	var back *ImageMap
 	if a := alloc(func() { back, err = d.loadBase(dir, mountState{}) }); err != nil || a > 4<<20 {

@@ -1,0 +1,194 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vold-paged-image-map",
+  "pr": 3274,
+  "commit": "51456709f363837694b467693797653f2fce429c",
+  "claim": "vold holds an image map by 4 GiB segment, shared between commits: an open 64 TiB map holds 0.26 MiB empty or 11.5 MiB as fresh ext4, not 2048 MiB; a commit's copy takes 0.1 ms, not 1060 ms.",
+  "metrics": [
+    {
+      "name": "heap held by an open image map, 1 TiB image, all holes",
+      "unit": "MiB",
+      "before": 32.01,
+      "after": 0.01,
+      "n": 1,
+      "where": "local",
+      "source": "~/volgap-exp3/final-measure.sh on a scratch Ubuntu 24.04 host: VOLD_MAPSCALE_GIB=1024 VOLD_MAPSCALE_FILL=empty ./fm-pr1.test and ./fm-pr2.test -test.run ^TestMapScale$ (pr1 = 4999485672a6, the flat map behind #3273's methods; pr2 = this commit); open_heap: HeapAlloc after loadImage, after GC"
+    },
+    {
+      "name": "heap held by an open image map, 1 TiB image with two blocks per 4 GiB segment (what mkfs.ext4 leaves)",
+      "unit": "MiB",
+      "before": 32.16,
+      "after": 0.22,
+      "n": 1,
+      "where": "local",
+      "source": "VOLD_MAPSCALE_GIB=1024 VOLD_MAPSCALE_FILL=ext4 ./fm-pr1.test and ./fm-pr2.test -test.run ^TestMapScale$; open_heap"
+    },
+    {
+      "name": "heap held by an open image map, 64 TiB image, all holes",
+      "unit": "MiB",
+      "before": 2048.14,
+      "after": 0.26,
+      "n": 1,
+      "where": "local",
+      "source": "VOLD_MAPSCALE_GIB=65536 VOLD_MAPSCALE_FILL=empty ./fm-pr1.test and ./fm-pr2.test -test.run ^TestMapScale$, TMPDIR on an XFS loop filesystem; open_heap"
+    },
+    {
+      "name": "heap held by an open image map, 64 TiB image with two blocks per 4 GiB segment",
+      "unit": "MiB",
+      "before": 2053.57,
+      "after": 11.54,
+      "n": 1,
+      "where": "local",
+      "source": "VOLD_MAPSCALE_GIB=65536 VOLD_MAPSCALE_FILL=ext4 ./fm-pr1.test and ./fm-pr2.test -test.run ^TestMapScale$; open_heap"
+    },
+    {
+      "name": "heap held by an open image map, 64 TiB image with 1% of its blocks over 5% of its segments",
+      "unit": "MiB",
+      "before": 2048.57,
+      "after": 103.24,
+      "n": 1,
+      "where": "local",
+      "source": "VOLD_MAPSCALE_GIB=65536 VOLD_MAPSCALE_FILL=1pct ./fm-pr1.test and ./fm-pr2.test -test.run ^TestMapScale$; open_heap (670761 blocks present)"
+    },
+    {
+      "name": "a commit's copy of the map (Clone), 64 TiB image, all holes",
+      "unit": "ms",
+      "before": 1060.211,
+      "after": 0.109,
+      "n": 1,
+      "where": "local",
+      "source": "VOLD_MAPSCALE_GIB=65536 VOLD_MAPSCALE_FILL=empty ./fm-pr1.test and ./fm-pr2.test -test.run ^TestMapScale$; c1_clone"
+    },
+    {
+      "name": "a commit's copy of the map (Clone), 1 TiB image with two blocks per 4 GiB segment",
+      "unit": "ms",
+      "before": 17.615,
+      "after": 0.002,
+      "n": 1,
+      "where": "local",
+      "source": "VOLD_MAPSCALE_GIB=1024 VOLD_MAPSCALE_FILL=ext4 ./fm-pr1.test and ./fm-pr2.test -test.run ^TestMapScale$; c1_clone"
+    },
+    {
+      "name": "allocated by a one-block commit's map work (clone, set, describe), 64 TiB image with two blocks per 4 GiB segment",
+      "unit": "MiB",
+      "before": 2048.39,
+      "after": 0.89,
+      "n": 1,
+      "where": "local",
+      "source": "VOLD_MAPSCALE_GIB=65536 VOLD_MAPSCALE_FILL=ext4 ./fm-pr1.test and ./fm-pr2.test -test.run ^TestMapScale$; c1_map_alloc (TotalAlloc delta)"
+    },
+    {
+      "name": "allocated by a 100-block commit's map work, 64 TiB image, two blocks per 4 GiB segment",
+      "unit": "MiB",
+      "before": 2061.57,
+      "after": 26.48,
+      "n": 1,
+      "where": "local",
+      "source": "VOLD_MAPSCALE_GIB=65536 VOLD_MAPSCALE_FILL=ext4 ./fm-pr1.test and ./fm-pr2.test -test.run ^TestMapScale$; c100_map_alloc"
+    },
+    {
+      "name": "allocated by a prewarm of an empty 64 TiB image",
+      "unit": "MiB",
+      "before": 7174.02,
+      "after": 0.9,
+      "n": 1,
+      "where": "local",
+      "source": "VOLD_MAPSCALE_GIB=65536 VOLD_MAPSCALE_FILL=empty ./fm-pr1.test and ./fm-pr2.test -test.run ^TestMapScale$; prewarm_alloc (Daemon.Prewarm: the seen set pre-sized for every block and a list of every block number before)"
+    },
+    {
+      "name": "heap of the map recovered from base.bin, 64 TiB image with 1% of its blocks over 5% of its segments",
+      "unit": "MiB",
+      "before": 2048.19,
+      "after": 102.76,
+      "n": 1,
+      "where": "local",
+      "source": "VOLD_MAPSCALE_GIB=65536 VOLD_MAPSCALE_FILL=1pct ./fm-pr1.test and ./fm-pr2.test -test.run ^TestMapScale$; recover_heap (Daemon.loadBase)"
+    },
+    {
+      "name": "one block lookup (Block) in random order, 64 TiB image with two blocks per 4 GiB segment, 2^20 lookups",
+      "unit": "ns",
+      "before": 35.3,
+      "after": 50.5,
+      "n": 1048576,
+      "where": "local",
+      "source": "VOLD_MAPSCALE_GIB=65536 VOLD_MAPSCALE_FILL=ext4 ./fm-pr1.test and ./fm-pr2.test -test.run ^TestMapScale$; lookup_rand, 0 allocations per lookup in both"
+    },
+    {
+      "name": "one block lookup (Block) in block order, 64 TiB image with two blocks per 4 GiB segment, 2^20 lookups",
+      "unit": "ns",
+      "before": 4.0,
+      "after": 20.7,
+      "n": 1048576,
+      "where": "local",
+      "source": "VOLD_MAPSCALE_GIB=65536 VOLD_MAPSCALE_FILL=ext4 ./fm-pr1.test and ./fm-pr2.test -test.run ^TestMapScale$; lookup_seq (a sparse segment answers by binary search), 0 allocations per lookup"
+    },
+    {
+      "name": "one block update (Set) on a segment the commit already copied, random order, 64 TiB image",
+      "unit": "ns",
+      "before": 24.8,
+      "after": 82.0,
+      "n": 1048576,
+      "where": "local",
+      "source": "VOLD_MAPSCALE_GIB=65536 VOLD_MAPSCALE_FILL=ext4 ./fm-pr1.test and ./fm-pr2.test -test.run ^TestMapScale$; set_rand_again"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/internal/vold/imagemap_cost_test.go::TestImageMapCostFollowsData",
+      "kind": "unit",
+      "command": "cd ~/volgap-exp3/pr2/hosts/host-agent && go test -count=1 -run '^TestImageMapCostFollowsData$' -v ./internal/vold/ (and the same test copied into pr1, #3273's flat map)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On #3273 (4999485672a6): imagemap_cost_test.go:38: a 1 TiB map and a commit's copy of it hold 64.0 MiB, want under 8 (a flat map is 32 MiB each) / --- FAIL: TestImageMapCostFollowsData. With the change: PASS."
+    },
+    {
+      "id": "hosts/host-agent/internal/vold/imagemap_test.go: TestImageMapMatchesFlat, TestImageMapCopyOnWrite, TestImageMapReadersDuringCommitSwap, TestImageMapLazySegmentLoadFailure, TestLoadImageSegmentMissingFailsOpen",
+      "kind": "unit",
+      "command": "cd ~/volgap-exp3/pr2/hosts/host-agent && go test -race -count=1 -run 'ImageMap|LoadImageSegment|BaseBin|Rebuild|FlushDur|Replay' ./internal/vold/ (20000 random operations byte-identical to the flat map; 6 readers against 2000 commit swaps; a failed lazy load is EIO on that read)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/internal/vold (the package's suite, as root)",
+      "kind": "integration",
+      "command": "cd ~/volgap-exp3/pr2/hosts/host-agent && sudo go test -count=1 -timeout 60m ./internal/vold/ (ok in 215 s)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_vold_imagemap.py::volume.image_map_follows_data",
+      "kind": "giga",
+      "command": "on the rig control plane, with both sandbox hosts running this branch: GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target rig --check volume.image_map_follows_data --parallel 1",
+      "result": "pending",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "8d604ce3b1978c56bbc4d39f00e24ad294424797",
+      "result": "pass",
+      "detail": "The Tests workflow on this PR's head: go (hosts/host-agent) ran every host-agent package but volimg under -race, internal/vold included, and passed; go-volimg, go-volfs-trixie and test-guards passed.",
+      "source": "gh pr checks 3274 --repo kortix-ai/platinum (Tests run 43184953146 on 8d604ce3b: go (hosts/host-agent), go-volimg x3, go-volfs-trixie and test-guards success)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "volume.image_map_follows_data on the test rig",
+      "why": "the rig's sandbox hosts run a combined build without this branch; the check runs once the rig is rolled to a build that has it"
+    },
+    {
+      "what": "the giga check against a host without the change",
+      "why": "a build without this PR logs no image map line, so the check fails at its first step there; the in-memory cost it reads is what TestImageMapCostFollowsData measures"
+    },
+    {
+      "what": "live-dev eval and the pre-prod gate run",
+      "why": "not deployed: the owner merges and deploys"
+    }
+  ],
+  "rollback": "Revert this PR onto #3273. Nothing persisted changes: base.bin, image.json and the commit records are byte for byte what the flat map wrote (TestImageMapMatchesFlat).",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3274",
+    "hosts/host-agent/internal/vold/imagemap.go"
+  ]
+}

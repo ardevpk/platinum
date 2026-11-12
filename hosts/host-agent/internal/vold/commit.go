@@ -2825,6 +2825,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	}
 	req.IntentID = intentID
 	newMap.adoptSegments(desc)
+	m.d.segs.adopt(newMap) // the commit's next loads of this image share its segments
 	stats.UploadedBlocks = int(uploaded.Load())
 	stats.UploadedBytes = uploaded.Load() * BlockSize
 	if chunked {
