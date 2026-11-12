@@ -239,6 +239,45 @@ def midrun_superseded(text):
     return m.group(1) if m else None
 
 
+def pr_diff(tested, head, files):
+    """The PR's own changes as a unified diff (the merge's first parent to the merge; for a bare head, main's
+    tip to the head), runtime files only: tests name every category and say nothing about what ships."""
+    base = None
+    if tested != head:
+        parents = re.findall(r"^parent ([0-9a-f]{40})$", git("cat-file", "commit", tested).stdout, re.M)
+        base = parents[0] if len(parents) == 2 else None
+    base = base or "refs/heads/main"
+    shipped = [f for f in (files or []) if not re.search(r"(\.test\.[jt]sx?|_test\.go|(^|/)test_[^/]*\.py|\.int\.test\.ts)$", f)]
+    if not shipped:
+        return ""
+    r = git("diff", "-U0", base, tested, "--", *shipped[:200], timeout=120)
+    return r.stdout if r.returncode == 0 else ""
+
+
+def relevant_summary(outdir, relevant):
+    """{categories, matched, checks: {check: [pass, runs]}, pass, runs} from relevant.jsonl, or None when no
+    category matched or nothing ran."""
+    if not relevant:
+        return None
+    runs = {}
+    try:
+        for line in open(f"{outdir}/relevant.jsonl"):
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            c, st = r.get("check"), r.get("status")
+            if not c or st not in ("pass", "fail", "error"):
+                continue
+            p, n = runs.get(c, (0, 0))
+            runs[c] = (p + (st == "pass"), n + 1)
+    except OSError:
+        pass
+    return {"categories": [c for c, _ in relevant], "matched": {c: w for c, w in relevant},
+            "checks": {c: list(v) for c, v in sorted(runs.items())},
+            "pass": sum(p for p, _ in runs.values()), "runs": sum(n for _, n in runs.values())}
+
+
 def full_summary(outdir, ref_dir, known_path=None):
     """The heavy and destructive tiers of a PR run, judged as the release gate judges them: a check fails the PR
     only when it is not a known failure and did not fail on the reference run. None when the tiers left no rows."""
@@ -663,10 +702,14 @@ def run_one(pr, sha, mode=""):
         proof = stage(main_sha, f"{outdir}/main")
         gdir = stage(tested, f"{outdir}/head")
         steps = f"{outdir}/steps.sh"
+        relevant = prd.relevant_categories(pr_diff(tested, sha, files))
+        if relevant:
+            log(f"#{pr} {sha[:9]}: tested your change: " + ", ".join(f"{c} ({'/'.join(w)})" for c, w in relevant))
         with open(steps, "w") as f:
             f.write(prd.steps_script(gdir, checks, outdir, perf={"script": os.path.join(HERE, "lane-perf.py"),
                                                                  "giga": proof, "cycles": PERF_CYCLES},
-                                     full=proof if run_full else None, guard=(Q, pr, sha)))
+                                     full=proof if run_full else None, guard=(Q, pr, sha),
+                                     relevant=relevant or None))
         sh(["chown", f"{USER}:{USER}", steps])
         os.chmod(steps, 0o700)
         log(f"#{pr} {sha[:9]}: preparing the bundle, then {checks}")
@@ -717,9 +760,14 @@ def run_one(pr, sha, mode=""):
         # Create / resume / stop / exec on the lane, this head vs the reference run's lane-perf. Informational.
         lifecycle = {"after": perf_of(f"{outdir}/perf.json"),
                      "before": perf_of(f"{PREPROD}/{ref}/perf.json") if ref else None}
+        rel = relevant_summary(outdir, relevant)
+        if rel and rel["runs"] and state in ("success", "failure"):
+            tag = f" · your change: {'+'.join(rel['categories'])} {rel['pass']}/{rel['runs']}"
+            if len(desc) + len(tag) <= 139:
+                desc = desc.replace(" · lane ", tag + " · lane ", 1) if " · lane " in desc else desc + tag
         write_result(pr, sha, state, desc, checks=rows, named=checks, roll=verdict_line[:240], proof=proof_s,
                      runner="bench", rundir=outdir, baseline=(ref or "")[:40], lifecycle=lifecycle, mode=mode or "feature", tested=tested,
-                     suite="full" if run_full else "light", full=full)
+                     suite="full" if run_full else "light", full=full, relevant=rel)
         log(f"#{pr} {sha[:9]}: {state}: {desc}")
     finally:
         tidy(outdir, bundle)

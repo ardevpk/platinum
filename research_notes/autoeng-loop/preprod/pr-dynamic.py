@@ -271,7 +271,74 @@ if [ ! -f $G/giga.py ]; then rm -rf $T.stage && mkdir -p $T.stage && tar -x -C $
 HEAVY_PARALLEL = 4
 
 
-def steps_script(gdir, checks, outdir, perf=None, full=None, guard=None):
+# "Tested your change": the giga categories a PR's diff touches, by the identifiers on its changed lines. A curated
+# table, not a guess from free text: each category lists the words that name its code, and the PR comment says
+# which word matched. 2026-11-12 #3287 fixed a snapshot race that showed up in ~1 of 8 lane runs; its one lane pass
+# proved little, and the comment never said whether anything had exercised the change at all.
+RELEVANT_WORDS = {
+    "snapshot": ("snapshot", "snapshots", "fork"),
+    "volume": ("volume", "volumes", "vold", "volimg", "juicefs", "mount", "mounts"),
+    "archive": ("archive", "unarchive", "backup", "backups"),
+    "files": ("writefile", "readfile", "upload", "download"),
+    "exec": ("exec", "runcode"),
+    "network": ("egress", "expose", "unexpose", "preview", "netguard", "nft"),
+    "template": ("template", "templates"),
+    "billing": ("billing", "settle", "settlement", "watermark", "credits"),
+    "webhooks": ("webhook", "webhooks"),
+    "secrets": ("secrets", "secretbinding", "secretbindings"),
+    "pty": ("pty",),
+    "auth": ("apikey", "oauth", "scopes"),
+    "isolation": ("antispoof", "privdrop", "isolation"),
+    "startkind": ("resume", "stopsnap", "uffd"),
+    "concurrency": ("admission", "admit", "inflight"),
+    "toolbox": ("toolbox",),
+    "compat": ("daytona", "e2b", "compat"),
+    "relocation": ("relocate", "relocation", "migrate"),
+}
+RELEVANT_MAX_CATEGORIES = 3
+RELEVANT_MAX_CHECKS = 12
+RELEVANT_REPEATS = 3
+
+
+RELEVANT_MIN_SCORE = 2
+_COMMENT = re.compile(r"^\s*(//|#|\*|/\*|--|<!--)")
+
+
+def _words_of(text):
+    out = set()
+    for tok in re.findall(r"[A-Za-z][A-Za-z0-9]*", text):
+        out |= {x.lower() for x in re.findall(r"[a-z]+|[A-Z][a-z]*", tok)} | {tok.lower()}
+    return out
+
+
+def relevant_categories(diff_text):
+    """[(category, [matched words])] for a unified diff, strongest first, at most RELEVANT_MAX_CATEGORIES, each
+    scoring at least RELEVANT_MIN_SCORE: a changed file whose path names the category scores 3, a changed code line
+    naming it 1. Comment lines do not count (a comment about the status page's "snapshot" is not snapshot code)."""
+    import collections
+    score = collections.Counter()
+    words = collections.defaultdict(set)
+    for line in (diff_text or "").splitlines():
+        if line.startswith("+++ b/") or line.startswith("--- a/"):
+            for cat, keys in RELEVANT_WORDS.items():
+                hit = _words_of(line[6:]) & set(keys)
+                if hit:
+                    score[cat] += 3
+                    words[cat] |= hit
+            continue
+        if not line or line[0] not in "+-" or line.startswith(("+++", "---")) or _COMMENT.match(line[1:]):
+            continue
+        ws = _words_of(line[1:])
+        for cat, keys in RELEVANT_WORDS.items():
+            hit = ws & set(keys)
+            if hit:
+                score[cat] += 1
+                words[cat] |= hit
+    ranked = [(c, n) for c, n in score.most_common() if n >= RELEVANT_MIN_SCORE]
+    return [(c, sorted(words[c])) for c, _ in ranked[:RELEVANT_MAX_CATEGORIES]]
+
+
+def steps_script(gdir, checks, outdir, perf=None, full=None, guard=None, relevant=None):
     """The steps lane-roll.sh runs inside its own lane hold, as giga-pr (RUN_AS): the named checks, at
     prod's DB round trip. Nothing here is root's: the lane CP key is giga-pr's lane-only copy.
     perf = {"script", "giga", "cycles"}: lane-perf first (create / exec / stop / resume / exec, the
@@ -315,6 +382,20 @@ def steps_script(gdir, checks, outdir, perf=None, full=None, guard=None):
                   f"{g} --cost heavy --parallel {HEAVY_PARALLEL} --max-sandboxes 300 >> {outdir}/full.log 2>&1 || true",
                   f"{g} --cost destructive --parallel 1 --max-sandboxes 60 >> {outdir}/full.log 2>&1 || true",
                   f"grep -E '^(FAIL|ERROR) ' {outdir}/full.log | cut -c1-200"]
+    if relevant and (full or gdir):
+        # The checks in the categories this PR's diff touches, light and heavy (never destructive), from main's
+        # giga when the full suite ran (a PR cannot loosen the checks that judge it), RELEVANT_REPEATS more times.
+        # Informational: the comment shows each check's pass rate; a failure here does not fail the head (yet).
+        cats = ",".join(c for c, _ in relevant)
+        src = full or gdir
+        lines += [f"cd {shlex.quote(src)}",
+                  f"REL=$(python3 -I giga.py list 2>/dev/null | awk -v cats=',{cats},' "
+                  "'$2==\"correctness\" && ($4==\"light\" || $4==\"heavy\") && index(cats, \",\" $3 \",\")' "
+                  f"| awk '{{print $1}}' | head -{RELEVANT_MAX_CHECKS} | paste -sd, -)",
+                  f"echo \"[$(date -u +%T)] tested your change: categories {cats}: ${{REL:-none}} x{RELEVANT_REPEATS}\"",
+                  f'if [ -n "$REL" ]; then for i in $(seq {RELEVANT_REPEATS}); do timeout 300 python3 -I giga.py run '
+                  f'--target lane --check "$REL" --parallel 4 --out {outdir}/relevant.jsonl --label pr-relevant-$i '
+                  f'>> {outdir}/relevant.log 2>&1 || true; done; fi']
     return "\n".join(lines) + "\n"
 
 

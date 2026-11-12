@@ -1,5 +1,6 @@
 """The bench worker's disk hygiene: run outputs and bun's cache must not fill the 36 GB root."""
 import importlib.util
+import json
 import os
 import subprocess
 import tempfile
@@ -689,6 +690,60 @@ class MergeOntoMain(unittest.TestCase):
         self.assertIn("base != main_now", src)
         self.assertIn("merge_onto_main(pr, sha, main_now)", src)
         self.assertIn('write_result(pr, sha, "failure", f"❌ conflicts with main', src)
+
+
+class TestedYourChange(unittest.TestCase):
+    """2026-11-12: #3287's race fix passed one lane run; nothing said whether a check had exercised its change."""
+    prd = w.prd
+
+    def test_categories_come_from_code_and_paths_not_comments(self):
+        diff = ("--- a/apps/api/src/api/hosts.ts\n+++ b/apps/api/src/api/hosts.ts\n"
+                "+    if (snapRow) await tx.insert(snapshots).values(snapRow).onConflictDoNothing();\n"
+                "+    const { snapshotMeterFields } = await import('../snapshotMetering');\n"
+                "+// the status page's snapshot of the volumes section\n")
+        self.assertEqual(self.prd.relevant_categories(diff), [("snapshot", ["snapshot", "snapshots"])])
+
+    def test_a_path_alone_is_enough_and_a_single_stray_word_is_not(self):
+        self.assertEqual(self.prd.relevant_categories("--- a/apps/api/src/vol/mounts.ts\n+++ b/apps/api/src/vol/mounts.ts\n+x = 1\n")[0][0], "volume")
+        self.assertEqual(self.prd.relevant_categories("--- a/x.ts\n+++ b/x.ts\n+const egress = 1\n"), [])
+
+    def test_ambiguous_words_match_nothing(self):
+        # "terminal admission" (#3250) is not a pty; an HMAC "secret" is not the org secrets API.
+        self.assertEqual(self.prd.relevant_categories("+++ b/a.ts\n+const terminal = secret;\n+const terminal2 = secret;\n"), [])
+
+    def test_steps_repeat_the_category_checks_from_mains_giga(self):
+        s = self.prd.steps_script("/g/head", [], "/out", full="/g/main", relevant=[("snapshot", ["snapshot"])])
+        rel = s[s.index("tested your change") - 200:]
+        self.assertIn("cd /g/main", rel)          # main's giga: a PR cannot loosen the checks that judge it
+        self.assertIn("cats=',snapshot,'", s)
+        self.assertIn("--out /out/relevant.jsonl", s)
+        self.assertIn(f"seq {self.prd.RELEVANT_REPEATS}", s)
+        self.assertNotIn("relevant.jsonl", self.prd.steps_script("/g/head", [], "/out", full="/g/main"))
+
+    def test_the_summary_counts_passes_per_check(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "relevant.jsonl"), "w") as f:
+                for st in ("pass", "pass", "fail"):
+                    f.write(json.dumps({"check": "snapshot.list_and_delete", "status": st}) + "\n")
+                f.write(json.dumps({"check": "snapshot.fork", "status": "skip"}) + "\n")
+            r = w.relevant_summary(d, [("snapshot", ["snapshot"])])
+        self.assertEqual(r["checks"], {"snapshot.list_and_delete": [2, 3]})
+        self.assertEqual((r["pass"], r["runs"], r["categories"]), (2, 3, ["snapshot"]))
+        self.assertIsNone(w.relevant_summary("/nonexistent", []))
+
+    def test_the_diff_leaves_tests_out(self):
+        calls = []
+        class R:
+            returncode, stdout = 0, "diff"
+        saved = w.git
+        w.git = lambda *a, **k: calls.append(a) or R()
+        try:
+            self.assertEqual(w.pr_diff("h" * 40, "h" * 40, ["a.int.test.ts", "b_test.go", "c.test.ts", "verify/giga/test_x.py"]), "")
+            w.pr_diff("h" * 40, "h" * 40, ["apps/api/src/x.ts", "apps/api/src/x.test.ts"])
+        finally:
+            w.git = saved
+        self.assertEqual(calls[-1][-1], "apps/api/src/x.ts")
+        self.assertNotIn("apps/api/src/x.test.ts", calls[-1])
 
 
 class FullSuite(unittest.TestCase):
