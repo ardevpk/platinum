@@ -713,8 +713,9 @@ class TestedYourChange(unittest.TestCase):
 
     def test_steps_repeat_the_category_checks_from_mains_giga(self):
         s = self.prd.steps_script("/g/head", [], "/out", full="/g/main", relevant=[("snapshot", ["snapshot"])])
-        rel = s[s.index("tested your change") - 200:]
-        self.assertIn("cd /g/main", rel)          # main's giga: a PR cannot loosen the checks that judge it
+        lines = s.splitlines()
+        rel = next(i for i, l in enumerate(lines) if l.startswith("REL=$("))
+        self.assertEqual(lines[rel - 1], "cd /g/main")   # main's giga: a PR cannot loosen the checks that judge it
         self.assertIn("cats=',snapshot,'", s)
         self.assertIn("--out /out/relevant.jsonl", s)
         self.assertIn(f"seq {self.prd.RELEVANT_REPEATS}", s)
