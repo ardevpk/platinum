@@ -265,7 +265,10 @@ if [ ! -f $G/giga.py ]; then rm -rf $T.stage && mkdir -p $T.stage && tar -x -C $
 # bottleneck (12 heads queued, ~27 min a run, 21 of them in heavy+destructive) while the lane CP sat at load
 # 0.0-0.2 through a heavy tier: the checks mostly wait. Three wide takes heavy from ~18 to ~12 min. Revert to 2
 # if a heavy check starts failing in ways that do not reproduce alone (burst_20 is the concurrency-sensitive one).
-HEAVY_PARALLEL = 3
+# 2026-11-12: four wide. 74 heavy tiers ran three wide from 11-11 10:03Z with one failure, and that one was a real
+# race (snapshot resurrection, #3287), not contention. The lane held 20 PR heads (~5 h); a heavy tier is ~2,300 s
+# of check wall time whose longest check is 281 s, so four wide takes it from ~870 to ~600 s, ~4 min a run.
+HEAVY_PARALLEL = 4
 
 
 def steps_script(gdir, checks, outdir, perf=None, full=None, guard=None):
