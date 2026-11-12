@@ -387,18 +387,22 @@ func (p *behindPlan) pinned() []behindBlock {
 // changedBlocks are the distinct non-zero blocks the commit stores, in block
 // order: the ones whose sha is not what the base already has. (A block that
 // composed back to its base's sha, a hole and a zero block store nothing.)
+// Peek answers for next's dirty blocks (Set wrote them) and base's; a base
+// block it could not answer for is taken for a hole, so the block is stored
+// whole.
 func changedBlocks(base, next *ImageMap, dirty []int64) []behindBlock {
 	seen := map[Sha]bool{}
 	var out []behindBlock
 	for _, blk := range dirty {
-		sha := next.Blocks[blk]
-		if sha.IsZero() || sha == base.Blocks[blk] || seen[sha] {
+		sha, _ := next.Peek(blk)
+		was, _ := base.Peek(blk)
+		if sha.IsZero() || sha == was || seen[sha] {
 			continue
 		}
 		seen[sha] = true
 		b := behindBlock{Blk: blk, Sha: sha.String()}
-		if !base.Blocks[blk].IsZero() {
-			b.Base = base.Blocks[blk].String()
+		if !was.IsZero() {
+			b.Base = was.String()
 		}
 		out = append(out, b)
 	}

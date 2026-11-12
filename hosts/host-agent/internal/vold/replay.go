@@ -268,25 +268,26 @@ func (m *Mount) replayLostGeneration(ctx context.Context, r *FlushReplay) (Repla
 		return res, err
 	}
 	zero := make([]byte, BlockSize)
-	for blk := range next.Blocks {
-		if blk < len(base.Blocks) && next.Blocks[blk] == base.Blocks[blk] {
-			continue
-		}
+	// The blocks the manifests changed over base, in block order.
+	if err := next.Changed(ctx, base, func(blk int64, s, _ Sha) error {
 		data := zero
-		if s := next.Blocks[blk]; !s.IsZero() {
+		if !s.IsZero() {
 			b, err := get(s.String())
 			if err != nil {
-				return res, fmt.Errorf("replay block %d (%s): %w", blk, s.String()[:12], err)
+				return fmt.Errorf("replay block %d (%s): %w", blk, s.String()[:12], err)
 			}
 			if sum(b) != s {
-				return res, fmt.Errorf("replay block %d: content does not hash to %s", blk, s.String()[:12])
+				return fmt.Errorf("replay block %d: content does not hash to %s", blk, s.String()[:12])
 			}
 			data = b
 		}
-		if err := m.writeAt(ctx, data, int64(blk)*BlockSize); err != nil {
-			return res, fmt.Errorf("replay block %d: %w", blk, err)
+		if err := m.writeAt(ctx, data, blk*BlockSize); err != nil {
+			return fmt.Errorf("replay block %d: %w", blk, err)
 		}
 		res.Blocks++
+		return nil
+	}); err != nil {
+		return res, err
 	}
 	if res.Blocks > 0 && m.durability() == DurabilityPeer {
 		if err := m.durableFlush(ctx, DurabilityPeer); err != nil {

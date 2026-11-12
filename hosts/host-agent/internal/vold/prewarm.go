@@ -295,7 +295,7 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 		fetchedBytes, reserved       atomic.Int64
 		stop                         atomic.Bool
 	)
-	seen := make(map[Sha]bool, len(m.Blocks))
+	seen := make(map[Sha]bool, m.NBlocks())
 	// pick turns image blocks into the distinct non-zero blocks not yet
 	// taken by an earlier phase (with the first block each is at: a format
 	// 3 image reads it through that block's pack).
@@ -306,10 +306,15 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 	pick := func(blks []int64) []pickedBlock {
 		var out []pickedBlock
 		for _, blk := range blks {
-			if blk < 0 || blk >= int64(len(m.Blocks)) {
+			if blk < 0 || blk >= m.NBlocks() {
 				continue
 			}
-			if s := m.Blocks[blk]; !s.IsZero() && !seen[s] {
+			s, err := m.Block(ctx, blk)
+			if err != nil {
+				failed.Add(1)
+				continue
+			}
+			if !s.IsZero() && !seen[s] {
 				seen[s] = true
 				out = append(out, pickedBlock{s, blk})
 			}
@@ -481,11 +486,17 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 	} else if plan.dirs == nil && metaOK {
 		res.DirMs = res.MetaMs
 	}
-	all := make([]int64, len(m.Blocks))
-	for i := range all {
-		all[i] = int64(i)
+	// The rest: every present block not taken yet, in block order.
+	var rest []pickedBlock
+	if err := m.Present(ctx, 0, m.NBlocks(), func(blk int64, s Sha) bool {
+		if !seen[s] {
+			seen[s] = true
+			rest = append(rest, pickedBlock{s, blk})
+		}
+		return true
+	}); err != nil {
+		failed.Add(1)
 	}
-	rest := pick(all)
 	run(rest)
 	res.Blocks = len(seen)
 	res.Local, res.Fetched, res.Failed, res.Skipped = int(local.Load()), int(fetched.Load()), int(failed.Load()), int(skip.Load())
@@ -517,18 +528,19 @@ func (d *Daemon) prewarmDrop(ctx context.Context, req PrewarmReq) (PrewarmResult
 	}
 	res := PrewarmResult{ImageSha: req.Commit.ImageSha}
 	seen := map[Sha]bool{}
-	for _, s := range m.Blocks {
-		if s.IsZero() || seen[s] {
-			continue
+	err = m.Present(ctx, 0, m.NBlocks(), func(_ int64, s Sha) bool {
+		if seen[s] {
+			return true
 		}
 		seen[s] = true
 		res.Blocks++
 		if d.l1.Evict(req.OrgID, s.String()) {
 			res.Dropped++
 		}
-	}
+		return true
+	})
 	res.ElapsedMs = time.Since(start).Milliseconds()
-	return res, nil
+	return res, err
 }
 
 // readImage reads p at off of the image through L1 (fetching what is
@@ -537,12 +549,14 @@ func (d *Daemon) readImage(ctx context.Context, req PrewarmReq, m *ImageMap, off
 	lctx := d.lane(ctx, "pw/"+req.VolumeID)
 	for len(p) > 0 {
 		blk := off / BlockSize
-		if blk >= int64(len(m.Blocks)) {
+		if blk >= m.NBlocks() {
 			return fmt.Errorf("read past the image")
 		}
 		in := off % BlockSize
 		n := min(int64(len(p)), BlockSize-in)
-		if s := m.Blocks[blk]; s.IsZero() {
+		if s, err := m.Block(ctx, blk); err != nil {
+			return err
+		} else if s.IsZero() {
 			clear(p[:n])
 		} else if _, err := d.readBlock(d.format(lctx, req.Format), req.OrgID, s, p[:n], in, req.L2); err != nil {
 			return err

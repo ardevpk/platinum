@@ -1109,7 +1109,7 @@ func (d *Daemon) loadImage(ctx context.Context, org, volumeID string, ref Commit
 		return nil, nil, fmt.Errorf("image %s is %d bytes, commit says %d", ref.ImageSha, desc.SizeBytes, ref.SizeBytes)
 	}
 	nb := desc.SizeBytes / BlockSize
-	m := &ImageMap{SizeBytes: desc.SizeBytes, FS: desc.FS, Blocks: make([]Sha, nb)}
+	m := &ImageMap{SizeBytes: desc.SizeBytes, FS: desc.FS, blocks: make([]Sha, nb)}
 	m.adoptSegments(desc)
 	var wg sync.WaitGroup
 	errs := make(chan error, len(desc.Segments))
@@ -1141,7 +1141,7 @@ func (d *Daemon) loadImage(ctx context.Context, org, volumeID string, ref Commit
 				if lo+int64(len(shas)) > nb {
 					return fmt.Errorf("segment %s overruns the image", sha)
 				}
-				copy(m.Blocks[lo:], shas)
+				copy(m.blocks[lo:], shas)
 				return nil
 			}); err != nil {
 				errs <- err

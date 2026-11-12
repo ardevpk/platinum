@@ -2232,7 +2232,10 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	// time: the commit is invisible until the head CAS below, so their order
 	// is free.
 	enterStage(ctx, "compose")
+	// The workers hash into composed; newMap (sharing every segment of the
+	// base) takes them once all are composed.
 	newMap := base.Clone()
+	composed := make([]Sha, len(dirty))
 	reused := make([]bool, len(dirty))
 	var nReused atomic.Int64
 	keep := m.composeKeep(e, dirty, chunked)
@@ -2296,7 +2299,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		// staged (stagebehind.go): the block is on L1, and its pins are the
 		// ack's below.
 		if sha, ok := m.wbReuse(ctx, e, base, dirty[i], buf); ok && (!chunked || behindOK) {
-			newMap.Blocks[dirty[i]] = sha
+			composed[i] = sha
 			reused[i] = true
 			nReused.Add(1)
 			return nil
@@ -2305,7 +2308,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		if err != nil {
 			return fmt.Errorf("block %d: %w", dirty[i], err)
 		}
-		newMap.Blocks[dirty[i]] = sha
+		composed[i] = sha
 		if upCh != nil && !sha.IsZero() {
 			if _, dup := claimed.LoadOrStore(sha, struct{}{}); !dup {
 				upCh <- upJob{sha, dirty[i]}
@@ -2315,6 +2318,14 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	})
 	if upCh != nil {
 		close(upCh)
+	}
+	for i, blk := range dirty {
+		if cerr != nil {
+			break
+		}
+		if err := newMap.Set(ctx, blk, composed[i]); err != nil {
+			cerr = fmt.Errorf("block %d: %w", blk, err)
+		}
 	}
 	if cerr != nil {
 		upCancel()
@@ -2355,7 +2366,12 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	for _, blk := range dirty {
 		dirtySegs[int(blk/SegmentBlocks)] = true
 	}
-	desc, bodies := newMap.Describe(dirtySegs)
+	desc, bodies, derr := newMap.Describe(ctx, dirtySegs)
+	if derr != nil {
+		upCancel()
+		wg.Wait()
+		return failIntent(derr)
+	}
 	imgJSON := desc.Canonical()
 	imageSha := sum(imgJSON).String()
 	tCompose := time.Since(t0)
@@ -2551,7 +2567,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 				}
 				wdirty = nil
 				for _, blk := range dirty {
-					if !in[newMap.Blocks[blk]] {
+					if sha, _ := newMap.Peek(blk); !in[sha] {
 						wdirty = append(wdirty, blk)
 					}
 				}
@@ -3032,11 +3048,11 @@ func unchangedIndex(idxErr error, indexPending, carrier bool, indexSha, baseInde
 func superseded(old, cur *ImageMap, dirty []int64) []Sha {
 	gone := map[Sha]bool{}
 	for _, blk := range dirty {
-		if blk >= int64(len(old.Blocks)) {
+		if blk >= old.NBlocks() {
 			continue
 		}
-		s := old.Blocks[blk]
-		if s.IsZero() || (blk < int64(len(cur.Blocks)) && cur.Blocks[blk] == s) {
+		s, ok := old.Peek(blk)
+		if c, _ := cur.Peek(blk); !ok || s.IsZero() || c == s {
 			continue
 		}
 		gone[s] = true
@@ -3044,10 +3060,13 @@ func superseded(old, cur *ImageMap, dirty []int64) []Sha {
 	if len(gone) == 0 {
 		return nil
 	}
-	for _, s := range cur.Blocks {
-		if gone[s] {
-			delete(gone, s)
-		}
+	// The whole of cur's present blocks (a sha can be at any block): when
+	// Peek cannot answer for some, one could be there, and nothing is demoted.
+	if !cur.PresentLoaded(0, cur.NBlocks(), func(_ int64, s Sha) bool {
+		delete(gone, s)
+		return len(gone) > 0
+	}) {
+		return nil
 	}
 	out := make([]Sha, 0, len(gone))
 	for s := range gone {
@@ -3342,7 +3361,9 @@ func (m *Mount) composeBlockL1(ctx context.Context, e *epoch, base *ImageMap, bl
 		}
 	}
 	if !full {
-		if sha := base.Blocks[blk]; sha.IsZero() {
+		if sha, err := base.Block(ctx, blk); err != nil {
+			return Sha{}, err
+		} else if sha.IsZero() {
 			clear(buf)
 		} else if _, err := m.d.readBlock(m.readCtx(ctx), m.org(), sha, buf, 0, m.st.Policy.L2); err != nil {
 			return Sha{}, err

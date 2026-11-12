@@ -538,7 +538,7 @@ func (m *Mount) putFlushBlocks(ctx context.Context, ls *layerSet, blks []int64) 
 		}
 		sha := sum(buf)
 		shas[i] = sha
-		if blk < int64(len(ls.base.Blocks)) && ls.base.Blocks[blk] == sha {
+		if was, ok := ls.base.Peek(blk); ok && was == sha {
 			return nil
 		}
 		l2, err := m.putFlushObject(ctx, sha.String(), buf)
@@ -768,7 +768,7 @@ func RebuildFromFlushes(base *ImageMap, baseEpoch int, mfs []*FlushManifest) (*I
 			continue
 		}
 		for blk, s := range mf.Blocks {
-			if blk < 0 || blk >= int64(len(next.Blocks)) {
+			if blk < 0 || blk >= next.NBlocks() {
 				return nil, fmt.Errorf("manifest %d: block %d outside the image", mf.Seq, blk)
 			}
 			var sha Sha
@@ -779,9 +779,10 @@ func RebuildFromFlushes(base *ImageMap, baseEpoch int, mfs []*FlushManifest) (*I
 				}
 				sha = p
 			}
-			next.Blocks[blk] = sha
-			if seg := blk / SegmentBlocks; seg < int64(len(next.segShas)) {
-				next.segShas[seg] = nil
+			// The segment is re-encoded at the next Describe (Set forgets
+			// its sha); base's maps are loaded, so this reads nothing.
+			if err := next.Set(context.Background(), blk, sha); err != nil {
+				return nil, fmt.Errorf("manifest %d: %w", mf.Seq, err)
 			}
 		}
 	}

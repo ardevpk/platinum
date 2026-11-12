@@ -20,7 +20,7 @@ func TestMountOfTheLargestSizeClass(t *testing.T) {
 	const size = int64(1024) << 30
 	m := newTestMount(t, size)
 	ctx := context.Background()
-	if n := int64(len(m.ls.Load().base.Blocks)); n != size/BlockSize {
+	if n := int64(int(m.ls.Load().base.NBlocks())); n != size/BlockSize {
 		t.Fatalf("base has %d blocks, want %d", n, size/BlockSize)
 	}
 	head := bytes.Repeat([]byte("head"), UnitSize/4)
@@ -65,7 +65,7 @@ func TestMountOfTheLargestSizeClass(t *testing.T) {
 	}
 	commitOldest(t, m)
 	base := m.ls.Load().base
-	if base.Blocks[0].IsZero() || base.Blocks[size/BlockSize-1].IsZero() {
+	if base.blockT(int64(0)).IsZero() || base.blockT(int64(size/BlockSize-1)).IsZero() {
 		t.Fatal("the commit lost a block at an end of the image")
 	}
 	for _, c := range []struct {

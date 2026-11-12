@@ -207,7 +207,7 @@ func newReplicaEnv(t *testing.T) *replicaEnv {
 func seedImage(t *testing.T, st *memStore, objs *memObjects, id string, raw []byte) CommitRef {
 	t.Helper()
 	img := EmptyImage(int64(len(raw)))
-	for b := 0; b < len(img.Blocks); b++ {
+	for b := 0; b < int(img.NBlocks()); b++ {
 		blk := raw[b*BlockSize : (b+1)*BlockSize]
 		if isZero(blk) {
 			continue
@@ -216,9 +216,10 @@ func seedImage(t *testing.T, st *memStore, objs *memObjects, id string, raw []by
 		if err != nil {
 			t.Fatal(err)
 		}
-		img.Blocks[b], _ = ParseSha(h)
+		s, _ := ParseSha(h)
+		img.setT(int64(b), s)
 	}
-	desc, bodies := img.Describe(nil)
+	desc, bodies := img.describeT(nil)
 	for _, body := range bodies {
 		if _, err := objs.PutMap(context.Background(), "org", body); err != nil {
 			t.Fatal(err)
@@ -367,7 +368,7 @@ func readImage(t *testing.T, d *Daemon, ref CommitRef) []byte {
 		t.Fatal(err)
 	}
 	out := make([]byte, img.SizeBytes)
-	for b, sha := range img.Blocks {
+	for b, sha := range img.blocksT() {
 		if sha.IsZero() {
 			continue
 		}

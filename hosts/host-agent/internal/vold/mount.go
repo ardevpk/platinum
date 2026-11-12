@@ -1451,23 +1451,20 @@ func (r *readahead) unschedule(blk, from int64) {
 
 func (m *Mount) noteBaseRead(blk int64) {
 	ls := m.ls.Load()
-	nb := int64(len(ls.base.Blocks))
+	nb := ls.base.NBlocks()
 	from, to, _ := m.ra.note(blk, nb)
 	if from <= to {
 		if bb := m.d.batcher(m.policy().Format, false); bb != nil {
-			if done := m.d.prefetchBatch(bb, m.org(), ls.base.Blocks[from:to+1]); done < int(to-from+1) {
+			if done := m.d.prefetchBatch(bb, m.org(), ls.base.peekRange(from, to+1)); done < int(to-from+1) {
 				m.ra.unschedule(blk, from+int64(done))
 			}
 			return
 		}
 	}
-	for b := from; b <= to; b++ {
-		sha := ls.base.Blocks[b]
-		if sha.IsZero() {
-			continue
-		}
+	ls.base.PresentLoaded(from, to+1, func(_ int64, sha Sha) bool {
 		m.d.prefetch(m.org(), sha)
-	}
+		return true
+	})
 }
 
 // Adopt records files a drive-mode sync copied in from head.
