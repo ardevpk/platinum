@@ -382,12 +382,14 @@ def steps_script(gdir, checks, outdir, perf=None, full=None, guard=None, relevan
                   f"{g} --cost heavy --parallel {HEAVY_PARALLEL} --max-sandboxes 300 >> {outdir}/full.log 2>&1 || true",
                   f"{g} --cost destructive --parallel 1 --max-sandboxes 60 >> {outdir}/full.log 2>&1 || true",
                   f"grep -E '^(FAIL|ERROR) ' {outdir}/full.log | cut -c1-200"]
-    if relevant and (full or gdir):
-        # The checks in the categories this PR's diff touches, light and heavy (never destructive), from main's
-        # giga when the full suite ran (a PR cannot loosen the checks that judge it), RELEVANT_REPEATS more times.
-        # Informational: the comment shows each check's pass rate; a failure here does not fail the head (yet).
+    if relevant and gdir:
+        # The checks in the categories this PR's diff touches, light and heavy (never destructive), from the PR's
+        # OWN giga, RELEVANT_REPEATS more times. Informational: the comment shows each check's pass rate and a
+        # failure here does not fail the head, so a PR cannot loosen anything that judges it (the full suite above
+        # still runs main's checks). The PR's copy is the point: 2026-11-12 #3291 fixed upload_cap_and_throughput,
+        # and the repeats ran main's old copy, which failed 3/3 on the very bug the PR fixed.
         cats = ",".join(c for c, _ in relevant)
-        src = full or gdir
+        src = gdir
         lines += [f"cd {shlex.quote(src)}",
                   f"REL=$(python3 -I giga.py list 2>/dev/null | awk -v cats=',{cats},' "
                   "'$2==\"correctness\" && ($4==\"light\" || $4==\"heavy\") && index(cats, \",\" $3 \",\")' "

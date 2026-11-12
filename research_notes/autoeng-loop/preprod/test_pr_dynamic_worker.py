@@ -711,11 +711,11 @@ class TestedYourChange(unittest.TestCase):
         # "terminal admission" (#3250) is not a pty; an HMAC "secret" is not the org secrets API.
         self.assertEqual(self.prd.relevant_categories("+++ b/a.ts\n+const terminal = secret;\n+const terminal2 = secret;\n"), [])
 
-    def test_steps_repeat_the_category_checks_from_mains_giga(self):
+    def test_steps_repeat_the_category_checks_from_the_prs_own_giga(self):
         s = self.prd.steps_script("/g/head", [], "/out", full="/g/main", relevant=[("snapshot", ["snapshot"])])
         lines = s.splitlines()
         rel = next(i for i, l in enumerate(lines) if l.startswith("REL=$("))
-        self.assertEqual(lines[rel - 1], "cd /g/main")   # main's giga: a PR cannot loosen the checks that judge it
+        self.assertEqual(lines[rel - 1], "cd /g/head")   # the PR's own checks (#3291 fixed one); the full suite stays on main's
         self.assertIn("cats=',snapshot,'", s)
         self.assertIn("--out /out/relevant.jsonl", s)
         self.assertIn(f"seq {self.prd.RELEVANT_REPEATS}", s)
