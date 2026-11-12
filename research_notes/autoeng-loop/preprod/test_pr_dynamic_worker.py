@@ -730,7 +730,7 @@ class TestedYourChange(unittest.TestCase):
             r = w.relevant_summary(d, [("snapshot", ["snapshot"])])
         self.assertEqual(r["checks"], {"snapshot.list_and_delete": [2, 3]})
         self.assertEqual((r["pass"], r["runs"], r["categories"]), (2, 3, ["snapshot"]))
-        self.assertIsNone(w.relevant_summary("/nonexistent", []))
+        self.assertEqual(w.relevant_summary("/nonexistent", [])["categories"], [])   # said, not left out
 
     def test_the_diff_leaves_tests_out(self):
         calls = []

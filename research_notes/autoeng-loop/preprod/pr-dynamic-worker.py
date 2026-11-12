@@ -255,10 +255,10 @@ def pr_diff(tested, head, files):
 
 
 def relevant_summary(outdir, relevant):
-    """{categories, matched, checks: {check: [pass, runs]}, pass, runs} from relevant.jsonl, or None when no
-    category matched or nothing ran."""
+    """{categories, matched, checks: {check: [pass, runs]}, pass, runs} from relevant.jsonl. No category matched
+    -> {"categories": []}, so the comment can say so (an older runner records nothing at all)."""
     if not relevant:
-        return None
+        return {"categories": [], "matched": {}, "checks": {}, "pass": 0, "runs": 0}
     runs = {}
     try:
         for line in open(f"{outdir}/relevant.jsonl"):
