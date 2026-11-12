@@ -43,7 +43,8 @@ func hintAlloc(s *S3Store, org string, n int, at func(int) [32]byte) (uint64, ti
 }
 
 // The hints of a 1 TiB image holding two blocks per 4 GiB keep each block's
-// group and allocate under 1 MiB: a group of holes keeps nothing (each of the
+// group and allocate under 2 MiB, the 2 KiB of members of each of its 512
+// groups that hold a block: a group of holes keeps nothing (each of the
 // image's 16384 groups allocated its 2 KiB of members before).
 func TestHintImageHoleGroupsKeepNothing(t *testing.T) {
 	const n = 1 << 20
@@ -51,8 +52,8 @@ func TestHintImageHoleGroupsKeepNothing(t *testing.T) {
 	present := ext4Blocks(n)
 	at := hintImageOf(n, present)
 	s := &S3Store{}
-	if a, _ := hintAlloc(s, org, n, at); a > 1<<20 {
-		t.Fatalf("hinting a 1 TiB image of %d blocks allocated %.1f MiB, want under 1", len(present), float64(a)/(1<<20))
+	if a, _ := hintAlloc(s, org, n, at); a > 2<<20 {
+		t.Fatalf("hinting a 1 TiB image of %d blocks allocated %.1f MiB, want under 2", len(present), float64(a)/(1<<20))
 	}
 	for _, blk := range present {
 		g := s.bundles.groupOf(org, SHA(at(blk)))
