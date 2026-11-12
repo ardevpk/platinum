@@ -6,6 +6,15 @@
   "claim": "vold writes and reads base.bin a segment at a time: writing it at 64 TiB allocates 0.14 MiB instead of 2048 MiB, recovery 103.6 MiB instead of 2151 MiB, and hole segments stay file holes.",
   "metrics": [
     {
+      "name": "allocated in vold by a one-block commit, format 2 behind the ack, 1 TiB image, two blocks per 4 GiB segment",
+      "unit": "MiB",
+      "before": 44.11,
+      "after": 11.97,
+      "n": 3,
+      "where": "local",
+      "source": "~/volgap-exp3/pr2b.sh and pr34c.sh on the scratch host: VOLD_COMMITALLOC_GIB=1024 ./ca-pr2b.test (#3274, 9e444f7b9) and ./ca-pr4c.test (tree of 20d5b4169, whose vold is this PR's 0cd779e5e) -test.run ^TestCommitAllocScale$, TotalAlloc over 3 commits / 3; 11.78 MiB at 100 GiB: the commit no longer costs more at 1 TiB"
+    },
+    {
       "name": "allocated by writing base.bin at open, 64 TiB image, all holes",
       "unit": "MiB",
       "before": 2048.15,
@@ -88,6 +97,13 @@
       "without_change": "On #3274 (51456709f363): basebin_test.go:34: writing base.bin of a 1 TiB map allocated 32.1 MiB (nil error), want under 4 / --- FAIL: TestBaseBinStreamedWithHoleSegments. With the change: PASS."
     },
     {
+      "id": "hosts/host-agent/internal/vold/basebin_test.go::TestBaseBinStreamedWithHoleSegments (the write's report: segments, bytes and bytes held, as vold logs it)",
+      "kind": "unit",
+      "command": "cd ~/volgap-exp3/pr3c/hosts/host-agent && go test -race -count=1 -run 'ImageMap|LoadImageSegment|CommitImageShares|BaseBin|Rebuild|FlushDur|Replay|Behind' ./internal/vold/",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
       "id": "hosts/host-agent/internal/vold/imagemap_test.go::TestImageMapMatchesFlat (base.bin round trips through writeBaseBin and readBaseBin, byte for byte the flat map's)",
       "kind": "unit",
       "command": "cd ~/volgap-exp3/pr3/hosts/host-agent && go test -race -count=1 -run 'ImageMap|LoadImageSegment|BaseBin|Rebuild|FlushDur|Replay' ./internal/vold/",
@@ -125,7 +141,7 @@
     },
     {
       "what": "the giga check against a host without the change",
-      "why": "where vold's heap already holds 32 MiB free, a build that writes base.bin from one buffer passes it too; TestBaseBinStreamedWithHoleSegments is the discriminating test"
+      "why": "a build without this PR logs no base.bin line, so the check fails there at its first assertion; it has not been run against one"
     },
     {
       "what": "live-dev eval and the pre-prod gate run",
