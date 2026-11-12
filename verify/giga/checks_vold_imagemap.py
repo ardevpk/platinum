@@ -197,11 +197,14 @@ def base_bin_streamed(ctx):
 
 
 def mount_format(ctx, sid, mount_id):
-    """The storage format of the mount's newest generation (its state.json policy; 1 when unset)."""
+    """The storage format of the mount's newest generation (its state.json policy; 1 when unset).
+    vold writes state.json indented (json.MarshalIndent), so the field reads `"format": 2`. The pattern
+    holds no quote characters of its own: the script runs inside sh -c '...', where a single quote would
+    end the script and a bare double quote would be dropped."""
     script = (f"d=$(ls -d {MOUNTS}/{mount_id}/g* 2>/dev/null | sort -V | tail -1); "
-              "grep -o '\"format\":[0-9]*' \"$d/state.json\" | head -1")
+              "grep -oE \"format.: *[0-9]+\" \"$d/state.json\" | head -1")
     out = g.host_ssh(f"sudo -n sh -c '{script}'", timeout=30, ctx=ctx, sid=sid)
-    m = re.search(r"\"format\":(\d+)", out)
+    m = re.search(r"format.:\s*(\d+)", out)
     return int(m.group(1)) if m else 1
 
 
