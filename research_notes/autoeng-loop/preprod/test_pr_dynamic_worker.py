@@ -732,6 +732,16 @@ class TestedYourChange(unittest.TestCase):
         self.assertEqual((r["pass"], r["runs"], r["categories"]), (2, 3, ["snapshot"]))
         self.assertEqual(w.relevant_summary("/nonexistent", [])["categories"], [])   # said, not left out
 
+    def test_the_status_line_carries_the_shortest_your_change_that_fits(self):
+        desc = "✅ light suite + lifecycle (no named check) · light 167/167 · heavy+destructive 98/99 · lane 1b69e3bfb"
+        rel = {"categories": ["files", "volume", "exec"], "pass": 36, "runs": 36}
+        out = w.with_your_change(desc, rel)
+        self.assertIn("· your change: files+2 36/36 · lane 1b69e3bfb", out)    # #3300: the long form was 140
+        self.assertLessEqual(len(out), 139)
+        long = "x" * 100 + " · lane 1b69e3bfb"     # 117: the long tag (29) does not fit, the short one (20) does
+        self.assertIn("· your change 36/36 · lane", w.with_your_change(long, rel))
+        self.assertEqual(w.with_your_change("y" * 130 + " · lane 1b69e3bfb", rel), "y" * 130 + " · lane 1b69e3bfb")
+
     def test_the_diff_leaves_tests_out(self):
         calls = []
         class R:

@@ -254,6 +254,18 @@ def pr_diff(tested, head, files):
     return r.stdout if r.returncode == 0 else ""
 
 
+def with_your_change(desc, rel):
+    """The status line with '· your change: <first category>[+k] p/n' before '· lane', shortest form that fits
+    GitHub's 139 characters (#3300, 2026-11-12: 'files+volume+exec 36/36' made it 140 and the part was dropped)."""
+    cats = rel.get("categories") or []
+    count = f"{rel.get('pass', 0)}/{rel.get('runs', 0)}"
+    for tag in (f" · your change: {cats[0]}{'+' + str(len(cats) - 1) if len(cats) > 1 else ''} {count}" if cats else None,
+                f" · your change {count}"):
+        if tag and len(desc) + len(tag) <= 139:
+            return desc.replace(" · lane ", tag + " · lane ", 1) if " · lane " in desc else desc + tag
+    return desc
+
+
 def relevant_summary(outdir, relevant):
     """{categories, matched, checks: {check: [pass, runs]}, pass, runs} from relevant.jsonl. No category matched
     -> {"categories": []}, so the comment can say so (an older runner records nothing at all)."""
@@ -762,9 +774,7 @@ def run_one(pr, sha, mode=""):
                      "before": perf_of(f"{PREPROD}/{ref}/perf.json") if ref else None}
         rel = relevant_summary(outdir, relevant)
         if rel and rel["runs"] and state in ("success", "failure"):
-            tag = f" · your change: {'+'.join(rel['categories'])} {rel['pass']}/{rel['runs']}"
-            if len(desc) + len(tag) <= 139:
-                desc = desc.replace(" · lane ", tag + " · lane ", 1) if " · lane " in desc else desc + tag
+            desc = with_your_change(desc, rel)
         write_result(pr, sha, state, desc, checks=rows, named=checks, roll=verdict_line[:240], proof=proof_s,
                      runner="bench", rundir=outdir, baseline=(ref or "")[:40], lifecycle=lifecycle, mode=mode or "feature", tested=tested,
                      suite="full" if run_full else "light", full=full, relevant=rel)
