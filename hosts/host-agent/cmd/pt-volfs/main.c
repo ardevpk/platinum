@@ -35,6 +35,7 @@
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -2382,7 +2383,17 @@ static int mkfs(int argc, char **argv)
 	args[n++] = "-m";
 	args[n++] = "0";
 	args[n++] = "-E";
-	args[n++] = "lazy_itable_init=0,lazy_journal_init=0,nodiscard,root_owner=0:0";
+	/*
+	 * The image is a fresh sparse file, so it reads as zeros already:
+	 * assume_storage_prezeroed has mke2fs mark the inode tables zeroed
+	 * without writing them, and the image comes out the same. Zeroing them
+	 * (lazy_itable_init=0 alone) made the host allocate ~1.6% of the image
+	 * (the inode tables at -i 16384) as zero extents on its scratch disk:
+	 * 514 GB for a 40 TiB class, which the scratch disk did not have. An
+	 * mke2fs older than 1.47.0 refuses the option and is run without it.
+	 */
+	int eopt = n;
+	args[n++] = "lazy_itable_init=0,lazy_journal_init=0,nodiscard,root_owner=0:0,assume_storage_prezeroed=1";
 	if (uuid) {
 		args[n++] = "-U";
 		args[n++] = (char *)uuid;
@@ -2398,6 +2409,24 @@ static int mkfs(int argc, char **argv)
 		return 1;
 	}
 	close(fd);
+	pid_t pid = fork();
+	if (pid < 0) {
+		perror("pt-volfs mkfs: fork");
+		return 1;
+	}
+	if (pid == 0) {
+		int null = open("/dev/null", O_WRONLY);
+		if (null >= 0)
+			dup2(null, 2); /* an old mke2fs's complaint about the option */
+		execvp("mke2fs", args);
+		execv("/usr/sbin/mke2fs", args);
+		execv("/sbin/mke2fs", args);
+		_exit(127);
+	}
+	int status = 0;
+	if (waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0)
+		return 0;
+	args[eopt] = "lazy_itable_init=0,lazy_journal_init=0,nodiscard,root_owner=0:0";
 	execvp("mke2fs", args);
 	execv("/usr/sbin/mke2fs", args);
 	execv("/sbin/mke2fs", args);
