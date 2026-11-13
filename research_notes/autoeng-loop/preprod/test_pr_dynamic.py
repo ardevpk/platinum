@@ -555,9 +555,6 @@ class RelevantSpread(unittest.TestCase):
         self.assertNotIn("volume.d0", got)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class GateStagingRuns(unittest.TestCase):
     """preprod-gate.sh stages the release's giga tree with its own copy of stage_giga's code. 2026-11-13: only
@@ -650,3 +647,109 @@ class StageGigaWebInputs(unittest.TestCase):
         for w in ("verify/giga", "apps/web", "docs", "skills/platinum", "ptxp/docs", "ptxp/prompts", "reports/experience"):
             self.assertIn(w, paths)
         self.assertIn("for d in apps docs skills ptxp reports; do", scripts[0])
+
+
+class RelevantRoundsAtOnce(unittest.TestCase):
+    """The 'tested your change' rounds run at the same time (2026-11-13 #3329: three rounds one after the other
+    took 9.5 of 32 lane minutes, each round as long as compat.daytona_ts_sdk). These run the generated block
+    against a fake giga that logs when each check starts and ends."""
+
+    FAKE = r'''
+import json, os, sys, threading, time
+SLOW = {"compat.slow": 0.6}
+SERIAL = {"isolation.alone"}
+ROWS = ["compat.slow correctness compat heavy", "compat.a correctness compat light", "compat.b correctness compat light",
+        "isolation.alone correctness compat light"]
+
+class C:
+    def __init__(self, i): self.id, self.serial = i, i in SERIAL
+
+def load_checks():
+    if os.environ.get("FAKE_NO_SERIAL_INFO"):
+        raise ImportError("an older giga")
+    return {r.split()[0]: C(r.split()[0]) for r in ROWS}
+
+def ev(what, check):
+    with open(os.environ["FAKE_EVENTS"], "a") as f:
+        f.write(f"{time.time():.4f} {what} {check}\n")
+
+def run_one(c, out, label, lock):
+    ev("start", c); time.sleep(SLOW.get(c, 0.25)); ev("end", c)
+    with lock, open(out, "a") as f:
+        f.write(json.dumps({"check": c, "status": "pass", "label": label}) + "\n")
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if a[0] == "list":
+        print("\n".join(ROWS)); sys.exit(0)
+    opt = {a[i]: a[i + 1] for i in range(1, len(a) - 1) if a[i].startswith("--")}
+    checks = opt["--check"].split(","); par = int(opt["--parallel"]); lock = threading.Lock()
+    with open(opt["--out"], "a") as f:
+        f.write(json.dumps({"header": True}) + "\n")
+    par_checks = [c for c in checks if c not in SERIAL]
+    for i in range(0, len(par_checks), par):
+        ts = [threading.Thread(target=run_one, args=(c, opt["--out"], opt["--label"], lock)) for c in par_checks[i:i + par]]
+        [t.start() for t in ts]; [t.join() for t in ts]
+    for c in checks:
+        if c in SERIAL:
+            run_one(c, opt["--out"], opt["--label"], lock)
+    print(f"\n{opt['--label']} run fake ({len(checks)} sandboxes): {len(checks)} pass, 0 fail, 0 error, 0 skip")
+'''
+
+    def _run(self, env_extra=None):
+        import subprocess, tempfile, time, json
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, "giga.py"), "w") as f:
+            f.write(self.FAKE)
+        script = prd.steps_script(d, ["compat.named"], d, relevant=[("compat", ["compat"])])
+        block = script[script.index("REL=$("):]
+        env = dict(os.environ, FAKE_EVENTS=os.path.join(d, "events"), **(env_extra or {}))
+        t0 = time.time()
+        r = subprocess.run(["bash", "-c", f"set -u; cd {d}\n{block}"], capture_output=True, text=True, env=env)
+        wall = time.time() - t0
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = [json.loads(l) for l in open(os.path.join(d, "relevant.jsonl")) if l.strip()]
+        rows = [x for x in rows if x.get("check")]
+        events = [l.split() for l in open(os.path.join(d, "events"))]
+        log = open(os.path.join(d, "relevant.log")).read()
+        return rows, events, log, wall, r.stdout
+
+    @staticmethod
+    def _overlaps(events):
+        """({check: most checks running at once while it ran, itself included}, [(check, start, end)])."""
+        worst, intervals, open_ = {}, [], {}
+        for t, what, c in sorted(events, key=lambda e: float(e[0])):
+            if what == "start":
+                open_.setdefault(c, []).append(float(t))
+            else:
+                intervals.append((c, open_[c].pop(0), float(t)))
+        for c, s, e in intervals:
+            worst[c] = max(worst.get(c, 0), sum(1 for _, s2, e2 in intervals if s2 < e and e2 > s))
+        return worst, intervals
+
+    def test_rounds_overlap_every_check_runs_three_times_and_the_serial_check_runs_alone(self):
+        rows, events, log, wall, out = self._run()
+        counts = {}
+        for x in rows:
+            counts[x["check"]] = counts.get(x["check"], 0) + 1
+        self.assertEqual(counts, {"compat.slow": 3, "compat.a": 3, "compat.b": 3, "isolation.alone": 3})
+        worst, intervals = self._overlaps(events)
+        slow = sorted(s for c, s, _ in intervals if c == "compat.slow")
+        self.assertLess(slow[-1] - slow[0], 0.5, "the three rounds' slow check did not start together")
+        self.assertEqual(worst["isolation.alone"], 1, "a serial check ran beside another check")
+        self.assertLess(wall, 3 * 0.6 + 3 * 0.25, f"no faster than one round after the other ({wall:.2f} s)")
+        labels = [l.split()[0] for l in log.splitlines() if " run fake " in l]
+        self.assertEqual(labels[:3], ["pr-relevant-1", "pr-relevant-2", "pr-relevant-3"])   # joined in round order
+        self.assertIn("3 rounds at once, 2 wide each: compat.slow,compat.a,compat.b", out)
+
+    def test_an_older_giga_that_cannot_name_its_serial_checks_keeps_the_rounds_one_after_the_other(self):
+        rows, events, log, wall, out = self._run({"FAKE_NO_SERIAL_INFO": "1"})
+        self.assertEqual(len(rows), 12)
+        self.assertNotIn("rounds at once", out)
+        _, intervals = self._overlaps(events)
+        slow = sorted((s, e) for c, s, e in intervals if c == "compat.slow")
+        self.assertTrue(all(slow[i + 1][0] >= slow[i][1] for i in range(2)), "rounds overlapped without serial info")
+
+
+if __name__ == "__main__":
+    unittest.main()

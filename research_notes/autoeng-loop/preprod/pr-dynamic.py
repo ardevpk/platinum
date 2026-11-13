@@ -304,6 +304,7 @@ RELEVANT_WORDS = {
 RELEVANT_MAX_CATEGORIES = 3
 RELEVANT_MAX_CHECKS = 12
 RELEVANT_REPEATS = 3
+RELEVANT_ROUND_PARALLEL = 2      # per round; the rounds run at once, so the lane sees up to 6 checks
 
 
 RELEVANT_MIN_SCORE = 2
@@ -536,9 +537,32 @@ def steps_script(gdir, checks, outdir, perf=None, full=None, guard=None, relevan
                   "&& !index(skip, \",\" $1 \",\") && n[$3]++ < per' "
                   f"| awk '{{print $1}}' | head -{RELEVANT_MAX_CHECKS} | paste -sd, -)",
                   f"echo \"[$(date -u +%T)] tested your change: categories {cats}: ${{REL:-none}} x{RELEVANT_REPEATS}\"",
-                  f'if [ -n "$REL" ]; then for i in $(seq {RELEVANT_REPEATS}); do timeout 300 python3 -I giga.py run '
-                  f'--target lane --check "$REL" --parallel 4 --out {outdir}/relevant.jsonl --label pr-relevant-$i '
-                  f'>> {outdir}/relevant.log 2>&1 || true; done; fi']
+                  # The repeats run AT ONCE, each round 2 wide: a round's wall is its slowest check, so one after the
+                  # other cost RELEVANT_REPEATS x that. 2026-11-13 #3329: compat.daytona_ts_sdk (~190 s) made the
+                  # three rounds 9.5 min of a 32 min lane run; at once they take one round's time. Each round is its
+                  # own giga run (own run id, so its own resource names), into its own files, joined in round order.
+                  # A check marked serial (it must have the lane alone) keeps the old rounds, one after the other,
+                  # after the rest; when the PR's giga cannot say which those are, every check does.
+                  'if [ -n "$REL" ]; then',
+                  "  SEROK=$(python3 -I -c 'import sys; sys.path.insert(0, \".\"); import giga; "
+                  "print(\"ok:\" + \",\".join(c.id for c in giga.load_checks().values() if getattr(c, \"serial\", False)))' "
+                  "2>/dev/null | grep '^ok:' | tail -1)",
+                  '  SER=",${SEROK#ok:},"',
+                  "  PAR=$(echo \"$REL\" | tr , '\\n' | awk -v s=\"$SER\" '!index(s, \",\" $0 \",\")' | paste -sd, -)",
+                  "  SRL=$(echo \"$REL\" | tr , '\\n' | awk -v s=\"$SER\" 'index(s, \",\" $0 \",\")' | paste -sd, -)",
+                  '  [ -n "$SEROK" ] || { PAR=""; SRL="$REL"; }',
+                  '  RP=""',
+                  f'  if [ -n "$PAR" ]; then echo "[$(date -u +%T)] {RELEVANT_REPEATS} rounds at once, '
+                  f'{RELEVANT_ROUND_PARALLEL} wide each: $PAR"; for i in $(seq {RELEVANT_REPEATS}); do '
+                  f'timeout 600 python3 -I giga.py run --target lane --check "$PAR" --parallel {RELEVANT_ROUND_PARALLEL} '
+                  f'--out {outdir}/relevant-$i.jsonl --label pr-relevant-$i > {outdir}/relevant-$i.log 2>&1 & '
+                  'RP="$RP $!"; done; wait $RP; '
+                  f'for i in $(seq {RELEVANT_REPEATS}); do cat {outdir}/relevant-$i.jsonl >> {outdir}/relevant.jsonl 2>/dev/null; '
+                  f'cat {outdir}/relevant-$i.log >> {outdir}/relevant.log 2>/dev/null; done; fi',
+                  f'  if [ -n "$SRL" ]; then for i in $(seq {RELEVANT_REPEATS}); do timeout 300 python3 -I giga.py run '
+                  f'--target lane --check "$SRL" --parallel 4 --out {outdir}/relevant.jsonl --label pr-relevant-$i '
+                  f'>> {outdir}/relevant.log 2>&1 || true; done; fi',
+                  'fi']
     return "\n".join(lines) + "\n"
 
 
