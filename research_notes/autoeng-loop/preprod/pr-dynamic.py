@@ -466,6 +466,18 @@ def changed_checks(diff_text, sources):
     return (direct + via)[:CHANGED_MAX_CHECKS]
 
 
+# Named checks that need an org feature every prod org has OFF run as lane org B (target lane-ns), which has it ON.
+# The main lane org keeps prod's settings, so the full suite and each feature's flag-off checks still test prod's path.
+#   node_share: org B has volNodeShare. 2026-11-13: #3304, #3309 and #3316 skipped "node share is off for this org".
+#   errors.capacity_refusal_names_resource: org B has gpuEnabled (0 of 187 prod orgs do) and the lane has no GPU, so a
+#     1-GPU create reaches placement and its capacity refusal. #3255 skipped "this org has no GPU access" (403).
+FEATURE_ORG_CHECKS = ("node_share", "errors.capacity_refusal_names_resource")
+
+
+def feature_org_check(check):
+    return any(k in check for k in FEATURE_ORG_CHECKS)
+
+
 def steps_script(gdir, checks, outdir, perf=None, full=None, guard=None, relevant=None):
     """The steps lane-roll.sh runs inside its own lane hold, as giga-pr (RUN_AS): the named checks, at
     prod's DB round trip. Nothing here is root's: the lane CP key is giga-pr's lane-only copy.
@@ -488,10 +500,7 @@ def steps_script(gdir, checks, outdir, perf=None, full=None, guard=None, relevan
                      f"2> {outdir}/perf.log) || echo \"lane-perf failed (informational)\"")
     lines.append(f"cd {gdir}")
     for c in checks:
-        # Node-share checks run as lane org B, which has volNodeShare on; the main lane org keeps it off like every prod
-        # org, so main's flag-off check (named_keyed_node_flag_off) and the full suite still test prod's real path.
-        # 2026-11-13: #3304, #3309 and #3316 named node_share checks that skipped "node share is off for this org".
-        tgt = "$NS" if "node_share" in c else "lane"
+        tgt = "$NS" if feature_org_check(c) else "lane"
         if tgt == "$NS":
             lines.append('NS=lane; grep -q \'"lane-ns"\' targets.json && NS=lane-ns')
         lines.append(f"echo \"[$(date -u +%T)] dynamic test {c} (as $(id -un), target {tgt})\"")

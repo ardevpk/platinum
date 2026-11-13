@@ -517,6 +517,16 @@ class NodeShareTarget(unittest.TestCase):
             open(os.path.join(d, "targets.json"), "w").write('{"lane": {}, "lane-ns": {}}')
             self.assertEqual(run(), "lane-ns")
 
+    def test_the_gpu_capacity_refusal_runs_as_the_gpu_org(self):
+        # #3255: on the main lane org (no GPU access, like all 187 prod orgs) the 1-GPU create stops at 403
+        script = prd.steps_script("/g", ["errors.capacity_refusal_names_resource", "errors.query_injection_no_500"], "/out")
+        lines = script.splitlines()
+        gpu = next(l for l in lines if "capacity_refusal_names_resource" in l and "giga.py run" in l)
+        other = next(l for l in lines if "query_injection_no_500" in l and "giga.py run" in l)
+        self.assertIn("--target $NS", gpu)
+        self.assertIn("--target lane ", other)
+        self.assertFalse(prd.feature_org_check("account.capacity_predicts_placement"))
+
 
 class GateStagesTheWeb(unittest.TestCase):
     def test_the_release_gate_stages_the_same_web_inputs_as_pr_runs(self):
