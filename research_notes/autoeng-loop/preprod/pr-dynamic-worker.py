@@ -821,7 +821,8 @@ def run_one(pr, sha, mode=""):
             desc = with_your_change(desc, rel)
         write_result(pr, sha, state, desc, checks=rows, named=checks, roll=verdict_line[:240], proof=proof_s,
                      runner="bench", rundir=outdir, baseline=(ref or "")[:40], lifecycle=lifecycle, mode=mode or "feature", tested=tested,
-                     suite="full" if run_full else "light", full=full, relevant=rel)
+                     suite="full" if run_full else "light", full=full, relevant=rel,
+                     edited=edited)
         log(f"#{pr} {sha[:9]}: {state}: {desc}")
     finally:
         tidy(outdir, bundle)
