@@ -466,6 +466,28 @@ class HeavyLongestFirst(unittest.TestCase):
             self.assertEqual(run(), f"[--longest-first {ref}]")
 
 
+class GateLongestFirst(unittest.TestCase):
+    def test_the_release_gate_heavy_tier_asks_for_longest_first_only_when_giga_knows_it(self):
+        import subprocess, tempfile
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "preprod-gate.sh")).read()
+        lines = src.splitlines()
+        i = next(n for n, l in enumerate(lines) if l.strip().startswith('LF=""; REFJ='))
+        heavy = next(l for l in lines[i:] if "--cost heavy" in l)
+        self.assertIn("\\$LF", heavy)                                    # escaped: resolved on the bench at run time
+        with tempfile.TemporaryDirectory() as d:
+            ref_dir = os.path.join(d, "preprod", "r1"); os.makedirs(ref_dir)
+            open(os.path.join(d, "preprod", "REFERENCE"), "w").write("r1\n")
+            # the two lines as the generated steps.sh holds them (unescaped), against a temp preprod root
+            body = "\n".join(l.strip() for l in lines[i:i + 2]).replace("\\$", "$").replace("/var/lib/giga/preprod", os.path.join(d, "preprod"))
+            run = lambda: subprocess.run(["bash", "-c", f"cd {d} && {body}\necho \"[$LF]\""], capture_output=True, text=True).stdout.strip().splitlines()[-1]
+            open(os.path.join(d, "giga.py"), "w").write('r.add_argument("--longest-first")\n')
+            self.assertEqual(run(), "[]")                                   # no reference file yet
+            open(os.path.join(ref_dir, "giga-full.jsonl"), "w").write('{"check": "a", "wall_ms": 1}\n')
+            self.assertEqual(run(), f"[--longest-first {os.path.join(ref_dir, 'giga-full.jsonl')}]")
+            open(os.path.join(d, "giga.py"), "w").write("# old giga\n")
+            self.assertEqual(run(), "[]")
+
+
 class RelevantSpread(unittest.TestCase):
     """The 'tested your change' slots spread over the categories (#3300: 12 volume checks, no files check)."""
 

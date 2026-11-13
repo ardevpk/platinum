@@ -161,7 +161,11 @@ if [ "$SUITE" = full ]; then
   echo "[\$(date -u +%T)] giga correctness: heavy (parallel 2), then destructive (serial)"
   rm -f $RUN/giga-full.jsonl $RUN/giga-full.log
   G="python3 giga.py run --target lane --only correctness --out $RUN/giga-full.jsonl --label preprod-full-$SHA12"
-  rc=0; \$G --cost heavy --parallel 2 --max-sandboxes 300 >> $RUN/giga-full.log 2>&1 || rc=\$?
+  # Longest first by the previous reference's wall times (giga #3326), once main's giga has the flag: 2-wide
+  # heavy 20.1 -> 18.8 min replayed on today's gates (the floor). Ordering only; the parallelism is unchanged.
+  LF=""; REFJ="/var/lib/giga/preprod/\$(cat /var/lib/giga/preprod/REFERENCE 2>/dev/null)/giga-full.jsonl"
+  if [ -s "\$REFJ" ] && grep -q -- "--longest-first" giga.py; then LF="--longest-first \$REFJ"; echo "  longest first by \$REFJ"; fi
+  rc=0; \$G --cost heavy --parallel 2 --max-sandboxes 300 \$LF >> $RUN/giga-full.log 2>&1 || rc=\$?
   rc2=0; \$G --cost destructive --parallel 1 --max-sandboxes 60 >> $RUN/giga-full.log 2>&1 || rc2=\$?
   [ "\$rc" != 0 ] || rc=\$rc2
   echo "\$rc" > $RUN/full_rc
