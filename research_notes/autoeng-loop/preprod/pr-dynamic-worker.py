@@ -256,13 +256,16 @@ def pr_diff(tested, head, files):
     """The PR's own changes as a unified diff (the merge's first parent to the merge; for a bare head, main's
     tip to the head), runtime files only: tests name every category and say nothing about what ships, and
     neither do LIGHT_ONLY paths (#3282, 2026-11-12: a PR report change was 'tested' as volume/startkind/exec
-    because evidence/pr_report.py prints those words)."""
+    because evidence/pr_report.py prints those words). Nor does the website: its checks are web.*, which run when
+    the PR names or edits them, and its words are not API code (2026-11-13 #3246 and #3329: CSS
+    'grid-template-columns' scored template, the mailed-card copy in apps/web/lib/cm-links.ts scored compat and
+    network for 'Daytona', 'E2B' and 'preview', and each web-only PR repeated 36 API checks, 9.5 min on #3329)."""
     base = None
     if tested != head:
         parents = re.findall(r"^parent ([0-9a-f]{40})$", git("cat-file", "commit", tested).stdout, re.M)
         base = parents[0] if len(parents) == 2 else None
     base = base or "refs/heads/main"
-    shipped = [f for f in (files or []) if not LIGHT_ONLY.match(f)
+    shipped = [f for f in (files or []) if not LIGHT_ONLY.match(f) and not f.startswith("apps/web/")
                and not re.search(r"(\.test\.[jt]sx?|_test\.go|(^|/)test_[^/]*\.py|\.int\.test\.ts)$", f)]
     if not shipped:
         return ""

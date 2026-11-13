@@ -269,9 +269,6 @@ class Baseline(unittest.TestCase):
             self.assertEqual(w.baseline_rows(["a.b"], root), ({}, None))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class QueueOrder(unittest.TestCase):
     """One lane, two queues: first come, first served, and a head that will never run leaves at once."""
@@ -816,6 +813,29 @@ class TestedYourChange(unittest.TestCase):
             w.git = saved
 
 
+    def test_the_website_is_not_an_api_area(self):
+        # #3329 (web-only): CSS grid-template-columns and the card copy's 'Daytona', 'E2B', 'preview' chose
+        # template, compat and network; 36 API check runs tested nothing the PR changed
+        web = ("--- a/apps/web/app/contact/contact.css\n+++ b/apps/web/app/contact/contact.css\n@@ -0,0 +1,2 @@\n"
+               "+.cm-grid { display: grid; grid-template-columns: 1fr 1fr; }\n+.cm-cell { grid-template-rows: auto; }\n"
+               "--- a/apps/web/lib/cm-links.ts\n+++ b/apps/web/lib/cm-links.ts\n@@ -1 +1,2 @@\n"
+               "+  headline: 'Daytona and E2B boxes, with a preview URL per port',\n+  line: 'egress you can audit',\n")
+        self.assertTrue(w.prd.relevant_categories(web), "the words alone must still score, or this test proves nothing")
+        calls = []
+        class R:
+            returncode, stdout = 0, "diff"
+        saved = w.git
+        w.git = lambda *a, **k: calls.append(a) or R()
+        try:
+            self.assertEqual(w.pr_diff("h" * 40, "h" * 40, ["apps/web/app/contact/contact.css", "apps/web/lib/cm-links.ts",
+                                                           "apps/web/test/cm-links.test.ts"]), "")
+            self.assertEqual(calls, [], "a web-only PR reads no diff")
+            w.pr_diff("h" * 40, "h" * 40, ["apps/web/lib/cm-links.ts", "apps/api/src/routes/templates.ts"])
+        finally:
+            w.git = saved
+        self.assertEqual(calls[-1][-1], "apps/api/src/routes/templates.ts")
+        self.assertNotIn("apps/web/lib/cm-links.ts", calls[-1])
+
 class FailedOnlyOnSkips(unittest.TestCase):
     OK = "PASS roll git:aaaaaaaaaaaa; giga: 167 pass, 0 fail, 0 error, 6 skip; ch_round: PASS"
 
@@ -959,3 +979,7 @@ class StageWebInputs(unittest.TestCase):
                 self.assertTrue(os.path.isfile(os.path.join(root, rel)), rel)
             self.assertFalse(os.path.exists(os.path.join(root, "apps/api")))   # only the web inputs
             self.assertFalse(os.path.exists(f"{root}.stage"))
+
+
+if __name__ == "__main__":
+    unittest.main()
