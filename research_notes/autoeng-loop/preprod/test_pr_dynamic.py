@@ -559,6 +559,58 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class GateStagingRuns(unittest.TestCase):
+    """preprod-gate.sh stages the release's giga tree with its own copy of stage_giga's code. 2026-11-13: only
+    stage_giga had the web inputs, so 639a6e22e's release gate failed Features ("web.cm_qr_link: skip, no
+    apps/web in this checkout") after the same check passed on the PR lane. These run the gate's real staging
+    block, with a local `bench`, against a throwaway repo."""
+
+    HERE = os.path.dirname(os.path.abspath(__file__))
+
+    def _stage(self, repo, root):
+        import subprocess
+        src = open(os.path.join(self.HERE, "preprod-gate.sh")).read()
+        start = src.index('  GIGA_PATHS="verify/giga verify/compat"')
+        end_mark = 'cp -p /opt/giga/targets.json \\$G/targets.json"\n'
+        end = src.index(end_mark, start) + len(end_mark)
+        block = src[start:end].replace("/opt/giga/targets.json", os.path.join(repo, "targets.json"))
+        script = (f'set -e; REPO={repo}; GIGA_TREE=HEAD; GIGA_ROOT={root}; GIGA_DIR={root}/verify/giga\n'
+                  'bench() { bash -c "$1"; }\n' + block)
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def _repo(self, tmp):
+        import subprocess
+        repo = os.path.join(tmp, "repo")
+        for f in ("verify/giga/giga.py", "verify/compat/c.txt", "apps/web/package.json", "docs/a.md",
+                  "ptxp/install.sh", "targets.json"):
+            os.makedirs(os.path.dirname(os.path.join(repo, f)), exist_ok=True)
+            open(os.path.join(repo, f), "w").write("{}\n")
+        g = ["git", "-C", repo, "-c", "user.email=t@t", "-c", "user.name=t"]
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        subprocess.run(g + ["add", "-A"], check=True)
+        subprocess.run(g + ["commit", "-qm", "t"], check=True)
+        return repo
+
+    def test_web_inputs_land_in_the_gate_tree(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, root = self._repo(tmp), os.path.join(tmp, "tree", "abc123")
+            self._stage(repo, root)
+            for p in ("verify/giga/giga.py", "verify/giga/compat/c.txt", "apps/web/package.json", "docs/a.md", "ptxp/install.sh"):
+                self.assertTrue(os.path.exists(os.path.join(root, p)), p)
+
+    def test_a_tree_staged_without_the_web_app_is_rebuilt(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, root = self._repo(tmp), os.path.join(tmp, "tree", "abc123")
+            os.makedirs(os.path.join(root, "verify", "giga"))
+            open(os.path.join(root, "verify", "giga", "giga.py"), "w").write("old\n")   # what the old stager left
+            self._stage(repo, root)
+            self.assertTrue(os.path.exists(os.path.join(root, "apps/web/package.json")))
+            self.assertEqual(open(os.path.join(root, "verify/giga/giga.py")).read(), "{}\n")
+
+
 class StageGigaWebInputs(unittest.TestCase):
     """A web check (web.cm_qr_link) builds the commit's own web app on the lane: the staged tree carries
     apps/web and what its build reads from the repo root, next to verify/giga."""
