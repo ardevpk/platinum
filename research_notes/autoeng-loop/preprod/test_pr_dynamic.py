@@ -432,6 +432,20 @@ class EditedCheckMaySkip(unittest.TestCase):
         self.assertFalse(prd.summarize(PASS_ROLL, {CHECK: {"status": "fail"}}, [CHECK], SHA, 0, may_skip=[CHECK])[0])
 
 
+class ManyNamedChecks(unittest.TestCase):
+    def test_six_named_checks_fit_one_status_line(self):
+        cs = [f"files.deep.check_number_{i}" for i in range(6)]
+        rows = {c: {"status": "pass", "metrics": {"some_long_metric_name": 123}} for c in cs}
+        ok, desc, _, _ = prd.summarize(PASS_ROLL, rows, cs, SHA, 0)
+        self.assertTrue(ok)
+        self.assertIn("named 6/6 PASS (check_number_0 +5)", desc)
+        self.assertLess(len(desc), 100)
+        rows[cs[3]] = {"status": "fail"}
+        ok, desc, _, _ = prd.summarize(PASS_ROLL, rows, cs, SHA, 0)
+        self.assertFalse(ok)
+        self.assertIn("named 5/6 PASS (check_number_3 FAIL)", desc)
+
+
 class RelevantSpread(unittest.TestCase):
     """The 'tested your change' slots spread over the categories (#3300: 12 volume checks, no files check)."""
 

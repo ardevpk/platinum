@@ -643,7 +643,17 @@ def summarize(text, rows, checks, sha, rc, may_skip=()):
                    or (c in may_skip and (rows.get(c) or {}).get("status") == "skip") for c in checks)
     ok = roll_ok and proof_ok and named_ok
     parts = []
-    for c in checks:
+    if len(checks) > 2:
+        # Many named checks (a PR that edits several giga checks): one count, the ones that did not pass named.
+        # #3300 (2026-11-13), six checks with metrics: the line hit GitHub's 139 characters after the second and
+        # lost the heavy/destructive count and the lane sha.
+        st_of = {c: (rows.get(c) or {}).get("status") or "not run" for c in checks}
+        bad = [c for c in checks if st_of[c] != "pass" and not (c in may_skip and st_of[c] == "skip")]
+        good = len(checks) - len(bad)
+        parts.append(f"named {good}/{len(checks)} PASS" + (" (" + ", ".join(
+            f"{c.rsplit('.', 1)[-1]} {st_of[c].upper()}" for c in bad[:2]) + (f" +{len(bad) - 2}" if len(bad) > 2 else "") + ")"
+            if bad else f" ({checks[0].rsplit('.', 1)[-1]} +{len(checks) - 1})"))
+    for c in (checks if len(checks) <= 2 else []):
         st = (rows.get(c) or {}).get("status") or "not run"
         m = measured(rows.get(c) or {})
         parts.append(f"{c.rsplit('.', 1)[-1]} {st.upper()}" + (f" ({m})" if m and st == "pass" else ""))
