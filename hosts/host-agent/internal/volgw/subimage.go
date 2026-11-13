@@ -639,7 +639,10 @@ type MkEmptyResult struct {
 // mke2fs runs on a local sparse file the host made itself, so no guest data
 // is involved; the file index is then read back through pt-volfs.
 func (g *Gateway) MkEmpty(ctx context.Context, sizeGiB int) (*MkEmptyResult, error) {
-	if sizeGiB <= 0 || sizeGiB > 16384 {
+	// 128 TiB: mke2fs keeps the inode count under 2^32 past 64 TiB (by
+	// raising the bytes per inode), and the host's ext4 geometry reader
+	// (vold ext4meta.go) takes up to 1M groups.
+	if sizeGiB <= 0 || sizeGiB > 128<<10 {
 		return nil, badRequest("bad size class")
 	}
 	st := g.cfg.Store

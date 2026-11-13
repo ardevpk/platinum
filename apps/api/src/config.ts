@@ -2400,8 +2400,15 @@ export const VOL_TIER_DEFAULTS: Record<string, VolDefaults> = {
   // what an org can actually consume is bounded by stored bytes and mounts.
   ultra:      { volMaxCount: 0,  volMaxGiB: 100, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 51200 },
 };
-/** The size classes an empty image exists for. volMaxGiB always resolves to one of them. */
-export const VOL_SIZE_CLASSES_GIB = [10, 50, 100] as const;
+/**
+ * The size classes an empty image exists for. volMaxGiB always resolves to one
+ * of them. The tiers stop at 100; the larger classes are for org overrides,
+ * and their empty images are built on their first create, not ahead
+ * (VOL_EAGER_EMPTY_MAX_GIB): a 40 TiB one is 21 GB of ext4 metadata to upload.
+ */
+export const VOL_SIZE_CLASSES_GIB = [10, 50, 100, 1024, 16384, 40960] as const;
+/** The largest size class every store gets its empty image for ahead of a create. */
+export const VOL_EAGER_EMPTY_MAX_GIB = 100;
 /** Volume limit fields an org override may carry. */
 export const VOL_LIMIT_FIELDS = ['volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB'] as const;
 

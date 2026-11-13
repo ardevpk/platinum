@@ -30,10 +30,10 @@ const (
 	ext4MaxMetaBlocks   = 1 << 16 // 64 GiB of metadata blocks: never in practice
 	// The image is written by the guest, so the geometry is untrusted: a
 	// filesystem with more groups or a larger descriptor table than these
-	// (16 TiB of 4 KiB blocks has 131072 groups, 8 MiB of descriptors) is
-	// refused rather than allocated for.
-	ext4MaxGroups = 1 << 18
-	ext4MaxGDT    = 16 << 20
+	// (128 TiB of 4 KiB blocks has 1M groups, 64 MiB of descriptors: the
+	// largest image mkempty makes) is refused rather than allocated for.
+	ext4MaxGroups = 1 << 20
+	ext4MaxGDT    = 64 << 20
 	// ext4MinPerGroup is the fewest blocks per group mke2fs makes.
 	ext4MinPerGroup = 256
 	// The directory scan reads at most this many extent tree nodes per

@@ -24,7 +24,7 @@ import { db, sql as rawSql } from '../db/client';
 import * as dbClient from '../db/client';
 import { SWEEP_DB_MAX } from '../db/poolSize';
 import { appConfig, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeRetentionMarks, volumeSubimages, volumeTags, hostCommands, regionState } from '../db/schema';
-import { cfgBool, cfgNumber, K, platformSweepMode, VOL_SIZE_CLASSES_GIB, volRpoLimits } from '../config';
+import { cfgBool, cfgNumber, K, platformSweepMode, VOL_EAGER_EMPTY_MAX_GIB, VOL_SIZE_CLASSES_GIB, volRpoLimits } from '../config';
 import { volS3, commitDir, commitTrashKey, commitTrashRoot, objKey, platformObjKey, platformTrashKey, trashKey, orgPrefix, PLATFORM_ORG, getObject, getObjectRange, putObject, listObjects, statObject, copyObject, deleteObject, objectBytesLost, withS3Retry, type ListedObject, type ObjKind, type VolS3 } from './s3';
 import { captureMessage } from '../observability';
 import { isInfrastructureDbError } from '../dbErrors';
@@ -1991,6 +1991,7 @@ async function bootstrapEmptyImages(): Promise<void> {
   `) as any[];
   for (const r of fps) {
     for (const size of VOL_SIZE_CLASSES_GIB) {
+      if (size > VOL_EAGER_EMPTY_MAX_GIB) continue; // built on its first create
       if (!(await emptyImage(r.fp, size))) await ensureEmptyImage(r.fp, size, r.id);
     }
   }
