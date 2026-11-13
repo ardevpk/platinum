@@ -543,7 +543,14 @@ def steps_script(gdir, checks, outdir, perf=None, full=None, guard=None, relevan
                   # own giga run (own run id, so its own resource names), into its own files, joined in round order.
                   # A check marked serial (it must have the lane alone) keeps the old rounds, one after the other,
                   # after the rest; when the PR's giga cannot say which those are, every check does.
+                  # Each round also gets its own GIGA_SDK_DIR: the compat checks write their script into it and run
+                  # it (daytona_ts_sdk copies daytona_ts.mjs, own_clients_core_flow writes giga_own_ts.mjs), so three
+                  # copies of one check at once would truncate the file another round's bun is reading. The shared
+                  # packages (node_modules, the py venv, the lockfile) are symlinked; only the *.mjs are copied.
                   'if [ -n "$REL" ]; then',
+                  f'  sdk_round() {{ local d={outdir}/sdk-$1 e; mkdir -p "$d"; for e in "${{GIGA_SDK_DIR:-/opt/giga-sdk}}"/* '
+                  '"${GIGA_SDK_DIR:-/opt/giga-sdk}"/.[!.]*; do [ -e "$e" ] || continue; case "${e##*/}" in '
+                  '*.mjs) cp -p "$e" "$d/" ;; *) ln -sfn "$e" "$d/" ;; esac; done; echo "$d"; }',
                   "  SEROK=$(python3 -I -c 'import sys; sys.path.insert(0, \".\"); import giga; "
                   "print(\"ok:\" + \",\".join(c.id for c in giga.load_checks().values() if getattr(c, \"serial\", False)))' "
                   "2>/dev/null | grep '^ok:' | tail -1)",
@@ -554,7 +561,8 @@ def steps_script(gdir, checks, outdir, perf=None, full=None, guard=None, relevan
                   '  RP=""',
                   f'  if [ -n "$PAR" ]; then echo "[$(date -u +%T)] {RELEVANT_REPEATS} rounds at once, '
                   f'{RELEVANT_ROUND_PARALLEL} wide each: $PAR"; for i in $(seq {RELEVANT_REPEATS}); do '
-                  f'timeout 600 python3 -I giga.py run --target lane --check "$PAR" --parallel {RELEVANT_ROUND_PARALLEL} '
+                  f'GIGA_SDK_DIR=$(sdk_round $i) timeout 600 python3 -I giga.py run --target lane --check "$PAR" '
+                  f'--parallel {RELEVANT_ROUND_PARALLEL} '
                   f'--out {outdir}/relevant-$i.jsonl --label pr-relevant-$i > {outdir}/relevant-$i.log 2>&1 & '
                   'RP="$RP $!"; done; wait $RP; '
                   f'for i in $(seq {RELEVANT_REPEATS}); do cat {outdir}/relevant-$i.jsonl >> {outdir}/relevant.jsonl 2>/dev/null; '

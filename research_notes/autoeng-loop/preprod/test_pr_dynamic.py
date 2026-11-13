@@ -674,7 +674,14 @@ def ev(what, check):
         f.write(f"{time.time():.4f} {what} {check}\n")
 
 def run_one(c, out, label, lock):
-    ev("start", c); time.sleep(SLOW.get(c, 0.25)); ev("end", c)
+    ev("start", c)
+    if c == "compat.slow":   # like compat.daytona_ts_sdk: its script goes into GIGA_SDK_DIR, then runs
+        sdk = os.environ.get("GIGA_SDK_DIR", "-")
+        with open(os.path.join(sdk, "daytona_ts.mjs"), "w") as f:
+            f.write(label)
+        with open(os.environ["FAKE_EVENTS"] + ".sdk", "a") as f:
+            f.write(sdk + "\n")
+    time.sleep(SLOW.get(c, 0.25)); ev("end", c)
     with lock, open(out, "a") as f:
         f.write(json.dumps({"check": c, "status": "pass", "label": label}) + "\n")
 
@@ -703,7 +710,12 @@ if __name__ == "__main__":
             f.write(self.FAKE)
         script = prd.steps_script(d, ["compat.named"], d, relevant=[("compat", ["compat"])])
         block = script[script.index("REL=$("):]
-        env = dict(os.environ, FAKE_EVENTS=os.path.join(d, "events"), **(env_extra or {}))
+        sdk = os.path.join(d, "sdk")
+        os.makedirs(os.path.join(sdk, "node_modules", "@daytona", "sdk"))
+        with open(os.path.join(sdk, "daytona_ts.mjs"), "w") as f:
+            f.write("shared")
+        self.sdk = sdk
+        env = dict(os.environ, FAKE_EVENTS=os.path.join(d, "events"), GIGA_SDK_DIR=sdk, **(env_extra or {}))
         t0 = time.time()
         r = subprocess.run(["bash", "-c", f"set -u; cd {d}\n{block}"], capture_output=True, text=True, env=env)
         wall = time.time() - t0
@@ -712,6 +724,8 @@ if __name__ == "__main__":
         rows = [x for x in rows if x.get("check")]
         events = [l.split() for l in open(os.path.join(d, "events"))]
         log = open(os.path.join(d, "relevant.log")).read()
+        self.sdks = open(os.path.join(d, "events.sdk")).read().split()
+        self.outdir = d
         return rows, events, log, wall, r.stdout
 
     @staticmethod
@@ -741,6 +755,19 @@ if __name__ == "__main__":
         labels = [l.split()[0] for l in log.splitlines() if " run fake " in l]
         self.assertEqual(labels[:3], ["pr-relevant-1", "pr-relevant-2", "pr-relevant-3"])   # joined in round order
         self.assertIn("3 rounds at once, 2 wide each: compat.slow,compat.a,compat.b", out)
+
+    def test_each_round_writes_its_scripts_into_its_own_sdk_dir(self):
+        # compat.daytona_ts_sdk copies daytona_ts.mjs into GIGA_SDK_DIR and runs it: three rounds sharing one dir
+        # would truncate the script another round's bun is reading
+        self._run()
+        self.assertEqual(len(self.sdks), 3)
+        self.assertEqual(len(set(self.sdks)), 3, f"rounds shared an SDK dir: {self.sdks}")
+        for sdk in self.sdks:
+            self.assertTrue(sdk.startswith(self.outdir + "/sdk-"), sdk)
+            self.assertTrue(os.path.islink(os.path.join(sdk, "node_modules")))           # packages are shared
+            self.assertEqual(os.path.realpath(os.path.join(sdk, "node_modules")), os.path.realpath(self.sdk + "/node_modules"))
+            self.assertFalse(os.path.islink(os.path.join(sdk, "daytona_ts.mjs")))        # scripts are its own
+        self.assertEqual(open(os.path.join(self.sdk, "daytona_ts.mjs")).read(), "shared")  # the shared copy untouched
 
     def test_an_older_giga_that_cannot_name_its_serial_checks_keeps_the_rounds_one_after_the_other(self):
         rows, events, log, wall, out = self._run({"FAKE_NO_SERIAL_INFO": "1"})
