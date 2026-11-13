@@ -548,6 +548,10 @@ echo "PASS roll $CP_WANT" > "$D/status"
 if [ "$PROOF" = 1 ]; then
   log "proof: giga correctness (light, --parallel ${PT_PROOF_PARALLEL:-2}) from $GIGA"
   gr=0
+  # One proof, one file: giga --out appends, and a re-roll of the same commit (a re-gate) otherwise reads the
+  # previous run's results beside its own. 2026-11-13 the re-gate of 639a6e22e carried the first gate's
+  # web.cm_qr_link "skip" next to its own "pass"; a run cut short would have shown old results as current.
+  rm -f "$GOUT/lane-roll-$SHA12.jsonl"
   # PT_PROOF_PARALLEL: the PR worker runs the light proof 4 wide (3.2 → ~1.6 min of a ~9 min PR run; the lane
   # hosts are 32 cores / 250 GB); the release gate keeps 2.
   ( cd "$GIGA" && python3 giga.py run --target lane --only correctness --cost light --parallel "${PT_PROOF_PARALLEL:-2}" \

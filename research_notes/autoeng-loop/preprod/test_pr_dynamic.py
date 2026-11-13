@@ -611,6 +611,22 @@ class GateStagingRuns(unittest.TestCase):
             self.assertEqual(open(os.path.join(root, "verify/giga/giga.py")).read(), "{}\n")
 
 
+class RollProofStartsClean(unittest.TestCase):
+    """giga --out appends. The release gate copies /var/lib/giga/lane-roll-<sha12>.jsonl as its giga.jsonl, so
+    lane-roll.sh must clear that file before each proof run, or a re-gate of the same commit reads the previous
+    run's results as its own (2026-11-13: 639a6e22e's re-gate carried the first gate's web.cm_qr_link skip)."""
+
+    def test_the_proof_file_is_removed_before_giga_writes_it(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lane-roll.sh")).read()
+        out = '--out "$GOUT/lane-roll-$SHA12.jsonl"'
+        rm = 'rm -f "$GOUT/lane-roll-$SHA12.jsonl"'
+        self.assertIn(out, src)
+        self.assertIn(rm, src, "lane-roll.sh no longer clears the proof file before the run")
+        self.assertLess(src.index(rm), src.index(out))
+        # nothing between the clear and the run may write the file
+        self.assertNotIn("lane-roll-$SHA12.jsonl", src[src.index(rm) + len(rm):src.index(out)])
+
+
 class StageGigaWebInputs(unittest.TestCase):
     """A web check (web.cm_qr_link) builds the commit's own web app on the lane: the staged tree carries
     apps/web and what its build reads from the repo root, next to verify/giga."""
