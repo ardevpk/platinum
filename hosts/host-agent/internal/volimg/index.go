@@ -136,8 +136,13 @@ func (c *countLRU[V]) put(k string, v V) {
 	}
 }
 
+// rootCacheKiB bounds the decoded index roots kept, by size: a root grows
+// with the file count (~110 bytes a 256 KiB page, ~7 MB at 100M files), so
+// a bound by count held anything from a few MB to several GB.
+const rootCacheKiB = 256 << 10
+
 var (
-	rootCache    = newCountLRU[*Index](512)
+	rootCache    = newWeightedLRU[*Index](rootCacheKiB, func(x *Index) int { return (2*len(x.Raw) + 1023) >> 10 })
 	pageCache    = newCountLRU[[]Entry](384)
 	inoPageCache = newCountLRU[[]InoRow](128)
 )
