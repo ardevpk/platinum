@@ -816,6 +816,25 @@ class TestedYourChange(unittest.TestCase):
             w.git = saved
 
 
+class FailedOnlyOnSkips(unittest.TestCase):
+    OK = "PASS roll git:aaaaaaaaaaaa; giga: 167 pass, 0 fail, 0 error, 6 skip; ch_round: PASS"
+
+    def test_a_named_skip_alone_is_not_re_submitted(self):
+        rows = {"web.cm_qr_link": {"status": "skip"}}
+        self.assertTrue(w.failed_only_on_skips(rows, ["web.cm_qr_link"], self.OK, None))
+        self.assertTrue(w.failed_only_on_skips({**rows, "a.b": {"status": "pass"}}, ["web.cm_qr_link", "a.b"], self.OK,
+                                               {"new": [], "known": ["x"]}))
+
+    def test_anything_else_still_gets_its_fresh_merge(self):
+        skip = {"web.cm_qr_link": {"status": "skip"}}
+        self.assertFalse(w.failed_only_on_skips({"a.b": {"status": "fail"}}, ["a.b"], self.OK, None))
+        self.assertFalse(w.failed_only_on_skips({**skip, "a.b": {"status": "fail"}}, ["web.cm_qr_link", "a.b"], self.OK, None))
+        self.assertFalse(w.failed_only_on_skips(skip, ["web.cm_qr_link"], self.OK.replace("0 fail", "1 fail"), None))
+        self.assertFalse(w.failed_only_on_skips(skip, ["web.cm_qr_link"], "FAIL proof git:aaaaaaaaaaaa; giga exit 1", None))
+        self.assertFalse(w.failed_only_on_skips(skip, ["web.cm_qr_link"], self.OK, {"new": ["volume.x"]}))
+        self.assertFalse(w.failed_only_on_skips({}, [], self.OK, None))        # no named check: a regress head's failure
+
+
 class FullSuite(unittest.TestCase):
     """Owner 2026-11-09: every PR runs the whole suite before merge; a PR with no runtime code stays light."""
 

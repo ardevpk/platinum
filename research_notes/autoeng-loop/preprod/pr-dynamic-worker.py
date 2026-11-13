@@ -190,6 +190,19 @@ def merge_main_parent(m):
     return parents[0] if len(parents) == 2 else None
 
 
+def failed_only_on_skips(rows, checks, verdict_line, full):
+    """True when a head failed only because named checks SKIPped: the roll passed, the light proof had no fail or
+    error, the heavy tier found nothing new, and every named check passed or skipped. A skip says this lane cannot
+    run the check, which main moving does not change, so a stale-merge re-submit spends another full run to skip
+    again: #3246 (2026-11-13) skipped web.cm_qr_link twice, 20 and 28 min, re-submitted after each."""
+    if "PASS roll" not in (verdict_line or "") or not re.search(r"giga: \d+ pass, 0 fail, 0 error", verdict_line):
+        return False
+    if full and full.get("new"):
+        return False
+    st = [(rows.get(c) or {}).get("status") for c in checks]
+    return bool(st) and "skip" in st and all(x in ("pass", "skip") for x in st)
+
+
 def stale_merge_note(state, tested, sha, base, main_now):
     """A failure on GitHub's merge of this head into an older main: what to say instead of blaming the head,
     with the result turned into an error, so the controller re-submits it (RESUBMIT_ERROR_MIN) and its read
@@ -804,7 +817,7 @@ def run_one(pr, sha, mode=""):
             else:
                 desc = desc.replace(" · lane ", f" · heavy+destructive {full['pass']}/{full['total'] - full['skip']} · lane ", 1)
         desc = failure_note(state, verdict_line, tested, text) or desc
-        if state == "failure" and tested != sha:
+        if state == "failure" and tested != sha and not failed_only_on_skips(rows, checks, verdict_line, full):
             # The merge GitHub computed may sit on an older main than main is now: a failure there can be one
             # main has since fixed. Main as it is at the end of the run, not as the run began.
             git("fetch", "-q", "--depth=1", "--filter=blob:none", "origin", "+refs/heads/main:refs/heads/main",
