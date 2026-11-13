@@ -353,6 +353,34 @@ cd /opt/platinum/apps/api
 "$BUN" install --frozen-lockfile --force >/dev/null </dev/null
 "$BUN" -e 'await import("better-auth"); await import("@better-auth/oauth-provider");' </dev/null
 echo "cp: dependencies installed from the frozen lockfile; auth runtime loads"
+# One lane database serves every tree. A migration an unmerged PR applied stays in its ledger, and drizzle
+# decides by the newest ledger timestamp: 2026-11-13 #3263's 0185_vol_sources (1794432453603) sat above
+# #3286's valid 0186 (1794429000000, after main's newest), and the migrate guard refused #3286 as "SILENTLY
+# SKIPPED". So the ledger rows of migrations this tree does not have are parked aside, and this tree's
+# parked rows come back. Matched by hash (sha256 of the .sql, the migrator's own key). A parked migration's
+# objects stay in the schema, so unparking it when its branch rolls again is exact and its non-idempotent
+# statements never re-run. Rails: the tree must yield 100+ hashes, and more than 10 rows to park refuses.
+python3 - drizzle/migrations > "$STAGE.hashes" <<'PY'
+import hashlib, json, os, sys
+d = sys.argv[1]
+for e in json.load(open(os.path.join(d, "meta", "_journal.json")))["entries"]:
+    print(hashlib.sha256(open(os.path.join(d, e["tag"] + ".sql"), "rb").read()).hexdigest())
+PY
+[ "$(grep -cE '^[0-9a-f]{64}$' "$STAGE.hashes")" -ge 100 ] || { echo "cp: ledger: this tree's migration hashes look wrong; not touching the ledger"; exit 1; }
+tree_sql() {
+  echo "CREATE TABLE IF NOT EXISTS drizzle.__lane_parked (hash text PRIMARY KEY, created_at bigint, parked_at timestamptz DEFAULT now());"
+  echo "CREATE TEMP TABLE lane_tree (hash text PRIMARY KEY) ON COMMIT DROP;"
+  sed "s/.*/INSERT INTO lane_tree VALUES ('&') ON CONFLICT DO NOTHING;/" "$STAGE.hashes"
+}
+foreign=$({ echo "BEGIN;"; tree_sql
+  echo "SELECT count(*) FROM drizzle.__drizzle_migrations m WHERE NOT EXISTS (SELECT 1 FROM lane_tree t WHERE t.hash = m.hash);"
+  echo "COMMIT;"; } | /root/lane-roll-q.sh)
+[ "$foreign" -le 10 ] || { echo "cp: ledger: $foreign rows are not in this tree; refusing to park more than 10"; exit 1; }
+{ echo "BEGIN;"; tree_sql
+  echo "INSERT INTO drizzle.__drizzle_migrations (hash, created_at) SELECT p.hash, p.created_at FROM drizzle.__lane_parked p JOIN lane_tree t USING (hash) WHERE NOT EXISTS (SELECT 1 FROM drizzle.__drizzle_migrations m WHERE m.hash = p.hash) RETURNING 'unparked ' || left(hash, 12) || ' @' || created_at;"
+  echo "DELETE FROM drizzle.__lane_parked p USING lane_tree t WHERE p.hash = t.hash;"
+  echo "WITH f AS (DELETE FROM drizzle.__drizzle_migrations m WHERE NOT EXISTS (SELECT 1 FROM lane_tree t WHERE t.hash = m.hash) RETURNING m.hash, m.created_at) INSERT INTO drizzle.__lane_parked (hash, created_at) SELECT hash, created_at FROM f ON CONFLICT (hash) DO UPDATE SET created_at = EXCLUDED.created_at, parked_at = now() RETURNING 'parked ' || left(hash, 12) || ' @' || created_at;"
+  echo "COMMIT;"; } | /root/lane-roll-q.sh | sed 's/^/cp: ledger /'
 n0=$(echo 'select count(*) from drizzle.__drizzle_migrations' | /root/lane-roll-q.sh)
 ( set -a; . "$ENVF"; set +a; PT_MIGRATE_LOCK_TIMEOUT=10s "$BUN" src/db/migrate.ts </dev/null ) 2>&1 | tail -5
 n1=$(echo 'select count(*) from drizzle.__drizzle_migrations' | /root/lane-roll-q.sh)

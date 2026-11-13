@@ -163,6 +163,33 @@ class LaneRollScripts(unittest.TestCase):
         r = subprocess.run(["bash", "-n"], input=body, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_every_quoted_heredoc_inside_lane_roll_parses(self):
+        # The CP block (install, ledger park/unpark, migrate) is a quoted heredoc too: bash -n never reads it.
+        import re, subprocess
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lane-roll.sh")).read()
+        for tag in ("CP",):
+            start = src.index(f"<<'{tag}'\n") + len(f"<<'{tag}'\n")
+            body = src[start:src.index(f"\n{tag}\n", start)]
+            r = subprocess.run(["bash", "-n"], input=body, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f"{tag}: {r.stderr}")
+            self.assertIn("drizzle.__lane_parked", body)
+
+    def test_the_ledger_hashes_are_the_migrators(self):
+        # drizzle records sha256 of each journal entry's .sql text; the park step must compute the same key.
+        import hashlib, subprocess
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lane-roll.sh")).read()
+        start = src.index("python3 - drizzle/migrations > \"$STAGE.hashes\" <<'PY'\n") 
+        start = src.index("\n", start) + 1
+        prog = src[start:src.index("\nPY\n", start)]
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "meta"))
+            sqls = {"0000_a": "CREATE TABLE a (x int);\n", "0001_b": "ALTER TABLE a ADD y int;--> statement-breakpoint\nSELECT 1;\n"}
+            for tag, body in sqls.items():
+                open(os.path.join(d, tag + ".sql"), "w").write(body)
+            json.dump({"entries": [{"tag": t, "when": i} for i, t in enumerate(sqls)]}, open(os.path.join(d, "meta", "_journal.json"), "w"))
+            r = subprocess.run(["python3", "-", d], input=prog, capture_output=True, text=True)
+        self.assertEqual(r.stdout.split(), [hashlib.sha256(b.encode()).hexdigest() for b in sqls.values()])
+
     def test_the_boot_env_reader_strips_quotes(self):
         import subprocess
         src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lane-roll.sh")).read()
