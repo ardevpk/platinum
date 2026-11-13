@@ -487,8 +487,14 @@ def steps_script(gdir, checks, outdir, perf=None, full=None, guard=None, relevan
                      f"2> {outdir}/perf.log) || echo \"lane-perf failed (informational)\"")
     lines.append(f"cd {gdir}")
     for c in checks:
-        lines.append(f"echo \"[$(date -u +%T)] dynamic test {c} (as $(id -un))\"")
-        lines.append(f"python3 -I giga.py run --target lane --check {shlex.quote(c)} "
+        # Node-share checks run as lane org B, which has volNodeShare on; the main lane org keeps it off like every prod
+        # org, so main's flag-off check (named_keyed_node_flag_off) and the full suite still test prod's real path.
+        # 2026-11-13: #3304, #3309 and #3316 named node_share checks that skipped "node share is off for this org".
+        tgt = "$NS" if "node_share" in c else "lane"
+        if tgt == "$NS":
+            lines.append('NS=lane; grep -q \'"lane-ns"\' targets.json && NS=lane-ns')
+        lines.append(f"echo \"[$(date -u +%T)] dynamic test {c} (as $(id -un), target {tgt})\"")
+        lines.append(f"python3 -I giga.py run --target {tgt} --check {shlex.quote(c)} "
                      f"--parallel 1 --out {outdir}/named.jsonl --label pr-dynamic >> {outdir}/named.log 2>&1 || true")
     lines.append(f"grep -E '^(PASS|FAIL|ERROR|SKIP) ' {outdir}/named.log | cut -c1-200")
     if full:

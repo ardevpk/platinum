@@ -500,6 +500,24 @@ class RollPassedButRunDidNotEnd(unittest.TestCase):
         self.assertNotIn("after the roll passed", desc)
 
 
+class NodeShareTarget(unittest.TestCase):
+    def test_node_share_checks_run_as_the_org_that_has_it_and_nothing_else_does(self):
+        import subprocess, tempfile
+        script = prd.steps_script("/g", ["volume.node_share.grants_follow_attach_detach", "volume.deep.named_keyed_node_flag_off"], "/out")
+        lines = script.splitlines()
+        ns_run = next(l for l in lines if "grants_follow_attach_detach" in l and "giga.py run" in l)
+        off_run = next(l for l in lines if "named_keyed_node_flag_off" in l and "giga.py run" in l)
+        self.assertIn("--target $NS", ns_run)
+        self.assertIn("--target lane ", off_run)                      # prod's flag-off path stays on the main org
+        pick = next(l for l in lines if l.startswith("NS=lane;"))
+        with tempfile.TemporaryDirectory() as d:
+            run = lambda: subprocess.run(["bash", "-c", f"cd {d}\n{pick}\necho $NS"], capture_output=True, text=True).stdout.strip()
+            open(os.path.join(d, "targets.json"), "w").write('{"lane": {}}')
+            self.assertEqual(run(), "lane")                           # no lane-ns: the check runs (and skips) as before
+            open(os.path.join(d, "targets.json"), "w").write('{"lane": {}, "lane-ns": {}}')
+            self.assertEqual(run(), "lane-ns")
+
+
 class RelevantSpread(unittest.TestCase):
     """The 'tested your change' slots spread over the categories (#3300: 12 volume checks, no files check)."""
 
