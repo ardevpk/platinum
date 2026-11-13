@@ -446,6 +446,26 @@ class ManyNamedChecks(unittest.TestCase):
         self.assertIn("named 5/6 PASS (check_number_3 FAIL)", desc)
 
 
+class HeavyLongestFirst(unittest.TestCase):
+    def test_the_heavy_tier_asks_for_longest_first_only_when_giga_knows_it(self):
+        import subprocess, tempfile
+        script = prd.steps_script("/g", [], "/out", full="/full")
+        lf = next(l for l in script.splitlines() if l.startswith('LF=""'))
+        heavy = next(l for l in script.splitlines() if "--cost heavy" in l)
+        self.assertIn("$LF", heavy)
+        self.assertNotIn("$LF", next(l for l in script.splitlines() if "--cost destructive" in l))
+        with tempfile.TemporaryDirectory() as d:
+            ref = os.path.join(d, "ref-full.jsonl")
+            line = lf.replace("/out/ref-full.jsonl", ref)
+            open(os.path.join(d, "giga.py"), "w").write("# no such flag\n")
+            run = lambda: subprocess.run(["bash", "-c", f"cd {d} && {line} && echo \"[$LF]\""], capture_output=True, text=True).stdout.strip()
+            self.assertEqual(run(), "[]")                       # old giga: unchanged command
+            open(ref, "w").write('{"check": "a", "wall_ms": 1}\n')
+            self.assertEqual(run(), "[]")
+            open(os.path.join(d, "giga.py"), "w").write('r.add_argument("--longest-first")\n')
+            self.assertEqual(run(), f"[--longest-first {ref}]")
+
+
 class RelevantSpread(unittest.TestCase):
     """The 'tested your change' slots spread over the categories (#3300: 12 volume checks, no files check)."""
 

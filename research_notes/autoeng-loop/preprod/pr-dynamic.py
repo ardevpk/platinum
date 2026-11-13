@@ -504,9 +504,13 @@ def steps_script(gdir, checks, outdir, perf=None, full=None, guard=None, relevan
             own = f"{q}/{int(pr)}-{head}"
             lines.append(f'for f in {q}/{int(pr)}-*; do if [ -e "$f" ] && [ "$f" != "{own}" ] && [ "$f" -nt "{own}" ]; '
                          'then echo "SUPERSEDED-MIDRUN by ${f##*-}"; exit 0; fi; done')
+        # Longest first, by the reference run's wall times (giga #3326): the heavy tier's floor at 4-wide is ~10 min,
+        # registry order took ~11.7. Only when main's giga knows the flag and the worker left the file.
+        ref = f"{outdir}/ref-full.jsonl"
         lines += [f"cd {shlex.quote(full)}",
-                  f"echo \"[$(date -u +%T)] giga correctness: heavy (parallel {HEAVY_PARALLEL}), then destructive (serial)\"",
-                  f"{g} --cost heavy --parallel {HEAVY_PARALLEL} --max-sandboxes 300 >> {outdir}/full.log 2>&1 || true",
+                  f'LF=""; if [ -s {ref} ] && grep -q -- "--longest-first" giga.py; then LF="--longest-first {ref}"; fi',
+                  f"echo \"[$(date -u +%T)] giga correctness: heavy (parallel {HEAVY_PARALLEL}${{LF:+, longest first}}), then destructive (serial)\"",
+                  f"{g} --cost heavy --parallel {HEAVY_PARALLEL} --max-sandboxes 300 $LF >> {outdir}/full.log 2>&1 || true",
                   f"{g} --cost destructive --parallel 1 --max-sandboxes 60 >> {outdir}/full.log 2>&1 || true",
                   f"grep -E '^(FAIL|ERROR) ' {outdir}/full.log | cut -c1-200"]
     if relevant and gdir:

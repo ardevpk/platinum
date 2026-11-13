@@ -574,6 +574,16 @@ def baseline_rows(checks, root=PREPROD):
     return rows, ref
 
 
+def ref_full_jsonl(root=PREPROD):
+    """The reference run's heavy and destructive results, whose wall times order a full run longest first."""
+    try:
+        ref = open(f"{root}/REFERENCE").read().strip()
+    except OSError:
+        return None
+    p = f"{root}/{ref}/giga-full.jsonl"
+    return p if ref and os.path.isfile(p) and os.path.getsize(p) > 0 else None
+
+
 PERF_CYCLES = 10
 
 
@@ -743,6 +753,10 @@ def run_one(pr, sha, mode=""):
         proof = stage(main_sha, f"{outdir}/main")
         gdir = stage(tested, f"{outdir}/head")
         steps = f"{outdir}/steps.sh"
+        src = ref_full_jsonl() if run_full else None
+        if src:
+            shutil.copy(src, f"{outdir}/ref-full.jsonl")
+            sh(["chown", f"{USER}:{USER}", f"{outdir}/ref-full.jsonl"])
         relevant = prd.relevant_categories(pr_diff(tested, sha, files))
         if relevant:
             log(f"#{pr} {sha[:9]}: tested your change: " + ", ".join(f"{c} ({'/'.join(w)})" for c, w in relevant))
