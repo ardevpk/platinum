@@ -404,19 +404,40 @@ def changed_checks(diff_text, sources):
     """The correctness checks a PR's diff (-U0, new-side line numbers) edits in giga checks files, directly first,
     then the checks that call an edited helper or read an edited constant (one level), at most CHANGED_MAX_CHECKS.
     sources = {path: the file's text at the tested commit}. Perf checks measure, they do not prove: left out."""
-    touched, path = {}, None
+    touched, path, hunk = {}, None, None       # hunk = [path, first new line, new count, deleted lines]
+
+    def flush():
+        if not hunk:
+            return
+        p, first, n, gone = hunk
+        if n:
+            touched.setdefault(p, set()).update(range(first, first + n))
+        elif not any(g[:1] not in ("", " ", "\t", "#", ")", "]", "}") for g in gone):
+            # A pure deletion of indented lines edits the unit it sat in: the one holding the line before it. A
+            # deletion holding a top-level line removed whole units, and edits neither neighbour (#3300 dropping
+            # #3291's helpers above _put, which every files check calls, named 6 checks it never touched).
+            touched.setdefault(p, set()).add(first)
+
     for line in (diff_text or "").splitlines():
         if line.startswith("+++ "):
-            path = line[6:] if line.startswith("+++ b/") else None
+            flush()
+            hunk, path = None, (line[6:] if line.startswith("+++ b/") else None)
             continue
         m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", line)
-        if m and path:
-            first, n = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
-            touched.setdefault(path, set()).update(range(first, first + n) if n else (first, first + 1))
+        if m:
+            flush()
+            hunk = [path, int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1), []] if path else None
+        elif hunk and line.startswith("-") and not line.startswith("---"):
+            hunk[3].append(line[1:])
+    flush()
     direct, helpers, spans_by_path = [], set(), {}
     for p, lines in touched.items():
         if p not in sources:
             continue
+        src_lines = sources[p].splitlines()
+        # A blank or comment-only line changes nothing a check does (and a blank one sits in the unit above it).
+        lines = {n for n in lines if 0 < n <= len(src_lines) and src_lines[n - 1].strip()
+                 and not src_lines[n - 1].strip().startswith("#")}
         spans = spans_by_path[p] = _spans(sources[p])
         for kind, name, ckind, a, b in spans:
             if not any(a <= n <= b for n in lines):

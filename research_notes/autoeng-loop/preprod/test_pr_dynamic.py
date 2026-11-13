@@ -392,10 +392,25 @@ class EditedChecks(unittest.TestCase):
         n = _line(CHECKS_PY, '    kind="correctness",')
         self.assertEqual(prd.changed_checks(self.diff(f"@@ -{n} +{n} @@"), {self.P: CHECKS_PY}), ["files.deep.multi"])
 
-    def test_a_pure_deletion_hunk_counts_the_lines_around_it(self):
+    def test_deleting_indented_lines_edits_the_unit_above(self):
         n = _line(CHECKS_PY, "    x = 1")
-        self.assertEqual(prd.changed_checks(self.diff(f"@@ -{n + 1},2 +{n},0 @@"), {self.P: CHECKS_PY}),
-                         ["files.deep.plain"])
+        self.assertEqual(prd.changed_checks(self.diff(f"@@ -{n + 1},2 +{n},0 @@", "-    y = 2", "-    x += y"),
+                                            {self.P: CHECKS_PY}), ["files.deep.plain"])
+        # the check's own last lines removed: the line before the cut is its last remaining one
+        n = _line(CHECKS_PY, "    return x")
+        self.assertEqual(prd.changed_checks(self.diff(f"@@ -{n + 1},2 +{n},0 @@", "-    if x:", "-        raise Fail('x')"),
+                                            {self.P: CHECKS_PY}), ["files.deep.plain"])
+
+    def test_a_blank_or_comment_line_change_names_nothing(self):
+        n = _line(CHECKS_PY, "    return UPLOAD_CAP + 1") + 1          # the blank line after _helper
+        self.assertEqual(prd.changed_checks(self.diff(f"@@ -{n} +{n} @@"), {self.P: CHECKS_PY}), [])
+
+    def test_a_deletion_between_two_units_names_neither(self):
+        # #3300: removing whole helpers right above a helper every check calls named 6 untouched checks
+        n = _line(CHECKS_PY, "    return UPLOAD_CAP + 1")          # _helper's last line; the gap after it is a boundary
+        gone = ["-", "-def _removed(ctx):", "-    return 1", "-"]
+        self.assertEqual(prd.changed_checks(self.diff(f"@@ -{n + 1},4 +{n},0 @@", *gone), {self.P: CHECKS_PY}), [])
+        self.assertEqual(prd.changed_checks(self.diff(f"@@ -{n + 3},4 +{n + 2},0 @@", *gone), {self.P: CHECKS_PY}), [])
 
     def test_an_unused_helper_or_a_file_without_source_names_nothing(self):
         n = _line(CHECKS_PY, "    return OTHER")
