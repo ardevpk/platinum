@@ -314,7 +314,7 @@ func (ls *layerSet) zeroRun(u, lim int64) int64 {
 	if blk >= ls.base.NBlocks() {
 		return 0
 	}
-	if ls.base.Blocks[blk].IsZero() && !ls.blockTouched(blk) {
+	if ls.base.At(blk).IsZero() && !ls.blockTouched(blk) {
 		return min(lim, (blk+1)*unitsPerBlock) - u
 	}
 	if ls.readsZero(u) {
@@ -329,7 +329,7 @@ func (ls *layerSet) zeroRun(u, lim int64) int64 {
 // that u does not read as zero.
 func (ls *layerSet) dataEnd(u, lim int64) int64 {
 	blk := u / unitsPerBlock
-	if blk < ls.base.NBlocks() && !ls.base.Blocks[blk].IsZero() && !ls.blockTouched(blk) {
+	if blk < ls.base.NBlocks() && !ls.base.At(blk).IsZero() && !ls.blockTouched(blk) {
 		return min(lim, (blk+1)*unitsPerBlock)
 	}
 	return u + 1
@@ -370,7 +370,7 @@ func (ls *layerSet) readsZero(u int64) bool {
 	if s.zero {
 		return true
 	}
-	return s.ep == nil && ls.base.Blocks[u/unitsPerBlock].IsZero()
+	return s.ep == nil && ls.base.At(u/unitsPerBlock).IsZero()
 }
 
 // blockReader fetches base blocks: L1, then L2 when enabled, then S3.
@@ -414,11 +414,11 @@ func (ls *layerSet) readAt(ctx context.Context, br blockReader, p []byte, off in
 			}
 		default:
 			blk := off / BlockSize
-			if blk >= int64(len(ls.base.Blocks)) {
+			if blk >= ls.base.NBlocks() {
 				clear(seg)
 				break
 			}
-			sha := ls.base.Blocks[blk]
+			sha := ls.base.At(blk)
 			if sha.IsZero() {
 				clear(seg)
 			} else if err := br.readBase(ctx, sha, blk, seg, off%BlockSize); err != nil {

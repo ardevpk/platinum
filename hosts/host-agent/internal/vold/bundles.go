@@ -43,7 +43,7 @@ func (d *Daemon) ensureImageBlock(ctx context.Context, org string, base *ImageMa
 // generation, before a read of a format 2 block of it: the store takes the
 // recipes of a group from its bundle.
 func (d *Daemon) hintBase(org string, base *ImageMap, format int) {
-	if format != FormatChunked || base == nil || len(base.Blocks) == 0 {
+	if format != FormatChunked || base == nil || int(base.NBlocks()) == 0 {
 		return
 	}
 	rb, ok := d.cfg.Store.(RecipeBundler)
@@ -51,8 +51,7 @@ func (d *Daemon) hintBase(org string, base *ImageMap, format int) {
 		return
 	}
 	if g := rb.BundleGen() + 1; base.hint.Load() != g {
-		blocks := base.Blocks
-		g = rb.HintImage(org, len(blocks), func(i int) [32]byte { return blocks[i] }) + 1
+		g = rb.HintImage(org, int(base.NBlocks()), func(i int) [32]byte { return base.At(int64(i)) }) + 1
 		base.hint.Store(g)
 	}
 }
@@ -72,7 +71,6 @@ func (d *Daemon) bundleCommit(org, key string, next *ImageMap, changed []int64) 
 	if !ok || next == nil || len(changed) == 0 || d.ctx.Err() != nil {
 		return
 	}
-	blocks := next.Blocks
 	changed = append([]int64(nil), changed...)
 	select {
 	case bundleSlots <- struct{}{}:
@@ -85,7 +83,7 @@ func (d *Daemon) bundleCommit(org, key string, next *ImageMap, changed []int64) 
 		defer cancel()
 		start := time.Now()
 		_ = safely(func() error {
-			n, err := rb.PutRecipeBundles(ctx, org, len(blocks), func(i int) [32]byte { return blocks[i] }, changed)
+			n, err := rb.PutRecipeBundles(ctx, org, int(next.NBlocks()), func(i int) [32]byte { return next.At(int64(i)) }, changed)
 			if err != nil && ctx.Err() == nil {
 				log.Printf("[vold] %s: recipe bundles: %d written, %v", key, n, err)
 			} else if n > 0 {

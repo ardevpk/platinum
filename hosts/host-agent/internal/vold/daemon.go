@@ -1024,7 +1024,7 @@ func writeBase(dir string, img *ImageMap, imageSha string, synced bool) error {
 	if synced {
 		write = writeFileSynced
 	}
-	if err := write(filepath.Join(dir, "base.bin"), img.marshal()); err != nil {
+	if err := writeBaseFile(filepath.Join(dir, "base.bin"), img, synced); err != nil {
 		return err
 	}
 	if imageSha == "" {
@@ -1056,11 +1056,7 @@ func (d *Daemon) loadBase(dir string, st mountState) (*ImageMap, error) {
 		}
 		return img, nil
 	}
-	bb, err := os.ReadFile(filepath.Join(dir, "base.bin"))
-	if err != nil {
-		return nil, err
-	}
-	m, err := unmarshalImageMap(bb, desc)
+	m, err := readBaseFile(filepath.Join(dir, "base.bin"), desc)
 	if err != nil {
 		return nil, err
 	}
@@ -1109,9 +1105,10 @@ func (d *Daemon) loadImage(ctx context.Context, org, volumeID string, ref Commit
 		return nil, nil, fmt.Errorf("image %s is %d bytes, commit says %d", ref.ImageSha, desc.SizeBytes, ref.SizeBytes)
 	}
 	nb := desc.SizeBytes / BlockSize
-	m := &ImageMap{SizeBytes: desc.SizeBytes, FS: desc.FS, Blocks: make([]Sha, nb)}
+	m := newImageMap(desc.SizeBytes, desc.FS)
 	m.adoptSegments(desc)
 	var wg sync.WaitGroup
+	var setMu sync.Mutex // the map's counts are shared between segments
 	errs := make(chan error, len(desc.Segments))
 	// One wave for a 100 GiB image (25 segments of 4 GiB); 16 lanes took two,
 	// a second S3 round trip on a cold open. Each GET still takes a host-wide
@@ -1141,7 +1138,9 @@ func (d *Daemon) loadImage(ctx context.Context, org, volumeID string, ref Commit
 				if lo+int64(len(shas)) > nb {
 					return fmt.Errorf("segment %s overruns the image", sha)
 				}
-				copy(m.Blocks[lo:], shas)
+				setMu.Lock()
+				m.setRange(lo, shas)
+				setMu.Unlock()
 				return nil
 			}); err != nil {
 				errs <- err

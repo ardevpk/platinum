@@ -1,0 +1,523 @@
+package vold
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
+)
+
+// ImageMap is a loaded image: the sha of each 1 MiB block (zero = hole) plus
+// the descriptor fields that carry forward into the next commit.
+//
+// The shas are held in leaves of leafBlocks blocks, and a leaf that is all
+// holes is not held at all, so a map costs what the image holds, not what it
+// could: an empty 40 TiB ext4 image is ~5 GiB of metadata blocks in ~21k
+// leaves (170 MiB), where one sha per block would be 1.25 GiB. Leaves are
+// shared copy-on-write between a map and its clones: Clone copies the leaf
+// table (8 bytes a leaf) and the first Set into a shared leaf copies that
+// leaf (8 KiB), so a commit's map costs what the commit changed. A map only
+// changes leaves it owns (owner == its id); Clone takes ownership away from
+// both maps, so neither can change a leaf the other reads.
+type ImageMap struct {
+	SizeBytes int64
+	FS        ImageFS
+	nb        int64
+	leaves    []*mapLeaf
+	nonZero   int64
+	id        atomic.Uint64
+	segShas   []*string // the segment shas the blocks came from
+	// hint: the recipe bundle hint generation (+1) the store last had this
+	// map's blocks named under (Daemon.hintBase); 0 is never.
+	hint atomic.Uint64
+}
+
+// leafBlocks is how many blocks one leaf maps: 8 KiB of shas, 256 MiB of image.
+const leafBlocks = 256
+
+type mapLeaf struct {
+	s     [leafBlocks]Sha
+	nz    int32  // non-zero entries
+	owner uint64 // the id of the map that may change it in place
+}
+
+var mapIDs atomic.Uint64
+
+func newImageMap(size int64, fs ImageFS) *ImageMap {
+	nb := (size + BlockSize - 1) / BlockSize
+	m := &ImageMap{SizeBytes: nb * BlockSize, FS: fs, nb: nb, leaves: make([]*mapLeaf, (nb+leafBlocks-1)/leafBlocks),
+		segShas: make([]*string, (nb+SegmentBlocks-1)/SegmentBlocks)}
+	m.id.Store(mapIDs.Add(1))
+	return m
+}
+
+// mapOfBlocks builds a map from one sha per block (tests, tools).
+func mapOfBlocks(blocks []Sha) *ImageMap {
+	m := newImageMap(int64(len(blocks))*BlockSize, ImageFS{Type: "ext4", BlockSize: 4096})
+	for i, s := range blocks {
+		if !s.IsZero() {
+			m.Set(int64(i), s)
+		}
+	}
+	return m
+}
+
+// NBlocks is the number of 1 MiB blocks.
+func (m *ImageMap) NBlocks() int64 { return m.nb }
+
+// NonZero is the number of blocks that are not holes.
+func (m *ImageMap) NonZero() int64 { return m.nonZero }
+
+// At is block i's sha (zero: a hole, or past the end).
+func (m *ImageMap) At(i int64) Sha {
+	if i < 0 || i >= m.nb {
+		return Sha{}
+	}
+	if l := m.leaves[i/leafBlocks]; l != nil {
+		return l.s[i%leafBlocks]
+	}
+	return Sha{}
+}
+
+// Set makes block i's sha s. i must be in the image.
+func (m *ImageMap) Set(i int64, s Sha) {
+	if i < 0 || i >= m.nb {
+		panic(fmt.Sprintf("image map: block %d of %d", i, m.nb))
+	}
+	li, j := i/leafBlocks, i%leafBlocks
+	l := m.leaves[li]
+	id := m.id.Load()
+	switch {
+	case l == nil:
+		if s.IsZero() {
+			return
+		}
+		l = &mapLeaf{owner: id}
+		m.leaves[li] = l
+	case l.owner != id:
+		if l.s[j] == s {
+			return
+		}
+		cp := *l
+		cp.owner = id
+		l = &cp
+		m.leaves[li] = l
+	}
+	old := l.s[j]
+	switch {
+	case old.IsZero() && !s.IsZero():
+		l.nz++
+		m.nonZero++
+	case !old.IsZero() && s.IsZero():
+		l.nz--
+		m.nonZero--
+	}
+	l.s[j] = s
+	if l.nz == 0 {
+		m.leaves[li] = nil
+	}
+}
+
+// Range returns the shas of blocks [lo, hi) (a copy).
+func (m *ImageMap) Range(lo, hi int64) []Sha {
+	lo, hi = max(lo, 0), min(hi, m.nb)
+	if hi <= lo {
+		return nil
+	}
+	out := make([]Sha, hi-lo)
+	for li := lo / leafBlocks; li*leafBlocks < hi; li++ {
+		l := m.leaves[li]
+		if l == nil {
+			continue
+		}
+		a, b := max(lo, li*leafBlocks), min(hi, (li+1)*leafBlocks)
+		copy(out[a-lo:b-lo], l.s[a-li*leafBlocks:b-li*leafBlocks])
+	}
+	return out
+}
+
+// Each calls fn for every block that is not a hole, in block order, until fn
+// returns false. It costs the leaves the image holds, not its size.
+func (m *ImageMap) Each(fn func(blk int64, s Sha) bool) {
+	for li, l := range m.leaves {
+		if l == nil {
+			continue
+		}
+		base := int64(li) * leafBlocks
+		for j := range l.s {
+			if !l.s[j].IsZero() && !fn(base+int64(j), l.s[j]) {
+				return
+			}
+		}
+	}
+}
+
+// EachChanged calls fn for every block whose sha differs between m and o (o
+// may be nil: every block of m), visiting only the leaves that are not shared
+// between them, so a commit's diff against its base costs what it changed.
+func (m *ImageMap) EachChanged(o *ImageMap, fn func(blk int64, now, was Sha)) {
+	n := len(m.leaves)
+	if o != nil {
+		n = max(n, len(o.leaves))
+	}
+	for li := 0; li < n; li++ {
+		var a, b *mapLeaf
+		if li < len(m.leaves) {
+			a = m.leaves[li]
+		}
+		if o != nil && li < len(o.leaves) {
+			b = o.leaves[li]
+		}
+		if a == b {
+			continue
+		}
+		base := int64(li) * leafBlocks
+		for j := 0; j < leafBlocks; j++ {
+			var x, y Sha
+			if a != nil {
+				x = a.s[j]
+			}
+			if b != nil {
+				y = b.s[j]
+			}
+			if x != y {
+				fn(base+int64(j), x, y)
+			}
+		}
+	}
+}
+
+// Clone copies the map (copy-on-write base for a commit): the leaf table,
+// never the leaves.
+func (m *ImageMap) Clone() *ImageMap {
+	c := &ImageMap{SizeBytes: m.SizeBytes, FS: m.FS, nb: m.nb, leaves: append([]*mapLeaf(nil), m.leaves...),
+		nonZero: m.nonZero, segShas: append([]*string(nil), m.segShas...)}
+	c.id.Store(mapIDs.Add(1))
+	// The source gives up its leaves too: a later Set on it copies first.
+	m.id.Store(mapIDs.Add(1))
+	return c
+}
+
+// growTo extends the map to size bytes (rounded up to whole blocks) with
+// holes, and reports whether it grew. Only the last segment of the old size
+// can change (when the old size ended inside it): its sha is forgotten so
+// the next Describe encodes it again at its new length. Never shrinks.
+func (m *ImageMap) growTo(size int64) bool {
+	nb := (size + BlockSize - 1) / BlockSize
+	old := m.nb
+	if nb <= old {
+		return false
+	}
+	m.nb = nb
+	m.SizeBytes = nb * BlockSize
+	for int64(len(m.leaves)) < (nb+leafBlocks-1)/leafBlocks {
+		m.leaves = append(m.leaves, nil)
+	}
+	nseg := int((nb + SegmentBlocks - 1) / SegmentBlocks)
+	if old%SegmentBlocks != 0 {
+		if last := int(old / SegmentBlocks); last < len(m.segShas) {
+			m.segShas[last] = nil
+		}
+	}
+	for len(m.segShas) < nseg {
+		m.segShas = append(m.segShas, nil)
+	}
+	return true
+}
+
+// EmptyImage is an all-hole image of size bytes.
+func EmptyImage(size int64) *ImageMap {
+	return newImageMap(size, ImageFS{Type: "ext4", BlockSize: 4096})
+}
+
+// segNonZero is the number of non-hole blocks in segment s.
+func (m *ImageMap) segNonZero(s int) int64 {
+	var n int64
+	for li := s * (SegmentBlocks / leafBlocks); li < min((s+1)*(SegmentBlocks/leafBlocks), len(m.leaves)); li++ {
+		if l := m.leaves[li]; l != nil {
+			n += int64(l.nz)
+		}
+	}
+	return n
+}
+
+// setRange stores shas as blocks lo... (a map segment read from the store).
+func (m *ImageMap) setRange(lo int64, shas []Sha) {
+	for i, s := range shas {
+		if !s.IsZero() || !m.At(lo+int64(i)).IsZero() {
+			m.Set(lo+int64(i), s)
+		}
+	}
+}
+
+// Describe rebuilds the descriptor for m, re-encoding only the segments in
+// dirtySegs (and any whose sha is not known locally). It returns the segment
+// bodies to upload keyed by segment index. It costs the leaf table and the
+// segments it encodes, not the image size.
+func (m *ImageMap) Describe(dirtySegs map[int]bool) (*ImageDesc, map[int][]byte) {
+	nb := m.nb
+	nseg := int((nb + SegmentBlocks - 1) / SegmentBlocks)
+	d := &ImageDesc{V: 1, BlockSize: BlockSize, SizeBytes: m.SizeBytes, SegmentBlocks: SegmentBlocks, Segments: make([]*string, nseg), FS: m.FS, NonZeroBlocks: m.nonZero}
+	if d.FS.Type == "" {
+		d.FS = ImageFS{Type: "ext4", BlockSize: 4096}
+	}
+	bodies := map[int][]byte{}
+	for s := 0; s < nseg; s++ {
+		nonZero := m.segNonZero(s) > 0
+		if !dirtySegs[s] && s < len(m.segShas) && (m.segShas[s] != nil || !nonZero) {
+			d.Segments[s] = m.segShas[s]
+			continue
+		}
+		if !nonZero {
+			d.Segments[s] = nil
+			continue
+		}
+		lo := int64(s) * SegmentBlocks
+		body := EncodeSegment(m.Range(lo, min(lo+SegmentBlocks, nb)))
+		h := sum(body).String()
+		d.Segments[s] = &h
+		bodies[s] = body
+	}
+	return d, bodies
+}
+
+// adoptSegments records the segment shas a descriptor names, so the next
+// Describe can reuse the untouched ones.
+func (m *ImageMap) adoptSegments(d *ImageDesc) {
+	m.segShas = append(m.segShas[:0], d.Segments...)
+}
+
+// ---- base.bin ----
+//
+// base.bin is the local copy of a mount's base map: the image size (u64)
+// then one raw sha per block. Its holes are left holes in the file (a sparse
+// file reads them as zeros, which is what a hole is), so writing and reading
+// it costs the blocks the image holds. A commit's write rewrites only the
+// leaves it changed, in place (writeBaseDelta); base.tag says which image it
+// holds, and says none while a write is under way.
+
+// marshal renders base.bin whole (tests).
+func (m *ImageMap) marshal() []byte {
+	b := make([]byte, 8+32*m.nb)
+	binary.LittleEndian.PutUint64(b, uint64(m.SizeBytes))
+	m.Each(func(i int64, s Sha) bool {
+		copy(b[8+32*i:], s[:])
+		return true
+	})
+	return b
+}
+
+func unmarshalImageMap(b []byte, d *ImageDesc) (*ImageMap, error) {
+	if len(b) < 8 {
+		return nil, errors.New("base.bin: short")
+	}
+	size := int64(binary.LittleEndian.Uint64(b))
+	nb := size / BlockSize
+	if size <= 0 || size%BlockSize != 0 || int64(len(b)) != 8+32*nb {
+		return nil, fmt.Errorf("base.bin: size %d len %d", size, len(b))
+	}
+	m := newImageMap(size, ImageFS{})
+	var s Sha
+	for i := int64(0); i < nb; i++ {
+		copy(s[:], b[8+32*i:])
+		if !s.IsZero() {
+			m.Set(i, s)
+		}
+	}
+	finishBase(m, d, size)
+	return m, nil
+}
+
+func finishBase(m *ImageMap, d *ImageDesc, size int64) {
+	if d != nil {
+		m.FS = d.FS
+	}
+	// The descriptor's segment shas describe this map only at its size: a
+	// root disk's base.bin is grown past the image it was opened from
+	// (Daemon.create), and reusing that image's last, shorter segment would
+	// name the wrong blocks.
+	if d != nil && d.SizeBytes == size {
+		m.adoptSegments(d)
+	}
+}
+
+// readBaseFile reads base.bin, only the parts of the file that hold data.
+func readBaseFile(p string, d *ImageDesc) (*ImageMap, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	var hdr [8]byte
+	if _, err := f.ReadAt(hdr[:], 0); err != nil {
+		return nil, errors.New("base.bin: short")
+	}
+	size := int64(binary.LittleEndian.Uint64(hdr[:]))
+	nb := size / BlockSize
+	if size <= 0 || size%BlockSize != 0 || st.Size() != 8+32*nb {
+		return nil, fmt.Errorf("base.bin: size %d len %d", size, st.Size())
+	}
+	m := newImageMap(size, ImageFS{})
+	buf := make([]byte, 32*leafBlocks*16)
+	var s Sha
+	for off := int64(8); off < st.Size(); {
+		data, err := unix.Seek(int(f.Fd()), off, unix.SEEK_DATA)
+		if err != nil {
+			break // ENXIO: only holes past off
+		}
+		hole, err := unix.Seek(int(f.Fd()), data, unix.SEEK_HOLE)
+		if err != nil {
+			hole = st.Size()
+		}
+		// Whole shas only: a region may start or end inside one.
+		from := 8 + (max(data, 8)-8)/32*32
+		to := min(st.Size(), 8+(hole-8+31)/32*32)
+		for at := from; at < to; at += int64(len(buf)) {
+			n := min(int64(len(buf)), to-at)
+			if _, err := f.ReadAt(buf[:n], at); err != nil && !errors.Is(err, io.EOF) {
+				return nil, err
+			}
+			for k := int64(0); k+32 <= n; k += 32 {
+				copy(s[:], buf[k:])
+				if !s.IsZero() {
+					m.Set((at-8+k)/32, s)
+				}
+			}
+		}
+		off = to
+	}
+	finishBase(m, d, size)
+	return m, nil
+}
+
+// writeBaseFile writes base.bin whole, as a new sparse file renamed over the
+// old one: the leaves the map holds, holes for the rest.
+func writeBaseFile(p string, m *ImageMap, synced bool) error {
+	tmp := fmt.Sprintf("%s.%d.tmp", p, mapIDs.Add(1))
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	fail := func(err error) error {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Truncate(8 + 32*m.nb); err != nil {
+		return fail(err)
+	}
+	var hdr [8]byte
+	binary.LittleEndian.PutUint64(hdr[:], uint64(m.SizeBytes))
+	if _, err := f.WriteAt(hdr[:], 0); err != nil {
+		return fail(err)
+	}
+	if err := writeLeaves(f, m, nil); err != nil {
+		return fail(err)
+	}
+	if synced {
+		if err := f.Sync(); err != nil {
+			return fail(err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if synced {
+		if d, err := os.Open(filepath.Dir(p)); err == nil {
+			_ = d.Sync()
+			d.Close()
+		}
+	}
+	return nil
+}
+
+// writeLeaves writes the leaves of m that are not shared with was (all of
+// them when was is nil) at their place in base.bin; a leaf m no longer
+// holds is punched out.
+func writeLeaves(f *os.File, m, was *ImageMap) error {
+	buf := make([]byte, 32*leafBlocks)
+	for li, l := range m.leaves {
+		var w *mapLeaf
+		if was != nil && li < len(was.leaves) {
+			w = was.leaves[li]
+		}
+		if was != nil && l == w {
+			continue
+		}
+		at := 8 + int64(li)*leafBlocks*32
+		n := min(int64(leafBlocks), m.nb-int64(li)*leafBlocks) * 32
+		if l == nil {
+			if was == nil {
+				continue // a new file is holes already
+			}
+			if err := unix.Fallocate(int(f.Fd()), unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, at, n); err != nil {
+				clear(buf[:n])
+				if _, err := f.WriteAt(buf[:n], at); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		for j := int64(0); j < n/32; j++ {
+			copy(buf[32*j:], l.s[j][:])
+		}
+		if _, err := f.WriteAt(buf[:n], at); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// writeBaseDelta brings base.bin from was (the map it holds, of the same
+// size) to m in place, rewriting only the leaves the two do not share. The
+// tag is cleared first, so a write cut short leaves a base.bin that names no
+// image and is rebuilt from the state's (loadBase).
+func writeBaseDelta(dir string, m, was *ImageMap, imageSha string) error {
+	p := filepath.Join(dir, "base.bin")
+	if was == nil || was.nb != m.nb || was.SizeBytes != m.SizeBytes || imageSha == "" {
+		return writeBase(dir, m, imageSha, false)
+	}
+	if err := writeFileDurable(filepath.Join(dir, "base.tag"), []byte("writing")); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(p, os.O_WRONLY, 0)
+	if err != nil {
+		return writeBase(dir, m, imageSha, false)
+	}
+	// No sync, as writeFileDurable: what base.bin has to survive is a
+	// daemon crash, and every write above is in the kernel before the tag.
+	if err := writeLeaves(f, m, was); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return writeFileDurable(filepath.Join(dir, "base.tag"), []byte(imageSha))
+}
+
+// heldBytes is what the map holds in memory: its leaf table and its leaves.
+func (m *ImageMap) heldBytes() int64 {
+	n := int64(len(m.leaves)) * 8
+	for _, l := range m.leaves {
+		if l != nil {
+			n += int64(unsafe.Sizeof(*l))
+		}
+	}
+	return n
+}

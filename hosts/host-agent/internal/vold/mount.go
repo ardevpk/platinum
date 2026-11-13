@@ -222,10 +222,13 @@ type Mount struct {
 	// commits nothing more.
 	gone atomic.Bool
 	// baseMu orders base.bin writes; baseGen names the newest one wanted.
-	baseMu   sync.Mutex
-	baseGen  atomic.Int64
-	baseWG   sync.WaitGroup
-	freezeMu sync.Mutex // one guest freeze sequence at a time
+	baseMu  sync.Mutex
+	baseGen atomic.Int64
+	// baseOnDisk is the map base.bin holds, when this process wrote it
+	// (under baseMu): the next write rewrites only the leaves it changed.
+	baseOnDisk *ImageMap
+	baseWG     sync.WaitGroup
+	freezeMu   sync.Mutex // one guest freeze sequence at a time
 	// thawUnconfirmed: a thaw that ended a freeze timed out, and may still
 	// be queued in the guest (see freezeGuest). Guarded by freezeMu.
 	thawUnconfirmed bool
@@ -1439,18 +1442,18 @@ func (r *readahead) unschedule(blk, from int64) {
 
 func (m *Mount) noteBaseRead(blk int64) {
 	ls := m.ls.Load()
-	nb := int64(len(ls.base.Blocks))
+	nb := ls.base.NBlocks()
 	from, to, _ := m.ra.note(blk, nb)
 	if from <= to {
 		if bb := m.d.batcher(m.policy().Format, false); bb != nil {
-			if done := m.d.prefetchBatch(bb, m.org(), ls.base.Blocks[from:to+1]); done < int(to-from+1) {
+			if done := m.d.prefetchBatch(bb, m.org(), ls.base.Range(from, to+1)); done < int(to-from+1) {
 				m.ra.unschedule(blk, from+int64(done))
 			}
 			return
 		}
 	}
 	for b := from; b <= to; b++ {
-		sha := ls.base.Blocks[b]
+		sha := ls.base.At(b)
 		if sha.IsZero() {
 			continue
 		}

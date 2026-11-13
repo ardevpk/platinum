@@ -391,14 +391,14 @@ func changedBlocks(base, next *ImageMap, dirty []int64) []behindBlock {
 	seen := map[Sha]bool{}
 	var out []behindBlock
 	for _, blk := range dirty {
-		sha := next.Blocks[blk]
-		if sha.IsZero() || sha == base.Blocks[blk] || seen[sha] {
+		sha := next.At(blk)
+		if sha.IsZero() || sha == base.At(blk) || seen[sha] {
 			continue
 		}
 		seen[sha] = true
 		b := behindBlock{Blk: blk, Sha: sha.String()}
-		if !base.Blocks[blk].IsZero() {
-			b.Base = base.Blocks[blk].String()
+		if !base.At(blk).IsZero() {
+			b.Base = base.At(blk).String()
 		}
 		out = append(out, b)
 	}
