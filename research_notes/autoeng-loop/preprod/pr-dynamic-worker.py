@@ -774,7 +774,8 @@ def run_one(pr, sha, mode=""):
         for c, b in before.items():
             if c in rows:
                 rows[c]["before"] = b
-        ok, desc, verdict_line, proof_s = prd.summarize(prep + "\n" + text, rows, checks, tested, rc)
+        ok, desc, verdict_line, proof_s = prd.summarize(prep + "\n" + text, rows, checks, tested, rc,
+                                                        may_skip=edited)
         state, desc = prd.verdict_of(ok, desc, prep + "\n" + text, verdict_line, rc, sha)
         full = full_summary(outdir, f"{PREPROD}/{ref}" if ref else None) if run_full else None
         if run_full and state == "success":

@@ -409,6 +409,14 @@ class EditedChecks(unittest.TestCase):
         self.assertEqual(got, [f"c.k{i}" for i in range(prd.CHANGED_MAX_CHECKS)])
 
 
+class EditedCheckMaySkip(unittest.TestCase):
+    def test_an_edited_check_may_skip_a_named_one_may_not(self):
+        rows = {CHECK: {"status": "skip"}}
+        self.assertTrue(prd.summarize(PASS_ROLL, rows, [CHECK], SHA, 0, may_skip=[CHECK])[0])
+        self.assertFalse(prd.summarize(PASS_ROLL, rows, [CHECK], SHA, 0)[0])
+        self.assertFalse(prd.summarize(PASS_ROLL, {CHECK: {"status": "fail"}}, [CHECK], SHA, 0, may_skip=[CHECK])[0])
+
+
 class RelevantSpread(unittest.TestCase):
     """The 'tested your change' slots spread over the categories (#3300: 12 volume checks, no files check)."""
 

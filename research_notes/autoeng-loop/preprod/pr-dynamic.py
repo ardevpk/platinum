@@ -606,10 +606,11 @@ LIGHT_FAILED = re.compile(r"^\s+(?:FAIL|ERROR)\s+([a-z0-9_]+(?:\.[a-z0-9_]+)+)\s
 PROOF_COUNTS = re.compile(r"proof: .*\): (\d+) pass, (\d+) fail, (\d+) error")
 
 
-def summarize(text, rows, checks, sha, rc):
+def summarize(text, rows, checks, sha, rc, may_skip=()):
     """(ok, description, verdict line, proof summary) from lane-roll's log, the named checks' rows and
     its exit code. ok only when the roll passed, its light proof had no fail or error, and every named
-    check passed."""
+    check passed. A check in may_skip (one the PR edits, not one its evidence names) may also SKIP: a check
+    built to skip on a target like the lane is unproven there, not broken, and must not block its PR."""
     # lane-roll's verdict line: "PASS roll git:<sha12>; giga: N pass, M fail, E error, S skip; ch_round: PASS",
     # "FAIL proof git:<sha12>; giga exit X; ch_round exit Y" (the steps then never run), or "FAIL: <why>".
     verdicts = [l.strip() for l in text.splitlines() if re.search(r"\b(PASS roll git:|FAIL proof git:|FAIL: |FAIL exit )", l)]
@@ -617,7 +618,8 @@ def summarize(text, rows, checks, sha, rc):
     proof = re.search(r"giga: (\d+) pass, (\d+) fail, (\d+) error", roll)
     proof_ok = bool(proof) and proof.group(2) == "0" and proof.group(3) == "0"
     roll_ok = rc == 0 and "PASS roll" in roll
-    named_ok = all((rows.get(c) or {}).get("status") == "pass" for c in checks)
+    named_ok = all((rows.get(c) or {}).get("status") == "pass"
+                   or (c in may_skip and (rows.get(c) or {}).get("status") == "skip") for c in checks)
     ok = roll_ok and proof_ok and named_ok
     parts = []
     for c in checks:
