@@ -350,6 +350,7 @@ def relevant_categories(diff_text):
 # test's fake server answered JSON, Bun.serve answers a bare 413, and no lane run ever ran the PR's copy (the full
 # suite runs main's checks, "tested your change" picked 12 volume checks), so it merged and failed every head after.
 CHANGED_MAX_CHECKS = 6
+CHANGED_HELPER_DEPTH = 3       # an edited helper, and two more helpers between it and a check
 _CHECK_DECO = re.compile(r"""@check\(\s*["']([\w.\-]+)["']""")
 _CHECK_KIND = re.compile(r"""kind\s*=\s*["'](\w+)["']""")
 _TOP_DEF = re.compile(r"(?:async\s+)?def\s+(\w+)\s*\(")
@@ -409,7 +410,8 @@ def _spans(text):
 
 def changed_checks(diff_text, sources):
     """The correctness checks a PR's diff (-U0, new-side line numbers) edits in giga checks files, directly first,
-    then the checks that call an edited helper or read an edited constant (one level), at most CHANGED_MAX_CHECKS.
+    then the checks that call an edited helper or read an edited constant, directly or through up to
+    CHANGED_HELPER_DEPTH - 1 other helpers, at most CHANGED_MAX_CHECKS.
     sources = {path: the file's text at the tested commit}. Perf checks measure, they do not prove: left out."""
     touched, path, hunk = {}, None, None       # hunk = [path, first new line, new count, deleted lines]
 
@@ -454,6 +456,21 @@ def changed_checks(diff_text, sources):
                     direct.append(name)
             elif name:
                 helpers.add(name)
+    # A helper reaches its checks through other helpers too: follow the calls up to CHANGED_HELPER_DEPTH levels,
+    # within the changed files. 2026-11-13 #3334 edited _built, which _local_origin calls, which the web checks call:
+    # one level found nothing, and the PR's own build lock never ran on the lane.
+    frontier = set(helpers)
+    for _ in range(CHANGED_HELPER_DEPTH - 1):
+        if not frontier:
+            break
+        pat = re.compile(r"\b(" + "|".join(re.escape(h) for h in sorted(frontier)) + r")\b")
+        frontier = set()
+        for p, spans in spans_by_path.items():
+            body = sources[p].splitlines()
+            for kind, name, ckind, a, b in spans:
+                if kind != "check" and name and name not in helpers and pat.search("\n".join(body[a - 1:b])):
+                    frontier.add(name)
+        helpers |= frontier
     via = []
     if helpers:
         pat = re.compile(r"\b(" + "|".join(re.escape(h) for h in sorted(helpers)) + r")\b")

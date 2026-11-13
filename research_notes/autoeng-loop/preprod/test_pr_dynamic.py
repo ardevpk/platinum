@@ -386,7 +386,8 @@ class EditedChecks(unittest.TestCase):
     def test_an_edited_constant_names_the_checks_that_read_it(self):
         n = _line(CHECKS_PY, "UPLOAD_CAP = 16 * 1024 * 1024")
         got = prd.changed_checks(self.diff(f"@@ -{n} +{n} @@"), {self.P: CHECKS_PY})
-        self.assertEqual(sorted(got), ["files.deep.multi"])  # _helper reads it, but only one level: cap is not named
+        # multi reads it; cap calls _helper, which reads it (helpers are followed since #3334); speed is perf
+        self.assertEqual(sorted(got), ["files.deep.cap", "files.deep.multi"])
 
     def test_a_multiline_decorator_is_read(self):
         n = _line(CHECKS_PY, '    kind="correctness",')
@@ -417,6 +418,48 @@ class EditedChecks(unittest.TestCase):
         self.assertEqual(prd.changed_checks(self.diff(f"@@ -{n} +{n} @@"), {self.P: CHECKS_PY}), [])
         self.assertEqual(prd.changed_checks(self.diff("@@ -1 +1 @@"), {}), [])
         self.assertEqual(prd.changed_checks("", {self.P: CHECKS_PY}), [])
+
+    def test_a_helper_two_calls_from_its_checks_names_them(self):
+        # #3334: _built <- _local_origin <- web.cm_qr_link / web.contact_booking; one level named nothing
+        src = """import contextlib
+
+def _built(repo):
+    return repo / "web"
+
+
+@contextlib.contextmanager
+def _local_origin():
+    yield _built(REPO)
+
+
+@check("web.cm_qr_link", "web", cost="light")
+def cm(ctx):
+    with _local_origin() as o:
+        return o
+
+
+@check("web.contact_booking", "web", cost="light")
+def contact(ctx):
+    with _local_origin() as o:
+        return o
+
+
+@check("web.unrelated", "web")
+def unrelated(ctx):
+    return 1
+"""
+        n = _line(src, '    return repo / "web"')
+        self.assertEqual(prd.changed_checks(self.diff(f"@@ -{n} +{n} @@"), {self.P: src}),
+                         ["web.cm_qr_link", "web.contact_booking"])
+
+    def test_the_helper_chain_stops_at_its_depth(self):
+        # a <- b <- c <- check.near is CHANGED_HELPER_DEPTH (3) helpers; one more hop (d) is too far
+        src = ("def _a():\n    return 1\n\n\ndef _b():\n    return _a()\n\n\ndef _c():\n    return _b()\n\n\n"
+               "def _d():\n    return _c()\n\n\n"
+               '@check("x.near", "x")\ndef near(ctx):\n    return _c()\n\n\n'
+               '@check("x.far", "x")\ndef far(ctx):\n    return _d()\n')
+        n = _line(src, "    return 1")
+        self.assertEqual(prd.changed_checks(self.diff(f"@@ -{n} +{n} @@"), {self.P: src}), ["x.near"])
 
     def test_at_most_the_cap(self):
         src = "\n\n".join(f'@check("c.k{i}", "c")\ndef k{i}(ctx):\n    return {i}' for i in range(10))
