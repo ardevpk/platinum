@@ -123,10 +123,20 @@ if [ -z "${GIGA_DIR:-}" ]; then
   [ "$GIGA_TREE" != HEAD ] || git -C "$REPO" diff --quiet HEAD -- verify/giga || log "verify/giga has uncommitted edits; the gate runs the committed $GIGA_REV"
   GIGA_PATHS="verify/giga verify/compat"
   git -C "$REPO" cat-file -e "$GIGA_TREE:packages/sdk-py" 2>/dev/null && GIGA_PATHS="$GIGA_PATHS packages/sdk-py"
+  # A web check (web.cm_qr_link, #3246) builds and serves the candidate's own web app (the lane has no public web):
+  # it needs apps/web and what `bun run build` reads from the repo root (pr-dynamic.py WEB_INPUTS, ~7 MB of sources).
+  # 2026-11-13: without them the gate on 639a6e22e failed Features "not proven: #3246 web.cm_qr_link: skip". A tree
+  # staged before this (giga.py present, apps/web absent) is staged again.
+  WEB=""
+  for w in apps/web docs skills/platinum ptxp/docs ptxp/prompts ptxp/install.sh reports/experience; do
+    git -C "$REPO" cat-file -e "$GIGA_TREE:$w" 2>/dev/null && WEB="$WEB $w"
+  done
+  GIGA_PATHS="$GIGA_PATHS$WEB"
   git -C "$REPO" archive --format=tar "$GIGA_TREE" $GIGA_PATHS | bench "set -e; T=$GIGA_ROOT; G=$GIGA_DIR
-    if [ ! -f \$G/giga.py ]; then rm -rf \$T.stage && mkdir -p \$T.stage && tar -x -C \$T.stage
+    if [ ! -f \$G/giga.py ] || { [ -n '$WEB' ] && [ ! -d \$T/apps/web ]; }; then rm -rf \$T.stage && mkdir -p \$T.stage && tar -x -C \$T.stage
       rm -rf \$T && mkdir -p \$T/verify && mv \$T.stage/verify/giga \$G && mv \$T.stage/verify/compat \$G/compat
       [ ! -d \$T.stage/packages ] || mv \$T.stage/packages \$T/packages
+      for d in apps docs skills ptxp reports; do [ ! -e \$T.stage/\$d ] || mv \$T.stage/\$d \$T/\$d; done
       # The SDK's one runtime dependency (packages/sdk-py pyproject: httpx), for checks that drive it.
       [ ! -d \$T/packages/sdk-py ] || python3 -I -c 'import httpx' 2>/dev/null || apt-get install -y -qq python3-httpx >/dev/null 2>&1 || pip3 install -q --break-system-packages httpx >/dev/null 2>&1 || true
       rm -rf \$T.stage; else cat > /dev/null; fi
