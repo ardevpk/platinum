@@ -232,6 +232,8 @@ def named_checks(pr, sha):
 #   - the lane (CP and two hosts) runs the head's code as root: that is the test. Its credentials are
 #     the lane's own.
 TRUSTED_TREES = "/var/lib/giga/preprod/tree"
+# The web app's build inputs, staged beside verify/giga so a web check can build and serve the commit's own web.
+WEB_INPUTS = ("apps/web", "docs", "skills/platinum", "ptxp/docs", "ptxp/prompts", "ptxp/install.sh", "reports/experience")
 PR_RUNS = "/var/lib/giga-pr/runs"
 
 
@@ -246,12 +248,16 @@ def stage_giga(sha, base=TRUSTED_TREES, owner=None):
     paths = ["verify/giga", "verify/compat"]
     if run(["git", "-C", REPO, "cat-file", "-e", f"{sha}:packages/sdk-py"]).returncode == 0:
         paths.append("packages/sdk-py")
+    # A web check (web.cm_qr_link, #3246) serves the commit's own web app when the target has no public web: it
+    # needs apps/web and what `bun run build` reads from the repo root. About 7 MB of sources, never run as root.
+    paths += [w for w in WEB_INPUTS if run(["git", "-C", REPO, "cat-file", "-e", f"{sha}:{w}"]).returncode == 0]
     tar = subprocess.run(["git", "-C", REPO, "archive", "--format=tar", sha, *paths], capture_output=True).stdout
     script = f"""set -e; T={root}; G={g}
 if [ ! -f $G/giga.py ]; then rm -rf $T.stage && mkdir -p $T.stage && tar -x -C $T.stage
   rm -rf $T && mkdir -p $T/verify && mv $T.stage/verify/giga $G && mv $T.stage/verify/compat $G/compat
   [ ! -d $T.stage/packages ] || mv $T.stage/packages $T/packages
   [ ! -d $T/packages/sdk-py ] || python3 -I -c 'import httpx' 2>/dev/null || apt-get install -y -qq python3-httpx >/dev/null 2>&1 || true
+  for d in apps docs skills ptxp reports; do [ ! -e $T.stage/$d ] || mv $T.stage/$d $T/$d; done
   rm -rf $T.stage; else cat > /dev/null; fi
 """ + (f"""cp /etc/{owner}/targets.json $G/targets.json && chown -R {owner}:{owner} $T && chmod -R go-rwx $T"""
        if owner else "cp -p /opt/giga/targets.json $G/targets.json")

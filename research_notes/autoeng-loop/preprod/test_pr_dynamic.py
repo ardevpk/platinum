@@ -474,3 +474,28 @@ class RelevantSpread(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StageGigaWebInputs(unittest.TestCase):
+    """A web check (web.cm_qr_link) builds the commit's own web app on the lane: the staged tree carries
+    apps/web and what its build reads from the repo root, next to verify/giga."""
+
+    def test_web_inputs_are_archived_and_moved_into_the_tree(self):
+        from unittest.mock import patch, MagicMock
+        archived, scripts = [], []
+
+        def fake_run(cmd, **kw):
+            m = MagicMock(); m.returncode = 0; m.stdout = "3f2b0c8be598\n"; return m
+
+        def fake_sub(cmd, **kw):
+            if cmd[:3] == ["git", "-C", prd.REPO] and "archive" in cmd:
+                archived.append(cmd)
+            else:
+                scripts.append(cmd[-1])
+            m = MagicMock(); m.returncode = 0; m.stdout = b""; m.stderr = b""; return m
+        with patch.object(prd, "run", side_effect=fake_run), patch.object(prd.subprocess, "run", side_effect=fake_sub):
+            prd.stage_giga(SHA, base="/tmp/x", owner="giga-pr")
+        paths = archived[0][archived[0].index(SHA) + 1:]
+        for w in ("verify/giga", "apps/web", "docs", "skills/platinum", "ptxp/docs", "ptxp/prompts", "reports/experience"):
+            self.assertIn(w, paths)
+        self.assertIn("for d in apps docs skills ptxp reports; do", scripts[0])
