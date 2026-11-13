@@ -338,6 +338,106 @@ def relevant_categories(diff_text):
     return [(c, sorted(words[c])) for c, _ in ranked[:RELEVANT_MAX_CATEGORIES]]
 
 
+# A PR that edits a giga check runs THAT check, from its own giga, as a named check: it must pass on the lane before
+# merge. 2026-11-12 #3291 rewrote files.deep.upload_cap_and_throughput to probe a 1 TiB declared upload; its unit
+# test's fake server answered JSON, Bun.serve answers a bare 413, and no lane run ever ran the PR's copy (the full
+# suite runs main's checks, "tested your change" picked 12 volume checks), so it merged and failed every head after.
+CHANGED_MAX_CHECKS = 6
+_CHECK_DECO = re.compile(r"""@check\(\s*["']([\w.\-]+)["']""")
+_CHECK_KIND = re.compile(r"""kind\s*=\s*["'](\w+)["']""")
+_TOP_DEF = re.compile(r"(?:async\s+)?def\s+(\w+)\s*\(")
+_TOP_CONST = re.compile(r"([A-Za-z_]\w*)\s*(?::[^=]+)?=(?!=)")
+
+
+def _spans(text):
+    """The top-level units of a giga checks file: [(kind, name, check_kind, first, last)], 1-based inclusive.
+    kind is 'check' (an @check function, its decorator lines included), 'def' (any other function) or 'const'
+    (a module-level assignment); check_kind is the @check kind (correctness, perf) or None."""
+    lines = text.splitlines()
+    out, cur = [], None          # cur = [kind, name, check_kind, first, seen_def]
+
+    def close(last):
+        if cur:
+            out.append((cur[0], cur[1], cur[2], cur[3], max(cur[3], last)))
+
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        top = ln[:1] not in ("", " ", "\t", "#", ")", "]", "}")
+        if not top:
+            i += 1
+            continue
+        if ln.startswith("@"):
+            if cur and cur[4]:
+                close(i)
+                cur = None
+            if cur is None:
+                cur = ["def", None, None, i + 1, False]
+            if ln.startswith("@check("):
+                j, deco = i, []
+                while j < len(lines) and not _TOP_DEF.match(lines[j]):
+                    deco.append(lines[j])
+                    j += 1
+                text_d = "\n".join(deco)
+                m = _CHECK_DECO.search(text_d)
+                if m:
+                    k = _CHECK_KIND.search(text_d)
+                    cur[0], cur[1], cur[2] = "check", m.group(1), (k.group(1) if k else "correctness")
+        elif _TOP_DEF.match(ln):
+            if cur and not cur[4]:
+                cur[4] = True
+                if cur[1] is None:
+                    cur[1] = _TOP_DEF.match(ln).group(1)
+            else:
+                close(i)
+                cur = ["def", _TOP_DEF.match(ln).group(1), None, i + 1, True]
+        else:
+            close(i)
+            m = _TOP_CONST.match(ln)
+            cur = ["const", m.group(1), None, i + 1, True] if m else None
+        i += 1
+    close(len(lines))
+    return out
+
+
+def changed_checks(diff_text, sources):
+    """The correctness checks a PR's diff (-U0, new-side line numbers) edits in giga checks files, directly first,
+    then the checks that call an edited helper or read an edited constant (one level), at most CHANGED_MAX_CHECKS.
+    sources = {path: the file's text at the tested commit}. Perf checks measure, they do not prove: left out."""
+    touched, path = {}, None
+    for line in (diff_text or "").splitlines():
+        if line.startswith("+++ "):
+            path = line[6:] if line.startswith("+++ b/") else None
+            continue
+        m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", line)
+        if m and path:
+            first, n = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
+            touched.setdefault(path, set()).update(range(first, first + n) if n else (first, first + 1))
+    direct, helpers, spans_by_path = [], set(), {}
+    for p, lines in touched.items():
+        if p not in sources:
+            continue
+        spans = spans_by_path[p] = _spans(sources[p])
+        for kind, name, ckind, a, b in spans:
+            if not any(a <= n <= b for n in lines):
+                continue
+            if kind == "check":
+                if ckind == "correctness" and name not in direct:
+                    direct.append(name)
+            elif name:
+                helpers.add(name)
+    via = []
+    if helpers:
+        pat = re.compile(r"\b(" + "|".join(re.escape(h) for h in sorted(helpers)) + r")\b")
+        for p, spans in spans_by_path.items():
+            body = sources[p].splitlines()
+            for kind, name, ckind, a, b in spans:
+                if kind == "check" and ckind == "correctness" and name not in direct and name not in via \
+                        and pat.search("\n".join(body[a - 1:b])):
+                    via.append(name)
+    return (direct + via)[:CHANGED_MAX_CHECKS]
+
+
 def steps_script(gdir, checks, outdir, perf=None, full=None, guard=None, relevant=None):
     """The steps lane-roll.sh runs inside its own lane hold, as giga-pr (RUN_AS): the named checks, at
     prod's DB round trip. Nothing here is root's: the lane CP key is giga-pr's lane-only copy.
@@ -391,8 +491,12 @@ def steps_script(gdir, checks, outdir, perf=None, full=None, guard=None, relevan
         cats = ",".join(c for c, _ in relevant)
         src = gdir
         lines += [f"cd {shlex.quote(src)}",
-                  f"REL=$(python3 -I giga.py list 2>/dev/null | awk -v cats=',{cats},' "
-                  "'$2==\"correctness\" && ($4==\"light\" || $4==\"heavy\") && index(cats, \",\" $3 \",\")' "
+                  # An even share per category (#3300, 2026-11-12: files, volume, exec gave 12 volume checks and
+                  # none of the files checks the PR changed), the checks the PR names or edits left out (they run).
+                  f"REL=$(python3 -I giga.py list 2>/dev/null | awk -v cats=',{cats},' -v skip=',{','.join(checks)},' "
+                  f"-v per={-(-RELEVANT_MAX_CHECKS // max(1, len(relevant)))} "
+                  "'$2==\"correctness\" && ($4==\"light\" || $4==\"heavy\") && index(cats, \",\" $3 \",\") "
+                  "&& !index(skip, \",\" $1 \",\") && n[$3]++ < per' "
                   f"| awk '{{print $1}}' | head -{RELEVANT_MAX_CHECKS} | paste -sd, -)",
                   f"echo \"[$(date -u +%T)] tested your change: categories {cats}: ${{REL:-none}} x{RELEVANT_REPEATS}\"",
                   f'if [ -n "$REL" ]; then for i in $(seq {RELEVANT_REPEATS}); do timeout 300 python3 -I giga.py run '

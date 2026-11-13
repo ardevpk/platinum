@@ -257,6 +257,28 @@ def pr_diff(tested, head, files):
     return r.stdout if r.returncode == 0 else ""
 
 
+def pr_changed_checks(tested, head, files):
+    """The giga correctness checks this PR edits (prd.changed_checks), read from the tested commit: they run from
+    its own giga as named checks and must pass. [] when it edits none or the diff cannot be read."""
+    giga = [f for f in (files or []) if f.startswith("verify/giga/") and f.endswith(".py")
+            and not re.search(r"(^|/)test_[^/]*\.py$", f)]
+    if not giga:
+        return []
+    base = None
+    if tested != head:
+        parents = re.findall(r"^parent ([0-9a-f]{40})$", git("cat-file", "commit", tested).stdout, re.M)
+        base = parents[0] if len(parents) == 2 else None
+    r = git("diff", "-U0", base or "refs/heads/main", tested, "--", *giga[:50], timeout=120)
+    if r.returncode != 0:
+        return []
+    sources = {}
+    for f in giga[:50]:
+        t = git("show", f"{tested}:{f}")
+        if t.returncode == 0:
+            sources[f] = t.stdout
+    return prd.changed_checks(r.stdout, sources)
+
+
 def with_your_change(desc, rel):
     """The status line with '· your change: <first category>[+k] p/n' before '· lane', shortest form that fits
     GitHub's 139 characters (#3300, 2026-11-12: 'files+volume+exec 36/36' made it 140 and the part was dropped)."""
@@ -707,6 +729,10 @@ def run_one(pr, sha, mode=""):
     if not checks and mode != "regress":
         write_result(pr, sha, "failure", f"no dynamic test: {ev or f'evidence/{pr}-*.json'} names no verify/giga check")
         return
+    edited = [c for c in pr_changed_checks(tested, sha, files) if c not in checks]
+    if edited:
+        log(f"#{pr} {sha[:9]}: edits giga check(s) {', '.join(edited)}: they run from this PR's giga and must pass")
+        checks = checks + edited
     main_sha = git("rev-parse", "refs/heads/main").stdout.strip()
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     outdir = f"{RUNS}/pr-{pr}-{sha[:12]}-{stamp}"

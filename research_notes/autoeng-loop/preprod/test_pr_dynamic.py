@@ -321,5 +321,119 @@ class LaneRollHoldsThePrHeadAway(unittest.TestCase):
         self.assertIn("K=${PT_LANE_KEYS:-/root/.ssh}; CP_KEY=$K/lane_cp_ed25519; HOST_KEY=$K/lane_hosts_ed25519", self.src)
 
 
+CHECKS_PY = """import os
+
+UPLOAD_CAP = 16 * 1024 * 1024
+OTHER = 3
+
+
+def _helper(ctx):
+    return UPLOAD_CAP + 1
+
+
+def _unused(ctx):
+    return OTHER
+
+
+@check("files.deep.cap", "files", cost="heavy")
+def cap(ctx):
+    \\"\\"\\"doc\\"\\"\\"
+    return _helper(ctx)
+
+
+@check("files.deep.plain", "files")
+def plain(ctx):
+    x = 1
+    return x
+
+
+@check(
+    "files.deep.multi",
+    "files",
+    kind="correctness",
+)
+def multi(ctx):
+    return UPLOAD_CAP
+
+
+@check("files.perf.speed", "files", kind="perf")
+def speed(ctx):
+    return _helper(ctx)
+"""
+
+
+def _line(text, needle):
+    return text.splitlines().index(needle) + 1
+
+
+class EditedChecks(unittest.TestCase):
+    """A PR that edits a giga check runs that check (2026-11-12: #3291's upload_cap rewrite never ran on the lane)."""
+    P = "verify/giga/checks_x.py"
+
+    def diff(self, *hunks):
+        return "\n".join([f"--- a/{self.P}", f"+++ b/{self.P}", *hunks])
+
+    def test_an_edited_check_body_names_that_check(self):
+        n = _line(CHECKS_PY, "    x = 1")
+        self.assertEqual(prd.changed_checks(self.diff(f"@@ -{n},1 +{n},1 @@", "-    x = 0", "+    x = 1"),
+                                            {self.P: CHECKS_PY}), ["files.deep.plain"])
+
+    def test_an_edited_helper_names_its_callers_but_not_perf_checks(self):
+        n = _line(CHECKS_PY, "    return UPLOAD_CAP + 1")
+        got = prd.changed_checks(self.diff(f"@@ -{n} +{n} @@"), {self.P: CHECKS_PY})
+        self.assertEqual(got, ["files.deep.cap"])          # speed calls it too, but it is a perf check
+
+    def test_an_edited_constant_names_the_checks_that_read_it(self):
+        n = _line(CHECKS_PY, "UPLOAD_CAP = 16 * 1024 * 1024")
+        got = prd.changed_checks(self.diff(f"@@ -{n} +{n} @@"), {self.P: CHECKS_PY})
+        self.assertEqual(sorted(got), ["files.deep.multi"])  # _helper reads it, but only one level: cap is not named
+
+    def test_a_multiline_decorator_is_read(self):
+        n = _line(CHECKS_PY, '    kind="correctness",')
+        self.assertEqual(prd.changed_checks(self.diff(f"@@ -{n} +{n} @@"), {self.P: CHECKS_PY}), ["files.deep.multi"])
+
+    def test_a_pure_deletion_hunk_counts_the_lines_around_it(self):
+        n = _line(CHECKS_PY, "    x = 1")
+        self.assertEqual(prd.changed_checks(self.diff(f"@@ -{n + 1},2 +{n},0 @@"), {self.P: CHECKS_PY}),
+                         ["files.deep.plain"])
+
+    def test_an_unused_helper_or_a_file_without_source_names_nothing(self):
+        n = _line(CHECKS_PY, "    return OTHER")
+        self.assertEqual(prd.changed_checks(self.diff(f"@@ -{n} +{n} @@"), {self.P: CHECKS_PY}), [])
+        self.assertEqual(prd.changed_checks(self.diff("@@ -1 +1 @@"), {}), [])
+        self.assertEqual(prd.changed_checks("", {self.P: CHECKS_PY}), [])
+
+    def test_at_most_the_cap(self):
+        src = "\n\n".join(f'@check("c.k{i}", "c")\ndef k{i}(ctx):\n    return {i}' for i in range(10))
+        got = prd.changed_checks(self.diff(f"@@ -1,{len(src.splitlines())} +1,{len(src.splitlines())} @@"), {self.P: src})
+        self.assertEqual(got, [f"c.k{i}" for i in range(prd.CHANGED_MAX_CHECKS)])
+
+
+class RelevantSpread(unittest.TestCase):
+    """The 'tested your change' slots spread over the categories (#3300: 12 volume checks, no files check)."""
+
+    def test_each_category_gets_its_share_and_named_checks_are_left_out(self):
+        import subprocess, tempfile
+        rows = [f"volume.v{i} correctness volume light" for i in range(20)] + \
+               [f"files.f{i} correctness files heavy" for i in range(20)] + \
+               ["files.deep.cap correctness files heavy", "exec.e0 correctness exec light", "exec.p0 perf exec light",
+                "volume.d0 correctness volume destructive"]
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "giga.py"), "w") as f:
+                f.write("import sys\nprint(" + repr("\n".join(rows)) + ")\n")
+            script = prd.steps_script(d, ["files.deep.cap"], d, relevant=[("volume", ["volume"]), ("files", ["upload"]),
+                                                                           ("exec", ["exec"])])
+            rel = next(l for l in script.splitlines() if l.startswith("REL=$("))
+            out = subprocess.run(["bash", "-c", f"cd {d} && {rel} && echo \"$REL\""], capture_output=True, text=True).stdout.strip()
+        got = out.split(",")
+        self.assertEqual(len(got), 9)                       # 4 volume, 4 files, the one exec correctness check
+        self.assertEqual(sum(c.startswith("volume.") for c in got), 4)
+        self.assertEqual(sum(c.startswith("files.") for c in got), 4)
+        self.assertIn("exec.e0", got)
+        self.assertNotIn("files.deep.cap", got)             # it runs as a named check
+        self.assertNotIn("exec.p0", got)
+        self.assertNotIn("volume.d0", got)
+
+
 if __name__ == "__main__":
     unittest.main()

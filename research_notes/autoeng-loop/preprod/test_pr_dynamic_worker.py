@@ -756,6 +756,28 @@ class TestedYourChange(unittest.TestCase):
         self.assertEqual(calls[-1][-1], "apps/api/src/x.ts")
         self.assertNotIn("apps/api/src/x.test.ts", calls[-1])
 
+    def test_edited_checks_read_only_giga_check_files(self):
+        calls = []
+        class R:
+            def __init__(self, out):
+                self.returncode, self.stdout = 0, out
+        src = '@check("files.deep.cap", "files")\ndef cap(ctx):\n    return 1\n'
+        def fake(*a, **k):
+            calls.append(a)
+            if a[0] == "diff":
+                return R("--- a/verify/giga/checks_x.py\n+++ b/verify/giga/checks_x.py\n@@ -3 +3 @@\n")
+            return R(src)
+        saved = w.git
+        w.git = fake
+        try:
+            self.assertEqual(w.pr_changed_checks("h" * 40, "h" * 40, ["apps/api/src/x.ts", "verify/giga/test_x.py"]), [])
+            self.assertEqual(calls, [], "no giga checks file: no git call")
+            self.assertEqual(w.pr_changed_checks("h" * 40, "h" * 40, ["verify/giga/checks_x.py", "verify/giga/test_x.py"]),
+                             ["files.deep.cap"])
+        finally:
+            w.git = saved
+        self.assertNotIn("verify/giga/test_x.py", calls[0])
+
     def test_a_light_only_pr_has_no_relevant_change(self):
         # #3282: evidence/pr_report.py prints 'volume', 'resume', 'exec'; none of it ships in the product
         saved = w.git
