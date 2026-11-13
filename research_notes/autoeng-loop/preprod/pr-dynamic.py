@@ -677,7 +677,12 @@ def summarize(text, rows, checks, sha, rc, may_skip=()):
     which = f" ({named})" if named else ""
     why = ("" if roll_ok and proof_ok else
            f"light suite failed{which}, dynamic tests not run · " if "FAIL proof" in roll else
-           f"lane roll failed ({roll.split('FAIL', 1)[-1].strip()[:50] or 'no verdict'}) · " if not roll_ok else
+           # The roll passed but the run did not end cleanly (a step killed, the hold dropped): say that, not "roll
+           # failed (PASS roll ...)". #3246 2026-11-13: its heavy tier was killed mid-run and the line read as a
+           # roll failure whose own verdict was PASS.
+           (f"lane run ended {'killed' if rc in (137, -9) else f'with exit {rc}'} after the roll passed · "
+            if "PASS roll" in roll else
+            f"lane roll failed ({roll.split('FAIL', 1)[-1].strip()[:50] or 'no verdict'}) · ") if not roll_ok else
            f"light suite failed{which} · ")
     # A FAIL proof line carries giga's exit code, not its counts; lane-roll logs them on its "proof:" line.
     proof = proof or PROOF_COUNTS.search(text)

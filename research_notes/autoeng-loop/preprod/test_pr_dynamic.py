@@ -488,6 +488,18 @@ class GateLongestFirst(unittest.TestCase):
             self.assertEqual(run(), "[]")
 
 
+class RollPassedButRunDidNotEnd(unittest.TestCase):
+    def test_a_killed_run_after_a_passing_roll_is_not_called_a_roll_failure(self):
+        ok, desc, _, _ = prd.summarize(PASS_ROLL, {CHECK: {"status": "fail"}}, [CHECK], SHA, 137)
+        self.assertFalse(ok)
+        self.assertIn("lane run ended killed after the roll passed", desc)
+        self.assertNotIn("lane roll failed (PASS", desc)
+        ok, desc, _, _ = prd.summarize(PASS_ROLL, {CHECK: ROW_OK}, [CHECK], SHA, 3)
+        self.assertIn("lane run ended with exit 3 after the roll passed", desc)
+        ok, desc, _, _ = prd.summarize("FAIL proof git:aaaaaaaaaaaa; giga exit 1", {}, [CHECK], SHA, 1)
+        self.assertNotIn("after the roll passed", desc)
+
+
 class RelevantSpread(unittest.TestCase):
     """The 'tested your change' slots spread over the categories (#3300: 12 volume checks, no files check)."""
 
