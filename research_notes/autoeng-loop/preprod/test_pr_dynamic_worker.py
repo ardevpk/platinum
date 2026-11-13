@@ -933,3 +933,29 @@ class RollArtifacts(unittest.TestCase):
             w.drop_roll_artifacts(t)
             self.assertEqual(sorted(os.listdir(t)), ["remote.sh", "roll.log", "status"])
             w.drop_roll_artifacts(t)                    # twice: nothing left to drop, no error
+
+
+class StageWebInputs(unittest.TestCase):
+    """2026-11-13: the worker's stage() copied only verify/giga, so web.cm_qr_link (#3246) found no apps/web on
+    every lane run and skipped. A commit's web build inputs now sit beside verify/giga."""
+
+    def test_stage_carries_the_web_app_and_its_build_inputs(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            repo = os.path.join(d, "repo")
+            for rel, body in (("verify/giga/giga.py", "x"), ("verify/compat/c.py", "x"), ("apps/web/package.json", "{}"),
+                              ("docs/a.md", "a"), ("skills/platinum/SKILL.md", "s"), ("ptxp/install.sh", "i"),
+                              ("apps/api/src/server.ts", "never staged")):
+                os.makedirs(os.path.dirname(os.path.join(repo, rel)), exist_ok=True)
+                open(os.path.join(repo, rel), "w").write(body)
+            for c in (["init", "-q"], ["add", "-A"], ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "t"]):
+                subprocess.run(["git", "-C", repo, *c], check=True, capture_output=True)
+            sha = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+            with mock.patch.object(w, "G", repo), mock.patch.object(w.shutil, "copy"):
+                g = w.stage(sha, os.path.join(d, "head"))
+            root = os.path.dirname(os.path.dirname(g))
+            self.assertTrue(os.path.isfile(os.path.join(g, "giga.py")))
+            for rel in ("apps/web/package.json", "docs/a.md", "skills/platinum/SKILL.md", "ptxp/install.sh"):
+                self.assertTrue(os.path.isfile(os.path.join(root, rel)), rel)
+            self.assertFalse(os.path.exists(os.path.join(root, "apps/api")))   # only the web inputs
+            self.assertFalse(os.path.exists(f"{root}.stage"))

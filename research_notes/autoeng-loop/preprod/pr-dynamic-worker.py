@@ -380,6 +380,19 @@ def named_checks(pr, sha):
     return ids, (f"evidence/{files[0]}" if files else None)
 
 
+def prefetch_blobs(sha, paths):
+    """The mirror is blob:none: git archive would fetch each missing blob in its own round trip (hundreds for
+    apps/web). Fetch them in one batch first; on any failure archive still fetches them lazily."""
+    r = git("rev-list", "--objects", "--missing=print", sha, "--", *paths)
+    missing = [ln[1:].strip() for ln in r.stdout.splitlines() if ln.startswith("?")] if r.returncode == 0 else []
+    for i in range(0, len(missing), 1000):
+        try:
+            git("-c", "fetch.negotiationAlgorithm=noop", "fetch", "-q", "--no-tags", "--no-write-fetch-head",
+                "--recurse-submodules=no", "--filter=blob:none", "origin", *missing[i:i + 1000], timeout=300)
+        except subprocess.TimeoutExpired:
+            return
+
+
 def stage(sha, base):
     """A commit's verify/giga (+ verify/compat, packages/sdk-py) under base/<rev>, giga-pr's, with its
     lane-only targets.json. Returns the giga dir."""
@@ -388,6 +401,11 @@ def stage(sha, base):
     paths = ["verify/giga", "verify/compat"]
     if git("cat-file", "-e", f"{sha}:packages/sdk-py").returncode == 0:
         paths.append("packages/sdk-py")
+    # A web check (web.cm_qr_link, #3246) builds and serves the commit's own web app on the lane, which has no
+    # public web: it needs apps/web and what `bun run build` reads from the repo root (prd.WEB_INPUTS, ~7 MB).
+    # 2026-11-13: only pr-dynamic.py's stage_giga staged them, so every lane run of #3246 skipped the check.
+    paths += [w for w in prd.WEB_INPUTS if git("cat-file", "-e", f"{sha}:{w}").returncode == 0]
+    prefetch_blobs(sha, paths)
     st = f"{root}.stage"
     shutil.rmtree(st, ignore_errors=True)
     os.makedirs(st)
@@ -401,6 +419,9 @@ def stage(sha, base):
         shutil.move(f"{st}/verify/compat", f"{root}/verify/giga/compat")
     if os.path.isdir(f"{st}/packages"):
         shutil.move(f"{st}/packages", f"{root}/packages")
+    for d in sorted({w.split("/")[0] for w in prd.WEB_INPUTS}):
+        if os.path.exists(f"{st}/{d}"):
+            shutil.move(f"{st}/{d}", f"{root}/{d}")
     shutil.rmtree(st, ignore_errors=True)
     shutil.copy(f"/etc/{USER}/targets.json", f"{root}/verify/giga/targets.json")
     sh(["chown", "-R", f"{USER}:{USER}", root])
