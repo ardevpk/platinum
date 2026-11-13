@@ -518,6 +518,17 @@ class NodeShareTarget(unittest.TestCase):
             self.assertEqual(run(), "lane-ns")
 
 
+class GateStagesTheWeb(unittest.TestCase):
+    def test_the_release_gate_stages_the_same_web_inputs_as_pr_runs(self):
+        # 2026-11-13: PR runs staged apps/web (WEB_INPUTS) and the gate did not, so 639a6e22e's gate skipped
+        # web.cm_qr_link and failed Features. The gate keeps its own copy of the list; this keeps the two equal.
+        import re
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "preprod-gate.sh")).read()
+        m = re.search(r"for w in (apps/web[^;]*); do", src)
+        self.assertIsNotNone(m, "preprod-gate.sh no longer stages the web inputs in a 'for w in apps/web ...' loop")
+        self.assertEqual(m.group(1).split(), list(prd.WEB_INPUTS))
+
+
 class RelevantSpread(unittest.TestCase):
     """The 'tested your change' slots spread over the categories (#3300: 12 volume checks, no files check)."""
 
