@@ -224,20 +224,43 @@ func TestBigVolExt4(t *testing.T) {
 		}
 		return fs, f
 	}
+	vid := VidOf("vc_01J00000000000000000000001")
+	var want string
+	if os.Getenv("PT_BIGVOL_STREAM_ONLY") != "1" {
+		st := NewMemStore()
+		peakReset()
+		fs, f := open(before)
+		t0 := time.Now()
+		ops, err := FullIndex(ctx, fs, vid)
+		fs.Kill()
+		f.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		walk := time.Since(t0)
+		walkPeak := vmHWM()
+		t1 := time.Now()
+		x, err := WriteIndex(ctx, st, "org", nil, ops)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stored int64
+		for _, b := range st.objs {
+			stored += int64(len(b))
+		}
+		t.Logf("full walk of %d paths: %v (peak rss %d MiB), WriteIndex %v: %d pages, %d MiB stored, index.bin %d KiB, peak rss %d MiB",
+			len(ops), walk, walkPeak, time.Since(t1), len(x.Root.Pages)+len(x.Root.InoPages), stored>>20, len(x.Raw)>>10, vmHWM())
+		want = x.Sha
+	}
+	// The same index streamed (fullstream.go): the walk pages as it goes.
 	st := NewMemStore()
+	pageCache = newCountLRU[[]Entry](384)
 	peakReset()
 	fs, f := open(before)
 	t0 := time.Now()
-	ops, err := FullIndex(ctx, fs, VidOf("vc_01J00000000000000000000001"))
+	base, err := WriteSortedIndex(ctx, st, "org", fs, vid)
 	fs.Kill()
 	f.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	walk := time.Since(t0)
-	walkPeak := vmHWM()
-	t1 := time.Now()
-	base, err := WriteIndex(ctx, st, "org", nil, ops)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,9 +268,11 @@ func TestBigVolExt4(t *testing.T) {
 	for _, b := range st.objs {
 		stored += int64(len(b))
 	}
-	t.Logf("full walk of %d paths: %v (peak rss %d MiB), WriteIndex %v: %d pages, %d MiB stored, index.bin %d KiB, peak rss %d MiB",
-		len(ops), walk, walkPeak, time.Since(t1), len(base.Root.Pages)+len(base.Root.InoPages), stored>>20, len(base.Raw)>>10, vmHWM())
-	ops = nil
+	t.Logf("streamed full index of %d paths: %v, %d pages, %d MiB stored, index.bin %d KiB, peak rss %d MiB (of which the stored pages, in memory here: %d MiB), same index as BuildIndex: %v",
+		base.Root.EntryCount, time.Since(t0), len(base.Root.Pages)+len(base.Root.InoPages), stored>>20, len(base.Raw)>>10, vmHWM(), stored>>20, want == "" || want == base.Sha)
+	if want != "" && want != base.Sha {
+		t.Fatalf("streamed index %s, BuildIndex %s", base.Sha, want)
+	}
 	if after == "" || dirtyPath == "" {
 		return
 	}
