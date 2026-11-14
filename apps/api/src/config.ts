@@ -2404,9 +2404,12 @@ export const VOL_TIER_DEFAULTS: Record<string, VolDefaults> = {
  * The size classes an empty image exists for. volMaxGiB always resolves to one
  * of them. The tiers stop at 100; the larger classes are for org overrides,
  * and their empty images are built on their first create, not ahead
- * (VOL_EAGER_EMPTY_MAX_GIB): a 40 TiB one is 21 GB of ext4 metadata to upload.
+ * (VOL_EAGER_EMPTY_MAX_GIB). Past 40 TiB pt-volfs mkfs allocates in clusters
+ * (bigalloc) so the filesystem keeps at most 2^18 groups: an empty 1 PiB or
+ * 10 PiB image is a few hundred 1 MiB blocks of metadata, not a block every
+ * 2 GiB of its size.
  */
-export const VOL_SIZE_CLASSES_GIB = [10, 50, 100, 1024, 16384, 40960] as const;
+export const VOL_SIZE_CLASSES_GIB = [10, 50, 100, 1024, 16384, 40960, 131072, 1048576, 10485760] as const;
 /** The largest size class every store gets its empty image for ahead of a create. */
 export const VOL_EAGER_EMPTY_MAX_GIB = 100;
 /** Volume limit fields an org override may carry. */

@@ -117,3 +117,17 @@ describe('growImage', () => {
     expect(s.objs.has('dst/image.json')).toBe(false);
   });
 });
+
+describe('growImage past 8 PiB', () => {
+  test('a 10 PiB size (no safe integer, a whole number of blocks) is exact through image.json', async () => {
+    const s = store(10 * GIB, {});
+    const to = 10 * 1024 * 1024 * GIB; // 10 PiB = 2^53.3 bytes
+    expect(Number.isSafeInteger(to)).toBe(false);
+    const out = (await growImage(s.io, s.imageSha, to))!;
+    expect(out.sizeBytes).toBe(to);
+    const d = parseImageJson(s.objs.get('dst/image.json')!);
+    expect(d.sizeBytes).toBe(to);
+    expect(d.segments.length).toBe(to / BLOCK_SIZE / SEGMENT_BLOCKS);
+    await expect(growImage(s.io, s.imageSha, to + 4096)).rejects.toThrow('bad size');
+  });
+});

@@ -12,7 +12,7 @@
 // The image never shrinks.
 
 import { createHash } from 'node:crypto';
-import { BLOCK_SIZE, SEGMENT_BLOCKS, parseImageJson, type ImageDescriptor } from './format';
+import { BLOCK_SIZE, SEGMENT_BLOCKS, isImageSize, parseImageJson, type ImageDescriptor } from './format';
 import { decodeEnvelope } from './s3';
 
 const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
@@ -65,7 +65,7 @@ export type GrowIO = {
  * before image.json, so a reader that finds the image finds what it names.
  */
 export async function growImage(io: GrowIO, imageSha: string, toBytes: number): Promise<{ imageSha: string; sizeBytes: number } | null> {
-  if (!Number.isSafeInteger(toBytes) || toBytes <= 0 || toBytes % BLOCK_SIZE !== 0) throw new Error(`grow: bad size ${toBytes}`);
+  if (!isImageSize(toBytes)) throw new Error(`grow: bad size ${toBytes}`);
   const raw = await io.image();
   if (!raw) throw new Error(`grow: image.json ${imageSha} not found`);
   if (sha256(raw) !== imageSha) throw new Error(`grow: image.json hashes to ${sha256(raw)}, want ${imageSha}`);
