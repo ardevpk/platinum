@@ -15,11 +15,13 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sys/unix"
 )
 
@@ -189,6 +191,46 @@ func bigVolVold(t *testing.T, size int64) {
 	t.Logf("clone of the map: %v", time.Since(t4))
 }
 
+// zMemStore is memStore holding each block zstd-compressed.
+type zMemStore struct {
+	mu sync.Mutex
+	m  map[string][]byte
+}
+
+var (
+	zEnc, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest))
+	zDec, _ = zstd.NewReader(nil)
+)
+
+func (s *zMemStore) Get(_ context.Context, org, sha string) ([]byte, error) {
+	s.mu.Lock()
+	b, ok := s.m[org+"/"+sha]
+	s.mu.Unlock()
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	return zDec.DecodeAll(b, nil)
+}
+
+func (s *zMemStore) Put(_ context.Context, org string, raw []byte) (string, bool, error) {
+	h := sum(raw).String()
+	z := zEnc.EncodeAll(raw, nil)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.m[org+"/"+h]; ok {
+		return h, false, nil
+	}
+	s.m[org+"/"+h] = z
+	return h, true, nil
+}
+
+func (s *zMemStore) Has(_ context.Context, org, sha string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.m[org+"/"+sha]
+	return ok, nil
+}
+
 // latencyStore adds a fixed latency to every GET of a block, as an object
 // store's first byte.
 type latencyStore struct {
@@ -301,6 +343,10 @@ func bigVolColdOpen(t *testing.T, size int64, imgPath string, lat time.Duration)
 		t.Fatalf("%s is %d bytes, want %d", imgPath, st.Size(), size)
 	}
 	src, _, objs := newFastMount(t, size, false)
+	// Blocks held compressed: an empty image made with the plain geometry
+	// has a mostly-zero metadata block every 2 GiB (67k at 128 TiB), which
+	// whole would not fit in the test's memory.
+	src.d.cfg.Store = &zMemStore{m: map[string][]byte{}}
 	// The image's data regions, a block at a time.
 	used := map[int64]bool{}
 	buf := make([]byte, BlockSize)
@@ -319,8 +365,13 @@ func bigVolColdOpen(t *testing.T, size int64, imgPath string, lat time.Duration)
 			}
 			if !isZero(buf) {
 				used[b] = true
-				if err := src.writeAt(ctx, buf, b*BlockSize); err != nil {
-					t.Fatal(err)
+				// Its non-zero pages only: the rest reads as zeros.
+				for p := 0; p < BlockSize; p += 4096 {
+					if !isZero(buf[p : p+4096]) {
+						if err := src.writeAt(ctx, buf[p:p+4096], b*BlockSize+int64(p)); err != nil {
+							t.Fatal(err)
+						}
+					}
 				}
 			}
 		}
