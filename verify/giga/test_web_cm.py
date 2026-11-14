@@ -185,6 +185,11 @@ class WebBuildError(unittest.TestCase):
         self.assertIn("Module not found: Can't resolve '@/lib/cm-missing'", msg)
         self.assertTrue(msg.endswith('exited with code 1\n'))
 
+    def test_a_font_download_failure_is_recognised(self):
+        self.assertTrue(c._font_fetch_failed("Module not found: Can't resolve '@vercel/turbopack-next/internal/font/google/font'"))
+        self.assertTrue(c._font_fetch_failed("Failed to fetch font `Inter`. URL: https://fonts.googleapis.com/css2?family=Inter"))
+        self.assertFalse(c._font_fetch_failed("Module not found: Can't resolve '@/lib/cm-missing'"))
+
     def test_without_a_named_line_it_is_the_tail(self):
         out = "x" * 1000 + "boom\n"
         self.assertEqual(c._build_error(out), out[-300:])

@@ -134,6 +134,14 @@ def _node_env(top: pathlib.Path) -> dict:
     return env
 
 
+FONT_RETRY_S = 20
+
+
+def _font_fetch_failed(out: str) -> bool:
+    """A build that failed because next/font/google could not download its fonts (a network hiccup, not the code)."""
+    return bool(re.search(r"internal/font/google|next/font/google|fonts\.(googleapis|gstatic)\.com|Failed to fetch font", out))
+
+
 def _build_error(out: str, tail: int = 300) -> str:
     """What to print for a failed install/build: the lines that NAME the problem, then the tail. Next prints
     "Module not found: Can't resolve 'x'" well above its closing stack, so the last 300 characters alone said only
@@ -170,6 +178,13 @@ def _built(repo: pathlib.Path) -> pathlib.Path:
         env = _node_env(top)
         for cmd, limit in (([_bun(), "install", "--frozen-lockfile"], 600), ([_bun(), "--bun", "run", "build"], 900)):
             r = subprocess.run(cmd, cwd=web, env=env, capture_output=True, text=True, timeout=limit)
+            if r.returncode != 0 and _font_fetch_failed(r.stdout + r.stderr):
+                # next/font/google downloads the fonts at build time, and Turbopack reports a failed download as
+                # "Module not found: Can't resolve '@vercel/turbopack-next/internal/font/google/font'" (seen on a
+                # laptop 2026-11-13, where only a clean .next and a rebuild fixed it). One retry from a clean .next.
+                shutil.rmtree(web / ".next", ignore_errors=True)
+                time.sleep(FONT_RETRY_S)
+                r = subprocess.run(cmd, cwd=web, env=env, capture_output=True, text=True, timeout=limit)
             if r.returncode != 0:
                 shutil.rmtree(top, ignore_errors=True)
                 raise Fail(f"local web build failed at {' '.join(cmd[1:])}: {_build_error(r.stdout + r.stderr)}")
