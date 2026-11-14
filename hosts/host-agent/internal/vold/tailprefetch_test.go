@@ -205,6 +205,32 @@ func TestExt4DataBlocks(t *testing.T) {
 	}
 }
 
+// A bigalloc block bitmap holds a bit a cluster: a cluster of 2 MiB in use
+// names both its image blocks, and one of 64 KiB the image block it is in.
+func TestExt4DataBlocksBigalloc(t *testing.T) {
+	const bs = 4096
+	perImg := int64(BlockSize / bs)
+	for _, c := range []int64{2 * perImg, 16} {
+		perGroup := 8 * bs * c // 32768 clusters
+		g := &ext4Geom{size: 2 * perGroup * bs, bs: bs, perGroup: perGroup, cluster: c, inodeSize: 256, inodesPerGroup: 16,
+			groups: []ext4Group{{blockBitmap: 1, inodeTable: 2}, {blockBitmap: 3, inodeTable: 4}}}
+		bitmaps := map[int64][]byte{1: make([]byte, bs), 3: make([]byte, bs)}
+		var want []int64
+		for _, cl := range []int64{100, 32768 + 7} { // a cluster in each group
+			bitmaps[1+2*(cl/32768)][(cl%32768)/8] |= 1 << (cl % 8)
+			fsb := cl * c
+			for ib := fsb / perImg; ib <= (fsb+c-1)/perImg; ib++ {
+				want = append(want, ib)
+			}
+		}
+		read := func(off int64, p []byte) error { copy(p, bitmaps[off/bs]); return nil }
+		got, ok, err := g.dataBlocks(context.Background(), read, 100)
+		if err != nil || !ok || !slices.Equal(got, want) {
+			t.Fatalf("cluster %d blocks: got %v %v %v, want %v", c, got, ok, err, want)
+		}
+	}
+}
+
 // The journal's extents come from the superblock's copy of its inode.
 func TestExt4GeomReadsJournalExtents(t *testing.T) {
 	read := craftedSB(func(sb []byte) {

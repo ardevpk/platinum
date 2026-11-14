@@ -280,7 +280,7 @@ func (g *ext4Geom) dataBlocks(ctx context.Context, read func(off int64, p []byte
 		}
 		// One bit a cluster (a block but for bigalloc): bit j is blocks
 		// [start+j*c, start+(j+1)*c).
-		c := g.cluster
+		c := max(g.cluster, 1)
 		for j := int64(0); j*c < n; j++ {
 			if j&7 == 0 && bm[j>>3] == 0 {
 				j += 7
