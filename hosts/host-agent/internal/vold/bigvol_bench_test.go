@@ -367,9 +367,11 @@ func bigVolColdOpen(t *testing.T, size int64, imgPath string, lat time.Duration)
 			if err := img.LoadAll(ctx, 32); err != nil {
 				t.Fatal(err)
 			}
+			tl := time.Since(t0)
 			if err := writeBase(m.dir, img, head.ImageSha, false); err != nil {
 				t.Fatal(err)
 			}
+			t.Logf("whole: segments loaded %v, base.bin written %v", tl.Round(time.Millisecond), (time.Since(t0) - tl).Round(time.Millisecond))
 		}
 		a := m.ls.Load().active
 		m.ls.Store(&layerSet{active: a, base: img})
