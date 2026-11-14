@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"sort"
 )
 
 // The chunk catalog records a sample of the chunks, not every chunk.
@@ -15,29 +14,32 @@ import (
 // its Bloom filter of the org's shas stopped holding them at ~2.4 TB. A pack
 // already says which chunks it holds (its footer, DecodePackFooter), and the
 // chunks of a file, or of a set of files written together, land together in
-// the same packs. So the catalog only needs to find the pack: it records a
-// chunk's ref when the chunk is a hook (its sha's first byte is below
-// catalogHookByte: 1 chunk in 64), and per pack the ref of its smallest sha
-// (its anchor), so a pack too small to hold a hook is found too. That is
-// ~1/64 of the chunks plus one per 8 MiB pack: ~0.5 M rows per TB instead of
-// ~32 M.
+// the same packs, in the order they were written. So the catalog only needs
+// to find the pack: it records a chunk's ref when the chunk is a hook (its
+// sha's first byte is below catalogHookByte: 1 chunk in 64), and the first
+// chunk of each pack (its anchor). That is ~1/64 of the chunks plus one per
+// 8 MiB pack: ~0.66 M rows per TB instead of ~33.6 M.
 //
-// A writer asks about the hooks of what it is to store and the few smallest
-// of its other shas; a stored answer names a pack, whose footer the writer
-// reads (one ranged GET of its tail) and every chunk of it is then known.
-// The cache (catalogcache.go) holds them, so the rest of the write, and the
-// next writes on this host, find them there.
+// A writer asks about the hooks of what it is to store, and about its run
+// breaks: a chunk it does not know right after one it knows, which is where
+// the next pack of a run being deduplicated starts, so it is that pack's
+// anchor. A stored answer names a pack, whose footer the writer reads (one
+// ranged GET of its tail): every chunk of it is then known. The cache
+// (catalogcache.go) holds them, so the rest of the write, and the next
+// writes on this host, find them there.
 //
 // What it costs: a duplicate the catalog would have found alone (a run of
-// data written before, with no hook and no anchor of the batch among it) is
-// stored again. That is dedup lost, never data: every reuse still claims its
-// pack (claimPack) before any recipe names it, as with any catalog answer,
-// and the sweep follows recipes. TestSampledCatalogStudy measures the loss.
+// data written before with no hook or break in it) is stored again. That is
+// dedup lost, never data: every reuse still claims its pack (claimPack)
+// before any recipe names it, as with any catalog answer, and the sweep
+// follows recipes. TestSampledCatalogStudy measures the loss.
+
+// catalogHookByte: a chunk whose sha starts with a byte below it is a hook
+// (1 in 256/catalogHookByte). The control plane holds the same rule
+// (isCatalogHook). A var for the study only.
+var catalogHookByte byte = 4
+
 const (
-	// catalogHookByte: a chunk whose sha starts with a byte below it is a hook (1 in 256/catalogHookByte).
-	catalogHookByte = 4
-	// catalogAnchorsPerClaim: the smallest shas of a claim that are not hooks, asked about besides its hooks.
-	catalogAnchorsPerClaim = 4
 	// footerSuffix: the bytes of a pack's tail one read takes, enough for a footer of ~1000 chunks.
 	footerSuffix = 64 << 10
 	// maxFooterLen bounds a footer read again whole (a pack of the smallest chunks).
@@ -48,37 +50,20 @@ const (
 func IsCatalogHook(s SHA) bool { return s[0] < catalogHookByte }
 
 // CatalogKeep is the part of a report the catalog records: each hook, and the
-// ref of smallest sha of each pack (its anchor). The control plane applies
-// the same rule to what it is sent (apps/api/src/vol/chunks.ts catalogKeep).
+// first ref of each pack (its anchor; a pack's refs come in the order its
+// chunks were added). The control plane applies the same rule to what it is
+// sent (apps/api/src/vol/chunks.ts catalogKeep).
 func CatalogKeep(refs []ChunkRef) []ChunkRef {
-	anchor := map[SHA]int{}
-	for i, r := range refs {
-		if a, ok := anchor[r.Pack]; !ok || shaLess(r.Sha, refs[a].Sha) {
-			anchor[r.Pack] = i
-		}
-	}
-	out := make([]ChunkRef, 0, len(anchor)+len(refs)/32)
-	for i, r := range refs {
-		if IsCatalogHook(r.Sha) || anchor[r.Pack] == i {
+	first := map[SHA]bool{}
+	out := make([]ChunkRef, 0, len(refs)/32+1)
+	for _, r := range refs {
+		anchor := !first[r.Pack]
+		first[r.Pack] = true
+		if anchor || IsCatalogHook(r.Sha) {
 			out = append(out, r)
 		}
 	}
 	return out
-}
-
-// catalogAsk picks what a claim of chunks asks the catalog: every hook, and
-// the catalogAnchorsPerClaim smallest shas of the others.
-func catalogAsk(chunks []CatalogChunk) []CatalogChunk {
-	var out, rest []CatalogChunk
-	for _, c := range chunks {
-		if IsCatalogHook(c.Sha) {
-			out = append(out, c)
-		} else {
-			rest = append(rest, c)
-		}
-	}
-	sort.Slice(rest, func(i, j int) bool { return shaLess(rest[i].Sha, rest[j].Sha) })
-	return append(out, rest[:min(len(rest), catalogAnchorsPerClaim)]...)
 }
 
 func shaLess(a, b SHA) bool {

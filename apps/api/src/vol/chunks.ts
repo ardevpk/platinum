@@ -27,10 +27,10 @@
 // one extra copy until GC, never data.
 //
 // The catalog holds a sample of the chunks (catalogKeep): each hook (a sha
-// below 04: 1 chunk in 64) and, per pack, the chunk of smallest sha (its
-// anchor). A pack lists its own chunks in its footer, and a writer that is
-// answered a hook or anchor stored reads that footer and so learns every
-// chunk of the pack (hosts/host-agent/internal/volimg/catalogsample.go). One
+// below 04: 1 chunk in 64) and the first chunk of each pack (its anchor). A
+// pack lists its own chunks in its footer, and a writer that is answered a
+// hook or anchor stored reads that footer and so learns every chunk of the
+// pack (hosts/host-agent/internal/volimg/catalogsample.go). One
 // row per chunk cost ~15 GB of database per TB of unique data and outgrew the
 // filter at ~2.4 TB; a sample costs ~1/64 of that, plus a row per 8 MiB pack.
 // A duplicate with no hook or anchor near it is stored again: dedup, never
@@ -604,17 +604,18 @@ export const isCatalogHook = (sha: string): boolean => sha.charCodeAt(0) === 48 
 
 /**
  * The refs of a report the catalog records (volimg.CatalogKeep): every hook,
- * and per pack the ref of smallest sha (its anchor), so a pack that holds no
- * hook is found too. A host that reports every ref (one older than the
- * sample) is held to the same rows.
+ * and the first ref of each pack (its anchor: a pack's refs come in the order
+ * its chunks were written, and a writer deduplicating a run of them asks
+ * about the chunk where the next pack starts). A host that reports every ref
+ * (one older than the sample) is held to the same rows.
  */
 export function catalogKeep(refs: ChunkRef[]): ChunkRef[] {
-  const anchor = new Map<string, ChunkRef>();
-  for (const r of refs) {
-    const a = anchor.get(r.pack);
-    if (!a || r.sha < a.sha) anchor.set(r.pack, r);
-  }
-  return refs.filter((r) => isCatalogHook(r.sha) || anchor.get(r.pack) === r);
+  const seen = new Set<string>();
+  return refs.filter((r) => {
+    const anchor = !seen.has(r.pack);
+    seen.add(r.pack);
+    return anchor || isCatalogHook(r.sha);
+  });
 }
 
 /**

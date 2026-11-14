@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math/rand/v2"
+	"os"
+	"path/filepath"
 	"runtime"
 	"sort"
-	"strings"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -25,20 +28,14 @@ func TestCatalogKeep(t *testing.T) {
 	pb2.Add(Sum(d), d)
 	_, _, refs2 := pb2.Finish()
 	keep := CatalogKeep(append(refs, refs2...))
-	anchors := map[SHA]SHA{}
-	for _, r := range append(refs, refs2...) {
-		if a, ok := anchors[r.Pack]; !ok || shaLess(r.Sha, a) {
-			anchors[r.Pack] = r.Sha
-		}
-	}
 	got := map[SHA]bool{}
 	for _, r := range keep {
 		got[r.Sha] = true
 	}
-	for _, r := range append(refs, refs2...) {
-		want := IsCatalogHook(r.Sha) || anchors[r.Pack] == r.Sha
+	for i, r := range append(refs, refs2...) {
+		want := IsCatalogHook(r.Sha) || i == 0 || i == len(refs)
 		if got[r.Sha] != want {
-			t.Fatalf("chunk %s kept %v, want %v", r.Sha, got[r.Sha], want)
+			t.Fatalf("chunk %d (%s) kept %v, want %v", i, r.Sha, got[r.Sha], want)
 		}
 	}
 	if !got[refs2[0].Sha] {
@@ -425,7 +422,7 @@ func sweepModelRun(t *testing.T, seed uint64) {
 	}
 }
 
-// The catalog's rows hold a sample: a report keeps hooks and one anchor per pack.
+// The catalog's rows hold a sample: a report keeps hooks and each pack's first chunk.
 func TestSampledCatalogRowsPerChunk(t *testing.T) {
 	st, cat := NewMemStore(), newMemCatalog()
 	s := newSynth(256, 4242)
@@ -452,5 +449,258 @@ func TestSampledCatalogRowsPerChunk(t *testing.T) {
 	}
 }
 
-var _ = sort.Strings
-var _ = strings.Contains
+// studyCatalog is the control plane's catalog as the study needs it: rows by
+// sha, the first report wins, no claims held.
+type studyCatalog struct {
+	mu   sync.Mutex
+	rows map[SHA]ChunkRef
+}
+
+func (c *studyCatalog) Claim(_ context.Context, _, _, _ string, chunks []CatalogChunk, _ []SHA) ([]CatalogEntry, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]CatalogEntry, 0, len(chunks))
+	for _, ch := range chunks {
+		if r, ok := c.rows[ch.Sha]; ok {
+			out = append(out, CatalogEntry{Sha: ch.Sha, State: CatalogStored, Ref: r})
+		} else {
+			out = append(out, CatalogEntry{Sha: ch.Sha, State: CatalogMine})
+		}
+	}
+	return out, nil
+}
+
+func (c *studyCatalog) Stored(_ context.Context, _, _, _ string, refs []ChunkRef) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, r := range refs {
+		if _, ok := c.rows[r.Sha]; !ok {
+			c.rows[r.Sha] = r
+		}
+	}
+	return nil
+}
+
+// footerMap reads the footers of packs the study stored (their bodies are not kept).
+type footerMap struct {
+	mu sync.Mutex
+	m  map[SHA][]ChunkRef
+	n  int
+}
+
+func (f *footerMap) PackFooter(_ context.Context, _ string, sha SHA) ([]ChunkRef, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.n++
+	r, ok := f.m[sha]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return append([]ChunkRef(nil), r...), nil
+}
+
+// TestSampledCatalogStudy measures the dedup a sampled catalog keeps against
+// the one-row-per-chunk catalog, on real files: PT_CATALOG_STUDY names a
+// directory whose subdirectories ws1, ws2, ... are written in order, each as
+// one commit from a host of its own (a fresh catalog cache: the worst case
+// for the sample, which a host's own repeats never reach). Each file is cut
+// with FileCDC, a commit's new chunks are claimed 256 at a time and packed 8
+// MiB to a pack; the report gives the raw bytes each catalog lets the org
+// store and its rows.
+func TestSampledCatalogStudy(t *testing.T) {
+	dir := os.Getenv("PT_CATALOG_STUDY")
+	if dir == "" {
+		t.Skip("PT_CATALOG_STUDY is not set")
+	}
+	wss, _ := filepath.Glob(filepath.Join(dir, "ws*"))
+	sort.Strings(wss)
+	if v, err := strconv.Atoi(os.Getenv("PT_CATALOG_HOOKBYTE")); err == nil {
+		defer func(old byte) { catalogHookByte = old }(catalogHookByte)
+		catalogHookByte = byte(v)
+	}
+	t.Logf("hooks 1 in %d", 256/int(catalogHookByte))
+	type side struct {
+		name     string
+		cat      *studyCatalog
+		footers  *footerMap
+		stored   int64
+		chunks   int
+		claimed  int
+		perWs    []int64
+		claimDur time.Duration
+		storedIn map[SHA]int // the workspace a chunk was first stored in
+		again    map[SHA]int // times a chunk was stored
+	}
+	sides := []*side{{name: "exact"}, {name: "sampled"}}
+	for _, s := range sides {
+		s.cat = &studyCatalog{rows: map[SHA]ChunkRef{}}
+		s.footers = &footerMap{m: map[SHA][]ChunkRef{}}
+		s.storedIn, s.again = map[SHA]int{}, map[SHA]int{}
+	}
+	var logical int64
+	ck := NewChunker(FileCDC)
+	ctx := context.Background()
+	for wi, ws := range wss {
+		// One pass over the files feeds both sides the same chunks in the same order.
+		type ch struct {
+			sha SHA
+			raw []byte
+		}
+		var batch []ch
+		seen := map[SHA]bool{}
+		type writer struct {
+			cat     ChunkCatalog
+			pb      *PackBuilder
+			before  int64
+			pending []ch // answered pending: polled after the next claim, stored at the end if still not found
+		}
+		ws1 := make([]*writer, len(sides))
+		for i, s := range sides {
+			var packs PackFooterReader
+			if s.name == "sampled" {
+				packs = s.footers
+			}
+			ws1[i] = &writer{cat: NewCatalogCache(100_000, time.Hour).Wrap(s.cat, packs), pb: NewPackBuilder(), before: s.stored}
+		}
+		seal := func(i int) {
+			w, s := ws1[i], sides[i]
+			if w.pb.Count() == 0 {
+				return
+			}
+			_, sha, refs := w.pb.FinishAt(1)
+			s.footers.mu.Lock()
+			s.footers.m[sha] = refs
+			s.footers.mu.Unlock()
+			if err := w.cat.Stored(ctx, "org", "vol", fmt.Sprint("ws", wi), refs); err != nil {
+				t.Fatal(err)
+			}
+			w.pb = NewPackBuilder()
+		}
+		// claim asks about cs; final: a chunk still pending is the writer's.
+		claim := func(i int, cs []ch, final bool) {
+			s, w := sides[i], ws1[i]
+			if len(cs) == 0 {
+				return
+			}
+			req := make([]CatalogChunk, len(cs))
+			for k, c := range cs {
+				req[k] = CatalogChunk{Sha: c.sha, Raw: uint32(len(c.raw))}
+			}
+			t0 := time.Now()
+			got, err := w.cat.Claim(ctx, "org", "vol", fmt.Sprint("ws", wi), req, nil)
+			s.claimDur += time.Since(t0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state := map[SHA]string{}
+			for _, e := range got {
+				state[e.Sha] = e.State
+			}
+			for _, c := range cs {
+				switch {
+				case state[c.sha] == CatalogStored:
+					continue
+				case state[c.sha] == CatalogPending && !final:
+					w.pending = append(w.pending, c)
+					continue
+				}
+				w.pb.Add(c.sha, c.raw)
+				s.stored += int64(len(c.raw))
+				s.chunks++
+				if _, ok := s.storedIn[c.sha]; !ok {
+					s.storedIn[c.sha] = wi
+				}
+				s.again[c.sha]++
+				if w.pb.Len() >= PackTarget {
+					seal(i)
+				}
+			}
+		}
+		flush := func() {
+			for i := range sides {
+				polled := ws1[i].pending
+				ws1[i].pending = nil
+				claim(i, batch, false)
+				claim(i, polled, true) // a poll after the next claim; once polled, a miss is the writer's
+			}
+			batch = batch[:0]
+		}
+		err := filepath.WalkDir(ws, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || !d.Type().IsRegular() {
+				return nil
+			}
+			f, err := os.Open(path)
+			if err != nil {
+				return nil
+			}
+			defer f.Close()
+			return ck.Stream(f, func(c []byte) error {
+				logical += int64(len(c))
+				sha := Sum(c)
+				if seen[sha] {
+					return nil
+				}
+				seen[sha] = true
+				batch = append(batch, ch{sha, append([]byte(nil), c...)})
+				if len(batch) == catalogClaimMax {
+					flush()
+				}
+				return nil
+			})
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		flush()
+		for i, s := range sides {
+			polled := ws1[i].pending
+			ws1[i].pending = nil
+			claim(i, polled, true)
+			seal(i)
+			s.perWs = append(s.perWs, s.stored-ws1[i].before)
+		}
+	}
+	// Where the sample's misses are: chunks it stored again that the exact
+	// catalog found, by their place in the pack that first held them.
+	if sa := sides[1]; true {
+		where := map[SHA][2]int{} // sha -> index in the pack that first held it, that pack's first hook
+		for _, refs := range sa.footers.m {
+			first := len(refs)
+			for i, r := range refs {
+				if IsCatalogHook(r.Sha) {
+					first = i
+					break
+				}
+			}
+			for i, r := range refs {
+				if p, ok := where[r.Sha]; !ok || i < p[0] {
+					where[r.Sha] = [2]int{i, first}
+				}
+			}
+		}
+		var head, other int
+		var headB, otherB int64
+		var sizes []int
+		for _, refs := range sa.footers.m {
+			sizes = append(sizes, len(refs))
+			for _, r := range refs {
+				if sa.again[r.Sha] < 2 {
+					continue
+				}
+				if p := where[r.Sha]; p[0] < p[1] {
+					head++
+					headB += int64(r.Raw)
+				} else {
+					other++
+					otherB += int64(r.Raw)
+				}
+			}
+		}
+		sort.Ints(sizes)
+		t.Logf("misses (chunk copies past the first): ahead of their first pack's first hook %d (%s), elsewhere %d (%s); chunks a pack p50 %d", head, mb(headB), other, mb(otherB), sizes[len(sizes)/2])
+	}
+	for _, s := range sides {
+		t.Logf("%-8s logical %s, stored raw %s (dedup %.2fx), %d chunks stored, %d catalog rows (%.1f chunks a row), %d footers read, claims %s; per workspace %v",
+			s.name, mb(logical), mb(s.stored), float64(logical)/float64(s.stored), s.chunks, len(s.cat.rows), float64(s.chunks)/float64(len(s.cat.rows)), s.footers.n, s.claimDur.Round(time.Millisecond), s.perWs)
+	}
+}
