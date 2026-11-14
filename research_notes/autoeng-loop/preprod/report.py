@@ -50,7 +50,7 @@ GIGA_FILES = ("giga.jsonl", "giga-full.jsonl", "giga-features.jsonl")
 # holds them equal). The gate runs a release's such checks again as lane-ns into giga-features.jsonl, read last,
 # so their result stands: 2026-11-14 the 37c92f358 gate failed Features on #3255's
 # errors.capacity_refusal_names_resource, "skip: this org has no GPU access", which passes as lane-ns.
-FEATURE_ORG_CHECKS = ("node_share", "errors.capacity_refusal_names_resource")
+FEATURE_ORG_CHECKS = ("node_share", "errors.capacity_refusal_names_resource", "account.capacity_refusal_hides_hosts")
 
 
 def feature_org_checks(feats):

@@ -488,7 +488,10 @@ def changed_checks(diff_text, sources):
 #   node_share: org B has volNodeShare. 2026-11-13: #3304, #3309 and #3316 skipped "node share is off for this org".
 #   errors.capacity_refusal_names_resource: org B has gpuEnabled (0 of 187 prod orgs do) and the lane has no GPU, so a
 #     1-GPU create reaches placement and its capacity refusal. #3255 skipped "this org has no GPU access" (403).
-FEATURE_ORG_CHECKS = ("node_share", "errors.capacity_refusal_names_resource")
+#   account.capacity_refusal_hides_hosts (#3260): no plan allows a sandbox bigger than one lane host (264 GB, 127 vCPU),
+#     so its oversized asks stop at plan limits ("every shape beyond one host…", skip, 2026-11-14). Its refusal
+#     has to come from the GPU route too, which only org B reaches.
+FEATURE_ORG_CHECKS = ("node_share", "errors.capacity_refusal_names_resource", "account.capacity_refusal_hides_hosts")
 
 
 def feature_org_check(check):
