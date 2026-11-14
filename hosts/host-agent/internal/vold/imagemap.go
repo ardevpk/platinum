@@ -84,10 +84,32 @@ func newLeafTable(n int64) leafTable {
 // len is the number of leaves the table maps (held or not).
 func (t *leafTable) len() int64 { return t.n }
 
+// The page pointers and a page's leaf pointers are loaded and stored
+// atomically: a lazy map installs a segment's leaves (under setMu) while
+// guest reads look up the leaves of segments already loaded in the same
+// page, and a page is replaced by its copy the first time the map puts a
+// leaf into one it does not own. A reader sees the old page or the copy,
+// which hold the same leaves for every segment it may read.
+func loadPage(pp **leafPage) *leafPage {
+	return (*leafPage)(atomic.LoadPointer((*unsafe.Pointer)(unsafe.Pointer(pp))))
+}
+
+func storePage(pp **leafPage, p *leafPage) {
+	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(pp)), unsafe.Pointer(p))
+}
+
+func loadLeaf(pl **mapLeaf) *mapLeaf {
+	return (*mapLeaf)(atomic.LoadPointer((*unsafe.Pointer)(unsafe.Pointer(pl))))
+}
+
+func storeLeaf(pl **mapLeaf, l *mapLeaf) {
+	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(pl)), unsafe.Pointer(l))
+}
+
 // get is leaf li (nil: all holes).
 func (t *leafTable) get(li int64) *mapLeaf {
-	if p := t.pages[li/leafPageLeaves]; p != nil {
-		return p.l[li%leafPageLeaves]
+	if p := loadPage(&t.pages[li/leafPageLeaves]); p != nil {
+		return loadLeaf(&p.l[li%leafPageLeaves])
 	}
 	return nil
 }
@@ -95,37 +117,46 @@ func (t *leafTable) get(li int64) *mapLeaf {
 // page is page pi (nil: all holes).
 func (t *leafTable) page(pi int64) *leafPage {
 	if pi < int64(len(t.pages)) {
-		return t.pages[pi]
+		return loadPage(&t.pages[pi])
 	}
 	return nil
 }
 
 // put makes l leaf li, for the map whose id is id: a page that map does not
-// own is copied first.
+// own is copied first. Puts into one map are serialized (setMu).
 func (t *leafTable) put(li int64, l *mapLeaf, id uint64) {
 	pi := li / leafPageLeaves
-	p := t.pages[pi]
+	p := loadPage(&t.pages[pi])
 	switch {
 	case p == nil:
 		if l == nil {
 			return
 		}
 		p = &leafPage{owner: id}
-		t.pages[pi] = p
-	case p.l[li%leafPageLeaves] == l:
+		storeLeaf(&p.l[li%leafPageLeaves], l)
+		storePage(&t.pages[pi], p)
+		return
+	case loadLeaf(&p.l[li%leafPageLeaves]) == l:
 		return
 	case p.owner != id:
-		cp := *p
-		cp.owner = id
-		p = &cp
-		t.pages[pi] = p
+		cp := &leafPage{owner: id}
+		for k := range p.l {
+			cp.l[k] = loadLeaf(&p.l[k])
+		}
+		cp.l[li%leafPageLeaves] = l
+		storePage(&t.pages[pi], cp)
+		return
 	}
-	p.l[li%leafPageLeaves] = l
+	storeLeaf(&p.l[li%leafPageLeaves], l)
 }
 
 // clone copies the page table, never a page.
 func (t *leafTable) clone() leafTable {
-	return leafTable{pages: append([]*leafPage(nil), t.pages...), n: t.n}
+	pages := make([]*leafPage, len(t.pages))
+	for i := range t.pages {
+		pages[i] = loadPage(&t.pages[i])
+	}
+	return leafTable{pages: pages, n: t.n}
 }
 
 // grow extends the table to n leaves, all holes.
@@ -141,12 +172,13 @@ func (t *leafTable) grow(n int64) {
 
 // each calls fn for every held leaf, in order, until fn returns false.
 func (t *leafTable) each(fn func(li int64, l *mapLeaf) bool) {
-	for pi, p := range t.pages {
+	for pi := range t.pages {
+		p := loadPage(&t.pages[pi])
 		if p == nil {
 			continue
 		}
-		for k, l := range p.l {
-			if l != nil && !fn(int64(pi)*leafPageLeaves+int64(k), l) {
+		for k := range p.l {
+			if l := loadLeaf(&p.l[k]); l != nil && !fn(int64(pi)*leafPageLeaves+int64(k), l) {
 				return
 			}
 		}
@@ -716,8 +748,8 @@ var errBasePartial = errors.New("base map not loaded whole")
 // heldBytes is what the map holds in memory: its leaf table and its leaves.
 func (m *ImageMap) heldBytes() int64 {
 	n := int64(len(m.leaves.pages)) * 8
-	for _, p := range m.leaves.pages {
-		if p != nil {
+	for pi := range m.leaves.pages {
+		if p := loadPage(&m.leaves.pages[pi]); p != nil {
 			n += int64(unsafe.Sizeof(*p))
 		}
 	}
