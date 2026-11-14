@@ -5,6 +5,7 @@ package vold
 import (
 	"encoding/binary"
 	"fmt"
+	"math/bits"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -34,13 +35,16 @@ const bitmapHeader = 4096
 // that fault is a SIGBUS: it killed vold, every mount on the host with it,
 // and the dirty bitmap pages that could not be written back took their
 // written bits along, so writes the guest had already fsynced read back as
-// zeros after the restart. The header and the summary are allocated
-// (fallocate) when the file is opened; a page of the bitsets is allocated
-// before the first unit it holds is set (reserve), so a full disk fails that
-// write, cleanly, instead of a page fault. A page of bits covers 128 MiB of
-// the image, and the bitsets are 64 MB per TiB of it: allocated up front
-// they cost 2.6 GB of disk per epoch of a 40 TiB volume, whatever it wrote.
-// Reading a hole maps the zero page, which allocates nothing.
+// zeros after the restart. The header is allocated (fallocate) when the file
+// is opened; a page of the bitsets, and the page of the summary over it, is
+// allocated before the first unit it holds is set (reserve), so a full disk
+// fails that write, cleanly, instead of a page fault. A page of bits covers
+// 128 MiB of the image, and the bitsets are 64 MB per TiB of it: allocated up
+// front they cost 2.6 GB of disk per epoch of a 40 TiB volume, whatever it
+// wrote. A page of the summary covers 4 GiB, and the summary is 1 MB per TiB:
+// allocated up front it was 9.8 GB of disk per epoch at 10,000 TiB, and a
+// commit scanned all of it. Reading a hole maps the zero page, which
+// allocates nothing.
 //
 // Layout: 4 KiB header, one summary byte per 1 MiB block (non-zero once any
 // unit of the block is set), then the written bitset and the zero bitset as
@@ -60,7 +64,12 @@ type epochBitmap struct {
 	// again, a no-op.
 	wOff, zOff int64
 	pages      []uint64
-	resMu      sync.Mutex
+	// sOff: where the summary starts. spages: one bit per 4 KiB page of the
+	// summary (4096 blocks), set once it is allocated; the scans over the
+	// dirty blocks visit those pages only.
+	sOff   int64
+	spages []uint64
+	resMu  sync.Mutex
 	// wseq counts writes per 1 MiB block, bumped after each write's bytes
 	// are in the overlay (write-behind only; nil when it is off). In memory:
 	// a restart forgets every write-behind record with it. Held in groups of
@@ -113,16 +122,30 @@ func (b *epochBitmap) reserve(u0, u1 int64) error {
 		return nil
 	}
 	p0, p1 := (u0/64*8)>>12, ((u1-1)/64*8)>>12
+	s0, s1 := (u0/unitsPerBlock)>>12, ((u1-1)/unitsPerBlock)>>12
 	held := func(p int64) bool { return atomic.LoadUint64(&b.pages[p/64])&(1<<(p%64)) != 0 }
+	sheld := func(p int64) bool { return atomic.LoadUint64(&b.spages[p/64])&(1<<(p%64)) != 0 }
 	all := true
 	for p := p0; p <= p1 && all; p++ {
 		all = held(p)
+	}
+	for p := s0; p <= s1 && all; p++ {
+		all = sheld(p)
 	}
 	if all {
 		return nil
 	}
 	b.resMu.Lock()
 	defer b.resMu.Unlock()
+	for p := s0; p <= s1; p++ {
+		if sheld(p) {
+			continue
+		}
+		if err := unix.Fallocate(int(b.f.Fd()), 0, b.sOff+p<<12, 4096); err != nil {
+			return fmt.Errorf("dirty bitmap: allocate 4096 bytes: %w", err)
+		}
+		orWord(&b.spages[p/64], 1<<(p%64))
+	}
 	for p := p0; p <= p1; p++ {
 		if held(p) {
 			continue
@@ -180,11 +203,11 @@ func openBitmap(path string, nBlocks int64) (*epochBitmap, error) {
 			return nil, err
 		}
 	}
-	// The header and the summary, which every write stores into; the
-	// bitsets are allocated a page at a time as units are set (reserve).
-	// Once allocated this is a no-op, and when the disk cannot hold it the
-	// open fails here, cleanly, instead of in a page fault later.
-	if err := unix.Fallocate(int(f.Fd()), 0, 0, wOff); err != nil {
+	// The header; the summary and the bitsets are allocated a page at a
+	// time as units are set (reserve). Once allocated this is a no-op, and
+	// when the disk cannot hold it the open fails here, cleanly, instead of
+	// in a page fault later.
+	if err := unix.Fallocate(int(f.Fd()), 0, 0, bitmapHeader); err != nil {
 		f.Close()
 		return nil, fmt.Errorf("bitmap %s: allocate %d bytes: %w", path, total, err)
 	}
@@ -194,8 +217,8 @@ func openBitmap(path string, nBlocks int64) (*epochBitmap, error) {
 		return nil, err
 	}
 	b := &epochBitmap{f: f, mem: mem, nBlocks: nBlocks, nUnits: nBlocks * unitsPerBlock, wOff: wOff, zOff: zOff,
-		pages: make([]uint64, ((zOff-wOff)>>12+63)/64),
-		addr:  uintptr(unsafe.Pointer(&mem[0])), size: uintptr(len(mem))}
+		pages: make([]uint64, ((zOff-wOff)>>12+63)/64), sOff: sOff, spages: make([]uint64, ((nBlocks+4095)>>12+63)/64),
+		addr: uintptr(unsafe.Pointer(&mem[0])), size: uintptr(len(mem))}
 	if wbAlloc {
 		b.wseq = make([]atomic.Pointer[[wseqGroup]uint64], (nBlocks+wseqGroup-1)/wseqGroup)
 	}
@@ -213,22 +236,54 @@ func openBitmap(path string, nBlocks int64) (*epochBitmap, error) {
 	b.written = unsafe.Slice((*uint64)(unsafe.Pointer(&mem[wOff])), words)
 	b.zeros = unsafe.Slice((*uint64)(unsafe.Pointer(&mem[zOff])), words)
 	if !fresh {
+		// The summary pages an earlier process allocated (a file from before
+		// the summary was allocated by page has all of them).
+		for off := sOff; off < sOff+nBlocks; {
+			data, err := unix.Seek(int(f.Fd()), off, unix.SEEK_DATA)
+			if err != nil || data >= sOff+nBlocks {
+				break
+			}
+			hole, err := unix.Seek(int(f.Fd()), data, unix.SEEK_HOLE)
+			if err != nil {
+				hole = sOff + nBlocks
+			}
+			for p := (data - sOff) >> 12; p<<12 < min(hole, sOff+nBlocks)-sOff; p++ {
+				b.spages[p/64] |= 1 << (p % 64)
+			}
+			off = hole
+		}
 		b.recount()
 	}
 	return b, nil
 }
 
-func (b *epochBitmap) recount() {
-	var n int64
-	for blk := int64(0); blk < b.nBlocks; blk++ {
-		if b.summary[blk] == 0 {
-			continue
-		}
-		w0 := blk * unitsPerBlock / 64
-		for w := w0; w < w0+unitsPerBlock/64; w++ {
-			n += int64(popcount(atomic.LoadUint64(&b.written[w]) | atomic.LoadUint64(&b.zeros[w])))
+// eachSummaryPage calls fn with the blocks [lo, hi) of every allocated page
+// of the summary, in order.
+func (b *epochBitmap) eachSummaryPage(fn func(lo, hi int64)) {
+	for w := range b.spages {
+		v := atomic.LoadUint64(&b.spages[w])
+		for v != 0 {
+			i := int64(bits.TrailingZeros64(v))
+			v &^= 1 << i
+			lo := (int64(w)*64 + i) << 12
+			fn(lo, min(lo+4096, b.nBlocks))
 		}
 	}
+}
+
+func (b *epochBitmap) recount() {
+	var n int64
+	b.eachSummaryPage(func(lo, hi int64) {
+		for blk := lo; blk < hi; blk++ {
+			if b.summary[blk] == 0 {
+				continue
+			}
+			w0 := blk * unitsPerBlock / 64
+			for w := w0; w < w0+unitsPerBlock/64; w++ {
+				n += int64(popcount(atomic.LoadUint64(&b.written[w]) | atomic.LoadUint64(&b.zeros[w])))
+			}
+		}
+	})
 	b.setUnits.Store(n)
 }
 
@@ -340,11 +395,13 @@ func wordMask(lo, hi int64) uint64 {
 // dirtyBlocks lists the blocks with at least one set unit.
 func (b *epochBitmap) dirtyBlocks() []int64 {
 	var out []int64
-	for blk := int64(0); blk < b.nBlocks; blk++ {
-		if b.summary[blk] != 0 {
-			out = append(out, blk)
+	b.eachSummaryPage(func(lo, hi int64) {
+		for blk := lo; blk < hi; blk++ {
+			if b.summary[blk] != 0 {
+				out = append(out, blk)
+			}
 		}
-	}
+	})
 	return out
 }
 

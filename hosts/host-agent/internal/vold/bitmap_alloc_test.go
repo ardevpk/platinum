@@ -46,8 +46,8 @@ func TestOpenBitmapStoresIntoNoHole(t *testing.T) {
 			t.Fatalf("fresh=%v: open: %v", fresh, err)
 		}
 		head := allocated(path)
-		if head < wOff {
-			t.Fatalf("fresh=%v: %d of the %d bytes of header and summary allocated", fresh, head, wOff)
+		if head < bitmapHeader {
+			t.Fatalf("fresh=%v: %d of the %d bytes of the header allocated", fresh, head, bitmapHeader)
 		}
 		if head >= total {
 			t.Fatalf("fresh=%v: all %d bytes allocated up front", fresh, total)
@@ -60,8 +60,14 @@ func TestOpenBitmapStoresIntoNoHole(t *testing.T) {
 		if err := b.setZero(far-3, far-1); err != nil {
 			t.Fatal(err)
 		}
-		if got := allocated(path); got < head+4*4096 {
+		// The summary's page and the bitsets' four, each allocated before a
+		// store into it (the file system may have allocated some with the
+		// header already).
+		if got := allocated(path); got < max(head, wOff+4096)+2*4096 {
 			t.Fatalf("fresh=%v: %d bytes allocated after setting units in two pages, %d before", fresh, got, head)
+		}
+		if b.spages[0]&1 == 0 || b.pages[0]&1 == 0 {
+			t.Fatalf("fresh=%v: summary page %b, bitset pages %b", fresh, b.spages[0], b.pages[0])
 		}
 		if b.state(6) != unitWritten || b.state(far-2) != unitZero || b.state(100) != unitNone {
 			t.Fatalf("fresh=%v: states %d %d %d", fresh, b.state(6), b.state(far-2), b.state(100))
@@ -70,7 +76,8 @@ func TestOpenBitmapStoresIntoNoHole(t *testing.T) {
 	}
 }
 
-// The bitmap of a 40 TiB image costs its summary on disk, not 2.6 GB.
+// The bitmap of a 40 TiB image costs the pages its writes set, not 2.6 GB
+// (nor its whole 40 MiB summary).
 func TestBitmapOfALargeImageIsSparse(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "epoch.bm")
 	const nBlocks = 40 << 20
@@ -91,7 +98,7 @@ func TestBitmapOfALargeImageIsSparse(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("40 TiB bitmap: %d bytes in the file, %d allocated (summary %d)", total, st.Blocks*512, wOff)
-	if st.Blocks*512 > wOff+200*2*4096+1<<20 {
+	if st.Blocks*512 > 100*3*4096+1<<20 {
 		t.Fatalf("%d bytes allocated for 100 writes", st.Blocks*512)
 	}
 	if got := len(b.dirtyBlocks()); got != 100 {
