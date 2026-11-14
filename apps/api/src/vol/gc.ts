@@ -1144,7 +1144,7 @@ export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number)
           // A commit accepted without its index (ptxp-v2 P1) is rooted by its
           // image alone until the index lands: its pages are only uploaded
           // right before the host reports them.
-          roots.push({ imageKey: `${dir}image.json`, indexKey: `${dir}index.bin`, commitId: c.id, imageSha: c.image_sha, indexSha: c.index_sha ?? undefined, indexPending: c.index_sha == null });
+          roots.push({ imageKey: `${dir}image.json`, indexKey: `${dir}index.bin`, commitId: c.id, imageSha: c.image_sha, indexSha: c.index_sha ?? undefined, indexPending: c.index_sha == null, createdAtMs: Date.parse(c.at) });
         }
         if (page.length < ROOTS_PAGE) break;
         const last = page[page.length - 1]!;

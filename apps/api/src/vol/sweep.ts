@@ -88,6 +88,8 @@ export type SweepRoot = {
   imageKey: string; indexKey: string; commitId?: string; imageSha?: string; indexSha?: string;
   /** The commit's index has not landed (ptxp-v2 P1): no index.bin is not a missing root. */
   indexPending?: boolean;
+  /** When the commit was made (the incremental sweep reads its record of recipe writes after it settles). */
+  createdAtMs?: number;
 };
 /** A parsed commit root: its image's map segments and its index pages. */
 export type ParsedRoot = { segments: Array<string | null | undefined>; pages: string[] };

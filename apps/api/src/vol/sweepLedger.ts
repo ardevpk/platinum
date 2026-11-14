@@ -161,6 +161,16 @@ export class SweepLedger {
     for (const x of xs) if (!this.counts[x.kind].has(x.sha)) this.zero.delete(`${x.kind}:${x.sha}`);
   }
 
+  /** A copy to run on: a run that fails part way leaves the original as it was. */
+  clone(io: LedgerIO = this.io): SweepLedger {
+    const c = new SweepLedger(io);
+    c.roots = new Map(this.roots);
+    for (const k of Object.keys(this.counts) as LedgerKind[]) c.counts[k] = new Map(this.counts[k]);
+    c.recipeOf = new Map(this.recipeOf);
+    c.zero = new Map(this.zero);
+    return c;
+  }
+
   /** Everything counted, for checks. */
   live(kind: LedgerKind): Set<string> {
     return new Set(this.counts[kind].keys());
