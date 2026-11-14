@@ -45,7 +45,7 @@ import (
 // What is left grows with the format: a one-file commit publishes image.json
 // (1.25 KiB a TiB: 12.6 MB at 10,000 TiB), and 10k files spread over the
 // image rewrite ~10k 4 GiB segments of 128 KiB (1.1-1.3 GB, 1.5-3 min here
-// at every size): see TestBigVolPagedDesc.
+// at every size).
 func TestBigVolVold(t *testing.T) {
 	if os.Getenv("PT_BIGVOL") != "1" {
 		t.Skip("PT_BIGVOL is not set")
