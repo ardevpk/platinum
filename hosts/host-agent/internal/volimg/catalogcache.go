@@ -31,6 +31,7 @@ type CatalogCache struct {
 	m   map[catalogKey]*list.Element
 
 	hits, asked atomic.Int64 // chunks answered here / passed to the catalog, since start
+	footers     atomic.Int64 // pack footers read into the cache, since start
 	nothing     atomic.Int64 // claims the catalog answered nothing (busy, or an upload's budget spent), since start
 }
 
@@ -133,24 +134,40 @@ func (c *CatalogCache) Counts() (hits, asked, nothing int64) {
 	return c.hits.Load(), c.asked.Load(), c.nothing.Load()
 }
 
-// Wrap puts the cache in front of a catalog. nil stays nil (no catalog).
-func (c *CatalogCache) Wrap(cat ChunkCatalog) ChunkCatalog {
+// Wrap puts the cache in front of a catalog. nil stays nil (no catalog). With packs, the catalog is
+// sampled (catalogsample.go): a claim asks it only about hooks and anchors, and a pack it names is read
+// from its footer into the cache; without, every chunk is asked about.
+func (c *CatalogCache) Wrap(cat ChunkCatalog, packs PackFooterReader) ChunkCatalog {
 	if cat == nil || c == nil {
 		return cat
 	}
-	return &cachedCatalog{c: c, cat: cat}
+	return &cachedCatalog{c: c, cat: cat, packs: packs}
 }
 
 // cachedCatalog is one write's view: Wrap is called per write, so the nothing streak is that upload's.
 type cachedCatalog struct {
 	c       *CatalogCache
 	cat     ChunkCatalog
+	packs   PackFooterReader
 	nothing atomic.Int32 // claims in a row the catalog answered nothing
+
+	mu sync.Mutex
+	// ties: a chunk answered pending because a hook or anchor of its claim was, to that chunk. A poll of
+	// the chunk asks about it again: once it is stored, its pack's footer answers the chunk.
+	ties map[SHA]CatalogChunk
 }
 
 // cacheNothingMax: claims in a row the catalog answers nothing before this write stops asking it (the
 // writer's own claimEmptyMax: one alone may be a timeout).
 const cacheNothingMax = 2
+
+// Bounds of a sampled claim: the packs whose footers one claim reads, and how many at once; the ties a
+// write keeps.
+const (
+	footersPerClaim = 32
+	footerWidth     = 8
+	tiesMax         = 1 << 16
+)
 
 // Claim answers what the cache knows as stored and asks the catalog about the rest. A gone pack is
 // forgotten before anything is answered, and reaches the catalog, which drops its rows for every host,
@@ -164,6 +181,11 @@ const cacheNothingMax = 2
 // stored the rest of their chunks again; in the three biggest report minutes the catalog counted 95.0-96.8%
 // of the reported chunks as already stored. After cacheNothingMax such answers in a row this write asks the
 // catalog nothing more and answers from here.
+//
+// Sampled (packs set), the catalog is asked only about the hooks and anchors of the misses (and the
+// hooks a polled chunk is tied to); each pack its stored answers name is read from its footer into the
+// cache, and the misses are answered from the cache again. A miss still unknown is the writer's to
+// store, or pending when one of the claim's hooks or anchors is.
 func (cc *cachedCatalog) Claim(ctx context.Context, org, volumeID, upload string, chunks []CatalogChunk, gone []SHA) ([]CatalogEntry, error) {
 	cc.c.forgetPacks(org, gone)
 	var hits []CatalogEntry
@@ -171,6 +193,7 @@ func (cc *cachedCatalog) Claim(ctx context.Context, org, volumeID, upload string
 	for _, ch := range chunks {
 		if ref, ok := cc.c.get(org, ch.Sha, ch.Raw); ok {
 			hits = append(hits, CatalogEntry{Sha: ch.Sha, State: CatalogStored, Ref: ref})
+			cc.untie(ch.Sha)
 			continue
 		}
 		miss = append(miss, ch)
@@ -179,12 +202,16 @@ func (cc *cachedCatalog) Claim(ctx context.Context, org, volumeID, upload string
 	if (len(miss) == 0 && len(gone) == 0) || cc.nothing.Load() >= cacheNothingMax {
 		return hits, nil
 	}
-	cc.c.asked.Add(int64(len(miss)))
-	got, err := cc.cat.Claim(ctx, org, volumeID, upload, miss, gone)
+	ask := miss
+	if cc.packs != nil {
+		ask = cc.sampled(miss)
+	}
+	cc.c.asked.Add(int64(len(ask)))
+	got, err := cc.cat.Claim(ctx, org, volumeID, upload, ask, gone)
 	if err != nil {
 		return nil, err
 	}
-	if len(miss) > 0 {
+	if len(ask) > 0 {
 		if len(got) == 0 {
 			cc.c.nothing.Add(1)
 			cc.nothing.Add(1)
@@ -197,12 +224,134 @@ func (cc *cachedCatalog) Claim(ctx context.Context, org, volumeID, upload string
 			cc.c.put(org, e.Ref)
 		}
 	}
-	return append(hits, got...), nil
+	if cc.packs == nil {
+		return append(hits, got...), nil
+	}
+	return append(hits, cc.resolve(ctx, org, miss, ask, got)...), nil
 }
 
-// Stored records the refs with the catalog, and in the cache once the catalog has them.
+// sampled is what a claim of misses asks the catalog: their hooks and anchors, and the hook or anchor
+// each tied miss waits on.
+func (cc *cachedCatalog) sampled(miss []CatalogChunk) []CatalogChunk {
+	ask := catalogAsk(miss)
+	in := make(map[SHA]bool, len(ask))
+	for _, a := range ask {
+		in[a.Sha] = true
+	}
+	cc.mu.Lock()
+	for _, m := range miss {
+		if t, ok := cc.ties[m.Sha]; ok && !in[t.Sha] {
+			in[t.Sha] = true
+			ask = append(ask, t)
+		}
+	}
+	cc.mu.Unlock()
+	return ask
+}
+
+// resolve answers the misses of a sampled claim from what the catalog answered: the packs it named are
+// read into the cache, a miss found there is stored, a miss of a claim one of whose hooks or anchors is
+// pending is pending too (tied to it), and an answer about a chunk not asked for (a tie's) is dropped.
+func (cc *cachedCatalog) resolve(ctx context.Context, org string, miss, ask []CatalogChunk, got []CatalogEntry) []CatalogEntry {
+	raw := make(map[SHA]uint32, len(ask))
+	for _, a := range ask {
+		raw[a.Sha] = a.Raw
+	}
+	var packs []SHA
+	seen := map[SHA]bool{}
+	var pending *CatalogChunk
+	byS := make(map[SHA]CatalogEntry, len(got))
+	for _, e := range got {
+		byS[e.Sha] = e
+		switch {
+		case e.State == CatalogStored && !seen[e.Ref.Pack] && len(packs) < footersPerClaim:
+			seen[e.Ref.Pack] = true
+			packs = append(packs, e.Ref.Pack)
+		case e.State == CatalogPending && pending == nil:
+			pending = &CatalogChunk{Sha: e.Sha, Raw: raw[e.Sha]}
+		}
+	}
+	cc.readFooters(ctx, org, packs)
+	out := make([]CatalogEntry, 0, len(miss))
+	for _, m := range miss {
+		if e, ok := byS[m.Sha]; ok && e.State != CatalogStored {
+			out = append(out, e) // a hook or anchor's own answer
+			continue
+		}
+		if ref, ok := cc.c.get(org, m.Sha, m.Raw); ok {
+			out = append(out, CatalogEntry{Sha: m.Sha, State: CatalogStored, Ref: ref})
+			cc.untie(m.Sha)
+			continue
+		}
+		if e, ok := byS[m.Sha]; ok {
+			out = append(out, e) // stored, of another length: the writer judges it
+			continue
+		}
+		if cc.tie(m.Sha, pending, byS) {
+			out = append(out, CatalogEntry{Sha: m.Sha, State: CatalogPending})
+		}
+	}
+	return out
+}
+
+// tie says whether a miss waits on a pending hook or anchor: the one it was tied to while that is still
+// pending, else this claim's first pending one, to which it is tied now.
+func (cc *cachedCatalog) tie(s SHA, pending *CatalogChunk, byS map[SHA]CatalogEntry) bool {
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	if t, ok := cc.ties[s]; ok {
+		if e, ok := byS[t.Sha]; ok && e.State == CatalogPending {
+			return true
+		}
+		delete(cc.ties, s)
+		return false
+	}
+	if pending == nil || len(cc.ties) >= tiesMax {
+		return false
+	}
+	if cc.ties == nil {
+		cc.ties = map[SHA]CatalogChunk{}
+	}
+	cc.ties[s] = *pending
+	return true
+}
+
+func (cc *cachedCatalog) untie(s SHA) {
+	cc.mu.Lock()
+	delete(cc.ties, s)
+	cc.mu.Unlock()
+}
+
+// readFooters puts every chunk of the packs into the cache, footerWidth at a time. A pack that cannot be
+// read is skipped: its chunks are stored again (a pack found gone is reported by the writer's claim).
+func (cc *cachedCatalog) readFooters(ctx context.Context, org string, packs []SHA) {
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, footerWidth)
+	for _, p := range packs {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			refs, err := cc.packs.PackFooter(ctx, org, p)
+			if err != nil {
+				return
+			}
+			cc.c.footers.Add(1)
+			cc.c.put(org, refs...)
+		}()
+	}
+	wg.Wait()
+}
+
+// Stored records the refs with the catalog (sampled: only what it keeps, CatalogKeep), and every ref in
+// the cache once the catalog has them.
 func (cc *cachedCatalog) Stored(ctx context.Context, org, volumeID, upload string, refs []ChunkRef) error {
-	if err := cc.cat.Stored(ctx, org, volumeID, upload, refs); err != nil {
+	send := refs
+	if cc.packs != nil {
+		send = CatalogKeep(refs)
+	}
+	if err := cc.cat.Stored(ctx, org, volumeID, upload, send); err != nil {
 		return err
 	}
 	cc.c.put(org, refs...)
