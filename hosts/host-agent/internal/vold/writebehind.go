@@ -257,6 +257,9 @@ func (w *writeBehind) upload(m *Mount, ls *layerSet, a *epoch, blk int64) {
 	ctx, cancel := context.WithTimeout(m.d.lane(m.d.ctx, "wb/"+m.key()), time.Minute)
 	defer cancel()
 	q := a.bm.wseqOf(blk)
+	if err := ls.base.Ready(ctx, blk, blk+1); err != nil {
+		return // its map segment: the next scan tries again
+	}
 	base := ls.base.At(blk)
 	buf := make([]byte, BlockSize)
 	sha, err := m.composeBlock(ctx, a, ls.base, blk, buf)

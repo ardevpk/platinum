@@ -42,6 +42,8 @@ type ImageMap struct {
 	// hint: the recipe bundle hint generation (+1) the store last had this
 	// map's blocks named under (Daemon.hintBase); 0 is never.
 	hint atomic.Uint64
+	// lz: the segments not loaded yet (lazymap.go); nil when none ever was.
+	lz *lazySegs
 }
 
 // leafBlocks is how many blocks one leaf maps: 8 KiB of shas, 256 MiB of image.
@@ -85,6 +87,9 @@ func (m *ImageMap) At(i int64) Sha {
 	if i < 0 || i >= m.nb {
 		return Sha{}
 	}
+	if m.lz != nil && !m.loaded(i) {
+		m.mustLoad(int(i / SegmentBlocks))
+	}
 	if l := m.leaves[i/leafBlocks]; l != nil {
 		return l.s[i%leafBlocks]
 	}
@@ -96,6 +101,9 @@ func (m *ImageMap) At(i int64) Sha {
 func (m *ImageMap) Set(i int64, s Sha) {
 	if i < 0 || i >= m.nb {
 		panic(fmt.Sprintf("image map: block %d of %d", i, m.nb))
+	}
+	if m.lz != nil && !m.loaded(i) {
+		m.mustLoad(int(i / SegmentBlocks))
 	}
 	m.setMu.Lock()
 	defer m.setMu.Unlock()
@@ -139,6 +147,11 @@ func (m *ImageMap) Range(lo, hi int64) []Sha {
 	if hi <= lo {
 		return nil
 	}
+	if m.lz != nil {
+		for s := int(lo / SegmentBlocks); int64(s)*SegmentBlocks < hi; s++ {
+			m.mustLoad(s)
+		}
+	}
 	out := make([]Sha, hi-lo)
 	for li := lo / leafBlocks; li*leafBlocks < hi; li++ {
 		l := m.leaves[li]
@@ -154,6 +167,7 @@ func (m *ImageMap) Range(lo, hi int64) []Sha {
 // Each calls fn for every block that is not a hole, in block order, until fn
 // returns false. It costs the leaves the image holds, not its size.
 func (m *ImageMap) Each(fn func(blk int64, s Sha) bool) {
+	m.mustLoadAll()
 	for li, l := range m.leaves {
 		if l == nil {
 			continue
@@ -175,7 +189,24 @@ func (m *ImageMap) EachChanged(o *ImageMap, fn func(blk int64, now, was Sha)) {
 	if o != nil {
 		n = max(n, len(o.leaves))
 	}
+	const perSeg = SegmentBlocks / leafBlocks
 	for li := 0; li < n; li++ {
+		if li%perSeg == 0 {
+			// A segment neither map loaded yet, of the same sha, is the same
+			// in both; one that either has still to load is loaded first.
+			s := li / perSeg
+			p, q := m.pendingSeg(s), o.pendingSegOrNil(s)
+			if p != nil && q != nil && *p == *q {
+				li += perSeg - 1
+				continue
+			}
+			if p != nil {
+				m.mustLoad(s)
+			}
+			if q != nil {
+				o.mustLoad(s)
+			}
+		}
 		var a, b *mapLeaf
 		if li < len(m.leaves) {
 			a = m.leaves[li]
@@ -205,8 +236,12 @@ func (m *ImageMap) EachChanged(o *ImageMap, fn func(blk int64, now, was Sha)) {
 // Clone copies the map (copy-on-write base for a commit): the leaf table,
 // never the leaves.
 func (m *ImageMap) Clone() *ImageMap {
+	// Under setMu: a segment loaded in the background goes in whole, into
+	// both the leaves and the pending table this copies.
+	m.setMu.Lock()
+	defer m.setMu.Unlock()
 	c := &ImageMap{SizeBytes: m.SizeBytes, FS: m.FS, nb: m.nb, leaves: append([]*mapLeaf(nil), m.leaves...),
-		nonZero: m.nonZero, segShas: append([]*string(nil), m.segShas...)}
+		nonZero: m.nonZero, segShas: append([]*string(nil), m.segShas...), lz: m.cloneLazy()}
 	c.id.Store(mapIDs.Add(1))
 	// The source gives up its leaves too: a later Set on it copies first.
 	m.id.Store(mapIDs.Add(1))
@@ -223,6 +258,11 @@ func (m *ImageMap) growTo(size int64) bool {
 	if nb <= old {
 		return false
 	}
+	if old%SegmentBlocks != 0 {
+		// Its last segment is encoded again at its new length: it must be
+		// loaded (growTo's callers Ready it first).
+		m.mustLoad(int(old / SegmentBlocks))
+	}
 	m.nb = nb
 	m.SizeBytes = nb * BlockSize
 	for int64(len(m.leaves)) < (nb+leafBlocks-1)/leafBlocks {
@@ -237,6 +277,7 @@ func (m *ImageMap) growTo(size int64) bool {
 	for len(m.segShas) < nseg {
 		m.segShas = append(m.segShas, nil)
 	}
+	m.growLazy(nseg)
 	return true
 }
 
@@ -278,6 +319,14 @@ func (m *ImageMap) Describe(dirtySegs map[int]bool) (*ImageDesc, map[int][]byte)
 	}
 	bodies := map[int][]byte{}
 	for s := 0; s < nseg; s++ {
+		if m.pendingSeg(s) != nil {
+			// Not loaded: unchanged since its image, whose sha it keeps.
+			if !dirtySegs[s] && s < len(m.segShas) && m.segShas[s] != nil {
+				d.Segments[s] = m.segShas[s]
+				continue
+			}
+			m.mustLoad(s)
+		}
 		nonZero := m.segNonZero(s) > 0
 		if !dirtySegs[s] && s < len(m.segShas) && (m.segShas[s] != nil || !nonZero) {
 			d.Segments[s] = m.segShas[s]
@@ -459,6 +508,9 @@ func writeBaseFile(p string, m *ImageMap, synced bool) error {
 // them when was is nil) at their place in base.bin; a leaf m no longer
 // holds is punched out.
 func writeLeaves(f *os.File, m, was *ImageMap) error {
+	if !m.Complete() {
+		return errBasePartial
+	}
 	buf := make([]byte, 32*leafBlocks)
 	for li, l := range m.leaves {
 		var w *mapLeaf
@@ -498,7 +550,7 @@ func writeLeaves(f *os.File, m, was *ImageMap) error {
 // image and is rebuilt from the state's (loadBase).
 func writeBaseDelta(dir string, m, was *ImageMap, imageSha string) error {
 	p := filepath.Join(dir, "base.bin")
-	if was == nil || was.nb != m.nb || was.SizeBytes != m.SizeBytes || imageSha == "" {
+	if was == nil || was.nb != m.nb || was.SizeBytes != m.SizeBytes || imageSha == "" || !m.Complete() {
 		return writeBase(dir, m, imageSha, false)
 	}
 	if err := writeFileDurable(filepath.Join(dir, "base.tag"), []byte("writing")); err != nil {
@@ -519,6 +571,18 @@ func writeBaseDelta(dir string, m, was *ImageMap, imageSha string) error {
 	}
 	return writeFileDurable(filepath.Join(dir, "base.tag"), []byte(imageSha))
 }
+
+// pendingSegOrNil is pendingSeg for a map that may be nil.
+func (m *ImageMap) pendingSegOrNil(s int) *string {
+	if m == nil {
+		return nil
+	}
+	return m.pendingSeg(s)
+}
+
+// errBasePartial: base.bin is not written from a map that is not loaded
+// whole; its tag says so instead (writeBase).
+var errBasePartial = errors.New("base map not loaded whole")
 
 // heldBytes is what the map holds in memory: its leaf table and its leaves.
 func (m *ImageMap) heldBytes() int64 {

@@ -2232,6 +2232,11 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	// time: the commit is invisible until the head CAS below, so their order
 	// is free.
 	enterStage(ctx, "compose")
+	// The map segments of the dirty blocks are loaded first; the others stay
+	// as their image names them (lazymap.go).
+	if err := base.ReadyBlocks(ctx, dirty); err != nil {
+		return failIntent(err)
+	}
 	newMap := base.Clone()
 	reused := make([]bool, len(dirty))
 	var nReused atomic.Int64
@@ -3041,8 +3046,8 @@ func superseded(old, cur *ImageMap, dirty []int64) []Sha {
 		}
 		gone[s] = true
 	}
-	if len(gone) == 0 {
-		return nil
+	if len(gone) == 0 || !cur.Complete() {
+		return nil // a map not loaded whole cannot say what it no longer holds
 	}
 	cur.Each(func(_ int64, s Sha) bool {
 		delete(gone, s)
@@ -3072,7 +3077,9 @@ func (m *Mount) persistBase(img *ImageMap, imageSha string) {
 		}
 		if err := writeBaseDelta(m.dir, img, m.baseOnDisk, imageSha); err != nil {
 			m.baseOnDisk = nil
-			log.Printf("[vold] %s persist base: %v", m.key(), err)
+			if !errors.Is(err, errBasePartial) {
+				log.Printf("[vold] %s persist base: %v", m.key(), err)
+			}
 			return
 		}
 		m.baseOnDisk = img
@@ -5163,6 +5170,8 @@ func (m *Mount) makeDurable() error {
 	m.baseOnDisk = nil
 	if err == nil {
 		m.baseOnDisk = ls.base
+	} else if errors.Is(err, errBasePartial) {
+		err = nil // the tag says to reopen the base from its image
 	}
 	m.baseMu.Unlock()
 	if err != nil {

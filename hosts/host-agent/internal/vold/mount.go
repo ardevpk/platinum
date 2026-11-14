@@ -1162,6 +1162,11 @@ func (m *Mount) punch(u0, u1 int64) error {
 	}
 	unlock := m.lockBlocks(u0/unitsPerBlock, (u1-1)/unitsPerBlock)
 	defer unlock()
+	// What reads as zeros below is asked of the base map: its segments
+	// must be loaded (one that cannot be fetched fails the discard).
+	if err := ls.base.Ready(m.d.ctx, u0/unitsPerBlock, (u1-1)/unitsPerBlock+1); err != nil {
+		return err
+	}
 	// Units that already read as zeros are left alone: zeroing them changes
 	// nothing, and marking them would make the next commit compose, hash
 	// and record each of their blocks as the hole it already was. A guest's
@@ -1448,6 +1453,12 @@ func (m *Mount) noteBaseRead(blk int64) {
 	ls := m.ls.Load()
 	nb := ls.base.NBlocks()
 	from, to, _ := m.ra.note(blk, nb)
+	if from <= to && !ls.base.loadedRange(from, to+1) {
+		// Read-ahead into map segments not loaded yet waits for them
+		// (the base fills in the background): it never fetches one.
+		m.ra.unschedule(blk, from)
+		return
+	}
 	if from <= to {
 		if bb := m.d.batcher(m.policy().Format, false); bb != nil {
 			if done := m.d.prefetchBatch(bb, m.org(), ls.base.Range(from, to+1)); done < int(to-from+1) {

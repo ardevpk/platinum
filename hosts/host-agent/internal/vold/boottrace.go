@@ -725,7 +725,9 @@ func (m *Mount) recentAfter(img *ImageMap, dirty []int64) []int64 {
 			if len(out) == traceMaxBlocks {
 				return out
 			}
-			if b >= 0 && b < nb && !seen[b] && !img.At(b).IsZero() {
+			// A block of a map segment not loaded yet is left out: the
+			// hint is a prefetch order, and no load is worth it here.
+			if s, ok := img.Peek(b); b >= 0 && b < nb && !seen[b] && ok && !s.IsZero() {
 				seen[b] = true
 				out = append(out, b)
 			}

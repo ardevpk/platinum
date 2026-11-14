@@ -125,9 +125,9 @@ func (m *Mount) prefetchMeta(base *ImageMap, blocks []int64, i int) {
 		if b >= base.NBlocks() {
 			return true
 		}
-		sha := base.At(b)
-		if sha.IsZero() {
-			return true
+		sha, ok := base.Peek(b)
+		if !ok || sha.IsZero() {
+			return true // a segment not loaded yet: the fill gets to it
 		}
 		return m.d.prefetchMetaBlock(m, org, sha, base, b)
 	}
@@ -220,7 +220,9 @@ func (m *Mount) metaReader(ctx context.Context, base *ImageMap) func(off int64, 
 			}
 			in := off % BlockSize
 			n := min(int64(len(p)), BlockSize-in)
-			if s := base.At(blk); s.IsZero() {
+			if s, err := base.AtErr(ctx, blk); err != nil {
+				return err
+			} else if s.IsZero() {
 				clear(p[:n])
 			} else if err := read(s, blk, p[:n], in); err != nil {
 				return err
@@ -270,7 +272,7 @@ func (m *Mount) scanDirs(base *ImageMap, mm *mountMeta) {
 	org := m.org()
 	for _, b := range mm.tables {
 		if b < base.NBlocks() {
-			if s := base.At(b); !s.IsZero() && !m.d.l1.Has(org, s.String()) {
+			if s, ok := base.Peek(b); !ok || (!s.IsZero() && !m.d.l1.Has(org, s.String())) {
 				return
 			}
 		}

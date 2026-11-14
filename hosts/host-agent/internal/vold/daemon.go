@@ -185,6 +185,9 @@ type Daemon struct {
 	cfg    Config
 	l1     *L1
 	bootID string
+	// segc: the decoded map segments, shared by the maps that loaded them
+	// (lazymap.go).
+	segc segCache
 
 	mu     sync.Mutex
 	mounts map[string]*Mount // mountId/gN
@@ -875,7 +878,7 @@ func removeMountParentIfEmpty(parent string) {
 
 // create builds fresh state for a mount from its commit.
 func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount, error) {
-	img, desc, err := d.loadImage(ctx, spec.OrgID, spec.VolumeID, spec.Commit)
+	img, desc, err := d.loadBaseImage(ctx, spec.OrgID, spec.VolumeID, spec.Commit)
 	if err != nil {
 		return nil, err
 	}
@@ -901,6 +904,9 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 	// overlay and bitmap is sized from the grown base.
 	if spec.Root && m.st.writable() && spec.DeviceBytes > img.SizeBytes {
 		from := img.SizeBytes
+		if err := img.Ready(ctx, img.NBlocks()-1, img.NBlocks()); err != nil {
+			return nil, err
+		}
 		img.growTo(spec.DeviceBytes)
 		m.st.DeviceBytes = img.SizeBytes
 		log.Printf("[vold] %s: root disk device %d -> %d MiB (the filesystem grows into it online)", spec.MountID, from>>20, img.SizeBytes>>20)
@@ -917,7 +923,7 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 	}
 	_ = desc
 	m.ls.Store(ls)
-	if err := writeBase(dir, img, spec.Commit.ImageSha, false); err != nil {
+	if err := writeBase(dir, img, spec.Commit.ImageSha, false); err != nil && !errors.Is(err, errBasePartial) {
 		m.closeFiles()
 		return nil, err
 	}
@@ -931,6 +937,7 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 			return nil, err
 		}
 	}
+	m.fillBase()
 	return m, nil
 }
 
@@ -1010,6 +1017,7 @@ func (d *Daemon) load(dir string) (*Mount, error) {
 	m.st.Epochs = recs
 	cleanJournals(dir, m.org(), m.st.VolumeID, recs)
 	m.ls.Store(ls)
+	m.fillBase()
 	return m, m.saveState()
 }
 
@@ -1023,6 +1031,14 @@ func writeBase(dir string, img *ImageMap, imageSha string, synced bool) error {
 	write := writeFileDurable
 	if synced {
 		write = writeFileSynced
+	}
+	if !img.Complete() {
+		// A map still loading its segments is not written: the tag names no
+		// image, so a restart reopens the base from image.json (loadBase).
+		if err := write(filepath.Join(dir, "base.tag"), []byte("partial")); err != nil {
+			return err
+		}
+		return errBasePartial
 	}
 	if err := writeBaseFile(filepath.Join(dir, "base.bin"), img, synced); err != nil {
 		return err
@@ -1045,13 +1061,18 @@ func (d *Daemon) loadBase(dir string, st mountState) (*ImageMap, error) {
 	if terr == nil && string(tag) != st.BaseRef.ImageSha && st.BaseRef.ImageSha != "" {
 		ctx, cancel := context.WithTimeout(d.ctx, 2*time.Minute)
 		defer cancel()
-		img, _, err := d.loadImage(ctx, st.OrgID, st.VolumeID, st.BaseRef)
+		img, _, err := d.loadBaseImage(ctx, st.OrgID, st.VolumeID, st.BaseRef)
+		if err == nil && st.DeviceBytes > img.SizeBytes {
+			err = img.Ready(ctx, img.NBlocks()-1, img.NBlocks())
+		}
 		if err != nil {
 			return nil, fmt.Errorf("%s: base.bin holds %.12s, the state's base is %.12s, and its image cannot be read: %w", dir, tag, st.BaseRef.ImageSha, err)
 		}
 		img.growTo(st.DeviceBytes)
-		log.Printf("[vold] %s: base.bin was behind the last commit; rebuilt from image %.12s", dir, st.BaseRef.ImageSha)
-		if err := writeBase(dir, img, st.BaseRef.ImageSha, false); err != nil {
+		if string(tag) != "partial" {
+			log.Printf("[vold] %s: base.bin was behind the last commit; rebuilt from image %.12s", dir, st.BaseRef.ImageSha)
+		}
+		if err := writeBase(dir, img, st.BaseRef.ImageSha, false); err != nil && !errors.Is(err, errBasePartial) {
 			return nil, err
 		}
 		return img, nil
@@ -1064,8 +1085,10 @@ func (d *Daemon) loadBase(dir string, st mountState) (*ImageMap, error) {
 	return m, nil
 }
 
-// loadImage reads image.json and its map segments, through the local caches.
-func (d *Daemon) loadImage(ctx context.Context, org, volumeID string, ref CommitRef) (*ImageMap, *ImageDesc, error) {
+// loadImageLazy reads image.json, through the local cache, and returns its
+// map with no segment loaded yet: each is fetched when a block in it is
+// first asked for (lazymap.go).
+func (d *Daemon) loadImageLazy(ctx context.Context, org, volumeID string, ref CommitRef) (*ImageMap, *ImageDesc, error) {
 	if ref.ImageSha == "" || ref.SizeBytes <= 0 {
 		return nil, nil, fmt.Errorf("vold: commit %q has no image", ref.CommitID)
 	}
@@ -1104,52 +1127,55 @@ func (d *Daemon) loadImage(ctx context.Context, org, volumeID string, ref Commit
 	if desc.SizeBytes != ref.SizeBytes {
 		return nil, nil, fmt.Errorf("image %s is %d bytes, commit says %d", ref.ImageSha, desc.SizeBytes, ref.SizeBytes)
 	}
-	nb := desc.SizeBytes / BlockSize
-	m := newImageMap(desc.SizeBytes, desc.FS)
-	m.adoptSegments(desc)
-	var wg sync.WaitGroup
-	var setMu sync.Mutex // the map's counts are shared between segments
-	errs := make(chan error, len(desc.Segments))
+	nseg := int((desc.SizeBytes/BlockSize + SegmentBlocks - 1) / SegmentBlocks)
+	for i, sg := range desc.Segments {
+		if sg == nil {
+			continue
+		}
+		if i >= nseg {
+			return nil, nil, fmt.Errorf("segment %s overruns the image", *sg)
+		}
+		if err := validSha(*sg); err != nil {
+			return nil, nil, err
+		}
+	}
+	return newLazyMap(desc, org, &d.segc, func(ctx context.Context, sha string) ([]byte, error) {
+		return d.getSegment(ctx, org, volumeID, sha)
+	}), desc, nil
+}
+
+// eagerSegments: a mount's base of at most this many map segments (128 GiB
+// of image) is loaded whole at open. That is one wave of GETs, the same round
+// trip a lazy first read pays for its own segment, so only a larger image
+// opens without its map.
+const eagerSegments = 32
+
+// loadBaseImage is a mount's base: lazy past eagerSegments (lazymap.go).
+func (d *Daemon) loadBaseImage(ctx context.Context, org, volumeID string, ref CommitRef) (*ImageMap, *ImageDesc, error) {
+	m, desc, err := d.loadImageLazy(ctx, org, volumeID, ref)
+	if err != nil {
+		return nil, nil, err
+	}
+	if m.Pending() <= eagerSegments {
+		if err := m.LoadAll(ctx, eagerSegments); err != nil {
+			return nil, nil, err
+		}
+	}
+	return m, desc, nil
+}
+
+// loadImage reads image.json and every one of its map segments, through the
+// local caches: the map of a job that walks it whole (a prewarm, an index
+// build). A mount's base loads its segments as they are read (lazymap.go).
+func (d *Daemon) loadImage(ctx context.Context, org, volumeID string, ref CommitRef) (*ImageMap, *ImageDesc, error) {
+	m, desc, err := d.loadImageLazy(ctx, org, volumeID, ref)
+	if err != nil {
+		return nil, nil, err
+	}
 	// One wave for a 100 GiB image (25 segments of 4 GiB); 16 lanes took two,
 	// a second S3 round trip on a cold open. Each GET still takes a host-wide
 	// slot of the store, so concurrent opens do not widen the total.
-	sem := make(chan struct{}, 32)
-	for i, s := range desc.Segments {
-		if s == nil {
-			continue
-		}
-		wg.Add(1)
-		go func(i int, sha string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			// Outside the caller's recover: a segment that trips a decoder
-			// bug fails this open, never the daemon.
-			if err := safely(func() error {
-				body, err := d.getSegment(ctx, org, volumeID, sha)
-				if err != nil {
-					return err
-				}
-				shas, err := DecodeSegment(body)
-				if err != nil {
-					return fmt.Errorf("segment %s: %w", sha, err)
-				}
-				lo := int64(i) * SegmentBlocks
-				if lo+int64(len(shas)) > nb {
-					return fmt.Errorf("segment %s overruns the image", sha)
-				}
-				setMu.Lock()
-				m.setRange(lo, shas)
-				setMu.Unlock()
-				return nil
-			}); err != nil {
-				errs <- err
-			}
-		}(i, *s)
-	}
-	wg.Wait()
-	close(errs)
-	if err := <-errs; err != nil {
+	if err := m.LoadAll(ctx, 32); err != nil {
 		return nil, nil, err
 	}
 	return m, desc, nil

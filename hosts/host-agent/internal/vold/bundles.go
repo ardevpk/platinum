@@ -50,7 +50,9 @@ func (d *Daemon) hintBase(org string, base *ImageMap, format int) {
 	if !ok {
 		return
 	}
-	if g := rb.BundleGen() + 1; base.hint.Load() != g {
+	// A map still loading names its blocks once it is whole (the next read
+	// after that hints it): naming them now would load it all here.
+	if g := rb.BundleGen() + 1; base.hint.Load() != g && base.Complete() {
 		g = rb.HintImage(org, int(base.NBlocks()), func(i int) [32]byte { return base.At(int64(i)) }) + 1
 		base.hint.Store(g)
 	}
@@ -83,6 +85,9 @@ func (d *Daemon) bundleCommit(org, key string, next *ImageMap, changed []int64) 
 		defer cancel()
 		start := time.Now()
 		_ = safely(func() error {
+			if err := next.LoadAll(ctx, 8); err != nil {
+				return err
+			}
 			n, err := rb.PutRecipeBundles(ctx, org, int(next.NBlocks()), func(i int) [32]byte { return next.At(int64(i)) }, changed)
 			if err != nil && ctx.Err() == nil {
 				log.Printf("[vold] %s: recipe bundles: %d written, %v", key, n, err)

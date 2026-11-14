@@ -763,6 +763,20 @@ func loadFlushManifests(head string, after int, get func(sha string) ([]byte, er
 // manifests of epochs up to baseEpoch are already in base.
 func RebuildFromFlushes(base *ImageMap, baseEpoch int, mfs []*FlushManifest) (*ImageMap, error) {
 	next := base.Clone()
+	// The segments the manifests change are loaded first (lazymap.go).
+	var blks []int64
+	for _, mf := range mfs {
+		if mf.Epoch > baseEpoch {
+			for blk := range mf.Blocks {
+				blks = append(blks, blk)
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), segLoadTimeout)
+	defer cancel()
+	if err := next.ReadyBlocks(ctx, blks); err != nil {
+		return nil, err
+	}
 	for _, mf := range mfs {
 		if mf.Epoch <= baseEpoch {
 			continue

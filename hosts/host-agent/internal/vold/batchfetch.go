@@ -212,6 +212,14 @@ func (d *Daemon) warmRecipes(org, key string, base *ImageMap, stop <-chan struct
 	case <-d.ctx.Done():
 		return
 	}
+	// The warm walks the map: a base still loading its segments is loaded
+	// whole first, here in the background.
+	lctx, cancel := context.WithTimeout(d.ctx, segLoadTimeout)
+	err := base.LoadAll(lctx, 8)
+	cancel()
+	if err != nil {
+		return
+	}
 	d.hintBase(org, base, FormatChunked)
 	var shas []string
 	seen := map[Sha]bool{}

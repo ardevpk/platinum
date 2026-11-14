@@ -418,7 +418,12 @@ func (ls *layerSet) readAt(ctx context.Context, br blockReader, p []byte, off in
 				clear(seg)
 				break
 			}
-			sha := ls.base.At(blk)
+			// A map segment that cannot be fetched fails the read: it is
+			// never taken for a hole.
+			sha, err := ls.base.AtErr(ctx, blk)
+			if err != nil {
+				return err
+			}
 			if sha.IsZero() {
 				clear(seg)
 			} else if err := br.readBase(ctx, sha, blk, seg, off%BlockSize); err != nil {
