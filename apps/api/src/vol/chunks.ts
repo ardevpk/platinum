@@ -26,6 +26,16 @@
 // store the chunk: the second report counts it as already stored. That costs
 // one extra copy until GC, never data.
 //
+// The catalog holds a sample of the chunks (catalogKeep): each hook (a sha
+// below 04: 1 chunk in 64) and, per pack, the chunk of smallest sha (its
+// anchor). A pack lists its own chunks in its footer, and a writer that is
+// answered a hook or anchor stored reads that footer and so learns every
+// chunk of the pack (hosts/host-agent/internal/volimg/catalogsample.go). One
+// row per chunk cost ~15 GB of database per TB of unique data and outgrew the
+// filter at ~2.4 TB; a sample costs ~1/64 of that, plus a row per 8 MiB pack.
+// A duplicate with no hook or anchor near it is stored again: dedup, never
+// data.
+//
 // The catalog is only a hint. A recipe names its own packs and GC follows
 // recipes, never this table, so a stale row can cost a writer an extra
 // upload but can never keep or lose data: a writer that finds a named pack
@@ -589,6 +599,24 @@ export function chunkReportsDrained(timeoutMs?: number): Promise<boolean> {
   return reports.drained(timeoutMs);
 }
 
+/** A hook: a chunk the catalog records whatever pack holds it (volimg.IsCatalogHook: first byte below 4). */
+export const isCatalogHook = (sha: string): boolean => sha.charCodeAt(0) === 48 /* 0 */ && sha.charCodeAt(1) < 52 /* 4 */;
+
+/**
+ * The refs of a report the catalog records (volimg.CatalogKeep): every hook,
+ * and per pack the ref of smallest sha (its anchor), so a pack that holds no
+ * hook is found too. A host that reports every ref (one older than the
+ * sample) is held to the same rows.
+ */
+export function catalogKeep(refs: ChunkRef[]): ChunkRef[] {
+  const anchor = new Map<string, ChunkRef>();
+  for (const r of refs) {
+    const a = anchor.get(r.pack);
+    if (!a || r.sha < a.sha) anchor.set(r.pack, r);
+  }
+  return refs.filter((r) => isCatalogHook(r.sha) || anchor.get(r.pack) === r);
+}
+
 /**
  * Take note of where an upload stored chunks: they are recorded behind this
  * call, and the first report of a chunk wins. A chunk the filter holds that no
@@ -603,7 +631,7 @@ export async function chunksStored(orgId: string, upload: string, refs: ChunkRef
   }
   if (!refs.length) return 0;
   const byS = new Map<string, ChunkRef>();
-  for (const r of refs) byS.set(r.sha, r);
+  for (const r of catalogKeep(refs)) byS.set(r.sha, r);
   const list = [...byS.values()];
   const hits = chunkFilter.probable(orgId, list.map((r) => r.sha));
   const fresh = list.filter((r) => !hits?.has(r.sha) || claimed.has(`${orgId}/${r.sha}`));

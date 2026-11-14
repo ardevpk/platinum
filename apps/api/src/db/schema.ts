@@ -1809,8 +1809,9 @@ export const volumePendingBlocks = pgTable('volume_pending_blocks', {
 }));
 
 // The format 2 chunk catalog (vol/chunks.ts): per org, the frame of a pack
-// that holds each chunk, so a writer dedups a commit's chunks with one claim
-// instead of a HEAD each. Only a hint: a recipe names its own packs, and GC
+// that holds a sample of the chunks (hooks, and one anchor per pack; the
+// pack's footer names the rest), so a writer dedups a commit's chunks with
+// one claim instead of a HEAD each. Only a hint: a recipe names its own packs, and GC
 // follows recipes, never this table. 'pending': upload `owner` (a commit id)
 // claimed the chunk and is storing it; 'stored': where it is. A row whose
 // pack the sweep deleted is dropped with it, or by the next writer to find
