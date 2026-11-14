@@ -90,6 +90,21 @@ func (m *ImageMap) Pending() int64 {
 	return m.lz.left.Load()
 }
 
+// samePending reports whether segments [s0, s1) are pending in m and o alike:
+// in neither, or in both under the same sha.
+func (m *ImageMap) samePending(o *ImageMap, s0, s1 int) bool {
+	if m.Complete() && o.Complete() {
+		return true
+	}
+	for s := s0; s < s1; s++ {
+		p, q := m.pendingSeg(s), o.pendingSeg(s)
+		if (p == nil) != (q == nil) || (p != nil && *p != *q) {
+			return false
+		}
+	}
+	return true
+}
+
 func (m *ImageMap) pendingSeg(s int) *string {
 	if m.lz == nil || m.lz.left.Load() == 0 || s < 0 || s >= len(m.lz.pend) {
 		return nil
@@ -233,10 +248,11 @@ func (m *ImageMap) install(s int, sha *string, leaves []*mapLeaf) {
 	if m.lz.pend[s].Load() != sha {
 		return
 	}
-	base := s * (SegmentBlocks / leafBlocks)
+	base := int64(s) * (SegmentBlocks / leafBlocks)
+	id := m.id.Load()
 	for k, l := range leaves {
-		if base+k < len(m.leaves) {
-			m.leaves[base+k] = l
+		if base+int64(k) < m.leaves.len() {
+			m.leaves.put(base+int64(k), l, id)
 		}
 	}
 	m.lz.pend[s].Store(nil)

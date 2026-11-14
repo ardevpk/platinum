@@ -21,16 +21,20 @@ import (
 // holes is not held at all, so a map costs what the image holds, not what it
 // could: an empty 40 TiB ext4 image is ~5 GiB of metadata blocks in ~21k
 // leaves (170 MiB), where one sha per block would be 1.25 GiB. Leaves are
-// shared copy-on-write between a map and its clones: Clone copies the leaf
-// table (8 bytes a leaf) and the first Set into a shared leaf copies that
-// leaf (8 KiB), so a commit's map costs what the commit changed. A map only
-// changes leaves it owns (owner == its id); Clone takes ownership away from
-// both maps, so neither can change a leaf the other reads.
+// shared copy-on-write between a map and its clones. The leaf table is paged
+// too (leafTable: a page of 4096 leaf pointers, 1 TiB of image, not held
+// while all its leaves are holes), so Clone copies one pointer per TiB, the
+// first Set into a shared page copies that page (32 KiB) and into a shared
+// leaf that leaf (8 KiB): a commit's map costs what the commit changed. Whole,
+// the table was 8 bytes a leaf, 312 MiB at 10,000 TiB, copied by every
+// commit. A map only changes pages and leaves it owns (owner == its id);
+// Clone takes ownership away from both maps, so neither can change a page or
+// a leaf the other reads.
 type ImageMap struct {
 	SizeBytes int64
 	FS        ImageFS
 	nb        int64
-	leaves    []*mapLeaf
+	leaves    leafTable
 	nonZero   int64
 	id        atomic.Uint64
 	segShas   []*string // the segment shas the blocks came from
@@ -57,9 +61,101 @@ type mapLeaf struct {
 
 var mapIDs atomic.Uint64
 
+// leafPageLeaves: the leaves of one page of the leaf table (32 KiB of
+// pointers, 1 TiB of image).
+const leafPageLeaves = 4096
+
+type leafPage struct {
+	l     [leafPageLeaves]*mapLeaf
+	owner uint64 // the id of the map that may change it in place
+}
+
+// leafTable is a map's leaves by index, in pages made on the first leaf put
+// into one. Pages are shared copy-on-write like the leaves.
+type leafTable struct {
+	pages []*leafPage
+	n     int64 // leaves
+}
+
+func newLeafTable(n int64) leafTable {
+	return leafTable{pages: make([]*leafPage, (n+leafPageLeaves-1)/leafPageLeaves), n: n}
+}
+
+// len is the number of leaves the table maps (held or not).
+func (t *leafTable) len() int64 { return t.n }
+
+// get is leaf li (nil: all holes).
+func (t *leafTable) get(li int64) *mapLeaf {
+	if p := t.pages[li/leafPageLeaves]; p != nil {
+		return p.l[li%leafPageLeaves]
+	}
+	return nil
+}
+
+// page is page pi (nil: all holes).
+func (t *leafTable) page(pi int64) *leafPage {
+	if pi < int64(len(t.pages)) {
+		return t.pages[pi]
+	}
+	return nil
+}
+
+// put makes l leaf li, for the map whose id is id: a page that map does not
+// own is copied first.
+func (t *leafTable) put(li int64, l *mapLeaf, id uint64) {
+	pi := li / leafPageLeaves
+	p := t.pages[pi]
+	switch {
+	case p == nil:
+		if l == nil {
+			return
+		}
+		p = &leafPage{owner: id}
+		t.pages[pi] = p
+	case p.l[li%leafPageLeaves] == l:
+		return
+	case p.owner != id:
+		cp := *p
+		cp.owner = id
+		p = &cp
+		t.pages[pi] = p
+	}
+	p.l[li%leafPageLeaves] = l
+}
+
+// clone copies the page table, never a page.
+func (t *leafTable) clone() leafTable {
+	return leafTable{pages: append([]*leafPage(nil), t.pages...), n: t.n}
+}
+
+// grow extends the table to n leaves, all holes.
+func (t *leafTable) grow(n int64) {
+	if n <= t.n {
+		return
+	}
+	t.n = n
+	for int64(len(t.pages))*leafPageLeaves < n {
+		t.pages = append(t.pages, nil)
+	}
+}
+
+// each calls fn for every held leaf, in order, until fn returns false.
+func (t *leafTable) each(fn func(li int64, l *mapLeaf) bool) {
+	for pi, p := range t.pages {
+		if p == nil {
+			continue
+		}
+		for k, l := range p.l {
+			if l != nil && !fn(int64(pi)*leafPageLeaves+int64(k), l) {
+				return
+			}
+		}
+	}
+}
+
 func newImageMap(size int64, fs ImageFS) *ImageMap {
 	nb := (size + BlockSize - 1) / BlockSize
-	m := &ImageMap{SizeBytes: nb * BlockSize, FS: fs, nb: nb, leaves: make([]*mapLeaf, (nb+leafBlocks-1)/leafBlocks),
+	m := &ImageMap{SizeBytes: nb * BlockSize, FS: fs, nb: nb, leaves: newLeafTable((nb + leafBlocks - 1) / leafBlocks),
 		segShas: make([]*string, (nb+SegmentBlocks-1)/SegmentBlocks)}
 	m.id.Store(mapIDs.Add(1))
 	return m
@@ -90,7 +186,7 @@ func (m *ImageMap) At(i int64) Sha {
 	if m.lz != nil && !m.loaded(i) {
 		m.mustLoad(int(i / SegmentBlocks))
 	}
-	if l := m.leaves[i/leafBlocks]; l != nil {
+	if l := m.leaves.get(i / leafBlocks); l != nil {
 		return l.s[i%leafBlocks]
 	}
 	return Sha{}
@@ -108,7 +204,7 @@ func (m *ImageMap) Set(i int64, s Sha) {
 	m.setMu.Lock()
 	defer m.setMu.Unlock()
 	li, j := i/leafBlocks, i%leafBlocks
-	l := m.leaves[li]
+	l := m.leaves.get(li)
 	id := m.id.Load()
 	switch {
 	case l == nil:
@@ -116,7 +212,7 @@ func (m *ImageMap) Set(i int64, s Sha) {
 			return
 		}
 		l = &mapLeaf{owner: id}
-		m.leaves[li] = l
+		m.leaves.put(li, l, id)
 	case l.owner != id:
 		if l.s[j] == s {
 			return
@@ -124,7 +220,7 @@ func (m *ImageMap) Set(i int64, s Sha) {
 		cp := *l
 		cp.owner = id
 		l = &cp
-		m.leaves[li] = l
+		m.leaves.put(li, l, id)
 	}
 	old := l.s[j]
 	switch {
@@ -137,7 +233,7 @@ func (m *ImageMap) Set(i int64, s Sha) {
 	}
 	l.s[j] = s
 	if l.nz == 0 {
-		m.leaves[li] = nil
+		m.leaves.put(li, nil, id)
 	}
 }
 
@@ -154,7 +250,7 @@ func (m *ImageMap) Range(lo, hi int64) []Sha {
 	}
 	out := make([]Sha, hi-lo)
 	for li := lo / leafBlocks; li*leafBlocks < hi; li++ {
-		l := m.leaves[li]
+		l := m.leaves.get(li)
 		if l == nil {
 			continue
 		}
@@ -168,33 +264,41 @@ func (m *ImageMap) Range(lo, hi int64) []Sha {
 // returns false. It costs the leaves the image holds, not its size.
 func (m *ImageMap) Each(fn func(blk int64, s Sha) bool) {
 	m.mustLoadAll()
-	for li, l := range m.leaves {
-		if l == nil {
-			continue
-		}
-		base := int64(li) * leafBlocks
+	m.leaves.each(func(li int64, l *mapLeaf) bool {
+		base := li * leafBlocks
 		for j := range l.s {
 			if !l.s[j].IsZero() && !fn(base+int64(j), l.s[j]) {
-				return
+				return false
 			}
 		}
-	}
+		return true
+	})
 }
 
 // EachChanged calls fn for every block whose sha differs between m and o (o
 // may be nil: every block of m), visiting only the leaves that are not shared
 // between them, so a commit's diff against its base costs what it changed.
 func (m *ImageMap) EachChanged(o *ImageMap, fn func(blk int64, now, was Sha)) {
-	n := len(m.leaves)
+	n := m.leaves.len()
 	if o != nil {
-		n = max(n, len(o.leaves))
+		n = max(n, o.leaves.len())
 	}
 	const perSeg = SegmentBlocks / leafBlocks
-	for li := 0; li < n; li++ {
+	for li := int64(0); li < n; li++ {
+		if li%leafPageLeaves == 0 && o != nil {
+			// A page both maps share is the same in both, and so is every
+			// segment in it that is pending in both under the same sha or in
+			// neither.
+			pi := li / leafPageLeaves
+			if m.leaves.page(pi) == o.leaves.page(pi) && m.samePending(o, int(li/perSeg), int((min(n, li+leafPageLeaves)+perSeg-1)/perSeg)) {
+				li += leafPageLeaves - 1
+				continue
+			}
+		}
 		if li%perSeg == 0 {
 			// A segment neither map loaded yet, of the same sha, is the same
 			// in both; one that either has still to load is loaded first.
-			s := li / perSeg
+			s := int(li / perSeg)
 			p, q := m.pendingSeg(s), o.pendingSegOrNil(s)
 			if p != nil && q != nil && *p == *q {
 				li += perSeg - 1
@@ -208,16 +312,16 @@ func (m *ImageMap) EachChanged(o *ImageMap, fn func(blk int64, now, was Sha)) {
 			}
 		}
 		var a, b *mapLeaf
-		if li < len(m.leaves) {
-			a = m.leaves[li]
+		if li < m.leaves.len() {
+			a = m.leaves.get(li)
 		}
-		if o != nil && li < len(o.leaves) {
-			b = o.leaves[li]
+		if o != nil && li < o.leaves.len() {
+			b = o.leaves.get(li)
 		}
 		if a == b {
 			continue
 		}
-		base := int64(li) * leafBlocks
+		base := li * leafBlocks
 		for j := 0; j < leafBlocks; j++ {
 			var x, y Sha
 			if a != nil {
@@ -240,7 +344,7 @@ func (m *ImageMap) Clone() *ImageMap {
 	// both the leaves and the pending table this copies.
 	m.setMu.Lock()
 	defer m.setMu.Unlock()
-	c := &ImageMap{SizeBytes: m.SizeBytes, FS: m.FS, nb: m.nb, leaves: append([]*mapLeaf(nil), m.leaves...),
+	c := &ImageMap{SizeBytes: m.SizeBytes, FS: m.FS, nb: m.nb, leaves: m.leaves.clone(),
 		nonZero: m.nonZero, segShas: append([]*string(nil), m.segShas...), lz: m.cloneLazy()}
 	c.id.Store(mapIDs.Add(1))
 	// The source gives up its leaves too: a later Set on it copies first.
@@ -265,9 +369,7 @@ func (m *ImageMap) growTo(size int64) bool {
 	}
 	m.nb = nb
 	m.SizeBytes = nb * BlockSize
-	for int64(len(m.leaves)) < (nb+leafBlocks-1)/leafBlocks {
-		m.leaves = append(m.leaves, nil)
-	}
+	m.leaves.grow((nb + leafBlocks - 1) / leafBlocks)
 	nseg := int((nb + SegmentBlocks - 1) / SegmentBlocks)
 	if old%SegmentBlocks != 0 {
 		if last := int(old / SegmentBlocks); last < len(m.segShas) {
@@ -289,8 +391,8 @@ func EmptyImage(size int64) *ImageMap {
 // segNonZero is the number of non-hole blocks in segment s.
 func (m *ImageMap) segNonZero(s int) int64 {
 	var n int64
-	for li := s * (SegmentBlocks / leafBlocks); li < min((s+1)*(SegmentBlocks/leafBlocks), len(m.leaves)); li++ {
-		if l := m.leaves[li]; l != nil {
+	for li := int64(s) * (SegmentBlocks / leafBlocks); li < min(int64(s+1)*(SegmentBlocks/leafBlocks), m.leaves.len()); li++ {
+		if l := m.leaves.get(li); l != nil {
 			n += int64(l.nz)
 		}
 	}
@@ -512,16 +614,26 @@ func writeLeaves(f *os.File, m, was *ImageMap) error {
 		return errBasePartial
 	}
 	buf := make([]byte, 32*leafBlocks)
-	for li, l := range m.leaves {
+	for li := int64(0); li < m.leaves.len(); li++ {
+		if li%leafPageLeaves == 0 {
+			// A page neither map holds is holes in both (a new file is holes
+			// already); one both share is the same in both.
+			p := m.leaves.page(li / leafPageLeaves)
+			if (p == nil && was == nil) || (was != nil && p == was.leaves.page(li/leafPageLeaves)) {
+				li += leafPageLeaves - 1
+				continue
+			}
+		}
+		l := m.leaves.get(li)
 		var w *mapLeaf
-		if was != nil && li < len(was.leaves) {
-			w = was.leaves[li]
+		if was != nil && li < was.leaves.len() {
+			w = was.leaves.get(li)
 		}
 		if was != nil && l == w {
 			continue
 		}
-		at := 8 + int64(li)*leafBlocks*32
-		n := min(int64(leafBlocks), m.nb-int64(li)*leafBlocks) * 32
+		at := 8 + li*leafBlocks*32
+		n := min(int64(leafBlocks), m.nb-li*leafBlocks) * 32
 		if l == nil {
 			if was == nil {
 				continue // a new file is holes already
@@ -586,11 +698,15 @@ var errBasePartial = errors.New("base map not loaded whole")
 
 // heldBytes is what the map holds in memory: its leaf table and its leaves.
 func (m *ImageMap) heldBytes() int64 {
-	n := int64(len(m.leaves)) * 8
-	for _, l := range m.leaves {
-		if l != nil {
-			n += int64(unsafe.Sizeof(*l))
+	n := int64(len(m.leaves.pages)) * 8
+	for _, p := range m.leaves.pages {
+		if p != nil {
+			n += int64(unsafe.Sizeof(*p))
 		}
 	}
+	m.leaves.each(func(_ int64, l *mapLeaf) bool {
+		n += int64(unsafe.Sizeof(*l))
+		return true
+	})
 	return n
 }

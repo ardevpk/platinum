@@ -49,7 +49,7 @@ func TestImageMapParallelSetSharedLeaf(t *testing.T) {
 	desc.NonZeroBlocks = base.NonZero() + int64((len(seg1)+2)/3)
 	cache := &segCache{}
 	lazy := newLazyMap(desc, "org", cache, func(context.Context, string) ([]byte, error) { return body, nil })
-	lazy.leaves = append(lazy.leaves[:0], base.Clone().leaves...) // segment 0 as the base holds it
+	lazy.leaves = base.Clone().leaves // segment 0 as the base holds it
 	lazy.lz.pend[0].Store(nil)
 	lazy.lz.left.Store(1)
 
@@ -110,11 +110,10 @@ func TestImageMapParallelSetSharedLeaf(t *testing.T) {
 		t.Fatalf("non-zero count %d, want %d", next.NonZero(), want)
 	}
 	var nz int64
-	for _, l := range next.leaves {
-		if l != nil {
-			nz += int64(l.nz)
-		}
-	}
+	next.leaves.each(func(_ int64, l *mapLeaf) bool {
+		nz += int64(l.nz)
+		return true
+	})
 	if nz != want {
 		t.Fatalf("leaf counts sum to %d, want %d", nz, want)
 	}
