@@ -237,6 +237,23 @@ func (m *ImageMap) Set(i int64, s Sha) {
 	}
 }
 
+// nextHeld is the first block at or after i in a leaf the map holds (one
+// that may not be a hole), or NBlocks: the holes between cost a look at each
+// page of the leaf table, not at each block. For a map loaded whole.
+func (m *ImageMap) nextHeld(i int64) int64 {
+	for li := max(i, 0) / leafBlocks; li < m.leaves.len(); {
+		if m.leaves.page(li/leafPageLeaves) == nil {
+			li = (li/leafPageLeaves + 1) * leafPageLeaves
+			continue
+		}
+		if m.leaves.get(li) != nil {
+			return max(i, li*leafBlocks)
+		}
+		li++
+	}
+	return m.nb
+}
+
 // Range returns the shas of blocks [lo, hi) (a copy).
 func (m *ImageMap) Range(lo, hi int64) []Sha {
 	lo, hi = max(lo, 0), min(hi, m.nb)
