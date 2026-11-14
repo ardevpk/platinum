@@ -283,6 +283,11 @@ export async function createVolume(orgId: string, opts: {
     await ensureEmptyImage(gw.fingerprint, sizeGiB, gw.id).catch((e) => console.warn(`[vol] mkempty enqueue: ${e?.message ?? e}`));
     throw new VolConflict(503, 'unavailable', 'volume storage is being initialized; retry shortly', { retry_after: 5 });
   }
+  // Refusals that need no object storage come before any of it: a create
+  // over the count limit or onto a taken name copied the empty image under a
+  // volume id no row ever named, and nothing collects those.
+  await assertCountQuota(db, orgId, { lock: false });
+  if (!temporary) await assertNameFree(orgId, name!);
   const id = newVolumeId();
   const commitId = newCommitId();
   await copyCommitFiles(s3, platformEmptyDir(s3.cfg, sizeGiB), commitDir(s3.cfg, orgId, id, commitId));
@@ -310,6 +315,10 @@ export async function createVolume(orgId: string, opts: {
       return fresh;
     });
   } catch (e) {
+    // Refused inside the transaction, past the early checks (a concurrent
+    // create took the last slot or the name), so it rolled back: the copied
+    // files are this create's alone and nothing else would remove them.
+    if (e instanceof VolConflict || uniqueViolation(e)) await discardPreparedRestore({ id, orgId }, commitId);
     if (uniqueViolation(e)) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name });
     throw e;
   }
