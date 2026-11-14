@@ -33,6 +33,19 @@ import (
 // map, the epoch files, the map segments and base.bin.
 //
 //	PT_BIGVOL=1 PT_BIGVOL_SIZES=100G,1T,10T,40T go test -run '^TestBigVolVold$' -v ./internal/vold
+//
+// On the test box (32 threads, XFS scratch), before and after the paged leaf
+// table, the paged bitmap summary and flush set (082b2db61..dfe7ac2f8):
+//
+//	size        1-file commit    its peak RSS     bitmap disk at open  map clone
+//	128 TiB     448 ms -> 28 ms  151 -> 20 MiB    128 MiB -> 0         3.3 ms -> 0.2 ms
+//	1,000 TiB   3.4 s -> 60 ms   1.1 GB -> 64 MiB 1 GB -> 0            28 ms -> 1.6 ms
+//	10,000 TiB  32.8 s -> 378 ms 10.8 GB -> 140 MiB 10 GB -> 0         257 ms -> 16 ms
+//
+// What is left grows with the format: a one-file commit publishes image.json
+// (1.25 KiB a TiB: 12.6 MB at 10,000 TiB), and 10k files spread over the
+// image rewrite ~10k 4 GiB segments of 128 KiB (1.1-1.3 GB, 1.5-3 min here
+// at every size): see TestBigVolPagedDesc.
 func TestBigVolVold(t *testing.T) {
 	if os.Getenv("PT_BIGVOL") != "1" {
 		t.Skip("PT_BIGVOL is not set")
@@ -311,6 +324,13 @@ func lsRoot(read func(off int64, p []byte) error, size int64) ([]string, error) 
 // for.
 //
 //	PT_BIGVOL=1 PT_BIGVOL_EXT4_DIR=... PT_BIGVOL_SIZES=1T,10T,40T go test -run '^TestBigVolColdOpen$' -v ./internal/vold
+//
+// Lazy, 20 ms GETs, on the test box: 128 TiB of the plain geometry, 120 ms to
+// the first byte and 1.43 s to ls /; with the bigalloc geometry pt-volfs
+// mkfs makes past 40 TiB, 118 ms and 388 ms at 128 TiB, 169 ms and 1.24 s at
+// 1,000 TiB, 550 ms and 691 ms at 10,000 TiB (its open reads a 13.4 MB
+// image.json). The plain geometry past ~256 TiB uses meta_bg, which
+// readExt4Geom refuses.
 func TestBigVolColdOpen(t *testing.T) {
 	if os.Getenv("PT_BIGVOL") != "1" {
 		t.Skip("PT_BIGVOL is not set")
