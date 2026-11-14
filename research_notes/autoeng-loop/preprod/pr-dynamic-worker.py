@@ -729,6 +729,20 @@ def mode_of(path):
         return ""
 
 
+# Break glass (owner 2026-11-14, for Allen's PRs that sat 12 h): a PR labelled `bench-priority` is queued with the
+# word `prio` (the controller passes it, the bridge writes it). Such heads run before every other PR head, oldest
+# first. Release gates still take their turn (one_pass), so a release never waits behind them. Runs are serial, so
+# the bound on starving others is the label itself: write access, and visible on the PR.
+
+
+def prio_of(path):
+    """True when the head was queued as `bench-priority` (the word `prio` in its queue file)."""
+    try:
+        return "prio" in open(path).read(64).split()
+    except OSError:
+        return False
+
+
 def wants_rerun(path):
     """A hand re-run of a head that already has a result: the queue file carries the word `rerun`
     (`printf 'regress rerun'`, or `rerun` for a feature). Only root writes it; the bridge still refuses any word
@@ -1077,7 +1091,8 @@ def one_pass():
     # A regress head that has waited REGRESS_MAX_WAIT_S goes with the features, oldest first: features kept
     # arriving all evening 2026-11-09 and #3162/#3171/#3173 sat queued from 13:10-14:10 for 7 h.
     now = time.time()
-    heads = sorted(pr_heads(), key=lambda h: (mode_of(h[3]) == "regress" and now - h[0] < REGRESS_MAX_WAIT_S, h[0]))
+    heads = sorted(pr_heads(), key=lambda h: (not prio_of(h[3]),
+                                              mode_of(h[3]) == "regress" and now - h[0] < REGRESS_MAX_WAIT_S, h[0]))
     gates = gate_queued()
     if heads and gates:
         last = last_kind()

@@ -344,6 +344,39 @@ class QueueOrder(unittest.TestCase):
         # 3162 has waited past the bound: it runs first; 3189 (1 h) still waits behind the feature.
         self.assertEqual(self.drain(), [("pr", 3162, old), ("pr", 3196, f), ("pr", 3189, young)])
 
+    def queued_as(self, name, age, words):
+        p = self.put(self.q, name, age)
+        with open(p, "w") as fh:
+            fh.write(words)
+        os.utime(p, (self.now - age, self.now - age))
+
+    def test_a_bench_priority_head_runs_before_older_features_and_regress_heads(self):
+        f, r, p = "f" * 40, "1" * 40, "2" * 40
+        self.queued_as(f"3264-{f}", 12 * 3600, "")                         # a feature, waiting 12 h
+        self.queued_as(f"3161-{r}", w.REGRESS_MAX_WAIT_S + 60, "regress")  # an old regress head
+        self.queued_as(f"3317-{p}", 60, "prio")                            # labelled a minute ago
+        self.assertEqual(self.drain(), [("pr", 3317, p), ("pr", 3264, f), ("pr", 3161, r)])
+
+    def test_a_priority_regress_head_jumps_too(self):
+        f, p = "f" * 40, "2" * 40
+        self.queued_as(f"3264-{f}", 3600, "")
+        self.queued_as(f"3380-{p}", 60, "regress prio")
+        self.assertEqual(self.drain(), [("pr", 3380, p), ("pr", 3264, f)])
+
+    def test_priority_heads_run_oldest_label_first(self):
+        p1, p2, f = "1" * 40, "2" * 40, "f" * 40
+        self.queued_as(f"3200-{f}", 5000, "")
+        self.queued_as(f"3302-{p2}", 300, "prio")
+        self.queued_as(f"3301-{p1}", 600, "prio")
+        self.assertEqual(self.drain(), [("pr", 3301, p1), ("pr", 3302, p2), ("pr", 3200, f)])
+
+    def test_a_release_gate_still_takes_its_turn_before_a_second_priority_head(self):
+        p1, p2, g = "1" * 40, "2" * 40, "9" * 40
+        self.queued_as(f"3301-{p1}", 600, "prio")
+        self.queued_as(f"3302-{p2}", 500, "prio")
+        self.put(self.gq, g, 550)
+        self.assertEqual(self.drain(), [("pr", 3301, p1), ("gate", g), ("pr", 3302, p2)])
+
     def test_with_no_head_waiting_the_gate_runs_and_with_no_gate_the_head_runs(self):
         g = "9" * 40
         self.put(self.gq, g, 60)
@@ -614,6 +647,43 @@ class RegressMode(unittest.TestCase):
             self.assertEqual(run(f"submit 3154 {b} rm").returncode, 2)
             self.assertEqual(run(f"submit 3154 {b} regress extra").returncode, 2)
             self.assertEqual(sorted(os.listdir(f"{t}/q")), [f"3141-{b}", f"3154-{a}"])   # no temp file left
+
+    def test_the_bridge_writes_prio_and_adds_it_to_a_queued_head_in_place(self):
+        import subprocess
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "pr-dynamic-bridge.sh")).read()
+        with tempfile.TemporaryDirectory() as t:
+            body = (src.replace("/var/lib/pr-dynamic/queue", t + "/q").replace("/var/lib/release-gate/queue", t + "/gq")
+                    .replace("/var/lib/pr-dynamic/results", t + "/r").replace("/var/lib/release-gate/results", t + "/gr"))
+            script = os.path.join(t, "bridge.sh")
+            open(script, "w").write(body)
+            run = lambda c: subprocess.run(["/bin/bash", script], capture_output=True, text=True,
+                                           env={**os.environ, "SSH_ORIGINAL_COMMAND": c})
+            a, b, c = "a" * 40, "b" * 40, "c" * 40
+            self.assertEqual(run(f"submit 3264 {a} prio").returncode, 0)
+            self.assertEqual(open(f"{t}/q/3264-{a}").read(), "prio")
+            self.assertEqual(run(f"submit 3380 {b} prio regress").returncode, 0)
+            self.assertEqual(open(f"{t}/q/3380-{b}").read(), "regress prio")
+            # Queued earlier without the label, with a hand-written rerun: the label adds prio, keeps the rest and
+            # the place in the queue.
+            self.assertEqual(run(f"submit 3241 {c} regress").returncode, 0)
+            with open(f"{t}/q/3241-{c}", "w") as fh:
+                fh.write("regress rerun")
+            os.utime(f"{t}/q/3241-{c}", (1_700_000_000, 1_700_000_000))
+            self.assertEqual(run(f"submit 3241 {c} regress prio").returncode, 0)
+            self.assertEqual(open(f"{t}/q/3241-{c}").read(), "regress rerun prio")
+            self.assertEqual(os.stat(f"{t}/q/3241-{c}").st_mtime, 1_700_000_000)
+            # Asking again changes nothing; repeated or unknown words are refused.
+            self.assertEqual(run(f"submit 3241 {c} regress prio").returncode, 0)
+            self.assertEqual(open(f"{t}/q/3241-{c}").read(), "regress rerun prio")
+            self.assertEqual(run(f"submit 3264 {a} prio prio").returncode, 2)
+            self.assertEqual(run(f"submit 3264 {a} prio rerun").returncode, 2)
+            self.assertEqual(run(f"submit 3264 {a} regress regress").returncode, 2)
+            self.assertEqual(sorted(os.listdir(f"{t}/q")), [f"3241-{c}", f"3264-{a}", f"3380-{b}"])
+            # The worker reads both words.
+            self.assertTrue(w.prio_of(f"{t}/q/3380-{b}"))
+            self.assertEqual(w.mode_of(f"{t}/q/3380-{b}"), "regress")
+            self.assertTrue(w.prio_of(f"{t}/q/3264-{a}"))
+            self.assertEqual(w.mode_of(f"{t}/q/3264-{a}"), "")
 
 
 class MergeOf(unittest.TestCase):

@@ -3,8 +3,10 @@
 # (root's authorized_keys2: restrict,command="/opt/pr-dynamic-bridge/bridge.sh").
 # The controller (platinum .github/workflows/pr-dynamic.yml) submits a PR head and reads its result. It sends a PR
 # number and a 40-hex commit, nothing else; the worker fetches that head itself and reads its evidence as data.
-#   submit <pr> <sha40> [regress]   queue the head (mtime = first submit; a re-submit keeps its place);
-#                         clears an earlier infra error. regress: a PR that is not a feature, no named check needed
+#   submit <pr> <sha40> [regress] [prio]   queue the head (mtime = first submit; a re-submit keeps its place);
+#                         clears an earlier infra error. regress: a PR that is not a feature, no named check needed.
+#                         prio: the PR carries the `bench-priority` label (break glass): the worker runs it before
+#                         other PR heads. A head already queued without it gains it in place (its mtime kept).
 #   status <sha40>        the worker's result JSON, else {"state":"queued"} or {"state":"none"}
 # The release gate (the same worker, preprod-gate.sh on the bench; it gates only commits on staging or main):
 #   gate-submit <sha40>   queue a release candidate (an empty file, keeps its place); a scheduled retry runs now
@@ -15,10 +17,17 @@ Q=/var/lib/pr-dynamic/queue; R=/var/lib/pr-dynamic/results
 GQ=/var/lib/release-gate/queue; GR=/var/lib/release-gate/results
 case "${A[0]:-}" in
 submit)
-  { [ "${#A[@]}" -eq 3 ] || { [ "${#A[@]}" -eq 4 ] && [ "${A[3]}" = regress ]; }; } \
-    && [[ ${A[1]} =~ ^[1-9][0-9]{0,6}$ ]] && [[ ${A[2]} =~ ^[0-9a-f]{40}$ ]] \
-    || { echo '{"error":"usage: submit <pr> <sha40> [regress]"}'; exit 2; }
-  PR=${A[1]}; SHA=${A[2]}; MODE=${A[3]:-}
+  usage() { echo '{"error":"usage: submit <pr> <sha40> [regress] [prio]"}'; exit 2; }
+  [ "${#A[@]}" -ge 3 ] && [ "${#A[@]}" -le 5 ] && [[ ${A[1]} =~ ^[1-9][0-9]{0,6}$ ]] && [[ ${A[2]} =~ ^[0-9a-f]{40}$ ]] || usage
+  REG=; PRIO=
+  for w in "${A[@]:3}"; do
+    case "$w" in
+      regress) [ -z "$REG" ] || usage; REG=regress ;;
+      prio) [ -z "$PRIO" ] || usage; PRIO=prio ;;
+      *) usage ;;
+    esac
+  done
+  PR=${A[1]}; SHA=${A[2]}; MODE=$(echo $REG $PRIO)
   mkdir -p "$Q" "$R"
   # A re-submit after an infra error must read as queued again, not as the old error.
   if [ -s "$R/$SHA.json" ] && grep -q '"state": *"error"' "$R/$SHA.json"; then mv -f "$R/$SHA.json" "$R/$SHA.json.prev-error"; fi
@@ -26,7 +35,12 @@ submit)
   # send it to the back.
   # regress (a PR that is not a feature): the file says so, and the worker runs the light suite + lifecycle
   # without a named check. Written aside and renamed in, so the worker never reads it half written.
-  if [ ! -e "$Q/$PR-$SHA" ]; then printf '%s' "$MODE" > "$Q/.$PR-$SHA.tmp" && mv -f "$Q/.$PR-$SHA.tmp" "$Q/$PR-$SHA"; fi
+  if [ ! -e "$Q/$PR-$SHA" ]; then printf '%s' "$MODE" > "$Q/.$PR-$SHA.tmp" && mv -f "$Q/.$PR-$SHA.tmp" "$Q/$PR-$SHA"
+  elif [ -n "$PRIO" ] && ! grep -qw prio "$Q/$PR-$SHA"; then
+    # The label came after the head was queued: add the word, keep the file's mtime (its place among its peers).
+    W=$(head -c 64 "$Q/$PR-$SHA"); printf '%s' "$(echo $W prio)" > "$Q/.$PR-$SHA.tmp" \
+      && touch -r "$Q/$PR-$SHA" "$Q/.$PR-$SHA.tmp" && mv -f "$Q/.$PR-$SHA.tmp" "$Q/$PR-$SHA"
+  fi
   printf '{"submitted":true,"pr":%s,"sha":"%s"}\n' "$PR" "$SHA" ;;
 status)
   [ "${#A[@]}" -eq 2 ] && [[ ${A[1]} =~ ^[0-9a-f]{40}$ ]] || { echo '{"error":"usage: status <sha40>"}'; exit 2; }
@@ -48,5 +62,5 @@ gate-status)
   if [ -s "$GR/$SHA.json" ]; then head -c 4096 "$GR/$SHA.json"; echo
   elif [ -e "$GQ/$SHA" ]; then echo '{"state":"queued"}'
   else echo '{"state":"none"}'; fi ;;
-*) echo '{"error":"verbs: submit <pr> <sha40> | status <sha40> | gate-submit <sha40> | gate-status <sha40>"}'; exit 2 ;;
+*) echo '{"error":"verbs: submit <pr> <sha40> [regress] [prio] | status <sha40> | gate-submit <sha40> | gate-status <sha40>"}'; exit 2 ;;
 esac
