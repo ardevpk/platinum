@@ -6,6 +6,7 @@
 // storage the whole surface answers 503; for an org opted out it answers 404.
 
 import { Hono } from 'hono';
+import { storedBytesCache } from '../vol/limitsStoredCache';
 import { and, desc, eq, gte, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { withRetry } from '../db/retry';
@@ -48,7 +49,7 @@ import {
 import { contentResponse } from '../vol/files';
 import {
   MAX_MOUNTS_PER_SANDBOX, privateMountRefusal, runsPrivate, ensureSubimage, findSandboxMount, hostMountsWith, hostVolFacts, mountsWithNames, prepareMounts, prepareMountSet,
-  mayWriteVolumes, mountRef, mountScopeAllowed, volMountPayload, heldRowValues, holdFor, isHeld, type HeldMount, type MountSpec, type PreparedMount,
+  mayWriteVolumes, mountRef, mountScopeAllowed, volMountPayload, volumeDurabilityEffective, heldRowValues, holdFor, isHeld, type HeldMount, type MountSpec, type PreparedMount,
 } from '../vol/mounts';
 import { withHoldCode } from '../vol/mountHolds';
 import { headKey, mountKey, waitUntil } from '../vol/events';
@@ -60,7 +61,7 @@ import { BLOCK_MAX_BYTES, SINGLE_PUT_MAX_BYTES, subPathMaxBytes, volumeLimitsOf,
 import { assertFolderFits, assertPlanFits, assertTreeFits, holdPlan, measureFolder, mountedFolderSizes, releasePlan } from '../vol/folderUsage';
 import { countOut, orgTransfer, volumeTransfer, withTransfer } from '../vol/transfer';
 import { UPLOAD_LEASE_MS, UPLOAD_MAX_BLOCKS, UPLOAD_MAX_FILES } from '../vol/files';
-import { storedBytesEstimate, orgStoredBytes } from '../vol/service';
+import { storedBytesEstimate, orgStoredBytes, assertCountQuota, assertNameFree } from '../vol/service';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { volumeFileRate } from '../vol/fileRate';
 import { SourceError } from '../vol/source/providers';
@@ -85,19 +86,10 @@ import { rateCheck } from '../rateLimit';
  * orgStoredBound): prod 2026-11-04, Kortix polled every 2-4 minutes, so nearly
  * every call missed the two minutes and paid the 2,326-volume read (1-9 s).
  */
-const LIMITS_STORED_TTL_MS = 120_000;
-const limitsStored = new Map<string, { at: number; bytes: Promise<number> }>();
-function orgStoredBytesForLimits(orgId: string): Promise<number> {
-  const now = Date.now();
-  const hit = limitsStored.get(orgId);
-  if (hit && now - hit.at < LIMITS_STORED_TTL_MS) return hit.bytes;
-  if (limitsStored.size >= 10_000) limitsStored.clear();
-  const bytes = orgStoredBytes(orgId, undefined, { bounded: true });
-  limitsStored.set(orgId, { at: now, bytes });
-  // A failure is not remembered: the next caller asks again.
-  bytes.catch(() => { if (limitsStored.get(orgId)?.bytes === bytes) limitsStored.delete(orgId); });
-  return bytes;
-}
+// A failed read (statement timeout) serves the org's last good figure and is not re-run for
+// LIMITS_FAIL_BACKOFF_MS (vol/limitsStoredCache.ts): prod 2026-11-13 22:26 and 22:29, Kortix's exact read ran
+// 35 s and 503'd the whole /limits answer on every poll.
+const orgStoredBytesForLimits = storedBytesCache((orgId) => orgStoredBytes(orgId, undefined, { bounded: true }));
 
 type Env = { Variables: { auth: AuthCtx } };
 
@@ -354,9 +346,13 @@ export const volumesRoute = new Hono<Env>()
     const syncMode = parseSyncMode(body?.sync_mode);
     if (!syncMode) return err(c, 400, 'bad_request', 'sync_mode must be "drive" or "git"');
     // A bucket to start from: checked and tested before the volume exists,
-    // so a typo or a wrong key creates nothing.
+    // so a typo or a wrong key creates nothing. A create that will be refused
+    // (count limit, taken name) is refused before the bucket is contacted;
+    // createVolume checks again, and only its success connects and imports.
     const source = body.source === undefined || body.source === null ? null : normalizeSourceInput(body.source);
     if (source) {
+      await assertCountQuota(db, auth.orgId, { lock: false });
+      if (!temporary) await assertNameFree(auth.orgId, body.name);
       const limited = sourceProbeLimited(c);
       if (limited) return limited;
       await testSource(source);
@@ -486,11 +482,12 @@ export const volumesRoute = new Hono<Env>()
 
   .get('/:v', wrap(async (c) => {
     const vol = await loadVolume(c);
-    const [counts, stored, folders, source] = await Promise.all([liveMountCounts([vol.id]), storedBytesEstimate(vol), mountedFolderSizes(vol), sourceView(vol.orgId, vol.id)]);
+    const [counts, stored, folders, dur, source] = await Promise.all([liveMountCounts([vol.id]), storedBytesEstimate(vol), mountedFolderSizes(vol), volumeDurabilityEffective(vol), sourceView(vol.orgId, vol.id)]);
     const factor = Math.max(1, cfgNumber(K.VOL_STORED_BYTES_FACTOR) || 4);
     const size = volumeSizeCap(vol);
     return c.json({
       ...serializeVolume(vol, counts.get(vol.id) ?? 0),
+      ...dur,
       // The connected bucket, without its keys; null when none is.
       source,
       limits: volumeLimitsOf(vol, factor),
@@ -519,7 +516,8 @@ export const volumesRoute = new Hono<Env>()
       if (r.row.syncMode === 'drive') void scheduleDriveSync(vol.id);
     }
     if (r.renamed) await audit(c, 'volume.rename', { resourceType: 'volume', resourceId: vol.id, metadata: { from: vol.name, to: r.row.name } });
-    return c.json(serializeVolume(r.row));
+    // The setting is per volume, the level per mount: say what the mounts get.
+    return c.json({ ...serializeVolume(r.row), ...await volumeDurabilityEffective(r.row) });
   }))
 
   .delete('/:v', wrap(async (c) => {

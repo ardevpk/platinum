@@ -105,7 +105,7 @@
       "why": "only meaningful on a real gateway host and a remote bucket; not run yet"
     }
   ],
-  "rollback": "git revert the PR's commits; migration 0185 only adds three new tables, which stay unused (or are dropped by a later migration after the rollback window); no flag or config to undo",
+  "rollback": "git revert the PR's commits; migration 0189 only adds three new tables, which stay unused (or are dropped by a later migration after the rollback window); no flag or config to undo",
   "links": [
     "https://github.com/kortix-ai/platinum/pull/3263",
     "docs/volumes.md"
