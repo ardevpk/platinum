@@ -5,6 +5,9 @@ package vold
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
+	"errors"
+	"io"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -12,9 +15,12 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // What a mount, a commit and a cold open cost as the volume's LOGICAL size
@@ -181,4 +187,225 @@ func bigVolVold(t *testing.T, size int64) {
 	t4 := time.Now()
 	_ = img.Clone()
 	t.Logf("clone of the map: %v", time.Since(t4))
+}
+
+// latencyStore adds a fixed latency to every GET of a block, as an object
+// store's first byte.
+type latencyStore struct {
+	BlockStore
+	d    time.Duration
+	gets atomic.Int64
+}
+
+func (s *latencyStore) Get(ctx context.Context, org, sha string) ([]byte, error) {
+	s.gets.Add(1)
+	time.Sleep(s.d)
+	return s.BlockStore.Get(ctx, org, sha)
+}
+
+// latencyObjects adds it to every GET of image.json and of a map segment.
+type latencyObjects struct {
+	*memObjects
+	d    time.Duration
+	gets atomic.Int64
+}
+
+func (o *latencyObjects) GetMap(ctx context.Context, org, sha string) ([]byte, error) {
+	o.gets.Add(1)
+	time.Sleep(o.d)
+	return o.memObjects.GetMap(ctx, org, sha)
+}
+
+func (o *latencyObjects) GetRefFile(ctx context.Context, org, vol string, ref CommitRef, name string) ([]byte, error) {
+	o.gets.Add(1)
+	time.Sleep(o.d)
+	return o.memObjects.GetRefFile(ctx, org, vol, ref, name)
+}
+
+// lsRoot does what a mount and an `ls /` read of an ext4 image: the
+// superblock and every group descriptor, the root inode, the root
+// directory's first block. It returns the names in that block.
+func lsRoot(read func(off int64, p []byte) error, size int64) ([]string, error) {
+	g, err := readExt4Geom(read, size)
+	if err != nil {
+		return nil, err
+	}
+	ino := make([]byte, g.inodeSize)
+	if err := read(g.groups[0].inodeTable*g.bs+g.inodeSize, ino); err != nil { // inode 2
+		return nil, err
+	}
+	ib := ino[0x28 : 0x28+60]
+	if binary.LittleEndian.Uint16(ib) != ext4ExtentMagic || binary.LittleEndian.Uint16(ib[6:]) != 0 {
+		return nil, errors.New("root inode: not a depth-0 extent tree")
+	}
+	e := ib[12:]
+	start := int64(binary.LittleEndian.Uint16(e[6:]))<<32 | int64(binary.LittleEndian.Uint32(e[8:]))
+	dir := make([]byte, g.bs)
+	if err := read(start*g.bs, dir); err != nil {
+		return nil, err
+	}
+	var names []string
+	for off := 0; off+8 <= len(dir); {
+		rl := int(binary.LittleEndian.Uint16(dir[off+4:]))
+		nl := int(dir[off+6])
+		if rl < 8 || off+rl > len(dir) {
+			break
+		}
+		if binary.LittleEndian.Uint32(dir[off:]) != 0 && off+8+nl <= len(dir) {
+			names = append(names, string(dir[off+8:off+8+nl]))
+		}
+		off += rl
+	}
+	return names, nil
+}
+
+// TestBigVolColdOpen: a cold host's mount of a large volume, to its first
+// byte and to `ls /`, with every object store GET (image.json, a map
+// segment, a block) taking PT_BIGVOL_GET_MS (default 20). The volume is a
+// real empty ext4 image (PT_BIGVOL_EXT4_DIR/img-<size>, from pt-volfs mkfs)
+// with 10k files' worth of writes spread over it and committed, so its map
+// segments are spread as a used volume's are. "whole" loads every segment
+// before the first read (the open as it was), "lazy" loads what the reads ask
+// for.
+//
+//	PT_BIGVOL=1 PT_BIGVOL_EXT4_DIR=... PT_BIGVOL_SIZES=1T,10T,40T go test -run '^TestBigVolColdOpen$' -v ./internal/vold
+func TestBigVolColdOpen(t *testing.T) {
+	if os.Getenv("PT_BIGVOL") != "1" {
+		t.Skip("PT_BIGVOL is not set")
+	}
+	sizes := os.Getenv("PT_BIGVOL_SIZES")
+	if sizes == "" {
+		sizes = "1T"
+	}
+	lat := 20 * time.Millisecond
+	if v := os.Getenv("PT_BIGVOL_GET_MS"); v != "" {
+		ms, _ := strconv.Atoi(v)
+		lat = time.Duration(ms) * time.Millisecond
+	}
+	for _, s := range strings.Split(sizes, ",") {
+		size := parseBigSize(t, s)
+		t.Run(s, func(t *testing.T) {
+			bigVolColdOpen(t, size, filepath.Join(os.Getenv("PT_BIGVOL_EXT4_DIR"), "img-"+s), lat)
+		})
+	}
+}
+
+func bigVolColdOpen(t *testing.T, size int64, imgPath string, lat time.Duration) {
+	ctx := context.Background()
+	f, err := os.Open(imgPath)
+	if err != nil {
+		t.Skipf("no ext4 image: %v", err)
+	}
+	defer f.Close()
+	if st, _ := f.Stat(); st.Size() != size {
+		t.Fatalf("%s is %d bytes, want %d", imgPath, st.Size(), size)
+	}
+	src, _, objs := newFastMount(t, size, false)
+	// The image's data regions, a block at a time.
+	used := map[int64]bool{}
+	buf := make([]byte, BlockSize)
+	for off := int64(0); off < size; {
+		data, err := unix.Seek(int(f.Fd()), off, unix.SEEK_DATA)
+		if err != nil {
+			break
+		}
+		hole, err := unix.Seek(int(f.Fd()), data, unix.SEEK_HOLE)
+		if err != nil {
+			hole = size
+		}
+		for b := data / BlockSize; b*BlockSize < hole; b++ {
+			if _, err := f.ReadAt(buf, b*BlockSize); err != nil && !errors.Is(err, io.EOF) {
+				t.Fatal(err)
+			}
+			if !isZero(buf) {
+				used[b] = true
+				if err := src.writeAt(ctx, buf, b*BlockSize); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		off = (hole + BlockSize - 1) / BlockSize * BlockSize
+	}
+	if _, err := src.commitEpoch(ctx, takeEpoch(t, src)); err != nil {
+		t.Fatal(err)
+	}
+	// 10k files written over the whole filesystem (outside its metadata).
+	rng := rand.New(rand.NewPCG(3, uint64(size)))
+	nb := size / BlockSize
+	page := make([]byte, 4096)
+	for i := 0; i < 10000; i++ {
+		b := rng.Int64N(nb)
+		if used[b] || b < SegmentBlocks/16 {
+			continue
+		}
+		for j := range page {
+			page[j] = byte(rng.Uint32())
+		}
+		if err := src.writeAt(ctx, page, b*BlockSize+int64(rng.IntN(256))*4096); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := src.commitEpoch(ctx, takeEpoch(t, src)); err != nil {
+		t.Fatal(err)
+	}
+	src.baseWG.Wait()
+	head := src.BaseRef()
+	t.Logf("%d GiB: %d blocks of ext4 metadata, 10k files spread; GET latency %v", size>>30, len(used), lat)
+
+	for _, whole := range []bool{true, false} {
+		lo := &latencyObjects{memObjects: objs, d: lat}
+		ls := &latencyStore{BlockStore: src.d.cfg.Store, d: lat}
+		m, _, _ := newFastMount(t, size, false)
+		m.d.cfg.Objects, m.d.cfg.Store = lo, ls
+		resetPeak()
+		t0 := time.Now()
+		img, _, err := m.d.loadImageLazy(ctx, "org", "vol_fast", head)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if whole {
+			if err := img.LoadAll(ctx, 32); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeBase(m.dir, img, head.ImageSha, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		a := m.ls.Load().active
+		m.ls.Store(&layerSet{active: a, base: img})
+		m.st.BaseRef = head
+		if !whole {
+			m.fillBase()
+		}
+		tOpen := time.Since(t0)
+		sb := make([]byte, 4096)
+		if err := m.readAt(ctx, sb, 0); err != nil {
+			t.Fatal(err)
+		}
+		tFirst := time.Since(t0)
+		segsFirst := lo.gets.Load() - 1
+		names, err := lsRoot(func(off int64, p []byte) error { return m.readAt(ctx, p, off) }, size)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tLs := time.Since(t0)
+		segsLs := lo.gets.Load() - 1
+		mode := "whole"
+		if !whole {
+			mode = "lazy "
+		}
+		if whole {
+			t.Logf("whole: %d of %d map segments hold blocks", lo.gets.Load()-1, (nb+SegmentBlocks-1)/SegmentBlocks)
+		}
+		t.Logf("%s: open %v, first byte %v (%d segments fetched), ls / %v (%d segments, %d block GETs) -> %v, peak rss %d MiB",
+			mode, tOpen.Round(time.Millisecond), tFirst.Round(time.Millisecond), segsFirst, tLs.Round(time.Millisecond), segsLs, ls.gets.Load(), names, procStatus("VmHWM"))
+		if !whole {
+			deadline := time.Now().Add(10 * time.Minute)
+			for !m.ls.Load().base.Complete() && time.Now().Before(deadline) {
+				time.Sleep(10 * time.Millisecond)
+			}
+			t.Logf("lazy: the background fill had the map whole %v after the open (%d segments)", time.Since(t0).Round(time.Millisecond), lo.gets.Load()-1)
+		}
+		m.closed.Store(true)
+	}
 }
