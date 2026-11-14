@@ -295,7 +295,9 @@ func (d *Daemon) prewarm(ctx context.Context, req PrewarmReq) (PrewarmResult, er
 		fetchedBytes, reserved       atomic.Int64
 		stop                         atomic.Bool
 	)
-	seen := make(map[Sha]bool, int(m.NBlocks()))
+	// Sized by what the image holds: by its block count it was ~39 MiB a TiB
+	// of volume size up front, 390 GiB at 10,000 TiB, on every fresh mount.
+	seen := make(map[Sha]bool, int(min(m.NonZero(), 1<<20)))
 	// pick turns image blocks into the distinct non-zero blocks not yet
 	// taken by an earlier phase (with the first block each is at: a format
 	// 3 image reads it through that block's pack).
