@@ -1,11 +1,18 @@
 package volimg
 
 import (
+	"bufio"
+	"container/heap"
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
+	"os"
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 )
 
 // A full index without holding the tree.
@@ -22,6 +29,14 @@ import (
 // row a path: ino, generation and the path's bytes). The pages, the ino pages
 // and index.bin are the ones BuildIndex writes for the same entries over an
 // empty base, byte for byte: same order, same cuts.
+//
+// The ino rows are sorted by ino at the end, so they are the one thing held
+// for the whole walk: ~24 bytes and the path a row, ~5 GB at 10M files with
+// the walk's own garbage. Past inoSpillBytes they are sorted and written out
+// as a run to a file under SetSpillDir, and Finish merges the runs: what is
+// held is one run's worth and a read buffer a run, whatever the file count.
+// The rows come out in the same order (ino, then path; a path is one row), so
+// the ino pages are the same.
 
 // StreamFullIndex calls emit with every entry of the image, the root first,
 // in index order, each carrying vid. Paths too long for the index are left
@@ -156,14 +171,17 @@ func (w *SortedIndexWriter) Add(e *Entry) error {
 	w.page = append(w.page, *e)
 	w.root.EntryCount++
 	w.ino.add(e.Ino, e.Igen, e.Path)
-	return nil
+	if w.ino.err == nil && w.ino.held() > inoSpillBytes {
+		w.ino.err = w.ino.spill()
+	}
+	return w.ino.err
 }
 
 // Finish writes the last page and the ino pages, waits for every upload and
 // returns the index (index.bin is not uploaded; see SaveIndex).
 func (w *SortedIndexWriter) Finish(st BlockStore) (*Index, error) {
 	w.flush()
-	w.ino.sort()
+	defer w.ino.close()
 	var rows []InoRow
 	size := 0
 	flush := func() {
@@ -175,8 +193,7 @@ func (w *SortedIndexWriter) Finish(st BlockStore) (*Index, error) {
 		rows, size = rows[:0], 0
 	}
 	var prev uint64
-	for i := range w.ino.recs {
-		r := w.ino.row(i)
+	if err := w.ino.each(func(r InoRow) {
 		n := 14 + len(r.Path)
 		// Never split rows of one ino across pages (writeInoPages).
 		if size > 0 && size+n > inoTarget && r.Ino != prev {
@@ -185,8 +202,12 @@ func (w *SortedIndexWriter) Finish(st BlockStore) (*Index, error) {
 		size += n
 		rows = append(rows, r)
 		prev = r.Ino
+	}); err != nil {
+		_ = w.ups.Wait()
+		return nil, fmt.Errorf("volimg: sorted index: ino rows: %w", err)
 	}
 	flush()
+	w.ino.close()
 	w.ino = inoArena{}
 	if err := w.ups.Wait(); err != nil {
 		return nil, err
@@ -196,10 +217,173 @@ func (w *SortedIndexWriter) Finish(st BlockStore) (*Index, error) {
 }
 
 // inoArena holds the ino rows compactly until they are sorted: 24 bytes a
-// row and the path's bytes, where an InoRow is 40 and its own string.
+// row and the path's bytes, where an InoRow is 40 and its own string. Past
+// inoSpillBytes they go to a sorted run on disk (spill).
 type inoArena struct {
 	recs  []inoRec
 	bytes []byte
+	runs  []*os.File
+	err   error // a spill that failed: Finish returns it
+}
+
+// inoSpillBytes: the ino rows held before they are spilled as a sorted run.
+// A var for the tests.
+var inoSpillBytes int64 = 64 << 20
+
+var spillDir atomic.Pointer[string]
+
+// SetSpillDir is where a full index spills its ino rows (a local disk; ""
+// is the system's temp directory). The host sets its data disk.
+func SetSpillDir(dir string) { spillDir.Store(&dir) }
+
+func (a *inoArena) held() int64 { return int64(len(a.recs))*24 + int64(len(a.bytes)) }
+
+// spill writes the rows held as one sorted run and forgets them.
+func (a *inoArena) spill() error {
+	a.sort()
+	dir := ""
+	if p := spillDir.Load(); p != nil {
+		dir = *p
+	}
+	if dir != "" {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+	}
+	f, err := os.CreateTemp(dir, "pt-ino-run-*")
+	if err != nil {
+		return err
+	}
+	// Unlinked at once: the run lives as long as its descriptor, and a
+	// process that dies leaves nothing behind.
+	_ = os.Remove(f.Name())
+	bw := bufio.NewWriterSize(f, 1<<20)
+	var hdr [16]byte
+	for _, r := range a.recs {
+		binary.LittleEndian.PutUint64(hdr[0:], r.ino)
+		binary.LittleEndian.PutUint32(hdr[8:], r.igen)
+		binary.LittleEndian.PutUint32(hdr[12:], r.plen)
+		if _, err := bw.Write(hdr[:]); err != nil {
+			f.Close()
+			return err
+		}
+		if _, err := bw.Write(a.bytes[r.off : r.off+int64(r.plen)]); err != nil {
+			f.Close()
+			return err
+		}
+	}
+	if err := bw.Flush(); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		f.Close()
+		return err
+	}
+	a.runs = append(a.runs, f)
+	a.recs, a.bytes = a.recs[:0], a.bytes[:0]
+	return nil
+}
+
+func (a *inoArena) close() {
+	for _, f := range a.runs {
+		f.Close()
+	}
+	a.runs = nil
+}
+
+// runReader reads one spilled run, a row at a time.
+type runReader struct {
+	r   *bufio.Reader
+	row InoRow
+}
+
+func (rr *runReader) next() (bool, error) {
+	var hdr [16]byte
+	if _, err := io.ReadFull(rr.r, hdr[:]); err != nil {
+		if errors.Is(err, io.EOF) {
+			return false, nil
+		}
+		return false, err
+	}
+	p := make([]byte, binary.LittleEndian.Uint32(hdr[12:]))
+	if _, err := io.ReadFull(rr.r, p); err != nil {
+		return false, err
+	}
+	rr.row = InoRow{Ino: binary.LittleEndian.Uint64(hdr[0:]), Igen: binary.LittleEndian.Uint32(hdr[8:]), Path: string(p)}
+	return true, nil
+}
+
+func rowLess(x, y *InoRow) bool {
+	if x.Ino != y.Ino {
+		return x.Ino < y.Ino
+	}
+	return x.Path < y.Path
+}
+
+type runHeap []*runReader
+
+func (h runHeap) Len() int           { return len(h) }
+func (h runHeap) Less(i, j int) bool { return rowLess(&h[i].row, &h[j].row) }
+func (h runHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *runHeap) Push(x any)        { *h = append(*h, x.(*runReader)) }
+func (h *runHeap) Pop() any {
+	old := *h
+	x := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return x
+}
+
+// each calls fn with every row in (ino, path) order, equal rows once: the
+// rows held, or the merge of the spilled runs.
+func (a *inoArena) each(fn func(InoRow)) error {
+	if a.err != nil {
+		return a.err
+	}
+	if len(a.runs) == 0 {
+		a.sort()
+		for i := range a.recs {
+			fn(a.row(i))
+		}
+		return nil
+	}
+	if len(a.recs) > 0 {
+		if err := a.spill(); err != nil {
+			return err
+		}
+	}
+	h := make(runHeap, 0, len(a.runs))
+	for _, f := range a.runs {
+		rr := &runReader{r: bufio.NewReaderSize(f, 64<<10)}
+		ok, err := rr.next()
+		if err != nil {
+			return err
+		}
+		if ok {
+			h = append(h, rr)
+		}
+	}
+	heap.Init(&h)
+	var last InoRow
+	first := true
+	for len(h) > 0 {
+		rr := h[0]
+		r := rr.row
+		if first || r != last {
+			fn(r)
+		}
+		first, last = false, r
+		ok, err := rr.next()
+		if err != nil {
+			return err
+		}
+		if ok {
+			heap.Fix(&h, 0)
+		} else {
+			heap.Pop(&h)
+		}
+	}
+	return nil
 }
 
 type inoRec struct {
