@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"unsafe"
 
@@ -33,6 +34,11 @@ type ImageMap struct {
 	nonZero   int64
 	id        atomic.Uint64
 	segShas   []*string // the segment shas the blocks came from
+	// setMu: Set is called from a commit's parallel workers, one block
+	// each. Two of them in one shared leaf both copied it and the last
+	// pointer stored won: the other block's sha was lost (and the counts
+	// raced). Readers do not take it: no block is read while it is set.
+	setMu sync.Mutex
 	// hint: the recipe bundle hint generation (+1) the store last had this
 	// map's blocks named under (Daemon.hintBase); 0 is never.
 	hint atomic.Uint64
@@ -85,11 +91,14 @@ func (m *ImageMap) At(i int64) Sha {
 	return Sha{}
 }
 
-// Set makes block i's sha s. i must be in the image.
+// Set makes block i's sha s. i must be in the image. Safe from several
+// goroutines at once (each its own blocks).
 func (m *ImageMap) Set(i int64, s Sha) {
 	if i < 0 || i >= m.nb {
 		panic(fmt.Sprintf("image map: block %d of %d", i, m.nb))
 	}
+	m.setMu.Lock()
+	defer m.setMu.Unlock()
 	li, j := i/leafBlocks, i%leafBlocks
 	l := m.leaves[li]
 	id := m.id.Load()
