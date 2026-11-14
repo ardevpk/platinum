@@ -1115,7 +1115,9 @@ func (m *Mount) writeAtWith(ctx context.Context, p []byte, off int64, pre *edgeR
 			return false, err
 		}
 	}
-	a.bm.setWritten(u0, u1)
+	if err := a.bm.setWritten(u0, u1); err != nil {
+		return false, err
+	}
 	a.bm.bump(off/BlockSize, (end-1)/BlockSize)
 	m.markFlushDirty(off/BlockSize, (end-1)/BlockSize)
 	return false, nil
@@ -1184,7 +1186,9 @@ func (m *Mount) punch(u0, u1 int64) error {
 		if err := unix.Fallocate(int(a.ovl.Fd()), unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, u*UnitSize, (v-u)*UnitSize); err != nil {
 			return err
 		}
-		a.bm.setZero(u, v)
+		if err := a.bm.setZero(u, v); err != nil {
+			return err
+		}
 		a.bm.bump(u/unitsPerBlock, (v-1)/unitsPerBlock)
 		m.markFlushDirty(u/unitsPerBlock, (v-1)/unitsPerBlock)
 		u = v

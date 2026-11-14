@@ -957,7 +957,9 @@ func (m *Mount) copyUpShield(e *epoch, keep []int64, pb []byte) (int, error) {
 		if _, err := to.ovl.WriteAt(pb[i*UnitSize:(i+1)*UnitSize], u*UnitSize); err != nil {
 			return n, fmt.Errorf("keep the replay of epoch %d off the device: %w", e.id, err)
 		}
-		to.bm.setWritten(u, u+1)
+		if err := to.bm.setWritten(u, u+1); err != nil {
+			return n, fmt.Errorf("keep the replay of epoch %d off the device: %w", e.id, err)
+		}
 		to.bm.bump(u/unitsPerBlock, u/unitsPerBlock) // what the write-behind stored of it is stale
 		m.markFlushDirty(u/unitsPerBlock, u/unitsPerBlock)
 		n++
