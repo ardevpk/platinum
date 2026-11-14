@@ -1769,6 +1769,23 @@ export const volumeCommitUploads = pgTable('volume_commit_uploads', {
   volCreatedIdx: index('volume_commit_uploads_volume_created_idx').on(t.volumeId, t.createdAt, t.uploadedBytes),
 }));
 
+// What a format 2 commit stored recipes for: the record the incremental sweep
+// (vol/sweepIncremental.ts) needs, because a recipe stored again over other
+// packs changes no map segment. One row per commit (or other writer), written
+// by the writer once its recipes are stored; blocks is their shas, 32 bytes
+// each, or NULL when the writer cannot list them (the volume is then walked
+// whole). A commit with no row is treated the same. Rows are read once their
+// commit is RECORD_SETTLE_MS old and can go after a trash window more.
+export const volumeRecipeWrites = pgTable('volume_recipe_writes', {
+  commitId: text('commit_id').primaryKey(),
+  volumeId: text('volume_id').notNull(),
+  orgId: text('org_id').notNull(),
+  blocks: bytea('blocks'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  createdIdx: index('volume_recipe_writes_created_idx').on(t.createdAt),
+}));
+
 // Commit metadata the host sent inline with the commit (image.json, index.bin,
 // map segments, index and ino pages), held until the same bytes are in S3.
 // Readers fall back to it on an S3 miss (GET /internal/hosts/:id/vol/meta);
