@@ -173,6 +173,23 @@ CONTACT = ('<title>Contact — Platinum</title><h1 class="pt-hero-h1 pt-cm-h1">T
            '<form><input type="email" required="" aria-label="Email"/></form><footer><a href="/privacy">Privacy</a></footer>')
 
 
+class WebBuildError(unittest.TestCase):
+    """A failed web build must say WHICH module or file broke it, not only Next's closing link."""
+
+    def test_names_the_missing_module_ahead_of_the_tail(self):
+        out = ("Creating an optimized production build ...\n"
+               "./app/cm/[id]/page.tsx\nModule not found: Can't resolve '@/lib/cm-missing'\n"
+               + "    at <unknown> (https://nextjs.org/docs/messages/module-not-found)\n" * 20
+               + 'error: script "build" exited with code 1\n')
+        msg = c._build_error(out)
+        self.assertIn("Module not found: Can't resolve '@/lib/cm-missing'", msg)
+        self.assertTrue(msg.endswith('exited with code 1\n'))
+
+    def test_without_a_named_line_it_is_the_tail(self):
+        out = "x" * 1000 + "boom\n"
+        self.assertEqual(c._build_error(out), out[-300:])
+
+
 class WebContactBooking(unittest.TestCase):
     def run_check(self, body=CONTACT, code=200, api="https://api.platinum.dev"):
         ctx = Mock(); ctx.t.api = api

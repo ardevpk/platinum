@@ -134,6 +134,16 @@ def _node_env(top: pathlib.Path) -> dict:
     return env
 
 
+def _build_error(out: str, tail: int = 300) -> str:
+    """What to print for a failed install/build: the lines that NAME the problem, then the tail. Next prints
+    "Module not found: Can't resolve 'x'" well above its closing stack, so the last 300 characters alone said only
+    "(https://nextjs.org/docs/messages/module-not-found)" (release gate on 7d9c6a31f, 2026-11-14), never which module."""
+    named = [l.strip() for l in out.splitlines()
+             if re.search(r"Module not found|Can't resolve|Cannot find module|Type error:|SyntaxError|error TS\d+", l)]
+    head = " | ".join(dict.fromkeys(named))[:600]
+    return (head + " … " if head else "") + out[-tail:]
+
+
 def _built(repo: pathlib.Path) -> pathlib.Path:
     """A built copy of apps/web in the cache, in the repo's layout (one kept); installs and builds on a miss."""
     root = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or pathlib.Path.home() / ".cache") / "giga-web"
@@ -162,7 +172,7 @@ def _built(repo: pathlib.Path) -> pathlib.Path:
             r = subprocess.run(cmd, cwd=web, env=env, capture_output=True, text=True, timeout=limit)
             if r.returncode != 0:
                 shutil.rmtree(top, ignore_errors=True)
-                raise Fail(f"local web build failed at {' '.join(cmd[1:])}: {(r.stdout + r.stderr)[-300:]}")
+                raise Fail(f"local web build failed at {' '.join(cmd[1:])}: {_build_error(r.stdout + r.stderr)}")
         shutil.rmtree(web / ".next" / "cache", ignore_errors=True)   # build-only cache; next start does not read it
         return web
 
