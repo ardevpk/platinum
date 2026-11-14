@@ -157,6 +157,17 @@ bput "$HERE/lane-perf.py" "$RUN/lane-perf.py"
 # the delay goes when the steps end, however they end, so other lane users never see it.
 DB_RTT_MS=${DB_RTT_MS:-14}
 DB_DELAY_MS=$(awk -v r="$DB_RTT_MS" 'BEGIN { printf "%.1f", r / 2 }')
+# A release feature's named check that needs an org feature prod orgs have off (node share, GPU access) skips as
+# the main lane org; steps.sh runs it again as lane org B (target lane-ns, /opt/giga/targets.json) into
+# giga-features.jsonl, which report.py reads last. 2026-11-14: #3255's check skipped "no GPU access" on 37c92f358.
+NS_CHECKS=$(python3 -I - "$HERE" "$REPO" "$REMOTE/prod" "$SHA" <<'PY' 2>/dev/null || true
+import sys
+sys.path.insert(0, sys.argv[1])
+import report
+print(",".join(report.feature_org_checks(report.release_features(sys.argv[2], sys.argv[3], sys.argv[4]))))
+PY
+)
+[ -n "$NS_CHECKS" ] && log "feature checks to run as lane org B: $NS_CHECKS"
 cat > "$OUT/steps.sh" <<STEPS
 #!/bin/bash
 set -u
@@ -181,6 +192,16 @@ if [ "$SUITE" = full ]; then
   echo "\$rc" > $RUN/full_rc
   grep -E '^(FAIL|ERROR)' $RUN/giga-full.log | cut -c1-200
   grep -E ' run [0-9T]+-[0-9a-f]+ .*pass' $RUN/giga-full.log
+fi
+if [ -n "$NS_CHECKS" ]; then
+  rm -f $RUN/giga-features.jsonl
+  if grep -q '"lane-ns"' targets.json; then
+    echo "[\$(date -u +%T)] feature checks as lane org B (lane-ns): $NS_CHECKS"
+    python3 giga.py run --target lane-ns --check "$NS_CHECKS" --out $RUN/giga-features.jsonl --label preprod-features-$SHA12 >> $RUN/giga-full.log 2>&1 || true
+    grep -E '^(PASS|FAIL|ERROR|SKIP)' $RUN/giga-full.log | grep -F -e "\$(echo $NS_CHECKS | tr ',' '\n' | head -1)" | tail -2 | cut -c1-200
+  else
+    echo "[\$(date -u +%T)] no lane-ns target in targets.json: $NS_CHECKS stay as the main lane org ran them"
+  fi
 fi
 STEPS
 bput "$OUT/steps.sh" "$RUN/steps.sh"

@@ -44,12 +44,25 @@ def load(path, default=None):
         return default
 
 
-GIGA_FILES = ("giga.jsonl", "giga-full.jsonl")
+GIGA_FILES = ("giga.jsonl", "giga-full.jsonl", "giga-features.jsonl")
+# Named checks that need an org feature every prod org has off (node share, GPU access) skip as the main lane
+# org and run as lane org B (target lane-ns). Same list as pr-dynamic.py FEATURE_ORG_CHECKS (test_report_features
+# holds them equal). The gate runs a release's such checks again as lane-ns into giga-features.jsonl, read last,
+# so their result stands: 2026-11-14 the 37c92f358 gate failed Features on #3255's
+# errors.capacity_refusal_names_resource, "skip: this org has no GPU access", which passes as lane-ns.
+FEATURE_ORG_CHECKS = ("node_share", "errors.capacity_refusal_names_resource")
+
+
+def feature_org_checks(feats):
+    """The named dynamic tests of a release's features that must run as lane org B, sorted."""
+    return sorted({c for f in (feats or {}).values() for c in f.get("checks") or []
+                   if any(k in c for k in FEATURE_ORG_CHECKS)})
 TIERS = ("light", "heavy", "destructive")
 
 
 def load_giga(d):
-    """Every giga result in a run dir: the roll's light run, then the heavy + destructive run.
+    """Every giga result in a run dir: the roll's light run, the heavy + destructive run, then the feature
+    checks run as lane org B (a later file's result for a check replaces an earlier one's).
     Returns (results, planned, versions): each check's result, every check a run header planned,
     and (file, version) for each run header, so a run that saw another commit is caught."""
     out, planned, versions = {}, set(), []

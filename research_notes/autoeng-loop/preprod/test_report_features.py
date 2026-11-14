@@ -32,5 +32,40 @@ class FeaturesGate(unittest.TestCase):
             self.assertEqual(bool(r.FEATURE_TITLE.match(t)), want, t)
 
 
+
+class FeatureOrgChecks(unittest.TestCase):
+    """A release feature's check that needs lane org B runs again as lane-ns; its result stands (37c92f358 gate)."""
+
+    def test_only_the_org_feature_checks_of_the_release(self):
+        feats = {3255: {"file": "f", "feature": "x", "checks": ["errors.capacity_refusal_names_resource"]},
+                 3304: {"file": "f", "feature": "y", "checks": ["volume.node_share_hot_file", "volume.deep.other"]},
+                 3999: {"file": "f", "feature": "z", "checks": ["web.contact_booking"]}}
+        self.assertEqual(r.feature_org_checks(feats), ["errors.capacity_refusal_names_resource", "volume.node_share_hot_file"])
+        self.assertEqual(r.feature_org_checks(None), [])
+
+    def test_the_lane_ns_result_replaces_the_main_lane_skip(self):
+        import json, os, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            def put(name, rows):
+                with open(os.path.join(d, name), "w") as f:
+                    f.write("\n".join(json.dumps(x) for x in rows))
+            c = "errors.capacity_refusal_names_resource"
+            put("giga.jsonl", [{"header": True, "sha": "git:abc", "checks": [c]},
+                               {"check": c, "status": "skip", "detail": "this org has no GPU access"}])
+            put("giga-features.jsonl", [{"header": True, "sha": "git:abc", "checks": [c]}, {"check": c, "status": "pass"}])
+            giga, _, versions = r.load_giga(d)
+            self.assertEqual(giga[c]["status"], "pass")
+            self.assertIn(("giga-features.jsonl", "git:abc"), versions)
+            _, bad = r.features_gate({3255: {"file": "f", "feature": "x", "checks": [c]}}, giga)
+            self.assertEqual(bad, [])
+
+    def test_same_list_as_the_pr_runner(self):
+        import os, re
+        src = open(os.path.join(os.path.dirname(os.path.abspath(r.__file__)), "pr-dynamic.py")).read()
+        m = re.search(r"^FEATURE_ORG_CHECKS = (\(.*?\))$", src, re.M)
+        self.assertIsNotNone(m)
+        self.assertEqual(eval(m.group(1)), r.FEATURE_ORG_CHECKS)
+
+
 if __name__ == "__main__":
     unittest.main()
