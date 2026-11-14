@@ -81,3 +81,24 @@ dbTest('count and stored-bytes limits follow the tier, and an override wins over
   expect(volLimits(orgId).volMaxStoredGiB).toBeNull();
   expect(await code(assertStoredBudget(v, 2 * GIB))).toBe('ok');
 });
+
+dbTest('a size class past 100 GiB is reached only by an org override, never by a tier', async () => {
+  const { patchOrgOverride, setConfig, volLimits, K } = await import('../config');
+  await patchOrgOverride(orgId, { unset: ['volMaxStoredGiB'], set: { tier: 't2' } }, 'test');
+  // A stored tier past 100 resolves to 100, as it did before the larger classes.
+  await setConfig(K.TIERS, { free: { inflight: 10 }, t2: { volMaxGiB: 5000 } }, 'volLimits.int.test');
+  expect(volLimits(orgId).volMaxGiB).toBe(100);
+  // An override below 1 TiB resolves to 100 too; one that covers a class takes it.
+  const at = async (gib: number) => {
+    await patchOrgOverride(orgId, { set: { volMaxGiB: gib } }, 'test');
+    return volLimits(orgId).volMaxGiB;
+  };
+  expect(await at(60)).toBe(100);
+  expect(await at(500)).toBe(100);
+  expect(await at(1024)).toBe(1024);
+  expect(await at(20000)).toBe(16384);
+  expect(await at(10485760)).toBe(10485760);
+  expect(await at(2 ** 30)).toBe(10485760);
+  await patchOrgOverride(orgId, { unset: ['volMaxGiB'] }, 'test');
+  await setConfig(K.TIERS, { free: { inflight: 10 } }, 'volLimits.int.test');
+});

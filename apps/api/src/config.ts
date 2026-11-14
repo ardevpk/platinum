@@ -2402,16 +2402,31 @@ export const VOL_TIER_DEFAULTS: Record<string, VolDefaults> = {
 };
 /**
  * The size classes an empty image exists for. volMaxGiB always resolves to one
- * of them. The tiers stop at 100; the larger classes are for org overrides,
- * and their empty images are built on their first create, not ahead
+ * of them. The tiers stop at 100; the larger classes are reached only by an
+ * org override (volSizeClass), and their empty images are built on their
+ * first create, not ahead
  * (VOL_EAGER_EMPTY_MAX_GIB). Past 40 TiB pt-volfs mkfs allocates in clusters
  * (bigalloc) so the filesystem keeps at most 2^18 groups: an empty 1 PiB or
  * 10 PiB image is a few hundred 1 MiB blocks of metadata, not a block every
  * 2 GiB of its size.
  */
 export const VOL_SIZE_CLASSES_GIB = [10, 50, 100, 1024, 16384, 40960, 131072, 1048576, 10485760] as const;
-/** The largest size class every store gets its empty image for ahead of a create. */
+/** The largest size class every store gets its empty image for ahead of a create, and the largest a tier resolves to. */
 export const VOL_EAGER_EMPTY_MAX_GIB = 100;
+
+/**
+ * The size class a volMaxGiB resolves to. Up to VOL_EAGER_EMPTY_MAX_GIB it is
+ * rounded up, as it always was. Past it only an org's own override reaches a
+ * larger class, and it takes the largest class it covers: a tier value past
+ * 100, or an override below 1 TiB, still resolves to 100, as before the
+ * larger classes existed.
+ */
+function volSizeClass(gib: number, override: boolean): number {
+  const up = VOL_SIZE_CLASSES_GIB.find((c) => c >= gib && c <= VOL_EAGER_EMPTY_MAX_GIB);
+  if (up !== undefined) return up;
+  if (!override) return VOL_EAGER_EMPTY_MAX_GIB;
+  return [...VOL_SIZE_CLASSES_GIB].reverse().find((c) => c <= gib) ?? VOL_EAGER_EMPTY_MAX_GIB;
+}
 /** Volume limit fields an org override may carry. */
 export const VOL_LIMIT_FIELDS = ['volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB'] as const;
 
@@ -2428,7 +2443,7 @@ function resolveVolLimits(tierName: string, explicit: Record<string, unknown>): 
   const pick = (k: keyof VolDefaults, zeroOk = false): number | undefined =>
     num(explicit[k], zeroOk) ?? num(tier[k], zeroOk) ?? def[k];
   const gib = pick('volMaxGiB')!;
-  const sizeClass = VOL_SIZE_CLASSES_GIB.find((c) => c >= gib) ?? VOL_SIZE_CLASSES_GIB[VOL_SIZE_CLASSES_GIB.length - 1];
+  const sizeClass = volSizeClass(gib, num(explicit.volMaxGiB, false) !== undefined);
   const count = Math.floor(pick('volMaxCount', true)!);
   let stored = pick('volMaxStoredGiB', true);
   if (stored === undefined) {
@@ -2457,8 +2472,8 @@ function resolveVolLimits(tierName: string, explicit: Record<string, unknown>): 
 /**
  * Volume limits for an org: explicit per-org override, then the org's tier
  * bundle in limits.tiers, then the code default for that tier, then free.
- * volMaxGiB is rounded UP to a size class, because an empty image exists only
- * for those. Never throws.
+ * volMaxGiB resolves to a size class (volSizeClass), because an empty image
+ * exists only for those. Never throws.
  */
 export function volLimits(orgId: string): VolLimits {
   let o: any;
