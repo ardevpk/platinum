@@ -98,7 +98,9 @@ func TestBitmapOfALargeImageIsSparse(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("40 TiB bitmap: %d bytes in the file, %d allocated (summary %d)", total, st.Blocks*512, wOff)
-	if st.Blocks*512 > 100*3*4096+1<<20 {
+	// Three pages a write (two of bits, one of summary), each allocated in
+	// the file system's own unit: XFS takes 16 KiB and more at a time.
+	if st.Blocks*512 > 100*3*16384+1<<20 {
 		t.Fatalf("%d bytes allocated for 100 writes", st.Blocks*512)
 	}
 	if got := len(b.dirtyBlocks()); got != 100 {
