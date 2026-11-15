@@ -1,3 +1,4 @@
 # Checks that fail on the load lane for a reason that is not the release candidate.
 # One per line: <check name> <why>. A failing check listed here is "known"; any other failing
 # check that also passed on the reference run fails the gate. Remove a line when it is fixed.
+volume.deep.catalog_cache_same_bytes_two_volumes flaky: an earlier sync uploads part of the random bytes before the explicit save, so the save counts fewer new chunks than written (c7472906d and 63c228034 gates 2026-11-15, each its only failure). #3370 fixes the check. Remove once #3370 is on main and the lane queue has turned over.
