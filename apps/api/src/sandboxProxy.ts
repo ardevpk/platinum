@@ -352,7 +352,20 @@ function routeUnavailable(err: unknown): Response {
   });
 }
 
+/**
+ * A preview host's id is a sandbox id without its `sbx_`: a ULID (26 Crockford
+ * base32 characters; every id minted is `sbx_${ulid()}`, and Dev's 141,516 rows
+ * since 2026-07-11 all match). Preview hosts take no credential and the
+ * pre-auth gate skips them, so every other shape was a three-table lookup per
+ * request with a 1 s miss cache: a free way to keep the shared pool busy.
+ */
+const SANDBOX_SHORT_ID = /^[0-9a-hjkmnp-tv-z]{26}$/i;
+export function isSandboxShortId(shortId: string): boolean {
+  return SANDBOX_SHORT_ID.test(shortId);
+}
+
 async function lookupRoute(shortId: string, opts: { fresh?: boolean } = {}): Promise<RouteRow | null> {
+  if (!isSandboxShortId(shortId)) return null;
   const now = Date.now();
   const c = routeCache.get(shortId);
   if (c && c.until > now && !opts.fresh) return c.row;
@@ -848,7 +861,13 @@ export function closeSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sand
   const upstream = ws.data.upstream;
   if (!upstream) return;
   if (upstream.readyState === WebSocket.OPEN || upstream.readyState === WebSocket.CONNECTING) {
-    try { upstream.close(code ?? 1000, reason ?? ''); } catch {}
+    // 1005 (the client closed without a status) and 1006 (it dropped) are
+    // report-only codes no frame may carry, and Bun throws when asked to send
+    // them. That throw used to be swallowed here, which left the upstream, the
+    // guest socket and the app's session behind it open for good: an app that
+    // keeps per-connection state (a CDP session) then waits on a client that left.
+    const sendable = code !== undefined && code !== 1005 && code !== 1006;
+    try { sendable ? upstream.close(code, reason ?? '') : upstream.close(); } catch {}
   }
 }
 

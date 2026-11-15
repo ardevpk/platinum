@@ -107,7 +107,7 @@ import { EnvKeyError, envArgv, envUnsetKeys, nextEnvUnset } from '../sandboxEnvE
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion, landingRegionFor } from '../regions';
 import { previewHostname, previewRegionLabel } from '../previewHost';
 import { PT_REGION } from '../cpRegion';
-import { exposeReqSchema, pickTcpPublicPort, tcpPublicPortRange, tcpAllocationState, tcpExposuresPerOrg, TCP_EXPOSURES_PER_SANDBOX, TcpPortsExhausted, TcpExposureLimit } from '../tcpExpose';
+import { exposeReqSchema, pickTcpPublicPort, tcpPublicPortRange, tcpAllocationState, tcpExposuresPerOrg, TCP_EXPOSURES_PER_SANDBOX, TcpPortsExhausted, TcpExposureLimit, EXPOSURES_PER_SANDBOX, ExposureLimit } from '../tcpExpose';
 import { refreshTcpIngress } from '../tcpIngress';
 import { servedHere, forwardCreateToRegion, PROXY_HEADER } from '../crossRegionProxy';
 import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResidency';
@@ -118,11 +118,12 @@ import { sandboxListPeers, regionalSandboxPages, mergeRows } from '../regionFano
 import { regionalCreate } from '../regionalCreate';
 import { directoryMatters, volumeInOtherRegion } from '../vol/directory';
 import { resolveVolume } from '../vol/service';
-import { scopedSandboxIds, confinementRoots, confinedCopyParent } from '../sandboxScope';
+import { scopedSandboxIds, confinementRoots, confinedCopyParent, inScope } from '../sandboxScope';
 import { sweepFailedSandboxes } from '../sweepFailed';
 import { isGuestIpConflict } from '../buildRetry';
 import { scheduleAvoidingGuestIp } from '../guestIpPlacement';
 import { workerFleetHost, roomiestCellHost } from '../workerFleetHost';
+import { recreateCell, CELL_RECREATABLE_STATES, type CellRecreateSource } from '../cellRecreate';
 
 // The re-place lifecycle paths (start / clone / fork) all use the same atomic
 // fail-closed reserveCapacity() that cold-boot uses — 503 rather than physically
@@ -2176,11 +2177,9 @@ export const EXPOSE_FAST_COLUMNS = {
 // outside, at the call sites.
 // `unchanged`: every port was already exposed exactly as asked and nothing was
 // written (the fast path below). The expose route audits only a real change.
-async function exposePorts(
-  sbxId: string,
-  reqs: ExposeReq[],
-): Promise<{ ports: ExposedPort[]; unchanged: boolean }> {
-  if (reqs.length === 0) return { ports: [], unchanged: true };
+// How one sandbox's preview URLs are spelled. Shared by exposePorts and
+// mintExposedPortUrl so a URL minted either way is the same URL.
+function previewUrlParts(sbxId: string) {
   const sbxDomain = (process.env.PT_SBX_DOMAIN ?? '').toLowerCase().replace(/^\.+|\.+$/g, '');
   const publicPort = parseInt(process.env.PT_SBX_PUBLIC_PORT ?? '443');
   const isStdPort = publicPort === 443 || publicPort === 80;
@@ -2193,6 +2192,37 @@ async function exposePorts(
   const hostFor = (port: number, regionLabel: string): string =>
     previewHostname(port, shortId, regionLabel, sbxDomain, process.env.PUBLIC_HOST_IP ?? '127.0.0.1');
   const httpBaseUrl = (host: string): string => sbxDomain ? `${scheme}://${host}${portSuffix}/` : `http://${host}${portSuffix}/`;
+  return { regionLabelOf, hostFor, httpBaseUrl };
+}
+
+/**
+ * A fresh private URL for a port that is ALREADY exposed privately, whatever
+ * state the sandbox is in. POST /:id/expose wants a running box because it may
+ * create the exposure; this only signs a token against the exposure's current
+ * generation, so a client can be handed a URL for a stopped sandbox and wake it
+ * by connecting (the edge's token check runs before its wake). Null when the
+ * port is not privately exposed, or a revoke has passed its generation.
+ */
+export async function mintExposedPortUrl(
+  sbxId: string, port: number, ttlSeconds: number,
+): Promise<{ url: string; expiresAt: Date } | null> {
+  const [cur] = await db.select(EXPOSE_FAST_COLUMNS).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
+  const e = cur?.exposures?.[String(port)] as { public?: unknown; protocol?: unknown; generation?: unknown } | undefined;
+  if (!cur || !(cur.exposedPorts ?? []).includes(port) || !e || typeof e !== 'object') return null;
+  if (e.public !== false || e.protocol === 'tcp' || typeof e.generation !== 'number' || !Number.isInteger(e.generation)) return null;
+  if (e.generation < Number(cur.revokedGenerations?.[String(port)] ?? 0)) return null;
+  const { regionLabelOf, hostFor, httpBaseUrl } = previewUrlParts(sbxId);
+  const expiresAt = new Date((Math.floor(Date.now() / 1000) + ttlSeconds) * 1000);
+  const token = await mintHmacToken(sbxId, port, ttlSeconds, e.generation);
+  return { url: `${httpBaseUrl(hostFor(port, regionLabelOf(cur.region)))}?t=${token}`, expiresAt };
+}
+
+async function exposePorts(
+  sbxId: string,
+  reqs: ExposeReq[],
+): Promise<{ ports: ExposedPort[]; unchanged: boolean }> {
+  if (reqs.length === 0) return { ports: [], unchanged: true };
+  const { regionLabelOf, hostFor, httpBaseUrl } = previewUrlParts(sbxId);
 
   // FAST PATH: a re-expose that changes nothing. Prod 2026-10-16: 12,270
   // exposes an hour on 260 sandboxes, the SAME port every ~5 s (median gap),
@@ -2290,6 +2320,10 @@ async function exposePorts(
       const [h] = await tx.execute(sqlExpr`SELECT h.public_ip AS public_ip FROM sandboxes s JOIN hosts h ON h.id = s.host_id WHERE s.id = ${sbxId}`) as unknown as Array<{ public_ip: string | null }>;
       return (hostIp = h?.public_ip ?? null);
     };
+    const adding = new Set(reqs.map((r) => String(r.port)).filter((p) => !(p in meta.exposures)));
+    if (adding.size > 0 && Object.keys(meta.exposures).length + adding.size > EXPOSURES_PER_SANDBOX) {
+      throw new ExposureLimit(`a sandbox can hold at most ${EXPOSURES_PER_SANDBOX} exposed ports`);
+    }
     for (const req of reqs) {
       ports.add(req.port);
       const prev = meta.exposures[String(req.port)] ?? {};
@@ -4407,6 +4441,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // another sandbox (scratch_from, a fork) prefers that sandbox's host, the
     // only place its file can be copied from.
     timing.mark('p_mounts');
+    // A `sandbox:<id>` key reaches only its sandbox and its children (the
+    // parent_id rule above); scratch_from must not reach past that, or code in
+    // a box could copy any org sandbox's scratch disk into a child and read it.
+    if (raw.scratch_from && keyRoots.length && !(await inScope(String(raw.scratch_from), keyRoots))) {
+      return c.json({
+        error: `this API key is scoped to sandbox ${keyRoots.join(', ')} — scratch_from must be that sandbox or one of its children`,
+        code: 'sandbox_out_of_scope',
+      }, 403);
+    }
     let scratchReq: Awaited<ReturnType<typeof parseScratchCreate>> = null;
     try { scratchReq = await parseScratchCreate(auth.orgId, raw); }
     catch (e: any) {
@@ -5770,10 +5813,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
 
     if (outcome.kind === 'no_capacity') {
-      // Say which ready hosts were skipped and why. "no capacity" is the same
-      // answer whether the fleet is full or a healthy host is cordoned, and the
-      // second case sends an operator looking for a resource problem that does
-      // not exist. Best-effort; a diagnostic failure preserves the 503.
+      // Record which ready hosts were skipped and why. "no capacity" is the
+      // same answer whether the fleet is full or a healthy host is cordoned,
+      // and the second case sends an operator looking for a resource problem
+      // that does not exist. Best-effort; a diagnostic failure preserves the
+      // 503. The per-host list goes to the audit record (the admin capacity
+      // view reads it there), never to the caller: it names hosts and carries
+      // their allocation counters, i.e. every tenant's aggregate usage. The
+      // caller gets `resource`, the one answer derived from it.
       const excluded = await placementExclusions(effectiveRegion, db, {
         cpu: body.cpu, ramMb: body.ram_mb, diskGb: placeDiskGb, gpus: body.gpus,
         pinnedHostId: outcome.pinnedHostId,
@@ -5807,7 +5854,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // pool is full", not as "the fleet is full".
         ...(reqPool ? { pool: reqPool, pool_fallback: reqPoolFallback } : {}),
         ...(mountNeeds.minVolV ? { requires_volume_host: true, ...(mountNeeds.minVolChunkV ? { requires_vol_chunk_v: mountNeeds.minVolChunkV } : {}) } : {}),
-        ...(excluded.length ? { excluded_hosts: excluded } : {}),
       }, 503);
     }
 
@@ -5899,6 +5945,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // caller retry POST /:id/expose rather than 500 a successful create.
         if (e instanceof TcpPortsExhausted) return err(c, 503, 'tcp_ports_exhausted', `${e.message}; sandbox ${sbxId} was created without its exposures`, { sandbox_id: sbxId });
         if (e instanceof TcpExposureLimit) return err(c, 409, 'tcp_exposure_limit', `${e.message}; sandbox ${sbxId} was created without its exposures`, { sandbox_id: sbxId });
+        if (e instanceof ExposureLimit) return err(c, 409, 'exposure_limit', `${e.message}; sandbox ${sbxId} was created without its exposures`, { sandbox_id: sbxId });
         throw e;
       }
       if (exposed.some((x) => x.protocol === 'tcp')) refreshTcpIngress();
@@ -7978,6 +8025,54 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (undelete) await audit(auth, 'sandbox.undelete', id, c);
     return c.json({ id, state: 'restoring', host_id: sched.hostId, prev_host_id: sbx.hostId,
                     ...(undelete ? { undeleted: true } : {}) });
+  })
+
+  // Boot a stopped cell again from the runner template a new cell would get,
+  // keeping its id, its preview URLs and its Worker. A cell's disk is a cache,
+  // so this is how a celld fix reaches a cell that already exists
+  // (cellRecreate.ts).
+  .post('/:id/recreate', async (c) => {
+    const auth = c.get('auth');
+    const waitSince = Date.now(); // maybeWait: our own write starts here
+    const { sbx } = await loadSbxWithEnv(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // It boots a cell, so it answers to the switch that lets an org run cells at
+    // all, exactly as create does: an org switched off keeps what is running and
+    // boots nothing new.
+    if (storageIsHostManaged(sbx.runtime ?? '') && !cellRuntimeEnabled(sbx.orgId)) {
+      return c.json({ error: `runtime '${sbx.runtime}' is not enabled in this environment`, code: 'runtime_not_enabled' }, 501);
+    }
+    // It boots billable compute: the same gate as /start and restore-from-backup,
+    // on the sandbox's org.
+    const gateReason = await creditGateBlockReason(sbx.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'org_suspended') return suspendedResponse(c, sbx.orgId);
+    if (gateReason === 'insufficient_credits') {
+      return c.json({ error: 'insufficient credits — add credits to recreate sandboxes', code: 'insufficient_credits' }, 402);
+    }
+    // It boots a stopped cell, so the cell joins the org's running pool exactly
+    // as a /start does (orgPool.ts, every allocating path). A stopped cell holds
+    // none of it: without this, create -> stop -> recreate grew an org past any
+    // limit. Asked only of a cell recreateCell would boot, so a microVM or a
+    // running cell still gets its own, more specific refusal.
+    if (storageIsHostManaged(sbx.runtime ?? '') && CELL_RECREATABLE_STATES.has(sbx.state)) {
+      const pv = await poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.id);
+      if (pv) return c.json(poolExceededBody(pv), 429);
+    }
+    const out = await recreateCell(sbx as CellRecreateSource);
+    if (!out.ok) return c.json(out.body, out.status);
+    invalidateSbx(sbx.id);
+    wakeHost(out.hostId);
+    await audit(auth, 'sandbox.recreate', sbx.id, c, {
+      template_id: out.templateId, previous_template_id: out.previousTemplateId, host_id: out.hostId,
+    });
+    const finalState = await maybeWait(c, sbx.id, 'provisioning', undefined, { since: waitSince });
+    return waitedLifecycleResponse(c, {
+      id: sbx.id, state: finalState, host_id: out.hostId,
+      template: out.templateName, template_id: out.templateId, previous_template_id: out.previousTemplateId,
+    }, ['provisioning', ...START_JOINABLE_STATES]);
   })
 
   // ── migration (cross-host) ──
@@ -10972,6 +11067,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     catch (e) {
       if (e instanceof TcpPortsExhausted) return err(c, 503, 'tcp_ports_exhausted', e.message);
       if (e instanceof TcpExposureLimit) return err(c, 409, 'tcp_exposure_limit', e.message);
+      if (e instanceof ExposureLimit) return err(c, 409, 'exposure_limit', e.message);
       throw e;
     }
     // A real change is recorded, but not waited for: /exec does the same.

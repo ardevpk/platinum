@@ -11,7 +11,8 @@ import { canonicalSandboxRequest } from './sandboxIdPath';
 import { Hono } from 'hono';
 import type { Server } from 'bun';
 import { authBodyLimit } from './auth/bodyLimit';
-import { isPreviewCsrf } from './auth/previewCsrf';
+import { jsonBodyCap } from './jsonBodyCap';
+import { isPreviewCsrf, isPreviewTerminalHijack } from './auth/previewCsrf';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { applyWarmCap, seedWarmFromSnapshot, warmSnapshotPath, writeWarmSnapshot, WARM_SNAPSHOT_EVERY_MS } from './db/warmOnOpen';
 import { egressMetricsLines, startEgressReporter } from './db/egressMeter';
@@ -27,7 +28,7 @@ import { installPeerWake } from './peerWake';
 import { hostConfinementDenial } from './hostConfinement';
 import { cacheConfinementDenial } from './cacheConfinement';
 import { preAuthGate, rateLimitCounters } from './rateLimit';
-import { verifyEmailSendGate } from './verifyEmailGate';
+import { signInAttemptGate, verifyEmailSendGate } from './verifyEmailGate';
 import { AuthOverloadedError, authSemaphoreCounters, withAuthSlot } from './authSemaphore';
 import { spawnAdmissionCounters } from './spawnAdmission';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds, shedBrakeCounters } from './sheddingBrake';
@@ -74,6 +75,7 @@ import { startPromotionExpiry } from './promotionExpiry';
 import { adminInferenceRoute } from './api/adminInference';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
+import { browsersRoute, browsersGate } from './api/browsers';
 import { startAppDeployReaper } from './apps/rollout';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
@@ -1471,15 +1473,26 @@ app.get('/oauth/login', (c) => {
   if (!oauthQuery.includes('sig=')) return c.html(renderOAuthLoginHtml('', 'Invalid or expired authorization request.'), 400);
   return c.html(renderOAuthLoginHtml(oauthQuery), 200, { 'cache-control': 'no-store' });
 });
+// Both POSTs hand their form to Better Auth in-process, past the /api/auth/*
+// mount: the same 1 MiB body cap, and the same session lane, apply here.
+app.use('/oauth/*', authBodyLimit);
 app.post('/oauth/login', async (c) => {
   const form = await c.req.parseBody();
   const oauthQuery = String(form.oauth_query ?? '');
   if (!oauthQuery.includes('sig=')) return c.html(renderOAuthLoginHtml('', 'Invalid or expired authorization request.'), 400);
-  const response = await betterAuth.handler(oauthForwardRequest(c.req.raw, '/api/auth/sign-in/email', {
-    email: String(form.email ?? ''),
+  const email = String(form.email ?? '');
+  // The sign-in throttle (verifyEmailGate.ts): this path never reaches it.
+  const retryAfterS = await signInAttemptGate(email, c.req.raw.headers);
+  if (retryAfterS != null) {
+    return c.html(renderOAuthLoginHtml(oauthQuery, 'Too many sign-in attempts. Try again shortly.'), 429, {
+      'cache-control': 'no-store', 'retry-after': String(retryAfterS),
+    });
+  }
+  const response = await withAuthSlot('session', () => betterAuth.handler(oauthForwardRequest(c.req.raw, '/api/auth/sign-in/email', {
+    email,
     password: String(form.password ?? ''),
     oauth_query: oauthQuery,
-  }));
+  })));
   if (response.status >= 400) {
     return c.html(renderOAuthLoginHtml(oauthQuery, 'Email or password is incorrect.'), response.status as any, {
       'cache-control': 'no-store',
@@ -1519,10 +1532,10 @@ app.post('/oauth/consent', async (c) => {
   const form = await c.req.parseBody();
   const oauthQuery = String(form.oauth_query ?? '');
   if (!oauthQuery.includes('sig=')) return c.json({ error: 'invalid oauth query', code: 'bad_request' }, 400);
-  return betterAuth.handler(oauthForwardRequest(c.req.raw, '/api/auth/oauth2/consent', {
+  return withAuthSlot('session', () => betterAuth.handler(oauthForwardRequest(c.req.raw, '/api/auth/oauth2/consent', {
     accept: String(form.accept ?? '') === 'true',
     oauth_query: oauthQuery,
-  }));
+  })));
 });
 
 // RFC 9728 protected-resource discovery for OAuth resource JWTs and the
@@ -1738,6 +1751,10 @@ app.all('/mcp', (c: any) => handleMcpHttp(c.req.raw));
 // Stripe webhook — PUBLIC, registered BEFORE the /v1/* authMiddleware so it
 // bypasses auth (Stripe authenticates via its signature, verified inside the
 // handler against the raw body). Must come before the app.use below.
+// The JSON a /v1 handler parses is capped (jsonBodyCap.ts), for tenants and
+// for the public routes below alike. Before every /v1 route, so none parses
+// past it; raw-body routes never call c.req.json() and are untouched.
+app.use('/v1/*', jsonBodyCap());
 app.post('/v1/billing/webhook/stripe', stripeWebhookHandler);
 
 // EXPERIMENTAL apps git push-to-deploy — PUBLIC, registered BEFORE the /v1/*
@@ -2098,6 +2115,10 @@ app.route('/v1/secrets', secretsRoute);
 app.use('/v1/apps', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/v1/apps/*', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.route('/v1/apps', appsRoute);
+// Platinum Browsers: 404 before any handler when off for the caller (browsersGate).
+app.use('/v1/browsers', browsersGate);
+app.use('/v1/browsers/*', browsersGate);
+app.route('/v1/browsers', browsersRoute);
 // Inference: the global flag or the org's `inference` override (config.ts inferenceEnabled).
 const inferenceGate = (c: any, next: any) => inferenceEnabled((c.get('auth') as AuthCtx).orgId) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404);
 app.use('/v1/inference', inferenceGate);
@@ -3076,6 +3097,7 @@ const hiddenApiPrefixes = (): string[] => [
   // from-git is gated on the same apps flag (see the /v1/templates/from-git use()
   // above) — hide the single op from the spec + generated SDKs when apps is off.
   ...(cfgBool(K.APPS_ENABLED) ? [] : ['/v1/apps', '/v1/templates/from-git']),
+  ...(cfgBool(K.BROWSERS_ENABLED) ? [] : ['/v1/browsers']),
   // Workers: per org at runtime (cellRuntimeEnabled), so the spec hides the
   // namespace unless the runtime is on for everyone.
   ...(cfgBool(K.CELL_RUNTIME) ? [] : ['/v1/workers']),
@@ -3631,6 +3653,13 @@ const server = Bun.serve(scopeServe({
         throw e;
       }
       if (!auth) return new Response('unauthorized', { status: 401 });
+      // A preview page riding the visitor's session cookie (auth/previewCsrf.ts):
+      // a WebSocket is outside CORS and this branch runs before authMiddleware.
+      // A `?token=` exempts nothing: the cookie is tried first, so a junk token
+      // would still ride the session.
+      if (isPreviewTerminalHijack(req.headers)) {
+        return new Response('forbidden: a sandbox preview cannot open a terminal with your session', { status: 403 });
+      }
       // Host confinement. This branch short-circuits BEFORE app.fetch(), so the
       // authMiddleware check never runs here — enforce it explicitly. A host
       // credential has no business opening an interactive PTY: /terminal is not
