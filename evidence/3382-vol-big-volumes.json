@@ -94,6 +94,14 @@
       "without_change": "against origin/main's config.ts: an override of 1024 resolved to 100 (Expected 1024, Received 100); 1 pass, 1 fail"
     },
     {
+      "id": "apps/api/src/vol/volLimits.int.test.ts: a size class past 100 GiB is reached only by an org override, never by a tier (the derived stored-bytes budget does not grow with it)",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/volLimits.int.test.ts, DATABASE_URL naming a throwaway Postgres on a non-default port migrated with db:migrate and apps/api/migrations/*.sql",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the derived budget taken from the size class itself: a volMaxGiB override of 10485760 lifted volMaxStoredGiB from 10000 to 1048576000 (Expected 10000, Received 1048576000); 1 pass, 1 fail"
+    },
+    {
       "id": "hosts/host-agent/internal/vold/imagemap_race_test.go: TestImageMapParallelSetSharedLeaf",
       "kind": "unit",
       "command": "cd hosts/host-agent && go test -race -count=20 -run '^TestImageMapParallelSetSharedLeaf$' ./internal/vold",
@@ -135,8 +143,8 @@
   ],
   "not_measured": [
     {
-      "what": "dynamic test verify/giga/checks_volume_big.py::volume.big_class_mount_commit_cold_read on a live API",
-      "why": "no control plane and host running this branch were available to run it; it is registered and runs when the bench rolls this head onto the load lane, and is not listed in tests[] until it has passed there"
+      "what": "dynamic test verify/giga/checks_volume_big.py::volume.big_class_mount_commit_cold_read on the load lane",
+      "why": "it needs this head's host-agent and pt-volfs on the hosts (the rig's hosts run main and are not restarted for it); it is not listed in tests[] until a lane or bench run of this head has passed it"
     },
     {
       "what": "pre-prod gate and live-dev eval of the PR head",
@@ -145,9 +153,13 @@
     {
       "what": "the incremental sweep on a real bucket",
       "why": "it is not scheduled and no writer fills volume_recipe_writes yet; it ran only against the full sweep in sweepIncremental.test.ts (30 random histories of 70 runs)"
+    },
+    {
+      "what": "forkGrow.int.test.ts case: a fork in an org past 100 GiB grows to 100 GiB, no further",
+      "why": "it needs a real S3 (CI api-int's MinIO); no local S3 could serve it here, so it first runs in this head's CI"
     }
   ],
-  "rollback": "git revert of the PR's commits after removing any volMaxGiB override past 100 and the volumes made at those classes; migration 0189 adds a table nothing reads, which can stay",
+  "rollback": "git revert of the PR's commits after removing any volMaxGiB override past 100 and the volumes made at those classes; migration 0190 adds a table nothing reads, which can stay",
   "links": [
     "hosts/host-agent/internal/vold/bigvol_bench_test.go",
     "verify/giga/checks_volume_big.py"

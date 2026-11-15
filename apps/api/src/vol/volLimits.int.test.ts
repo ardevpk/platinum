@@ -95,6 +95,11 @@ dbTest('a size class past 100 GiB is reached only by an org override, never by a
   };
   expect(await at(60)).toBe(100);
   expect(await at(500)).toBe(100);
+  const storedAt100 = volLimits(orgId).volMaxStoredGiB;
+  expect(await at(1024)).toBe(1024);
+  // The derived stored-bytes budget does not grow with a class past 100.
+  expect(await at(10485760)).toBe(10485760);
+  expect(volLimits(orgId).volMaxStoredGiB).toBe(storedAt100);
   expect(await at(1024)).toBe(1024);
   expect(await at(20000)).toBe(16384);
   expect(await at(10485760)).toBe(10485760);

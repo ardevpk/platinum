@@ -2464,9 +2464,12 @@ function resolveVolLimits(tierName: string, explicit: Record<string, unknown>): 
   let stored = pick('volMaxStoredGiB', true);
   if (stored === undefined) {
     // Derived budget. An uncapped count derives from the tier's own count, so
-    // lifting the count never lifts storage with it.
+    // lifting the count never lifts storage with it. Nor does a size class
+    // past VOL_EAGER_EMPTY_MAX_GIB: a 10 PiB volume is sparse, so its size
+    // says nothing about what the org may store, and an override that reaches
+    // it must name volMaxStoredGiB to store more than it could at 100 GiB.
     const n = count > 0 ? count : (def.volMaxCount > 0 ? def.volMaxCount : VOL_TIER_DEFAULTS.free!.volMaxCount);
-    stored = n * sizeClass * Math.max(1, cfgNumber(K.VOL_STORED_BYTES_FACTOR) || 4);
+    stored = n * Math.min(sizeClass, VOL_EAGER_EMPTY_MAX_GIB) * Math.max(1, cfgNumber(K.VOL_STORED_BYTES_FACTOR) || 4);
   }
   return {
     volMaxCount: count > 0 ? count : null,

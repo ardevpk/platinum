@@ -145,6 +145,20 @@ s3Test('a root-volume fork, a source at the limit and the flag off all keep the 
   const atLimit = await source(100 * GIB);
   await same(atLimit, await forkVolume(atLimit.vol, atLimit.at, `full-${Date.now()}`, author));
 
+  // A size class past 100 GiB (an org override) does not grow a fork past 100:
+  // the source's ext4 would have to stretch online to the larger class.
+  const { patchOrgOverride } = await import('../config');
+  await patchOrgOverride(orgId, { set: { volMaxGiB: 1024 } }, 'forkGrow.int.test');
+  try {
+    const small = await source();
+    const f = await forkVolume(small.vol, small.at, `cap-${Date.now()}`, author);
+    vols.push(f.id);
+    expect(Number(f.maxBytes)).toBe(100 * GIB);
+    await same(atLimit, await forkVolume(atLimit.vol, atLimit.at, `full2-${Date.now()}`, author));
+  } finally {
+    await patchOrgOverride(orgId, { set: { volMaxGiB: 100 } }, 'forkGrow.int.test');
+  }
+
   await setConfig(K.VOL_FORK_GROW, false, 'forkGrow.int.test');
   try {
     const off = await source();

@@ -12,7 +12,7 @@ import { and, desc, eq, inArray, isNull, lt, or, sql, type SQL } from 'drizzle-o
 import { db } from '../db/client';
 import { retentionDb } from '../retentionDb';
 import { regionState, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumeTags } from '../db/schema';
-import { cfgBool, cfgNumber, K, volLimits } from '../config';
+import { cfgBool, cfgNumber, K, VOL_EAGER_EMPTY_MAX_GIB, volLimits } from '../config';
 import { publicRegionForDatacenter } from '../regions';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { COMMIT_ID_RE, VOLUME_ID_RE, TAG_NAME_RULE, newCommitId, newVolumeId, tempVolumeName, volumeNameProblem, validTagName } from './paths';
@@ -352,9 +352,15 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
   await ensureMetaFlushed(at);
   const srcDir = commitDir(s3.cfg, src.orgId, src.id, at.id);
   const dstDir = commitDir(s3.cfg, src.orgId, id, commitId);
-  // Grown to the org's current per-volume size (vol/grow.ts). A root disk
-  // keeps its sandbox's size: that is /resize's to change.
-  const growTo = opts.root || !cfgBool(K.VOL_FORK_GROW) ? 0 : volLimits(src.orgId).volMaxGiB * GIB;
+  // Grown to the org's current per-volume size (vol/grow.ts), at most
+  // VOL_EAGER_EMPTY_MAX_GIB: the guest grows the source's ext4 online into
+  // the new space on its next writable mount, and an ext4 made at 100 GiB or
+  // less does not stretch to the larger classes (past about 64 TiB its inode
+  // count overflows; below that the resize writes the metadata of every new
+  // group). A larger class is reached by a create at that class, whose empty
+  // image is made for it. A root disk keeps its sandbox's size: that is
+  // /resize's to change.
+  const growTo = opts.root || !cfgBool(K.VOL_FORK_GROW) ? 0 : Math.min(volLimits(src.orgId).volMaxGiB, VOL_EAGER_EMPTY_MAX_GIB) * GIB;
   const grown = growTo > Number(at.sizeBytes) ? await growImage({
     image: () => readWithMetaFallback(s3, `${srcDir}image.json`, src.orgId, 'image', at.imageSha, at.id),
     // Where a mount reads it (volimg getObject): the org, its trash, then
