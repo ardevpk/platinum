@@ -554,11 +554,30 @@ if [ "$PROOF" = 1 ]; then
   rm -f "$GOUT/lane-roll-$SHA12.jsonl"
   # PT_PROOF_PARALLEL: the PR worker runs the light proof 4 wide (3.2 → ~1.6 min of a ~9 min PR run; the lane
   # hosts are 32 cores / 250 GB); the release gate keeps 2.
-  ( cd "$GIGA" && python3 giga.py run --target lane --only correctness --cost light --parallel "${PT_PROOF_PARALLEL:-2}" \
+  # Checks that need an org feature no prod org has run on lane org B (target lane-ns), never on the main
+  # org, which keeps prod's settings. The list is report.FEATURE_ORG_CHECKS (test_report_features.py holds
+  # them equal). 2026-11-15: #3260's account.capacity_refusal_hides_hosts (needs GPU access) failed every
+  # PR's light suite on the main org, and a session turned GPU on there. A giga.py without --match (a tree
+  # from before it) runs the old single proof.
+  ORGB="${PT_ORGB_CHECKS-node_share,errors.capacity_refusal_names_resource,account.capacity_refusal_hides_hosts}"
+  EXC=()
+  if [ -n "$ORGB" ] && ( cd "$GIGA" && python3 giga.py run --help 2>/dev/null | grep -q -- '--match' ); then
+    EXC=(--exclude "$ORGB")
+  fi
+  ( cd "$GIGA" && python3 giga.py run --target lane --only correctness --cost light "${EXC[@]}" --parallel "${PT_PROOF_PARALLEL:-2}" \
       --out "$GOUT/lane-roll-$SHA12.jsonl" --label "lane-roll-$SHA12" ) > "$D/giga.log" 2>&1 || gr=$?
+  if [ "${#EXC[@]}" -gt 0 ]; then
+    # Same file (giga --out appends), so the proof's light results are the whole suite. "No valid run"
+    # means none of them is light: nothing to prove here, not a failure.
+    ( cd "$GIGA" && python3 giga.py run --target lane-ns --only correctness --cost light --match "$ORGB" --parallel 1 \
+        --out "$GOUT/lane-roll-$SHA12.jsonl" --label "lane-roll-$SHA12-orgb" ) > "$D/giga-orgb.log" 2>&1 \
+      || { grep -q '^No valid run' "$D/giga-orgb.log" || gr=1; }
+    cat "$D/giga-orgb.log" >> "$D/giga.log"
+  fi
   grep -E '^(FAIL|ERROR)' "$D/giga.log" | cut -c1-220 | sed 's/^/    /' || true
-  gsum=$(grep -E ' run [0-9T]+-[0-9a-f]+ .*pass' "$D/giga.log" | tail -1 || true)
-  log "proof: $gsum"
+  gsum=$(grep -E ' run [0-9T]+-[0-9a-f]+ .*pass' "$D/giga.log" | head -1 || true)
+  osum=$(grep -E ' run [0-9T]+-[0-9a-f]+ .*pass' "$D/giga-orgb.log" 2>/dev/null | tail -1 || true)
+  log "proof: $gsum${osum:+ · org B: ${osum#*: }}"
   log "proof: ch_round --lane (3 local + 2 remote resumes per host)"
   cr=0; python3 -I "$D/ch_round.py" --lane --local 3 --remote 2 --alive 30 --out "$D/ch_round.json" > "$D/ch_round.log" 2>&1 || cr=$?
   sed 's/^/    /' "$D/ch_round.log" | tail -8

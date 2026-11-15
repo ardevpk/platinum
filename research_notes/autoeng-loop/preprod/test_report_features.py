@@ -66,6 +66,15 @@ class FeatureOrgChecks(unittest.TestCase):
         self.assertIsNotNone(m)
         self.assertEqual(eval(m.group(1)), r.FEATURE_ORG_CHECKS)
 
+    def test_same_list_as_the_lane_roll_light_proof(self):
+        # lane-roll.sh's light proof runs these on lane org B and leaves them out of the main-org run.
+        import os, re
+        here = os.path.dirname(os.path.abspath(r.__file__))
+        src = open(os.path.join(here, "..", "lane-roll.sh")).read()
+        m = re.search(r'ORGB="\$\{PT_ORGB_CHECKS-([^}]*)\}"', src)
+        self.assertIsNotNone(m, "lane-roll.sh no longer defaults PT_ORGB_CHECKS")
+        self.assertEqual(tuple(m.group(1).split(",")), tuple(r.FEATURE_ORG_CHECKS))
+
 
 if __name__ == "__main__":
     unittest.main()
