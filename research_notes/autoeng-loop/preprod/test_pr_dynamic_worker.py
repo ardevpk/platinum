@@ -274,12 +274,12 @@ class QueueOrder(unittest.TestCase):
     """One lane, two queues: first come, first served, and a head that will never run leaves at once."""
 
     def setUp(self):
-        self.t = [tempfile.TemporaryDirectory() for _ in range(4)]
-        self.q, self.gq, self.res, self.gres = (t.name for t in self.t)
+        self.t = [tempfile.TemporaryDirectory() for _ in range(5)]
+        self.q, self.gq, self.res, self.gres, self.first = (t.name for t in self.t)
         self.ran = []
-        self.saved = {k: getattr(w, k) for k in ("Q", "GQ", "RES", "GRES", "run_one", "run_gate", "log", "sh",
+        self.saved = {k: getattr(w, k) for k in ("Q", "GQ", "RES", "GRES", "FIRST", "run_one", "run_gate", "log", "sh",
                                                  "prune_files", "prune_old", "LAST_KIND")}
-        w.Q, w.GQ, w.RES, w.GRES = self.q, self.gq, self.res, self.gres
+        w.Q, w.GQ, w.RES, w.GRES, w.FIRST = self.q, self.gq, self.res, self.gres, self.first
         w.LAST_KIND = os.path.join(self.gres, "last_kind")
         w.run_one = lambda pr, sha, mode="": self.ran.append(("pr", pr, sha))
         w.run_gate = lambda sha, key=None: (self.ran.append(("gate", sha)) or ("success", "PASS", {}))
@@ -376,6 +376,35 @@ class QueueOrder(unittest.TestCase):
         self.queued_as(f"3302-{p2}", 500, "prio")
         self.put(self.gq, g, 550)
         self.assertEqual(self.drain(), [("pr", 3301, p1), ("gate", g), ("pr", 3302, p2)])
+
+    # ── the place in line is the worker's, not the file's (2026-11-16) ──
+
+    def test_touching_a_queue_file_after_the_worker_saw_it_does_not_move_it(self):
+        a, b = "a" * 40, "b" * 40
+        self.put(self.q, f"3300-{a}", 600)
+        pb = self.put(self.q, f"3301-{b}", 300)
+        w.pr_heads()                                     # the worker sees both: places taken
+        os.utime(pb, (self.now - 9000, self.now - 9000))  # an agent backdates 3301 to jump the line
+        self.assertEqual(self.drain(), [("pr", 3300, a), ("pr", 3301, b)])
+
+    def test_a_new_head_of_a_queued_pr_keeps_the_prs_place_and_supersedes_the_old_one(self):
+        a1, a2, b = "1" * 40, "2" * 40, "b" * 40
+        self.put(self.q, f"3300-{a1}", 600)
+        self.put(self.q, f"3301-{b}", 300)
+        w.pr_heads()
+        self.put(self.q, f"3300-{a2}", 0)                # pushed now: stamped now by the bridge
+        self.assertEqual(self.drain(), [("pr", 3300, a2), ("pr", 3301, b)])
+        self.assertEqual(json.load(open(os.path.join(self.res, a1 + ".json")))["state"], "error")  # superseded, not run
+
+    def test_a_pr_with_nothing_queued_starts_again_at_the_back(self):
+        a, a2, b = "a" * 40, "c" * 40, "b" * 40
+        self.put(self.q, f"3300-{a}", 600)
+        self.assertEqual(self.drain(), [("pr", 3300, a)])  # ran and left the queue
+        self.put(self.q, f"3301-{b}", 300)
+        self.put(self.q, f"3300-{a2}", 0)                # its next head, after it had its turn
+        self.ran.clear()
+        self.assertEqual(self.drain(), [("pr", 3301, b), ("pr", 3300, a2)])
+        self.assertEqual(os.listdir(self.first), [])     # nothing queued: no place kept
 
     def test_with_no_head_waiting_the_gate_runs_and_with_no_gate_the_head_runs(self):
         g = "9" * 40
@@ -549,6 +578,33 @@ class BridgeKeepsPlace(unittest.TestCase):
             os.utime(os.path.join(gq, sha), (later, later))
             run("gate-submit", sha)
             self.assertLess(os.stat(os.path.join(gq, sha)).st_mtime, time.time() + 5)
+
+
+    def test_a_new_head_is_stamped_now_newer_than_every_queued_head_of_its_pr(self):
+        # 2026-11-15 the bridge stamped a new head with the PR's oldest queued time + 1 s, so a third head tied
+        # with the second (#3469 889227bff / f5353706b at 22:56:17) and neither superseded the other.
+        import subprocess
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "pr-dynamic-bridge.sh")).read()
+        with tempfile.TemporaryDirectory() as t:
+            q = os.path.join(t, "q")
+            body = (src.replace("/var/lib/pr-dynamic/queue", q).replace("/var/lib/release-gate/queue", t + "/gq")
+                    .replace("/var/lib/pr-dynamic/results", t + "/r").replace("/var/lib/release-gate/results", t + "/gr"))
+            script = os.path.join(t, "bridge.sh")
+            open(script, "w").write(body)
+            run = lambda *a: subprocess.run(["/bin/bash", script, *a], capture_output=True, text=True,
+                                            env={**os.environ, "SSH_ORIGINAL_COMMAND": " ".join(a)})
+            h1, h2, h3 = "1" * 40, "2" * 40, "3" * 40
+            run("submit", "3469", h1)
+            os.utime(os.path.join(q, f"3469-{h1}"), (1_000_000, 1_000_000))   # queued long ago
+            run("submit", "3469", h2)
+            os.utime(os.path.join(q, f"3469-{h2}"), (1_000_001, 1_000_001))   # the old rule's oldest + 1
+            before = time.time() - 1
+            run("submit", "3469", h3)
+            m3 = os.stat(os.path.join(q, f"3469-{h3}")).st_mtime
+            self.assertGreater(m3, before)                                   # now, not oldest + 1
+            self.assertEqual(w.superseded(3469, h2, q), h3)
+            self.assertEqual(w.superseded(3469, h1, q), h3)
+            self.assertIsNone(w.superseded(3469, h3, q))
 
 
 class Lifecycle(unittest.TestCase):

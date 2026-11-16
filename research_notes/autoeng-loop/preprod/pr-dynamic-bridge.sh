@@ -3,8 +3,8 @@
 # (root's authorized_keys2: restrict,command="/opt/pr-dynamic-bridge/bridge.sh").
 # The controller (platinum .github/workflows/pr-dynamic.yml) submits a PR head and reads its result. It sends a PR
 # number and a 40-hex commit, nothing else; the worker fetches that head itself and reads its evidence as data.
-#   submit <pr> <sha40> [regress] [prio]   queue the head (mtime = first submit; a re-submit keeps its place, and a new
-#                         head of a PR still queued takes that PR's place in line);
+#   submit <pr> <sha40> [regress] [prio]   queue the head (mtime = first submit, a re-submit keeps it; a new head is
+#                         stamped now, the newest of its PR; the worker keeps the PR's place in line itself);
 #                         clears an earlier infra error. regress: a PR that is not a feature, no named check needed.
 #                         prio: the PR carries the `bench-priority` label (break glass): the worker runs it before
 #                         other PR heads. A head already queued without it gains it in place (its mtime kept).
@@ -38,17 +38,11 @@ submit)
   # without a named check. Written aside and renamed in, so the worker never reads it half written.
   if [ ! -e "$Q/$PR-$SHA" ]; then
     printf '%s' "$MODE" > "$Q/.$PR-$SHA.tmp"
-    # A PR keeps its place in line when its head changes (2026-11-15). A new head used to be queued at "now", the
-    # back of a 20-deep queue (8-12 h), so a PR that main kept conflicting with never reached the front: #3298 was
-    # superseded unrun 5 times in 2.7 days. The new head takes the PR's oldest queued time plus one second: the worker
-    # (oldest first; a head is superseded only by a strictly newer one of its PR) drops the old head at that spot and
-    # runs the new one there. Never later than now. A head that already ran left the queue, so its successor still
-    # goes to the back: it had its turn.
-    OLD=$(ls -1tr "$Q/$PR"-* 2>/dev/null | head -1 || true)
-    if [ -n "$OLD" ]; then
-      T=$(( $(stat -c %Y "$OLD") + 1 )); NOW=$(date +%s); [ "$T" -le "$NOW" ] || T=$NOW
-      touch -d "@$T" "$Q/.$PR-$SHA.tmp"
-    fi
+    # A new head is stamped now: the newest of its PR, so it supersedes every older head. Its PR keeps its place in
+    # line in the worker's own record (pr-dynamic-worker.py place_of, 2026-11-16). Until then the new head took
+    # the PR's OLDEST queued time + 1 s to keep that place, so a third head tied with the second (#3469's
+    # 889227bff and f5353706b, 22:56:17), and a head is superseded only by a strictly newer one: both stayed
+    # live and the stale one could spend a whole run.
     mv -f "$Q/.$PR-$SHA.tmp" "$Q/$PR-$SHA"
   elif [ -n "$PRIO" ] && ! grep -qw prio "$Q/$PR-$SHA"; then
     # The label came after the head was queued: add the word, keep the file's mtime (its place among its peers).

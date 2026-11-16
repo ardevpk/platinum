@@ -5,11 +5,12 @@ the laptop sleeps (2026-11-08: the Mac runner was dark 15:35-17:40Z and most of 
 The controller (.github/workflows/pr-dynamic.yml, infra/ci/pr_dynamic_controller.py, #3117) decides which
 heads run and posts `Benchmaxxer / dynamic`; it reaches this machine only through the confined
 `submit`/`status` verbs (/opt/pr-dynamic-bridge/bridge.sh). Contract:
-  queue    /var/lib/pr-dynamic/queue/<pr>-<sha40>    an empty file; its mtime is the submit time
+  queue    /var/lib/pr-dynamic/queue/<pr>-<sha40>    an empty file; its mtime orders the heads of one PR
+  places   /var/lib/pr-dynamic/first-seen/<pr>       the PR's place in line: when the worker first saw it queued
   results  /var/lib/pr-dynamic/results/<sha40>.json  {"pr","sha","state","description","at", ...}
            state: running | success | failure (the PR's) | error (the infrastructure's; resubmitted)
 
-For each queued head, oldest first, one at a time:
+For each queued head, in the PR's place in line (place_of), one at a time:
   1. fetch the PR head into a shallow, partial mirror with a read-only deploy key; a head the PR has
      moved past is dropped (the controller submits the new one)
   2. read the giga checks its evidence names; none -> failure
@@ -119,6 +120,47 @@ def queued_in(q):
             except OSError:
                 pass
     return sorted(out)
+
+
+# A PR's place in line (2026-11-16) is the worker's own record of when it first saw a head of that PR queued,
+# frozen from then on. A queue file's mtime orders only the heads of one PR (the newest supersedes the rest).
+# Before, the mtime was the place too, so anyone who could touch a file could reorder the queue: agents backdated
+# their PRs' files to move them up, and the next agent did the same (an owner's colleague complained). A new head
+# of a PR still queued keeps the PR's place, since the record outlives the head it was taken from; a PR with
+# nothing queued loses its record, so its next head starts at the back, as after a run. The first sight takes
+# the file's mtime (never later than now), so the bridge's queue time stays the place and nothing already
+# queued moves when this ships.
+FIRST = "/var/lib/pr-dynamic/first-seen"
+
+
+def place_of(pr, mtime, d=None):
+    """The PR's place in line: its recorded first sight, else this head's mtime, recorded now."""
+    d = FIRST if d is None else d
+    p = os.path.join(d, str(pr))
+    try:
+        return float(open(p).read().split()[0])
+    except (OSError, ValueError, IndexError):
+        pass
+    t = min(mtime, time.time())
+    try:
+        os.makedirs(d, exist_ok=True)
+        with open(f"{p}.tmp", "w") as f:
+            f.write(f"{t:.3f}\n")
+        os.replace(f"{p}.tmp", p)
+    except OSError:
+        pass
+    return t
+
+
+def forget_places(keep, d=None):
+    """Drop the place of every PR with nothing queued any more (its next head goes to the back)."""
+    d = FIRST if d is None else d
+    for f in os.listdir(d) if os.path.isdir(d) else []:
+        if f.isdigit() and int(f) not in keep:
+            try:
+                os.unlink(os.path.join(d, f))
+            except OSError:
+                pass
 
 
 class Infra(Exception):
@@ -1016,8 +1058,9 @@ def gate_pass(before=None):
 
 
 def pr_heads():
-    """The PR heads that will run, oldest first. A settled head leaves the queue, and so does an older head
-    of a PR queued again: its "superseded" result is written now, not when it reaches the front.
+    """The PR heads that will run, as (place, pr, sha, path) in their PRs' places in line. A settled head leaves
+    the queue, and so does an older head of a PR queued again: its "superseded" result is written now, not when
+    it reaches the front.
     2026-11-09: #3145's 0e506f1d (10:18) sat queued behind a 3 h release gate beside its own newer head."""
     live = []
     for m, pr, sha, path in queued():
@@ -1044,8 +1087,9 @@ def pr_heads():
             log(f"#{pr} {sha[:9]}: superseded by {newer[:9]}; dropped from the queue")
             _unlink(path)
             continue
-        live.append((m, pr, sha, path))
-    return live
+        live.append((place_of(pr, m), pr, sha, path))
+    forget_places({pr for _, pr, _, _ in live})
+    return sorted(live)
 
 
 def _unlink(path):
