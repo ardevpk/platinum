@@ -406,6 +406,36 @@ class QueueOrder(unittest.TestCase):
         self.assertEqual(self.drain(), [("pr", 3301, b), ("pr", 3300, a2)])
         self.assertEqual(os.listdir(self.first), [])     # nothing queued: no place kept
 
+    def requeue_after(self, state):
+        a, a2, b = "a" * 40, "c" * 40, "b" * 40
+        self.put(self.q, f"3300-{a}", 600)
+        self.put(self.q, f"3301-{b}", 300)
+        def run_one(pr, sha, mode=""):
+            self.ran.append(("pr", pr, sha))
+            if pr == 3300 and sha == a:
+                w.write_result(pr, sha, state, f"{state} for the test")
+        w.run_one = run_one
+        self.assertTrue(w.one_pass())                   # 3300 runs first and ends in `state`
+        self.assertEqual(self.ran, [("pr", 3300, a)])
+        w.pr_heads()                                    # a pass sees 3300 with nothing queued
+        self.put(self.q, f"3300-{a2}", 0)               # the controller re-submits it (a new head here)
+        self.ran.clear()
+        return a2, b
+
+    def test_an_infrastructure_error_keeps_the_prs_place_for_its_resubmit(self):
+        a2, b = self.requeue_after("error")
+        self.assertEqual(self.drain(), [("pr", 3300, a2), ("pr", 3301, b)])
+
+    def test_a_failure_sends_the_prs_next_head_to_the_back(self):
+        a2, b = self.requeue_after("failure")
+        self.assertEqual(self.drain(), [("pr", 3301, b), ("pr", 3300, a2)])
+
+    def test_a_hold_runs_out(self):
+        w.hold_place(3300, self.first, now=self.now - w.PLACE_HOLD_S - 1)
+        open(os.path.join(self.first, "3300"), "w").write(f"{self.now - 9000:.3f}\n")
+        w.forget_places(set(), self.first, now=self.now)
+        self.assertEqual(sorted(os.listdir(self.first)), [])
+
     def test_with_no_head_waiting_the_gate_runs_and_with_no_gate_the_head_runs(self):
         g = "9" * 40
         self.put(self.gq, g, 60)

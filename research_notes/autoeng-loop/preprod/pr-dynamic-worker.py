@@ -152,15 +152,46 @@ def place_of(pr, mtime, d=None):
     return t
 
 
-def forget_places(keep, d=None):
-    """Drop the place of every PR with nothing queued any more (its next head goes to the back)."""
+# A head whose run ended in an infrastructure error (state "error": a stale merge re-submitted for a fresh one,
+# a lane that never came up, a worker error) is re-submitted by the controller ~20 min later. Its PR keeps its place
+# meanwhile: a hold beside the record (<pr>.hold, an expiry) keeps forget_places off it for PLACE_HOLD_S. Before,
+# the record went with the head, and #3364 (2026-11-16 11:41, a stale-merge error) went to the back of a 46-deep
+# queue for a fault that was not its own. A failure is the PR's, and its next head goes to the back as before.
+PLACE_HOLD_S = 2 * 3600
+
+
+def hold_place(pr, d=None, now=None):
     d = FIRST if d is None else d
+    until = (time.time() if now is None else now) + PLACE_HOLD_S
+    p = os.path.join(d, f"{pr}.hold")
+    try:
+        with open(f"{p}.tmp", "w") as f:
+            f.write(f"{until:.0f}\n")
+        os.replace(f"{p}.tmp", p)
+    except OSError:
+        pass
+
+
+def _held(d, pr, now):
+    try:
+        return float(open(os.path.join(d, f"{pr}.hold")).read().split()[0]) > now
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def forget_places(keep, d=None, now=None):
+    """Drop the place of every PR with nothing queued any more (its next head goes to the back), unless an
+    infrastructure error holds it; and holds that have run out."""
+    d = FIRST if d is None else d
+    now = time.time() if now is None else now
     for f in os.listdir(d) if os.path.isdir(d) else []:
-        if f.isdigit() and int(f) not in keep:
-            try:
-                os.unlink(os.path.join(d, f))
-            except OSError:
-                pass
+        pr = f[:-5] if f.endswith(".hold") else f
+        if not pr.isdigit() or int(pr) in keep or _held(d, pr, now):
+            continue
+        try:
+            os.unlink(os.path.join(d, f))
+        except OSError:
+            pass
 
 
 class Infra(Exception):
@@ -1155,6 +1186,8 @@ def one_pass():
         except Exception as e:      # never leave a head at running
             log(f"#{pr} {sha[:9]}: worker error: {e!r}")
             write_result(pr, sha, "error", f"⚠️ worker error: {str(e)[:100]}")
+        if result_state(sha) == "error":
+            hold_place(pr)          # re-submitted by the controller: it keeps its place
         _unlink(path)
         set_last_kind("pr")
         return True                 # one head per pass
