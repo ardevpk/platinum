@@ -314,6 +314,30 @@ RELEVANT_WORDS = {
 RELEVANT_MAX_CATEGORIES = 3
 RELEVANT_MAX_CHECKS = 12
 RELEVANT_REPEATS = 3
+# A check over this long on the reference run is left out of the repeats: the heavy tier ran it on this commit
+# minutes before, and a repeat round lasts as long as its slowest check. 2026-11-16 #3434 and #3444: the "billing"
+# category (matched in a runners PR's words) repeated billing.stopped_box_disk_keeps_billing (382 s) and
+# usage_tracks_a_run (281 s), so the informational rounds took 6-7 min of a ~25 min lane run. Their category's
+# other checks take the slots; a check the PR names or edits still runs as a named check, whatever its length.
+RELEVANT_MAX_CHECK_S = 120
+
+
+def long_checks(ref_jsonl, max_s=RELEVANT_MAX_CHECK_S):
+    """The checks whose reference wall time is over max_s, sorted; [] when the reference cannot be read."""
+    out = set()
+    try:
+        with open(ref_jsonl) as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                c, ms = r.get("check"), r.get("wall_ms")
+                if isinstance(c, str) and isinstance(ms, (int, float)) and ms > max_s * 1000:
+                    out.add(c)
+    except (OSError, TypeError):
+        return []
+    return sorted(out)
 RELEVANT_ROUND_PARALLEL = 2      # per round; the rounds run at once, so the lane sees up to 6 checks
 
 
@@ -508,7 +532,7 @@ def feature_org_check(check):
     return any(k in check for k in FEATURE_ORG_CHECKS)
 
 
-def steps_script(gdir, checks, outdir, perf=None, full=None, guard=None, relevant=None):
+def steps_script(gdir, checks, outdir, perf=None, full=None, guard=None, relevant=None, relevant_skip=None):
     """The steps lane-roll.sh runs inside its own lane hold, as giga-pr (RUN_AS): the named checks, at
     prod's DB round trip. Nothing here is root's: the lane CP key is giga-pr's lane-only copy.
     perf = {"script", "giga", "cycles"}: lane-perf first (create / exec / stop / resume / exec, the
@@ -570,12 +594,14 @@ def steps_script(gdir, checks, outdir, perf=None, full=None, guard=None, relevan
         lines += [f"cd {shlex.quote(src)}",
                   # An even share per category (#3300, 2026-11-12: files, volume, exec gave 12 volume checks and
                   # none of the files checks the PR changed), the checks the PR names or edits left out (they run).
-                  f"REL=$(python3 -I giga.py list 2>/dev/null | awk -v cats=',{cats},' -v skip=',{','.join(checks)},' "
+                  f"REL=$(python3 -I giga.py list 2>/dev/null | awk -v cats=',{cats},' -v skip=',{','.join(list(checks) + list(relevant_skip or []))},' "
                   f"-v per={-(-RELEVANT_MAX_CHECKS // max(1, len(relevant)))} "
                   "'$2==\"correctness\" && ($4==\"light\" || $4==\"heavy\") && index(cats, \",\" $3 \",\") "
                   "&& !index(skip, \",\" $1 \",\") && n[$3]++ < per' "
                   f"| awk '{{print $1}}' | head -{RELEVANT_MAX_CHECKS} | paste -sd, -)",
                   f"echo \"[$(date -u +%T)] tested your change: categories {cats}: ${{REL:-none}} x{RELEVANT_REPEATS}\"",
+                  *([f"echo \"[$(date -u +%T)]   left out of the repeats (over {RELEVANT_MAX_CHECK_S} s, run once in the heavy "
+                     f"tier): {','.join(relevant_skip)}\""] if relevant_skip else []),
                   # The repeats run AT ONCE, each round 2 wide: a round's wall is its slowest check, so one after the
                   # other cost RELEVANT_REPEATS x that. 2026-11-13 #3329: compat.daytona_ts_sdk (~190 s) made the
                   # three rounds 9.5 min of a 32 min lane run; at once they take one round's time. Each round is its

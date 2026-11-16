@@ -609,6 +609,45 @@ class RelevantSpread(unittest.TestCase):
 
 
 
+class RelevantLeavesOutLongChecks(unittest.TestCase):
+    """2026-11-16 #3434/#3444: the repeats re-ran billing checks of 382 s and 281 s the heavy tier had just run, so
+    the informational rounds took 6-7 min. Checks over RELEVANT_MAX_CHECK_S on the reference run are left out."""
+
+    def test_long_checks_reads_the_reference_wall_times(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            ref = os.path.join(d, "ref.jsonl")
+            with open(ref, "w") as f:
+                f.write(json.dumps({"header": True, "checks": ["billing.long"]}) + "\n")
+                f.write(json.dumps({"check": "billing.long", "wall_ms": 381_800}) + "\n")
+                f.write(json.dumps({"check": "billing.edge", "wall_ms": prd.RELEVANT_MAX_CHECK_S * 1000}) + "\n")
+                f.write(json.dumps({"check": "billing.quick", "wall_ms": 5_200}) + "\n")
+                f.write("not json\n")
+            self.assertEqual(prd.long_checks(ref), ["billing.long"])
+        self.assertEqual(prd.long_checks("/nonexistent/ref.jsonl"), [])
+        self.assertEqual(prd.long_checks(None), [])
+
+    def test_the_category_fills_its_slots_with_its_other_checks_and_says_what_it_left_out(self):
+        import subprocess, tempfile
+        rows = ["billing.long correctness billing heavy", "billing.longer correctness billing heavy"] + \
+               [f"billing.b{i} correctness billing light" for i in range(5)]
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "giga.py"), "w") as f:
+                f.write("import sys\nprint(" + repr("\n".join(rows)) + ")\n")
+            script = prd.steps_script(d, [], d, relevant=[("billing", ["billing"])],
+                                      relevant_skip=["billing.long", "billing.longer"])
+            rel = next(l for l in script.splitlines() if l.startswith("REL=$("))
+            out = subprocess.run(["bash", "-c", f"cd {d} && {rel} && echo \"$REL\""], capture_output=True, text=True).stdout.strip()
+        got = out.split(",")
+        self.assertNotIn("billing.long", got)
+        self.assertNotIn("billing.longer", got)
+        self.assertEqual(len(got), 5)                                   # the category's other checks took the slots
+        self.assertIn("left out of the repeats", script)
+        self.assertIn("billing.long,billing.longer", script)
+        # Without a reference (or nothing long) the script is as before.
+        self.assertNotIn("left out of the repeats", prd.steps_script(d, [], d, relevant=[("billing", ["billing"])]))
+
+
 class GateStagingRuns(unittest.TestCase):
     """preprod-gate.sh stages the release's giga tree with its own copy of stage_giga's code. 2026-11-13: only
     stage_giga had the web inputs, so 639a6e22e's release gate failed Features ("web.cm_qr_link: skip, no

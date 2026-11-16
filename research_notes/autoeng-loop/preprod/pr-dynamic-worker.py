@@ -926,7 +926,8 @@ def run_one(pr, sha, mode=""):
             f.write(prd.steps_script(gdir, checks, outdir, perf={"script": os.path.join(HERE, "lane-perf.py"),
                                                                  "giga": proof, "cycles": PERF_CYCLES},
                                      full=proof if run_full else None, guard=(Q, pr, sha),
-                                     relevant=relevant or None))
+                                     relevant=relevant or None,
+                                     relevant_skip=(prd.long_checks(src) if src and relevant else None)))
         sh(["chown", f"{USER}:{USER}", steps])
         os.chmod(steps, 0o700)
         log(f"#{pr} {sha[:9]}: preparing the bundle, then {checks}")
