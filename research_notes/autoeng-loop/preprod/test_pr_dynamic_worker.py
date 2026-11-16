@@ -400,11 +400,12 @@ class QueueOrder(unittest.TestCase):
         a, a2, b = "a" * 40, "c" * 40, "b" * 40
         self.put(self.q, f"3300-{a}", 600)
         self.assertEqual(self.drain(), [("pr", 3300, a)])  # ran and left the queue
+        w.mark_scan(self.now - 400, self.first)          # time passes: the last scan was 400 s ago
         self.put(self.q, f"3301-{b}", 300)
         self.put(self.q, f"3300-{a2}", 0)                # its next head, after it had its turn
         self.ran.clear()
         self.assertEqual(self.drain(), [("pr", 3301, b), ("pr", 3300, a2)])
-        self.assertEqual(os.listdir(self.first), [])     # nothing queued: no place kept
+        self.assertEqual([f for f in os.listdir(self.first) if not f.startswith(".")], [])  # no place kept
 
     def requeue_after(self, state):
         a, a2, b = "a" * 40, "c" * 40, "b" * 40
@@ -429,6 +430,20 @@ class QueueOrder(unittest.TestCase):
     def test_a_failure_sends_the_prs_next_head_to_the_back(self):
         a2, b = self.requeue_after("failure")
         self.assertEqual(self.drain(), [("pr", 3301, b), ("pr", 3300, a2)])
+
+    def test_a_hand_dated_new_head_cannot_take_a_place_before_the_previous_scan(self):
+        a, b = "a" * 40, "b" * 40
+        self.put(self.q, f"3300-{a}", 600)
+        self.assertEqual([pr for _, pr, _, _ in w.pr_heads()], [3300])     # the scan that did not see 3301
+        self.put(self.q, f"3301-{b}", 86400 * 3)                           # appears after it, dated 3 days back
+        self.assertEqual([pr for _, pr, _, _ in w.pr_heads()], [3300, 3301])
+        self.assertGreater(float(open(os.path.join(self.first, "3301")).read()), time.time() - 60)
+
+    def test_the_first_scan_takes_mtimes_as_they_are(self):
+        a = "a" * 40
+        self.put(self.q, f"3300-{a}", 9000)
+        w.pr_heads()
+        self.assertLess(float(open(os.path.join(self.first, "3300")).read()), time.time() - 8000)
 
     def test_a_hold_runs_out(self):
         w.hold_place(3300, self.first, now=self.now - w.PLACE_HOLD_S - 1)

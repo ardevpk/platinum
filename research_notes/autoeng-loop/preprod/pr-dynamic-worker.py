@@ -133,8 +133,12 @@ def queued_in(q):
 FIRST = "/var/lib/pr-dynamic/first-seen"
 
 
-def place_of(pr, mtime, d=None):
-    """The PR's place in line: its recorded first sight, else this head's mtime, recorded now."""
+def place_of(pr, mtime, d=None, since=None):
+    """The PR's place in line: its recorded first sight, else this head's mtime, recorded now. A PR first seen now
+    was not in the queue at the previous scan (`since`, when known), so it cannot have arrived before it: an older
+    mtime is clamped to it. 2026-11-16: #3490 (opened 12:29Z, submitted 12:30:34Z) was first seen at 12:40:32 with
+    a queue file hand-dated 11-13 23:59, was recorded there, and took the next lane slot ahead of 40 PRs. The
+    bridge stamps a new head now, so only a hand-written file is older than the scan before it."""
     d = FIRST if d is None else d
     p = os.path.join(d, str(pr))
     try:
@@ -142,6 +146,8 @@ def place_of(pr, mtime, d=None):
     except (OSError, ValueError, IndexError):
         pass
     t = min(mtime, time.time())
+    if since is not None:
+        t = max(t, since)
     try:
         os.makedirs(d, exist_ok=True)
         with open(f"{p}.tmp", "w") as f:
@@ -177,6 +183,28 @@ def _held(d, pr, now):
         return float(open(os.path.join(d, f"{pr}.hold")).read().split()[0]) > now
     except (OSError, ValueError, IndexError):
         return False
+
+
+SCANNED = ".scanned"      # in FIRST: when the previous pr_heads scan listed the queue
+
+
+def last_scan(d=None):
+    try:
+        return float(open(os.path.join(FIRST if d is None else d, SCANNED)).read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None             # first scan of this worker (or the file was lost): mtimes as they are
+
+
+def mark_scan(t, d=None):
+    d = FIRST if d is None else d
+    p = os.path.join(d, SCANNED)
+    try:
+        os.makedirs(d, exist_ok=True)
+        with open(f"{p}.tmp", "w") as f:
+            f.write(f"{t:.3f}\n")
+        os.replace(f"{p}.tmp", p)
+    except OSError:
+        pass
 
 
 def forget_places(keep, d=None, now=None):
@@ -1094,6 +1122,7 @@ def pr_heads():
     it reaches the front.
     2026-11-09: #3145's 0e506f1d (10:18) sat queued behind a 3 h release gate beside its own newer head."""
     live = []
+    since, scanned = last_scan(), time.time()
     for m, pr, sha, path in queued():
         st = result_state(sha)
         if st in ("success", "failure"):
@@ -1118,8 +1147,9 @@ def pr_heads():
             log(f"#{pr} {sha[:9]}: superseded by {newer[:9]}; dropped from the queue")
             _unlink(path)
             continue
-        live.append((place_of(pr, m), pr, sha, path))
+        live.append((place_of(pr, m, since=since), pr, sha, path))
     forget_places({pr for _, pr, _, _ in live})
+    mark_scan(scanned)
     return sorted(live)
 
 
