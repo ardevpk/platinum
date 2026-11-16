@@ -1071,10 +1071,19 @@ class FullSuite(unittest.TestCase):
                  "infra/ci/test_lanes.py", "README.md", "reports/r.md"]
         self.assertFalse(w.needs_full(light))
         for f in ("apps/api/src/adminRollups.ts", "hosts/host-agent/main.go", "verify/giga/checks.py",
-                  "infra/deploy-hosts.sh", "packages/sdk-py/x.py", "apps/web/page.tsx"):
+                  "infra/deploy-hosts.sh", "packages/sdk-py/x.py", "bun.lock", "package.json"):
             self.assertTrue(w.needs_full(light + [f]), f)
         self.assertTrue(w.needs_full(None))       # cannot tell: the whole suite
         self.assertTrue(w.needs_full([]))
+
+    def test_a_website_only_pr_stays_light(self):
+        # The heavy and destructive tiers drive the lane's API, hosts and guests; the website's checks are web.*
+        # (light), run on the PR's own build.
+        web = ["apps/web/app/page.tsx", "apps/web/components/ui/code-block.tsx", "apps/web/package.json", "docs/x.mdx"]
+        self.assertFalse(w.needs_full(web))
+        for f in ("apps/api/src/index.ts", "apps/edge/src/x.ts", "packages/sdk-ts/src/x.ts", "bun.lock",
+                  "apps/webhooks/x.ts", "verify/giga/checks_web_cm.py"):
+            self.assertTrue(w.needs_full(web + [f]), f)
 
     def test_a_pr_that_touches_only_tests_stays_light(self):
         tests = ["apps/api/src/db/readOnlyRetry.test.ts", "apps/api/src/vol/bootImageOpening.int.test.ts",

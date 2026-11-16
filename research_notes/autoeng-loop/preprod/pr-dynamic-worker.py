@@ -342,9 +342,19 @@ def changed_files(tested, head):
     return r.stdout.split() if r.returncode == 0 else None
 
 
+# The website (apps/web) ships, but not in what the heavy and destructive tiers exercise: they drive the lane's API,
+# hosts and guests, and nothing there imports apps/web (two API unit tests read its files, and CI runs those). Its
+# own checks are web.*, all cost="light", and the light suite builds and serves the PR's apps/web. So a web-only PR
+# runs the light suite and the lifecycle probe; its full run only re-tested main (2026-11-16: ten web/docs PRs in a
+# day, ~14 min of heavy+destructive each, ~2.3 h of lane time; pointed out by the #3490 session). Anything outside
+# apps/web (a shared package, the root lockfile) still runs everything, and the release gate runs the whole suite on
+# every staging commit.
+WEB_ONLY = "apps/web/"
+
+
 def needs_full(files):
-    """True unless the PR provably changes only LIGHT_ONLY paths."""
-    return not files or any(not LIGHT_ONLY.match(f) for f in files)
+    """True unless the PR provably changes only LIGHT_ONLY paths and the website."""
+    return not files or any(not (LIGHT_ONLY.match(f) or f.startswith(WEB_ONLY)) for f in files)
 
 
 def midrun_superseded(text):
