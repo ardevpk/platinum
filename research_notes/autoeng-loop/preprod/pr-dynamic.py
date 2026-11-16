@@ -280,7 +280,11 @@ if [ ! -f $G/giga.py ]; then rm -rf $T.stage && mkdir -p $T.stage && tar -x -C $
 # lane CP sat at 0.14. Six wide: ~2,854/6 = 476 s, ~4 min a run off. Not eight: lifecycle_under_load and
 # daytona_rest_sandbox each failed twice at four wide (load-sensitive). Revert to 4 if either starts failing in
 # ways that do not reproduce alone.
-HEAVY_PARALLEL = 6
+# 2026-11-16 12:30: back to four. At six, webhooks.signed_complete_and_filtered failed 2 of 4 runs (#3364, #3384:
+# "the ping delivery recorded as success not reached in 30s"; the receiver had the ping in 36 ms, the outcome
+# row lagged) and gave #3384 a false failure; at four it never failed. Six again once the webhook checks run
+# serial (giga), like workers.lifecycle_under_load (#3488).
+HEAVY_PARALLEL = 4
 
 
 # "Tested your change": the giga categories a PR's diff touches, by the identifiers on its changed lines. A curated

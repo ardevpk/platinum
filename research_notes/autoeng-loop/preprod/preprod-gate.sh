@@ -162,7 +162,8 @@ DB_DELAY_MS=$(awk -v r="$DB_RTT_MS" 'BEGIN { printf "%.1f", r / 2 }')
 # rate limit, not the lane hosts (load < 0.5 on the CP, median check time x1.03): an A/B on 11-16 ran heavy 8 wide
 # twice, 7.2 and 7.5 min, with 11 and 14 retried 429s (4 wide: 3-5, 2 wide: 0) and one failure,
 # workers.lifecycle_under_load on a 429 its version create does not retry. Six until that check backs off.
-GATE_HEAVY_PARALLEL=${PT_GATE_HEAVY_PARALLEL:-6}
+# 2026-11-16 12:30: four with PR runs (pr-dynamic.py HEAVY_PARALLEL says why); still double the old two.
+GATE_HEAVY_PARALLEL=${PT_GATE_HEAVY_PARALLEL:-4}
 # A release feature's named check that needs an org feature prod orgs have off (node share, GPU access) skips as
 # the main lane org; steps.sh runs it again as lane org B (target lane-ns, /opt/giga/targets.json) into
 # giga-features.jsonl, which report.py reads last. 2026-11-14: #3255's check skipped "no GPU access" on 37c92f358.
