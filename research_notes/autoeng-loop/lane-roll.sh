@@ -474,7 +474,9 @@ want_invm=$(sha256sum "$T/dist/invm-agent" | cut -c1-12)
 want_ka=$(sha256sum "$T/dist/pt-ka" | cut -c1-12)
 want_vol=$(sha256sum "$T/dist/pt-volfs" | cut -c1-12)
 hostrow() { echo "select id, state, agent_version, round(extract(epoch from now() - last_heartbeat)) from hosts where public_ip = '$1'" | cpq; }
-for ip in "${LANE_HOSTS[@]}"; do
+# Each host's roll, in its own subshell (die ends that subshell; its FAIL line stays in $D/status).
+roll_host() {
+  local ip=$1
   # The master connection, opened with retries: the one handshake MaxStartups can still drop.
   for t in 1 2 3 4 5 6; do
     ssh "$ip" true 2>/dev/null && break
@@ -539,7 +541,25 @@ EOS
   IFS='|' read -r _id st av hb <<< "$row"
   [ "$st" = ready ] && [ "$av" = "$WANT" ] && [ "${hb:-99}" -lt 20 ] || die "$ip not ready on $WANT in the lane CP: $row"
   log "host $ip: after: $row; CH ${CH_SHA:0:12}; invm-agent $want_invm pt-ka $want_ka pt-volfs $want_vol"
+}
+# Both hosts at once (2026-11-16): one after the other they were ~55 s each, 1.8 of a 2 min roll, on every PR run
+# and release gate (~66 rolls a day). They share nothing on this side: deploy-hosts.sh only reads the tree and
+# stages into each host's own /tmp/pt-staging, and the ssh masters are per host. Each host's lines print together,
+# in host order, once both are done; either failing fails the roll with that host's reason.
+declare -A RPID=()
+for ip in "${LANE_HOSTS[@]}"; do
+  ( roll_host "$ip" ) > "$D/roll-$ip.log" 2>&1 &
+  RPID[$ip]=$!
 done
+rfail=""
+for ip in "${LANE_HOSTS[@]}"; do
+  wait "${RPID[$ip]}" || rfail="${rfail:+$rfail, }$ip"
+done
+for ip in "${LANE_HOSTS[@]}"; do cat "$D/roll-$ip.log"; done
+if [ -n "$rfail" ]; then
+  why=$(sed -n 's/^FAIL //p' "$D/status" 2>/dev/null | tail -1)
+  die "host roll failed on $rfail${why:+: $why}"
+fi
 
 log "lane: CP $pub; hosts: $(echo "select string_agg(public_ip || ' ' || state || ' ' || agent_version, '; ' order by public_ip) from hosts" | cpq)"
 echo "PASS roll $CP_WANT" > "$D/status"

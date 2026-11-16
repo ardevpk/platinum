@@ -833,3 +833,43 @@ if __name__ == "__main__":
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LaneRollHostsAtOnce(unittest.TestCase):
+    """lane-roll.sh rolls the lane hosts at once (2026-11-16): the driver block, run for real around a stub
+    roll_host, overlaps them, prints each host's lines together in host order, and fails with the host's reason."""
+
+    def driver(self):
+        src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lane-roll.sh")).read()
+        a = src.index("declare -A RPID=()")
+        b = src.index('  die "host roll failed on $rfail${why:+: $why}"\nfi\n', a) + len('  die "host roll failed on $rfail${why:+: $why}"\nfi\n')
+        return src[a:b]
+
+    def run_with(self, stub):
+        import subprocess, tempfile, time as _t
+        with tempfile.TemporaryDirectory() as d:
+            script = (f'set -u\nD={d}\nLANE_HOSTS=(10.0.0.1 10.0.0.2)\n'
+                      'log() { printf "[%s] %s\\n" "$(date -u +%T)" "$*"; }\n'
+                      'die() { log "FAIL: $*"; echo "FAIL $*" > "$D/status"; exit 1; }\n'
+                      ': > "$D/status"\n' + stub + "\n" + self.driver() + '\necho "PASS roll"\n')
+            t0 = _t.time()
+            r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+            return r, _t.time() - t0, open(os.path.join(d, "status")).read()
+
+    def test_both_hosts_roll_at_once_and_print_in_host_order(self):
+        stub = 'roll_host() { log "host $1: before"; sleep 1; log "host $1: after"; }'
+        r, took, _ = self.run_with(stub)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertLess(took, 1.8)                      # overlapped: one after the other is >= 2 s
+        lines = [l.split("] ", 1)[1] for l in r.stdout.splitlines() if "] host" in l]
+        self.assertEqual(lines, ["host 10.0.0.1: before", "host 10.0.0.1: after",
+                                 "host 10.0.0.2: before", "host 10.0.0.2: after"])
+        self.assertIn("PASS roll", r.stdout)
+
+    def test_a_failing_host_fails_the_roll_with_its_reason(self):
+        stub = ('roll_host() { log "host $1: before"; [ "$1" = 10.0.0.2 ] && die "deploy-hosts.sh failed on $1"; '
+                'log "host $1: after"; }')
+        r, _, status = self.run_with(stub)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("PASS roll", r.stdout)
+        self.assertIn("host roll failed on 10.0.0.2: deploy-hosts.sh failed on 10.0.0.2", status)
