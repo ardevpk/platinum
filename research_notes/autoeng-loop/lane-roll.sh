@@ -4,7 +4,7 @@
 #   research_notes/autoeng-loop/lane-roll.sh <sha> [--proof | --prepare]
 #
 #   <sha>    normally the prod head: git fetch gh prod && git rev-parse gh/prod
-#   --proof  after the roll, still under the same lock: giga correctness (light, --parallel 2)
+#   --proof  after the roll, still under the same lock: giga correctness (light, --parallel 4)
 #            and ch_round.py --lane (3 local + 2 remote resumes per host, 0 SIGSYS)
 #   --prepare  steps 1-3 only: build, verify and keep the bundle locally; the lane is not touched
 #
@@ -566,14 +566,14 @@ echo "PASS roll $CP_WANT" > "$D/status"
 
 # ── 4. proof, same lock ─────────────────────────────────────────────────────
 if [ "$PROOF" = 1 ]; then
-  log "proof: giga correctness (light, --parallel ${PT_PROOF_PARALLEL:-2}) from $GIGA"
+  log "proof: giga correctness (light, --parallel ${PT_PROOF_PARALLEL:-4}) from $GIGA"
   gr=0
   # One proof, one file: giga --out appends, and a re-roll of the same commit (a re-gate) otherwise reads the
   # previous run's results beside its own. 2026-11-13 the re-gate of 639a6e22e carried the first gate's
   # web.cm_qr_link "skip" next to its own "pass"; a run cut short would have shown old results as current.
   rm -f "$GOUT/lane-roll-$SHA12.jsonl"
-  # PT_PROOF_PARALLEL: the PR worker runs the light proof 4 wide (3.2 → ~1.6 min of a ~9 min PR run; the lane
-  # hosts are 32 cores / 250 GB); the release gate keeps 2.
+  # PT_PROOF_PARALLEL: the light proof runs 4 wide by default, the release gate too since 2026-11-16 (PR runs
+  # have since 11-12: 3.2 → ~1.6 min; the gate's 2 wide took 3.6 min); the lane hosts are 32 cores / 250 GB.
   # Checks that need an org feature no prod org has run on lane org B (target lane-ns), never on the main
   # org, which keeps prod's settings. The list is report.FEATURE_ORG_CHECKS (test_report_features.py holds
   # them equal). 2026-11-15: #3260's account.capacity_refusal_hides_hosts (needs GPU access) failed every
@@ -584,7 +584,7 @@ if [ "$PROOF" = 1 ]; then
   if [ -n "$ORGB" ] && ( cd "$GIGA" && python3 giga.py run --help 2>/dev/null | grep -q -- '--match' ); then
     EXC=(--exclude "$ORGB")
   fi
-  ( cd "$GIGA" && python3 giga.py run --target lane --only correctness --cost light "${EXC[@]}" --parallel "${PT_PROOF_PARALLEL:-2}" \
+  ( cd "$GIGA" && python3 giga.py run --target lane --only correctness --cost light "${EXC[@]}" --parallel "${PT_PROOF_PARALLEL:-4}" \
       --out "$GOUT/lane-roll-$SHA12.jsonl" --label "lane-roll-$SHA12" ) > "$D/giga.log" 2>&1 || gr=$?
   if [ "${#EXC[@]}" -gt 0 ]; then
     # Same file (giga --out appends), so the proof's light results are the whole suite. "No valid run"

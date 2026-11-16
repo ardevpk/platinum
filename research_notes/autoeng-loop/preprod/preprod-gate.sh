@@ -157,6 +157,12 @@ bput "$HERE/lane-perf.py" "$RUN/lane-perf.py"
 # the delay goes when the steps end, however they end, so other lane users never see it.
 DB_RTT_MS=${DB_RTT_MS:-14}
 DB_DELAY_MS=$(awk -v r="$DB_RTT_MS" 'BEGIN { printf "%.1f", r / 2 }')
+# Heavy tier width: 6, as PR runs (pr-dynamic.py HEAVY_PARALLEL, 2026-11-16). Two wide it was 24 of a 32 min gate,
+# 12 gates a day: 48 min of check time whose longest check is ~390 s. The width is bound by the lane org's API
+# rate limit, not the lane hosts (load < 0.5 on the CP, median check time x1.03): an A/B on 11-16 ran heavy 8 wide
+# twice, 7.2 and 7.5 min, with 11 and 14 retried 429s (4 wide: 3-5, 2 wide: 0) and one failure,
+# workers.lifecycle_under_load on a 429 its version create does not retry. Six until that check backs off.
+GATE_HEAVY_PARALLEL=${PT_GATE_HEAVY_PARALLEL:-6}
 # A release feature's named check that needs an org feature prod orgs have off (node share, GPU access) skips as
 # the main lane org; steps.sh runs it again as lane org B (target lane-ns, /opt/giga/targets.json) into
 # giga-features.jsonl, which report.py reads last. 2026-11-14: #3255's check skipped "no GPU access" on 37c92f358.
@@ -179,14 +185,14 @@ cd $GIGA_DIR
 echo "[\$(date -u +%T)] lane-perf: $CYCLES cycles"
 GIGA_DIR=$GIGA_DIR python3 -I $RUN/lane-perf.py $CYCLES lane > $RUN/perf.json || echo "lane-perf failed"
 if [ "$SUITE" = full ]; then
-  echo "[\$(date -u +%T)] giga correctness: heavy (parallel 2), then destructive (serial)"
+  echo "[\$(date -u +%T)] giga correctness: heavy (parallel $GATE_HEAVY_PARALLEL), then destructive (serial)"
   rm -f $RUN/giga-full.jsonl $RUN/giga-full.log
   G="python3 giga.py run --target lane --only correctness --out $RUN/giga-full.jsonl --label preprod-full-$SHA12"
   # Longest first by the previous reference's wall times (giga #3326), once main's giga has the flag: 2-wide
-  # heavy 20.1 -> 18.8 min replayed on today's gates (the floor). Ordering only; the parallelism is unchanged.
+  # heavy 20.1 -> 18.8 min replayed on the gates of 11-13 (then the floor at 2 wide).
   LF=""; REFJ="/var/lib/giga/preprod/\$(cat /var/lib/giga/preprod/REFERENCE 2>/dev/null)/giga-full.jsonl"
   if [ -s "\$REFJ" ] && grep -q -- "--longest-first" giga.py; then LF="--longest-first \$REFJ"; echo "  longest first by \$REFJ"; fi
-  rc=0; \$G --cost heavy --parallel 2 --max-sandboxes 300 \$LF >> $RUN/giga-full.log 2>&1 || rc=\$?
+  rc=0; \$G --cost heavy --parallel $GATE_HEAVY_PARALLEL --max-sandboxes 300 \$LF >> $RUN/giga-full.log 2>&1 || rc=\$?
   rc2=0; \$G --cost destructive --parallel 1 --max-sandboxes 60 >> $RUN/giga-full.log 2>&1 || rc2=\$?
   [ "\$rc" != 0 ] || rc=\$rc2
   echo "\$rc" > $RUN/full_rc
