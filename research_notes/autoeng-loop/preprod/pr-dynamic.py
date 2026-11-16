@@ -274,7 +274,13 @@ if [ ! -f $G/giga.py ]; then rm -rf $T.stage && mkdir -p $T.stage && tar -x -C $
 # 2026-11-12: four wide. 74 heavy tiers ran three wide from 11-11 10:03Z with one failure, and that one was a real
 # race (snapshot resurrection, #3287), not contention. The lane held 20 PR heads (~5 h); a heavy tier is ~2,300 s
 # of check wall time whose longest check is 281 s, so four wide takes it from ~870 to ~600 s, ~4 min a run.
-HEAVY_PARALLEL = 4
+# 2026-11-16: six wide. 46 heads queued (39 bench-priority), ~22 min a run, so ~19 h of backlog. Heavy is 744 s of
+# the 1,285 s run (#3443 31e8962a5): 106 checks, 2,854 s of check time, longest 352 s, so four wide is bound by the
+# sum (713 s). Both lane hosts (32 cores, 250 GB) held load 2-5, cpu PSI 0, ~20 GB used through 4-wide tiers; the
+# lane CP sat at 0.14. Six wide: ~2,854/6 = 476 s, ~4 min a run off. Not eight: lifecycle_under_load and
+# daytona_rest_sandbox each failed twice at four wide (load-sensitive). Revert to 4 if either starts failing in
+# ways that do not reproduce alone.
+HEAVY_PARALLEL = 6
 
 
 # "Tested your change": the giga categories a PR's diff touches, by the identifiers on its changed lines. A curated
