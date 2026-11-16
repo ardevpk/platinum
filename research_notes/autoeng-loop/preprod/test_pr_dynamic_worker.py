@@ -652,6 +652,43 @@ class BridgeKeepsPlace(unittest.TestCase):
             self.assertIsNone(w.superseded(3469, h3, q))
 
 
+class BridgeKeepsSupersededHeadsSettled(unittest.TestCase):
+    def test_a_superseded_head_is_not_queued_again_but_an_infra_error_is(self):
+        # 2026-11-16 #3490: the worker dropped 1c77720e6 as superseded; a controller pass that had read the PR before
+        # the push re-submitted it, the bridge queued it as new (newest file), and the real head 0c8adedbf was
+        # cancelled at roll time as "superseded by 1c77720e6".
+        import subprocess
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "pr-dynamic-bridge.sh")).read()
+        with tempfile.TemporaryDirectory() as t:
+            q, r = os.path.join(t, "q"), os.path.join(t, "r")
+            body = (src.replace("/var/lib/pr-dynamic/queue", q).replace("/var/lib/release-gate/queue", t + "/gq")
+                    .replace("/var/lib/pr-dynamic/results", r).replace("/var/lib/release-gate/results", t + "/gr"))
+            script = os.path.join(t, "bridge.sh")
+            open(script, "w").write(body)
+            run = lambda *a: subprocess.run(["/bin/bash", script, *a], capture_output=True, text=True,
+                                            env={**os.environ, "SSH_ORIGINAL_COMMAND": " ".join(a)})
+            old, real, infra = "1" * 40, "2" * 40, "3" * 40
+            os.makedirs(r)
+            saved = w.RES
+            try:
+                w.RES = r
+                w.write_result(3490, old, "error", f"superseded by {real[:9]} (queued after it): not run")
+                w.write_result(3491, real, "error", f"#3491 moved to {infra[:9]}: this head is no longer the PR's")
+                w.write_result(3492, infra, "error", "⚠️ lane run did not happen (lane busy): resubmitted in 20 min")
+            finally:
+                w.RES = saved
+            out = run("submit", "3490", old)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn('"submitted":false', out.stdout)
+            self.assertFalse(os.path.exists(os.path.join(q, f"3490-{old}")))
+            self.assertTrue(os.path.exists(os.path.join(r, f"{old}.json")))          # still settled
+            self.assertIn('"submitted":false', run("submit", "3491", real).stdout)
+            out = run("submit", "3492", infra)                                       # an infra error re-queues
+            self.assertIn('"submitted":true', out.stdout)
+            self.assertTrue(os.path.exists(os.path.join(q, f"3492-{infra}")))
+            self.assertFalse(os.path.exists(os.path.join(r, f"{infra}.json")))
+
+
 class Lifecycle(unittest.TestCase):
     PERF = {"client": {"create": {"n": 10, "p50": 704, "p90": 762}, "exec1": {"n": 10, "p50": 58, "p90": 65},
                        "stop": {"n": 10, "p50": 513, "p90": 592}, "start": {"n": 10, "p50": 285, "p90": 338},

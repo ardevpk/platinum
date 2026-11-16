@@ -30,6 +30,15 @@ submit)
   done
   PR=${A[1]}; SHA=${A[2]}; MODE=$(echo $REG $PRIO)
   mkdir -p "$Q" "$R"
+  # A head the worker already replaced stays settled: its result says "superseded by <newer head>" or "#<pr> moved
+  # to <head>". Re-queued, it became the PR's newest file and made the real head look superseded at the lane.
+  # 2026-11-16 13:03:29: a controller pass that had read #3490 before the 13:00:41 push re-submitted 1c77720e6,
+  # this branch turned its "superseded" error back into a queued head, and 0c8adedbf was cancelled at roll time as
+  # "superseded by 1c77720e6". (A PR pushed back to such a head runs again on its next commit.)
+  if [ -s "$R/$SHA.json" ] && grep -q '"state": *"error"' "$R/$SHA.json" \
+     && grep -qE '"description": *"(superseded by |#[0-9]+ moved to )' "$R/$SHA.json"; then
+    printf '{"submitted":false,"pr":%s,"sha":"%s","why":"superseded"}\n' "$PR" "$SHA"; exit 0
+  fi
   # A re-submit after an infra error must read as queued again, not as the old error.
   if [ -s "$R/$SHA.json" ] && grep -q '"state": *"error"' "$R/$SHA.json"; then mv -f "$R/$SHA.json" "$R/$SHA.json.prev-error"; fi
   # A queued head keeps its place: the worker serves both queues oldest first, so a re-submit must not
