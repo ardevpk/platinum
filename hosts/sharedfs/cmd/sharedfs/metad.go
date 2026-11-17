@@ -1,0 +1,162 @@
+package main
+
+import (
+	"encoding/hex"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad"
+)
+
+func init() {
+	register("metad", runMetad)
+	register("metad-wipe", runMetadWipe)
+	register("metad-kvbytes", runMetadKV)
+	register("metad-gc", runMetadGC)
+}
+
+// runMetadGC trims MVCC history older than -keep, except versions pinned by
+// snapshots and forks. Run by hand; nothing schedules it.
+func runMetadGC(args []string) error {
+	fs := flag.NewFlagSet("metad-gc", flag.ExitOnError)
+	kvName := fs.String("kv", "pg", "store: pg | fdb")
+	cluster := fs.String("cluster", os.Getenv("SFS_PG_DSN"), "pg DSN (default $SFS_PG_DSN) or FDB cluster file")
+	prefix := fs.String("prefix", "sfs", "key prefix")
+	vol := fs.String("vol", "", "volume")
+	keep := fs.Duration("keep", 24*time.Hour, "keep history at least this long")
+	before := fs.String("before", "", "explicit cutoff versionstamp (hex), overrides -keep")
+	dry := fs.Bool("dry", false, "count only")
+	trimLog := fs.Bool("log", true, "also delete the volume's log entries before the cutoff (subscribers resuming from before it resync)")
+	fs.Parse(args)
+	if *vol == "" {
+		return fmt.Errorf("-vol required")
+	}
+	kv, err := metad.OpenKV(*kvName, *cluster)
+	if err != nil {
+		return err
+	}
+	defer kv.Close()
+	var cut []byte
+	if *before != "" {
+		if cut, err = hex.DecodeString(*before); err != nil || len(cut) != 10 {
+			return fmt.Errorf("bad -before")
+		}
+	} else if cut, err = metad.StampAtAge(kv, *keep); err != nil {
+		return err
+	}
+	t0 := time.Now()
+	st, err := metad.GC(kv, *prefix, *vol, cut, *dry)
+	if err != nil {
+		return err
+	}
+	if *trimLog && !*dry {
+		n, err := metad.TrimLog(kv, *prefix, *vol, cut)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("log: %d rows deleted\n", n)
+		if n, err = metad.TrimOps(kv, *prefix, *vol, cut); err != nil {
+			return err
+		}
+		fmt.Printf("ops: %d idempotency records deleted\n", n)
+	}
+	fmt.Printf("gc %s/%s cutoff=%x pins=%d scanned=%d deleted=%d collapsed=%d dry=%v in %v\n", *prefix, *vol, cut, st.Pins, st.Scanned, st.Deleted, st.Collapsed, *dry, time.Since(t0).Round(time.Millisecond))
+	return nil
+}
+
+func runMetad(args []string) error {
+	cfg := metad.DefaultConfig()
+	fs := flag.NewFlagSet("metad", flag.ExitOnError)
+	fs.StringVar(&cfg.Listen, "listen", cfg.Listen, "ops TCP addr")
+	fs.StringVar(&cfg.HTTP, "http", cfg.HTTP, "chunk HTTP addr")
+	fs.StringVar(&cfg.KV, "kv", cfg.KV, "metadata store: pg | fdb (needs -tags fdb build) | mem (volatile, tests)")
+	fs.StringVar(&cfg.KVArg, "cluster", os.Getenv("SFS_PG_DSN"), "pg: DSN (default $SFS_PG_DSN); fdb: cluster file (default /etc/foundationdb/fdb.cluster)")
+	fs.StringVar(&cfg.Prefix, "prefix", cfg.Prefix, "top-level key prefix")
+	fs.StringVar(&cfg.Chunks, "chunks", cfg.Chunks, "chunk store dir")
+	fs.BoolVar(&cfg.Fsync, "fsync", cfg.Fsync, "fsync chunk files before acking")
+	fs.StringVar(&cfg.Peer, "peer", "", "peer metad base URL (http://host:7601) for chunk replication")
+	fs.StringVar(&cfg.Allow, "allow", cfg.Allow, "comma CIDR list of allowed sources for both ports (\"any\" = no filter)")
+	fs.Int64Var(&cfg.SubQueue, "subqueue", cfg.SubQueue, "per-subscriber lag cap (bytes) before FResync")
+	fs.StringVar(&cfg.S3Endpoint, "s3-endpoint", "", "S3 endpoint URL (enables the S3 chunk tier); creds from env S3_ACCESS_KEY/S3_SECRET_KEY")
+	fs.StringVar(&cfg.S3Region, "s3-region", "us-east-1", "S3 region")
+	fs.StringVar(&cfg.S3Bucket, "s3-bucket", "", "S3 bucket")
+	fs.StringVar(&cfg.S3Prefix, "s3-prefix", "", "key prefix inside the bucket")
+	fs.StringVar(&cfg.Durability, "durability", "", "chunk PUT ack after: node | peer | s3")
+	fs.IntVar(&cfg.InlineKeep, "inline-keep", 0, "files up to this size stay inline; larger ones up to 8 KiB become deduped chunks (0 = 64, -1 = old: all <= 8 KiB inline)")
+	cacheMax := fs.String("cache-max", "0", "local chunk cache size (e.g. 200G; 0 = unbounded)")
+	fs.Parse(args)
+	cfg.S3Access, cfg.S3Secret = os.Getenv("S3_ACCESS_KEY"), os.Getenv("S3_SECRET_KEY")
+	var err error
+	if cfg.CacheMax, err = parseSize(*cacheMax); err != nil {
+		return err
+	}
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	return metad.Run(cfg)
+}
+
+func runMetadWipe(args []string) error {
+	fs := flag.NewFlagSet("metad-wipe", flag.ExitOnError)
+	kvName := fs.String("kv", "pg", "store: pg | fdb")
+	cluster := fs.String("cluster", os.Getenv("SFS_PG_DSN"), "pg DSN (default $SFS_PG_DSN) or FDB cluster file")
+	prefix := fs.String("prefix", "sfs", "key prefix")
+	vol := fs.String("vol", "", "volume to delete (all keys)")
+	fs.Parse(args)
+	if *vol == "" {
+		return fmt.Errorf("-vol required")
+	}
+	kv, err := metad.OpenKV(*kvName, *cluster)
+	if err != nil {
+		return err
+	}
+	defer kv.Close()
+	if err := metad.Wipe(kv, *prefix, *vol); err != nil {
+		return err
+	}
+	fmt.Printf("wiped %s/%s\n", *prefix, *vol)
+	return nil
+}
+
+func runMetadKV(args []string) error {
+	fs := flag.NewFlagSet("metad-kvbytes", flag.ExitOnError)
+	kvName := fs.String("kv", "pg", "store: pg | fdb")
+	cluster := fs.String("cluster", os.Getenv("SFS_PG_DSN"), "pg DSN (default $SFS_PG_DSN) or FDB cluster file")
+	prefix := fs.String("prefix", "sfs", "key prefix")
+	vol := fs.String("vol", "", "volume")
+	fs.Parse(args)
+	kv, err := metad.OpenKV(*kvName, *cluster)
+	if err != nil {
+		return err
+	}
+	defer kv.Close()
+	m, err := metad.KVBytes(kv, *prefix, *vol)
+	if err != nil {
+		return err
+	}
+	var n, kb, vb int64
+	for c, v := range m {
+		fmt.Printf("%-8s keys %10d keyB %12d valB %12d\n", c, v[0], v[1], v[2])
+		n, kb, vb = n+v[0], kb+v[1], vb+v[2]
+	}
+	fmt.Printf("TOTAL    keys %10d keyB %12d valB %12d bytes %d\n", n, kb, vb, kb+vb)
+	if st, err := metad.VolStats(kv, *prefix, *vol); err == nil {
+		fmt.Printf("VOLSTAT  bytes %d files %d\n", st["bytes"], st["files"])
+	}
+	return nil
+}
+
+func parseSize(s string) (int64, error) {
+	s = strings.TrimSpace(strings.ToUpper(s))
+	mult := int64(1)
+	for suf, m := range map[string]int64{"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40} {
+		if strings.HasSuffix(s, suf) {
+			s, mult = strings.TrimSuffix(s, suf), m
+		}
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	return v * mult, err
+}

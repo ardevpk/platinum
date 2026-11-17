@@ -1,0 +1,252 @@
+package client2
+
+// Advisory locks through metad (metad/locks.go), coherent across hosts:
+// flock(2) (FUSE_LK_FLOCK), POSIX fcntl and OFD locks (the kernel sends both
+// as owner-tagged range locks; they share one lock space, as on Linux).
+// Owner on metad = (client id, epoch, kernel lock owner). Every lock carries
+// a lease: the renewer extends it while this mount holds any, so the locks
+// of a dead client vanish at expiry (lease TTL).
+//
+// Release on close: the kernel forwards only explicit lock/unlock requests;
+// a close must drop the closing process's POSIX locks on the file (FLUSH
+// carries its lock owner) and the last close of a file description its OFD
+// and flock locks (RELEASE). go-fuse's node API drops those owners, so
+// lockRaw wraps the raw filesystem (nodeids are our inode numbers:
+// ExternalNodeID) to see them.
+
+import (
+	"context"
+	"math"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/hanwen/go-fuse/v2/fuse"
+
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
+)
+
+type lockTable struct {
+	mu   sync.Mutex
+	held map[lockKey]bool
+	// owners used through each open file (nodeid, fh): released on RELEASE
+	byFh map[[2]uint64]map[uint64]bool
+}
+
+type lockKey struct {
+	ino   uint64
+	owner uint64
+	space string // "f" flock, "p" posix/ofd
+}
+
+func (c *Client) locksHeld() int {
+	c.locks.mu.Lock()
+	defer c.locks.mu.Unlock()
+	return len(c.locks.held)
+}
+
+func (c *Client) noteLock(ino, owner uint64, space string, held bool) {
+	c.locks.mu.Lock()
+	if c.locks.held == nil {
+		c.locks.held = map[lockKey]bool{}
+	}
+	k := lockKey{ino, owner, space}
+	if held {
+		c.locks.held[k] = true
+	} else {
+		delete(c.locks.held, k)
+	}
+	c.locks.mu.Unlock()
+}
+
+const (
+	fRdlck = 0 // F_RDLCK (Linux)
+	fWrlck = 1
+	fUnlck = 2
+)
+
+func lockKind(flags uint32) (string, string) {
+	if flags&fuse.FUSE_LK_FLOCK != 0 {
+		return wire2.LockFlock, "f"
+	}
+	return wire2.LockPosix, "p"
+}
+
+func lockRange(lk *fuse.FileLock) (int64, int64) {
+	start := int64(lk.Start)
+	if lk.End >= math.MaxInt64 || lk.End == math.MaxUint64 {
+		return start, 0 // to EOF
+	}
+	return start, int64(lk.End) - start + 1
+}
+
+// setlk takes (wait: blocking) or releases a lock. ctx cancel = interrupted.
+func (c *Client) setlk(ctx context.Context, ino, owner uint64, lk *fuse.FileLock, flags uint32, wait bool) syscall.Errno {
+	if errno := c.flushFor(ino); errno != 0 { // an inode created under our lease must exist in metad first
+		return errno
+	}
+	kind, space := lockKind(flags)
+	start, ln := lockRange(lk)
+	if lk.Typ == fUnlck {
+		_, errno := c.callL(wire2.ReqL{Req: wire2.Req{Op: wire2.OUnlock, Ino: ino}, LockKind: kind, LockStart: start, LockLen: ln, LockOwner: owner})
+		if errno == 0 && start == 0 && ln == 0 {
+			c.noteLock(ino, owner, space, false)
+		}
+		return errno
+	}
+	typ := wire2.LockRead
+	if lk.Typ == fWrlck {
+		typ = wire2.LockWrite
+	}
+	// metad holds a blocking request up to LockWaitMs; repeat until granted
+	// or the caller is interrupted
+	waitMs := int64(min(10*time.Second, c.cfg.ReqTimeout/2) / time.Millisecond)
+	for {
+		q := wire2.ReqL{Req: wire2.Req{Op: wire2.OLock, Ino: ino}, LockKind: kind, LockType: typ,
+			LockStart: start, LockLen: ln, LockOwner: owner, LockWait: wait, LockWaitMs: waitMs}
+		r, errno := c.callLD(q, time.Now().Add(time.Duration(waitMs)*time.Millisecond+c.cfg.ReqTimeout))
+		if errno == 0 {
+			if r.Expires > 0 {
+				if ttl := time.Duration(r.Expires - time.Now().UnixNano()); ttl > 0 {
+					c.lockTTL.Store(int64(ttl))
+				}
+			}
+			c.noteLock(ino, owner, space, true)
+			return 0
+		}
+		if errno != syscall.EAGAIN || !wait {
+			if errno == syscall.EAGAIN && r != nil {
+				return syscall.EAGAIN
+			}
+			return errno
+		}
+		select {
+		case <-ctx.Done():
+			return syscall.EINTR
+		default:
+		}
+	}
+}
+
+func (c *Client) getlk(ino, owner uint64, lk *fuse.FileLock, flags uint32, out *fuse.FileLock) syscall.Errno {
+	if errno := c.flushFor(ino); errno != 0 {
+		return errno
+	}
+	kind, _ := lockKind(flags)
+	start, ln := lockRange(lk)
+	typ := wire2.LockRead
+	if lk.Typ == fWrlck {
+		typ = wire2.LockWrite
+	}
+	r, errno := c.callL(wire2.ReqL{Req: wire2.Req{Op: wire2.OLock, Ino: ino}, LockKind: kind, LockType: typ,
+		LockStart: start, LockLen: ln, LockOwner: owner, LockTest: true})
+	if errno != 0 && errno != syscall.EAGAIN {
+		return errno
+	}
+	*out = fuse.FileLock{Typ: fUnlck}
+	if r != nil && r.Lock != nil {
+		l := r.Lock
+		out.Typ = fRdlck
+		if l.Type == wire2.LockWrite {
+			out.Typ = fWrlck
+		}
+		out.Start = uint64(l.Start)
+		out.End = math.MaxInt64
+		if l.Len > 0 {
+			out.End = uint64(l.Start + l.Len - 1)
+		}
+		out.Pid = 0 // the holder may be on another host
+	}
+	return 0
+}
+
+// dropLocks releases owner's locks on ino (one lock space, or both).
+func (c *Client) dropLocks(ino, owner uint64, spaces ...string) {
+	for _, sp := range spaces {
+		c.locks.mu.Lock()
+		held := c.locks.held[lockKey{ino, owner, sp}]
+		c.locks.mu.Unlock()
+		if !held {
+			continue
+		}
+		kind := wire2.LockPosix
+		if sp == "f" {
+			kind = wire2.LockFlock
+		}
+		c.callL(wire2.ReqL{Req: wire2.Req{Op: wire2.OUnlock, Ino: ino}, LockKind: kind, LockOwner: owner})
+		c.noteLock(ino, owner, sp, false)
+	}
+}
+
+func (h *handle) Getlk(ctx context.Context, owner uint64, lk *fuse.FileLock, flags uint32, out *fuse.FileLock) syscall.Errno {
+	h.fd.c.revalOther(ctx, "getlk", h.fd.ino)
+	defer track("getlk").done()
+	return h.n.c.getlk(h.n.ino, owner, lk, flags, out)
+}
+
+func (h *handle) Setlk(ctx context.Context, owner uint64, lk *fuse.FileLock, flags uint32) syscall.Errno {
+	h.fd.c.revalOther(ctx, "setlk", h.fd.ino)
+	defer track("setlk").done()
+	return h.n.c.setlk(ctx, h.n.ino, owner, lk, flags, false)
+}
+
+func (h *handle) Setlkw(ctx context.Context, owner uint64, lk *fuse.FileLock, flags uint32) syscall.Errno {
+	h.fd.c.revalOther(ctx, "setlkw", h.fd.ino)
+	defer track("setlkw").done()
+	return h.n.c.setlk(ctx, h.n.ino, owner, lk, flags, true)
+}
+
+// lockRaw sees the lock owners that go-fuse's node API drops.
+type lockRaw struct {
+	fuse.RawFileSystem
+	c *Client
+}
+
+func (r *lockRaw) note(in *fuse.LkIn) {
+	t := &r.c.locks
+	t.mu.Lock()
+	if t.byFh == nil {
+		t.byFh = map[[2]uint64]map[uint64]bool{}
+	}
+	k := [2]uint64{in.NodeId, in.Fh}
+	if t.byFh[k] == nil {
+		t.byFh[k] = map[uint64]bool{}
+	}
+	t.byFh[k][in.Owner] = true
+	t.mu.Unlock()
+}
+
+func (r *lockRaw) SetLk(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status {
+	r.note(in)
+	return r.RawFileSystem.SetLk(cancel, in)
+}
+
+func (r *lockRaw) SetLkw(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status {
+	r.note(in)
+	return r.RawFileSystem.SetLkw(cancel, in)
+}
+
+// Flush (every close): the closing process's POSIX locks on the file go.
+func (r *lockRaw) Flush(cancel <-chan struct{}, in *fuse.FlushIn) fuse.Status {
+	if in.LockOwner != 0 {
+		r.c.dropLocks(in.NodeId, in.LockOwner, "p")
+	}
+	return r.RawFileSystem.Flush(cancel, in)
+}
+
+// Release (last close of a file description): its flock and OFD locks go.
+func (r *lockRaw) Release(cancel <-chan struct{}, in *fuse.ReleaseIn) {
+	t := &r.c.locks
+	t.mu.Lock()
+	k := [2]uint64{in.NodeId, in.Fh}
+	owners := t.byFh[k]
+	delete(t.byFh, k)
+	t.mu.Unlock()
+	if in.ReleaseFlags&fuse.FUSE_RELEASE_FLOCK_UNLOCK != 0 {
+		r.c.dropLocks(in.NodeId, in.LockOwner, "f")
+	}
+	for o := range owners {
+		r.c.dropLocks(in.NodeId, o, "f", "p")
+	}
+	r.RawFileSystem.Release(cancel, in)
+}

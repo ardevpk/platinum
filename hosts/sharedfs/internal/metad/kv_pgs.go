@@ -1,0 +1,617 @@
+package metad
+
+// SFS_PG_STAMP=group ("pgs"): writes of one volume are serialized by the
+// volume's lock and group-committed.
+//
+//   - Every Update is routed to its volume partition's combiner (the
+//     partition is found by running fn until its first key access). The
+//     combiner takes the queued fns (up to pgsGroupMax), opens ONE READ
+//     COMMITTED transaction, takes the partition lock as its first statement
+//     (no read happens before the lock), takes the stamp S from the global
+//     sequence, and runs the fns one after another, each in its own write
+//     layer over the group's: a fn that fails (errno) leaves nothing, the
+//     others commit. One COMMIT (one fsync) for the group.
+//   - Stamps: fn i of the group gets (S, i) (FDB: commit version + batch
+//     order); the partition's head row (sfs_heads) is set to S in the same
+//     transaction, and a reader's head is (S, 0xffff): exact for its snapshot.
+//   - Isolation: one writer per volume at a time, reads under the lock see the
+//     committed state, so the group is serial. Read-only transactions run
+//     REPEATABLE READ (a snapshot of whole groups) with no lock.
+//   - A fn touching a second volume is taken out of the group and re-run
+//     alone with both partitions' locks (ascending order).
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+var pgsGroupMax = pgEnvInt("SFS_PG_GROUP", 256)
+
+var pgsGroupSize tring // ops per group transaction
+
+type gItem struct {
+	fn       func(Tx) (any, error)
+	hi       bool
+	res      any
+	stamp    []byte
+	err      error
+	panicV   any
+	done     chan struct{}
+	attempts int
+	parts    []int // partitions this fn needs (>1: run alone)
+}
+
+type pgsComb struct {
+	k       *pgKV
+	part    int
+	mu      sync.Mutex
+	q       []*gItem
+	running bool
+}
+
+var pgsCombs sync.Map // part -> *pgsComb
+
+// probe: run fn until its first key access that names a volume.
+type probeTx struct{ part int }
+
+func (p *probeTx) hit(key []byte) {
+	if q := partOf(key); q >= 0 {
+		panic(&pgErr{err: fmt.Errorf("probe"), code: "probe", retry: true, probe: q})
+	}
+}
+func (p *probeTx) Get(k []byte) Future                              { p.hit(k); return doneFut{} }
+func (p *probeTx) SnapGet(k []byte) Future                          { p.hit(k); return doneFut{} }
+func (p *probeTx) GetRange(b, e []byte, l int) RangeFuture          { p.hit(b); return memRange{} }
+func (p *probeTx) GetRangeRev(b, e []byte, l int) RangeFuture       { p.hit(b); return memRange{} }
+func (p *probeTx) SnapGetRange(b, e []byte, l int) RangeFuture      { p.hit(b); return memRange{} }
+func (p *probeTx) AddReadConflictKey(k []byte)                      { p.hit(k) }
+func (p *probeTx) AddReadConflictRange(b, e []byte)                 { p.hit(b) }
+func (p *probeTx) Set(k, v []byte)                                  { p.hit(k) }
+func (p *probeTx) Clear(k []byte)                                   { p.hit(k) }
+func (p *probeTx) ClearRange(b, e []byte)                           { p.hit(b) }
+func (p *probeTx) Add(k []byte, d int64)                            { p.hit(k) }
+func (p *probeTx) Max(k []byte, v int64)                            { p.hit(k) }
+func (p *probeTx) SetVersionstampedKey(k []byte, o int, v []byte)   { p.hit(k) }
+func (p *probeTx) SetVersionstampedValue(k []byte, v []byte, o int) { p.hit(k) }
+
+func probePart(fn func(Tx) (any, error)) (part int, res any, err error, direct bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			pe, ok := r.(*pgErr)
+			if !ok || pe.code != "probe" {
+				panic(r)
+			}
+			part, direct = pe.probe, false
+		}
+	}()
+	res, err = fn(&probeTx{})
+	var pe *pgErr
+	if asPgErr(err, &pe) && pe.code == "probe" {
+		return pe.probe, nil, nil, false
+	}
+	return -1, res, err, true // touched no volume key: nothing to lock
+}
+
+func asPgErr(err error, pe **pgErr) bool {
+	if err == nil {
+		return false
+	}
+	e, ok := err.(*pgErr)
+	if ok {
+		*pe = e
+	}
+	return ok
+}
+
+func (k *pgKV) groupUpdate(fn func(Tx) (any, error), hi bool) (any, []byte, int, error) {
+	part, _, _, direct := probePart(fn)
+	it := &gItem{fn: fn, hi: hi}
+	if direct || part < 0 {
+		it.parts = nil
+	} else {
+		it.parts = []int{part}
+	}
+	for {
+		it.done = make(chan struct{})
+		it.err, it.res, it.stamp, it.panicV = nil, nil, nil, nil
+		it.attempts++
+		if len(it.parts) == 1 {
+			v, _ := pgsCombs.LoadOrStore(it.parts[0], &pgsComb{k: k, part: it.parts[0]})
+			v.(*pgsComb).enqueue(it)
+		} else {
+			go k.runGroup(it.parts, []*gItem{it})
+		}
+		<-it.done
+		if it.panicV != nil {
+			panic(it.panicV)
+		}
+		var pe *pgErr
+		if asPgErr(it.err, &pe) && pe.retry && it.attempts < pgRetryLimit {
+			if pe.code == "part" {
+				it.parts = mergeParts(it.parts, pe.probe)
+			} else {
+				pgBackoff(it.attempts)
+			}
+			continue
+		}
+		txStats.updates.Add(1)
+		if it.attempts > 1 {
+			txStats.retries.Add(int64(it.attempts - 1))
+		}
+		return it.res, it.stamp, it.attempts, it.err
+	}
+}
+
+func mergeParts(ps []int, p int) []int {
+	for _, x := range ps {
+		if x == p {
+			return ps
+		}
+	}
+	out := append(append([]int(nil), ps...), p)
+	sort.Ints(out)
+	return out
+}
+
+func (c *pgsComb) enqueue(it *gItem) {
+	c.mu.Lock()
+	if it.hi {
+		c.q = append([]*gItem{it}, c.q...)
+	} else {
+		c.q = append(c.q, it)
+	}
+	if !c.running {
+		c.running = true
+		go c.loop()
+	}
+	c.mu.Unlock()
+}
+
+func (c *pgsComb) loop() {
+	for {
+		c.mu.Lock()
+		if len(c.q) == 0 {
+			c.running = false
+			c.mu.Unlock()
+			return
+		}
+		n := min(len(c.q), pgsGroupMax)
+		batch := append([]*gItem(nil), c.q[:n]...)
+		c.q = c.q[n:]
+		c.mu.Unlock()
+		c.k.runGroup([]int{c.part}, batch)
+	}
+}
+
+// runGroup runs items in one transaction holding the locks of parts (sorted).
+func (k *pgKV) runGroup(parts []int, items []*gItem) {
+	failAll := func(err error) {
+		for _, it := range items {
+			if !isDone(it) {
+				it.err = err
+				close(it.done)
+			}
+		}
+	}
+	hi := false
+	for _, it := range items {
+		hi = hi || it.hi
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	t0 := time.Now()
+	c, err := k.acquire(ctx, hi)
+	if err != nil {
+		failAll(wrapPg(err, false))
+		return
+	}
+	defer finish(c)
+	base := &pgTx{kv: k, conn: c, ctx: ctx, w: map[string]*ovl{}, began: true, needPart: -1}
+	var S int64
+	prev := map[int]int64{}
+	if len(parts) > 0 {
+		b := &pgx.Batch{}
+		b.Queue(`BEGIN ISOLATION LEVEL READ COMMITTED`)
+		b.Queue(`SELECT count(pg_advisory_xact_lock(`+pgLockClass+`, p)) FROM unnest($1::int4[]) p`, parts)
+		b.Queue(`SELECT array_agg(s ORDER BY p) FROM sfs_heads WHERE p = ANY($1::int4[])`, parts)
+		b.Queue(`SELECT nextval('sfs_stamp_g')`)
+		pgTrips.start.Add(1)
+		br := c.SendBatch(ctx, b)
+		var hs []int64
+		_, err = br.Exec()
+		if err == nil {
+			_, err = br.Exec()
+		}
+		if err == nil {
+			err = br.QueryRow().Scan(&hs)
+		}
+		if err == nil {
+			err = br.QueryRow().Scan(&S)
+		}
+		if cerr := br.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			failAll(wrapPg(err, false))
+			return
+		}
+		for i, p := range parts {
+			prev[p] = hs[i]
+		}
+	} else {
+		if _, err := c.Exec(ctx, `BEGIN ISOLATION LEVEL READ COMMITTED`); err != nil {
+			failAll(wrapPg(err, false))
+			return
+		}
+	}
+	tLock := time.Now()
+	pgLockWait.add(tLock.Sub(t0))
+	g := &pgsGroup{parts: parts, prev: prev, S: S}
+	var ok []*gItem
+	for i, it := range items {
+		ch := &pgsTx{base: base, g: g, idx: i, w: map[string]*ovl{}, needPart: -1}
+		pgTrips.fns.Add(1)
+		res, ferr, pv := runChild(it.fn, ch)
+		if base.berr != nil { // the store failed: the whole group re-runs
+			failAll(base.berr)
+			return
+		}
+		switch {
+		case pv != nil:
+			it.panicV = pv
+			ok = append(ok, it)
+		case ch.needPart >= 0:
+			it.err = &pgErr{err: fmt.Errorf("touches partition %d", ch.needPart), code: "part", retry: true, probe: ch.needPart}
+			close(it.done)
+		case ferr != nil:
+			// a failed or no-op answer may rest on writes of earlier fns of
+			// this group: it is given only once they are committed
+			it.res, it.err = res, ferr
+			ok = append(ok, it)
+		default:
+			var st []byte
+			if ch.usedVS {
+				st = make([]byte, stampLen)
+				binary.BigEndian.PutUint64(st, uint64(S))
+				binary.BigEndian.PutUint16(st[8:], uint16(i))
+			}
+			ch.mergeInto(base, st)
+			it.res, it.stamp = res, st
+			ok = append(ok, it)
+		}
+	}
+	if len(parts) > 0 {
+		base.groupHead, base.groupParts = S, parts
+		base.wrote = true
+	}
+	_, deltaKeys, err := base.commit()
+	if err != nil {
+		for _, it := range ok {
+			it.res, it.stamp, it.panicV = nil, nil, nil
+		}
+		failAll(err) // FDB retries commit_unknown_result too; the op records make re-runs idempotent
+		return
+	}
+	d := time.Since(tLock)
+	pgLockHold.add(d)
+	txStats.commit.add(time.Since(t0))
+	txStats.observeCommit(time.Since(t0))
+	pgsGroupSize.add(time.Duration(len(items)) * time.Microsecond)
+	for _, it := range ok {
+		close(it.done)
+	}
+	k.noteDeltas(deltaKeys)
+	if base.wrote {
+		k.w.kick()
+	}
+}
+
+func isDone(it *gItem) bool {
+	select {
+	case <-it.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func runChild(fn func(Tx) (any, error), ch *pgsTx) (res any, err error, pv any) {
+	defer func() {
+		if r := recover(); r != nil {
+			if pe, ok := r.(*pgErr); ok {
+				err = pe
+				return
+			}
+			pv = r
+		}
+	}()
+	res, err = fn(ch)
+	return
+}
+
+type pgsGroup struct {
+	parts []int
+	prev  map[int]int64
+	S     int64
+}
+
+func (g *pgsGroup) has(p int) bool {
+	for _, x := range g.parts {
+		if x == p {
+			return true
+		}
+	}
+	return false
+}
+
+// head of partition p as fn idx sees it: the previous group, then this
+// group's fns before it.
+func (g *pgsGroup) head(p, idx int) []byte {
+	b := make([]byte, stampLen)
+	if idx == 0 {
+		binary.BigEndian.PutUint64(b, uint64(g.prev[p]))
+		binary.BigEndian.PutUint16(b[8:], 0xffff)
+		return b
+	}
+	binary.BigEndian.PutUint64(b, uint64(g.S))
+	binary.BigEndian.PutUint16(b[8:], uint16(idx-1))
+	return b
+}
+
+// ---------------- the per-fn write layer ----------------
+
+type gop struct {
+	kind     byte // s set, c clear, r clearrange, a atomic, k vskey, v vsval
+	key, end []byte
+	val      []byte
+	d        pgDelta
+	off      int
+}
+
+type pgsTx struct {
+	base     *pgTx
+	g        *pgsGroup
+	idx      int
+	mu       sync.Mutex
+	w        map[string]*ovl
+	cleared  [][2][]byte
+	ops      []gop
+	usedVS   bool
+	needPart int
+}
+
+func (c *pgsTx) guard(key []byte) {
+	if p := partOf(key); p >= 0 && !c.g.has(p) {
+		c.needPart = p
+		panic(&pgErr{err: fmt.Errorf("partition %d not locked", p), code: "part", retry: true, probe: p})
+	}
+}
+
+func inRanges(key []byte, rs [][2][]byte) bool {
+	for _, r := range rs {
+		if bytes.Compare(key, r[0]) >= 0 && bytes.Compare(key, r[1]) < 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// lookup: the entry for key from this fn's layer, else the group's; cl = cleared.
+func (c *pgsTx) lookup(key []byte) (o *ovl, cl bool) {
+	if o := c.w[string(key)]; o != nil {
+		return o, false
+	}
+	if inRanges(key, c.cleared) {
+		return nil, true
+	}
+	b := c.base
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if o := b.w[string(key)]; o != nil {
+		cp := *o
+		cp.deltas = append([]pgDelta(nil), o.deltas...)
+		return &cp, false
+	}
+	return nil, inRanges(key, b.cleared)
+}
+
+func (c *pgsTx) get(key []byte) Future {
+	txStats.reads.Add(1)
+	c.guard(key)
+	cls := classOf(key)
+	if cls.head {
+		return doneFut{c.g.head(partOf(key), c.idx)}
+	}
+	c.mu.Lock()
+	o, cl := c.lookup(key)
+	c.mu.Unlock()
+	if o != nil {
+		switch o.base {
+		case 1:
+			return doneFut{append([]byte(nil), o.val...)}
+		case 2:
+			return doneFut{nil}
+		}
+	} else if cl {
+		return doneFut{nil}
+	}
+	r := &pgRead{kind: 'g', key: append([]byte(nil), key...)}
+	if cls.delta {
+		r.kind = 'd'
+		if o != nil {
+			r.local = append([]pgDelta(nil), o.deltas...)
+		}
+	}
+	c.base.mu.Lock()
+	c.base.pend = append(c.base.pend, r)
+	c.base.mu.Unlock()
+	return pgFut{c.base, r}
+}
+
+func (c *pgsTx) Get(k []byte) Future     { return c.get(k) }
+func (c *pgsTx) SnapGet(k []byte) Future { return c.get(k) }
+
+func (c *pgsTx) rangeRead(b, e []byte, limit int, rev bool) RangeFuture {
+	c.guard(b)
+	r := &pgRead{kind: 'r', key: append([]byte(nil), b...), end: append([]byte(nil), e...), limit: limit, rev: rev}
+	m := map[string]ovl{}
+	c.mu.Lock()
+	base := c.base
+	base.mu.Lock()
+	for k, o := range base.w {
+		if k >= string(b) && k < string(e) && !inRanges([]byte(k), c.cleared) {
+			m[k] = ovl{base: o.base, val: o.val, deltas: append([]pgDelta(nil), o.deltas...)}
+		}
+	}
+	for _, x := range base.cleared {
+		if bytes.Compare(x[0], e) < 0 && bytes.Compare(x[1], b) > 0 {
+			r.cl = append(r.cl, x)
+		}
+	}
+	for k, o := range c.w {
+		if k >= string(b) && k < string(e) {
+			m[k] = ovl{base: o.base, val: o.val, deltas: append([]pgDelta(nil), o.deltas...)}
+		}
+	}
+	for _, x := range c.cleared {
+		if bytes.Compare(x[0], e) < 0 && bytes.Compare(x[1], b) > 0 {
+			r.cl = append(r.cl, x)
+		}
+	}
+	for k, o := range m {
+		r.ov = append(r.ov, ovlAt{k, o})
+	}
+	base.pend = append(base.pend, r)
+	base.mu.Unlock()
+	c.mu.Unlock()
+	pgRangeTag(b)
+	return pgRangeFut{base, r}
+}
+
+func (c *pgsTx) GetRange(b, e []byte, l int) RangeFuture     { return c.rangeRead(b, e, l, false) }
+func (c *pgsTx) GetRangeRev(b, e []byte, l int) RangeFuture  { return c.rangeRead(b, e, l, true) }
+func (c *pgsTx) SnapGetRange(b, e []byte, l int) RangeFuture { return c.rangeRead(b, e, l, false) }
+
+// conflicts: none to declare; the volume lock serializes writers
+func (c *pgsTx) AddReadConflictKey(k []byte)      { c.guard(k) }
+func (c *pgsTx) AddReadConflictRange(b, e []byte) { c.guard(b) }
+
+func (c *pgsTx) Set(k, v []byte) {
+	c.guard(k)
+	txStats.writes.Add(1)
+	noteMut(k, len(k)+len(v))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	val := append([]byte{}, v...)
+	c.w[string(k)] = &ovl{base: 1, val: val}
+	c.ops = append(c.ops, gop{kind: 's', key: append([]byte(nil), k...), val: val})
+}
+
+func (c *pgsTx) Clear(k []byte) {
+	c.guard(k)
+	txStats.writes.Add(1)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.w[string(k)] = &ovl{base: 2}
+	c.ops = append(c.ops, gop{kind: 'c', key: append([]byte(nil), k...)})
+}
+
+func (c *pgsTx) ClearRange(b, e []byte) {
+	c.guard(b)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k := range c.w {
+		if k >= string(b) && k < string(e) {
+			delete(c.w, k)
+		}
+	}
+	r := [2][]byte{append([]byte(nil), b...), append([]byte(nil), e...)}
+	c.cleared = append(c.cleared, r)
+	c.ops = append(c.ops, gop{kind: 'r', key: r[0], end: r[1]})
+}
+
+func (c *pgsTx) atomic(k []byte, x pgDelta) {
+	c.guard(k)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	o := c.w[string(k)]
+	if o == nil {
+		if inRanges(k, c.cleared) {
+			o = &ovl{base: 2}
+		} else if bo, cl := c.lookup(k); bo != nil {
+			o = bo // a copy
+		} else if cl {
+			o = &ovl{base: 2}
+		} else {
+			o = &ovl{}
+		}
+		c.w[string(k)] = o
+	}
+	switch o.base {
+	case 0:
+		o.deltas = append(o.deltas, x)
+	case 1:
+		o.val = fold(o.val, []pgDelta{x})
+	case 2:
+		o.base, o.val = 1, fold(nil, []pgDelta{x})
+	}
+	c.ops = append(c.ops, gop{kind: 'a', key: append([]byte(nil), k...), d: x})
+}
+
+func (c *pgsTx) Add(k []byte, d int64) { noteMut(k, len(k)+8); c.atomic(k, pgDelta{0, d}) }
+func (c *pgsTx) Max(k []byte, v int64) { noteMut(k, len(k)+8); c.atomic(k, pgDelta{1, v}) }
+
+func (c *pgsTx) SetVersionstampedKey(key []byte, off int, val []byte) {
+	c.guard(key)
+	txStats.writes.Add(1)
+	noteMut(key, len(key)+len(val))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.usedVS = true
+	c.ops = append(c.ops, gop{kind: 'k', key: append([]byte(nil), key...), val: append([]byte{}, val...), off: off})
+}
+
+func (c *pgsTx) SetVersionstampedValue(key []byte, val []byte, off int) {
+	c.guard(key)
+	txStats.writes.Add(1)
+	noteMut(key, len(key)+len(val))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.usedVS = true
+	if classOf(key).head {
+		return // the head row is set by the group
+	}
+	c.ops = append(c.ops, gop{kind: 'v', key: append([]byte(nil), key...), val: append([]byte{}, val...), off: off})
+}
+
+// mergeInto replays this fn's writes onto the group's layer, with its stamp
+// written into versionstamped keys and values.
+func (c *pgsTx) mergeInto(b *pgTx, st []byte) {
+	for _, o := range c.ops {
+		switch o.kind {
+		case 's':
+			b.Set(o.key, o.val)
+		case 'c':
+			b.Clear(o.key)
+		case 'r':
+			b.ClearRange(o.key, o.end)
+		case 'a':
+			b.atomic(o.key, o.d)
+		case 'k':
+			k := append([]byte(nil), o.key...)
+			copy(k[o.off:o.off+stampLen], st)
+			b.Set(k, o.val)
+		case 'v':
+			v := append([]byte(nil), o.val...)
+			copy(v[o.off:o.off+stampLen], st)
+			b.Set(o.key, v)
+		}
+	}
+}
