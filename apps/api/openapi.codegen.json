@@ -2003,6 +2003,14 @@
               "volume"
             ]
           },
+          "type": {
+            "type": "string",
+            "enum": [
+              "sharedfs",
+              "block"
+            ],
+            "description": "How the volume is mounted, fixed at create. sharedfs: one live file system every mount reads and writes at once. block: a private copy per mount, shared by commits."
+          },
           "temporary": {
             "type": "boolean",
             "description": "Deleted 10 minutes after its last heartbeat or live mount."
@@ -7060,6 +7068,14 @@
                   },
                   "temporary": {
                     "type": "boolean"
+                  },
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "sharedfs",
+                      "block"
+                    ],
+                    "description": "The volume type, fixed at create. Default sharedfs where shared volumes are served; block when sync_mode is given."
                   }
                 }
               }

@@ -64,6 +64,7 @@ import { assertFolderFits, assertPlanFits, assertTreeFits, holdPlan, measureFold
 import { countOut, orgTransfer, volumeTransfer, withTransfer } from '../vol/transfer';
 import { UPLOAD_LEASE_MS, UPLOAD_MAX_BLOCKS, UPLOAD_MAX_FILES } from '../vol/files';
 import { storedBytesEstimate, orgStoredBytes } from '../vol/service';
+import { admitSharedfsWriter, parseFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS } from '../vol/sharedfs';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { volumeFileRate } from '../vol/fileRate';
 
@@ -361,8 +362,12 @@ export const volumesRoute = new Hono<Env>()
     if (nameProblem) return err(c, 400, 'bad_request', nameProblem);
     const syncMode = parseSyncMode(body?.sync_mode);
     if (!syncMode) return err(c, 400, 'bad_request', 'sync_mode must be "drive" or "git"');
-    const vol = await createVolume(auth.orgId, { name: body?.name, temporary, syncMode, author: authorOf(auth) });
-    await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, temporary, sync_mode: syncMode } });
+    // The volume's type, fixed at create (vol/sharedfs.ts). The served check
+    // is read only when the request leaves the type to the default.
+    const fsType = parseFsType(body, body?.type === undefined || body?.type === null || body?.type === '' ? await sharedfsServed(db) : true);
+    if (typeof fsType !== 'string') return err(c, 400, 'bad_request', fsType.problem);
+    const vol = await createVolume(auth.orgId, { name: body?.name, temporary, syncMode, fsType, author: authorOf(auth) });
+    await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, temporary, sync_mode: syncMode, type: fsType } });
     return c.json(serializeVolume(vol), 201);
   }))
 
@@ -1412,20 +1417,27 @@ export const sandboxVolumesRoute = new Hono<Env>()
       // The share is decided here (a node request can fall back to private,
       // or refuse to: share_fallback), so the private cap is checked here
       // too. A refusal rolls back the replica nodeShareColumns may have placed.
-      const shareCols = share ? await nodeShareColumns(auth.orgId, share, { hostId: locked.hostId, templateId: locked.templateId, vol: prepared!.vol, mountPath, fallback: shareFallback }, tx) : {};
+      // A shared volume (vol/sharedfs.ts) is always a share from the host's
+      // client mount, never a replica, and takes a writer slot when writable.
+      if (prepared!.sharedfs) await admitSharedfsWriter(tx, prepared!.vol.id, prepared!.readOnly);
+      const shareCols = prepared!.sharedfs
+        ? { ...SHAREDFS_SHARE_COLUMNS }
+        : share ? await nodeShareColumns(auth.orgId, share, { hostId: locked.hostId, templateId: locked.templateId, vol: prepared!.vol, mountPath, fallback: shareFallback }, tx) : {};
       if (runsPrivate(shareCols) && liveRows.filter(runsPrivate).length >= maxPrivate) {
         throw privateMountRefusal(maxPrivate, 'shareFallbackReason' in shareCols && shareCols.shareFallbackReason ? `share "node" runs private here: ${shareCols.shareFallbackReason}` : undefined);
       }
       const [row] = await tx.insert(volumeMounts).values({
         id: newMountId(), volumeId: prepared!.vol.id, orgId: auth.orgId, sandboxId: sbx.id, hostId: locked.hostId, mountPath,
-        subPath: prepared!.subPath, readOnly: prepared!.readOnly, generation: 1, baseCommitId: prepared!.baseCommitId,
-        mountedCommitId: prepared!.commit.commitId, pinnedCommitId: prepared!.pinnedCommitId ?? null, state: 'pending',
+        subPath: prepared!.subPath, readOnly: prepared!.readOnly, generation: 1, baseCommitId: prepared!.sharedfs ? null : prepared!.baseCommitId,
+        mountedCommitId: prepared!.sharedfs ? null : prepared!.commit.commitId, pinnedCommitId: prepared!.pinnedCommitId ?? null, state: 'pending',
         ...(required ? {} : { required: false }),
         ...shareCols,
       }).returning();
       // A node attachment has no device: the host serves it from the volume's
       // replica on that host (vol/nodeReplicas.ts), opened in this transaction.
-      const cmd = row.shareEffective === 'node'
+      const cmd = prepared!.sharedfs
+        ? await enqueueTx(locked.hostId, sbx.id, SHARE_ATTACH_OP, sharedfsAttachPayload(row), tx)
+        : row.shareEffective === 'node'
         ? await enqueueTx(locked.hostId, sbx.id, SHARE_ATTACH_OP, shareAttachPayload(row), tx)
         : await enqueueTx(locked.hostId, sbx.id, 'volume.mount', { sandboxId: sbx.id, mount: volMountPayload(row, prepared!.commit,
             locked.hostId === sbx.hostId && hostFacts ? hostFacts.volV : await hostVolV(locked.hostId, tx), prepared!.vol.syncMode, volumeFormat(prepared!.vol), undefined, prepared!.vol.forkedFromVolumeId != null) }, tx);

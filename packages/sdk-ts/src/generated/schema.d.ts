@@ -1922,6 +1922,11 @@ export interface components {
             name: string;
             /** @enum {string} */
             kind: "volume";
+            /**
+             * @description How the volume is mounted, fixed at create. sharedfs: one live file system every mount reads and writes at once. block: a private copy per mount, shared by commits.
+             * @enum {string}
+             */
+            type?: "sharedfs" | "block";
             /** @description Deleted 10 minutes after its last heartbeat or live mount. */
             temporary: boolean;
             head_commit_id: string | null;
@@ -4530,6 +4535,11 @@ export interface operations {
                 "application/json": {
                     name?: string;
                     temporary?: boolean;
+                    /**
+                     * @description The volume type, fixed at create. Default sharedfs where shared volumes are served; block when sync_mode is given.
+                     * @enum {string}
+                     */
+                    type?: "sharedfs" | "block";
                 };
             };
         };

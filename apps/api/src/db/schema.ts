@@ -1605,6 +1605,10 @@ export const volumes = pgTable('volumes', {
   // How mounts stay in step: 'drive' syncs both ways on its own and keeps
   // both versions of a file two writers changed; 'git' is explicit commit and
   // pull with per-file last-writer-wins. Rows from before the column are git.
+  // Mount mechanism, fixed at create (0191): 'block' = the ext4 volume
+  // (vold, every volume before shared volumes); 'sharedfs' = the shared
+  // file system (hosts/sharedfs), served to guests over the node-share path.
+  fsType: text('fs_type').notNull().default('block'),
   syncMode: text('sync_mode').notNull().default('git'),
   // What an acknowledged fsync survives (docs/internal/shared-volumes.md,
   // milestone A). 'async': a host loss loses at most the RPO (M0's bound);
@@ -1637,6 +1641,7 @@ export const volumes = pgTable('volumes', {
   // blocks writes; declared here so the drizzle snapshot stays in sync.
   volOrgLiveIdIdx: index('volumes_vold_org_live_id_idx').on(t.orgId, t.id).where(sql`${t.driver} = 'vold' and ${t.deletedAt} is null`),
   typeCk: check('volumes_type_ck', sql`${t.type} in ('local', 'shared', 'vol')`),
+  fsTypeCk: check('volumes_fs_type_ck', sql`${t.fsType} in ('block', 'sharedfs')`),
   driverCk: check('volumes_driver_ck', sql`${t.driver} is null or (${t.type} = 'local' and ${t.driver} = 'local') or (${t.type} = 'shared' and ${t.driver} in ('object_fuse', 'juicefs')) or (${t.type} = 'vol' and ${t.driver} = 'vold')`),
   inodeQuotaCk: check('volumes_inode_quota_ck', sql`${t.inodeQuota} is null or ${t.inodeQuota} > 0`),
   usageInodesCk: check('volumes_usage_inodes_ck', sql`${t.usageInodes} >= 0 and ${t.generation} > 0`),

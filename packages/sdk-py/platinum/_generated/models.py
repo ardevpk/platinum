@@ -532,6 +532,14 @@ class Kind(Enum):
     volume = 'volume'
 
 
+class Type1(Enum):
+    """
+    How the volume is mounted, fixed at create. sharedfs: one live file system every mount reads and writes at once. block: a private copy per mount, shared by commits.
+    """
+    sharedfs = 'sharedfs'
+    block = 'block'
+
+
 class ForkedFrom(BaseModel):
     volume_id: str | None = None
     commit_id: str | None = None
@@ -544,6 +552,7 @@ class Volume(BaseModel):
     id: str = Field(..., description='vol_<ulid>')
     name: str
     kind: Kind
+    type: Type1 | None = Field(None, description='How the volume is mounted, fixed at create. sharedfs: one live file system every mount reads and writes at once. block: a private copy per mount, shared by commits.')
     temporary: bool = Field(..., description='Deleted 10 minutes after its last heartbeat or live mount.')
     head_commit_id: str | None
     size_limit_bytes: int = Field(..., description='The filesystem size; the tier cap.')
@@ -584,7 +593,7 @@ class LegacyVolume(BaseModel):
     created_at: str | None
 
 
-class Type1(Enum):
+class Type2(Enum):
     file = 'file'
     dir = 'dir'
     symlink = 'symlink'
@@ -592,7 +601,7 @@ class Type1(Enum):
 
 
 class VolumeDiffSide(BaseModel):
-    type: Type1
+    type: Type2
     size: int
     mode: int = Field(..., description='Permission bits (mode & 07777).')
     mtime: int = Field(..., description='Unix milliseconds.')
@@ -609,14 +618,14 @@ class VolumeDiffChange(BaseModel):
     status: Status1
     path: str = Field(..., description='Path in `to` (in `from` for a delete).')
     old_path: str | None = Field(..., description='Path in `from`, for a rename.')
-    type: Type1
+    type: Type2
     before: VolumeDiffSide | None
     after: VolumeDiffSide | None
 
 
 class FileEntry(BaseModel):
     path: str = Field(..., description='Absolute path within the volume.')
-    type: Type1
+    type: Type2
     size: int
     mtime: int = Field(..., description='Unix milliseconds.')
 
@@ -876,7 +885,7 @@ class VolumeDetail(Volume):
     transfer: VolumeTransfer
 
 
-class Type4(Enum):
+class Type5(Enum):
     """
     null: nothing at the path (a sub_path mount of it starts empty).
     """
@@ -900,7 +909,7 @@ class VolumeFolderUsage(BaseModel):
     """
     path: str
     commit_id: str
-    type: Type4 | None = Field(..., description='null: nothing at the path (a sub_path mount of it starts empty).')
+    type: Type5 | None = Field(..., description='null: nothing at the path (a sub_path mount of it starts empty).')
     bytes: int = Field(..., description='A lower bound when complete is false.')
     files: int
     dirs: int

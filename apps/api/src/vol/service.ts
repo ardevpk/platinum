@@ -31,6 +31,8 @@ const GIB = 1024 ** 3;
 
 // The mount state sets live with the mount state machine (volumeMountState.ts).
 import { BUSY_MOUNT_STATES, LIVE_MOUNT_STATES } from './volumeMountState';
+import { fsTypeOf, type FsType } from './sharedfs';
+import { PT_REGION } from '../cpRegion';
 export { BUSY_MOUNT_STATES, LIVE_MOUNT_STATES };
 
 // ── lookup ────────────────────────────────────────────────────────────────
@@ -70,7 +72,7 @@ const iso = (d: Date | string | null | undefined) => (d ? new Date(d).toISOStrin
 
 export function serializeVolume(v: VolumeRecord, liveMounts = 0) {
   return {
-    id: v.id, name: v.name, kind: 'volume', temporary: v.temporary, head_commit_id: v.headCommitId,
+    id: v.id, name: v.name, kind: 'volume', type: fsTypeOf(v), temporary: v.temporary, head_commit_id: v.headCommitId,
     size_limit_bytes: Number(v.maxBytes ?? v.sizeGb * GIB), logical_bytes: Number(v.logicalBytes),
     unique_bytes: Number(v.uniqueBytes), file_count: Number(v.fileCount), region: publicRegionForDatacenter(v.region) ?? v.region,
     sync_mode: (v.syncMode ?? 'git') as SyncMode,
@@ -259,6 +261,8 @@ export function parseSyncMode(v: unknown): SyncMode | null {
 
 export async function createVolume(orgId: string, opts: {
   name?: string | null; temporary?: boolean; author: Author; syncMode?: SyncMode;
+  /** The volume's type (vol/sharedfs.ts); absent = block. Fixed for the volume's life. */
+  fsType?: FsType;
   /** Created to take over a legacy volume's data: its billing ends the instant this one's starts (see handoffLegacyBilling). */
   legacyHandoff?: LegacyHandoff;
 }): Promise<VolumeRecord> {
@@ -267,6 +271,7 @@ export async function createVolume(orgId: string, opts: {
   const name = temporary ? tempVolumeName() : opts.name;
   const nameProblem = temporary ? null : volumeNameProblem(name);
   if (nameProblem) throw new VolConflict(400, 'bad_request', nameProblem);
+  if (opts.fsType === 'sharedfs') return createSharedfsVolume(orgId, name!, temporary, opts.author, t0);
   const s3 = requireS3();
   // The empty-image receipt belongs to the host's object store, but the CP
   // performs the copy. Both must name the SAME store and namespace; accepting
@@ -325,6 +330,41 @@ export async function createVolume(orgId: string, opts: {
   if (init) void writeCommitJson(init);
   void publishVolume(row);
   return row;
+}
+
+/**
+ * A shared volume (vol/sharedfs.ts): only the row. Its namespace lives in the
+ * metadata service, which makes it on the first mount; there is no image,
+ * no commit and no gateway.
+ *
+ * TODO(sharedfs): the file API, commits, tags, forks, sync and metering are
+ * block-volume paths; each refuses or skips a sharedfs volume until it has a
+ * shared-volume counterpart (deletion must also wipe the metadata service's
+ * keys and the volume's chunks).
+ */
+async function createSharedfsVolume(orgId: string, name: string, temporary: boolean, author: Author, t0: number): Promise<VolumeRecord> {
+  await assertCountQuota(db, orgId, { lock: false });
+  if (!temporary) await assertNameFree(orgId, name);
+  const id = newVolumeId();
+  const sizeGiB = volLimits(orgId).volMaxGiB;
+  try {
+    const row = await db.transaction(async (tx: Tx) => {
+      await assertCountQuota(tx, orgId);
+      const now = new Date();
+      const [v] = await tx.insert(volumes).values({
+        id, orgId, name, type: 'vol', driver: 'vold', kind: 'volume', fsType: 'sharedfs', state: 'available',
+        sizeGb: sizeGiB, maxBytes: sizeGiB * GIB, backingType: 'local_nvme', mountPath: null, syncMode: 'drive',
+        region: PT_REGION || null, temporary, tempHeartbeatAt: temporary ? now : null,
+        createdBy: author.userId ?? null, updatedAt: now, createMs: Date.now() - t0,
+      }).returning();
+      return v as VolumeRecord;
+    });
+    void publishVolume(row);
+    return row;
+  } catch (e) {
+    if (uniqueViolation(e)) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name });
+    throw e;
+  }
 }
 
 /** 409 volume_exists when a live volume of the org already has this name (case-insensitive, as the unique index). */

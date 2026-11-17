@@ -31,6 +31,7 @@ import { newsToMount, shownJoins, shownSeq } from './staleSql';
 import { enforceShareFallback, parseShare, parseShareFallback, platformOffShareColumns, requestedShare, type ShareColumns, type ShareFallback, type ShareMode } from './nodeShare';
 import { classifyMountFailure, DERIVE_RETRY_S, holdBackoffMs, withHoldCode, type HoldDecision } from './mountHolds';
 import { nodeBootEntry, nodeShareColumns, releaseReplicasOf, type VolShareMount } from './nodeReplicas';
+import { admitSharedfsWriter, hostSharedfsV, isSharedfs, sharedfsBootEntry, sharedfsSpecProblem, SHAREDFS_SHARE_COLUMNS, type VolSharedfsMount } from './sharedfs';
 import { heldUnsavedWrites, recordHostLostWrites, type LostMountRow } from './hostLostWrites';
 
 type Tx = any;
@@ -225,7 +226,16 @@ export type PreparedMount = {
   behindHead?: boolean;
   /** The caller marked it required: false (MountSpec.required): its row and its boot entry say so. */
   optional?: boolean;
+  /**
+   * A shared volume's mount (vol/sharedfs.ts): no commit, no image, no
+   * device. `commit` is SHAREDFS_NO_COMMIT and the row gets no commit ids;
+   * the host serves it from its client's mount over node share.
+   */
+  sharedfs?: true;
 };
+
+/** The commit a shared volume's PreparedMount carries: none (its row stores null). */
+export const SHAREDFS_NO_COMMIT: CommitRef = Object.freeze({ commitId: '', imageSha: '', indexSha: '', sizeBytes: 0 });
 
 /**
  * An optional mount that could not be prepared: the row the control plane
@@ -850,6 +860,14 @@ export async function prepareOne(
   if (!vol) {
     await throwIfElsewhere(orgId, s.volume);
     throw new VolConflict(404, 'volume_not_found', `volume ${s.volume} not found`, { volume: s.volume });
+  }
+  if (isSharedfs(vol)) {
+    // A shared volume is mounted live: no head, no image, no derivation.
+    // The subdir is the attachment's subdir on the host's client mount.
+    const problem = sharedfsSpecProblem({ ...s, share: s.share ?? null });
+    if (problem) throw new VolConflict(400, 'bad_request', problem, { volume: s.volume, mount_path: s.mountPath });
+    mark('pm_sharedfs');
+    return { vol, mountPath: s.mountPath, readOnly: s.readOnly, subPath: s.subdir, commit: SHAREDFS_NO_COMMIT, baseCommitId: '', sharedfs: true };
   }
   if (s.ref) {
     await assertMountableBeside(vol, false);
@@ -1626,7 +1644,7 @@ export function hostMeetsVol(host: { volV?: number | null; volConfigFingerprint?
 export function freshMountRow(p: PreparedMount, sandboxId: string, orgId: string, hostId: string, share: Partial<ShareColumns> = {}) {
   return {
     id: newMountId(), volumeId: p.vol.id, orgId, sandboxId, hostId, mountPath: p.mountPath, subPath: p.subPath,
-    readOnly: p.readOnly, generation: 1, baseCommitId: p.baseCommitId, mountedCommitId: p.commit.commitId, state: 'pending',
+    readOnly: p.readOnly, generation: 1, baseCommitId: p.sharedfs ? null : p.baseCommitId, mountedCommitId: p.sharedfs ? null : p.commit.commitId, state: 'pending',
     pinnedCommitId: p.pinnedCommitId ?? null, exclusive: p.exclusive === true,
     ...(p.optional ? { required: false } : {}), ...share,
   };
@@ -1648,6 +1666,13 @@ export async function insertMountRows(
   for (const p of prepared) {
     const shareCtx = { hostId, templateId, vol: p.vol, mountPath: p.mountPath, fallback: p.shareFallback };
     let share: Partial<ShareColumns> = {};
+    if (p.sharedfs) {
+      // Served from the host's shared-volume client over node share; the
+      // writer cap is taken here, in the create's transaction (vol/sharedfs.ts).
+      await admitSharedfsWriter(tx, p.vol.id, p.readOnly);
+      values.push(freshMountRow(p, sandboxId, orgId, hostId, { ...SHAREDFS_SHARE_COLUMNS }));
+      continue;
+    }
     if (p.share && p.optional) {
       // share_fallback "refuse" can refuse an optional node request here.
       // Held, not thrown: in a savepoint, so nothing it wrote stays. While
@@ -2123,7 +2148,7 @@ export function volMountPayload(row: MountRow, commit: CommitRef, hostVolV = 0, 
 }
 
 /** A mounted volume's sync mode and format (for the payload) and its head (for a re-point). */
-type MountVolume = { fork: boolean; syncMode: string; volFormat: number | null; durability?: string; headCommitId: string | null; head: CommitRecord | null };
+type MountVolume = { fork: boolean; syncMode: string; volFormat: number | null; durability?: string; headCommitId: string | null; head: CommitRecord | null; fsType?: string };
 
 /** A row a statement sent as JSON (to_jsonb), mapped the way drizzle maps a select of `table`. */
 function rowFromJson<T>(table: Parameters<typeof getTableColumns>[0], j: Record<string, unknown>): T {
@@ -2170,7 +2195,7 @@ export async function bootReads(ex: Tx, sandboxId: string, hostId: string, withS
       (SELECT COALESCE(json_agg(to_jsonb(m) ORDER BY m.created_at, m.mount_path, m.id), '[]'::json)
          FROM (SELECT * FROM ${volumeMounts} lk WHERE lk.sandbox_id = ${sandboxId} AND lk.unmounted_at IS NULL ${readOnly ? sql`` : sql`FOR UPDATE`}) m) AS mounts,
       (SELECT h.vol_v FROM ${hosts} h WHERE h.id = ${hostId}) AS vol_v,
-      (SELECT COALESCE(json_agg(json_build_object('id', v.id, 'sync_mode', v.sync_mode, 'vol_format', v.vol_format, 'forked', v.forked_from_volume_id IS NOT NULL, 'durability', v.durability,
+      (SELECT COALESCE(json_agg(json_build_object('id', v.id, 'sync_mode', v.sync_mode, 'vol_format', v.vol_format, 'forked', v.forked_from_volume_id IS NOT NULL, 'durability', v.durability, 'fs_type', v.fs_type,
                                                   'head_commit_id', v.head_commit_id, 'head', CASE WHEN c.id IS NULL THEN NULL ELSE to_jsonb(c) END)), '[]'::json)
          FROM ${volumes} v LEFT JOIN ${volumeCommits} c ON c.id = v.head_commit_id
         WHERE v.id IN (SELECT lm.volume_id FROM ${volumeMounts} lm WHERE lm.sandbox_id = ${sandboxId} AND lm.unmounted_at IS NULL)) AS vols,
@@ -2183,14 +2208,14 @@ export async function bootReads(ex: Tx, sandboxId: string, hostId: string, withS
         'hasVolMounts', EXISTS (SELECT 1 FROM ${volumeMounts} m WHERE m.sandbox_id = s.id AND m.unmounted_at IS NULL))
         FROM ${sandboxes} s WHERE s.id = ${sandboxId}) AS start_replay` : sql``}
   `) as Array<Record<string, unknown>>;
-  const vols = json<Array<{ id: string; sync_mode: string; vol_format: number | null; forked?: boolean; durability?: string; head_commit_id: string | null; head: Record<string, unknown> | null }>>(r?.vols ?? []);
+  const vols = json<Array<{ id: string; sync_mode: string; vol_format: number | null; forked?: boolean; durability?: string; fs_type?: string; head_commit_id: string | null; head: Record<string, unknown> | null }>>(r?.vols ?? []);
   return {
     ...(readOnly ? { heldSnapshot: JSON.stringify(json<unknown[]>(r?.mounts ?? [])) } : {}),
     ...(withStartReplay ? { startReplay: r?.start_replay ? json<NonNullable<Awaited<ReturnType<typeof bootReads>>['startReplay']>>(r.start_replay) : undefined } : {}),
     rows: json<Array<Record<string, unknown>>>(r?.mounts ?? []).map((m) => rowFromJson<MountRow>(volumeMounts, m)),
     volV: Number(r?.vol_v ?? 0),
     modes: new Map(vols.map((v) => [v.id, {
-      fork: v.forked === true, syncMode: v.sync_mode, volFormat: v.vol_format, durability: v.durability ?? 'async', headCommitId: v.head_commit_id,
+      fork: v.forked === true, syncMode: v.sync_mode, volFormat: v.vol_format, durability: v.durability ?? 'async', headCommitId: v.head_commit_id, fsType: v.fs_type ?? 'block',
       head: v.head ? rowFromJson<CommitRecord>(volumeCommits, v.head) : null,
     }])),
     sbx: r?.sbx ? json<{ disk_gb: number; org_id: string }>(r.sbx) : undefined,
@@ -2282,7 +2307,7 @@ export const VOL_V_RESTORE_MOUNTS = 4;
  * A create's rows were written moments ago in the same transaction and are
  * passed through untouched.
  */
-export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: string, op: string, boot: boolean, createSnapshot?: CreateBootSnapshot, startContext?: MountedStartContext, deferHeldStart?: (plan: HeldStartRepoints) => void): Promise<{ volMounts: Array<VolMount | VolShareMount> | null; hasRw: boolean }> {
+export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: string, op: string, boot: boolean, createSnapshot?: CreateBootSnapshot, startContext?: MountedStartContext, deferHeldStart?: (plan: HeldStartRepoints) => void): Promise<{ volMounts: Array<VolMount | VolShareMount | VolSharedfsMount> | null; hasRw: boolean }> {
   if (!boot) {
     // One narrow read: the overwhelming majority of sandboxes have no
     // mounts, and for them this is the only query (an index probe).
@@ -2338,7 +2363,9 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     const { flushVolumeMeta } = await import('./meta');
     for (const v of new Set(rows.map((r) => r.volumeId))) await flushVolumeMeta(v);
   }
-  const out: Array<VolMount | VolShareMount> = [];
+  const out: Array<VolMount | VolShareMount | VolSharedfsMount> = [];
+  let hostMd: Promise<{ metadata?: unknown } | null> | null = null;
+  const hostMetadata = (q: Tx, id: string) => (hostMd ??= q.execute(sql`SELECT metadata FROM ${hosts} WHERE id = ${id}`).then((rs: Array<{ metadata?: unknown }>) => rs[0] ?? null));
   // The root disk, then unflushed generations (their writes exist only on
   // this host's overlay), then private rows, then node rows: a node row that
   // falls back to private takes a disk only while one is left.
@@ -2382,6 +2409,15 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     // A detach in flight owns the row (its completion ends it): re-pointed
     // here, the detach was undone and the volume booted again.
     if (row.state === 'unmounting') continue;
+    if (row.shareEffective === 'node' && vinfo?.fsType === 'sharedfs') {
+      // A shared volume: always a share, from this host's client mount.
+      if (hostSharedfsV(await hostMetadata(ex, hostId)) < 1) {
+        if (row.required === false) continue; // optional: the boot goes on without it
+        throw new VolConflict(503, 'sharedfs_unavailable', `host ${hostId} does not run the shared-volume client`, { volume: row.volumeId, retry_after: 5 });
+      }
+      out.push(sharedfsBootEntry(row));
+      continue;
+    }
     if (row.shareEffective === 'node') {
       // A node attachment has no device to re-point: on its replica's host
       // it is listed as a share (vol/nodeReplicas.ts); anywhere else it runs
@@ -2710,7 +2746,7 @@ export function mountDurability(m: Pick<MountRow, 'mountPath' | 'readOnly' | 'su
  * changes is written: a mount of an `async` volume, which never ran `peer`,
  * costs no statement.
  */
-export async function recordOpenedDurability(ex: Tx, sent: Array<VolMount | VolShareMount>, rows: ReadonlyArray<Pick<MountRow, 'id' | 'openedDurability'>>): Promise<void> {
+export async function recordOpenedDurability(ex: Tx, sent: Array<VolMount | VolShareMount | VolSharedfsMount>, rows: ReadonlyArray<Pick<MountRow, 'id' | 'openedDurability'>>): Promise<void> {
   const had = new Map(rows.map((r) => [r.id, r.openedDurability ?? null]));
   const changed: Array<{ id: string; generation: number; level: string | null }> = [];
   for (const vm of sent) {

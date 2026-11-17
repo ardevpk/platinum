@@ -588,6 +588,7 @@ export const COMPONENTS: Record<string, JSON> = {
       id: { type: 'string', description: 'vol_<ulid>' },
       name: { type: 'string' },
       kind: { type: 'string', enum: ['volume'] },
+      type: { type: 'string', enum: ['sharedfs', 'block'], description: 'How the volume is mounted, fixed at create. sharedfs: one live file system every mount reads and writes at once. block: a private copy per mount, shared by commits.' },
       temporary: { type: 'boolean', description: 'Deleted 10 minutes after its last heartbeat or live mount.' },
       head_commit_id: { type: ['string', 'null'] },
       size_limit_bytes: { type: 'integer', description: 'The filesystem size; the tier cap.' },
@@ -1147,7 +1148,10 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/volumes': {
     type: 'object',
     description: 'Either a name or {"temporary": true}.',
-    properties: { name: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' }, temporary: { type: 'boolean' } },
+    properties: {
+      name: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' }, temporary: { type: 'boolean' },
+      type: { type: 'string', enum: ['sharedfs', 'block'], description: 'The volume type, fixed at create. Default sharedfs where shared volumes are served; block when sync_mode is given.' },
+    },
   },
   'PUT /v1/volumes/{v}': { type: 'object', properties: {} },
   'PATCH /v1/volumes/{v}': { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },

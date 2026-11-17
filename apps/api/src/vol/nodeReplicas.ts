@@ -379,7 +379,8 @@ async function convertDetachedToPrivate(mountId: string): Promise<void> {
   const [before] = await db.select({ replicaId: volumeMounts.replicaId }).from(volumeMounts).where(eq(volumeMounts.id, mountId)).limit(1);
   const conv = await db.update(volumeMounts).set({
     shareEffective: 'private', shareFallbackReason: 'draining', replicaId: null, state: 'parked', commandId: null, updatedAt: new Date(),
-  }).where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt), eq(volumeMounts.shareEffective, 'node')))
+  }).where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt), eq(volumeMounts.shareEffective, 'node'),
+    sql`NOT EXISTS (SELECT 1 FROM volumes sv WHERE sv.id = ${volumeMounts.volumeId} AND sv.fs_type = 'sharedfs')`))
     .returning({ id: volumeMounts.id });
   if (!conv.length) return;
   notifyVol(mountKey(mountId));
@@ -448,6 +449,9 @@ export async function reconcileNodeShareDrain(opts: { force?: boolean; volumeId?
   const rows = await db.select({ m: volumeMounts, sState: sandboxes.state, sHost: sandboxes.hostId, sDeleted: sandboxes.deletedAt })
     .from(volumeMounts).leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
     .where(and(eq(volumeMounts.shareEffective, 'node'), isNull(volumeMounts.unmountedAt),
+      // A shared volume's attachment (vol/sharedfs.ts) has no replica and no
+      // private form: draining node share never converts it.
+      sql`NOT EXISTS (SELECT 1 FROM volumes sv WHERE sv.id = ${volumeMounts.volumeId} AND sv.fs_type = 'sharedfs')`,
       opts.volumeId ? eq(volumeMounts.volumeId, opts.volumeId) : sql`true`))
     .limit(DRAIN_BATCH);
   const woken = new Set<string>();

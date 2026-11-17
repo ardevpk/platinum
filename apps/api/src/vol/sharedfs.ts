@@ -1,0 +1,149 @@
+// Shared volumes (volumes.fs_type 'sharedfs'): the control plane side.
+//
+// A volume is one of two types, chosen at create and fixed for its life:
+//
+//   block     the ext4 volume (vold): every volume made before shared
+//             volumes, a private device per mount or a node replica.
+//   sharedfs  the shared file system (hosts/sharedfs): metadata in the
+//             metadata service (`sharedfs metad`, next to the control plane,
+//             tables in the "sharedfs" schema of this database), file bytes
+//             as chunks in the volume bucket. Every host runs one client per
+//             volume it serves, mounted on the host, and each sandbox's
+//             attachment is served from that mount through the node-share
+//             path (nodefs over vsock), so nothing new runs in the guest.
+//
+// The mount spec does not change: {"/mnt/data": {volume: "vol_…"}}. The
+// volume's type picks the mechanism. A sharedfs mount is a volume_mounts row
+// with share_effective 'node' and no replica: no commit, no device, no
+// image. Its boot entry is a node-share entry with kind 'sharedfs'
+// (sharedfsBootEntry), and the host agent mounts the volume's client before
+// it grants the share.
+//
+// Admission: at most vol.sharedfs_writers_per_volume (100) read/write mounts
+// of one volume are live at once, counted here across the fleet under an
+// advisory lock of the volume. Past it a mount is refused at once with 409
+// sharedfs_writers_full, never queued into a timeout.
+
+import { sql } from 'drizzle-orm';
+import { cfgNumber, K } from '../config';
+import { VolConflict } from './commits';
+
+type Tx = any;
+
+export const FS_TYPES = ['sharedfs', 'block'] as const;
+export type FsType = (typeof FS_TYPES)[number];
+
+/** The API's name for a stored fs_type (null / unknown reads as block). */
+export function fsTypeOf(v: { fsType?: string | null } | null | undefined): FsType {
+  return v?.fsType === 'sharedfs' ? 'sharedfs' : 'block';
+}
+
+export function isSharedfs(v: { fsType?: string | null } | null | undefined): boolean {
+  return fsTypeOf(v) === 'sharedfs';
+}
+
+/**
+ * The type a create asks for. Absent: sharedfs, unless the request relies on
+ * a field only block volumes have (sync_mode), or no host can serve a
+ * shared volume yet (`sharedfsServed` false): then block, so a caller that
+ * never names a type keeps getting a volume it can mount.
+ *
+ * TODO(sharedfs): making sharedfs the default is a decision to confirm before
+ * this ships; until then the fallback above keeps existing callers on block
+ * wherever shared volumes are not deployed.
+ */
+export function parseFsType(body: Record<string, unknown> | null | undefined, sharedfsServed: boolean): FsType | { problem: string } {
+  const v = body?.type;
+  if (v === undefined || v === null || v === '') {
+    if (body?.sync_mode !== undefined && body?.sync_mode !== null && body?.sync_mode !== '') return 'block';
+    return sharedfsServed ? 'sharedfs' : 'block';
+  }
+  if (v === 'sharedfs' || v === 'block') {
+    if (v === 'sharedfs' && body?.sync_mode !== undefined && body?.sync_mode !== null && body?.sync_mode !== '') {
+      return { problem: 'sync_mode applies to block volumes only; a sharedfs volume is always shared live' };
+    }
+    return v;
+  }
+  return { problem: 'type must be "sharedfs" or "block"' };
+}
+
+/** Host heartbeat metadata: the host runs the shared-volume client (sharedfsV >= 1). */
+export function hostSharedfsV(host: { metadata?: unknown } | null | undefined): number {
+  const v = Number((host?.metadata as Record<string, unknown> | null | undefined)?.sharedfsV ?? 0);
+  return Number.isFinite(v) ? v : 0;
+}
+
+/** Any live host can serve shared volumes (heartbeat within the last 2 minutes). */
+export async function sharedfsServed(ex: Tx): Promise<boolean> {
+  const rows = await ex.execute(sql`
+    SELECT 1 AS ok FROM hosts
+     WHERE (metadata->>'sharedfsV') ~ '^[0-9]+$' AND (metadata->>'sharedfsV')::int >= 1
+       AND last_heartbeat > now() - interval '2 minutes'
+     LIMIT 1
+  `) as Array<{ ok?: number }>;
+  return rows.length > 0;
+}
+
+/** What a mount spec may not ask of a shared volume. null = fine. */
+export function sharedfsSpecProblem(s: { mountPath: string; ref?: unknown; exclusive?: boolean; share?: string | null; deleteWithSandbox?: boolean }): string | null {
+  if (s.mountPath === '/') return 'a sharedfs volume cannot be a root disk; use a block volume';
+  if (s.exclusive) return 'exclusive applies to block volumes only';
+  if (s.deleteWithSandbox) return 'delete_with_sandbox applies to block volumes only';
+  if (s.ref) return 'a sharedfs volume has no commits to open at; mount it live';
+  if (s.share === 'private') return 'share "private" applies to block volumes only; a sharedfs volume is always shared';
+  return null;
+}
+
+/**
+ * Admit one more read/write mount of a shared volume, or refuse it at once.
+ * Runs in the caller's transaction: the advisory lock of the volume
+ * serializes concurrent admissions until that transaction ends, so two
+ * creates cannot both take the last slot. Read-only mounts are not counted
+ * and always admitted. `exclude` leaves out mount rows being replaced.
+ */
+export async function admitSharedfsWriter(tx: Tx, volumeId: string, readOnly: boolean, exclude: string[] = []): Promise<void> {
+  if (readOnly) return;
+  const cap = sharedfsWriterCap();
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'sharedfs:' + volumeId}))`);
+  const ex = exclude.length ? sql`AND id NOT IN (${sql.join(exclude.map((id) => sql`${id}`), sql`, `)})` : sql``;
+  const rows = await tx.execute(sql`
+    SELECT count(*)::int AS n FROM volume_mounts
+     WHERE volume_id = ${volumeId} AND unmounted_at IS NULL AND read_only = false
+       AND state IN ('pending', 'mounted', 'pulling', 'unmounting', 'parked') ${ex}
+  `) as Array<{ n: number }>;
+  const n = Number(rows[0]?.n ?? 0);
+  if (n >= cap) {
+    throw new VolConflict(409, 'sharedfs_writers_full', `volume ${volumeId} already has ${n} read/write mounts (the most a shared volume takes at once is ${cap}); mount it read-only or retry after one ends`, { volume: volumeId, writers: n, cap });
+  }
+}
+
+export function sharedfsWriterCap(): number {
+  const n = cfgNumber(K.VOL_SHAREDFS_WRITERS);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 100;
+}
+
+/** A shared-volume attachment as a boot op lists it in volMounts. */
+export type VolSharedfsMount = {
+  share: 'node'; kind: 'sharedfs'; mountId: string; attachmentId: string; volumeId: string; orgId: string;
+  mountPath: string; subPath: string; readOnly: boolean; generation: number; optional?: boolean;
+};
+
+export function sharedfsBootEntry(row: { id: string; volumeId: string; orgId: string; mountPath: string; subPath: string; readOnly: boolean; generation: number; required?: boolean | null }): VolSharedfsMount {
+  return {
+    share: 'node', kind: 'sharedfs', mountId: row.id, attachmentId: row.id, volumeId: row.volumeId, orgId: row.orgId,
+    mountPath: row.mountPath, subPath: row.subPath, readOnly: row.readOnly, generation: row.generation,
+    ...(row.required === false ? { optional: true } : {}),
+  };
+}
+
+/** volume.share.attach's payload for a shared-volume attachment row. */
+export function sharedfsAttachPayload(row: { id: string; sandboxId: string; volumeId: string; mountPath: string; subPath: string; readOnly: boolean; required?: boolean | null }): Record<string, unknown> {
+  return {
+    sandboxId: row.sandboxId, attachmentId: row.id, kind: 'sharedfs', volumeId: row.volumeId,
+    mountPath: row.mountPath, subPath: row.subPath, readOnly: row.readOnly,
+    ...(row.required === false ? { optional: true } : {}),
+  };
+}
+
+/** The share columns of a shared-volume mount row: served over node share, no replica. */
+export const SHAREDFS_SHARE_COLUMNS = { shareRequested: 'node', shareEffective: 'node', replicaId: null, shareFallbackReason: null } as const;
