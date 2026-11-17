@@ -912,3 +912,38 @@ class LaneRollHostsAtOnce(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertNotIn("PASS roll", r.stdout)
         self.assertIn("host roll failed on 10.0.0.2: deploy-hosts.sh failed on 10.0.0.2", status)
+
+
+class FullSuiteOrgB(unittest.TestCase):
+    """2026-11-17: #3315's heavy check volume.deep.node_share_publish_commits_each_replica_once fails, by design,
+    when node sharing is off; it passed as #3315's named check (org B) and failed every other PR's heavy tier."""
+
+    def test_the_full_suite_runs_org_feature_checks_as_org_b(self):
+        script = prd.steps_script("/g", [], "/out", full="/full")
+        lines = script.splitlines()
+        exc = next(l for l in lines if l.startswith('EXC=""'))
+        self.assertIn('--exclude ' + ",".join(prd.FEATURE_ORG_CHECKS), exc)
+        main_heavy = next(l for l in lines if "--cost heavy" in l and "--target lane " in l)
+        main_destr = next(l for l in lines if "--cost destructive" in l and "--target lane " in l)
+        self.assertIn("$EXC", main_heavy); self.assertIn("$EXC", main_destr)
+        orgb = [l for l in lines if "--target lane-ns" in l]
+        self.assertEqual(len(orgb), 2)
+        self.assertTrue(all("--match " + ",".join(prd.FEATURE_ORG_CHECKS) in l and 'if [ -n "$EXC" ]' in l for l in orgb))
+        self.assertTrue(any("--cost heavy" in l for l in orgb) and any("--cost destructive" in l for l in orgb))
+
+    def test_exc_is_set_only_with_a_lane_ns_target_and_a_giga_that_matches(self):
+        import subprocess, tempfile
+        exc = next(l for l in prd.steps_script("/g", [], "/out", full="/full").splitlines() if l.startswith('EXC=""'))
+        with tempfile.TemporaryDirectory() as d:
+            run = lambda: subprocess.run(["bash", "-c", f"cd {d}\n{exc}\necho \"[$EXC]\""], capture_output=True, text=True).stdout.strip().splitlines()[-1]
+            open(os.path.join(d, "giga.py"), "w").write("import sys\nprint('--match' if '--help' in sys.argv else '')\n")
+            open(os.path.join(d, "targets.json"), "w").write('{"lane": {}}')
+            self.assertEqual(run(), "[]")                                   # no org B: everything runs as before
+            open(os.path.join(d, "targets.json"), "w").write('{"lane": {}, "lane-ns": {}}')
+            self.assertEqual(run(), "[--exclude " + ",".join(prd.FEATURE_ORG_CHECKS) + "]")
+
+    def test_the_gate_routes_the_same_checks(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "preprod-gate.sh")).read()
+        orgb = next(l for l in src.splitlines() if l.strip().startswith("ORGB="))
+        self.assertEqual(orgb.split("=", 1)[1].strip().strip('"'), ",".join(prd.FEATURE_ORG_CHECKS))
+        self.assertIn("\\$EXC", next(l for l in src.splitlines() if "--cost heavy --parallel $GATE_HEAVY_PARALLEL" in l))

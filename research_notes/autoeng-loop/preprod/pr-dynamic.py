@@ -579,11 +579,22 @@ def steps_script(gdir, checks, outdir, perf=None, full=None, guard=None, relevan
         # Longest first, by the reference run's wall times (giga #3326): the heavy tier's floor at 4-wide is ~10 min,
         # registry order took ~11.7. Only when main's giga knows the flag and the worker left the file.
         ref = f"{outdir}/ref-full.jsonl"
+        # The full suite's checks that need an org feature prod orgs have off run as lane org B too, like the light
+        # proof (lane-roll.sh ORGB) and named checks (feature_org_check). 2026-11-17: #3315 brought a heavy check
+        # that fails, by design, when node sharing is off (volume.deep.node_share_publish_commits_each_replica_once,
+        # "the lane's org needs node sharing on"); it passed as #3315's named check (org B) and then failed every
+        # other PR's heavy tier, which ran it as the main org (#3500, #3364).
+        orgb = ",".join(FEATURE_ORG_CHECKS)
+        gb = (f"python3 -I giga.py run --target lane-ns --only correctness --match {orgb} --out {outdir}/giga-full.jsonl "
+              f"--label pr-full-orgb")
         lines += [f"cd {shlex.quote(full)}",
                   f'LF=""; if [ -s {ref} ] && grep -q -- "--longest-first" giga.py; then LF="--longest-first {ref}"; fi',
-                  f"echo \"[$(date -u +%T)] giga correctness: heavy (parallel {HEAVY_PARALLEL}${{LF:+, longest first}}), then destructive (serial)\"",
-                  f"{g} --cost heavy --parallel {HEAVY_PARALLEL} --max-sandboxes 300 $LF >> {outdir}/full.log 2>&1 || true",
-                  f"{g} --cost destructive --parallel 1 --max-sandboxes 60 >> {outdir}/full.log 2>&1 || true",
+                  f'EXC=""; if grep -q \'"lane-ns"\' targets.json 2>/dev/null && python3 -I giga.py run --help 2>/dev/null | grep -q -- "--match"; then EXC="--exclude {orgb}"; fi',
+                  f"echo \"[$(date -u +%T)] giga correctness: heavy (parallel {HEAVY_PARALLEL}${{LF:+, longest first}}), then destructive (serial)${{EXC:+; org-feature checks as lane org B}}\"",
+                  f"{g} --cost heavy --parallel {HEAVY_PARALLEL} --max-sandboxes 300 $LF $EXC >> {outdir}/full.log 2>&1 || true",
+                  f'if [ -n "$EXC" ]; then {gb} --cost heavy --parallel 1 --max-sandboxes 60 >> {outdir}/full.log 2>&1 || true; fi',
+                  f"{g} --cost destructive --parallel 1 --max-sandboxes 60 $EXC >> {outdir}/full.log 2>&1 || true",
+                  f'if [ -n "$EXC" ]; then {gb} --cost destructive --parallel 1 --max-sandboxes 60 >> {outdir}/full.log 2>&1 || true; fi',
                   f"grep -E '^(FAIL|ERROR) ' {outdir}/full.log | cut -c1-200"]
     if relevant and gdir:
         # The checks in the categories this PR's diff touches, light and heavy (never destructive), from the PR's
