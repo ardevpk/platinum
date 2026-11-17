@@ -2411,6 +2411,8 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     if (row.state === 'unmounting') continue;
     if (row.shareEffective === 'node' && vinfo?.fsType === 'sharedfs') {
       // A shared volume: always a share, from this host's client mount.
+      // TODO(sharedfs): the scheduler does not yet prefer hosts that report
+      // sharedfsV; a sandbox placed on one that does not is refused here.
       if (hostSharedfsV(await hostMetadata(ex, hostId)) < 1) {
         if (row.required === false) continue; // optional: the boot goes on without it
         throw new VolConflict(503, 'sharedfs_unavailable', `host ${hostId} does not run the shared-volume client`, { volume: row.volumeId, retry_after: 5 });

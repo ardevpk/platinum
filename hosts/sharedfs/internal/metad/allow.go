@@ -11,6 +11,10 @@ import (
 // DefaultAllow: loopback and private networks only (RFC 1918, CGNAT /
 // tailnet, IPv6 ULA). Hosts reach metad over the private network; it is
 // never exposed publicly.
+//
+// TODO(sharedfs): the allow list is the only access control: any allowed
+// host may open any volume. Hosts should present a credential the control
+// plane issues and metad should check each hello's volume against it.
 const DefaultAllow = "127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,fc00::/7"
 
 // ParseAllow parses a comma-separated CIDR (or bare IP) list. "" or "any" = allow all.

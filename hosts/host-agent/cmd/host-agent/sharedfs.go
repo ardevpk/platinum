@@ -22,6 +22,12 @@ package main
 // agent restart leaves it serving; the next agent finds it by its mount and
 // its pid file. It is stopped once no attachment on this host names its
 // volume (sharedfsReconcile), after the hub's sessions on its root end.
+//
+// TODO(sharedfs): changes made through another host's client reach this
+// host's client as events, but the hub hears only of changes made through
+// itself, so guests here see them at their next open (close-to-open, as
+// nodefs validates at every open) rather than at once. Feed the client's
+// remote-change events into vold's ShareChanged for the volume's root.
 
 import (
 	"bufio"
