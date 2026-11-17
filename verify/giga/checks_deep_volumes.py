@@ -1712,6 +1712,77 @@ def root_volume_goes_with_its_sandbox(ctx):
     ctx.metric("root_volume_reaped_s", round(time.time() - t0, 1))
 
 
+@check("volume.deep.node_share_publish_commits_each_replica_once", "volume", kind="correctness", cost="heavy", needs=("fleet",))
+def node_share_publish_commits_each_replica_once(ctx):
+    """POST /v1/volumes/:v/commit on a node-shared volume commits each host's replica once: three
+    sandboxes sharing it answer 200 with one entry per replica (replica_id, host_id; no entry per
+    sandbox, none repeats a host), and a file written before the commit reads back at its id.
+    Before, the publish sent one commit per sandbox, each failed mount_gone, and it answered 404.
+    The sandboxes run the default template: node sharing needs a guest whose template reports the
+    nodefs capability, and the run's fresh from-image template has none until a mount reports them (guest_lacks_nodefs)."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("nodecommit", sync_mode="drive")
+            _node_share_publish(ctx, v)
+        finally:
+            vols.cleanup()
+
+
+# A node-share create that lands where the volume's replica cannot serve it runs private
+# (share_fallback_reason replica_elsewhere, replica_host_full or draining): create has no host
+# pin, so such a sandbox is deleted and made again, NODE_PLACE_TRIES times at most.
+NODE_PLACE_TRIES = 4
+_NODE_PLACEMENT = ("replica_elsewhere", "replica_host_full", "draining")
+
+
+def _node_shared_sandbox(ctx, v):
+    """A sandbox whose /shared mount of v is node-shared. It never skips: a reason that is not
+    placement (flag_off: node sharing is off for the org) fails at once naming it, and placement
+    that never works fails with where each try landed."""
+    landed = []
+    for _ in range(NODE_PLACE_TRIES):
+        sid, _ = ctx.create(volumes={"/shared": {"volume": v, "share": "node", "share_fallback": "private"}})
+        m = mount_of(ctx, sid, "/shared")
+        if not m:
+            raise Fail(f"{sid} has no /shared mount")
+        if m.get("share_effective") == "node":
+            wait_mounted(ctx, sid, m["id"])
+            return sid
+        why = m.get("share_fallback_reason")
+        if why not in _NODE_PLACEMENT:
+            raise Fail(f"precondition missing on {ctx.t.name}: a node share of {v} runs {m.get('share_effective')!r} "
+                       f"(share_fallback_reason {why!r}); the lane's org needs node sharing on")
+        landed.append(f"{m.get('host_id') or '?'}:{why}")
+        ctx.delete(sid)
+    raise Fail(f"precondition missing on {ctx.t.name}: {NODE_PLACE_TRIES} node-share creates of {v} all ran private ({landed})")
+
+
+def _node_share_publish(ctx, v):
+    sids = [_node_shared_sandbox(ctx, v) for _ in range(3)]
+    stamp = uuid.uuid4().hex.encode()
+    ctx.exec(sids[0], f"printf %s {stamp.decode()} > /shared/publish.txt")
+    t0 = clock()
+    code, b, _ = ctx.req("POST", f"/v1/volumes/{v}/commit", {}, timeout=90)
+    ctx.time("node_share_publish", (clock() - t0) * 1000)
+    if code != 200 or not isinstance(b, dict) or not b.get("commit_id"):
+        raise Fail(f"publish of a node-shared volume -> {code}: {str(b)[:240]}")
+    commits = b.get("commits") or []
+    bad = []
+    if not commits:
+        bad.append(f"no commit for {len(sids)} sandboxes: {str(b)[:240]}")
+    if any(not c.get("replica_id") or not c.get("host_id") or c.get("mount_id") for c in commits):
+        bad.append(f"an entry is not a replica's: {str(commits)[:240]}")
+    hosts = [c.get("host_id") for c in commits]
+    if len(set(hosts)) != len(hosts):
+        bad.append(f"a host's replica was committed twice: {hosts}")
+    ctx.metric("node_share_publish_commits", len(commits))
+    got = get(ctx, v, "/publish.txt", at=b["commit_id"])
+    if got[0] != 200 or got[1] != stamp:
+        bad.append(f"the file written before the publish reads {got[0]} {got[1][:60]!r} at {b['commit_id']}")
+    raise_bad(bad)
+
+
 @check("volume.deep.head_move_syncs_every_mount", "volume", kind="correctness", cost="heavy", needs=("fleet",))
 def head_move_syncs_every_mount(ctx):
     """A drive volume mounted read/write in several sandboxes: a file written through the files API
