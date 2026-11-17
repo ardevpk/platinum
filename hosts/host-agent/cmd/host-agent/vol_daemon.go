@@ -1334,6 +1334,7 @@ func volBeatFields(body map[string]any) {
 		// figure, not the list of what the daemon holds.
 		body["volSaveAll"] = time.Since(time.Unix(0, volSaveAt.Load())) < volSaveFresh
 	}
+	sharedfsBeatFields(body)
 }
 
 // volDiskReserveBytes is data-disk space the volume daemon holds or may take

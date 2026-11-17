@@ -464,6 +464,7 @@ func volStartup(ctx context.Context) {
 	volGatewayInit()
 	defer volShareStartup()
 	startVolSupervisor(ctx)
+	startSharedfsSupervisor(ctx)
 	if volClient() == nil {
 		if volDaemonRecovering.Load() {
 			// The daemon is still waiting for a device to come back: its

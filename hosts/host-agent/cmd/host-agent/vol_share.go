@@ -64,12 +64,18 @@ type volShareAtt struct {
 	// Optional: a boot whose guest cannot mount it goes on without it
 	// (vold.VolMount.Optional).
 	Optional bool `json:"optional,omitempty"`
+	// Kind: "" = served from the volume's node replica (vold); "sharedfs" =
+	// a shared volume, served from this host's shared-volume client mount
+	// (sharedfs.go), with no replica.
+	Kind string `json:"kind,omitempty"`
 }
 
 func (a volShareAtt) valid() error {
 	switch {
-	case validateIdentifier("attachment_id", a.AttachmentID) != nil, a.ReplicaID == "", a.VolumeID == "":
-		return errors.New("attachmentId, replicaId and volumeId are required")
+	case a.Kind != "" && a.Kind != sharedfsKind:
+		return fmt.Errorf("unknown attachment kind %q", a.Kind)
+	case validateIdentifier("attachment_id", a.AttachmentID) != nil, a.Kind != sharedfsKind && a.ReplicaID == "", a.VolumeID == "":
+		return errors.New("attachmentId, replicaId (but for a sharedfs attachment) and volumeId are required")
 	case strings.ContainsAny(a.VolumeID, "/\\\x00") || a.VolumeID == "." || a.VolumeID == "..":
 		return errors.New("bad volumeId")
 	case !volGuestDataMount(a.MountPath):
@@ -104,6 +110,15 @@ func volShareSocket(sandboxID string) string {
 // volShareRoot is the host directory an attachment's replica is mounted at.
 func volShareRoot(volumeID string) string { return filepath.Join(volReplicaMntRoot(), volumeID, "mnt") }
 
+// volShareAttRoot is the host directory an attachment is served from: its
+// replica's mount, or a shared volume's client mount.
+func volShareAttRoot(a volShareAtt) string {
+	if a.Kind == sharedfsKind {
+		return sharedfsRoot(a.VolumeID)
+	}
+	return volShareRoot(a.VolumeID)
+}
+
 // volShareGrants is what the daemon may serve, from the registry: each
 // sandbox's socket gets exactly that sandbox's attachments.
 func volShareGrants() map[string][]vold.ShareGrant {
@@ -113,7 +128,7 @@ func volShareGrants() map[string][]vold.ShareGrant {
 	for sid, atts := range volShares {
 		gs := make([]vold.ShareGrant, 0, len(atts))
 		for _, a := range atts {
-			gs = append(gs, vold.ShareGrant{ID: a.AttachmentID, Root: volShareRoot(a.VolumeID), Subdir: a.SubPath, ReadOnly: a.ReadOnly})
+			gs = append(gs, vold.ShareGrant{ID: a.AttachmentID, Root: volShareAttRoot(a), Subdir: a.SubPath, ReadOnly: a.ReadOnly})
 		}
 		sort.Slice(gs, func(i, j int) bool { return gs[i].ID < gs[j].ID })
 		out[volShareSocket(sid)] = gs
@@ -178,6 +193,7 @@ func volSharesOf(sandboxID string) []volShareAtt {
 }
 
 func volShareSaveLocked() {
+	sharedfsKick() // a shared volume's client starts or stops with its attachments
 	b, err := json.Marshal(volShares)
 	if err != nil {
 		return
@@ -379,6 +395,8 @@ var (
 		return volGuestCall(ctx, sandboxID, r, timeout)
 	}
 	volShareReplicaReadyFn = volShareReplicaReady
+	// volShareSharedfsReadyFn waits for a shared volume's client mount.
+	volShareSharedfsReadyFn = sharedfsReady
 )
 
 // volShareReplicaReady waits until the replica is mounted on this host
@@ -415,7 +433,12 @@ var volShareReplicaWait = 90 * time.Second
 // volShareGuestMount mounts one attachment in the guest (idempotent there).
 func volShareGuestMount(ctx context.Context, sandboxID string, a volShareAtt) error {
 	rctx, cancel := context.WithTimeout(ctx, volShareReplicaWait)
-	err := volShareReplicaReadyFn(rctx, a.ReplicaID)
+	var err error
+	if a.Kind == sharedfsKind {
+		err = volShareSharedfsReadyFn(rctx, a.VolumeID)
+	} else {
+		err = volShareReplicaReadyFn(rctx, a.ReplicaID)
+	}
 	cancel()
 	if err != nil {
 		return err
@@ -660,6 +683,7 @@ func volShareMovedInImage(sandboxID, snapDir string) bool {
 func volShareStartup() {
 	volShareLoad()
 	volShareLoaded.Store(true)
+	sharedfsKick()
 	volShareResync()
 }
 
