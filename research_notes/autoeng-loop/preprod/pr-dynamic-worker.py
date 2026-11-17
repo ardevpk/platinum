@@ -1238,6 +1238,28 @@ def one_pass():
     return False
 
 
+# What a release must hold for this worker to run a head: the files it, the gate and lane-roll.sh start by path.
+# 2026-11-17 04:13 a release cut from this folder alone (17 of 220 files) went live, and every head of the next six
+# minutes died "worker error: FileNotFoundError" at ../lane-roll.sh: 19 PRs, the whole queue. A release missing
+# any of these is refused and this process keeps running the one it started from.
+RELEASE_FILES = (
+    "research_notes/autoeng-loop/lane-roll.sh",
+    "research_notes/autoeng-loop/ch_round.py",
+    "research_notes/autoeng-loop/preprod/pr-dynamic-worker.py",
+    "research_notes/autoeng-loop/preprod/pr-dynamic.py",
+    "research_notes/autoeng-loop/preprod/preprod-gate.sh",
+    "research_notes/autoeng-loop/preprod/report.py",
+    "research_notes/autoeng-loop/preprod/lane-perf.py",
+    "research_notes/autoeng-loop/preprod/known-failures.txt",
+)
+
+
+def release_missing(link=LINK):
+    """The RELEASE_FILES the release `link` names does not have."""
+    root = os.path.realpath(link)
+    return [f for f in RELEASE_FILES if not os.path.isfile(os.path.join(root, f))]
+
+
 def moved(started_from, link=LINK):
     """True when the deploy link (/opt/pr-dynamic-worker/current) now names another release than this process
     runs from. Checked only between passes, so a deploy never cuts a lane run short. A checkout that is not a
@@ -1252,6 +1274,7 @@ def main():
     if os.geteuid() != 0:
         sys.exit("pr-dynamic-worker runs as root (it drops to giga-pr for everything of a head)")
     started_from = os.path.realpath(LINK)
+    refused = None
     while True:
         try:
             worked = one_pass()
@@ -1260,7 +1283,11 @@ def main():
             worked = False
         if a.once:
             return
-        if moved(started_from):
+        if moved(started_from) and (missing := release_missing()):
+            if refused != os.path.realpath(LINK):
+                refused = os.path.realpath(LINK)
+                log(f"new release at {refused} refused, it lacks {', '.join(missing)}: still running {started_from}")
+        elif moved(started_from):
             log(f"new release at {os.path.realpath(LINK)}: re-exec between passes")
             os.execv(sys.executable, [sys.executable, "-I", os.path.join(LINK, "research_notes/autoeng-loop/preprod/pr-dynamic-worker.py")])
         time.sleep(5 if worked else 30)

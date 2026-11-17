@@ -1198,5 +1198,31 @@ class StageWebInputs(unittest.TestCase):
             self.assertFalse(os.path.exists(f"{root}.stage"))
 
 
+class ReleaseFilesTest(unittest.TestCase):
+    """2026-11-17 04:13: a release of the preprod folder alone went live and 19 heads died at ../lane-roll.sh."""
+
+    def test_a_release_cut_from_the_preprod_folder_alone_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            rel = os.path.join(d, "rel")
+            for f in w.RELEASE_FILES:
+                if "/preprod/" in f:
+                    os.makedirs(os.path.dirname(os.path.join(rel, f)), exist_ok=True)
+                    open(os.path.join(rel, f), "w").close()
+            link = os.path.join(d, "current")
+            os.symlink(rel, link)
+            missing = w.release_missing(link)
+            self.assertIn("research_notes/autoeng-loop/lane-roll.sh", missing)
+            self.assertIn("research_notes/autoeng-loop/ch_round.py", missing)
+            for f in w.RELEASE_FILES:
+                os.makedirs(os.path.dirname(os.path.join(rel, f)), exist_ok=True)
+                open(os.path.join(rel, f), "w").close()
+            self.assertEqual(w.release_missing(link), [])
+
+    def test_every_release_file_is_in_this_tree(self):
+        # The list names real files: a rename that leaves it stale would refuse every release after it.
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(w.__file__)))))
+        self.assertEqual(w.release_missing(root), [])
+
+
 if __name__ == "__main__":
     unittest.main()
