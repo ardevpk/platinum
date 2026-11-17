@@ -330,6 +330,10 @@ type Mount struct {
 	closeMu sync.Mutex
 	// reportMu serializes report.
 	reportMu sync.Mutex
+	// ext4: what the mount last told the control plane about the ext4
+	// features its image carries that the host does not handle
+	// (noteExt4Features).
+	ext4 ext4State
 	// fenced: the control plane refused this generation's commits for good
 	// (a root disk started elsewhere). It commits nothing more.
 	fenced atomic.Bool
@@ -1323,6 +1327,9 @@ func (m *Mount) mergeDown(e *epoch, newBase *ImageMap) {
 	}
 	m.st.Epochs = recs
 	m.stMu.Unlock()
+	if newBase != cur.base {
+		m.noteExt4Features(e) // landed (a fold or a noop keeps the base it had)
+	}
 	if !held {
 		return
 	}

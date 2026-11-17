@@ -21,6 +21,8 @@
 //                    dropped (host_events vol_mount_fenced, fencedDrops.ts)
 //   lost hosts       unsaved writes a lost host took with it (host_events
 //                    vol_mount_host_lost, hostLostWrites.ts)
+//   ext4 features    ext4 features a writer's guest turned on that the host
+//                    does not handle (volume_ext4_features, ext4Features.ts)
 //
 // gatherHealth reads (one round of parallel indexed queries and one gateway
 // probe of at most PROBE_TIMEOUT_MS); judgeHealth is a pure function of what
@@ -36,6 +38,7 @@ import { VOL_BOOT_OPS } from '../hostCommandPolicy';
 import { newsToMount, shownJoins, shownSeq } from './staleSql';
 import { readFencedDrops, type FencedDrop } from './fencedDrops';
 import { hostLostWritesMessage, readHostLostWrites, type HostLostWrites } from './hostLostWrites';
+import { EXT4_UNREAD, ext4Notices, readExt4Features, type Ext4Report } from './ext4Features';
 
 /** Thresholds, in seconds. Each is the point past which the normal path would have ended the state. */
 export const HEALTH_LIMITS = {
@@ -56,7 +59,7 @@ export const HEALTH_LIMITS = {
   mountUnmountingS: 300,
   /** Fast-acked blocks still not in S3: a silent writer's are copied from L2 after 30 s, checked against S3 after 120 s. */
   pendingBlocksS: 300,
-  /** Lost fast-acked blocks, fenced writers' drops and a lost host's unsaved writes are reported for this long (their rows are kept 7 days). */
+  /** Lost fast-acked blocks, fenced writers' drops, a lost host's unsaved writes and ext4 feature reports are reported for this long (their rows are kept 7 days). */
   lostRecentS: 7 * 86_400,
 } as const;
 
@@ -100,6 +103,8 @@ export type HealthFacts = {
   fenced?: FencedDrop[];
   /** Unsaved writes lost with their host in the last lostRecentS, newest first. Absent: not read. */
   hostLost?: HostLostWrites[];
+  /** The writers whose image carries an unhandled ext4 feature (ext4Features.ts readExt4Features); absent: none. */
+  ext4?: Ext4Report[];
 };
 
 export type Reason = {
@@ -287,6 +292,12 @@ export function judgeHealth(f: HealthFacts, now: number): { status: HealthStatus
     });
   }
 
+  // ── ext4 features the host does not handle (every writer's, as one set) ──
+  const ext4 = f.ext4 ?? []; // already the live writers' and the last week's (readExt4Features)
+  for (const n of ext4Notices(ext4)) {
+    add(n.code, n.severity, n.message, n.at, { mounts: n.mounts.join(','), features: EXT4_UNREAD.filter((x) => ext4.some((r) => n.mounts.includes(r.mountId) && r.features.includes(x))).join(',') });
+  }
+
   out.sort((x, y) => SEVERITY_RANK[x.severity] - SEVERITY_RANK[y.severity] || (y.age_seconds ?? -1) - (x.age_seconds ?? -1));
   const status: HealthStatus = out.some((r) => r.severity === 'stuck') ? 'stuck' : out.some((r) => r.severity === 'degraded') ? 'degraded' : 'ok';
   const reason = status === 'ok' ? null : out[0]!.code;
@@ -416,14 +427,14 @@ async function readBlocks(volumeId: string): Promise<HealthFacts['blocks']> {
 /** Everything judgeHealth needs, read in parallel. `probe: false` skips the gateway call. */
 export async function gatherHealth(vol: VolumeRecord, opts: { probe?: boolean } = {}): Promise<HealthFacts> {
   const probe = probeGatewayHealth(vol, PROBE_TIMEOUT_MS, opts.probe !== false);
-  const [gateway, intents, merge, mounts, blocks, fenced, hostLost] = await Promise.all([probe, readIntents(vol), readMerge(vol.id), readMounts(vol.id), readBlocks(vol.id),
-    readFencedDrops(vol.id, HEALTH_LIMITS.lostRecentS), readHostLostWrites(vol.id, HEALTH_LIMITS.lostRecentS)]);
+  const [gateway, intents, merge, mounts, blocks, fenced, hostLost, ext4] = await Promise.all([probe, readIntents(vol), readMerge(vol.id), readMounts(vol.id), readBlocks(vol.id),
+    readFencedDrops(vol.id, HEALTH_LIMITS.lostRecentS), readHostLostWrites(vol.id, HEALTH_LIMITS.lostRecentS), readExt4Features(vol.id, HEALTH_LIMITS.lostRecentS)]);
   return {
     volume: {
       id: vol.id, headCommitId: vol.headCommitId ?? null, commitSeq: num(vol.commitSeq), durableSeq: num(vol.durableSeq),
       lastCommitAt: toDate(vol.lastCommitAt), syncMode: vol.syncMode ?? 'git',
     },
-    gateway, intents, merge, mounts, blocks, fenced, hostLost,
+    gateway, intents, merge, mounts, blocks, fenced, hostLost, ext4,
   };
 }
 
