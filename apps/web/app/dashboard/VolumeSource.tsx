@@ -56,8 +56,11 @@ export function BucketFields({ api, value, onChange, disabled }: { api: any; val
       h('label', { className: labelCls, htmlFor: 'src-endpoint2' }, 'Endpoint'),
       input('src-endpoint2', 'endpoint', { placeholder: p.endpointHint })),
     h('div', { className: 'grid grid-cols-1 sm:grid-cols-2 gap-3' },
-      h('div', null, h('label', { className: labelCls, htmlFor: 'src-key' }, 'Access key'), input('src-key', 'accessKeyId')),
-      h('div', null, h('label', { className: labelCls, htmlFor: 'src-secret' }, 'Secret'), input('src-secret', 'secretAccessKey', { type: 'password' }))),
+      // Keep browsers and password managers out: Chrome filled a saved email into the access key.
+      h('div', null, h('label', { className: labelCls, htmlFor: 'src-key' }, 'Access key'),
+        input('src-key', 'accessKeyId', { autoComplete: 'off', 'data-1p-ignore': 'true', 'data-lpignore': 'true' })),
+      h('div', null, h('label', { className: labelCls, htmlFor: 'src-secret' }, 'Secret'),
+        input('src-secret', 'secretAccessKey', { type: 'password', autoComplete: 'new-password', 'data-1p-ignore': 'true', 'data-lpignore': 'true' }))),
     h('div', { className: 'flex items-center gap-3 min-h-[28px]' },
       h('button', { type: 'button', className: 'btn-secondary text-[12px]', onClick: run, disabled: disabled || test.state === 'testing' },
         test.state === 'testing' ? 'Testing…' : 'Test connection'),
@@ -104,7 +107,7 @@ function ConnectModal({ api, ui, vol, onClose, onDone }: any) {
 }
 
 /** The drawer section: the connected bucket and its last sync, or a way to connect one. */
-export function SourceSection({ api, ui, vol, initial, onChanged }: any) {
+export function SourceSection({ api, ui, vol, shared, initial, onChanged }: any) {
   const { confirm, toast, fmtDate } = ui;
   const [s, setS] = useState<any | null | undefined>(initial === undefined ? undefined : initial);
   const [connecting, setConnecting] = useState(false);
@@ -153,9 +156,13 @@ export function SourceSection({ api, ui, vol, initial, onChanged }: any) {
   if (s === null) {
     return h('div', { className: 'border-t border-zinc-900 pt-3 mt-3' },
       head,
-      h('div', { className: 'flex items-center justify-between gap-3 py-1.5 text-[12.5px]' },
-        h('span', { className: 'text-zinc-500' }, 'None connected'),
-        h('button', { className: 'btn-ghost text-[11px]', onClick: () => setConnecting(true) }, 'Connect')),
+      // A shared volume cannot sync a bucket yet (the API answers 422
+      // source_unsupported): say so instead of offering Connect.
+      shared
+        ? h('div', { className: 'py-1.5 text-[12.5px] text-zinc-500' }, 'Bucket sync is coming soon for shared volumes.')
+        : h('div', { className: 'flex items-center justify-between gap-3 py-1.5 text-[12.5px]' },
+            h('span', { className: 'text-zinc-500' }, 'None connected'),
+            h('button', { className: 'btn-ghost text-[11px]', onClick: () => setConnecting(true) }, 'Connect')),
       connecting && h(ConnectModal, { api, ui, vol, onClose: () => setConnecting(false), onDone: (v: any) => { setConnecting(false); setS(v); toast.success('Connected; importing'); } }));
   }
   const running = s.state === 'importing' || s.state === 'exporting';

@@ -10,12 +10,12 @@ import { BusyLabel } from '@/components/busy-label';
 import { PaneTabs } from '@/components/pane-tabs';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { useIsMobile } from '@/lib/use-is-mobile';
-import { BucketFields, SourceBadge, SourceSection } from './VolumeSource';
+import { SourceBadge, SourceSection } from './VolumeSource';
 import {
   attachMountUrl, buildAttach, collectDrop, commitAuthor, detachMountUrl, mountErrorText, suggestMountPath, commitKindLabel, commitResultLine, fmtVolBytes, hashChunks, joinVolPath,
   looksBinary, normalizeVolPath, planBatches, previewKind, shortCommit, uploadPlan, volBase, volCrumbs,
   volErrorText, volFileUrl, volPath, volQuery, volumeNameError, VOL_PREVIEW_TEXT_BYTES,
-  type HashedItem, type UploadPhase, emptySourceForm, sourceBody, sourceFormError, type SourceForm,
+  type HashedItem, type UploadPhase,
 } from '@/lib/volumes';
 const h = React.createElement as any;
 
@@ -58,14 +58,6 @@ export function VolumeArt() {
       h('polygon', { points: `70,${yc - 5} 80,${yc} 70,${yc + 5} 60,${yc}`, style: { fill: 'var(--ea-top)', stroke: 'var(--ea-p-line)', strokeWidth: 1 } }),
     ),
   );
-}
-
-// Used-of-limit meter. Amber from 80 %, red from 95 %.
-function Meter({ used, limit, width = 64 }: { used: number; limit: number; width?: number }) {
-  const pct = limit > 0 ? Math.min(1, Math.max(0, used / limit)) : 0;
-  const tone = pct >= 0.95 ? 'bg-red-400' : pct >= 0.8 ? 'bg-amber-400' : 'bg-zinc-300';
-  return h('span', { className: 'inline-block h-[3px] bg-zinc-800 align-middle', style: { width }, title: `${(pct * 100).toFixed(pct < 0.1 ? 1 : 0)}% of ${fmtVolBytes(limit)}` },
-    h('span', { className: `block h-full ${tone}`, style: { width: `${Math.max(pct > 0 ? 2 : 0, pct * 100)}%` } }));
 }
 
 // ── list ─────────────────────────────────────────────────────────────────────
@@ -240,9 +232,8 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
                       h('div', { className: 'flex items-center min-w-0' }, h('span', { className: 'truncate text-zinc-100', title: v.name }, v.name), h(SourceBadge, { source: v.source })),
                       h('div', { className: 'hidden sm:block truncate text-zinc-600 font-mono text-[11px]', title: v.id }, v.id)),
                     h('td', { className: 'whitespace-nowrap' },
-                      h('div', { className: 'flex items-center gap-2.5' },
-                        h('span', { className: 'tabular-nums text-zinc-300 text-[13px] w-[72px] shrink-0' }, fmtVolBytes(v.logical_bytes ?? 0)),
-                        v.size_limit_bytes ? h('span', { className: 'hidden sm:inline-flex' }, h(Meter, { used: v.logical_bytes ?? 0, limit: v.size_limit_bytes })) : null)),
+                      // Volumes grow as they fill: the cap is not a size to measure against.
+                      h('span', { className: 'tabular-nums text-zinc-300 text-[13px]' }, fmtVolBytes(v.logical_bytes ?? 0))),
                     h('td', { className: 'whitespace-nowrap' },
                       mounts > 0
                         ? h('span', { className: 'badge b-run', title: 'sandboxes that have it mounted now' }, plural(mounts, 'mount'))
@@ -316,16 +307,16 @@ function VolumeDetail({ api, ui, volume, initial, onClose, onChanged, onOpen }: 
     v === null
       ? h('div', { className: 'space-y-3 pt-4' }, skel(240), skel(200), skel(220))
       : h('div', { className: 'border-t border-zinc-900 pt-3 mt-3' },
-          h('div', { className: 'flex items-baseline justify-between gap-3 mb-2' },
+          // Used bytes only: a volume grows as it fills, so its cap is not its size.
+          h('div', { className: 'flex items-baseline gap-2 mb-2' },
             h('span', { className: 'text-zinc-100 text-[20px] tabular-nums' }, fmtVolBytes(v.logical_bytes ?? 0)),
-            v.size_limit_bytes ? h('span', { className: 'text-zinc-500 text-[12px] tabular-nums' }, `of ${fmtVolBytes(v.size_limit_bytes)}`) : null),
-          v.size_limit_bytes ? h('div', { className: 'mb-3' }, h(Meter, { used: v.logical_bytes ?? 0, limit: v.size_limit_bytes, width: '100%' as any })) : null,
+            h('span', { className: 'text-zinc-500 text-[12px]' }, 'used')),
           kv('Created', fmtDate(v.created_at), absTime(v.created_at)),
           kv('Last commit', v.last_commit_at ? fmtDate(v.last_commit_at) : 'never', absTime(v.last_commit_at)),
           // A shared volume is always live; sync modes are a block volume's.
           v.type !== 'sharedfs' && h(SyncModeRow, { api, ui, v, onChanged: (nv: any) => { setV(nv); onChanged?.(); } }),
         ),
-    v !== null && h(SourceSection, { key: 'src-' + vid, api, ui, vol: vid, initial: v.source ?? null, onChanged: committed }),
+    v !== null && h(SourceSection, { key: 'src-' + vid, api, ui, vol: vid, shared: v.type === 'sharedfs', initial: v.source ?? null, onChanged: committed }),
     h(MountsSection, { api, ui, vol: vid, volName: v?.name, nonce, onChanged: committed }),
   );
 
@@ -339,7 +330,7 @@ function VolumeDetail({ api, ui, volume, initial, onClose, onChanged, onOpen }: 
     tab === 'overview'
       ? details
       : tab === 'files'
-        ? h(FileBrowser, { key: 'files-' + vid + (at || ''), api, ui, vol: vid, at, head, onLatest: () => setAt(null), onCommitted: committed })
+        ? h(FileBrowser, { key: 'files-' + vid + (at || ''), api, ui, vol: vid, at, head, shared: v?.type === 'sharedfs', onLatest: () => setAt(null), onCommitted: committed })
         : v?.sync_mode === 'drive'
           ? h(DriveVersions, { key: 'ver-' + vid, api, ui, vol: vid, head, nonce, onCommitted: committed,
               onBrowse: (id: string) => { setAt(id === v?.head_commit_id ? null : id); setTab('files'); } })
@@ -672,7 +663,7 @@ const phaseLine = (p: UploadPhase) =>
   : p.phase === 'uploading' ? (p.total === 0 ? 'Every block is already stored' : `Sending ${p.done.toLocaleString()} of ${plural(p.total, 'block')} · ${fmtVolBytes(p.bytes ?? 0)}`)
   : 'Committing';
 
-function FileBrowser({ api, ui, vol, at, head, onLatest, onCommitted }: any) {
+function FileBrowser({ api, ui, vol, at, head, shared, onLatest, onCommitted }: any) {
   const { SkelRows, IconBtn, Ico, confirm, toast, fmtDate } = ui;
   const [cwd, setCwd] = useState('/');
   const [rows, setRows] = useState<any[] | null>(null);
@@ -684,7 +675,9 @@ function FileBrowser({ api, ui, vol, at, head, onLatest, onCommitted }: any) {
   const dragDepth = useRef(0);
   const fileInput = useRef<HTMLInputElement | null>(null);
   const dirInput = useRef<HTMLInputElement | null>(null);
-  const readOnly = !!at;
+  // A shared volume's files live in the shared file system, not in commits:
+  // the dashboard cannot write them yet, so it offers no upload.
+  const readOnly = !!at || !!shared;
   const busy = !!prog;
 
   const fetchPage = useCallback(async (dir: string, after: string | null) =>
@@ -696,6 +689,9 @@ function FileBrowser({ api, ui, vol, at, head, onLatest, onCommitted }: any) {
       setRows(r?.entries || []); setCursor(r?.next_cursor || null); setErr('');
     } catch (e: any) {
       const code = e?.body?.code;
+      // No head commit (a new or shared volume): nothing is committed, so
+      // the root is empty. A pinned commit that is missing is still an error.
+      if (!at && code === 'commit_not_found') { setRows([]); setCursor(null); setErr(''); return; }
       // A folder that another writer removed, or that does not exist at the
       // pinned commit: fall back to the root instead of stranding the view.
       if (cwd !== '/' && (code === 'path_not_found' || code === 'not_a_directory')) { setCwd('/'); return; }
@@ -837,7 +833,7 @@ function FileBrowser({ api, ui, vol, at, head, onLatest, onCommitted }: any) {
   return h('div', { className: 'relative flex flex-col flex-1 min-h-0', ...dragHandlers },
     hidden(fileInput, false), hidden(dirInput, true),
     // Pinned to an older commit: say so, and show the way back.
-    readOnly && h('div', { className: 'flex items-center gap-3 px-4 py-2 border-b border-zinc-900 text-[12px] bg-zinc-900/40' },
+    at && h('div', { className: 'flex items-center gap-3 px-4 py-2 border-b border-zinc-900 text-[12px] bg-zinc-900/40' },
       h('span', { className: 'text-zinc-400' }, 'Viewing commit ', h('span', { className: 'font-mono text-zinc-200' }, shortCommit(at)), '. Files are read-only here.'),
       h('button', { className: 'btn-ghost text-[12px] ml-auto', onClick: onLatest }, 'Back to latest')),
     h('div', { className: 'flex flex-wrap items-center gap-2 px-4 py-2.5 border-b border-zinc-900' },
@@ -878,7 +874,10 @@ function FileBrowser({ api, ui, vol, at, head, onLatest, onCommitted }: any) {
             ? SkelRows([{ w: 200 }, { w: 60, num: true }, { w: 80, cls: 'hidden sm:table-cell' }, { type: 'btns', n: 3, cls: 'text-right' }], 6)
             : sorted.length === 0
               ? (err ? null : h('tr', null, h('td', { colSpan: 4, className: 'py-14 text-center text-[12px] text-zinc-500' },
-                  readOnly ? 'This folder was empty at that commit.'
+                  shared ? h(React.Fragment, null,
+                      h('div', { className: 'text-zinc-300 text-[13px] mb-1' }, 'No files to show yet.'),
+                      'Mount this volume in a sandbox to add files. Browsing a shared volume here comes later.')
+                  : readOnly ? 'This folder was empty at that commit.'
                   : h(React.Fragment, null,
                       h('div', { className: 'text-zinc-300 text-[13px] mb-1' }, cwd === '/' ? 'This volume is empty.' : 'This folder is empty.'),
                       'Drop files or folders here, or use Upload files.'))))
@@ -1158,22 +1157,24 @@ function CreateVolumeModal({ api, ui, onClose, onCreated }: any) {
     api.get('/v1/regions', { quiet: true }).then((rows: any) => { if (active) setRegions(Array.isArray(rows) ? rows : []); }).catch(() => {});
     return () => { active = false; };
   }, [api]);
-  // Sync an existing bucket: its objects are imported once the volume exists.
+  // Sync an existing bucket: not available for shared volumes yet (see below).
   const [fromBucket, setFromBucket] = useState(false);
-  const [src, setSrc] = useState<SourceForm>(emptySourceForm());
   const nameErr = name.trim() ? volumeNameError(name.trim()) : 'Enter a name.';
-  const srcErr = fromBucket ? sourceFormError(src) : null;
+  // Every volume made here is a shared volume, and a shared volume cannot
+  // sync a bucket yet (the API answers 422 source_unsupported): say so here
+  // and hold Create, rather than send a request that is refused.
+  const bucketBlocked = fromBucket;
   const submit = async () => {
-    if (nameErr || srcErr || busy) return;
+    if (nameErr || bucketBlocked || busy) return;
     setBusy(true); setErr('');
-    // Every volume made here is a shared volume; it grows as it fills.
-    const body = { name: name.trim(), type: 'sharedfs', ...(region ? { region } : {}), ...(fromBucket ? { source: sourceBody(src) } : {}) };
+    // A shared volume grows as it fills.
+    const body = { name: name.trim(), type: 'sharedfs', ...(region ? { region } : {}) };
     try { onCreated(await api.post('/v1/volumes', body, { quiet: true })); }
     catch (e: any) { setErr(volErrorText(e)); setBusy(false); }
   };
   const footer = h(React.Fragment, null,
     h('button', { className: 'btn-ghost', onClick: onClose, disabled: busy }, 'Cancel'),
-    h('button', { className: 'btn-primary', onClick: submit, disabled: busy || !!nameErr || !!srcErr }, h(BusyLabel, { busy, idle: 'Create volume', working: 'Creating…' })));
+    h('button', { className: 'btn-primary', onClick: submit, disabled: busy || !!nameErr || bucketBlocked }, h(BusyLabel, { busy, idle: 'Create volume', working: 'Creating…' })));
   const choice = (on: boolean, label: string, pick: () => void) => h('button', {
     type: 'button', role: 'radio', 'aria-checked': on, disabled: busy, onClick: pick,
     className: 'flex items-center gap-2 text-left text-[13px] border px-3 py-2 transition-colors ' +
@@ -1201,7 +1202,8 @@ function CreateVolumeModal({ api, ui, onClose, onCreated }: any) {
         h('div', { role: 'radiogroup', 'aria-label': 'Sync an existing bucket', className: 'grid grid-cols-1 sm:grid-cols-2 gap-2' },
           choice(!fromBucket, 'No', () => setFromBucket(false)),
           choice(fromBucket, 'Yes, connect S3, R2, GCS or Tigris', () => setFromBucket(true)))),
-      fromBucket ? h(BucketFields, { api, value: src, onChange: setSrc, disabled: busy }) : null,
+      fromBucket ? h('div', { className: 'text-[12px] text-zinc-400 leading-relaxed', role: 'status' },
+        'Bucket sync is coming soon for shared volumes. Pick No to create this one empty.') : null,
       h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-300' })));
 }
 
