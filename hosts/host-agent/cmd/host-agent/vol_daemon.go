@@ -466,6 +466,8 @@ func runVoldChild() {
 				batchMem = 512 << 20
 			}
 			volimg.SetBatchMemory(batchMem)
+			// A full index spills its ino rows to the data disk (fullstream.go).
+			volimg.SetSpillDir(filepath.Join(volDataDir(), "index-spill"))
 			cfg.Store, cfg.Objects, cfg.Index = st, volObjects{st}, volIndexer{st}
 			// Format 2 commits (Policy.Format): recipes of chunks, deduplicated
 			// through the control plane's chunk catalog.

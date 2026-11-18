@@ -24,7 +24,7 @@ import { db, sql as rawSql } from '../db/client';
 import * as dbClient from '../db/client';
 import { SWEEP_DB_MAX } from '../db/poolSize';
 import { appConfig, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeRetentionMarks, volumeSubimages, volumeTags, hostCommands, regionState } from '../db/schema';
-import { cfgBool, cfgNumber, K, platformSweepMode, VOL_SIZE_CLASSES_GIB, volRpoLimits } from '../config';
+import { cfgBool, cfgNumber, K, platformSweepMode, VOL_EAGER_EMPTY_MAX_GIB, VOL_SIZE_CLASSES_GIB, volRpoLimits } from '../config';
 import { volS3, commitDir, commitTrashKey, commitTrashRoot, objKey, platformObjKey, platformTrashKey, trashKey, orgPrefix, PLATFORM_ORG, getObject, getObjectRange, putObject, listObjects, statObject, copyObject, deleteObject, objectBytesLost, isTransientS3Error, withS3Retry, type ListedObject, type ObjKind, type VolS3 } from './s3';
 import { captureMessage } from '../observability';
 import { isInfrastructureDbError } from '../dbErrors';
@@ -1145,7 +1145,7 @@ export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number)
           // A commit accepted without its index (ptxp-v2 P1) is rooted by its
           // image alone until the index lands: its pages are only uploaded
           // right before the host reports them.
-          roots.push({ imageKey: `${dir}image.json`, indexKey: `${dir}index.bin`, commitId: c.id, imageSha: c.image_sha, indexSha: c.index_sha ?? undefined, indexPending: c.index_sha == null });
+          roots.push({ imageKey: `${dir}image.json`, indexKey: `${dir}index.bin`, commitId: c.id, imageSha: c.image_sha, indexSha: c.index_sha ?? undefined, indexPending: c.index_sha == null, createdAtMs: Date.parse(c.at) });
         }
         if (page.length < ROOTS_PAGE) break;
         const last = page[page.length - 1]!;
@@ -1993,6 +1993,7 @@ async function bootstrapEmptyImages(): Promise<void> {
   `) as any[];
   for (const r of fps) {
     for (const size of VOL_SIZE_CLASSES_GIB) {
+      if (size > VOL_EAGER_EMPTY_MAX_GIB) continue; // built on its first create
       if (!(await emptyImage(r.fp, size))) await ensureEmptyImage(r.fp, size, r.id);
     }
   }

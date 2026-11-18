@@ -20,9 +20,9 @@
 // The image never shrinks.
 
 import { createHash } from 'node:crypto';
-import { BLOCK_SIZE, SEGMENT_BLOCKS, parseImageJson, type ImageDescriptor } from './format';
+import { BLOCK_SIZE, SEGMENT_BLOCKS, isImageSize, parseImageJson, type ImageDescriptor } from './format';
 import { decodeEnvelope } from './s3';
-import { VOL_SIZE_CLASSES_GIB } from '../config';
+import { VOL_GROW_MAX_GIB, VOL_SIZE_CLASSES_GIB } from '../config';
 
 const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
 
@@ -74,7 +74,7 @@ export type GrowIO = {
  * before image.json, so a reader that finds the image finds what it names.
  */
 export async function growImage(io: GrowIO, imageSha: string, toBytes: number): Promise<{ imageSha: string; sizeBytes: number } | null> {
-  if (!Number.isSafeInteger(toBytes) || toBytes <= 0 || toBytes % BLOCK_SIZE !== 0) throw new Error(`grow: bad size ${toBytes}`);
+  if (!isImageSize(toBytes)) throw new Error(`grow: bad size ${toBytes}`);
   const raw = await io.image();
   if (!raw) throw new Error(`grow: image.json ${imageSha} not found`);
   if (sha256(raw) !== imageSha) throw new Error(`grow: image.json hashes to ${sha256(raw)}, want ${imageSha}`);
@@ -128,6 +128,7 @@ export function growTarget(v: { sizeBytes: number; logicalBytes: number; fileCou
   if (!(size > 0)) return null;
   const full = Math.max(Number(v.logicalBytes) / size, Number(v.fileCount) / (size / BYTES_PER_INODE));
   if (!(full >= GROW_AT_FULLNESS)) return null;
+  // Only within VOL_GROW_MAX_GIB: a class past it is made at its size, never grown into.
   const next = VOL_SIZE_CLASSES_GIB.find((c) => c * GIB > size);
-  return next !== undefined && next <= ceilingGiB ? next * GIB : null;
+  return next !== undefined && next <= Math.min(ceilingGiB, VOL_GROW_MAX_GIB) ? next * GIB : null;
 }

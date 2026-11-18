@@ -83,6 +83,7 @@ import { startQuery } from '../db/startQuery';
 import { ulid } from 'ulid';
 import { wakeHost } from '../commandWake';
 import { commitById } from './commits';
+import { isImageSize } from './format';
 import { hostVolV } from './fastack';
 import { VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_INLINE, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_DRIVE_LOG_VIEW, VOL_V_REPLICA_SYNC, VOL_V_SEQ_STREAM } from './meta';
 import { normalizeVolPath, VolPathError } from './paths';
@@ -207,7 +208,7 @@ export function parseAppend(body: any, prefix = ''): { commit: DriveLogCommit; e
     return 'commit needs commitId, imageSha and indexSha';
   }
   const sizeBytes = Number(c.sizeBytes ?? 0);
-  if (!Number.isSafeInteger(sizeBytes) || sizeBytes < 0) return 'commit.sizeBytes must be a non-negative integer';
+  if (!(Number.isSafeInteger(sizeBytes) || isImageSize(sizeBytes)) || sizeBytes < 0) return 'commit.sizeBytes must be a non-negative integer';
   if (!Array.isArray(body.entries)) return 'entries must be an array';
   if (body.entries.length > DRIVE_LOG_MAX_ENTRIES) return `at most ${DRIVE_LOG_MAX_ENTRIES} entries`;
   const entries: DriveLogEntryIn[] = [];

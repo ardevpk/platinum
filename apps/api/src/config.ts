@@ -2398,7 +2398,7 @@ export type VolLimits = {
   volMaxMountsPerSandbox: number; volMaxStoredGiB: number | null;
   /** The folder-mount cap in bytes (sub_path), at most volMaxGiB: volSubPathMaxGiB, else vol.subdir_max_bytes. */
   volSubPathMaxBytes: number;
-  /** The size class (GiB) a new volume is made at: volMaxGiB, at most VOL_NEW_MAX_GIB. It grows from there up to volMaxGiB. */
+  /** The size class (GiB) a new volume is made at: volMaxGiB, at most VOL_NEW_MAX_GIB, and grown from there up to volMaxGiB (at most VOL_GROW_MAX_GIB); a class past VOL_GROW_MAX_GIB (an override) is made at its size. */
   volNewGiB: number;
 };
 type VolDefaults = { volMaxCount: number; volMaxGiB: number; volCommitsPerMinute: number; volMaxMountsPerSandbox: number; volMaxStoredGiB?: number; volSubPathMaxGiB?: number };
@@ -2432,24 +2432,41 @@ export const VOL_TIER_DEFAULTS: Record<string, VolDefaults> = {
 };
 /**
  * The size classes an empty image exists for. volMaxGiB always resolves to one
- * of them, and a volume grows through them (vol/grow.ts). An empty image
- * stores only its ext4 metadata, so a bigger class stores no more bytes when
- * forked or held. Building the 1024 GiB one stores 537 of its 1,048,576
- * blocks, but its scratch file briefly takes about 18 GiB on the gateway host
- * (mke2fs zero-ranges the inode tables under lazy_itable_init=0). What a
- * bigger class does cost is per mount, on its host: a fully allocated dirty
- * bitmap per write epoch (about 65 MiB at 1024 GiB, 6.5 MiB at 100) and the
- * write sequence and image map in memory (about 40 MiB at 1024, 4 MiB at
- * 100). That is why a volume is made small and grows, rather than made at its
- * ceiling. A class holds one inode per 16 KiB (pt-volfs mkfs), so 16M at 250,
- * 32M at 500 and 64M at 1024 against 6.5M at 100; a grown filesystem
- * (resize2fs) keeps that ratio. A save indexes the whole tree in one walk held
- * to the host's walk budget (volimg walkcap.go, about 8M paths of 136 bytes
- * at its floor), so a tree past that stops saving whatever its class.
+ * of them, and a volume grows through them up to VOL_GROW_MAX_GIB (vol/grow.ts).
+ * An empty image stores only its ext4 metadata, so a bigger class stores no
+ * more bytes when forked or held. Building the 1024 GiB one stores 537 of its
+ * 1,048,576 blocks, but its scratch file briefly takes about 18 GiB on the
+ * gateway host (mke2fs zero-ranges the inode tables under lazy_itable_init=0).
+ * What a bigger class does cost is per mount, on its host: a dirty bitmap per
+ * write epoch and the write sequence and image map in memory. That is why a
+ * volume is made small and grows, rather than made at its ceiling. A class
+ * holds one inode per 16 KiB (pt-volfs mkfs), so 16M at 250, 32M at 500 and
+ * 64M at 1024 against 6.5M at 100; a grown filesystem (resize2fs) keeps that
+ * ratio. A save indexes the whole tree in one walk held to the host's walk
+ * budget (volimg walkcap.go, about 8M paths of 136 bytes at its floor), so a
+ * tree past that stops saving whatever its class.
+ *
+ * The tiers stop at 1024 (VOL_GROW_MAX_GIB). The classes past it are reached
+ * only by an org override (volSizeClass): a volume of the org is then made at
+ * that class, never grown into it, and its empty image is built on its first
+ * create, not ahead (VOL_EAGER_EMPTY_MAX_GIB). Past 40 TiB pt-volfs mkfs
+ * allocates in clusters (bigalloc) so the filesystem keeps at most 2^18
+ * groups: an empty 1 PiB or 10 PiB image is a few hundred 1 MiB blocks of
+ * metadata, not a block every 2 GiB of its size.
  */
-export const VOL_SIZE_CLASSES_GIB = [10, 50, 100, 250, 500, 1024] as const;
-/** The largest per-volume size an org may grow to. */
+export const VOL_SIZE_CLASSES_GIB = [10, 50, 100, 250, 500, 1024, 16384, 40960, 131072, 1048576, 10485760] as const;
+/** The largest per-volume size an org override may name. */
 export const VOL_MAX_SIZE_CLASS_GIB = VOL_SIZE_CLASSES_GIB[VOL_SIZE_CLASSES_GIB.length - 1];
+/**
+ * The largest class a volume grows into on demand, and the largest a tier
+ * resolves to. An ext4 made at 100 GiB or less stretches to here online; past
+ * about 64 TiB its inode count overflows, and below that the resize writes
+ * the metadata of every new group, so the larger classes are made at their
+ * size instead.
+ */
+export const VOL_GROW_MAX_GIB = 1024;
+/** The largest size class every store gets its empty image for ahead of a create. */
+export const VOL_EAGER_EMPTY_MAX_GIB = 100;
 /**
  * The largest size a new volume is made at: every paid tier made its volumes
  * at 100 GiB (t1 at 50) before they could grow, so a new volume costs a host
@@ -2458,6 +2475,20 @@ export const VOL_MAX_SIZE_CLASS_GIB = VOL_SIZE_CLASSES_GIB[VOL_SIZE_CLASSES_GIB.
  * the smaller class: a mount cannot grow while it runs.
  */
 const VOL_NEW_MAX_GIB = 100;
+
+/**
+ * The size class a volMaxGiB resolves to. Up to VOL_GROW_MAX_GIB it is
+ * rounded up, as it always was. Past it only an org's own override reaches a
+ * larger class, and it takes the largest class it covers: a tier value past
+ * 1024 still resolves to 1024. (patchOrgOverride refuses a value past 1024
+ * that is not a class, so a stored override names its class exactly.)
+ */
+function volSizeClass(gib: number, override: boolean): number {
+  const up = VOL_SIZE_CLASSES_GIB.find((c) => c >= gib && c <= VOL_GROW_MAX_GIB);
+  if (up !== undefined) return up;
+  if (!override) return VOL_GROW_MAX_GIB;
+  return [...VOL_SIZE_CLASSES_GIB].reverse().find((c) => c <= gib) ?? VOL_GROW_MAX_GIB;
+}
 /** Volume limit fields an org override may carry. */
 export const VOL_LIMIT_FIELDS = ['volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB'] as const;
 
@@ -2474,19 +2505,24 @@ function resolveVolLimits(tierName: string, explicit: Record<string, unknown>): 
   const pick = (k: keyof VolDefaults, zeroOk = false): number | undefined =>
     num(explicit[k], zeroOk) ?? num(tier[k], zeroOk) ?? def[k];
   const gib = pick('volMaxGiB')!;
-  const sizeClass = VOL_SIZE_CLASSES_GIB.find((c) => c >= gib) ?? VOL_MAX_SIZE_CLASS_GIB;
+  const sizeClass = volSizeClass(gib, num(explicit.volMaxGiB, false) !== undefined);
   const count = Math.floor(pick('volMaxCount', true)!);
   let stored = pick('volMaxStoredGiB', true);
   if (stored === undefined) {
     // Derived budget. An uncapped count derives from the tier's own count, so
-    // lifting the count never lifts storage with it.
+    // lifting the count never lifts storage with it. Nor does a size class
+    // past VOL_GROW_MAX_GIB: a 10 PiB volume is sparse, so its size says
+    // nothing about what the org may store, and an override that reaches it
+    // must name volMaxStoredGiB to store more than it could at 1024 GiB.
     const n = count > 0 ? count : (def.volMaxCount > 0 ? def.volMaxCount : VOL_TIER_DEFAULTS.free!.volMaxCount);
-    stored = n * sizeClass * Math.max(1, cfgNumber(K.VOL_STORED_BYTES_FACTOR) || 4);
+    stored = n * Math.min(sizeClass, VOL_GROW_MAX_GIB) * Math.max(1, cfgNumber(K.VOL_STORED_BYTES_FACTOR) || 4);
   }
   return {
     volMaxCount: count > 0 ? count : null,
     volMaxGiB: sizeClass,
-    volNewGiB: Math.min(sizeClass, VOL_NEW_MAX_GIB),
+    // Made small and grown, up to VOL_GROW_MAX_GIB; a class past that (an
+    // override) is made at its size.
+    volNewGiB: sizeClass > VOL_GROW_MAX_GIB ? sizeClass : Math.min(sizeClass, VOL_NEW_MAX_GIB),
     volCommitsPerMinute: Math.floor(pick('volCommitsPerMinute')!),
     // PRIVATE mounts (disks) per sandbox; node-share mounts never count. 8 is
     // MAX_PRIVATE_MOUNTS_PER_SANDBOX in vol/mounts.ts (not imported: mounts.ts
@@ -2504,8 +2540,8 @@ function resolveVolLimits(tierName: string, explicit: Record<string, unknown>): 
 /**
  * Volume limits for an org: explicit per-org override, then the org's tier
  * bundle in limits.tiers, then the code default for that tier, then free.
- * volMaxGiB is rounded UP to a size class, because an empty image exists only
- * for those. Never throws.
+ * volMaxGiB resolves to a size class (volSizeClass), because an empty image
+ * exists only for those. Never throws.
  */
 export function volLimits(orgId: string): VolLimits {
   let o: any;
@@ -2708,8 +2744,10 @@ export async function patchOrgOverride(
   // operator would see their number stored and get less. Refused on this write
   // path only: the stored-map validator stays lenient (a failure there drops
   // every org's overrides, see validateOrgOverrides).
-  if (typeof set.volMaxGiB === 'number' && set.volMaxGiB > VOL_MAX_SIZE_CLASS_GIB) {
-    throw new Error(`set.volMaxGiB must be at most ${VOL_MAX_SIZE_CLASS_GIB} (size classes ${VOL_SIZE_CLASSES_GIB.join(', ')} GiB), got ${set.volMaxGiB}`);
+  // Past VOL_GROW_MAX_GIB only an exact class is taken, for the same reason.
+  if (typeof set.volMaxGiB === 'number' && (set.volMaxGiB > VOL_MAX_SIZE_CLASS_GIB
+    || (set.volMaxGiB > VOL_GROW_MAX_GIB && !(VOL_SIZE_CLASSES_GIB as readonly number[]).includes(set.volMaxGiB)))) {
+    throw new Error(`set.volMaxGiB must be at most ${VOL_GROW_MAX_GIB}, or exactly one of the size classes ${VOL_SIZE_CLASSES_GIB.filter((c) => c > VOL_GROW_MAX_GIB).join(', ')} GiB, got ${set.volMaxGiB}`);
   }
 
   // app_config is a GLOBAL table. This was the fourth writer of it still on the

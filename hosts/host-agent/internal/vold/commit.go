@@ -2272,6 +2272,11 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	// time: the commit is invisible until the head CAS below, so their order
 	// is free.
 	enterStage(ctx, "compose")
+	// The map segments of the dirty blocks are loaded first; the others stay
+	// as their image names them (lazymap.go).
+	if err := base.ReadyBlocks(ctx, dirty); err != nil {
+		return failIntent(err)
+	}
 	newMap := base.Clone()
 	reused := make([]bool, len(dirty))
 	var nReused atomic.Int64
@@ -2336,7 +2341,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		// staged (stagebehind.go): the block is on L1, and its pins are the
 		// ack's below.
 		if sha, ok := m.wbReuse(ctx, e, base, dirty[i], buf); ok && (!chunked || behindOK) {
-			newMap.Blocks[dirty[i]] = sha
+			newMap.Set(dirty[i], sha)
 			reused[i] = true
 			nReused.Add(1)
 			return nil
@@ -2345,7 +2350,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		if err != nil {
 			return fmt.Errorf("block %d: %w", dirty[i], err)
 		}
-		newMap.Blocks[dirty[i]] = sha
+		newMap.Set(dirty[i], sha)
 		if upCh != nil && !sha.IsZero() {
 			if _, dup := claimed.LoadOrStore(sha, struct{}{}); !dup {
 				upCh <- upJob{sha, dirty[i]}
@@ -2591,7 +2596,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 				}
 				wdirty = nil
 				for _, blk := range dirty {
-					if !in[newMap.Blocks[blk]] {
+					if !in[newMap.At(blk)] {
 						wdirty = append(wdirty, blk)
 					}
 				}
@@ -3072,23 +3077,22 @@ func unchangedIndex(idxErr error, indexPending, carrier bool, indexSha, baseInde
 func superseded(old, cur *ImageMap, dirty []int64) []Sha {
 	gone := map[Sha]bool{}
 	for _, blk := range dirty {
-		if blk >= int64(len(old.Blocks)) {
+		if blk >= old.NBlocks() {
 			continue
 		}
-		s := old.Blocks[blk]
-		if s.IsZero() || (blk < int64(len(cur.Blocks)) && cur.Blocks[blk] == s) {
+		s := old.At(blk)
+		if s.IsZero() || (blk < cur.NBlocks() && cur.At(blk) == s) {
 			continue
 		}
 		gone[s] = true
 	}
-	if len(gone) == 0 {
-		return nil
+	if len(gone) == 0 || !cur.Complete() {
+		return nil // a map not loaded whole cannot say what it no longer holds
 	}
-	for _, s := range cur.Blocks {
-		if gone[s] {
-			delete(gone, s)
-		}
-	}
+	cur.Each(func(_ int64, s Sha) bool {
+		delete(gone, s)
+		return len(gone) > 0
+	})
 	out := make([]Sha, 0, len(gone))
 	for s := range gone {
 		out = append(out, s)
@@ -3111,9 +3115,14 @@ func (m *Mount) persistBase(img *ImageMap, imageSha string) {
 		if m.baseGen.Load() != gen || m.superseded.Load() {
 			return
 		}
-		if err := writeBase(m.dir, img, imageSha, false); err != nil {
-			log.Printf("[vold] %s persist base: %v", m.key(), err)
+		if err := writeBaseDelta(m.dir, img, m.baseOnDisk, imageSha); err != nil {
+			m.baseOnDisk = nil
+			if !errors.Is(err, errBasePartial) {
+				log.Printf("[vold] %s persist base: %v", m.key(), err)
+			}
+			return
 		}
+		m.baseOnDisk = img
 	}()
 }
 
@@ -3382,7 +3391,7 @@ func (m *Mount) composeBlockL1(ctx context.Context, e *epoch, base *ImageMap, bl
 		}
 	}
 	if !full {
-		if sha := base.Blocks[blk]; sha.IsZero() {
+		if sha := base.At(blk); sha.IsZero() {
 			clear(buf)
 		} else if _, err := m.d.readBlock(m.readCtx(ctx), m.org(), sha, buf, 0, m.st.Policy.L2); err != nil {
 			return Sha{}, err
@@ -5261,6 +5270,12 @@ func (m *Mount) makeDurable() error {
 	m.baseMu.Lock()
 	m.baseGen.Add(1) // any write still queued behind a commit is older
 	err := writeBase(m.dir, ls.base, m.BaseRef().ImageSha, true)
+	m.baseOnDisk = nil
+	if err == nil {
+		m.baseOnDisk = ls.base
+	} else if errors.Is(err, errBasePartial) {
+		err = nil // the tag says to reopen the base from its image
+	}
 	m.baseMu.Unlock()
 	if err != nil {
 		return err

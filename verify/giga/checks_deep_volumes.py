@@ -1702,7 +1702,7 @@ def head_move_syncs_every_mount(ctx):
 def override_size_class_1tib(ctx):
     """An org override raises the per-volume size to the 1024 GiB class (PATCH
     /internal/admin/org-overrides/:org): past 100 GiB it is refused without its own stored budget,
-    past the largest class it is refused, and with one it lands; GET /v1/volumes/limits then
+    past 1 TiB a size that is not a class is refused, and with a budget it lands; GET /v1/volumes/limits then
     reports 1 TiB per volume, a new volume's size_limit_bytes is a size class within that ceiling
     and the guest mounts a filesystem of that size, and a file written there commits and reads
     back. The org's override is put back as it was. Needs the

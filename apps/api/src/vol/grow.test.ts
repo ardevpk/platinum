@@ -151,4 +151,23 @@ describe('growTarget: the class a volume moves to when a writable mount is prepa
     expect(growTarget(at(60, 40), 1024)).toBe(100 * GIB);
     expect(growTarget({ sizeBytes: 0, logicalBytes: 0, fileCount: 0 }, 1024)).toBeNull();
   });
+
+  test('a volume never grows past VOL_GROW_MAX_GIB: the larger classes are made at their size', () => {
+    expect(growTarget(at(1024, 1000), 10485760)).toBeNull();
+    expect(growTarget(at(500, 400), 10485760)).toBe(1024 * GIB);
+  });
+});
+
+describe('growImage past 8 PiB', () => {
+  test('a 10 PiB size (no safe integer, a whole number of blocks) is exact through image.json', async () => {
+    const s = store(10 * GIB, {});
+    const to = 10 * 1024 * 1024 * GIB; // 10 PiB = 2^53.3 bytes
+    expect(Number.isSafeInteger(to)).toBe(false);
+    const out = (await growImage(s.io, s.imageSha, to))!;
+    expect(out.sizeBytes).toBe(to);
+    const d = parseImageJson(s.objs.get('dst/image.json')!);
+    expect(d.sizeBytes).toBe(to);
+    expect(d.segments.length).toBe(to / BLOCK_SIZE / SEGMENT_BLOCKS);
+    await expect(growImage(s.io, s.imageSha, to + 4096)).rejects.toThrow('bad size');
+  });
 });

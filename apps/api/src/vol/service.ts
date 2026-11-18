@@ -12,7 +12,7 @@ import { and, desc, eq, inArray, isNull, lt, or, sql, type SQL } from 'drizzle-o
 import { db } from '../db/client';
 import { retentionDb } from '../retentionDb';
 import { regionState, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumeTags } from '../db/schema';
-import { cfgBool, cfgNumber, K, volLimits } from '../config';
+import { cfgBool, cfgNumber, K, VOL_EAGER_EMPTY_MAX_GIB, volLimits } from '../config';
 import { publicRegionForDatacenter } from '../regions';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { COMMIT_ID_RE, VOLUME_ID_RE, TAG_NAME_RULE, newCommitId, newVolumeId, tempVolumeName, volumeNameProblem, validTagName } from './paths';
@@ -422,8 +422,12 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
   // At least the size a new volume of the org is made at (vol/grow.ts), never
   // its ceiling: from there it grows on demand like any volume
   // (growOnDemand), so a fork of a volume that holds little stays cheap to
-  // mount. A root disk keeps its sandbox's size: that is /resize's to change.
-  const growTo = opts.root || !cfgBool(K.VOL_FORK_GROW) ? 0 : volLimits(src.orgId).volNewGiB * GIB;
+  // mount. At most VOL_EAGER_EMPTY_MAX_GIB: an ext4 made at 100 GiB or less
+  // does not stretch to the classes an override reaches past VOL_GROW_MAX_GIB
+  // (past about 64 TiB its inode count overflows); a larger class is reached
+  // by a create at that class, whose empty image is made for it. A root disk
+  // keeps its sandbox's size: that is /resize's to change.
+  const growTo = opts.root || !cfgBool(K.VOL_FORK_GROW) ? 0 : Math.min(volLimits(src.orgId).volNewGiB, VOL_EAGER_EMPTY_MAX_GIB) * GIB;
   const grown = growTo > Number(at.sizeBytes) ? await growCommitFiles(s3, src.orgId, at, srcDir, dstDir, growTo) : null;
   if (!grown) await copyCommitFiles(s3, srcDir, dstDir, !indexPending(at), true);
   const ref = { ...refOf(at), ...(grown ?? {}) };
