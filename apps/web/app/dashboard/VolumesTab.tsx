@@ -10,12 +10,12 @@ import { BusyLabel } from '@/components/busy-label';
 import { PaneTabs } from '@/components/pane-tabs';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { useIsMobile } from '@/lib/use-is-mobile';
-import { SourceBadge, SourceSection } from './VolumeSource';
+import { BucketFields, SourceBadge, SourceSection } from './VolumeSource';
 import {
   attachMountUrl, buildAttach, collectDrop, commitAuthor, detachMountUrl, mountErrorText, suggestMountPath, commitKindLabel, commitResultLine, fmtVolBytes, hashChunks, joinVolPath,
   looksBinary, normalizeVolPath, planBatches, previewKind, shortCommit, uploadPlan, volBase, volCrumbs,
   volErrorText, volFileUrl, volPath, volQuery, volumeNameError, VOL_PREVIEW_TEXT_BYTES,
-  type HashedItem, type UploadPhase,
+  type HashedItem, type UploadPhase, emptySourceForm, sourceBody, sourceFormError, type SourceForm,
 } from '@/lib/volumes';
 const h = React.createElement as any;
 
@@ -316,7 +316,7 @@ function VolumeDetail({ api, ui, volume, initial, onClose, onChanged, onOpen }: 
           // A shared volume is always live; sync modes are a block volume's.
           v.type !== 'sharedfs' && h(SyncModeRow, { api, ui, v, onChanged: (nv: any) => { setV(nv); onChanged?.(); } }),
         ),
-    v !== null && h(SourceSection, { key: 'src-' + vid, api, ui, vol: vid, shared: v.type === 'sharedfs', initial: v.source ?? null, onChanged: committed }),
+    v !== null && h(SourceSection, { key: 'src-' + vid, api, ui, vol: vid, initial: v.source ?? null, onChanged: committed }),
     h(MountsSection, { api, ui, vol: vid, volName: v?.name, nonce, onChanged: committed }),
   );
 
@@ -660,7 +660,7 @@ const LinkGlyph = () => h('svg', { width: 14, height: 14, viewBox: '0 0 24 24', 
 const phaseLine = (p: UploadPhase) =>
   p.phase === 'hashing' ? `Reading ${p.done.toLocaleString()} of ${plural(p.total, 'file')}`
   : p.phase === 'planning' ? 'Checking which blocks the volume already has'
-  : p.phase === 'uploading' ? (p.total === 0 ? 'Every block is already stored' : `Sending ${p.done.toLocaleString()} of ${plural(p.total, 'block')} · ${fmtVolBytes(p.bytes ?? 0)}`)
+  : p.phase === 'uploading' ? (p.total === 0 ? 'Every block is already stored' : `Sending ${p.done.toLocaleString()} of ${plural(p.total, p.unit ?? 'block')} · ${fmtVolBytes(p.bytes ?? 0)}`)
   : 'Committing';
 
 function FileBrowser({ api, ui, vol, at, head, shared, onLatest, onCommitted }: any) {
@@ -675,9 +675,7 @@ function FileBrowser({ api, ui, vol, at, head, shared, onLatest, onCommitted }: 
   const dragDepth = useRef(0);
   const fileInput = useRef<HTMLInputElement | null>(null);
   const dirInput = useRef<HTMLInputElement | null>(null);
-  // A shared volume's files live in the shared file system, not in commits:
-  // the dashboard cannot write them yet, so it offers no upload.
-  const readOnly = !!at || !!shared;
+  const readOnly = !!at;
   const busy = !!prog;
 
   const fetchPage = useCallback(async (dir: string, after: string | null) =>
@@ -723,6 +721,7 @@ function FileBrowser({ api, ui, vol, at, head, shared, onLatest, onCommitted }: 
   // ── upload ──
   const upload = async (list: { file: File; rel: string }[], dirs: string[] = []) => {
     if (readOnly || busy || (!list.length && !dirs.length)) return;
+    if (shared) return uploadShared(list, dirs);
     const base = cwd;
     try {
       const hashed: HashedItem[] = [];
@@ -757,6 +756,43 @@ function FileBrowser({ api, ui, vol, at, head, shared, onLatest, onCommitted }: 
       afterCommit(n ? `Uploaded ${plural(n, 'file')}` : `Created ${plural(dirs.length, 'folder')}`, last);
     } catch (e: any) {
       toast.error(volErrorText(e));
+    } finally { setProg(null); }
+  };
+  // A shared volume has no commits: each file is one write through the
+  // shared file system (mounted sandboxes see it at once), each folder one
+  // mkdir. An existing file is replaced only after one confirm for all.
+  const uploadShared = async (list: { file: File; rel: string }[], dirs: string[]) => {
+    const base = cwd;
+    let overwrite = false, done = 0, bytes = 0;
+    try {
+      setProg({ phase: 'uploading', done: 0, total: list.length, bytes: 0, unit: 'file' });
+      for (const d of dirs) await api.post(volPath(vol, '/files/folder'), { path: joinVolPath(base, d) }, { quiet: true });
+      for (const it of list) {
+        const path = joinVolPath(base, it.rel);
+        for (;;) {
+          try {
+            await api.put(volPath(vol, '/files/content') + volQuery({ path, overwrite: overwrite ? 'true' : 'false' }), it.file,
+              { quiet: true, headers: { 'content-type': 'application/octet-stream' } });
+            break;
+          } catch (e: any) {
+            if (overwrite || e?.body?.code !== 'path_exists') throw e;
+            setProg(null);
+            const ok = await confirm({
+              title: 'Replace existing files?', body: `${path} already exists, and other files in this upload may too.\n\nThe current versions stay in the volume history.`,
+              confirmLabel: 'Replace', danger: true,
+            });
+            if (!ok) { toast.info(done ? `Uploaded ${plural(done, 'file')}; stopped at the first existing file` : 'Upload cancelled'); load(); return; }
+            overwrite = true;
+            setProg({ phase: 'uploading', done, total: list.length, bytes, unit: 'file' });
+          }
+        }
+        done++; bytes += it.file.size;
+        setProg({ phase: 'uploading', done, total: list.length, bytes, unit: 'file' });
+      }
+      afterCommit(list.length ? `Uploaded ${plural(list.length, 'file')}` : `Created ${plural(dirs.length, 'folder')}`, null);
+    } catch (e: any) {
+      toast.error(volErrorText(e));
+      if (done) load();
     } finally { setProg(null); }
   };
   const fromInput = (files: FileList | null) => {
@@ -874,10 +910,7 @@ function FileBrowser({ api, ui, vol, at, head, shared, onLatest, onCommitted }: 
             ? SkelRows([{ w: 200 }, { w: 60, num: true }, { w: 80, cls: 'hidden sm:table-cell' }, { type: 'btns', n: 3, cls: 'text-right' }], 6)
             : sorted.length === 0
               ? (err ? null : h('tr', null, h('td', { colSpan: 4, className: 'py-14 text-center text-[12px] text-zinc-500' },
-                  shared ? h(React.Fragment, null,
-                      h('div', { className: 'text-zinc-300 text-[13px] mb-1' }, 'No files to show yet.'),
-                      'Mount this volume in a sandbox to add files. Browsing a shared volume here comes later.')
-                  : readOnly ? 'This folder was empty at that commit.'
+                  readOnly ? 'This folder was empty at that commit.'
                   : h(React.Fragment, null,
                       h('div', { className: 'text-zinc-300 text-[13px] mb-1' }, cwd === '/' ? 'This volume is empty.' : 'This folder is empty.'),
                       'Drop files or folders here, or use Upload files.'))))
@@ -1157,24 +1190,22 @@ function CreateVolumeModal({ api, ui, onClose, onCreated }: any) {
     api.get('/v1/regions', { quiet: true }).then((rows: any) => { if (active) setRegions(Array.isArray(rows) ? rows : []); }).catch(() => {});
     return () => { active = false; };
   }, [api]);
-  // Sync an existing bucket: not available for shared volumes yet (see below).
+  // Sync an existing bucket: its objects are imported once the volume exists.
   const [fromBucket, setFromBucket] = useState(false);
+  const [src, setSrc] = useState<SourceForm>(emptySourceForm());
   const nameErr = name.trim() ? volumeNameError(name.trim()) : 'Enter a name.';
-  // Every volume made here is a shared volume, and a shared volume cannot
-  // sync a bucket yet (the API answers 422 source_unsupported): say so here
-  // and hold Create, rather than send a request that is refused.
-  const bucketBlocked = fromBucket;
+  const srcErr = fromBucket ? sourceFormError(src) : null;
   const submit = async () => {
-    if (nameErr || bucketBlocked || busy) return;
+    if (nameErr || srcErr || busy) return;
     setBusy(true); setErr('');
-    // A shared volume grows as it fills.
-    const body = { name: name.trim(), type: 'sharedfs', ...(region ? { region } : {}) };
+    // Every volume made here is a shared volume; it grows as it fills.
+    const body = { name: name.trim(), type: 'sharedfs', ...(region ? { region } : {}), ...(fromBucket ? { source: sourceBody(src) } : {}) };
     try { onCreated(await api.post('/v1/volumes', body, { quiet: true })); }
     catch (e: any) { setErr(volErrorText(e)); setBusy(false); }
   };
   const footer = h(React.Fragment, null,
     h('button', { className: 'btn-ghost', onClick: onClose, disabled: busy }, 'Cancel'),
-    h('button', { className: 'btn-primary', onClick: submit, disabled: busy || !!nameErr || bucketBlocked }, h(BusyLabel, { busy, idle: 'Create volume', working: 'Creating…' })));
+    h('button', { className: 'btn-primary', onClick: submit, disabled: busy || !!nameErr || !!srcErr }, h(BusyLabel, { busy, idle: 'Create volume', working: 'Creating…' })));
   const choice = (on: boolean, label: string, pick: () => void) => h('button', {
     type: 'button', role: 'radio', 'aria-checked': on, disabled: busy, onClick: pick,
     className: 'flex items-center gap-2 text-left text-[13px] border px-3 py-2 transition-colors ' +
@@ -1202,8 +1233,7 @@ function CreateVolumeModal({ api, ui, onClose, onCreated }: any) {
         h('div', { role: 'radiogroup', 'aria-label': 'Sync an existing bucket', className: 'grid grid-cols-1 sm:grid-cols-2 gap-2' },
           choice(!fromBucket, 'No', () => setFromBucket(false)),
           choice(fromBucket, 'Yes, connect S3, R2, GCS or Tigris', () => setFromBucket(true)))),
-      fromBucket ? h('div', { className: 'text-[12px] text-zinc-400 leading-relaxed', role: 'status' },
-        'Bucket sync is coming soon for shared volumes. Pick No to create this one empty.') : null,
+      fromBucket ? h(BucketFields, { api, value: src, onChange: setSrc, disabled: busy }) : null,
       h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-300' })));
 }
 

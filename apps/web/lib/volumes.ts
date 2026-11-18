@@ -259,7 +259,7 @@ export function looksBinary(bytes: Uint8Array): boolean {
 export type UploadItem = { file: Blob & { lastModified?: number }; path: string };
 export type HashedItem = UploadItem & { blocks: string[] };
 /** `bytes` counts file bytes sent; `wire`, what went over the network after compression. */
-export type UploadPhase = { phase: 'hashing' | 'planning' | 'uploading' | 'committing'; done: number; total: number; bytes?: number; wire?: number };
+export type UploadPhase = { phase: 'hashing' | 'planning' | 'uploading' | 'committing'; done: number; total: number; bytes?: number; wire?: number; unit?: 'file' };
 
 const hex = (buf: ArrayBuffer) => Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, '0')).join('');
 
