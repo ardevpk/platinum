@@ -2398,6 +2398,8 @@ export type VolLimits = {
   volMaxMountsPerSandbox: number; volMaxStoredGiB: number | null;
   /** The folder-mount cap in bytes (sub_path), at most volMaxGiB: volSubPathMaxGiB, else vol.subdir_max_bytes. */
   volSubPathMaxBytes: number;
+  /** The size class (GiB) a new volume is made at: volMaxGiB, at most VOL_NEW_MAX_GIB. It grows from there up to volMaxGiB. */
+  volNewGiB: number;
 };
 type VolDefaults = { volMaxCount: number; volMaxGiB: number; volCommitsPerMinute: number; volMaxMountsPerSandbox: number; volMaxStoredGiB?: number; volSubPathMaxGiB?: number };
 
@@ -2405,40 +2407,57 @@ type VolDefaults = { volMaxCount: number; volMaxGiB: number; volCommitsPerMinute
  * Code defaults per tier. A tier not listed here falls back to `free`. 0 is
  * unlimited for volMaxCount and volMaxStoredGiB. A tier without
  * volMaxStoredGiB stores at most volMaxCount x volMaxGiB x vol.stored_bytes_factor.
+ *
+ * volMaxGiB is the ceiling a volume grows to, not the size it is made at: a
+ * volume is made at volNewGiB and moves up a size class when a writable mount
+ * finds it half full (vol/grow.ts growTarget). Free keeps a fixed 10 GiB and
+ * 3 volumes. Every other tier has no volume count and the largest class as
+ * its ceiling; its stored budget is what the tier derived before that, with
+ * the default factor of 4, so what an org may store is unchanged:
+ *   t1:                     10 volumes x  50 GiB x 4 =  2000 GiB
+ *   t2, t3, t4, pro, enterprise: 25 x 100 GiB x 4 = 10000 GiB
+ *   ultra: 51200 GiB, as it was.
+ * Count is metadata (a row and a few objects while idle), so it is uncapped;
+ * what an org can actually consume is bounded by stored bytes and mounts.
  */
 export const VOL_TIER_DEFAULTS: Record<string, VolDefaults> = {
-  free:       { volMaxCount: 3,  volMaxGiB: 10,  volCommitsPerMinute: 30,  volMaxMountsPerSandbox: 8 },
-  t1:         { volMaxCount: 10, volMaxGiB: 50,  volCommitsPerMinute: 120, volMaxMountsPerSandbox: 8 },
-  t2:         { volMaxCount: 25, volMaxGiB: 100, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8 },
-  t3:         { volMaxCount: 25, volMaxGiB: 100, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8 },
-  t4:         { volMaxCount: 25, volMaxGiB: 100, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8 },
-  pro:        { volMaxCount: 25, volMaxGiB: 100, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8 },
-  enterprise: { volMaxCount: 25, volMaxGiB: 100, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8 },
-  // Count is metadata (a row and a few objects while idle), so it is uncapped;
-  // what an org can actually consume is bounded by stored bytes and mounts.
-  ultra:      { volMaxCount: 0,  volMaxGiB: 100, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 51200 },
+  free:       { volMaxCount: 3, volMaxGiB: 10,   volCommitsPerMinute: 30,  volMaxMountsPerSandbox: 8 },
+  t1:         { volMaxCount: 0, volMaxGiB: 1024, volCommitsPerMinute: 120, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 2000 },
+  t2:         { volMaxCount: 0, volMaxGiB: 1024, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 10000 },
+  t3:         { volMaxCount: 0, volMaxGiB: 1024, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 10000 },
+  t4:         { volMaxCount: 0, volMaxGiB: 1024, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 10000 },
+  pro:        { volMaxCount: 0, volMaxGiB: 1024, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 10000 },
+  enterprise: { volMaxCount: 0, volMaxGiB: 1024, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 10000 },
+  ultra:      { volMaxCount: 0, volMaxGiB: 1024, volCommitsPerMinute: 600, volMaxMountsPerSandbox: 8, volMaxStoredGiB: 51200 },
 };
 /**
  * The size classes an empty image exists for. volMaxGiB always resolves to one
- * of them. No tier defaults past 100: 250, 500 and 1024 are for per-org
- * overrides. An empty image stores only its ext4 metadata, so a bigger class
- * stores no more bytes when forked or held. Building the 1024 GiB one stores
- * 537 of its 1,048,576 blocks, but its scratch file briefly takes about 18 GiB
- * on the gateway host (mke2fs zero-ranges the inode tables under
- * lazy_itable_init=0), and a mount of it keeps a fully allocated dirty bitmap
- * of about 65 MiB per epoch on its host. It does hold more files: one inode per
- * 16 KiB (pt-volfs mkfs), so 16M at 250, 32M at 500 and 64M at 1024 against
- * 6.5M at 100. The ratio is the same in every class because a fork grown into
- * one (resize2fs) keeps its source's ratio anyway. A save indexes the whole
- * tree in one walk held to the host's walk budget (volimg walkcap.go, about
- * 8M paths of 136 bytes at its floor), so a tree past that stops saving
- * whatever its class.
+ * of them, and a volume grows through them (vol/grow.ts). An empty image
+ * stores only its ext4 metadata, so a bigger class stores no more bytes when
+ * forked or held. Building the 1024 GiB one stores 537 of its 1,048,576
+ * blocks, but its scratch file briefly takes about 18 GiB on the gateway host
+ * (mke2fs zero-ranges the inode tables under lazy_itable_init=0). What a
+ * bigger class does cost is per mount, on its host: a fully allocated dirty
+ * bitmap per write epoch (about 65 MiB at 1024 GiB, 6.5 MiB at 100) and the
+ * write sequence and image map in memory (about 40 MiB at 1024, 4 MiB at
+ * 100). That is why a volume is made small and grows, rather than made at its
+ * ceiling. A class holds one inode per 16 KiB (pt-volfs mkfs), so 16M at 250,
+ * 32M at 500 and 64M at 1024 against 6.5M at 100; a grown filesystem
+ * (resize2fs) keeps that ratio. A save indexes the whole tree in one walk held
+ * to the host's walk budget (volimg walkcap.go, about 8M paths of 136 bytes
+ * at its floor), so a tree past that stops saving whatever its class.
  */
 export const VOL_SIZE_CLASSES_GIB = [10, 50, 100, 250, 500, 1024] as const;
-/** The largest per-volume size an org override may ask for. */
+/** The largest per-volume size an org may grow to. */
 export const VOL_MAX_SIZE_CLASS_GIB = VOL_SIZE_CLASSES_GIB[VOL_SIZE_CLASSES_GIB.length - 1];
-/** The largest per-volume size a tier gives by default. */
-const VOL_TIER_MAX_GIB = Math.max(...Object.values(VOL_TIER_DEFAULTS).map((d) => d.volMaxGiB));
+/**
+ * The largest size a new volume is made at: every paid tier made its volumes
+ * at 100 GiB (t1 at 50) before they could grow, so a new volume costs a host
+ * what it did then, and a session on a new volume can still write as much as
+ * it could. Smaller would cost less per mount but cap the first session at
+ * the smaller class: a mount cannot grow while it runs.
+ */
+const VOL_NEW_MAX_GIB = 100;
 /** Volume limit fields an org override may carry. */
 export const VOL_LIMIT_FIELDS = ['volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB'] as const;
 
@@ -2467,6 +2486,7 @@ function resolveVolLimits(tierName: string, explicit: Record<string, unknown>): 
   return {
     volMaxCount: count > 0 ? count : null,
     volMaxGiB: sizeClass,
+    volNewGiB: Math.min(sizeClass, VOL_NEW_MAX_GIB),
     volCommitsPerMinute: Math.floor(pick('volCommitsPerMinute')!),
     // PRIVATE mounts (disks) per sandbox; node-share mounts never count. 8 is
     // MAX_PRIVATE_MOUNTS_PER_SANDBOX in vol/mounts.ts (not imported: mounts.ts
@@ -2715,14 +2735,21 @@ export async function patchOrgOverride(
     const old = { ...(next[orgId] ?? {}) };
     const entry = { ...old, ...set };
     for (const field of unset) delete entry[field];
-    // Past the tier sizes the derived stored budget (count x class x factor)
-    // grows with the class: 25 volumes at 1024 GiB derive 100 TiB. An override
-    // that raises the size names its stored budget (0 = unlimited) itself.
+    // Where a budget is derived (count x class x factor: a tier that names
+    // none, free), it grows with the class: 3 volumes at 1024 GiB derive 12
+    // TiB. An override that raises the size past its tier's then names its
+    // stored budget (0 = unlimited) itself. A tier that names its budget (all
+    // paid tiers) derives nothing, so a size override there needs none.
     // Judged only when the patch touches either field, so an unrelated patch
     // is never held up by an entry written before this rule.
-    if ((fields.includes('volMaxGiB') || fields.includes('volMaxStoredGiB'))
-      && Number(entry.volMaxGiB) > VOL_TIER_MAX_GIB && (entry.volMaxStoredGiB ?? '') === '') {
-      throw new Error(`volMaxGiB above ${VOL_TIER_MAX_GIB} needs an explicit volMaxStoredGiB on the same override (0 = unlimited)`);
+    if (fields.includes('volMaxGiB') || fields.includes('volMaxStoredGiB')) {
+      const tierName = typeof entry.tier === 'string' && entry.tier ? entry.tier : (orgTierName(orgId) ?? 'free');
+      const tierDef = VOL_TIER_DEFAULTS[tierName] ?? VOL_TIER_DEFAULTS.free!;
+      const tierGiB = resolveVolLimits(tierName, {}).volMaxGiB;
+      const derived = (tierBundle(tierName).volMaxStoredGiB ?? tierDef.volMaxStoredGiB ?? '') === '' && (entry.volMaxStoredGiB ?? '') === '';
+      if (derived && Number(entry.volMaxGiB) > tierGiB) {
+        throw new Error(`volMaxGiB above ${tierGiB} (tier ${tierName}) needs an explicit volMaxStoredGiB on the same override (0 = unlimited)`);
+      }
     }
     if (Object.keys(entry).length) next[orgId] = entry;
     else delete next[orgId];

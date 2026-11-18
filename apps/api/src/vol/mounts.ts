@@ -14,7 +14,7 @@ import { cfgBool, cfgNumber, K, rootDiskCapGb, volAsyncIndexEnabled, volLimits, 
 import { newMountId, VOLUME_ID_RE, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, mergeInputsLive, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { subPathImageMaxBytes } from './limits';
-import { resolveRef, resolveVolume, volumeFormat, VOL_FORMAT_CHUNKED } from './service';
+import { growOnDemand, resolveRef, resolveVolume, volumeFormat, VOL_FORMAT_CHUNKED } from './service';
 import { canMoveMount, guardedMountUpdate, HOST_LOSABLE_STATES, isMountState, type MountState } from './volumeMountState';
 import { clearSubCurrent, DRIVE_SYNC_MIN_VOL_V } from './driveSync';
 import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
@@ -906,6 +906,12 @@ export async function prepareOne(
   const waited = await waitForDepartingWriters(vol, settleBy - Date.now(), s.subdir, { refuse: true, ...(seen ? { first: seen.departing } : {}) });
   vol = (!waited && seen ? seen.vol : await resolveVolume(orgId, s.volume)) ?? vol;
   mark('pm_departing');
+  // A writer of a volume past half full opens on the next size class
+  // (service.ts growOnDemand), after any departing writer landed and before
+  // the head is read. Almost always a check of the row in hand; a grow moves
+  // the head, so the snapshot read with the old one is not used.
+  const grown = s.readOnly ? null : await growOnDemand(vol);
+  if (grown) { vol = grown; mark('pm_grow'); }
   if (!vol.headCommitId) throw withHoldCode(new VolConflict(503, 'unavailable', `volume ${vol.name} has no head yet`), 'volume_head_missing');
   // The head is the one just read: its commit row goes out with the checks (a
   // read, judged after them). A subdir is stat-ed at that same commit
@@ -914,7 +920,7 @@ export async function prepareOne(
   const headAt = vol.headCommitId;
   // Only the no-wait path owns this snapshot. Once a departing writer has
   // landed, all dependent facts must be read again against the refreshed head.
-  const initial = !waited && seen ? seen : null;
+  const initial = !waited && !grown && seen ? seen : null;
   const headRead = initial?.head?.id === headAt ? Promise.resolve(initial.head) : commitById(headAt);
   headRead.catch(() => {});
   // The folder's image at that head goes out with it too: in steady state it

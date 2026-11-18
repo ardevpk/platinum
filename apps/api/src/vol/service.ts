@@ -20,10 +20,11 @@ import { tagsJson, type CommitRef } from './format';
 import { volS3, volStorageFingerprint, commitDir, objKey, platformObjKey, trashKey, platformEmptyDir, tagsKey, copyObject, deleteObject, getObject, putObject, withS3Retry, isNotFound, type VolS3 } from './s3';
 import { pickGatewayHost } from './gateway';
 import { ensureMetaFlushed, readWithMetaFallback } from './meta';
-import { growImage } from './grow';
+import { growImage, growTarget } from './grow';
+import { volumeSizeCap } from './limits';
 import { appendHead, commitById, indexPending, refOf, VolConflict, writeCommitJson, type CommitRecord, type VolumeRecord } from './commits';
 import { headKey, notifyVol } from './events';
-import { scheduleDriveSync } from './driveSync';
+import { scheduleDriveSync, scheduleDriveSyncSameTree } from './driveSync';
 import { publishVolume, unpublishVolume } from './directory';
 
 type Tx = any;
@@ -105,6 +106,8 @@ export function serializeCommit(c: CommitRecord, tags: string[] = [], withOverwr
       changed_paths: Number(st.changedPaths ?? st.changed_paths ?? 0), deleted_paths: Number(st.deletedPaths ?? st.deleted_paths ?? 0),
       dirty_blocks: Number(st.dirtyBlocks ?? st.dirty_blocks ?? 0), uploaded_blocks: Number(st.uploadedBlocks ?? st.uploaded_blocks ?? 0),
       uploaded_bytes: Number(st.uploadedBytes ?? st.uploaded_bytes ?? 0), duration_ms: Number(st.durationMs ?? st.duration_ms ?? 0),
+      // Only on the restore commit that grew the volume (growOnDemand): the image size it grew from.
+      ...(st.grown_from_bytes != null ? { grown_from_bytes: Number(st.grown_from_bytes) } : {}),
     },
   };
   if (withOverwritten) {
@@ -198,6 +201,28 @@ async function copyBootTrace(s3: VolS3, srcDir: string, dstDir: string): Promise
 }
 
 /**
+ * A commit's files under dstDir with its image grown to toBytes (vol/grow.ts),
+ * or null when the image is already at least that big (nothing is written).
+ * Growing only appends blocks, so the source's index and boot trace still
+ * describe the grown image and are copied as they are.
+ */
+async function growCommitFiles(s3: VolS3, orgId: string, at: CommitRecord, srcDir: string, dstDir: string, toBytes: number): Promise<{ imageSha: string; sizeBytes: number } | null> {
+  const grown = await growImage({
+    image: () => readWithMetaFallback(s3, `${srcDir}image.json`, orgId, 'image', at.imageSha, at.id),
+    // Where a mount reads it (volimg getObject): the org, its trash, then
+    // _platform. A root volume's or an empty image's segments a commit never
+    // rewrote are the seed's, under _platform only.
+    segment: async (sha) => await readWithMetaFallback(s3, objKey(s3.cfg, orgId, 'maps', sha), orgId, 'maps', sha)
+      ?? await getObject(s3, trashKey(s3.cfg, orgId, 'maps', sha))
+      ?? await getObject(s3, platformObjKey(s3.cfg, 'maps', sha)),
+    putSegment: (sha, body) => withS3Retry(() => putObject(s3, objKey(s3.cfg, orgId, 'maps', sha), body)),
+    putImage: (body) => withS3Retry(() => putObject(s3, `${dstDir}image.json`, body)),
+  }, at.imageSha, toBytes);
+  if (grown) await Promise.all([indexPending(at) ? Promise.resolve() : copyObject(s3, `${srcDir}index.bin`, `${dstDir}index.bin`), copyBootTrace(s3, srcDir, dstDir)]);
+  return grown;
+}
+
+/**
  * The volume-count limit, under the per-org advisory lock (contract section 12).
  * `lock` false: the same check without the lock, outside any transaction, so
  * a create that is going to be refused is refused before it copies anything;
@@ -282,7 +307,9 @@ export async function createVolume(orgId: string, opts: {
   // Only commands go to this host here (the empty image); a file call later moves the gateway if it cannot be dialled.
   const gw = await pickGatewayHost(volStorageFingerprint(s3.cfg), null, undefined, 1, false);
   if (!gw) throw new VolConflict(503, 'unavailable', 'no volume-capable host matches this control plane\'s object storage configuration; retry shortly', { retry_after: 5 });
-  const sizeGiB = volLimits(orgId).volMaxGiB;
+  // Made at the org's new-volume class, not its ceiling: it grows on demand
+  // (growOnDemand), and a mount's host costs scale with the image size.
+  const sizeGiB = volLimits(orgId).volNewGiB;
   const empty = await emptyImage(gw.fingerprint, sizeGiB);
   if (!empty) {
     await ensureEmptyImage(gw.fingerprint, sizeGiB, gw.id).catch((e) => console.warn(`[vol] mkempty enqueue: ${e?.message ?? e}`));
@@ -392,23 +419,13 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
   await ensureMetaFlushed(at);
   const srcDir = commitDir(s3.cfg, src.orgId, src.id, at.id);
   const dstDir = commitDir(s3.cfg, src.orgId, id, commitId);
-  // Grown to the org's current per-volume size (vol/grow.ts). A root disk
-  // keeps its sandbox's size: that is /resize's to change.
-  const growTo = opts.root || !cfgBool(K.VOL_FORK_GROW) ? 0 : volLimits(src.orgId).volMaxGiB * GIB;
-  const grown = growTo > Number(at.sizeBytes) ? await growImage({
-    image: () => readWithMetaFallback(s3, `${srcDir}image.json`, src.orgId, 'image', at.imageSha, at.id),
-    // Where a mount reads it (volimg getObject): the org, its trash, then
-    // _platform. A root volume's or an empty image's segments a commit never
-    // rewrote are the seed's, under _platform only.
-    segment: async (sha) => await readWithMetaFallback(s3, objKey(s3.cfg, src.orgId, 'maps', sha), src.orgId, 'maps', sha)
-      ?? await getObject(s3, trashKey(s3.cfg, src.orgId, 'maps', sha))
-      ?? await getObject(s3, platformObjKey(s3.cfg, 'maps', sha)),
-    putSegment: (sha, body) => withS3Retry(() => putObject(s3, objKey(s3.cfg, src.orgId, 'maps', sha), body)),
-    putImage: (body) => withS3Retry(() => putObject(s3, `${dstDir}image.json`, body)),
-  }, at.imageSha, growTo) : null;
-  // Growing only appends blocks, so the source's boot trace still names the same ones.
-  if (grown) await Promise.all([indexPending(at) ? Promise.resolve() : copyObject(s3, `${srcDir}index.bin`, `${dstDir}index.bin`), copyBootTrace(s3, srcDir, dstDir)]);
-  else await copyCommitFiles(s3, srcDir, dstDir, !indexPending(at), true);
+  // At least the size a new volume of the org is made at (vol/grow.ts), never
+  // its ceiling: from there it grows on demand like any volume
+  // (growOnDemand), so a fork of a volume that holds little stays cheap to
+  // mount. A root disk keeps its sandbox's size: that is /resize's to change.
+  const growTo = opts.root || !cfgBool(K.VOL_FORK_GROW) ? 0 : volLimits(src.orgId).volNewGiB * GIB;
+  const grown = growTo > Number(at.sizeBytes) ? await growCommitFiles(s3, src.orgId, at, srcDir, dstDir, growTo) : null;
+  if (!grown) await copyCommitFiles(s3, srcDir, dstDir, !indexPending(at), true);
   const ref = { ...refOf(at), ...(grown ?? {}) };
   let head: CommitRecord | null = null;
   let row: VolumeRecord;
@@ -453,6 +470,107 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
   if (head) void writeCommitJson(head);
   void publishVolume(row);
   return row;
+}
+
+/**
+ * What keeps a volume's head from moving to a grown image: a writer that
+ * could still commit on the current one. A live writable mount or an open
+ * node replica (their commits would be merged, which is safe, see
+ * submitCommit, but would stay merges until they remount); any exclusive
+ * mount, parked ones included (one writer that only fast-forwards the head
+ * it holds: a head moved under it fences it for good); a merge queued or
+ * running (its hand-off is judged against the head it was dispatched on).
+ * A parked shared mount is not: a start re-points it at head.
+ */
+const growBlocked = (volumeId: string) => sql`
+  SELECT EXISTS (SELECT 1 FROM volume_mounts WHERE volume_id = ${volumeId} AND unmounted_at IS NULL
+                    AND (exclusive OR (NOT read_only AND state IN (${sql.join(LIVE_MOUNT_STATES.map((s) => sql`${s}`), sql`, `)}))))
+      OR EXISTS (SELECT 1 FROM volume_node_replicas WHERE volume_id = ${volumeId} AND closed_at IS NULL)
+      OR EXISTS (SELECT 1 FROM volume_merge_jobs WHERE volume_id = ${volumeId} AND state IN ('pending', 'running')) AS blocked`;
+
+const growing = new Map<string, Promise<VolumeRecord | null>>();
+
+/**
+ * Move a volume up one size class when its filesystem is past
+ * GROW_AT_FULLNESS (vol/grow.ts growTarget), up to its org's volMaxGiB, so
+ * nobody picks a size or hits one while a bigger class is allowed. Called as
+ * a writable mount is prepared, before it reads the head: the mount opens on
+ * the bigger image and the guest grows its ext4 into it, online (invm-agent
+ * growMountedVolume). A mount cannot grow while it runs (a ublk device keeps
+ * its size), so this is the one point a volume grows at.
+ *
+ * The new head is a `restore` commit of the old head on the bigger image:
+ * the same files and blocks, the new space holes (nothing is uploaded), and
+ * stats.grown_from_bytes says why it is there. It moves the head only while
+ * nothing else writes the volume (growBlocked); a volume in use grows at a
+ * mount after its writers have left. A volume whose head is not durable yet
+ * (fast-acknowledged blocks still on a host) or whose index has not landed
+ * waits too: both are settled against the head they were made on.
+ *
+ * Returns the volume as grown, or null when it stays (most calls: a check of
+ * the row in hand, no round trip). Never throws and never shrinks: a failure
+ * leaves the volume as it was, and a full one answers ENOSPC in the guest as
+ * before.
+ */
+export async function growOnDemand(vol: VolumeRecord): Promise<VolumeRecord | null> {
+  if (vol.mountPath === '/' || vol.deletedAt || !vol.headCommitId) return null;
+  const to = growTarget({ sizeBytes: volumeSizeCap(vol), logicalBytes: Number(vol.logicalBytes), fileCount: Number(vol.fileCount) }, volLimits(vol.orgId).volMaxGiB);
+  if (!to || Number(vol.durableSeq) < Number(vol.commitSeq)) return null;
+  const running = growing.get(vol.id);
+  if (running) return running;
+  const p = growHead(vol, to).catch((e: any) => {
+    console.warn(`[vol] grow ${vol.id} to ${to}: ${e?.message ?? e} (stays at its size)`);
+    return null;
+  }).finally(() => growing.delete(vol.id));
+  growing.set(vol.id, p);
+  return p;
+}
+
+async function growHead(vol: VolumeRecord, to: number): Promise<VolumeRecord | null> {
+  const [pre] = await db.execute(growBlocked(vol.id)) as Array<{ blocked: boolean }>;
+  if (pre?.blocked) return null;
+  const head = await commitById(vol.headCommitId!);
+  if (!head || head.purgedAt || indexPending(head) || Number(head.sizeBytes) >= to) return null;
+  const s3 = requireS3();
+  await ensureMetaFlushed(head);
+  const commitId = newCommitId();
+  const grown = await growCommitFiles(s3, vol.orgId, head, commitDir(s3.cfg, vol.orgId, vol.id, head.id), commitDir(s3.cfg, vol.orgId, vol.id, commitId), to);
+  if (!grown) return null;
+  let row: CommitRecord | null = null;
+  try {
+    row = await db.transaction(async (tx: Tx) => {
+      // The lock every mount create of this volume takes (createMounts.ts),
+      // tried, not waited for: a create in flight wins, and the next mount
+      // asks again.
+      const [{ ok }] = await tx.execute(sql`SELECT pg_try_advisory_xact_lock(hashtext(${`rootvol:${vol.id}`})) AS ok`) as Array<{ ok: boolean }>;
+      if (!ok) return null;
+      const [locked] = await tx.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1).for('update');
+      if (!locked || locked.deletedAt || locked.headCommitId !== head.id || Number(locked.durableSeq) < Number(locked.commitSeq)) return null;
+      const [now] = await tx.execute(growBlocked(vol.id)) as Array<{ blocked: boolean }>;
+      if (now?.blocked) return null;
+      const c = await appendHead(tx, locked, {
+        id: commitId, kind: 'restore', ref: { ...refOf(head), ...grown, commitId }, logicalBytes: Number(head.logicalBytes), fileCount: Number(head.fileCount),
+        authorKind: 'system', authorId: null, baseId: head.id, stats: { grown_from_bytes: Number(head.sizeBytes) },
+      });
+      await tx.update(volumes).set({ sizeGb: Math.ceil(grown.sizeBytes / GIB), maxBytes: grown.sizeBytes }).where(eq(volumes.id, vol.id));
+      return c;
+    });
+  } catch (e) {
+    await discardPreparedRestore(vol, commitId);
+    throw e;
+  }
+  if (!row) {
+    await discardPreparedRestore(vol, commitId);
+    return null;
+  }
+  const c = row as CommitRecord;
+  console.log(`[vol] grew ${vol.id} from ${Number(head.sizeBytes)} to ${grown.sizeBytes} bytes at ${c.id}`);
+  void writeCommitJson(c);
+  notifyVol(headKey(vol.id));
+  // The same files: a read-only view of the old head is current, not behind.
+  void scheduleDriveSyncSameTree(vol.id, head.id, c.id);
+  const [fresh] = await db.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1);
+  return fresh ?? null;
 }
 
 /** A new head (kind `restore`) whose image is a byte copy of `to`. Pending merges land on top of it. */
