@@ -62,6 +62,9 @@ submit)
 status)
   [ "${#A[@]}" -eq 2 ] && [[ ${A[1]} =~ ^[0-9a-f]{40}$ ]] || { echo '{"error":"usage: status <sha40>"}'; exit 2; }
   SHA=${A[1]}
+  # The controller asks about every eligible open PR's pending head each pass: the stamp tells the worker which
+  # queued heads it still cares about (pr-dynamic-worker.py POLL; a closed PR's head is dropped, 2026-11-18).
+  mkdir -p /var/lib/pr-dynamic/polled 2>/dev/null && touch "/var/lib/pr-dynamic/polled/$SHA" 2>/dev/null || true
   # 16 KiB: a result carries each named check's before (the reference run's row) beside its own numbers.
   if [ -s "$R/$SHA.json" ]; then head -c 16384 "$R/$SHA.json"; echo
   elif compgen -G "$Q/*-$SHA" >/dev/null; then echo '{"state":"queued"}'

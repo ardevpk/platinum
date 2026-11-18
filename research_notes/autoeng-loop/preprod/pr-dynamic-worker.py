@@ -132,6 +132,35 @@ def queued_in(q):
 # queued moves when this ships.
 FIRST = "/var/lib/pr-dynamic/first-seen"
 
+# What the controller still asks about (2026-11-18). Every controller pass (GitHub's 5-min schedule, run 5-10 min
+# late) reads `status` for the pending head of every eligible open PR, and the bridge stamps POLL/<sha> on each read.
+# A head the controller stopped asking about, while it keeps asking about others, belongs to a PR that was closed,
+# merged at another commit, or left the eligible set: running it tests nothing anyone will read. 2026-11-18 07:50Z:
+# #3542 (closed 11-17 15:54) took a whole-suite lane run (~20 min) while #3574, the fix for main's red api-unit,
+# waited 35th; #3573 and #3575 (closed as duplicates) were queued behind it. A head with no stamp yet (submitted in
+# this pass, or queued before the bridge stamped) is kept, and so is everything while the controller itself is quiet
+# (no stamp at all within CONTROLLER_ALIVE_S: a GitHub or runner outage must not empty the queue).
+POLL = "/var/lib/pr-dynamic/polled"
+ABANDONED_S = 3600
+CONTROLLER_ALIVE_S = 20 * 60
+
+
+def abandoned(sha, d=None, now=None):
+    """Seconds since the controller last asked about `sha`, when it has stopped (see POLL), else None."""
+    d = POLL if d is None else d
+    now = time.time() if now is None else now
+    try:
+        stamps = [e.stat().st_mtime for e in os.scandir(d) if e.is_file()]
+    except OSError:
+        return None
+    if not stamps or now - max(stamps) > CONTROLLER_ALIVE_S:
+        return None                     # the controller is not proven alive: keep every head
+    try:
+        age = now - os.stat(os.path.join(d, sha)).st_mtime
+    except OSError:
+        return None                     # never asked about yet: new, or queued before the stamps
+    return age if age > ABANDONED_S else None
+
 
 def place_of(pr, mtime, d=None, since=None):
     """The PR's place in line: its recorded first sight, else this head's mtime, recorded now. A PR first seen now
@@ -1156,6 +1185,14 @@ def pr_heads():
         if newer:
             write_result(pr, sha, "error", f"superseded by {newer[:9]} (queued after it): not run")
             log(f"#{pr} {sha[:9]}: superseded by {newer[:9]}; dropped from the queue")
+            _unlink(path)
+            continue
+        quiet = abandoned(sha)
+        if quiet is not None:
+            write_result(pr, sha, "error", f"the controller stopped asking for this head {int(quiet // 60)} min ago"
+                                           f" (PR closed, merged or no longer eligible): not run")
+            log(f"#{pr} {sha[:9]}: the controller has not asked for it in {int(quiet // 60)} min while it asks for"
+                f" others (closed or no longer eligible); dropped from the queue")
             _unlink(path)
             continue
         live.append((place_of(pr, m, since=since), pr, sha, path))

@@ -277,9 +277,10 @@ class QueueOrder(unittest.TestCase):
         self.t = [tempfile.TemporaryDirectory() for _ in range(5)]
         self.q, self.gq, self.res, self.gres, self.first = (t.name for t in self.t)
         self.ran = []
-        self.saved = {k: getattr(w, k) for k in ("Q", "GQ", "RES", "GRES", "FIRST", "run_one", "run_gate", "log", "sh",
-                                                 "prune_files", "prune_old", "LAST_KIND")}
+        self.saved = {k: getattr(w, k) for k in ("Q", "GQ", "RES", "GRES", "FIRST", "POLL", "run_one", "run_gate", "log",
+                                                 "sh", "prune_files", "prune_old", "LAST_KIND")}
         w.Q, w.GQ, w.RES, w.GRES, w.FIRST = self.q, self.gq, self.res, self.gres, self.first
+        self.tpoll = tempfile.TemporaryDirectory(); self.poll = w.POLL = self.tpoll.name
         w.LAST_KIND = os.path.join(self.gres, "last_kind")
         w.run_one = lambda pr, sha, mode="": self.ran.append(("pr", pr, sha))
         w.run_gate = lambda sha, key=None: (self.ran.append(("gate", sha)) or ("success", "PASS", {}))
@@ -293,6 +294,7 @@ class QueueOrder(unittest.TestCase):
             setattr(w, k, v)
         for t in self.t:
             t.cleanup()
+        self.tpoll.cleanup()
 
     def put(self, d, name, age):
         p = os.path.join(d, name)
@@ -376,6 +378,40 @@ class QueueOrder(unittest.TestCase):
         self.queued_as(f"3302-{p2}", 500, "prio")
         self.put(self.gq, g, 550)
         self.assertEqual(self.drain(), [("pr", 3301, p1), ("gate", g), ("pr", 3302, p2)])
+
+    # ── a head the controller stopped asking about is dropped (2026-11-18) ──
+
+    def test_a_head_the_controller_stopped_asking_about_is_dropped_while_it_asks_about_others(self):
+        closed, live = "c" * 40, "d" * 40
+        self.put(self.q, f"3542-{closed}", 9000)
+        self.put(self.q, f"3574-{live}", 600)
+        self.put(self.poll, closed, 2 * 3600)          # last asked 2 h ago: the PR closed
+        self.put(self.poll, live, 60)                  # asked a minute ago: the controller is alive
+        self.assertEqual(self.drain(), [("pr", 3574, live)])
+        r = json.load(open(os.path.join(self.res, closed + ".json")))
+        self.assertEqual(r["state"], "error")
+        self.assertIn("stopped asking", r["description"])
+
+    def test_everything_runs_while_the_controller_is_quiet_and_unstamped_heads_are_kept(self):
+        a, b, c = "a" * 40, "b" * 40, "e" * 40
+        self.put(self.q, f"3300-{a}", 9000)
+        self.put(self.q, f"3301-{b}", 600)
+        self.put(self.poll, a, 2 * 3600)
+        self.put(self.poll, b, 2 * 3600)               # nothing asked for 2 h: a GitHub outage, not two closed PRs
+        self.assertEqual(self.drain(), [("pr", 3300, a), ("pr", 3301, b)])
+        self.ran.clear()
+        self.put(self.q, f"3302-{c}", 30)              # submitted in this pass: no stamp yet
+        self.put(self.poll, "f" * 40, 10)              # the controller is alive
+        self.assertEqual(self.drain(), [("pr", 3302, c)])
+
+    def test_abandoned_reads_age_only_past_the_limit(self):
+        now = time.time()
+        self.put(self.poll, "1" * 40, 30 * 60)
+        self.put(self.poll, "2" * 40, 61 * 60)
+        self.put(self.poll, "3" * 40, 5)
+        self.assertIsNone(w.abandoned("1" * 40, now=now))          # 30 min: a slow controller, not gone
+        self.assertGreater(w.abandoned("2" * 40, now=now), 3600)
+        self.assertIsNone(w.abandoned("9" * 40, now=now))          # never stamped
 
     # ── the place in line is the worker's, not the file's (2026-11-16) ──
 
