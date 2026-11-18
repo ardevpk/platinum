@@ -1261,8 +1261,11 @@ async function sharedfsPut(c: any, vol: VolumeRecord, path: string): Promise<Res
   return c.json({ outcome: 'written', commit_id: null, stamp: r.stamp, path: `/${path}`, size: Number(r.entry.size), version: r.entry.fp }, 201);
 }
 
-/** A shared-volume write streams through (never buffered when its length is declared): up to one S3 object's size. */
-const SHAREDFS_PUT_MAX_BYTES = 5 * 1024 ** 3;
+/**
+ * A shared-volume write streams through (never buffered when its length is
+ * declared), so the only cap is the server's request body limit.
+ */
+const SHAREDFS_PUT_MAX_BYTES = MAX_REQUEST_BODY_BYTES;
 
 /** Routes a shared volume answers 422 on: they work on block commits. */
 const SHAREDFS_BLOCK_ONLY = 'this works on block volumes only; on a shared volume write files with PUT /files/content and create folders with POST /files/folder';
