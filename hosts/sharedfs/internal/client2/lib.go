@@ -5,6 +5,7 @@ package client2
 // data cache and publish (data.go), fsync = flushFor.
 
 import (
+	"io"
 	"syscall"
 	"time"
 
@@ -71,6 +72,85 @@ func (c *Client) LibWriteFile(ino uint64, data []byte, trunc bool) syscall.Errno
 
 func (c *Client) LibRename(p1 uint64, n1 string, p2 uint64, n2 string) syscall.Errno {
 	return c.renameEntry(p1, n1, p2, n2, 0)
+}
+
+// LibRenameFlags is LibRename with rename(2) flags (wire2.ORename:
+// RENAME_NOREPLACE = 1, RENAME_EXCHANGE = 2).
+func (c *Client) LibRenameFlags(p1 uint64, n1 string, p2 uint64, n2 string, flags uint32) syscall.Errno {
+	return c.renameEntry(p1, n1, p2, n2, flags)
+}
+
+// LibCreate: open(O_CREAT|O_EXCL) of an empty file, closed at once.
+func (c *Client) LibCreate(parent uint64, name string, mode uint32) (uint64, syscall.Errno) {
+	in, _, errno := c.createEntry(wire2.OCreate, parent, name, mode, 0, 0, true, "", 0)
+	if errno != 0 {
+		return 0, errno
+	}
+	return in.Ino, 0
+}
+
+// LibWriteFrom: open(O_WRONLY|O_TRUNC), copy r in from offset 0 in
+// ChunkSize pieces, close (publish). The bytes go through the same data
+// cache and publish as a FUSE write, so a file of any size is never held
+// in memory. Returns the bytes written.
+func (c *Client) LibWriteFrom(ino uint64, r io.Reader) (int64, syscall.Errno) {
+	fd, _ := c.file(ino)
+	fd, errno := c.liveFD(ino, fd, func(fd *fileData) syscall.Errno {
+		in, errno := c.getattr(ino, true)
+		if errno != 0 {
+			return errno
+		}
+		fd.observe(in)
+		return 0
+	})
+	if errno != 0 {
+		return 0, errno
+	}
+	err := fd.ensureCurrent()
+	fd.opens++
+	fd.writers++
+	fd.mu.Unlock()
+	defer func() {
+		fd.mu.Lock()
+		fd.opens--
+		fd.writers--
+		fd.mu.Unlock()
+		fd.closeIdle()
+	}()
+	if err != nil {
+		return 0, syscall.EIO
+	}
+	if err := fd.truncate(0); err != nil {
+		return 0, syscall.EIO
+	}
+	buf := make([]byte, wire2.ChunkSize)
+	var off int64
+	for {
+		n, rerr := io.ReadFull(r, buf)
+		if n > 0 {
+			if _, err := fd.write(buf[:n], off); err != nil {
+				return off, syscall.EIO
+			}
+			off += int64(n)
+		}
+		if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
+			break
+		}
+		if rerr != nil {
+			return off, syscall.EIO
+		}
+	}
+	return off, fd.publish()
+}
+
+// LibSetMtime: utimes(2) of the modification time only (unix ns).
+func (c *Client) LibSetMtime(ino uint64, mtimeNs int64) (*wire2.Inode, syscall.Errno) {
+	return c.setattrEntry(wire2.Req{Op: wire2.OSetattr, Ino: ino, Set: wire2.SetMtime, Mtime: mtimeNs})
+}
+
+// LibReaddir: the entries of a dir (the mount's view: cache or metad).
+func (c *Client) LibReaddir(ino uint64) ([]wire2.Dirent, syscall.Errno) {
+	return c.readdir(ino)
 }
 
 // PauseApplyForTest stalls this client's event applier for d (checker fault

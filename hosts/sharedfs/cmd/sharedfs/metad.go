@@ -5,11 +5,14 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/fileapi"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad"
 )
 
@@ -89,6 +92,8 @@ func runMetad(args []string) error {
 	fs.StringVar(&cfg.Durability, "durability", "", "chunk PUT ack after: node | peer | s3")
 	fs.IntVar(&cfg.InlineKeep, "inline-keep", 0, "files up to this size stay inline; larger ones up to 8 KiB become deduped chunks (0 = 64, -1 = old: all <= 8 KiB inline)")
 	cacheMax := fs.String("cache-max", "0", "local chunk cache size (e.g. 200G; 0 = unbounded)")
+	filesAddr := fs.String("files", "", "serve the control plane's file API on this addr (\"\" = off); token from env SFS_FILES_TOKEN")
+	filesCache := fs.String("files-cache", "", "data cache of the file API's writers (default: <chunks>/../files-cache)")
 	fs.Parse(args)
 	cfg.S3Access, cfg.S3Secret = os.Getenv("S3_ACCESS_KEY"), os.Getenv("S3_SECRET_KEY")
 	var err error
@@ -96,7 +101,52 @@ func runMetad(args []string) error {
 		return err
 	}
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	if *filesAddr != "" {
+		if err := startFiles(cfg, *filesAddr, *filesCache); err != nil {
+			return err
+		}
+	}
 	return metad.Run(cfg)
+}
+
+// startFiles serves the file API (internal/fileapi) next to this metad. It
+// reaches metad over loopback as any client would; the listener takes the
+// same source allow list as metad's own ports, and every request needs the
+// bearer token.
+func startFiles(cfg metad.Config, addr, cache string) error {
+	if cache == "" {
+		cache = filepath.Join(filepath.Dir(filepath.Clean(cfg.Chunks)), "files-cache")
+	}
+	api, err := fileapi.New(fileapi.Config{
+		Metad: loopbackOf(cfg.Listen), MetadHTTP: loopbackOf(cfg.HTTP),
+		Token: os.Getenv("SFS_FILES_TOKEN"), Cache: cache,
+	})
+	if err != nil {
+		return err
+	}
+	allow, err := metad.ParseAllow(cfg.Allow)
+	if err != nil {
+		return err
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	log.Printf("metad file API listening on %s", ln.Addr())
+	go func() { log.Printf("metad file API stopped: %v", api.Serve(metad.WrapAllow(ln, allow, "files"))) }()
+	return nil
+}
+
+// loopbackOf: a listen addr as this host dials it (0.0.0.0 / :: / "" -> loopback).
+func loopbackOf(listen string) string {
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return listen
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port)
 }
 
 func runMetadWipe(args []string) error {
