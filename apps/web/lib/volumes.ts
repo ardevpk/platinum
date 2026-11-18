@@ -435,3 +435,65 @@ export async function collectDrop(dt: DataTransfer): Promise<{ files: { file: Fi
   for (const e of entries) await walk(e, '');
   return { files, dirs };
 }
+
+// ── a connected bucket ───────────────────────────────────────────────────
+
+export type SourceProviderId = 'aws' | 'r2' | 'gcs' | 'tigris' | 'custom';
+
+/** The providers a volume can connect to, with what each preset fills in. */
+export const SOURCE_PROVIDERS: Array<{ id: SourceProviderId; label: string; region: string | null; endpoint: string | null; endpointHint?: string }> = [
+  { id: 'aws', label: 'Amazon S3', region: 'us-east-1', endpoint: null },
+  { id: 'r2', label: 'Cloudflare R2', region: null, endpoint: '', endpointHint: 'https://<account id>.r2.cloudflarestorage.com' },
+  { id: 'gcs', label: 'Google Cloud Storage', region: null, endpoint: 'https://storage.googleapis.com' },
+  { id: 'tigris', label: 'Tigris', region: null, endpoint: 'https://t3.storage.dev' },
+  { id: 'custom', label: 'Custom S3 endpoint', region: 'us-east-1', endpoint: '', endpointHint: 'https://s3.example.com' },
+];
+
+export type SourceForm = { provider: SourceProviderId; bucket: string; prefix: string; region: string; endpoint: string; accessKeyId: string; secretAccessKey: string };
+
+export function emptySourceForm(provider: SourceProviderId = 'aws'): SourceForm {
+  const p = SOURCE_PROVIDERS.find((x) => x.id === provider)!;
+  return { provider, bucket: '', prefix: '', region: p.region ?? '', endpoint: p.endpoint ?? '', accessKeyId: '', secretAccessKey: '' };
+}
+
+/** Switch provider, keeping what the user typed that still applies. */
+export function withProvider(f: SourceForm, provider: SourceProviderId): SourceForm {
+  const p = SOURCE_PROVIDERS.find((x) => x.id === provider)!;
+  return { ...f, provider, region: p.region ?? '', endpoint: p.endpoint ?? '' };
+}
+
+/** The first thing missing, or null when the form can be sent. */
+export function sourceFormError(f: SourceForm): string | null {
+  if (!f.bucket.trim()) return 'Enter the bucket name.';
+  const p = SOURCE_PROVIDERS.find((x) => x.id === f.provider)!;
+  if (p.endpoint === '' && !/^https:\/\/[^\s/]+\/?$/.test(f.endpoint.trim())) return 'Enter the https endpoint.';
+  if (!f.accessKeyId.trim()) return 'Enter the access key.';
+  if (!f.secretAccessKey) return 'Enter the secret.';
+  return null;
+}
+
+/** The API's `source` object for a form. */
+export function sourceBody(f: SourceForm): Record<string, string> {
+  const p = SOURCE_PROVIDERS.find((x) => x.id === f.provider)!;
+  return {
+    provider: f.provider, bucket: f.bucket.trim(),
+    ...(f.prefix.trim() ? { prefix: f.prefix.trim() } : {}),
+    ...(p.region !== null && f.region.trim() ? { region: f.region.trim() } : {}),
+    ...(p.endpoint === '' ? { endpoint: f.endpoint.trim().replace(/\/+$/, '') } : {}),
+    access_key_id: f.accessKeyId.trim(), secret_access_key: f.secretAccessKey,
+  };
+}
+
+export const sourceProviderLabel = (id: string) => SOURCE_PROVIDERS.find((p) => p.id === id)?.label ?? id;
+/** `bucket/prefix` as the user named it. */
+export const sourceLabel = (s: { bucket: string; prefix?: string }) => `${s.bucket}${s.prefix ? '/' + s.prefix.replace(/\/$/, '') : ''}`;
+
+/** A run's outcome in a few words: what moved and what needs a look. */
+export function runSummary(r: { copied?: number; conflicts?: number; failed?: number; skipped?: number } | null | undefined): string {
+  if (!r) return '';
+  const parts = [`${Number(r.copied ?? 0).toLocaleString()} copied`];
+  if (r.conflicts) parts.push(`${r.conflicts.toLocaleString()} ${r.conflicts === 1 ? 'conflict' : 'conflicts'}`);
+  if (r.failed) parts.push(`${r.failed.toLocaleString()} failed`);
+  if (r.skipped) parts.push(`${r.skipped.toLocaleString()} skipped`);
+  return parts.join(' · ');
+}

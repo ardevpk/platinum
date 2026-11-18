@@ -72,6 +72,62 @@ export interface VolumeData {
   folders?: VolumeMountedFolder[];
   /** GET /v1/volumes/{v} only: request bytes on the file API in the answering process. */
   transfer?: VolumeTransfer;
+  /** The connected bucket, when one is (list rows carry it only when connected). */
+  source?: VolumeSource | null;
+}
+
+/** Where a connected bucket is. Amazon S3, Google Cloud Storage and Tigris fill the endpoint; Cloudflare R2 takes the account endpoint; `custom` takes any https S3 endpoint. */
+export type VolumeSourceProvider = 'aws' | 'r2' | 'gcs' | 'tigris' | 'custom';
+
+/** A bucket to connect: its objects under `prefix` become the volume's files. The keys are sent once and never returned. */
+export interface VolumeSourceInput {
+  provider: VolumeSourceProvider;
+  bucket: string;
+  prefix?: string;
+  /** Default `us-east-1` for `aws`, `auto` otherwise. */
+  region?: string;
+  /** `r2` and `custom` only: an https origin. */
+  endpoint?: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+}
+
+/** One sync run: what it copied, left alone and refused. */
+export interface VolumeSourceRun {
+  id: string;
+  direction: 'import' | 'export';
+  state: 'queued' | 'running' | 'done' | 'failed';
+  created_at: string; started_at: string | null; finished_at: string | null;
+  copied: number; copied_bytes: number; unchanged: number;
+  /** Keys that cannot be files, and paths on one side only (deletes are never copied). */
+  skipped: number;
+  /** Changed in both the bucket and the volume since the last sync: neither side was written. */
+  conflicts: number;
+  failed: number;
+  problems: Array<{ path: string; reason: string }>;
+  error: { code: string; message: string } | null;
+}
+
+/** A connected bucket, without its keys. */
+export interface VolumeSource {
+  id: string;
+  provider: VolumeSourceProvider;
+  endpoint: string; region: string; bucket: string; prefix: string;
+  state: 'importing' | 'exporting' | 'ready' | 'error';
+  error: { code: string; message: string } | null;
+  last_import_at: string | null; last_export_at: string | null; created_at: string;
+  last_run: VolumeSourceRun | null;
+}
+
+/** The wire shape of a source to connect. */
+export function sourceBody(s: VolumeSourceInput): Record<string, string> {
+  return {
+    provider: s.provider, bucket: s.bucket,
+    ...(s.prefix !== undefined ? { prefix: s.prefix } : {}),
+    ...(s.region !== undefined ? { region: s.region } : {}),
+    ...(s.endpoint !== undefined ? { endpoint: s.endpoint } : {}),
+    access_key_id: s.accessKeyId, secret_access_key: s.secretAccessKey,
+  };
 }
 
 /** The limits of one volume. */
@@ -1063,6 +1119,47 @@ export class Volume {
     return new Volume(this.client, d);
   }
 
+  // ── a connected bucket ──
+
+  /** The connected bucket, or null when none is. */
+  async source(): Promise<VolumeSource | null> {
+    try {
+      return await this.client.request<VolumeSource>('GET', `${this.base}/source`);
+    } catch (e: any) {
+      if (e?.status === 404 && e?.code === 'source_not_found') return null;
+      throw e;
+    }
+  }
+
+  /** Connect a bucket (tested first) and start importing its objects. */
+  async connectSource(source: VolumeSourceInput): Promise<VolumeSource> {
+    return this.client.request<VolumeSource>('POST', `${this.base}/source`, sourceBody(source));
+  }
+
+  /** Test the connected bucket's stored keys. */
+  async testSource(): Promise<{ ok: true; objects_found: number; more: boolean }> {
+    return this.client.request('POST', `${this.base}/source/test`, {});
+  }
+
+  /**
+   * Start a sync run: `import` copies objects changed in the bucket into the volume, `export` copies
+   * files changed in the volume into the bucket. Changed on both sides is a conflict and neither side
+   * is written; deletes are never copied. One run at a time (409 `source_busy`).
+   */
+  async syncSource(direction: 'import' | 'export' = 'import'): Promise<VolumeSourceRun> {
+    return this.client.request<VolumeSourceRun>('POST', `${this.base}/source/sync`, { direction });
+  }
+
+  /** Recent sync runs, newest first. */
+  async sourceRuns(opts?: { limit?: number }): Promise<VolumeSourceRun[]> {
+    return (await this.client.request<{ runs: VolumeSourceRun[] }>('GET', `${this.base}/source/runs`, undefined, { query: { limit: opts?.limit } })).runs ?? [];
+  }
+
+  /** Disconnect the bucket: syncing stops, the keys are forgotten, the files stay. */
+  async disconnectSource(): Promise<void> {
+    await this.client.request('DELETE', `${this.base}/source`);
+  }
+
   /** Live mounts of this volume across every sandbox. */
   async mounts(): Promise<VolumeMount[]> {
     return (await this.client.request<{ mounts: VolumeMount[] }>('GET', `${this.base}/mounts`)).mounts ?? [];
@@ -1470,10 +1567,21 @@ export class Volumes {
     return this.wrap(await this.client.request('PUT', `/v1/volumes/${volumeSegment(name)}`, opts?.syncMode ? { sync_mode: opts.syncMode } : {}));
   }
 
-  /** Create a volume (`syncMode` defaults to `drive`). Throws `VolumeExistsError` when the name is taken. */
-  async create(name: string, opts?: { syncMode?: SyncMode }): Promise<Volume> {
+  /**
+   * Create a volume (`syncMode` defaults to `drive`). Throws `VolumeExistsError` when the name is taken.
+   * With `source`, the bucket is tested first (wrong keys create nothing), connected, and its
+   * objects are imported in the background: watch `volume.source()`.
+   */
+  async create(name: string, opts?: { syncMode?: SyncMode; source?: VolumeSourceInput }): Promise<Volume> {
     volumeSegment(name);
-    return this.wrap(await this.client.request('POST', '/v1/volumes', { name, ...(opts?.syncMode ? { sync_mode: opts.syncMode } : {}) }));
+    return this.wrap(await this.client.request('POST', '/v1/volumes', {
+      name, ...(opts?.syncMode ? { sync_mode: opts.syncMode } : {}), ...(opts?.source ? { source: sourceBody(opts.source) } : {}),
+    }));
+  }
+
+  /** Test a bucket's keys before connecting it: resolves when they may list it, throws `PlatinumError` (code `source_*`) otherwise. */
+  async testSource(source: VolumeSourceInput): Promise<{ ok: true; objects_found: number; more: boolean }> {
+    return this.client.request('POST', '/v1/volumes/sources/test', { source: sourceBody(source) });
   }
 
   /** Switch a volume between `drive` and `git`. */

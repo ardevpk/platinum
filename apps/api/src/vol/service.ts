@@ -368,7 +368,7 @@ async function createSharedfsVolume(orgId: string, name: string, temporary: bool
 }
 
 /** 409 volume_exists when a live volume of the org already has this name (case-insensitive, as the unique index). */
-async function assertNameFree(orgId: string, name: string): Promise<void> {
+export async function assertNameFree(orgId: string, name: string): Promise<void> {
   const [taken] = await db.select({ id: volumes.id }).from(volumes)
     .where(and(eq(volumes.orgId, orgId), sql`lower(${volumes.name}) = lower(${name})`, isNull(volumes.deletedAt), eq(volumes.driver, 'vold'))).limit(1);
   if (taken) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name });
@@ -647,6 +647,14 @@ async function deleteVolumeRow(vol: VolumeRecord, opts: { ownerReap?: boolean })
     const now = new Date();
     // DESTROY(volume-delete)
     await tx.update(volumes).set({ deletedAt: now, state: 'deleted', updatedAt: now }).where(eq(volumes.id, vol.id));
+    // A connected bucket goes with it: its keys are forgotten now, not when
+    // the row is purged, and a run still going stops at its next progress
+    // write. The rows themselves cascade with the volume's hard delete.
+    await tx.execute(sql`UPDATE volume_sources SET disconnected_at = now(), keys_enc = NULL, pending_batch = NULL
+                          WHERE volume_id = ${vol.id} AND disconnected_at IS NULL`);
+    await tx.execute(sql`UPDATE volume_source_runs SET state = 'failed', finished_at = now(),
+                                error = '{"code": "volume_deleted", "message": "the volume was deleted"}'::jsonb
+                          WHERE volume_id = ${vol.id} AND state IN ('queued', 'running')`);
     return { ok: true } as const;
   });
 }

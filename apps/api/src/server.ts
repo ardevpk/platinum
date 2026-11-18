@@ -90,6 +90,7 @@ import { webhooksRoute } from './api/webhooks';
 import { cpPrivateIpv4s } from './cpPrivateIps';
 import { clusterRoute } from './api/cluster';
 import { startSeqPump } from './vol/seqPump';
+import { startVolumeSourceRunLoop } from './vol/source/service';
 import { startDenseRecipeGate } from './vol/denseRecipes';
 import { cacheNodesAdminRoute, cacheNodesInternalRoute } from './api/cacheNodes';
 import { billingRoute } from './api/billing';
@@ -3427,6 +3428,10 @@ startAdminWarmers();
 // streaming host and the ordered pushes, on the region leader. It holds no
 // connection while no volume streams (flags.vol_seq_stream).
 startSeqPump(() => regionLeader.isLeader());
+// Connected buckets' sync runs (vol/source/service.ts): each starts in the
+// process that queued it; the region leader picks up runs left queued and
+// those whose process died mid-way (their lease lapsed).
+startVolumeSourceRunLoop(() => regionLeader.isLeader());
 regionLeader.runAsLeader(() => {
   startSeedBaker();
   startReconciler();
