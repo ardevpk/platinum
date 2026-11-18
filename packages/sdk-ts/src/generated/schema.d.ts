@@ -4833,6 +4833,8 @@ export interface operations {
                      * @enum {string}
                      */
                     type?: "sharedfs" | "block";
+                    /** @description Public region, as GET /v1/regions lists them. Default: the region of the control plane that serves the request. The volume can only be mounted by sandboxes in its region. */
+                    region?: string;
                     source?: components["schemas"]["VolumeSourceInput"];
                 };
             };

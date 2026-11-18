@@ -7507,6 +7507,10 @@
                     ],
                     "description": "The volume type, fixed at create. Default sharedfs where shared volumes are served; block when sync_mode is given."
                   },
+                  "region": {
+                    "type": "string",
+                    "description": "Public region, as GET /v1/regions lists them. Default: the region of the control plane that serves the request. The volume can only be mounted by sandboxes in its region."
+                  },
                   "source": {
                     "$ref": "#/components/schemas/VolumeSourceInput"
                   }

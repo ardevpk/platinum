@@ -64,7 +64,10 @@ import { assertFolderFits, assertPlanFits, assertTreeFits, holdPlan, measureFold
 import { countOut, orgTransfer, volumeTransfer, withTransfer } from '../vol/transfer';
 import { UPLOAD_LEASE_MS, UPLOAD_MAX_BLOCKS, UPLOAD_MAX_FILES } from '../vol/files';
 import { storedBytesEstimate, orgStoredBytes, assertNameFree } from '../vol/service';
-import { admitSharedfsWriter, parseFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS } from '../vol/sharedfs';
+import { admitSharedfsWriter, isSharedfs, parseFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS } from '../vol/sharedfs';
+import { regionalCreate } from '../regionalCreate';
+
+const SHAREDFS_SOURCE_REFUSAL = 'syncing a bucket is not available for shared volumes yet; create the volume without a bucket, or pass type "block" to sync one';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { volumeFileRate } from '../vol/fileRate';
 import { SourceError } from '../vol/source/providers';
@@ -385,6 +388,14 @@ export const volumesRoute = new Hono<Env>()
     if (nameProblem) return err(c, 400, 'bad_request', nameProblem);
     const syncMode = parseSyncMode(body?.sync_mode);
     if (!syncMode) return err(c, 400, 'bad_request', 'sync_mode must be "drive" or "git"');
+    // A region other than this control plane's: the create runs on that
+    // region's control plane (as a sandbox create does), so the volume lives
+    // where its hosts are. Absent: this region.
+    if (body.region !== undefined && body.region !== null && body.region !== '') {
+      if (typeof body.region !== 'string') return err(c, 400, 'bad_request', 'region must be a string');
+      const regional = await regionalCreate(c, body.region);
+      if (regional) return regional;
+    }
     // The volume's type, fixed at create (vol/sharedfs.ts). The served check
     // is read only when the request leaves the type to the default.
     const fsType = parseFsType(body, body?.type === undefined || body?.type === null || body?.type === '' ? await sharedfsServed(db) : true);
@@ -394,6 +405,10 @@ export const volumesRoute = new Hono<Env>()
     // (count limit, taken name) is refused before the bucket is contacted;
     // createVolume checks again, and only its success connects and imports.
     const source = body.source === undefined || body.source === null ? null : normalizeSourceInput(body.source);
+    // TODO(sharedfs): bucket sync reads and writes through commits and the
+    // file API (vol/source/volumeSide.ts), which a shared volume does not
+    // have yet. Refused before anything is made.
+    if (source && fsType === 'sharedfs') return err(c, 422, 'source_unsupported', SHAREDFS_SOURCE_REFUSAL);
     if (source) {
       await assertCountQuota(db, auth.orgId, { lock: false });
       if (!temporary) await assertNameFree(auth.orgId, body.name);
@@ -596,6 +611,7 @@ export const volumesRoute = new Hono<Env>()
   .post('/:v/source', wrap(async (c) => {
     const auth = c.get('auth');
     const vol = await loadVolume(c);
+    if (isSharedfs(vol)) return err(c, 422, 'source_unsupported', SHAREDFS_SOURCE_REFUSAL);
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
     const input = normalizeSourceInput(await jsonObjectBody(c.req, { allowEmpty: false }));

@@ -322,7 +322,8 @@ function VolumeDetail({ api, ui, volume, initial, onClose, onChanged, onOpen }: 
           v.size_limit_bytes ? h('div', { className: 'mb-3' }, h(Meter, { used: v.logical_bytes ?? 0, limit: v.size_limit_bytes, width: '100%' as any })) : null,
           kv('Created', fmtDate(v.created_at), absTime(v.created_at)),
           kv('Last commit', v.last_commit_at ? fmtDate(v.last_commit_at) : 'never', absTime(v.last_commit_at)),
-          h(SyncModeRow, { api, ui, v, onChanged: (nv: any) => { setV(nv); onChanged?.(); } }),
+          // A shared volume is always live; sync modes are a block volume's.
+          v.type !== 'sharedfs' && h(SyncModeRow, { api, ui, v, onChanged: (nv: any) => { setV(nv); onChanged?.(); } }),
         ),
     v !== null && h(SourceSection, { key: 'src-' + vid, api, ui, vol: vid, initial: v.source ?? null, onChanged: committed }),
     h(MountsSection, { api, ui, vol: vid, volName: v?.name, nonce, onChanged: committed }),
@@ -1143,31 +1144,21 @@ const SYNC_MODES = [
     blurb: 'You commit and pull: sandboxes see changes when they pull, and the last commit wins a file two changed.' },
 ] as const;
 
-function SyncModePicker({ value, onChange }: { value: string; onChange: (m: string) => void }) {
-  return h('div', { role: 'radiogroup', 'aria-label': 'Sync mode', className: 'grid grid-cols-1 sm:grid-cols-2 gap-2' },
-    SYNC_MODES.map(m => {
-      const on = value === m.id;
-      return h('button', {
-        key: m.id, type: 'button', role: 'radio', 'aria-checked': on, onClick: () => onChange(m.id),
-        className: 'text-left flex flex-col justify-start h-full border px-3 py-2.5 transition-colors ' +
-          (on ? 'border-zinc-300 bg-zinc-900/60' : 'border-zinc-800 hover:border-zinc-600'),
-      },
-        h('div', { className: 'ea flex justify-center py-2 mb-1.5 border-b border-zinc-900' }, m.id === 'drive' ? h(DriveArt) : h(GitArt)),
-        h('div', { className: 'flex items-center gap-2 text-[13px] text-zinc-100' },
-          h('span', { className: 'inline-block h-2.5 w-2.5 rounded-full border ' + (on ? 'border-zinc-200 bg-zinc-200' : 'border-zinc-600') }),
-          m.label, m.id === 'drive' ? h('span', { className: 'text-[10px] uppercase tracking-wider text-zinc-500' }, 'default') : null),
-        h('div', { className: 'mt-2 flex flex-wrap gap-1.5', title: m.blurb },
-          m.points.map(pt => h('span', { key: pt, className: 'px-1.5 py-0.5 text-[10.5px] leading-none border border-violet-400/30 bg-violet-400/10 text-violet-200' }, pt))));
-    }));
-}
-
 function CreateVolumeModal({ api, ui, onClose, onCreated }: any) {
   const { Modal } = ui;
   const [name, setName] = useState('');
-  const [mode, setMode] = useState('drive');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
-  // Start from a bucket: its objects are imported once the volume exists.
+  // The regions this org may create in (GET /v1/regions, as the template
+  // dialog uses). One region or none: no picker, the volume lands here.
+  const [regions, setRegions] = useState<any[]>([]);
+  const [region, setRegion] = useState('');
+  useEffect(() => {
+    let active = true;
+    api.get('/v1/regions', { quiet: true }).then((rows: any) => { if (active) setRegions(Array.isArray(rows) ? rows : []); }).catch(() => {});
+    return () => { active = false; };
+  }, [api]);
+  // Sync an existing bucket: its objects are imported once the volume exists.
   const [fromBucket, setFromBucket] = useState(false);
   const [src, setSrc] = useState<SourceForm>(emptySourceForm());
   const nameErr = name.trim() ? volumeNameError(name.trim()) : 'Enter a name.';
@@ -1175,12 +1166,21 @@ function CreateVolumeModal({ api, ui, onClose, onCreated }: any) {
   const submit = async () => {
     if (nameErr || srcErr || busy) return;
     setBusy(true); setErr('');
-    try { onCreated(await api.post('/v1/volumes', { name: name.trim(), sync_mode: mode, ...(fromBucket ? { source: sourceBody(src) } : {}) }, { quiet: true })); }
+    // Every volume made here is a shared volume; it grows as it fills.
+    const body = { name: name.trim(), type: 'sharedfs', ...(region ? { region } : {}), ...(fromBucket ? { source: sourceBody(src) } : {}) };
+    try { onCreated(await api.post('/v1/volumes', body, { quiet: true })); }
     catch (e: any) { setErr(volErrorText(e)); setBusy(false); }
   };
   const footer = h(React.Fragment, null,
     h('button', { className: 'btn-ghost', onClick: onClose, disabled: busy }, 'Cancel'),
     h('button', { className: 'btn-primary', onClick: submit, disabled: busy || !!nameErr || !!srcErr }, h(BusyLabel, { busy, idle: 'Create volume', working: 'Creating…' })));
+  const choice = (on: boolean, label: string, pick: () => void) => h('button', {
+    type: 'button', role: 'radio', 'aria-checked': on, disabled: busy, onClick: pick,
+    className: 'flex items-center gap-2 text-left text-[13px] border px-3 py-2 transition-colors ' +
+      (on ? 'border-zinc-300 text-zinc-100' : 'border-zinc-800 text-zinc-300 hover:border-zinc-600'),
+  },
+    h('span', { className: 'inline-block h-2.5 w-2.5 rounded-full border ' + (on ? 'border-zinc-200 bg-zinc-200' : 'border-zinc-600') }),
+    label);
   return h(Modal, { title: 'New volume', subtitle: 'Sandboxes mount it as a folder, and the files stay after every sandbox is gone.', onClose: () => { if (!busy) onClose(); }, footer },
     h('div', { className: 'flex flex-col gap-4' },
       h('div', null,
@@ -1191,12 +1191,16 @@ function CreateVolumeModal({ api, ui, onClose, onCreated }: any) {
           placeholder: 'data', spellCheck: false, autoComplete: 'off', className: fieldCls + ' font-mono',
         }),
         name.trim() && nameErr ? h('div', { className: 'text-[12px] text-amber-400 mt-1.5' }, nameErr) : null),
+      regions.length > 1 ? h('div', null,
+        h('label', { className: labelCls, htmlFor: 'vol-region' }, 'Region'),
+        h(PlatinumSelect, { id: 'vol-region', value: region, onChange: (e: any) => setRegion(e.target.value), className: fieldCls, disabled: busy, 'aria-label': 'Volume region' },
+          h('option', { value: '' }, 'Default region'),
+          ...regions.map((r: any) => h('option', { key: r.region, value: r.region }, r.label || r.region)))) : null,
       h('div', null,
-        h('div', { className: labelCls }, 'Sync'),
-        h(SyncModePicker, { value: mode, onChange: setMode })),
-      h('label', { className: 'flex items-center gap-2 text-[13px] text-zinc-200 cursor-pointer select-none' },
-        h('input', { type: 'checkbox', className: 'accent-brand-500', checked: fromBucket, disabled: busy, onChange: (e: any) => setFromBucket(e.target.checked) }),
-        'Start from your bucket'),
+        h('div', { className: labelCls }, 'Sync an existing bucket?'),
+        h('div', { role: 'radiogroup', 'aria-label': 'Sync an existing bucket', className: 'grid grid-cols-1 sm:grid-cols-2 gap-2' },
+          choice(!fromBucket, 'No', () => setFromBucket(false)),
+          choice(fromBucket, 'Yes, connect S3, R2, GCS or Tigris', () => setFromBucket(true)))),
       fromBucket ? h(BucketFields, { api, value: src, onChange: setSrc, disabled: busy }) : null,
       h(InlineError, { msg: err, busy, className: 'text-[12px] text-red-300' })));
 }
@@ -1223,33 +1227,6 @@ function SyncModeRow({ api, ui, v, onChanged }: any) {
     h('span', { className: 'flex items-center gap-2 text-zinc-200' },
       h('span', { title: SYNC_MODES.find(m => m.id === mode)!.blurb }, label),
       h('button', { className: 'btn-ghost text-[11px]', onClick: switchMode }, 'Switch')));
-}
-
-// ── sync mode art ───────────────────────────────────────────────────────────
-// Same grayscale as the empty state with the violet accent, theme via .ea.
-
-
-/** Drive: the volume. */
-function DriveArt() {
-  return h('svg', { width: 112, height: 64, viewBox: '10 2 120 76', fill: 'none', 'aria-hidden': true },
-    slab(52, 8, '--ea-mid', 'a'),
-    slab(38, 8, '--ea-mid', 'b'),
-    slab(24, 8, '--ea-top', 'c'),
-  );
-}
-
-/** Git: the branch mark, a line with a branch leaving it and joining back. */
-function GitArt() {
-  const node = (cx: number, cy: number, key: string, accent = false) => h('circle', {
-    key, cx, cy, r: 6.5,
-    style: { fill: 'var(--ea-top)', stroke: accent ? 'var(--ea-accent)' : 'var(--ea-p-line)', strokeWidth: 1.6 },
-  });
-  const line = { stroke: 'var(--ea-p-line)', strokeWidth: 1.6, strokeLinecap: 'round' as const };
-  return h('svg', { width: 112, height: 64, viewBox: '10 2 120 76', fill: 'none', 'aria-hidden': true },
-    h('line', { x1: 58, y1: 22, x2: 58, y2: 58, style: line }),
-    h('path', { d: 'M 82 32 C 82 46, 58 42, 58 54', style: { ...line, stroke: 'var(--ea-accent)', strokeOpacity: 0.8 } }),
-    node(58, 16, 'top'), node(58, 64, 'base'), node(82, 26, 'branch', true),
-  );
 }
 
 // ── drive versions ──────────────────────────────────────────────────────────

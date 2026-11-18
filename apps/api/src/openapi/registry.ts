@@ -1196,6 +1196,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: {
       name: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' }, temporary: { type: 'boolean' },
       type: { type: 'string', enum: ['sharedfs', 'block'], description: 'The volume type, fixed at create. Default sharedfs where shared volumes are served; block when sync_mode is given.' },
+      region: { type: 'string', description: 'Public region, as GET /v1/regions lists them. Default: the region of the control plane that serves the request. The volume can only be mounted by sandboxes in its region.' },
       source: ref('VolumeSourceInput'),
     },
   },
