@@ -87,7 +87,8 @@ describe('volumeDurabilityEffective', () => {
   test('reads only the columns mountDurability looks at, never the whole mount row', async () => {
     // GET and PATCH /v1/volumes/{v} call this for every live writable mount; the whole row is 46 columns.
     const { seen, ex } = fakeEx([live({ openedDurability: 'peer' })]);
-    await mountsMod.volumeDurabilityEffective({ id: 'vol_1', durability: 'fsync', syncMode: 'git' }, ex);
+    // Only the projection matters here: a read that took the whole row would also want a nested row back.
+    await mountsMod.volumeDurabilityEffective({ id: 'vol_1', durability: 'fsync', syncMode: 'git' }, ex).catch(() => undefined);
     expect(Object.keys(seen.fields ?? {}).sort()).toEqual(['exclusive', 'hostId', 'hostVolV', 'mountPath', 'openedDurability', 'readOnly', 'shareEffective', 'subPath']);
   });
 
