@@ -48,9 +48,10 @@ export function isSharedfs(v: { fsType?: string | null } | null | undefined): bo
  * shared volume yet (`sharedfsServed` false): then block, so a caller that
  * never names a type keeps getting a volume it can mount.
  *
- * TODO(sharedfs): making sharedfs the default is a decision to confirm before
- * this ships; until then the fallback above keeps existing callers on block
- * wherever shared volumes are not deployed.
+ * sharedfs is the default for every new volume (product decision,
+ * 2026-11-18); block is the explicit opt-in. The fallback above keeps
+ * callers that name no type on block only where no host serves shared
+ * volumes yet, so a create there still makes a volume it can mount.
  */
 export function parseFsType(body: Record<string, unknown> | null | undefined, sharedfsServed: boolean): FsType | { problem: string } {
   const v = body?.type;
