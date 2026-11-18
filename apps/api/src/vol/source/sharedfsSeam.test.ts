@@ -7,58 +7,17 @@
 //
 // Builds hosts/sharedfs with the local Go toolchain; skipped without one.
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
 import { runExport, runImport, type MoverDeps, type Progress } from './mover';
 import { MemBucket, MemRecords } from './testDoubles';
 import { sharedfsVolumeSide } from './sharedfsSide';
-import { __setSharedfsFilesForTests, sfsFiles } from '../sharedfsFiles';
+import { sfsFiles } from '../sharedfsFiles';
+import { hasGo, startTestMetad, type TestMetad } from '../../test/sharedfsMetad';
 
-const SFS_DIR = resolve(import.meta.dir, '../../../../../hosts/sharedfs');
-const hasGo = spawnSync('go', ['version']).status === 0;
-const TOKEN = 'seam-test-token-0123456789';
 const VOL = 'vol_seam01';
+let metad: TestMetad | null = null;
 
-async function freePort(): Promise<number> {
-  return new Promise((ok) => {
-    const s = createServer();
-    s.listen(0, '127.0.0.1', () => { const p = (s.address() as any).port; s.close(() => ok(p)); });
-  });
-}
-
-let dir = '';
-let metad: ChildProcess | null = null;
-
-beforeAll(async () => {
-  if (!hasGo) return;
-  dir = mkdtempSync(join(tmpdir(), 'sfs-seam-'));
-  const bin = join(dir, 'sharedfs');
-  const b = spawnSync('go', ['build', '-o', bin, './cmd/sharedfs'], { cwd: SFS_DIR, encoding: 'utf8' });
-  if (b.status !== 0) throw new Error(`go build: ${b.stderr}`);
-  const [ops, http, files] = [await freePort(), await freePort(), await freePort()];
-  metad = spawn(bin, ['metad', '-kv', 'mem', '-listen', `127.0.0.1:${ops}`, '-http', `127.0.0.1:${http}`,
-    '-files', `127.0.0.1:${files}`, '-chunks', join(dir, 'chunks'), '-fsync=false'], {
-    env: { ...process.env, SFS_FILES_TOKEN: TOKEN }, stdio: ['ignore', 'ignore', 'pipe'],
-  });
-  let log = '';
-  metad.stderr!.on('data', (d) => { log += String(d); });
-  const url = `http://127.0.0.1:${files}`;
-  for (let i = 0; ; i++) {
-    try { if ((await fetch(`${url}/healthz`)).ok) break; } catch { /* not up yet */ }
-    if (i > 100) throw new Error(`metad did not start: ${log}`);
-    await Bun.sleep(100);
-  }
-  __setSharedfsFilesForTests({ url, token: TOKEN });
-}, 120_000);
-
-afterAll(() => {
-  __setSharedfsFilesForTests(null);
-  metad?.kill('SIGTERM');
-  if (dir) rmSync(dir, { recursive: true, force: true });
-});
+beforeAll(async () => { if (hasGo) metad = await startTestMetad(); }, 120_000);
+afterAll(() => metad?.stop());
 
 function deps(bucket: MemBucket, records: MemRecords, total: Required<Progress>): MoverDeps {
   return {
