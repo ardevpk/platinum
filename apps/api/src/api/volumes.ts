@@ -66,8 +66,7 @@ import { UPLOAD_LEASE_MS, UPLOAD_MAX_BLOCKS, UPLOAD_MAX_FILES } from '../vol/fil
 import { storedBytesEstimate, orgStoredBytes, assertNameFree } from '../vol/service';
 import { admitSharedfsWriter, isSharedfs, parseFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS } from '../vol/sharedfs';
 import { regionalCreate } from '../regionalCreate';
-
-const SHAREDFS_SOURCE_REFUSAL = 'syncing a bucket is not available for shared volumes yet; create the volume without a bucket, or pass type "block" to sync one';
+import { sfsFiles, sfsEntryOut, pinSfsCursor, unpinSfsCursor, sfsRange, STAMP_RE } from '../vol/sharedfsFiles';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { volumeFileRate } from '../vol/fileRate';
 import { SourceError } from '../vol/source/providers';
@@ -405,10 +404,6 @@ export const volumesRoute = new Hono<Env>()
     // (count limit, taken name) is refused before the bucket is contacted;
     // createVolume checks again, and only its success connects and imports.
     const source = body.source === undefined || body.source === null ? null : normalizeSourceInput(body.source);
-    // TODO(sharedfs): bucket sync reads and writes through commits and the
-    // file API (vol/source/volumeSide.ts), which a shared volume does not
-    // have yet. Refused before anything is made.
-    if (source && fsType === 'sharedfs') return err(c, 422, 'source_unsupported', SHAREDFS_SOURCE_REFUSAL);
     if (source) {
       await assertCountQuota(db, auth.orgId, { lock: false });
       if (!temporary) await assertNameFree(auth.orgId, body.name);
@@ -611,7 +606,6 @@ export const volumesRoute = new Hono<Env>()
   .post('/:v/source', wrap(async (c) => {
     const auth = c.get('auth');
     const vol = await loadVolume(c);
-    if (isSharedfs(vol)) return err(c, 422, 'source_unsupported', SHAREDFS_SOURCE_REFUSAL);
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
     const input = normalizeSourceInput(await jsonObjectBody(c.req, { allowEmpty: false }));
@@ -893,6 +887,21 @@ export const volumesRoute = new Hono<Env>()
   // ── files (no sandbox) ──
   .get('/:v/files', wrap(async (c) => {
     const vol = await loadVolume(c);
+    // A shared volume's files live in the shared file system, read through
+    // its file API as of one stamp (vol/sharedfsFiles.ts); a cursor carries
+    // the stamp its first page read.
+    if (isSharedfs(vol)) {
+      const pin = unpinSfsCursor(c.req.query('cursor'));
+      const atQ = c.req.query('at');
+      if (atQ && atQ.toLowerCase() !== 'head' && !STAMP_RE.test(atQ)) return err(c, 400, 'bad_request', 'at must be head or a shared-volume stamp');
+      const at = pin?.stamp ?? (atQ && atQ.toLowerCase() !== 'head' ? atQ : undefined);
+      const path = normalizeVolPath(c.req.query('path') ?? '/');
+      const limit = clampInt(c.req.query('limit'), 1000, 1, 10_000);
+      const recursive = boolQ(c.req.query('recursive'));
+      const r = await sfsFiles.list(vol.id, { path: `/${path}`, at, recursive, ...(recursive ? { max: limit } : { limit, cursor: pin?.cursor }) });
+      if (r.stamp) c.header('X-Pt-Stamp', r.stamp);
+      return c.json({ entries: r.entries.map(sfsEntryOut), next_cursor: pinSfsCursor(r.stamp, r.next_cursor), commit_id: null, stamp: r.stamp });
+    }
     // A cursor carries the commit its first page read, and every later page
     // reads that commit: re-resolving `at` (head, a tag) per page mixed two
     // commits into one listing (a concurrent move listed a file twice).
@@ -956,6 +965,7 @@ export const volumesRoute = new Hono<Env>()
   // it) against the folder-mount cap: can this folder be mounted?
   .get('/:v/files/usage', wrap(async (c) => {
     const vol = await loadVolume(c);
+    if (isSharedfs(vol)) return err(c, 422, 'sharedfs_unsupported', SHAREDFS_BLOCK_ONLY);
     const at = await refForRead(vol, c.req.query('at'));
     const path = normalizeVolPath(c.req.query('path') ?? '/');
     hideLostFound(path);
@@ -973,6 +983,13 @@ export const volumesRoute = new Hono<Env>()
 
   .get('/:v/files/stat', wrap(async (c) => {
     const vol = await loadVolume(c);
+    if (isSharedfs(vol)) {
+      const path = normalizeVolPath(c.req.query('path'));
+      const atQ = c.req.query('at');
+      if (atQ && atQ.toLowerCase() !== 'head' && !STAMP_RE.test(atQ)) return err(c, 400, 'bad_request', 'at must be head or a shared-volume stamp');
+      const r = await sfsFiles.stat(vol.id, `/${path}`, atQ && atQ.toLowerCase() !== 'head' ? atQ : undefined);
+      return c.json({ ...sfsEntryOut(r.entry), symlink_target: r.entry.symlink_target ?? null, version: r.entry.fp, commit_id: null, stamp: r.stamp });
+    }
     const at = await refForRead(vol, c.req.query('at'));
     const path = normalizeVolPath(c.req.query('path'));
     hideLostFound(path);
@@ -983,6 +1000,19 @@ export const volumesRoute = new Hono<Env>()
 
   .get('/:v/files/content', wrap(async (c) => {
     const vol = await loadVolume(c);
+    if (isSharedfs(vol)) {
+      const path = normalizeVolPath(c.req.query('path'));
+      const atQ = c.req.query('at');
+      if (atQ && atQ.toLowerCase() !== 'head' && !STAMP_RE.test(atQ)) return err(c, 400, 'bad_request', 'at must be head or a shared-volume stamp');
+      const range = sfsRange(usableRange(c.req.header('range')));
+      const upstream = await sfsFiles.read(vol.id, `/${path}`, { at: atQ && atQ.toLowerCase() !== 'head' ? atQ : undefined, ...(range ?? {}) });
+      const size = Number(upstream.headers.get('x-sfs-size') ?? 0);
+      const n = Number(upstream.headers.get('content-length') ?? 0);
+      const headers = new Headers({ 'content-type': 'application/octet-stream', 'accept-ranges': 'bytes', etag: `"${upstream.headers.get('x-sfs-fp') ?? ''}"`, 'content-length': String(n) });
+      if (range) headers.set('content-range', `bytes ${range.off}-${range.off + n - 1}/${size}`);
+      countOut(vol.orgId, vol.id, n);
+      return contentResponse(new Response(upstream.body, { status: range ? 206 : 200, headers: upstream.headers }), headers);
+    }
     const at = await refForRead(vol, c.req.query('at'));
     const path = normalizeVolPath(c.req.query('path'));
     hideLostFound(path);
@@ -1015,6 +1045,7 @@ export const volumesRoute = new Hono<Env>()
     if (blocked) return blocked;
     const path = normalizeVolPath(c.req.query('path'));
     if (!path) return err(c, 400, 'bad_request', 'path must name a file, not the root');
+    if (isSharedfs(vol)) return sharedfsPut(c, vol, path);
     assertNotLostFound(path);
     const declared = c.req.header('content-length');
     const len = declared === undefined ? undefined : Number(declared);
@@ -1060,6 +1091,7 @@ export const volumesRoute = new Hono<Env>()
 
   .post('/:v/files/upload', wrap(async (c) => {
     const vol = await loadVolume(c);
+    if (isSharedfs(vol)) return err(c, 422, 'sharedfs_unsupported', SHAREDFS_BLOCK_ONLY);
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
     const plan = normalizePlan(await jsonObjectBody(c.req, { allowEmpty: false }));
@@ -1118,6 +1150,7 @@ export const volumesRoute = new Hono<Env>()
   .post('/:v/files/copy', wrap(async (c) => {
     const auth = c.get('auth');
     const vol = await loadVolume(c);
+    if (isSharedfs(vol)) return err(c, 422, 'sharedfs_unsupported', SHAREDFS_BLOCK_ONLY);
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
     const b = await jsonObjectBody(c.req, { allowEmpty: false });
@@ -1128,11 +1161,43 @@ export const volumesRoute = new Hono<Env>()
     return c.json(withoutExtra(r));
   }))
 
+  // A new (empty) folder, with any missing parents. Block: a one-folder
+  // upload commit; shared: mkdir -p through the shared volume's file API.
+  .post('/:v/files/folder', wrap(async (c) => {
+    const auth = c.get('auth');
+    const vol = await loadVolume(c);
+    const b = await jsonObjectBody(c.req, { allowEmpty: false });
+    const path = normalizeVolPath(b.path);
+    if (!path) return err(c, 400, 'bad_request', 'path must name a folder below the root');
+    assertNotLostFound(path);
+    if (isSharedfs(vol)) {
+      const r = await sfsFiles.mkdir(vol.id, `/${path}`);
+      await audit(c, 'volume.file.mkdir', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, stamp: r.stamp } });
+      return c.json({ outcome: 'created', commit_id: null, stamp: r.stamp, path: `/${path}` }, 201);
+    }
+    const plan = normalizePlan({ overwrite: false, files: [], dirs: [`/${path}`] });
+    const release = await assertPlanFits(vol, plan);
+    try {
+      const up = await planUpload(vol, plan);
+      const r = await withVolumeWriteSlot(vol.id, () => commitUpload(vol, authorOf(auth), up.upload_id));
+      await audit(c, 'volume.file.mkdir', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, commit_id: r.commit_id } });
+      return c.json({ ...withoutExtra(r), path: `/${path}` }, 201);
+    } finally {
+      release();
+    }
+  }))
+
   .post('/:v/files/move', wrap(async (c) => {
     const auth = c.get('auth');
     const vol = await loadVolume(c);
     const b = await jsonObjectBody(c.req, { allowEmpty: false });
     const t = copyTarget(b);
+    if (isSharedfs(vol)) {
+      const dst = finalDst(t);
+      const r = await sfsFiles.move(vol.id, `/${t.src}`, `/${dst}`, boolField(b.overwrite, 'overwrite'));
+      await audit(c, 'volume.file.move', { resourceType: 'volume', resourceId: vol.id, metadata: { src: b?.src, dst: b?.dst, stamp: r.stamp } });
+      return c.json({ outcome: 'moved', commit_id: null, stamp: r.stamp, path: r.entry.path });
+    }
     const release = await assertTreeFits(vol, finalDst(t), t.src, { move: true }, (p) => sizeAtHead(vol, p));
     const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth), [{ op: 'move', ...t, overwrite: boolField(b.overwrite, 'overwrite') }])).finally(release);
     await audit(c, 'volume.file.move', { resourceType: 'volume', resourceId: vol.id, metadata: { src: b?.src, dst: b?.dst, commit_id: r.commit_id } });
@@ -1144,11 +1209,63 @@ export const volumesRoute = new Hono<Env>()
     const vol = await loadVolume(c);
     const path = normalizeVolPath(c.req.query('path'));
     if (!path) return err(c, 400, 'bad_request', 'the volume root cannot be removed');
+    if (isSharedfs(vol)) {
+      const r = await sfsFiles.remove(vol.id, `/${path}`, boolQ(c.req.query('recursive')));
+      await audit(c, 'volume.file.remove', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, stamp: r.stamp } });
+      return c.json({ outcome: 'removed', commit_id: null, stamp: r.stamp, path: `/${path}` });
+    }
     assertNotLostFound(path);
     const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth), [{ op: 'remove', path, recursive: boolQ(c.req.query('recursive')) }]));
     await audit(c, 'volume.file.remove', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, commit_id: r.commit_id } });
     return c.json(withoutExtra(r));
   }));
+
+/**
+ * PUT /:v/files/content on a shared volume: the body streams through to the
+ * shared volume's file API, which writes it under a temporary name and
+ * renames it into place, so a sandbox with the volume mounted sees the old
+ * bytes or the new ones. overwrite=false refuses an existing file (409
+ * path_exists); If-Match names the version (ETag) the file must still have.
+ */
+async function sharedfsPut(c: any, vol: VolumeRecord, path: string): Promise<Response> {
+  const declared = c.req.header('content-length');
+  const len = declared === undefined ? undefined : Number(declared);
+  if (len !== undefined && (!Number.isFinite(len) || len < 0 || len > SHAREDFS_PUT_MAX_BYTES)) {
+    return err(c, 413, 'payload_too_large', `a single write is capped at ${SHAREDFS_PUT_MAX_BYTES} bytes`,
+      { limit: 'file_bytes', max: SHAREDFS_PUT_MAX_BYTES, max_bytes: SHAREDFS_PUT_MAX_BYTES, ...(Number.isFinite(len) ? { requested: len } : {}) });
+  }
+  const mode = parseModeParam(c.req.query('mode'));
+  const overwrite = boolQ(c.req.query('overwrite'), true);
+  const ifMatch = c.req.header('if-match')?.trim().replace(/^W\//, '').replace(/^"|"$/g, '');
+  const cond = ifMatch && ifMatch !== '*' ? ifMatch : overwrite ? undefined : 'absent';
+  // Without a declared length the body is buffered, bounded by the block cap.
+  const body: ReadableStream<Uint8Array> | Uint8Array = len === undefined
+    ? await readBytesCapped(c.req.raw, SINGLE_PUT_MAX_BYTES).catch((e) => {
+      if (e instanceof JsonBodyTooLargeError) throw new VolConflict(413, 'payload_too_large', 'send a Content-Length to write a larger file', { limit: 'file_bytes', max: SINGLE_PUT_MAX_BYTES, max_bytes: SINGLE_PUT_MAX_BYTES });
+      throw e;
+    })
+    : (c.req.raw.body ?? new Uint8Array());
+  const size = body instanceof Uint8Array ? body.byteLength : len!;
+  const r = await withTransfer(vol.orgId, vol.id, size, async () => {
+    try {
+      return await sfsFiles.put(vol.id, `/${path}`, body, { if: cond, mode, mkdirs: true, size });
+    } catch (e) {
+      if (e instanceof VolConflict && e.code === 'precondition_failed' && cond === 'absent') {
+        throw new VolConflict(409, 'path_exists', `/${path} already exists; pass overwrite=true to replace it`, { path: `/${path}`, paths: [`/${path}`] });
+      }
+      throw e;
+    }
+  }, () => size);
+  await audit(c, 'volume.file.write', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, stamp: r.stamp, outcome: 'written' } });
+  c.header('ETag', `"${r.entry.fp}"`);
+  return c.json({ outcome: 'written', commit_id: null, stamp: r.stamp, path: `/${path}`, size: Number(r.entry.size), version: r.entry.fp }, 201);
+}
+
+/** A shared-volume write streams through (never buffered when its length is declared): up to one S3 object's size. */
+const SHAREDFS_PUT_MAX_BYTES = 5 * 1024 ** 3;
+
+/** Routes a shared volume answers 422 on: they work on block commits. */
+const SHAREDFS_BLOCK_ONLY = 'this works on block volumes only; on a shared volume write files with PUT /files/content and create folders with POST /files/folder';
 
 /**
  * The answer to a held request whose commit (or pull) is still running: not a

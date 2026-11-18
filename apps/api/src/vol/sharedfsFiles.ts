@@ -1,0 +1,139 @@
+// The control plane's reach into a shared volume's files (volumes.fs_type
+// 'sharedfs'): the file API that `sharedfs metad -files ADDR` serves next to
+// the metadata service (hosts/sharedfs/internal/fileapi). No FUSE, no host:
+// reads are read-only sessions as of one stamp, writes go through one
+// shared-volume client per volume, so a sandbox with the volume mounted sees
+// them live, as a write from another mount.
+//
+//   PT_SHAREDFS_FILES_URL    http://<metad host>:7602 (private network)
+//   PT_SHAREDFS_FILES_TOKEN  the bearer token metad was started with
+//                            (its SFS_FILES_TOKEN)
+//
+// Unset: every call answers 503 sharedfs_files_unavailable.
+
+import { VolConflict } from './volConflict';
+
+/** One file, folder or link of a shared volume. `mtime` is unix ms. */
+export type SfsEntry = {
+  path: string; type: 'file' | 'dir' | 'symlink'; size: number; mtime: number; mode: number;
+  ino: number; ver: number; fp: string; symlink_target?: string;
+};
+export type SfsList = { stamp: string | null; entries: SfsEntry[]; next_cursor: string | null };
+export type PutOpts = {
+  /** 'absent' = only when nothing has the name; a fingerprint = only while the file still has it. */
+  if?: string; mtimeMs?: number; mode?: number; mkdirs?: boolean; size?: number;
+};
+
+/** The calls the control plane makes; a test swaps in its own. */
+export interface SfsFiles {
+  head(vol: string): Promise<string | null>;
+  list(vol: string, q: { path: string; at?: string; recursive?: boolean; max?: number; limit?: number; cursor?: string }): Promise<SfsList>;
+  stat(vol: string, path: string, at?: string): Promise<{ stamp: string | null; entry: SfsEntry }>;
+  read(vol: string, path: string, q?: { at?: string; off?: number; len?: number }): Promise<Response>;
+  put(vol: string, path: string, body: ReadableStream<Uint8Array> | Uint8Array, o?: PutOpts): Promise<{ entry: SfsEntry; stamp: string | null }>;
+  mkdir(vol: string, path: string): Promise<{ entry: SfsEntry; stamp: string | null }>;
+  move(vol: string, src: string, dst: string, overwrite: boolean): Promise<{ entry: SfsEntry; stamp: string | null }>;
+  remove(vol: string, path: string, recursive: boolean): Promise<{ stamp: string | null }>;
+}
+
+export const STAMP_RE = /^[0-9a-f]{20}$/;
+
+type Conf = { url: string; token: string };
+let override: Conf | null = null;
+/** Test seam: point the client at a file API (null = the environment). */
+export function __setSharedfsFilesForTests(c: Conf | null): void { override = c; }
+
+function conf(): Conf | null {
+  if (override) return override;
+  const url = process.env.PT_SHAREDFS_FILES_URL?.trim();
+  const token = process.env.PT_SHAREDFS_FILES_TOKEN?.trim();
+  return url && token ? { url: url.replace(/\/+$/, ''), token } : null;
+}
+
+export function sharedfsFilesConfigured(): boolean { return conf() !== null; }
+
+/** Codes the file API answers with that are the caller's to see; anything else is a public word only. */
+const PASS = new Set([
+  'path_not_found', 'not_a_directory', 'is_a_directory', 'is_a_symlink', 'path_exists', 'not_empty', 'precondition_failed',
+  'bad_request', 'range_not_satisfiable', 'too_many_entries', 'read_point_gone', 'sharedfs_writers_full', 'volume_full',
+]);
+
+async function call(method: string, vol: string, op: string, q: Record<string, string | number | boolean | undefined>, init: { body?: ReadableStream<Uint8Array> | Uint8Array; headers?: Record<string, string>; timeoutMs?: number } = {}): Promise<Response> {
+  const c = conf();
+  if (!c) throw new VolConflict(503, 'sharedfs_files_unavailable', 'this control plane is not connected to the shared volume service; shared volume files cannot be reached from here');
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(q)) if (v !== undefined && v !== false && v !== '') qs.set(k, v === true ? '1' : String(v));
+  let res: Response;
+  try {
+    res = await fetch(`${c.url}/v1/volumes/${encodeURIComponent(vol)}/${op}?${qs}`, {
+      method, body: init.body, headers: { authorization: `Bearer ${c.token}`, ...(init.headers ?? {}) },
+      signal: AbortSignal.timeout(init.timeoutMs ?? 60_000),
+      // a streamed request body
+      ...(init.body instanceof ReadableStream ? { duplex: 'half' } : {}),
+    } as RequestInit);
+  } catch {
+    throw new VolConflict(503, 'unavailable', 'the shared volume service could not be reached; try again');
+  }
+  if (res.ok) return res;
+  let b: any = null;
+  try { b = await res.json(); } catch { /* not json */ }
+  const code = typeof b?.code === 'string' ? b.code : '';
+  if (PASS.has(code)) {
+    const { code: _c, error, ...extra } = b;
+    throw new VolConflict(res.status, code, String(error ?? code), extra);
+  }
+  if (res.status === 401) console.warn('[sharedfs-files] the file API refused the token (PT_SHAREDFS_FILES_TOKEN)');
+  throw new VolConflict(503, 'unavailable', 'the shared volume service could not complete the request; try again');
+}
+
+const json = async <T>(r: Promise<Response>): Promise<T> => (await r).json() as Promise<T>;
+
+export const sfsFiles: SfsFiles = {
+  async head(vol) { return (await json<{ stamp: string | null }>(call('GET', vol, 'head', {}))).stamp; },
+  list(vol, q) {
+    return json(call('GET', vol, 'list', { path: q.path || '/', at: q.at, recursive: q.recursive, max: q.max, limit: q.limit, cursor: q.cursor }, { timeoutMs: 300_000 }));
+  },
+  stat(vol, path, at) { return json(call('GET', vol, 'stat', { path, at })); },
+  read(vol, path, q = {}) { return call('GET', vol, 'read', { path, at: q.at, off: q.off, len: q.len }, { timeoutMs: 600_000 }); },
+  put(vol, path, body, o = {}) {
+    return json(call('PUT', vol, 'file', { path, if: o.if, mtime_ms: o.mtimeMs && o.mtimeMs > 0 ? Math.floor(o.mtimeMs) : undefined, mode: o.mode !== undefined ? o.mode.toString(8) : undefined, mkdirs: o.mkdirs }, {
+      body, timeoutMs: 600_000,
+      headers: { 'content-type': 'application/octet-stream', ...(o.size !== undefined ? { 'content-length': String(o.size) } : {}) },
+    }));
+  },
+  mkdir(vol, path) { return json(call('POST', vol, 'mkdir', { path })); },
+  move(vol, src, dst, overwrite) { return json(call('POST', vol, 'move', { src, dst, overwrite })); },
+  remove(vol, path, recursive) { return json(call('DELETE', vol, 'file', { path, recursive })); },
+};
+
+/** The public listing shape (vol/listEntry.ts) of a shared-volume entry. */
+export function sfsEntryOut(e: SfsEntry) {
+  return {
+    path: e.path, type: e.type, size: Number(e.size ?? 0), mtime: Number(e.mtime ?? 0), mode: Number(e.mode ?? 0), uid: 0, gid: 0,
+    ...(e.symlink_target ? { symlink_target: e.symlink_target } : {}),
+  };
+}
+
+/**
+ * A listing cursor pins the stamp its first page read, so every later page
+ * lists the same state: `s.<stamp>.<base64url of the file API's cursor>`.
+ */
+export function pinSfsCursor(stamp: string | null, cursor: string | null): string | null {
+  if (!cursor) return null;
+  return `s.${stamp ?? ''}.${Buffer.from(cursor, 'utf8').toString('base64url')}`;
+}
+
+export function unpinSfsCursor(c: string | undefined): { stamp: string | undefined; cursor: string } | null {
+  if (!c) return null;
+  const m = /^s\.([0-9a-f]{20})?\.([A-Za-z0-9_-]*)$/.exec(c);
+  if (!m) throw new VolConflict(400, 'bad_request', 'cursor is not one this listing returned');
+  return { stamp: m[1] || undefined, cursor: Buffer.from(m[2]!, 'base64url').toString('utf8') };
+}
+
+/** A usable Range ("bytes=a-b" | "bytes=a-") as the file API's off/len; a suffix range reads the whole file. */
+export function sfsRange(r: string | undefined): { off: number; len?: number } | null {
+  const m = r ? /^bytes=(\d+)-(\d*)$/.exec(r) : null;
+  if (!m) return null;
+  const off = Number(m[1]);
+  return m[2] ? { off, len: Number(m[2]) - off + 1 } : { off };
+}

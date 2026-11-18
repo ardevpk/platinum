@@ -32,12 +32,8 @@ type Tx = any;
 export type CommitRecord = typeof volumeCommits.$inferSelect;
 export type VolumeRecord = typeof volumes.$inferSelect;
 
-export class VolConflict extends Error {
-  constructor(public status: number, public code: string, message: string, public extra: Record<string, unknown> = {}) {
-    super(message);
-    this.name = 'VolConflict';
-  }
-}
+import { VolConflict } from './volConflict';
+export { VolConflict };
 
 // A commit whose index has not landed (index_sha NULL, ptxp-v2 P1) has the
 // ref's indexSha '': a host opens a mount from the image alone, and its next

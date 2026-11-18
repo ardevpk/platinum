@@ -8,12 +8,14 @@
 import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from '../../db/client';
-import { volumeSourceObjects, volumeSourceRuns, volumeSources } from '../../db/schema';
+import { volumeSourceObjects, volumeSourceRuns, volumeSources, volumes } from '../../db/schema';
 import { BucketClient, type Transport } from './bucket';
 import { openSourceKeys, sealSourceKeys } from './keys';
 import { SourceError, normalizeSourceInput, type SourceInput, type SourceSpec } from './providers';
 import { runExport, runImport, type BucketSide, type PendingBatch, type Progress, type RecordStore, type StoredRecord } from './mover';
 import { gatewayVolumeSide, type VolumeSide } from './volumeSide';
+import { sharedfsVolumeSide } from './sharedfsSide';
+import { isSharedfs } from '../sharedfs';
 import { VolConflict } from '../commits';
 import { GatewayError } from '../gateway';
 
@@ -268,6 +270,16 @@ export type RunSides = (s: SourceRow) => { volume: VolumeSide; bucket: BucketSid
 let sidesOverride: RunSides | null = null;
 export function __setRunSidesForTests(f: RunSides | null): void { sidesOverride = f; }
 
+/** The volume's side of a run: commits and the file API (block), or the shared volume's file API (sharedfs). */
+async function volumeSideOf(s: SourceRow): Promise<VolumeSide> {
+  const [v] = await db.select({ fsType: volumes.fsType }).from(volumes).where(eq(volumes.id, s.volumeId)).limit(1);
+  if (!isSharedfs(v)) return gatewayVolumeSide(s.volumeId, s.orgId, { kind: 'system', id: null });
+  return sharedfsVolumeSide(s.volumeId, async () => {
+    const [cur] = await db.select({ orgId: volumes.orgId, deletedAt: volumes.deletedAt }).from(volumes).where(eq(volumes.id, s.volumeId)).limit(1);
+    if (!cur || cur.deletedAt || cur.orgId !== s.orgId) throw new SourceError(404, 'volume_not_found', 'the volume was deleted');
+  });
+}
+
 async function drive(run: RunRow): Promise<void> {
   const fail = async (code: string, message: string) => {
     await db.update(volumeSourceRuns).set({ state: 'failed', finishedAt: new Date(), error: { code, message }, leaseOwner: null })
@@ -277,7 +289,7 @@ async function drive(run: RunRow): Promise<void> {
   const [s] = await db.select().from(volumeSources).where(eq(volumeSources.id, run.sourceId)).limit(1);
   if (!s || s.disconnectedAt) return fail('disconnected', 'the bucket was disconnected');
   const sides = sidesOverride ? sidesOverride(s) : {
-    volume: gatewayVolumeSide(s.volumeId, s.orgId, { kind: 'system', id: null }),
+    volume: await volumeSideOf(s),
     bucket: clientFor(s, openSourceKeys(s)),
   };
   const renew = setInterval(() => { void report(run.id, {}).catch(() => {}); }, RENEW_MS);
