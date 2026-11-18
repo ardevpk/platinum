@@ -901,6 +901,15 @@ export const volumesRoute = new Hono<Env>()
     if (pin.commitId && atQ && COMMIT_ID_RE.test(atQ) && atQ !== pin.commitId) {
       return err(c, 400, 'bad_request', `the cursor belongs to a listing of commit ${pin.commitId}, not ${atQ}`);
     }
+    // A volume with no head commit has nothing committed: a shared volume
+    // (its files live in the shared file system, not in commits) or one
+    // whose first commit has not landed. Its head is an empty root, not a
+    // missing commit; a named commit or tag still 404s below.
+    if (!vol.headCommitId && !pin.commitId && (!atQ || atQ.toLowerCase() === 'head')) {
+      const p = normalizeVolPath(c.req.query('path') ?? '/');
+      if (p !== '') return err(c, 404, 'path_not_found', 'path not found');
+      return c.json({ entries: [], next_cursor: null, commit_id: null });
+    }
     const at = await refForRead(vol, pin.commitId ?? atQ);
     const path = normalizeVolPath(c.req.query('path') ?? '/');
     hideLostFound(path);
