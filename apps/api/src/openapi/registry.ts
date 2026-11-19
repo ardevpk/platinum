@@ -601,6 +601,7 @@ export const COMPONENTS: Record<string, JSON> = {
       updated_at: { type: 'string' },
       last_commit_at: { type: ['string', 'null'] },
       live_mounts: { type: 'integer' },
+      mounted_by: { type: 'array', description: 'GET /v1/volumes only: up to three of the sandboxes that have the volume mounted now, oldest mount first.', items: { type: 'object', properties: { id: { type: 'string' }, name: { type: ['string', 'null'] } }, required: ['id', 'name'] } },
       source: { oneOf: [ref('VolumeSource'), { type: 'null' }], description: 'The connected bucket, when one is.' },
       durability: { type: 'string', description: 'The volume\'s setting (PATCH): "async" (default) or "fsync". "fsync" makes an acknowledged fsync survive losing the host only on a sandbox\'s root disk or an exclusive mount, on a host that supports it, from the mount\'s next start; every other mount runs "commit". Each mount\'s durability says what it gets.' },
       durability_effective: { type: ['string', 'null'], description: 'GET and PATCH /v1/volumes/{v} only: what the volume\'s live writable mounts run now. "fsync" when every one runs "peer"; "async" when any runs "commit" (see durability_fallback_reason); null when an "fsync" volume has none. A running mount keeps the level it was opened with until its next start, so after a change to durability this reads the old level until then.' },
@@ -1777,6 +1778,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'PATCH /v1/volumes/{v}': { '200': ref('Volume'), '409': ref('ApiError') },
   'DELETE /v1/volumes/{v}': { '204': { type: 'null' }, '404': ref('ApiError'), '409': ref('ApiError') },
   'POST /v1/volumes/{v}/heartbeat': { '204': { type: 'null' } },
+  'GET /v1/volumes/{v}/usage': { '200': { type: 'object', description: 'What the volume holds now. A block volume answers from its head commit; a shared volume counts its files (null with too_large past 20,000 entries).', properties: { used_bytes: { type: ['integer', 'null'] }, file_count: { type: ['integer', 'null'] }, last_change_at: { type: ['string', 'null'], description: 'Block: the last commit. Shared: the newest change time of any file or folder.' }, too_large: { type: 'boolean' } }, required: ['used_bytes', 'file_count', 'last_change_at', 'too_large'] } },
   'GET /v1/volumes/{v}/mounts': { '200': { type: 'object', properties: { mounts: { type: 'array', items: ref('VolumeMount') } }, required: ['mounts'] } },
   'GET /v1/volumes/{v}/health': {
     '200': {

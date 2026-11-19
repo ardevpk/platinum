@@ -137,6 +137,33 @@ export async function liveMountCounts(volumeIds: string[]): Promise<Map<string, 
   return out;
 }
 
+/**
+ * The first few sandboxes (oldest mount first) that have each volume mounted
+ * now, with their names: what the dashboard's list draws as avatars next to
+ * the live_mounts count. One query for a page of volumes.
+ */
+export async function liveMountSandboxes(volumeIds: string[], perVolume = 3): Promise<Map<string, Array<{ id: string; name: string | null }>>> {
+  const out = new Map<string, Array<{ id: string; name: string | null }>>();
+  if (!volumeIds.length) return out;
+  const rows = await db.execute(sql`
+    SELECT volume_id, sandbox_id, name FROM (
+      SELECT m.volume_id, m.sandbox_id, s.name,
+             row_number() OVER (PARTITION BY m.volume_id ORDER BY min(m.created_at)) AS n
+        FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
+       WHERE m.volume_id IN (${sql.join(volumeIds.map((id) => sql`${id}`), sql`, `)})
+         AND m.unmounted_at IS NULL AND m.retry_at IS NULL
+         AND m.state IN (${sql.join(LIVE_MOUNT_STATES.map((st) => sql`${st}`), sql`, `)})
+       GROUP BY m.volume_id, m.sandbox_id, s.name
+    ) t WHERE n <= ${perVolume}
+    ORDER BY volume_id, n`) as unknown as Array<{ volume_id: string; sandbox_id: string; name: string | null }>;
+  for (const r of rows) {
+    const list = out.get(r.volume_id) ?? [];
+    list.push({ id: r.sandbox_id, name: r.name ?? null });
+    out.set(r.volume_id, list);
+  }
+  return out;
+}
+
 // ── empty images (volume.gateway.mkempty) ─────────────────────────────────
 
 const emptyKey = (fingerprint: string, sizeGiB: number) => `vol.empty.${fingerprint}.${sizeGiB}`;
@@ -797,9 +824,11 @@ export async function listVolumes(orgId: string, opts: { limit: number; before?:
     q ? sql`(${volumes.name} ILIKE ${`%${like}%`} OR ${volumes.id} LIKE ${`${like}%`})` : sql`true`,
   )).orderBy(desc(volumes.id)).limit(opts.limit + 1);
   const page = rows.slice(0, opts.limit);
-  const counts = await liveMountCounts(page.map((r) => r.id));
+  const ids = page.map((r) => r.id);
+  const [counts, who] = await Promise.all([liveMountCounts(ids), liveMountSandboxes(ids)]);
   return {
-    volumes: page.map((r) => serializeVolume(r, counts.get(r.id) ?? 0)),
+    // mounted_by: up to three of the sandboxes behind live_mounts, list only.
+    volumes: page.map((r) => ({ ...serializeVolume(r, counts.get(r.id) ?? 0), mounted_by: who.get(r.id) ?? [] })),
     next_cursor: rows.length > opts.limit ? page[page.length - 1]!.id : null,
   };
 }

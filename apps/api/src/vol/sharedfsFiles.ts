@@ -137,3 +137,42 @@ export function sfsRange(r: string | undefined): { off: number; len?: number } |
   const off = Number(m[1]);
   return m[2] ? { off, len: Number(m[2]) - off + 1 } : { off };
 }
+
+/** The most entries a usage walk reads; a bigger volume answers its size as unknown. */
+export const SFS_USAGE_MAX_ENTRIES = 20_000;
+const USAGE_TTL_MS = 15_000;
+const USAGE_CACHE_MAX = 1_000;
+export type SfsUsage = { used_bytes: number | null; file_count: number | null; last_change_at: string | null; too_large: boolean };
+const usageCache = new Map<string, { at: number; v: Promise<SfsUsage> }>();
+
+/**
+ * What a shared volume holds now: the bytes of its files, how many there are,
+ * and when anything in it last changed (the newest mtime of any entry or the
+ * root). Read from one recursive listing of the head, so it is exact; a
+ * volume past SFS_USAGE_MAX_ENTRIES answers nulls with too_large. Kept for a
+ * few seconds per volume, so a page that polls it costs one walk.
+ */
+export function sharedfsUsage(vol: string, files: SfsFiles = sfsFiles): Promise<SfsUsage> {
+  const hit = usageCache.get(vol);
+  if (hit && Date.now() - hit.at < USAGE_TTL_MS) return hit.v;
+  const v = (async (): Promise<SfsUsage> => {
+    const root = files.stat(vol, '/').then((r) => Number(r.entry.mtime ?? 0)).catch(() => 0);
+    let list: SfsList;
+    try {
+      list = await files.list(vol, { path: '/', recursive: true, max: SFS_USAGE_MAX_ENTRIES });
+    } catch (e) {
+      if (e instanceof VolConflict && e.code === 'too_many_entries') return { used_bytes: null, file_count: null, last_change_at: null, too_large: true };
+      throw e;
+    }
+    let bytes = 0, count = 0, newest = await root;
+    for (const e of list.entries) {
+      if (e.type === 'file') { bytes += Number(e.size ?? 0); count++; }
+      newest = Math.max(newest, Number(e.mtime ?? 0));
+    }
+    return { used_bytes: bytes, file_count: count, last_change_at: newest > 0 ? new Date(newest).toISOString() : null, too_large: false };
+  })();
+  usageCache.set(vol, { at: Date.now(), v });
+  v.catch(() => { if (usageCache.get(vol)?.v === v) usageCache.delete(vol); });
+  if (usageCache.size > USAGE_CACHE_MAX) usageCache.delete(usageCache.keys().next().value!);
+  return v;
+}

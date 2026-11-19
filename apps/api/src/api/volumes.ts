@@ -66,7 +66,7 @@ import { UPLOAD_LEASE_MS, UPLOAD_MAX_BLOCKS, UPLOAD_MAX_FILES } from '../vol/fil
 import { storedBytesEstimate, orgStoredBytes, assertNameFree } from '../vol/service';
 import { admitSharedfsWriter, isSharedfs, parseFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS } from '../vol/sharedfs';
 import { regionalCreate } from '../regionalCreate';
-import { sfsFiles, sfsEntryOut, pinSfsCursor, unpinSfsCursor, sfsRange, STAMP_RE } from '../vol/sharedfsFiles';
+import { sfsFiles, sfsEntryOut, pinSfsCursor, unpinSfsCursor, sfsRange, sharedfsUsage, STAMP_RE } from '../vol/sharedfsFiles';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { volumeFileRate } from '../vol/fileRate';
 import { SourceError } from '../vol/source/providers';
@@ -677,6 +677,18 @@ export const volumesRoute = new Hono<Env>()
   .get('/:v/mounts', wrap(async (c) => {
     const vol = await loadVolume(c);
     return c.json({ mounts: await mountsWithNames(and(eq(volumeMounts.volumeId, vol.id), isNull(volumeMounts.unmountedAt))) });
+  }))
+
+  // What a volume holds now and when it last changed, one shape for both
+  // types. A block volume answers from its head commit; a shared volume has
+  // no commits, so its files are counted (vol/sharedfsFiles.ts sharedfsUsage).
+  .get('/:v/usage', wrap(async (c) => {
+    const vol = await loadVolume(c);
+    if (isSharedfs(vol)) return c.json(await sharedfsUsage(vol.id));
+    return c.json({
+      used_bytes: Number(vol.logicalBytes), file_count: Number(vol.fileCount),
+      last_change_at: vol.lastCommitAt ? new Date(vol.lastCommitAt).toISOString() : null, too_large: false,
+    });
   }))
 
   // Why a volume is stuck: its gateway lock, open intents, merge queue,
