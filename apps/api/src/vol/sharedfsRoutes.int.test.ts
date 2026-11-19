@@ -159,6 +159,11 @@ t('a shared volume: create with a bucket, browse, write, and export back', async
   expect(ex.status).toBe(202);
   expect(await waitRun(a, vol.id)).toMatchObject({ direction: 'export', state: 'done', copied: 1, unchanged: 2, conflicts: 0 });
   expect(bucket.text(`${P}notes/today.txt`)).toBe('written from the dashboard');
+
+  // the dashboard's Used and Last change: counted from the files, not 0
+  const use = await (await a.request(`/v1/volumes/${vol.id}/usage`)).json() as any;
+  expect(use).toMatchObject({ used_bytes: 7 + 12 + 26, file_count: 3, too_large: false });
+  expect(Date.parse(use.last_change_at)).toBeGreaterThan(Date.now() - 120_000);
 }, 60_000);
 
 t('a bucket connects to an existing shared volume', async () => {
