@@ -1,3 +1,4 @@
 # Checks that fail on the load lane for a reason that is not the release candidate.
 # One per line: <check name> <why>. A failing check listed here is "known"; any other failing
 # check that also passed on the reference run fails the gate. Remove a line when it is fixed.
+volume.node_share_hot_file_crosses_hosts flaky since #3316 added it (2026-11-19): failed 6 of the last 8 bench runs for unrelated PRs (#3306 #3504 #3578 #3579), passing on the reference by luck. Two modes: 'rename: 5.2-5.5 s between two new versions on the reader' (a bound just under what it measures) and 'the writer is on host X; 4 readers landed on [host X, ...]' (readers not spread across hosts). Remove when the check is fixed.
