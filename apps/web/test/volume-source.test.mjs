@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { emptySourceForm, runSummary, sourceBody, sourceFormError, withProvider } from '../lib/volumes.ts';
+import { emptySourceForm, mountSnippet, runSummary, sandboxInitials, sourceBody, sourceFormError, toneIndex, withProvider } from '../lib/volumes.ts';
 
 test('presets decide which of region and endpoint are sent', () => {
   const aws = { ...emptySourceForm('aws'), bucket: 'b12', accessKeyId: 'id', secretAccessKey: 'sk' };
@@ -17,4 +17,12 @@ test('presets decide which of region and endpoint are sent', () => {
 test('a run in a few words', () => {
   expect(runSummary({ copied: 3, conflicts: 1, skipped: 0 })).toBe('3 copied · 1 conflict');
   expect(runSummary(null)).toBe('');
+});
+
+test('the mount snippet and a sandbox avatar', () => {
+  expect(mountSnippet('datasets')).toBe('volumes: { "/mnt/data": "datasets" }');
+  expect(sandboxInitials({ id: 'sbx_01ABC', name: 'eval-runner' })).toBe('er');
+  expect(sandboxInitials({ id: 'sbx_01ABCXY', name: null })).toBe('xy');
+  expect(toneIndex('sbx_1', 6)).toBe(toneIndex('sbx_1', 6));
+  expect(toneIndex('sbx_1', 6)).toBeLessThan(6);
 });

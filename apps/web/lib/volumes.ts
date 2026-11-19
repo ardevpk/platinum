@@ -446,7 +446,7 @@ export const SOURCE_PROVIDERS: Array<{ id: SourceProviderId; label: string; regi
   { id: 'r2', label: 'Cloudflare R2', region: null, endpoint: '', endpointHint: 'https://<account id>.r2.cloudflarestorage.com' },
   { id: 'gcs', label: 'Google Cloud Storage', region: null, endpoint: 'https://storage.googleapis.com' },
   { id: 'tigris', label: 'Tigris', region: null, endpoint: 'https://t3.storage.dev' },
-  { id: 'custom', label: 'Custom S3 endpoint', region: 'us-east-1', endpoint: '', endpointHint: 'https://s3.example.com' },
+  { id: 'custom', label: 'Other S3-compatible', region: 'us-east-1', endpoint: '', endpointHint: 'https://s3.example.com' },
 ];
 
 export type SourceForm = { provider: SourceProviderId; bucket: string; prefix: string; region: string; endpoint: string; accessKeyId: string; secretAccessKey: string };
@@ -496,4 +496,34 @@ export function runSummary(r: { copied?: number; conflicts?: number; failed?: nu
   if (r.failed) parts.push(`${r.failed.toLocaleString()} failed`);
   if (r.skipped) parts.push(`${r.skipped.toLocaleString()} skipped`);
   return parts.join(' · ');
+}
+
+// ── list and detail display ─────────────────────────────────────────────────
+
+/** Where the dashboard suggests mounting a volume, in the snippet and the empty folder. */
+export const VOL_SUGGESTED_MOUNT = '/mnt/data';
+
+/** The sandbox-create field that mounts a volume, as the TypeScript SDK takes it. */
+export const mountSnippet = (name: string, path = VOL_SUGGESTED_MOUNT) => `volumes: { ${JSON.stringify(path)}: ${JSON.stringify(name || 'my-volume')} }`;
+
+/** Two letters for a sandbox avatar: the name's first two word starts, else the id's tail. */
+export function sandboxInitials(s: { id: string; name?: string | null }): string {
+  const name = String(s?.name ?? '').trim();
+  if (name) {
+    const words = name.split(/[^A-Za-z0-9]+/).filter(Boolean);
+    return (words.length > 1 ? words[0][0] + words[1][0] : name.slice(0, 2)).toLowerCase();
+  }
+  return String(s?.id ?? '').replace(/^sbx_/, '').slice(-2).toLowerCase() || '?';
+}
+
+/** A stable tone index (0..n-1) for an id, so one sandbox keeps one colour everywhere. */
+export function toneIndex(id: string, n: number): number {
+  let x = 0;
+  for (const ch of String(id ?? '')) x = (x * 31 + ch.charCodeAt(0)) >>> 0;
+  return n > 0 ? x % n : 0;
+}
+
+/** The folders on the way to `dir`, root first. The tree keeps them open so the folder in view shows in it. */
+export function volAncestors(dir: string): string[] {
+  return volCrumbs(dir).map((c) => c.path);
 }
