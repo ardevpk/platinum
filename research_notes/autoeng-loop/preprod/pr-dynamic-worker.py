@@ -333,16 +333,33 @@ def failed_only_on_skips(rows, checks, verdict_line, full):
     return bool(st) and "skip" in st and all(x in ("pass", "skip") for x in st)
 
 
+STALE_MERGE_PREFIX = "⚠️ ran on a merge with main "
+
+
 def stale_merge_note(state, tested, sha, base, main_now):
     """A failure on GitHub's merge of this head into an older main: what to say instead of blaming the head,
     with the result turned into an error, so the controller re-submits it (RESUBMIT_ERROR_MIN) and its read
     of the PR makes GitHub compute a fresh merge. None otherwise; a pass on an older main stays a pass.
     #3206 f87f711cb (2026-11-10): requeued at 10:29:35, a minute after #3207 fixed main's webhook check; it
-    rolled 57e529191 = "Merge f87f711cb into 4c8ca9086", the main before the fix, and failed the fixed check."""
+    rolled 57e529191 = "Merge f87f711cb into 4c8ca9086", the main before the fix, and failed the fixed check.
+    Once per head (resent_for_stale_merge): main moves during most ~20-minute runs, so a head failing the
+    same way on every merge was sent back after every run."""
     if state != "failure" or tested == sha or not base or not main_now or base == main_now:
         return None
-    return (f"⚠️ ran on a merge with main {base[:9]}, main is now {main_now[:9]}: re-submitted for a fresh "
+    return (f"{STALE_MERGE_PREFIX}{base[:9]}, main is now {main_now[:9]}: re-submitted for a fresh "
             f"merge · ")
+
+
+def resent_for_stale_merge(sha):
+    """True when this head was already sent back once for a fresh merge: its failure on the new merge stands.
+    The bridge keeps the error it re-queued the head on as <sha>.json.prev-error. #3578 36e332a8b
+    (2026-11-19): the same browser_tools ERROR on four fresh merges, each discarded because main had moved,
+    about 20 lane-minutes a run."""
+    try:
+        prev = json.load(open(f"{RES}/{sha}.json.prev-error"))
+    except (OSError, ValueError):
+        return False
+    return str(prev.get("description", "")).startswith(STALE_MERGE_PREFIX)
 
 
 # A PR that changes only these runs the light suite and the lifecycle probe: heavy and destructive checks
@@ -996,7 +1013,8 @@ def run_one(pr, sha, mode=""):
             else:
                 desc = desc.replace(" · lane ", f" · heavy+destructive {full['pass']}/{full['total'] - full['skip']} · lane ", 1)
         desc = failure_note(state, verdict_line, tested, text) or desc
-        if state == "failure" and tested != sha and not failed_only_on_skips(rows, checks, verdict_line, full):
+        if (state == "failure" and tested != sha and not failed_only_on_skips(rows, checks, verdict_line, full)
+                and not resent_for_stale_merge(sha)):
             # The merge GitHub computed may sit on an older main than main is now: a failure there can be one
             # main has since fixed. Main as it is at the end of the run, not as the run began.
             git("fetch", "-q", "--depth=1", "--filter=blob:none", "origin", "+refs/heads/main:refs/heads/main",

@@ -621,6 +621,27 @@ class StaleMerge(unittest.TestCase):
         self.assertIsNone(w.stale_merge_note("failure", self.MERGE, self.HEAD, None, self.NOW))
         self.assertIsNone(w.stale_merge_note("failure", self.MERGE, self.HEAD, self.OLD, ""))
 
+    def test_a_head_is_sent_back_for_a_fresh_merge_once_then_its_failure_stands(self):
+        # #3578 (2026-11-19): four runs, the same failure each time, each discarded because main had moved.
+        import tempfile
+        saved = w.RES
+        with tempfile.TemporaryDirectory() as r:
+            w.RES = r
+            try:
+                self.assertFalse(w.resent_for_stale_merge(self.HEAD))           # first failure: sent back
+                note = w.stale_merge_note("failure", self.MERGE, self.HEAD, self.OLD, self.NOW)
+                with open(f"{r}/{self.HEAD}.json.prev-error", "w") as f:        # the bridge re-queues it
+                    json.dump({"state": "error", "description": note + "x FAIL"}, f)
+                self.assertTrue(w.resent_for_stale_merge(self.HEAD))            # second: the failure stands
+                with open(f"{r}/{self.HEAD}.json.prev-error", "w") as f:        # an infra error is not one
+                    json.dump({"state": "error", "description": "⚠️ lane busy: retried"}, f)
+                self.assertFalse(w.resent_for_stale_merge(self.HEAD))
+                with open(f"{r}/{self.HEAD}.json.prev-error", "w") as f:
+                    f.write("{not json")
+                self.assertFalse(w.resent_for_stale_merge(self.HEAD))
+            finally:
+                w.RES = saved
+
     def test_the_main_parent_is_the_first_of_two(self):
         class R:
             def __init__(self, out): self.stdout = out
