@@ -318,17 +318,15 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
   };
   const [attachFor, setAttachFor] = useState<any | null>(null);
 
-  if (view.kind === 'vol') {
-    return h(VolumeWorkbench, {
-      key: view.id, api, ui, volume: view.id, initial: vols?.find(x => x.id === view.id) ?? null,
-      onBack: () => { setView({ kind: 'list' }); load(); }, onChanged: load, onDelete: del,
-      onOpen: (v: string) => { load(); setView({ kind: 'vol', id: v }); },
-    });
-  }
 
   const empty = vols !== null && vols.length === 0 && !err;
   const cols = 5;
   return h(React.Fragment, null,
+    view.kind === 'vol' && h(VolumeWorkbench, {
+      key: view.id, api, ui, volume: view.id, initial: vols?.find(x => x.id === view.id) ?? null,
+      onBack: () => { setView({ kind: 'list' }); load(); }, onChanged: load, onDelete: del,
+      onOpen: (v: string) => { load(); setView({ kind: 'vol', id: v }); },
+    }),
     view.kind === 'new' && h(CreateVolumeWizard, { api, ui, onClose: () => setView({ kind: 'list' }), onCreated: created }),
     h(Crumbs, { trail: [{ label: 'Volumes' }] }),
     h('div', { className: 'flex flex-wrap items-center gap-3 mb-5' },
@@ -477,27 +475,27 @@ function VolumeWorkbench({ api, ui, volume, initial, onBack, onChanged, onDelete
   // system with no commit history the API can list, so it has no tab for it.
   const versions = v !== null && !shared;
 
-  const header = h('div', { className: 'flex flex-wrap items-center gap-x-4 gap-y-3 mb-5' },
-    h(DriveTile, { size: 44 }),
+  const title = h('div', { className: 'flex items-center gap-3 min-w-0' },
+    h(DriveTile, { size: 36 }),
     h('div', { className: 'min-w-0' },
-      h('h2', { className: 'text-[22px] leading-tight font-medium tracking-[-0.01em] text-zinc-100 truncate' }, name),
+      h('div', { className: 'text-[17px] leading-tight font-medium text-zinc-100 truncate' }, name),
       h('button', {
         type: 'button', onClick: () => copyText(vid, toast, 'Copied the volume id'), title: 'Copy the volume id',
-        className: 'mt-1 inline-flex items-center gap-1.5 font-mono text-[11.5px] text-zinc-500 hover:text-zinc-300 transition-colors',
-      }, vid, ic(Copy, 12))),
-    h('div', { className: 'flex items-center gap-2 ml-auto' },
-      h('button', { className: 'btn-primary inline-flex items-center gap-1.5', onClick: () => setAttaching(true) }, ic(Container, 14), 'Mount to sandbox'),
-      h(ActionMenu, {
-        size: 'md', label: `actions for ${name}`,
-        items: [
-          ['Copy id', Copy, () => copyText(vid, toast, 'Copied the volume id')],
-          ['Copy mount snippet', Code, () => copyText(mountSnippet(name), toast, 'Copied the mount snippet')],
-          ['Refresh', RefreshCw, () => setNonce(n => n + 1)],
-          null,
-          ['Delete volume', Trash2, async () => { if (await onDelete({ id: vid, name, type: v?.type })) onBack(); },
-            { danger: true, disabled: mounts > 0, title: mounts > 0 ? 'Unmount it from every sandbox first' : undefined }],
-        ],
-      })));
+        className: 'mt-0.5 inline-flex items-center gap-1.5 font-mono text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors',
+      }, vid, ic(Copy, 11))));
+  const actions = h(React.Fragment, null,
+    h('button', { className: 'btn-primary inline-flex items-center gap-1.5 mr-1', onClick: () => setAttaching(true) }, ic(Container, 14), h('span', { className: 'hidden sm:inline' }, 'Mount to sandbox')),
+    h(ActionMenu, {
+      size: 'md', label: `actions for ${name}`,
+      items: [
+        ['Copy id', Copy, () => copyText(vid, toast, 'Copied the volume id')],
+        ['Copy mount snippet', Code, () => copyText(mountSnippet(name), toast, 'Copied the mount snippet')],
+        ['Refresh', RefreshCw, () => setNonce(n => n + 1)],
+        null,
+        ['Delete volume', Trash2, async () => { if (await onDelete({ id: vid, name, type: v?.type })) onBack(); },
+          { danger: true, disabled: mounts > 0, title: mounts > 0 ? 'Unmount it from every sandbox first' : undefined }],
+      ],
+    }));
 
   const tabBtn = (id: 'files' | 'versions', Icon: any, label: string) => h('button', {
     type: 'button', role: 'tab', 'aria-selected': tab === id, onClick: () => setTab(id),
@@ -552,17 +550,16 @@ function VolumeWorkbench({ api, ui, volume, initial, onBack, onChanged, onDelete
         : h(History, { key: 'hist-' + vid, api, ui, vol: vid, head, nonce, onCommitted: committed, onForked: onOpen,
             onBrowse: (id: string) => { setAt(id === v?.head_commit_id ? null : id); setTab('files'); } });
 
-  return h(React.Fragment, null,
-    h(Crumbs, { trail: [{ label: 'Volumes', onClick: onBack }, { label: name }] }),
-    header,
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err),
-    h('div', { className: 'frame flex flex-col lg:h-[calc(100dvh-15rem)] lg:min-h-[520px]' },
+  return h(ui.Drawer, { title, actions, onClose: onBack, width: 'min(1240px, 96vw)', flush: true },
+    h('div', { className: 'flex flex-col flex-1 min-w-0 min-h-0 overflow-y-auto lg:overflow-hidden' },
+    err && h('div', { className: 'border-b border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-4 py-2' }, err),
+    h('div', { className: 'flex flex-col flex-1 min-h-0' },
       h('div', { role: 'tablist', className: 'flex items-stretch gap-1 px-2 border-b border-zinc-900 shrink-0' },
         tabBtn('files', Folder, 'Files'),
         versions && tabBtn('versions', HistoryIcon, v?.sync_mode === 'drive' ? 'Versions' : 'History')),
       h('div', { className: 'flex flex-col lg:flex-row flex-1 min-h-0' },
         h('div', { className: 'flex flex-col flex-1 min-h-[420px] max-h-[70vh] lg:max-h-none lg:min-h-0 min-w-0' }, center),
-        rail)),
+        rail))),
     attaching && h(AttachModal, {
       api, ui, volume: { id: vid, name },
       onClose: () => setAttaching(false),
