@@ -4,7 +4,7 @@
 import { convertRootAtStart, heldWaitMs, ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY } from '../vol/convert';
 import { PROC_IO_AUDIT_WINDOW_MS, procIoAuditRowFor } from '../procIoAuditFold';
 import { watchPollScript } from './filesWatch';
-import { guestDeleteErrorResponse, guestFileErrorResponse, guestUnreachableResponse, isGuestRoot, unreachableLogLine, type GuestFileErrorResponse } from './guestFileErrors';
+import { guestDeleteErrorResponse, guestFileErrorResponse, guestUnreachableResponse, isGuestRoot, isRpcReplyTooLarge, listTooLargeResponse, unreachableLogLine, type GuestFileErrorResponse } from './guestFileErrors';
 import { restoreFieldsFromRecord, LAST_START_KEY, LAST_STOP_KEY, memorySavedFromRow, stopFieldsFromRecord } from '../startRestore';
 import { sedSubstExpr } from './sedExpr';
 import { parsePortParam } from '../portParam';
@@ -41,7 +41,7 @@ import { desc, inArray, isNull, ne, or, is } from 'drizzle-orm';
 import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken, previewTokenSecret } from '../hmac';
 import { previewTokenSignedFor } from '../../../edge/src/previewToken';
-import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy } from '../invmAgent';
+import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy, MAX_RPC_REPLY_BYTES, FileTooLargeToRead, type WriteFileAck } from '../invmAgent';
 import { retryWhileHostAgentRestarts, isConnectionRefused, isConnectionReset, RESTART_RETRY_BUDGET_MS, RESTART_RETRY_DELAY_MS } from '../hostAgentRestartRetry';
 import {
   procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait,
@@ -1031,6 +1031,27 @@ function clampEcho(clamped: boolean, timeoutMs: number) {
   return clamped ? { timeout_ms: timeoutMs, timeout_ms_clamped: true } : {};
 }
 
+/**
+ * /exec and /run-code when the command's reply is over the 16 MiB RPC frame cap
+ * (invmAgent.ts RpcReplyTooLarge): the command ran, and its stdout + stderr do
+ * not fit in one answer. docs/exec.md says that fails the call, and it still
+ * does, but with a typed 413 a client can act on. It used to be exec's 504
+ * exec_timeout ("timed out", which it had not) and run-code's 502 "exec
+ * failed", and the edge swaps a 502/504 body for its own page: prod 2026-11-16
+ * answered plain-text "error code: 502" and a bodiless 504, nothing an SDK
+ * could surface. Not retryable: asking again runs the command again.
+ */
+function execOutputTooLarge(): { error: string; code: 'output_too_large'; max_bytes: number } {
+  return {
+    error: `the command ran, but its output (stdout and stderr together) is larger than the ${MAX_RPC_REPLY_BYTES / (1024 * 1024)} MiB one call can return, `
+      + 'so it was not returned. Sending the call again runs the command again. Redirect the output to a file '
+      + '(`cmd > /tmp/out.log 2>&1`) and download it with GET /v1/sandboxes/:id/files, or start it as a managed '
+      + 'process (POST /v1/sandboxes/:id/processes) and page through its logs.',
+    code: 'output_too_large',
+    max_bytes: MAX_RPC_REPLY_BYTES,
+  };
+}
+
 // ── managed processes: request bodies ───────────────────────────────────────
 //
 // Same `cmd` union as ExecBody on purpose — a caller moving a command from
@@ -1445,6 +1466,8 @@ const EXEC_RETRY_TRANSPORT = /ECONNREFUSED|ECONNRESET|EPIPE|ENOENT|connection re
 
 /** Exported for tests: the classification is pure, the transport is not. */
 export function isRetryableExecFailure(err: unknown): boolean {
+  // The guest ran the command and answered; the answer was too big to carry.
+  if (isRpcReplyTooLarge(err)) return false;
   const e = err as any;
   const text = `${e?.name ?? ''} ${e?.code ?? ''} ${e?.message ?? (typeof err === 'string' ? err : '')}`;
   if (EXEC_RETRY_NEVER.test(text)) return false;
@@ -1452,9 +1475,10 @@ export function isRetryableExecFailure(err: unknown): boolean {
 }
 
 // Wrap execInvm with one retry, but ONLY for the never-delivered case above.
-// Still returns null (never throws) on failure — every caller turns null into a
-// structured 502, and throwing here would instead surface a 500 AND raise a
-// fresh alert for the very timeouts this change exists to stop duplicating.
+// Still returns null on failure — every caller turns null into a structured
+// 502, and throwing here would instead surface a 500 AND raise a fresh alert
+// for the very timeouts this change exists to stop duplicating. The one
+// exception is at the end of this comment.
 //
 // `deadlineAt` is the request's own deadline (execBudget). When it is given,
 // the retry is a SECOND stage sharing the request's one budget, not a fresh
@@ -1463,9 +1487,15 @@ export function isRetryableExecFailure(err: unknown): boolean {
 // failure plus a full second attempt puts /run-code past the edge on its own.
 // Callers whose deadline is nowhere near the budget (find, grep, touch) pass
 // nothing and keep the original behaviour.
+//
+// The one thing it does throw is a reply over the RPC frame cap
+// (RpcReplyTooLarge): the command ran and its output does not fit, which is
+// neither a lost dial nor a null "exec failed", so the caller says what it is
+// (run-code: execOutputTooLarge; find/grep/replace: apiOnError's 413).
 async function execInvmRetry(sandboxId: string, cmd: string[], timeoutMs: number, deadlineAt?: number): Promise<Awaited<ReturnType<typeof execInvm>> | null> {
   try { return await execInvm(sandboxId, cmd, timeoutMs); }
   catch (err) {
+    if (isRpcReplyTooLarge(err)) throw err;
     if (!isRetryableExecFailure(err)) return null;
     await new Promise(r => setTimeout(r, 250));
     let retryMs = timeoutMs;
@@ -1477,7 +1507,10 @@ async function execInvmRetry(sandboxId: string, cmd: string[], timeoutMs: number
       retryMs = clampExecTimeout(timeoutMs, remaining).timeoutMs;
     }
     try { return await execInvm(sandboxId, cmd, retryMs); }
-    catch { return null; }
+    catch (retryErr) {
+      if (isRpcReplyTooLarge(retryErr)) throw retryErr;
+      return null;
+    }
   }
 }
 
@@ -3484,6 +3517,36 @@ function fileErrorAnswer(c: any, m: GuestFileErrorResponse): Response {
   return c.json(m.body, m.status);
 }
 
+/**
+ * `mode` on PUT /files: octal permission bits up to 7777 (`0755`, `755`,
+ * `04755`). undefined when the caller sent none; null when what it sent is
+ * not that. Before set_mode a garbage value parsed to NaN and was ignored;
+ * now an explicit mode is applied, so it is refused instead (NaN would reach the
+ * guest as 0 and chmod the file to 0000).
+ */
+export function parsePutFileMode(raw: string | undefined): number | undefined | null {
+  if (raw === undefined || raw === '') return undefined;
+  return /^[0-7]{1,5}$/.test(raw) && parseInt(raw, 8) <= 0o7777 ? parseInt(raw, 8) : null;
+}
+
+/**
+ * The mode PUT /files reports: the bits the written file has, never the ones
+ * asked for. Prod 2026-11-16 (docs verification, published clients): PUT
+ * mode=0755 onto a 0644 file answered "755" and the file stayed 644; a PUT with
+ * no mode onto a 0755 file answered "644" and it stayed 755, because the reply
+ * echoed the request. A current agent reads the mode back from the file it
+ * wrote (`file_mode`). One that predates that, which also cannot apply a mode
+ * to an existing file, is asked with a stat. null when even that fails, and the
+ * reply then carries no mode rather than a guess.
+ */
+async function writtenFileMode(sandboxId: string, path: string, ack: WriteFileAck | undefined): Promise<number | null> {
+  if (typeof ack?.file_mode === 'number') return ack.file_mode;
+  try {
+    const st = await statFile(sandboxId, path);
+    return st.ok ? (st.mode ?? 0) : null;
+  } catch { return null; }
+}
+
 async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
   const sbx = await loadRunning(c);
   if (sbx instanceof Response) return sbx;
@@ -3512,7 +3575,15 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
   if (declaredLen !== null && declaredLen > maxWriteFilePayloadBytes()) {
     return c.json({ error: 'file too large for a single write through the host proxy', code: 'payload_too_large', max_bytes: maxWriteFilePayloadBytes() }, 413);
   }
-  const mode = parseInt(c.req.query('mode') ?? '0644', 8);
+  // An explicit mode is applied to the file whether it exists or not
+  // (set_mode). Without one, a new file is 0644 and an existing one keeps its
+  // mode: SDK writes, which never send a mode, must not strip a script's
+  // executable bit by rewriting it.
+  const requestedMode = parsePutFileMode(c.req.query('mode'));
+  if (requestedMode === null) {
+    return err(c, 400, 'invalid_mode', 'mode must be octal permission bits, at most 7777 (for example 0755 or 644)');
+  }
+  const mode = requestedMode ?? 0o644;
   const signal = c.req.raw.signal;
   let spool: FileUploadSpool | undefined;
   let upload: ReadableStream<Uint8Array> | undefined;
@@ -3523,6 +3594,7 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
     // would corrupt an existing file.
     spool = await spoolFileUpload(c.req.raw.body, declaredLen, signal, { orgId: c.get('auth')?.orgId });
     const whole = spool;
+    let ack: WriteFileAck | undefined;
     // A host-agent restart (every host roll) refuses new connections and cuts
     // the ones in flight: both answered 500 (prod 2026-11-05 03:51:45, nine
     // uploads in the second the fast host's agent restarted; lane: 25 of 853).
@@ -3531,12 +3603,13 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
     // while the host heartbeats, within the restart budget.
     await retryWhileHostAgentRestarts(async () => {
       upload = await whole.openReadable();
-      await writeFileStream(sbx.id, path, upload, whole.size, mode, 120000, signal, {}, { atomic });
+      ack = await writeFileStream(sbx.id, path, upload, whole.size, mode, 120000, signal, {}, { atomic, ...(requestedMode === undefined ? {} : { setMode: true }) });
     }, {
       what: `write_file ${sbx.id}`, hostHeartbeating: hostHeartbeating(sbx.id),
       budgetMs: RESTART_RETRY_BUDGET_MS, delayMs: RESTART_RETRY_DELAY_MS, alsoRetry: isConnectionReset,
     });
-    return c.json({ ok: true, size: spool.size, mode: mode.toString(8), ...(atomic ? { atomic: true } : {}) });
+    const fileMode = await writtenFileMode(sbx.id, path, ack);
+    return c.json({ ok: true, size: spool.size, ...(fileMode === null ? {} : { mode: fileMode.toString(8) }), ...(atomic ? { atomic: true } : {}) });
   } catch (e: any) {
     // A guest that predates replace_file answers `unknown op: replace_file`.
     // Nothing is broken — the request reached a healthy agent that does not
@@ -6919,8 +6992,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   //                again). 409 if another active sandbox in the org uses it.
   //   auto_resume  whether an inbound preview request may wake the sandbox
   //                while it is stopped or archived.
-  // A field that is absent is left alone. The one exception is a body that
-  // names neither field: that has always cleared the name, and still does.
+  // A field that is absent is left alone, whatever else the body carries: only
+  // an explicit `"name": null` (or "") clears the name. A body naming neither
+  // field used to clear it too, so `{"metadata": …}` (a field PATCH does not
+  // take) silently wiped the label (docs verification on prod, 2026-11-16).
   .patch('/:id', async (c) => {
     const { sbx, auth, id } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
@@ -6939,7 +7014,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
       autoResume = body.auto_resume;
     }
-    const renames = 'name' in body || autoResume === undefined;
+    const renames = 'name' in body;
     let newName: string | null = sbx.name ?? null;
     if (renames) {
       try {
@@ -7047,6 +7122,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         fireForget('audit', audit(auth, 'sandbox.exec', id, c));
         return c.json({ result, error: result.ok ? undefined : result.error, ...clampEcho(clamped, timeoutMs) });
       } catch (e: any) {
+        // The command ran; its output is over the reply cap. Typed 413, never
+        // the 504 below (it did not time out) and never the queue (it would
+        // run the command a second time).
+        if (isRpcReplyTooLarge(e)) return c.json({ ...execOutputTooLarge(), ...clampEcho(clamped, timeoutMs) }, 413);
         // Fall through to the queued path ONLY on a real vsock failure (CH
         // crash, agent restart) — i.e. one where the request provably never
         // reached the guest. A TIMEOUT is the opposite: the command WAS
@@ -7830,6 +7909,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       releaseAll();
       if (e?.name === 'AbortError') return fileClientGone('download aborted');
       if (e instanceof BodyBudgetExhausted) return bodyBudgetRefused(c, e);
+      // The guest found the file and it is bigger than one download returns:
+      // the caller's request is too large, not the path missing (this was a
+      // 404 not_found). Ranged reads take any file, a window at a time.
+      if (e instanceof FileTooLargeToRead) {
+        return err(c, 413, 'file_too_large',
+          `${path} is ${e.size} bytes, more than the ${e.maxBytes} bytes (${e.maxBytes / (1024 * 1024)} MiB) one download returns. `
+          + `Read it in windows with offset and limit (up to ${MAX_RANGE_READ_BYTES} bytes each; the SDKs' files.readRange), `
+          + 'or copy it out from inside the sandbox with exec.',
+          { size: e.size, max_bytes: e.maxBytes });
+      }
       const retry = fileOpRetryable(c, 'read', path, e);
       if (retry) return retry;
       // A missing FILE and a missing SANDBOX both 404 — clients (the MCP) must be
@@ -7875,6 +7964,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     catch (e: any) { return c.json({ error: e.message }, 400); }
     let r: Awaited<ReturnType<typeof listDir>>;
     try { r = await listDir(sbx.id, path); } catch (e) {
+      // The guest listed the directory and its answer is over the reply cap.
+      if (isRpcReplyTooLarge(e)) return fileErrorAnswer(c, listTooLargeResponse(path, MAX_RPC_REPLY_BYTES));
       const retry = fileOpRetryable(c, 'list', path, e);
       if (retry) return retry;
       throw e;
@@ -10810,7 +10901,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // deadline, so a failed first attempt cannot buy a second full allowance.
     const { timeoutMs, clamped } = clampExecTimeout(body.timeout_ms, remainingMs());
     const t0 = Date.now();
-    const result = await execInvmRetry(sbx.id, cmd, timeoutMs, deadlineAt);
+    let result: Awaited<ReturnType<typeof execInvmRetry>>;
+    try { result = await execInvmRetry(sbx.id, cmd, timeoutMs, deadlineAt); }
+    catch (e) {
+      if (!isRpcReplyTooLarge(e)) throw e;
+      return c.json({ ...execOutputTooLarge(), duration_ms: Date.now() - t0, lang, ...clampEcho(clamped, timeoutMs) }, 413);
+    }
     if (!result) {
       const duration_ms = Date.now() - t0;
       return c.json({
