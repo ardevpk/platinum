@@ -318,9 +318,6 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
   };
   const [attachFor, setAttachFor] = useState<any | null>(null);
 
-  if (view.kind === 'new') {
-    return h(CreateVolumeWizard, { api, ui, onClose: () => setView({ kind: 'list' }), onCreated: created });
-  }
   if (view.kind === 'vol') {
     return h(VolumeWorkbench, {
       key: view.id, api, ui, volume: view.id, initial: vols?.find(x => x.id === view.id) ?? null,
@@ -332,6 +329,7 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
   const empty = vols !== null && vols.length === 0 && !err;
   const cols = 5;
   return h(React.Fragment, null,
+    view.kind === 'new' && h(CreateVolumeWizard, { api, ui, onClose: () => setView({ kind: 'list' }), onCreated: created }),
     h(Crumbs, { trail: [{ label: 'Volumes' }] }),
     h('div', { className: 'flex flex-wrap items-center gap-3 mb-5' },
       h('h2', { className: 'text-[24px] leading-tight font-medium tracking-[-0.01em] text-zinc-100 mr-auto' }, 'Volumes'),
@@ -659,6 +657,11 @@ function CreateVolumeWizard({ api, ui, onClose, onCreated }: any) {
     api.get('/v1/regions', { quiet: true }).then((rows: any) => { if (active) setRegions(Array.isArray(rows) ? rows : []); }).catch(() => {});
     return () => { active = false; };
   }, [api]);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !busy) onClose(); };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [busy, onClose]);
   const [fromBucket, setFromBucket] = useState(false);
   const [src, setSrc] = useState<SourceForm>(emptySourceForm());
   const [test, setTest] = useState<TestState>({ state: 'idle' });
@@ -783,9 +786,9 @@ function CreateVolumeWizard({ api, ui, onClose, onCreated }: any) {
         h('button', { type: 'button', className: 'icon-btn !w-6 !h-6 ml-auto', onClick: () => copyText(mountSnippet(shownName), toast, 'Copied the mount snippet'), 'aria-label': 'copy the mount snippet', title: 'copy' }, ic(Copy, 12))),
       h('pre', { className: 'font-mono text-[11.5px] leading-[1.6] text-zinc-400 whitespace-pre-wrap break-all border-l border-zinc-700 pl-3' }, mountSnippet(shownName))));
 
-  return h(React.Fragment, null,
-    h(Crumbs, { trail: [{ label: 'Volumes', onClick: busy ? undefined : onClose }, { label: 'New volume' }] }),
-    h('div', { className: 'grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_320px] gap-8 lg:gap-10 items-start max-w-[1100px]' },
+  return h('div', { className: 'fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4 sm:p-6 dlg-fade', onMouseDown: (e: any) => { if (e.target === e.currentTarget && !busy) onClose(); } },
+    h('div', { role: 'dialog', 'aria-modal': true, 'aria-label': 'Create a volume', className: 'modal-shell dlg-pop !max-w-[960px] w-full !max-h-[calc(100dvh-2rem)] overflow-y-auto p-5 sm:p-7' },
+    h('div', { className: 'grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_300px] gap-8 items-start' },
       h('div', { className: 'min-w-0' },
         h('div', { className: 'flex items-center gap-3 mb-7' },
           h('h2', { className: 'text-[24px] leading-tight font-medium tracking-[-0.01em] text-zinc-100' }, 'Create a volume'),
@@ -794,7 +797,7 @@ function CreateVolumeWizard({ api, ui, onClose, onCreated }: any) {
           step_({ i: 0, title: 'Name it', children: nameStep, summary: h(React.Fragment, null, ic(HardDrive, 13, 'text-zinc-500'), h('span', { className: 'font-mono truncate' }, name.trim()), regions.length > 1 ? h('span', { className: 'text-zinc-500 truncate' }, '· ' + regionLabel) : null) }),
           step_({ i: 1, title: 'Sync a bucket', optional: true, summary: dataVal, children: bucketStep }),
           step_({ i: 2, title: 'Review and create', children: reviewStep }))),
-      preview));
+      h('div', { className: 'hidden lg:block' }, preview))));
 }
 
 // ── live mounts ──────────────────────────────────────────────────────────────
