@@ -728,13 +728,40 @@ def behind_main_full_note(tested, new, git_=None):
             f"({names}); update the branch")
 
 
+MIGRATE_SKIPPED = re.compile(r"\[migrate\] (\S+) WAS SILENTLY SKIPPED")
+MIGRATE_FAILED = re.compile(r"\[migrate\] FAILED: ([^\n]+)")
+
+
+def migrate_note(verdict_line, tested, text):
+    """A lane roll the CP's migrate step refused, named in the status (the author sees only that line).
+    #3585 efe1382ee (2026-11-21 01:16): its 0196_sharedfs_volumes had a journal "when" below main's ledger
+    watermark, migrate refused the swap, and the status said only "lane roll failed (exit 1)"; the cause sat
+    in /var/lib/giga-pr-roll/<rev>/roll.log, which no author can read."""
+    if "PASS roll" in verdict_line:
+        return None
+    m = MIGRATE_SKIPPED.search(text)
+    if m:
+        return (f'❌ migration {m.group(1)[:40]} skipped: its journal "when" is below main\'s newest, '
+                f"raise it · lane {tested[:9]}")
+    m = MIGRATE_FAILED.search(text)
+    if m:
+        return f"❌ lane roll: migrate refused ({m.group(1).strip()[:70]}) · lane {tested[:9]}"
+    return None
+
+
 def failure_note(state, verdict_line, tested, text, git_=None):
-    """The behind-main note for a failed light proof, on what the lane actually rolled: the head, or the
+    """What a failure says instead of its generic line: a migration the lane's migrate step refused, or the
+    behind-main note for a failed light proof, on what the lane actually rolled: the head, or the
     merge into main GitHub computed for it. A merge GitHub has not recomputed sits on the main of the PR's
     last read: #3162's d53cb8fa7 (2026-11-09) was on 9361b6129, without #3164, and failed main's newer
     events_timeline check; checked only when the head itself rolled, it read as 'light suite failed' and
     nothing updated the branch."""
-    if state != "failure" or "FAIL proof" not in verdict_line:
+    if state != "failure":
+        return None
+    note = migrate_note(verdict_line, tested, text)
+    if note:
+        return note
+    if "FAIL proof" not in verdict_line:
         return None
     return behind_main_note(tested, text, git_)
 

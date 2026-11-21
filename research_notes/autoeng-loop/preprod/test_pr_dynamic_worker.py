@@ -570,6 +570,35 @@ class FailureNote(unittest.TestCase):
         self.assertIsNone(w.failure_note("success", "PASS roll git:x", "abc", self.TEXT, self.fake_git(False, False)))
         self.assertIsNone(w.failure_note("failure", "PASS roll git:x", "abc", self.TEXT, self.fake_git(False, False)))
 
+    # #3585 efe1382ee (2026-11-21): the roll log's tail, verbatim.
+    MIGRATE = ("[migrate] 0197_vol_sources was renumbered after this database applied it (1794432453603 -> "
+               "1795168207978); recorded at its new position instead of re-running it\n"
+               '[migrate] 0196_sharedfs_volumes WAS SILENTLY SKIPPED: its "when" (1795168206978) is not above the '
+               "ledger watermark (1795168208978), so drizzle never applied it (pg-core/dialect.cjs:64).\n"
+               "[migrate] 1 of 190 migration(s) did not reach the ledger — the schema is NOT what this tree describes.\n"
+               "[migrate] FAILED: 1 migration(s) did not reach the ledger; refusing to let the deploy swap onto a "
+               "schema this tree does not describe. Fix the journal, or set PT_MIGRATE_ALLOW_SKIPPED=1 to override.\n")
+
+    def no_git(self, *a, **_k):
+        raise AssertionError(f"a migrate note needs no git: {a}")
+
+    def test_a_skipped_migration_names_itself_and_the_fix(self):
+        note = w.failure_note("failure", "FAIL exit 1", "dd86e219c71a", self.MIGRATE, self.no_git)
+        self.assertIn("migration 0196_sharedfs_volumes skipped", note)
+        self.assertIn('"when"', note)
+        self.assertIn("lane dd86e219c", note)
+        self.assertLessEqual(len(note), 139)   # a GitHub status description holds 140
+
+    def test_any_other_migrate_refusal_quotes_its_reason(self):
+        text = "[migrate] FAILED: relation \"sandboxes_x\" already exists\n"
+        note = w.failure_note("failure", "FAIL exit 1", "abc123def456", text, self.no_git)
+        self.assertIn('migrate refused (relation "sandboxes_x" already exists)', note)
+        self.assertLessEqual(len(note), 139)
+
+    def test_a_migrate_line_never_overrides_a_roll_that_passed(self):
+        self.assertIsNone(w.migrate_note("PASS roll git:abc", "abc", self.MIGRATE))
+        self.assertIsNone(w.failure_note("success", "FAIL exit 1", "abc", self.MIGRATE, self.no_git))
+
 
 class BehindMainFull(unittest.TestCase):
     """A heavy/destructive failure on a check the rolled build does not define says behind main (#3198
