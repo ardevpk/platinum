@@ -584,6 +584,14 @@ if [ "$PROOF" = 1 ]; then
   if [ -n "$ORGB" ] && ( cd "$GIGA" && python3 giga.py run --help 2>/dev/null | grep -q -- '--match' ); then
     EXC=(--exclude "$ORGB")
   fi
+  # PT_PROOF_EXCLUDE (pr-dynamic-worker, a PR run only): the checks this PR edits. They run from the PR's own
+  # giga as its named checks and must pass there; main's copy of them is not this PR's test. 2026-11-21: #3594
+  # changed the footer markup, main's web.cm_qr_link and web.contact_booking failed every head, and #3670 (the
+  # fix to those two checks) failed main's copy in its own light proof. The release gate never sets it.
+  if [ -n "${PT_PROOF_EXCLUDE:-}" ] && ( cd "$GIGA" && python3 giga.py run --help 2>/dev/null | grep -q -- '--exclude' ); then
+    EXC=(--exclude "${ORGB:+$ORGB,}$PT_PROOF_EXCLUDE")
+    echo "proof: leaves out the PR's own edited check(s), judged from its giga: $PT_PROOF_EXCLUDE"
+  fi
   ( cd "$GIGA" && python3 giga.py run --target lane --only correctness --cost light "${EXC[@]}" --parallel "${PT_PROOF_PARALLEL:-4}" \
       --out "$GOUT/lane-roll-$SHA12.jsonl" --label "lane-roll-$SHA12" ) > "$D/giga.log" 2>&1 || gr=$?
   if [ "${#EXC[@]}" -gt 0 ]; then

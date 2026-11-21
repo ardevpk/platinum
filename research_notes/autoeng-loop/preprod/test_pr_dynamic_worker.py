@@ -543,6 +543,60 @@ class QueueOrder(unittest.TestCase):
         self.assertTrue(any("queued again but already settled (success); dropped" in x for x in said), said)
 
 
+class ProofExclude(unittest.TestCase):
+    """A PR's edited checks leave main's light proof: they run from its own giga as named checks (#3670, 2026-11-21:
+    the fix to main's web.cm_qr_link / web.contact_booking failed main's broken copies in its own light proof)."""
+
+    def test_edited_checks_become_the_env_entry(self):
+        self.assertEqual(w.proof_exclude_env(["web.cm_qr_link", "web.contact_booking"]),
+                         ["PT_PROOF_EXCLUDE=web.cm_qr_link,web.contact_booking"])
+
+    def test_no_edited_check_no_entry(self):
+        self.assertEqual(w.proof_exclude_env([]), [])
+        self.assertEqual(w.proof_exclude_env(None), [])
+
+    def test_only_well_formed_ids_reach_the_bench_shell(self):
+        self.assertEqual(w.proof_exclude_env(["web.cm_qr_link", "x;rm -rf /", "Web.Bad", "nodot", "a.b,c.d"]),
+                         ["PT_PROOF_EXCLUDE=web.cm_qr_link"])
+        self.assertEqual(w.proof_exclude_env(["$(id)", "a b.c"]), [])
+
+    def test_the_pr_roll_passes_every_changed_check(self):
+        src = open(os.path.join(os.path.dirname(__file__), "pr-dynamic-worker.py")).read()
+        self.assertIn("*proof_exclude_env(exclude)", src)
+        self.assertIn("exclude=changed)", src)
+
+    def proof_exc(self, env, help_text="usage: --match M --exclude E"):
+        """lane-roll.sh's own exclude block, run in bash against a giga.py whose --help prints help_text."""
+        src = open(os.path.join(os.path.dirname(__file__), "..", "lane-roll.sh")).read()
+        start = src.index('  ORGB="${PT_ORGB_CHECKS-')
+        end = src.index("  fi\n", src.index('if [ -n "${PT_PROOF_EXCLUDE:-}" ]')) + len("  fi\n")
+        with tempfile.TemporaryDirectory() as giga:
+            with open(os.path.join(giga, "giga.py"), "w") as f:
+                f.write(f"print({help_text!r})\n")
+            script = f'GIGA={giga}\n' + src[start:end] + 'printf "<%s>" "${EXC[@]}"\n'
+            r = subprocess.run(["bash", "-c", script], env={"PATH": os.environ["PATH"], **env},
+                               capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
+
+    def test_lane_roll_adds_the_prs_checks_to_the_org_b_exclusions(self):
+        out = self.proof_exc({"PT_PROOF_EXCLUDE": "web.cm_qr_link,web.contact_booking"})
+        self.assertTrue(out.startswith("<--exclude><node_share,"), out)
+        self.assertTrue(out.endswith(",web.cm_qr_link,web.contact_booking>"), out)
+
+    def test_lane_roll_unchanged_without_it(self):
+        # The release gate never sets it: the proof keeps excluding only the org-B checks.
+        self.assertEqual(self.proof_exc({}), "<--exclude><node_share,errors.capacity_refusal_names_resource,"
+                                             "account.capacity_refusal_hides_hosts>")
+
+    def test_lane_roll_with_no_org_b_list(self):
+        self.assertEqual(self.proof_exc({"PT_ORGB_CHECKS": "", "PT_PROOF_EXCLUDE": "web.cm_qr_link"}),
+                         "<--exclude><web.cm_qr_link>")
+
+    def test_an_old_giga_without_exclude_runs_the_whole_proof(self):
+        self.assertEqual(self.proof_exc({"PT_PROOF_EXCLUDE": "web.cm_qr_link"}, help_text="usage: run"), "<>")   # no --exclude at all
+
+
 class FailureNote(unittest.TestCase):
     """The behind-main note is judged on what the lane rolled, the merge included (#3162, 2026-11-09)."""
 
@@ -956,7 +1010,7 @@ class MergeOf(unittest.TestCase):
         src = inspect.getsource(w.roll)
         self.assertIn('f"{Q}/{pr}-{head or sha}"', src)
         run = inspect.getsource(w.run_one)
-        self.assertIn("roll(tested, bundle, proof, steps, f\"cont-prdyn-{pr}-{sha[:12]}\", pr=pr, head=sha)", run)
+        self.assertIn("roll(tested, bundle, proof, steps, f\"cont-prdyn-{pr}-{sha[:12]}\", pr=pr, head=sha, exclude=changed)", run)
 
 
 class MergeOntoMain(unittest.TestCase):

@@ -662,9 +662,22 @@ def sync_sdk():
     sh(["chown", "-R", f"{USER}:{USER}", sdk_dir()])
 
 
-def roll(sha, bundle, proof, steps, label, pr=None, head=None):
+PROOF_EXCLUDE_ID = re.compile(r"[a-z0-9_]+(?:\.[a-z0-9_]+)+")
+
+
+def proof_exclude_env(edited):
+    """The PT_PROOF_EXCLUDE= entry for the roll's env: the checks this PR edits, which run from its own giga as
+    named checks and so leave main's light proof (lane-roll.sh). [] when it edits none. Only well-formed check
+    ids pass: the value reaches a shell on the bench. 2026-11-21: #3670 fixed main's web.cm_qr_link and
+    web.contact_booking, and main's broken copies failed its own light proof."""
+    ids = [c for c in (edited or ()) if PROOF_EXCLUDE_ID.fullmatch(c)]
+    return [f"PT_PROOF_EXCLUDE={','.join(ids)}"] if ids else []
+
+
+def roll(sha, bundle, proof, steps, label, pr=None, head=None, exclude=()):
     """remote.sh as giga-pr in its own dir under lane-run; returns (exit code, roll log + status). sha is what
-    rolls (a PR's merge into main, or its head); head names the PR's queue entry for the superseded guard."""
+    rolls (a PR's merge into main, or its head); head names the PR's queue entry for the superseded guard.
+    exclude: the PR's edited checks, left out of main's light proof (proof_exclude_env)."""
     rev = sha[:12]
     R = f"{ROLL}/{rev}"
     sh(["install", "-d", "-m", "750", "-o", "root", "-g", USER, ROLL])
@@ -678,7 +691,8 @@ def roll(sha, bundle, proof, steps, label, pr=None, head=None):
     guard = ["/bin/bash", "-c", _SUPERSEDED_SH, "superseded", f"{Q}/{pr}-{head or sha}", str(pr)] if pr else []
     cmd = ["/usr/local/bin/lane-run", label, "--wait", "3600", "--", *guard,
            "/usr/sbin/runuser", "-u", USER, "--", "/usr/bin/env", "HOME=/var/lib/giga-pr",
-           f"PT_LANE_KEYS=/etc/{USER}", f"PT_GIGA_OUT={R}", "PT_PROOF_PARALLEL=4", f"GIGA_SDK_DIR={sdk_dir()}", "/bin/bash", f"{R}/remote.sh", sha, "1", proof, steps]
+           f"PT_LANE_KEYS=/etc/{USER}", f"PT_GIGA_OUT={R}", "PT_PROOF_PARALLEL=4", f"GIGA_SDK_DIR={sdk_dir()}",
+           *proof_exclude_env(exclude), "/bin/bash", f"{R}/remote.sh", sha, "1", proof, steps]
     with open(f"{R}/roll.log", "w") as out:
         rc = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, timeout=3 * 3600).returncode
     drop_roll_artifacts(R)
@@ -974,7 +988,8 @@ def run_one(pr, sha, mode=""):
     if not checks and mode != "regress":
         write_result(pr, sha, "failure", f"no dynamic test: {ev or f'evidence/{pr}-*.json'} names no verify/giga check")
         return
-    edited = [c for c in pr_changed_checks(tested, sha, files) if c not in checks]
+    changed = pr_changed_checks(tested, sha, files)   # named or not, each runs from this PR's giga
+    edited = [c for c in changed if c not in checks]
     if edited:
         log(f"#{pr} {sha[:9]}: edits giga check(s) {', '.join(edited)}: they run from this PR's giga and must pass")
         checks = checks + edited
@@ -1007,7 +1022,7 @@ def run_one(pr, sha, mode=""):
         bundle, prep = prepare(tested)
         sync_sdk()
         log(f"#{pr} {sha[:9]}: rolling the lane")
-        rc, text = roll(tested, bundle, proof, steps, f"cont-prdyn-{pr}-{sha[:12]}", pr=pr, head=sha)
+        rc, text = roll(tested, bundle, proof, steps, f"cont-prdyn-{pr}-{sha[:12]}", pr=pr, head=sha, exclude=changed)
         if rc == SUPERSEDED_RC and "SUPERSEDED by" in text:
             newer = text.split("SUPERSEDED by", 1)[1].split()[0]
             write_result(pr, sha, "error", f"superseded by {newer[:9]} before the lane was free: not run")
