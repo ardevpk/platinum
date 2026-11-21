@@ -23,6 +23,7 @@
     "---Platform---",
     "webhooks",
     "billing",
+    "referrals",
     "audit",
     "secrets",
     "api-keys",
