@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 )
 
 func TestSeedPreloadRetainsFingerprintAndZeros(t *testing.T) {
@@ -78,4 +80,47 @@ func TestSeedPreloadRejectsMalformedRecordAndCancellation(t *testing.T) {
 		t.Fatal("cancelled preload retained records")
 	}
 	join()
+}
+
+// The handle is request-owned, not a global cache. A supplied preload must be
+// consumed rather than rereading a deleted record; final inode fencing remains.
+func TestSeedPreloadRequestConsumptionAndForeignOwner(t *testing.T) {
+	for _, foreign := range []bool{false, true} {
+		t.Run(map[bool]string{false: "same owner", true: "foreign owner"}[foreign], func(t *testing.T) {
+			seedCopyForTest(t)
+			r := newRig(t, "request-preload")
+			data := bytes.Repeat([]byte{0x62}, 10*ChunkSize)
+			root := filepath.Join(r.dir, "templates")
+			p := makeTestSeed(t, root, data)
+			r.publish(data)
+			r.m.seedTemplateRoot = root
+			owner := r.m
+			if foreign {
+				owner = &Materializer{seedTemplateRoot: root}
+			}
+			preload := owner.PreloadTemplateSeeds(context.Background())
+			defer preload.Close()
+			if len(preload.get()) != 1 {
+				t.Fatal("seed not loaded")
+			}
+			if err := os.Remove(p + seedSuffix + ".json"); err != nil {
+				t.Fatal(err)
+			}
+			ctx := chunkclass.WithClass(context.Background(), chunkclass.SnapRootfs)
+			if err := r.m.MaterializeWith(ctx, MaterializeRequest{Bucket: r.bucket, TemplateID: r.tplID, ManifestS3Key: r.manifest, RootfsPath: r.rootfs, ExpectedSize: int64(len(data)), SeedPreload: preload}); err != nil {
+				t.Fatal(err)
+			}
+			r.assertRootfs(data, "request preload")
+			gets := r.fake.getCount()
+			if !foreign && gets != 1 {
+				t.Fatalf("supplied records not used; GETs=%d", gets)
+			}
+			if foreign && gets <= 1 {
+				t.Fatal("foreign materializer records trusted")
+			}
+			preload.Close() // idempotent, no goroutine remains
+		})
+	}
+	var noRoot Materializer
+	noRoot.PreloadTemplateSeeds(context.Background()).Close()
 }

@@ -548,6 +548,9 @@ type MaterializeRequest struct {
 	// existing call's behaviour exactly — this is the rollback story if
 	// attribution itself is ever suspected of a regression.
 	Stats *MaterializeStats
+	// SeedPreload optionally supplies request-owned read-only template records.
+	// Its owner must Close it on every exit; bytes are still fenced at clone.
+	SeedPreload *SeedPreload
 	// LowerIOPriority, if set, is called at the top of each chunk-WRITE worker
 	// and pins that worker to its OS thread, dropping the fetch+pwrite to the
 	// idle I/O class (ionice -c 3 for the in-process path — the same guard
@@ -565,7 +568,7 @@ type MaterializeRequest struct {
 // filled in once before returning. Existing callers are unaffected — this is
 // additive, not a replacement for the four methods above.
 func (m *Materializer) MaterializeWith(ctx context.Context, req MaterializeRequest) error {
-	return m.materializeFrom(ctx, req.Bucket, req.TemplateID, req.ManifestS3Key, req.RootfsPath, req.ExpectedSize, req.ManifestSHA256, req.Stats, req.LowerIOPriority)
+	return m.materializeFrom(ctx, req.Bucket, req.TemplateID, req.ManifestS3Key, req.RootfsPath, req.ExpectedSize, req.ManifestSHA256, req.Stats, req.LowerIOPriority, req.SeedPreload)
 }
 
 // MaterializeFrom is Materialize against an EXPLICIT bucket.
@@ -625,7 +628,7 @@ func (m *Materializer) Fresh(ctx context.Context, bucket, manifestS3Key, rootfsP
 	return err == nil && info.ETag != "" && info.ETag == cachedEtag
 }
 
-func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath string, expectedSize int64, expectedManifestSHA string, stats *MaterializeStats, lowerIO func() (ok bool, unlock func())) error {
+func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath string, expectedSize int64, expectedManifestSHA string, stats *MaterializeStats, lowerIO func() (ok bool, unlock func()), seedLoads ...*SeedPreload) error {
 	// Seed the out-param before any return can happen, including the
 	// validation and follower-wait failures below that never reach the
 	// later `*stats = ...` assignments. Without this, those paths leave
@@ -777,7 +780,7 @@ func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, 
 				}
 				return existing.err
 			}
-			return m.materializeFrom(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedSize, expectedManifestSHA, stats, lowerIO)
+			return m.materializeFrom(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedSize, expectedManifestSHA, stats, lowerIO, seedLoads...)
 		case <-ctx.Done():
 			return fmt.Errorf("cas.materialize template=%s: follower ctx cancelled while waiting on first caller: %w", templateID, ctx.Err())
 		case <-t.C:
@@ -799,7 +802,7 @@ func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, 
 		}
 	}()
 
-	job.err = m.doMaterialize(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedManifestSHA, stats, lowerIO)
+	job.err = m.doMaterialize(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedManifestSHA, stats, lowerIO, seedLoads...)
 	return job.err
 }
 
@@ -957,7 +960,7 @@ func (m *Materializer) fetchManifestOnce(ctx context.Context, bucket, manifestS3
 }
 
 // bucket is already resolved by MaterializeFrom (empty => this host's own).
-func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath, expectedManifestSHA string, stats *MaterializeStats, lowerIO func() (ok bool, unlock func())) error {
+func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath, expectedManifestSHA string, stats *MaterializeStats, lowerIO func() (ok bool, unlock func()), seedLoads ...*SeedPreload) error {
 	tStart := time.Now()
 
 	// Attribution accumulator for this one call. outcome starts pessimistic —
@@ -979,9 +982,13 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	// No seed bytes are trusted until its fingerprint is checked at cloning.
 	var seedRecords func() []loadedSeedRecord
 	if labels.Class == chunkclass.SnapRootfs && m.seedTemplateRoot != "" {
-		var join func()
-		seedRecords, join = startSeedRecordLoad(ctx, m.seedTemplateRoot)
-		defer join()
+		if len(seedLoads) > 0 && seedLoads[0] != nil && seedLoads[0].owner == m {
+			seedRecords = seedLoads[0].get
+		} else {
+			var join func()
+			seedRecords, join = startSeedRecordLoad(ctx, m.seedTemplateRoot)
+			defer join()
+		}
 	}
 
 	// 1. Fetch + validate manifest. Transport failures retry with a fresh
