@@ -2,16 +2,20 @@
 
 The label catalog is the part every org can read whether or not the deployment has a runner
 GitHub App: each `runs-on` label with its machine and its price. The repository routes need the
-App; without it they must say so (503 `runners_unconfigured`) rather than fail.
+App; without it they must say so (503 `runners_unconfigured`) rather than fail. Where the
+deployment has the runner image built, a sandbox from it carries the runner and its entrypoint.
 
 `runners.enabled` off switches the whole product off: every /v1/runners route answers 404 as if it
 did not exist, /v1/auth/me says runnersEnabled false, and the webhook acknowledges a delivery
 without admitting a job. Each check below asserts that off contract when it finds it.
 """
+import json
 import os
+import re
 import time
 import urllib.parse
 
+import gutil as g
 from core import Fail, Skip, check
 
 SWITCH = "runners.enabled"
@@ -243,6 +247,102 @@ def runners_dashboard_reads(ctx):
     ctx.metric("runners_configured", True)
     ctx.metric("runner_jobs_24h", sum(o["jobs"].values()))
     ctx.metric("runner_minutes_7d", t["minutes"])
+
+
+RUNNER_TEMPLATE = re.compile(r"^platinum-runner-2404-(\d+\.\d+\.\d+)-[0-9.]+-[0-9a-f]{8}$")
+
+RUNNER_SPEC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "runner_image_2404.json")
+BUILD_WAIT_S = 2400
+
+
+def _templates(ctx, query=""):
+    code, b, _ = ctx.req("GET", "/v1/templates" + query)
+    if code != 200:
+        raise Fail(f"GET /v1/templates{query} -> {code}: {str(b)[:200]}")
+    rows = b if isinstance(b, list) else (b or {}).get("templates") or (b or {}).get("data") or []
+    return [t for t in rows if isinstance(t, dict)]
+
+
+def _runner_template(ctx):
+    """The newest ready 24.04 runner template this target has, built here from the recipe if none."""
+    built = sorted((t for t in _templates(ctx) if t.get("state") == "ready" and RUNNER_TEMPLATE.match(str(t.get("name")))),
+                   key=lambda t: str(t.get("createdAt") or t.get("created_at") or ""))
+    if built:
+        return built[-1]["name"]
+    with open(RUNNER_SPEC) as f:
+        spec = json.load(f)
+    spec.pop("global", None)   # an org template: a tenant key cannot make a global one
+    name = spec["name"]
+    if not RUNNER_TEMPLATE.match(name):
+        raise Fail(f"{RUNNER_SPEC} names {name!r}, which the runner template pattern does not match")
+    live = [t for t in _templates(ctx, "?name=" + urllib.parse.quote(name)) if t.get("state") in ("ready", "building")]
+    if live:
+        tid = live[0]["id"]
+    else:
+        code, b, _ = ctx.req("POST", "/v1/templates/from-spec", spec, timeout=120)
+        tid = b.get("id") if isinstance(b, dict) else None
+        if code not in (200, 201, 202) or not tid:
+            raise Fail(f"from-spec {name} -> {code}: {str(b)[:300]}")
+    def end():
+        code, b, _ = ctx.req("GET", f"/v1/templates/{tid}", timeout=30)
+        st = (b or {}).get("state") if code == 200 and isinstance(b, dict) else None
+        if st == "failed":
+            raise Fail(f"runner image build {tid} failed: {str((b or {}).get('buildLogs') or '')[-600:]}")
+        return st == "ready"
+    g.until(end, BUILD_WAIT_S, 15, f"runner image build {tid}")
+    ctx.metric("runner_image_built_here", True)
+    return name
+
+
+@check("runners.image_boots", "template", cost="heavy", needs=("fleet",))
+def runners_image_boots(ctx):
+    """The Ubuntu 24.04 runner image (apps/api/src/runners/images/recipe.ts): a sandbox from it boots
+    with the Actions runner at the version its name and image.json give, the toolchain jobs call
+    without a setup-* action, and /opt/ci/run-job.sh, which refuses to start without a JIT config on
+    stdin. Never registers with GitHub. Where the deployment has not built the image, the check
+    builds it in its own org from the recipe's spec (runner_image_2404.json, pinned to recipe.ts by
+    recipe.test.ts) and keeps it: the name carries the recipe's hash, so later runs adopt it."""
+    name = _runner_template(ctx)
+    version = RUNNER_TEMPLATE.match(name).group(1)
+    sid, _ = ctx.create(template=name, shape=(2, 8192, 30))
+    out, _, _ = ctx.exec(sid, "cat /opt/ci/image.json")
+    try:
+        img = json.loads(out)
+    except ValueError:
+        raise Fail(f"/opt/ci/image.json is not JSON: {out[:200]!r}")
+    if img.get("runner") != version or img.get("release") != "24.04" or img.get("arch") != "x64":
+        raise Fail(f"{name}: image.json says {str(img)[:200]}")
+    out, _, _ = ctx.exec(sid, "sudo -u runner /home/runner/actions-runner/config.sh --version")
+    if out.strip() != version:
+        raise Fail(f"{name}: the runner reports {out.strip()[:80]!r}, want {version}")
+    ctx.exec(sid, "test -x /opt/ci/run-job.sh && grep -q '^ImageOS=ubuntu24$' /opt/ci/runner-base.env "
+                  "&& docker --version && docker buildx version && docker compose version && git lfs version "
+                  "&& node --version && go version && java -version && python3 --version && gh --version "
+                  "&& test -e /opt/hostedtoolcache/node/" + str(img.get("node")) + "/x64.complete", timeout_ms=60000)
+    out, rc, _ = ctx.exec(sid, "/opt/ci/run-job.sh </dev/null 2>&1", check_rc=False)
+    if rc != 2 or "no JIT config" not in out:
+        raise Fail(f"run-job.sh without a JIT config exited {rc}: {out[:200]!r}, want 2 and a refusal")
+    ctx.metric("runner_version", version)
+
+
+@check("runners.cache_binding_confined", "meta", kind="correctness", cost="light")
+def runners_cache_binding_confined(ctx):
+    """The host-side runner cache asks the control plane which runner VM is at a guest
+    address (POST /internal/hosts/<id>/runner-cache/binding) with its host's own key. The
+    route exists, and an org's key gets no answer from it, neither for `self` nor for a
+    named host: no tenant can map addresses to another org's VMs and repositories."""
+    for host in ("self", "host_giga_probe"):
+        path = f"/internal/hosts/{host}/runner-cache/binding"
+        code, b, _ = ctx.req("POST", path, {"ip": "10.42.0.10"}, retry_503=False)
+        if isinstance(b, dict) and "binding" in b:
+            raise Fail(f"POST {path} answered a non-host key with a binding: {str(b)[:200]}")
+        # 401/403 for an org key; an operator's admin key is let in and finds no runner VM
+        # at the probe address of a host that does not exist (400 for `self`, which needs a
+        # host key). Any other 404 is a router's: the route is not deployed here.
+        handled = code in (400, 401, 403) or (code == 404 and isinstance(b, dict) and b.get("error") == "not a runner vm")
+        if not handled:
+            raise Fail(f"POST {path} with the run's key -> {code}: {str(b)[:200]}")
+    ctx.metric("runner_cache_binding_confined", True)
 
 
 def _operator_key(ctx):
