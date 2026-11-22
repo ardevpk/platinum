@@ -1013,6 +1013,59 @@ class MergeOf(unittest.TestCase):
         self.assertIn("roll(tested, bundle, proof, steps, f\"cont-prdyn-{pr}-{sha[:12]}\", pr=pr, head=sha, exclude=changed)", run)
 
 
+class FetchWithoutPullHead(unittest.TestCase):
+    """GitHub lost refs/pull/3627/head (2026-11-19..22): the worker fetches the head by its sha, on real git."""
+
+    def setUp(self):
+        import subprocess
+        self.t = tempfile.TemporaryDirectory()
+        self.origin, self.mirror = os.path.join(self.t.name, "origin"), os.path.join(self.t.name, "mirror")
+        self.g = lambda d, *a: subprocess.run(["git", "-C", d, *a], capture_output=True, text=True, check=True).stdout.strip()
+        os.makedirs(self.origin)
+        self.g(self.origin, "init", "-q", "-b", "main")
+        self.g(self.origin, "config", "user.email", "t@t"); self.g(self.origin, "config", "user.name", "t")
+        self.g(self.origin, "config", "uploadpack.allowFilter", "true")             # as GitHub
+        self.g(self.origin, "config", "uploadpack.allowReachableSHA1InWant", "true")  # as GitHub
+        open(os.path.join(self.origin, "a.txt"), "w").write("one\n")
+        self.g(self.origin, "add", "."); self.g(self.origin, "commit", "-qm", "base")
+        self.g(self.origin, "branch", "prod")
+        self.g(self.origin, "checkout", "-qb", "fix/x")
+        open(os.path.join(self.origin, "pr.txt"), "w").write("pr\n")
+        self.g(self.origin, "add", "."); self.g(self.origin, "commit", "-qm", "pr")
+        self.head = self.g(self.origin, "rev-parse", "HEAD")
+        self.g(self.origin, "checkout", "-q", "main")
+        os.makedirs(self.mirror)
+        self.g(self.mirror, "init", "-q")
+        self.g(self.mirror, "remote", "add", "origin", "file://" + self.origin)
+        self.saved = (w.G, w.log)
+        w.G, self.logged = self.mirror, []
+        w.log = self.logged.append
+
+    def tearDown(self):
+        w.G, w.log = self.saved
+        self.t.cleanup()
+
+    def test_no_pull_head_fetches_the_head_by_its_sha(self):
+        self.assertEqual(w.fetch(3627, self.head), self.head)
+        self.assertTrue(any("no refs/pull/3627/head" in m for m in self.logged))
+        self.assertEqual(self.g(self.mirror, "rev-parse", "refs/heads/main"), self.g(self.origin, "rev-parse", "main"))
+
+    def test_the_pull_head_still_wins_so_a_moved_pr_reads_as_moved(self):
+        self.g(self.origin, "update-ref", "refs/pull/3627/head", self.head)
+        older = self.g(self.origin, "rev-parse", "main")
+        self.assertEqual(w.fetch(3627, older), self.head)
+        self.assertEqual(self.logged, [])
+
+    def test_any_other_fetch_failure_is_still_infrastructure(self):
+        self.g(self.mirror, "remote", "set-url", "origin", "file://" + self.t.name + "/nowhere")
+        with self.assertRaises(w.Infra):
+            w.fetch(3627, self.head)
+
+    def test_a_missing_pull_head_with_no_sha_is_infrastructure(self):
+        with self.assertRaises(w.Infra):
+            w.fetch(3627, "not-a-sha")
+
+
 class MergeOntoMain(unittest.TestCase):
     """GitHub's merge ref on an older main: the worker merges the head onto current main itself (2026-11-12 loop)."""
 

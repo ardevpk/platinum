@@ -255,10 +255,21 @@ class Infra(Exception):
     """The infrastructure failed, not the PR: the result is an error, which the controller resubmits."""
 
 
+NO_PULL_HEAD = re.compile(r"couldn't find remote ref refs/pull/\d+/head")
+
+
 def fetch(pr, sha):
-    r = git("fetch", "-q", "--depth=1", "--filter=blob:none", "origin",
-            f"+refs/pull/{pr}/head:refs/pr/{pr}", "+refs/heads/main:refs/heads/main", "+refs/heads/prod:refs/heads/prod",
+    """The PR's head as refs/pr/<pr>, from refs/pull/<pr>/head, so a head the PR has moved past reads as moved.
+    When GitHub has no refs/pull/<pr>/head the head is fetched by its sha (GitHub serves any reachable commit).
+    2026-11-19..22: GitHub lost refs/pull/3627/head while the PR, its branch and refs/pull/3627/merge stayed;
+    every run failed "couldn't find remote ref", the controller resubmitted it, and #3627 never ran: 82 laps."""
+    branches = ("+refs/heads/main:refs/heads/main", "+refs/heads/prod:refs/heads/prod")
+    r = git("fetch", "-q", "--depth=1", "--filter=blob:none", "origin", f"+refs/pull/{pr}/head:refs/pr/{pr}", *branches,
             timeout=300)
+    if r.returncode != 0 and NO_PULL_HEAD.search(r.stderr or "") and re.fullmatch(r"[0-9a-f]{40}", sha or ""):
+        log(f"#{pr} {sha[:9]}: GitHub has no refs/pull/{pr}/head; fetching the head by its sha")
+        r = git("fetch", "-q", "--depth=1", "--filter=blob:none", "origin", f"+{sha}:refs/pr/{pr}", *branches,
+                timeout=300)
     if r.returncode != 0:
         raise Infra(f"fetch failed: {r.stderr.strip()[-120:]}")
     return git("rev-parse", f"refs/pr/{pr}").stdout.strip()
@@ -293,8 +304,10 @@ def merge_onto_main(pr, sha, main_sha):
     The mirror is shallow (--depth=1, blob:none), so first deepen both sides to find their merge base."""
     if not (re.fullmatch(r"[0-9a-f]{40}", sha or "") and re.fullmatch(r"[0-9a-f]{40}", main_sha or "")):
         return None, "not a sha"
+    # The head by its sha, not refs/pull/<pr>/head: that ref can be missing (fetch(), #3627), and one missing
+    # refspec fails the whole fetch, so main would not deepen either.
     git("fetch", "-q", "--filter=blob:none", "--shallow-since=21 days ago", "origin",
-        "+refs/heads/main:refs/heads/main", f"+refs/pull/{pr}/head:refs/pr/{pr}", timeout=300)
+        "+refs/heads/main:refs/heads/main", f"+{sha}:refs/pr/{pr}", timeout=300)
     base = git("merge-base", main_sha, sha).stdout.strip()
     if not re.fullmatch(r"[0-9a-f]{40}", base or ""):
         return None, "no merge base within 21 days"
