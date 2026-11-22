@@ -212,7 +212,7 @@ class BehindMain(unittest.TestCase):
             if a[0] == "merge-base":
                 return R(1 if behind else 0)
             if a[0] == "grep":
-                return R(0 if a[3] in present else 1)
+                return R(0 if a[7] == "refs/heads/main" or a[4].strip('"') in present else 1)
             return R(0)
         return g
 
@@ -223,7 +223,7 @@ class BehindMain(unittest.TestCase):
         self.assertIn("update the branch", note)
 
     def test_a_failure_on_a_check_the_head_has_stays_the_heads(self):
-        self.assertIsNone(w.behind_main_note("a" * 40, self.TEXT, self.fake_git(present=("automation_policy",))))
+        self.assertIsNone(w.behind_main_note("a" * 40, self.TEXT, self.fake_git(present=("meta.automation_policy",))))
 
     def test_a_head_that_contains_main_owns_its_failures(self):
         self.assertIsNone(w.behind_main_note("a" * 40, self.TEXT, self.fake_git(behind=False)))
@@ -604,12 +604,12 @@ class FailureNote(unittest.TestCase):
         def g(*a, **_k):
             if a[0] == "merge-base":
                 return subprocess.CompletedProcess(a, 0 if has_main else 1)
-            if a[0] == "grep":
-                return subprocess.CompletedProcess(a, 0 if has_check else 1)
+            if a[0] == "grep":   # main defines every check main's harness ran
+                return subprocess.CompletedProcess(a, 0 if has_check or a[7] == "refs/heads/main" else 1)
             raise AssertionError(a)
         return g
 
-    TEXT = "    FAIL lifecycle.events_timeline                     0.6s   GET /:id/events -> 404\n"
+    TEXT = "    FAIL lifecycle.events_timeline                    0.6s   GET /:id/events -> 404\n"
 
     def test_a_stale_merge_that_lacks_mains_new_check_says_behind_main(self):
         note = w.failure_note("failure", "FAIL proof git:d53cb8fa746f", "d53cb8fa746f", self.TEXT, self.fake_git(False, False))
@@ -654,6 +654,44 @@ class FailureNote(unittest.TestCase):
         self.assertIsNone(w.failure_note("success", "FAIL exit 1", "abc", self.MIGRATE, self.no_git))
 
 
+class BehindMainByFullId(unittest.TestCase):
+    """2026-11-22 #3695 0d4019d50: main's new runners.switch failed on a head based before it, and "switch"
+    elsewhere in that head's giga made the last-word grep call it present. Real git, full ids."""
+
+    def setUp(self):
+        self.t = tempfile.TemporaryDirectory()
+        self.g = lambda *a: subprocess.run(["git", "-C", self.t.name, *a], capture_output=True, text=True, check=True).stdout.strip()
+        self.g("init", "-q", "-b", "main")
+        self.g("config", "user.email", "t@t"); self.g("config", "user.name", "t")
+        os.makedirs(os.path.join(self.t.name, "verify/giga"))
+        self.write("verify/giga/checks_volume.py", "@check('volume.switch_tier', 'volume')\n# switch the tier\n")
+        self.g("add", "."); self.g("commit", "-qm", "base")
+        self.head = self.g("rev-parse", "HEAD")
+        self.write("verify/giga/checks_runners.py", '@check("runners.switch", "runners")\n')
+        self.g("add", "."); self.g("commit", "-qm", "main adds runners.switch")
+        self.saved = w.G
+        w.G = self.t.name
+
+    def tearDown(self):
+        w.G = self.saved
+        self.t.cleanup()
+
+    def write(self, path, text):
+        with open(os.path.join(self.t.name, path), "w") as f:
+            f.write(text)
+
+    def test_a_check_main_added_is_absent_on_an_older_head_even_when_its_last_word_appears(self):
+        self.assertEqual(w.absent_on(self.head, ["runners.switch"]), ["runners.switch"])
+        note = w.behind_main_note(self.head, "    FAIL runners.switch    0.0s   PUT ... -> 400\n")
+        self.assertIn("behind main: 1 light check(s)", note)
+
+    def test_a_check_the_head_declares_in_single_quotes_is_present(self):
+        self.assertEqual(w.absent_on(self.head, ["volume.switch_tier"]), [])
+
+    def test_an_id_main_does_not_name_literally_is_never_called_absent(self):
+        self.assertEqual(w.absent_on(self.head, ["dynamic.case_17"]), [])
+
+
 class BehindMainFull(unittest.TestCase):
     """A heavy/destructive failure on a check the rolled build does not define says behind main (#3198
     8157202a0, 2026-11-10: merge 4293ea0b0 on 99247143b ran main f46e75ff8's #3193 cache check without #3193)."""
@@ -663,7 +701,7 @@ class BehindMainFull(unittest.TestCase):
             if a[0] == "merge-base":
                 return subprocess.CompletedProcess(a, 0 if has_main else 1)
             if a[0] == "grep":
-                return subprocess.CompletedProcess(a, 0 if a[3] in present else 1)
+                return subprocess.CompletedProcess(a, 0 if a[7] == "refs/heads/main" or a[4].strip('"') in present else 1)
             raise AssertionError(a)
         return g
 
@@ -678,9 +716,9 @@ class BehindMainFull(unittest.TestCase):
 
     def test_a_failure_on_a_check_the_build_defines_stays_the_prs(self):
         self.assertIsNone(w.behind_main_full_note("4293ea0b09ec", self.NEW + ["concurrency.burst_20_admitted_or_refused_cleanly"],
-                                                  self.fake_git(False, present=("burst_20_admitted_or_refused_cleanly",))))
+                                                  self.fake_git(False, present=("concurrency.burst_20_admitted_or_refused_cleanly",))))
         self.assertIsNone(w.behind_main_full_note("4293ea0b09ec", self.NEW,
-                                                  self.fake_git(False, present=("catalog_cache_same_bytes_two_volumes",))))
+                                                  self.fake_git(False, present=("volume.deep.catalog_cache_same_bytes_two_volumes",))))
 
     def test_a_build_that_has_main_owns_its_heavy_failures(self):
         self.assertIsNone(w.behind_main_full_note("21fe0c6bc198", self.NEW, self.fake_git(True)))

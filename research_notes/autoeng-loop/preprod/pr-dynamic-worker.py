@@ -733,13 +733,22 @@ def behind_main_note(sha, text, git_=None):
             f"update the branch · lane {sha[:9]}")
 
 
+def defines(ref, check, git_=None):
+    """`ref`'s verify/giga names `check` by its full id as a quoted string, the way @check declares it."""
+    git_ = git_ or git
+    return git_("grep", "-q", "-F", "-e", f'"{check}"', "-e", f"'{check}'", ref, "--", "verify/giga").returncode == 0
+
+
 def absent_on(sha, checks, git_=None):
-    """The checks `sha`'s own verify/giga does not define: [] when sha has main (its failures are its own)."""
+    """The checks main's verify/giga defines and `sha`'s does not: [] when sha has main (its failures are its
+    own). By full id: grepping the id's last word matched anything. 2026-11-22: main's new runners.switch failed
+    on #3695 0d4019d50 (based before it, no runners.enabled key), but "switch" occurs elsewhere in that head's
+    giga, so the status said "light suite failed (switch)" instead of "behind main: update the branch".
+    A check main does not name literally (an id built at run time) is never called absent."""
     git_ = git_ or git
     if git_("merge-base", "--is-ancestor", "refs/heads/main", sha).returncode == 0:
         return []
-    return [c for c in checks
-            if git_("grep", "-q", "-F", c.rsplit(".", 1)[-1], sha, "--", "verify/giga").returncode != 0]
+    return [c for c in checks if defines("refs/heads/main", c, git_) and not defines(sha, c, git_)]
 
 
 def behind_main_full_note(tested, new, git_=None):
