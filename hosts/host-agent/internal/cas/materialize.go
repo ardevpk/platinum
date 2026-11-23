@@ -967,6 +967,8 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	// included, so every caller shows up on the heartbeat.
 	c := &materializeCounters{}
 	labels := chunkclass.From(ctx)
+	research := newRestoreStagesResearch(labels.Class == chunkclass.SnapRootfs)
+	defer research.emit()
 	outcome := materializeOutcomeFailed
 	defer func() {
 		c.addToTotals(labels)
@@ -988,6 +990,7 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	//    deadline; a manifest that ARRIVES and is wrong does not — that stays
 	//    fail-closed below.
 	body, manifestETag, err := m.fetchManifest(ctx, bucket, manifestS3Key)
+	research.mark(0)
 	if err != nil {
 		return err
 	}
@@ -1004,6 +1007,7 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 		return fmt.Errorf("cas.materialize manifest decode (%s): %w", manifestS3Key, err)
 	}
 	c.chunks = int64(manifest.ChunkCount)
+	research.mark(1)
 
 	// 2. Pre-flight disk space — refuse to start materialization if we
 	// can't fit it. Better to fail-start the sandbox now than leak a
@@ -1060,6 +1064,7 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 		return fmt.Errorf("cas.materialize truncate tmp: %w", err)
 	}
 
+	research.mark(2)
 	var seed *Manifest
 	if labels.Class == chunkclass.SnapRootfs {
 		if seedRecords != nil {
@@ -1083,6 +1088,7 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 		} // exact verified bytes, including every zero range
 	}
 
+	research.mark(3)
 	// 4. Ensure the local chunk dir exists. infra/01-bootstrap.sh creates
 	// /var/platinum/data/cas-chunks; if the host predates that change, create
 	// it here defensively so we don't fail on first write.
@@ -1331,10 +1337,12 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 		return *e
 	}
 
+	research.mark(4)
 	// 6. Close + atomic rename.
 	if err := out.Sync(); err != nil {
 		return fmt.Errorf("cas.materialize fsync: %w", err)
 	}
+	research.mark(5)
 	if labels.Class == chunkclass.Template && m.seedTemplateRoot != "" &&
 		filepath.Dir(filepath.Dir(rootfsPath)) == filepath.Clean(m.seedTemplateRoot) {
 		if info, err := out.Stat(); err == nil {
@@ -1394,6 +1402,7 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 		_ = d.Close()
 	}
 
+	research.mark(6)
 	dur := time.Since(tStart)
 	// One line per materialize, not one per chunk — a cold rootfs can carry
 	// tens of thousands of chunks, and this line is meant to be grepped
