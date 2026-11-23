@@ -160,34 +160,6 @@ func startSeedRecordLoad(ctx context.Context, root string) (func() []loadedSeedR
 	return func() []loadedSeedRecord { <-done; return records }, func() { cancel(); <-done }
 }
 
-// SeedPreload holds only bounded, validated optional seed records. It never
-// opens the seed image or output. Records can become stale while independent
-// work proceeds: the exact seed fingerprint is still checked around cloning.
-// The download that creates it owns cancellation/join, including fast returns.
-// Concurrent readers may wait for completion; Close is safe more than once.
-type SeedPreload struct {
-	owner *Materializer
-	get   func() []loadedSeedRecord
-	close func()
-}
-
-// PreloadTemplateSeeds overlaps independent mandatory work before CAS starts.
-// A handle belongs to this materializer and is ignored by any other instance.
-// No manifest or inode validation is elided and there is no persistent cache.
-func (m *Materializer) PreloadTemplateSeeds(ctx context.Context) *SeedPreload {
-	if m == nil || m.seedTemplateRoot == "" {
-		return nil
-	}
-	get, close := startSeedRecordLoad(ctx, m.seedTemplateRoot)
-	return &SeedPreload{owner: m, get: get, close: close}
-}
-
-func (p *SeedPreload) Close() {
-	if p != nil {
-		p.close()
-	}
-}
-
 func seedTemplateFromRecords(ctx context.Context, dst *os.File, target *Manifest, records []loadedSeedRecord) (*Manifest, error) {
 	type candidate struct {
 		path    string

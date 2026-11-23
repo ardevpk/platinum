@@ -578,16 +578,6 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 
 	t0 := time.Now()
 
-	// Only immutable local record reads run beside the sidecar prefix. No
-	// output or seed image is opened until the validated sidecar and normal
-	// CAS admission/target-manifest checks complete. Join even on bad sidecar,
-	// local-rootfs reuse, or later publication failure.
-	var seedPreload *cas.SeedPreload
-	if refs.HasRootfs() {
-		seedPreload = casMat.PreloadTemplateSeeds(ctx)
-		defer seedPreload.Close()
-	}
-
 	// 1. Sidecar first — it's tiny and contains stop-meta.json which the
 	// rest of the resume path reads. Failure here is fatal (no metadata
 	// = no resume).
@@ -665,7 +655,6 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 				Bucket: refsBucket(refs), TemplateID: sandboxID + ":rootfs", ManifestS3Key: refs.RootfsManifestKey,
 				RootfsPath: filepath.Join(candidateDir, "rootfs.ext4"), ExpectedSize: refs.RootfsSizeBytes,
 				ManifestSHA256: rootfsManifestSHA, Stats: &rootfsStats,
-				SeedPreload:     seedPreload,
 				LowerIOPriority: backgroundLowerIO(background),
 			})
 			errs <- ferr{name: "rootfs", err: err, materializeMS: time.Since(phaseAt).Milliseconds()}
