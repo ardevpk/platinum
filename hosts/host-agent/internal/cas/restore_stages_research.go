@@ -10,7 +10,7 @@ import (
 
 type restoreStagesResearch struct {
 	last time.Time
-	us   [8]int64
+	us   [7]int64
 }
 
 func newRestoreStagesResearch(rootfs bool) *restoreStagesResearch {
@@ -31,5 +31,5 @@ func (r *restoreStagesResearch) emit() {
 	if r == nil {
 		return
 	}
-	log.Printf("[resume-timing-cas-research] fetch_us=%d decode_us=%d setup_us=%d seed_us=%d work_us=%d sync_us=%d publish_us=%d tail_us=%d", r.us[0], r.us[1], r.us[2], r.us[3], r.us[4], r.us[5], r.us[6], r.us[7])
+	log.Printf("[resume-timing-cas-research] fetch_us=%d decode_us=%d setup_us=%d seed_us=%d work_us=%d sync_us=%d publish_us=%d", r.us[0], r.us[1], r.us[2], r.us[3], r.us[4], r.us[5], r.us[6])
 }
