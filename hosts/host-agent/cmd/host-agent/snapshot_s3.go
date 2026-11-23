@@ -578,18 +578,6 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 
 	t0 := time.Now()
 
-	// A missing live disk cannot take local-rootfs reuse. For this foreground
-	// memory restore only, fetch the independent immutable rootfs manifest
-	// beside the sidecar. No CAS decoding/admission/output can start until the
-	// sidecar passes validation. Every exit cancels and joins the optional read.
-	var rootfsPrefetch *cas.ManifestPrefetch
-	if !background && !refs.DiskOnly && refs.HasRootfs() && refs.HasMemory() {
-		if _, err := os.Stat(filepath.Join(jailDir, "rootfs.ext4")); os.IsNotExist(err) {
-			rootfsPrefetch = casMat.PrefetchManifest(ctx, refsBucket(refs), refs.RootfsManifestKey)
-			defer rootfsPrefetch.Close()
-		}
-	}
-
 	// 1. Sidecar first — it's tiny and contains stop-meta.json which the
 	// rest of the resume path reads. Failure here is fatal (no metadata
 	// = no resume).
@@ -667,8 +655,7 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 				Bucket: refsBucket(refs), TemplateID: sandboxID + ":rootfs", ManifestS3Key: refs.RootfsManifestKey,
 				RootfsPath: filepath.Join(candidateDir, "rootfs.ext4"), ExpectedSize: refs.RootfsSizeBytes,
 				ManifestSHA256: rootfsManifestSHA, Stats: &rootfsStats,
-				ManifestPrefetch: rootfsPrefetch,
-				LowerIOPriority:  backgroundLowerIO(background),
+				LowerIOPriority: backgroundLowerIO(background),
 			})
 			errs <- ferr{name: "rootfs", err: err, materializeMS: time.Since(phaseAt).Milliseconds()}
 		}()
