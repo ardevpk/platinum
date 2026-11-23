@@ -61,6 +61,8 @@ mock.module('./stickyVolumes', () => ({
     async fork(_org: string, src: string, name: string) { volOps.push(`fork ${src} ${name}`); return { id: `fv_${++nextVol}` }; },
     async remove(_org: string, id: string) { volOps.push(`remove ${id}`); return 'gone' as const; },
     async mounted() { return false; },
+    // run-job.sh wrote the clean-stop marker as the VM ended.
+    async fileMtime() { return Date.now(); },
   },
 }));
 
@@ -119,6 +121,9 @@ async function configure(on: boolean) {
   // A 2-vCPU runner needs 8 GB and 30 GB: past the free tier's per-machine caps.
   const limits = on ? [8, 32768, 100] : [2, 2048, 10];
   for (const [i, k] of LIMIT_KEYS.entries()) await setConfig(k, limits[i], 'controller.int.test');
+  // The test org is on the free tier, which the spawn rate limit restricts (abuseResponse.ts):
+  // lifted here, so each test sees the org cap alone; one test below sets it.
+  await setConfig(K.RUNNERS_SPAWNS_PER_MIN_RESTRICTED, on ? 1000 : 10, 'controller.int.test');
   await loadConfig();
   resetRunnerTokens();
 }
@@ -178,7 +183,7 @@ afterAll(async () => {
   if (!DB_READY) return;
   await spawnsSettled();
   await configure(false);
-  for (const t of ['runner_sticky_leases', 'runner_sticky_disks', 'runner_spawn_failures', 'runner_vms', 'runner_jobs', 'runner_repos', 'runner_installations']) {
+  for (const t of ['runner_test_tokens', 'runner_test_settings', 'runner_sticky_leases', 'runner_sticky_disks', 'runner_spawn_failures', 'runner_vms', 'runner_jobs', 'runner_repos', 'runner_installations']) {
     await pg.unsafe(`DELETE FROM ${t} WHERE org_id = $1`, [org]);
   }
   await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`;
@@ -501,6 +506,12 @@ dbTest('a repository with a sticky disk: its VM mounts its own fork, registers a
   await setJob(job!, 'in_progress', vm.runner_name);
   await pass();
   await finish(job!, vm.runner_name, 'success');
+  // Finished, but run-job.sh is still saving the disk: the VM stays.
+  await pass();
+  expect((await vms())[0]).toMatchObject({ state: 'busy' });
+  expect((await leases())[0].state).toBe('leased');
+  // run-job.sh exits: the VM goes at once.
+  exited.add(vm.sandbox_id);
   await pass();
   expect((await vms())[0]).toMatchObject({ state: 'done', reason: 'job finished' });
   // The pass's sweep found the VM gone and the fork unmounted: it is the disk's next version.
@@ -552,6 +563,8 @@ dbTest('a failed job on a repository with a debug hold keeps its VM until the ho
   await pass();
   await finish(job!, a.runner_name, 'failure');
   await finish(ok!, b.runner_name, 'success');
+  exited.add(a.sandbox_id);
+  exited.add(b.sandbox_id);
   await pass();
   const byName = async () => Object.fromEntries((await vms()).map((r: any) => [r.runner_name, r]));
   let rows = await byName();
@@ -587,4 +600,136 @@ dbTest('runners.enabled off starts no runner VM for a queued job; switched back 
   }
   await pass();
   expect(createBodies().length).toBe(1);
+}, 30_000);
+
+// ── admission, test upload tokens and the pool deny list ──────────────────
+
+dbTest('the spawn rate limit of a restricted org caps the VMs a pass starts; the rest wait, unrecorded', async () => {
+  await setConfig(K.RUNNERS_SPAWNS_PER_MIN_RESTRICTED, 3, 'controller.int.test');
+  await loadConfig();
+  try {
+    await queue(5);
+    await pass();
+    expect((await vms()).length).toBe(3);
+    // The window is a minute: another pass starts nothing more, and records no failure.
+    await pass();
+    expect((await vms()).length).toBe(3);
+    expect((await pg`SELECT count(*)::int AS n FROM runner_spawn_failures WHERE org_id = ${org}`)[0].n).toBe(0);
+  } finally {
+    await setConfig(K.RUNNERS_SPAWNS_PER_MIN_RESTRICTED, 1000, 'controller.int.test');
+    await loadConfig();
+  }
+}, 30_000);
+
+dbTest('a suspended org starts no runner VM', async () => {
+  const { _resetOrgSuspensionCache } = await import('../orgSuspension');
+  await pg`INSERT INTO org_suspensions (org_id, reason, expires_at) VALUES (${org}, 'abuse: test', now() + interval '1 day')`;
+  _resetOrgSuspensionCache();
+  try {
+    await queue();
+    await pass();
+    expect(await vms()).toHaveLength(0);
+  } finally {
+    await pg`DELETE FROM org_suspensions WHERE org_id = ${org}`;
+    _resetOrgSuspensionCache();
+  }
+  await pass();
+  expect(await vms()).toHaveLength(1);
+}, 30_000);
+
+dbTest('a VM gets a test upload token after its JIT config when the org collects; none when it does not', async () => {
+  const { setTestSettings } = await import('./tests/settings');
+  const { verifyUploadToken } = await import('./tests/token');
+  await setConfig(K.RUNNERS_TESTS_UPLOAD_URL, 'https://api.example.test', 'controller.int.test');
+  await loadConfig();
+  try {
+    await queue();
+    await pass();
+    const [vm] = await vms();
+    const lines = String(stdin.get(vm.sandbox_id)).split('\n');
+    expect(lines[0]).toBe(`jit-for-${vm.runner_name}`);
+    expect(lines[1]).toBe('PT_TESTS_URL=https://api.example.test');
+    const token = lines[2]!.replace(/^PT_TESTS_TOKEN=/, '');
+    expect(token).toStartWith('ptt_');
+    // The token names this VM's org, repository, sandbox and runner.
+    expect(await verifyUploadToken(token)).toEqual({ orgId: org, repo: 'acme/api', sandboxId: vm.sandbox_id, runnerName: vm.runner_name });
+
+    await setTestSettings(org, { collect: false });
+    await queue();
+    await pass();
+    const second = (await vms()).find((r: any) => r.sandbox_id !== vm.sandbox_id)!;
+    expect(stdin.get(second.sandbox_id)).toBe(`jit-for-${second.runner_name}\n`);
+  } finally {
+    await setTestSettings(org, { collect: true });
+    await setConfig(K.RUNNERS_TESTS_UPLOAD_URL, '', 'controller.int.test');
+    await loadConfig();
+  }
+}, 30_000);
+
+dbTest('a runner VM is created with the mining pools\' resolved addresses denied, and with no policy before any resolved', async () => {
+  const { resolvePools, resetBlocklist, setResolver } = await import('./blocklist');
+  await queue();
+  await pass();
+  expect(createBodies()[0]).not.toHaveProperty('network');
+  setResolver(async () => ['203.0.113.7']);
+  try {
+    await resolvePools();
+    calls.length = 0;
+    await queue();
+    await pass();
+    expect(createBodies()[0].network).toEqual({ deny_out: ['203.0.113.7/32'] });
+  } finally {
+    resetBlocklist();
+    setResolver(async () => []);
+  }
+}, 30_000);
+
+// ── a repository is its GitHub id ──────────────────────────────────────────
+
+/** A queued job as recorded under `repo` with GitHub's repository id `repoId`. */
+async function queueAs(repo: string, repoId: number | null): Promise<number> {
+  const id = ++jobId;
+  await pg`INSERT INTO runner_jobs (org_id, id, run_id, repo, repo_id, name, label, status, created_at, seen_at, seen_via)
+           VALUES (${org}, ${id}, 500, ${repo}, ${repoId}, 'test', ${LABEL}, 'queued', now(), now(), 'webhook')`;
+  return id;
+}
+
+dbTest('a job recorded under a name its repository no longer has is served by the repository\'s row, by id: one VM, under the current name', async () => {
+  await queueAs('acme/api-old', 11);
+  await pass();
+  const vs = await vms();
+  expect(vs.length).toBe(1);
+  expect(vs[0]).toMatchObject({ repo: 'acme/api', repo_id: '11', state: 'idle' });
+  await pass();
+  expect((await vms()).length).toBe(1);                       // covered: no second spawn
+}, 30_000);
+
+dbTest('a job of another repository that had the name (another id) is not the new holder\'s demand', async () => {
+  await queueAs('acme/api', 99);
+  await pass();
+  expect((await vms()).length).toBe(0);
+  // Without an id on either side the name still decides (rows from before ids).
+  await queueAs('acme/web', null);
+  await pass();
+  expect((await vms()).map((v) => [v.repo, v.repo_id])).toEqual([['acme/web', '12']]);
+}, 30_000);
+
+dbTest('an idle VM recorded under an old name keeps its repository by id: not reaped as "repository disabled"', async () => {
+  await queueAs('acme/api', 11);
+  await pass();
+  const [vm] = await vms();
+  expect(vm).toMatchObject({ state: 'idle', repo_id: '11' });
+  await pg`UPDATE runner_vms SET repo = 'acme/api-old' WHERE sandbox_id = ${vm.sandbox_id}`;
+  await pass();
+  const after = await vms();
+  expect(after.length).toBe(1);
+  expect(after[0]).toMatchObject({ sandbox_id: vm.sandbox_id, state: 'idle' });
+}, 30_000);
+
+dbTest('a spawn failure and a label refusal record the repository id', async () => {
+  await pg`INSERT INTO runner_jobs (org_id, id, run_id, repo, repo_id, name, label, status, created_at)
+           VALUES (${org}, ${++jobId}, 501, 'acme/web', 12, 'old image', 'platinum-2vcpu-ubuntu-2204', 'queued', now())`;
+  await pass();
+  const f = await pg`SELECT repo, repo_id, job_id FROM runner_spawn_failures WHERE org_id = ${org}`;
+  expect(f.map((r) => [r.repo, r.repo_id])).toEqual([['acme/web', '12']]);
 }, 30_000);
