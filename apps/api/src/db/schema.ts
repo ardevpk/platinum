@@ -507,6 +507,9 @@ export const hosts = pgTable('hosts', {
   // receiving sandboxes.
   proxyReachable: boolean('proxy_reachable'),
   proxyCheckedAt: timestamp('proxy_checked_at', { withTimezone: true }),
+  // hosts.proxy_via (text, NULL | 'public') is a hand migration,
+  // apps/api/migrations/2026-11-23-hosts-proxy-via.sql, read and written only by
+  // raw SQL (hostHealth, invmAgent, sandboxGetOpening): see that file for why.
   // ── Sealed secret delivery (design v2 §2) ────────────────────────────
   // The host's X25519 recipient identity for sealed credential bundles.
   // DEDICATED COLUMNS, never `hosts.metadata`: that jsonb is written by the
