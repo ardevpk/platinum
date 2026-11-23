@@ -68,7 +68,7 @@ import { admitSharedfsWriter, isSharedfs, createFsType, sharedfsAttachPayload, s
 import { regionalCreate } from '../regionalCreate';
 import { sfsFiles, sfsEntryOut, pinSfsCursor, unpinSfsCursor, sfsRange, sharedfsUsage, sfsMeter, STAMP_RE } from '../vol/sharedfsFiles';
 import { noteSharedfsWrite } from '../vol/sharedfsCheckpoint';
-import { blockRef, sfsCommitNow, sfsCommitOf, sfsDeleteTag, sfsFork, sfsHistoryPage, sfsListTags, sfsPutTag, sfsResolve, sfsRestore } from '../vol/sharedfsHistory';
+import { blockRef, sfsCommitNow, sfsCommitOf, sfsHeadCommit, sfsDeleteTag, sfsFork, sfsHistoryPage, sfsListTags, sfsPutTag, sfsResolve, sfsRestore } from '../vol/sharedfsHistory';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { volumeFileRate } from '../vol/fileRate';
 import { SourceError } from '../vol/source/providers';
@@ -592,13 +592,19 @@ export const volumesRoute = new Hono<Env>()
     // compares it to see whether anything changed (null: never written, or
     // the service did not answer).
     let headStamp: string | null = null;
+    // Its newest commit in the block volume's head fields, so a client that
+    // reads head_commit_id / last_commit_at works on either type; without a
+    // shared commit (or an answer) the row's stay (a drive moved onto a
+    // shared volume keeps its block head).
+    let head: { head_commit_id: string; last_commit_at: string | null } | null = null;
     if (isSharedfs(vol)) {
-      const m = await sfsMeter(vol.id).catch(() => null);
+      const [m, hc] = await Promise.all([sfsMeter(vol.id).catch(() => null), sfsHeadCommit(vol).catch(() => null)]);
       if (m) { logical = Number(m.bytes); files = Number(m.files); storedNow = m.stored_exact ? Number(m.stored) : Math.max(stored, Number(m.bytes)); headStamp = m.head ?? null; }
+      if (hc) head = { head_commit_id: hc.id, last_commit_at: hc.at };
     }
     return c.json({
       ...serializeVolume(vol, counts.get(vol.id) ?? 0),
-      ...(isSharedfs(vol) ? { head_stamp: headStamp } : {}),
+      ...(isSharedfs(vol) ? { head_stamp: headStamp, ...(head ?? {}) } : {}),
       ...dur,
       // The connected bucket, without its keys; null when none is.
       source,
@@ -1011,7 +1017,7 @@ export const volumesRoute = new Hono<Env>()
       const after = afterName(c.req.query('after'), recursive);
       const r = await sfsFiles.list(vol.id, { path: `/${path}`, at, recursive, limit, cursor: pin?.cursor ?? after });
       if (r.stamp) c.header('X-Pt-Stamp', r.stamp);
-      return c.json({ entries: r.entries.map(sfsEntryOut), next_cursor: pinSfsCursor(r.stamp, r.next_cursor), commit_id: null, stamp: r.stamp });
+      return c.json({ entries: r.entries.map(sfsEntryOut), next_cursor: pinSfsCursor(r.stamp, r.next_cursor), commit_id: r.stamp, stamp: r.stamp });
     }
     // A cursor carries the commit its first page read, and every later page
     // reads that commit: re-resolving `at` (head, a tag) per page mixed two
@@ -1100,7 +1106,7 @@ export const volumesRoute = new Hono<Env>()
       const path = normalizeVolPath(c.req.query('path'));
       const atQ = c.req.query('at');
       const r = await sfsFiles.stat(vol.id, `/${path}`, await sfsAt(vol, atQ));
-      return c.json({ ...sfsEntryOut(r.entry), symlink_target: r.entry.symlink_target ?? null, version: r.entry.fp, commit_id: null, stamp: r.stamp });
+      return c.json({ ...sfsEntryOut(r.entry), symlink_target: r.entry.symlink_target ?? null, version: r.entry.fp, commit_id: r.stamp, stamp: r.stamp });
     }
     const at = await refForRead(vol, c.req.query('at'));
     const path = normalizeVolPath(c.req.query('path'));
@@ -1291,7 +1297,7 @@ export const volumesRoute = new Hono<Env>()
       const r = await sfsFiles.mkdir(vol.id, `/${path}`, attrs);
       noteSharedfsWrite(vol.id);
       await audit(c, 'volume.file.mkdir', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, stamp: r.stamp } });
-      return c.json({ outcome: 'created', commit_id: null, stamp: r.stamp, path: `/${path}` }, 201);
+      return c.json({ outcome: 'created', commit_id: r.stamp, stamp: r.stamp, path: `/${path}` }, 201);
     }
     const plan = normalizePlan({ overwrite: false, files: [], dirs: [`/${path}`] });
     const release = await assertPlanFits(vol, plan);
@@ -1315,7 +1321,7 @@ export const volumesRoute = new Hono<Env>()
       const r = await sfsFiles.move(vol.id, `/${t.src}`, `/${dst}`, boolField(b.overwrite, 'overwrite'));
       noteSharedfsWrite(vol.id);
       await audit(c, 'volume.file.move', { resourceType: 'volume', resourceId: vol.id, metadata: { src: b?.src, dst: b?.dst, stamp: r.stamp } });
-      return c.json({ outcome: 'moved', commit_id: null, stamp: r.stamp, path: r.entry.path });
+      return c.json({ outcome: 'moved', commit_id: r.stamp, stamp: r.stamp, path: r.entry.path });
     }
     const release = await assertTreeFits(vol, finalDst(t), t.src, { move: true }, (p) => sizeAtHead(vol, p));
     const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth), [{ op: 'move', ...t, overwrite: boolField(b.overwrite, 'overwrite') }])).finally(release);
@@ -1332,7 +1338,7 @@ export const volumesRoute = new Hono<Env>()
       const r = await sfsFiles.remove(vol.id, `/${path}`, boolQ(c.req.query('recursive')));
       noteSharedfsWrite(vol.id);
       await audit(c, 'volume.file.remove', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, stamp: r.stamp } });
-      return c.json({ outcome: 'removed', commit_id: null, stamp: r.stamp, path: `/${path}` });
+      return c.json({ outcome: 'removed', commit_id: r.stamp, stamp: r.stamp, path: `/${path}` });
     }
     assertNotLostFound(path);
     const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth), [{ op: 'remove', path, recursive: boolQ(c.req.query('recursive')) }]));
@@ -1381,7 +1387,7 @@ async function sharedfsPut(c: any, vol: VolumeRecord, path: string): Promise<Res
   noteSharedfsWrite(vol.id);
   await audit(c, 'volume.file.write', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, stamp: r.stamp, outcome: 'written' } });
   c.header('ETag', `"${r.entry.fp}"`);
-  return c.json({ outcome: 'written', commit_id: null, stamp: r.stamp, path: `/${path}`, size: Number(r.entry.size), version: r.entry.fp }, 201);
+  return c.json({ outcome: 'written', commit_id: r.stamp, stamp: r.stamp, path: `/${path}`, size: Number(r.entry.size), version: r.entry.fp }, 201);
 }
 
 /**
