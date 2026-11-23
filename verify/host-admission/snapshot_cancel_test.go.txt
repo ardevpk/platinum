@@ -1,0 +1,96 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
+)
+
+// Exercise the real fetch that sandbox.start/fetch_snap call with a deadline.
+// Existing holders deliberately do not finish: expiry must remove THIS fetch
+// from admission rather than retaining its lifecycle and command until a holder
+// happens to complete. No S3 operation or materialization should have begun.
+func TestSnapshotFetchDeadlineLeavesHeavyQueueWithoutHolderRelease(t *testing.T) {
+	for _, background := range []bool{false, true} {
+		t.Run(map[bool]string{false: "foreground", true: "background"}[background], func(t *testing.T) {
+			oldGate, oldMat, oldS3 := heavyOpsGate, casMat, s3Client
+			gate := newHeavyGate(2, 1)
+			heavyOpsGate = gate
+			gate.acquire(false)
+			gate.acquire(false)
+			casMat = &cas.Materializer{}
+			client, err := s3.New(s3.Config{Endpoint: "127.0.0.1:1", Region: "us-east-1", Bucket: "platinum-test", AccessKey: "test", SecretKey: "test", UseSSL: false})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s3Client = client
+			done := make(chan error, 1)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			id, refs, _ := validResumeDescriptorFixture()
+			jail := filepath.Join(t.TempDir(), "jail")
+			go func() { done <- downloadVMDirFromS3WithLifecycle(ctx, id, jail, refs, false, false, background) }()
+			// Observe actual admission, never assume scheduling from a sleep alone.
+			end := time.Now().Add(time.Second)
+			queued := false
+			for time.Now().Before(end) {
+				gate.mu.Lock()
+				n := len(gate.fgQ) + len(gate.bgQ)
+				gate.mu.Unlock()
+				if n == 1 {
+					queued = true
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if !queued {
+				gate.release(false)
+				gate.release(false)
+				select {
+				case <-done:
+				case <-time.After(time.Second):
+				}
+				heavyOpsGate, casMat, s3Client = oldGate, oldMat, oldS3
+				t.Fatal("fetch never reached heavy admission")
+			}
+			// Cancellation is the same Done edge as real callers' expired deadline.
+			cancel()
+			var got error
+			returned := false
+			select {
+			case got = <-done:
+				returned = true
+			case <-time.After(100 * time.Millisecond):
+			}
+			gate.mu.Lock()
+			use, bg, waiting := gate.inUse, gate.bgInUse, len(gate.fgQ)+len(gate.bgQ)
+			gate.mu.Unlock()
+			// Release only AFTER the observation; the old path then sees canceled ctx
+			// at descriptor transport and exits, so even a failing control cannot leak.
+			gate.release(false)
+			gate.release(false)
+			if !returned {
+				select {
+				case got = <-done:
+				case <-time.After(time.Second):
+					t.Fatal("fetch did not clean up after release")
+				}
+			}
+			heavyOpsGate, casMat, s3Client = oldGate, oldMat, oldS3
+			if !returned {
+				t.Fatal("cancelled real snapshot fetch retained admission until holder released")
+			}
+			if !errors.Is(got, context.Canceled) {
+				t.Fatalf("cancellation identity lost: %v", got)
+			}
+			if use != 2 || bg != 0 || waiting != 0 {
+				t.Fatalf("canceled fetch changed holders or retained queue: use=%d bg=%d waiting=%d", use, bg, waiting)
+			}
+		})
+	}
+}
