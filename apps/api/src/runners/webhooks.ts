@@ -2,8 +2,8 @@
 // shell (signature, body, status codes) is api/runnersWebhook.ts.
 //
 //   workflow_job               a job that asked for a runner label: recorded
-//                              (runners/jobs.ts); newly queued, the controller
-//                              is woken
+//                              (runners/jobs.ts); queued, started or finished,
+//                              the controller is woken
 //   workflow_run               a run: recorded
 //   installation               created / deleted / suspend / unsuspend
 //   installation_repositories  repositories added / removed
@@ -14,12 +14,14 @@
 //
 // Admission (admitted): a job or run already recorded is followed to
 // its end, under the repository its row names, whatever that repository's
-// switch now says; switching a repository off admits no new ones. With
-// runners.enabled off, every repository counts as switched off: jobs already
-// recorded still close in history (their VMs finish them), no new job is
-// recorded, and nothing is woken. A new job of a public repository from a
-// fork's pull request is refused (recorded as a refusal, not as a job:
-// runners/abuse.ts).
+// switch now says; switching a repository off admits no new ones. A new one
+// is admitted when its repository is enabled, or, for a job, when it ran on
+// one of the org's runner VMs (an organization's runner takes any of its
+// repositories' jobs). With runners.enabled off, every repository counts as
+// switched off: jobs already recorded still close in history (their VMs
+// finish them), no new job is recorded, and nothing is woken. A new job of a
+// public repository from a fork's pull request is refused (recorded as a
+// refusal, not as a job: runners/abuse.ts).
 //
 // Deduplicated on X-GitHub-Delivery. The receipt is written in the same
 // transaction as the delivery's changes, so a redelivery of one that was
@@ -31,8 +33,8 @@ import { runnersOn } from '../config';
 import { db } from '../db/client';
 import type { DbTx } from '../db/global';
 import type { GhRepo } from './github';
-import { newlyQueued, recordJob, recordRun, runnerLabelOf, type GhJob, type GhRun, type RepoRef } from './jobs';
-import { runnerJobs, runnerRepos, runnerRuns, runnerWebhookDeliveries } from './schema';
+import { recordJob, wakesController, recordRun, runnerLabelOf, type GhJob, type GhRun, type RepoRef } from './jobs';
+import { runnerJobs, runnerRepos, runnerRuns, runnerVms, runnerWebhookDeliveries } from './schema';
 import {
   linkedInstallation, repoDeleted, repoRenamed, reposGranted, reposUngranted, suspendInstallation, unlinkInstallation,
   unsuspendInstallation, type LinkedInstallation,
@@ -69,10 +71,14 @@ export async function handleDelivery(d: Delivery): Promise<Outcome> {
     case 'workflow_job': {
       const j = p.workflow_job as GhJob;
       const known = await recorded(runnerJobs, inst, j.id);
-      const repo = known ?? (runnersOn() ? await enabledRepo(inst, p.repository) : null);
-      if (!repo) return ignored(runnersOn() ? 'repository not enabled' : 'runners are switched off');
-      // A job seen for the first time passes the abuse checks (runners/abuse.ts) before it is recorded.
-      const refusal = known ? null : await forkRefusal(repo.orgId, inst.installationId, repo.fullName, p.repository, j.run_id);
+      const on = runnersOn();
+      const fresh = known || !on ? null : await enabledRepo(inst, p.repository);
+      const repo = known ?? fresh ?? (on ? await ranOnOurRunner(inst, p.repository, j) : null);
+      if (!repo) return ignored(on ? 'repository not enabled' : 'runners are switched off');
+      // A job first seen through its enabled repository passes the abuse checks
+      // (runners/abuse.ts) before it is recorded. One admitted because it ran on
+      // our runner already ran: refusing it would only leave that VM unbound.
+      const refusal = !fresh ? null : await forkRefusal(repo.orgId, inst.installationId, repo.fullName, p.repository, j.run_id);
       if (refusal) {
         const label = runnerLabelOf(j.labels)!;
         const r = await once(d, inst, { action, jobId: j.id }, (tx) => recordRefusal(tx, repo.orgId, repo.fullName, label, j.id, refusal));
@@ -84,7 +90,7 @@ export async function handleDelivery(d: Delivery): Promise<Outcome> {
       });
       if (change === DUPLICATE) return { ok: true, duplicate: true };
       if (!change) return ignored('not a runner job');
-      if (newlyQueued(change)) wakeRunners({ orgId: repo.orgId, repo: repo.fullName, label: change.label, jobId: change.id });
+      if (wakesController(change)) wakeRunners({ orgId: repo.orgId, repo: repo.fullName, label: change.label, jobId: change.id, status: change.status });
       return done({ job: change.id, status: change.status });
     }
     case 'workflow_run': {
@@ -179,6 +185,18 @@ async function enabledRepo(inst: LinkedInstallation, r: any): Promise<RepoRef | 
     id === null ? byName : or(eq(runnerRepos.repoId, id), byName),
   )).orderBy(id === null ? sql`1` : sql`${runnerRepos.repoId} = ${id} IS TRUE DESC`).limit(1);
   return row ? { orgId: inst.orgId, fullName: row.fullName } : null;
+}
+
+/**
+ * A job of a repository the org does not serve (switched off, or never
+ * granted) that one of the org's runner VMs took: recorded under its own
+ * repository name, so that VM is bound to it and freed when it ends.
+ */
+async function ranOnOurRunner(inst: LinkedInstallation, r: any, j: GhJob): Promise<RepoRef | null> {
+  if (inst.suspendedAt || typeof r?.full_name !== 'string' || typeof j.runner_name !== 'string' || !j.runner_name) return null;
+  const [vm] = await db.select({ name: runnerVms.runnerName }).from(runnerVms)
+    .where(and(eq(runnerVms.orgId, inst.orgId), eq(runnerVms.runnerName, j.runner_name))).limit(1);
+  return vm ? { orgId: inst.orgId, fullName: r.full_name } : null;
 }
 
 /** GitHub's ids for a repository first seen before they were known. */
