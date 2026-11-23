@@ -908,13 +908,13 @@ var materializeManifestAttemptTimeout = 30 * time.Second
 // closes its own object, and the caller's ctx always wins over the budget.
 // etag is the ETag of the GET that returned body ("" when it carried none):
 // the identity of exactly these bytes, which a later HEAD is not.
-func (m *Materializer) fetchManifest(ctx context.Context, bucket, manifestS3Key string) (body []byte, etag string, err error) {
+func (m *Materializer) fetchManifest(ctx context.Context, bucket, manifestS3Key string) (body []byte, etag string, decoded *Manifest, err error) {
 	var lastErr error
 	// A GET the bucket refused gets pts3.ServerRounds with ServerWait between
 	// them (the patience the client's ten sends used to give each attempt).
 	for attempt := 0; attempt < pts3.Rounds(lastErr, casMaterializeManifestTries); attempt++ {
 		if ctx.Err() != nil {
-			return nil, "", ctx.Err()
+			return nil, "", nil, ctx.Err()
 		}
 		if attempt > 0 {
 			// Backoff, but bail immediately if the start is already aborting.
@@ -923,37 +923,37 @@ func (m *Materializer) fetchManifest(ctx context.Context, bucket, manifestS3Key 
 				wait = pts3.ServerWait(lastErr, attempt)
 			}
 			if pts3.SleepCtx(ctx, wait) != nil {
-				return nil, "", ctx.Err()
+				return nil, "", nil, ctx.Err()
 			}
 		}
-		body, etag, err := m.fetchManifestOnce(ctx, bucket, manifestS3Key)
+		body, etag, decoded, err := m.fetchManifestOnce(ctx, bucket, manifestS3Key)
 		if err == nil {
-			return body, etag, nil
+			return body, etag, decoded, nil
 		}
 		lastErr = err
 	}
-	return nil, "", fmt.Errorf("cas.materialize manifest after %d attempts: %w", pts3.Rounds(lastErr, casMaterializeManifestTries), lastErr)
+	return nil, "", nil, fmt.Errorf("cas.materialize manifest after %d attempts: %w", pts3.Rounds(lastErr, casMaterializeManifestTries), lastErr)
 }
 
 // fetchManifestOnce performs a single get+read under its own fresh deadline.
-func (m *Materializer) fetchManifestOnce(ctx context.Context, bucket, manifestS3Key string) ([]byte, string, error) {
+func (m *Materializer) fetchManifestOnce(ctx context.Context, bucket, manifestS3Key string) ([]byte, string, *Manifest, error) {
 	mctx, mcancel := context.WithTimeout(ctx, materializeManifestAttemptTimeout)
 	defer mcancel()
 	mObj, err := m.mc.GetObject(mctx, bucket, manifestS3Key, minio.GetObjectOptions{})
 	if err != nil {
-		return nil, "", fmt.Errorf("cas.materialize manifest GET: %w", err)
+		return nil, "", nil, fmt.Errorf("cas.materialize manifest GET: %w", err)
 	}
 	defer mObj.Close()
-	body, err := io.ReadAll(io.LimitReader(mObj, maxManifestBytes+1))
+	body, decoded, err := readManifestWhileScanning(mObj, maxManifestBytes)
 	if err != nil {
-		return nil, "", fmt.Errorf("cas.materialize manifest read: %w", err)
+		return nil, "", nil, fmt.Errorf("cas.materialize manifest read: %w", err)
 	}
 	// The GET's own response headers, already read: no second request.
 	etag := ""
 	if info, serr := mObj.Stat(); serr == nil {
 		etag = info.ETag
 	}
-	return body, etag, nil
+	return body, etag, decoded, nil
 }
 
 // bucket is already resolved by MaterializeFrom (empty => this host's own).
@@ -987,7 +987,7 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	// 1. Fetch + validate manifest. Transport failures retry with a fresh
 	//    deadline; a manifest that ARRIVES and is wrong does not — that stays
 	//    fail-closed below.
-	body, manifestETag, err := m.fetchManifest(ctx, bucket, manifestS3Key)
+	body, manifestETag, manifest, err := m.fetchManifest(ctx, bucket, manifestS3Key)
 	if err != nil {
 		return err
 	}
@@ -999,7 +999,13 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	if expectedManifestSHA != "" && manifestSHA != expectedManifestSHA {
 		return fmt.Errorf("cas.materialize manifest sha256 mismatch (key=%s got=%s want=%s)", manifestS3Key, manifestSHA, expectedManifestSHA)
 	}
-	manifest, err := DecodeManifest(body)
+	if manifest == nil {
+		// Invalid syntax/types/trailing input retain exact legacy errors after
+		// the authoritative size/digest checks, never before them.
+		manifest, err = DecodeManifest(body)
+	} else {
+		err = manifest.Validate()
+	}
 	if err != nil {
 		return fmt.Errorf("cas.materialize manifest decode (%s): %w", manifestS3Key, err)
 	}
