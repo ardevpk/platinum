@@ -3,6 +3,7 @@ import { interStack, interVariables } from "./fonts/inter";
 import { Analytics } from "@vercel/analytics/next";
 import WebMcpTools from "./_agent/webmcp-tools";
 import { SITE_ORIGIN } from "@/lib/site";
+import { OG_MASTER_IMAGE } from "@/lib/og-copy";
 import { jetbrainsStack, jetbrainsVariables } from "./fonts/jetbrains-mono";
 import ReferralCapture from "@/components/referral-capture";
 import "./globals.css";
@@ -21,7 +22,7 @@ export const metadata: Metadata = {
     template: "%s — Platinum",
   },
   description:
-    "MicroVM sandboxes for AI agents: 400 ms cold starts, stop/resume anytime, snapshot & fork, billed by the second — a third cheaper than other sandbox clouds.",
+    "MicroVM sandboxes for AI agents: running in 0.6 s, stop/resume anytime, snapshot & fork, billed by the second — a third cheaper than other sandbox clouds.",
   keywords: [
     "AI agent sandbox", "code execution sandbox", "microVM sandbox", "code interpreter API",
     "AI sandbox cloud", "run AI-generated code", "agent infrastructure", "E2B alternative",
@@ -31,23 +32,26 @@ export const metadata: Metadata = {
   // search engines they were copies of "/", and a shared link to any page without its own openGraph previewed
   // as the home page. Each page names itself (alternates.canonical); test/seo-metadata.test.ts holds it.
   icons: {
+    // The tab icon is the square mark. It follows the browser's theme: paper on a dark tab bar, ink on a light one
+    // (a fixed white square vanished on light tabs). app/favicon.ico is the same mark on an ink tile for the
+    // browsers and tools that only ask for /favicon.ico.
     icon:
-      "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='5' y='5' width='14' height='14' fill='%23fafafb'/%3E%3C/svg%3E",
+      "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cstyle%3Erect%7Bfill:%230a0a0a%7D@media (prefers-color-scheme:dark)%7Brect%7Bfill:%23fafafb%7D%7D%3C/style%3E%3Crect x='5' y='5' width='14' height='14'/%3E%3C/svg%3E",
     apple:
       "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' fill='%230a0a0a'/%3E%3Crect x='5' y='5' width='14' height='14' fill='%23fafafb'/%3E%3C/svg%3E",
   },
   openGraph: {
     title: "Platinum: the sandbox cloud for AI agents",
     description:
-      "400 ms cold starts, stop/resume, snapshot & fork — a third cheaper than other sandbox clouds.",
+      "Running in 0.6 s, stop/resume, snapshot & fork — a third cheaper than other sandbox clouds.",
     type: "website",
-    images: ["/aec-cover.png"],
+    images: [OG_MASTER_IMAGE],
   },
   twitter: {
     card: "summary_large_image",
     title: "Platinum: the sandbox cloud for AI agents",
-    description: "400 ms cold starts, stop/resume, snapshot & fork — a third cheaper than other sandbox clouds.",
-    images: ["/aec-cover.png"],
+    description: "Running in 0.6 s, stop/resume, snapshot & fork — a third cheaper than other sandbox clouds.",
+    images: [OG_MASTER_IMAGE],
   },
 };
 
