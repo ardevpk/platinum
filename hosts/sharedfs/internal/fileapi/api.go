@@ -10,7 +10,7 @@
 // every live mount, as a write from another mount.
 //
 //	GET    /v1/volumes/{vol}/head                       {"stamp": "…" | null}
-//	GET    /v1/volumes/{vol}/list?path&at&recursive&max&limit&cursor
+//	GET    /v1/volumes/{vol}/list?path&at&recursive&max&limit&cursor   (recursive paging: walk.go)
 //	GET    /v1/volumes/{vol}/stat?path&at
 //	GET    /v1/volumes/{vol}/read?path&at&off&len      the bytes
 //	PUT    /v1/volumes/{vol}/file?path&if&mtime_ms&mode&mkdirs   body = bytes
@@ -37,6 +37,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -151,6 +152,28 @@ type apiError struct {
 
 func (e *apiError) Error() string { return e.msg }
 
+// busyWait: how long a request waits for a session of its volume (a read
+// session's hello, the writer's open) before it answers volume_busy. The
+// knob of metad's own shedding of shared ops that cannot start
+// (SFS_SHARED_WAIT_MS): a backed-up volume answers fast and retryable, and
+// its requests stop piling up here.
+var busyWait = func() time.Duration {
+	if ms, err := strconv.Atoi(os.Getenv("SFS_SHARED_WAIT_MS")); err == nil && ms > 0 {
+		return time.Duration(ms) * time.Millisecond
+	}
+	return 3 * time.Second
+}()
+
+// errBusy: the volume's session could not be had within busyWait.
+var errBusy = errors.New("the volume is busy")
+
+// busyRetryS: the retry_after (seconds) of a volume_busy answer.
+const busyRetryS = 2
+
+func busyError(msg string) *apiError {
+	return aerr(503, "volume_busy", msg, map[string]any{"retryable": true, "retry_after": busyRetryS})
+}
+
 func aerr(status int, code, msg string, extra ...map[string]any) *apiError {
 	e := &apiError{status: status, code: code, msg: msg}
 	if len(extra) > 0 {
@@ -170,6 +193,8 @@ func fail(w http.ResponseWriter, err error) {
 	var rp *readPointError
 	switch {
 	case errors.As(err, &ae):
+	case errors.Is(err, errBusy):
+		ae = busyError("the volume is busy; retry shortly")
 	case errors.Is(err, errWritersFull):
 		ae = aerr(409, "sharedfs_writers_full", "the volume has as many writers as it takes; retry after one ends")
 	case errors.As(err, &rp):
@@ -182,6 +207,8 @@ func fail(w http.ResponseWriter, err error) {
 			ae = aerr(409, "not_a_directory", "a parent is not a folder")
 		case wire2.ESTALE:
 			ae = aerr(409, "read_point_gone", "that version of the volume was collected")
+		case wire2.EBUSY:
+			ae = busyError("the volume is busy; retry shortly")
 		default:
 			ae = aerr(502, "unavailable", err.Error())
 		}
@@ -192,6 +219,9 @@ func fail(w http.ResponseWriter, err error) {
 	body := map[string]any{"code": ae.code, "error": ae.msg}
 	for k, v := range ae.extra {
 		body[k] = v
+	}
+	if s, ok := ae.extra["retry_after"].(int); ok {
+		w.Header().Set("Retry-After", strconv.Itoa(s))
 	}
 	writeJSON(w, ae.status, body)
 }
@@ -333,6 +363,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("PUT /v1/volumes/{vol}/quota", a.auth(a.hQuota, true))
 	mux.HandleFunc("POST /v1/usage", a.authAny(a.hUsageBatch))
 	mux.HandleFunc("POST /v1/volumes/{vol}/drop", a.auth(a.hDrop, true))
+	a.format2Routes(mux) // reach, adopt (format2.go)
 	a.historyRoutes(mux)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]bool{"ok": true}) })
 	return mux
@@ -434,11 +465,24 @@ func (a *API) hList(w http.ResponseWriter, r *http.Request) {
 	prefix := strings.TrimSuffix(joinPath(parts), "/")
 	out := []Entry{}
 	if qBool(r, "recursive") {
-		if err := s.walk(dir, prefix, int(qInt(r, "max", 50_000, 1, 1_000_000)), &out); err != nil {
+		// limit: one page of a resumable walk (walk.go); without it, the
+		// whole tree or 413 past max (the control plane's own walks).
+		wk := &walker{s: s}
+		var after []string
+		if r.URL.Query().Has("limit") {
+			wk.limit = int(qInt(r, "limit", 1000, 1, 10_000))
+			if after, err = parseWalkCursor(r.URL.Query().Get("cursor")); err != nil {
+				fail(w, err)
+				return
+			}
+		} else {
+			wk.limit, wk.refuse = int(qInt(r, "max", 50_000, 1, 1_000_000)), true
+		}
+		if err := wk.walk(dir.Ino, prefix, after); err != nil {
 			fail(w, err)
 			return
 		}
-		writeJSON(w, 200, map[string]any{"stamp": s.head, "entries": out, "next_cursor": nil})
+		writeJSON(w, 200, map[string]any{"stamp": s.head, "entries": wk.out, "next_cursor": wk.next()})
 		return
 	}
 	limit := int(qInt(r, "limit", 1000, 1, 10_000))

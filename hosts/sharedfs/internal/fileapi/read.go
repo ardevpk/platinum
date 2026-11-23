@@ -16,6 +16,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -51,6 +52,7 @@ type sess struct {
 	id   uint64
 	head string
 	root wire2.Inode
+	org  string // the volume's org (HelloOK): whose store holds its chunks
 }
 
 func randHex(n int) string {
@@ -79,7 +81,9 @@ func (a *API) dialWith(vol, at string, create bool, cred func(cid string) string
 	}
 	cid := "files-ro-" + randHex(4)
 	h := wire2.HelloAt{Hello: wire2.Hello{Volume: vol, ClientID: cid, Epoch: randHex(8), Cred: cred(cid), Create: create && at == ""}, AtStamp: at}
-	nc.SetDeadline(time.Now().Add(30 * time.Second))
+	// the hello within busyWait: a volume metad cannot open a session of
+	// now (backed up on it) answers volume_busy, not a hang
+	nc.SetDeadline(time.Now().Add(busyWait))
 	if err := wire.WriteFrame(nc, wire2.FHello, h); err != nil {
 		nc.Close()
 		return nil, err
@@ -88,6 +92,10 @@ func (a *API) dialWith(vol, at string, create bool, cred func(cid string) string
 	typ, js, _, err := wire.ReadFrame(br)
 	if err != nil {
 		nc.Close()
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			return nil, errBusy
+		}
 		return nil, err
 	}
 	if typ != wire2.FHelloOK {
@@ -107,7 +115,7 @@ func (a *API) dialWith(vol, at string, create bool, cred func(cid string) string
 		nc.Close()
 		return nil, err
 	}
-	return &sess{nc: nc, br: br, head: ok.Head, root: ok.Root}, nil
+	return &sess{nc: nc, br: br, head: ok.Head, root: ok.Root, org: ok.Org}, nil
 }
 
 // readPointError: metad refused the session itself (a bad or collected read
@@ -268,37 +276,6 @@ func entryOf(path string, in *wire2.Inode) Entry {
 
 func joinPath(parts []string) string { return "/" + strings.Join(parts, "/") }
 
-// walk lists everything under dir (depth first, parents before children),
-// refusing past max entries.
-func (s *sess) walk(dir *wire2.Inode, prefix string, max int, out *[]Entry) error {
-	cur := ""
-	for {
-		ds, ins, next, err := s.readdir(dir.Ino, cur, 1000)
-		if err != nil {
-			return err
-		}
-		for i, d := range ds {
-			if hidden(d.Name) || ins[i] == nil {
-				continue
-			}
-			p := prefix + "/" + d.Name
-			*out = append(*out, entryOf(p, ins[i]))
-			if len(*out) > max {
-				return aerr(413, "too_many_entries", fmt.Sprintf("more than %d entries under the path", max))
-			}
-			if ins[i].Type == "d" {
-				if err := s.walk(ins[i], p, max, out); err != nil {
-					return err
-				}
-			}
-		}
-		if next == "" {
-			return nil
-		}
-		cur = next
-	}
-}
-
 // chunkList: the chunk names of a file version (as of the session's point).
 func (s *sess) chunkList(in *wire2.Inode) ([]string, error) {
 	var shas []string
@@ -351,7 +328,7 @@ func (a *API) copyRange(ctx context.Context, s *sess, in *wire2.Inode, off, n in
 		cend := min(cstart+cs, in.Size)
 		var b []byte
 		if int(i) < len(shas) && shas[i] != "" {
-			if b, err = a.getChunk(ctx, shas[i]); err != nil {
+			if b, err = a.getChunk(ctx, s.org, shas[i]); err != nil {
 				return err
 			}
 		}
@@ -370,10 +347,14 @@ func (a *API) copyRange(ctx context.Context, s *sess, in *wire2.Inode, off, n in
 	return nil
 }
 
-func (a *API) getChunk(ctx context.Context, sha string) ([]byte, error) {
+func (a *API) getChunk(ctx context.Context, org, sha string) ([]byte, error) {
+	q := ""
+	if org != "" {
+		q = "?o=" + url.QueryEscape(org)
+	}
 	var last error
 	for try := 0; try < 4; try++ {
-		req, _ := http.NewRequestWithContext(ctx, "GET", a.httpBase+"/chunk/"+sha, nil)
+		req, _ := http.NewRequestWithContext(ctx, "GET", a.httpBase+"/chunk/"+sha+q, nil)
 		resp, err := a.hc.Do(req)
 		if err == nil {
 			b, rerr := io.ReadAll(io.LimitReader(resp.Body, dedupe.MaxStored+1))

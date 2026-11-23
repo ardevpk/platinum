@@ -4,8 +4,8 @@ package fileapi
 //
 //	GET  /v1/volumes/{vol}/usage                 one volume's usage
 //	PUT  /v1/volumes/{vol}/quota?max_bytes=N     its byte quota (0 = none)
-//	POST /v1/usage   {"volumes":[{"id","max_bytes"?}]}
-//	                 sets each quota named, answers every volume's usage:
+//	POST /v1/usage   {"volumes":[{"id","max_bytes"?,"org"?}]}
+//	                 sets each quota (and org) named, answers every volume's usage:
 //	                 {"volumes":{"<id>":{files,bytes,stored,stored_exact,…}}}
 //
 // metad serves these on its loopback-only HTTP port; the API proxies them
@@ -19,6 +19,8 @@ import (
 	"net/url"
 	"strconv"
 	"sync"
+
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/client2"
 )
 
 // usageBatchMax: volumes one POST /v1/usage names, at most.
@@ -53,10 +55,27 @@ func (a *API) metadSetQuota(vol string, max int64) error {
 	}
 	// this API's own writer of the volume learns it now, not at its next probe
 	a.w.mu.Lock()
-	w := a.w.vols[vol]
+	var c *client2.Client
+	if w := a.w.vols[vol]; w != nil {
+		c = w.c
+	}
 	a.w.mu.Unlock()
-	if w != nil {
-		w.c.QuotaChanged()
+	if c != nil {
+		c.QuotaChanged()
+	}
+	return nil
+}
+
+func (a *API) metadSetOrg(vol, org string) error {
+	req, _ := http.NewRequest(http.MethodPut, a.httpBase+"/vol/"+url.PathEscape(vol)+"/org?org="+url.QueryEscape(org), nil)
+	resp, err := a.hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("metad org %s: %s %s", vol, resp.Status, b)
 	}
 	return nil
 }
@@ -89,6 +108,7 @@ func (a *API) hUsageBatch(w http.ResponseWriter, r *http.Request) {
 		Volumes []struct {
 			ID       string `json:"id"`
 			MaxBytes *int64 `json:"max_bytes"`
+			Org      string `json:"org"` // the volume's org: whose store holds its chunks (metad volorg.go)
 		} `json:"volumes"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&body); err != nil || len(body.Volumes) > usageBatchMax {
@@ -109,10 +129,13 @@ func (a *API) hUsageBatch(w http.ResponseWriter, r *http.Request) {
 	for _, v := range body.Volumes {
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(id string, max *int64) {
+		go func(id string, max *int64, org string) {
 			defer func() { <-sem; wg.Done() }()
 			var err error
-			if max != nil {
+			if org != "" {
+				err = a.metadSetOrg(id, org)
+			}
+			if max != nil && err == nil {
 				err = a.metadSetQuota(id, *max)
 			}
 			var u json.RawMessage
@@ -126,7 +149,7 @@ func (a *API) hUsageBatch(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			out[id] = u
-		}(v.ID, v.MaxBytes)
+		}(v.ID, v.MaxBytes, v.Org)
 	}
 	wg.Wait()
 	writeJSON(w, 200, map[string]any{"volumes": out, "errors": errs})

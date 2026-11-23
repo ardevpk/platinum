@@ -25,6 +25,7 @@ type Volume struct {
 	srv  *Server
 	name string
 	k    *keys
+	vorg volOrg // its org: whose store holds its chunks (volorg.go)
 
 	merges sync.Map // *wire2.Req -> *mergeMemo: merge publishes in flight, premerged (merge.go)
 	pmu    sync.Mutex
@@ -652,6 +653,9 @@ func (c *txc) read() (any, error) {
 		if err != nil {
 			return nil, fail(wire2.EIO, "getchunks: %v", err)
 		}
+		if cs, err := c.v.chunks(); err == nil {
+			cs.noteOrder(from, out) // read-ahead along the file (fileahead.go)
+		}
 		return &wire2.Resp{Chunks: out, Inode: in}, nil
 	case wire2.OGetxattrs:
 		return c.getxattrs()
@@ -1108,7 +1112,11 @@ func (c *txc) truncate(in *wire2.Inode, n int64) error {
 		var ents []clist.Ent
 		if len(data) > 0 {
 			sha := shaHex(data)
-			if err := c.v.srv.chunks.putRaw(sha, data); err != nil {
+			cs, err := c.v.chunks()
+			if err == nil {
+				err = cs.putRaw(sha, data)
+			}
+			if err != nil {
 				return fail(wire2.EIO, "store inline as chunk: %v", err)
 			}
 			h, _ := clist.Parse(sha)
@@ -1135,7 +1143,11 @@ func (c *txc) truncate(in *wire2.Inode, n int64) error {
 				b = b[:cut]
 			}
 			sha := shaHex(b)
-			if err := c.v.srv.chunks.putRaw(sha, b); err != nil {
+			cs, err := c.v.chunks()
+			if err == nil {
+				err = cs.putRaw(sha, b)
+			}
+			if err != nil {
 				return fail(wire2.EIO, "truncate: store: %v", err)
 			}
 			h, _ := clist.Parse(sha)
@@ -1206,7 +1218,11 @@ func (c *txc) publish() (*wire2.Resp, error) {
 		}
 	}
 	prevWriter := in.Writer
-	if prevWriter == "" { // records written before the writer moved into the inode
+	if prevWriter == "" && in.Ver > 1 {
+		// records written before the writer moved into the inode. Not for
+		// a file nothing published yet (version 1, as created): it has no
+		// writer, and asking cost a store round trip per new file, one
+		// after another through a lease batch of creates.
 		prevWriter = string(c.cget(func(k *keys) []byte { return k.writer(r.Ino) }))
 	}
 	prev := in.Ver
