@@ -78,17 +78,6 @@ fi
 [ "${#HOSTS[@]}" -gt 0 ] || { echo "no hosts to roll (empty fleet)"; exit 1; }
 log "rolling ${#HOSTS[@]} host(s): ${HOSTS[*]}"
 
-# Retired volume stacks (JuiceFS, storage nodes, object-FUSE shared volumes)
-# can leave units running on hosts rolled before their removal. Stopping them is
-# never implicit: PT_LEGACY_VOLUME_CLEANUP=1 opts one roll into a best-effort,
-# idempotent stop+disable of whatever of those units a host still has.
-LEGACY_VOLUME_CLEANUP="${PT_LEGACY_VOLUME_CLEANUP:-0}"
-case "$LEGACY_VOLUME_CLEANUP" in
-  0|1) ;;
-  *) echo "PT_LEGACY_VOLUME_CLEANUP must be 0 or 1"; exit 2 ;;
-esac
-[ "$LEGACY_VOLUME_CLEANUP" = 1 ] && log "legacy volume unit cleanup enabled for this roll"
-
 # Pre-flight: dist binaries must be the linux/amd64 ones that
 # deploy-bundle.sh built. If they're missing or wrong-arch, refuse —
 # shipping a Darwin binary to a Linux host is the kind of silent failure
@@ -232,7 +221,6 @@ for H in "${HOSTS[@]}"; do
     live_resize_cpu='${PT_LIVE_RESIZE_MAX_CPU:-}'
     live_resize_ram='${PT_LIVE_RESIZE_MAX_RAM_MB:-}'
     free_page_reporting='${PT_GUEST_FREE_PAGE_REPORTING:-off}'
-    legacy_volume_cleanup='$LEGACY_VOLUME_CLEANUP'
     expected_agent='${want:-}'
     expected_cp='${PT_EXPECT_CONTROL_PLANE_URL:-}'
     if [ -n \"\$expected_cp\" ]; then
@@ -442,11 +430,6 @@ for H in "${HOSTS[@]}"; do
     # key. Best-effort: never fail a roll over it (the S3 CAS path is the primary
     # cross-host transport; rsync is the fallback).
     { sudo bash /opt/platinum/infra/scripts/apply-migrate-rsync-guard.sh 2>&1 || echo 'migration rsync guard refresh skipped on this host (see above)'; } | sed 's/^/    /'
-    if [ \"\$legacy_volume_cleanup\" = 1 ]; then
-      # Opt-in only (PT_LEGACY_VOLUME_CLEANUP=1): best-effort, idempotent
-      # stop+disable of retired volume units this host may still carry.
-      { sudo bash /opt/platinum/infra/scripts/cleanup-legacy-volume-units.sh 2>&1 || echo 'legacy volume cleanup skipped on this host (see above)'; } | sed 's/^/    /'
-    fi
 
     # The same rsync above updates apps/edge source. Keep its lockfile-pinned
     # dependencies in sync before restarting the service; otherwise a newly

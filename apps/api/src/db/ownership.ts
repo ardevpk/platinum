@@ -121,7 +121,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'volumes', 'volume_org_usage',
   // Volumes v1: commit chain, mounts, write intents, the merge FIFO and derived
   // sub_path images. All keyed to volumes, which is regional.
-  'volume_commits', 'volume_tags', 'volume_mounts', 'volume_node_replicas', 'volume_commit_intents', 'volume_merge_jobs',
+  'volume_commits', 'volume_tags', 'volume_mounts', 'volume_commit_intents', 'volume_merge_jobs',
   'volume_drive_log', 'volume_retention_marks',
   'volume_subimages', 'volume_commit_meta', 'volume_pending_blocks', 'volume_commit_uploads', 'volume_ext4_features', 'volume_recipe_writes',
   // A volume's connected bucket, its per-object sync records and its sync runs.

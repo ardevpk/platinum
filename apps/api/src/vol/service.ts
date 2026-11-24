@@ -341,8 +341,6 @@ export async function createVolume(orgId: string, opts: {
   syncMode?: SyncMode;
   /** The volume's type (vol/sharedfs.ts); absent = block. Fixed for the volume's life. */
   fsType?: FsType;
-  /** Created to take over a legacy volume's data: its billing ends the instant this one's starts (see handoffLegacyBilling). */
-  legacyHandoff?: LegacyHandoff;
 }): Promise<VolumeRecord> {
   const t0 = Date.now();
   const temporary = opts.temporary === true;
@@ -381,9 +379,6 @@ export async function createVolume(orgId: string, opts: {
   try {
     row = await db.transaction(async (tx: Tx) => {
       await assertCountQuota(tx, orgId);
-      // Before the insert: the new row's billing interval starts at the
-      // instant pinned here, the one the legacy row's ends at.
-      if (opts.legacyHandoff) opts.legacyHandoff.done = { at: await handoffLegacyBilling(tx, opts.legacyHandoff.legacyId, orgId, opts.legacyHandoff.at ?? null) };
       const now = new Date();
       const [v] = await tx.insert(volumes).values({
         id, orgId, name: name!, type: 'vol', driver: 'vold', kind: 'volume', state: 'available',
@@ -1613,118 +1608,3 @@ export async function reserveStoredBytes(vol: VolumeRecord, adding: number, inte
   });
 }
 
-// ── legacy volumes (the retired engines) ──────────────────────────────────
-
-/**
- * Rows of the retired engines (local disk images, object-FUSE and JuiceFS
- * shared volumes). No v1 route reads or writes them and nothing bills them
- * (0112); they are listed read-only so their owners can see what exists
- * until an operator imports each into a v1 volume
- * (infra/scripts/import-legacy-juicefs-volume.sh) and marks it retired.
- */
-export async function listLegacyVolumes(orgId: string) {
-  const rows = await db.select().from(volumes).where(and(
-    eq(volumes.orgId, orgId), isNull(volumes.deletedAt), sql`${volumes.driver} IS DISTINCT FROM 'vold'`,
-  )).orderBy(desc(volumes.createdAt)).limit(500);
-  return rows.map(serializeLegacyVolume);
-}
-
-export function serializeLegacyVolume(v: VolumeRecord) {
-  return {
-    id: v.id, name: v.name, legacy: true, read_only: true, engine: v.driver ?? v.type,
-    size_limit_bytes: Number(v.sizeGb) * GIB, state: v.state, retired: v.state === 'retired',
-    created_at: iso(v.createdAt),
-  };
-}
-
-/**
- * Mark a legacy row retired (admin, after its data was imported or given up
- * on). Idempotent. Any billing interval it still has ends at `at` (the clock
- * hook; default now), the same instant the audit event records.
- */
-export async function retireLegacyVolume(id: string, opts: { at?: Date | null } = {}): Promise<{ row: VolumeRecord; at: Date } | null> {
-  return db.transaction(async (tx: Tx) => {
-    const [live] = await tx.select({ id: volumes.id }).from(volumes).where(and(
-      eq(volumes.id, id), isNull(volumes.deletedAt), sql`${volumes.driver} IS DISTINCT FROM 'vold'`)).limit(1).for('update');
-    if (!live) return null;
-    const at = await pinBillingInstant(tx, opts.at ?? null);
-    const [row] = await tx.update(volumes).set({ state: 'retired', updatedAt: at }).where(eq(volumes.id, id)).returning();
-    return { row, at };
-  });
-}
-
-// ── legacy billing hand-off ───────────────────────────────────────────────
-//
-// When a legacy volume's data moves into a v1 volume, the bill moves with it
-// at ONE instant: the legacy row's open interval (if it has one) ends at T and
-// the v1 volume's starts at T. Both happen in one transaction that pins T for
-// the billing trigger (platinum.billing_at, migration 0114), so there is no
-// gap and no overlap to the millisecond. The link (legacy id, v1 id, T) is
-// recorded in the audit metadata by the admin route.
-
-export type LegacyHandoff = { legacyId: string; at?: Date | null; done?: { at: Date } };
-
-/**
- * Pin the instant every billing interval this transaction ends or starts
- * records. `at` is the clock hook (tests, a deliberate past instant); by
- * default it is the database's now, to the millisecond, as the trigger uses.
- */
-export async function pinBillingInstant(tx: Tx, at: Date | null): Promise<Date> {
-  const [r] = await tx.execute(sql`
-    WITH t AS (SELECT date_trunc('milliseconds', COALESCE(${at ? at.toISOString() : null}::timestamptz, clock_timestamp())) AS at)
-    SELECT set_config('platinum.billing_at', to_char(t.at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'), true) AS at FROM t`) as any[];
-  return new Date(r.at);
-}
-
-/** End a live legacy row's billing at the pinned instant (the caller's transaction starts the v1 side). */
-async function handoffLegacyBilling(tx: Tx, legacyId: string, orgId: string, at: Date | null): Promise<Date> {
-  const [legacy] = await tx.select().from(volumes).where(and(
-    eq(volumes.id, legacyId), isNull(volumes.deletedAt), sql`${volumes.driver} IS DISTINCT FROM 'vold'`)).limit(1).for('update');
-  if (!legacy) throw new VolConflict(404, 'volume_not_found', 'no live legacy volume with that id');
-  if (legacy.orgId !== orgId) throw new VolConflict(409, 'conflict', 'the legacy volume belongs to another organization');
-  const t = await pinBillingInstant(tx, at);
-  // Any update runs the trigger; for a legacy row it ends the open interval.
-  await tx.update(volumes).set({ updatedAt: t }).where(eq(volumes.id, legacyId));
-  return t;
-}
-
-/**
- * Import target for a legacy volume (admin; infra/scripts/import-legacy-juicefs-volume.sh).
- * A new v1 volume named `name` in the legacy volume's org, created with the
- * billing hand-off. `adopt` takes over an existing v1 volume of that name
- * instead (a rerun, or a volume made by hand): it has billed since it was
- * created, so the legacy interval ends then (or where it was already
- * settled through, which cannot be unbilled), never later.
- */
-export async function importLegacyVolume(legacyId: string, name: string, opts: { adopt?: boolean; at?: Date | null; author: Author }): Promise<{ volume: VolumeRecord; legacy: VolumeRecord; at: Date; created: boolean }> {
-  const [legacy] = await db.select().from(volumes).where(and(
-    eq(volumes.id, legacyId), isNull(volumes.deletedAt), sql`${volumes.driver} IS DISTINCT FROM 'vold'`)).limit(1);
-  if (!legacy) throw new VolConflict(404, 'volume_not_found', 'no live legacy volume with that id');
-  const existing = await resolveVolume(legacy.orgId, name);
-  if (existing) {
-    if (!opts.adopt) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name, volume_id: existing.id });
-    const at = await db.transaction(async (tx: Tx) => {
-      let t = opts.at ?? null;
-      if (!t) {
-        const [r] = await tx.execute(sql`
-          SELECT GREATEST(${existing.createdAt.toISOString()}::timestamptz, i.started_at, i.settled_through) AS at
-            FROM volume_billing_intervals i WHERE i.source_kind = 'volumes' AND i.resource_id = ${legacyId} AND i.ended_at IS NULL`) as any[];
-        if (r?.at && new Date(r.at).getTime() < Date.now()) t = new Date(r.at);
-      }
-      return handoffLegacyBilling(tx, legacyId, legacy.orgId, t);
-    });
-    return { volume: existing, legacy, at, created: false };
-  }
-  const handoff: LegacyHandoff = { legacyId, at: opts.at ?? null };
-  const volume = await createVolume(legacy.orgId, { name, author: opts.author, legacyHandoff: handoff });
-  return { volume, legacy, at: handoff.done!.at, created: true };
-}
-
-/** Fleet inventory of legacy rows, for the operator gating the prod roll. */
-export async function legacyVolumeInventory() {
-  return db.execute(sql`
-    SELECT type, driver, state, count(*)::int AS n, count(DISTINCT org_id)::int AS orgs
-      FROM volumes WHERE deleted_at IS NULL AND driver IS DISTINCT FROM 'vold'
-     GROUP BY 1, 2, 3 ORDER BY 1, 2, 3
-  `);
-}

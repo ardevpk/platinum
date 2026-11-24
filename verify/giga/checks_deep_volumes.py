@@ -1376,8 +1376,7 @@ def _mount_waits_for_deleted_writer(ctx, v, tpl):
 @check("volume.deep.root_disk_restart_keeps_files_with_no_hold", "volume", cost="heavy", needs=("fleet",))
 def root_disk_restart_no_hold(ctx):
     """A sandbox whose root disk is a volume is stopped and started: files written before the stop
-    are there after the start, and the start, with no conversion asked of it, is not held. The
-    start's hold only runs for a root disk with a verified no-flip conversion (vol/convert.ts)."""
+    are there after the start, and the start is not held."""
     sid, _ = ctx.create(root_volume=True, shape=(2, 2048, 20))
     ctx.exec(sid, "head -c 8388608 /dev/urandom > /root/keep.bin; sha256sum /root/keep.bin > /root/keep.sum; sync")
     want = ctx.exec(sid, "cat /root/keep.sum")[0].split()[0]

@@ -235,7 +235,7 @@ export async function withinBudget<T>(upload: string, fallback: T, run: (tx: any
 /**
  * The host a catalog call comes from, and the volume it names: with `serves`,
  * the call checks inside its own statements that the host may ask (it mounts
- * the volume, holds a node replica of it or is its gateway, and the volume is
+ * the volume or is its gateway, and the volume is
  * format 2) instead of in a round trip ahead of them. The volume's org is the
  * caller's `orgId`, which the statements also hold to: a volume of another org
  * is not served.

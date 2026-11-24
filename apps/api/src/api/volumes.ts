@@ -34,7 +34,7 @@ import { takeVolumeFileToken } from '../vol/fileRate';
 import { VolConflict, commitById, refOf, type CommitRecord, type VolumeRecord } from '../vol/commits';
 import { GatewayError } from '../vol/gateway';
 import {
-  assertCountQuota, createVolume, parseSyncMode, deleteTag, deleteVolume, forkVolume, history, listLegacyVolumes, listTags, listVolumes, liveMountCounts, putTag,
+  assertCountQuota, createVolume, parseSyncMode, deleteTag, deleteVolume, forkVolume, history, listTags, listVolumes, liveMountCounts, putTag,
   updateVolume, resolveRef, resolveVolume, restorableCommit, restoreVolume, serializeCommit, serializeTag, serializeVolume, splitOverwritten, tagsFor,
   type Author,
 } from '../vol/service';
@@ -484,9 +484,6 @@ export const volumesRoute = new Hono<Env>()
     // A connected bucket shows on its volume's row: one query for the page.
     const sources = await sourceViews(auth.orgId, page.volumes.map((v: { id: string }) => v.id));
     if (sources.size) page.volumes = page.volumes.map((v: any) => (sources.has(v.id) ? { ...v, source: sources.get(v.id) } : v));
-    // Volumes of the retired engines, read-only, so an owner can see what
-    // still awaits import. Never paginated with v1 rows: a separate list.
-    if (boolQ(c.req.query('include_legacy'))) return c.json({ ...page, legacy_volumes: await listLegacyVolumes(auth.orgId) });
     return c.json(page);
   }))
 
