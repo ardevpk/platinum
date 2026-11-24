@@ -27,7 +27,7 @@ beforeAll(async () => {
   (volS3()!.client as any).delete = async () => {};
   orgId = await makeOrg(pg);
   hostId = await makeHost(pg, { state: 'ready' });
-  await pg`UPDATE hosts SET vol_v = 1, vol_config_fingerprint = ${'d'.repeat(64)}, internal_ip = '127.0.0.1' WHERE id = ${hostId}`;
+  await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 1}'::jsonb, vol_v = 1, vol_config_fingerprint = ${'d'.repeat(64)}, internal_ip = '127.0.0.1' WHERE id = ${hostId}`;
 });
 
 afterAll(async () => {
@@ -395,7 +395,7 @@ dbTest('drive mode: a lost mount its host comes back serving is mounted again an
   // retention had purged by then: each one parked and its host gave it up.
   const v = await busyVolume('drive');
   const back = await makeHost(pg, { state: 'ready' });
-  await pg`UPDATE hosts SET vol_v = 3 WHERE id = ${back}`;
+  await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 1}'::jsonb, vol_v = 3 WHERE id = ${back}`;
   const tpl = await makeTemplate(pg);
   const sbx = await makeSandbox(pg, { orgId, templateId: tpl, hostId: back });
   // Two more of its mounts, which must stay lost: one its host restarted

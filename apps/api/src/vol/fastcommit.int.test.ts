@@ -58,7 +58,7 @@ beforeAll(async () => {
   orgId = await makeOrg(pg);
   hostId = await makeHost(pg, { state: 'ready' });
   otherHost = await makeHost(pg, { state: 'ready' });
-  await pg`UPDATE hosts SET vol_v = 2, vol_config_fingerprint = ${FP} WHERE id IN (${hostId}, ${otherHost})`;
+  await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 1}'::jsonb, vol_v = 2, vol_config_fingerprint = ${FP} WHERE id IN (${hostId}, ${otherHost})`;
 });
 
 afterAll(async () => {
@@ -282,7 +282,7 @@ dbTest('the writer reports its metadata flushed after its mount moved away', asy
   expect(r).not.toBe(403);
   const stranger = await makeHost(pg, { state: 'ready' });
   try {
-    await pg`UPDATE hosts SET vol_v = 2, vol_config_fingerprint = ${'e'.repeat(64)} WHERE id = ${stranger}`;
+    await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 1}'::jsonb, vol_v = 2, vol_config_fingerprint = ${'e'.repeat(64)} WHERE id = ${stranger}`;
     expect((await hostMetaFlushed(stranger, c2)).status).toBe(403);
   } finally { await pg`DELETE FROM hosts WHERE id = ${stranger}`; }
   await pg`UPDATE volume_commits SET meta_flushed = true WHERE id = ${c2}`;
