@@ -186,3 +186,167 @@ dbTest('a credential reaches only its own org, dies with its key, and binds the 
   expect(await code(await call(a.s3, 'GET', `/${b}/secret.txt`))).toBe('SignatureDoesNotMatch');
   expect(await volumeS3Credential(a.keyId)).toBeNull();
 }, 60_000);
+
+/** Run `fn` with the org mutation budget at `rate`/s, burst `burst` (writeLimit.ts reads both per call). */
+async function withMutationBudget<T>(rate: number, burst: number, fn: () => Promise<T>): Promise<T> {
+  const was = { rate: process.env.PT_ORG_MUT_RATE, burst: process.env.PT_ORG_MUT_BURST };
+  process.env.PT_ORG_MUT_RATE = String(rate);
+  process.env.PT_ORG_MUT_BURST = String(burst);
+  try { return await fn(); } finally {
+    for (const [k, v] of [['PT_ORG_MUT_RATE', was.rate], ['PT_ORG_MUT_BURST', was.burst]] as const) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  }
+}
+
+dbTest('DeleteObjects draws one org write per 10 keys: past the burst a block waits for its token, and every key is deleted', async () => {
+  if (!hasGo) return;
+  const { s3 } = await orgWithKey();
+  const b = `s3del-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  const keys = Array.from({ length: 30 }, (_, i) => `k/${String(i).padStart(2, '0')}`);
+  for (const k of keys) expect((await call(s3, 'PUT', `/${b}/${k}`, { body: k })).status).toBe(200);
+  // Before: one token for the request, then 30 internal deletes the org
+  // budget never saw (1000 keys a call, so ~20k commits/s at 20 calls/s).
+  // Now: the call's token covers keys 0-9; keys 10-19 and 20-29 each wait for
+  // one more at 1/s, so at least ~1.5 s, and every key is still deleted.
+  const t0 = Date.now();
+  const x = await withMutationBudget(1, 1, async () => {
+    const r = await call(s3, 'POST', `/${b}?delete`, { body: `<Delete>${keys.map((k) => `<Object><Key>${k}</Key></Object>`).join('')}</Delete>` });
+    expect(r.status).toBe(200);
+    return r.text();
+  });
+  const took = Date.now() - t0;
+  const deleted = [...x.matchAll(/<Deleted><Key>([^<]*)<\/Key><\/Deleted>/g)].map((m) => m[1]!);
+  expect(deleted.length, x).toBe(30);
+  expect(took).toBeGreaterThanOrEqual(1500);
+  expect((await (await call(s3, 'GET', `/${b}?list-type=2&prefix=k/`)).text())).not.toContain('<Key>k/');
+}, 60_000);
+
+dbTest('DeleteObjects: keys whose block still waits for the budget at the deadline answer SlowDown and are not deleted', async () => {
+  if (!hasGo) return;
+  const { s3 } = await orgWithKey();
+  const b = `s3delcap-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  const keys = Array.from({ length: 30 }, (_, i) => `k/${String(i).padStart(2, '0')}`);
+  for (const k of keys) expect((await call(s3, 'PUT', `/${b}/${k}`, { body: k })).status).toBe(200);
+  const { __setDeletePaceDeadlineForTests } = await import('./volumeS3');
+  __setDeletePaceDeadlineForTests(600);
+  try {
+    const x = await withMutationBudget(1, 1, async () => {
+      const r = await call(s3, 'POST', `/${b}?delete`, { body: `<Delete>${keys.map((k) => `<Object><Key>${k}</Key></Object>`).join('')}</Delete>` });
+      expect(r.status).toBe(200);
+      return r.text();
+    });
+    const deleted = [...x.matchAll(/<Deleted><Key>([^<]*)<\/Key><\/Deleted>/g)].map((m) => m[1]!);
+    const slow = [...x.matchAll(/<Error><Key>([^<]*)<\/Key><Code>SlowDown<\/Code>/g)].map((m) => m[1]!);
+    // The first block rides the call's own token; the next needs one more at 1/s, past a 600 ms deadline.
+    expect([deleted.length, slow.length], x).toEqual([10, 20]);
+    const left = [...(await (await call(s3, 'GET', `/${b}?list-type=2&prefix=k/`)).text()).matchAll(/<Key>([^<]*)<\/Key>/g)].map((m) => m[1]!);
+    expect(left).toEqual(slow.sort());
+  } finally {
+    __setDeletePaceDeadlineForTests(300_000);
+  }
+}, 60_000);
+
+dbTest('a CopyObject from another volume holds one of the org\'s server-side copy slots: copies, gives it back, and is SlowDown when all are taken', async () => {
+  if (!hasGo) return;
+  const { org, s3 } = await orgWithKey();
+  const a = `s3cpa-${process.pid}`, b = `s3cpb-${process.pid}`;
+  for (const v of [a, b]) expect((await call(s3, 'PUT', `/${v}`)).status).toBe(200);
+  expect((await call(s3, 'PUT', `/${a}/src.txt`, { body: 'cross volume bytes' })).status).toBe(200);
+  const copy = () => call(s3, 'PUT', `/${b}/dst.txt`, { headers: { 'x-amz-copy-source': `/${a}/src.txt` } });
+  const ok = await copy();
+  expect(ok.status, await ok.clone().text()).toBe(200);
+  expect(await (await call(s3, 'GET', `/${b}/dst.txt`)).text()).toBe('cross volume bytes');
+  // Before: a cross-volume copy took no slot, so any number ran server-side at once.
+  const { takePartSlot } = await import('./volumeS3');
+  const held: Array<() => void> = [];
+  try {
+    for (let i = 0; i < 16; i++) held.push(takePartSlot(org, 'copy'));
+    const refused = await copy();
+    expect([refused.status, await code(refused)]).toEqual([503, 'SlowDown']);
+  } finally { for (const r of held) r(); }
+  // The successful copy gave its slot back: with the 16 released, one more runs.
+  expect((await copy()).status).toBe(200);
+}, 60_000);
+
+dbTest('UploadPartCopy draws an org write (a server-side copy); a body part stays exempt', async () => {
+  if (!hasGo) return;
+  const { s3 } = await orgWithKey();
+  const b = `s3upc-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  expect((await call(s3, 'PUT', `/${b}/src.bin`, { body: 'source bytes' })).status).toBe(200);
+  // The budget's one token goes to a PUT; the copy right after finds none.
+  // (The upload id names no upload: a charged call is refused before it is looked up.)
+  const [put, copy, part] = await withMutationBudget(1, 1, async () => [
+    await call(s3, 'PUT', `/${b}/other.bin`, { body: 'x' }),
+    await call(s3, 'PUT', `/${b}/dst.bin?partNumber=1&uploadId=nosuch`, { headers: { 'x-amz-copy-source': `/${b}/src.bin` } }),
+    await call(s3, 'PUT', `/${b}/dst.bin?partNumber=1&uploadId=nosuch`, { body: 'part bytes' }),
+  ]);
+  expect(put.status).toBe(200);
+  expect([copy.status, await code(copy)]).toEqual([503, 'SlowDown']);
+  expect([part.status, await code(part)]).toEqual([404, 'NoSuchUpload']);
+}, 60_000);
+
+dbTest('DeleteBucket reads a bounded number of folders: one it cannot prove empty is BucketNotEmpty', async () => {
+  if (!hasGo) return;
+  const { s3 } = await orgWithKey();
+  const b = `s3wide-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  // 1,001 empty folders: one listing of the root, then one listing each.
+  await withMutationBudget(0, 0, async () => {
+    for (let i = 0; i < 1001; i++) expect((await call(s3, 'PUT', `/${b}/d${String(i).padStart(4, '0')}/`, { body: '' })).status).toBe(200);
+  });
+  // Before: the emptiness walk listed every folder (no bound however many) and deleted the volume.
+  const r = await call(s3, 'DELETE', `/${b}`);
+  expect([r.status, await code(r)]).toEqual([409, 'BucketNotEmpty']);
+  // A listing of it pages at the same bound, every page empty, and ends.
+  let token: string | undefined;
+  let pages = 0;
+  for (;;) {
+    pages++;
+    const x = await (await call(s3, 'GET', `/${b}?list-type=2${token ? `&continuation-token=${encodeURIComponent(token)}` : ''}`)).text();
+    expect(x).not.toContain('<Contents>');
+    token = /<NextContinuationToken>([^<]*)</.exec(x)?.[1];
+    if (!token) { expect(x).toContain('<IsTruncated>false</IsTruncated>'); break; }
+    expect(x).toContain('<IsTruncated>true</IsTruncated>');
+    expect(pages).toBeLessThan(5);
+  }
+  expect(pages).toBe(2);
+}, 120_000);
+
+dbTest('a character reference no code point has is MalformedXML, not a 500', async () => {
+  if (!hasGo) return;
+  const { s3 } = await orgWithKey();
+  const b = `s3xml-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  // Before: String.fromCodePoint threw a RangeError (500 InternalError) past U+10FFFF,
+  // and a lone surrogate became a key no path spells back.
+  for (const ref of ['&#x110000;', '&#1114112;', '&#99999999999999999999;', '&#xD800;', '&#57343;']) {
+    const r = await call(s3, 'POST', `/${b}?delete`, { body: `<Delete><Object><Key>k${ref}</Key></Object></Delete>` });
+    expect([r.status, await code(r)], ref).toEqual([400, 'MalformedXML']);
+  }
+  const ok = await call(s3, 'POST', `/${b}?delete`, { body: '<Delete><Object><Key>k&#x10FFFF;&#233;&amp;</Key></Object></Delete>' });
+  expect(await ok.text()).toContain('<Deleted><Key>k\u{10FFFF}é&amp;</Key></Deleted>');
+}, 60_000);
+
+dbTest('a key never writes a control character into the log', async () => {
+  if (!hasGo) return;
+  const { s3 } = await orgWithKey();
+  const b = `s3log-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  const lines: string[] = [];
+  const warn = console.warn;
+  console.warn = (...a: unknown[]) => { lines.push(a.map(String).join(' ')); };
+  try {
+    // Staging is a placeholder store here: opening the upload fails, and the failure is logged with the key.
+    const r = await call(s3, 'POST', `/${b}/x%0A%5Bvolume-s3%5D%20forged%0D%1B%5B2J?uploads`);
+    expect(r.status).toBe(500);
+  } finally { console.warn = warn; }
+  const logged = lines.filter((l) => l.includes('[volume-s3]'));
+  expect(logged.length).toBeGreaterThan(0);
+  // Before: the decoded key went in raw, so one request wrote a second, forged log line.
+  for (const l of logged) expect(l).not.toMatch(/[\x00-\x1f\x7f]/);
+  expect(logged.join('\n')).toContain('x\\n[volume-s3] forged\\r\\x1b[2J');
+}, 60_000);
