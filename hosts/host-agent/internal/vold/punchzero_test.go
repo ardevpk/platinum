@@ -244,4 +244,3 @@ func TestTrimFreshForkDirty(t *testing.T) {
 		t.Fatalf("trimming free space dirtied %d blocks", len(dirtyOf(m)))
 	}
 }
-

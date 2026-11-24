@@ -36,7 +36,7 @@ beforeAll(async () => {
   reader = await makeHost(pg, { state: 'ready' });
   plain = await makeHost(pg, { state: 'ready' });
   for (const h of [reader, plain]) {
-    await pg`UPDATE hosts SET vol_v = 12, vol_config_fingerprint = ${fp}, internal_ip = '127.0.0.1', proxy_reachable = true,
+    await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) - 'volChunkV', vol_v = 12, vol_config_fingerprint = ${fp}, internal_ip = '127.0.0.1', proxy_reachable = true,
                last_heartbeat = now() WHERE id = ${h}`;
   }
   await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 3}'::jsonb WHERE id = ${reader}`;

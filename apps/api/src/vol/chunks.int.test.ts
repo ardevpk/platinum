@@ -31,7 +31,7 @@ beforeAll(async () => {
   hostA = await makeHost(pg, { state: 'ready', unarchiveRefsV: 1 });
   hostB = await makeHost(pg, { state: 'ready', unarchiveRefsV: 1 });
   for (const h of [hostA, hostB]) {
-    await pg`UPDATE hosts SET vol_v = 9, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1', proxy_reachable = true WHERE id = ${h}`;
+    await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) - 'volChunkV', vol_v = 9, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1', proxy_reachable = true WHERE id = ${h}`;
   }
   await pg`UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 2}'::jsonb WHERE id = ${hostA}`;
 });
@@ -263,7 +263,7 @@ dbTest('pending claims past their end of life are reaped; stored rows stay', asy
   expect(rows.map((r: any) => r.sha)).toEqual([kept]);
 });
 
-dbTest('only a host that commits a format 2 volume may use its catalog', async () => {
+dbTest('only a host that commits a format 2 volume may use its catalog; a retired format 1 row is refused', async () => {
   const { hostClaimChunks, hostChunksStored } = await import('./hostApi');
   const v2 = await volume(2, hostA);
   const v1 = await volume(1, hostA);
