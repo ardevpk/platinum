@@ -198,7 +198,7 @@ const TIER_NUMERIC_FIELDS = new Set([
 // appsEnabled() reads `apps !== false` (config.ts, and the flags.apps_enabled
 // description). A validator that only understood numbers would reject the
 // documented dark-launch value {"apps": false}.
-const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volPrewarm', 'volChunked', 'templatePublishPrewarm', 'volAsyncIndex', 'volRpo', 'volOneSyncMode', 'scratchDisk', 'ptxp']);
+const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volPrewarm', 'templatePublishPrewarm', 'volAsyncIndex', 'volRpo', 'volOneSyncMode', 'scratchDisk', 'ptxp']);
 
 // Per-org decisions that are a boolean and nothing else, and only mean anything
 // on one org (never in a tier bundle). residentialProxy grants or refuses the
@@ -234,7 +234,7 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'auditMaxRows', 'auditMaxAgeDays', 'maxTemplateSizeMb',
   // Live runner VMs one org may have at once (orgMaxRunners).
   'maxRunners',
-  'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volPrewarm', 'volChunked', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB',
+  'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volPrewarm', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB',
   'templatePublishPrewarm',
   // ptxp-v2 P1: the index off the save path, and the enforced work RPO.
   'volAsyncIndex', 'volRpo',

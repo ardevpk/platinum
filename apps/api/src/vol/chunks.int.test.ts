@@ -295,11 +295,8 @@ dbTest('only a host that commits a format 2 volume may use its catalog', async (
   expect((await hostClaimChunks(hostB, body(v2))).status).toBe(403);
 });
 
-dbTest('a format 2 volume needs a reader host', async () => {
-  const { volumeFormat } = await import('./service');
+dbTest('a volume needs a reader host', async () => {
   const { pickGatewayHost } = await import('./gateway');
-  expect(volumeFormat({ volFormat: null })).toBe(1);
-  expect(volumeFormat({ volFormat: 2 })).toBe(2);
   // Only hostA reads chunked blocks (volChunkV 2): a format 2 gateway is never hostB.
   for (let i = 0; i < 12; i++) {
     const gw = await pickGatewayHost(FP, null, undefined, 1);

@@ -305,19 +305,26 @@ export function newVolumeSyncMode(orgId: string, asked?: SyncMode): SyncMode {
   return oneSyncMode(orgId) ? SYNC_MODE : (asked ?? 'drive');
 }
 
-/** Volume format 1 stores each block whole; format 2 as a recipe of chunks (vol/chunks.ts). */
+/**
+ * Format 2, the one block volume format: each block is a recipe of chunks
+ * (vol/chunks.ts), or stored whole where a gateway or a merge wrote it. Format
+ * 1 (every block whole, a NULL vol_format) is retired.
+ */
 export const VOL_FORMAT_CHUNKED = 2;
-/** A volume's storage format (a NULL vol_format predates the column: 1). */
-export function volumeFormat(v: { volFormat?: number | null }): number {
-  return Number(v.volFormat ?? 1) >= VOL_FORMAT_CHUNKED ? VOL_FORMAT_CHUNKED : 1;
-}
 
 /**
- * The format of every new volume: a data volume, a temporary one, a root disk
- * and a fork, whatever its source's format. Format 1 is still read and
- * written where it exists (vol/convert.ts turns a format 1 volume into format
- * 2), but no volume is made in it any more.
+ * Refuses a block volume whose row is not format 2. No such volume is live
+ * (the format 1 converter is gone); one that turns up is refused loudly at
+ * mount instead of being sent a format 2 policy. A shared volume has no
+ * block format.
  */
+export function assertFormat2(v: { id: string; volFormat?: number | null; fsType?: string | null }): void {
+  if (v.fsType === 'sharedfs' || Number(v.volFormat) === VOL_FORMAT_CHUNKED) return;
+  console.error(`[vol] ${v.id}: block volume in retired format ${v.volFormat ?? 'NULL (1)'}; refused`);
+  throw new VolConflict(409, 'volume_format_retired', `volume ${v.id} is stored in retired format ${v.volFormat ?? 1} and can not be mounted`, { volume: v.id, format: v.volFormat ?? 1 });
+}
+
+/** The format of every new volume: a data volume, a temporary one, a root disk and a fork. */
 export const NEW_VOLUME_FORMAT = VOL_FORMAT_CHUNKED;
 
 /** Refuses to make a volume in a retired format (anything but NEW_VOLUME_FORMAT). */
