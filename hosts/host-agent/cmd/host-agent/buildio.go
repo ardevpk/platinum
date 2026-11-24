@@ -41,6 +41,7 @@ package main
 // nowhere to land. See the report; do not rely on ionice alone while single-homed.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -820,6 +821,57 @@ func (g *heavyGate) acquireWithin(background bool, maxWait time.Duration) bool {
 		g.mu.Unlock()
 		<-ch
 		return true
+	}
+}
+
+// acquireContext retains the same FIFO reservation policy as acquireWithin,
+// but a snapshot fetch must not hold its command/lifecycle after its own
+// deadline while unrelated heavy operations still occupy the gate.
+func (g *heavyGate) acquireContext(ctx context.Context, background bool) error {
+	g.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		g.mu.Unlock()
+		return err
+	}
+	q := &g.fgQ
+	if background {
+		q = &g.bgQ
+	}
+	if len(*q) == 0 && g.free(background) {
+		g.take(background)
+		g.mu.Unlock()
+		return nil
+	}
+	ch := make(chan struct{})
+	*q = append(*q, ch)
+	g.mu.Unlock()
+	select {
+	case <-ch:
+		// Cancellation racing a handoff must not strand the counted slot.
+		if err := ctx.Err(); err != nil {
+			g.release(background)
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		g.mu.Lock()
+		for i, w := range *q {
+			if w == ch {
+				*q = append((*q)[:i], (*q)[i+1:]...)
+				g.handOff()
+				g.mu.Unlock()
+				return ctx.Err()
+			}
+		}
+		// handOff removed it and reserved capacity for us while cancellation
+		// fired. Return that reservation under the same lock exactly once.
+		g.inUse--
+		if background {
+			g.bgInUse--
+		}
+		g.handOff()
+		g.mu.Unlock()
+		return ctx.Err()
 	}
 }
 

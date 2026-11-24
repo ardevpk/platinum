@@ -537,7 +537,9 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 	// releases its lifecycle observation before taking this gate and releases the
 	// gate before publication re-enters lifecycle, establishing lifecycle ->
 	// heavy as the only nested order and keeping local fast paths off the gate.
-	heavyOpsGate.acquire(background)
+	if err := heavyOpsGate.acquireContext(ctx, background); err != nil {
+		return fmt.Errorf("snapshot heavy admission: %w", err)
+	}
 	heavyHeld := true
 	// Only a paused authoritative start lends its full-warm reader across
 	// publication. Failure must join before rollback or candidate cleanup.
