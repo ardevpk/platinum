@@ -15,6 +15,9 @@
 //   GET  /runners/incidents/:id                 one incident with its updates
 //   PATCH /runners/incidents/:id {body?, status?, title?, impact?, components?}  post an update (resolve with status)
 //   POST /runners/maintenance/:task             run one background task now (runners/maintenance.ts)
+//   GET  /runners/cache-storage.json[?org=]     the shared runner cache: every org, or one (runners/sharedcache)
+//   PUT  /runners/cache-storage/:orgId/policy {retentionDays}   an org's cache retention
+//   DELETE /runners/cache-storage/:orgId/policy                back to the cache's default
 
 import { Hono } from 'hono';
 import { z } from 'zod';
@@ -26,13 +29,15 @@ import { RESOLUTIONS, adminAbuse, reviewAbuseFlag } from '../runners/abuse';
 import { AdminRunnerError, adminRunnersLive, adminRunnersOrgs, resyncRunnerJob, stopRunnerVm } from '../runners/admin';
 import { allIncidents, getIncident, InvalidInput, openIncident, updateIncident } from '../runners/ops/incidents';
 import { opsOverview } from '../runners/ops/status';
-import { isTask, runOnce } from '../runners/maintenance';
+import { isTask, runOnce, TASKS } from '../runners/maintenance';
+import { cacheOverview, cacheState, clearCachePolicy, InvalidRetention, setCachePolicy } from '../runners/sharedcache/policy';
 
 /** orgs.json is a polled aggregate over every org's jobs: one read per range per half minute. */
 const ORGS_TTL_MS = 30_000;
 
 const StopBody = z.object({ reason: z.string().trim().min(1).max(300) }).strict();
 const ReviewBody = z.object({ resolution: z.enum(RESOLUTIONS) }).strict();
+const PolicyBody = z.object({ retentionDays: z.number().int() }).strict();
 
 const notAdmin = (c: any) => c.get('auth')?.role !== 'admin';
 const jsonObject = async (c: any): Promise<Record<string, unknown>> => {
@@ -175,9 +180,40 @@ export const adminRunnersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const task = c.req.param('task');
     if (!isTask(task)) {
       await audit(c, 'admin.runner.maintenance', { resourceType: 'runner_task', resourceId: task, status: 'error', metadata: { error: 'unknown task' }, sync: true });
-      return c.json({ error: `unknown task: one of stale-runs, repo-id-fill, repo-id-backfill, reconcile, retention, mining-pools`, code: 'bad_request' }, 400);
+      return c.json({ error: `unknown task: one of ${Object.keys(TASKS).join(', ')}`, code: 'bad_request' }, 400);
     }
     const out = await runOnce(task);
     await audit(c, 'admin.runner.maintenance', { resourceType: 'runner_task', resourceId: task, status: 'ok', metadata: { result: out as Record<string, unknown> }, sync: true });
     return c.json({ task, result: out });
+  })
+
+  .get('/runners/cache-storage.json', async (c) => {
+    if (notAdmin(c)) return denied(c);
+    c.header('Cache-Control', 'no-store');
+    const org = c.req.query('org');
+    return c.json(org ? await cacheState(org) : await cacheOverview());
+  })
+
+  .put('/runners/cache-storage/:orgId/policy', async (c) => {
+    if (notAdmin(c)) return denied(c);
+    const orgId = c.req.param('orgId');
+    const parsed = PolicyBody.safeParse(await c.req.json().catch(() => ({})));
+    try {
+      if (!parsed.success) throw new InvalidRetention('retentionDays is a whole number of days');
+      const p = await setCachePolicy(orgId, { retentionDays: parsed.data.retentionDays });
+      await audit(c, 'admin.runner.cache.policy', { orgId, resourceType: 'runner_cache_policy', resourceId: orgId, status: 'ok', metadata: { retention_days: p.retentionDays }, sync: true });
+      return c.json(p);
+    } catch (e) {
+      if (!(e instanceof InvalidRetention)) throw e;
+      await audit(c, 'admin.runner.cache.policy', { orgId, resourceType: 'runner_cache_policy', resourceId: orgId, status: 'error', metadata: { error: e.message }, sync: true });
+      return c.json({ error: e.message, code: 'bad_request' }, 400);
+    }
+  })
+
+  .delete('/runners/cache-storage/:orgId/policy', async (c) => {
+    if (notAdmin(c)) return denied(c);
+    const orgId = c.req.param('orgId');
+    await clearCachePolicy(orgId);
+    await audit(c, 'admin.runner.cache.policy', { orgId, resourceType: 'runner_cache_policy', resourceId: orgId, status: 'ok', metadata: { retention_days: null }, sync: true });
+    return c.json({ ok: true });
   });
