@@ -193,7 +193,7 @@ Exact request and response schemas are in the [API reference](/docs/api).
 
 ## Browse from the dashboard
 
-The sandbox detail view in the [dashboard](https://platinum.dev/dashboard#sandboxes) has a **Files** tab — browse, upload, download.
+The sandbox detail view in the [dashboard](https://www.platinum.dev/dashboard#sandboxes) has a **Files** tab — browse, upload, download.
 
 ## See also
 

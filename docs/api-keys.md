@@ -45,7 +45,7 @@ curl -H "Authorization: Bearer $PT_TOKEN" $PT_API_URL/v1/me
 
 ## Create a key
 
-You can also mint from the dashboard → [API keys](https://platinum.dev/dashboard#apikeys).
+You can also mint from the dashboard → [API keys](https://www.platinum.dev/dashboard#apikeys).
 
 **The token appears once, at mint.** It never appears again — not in the dashboard, not in the key list. Store it immediately.
 

@@ -4,7 +4,7 @@ title: Billing
 description: Prepaid credits, published rates, per-second metering, auto top-up, and spend limits for orgs and members.
 ---
 
-Platinum billing is prepaid. You buy credits, and metered usage draws down the org balance. Manage billing in the [dashboard](https://platinum.dev/dashboard#billing) or with the [`/v1/billing/*` endpoints](/docs/api).
+Platinum billing is prepaid. You buy credits, and metered usage draws down the org balance. Manage billing in the [dashboard](https://www.platinum.dev/dashboard#billing) or with the [`/v1/billing/*` endpoints](/docs/api).
 
 ## What is billed
 
@@ -109,7 +109,7 @@ Only owners and admins can buy credits. The API lets any member read the balance
 
 To add credits:
 
-1. Open [dashboard → Billing](https://platinum.dev/dashboard#billing).
+1. Open [dashboard → Billing](https://www.platinum.dev/dashboard#billing).
 2. Pick a credit pack of $10, $50, or $200, or enter a custom amount from $5 to $1,000.
 3. Complete the Stripe-hosted checkout.
 
@@ -152,7 +152,7 @@ Send `{"enabled": false}` to turn auto top-up off.
 
 ## Sandbox limits
 
-Limits cap the size of one sandbox and the total an org runs at once. They rise automatically as the org verifies and pays. Larger shapes and pools are available by arrangement: [contact us](https://platinum.dev/contact).
+Limits cap the size of one sandbox and the total an org runs at once. They rise automatically as the org verifies and pays. Larger shapes and pools are available by arrangement: [contact us](https://www.platinum.dev/contact).
 
 | Tier | Reached by | Per sandbox | Org total, running at once | Templates |
 |---|---|---|---|---|

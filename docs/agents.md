@@ -102,8 +102,8 @@ cp <repo>/skills/platinum/SKILL.md .claude/skills/platinum/
 
 | URL | Contents |
 |---|---|
-| `https://platinum.dev/llms.txt` | Docs index — every page with URL and one-line description |
-| `https://platinum.dev/llms-full.txt` | Full docs corpus in one file |
+| `https://www.platinum.dev/llms.txt` | Docs index — every page with URL and one-line description |
+| `https://www.platinum.dev/llms-full.txt` | Full docs corpus in one file |
 | `https://api.platinum.dev/openapi.json` | OpenAPI 3.1 spec — every path, body, and auth scheme. Browsable as the [API reference](/docs/api) |
 
 ## Automated HTTP clients

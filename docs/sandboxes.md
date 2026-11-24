@@ -4,7 +4,7 @@ title: Sandboxes
 description: "Create, list, rename, stop, start, resize, archive, and delete sandboxes. Stop keeps memory and running processes; a stopped sandbox bills only its disk."
 ---
 
-A sandbox is one isolated microVM, created from a [template](templates.md). Use sandboxes to run untrusted code, agents, or full dev workloads. Manage them in the [dashboard](https://platinum.dev/dashboard#sandboxes) or via the API ([reference](/docs/api)).
+A sandbox is one isolated microVM, created from a [template](templates.md). Use sandboxes to run untrusted code, agents, or full dev workloads. Manage them in the [dashboard](https://www.platinum.dev/dashboard#sandboxes) or via the API ([reference](/docs/api)).
 
 Sandboxes are persistent by default. `stop` keeps the disk and the spec, and `start` brings the sandbox back. A sandbox is removed only when you delete it, or automatically for `ephemeral` sandboxes. See [Lifecycle](#lifecycle).
 

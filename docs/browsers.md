@@ -6,7 +6,7 @@ description: Headless Chromium you drive with Playwright over a CDP URL, with a 
 
 A browser is a headless Chromium that runs in its own isolated [sandbox](sandboxes.md) and keeps its profile on disk. You connect with Playwright, or any Chrome DevTools Protocol (CDP) client, through a private URL. Use browsers to give agents and scripts a real browser that stays signed in between runs.
 
-Manage browsers with the calls below or in the **Browsers** tab of the [dashboard](https://platinum.dev/dashboard#browsers). If every `/v1/browsers` call returns `404 not_found`, Browsers are not enabled for your organization or deployment.
+Manage browsers with the calls below or in the **Browsers** tab of the [dashboard](https://www.platinum.dev/dashboard#browsers). If every `/v1/browsers` call returns `404 not_found`, Browsers are not enabled for your organization or deployment.
 
 ## Quickstart
 

@@ -4,7 +4,7 @@ title: Webhooks
 description: Signed HTTP events for sandbox, template, and billing changes.
 ---
 
-Webhooks push org events to your endpoint as signed HTTP `POST` requests. Use them to react to [sandbox](sandboxes.md) lifecycle, [template](templates.md) builds, and [billing](billing.md) alerts without polling. Manage webhooks in the [dashboard](https://platinum.dev/dashboard#webhooks) or with the API.
+Webhooks push org events to your endpoint as signed HTTP `POST` requests. Use them to react to [sandbox](sandboxes.md) lifecycle, [template](templates.md) builds, and [billing](billing.md) alerts without polling. Manage webhooks in the [dashboard](https://www.platinum.dev/dashboard#webhooks) or with the API.
 
 ## Configure a webhook
 

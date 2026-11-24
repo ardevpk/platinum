@@ -6,7 +6,7 @@ description: Reusable images with packages, files, and default resources baked i
 
 A template is a reusable image with your packages, files, and default CPU/RAM/disk baked in. Every sandbox boots from a template; the create call defaults to **`pt-base`**, a minimal template. Sandboxes boot fresh copies — the template itself never changes.
 
-Builds run in the background: `building` → `ready` or `failed`. You can also manage templates in the [dashboard](https://platinum.dev/dashboard#templates).
+Builds run in the background: `building` → `ready` or `failed`. You can also manage templates in the [dashboard](https://www.platinum.dev/dashboard#templates).
 
 While a build is `building`, `buildPhase` says where it is. `queued` means it waits for a free build slot: each build host runs a fixed number of builds at once, and Platinum starts a queued build on the first host in its region that frees a slot. Once it starts, `buildPhase` follows the build's progress.
 

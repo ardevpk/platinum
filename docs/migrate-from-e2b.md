@@ -28,7 +28,7 @@ npm install -g @platinum-dev/cli
 
 ## Authenticate
 
-E2B reads `E2B_API_KEY`. Platinum reads `PT_TOKEN`. Create a key in the [dashboard](https://platinum.dev/dashboard#apikeys) or with `pt login`. See [API keys](api-keys.md).
+E2B reads `E2B_API_KEY`. Platinum reads `PT_TOKEN`. Create a key in the [dashboard](https://www.platinum.dev/dashboard#apikeys) or with `pt login`. See [API keys](api-keys.md).
 
 ```bash
 export PT_TOKEN=pt_live_…

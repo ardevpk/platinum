@@ -5,7 +5,7 @@
   },
   "version": "0.8.2",
   "description": "pt — the command-line client for the Platinum sandbox platform.",
-  "homepage": "https://platinum.dev/docs/cli",
+  "homepage": "https://www.platinum.dev/docs/cli",
   "license": "MIT",
   "type": "module",
   "bin": {
