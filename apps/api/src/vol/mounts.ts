@@ -1582,11 +1582,6 @@ export async function volumeAffinityHosts(prepared: Array<{ vol: { id: string; f
   return { preferHostIds: row?.hostId ? [row.hostId] : [] };
 }
 
-/** The first preferred host of volumeAffinityHosts, or null. */
-export async function volumeAffinityHost(prepared: Array<{ vol: { id: string } }>): Promise<string | null> {
-  return (await volumeAffinityHosts(prepared)).preferHostIds[0] ?? null;
-}
-
 /** The same requirement for an existing sandbox, from its live mount rows. */
 export async function sandboxMountPlacement(sandboxId: string, ex: Tx = db): Promise<VolNeeds> {
   const rows = await ex.select({ fp: volumes.storageConfigFingerprint,

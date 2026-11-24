@@ -430,7 +430,7 @@ export async function createSharedfsVolume(orgId: string, name: string, temporar
       await assertCountQuota(tx, orgId);
       const now = new Date();
       const [v] = await tx.insert(volumes).values({
-        id, orgId, name, type: 'vol', driver: 'vold', kind: 'volume', fsType: 'sharedfs', state: 'available',
+        id, orgId, name, type: 'vol', driver: 'vold', kind: 'volume', fsType: 'sharedfs', state: 'available', volFormat: null,
         sizeGb: sizeGiB, maxBytes: sizeGiB * GIB, backingType: 'local_nvme', mountPath: null, syncMode: SYNC_MODE,
         region: PT_REGION || null, temporary, tempHeartbeatAt: temporary ? now : null,
         createdBy: author.userId ?? null, updatedAt: now, createMs: Date.now() - t0,
@@ -945,11 +945,6 @@ export async function deleteTag(vol: VolumeRecord, name: string): Promise<boolea
 export async function listTags(vol: VolumeRecord) {
   const rows = await db.select().from(volumeTags).where(eq(volumeTags.volumeId, vol.id)).orderBy(volumeTags.name);
   return rows.map(serializeTag);
-}
-
-/** Enqueue a host command outside any transaction (enqueueHostCommand wakes the host itself). */
-export function enqueueNow(hostId: string, op: string, payload: unknown, sandboxId: string | null = null): Promise<string> {
-  return enqueueHostCommand({ hostId, sandboxId, op, payload } as any);
 }
 
 // ── what restore, fork and tag may point at ───────────────────────────────

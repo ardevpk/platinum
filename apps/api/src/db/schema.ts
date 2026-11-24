@@ -1374,7 +1374,9 @@ export const volumes = pgTable('volumes', {
   // insert. The public status page's volume create and fork medians read it
   // (status.ts). NULL: made before the column, or by another path.
   createMs: integer('create_ms'),
-  volFormat: integer('vol_format'),
+  // A block volume's storage format: 2, the one format (vol/service.ts
+  // assertFormat2). NULL on a shared volume, which has no block format.
+  volFormat: integer('vol_format').default(2),
   // How mounts stay in step: 'drive' syncs both ways on its own and keeps
   // both versions of a file two writers changed; 'git' is explicit commit and
   // pull with per-file last-writer-wins. Rows from before the column are git.

@@ -1394,6 +1394,13 @@
       "when": 1795559698677,
       "tag": "0207_drop_retired_volume_config",
       "breakpoints": true
+    },
+    {
+      "idx": 208,
+      "version": "7",
+      "when": 1795560561698,
+      "tag": "0208_vol_format_default",
+      "breakpoints": true
     }
   ]
 }

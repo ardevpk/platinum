@@ -997,9 +997,7 @@ type PendingBill = { id: string; bytes: number; sweptAt: string; fails?: number;
  * read never finished were retried every 10 minutes, each a 30 s statement on the request pool, about 9 of
  * every 10 minutes, and user reads from those two orgs waited 3-11 s behind them.
  */
-let pendingBillBackoffMs = [0, 60 * 60_000, 6 * 60 * 60_000];
-/** Tests only. */
-export function setPendingBillBackoffForTests(ms: number[] | null): void { pendingBillBackoffMs = ms ?? [0, 60 * 60_000, 6 * 60 * 60_000]; }
+const pendingBillBackoffMs = [0, 60 * 60_000, 6 * 60 * 60_000];
 
 function backedOff(b: PendingBill, now: number): PendingBill {
   const fails = (b.fails ?? 0) + 1;
