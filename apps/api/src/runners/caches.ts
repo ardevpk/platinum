@@ -47,6 +47,7 @@ export function runnerCaches(): RunnerCaches {
   return {
     git: { ...d.git, ...v.git }, actions: { ...d.actions, ...v.actions }, releases: { ...d.releases, ...v.releases },
     eslint: { ...d.eslint, ...v.eslint }, dockerMirror: v.dockerMirror ?? d.dockerMirror,
+    warm: { ...d.warm, ...v.warm },
   };
 }
 

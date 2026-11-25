@@ -2,11 +2,13 @@
 // (labels.ts IMAGES), as a from-spec build (POST /v1/templates/from-spec),
 // and the name that template has. The name hashes the whole spec, so any
 // change here, in versions.ts or in a file the image copies in is a new
-// template, and image.ts (which takes its names from here) waits for it to
-// be built. Pure apart from reading the files it copies in.
+// template, and image.ts keeps booting the promoted one until the new one is
+// built and checked. Pure apart from reading the files it copies in.
 //
-// Built by apps/api/scripts/runner-images.ts (by hand, or by the
-// runner-images workflow).
+// Built by the rebuild pipeline (pipeline.ts: refreshed tool versions, a
+// boot check, then promotion), which the runner-images workflow asks for, or
+// by hand with apps/api/scripts/runner-images.ts. `versions` (versions.ts
+// latestVersions) replaces the pins; without it the recipe is the pinned one.
 //
 // Close to GitHub's ubuntu-24.04 / ubuntu-22.04 images for what workflows
 // call WITHOUT a setup-* action: Docker (engine, buildx, compose; service
@@ -59,7 +61,7 @@ import { join } from 'node:path';
 import { IMAGES } from '../labels';
 import { bundle, BUNDLE_DST, unpackCmd, type BundleFile } from './bundle';
 import { cacheCaPem, CACHE_CA_PATH, mirrorConfig, needsInternalCa, runnerChoice, sha8 } from './options';
-import { archNames, NODE_SHA256, PYTHON_CACHE, TOOLCHAIN, TOOLS, type Arch } from './versions';
+import { archNames, NODE_SHA256, PINNED, PYTHON_CACHE, TOOLCHAIN, TOOLS, type Arch, type ToolVersions } from './versions';
 
 /** The script that runs one job: reads the JIT config on stdin (run-job.sh). */
 export const RUN_JOB = '/opt/ci/run-job.sh';
@@ -104,7 +106,7 @@ const GCLOUD_KEY_FPR = '35BAA0B33E9EB396F59CA838C0BA5CE6DC6315A3'; // gitleaks:a
 const GIT_PPA_KEY_FPR = 'F911AB184317630C59970973E363C90F8F1B6217'; // gitleaks:allow (a public key's fingerprint)
 const GIT_PPA_URL = 'https://ppa.launchpadcontent.net/git-core/ppa/ubuntu';
 /** The oldest git an image may ship: partial clones that set GIT_NO_LAZY_FETCH need 2.45 (the archive has 2.43 / 2.34). */
-const GIT_MIN: [number, number] = [2, 45];
+export const GIT_MIN: [number, number] = [2, 45];
 /** pip into the system Python on 24.04 despite PEP 668, as on GitHub's image. */
 const PIP_CONF = '[global]\nbreak-system-packages = true\n';
 /**
@@ -145,6 +147,8 @@ export type RunnerSpec = {
 
 export type Recipe = {
   image: string; arch: Arch; release: string; name: string; spec: RunnerSpec;
+  /** The Actions runner version it installs. */
+  runner: string;
   /** The files the image bundle unpacks (bundle.ts), in order. */
   files: BundleFile[];
 };
@@ -154,6 +158,8 @@ export type RecipeOptions = {
   env?: Record<string, string | undefined>;
   /** A rebuild stamp (e.g. 2026.11.23): part of the recipe, so an unchanged one still gets a fresh apt layer. */
   stamp?: string;
+  /** Refreshed tool versions (versions.ts latestVersions, the rebuild pipeline); none: the pins. */
+  versions?: ToolVersions;
 };
 
 const file = (f: string) => readFileSync(join(import.meta.dir, f));
@@ -169,14 +175,23 @@ export function recipe(image: string, o: RecipeOptions = {}): Recipe {
   const arch = img.arch;
   const a = archNames(arch);
   const env = o.env ?? {};
-  const RUNNER = runnerChoice(env, arch);
+  const versions = o.versions ?? PINNED;
+  // A refreshed runner brings its own per-arch hash from its release; the pin
+  // otherwise, and always when the build overrides the runner itself.
+  const pinnedRunner = runnerChoice(env, arch);
+  const fresh = versions.runner;
+  const RUNNER = fresh && fresh.flavor === pinnedRunner.flavor && fresh.version !== pinnedRunner.version && !env.PT_RUNNER_VERSION && !env.PT_RUNNER_URL
+    ? runnerChoice({ ...env, PT_RUNNER_VERSION: fresh.version, PT_RUNNER_SHA256: fresh.sha256[arch] ?? '' }, arch)
+    : pinnedRunner;
   const caPem = cacheCaPem(env);
   if (env.PT_DOCKER_MIRROR && !caPem && needsInternalCa(env.PT_DOCKER_MIRROR)) {
     throw new Error(`PT_DOCKER_MIRROR ${env.PT_DOCKER_MIRROR} needs the cache CA (PT_CACHE_CA or PT_CACHE_CA_FILE): without it every pull fails TLS`);
   }
   const mirror = env.PT_DOCKER_MIRROR ? mirrorConfig(env.PT_DOCKER_MIRROR, !!caPem) : null;
   const T = TOOLCHAIN;
-  const { node: NODE, bun: BUN, go: GO, gh: GH, supabase: SUPABASE, playwright: PLAYWRIGHT } = TOOLS;
+  const { node: NODE, bun: BUN, go: GO, gh: GH, supabase: SUPABASE, playwright: PLAYWRIGHT } = versions;
+  const NODE_CACHE = versions.nodeCache ?? T.nodeCache;
+  const GO_CACHE = versions.goCache ?? T.goCache;
   const steps: Step[] = [];
   const run = (...cmds: string[]) => steps.push({ op: 'run', cmd: cmds.join(' && ') });
   const copy = (body: Buffer | string, dst: string, mode = '0644') =>
@@ -219,7 +234,10 @@ export function recipe(image: string, o: RecipeOptions = {}): Recipe {
   // pnpm and yarn on PATH at the version a project's packageManager pins.
   const node = `node-v${NODE}-linux-${a.node}.tar.xz`;
   run(
-    `cd /tmp && curl -fsSL --retry 3 -o ${node} https://nodejs.org/dist/v${NODE}/${node} && echo '${NODE_SHA256[arch]}  ${node}' | sha256sum -c -`,
+    // The pinned Node by its pinned hash; a refreshed one against nodejs.org's SHASUMS256.txt.
+    NODE === TOOLS.node
+      ? `cd /tmp && curl -fsSL --retry 3 -o ${node} https://nodejs.org/dist/v${NODE}/${node} && echo '${NODE_SHA256[arch]}  ${node}' | sha256sum -c -`
+      : fetchChecked(`https://nodejs.org/dist/v${NODE}/${node}`, `https://nodejs.org/dist/v${NODE}/SHASUMS256.txt`, node),
     `tar xJf ${node} -C /usr/local --strip-components=1`,
     `mkdir -p /opt/hostedtoolcache/node/${NODE}/${a.node}`,
     `tar xJf ${node} -C /opt/hostedtoolcache/node/${NODE}/${a.node} --strip-components=1`,
@@ -302,7 +320,7 @@ export function recipe(image: string, o: RecipeOptions = {}): Recipe {
       `touch ${d}.complete`,
     );
   }
-  for (const v of T.nodeCache.filter((v) => v !== NODE)) {
+  for (const v of NODE_CACHE.filter((v) => v !== NODE)) {
     const nf = `node-v${v}-linux-${a.node}.tar.xz`;
     run(
       fetchChecked(`https://nodejs.org/dist/v${v}/${nf}`, `https://nodejs.org/dist/v${v}/SHASUMS256.txt`, nf),
@@ -311,7 +329,7 @@ export function recipe(image: string, o: RecipeOptions = {}): Recipe {
     );
   }
   run(`mkdir -p /opt/hostedtoolcache/go/${GO} && ln -sfn /usr/local/go /opt/hostedtoolcache/go/${GO}/${a.node} && touch /opt/hostedtoolcache/go/${GO}/${a.node}.complete`);
-  for (const v of T.goCache.filter((v) => v !== GO)) {
+  for (const v of GO_CACHE.filter((v) => v !== GO)) {
     const gf = `go${v}.linux-${a.go}.tar.gz`;
     const d = `/opt/hostedtoolcache/go/${v}/${a.node}`;
     run(
@@ -512,8 +530,9 @@ export function recipe(image: string, o: RecipeOptions = {}): Recipe {
     { path: BUILDX_SHIM, mode: '0755', body: file('docker-buildx-shim.sh') },
     // What is in the image, for the smoke check and for anyone debugging a job.
     { path: IMAGE_JSON, mode: '0644', body: JSON.stringify({
-      image, arch, release: rel.version, stamp: stamp ?? null, runner: RUNNER.version, runnerFlavor: RUNNER.flavor, ...TOOLS,
-      toolchain: { ...T, python: PYTHON_CACHE.map((p) => p.version), rust: 'stable' },
+      image, arch, release: rel.version, stamp: stamp ?? null, runner: RUNNER.version, runnerFlavor: RUNNER.flavor,
+      node: NODE, bun: BUN, go: GO, gh: GH, supabase: SUPABASE, playwright: PLAYWRIGHT,
+      toolchain: { ...T, nodeCache: NODE_CACHE, goCache: GO_CACHE, python: PYTHON_CACHE.map((p) => p.version), rust: 'stable' },
     }) + '\n' },
     ...(rel.version !== '22.04' ? [{ path: '/etc/pip.conf', mode: '0644', body: PIP_CONF }] : []),
   ];
@@ -559,7 +578,7 @@ export function recipe(image: string, o: RecipeOptions = {}): Recipe {
   const flavor = RUNNER.flavor === 'upstream' ? '' : `${RUNNER.flavor}-`;
   const name = `platinum-runner-${image}-${flavor}${RUNNER.version}-${NODE}-${hash}`;
   if (name.length > TEMPLATE_NAME_MAX) throw new Error(`template name ${name} is over ${TEMPLATE_NAME_MAX} chars`);
-  return { image, arch, release: rel.version, name, files, spec: { name, version: hash, global: true, ...base } };
+  return { image, arch, release: rel.version, name, runner: RUNNER.version, files, spec: { name, version: hash, global: true, ...base } };
 }
 
 /** Platinum refuses template names over 64 characters. */
