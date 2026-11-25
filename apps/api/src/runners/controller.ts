@@ -83,7 +83,7 @@ import { GitHubError } from '../github/client';
 import { runnerInstallations, runnerJobs, runnerRepos, runnerSpawnFailures, runnerVms, runnerWebhookDeliveries } from './schema';
 import { LABEL_PREFIX, parseLabel, unavailable, type Label } from './labels';
 import { deleteRunner, generateJitConfig, getInstallation, runnerByName, runnerScope, scopeKey, type JitConfig, type RunnerScope } from './github';
-import { RUN_JOB, RUNNER_NAME_KEY, WORK_FOLDER, jitStdin, readyRunnerTemplates, runJobProcess, runnerPool, sandboxSpec } from './image';
+import { RUN_JOB, RUNNER_NAME_KEY, WORK_FOLDER, jitStdin, readyRunnerTemplates, runJobProcess, runnerPool, sandboxSpec, warmTemplateFor } from './image';
 import {
   LIVE_STATES, MAX_SPAWNING, ORG_MAX_RUNNERS, QUEUE_LAG_MS, QUEUE_MAX_MS, RUNNING_TIMEOUT_MS, START_GRACE_MS, UNBOUND_STATES,
   cooldownMs, endState, isPendingId, pendingId, planSpawns, runnerExit, sourcesOf, surplusOf, verdict, type Demand, type VmState,
@@ -337,18 +337,21 @@ async function finishReap(vm: Vm, repos: Map<string, Repo>): Promise<boolean> {
 // ── spawning ───────────────────────────────────────────────────────────────
 
 /** Write the row, then start the spawn in the background. */
-async function startSpawn(orgId: string, repo: Repo, l: Label, templateId: string, decidedAt: Date): Promise<void> {
+async function startSpawn(orgId: string, repo: Repo, l: Label, tpl: SpawnTemplate, decidedAt: Date): Promise<void> {
   const runnerName = `${LABEL_PREFIX}-${randomBytes(8).toString('hex')}`;
   const why = woken.has(keyOf(orgId, repo.fullName, l.label)) ? 'webhook' : 'pass';
   const [vm] = await db.insert(runnerVms).values({
     sandboxId: pendingId(runnerName), orgId, repo: repo.fullName, repoId: repo.repoId, label: l.label, runnerName, state: 'creating',
     decidedAt, createRequestedAt: new Date(), spawnWhy: why,
   }).returning();
-  const p = spawn(vm!, l, templateId, repo).finally(() => spawning.delete(runnerName));
+  const p = spawn(vm!, l, tpl, repo).finally(() => spawning.delete(runnerName));
   spawning.set(runnerName, p);
 }
 
-async function spawn(row: Vm, l: Label, templateId: string, repo: Repo): Promise<void> {
+/** The template a spawn boots, and the disk it adds to the label's (a warm template's store and images). */
+type SpawnTemplate = { templateId: string; extraDiskGb: number };
+
+async function spawn(row: Vm, l: Label, tpl: SpawnTemplate, repo: Repo): Promise<void> {
   let vm = row;
   let step = 'create';
   let attempts = 1;
@@ -359,7 +362,7 @@ async function spawn(row: Vm, l: Label, templateId: string, repo: Repo): Promise
     // The repository's sticky disk, as this VM's own fork (null: none, or none now).
     lease = await leaseFor(vm.orgId, { fullName: vm.repo, repoId: vm.repoId ?? repo.repoId }, vm.runnerName, stickyVolumes);
     const create = (vols: Lease['volumes'] | null) =>
-      sbx(vm.orgId, 'POST', '/', sandboxSpec(templateId, l, vm.runnerName, vm.repo, runnerPool(vm.orgId), vols), CREATE_TIMEOUT_MS);
+      sbx(vm.orgId, 'POST', '/', sandboxSpec(tpl.templateId, l, vm.runnerName, vm.repo, runnerPool(vm.orgId), vols, tpl.extraDiskGb), CREATE_TIMEOUT_MS);
     let res = await create(lease?.volumes ?? null);
     if (lease && refusedTheDisk(res)) {
       // The job gets a runner whatever happens to its disk: once more, without it.
@@ -718,7 +721,12 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
   for (const p of plan) {
     const l = parseLabel(p.label)!;
     for (const repo of spawnRepos(p.pool, unbound.get(p.pool)?.length ?? 0, p.n)) {
-      await startSpawn(orgId, repos.get(repo)!, l, templatesReady.get(l.image)!, decidedAt);
+      const r = repos.get(repo)!;
+      // The repository's warm template when it has a ready one (images/warm.ts)
+      // and its bigger disk fits the org's limit, else the label's.
+      const warm = await warmTemplateFor(orgId, r.repoId, l.image).catch(() => null);
+      const fits = warm && l.size.diskGb + warm.extraDiskGb <= limits.maxDiskGb;
+      await startSpawn(orgId, r, l, fits && warm ? warm : { templateId: templatesReady.get(l.image)!, extraDiskGb: 0 }, decidedAt);
     }
   }
 }
