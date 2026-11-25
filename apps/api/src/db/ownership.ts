@@ -114,6 +114,9 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'runner_test_tokens', 'runner_test_uploads', 'runner_test_cases', 'runner_test_results', 'runner_test_settings',
   // the Runners service's incidents: with the runner tables they describe
   'runner_incidents', 'runner_incident_updates',
+  // the shared runner cache's entries, counters, retention and sweep leases:
+  // written by this region's cache nodes beside the runner VMs they serve
+  'runner_cache_entries', 'runner_cache_repo_stats', 'runner_cache_policies', 'runner_cache_sweeps',
   // which templates are resident in THIS region's bucket — written by this
   // region's replicator, read by this region's placement; nothing else needs it
   'template_regions',

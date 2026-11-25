@@ -9,6 +9,8 @@
 //   reconcile         linked installations re-read from GitHub (service.ts)        every 15 min
 //   retention         old test results and expired upload tokens (runners/tests)   hourly
 //   mining pools      the blocklist's hosts re-resolved (blocklist.ts)             hourly
+//   cache upload lag  orgs whose shared-cache uploads to S3 are behind, logged     every minute
+//                     once per episode (sharedcache/policy.ts)
 //
 // runOnce runs one task now (the operator's POST /internal/admin/runners/maintenance/:task).
 
@@ -21,6 +23,7 @@ import { reconcileInstallations } from './service';
 import { prune } from './tests/ingest';
 import { testsConfig } from './tests/settings';
 import { pruneTokens } from './tests/token';
+import { checkLag } from './sharedcache/policy';
 
 type Task = { everyMs: number; needsApp: boolean; run: (signal: AbortSignal) => Promise<unknown> };
 
@@ -31,6 +34,7 @@ export const TASKS = {
   'reconcile': { everyMs: 15 * 60_000, needsApp: true, run: () => reconcileInstallations() },
   'retention': { everyMs: 60 * 60_000, needsApp: false, run: async () => ({ ...(await prune(testsConfig().retentionDays)), tokens: await pruneTokens() }) },
   'mining-pools': { everyMs: 60 * 60_000, needsApp: false, run: async () => ({ addresses: await resolvePools() }) },
+  'cache-upload-lag': { everyMs: 60_000, needsApp: false, run: async () => ({ behind: await checkLag() }) },
 } satisfies Record<string, Task>;
 export type TaskName = keyof typeof TASKS;
 export const isTask = (s: string): s is TaskName => s in TASKS;

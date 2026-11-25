@@ -39,17 +39,26 @@
 // (TCP_SYSCTL, loopback-rcvbuf.py), and wait-warm-images for a warm
 // template's Docker images. The runner build honours a custom results URL
 // (options.ts), which run-job.sh points at the host's actions/cache service.
+// The caches beside it, each off until the controller turns it on for a VM:
+// the git warm cache (run-job.git.sh), the action archive and release caches
+// (run-job.actions.sh, with release-redirect.cjs and the Node wrapper built
+// from release-redirect-node.c) and the ESLint result cache
+// (run-job.eslint.sh, eslint-cache.cjs).
 //
 // Build-time overrides (scripts/runner-images.ts passes its environment; the
 // control plane names templates without any, so an override is a template of
 // its own name): PT_RUNNER_FLAVOR=upstream|falcondev, PT_RUNNER_VERSION /
-// _URL / _SHA256, and a rebuild stamp (--stamp: a fresh apt layer).
+// _URL / _SHA256, a rebuild stamp (--stamp: a fresh apt layer), and a Docker
+// Hub mirror: PT_DOCKER_MIRROR=https://<host> for dockerd and BuildKit, with
+// PT_CACHE_CA (the PEM) or PT_CACHE_CA_FILE when its certificate chains to an
+// internal CA. run-job.sh keeps that mirror only for a VM the controller
+// hands CI_DOCKER_MIRROR.
 
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { IMAGES } from '../labels';
 import { bundle, BUNDLE_DST, unpackCmd, type BundleFile } from './bundle';
-import { runnerChoice, sha8 } from './options';
+import { cacheCaPem, CACHE_CA_PATH, mirrorConfig, needsInternalCa, runnerChoice, sha8 } from './options';
 import { archNames, NODE_SHA256, PYTHON_CACHE, TOOLCHAIN, TOOLS, type Arch } from './versions';
 
 /** The script that runs one job: reads the JIT config on stdin (run-job.sh). */
@@ -63,6 +72,9 @@ export const WAIT_WARM_IMAGES = '/opt/ci/bin/wait-warm-images';
 /** Test analytics in the VM (runners/tests/vm/): the uploader, and the runner's post-job hook that runs it. */
 export const TESTS_UPLOAD = '/opt/platinum/tests/upload.sh';
 export const TESTS_JOB_COMPLETED = '/opt/platinum/tests/job-completed.sh';
+/** The static Node wrapper run-job.actions.sh puts in place of the runner's Node, and its source (built in the template). */
+export const RELEASE_REDIRECT_NODE = '/opt/ci/release-redirect-node';
+const RELEASE_REDIRECT_SRC = '/opt/ci/release-redirect-node.c';
 
 const PER_RELEASE: Record<string, { version: string; codename: string; imageOS: string; pkgs: string[] }> = {
   // The t64 transition in 24.04; 22.04's docker.io has no buildx or compose
@@ -156,7 +168,13 @@ export function recipe(image: string, o: RecipeOptions = {}): Recipe {
   if (stamp !== undefined && !/^[0-9A-Za-z.-]{1,32}$/.test(stamp)) throw new Error(`bad stamp ${stamp}`);
   const arch = img.arch;
   const a = archNames(arch);
-  const RUNNER = runnerChoice(o.env ?? {}, arch);
+  const env = o.env ?? {};
+  const RUNNER = runnerChoice(env, arch);
+  const caPem = cacheCaPem(env);
+  if (env.PT_DOCKER_MIRROR && !caPem && needsInternalCa(env.PT_DOCKER_MIRROR)) {
+    throw new Error(`PT_DOCKER_MIRROR ${env.PT_DOCKER_MIRROR} needs the cache CA (PT_CACHE_CA or PT_CACHE_CA_FILE): without it every pull fails TLS`);
+  }
+  const mirror = env.PT_DOCKER_MIRROR ? mirrorConfig(env.PT_DOCKER_MIRROR, !!caPem) : null;
   const T = TOOLCHAIN;
   const { node: NODE, bun: BUN, go: GO, gh: GH, supabase: SUPABASE, playwright: PLAYWRIGHT } = TOOLS;
   const steps: Step[] = [];
@@ -467,6 +485,19 @@ export function recipe(image: string, o: RecipeOptions = {}): Recipe {
     { path: RUN_JOB, mode: '0755', body: file('run-job.sh') },
     { path: '/opt/ci/run-job.sticky.sh', mode: '0644', body: file('run-job.sticky.sh') },
     { path: '/opt/ci/run-job.archive.sh', mode: '0644', body: file('run-job.archive.sh') },
+    // Git warm cache: a no-op unless the controller turns it on for the VM.
+    { path: '/opt/ci/run-job.git.sh', mode: '0644', body: file('run-job.git.sh') },
+    // Action archive and release caches: likewise off unless turned on. The
+    // Node preload and Node wrapper for JavaScript actions' release
+    // downloads, used only with CI_RELEASE_REDIRECT=1; the wrapper is built
+    // static below, so it runs in container jobs too (the runner mounts its
+    // Node there).
+    { path: '/opt/ci/run-job.actions.sh', mode: '0644', body: file('run-job.actions.sh') },
+    { path: '/opt/ci/release-redirect.cjs', mode: '0644', body: file('release-redirect.cjs') },
+    { path: RELEASE_REDIRECT_SRC, mode: '0644', body: file('release-redirect-node.c') },
+    // ESLint result cache: the preload and its wiring; a no-op unless the controller lists the VM's repository.
+    { path: '/opt/ci/eslint-cache.cjs', mode: '0644', body: file('eslint-cache.cjs') },
+    { path: '/opt/ci/run-job.eslint.sh', mode: '0644', body: file('run-job.eslint.sh') },
     // TCP buffers and congestion control as on GitHub's runner; run-job.sh applies them.
     { path: '/etc/sysctl.d/60-ci-net.conf', mode: '0644', body: TCP_SYSCTL },
     { path: '/etc/modules-load.d/ci-bbr.conf', mode: '0644', body: TCP_MODULES },
@@ -493,6 +524,27 @@ export function recipe(image: string, o: RecipeOptions = {}): Recipe {
   run('install -d -o runner -g runner /home/runner/.docker /home/runner/.docker/buildx /home/runner/.docker/cli-plugins');
   copy(b.gz, BUNDLE_DST);
   run(`${unpackCmd()} && chown runner:runner ${BUILDX_SHIM}`, `${RUN_JOB} </dev/null; test $? -eq 2`);
+  run(`cc -O2 -static -o ${RELEASE_REDIRECT_NODE} ${RELEASE_REDIRECT_SRC}`, `rm -f ${RELEASE_REDIRECT_SRC}`, `chmod 0755 ${RELEASE_REDIRECT_NODE}`);
+
+  // Docker Hub mirror for dockerd (merged into any existing daemon.json) and
+  // for BuildKit builders that buildx creates. Both fall back to Docker Hub.
+  if (mirror) {
+    copy(mirror.daemonJson, '/opt/ci/daemon.mirror.json');
+    copy(mirror.buildkitToml, '/home/runner/.docker/buildx/buildkitd.default.toml');
+    run(
+      'mkdir -p /etc/docker',
+      'if [ -s /etc/docker/daemon.json ]; then jq -s ".[0] * .[1]" /etc/docker/daemon.json /opt/ci/daemon.mirror.json > /tmp/daemon.json; '
+        + 'else cp /opt/ci/daemon.mirror.json /tmp/daemon.json; fi',
+      'install -m 0644 /tmp/daemon.json /etc/docker/daemon.json && rm -f /tmp/daemon.json /opt/ci/daemon.mirror.json',
+      'chown -R runner:runner /home/runner/.docker',
+      'jq . /etc/docker/daemon.json',
+    );
+  }
+  // The internal CA the mirror's certificate chains to: the system store, for dockerd and curl.
+  if (caPem) {
+    copy(caPem, CACHE_CA_PATH);
+    run('update-ca-certificates');
+  }
   // dockerd for `services:` and docker steps.
   steps.push({ op: 'kernel_modules', profile: 'container' });
 

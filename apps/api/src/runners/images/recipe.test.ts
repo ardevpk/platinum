@@ -1,8 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import { specSteps } from '../../api/templateSpecSteps';
 import { IMAGES } from '../labels';
-import { runnerChoice } from './options';
-import { recipe, RUN_JOB, runnerTemplateName, TEMPLATE_NAME_MAX } from './recipe';
+import { cacheCaPem, CACHE_CA_PATH, mirrorConfig, needsInternalCa, runnerChoice } from './options';
+import { RELEASE_REDIRECT_NODE, recipe, RUN_JOB, runnerTemplateName, TEMPLATE_NAME_MAX } from './recipe';
 
 test('every image has a spec the from-spec route accepts, under a name it accepts', () => {
   for (const image of Object.keys(IMAGES)) {
@@ -65,4 +65,50 @@ test('the bench check builds the 24.04 image from this recipe, not a stale copy'
   //   bun apps/api/scripts/runner-images.ts --dry-run 2404 > verify/giga/runner_image_2404.json
   const copy = await Bun.file(new URL('../../../../../verify/giga/runner_image_2404.json', import.meta.url)).json();
   expect(copy).toEqual(JSON.parse(JSON.stringify(recipe('2404').spec)));
+});
+
+describe('the caches beside actions/cache', () => {
+  test('the image carries each cache script and preload, and builds the static Node wrapper', () => {
+    const r = recipe('2404');
+    const paths = new Map(r.files.map((f) => [f.path, f.mode]));
+    for (const p of ['/opt/ci/run-job.git.sh', '/opt/ci/run-job.actions.sh', '/opt/ci/run-job.eslint.sh', '/opt/ci/eslint-cache.cjs', '/opt/ci/release-redirect.cjs', '/opt/ci/release-redirect-node.c']) {
+      expect(paths.get(p)).toBe('0644');
+    }
+    expect(JSON.stringify(r.spec.steps)).toContain(`cc -O2 -static -o ${RELEASE_REDIRECT_NODE} /opt/ci/release-redirect-node.c`);
+    // No mirror unless the build asks for one.
+    expect(JSON.stringify(r.spec.steps)).not.toContain('daemon.mirror.json');
+  });
+
+  test('a Docker Hub mirror: daemon.json and BuildKit\'s config, its own template name; an internal name needs the CA', () => {
+    const plain = recipe('2404');
+    const m = recipe('2404', { env: { PT_DOCKER_MIRROR: 'https://mirror.example.com' } });
+    expect(m.name).not.toBe(plain.name);
+    const copies = m.spec.steps.filter((s) => s.op === 'copy').map((s) => s as { dst: string; content_b64: string });
+    const daemon = copies.find((s) => s.dst === '/opt/ci/daemon.mirror.json')!;
+    expect(JSON.parse(Buffer.from(daemon.content_b64, 'base64').toString())).toEqual({ 'registry-mirrors': ['https://mirror.example.com'], 'max-concurrent-downloads': 10 });
+    const toml = Buffer.from(copies.find((s) => s.dst === '/home/runner/.docker/buildx/buildkitd.default.toml')!.content_b64, 'base64').toString();
+    expect(toml).toContain('mirrors = ["mirror.example.com"]');
+    expect(() => recipe('2404', { env: { PT_DOCKER_MIRROR: 'https://10.0.0.5:5000' } })).toThrow(/needs the cache CA/);
+    expect(() => recipe('2404', { env: { PT_DOCKER_MIRROR: 'ftp://x' } })).toThrow(/http\(s\)/);
+  });
+
+  test('mirrorConfig: plain http is an insecure registry and an http BuildKit host; with the CA, BuildKit is pointed at it', () => {
+    const http = mirrorConfig('http://10.0.0.5:5000');
+    expect(JSON.parse(http.daemonJson)).toMatchObject({ 'registry-mirrors': ['http://10.0.0.5:5000'], 'insecure-registries': ['10.0.0.5:5000'] });
+    expect(http.buildkitToml).toContain('[registry."10.0.0.5:5000"]\n  http = true\n');
+    expect(mirrorConfig('https://m.cache.internal', true).buildkitToml).toContain(`ca = ["${CACHE_CA_PATH}"]`);
+    expect(needsInternalCa('https://m.cache.internal')).toBe(true);
+    expect(needsInternalCa('https://mirror.example.com')).toBe(false);
+    expect(needsInternalCa('http://10.0.0.5')).toBe(false);
+  });
+
+  test('the cache CA: a PEM certificate, never a private key', () => {
+    const pem = '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----';
+    expect(cacheCaPem({ PT_CACHE_CA: pem.replaceAll('\n', '\\n') })).toBe(`${pem}\n`);
+    expect(cacheCaPem({})).toBeNull();
+    expect(() => cacheCaPem({ PT_CACHE_CA: '-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----' })).toThrow(/not a PEM certificate/);
+    const withCa = recipe('2404', { env: { PT_DOCKER_MIRROR: 'https://m.cache.internal', PT_CACHE_CA: pem } });
+    expect(JSON.stringify(withCa.spec.steps)).toContain(`"dst":"${CACHE_CA_PATH}"`);
+    expect(JSON.stringify(withCa.spec.steps)).toContain('update-ca-certificates');
+  });
 });
