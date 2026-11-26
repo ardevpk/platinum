@@ -275,6 +275,28 @@ func (c *txc) walkFence(dir uint64) error {
 	}
 	c.walks++
 	gt := c.v.gt.Load()
+	// The dirs above dir as this metad last walked them (parentOf): their
+	// rows are read with dir's, in one round trip, instead of one level per
+	// round trip. A level whose parent pointer says otherwise is read then.
+	type fenceReads struct {
+		lf leaseFut
+		pf Future
+	}
+	ahead := map[uint64]fenceReads{}
+	if ls := c.layers(); len(ls) == 1 && ls[0].at == nil {
+		for d, n := dir, 0; d != wire2.RootIno && d != c.batchLease && n < 64; n++ {
+			p, ok := c.v.parentOf(d)
+			if !ok || p == 0 || p == gt && c.batchLease == 0 {
+				break
+			}
+			d = p
+			var pf Future
+			if d != wire2.RootIno && d != c.batchLease {
+				pf = c.vget(kPA, d)
+			}
+			ahead[d] = fenceReads{leaseGet(c.tx, c.k, d, c.batch), pf}
+		}
+	}
 	for d, n := dir, 0; d != 0 && n < 4096; n++ {
 		if d == gt && c.batchLease == 0 {
 			// the global trash is no client's: nothing above it fences the
@@ -282,10 +304,15 @@ func (c *txc) walkFence(dir uint64) error {
 			// recalled by every reclaim op)
 			return nil
 		}
-		lf := leaseGet(c.tx, c.k, d, c.batch)
+		var lf leaseFut
 		var pf Future
-		if d != wire2.RootIno && d != c.batchLease {
-			pf = c.vget(kPA, d)
+		if a, ok := ahead[d]; ok {
+			lf, pf = a.lf, a.pf
+		} else {
+			lf = leaseGet(c.tx, c.k, d, c.batch)
+			if d != wire2.RootIno && d != c.batchLease {
+				pf = c.vget(kPA, d)
+			}
 		}
 		l, raw := lf.get()
 		if c.live(l) && !c.mine(l) {
@@ -307,7 +334,9 @@ func (c *txc) walkFence(dir uint64) error {
 		if pf == nil {
 			break
 		}
-		d = uint64(leInt(must(pf)))
+		p := uint64(leInt(must(pf)))
+		c.v.notePa(d, p)
+		d = p
 	}
 	if c.batchLease != 0 {
 		e := fail(wire2.EINVAL, "batch op on dir %d outside lease %d", dir, c.batchLease).(*errnoErr)
@@ -1394,4 +1423,25 @@ func decRecallTime(b []byte) (gen uint64, ns int64) {
 func (v *Volume) recallOverdue(tx Tx, dir, gen uint64, now int64) bool {
 	g, t := decRecallTime(must(tx.SnapGet(v.k.rqt(dir))))
 	return g == gen && t != 0 && now-t > int64(v.ttl())
+}
+
+// parentOf / notePa: a dir's parent as a fence walk last read it (a hint:
+// the walk reads every level's parent pointer and goes by what it reads).
+// Bounded: forgotten all at once when full.
+const paHintMax = 1 << 16
+
+func (v *Volume) parentOf(d uint64) (uint64, bool) {
+	v.paMu.Lock()
+	p, ok := v.paHint[d]
+	v.paMu.Unlock()
+	return p, ok
+}
+
+func (v *Volume) notePa(d, p uint64) {
+	v.paMu.Lock()
+	if v.paHint == nil || len(v.paHint) >= paHintMax {
+		v.paHint = map[uint64]uint64{}
+	}
+	v.paHint[d] = p
+	v.paMu.Unlock()
 }

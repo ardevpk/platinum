@@ -288,6 +288,10 @@ func pgCheckSchema(ctx context.Context, pool *pgxpool.Pool) error {
 	return nil
 }
 
+// pgTestTripDelay (tests): added to every transaction batch, a stand-in
+// for the network round trip to a distant database.
+var pgTestTripDelay time.Duration
+
 // pgModeKey: the stamp mode the store is written in. Outside the tuple key
 // space (tuples start 0x02), so no volume or partition owns it.
 var pgModeKey = []byte("\x01sfs-stamp-mode")
@@ -924,6 +928,9 @@ func (t *pgTx) flushLocked(tail func(b *pgx.Batch) func(br pgx.BatchResults) err
 		pgTrips.read.Add(1)
 	} else {
 		pgTrips.commit.Add(1)
+	}
+	if d := pgTestTripDelay; d > 0 {
+		time.Sleep(d) // tests: a database a network round trip away
 	}
 	br := t.conn.SendBatch(t.ctx, b)
 	err := func() error {

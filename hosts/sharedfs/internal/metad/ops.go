@@ -25,7 +25,10 @@ type Volume struct {
 	srv  *Server
 	name string
 	k    *keys
-	vorg volOrg // its org: whose store holds its chunks (volorg.go)
+
+	paMu   sync.Mutex
+	paHint map[uint64]uint64 // dir -> parent, as fence walks last read it (lease.go)
+	vorg   volOrg            // its org: whose store holds its chunks (volorg.go)
 
 	merges sync.Map // *wire2.Req -> *mergeMemo: merge publishes in flight, premerged (merge.go)
 	pmu    sync.Mutex
