@@ -127,8 +127,8 @@
     {
       "id": "verify/giga/checks_deep_volumes.py::volume.deep.persists_stop_start_delete_subdir",
       "kind": "giga",
-      "command": "python3 verify/giga/giga.py run --check volume.deep.persists_stop_start_delete_subdir (volume writes through stop and start on the PR bench lane; guards the volume path around this change, the lane's hosts serve no shared volumes)",
-      "result": "not_run",
+      "command": "python3 verify/giga/giga.py run --check volume.deep.persists_stop_start_delete_subdir (the PR bench lane, Benchmaxxer / dynamic, lane 49fdebbef on 269463a44: PASS, light 222/222; guards the volume path around this change, the lane's hosts serve no shared volumes)",
+      "result": "pass",
       "fails_without_change": false
     }
   ],
