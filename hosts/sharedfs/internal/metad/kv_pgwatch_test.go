@@ -100,7 +100,7 @@ func TestPgWatchReadsPerCommit(t *testing.T) {
 		}
 		return true
 	})
-	k0 := pgStats.watchKeys.Load()
+	k0, f0 := pgStats.watchKeys.Load(), pgStats.watchFull.Load()
 	const commits = 200
 	for i := 0; i < commits; i++ {
 		for _, kv := range []KV{a, b} { // a's own commits kick its poll
@@ -110,8 +110,13 @@ func TestPgWatchReadsPerCommit(t *testing.T) {
 		}
 	}
 	time.Sleep(50 * time.Millisecond)
-	if got := pgStats.watchKeys.Load() - k0; got > n/10 {
-		t.Fatalf("%d doorbell reads for %d commits with %d watches (want none)", got, 2*commits, n)
+	// a full read (an earlier test's volume clear notifies "*") reads all n
+	full := pgStats.watchFull.Load() - f0
+	if got := pgStats.watchKeys.Load() - k0; got > full*n+n/10 {
+		t.Fatalf("%d doorbell reads for %d commits with %d watches and %d full reads (want only those)", got, 2*commits, n, full)
+	}
+	if full > 2 {
+		t.Fatalf("%d full reads during %d commits", full, 2*commits)
 	}
 	ring(t, b, k.rqbell("c7", "e"))
 	if !fired(chs[7], 2*time.Second) {

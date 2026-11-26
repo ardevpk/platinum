@@ -44,6 +44,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -331,23 +332,33 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 	// made is read again under the lock, in one round trip, and a fn whose
 	// reads all come back the same keeps its result (it is a function of
 	// what it read). A fn that read anything that changed, read head (fn
-	// 0: when it moved; others need the stamp), or declared a conflict it
-	// did not read (when the head moved), is run again under the lock (those
-	// side by side), as is any fn that read what an earlier fn of the group
-	// wrote (one by one, after the fns before it). Commit
-	// order and stamps are unchanged: S is taken under the lock, and the
+	// 0: when it moved; others: when the stamp had to be taken again), or
+	// declared a conflict it did not read (when the head moved), runs again
+	// under the lock (those side by side), as does any fn that read what
+	// an earlier fn of the group wrote (one by one, after the fns before
+	// it). Commit order and stamps stay strict: the group commits with a
+	// stamp above every head of its parts, checked under the lock, and the
 	// lock is held to the commit.
-	var S int64
+	var S, S0 int64
 	prev := map[int]int64{}
 	var h0 []int64
 	if len(parts) > 0 {
+		// S0: the stamp this group means to commit with, taken now so a
+		// pre-run fn that reads head sees (S0, its place - 1). It is kept
+		// only if, under the lock, it is above every head of the parts
+		// (no group with a later stamp committed first); otherwise a new
+		// one is taken there. Heads stay increasing in commit order.
 		b := &pgx.Batch{}
 		b.Queue(`BEGIN ISOLATION LEVEL READ COMMITTED`)
 		b.Queue(`SELECT array_agg(s ORDER BY p) FROM sfs_heads WHERE p = ANY($1::int4[])`, parts)
+		b.Queue(`SELECT nextval('sfs_stamp_g')`)
 		br := c.SendBatch(ctx, b)
 		_, err = br.Exec()
 		if err == nil {
 			err = br.QueryRow().Scan(&h0)
+		}
+		if err == nil {
+			err = br.QueryRow().Scan(&S0)
 		}
 		if cerr := br.Close(); err == nil {
 			err = cerr
@@ -365,7 +376,7 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 			return
 		}
 	}
-	g := &pgsGroup{parts: parts, prev: prev}
+	g := &pgsGroup{parts: parts, prev: prev, S: S0}
 	chs := make([]*pgsTx, len(items))
 	runs := make([]childRun, len(items))
 	side := func(idx []int) {
@@ -390,6 +401,7 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 	}
 	tPre := time.Now()
 	tGrant := tPre
+	pgPreRun.add(tPre.Sub(t0))
 	valid := make([]bool, len(items))
 	for i := range valid {
 		valid[i] = true
@@ -398,7 +410,7 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 		b := &pgx.Batch{}
 		b.Queue(`SELECT count(pg_advisory_xact_lock(`+pgLockClass+`, p)) FROM unnest($1::int4[]) p`, parts)
 		b.Queue(`SELECT array_agg(s ORDER BY p) FROM sfs_heads WHERE p = ANY($1::int4[])`, parts)
-		b.Queue(`SELECT nextval('sfs_stamp_g')`)
+		b.Queue(`SELECT CASE WHEN max(s) < $2 THEN $2 ELSE nextval('sfs_stamp_g') END FROM sfs_heads WHERE p = ANY($1::int4[])`, parts, S0)
 		pgTrips.start.Add(1)
 		br := c.SendBatch(ctx, b)
 		var hs []int64
@@ -426,8 +438,13 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 			pgTrips.preSame.Add(1)
 		}
 		for i, ch := range chs {
-			if ch != nil && (ch.readHead && (i > 0 || !same) || ch.declared && !same) {
+			if ch != nil && (ch.readHead && (i > 0 && S != S0 || i == 0 && !same) || ch.declared && !same) {
 				valid[i] = false
+				if ch.readHead {
+					pgStaleCount("(head)")
+				} else {
+					pgStaleCount("(declared)")
+				}
 			}
 		}
 		if !same {
@@ -615,7 +632,7 @@ func (t *pgTx) revalidate(chs []*pgsTx, valid []bool) error {
 				valid[i] = false
 				break
 			}
-			x := &pgRead{kind: r.kind, key: r.key, end: r.end, limit: r.limit, rev: r.rev, ov: r.ov, cl: r.cl, logRange: r.logRange}
+			x := &pgRead{kind: r.kind, key: r.key, end: r.end, limit: r.limit, rev: r.rev, local: r.local, ov: r.ov, cl: r.cl, logRange: r.logRange}
 			ps = append(ps, pair{i, r, x})
 			t.pend = append(t.pend, x)
 		}
@@ -631,8 +648,10 @@ func (t *pgTx) revalidate(chs []*pgsTx, valid []bool) error {
 			continue
 		}
 		var same bool
-		switch p.was.kind {
-		case 'r':
+		switch {
+		case p.was.sign:
+			same = (leInt(p.was.val) > 0) == (leInt(p.is.val) > 0)
+		case p.was.kind == 'r':
 			same = len(p.was.rawKVs) == len(p.is.rawKVs)
 			for j := 0; same && j < len(p.was.rawKVs); j++ {
 				same = bytes.Equal(p.was.rawKVs[j].Key, p.is.rawKVs[j].Key) && bytes.Equal(p.was.rawKVs[j].Value, p.is.rawKVs[j].Value)
@@ -642,9 +661,27 @@ func (t *pgTx) revalidate(chs []*pgsTx, valid []bool) error {
 		}
 		if !same {
 			valid[p.i] = false
+			pgStaleTag(p.was.key)
 		}
 	}
 	return nil
+}
+
+// pgStaleTags: the key kinds whose re-read under the lock differed from the
+// pre-run's (stats: what makes pre-runs fail).
+var pgStaleTags sync.Map // tag -> *atomic.Int64
+
+func pgStaleTag(key []byte) { pgStaleCount(keyTag(key)) }
+
+func pgStaleCount(t string) {
+	v, _ := pgStaleTags.LoadOrStore(t, new(atomic.Int64))
+	v.(*atomic.Int64).Add(1)
+}
+
+func pgStaleTagsOut() map[string]int64 {
+	out := map[string]int64{}
+	pgStaleTags.Range(func(k, v any) bool { out[k.(string)] = v.(*atomic.Int64).Load(); return true })
+	return out
 }
 
 // ---------------- the per-fn write layer ----------------
@@ -847,6 +884,35 @@ func (c *pgsTx) get(key []byte) Future {
 	return pgFut{c.base, r}
 }
 
+// positive reads a counter whose reader only tests > 0 (1 or 0): a
+// pre-run is checked against that, not the count, so another group's grant
+// or release does not send it back under the lock.
+func (c *pgsTx) positive(key []byte) int64 {
+	f := c.get(key)
+	if pf, ok := f.(pgFut); ok {
+		c.base.mu.Lock()
+		pf.r.sign = true
+		c.base.mu.Unlock()
+	}
+	if leInt(must(f)) > 0 {
+		return 1
+	}
+	return 0
+}
+
+// snapPositive: SnapGet of a counter whose caller only tests > 0; the count
+// itself on every store but Postgres groups (pgsTx.positive).
+func snapPositive(tx Tx, key []byte) int64 {
+	in := tx
+	if c, ok := tx.(*cacheTx); ok {
+		in = c.Tx
+	}
+	if p, ok := in.(*pgsTx); ok {
+		return p.positive(key)
+	}
+	return leInt(must(tx.SnapGet(key)))
+}
+
 func (c *pgsTx) Get(k []byte) Future     { return c.get(k) }
 func (c *pgsTx) SnapGet(k []byte) Future { return c.get(k) }
 
@@ -895,7 +961,24 @@ func (c *pgsTx) SnapGetRange(b, e []byte, l int) RangeFuture { return c.rangeRea
 
 // conflicts: the volume lock serializes groups; inside a group they are
 // checked like reads
-func (c *pgsTx) AddReadConflictKey(k []byte)      { c.guard(k); c.read(k); c.declare() }
+func (c *pgsTx) AddReadConflictKey(k []byte) {
+	c.guard(k)
+	c.read(k)
+	// a key this fn read from the store is checked by that read (a pre-run
+	// re-reads it under the lock); only an unread one needs the head to stay
+	c.mu.Lock()
+	read := false
+	for _, r := range c.sreads {
+		if (r.kind == 'g' || r.kind == 'd') && bytes.Equal(r.key, k) {
+			read = true
+			break
+		}
+	}
+	c.mu.Unlock()
+	if !read {
+		c.declare()
+	}
+}
 func (c *pgsTx) AddReadConflictRange(b, e []byte) { c.guard(b); c.readRange(b, e); c.declare() }
 
 func (c *pgsTx) declare() {

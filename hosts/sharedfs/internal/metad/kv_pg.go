@@ -156,7 +156,7 @@ func PgStats() map[string]any {
 		"unknown": pgStats.unknown.Load(), "compactions": pgStats.compactions.Load(), "polls": pgStats.polls.Load(),
 		"watch_keys": pgStats.watchKeys.Load(), "watch_full": pgStats.watchFull.Load(),
 		"notify_sent": pgStats.notifySent.Load(), "notify_got": pgStats.notifyGot.Load(), "watch_live": pgWatchLive.Load(),
-		"lock_wait": pgLockWait.pcts(), "lock_hold": pgLockHold.pcts(), "group_deferred": pgTrips.deferred.Load(),
+		"lock_wait": pgLockWait.pcts(), "prerun": pgPreRun.pcts(), "prerun_stale_tags": pgStaleTagsOut(), "group_fns": pgsGroupSize.pcts(), "lock_hold": pgLockHold.pcts(), "group_deferred": pgTrips.deferred.Load(),
 		"prerun_trips": pgTrips.pre.Load(), "prerun_ok": pgTrips.preOK.Load(), "prerun_stale": pgTrips.preStale.Load(), "prerun_same_head": pgTrips.preSame.Load()}
 }
 
@@ -456,6 +456,7 @@ type pgRead struct {
 	// d the folded store value, r the rows
 	raw    []byte
 	rawKVs []KVPair
+	sign   bool // the reader only tests value > 0 (snapPositive): a pre-run is checked on that
 }
 
 type ovlAt struct {
@@ -1200,7 +1201,9 @@ func headsSQL(parts []int) string {
 
 // lock hold (stamp lock taken -> commit visible to us), lock wait (commit
 // batch sent -> lock taken), snapshot shared-lock round trip
-var pgLockHold, pgLockWait, pgSnapWait tring
+// pgPreRun: a group's pre-run (its fns before the lock); pgGroupFns: fns
+// per group, in µs units of the ring.
+var pgLockHold, pgLockWait, pgSnapWait, pgPreRun tring
 
 // pgTrips: round trips to Postgres (reads inside transactions, commit
 // batches, group starts) and functions run (pgs), for per-op counts
