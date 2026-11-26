@@ -158,12 +158,15 @@ export default async function Home() {
           </div>
 
           <h1 className="pt-hero-h1">
-            <span style={{ color: 'var(--pt-100)' }}>The sandbox cloud for AI agents.</span>
+            <span style={{ color: 'var(--pt-100)' }}>One cloud for every AI workload.</span>
           </h1>
 
           <p className="text-[15px] leading-relaxed mb-9" style={{ color: 'var(--pt-300)', maxWidth: 660, marginTop: -24 }}>
-            Small, powerful computers for AI agents. They're <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>running in 0.6 s</strong>,
-            stop and resume <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>at any time</strong>, and bill by the second.
+            Sandboxes, volumes, CI/CD runners, apps, workers, browsers and inference on one platform. Use it here, or{' '}
+            <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>run it on infrastructure you own</strong> and orchestrate
+            all of it from one control plane. Sandboxes are <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>running in 0.6 s</strong>,
+            stop and resume <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>at any time</strong>, and bill by the second.{' '}
+            <a href="/roadmap" style={{ color: 'var(--pt-100)', textDecoration: 'underline', textUnderlineOffset: 4 }}>See the roadmap</a>.
           </p>
 
           <div className="pt-frame" style={{ maxWidth: 760 }}>
