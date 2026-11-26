@@ -1108,11 +1108,14 @@ func (v *Volume) recallAndWait(le *leasedErr, by string) {
 			return true, nil
 		}
 		tx.Set(k.rq(le.l.Cid, le.l.Ep, le.dir), leBytes(int64(le.l.Gen)))
+		coolF := tx.Get(k.cool(le.dir))
+		first := false
 		if g, _ := decRecallTime(must(tx.Get(k.rqt(le.dir)))); g != le.l.Gen {
+			first = true
 			tx.Set(k.rqt(le.dir), encRecallTime(le.l.Gen, time.Now().UnixNano())) // the first recall of this grant
 		}
 		tx.Add(k.rqbell(le.l.Cid, le.l.Ep), 1)
-		tx.Set(k.cool(le.dir), leBytes(time.Now().Add(v.coolDur()).UnixNano()))
+		tx.Set(k.cool(le.dir), coolNext(must(coolF), v.coolDur(), first, time.Now().UnixNano()))
 		return nil, nil
 	})
 	if gone == true {
@@ -1365,6 +1368,42 @@ func (v *Volume) rtake(cid, ep string) []wire2.Recall {
 	rs := v.rpend[k]
 	delete(v.rpend, k)
 	return rs
+}
+
+// ---- recall hold-down ----
+
+// coolMaxStrikes: a dir recalled again soon after its last hold-down ended
+// is held down twice as long, up to 2^(coolMaxStrikes-1) times the base.
+const coolMaxStrikes = 3
+
+// coolNext: the cool row after a recall. Value: (until, strikes), LE u64
+// each; a reader of the until alone (an older metad, or grant) reads the
+// first eight bytes. The first recall of a grant counts a strike when it
+// comes within one hold-down of the last one's end (the dir went back to
+// a lease and was contended again at once: ping-pong); a dir left alone
+// that long starts over at the base. Recalls of the same grant (other
+// requesters, other metads) restart the hold-down without a strike.
+func coolNext(raw []byte, base time.Duration, first bool, now int64) []byte {
+	until, strikes := leInt(raw), int64(1)
+	if len(raw) >= 16 {
+		strikes = max(1, leInt(raw[8:]))
+	}
+	switch {
+	case until == 0:
+		strikes = 1
+	case first && now < until+int64(holdFor(base, strikes)):
+		strikes = min(strikes+1, coolMaxStrikes)
+	case first:
+		strikes = 1
+	}
+	out := make([]byte, 16)
+	binary.LittleEndian.PutUint64(out, uint64(now+int64(holdFor(base, strikes))))
+	binary.LittleEndian.PutUint64(out[8:], uint64(strikes))
+	return out
+}
+
+func holdFor(base time.Duration, strikes int64) time.Duration {
+	return base << (min(max(strikes, 1), coolMaxStrikes) - 1)
 }
 
 // ---- recall deadline ----
