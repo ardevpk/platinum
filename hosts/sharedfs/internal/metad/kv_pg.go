@@ -157,7 +157,7 @@ func PgStats() map[string]any {
 		"watch_keys": pgStats.watchKeys.Load(), "watch_full": pgStats.watchFull.Load(),
 		"notify_sent": pgStats.notifySent.Load(), "notify_got": pgStats.notifyGot.Load(), "watch_live": pgWatchLive.Load(),
 		"lock_wait": pgLockWait.pcts(), "prerun": pgPreRun.pcts(), "prerun_stale_tags": pgStaleTagsOut(), "group_fns": pgsGroupSize.pcts(), "lock_hold": pgLockHold.pcts(), "group_deferred": pgTrips.deferred.Load(),
-		"prerun_trips": pgTrips.pre.Load(), "prerun_ok": pgTrips.preOK.Load(), "prerun_stale": pgTrips.preStale.Load(), "prerun_same_head": pgTrips.preSame.Load()}
+		"prerun_trips": pgTrips.pre.Load(), "prerun_ok": pgTrips.preOK.Load(), "prerun_stale": pgTrips.preStale.Load(), "prerun_same_head": pgTrips.preSame.Load(), "lanes": pgLaneStats()}
 }
 
 const pgSchema = `
@@ -457,6 +457,18 @@ type pgRead struct {
 	raw    []byte
 	rawKVs []KVPair
 	sign   bool // the reader only tests value > 0 (snapPositive): a pre-run is checked on that
+	// d: the store's base row and delta rows as read (lanes check them)
+	dbase []byte
+	dops  []int16
+	dds   []int64
+}
+
+// sqlLimit: the row limit a range read's statement carries (nil: none).
+func (r *pgRead) sqlLimit() any {
+	if r.limit > 0 && len(r.ov) == 0 && len(r.cl) == 0 && !r.logRange {
+		return int64(r.limit)
+	}
+	return nil
 }
 
 type ovlAt struct {
@@ -493,6 +505,8 @@ type pgTx struct {
 	needPart        int            // a head read of a partition not locked: retry with it
 	groupHead       int64          // pgs: set these partitions' head rows to groupHead at commit
 	groupParts      []int
+	ticket          int64  // lanes: the session lock the first batch takes
+	onBegin         func() // lanes: called once the first batch is answered (or failed)
 }
 
 type pgFut struct {
@@ -794,7 +808,11 @@ func (t *pgTx) flushLocked(tail func(b *pgx.Batch) func(br pgx.BatchResults) err
 			// heads are rows written by the groups: exact for the snapshot, no lock
 			b.Queue(t.readIso)
 			b.Queue(`SELECT array_agg(s ORDER BY p) FROM sfs_heads`)
-			b.Queue(`SELECT 0`)
+			if t.ticket != 0 { // a lane's ticket (kv_pglanes.go), with its first round trip
+				b.Queue(`SELECT pg_advisory_lock($1::int8)`, t.ticket)
+			} else {
+				b.Queue(`SELECT 0`)
+			}
 			t.parts = allParts
 		} else if pgCommitOrder {
 			// the snapshot is taken while no stamped commit of the volumes
@@ -871,11 +889,7 @@ func (t *pgTx) flushLocked(tail func(b *pgx.Batch) func(br pgx.BatchResults) err
 			if r.rev {
 				q += ` DESC`
 			}
-			var lim any
-			if r.limit > 0 && len(r.ov) == 0 && len(r.cl) == 0 && !r.logRange {
-				lim = int64(r.limit)
-			}
-			b.Queue(q+` LIMIT $3`, r.key, r.end, lim)
+			b.Queue(q+` LIMIT $3`, r.key, r.end, r.sqlLimit())
 		}
 	}
 	var readTail func(br pgx.BatchResults) error
@@ -958,6 +972,10 @@ func (t *pgTx) flushLocked(tail func(b *pgx.Batch) func(br pgx.BatchResults) err
 	if err == nil {
 		err = cerr
 	}
+	if first && t.onBegin != nil {
+		t.onBegin()
+		t.onBegin = nil
+	}
 	if err != nil {
 		pe := wrapPg(err, tail != nil)
 		t.berr = pe
@@ -1008,6 +1026,7 @@ func (t *pgTx) readOne(br pgx.BatchResults, r *pgRead) error {
 			all = append(all, pgDelta{ops[i], ds[i]})
 		}
 		r.raw = fold(v, all)
+		r.dbase, r.dops, r.dds = v, ops, ds
 		all = append(all, r.local...)
 		r.val = fold(v, all)
 		return nil
@@ -1223,11 +1242,11 @@ func pgStatsLogger() {
 		log.Printf("pgstat updates=%d retries=%d ser_fail=%d d_updates=%d d_retries=%d d_serfail=%d deadlock=%d unknown=%d multipart=%d "+
 			"commit_us=%d/%d lockhold_us=%d/%d lockwait_us=%d/%d snapwait_us=%d/%d group_fns=%d group_reruns=%d group_deferred=%d "+
 			"polls=%d watch_keys=%d watch_full=%d notify_sent=%d notify_got=%d watch_live=%d "+
-			"prerun_trips=%d prerun_ok=%d prerun_stale=%d prerun_same_head=%d lock_trips=%d group_starts=%d",
+			"prerun_trips=%d prerun_ok=%d prerun_stale=%d prerun_same_head=%d lock_trips=%d group_starts=%d lanes=%v",
 			u, r, sf, u-lastU, r-lastR, sf-lastS, pgStats.deadlock.Load(), pgStats.unknown.Load(), pgStats.multiPart.Load(),
 			c["p50_us"], c["p99_us"], h["p50_us"], h["p99_us"], w["p50_us"], w["p99_us"], sw["p50_us"], sw["p99_us"], pgTrips.fns.Load(), pgTrips.reruns.Load(), pgTrips.deferred.Load(),
 			pgStats.polls.Load(), pgStats.watchKeys.Load(), pgStats.watchFull.Load(), pgStats.notifySent.Load(), pgStats.notifyGot.Load(), pgWatchLive.Load(),
-			pgTrips.pre.Load(), pgTrips.preOK.Load(), pgTrips.preStale.Load(), pgTrips.preSame.Load(), pgTrips.read.Load(), pgTrips.start.Load())
+			pgTrips.pre.Load(), pgTrips.preOK.Load(), pgTrips.preStale.Load(), pgTrips.preSame.Load(), pgTrips.read.Load(), pgTrips.start.Load(), pgLaneStats())
 		lastU, lastR, lastS = u, r, sf
 	}
 }
@@ -1284,6 +1303,71 @@ func encHead(x uint64) []byte {
 	return b
 }
 
+// queueWrites queues the buffered plain writes (clears, deletes, upserts,
+// delta rows, watch notifications): n statements, each one Exec result.
+func (t *pgTx) queueWrites(b *pgx.Batch) (n int, deltaKeys []string) {
+	for _, c := range t.cleared {
+		b.Queue(`DELETE FROM kv WHERE k>=$1 AND k<$2`, c[0], c[1])
+		b.Queue(`DELETE FROM kvd WHERE k>=$1 AND k<$2`, c[0], c[1])
+		n += 2
+	}
+	ks := make([]string, 0, len(t.w))
+	for k := range t.w {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	var upK, upV, delK, resetK, dK [][]byte
+	var dOp []int16
+	var dD []int64
+	for _, k := range ks {
+		o := t.w[k]
+		kb := []byte(k)
+		delta := classOf(kb).delta
+		switch o.base {
+		case 1:
+			upK, upV = append(upK, kb), append(upV, o.val)
+			if delta {
+				resetK = append(resetK, kb)
+			}
+		case 2:
+			delK = append(delK, kb)
+			if delta {
+				resetK = append(resetK, kb)
+			}
+		default:
+			for _, x := range o.deltas {
+				dK, dOp, dD = append(dK, kb), append(dOp, x.op), append(dD, x.d)
+			}
+			if len(o.deltas) > 0 {
+				deltaKeys = append(deltaKeys, k)
+			}
+		}
+	}
+	if len(delK) > 0 {
+		b.Queue(`DELETE FROM kv WHERE k = ANY($1::bytea[])`, delK)
+		n++
+	}
+	if len(resetK) > 0 {
+		b.Queue(`DELETE FROM kvd WHERE k = ANY($1::bytea[])`, resetK)
+		n++
+	}
+	if len(upK) > 0 {
+		b.Queue(`INSERT INTO kv(k,v) SELECT * FROM unnest($1::bytea[], $2::bytea[]) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v`, upK, upV)
+		n++
+	}
+	if len(dK) > 0 {
+		b.Queue(`INSERT INTO kvd(k,op,d) SELECT * FROM unnest($1::bytea[], $2::int2[], $3::int8[])`, dK, dOp, dD)
+		n++
+	}
+	if ns := watchNotes(t.w, t.cleared); len(ns) > 0 {
+		// delivered to the listeners once this commits (never if it does not)
+		b.Queue(`SELECT count(pg_notify('`+pgWatchChan+`', x)) FROM unnest($1::text[]) x`, ns)
+		n++
+		pgStats.notifySent.Add(int64(len(ns)))
+	}
+	return n, deltaKeys
+}
+
 // commit sends the buffered writes and COMMIT; returns the xid if one was assigned.
 func (t *pgTx) commit() (uint64, []string, error) {
 	t.mu.Lock()
@@ -1293,66 +1377,8 @@ func (t *pgTx) commit() (uint64, []string, error) {
 	var cparts []int
 	var lockedAtUs int64
 	tail := func(b *pgx.Batch) func(br pgx.BatchResults) error {
-		n := 0
-		for _, c := range t.cleared {
-			b.Queue(`DELETE FROM kv WHERE k>=$1 AND k<$2`, c[0], c[1])
-			b.Queue(`DELETE FROM kvd WHERE k>=$1 AND k<$2`, c[0], c[1])
-			n += 2
-		}
-		ks := make([]string, 0, len(t.w))
-		for k := range t.w {
-			ks = append(ks, k)
-		}
-		sort.Strings(ks)
-		var upK, upV, delK, resetK, dK [][]byte
-		var dOp []int16
-		var dD []int64
-		for _, k := range ks {
-			o := t.w[k]
-			kb := []byte(k)
-			delta := classOf(kb).delta
-			switch o.base {
-			case 1:
-				upK, upV = append(upK, kb), append(upV, o.val)
-				if delta {
-					resetK = append(resetK, kb)
-				}
-			case 2:
-				delK = append(delK, kb)
-				if delta {
-					resetK = append(resetK, kb)
-				}
-			default:
-				for _, x := range o.deltas {
-					dK, dOp, dD = append(dK, kb), append(dOp, x.op), append(dD, x.d)
-				}
-				if len(o.deltas) > 0 {
-					deltaKeys = append(deltaKeys, k)
-				}
-			}
-		}
-		if len(delK) > 0 {
-			b.Queue(`DELETE FROM kv WHERE k = ANY($1::bytea[])`, delK)
-			n++
-		}
-		if len(resetK) > 0 {
-			b.Queue(`DELETE FROM kvd WHERE k = ANY($1::bytea[])`, resetK)
-			n++
-		}
-		if len(upK) > 0 {
-			b.Queue(`INSERT INTO kv(k,v) SELECT * FROM unnest($1::bytea[], $2::bytea[]) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v`, upK, upV)
-			n++
-		}
-		if len(dK) > 0 {
-			b.Queue(`INSERT INTO kvd(k,op,d) SELECT * FROM unnest($1::bytea[], $2::int2[], $3::int8[])`, dK, dOp, dD)
-			n++
-		}
-		if ns := watchNotes(t.w, t.cleared); len(ns) > 0 {
-			// delivered to the listeners once this commits (never if it does not)
-			b.Queue(`SELECT count(pg_notify('`+pgWatchChan+`', x)) FROM unnest($1::text[]) x`, ns)
-			n++
-			pgStats.notifySent.Add(int64(len(ns)))
-		}
+		n, dk := t.queueWrites(b)
+		deltaKeys = dk
 		stampSQL := sqlStamp
 		nPre := n
 		if pgCommitOrder && t.usedVS {

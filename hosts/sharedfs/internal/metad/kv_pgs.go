@@ -93,7 +93,18 @@ type pgsComb struct {
 	mu      sync.Mutex
 	q       []*gItem
 	running bool
-	perFn   float64 // bytes written per accepted fn, moving average (loop only)
+	perFn   float64 // bytes written per accepted fn, moving average
+
+	// lanes (kv_pglanes.go): groups in flight, the last one dispatched
+	inflight int
+	last     *laneFlight
+	room     *sync.Cond
+}
+
+// lanes: how many groups of one partition may be in flight (each holds a
+// connection of the pool for its whole run).
+func (k *pgKV) lanes() int {
+	return max(1, min(pgsLanes, int(k.pool.Config().MaxConns)/2))
 }
 
 // probe: run fn until its first key access that names a volume.
@@ -216,6 +227,9 @@ func (c *pgsComb) enqueue(it *gItem) {
 	}
 	if !c.running {
 		c.running = true
+		if c.room == nil {
+			c.room = sync.NewCond(&c.mu)
+		}
 		go c.loop()
 	}
 	c.mu.Unlock()
@@ -272,6 +286,51 @@ func (c *pgsComb) loop() {
 		}
 		batch := append([]*gItem(nil), c.q[:n]...)
 		c.q = c.q[n:]
+		if lanes := c.k.lanes(); lanes > 1 {
+			// dispatched in queue order, with a connection taken here in
+			// that order (a flight waits for its predecessor's first round
+			// trip: the predecessor must not wait for a connection behind
+			// it); runLane keeps commits in that order
+			c.mu.Unlock()
+			hi := false
+			for _, it := range batch {
+				hi = hi || it.hi
+			}
+			actx, acancel := context.WithTimeout(context.Background(), pgsGroupTimeout)
+			conn, err := c.k.acquireGroup(actx, hi)
+			acancel()
+			if err != nil {
+				answerAll(batch, wrapPg(err, false))
+				continue
+			}
+			c.mu.Lock()
+			fl := &laneFlight{prev: c.last, ready: make(chan struct{}), done: make(chan struct{})}
+			c.last = fl
+			c.inflight++
+			if n := int64(c.inflight); n > pgLane.peak.Load() {
+				pgLane.peak.Store(n)
+			}
+			c.mu.Unlock()
+			go func() {
+				wrote, took := c.k.runLane(conn, c.part, batch, fl)
+				c.mu.Lock()
+				c.inflight--
+				if took > 0 {
+					c.perFn = 0.7*c.perFn + 0.3*float64(wrote)/float64(took)
+				}
+				if c.last == fl {
+					c.last = nil
+				}
+				c.room.Broadcast()
+				c.mu.Unlock()
+			}()
+			c.mu.Lock()
+			for c.inflight >= lanes {
+				c.room.Wait()
+			}
+			c.mu.Unlock()
+			continue
+		}
 		c.mu.Unlock()
 		rest, wrote, took := c.k.runGroup([]int{c.part}, batch)
 		if len(rest) > 0 {
@@ -288,6 +347,36 @@ func (c *pgsComb) loop() {
 // (their done channels are still open), and the bytes written by the took
 // items it committed.
 func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took int) {
+	hi := false
+	for _, it := range items {
+		hi = hi || it.hi
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), pgsGroupTimeout)
+	defer cancel()
+	t0 := time.Now()
+	c, err := k.acquireGroup(ctx, hi)
+	if err != nil {
+		answerAll(items, wrapPg(err, false))
+		return
+	}
+	defer finish(c)
+	return k.runGroupOn(ctx, c, t0, parts, items)
+}
+
+// answerAll fails every item not answered yet.
+func answerAll(items []*gItem, err error) {
+	for _, it := range items {
+		select {
+		case <-it.done:
+		default:
+			it.err = err
+			close(it.done)
+		}
+	}
+}
+
+// runGroupOn: runGroup on the connection c (idle, no transaction open).
+func (k *pgKV) runGroupOn(ctx context.Context, c *pgxpool.Conn, t0 time.Time, parts []int, items []*gItem) (rest []*gItem, wrote, took int) {
 	// Each item's done channel of THIS attempt. An item handed back early
 	// (it needs another partition) is re-queued by groupUpdate with a new
 	// channel while this group goes on; failing the group later must not
@@ -313,15 +402,7 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 		hi = hi || it.hi
 		it.grouped = len(items) > 1
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), pgsGroupTimeout)
-	defer cancel()
-	t0 := time.Now()
-	c, err := k.acquireGroup(ctx, hi)
-	if err != nil {
-		failAll(wrapPg(err, false))
-		return
-	}
-	defer finish(c)
+	var err error
 	base := &pgTx{kv: k, conn: c, ctx: ctx, w: map[string]*ovl{}, began: true, needPart: -1}
 	// The fns run first WITHOUT the partition lock (the pre-run), each on
 	// the committed state, their reads sharing round trips. Then the lock
