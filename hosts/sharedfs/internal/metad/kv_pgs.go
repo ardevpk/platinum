@@ -394,6 +394,7 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 		}
 		side(all)
 		base.prerun = false
+		pgWavesDone(base.preWaves)
 		if base.berr != nil { // the store failed: the whole group re-runs
 			failAll(base.berr)
 			return

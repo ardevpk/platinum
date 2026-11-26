@@ -37,6 +37,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/jackc/pgx/v5"
@@ -270,6 +271,39 @@ func ocStale(err error) map[int]bool {
 		if n, err := strconv.Atoi(f); err == nil {
 			out[n] = true
 		}
+	}
+	return out
+}
+
+// Pre-run read waves (stats): per wave number (1.., 10 = 10 and later)
+// the key kinds its reads were for, and per group how many waves its
+// pre-run took. They show which reads a prefetch would have to cover to
+// cut a group's waves.
+var pgWaveTags sync.Map // "w<n>:<tag>" -> *atomic.Int64
+
+var pgWavesHist [12]atomic.Int64 // groups by pre-run waves: 0..10, 11 = more
+
+func pgWaveNote(wave int, pend []*pgRead) {
+	w := min(wave, 10)
+	for _, r := range pend {
+		t := "w" + strconv.Itoa(w) + ":" + string(r.kind) + ":" + keyTag(r.key)
+		v, _ := pgWaveTags.LoadOrStore(t, new(atomic.Int64))
+		v.(*atomic.Int64).Add(1)
+	}
+}
+
+func pgWavesDone(n int) { pgWavesHist[min(n, 11)].Add(1) }
+
+func pgWaveTagsOut() map[string]int64 {
+	out := map[string]int64{}
+	pgWaveTags.Range(func(k, v any) bool { out[k.(string)] = v.(*atomic.Int64).Load(); return true })
+	return out
+}
+
+func pgWavesOut() []int64 {
+	out := make([]int64, len(pgWavesHist))
+	for i := range pgWavesHist {
+		out[i] = pgWavesHist[i].Load()
 	}
 	return out
 }

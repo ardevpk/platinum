@@ -158,6 +158,7 @@ func PgStats() map[string]any {
 		"notify_sent": pgStats.notifySent.Load(), "notify_got": pgStats.notifyGot.Load(), "watch_live": pgWatchLive.Load(),
 		"lock_wait": pgLockWait.pcts(), "prerun": pgPreRun.pcts(), "prerun_stale_tags": pgStaleTagsOut(), "group_fns": pgsGroupSize.pcts(), "lock_hold": pgLockHold.pcts(), "group_deferred": pgTrips.deferred.Load(),
 		"prerun_trips": pgTrips.pre.Load(), "prerun_ok": pgTrips.preOK.Load(), "prerun_stale": pgTrips.preStale.Load(), "prerun_same_head": pgTrips.preSame.Load(),
+		"prerun_wave_tags": pgWaveTagsOut(), "prerun_waves_per_group": pgWavesOut(),
 		"onecall_ok": pgTrips.oneOK.Load(), "onecall_stale": pgTrips.oneStale.Load(), "onecall_moved_stamp": pgTrips.oneMovedS.Load()}
 }
 
@@ -510,6 +511,7 @@ type pgTx struct {
 	groupParts      []int
 	oneCall         *oneCall // pgs: the commit batch also takes the lock and checks (kv_pgone.go)
 	preamble        []string // statements the next batch sends first (a rollback to the one-call savepoint)
+	preWaves        int      // pgs: the pre-run's read round trips so far
 }
 
 type pgFut struct {
@@ -916,6 +918,8 @@ func (t *pgTx) flushLocked(tail func(b *pgx.Batch) func(br pgx.BatchResults) err
 	}
 	if tail == nil && t.prerun {
 		pgTrips.pre.Add(1)
+		t.preWaves++
+		pgWaveNote(t.preWaves, pend)
 	} else if tail == nil {
 		pgTrips.read.Add(1)
 	} else {
