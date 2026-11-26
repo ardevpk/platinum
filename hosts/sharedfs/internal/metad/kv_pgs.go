@@ -41,6 +41,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -93,8 +94,6 @@ type pgsComb struct {
 	running bool
 	perFn   float64 // bytes written per accepted fn, moving average (loop only)
 }
-
-var pgsCombs sync.Map // part -> *pgsComb
 
 // probe: run fn until its first key access that names a volume.
 type probeTx struct{ part int }
@@ -161,7 +160,7 @@ func (k *pgKV) groupUpdate(fn func(Tx) (any, error), hi bool) (any, []byte, int,
 		it.err, it.res, it.stamp, it.panicV = nil, nil, nil, nil
 		it.attempts++
 		if len(it.parts) == 1 {
-			v, _ := pgsCombs.LoadOrStore(it.parts[0], &pgsComb{k: k, part: it.parts[0]})
+			v, _ := k.combs.LoadOrStore(it.parts[0], &pgsComb{k: k, part: it.parts[0]})
 			v.(*pgsComb).enqueue(it)
 		} else {
 			go k.runGroup(it.parts, []*gItem{it})
@@ -323,11 +322,80 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 	}
 	defer finish(c)
 	base := &pgTx{kv: k, conn: c, ctx: ctx, w: map[string]*ovl{}, began: true, needPart: -1}
+	// The fns run first WITHOUT the partition lock (the pre-run), each on
+	// the committed state, their reads sharing round trips. Then the lock
+	// is taken, and with it the heads and the stamp, in one round trip. A
+	// head that has not moved since the pre-run's first read means no
+	// group committed to these partitions in between: every pre-run read
+	// is what it would read now. Otherwise every store read the pre-run
+	// made is read again under the lock, in one round trip, and a fn whose
+	// reads all come back the same keeps its result (it is a function of
+	// what it read). A fn that read anything that changed, read head (fn
+	// 0: when it moved; others need the stamp), or declared a conflict it
+	// did not read (when the head moved), is run again under the lock (those
+	// side by side), as is any fn that read what an earlier fn of the group
+	// wrote (one by one, after the fns before it). Commit
+	// order and stamps are unchanged: S is taken under the lock, and the
+	// lock is held to the commit.
 	var S int64
 	prev := map[int]int64{}
+	var h0 []int64
 	if len(parts) > 0 {
 		b := &pgx.Batch{}
 		b.Queue(`BEGIN ISOLATION LEVEL READ COMMITTED`)
+		b.Queue(`SELECT array_agg(s ORDER BY p) FROM sfs_heads WHERE p = ANY($1::int4[])`, parts)
+		br := c.SendBatch(ctx, b)
+		_, err = br.Exec()
+		if err == nil {
+			err = br.QueryRow().Scan(&h0)
+		}
+		if cerr := br.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			failAll(wrapPg(err, false))
+			return
+		}
+		for i, p := range parts {
+			prev[p] = h0[i]
+		}
+	} else {
+		if _, err := c.Exec(ctx, `BEGIN ISOLATION LEVEL READ COMMITTED`); err != nil {
+			failAll(wrapPg(err, false))
+			return
+		}
+	}
+	g := &pgsGroup{parts: parts, prev: prev}
+	chs := make([]*pgsTx, len(items))
+	runs := make([]childRun, len(items))
+	side := func(idx []int) {
+		base.runSide(idx, func(i int) {
+			chs[i] = &pgsTx{base: base, g: g, idx: i, w: map[string]*ovl{}, needPart: -1, track: true}
+			pgTrips.fns.Add(1)
+			runs[i].res, runs[i].err, runs[i].pv = runChild(items[i].fn, chs[i])
+		})
+	}
+	if len(items) > 1 || len(parts) > 0 {
+		base.prerun = len(parts) > 0
+		all := make([]int, len(items))
+		for i := range all {
+			all[i] = i
+		}
+		side(all)
+		base.prerun = false
+		if base.berr != nil { // the store failed: the whole group re-runs
+			failAll(base.berr)
+			return
+		}
+	}
+	tPre := time.Now()
+	tGrant := tPre
+	valid := make([]bool, len(items))
+	for i := range valid {
+		valid[i] = true
+	}
+	if len(parts) > 0 {
+		b := &pgx.Batch{}
 		b.Queue(`SELECT count(pg_advisory_xact_lock(`+pgLockClass+`, p)) FROM unnest($1::int4[]) p`, parts)
 		b.Queue(`SELECT array_agg(s ORDER BY p) FROM sfs_heads WHERE p = ANY($1::int4[])`, parts)
 		b.Queue(`SELECT nextval('sfs_stamp_g')`)
@@ -335,9 +403,6 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 		br := c.SendBatch(ctx, b)
 		var hs []int64
 		_, err = br.Exec()
-		if err == nil {
-			_, err = br.Exec()
-		}
 		if err == nil {
 			err = br.QueryRow().Scan(&hs)
 		}
@@ -351,43 +416,45 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 			failAll(wrapPg(err, false))
 			return
 		}
+		tGrant = time.Now()
+		same := slices.Equal(hs, h0)
 		for i, p := range parts {
 			prev[p] = hs[i]
 		}
-	} else {
-		if _, err := c.Exec(ctx, `BEGIN ISOLATION LEVEL READ COMMITTED`); err != nil {
-			failAll(wrapPg(err, false))
-			return
+		g.S = S
+		if same {
+			pgTrips.preSame.Add(1)
+		}
+		for i, ch := range chs {
+			if ch != nil && (ch.readHead && (i > 0 || !same) || ch.declared && !same) {
+				valid[i] = false
+			}
+		}
+		if !same {
+			if err := base.revalidate(chs, valid); err != nil {
+				failAll(err)
+				return
+			}
+		}
+		// the fns the pre-run cannot vouch for run again, side by side,
+		// on the state under the lock
+		var again []int
+		for i, ch := range chs {
+			if !valid[i] && ch != nil && ch.needPart < 0 {
+				again = append(again, i)
+			}
+		}
+		if len(again) > 0 {
+			pgTrips.preStale.Add(int64(len(again)))
+			side(again)
+			if base.berr != nil {
+				failAll(base.berr)
+				return
+			}
 		}
 	}
-	tLock := time.Now()
-	pgLockWait.add(tLock.Sub(t0))
-	g := &pgsGroup{parts: parts, prev: prev, S: S}
-	// Every fn runs at once, each against the state before the group, so
-	// their reads share round trips (resolve flushes every fn's pending
-	// reads). Then, in group order, a fn whose reads did not touch a key an
-	// earlier accepted fn wrote has the result it would have had running
-	// after them, and is accepted as is; any other is run again, alone, on
-	// top of the accepted writes (the serial order the lock gives).
-	chs := make([]*pgsTx, len(items))
-	runs := make([]childRun, len(items))
-	if len(items) > 1 {
-		var wg sync.WaitGroup
-		for i, it := range items {
-			chs[i] = &pgsTx{base: base, g: g, idx: i, w: map[string]*ovl{}, needPart: -1, track: true}
-			wg.Add(1)
-			go func(i int, fn func(Tx) (any, error)) {
-				defer wg.Done()
-				pgTrips.fns.Add(1)
-				runs[i].res, runs[i].err, runs[i].pv = runChild(fn, chs[i])
-			}(i, it.fn)
-		}
-		wg.Wait()
-		if base.berr != nil { // the store failed: the whole group re-runs
-			failAll(base.berr)
-			return
-		}
-	}
+	pgLockWait.add(tGrant.Sub(tPre))
+	tLock := tGrant
 	var wr groupWrites
 	var ok []*gItem
 	for i, it := range items {
@@ -398,7 +465,9 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 		}
 		ch := chs[i]
 		res, ferr, pv := runs[i].res, runs[i].err, runs[i].pv
-		if ch == nil || wr.stale(ch) {
+		if ch != nil && ch.needPart >= 0 {
+			// handed back below: it needs another partition's lock
+		} else if ch == nil || wr.stale(ch) {
 			if ch != nil {
 				pgTrips.reruns.Add(1)
 			}
@@ -409,6 +478,8 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 				failAll(base.berr)
 				return
 			}
+		} else if len(parts) > 0 && valid[i] {
+			pgTrips.preOK.Add(1)
 		}
 		switch {
 		case pv != nil:
@@ -524,6 +595,58 @@ func (g *pgsGroup) head(p, idx int) []byte {
 	return b
 }
 
+// revalidate reads again, in one round trip under the lock, every store
+// read the pre-run fns made, and clears valid[i] for a fn whose read came
+// back different (or never came back).
+func (t *pgTx) revalidate(chs []*pgsTx, valid []bool) error {
+	type pair struct {
+		i       int
+		was, is *pgRead
+	}
+	var ps []pair
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for i, ch := range chs {
+		if ch == nil || !valid[i] {
+			continue
+		}
+		for _, r := range ch.sreads {
+			if !r.done || r.err != nil || r.kind == 'c' || r.kind == 'h' {
+				valid[i] = false
+				break
+			}
+			x := &pgRead{kind: r.kind, key: r.key, end: r.end, limit: r.limit, rev: r.rev, ov: r.ov, cl: r.cl, logRange: r.logRange}
+			ps = append(ps, pair{i, r, x})
+			t.pend = append(t.pend, x)
+		}
+	}
+	if len(t.pend) == 0 {
+		return nil
+	}
+	if err := t.flushLocked(nil); err != nil {
+		return err
+	}
+	for _, p := range ps {
+		if !valid[p.i] {
+			continue
+		}
+		var same bool
+		switch p.was.kind {
+		case 'r':
+			same = len(p.was.rawKVs) == len(p.is.rawKVs)
+			for j := 0; same && j < len(p.was.rawKVs); j++ {
+				same = bytes.Equal(p.was.rawKVs[j].Key, p.is.rawKVs[j].Key) && bytes.Equal(p.was.rawKVs[j].Value, p.is.rawKVs[j].Value)
+			}
+		default:
+			same = bytes.Equal(p.was.raw, p.is.raw)
+		}
+		if !same {
+			valid[p.i] = false
+		}
+	}
+	return nil
+}
+
 // ---------------- the per-fn write layer ----------------
 
 type gop struct {
@@ -551,6 +674,12 @@ type pgsTx struct {
 	track bool
 	rk    [][]byte    // keys read
 	rr    [][2][]byte // ranges read
+
+	// pre-run (before the lock): the store reads it made, whether it read
+	// head, whether it declared a conflict it did not read
+	sreads   []*pgRead
+	readHead bool
+	declared bool
 }
 
 type childRun struct {
@@ -679,6 +808,9 @@ func (c *pgsTx) get(key []byte) Future {
 	c.guard(key)
 	cls := classOf(key)
 	if cls.head {
+		c.mu.Lock()
+		c.readHead = true
+		c.mu.Unlock()
 		return doneFut{c.g.head(partOf(key), c.idx)}
 	}
 	c.mu.Lock()
@@ -706,6 +838,9 @@ func (c *pgsTx) get(key []byte) Future {
 			r.local = append([]pgDelta(nil), o.deltas...)
 		}
 	}
+	c.mu.Lock()
+	c.sreads = append(c.sreads, r)
+	c.mu.Unlock()
 	c.base.mu.Lock()
 	c.base.pend = append(c.base.pend, r)
 	c.base.mu.Unlock()
@@ -748,6 +883,7 @@ func (c *pgsTx) rangeRead(b, e []byte, limit int, rev bool) RangeFuture {
 	}
 	base.pend = append(base.pend, r)
 	base.mu.Unlock()
+	c.sreads = append(c.sreads, r)
 	c.mu.Unlock()
 	pgRangeTag(b)
 	return pgRangeFut{base, r}
@@ -759,8 +895,14 @@ func (c *pgsTx) SnapGetRange(b, e []byte, l int) RangeFuture { return c.rangeRea
 
 // conflicts: the volume lock serializes groups; inside a group they are
 // checked like reads
-func (c *pgsTx) AddReadConflictKey(k []byte)      { c.guard(k); c.read(k) }
-func (c *pgsTx) AddReadConflictRange(b, e []byte) { c.guard(b); c.readRange(b, e) }
+func (c *pgsTx) AddReadConflictKey(k []byte)      { c.guard(k); c.read(k); c.declare() }
+func (c *pgsTx) AddReadConflictRange(b, e []byte) { c.guard(b); c.readRange(b, e); c.declare() }
+
+func (c *pgsTx) declare() {
+	c.mu.Lock()
+	c.declared = true
+	c.mu.Unlock()
+}
 
 func (c *pgsTx) Set(k, v []byte) {
 	c.guard(k)

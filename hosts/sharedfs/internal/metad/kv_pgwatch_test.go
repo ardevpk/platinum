@@ -133,7 +133,7 @@ func TestPgWatchNewWatchStale(t *testing.T) {
 	got := pgStats.notifyGot.Load()
 	ring(t, b, key)
 	pgWaitFor(t, "notification", 2*time.Second, func() bool { return pgStats.notifyGot.Load() >= got+2 }) // a's and b's listeners
-	time.Sleep(50 * time.Millisecond)                                                                   // a's poll took it, unwatched
+	time.Sleep(50 * time.Millisecond)                                                                     // a's poll took it, unwatched
 	ch, cancel := a.Watch(key, old)
 	defer cancel()
 	if !fired(ch, 2*time.Second) {

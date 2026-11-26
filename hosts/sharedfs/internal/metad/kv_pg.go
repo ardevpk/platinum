@@ -156,7 +156,8 @@ func PgStats() map[string]any {
 		"unknown": pgStats.unknown.Load(), "compactions": pgStats.compactions.Load(), "polls": pgStats.polls.Load(),
 		"watch_keys": pgStats.watchKeys.Load(), "watch_full": pgStats.watchFull.Load(),
 		"notify_sent": pgStats.notifySent.Load(), "notify_got": pgStats.notifyGot.Load(), "watch_live": pgWatchLive.Load(),
-		"lock_wait": pgLockWait.pcts(), "lock_hold": pgLockHold.pcts(), "group_deferred": pgTrips.deferred.Load()}
+		"lock_wait": pgLockWait.pcts(), "lock_hold": pgLockHold.pcts(), "group_deferred": pgTrips.deferred.Load(),
+		"prerun_trips": pgTrips.pre.Load(), "prerun_ok": pgTrips.preOK.Load(), "prerun_stale": pgTrips.preStale.Load(), "prerun_same_head": pgTrips.preSame.Load()}
 }
 
 const pgSchema = `
@@ -188,6 +189,7 @@ type pgKV struct {
 	w        *pgWatcher
 	compactQ chan string
 	dcount   sync.Map // delta key -> *atomic.Int64 (deltas written since last compaction)
+	combs    sync.Map // group mode: partition -> *pgsComb (kv_pgs.go)
 }
 
 // pgLockClass is the first key of every advisory lock this backend takes
@@ -449,6 +451,11 @@ type pgRead struct {
 	kvs      []KVPair
 	err      error
 	logRange bool
+	// the store's answer before the read's own writes were applied (a
+	// group's pre-run is checked against it under the lock): g/x val,
+	// d the folded store value, r the rows
+	raw    []byte
+	rawKVs []KVPair
 }
 
 type ovlAt struct {
@@ -457,29 +464,34 @@ type ovlAt struct {
 }
 
 type pgTx struct {
-	kv         *pgKV
-	conn       *pgxpool.Conn
-	ctx        context.Context
-	ro         bool
-	readIso    string
-	mu         sync.Mutex
-	began      bool
-	xmin       uint64
-	pend       []*pgRead
-	w          map[string]*ovl
-	cleared    [][2][]byte
-	vsk        []vsOp
-	vsv        []vsOp
-	usedVS     bool
-	wrote      bool
-	berr       error          // sticky error: the transaction is dead
-	locked     bool           // holds the session-level shared stamp lock (commit order)
-	prelock    []int          // partitions to lock at the snapshot (retry hint)
-	parts      []int          // partitions locked at the snapshot
-	heads      map[int]uint64 // their last stamps
-	needPart   int            // a head read of a partition not locked: retry with it
-	groupHead  int64          // pgs: set these partitions' head rows to groupHead at commit
-	groupParts []int
+	kv      *pgKV
+	conn    *pgxpool.Conn
+	ctx     context.Context
+	ro      bool
+	readIso string
+	mu      sync.Mutex
+	began   bool
+	xmin    uint64
+	pend    []*pgRead
+	w       map[string]*ovl
+	cleared [][2][]byte
+	prerun  bool // a group's pre-run: its reads go out before the lock
+	// fns running side by side on this transaction, and those of them
+	// waiting on a read (resolve)
+	active, waiting int
+	wc              *sync.Cond
+	vsk             []vsOp
+	vsv             []vsOp
+	usedVS          bool
+	wrote           bool
+	berr            error          // sticky error: the transaction is dead
+	locked          bool           // holds the session-level shared stamp lock (commit order)
+	prelock         []int          // partitions to lock at the snapshot (retry hint)
+	parts           []int          // partitions locked at the snapshot
+	heads           map[int]uint64 // their last stamps
+	needPart        int            // a head read of a partition not locked: retry with it
+	groupHead       int64          // pgs: set these partitions' head rows to groupHead at commit
+	groupParts      []int
 }
 
 type pgFut struct {
@@ -694,17 +706,71 @@ func (t *pgTx) SetVersionstampedValue(key []byte, val []byte, off int) {
 	t.vsv = append(t.vsv, vsOp{append([]byte(nil), key...), append([]byte(nil), val...), off})
 }
 
+// pgWaveWait: the longest a group's fn waits for the others to reach a
+// read before its own reads go out alone.
+const pgWaveWait = 2 * time.Millisecond
+
 // resolve sends every pending read (one round trip) if r is not done yet.
+// While a group's fns run side by side (active > 1), a fn that needs a read
+// waits until every running fn is waiting on one (or pgWaveWait), so their
+// reads share the round trip: a group then costs about its longest chain of
+// dependent reads in round trips, not the sum of every fn's chain.
 func (t *pgTx) resolve(r *pgRead) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.active > 1 && !r.done {
+		end := time.Now().Add(pgWaveWait)
+		t.waiting++
+		for !r.done && t.waiting < t.active && time.Now().Before(end) {
+			tm := time.AfterFunc(time.Until(end), t.wake)
+			t.wc.Wait()
+			tm.Stop()
+		}
+		t.waiting--
+	}
 	if r.done {
 		return r.err
 	}
-	if err := t.flushLocked(nil); err != nil {
+	err := t.flushLocked(nil)
+	if t.wc != nil {
+		t.wc.Broadcast()
+	}
+	if err != nil {
 		return err
 	}
 	return r.err
+}
+
+func (t *pgTx) wake() {
+	t.mu.Lock()
+	t.wc.Broadcast()
+	t.mu.Unlock()
+}
+
+// runSide runs fns[i] for each i in idx side by side on t, their reads
+// batched (resolve), and waits for all of them.
+func (t *pgTx) runSide(idx []int, run func(i int)) {
+	t.mu.Lock()
+	if t.wc == nil {
+		t.wc = sync.NewCond(&t.mu)
+	}
+	t.active = len(idx)
+	t.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, i := range idx {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			defer func() {
+				t.mu.Lock()
+				t.active--
+				t.wc.Broadcast()
+				t.mu.Unlock()
+			}()
+			run(i)
+		}(i)
+	}
+	wg.Wait()
 }
 
 const sqlXmin = `SELECT pg_snapshot_xmin(pg_current_snapshot())::text::bigint`
@@ -815,7 +881,9 @@ func (t *pgTx) flushLocked(tail func(b *pgx.Batch) func(br pgx.BatchResults) err
 	if tail != nil {
 		readTail = tail(b)
 	}
-	if tail == nil {
+	if tail == nil && t.prerun {
+		pgTrips.pre.Add(1)
+	} else if tail == nil {
 		pgTrips.read.Add(1)
 	} else {
 		pgTrips.commit.Add(1)
@@ -867,6 +935,7 @@ func (t *pgTx) flushLocked(tail func(b *pgx.Batch) func(br pgx.BatchResults) err
 			for _, r := range pend {
 				if r.kind == 'g' || r.kind == 'x' {
 					r.done, r.val = true, got[string(r.key)]
+					r.raw = r.val
 				}
 			}
 			pgTrips.multiGets.Add(int64(len(gets)))
@@ -924,7 +993,7 @@ func (t *pgTx) readOne(br pgx.BatchResults, r *pgRead) error {
 			err = nil
 			v = nil
 		}
-		r.val = v
+		r.val, r.raw = v, v
 		return err
 	case 'd':
 		var v []byte
@@ -937,6 +1006,7 @@ func (t *pgTx) readOne(br pgx.BatchResults, r *pgRead) error {
 		for i := range ops {
 			all = append(all, pgDelta{ops[i], ds[i]})
 		}
+		r.raw = fold(v, all)
 		all = append(all, r.local...)
 		r.val = fold(v, all)
 		return nil
@@ -966,6 +1036,7 @@ func (t *pgTx) readOne(br pgx.BatchResults, r *pgRead) error {
 		c := tagOf(r.key)
 		c.rangeRows.Add(int64(len(out)))
 		c.rangeBytes.Add(nb)
+		r.rawKVs = append([]KVPair(nil), out...)
 		r.kvs = t.mergeRange(r, out)
 		return nil
 	}
@@ -1133,7 +1204,12 @@ var pgLockHold, pgLockWait, pgSnapWait tring
 
 // pgTrips: round trips to Postgres (reads inside transactions, commit
 // batches, group starts) and functions run (pgs), for per-op counts
-var pgTrips struct{ read, commit, start, fns, reruns, deferred, multiGets atomic.Int64 }
+// pre: read round trips of group pre-runs (before the lock); preOK /
+// preStale: pre-run fns accepted as run / re-run under the lock.
+var pgTrips struct {
+	read, commit, start, fns, reruns, deferred, multiGets atomic.Int64
+	pre, preOK, preStale, preSame                         atomic.Int64
+}
 
 func pgStatsLogger() {
 	var lastU, lastR, lastS int64
@@ -1143,10 +1219,12 @@ func pgStatsLogger() {
 		c := txStats.commit.pcts()
 		log.Printf("pgstat updates=%d retries=%d ser_fail=%d d_updates=%d d_retries=%d d_serfail=%d deadlock=%d unknown=%d multipart=%d "+
 			"commit_us=%d/%d lockhold_us=%d/%d lockwait_us=%d/%d snapwait_us=%d/%d group_fns=%d group_reruns=%d group_deferred=%d "+
-			"polls=%d watch_keys=%d watch_full=%d notify_sent=%d notify_got=%d watch_live=%d",
+			"polls=%d watch_keys=%d watch_full=%d notify_sent=%d notify_got=%d watch_live=%d "+
+			"prerun_trips=%d prerun_ok=%d prerun_stale=%d prerun_same_head=%d lock_trips=%d group_starts=%d",
 			u, r, sf, u-lastU, r-lastR, sf-lastS, pgStats.deadlock.Load(), pgStats.unknown.Load(), pgStats.multiPart.Load(),
 			c["p50_us"], c["p99_us"], h["p50_us"], h["p99_us"], w["p50_us"], w["p99_us"], sw["p50_us"], sw["p99_us"], pgTrips.fns.Load(), pgTrips.reruns.Load(), pgTrips.deferred.Load(),
-			pgStats.polls.Load(), pgStats.watchKeys.Load(), pgStats.watchFull.Load(), pgStats.notifySent.Load(), pgStats.notifyGot.Load(), pgWatchLive.Load())
+			pgStats.polls.Load(), pgStats.watchKeys.Load(), pgStats.watchFull.Load(), pgStats.notifySent.Load(), pgStats.notifyGot.Load(), pgWatchLive.Load(),
+			pgTrips.pre.Load(), pgTrips.preOK.Load(), pgTrips.preStale.Load(), pgTrips.preSame.Load(), pgTrips.read.Load(), pgTrips.start.Load())
 		lastU, lastR, lastS = u, r, sf
 	}
 }
