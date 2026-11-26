@@ -47,12 +47,12 @@ package metad
 
 import (
 	"context"
-	"sync"
 	crand "crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"time"
 
