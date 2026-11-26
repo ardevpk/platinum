@@ -157,7 +157,8 @@ func PgStats() map[string]any {
 		"watch_keys": pgStats.watchKeys.Load(), "watch_full": pgStats.watchFull.Load(),
 		"notify_sent": pgStats.notifySent.Load(), "notify_got": pgStats.notifyGot.Load(), "watch_live": pgWatchLive.Load(),
 		"lock_wait": pgLockWait.pcts(), "prerun": pgPreRun.pcts(), "prerun_stale_tags": pgStaleTagsOut(), "group_fns": pgsGroupSize.pcts(), "lock_hold": pgLockHold.pcts(), "group_deferred": pgTrips.deferred.Load(),
-		"prerun_trips": pgTrips.pre.Load(), "prerun_ok": pgTrips.preOK.Load(), "prerun_stale": pgTrips.preStale.Load(), "prerun_same_head": pgTrips.preSame.Load()}
+		"prerun_trips": pgTrips.pre.Load(), "prerun_ok": pgTrips.preOK.Load(), "prerun_stale": pgTrips.preStale.Load(), "prerun_same_head": pgTrips.preSame.Load(),
+		"prerun_trip_tags": pgStaleTagsMap(&pgPreTags), "lock_folded": pgTrips.folded.Load(), "lock_folded_reads": pgTrips.lockReads.Load(), "group_pipeline": pgsPipeline, "group_work_ms": pgsGroupWork.Milliseconds()}
 }
 
 const pgSchema = `
@@ -477,6 +478,9 @@ type pgTx struct {
 	w       map[string]*ovl
 	cleared [][2][]byte
 	prerun  bool // a group's pre-run: its reads go out before the lock
+	// lead: statements the next flush sends before its reads (a group's
+	// lock, so the reads after it run under the lock in the same trip)
+	lead func(b *pgx.Batch) func(br pgx.BatchResults) error
 	// fns running side by side on this transaction, and those of them
 	// waiting on a read (resolve)
 	active, waiting int
@@ -784,11 +788,15 @@ func (t *pgTx) flushLocked(tail func(b *pgx.Batch) func(br pgx.BatchResults) err
 	}
 	pend := t.pend
 	t.pend = nil
-	if len(pend) == 0 && t.began && tail == nil {
+	if len(pend) == 0 && t.began && tail == nil && t.lead == nil {
 		return nil
 	}
 	b := &pgx.Batch{}
 	first := !t.began
+	var readLead func(br pgx.BatchResults) error
+	if t.lead != nil && !first {
+		readLead = t.lead(b)
+	}
 	if first {
 		if pgGroup {
 			// heads are rows written by the groups: exact for the snapshot, no lock
@@ -882,8 +890,11 @@ func (t *pgTx) flushLocked(tail func(b *pgx.Batch) func(br pgx.BatchResults) err
 	if tail != nil {
 		readTail = tail(b)
 	}
-	if tail == nil && t.prerun {
+	if readLead != nil {
+		pgTrips.lockReads.Add(int64(len(pend)))
+	} else if tail == nil && t.prerun {
 		pgTrips.pre.Add(1)
+		pgPreTripTags(pend)
 	} else if tail == nil {
 		pgTrips.read.Add(1)
 	} else {
@@ -914,6 +925,11 @@ func (t *pgTx) flushLocked(tail func(b *pgx.Batch) func(br pgx.BatchResults) err
 			}
 			t.xmin = uint64(x)
 			t.began = true
+		}
+		if readLead != nil {
+			if err := readLead(br); err != nil {
+				return err
+			}
 		}
 		if multi {
 			rows, err := br.Query()
@@ -1205,6 +1221,29 @@ func headsSQL(parts []int) string {
 // per group, in µs units of the ring.
 var pgLockHold, pgLockWait, pgSnapWait, pgPreRun tring
 
+// pgPreTags: pre-run round trips by the kinds of key they read (each kind
+// counted once per trip): which reads make a pre-run's chain long.
+var pgPreTags sync.Map // tag -> *atomic.Int64
+
+func pgPreTripTags(pend []*pgRead) {
+	seen := map[string]bool{}
+	for _, r := range pend {
+		tg := keyTag(r.key)
+		if seen[tg] {
+			continue
+		}
+		seen[tg] = true
+		v, _ := pgPreTags.LoadOrStore(tg, new(atomic.Int64))
+		v.(*atomic.Int64).Add(1)
+	}
+}
+
+func pgStaleTagsMap(m *sync.Map) map[string]int64 {
+	out := map[string]int64{}
+	m.Range(func(k, v any) bool { out[k.(string)] = v.(*atomic.Int64).Load(); return true })
+	return out
+}
+
 // pgTrips: round trips to Postgres (reads inside transactions, commit
 // batches, group starts) and functions run (pgs), for per-op counts
 // pre: read round trips of group pre-runs (before the lock); preOK /
@@ -1212,6 +1251,7 @@ var pgLockHold, pgLockWait, pgSnapWait, pgPreRun tring
 var pgTrips struct {
 	read, commit, start, fns, reruns, deferred, multiGets atomic.Int64
 	pre, preOK, preStale, preSame                         atomic.Int64
+	folded, lockReads                                     atomic.Int64 // groups whose check rode the lock's trip; reads it carried
 }
 
 func pgStatsLogger() {

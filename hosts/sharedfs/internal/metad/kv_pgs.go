@@ -51,8 +51,32 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// at most 0xfffe: fn i's stamp is (S, i), and 0xffff marks a reader's head
-var pgsGroupMax = min(pgEnvInt("SFS_PG_GROUP", 256), 0xfffe)
+// at most 0xfffe: fn i's stamp is (S, i), and 0xffff marks a reader's head.
+// A ceiling only: a group is sized by the bytes it writes (pgsGroupBytes)
+// and the time its fns hold the lock (pgsGroupWork), so a fixed count no
+// longer caps a volume's write rate at count / lock hold.
+var pgsGroupMax = min(pgEnvInt("SFS_PG_GROUP", 4096), 0xfffe)
+
+// pgsGroupWork: the time a group's fns may spend under the lock (checking
+// the pre-run, re-running stale fns, merging writes) before the commit is
+// sent. The combiner takes as many fns as fit by the time its recent fns
+// took each (pgsComb.perFnUs); the commit's own round trip is not counted,
+// so the cap does not shrink groups as the store gets farther away.
+var pgsGroupWork = time.Duration(pgEnvInt("SFS_PG_GROUP_WORK_MS", 100)) * time.Millisecond
+
+// pgsPipeline: groups of one volume a metad has in flight at once. Group
+// N+1 runs its pre-run (reads, before the lock) while group N holds the lock
+// and commits, and queues its lock statement behind N's: the store hands the
+// lock over at N's COMMIT, with no client round trip between the two.
+var pgsPipeline = max(1, pgEnvInt("SFS_PG_PIPELINE", 3))
+
+// pgsOverlapMin: fns queued behind a group still in its pre-run that start
+// a second pre-run beside it. A pre-run is a chain of dependent reads (tens
+// of round trips for a fencing walk), longer than the lock and commit; with
+// one pre-run at a time it, not the lock, bounded a volume's groups per
+// second. A backlog this deep is worth a group of its own; a shorter one
+// waits and rides the next group (fewer, larger groups for the lock).
+var pgsOverlapMin = max(1, pgEnvInt("SFS_PG_OVERLAP_MIN", 64))
 
 var pgsGroupSize tring // ops per group transaction
 
@@ -88,12 +112,15 @@ type gItem struct {
 }
 
 type pgsComb struct {
-	k       *pgKV
-	part    int
-	mu      sync.Mutex
-	q       []*gItem
-	running bool
-	perFn   float64 // bytes written per accepted fn, moving average (loop only)
+	k         *pgKV
+	part      int
+	mu        sync.Mutex
+	q         []*gItem
+	inflight  int     // groups started and not yet returned (<= pgsPipeline)
+	preparing int     // groups in their pre-run: the next starts when they take the lock
+	perFn     float64 // bytes written per accepted fn, moving average
+	perFnUs   float64 // µs under the lock per accepted fn, moving average
+	moved     bool    // the last group found the heads moved since its pre-run
 }
 
 // probe: run fn until its first key access that names a volume.
@@ -214,17 +241,13 @@ func (c *pgsComb) enqueue(it *gItem) {
 	} else {
 		c.q = append(c.q, it)
 	}
-	if !c.running {
-		c.running = true
-		go c.loop()
-	}
+	c.startLocked()
 	c.mu.Unlock()
 }
 
 // requeue puts fns a group did not take back at the head of the queue, in
 // their order, behind any priority fn queued meanwhile.
-func (c *pgsComb) requeue(its []*gItem) {
-	c.mu.Lock()
+func (c *pgsComb) requeueLocked(its []*gItem) {
 	n := 0
 	for n < len(c.q) && c.q[n].hi {
 		n++
@@ -232,55 +255,118 @@ func (c *pgsComb) requeue(its []*gItem) {
 	q := make([]*gItem, 0, len(c.q)+len(its))
 	q = append(append(append(q, c.q[:n]...), its...), c.q[n:]...)
 	c.q = q
+}
+
+// startLocked starts the next group when fns are queued, fewer than
+// pgsPipeline are in flight, and no group of this volume is in its pre-run
+// (or pgsOverlapMin fns wait). The fns that arrive during a pre-run wait for
+// it to reach the lock, then ride one group. A
+// priority fn (lease renew, release) at the head starts its group at once,
+// one past the depth: it waits for the lock, not for another group's pre-run.
+func (c *pgsComb) startLocked() {
+	if len(c.q) == 0 {
+		return
+	}
+	if hi := c.q[0].hi; hi && c.inflight > pgsPipeline || !hi && (c.inflight >= pgsPipeline || c.preparing > 0 && len(c.q) < pgsOverlapMin) {
+		return
+	}
+	batch := c.takeLocked()
+	c.inflight++
+	c.preparing++
+	go c.run(batch)
+}
+
+// takeLocked takes the next group's fns off the queue.
+func (c *pgsComb) takeLocked() []*gItem {
+	n := min(len(c.q), pgsGroupMax)
+	if c.perFn > 0 {
+		n = max(1, min(n, int(float64(pgsGroupBytes)/c.perFn)+1))
+	}
+	if c.perFnUs > 0 {
+		n = max(1, min(n, int(float64(pgsGroupWork.Microseconds())/c.perFnUs)+1))
+	}
+	if c.q[0].alone {
+		n = 1
+	} else {
+		// an item to run alone ends the group before it
+		for i := 1; i < n; i++ {
+			if c.q[i].alone {
+				n = i
+				break
+			}
+		}
+	}
+	if c.q[0].hi && !c.q[0].alone {
+		// high-priority items (lease renew, release) sit at the head
+		// (enqueue) and ride a group of their own: a renew waits for
+		// the group in progress, never for a full group of bulk work
+		// queued beside it, so a slow store delays it by one small
+		// transaction rather than two large ones
+		h := 1
+		for h < n && c.q[h].hi && !c.q[h].alone {
+			h++
+		}
+		n = h
+	}
+	batch := append([]*gItem(nil), c.q[:n]...)
+	c.q = c.q[n:]
+	return batch
+}
+
+func (c *pgsComb) run(batch []*gItem) {
+	var once sync.Once
+	ready := func() {
+		once.Do(func() {
+			c.mu.Lock()
+			c.preparing--
+			c.startLocked()
+			c.mu.Unlock()
+		})
+	}
+	// expect: the heads will have moved by the time this group holds the
+	// lock (a group of this metad is ahead of it, or the last one found
+	// another writer's commit), so its pre-run is checked in the lock's
+	// round trip
+	expect := func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.inflight > 1 || c.moved
+	}
+	rest, st := c.k.runGroupP([]int{c.part}, batch, &groupHooks{ready: ready, expect: expect})
+	ready()
+	c.mu.Lock()
+	c.inflight--
+	if len(rest) > 0 {
+		c.requeueLocked(rest)
+	}
+	if st.took > 0 {
+		c.perFn = 0.7*c.perFn + 0.3*float64(st.wrote)/float64(st.took)
+		c.perFnUs = 0.7*c.perFnUs + 0.3*float64(st.work.Microseconds())/float64(st.took)
+	}
+	if st.locked {
+		c.moved = st.moved
+	}
+	c.startLocked()
 	c.mu.Unlock()
 }
 
-func (c *pgsComb) loop() {
-	for {
-		c.mu.Lock()
-		if len(c.q) == 0 {
-			c.running = false
-			c.mu.Unlock()
-			return
-		}
-		n := min(len(c.q), pgsGroupMax)
-		if c.perFn > 0 {
-			n = max(1, min(n, int(float64(pgsGroupBytes)/c.perFn)+1))
-		}
-		if c.q[0].alone {
-			n = 1
-		} else {
-			// an item to run alone ends the group before it
-			for i := 1; i < n; i++ {
-				if c.q[i].alone {
-					n = i
-					break
-				}
-			}
-		}
-		if c.q[0].hi && !c.q[0].alone {
-			// high-priority items (lease renew, release) sit at the head
-			// (enqueue) and ride a group of their own: a renew waits for
-			// the group in progress, never for a full group of bulk work
-			// queued beside it, so a slow store delays it by one small
-			// transaction rather than two large ones
-			h := 1
-			for h < n && c.q[h].hi && !c.q[h].alone {
-				h++
-			}
-			n = h
-		}
-		batch := append([]*gItem(nil), c.q[:n]...)
-		c.q = c.q[n:]
-		c.mu.Unlock()
-		rest, wrote, took := c.k.runGroup([]int{c.part}, batch)
-		if len(rest) > 0 {
-			c.requeue(rest)
-		}
-		if took > 0 {
-			c.perFn = 0.7*c.perFn + 0.3*float64(wrote)/float64(took)
-		}
-	}
+// groupHooks: how a volume's combiner follows its group. ready is called
+// once the group's pre-run is done and it goes for the lock (the next group
+// may start its pre-run); expect says whether to check the pre-run in the
+// lock's round trip.
+type groupHooks struct {
+	ready  func()
+	expect func() bool
+}
+
+// testGroupLocked: tests hold a group here, holding its volume's lock.
+var testGroupLocked atomic.Pointer[func()]
+
+type groupStats struct {
+	wrote, took int
+	work        time.Duration // under the lock, from the grant to the commit sent
+	locked      bool          // the lock was taken (moved is known)
+	moved       bool          // the heads had moved since the pre-run
 }
 
 // runGroup runs items in one transaction holding the locks of parts (sorted).
@@ -288,6 +374,13 @@ func (c *pgsComb) loop() {
 // (their done channels are still open), and the bytes written by the took
 // items it committed.
 func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took int) {
+	rest, st := k.runGroupP(parts, items, nil)
+	return rest, st.wrote, st.took
+}
+
+// runGroupP is runGroup with the combiner's hooks (nil: none).
+func (k *pgKV) runGroupP(parts []int, items []*gItem, hk *groupHooks) (rest []*gItem, st groupStats) {
+	var wrote int
 	// Each item's done channel of THIS attempt. An item handed back early
 	// (it needs another partition) is re-queued by groupUpdate with a new
 	// channel while this group goes on; failing the group later must not
@@ -406,30 +499,64 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 	for i := range valid {
 		valid[i] = true
 	}
+	if hk != nil && hk.ready != nil {
+		hk.ready() // the next group may start its pre-run
+	}
 	if len(parts) > 0 {
-		b := &pgx.Batch{}
-		b.Queue(`SELECT count(pg_advisory_xact_lock(`+pgLockClass+`, p)) FROM unnest($1::int4[]) p`, parts)
-		b.Queue(`SELECT array_agg(s ORDER BY p) FROM sfs_heads WHERE p = ANY($1::int4[])`, parts)
-		b.Queue(`SELECT CASE WHEN max(s) < $2 THEN $2 ELSE nextval('sfs_stamp_g') END FROM sfs_heads WHERE p = ANY($1::int4[])`, parts, S0)
-		pgTrips.start.Add(1)
-		br := c.SendBatch(ctx, b)
+		// The lock, the heads and the stamp in one round trip. When the
+		// heads are expected to have moved (a group ahead of this one, or
+		// another writer), every store read of the pre-run is read again
+		// in that same round trip, under the lock (statements of a batch
+		// run in order, the reads after the lock's grant): a moved head
+		// then costs no round trip of its own while the lock is held.
+		fold := hk != nil && hk.expect != nil && hk.expect()
 		var hs []int64
-		_, err = br.Exec()
-		if err == nil {
-			err = br.QueryRow().Scan(&hs)
+		var rv *revalSet
+		lead := func(b *pgx.Batch) func(br pgx.BatchResults) error {
+			b.Queue(`SELECT count(pg_advisory_xact_lock(`+pgLockClass+`, p)) FROM unnest($1::int4[]) p`, parts)
+			b.Queue(`SELECT array_agg(s ORDER BY p) FROM sfs_heads WHERE p = ANY($1::int4[])`, parts)
+			b.Queue(`SELECT CASE WHEN max(s) < $2 THEN $2 ELSE nextval('sfs_stamp_g') END FROM sfs_heads WHERE p = ANY($1::int4[])`, parts, S0)
+			return func(br pgx.BatchResults) error {
+				if _, err := br.Exec(); err != nil {
+					return err
+				}
+				if err := br.QueryRow().Scan(&hs); err != nil {
+					return err
+				}
+				return br.QueryRow().Scan(&S)
+			}
 		}
-		if err == nil {
-			err = br.QueryRow().Scan(&S)
-		}
-		if cerr := br.Close(); err == nil {
-			err = cerr
+		pgTrips.start.Add(1)
+		if fold {
+			pgTrips.folded.Add(1)
+			base.mu.Lock()
+			rv = base.revalPrepLocked(chs)
+			base.lead = lead
+			err = base.flushLocked(nil)
+			base.lead = nil
+			base.mu.Unlock()
+		} else {
+			b := &pgx.Batch{}
+			read := lead(b)
+			br := c.SendBatch(ctx, b)
+			err = read(br)
+			if cerr := br.Close(); err == nil {
+				err = cerr
+			}
+			if err != nil {
+				err = wrapPg(err, false)
+			}
 		}
 		if err != nil {
-			failAll(wrapPg(err, false))
+			failAll(err)
 			return
 		}
 		tGrant = time.Now()
+		if h := testGroupLocked.Load(); h != nil {
+			(*h)()
+		}
 		same := slices.Equal(hs, h0)
+		st.locked, st.moved = true, !same
 		for i, p := range parts {
 			prev[p] = hs[i]
 		}
@@ -448,10 +575,17 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 			}
 		}
 		if !same {
-			if err := base.revalidate(chs, valid); err != nil {
-				failAll(err)
-				return
+			if rv == nil {
+				base.mu.Lock()
+				rv = base.revalPrepLocked(chs)
+				err = base.flushLocked(nil)
+				base.mu.Unlock()
+				if err != nil {
+					failAll(err)
+					return
+				}
 			}
+			rv.check(valid)
 		}
 		// the fns the pre-run cannot vouch for run again, side by side,
 		// on the state under the lock
@@ -527,6 +661,7 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 		base.groupHead, base.groupParts = S, parts
 		base.wrote = true
 	}
+	st.work = time.Since(tGrant)
 	_, deltaKeys, err := base.commit()
 	if err != nil {
 		for _, it := range ok {
@@ -547,7 +682,8 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 	if base.wrote {
 		k.w.kick()
 	}
-	return rest, wrote, len(ok)
+	st.wrote, st.took = wrote, len(ok)
+	return rest, st
 }
 
 // acquireGroup: a group with a priority fn (a lease renew) takes a
@@ -612,39 +748,60 @@ func (g *pgsGroup) head(p, idx int) []byte {
 	return b
 }
 
-// revalidate reads again, in one round trip under the lock, every store
-// read the pre-run fns made, and clears valid[i] for a fn whose read came
-// back different (or never came back).
-func (t *pgTx) revalidate(chs []*pgsTx, valid []bool) error {
-	type pair struct {
-		i       int
-		was, is *pgRead
-	}
-	var ps []pair
-	t.mu.Lock()
-	defer t.mu.Unlock()
+// revalSet: the store reads of a group's pre-run, queued again (to be read
+// under the lock), and the fns whose pre-run cannot be checked that way.
+type revalSet struct {
+	ps []revalPair
+	no []int // fns with a read that cannot be re-read (unfinished, failed, count, head)
+}
+
+type revalPair struct {
+	i       int
+	was, is *pgRead
+}
+
+// revalPrepLocked queues (t.pend, t.mu held) a re-read of every store read
+// the pre-run fns made; the next flush sends them.
+func (t *pgTx) revalPrepLocked(chs []*pgsTx) *revalSet {
+	rv := &revalSet{}
 	for i, ch := range chs {
-		if ch == nil || !valid[i] {
+		if ch == nil {
 			continue
 		}
+		var mine []revalPair
+		ok := true
 		for _, r := range ch.sreads {
 			if !r.done || r.err != nil || r.kind == 'c' || r.kind == 'h' {
-				valid[i] = false
+				ok = false
 				break
 			}
 			x := &pgRead{kind: r.kind, key: r.key, end: r.end, limit: r.limit, rev: r.rev, local: r.local, ov: r.ov, cl: r.cl, logRange: r.logRange}
-			ps = append(ps, pair{i, r, x})
-			t.pend = append(t.pend, x)
+			mine = append(mine, revalPair{i, r, x})
 		}
+		if !ok {
+			rv.no = append(rv.no, i)
+			continue
+		}
+		for _, p := range mine {
+			t.pend = append(t.pend, p.is)
+		}
+		rv.ps = append(rv.ps, mine...)
 	}
-	if len(t.pend) == 0 {
-		return nil
+	return rv
+}
+
+// check clears valid[i] for a fn whose re-read came back different (or
+// never came back), or that could not be re-read.
+func (rv *revalSet) check(valid []bool) {
+	for _, i := range rv.no {
+		valid[i] = false
 	}
-	if err := t.flushLocked(nil); err != nil {
-		return err
-	}
-	for _, p := range ps {
+	for _, p := range rv.ps {
 		if !valid[p.i] {
+			continue
+		}
+		if !p.is.done || p.is.err != nil {
+			valid[p.i] = false
 			continue
 		}
 		var same bool
@@ -664,7 +821,6 @@ func (t *pgTx) revalidate(chs []*pgsTx, valid []bool) error {
 			pgStaleTag(p.was.key)
 		}
 	}
-	return nil
 }
 
 // pgStaleTags: the key kinds whose re-read under the lock differed from the
