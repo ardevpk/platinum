@@ -964,22 +964,54 @@ func (c *pgsTx) SnapGetRange(b, e []byte, l int) RangeFuture { return c.rangeRea
 func (c *pgsTx) AddReadConflictKey(k []byte) {
 	c.guard(k)
 	c.read(k)
-	// a key this fn read from the store is checked by that read (a pre-run
-	// re-reads it under the lock); only an unread one needs the head to stay
-	c.mu.Lock()
-	read := false
-	for _, r := range c.sreads {
-		if (r.kind == 'g' || r.kind == 'd') && bytes.Equal(r.key, k) {
-			read = true
-			break
-		}
-	}
-	c.mu.Unlock()
-	if !read {
+	if !c.readFromStore(k, cat(k, []byte{0x00})) {
 		c.declare()
 	}
 }
-func (c *pgsTx) AddReadConflictRange(b, e []byte) { c.guard(b); c.readRange(b, e); c.declare() }
+
+func (c *pgsTx) AddReadConflictRange(b, e []byte) {
+	c.guard(b)
+	c.readRange(b, e)
+	if !c.readFromStore(b, e) {
+		c.declare()
+	}
+}
+
+// readFromStore: every key of [b, e) is answered by a store read this fn
+// made (a point read of b, or a range read whose answer covers it), which
+// a pre-run re-reads under the lock; then a conflict declared on it needs
+// nothing more. Otherwise the declared conflict holds the fn's result only
+// while the head does not move.
+func (c *pgsTx) readFromStore(b, e []byte) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.base.mu.Lock()
+	defer c.base.mu.Unlock()
+	point := bytes.Equal(e, cat(b, []byte{0x00}))
+	for _, r := range c.sreads {
+		if !r.done || r.err != nil {
+			continue
+		}
+		switch r.kind {
+		case 'g', 'd':
+			if point && bytes.Equal(r.key, b) {
+				return true
+			}
+		case 'r':
+			if bytes.Compare(r.key, b) > 0 || bytes.Compare(e, r.end) > 0 {
+				continue
+			}
+			// a range cut by its limit answers only up to its last row
+			if r.limit > 0 && len(r.rawKVs) >= r.limit {
+				if r.rev || len(r.rawKVs) == 0 || bytes.Compare(e, cat(r.rawKVs[len(r.rawKVs)-1].Key, []byte{0x00})) > 0 {
+					continue
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
 
 func (c *pgsTx) declare() {
 	c.mu.Lock()
