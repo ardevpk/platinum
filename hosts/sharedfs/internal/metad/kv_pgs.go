@@ -406,7 +406,177 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 	for i := range valid {
 		valid[i] = true
 	}
-	if len(parts) > 0 {
+	var wr groupWrites
+	var ok []*gItem
+	var okIdx []int
+	var final []*pgsTx // per item: the run of it whose writes were merged
+	var rerun []bool   // per item: run again in the merge (it read an earlier fn's write)
+	// merge puts the accepted fns' writes onto base in queue order. A fn
+	// that read what an earlier accepted fn wrote runs again on base's
+	// layer (before the lock in the one-call path: its store reads are
+	// checked with the others'). It returns false if the store failed (the
+	// group was failed).
+	merge := func(under bool) bool {
+		wr, ok, okIdx, wrote = groupWrites{}, nil, nil, 0
+		final, rerun = make([]*pgsTx, len(items)), make([]bool, len(items))
+		for i, it := range items {
+			if wrote >= pgsGroupBytes && len(items) > 1 {
+				// failAll below must not touch them; a cut in the fallback
+				// merge goes before what the first merge cut
+				rest = append(append([]*gItem(nil), items[i:]...), rest...)
+				pgTrips.deferred.Add(int64(len(items) - i))
+				items = items[:i]
+				break
+			}
+			ch := chs[i]
+			res, ferr, pv := runs[i].res, runs[i].err, runs[i].pv
+			if ch != nil && ch.needPart >= 0 {
+				// handed back below: it needs another partition's lock
+			} else if ch == nil || wr.stale(ch) {
+				if ch != nil {
+					pgTrips.reruns.Add(1)
+				}
+				rerun[i] = ch != nil
+				ch = &pgsTx{base: base, g: g, idx: i, w: map[string]*ovl{}, needPart: -1}
+				pgTrips.fns.Add(1)
+				res, ferr, pv = runChild(it.fn, ch)
+				if base.berr != nil { // the store failed: the whole group re-runs
+					failAll(base.berr)
+					return false
+				}
+			} else if under && len(parts) > 0 && valid[i] {
+				pgTrips.preOK.Add(1)
+			}
+			final[i] = ch
+			switch {
+			case pv != nil:
+				it.panicV = pv
+				ok, okIdx = append(ok, it), append(okIdx, i)
+			case ch.needPart >= 0:
+				select {
+				case <-dones[i]: // handed back by the first merge
+				default:
+					it.err = &pgErr{err: fmt.Errorf("touches partition %d", ch.needPart), code: "part", retry: true, probe: ch.needPart}
+					close(dones[i])
+				}
+			case ferr != nil:
+				// a failed or no-op answer may rest on writes of earlier fns of
+				// this group: it is given only once they are committed
+				it.res, it.err = res, ferr
+				ok, okIdx = append(ok, it), append(okIdx, i)
+			default:
+				var st []byte
+				if ch.usedVS {
+					st = make([]byte, stampLen)
+					binary.BigEndian.PutUint64(st, uint64(g.S))
+					binary.BigEndian.PutUint16(st[8:], uint16(i))
+				}
+				wrote += ch.mergeInto(base, st)
+				wr.add(ch, st)
+				it.res, it.stamp = res, st
+				ok, okIdx = append(ok, it), append(okIdx, i)
+			}
+		}
+		return true
+	}
+	finishOK := func() {
+		txStats.commit.add(time.Since(t0))
+		txStats.observeCommit(time.Since(t0))
+		pgsGroupSize.add(time.Duration(len(items)) * time.Microsecond)
+		for _, it := range ok {
+			close(it.done)
+		}
+	}
+	oneFell := false
+	var S0f int64 = S0
+	if len(parts) > 0 && pgOneCall.Load() {
+		// one round trip under the lock (kv_pgone.go): merge now, then
+		// lock, check, write and commit in one batch
+		if !merge(false) {
+			return
+		}
+		oc := &oneCall{parts: parts, h0: h0, s0: S0f}
+		for _, i := range okIdx {
+			oc.add(i, final[i])
+		}
+		base.groupHead, base.groupParts = S0f, parts
+		base.wrote = true
+		base.oneCall = oc
+		if testOneCallBeforeSend != nil {
+			testOneCallBeforeSend()
+		}
+		tSend := time.Now()
+		_, deltaKeys, err := base.commit()
+		base.oneCall = nil
+		var pe *pgErr
+		var stale map[int]bool
+		if asPgErr(err, &pe) {
+			stale = ocStale(pe.err)
+		}
+		if err == nil {
+			d := time.Since(tSend)
+			pgLockWait.add(d)
+			pgLockHold.add(d)
+			pgTrips.oneOK.Add(1)
+			if oc.S != S0f {
+				pgTrips.oneMovedS.Add(1)
+				for _, it := range ok {
+					if it.stamp != nil {
+						binary.BigEndian.PutUint64(it.stamp, uint64(oc.S))
+					}
+				}
+			}
+			if testOneCallUnknown != nil && testOneCallUnknown() {
+				// tests: the commit happened, its answer was lost
+				for _, it := range ok {
+					it.res, it.stamp, it.panicV = nil, nil, nil
+				}
+				failAll(&pgErr{err: errors.New("test: commit answer lost"), code: "conn", unknown: true})
+				return
+			}
+			finishOK()
+			k.noteDeltas(deltaKeys)
+			k.w.kick()
+			return rest, wrote, len(ok)
+		}
+		if stale == nil {
+			for _, it := range ok {
+				it.res, it.stamp, it.panicV = nil, nil, nil
+			}
+			failAll(err)
+			return
+		}
+		// some fn's reads changed: the lock is held (taken before the
+		// savepoint); go on as the group does without the one-call path,
+		// from the state under the lock
+		pgTrips.oneStale.Add(1)
+		oneFell = true
+		tGrant = time.Now()
+		base.mu.Lock()
+		base.w, base.cleared, base.vsk, base.vsv, base.usedVS = map[string]*ovl{}, nil, nil, nil, false
+		base.berr, base.pend = nil, nil
+		base.preamble = []string{`ROLLBACK TO SAVEPOINT sfs_oc`}
+		base.mu.Unlock()
+		for _, it := range items {
+			it.res, it.stamp, it.panicV, it.err = nil, nil, nil, nil
+		}
+		S = oc.S
+		same := slices.Equal(oc.hs, h0)
+		for i, p := range parts {
+			prev[p] = oc.hs[i]
+		}
+		g.S = S
+		if same {
+			pgTrips.preSame.Add(1)
+		}
+		for i := range items {
+			if stale[i] || rerun[i] {
+				valid[i] = false
+				pgStaleCount("(onecall)")
+			}
+		}
+	}
+	if len(parts) > 0 && !oneFell {
 		b := &pgx.Batch{}
 		b.Queue(`SELECT count(pg_advisory_xact_lock(`+pgLockClass+`, p)) FROM unnest($1::int4[]) p`, parts)
 		b.Queue(`SELECT array_agg(s ORDER BY p) FROM sfs_heads WHERE p = ANY($1::int4[])`, parts)
@@ -453,11 +623,13 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 				return
 			}
 		}
+	}
+	if len(parts) > 0 {
 		// the fns the pre-run cannot vouch for run again, side by side,
 		// on the state under the lock
 		var again []int
 		for i, ch := range chs {
-			if !valid[i] && ch != nil && ch.needPart < 0 {
+			if i < len(items) && !valid[i] && ch != nil && ch.needPart < 0 {
 				again = append(again, i)
 			}
 		}
@@ -472,56 +644,8 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 	}
 	pgLockWait.add(tGrant.Sub(tPre))
 	tLock := tGrant
-	var wr groupWrites
-	var ok []*gItem
-	for i, it := range items {
-		if wrote >= pgsGroupBytes && len(items) > 1 {
-			rest, items = items[i:], items[:i] // failAll below must not touch them
-			pgTrips.deferred.Add(int64(len(rest)))
-			break
-		}
-		ch := chs[i]
-		res, ferr, pv := runs[i].res, runs[i].err, runs[i].pv
-		if ch != nil && ch.needPart >= 0 {
-			// handed back below: it needs another partition's lock
-		} else if ch == nil || wr.stale(ch) {
-			if ch != nil {
-				pgTrips.reruns.Add(1)
-			}
-			ch = &pgsTx{base: base, g: g, idx: i, w: map[string]*ovl{}, needPart: -1}
-			pgTrips.fns.Add(1)
-			res, ferr, pv = runChild(it.fn, ch)
-			if base.berr != nil { // the store failed: the whole group re-runs
-				failAll(base.berr)
-				return
-			}
-		} else if len(parts) > 0 && valid[i] {
-			pgTrips.preOK.Add(1)
-		}
-		switch {
-		case pv != nil:
-			it.panicV = pv
-			ok = append(ok, it)
-		case ch.needPart >= 0:
-			it.err = &pgErr{err: fmt.Errorf("touches partition %d", ch.needPart), code: "part", retry: true, probe: ch.needPart}
-			close(dones[i])
-		case ferr != nil:
-			// a failed or no-op answer may rest on writes of earlier fns of
-			// this group: it is given only once they are committed
-			it.res, it.err = res, ferr
-			ok = append(ok, it)
-		default:
-			var st []byte
-			if ch.usedVS {
-				st = make([]byte, stampLen)
-				binary.BigEndian.PutUint64(st, uint64(S))
-				binary.BigEndian.PutUint16(st[8:], uint16(i))
-			}
-			wrote += ch.mergeInto(base, st)
-			wr.add(ch, st)
-			it.res, it.stamp = res, st
-			ok = append(ok, it)
-		}
+	if !merge(true) {
+		return
 	}
 	if len(parts) > 0 {
 		base.groupHead, base.groupParts = S, parts
@@ -535,20 +659,23 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 		failAll(err) // FDB retries commit_unknown_result too; the op records make re-runs idempotent
 		return
 	}
-	d := time.Since(tLock)
-	pgLockHold.add(d)
-	txStats.commit.add(time.Since(t0))
-	txStats.observeCommit(time.Since(t0))
-	pgsGroupSize.add(time.Duration(len(items)) * time.Microsecond)
-	for _, it := range ok {
-		close(it.done)
-	}
+	pgLockHold.add(time.Since(tLock))
+	finishOK()
 	k.noteDeltas(deltaKeys)
 	if base.wrote {
 		k.w.kick()
 	}
 	return rest, wrote, len(ok)
 }
+
+// testOneCallUnknown (tests): report a committed one-call group as an
+// unknown commit when it returns true.
+var testOneCallUnknown func() bool
+
+// testOneCallBeforeSend (tests): runs after a one-call group's merge,
+// before its batch (another metad's write lands between the pre-run and
+// the lock).
+var testOneCallBeforeSend func()
 
 // acquireGroup: a group with a priority fn (a lease renew) takes a
 // connection of the priority pool, or one of the normal pool when that has
@@ -717,6 +844,9 @@ type pgsTx struct {
 	sreads   []*pgRead
 	readHead bool
 	declared bool
+	// readStamp: it read a stamped write of an earlier fn of the group
+	// (the pre-run's stamp S0, kv_pgone.go)
+	readStamp bool
 }
 
 type childRun struct {
@@ -858,6 +988,11 @@ func (c *pgsTx) get(key []byte) Future {
 	if !ownDecides {
 		c.read(key) // not decided by this fn's own write
 	}
+	if o != nil && (o.sk > 0 || o.sv > 0) {
+		c.mu.Lock()
+		c.readStamp = true
+		c.mu.Unlock()
+	}
 	if o != nil {
 		switch o.base {
 		case 1:
@@ -927,6 +1062,9 @@ func (c *pgsTx) rangeRead(b, e []byte, limit int, rev bool) RangeFuture {
 	for k, o := range base.w {
 		if k >= string(b) && k < string(e) && !inRanges([]byte(k), c.cleared) {
 			m[k] = ovl{base: o.base, val: o.val, deltas: append([]pgDelta(nil), o.deltas...)}
+			if o.sk > 0 || o.sv > 0 {
+				c.readStamp = true
+			}
 		}
 	}
 	for _, x := range base.cleared {
@@ -1125,10 +1263,12 @@ func (c *pgsTx) mergeInto(b *pgTx, st []byte) (n int) {
 			k := append([]byte(nil), o.key...)
 			copy(k[o.off:o.off+stampLen], st)
 			b.Set(k, o.val)
+			b.markStamp(k, o.off+1, 0)
 		case 'v':
 			v := append([]byte(nil), o.val...)
 			copy(v[o.off:o.off+stampLen], st)
 			b.Set(o.key, v)
+			b.markStamp(o.key, 0, o.off+1)
 		}
 	}
 	return n

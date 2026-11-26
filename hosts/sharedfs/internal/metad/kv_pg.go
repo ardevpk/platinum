@@ -157,7 +157,8 @@ func PgStats() map[string]any {
 		"watch_keys": pgStats.watchKeys.Load(), "watch_full": pgStats.watchFull.Load(),
 		"notify_sent": pgStats.notifySent.Load(), "notify_got": pgStats.notifyGot.Load(), "watch_live": pgWatchLive.Load(),
 		"lock_wait": pgLockWait.pcts(), "prerun": pgPreRun.pcts(), "prerun_stale_tags": pgStaleTagsOut(), "group_fns": pgsGroupSize.pcts(), "lock_hold": pgLockHold.pcts(), "group_deferred": pgTrips.deferred.Load(),
-		"prerun_trips": pgTrips.pre.Load(), "prerun_ok": pgTrips.preOK.Load(), "prerun_stale": pgTrips.preStale.Load(), "prerun_same_head": pgTrips.preSame.Load()}
+		"prerun_trips": pgTrips.pre.Load(), "prerun_ok": pgTrips.preOK.Load(), "prerun_stale": pgTrips.preStale.Load(), "prerun_same_head": pgTrips.preSame.Load(),
+		"onecall_ok": pgTrips.oneOK.Load(), "onecall_stale": pgTrips.oneStale.Load(), "onecall_moved_stamp": pgTrips.oneMovedS.Load()}
 }
 
 const pgSchema = `
@@ -276,6 +277,13 @@ func pgCheckSchema(ctx context.Context, pool *pgxpool.Pool) error {
 	if len(missing) > 0 {
 		return fmt.Errorf("pg: %v missing from the search path: apply the control plane migrations (bun run db:migrate)", missing)
 	}
+	// the one-call group commit (kv_pgone.go) where the function is there;
+	// the group commit of several round trips under the lock otherwise
+	var one bool
+	if err := pool.QueryRow(ctx, `SELECT to_regproc('sfs_group_check') IS NOT NULL`).Scan(&one); err != nil {
+		return err
+	}
+	pgOneCall.Store(one)
 	return nil
 }
 
@@ -332,6 +340,10 @@ func PgCreateSchema(ctx context.Context, pool *pgxpool.Pool) error {
 	if _, err := pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS sfs_heads (p int PRIMARY KEY, s bigint NOT NULL); INSERT INTO sfs_heads SELECT g, 0 FROM generate_series(0, 63) g ON CONFLICT DO NOTHING`); err != nil {
 		return err
 	}
+	if _, err := pool.Exec(ctx, pgOneCallSQL); err != nil {
+		return err
+	}
+	pgOneCall.Store(true)
 	for p := 0; p < pgParts; p++ { // per partition: the last stamp committed in it (head); last_value is a used value
 		if _, err := pool.Exec(ctx, fmt.Sprintf(`CREATE SEQUENCE IF NOT EXISTS sfs_stamp_%d START 1000; SELECT nextval('sfs_stamp_%d')`, p, p)); err != nil {
 			return err
@@ -431,6 +443,9 @@ type ovl struct {
 	base   int8
 	val    []byte
 	deltas []pgDelta
+	// a group's stamped write (kv_pgone.go): offset+1 of the stamp in the
+	// key (sk) or the value (sv); 0 none
+	sk, sv int
 }
 
 type vsOp struct {
@@ -493,6 +508,8 @@ type pgTx struct {
 	needPart        int            // a head read of a partition not locked: retry with it
 	groupHead       int64          // pgs: set these partitions' head rows to groupHead at commit
 	groupParts      []int
+	oneCall         *oneCall // pgs: the commit batch also takes the lock and checks (kv_pgone.go)
+	preamble        []string // statements the next batch sends first (a rollback to the one-call savepoint)
 }
 
 type pgFut struct {
@@ -665,10 +682,20 @@ func (t *pgTx) atomic(k []byte, x pgDelta) {
 	case 0:
 		o.deltas = append(o.deltas, x)
 	case 1:
-		o.val = fold(o.val, []pgDelta{x})
+		o.val, o.sv = fold(o.val, []pgDelta{x}), 0
 	case 2:
 		o.base, o.val = 1, fold(nil, []pgDelta{x})
 	}
+}
+
+// markStamp: the entry of key (just Set) carries the group stamp at key
+// offset sk-1 or value offset sv-1.
+func (t *pgTx) markStamp(key []byte, sk, sv int) {
+	t.mu.Lock()
+	if o := t.w[string(key)]; o != nil {
+		o.sk, o.sv = sk, sv
+	}
+	t.mu.Unlock()
 }
 
 func (t *pgTx) Add(k []byte, d int64) {
@@ -788,6 +815,11 @@ func (t *pgTx) flushLocked(tail func(b *pgx.Batch) func(br pgx.BatchResults) err
 		return nil
 	}
 	b := &pgx.Batch{}
+	pre := t.preamble
+	t.preamble = nil
+	for _, q := range pre {
+		b.Queue(q)
+	}
 	first := !t.began
 	if first {
 		if pgGroup {
@@ -891,6 +923,11 @@ func (t *pgTx) flushLocked(tail func(b *pgx.Batch) func(br pgx.BatchResults) err
 	}
 	br := t.conn.SendBatch(t.ctx, b)
 	err := func() error {
+		for range pre {
+			if _, err := br.Exec(); err != nil {
+				return err
+			}
+		}
 		if first {
 			if _, err := br.Exec(); err != nil {
 				return err
@@ -1212,6 +1249,7 @@ var pgLockHold, pgLockWait, pgSnapWait, pgPreRun tring
 var pgTrips struct {
 	read, commit, start, fns, reruns, deferred, multiGets atomic.Int64
 	pre, preOK, preStale, preSame                         atomic.Int64
+	oneOK, oneStale, oneMovedS                            atomic.Int64 // one-call groups: committed, fell back, committed with S != S0
 }
 
 func pgStatsLogger() {
@@ -1292,8 +1330,12 @@ func (t *pgTx) commit() (uint64, []string, error) {
 	var deltaKeys []string
 	var cparts []int
 	var lockedAtUs int64
+	oc := t.oneCall
 	tail := func(b *pgx.Batch) func(br pgx.BatchResults) error {
 		n := 0
+		if oc != nil {
+			oc.queue(b)
+		}
 		for _, c := range t.cleared {
 			b.Queue(`DELETE FROM kv WHERE k>=$1 AND k<$2`, c[0], c[1])
 			b.Queue(`DELETE FROM kvd WHERE k>=$1 AND k<$2`, c[0], c[1])
@@ -1304,7 +1346,8 @@ func (t *pgTx) commit() (uint64, []string, error) {
 			ks = append(ks, k)
 		}
 		sort.Strings(ks)
-		var upK, upV, delK, resetK, dK [][]byte
+		var upK, upV, delK, resetK, dK, sK, sV [][]byte
+		var sKo, sVo []int32
 		var dOp []int16
 		var dD []int64
 		for _, k := range ks {
@@ -1313,7 +1356,11 @@ func (t *pgTx) commit() (uint64, []string, error) {
 			delta := classOf(kb).delta
 			switch o.base {
 			case 1:
-				upK, upV = append(upK, kb), append(upV, o.val)
+				if oc != nil && (o.sk > 0 || o.sv > 0) {
+					sK, sV, sKo, sVo = append(sK, kb), append(sV, o.val), append(sKo, int32(o.sk)), append(sVo, int32(o.sv))
+				} else {
+					upK, upV = append(upK, kb), append(upV, o.val)
+				}
 				if delta {
 					resetK = append(resetK, kb)
 				}
@@ -1341,6 +1388,11 @@ func (t *pgTx) commit() (uint64, []string, error) {
 		}
 		if len(upK) > 0 {
 			b.Queue(`INSERT INTO kv(k,v) SELECT * FROM unnest($1::bytea[], $2::bytea[]) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v`, upK, upV)
+			n++
+		}
+		if len(sK) > 0 {
+			// the stamp chosen under the lock over the pre-run's (same bytes when S == S0)
+			b.Queue(`INSERT INTO kv(k,v) SELECT CASE WHEN t.ko > 0 THEN overlay(t.k placing int8send(current_setting('sfs.s')::bigint) from t.ko) ELSE t.k END, CASE WHEN t.vo > 0 THEN overlay(t.v placing int8send(current_setting('sfs.s')::bigint) from t.vo) ELSE t.v END FROM unnest($1::bytea[], $2::bytea[], $3::int4[], $4::int4[]) AS t(k,v,ko,vo) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v`, sK, sV, sKo, sVo)
 			n++
 		}
 		if len(dK) > 0 {
@@ -1423,11 +1475,18 @@ func (t *pgTx) commit() (uint64, []string, error) {
 		default:
 			b.Queue(`SELECT coalesce(pg_current_xact_id_if_assigned()::text::bigint, 0)`)
 		}
-		if t.groupParts != nil {
+		if oc != nil {
+			b.Queue(`UPDATE sfs_heads SET s=current_setting('sfs.s')::bigint WHERE p = ANY($1::int4[])`, oc.parts)
+		} else if t.groupParts != nil {
 			b.Queue(`UPDATE sfs_heads SET s=$1 WHERE p = ANY($2::int4[])`, t.groupHead, t.groupParts)
 		}
 		b.Queue(`COMMIT`)
 		return func(br pgx.BatchResults) error {
+			if oc != nil {
+				if err := oc.read(br); err != nil {
+					return err
+				}
+			}
 			for i := 0; i < nPre; i++ {
 				if _, err := br.Exec(); err != nil {
 					return err
@@ -1455,7 +1514,7 @@ func (t *pgTx) commit() (uint64, []string, error) {
 			if err := br.QueryRow().Scan(&xid); err != nil {
 				return err
 			}
-			if t.groupParts != nil {
+			if oc != nil || t.groupParts != nil {
 				if _, err := br.Exec(); err != nil {
 					return err
 				}
