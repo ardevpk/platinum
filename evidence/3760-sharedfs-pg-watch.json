@@ -123,6 +123,13 @@
       "command": "cd hosts/sharedfs && TMPDIR=/Volumes/sfstmp go test ./internal/metad ./internal/wire2 -count=1",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.persists_stop_start_delete_subdir",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check volume.deep.persists_stop_start_delete_subdir (volume writes through stop and start on the PR bench lane; guards the volume path around this change, the lane's hosts serve no shared volumes)",
+      "result": "not_run",
+      "fails_without_change": false
     }
   ],
   "eval": [
@@ -158,8 +165,8 @@
       "why": "the lab Postgres was local; fewer round trips inside the lock should matter more with a real RTT, not verified"
     },
     {
-      "what": "dynamic test of the Postgres metad watch and group pre-run (giga check)",
-      "why": "shared volumes on Postgres do not run on the lane yet; the store paths were exercised by the lab swarm runs and the PG16 package tests above"
+      "what": "the Postgres metad watch and group pre-run on the bench lane (a volume.shared giga check)",
+      "why": "the lane's hosts serve no shared volumes, so every volume.shared check skips there; the store paths were exercised by the lab swarm runs and the PG16 package tests above"
     }
   ],
   "rollback": "git revert of the PR's commits; no schema or data change (NOTIFY needs no table; the stats fields go away)"
