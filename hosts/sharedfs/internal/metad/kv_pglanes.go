@@ -309,6 +309,11 @@ func (k *pgKV) laneOnce(ln *lane, items []*gItem) (rest []*gItem, wrote, took, s
 			cut, slowN = i, len(items)-i
 			break
 		}
+		if pv == nil && ferr == nil && ch.splitsVS(base) {
+			pgLane.cutVS.Add(1)
+			cut, slowN = i, len(items)-i
+			break
+		}
 		if pv == nil && ferr == nil {
 			wrote += ch.mergeLane(base, i)
 			wr.addPlain(ch)
@@ -414,24 +419,25 @@ func (k *pgKV) laneOnce(ln *lane, items []*gItem) (rest []*gItem, wrote, took, s
 // here. A plain write after a versionstamped one of the same key wins
 // over it (it drops it), as it would in order.
 func (c *pgsTx) mergeLane(b *pgTx, i int) (n int) {
-	drop := func(match func(k []byte) bool) {
-		keep := func(ops []vsOp) []vsOp {
-			out := ops[:0]
-			for _, x := range ops {
-				if !match(x.key) {
-					out = append(out, x)
-				}
+	// keep: ops without the ones match picks. A stamped key's template
+	// (zero stamp, fn index) is not the key it becomes: a plain write of
+	// the same bytes (fn 0's template equals a key with the zero stamp,
+	// which uncollapse writes) is another row, and drops nothing of it.
+	keep := func(ops []vsOp, match func(x vsOp) bool) []vsOp {
+		out := ops[:0]
+		for _, x := range ops {
+			if !match(x) {
+				out = append(out, x)
 			}
-			return out
 		}
-		b.vsk, b.vsv = keep(b.vsk), keep(b.vsv)
+		return out
 	}
 	for _, o := range c.ops {
 		n += len(o.key) + len(o.val)
 		switch o.kind {
 		case 's', 'c', 'a':
 			if len(b.vsv) > 0 {
-				drop(func(k []byte) bool { return string(k) == string(o.key) })
+				b.vsv = keep(b.vsv, func(x vsOp) bool { return string(x.key) == string(o.key) })
 			}
 			switch o.kind {
 			case 's':
@@ -443,7 +449,16 @@ func (c *pgsTx) mergeLane(b *pgTx, i int) (n int) {
 			}
 		case 'r':
 			if len(b.vsv)+len(b.vsk) > 0 {
-				drop(func(k []byte) bool { return string(k) >= string(o.key) && string(k) < string(o.end) })
+				in := func(k []byte) bool { return string(k) >= string(o.key) && string(k) < string(o.end) }
+				b.vsv = keep(b.vsv, func(x vsOp) bool { return in(x.key) })
+				// a stamped key is cleared when it lands in the range
+				// whatever its stamp: the template (zero stamp) and the
+				// same key with the highest stamp both do
+				b.vsk = keep(b.vsk, func(x vsOp) bool {
+					hi := append([]byte(nil), x.key...)
+					copy(hi[x.off:x.off+8], []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff})
+					return in(x.key) && in(hi)
+				})
 			}
 			b.ClearRange(o.key, o.end)
 		case 'k':
@@ -457,6 +472,30 @@ func (c *pgsTx) mergeLane(b *pgTx, i int) (n int) {
 		}
 	}
 	return n
+}
+
+// splitsVS: a range this fn clears holds some but not all of the keys an
+// earlier fn's stamped key may become (whether its row is cleared depends
+// on the stamp, known only at the commit).
+func (c *pgsTx) splitsVS(b *pgTx) bool {
+	vsk := append([]vsOp(nil), b.vsk...)
+	for _, o := range c.ops {
+		if o.kind == 'k' {
+			vsk = append(vsk, vsOp{key: o.key, off: o.off})
+		}
+		if o.kind != 'r' {
+			continue
+		}
+		in := func(k []byte) bool { return string(k) >= string(o.key) && string(k) < string(o.end) }
+		for _, x := range vsk {
+			hi := append([]byte(nil), x.key...)
+			copy(hi[x.off:x.off+8], []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff})
+			if in(x.key) != in(hi) || (!in(x.key) && string(o.key) > string(x.key) && string(o.key) < string(hi)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // addPlain records the fn's writes other than versionstamped ones.
