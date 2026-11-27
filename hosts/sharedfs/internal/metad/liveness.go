@@ -183,7 +183,11 @@ type admSample struct {
 //     lease group that ran out of its time, a renew (answered, or still in
 //     flight) past renewBound/2, or renews past renewBound/4 and slower
 //     each tick for admRenewRise ticks running (the invariant above is at
-//     risk: act before a renew gets near it).
+//     risk: act before a renew gets near it). A renew in flight ages by a
+//     tick every tick, so in effect any renew open for more than about
+//     0.7 s shrinks the limits: deliberately conservative. Only the lease
+//     renewal counts (lease.go renew), not the lock renewal after it,
+//     whose hot lock rows say nothing about the commit path's load.
 //
 // Why the band and the evidence: a store answering at 0.7-1x the target is
 // normal under load with the database mostly idle. Shrinking above the
