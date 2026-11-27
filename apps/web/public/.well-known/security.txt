@@ -1,0 +1,5 @@
+Contact: mailto:vukasin@kortix.ai
+Expires: 2027-11-27T00:00:00.000Z
+Policy: https://www.platinum.dev/docs/bug-bounty
+Preferred-Languages: en
+Canonical: https://www.platinum.dev/.well-known/security.txt

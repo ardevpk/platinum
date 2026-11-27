@@ -27,6 +27,7 @@
     "audit",
     "secrets",
     "api-keys",
+    "bug-bounty",
     "---Inference---",
     "inference",
     "---Clients---",
