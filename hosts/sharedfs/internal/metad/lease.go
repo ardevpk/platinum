@@ -270,12 +270,29 @@ func (c *txc) stale(l *leaseRec) bool { return l != nil && !c.live(l) && !c.mine
 // walk must reach the batch's lease dir (the op is inside the subtree) and
 // stops there. A mutation deletes the expired leases of others it passes.
 func (c *txc) walkFence(dir uint64) error {
-	if dir == 0 || c.at != nil || !c.leasesExist() {
+	if dir == 0 || c.at != nil {
+		return nil
+	}
+	noteCont := c.batchLease == 0 && c.v.cont.n.Load() > 0
+	if noteCont {
+		c.v.cont.note(dir, c.cid, c.now) // a write (or an open) in a contended dir
+	}
+	if !c.leasesExist() {
+		if noteCont {
+			// no lease to fence by, but a contended dir above still
+			// learns of the write (only while this metad tracks one)
+			for _, a := range c.ancestors(dir) {
+				c.v.cont.note(a, c.cid, c.now)
+			}
+		}
 		return nil
 	}
 	c.walks++
 	gt := c.v.gt.Load()
 	for d, n := dir, 0; d != 0 && n < 4096; n++ {
+		if noteCont && d != dir {
+			c.v.cont.note(d, c.cid, c.now) // ... or below one
+		}
 		if d == gt && c.batchLease == 0 {
 			// the global trash is no client's: nothing above it fences the
 			// reclaimer or a retire (a solo root lease would otherwise be
@@ -347,7 +364,9 @@ func (c *txc) subtreeFence(dir uint64) error {
 // never fenced: see "Reads are never fenced" above).
 func (c *txc) fenceOp() error {
 	r := c.req
-	if c.at != nil || !c.leasesExist() {
+	if c.at != nil || (!c.leasesExist() && c.v.cont.n.Load() == 0) {
+		// no lease anywhere, and no contended dir tracked here that the
+		// walk would tell of this write (walkFence)
 		return nil
 	}
 	childDir := func(p uint64, n string) uint64 {
@@ -584,14 +603,25 @@ func (v *Volume) grant(cid, ep string, dir uint64) (*wire2.RespL, int) {
 // grantOpt: internal holders (land) ignore the recall cooldown.
 func (v *Volume) grantOpt(cid, ep string, dir uint64, ignoreCool bool) (*wire2.RespL, int) {
 	k := v.k
+	var refusedCont, exited bool
 	r, _, n, err := v.srv.kv.Update(func(tx Tx) (any, error) {
+		refusedCont, exited = false, false
 		c := &txc{v: v, k: k, tx: tx, req: &wire2.Req{}, cid: cid, ep: ep, now: time.Now().UnixNano()}
 		inF, coolF := c.vget(kI, dir), tx.Get(k.cool(dir))
 		if _, err := c.dirInode(inF, dir); err != nil {
 			return nil, err
 		}
-		if until := leInt(must(coolF)); until > c.now && !ignoreCool {
-			return nil, ebusy("dir %d cooling for %v after a recall", dir, time.Duration(until-c.now).Round(time.Millisecond))
+		cr := decCool(must(coolF))
+		if cr.until > c.now && !ignoreCool {
+			return nil, ebusy("dir %d cooling for %v after a recall", dir, time.Duration(cr.until-c.now).Round(time.Millisecond))
+		}
+		exitCont := false
+		if cr.cont != 0 && !ignoreCool {
+			if !v.cont.soleWriter(dir, cid, cr.cont, c.now, cr.sole(v.coolDur())) {
+				refusedCont = true
+				return nil, ebusy("dir %d contended: written by other clients, shared mode", dir)
+			}
+			exitCont = true
 		}
 		var anc []uint64
 		var cur *leaseRec
@@ -633,6 +663,11 @@ func (v *Volume) grantOpt(cid, ep string, dir uint64, ignoreCool bool) (*wire2.R
 				c.breakStale(sub, l)
 			}
 		}
+		if exitCont {
+			// the sole writer for the window: back to exclusive leases
+			tx.Set(k.cool(dir), cr.afterExit(c.now).enc())
+			exited = true
+		}
 		exp := c.now + int64(v.ttl())
 		if cur != nil && c.live(cur) && c.mine(cur) { // already ours: renew
 			tx.Set(k.lexp(dir), leBytes(exp))
@@ -652,6 +687,14 @@ func (v *Volume) grantOpt(cid, ep string, dir uint64, ignoreCool bool) (*wire2.R
 		}
 		return &wire2.RespL{Gen: gen, Expires: exp}, nil
 	})
+	switch {
+	case refusedCont && err != nil:
+		v.srv.stats.contRefused.Add(1)
+	case exited && err == nil:
+		v.cont.drop(dir)
+		v.srv.stats.contExit.Add(1)
+		log.Printf("metad vol=%s contended_exit dir=%d sole=%s", v.name, dir, cid)
+	}
 	return resultL(r, err), n
 }
 
@@ -1090,6 +1133,8 @@ func (v *Volume) recallAndWait(le *leasedErr, by string) {
 	// a release through this metad is caught from the moment the recall is
 	// posted (the kick channel exists before the post)
 	rd := v.rdone.wait(strconv.FormatUint(le.dir, 10))
+	var entered bool
+	var contSince int64
 	// high priority: the requester waits on this and on the holder's
 	// release (unlease), while the load that caused the recall fills the
 	// store's normal queue
@@ -1107,14 +1152,26 @@ func (v *Volume) recallAndWait(le *leasedErr, by string) {
 			tx.Add(k.rqbell(le.l.Cid, le.l.Ep), 0)
 			return true, nil
 		}
+		entered = false
 		tx.Set(k.rq(le.l.Cid, le.l.Ep, le.dir), leBytes(int64(le.l.Gen)))
+		coolF := tx.Get(k.cool(le.dir))
+		first := false
 		if g, _ := decRecallTime(must(tx.Get(k.rqt(le.dir)))); g != le.l.Gen {
+			first = true
 			tx.Set(k.rqt(le.dir), encRecallTime(le.l.Gen, time.Now().UnixNano())) // the first recall of this grant
 		}
 		tx.Add(k.rqbell(le.l.Cid, le.l.Ep), 1)
-		tx.Set(k.cool(le.dir), leBytes(time.Now().Add(v.coolDur()).UnixNano()))
+		var cr coolRow
+		cr, entered = decCool(must(coolF)).afterRecall(v.coolDur(), first, time.Now().UnixNano())
+		contSince = cr.cont
+		tx.Set(k.cool(le.dir), cr.enc())
 		return nil, nil
 	})
+	if gone != true && entered {
+		v.cont.enter(le.dir, contSince, time.Now().UnixNano(), le.l.Cid, by)
+		v.srv.stats.contEnter.Add(1)
+		log.Printf("metad vol=%s contended dir=%d holder=%s by=%s: no leases until one client writes it alone", v.name, le.dir, le.l.Cid, by)
+	}
 	if gone == true {
 		v.srv.stats.recallGone.Add(1)
 		v.srv.stats.recallLat.add(time.Since(t0))

@@ -44,6 +44,7 @@ type Volume struct {
 	rpmu  sync.Mutex
 	rpend map[string][]wire2.Recall // recalls posted here, not yet taken by a watcher
 	rdone kicks                     // a dir's lease released through this metad
+	cont  contended                 // contended dirs' writers seen here (contend.go)
 
 	tail   atomic.Pointer[tailer]
 	tailMu sync.Mutex

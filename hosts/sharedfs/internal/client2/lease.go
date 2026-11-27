@@ -368,7 +368,8 @@ func (c *Client) inoLoaded(ino uint64) bool {
 // ---- auto lease policy ----
 
 // noteOp counts a shared-mode namespace op in dir (and a few ancestors); a
-// dir that sees ≥32 within 1 s gets a lease request.
+// dir that sees ≥32 within 1 s gets a lease request (the highest such dir
+// whose last request was not refused within the backoff).
 func (c *Client) noteOp(dir uint64) {
 	if c.cfg.NoLeases {
 		return
@@ -385,8 +386,11 @@ func (c *Client) noteOp(dir uint64) {
 			d.counts[cur] = oc
 		}
 		oc.n++
-		if oc.n >= autoLeaseOps {
-			want = cur // keep going: prefer the highest qualifying ancestor
+		if oc.n >= autoLeaseOps && !now.Before(d.backoff[cur]) {
+			// keep going: prefer the highest qualifying ancestor metad has
+			// not just refused (a contended parent: written by other
+			// clients too, so this mount's own subdir gets the lease)
+			want = cur
 		}
 		cur = d.parent[cur]
 	}
