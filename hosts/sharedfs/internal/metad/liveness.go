@@ -51,6 +51,7 @@ type liveness struct {
 
 	renewN, renewErr, renewSlow atomic.Int64 // slow: > renewBound
 	renewMaxUs                  atomic.Int64
+	renewTickMaxUs              atomic.Int64 // slowest renew since the controller's last tick
 	renews                      tring
 	sharedWaitUs                atomic.Int64
 	readWaitUs                  atomic.Int64
@@ -105,27 +106,35 @@ func (q *sessq) release(k string) {
 
 func (l *liveness) init() {
 	l.shared = &dynSem{}
-	l.shared.lim.init(int64(sharedSlots), 8, int64(sharedSlots))
+	l.shared.lim.init(int64(sharedSlots), int64(max(1, sharedSlots/8)), int64(sharedSlots))
 	l.shared.c = sync.NewCond(&l.shared.mu)
-	l.groups.init(int64(groupConc), 2, int64(groupConc))
+	l.groups.init(int64(groupConc), int64(max(1, groupConc/4)), int64(groupConc))
 	l.kq.m = map[string]*kqEntry{}
 	go l.control()
 }
 
-// control: AIMD on the two admission limits, from the commit latency EWMA.
-// Above commitTarget both shrink by a quarter (down to their floors); below
-// half of it they grow by one. Work beyond the limits waits at metad (slower
-// acks), so the commit path, which renew shares, stays near commitTarget.
+// control moves the two admission limits every tick by admCtl's verdict
+// (grow by an eighth, at least one; shrink by a quarter; within the floors).
+// Work beyond the limits waits at metad (slower acks), so the commit path,
+// which renew shares, stays near the target.
 func (l *liveness) control() {
-	for range time.Tick(200 * time.Millisecond) {
-		lat := time.Duration(commitEWMAus.Load()) * time.Microsecond
-		switch {
-		case lat > commitTarget:
-			l.groups.dec()
-			l.shared.lim.dec()
-		case lat < commitTarget/2:
+	var c admCtl
+	halv := groupHalvings.Load()
+	for range time.Tick(admTick) {
+		h := groupHalvings.Load()
+		v := c.step(admSample{
+			lat:      time.Duration(commitEWMAus.Load()) * time.Microsecond,
+			renewMax: time.Duration(l.renewTickMaxUs.Swap(0)) * time.Microsecond,
+			timeouts: h - halv,
+		})
+		halv = h
+		switch v {
+		case admGrow:
 			l.groups.inc()
 			l.shared.lim.inc()
+		case admShrink:
+			l.groups.dec()
+			l.shared.lim.dec()
 		}
 		l.shared.mu.Lock()
 		l.shared.c.Broadcast()
@@ -133,7 +142,101 @@ func (l *liveness) control() {
 	}
 }
 
+const admTick = 200 * time.Millisecond
+
+// commitTarget: the commit latency the controller holds the commit path to,
+// on a store whose unloaded commit is fast. A store that is slow unloaded
+// (a long round trip to the database) gets admTargetX times its own floor
+// instead, up to renewBound/2.
 var commitTarget = time.Duration(envInt("SFS_COMMIT_TARGET_MS", 300)) * time.Millisecond
+
+const (
+	admTargetX = 3 // target = max(commitTarget, admTargetX * floor)
+	admHotFor  = 5 // ticks (1 s) above the band before a shrink
+)
+
+type admVerdict int
+
+const (
+	admHold admVerdict = iota
+	admGrow
+	admShrink
+)
+
+type admSample struct {
+	lat      time.Duration // commit latency EWMA
+	renewMax time.Duration // slowest renew answered this tick
+	timeouts int64         // lease groups that ran out of time this tick
+}
+
+// admCtl: the admission controller's state. It converges on the target
+// instead of ratcheting down:
+//   - below the target the limits grow; within [target, 1.25 target] they
+//     hold (hysteresis), so a commit latency that sits near the target
+//     leaves them where they are;
+//   - they shrink only on evidence that the store is saturated: latency
+//     above the band for admHotFor ticks running and not coming down, a
+//     lease group that ran out of its time, or a renew that took more than
+//     renewBound/2 (the invariant above is at risk).
+//
+// Why the band and the evidence: a store answering at 0.7-1x the target is
+// normal under load with the database mostly idle. Shrinking above the
+// target and growing only below half of it ratcheted both limits to their
+// floors under such load and kept them there until it ended, every lease
+// batch queued behind the few group transactions the floor allowed.
+//
+// The floor of the commit latency (its unloaded cost: round trips to the
+// store) is tracked as the lowest latency seen, rising by 1/4096 per tick
+// (doubling in about 10 minutes): a store that moved farther away is
+// learned, while sustained overload does not pass for the new normal.
+type admCtl struct {
+	floor time.Duration
+	hot   int           // ticks running above the band
+	hotAt time.Duration // latency when that run began
+}
+
+func (c *admCtl) target() time.Duration {
+	return min(max(commitTarget, admTargetX*c.floor), max(commitTarget, renewBound/2))
+}
+
+func (c *admCtl) step(s admSample) admVerdict {
+	if s.lat <= 0 {
+		return admHold // no commit seen yet
+	}
+	if c.floor == 0 || s.lat < c.floor {
+		c.floor = s.lat
+	} else {
+		c.floor += max(1, c.floor/4096)
+	}
+	if s.timeouts > 0 || s.renewMax > renewBound/2 {
+		c.hot = 0
+		return admShrink
+	}
+	t := c.target()
+	switch {
+	case s.lat < t:
+		c.hot = 0
+		return admGrow
+	case s.lat <= t+t/4:
+		c.hot = 0
+		return admHold
+	}
+	if c.hot == 0 {
+		c.hotAt = s.lat
+	}
+	c.hot++
+	if c.hot < admHotFor {
+		return admHold
+	}
+	// sustained: shrink unless the latency is already coming down (the
+	// last shrink is still taking effect)
+	falling := s.lat < c.hotAt-c.hotAt/16
+	c.hot, c.hotAt = 1, s.lat
+	if falling {
+		return admHold
+	}
+	return admShrink
+}
 
 type aimd struct {
 	cur, lo, hi atomic.Int64
@@ -142,7 +245,7 @@ type aimd struct {
 func (a *aimd) init(v, lo, hi int64) { a.cur.Store(v); a.lo.Store(lo); a.hi.Store(hi) }
 func (a *aimd) limit() int64         { return a.cur.Load() }
 func (a *aimd) dec()                 { a.cur.Store(max(a.lo.Load(), a.cur.Load()*3/4)) }
-func (a *aimd) inc()                 { a.cur.Store(min(a.hi.Load(), a.cur.Load()+1)) }
+func (a *aimd) inc()                 { a.cur.Store(min(a.hi.Load(), a.cur.Load()+max(1, a.cur.Load()/8))) }
 
 // dynSem: a counting semaphore whose limit moves.
 type dynSem struct {
@@ -184,10 +287,12 @@ func (l *liveness) renewDone(d time.Duration, err error) {
 		l.renewSlow.Add(1)
 	}
 	us := d.Microseconds()
-	for {
-		m := l.renewMaxUs.Load()
-		if us <= m || l.renewMaxUs.CompareAndSwap(m, us) {
-			break
+	for _, a := range []*atomic.Int64{&l.renewMaxUs, &l.renewTickMaxUs} {
+		for {
+			m := a.Load()
+			if us <= m || a.CompareAndSwap(m, us) {
+				break
+			}
 		}
 	}
 	l.renews.add(d)
