@@ -109,17 +109,17 @@ func (q *sessq) release(k string) {
 
 func (l *liveness) init() {
 	l.shared = &dynSem{}
-	l.shared.lim.init(int64(sharedSlots), int64(max(1, sharedSlots/8)), int64(sharedSlots))
+	l.shared.lim.init(int64(sharedSlots), 8, int64(sharedSlots))
 	l.shared.c = sync.NewCond(&l.shared.mu)
-	l.groups.init(int64(groupConc), int64(max(1, groupConc/4)), int64(groupConc))
+	l.groups.init(int64(groupConc), 2, int64(groupConc))
 	l.kq.m = map[string]*kqEntry{}
 	go l.control()
 }
 
 // control moves the two admission limits every tick by admCtl's verdict
-// (grow by an eighth, at least one; shrink by a quarter; within the floors).
-// Work beyond the limits waits at metad (slower acks), so the commit path,
-// which renew shares, stays near the target.
+// (grow by one; shrink by a quarter; within the floors). Work beyond the
+// limits waits at metad (slower acks), so the commit path, which renew
+// shares, stays near commitTarget.
 func (l *liveness) control() {
 	var c admCtl
 	halv := groupHalvings.Load()
@@ -147,17 +147,9 @@ func (l *liveness) control() {
 
 const admTick = 200 * time.Millisecond
 
-// commitTarget: the commit latency the controller holds the commit path to,
-// on a store whose unloaded commit is fast. A store that is slow unloaded
-// (a long round trip to the database) gets admTargetX times its own floor
-// instead, up to renewBound/2.
 var commitTarget = time.Duration(envInt("SFS_COMMIT_TARGET_MS", 300)) * time.Millisecond
 
-const (
-	admTargetX   = 3 // target = max(commitTarget, admTargetX * floor)
-	admHotFor    = 5 // ticks (1 s) above the band before a shrink
-	admRenewRise = 2 // ticks of slow, rising renews before a shrink
-)
+const admRenewRise = 2 // ticks of slow, rising renews before a shrink
 
 type admVerdict int
 
@@ -173,53 +165,27 @@ type admSample struct {
 	timeouts int64         // lease groups that ran out of time this tick
 }
 
-// admCtl: the admission controller's state. It converges on the target
-// instead of ratcheting down:
-//   - below the target the limits grow; within [target, 1.25 target] they
-//     hold (hysteresis), so a commit latency that sits near the target
-//     leaves them where they are;
-//   - they shrink only on evidence that the store is saturated: latency
-//     above the band for admHotFor ticks running and not coming down, a
-//     lease group that ran out of its time, a renew (answered, or still in
-//     flight) past renewBound/2, or renews past renewBound/4 and slower
-//     each tick for admRenewRise ticks running (the invariant above is at
-//     risk: act before a renew gets near it). A renew in flight ages by a
-//     tick every tick, so in effect any renew open for more than about
-//     0.7 s shrinks the limits: deliberately conservative. Only the lease
-//     renewal counts (lease.go renew), not the lock renewal after it,
-//     whose hot lock rows say nothing about the commit path's load.
+// admCtl: the admission controller. Above commitTarget both limits shrink
+// by a quarter (down to their floors); below half of it they grow by one.
+// Measured on Postgres, the floor is where a busy volume wants to be: its
+// writes serialize on the volume's lock, and more group transactions in
+// flight only queue on it (lock wait, commit latency and renew latency all
+// rose with a higher floor and a hold band instead of the shrink).
 //
-// Why the band and the evidence: a store answering at 0.7-1x the target is
-// normal under load with the database mostly idle. Shrinking above the
-// target and growing only below half of it ratcheted both limits to their
-// floors under such load and kept them there until it ended, every lease
-// batch queued behind the few group transactions the floor allowed.
-//
-// The floor of the commit latency (its unloaded cost: round trips to the
-// store) is tracked as the lowest latency seen, rising by 1/4096 per tick
-// (doubling in about 10 minutes): a store that moved farther away is
-// learned, while sustained overload does not pass for the new normal.
+// The limits also shrink on direct evidence that a renew is at risk, before
+// the commit EWMA, which lags, shows it: a lease group that ran out of its
+// time, a renew (answered, or still in flight) past renewBound/2, or renews
+// past renewBound/4 and slower each tick for admRenewRise ticks running. A
+// renew in flight ages by a tick every tick, so in effect any renew open
+// for more than about 0.7 s shrinks the limits: deliberately conservative.
+// Only the lease renewal counts (lease.go renew), not the lock renewal after
+// it, whose hot lock rows say nothing about the commit path's load.
 type admCtl struct {
-	floor time.Duration
-	hot   int           // ticks running above the band
-	hotAt time.Duration // latency when that run began
 	renew time.Duration // the previous tick's renewMax
 	rise  int           // ticks running with renews past renewBound/4 and rising
 }
 
-func (c *admCtl) target() time.Duration {
-	return min(max(commitTarget, admTargetX*c.floor), max(commitTarget, renewBound/2))
-}
-
 func (c *admCtl) step(s admSample) admVerdict {
-	if s.lat <= 0 {
-		return admHold // no commit seen yet
-	}
-	if c.floor == 0 || s.lat < c.floor {
-		c.floor = s.lat
-	} else {
-		c.floor += max(1, c.floor/4096)
-	}
 	if s.renewMax > renewBound/4 && s.renewMax > c.renew {
 		c.rise++
 	} else {
@@ -227,33 +193,16 @@ func (c *admCtl) step(s admSample) admVerdict {
 	}
 	c.renew = s.renewMax
 	if s.timeouts > 0 || s.renewMax > renewBound/2 || c.rise >= admRenewRise {
-		c.hot, c.rise = 0, 0
+		c.rise = 0
 		return admShrink
 	}
-	t := c.target()
 	switch {
-	case s.lat < t:
-		c.hot = 0
+	case s.lat > commitTarget:
+		return admShrink
+	case s.lat < commitTarget/2:
 		return admGrow
-	case s.lat <= t+t/4:
-		c.hot = 0
-		return admHold
 	}
-	if c.hot == 0 {
-		c.hotAt = s.lat
-	}
-	c.hot++
-	if c.hot < admHotFor {
-		return admHold
-	}
-	// sustained: shrink unless the latency is already coming down (the
-	// last shrink is still taking effect)
-	falling := s.lat < c.hotAt-c.hotAt/16
-	c.hot, c.hotAt = 1, s.lat
-	if falling {
-		return admHold
-	}
-	return admShrink
+	return admHold
 }
 
 type aimd struct {
@@ -263,7 +212,7 @@ type aimd struct {
 func (a *aimd) init(v, lo, hi int64) { a.cur.Store(v); a.lo.Store(lo); a.hi.Store(hi) }
 func (a *aimd) limit() int64         { return a.cur.Load() }
 func (a *aimd) dec()                 { a.cur.Store(max(a.lo.Load(), a.cur.Load()*3/4)) }
-func (a *aimd) inc()                 { a.cur.Store(min(a.hi.Load(), a.cur.Load()+max(1, a.cur.Load()/8))) }
+func (a *aimd) inc()                 { a.cur.Store(min(a.hi.Load(), a.cur.Load()+1)) }
 
 // dynSem: a counting semaphore whose limit moves.
 type dynSem struct {
