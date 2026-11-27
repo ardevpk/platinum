@@ -9084,11 +9084,10 @@ const TAB_META = {
   referrals:    ['Referrals',    'Your referral link, what it earned, and payouts.'],
 };
 // Each page's docs (/docs/<slug>, built from docs/*.md): its own page, else the section that covers it. A page with
-// no docs of its own yet (Runners, Workers, Organization, Members, Account) opens the docs home, so every page has
+// no docs of its own yet (Apps, Runners, Workers, Organization, Members, Account) opens the docs home, so every page has
 // the button.
 const TAB_DOCS = {
   sandboxes: '/docs/sandboxes', templates: '/docs/templates', volumes: '/docs/volumes', browsers: '/docs/browsers',
-  apps: '/docs/cli#deploy-apps',
   inference: '/docs/inference', apikeys: '/docs/api-keys', secrets: '/docs/secrets', webhooks: '/docs/webhooks',
   audit: '/docs/audit', billing: '/docs/billing', limits: '/docs/billing#set-spend-limits', referrals: '/docs/referrals',
 };

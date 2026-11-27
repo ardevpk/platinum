@@ -4,11 +4,11 @@ title: Referral program
 description: Share your link, earn 10% of what the people you refer pay for 12 months, and take it out by PayPal, bank transfer or Platinum credits.
 ---
 
-The referral program pays you for the people you bring to Platinum. Each person who signs up through your link earns you a share of what they pay. Your link, your numbers and your payouts are on the [Referrals page](https://platinum.dev/dashboard#referrals) of the dashboard.
+The referral program pays you a share of what the people you bring to Platinum pay. Your link, your numbers, and your payouts are on the [Referrals page](https://platinum.dev/dashboard#referrals) of the dashboard.
 
 ## How it works
 
-1. **Share your link.** Open the Referrals page from the account menu at the bottom of the dashboard sidebar. Your link has two forms that work the same way: `https://platinum.dev/r/<code>` and `https://platinum.dev/?r=<code>`.
+1. **Share your link.** Open the Referrals page from the account menu in the dashboard sidebar. Your link has two equivalent forms: `https://platinum.dev/r/<code>` and `https://platinum.dev/?r=<code>`.
 2. **They sign up.** A person who opens your link and signs up within 90 days becomes your referral.
 3. **They pay, you earn.** You earn 10% of what that account pays, for 12 months after it signs up.
 4. **Get paid.** Each earning clears after 30 days. Then you request a payout of your available balance.
@@ -24,16 +24,16 @@ The referral program pays you for the people you bring to Platinum. Each person 
 | Minimum payout | $25 |
 | Link lifetime | 90 days from the first click |
 
-These are the current values. A change applies to payments that arrive after it. An earning keeps the rate it was made at.
+A change to these values applies to payments that arrive after it. An earning keeps the rate it was made at.
 
 ## What counts
 
-- **New accounts only.** A person who already has an account never becomes a referral. A referral is fixed at signup and cannot move to another referrer later.
+- **New accounts only.** A person who already has an account never becomes a referral. A referral is fixed at signup.
 - **First link wins.** The first referral link a person opens is the one that counts. A later link does not replace it.
 - **Real payments only.** Credit purchases and automatic top-ups count. Trial credit, promotion codes, granted credit and referral credit earn nothing.
 - **The personal workspace.** Earnings come from the payments of the workspace the account gets at signup.
 - **Refunds and chargebacks.** A refund or chargeback takes back the matching part of its earning. A failed refund or a won dispute gives it back.
-- **No self-referral.** A referral to yourself earns nothing. It covers your own account and the same mailbox under another spelling. It also covers a payment with your own card or Stripe customer. A payment like that is held for review.
+- **No self-referral.** Referring yourself earns nothing. That includes the same mailbox under another spelling, and a payment with your own card or Stripe customer. A payment like that is held for review.
 
 ## Get paid
 
@@ -49,9 +49,9 @@ You get an email when you request a PayPal or bank payout. If we reject a reques
 
 ## What you see
 
-The Referrals page counts the people who opened your link in the last 30 days. It also counts who signed up and who pays. It shows what you earned, what is on hold, what is available and what was paid out.
+The Referrals page counts who opened your link in the last 30 days, who signed up, and who pays. It shows what you earned, what is on hold, what is available, and what was paid out.
 
-The table of referred accounts shows a masked email, such as `a•••@g•••.com`, the join date, a status and the earnings. You never see the full address or what the account bought.
+Each referred account shows a masked email, such as `a•••@g•••.com`, the join date, a status, and the earnings. You never see the full address or what the account bought.
 
 | Status | Meaning |
 |---|---|

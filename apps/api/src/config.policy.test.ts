@@ -79,9 +79,6 @@ const CODE = {
   volumeHour: usd(Number(projectedPolicyValue(K.VOLUME_PRICE))),
   // Legacy volume snapshots: a projected price that no current resource bills at.
   volumeSnapshotHour: usd(Number(projectedPolicyValue('billing.volume_snapshot_gib_hour_micros'))),
-  // PROPOSED, pending founder sign-off: the registry default the volume meter
-  // settles scratch at when no operator row exists (volumeMetering.ts rateFallback).
-  scratchHour: usd(shipped('pricing.scratch_gb_hour_micros')),
   egressGib: usd(chargeMicros(GIB, shipped(K.EGRESS_PRICE), 'egress_bytes')),
   residentialGib: usd(chargeMicros(GIB, shipped(K.RESIDENTIAL_PRICE), 'residential_bytes')),
   // One build-minute = 60 build seconds.
@@ -206,9 +203,7 @@ describe('docs/billing.md', () => {
       'Archived disk': { price: CODE.archivedHour, unit: 'GB-hour', month: { price: perMonth(CODE.archivedHour), unit: 'GB-month' } },
       'Snapshots': { price: CODE.snapshotHour, unit: 'GiB-hour', month: { price: perMonth(CODE.snapshotHour), unit: 'GiB-month' } },
       'Volumes': { price: CODE.volumeHour, unit: 'GiB-hour', month: { price: perMonth(CODE.volumeHour), unit: 'GiB-month' } },
-      // Billed by the volume meter at the volume rate (volumeMetering.ts RATE_KEY).
-      'Worker storage': { price: CODE.volumeHour, unit: 'GiB-hour', month: { price: perMonth(CODE.volumeHour), unit: 'GiB-month' } },
-      'Scratch disks': { price: CODE.scratchHour, unit: 'GiB-hour', month: { price: perMonth(CODE.scratchHour), unit: 'GiB-month' } },
+      // Worker storage and scratch disks are not public on production, so the public page lists neither meter.
       'Legacy volume snapshots': { price: CODE.volumeSnapshotHour, unit: 'GiB-hour', month: { price: perMonth(CODE.volumeSnapshotHour), unit: 'GiB-month' } },
       'Egress': { price: CODE.egressGib, unit: 'GiB' },
       'Residential proxy': { price: CODE.residentialGib, unit: 'GiB' },

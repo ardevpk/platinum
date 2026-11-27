@@ -1,16 +1,16 @@
 ---
 icon: Container
 title: Run Docker in a sandbox
-description: Run Docker and Compose in a Platinum sandbox, a real dockerd in its own microVM with no --privileged and no host socket, and a stop that keeps containers running.
+description: Run Docker and Compose in a Platinum sandbox, with a real dockerd in its own microVM, no --privileged, and no host socket.
 ---
 
-Run Docker inside a Platinum sandbox, without Docker in Docker's privileged containers. Each sandbox is a microVM with its own kernel, so `dockerd` runs there as on any VM: no privileged container, no mounted host socket, nothing shared with other sandboxes. A stop keeps your containers running.
+Each Platinum sandbox is a microVM with its own kernel, so `dockerd` runs in it as on any VM. There is no privileged container, no mounted host socket, and nothing shared with other sandboxes. A stop keeps your containers running.
 
-![A Platinum host runs one microVM per sandbox under KVM. The sandbox boots its own kernel, dockerd runs inside it as a managed process, and its containers keep running through a stop.](/docs-media/docker/docker-in-a-sandbox.svg)
+![One microVM per sandbox. The sandbox boots its own kernel and runs dockerd, and its containers keep running through a stop.](/docs-media/docker/docker-in-a-sandbox.svg)
 
 ## Install Docker
 
-`pt-base` is Debian 13. Install Docker and Compose from Debian as a [managed process](processes.md); it takes about a minute:
+`pt-base` is Debian 13. Install Docker and Compose from Debian as a [managed process](processes.md). It takes about a minute:
 
 ```bash
 SBX=$(pt sandbox create -t pt-base --cpu 2 --ram 2048 --disk 10 -q)
@@ -21,7 +21,7 @@ To skip the install on every sandbox, build it into a [template](templates.md) o
 
 ## Start the daemon
 
-Run `dockerd` as a managed process, so it keeps running after the request returns:
+Run `dockerd` as a managed process so it keeps running after the request returns:
 
 ```bash
 pt api POST /v1/sandboxes/$SBX/processes -d '{"cmd": "dockerd"}'
@@ -32,7 +32,7 @@ On `pt-base`, Docker uses the `overlay2` storage driver and cgroup v2.
 
 ## Run a Compose stack
 
-Copy a Compose file in and bring it up. This one runs Redis and a second container that increments a counter in it every second:
+Copy a Compose file in and bring it up. This one runs Redis and a container that increments a counter in it every second:
 
 ```yaml
 services:
@@ -53,7 +53,7 @@ pt sandbox exec $SBX 'cd /root/app && docker compose exec -T redis redis-cli get
 
 ## Stop it and keep the containers running
 
-Stop the sandbox when nothing needs it. When the stop saves memory, `dockerd` and every container continue where they were:
+When a stop saves memory, `dockerd` and every container pick up where they left off at the next start:
 
 ```bash
 pt api POST "/v1/sandboxes/$SBX/stop?wait_for_state=stopped"    # "memory_saved": true
@@ -61,7 +61,7 @@ pt api POST "/v1/sandboxes/$SBX/start?wait_for_state=running"   # "restore": "me
 pt sandbox exec $SBX 'cd /root/app && docker compose ps'
 ```
 
-In our run, the counter read 14 before the stop and kept counting after the start, 16, then 19. It never reset. A stopped sandbox bills disk only.
+The counter keeps counting from where it was. A stopped sandbox bills disk only.
 
 | After | Containers | Images and volumes |
 |---|---|---|
@@ -69,7 +69,7 @@ In our run, the counter read 14 before the stop and kept counting after the star
 | A stop with `restore: "disk_only"` | Stopped: start `dockerd` and `docker compose up -d` again | Kept |
 | A [fork](snapshots.md#clone-or-fork-a-sandbox) | Not running: the fork boots fresh from a copy of the disk | Copied |
 
-[Stop and start](sandboxes.md#stop-and-start) lists when a stop saves disk only.
+[Stop and start](sandboxes.md#stop-and-start) lists when a stop saves only the disk.
 
 ## Compare the ways to run Docker
 

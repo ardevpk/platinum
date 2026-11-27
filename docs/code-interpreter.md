@@ -1,17 +1,17 @@
 ---
 icon: Braces
 title: Build a Python code interpreter
-description: Give a model a Python interpreter in its own microVM. Variables persist between calls, and an idle interpreter sleeps and wakes with them intact.
+description: Give a model a Python interpreter in its own microVM. Variables persist between calls, and an idle interpreter sleeps and wakes with them.
 ---
 
-Run a code interpreter for your agent in a Platinum sandbox. Model-written code runs in its own microVM, never on your servers. Variables persist from one call to the next, and a stopped interpreter wakes on the next request with its variables in place.
+Run a code interpreter for your agent in a sandbox. Model-written code runs in its own microVM, not on your servers. Variables persist between calls, and a stopped interpreter wakes on the next request with them in place.
 
 ## Choose stateless or stateful
 
 | You need | Use | What persists between calls |
 |---|---|---|
 | One snippet, one answer | [`runCode`](exec.md) | Nothing: each call starts a fresh interpreter |
-| A session the model builds on: load data once, then analyse it | An interpreter process, below | Variables, imports and open files |
+| A session the model builds on: load data once, then analyse it | An interpreter process, below | Variables, imports, and open files |
 
 ## Run one snippet
 
@@ -60,7 +60,7 @@ class Interpreter(http.server.BaseHTTPRequestHandler):
 http.server.HTTPServer(("", 8888), Interpreter).serve_forever()
 ```
 
-Create a sandbox, copy the server in, start it as a [managed process](processes.md) and expose its port:
+Create a sandbox, copy the server in, start it as a [managed process](processes.md), and expose its port:
 
 ```python
 import os
@@ -92,13 +92,11 @@ run("print(statistics.mean(data))")  # {'ok': True, 'output': '2.8\n'}
 run("undefined_name")                # {'ok': False, 'output': '', 'error': "NameError: name 'undefined_name' is not defined"}
 ```
 
-An error comes back as data, so the model can read it and try again.
+An error comes back as data, so the model can read it and retry.
 
 ## Let it sleep between turns
 
-`auto_stop_minutes` stops the sandbox once it has been idle that long. Requests to the preview URL count as activity, so an interpreter in use stays up. A stopped sandbox bills disk only.
-
-The next request to a stopped interpreter starts the sandbox, then reaches the server. When the stop saved memory, every variable is still there:
+`auto_stop_minutes` stops the sandbox after that many idle minutes. Preview URL requests count as activity, so an interpreter in use stays up. A stopped sandbox bills disk only. The next request starts it again, and when the stop saved memory, every variable is still there:
 
 ![A running interpreter stops after it is idle and keeps its memory. The next request to its preview URL restores it in about a second with every variable still defined.](/docs-media/code-interpreter/sleep-wake.svg)
 
@@ -107,23 +105,22 @@ The next request to a stopped interpreter starts the sandbox, then reaches the s
 | To a running interpreter | 30–70 ms |
 | First one after a stop | About 1 second, variables intact |
 
-A start that reports `restore: "disk_only"` kept the files but not the process. Start `interp.py` again and replay the setup cells. [Stop and start](sandboxes.md#stop-and-start) lists when a stop saves disk only.
+After a start with `restore: "disk_only"`, the files are kept but the process is gone. Start `interp.py` again and replay the setup cells. [What a stop saved](sandboxes.md#what-a-stop-saved) lists when that happens.
 
 ## Limit what model code can reach
 
-Install the packages the model needs, then cut outbound traffic. Requests through the preview URL still reach the interpreter:
+Install the packages the model needs, then cut outbound traffic. Preview URL requests still reach the interpreter:
 
 ```bash
 pt sandbox exec $SBX --timeout 80 'pip install -q pandas'
 pt sandbox network $SBX --deny-out all
 ```
 
-Code that tries to reach the internet now fails, and the error comes back to the model like any other. To allow a few hosts, see [Allow only some destinations](networking.md#allow-only-some-destinations).
+Code that reaches for the internet now fails, and the model sees the error. To allow a few hosts, see [Allow only some destinations](networking.md#allow-only-some-destinations).
 
 ## See also
 
 - [Exec](exec.md): `runCode` languages and timeouts
 - [Managed processes](processes.md): read the interpreter's logs, restart it
-- [Stop and start](sandboxes.md#stop-and-start): when a stop keeps memory
 - [Networking](networking.md): previews and egress rules
-- [Code execution sandbox for AI agents](/blog/code-execution-sandbox-ai-agents): choose by isolation boundary, saved state and network reach
+- [Code execution sandbox for AI agents](/blog/code-execution-sandbox-ai-agents): choose by isolation, saved state, and network reach

@@ -4,11 +4,11 @@ title: Configuration
 description: The control plane settings in .env, and the runtime settings you change through the admin API.
 ---
 
-The control plane reads its settings from `infra/compose/.env`. `setup.sh` writes a short one, and every setting is documented in `env.example` next to it.
+The control plane reads its settings from `infra/compose/.env`. `setup.sh` writes a short one. Every setting is documented in `env.example` next to it.
 
 ## Change a setting
 
-Edit `.env`, or re-run `setup.sh` with the flag, then recreate the containers.
+Edit `.env`, or re-run `setup.sh` with the flag. Then recreate the containers.
 
 ```bash
 # on the control plane, in platinum/infra/compose
@@ -19,11 +19,11 @@ Re-running `setup.sh` keeps every value you do not pass, and never rotates a sec
 
 ## Know the derived values
 
-Compose derives these, so `.env` stays short. Set one only to override it.
+Compose derives these. Set one only to override it.
 
 | Setting | Derived as |
 |---|---|
-| `PT_PUBLIC_API_URL` | `https://<PT_DOMAIN>`. The URL clients, SDKs and hosts use. Baked into every install command. |
+| `PT_PUBLIC_API_URL` | `https://<PT_DOMAIN>`. Used by clients, SDKs and hosts, and baked into install commands. |
 | `PT_AUTH_BASE_URL` | The API URL. Used for sign-in callbacks and session cookies. |
 | `PT_API_HOST` | `<PT_DOMAIN>` |
 | `PT_PUBLIC_APP_ORIGIN` | `https://<PT_CONSOLE_DOMAIN>`, else the API URL. Used in emails and redirects. |
@@ -31,14 +31,14 @@ Compose derives these, so `.env` stays short. Set one only to override it.
 | `PT_CP_ADVERTISE_IP` | `PT_PRIVATE_IP`. Hosts accept `:18048` only from it. |
 | `PT_EDGE_DATABASE_URL` | Postgres at `PT_PRIVATE_IP`. Given to each host's edge proxy. |
 | `PT_S3_ENDPOINT` | `http://<PT_PRIVATE_IP>:<PT_S3_PORT>`, the bundled store |
-| `PT_EDGE_PORT` | `80`. The port each host's edge proxy listens on and the server dials. `8080` on [one machine](single-server.md). |
+| `PT_EDGE_PORT` | `80`. The port each host's edge proxy listens on. `8080` on [one machine](single-server.md). |
 
 ## Set endpoints and images
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `PT_DOMAIN` | none | The API hostname Caddy serves, or an `http://` address on a private network |
-| `PT_ACME_EMAIL` | empty | Optional Let's Encrypt contact |
+| `PT_ACME_EMAIL` | empty | Let's Encrypt contact |
 | `PT_PRIVATE_IP` | detected | The address sandbox hosts reach this machine on |
 | `PT_SBX_DOMAIN` | empty | Preview URLs become `<port>-<sandbox>.<PT_SBX_DOMAIN>` |
 | `PT_SBX_PUBLIC_PORT` | `443` | The port in preview URLs |
@@ -56,15 +56,15 @@ Compose derives these, so `.env` stays short. Set one only to override it.
 
 | Setting | Used for |
 |---|---|
-| `POSTGRES_PASSWORD` | The database. Hex only: it is embedded in a URL. |
-| `ADMIN_TOKEN` | Super-admin bearer: mints install commands, manages hosts and config. |
+| `POSTGRES_PASSWORD` | The database. Hex only, because it is embedded in a URL. |
+| `ADMIN_TOKEN` | Super-admin bearer for install commands, hosts and config. |
 | `EDGE_HMAC_SECRET` | Signs preview-URL tokens. Copied to every host's edge proxy. |
-| `EDGE_HINT_SECRET` | Signs the route hints the control plane forwards to host edge proxies. |
-| `PT_BAUTH_SECRET` | Session signing. |
+| `EDGE_HINT_SECRET` | Signs the route hints sent to host edge proxies. |
+| `PT_BAUTH_SECRET` | Signs sessions. |
 | `PT_SIG_PRIVATE_KEY` | Signs snapshots. A new key invalidates every snapshot signed with the old one. |
 | `PT_CACHE_GRANT_PRIVATE_KEY`, `PT_CACHE_GRANT_ACTIVE_KID` | Signs volume gateway grants. Unset, `pt vol ls` and `pt vol cp` are refused. |
 | `PT_SECRETS_KEY` | Encrypts stored credentials. |
-| `PT_SECRETS_PREVIOUS_KEY` | Optional, only while rotating `PT_SECRETS_KEY`: the old key. Rows sealed under it still open; `scripts/backfill-webhook-enc.ts` re-seals the webhook secrets under the new key, then remove it. |
+| `PT_SECRETS_PREVIOUS_KEY` | The old key while you rotate `PT_SECRETS_KEY`. Remove it after `scripts/backfill-webhook-enc.ts` re-seals webhook secrets. |
 | `PT_SECRETS_ACTIVE_KID`, `PT_SECRETS_KEY_<KID>` | The org-secret keyring. Keep old kids when you rotate. |
 | `PT_VSOCK_PROXY_TOKEN` | Bearer for the control channel to each host's `:18048`. Copied by the installer. |
 
@@ -73,8 +73,8 @@ Compose derives these, so `.env` stays short. Set one only to override it.
 | Setting | Default | Meaning |
 |---|---|---|
 | `PT_PRODUCTION` | `1` | Refuse to start with a development default secret. Keep it on. |
-| `PT_ADMIN_EMAILS` | your `--email` | Can always sign up; become platform admins once the address is verified |
-| `PT_SIGNUP_MODE` | `invite-only` | `open`, `invite-only` or `closed` |
+| `PT_ADMIN_EMAILS` | your `--email` | Can always sign up. Become platform admins once verified. |
+| `PT_SIGNUP_MODE` | `invite-only` (from `setup.sh`) | `open`, `invite-only` or `closed` |
 | `PT_SIGNUP_DOMAIN_ALLOWLIST` | empty | In `open` mode, only these email domains may sign up |
 | `PT_ADMIN_IP_ALLOWLIST` | empty | Restrict `/_admin/*` and `/internal/admin/*` to these IPs or CIDRs |
 | `PT_AUTH_TRUSTED_ORIGINS` | empty | Extra browser origins allowed to call `/api/auth/*` |
@@ -98,8 +98,8 @@ Without a provider, the server logs each message's subject and recipient and sen
 | Setting | Default | Meaning |
 |---|---|---|
 | `PT_S3_ENDPOINT` | the bundled store | `host[:port]` (HTTPS) or a full `http(s)://host[:port]` URL |
-| `PT_S3_PUBLIC_ENDPOINT` | `PT_S3_ENDPOINT` | Endpoint API clients upload to, for Dockerfile build contexts. Same forms as `PT_S3_ENDPOINT`. Set it when `PT_S3_ENDPOINT` is private. The server and hosts keep `PT_S3_ENDPOINT` |
-| `PT_S3_PUBLIC_DOMAIN` | empty | Public hostname Caddy serves the bundled store on, when you enable the optional Caddyfile block |
+| `PT_S3_PUBLIC_ENDPOINT` | `PT_S3_ENDPOINT` | Where clients upload build contexts. Set it when `PT_S3_ENDPOINT` is private. |
+| `PT_S3_PUBLIC_DOMAIN` | empty | Public hostname for the bundled store, with the optional Caddyfile block |
 | `PT_S3_REGION` | `us-east-1` | |
 | `PT_S3_BUCKET` | `platinum` | |
 | `PT_S3_PREFIX` | empty | Key prefix inside the bucket |
@@ -107,7 +107,7 @@ Without a provider, the server logs each message's subject and recipient and sen
 | `PT_S3_PORT` | `9000` | Port the bundled store is published on |
 | `PT_CAS_GC_IN_PROCESS` | `1` | Runs the nightly storage garbage collection inside the server |
 
-The installer copies the `PT_S3_*` values to each host. Persistent volumes are on whenever these are set. See [Object storage](object-storage.md).
+The installer copies the `PT_S3_*` values to each host. Volumes are on whenever these are set. See [Object storage](object-storage.md).
 
 ## Change runtime settings
 
@@ -125,7 +125,7 @@ curl -s -X PUT https://api.example.com/internal/admin/config/overcommit.ram_allo
 |---|---|---|
 | `placement.regions` | `eu-west`, `us-east` | Map of public region to the datacenter names hosts register with |
 | `overcommit.ram_alloc_ratio` | `0.8` | Share of a host's RAM that sandboxes may be allocated |
-| `overcommit.host_cpu_refuse_pct` | `85` | No new sandboxes on a host above this measured CPU use |
+| `overcommit.host_cpu_refuse_pct` | `85` | No new sandboxes on a host above this CPU use |
 
 `placement.regions` replaces the whole map, so include every region you keep:
 

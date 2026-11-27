@@ -4,7 +4,7 @@ sidebarTitle: "Daytona alternative"
 description: "A Daytona alternative that runs Daytona SDK code unchanged on KVM microVMs, at lower published rates, in Platinum's cloud or self-hosted."
 ---
 
-Daytona alternatives for AI code execution include Platinum, E2B, Modal and Vercel Sandbox. Platinum runs your existing Daytona SDK code with no changes. Set two environment variables, and every sandbox becomes its own Cloud Hypervisor microVM on KVM. Run it in Platinum's cloud, or self-host the control plane and the sandbox hosts on machines you own.
+Daytona alternatives for AI code execution include Platinum, E2B, Modal and Vercel Sandbox. Platinum runs your Daytona SDK code unchanged: set two environment variables, and each sandbox runs in its own Cloud Hypervisor microVM on KVM. Use Platinum's cloud, or self-host it on your own machines.
 
 ## Compare Platinum and Daytona
 
@@ -34,7 +34,7 @@ Each alternative isolates code differently. Each rival fact links the rival's ow
 | Modal | Containers isolated with gVisor or microVMs ([Modal security](https://modal.com/docs/guide/security)) | Its own SDK | None listed on its [pricing](https://modal.com/pricing) or security pages |
 | Vercel Sandbox | Firecracker microVM with its own filesystem and network ([Vercel Sandbox](https://vercel.com/docs/vercel-sandbox)) | Its own SDK | None listed in its sandbox docs |
 
-Pick by isolation first, then by the SDK you already run. Daytona SDK code moves to Platinum with two environment variables. Moving to the others means a port to their SDK. Platinum and E2B both run on your own machines.
+Pick by isolation first, then by the SDK you already run. Daytona SDK code moves to Platinum with two environment variables. The others need a port to their SDK. Platinum and E2B both run on your own machines.
 
 ## Point the Daytona SDK at Platinum
 
@@ -62,7 +62,7 @@ The native Platinum API stays available beside the layer, with the same key.
 
 ## Know what the layer covers
 
-An unsupported call on the layer's routes returns a typed HTTP `501` error. The volume and snapshot-registry APIs are not routed and return `404`. The layer never returns a false success. The full matrix is on [Daytona SDK compatibility](/docs/sdk/daytona#compatibility-matrix).
+An unsupported call returns a typed HTTP `501` error, never a false success. The volume and snapshot-registry APIs return `404`. The full matrix is on [Daytona SDK compatibility](/docs/sdk/daytona#compatibility-matrix).
 
 | Area | Supported | Not through the layer |
 |---|---|---|
@@ -88,11 +88,11 @@ Take 2 vCPU, 4 GiB of RAM and a 10 GB disk, running for one hour. Both sides use
 | Disk | 10 × $0.000072 = $0.0007 | 5 billable × $0.000108 = $0.0005 |
 | One running hour | about $0.109 | about $0.166 |
 
-Compute stops billing on Platinum when the sandbox stops. A stopped sandbox bills only its disk and its snapshots. Set `auto_stop_minutes` to cap idle cost ([Billing](/docs/billing)). Daytona's $200 of free compute covers early use, so a small trial can cost less there.
+On Platinum, a stopped sandbox bills only its disk and snapshots. Set `auto_stop_minutes` to cap idle cost ([Billing](/docs/billing)). Daytona's $200 of free compute covers early use, so a small trial can cost less there.
 
 ## Fork a running sandbox
 
-Call `fork` on any running Platinum sandbox. It snapshots the disk and boots a new sandbox from it, while the parent keeps running untouched.
+Call `fork` on any running Platinum sandbox. It snapshots the disk and boots a new sandbox from it. The parent keeps running.
 
 ```ts
 import { Platinum } from "@platinum-dev/sdk";
@@ -103,11 +103,11 @@ const child = await client.sandboxes.connect(f.id);
 await child.waitRunning();
 ```
 
-The fork carries files, not memory or processes. Each fork reserves the parent's full CPU, RAM and disk. Use it to branch an agent at a decision point, or fan one prepared sandbox into parallel evaluation runs. See [Snapshots](/docs/snapshots#clone-or-fork-a-sandbox) for clone, restore and backup.
+The fork carries files, not memory or processes. Each fork reserves the parent's full CPU, RAM and disk. Use it to branch an agent at a decision point, or to fan one prepared sandbox into parallel evaluation runs. See [Snapshots](/docs/snapshots#clone-or-fork-a-sandbox).
 
 ## Self-host the whole stack
 
-Self-hosted Platinum runs the same API, SDKs and console on your machines ([Self-hosting](/docs/self-hosting)). To check the Daytona layer on your install, run the steps in [Verify a deployment](/docs/sdk/daytona#verify-a-deployment).
+Self-hosted Platinum runs the same API, SDKs and console on your machines ([Self-hosting](/docs/self-hosting)).
 
 | Part | Runs on |
 |---|---|
@@ -115,7 +115,7 @@ Self-hosted Platinum runs the same API, SDKs and console on your machines ([Self
 | Sandbox host | Ubuntu 24.04 on bare metal, x86_64 with `/dev/kvm` ([Hardware](/docs/self-hosting/hardware)) |
 | Evaluation install | Both on one KVM machine ([One machine](/docs/self-hosting/single-server)) |
 
-Daytona's self-run option is different. With Bring Your Own Compute you attach your own runner nodes to a custom region, and Daytona's control plane manages them. Daytona's public GitHub repository says core development moved to a private codebase in June 2026, and the repository gets no further updates ([daytonaio/daytona](https://github.com/daytonaio/daytona), checked November 2026). Its last public release stays free to use and build on, as is and without support.
+Daytona's self-run option is different. With Bring Your Own Compute, you attach your own runner nodes to a custom region, and Daytona's control plane manages them. Daytona's public GitHub repository says core development moved to a private codebase in June 2026, and the repository gets no further updates ([daytonaio/daytona](https://github.com/daytonaio/daytona), checked November 2026). Its last public release stays free to use and build on, as is and without support.
 
 ## When to pick Daytona
 

@@ -1,16 +1,12 @@
 ---
 icon: FolderTree
 title: Filesystem
-description: Read, write, search, and watch files inside a sandbox over HTTP.
+description: Read, write, list, search, and watch files inside a running sandbox over HTTP.
 ---
 
-The filesystem API reads, writes, searches, and watches files inside a sandbox. It works over HTTP — no SSH, no network setup. Use it to move code and data in and out of a running sandbox.
-
-All paths are absolute paths inside the sandbox.
+Read, write, search, and watch files inside a running sandbox over HTTP. No SSH or network setup is needed. Paths are absolute paths inside the sandbox.
 
 ## Read and write
-
-One write carries at most 100 MiB (104,857,600 bytes) through `api.platinum.dev`, whose edge refuses a larger body; the API's own limit is 128 MiB less 4 KiB. One read returns at most 256 MiB. See [Limits](#limits) for larger files.
 
 ```ts
 await sbx.files.write("/workspace/app.py", "print('hello')");
@@ -34,9 +30,9 @@ curl "$PT_API_URL/v1/sandboxes/$ID/files?path=/workspace/app.py" \
   -H "Authorization: Bearer $PT_TOKEN" -o app.py
 ```
 
-Writes create parent directories automatically. There is no batch upload — send one file per call.
-
-Downloads stream with standard HTTP framing; clients must consume the response body rather than require a `Content-Length` header. Ranged reads report the complete file size and EOF state in `X-Total-Bytes` and `X-PT-EOF`.
+- A write creates parent directories and replaces the whole file. There is no append and no batch upload: send one file per call.
+- One write carries up to 100 MiB. One read returns up to 256 MiB. See [Limits](#limits).
+- Downloads stream, so read the body instead of relying on `Content-Length`. Ranged reads report the full size in `X-Total-Bytes` and EOF in `X-PT-EOF`.
 
 ## List, stat, mkdir
 
@@ -66,11 +62,11 @@ curl "$PT_API_URL/v1/sandboxes/$ID/files/stat?path=/workspace/app.py" -H "Author
 curl -X POST "$PT_API_URL/v1/sandboxes/$ID/files/mkdir?path=/workspace/data" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-`exists` returns a boolean and does not throw. Over REST, use `stat` — a `404` means the path does not exist.
+`exists` returns a boolean and does not throw. Over REST, use `stat`: a `404` means the path does not exist.
 
 ## Delete
 
-Non-empty directories need `recurse`. The API refuses to delete `/`.
+A non-empty directory needs `recurse`. The API refuses to delete `/`.
 
 ```ts
 await sbx.files.delete("/tmp/junk");
@@ -94,7 +90,7 @@ curl -X DELETE "$PT_API_URL/v1/sandboxes/$ID/files?path=/tmp/junkdir&recurse=tru
 
 ## Search and replace
 
-In `replace`, `find` is a regular expression. Escape metacharacters to match them literally. `/` needs no escaping in either `find` or the replacement.
+`find` matches filename globs, as `find -name` does. `grep` returns one `file:line:content` line per match. In `replace`, `find` is a regular expression, so escape metacharacters to match them literally. `/` needs no escaping.
 
 ```ts
 const files = await sbx.files.find("/workspace", "*.py");
@@ -121,13 +117,11 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/files/replace" -H "Authorization: Bea
   -H "Content-Type: application/json" -d '{"path": "/workspace", "find": "TODO", "replace": "DONE", "glob": "*.py"}'
 ```
 
-`find` matches filename globs — anything `find -name` accepts. `grep` returns one `file:line:content` line per match. For large trees, run ripgrep via [exec](exec.md) if your template ships it.
+For large trees, run ripgrep with [exec](exec.md) if your template ships it.
 
 ## Watch for changes
 
-`watch` streams file-change events under a path as Server-Sent Events.
-
-The stream is best-effort. It does not report deletions. A change in the same second as a poll can slip by. Consume it server-side — a browser `EventSource` cannot send the auth header.
+`watch` streams file-change events under a path as Server-Sent Events. `ready` fires once the watcher is armed, and only later changes are reported. The stream ends after `max_seconds`, so reconnect to keep watching.
 
 ```ts
 for await (const ev of sbx.files.watch("/workspace", { maxSeconds: 300 })) {
@@ -150,53 +144,50 @@ curl -N "$PT_API_URL/v1/sandboxes/$ID/files/watch?path=/workspace&interval_ms=10
   -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-`ready` fires once, after the watcher arms the baseline. The stream reports only changes after that point. The stream ends after `max_seconds` — reconnect to keep watching.
+The stream is best-effort. It does not report deletions, and a change in the same second as a poll can slip by. Consume it server-side: a browser `EventSource` cannot send the auth header.
+
+## Browse from the dashboard
+
+The sandbox view in the [dashboard](https://www.platinum.dev/dashboard#sandboxes) has a **Files** tab to browse, upload, and download.
 
 ## Limits
 
 | Limit | Value |
 |---|---|
-| Upload (`PUT /files`) | 100 MiB per request (104,857,600 bytes) through `api.platinum.dev`: the edge answers a larger body with an HTML `413` before it reaches the API. The API's own limit is 128 MiB less 4 KiB (134,213,632 bytes): a larger body gets `413 payload_too_large` with the limit in `max_bytes`. Either way nothing is written. |
-| Download (`GET /files`) | 256 MiB per request. A larger file gets `413 file_too_large` with its `size` and the limit in `max_bytes`. Read it in ranges with `offset` and `limit` (up to 50 MiB per range). |
-| RPC replies (stat, list, find, grep) | 16 MiB per call. A directory whose listing is larger gets `413 list_too_large`; a larger `find` or `grep` result gets `413 reply_too_large`. |
+| Upload (`PUT /files`) | 100 MiB per request on `api.platinum.dev`, which answers a larger body with an HTML `413`. The API's own cap is 128 MiB less 4 KiB (`413 payload_too_large`, limit in `max_bytes`). Nothing is written either way. |
+| Download (`GET /files`) | 256 MiB per request. A larger file gets `413 file_too_large` with its `size` and `max_bytes`. Read it in ranges with `offset` and `limit`, up to 50 MiB each. |
+| stat, list, find, grep replies | 16 MiB per call. A larger listing gets `413 list_too_large`, a larger `find` or `grep` result `413 reply_too_large`. |
+| `max` on find / grep | Default 500, max 5000. |
+| Timeouts | find 15 s, grep 30 s, replace 60 s. |
+| `watch` | `path` default `/workspace`. `interval_ms` 500–10000 (default 1000). `max_seconds` 5–3600 (default 300). |
 
-Every write replaces the whole file. There is no append, so one path cannot be uploaded in chunks. For files past the upload limit, fetch them from inside the sandbox with `wget`/`curl` via [exec](exec.md), or upload them to a [volume](volumes.md) and mount it.
+For files past the upload limit, fetch them from inside the sandbox with `wget` or `curl` through [exec](exec.md), or put them on a [volume](volumes.md) and mount it.
 
-File calls reset the auto-stop idle timer. Steady traffic keeps an ephemeral sandbox alive.
+File calls reset the auto-stop idle timer, so steady traffic keeps a sandbox running.
 
-## Behavior details
-
-The async Python client (`AsyncPlatinum`) mirrors `sbx.files` with awaited calls.
+## Reference
 
 | Detail | Behavior |
 |---|---|
-| Sandbox state | Must be `running`, else `409 sandbox_not_running` |
-| Paths | `..` segments and NUL bytes → `400` |
+| Sandbox state | Must be `running`, else `409 sandbox_not_running`. |
+| Paths | `..` segments and NUL bytes return `400`. |
 | Non-empty delete without `recurse` | `409 directory_not_empty` |
 | Delete of `/` (also `//`, `/.`) | `400 root_delete_refused` |
-| A file where a directory is needed (mkdir or PUT under a file) | `409 not_a_directory` |
-| A directory where a file is needed (PUT onto a directory) | `409 not_a_file` |
-| A listing over the 16 MiB reply limit | `413 list_too_large`, not retryable. List a subdirectory, use `find` with `max`, or write `ls` output to a file with [exec](exec.md) and download it |
-| The sandbox's own disk is full (PUT or mkdir) | `507 disk_full` — free space in the guest or grow it with `POST /v1/sandboxes/:id/resize {"disk_gb": …}` (a running sandbox grows in place) |
-| Write response | `{ ok, size, mode }`. `mode` is octal: the mode the file has after the write |
-| Read response | Bytes; octal mode in `x-pt-mode` header |
-| `mode` on PUT | Octal (`0755`), HTTP-only; SDKs never set it. Applied exactly, to a new or an existing file. Without it, a new file is `0644` and an existing file keeps its mode. Not octal, or over `7777`: `400 invalid_mode` |
-| `mode` on mkdir | Octal, HTTP-only, default `0755` |
-| `stat` response | `{ ok, size, mode, mtime, is_dir }` — decimal permission bits (493 = `0755`), `mtime` unix ms, `is_dir` always present |
-| `max` on find / grep | Result cap — default 500, max 5000 |
-| Search timeouts | find 15 s, grep 30 s, replace 60 s |
-| `replace` response | `{ ok, stdout, stderr }`, no per-file change count. A failed `sed` (bad expression, unwritable file) is `422 replace_failed` with sed's output |
-| `watch` tunables | `path` default `/workspace`; `interval_ms` 500–10000 (default 1000); `max_seconds` 5–3600 (default 300) |
-| `change` payload | `{ ts, type, path }` — `ts` unix seconds; `type`: `file`, `dir`, `link`, `other` |
+| A file where a directory is needed | `409 not_a_directory` |
+| A directory where a file is needed | `409 not_a_file` |
+| Listing over 16 MiB | `413 list_too_large`. List a subdirectory, use `find` with `max`, or write `ls` output to a file and download it. |
+| Guest disk full (PUT or mkdir) | `507 disk_full`. Free space, or grow the disk with `POST /v1/sandboxes/:id/resize {"disk_gb": …}`. |
+| Write response | `{ ok, size, mode }`, with `mode` in octal. |
+| Read response | Bytes, with the octal mode in the `x-pt-mode` header. |
+| `mode` on PUT | Octal (`0755`), HTTP only. Applied exactly. Without it, a new file is `0644` and an existing file keeps its mode. Invalid or over `7777`: `400 invalid_mode`. |
+| `mode` on mkdir | Octal, HTTP only, default `0755`. |
+| `stat` response | `{ ok, size, mode, mtime, is_dir }`. `mode` is decimal (493 = `0755`), `mtime` is unix ms. |
+| `replace` response | `{ ok, stdout, stderr }`, with no per-file count. A failed `sed` is `422 replace_failed` with its output. |
+| `change` event | `{ ts, type, path }`. `ts` is unix seconds. `type` is `file`, `dir`, `link`, or `other`. |
 
-Exact request and response schemas are in the [API reference](/docs/api).
-
-## Browse from the dashboard
-
-The sandbox detail view in the [dashboard](https://www.platinum.dev/dashboard#sandboxes) has a **Files** tab — browse, upload, download.
+Exact schemas are in the [API reference](/docs/api).
 
 ## See also
 
-- **[Exec](exec.md)** — run commands and code, redirect large output to files
-- **[Volumes](volumes.md)** — persistent storage that outlives a sandbox
-- **[API reference](/docs/api)** — exact request/response schemas
+- **[Exec](exec.md)**: run commands and code
+- **[Volumes](volumes.md)**: storage that outlives a sandbox

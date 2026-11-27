@@ -16,21 +16,19 @@ Point a DNS name such as `app.example.com` at the control plane, then pass it to
 docker compose up -d
 ```
 
-`setup.sh` adds the `console` profile and, when the console and API names are siblings, sets `PT_COOKIE_DOMAIN` to their parent (`.example.com`). The console's terminal connects to the API directly, so it needs that shared cookie.
-
-Compose sets `PT_PUBLIC_APP_ORIGIN` to `https://app.example.com`, so sign-in, invite and reset links point at the console. The image reads the API URL when it starts, so a new `PT_DOMAIN` needs only `docker compose up -d`.
+When the console and API names are siblings, `setup.sh` sets `PT_COOKIE_DOMAIN` to their parent (`.example.com`). The console's terminal needs that shared cookie.
 
 ## Create the first account
 
-The one-command install already created your account: sign in at `https://app.example.com/dashboard` with the email you passed and the password it printed. They are also in `infra/compose/admin.env`.
+After a one-command install, sign in at `https://app.example.com/dashboard` with your email and the printed password. Both are also in `infra/compose/admin.env`.
 
-Installed by hand with `setup.sh`? Open `https://app.example.com/dashboard` and sign up with an address listed in `PT_ADMIN_EMAILS`. `setup.sh --email` put yours there.
+After a `setup.sh` install, sign up there with an address in `PT_ADMIN_EMAILS`. `setup.sh --email` put yours there. A listed address can always sign up, even in `invite-only` mode.
 
-A listed address can always sign up, even in `invite-only` mode. It becomes a platform admin once the address is verified: through the emailed link, or by signing in with Google.
+The account becomes a platform admin once its address is verified, through the emailed link or by signing in with Google.
 
 ### Without an email provider
 
-With no email provider and no Google sign-in, no verification link arrives. Confirm the address from the control plane with the account's password. That is the password in `infra/compose/admin.env` after a one-command install; after a `setup.sh` install, sign up in the console first and use the password you chose:
+With no email provider and no Google sign-in, confirm the address from the control plane. Use the account's password, from `admin.env` or the one you chose at sign-up.
 
 ```bash
 # on the control plane, in platinum/infra/compose
@@ -44,13 +42,14 @@ unset PW
 
 The response is `{"email":"you@example.com","role":"admin"}`. Reload the console and `/admin` opens.
 
-The address must be in `PT_ADMIN_EMAILS`, and the password must match the account. A `password_mismatch` answer means someone else registered the address before you did: do not confirm it. A `no_account` answer means the console sign-up has not happened yet.
+| Answer | Meaning |
+|---|---|
+| `password_mismatch` | Someone else registered the address first. Do not confirm it. |
+| `no_account` | Nobody has signed up with the address yet. |
 
-A regular account still creates sandboxes and API keys in its own organization. The `ADMIN_TOKEN` covers operator tasks either way.
+## Sign up without the console
 
-## Without the console
-
-The console is optional. To create the account from a terminal, use the API. In `invite-only` mode the address must be in `PT_ADMIN_EMAILS`. The `origin` header must be your API URL (or the console URL).
+In `invite-only` mode the address must be in `PT_ADMIN_EMAILS`. The `origin` header must be your API URL or the console URL.
 
 ```bash
 API=https://api.example.com
@@ -58,7 +57,7 @@ curl -fsS -X POST $API/api/auth/sign-up/email -H "origin: $API" -H 'content-type
   -d '{"email":"you@example.com","password":"…","name":"you"}'
 ```
 
-Then confirm the address as in [Without an email provider](#without-an-email-provider) (it needs no console), sign in, and create the key as below.
+Then confirm the address as in [Without an email provider](#without-an-email-provider).
 
 ## Create an API key
 
@@ -69,7 +68,7 @@ export PT_API_URL=https://api.example.com
 export PT_TOKEN=pt_live_…
 ```
 
-To create a key from a terminal instead, sign in for a session token and post to `/v1/auth/api-keys`. The key is shown once.
+From a terminal, sign in for a session token and post to `/v1/auth/api-keys`. The key is in `token`, shown once.
 
 ```bash
 SESSION=$(curl -si -X POST https://api.example.com/api/auth/sign-in/email \
@@ -80,17 +79,15 @@ curl -s -X POST https://api.example.com/v1/auth/api-keys \
   -d '{"name":"cli"}'
 ```
 
-The response holds the key in `token`.
-
-Every guide in these docs works the same against your install. Start with the [Quickstart](../quickstart.md).
+Every guide in these docs works against your install. Start with the [Quickstart](../quickstart.md).
 
 ## Invite people
 
-`setup.sh` sets `PT_SIGNUP_MODE=invite-only`. Anyone else needs a pending invite for their exact address, sent from the console. Invites are emailed, so they also need an email provider.
+Anyone not in `PT_ADMIN_EMAILS` needs a pending invite for their exact address, sent from the console. Invites are emailed, so they need an email provider.
 
 | `PT_SIGNUP_MODE` | Who can sign up |
 |---|---|
-| `invite-only` | `PT_ADMIN_EMAILS` and invited addresses |
+| `invite-only` (from `setup.sh`) | `PT_ADMIN_EMAILS` and invited addresses |
 | `closed` | `PT_ADMIN_EMAILS` and invited addresses |
 | `open` | Anyone, limited by `PT_SIGNUP_DOMAIN_ALLOWLIST` when set |
 
@@ -104,10 +101,4 @@ Google and GitHub sign-in appear when `GOOGLE_CLIENT_*` or `GITHUB_CLIENT_*` is 
 | `/admin` | The operator panel, for platform admins |
 | `/cli-auth` | The browser step of `pt login` |
 
-## Fix common problems
-
-| Symptom | Fix |
-|---|---|
-| Sign-in fails with an origin error | Set `PT_PUBLIC_APP_ORIGIN` to the exact origin in the address bar, or add it to `PT_AUTH_TRUSTED_ORIGINS`. |
-| The terminal never connects | Set `PT_COOKIE_DOMAIN` to the parent domain of the console and the API. |
-| No verification email | Configure an email provider. The server log shows `[email] no provider configured`. |
+For sign-in, cookie and email problems, see [Troubleshooting](troubleshooting.md#fix-sign-in-and-email).

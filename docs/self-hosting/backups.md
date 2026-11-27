@@ -8,7 +8,7 @@ Back up the database and `.env` together, and the object storage bucket with you
 
 ## Know what to back up
 
-| What | Where | Losing it |
+| What | Where | If you lose it |
 |---|---|---|
 | The database | Docker volume `pgdata` | Everything: accounts, sandboxes, templates, keys |
 | Settings and secrets | `infra/compose/.env` | Stored secrets become unreadable, signed snapshots invalid |
@@ -17,9 +17,11 @@ Back up the database and `.env` together, and the object storage bucket with you
 | TLS certificates | Docker volume `caddy_data` | Re-issued on start, within Let's Encrypt rate limits |
 | Host settings | `/etc/platinum/host.env` on each host | Re-enroll the host |
 
-With the bundled store, all stored sandbox data lives on the control plane machine. Replicate `s3data` off the machine, or use an external bucket.
+With the bundled store, all stored sandbox data lives on the control plane machine. Replicate `s3data` elsewhere, or use an external bucket.
 
 ## Dump the database
+
+Run this on a schedule, for example from cron, and copy each dump off the machine.
 
 ```bash
 # on the control plane, in platinum/infra/compose
@@ -27,9 +29,7 @@ docker compose exec -T postgres pg_dump -U platinum -Fc platinum > platinum-$(da
 cp .env env-$(date +%F).backup
 ```
 
-Run it on a schedule, for example from cron, and copy each dump off the machine.
-
-## Check a dump
+Check a dump:
 
 ```bash
 docker compose exec -T postgres pg_restore --list < platinum-DATE.dump | head
@@ -37,7 +37,7 @@ docker compose exec -T postgres pg_restore --list < platinum-DATE.dump | head
 
 ## Restore the database
 
-Restore into the stack before the server starts.
+Restore before the server starts. The final `up -d` runs `migrate`, which brings an older dump up to the current schema.
 
 ```bash
 # on the control plane, in platinum/infra/compose
@@ -46,14 +46,8 @@ docker compose exec -T postgres pg_restore -U platinum -d platinum --clean --if-
 docker compose up -d
 ```
 
-`docker compose up -d` runs `migrate`, which brings an older dump up to the running version's schema.
-
-The database now describes the install as it was at dump time. Sandboxes created or deleted since then do not match what the hosts hold.
+The database now describes the install at dump time. Sandboxes created or deleted since then do not match what the hosts hold.
 
 ## Back up the bucket
 
-Use your store's replication or versioning, or any S3 sync tool. Do not use lifecycle rules: see [Object storage](object-storage.md#keep-the-bucket-safe).
-
-## Protect sandbox data
-
-With object storage connected, snapshots and volumes keep sandbox data off the host. See [Snapshots](../snapshots.md) and [Volumes](../volumes.md).
+Use your store's replication or versioning, or any S3 sync tool. Do not use lifecycle rules. See [Object storage](object-storage.md#keep-the-bucket-safe).

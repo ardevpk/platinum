@@ -133,7 +133,7 @@ ACL and grant headers, and `x-amz-copy-source` are refused on both paths.
 
 The bytes in a Worker's folder bill as Worker storage, at the volume rate:
 deployed bundles and everything its cells keep there, and the parts of every
-unfinished multipart upload in it. See [Billing](billing.md#worker-storage).
+unfinished multipart upload in it. See [Billing](billing.md).
 An unfinished upload is aborted seven days after it starts (R2's default
 rule), and `DELETE /v1/workers/<name>` aborts every unfinished upload in the
 folder with its objects (`aborted_uploads` in the reply).

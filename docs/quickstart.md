@@ -1,10 +1,10 @@
 ---
 icon: Rocket
 title: Quickstart
-description: Get an API key, create a sandbox, run code, stop and resume, delete.
+description: Get an API key, create a sandbox, run code, stop and resume it, and delete it.
 ---
 
-Platinum runs untrusted and AI-generated code in isolated sandboxes. This page takes you from an API key to a running sandbox. Use it for your first ten minutes with Platinum.
+Platinum runs untrusted and AI-generated code in isolated sandboxes. This page takes you from an API key to a running sandbox.
 
 ## How Platinum works
 
@@ -20,7 +20,7 @@ Platinum runs untrusted and AI-generated code in isolated sandboxes. This page t
 image → template → sandbox → snapshot → fork
 ```
 
-If you name no template, Platinum uses the built-in `pt-base`. On a self-hosted install, the first such create builds it, which takes a few minutes. See [Templates](templates.md) and [Snapshots](snapshots.md).
+If you name no template, Platinum uses the built-in `pt-base`. On a self-hosted install, the first such create builds it, which takes a few minutes.
 
 ## Get an API key
 
@@ -32,6 +32,8 @@ export PT_TOKEN=pt_live_…
 ```
 
 ## Install
+
+Install an SDK or the [CLI](cli.md).
 
 ```ts
 npm install @platinum-dev/sdk
@@ -86,7 +88,7 @@ curl -sS -X POST $PT_API_URL/v1/sandboxes/$SBX/exec \
 
 ## Run code
 
-`run-code` is a one-call interpreter. Pass code, get stdout, stderr, and exit code. See [Exec](exec.md).
+`run-code` runs a snippet in one call and returns stdout, stderr, and the exit code. See [Exec](exec.md).
 
 ```ts
 const r = await sbx.runCode("import math; print(math.pi)", { lang: "python" });
@@ -110,7 +112,7 @@ curl -sS -X POST $PT_API_URL/v1/sandboxes/$SBX/run-code \
 
 ## Stop and resume
 
-Stop keeps memory and processes where it can, and start restores them where they left off. When memory could not be saved, start boots the kept disk: files survive and processes do not. See [What a stop saved](sandboxes.md#what-a-stop-saved) for how to tell which happened.
+Stop saves memory and processes when it can, and start resumes them. Otherwise start boots the saved disk: files survive, processes do not. See [What a stop saved](sandboxes.md#what-a-stop-saved).
 
 ```ts
 await sbx.stop({ waitForStopped: true });
@@ -157,9 +159,7 @@ curl -sS -X DELETE $PT_API_URL/v1/sandboxes/$SBX \
 
 ## Next
 
-- [Sandboxes](sandboxes.md) — lifecycle: pause, archive, resize, delete
-- [Exec](exec.md) and [Filesystem](filesystem.md) — commands, interpreter, file operations
-- [Templates](templates.md) — build custom templates, or use the [declarative builder](declarative-builder.md)
-- [Snapshots](snapshots.md) — capture, restore, clone, fork
-- [Networking](networking.md) — expose ports, preview URLs
-- [CLI](cli.md) — the full `pt` command set
+- [Sandboxes](sandboxes.md): pause, archive, resize, delete
+- [Templates](templates.md): build your own image
+- [Snapshots](snapshots.md): capture, restore, clone, fork
+- [Networking](networking.md): expose ports and get preview URLs

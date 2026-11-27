@@ -1,14 +1,14 @@
 ---
 icon: Globe
 title: Networking & ports
-description: Expose sandbox ports with signed preview URLs or as raw TCP, revoke access, and filter outbound traffic per sandbox.
+description: Expose sandbox ports as signed preview URLs or raw TCP, and control outbound traffic per sandbox by address or hostname.
 ---
 
-Networking controls traffic in and out of a sandbox. Expose HTTP ports through signed preview URLs and other TCP services on a public port. Filter outbound traffic per sandbox by address or hostname, and add headers to outbound requests.
+Expose HTTP ports as signed preview URLs and other TCP services on a public port. Control each sandbox's outbound traffic by address or hostname.
 
 ## Expose ports at create
 
-`expose` accepts up to 8 ports. Ports open when the sandbox reaches `running`.
+Pass up to 8 ports in `expose`. They open when the sandbox reaches `running`.
 
 ```ts
 const sbx = await client.sandboxes.create(
@@ -38,7 +38,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
 
 ## Expose a port after create
 
-The sandbox must be `running`.
+The sandbox must be `running`. The response has the preview `url`, plus the `token` for a private exposure.
 
 ```ts
 const { url, token } = await sbx.expose(8000, { ttlSeconds: 3600 });
@@ -61,13 +61,11 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/expose" \
   -d '{"port": 8000, "ttl_seconds": 3600}'
 ```
 
-The response carries the preview `url`. For private exposures, it also carries the `token`.
-
 | Rule | Behavior |
 |---|---|
 | Default token TTL | 1 day |
-| `public: true` | Drops the token; anyone with the URL can reach the port |
-| Re-expose a port | Mints a fresh token with a new expiry |
+| `public: true` | No token. Anyone with the URL can reach the port. |
+| Re-expose a port | Mints a fresh token with a new expiry. |
 
 ## Serve a preview from the default template
 
@@ -99,23 +97,21 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/expose" -H "Authorization: Bearer $PT
 
 A private exposure's `url` already includes its token, so open it directly.
 
-Run any server behind a preview URL the same way: a managed process outlives the call, keeps its output to read later, and stops by handle.
-
 ## Use preview URLs
 
 ```
 https://<port>-<sbxid-short>.sbx.platinum.dev/<path>?t=<hmac>
 ```
 
-- `<sbxid-short>` is the lowercase ULID tail of `sbx_<ULID>`. Drop the `sbx_` prefix.
-- Private exposures need the token, as `?t=` or the `x-pt-preview-token` header (the Daytona SDKs' `x-daytona-preview-token` works too). Public exposures need none.
-- The proxy passes WebSocket upgrades end-to-end. A message from the client to your app may be up to 8 MiB, and one from your app to the client up to 128 MiB; past either the connection is closed. A sandbox takes up to 1024 open preview WebSockets, and one client address up to 256 across all previews; past either, the upgrade is answered `503` with `retry-after`.
-- Your app has 100 seconds from the last byte of a request to start its response (the status line and headers). Past that the proxy answers `504` with `response-header-timeout`. Once a response has started, it may go 100 seconds without sending a byte before the proxy closes it. To keep a longer answer open, stream it: send headers first, then the body as it is ready, with a keepalive (an SSE comment, say) inside every 100 seconds.
-- A request to a `stopped` or `archived` sandbox auto-resumes it, then forwards the request. The token is checked first, so a request without a valid token never starts a sandbox. A sandbox created with `auto_resume: false` is not started; see [Auto-resume](sandboxes.md#auto-resume).
+- `<sbxid-short>` is the lowercase ULID of `sbx_<ULID>`, without the `sbx_` prefix.
+- A private exposure needs its token as `?t=` or the `x-pt-preview-token` header. The Daytona SDKs' `x-daytona-preview-token` works too.
+- WebSocket upgrades pass through.
+- Your app has 100 s to start a response, and a started response may go 100 s without a byte. Stream a long answer with a keepalive, such as an SSE comment, at least every 100 s.
+- A request with a valid token to a stopped or archived sandbox starts it, then forwards the request. See [Auto-resume](sandboxes.md#auto-resume).
 
 ## Expose a raw TCP port
 
-Use `protocol: "tcp"` for a service that does not speak HTTP: a game server, a database, SSH. The response gives a `host` and a `public_port` to connect to.
+Use `protocol: "tcp"` for a service that does not speak HTTP, such as a game server, a database, or SSH. The response gives a `host` and a `public_port` to connect to.
 
 ```ts
 const { host, public_port } = await sbx.expose(25565, { protocol: "tcp" });
@@ -139,70 +135,17 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/expose" \
 # {"port":25565,"protocol":"tcp","public":true,"host":"25565-01k0abc….eu-west.sbx.platinum.dev","public_port":20001,"url":"tcp://25565-01k0abc….eu-west.sbx.platinum.dev:20001",…}
 ```
 
-`expose: [{ port: 25565, protocol: "tcp" }]` works at create too.
+`expose: [{ port: 25565, protocol: "tcp" }]` works at create too. Re-exposing a port keeps its `public_port`.
 
-For a server that understands the HAProxy PROXY protocol (Paper with `proxies.proxy-protocol: true`, Velocity with `haproxy-protocol = true`), add `proxy_protocol: true` (`--proxy-protocol` in the CLI). Bans, logs and connection throttles then see each player's address. A server that does not expect the line rejects the connection, so leave it off for vanilla.
+> **Warning:** a TCP port is public. Anyone who knows the address can connect, so the service must authenticate clients itself. `public: false` with `protocol: "tcp"` returns `400`.
 
-Warning: a TCP port is public. Anyone who knows the address can connect, so the service must do its own authentication. `public: false` with `protocol: "tcp"` is refused with `400`.
-
-#### Direct to the host (`direct: true`)
-
-The region address goes through the control plane: player → control plane → host → guest. For a latency-sensitive client such as a game, add `direct: true` (`--direct` in the CLI). The same `public_port` then also opens on the host that runs the sandbox, and the response carries `direct_host` and `direct_url`:
-
-```bash
-pt sandbox expose $ID 25565 --tcp --direct
-# 25565-01k0abc….eu-west.sbx.platinum.dev:20001
-# 203.0.113.10:20001  (direct, follows the host)
-```
-
-A direct connection is one hop: the host's edge accepts it and connects to the guest, with no control plane and no WebSocket in the byte path, so a player sees the round trip to the host only. It keeps every other rule below (auto-resume, `proxy_protocol`, the connection caps, activity and metering). It also keeps working through a control-plane outage, because the host serves the last bindings it received.
-
-The direct address belongs to the host. If the sandbox moves to another host (a drain, a cold migration), the direct address changes and the old one stops answering; the region address does not change. Re-expose (or read the exposure again) after a move, and keep the region address as the fallback for clients that cannot follow.
-
-| Rule | Behavior |
-|---|---|
-| Address | `<port>-<sbxid-short>.<region>.sbx.platinum.dev:<public_port>`. The name resolves to the region's control plane. |
-| `public_port` | A random free port from the region's range. Re-exposing the same port keeps it. |
-| Client address | The guest sees the host's address. Set `proxy_protocol: true` to receive a PROXY v1 line with the player's address first. |
-| `direct: true` | Also open `public_port` on the sandbox's host (`direct_url`). One hop; changes if the sandbox moves to another host. |
-| Limits | 8 tcp exposures per sandbox, 32 per organization per region. 256 open connections per port, 64 of them from one address. |
-| Stopped sandbox | A new connection auto-resumes it, unless `auto_resume` is `false` |
-| Unexpose | Closes the port and every open connection on it |
-| UDP | Not supported. Bedrock Edition and other UDP games cannot be exposed. |
-| Platform deploys | An open connection can drop; clients reconnect to the same address |
-
-### Run a Minecraft server
-
-Build a template once. Its entrypoint starts the server on every boot, so a player who wakes a stopped sandbox also starts the server again.
-
-```bash
-cat > minecraft.json <<'EOF'
-{
-  "name": "minecraft",
-  "base_image": "docker.io/library/eclipse-temurin:25-jre-noble",
-  "default_cpu": 2,
-  "default_ram_mb": 4096,
-  "default_disk_gb": 10,
-  "size_mb": 2048,
-  "steps": [{"op": "run", "cmd": "apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/* && mkdir -p /srv/mc && cd /srv/mc && curl -fsSLo server.jar https://piston-data.mojang.com/v1/objects/33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c/server.jar && echo eula=true > eula.txt && printf 'motd=Minecraft on Platinum\\nonline-mode=true\\nwhite-list=false\\nenforce-whitelist=false\\nview-distance=10\\n' > server.properties"}],
-  "entrypoint": "sh -c 'cd /srv/mc && exec /opt/java/openjdk/bin/java -Xmx3G -jar server.jar nogui'"
-}
-EOF
-pt api POST /v1/templates/from-spec -d @minecraft.json
-```
-
-When the template is `ready`, start a server and publish it:
-
-```bash
-SBX=$(pt sandbox create -t minecraft -q)
-pt sandbox expose $SBX 25565 --tcp
-```
-
-The server is ready about 12 s after boot. Add the printed `host:port` as a server in Minecraft: Java Edition. The jar above is 26.3, which needs Java 25. `online-mode=true` checks each player's Minecraft account; `white-list=false` lets any account join, so turn the whitelist on (`/whitelist on`) for a private server. Take another version's server jar from its entry in Mojang's version manifest.
+- `proxy_protocol: true` (`--proxy-protocol`) sends a PROXY v1 line with the client's address first, for servers that expect it, such as Paper or Velocity. Without it the guest sees the host's address.
+- `direct: true` (`--direct`) also opens `public_port` on the sandbox's host, as `direct_url`, for one hop less. That address changes if the sandbox moves hosts, so keep the region address as the fallback.
+- A new connection to a stopped sandbox starts it, unless `auto_resume` is `false`. Unexpose closes the port and every open connection.
 
 ## Revoke one token
 
-Revoke a leaked token without removing the exposure.
+Revoke a leaked token and keep the exposure:
 
 ```ts
 await sbx.revokeExposeToken(token, "leaked in a screenshot");
@@ -224,7 +167,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/expose/revoke" \
 
 ## Unexpose a port
 
-Warning: unexpose kills every token ever minted for the port. Tokens stay dead after a later re-expose.
+> **Warning:** unexpose kills every token ever minted for the port. They stay dead after a later re-expose.
 
 ```ts
 await sbx.unexpose(8000);
@@ -245,7 +188,7 @@ curl -X DELETE "$PT_API_URL/v1/sandboxes/$ID/expose/8000" \
 
 ## Block internet access
 
-Set `allowInternetAccess` to `false` at create. The policy applies to the sandbox interface before the sandbox boots. A blocked sandbox never has a route out.
+Set `allowInternetAccess: false` at create. The sandbox never has a route out. This is the same policy as `denyOut: ["0.0.0.0/0"]`.
 
 ```ts
 const sbx = await client.sandboxes.create(
@@ -268,17 +211,9 @@ curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
   -d '{"template": "pt-base", "allow_internet_access": false}'
 ```
 
-`allowInternetAccess: false` is the same policy as `denyOut: ["0.0.0.0/0"]`.
-
 ## Allow only some destinations
 
-`allowOut` accepts IPv4 addresses, IPv4 CIDR blocks, hostnames and `*.` wildcards. `denyOut` accepts addresses only.
-
-Explicit address allows take first precedence. Explicit address denies beat hostname rules. A hostname rule beats only the catch-all default deny.
-
-Warning: a hostname allow-list needs `denyOut` to block everything else. The API rejects the combination without it.
-
-Use the literal `0.0.0.0/0` as the default-deny marker. Combining narrower blocks does not enable hostname exceptions.
+`allowOut` takes IPv4 addresses, CIDR blocks, hostnames, and `*.` wildcards. `denyOut` takes addresses only. A hostname allow-list needs `denyOut` with the literal `0.0.0.0/0` to block everything else. The API rejects it without one.
 
 ```ts
 const sbx = await client.sandboxes.create({
@@ -306,35 +241,25 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/network" \
   -d '{"allow_out": ["api.example.com", "*.github.com", "8.8.8.8"], "deny_out": ["0.0.0.0/0"]}'
 ```
 
-`*.github.com` matches any subdomain of `github.com`. It does not match `github.com` itself.
-
-A hostname rule admits only the names it matches. A redirect to another host is a new connection that needs its own rule. For example, `https://s3.amazonaws.com/` redirects to `aws.amazon.com`, and `https://raw.githubusercontent.com/` redirects to `github.com`. A client that follows redirects reports the blocked hop as a failure of the first URL.
-
-Platinum reads the hostname from the TLS server name on port 443 and the `Host` header on port 80. A request made by IP address is filtered by address. Traffic on other ports is filtered by address only. A hostname allow-list also permits DNS to `1.1.1.1` and `8.8.8.8` on port 53.
-
-Platinum checks a TLS connection once, by the server name in its first message. Requests inside an admitted connection are not checked again, even for another hostname. A host with a header rule is the exception: each request must name that host. A client using Encrypted Client Hello is checked by the outer name it sends.
-
-Platinum resolves an allowed hostname itself and connects to that result. A sandbox cannot reach a different address by claiming an allowed name.
-
-On ports 80 and 443, a hostname without a rule is allowed when it resolves to an allowed address. Platinum then connects to that address, whichever one the sandbox dialed. A name with several addresses works when any one of them is allowed.
+- Address allows win, then address denies, then hostname rules.
+- `*.github.com` matches subdomains of `github.com`, not `github.com` itself.
+- Hostnames are read from the TLS server name on port 443 and the `Host` header on port 80. Other ports and requests by IP are filtered by address.
+- DNS to `1.1.1.1` and `8.8.8.8` on port 53 stays open.
+- A redirect to another host needs its own rule. `https://s3.amazonaws.com/`, for example, redirects to `aws.amazon.com`.
+- A TLS connection is checked once, by its first server name, except for a host with a header rule.
+- Platinum resolves an allowed name itself, so a sandbox cannot reach another address by claiming it. On ports 80 and 443, a name that resolves to an allowed address is allowed.
 
 ## Combine secrets with network access
 
-Secret routing and network access are independent. A binding adds an exact credential route without replacing the user-owned network policy.
+A [secret](secrets.md) binding adds an exact credential route. It does not replace your network policy.
 
-| Network access | Result after attaching a secret |
+| Network access | After attaching a secret |
 |---|---|
-| Open | Every destination remains reachable. Only the secret's exact HTTPS hosts receive the credential. |
-| Restricted | The secret's exact hosts become reachable. Every other destination remains blocked. |
-| Custom | Existing rules remain active. Explicit address denies still block matching secret destinations. |
+| Open | Every destination stays reachable. Only the secret's exact HTTPS hosts receive the credential. |
+| Restricted | The secret's exact hosts become reachable. Everything else stays blocked. |
+| Custom | Your rules stay active. Address denies still block matching secret hosts. |
 
-Removing the final binding removes only its managed routes. It restores the exact user-owned network policy.
-
-Restricted access limits where authenticated data can move. It does not prevent the sandbox from using the credential against an approved service.
-
-Warning: credential transforms support HTTP/1.1 over TCP port 443. They do not support QUIC, HTTP/3, HTTP/2, gRPC, ECH, mTLS, or certificate pinning.
-
-Unrelated passthrough traffic can still use every protocol allowed by the network policy.
+Removing the last binding restores your own policy. Credential transforms work over HTTP/1.1 on port 443 only, not QUIC, HTTP/3, HTTP/2, gRPC, ECH, mTLS, or pinned certificates.
 
 ## Update the policy on a running sandbox
 
@@ -361,13 +286,11 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/network" \
   -d '{"deny_out": ["8.8.8.8"]}'
 ```
 
-The policy survives stop and start, and a clone or fork of the sandbox starts with it. Read it back with `GET /v1/sandboxes/$ID/network`.
+The policy survives stop and start, and a clone or fork inherits it. Read it with `GET /v1/sandboxes/$ID/network`.
 
 ## Exit through a residential IP
 
-A residential proxy sends the sandbox's web traffic (ports 80 and 443) out through a home-network IP address instead of the datacenter address. Use it when a site blocks or challenges datacenter traffic. Each sandbox gets its own exit IP and keeps it while that home connection stays online. When the connection drops, the sandbox moves to another residential IP (in the same country, when you set one). A request made during the switch can fail; it never leaves through the datacenter address.
-
-The residential proxy is available after your org has [bought credits](billing.md#add-credits). Trial and promotional credit do not count. Until then, a request that turns it on gets `402` with code `residential_proxy_requires_payment`.
+A residential proxy sends the sandbox's web traffic (ports 80 and 443) out through a home-network IP. Use it when a site blocks datacenter traffic. Your org must have [bought credits](billing.md#add-credits): trial and promotional credit do not count, and the request gets `402 residential_proxy_requires_payment`.
 
 ```ts
 const sbx = await client.sandboxes.create({ network: { residentialProxy: true } });
@@ -393,19 +316,18 @@ curl -X POST "$PT_API_URL/v1/sandboxes" \
 | Option | Meaning |
 |---|---|
 | `true` | On. The exit can be in any country. |
-| `country` | ISO 3166-1 alpha-2 code of the exit country, for example `us` or `de`. |
-| `bypass` | Hosts that connect directly, exact or `*.wildcard`. Common package registries, GitHub and `*.platinum.dev` always connect directly. |
+| `country` | ISO 3166-1 alpha-2 code of the exit country, such as `us` or `de`. |
+| `bypass` | Hosts that connect directly, exact or `*.wildcard`. Common package registries, GitHub, and `*.platinum.dev` always do. |
 | `false` | Off. |
 
-While it is on, the sandbox's UDP traffic is dropped, except DNS. Browsers fall back from HTTP/3 to TCP, and WebRTC cannot reveal the datacenter address. Traffic on other TCP ports leaves from the datacenter address.
-
-Traffic through the proxy is billed per GiB, in both directions, as **Residential proxy** on the [usage page](billing.md). A sandbox whose org runs out of credits, or whose purchases are all refunded, loses its web connections within 5 minutes. It never falls back to the datacenter address.
+- Each sandbox keeps its own exit IP while that home connection is online, then moves to another one, in the same country when set. A request during the switch can fail.
+- Web traffic never falls back to the datacenter address. If your org runs out of credits, web connections stop within 5 minutes.
+- UDP is dropped except DNS. Other TCP ports leave from the datacenter address.
+- Billed per GiB in both directions, as **Residential proxy** on the [usage page](billing.md).
 
 ## Add headers to outbound requests
 
-A rule injects headers into requests to one host. Register rules under `network.rules`.
-
-Warning: a rule grants no access. List the host in `allowOut` as well when you also block other traffic.
+A rule in `network.rules` adds headers to requests to one host. A rule grants no access, so list the host in `allowOut` too when you block other traffic.
 
 ```ts
 await sbx.updateNetwork({
@@ -429,25 +351,17 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/network" \
   -d '{"rules": {"api.example.com": [{"transform": {"headers": {"X-Tenant": "acme"}}}]}}'
 ```
 
-Platinum terminates TLS for a host that has a rule. Header injection into HTTPS is impossible otherwise. Platinum generates a certificate authority for that sandbox alone, trusts it inside the sandbox, and verifies the origin certificate on the outbound connection. Every host without a rule passes through untouched.
-
-Headers that control message framing are rejected. That list covers `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `Keep-Alive`, `TE`, `Trailer`, `Expect` and the `Proxy-` headers.
-
-A rule's header values are part of the sandbox's policy, and readable back with `GET /v1/sandboxes/$ID/network`. For a credential, use a [secret](secrets.md) instead: the value is encrypted, is never returned by any endpoint, and is written into the header by the proxy on port 443 only. A rule carrying a secret is refused on port 80 with `426 Upgrade Required` rather than sent in the clear. A rule of your own static values, like the `X-Tenant` above, applies on either port.
+- Platinum terminates TLS for a host with a rule, with a certificate authority trusted only inside that sandbox. It verifies the origin's certificate. Other hosts pass through untouched.
+- Framing headers are rejected: `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `Keep-Alive`, `TE`, `Trailer`, `Expect`, and `Proxy-*`.
+- Rule values are readable from `GET /v1/sandboxes/$ID/network`. For a credential, use a [secret](secrets.md). Its value is never returned, and a rule carrying one is refused on port 80 with `426`.
 
 ## Understand a blocked connection
 
-A blocked TCP connection can still look open inside the sandbox. Platinum accepts the connection before it reads the destination hostname.
-
-Check for an application-level response instead. A blocked HTTP request returns `403` with the header `X-Platinum-Egress: blocked`. A blocked HTTPS connection closes without a TLS handshake.
+A blocked TCP connection can look open, because Platinum accepts it before it reads the hostname. A blocked HTTP request returns `403` with `X-Platinum-Egress: blocked`. A blocked HTTPS connection closes without a TLS handshake.
 
 ## Set an address policy (original API)
 
-`setEgressPolicy` filters by CIDR only. It remains supported and maps onto the same enforcement.
-
-Caveat: the egress policy is not a hard security boundary. A malicious process in the sandbox can spoof its source IP to evade the rules.
-
-`169.254.0.0/16` (and its IPv6 equivalents) is handled host-wide on the forward path, before any per-sandbox policy is evaluated. Unlike the per-sandbox rules, that guard matches on destination only, so it cannot be evaded by spoofing the source address. Keeping `169.254.169.254/32` in your own policy is harmless and still recommended as defense in depth. Operators can extend the host-wide list with `PT_EGRESS_BLOCK_CIDRS` in `/etc/platinum/host.env` (comma-separated CIDRs): worth adding `168.63.129.16/32` on Azure and `100.100.100.200/32` on Alibaba, since those are ordinary routable addresses the link-local range does not cover.
+`setEgressPolicy` filters by CIDR only. It is not a hard security boundary: a process in the sandbox can spoof its source IP to evade it.
 
 ```ts
 await sbx.setEgressPolicy({ mode: "allow", cidrs: ["10.0.0.0/8", "169.254.169.254/32"] });
@@ -469,31 +383,36 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/egress-policy" \
   -d '{"mode": "allow", "cidrs": ["10.0.0.0/8", "169.254.169.254/32"]}'
 ```
 
-The mode names the default verdict, not the list's role.
+The mode names the default verdict, not the list's role:
 
 | `mode` | Listed CIDRs | Everything else |
 |---|---|---|
 | `allow` | dropped | accepted |
 | `deny` | accepted | dropped |
 
-Block all egress with `{"mode":"deny","cidrs":[]}` or `{"mode":"allow","cidrs":["0.0.0.0/0"]}`.
-
-## Know what is reachable
-
-From inside a sandbox:
-
-| Destination | Reachable? |
-|---|---|
-| Internet | Yes, subject to the network policy |
-| Own ports, via `127.0.0.1` | Yes |
+Block all egress with `{"mode":"deny","cidrs":[]}`. Link-local `169.254.0.0/16`, home of cloud metadata addresses, is blocked for every sandbox.
 
 ## Use the dashboard
 
-The [sandbox detail view](https://www.platinum.dev/dashboard#sandboxes) has a **Ports** tab. Expose, unexpose, and copy preview URLs there.\n\nThe same view has a **network** panel. Edit the reachable and blocked lists, add request headers, and read one sentence describing what the policy does. Changes apply immediately without a restart.
+The [sandbox view](https://www.platinum.dev/dashboard#sandboxes) has a **Ports** tab for preview URLs and a **network** panel for the policy and request headers. Changes apply at once.
+
+## Limits
+
+| Limit | Value |
+|---|---|
+| Ports in `expose` at create | 8 |
+| Preview WebSocket messages | 8 MiB from the client, 128 MiB from your app. A larger message closes the connection. |
+| Preview WebSockets | 1024 open per sandbox, 256 per client address across all previews. Past either, `503` with `retry-after`. |
+| Preview response start | 100 s after the request ends, else `504` with `response-header-timeout`. |
+| Preview response idle | 100 s without a byte closes it. |
+| TCP exposures | 8 per sandbox, 32 per organization per region. |
+| TCP connections | 256 open per port, 64 from one address. |
+| TCP during platform deploys | An open connection can drop. Reconnect to the same address. |
+| UDP | Not supported. |
 
 ## See also
 
-- **[Templates](templates.md)** — bake services into the rootfs that start on boot
-- **[Snapshots](snapshots.md)** — exposed ports survive stop and resume
-- **[AI agent security](/blog/ai-agent-security-sandbox)** — an egress allowlist with isolation and secrets, tested
-- **[API reference](/docs/api)** — full request and response schemas
+- **[Templates](templates.md)**: bake services into the image that start on boot
+- **[Snapshots](snapshots.md)**: exposed ports survive stop and resume
+- **[AI agent security](/blog/ai-agent-security-sandbox)**: an egress allowlist with secrets, tested
+- **[API reference](/docs/api)**: request and response schemas

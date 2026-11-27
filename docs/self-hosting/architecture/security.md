@@ -16,8 +16,6 @@ Platinum treats code inside a sandbox as hostile. The hypervisor is the main bou
 | API callers | Untrusted. They can do anything inside their own organization. |
 | Code inside a sandbox | Hostile. |
 
-The boundaries that must hold:
-
 | Boundary | What must hold |
 |---|---|
 | Sandbox to host | Code in a sandbox cannot reach the host or another sandbox. |
@@ -28,25 +26,20 @@ The boundaries that must hold:
 
 - **One VM per sandbox.** Each sandbox runs its own kernel in its own `cloud-hypervisor` process on KVM.
 - **Seccomp.** Every launch, restores included, passes `--seccomp true`.
-- **Unprivileged VMM.** The host installer's fleet profile runs Cloud Hypervisor as the `platinum-vmm` user (`PT_CH_UID`) with every capability dropped (`PT_CH_PRIVDROP=1`). That user cannot read `/etc/platinum/host.env`.
-- **Resource limits.** Each VM runs in its own systemd scope under `pt-vms.slice`, with memory, CPU and task limits. The slice caps all VMs together at 90% of host memory.
-- **No TCP control path.** The in-VM agent listens only on vsock port `18047`.
+- **Unprivileged VMM.** The installer runs Cloud Hypervisor as the `platinum-vmm` user (`PT_CH_UID`) with every capability dropped (`PT_CH_PRIVDROP=1`). That user cannot read `/etc/platinum/host.env`.
+- **Per-VM uid.** `PT_CH_UID_PER_VM=1` gives each VM launch its own uid, so one escaped VMM cannot open another sandbox's files.
+- **Resource limits.** Each VM runs in its own systemd scope under `pt-vms.slice`, with memory, CPU and task limits. The slice caps all VMs at 90% of host memory.
+- **No TCP control path.** The in-VM agent listens only on vsock. The control plane reaches it through the host's `:18048` proxy. See [Networking](networking.md#reach-the-guest-for-exec-and-files).
 
-If a host cannot apply per-VM cgroup limits, it starts VMs without them and logs itself as degraded.
-
-`PT_CH_UID_PER_VM=1` goes further and gives each VM launch a uid of its own, so one escaped VMM cannot open another sandbox's files.
-
-Network isolation is covered in [Networking](networking.md#keep-sandboxes-apart).
+Network isolation is in [Networking](networking.md#keep-sandboxes-apart).
 
 ## Harden the host
 
-`infra/01-bootstrap.sh` applies these at install.
+The installer applies these.
 
-- **Kernel command line.** `nosmt` and `lockdown=integrity`, applied on the installer's reboot.
-- **Sysctls.** `/etc/sysctl.d/99-platinum-kspp.conf`, including `kernel.kptr_restrict=2`, `kernel.unprivileged_bpf_disabled=1` and `kernel.yama.ptrace_scope=2`.
+- **Kernel command line.** `nosmt` and `lockdown=integrity`.
+- **Sysctls.** `/etc/sysctl.d/99-platinum-kspp.conf`, including `kernel.kptr_restrict=2`, `kernel.unprivileged_bpf_disabled=1` and `kernel.yama.ptrace_scope=2`. It also sets `vm.unprivileged_userfaultfd=1`, which on-demand memory restore needs.
 - **No core dumps or swap for the host agent.** Its unit sets `LimitCORE=0` and `MemorySwapMax=0`.
-
-The same sysctl file sets `kernel.unprivileged_userns_clone=1` and `vm.unprivileged_userfaultfd=1`. On-demand memory restore under an unprivileged VMM needs the second one.
 
 ## Authenticate callers and hosts
 
@@ -56,24 +49,19 @@ The same sysctl file sets `kernel.unprivileged_userns_clone=1` and `vm.unprivile
 | Session | The user's role in the active organization. |
 | `ADMIN_TOKEN` | Super-admin across all organizations. |
 | Bootstrap token (`htok_…`) | Registers one host. |
-| Host API key | Only the routes on the host allowlist (`apps/api/src/hostConfinement.ts`). |
+| Host API key | Only the routes on the host allowlist. A new route is closed to hosts until it is added. |
 
-- A host key is confined to a positive allowlist. A new route is closed to hosts until it is added there.
-- With `PT_PRODUCTION=1`, the control plane refuses to start with the development `ADMIN_TOKEN`, and the edge proxy refuses to start with a development `EDGE_HMAC_SECRET`.
-
-## Reach a guest only through the host
-
-The control plane reaches a remote guest through the host agent's `:18048` proxy. It checks, in order: an nftables allowlist of the control plane's address, TLS with the host's certificate pinned on the control plane, a client certificate when `PT_VSOCK_RPC_CLIENT_CA` is set, and a bearer token. Details are in [Networking](networking.md#reach-the-guest-for-exec-and-files).
+With `PT_PRODUCTION=1`, the control plane refuses a development `ADMIN_TOKEN`, and the edge proxy refuses a development `EDGE_HMAC_SECRET`.
 
 ## Keep secrets out of the guest
 
-An organization secret is never placed inside the sandbox. There is no environment variable, placeholder or file for it.
+An organization secret is never placed inside the sandbox, as an environment variable, placeholder or file.
 
-- **In use.** The host's egress proxy writes the value into an allowlisted request header, on outbound HTTPS to an allowlisted hostname (`apps/api/src/api/secrets.ts`). The proxy terminates TLS only for that destination.
+- **In use.** The host's egress proxy writes the value into an allowlisted request header, on outbound HTTPS to an allowlisted hostname. It terminates TLS only for that destination.
 - **Allowlist.** Hostnames are exact. Wildcards are refused.
-- **At rest.** Values are encrypted with AES-256-GCM under a keyring (`PT_SECRETS_ACTIVE_KID`, `PT_SECRETS_KEY_<KID>`). Changing a secret's allowlist or headers re-seals it.
-- **To the host.** Each delivery is sealed to one host's X25519 key with HKDF-SHA256 and AES-256-GCM (`apps/api/src/orgSecrets/seal.ts`).
-- **On the host.** Values live in locked memory excluded from core dumps (`hosts/host-agent/cmd/host-agent/secretmem_linux.go`).
+- **At rest.** AES-256-GCM under a keyring (`PT_SECRETS_ACTIVE_KID`, `PT_SECRETS_KEY_<KID>`).
+- **To the host.** Each delivery is sealed to one host's X25519 key with HKDF-SHA256 and AES-256-GCM.
+- **On the host.** Values live in locked memory excluded from core dumps.
 
 ## Sign what crosses a boundary
 
@@ -85,7 +73,7 @@ An organization secret is never placed inside the sandbox. There is no environme
 
 ## Know the guarantees
 
-- Exec and files have no network path. Nothing on the bridge or the internet can reach the in-VM agent.
+- Nothing on the bridge or the internet can reach the in-VM agent.
 - A host's API key reaches only the host routes. But every host holds its database URL, bucket credentials and `EDGE_HMAC_SECRET`, so treat a compromised host as a compromised deployment.
 - Guests cannot reach metadata endpoints unless you set `PT_EGRESS_GUARD_MODE=counter`.
 - Guests cannot open outbound port 25 unless you set `PT_GUEST_SMTP=allow`. See [Networking](networking.md#refuse-outbound-mail-relay).

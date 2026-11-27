@@ -1,18 +1,16 @@
 ---
 icon: Layers
 title: Templates
-description: Reusable images with packages, files, and default resources baked in.
+description: Reusable images with your packages, files, and default CPU, RAM, and disk baked in.
 ---
 
-A template is a reusable image with your packages, files, and default CPU/RAM/disk baked in. Every sandbox boots from a template; the create call defaults to **`pt-base`**, a minimal template. Sandboxes boot fresh copies — the template itself never changes.
+A template is a reusable image with your packages, files, and default CPU, RAM, and disk baked in. Every sandbox boots a fresh copy of one. The default is **`pt-base`**, a minimal template. You can also manage templates in the [dashboard](https://www.platinum.dev/dashboard#templates).
 
-Builds run in the background: `building` → `ready` or `failed`. You can also manage templates in the [dashboard](https://www.platinum.dev/dashboard#templates).
-
-While a build is `building`, `buildPhase` says where it is. `queued` means it waits for a free build slot: each build host runs a fixed number of builds at once, and Platinum starts a queued build on the first host in its region that frees a slot. Once it starts, `buildPhase` follows the build's progress.
+Builds run in the background, from `building` to `ready` or `failed`. While building, `buildPhase` shows progress. `queued` means the build waits for a free slot.
 
 ## Build from an image
 
-This turns an existing Docker image into a named template.
+Turn an existing Docker image into a named template:
 
 ```ts
 import { Platinum, Template } from "@platinum-dev/sdk";
@@ -41,15 +39,20 @@ curl -X POST "$PT_API_URL/v1/templates/from-image" \
   -d '{"name":"py3-data","image":"python:3.13-slim","default_cpu":2,"default_ram_mb":1024}'
 ```
 
-The build pins and pulls the image. The rootfs grows to fit it. `build()` waits until the template is `ready` (up to 5 min). Pass `wait_ms: 0` to skip the wait and poll `templates.get(id)` yourself.
-
-If you omit `entrypoint`, the image's own `CMD`/`ENTRYPOINT` runs at boot, supervised. Set `"none"` for a pure code-runner that launches nothing. Bake environment variables with the builder's `.env()` step, or pass `env` at sandbox create.
+- The build pins and pulls the image. The disk grows to fit it.
+- `build()` waits until the template is `ready`, up to 5 minutes. Pass `wait_ms: 0` to return at once and poll `templates.get(id)`.
+- Without an `entrypoint`, the image's own `CMD`/`ENTRYPOINT` runs at boot, supervised. Set `"none"` to launch nothing.
+- Bake environment variables in with the builder's `.env()` step, or pass `env` at sandbox create.
 
 When the template is `ready`, create sandboxes with `"template": "py3-data"`. See [Sandboxes](sandboxes.md).
 
-## Prepare the first boot
+## Build with code
 
-For another region, prepare the exact ready template before creating sandboxes:
+`Template` also defines an image as a chain of steps, such as `pipInstall`, `aptInstall`, `copy`, and `workdir`. See the [declarative builder](declarative-builder.md) for every step and for inline builds at sandbox create.
+
+## Prepare a template in another region
+
+Before you create sandboxes in another region, prepare the ready template there:
 
 ```curl
 curl -X POST "$PT_API_URL/v1/templates/tpl_01K…/prepare" \
@@ -58,55 +61,20 @@ curl -X POST "$PT_API_URL/v1/templates/tpl_01K…/prepare" \
   -d '{"region":"us-east"}'
 ```
 
-The target region's control plane verifies its own image residency. A home-region
-copy is not proof that another region is ready. `200` returns
-`{ "template_id": "...", "region": "us-east", "state": "ready", "status": "ready" }`.
-`202` means the copy is queued, copying, or cooling down after failure; poll the
-same request using `retry_after_ms`. Repeated requests reuse the existing copy
-queue. `503 template_prepare_unavailable` means that region cannot prepare the
-image; it must not be treated as ready.
-Copies claim the target region's shared SQL row atomically. A concurrent control
-plane cannot start a second copy or reset a ready copy, and delayed attempts
-cannot overwrite the current attempt's progress, success, or failure.
+`200` with `"state": "ready"` means the region has it. `202` means the copy is in progress: repeat the request after `retry_after_ms`. `503 template_prepare_unavailable` means that region cannot prepare it.
 
-You do not always need to call prepare. When your org created a sandbox in a
-region within the last 7 days, that region copies each new template built in
-the last 24 hours as soon as it is `ready`. Prepare is still the proof that the
-copy has finished.
+A region where your organization created a sandbox in the last 7 days copies new templates on its own. Prepare confirms the copy finished. It starts no VM and uses no sandbox quota.
 
-Preparation requires ownership, template-write permission, regional access, and a
-ready chunked template. Foreign, tenant-inaccessible global, missing, and deleted
-templates return `404`; unsupported regions or invalid bodies return `400`.
-Preparation copies image data only: no VM starts and no running-sandbox quota is
-consumed. It does not certify host capacity or guest-runtime readiness.
-
-Use exact-template materialization after regional preparation when host-side
-first-boot latency matters.
-This assembles the immutable rootfs on one eligible host. It does not start a VM
-or consume running-sandbox quota.
+For the fastest first boot, also materialize the template. This assembles its disk ahead of time without starting a VM. The call waits up to 15 seconds, then answers `200` when the disk is ready or `202` while it continues.
 
 ```curl
 curl -X POST "$PT_API_URL/v1/templates/tpl_01K…/materialize" \
   -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-The route waits up to 15 seconds. It returns `200` when the rootfs is ready. It
-returns `202` when assembly continues in the background. Repeating the request
-reuses the same in-flight command.
-
-## Build with code
-
-`Template` also defines an image as a chain of steps in code — `pipInstall`, `aptInstall`, `copy`, `workdir`, and more. The [declarative builder](declarative-builder.md) page owns the full step reference and examples, including inline builds at sandbox create.
-
-## Build from git
-
-When the **apps** feature is enabled for your org, `POST /v1/templates/from-git` builds a template from a repo's Dockerfile. The CLI form is `pt template build <name> --repo <url>`. Request bodies: [API reference](/docs/api).
-
 ## List and get
 
-`list` returns every template your org can see, newest first, global templates included. To read one page, pass `limit` (at most 200) and `offset`, or `paginated=true` for `{ rows, total, has_more }`.
-
-`get` returns the template's current `state` and, after a build finishes, its `buildLogs`. `pt template get` prints the last lines of the logs, and `pt template build --wait` prints them when a build fails.
+`list` returns every template your organization can see, newest first, global templates included. To page, pass `limit` (at most 200) and `offset`, or `paginated=true` for `{ rows, total, has_more }`. `get` returns the `state` and, once a build finishes, its `buildLogs`.
 
 ```ts
 const all = await client.templates.list();
@@ -130,7 +98,7 @@ curl -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/templates?name=py3-dat
 
 ## Update a template
 
-The image and rootfs are baked in. To change them, rebuild. `PATCH` updates the version, default CPU/RAM/disk, and entrypoint.
+The image and disk are baked in: rebuild to change them. `PATCH` updates the version, the default CPU, RAM, and disk, and the entrypoint.
 
 ```ts
 // no typed method — use client.request("PATCH", "/v1/templates/tpl_01K…", { version: "1.1.0", default_ram_mb: 2048 })
@@ -151,9 +119,7 @@ curl -X PATCH -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/templates/tpl
 
 ## Delete a template
 
-Delete sandboxes using the template before deleting it. An active build must finish or be cancelled first.
-
-Deletion removes the template from lists and frees its name. Historical records remain available for audit.
+Delete the sandboxes that use a template first. An active build must finish or be cancelled. Deleting frees the name and removes the template from lists.
 
 ```ts
 await client.templates.delete("tpl_01K…");
@@ -173,7 +139,7 @@ pt template rm tpl_01K…
 
 ## See also
 
-- [Sandboxes](sandboxes.md) — create with `"template": "<name>"` or an inline `image`
-- [Declarative builder](declarative-builder.md) — the full step-by-step build API
-- [Snapshots](snapshots.md) — capture a running sandbox
-- [CLI](cli.md) — `pt template list | get | build | rm`
+- [Sandboxes](sandboxes.md): create with `"template": "<name>"` or an inline `image`
+- [Declarative builder](declarative-builder.md): the step-by-step build API
+- [Snapshots](snapshots.md): capture a running sandbox
+- [CLI](cli.md): `pt template list | get | build | rm`

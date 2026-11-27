@@ -1,17 +1,17 @@
 ---
 icon: Sparkles
 title: Inference
-description: "OpenAI-compatible model inference: one fixed price per model, zero data retention, billed per token from your credits."
+description: "OpenAI-compatible model inference with one fixed price per model and zero data retention, billed per token from your credits."
 ---
 
-Inference serves large language models behind an OpenAI-compatible API. Use any OpenAI client: set the base URL and an API key, then call chat completions.
+Inference serves large language models behind an OpenAI-compatible API. Point any OpenAI client at the base URL with a Platinum API key, then call chat completions.
 
-- **One price per model.** Every model has one fixed price per token, at all hours. The price is in [`GET /v1/inference/models`](#list-models) and on every response as `usage.cost`.
+- **One price per model**, per token, at all hours. It is in [`GET /v1/inference/models`](#list-models) and on every response as `usage.cost`.
 - **Zero data retention.** Prompts and outputs are never stored or used for training.
-- **Tools, vision and reasoning.** Function calling on every model; image input and `reasoning_effort` where the model lists them.
-- **Billed from your credits**, per token, like every other Platinum meter.
+- **Tools, vision, and reasoning.** Function calling on every model. Image input and `reasoning_effort` where the model lists them.
+- **Billed per token from your credits**, like every other Platinum meter.
 
-> **Available to every organization that has paid by card.** Trial and promotion credit cover sandboxes only: an organization that has never added credits by card gets `402 payment_required` on every inference request except the model list and usage reads, and its first card top-up unlocks inference within 15 seconds. No sign-up step: create a key with the `inference` scope and call it. Usage is billed to your credits like every other Platinum resource; when your organization is billed and its balance is zero, a request gets `402 insufficient_credits` before anything runs.
+Inference needs an organization that has added credits by card. Promotion credit covers sandboxes only. Until the first card payment, every inference request except the model list and usage reads returns `402 payment_required`.
 
 ## Base URL and authentication
 
@@ -19,13 +19,13 @@ Inference serves large language models behind an OpenAI-compatible API. Use any 
 |---|---|
 | Base URL | `https://api.platinum.dev/v1/inference` |
 | Auth | `Authorization: Bearer pt_live_…` |
-| Scope | `inference` (`inference:read` lists models and usage; `inference:write` sends completions) |
+| Scope | `inference`. `inference:read` lists models and usage. `inference:write` sends completions. |
 
 Create a key with the `inference` scope:
 
-- **Dashboard:** Inference tab → **Create an inference key**, or API keys → new key → scope Inference.
+- **Dashboard:** Inference tab → **Create an inference key**.
 - **CLI:** `pt key create --name inference --scope inference`
-- **API:** `POST /v1/auth/api-keys` with `{"name": "inference", "scopes": ["inference"]}` (needs a `*` key or a dashboard session).
+- **API:** `POST /v1/auth/api-keys` with `{"name": "inference", "scopes": ["inference"]}`, using a `*` key or a dashboard session.
 
 The key is shown once. See [API keys](api-keys.md).
 
@@ -77,7 +77,7 @@ The response is the OpenAI chat completion object. `usage.cost` is what the requ
 
 ## Streaming
 
-Set `stream: true`. The response is server-sent events, ending with `data: [DONE]`. Ask for `stream_options.include_usage` to get a final chunk with `usage` (including `cost`). Lines starting with `:` are keepalive comments; skip them, as every SSE client does.
+Set `stream: true`. The response is server-sent events, ending with `data: [DONE]`. Set `stream_options.include_usage` to get a final chunk with `usage`, including `cost`. Lines that start with `:` are keepalive comments.
 
 ```python
 stream = client.chat.completions.create(
@@ -151,7 +151,7 @@ completion = client.chat.completions.create(
 
 ## Reasoning effort
 
-Set `reasoning_effort` to one of the model's `reasoning_efforts`. Lower effort answers faster with fewer reasoning tokens. Reasoning tokens are output tokens and are billed as such; the reasoning text is in `message.reasoning_content`.
+Set `reasoning_effort` to one of the model's `reasoning_efforts`. Lower effort answers faster, with fewer reasoning tokens. Reasoning tokens bill as output tokens. The reasoning text is in `message.reasoning_content`.
 
 ```python
 completion = client.chat.completions.create(
@@ -186,12 +186,14 @@ curl https://api.platinum.dev/v1/inference/models -H "Authorization: Bearer $PLA
 
 ## Usage and billing
 
-- **Metered per token** at the model's price: input, cached input and output. Cached input is the part of the prompt the model served from its prompt cache; it costs less. Repeat a long, stable prefix (system prompt, tool definitions, documents) at the start of your messages to benefit.
-- **Every response carries `usage.cost`** in USD; streams carry it on the final usage chunk.
-- **Billed to your credits** like every other Platinum resource, at the listed per-token price (input, cached input and output), on the billing page with your other usage. A request is refused with `402 insufficient_credits` when your balance is zero; nothing is sent upstream and nothing is charged. [Spend limits](billing.md) apply: an organization or member over its limit gets `402`.
-- **An aborted stream** is billed for the tokens it produced.
+Each request bills its input, cached input, and output tokens at the model's price. Cached input is the part of the prompt served from the model's prompt cache, and costs less. Put a long, stable prefix, such as a system prompt or tool definitions, at the start of your messages to use it.
 
-`GET /v1/inference/usage?hours=720` returns your organization's usage: totals, per model, and a series (hourly up to 48 h, daily beyond).
+- Every response carries `usage.cost` in USD. A stream carries it on the final usage chunk.
+- An aborted stream bills the tokens it produced.
+- At a zero balance, a request returns `402 insufficient_credits` before anything runs, and nothing is charged.
+- [Spend limits](billing.md) apply. An organization or member over its limit gets `402`.
+
+`GET /v1/inference/usage?hours=720` returns your organization's usage: totals, per model, and a series, hourly up to 48 h and daily beyond.
 
 ```bash
 curl "https://api.platinum.dev/v1/inference/usage?hours=24" -H "Authorization: Bearer $PLATINUM_API_KEY"
@@ -206,27 +208,25 @@ curl "https://api.platinum.dev/v1/inference/usage?hours=24" -H "Authorization: B
 }
 ```
 
-The dashboard **Inference** tab shows the same usage for 24 h, 7 d and 30 d, the model list with prices, quickstart snippets and a playground.
+The dashboard **Inference** tab shows the same usage, the models with prices, and a playground.
 
 ## Errors
 
-Errors from a model request use the OpenAI shape: `{"error": {"message", "type", "code"}}`. A request refused before it reaches a model gets `{"error": "<message>", "code": "<code>"}` instead: `401` (missing or invalid key), `403` for a key without the `inference` scope, and `402`.
+Errors from a model use the OpenAI shape: `{"error": {"message", "type", "code"}}`. A `401`, `402`, or `403` refused before the model uses `{"error": "<message>", "code": "<code>"}`.
 
 | Status | Meaning | What to do |
 |---|---|---|
-| `400` / `413` / `422` | The request is invalid (bad `messages`, context too long, unsupported `reasoning_effort`). The message explains why. | Fix the request. Do not retry unchanged. |
-| `401` | Missing or invalid API key | Check the key |
-| `403` `inference_not_enabled` | Inference was turned off for your organization | [Contact us](https://platinum.dev/contact) |
-| `403` scope | The key lacks the `inference` scope | Use a key with `inference` |
-| `404` | Inference is temporarily unavailable on this deployment | Retry later |
-| `402` `payment_required` | Your organization has never added credits by card; trial and promotion credit do not cover inference | Add credits by card |
-| `402` `insufficient_credits` | No credits left, or a spend limit is reached | Add credits or raise the limit |
-| `429` | The model is busy | Retry with exponential backoff, starting at 1 s |
-| `503` | The model is temporarily unavailable | Retry with backoff |
+| `400` / `413` / `422` | The request is invalid. The message says why. | Fix the request. |
+| `401` | Missing or invalid API key | Check the key. |
+| `403` | The key lacks the `inference` scope | Use a key with `inference`. |
+| `402` `payment_required` | The organization has never added credits by card | Add credits by card. |
+| `402` `insufficient_credits` | No credits left, or a spend limit is reached | Add credits or raise the limit. |
+| `429` | The model is busy | Retry with exponential backoff, starting at 1 s. |
+| `503` | The model is temporarily unavailable | Retry with backoff. |
 
-Inference retries internally before it returns `429` or `503`, so a retry after a short wait usually succeeds.
+Platinum retries before it returns `429` or `503`, so a retry after a short wait usually succeeds.
 
 ## Limits
 
 - Context and output limits per model are in `GET /v1/inference/models`.
-- Inference requests do not count against the per-organization write rate limit; your spend limits apply instead.
+- Inference requests do not count against the per-organization write rate limit. Your spend limits apply instead.

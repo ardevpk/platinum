@@ -1,24 +1,32 @@
 ---
 title: Google ADK
 icon: Bot
-description: Give a Google Agent Development Kit (ADK) agent tools that run shell commands, Python code and file operations in a Platinum microVM.
+description: Give a Google ADK agent tools that run shell commands, Python code, and file operations in a Platinum sandbox.
 ---
 
-Give an ADK agent a Platinum sandbox to work in. `PlatinumPlugin.get_tools()` returns ADK tools that run shell commands, Python code and file operations in a microVM. The model and the agent loop stay in your process.
+Give a Google Agent Development Kit (ADK) agent a Platinum sandbox to work in. Its shell, Python, and file tools run in a microVM. The model and the agent loop stay in your process.
 
 ![An ADK agent in your process holds the PlatinumPlugin's tools. Its function calls reach those tools, which run in a Platinum microVM created on the first tool call and deleted when the runner closes.](/docs-media/adk/flow.svg)
 
 ## Install
 
-The integration ships in the Python SDK as an optional extra. It needs Python 3.11 or later and `google-adk` 2.14 or a later 2.x:
+The integration is an extra of the Python SDK. It needs Python 3.11 or later and `google-adk` 2.14 or a later 2.x.
 
 ```bash
 pip install 'platinum-sdk[adk]'
 ```
 
+## Configure
+
+The plugin reads `PT_TOKEN` and `PT_API_URL`. `PT_API_URL` defaults to `https://api.platinum.dev`.
+
+```bash
+export PT_TOKEN=pt_live_…
+```
+
 ## Run an agent in a sandbox
 
-Give the agent the plugin's tools, and register the plugin with the app so that closing the runner deletes the sandbox. The plugin reads `PT_TOKEN` and `PT_API_URL`:
+Give the agent the plugin's tools. Register the plugin with the app, so closing the runner deletes the sandbox.
 
 ```python
 from google.adk.agents import Agent
@@ -36,28 +44,20 @@ root_agent = Agent(
 app = App(name="sandbox_app", root_agent=root_agent, plugins=[plugin])
 ```
 
-The sandbox is created on the first tool call and shared by every tool. Without `plugins=[plugin]`, call `await plugin.close()` when the work is done.
+The first tool call creates the sandbox, and every tool shares it. Without `plugins=[plugin]`, call `await plugin.close()` when the work is done.
 
 | Tool | What it does |
 |---|---|
-| `execute_command_in_platinum` | Runs a shell command (bash), with an optional `cwd` and `timeout` |
+| `execute_command_in_platinum` | Runs a bash command, with optional `cwd` and `timeout` |
 | `execute_code_in_platinum` | Runs a Python 3 program, with optional `argv` and `timeout` |
-| `write_file_to_platinum` | Creates or overwrites a text file; parent directories are created |
-| `read_file_from_platinum` | Reads a text file; a long one is cut, with its size |
-| `list_files_in_platinum` | Lists a directory: name, type and size of each entry |
-| `delete_platinum_sandbox` | Deletes the sandbox when the task is done; the next call starts a new one |
-
-| Behaviour | Detail |
-|---|---|
-| Working directory | `/workspace`, created on first use; relative paths resolve against it |
-| Long commands | A timeout up to 80 s is one request; longer ones run as a [managed process](../processes.md) |
-| Timeouts | `timed_out`, exit code 124, and the output printed before the deadline; the default is 300 s |
-| Failures | Returned to the model as `{"status": "error", "error": ...}` instead of ending the run |
-| Files | Large files move in parts of 16 MiB less 4 KiB |
+| `write_file_to_platinum` | Creates or overwrites a text file and its parent directories |
+| `read_file_from_platinum` | Reads a text file. A long file is cut, and its size is returned |
+| `list_files_in_platinum` | Lists a directory: name, type, and size of each entry |
+| `delete_platinum_sandbox` | Deletes the sandbox. The next call starts a new one |
 
 ## Use ADK's environment tools
 
-`PlatinumEnvironment` implements ADK's `BaseEnvironment`, so ADK's own `EnvironmentToolset` (`Execute`, `ReadFile`, `EditFile`, `WriteFile`) runs in a sandbox too. The runner closes the toolset, which deletes the sandbox:
+`PlatinumEnvironment` implements ADK's `BaseEnvironment`. ADK's own `EnvironmentToolset` (`Execute`, `ReadFile`, `EditFile`, `WriteFile`) then runs in a sandbox. The runner closes the toolset, which deletes the sandbox.
 
 ```python
 from google.adk.tools.environment import EnvironmentToolset
@@ -71,40 +71,37 @@ root_agent = Agent(
 )
 ```
 
-## Attach to a sandbox you already have
+## Options
 
-`sandbox_id=` attaches the tools to an existing sandbox and starts it if it is stopped. Closing leaves an attached sandbox running, and `delete_platinum_sandbox` refuses to delete it:
-
-```python
-plugin = PlatinumPlugin(sandbox_id="sbx_...")
-```
-
-## Bring git, Node or other tools
-
-The default template, `pt-base`, has Python 3.12 but no git, curl or Node. Build a [template](../templates.md) from an image once:
+Build a template with the tools your agent needs once, then pass its name. Attach org secrets the same way.
 
 ```python
 from platinum import Platinum, Template
 
 Template.from_image("python:3.12-slim").apt_install(["git", "curl", "nodejs", "npm"]).build(Platinum(), "agent-tools")
+
+plugin = PlatinumPlugin(template="agent-tools", create_options={"secrets": ["search-api"]})
 ```
 
-The build takes a minute or two. Pass the template's name, and every new sandbox starts with those tools:
+| Option | What it does |
+|---|---|
+| `cpu`, `ram_mb` | Size of the sandbox |
+| `template` | The [template](../templates.md) to boot. The default, `pt-base`, has Python 3.12 but no git, curl, or Node |
+| `create_options={"secrets": [...]}` | Attaches org [secrets](../secrets.md). Platinum adds each one to requests to its allowed hosts, so the agent uses the key without seeing it |
+| `sandbox_id` | Attaches to an existing sandbox and starts it if stopped. Closing leaves it running, and `delete_platinum_sandbox` refuses to delete it |
 
-```python
-PlatinumPlugin(template="agent-tools")
-```
+## What is supported
 
-## Keep API keys out of the sandbox
-
-Pass org [secrets](../secrets.md) at creation. The egress proxy writes each one into its allowed hosts' request headers, so the agent's commands use the key without holding it:
-
-```python
-plugin = PlatinumPlugin(create_options={"secrets": ["search-api"]})
-```
+| Behaviour | Detail |
+|---|---|
+| Working directory | `/workspace`, created on first use. Relative paths resolve against it |
+| Long commands | A timeout up to 80 s is one request. Longer ones run as a [managed process](../processes.md) |
+| Timeouts | Default 300 s. A timed-out command returns `timed_out`, exit code 124, and the output so far |
+| Failures | Returned to the model as `{"status": "error", "error": ...}`. The run continues |
+| Files | Large files move in parts of 16 MiB less 4 KiB |
 
 ## See also
 
 - [Python SDK](python.md)
-- [OpenAI Agents SDK](openai-agents.md), [LangChain Deep Agents](deepagents.md) and [Pydantic AI](pydantic-ai.md)
-- [Secrets](../secrets.md)
+- [OpenAI Agents SDK](openai-agents.md), [LangChain Deep Agents](deepagents.md), and [Pydantic AI](pydantic-ai.md)
+- [Templates](../templates.md) and [Secrets](../secrets.md)

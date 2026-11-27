@@ -1,16 +1,14 @@
 ---
 icon: Map
 title: Regions
-description: List available regions and select one when you create a sandbox.
+description: List the regions your organization can use and pick one when you create a sandbox.
 ---
 
-A region is the location where a sandbox runs. Each region pools one or more datacenters. Select a region to place a sandbox near your users or your data.
+A region is where a sandbox runs. Pick one to place a sandbox near your users or your data.
 
 ## List regions
 
-The response includes regions enabled for your organization with ready capacity. EU remains enabled by default. US requires an organization grant.
-
-A scoped [API key](api-keys.md) needs read on `sandboxes`, `templates`, `apps` or `browsers` to list regions. `sandboxes:read` is enough.
+`GET /v1/regions` lists the regions your organization can use that have capacity ready. A scoped [API key](api-keys.md) needs read on `sandboxes`, `templates`, or `browsers`.
 
 ```ts
 const regions = await client.regions.list();
@@ -33,15 +31,10 @@ curl -s "$PT_API_URL/v1/regions" \
 |---|---|---|
 | `region` | string | Key to pass as `region` at create |
 | `label` | string | Display name |
-| `gpuAvailable` | boolean | Region has GPU capacity |
 
 ## Select a region at create
 
-The region is fixed at create. You cannot move a sandbox to another region.
-
-If the region has no capacity for the requested shape, create fails. Retry with another region or a smaller shape.
-
-Pass `region` on [sandbox create](sandboxes.md).
+Pass `region` on [sandbox create](sandboxes.md). The region is fixed for the sandbox's life.
 
 ```ts
 const sbx = await client.sandboxes.create({ template: "pt-base", region: "eu-west" });
@@ -64,19 +57,18 @@ curl -s -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
 
 | You pass | Placement |
 |---|---|
-| A known region | Any datacenter in that region with capacity |
+| A region | Any datacenter in that region with capacity |
 | Nothing | The template's region if set, else the serving region |
 
-The sandbox object carries the assigned `region`. Read it with [sandbox get](sandboxes.md).
+If the region has no capacity for the shape, create fails. Retry with another region or a smaller shape. The sandbox record carries its `region`.
 
-## One client across regions
+## Use one client across regions
 
-Use the same dashboard, API entry point, and credentials for both regions. Select US when you create a sandbox or build a template.
+The same dashboard, API URL, and credentials work in every region.
 
-Organizations enabled for multiple regions receive a combined sandbox list. The dashboard names regions that fail to respond. EU-only lists stay local.
+- The sandbox list combines all your regions. The dashboard names any region that fails to respond.
+- SDK sandbox handles use the returned `api_url` on their own. A raw WebSocket client must connect to that origin.
+- A template must be available in the region you pick.
+- For build-context uploads, pass the same `region` to `/v1/templates/from-build/presign` and `/v1/templates/from-build`.
 
-SDK sandbox handles use the returned `api_url` automatically. Raw WebSocket clients must connect to that origin. Templates must be available in the selected region.
-
-For build-context uploads, pass the same `region` to `/v1/templates/from-build/presign` and `/v1/templates/from-build`.
-
-Full endpoint schemas: [API reference](/docs/api).
+Full schemas: [API reference](/docs/api).
