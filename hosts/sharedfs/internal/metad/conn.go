@@ -65,6 +65,7 @@ type flight struct {
 	keys  []ckey
 	done  chan struct{}
 	lease uint64 // OBatch: its lease dir (0 = not a batch)
+	at    time.Time
 }
 
 // mustWait: does a request (sess, keys, lease) arriving now wait for
@@ -445,10 +446,11 @@ func (c *conn) reader() {
 			lease = reqL.Ino
 			keys = []ckey{{"L" + strconv.FormatUint(lease, 10), 'W'}}
 		}
-		me := &flight{sess: sess, keys: keys, done: make(chan struct{}), lease: lease}
-		free := readUnordered(reqL) || selfOrdered(reqL)
+		now := time.Now()
+		me := &flight{sess: sess, keys: keys, done: make(chan struct{}), lease: lease, at: now}
 		var waits []chan struct{}
 		c.smu.Lock()
+		free := readUnordered(reqL) || (selfOrdered(reqL) && mayOvertake(sess, c.inflight, now))
 		if len(keys) > 0 {
 			for _, f := range c.inflight {
 				if mustWait(sess, keys, lease, free, f) {
@@ -701,6 +703,34 @@ func (c *conn) endSession(cid, ep string) {
 // readBarrier). A read from an older client, which relied on metad's
 // ordering for read-your-writes during a lease release, is ordered as before.
 func readUnordered(r *wire2.ReqL) bool { return r.RB && isClientRead(r.Op) }
+
+// soOvertakeAge, soOvertakeMax: a self-ordered mutation overtakes its
+// session's lease batches only while the oldest of them in flight is younger
+// than soOvertakeAge and fewer than soOvertakeMax are in flight; otherwise
+// it waits for them as an older client's does. Overtaking is what makes a
+// shared create fast, but unbounded it starved the batches it skipped: at
+// 8 ms to the database, batch p99 rose from 3.6-9.5 s to ~11.7 s and
+// clients' pip and venv runs timed out. Only ever more ordering than
+// required, so correctness is that of selfOrdered.
+var (
+	soOvertakeAge = time.Duration(envInt("SFS_SO_OVERTAKE_MS", 1000)) * time.Millisecond
+	soOvertakeMax = envInt("SFS_SO_OVERTAKE_BATCHES", 32)
+)
+
+// mayOvertake: may a self-ordered mutation of sess arriving at now skip the
+// session's in-flight batches in fs? (c.smu held)
+func mayOvertake(sess string, fs []*flight, now time.Time) bool {
+	n := 0
+	for _, f := range fs {
+		if f.sess != sess || f.lease == 0 {
+			continue
+		}
+		if n++; n >= soOvertakeMax || now.Sub(f.at) >= soOvertakeAge {
+			return false
+		}
+	}
+	return true
+}
 
 // selfOrdered: a shared-mode mutation that need not wait for the session's
 // lease batches: the sender says it sends one only after the leases it
