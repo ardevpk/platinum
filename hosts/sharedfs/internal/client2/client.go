@@ -324,6 +324,7 @@ type stats struct {
 	releases       atomic.Int64
 	recalls        atomic.Int64
 	flushes        atomic.Int64 // flush-only recalls answered (an open elsewhere)
+	flushReleases  atomic.Int64 // leases released because opens elsewhere kept asking
 	localOps       atomic.Int64
 	batches        atomic.Int64
 	batchFails     atomic.Int64

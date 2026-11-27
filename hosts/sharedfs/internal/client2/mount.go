@@ -286,7 +286,7 @@ func (c *Client) Stats() map[string]any {
 		"resyncs": c.stats.resyncs.Load(), "keep_cache_opens": c.stats.keepCache.Load(),
 		"open_getattrs":  c.stats.openGetattr.Load(),
 		"replaced_attrs": c.stats.replacedAttr.Load(),
-		"leases":         c.stats.leases.Load(), "releases": c.stats.releases.Load(), "recalls": c.stats.recalls.Load(), "flushes": c.stats.flushes.Load(), "trash_rotations": c.stats.trashRotations.Load(),
+		"leases":         c.stats.leases.Load(), "releases": c.stats.releases.Load(), "recalls": c.stats.recalls.Load(), "flushes": c.stats.flushes.Load(), "flush_releases": c.stats.flushReleases.Load(), "trash_rotations": c.stats.trashRotations.Load(),
 		"local_ops": c.stats.localOps.Load(), "batches": c.stats.batches.Load(), "batch_fails": c.stats.batchFails.Load(),
 		"lost_ops_reported": c.stats.lostOps.Load(), "cancelled_ops": c.stats.cancelled.Load(),
 		"backpressure_waits": c.stats.backpressure.Load(), "batch_splits": c.stats.batchSplits.Load(), "shared_outside": c.stats.sharedOutside.Load(), "dropped_stale": c.stats.droppedStale.Load(),

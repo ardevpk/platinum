@@ -121,6 +121,10 @@ const (
 	// a file created under a lease is held out of timed batches until its
 	// first publish (close) is queued, at most this long (atomic create)
 	createHold = time.Second
+	// flush requests (opens elsewhere) within flushBurstWin past which the
+	// lease is released instead (flushForOpen)
+	flushBurst    = 8
+	flushBurstWin = 2 * time.Second
 )
 
 type lease struct {
@@ -181,8 +185,9 @@ type lease struct {
 
 	fmu sync.Mutex // one batch in flight per lease, in order
 
-	flushWant uint64 // highest flush request received (flushForOpen); l.mu
-	flushing  bool   // a flushForOpen round is running; l.mu
+	flushWant uint64      // highest flush request received (flushForOpen); l.mu
+	flushAt   []time.Time // when the recent flush requests came; l.mu
+	flushing  bool        // a flushForOpen round is running; l.mu
 }
 
 type deleg struct {
@@ -1721,7 +1726,31 @@ func (c *Client) onRecall(rc wire2.Recall) {
 // released as for a recall, which answers the open too.
 func (c *Client) flushForOpen(l *lease, seq uint64) {
 	c.stats.flushes.Add(1)
+	now := time.Now()
 	l.mu.Lock()
+	if !l.active || l.finished || l.lost {
+		l.mu.Unlock()
+		return // being released (or lost): that answers the open
+	}
+	// a reader that keeps opening files here pays a flush round trip per
+	// open; past flushBurst requests in flushBurstWin the lease goes to it
+	// (released, as for a recall) and its opens stop asking
+	keep := l.flushAt[:0]
+	for _, t := range l.flushAt {
+		if now.Sub(t) < flushBurstWin {
+			keep = append(keep, t)
+		}
+	}
+	l.flushAt = append(keep, now)
+	if len(l.flushAt) > flushBurst {
+		l.mu.Unlock()
+		c.dl.lmu.Lock()
+		c.dl.hot[l.dir] = now.Add(30 * time.Second) // someone else works here
+		c.dl.lmu.Unlock()
+		c.stats.flushReleases.Add(1)
+		c.release(l, "opens elsewhere keep asking for flushes", now.Add(l.ttl))
+		return
+	}
 	l.flushWant = max(l.flushWant, seq)
 	if l.flushing {
 		l.mu.Unlock()

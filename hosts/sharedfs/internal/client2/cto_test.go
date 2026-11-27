@@ -184,3 +184,40 @@ func TestOpenFlushKeepsRemoteLease(t *testing.T) {
 		t.Fatalf("b lost its lease to a's opens (releases %d)", b.stats.releases.Load())
 	}
 }
+
+// A reader polling files in a subtree another mount keeps writing: each
+// open sees the writer's last close; after a burst of flush requests the
+// writer gives the lease up, and the reader's later opens ask it nothing.
+func TestPollingReaderTakesTheLeaseAway(t *testing.T) {
+	a, b, _ := realPair(t, nil)
+	d := sharedMkdir(t, b, 1, "d")
+	ino, errno := b.LibCreateFile(d, "f", []byte("v0"))
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	b.requestLease(d, "test")
+	waitLease(t, b, d)
+	for i := 1; i <= 3*flushBurst; i++ {
+		v := fmt.Sprintf("v%d written by b", i)
+		if errno := b.LibWriteFile(ino, []byte(v), true); errno != 0 {
+			t.Fatal(errno)
+		}
+		f, errno := a.OpenIno(ino, false)
+		if errno != 0 {
+			t.Fatalf("a open %d: %v", i, errno)
+		}
+		if got := readAllT(t, f); got != v {
+			t.Fatalf("open %d read %q, want b's close %q", i, got, v)
+		}
+		f.Close()
+	}
+	if n := b.stats.flushReleases.Load(); n != 1 {
+		t.Fatalf("flush releases %d, want 1", n)
+	}
+	if n := b.stats.flushes.Load(); n > flushBurst+2 {
+		t.Fatalf("%d flush requests for %d opens: the reader kept paying after the release", n, 3*flushBurst)
+	}
+	if b.leaseFor(d) != nil {
+		t.Fatal("b still holds the lease")
+	}
+}
