@@ -1,14 +1,15 @@
 'use client';
 import { Button } from '@/components/ui/button';
 import { Field, Input, NativeSelect } from '@/components/ui/field';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 const sources = ['ChatGPT', 'Claude', 'Perplexity', 'Google search', 'Gemini or Google AI', 'GitHub', "LangChain or another framework's docs", 'MCP Registry or a directory', 'X (Twitter)', 'Hacker News', 'Reddit', 'YouTube', 'A friend or colleague', 'Kortix', 'Other'];
 export function SignupSource({ api }: { api: string }) {
+  const claimed = useRef(false);
   const [pending, setPending] = useState(false);
   const [source, setSource] = useState('');
   const [other, setOther] = useState('');
   const [error, setError] = useState('');
-  useEffect(() => { fetch(api + '/v1/signup-source/presentation', { method: 'POST', credentials: 'include' }).then(r => r.ok ? r.json() : null).then(b => setPending(b?.pending === true)).catch(() => {}); }, [api]);
+  useEffect(() => { if (claimed.current) return; claimed.current = true; fetch(api + '/v1/signup-source/presentation', { method: 'POST', credentials: 'include' }).then(r => r.ok ? r.json() : null).then(b => setPending(b?.pending === true)).catch(() => {}); }, [api]);
   async function answer(skip: boolean) {
     setPending(false);
     try {
