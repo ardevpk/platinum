@@ -1,0 +1,58 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "deepagents-js",
+  "pr": 0,
+  "commit": "c6c3b39e66c87078459b4311f92884719c2c16c4",
+  "claim": "Adds 1 opt-in JavaScript Deep Agents sandbox backend with binary file transfers and POSIX file tools.",
+  "metrics": [
+    {
+      "name": "offline_assertions",
+      "unit": "assertions",
+      "after": 27,
+      "n": 1,
+      "where": "local",
+      "source": "cd packages/deepagents && bun test test/sandbox.test.ts (Bun 1.3.14)"
+    },
+    {
+      "name": "binary_roundtrip",
+      "unit": "bytes",
+      "after": 4,
+      "n": 1,
+      "where": "dev",
+      "source": "cd packages/deepagents && bun test test/live.test.ts (Bun 1.3.14, PLATINUM_DEV_API_KEY set)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "packages/deepagents/test/sandbox.test.ts",
+      "kind": "unit",
+      "command": "cd packages/deepagents && bun test test/sandbox.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Moved src/index.ts out, retained tests: exit 1, Cannot find module ../src/index.js, 0 pass, 1 fail."
+    },
+    {
+      "id": "packages/deepagents/test/live.test.ts",
+      "kind": "integration",
+      "command": "cd packages/deepagents && bun test test/live.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "c6c3b39e66c87078459b4311f92884719c2c16c4",
+      "detail": "Bun 1.3.14: 1 pass, 9 assertions. Sandbox sbx_01M8F037EJJECQW48N79W9KB3B: output platinumerror, exit 7; binary 4 bytes; missing file_not_found; inherited write/read/ls; connect; cleanup not_found.",
+      "source": "cd packages/deepagents && bun test test/live.test.ts",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test of the JavaScript package in the Python giga lane",
+      "why": "This opt-in npm integration runs in a separate Node/Bun application, not a server capability. Its gated live Bun test exercises the backend on Development; the Python lane does not install JavaScript peer dependencies."
+    }
+  ],
+  "rollback": "Revert this PR; consumers can omit the opt-in backend. No runtime server defaults change."
+}
