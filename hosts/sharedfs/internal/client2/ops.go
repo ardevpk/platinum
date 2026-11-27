@@ -20,7 +20,7 @@ func (c *Client) createEntry(kind string, parent uint64, name string, mode, uid,
 	// can never be reported lost later (shared(): the lease's queued ops
 	// commit first). Other O_EXCL creates stay on the lease (tar and git
 	// create nearly every file O_EXCL)
-	if kind != wire2.OMknod && !(excl && kind == wire2.OCreate && isLockName(name)) {
+	if kind != wire2.OMknod && !(excl && kind == wire2.OCreate && c.lockOp(parent, name)) {
 		if kind == wire2.OCreate && c.leaseFor(parent) == nil {
 			c.awaitGrant(parent)
 		}
@@ -65,7 +65,7 @@ func (c *Client) createEntry(kind string, parent uint64, name string, mode, uid,
 	if r.Existed { // an existing file's record, newer than the stream
 		c.pinRead(parent, name, r.Inode.Ino, r.At)
 	}
-	if kind == wire2.OCreate && !r.Existed && !(excl && isLockName(name)) {
+	if kind == wire2.OCreate && !r.Existed && !(excl && c.lockOp(parent, name)) {
 		// committed with no content, visible to every mount (publish).
 		// A lock file is left out: shared by choice even under a lease,
 		// its content follows the lease and its rename into place is
@@ -95,7 +95,7 @@ func (c *Client) linkEntry(ino, parent uint64, name string) (*wire2.Inode, sysca
 	// link(2) to a lock name is the other lock idiom (link a temp file to
 	// it): committed before it is acknowledged; other links (git links
 	// every object it writes) stay on the lease
-	if !isLockName(name) {
+	if !c.lockOp(parent, name) {
 		if in, handled, errno := c.leasedLink(ino, parent, name); handled {
 			return in, errno
 		}
@@ -194,6 +194,58 @@ func (c *Client) rmdirEntry(parent uint64, name string) syscall.Errno {
 	return 0
 }
 
+// uncachedTargets: the dirs a rename onto p2/n2 may replace when that name
+// is not in the dentry cache. Such a dir matters only if it is one of our
+// lease roots directly in p2 (a dir deeper in a lease has p2 under that
+// lease too, which shared(p2) covers). None if we hold no lease root in p2
+// or p2's cached listing can be trusted to say the name is none of them;
+// otherwise metad
+// names what is at p2/n2 (one read, which does not wait for our batches),
+// and only a lease root of ours there is waited for. A rename to a fresh
+// name (tmp, then rename into place) never waits for the lease roots
+// beside it.
+func (c *Client) uncachedTargets(p2 uint64, n2 string) []uint64 {
+	roots := c.leaseRootsIn(p2)
+	if len(roots) == 0 {
+		return nil
+	}
+	// a complete listing is trusted only while the stream is caught up
+	// with our own results (fresh: a result settle gave up on may be
+	// missing from it, applyLate skipping under a fill) and only if it
+	// holds every one of those roots under some name: then n2, absent from
+	// it, is none of them
+	fresh := c.fresh()
+	c.mu.Lock()
+	d := c.dirs[p2]
+	trusted := fresh && d != nil && d.complete
+	if trusted {
+		listed := make(map[uint64]bool, len(roots))
+		for _, e := range d.ents {
+			listed[e.Ino] = true
+		}
+		for _, r := range roots {
+			trusted = trusted && listed[r]
+		}
+	}
+	c.mu.Unlock()
+	if trusted {
+		return nil
+	}
+	in, errno := c.lookupAt(p2, n2, true)
+	switch {
+	case errno == syscall.ENOENT:
+		return nil // nothing replaced
+	case errno != 0 || in == nil:
+		return roots // not known: every candidate
+	}
+	for _, r := range roots {
+		if r == in.Ino {
+			return []uint64{r}
+		}
+	}
+	return nil
+}
+
 func (c *Client) renameEntry(p1 uint64, n1 string, p2 uint64, n2 string, flags uint32) syscall.Errno {
 	replaced := uint64(0)
 	if flags&2 == 0 {
@@ -202,13 +254,21 @@ func (c *Client) renameEntry(p1 uint64, n1 string, p2 uint64, n2 string, flags u
 	// renaming a lock file into place is a lock protocol's commit (a ref
 	// update's last step): committed before it is acknowledged, never from
 	// the lease, so an acknowledged update is never reported lost later
-	if !isLockName(n1) {
+	if !c.lockOp(p1, n1) {
 		if handled, errno := c.leasedRename(p1, n1, p2, n2, flags); handled {
 			return errno
 		}
 	}
 	// a rename into, out of or across leased subtrees depends on them: flush
-	done, errno := c.shared(p1, p2, c.childAny(p1, n1))
+	// (the target too: a dir replaced may be one this client emptied under
+	// its lease, and metad must see those unlinks first)
+	dirs := []uint64{p1, p2, c.childAny(p1, n1)}
+	if t := c.childAny(p2, n2); t != 0 {
+		dirs = append(dirs, t)
+	} else {
+		dirs = append(dirs, c.uncachedTargets(p2, n2)...)
+	}
+	done, errno := c.shared(dirs...)
 	if errno != 0 {
 		return errno
 	}
@@ -268,3 +328,69 @@ func (c *Client) setattrEntry(req wire2.Req) (*wire2.Inode, syscall.Errno) {
 // packed-refs.lock, shallow.lock and <ref>.lock, and the lockfile
 // convention, all end in ".lock".
 func isLockName(name string) bool { return strings.HasSuffix(name, ".lock") }
+
+// pkgLockfiles: package managers' lockfiles. They end in ".lock" but are
+// ordinary files: a checkout or an install writes them like any other file,
+// and no tool takes them as a mutex with O_EXCL or commits them by renaming
+// a ".lock" into place.
+var pkgLockfiles = map[string]bool{
+	"uv.lock": true, "Cargo.lock": true, "yarn.lock": true, "poetry.lock": true, "pdm.lock": true,
+	"Pipfile.lock": true, "pixi.lock": true, "Gemfile.lock": true, "flake.lock": true, "composer.lock": true,
+	"bun.lock": true, "deno.lock": true, "mix.lock": true, "pubspec.lock": true, "Podfile.lock": true,
+	"Chart.lock": true, "renv.lock": true, "MODULE.bazel.lock": true, "Package.lock": true,
+	"Berksfile.lock": true, "Puppetfile.lock": true, "shard.lock": true, "rebar.lock": true, "stack.yaml.lock": true,
+}
+
+// lockOp: an O_EXCL create, link or rename-from of name in parent is a lock
+// protocol step (isLockName), committed in metad before it is acknowledged
+// and never from the lease, so a lease lost later cannot take back a lock
+// this client was told it holds. A package lockfile (pkgLockfiles) is not
+// one, unless it may be a git ref's lock: a branch named "uv" is locked as
+// refs/heads/uv.lock. So it leaves the lock path only when this client knows
+// every directory from parent up to the root and none of them is "refs";
+// anything it cannot prove stays on the lock path.
+func (c *Client) lockOp(parent uint64, name string) bool {
+	if !isLockName(name) {
+		return false
+	}
+	if !pkgLockfiles[name] {
+		return true
+	}
+	return !c.provablyNotUnder(parent, "refs")
+}
+
+// provablyNotUnder: dir and its ancestors are all known here (parent links
+// and the names in their parents' cached listings) and none is named name.
+func (c *Client) provablyNotUnder(dir uint64, name string) bool {
+	for range 4096 {
+		if dir == wire2.RootIno {
+			return true
+		}
+		p := c.parentOf(dir)
+		if p == 0 {
+			return false
+		}
+		n, ok := c.nameIn(p, dir)
+		if !ok || n == name {
+			return false
+		}
+		dir = p
+	}
+	return false
+}
+
+// nameIn: dir's name in the cached listing of parent.
+func (c *Client) nameIn(parent, dir uint64) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	d := c.dirs[parent]
+	if d == nil {
+		return "", false
+	}
+	for n, e := range d.ents {
+		if e.Ino == dir {
+			return n, true
+		}
+	}
+	return "", false
+}

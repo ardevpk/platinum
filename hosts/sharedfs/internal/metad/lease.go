@@ -129,7 +129,7 @@ func (c *txc) leasesExist() bool {
 		return true
 	}
 	if !c.nlRead {
-		c.nl = leInt(must(c.tx.SnapGet(c.k.nleases())))
+		c.nl = snapPositive(c.tx, c.k.nleases()) // only > 0 is used
 		if c.nl <= 0 && !c.ro {
 			c.tx.AddReadConflictKey(c.k.nleases())
 		}
@@ -692,6 +692,8 @@ func (v *Volume) unlease(cid, ep string, dir, gen uint64) (*wire2.RespL, int) {
 // renewal, which reads hot lock rows, runs in its own transaction after.
 func (v *Volume) renew(cid, ep string, done uint64) (*wire2.RespL, int) {
 	t0 := time.Now()
+	renewEnd := v.srv.live.renewBegin(t0) // the lease renewal only, not the lock renewal below
+	defer renewEnd()                      // (idempotent) a panic must not leave it open
 	var tStart, tRead time.Time
 	r, _, n, err := v.srv.kv.UpdateHi(func(tx Tx) (any, error) {
 		tStart = time.Now()
@@ -702,9 +704,11 @@ func (v *Volume) renew(cid, ep string, done uint64) (*wire2.RespL, int) {
 		out := &wire2.RespL{Leases: []wire2.LeaseInfo{}}
 		rows := mustRange(tx.SnapGetRange(b, e, 0))
 		fs := make([]leaseFut, len(rows))
+		rqts := make([]Future, len(rows)) // read with the rows: one round trip for all, not one per lease
 		for i, kv := range rows {
 			if dir, _, err := decodeInt(kv.Key[len(pre):]); err == nil {
 				fs[i] = leaseGet(tx, v.k, dir, true)
+				rqts[i] = v.recallTimeFut(tx, dir)
 			}
 		}
 		for i, kv := range rows {
@@ -727,7 +731,7 @@ func (v *Volume) renew(cid, ep string, done uint64) (*wire2.RespL, int) {
 				out.Leases = append(out.Leases, wire2.LeaseInfo{Ino: dir, Gen: g, Lost: true})
 				continue
 			}
-			if v.recallOverdue(tx, dir, l.Gen, now) {
+			if v.recallOverdueAt(rqts[i], l.Gen, now) {
 				// recalled more than a TTL ago and still not released: not
 				// renewed, so the requester's wait ends at the expiry
 				out.Leases = append(out.Leases, wire2.LeaseInfo{Ino: dir, Gen: l.Gen, Expires: l.Exp})
@@ -741,6 +745,7 @@ func (v *Volume) renew(cid, ep string, done uint64) (*wire2.RespL, int) {
 		}
 		return out, nil
 	})
+	renewEnd()
 	v.srv.live.renewDone(time.Since(t0), err)
 	if d := time.Since(t0); d > renewBound/2 {
 		log.Printf("metad slow renew %v attempts=%d grv=%v read=%v commit=%v", d.Round(time.Millisecond), n,
@@ -1392,6 +1397,16 @@ func decRecallTime(b []byte) (gen uint64, ns int64) {
 // recallOverdue: grant gen of dir was first recalled more than a TTL ago
 // (snapshot read: a recall posted meanwhile does not abort the renewal).
 func (v *Volume) recallOverdue(tx Tx, dir, gen uint64, now int64) bool {
-	g, t := decRecallTime(must(tx.SnapGet(v.k.rqt(dir))))
+	return v.recallOverdueAt(v.recallTimeFut(tx, dir), gen, now)
+}
+
+// recallTimeFut issues recallOverdue's read; a caller checking many leases
+// issues them all before it waits on any (each waited read in turn was one
+// store round trip per lease: a renew of a hundred leases, or a group of
+// lease batches, paid a hundred).
+func (v *Volume) recallTimeFut(tx Tx, dir uint64) Future { return tx.SnapGet(v.k.rqt(dir)) }
+
+func (v *Volume) recallOverdueAt(f Future, gen uint64, now int64) bool {
+	g, t := decRecallTime(must(f))
 	return g == gen && t != 0 && now-t > int64(v.ttl())
 }
