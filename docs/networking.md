@@ -489,7 +489,7 @@ From inside a sandbox:
 
 ## Use the dashboard
 
-The [sandbox detail view](https://platinum.dev/dashboard#sandboxes) has a **Ports** tab. Expose, unexpose, and copy preview URLs there.\n\nThe same view has a **network** panel. Edit the reachable and blocked lists, add request headers, and read one sentence describing what the policy does. Changes apply immediately without a restart.
+The [sandbox detail view](https://www.platinum.dev/dashboard#sandboxes) has a **Ports** tab. Expose, unexpose, and copy preview URLs there.\n\nThe same view has a **network** panel. Edit the reachable and blocked lists, add request headers, and read one sentence describing what the policy does. Changes apply immediately without a restart.
 
 ## See also
 

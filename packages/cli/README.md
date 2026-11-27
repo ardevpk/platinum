@@ -1,7 +1,7 @@
 # `pt` — the Platinum CLI
 
-Create and drive [Platinum](https://platinum.dev) sandboxes, volumes, browsers, templates and webhooks from your terminal.
-Docs: [platinum.dev/docs/cli](https://platinum.dev/docs/cli).
+Create and drive [Platinum](https://www.platinum.dev) sandboxes, volumes, browsers, templates and webhooks from your terminal.
+Docs: [platinum.dev/docs/cli](https://www.platinum.dev/docs/cli).
 
 ```sh
 npm i -g @platinum-dev/cli    # provides the `pt` command

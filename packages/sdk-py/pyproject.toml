@@ -37,8 +37,8 @@ pydantic-ai = ["pydantic-ai-slim>=2.71,<3"]  # tested against 2.71; the workspac
 adk = ["google-adk>=2.14,<3"]  # PlatinumEnvironment implements BaseEnvironment, experimental until 2.14; ADK breaks only on majors
 
 [project.urls]
-Homepage = "https://platinum.dev"
-Documentation = "https://platinum.dev/docs/sdk/python"
+Homepage = "https://www.platinum.dev"
+Documentation = "https://www.platinum.dev/docs/sdk/python"
 Repository = "https://github.com/kortix-ai/platinum"
 
 [build-system]

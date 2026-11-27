@@ -8,7 +8,7 @@ The terminal gives you an interactive shell inside a sandbox. Use it from the da
 
 ## Open the web terminal
 
-Open the dashboard → [sandbox](https://platinum.dev/dashboard#sandboxes) → **Terminal** tab. This gives an in-browser shell on any `running` sandbox. It runs over the WebSocket endpoint below.
+Open the dashboard → [sandbox](https://www.platinum.dev/dashboard#sandboxes) → **Terminal** tab. This gives an in-browser shell on any `running` sandbox. It runs over the WebSocket endpoint below.
 
 ## Open an interactive shell
 

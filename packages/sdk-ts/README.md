@@ -1,8 +1,8 @@
 # @platinum-dev/sdk
 
-Typed TypeScript client for [Platinum](https://platinum.dev) —
+Typed TypeScript client for [Platinum](https://www.platinum.dev) —
 hardware-isolated sandbox microVMs (one Cloud Hypervisor VM per sandbox, sub-second
-boots via a warm pool). Docs: [platinum.dev/docs/sdk/typescript](https://platinum.dev/docs/sdk/typescript).
+boots via a warm pool). Docs: [platinum.dev/docs/sdk/typescript](https://www.platinum.dev/docs/sdk/typescript).
 
 ```sh
 npm install @platinum-dev/sdk     # or: bun add @platinum-dev/sdk
@@ -130,7 +130,7 @@ run of your program. Reads are byte-exact (`ev.data` / `logs().stdout` are `Uint
 agent predates this feature answers 409 — `isManagedProcessesUnsupported(err)` tells you
 to rebuild the template or fall back to `exec()`.
 
-Guide: [Managed processes](https://platinum.dev/docs/processes).
+Guide: [Managed processes](https://www.platinum.dev/docs/processes).
 
 Not wrapped yet: interactive terminal (WebSocket), cross-host `migrate` (admin-only),
 API-key management, audit-log queries, billing.
@@ -169,9 +169,9 @@ opt-in: `PT_E2E=1 PT_API_URL=… PT_TOKEN=… bun test test/sdk.test.ts`.
 
 ## Examples
 
-Every operation has runnable code in the guides: [Quickstart](https://platinum.dev/docs/quickstart)
-(create → exec → delete), [Expose a port](https://platinum.dev/docs/networking#expose-a-port-after-create),
-[Managed processes](https://platinum.dev/docs/processes).
+Every operation has runnable code in the guides: [Quickstart](https://www.platinum.dev/docs/quickstart)
+(create → exec → delete), [Expose a port](https://www.platinum.dev/docs/networking#expose-a-port-after-create),
+[Managed processes](https://www.platinum.dev/docs/processes).
 
 ## License
 

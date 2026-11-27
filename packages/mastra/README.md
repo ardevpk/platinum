@@ -4,7 +4,7 @@ Platinum sandbox provider for [Mastra](https://mastra.ai) workspaces. Agent
 commands, background processes and file tools run in a Platinum sandbox: a
 hardware-isolated microVM with sub-second starts that keeps its memory and running
 processes across a stop where it can, and bills only its disk while stopped.
-Guide: [platinum.dev/docs/sdk/mastra](https://platinum.dev/docs/sdk/mastra).
+Guide: [platinum.dev/docs/sdk/mastra](https://www.platinum.dev/docs/sdk/mastra).
 
 ```bash
 npm install @platinum-dev/mastra @mastra/core
@@ -87,7 +87,7 @@ await sandbox._destroy();
 | `filesystem` | The files API (`/files`). Append, copy, move, no-clobber writes and recursive listings run as one short command in the guest. |
 | `writeFiles()` | `PUT /files` per file; an explicit `mode` is applied. |
 | `networking.getPortUrl()` | `POST /expose` (a signed URL, or a public one with `publicPorts`). |
-| `stop()` | `POST /stop`: the disk is kept, and memory and processes where Platinum can ([what a stop saved](https://platinum.dev/docs/sandboxes#what-a-stop-saved)); the next `start()` resumes them. |
+| `stop()` | `POST /stop`: the disk is kept, and memory and processes where Platinum can ([what a stop saved](https://www.platinum.dev/docs/sandboxes#what-a-stop-saved)); the next `start()` resumes them. |
 | `destroy()` | `DELETE /v1/sandboxes/:id`. |
 | `snapshot()` | A disk snapshot of the running sandbox. Roll back with `restoreSnapshot()`, or boot a copy with `sandbox.platinum.clone({ snapshotId })`. |
 | `setEnv()` | Mastra's per-command overlay, merged into every command and process. |
