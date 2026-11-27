@@ -469,6 +469,13 @@ const waitCmd = defineCommand({
   }),
 });
 
+// -q in table mode: print only the new resource's id (what `create -q` does), for scripts.
+function quietId(ctx: { output: string; quiet: boolean }, id: unknown): boolean {
+  if (ctx.output !== 'table' || !ctx.quiet) return false;
+  process.stdout.write(String(id ?? '') + '\n');
+  return true;
+}
+
 const expose = defineCommand({
   meta: { name: 'expose', description: 'Expose a port and print its public URL (or, with --tcp, its host:port).' },
   args: {
@@ -754,6 +761,7 @@ const snapshot = defineCommand({
     const sp = spinner('snapshotting');
     const r = await ctx.client.post(`/v1/sandboxes/${args.id}/snapshot`, {}).finally(() => sp.stop());
     note(ctx, paint.green('✓') + ` snapshot ${r.snapshot_id || r.id || ''}`);
+    if (quietId(ctx, r.snapshot_id || r.id)) return;
     render(r, ctx.output);
   }),
 });
@@ -842,6 +850,7 @@ const fork = defineCommand({
         throw new CliError(`forked ${r.id} but could not name it: ${e?.message ?? e}`, `pt sandbox rename ${r.id} <name>`);
       }
     }
+    if (quietId(ctx, r.id)) return;
     render(r, ctx.output);
   }),
 });
@@ -853,6 +862,7 @@ const clone = defineCommand({
     if (args.snapshot) body.snapshot_id = args.snapshot;
     const r = await ctx.client.post(`/v1/sandboxes/${args.id}/clone`, body);
     note(ctx, paint.green('✓') + ` cloned → ${r.id || ''}`);
+    if (quietId(ctx, r.id)) return;
     render(r, ctx.output);
   }),
 });
@@ -934,23 +944,26 @@ const rm = defineCommand({
   }),
 });
 
-// POST /:id/egress-policy — lock down a running sandbox's outbound network.
-// mode=allow → the CIDRs are the ONLY reachable destinations (allowlist);
-// mode=deny  → the CIDRs are blocked, everything else allowed (denylist).
-// Kill all egress: --mode allow --cidrs '' (empty allowlist).
+// POST /:id/egress-policy — set a running sandbox's outbound network. `mode` is the DEFAULT for
+// destinations not in --cidrs (apps/api/src/api/network.ts translates it):
+// mode=allow → everything is reachable except the CIDRs (denylist);
+// mode=deny  → only the CIDRs are reachable (allowlist).
+// Kill all egress: --mode deny --cidrs '' (nothing allowed).
 const egress = defineCommand({
   meta: { name: 'egress', description: "Set a running sandbox's outbound network policy (allow/deny CIDRs)." },
   args: {
     ...GLOBAL_ARGS,
     id: { type: 'positional', required: true },
-    mode: { type: 'string', required: true, description: "'allow' (allowlist) or 'deny' (denylist)" },
+    mode: { type: 'string', required: true, description: "'allow': reach everything except --cidrs. 'deny': reach only --cidrs" },
     cidrs: { type: 'string', description: "Comma-separated CIDRs, e.g. 10.0.0.0/8,1.1.1.1/32 (empty = none)" },
   },
   run: handler(async (ctx, args) => {
     const mode = String(args.mode);
     if (mode !== 'allow' && mode !== 'deny') throw new CliError(`invalid mode '${mode}'`, 'use --mode allow or --mode deny');
     const cidrs = args.cidrs ? String(args.cidrs).split(',').map((s) => s.trim()).filter(Boolean) : [];
-    render(await ctx.client.post(`/v1/sandboxes/${args.id}/egress-policy`, { mode, cidrs }), ctx.output);
+    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/egress-policy`, { mode, cidrs });
+    if (ctx.output === 'table' && ctx.quiet) return;
+    render(r, ctx.output);
   }),
 });
 

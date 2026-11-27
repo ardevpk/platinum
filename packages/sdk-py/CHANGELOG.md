@@ -1,5 +1,11 @@
 # platinum-sdk changelog
 
+## 0.9.0
+
+### Added
+- `client.volumes.create(name, type="block" | "sharedfs")` and `Volume.type`.
+- Secrets placeholder mode: `client.secrets.create(name, value, allow=[...], mode="placeholder")`.
+
 ## 0.8.0
 
 ### Added
