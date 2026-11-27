@@ -1246,6 +1246,12 @@ func (c *Client) sendAround(l *lease, id uint64, ops []wire2.Req, seqs, touched 
 	}
 	op := ops[k]
 	op.ID, op.DataLen = c.newOpenID(l, 0), 0 // one id for every resend (metad's op record answers a copy that committed)
+	// ordered by metad after every batch of the session in flight (no SO):
+	// the op is outside l because its inode's parent at metad is elsewhere
+	// (a hard link, a stale link count), possibly under another lease of
+	// ours with a batch in flight, which shared() does not see from here
+	c.metadOrdered.Store(op.ID, struct{}{})
+	defer c.metadOrdered.Delete(op.ID)
 	var r *wire2.Resp
 	var errno syscall.Errno
 	for try := 0; ; try++ {
@@ -1662,6 +1668,19 @@ func (c *Client) flushCovering(deadline time.Time, dirs ...uint64) syscall.Errno
 		}
 	}
 	return 0
+}
+
+// leaseRootsIn: the dirs of this client's leases whose parent is dir.
+func (c *Client) leaseRootsIn(dir uint64) []uint64 {
+	c.dl.lmu.RLock()
+	defer c.dl.lmu.RUnlock()
+	var out []uint64
+	for d := range c.dl.leases {
+		if c.dl.parent[d] == dir {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 func (c *Client) allLeases() []*lease {
