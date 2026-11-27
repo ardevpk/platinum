@@ -591,13 +591,6 @@ jobs:
           path: ${{ runner.temp }}/mastra-tests.log
           retention-days: 14
 
-  # apps/web's 256 tests existed and NOTHING ran them: quality.yml does lint and
-  # typecheck only, and page.tsx + the admin pages are @ts-nocheck, so typecheck
-  # cannot see them either. A red web change merged unnoticed — the same hole
-  # this file already closed for the cli, for the same reason.
-  # NOT `web:` — quality.yml already publishes a check by that name (its
-  # lint+typecheck step), and two checks with one name is unreadable on the PR:
-  # a red quality run and a green test run both appear as "web".
   deepagents:
     needs: changes
     if: needs.changes.outputs.sdk == 'true'
@@ -624,6 +617,13 @@ jobs:
           path: ${{ runner.temp }}/deepagents-tests.log
           retention-days: 14
 
+  # apps/web's 256 tests existed and NOTHING ran them: quality.yml does lint and
+  # typecheck only, and page.tsx + the admin pages are @ts-nocheck, so typecheck
+  # cannot see them either. A red web change merged unnoticed — the same hole
+  # this file already closed for the cli, for the same reason.
+  # NOT `web:` — quality.yml already publishes a check by that name (its
+  # lint+typecheck step), and two checks with one name is unreadable on the PR:
+  # a red quality run and a green test run both appear as "web".
   # apps/web's 256 tests existed and NOTHING ran them: quality.yml does lint and
   # typecheck only, and page.tsx + the admin pages are @ts-nocheck, so typecheck
   # cannot see them either. A red web change merged unnoticed — the same hole
