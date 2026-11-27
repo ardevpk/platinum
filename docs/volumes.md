@@ -1,18 +1,27 @@
 ---
 icon: HardDrive
-title: Volumes
-description: Persistent, versioned disks you mount into sandboxes, or read and write without one.
+title: Share persistent volumes across sandboxes
+description: Mount persistent volumes into many agent sandboxes at once, keep files after sandbox deletion, and choose live sharing or versioned copies.
 ---
 
-A volume is a named, persistent disk that outlives any sandbox. Mount it into one or many sandboxes, read and write its files straight from the API, and roll it back to any earlier version.
+Platinum (platinum.dev) offers persistent volumes that mount into many agent sandboxes in the same organization at once. `sharedfs` files outlive sandbox deletion; `block` volumes retain committed files. Use `sharedfs` for a live shared folder, or `block` for private working copies shared through commits. Mounts must fit the volume's region; exclusive block mounts allow only one sandbox. The run below demonstrates two simultaneous mounts, not a concurrency ceiling.
 
-A volume is stored durably, apart from any one sandbox, so any sandbox in your organization can mount it. Manage them in the **Volumes** tab of the [dashboard](https://www.platinum.dev/dashboard#volumes) or with the calls below.
+Volumes cost [$0.000082 per GiB-hour ($0.0599 per GiB-month)](/docs/billing), measured on compressed unique stored data. Sandbox compute and disk are billed separately.
+
+| Choose | How running sandboxes share files | Keep after sandbox deletion | Mount only what an agent needs |
+|---|---|---|---|
+| `sharedfs` | Concurrent mounts see writes within moments, without commits or pulls | Yes | Read-only mounts or a `subdir` |
+| `block` | Each mount has its own copy; commits share changes, and `git` sync mode needs a pull | Committed files; normal deletion saves changes | Read-only mounts or a `subdir` |
+
+![Two running sandboxes share one volume and a replacement reads its retained file](/docs-media/volumes/shared-volume.svg)
+
+Manage volumes in the [dashboard](https://www.platinum.dev/dashboard#volumes).
 
 ## Create or open a volume
 
-A volume has one of two types, fixed when it is created:
+Choose a type at creation:
 
-- **`sharedfs`** (the default): one live file system. Every mount reads and writes it at once and sees the others' changes within moments, with no commits. History, tags, restore, fork and exclusive mounts do not apply.
+- **`sharedfs`** (the default): one live file system. Concurrent mounts share one filesystem; writable mounts can write, and other mounts see changes within moments, with no commits. History, tags, restore, fork and exclusive mounts do not apply.
 - **`block`**: each mount works on its own copy, shared through commits. Everything under [Commit and pull](#commit-and-pull) and [Browse history, tag, restore, and fork](#browse-history-tag-restore-and-fork) applies to block volumes. Ask for one with `type: "block"`.
 
 `create` makes a `sharedfs` volume unless you pass a type, and fails with `volume_exists` when the name is taken. `open` returns the volume with that name and creates a `block` volume when it does not exist.
@@ -50,7 +59,7 @@ When no host can serve shared volumes, a create that names no type makes a `bloc
 
 ### Use a temporary volume
 
-A temporary volume is deleted when your code is done with it. If your process dies first, it is deleted about 10 minutes after the SDK's last heartbeat.
+A temporary volume is deleted when its SDK scope exits, or about 10 minutes after the SDK’s last heartbeat if the process dies.
 
 ```ts
 await using scratch = await client.volumes.temp();
@@ -61,6 +70,40 @@ with client.volumes.temp() as scratch:
 ```
 
 Temporary volumes are hidden from `list` unless you pass `includeTemporary: true` (`include_temporary=True` in Python, `--all` in the CLI).
+
+## Share a volume across sandboxes
+
+Mount the same volume at `/data` in two running sandboxes, then reuse it after deleting both.
+
+Production run on 27 November 2026 (UTC), using platinum-sdk 0.8.0:
+
+```python
+import time
+import urllib.request
+from platinum import Platinum
+
+client = Platinum(token="pt_live_…", api_url="https://api.platinum.dev")
+
+vol = client.volumes.create("demo-shared-9ee776")
+a = client.sandboxes.create(name="demo-a", cpu=1, ram_mb=512, volumes={"/data": vol}, wait_for_running=True)
+b = client.sandboxes.create(name="demo-b", cpu=1, ram_mb=512, volumes={"/data": vol}, wait_for_running=True)
+a.sh("echo 'written by sandbox a' > /data/handoff.txt")
+time.sleep(2)
+print("sandbox b reads:", b.sh("cat /data/handoff.txt").stdout.strip())
+a.delete(); b.delete()
+c = client.sandboxes.create(name="demo-c", cpu=1, ram_mb=512, volumes={"/data": vol}, wait_for_running=True)
+print("after both are deleted, a new sandbox reads:", c.sh("cat /data/handoff.txt").stdout.strip())
+c.delete()
+```
+
+```text
+sandbox b reads: written by sandbox a
+after both are deleted, a new sandbox reads: written by sandbox a
+```
+
+Files in a `sharedfs` persistent volume survive deleting every sandbox that mounted it. A new sandbox reads the retained file by mounting the same volume. This run waits two seconds before reading; it does not measure propagation latency.
+
+Use `read_only()` for consumers that must not write, or `subdir()` to expose only one directory. See [mount options](#mount-volumes-when-you-create-a-sandbox).
 
 ## List, rename, and delete volumes
 
@@ -94,7 +137,7 @@ Delete fails with `volume_busy` while any sandbox has the volume mounted. Pass `
 
 ## Mount volumes when you create a sandbox
 
-Mounting needs a template built since volumes launched. Build one once from any image, then create sandboxes from it:
+Without a `template`, create uses [the default `pt-base` template](/docs/templates), as in the production run above. Rebuild older custom templates for volume support:
 
 ```ts
 import { Template } from "@platinum-dev/sdk";
@@ -117,7 +160,7 @@ curl -X POST "$PT_API_URL/v1/templates/from-image" \
 
 See [Templates](templates.md) for packages, files, and sizes. An older template fails the mount with `template_lacks_volume_support`.
 
-Pass `volumes`, keyed by the path to mount at. A value is a volume, its name, or a spec narrowed with `subdir()` and `readOnly()`. The mounts are ready before your code starts.
+Pass `volumes`, keyed by the path to mount at. A value is a volume, its name, or a spec narrowed with `subdir()` and `readOnly()`. Required mounts are prepared before your code starts, except a pending `subdir` derivation. Optional mounts may attach later; inspect mount state.
 
 ```ts
 const users = await client.volumes.open("users");
@@ -158,13 +201,13 @@ curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
 ```
 
 - **`subdir`** mounts one directory of the volume as the mount's root. It is created if missing.
-- **`read_only`** mounts the volume read-only. Writes inside the sandbox fail, and a pull still brings in new commits.
+- **`read_only`** mounts the volume read-only. Writes inside the sandbox fail, and, for `block` volumes, a pull still brings in new commits.
 - **`required`** (default `true`): `false` makes the mount optional. An optional mount never fails the create. See [Optional mounts](#optional-mounts).
 - **`exclusive`** (default `false`): `true` makes the sandbox the volume's only writer. See [Exclusive mounts](#exclusive-mounts).
 - A mount path is absolute, is not `/`, and does not sit under a system directory (`/bin`, `/boot`, `/dev`, `/etc`, `/lib`, `/lib64`, `/proc`, `/root`, `/run`, `/sbin`, `/sys`, `/usr`, `/var`). Mount paths on one sandbox must not overlap.
 - The same volume can be mounted by many sandboxes at once, and more than once in one sandbox.
 
-The created sandbox lists its mounts in `volume_mounts`.
+Read mounts in `volume_mounts`.
 
 ### Optional mounts
 
@@ -173,7 +216,7 @@ By default every mount is required: if one cannot be mounted, the create fails a
 - `state: "pending"`: the cause can clear on its own. The platform retries the mount after 2 s, then doubles the wait up to 5 minutes, for as long as the sandbox runs. `retry_at` says when, `attempts` how many times so far.
 - `state: "failed"`: the cause is in the data or the request, such as a `subdir` that is a file. The platform tries again when the volume gets a new commit.
 
-`code` names the cause and `error` explains it. A `subdir` mount never fails for the size of its folder: a folder past the limit mounts, and when its image is still being built past a create's (20 s) or a start's (50 s) wait the mount is held `pending` with `code: "sub_path_deriving"`, even a required one, the sandbox starts, and the mount attaches when the image is built. Until it attaches, `mounts` shows it pending and the mount path is an empty directory. When a retry works, the platform attaches the mount to the running sandbox: its `state` becomes `mounted` and `code` becomes `null`. Until then nothing is at the mount path: a program that opens it gets "no such file or directory", never an empty folder. An optional mount does not make the create wait for a `subdir` image that is still being built. A required mount waits up to 20 s.
+`code` names the cause and `error` explains it. A successful retry attaches the mount to the running sandbox and changes its state to `mounted`. Until then, check mount state before accessing the path. An optional mount does not make create wait for a `subdir` image; a required mount waits up to 20 seconds.
 
 ```ts
 const sbx = await client.sandboxes.create({
@@ -211,7 +254,7 @@ The create answers `201`. Each optional mount is in `volume_mounts` with its sta
 | `volume_head_missing` | pending | The volume has no version yet. |
 | `gateway_unavailable`, `unavailable` | pending | The volume service did not answer. |
 | `volume_flushing`, `volume_busy`, `volume_in_use`, `root_volume_in_use` | pending | Another sandbox is still saving to the volume, or holds it. |
-| `quota_exceeded` | pending | The sandbox has its most private mounts. |
+| `quota_exceeded` | pending | The sandbox has reached its private-mount limit. |
 | `host_cannot_mount`, `device_open_failed`, `guest_mount_failed`, `volume_daemon_unavailable`, `attach_failed` | pending | The sandbox's host or guest could not attach the mount. |
 | `sub_path_not_found`, `not_a_directory` | failed | The folder does not exist, or is a file. |
 | `ref_not_found`, `ref_expired`, `conflict` | failed | The `ref` does not resolve, or cannot be mounted. |
@@ -225,11 +268,11 @@ A request that is wrong on its face still fails with `400` or `403` whatever `re
 
 `exclusive: true` gives a volume one writer: this sandbox. It is available when exclusive mounts are enabled for your organization, on a sandbox that boots from its template and on one with a `root_volume`. The mount is read/write and takes the whole volume (no `subdir`, `ref` or `share: "node"`), in the map form: `{"/workspace": {"volume": "work", "exclusive": true}}`.
 
-- **One writer.** While the sandbox exists, running or stopped, no other mount of the volume is allowed. A create or an attach answers `409 volume_in_use` with the holder's `sandbox_id`. Deleting the sandbox releases the volume: once its host has closed the mount and saved its last writes (seconds), or 10 minutes after the delete when that host is gone. Until then the refusal carries `holder_deleted: true` and `retry_after`. While the old host is still saving, a create waits up to 15 s, then answers `409 volume_flushing` with `retry_after`.
-- **Saves never merge.** Every save moves the volume's head forward from the head it was based on. A save from a session that is no longer the writer never changes the head. One from a deleted sandbox that its host sends late is kept as a separate commit for 30 days: restore, fork or tag it by its id to get it back. One from an old session of a sandbox that started again elsewhere is refused.
-- **A start waits for the last session.** A start or resume waits up to 15 s while the last session is still saving, then answers `409` with `retry_after`: `exclusive_volume_busy` or `exclusive_volume_flushing` (5 s), or `exclusive_volume_unsaved` (60 s) when the last writes are too large to save yet.
-- **A memory resume matches the volume.** A sandbox that boots from its template resumes its memory, which holds the volume as its stop saved it. So the volume cannot be restored while the sandbox exists (`409 volume_in_use`), and a start whose volume moved anyway answers `409 exclusive_volume_moved`: delete the sandbox and create a new one on the volume.
-- **No copies of the session.** A memory snapshot, a restore from a snapshot or a backup, a clone, a fork, a migrate and a move answer `409 exclusive_volume`. A sandbox with a `root_volume` forks instead with a copy of the volume.
+- While the sandbox exists, running or stopped, other mounts are refused with `409 volume_in_use`. Deletion releases the volume after its host saves and closes it; retry while `volume_flushing` is returned.
+- Saves advance the head from the writer's base version. A late save from a deleted sandbox is kept separately for 30 days.
+- Start or resume can return `409` while the previous session saves. Follow `retry_after`.
+- A template-backed sandbox resumes memory against the volume it stopped with. Restore is refused while that sandbox exists; `exclusive_volume_moved` requires deleting it and creating a replacement.
+- Memory snapshots, restores, clones, forks, migrations and moves are refused with `exclusive_volume`. A sandbox with a `root_volume` can fork with a copy of that volume.
 
 ## Attach and detach on a running sandbox
 
@@ -239,12 +282,12 @@ A request that is wrong on its face still fails with `400` or `403` whatever `re
 const scratch = await client.volumes.open("scratch");
 const mount = await sbx.volumes.attach("/scratch", scratch);
 const mounts = await sbx.volumes.list();
-await sbx.volumes.detach("/scratch");                  // commits first
+await sbx.volumes.detach("/scratch");                  // block volumes: commits first
 ```
 ```python
 mount = sbx.volumes.attach("/scratch", client.volumes.open("scratch"))
 mounts = sbx.volumes.list()
-sbx.volumes.detach("/scratch")                         # commits first
+sbx.volumes.detach("/scratch")                         # block volumes: commits first
 ```
 ```curl
 curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/_" \
@@ -254,9 +297,11 @@ curl "$PT_API_URL/v1/sandboxes/$SBX/volumes" -H "Authorization: Bearer $PT_TOKEN
 curl -X DELETE "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-Detach commits first. Pass `commit: false` to discard uncommitted changes. It fails with `volume_busy` while files are open on the mount.
+For `block` volumes, detach commits first. Pass `commit: false` to discard uncommitted changes. A `sharedfs` volume has no commit step. It fails with `volume_busy` while files are open on the mount.
 
 ## Commit and pull
+
+For `block` volumes only. A `sharedfs` volume shares writes live and has no commits or pulls.
 
 Each mount is a private working copy. Your writes stay inside that sandbox until they are **committed**. Other sandboxes' commits reach a mount of a `drive` volume (the default) on their own, and a mount of a `git` volume when you **pull**.
 
@@ -327,28 +372,14 @@ Every mount read also carries `durability`, the level that mount runs at:
 - `commit`: a write survives the loss of its host once a commit holds it, not when `fsync` returns.
 - `peer`: an acknowledged `fsync` is already off the host.
 
-A volume's own `durability` is a setting that asks for `peer`:
-
-- `async` (the default): a host loss loses at most the last 60 seconds of writes.
-- `fsync`: an acknowledged `fsync` survives losing the host. Each `fsync` waits for a copy off the host first, so it is slower: about 40 ms per fsync while it goes to object storage. Use it for databases and ledgers, not for package installs.
-
-`fsync` applies only to the volume's single writer: a sandbox's root disk, or an exclusive mount (`"exclusive": true` at create), on a host that supports it. Any other mount of the volume runs `commit`, because its commits are merged with other writers' and its flushes cannot be replayed onto the volume after a host loss. Such a mount reports `durability: "commit"` and a `durability_fallback_reason`:
-
-| Reason | Meaning |
-|---|---|
-| `shared_mount` | An ordinary mount, private or node-shared: one of possibly many writers. |
-| `sub_path` | A folder mount. |
-| `read_only` | The mount writes nothing. |
-| `host_too_old` | The sandbox's host does not support it yet. |
-| `no_host` | The mount has no host now. |
-| `restart_pending` | The mount was opened before the volume asked for `fsync`; its next start runs `peer`. |
+A volume's `durability` asks for `peer` with `fsync`, or uses `async` by default. `async` can lose the last 60 seconds of writes on host loss. `fsync` makes acknowledged writes survive host loss, but only for supported single-writer root disks or exclusive mounts. Other mounts report `commit` and a `durability_fallback_reason`, such as `shared_mount`, `sub_path`, `read_only`, `host_too_old`, `no_host`, or `restart_pending`. Use it for databases and ledgers rather than package installs.
 
 ```bash
 curl -X PATCH "$PT_API_URL/v1/volumes/$VOL" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"durability":"fsync"}'
 ```
 
-The change applies from each mount's next start. Until then a running mount keeps the level it was opened with, and its `durability` says so: after a switch to `fsync` an exclusive mount reads `commit` with `restart_pending` until it restarts. The answer, and `GET /v1/volumes/{v}`, also carry `durability_effective`, what the live writable mounts run now: `fsync` when every one runs `peer`, `async` when any runs `commit` (with that mount's `durability_fallback_reason`), and `null` with `not_mounted` while nothing writes to an `fsync` volume. A setting of `fsync` on a volume you only mount as an ordinary mount reads back as `durability_effective: "async"`, `durability_fallback_reason: "shared_mount"`.
+The change applies at each mount's next start. Inspect `durability`, `durability_effective`, and `durability_fallback_reason` before relying on `fsync` durability.
 
 ### When two sandboxes change the same files
 
@@ -364,7 +395,7 @@ Every replaced version stays in history, so an overwritten file can be read back
 
 ## Work with files without a sandbox
 
-`vol.files` reads and writes a volume directly. Each write, copy, move, or remove is one commit. Running mounts of a `drive` volume see it within seconds, and mounts of a `git` volume after their next pull.
+`vol.files` reads and writes a volume directly. For `block` volumes, each write, copy, move, or remove is one commit. `sharedfs` has no commits; copy and upload return `sharedfs_unsupported`. The versioned examples below use `block`. Running mounts of a `drive` volume see it within seconds, and mounts of a `git` volume after their next pull.
 
 ```ts
 await vol.files.write("/config.json", JSON.stringify({ debug: true }));
@@ -408,6 +439,8 @@ curl -X DELETE "$PT_API_URL/v1/volumes/data/files?path=/archive&recursive=true" 
 
 ### Upload a directory
 
+For `block` volumes only.
+
 `upload` sends many files and directories in one call. Data the volume already holds is not sent again, so re-uploading a tree after small changes is fast.
 
 ```ts
@@ -434,6 +467,8 @@ Without `overwrite`, an upload that would replace an existing file fails with `p
 `pt vol cp` copies in every direction: a `NAME:/path` operand is a volume, anything else is local, and `-` is stdin or stdout. It creates the destination volume when it does not exist, and `-r` copies directories.
 
 ## Browse history, tag, restore, and fork
+
+For `block` volumes only.
 
 Every commit is a version of the whole volume. List them newest first, pin one with a tag, make an old one current again, or start a new volume from it.
 
@@ -467,7 +502,7 @@ curl -X POST "$PT_API_URL/v1/volumes/data/fork" -H "Authorization: Bearer $PT_TO
 
 - **`restore`** adds a new commit whose contents match the one you name. The replaced version stays in history. Running mounts of a `drive` volume see it within seconds, and mounts of a `git` volume after their next pull.
 - **`fork`** creates a new, independent volume from any commit. It is instant, whatever the volume's size. A fork keeps its source's size (at least the size a new volume gets) and grows on demand like any volume; its filesystem takes any extra space the next time it is mounted writable.
-- A **`fork` at `head`** of a sandbox's root disk (or work volume) right after the sandbox stopped waits up to 15 seconds for the stop's last save to land, so the copy has every write. While those writes are still being saved it answers `409 root_volume_flushing` (or `root_volume_busy` while the stop is still closing the disk) with `retry_after`; a fork at a named commit or tag never waits.
+- A fork at `head` after stopping a sandbox waits up to 15 seconds for its last save; retry `root_volume_flushing` or `root_volume_busy` using `retry_after`.
 - **`tag`** points a name at a commit (head by default) and moves an existing tag. `untag` removes one. A tagged commit is kept until you remove the tag.
 
 History keeps the newest 50 commits and the last 7 days of commits, thinned to one per 10 minutes once they are older than an hour. Tag any version you want to keep longer.
@@ -539,7 +574,7 @@ curl "$PT_API_URL/v1/volumes/data/health" -H "Authorization: Bearer $PT_TOKEN"
 | `merge_queue_stalled` | stuck | Commits wait to merge and nothing is merging them. |
 | `mount_stuck_pending` / `mount_stuck_pulling` / `mount_stuck_unmounting` | stuck | A mount, pull, or detach has not finished. |
 | `mount_unflushed` / `merge_job_parked` | degraded | Committed changes are not on the head yet. |
-| `ext4_files_api_refused` | degraded | A sandbox turned on an ext4 feature the host cannot handle (`inline_data`, `encrypt` or `casefold`, with `tune2fs` or `mke2fs`). Its blocks are still saved, but drive merges and files-API writes answer `ext4_feature_unsupported`; with `inline_data`, small files from that sandbox are not shared and other sandboxes may keep an older copy; with `encrypt` or `casefold`, names and case-only renames inside such folders are not handled and files there can be wrong or missing on other sandboxes. Copy the data to a new volume (or turn `casefold` off with `tune2fs -O ^casefold` once no folder uses it). |
+| `ext4_files_api_refused` | degraded | An unsupported ext4 feature prevents file-API operations or merges. Copy data from inside the sandbox to a new volume; see [volume errors](#errors). |
 | `mount_stale` | notice | A writable mount is behind the head. Pull it. |
 | `ext4_fast_commit_on` | notice | A sandbox turned on ext4 `fast_commit`. Turn it off: unmount the filesystem in the sandbox and run `tune2fs -O ^fast_commit` on it. |
 
@@ -551,10 +586,10 @@ The **Volumes** tab lists your volumes with their size, live mounts, and last co
 
 - browse its files, download them, and upload files or whole folders,
 - create folders, rename, move, and delete files,
-- read the commit history, browse files as of any commit, and tag, restore, or fork from it,
+- for `block` volumes, read history, browse earlier commits, and tag, restore, or fork,
 - see which sandboxes mount it, mount it to a sandbox, or unmount it.
 
-The sandbox create form has a **Volumes** section for mounting at create.
+Mount at create in the sandbox form’s **Volumes** section.
 
 ## Pick the right workload
 
@@ -565,10 +600,11 @@ Volumes fit data that should outlive a sandbox and be shared by several:
 - model weights, datasets, and other large read-mostly files (mount them read-only),
 - build caches, checkpoints, and outputs you want to keep or roll back.
 
-They are not a live shared folder:
+Choose sharing semantics before assigning writers:
 
-- Two running sandboxes do not see each other's writes until one commits and, for a `git` volume, the other pulls.
-- There are no locks across sandboxes. Coordinate writers yourself, or give each writer its own files or `subdir`.
+- `sharedfs` is a live shared folder: running mounts see changes within moments, without commits.
+- `block` mounts share changes after a commit and, for `git` sync mode, a pull. Concurrent commits merge file by file, not within a file.
+- Give independent writers their own files or `subdir` when they should not overwrite each other.
 
 ## Limits
 
@@ -581,7 +617,7 @@ They are not a live shared folder:
 | Private volume mounts per sandbox (each is a disk in the VM; shared volumes and share `node` mounts do not count) | 8 | 8 | 8 |
 | Volume mounts per sandbox, any share | 64 | 64 | 64 |
 
-On `t1` and up you never pick a volume's size. A new volume starts at 100 GiB and grows automatically up to your plan's ceiling, 1 TiB (`max_bytes_per_volume` in `client.volumes.limits()`), through 250 GiB and 500 GiB. It grows when a sandbox mounts it writable and its filesystem is at least half full (in bytes or in files); the sandbox then sees the bigger disk at once. A running mount keeps the size it opened with: one session can fill what was free when it mounted, and the next writable mount gets the next size. A volume grows only while no other sandbox has it mounted writable, so a volume that is always in use grows at the first writable mount after its writers have stopped. Growing stores no extra data, and a volume never shrinks. A volume's current size is `size_limit_bytes` in `client.volumes.get()`.
+On `t1` and up, a new volume starts at 100 GiB and grows through 250 GiB and 500 GiB to 1 TiB. Growth happens at a writable mount when the filesystem is at least half full and no other sandbox mounts it writable. Running mounts keep their opening size. Volumes never shrink. Read `size_limit_bytes` and `client.volumes.limits()` for current sizes and ceilings.
 
 | Other limits | Value |
 |---|---|
@@ -591,11 +627,11 @@ On `t1` and up you never pick a volume's size. A new volume starts at 100 GiB an
 | Stored data per volume, counting history and tags | 4 times its size |
 | Uploads in progress per organization | 4 |
 
-A volume that is full behaves like a full disk inside the sandbox. Commits that arrive faster than the per-minute rate wait for their turn rather than fail. Read your organization's current limits and usage with `client.volumes.limits()` or `pt vol limits`. `node_share` in that answer says whether a mount with share `node` runs node-shared for your organization now; when it is false such a mount runs private and counts toward the private limit. `share_fallback` on the mount decides what a `node` mount does when it cannot be node-shared: `private` mounts a private copy and `share_fallback_reason` says why, `refuse` fails with `share_unavailable` and mounts nothing. Without it, a volume that is node-shared somewhere now refuses, and any other volume falls back to private. While node share is switched off or draining, a mount without `share_fallback` always falls back to private. A sandbox create never fails because a `node` mount fell back to private: one past the private limit is created parked (state `parked`, `error` says why) and mounts at a later start that has room.
+A full volume behaves like a full disk. Commits over the per-minute rate wait rather than fail. Read current limits with `client.volumes.limits()` or `pt vol limits`. A `node` share may fall back to a private mount; inspect `share_fallback_reason` and private mount usage.
 
 ## Errors
 
-Volume errors carry one of these `code` values. The SDKs raise a matching class (`VolumeBusyError`, `QuotaExceededError`, and so on).
+The SDKs raise matching errors for these codes.
 
 | Code | Status | Meaning | What to do |
 |---|---|---|---|
@@ -611,7 +647,7 @@ Volume errors carry one of these `code` values. The SDKs raise a matching class 
 | `not_a_file` | 409 | You read a directory or a symlink as a file. | Read a regular file. |
 | `not_a_directory` | 409 | A parent in the path, or a `subdir`, is a file. | Fix the path. |
 | `directory_not_empty` | 409 | You removed a non-empty directory without `recursive`. | Pass `recursive: true`. |
-| `ext4_feature_unsupported` | 409 | The volume's filesystem has an ext4 feature a sandbox turned on that the host cannot handle: a read of a file kept inside its inode (`inline_data`) or encrypted (`encrypt`), a files-API write or upload, or a drive merge, on a volume with `inline_data`, `encrypt` or `casefold`. The message names the feature and the path. Commits of the volume are still saved. | Read and write those files inside a sandbox, or copy the data to a new volume. |
+| `ext4_feature_unsupported` | 409 | Unsupported ext4 features block file operations or merges. `inline_data` can leave other mounts stale; `encrypt` or `casefold` can leave files missing or wrong. | Copy data inside the sandbox to a new volume. |
 | `sub_path_too_large` | 422 | A file-API write would take a folder that sandboxes mount past `sub_path_max_bytes` (`path`, `max`, `used`, `requested`). The mount itself is never refused for its folder's size. | Write elsewhere, or remove files from that folder first. |
 | `commit_failed` | 503 | The commit or pull did not finish. Your changes are kept, and a retry is always safe. | Retry. The SDKs already retry a few times. |
 | `template_lacks_volume_support` | 409 | The sandbox's template was built before volumes existed. | Build a new template from any image (see [Mount volumes](#mount-volumes-when-you-create-a-sandbox)) and create the sandbox from it. |
@@ -621,8 +657,6 @@ Volume errors carry one of these `code` values. The SDKs raise a matching class 
 | `payload_too_large` | 413 | A single REST `write` was over 64 MiB. | Use the SDK or `pt vol cp`, which upload large files. |
 | `rate_limited` | 429 | Four uploads are already in progress for your organization. | Wait for one to finish, then retry. |
 | `conflict` | 409 | The running sandbox is placed where it cannot mount this volume. | Stop and start the sandbox, then attach again. |
-
-> **Check out [KDRIVE](https://kdrive.platinum.dev)**, a versioned drive built on volumes. Each drive is one volume, and every upload, rename or delete is a commit, so history, restore and share links pinned to a version come straight from volume versions. Source: [kortix-ai/kdrive](https://github.com/kortix-ai/kdrive).
 
 ## See also
 
