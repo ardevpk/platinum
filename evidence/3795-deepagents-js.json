@@ -1,8 +1,8 @@
 {
   "schema": "platinum.feature-evidence/v1",
   "feature": "deepagents-js",
-  "pr": 3790,
-  "commit": "c6c3b39e66c87078459b4311f92884719c2c16c4",
+  "pr": 3795,
+  "commit": "e823d7d9694e24b912be506764bbd6b49b3f90ae",
   "claim": "Adds 1 opt-in JavaScript Deep Agents sandbox backend with binary file transfers and POSIX file tools.",
   "metrics": [
     {
@@ -58,7 +58,7 @@
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "c6c3b39e66c87078459b4311f92884719c2c16c4",
+      "commit": "e823d7d9694e24b912be506764bbd6b49b3f90ae",
       "detail": "Bun 1.3.14: 1 pass, 9 assertions. Sandbox sbx_01M8F037EJJECQW48N79W9KB3B: output platinumerror, exit 7; binary 4 bytes; missing file_not_found; inherited write/read/ls; connect; cleanup not_found.",
       "source": "cd packages/deepagents && bun test test/live.test.ts",
       "result": "pass"
