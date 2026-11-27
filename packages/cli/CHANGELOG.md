@@ -16,6 +16,12 @@
   and `pt sandbox egress -q` prints nothing.
 - `pt sandbox egress --help` had the two modes swapped. `--mode allow` reaches everything except `--cidrs`;
   `--mode deny` reaches only `--cidrs`. The CLI always sent what you typed; only the help text was wrong.
+- `pt sandbox start|stop|pause|resume --timeout N` gave up after about 60 s, the most the API holds one wait, so a start of
+  an archived sandbox returned still `starting`. They now keep polling until the target state or `--timeout`.
+- `pt vol cp -r ./dataset data:/dataset` into an existing `/dataset` wrote `/dataset/dataset`. A directory upload now lands
+  at the path you give, so a re-upload updates it in place; end the path in `/` to put the directory inside.
+- `pt audit list --status` sent any value, and the API ignores one it does not know, so a typo listed every event. Values
+  other than `ok`, `denied` and `error` are now refused.
 
 ## 0.8.2
 

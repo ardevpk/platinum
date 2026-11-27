@@ -93,7 +93,9 @@ export const nextWaitPoll = (ms: number) => Math.min(WAIT_POLL_MAX_MS, Math.roun
 //
 // As in the SDK's waitState: `paused` is the `stopped` the API reports, and with
 // `failFastSettled` (`pt sandbox wait`) a wait for running on a box settled
-// stopped or archived fails at once — it will not start by itself.
+// stopped or archived fails at once — it will not start by itself. With
+// `lastAtDeadline` (the lifecycle verbs) the deadline answers the last record
+// instead of failing, so the verb can say what state the sandbox is in.
 export const SANDBOX_STATES = [
   'pending', 'provisioning', 'starting', 'running', 'stopping', 'stopped', 'resuming', 'restoring', 'migrating',
   'archiving', 'archived', 'unarchiving', 'failed-provision', 'failed-start', 'lost', 'deleted',
@@ -101,7 +103,7 @@ export const SANDBOX_STATES = [
 export const waitTarget = (s: string) => (s === 'paused' ? 'stopped' : s);
 export async function waitFor(ctx: Ctx, id: string, wanted: string, timeoutMs: number,
   sleep: (ms: number) => Promise<unknown> = (ms) => new Promise((r) => setTimeout(r, ms)),
-  opts: { failFastSettled?: boolean } = {}): Promise<any> {
+  opts: { failFastSettled?: boolean; lastAtDeadline?: boolean } = {}): Promise<any> {
   const state = waitTarget(wanted);
   const deadline = Date.now() + timeoutMs;
   const sp = spinner(`waiting for ${id} → ${state}`);
@@ -114,7 +116,10 @@ export async function waitFor(ctx: Ctx, id: string, wanted: string, timeoutMs: n
       if (opts.failFastSettled && state === 'running' && (sb.state === 'stopped' || sb.state === 'archived')) {
         throw new CliError(`sandbox ${id} is ${sb.state}, not starting`, `start it first: \`pt sandbox start ${id}\``);
       }
-      if (Date.now() > deadline) throw new CliError(`timed out waiting for ${id} → ${state} (last: ${sb.state})`, 'raise --timeout, or check `pt sandbox get`');
+      if (Date.now() > deadline) {
+        if (opts.lastAtDeadline) return sb;
+        throw new CliError(`timed out waiting for ${id} → ${state} (last: ${sb.state})`, 'raise --timeout, or check `pt sandbox get`');
+      }
       sp.update(`waiting for ${id} → ${state}  (now ${sb.state})`);
       await sleep(step);
       step = nextWaitPoll(step);
@@ -921,13 +926,21 @@ function lifecycle(name: string, verb: string, doneVerb = verb) {
       } : {}),
     },
     run: handler(async (ctx, args) => {
+      const waitMs = Number(args.timeout || 120) * 1000;
+      const deadline = Date.now() + waitMs;
       const query = target && !noWait(args)
-        ? { wait_for_state: target, wait_timeout_ms: Math.min(Number(args.timeout || 120) * 1000, 180_000) }
+        ? { wait_for_state: target, wait_timeout_ms: Math.min(waitMs, 180_000) }
         : undefined;
       const r: any = await ctx.client.post(`/v1/sandboxes/${args.id}/${verb}`, {}, query);
       // Say what the sandbox actually is. `✓ stopped` used to print while it was
       // still `stopping` (docs verification on prod, 2026-11-16).
-      const state = r?.state ?? r?.sandbox?.state;
+      let state = r?.state ?? r?.sandbox?.state;
+      // The API holds a wait 60 s at most, so a start of an archived sandbox came
+      // back `starting` at ~66 s whatever --timeout said (docs e2e, 2026-11-27).
+      // Poll out the rest of --timeout, as create does; past it, say the state.
+      if (query && state && state !== target && !isDoomed(state)) {
+        state = (await waitFor(ctx, String(args.id), target, Math.max(0, deadline - Date.now()), undefined, { lastAtDeadline: true })).state;
+      }
       if (target && state === target) note(ctx, paint.green('✓') + ` ${doneVerb} ${args.id}`);
       else if (state) note(ctx, paint.green('✓') + ` ${verb} accepted: ${args.id} is ${stateColor(String(state))}`);
       else note(ctx, paint.green('✓') + ` ${verb} accepted: ${args.id}`);
