@@ -202,6 +202,6 @@ pt key rm key_123
 curl -X DELETE -H "Authorization: Bearer $PT_TOKEN" $PT_API_URL/v1/auth/api-keys/key_123
 ```
 
-Keys belong to the org. Any member can list, create, and revoke them. Each create and revoke is in the [audit log](audit.md) as `apikey.created` or `apikey.revoked`.
+Keys belong to the org. Any member can create keys. A member lists and revokes only the keys they created. Owners and admins see and revoke every key in the org. Each create and revoke is in the [audit log](audit.md) as `apikey.created` or `apikey.revoked`.
 
 Full request and response shapes are in the [API reference](/docs/api).

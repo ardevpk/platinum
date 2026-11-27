@@ -161,8 +161,6 @@ completion = client.chat.completions.create(
 )
 ```
 
-A value the model does not list returns `400`.
-
 ## List models
 
 `GET /v1/inference/models` returns the models your organization can call, in order of preference.
@@ -220,7 +218,8 @@ Errors from a model use the OpenAI shape: `{"error": {"message", "type", "code"}
 | `401` | Missing or invalid API key | Check the key. |
 | `403` | The key lacks the `inference` scope | Use a key with `inference`. |
 | `402` `payment_required` | The organization has never added credits by card | Add credits by card. |
-| `402` `insufficient_credits` | No credits left, or a spend limit is reached | Add credits or raise the limit. |
+| `402` `insufficient_credits` | No credits left | Add credits. |
+| `402` `usage_limit_exceeded` / `user_usage_limit_exceeded` | The organization's or the member's spend limit is reached | Raise the limit. |
 | `429` | The model is busy | Retry with exponential backoff, starting at 1 s. |
 | `503` | The model is temporarily unavailable | Retry with backoff. |
 

@@ -8,6 +8,12 @@ Run your Daytona SDK code on Platinum unchanged. Point the SDK at a Platinum [AP
 
 ## Setup
 
+Install the 0.x Daytona SDK. The 2.x SDK ignores `DAYTONA_API_URL` and sends your key to Daytona.
+
+```bash
+npm install @daytona/sdk@0
+```
+
 Set two environment variables:
 
 ```sh

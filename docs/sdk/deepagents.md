@@ -33,7 +33,7 @@ from deepagents import create_deep_agent
 from platinum.deepagents import PlatinumSandbox
 
 with PlatinumSandbox.create(cpu=2, ram_mb=2048) as backend:
-    agent = create_deep_agent(model=model, backend=backend)
+    agent = create_deep_agent(model="anthropic:claude-sonnet-5-5", backend=backend)
     agent.invoke({"messages": [{"role": "user", "content": "Write hello.py and run it."}]})
 ```
 

@@ -188,7 +188,7 @@ Use this when you have no registry. Write each instruction as a [declarative bui
 | `FROM <image>` | `Template.fromImage(ref)` / `Template.from_image(ref)` |
 | `RUN <cmd>` | `.runCmd(cmd)` / `.run_cmd(cmd)` |
 | `ENV KEY=value` | `.env(key, value)` |
-| `WORKDIR <path>` | `.workdir(path)` |
+| `WORKDIR <path>` | `.workdir(path)`. Later steps run there. Commands in the sandbox still start in `/`. |
 | `USER <user>` | `.user(user)` |
 | `COPY <src> <dst>` | `.copy(src, dst)`, up to 256 KiB per file |
 | `CMD`, `ENTRYPOINT`, or [`setStartCmd()`](https://docs.e2b.dev/template/start-ready-command) | `.entrypoint(cmd)` |

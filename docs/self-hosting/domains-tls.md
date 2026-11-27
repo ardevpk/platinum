@@ -64,7 +64,7 @@ PT_SBX_DOMAIN=<private-ip>.nip.io
 PT_SBX_PUBLIC_PORT=80
 ```
 
-Uncomment the plain-HTTP preview block at the end of the `Caddyfile`, then run `docker compose up -d`.
+Uncomment the plain-HTTP preview block in the `Caddyfile`, then run `docker compose up -d`.
 
 ## Keep the proxy settings
 

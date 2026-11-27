@@ -100,10 +100,10 @@ A private exposure's `url` already includes its token, so open it directly.
 ## Use preview URLs
 
 ```
-https://<port>-<sbxid-short>.sbx.platinum.dev/<path>?t=<hmac>
+https://<port>-<sbxid-short>.<region>.sbx.platinum.dev/<path>?t=<token>
 ```
 
-- `<sbxid-short>` is the lowercase ULID of `sbx_<ULID>`, without the `sbx_` prefix.
+- `<sbxid-short>` is the lowercase ULID of `sbx_<ULID>`, without the `sbx_` prefix. `<region>` is the sandbox's region, such as `eu-west`.
 - A private exposure needs its token as `?t=` or the `x-pt-preview-token` header. The Daytona SDKs' `x-daytona-preview-token` works too.
 - WebSocket upgrades pass through.
 - Your app has 100 s to start a response, and a started response may go 100 s without a byte. Stream a long answer with a keepalive, such as an SSE comment, at least every 100 s.

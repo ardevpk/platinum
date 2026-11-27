@@ -4,7 +4,7 @@ title: Python SDK
 description: The typed Python client for the Platinum API, in sync and async form.
 ---
 
-`platinum-sdk` is the typed Python client for the Platinum API. Use it in server-side Python. The [TypeScript SDK](typescript.md) has the same surface.
+`platinum-sdk` is the typed Python client for the Platinum API. Use it in server-side Python. The [TypeScript SDK](typescript.md) has the same surface, except browser saved profiles.
 
 ## Install
 
@@ -122,12 +122,12 @@ sbx.run_code("print(sum(range(10)))")  # lang defaults to the sandbox language
 Use `sbx.process` for a server, build, watcher, or REPL that keeps running after the call returns.
 
 ```python
-p = sbx.process.start(["npm", "run", "dev"], cwd="/app")
+p = sbx.process.start(["python3", "-u", "-m", "http.server", "8080"], cwd="/tmp")
 
 for ev in p.stream():
     if ev.type in ("stdout", "stderr"):
         print(ev.data, end="")
-    if ev.type == "stdout" and "ready" in ev.data.lower():
+    if ev.type == "stdout" and "serving" in ev.data.lower():
         break                                    # the server is up
 
 p.signal("SIGTERM")
@@ -244,8 +244,11 @@ print(r["commit_id"], r["overwritten"])
 `client.browsers` manages headless Chromium browsers with persistent profiles. `create` and `resume` wait until CDP is ready, up to 260 seconds. See [browsers](../browsers.md).
 
 ```python
+from playwright.sync_api import sync_playwright
+
 browser = client.browsers.create(name="checkout-bot", idempotency_key="checkout-bot-1")
-pw = p.chromium.connect_over_cdp(browser["cdp_url"])
+with sync_playwright() as p:
+    pw = p.chromium.connect_over_cdp(browser["cdp_url"])
 ```
 
 | `client.browsers` | |
@@ -288,7 +291,7 @@ Start from `from_image()`, or a shortcut for Python, Node, Bun, Ubuntu, Debian, 
 
 | `client.secrets` | |
 |---|---|
-| `create(name, value, *, allow, headers?, description?, on_echo?, mode?)` | Store a credential. Returns metadata. `mode` is `"header"` (default, needs `headers`) or `"placeholder"` |
+| `create(name, value, *, allow, headers, description=None, on_echo=None)` | Store a credential. Returns metadata. For [placeholder mode](../secrets.md#use-placeholder-mode), send `"mode": "placeholder"` with `client.request("POST", "/v1/secrets", json=…)` |
 | `list(limit?, cursor?)` | `{items, total, cursor}` |
 | `get(id)` | Metadata and the secret's live bindings |
 | `update(id, description?, allow?, headers?, on_echo?)` | Edit metadata or routing |
@@ -299,7 +302,7 @@ Start from `from_image()`, or a shortcut for Python, Node, Bun, Ubuntu, Debian, 
 
 | On a sandbox | |
 |---|---|
-| `sandboxes.create(…, secrets=[...])` | Attach up to 16 at create. Entries are `"name"` or `{"secret": …, "alias": …, "header": …}` |
+| `sandboxes.create(…, secrets=[...])` | Attach up to 16 at create. Entries are `"name"` or `{"secret": …, "alias": …, "header": …}`. `alias` names a placeholder-mode secret's variable |
 | `sbx.secrets.list()` | What the sandbox carries, and whether each is `armed`, `arming`, or `unavailable` |
 | `sbx.secrets.set([...])` | Replace the attached set. Sending the same set again does nothing |
 | `sbx.secrets.detach(alias)` | Drop one by its alias |
@@ -309,7 +312,7 @@ Start from `from_image()`, or a shortcut for Python, Node, Bun, Ubuntu, Debian, 
 | Method | |
 |---|---|
 | `client.webhooks` | `create` / `list` / `update` / `delete` / `test` / `deliveries` / `retry_delivery`. See [webhooks](../webhooks.md) |
-| `client.templates` | `build` / `list` / `get` / `delete`. See [templates](../templates.md) |
+| `client.templates` | `list` / `get` / `delete`. The async client adds `build`. See [templates](../templates.md) |
 | `client.regions.list()` | Regions your organization can use |
 | `client.me()` | Identity and role of the current API key |
 | `client.health.check()` | API health, `{status, ts}` |

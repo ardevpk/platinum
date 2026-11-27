@@ -35,7 +35,7 @@ With no email provider and no Google sign-in, confirm the address from the contr
 ADMIN_TOKEN=$(grep '^ADMIN_TOKEN=' .env | cut -d= -f2)
 read -rsp 'Console password: ' PW; echo
 jq -n --arg email you@example.com --arg password "$PW" '{$email, $password}' |
-  curl -fsS -X POST https://api.example.com/internal/admin/admin-emails/confirm \
+  curl -sS -X POST https://api.example.com/internal/admin/admin-emails/confirm \
     -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' -d @-
 unset PW
 ```

@@ -4,7 +4,7 @@ icon: Bot
 description: Run a Mastra agent's workspace tools, commands, and files in a Platinum sandbox with the @platinum-dev/mastra provider.
 ---
 
-Give a Mastra agent a Platinum sandbox as its workspace sandbox. The workspace tools (`execute_command`, the background process tools, `read_file`, `write_file`, `list_files`, and the rest) run in a microVM. The model and the agent loop stay in your process.
+Give a Mastra agent a Platinum sandbox as its workspace sandbox. The workspace tools (`mastra_workspace_execute_command`, the background process tools, `mastra_workspace_read_file`, `mastra_workspace_write_file`, `mastra_workspace_list_files`, and the rest) run in a microVM. The model and the agent loop stay in your process.
 
 ![A Mastra agent and its Workspace run in your process with your model. The workspace tools call PlatinumSandbox, which runs commands, background processes and file operations in a Platinum microVM over the Platinum API. start() creates the microVM, stop() keeps it and destroy() deletes it.](/docs-media/mastra/flow.svg)
 

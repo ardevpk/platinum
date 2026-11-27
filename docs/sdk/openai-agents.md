@@ -60,7 +60,7 @@ session = await client.resume(client.deserialize_session_state(payload))
 await session.start()   # the same sandbox, started again
 ```
 
-If the sandbox no longer exists, resume replaces it and restores the workspace from the session's snapshot. See [Stop and start](../sandboxes.md#stop-and-start).
+If the sandbox no longer exists, resume replaces it. The new sandbox gets the workspace back only when you passed a `snapshot` to `client.create`, such as `LocalSnapshotSpec(base_path=...)` from `agents.sandbox`. Without one, it starts empty. See [Stop and start](../sandboxes.md#stop-and-start).
 
 ## Options
 

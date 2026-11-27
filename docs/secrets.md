@@ -75,13 +75,18 @@ Org owners and admins manage secrets. Other members can read metadata only.
 Attach at create when you can. The route the secret needs is then in place before the sandbox boots.
 
 ```ts
-const sbx = await client.sandboxes.create({ template: "pt-base", secrets: ["search-api"] });
-await sbx.sh("curl -sS https://api.example.com/v1/search?q=platinum");   // the proxy adds the header
+const sbx = await client.sandboxes.create(
+  { template: "pt-base", secrets: ["search-api"] },
+  { waitForRunning: true },
+);
+// pt-base has Python but no curl. The proxy adds the header.
+await sbx.sh(`python3 -c "import urllib.request as u; print(u.urlopen('https://api.example.com/v1/search?q=platinum').read())"`);
 ```
 
 ```python
-sbx = client.sandboxes.create(template="pt-base", secrets=["search-api"])
-sbx.sh("curl -sS https://api.example.com/v1/search?q=platinum")   # the proxy adds the header
+sbx = client.sandboxes.create(template="pt-base", secrets=["search-api"], wait_for_running=True)
+# pt-base has Python but no curl. The proxy adds the header.
+sbx.sh("""python3 -c "import urllib.request as u; print(u.urlopen('https://api.example.com/v1/search?q=platinum').read())" """)
 ```
 
 ```bash
@@ -111,31 +116,39 @@ The platform sets `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `SSL_CERT_FILE`, 
 
 Use placeholder mode for code that reads its key from an environment variable and that you do not want to change.
 
+The typed `secrets.create` and `pt secret create` do not take `mode` yet, so send the create request directly. The binding's `alias` names the variable.
+
 ```ts
-const secret = await client.secrets.create({
+const secret = await client.request("POST", "/v1/secrets", {
   name: "openai",
   value: process.env.OPENAI_API_KEY!,        // the bare key, without "Bearer "
   allow: ["api.openai.com"],
   mode: "placeholder",
 });
-const sbx = await client.sandboxes.create({
-  template: "pt-base",
-  secrets: [{ secret: "openai", env: "OPENAI_API_KEY" }],
-});
-// Any client that reads the variable works unchanged; curl is the shortest.
-await sbx.sh('curl -sS https://api.openai.com/v1/models -H "Authorization: Bearer $OPENAI_API_KEY"');
+const sbx = await client.sandboxes.create(
+  { template: "pt-base", secrets: [{ secret: "openai", alias: "OPENAI_API_KEY" }] },
+  { waitForRunning: true },
+);
+// Any client that reads the variable works unchanged.
+await sbx.sh(`python3 -c "import os, urllib.request as u; print(u.urlopen(u.Request('https://api.openai.com/v1/models', headers={'Authorization': 'Bearer ' + os.environ['OPENAI_API_KEY']})).status)"`);
 ```
 
 ```python
-client.secrets.create("openai", os.environ["OPENAI_API_KEY"],
-                      allow=["api.openai.com"], mode="placeholder")
-sbx = client.sandboxes.create(template="pt-base",
-                              secrets=[{"secret": "openai", "env": "OPENAI_API_KEY"}])
+client.request("POST", "/v1/secrets", json={
+    "name": "openai",
+    "value": os.environ["OPENAI_API_KEY"],   # the bare key, without "Bearer "
+    "allow": ["api.openai.com"],
+    "mode": "placeholder",
+})
+sbx = client.sandboxes.create(template="pt-base", wait_for_running=True,
+                              secrets=[{"secret": "openai", "alias": "OPENAI_API_KEY"}])
 ```
 
 ```bash
-printf '%s' "$OPENAI_API_KEY" | pt secret create openai --allow api.openai.com --mode placeholder
-pt sandbox create -t pt-base --secret openai=OPENAI_API_KEY
+jq -n '{name: "openai", value: env.OPENAI_API_KEY, allow: ["api.openai.com"], mode: "placeholder"}' \
+  | pt api POST /v1/secrets -d -
+SBX=$(pt sandbox create -t pt-base -q)
+pt secret bind openai --sandbox $SBX --env-name OPENAI_API_KEY
 ```
 
 Inside the sandbox, `echo $OPENAI_API_KEY` prints `pt_secret_` and 26 characters. Store the bare credential. A value that starts with `Bearer `, `Basic `, `token `, or `Bot ` is refused with `400 value_has_scheme`.
@@ -144,7 +157,7 @@ Inside the sandbox, `echo $OPENAI_API_KEY` prints `pt_secret_` and 26 characters
 - The placeholder can sit anywhere in a header value, including inside `Authorization: Basic`. So `git clone https://x-access-token:$GITHUB_TOKEN@github.com/org/repo.git` works.
 - The proxy never replaces a placeholder in a URL, a query string, or a body.
 - A placeholder resolves only for the sandbox it was issued to, so it is safe in logs and snapshots.
-- The variable name defaults to the secret's name in upper snake case: `openai-key` becomes `OPENAI_KEY`. Set it with `env` (or `alias`).
+- The variable name defaults to the secret's name in upper snake case: `openai-key` becomes `OPENAI_KEY`. Set it with `alias` (REST also takes `env`).
 - Attached later, the variable reaches only new processes and terminals.
 - A fork does not inherit bindings. Attach the secret to the fork, then restart any process that holds the parent's placeholder.
 

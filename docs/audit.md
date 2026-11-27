@@ -53,7 +53,7 @@ curl -s "$PT_API_URL/v1/audit?action=sandbox.&status=denied&limit=100" \
 | `actorUserId` / `actorEmail` / `actorName` | The actor (`null` for non-user actors) |
 | `actorType` | `user` \| `api_key` \| `admin_token` \| `system` |
 | `status` | `ok` \| `denied` \| `error` |
-| `source` | `web` \| `sdk` \| `cli` (`null` when unknown) |
+| `source` | `web` \| `sdk` \| `cli` \| `mcp` (`null` when unknown) |
 | `apiKeyId` | The API key that authenticated the request, if any |
 | `ip` | Client IP |
 | `metadata` | Action-specific detail (JSON) |
@@ -70,14 +70,17 @@ The log records code execution as an event. It does not record file operations o
 | `auth.*` | `sign_up`, `sign_in`, `sign_in_failed`, `sign_out`, `password_changed`, `session_revoked`, `admin_token_used` |
 | `org.*` | `create`, `delete`, `member_invited`, `invite_accepted`, `invite_revoked`, `member_removed`, `member_role_updated` |
 | `apikey.*` | `created`, `revoked` |
-| `sandbox.*` | `create`, `exec`, `run_code`, `rename`, `stop`, `start`, `pause`, `resume`, `snapshot`, `restore`, `clone`, `fork`, `archive`, `backup`, `restore_from_backup`, `resize`, `expose`, `unexpose`, `revoke_token`, `egress_policy`, `delete` |
+| `sandbox.*` | `create`, `exec`, `run_code`, `rename`, `stop`, `start`, `pause`, `resume`, `snapshot`, `restore`, `clone`, `fork`, `archive`, `backup`, `restore_from_backup`, `resize`, `expose`, `unexpose`, `revoke_token`, `egress_policy`, `network`, `delete` |
 | `snapshot.*` | `delete` |
 | `volume.*` | `create`, `open`, `rename`, `delete`, `tag`, `untag`, `restore`, `fork`, `file.write`, `file.copy`, `file.move`, `file.remove`, `upload.plan`, `upload.commit` |
 | `sandbox.volume.*` | `attach`, `detach`, `commit`, `pull` |
+| `template.*` | `build`, `build_cancelled`, `patch`, `update`, `delete` |
+| `secret.*` | `create`, `update`, `rotate`, `delete`, `bind`, `unbind` |
+| `webhook.*` | `created`, `updated`, `deleted`, `tested`, `delivery_retried` |
 | `user.*` | `account_deleted` |
 | `billing.*` | `credits_exhausted_stop`: the platform stopped a sandbox at a zero balance |
 | `admin.*` | Platform staff actions on your org, tagged `metadata.impersonated_by` when staff act as a member |
-| `unaudited_mutation` | Any other mutating call (for example, template or webhook changes), with its method, path, and status |
+| `unaudited_mutation` | Any other mutating call, with its method, path, and status |
 
 ## Retention
 

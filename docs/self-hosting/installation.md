@@ -142,7 +142,7 @@ With no domain, pass an `http://` address. Caddy then serves plain HTTP. Use thi
 
 ## Build from source
 
-Build the images yourself to run unreleased changes. The build needs about 4 GB of free RAM and 15 GB of free disk.
+Build the images yourself to run unreleased changes.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/kortix-ai/platinum/main/infra/compose/install.sh \

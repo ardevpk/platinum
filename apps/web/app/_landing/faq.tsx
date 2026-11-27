@@ -39,8 +39,8 @@ export const FAQ_ITEMS: { q: string; a: string; links?: { href: string; label: s
   },
   {
     q: 'Can a sandbox grow while it runs?',
-    a: 'Yes. Disk grows in place, and the guest sees it within a second. CPU and memory change in place on hosts that support it, up to the maximum the sandbox booted with. Processes keep running, and billing follows the new size from that moment.',
-    links: [{ href: '/docs/sandboxes#live-cpu-and-memory-resize', label: 'Resize docs →' }],
+    a: 'Disk does: it grows in place while the sandbox runs. To change CPU or memory, stop the sandbox, resize it, and start it again. Billing follows the new size.',
+    links: [{ href: '/docs/sandboxes#resize', label: 'Resize docs →' }],
   },
   {
     q: 'Can an agent use an API key it cannot read?',

@@ -47,7 +47,7 @@ export const CHANGES: Change[] = [
   {
     date: '2026-11-20', kind: 'New', area: 'Agents', title: 'Browser tools in the MCP server.',
     body: 'An agent can create a browser, open and read pages, click, type and take screenshots without CDP or Playwright code. The server never puts the CDP URL in a tool result.',
-    prs: [3578], link: { href: '/docs/browsers#drive-a-browser-from-an-ai-agent', label: 'Drive a browser from an agent' },
+    prs: [3578], link: { href: '/docs/agents#drive-a-browser', label: 'Drive a browser from an agent' },
   },
   {
     date: '2026-11-20', kind: 'New', area: 'Python SDK', title: 'Agent framework integrations in platinum-sdk 0.8.0.',

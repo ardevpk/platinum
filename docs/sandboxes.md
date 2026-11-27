@@ -197,7 +197,7 @@ pt sandbox events sbx_01K… --limit 50
 curl "$PT_API_URL/v1/sandboxes/$SBX/events?limit=50" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-Each event is `{ id, time, type, severity, message, detail }`. `type` is a stable name: `start_failed`, `start_retried`, `memory_not_restored`, `disk_pressure`, or `disk_resized`. `severity` is `info`, `warn`, or `error`. `detail` holds numbers for some types, such as `used_pct`. `limit` defaults to 50 (max 200). `next_cursor` pages back and is `null` at the end. Events are kept about a week.
+Each event is `{ id, time, type, severity, message, detail }`. `type` is a stable name, such as `start_failed`, `start_retried`, `memory_not_restored`, `disk_pressure`, or `disk_resized`. `severity` is `info`, `warn`, or `error`. `detail` holds numbers for some types, such as `used_pct`. `limit` defaults to 50 (max 200). `next_cursor` pages back and is `null` at the end. Events are kept about a week.
 
 ## Rename
 
@@ -322,46 +322,33 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" -H
 
 ## Resize
 
+Stop the sandbox, then resize it:
+
 ```ts
+await sbx.stop({ waitForStopped: true });
 await sbx.resize({ cpu: 4, ram_mb: 8192, disk_gb: 8 });
 ```
 
 ```python
+sbx.stop(wait_for_stopped=True)
 sbx.resize(cpu=4, ram_mb=8192, disk_gb=8)
 ```
 
 ```bash
+pt sandbox stop sbx_01K…
 pt sandbox resize sbx_01K… --cpu 4 --ram 8192 --disk 8
 ```
 
 ```curl
+curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/stop?wait_for_state=stopped" -H "Authorization: Bearer $PT_TOKEN"
 curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/resize" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"cpu":4,"ram_mb":8192,"disk_gb":8}'
 ```
 
-- `disk_gb` only grows. A running sandbox grows it in place within a second.
-- A running sandbox changes `cpu` and `ram_mb` live. Send `disk_gb` in a separate request.
-- A stopped sandbox resizes by cold-booting. The disk survives, memory does not.
-- A `202` with `applies_at: "pending"` is still in progress. Read the sandbox for its size.
-
-### Live CPU and memory resize
-
-A running sandbox resizes live, with its processes running, within the headroom it booted with:
-
-```curl
-curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/resize" -H "Authorization: Bearer $PT_TOKEN" \
-  -H "Content-Type: application/json" -d '{"cpu":4,"ram_mb":8192}'
-# {"id":"sbx_01K…","state":"running","cpu":4,"ram_mb":8192,"disk_gb":20,"applies_at":"now",
-#  "requested":{"cpu":4,"ram_mb":8192},"partial":false,
-#  "live":{"max_cpu":16,"max_ram_mb":16384,"guest_cpus_online":4,"guest_mem_total_mb":7962}}
-```
-
-- New vCPUs and memory are online when the call returns.
-- Memory shrinks back to the boot size at most, as far as the guest can free it. When it frees less, the answer has `"partial": true` and the `ram_mb` it kept.
-- Billing follows the size the sandbox has, from the moment of the resize.
+- A stopped sandbox resizes by cold-booting at the new size, so it is running again afterwards. The disk survives, memory does not.
+- `disk_gb` only grows. A running sandbox grows it in place within a second: send only `disk_gb`.
+- A running sandbox cannot change `cpu` or `ram_mb`. `/resize` answers `409 sandbox_not_resizable`.
 - Your plan's per-sandbox limits and your organization's quota apply.
-
-Past the headroom, or on a sandbox or image older than live resize, `/resize` answers `409 sandbox_not_resizable` with the reason and a `hint`. Stop it, then resize. The cold boot gives it new headroom.
 
 ## Archive
 

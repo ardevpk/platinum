@@ -52,7 +52,7 @@ Subscribe with exact event names or `["*"]`. A pattern such as `"sandbox.*"` ret
 | `sandbox.created` | `POST /v1/sandboxes` succeeds | `sandbox_id, host_id, template, cpu, ram_mb, disk_gb, via` (`"restore"` \| `"cold-boot"`) |
 | `sandbox.state_updated` | A sandbox changes lifecycle state | `sandbox_id, state, internal_ip`. A stop adds `memory_saved` (`true` \| `false` \| `null`, see [What a stop saved](sandboxes.md#what-a-stop-saved)) |
 | `sandbox.deleted` | A sandbox is deleted | `sandbox_id, host_id` |
-| `template.state_updated` | An async template build finishes | `template_id, state` (`ready` \| `failed`), `image` |
+| `template.state_updated` | An async template build finishes | `template_id, state` (`ready` \| `failed`), `image`. A build the platform gives up on sends `failed` with `reason` instead of `image` |
 | `snapshot.created` | A snapshot finishes, from `POST /v1/sandboxes/:id/snapshot` or a fork. Once per snapshot | `snapshot_id, sandbox_id, size_bytes, via` (`"api"` \| `"fork"`) |
 | `snapshot.removed` | A snapshot is deleted, on its own or with its sandbox. Once per snapshot | `snapshot_id, sandbox_id, reason` (`"deleted"` \| `"sandbox_deleted"`) |
 | `org.usage_alert` | Org spend crosses a configured alert threshold | `spend_micros, alert_micros` |

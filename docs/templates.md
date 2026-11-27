@@ -61,7 +61,7 @@ curl -X POST "$PT_API_URL/v1/templates/tpl_01K…/prepare" \
   -d '{"region":"us-east"}'
 ```
 
-`200` with `"state": "ready"` means the region has it. `202` means the copy is in progress: repeat the request after `retry_after_ms`. `503 template_prepare_unavailable` means that region cannot prepare it.
+`200` with `"state": "ready"` means the region has it. `202` means the copy is in progress: repeat the request after `retry_after_ms`. `503 template_prepare_unavailable` means that region cannot prepare it. `403 region_not_enabled` means your organization cannot use that region.
 
 A region where your organization created a sandbox in the last 7 days copies new templates on its own. Prepare confirms the copy finished. It starts no VM and uses no sandbox quota.
 

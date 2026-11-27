@@ -72,7 +72,7 @@ If that socket is on the control plane's own filesystem, the control plane dials
 | `:18048` layer | What it checks |
 |---|---|
 | nftables | Only the control plane's address may connect. |
-| TLS | The host's self-signed certificate, pinned in the control plane's bundle `PT_VSOCK_PROXY_CA` (default `/etc/platinum/vsock-ca.pem`). |
+| TLS | The host's self-signed certificate, pinned in the control plane's bundle `PT_VSOCK_PROXY_CA` (`/var/lib/platinum/host-certs.pem` in the server image, on the `cpstate` volume). |
 | Client certificate | Required only when `PT_VSOCK_RPC_CLIENT_CA` is set on the host. |
 | Bearer token | `PT_VSOCK_RPC_TOKEN` on the host must match `PT_VSOCK_PROXY_TOKEN` on the control plane. |
 

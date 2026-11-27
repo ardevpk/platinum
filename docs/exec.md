@@ -78,7 +78,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/run-code" \
 
 The response is flat: `{ stdout, stderr, exit_code, duration_ms, lang }`. Output is text only. Write plots, images, and other files to disk, then fetch them with the [filesystem API](filesystem.md).
 
-The interpreter must be installed in the sandbox. A missing one exits `127` with the reason in `stderr` and `error`, but the call succeeds, so check `exit_code`.
+The interpreter must be installed in the sandbox. `pt-base` has Python, but not Node. A missing one exits `127` with the reason in `stderr`, but the call succeeds, so check `exit_code`.
 
 ## Limits
 

@@ -26,10 +26,10 @@ SBX=$(pt sandbox create -t pt-base --name codex-task --secret openai --env CODEX
 
 ## Install Codex
 
-`pt-base` is Debian 13 with Python and no Node. The install takes a minute or two, and `pt sandbox exec` waits about 85 seconds at most. Run it as a [managed process](processes.md):
+`pt-base` is Debian 13 with Python and no Node. The install takes a few minutes, and `pt sandbox exec` waits about 85 seconds at most. Run it as a [managed process](processes.md):
 
 ```bash
-pt api POST /v1/sandboxes/$SBX/processes -d '{"cmd": "sh -c \"apt-get update && apt-get install -y curl git nodejs npm && npm install -g @openai/codex > /root/install.log 2>&1\""}'
+pt api POST /v1/sandboxes/$SBX/processes -d '{"cmd": "sh -c \"apt-get update && apt-get install -y --no-install-recommends curl git nodejs npm && npm install -g @openai/codex > /root/install.log 2>&1\""}'
 ```
 
 ## Use HTTPS, not WebSocket
@@ -81,7 +81,7 @@ pt sandbox cp $SBX:/root/last-message.txt ./last-message.txt
 Allow only the hosts the task needs. The secret's host stays reachable.
 
 ```bash
-pt sandbox network $SBX --allow-out github.com,*.github.com,registry.npmjs.org --deny-out all
+pt sandbox network $SBX --allow-out 'github.com,*.github.com,registry.npmjs.org' --deny-out all
 ```
 
 See [Allow only some destinations](networking.md#allow-only-some-destinations).
@@ -99,10 +99,11 @@ pt api POST "/v1/sandboxes/$SBX/start?wait_for_state=running"   # "restore": "me
 
 ## Run attempts in parallel
 
-Fork a configured sandbox to try two fixes at once. The fork copies the disk and boots fresh.
+Fork a configured sandbox to try two fixes at once. The fork copies the disk and boots fresh. The secret does not carry over, so bind it to the fork:
 
 ```bash
 pt sandbox fork $SBX
+pt secret bind openai --sandbox <fork-id> --alias openai
 ```
 
 See [Clone or fork a sandbox](snapshots.md#clone-or-fork-a-sandbox).

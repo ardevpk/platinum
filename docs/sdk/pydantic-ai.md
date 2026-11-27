@@ -13,7 +13,7 @@ Give a Pydantic AI agent a Platinum sandbox as its workspace. Tools that use `ct
 The backend is an extra of the Python SDK. It needs Python 3.11 or later and `pydantic-ai` 2.71 or a later 2.x.
 
 ```bash
-pip install 'platinum-sdk[pydantic-ai]' pydantic-ai-harness
+pip install 'platinum-sdk[pydantic-ai]' 'pydantic-ai-harness[coder]'
 ```
 
 ## Configure

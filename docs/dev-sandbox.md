@@ -44,7 +44,7 @@ Disk can grow at any time. It never shrinks. A running sandbox grows in place, a
 pt sandbox resize <id> --disk 35
 ```
 
-`df -h /` shows the new size within a second. A template built before October 2026 needs `resize2fs` (e2fsprogs) in its image to grow while running. Without it, stop the sandbox first. The resize then cold-boots it, which ends its processes and keeps its files.
+`df -h /` shows the new size within a second. The sandbox keeps running.
 
 ## Run the agent as a non-root user
 
@@ -67,7 +67,7 @@ Root can also run the agent with `IS_SANDBOX=1`, which tells Claude Code the san
 
 ## Fix the login shell
 
-Terminals open a login shell. It reads `~/.bash_profile` or `~/.profile`, and reads `~/.bashrc` only if one of them sources it. Root's terminal has neither file, so anything only in `.bashrc` never loads:
+Terminals open a login shell. It reads `~/.bash_profile` or `~/.profile`, and reads `~/.bashrc` only if one of them sources it. Debian's `/root/.profile` does. If your image has neither file, anything only in `.bashrc` never loads. Add one:
 
 ```bash
 printf '[ -f ~/.bashrc ] && . ~/.bashrc\n' > ~/.bash_profile

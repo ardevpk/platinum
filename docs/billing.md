@@ -70,7 +70,7 @@ Only owners and admins can buy credits. Any member can read the balance, ledger,
 2. Pick a credit pack of $10, $50, or $200, or enter a custom amount from $5 to $1,000.
 3. Complete the Stripe checkout.
 
-The balance updates seconds after the payment clears. There is no CLI billing command.
+The balance updates seconds after the payment clears. The CLI cannot buy credits. `pt billing` shows the account, usage, ledger, and limits.
 
 ### Turn on auto top-up
 

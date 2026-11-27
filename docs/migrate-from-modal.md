@@ -215,7 +215,7 @@ Write each Modal `Image` method as a [declarative builder](declarative-builder.m
 | [`.apt_install(...)`](https://modal.com/docs/guide/images) | `.aptInstall([...])` / `.apt_install([...])` |
 | [`.run_commands(cmd, ...)`](https://modal.com/docs/guide/images) | `.runCmd(cmd)` / `.run_cmd(cmd)`, one call per command |
 | [`.env({"KEY": "value"})`](https://modal.com/docs/guide/images) | `.env("KEY", "value")`, one call per variable |
-| [`.workdir(path)`](https://modal.com/docs/sdk/py/latest/Image) | `.workdir(path)` |
+| [`.workdir(path)`](https://modal.com/docs/sdk/py/latest/Image) | `.workdir(path)`. Later steps run there. Commands in the sandbox still start in `/`. |
 | [`.add_local_file(local, remote, copy=True)`](https://modal.com/docs/sdk/py/latest/Image) | `.copy(local, remote)`, up to 256 KiB per file |
 | [`.add_local_dir(...)`](https://modal.com/docs/guide/images) | No step. Write the files after create, or keep them on a [volume](volumes.md). |
 | [`.entrypoint([...])`, `.cmd([...])`](https://modal.com/docs/sdk/py/latest/Image) | `.entrypoint(cmd)`, one command string |
@@ -270,7 +270,7 @@ A failed build does not throw. Check `state` before you use the template. Once i
 
 ### Build inline at create
 
-Modal builds an `Image` when `Sandbox.create()` first uses it. To keep that pattern, pass the step chain as `image` at create: `client.sandboxes.create({ image })`. An identical spec reuses the cached build. An inline build must finish within 300 s, so build a named template for a large image. See [Build inline at sandbox create](declarative-builder.md#build-inline-at-sandbox-create).
+Modal builds an `Image` when `Sandbox.create()` first uses it. To keep that pattern, pass the step chain as `image` at create: `client.sandboxes.create({ image })`. An identical spec reuses the cached build. An inline build must finish within 240 s, so build a named template for a large image. See [Build inline at sandbox create](declarative-builder.md#build-inline-at-sandbox-create).
 
 ## Differences
 
@@ -286,7 +286,7 @@ Modal builds an `Image` when `Sandbox.create()` first uses it. To keep that patt
 | Readiness | `wait_until_ready()` waits for your app. | `running` means booted. Poll your app's health check with `exec`. |
 | Commands | `exec` has no deadline and takes `workdir`, `env`, and `secrets`. | `exec` times out after 30 s by default, about 85 s at most, and takes none of those. Use a managed process. |
 | CPU | `cpu` counts physical cores, 2 vCPUs each, and can be fractional. | `cpu` counts whole vCPUs: Modal `cpu=1.0` is `cpu: 2`. |
-| Files | `write_text(data, path)` puts the data first. Reads go up to 5 GB. | `files.write(path, data)` puts the path first. A write is at most 128 MiB less 4 KiB. A read is at most 256 MiB. |
+| Files | `write_text(data, path)` puts the data first. Reads go up to 5 GB. | `files.write(path, data)` puts the path first. A write is at most 100 MiB. A read is at most 256 MiB. See [Limits](filesystem.md#limits). |
 | Public URL | Anyone with a tunnel URL reaches the port. | `expose()` adds a token that expires after 1 day. `public: true` drops it. |
 | Snapshots | Filesystem snapshots expire after 30 days by default. Memory snapshots restore into a new sandbox. | Disk only, kept until you delete them. Clones cold-boot with an empty `/tmp`. Only stop and start keep memory. See [Compare what survives what](snapshots.md#compare-what-survives-what). |
 | Directory snapshots | `snapshot_directory()` copies one directory. | Keep the directory on a [volume](volumes.md). |

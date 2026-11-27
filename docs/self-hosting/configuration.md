@@ -26,7 +26,7 @@ Compose derives these. Set one only to override it.
 | `PT_PUBLIC_API_URL` | `https://<PT_DOMAIN>`. Used by clients, SDKs and hosts, and baked into install commands. |
 | `PT_AUTH_BASE_URL` | The API URL. Used for sign-in callbacks and session cookies. |
 | `PT_API_HOST` | `<PT_DOMAIN>` |
-| `PT_PUBLIC_APP_ORIGIN` | `https://<PT_CONSOLE_DOMAIN>`, else the API URL. Used in emails and redirects. |
+| `PT_PUBLIC_APP_ORIGIN` | `https://<PT_CONSOLE_DOMAIN>`. Used in emails and redirects. Without a console, set it: links otherwise point at platinum.dev. |
 | `PT_POSTGRES_BIND`, `PT_S3_BIND` | `PT_PRIVATE_IP`, else `127.0.0.1` |
 | `PT_CP_ADVERTISE_IP` | `PT_PRIVATE_IP`. Hosts accept `:18048` only from it. |
 | `PT_EDGE_DATABASE_URL` | Postgres at `PT_PRIVATE_IP`. Given to each host's edge proxy. |

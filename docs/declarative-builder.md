@@ -113,6 +113,8 @@ TS takes an options object: `build(client, { name, ... })`. Python takes `name` 
 | `size_mb` | `1024` | Initial root disk size in MB, capped at 20,480. |
 | `wait_ms` | `300000` | How long to wait for `ready` or `failed`. `0` returns at once. On expiry it throws `PlatinumTimeoutError` and the build keeps running. |
 
+The `default_*` values are also the least a create may ask for. A create below them answers `400`.
+
 ## Build inline at sandbox create
 
 Pass the builder as `image`. Platinum builds and boots in one call. An inline build must finish within 240 s, so `build()` large images as a named template first.

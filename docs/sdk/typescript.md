@@ -96,11 +96,11 @@ await sbx.runCode("print(2+2)", { lang: "python" });   // python | bash | node |
 Use `sbx.process` for a server, build, watcher, or REPL that keeps running after the call returns.
 
 ```ts
-const p = await sbx.process.start({ cmd: ["npm", "run", "dev"], cwd: "/app" });
+const p = await sbx.process.start({ cmd: ["python3", "-u", "-m", "http.server", "8080"], cwd: "/tmp" });
 
 for await (const ev of p.stream()) {
   if (ev.type === "stdout") process.stdout.write(ev.text);
-  if (ev.type === "stdout" && /ready/i.test(ev.text)) break;   // the server is up
+  if (ev.type === "stdout" && /serving/i.test(ev.text)) break;   // the server is up
 }
 
 await p.signal("SIGTERM");
@@ -211,7 +211,6 @@ console.log(r.commit_id, r.overwritten);
 | `client.volumes` | |
 |---|---|
 | `open(name)` / `create(name)` | Get or create. `create` throws `VolumeExistsError` when the name is taken |
-| `create(name, { source })` / `testSource(source)` | Start from a bucket ([Connect your own bucket](../volumes.md#connect-your-own-bucket)). Test a bucket's keys first |
 | `get(nameOrId)` | A `Volume` handle |
 | `list({ limit?, before?, includeTemporary? })` | Await one page `{ volumes, nextCursor }`, or `for await` every volume |
 | `rename(oldName, newName)` / `delete(nameOrId, { missingOk? })` | Rename, or delete. Delete is refused while mounted |
@@ -231,7 +230,6 @@ console.log(r.commit_id, r.overwritten);
 | `subdir(path)` / `readOnly()` / `optional()` | Mount specs for `volumes` and `attach`. See [Optional mounts](../volumes.md#optional-mounts) |
 | `mounts()` / `refresh()` / `rename(name)` / `delete()` | Live mounts, re-read, rename, delete |
 | `health({ probe? })` | Why the volume is stuck: `status`, `reason`, `reasons` |
-| `source()` / `connectSource(source)` / `testSource()` / `syncSource(direction?)` / `sourceRuns()` / `disconnectSource()` | The connected bucket: show, connect, test, sync (`import` or `export`), runs, disconnect |
 
 | `sbx.volumes` | |
 |---|---|
@@ -245,20 +243,19 @@ console.log(r.commit_id, r.overwritten);
 `client.browsers` manages headless Chromium browsers with persistent profiles. `create` and `resume` wait until CDP is ready, up to 260 seconds. Return values keep the API's snake_case fields. See [browsers](../browsers.md).
 
 ```ts
+import { chromium } from "playwright";
+
 const browser = await client.browsers.create({ name: "checkout-bot", idempotencyKey: "checkout-bot-1" });
 const pw = await chromium.connectOverCDP(browser.cdp_url);
 ```
 
 | `client.browsers` | |
 |---|---|
-| `create({ name?, idle_timeout_minutes?, region?, profile_id?, idempotencyKey? })` | Create a browser, signed in from a saved profile when `profile_id` is given. Returns it with `cdp_url` and `cdp_url_expires_at` |
+| `create({ name?, idle_timeout_minutes?, region?, idempotencyKey? })` | Create a browser. Returns it with `cdp_url` and `cdp_url_expires_at` |
 | `list({ limit?, offset? })` / `get(id)` | One page `{ rows, total, has_more }`, or one browser. Neither returns a CDP URL |
 | `pause(id)` / `resume(id)` | Pause, which closes every CDP connection. Resume returns a fresh `cdp_url` |
 | `cdpUrl(id, { ttlSeconds?, rotate? })` | Mint `{ cdp_url, expires_at }`. `rotate` invalidates every earlier URL |
 | `delete(id)` | Delete the browser and its profile permanently |
-| `saveProfile(id, profileId)` | Overwrite a saved profile with this browser's cookies and localStorage |
-| `profiles.create(name)` / `profiles.list({ limit?, offset? })` / `profiles.get(id)` / `profiles.delete(id)` | Manage [saved profiles](../browsers.md#saved-profiles). Reads return counts and origins, never values |
-| `profiles.upload(id, state)` / `profiles.download(id)` | Replace or read the state as Playwright `storageState` JSON |
 
 ## Templates
 
@@ -288,7 +285,7 @@ Start from `fromImage()`, or a shortcut for Python, Node, Bun, Ubuntu, Debian, o
 
 | `client.secrets` | |
 |---|---|
-| `create({ name, value, allow, headers?, description?, on_echo?, mode? })` | Store a credential. Returns metadata. `mode` is `"header"` (default, needs `headers`) or `"placeholder"` |
+| `create({ name, value, allow, headers, description?, on_echo? })` | Store a credential. Returns metadata. For [placeholder mode](../secrets.md#use-placeholder-mode), send `mode: "placeholder"` with `client.request("POST", "/v1/secrets", …)` |
 | `list({ limit?, cursor? })` | `{ items, total, cursor }` |
 | `get(id)` | Metadata and the secret's live bindings |
 | `update(id, { description?, allow?, headers?, on_echo? })` | Edit metadata or routing |
@@ -299,7 +296,7 @@ Start from `fromImage()`, or a shortcut for Python, Node, Bun, Ubuntu, Debian, o
 
 | On a sandbox | |
 |---|---|
-| `sandboxes.create({ …, secrets: [...] })` | Attach up to 16 at create. Entries are `"name"` or `{ secret, alias?, env?, header? }`. `env` names a placeholder-mode secret's variable |
+| `sandboxes.create({ …, secrets: [...] })` | Attach up to 16 at create. Entries are `"name"` or `{ secret, alias?, header? }`. `alias` names a placeholder-mode secret's variable |
 | `sbx.secrets.list()` | What the sandbox carries, and whether each is `armed`, `arming`, or `unavailable` |
 | `sbx.secrets.set([...])` | Replace the attached set. Sending the same set again does nothing |
 | `sbx.secrets.detach(alias)` | Drop one by its alias |
@@ -362,4 +359,4 @@ import type { Schemas, ApiPaths, ApiOperations } from "@platinum-dev/sdk";
 type State = Schemas["schemas"]["SandboxState"];
 ```
 
-The [terminal](../terminal.md) WebSocket, [API keys](../api-keys.md), [audit log](../audit.md), and [billing](../billing.md) have no typed method. Use `client.request()` and the [API reference](/docs/api) for those. The [Python SDK](python.md) has the same methods.
+The [terminal](../terminal.md) WebSocket, [API keys](../api-keys.md), [audit log](../audit.md), and [billing](../billing.md) have no typed method. Use `client.request()` and the [API reference](/docs/api) for those. The [Python SDK](python.md) has the same methods, plus browser saved profiles.

@@ -161,7 +161,7 @@ The sandbox view in the [dashboard](https://www.platinum.dev/dashboard#sandboxes
 | Timeouts | find 15 s, grep 30 s, replace 60 s. |
 | `watch` | `path` default `/workspace`. `interval_ms` 500–10000 (default 1000). `max_seconds` 5–3600 (default 300). |
 
-For files past the upload limit, fetch them from inside the sandbox with `wget` or `curl` through [exec](exec.md), or put them on a [volume](volumes.md) and mount it.
+For files past the upload limit, download them from inside the sandbox through [exec](exec.md), or put them on a [volume](volumes.md) and mount it. `pt-base` has no `curl` or `wget`. Use Python: `python3 -c "import urllib.request as u; u.urlretrieve('https://…', '/root/big.bin')"`.
 
 File calls reset the auto-stop idle timer, so steady traffic keeps a sandbox running.
 
@@ -173,8 +173,9 @@ File calls reset the auto-stop idle timer, so steady traffic keeps a sandbox run
 | Paths | `..` segments and NUL bytes return `400`. |
 | Non-empty delete without `recurse` | `409 directory_not_empty` |
 | Delete of `/` (also `//`, `/.`) | `400 root_delete_refused` |
-| A file where a directory is needed | `409 not_a_directory` |
-| A directory where a file is needed | `409 not_a_file` |
+| A file where a directory is needed (PUT or mkdir) | `409 not_a_directory` |
+| A directory where a file is needed (PUT) | `409 not_a_file` |
+| A read of a directory, or a list of a file | `404 not_found` |
 | Listing over 16 MiB | `413 list_too_large`. List a subdirectory, use `find` with `max`, or write `ls` output to a file and download it. |
 | Guest disk full (PUT or mkdir) | `507 disk_full`. Free space, or grow the disk with `POST /v1/sandboxes/:id/resize {"disk_gb": …}`. |
 | Write response | `{ ok, size, mode }`, with `mode` in octal. |

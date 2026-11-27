@@ -38,9 +38,10 @@ Pick by isolation first, then by the SDK you already run. Daytona SDK code moves
 
 ## Point the Daytona SDK at Platinum
 
-Use an ordinary Platinum [API key](/docs/api-keys) and Platinum's Daytona endpoint.
+Use an ordinary Platinum [API key](/docs/api-keys) and Platinum's Daytona endpoint. Install the 0.x SDK: the 2.x SDK ignores `DAYTONA_API_URL` and sends your key to Daytona.
 
 ```sh
+npm install @daytona/sdk@0
 export DAYTONA_API_KEY="$PT_TOKEN"   # a Platinum API key
 export DAYTONA_API_URL=https://api.platinum.dev/api/daytona
 ```

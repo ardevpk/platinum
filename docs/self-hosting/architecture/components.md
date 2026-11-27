@@ -8,7 +8,7 @@ Platinum is four binaries plus Postgres and an S3-compatible bucket. Only the co
 
 | Component | Path | Stack | Runs on | Service |
 |---|---|---|---|---|
-| Control plane | `apps/api` | TypeScript, Bun, Hono, Drizzle | Control-plane machine | `platinum-control-plane` |
+| Control plane | `apps/api` | TypeScript, Bun, Hono, Drizzle | Control-plane machine | `server` (Compose) |
 | Host agent | `hosts/host-agent` | Go | Each sandbox host | `platinum-host-agent` |
 | In-VM agent | `hosts/invm-agent` | Go, static binary | Inside each VM | None. PID 1 in the guest. |
 | Edge proxy | `apps/edge` | Bun | Each sandbox host | `platinum-edge-proxy` |
@@ -17,7 +17,7 @@ Platinum is four binaries plus Postgres and an S3-compatible bucket. Only the co
 
 The control plane serves the public API under `/v1/*` and owns all state. It places sandboxes by capacity, region and host health, queues commands for hosts, and makes exec and file calls into guests. A leader process runs drift repair, auto-stop, auto-archive and auto-delete.
 
-It never launches a VM, so it runs on a machine without `/dev/kvm`. Its listener sets `SO_REUSEPORT`, so a deploy does not drop requests.
+It never launches a VM, so it runs on a machine without `/dev/kvm`.
 
 ## Host agent
 

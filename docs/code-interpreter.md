@@ -60,7 +60,7 @@ class Interpreter(http.server.BaseHTTPRequestHandler):
 http.server.HTTPServer(("", 8888), Interpreter).serve_forever()
 ```
 
-Create a sandbox, copy the server in, start it as a [managed process](processes.md), and expose its port:
+Create a sandbox, copy the server in, start it as a [managed process](processes.md), wait until it listens, and expose its port:
 
 ```python
 import os
@@ -70,8 +70,11 @@ client = Platinum(api_url=os.environ["PT_API_URL"], token=os.environ["PT_TOKEN"]
 sbx = client.sandboxes.create(template="pt-base", auto_stop_minutes=10, wait_for_running=True)
 sbx.files.write("/root/interp.py", open("interp.py", "rb").read())
 sbx.process.start(["python3", "/root/interp.py"])
+sbx.exec(["bash", "-c", "until (: >/dev/tcp/127.0.0.1/8888) 2>/dev/null; do sleep 0.1; done"], timeout_ms=10_000)
 preview = sbx.expose(8888)
 ```
+
+A request sent before the server listens gets `502`.
 
 The preview URL carries its own [token](networking.md#use-preview-urls). Keep it on your server, not in the model's context.
 

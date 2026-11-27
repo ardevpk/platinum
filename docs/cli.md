@@ -183,15 +183,11 @@ Inside a sandbox, `pt-vol commit|pull|status /data` does the same for a mount wi
 
 | Command | What it does |
 |---|---|
-| `pt browser create [--name n] [--idle-timeout minutes] [--region r] [--browser-profile bpf_…]` | Create a browser and print its CDP URL. `--browser-profile` starts it with a saved profile's cookies and localStorage. |
+| `pt browser create [--name n] [--idle-timeout minutes] [--region r]` | Create a browser and print its CDP URL. |
 | `pt browser list` / `get <id>` | List browsers or show one. |
 | `pt browser pause <id>` / `resume <id>` | Pause, which closes every CDP connection. Resume prints a fresh CDP URL. |
 | `pt browser cdp-url <id> [--ttl seconds] [--rotate]` | Mint a CDP URL. `--rotate` invalidates every earlier URL. |
 | `pt browser rm <id>` | Delete the browser and its profile permanently. |
-| `pt browser save-profile <id> <profile-id>` | Save the browser's cookies and localStorage into a saved profile. Prints counts and origins, never values. |
-| `pt browser profile create <name>` / `list` / `get <id>` / `rm <id>` | Manage saved profiles. |
-| `pt browser profile upload <id> <file.json>` | Replace a profile with a Playwright `storageState` file. |
-| `pt browser profile download <id> [file]` | Write the profile's `storageState` JSON to a file (mode 0600) or stdout. It holds live session cookies. |
 
 ## Manage keys and webhooks
 
@@ -244,12 +240,12 @@ See [Billing](billing.md) and [Audit log](audit.md). Limits and the audit log ar
 
 | Command | What it does |
 |---|---|
-| `pt billing account` | Show the org account: plan, credits, status. |
+| `pt billing account` | Show the org account: credit balance, auto top-up, and billing status. |
 | `pt billing usage` | Current billing-period usage. |
 | `pt billing ledger [--limit n]` | Credit ledger entries: top-ups and charges. |
 | `pt billing limits` | Show usage limits. |
 | `pt billing limits [--limit USD] [--alert USD]` | Set the monthly limit or alert threshold. An empty string clears one. |
-| `pt audit list [--action prefix] [--actor id] [--status s] [--limit n]` | List audit-log events. Filter by action prefix, actor, or status. |
+| `pt audit list [--action prefix] [--actor id] [--status s] [--limit n]` | List audit-log events. Filter by action prefix, actor, or status (`ok`, `denied`, `error`). |
 
 ## Wire up an AI agent
 

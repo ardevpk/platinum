@@ -29,7 +29,7 @@ sudo journalctl -u platinum-host-agent -u platinum-edge-proxy -f
 | `--domain: api.example.com is the placeholder` | Use your own hostname. |
 | `could not detect this machine's address; pass --private-ip` | Pass the address your hosts reach this machine on. |
 | `run setup.sh (it sets PLATINUM_VERSION)` | Run `setup.sh` before `docker compose`. |
-| `refusing to start: ADMIN_TOKEN is the dev default but PT_PRODUCTION=1` | Set a real `ADMIN_TOKEN` in `.env`. The same applies to `EDGE_HMAC_SECRET`. |
+| `refusing to start: ADMIN_TOKEN is unset` or `is a published placeholder` | Set a real `ADMIN_TOKEN` in `.env`. The same applies to `EDGE_HMAC_SECRET`. |
 | `migrate` exits non-zero | Read `docker compose logs migrate`, fix the cause, then `docker compose up -d`. |
 | Database authentication fails | `POSTGRES_PASSWORD` changed after the database was created, often by `setup.sh --force`. Restore it from your `.env` backup. |
 | Caddy cannot bind `:80` or `:443` | Another process holds the port. Find it with `sudo ss -ltnp 'sport = :80'`. |

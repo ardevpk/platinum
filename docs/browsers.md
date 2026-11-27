@@ -95,10 +95,6 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `profile_id` | A [saved profile](#saved-profiles) to start from. |
 | `Idempotency-Key` header | 8 to 255 characters. A retry returns the same browser with a fresh CDP URL. |
 
-## Drive a browser from an AI agent
-
-The [MCP server](agents.md#drive-a-browser) has browser tools. An agent can open pages, read them, click, type, and take screenshots without CDP code. The server never puts the CDP URL in a tool result.
-
 ## List and get browsers
 
 Neither call returns a CDP URL. `get` checks that the browser answers right now, and `list` does not.
@@ -182,22 +178,11 @@ A saved profile stores login state under a name, so later browsers start signed 
 
 Create a profile, sign in through a running browser, then save the browser into the profile. Saving replaces what the profile held. Start a later browser with `profile_id`, and the first page you open is signed in.
 
-```ts
-const profile = await client.browsers.profiles.create("work");
-// ... sign in through the browser's CDP URL ...
-const saved = await client.browsers.saveProfile(browser.id, profile.id);
-const signedIn = await client.browsers.create({ profile_id: profile.id });
-```
 ```python
 profile = client.browsers.profiles.create("work")
 # ... sign in through the browser's CDP URL ...
 saved = client.browsers.save_profile(browser["id"], profile["id"])
 signed_in = client.browsers.create(profile_id=profile["id"])
-```
-```bash
-pt browser profile create work
-pt browser save-profile brw_01... bpf_01...
-pt browser create --browser-profile bpf_01...
 ```
 ```curl
 curl -X POST "$PT_API_URL/v1/browsers/profiles" -H "Authorization: Bearer $PT_TOKEN" \
@@ -208,16 +193,10 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"profile_id": "'$PROFILE_ID'"}'
 ```
 
-The state loads once, at start. A state that cannot load fails the create with `browser_profile_load_failed`, and no browser is left behind.
+The state loads once, at start. A state that cannot load fails the create with `browser_profile_load_failed`. The browser is left `failed`, with nothing running.
 
 Upload a state file Playwright wrote, or download one for `browser.newContext({ storageState })`. Downloading needs `browsers:write`.
 
-```ts
-import { readFile } from "node:fs/promises";
-
-await client.browsers.profiles.upload(profile.id, JSON.parse(await readFile("state.json", "utf8")));
-const state = await client.browsers.profiles.download(profile.id);
-```
 ```python
 import json
 
@@ -225,17 +204,13 @@ with open("state.json") as f:
     client.browsers.profiles.upload(profile["id"], json.load(f))
 state = client.browsers.profiles.download(profile["id"])
 ```
-```bash
-pt browser profile upload bpf_01... state.json
-pt browser profile download bpf_01... state.json
-```
 ```curl
 curl -X PUT "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/state" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" --data-binary @state.json
 curl "$PT_API_URL/v1/browsers/profiles/$PROFILE_ID/state" -H "Authorization: Bearer $PT_TOKEN" -o state.json
 ```
 
-List, get, and delete profiles with `profiles.list`, `profiles.get`, and `profiles.delete` (`pt browser profile list | get | rm`). Reads show cookie counts and origins, never values.
+List, get, and delete profiles with `profiles.list`, `profiles.get`, and `profiles.delete`. Reads show cookie counts and origins, never values.
 
 ## Security
 
@@ -258,7 +233,7 @@ Errors use the standard `{ error, code }` shape. Quota and credit errors are the
 | `in_progress` | 409 | A create with this `Idempotency-Key` is still running. |
 | `name_taken` | 409 | A profile with that name already exists. |
 | `payload_too_large` | 413 | The profile state is over 4 MiB. |
-| `browser_init_failed`, `browser_profile_load_failed` | 502 | The browser or its profile did not load. Nothing is left behind. |
+| `browser_init_failed`, `browser_profile_load_failed` | 502 | The browser or its profile did not load. The browser is left `failed`, with nothing running. |
 | `browser_profile_save_failed` | 502 | The state could not be read. The profile is unchanged. |
 | `browser_not_ready`, `browser_template_unavailable` | 503 | Not ready yet. Retry after `Retry-After` seconds. |
 | `browser_not_ready` | 504 | `resume` timed out. Call `get`, and connect when it is `running`. |
