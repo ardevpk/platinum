@@ -13,6 +13,9 @@
 - `platinum.pydantic_ai`: `name` in `PlatinumSandbox(create_options=...)` was refused with "pass 'name' as its own
   argument", but `PlatinumSandbox` has no `name` argument. The error now says it names each run's sandbox itself and
   points to `metadata`. `wait_for_running` and `wait_timeout_ms` now point to `start_timeout`.
+- `platinum.adk`: `wait_for_running` or `wait_timeout_ms` in `create_options` said to pass it "as its own argument",
+  which neither class has. It now says to set `start_timeout`.
+
 
 ## 0.8.0
 

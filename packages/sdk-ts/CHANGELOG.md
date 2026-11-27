@@ -12,6 +12,11 @@
   entry names the variable that holds the placeholder.
 - `client.health.check()` reports the API's `version` and `commit`.
 
+### Changed
+- `waitState()` and `waitRunning()` wait 120 s by default, not 30 s, as the Python SDK and the CLI do: a restore or
+  an archived start can take over a minute.
+
+
 ## 0.10.1
 
 ### Fixed
