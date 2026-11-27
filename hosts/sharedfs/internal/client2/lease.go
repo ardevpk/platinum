@@ -669,6 +669,11 @@ func (c *Client) withLease(dirs []uint64, fn func(l *lease) syscall.Errno) (bool
 	if len(dirs) == 0 {
 		return false, 0
 	}
+	if c.isGone() {
+		// the volume was deleted: nothing more is acknowledged from a lease
+		// (its queued ops can never commit), every call fails (gone.go)
+		return true, errnoGone
+	}
 	l := c.leaseFor(dirs[0])
 	if l == nil {
 		return false, 0
