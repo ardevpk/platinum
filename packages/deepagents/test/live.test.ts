@@ -3,8 +3,9 @@ import { Platinum } from '@platinum-dev/sdk';
 import { PlatinumSandbox } from '../src/index.js';
 
 test.skipIf(!process.env.PLATINUM_DEV_API_KEY)('Deep Agents backend on Development', async () => {
-  const options = { apiUrl: 'https://api-dev.platinum.dev', token: process.env.PLATINUM_DEV_API_KEY };
-  const sandbox = await PlatinumSandbox.create({ ...options, name: `pdev-deepagents-${Date.now()}`, cpu: 1, ramMb: 512, env: { DEEPAGENTS_TEST: 'platinum' } });
+  const options = { apiUrl: process.env.GIGA_API ?? 'https://api-dev.platinum.dev', token: process.env.PLATINUM_DEV_API_KEY };
+  const sandbox = await PlatinumSandbox.create({ ...options, name: `pdev-deepagents-${Date.now()}`, cpu: 1, ramMb: 512, template: process.env.GIGA_TEMPLATE ?? 'pt-base', env: { DEEPAGENTS_TEST: 'platinum' } });
+  console.log(`CREATED ${sandbox.id}`);
   const report: Record<string, unknown> = { id: sandbox.id };
   try {
     report.execute = await sandbox.execute('printf "$DEEPAGENTS_TEST"; printf error >&2; exit 7');
