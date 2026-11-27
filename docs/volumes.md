@@ -6,7 +6,7 @@ description: Persistent, versioned disks you mount into sandboxes, or read and w
 
 A volume is a named, persistent disk that outlives any sandbox. Mount it into one or many sandboxes, read and write its files straight from the API, and roll it back to any earlier version.
 
-A volume is stored durably, apart from any one sandbox, so any sandbox in your organization can mount it. Manage them in the **Volumes** tab of the [dashboard](https://platinum.dev/dashboard#volumes) or with the calls below.
+A volume is stored durably, apart from any one sandbox, so any sandbox in your organization can mount it. Manage them in the **Volumes** tab of the [dashboard](https://www.platinum.dev/dashboard#volumes) or with the calls below.
 
 ## Create or open a volume
 

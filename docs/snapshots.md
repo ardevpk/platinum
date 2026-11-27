@@ -4,7 +4,7 @@ title: Snapshots & persistence
 description: Snapshot, restore, clone and fork a running Platinum sandbox, back it up, and see exactly what each operation keeps.
 ---
 
-Fork a running Platinum sandbox in one call: the parent keeps running, and the fork boots from a copy of its disk. A snapshot is that copy, a full image of a sandbox's disk at one point in time. Restore rolls a sandbox back to it, and clone boots new sandboxes from it, as many as you need for parallel attempts. Manage snapshots in each sandbox's **Snapshots** tab in the [dashboard](https://platinum.dev/dashboard#sandboxes) or with the API below.
+Fork a running Platinum sandbox in one call: the parent keeps running, and the fork boots from a copy of its disk. A snapshot is that copy, a full image of a sandbox's disk at one point in time. Restore rolls a sandbox back to it, and clone boots new sandboxes from it, as many as you need for parallel attempts. Manage snapshots in each sandbox's **Snapshots** tab in the [dashboard](https://www.platinum.dev/dashboard#sandboxes) or with the API below.
 
 ## Take, list, restore, and delete snapshots
 

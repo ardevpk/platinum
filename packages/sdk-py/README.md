@@ -1,8 +1,8 @@
 # platinum-sdk (Python)
 
-Python client for [Platinum](https://platinum.dev) — hardware-isolated
+Python client for [Platinum](https://www.platinum.dev) — hardware-isolated
 sandbox microVMs (one Cloud Hypervisor VM per sandbox, sub-second boots via a warm pool).
-Docs: [platinum.dev/docs/sdk/python](https://platinum.dev/docs/sdk/python).
+Docs: [platinum.dev/docs/sdk/python](https://www.platinum.dev/docs/sdk/python).
 
 ```sh
 pip install platinum-sdk     # import name: platinum
@@ -343,9 +343,9 @@ the `adk` extra.
 
 ## Examples
 
-Every operation has runnable code in the guides: [Quickstart](https://platinum.dev/docs/quickstart)
-(create → exec → delete), [Expose a port](https://platinum.dev/docs/networking#expose-a-port-after-create),
-[Managed processes](https://platinum.dev/docs/processes).
+Every operation has runnable code in the guides: [Quickstart](https://www.platinum.dev/docs/quickstart)
+(create → exec → delete), [Expose a port](https://www.platinum.dev/docs/networking#expose-a-port-after-create),
+[Managed processes](https://www.platinum.dev/docs/processes).
 
 ## License
 

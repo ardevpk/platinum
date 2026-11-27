@@ -28,7 +28,7 @@ npm install -g @platinum-dev/cli
 
 ## Authenticate
 
-Modal reads `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`, or a token in `~/.modal.toml`. Platinum reads one API key from `PT_TOKEN`. Create a key in the [dashboard](https://platinum.dev/dashboard#apikeys) or with `pt login`. See [API keys](api-keys.md).
+Modal reads `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`, or a token in `~/.modal.toml`. Platinum reads one API key from `PT_TOKEN`. Create a key in the [dashboard](https://www.platinum.dev/dashboard#apikeys) or with `pt login`. See [API keys](api-keys.md).
 
 ```bash
 export PT_TOKEN=pt_live_…
