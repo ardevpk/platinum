@@ -208,7 +208,18 @@ func (c *Client) renameEntry(p1 uint64, n1 string, p2 uint64, n2 string, flags u
 		}
 	}
 	// a rename into, out of or across leased subtrees depends on them: flush
-	done, errno := c.shared(p1, p2, c.childAny(p1, n1))
+	// (the target too: a dir replaced may be one this client emptied under
+	// its lease, and metad must see those unlinks first)
+	dirs := []uint64{p1, p2, c.childAny(p1, n1)}
+	if t := c.childAny(p2, n2); t != 0 {
+		dirs = append(dirs, t)
+	} else {
+		// name not cached: it can only be such a dir if it is one of our
+		// lease roots directly in p2 (a dir deeper in a lease has p2 under
+		// that lease too, which shared(p2) covers)
+		dirs = append(dirs, c.leaseRootsIn(p2)...)
+	}
+	done, errno := c.shared(dirs...)
 	if errno != 0 {
 		return errno
 	}
