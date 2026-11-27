@@ -692,6 +692,7 @@ func (v *Volume) unlease(cid, ep string, dir, gen uint64) (*wire2.RespL, int) {
 // renewal, which reads hot lock rows, runs in its own transaction after.
 func (v *Volume) renew(cid, ep string, done uint64) (*wire2.RespL, int) {
 	t0 := time.Now()
+	defer v.srv.live.renewBegin(t0)()
 	var tStart, tRead time.Time
 	r, _, n, err := v.srv.kv.UpdateHi(func(tx Tx) (any, error) {
 		tStart = time.Now()

@@ -52,6 +52,9 @@ type liveness struct {
 	renewN, renewErr, renewSlow atomic.Int64 // slow: > renewBound
 	renewMaxUs                  atomic.Int64
 	renewTickMaxUs              atomic.Int64 // slowest renew since the controller's last tick
+	renewMu                     sync.Mutex
+	renewOpen                   map[uint64]time.Time // renews in flight: start
+	renewSeq                    uint64
 	renews                      tring
 	sharedWaitUs                atomic.Int64
 	readWaitUs                  atomic.Int64
@@ -124,7 +127,7 @@ func (l *liveness) control() {
 		h := groupHalvings.Load()
 		v := c.step(admSample{
 			lat:      time.Duration(commitEWMAus.Load()) * time.Microsecond,
-			renewMax: time.Duration(l.renewTickMaxUs.Swap(0)) * time.Microsecond,
+			renewMax: max(time.Duration(l.renewTickMaxUs.Swap(0))*time.Microsecond, l.oldestRenew()),
 			timeouts: h - halv,
 		})
 		halv = h
@@ -151,8 +154,9 @@ const admTick = 200 * time.Millisecond
 var commitTarget = time.Duration(envInt("SFS_COMMIT_TARGET_MS", 300)) * time.Millisecond
 
 const (
-	admTargetX = 3 // target = max(commitTarget, admTargetX * floor)
-	admHotFor  = 5 // ticks (1 s) above the band before a shrink
+	admTargetX   = 3 // target = max(commitTarget, admTargetX * floor)
+	admHotFor    = 5 // ticks (1 s) above the band before a shrink
+	admRenewRise = 2 // ticks of slow, rising renews before a shrink
 )
 
 type admVerdict int
@@ -165,7 +169,7 @@ const (
 
 type admSample struct {
 	lat      time.Duration // commit latency EWMA
-	renewMax time.Duration // slowest renew answered this tick
+	renewMax time.Duration // slowest renew answered this tick, or the oldest still in flight
 	timeouts int64         // lease groups that ran out of time this tick
 }
 
@@ -176,8 +180,10 @@ type admSample struct {
 //     leaves them where they are;
 //   - they shrink only on evidence that the store is saturated: latency
 //     above the band for admHotFor ticks running and not coming down, a
-//     lease group that ran out of its time, or a renew that took more than
-//     renewBound/2 (the invariant above is at risk).
+//     lease group that ran out of its time, a renew (answered, or still in
+//     flight) past renewBound/2, or renews past renewBound/4 and slower
+//     each tick for admRenewRise ticks running (the invariant above is at
+//     risk: act before a renew gets near it).
 //
 // Why the band and the evidence: a store answering at 0.7-1x the target is
 // normal under load with the database mostly idle. Shrinking above the
@@ -193,6 +199,8 @@ type admCtl struct {
 	floor time.Duration
 	hot   int           // ticks running above the band
 	hotAt time.Duration // latency when that run began
+	renew time.Duration // the previous tick's renewMax
+	rise  int           // ticks running with renews past renewBound/4 and rising
 }
 
 func (c *admCtl) target() time.Duration {
@@ -208,8 +216,14 @@ func (c *admCtl) step(s admSample) admVerdict {
 	} else {
 		c.floor += max(1, c.floor/4096)
 	}
-	if s.timeouts > 0 || s.renewMax > renewBound/2 {
-		c.hot = 0
+	if s.renewMax > renewBound/4 && s.renewMax > c.renew {
+		c.rise++
+	} else {
+		c.rise = 0
+	}
+	c.renew = s.renewMax
+	if s.timeouts > 0 || s.renewMax > renewBound/2 || c.rise >= admRenewRise {
+		c.hot, c.rise = 0, 0
 		return admShrink
 	}
 	t := c.target()
@@ -276,6 +290,35 @@ func (s *dynSem) release() {
 	s.n--
 	s.c.Signal()
 	s.mu.Unlock()
+}
+
+// renewBegin records a renew in flight from t0; call the result when it
+// ends. The controller sees a renew that is slow before it finishes.
+func (l *liveness) renewBegin(t0 time.Time) (end func()) {
+	l.renewMu.Lock()
+	if l.renewOpen == nil {
+		l.renewOpen = map[uint64]time.Time{}
+	}
+	l.renewSeq++
+	id := l.renewSeq
+	l.renewOpen[id] = t0
+	l.renewMu.Unlock()
+	return func() {
+		l.renewMu.Lock()
+		delete(l.renewOpen, id)
+		l.renewMu.Unlock()
+	}
+}
+
+// oldestRenew: how long the oldest renew in flight has been running.
+func (l *liveness) oldestRenew() time.Duration {
+	l.renewMu.Lock()
+	defer l.renewMu.Unlock()
+	var d time.Duration
+	for _, t0 := range l.renewOpen {
+		d = max(d, time.Since(t0))
+	}
+	return d
 }
 
 func (l *liveness) renewDone(d time.Duration, err error) {
