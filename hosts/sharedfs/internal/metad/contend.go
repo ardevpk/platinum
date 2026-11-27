@@ -111,7 +111,11 @@ type contTrack struct {
 type contended struct {
 	mu sync.Mutex
 	m  map[uint64]*contTrack
-	n  atomic.Int32 // len(m), read without the lock: 0 skips every note
+	n  atomic.Int32
+	// idle: an entry whose dir no two clients wrote within this long is
+	// forgotten (8 x Cool); pruned: when prune last ran (unix ns)
+	idle   atomic.Int64
+	pruned atomic.Int64 // len(m), read without the lock: 0 skips every note
 }
 
 // track: start (or keep) tracking dir, contended since cont.
@@ -140,6 +144,7 @@ func (s *contended) note(dir uint64, cid string, now int64) {
 	if s.n.Load() == 0 || dir == 0 {
 		return
 	}
+	s.prune(now)
 	s.mu.Lock()
 	if t := s.m[dir]; t != nil {
 		t.writers[cid] = now
@@ -147,9 +152,40 @@ func (s *contended) note(dir uint64, cid string, now int64) {
 	s.mu.Unlock()
 }
 
+// prune (at most once a second) forgets the dirs no two clients wrote
+// within idle: nobody contends them any more, and while any entry is kept
+// every shared mutation here notes its walk. The row stays contended; a
+// grant request there starts tracking it again (its sole-writer window from
+// then on), so forgetting only delays an exit, never grants early.
+func (s *contended) prune(now int64) {
+	idle := s.idle.Load()
+	last := s.pruned.Load()
+	if idle <= 0 || now-last < int64(time.Second) || !s.pruned.CompareAndSwap(last, now) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for d, t := range s.m {
+		if now-t.since < idle {
+			continue
+		}
+		recent := 0
+		for _, at := range t.writers {
+			if now-at < idle {
+				recent++
+			}
+		}
+		if recent < 2 {
+			delete(s.m, d)
+		}
+	}
+	s.n.Store(int32(len(s.m)))
+}
+
 // enter: dir became (or is) contended since cont; the two writers of the
 // recall are its first known writers.
-func (s *contended) enter(dir uint64, cont, now int64, cids ...string) {
+func (s *contended) enter(dir uint64, cont, now int64, base time.Duration, cids ...string) {
+	s.idle.Store(int64(8 * base))
 	s.mu.Lock()
 	t := s.track(dir, cont, now)
 	for _, c := range cids {
@@ -162,6 +198,9 @@ func (s *contended) enter(dir uint64, cont, now int64, cids ...string) {
 // tracked it for the window and saw no other client write it in that time.
 // The request itself counts as a write by cid.
 func (s *contended) soleWriter(dir uint64, cid string, cont, now int64, window time.Duration) bool {
+	if s.idle.Load() == 0 {
+		s.idle.Store(int64(8 * window))
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t := s.track(dir, cont, now)
