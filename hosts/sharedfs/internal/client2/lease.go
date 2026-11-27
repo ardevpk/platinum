@@ -1655,6 +1655,7 @@ func (c *Client) onRecall(rc wire2.Recall) {
 // flushCovering waits until the leases covering any of dirs have committed
 // what they queued (before a shared op that depends on their subtree).
 func (c *Client) flushCovering(deadline time.Time, dirs ...uint64) syscall.Errno {
+	var ls []*lease
 	seen := map[*lease]bool{}
 	for _, d := range dirs {
 		if d == 0 {
@@ -1662,10 +1663,30 @@ func (c *Client) flushCovering(deadline time.Time, dirs ...uint64) syscall.Errno
 		}
 		if l := c.leaseFor(d); l != nil && !seen[l] {
 			seen[l] = true
-			if errno := c.syncLease(l, deadline); errno == syscall.ETIMEDOUT {
-				return errno
-			}
+			ls = append(ls, l)
 		}
+	}
+	if len(ls) == 1 {
+		if errno := c.syncLease(ls[0], deadline); errno == syscall.ETIMEDOUT {
+			return errno
+		}
+		return 0
+	}
+	// several leases: their flushes run at once, the wait is the slowest
+	var timedOut atomic.Bool
+	var wg sync.WaitGroup
+	for _, l := range ls {
+		wg.Add(1)
+		go func(l *lease) {
+			defer wg.Done()
+			if c.syncLease(l, deadline) == syscall.ETIMEDOUT {
+				timedOut.Store(true)
+			}
+		}(l)
+	}
+	wg.Wait()
+	if timedOut.Load() {
+		return syscall.ETIMEDOUT
 	}
 	return 0
 }

@@ -194,6 +194,42 @@ func (c *Client) rmdirEntry(parent uint64, name string) syscall.Errno {
 	return 0
 }
 
+// uncachedTargets: the dirs a rename onto p2/n2 may replace when that name
+// is not in the dentry cache. Such a dir matters only if it is one of our
+// lease roots directly in p2 (a dir deeper in a lease has p2 under that
+// lease too, which shared(p2) covers). None if we hold no lease root in p2
+// or p2 is cached complete (the name does not exist); otherwise metad
+// names what is at p2/n2 (one read, which does not wait for our batches),
+// and only a lease root of ours there is waited for. A rename to a fresh
+// name (tmp, then rename into place) never waits for the lease roots
+// beside it.
+func (c *Client) uncachedTargets(p2 uint64, n2 string) []uint64 {
+	roots := c.leaseRootsIn(p2)
+	if len(roots) == 0 {
+		return nil
+	}
+	c.mu.Lock()
+	d := c.dirs[p2]
+	complete := d != nil && d.complete
+	c.mu.Unlock()
+	if complete {
+		return nil
+	}
+	in, errno := c.lookupAt(p2, n2, true)
+	switch {
+	case errno == syscall.ENOENT:
+		return nil // nothing replaced
+	case errno != 0 || in == nil:
+		return roots // not known: every candidate
+	}
+	for _, r := range roots {
+		if r == in.Ino {
+			return []uint64{r}
+		}
+	}
+	return nil
+}
+
 func (c *Client) renameEntry(p1 uint64, n1 string, p2 uint64, n2 string, flags uint32) syscall.Errno {
 	replaced := uint64(0)
 	if flags&2 == 0 {
@@ -214,10 +250,7 @@ func (c *Client) renameEntry(p1 uint64, n1 string, p2 uint64, n2 string, flags u
 	if t := c.childAny(p2, n2); t != 0 {
 		dirs = append(dirs, t)
 	} else {
-		// name not cached: it can only be such a dir if it is one of our
-		// lease roots directly in p2 (a dir deeper in a lease has p2 under
-		// that lease too, which shared(p2) covers)
-		dirs = append(dirs, c.leaseRootsIn(p2)...)
+		dirs = append(dirs, c.uncachedTargets(p2, n2)...)
 	}
 	done, errno := c.shared(dirs...)
 	if errno != 0 {
