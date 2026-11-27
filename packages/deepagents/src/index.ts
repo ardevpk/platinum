@@ -1,5 +1,5 @@
 import { BaseSandbox, type BackendFactory, type ExecuteResponse, type FileDownloadResponse, type FileOperationError, type FileUploadResponse } from 'deepagents';
-import { Platinum, type PlatinumOptions, type Sandbox, type SandboxSpec } from '@platinum-dev/sdk';
+import { Platinum, PlatinumError, type PlatinumOptions, type Sandbox, type SandboxSpec } from '@platinum-dev/sdk';
 
 export interface PlatinumSandboxOptions extends PlatinumOptions {
   name?: string;
@@ -17,11 +17,13 @@ function timeout(options: PlatinumSandboxOptions): number {
   return ms;
 }
 function fileError(error: unknown): FileOperationError {
-  const msg = error instanceof Error ? error.message.toLowerCase() : '';
+  if (!(error instanceof PlatinumError) || error.status === 0 || error.status === 401 || error.status >= 500 || /sandbox|org|quota/.test(error.code ?? '')) throw error;
+  const msg = error.message.toLowerCase();
   if (/permission|eacces/.test(msg)) return 'permission_denied';
   if (/not found|no such file|enoent/.test(msg)) return 'file_not_found';
   if (/is a directory|eisdir/.test(msg)) return 'is_directory';
-  return 'invalid_path';
+  if (/invalid.*path|path.*invalid/.test(msg)) return 'invalid_path';
+  throw error;
 }
 
 /** Deep Agents' POSIX file tools and shell commands in a Platinum microVM. */

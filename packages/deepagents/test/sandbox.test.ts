@@ -60,3 +60,15 @@ test('factory creates distinct sandboxes and invalid timeouts make no API call',
   expect((await factory()).id).not.toBe((await factory()).id);
   for (const commandTimeoutMs of [0, -1, NaN, Infinity, 80_001, 1.5]) await expect(PlatinumSandbox.create({ ...f.options, commandTimeoutMs })).rejects.toThrow(RangeError);
 });
+
+test('infrastructure failures reject rather than blame the file path', async () => {
+  for (const [status, code, error] of [[401, 'unauthorized', 'Unauthorized'], [500, 'internal', 'Internal error'], [404, 'sandbox_not_found', 'Sandbox not found'], [403, 'forbidden', 'Org access forbidden']] as const) {
+    const f = fake();
+    let fail = false;
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => fail ? new Response(JSON.stringify({ code, error }), { status }) : f.options.fetch(input, init)) as typeof fetch;
+    const s = await PlatinumSandbox.create({ ...f.options, fetch: fetcher });
+    fail = true;
+    await expect(s.downloadFiles(['/a'])).rejects.toThrow();
+    await expect(s.uploadFiles([['/a', new Uint8Array()]] )).rejects.toThrow();
+  }
+});
