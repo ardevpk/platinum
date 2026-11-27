@@ -11,7 +11,7 @@ A volume is a named, persistent disk that outlives any sandbox. Mount it into ma
 A volume's type is fixed when you create it:
 
 - **`sharedfs`** (the default): one live file system. Every mount sees the others' writes within moments. Use it when sandboxes must share work live.
-- **`block`**: each mount works on its own copy, shared through [commits](#commit-and-pull). Pass `"type": "block"` to the REST API. The SDKs and CLI do not take a type: set a sync mode instead, which makes a `block` volume.
+- **`block`**: each mount works on its own copy, shared through [commits](#commit-and-pull). Pass `type: "block"`.
 
 Both types keep history. `create` fails with `volume_exists` when the name is taken. `open` returns the volume with that name, or creates a `block` volume.
 
@@ -20,7 +20,7 @@ import { Platinum } from "@platinum-dev/sdk";
 
 const client = new Platinum({ url: process.env.PT_API_URL, token: process.env.PT_TOKEN });
 const shared = await client.volumes.create("models");                     // sharedfs
-const disk = await client.volumes.create("builds", { syncMode: "drive" }); // block
+const disk = await client.volumes.create("builds", { type: "block" });    // block
 const vol = await client.volumes.open("data");                            // get, or create a block volume
 ```
 ```python
@@ -29,12 +29,12 @@ from platinum import Platinum
 
 client = Platinum(token=os.environ["PT_TOKEN"], api_url=os.environ["PT_API_URL"])
 shared = client.volumes.create("models")                  # sharedfs
-disk = client.volumes.create("builds", sync_mode="drive") # block
+disk = client.volumes.create("builds", type="block")      # block
 vol = client.volumes.open("data")                         # get, or create a block volume
 ```
 ```bash
 pt vol create models
-pt vol create builds --mode drive
+pt vol create builds --type block
 ```
 ```curl
 curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" \
@@ -357,13 +357,22 @@ History keeps the newest 50 commits and the last 7 days, thinned to one per 10 m
 A connected bucket fills a volume from objects under a prefix (import) and copies files you change back to the bucket (export). Supported: Amazon S3, Cloudflare R2, Google Cloud Storage (HMAC keys), Tigris, and any https S3 endpoint.
 
 ```ts
-// The TypeScript SDK does not connect buckets. Use the REST API.
+const vol = await client.volumes.create("datasets", {
+  source: { provider: "aws", bucket: "my-bucket", prefix: "train/", region: "eu-west-1", accessKeyId, secretAccessKey },
+});
+await vol.syncSource("export");                       // or "import"
+const s = await vol.source();                         // state, last_run, conflicts
+await vol.disconnectSource();
 ```
 ```python
-# The Python SDK does not connect buckets. Use the REST API.
+# The Python SDK does not connect buckets. Use the TypeScript SDK, the CLI or the REST API.
 ```
 ```bash
-# The CLI does not connect buckets. Use the REST API.
+export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
+pt vol create datasets --bucket my-bucket --prefix train/ --region eu-west-1
+pt vol source sync datasets --export
+pt vol source show datasets
+pt vol source disconnect datasets
 ```
 ```curl
 curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \

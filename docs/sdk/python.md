@@ -4,7 +4,7 @@ title: Python SDK
 description: The typed Python client for the Platinum API, in sync and async form.
 ---
 
-`platinum-sdk` is the typed Python client for the Platinum API. Use it in server-side Python. The [TypeScript SDK](typescript.md) has the same surface, except browser saved profiles.
+`platinum-sdk` is the typed Python client for the Platinum API. Use it in server-side Python. The [TypeScript SDK](typescript.md) has the same surface.
 
 ## Install
 
@@ -291,7 +291,7 @@ Start from `from_image()`, or a shortcut for Python, Node, Bun, Ubuntu, Debian, 
 
 | `client.secrets` | |
 |---|---|
-| `create(name, value, *, allow, headers, description=None, on_echo=None)` | Store a credential. Returns metadata. For [placeholder mode](../secrets.md#use-placeholder-mode), send `"mode": "placeholder"` with `client.request("POST", "/v1/secrets", json=…)` |
+| `create(name, value, *, allow, headers?, description?, on_echo?, mode?)` | Store a credential. Returns metadata. `mode` is `"header"` (default, needs `headers`) or `"placeholder"` |
 | `list(limit?, cursor?)` | `{items, total, cursor}` |
 | `get(id)` | Metadata and the secret's live bindings |
 | `update(id, description?, allow?, headers?, on_echo?)` | Edit metadata or routing |

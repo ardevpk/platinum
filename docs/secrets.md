@@ -116,10 +116,10 @@ The platform sets `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `SSL_CERT_FILE`, 
 
 Use placeholder mode for code that reads its key from an environment variable and that you do not want to change.
 
-The typed `secrets.create` and `pt secret create` do not take `mode` yet, so send the create request directly. The binding's `alias` names the variable.
+Create the secret with `mode: "placeholder"`. The binding's `alias` names the variable.
 
 ```ts
-const secret = await client.request("POST", "/v1/secrets", {
+const secret = await client.secrets.create({
   name: "openai",
   value: process.env.OPENAI_API_KEY!,        // the bare key, without "Bearer "
   allow: ["api.openai.com"],
@@ -134,19 +134,14 @@ await sbx.sh(`python3 -c "import os, urllib.request as u; print(u.urlopen(u.Requ
 ```
 
 ```python
-client.request("POST", "/v1/secrets", json={
-    "name": "openai",
-    "value": os.environ["OPENAI_API_KEY"],   # the bare key, without "Bearer "
-    "allow": ["api.openai.com"],
-    "mode": "placeholder",
-})
+client.secrets.create("openai", os.environ["OPENAI_API_KEY"],   # the bare key, without "Bearer "
+                      allow=["api.openai.com"], mode="placeholder")
 sbx = client.sandboxes.create(template="pt-base", wait_for_running=True,
                               secrets=[{"secret": "openai", "alias": "OPENAI_API_KEY"}])
 ```
 
 ```bash
-jq -n '{name: "openai", value: env.OPENAI_API_KEY, allow: ["api.openai.com"], mode: "placeholder"}' \
-  | pt api POST /v1/secrets -d -
+printf '%s' "$OPENAI_API_KEY" | pt secret create openai --allow api.openai.com --mode placeholder
 SBX=$(pt sandbox create -t pt-base -q)
 pt secret bind openai --sandbox $SBX --env-name OPENAI_API_KEY
 ```
