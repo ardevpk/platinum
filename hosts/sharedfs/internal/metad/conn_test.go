@@ -14,9 +14,10 @@ import (
 // Ordering of in-flight requests on one connection: per session on a mux
 // connection; within a session a lease's batches and release wait only for
 // that lease's earlier batches/release (never for shared requests, which may
-// be parked in a recall), shared requests wait for earlier batches and for
-// conflicting shared requests; reads wait only for conflicting shared
-// requests, never for batches (conn.go mustWait).
+// be parked in a recall), shared requests wait for conflicting shared
+// requests and, unless their sender orders them itself, for earlier batches;
+// reads wait only for conflicting shared requests, never for batches
+// (conn.go mustWait).
 func TestMustWait(t *testing.T) {
 	L := func(l uint64) []ckey { return []ckey{{"L" + string(rune('0'+l)), 'W'}} }
 	dn := []ckey{{"D1", 'M'}, {"d1/x", 'W'}}
@@ -49,6 +50,8 @@ func TestMustWait(t *testing.T) {
 		{"read after an unlease, direct conn", "", []ckey{{"i5", 'R'}}, 0, true, flight{keys: L(1), lease: 1}, false},
 		{"read after a conflicting write", "a", []ckey{{"d1/x", 'R'}}, 0, true, flight{sess: "a", keys: dn}, true},
 		{"read after an independent write", "a", []ckey{{"d2/y", 'R'}}, 0, true, flight{sess: "a", keys: dn}, false},
+		{"self-ordered op after a batch, same session", "a", dn, 0, true, flight{sess: "a", keys: L(1), lease: 1}, false},
+		{"self-ordered op after a conflicting op", "a", dn, 0, true, flight{sess: "a", keys: dn}, true},
 	}
 	for _, c := range cases {
 		f := c.f
@@ -81,6 +84,36 @@ func TestReadUnorderedNeedsClientFlag(t *testing.T) {
 		// against the session's in-flight batch: an ordered read waits for it
 		f := flight{sess: "a", keys: L1, lease: 1}
 		if got := mustWait("a", []ckey{{"d1/x", 'R'}}, 0, readUnordered(&c.r), &f); got == c.expect {
+			t.Errorf("%s: waits for the session's batch = %v, want %v", c.name, got, !c.expect)
+		}
+	}
+}
+
+// Mixed builds: only a mutation whose sender orders it after the leases it
+// depends on (ReqL.SO) skips the session's lease batches; an older client's
+// mutation, and SO on anything but a mutation, are ordered as before.
+func TestSelfOrderedNeedsClientFlag(t *testing.T) {
+	cases := []struct {
+		name   string
+		r      wire2.ReqL
+		expect bool
+	}{
+		{"new client create", wire2.ReqL{Req: wire2.Req{Op: wire2.OCreate}, SO: true}, true},
+		{"new client rename", wire2.ReqL{Req: wire2.Req{Op: wire2.ORename}, SO: true}, true},
+		{"new client publish", wire2.ReqL{Req: wire2.Req{Op: wire2.OPublish}, SO: true}, true},
+		{"older client create", wire2.ReqL{Req: wire2.Req{Op: wire2.OCreate}}, false},
+		{"older client setattr", wire2.ReqL{Req: wire2.Req{Op: wire2.OSetattr}}, false},
+		{"SO on a batch", wire2.ReqL{Req: wire2.Req{Op: wire2.OBatch}, SO: true}, false},
+		{"SO on an unlease", wire2.ReqL{Req: wire2.Req{Op: wire2.OUnlease}, SO: true}, false},
+	}
+	L1 := []ckey{{"L1", 'W'}}
+	dn := []ckey{{"D1", 'M'}, {"d1/x", 'W'}}
+	for _, c := range cases {
+		if got := selfOrdered(&c.r); got != c.expect {
+			t.Errorf("%s: selfOrdered = %v, want %v", c.name, got, c.expect)
+		}
+		f := flight{sess: "a", keys: L1, lease: 1}
+		if got := mustWait("a", dn, 0, selfOrdered(&c.r), &f); got == c.expect {
 			t.Errorf("%s: waits for the session's batch = %v, want %v", c.name, got, !c.expect)
 		}
 	}
