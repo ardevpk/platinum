@@ -368,6 +368,8 @@ type srvStats struct {
 	recallTimeouts, recallShared, recallGone   atomic.Int64
 	contEnter, contRefused, contExit           atomic.Int64
 	recallLat                                  tring // requester's wait per recall
+	flushes                                    atomic.Int64
+	flushLat                                   tring // an open's wait per flush request (ctoflush.go)
 	groups, groupBatches                       atomic.Int64
 	trashReclaimed, trashScans, trashClaims    atomic.Int64
 	access                                     accessStats
@@ -459,7 +461,7 @@ func (s *Server) Stats() map[string]any {
 	out := map[string]any{
 		"ops": ops, "volumes": vols, "overwrites": s.stats.overwrites.Load(), "merged_chunks": s.stats.mergedChunks.Load(), "merged_in_txn": s.stats.mergedInTxn.Load(), "lb_written": s.stats.lbWritten.Load(), "lb_bytes": s.stats.lbBytes.Load(), "resyncs": s.stats.resyncs.Load(),
 		"conns": s.stats.conns.Load(), "mux_conns": s.stats.muxConns.Load(), "durability": s.chunks.Durability(),
-		"recalls": s.stats.recalls.Load(), "recall_wait_us_total": s.stats.recallWaitUs.Load(), "recall_timeouts": s.stats.recallTimeouts.Load(), "recalls_shared": s.stats.recallShared.Load(), "recalls_gone": s.stats.recallGone.Load(), "contended_enter": s.stats.contEnter.Load(), "contended_refused": s.stats.contRefused.Load(), "contended_exit": s.stats.contExit.Load(), "recall_wait": s.stats.recallLat.pcts(), "reads": readStatsOut(), "batch_ops": s.stats.batchOps.Load(), "kv_retries": s.stats.kvRetries.Load(), "trash_reclaimed": s.stats.trashReclaimed.Load(), "trash_scans": s.stats.trashScans.Load(), "trash_claims": s.stats.trashClaims.Load(),
+		"recalls": s.stats.recalls.Load(), "recall_wait_us_total": s.stats.recallWaitUs.Load(), "recall_timeouts": s.stats.recallTimeouts.Load(), "recalls_shared": s.stats.recallShared.Load(), "recalls_gone": s.stats.recallGone.Load(), "contended_enter": s.stats.contEnter.Load(), "contended_refused": s.stats.contRefused.Load(), "contended_exit": s.stats.contExit.Load(), "recall_wait": s.stats.recallLat.pcts(), "flushes": s.stats.flushes.Load(), "flush_wait": s.stats.flushLat.pcts(), "reads": readStatsOut(), "batch_ops": s.stats.batchOps.Load(), "kv_retries": s.stats.kvRetries.Load(), "trash_reclaimed": s.stats.trashReclaimed.Load(), "trash_scans": s.stats.trashScans.Load(), "trash_claims": s.stats.trashClaims.Load(),
 		"groups": s.stats.groups.Load(), "group_batches": s.stats.groupBatches.Load(), "group_halvings": groupHalvings.Load(),
 		"hot_groups": hotGroups.Load(), "hot_ops": hotOps.Load(), "hot_shed": hotShed.Load(), "hot_fallback": hotFallback.Load(), "hot_fastfail": hotFastFail.Load(), "hot_parked": hotParked.Load(),
 		"chunks": cs.Stats(), "txn": txStats.out(), "live": s.live.out(), "gc": s.gcStats.out(),

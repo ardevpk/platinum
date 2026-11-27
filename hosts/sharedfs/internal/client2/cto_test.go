@@ -149,3 +149,38 @@ func TestOpenUnderOwnLeaseNoRoundTrip(t *testing.T) {
 		t.Fatalf("%d opens under the own lease asked metad", n)
 	}
 }
+
+// An open of a file under another mount's lease only asks that mount to
+// flush: the open reads the close it acknowledged, and the lease (cache,
+// local writes) stays with it.
+func TestOpenFlushKeepsRemoteLease(t *testing.T) {
+	a, b, _ := realPair(t, nil)
+	d := sharedMkdir(t, b, 1, "d")
+	ino, errno := b.LibCreateFile(d, "f", []byte("v0"))
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	b.requestLease(d, "test")
+	waitLease(t, b, d)
+	l := b.leaseFor(d)
+	for i := 1; i <= 3; i++ {
+		v := fmt.Sprintf("v%d under b's lease", i)
+		if errno := b.LibWriteFile(ino, []byte(v), true); errno != 0 {
+			t.Fatal(errno)
+		}
+		f, errno := a.OpenIno(ino, false)
+		if errno != 0 {
+			t.Fatalf("a open: %v", errno)
+		}
+		if got := readAllT(t, f); got != v {
+			t.Fatalf("a read %q, want b's close %q", got, v)
+		}
+		f.Close()
+	}
+	if b.stats.flushes.Load() == 0 {
+		t.Fatal("b was not asked to flush")
+	}
+	if b.leaseFor(d) != l || !l.usableNow() || b.stats.releases.Load() != 0 {
+		t.Fatalf("b lost its lease to a's opens (releases %d)", b.stats.releases.Load())
+	}
+}

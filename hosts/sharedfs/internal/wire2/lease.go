@@ -17,6 +17,11 @@ const (
 	OUnlease = "unlease" // Ino, Gen → release (ok either way)
 	OBatch   = "batch"   // Lease (dir), Gen, Ops → one txn, all-or-nothing; RespL{Results, Expires}
 	OPing    = "ping"    // → empty RespL without a transaction (liveness probe)
+	// OFlushed: Ino, Gen, FlushSeq → the holder committed every op it had
+	// acknowledged when it received flush request FlushSeq (Recall.Flush)
+	// and keeps the lease. An older metad answers EINVAL (unknown op): the
+	// holder then releases, as for a recall.
+	OFlushed = "flushed"
 
 	FRecall byte = 28 // metad → holder: Recall; flush + unlease
 
@@ -32,8 +37,10 @@ type ReqL struct {
 	// the session's lease batches. A client without it (an older build) is
 	// ordered as before.
 	RB  bool   `json:"rb,omitempty"`
-	Gen uint64 `json:"gen,omitempty"` // OBatch / OUnlease: lease generation
-	Ops []Req  `json:"ops,omitempty"` // OBatch: nested ops, applied in order
+	Gen uint64 `json:"gen,omitempty"` // OBatch / OUnlease / OFlushed: lease generation
+	// OFlushed: the flush request answered (Recall.Seq)
+	FlushSeq uint64 `json:"fsq,omitempty"`
+	Ops      []Req  `json:"ops,omitempty"` // OBatch: nested ops, applied in order
 	// ReclaimEp (OBatch / OUnlease): act as this earlier epoch of the same
 	// client id (a restarted client replays its previous process's journal).
 	ReclaimEp string `json:"rep,omitempty"`
@@ -108,6 +115,12 @@ type RespL struct {
 type Recall struct {
 	Ino uint64 `json:"ino"`
 	Gen uint64 `json:"gen"`
+	// Flush: an open of a file in the subtree (close-to-open) asks only
+	// for a flush: commit every op acknowledged so far, answer OFlushed
+	// with Seq, and keep the lease. A holder that does not know the field
+	// releases, which satisfies the open too.
+	Flush bool   `json:"fl,omitempty"`
+	Seq   uint64 `json:"fsq,omitempty"`
 	// on a mux connection: the session the recall is for (mux.go)
 	Cid string `json:"cid,omitempty"`
 	Ep  string `json:"ep,omitempty"`

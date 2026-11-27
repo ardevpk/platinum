@@ -180,6 +180,9 @@ type lease struct {
 	lastStamp   string
 
 	fmu sync.Mutex // one batch in flight per lease, in order
+
+	flushWant uint64 // highest flush request received (flushForOpen); l.mu
+	flushing  bool   // a flushForOpen round is running; l.mu
 }
 
 type deleg struct {
@@ -1687,6 +1690,15 @@ func (c *Client) onRecall(rc wire2.Recall) {
 	defer func() { c.stats.recallLat.add(time.Since(t0)) }()
 	d := c.dl
 	d.lmu.Lock()
+	if rc.Flush {
+		// an open elsewhere: commit what was acknowledged, keep the lease
+		if l := d.leases[rc.Ino]; l != nil && l.gen == rc.Gen {
+			d.lmu.Unlock()
+			c.flushForOpen(l, rc.Seq)
+			return
+		}
+		// not (or no longer) ours: answered like a recall of that grant
+	}
 	d.hot[rc.Ino] = time.Now().Add(30 * time.Second) // someone else works here
 	l := d.leases[rc.Ino]
 	if l == nil || (rc.Gen != 0 && l.gen != rc.Gen) {
@@ -1699,6 +1711,44 @@ func (c *Client) onRecall(rc wire2.Recall) {
 	}
 	d.lmu.Unlock()
 	c.release(l, "recall", time.Now().Add(l.ttl))
+}
+
+// flushForOpen answers flush request seq (Recall.Flush): every op acknowledged
+// before it was received is committed, then OFlushed tells metad, and the
+// lease stays. Requests arriving during a flush are answered by the next
+// round (one round in flight per lease). If the flush cannot finish within
+// the TTL, or metad does not know OFlushed (an older build), the lease is
+// released as for a recall, which answers the open too.
+func (c *Client) flushForOpen(l *lease, seq uint64) {
+	c.stats.flushes.Add(1)
+	l.mu.Lock()
+	l.flushWant = max(l.flushWant, seq)
+	if l.flushing {
+		l.mu.Unlock()
+		return
+	}
+	l.flushing = true
+	l.mu.Unlock()
+	for {
+		l.mu.Lock()
+		want := l.flushWant // received before this round's sync: covered by it
+		l.mu.Unlock()
+		ok := c.syncLeaseBy(l, time.Now().Add(l.ttl), false) == 0
+		if ok {
+			_, errno := c.callL(wire2.ReqL{Req: wire2.Req{Op: wire2.OFlushed, Ino: l.dir}, Gen: l.gen, FlushSeq: want})
+			ok = errno == 0
+		}
+		l.mu.Lock()
+		if !ok || l.flushWant == want {
+			l.flushing = false
+			l.mu.Unlock()
+			if !ok {
+				c.release(l, "flush for an open", time.Now().Add(l.ttl))
+			}
+			return
+		}
+		l.mu.Unlock()
+	}
 }
 
 // flushCovering waits until the leases covering any of dirs have committed

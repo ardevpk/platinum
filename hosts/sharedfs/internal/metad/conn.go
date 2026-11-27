@@ -429,8 +429,8 @@ func (c *conn) reader() {
 		case wire2.OBatch:
 			lease = reqL.Lease
 			keys = []ckey{{"L" + strconv.FormatUint(lease, 10), 'W'}}
-		case wire2.OUnlease:
-			// a release orders after the lease's earlier batches (mustWait)
+		case wire2.OUnlease, wire2.OFlushed:
+			// a release (a flush answer) orders after the lease's earlier batches (mustWait)
 			lease = reqL.Ino
 			keys = []ckey{{"L" + strconv.FormatUint(lease, 10), 'W'}}
 		}

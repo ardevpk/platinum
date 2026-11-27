@@ -45,6 +45,7 @@ type Volume struct {
 	rpend map[string][]wire2.Recall // recalls posted here, not yet taken by a watcher
 	rdone kicks                     // a dir's lease released through this metad
 	cont  contended                 // contended dirs' writers seen here (contend.go)
+	fdone kicks                     // a dir's flush answered through this metad (ctoflush.go)
 
 	tail   atomic.Pointer[tailer]
 	tailMu sync.Mutex
@@ -301,6 +302,8 @@ func (v *Volume) do(cid, ep string, at []byte, req *wire2.Req) (resp *wire2.Resp
 	}()
 	deadline := time.Now().Add(v.ttl() + 5*time.Second)
 	kvRetries := 0
+	var pass *ctoPass // an open's answered flush request (ctoflush.go)
+	escalated := false
 	for round := 0; ; round++ {
 		// admission per attempt: an op fenced by another client's lease
 		// waits for the recall OUTSIDE the shared slots and key queues (a
@@ -311,7 +314,7 @@ func (v *Volume) do(cid, ep string, at []byte, req *wire2.Req) (resp *wire2.Resp
 		var le *leasedErr
 		h := ShedHook.Load()
 		shed := h != nil && (*h)(round)
-		if shed || !v.admitShared(cid, ep, req, func() { resp, n, le = v.attempt(cid, ep, at, req) }) {
+		if shed || !v.admitShared(cid, ep, req, func() { resp, n, le = v.attempt(cid, ep, at, req, pass) }) {
 			if kvRetries > 0 {
 				// an earlier attempt failed in the store and may have
 				// committed: "shed, nothing done" would be a lie; the client
@@ -342,6 +345,15 @@ func (v *Volume) do(cid, ep string, at []byte, req *wire2.Req) (resp *wire2.Resp
 			return &wire2.Resp{Errno: wire2.EBUSY, Detail: le.Error()}, attempts
 		}
 		_ = round
+		if req.CTO && req.Op == wire2.OGetattr && at == nil && !escalated {
+			if pass == nil || pass.dir != le.dir || pass.gen != le.l.Gen {
+				// an open: the holder need only flush (ctoflush.go)
+				pass = v.flushAndWait(le, cid)
+				continue
+			}
+			// flushed for, and still not answered: recall as before
+			escalated = true
+		}
 		v.recallAndWait(le, cid)
 	}
 }
@@ -371,7 +383,7 @@ func kvr(r *wire2.Resp, err error) *kvResp {
 	return &kvResp{Resp: *r, KV: err != nil && !errors.As(err, &ee)}
 }
 
-func (v *Volume) attempt(cid, ep string, at []byte, req *wire2.Req) (*kvResp, int, *leasedErr) {
+func (v *Volume) attempt(cid, ep string, at []byte, req *wire2.Req, pass *ctoPass) (*kvResp, int, *leasedErr) {
 	var le *leasedErr
 	switch req.Op {
 	case wire2.OLookup, wire2.OGetattr, wire2.OReaddir, wire2.OGetChunks, wire2.OStatfs, wire2.OGetxattrs:
@@ -399,10 +411,17 @@ func (v *Volume) attempt(cid, ep string, at []byte, req *wire2.Req) (*kvResp, in
 				c.ro = true
 				c.prefetchCTO(req) // the whole check in one round trip (ctoread.go)
 				if err := c.fenceIno(req.Ino); err != nil {
-					if errors.As(err, &le) {
-						return nil, nil // recalled below, then read again
+					if !errors.As(err, &le) {
+						return nil, err
 					}
-					return nil, err
+					if !c.flushPassed(pass, le) {
+						return nil, nil // flushed (or recalled) below, then read again
+					}
+					// the holder flushed for this open: every op it
+					// acknowledged before the open is in this snapshot.
+					// No other client's live lease is above it (grants
+					// never nest leases of different clients).
+					le = nil
 				}
 			}
 			res, err := c.read()

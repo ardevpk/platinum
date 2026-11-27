@@ -273,9 +273,9 @@ func (c *txc) walkFence(dir uint64) error {
 	if dir == 0 || c.at != nil {
 		return nil
 	}
-	noteCont := c.batchLease == 0 && c.v.cont.n.Load() > 0
+	noteCont := c.mut && c.batchLease == 0 && c.v.cont.n.Load() > 0 // writes only: an open flushes, it no longer recalls
 	if noteCont {
-		c.v.cont.note(dir, c.cid, c.now) // a write (or an open) in a contended dir
+		c.v.cont.note(dir, c.cid, c.now) // a write in a contended dir
 	}
 	if !c.leasesExist() {
 		if noteCont {
@@ -510,7 +510,7 @@ func (v *Volume) doL(cid, ep string, at []byte, r *wire2.ReqL) *wire2.RespL {
 		out.ID = r.ID
 		v.srv.stats.record(r.Op, time.Since(t0), 1, out.Errno)
 		return out
-	case wire2.OLease, wire2.ORenew, wire2.OUnlease, wire2.OBatch, wire2.OFork, wire2.OSnapshot, wire2.OSnapshots,
+	case wire2.OLease, wire2.ORenew, wire2.OUnlease, wire2.OFlushed, wire2.OBatch, wire2.OFork, wire2.OSnapshot, wire2.OSnapshots,
 		wire2.OLand, wire2.OLock, wire2.OUnlock, wire2.OUnsnapshot, wire2.ORetain:
 		if at != nil && r.Op != wire2.OSnapshots {
 			return &wire2.RespL{Resp: wire2.Resp{ID: r.ID, Errno: wire2.EROFS, Detail: "time-travel session is read-only"}}
@@ -546,6 +546,8 @@ func (v *Volume) doL(cid, ep string, at []byte, r *wire2.ReqL) *wire2.RespL {
 			out, attempts = v.renew(cid, ep, r.Done)
 		case wire2.OUnlease:
 			out, attempts = v.unlease(cid, ep, r.Ino, r.Gen)
+		case wire2.OFlushed:
+			out, attempts = v.flushed(cid, ep, r.Ino, r.Gen, r.FlushSeq)
 		case wire2.OBatch:
 			if h := testGroupHold.Load(); h != nil {
 				(*h)(r.Lease)
@@ -703,6 +705,8 @@ func (v *Volume) release(c *txc, dir uint64) {
 	c.tx.Clear(k.lease(dir))
 	c.tx.Clear(k.rqt(dir))
 	c.tx.Clear(k.lexp(dir))
+	c.tx.Clear(k.lflq(dir))
+	c.tx.Clear(k.lfl(dir))
 	c.tx.Clear(k.lby(c.cid, c.ep, dir))
 	c.tx.Clear(k.rq(c.cid, c.ep, dir))
 	for _, a := range c.ancestors(dir) {
@@ -1220,7 +1224,7 @@ func (v *Volume) recallAndWait(le *leasedErr, by string) {
 func (c *conn) recallWatcher(cid, ep string, stop chan struct{}, tag bool) {
 	k, kv := c.v.k, c.srv.kv
 	defer c.v.rkick.fire(cid + "\x00" + ep) // drop the kick entry
-	sent := map[[2]uint64]bool{}
+	sent := map[[3]uint64]bool{}            // (dir, gen, flush request; 0 = recall)
 	for {
 		type st struct {
 			bell []byte
@@ -1236,7 +1240,9 @@ func (c *conn) recallWatcher(cid, ep string, stop chan struct{}, tag bool) {
 			for _, kv := range mustRange(tx.GetRange(b, e, 0)) {
 				d, _, err := decodeInt(kv.Key[len(pre):])
 				if err == nil {
-					rs = append(rs, wire2.Recall{Ino: d, Gen: uint64(leInt(kv.Value))})
+					rc := decRq(kv.Value) // a recall, or a flush request (ctoflush.go)
+					rc.Ino = d
+					rs = append(rs, rc)
 				}
 			}
 			return st{must(bf), rs}, nil
@@ -1254,8 +1260,8 @@ func (c *conn) recallWatcher(cid, ep string, stop chan struct{}, tag bool) {
 		s := r.(st)
 		var out []wire2.Recall
 		for _, rc := range s.rs {
-			if !sent[[2]uint64{rc.Ino, rc.Gen}] {
-				sent[[2]uint64{rc.Ino, rc.Gen}] = true
+			if !sent[[3]uint64{rc.Ino, rc.Gen, rc.Seq}] {
+				sent[[3]uint64{rc.Ino, rc.Gen, rc.Seq}] = true
 				if tag {
 					rc.Cid, rc.Ep = cid, ep
 				}
@@ -1265,8 +1271,8 @@ func (c *conn) recallWatcher(cid, ep string, stop chan struct{}, tag bool) {
 		send := func(rs []wire2.Recall) {
 			var out []wire2.Recall
 			for _, rc := range rs {
-				if !sent[[2]uint64{rc.Ino, rc.Gen}] {
-					sent[[2]uint64{rc.Ino, rc.Gen}] = true
+				if !sent[[3]uint64{rc.Ino, rc.Gen, rc.Seq}] {
+					sent[[3]uint64{rc.Ino, rc.Gen, rc.Seq}] = true
 					if tag {
 						rc.Cid, rc.Ep = cid, ep
 					}
