@@ -165,6 +165,9 @@ func TestContendedOtherWriterKeepsShared(t *testing.T) {
 	recall("x1")
 	time.Sleep(cool + 50*time.Millisecond)
 	recall("x2")
+	// leases exist elsewhere (the normal case), so writes walk their fences
+	c := e.dial("v", "C", false, "")
+	c.mustLease(c.ok(mkdir(root, "celse")).Inode.Ino)
 	// B writes in a subdir (still inside the contended dir's subtree)
 	sub := b.ok(mkdir(d, "bsub")).Inode.Ino
 	end := time.Now().Add(4 * cool)
@@ -180,4 +183,27 @@ func TestContendedOtherWriterKeepsShared(t *testing.T) {
 		t.Fatalf("lease on an uncontended subdir: %d %s", r.Errno, r.Detail)
 	}
 	_ = e
+}
+
+// TestContendedForgetsIdle: a tracked dir no two clients wrote for 8 x Cool
+// is forgotten (the volume's writes stop noting walks); one two clients
+// still write is kept.
+func TestContendedForgetsIdle(t *testing.T) {
+	base := time.Second
+	var s contended
+	now := int64(1000 * time.Second)
+	s.enter(1, now, now, base, "A", "B")
+	s.enter(2, now, now, base, "A", "B")
+	for i := 1; i <= 10; i++ {
+		now += int64(base)
+		s.note(1, "A", now) // one writer only
+		s.note(2, "A", now)
+		s.note(2, "B", now) // two writers
+	}
+	if _, ok := s.m[1]; ok {
+		t.Fatal("dir with one writer for 10 x Cool still tracked")
+	}
+	if _, ok := s.m[2]; !ok || s.n.Load() != 1 {
+		t.Fatalf("dir two clients write was dropped (n %d)", s.n.Load())
+	}
 }

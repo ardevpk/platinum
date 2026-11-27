@@ -278,14 +278,7 @@ func (c *txc) walkFence(dir uint64) error {
 		c.v.cont.note(dir, c.cid, c.now) // a write in a contended dir
 	}
 	if !c.leasesExist() {
-		if noteCont {
-			// no lease to fence by, but a contended dir above still
-			// learns of the write (only while this metad tracks one)
-			for _, a := range c.ancestors(dir) {
-				c.v.cont.note(a, c.cid, c.now)
-			}
-		}
-		return nil
+		return nil // no walk (no reads) only to tell a contended dir further up
 	}
 	c.walks++
 	gt := c.v.gt.Load()
@@ -364,9 +357,18 @@ func (c *txc) subtreeFence(dir uint64) error {
 // never fenced: see "Reads are never fenced" above).
 func (c *txc) fenceOp() error {
 	r := c.req
-	if c.at != nil || (!c.leasesExist() && c.v.cont.n.Load() == 0) {
-		// no lease anywhere, and no contended dir tracked here that the
-		// walk would tell of this write (walkFence)
+	if c.at != nil {
+		return nil
+	}
+	if !c.leasesExist() {
+		// no lease anywhere: nothing fences. A contended dir tracked here
+		// still learns of a write in it (no reads: the op's own dirs only;
+		// a writer deeper down is unseen, which can only end the mode
+		// early: one more recall, then back at a longer window)
+		if c.mut && c.v.cont.n.Load() > 0 {
+			c.v.cont.note(r.Parent, c.cid, c.now)
+			c.v.cont.note(r.Parent2, c.cid, c.now)
+		}
 		return nil
 	}
 	childDir := func(p uint64, n string) uint64 {
@@ -1172,7 +1174,7 @@ func (v *Volume) recallAndWait(le *leasedErr, by string) {
 		return nil, nil
 	})
 	if gone != true && entered {
-		v.cont.enter(le.dir, contSince, time.Now().UnixNano(), le.l.Cid, by)
+		v.cont.enter(le.dir, contSince, time.Now().UnixNano(), v.coolDur(), le.l.Cid, by)
 		v.srv.stats.contEnter.Add(1)
 		log.Printf("metad vol=%s contended dir=%d holder=%s by=%s: no leases until one client writes it alone", v.name, le.dir, le.l.Cid, by)
 	}
