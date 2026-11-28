@@ -1255,3 +1255,19 @@ test('browser profiles: create, list, get, upload, download, delete, save and cr
   expect(JSON.parse(calls[6].body as string)).toEqual({ profile_id: 'bpf_1' });
   await expect(dn.browsers.profiles.get('../x')).rejects.toMatchObject({ code: 'invalid_resource_id' });
 });
+
+test('exec, sh and runCode send ?resume=true only when asked, and allow the start time', async () => {
+  const { dn, calls } = client(() => json(200, { result: { stdout: 'ok\n', exit_code: 0 }, stdout: 'ok\n', exit_code: 0 }));
+  const sbx = new Sandbox(dn, 'sbx_1');
+  await sbx.exec('echo ok');
+  await sbx.exec(['echo', 'ok'], { resume: true });
+  await sbx.sh('echo ok', { resume: true });
+  await sbx.runCode('print(1)', { resume: true });
+  expect(calls.map((c) => c.url.pathname + c.url.search)).toEqual([
+    '/v1/sandboxes/sbx_1/exec',
+    '/v1/sandboxes/sbx_1/exec?resume=true',
+    '/v1/sandboxes/sbx_1/exec?resume=true',
+    '/v1/sandboxes/sbx_1/run-code?resume=true',
+  ]);
+  expect(JSON.parse(calls[1].body as string)).toEqual({ cmd: ['echo', 'ok'], timeout_ms: 30_000 });
+});
