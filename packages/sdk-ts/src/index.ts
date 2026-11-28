@@ -717,6 +717,15 @@ export interface SandboxUpdate {
   auto_resume?: boolean;
 }
 
+/** An API key confined to one sandbox (`Sandbox.createKey()`). */
+export interface SandboxKey {
+  id: string; name: string; prefix: string; scopes: string[]; sandbox_id: string;
+  /** The key that minted this one; null when a session did. */
+  parent_key_id: string | null; created_at: string; expires_at: string;
+}
+/** createKey()'s answer: the key plus its token, returned only once. */
+export interface SandboxKeyMinted extends SandboxKey { token: string }
+
 export interface SandboxState {
   id: string;
   /** Display label, or null when none was set (fall back to `id`). */
@@ -780,6 +789,11 @@ export interface SandboxState {
 
 /** Result of exec/sh/runCode. stdout/stderr are ALWAYS strings — the in-VM
  *  agent omits empty fields on the wire and the SDK normalizes them back. */
+/** One output of a context cell (`runCode(code, { context })`). */
+export interface CellResult { type: string; data: string }
+/** The exception a context cell raised. `ContextLost`: the interpreter exited during the cell. */
+export interface CellException { name: string; value: string; traceback: string }
+
 export class ExecResult {
   constructor(
     public readonly stdout: string,
@@ -796,6 +810,17 @@ export class ExecResult {
     /** True when `timeout_ms` above is a clamped-down version of what this call
      *  asked for. Absent (undefined) whenever the request was honoured as sent. */
     public readonly timeout_ms_clamped?: boolean,
+    /** runCode with `context` only: the cell's outputs (the last expression's value
+     *  as text/plain, plus text/html, text/markdown or image/png when it offers
+     *  them; matplotlib figures as image/png, base64). */
+    public readonly results?: CellResult[],
+    /** runCode with `context` only: the exception the cell raised, or null. */
+    public readonly exception?: CellException | null,
+    /** runCode with `context` only: this call started the context's interpreter,
+     *  so state from earlier calls is gone (first use, `reset`, or a cold boot). */
+    public readonly context_started?: boolean,
+    /** runCode with `context` only: the cell was interrupted at the deadline. */
+    public readonly timed_out?: boolean,
   ) {}
 
   /** Throw if exit_code != 0 (analogous to subprocess.check_output). */
@@ -1932,6 +1957,26 @@ export class Sandbox {
   async setEnv(env: Record<string, string | null>): Promise<{ id: string; env_var_keys: string[]; applies: string; detail: string }> {
     return this.client.request('PATCH', `/v1/sandboxes/${this.id}/env`, { env });
   }
+  /** Mint an API key confined to this sandbox (scope `sandbox:<id>`): it acts on
+   *  this sandbox and its direct children, and creates sandboxes only as its
+   *  children. Called with a key that is itself confined to a sandbox, it works
+   *  only on that sandbox's direct children, so each level of an agent tree
+   *  gets its own, narrower key. Expires in 24 h by default, at most 30 days,
+   *  never after the calling key. `token` is returned only here. */
+  async createKey(opts?: { name?: string; expiresAt?: string | Date }): Promise<SandboxKeyMinted> {
+    const expires_at = opts?.expiresAt instanceof Date ? opts.expiresAt.toISOString() : opts?.expiresAt;
+    return this.client.request('POST', `/v1/sandboxes/${this.id}/keys`,
+      { ...(opts?.name ? { name: opts.name } : {}), ...(expires_at ? { expires_at } : {}) });
+  }
+  /** The live keys confined to this sandbox that createKey() minted. */
+  async listKeys(): Promise<SandboxKey[]> {
+    const r = await this.client.request<{ keys: SandboxKey[] }>('GET', `/v1/sandboxes/${this.id}/keys`);
+    return r.keys ?? [];
+  }
+  /** Revoke one of this sandbox's keys, and every key minted from it. */
+  async revokeKey(keyId: string): Promise<{ id: string; revoked: boolean }> {
+    return this.client.request('DELETE', `/v1/sandboxes/${this.id}/keys/${encodeURIComponent(keyId)}`);
+  }
   /** Whether an inbound request to an exposed port may wake this sandbox while
    *  it is stopped or archived. Off = only start()/resume() bring it back. */
   async setAutoResume(enabled: boolean): Promise<SandboxState> {
@@ -2045,18 +2090,22 @@ export class Sandbox {
   }
   /** POST /v1/sandboxes/:id/run-code — run a snippet. When `lang` is omitted
    *  the sandbox's create-time `language` applies (server default: python). */
-  async runCode(code: string, opts?: { lang?: ExecLang; timeoutMs?: number; signal?: AbortSignal; resume?: boolean }): Promise<ExecResult> {
+  /** With `context`, it runs in that named Python interpreter, which keeps
+   *  variables, imports and loaded data from one call to the next, and the
+   *  result carries `results` and `exception`. `reset` starts the context
+   *  fresh first. */
+  async runCode(code: string, opts?: { lang?: ExecLang; timeoutMs?: number; signal?: AbortSignal; resume?: boolean; context?: string; reset?: boolean }): Promise<ExecResult> {
     const timeoutMs = opts?.timeoutMs ?? 30_000;
     // Sent as asked; see exec() above for why an over-budget value is not
     // refused here.
     // `lang: undefined` is dropped by JSON.stringify → server-side fallback applies.
-    const r = await this.client.request<{ stdout?: string; stderr?: string; exit_code?: number; error?: string; duration_ms?: number; lang?: string; timeout_ms?: number; timeout_ms_clamped?: boolean }>(
+    const r = await this.client.request<{ stdout?: string; stderr?: string; exit_code?: number; error?: string; duration_ms?: number; lang?: string; timeout_ms?: number; timeout_ms_clamped?: boolean; results?: CellResult[]; exception?: CellException | null; context_started?: boolean; timed_out?: boolean }>(
       'POST', `/v1/sandboxes/${this.id}/run-code${resumeQuery(opts?.resume)}`,
-      { code, lang: opts?.lang, timeout_ms: timeoutMs },
+      { code, lang: opts?.lang, timeout_ms: timeoutMs, context: opts?.context, ...(opts?.reset ? { reset: true } : {}) },
       { timeoutMs: timeoutMs + 10_000 + resumeSlackMs(opts?.resume), signal: opts?.signal },
     );
     return new ExecResult(r.stdout ?? '', r.stderr ?? '', r.exit_code ?? 0, r.error, r.duration_ms, r.lang,
-      r.timeout_ms, r.timeout_ms_clamped);
+      r.timeout_ms, r.timeout_ms_clamped, r.results, r.exception, r.context_started, r.timed_out);
   }
 
   // ── networking ──

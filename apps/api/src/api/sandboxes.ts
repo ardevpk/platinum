@@ -129,6 +129,7 @@ import { regionalCreate } from '../regionalCreate';
 import { directoryMatters, volumeInOtherRegion } from '../vol/directory';
 import { resolveVolume } from '../vol/service';
 import { scopedSandboxIds, confinementRoots, confinedCopyParent, inScope } from '../sandboxScope';
+import { CODE_CONTEXT_RE, CODE_CONTEXTS_MAX, CLIENT_NO_KERNEL, CLIENT_KERNEL_DIED, CONTEXT_CODE_MAX, COUNT_CONTEXTS_SH, KERNEL_PY, KERNEL_START_WAIT_S, clientArgv, parseCellReply, resetContextSh } from '../codeContext';
 import { sweepFailedSandboxes } from '../sweepFailed';
 import { isGuestIpConflict } from '../buildRetry';
 import { scheduleAvoidingGuestIp } from '../guestIpPlacement';
@@ -172,7 +173,8 @@ import { settleBootImages, hostMeetsVol, mayWriteVolumes, mountScopeAllowed, mou
 // reach one S3 helper drags the whole sandbox tree into that module's tests.
 import { proveBackupObject } from '../s3';
 import { eq, and, sql as sqlExpr } from 'drizzle-orm';
-import { orgScope, isCrossOrgActor, waitForCommand, UNARCHIVE_INLINE_WAIT_MS } from './_helpers';
+import { orgScope, isCrossOrgActor, waitForCommand, UNARCHIVE_INLINE_WAIT_MS, refuseOAuth } from './_helpers';
+import { mintSandboxKey, listSandboxKeys, revokeSandboxKey } from '../sandboxKeys';
 import {
   sandboxSecretsRoute, parseAttachSpecs, resolveAttachSet, sandboxSecretsState,
   committedCreateSecretsQueries, committedCreateSecretsState,
@@ -949,6 +951,12 @@ const ScheduleBody = z.object({
 
 const schedulesOff = (c: any) => err(c, 403, 'schedules_not_enabled', 'schedules are not enabled in this environment');
 
+// POST /:id/keys (sandboxKeys.ts): a key confined to this sandbox.
+const SandboxKeyBody = z.object({
+  name: z.string().min(1).max(120).optional(),
+  expires_at: z.string().datetime({ offset: true }).optional(),
+}).strict();
+
 const ExecBody = z.object({
   cmd: z.union([z.string().min(1), z.array(z.string()).min(1)]).transform(
     (v) => Array.isArray(v) ? v : ['sh', '-c', v],
@@ -1554,6 +1562,58 @@ async function execInvmRetry(sandboxId: string, cmd: string[], timeoutMs: number
       if (isRpcReplyTooLarge(retryErr)) throw retryErr;
       return null;
     }
+  }
+}
+
+/**
+ * One cell in a code context (codeContext.ts): the client asks the context's
+ * interpreter; when none listens, one is started as a managed process with the
+ * sandbox's env and the client asks again. Returns the HTTP status and the body
+ * the run-code route answers with (duration, lang and context are added there).
+ */
+async function runInCodeContext(
+  sbx: { id: string; metadata?: unknown }, name: string, code: string, timeoutMs: number, deadlineAt: number, reset: boolean,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const exitOf = (r: { exit_code?: number; ok?: boolean }) => r.exit_code ?? (r.ok ? 0 : 1);
+  try {
+    if (reset) await execInvmRetry(sbx.id, ['sh', '-c', resetContextSh(name)], 10_000, deadlineAt);
+    let started = false;
+    let r = await execInvmRetry(sbx.id, clientArgv(name, code, timeoutMs, 0), timeoutMs, deadlineAt);
+    if (r && exitOf(r) === CLIENT_NO_KERNEL) {
+      const n = await execInvmRetry(sbx.id, ['sh', '-c', COUNT_CONTEXTS_SH], 10_000, deadlineAt);
+      if (n && Number(String(n.stdout ?? '').trim()) >= CODE_CONTEXTS_MAX) {
+        return { status: 409, body: { error: `this sandbox runs ${CODE_CONTEXTS_MAX} code contexts, the most it may; reset one or reuse its name`, code: 'too_many_contexts' } };
+      }
+      const merged: Record<string, string> = { ...(await sandboxEnvCached(sbx as any)), MPLBACKEND: 'Agg', PYTHONUNBUFFERED: '1' };
+      const env = Object.entries(merged).filter(([k, v]) => GUEST_ENV_KEY_RE.test(k) && typeof v === 'string' && !k.includes('\0') && !v.includes('\0'))
+        .map(([k, v]) => `${k}=${v}`);
+      const unsetKeys = envUnsetKeys(sbx.metadata as any, merged);
+      const cmd = ['python3', '-c', KERNEL_PY, name];
+      const p = await procStart(sbx.id, { cmd: unsetKeys.length ? [...envArgv({}, unsetKeys), ...cmd] : cmd, env, timeoutMs: 0 });
+      if (!p.ok) return { status: 502, body: { error: `the context's interpreter did not start: ${(p as any).error ?? 'unknown'}`, code: 'context_start_failed' } };
+      started = true;
+      r = await execInvmRetry(sbx.id, clientArgv(name, code, timeoutMs, KERNEL_START_WAIT_S), timeoutMs, deadlineAt);
+    }
+    if (!r) return { status: 502, body: { stdout: '', stderr: '', exit_code: -1, error: 'exec failed' } };
+    const exit = exitOf(r);
+    if (exit === CLIENT_KERNEL_DIED || exit === CLIENT_NO_KERNEL) {
+      return { status: 200, body: {
+        stdout: '', stderr: String(r.stderr ?? ''), exit_code: 1, results: [], context_started: started,
+        exception: { name: 'ContextLost', value: 'the context\'s interpreter exited during the cell; the next call starts it fresh', traceback: '' },
+      } };
+    }
+    const reply = exit === 0 ? parseCellReply(String(r.stdout ?? '')) : null;
+    if (!reply) {
+      return { status: 502, body: { stdout: String(r.stdout ?? ''), stderr: String(r.stderr ?? ''), exit_code: exit, error: 'the context client gave no reply', code: 'context_failed' } };
+    }
+    return { status: 200, body: {
+      stdout: reply.stdout, stderr: reply.stderr, exit_code: reply.error ? 1 : 0, results: reply.results,
+      exception: reply.error, context_started: started,
+      ...(reply.timed_out ? { timed_out: true } : {}), ...(reply.results_truncated ? { results_truncated: true } : {}),
+    } };
+  } catch (e) {
+    if (isRpcReplyTooLarge(e)) return { status: 413, body: { ...execOutputTooLarge() } };
+    throw e;
   }
 }
 
@@ -8722,6 +8782,44 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     return c.json({ id: scheduleId, deleted: true });
   })
 
+  // ── delegated keys ───────────────────────────────────────────────────────
+  // A key confined to this sandbox (scope sandbox:<id>). A caller whose own key
+  // is confined to a sandbox mints only for that sandbox's direct children, so a
+  // tree of agents hands each level its own, narrower key (sandboxKeys.ts).
+  // docs/api-keys.md#hand-a-child-sandbox-its-own-key.
+  .post('/:id/keys', async (c) => {
+    { const no = refuseOAuth(c, 'minting an API key'); if (no) return no; }
+    const { sbx, auth, id } = await loadSbxLite(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    if (auth.impersonatedBy) return err(c, 403, 'impersonated_session', 'an impersonation session cannot mint API keys');
+    let body: z.infer<typeof SandboxKeyBody>;
+    try { body = SandboxKeyBody.parse(await c.req.json().catch(() => ({}))); }
+    catch (e: any) { return err(c, 400, 'bad_request', e?.issues?.[0]?.message ?? 'invalid body'); }
+    const r = await mintSandboxKey(auth, { id, orgId: sbx.orgId },
+      { name: body.name, expiresAt: body.expires_at ? new Date(body.expires_at) : undefined });
+    if (!r.ok) return c.json({ error: r.error, code: r.code, ...(r.extra ?? {}) }, r.status);
+    await writeAudit(c, 'apikey.created', {
+      resourceType: 'apikey', resourceId: r.key.id, sync: true, orgId: sbx.orgId,
+      metadata: { name: r.key.name, scopes: r.key.scopes, sandbox_id: id, parent_key_id: r.key.parent_key_id, expiresAt: r.key.expires_at },
+    });
+    return c.json(r.key, 201);
+  })
+  .get('/:id/keys', async (c) => {
+    const { sbx, id } = await loadSbxLite(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    return c.json({ keys: await listSandboxKeys(sbx.orgId, id) });
+  })
+  .delete('/:id/keys/:keyId', async (c) => {
+    { const no = refuseOAuth(c, 'revoking an API key'); if (no) return no; }
+    const { sbx, id } = await loadSbxLite(c);
+    if (!sbx) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const keyId = c.req.param('keyId');
+    if (!(await revokeSandboxKey(sbx.orgId, id, keyId))) return err(c, 404, 'api_key_not_found', 'api key not found');
+    await writeAudit(c, 'apikey.revoked', { resourceType: 'apikey', resourceId: keyId, sync: true, orgId: sbx.orgId,
+      metadata: { sandbox_id: id } });
+    return c.json({ id: keyId, revoked: true });
+  })
+
   .get('/:id/usage', async (c) => {
     const id = c.req.param('id');
     const { sbx, auth } = await loadSbxLite(c);
@@ -11363,6 +11461,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       lang: z.enum(['python', 'bash', 'node', 'sh']).optional(),
       language: z.enum(['python', 'bash', 'node', 'sh']).optional(),
       timeout_ms: z.number().int().min(100).max(300000).default(30000),
+      // A named Python interpreter that keeps its state between calls (codeContext.ts).
+      context: z.string().regex(CODE_CONTEXT_RE, 'context: 1-64 of a-z, 0-9, _ and -, starting with a letter or digit').optional(),
+      // Start the context's interpreter fresh before this cell.
+      reset: z.boolean().optional(),
     }).parse(await c.req.json());
     let { sbx } = await loadSbxWithEnv(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
@@ -11377,6 +11479,20 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (execFlood(id, auth)) { await brakeShed('ratelimit'); return sbxRpcRefusal(c, 'exec'); }
 
     const lang = body.lang ?? body.language ?? (sbx as any).language ?? 'python';
+    if (body.context !== undefined || body.reset) {
+      if (body.context === undefined) return err(c, 400, 'bad_request', 'reset needs a context');
+      if (lang !== 'python') return err(c, 400, 'context_requires_python', 'a code context runs Python: drop `context`, or run with lang python');
+      if (Buffer.byteLength(body.code, 'utf8') > CONTEXT_CODE_MAX) {
+        return err(c, 413, 'code_too_large', `a cell sent to a context is at most ${CONTEXT_CODE_MAX} bytes; write larger code to a file and import it`);
+      }
+      const { timeoutMs, clamped } = clampExecTimeout(body.timeout_ms, remainingMs());
+      const t0 = Date.now();
+      const out = await runInCodeContext(sbx, body.context, body.code, timeoutMs, deadlineAt, !!body.reset);
+      db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${id}`).catch(() => {});
+      fireForget('audit', audit(auth, 'sandbox.run_code', id, c));
+      return c.json({ ...out.body, duration_ms: Date.now() - t0, lang, context: body.context, ...clampEcho(clamped, timeoutMs) },
+                    out.status as any);
+    }
     // Inject sandbox.envVars via `env K=V ...` regardless of language so we
     // don't depend on the guest's shell sourcing /etc/environment.
     //

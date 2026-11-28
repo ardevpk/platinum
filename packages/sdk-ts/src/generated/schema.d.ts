@@ -68,6 +68,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sandboxes/{id}/keys/{keyId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1SandboxesIdKeysKeyId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}/processes/{handle}": {
         parameters: {
             query?: never;
@@ -510,6 +526,22 @@ export interface paths {
         get: operations["getV1SandboxesIdFilesStat"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1SandboxesIdKeys"];
+        put?: never;
+        post: operations["postV1SandboxesIdKeys"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1575,6 +1607,25 @@ export interface components {
             /** Format: date-time */
             created_at: string;
         };
+        /** @description An API key confined to one sandbox (scope sandbox:<id>): it acts on that sandbox and its direct children, and creates sandboxes only as its children. Revoking a key revokes every key minted from it. */
+        SandboxKey: {
+            id: string;
+            name: string;
+            /** @description The leading part of the token, to tell keys apart. */
+            prefix: string;
+            scopes: string[];
+            sandbox_id: string;
+            /** @description The key that minted this one; null when a session did. */
+            parent_key_id: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            expires_at: string;
+        };
+        /** @description A new sandbox key with its token. The token is returned once, here, and never again. */
+        SandboxKeyMinted: components["schemas"]["SandboxKey"] & {
+            token: string;
+        };
         Browser: {
             /** @description brw_<ulid> */
             id: string;
@@ -1958,6 +2009,35 @@ export interface components {
             stderr: string;
             exit_code: number;
             error?: string;
+        };
+        /** @description One output of a context cell: the last expression's value (text/plain, plus text/html, text/markdown or image/png when the object offers them) or a matplotlib figure (image/png, base64). */
+        CellResult: {
+            type: string;
+            data: string;
+        };
+        /** @description The exception a context cell raised. ContextLost: the interpreter exited during the cell. */
+        CellException: {
+            name: string;
+            value: string;
+            traceback: string;
+        };
+        RunCodeResult: {
+            stdout: string;
+            stderr: string;
+            exit_code: number;
+            error?: string;
+            duration_ms?: number;
+            lang?: string;
+            /** @description With a context: its name. */
+            context?: string;
+            /** @description With a context: the cell's outputs. */
+            results?: components["schemas"]["CellResult"][];
+            /** @description With a context: what the cell raised, or null. */
+            exception?: components["schemas"]["CellException"] | null;
+            /** @description With a context: this call started its interpreter, so earlier state is gone (first use, reset, or a cold boot). */
+            context_started?: boolean;
+            /** @description With a context: the cell was interrupted at timeout_ms; the context keeps its state. */
+            timed_out?: boolean;
         };
         FsEntry: {
             name: string;
@@ -3085,6 +3165,39 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1SandboxesIdKeysKeyId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                keyId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        revoked: boolean;
+                    };
+                };
             };
             /** @description Unauthorized */
             401: {
@@ -4884,6 +4997,77 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1SandboxesIdKeys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        keys: components["schemas"]["SandboxKey"][];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1SandboxesIdKeys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    name?: string;
+                    /**
+                     * Format: date-time
+                     * @description Default 24 h from now, at most 30 days, and never later than the expiry of the key making the call.
+                     */
+                    expires_at?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxKeyMinted"];
+                };
             };
             /** @description Unauthorized */
             401: {
@@ -6962,10 +7146,15 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
+                    /** @description At most 1 MiB; at most 64 KiB with a context. */
                     code: string;
                     /** @enum {string} */
                     lang?: "python" | "bash" | "node" | "sh";
                     timeout_ms?: number;
+                    /** @description Run in this named Python interpreter, which keeps variables, imports and loaded data between calls. Started on first use; at most 8 per sandbox (409 too_many_contexts). Python only (400 context_requires_python). */
+                    context?: string;
+                    /** @description Start the context's interpreter fresh before this cell. */
+                    reset?: boolean;
                 };
             };
         };
@@ -6976,7 +7165,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ExecResult"];
+                    "application/json": components["schemas"]["RunCodeResult"];
                 };
             };
             /** @description Unauthorized */

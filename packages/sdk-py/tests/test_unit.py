@@ -761,6 +761,50 @@ def test_template_specs_never_emit_none():
     assert "ready_cmd" not in with_ep.to_image_spec()
 
 
+def test_run_code_context_sends_context_and_reads_results():
+    seen = []
+    def handler(req):
+        seen.append(json.loads(req.content))
+        return httpx.Response(200, json={
+            "stdout": "", "stderr": "", "exit_code": 1, "lang": "python", "context": "main",
+            "context_started": True, "results": [{"type": "text/plain", "data": "42"}],
+            "exception": {"name": "NameError", "value": "y", "traceback": "tb"}})
+    sbx = Sandbox(make_client(handler), "sbx_1")
+    r = sbx.run_code("x + 1", context="main", reset=True)
+    assert seen[0] == {"code": "x + 1", "timeout_ms": 30000, "context": "main", "reset": True}
+    assert r.results == [{"type": "text/plain", "data": "42"}]
+    assert r.exception["name"] == "NameError"
+    assert r.context_started is True
+    sbx.run_code("print(1)")
+    assert seen[1] == {"code": "print(1)", "timeout_ms": 30000}
+
+
+def test_sandbox_keys_routes():
+    import datetime as _dt
+    seen = []
+    key = {"id": "key_1", "name": "child", "prefix": "pt_live_ab", "scopes": ["sandbox:sbx_1"],
+           "sandbox_id": "sbx_1", "parent_key_id": "key_0",
+           "created_at": "2026-11-28T00:00:00Z", "expires_at": "2026-11-29T00:00:00Z"}
+    def handler(req):
+        seen.append((req.method, req.url.path, json.loads(req.content) if req.content else None))
+        if req.method == "POST":
+            return httpx.Response(201, json={**key, "token": "pt_live_ab_cd"})
+        if req.method == "GET":
+            return httpx.Response(200, json={"keys": [key]})
+        return httpx.Response(200, json={"id": "key_1", "revoked": True})
+    sbx = Sandbox(make_client(handler), "sbx_1")
+    when = _dt.datetime(2026, 11, 29, tzinfo=_dt.timezone.utc)
+    assert sbx.create_key("child", expires_at=when)["token"] == "pt_live_ab_cd"
+    assert seen[0] == ("POST", "/v1/sandboxes/sbx_1/keys", {"name": "child", "expires_at": "2026-11-29T00:00:00+00:00"})
+    sbx.create_key()
+    assert seen[1][2] == {}
+    assert [k["id"] for k in sbx.list_keys()] == ["key_1"]
+    assert sbx.revoke_key("key_1") == {"id": "key_1", "revoked": True}
+    assert seen[3][:2] == ("DELETE", "/v1/sandboxes/sbx_1/keys/key_1")
+    with pytest.raises(ValueError, match="timezone-aware"):
+        sbx.create_key(expires_at=_dt.datetime(2026, 11, 29))
+
+
 def test_template_stateful_sends_capture_fields():
     plain = Template.from_alpine_image("3.20").to_spec("plain")
     assert "capture" not in plain and "capture_condition" not in plain

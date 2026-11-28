@@ -331,6 +331,18 @@ class ExecResult:
     #: True when ``timeout_ms`` above is a clamped-down version of what this
     #: call asked for. ``None`` whenever the request was honoured as sent.
     timeout_ms_clamped: Optional[bool] = None
+    #: run_code with ``context`` only: the cell's outputs, each ``{"type", "data"}``
+    #: (the last expression as text/plain, plus text/html, text/markdown or
+    #: image/png when it offers them; matplotlib figures as image/png, base64).
+    results: Optional[List[Dict[str, str]]] = None
+    #: run_code with ``context`` only: ``{"name", "value", "traceback"}`` of the
+    #: exception the cell raised, or None. ``ContextLost``: the interpreter exited.
+    exception: Optional[Dict[str, str]] = None
+    #: run_code with ``context`` only: this call started the context's
+    #: interpreter, so earlier state is gone (first use, reset, or a cold boot).
+    context_started: Optional[bool] = None
+    #: run_code with ``context`` only: the cell was interrupted at the deadline.
+    timed_out: Optional[bool] = None
 
     def check(self) -> "ExecResult":
         """Raise if exit_code != 0 (analogous to subprocess.check_output)."""
@@ -1583,6 +1595,29 @@ class Sandbox:
         while it is stopped. Off = only ``start()``/``resume()`` bring it back."""
         return self._c.sandboxes.update(self.id, auto_resume=enabled)
 
+    def create_key(self, name: Optional[str] = None,
+                   expires_at: Any = None) -> dict[str, Any]:
+        """Mint an API key confined to this sandbox (scope ``sandbox:<id>``): it
+        acts on this sandbox and its direct children, and creates sandboxes only
+        as its children. Called with a key that is itself confined to a sandbox,
+        it works only on that sandbox's direct children, so each level of an
+        agent tree gets its own, narrower key. Expires in 24 h by default, at
+        most 30 days, never after the calling key. ``token`` is returned only here."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/keys",
+            json=_key_body(name, expires_at)))
+
+    def list_keys(self) -> list[dict[str, Any]]:
+        """The live keys confined to this sandbox that create_key() minted."""
+        r = self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/keys")
+        return list((r or {}).get("keys") or [])
+
+    def revoke_key(self, key_id: str) -> dict[str, Any]:
+        """Revoke one of this sandbox's keys, and every key minted from it."""
+        return cast("dict[str, Any]", self._c.request(
+            "DELETE", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/keys/"
+                      f"{_resource_id_segment(key_id, 'key id')}"))
+
     def set_env(self, env: Dict[str, Optional[str]]) -> dict[str, Any]:
         """Merge environment variables into this sandbox. A ``None`` value
         REMOVES that key; keys you do not mention are left untouched.
@@ -1705,19 +1740,17 @@ class Sandbox:
     def sh(self, script: str, timeout_ms: int = 30_000, resume: bool = False) -> ExecResult:
         return self.exec(["sh", "-c", script], timeout_ms=timeout_ms, resume=resume)
 
-    def run_code(self, code: str, lang: Optional[str] = None, timeout_ms: int = 30_000, resume: bool = False) -> ExecResult:
+    def run_code(self, code: str, lang: Optional[str] = None, timeout_ms: int = 30_000, resume: bool = False,
+                 context: Optional[str] = None, reset: bool = False) -> ExecResult:
         """Run a snippet. When ``lang`` is omitted the sandbox's create-time
-        ``language`` applies (server default: python)."""
-        body: Dict[str, Any] = {"code": code, "timeout_ms": timeout_ms}
-        if lang is not None:
-            body["lang"] = lang
+        ``language`` applies (server default: python). With ``context``, it runs
+        in that named Python interpreter, which keeps variables, imports and
+        loaded data between calls, and the result carries ``results`` and
+        ``exception``. ``reset=True`` starts the context fresh first."""
+        body = _run_code_body(code, lang, timeout_ms, context, reset)
         r = self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/run-code{_resume_query(resume)}",
                             json=body, timeout=timeout_ms / 1000.0 + 10.0 + _resume_slack_s(resume))
-        return ExecResult(stdout=r.get("stdout", ""), stderr=r.get("stderr", ""),
-                          exit_code=r.get("exit_code", 0), error=r.get("error"),
-                          duration_ms=r.get("duration_ms"), lang=r.get("lang"),
-                          timeout_ms=r.get("timeout_ms"),
-                          timeout_ms_clamped=r.get("timeout_ms_clamped"))
+        return _run_code_result(r)
 
     # ── networking ──
     def expose(self, port: int, public: Optional[bool] = None,
@@ -2888,6 +2921,37 @@ class _SandboxSecrets:
 
 
 # ───────────────────────── template builder ─────────────────────────
+
+
+def _run_code_body(code: str, lang: Optional[str], timeout_ms: int,
+                   context: Optional[str], reset: bool) -> Dict[str, Any]:
+    body: Dict[str, Any] = {"code": code, "timeout_ms": timeout_ms}
+    if lang is not None:
+        body["lang"] = lang
+    if context is not None:
+        body["context"] = context
+    if reset:
+        body["reset"] = True
+    return body
+
+
+def _run_code_result(r: Dict[str, Any]) -> "ExecResult":
+    return ExecResult(stdout=r.get("stdout", ""), stderr=r.get("stderr", ""),
+                      exit_code=r.get("exit_code", 0), error=r.get("error"),
+                      duration_ms=r.get("duration_ms"), lang=r.get("lang"),
+                      timeout_ms=r.get("timeout_ms"),
+                      timeout_ms_clamped=r.get("timeout_ms_clamped"),
+                      results=r.get("results"), exception=r.get("exception"),
+                      context_started=r.get("context_started"), timed_out=r.get("timed_out"))
+
+
+def _key_body(name: Optional[str], expires_at: Any) -> dict[str, Any]:
+    """POST /v1/sandboxes/:id/keys body: an ISO string, or a datetime made into one."""
+    if expires_at is not None and hasattr(expires_at, "isoformat"):
+        if getattr(expires_at, "tzinfo", None) is None:
+            raise ValueError("expires_at: pass a timezone-aware datetime or an ISO 8601 string with an offset")
+        expires_at = expires_at.isoformat()
+    return _compact({"name": name, "expires_at": expires_at})
 
 
 def _compact(d: dict[str, Any]) -> dict[str, Any]:
