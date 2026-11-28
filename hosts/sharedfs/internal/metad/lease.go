@@ -524,7 +524,7 @@ func (v *Volume) doL(cid, ep string, at []byte, r *wire2.ReqL) *wire2.RespL {
 			if h := testRenewHold.Load(); h != nil {
 				(*h)()
 			}
-			out, attempts = v.renew(cid, ep, r.Done)
+			out, attempts = v.renew(cid, ep, r.Done, r.LockReport)
 		case wire2.OUnlease:
 			out, attempts = v.unlease(cid, ep, r.Ino, r.Gen)
 		case wire2.OBatch:
@@ -690,7 +690,10 @@ func (v *Volume) unlease(cid, ep string, dir, gen uint64) (*wire2.RespL, int) {
 // re-grant must abort it) and moves each expiry with an atomic max, so it
 // conflicts with nothing a data batch or another renew writes. Lock
 // renewal, which reads hot lock rows, runs in its own transaction after.
-func (v *Volume) renew(cid, ep string, done uint64) (*wire2.RespL, int) {
+// With report (ReqL.LockReport) the answer lists the lock entries that
+// transaction extended (RespL.LockRep), so the client learns which of its
+// locks expired while it could not renew them.
+func (v *Volume) renew(cid, ep string, done uint64, report bool) (*wire2.RespL, int) {
 	t0 := time.Now()
 	renewEnd := v.srv.live.renewBegin(t0) // the lease renewal only, not the lock renewal below
 	defer renewEnd()                      // (idempotent) a panic must not leave it open
@@ -760,15 +763,25 @@ func (v *Volume) renew(cid, ep string, done uint64) (*wire2.RespL, int) {
 			moved = true
 		}
 	}
+	out := resultL(r, err)
 	if !moved && !v.holdsLocks(cid, ep) {
 		// nothing to extend or store: no second write transaction (on
 		// Postgres each is a commit under the volume's lock, twice per
 		// renew of every mount)
-		return resultL(r, err), n
+		if report && out.Errno == 0 {
+			out.LockRep, out.LockTTL = true, int64(v.ttl()) // no entries: none renewed
+		}
+		return out, n
 	}
+	var refs []wire2.LockRef
 	_, _, _, lerr := v.srv.kv.UpdateHi(func(tx Tx) (any, error) {
 		now := time.Now().UnixNano()
-		v.renewLocks(tx, cid, ep, now, now+int64(v.ttl()))
+		refs = refs[:0] // (a retried transaction lists afresh)
+		var rep *[]wire2.LockRef
+		if report {
+			rep = &refs
+		}
+		v.renewLocksRep(tx, cid, ep, now, now+int64(v.ttl()), rep)
 		if moved {
 			tx.Max(v.k.opDone(cid, ep), int64(done))
 		}
@@ -777,7 +790,10 @@ func (v *Volume) renew(cid, ep string, done uint64) (*wire2.RespL, int) {
 	if moved && lerr == nil {
 		v.opDone.Store(sk, done)
 	}
-	return resultL(r, err), n
+	if report && lerr == nil && out.Errno == 0 {
+		out.LockRep, out.LockTTL, out.Locks = true, int64(v.ttl()), refs
+	}
+	return out, n
 }
 
 const batchPartMax = 90 << 10

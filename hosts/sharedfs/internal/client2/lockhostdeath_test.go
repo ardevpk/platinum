@@ -279,8 +279,10 @@ func TestLockHostDeathTryLock(t *testing.T) {
 
 // Case 3: the dead host comes back as a new client of the same id (new
 // epoch): it does not own its old locks; it waits for them like any host.
-// Then the old client resumes (its partition heals, stale epoch): it can
-// neither unlock, renew nor take what is now someone else's.
+// Then the old client resumes (its partition heals, stale epoch): it is
+// told its locks are lost (the lock ops on them fail EIO until it closes
+// the file), and it can neither unlock, renew nor take what is now someone
+// else's.
 func TestLockHostDeathEpoch(t *testing.T) {
 	e := newLockHost(t)
 	a1, px1 := e.host("hostC", true)
@@ -347,13 +349,25 @@ func TestLockHostDeathEpoch(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	if errno := a1.setlk(bg, ino, owner, flockW, fuse.FUSE_LK_FLOCK, false); errno != syscall.EAGAIN {
-		t.Fatalf("stale epoch's try-lock of the flock it lost: %v, want EAGAIN", errno)
+	// a renew answered after the partition tells the stale client its
+	// locks are gone (metad no longer lists them), before any op of its
+	// own looks at them
+	for _, sp := range []string{"f", "p"} {
+		if !waitLostNoted(a1, lockKey{ino, owner, sp}, 10*time.Second) {
+			t.Fatalf("stale client not told it lost its %s lock (renew report)", sp)
+		}
 	}
-	if errno := a1.setlk(bg, ino, owner, posixW(0, 9), 0, false); errno != syscall.EAGAIN {
-		t.Fatalf("stale epoch's try-lock of the posix lock it lost: %v, want EAGAIN", errno)
+	if a1.holdsLock(ino, owner, "f") || a1.holdsLock(ino, owner, "p") {
+		t.Fatal("stale client's lock table still says it holds the locks it lost")
 	}
-	// its renewer runs (it still thinks it holds locks) for longer than a lease
+	// lock ops on what it lost fail EIO until the file is closed
+	if errno := a1.setlk(bg, ino, owner, flockW, fuse.FUSE_LK_FLOCK, false); errno != syscall.EIO {
+		t.Fatalf("stale epoch's try-lock of the flock it lost: %v, want EIO", errno)
+	}
+	if errno := a1.setlk(bg, ino, owner, posixW(0, 9), 0, false); errno != syscall.EIO {
+		t.Fatalf("stale epoch's try-lock of the posix lock it lost: %v, want EIO", errno)
+	}
+	// it renews nothing of them for longer than a lease
 	time.Sleep(e.ttl + 2*time.Second)
 	if h := deathHolder(t, obs, ino, wire2.LockFlock, 0, 0); h == nil || h.Ep != a2.EpochID() {
 		t.Fatalf("after the stale epoch resumed the flock holder is %+v, want the new epoch", h)
@@ -361,13 +375,12 @@ func TestLockHostDeathEpoch(t *testing.T) {
 	if h := deathHolder(t, obs, ino, wire2.LockPosix, 0, 10); h == nil || h.Ep != a2.EpochID() {
 		t.Fatalf("after the stale epoch resumed the posix holder is %+v, want the new epoch", h)
 	}
-	staleThinks := a1.holdsLock(ino, owner, "f")
-	// its unlocks do not release the new holder
-	if errno := a1.setlk(bg, ino, owner, flockU, fuse.FUSE_LK_FLOCK, false); errno != 0 {
-		t.Fatal(errno)
+	// its unlocks fail EIO and do not release the new holder
+	if errno := a1.setlk(bg, ino, owner, flockU, fuse.FUSE_LK_FLOCK, false); errno != syscall.EIO {
+		t.Fatalf("stale epoch's unlock of the flock it lost: %v, want EIO", errno)
 	}
-	if errno := a1.setlk(bg, ino, owner, posixU(0, 9), 0, false); errno != 0 {
-		t.Fatal(errno)
+	if errno := a1.setlk(bg, ino, owner, posixU(0, 9), 0, false); errno != syscall.EIO {
+		t.Fatalf("stale epoch's unlock of the posix lock it lost: %v, want EIO", errno)
 	}
 	if h := deathHolder(t, obs, ino, wire2.LockFlock, 0, 0); h == nil || h.Ep != a2.EpochID() {
 		t.Fatalf("after the stale epoch's unlock the flock holder is %+v, want the new epoch", h)
@@ -384,6 +397,35 @@ func TestLockHostDeathEpoch(t *testing.T) {
 	if errno != 0 || r.Lock != nil {
 		t.Fatalf("a lock other than the new epoch's on the posix range: %v %+v", errno, r)
 	}
-	t.Logf("stale epoch resumed: try-locks EAGAIN, its renews and unlocks left the new epoch the only holder; its own lock table said it held the flock: %v",
-		staleThinks)
+	// the close forgets what it lost: it locks afresh, waiting like any host
+	a1.dropLocks(ino, owner, "f", "p")
+	if errno := a1.setlk(bg, ino, owner, flockW, fuse.FUSE_LK_FLOCK, false); errno != syscall.EAGAIN {
+		t.Fatalf("stale client's try-lock after the close: %v, want EAGAIN (the new epoch holds it)", errno)
+	}
+	if errno := a2.setlk(bg, ino, owner, flockU, fuse.FUSE_LK_FLOCK, false); errno != 0 {
+		t.Fatal(errno)
+	}
+	if errno := a1.setlk(bg, ino, owner, flockW, fuse.FUSE_LK_FLOCK, false); errno != 0 {
+		t.Fatalf("stale client's fresh lock after the new epoch's unlock: %v", errno)
+	}
+	t.Logf("stale epoch resumed: told it lost its locks (lost %d), lock ops on them EIO, the new epoch the only holder; after the close it locked afresh",
+		a1.stats.locksLost.Load())
+}
+
+// lostNoted: k is marked lost in c's table (by a renew report or an op),
+// without judging it by its expiry bound here.
+func lostNoted(c *Client, k lockKey) bool {
+	c.locks.mu.Lock()
+	defer c.locks.mu.Unlock()
+	e := c.locks.held[k]
+	return e != nil && e.lost
+}
+
+func waitLostNoted(c *Client, k lockKey, d time.Duration) bool {
+	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		if lostNoted(c, k) {
+			return true
+		}
+	}
+	return false
 }

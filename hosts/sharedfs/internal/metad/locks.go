@@ -195,7 +195,8 @@ func (v *Volume) lock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 	if waitMs <= 0 {
 		waitMs = 30000
 	}
-	deadline := time.Now().Add(time.Duration(waitMs) * time.Millisecond)
+	t0 := time.Now()
+	deadline := t0.Add(time.Duration(waitMs) * time.Millisecond)
 	attempts := 0
 	for {
 		type res struct {
@@ -242,7 +243,9 @@ func (v *Volume) lock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 				return nil, fail(wire2.ENOLCK, "client would hold %d lock entries, the most one client keeps is %d", ents+own, maxClientLockEnts)
 			}
 			v.writeLocks(tx, r.Ino, ls, me)
-			return res{out: &wire2.RespL{Expires: me.Exp}}, nil // the holder renews before then
+			// the holder renews before then; LockWait and LockTTL let it
+			// bound the expiry on its own clock (client2 locks.go)
+			return res{out: &wire2.RespL{Expires: me.Exp, LockTTL: int64(v.ttl()), LockWait: max(0, now-t0.UnixNano())}}, nil
 		})
 		attempts += n
 		if err != nil {
@@ -302,6 +305,13 @@ func (v *Volume) holdsLocks(cid, ep string) bool {
 // pending reads (Postgres: one statement) answers them in one round trip,
 // not one per locked file.
 func (v *Volume) renewLocks(tx Tx, cid, ep string, now, exp int64) int {
+	return v.renewLocksRep(tx, cid, ep, now, exp, nil)
+}
+
+// renewLocksRep is renewLocks that also appends to *rep (when not nil)
+// one LockRef per (inode, lock space, owner) it extended: a client told
+// which of its entries were renewed learns which it lost (client2 locks.go).
+func (v *Volume) renewLocksRep(tx Tx, cid, ep string, now, exp int64, rep *[]wire2.LockRef) int {
 	pre := v.k.lkbyPrefix(cid, ep)
 	b, e := prefixRange(pre)
 	type held struct {
@@ -321,10 +331,25 @@ func (v *Volume) renewLocks(tx Tx, cid, ep string, now, exp int64) int {
 	for _, h := range hs {
 		ls := decLocks(must(h.row), now)
 		own := 0
+		var seen map[[2]uint64]bool // (space, owner) listed for this inode
+		if rep != nil {
+			seen = map[[2]uint64]bool{}
+		}
 		for i := range ls {
 			if ls[i].Cid == cid && ls[i].Ep == ep {
 				ls[i].Exp = exp
 				own++
+				if rep == nil {
+					continue
+				}
+				sp := uint64(0)
+				if lockSpace(ls[i].Kind) == "f" {
+					sp = 1
+				}
+				if k := [2]uint64{sp, ls[i].Owner}; !seen[k] {
+					seen[k] = true
+					*rep = append(*rep, wire2.LockRef{Ino: h.ino, Kind: ls[i].Kind, Owner: ls[i].Owner})
+				}
 			}
 		}
 		n += own
