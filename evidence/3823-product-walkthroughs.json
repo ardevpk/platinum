@@ -1,0 +1,52 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "product-walkthroughs",
+  "pr": 3823,
+  "commit": "3fff27fe36175fda6c5b27b88d8038f98eddf4c7",
+  "claim": "All 5 products have dedicated landing pages with a scroll-driven walkthrough and a first-frame image.",
+  "metrics": [
+    {
+      "name": "product_page_routes",
+      "unit": "pages",
+      "before": 0,
+      "after": 5,
+      "n": 5,
+      "where": "local",
+      "source": "At 25ba39046d13fb01720f2f5ccc94665fb462544a and 3fff27fe36175fda6c5b27b88d8038f98eddf4c7: git ls-tree -r --name-only HEAD apps/web/app | awk '/^apps\\/web\\/app\\/(sandboxes|volumes|runners|inference|browsers)\\/page\\.tsx$/ {n++} END {print n+0; exit(n!=5)}'"
+    }
+  ],
+  "tests": [
+    {
+      "id": "web.product_routes",
+      "kind": "shell",
+      "command": "git ls-tree -r --name-only HEAD apps/web/app | awk '/^apps\\/web\\/app\\/(sandboxes|volumes|runners|inference|browsers)\\/page\\.tsx$/ {n++} END {print n+0; exit(n!=5)}'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On base 25ba39046d13fb01720f2f5ccc94665fb462544a the route count was 0 and the assertion exited 1. On the feature commit it printed 5 and exited 0."
+    },
+    {
+      "id": "verify/giga/checks_web_site.py::web.product_walkthroughs",
+      "kind": "giga",
+      "command": "PYTHONPATH=verify/giga python3 -c \"from types import SimpleNamespace as NS; import checks_web_site as s; s.web.WEB['localhost']='http://127.0.0.1:3000'; s.web_product_walkthroughs(NS(t=NS(api='http://localhost'),metric=print))\"",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/web/test/product-scroll.test.mjs",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/product-scroll.test.mjs",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "3fff27fe36175fda6c5b27b88d8038f98eddf4c7",
+      "result": "pass",
+      "detail": "The local web suite passed 589 tests across 107 files. The live HTTP check found walkthrough controls and first-frame images on all 5 routes.",
+      "source": "cd apps/web && bun run test; live HTTP command in tests[1]"
+    }
+  ],
+  "rollback": "Revert the product walkthrough change to restore the previous Products menu links and remove the five routes."
+}
