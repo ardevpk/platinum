@@ -80,6 +80,7 @@ func newEnv(t *testing.T, mod func(*Config)) *tenv {
 			}
 			s.mu.Unlock()
 		}
+		kv.Close() // Postgres: the test's pools
 	})
 	return e
 }

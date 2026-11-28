@@ -329,12 +329,14 @@ func TestLockRowIsBounded(t *testing.T) {
 	}
 }
 
-// What one client holds across the volume is bounded too: its renew reads
-// and rewrites the lock row of every file it holds a lock on, in a commit
-// group other tenants' volumes share. Past maxLockedInodes files a new one
-// answers ENOLCK; locks it holds still change, other clients keep their own
-// budget, and an unlock makes room again.
+// What one client holds across the volume is bounded too (the rows it keeps,
+// which the end of its lease drops at once). Past maxLockedInodes files a
+// new one answers ENOLCK; locks it holds still change, other clients keep
+// their own budget, and an unlock makes room again. (A lowered bound: fewer
+// files to create.)
 func TestLockedInodesPerClientBounded(t *testing.T) {
+	defer func(n int) { maxLockedInodes = n }(maxLockedInodes)
+	maxLockedInodes = 1024
 	e := newEnv(t, nil)
 	a := e.dial("lv", "A", false, "")
 	b := e.dial("lv", "B", false, "")
@@ -394,8 +396,10 @@ func TestLockedInodesPerClientBounded(t *testing.T) {
 
 // The client's own entries, summed over its files, are bounded as well: a
 // file's row keeps up to maxLockEnts, and a client spreading that many over
-// every file it may hold would make each renew rewrite megabytes.
+// every file it may hold would keep megabytes of rows. (A lowered bound.)
 func TestLockEntriesPerClientBounded(t *testing.T) {
+	defer func(n int) { maxClientLockEnts = n }(maxClientLockEnts)
+	maxClientLockEnts = 4096
 	e := newEnv(t, nil)
 	a := e.dial("lv", "A", false, "")
 	P := wire2.LockPosix
