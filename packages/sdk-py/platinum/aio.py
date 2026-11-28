@@ -41,6 +41,7 @@ from . import (
     _atomic_route_missing,
     _attach_idempotency_key,
     _compact,
+    _key_body,
     _browser_wait,
     serialize_network,
     _error_from_response,
@@ -860,6 +861,23 @@ class AsyncSandbox:
         """Whether an inbound request to an exposed port may wake this sandbox
         while it is stopped. Off = only ``start()``/``resume()`` bring it back."""
         return await self._c.sandboxes.update(self.id, auto_resume=enabled)
+    async def create_key(self, name: Optional[str] = None, expires_at: Any = None) -> dict[str, Any]:
+        """Async twin of Sandbox.create_key — see its docstring for semantics."""
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/keys",
+            json=_key_body(name, expires_at)))
+
+    async def list_keys(self) -> list[dict[str, Any]]:
+        """Async twin of Sandbox.list_keys."""
+        r = await self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/keys")
+        return list((r or {}).get("keys") or [])
+
+    async def revoke_key(self, key_id: str) -> dict[str, Any]:
+        """Async twin of Sandbox.revoke_key."""
+        return cast("dict[str, Any]", await self._c.request(
+            "DELETE", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/keys/"
+                      f"{_resource_id_segment(key_id, 'key id')}"))
+
     async def set_env(self, env: Dict[str, Optional[str]]) -> dict[str, Any]:
         """Async twin of Sandbox.set_env — see its docstring for semantics."""
         return cast("dict[str, Any]", await self._c.request(

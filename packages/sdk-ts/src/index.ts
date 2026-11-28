@@ -717,6 +717,15 @@ export interface SandboxUpdate {
   auto_resume?: boolean;
 }
 
+/** An API key confined to one sandbox (`Sandbox.createKey()`). */
+export interface SandboxKey {
+  id: string; name: string; prefix: string; scopes: string[]; sandbox_id: string;
+  /** The key that minted this one; null when a session did. */
+  parent_key_id: string | null; created_at: string; expires_at: string;
+}
+/** createKey()'s answer: the key plus its token, returned only once. */
+export interface SandboxKeyMinted extends SandboxKey { token: string }
+
 export interface SandboxState {
   id: string;
   /** Display label, or null when none was set (fall back to `id`). */
@@ -1924,6 +1933,26 @@ export class Sandbox {
    *  Values are never echoed back — the response carries key names only. */
   async setEnv(env: Record<string, string | null>): Promise<{ id: string; env_var_keys: string[]; applies: string; detail: string }> {
     return this.client.request('PATCH', `/v1/sandboxes/${this.id}/env`, { env });
+  }
+  /** Mint an API key confined to this sandbox (scope `sandbox:<id>`): it acts on
+   *  this sandbox and its direct children, and creates sandboxes only as its
+   *  children. Called with a key that is itself confined to a sandbox, it works
+   *  only on that sandbox's direct children, so each level of an agent tree
+   *  gets its own, narrower key. Expires in 24 h by default, at most 30 days,
+   *  never after the calling key. `token` is returned only here. */
+  async createKey(opts?: { name?: string; expiresAt?: string | Date }): Promise<SandboxKeyMinted> {
+    const expires_at = opts?.expiresAt instanceof Date ? opts.expiresAt.toISOString() : opts?.expiresAt;
+    return this.client.request('POST', `/v1/sandboxes/${this.id}/keys`,
+      { ...(opts?.name ? { name: opts.name } : {}), ...(expires_at ? { expires_at } : {}) });
+  }
+  /** The live keys confined to this sandbox that createKey() minted. */
+  async listKeys(): Promise<SandboxKey[]> {
+    const r = await this.client.request<{ keys: SandboxKey[] }>('GET', `/v1/sandboxes/${this.id}/keys`);
+    return r.keys ?? [];
+  }
+  /** Revoke one of this sandbox's keys, and every key minted from it. */
+  async revokeKey(keyId: string): Promise<{ id: string; revoked: boolean }> {
+    return this.client.request('DELETE', `/v1/sandboxes/${this.id}/keys/${encodeURIComponent(keyId)}`);
   }
   /** Whether an inbound request to an exposed port may wake this sandbox while
    *  it is stopped or archived. Off = only start()/resume() bring it back. */

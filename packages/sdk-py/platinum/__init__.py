@@ -1569,6 +1569,29 @@ class Sandbox:
         while it is stopped. Off = only ``start()``/``resume()`` bring it back."""
         return self._c.sandboxes.update(self.id, auto_resume=enabled)
 
+    def create_key(self, name: Optional[str] = None,
+                   expires_at: Any = None) -> dict[str, Any]:
+        """Mint an API key confined to this sandbox (scope ``sandbox:<id>``): it
+        acts on this sandbox and its direct children, and creates sandboxes only
+        as its children. Called with a key that is itself confined to a sandbox,
+        it works only on that sandbox's direct children, so each level of an
+        agent tree gets its own, narrower key. Expires in 24 h by default, at
+        most 30 days, never after the calling key. ``token`` is returned only here."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/keys",
+            json=_key_body(name, expires_at)))
+
+    def list_keys(self) -> list[dict[str, Any]]:
+        """The live keys confined to this sandbox that create_key() minted."""
+        r = self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/keys")
+        return list((r or {}).get("keys") or [])
+
+    def revoke_key(self, key_id: str) -> dict[str, Any]:
+        """Revoke one of this sandbox's keys, and every key minted from it."""
+        return cast("dict[str, Any]", self._c.request(
+            "DELETE", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/keys/"
+                      f"{_resource_id_segment(key_id, 'key id')}"))
+
     def set_env(self, env: Dict[str, Optional[str]]) -> dict[str, Any]:
         """Merge environment variables into this sandbox. A ``None`` value
         REMOVES that key; keys you do not mention are left untouched.
@@ -2872,6 +2895,15 @@ class _SandboxSecrets:
 
 
 # ───────────────────────── template builder ─────────────────────────
+
+
+def _key_body(name: Optional[str], expires_at: Any) -> dict[str, Any]:
+    """POST /v1/sandboxes/:id/keys body: an ISO string, or a datetime made into one."""
+    if expires_at is not None and hasattr(expires_at, "isoformat"):
+        if getattr(expires_at, "tzinfo", None) is None:
+            raise ValueError("expires_at: pass a timezone-aware datetime or an ISO 8601 string with an offset")
+        expires_at = expires_at.isoformat()
+    return _compact({"name": name, "expires_at": expires_at})
 
 
 def _compact(d: dict[str, Any]) -> dict[str, Any]:
