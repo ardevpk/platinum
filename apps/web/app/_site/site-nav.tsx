@@ -14,10 +14,10 @@ import type { NavLink, ProductLink } from '@/lib/site-nav';
  * 404 rests in, `.pt-nf-art` tones, so it reads small in both themes) and its name. The wide Products panel adds the
  * one-liner; the phone sheet (`compact`) shows the piece and the name only, so the list stays short.
  */
-function ProductRow({ p, art, compact, onPick }: { p: ProductLink; art?: ReactNode; compact?: boolean; onPick?: () => void }) {
+function ProductRow({ p, art, compact, current, onPick }: { p: ProductLink; art?: ReactNode; compact?: boolean; current?: boolean; onPick?: () => void }) {
   return (
     <li>
-      <a className={compact ? 'pt-site-prod pt-site-prod-compact' : 'pt-site-prod'} href={p.href} onClick={onPick}>
+      <a className={compact ? 'pt-site-prod pt-site-prod-compact' : 'pt-site-prod'} href={p.href} aria-current={current ? 'page' : undefined} onClick={onPick}>
         {art ? <span className="pt-site-prod-art pt-nf-art" aria-hidden>{art}</span> : <span aria-hidden />}
         <span className="pt-site-prod-t">
           <span className="pt-site-prod-name">{p.label}</span>
@@ -37,10 +37,11 @@ function Chevron() {
 }
 
 /** Wide screens: "Products" opens the five products under the header. */
-export function ProductsMenu({ products, art, current }: {
+export function ProductsMenu({ products, art, current, product }: {
   products: readonly ProductLink[];
   art: Record<string, ReactNode>;
   current: boolean;
+  product?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [seen, setSeen] = useState(false);
@@ -83,7 +84,7 @@ export function ProductsMenu({ products, art, current }: {
       </button>
       <div id={id} className="pt-site-panel" data-open={open || undefined} hidden={!seen}>
         <ul className="pt-site-prods">
-          {products.map((p) => <ProductRow key={p.id} p={p} art={art[p.id]} onPick={() => close(false)} />)}
+          {products.map((p) => <ProductRow key={p.id} p={p} art={art[p.id]} current={product === p.id} onPick={() => close(false)} />)}
         </ul>
       </div>
     </div>
@@ -141,7 +142,7 @@ export function MobileMenu({ products, art, links, current, signIn, start }: {
         <nav aria-label="Site">
           <p className="pt-label pt-site-sheet-h">Products</p>
           <ul className="pt-site-prods">
-            {products.map((p) => <ProductRow key={p.id} p={p} art={art[p.id]} compact onPick={pick} />)}
+            {products.map((p) => <ProductRow key={p.id} p={p} art={art[p.id]} compact current={current === p.id} onPick={pick} />)}
           </ul>
           <ul className="pt-site-sheet-links">
             {links.map((l) => (

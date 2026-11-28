@@ -19,6 +19,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import nullcontext
 
 import checks_web_cm as web
 from core import Fail, Skip, check
@@ -106,6 +107,24 @@ def _page(origin: str, path: str):
     if web._behind_sso(code, hdrs):
         raise Skip(f"{origin} is behind Vercel SSO for anonymous visitors ({code})")
     return code, body
+
+
+@check("web.product_walkthroughs", "web", kind="correctness", cost="light")
+def web_product_walkthroughs(ctx):
+    """Each product serves its walkthrough controls and the first frame even before JavaScript loads."""
+    origin = web.web_origin(ctx.t.api)
+    with nullcontext(origin) if origin else web._local_origin() as site:
+        for slug in OG_PRODUCTS:
+            code, body = _page(site, f"/{slug}")
+            poster = f"/product-art/{slug}-0.webp"
+            markers = (f'aria-label="{slug.capitalize()} walkthrough"', 'aria-label="Walkthrough steps"',
+                       'aria-current="step"', f'href="{poster}"')
+            if code != 200 or any(marker not in body for marker in markers):
+                raise Fail(f"/{slug} returned {code} or is missing the walkthrough, selected step or first frame")
+            code, _, data = _get_bytes(site + poster)
+            if code != 200 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+                raise Fail(f"{poster} returned {code} or is missing its WebP image")
+    ctx.metric("product_walkthrough_pages", len(OG_PRODUCTS))
 
 
 @check("web.site_chrome", "web", kind="correctness", cost="light")

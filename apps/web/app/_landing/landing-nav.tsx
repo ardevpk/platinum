@@ -12,14 +12,14 @@ import { VOXELS } from '../design-system/voxels';
 
 const PRODUCT_ART = Object.fromEntries(PRODUCTS.map((p) => [p.id, VOXELS.find((v) => v.id === p.art)?.art ?? null]));
 
-export default function LandingNav({ blog }: { blog: boolean }) {
+export default function LandingNav({ blog, current = false, product }: { blog: boolean; current?: boolean; product?: string }) {
   const links = headerLinks(blog);
   return (
     <header className="pt-site-top pt-landing-top">
       <div className="pt-site-bar pt-landing-bar">
         <span className="pt-landing-brand"><BrandMenu style={{ color: 'var(--pt-100)' }} /></span>
         <nav className="pt-site-nav" aria-label="Site">
-          <ProductsMenu products={PRODUCTS} art={PRODUCT_ART} current={false} />
+          <ProductsMenu products={PRODUCTS} art={PRODUCT_ART} current={current} product={product} />
           {links.map((l) => (
             <a key={l.id} href={l.href} className="pt-site-link">{l.label}</a>
           ))}
@@ -27,7 +27,7 @@ export default function LandingNav({ blog }: { blog: boolean }) {
         <div className="pt-site-actions">
           <a id="nav-cta" href={SIGN_IN.href} className="pt-site-signin hit-area-y-3 hit-area-x-2">{SIGN_IN.label}</a>
           <a href={START.href} className="pt-btn-primary pt-site-start">{START.label}</a>
-          <MobileMenu products={PRODUCTS} art={PRODUCT_ART} links={links} current="none" signIn={SIGN_IN} start={START} />
+          <MobileMenu products={PRODUCTS} art={PRODUCT_ART} links={links} current={product ?? "none"} signIn={SIGN_IN} start={START} />
         </div>
       </div>
     </header>

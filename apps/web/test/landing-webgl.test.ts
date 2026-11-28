@@ -27,13 +27,28 @@ test('every WebGL component on the landing mounts only inside WebGLOnly', () => 
   assert.match(noise, /<WebGLOnly[\s\S]*fallback=[\s\S]*<GrainGradient[\s\S]*<\/WebGLOnly>/, 'the shader backdrop has a guard and a still');
   assert.match(noise, /GROUNDS\.field/, 'the still is the same violet field');
   assert.match(src('app/_landing/journey-mount.tsx'), /<WebGLOnly><JourneyCanvas \/><\/WebGLOnly>/);
+  const productStage = src('app/_products/stage3d/stage-mount.tsx');
+  assert.ok(productStage.includes("dynamic(() => import('./stage-canvas'), { ssr: false })"));
+  assert.match(productStage, /<WebGLOnly>\s*<StageCanvas [^>]+\/>\s*<\/WebGLOnly>/);
+  assert.match(productStage, /<Scene slug=\{slug\} step=\{step\} \/>/);
   // Any other module that pulls in a WebGL library must be unreachable or guarded too.
   const files = (dir: string): string[] => readdirSync(join(WEB, dir), { withFileTypes: true }).flatMap((d) =>
     d.isDirectory() ? files(join(dir, d.name)) : /\.tsx?$/.test(d.name) ? [join(dir, d.name)] : []);
   const all = [...files('app'), ...files('components')];
   const gl = all.filter((f) => /from ['"](three|@paper-design\/shaders-react|@react-three\/[a-z]+)['"]|import\(['"]@paper-design\/shaders-react['"]\)/.test(src(f)));
   const entry = gl.filter((f) => !f.includes('/journey/') && !f.endsWith('journey-canvas.tsx'));
-  assert.deepEqual(entry.sort(), ['app/_landing/hex-3d.tsx', 'app/_landing/journey-noise-bg.tsx'], 'a new WebGL entry point needs WebGLOnly');
+  assert.deepEqual(entry.sort(), [
+    'app/_landing/hex-3d.tsx',
+    'app/_landing/journey-noise-bg.tsx',
+    'app/_products/stage3d/cartridges.ts',
+    'app/_products/stage3d/instrument.ts',
+    'app/_products/stage3d/scenes.ts',
+    'app/_products/stage3d/terminal.ts',
+    'app/_products/stage3d/transport.ts',
+  ], 'a new WebGL entry point needs WebGLOnly');
+  for (const f of all.filter(f => !f.startsWith('app/_products/stage3d/'))) {
+    assert.doesNotMatch(src(f), /from ['"][^'"]*stage3d\/(?!stage-mount['"])/, f + ' bypasses the product WebGL guard');
+  }
   const importsHexMount = all.filter((f) => /hex-3d-mount'/.test(src(f)));
   assert.deepEqual(importsHexMount, [], 'hex-3d is imported nowhere; if it comes back, wrap it in WebGLOnly');
 });

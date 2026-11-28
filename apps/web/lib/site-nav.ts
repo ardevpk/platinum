@@ -10,14 +10,14 @@ export type ProductLink = NavLink & { line: string; art: OgArt };
 
 /**
  * The five products in brand order, with the one-liner and voxel piece their share card uses.
- * Each links to its docs page; Runners has none yet, so it opens the dashboard's Runners section.
+ * Each links to its product page (app/<slug>/page.tsx, app/_products/).
  */
 const PRODUCT_HREF: Record<(typeof OG_PRODUCTS)[number]['slug'], string> = {
-  sandboxes: '/docs/sandboxes',
-  volumes: '/docs/volumes',
-  runners: '/dashboard#runners',
-  inference: '/docs/inference',
-  browsers: '/docs/browsers',
+  sandboxes: '/sandboxes',
+  volumes: '/volumes',
+  runners: '/runners',
+  inference: '/inference',
+  browsers: '/browsers',
 };
 export const PRODUCTS: readonly ProductLink[] = OG_PRODUCTS.map((p) => ({
   id: p.slug, label: p.name, href: PRODUCT_HREF[p.slug], line: p.line, art: p.art,

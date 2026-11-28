@@ -6,6 +6,7 @@ import { SITE_ORIGIN } from '@/lib/site';
 import { posts } from '@/lib/blog-source';
 import { blogSitemapEntries } from '@/lib/blog';
 import { changelogUpdated } from '@/lib/changelog';
+import { PRODUCTS } from '@/lib/site-nav';
 
 // Sitemap: landing + marketing pages at full weight, every docs page from the
 // fumadocs source loader beneath. Docs URLs come from the same tree the
@@ -24,6 +25,11 @@ export default function sitemap(): MetadataRoute.Sitemap {
     { url: `${base}/changelog`, lastModified: changelogUpdated(), priority: 0.5, changeFrequency: 'weekly' },
     { url: `${base}/design-system`, lastModified: routeLastModified(LASTMOD, '/design-system'), priority: 0.4, changeFrequency: 'monthly' },
     { url: `${base}/docs`, lastModified: routeLastModified(LASTMOD, '/docs'), priority: 0.9, changeFrequency: 'weekly' },
+    ...PRODUCTS.map(({ href }) => ({
+      url: `${base}${href}`,
+      priority: 0.8,
+      changeFrequency: 'monthly' as const,
+    })),
   ];
   const docs: MetadataRoute.Sitemap = source.getPages().map((page) => ({
     url: `${base}${page.url}`,
