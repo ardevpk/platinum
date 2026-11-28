@@ -7,6 +7,7 @@
 //	sfsload probe   -vol big -n 200                      p50/p99 of the metadata ops
 //	sfsload mount   -vol big -n 5                        cold attach of a mount
 //	sfsload writers -vols 500 -sessions 200 -rate 55     commits from many sessions
+//	sfsload ingest|readers|ckpt|verify                   ML workloads on one volume (ml.go)
 //
 // Every tree is a pure function of (-seed, -files, -fan, -leafmin, -leafmax),
 // so probe and writers find the names tree and many created without listing.
@@ -883,7 +884,7 @@ var mu sync.Mutex
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: sfsload tree|many|probe|mount|writers|mounts [flags]")
+		fmt.Fprintln(os.Stderr, "usage: sfsload tree|many|probe|mount|writers|mounts|ingest|readers|ckpt|verify [flags]")
 		os.Exit(2)
 	}
 	var err error
@@ -900,6 +901,14 @@ func main() {
 		err = runWriters(os.Args[2:])
 	case "mounts":
 		err = runMounts(os.Args[2:])
+	case "ingest":
+		err = runIngest(os.Args[2:])
+	case "readers":
+		err = runReaders(os.Args[2:])
+	case "ckpt":
+		err = runCkpt(os.Args[2:])
+	case "verify":
+		err = runVerify(os.Args[2:])
 	default:
 		err = fmt.Errorf("unknown mode %q", os.Args[1])
 	}
