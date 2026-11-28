@@ -727,6 +727,34 @@ describe('Template builder', () => {
     expect('ready_cmd' in withEp.toImageSpec()).toBe(false);
   });
 
+  test('stateful() sends capture, capture_condition and capture_env to from-spec', async () => {
+    const plain = Template.fromAlpineImage('3.20').toSpec({ name: 'plain' });
+    expect('capture' in plain).toBe(false);
+    expect('capture_condition' in plain).toBe(false);
+    const spec = Template.fromAlpineImage('3.20')
+      .entrypoint('sh /app/serve.sh')
+      .stateful({ cmd: 'test -f /tmp/ready', timeoutSec: 300 }, { PROJECT: 'p1' })
+      .toSpec({ name: 'warm' });
+    expect(spec.capture).toBe('stateful');
+    expect(spec.capture_condition).toEqual({ cmd: 'test -f /tmp/ready', timeoutSec: 300 });
+    expect(spec.capture_env).toEqual({ PROJECT: 'p1' });
+    const bare = Template.fromAlpineImage('3.20').stateful().toSpec({ name: 'warm-now' });
+    expect(bare.capture).toBe('stateful');
+    expect('capture_condition' in bare).toBe(false);
+
+    const { dn, calls } = client((c) =>
+      c.method === 'POST' ? json(202, { id: 'tpl_w' }) : json(200, { id: 'tpl_w', state: 'ready' }));
+    await Template.fromAlpineImage('3.20').stateful({ http: { port: 8000, path: '/health' } })
+      .build(dn, { name: 'warm-http', wait_ms: 60_000 });
+    const post = calls.find((c) => c.method === 'POST')!;
+    expect(post.url.pathname).toBe('/v1/templates/from-spec');
+    expect(JSON.parse(post.body as string).capture_condition).toEqual({ http: { port: 8000, path: '/health' } });
+  });
+
+  test('stateful() refuses an inline image instead of dropping the capture', () => {
+    expect(() => Template.fromAlpineImage('3.20').stateful().toImageSpec()).toThrow(/inline image cannot be captured/);
+  });
+
   test('containerRuntime emits the explicit guest kernel module capability', () => {
     const spec = Template.fromNodeImage('22-bookworm')
       .containerRuntime()

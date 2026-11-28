@@ -2964,6 +2964,7 @@ class Template:
     steps: list[dict[str, Any]] = field(default_factory=list)
     _entrypoint: Optional[str] = None
     _ready_cmd: Optional[str] = None
+    _capture: Optional[dict[str, Any]] = None
 
     # ── base image factories ──
     @staticmethod
@@ -3052,6 +3053,22 @@ class Template:
         self._ready_cmd = cmd
         return self
 
+    def stateful(self, when: Optional[dict[str, Any]] = None,
+                 env: Optional[dict[str, str]] = None) -> "Template":
+        """Capture the running builder, memory included, once ``when`` passes.
+
+        ``when`` is the API's capture condition: ``{"cmd": "..."}`` (capture
+        once it exits 0), ``{"http": {"port": 8000, "path": "/health"}}``
+        (capture once it returns 2xx), and an optional ``"timeoutSec"``
+        (default 180, at most 1800). With neither, the capture happens as soon
+        as the builder boots. Sandboxes created from the template start from
+        the capture with its processes running. ``env`` is set in the builder
+        only, and every sandbox inherits it through the capture. Needs
+        ``build()``: an inline ``image`` at sandbox create cannot be captured.
+        """
+        self._capture = {"when": when, "env": env}
+        return self
+
     # ── build ──
     def to_spec(self, name: str, version: str = "1.0.0", *,
                 default_cpu: int = 1, default_ram_mb: int = 512,
@@ -3070,6 +3087,9 @@ class Template:
             "default_ram_mb": default_ram_mb,
             "default_disk_gb": default_disk_gb,
             "size_mb": size_mb,
+            "capture": "stateful" if self._capture is not None else None,
+            "capture_condition": (self._capture or {}).get("when"),
+            "capture_env": (self._capture or {}).get("env"),
         })
 
     def to_image_spec(self, *, default_cpu: Optional[int] = None,
@@ -3078,6 +3098,9 @@ class Template:
                       size_mb: Optional[int] = None) -> dict[str, Any]:
         """Inline-image shape for ``POST /v1/sandboxes`` (no name/version —
         Platinum derives a deterministic ``inline-<hash>`` template)."""
+        if self._capture is not None:
+            raise ValueError("stateful(): an inline image cannot be captured. "
+                             "Build a named template with build() and create from its name.")
         return _compact({
             "base_image": self.base,
             "steps": self.steps,

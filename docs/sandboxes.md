@@ -438,6 +438,7 @@ Create follows the same rule. `POST /v1/sandboxes` with `?wait_for_state=running
 - The host is low on disk.
 - The sandbox was itself resumed moments ago, and its memory had not finished loading.
 - The sandbox boots from a volume (`root_volume`).
+- The sandbox started from a [stateful template's capture](templates.md#start-sandboxes-with-processes-running) (its create answered `via: "restore"`).
 - A backup check found the root filesystem damaged. The next start repairs it with the sandbox down.
 
 The stop still succeeds, and says so:
