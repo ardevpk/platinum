@@ -120,7 +120,7 @@ func (e *lockHost) file(c *Client, name string) uint64 {
 
 // holder: the lock metad reports conflicting with a write lock of
 // [start, start+ln) by c (another owner: c's own entries do not count).
-func holder(t *testing.T, c *Client, ino uint64, kind string, start, ln int64) *wire2.LockInfo {
+func deathHolder(t *testing.T, c *Client, ino uint64, kind string, start, ln int64) *wire2.LockInfo {
 	t.Helper()
 	r, errno := c.callL(wire2.ReqL{Req: wire2.Req{Op: wire2.OLock, Ino: ino}, LockKind: kind, LockType: wire2.LockWrite,
 		LockStart: start, LockLen: ln, LockOwner: 1 << 40, LockTest: true})
@@ -152,7 +152,7 @@ func passOnDeath(t *testing.T, e *lockHost, a, b, obs *Client, pxA *netfault.Pro
 	}
 	// held past one lease: renewals keep it
 	time.Sleep(e.ttl + 2*time.Second)
-	if h := holder(t, obs, ino, kind, start, ln); h == nil || h.Cid != a.cfg.ID {
+	if h := deathHolder(t, obs, ino, kind, start, ln); h == nil || h.Cid != a.cfg.ID {
 		t.Fatalf("after one lease a no longer holds the lock: %+v", h)
 	}
 	// case 4: b's try-lock fails while a's lease runs
@@ -174,7 +174,7 @@ func passOnDeath(t *testing.T, e *lockHost, a, b, obs *Client, pxA *netfault.Pro
 	}
 	crashAt := crash(pxA, reset)
 	time.Sleep(300 * time.Millisecond) // a renew in flight at the crash has landed or never will
-	h := holder(t, obs, ino, kind, start, ln)
+	h := deathHolder(t, obs, ino, kind, start, ln)
 	if h == nil || h.Cid != a.cfg.ID {
 		t.Fatalf("right after the crash the holder is %+v, want a", h)
 	}
@@ -191,7 +191,7 @@ func passOnDeath(t *testing.T, e *lockHost, a, b, obs *Client, pxA *netfault.Pro
 	if late := at.Sub(exp); late > 1500*time.Millisecond {
 		t.Errorf("b got the lock %v after the dead holder's expiry", late)
 	}
-	if h := holder(t, obs, ino, kind, start, ln); h == nil || h.Cid != b.cfg.ID {
+	if h := deathHolder(t, obs, ino, kind, start, ln); h == nil || h.Cid != b.cfg.ID {
 		t.Fatalf("after the grant the holder is %+v, want b", h)
 	}
 	wait := at.Sub(crashAt)
@@ -243,7 +243,7 @@ func TestLockHostDeathTryLock(t *testing.T) {
 	time.Sleep(time.Second)
 	crashAt := crash(pxA, true)
 	time.Sleep(300 * time.Millisecond)
-	h := holder(t, obs, ino, wire2.LockFlock, 0, 0)
+	h := deathHolder(t, obs, ino, wire2.LockFlock, 0, 0)
 	if h == nil || h.Cid != a.cfg.ID {
 		t.Fatalf("holder after the crash %+v, want a", h)
 	}
@@ -313,11 +313,11 @@ func TestLockHostDeathEpoch(t *testing.T) {
 	if errno := a2.setlk(bg, ino, owner, posixU(0, 9), 0, false); errno != 0 {
 		t.Fatal(errno)
 	}
-	h := holder(t, obs, ino, wire2.LockFlock, 0, 0)
+	h := deathHolder(t, obs, ino, wire2.LockFlock, 0, 0)
 	if h == nil || h.Ep != a1.EpochID() {
 		t.Fatalf("after the new epoch's unlock the flock holder is %+v, want the old epoch", h)
 	}
-	if h := holder(t, obs, ino, wire2.LockPosix, 0, 10); h == nil || h.Ep != a1.EpochID() {
+	if h := deathHolder(t, obs, ino, wire2.LockPosix, 0, 10); h == nil || h.Ep != a1.EpochID() {
 		t.Fatalf("after the new epoch's unlock the posix holder is %+v, want the old epoch", h)
 	}
 	exp := time.Unix(0, h.Exp)
@@ -355,10 +355,10 @@ func TestLockHostDeathEpoch(t *testing.T) {
 	}
 	// its renewer runs (it still thinks it holds locks) for longer than a lease
 	time.Sleep(e.ttl + 2*time.Second)
-	if h := holder(t, obs, ino, wire2.LockFlock, 0, 0); h == nil || h.Ep != a2.EpochID() {
+	if h := deathHolder(t, obs, ino, wire2.LockFlock, 0, 0); h == nil || h.Ep != a2.EpochID() {
 		t.Fatalf("after the stale epoch resumed the flock holder is %+v, want the new epoch", h)
 	}
-	if h := holder(t, obs, ino, wire2.LockPosix, 0, 10); h == nil || h.Ep != a2.EpochID() {
+	if h := deathHolder(t, obs, ino, wire2.LockPosix, 0, 10); h == nil || h.Ep != a2.EpochID() {
 		t.Fatalf("after the stale epoch resumed the posix holder is %+v, want the new epoch", h)
 	}
 	staleThinks := a1.holdsLock(ino, owner, "f")
@@ -369,14 +369,14 @@ func TestLockHostDeathEpoch(t *testing.T) {
 	if errno := a1.setlk(bg, ino, owner, posixU(0, 9), 0, false); errno != 0 {
 		t.Fatal(errno)
 	}
-	if h := holder(t, obs, ino, wire2.LockFlock, 0, 0); h == nil || h.Ep != a2.EpochID() {
+	if h := deathHolder(t, obs, ino, wire2.LockFlock, 0, 0); h == nil || h.Ep != a2.EpochID() {
 		t.Fatalf("after the stale epoch's unlock the flock holder is %+v, want the new epoch", h)
 	}
-	if h := holder(t, obs, ino, wire2.LockPosix, 0, 10); h == nil || h.Ep != a2.EpochID() {
+	if h := deathHolder(t, obs, ino, wire2.LockPosix, 0, 10); h == nil || h.Ep != a2.EpochID() {
 		t.Fatalf("after the stale epoch's unlock the posix holder is %+v, want the new epoch", h)
 	}
 	// the new holder is the only one: no entry of the stale epoch came back
-	if h := holder(t, a2, ino, wire2.LockFlock, 0, 0); h != nil && h.Cid == a1.cfg.ID && h.Ep == a1.EpochID() {
+	if h := deathHolder(t, a2, ino, wire2.LockFlock, 0, 0); h != nil && h.Cid == a1.cfg.ID && h.Ep == a1.EpochID() {
 		t.Fatalf("stale epoch's flock entry is back: %+v", h)
 	}
 	r, errno := a2.callL(wire2.ReqL{Req: wire2.Req{Op: wire2.OLock, Ino: ino}, LockKind: wire2.LockPosix,
