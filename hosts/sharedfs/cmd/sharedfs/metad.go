@@ -26,6 +26,7 @@ func init() {
 	register("metad-gc", runMetadGC)
 	register("metad-reach", runMetadReach)
 	register("metad-stamp", runMetadStamp)
+	register("metad-kvcopy", runMetadKVCopy)
 }
 
 // runMetadReach prints the chunks (sha256 hex of raw bytes) the volumes'
@@ -358,4 +359,38 @@ func cgroupMemMax() int64 {
 		}
 	}
 	return 0
+}
+
+// runMetadKVCopy moves a store to another backend (metad.CopyStore): every
+// key of a stopped source into an empty target, then compares the two. Stop
+// every metad of the source first; start them on the target after it reports
+// copied.
+func runMetadKVCopy(args []string) error {
+	fs := flag.NewFlagSet("metad-kvcopy", flag.ExitOnError)
+	fromKV := fs.String("from-kv", "pg", "source store: pg | fdb")
+	from := fs.String("from", os.Getenv("SFS_PG_DSN"), "source pg DSN (default $SFS_PG_DSN) or FDB cluster file")
+	toKV := fs.String("to-kv", "fdb", "target store: pg | fdb")
+	to := fs.String("to", "", "target pg DSN or FDB cluster file (default /etc/foundationdb/fdb.cluster)")
+	apply := fs.Bool("apply", false, "copy (default: check the stores and count the keys, change nothing)")
+	fs.Parse(args)
+	src, err := metad.OpenKV(*fromKV, *from)
+	if err != nil {
+		return fmt.Errorf("source: %w", err)
+	}
+	defer src.Close()
+	dst, err := metad.OpenKV(*toKV, *to)
+	if err != nil {
+		return fmt.Errorf("target: %w", err)
+	}
+	defer dst.Close()
+	st, err := metad.CopyStore(src, dst, *apply)
+	if err != nil {
+		return err
+	}
+	what := "dry run: would copy"
+	if *apply {
+		what = "copied and compared"
+	}
+	fmt.Printf("%s %d keys, %d bytes (source stamp %d, target version %d)\n", what, st.Keys, st.Bytes, st.SrcStamp, st.DstVersion)
+	return nil
 }
