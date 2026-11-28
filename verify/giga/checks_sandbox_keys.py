@@ -3,6 +3,8 @@ a key confined to sandbox A mints a key for its child B, B's key creates and dri
 A's key cannot reach, and revoking A's key revokes B's with it."""
 from __future__ import annotations
 
+import time
+
 from core import Fail, check, clock
 
 
@@ -71,9 +73,16 @@ def sandbox_key_delegation(ctx):
         if code != 200:
             raise Fail(f"DELETE /v1/auth/api-keys/{ka['id']} -> {code}: {str(rv)[:160]}")
         revoked = True
-        code, _, _ = ctx.req("GET", f"/v1/sandboxes/{b_id}", headers=_as(b_tok), timeout=30, retry_503=False)
-        if code != 401:
-            raise Fail(f"B's key after A's key was revoked -> {code}, wanted 401")
+        # Other control-plane processes drop a revoked key on their next invalidation poll
+        # (authInvalidation.ts POLL_MS, 1 s by default), so the 401 may take a moment.
+        deadline = clock() + 30
+        while True:
+            code, _, _ = ctx.req("GET", f"/v1/sandboxes/{b_id}", headers=_as(b_tok), timeout=30, retry_503=False)
+            if code == 401:
+                break
+            if clock() > deadline:
+                raise Fail(f"B's key 30 s after A's key was revoked -> {code}, wanted 401")
+            time.sleep(1)
         for sid in (c_id, b_id):
             ctx.delete(sid)
     finally:
