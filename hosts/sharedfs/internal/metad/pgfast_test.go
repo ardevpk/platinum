@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -94,6 +98,38 @@ func TestPgFastCommitHeadMoved(t *testing.T) {
 	if pgTrips.fast.Load() == fast0 {
 		t.Fatal("no group committed on the fast path")
 	}
+}
+
+// TestPgFastCommitLockTimeout: a group that cannot get its partition lock
+// in its time (another session holds it) fails as not committed, the way
+// a group out of time does, not as a commit of unknown outcome: the lock is
+// waited for inside the commit batch, and the database gives up first.
+func TestPgFastCommitLockTimeout(t *testing.T) {
+	e, c := pgFastEnv(t)
+	pgsShortGroups(t, 400*time.Millisecond)
+	ctx := context.Background()
+	key := pack(e.prefix, "v", "t", "locked")
+	if _, err := c.Exec(ctx, `SELECT pg_advisory_lock(`+pgLockClass+`, $1)`, partOf(key)); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Now()
+	_, _, _, err := e.kv.Update(func(tx Tx) (any, error) {
+		must(tx.Get(key))
+		tx.Set(key, []byte("x"))
+		return nil, nil
+	})
+	took := time.Since(t0)
+	if _, err := c.Exec(ctx, `SELECT pg_advisory_unlock_all()`); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(err, errTxnTime) || kvErrno(err) != wire2.EIO {
+		t.Fatalf("update behind a held lock: %v (errno %d), want errTxnTime answered as EIO", err, kvErrno(err))
+	}
+	v, _ := e.kv.Read(func(tx Tx) (any, error) { return must(tx.Get(key)), nil })
+	if v.([]byte) != nil {
+		t.Fatal("it committed")
+	}
+	t.Logf("failed after %v: %v", took, err)
 }
 
 // TestPgFastCommitStamps: concurrent writers of one volume, each fn reads

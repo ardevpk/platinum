@@ -978,6 +978,10 @@ func (t *pgTx) flushLocked(tail func(b *pgx.Batch) func(br pgx.BatchResults) err
 		if errors.Is(err, errHeadMoved) {
 			// the guard failed: the batch stopped there, nothing committed
 			pe = &pgErr{err: err, code: "head", retry: true}
+		} else if errors.Is(err, errLockTime) {
+			// lock_timeout at the head of the batch: nothing committed;
+			// a deadline, as a group out of its time (groupUpdate)
+			pe = &pgErr{err: err, code: "55P03", retry: true}
 		}
 		t.berr = pe
 		for _, r := range pend {

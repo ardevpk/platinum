@@ -94,6 +94,20 @@ const pgsHeadMovedTag = "sfs-head-moved"
 // committed nothing (flushLocked maps it to a pgErr with code "head").
 var errHeadMoved = errors.New("a partition head moved since the pre-run")
 
+// errLockTime: a fast commit did not get its partition lock within the
+// group's time (lock_timeout); nothing committed.
+var errLockTime = errors.New("partition lock not granted in the group's time")
+
+// pgsLockTimeout: a fast commit's lock_timeout, the group's time left less
+// a margin for its writes and the answer (at least 1 ms: 0 is none).
+func pgsLockTimeout(ctx context.Context) string {
+	d := pgsGroupTimeout
+	if dl, ok := ctx.Deadline(); ok {
+		d = time.Until(dl) - 300*time.Millisecond
+	}
+	return strconv.FormatInt(max(d.Milliseconds(), 1), 10)
+}
+
 // headsUnmovedErr maps the check's raise to errHeadMoved.
 func headsUnmovedErr(err error) error {
 	var ge *pgconn.PgError
@@ -620,14 +634,24 @@ func (k *pgKV) runGroup(parts []int, items []*gItem) (rest []*gItem, wrote, took
 	}
 	var tq, tg int64
 	base.guard = func(b *pgx.Batch) func(br pgx.BatchResults) error {
-		b.Queue(`SELECT (extract(epoch from clock_timestamp())*1000000)::bigint`)
+		// the lock is waited for inside the commit batch, where a client
+		// timeout leaves the outcome unknown: the database gives up first
+		// (lock_timeout, this transaction only), so a group that cannot
+		// get the lock in its time fails as one that ran out of it did
+		// before (nothing committed, its fns re-run alone)
+		b.Queue(`SELECT (extract(epoch from clock_timestamp())*1000000)::bigint, set_config('lock_timeout', $1, true)`, pgsLockTimeout(ctx))
 		b.Queue(`SELECT count(pg_advisory_xact_lock(`+pgLockClass+`, p)) FROM unnest($1::int4[]) p`, parts)
 		b.Queue(sqlHeadsUnmoved, parts, h0, S0)
 		return func(br pgx.BatchResults) error {
-			if err := br.QueryRow().Scan(&tq); err != nil {
+			var lt string
+			if err := br.QueryRow().Scan(&tq, &lt); err != nil {
 				return err
 			}
 			if _, err := br.Exec(); err != nil {
+				var ge *pgconn.PgError
+				if errors.As(err, &ge) && ge.Code == "55P03" {
+					return fmt.Errorf("%w: %w (%s)", errLockTime, context.DeadlineExceeded, ge.Message)
+				}
 				return err
 			}
 			return headsUnmovedErr(br.QueryRow().Scan(&tg))
