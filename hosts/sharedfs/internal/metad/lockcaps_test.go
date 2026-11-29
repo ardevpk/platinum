@@ -202,7 +202,7 @@ func TestRenewLocksFlat(t *testing.T) {
 			wt := &wcountTx{Tx: tx}
 			lt := &lazyTx{Tx: wt}
 			now := time.Now().UnixNano()
-			files = v.renewLocks(lt, "A", "e1", now, now+int64(time.Minute))
+			files = v.renewLocks(lt, "A", "e1", now, now+int64(time.Minute)).files
 			trips, writes = lt.trips, wt.writes
 			return nil, nil
 		})
@@ -254,7 +254,7 @@ func TestLockLeaseExpiry(t *testing.T) {
 	v, _, _ := e.s.volume("lv", false)
 	r, _, _, _ := e.kv.Update(func(tx Tx) (any, error) {
 		now := time.Now().UnixNano()
-		return v.renewLocks(tx, "A", "e1", now, now+int64(ttl)), nil
+		return v.renewLocks(tx, "A", "e1", now, now+int64(ttl)).files, nil
 	})
 	if r.(int) != 1 {
 		t.Fatalf("A holds locks on %d files after its lease lapsed and it locked one, want 1", r)
@@ -300,7 +300,7 @@ func TestLockLeaseAdoptsOldEntries(t *testing.T) {
 	}
 	r, _, _, _ := e.kv.Update(func(tx Tx) (any, error) {
 		now := time.Now().UnixNano()
-		return v.renewLocks(tx, "A", "e1", now, now+int64(ttl)), nil
+		return v.renewLocks(tx, "A", "e1", now, now+int64(ttl)).files, nil
 	})
 	if r.(int) != len(inos) {
 		t.Fatalf("A holds locks on %d files, want %d", r, len(inos))

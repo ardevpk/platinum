@@ -19,15 +19,25 @@ import (
 // Expiry: a client (id, epoch) holding locks has one lock lease, ("lkl",
 // cid, ep) → (gen, exp), and every entry it takes rides on it (Gen). The
 // client's ORenew moves that one expiry, however many files it holds locks
-// on. An entry is live while its own expiry (Exp) has not passed or its
-// lease still has its generation and has not expired. An expired lease is
-// never extended: the client's next lock starts a new generation, so a dead
-// client's locks vanish at expiry and stay gone. A rewrite of a lock row
-// stores in each entry its lease's expiry as of then, so a reader looks up
-// a lease only for an entry whose own expiry has passed.
+// on. An entry is live while its own expiry (Exp, a TTL from when it was
+// taken) has not passed, or its lease still has its generation and has not
+// expired. An expired lease is never extended: its client's next renew or
+// lock starts a new generation and moves onto it only the entries still
+// live on their own expiry, so a dead client's locks vanish at expiry and
+// stay gone. A rewrite of a lock row stores in each entry its lease's
+// expiry as of then, so a reader looks up a lease only for an entry whose
+// own expiry has passed.
 //
 // ("lkby", cid, ep, ino) → the entries the client holds on ino, and ("lkn",
-// cid, ep) → (files, entries), its sums over them, read by the bounds.
+// cid, ep, "f" | "e") → its files and entries over them (atomic adds), read
+// by the bounds.
+//
+// A lock or unlock of one client on one file reads its client's lease and
+// sums as snapshots and adds to the sums, so locks of one client (a host's
+// sandboxes all share it) on different files never conflict. The lease is
+// written by its client's renew and when a generation starts; it and the
+// sums go with the client's last unlock, the renew that finds nothing
+// live, or TrimLocks (the GC pass) once it has expired.
 
 type lockEnt struct {
 	Kind  string `json:"k"`
@@ -50,7 +60,7 @@ type lockEnt struct {
 // otherwise grow it without bound: each op costing more than the last, on
 // a store every volume shares. Past the bound a lock answers ENOLCK, as
 // Linux does when its lock table is full. FoundationDB's value limit
-// (100 kB) holds about 900 entries.
+// (100 kB) holds about 750 entries.
 const maxLockEnts = 512
 
 // maxLockedInodes and maxClientLockEnts bound what one client (id, epoch)
@@ -58,10 +68,12 @@ const maxLockEnts = 512
 // entries summed over them. A host runs one client per volume for all its
 // sandboxes, so these are bounds of a host: 16384 files is a hundred
 // sandboxes with over 150 locked files each. A renew moves one lease, not
-// the files, so they bound the ("lkby") rows a client keeps and what the
-// end of its lease drops at once. Past either bound a lock answers ENOLCK,
-// as Linux does when its lock table is full; locks on files the client
-// already holds still change. (Variables for tests.)
+// the files, so they bound the ("lkby") rows a client keeps and what a new
+// generation (after its lease expired) or TrimLocks rewrites at once. Past
+// either bound a lock answers ENOLCK, as Linux does when its lock table is
+// full; locks on files the client already holds still change. The sums are
+// snapshot reads: a bound, not a fence (locks racing each other may pass it
+// by the requests in flight). (Variables for tests.)
 var (
 	maxLockedInodes   = 16384
 	maxClientLockEnts = 65536
@@ -71,7 +83,8 @@ func (k *keys) lk(ino uint64) []byte                   { return cat(k.p, pack("l
 func (k *keys) lkby(cid, ep string, ino uint64) []byte { return cat(k.p, pack("lkby", cid, ep, ino)) }
 func (k *keys) lkbyPrefix(cid, ep string) []byte       { return cat(k.p, pack("lkby", cid, ep)) }
 func (k *keys) lkl(cid, ep string) []byte              { return cat(k.p, pack("lkl", cid, ep)) }
-func (k *keys) lkn(cid, ep string) []byte              { return cat(k.p, pack("lkn", cid, ep)) }
+func (k *keys) lknFiles(cid, ep string) []byte         { return cat(k.p, pack("lkn", cid, ep, "f")) }
+func (k *keys) lknEnts(cid, ep string) []byte          { return cat(k.p, pack("lkn", cid, ep, "e")) }
 
 // lockLease: a client's lock lease ("lkl"); gen 0 = none.
 type lockLease struct{ gen, exp int64 }
@@ -90,19 +103,30 @@ func (l lockLease) live(now int64) bool { return l.gen != 0 && l.exp > now }
 // lockCount: a client's ("lkn") sums over its ("lkby") rows.
 type lockCount struct{ files, ents int }
 
-func decCount(v []byte) lockCount {
-	if len(v) != 16 {
-		return lockCount{}
-	}
-	return lockCount{int(leInt(v[:8])), int(leInt(v[8:]))}
+func (c lockCount) plus(d lockCount) lockCount { return lockCount{c.files + d.files, c.ents + d.ents} }
+
+func readCount(tx Tx, k *keys, cid, ep string) func() lockCount {
+	f, e := tx.SnapGet(k.lknFiles(cid, ep)), tx.SnapGet(k.lknEnts(cid, ep))
+	return func() lockCount { return lockCount{int(leInt(must(f))), int(leInt(must(e)))} }
 }
 
-func (v *Volume) setCount(tx Tx, cid, ep string, c lockCount) {
+func addCount(tx Tx, k *keys, cid, ep string, d lockCount) {
+	if d.files != 0 {
+		tx.Add(k.lknFiles(cid, ep), int64(d.files))
+	}
+	if d.ents != 0 {
+		tx.Add(k.lknEnts(cid, ep), int64(d.ents))
+	}
+}
+
+func setCount(tx Tx, k *keys, cid, ep string, c lockCount) {
 	if c.files <= 0 {
-		tx.Clear(v.k.lkn(cid, ep))
+		tx.Clear(k.lknFiles(cid, ep))
+		tx.Clear(k.lknEnts(cid, ep))
 		return
 	}
-	tx.Set(v.k.lkn(cid, ep), append(leBytes(int64(c.files)), leBytes(int64(max(c.ents, 0)))...))
+	tx.Set(k.lknFiles(cid, ep), leBytes(int64(c.files)))
+	tx.Set(k.lknEnts(cid, ep), leBytes(int64(max(c.ents, 0))))
 }
 
 type lockHolder [2]string // (cid, ep)
@@ -300,11 +324,15 @@ func (v *Volume) lock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 				return nil, fail(wire2.ENOENT, "ino %d", r.Ino)
 			}
 			rowF := tx.Get(v.k.lk(r.Ino))
-			var byF, leaseF, cntF Future
+			var byF, leaseF Future
+			var heldF RangeFuture
+			var cntF func() lockCount
+			byB, byE := prefixRange(v.k.lkbyPrefix(cid, ep))
 			if !r.LockTest { // read with the row: no round trip of their own
 				byF = tx.SnapGet(v.k.lkby(cid, ep, r.Ino))
-				leaseF = tx.Get(v.k.lkl(cid, ep))
-				cntF = tx.Get(v.k.lkn(cid, ep))
+				leaseF = tx.SnapGet(v.k.lkl(cid, ep))
+				cntF = readCount(tx, v.k, cid, ep)
+				heldF = tx.SnapGetRange(byB, byE, 2) // other files held: only a new generation needs it
 			}
 			raw := must(rowF)
 			var lease lockLease
@@ -328,30 +356,32 @@ func (v *Volume) lock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 			}
 			exp := now + int64(v.ttl())
 			had := lkbyCount(must(byF))
-			cnt := decCount(must(cntF))
-			if !lease.live(now) {
-				gen := max(now, lease.gen+1)
-				if lease.gen == 0 {
-					// no lease yet: entries the client took before lock
-					// leases move onto the new one
-					cnt = v.adoptLocks(tx, cid, ep, gen, exp, now, r.Ino)
-					for i := range ls {
-						if ls[i].Cid == cid && ls[i].Ep == ep {
-							ls[i].Gen, ls[i].Exp = gen, max(ls[i].Exp, exp)
-						}
+			cnt := cntF()
+			fresh := !lease.live(now)
+			if fresh {
+				// no live lease: start a generation, moving onto it what the
+				// client still holds on its own expiry. A lock or unlock of
+				// the client racing this one conflicts here and retries
+				// (onto this lease); the steady path never comes here.
+				tx.AddReadConflictKey(v.k.lkl(cid, ep))
+				tx.AddReadConflictRange(byB, byE)
+				lease = lockLease{max(now, lease.gen+1), exp}
+				cnt = lockCount{}
+				pre := v.k.lkbyPrefix(cid, ep)
+				for _, kv := range mustRange(heldF) {
+					if ino, _, err := decodeInt(kv.Key[len(pre):]); err != nil || ino != r.Ino {
+						cnt = adoptLocks(tx, v.k, cid, ep, lease.gen, exp, now, r.Ino).count
+						break
 					}
-				} else {
-					// expired: its entries are dead (liveLocks dropped this
-					// row's), and so are the rows counting them
-					b, e := prefixRange(v.k.lkbyPrefix(cid, ep))
-					tx.ClearRange(b, e)
-					cnt = lockCount{}
 				}
 				had = 0 // ino's row is not in cnt
-				lease = lockLease{gen: gen}
+				tx.Set(v.k.lkl(cid, ep), lease.enc())
 			}
-			lease.exp = max(lease.exp, exp)
-			tx.Set(v.k.lkl(cid, ep), lease.enc())
+			for i := range ls { // this file's own entries ride on the lease
+				if ls[i].Cid == cid && ls[i].Ep == ep && ls[i].Gen != lease.gen {
+					ls[i].Gen, ls[i].Exp = lease.gen, max(ls[i].Exp, exp)
+				}
+			}
 			me.Exp, me.Gen = exp, lease.gen
 			ls = append(carve(ls, me), *me)
 			if len(ls) > maxLockEnts {
@@ -368,7 +398,11 @@ func (v *Volume) lock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 				return nil, fail(wire2.ENOLCK, "client would hold %d lock entries, the most one client keeps is %d", ents+own, maxClientLockEnts)
 			}
 			d := v.writeLocks(tx, r.Ino, ls, me, had)
-			v.setCount(tx, cid, ep, lockCount{cnt.files + d.files, cnt.ents + d.ents})
+			if fresh {
+				setCount(tx, v.k, cid, ep, cnt.plus(d))
+			} else {
+				addCount(tx, v.k, cid, ep, d)
+			}
 			return res{out: &wire2.RespL{Expires: me.Exp}}, nil // the holder renews before then
 		})
 		attempts += n
@@ -404,15 +438,23 @@ func (v *Volume) unlock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 	me := v.lockReq(cid, ep, r)
 	_, _, n, err := v.srv.kv.Update(func(tx Tx) (any, error) {
 		rowF, byF := tx.Get(v.k.lk(r.Ino)), tx.SnapGet(v.k.lkby(cid, ep, r.Ino))
-		leaseF, cntF := tx.SnapGet(v.k.lkl(cid, ep)), tx.Get(v.k.lkn(cid, ep))
+		leaseF, cntF := tx.SnapGet(v.k.lkl(cid, ep)), readCount(tx, v.k, cid, ep)
 		raw := must(rowF)
 		ls := v.liveLocks(tx, raw, time.Now().UnixNano(), map[lockHolder]lockLease{{cid, ep}: decLockLease(must(leaseF))})
-		had := lkbyCount(must(byF))
-		d := v.writeLocks(tx, r.Ino, carve(ls, me), me, had)
-		if d != (lockCount{}) {
-			c := decCount(must(cntF))
-			v.setCount(tx, cid, ep, lockCount{c.files + d.files, c.ents + d.ents})
+		d := v.writeLocks(tx, r.Ino, carve(ls, me), me, lkbyCount(must(byF)))
+		if d == (lockCount{}) {
+			return nil, nil
 		}
+		if c := cntF(); d.files < 0 && c.files+d.files <= 0 {
+			// the client's last locked file: its lease and sums go. A lock
+			// of the client racing this one adds to the sums, so one of
+			// the two retries.
+			tx.AddReadConflictKey(v.k.lknFiles(cid, ep))
+			tx.Clear(v.k.lkl(cid, ep))
+			setCount(tx, v.k, cid, ep, lockCount{})
+			return nil, nil
+		}
+		addCount(tx, v.k, cid, ep, d)
 		return nil, nil
 	})
 	if err != nil {
@@ -432,47 +474,58 @@ func (v *Volume) holdsLocks(cid, ep string) bool {
 	return err != nil || r.(bool)
 }
 
+// lockRenew: what a renew of a client's locks did.
+type lockRenew struct {
+	files  int      // files the client holds locks on after it
+	gen    int64    // its lease generation (0: it holds none)
+	lapsed bool     // its lease had expired: a new generation holds what was still live
+	lost   []uint64 // files on which entries of the client had expired (not renewed)
+}
+
 // renewLocks extends every lock entry of (cid, ep) by moving its lock
 // lease (one key, however many files it holds locks on); called from
-// ORenew. An expired lease is not extended: its entries are gone, and so
-// are the rows that counted them. Returns the files the client holds locks
-// on.
-func (v *Volume) renewLocks(tx Tx, cid, ep string, now, exp int64) int {
-	lf, cf := tx.Get(v.k.lkl(cid, ep)), tx.Get(v.k.lkn(cid, ep))
+// ORenew. An expired lease (or none: entries written before lock leases) is
+// not extended: a new generation takes the entries still live on their own
+// expiry, the expired ones go (lost), and with nothing live the lease and
+// sums go too.
+func (v *Volume) renewLocks(tx Tx, cid, ep string, now, exp int64) lockRenew {
+	lf, cntF := tx.Get(v.k.lkl(cid, ep)), readCount(tx, v.k, cid, ep)
 	lease := decLockLease(must(lf))
-	switch {
-	case lease.live(now):
+	if lease.live(now) {
 		if exp > lease.exp {
 			lease.exp = exp
 			tx.Set(v.k.lkl(cid, ep), lease.enc())
 		}
-		return decCount(must(cf)).files
-	case lease.gen != 0:
-		b, e := prefixRange(v.k.lkbyPrefix(cid, ep))
-		tx.ClearRange(b, e)
+		return lockRenew{files: cntF().files, gen: lease.gen}
+	}
+	gen := max(now, lease.gen+1)
+	a := adoptLocks(tx, v.k, cid, ep, gen, exp, now, 0)
+	out := lockRenew{files: a.count.files, lapsed: lease.gen != 0, lost: a.lost}
+	if a.count.files > 0 {
+		tx.Set(v.k.lkl(cid, ep), lockLease{gen, exp}.enc())
+		out.gen = gen
+	} else if lease.gen != 0 {
 		tx.Clear(v.k.lkl(cid, ep))
-		tx.Clear(v.k.lkn(cid, ep))
-		return 0
 	}
-	// no lease: entries taken before lock leases move onto one
-	c := v.adoptLocks(tx, cid, ep, max(now, 1), exp, now, 0)
-	if c.files > 0 {
-		tx.Set(v.k.lkl(cid, ep), lockLease{max(now, 1), exp}.enc())
-	}
-	v.setCount(tx, cid, ep, c)
-	return c.files
+	setCount(tx, v.k, cid, ep, a.count)
+	return out
 }
 
-// adoptLocks moves the live entries (cid, ep) holds on every file but skip,
-// each on its own expiry (written before lock leases), onto lease
-// generation gen with expiry exp, drops its expired ones, rewrites its
-// ("lkby") rows to match, and returns its sums over them. It reads and
-// rewrites each such file's row, once per client: every later renew moves
-// the lease alone. Every lock row is requested before any is used, so a
-// store that batches pending reads (Postgres: one statement) answers them
-// in one round trip, not one per locked file.
-func (v *Volume) adoptLocks(tx Tx, cid, ep string, gen, exp, now int64, skip uint64) lockCount {
-	pre := v.k.lkbyPrefix(cid, ep)
+type adopted struct {
+	count lockCount
+	lost  []uint64
+}
+
+// adoptLocks moves the entries (cid, ep) holds on every file but skip that
+// are live on their own expiry onto lease generation gen with expiry exp,
+// drops its expired ones, rewrites its ("lkby") rows to match, and returns
+// its sums over them and the files where entries were dropped. It reads and
+// rewrites each such file's row: only when a client has no live lease (its
+// first lock, after its lease expired, entries from before lock leases).
+// Every lock row is requested before any is used, so a store that batches
+// pending reads (Postgres: one statement) answers them in one round trip.
+func adoptLocks(tx Tx, k *keys, cid, ep string, gen, exp, now int64, skip uint64) adopted {
+	pre := k.lkbyPrefix(cid, ep)
 	b, e := prefixRange(pre)
 	type held struct {
 		key []byte
@@ -485,36 +538,188 @@ func (v *Volume) adoptLocks(tx Tx, cid, ep string, gen, exp, now int64, skip uin
 		if err != nil || ino == skip {
 			continue
 		}
-		hs = append(hs, held{key: kv.Key, ino: ino, row: tx.Get(v.k.lk(ino))})
+		hs = append(hs, held{key: kv.Key, ino: ino, row: tx.Get(k.lk(ino))})
 	}
-	var c lockCount
+	var a adopted
 	for _, h := range hs {
-		ls := decEnts(must(h.row))
-		out := ls[:0]
-		own := 0
-		for _, l := range ls {
-			if l.Cid == cid && l.Ep == ep {
-				if l.Exp <= now {
-					continue
-				}
-				l.Gen, l.Exp = gen, max(l.Exp, exp)
-				own++
-			}
-			out = append(out, l)
+		own, lost := rewriteOwn(tx, k, h.ino, must(h.row), cid, ep, now, func(l *lockEnt) {
+			l.Gen, l.Exp = gen, max(l.Exp, exp)
+		})
+		if lost {
+			a.lost = append(a.lost, h.ino)
 		}
 		if own == 0 {
 			tx.Clear(h.key)
 		} else {
 			tx.Set(h.key, leBytes(int64(own)))
-			c.files++
-			c.ents += own
-		}
-		if len(out) == 0 {
-			tx.Clear(v.k.lk(h.ino))
-		} else {
-			bb, _ := json.Marshal(out)
-			tx.Set(v.k.lk(h.ino), bb)
+			a.count.files++
+			a.count.ents += own
 		}
 	}
-	return c
+	return a
+}
+
+// rewriteOwn rewrites ino's lock row (raw) dropping the entries of (cid,
+// ep) whose own expiry has passed and passing the others to keep; other
+// clients' entries are left as they are. Returns the client's entries left
+// and whether any were dropped.
+func rewriteOwn(tx Tx, k *keys, ino uint64, raw []byte, cid, ep string, now int64, keep func(*lockEnt)) (int, bool) {
+	ls := decEnts(raw)
+	out := ls[:0]
+	own, lost := 0, false
+	for _, l := range ls {
+		if l.Cid == cid && l.Ep == ep {
+			if l.Exp <= now {
+				lost = true
+				continue
+			}
+			if keep != nil {
+				keep(&l)
+			}
+			own++
+		}
+		out = append(out, l)
+	}
+	switch {
+	case len(out) == 0:
+		if raw != nil {
+			tx.Clear(k.lk(ino))
+		}
+	case len(out) != len(ls) || keep != nil:
+		bb, _ := json.Marshal(out)
+		tx.Set(k.lk(ino), bb)
+	}
+	return own, lost
+}
+
+// trimLocksPage: lkby rows one TrimLocks transaction takes.
+const trimLocksPage = 500
+
+// TrimLocks drops what the lock clients of a volume that are gone left
+// behind: for each (client, epoch) with a lock lease, sums or ("lkby") rows
+// and no live lease, its entries whose own expiry has passed (from the lock
+// rows), their ("lkby") rows, and, once none is live, its lease and sums.
+// A client that crashed or was cut off never renews or unlocks again, so
+// without it they stay. Run by the GC pass (GCVolume). Returns the keys
+// deleted.
+func TrimLocks(kv KV, prefix, vol string, now int64) (int64, error) {
+	k, err := volKeys(kv, prefix, vol, false)
+	if err != nil {
+		return 0, err
+	}
+	holders := map[lockHolder]bool{}
+	var order []lockHolder
+	note := func(key, pre []byte) (lockHolder, bool) {
+		cid, rest, err := decodeStr(key[len(pre):])
+		if err != nil {
+			return lockHolder{}, false
+		}
+		ep, _, err := decodeStr(rest)
+		if err != nil {
+			return lockHolder{}, false
+		}
+		h := lockHolder{cid, ep}
+		if !holders[h] {
+			holders[h] = true
+			order = append(order, h)
+		}
+		return h, true
+	}
+	// every holder: one key of each, skipping the rest of its rows
+	for _, tag := range []string{"lkl", "lkn", "lkby"} {
+		pre := cat(k.p, pack(tag))
+		lo, hi := prefixRange(pre)
+		for {
+			r, err := kv.Read(func(tx Tx) (any, error) { return mustRange(tx.GetRange(lo, hi, 1)), nil })
+			if err != nil {
+				return 0, err
+			}
+			kvs := r.([]KVPair)
+			if len(kvs) == 0 {
+				break
+			}
+			h, ok := note(kvs[0].Key, pre)
+			if !ok {
+				lo = cat(kvs[0].Key, []byte{0x00})
+				continue
+			}
+			_, lo = prefixRange(cat(k.p, pack(tag, h[0], h[1])))
+		}
+	}
+	var n int64
+	for _, h := range order {
+		d, err := trimHolder(kv, k, h[0], h[1], now)
+		n += d
+		if err != nil {
+			return n, err
+		}
+	}
+	return n, nil
+}
+
+func trimHolder(kv KV, k *keys, cid, ep string, now int64) (int64, error) {
+	pre := k.lkbyPrefix(cid, ep)
+	lo, hi := prefixRange(pre)
+	var n int64
+	live := false
+	for {
+		type page struct {
+			skip, last, live bool
+			n                int64
+			next             []byte
+		}
+		r, _, _, err := kv.Update(func(tx Tx) (any, error) {
+			if decLockLease(must(tx.Get(k.lkl(cid, ep)))).live(now) {
+				return page{skip: true}, nil // its client renews
+			}
+			var p page
+			type held struct {
+				key []byte
+				ino uint64
+				row Future
+			}
+			var hs []held
+			kvs := mustRange(tx.GetRange(lo, hi, trimLocksPage))
+			for _, kv := range kvs {
+				ino, _, err := decodeInt(kv.Key[len(pre):])
+				if err != nil {
+					continue
+				}
+				hs = append(hs, held{key: kv.Key, ino: ino, row: tx.Get(k.lk(ino))})
+			}
+			for _, h := range hs {
+				own, lost := rewriteOwn(tx, k, h.ino, must(h.row), cid, ep, now, nil)
+				if own > 0 {
+					p.live = true // on its own expiry: a client from before lock leases
+					continue
+				}
+				tx.Clear(h.key)
+				p.n++
+				if lost {
+					p.n++
+				}
+			}
+			if len(kvs) == trimLocksPage {
+				p.next = cat(kvs[len(kvs)-1].Key, []byte{0x00})
+				return p, nil
+			}
+			p.last = true
+			if !p.live && !live {
+				tx.Clear(k.lkl(cid, ep))
+				setCount(tx, k, cid, ep, lockCount{})
+				p.n += 3
+			}
+			return p, nil
+		})
+		if err != nil {
+			return n, err
+		}
+		p := r.(page)
+		n += p.n
+		live = live || p.live
+		if p.skip || p.last {
+			return n, nil
+		}
+		lo = p.next
+	}
 }

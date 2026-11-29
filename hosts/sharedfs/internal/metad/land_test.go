@@ -387,7 +387,7 @@ func TestLockedInodesPerClientBounded(t *testing.T) {
 	}
 	r, _, _, err := e.kv.Update(func(tx Tx) (any, error) {
 		now := time.Now().UnixNano()
-		return v.renewLocks(tx, "A", "e1", now, now+int64(time.Minute)), nil
+		return v.renewLocks(tx, "A", "e1", now, now+int64(time.Minute)).files, nil
 	})
 	if err != nil || r.(int) != maxLockedInodes {
 		t.Fatalf("renew extended %v entries (%v), want %d", r, err, maxLockedInodes)
@@ -500,7 +500,7 @@ func TestRenewLocksOneRoundTrip(t *testing.T) {
 	_, _, _, err = e.kv.UpdateHi(func(tx Tx) (any, error) {
 		lt := &lazyTx{Tx: tx}
 		now := time.Now().UnixNano()
-		renewed = v.renewLocks(lt, "A", "e1", now, now+int64(time.Minute))
+		renewed = v.renewLocks(lt, "A", "e1", now, now+int64(time.Minute)).files
 		trips = lt.trips
 		return nil, nil
 	})
