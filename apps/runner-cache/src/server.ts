@@ -94,6 +94,12 @@ const KEY_MAX = 512;
 export const PASSTHROUGH_MAX = 16 * 1024 * 1024;
 /** Under run-job.sh's 2 s /healthz timeout, so a cold probe still answers in time. */
 const RESULTS_PROBE_MS = 1500;
+/**
+ * /healthz's body when healthy. run-job.sh takes the results URL here only on
+ * exactly this, so another service on the port (which may not pass artifact
+ * calls on) is never mistaken for this one.
+ */
+export const HEALTHY = 'platinum-runner-cache ok\n';
 /** A CacheService request is a key, up to ten restore keys and a version. */
 export const TWIRP_MAX = 64 * 1024;
 /**
@@ -707,7 +713,7 @@ export function createRunnerCache(cfg: RunnerCacheConfig) {
     if (p.startsWith('/eslint/v1/')) return eslintCache(req, server, url);
     if (p === '/healthz') {
       if (!o.upstream) return new Response('no results upstream: artifacts would not reach GitHub\n', { status: 503 });
-      return (await resultsReachable()) ? new Response('ok\n') : new Response('results service unreachable\n', { status: 503 });
+      return (await resultsReachable()) ? new Response(HEALTHY) : new Response('results service unreachable\n', { status: 503 });
     }
     if (p === '/metrics') {
       // Operators only: the listener is on the bridge, and a guest has no use for it.

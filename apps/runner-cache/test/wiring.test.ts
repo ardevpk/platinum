@@ -4,7 +4,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { rmSync } from 'node:fs';
 import { ControlPlaneBindings, hs256Verifier, type VmBinding } from '../src/auth.ts';
-import { createRunnerCache } from '../src/server.ts';
+import { createRunnerCache, HEALTHY } from '../src/server.ts';
 import { acPush, binding, bytes, mintToken, restore, save, TEST_JWT_SECRET, tmp, URL_KEY } from './helpers.ts';
 
 const stops: Array<() => void> = [];
@@ -135,7 +135,7 @@ describe('the rest of the results URL', () => {
     const gh = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response('404 page not found\n', { status: 404 }) });
     stops.push(() => gh.stop(true));
     const ok = await fetch(`${stack(`http://127.0.0.1:${gh.port}`)}/healthz`);
-    expect([ok.status, await ok.text()]).toEqual([200, 'ok\n']);
+    expect([ok.status, await ok.text()]).toEqual([200, HEALTHY]);
     // No upstream: an artifact call would be this cache's own 404, never GitHub's answer.
     const off = stack('');
     expect((await fetch(`${off}/healthz`)).status).toBe(503);
