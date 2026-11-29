@@ -62,7 +62,8 @@
 #              MEM_ON_SECS (10), the work process growing fastest (else the
 #              biggest) moves to pt-hog, whose memory.high is tiny: each of its
 #              new allocations waits on its own reclaim. Never PID 1, the
-#              control path or an interactive shell.
+#              control path, an interactive shell, or a display server or
+#              window manager (a headful browser's: see spared).
 #   marked     but when the pick, or a process it started (its tree), is marked
 #              to go first (oom_score_adj over 0, as a browser marks each tab's
 #              renderer) and holds more than HOG_HIGH, the marked one the kernel
@@ -306,11 +307,16 @@ mem_read() {
 }
 
 # spared <comm>: never moved, frozen or killed for memory: the control path,
-# init and an interactive shell (the one the user would fix things from).
+# init, an interactive shell (the one the user would fix things from), and a
+# display server and window manager: a headful browser draws on them, so
+# slowing one stalls every tab and killing one takes the whole browser down,
+# where the guard means to cost it one tab. Their memory follows the screen
+# and the windows drawn on it, which the browser's own processes hold.
 spared() {
 	control_comm "$1" && return 0
 	case "$1" in
 	bash|zsh|fish|sh|dash|ksh|tcsh|login|su|sudo|tmux|tmux:*|screen|mosh-server|sshd-session|systemd*|init|dbus-daemon) return 0 ;;
+	Xvfb|Xorg|openbox) return 0 ;;
 	esac
 	return 1
 }

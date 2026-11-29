@@ -10,22 +10,31 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
-import { BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, cdpProbeCmd, cdpProbeOk } from './image';
+import {
+  BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS,
+  HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES,
+  cdpProbeCmd, cdpProbeOk, kindOfTemplate,
+} from './image';
 
 const dir = mkdtempSync(join(tmpdir(), 'browser-ep-'));
 
-test('the supervisor reaches the guest unchanged through the build heredoc and sh -c', () => {
-  const ptApp = join(dir, 'pt-app');
+/** The program the guest's sh runs for a template build's entrypoint: written by the build's
+ *  heredoc, then read back by sh -c with the program printed instead of run. */
+function throughTheBuild(entrypoint: string, name: string): string {
+  const ptApp = join(dir, name);
   // The build step, as template-from-docker.sh writes an explicit entrypoint.
   const build = Bun.spawnSync(['bash', '-c', `cat > "$OUT" << EOF\n#!/bin/sh\nexec sh -c "$ENTRYPOINT_MODE"\nEOF`], {
-    env: { ...process.env, OUT: ptApp, ENTRYPOINT_MODE: BROWSER_TEMPLATE_BUILD.entrypoint },
+    env: { ...process.env, OUT: ptApp, ENTRYPOINT_MODE: entrypoint },
   });
   expect(build.exitCode).toBe(0);
   // The boot step, with the program sh -c would run printed instead of run.
-  const printed = join(dir, 'pt-app.print');
+  const printed = join(dir, `${name}.print`);
   writeFileSync(printed, readFileSync(ptApp, 'utf8').replace('exec sh -c ', 'printf %s '));
-  const boot = Bun.spawnSync(['sh', printed]);
-  expect(boot.stdout.toString()).toBe(BROWSER_SUPERVISOR);
+  return Bun.spawnSync(['sh', printed]).stdout.toString();
+}
+
+test('the supervisor reaches the guest unchanged through the build heredoc and sh -c', () => {
+  expect(throughTheBuild(BROWSER_TEMPLATE_BUILD.entrypoint, 'pt-app')).toBe(BROWSER_SUPERVISOR);
   expect(Bun.spawnSync(['sh', '-n', '-c', BROWSER_SUPERVISOR]).exitCode).toBe(0);
   expect(BROWSER_TEMPLATE).toMatch(/^browser-3d8e0ae1-[0-9a-f]{8}$/);
 });
@@ -212,4 +221,48 @@ test('the proxy joins any path to Chromium\'s browser target and refuses a page 
   expect(seen.length).toBe(n);
   // Plain HTTP gets nothing.
   expect(await upgrade('/json/version', {})).toStartWith('HTTP/1.1 404');
+});
+
+// ── headful ─────────────────────────────────────────────────────────────────
+
+test('the headful supervisor reaches the guest unchanged and starts its display before Chromium', () => {
+  expect(throughTheBuild(HEADFUL_TEMPLATE_BUILD.entrypoint, 'pt-app-headful')).toBe(HEADFUL_SUPERVISOR);
+  expect(Bun.spawnSync(['sh', '-n', '-c', HEADFUL_SUPERVISOR]).exitCode).toBe(0);
+  expect(HEADFUL_TEMPLATE).toMatch(/^headful-browser-de0a4992-[0-9a-f]{8}$/);
+  expect(HEADFUL_TEMPLATE_BUILD.image).toContain('onkernel/chromium-headful@sha256:');
+  const asBrowser = 'HOME=/var/lib/platinum-browser setpriv --reuid=kernel --regid=kernel --init-groups --';
+  const xvfb = HEADFUL_SUPERVISOR.indexOf(`${asBrowser} Xvfb :1 -screen 0 1920x1080x24 -dpi 96 -ac -nolisten tcp`);
+  const wm = HEADFUL_SUPERVISOR.indexOf(`DISPLAY=:1 ${asBrowser} openbox --sm-disable`);
+  const chromium = HEADFUL_SUPERVISOR.indexOf(`DISPLAY=:1 TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${asBrowser} /usr/bin/chromium --remote-debugging-port=9222`);
+  expect(xvfb).toBeGreaterThan(0);
+  expect(wm).toBeGreaterThan(xvfb);
+  expect(chromium).toBeGreaterThan(wm);
+  // Each Chromium start waits (bounded) for the window manager to own the display.
+  expect(HEADFUL_SUPERVISOR).toContain("xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' || [ $n -ge 100 ]");
+  // The rest is the headless supervisor's: the same watch, proxy, log cap and restart loop.
+  const watchOf = (sup: string) => sup.match(/echo ([A-Za-z0-9+/=]+) \| base64 -d >\$R\/watch\.sh/)?.[1];
+  expect(watchOf(HEADFUL_SUPERVISOR)).toBe(watchOf(BROWSER_SUPERVISOR)!);
+  for (const line of ['bash $R/watch.sh $c &', 'bash $R/watch.sh logs &', 'node $R/cdp-proxy.js']) expect(HEADFUL_SUPERVISOR).toContain(line);
+  expect(BROWSER_SUPERVISOR).not.toMatch(/DISPLAY=|openbox/);
+});
+
+test('headful Chromium draws a maximized X11 window with WebGL, and keeps every other headless flag', () => {
+  const dropped = ['--headless=new', '--ozone-platform=headless', '--hide-scrollbars'];
+  for (const f of [...dropped, '--window-size=1920,1080', '--disable-software-rasterizer']) expect(HEADFUL_FLAGS).not.toContain(f);
+  for (const f of ['--ozone-platform=x11', '--start-maximized', '--enable-unsafe-swiftshader']) expect(HEADFUL_FLAGS).toContain(f);
+  expect(HEADFUL_FLAGS.filter((f) => !CHROMIUM_FLAGS.includes(f)).sort()).toEqual(['--ozone-platform=x11', '--start-maximized']);
+  expect(CHROMIUM_FLAGS.filter((f) => !HEADFUL_FLAGS.includes(f)).sort()).toEqual([...dropped].sort());
+  // The fingerprint's window size and headless-only screen switch stay out: the display and the
+  // window manager set both.
+  expect(HEADFUL_SUPERVISOR).not.toContain('--window-size=');
+  expect(HEADFUL_SUPERVISOR).not.toContain('--screen-info=');
+  expect(HEADFUL_SUPERVISOR).toContain('"--user-agent=$PT_BROWSER_UA"');
+});
+
+test('a headful template never serves a headless create, nor the other way round', () => {
+  expect(kindOfTemplate(HEADFUL_TEMPLATE)).toBe('headful');
+  expect(kindOfTemplate(BROWSER_TEMPLATE)).toBe('headless');
+  expect(kindOfTemplate(null)).toBe('headless');
+  for (const p of BROWSER_TEMPLATE_PREFIXES) expect(HEADFUL_TEMPLATE.startsWith(p)).toBe(false);
+  for (const p of HEADFUL_TEMPLATE_PREFIXES) expect(BROWSER_TEMPLATE.startsWith(p)).toBe(false);
 });

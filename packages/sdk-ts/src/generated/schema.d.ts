@@ -1636,6 +1636,8 @@ export interface components {
              */
             status: "starting" | "running" | "unresponsive" | "pausing" | "paused" | "resuming" | "failed" | "deleted";
             sandbox_id: string | null;
+            /** @description A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium. */
+            headful: boolean;
             region: string | null;
             /** @description 0 = never paused for idleness. A CDP session does not count as activity. */
             idle_timeout_minutes: number;
@@ -4442,6 +4444,11 @@ export interface operations {
                         platform?: "linux" | "windows" | "mac";
                     };
                     proxy?: components["schemas"]["BrowserProxy"];
+                    /**
+                     * @description Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font set and WebGL, instead of headless Chromium. The same sandbox size. Works with fingerprint (its screen is the display's) and proxy.
+                     * @default false
+                     */
+                    headful?: boolean;
                 };
             };
         };

@@ -497,7 +497,7 @@ export function registerBrowserTools(
   const timeoutMs = (def: number, max = 120_000) => z.number().int().min(100).max(max).default(def);
 
   const rowShape = {
-    id: z.string(), name: z.string().nullable(), status: z.string(), region: z.string().nullable(),
+    id: z.string(), name: z.string().nullable(), status: z.string(), region: z.string().nullable(), headful: z.boolean(),
     idle_timeout_minutes: z.number().int().nullable(), last_error: z.string().nullable(),
     created_at: z.string().nullable(),
     // The proxy as the API reads it back: never its username or password.
@@ -507,13 +507,14 @@ export function registerBrowserTools(
     }).nullable().optional(),
   };
   const row = (b: Browser) => ({
-    id: b.id, name: b.name ?? null, status: String(b.status), region: b.region ?? null,
+    id: b.id, name: b.name ?? null, status: String(b.status), region: b.region ?? null, headful: b.headful === true,
     idle_timeout_minutes: typeof b.idle_timeout_minutes === 'number' ? b.idle_timeout_minutes : null,
     last_error: b.last_error ?? null, created_at: b.created_at ?? null,
     proxy: b.proxy ?? null,
   });
   const rowLine = (r: ReturnType<typeof row>) =>
     `${r.id}  ${r.status.padEnd(9)} ${(r.name ?? '-').padEnd(20)} ${r.region ?? ''}`
+    + `${r.headful ? '  headful' : ''}`
     + `${r.idle_timeout_minutes ? `  pauses after ${r.idle_timeout_minutes}m idle` : '  never auto-pauses'}`
     + `${r.last_error ? `  error: ${r.last_error}` : ''}`;
 
@@ -563,7 +564,7 @@ export function registerBrowserTools(
   if (can('manage')) server.registerTool('browser_create', {
     title: 'Create browser',
     description:
-      'Create a Platinum browser: a headless Chromium with its own persistent profile, in its own sandbox. '
+      'Create a Platinum browser: a headless Chromium (or headful, with headful: true) with its own persistent profile, in its own sandbox. '
       + 'It BILLS like a running sandbox (2 vCPU, 2 GB) from now until it is paused or deleted: pause it '
       + '(browser_pause) when you stop using it and delete it (browser_delete) when the task is done. '
       + 'Returns the browser id; drive it with browser_navigate, browser_read_page, browser_click and the other '
@@ -594,15 +595,18 @@ export function registerBrowserTools(
         + "needs an org that has bought credits); {server, username, password} is the user's own. Only pass credentials the "
         + 'user gave you for this. The timezone and languages follow the exit country; WebRTC cannot leak around it. '
         + 'Reads never show the credentials.'),
+      headful: z.boolean().optional()
+        .describe('Run a real Chromium window on a virtual 1920x1080 display instead of headless Chromium: a page sees a '
+          + 'desktop browser (screen size, fonts, WebGL). Same size and billing. Omit for headless.'),
     },
     outputSchema: { ...rowShape },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ name, idle_timeout_minutes, region, country, proxy }, extra) => {
+  }, async ({ name, idle_timeout_minutes, region, country, proxy, headful }, extra) => {
     try {
       // One idempotency key per call: the SDK's own retries of this POST cannot
       // make a second browser.
       const b = await client.browsers.create({
-        name, idle_timeout_minutes, region, proxy, ...(country ? { fingerprint: { country } } : {}),
+        name, idle_timeout_minutes, region, proxy, headful, ...(country ? { fingerprint: { country } } : {}),
         idempotencyKey: `mcp-${randomUUID()}`, signal: extra.signal,
       });
       pool.remember(client, b.id, b.cdp_url, b.cdp_url_expires_at);
@@ -611,7 +615,7 @@ export function registerBrowserTools(
       const hint = r.status === 'unresponsive' ? ['Chromium is not answering yet; it restarts by itself and page tools wait for it'] : [];
       const via = r.proxy ? `, via ${r.proxy.type === 'managed' ? 'the residential proxy' : r.proxy.server}`
         + `${r.proxy.exit_ip ? ` (exit ${r.proxy.exit_ip}${r.proxy.country ? `, ${r.proxy.country}` : ''})` : ''}` : '';
-      return out(hint, [`created browser ${r.id} (${r.status})${r.region ? ` in ${r.region}` : ''}${via}`,
+      return out(hint, [`created ${r.headful ? 'headful ' : ''}browser ${r.id} (${r.status})${r.region ? ` in ${r.region}` : ''}${via}`,
         `[bills while running; ${idle}. browser_pause to stop billing, browser_delete when done]`], r);
     } catch (e) {
       return fail(e);

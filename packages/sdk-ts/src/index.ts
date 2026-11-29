@@ -957,6 +957,8 @@ export interface Browser {
   name: string | null;
   status: BrowserStatus;
   sandbox_id: string | null;
+  /** A real Chromium window on a virtual display (created with `headful: true`). */
+  headful: boolean;
   region: string | null;
   /** 0 = never auto-pause. */
   idle_timeout_minutes: number;
@@ -1033,6 +1035,9 @@ export interface BrowserCreateOptions {
    *  WebRTC never sends UDP around it. A proxy that refuses the credentials fails the create
    *  (400 `proxy_auth_failed`); one that cannot be reached, 502 `proxy_unreachable`. */
   proxy?: BrowserProxy;
+  /** Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font
+   *  set and WebGL, instead of headless. Default false. */
+  headful?: boolean;
   /** Sent as the `Idempotency-Key` header (8-255 chars). A replay returns the same browser. */
   idempotencyKey?: string;
   signal?: AbortSignal;
@@ -1502,7 +1507,7 @@ export class Platinum {
    *  directly with `vol.files.*`. See `Volume`. */
   readonly volumes = new Volumes(this);
 
-  /** Browsers: headless Chromium with a persistent profile, driven over CDP
+  /** Browsers: Chromium (headless, or headful with `headful: true`) with a persistent profile, driven over CDP
    *  (`chromium.connectOverCDP(cdpUrl)`). Off until the operator enables it;
    *  every call 404s while it is off. */
   readonly browsers = {
@@ -1515,6 +1520,7 @@ export class Platinum {
       if (opts?.profile_id !== undefined) body.profile_id = opts.profile_id;
       if (opts?.fingerprint !== undefined) body.fingerprint = opts.fingerprint;
       if (opts?.proxy !== undefined) body.proxy = opts.proxy;
+      if (opts?.headful !== undefined) body.headful = opts.headful;
       return this.request<BrowserWithCdp>('POST', '/v1/browsers', body, {
         timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs),
         signal: opts?.signal,
