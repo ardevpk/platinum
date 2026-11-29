@@ -1297,13 +1297,14 @@ class _Browsers:
 
     def create(self, name: Optional[str] = None, idle_timeout_minutes: Optional[int] = None,
                region: Optional[str] = None, idempotency_key: Optional[str] = None,
-               profile_id: Optional[str] = None) -> dict[str, Any]:
+               profile_id: Optional[str] = None, web_bot_auth: Optional[bool] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
-        ``profile_id`` starts it with that saved profile's cookies and localStorage."""
+        ``profile_id`` starts it with that saved profile's cookies and localStorage.
+        ``web_bot_auth=True`` signs every http(s) request it sends (Web Bot Auth, RFC 9421)."""
         return cast("dict[str, Any]", self._c.request(
             "POST", "/v1/browsers",
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region,
-                           "profile_id": profile_id}),
+                           "profile_id": profile_id, "web_bot_auth": web_bot_auth}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 

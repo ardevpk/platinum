@@ -65,7 +65,9 @@ mock.module('../compat/core/dispatch', () => ({
 // `guestState`, the load script with `loadAnswer`; every other exec is the CDP probe.
 let guestState: unknown = { cookies: [], origins: [] };
 let loadAnswer = '{"ok":true,"cookies":0,"origins":0}';
-const guestCalls: { op: string; sandboxId: string; argv?: string[]; path?: string; body?: string }[] = [];
+const guestCalls: { op: string; sandboxId: string; argv?: string[]; path?: string; body?: string; mode?: number }[] = [];
+// Whether the in-guest request signer says it intercepts (web_bot_auth creates wait for it).
+let wbaReady = true;
 const realInvm = await import('../invmAgent');
 mock.module('../invmAgent', () => ({
   ...realInvm,
@@ -78,13 +80,17 @@ mock.module('../invmAgent', () => ({
       guestCalls.push({ op: 'load', sandboxId, argv: cmd });
       return { ok: true, exit_code: loadAnswer.includes('"ok":true') ? 0 : 1, stdout: loadAnswer + '\n' };
     }
+    if (cmd[0] === 'sh' && cmd[2]?.includes('wba-ready')) {
+      guestCalls.push({ op: 'wba-ready', sandboxId, argv: cmd });
+      return { ok: true, exit_code: wbaReady ? 0 : 1, stdout: '' };
+    }
     probes++;
     return cdpUp
       ? { ok: true, exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/131"}\n' }
       : { ok: true, exit_code: 1, stdout: '' };
   },
-  writeFile: async (sandboxId: string, path: string, body: Uint8Array) => {
-    guestCalls.push({ op: 'write', sandboxId, path, body: new TextDecoder().decode(body) });
+  writeFile: async (sandboxId: string, path: string, body: Uint8Array, mode?: number) => {
+    guestCalls.push({ op: 'write', sandboxId, path, body: new TextDecoder().decode(body), mode });
   },
   deletePath: async (sandboxId: string, path: string) => { guestCalls.push({ op: 'delete', sandboxId, path }); return { ok: true }; },
 }));
@@ -493,4 +499,77 @@ dbTest('save-profile captures a running browser; a create with the profile loads
   // Deleting the profile leaves the browsers started from it alone.
   expect((await call(orgA, 'DELETE', `/v1/browsers/profiles/${pid}`)).status).toBe(200);
   expect((await call(orgA, 'GET', `/v1/browsers/${started.body.id}`)).body.status).toBe('running');
+}, 30_000);
+
+// Web Bot Auth (browsers/webBotAuth.ts): the create option, the token the guest gets, and the
+// sign route that token opens, for as long as the browser lives.
+dbTest('web_bot_auth: refused with no key; with one, the guest gets a token that signs until the browser is deleted', async () => {
+  const { webBotAuthRoute } = await import('../browsers/webBotAuth');
+  const { WBA_CONFIG } = await import('../browsers/image');
+  const sign = async (token: string, authority = 'shop.example.com') => {
+    const res = await webBotAuthRoute.request('/v1/web-bot-auth/sign', {
+      method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ authority }),
+    });
+    return { status: res.status, body: await res.json() as any };
+  };
+  const prev = process.env.PT_WEB_BOT_AUTH_KEYS;
+  await setFlag(true);
+  bootState = 'running';
+  try {
+    delete process.env.PT_WEB_BOT_AUTH_KEYS;
+    calls.length = 0;
+    const off = await call(orgA, 'POST', '/v1/browsers', { web_bot_auth: true });
+    expect(off.status).toBe(400);
+    expect(off.body.code).toBe('web_bot_auth_unavailable');
+    expect(calls).toEqual([]);
+    expect((await webBotAuthRoute.request('/.well-known/http-message-signatures-directory')).status).toBe(404);
+
+    process.env.PT_WEB_BOT_AUTH_KEYS = Buffer.alloc(32, 3).toString('base64url');
+    guestCalls.length = 0;
+    const plain = await call(orgA, 'POST', '/v1/browsers', {});
+    expect(plain.status).toBe(201);
+    expect(plain.body.web_bot_auth).toBe(false);
+    expect(guestCalls.filter((g) => g.op === 'write' || g.op === 'wba-ready')).toEqual([]);
+
+    guestCalls.length = 0;
+    const made = await call(orgA, 'POST', '/v1/browsers', { web_bot_auth: true });
+    expect(made.status).toBe(201);
+    expect(made.body.web_bot_auth).toBe(true);
+    const write = guestCalls.find((g) => g.op === 'write')!;
+    expect(write.path).toBe(WBA_CONFIG);
+    expect(write.mode).toBe(0o600);
+    expect(write.sandboxId).toBe(made.body.sandbox_id);
+    const cfg = JSON.parse(write.body!);
+    expect(cfg.endpoint).toMatch(/\/v1\/web-bot-auth\/sign$/);
+    expect(guestCalls.map((g) => g.op).slice(-2)).toEqual(['write', 'wba-ready']);
+    // Only the token's hash is kept.
+    const [row] = await pg`SELECT web_bot_auth_token_hash AS h FROM browsers WHERE id = ${made.body.id}`;
+    expect(row.h).toMatch(/^[0-9a-f]{64}$/);
+    expect(row.h).not.toContain(cfg.token);
+    expect((await call(orgA, 'GET', `/v1/browsers/${made.body.id}`)).body.web_bot_auth).toBe(true);
+
+    const ok = await sign(cfg.token);
+    expect(ok.status).toBe(200);
+    expect(ok.body.headers['Signature-Input']).toMatch(/^sig1=\("@authority" "signature-agent"\);/);
+    expect((await sign(cfg.token, 'Not A Host')).status).toBe(400);
+    expect((await sign(cfg.token.slice(0, -1) + (cfg.token.endsWith('A') ? 'B' : 'A'))).status).toBe(401);
+    expect((await sign('wba_not_a_token')).status).toBe(401);
+
+    expect((await call(orgA, 'DELETE', `/v1/browsers/${made.body.id}`)).status).toBe(200);
+    expect((await sign(cfg.token)).status).toBe(401);
+
+    // A signer that never says it intercepts fails the create: no browser that sends unsigned.
+    wbaReady = false;
+    calls.length = 0;
+    const failed = await call(orgA, 'POST', '/v1/browsers', { web_bot_auth: true });
+    expect(failed.status).toBe(502);
+    expect(failed.body.code).toBe('browser_web_bot_auth_failed');
+    const sid = lastSandbox;
+    expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${sid}`)).toBe(true);
+    const [f] = await pg`SELECT failed_at FROM browsers WHERE sandbox_id = ${sid}`;
+    expect(f.failed_at).not.toBeNull();
+  } finally {
+    wbaReady = true;
+    if (prev === undefined) delete process.env.PT_WEB_BOT_AUTH_KEYS; else process.env.PT_WEB_BOT_AUTH_KEYS = prev;
+  }
 }, 30_000);

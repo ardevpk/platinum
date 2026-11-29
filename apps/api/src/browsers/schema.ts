@@ -29,6 +29,9 @@ export const browsers = pgTable('browsers', {
   readyAt: timestamp('ready_at', { withTimezone: true }),
   failedAt: timestamp('failed_at', { withTimezone: true }),
   lastError: text('last_error'),
+  // Web Bot Auth (browsers/webBotAuth.ts): sha256 hex of the token the guest's
+  // signer presents. Null = the browser's requests are not signed.
+  webBotAuthTokenHash: text('web_bot_auth_token_hash'),
   createdBy: text('created_by'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),

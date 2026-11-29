@@ -960,6 +960,8 @@ export interface Browser {
   region: string | null;
   /** 0 = never auto-pause. */
   idle_timeout_minutes: number;
+  /** Whether the browser signs its requests (Web Bot Auth). */
+  web_bot_auth: boolean;
   /** Set when `status` is `failed` or `unresponsive`. */
   last_error: string | null;
   created_at: string;
@@ -986,6 +988,9 @@ export interface BrowserCreateOptions {
   /** A saved profile (`bpf_…`) to start from: its cookies and localStorage are
    *  loaded before the browser is returned. */
   profile_id?: string;
+  /** Sign every http(s) request the browser sends (Web Bot Auth, RFC 9421) under the
+   *  platform's key, so sites that verify signed agents recognise it. Off by default. */
+  web_bot_auth?: boolean;
   /** Sent as the `Idempotency-Key` header (8-255 chars). A replay returns the same browser. */
   idempotencyKey?: string;
   signal?: AbortSignal;
@@ -1466,6 +1471,7 @@ export class Platinum {
       if (opts?.idle_timeout_minutes !== undefined) body.idle_timeout_minutes = opts.idle_timeout_minutes;
       if (opts?.region !== undefined) body.region = opts.region;
       if (opts?.profile_id !== undefined) body.profile_id = opts.profile_id;
+      if (opts?.web_bot_auth !== undefined) body.web_bot_auth = opts.web_bot_auth;
       return this.request<BrowserWithCdp>('POST', '/v1/browsers', body, {
         timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs),
         signal: opts?.signal,

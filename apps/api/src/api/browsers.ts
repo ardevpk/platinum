@@ -22,6 +22,7 @@ const CreateBody = z.object({
   idle_timeout_minutes: z.number().int().min(0).max(43200).optional(),
   region: z.string().min(1).max(64).optional(),
   profile_id: z.string().min(1).max(64).optional(),
+  web_bot_auth: z.boolean().optional(),
 }).strict();
 
 const CdpBody = z.object({

@@ -1019,10 +1019,11 @@ def _create_watched(ctx):
     raise Fail(f"the browser runs the previous image, on the newest template too (browser templates: {_template_states(ctx)})")
 
 
-def _create_running(ctx):
-    """A new browser, its sandbox adopted at once (so it is deleted whatever happens): (id, sandbox id, cdp url)."""
+def _create_running(ctx, extra=None):
+    """A new browser, its sandbox adopted at once (so it is deleted whatever happens): (id, sandbox id, cdp url).
+    `extra` adds create options."""
     ctx.reserve()
-    code, made, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-{os.urandom(4).hex()}"},
+    code, made, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-{os.urandom(4).hex()}", **(extra or {})},
                             timeout=240, retry_503=False)
     if code == 503 and isinstance(made, dict) and made.get("code") == "browser_template_unavailable":
         raise Skip("the browser template is not built on this target")

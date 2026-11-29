@@ -1443,6 +1443,13 @@
       "when": 1795840591227,
       "tag": "0214_api_key_delegation",
       "breakpoints": true
+    },
+    {
+      "idx": 215,
+      "version": "7",
+      "when": 1795909691934,
+      "tag": "0215_browser_web_bot_auth",
+      "breakpoints": true
     }
   ]
 }

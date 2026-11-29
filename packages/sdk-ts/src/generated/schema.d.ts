@@ -1639,6 +1639,8 @@ export interface components {
             region: string | null;
             /** @description 0 = never paused for idleness. A CDP session does not count as activity. */
             idle_timeout_minutes: number;
+            /** @description Whether the browser signs its requests (Web Bot Auth). */
+            web_bot_auth: boolean;
             last_error: string | null;
             created_at: string;
             updated_at: string;
@@ -4389,6 +4391,11 @@ export interface operations {
                     region?: string;
                     /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned. */
                     profile_id?: string;
+                    /**
+                     * @description Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth) under the platform's key, so sites that verify signed agents can recognise it. Keys are listed at /.well-known/http-message-signatures-directory. 400 web_bot_auth_unavailable when the installation has no key.
+                     * @default false
+                     */
+                    web_bot_auth?: boolean;
                 };
             };
         };
