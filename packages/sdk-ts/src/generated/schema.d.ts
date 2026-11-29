@@ -1641,6 +1641,8 @@ export interface components {
             region: string | null;
             /** @description 0 = never paused for idleness. A CDP session does not count as activity. */
             idle_timeout_minutes: number;
+            /** @description Whether the browser signs its requests (Web Bot Auth). */
+            web_bot_auth: boolean;
             last_error: string | null;
             /** @description The proxy the browser runs behind, or null. Never carries its username or password. */
             proxy?: components["schemas"]["BrowserProxyView"] | null;
@@ -4449,6 +4451,11 @@ export interface operations {
                      * @default false
                      */
                     headful?: boolean;
+                    /**
+                     * @description Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth) under the platform's key, so sites that verify signed agents can recognise it. Keys are listed at /.well-known/http-message-signatures-directory. 400 web_bot_auth_unavailable when the installation has no key.
+                     * @default false
+                     */
+                    web_bot_auth?: boolean;
                 };
             };
         };

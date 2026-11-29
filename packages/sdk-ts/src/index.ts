@@ -962,6 +962,8 @@ export interface Browser {
   region: string | null;
   /** 0 = never auto-pause. */
   idle_timeout_minutes: number;
+  /** Whether the browser signs its requests (Web Bot Auth). */
+  web_bot_auth: boolean;
   /** Set when `status` is `failed` or `unresponsive`. */
   last_error: string | null;
   /** The browser's proxy, or null. Never carries its username or password. */
@@ -1038,6 +1040,9 @@ export interface BrowserCreateOptions {
   /** Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font
    *  set and WebGL, instead of headless. Default false. */
   headful?: boolean;
+  /** Sign every http(s) request the browser sends (Web Bot Auth, RFC 9421) under the
+   *  platform's key, so sites that verify signed agents recognise it. Off by default. */
+  web_bot_auth?: boolean;
   /** Sent as the `Idempotency-Key` header (8-255 chars). A replay returns the same browser. */
   idempotencyKey?: string;
   signal?: AbortSignal;
@@ -1521,6 +1526,7 @@ export class Platinum {
       if (opts?.fingerprint !== undefined) body.fingerprint = opts.fingerprint;
       if (opts?.proxy !== undefined) body.proxy = opts.proxy;
       if (opts?.headful !== undefined) body.headful = opts.headful;
+      if (opts?.web_bot_auth !== undefined) body.web_bot_auth = opts.web_bot_auth;
       return this.request<BrowserWithCdp>('POST', '/v1/browsers', body, {
         timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs),
         signal: opts?.signal,

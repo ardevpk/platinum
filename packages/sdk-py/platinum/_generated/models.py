@@ -1408,6 +1408,7 @@ class Browser(BaseModel):
     headful: bool = Field(..., description='A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium.')
     region: str | None
     idle_timeout_minutes: conint(ge=0) = Field(..., description='0 = never paused for idleness. A CDP session does not count as activity.')
+    web_bot_auth: bool = Field(..., description='Whether the browser signs its requests (Web Bot Auth).')
     last_error: str | None
     proxy: BrowserProxyView | None = Field(None, description='The proxy the browser runs behind, or null. Never carries its username or password.')
     created_at: str

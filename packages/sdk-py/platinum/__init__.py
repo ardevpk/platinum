@@ -1300,7 +1300,8 @@ class _Browsers:
                profile_id: Optional[str] = None,
                fingerprint: Union[dict[str, Any], bool, None] = None,
                proxy: Optional[dict[str, Any]] = None,
-               headful: Optional[bool] = None) -> dict[str, Any]:
+               headful: Optional[bool] = None,
+               web_bot_auth: Optional[bool] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
         ``profile_id`` starts it with that saved profile's cookies and localStorage.
         ``fingerprint`` (``{"country", "timezone", "locale", "platform"}``) is the desktop the
@@ -1315,12 +1316,13 @@ class _Browsers:
         Reads show ``proxy`` without its credentials. A proxy that refuses them fails the
         create with ``proxy_auth_failed``.
         ``headful=True`` runs a real Chromium window on a virtual 1920x1080 display instead of
-        headless Chromium."""
+        headless Chromium.
+        ``web_bot_auth=True`` signs every http(s) request it sends (Web Bot Auth, RFC 9421)."""
         return cast("dict[str, Any]", self._c.request(
             "POST", "/v1/browsers",
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region,
                            "profile_id": profile_id, "fingerprint": fingerprint, "proxy": proxy,
-                           "headful": headful}),
+                           "headful": headful, "web_bot_auth": web_bot_auth}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 

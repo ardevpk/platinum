@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PROXY_FORWARDER_JS } from './proxyGuest';
+import { WBA_SIGNER_SCRIPT } from './webBotAuthGuest';
 
 /** Tags are commit SHAs and can move, so the pin is the digest (the index of tag af957dc; amd64 only). */
 const BROWSER_IMAGE = 'docker.io/onkernel/chromium-headless@sha256:3d8e0ae1995b049656f62663b1517a48347781f8f1069c19aa399236faff2443';
@@ -54,6 +55,11 @@ export const LAUNCH_DIR = '/var/lib/pt-browser-launch';
 /** The in-guest proxy forwarder (proxyGuest.ts) on 127.0.0.1, when the browser has a proxy. */
 export const PROXY_FORWARDER_PORT = 18120;
 export const PROXY_FORWARDER_JS_PATH = `${RUN_DIR}/fwd.js`;
+/** Web Bot Auth (webBotAuthGuest.ts): root's directory on the root disk, so a browser
+ *  signs again after a cold resume; the create writes its config there. */
+const WBA_DIR = '/var/lib/platinum-wba';
+export const WBA_CONFIG = `${WBA_DIR}/config.json`;
+const WBA_READY = `${RUN_DIR}/wba-ready`;
 const APP_LOG = '/var/log/pt-app.log';
 
 /**
@@ -256,12 +262,15 @@ done) &
 /**
  * What the template runs instead of the image's entrypoint (which starts a display server,
  * dbus, an audio server, a WebDriver server and an HTTP API that runs commands as root, none of
- * which a headless CDP browser needs). Two things run, both as the image's unprivileged user:
+ * which a headless CDP browser needs). Two things run as the image's unprivileged user, and one as root:
  *
  * - Chromium, restarted within a second of exiting. What is left of an earlier one is killed
  *   and its profile lock removed first. Open tabs are lost either way.
  * - The CDP proxy (CDP_PROXY_JS), restarted on its own: it holds no state, so its restart
  *   costs no tab.
+ * - For a browser created with web_bot_auth, once the create has written its config: the
+ *   request signer (webBotAuthGuest.ts), as root so Chromium's user cannot read the config,
+ *   restarted on its own. It exits when Chromium does and follows the new one.
  *
  * A Chromium or proxy that is alive but no longer answers (stopped, wedged, held by the
  * memory guard) never exits, so a watch beside each Chromium asks what a client asks every
@@ -296,15 +305,22 @@ R=${RUN_DIR} L=${LAUNCH_DIR}
 ${DROP_IMAGE_CA}
 ${UNBLOCK_PERMISSIONS}
 rm -rf $R; [ -L ${PROFILE_DIR} ] && rm -f ${PROFILE_DIR}
-mkdir -p ${PROFILE_DIR} $R $L || exit 1
+[ -L ${WBA_DIR} ] && rm -f ${WBA_DIR}
+mkdir -p ${PROFILE_DIR} $R $L ${WBA_DIR} || exit 1
 chmod 711 $L
+chmod 700 ${WBA_DIR}
 echo ${Buffer.from(CDP_PROXY_JS).toString('base64')} | base64 -d >$R/cdp-proxy.js
 echo ${Buffer.from(STEALTH_JS).toString('base64')} | base64 -d >$R/stealth.cjs
 echo ${Buffer.from(PROXY_FORWARDER_JS).toString('base64')} | base64 -d >$R/fwd.js
 echo ${Buffer.from(WATCH_SH).toString('base64')} | base64 -d >$R/watch.sh
+echo ${Buffer.from(WBA_SIGNER_SCRIPT).toString('base64')} | base64 -d >$R/wba-signer.js
 mkfifo $R/tick
 chown -h kernel:kernel ${HOME_DIR} ${PROFILE_DIR} || exit 1
 bash $R/watch.sh logs &
+(while :; do
+  if [ -f ${WBA_CONFIG} ]; then rm -f ${WBA_READY}; node $R/wba-signer.js ${WBA_CONFIG} ${WBA_READY}; fi
+  sleep 1
+done) &
 ${display ? HEADFUL_DISPLAY : ''}(while :; do
   ${AS_BROWSER} node $R/cdp-proxy.js
   echo "[pt-browser] the CDP proxy exited ($?); starting it again"
@@ -450,6 +466,13 @@ export function cdpProbeCmd(waitS: number): string[] {
 }
 
 /** A probe answered when it exited 0 and printed the browser's version object. */
+/** For a create with web_bot_auth, after the config is written: waits until the signer
+ *  intercepts (it looks for the config every second), up to `waitS`. Exits 1 if it does not. */
+export function wbaReadyCmd(waitS: number): string[] {
+  const n = Math.max(1, Math.ceil(waitS * 10));
+  return ['sh', '-c', `i=0; while [ $i -lt ${n} ]; do [ -f ${WBA_READY} ] && exit 0; i=$((i + 1)); sleep 0.1; done; exit 1`];
+}
+
 export function cdpProbeOk(r: { exit_code?: number; stdout?: string } | null | undefined): boolean {
   return !!r && (r.exit_code ?? 1) === 0 && /"product"/.test(r.stdout ?? '');
 }

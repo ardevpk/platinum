@@ -16,14 +16,16 @@ import { browsers } from './schema';
 import { internalRequest, type ServiceMetadata } from '../compat/core/dispatch';
 import { mintExposedPortUrl } from '../api/sandboxes';
 import { orgScope } from '../api/_helpers';
-import { execInvm } from '../invmAgent';
+import { execInvm, writeFile } from '../invmAgent';
+import { publicApiUrl } from '../publicUrl';
+import { mintToken, SIGN_PATH, webBotAuthConfigured } from './webBotAuth';
 import { scopeAllows } from '../scopes';
 import { publicRegionForDatacenter } from '../regions';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import {
   BROWSER_KINDS, BROWSER_PORT, HEADFUL_SCREEN, envFor, kindOfTemplate, type BrowserKind,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
-  CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS,
+  CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS, WBA_CONFIG, wbaReadyCmd,
 } from './image';
 import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type FingerprintInput } from './fingerprint';
 import { applyProxy, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
@@ -80,6 +82,7 @@ function view(b: Row, sbx: Sbx, cdpAnswers = true) {
     region: publicRegionForDatacenter(sbx?.region) ?? b.region, idle_timeout_minutes: b.idleTimeoutMinutes,
     // The proxy as reads show it: never its credentials (proxy.ts proxyView).
     proxy: b.proxy ?? null,
+    web_bot_auth: b.webBotAuthTokenHash !== null,
     last_error: lastError, created_at: b.createdAt.toISOString(), updated_at: b.updatedAt.toISOString(),
   };
 }
@@ -179,7 +182,7 @@ async function readyTemplate(auth: AuthCtx, kind: BrowserKind, needsCurrent = fa
   const previous = await previousTemplate(kind);
   if (previous) {
     if (!t) startUpgradeBuild(kind);
-    if (needsCurrent) throw new BrowserError(503, 'browser_template_unavailable', 'Browsers with a proxy are being set up. Try again in a minute.', 60);
+    if (needsCurrent) throw new BrowserError(503, 'browser_template_unavailable', 'Browsers with a proxy or request signing are being set up. Try again in a minute.', 60);
     return previous;
   }
   if (t) throw new BrowserError(503, 'browser_template_unavailable', 'Browsers are being set up. Try again in a minute.', 60);
@@ -314,6 +317,8 @@ type CreateInput = {
   proxy?: ProxyRequest;
   /** A real Chromium window on a virtual display instead of headless Chromium (image.ts). */
   headful?: boolean;
+  /** Sign every request the browser sends (browsers/webBotAuth.ts). */
+  web_bot_auth?: boolean;
   /** Runs once Chromium answers, before the browser is handed out (a saved profile's load).
    *  Its BrowserError fails the create with that code; the browser is cleaned up either way. */
   prepare?: (sandboxId: string) => Promise<void>;
@@ -332,13 +337,18 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     try { checkFingerprintInput(input.fingerprint); }
     catch (e) { if (e instanceof FingerprintInputError) throw new BrowserError(400, 'bad_request', e.message); throw e; }
   }
+  if (input.web_bot_auth && !webBotAuthConfigured()) {
+    throw new BrowserError(400, 'web_bot_auth_unavailable', 'Web Bot Auth is not set up on this installation');
+  }
   const kind: BrowserKind = input.headful ? 'headful' : 'headless';
-  const template = await readyTemplate(auth, kind, !!input.proxy);
+  // A proxy and request signing both need the current recipe's supervisor.
+  const template = await readyTemplate(auth, kind, !!input.proxy || !!input.web_bot_auth);
   const id = `brw_${ulid()}`;
   const proxy = input.proxy ? resolveProxy(input.proxy) : null;
+  const wba = input.web_bot_auth ? mintToken(id) : null;
   const inserted = await db.insert(browsers).values({
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
-    idleTimeoutMinutes: input.idle_timeout_minutes ?? 0,
+    idleTimeoutMinutes: input.idle_timeout_minutes ?? 0, webBotAuthTokenHash: wba?.hash ?? null,
     ...(proxy ? { proxy: proxyView(proxy) } : {}),
     ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
     idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
@@ -349,7 +359,7 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     if (winner) return { status: 200, body: await replay(auth, winner) };
     throw new BrowserError(409, 'in_progress', 'a create with this Idempotency-Key is in progress');
   }
-  return { status: 201, body: await initialize(auth, id, template, kind, input, proxy) };
+  return { status: 201, body: await initialize(auth, id, template, kind, input, proxy, wba?.token ?? null) };
 }
 
 // The proxy goes in before Chromium is first asked: the check through it, then a restart
@@ -364,7 +374,10 @@ async function setUpProxy(auth: AuthCtx, id: string, sandboxId: string, proxy: R
   await db.update(browsers).set({ proxy: proxyView(proxy, applied), updatedAt: new Date() }).where(eq(browsers.id, id));
 }
 
-async function initialize(auth: AuthCtx, id: string, template: { id: string; name: string }, kind: BrowserKind, input: CreateInput, proxy: ResolvedProxy | null = null) {
+async function initialize(
+  auth: AuthCtx, id: string, template: { id: string; name: string }, kind: BrowserKind, input: CreateInput,
+  proxy: ResolvedProxy | null = null, wbaToken: string | null = null,
+) {
   let sandboxId: string | null = null;
   const t0 = Date.now();
   try {
@@ -428,6 +441,10 @@ async function initialize(auth: AuthCtx, id: string, template: { id: string; nam
       try { await input.prepare(sandboxId); }
       catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
     }
+    if (wbaToken) {
+      try { await startSigner(sandboxId, wbaToken); }
+      catch (e) { await failAndClean(auth, id, (e as Error).message); throw e; }
+    }
     const now = new Date();
     await db.update(browsers).set({ readyAt: now, updatedAt: now })
       .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt)));
@@ -443,6 +460,24 @@ async function initialize(auth: AuthCtx, id: string, template: { id: string; nam
   const v = view(row, sbx);
   if (v.status !== 'running') throw initFailed(v.last_error ?? `browser is ${v.status}`);
   return withCdp(v, await mintCdp(auth, sandboxId!, DEFAULT_CDP_TTL_S));
+}
+
+/** Wait for the in-guest signer to intercept before Chromium's first request. */
+const WBA_READY_WAIT_S = 15;
+
+// The token reaches the guest only as a root-owned 0600 file (an exec's argv is
+// readable by every guest user); the supervisor's signer loop picks it up. A
+// create that asked for signed requests fails rather than hand out a browser
+// that sends them unsigned.
+async function startSigner(sandboxId: string, token: string): Promise<void> {
+  const config = JSON.stringify({ endpoint: `${publicApiUrl().replace(/\/+$/, '')}${SIGN_PATH}`, token });
+  let ok = false;
+  try {
+    await writeFile(sandboxId, WBA_CONFIG, Buffer.from(config), 0o600, 30_000);
+    const r = await execInvm(sandboxId, wbaReadyCmd(WBA_READY_WAIT_S), WBA_READY_WAIT_S * 1000 + CDP_PROBE_EXEC_SLACK_MS);
+    ok = (r?.exit_code ?? 1) === 0;
+  } catch { /* reported below */ }
+  if (!ok) throw new BrowserError(502, 'browser_web_bot_auth_failed', 'request signing could not be started in the browser');
 }
 
 // Same key again: the same browser with a fresh URL, the same failure, or

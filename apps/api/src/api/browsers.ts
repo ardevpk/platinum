@@ -40,6 +40,8 @@ const CreateBody = z.object({
   proxy: ProxyInput.optional(),
   // A real Chromium window on a virtual display (browsers/image.ts); headless when left out.
   headful: z.boolean().optional(),
+  // Sign every request the browser sends (browsers/webBotAuth.ts).
+  web_bot_auth: z.boolean().optional(),
 }).strict();
 
 const TemplateBody = z.object({ headful: z.boolean().default(false) }).strict();
