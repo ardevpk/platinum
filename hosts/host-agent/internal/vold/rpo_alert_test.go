@@ -128,12 +128,13 @@ func TestRpoBrakeWarnsOncePerEpisodeAndOnlyTheBreachAlerts(t *testing.T) {
 		m.bpAlert.Store(past)
 	}
 	rpoWrite(t, m, 2*unitsPerBlock, "x")
-	// One episode, looked at again and again, hours apart: braking near the
-	// target, the writes unsaved the whole time but inside it.
+	// A store that drains slower than the guest writes: the projection is
+	// past the target while the oldest write is still inside it.
+	m.drainBps.Store(100)
+	// One episode, looked at again and again, hours apart: braking hard,
+	// the writes unsaved the whole time but inside the target.
 	for i := 0; i < 4; i++ {
 		age(m, 50*time.Second)
-		m.rpoCheck(time.Now())
-		age(m, 59*time.Second)
 		m.rpoCheck(time.Now())
 		anHourOn()
 	}

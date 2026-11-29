@@ -547,7 +547,7 @@ func (m *Mount) setRate(rate int64, age time.Duration) {
 		m.bpZeroAt.Store(0)
 		var lasted time.Duration
 		if s := m.bpSince.Swap(0); s > 0 {
-			lasted = time.Duration(z - s)
+			lasted = time.Duration(now - s)
 		}
 		log.Printf("[vold] %s RPO backpressure lifted (unsaved %s; held %s, at most %s unsaved and %d dirty bytes)", m.key(),
 			age.Round(time.Second), lasted.Round(time.Second), time.Duration(m.bpPeakAge.Swap(0)).Round(time.Second), m.bpPeakDirty.Swap(0))
