@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
@@ -155,6 +157,45 @@ func TestSharedGroupLeasedOpLeaves(t *testing.T) {
 	}
 	if r := b.do(wire2.Req{Op: wire2.OGetattr, Ino: first}); r.Errno != wire2.ENOENT {
 		t.Fatalf("fenced op left its inode: %+v", r)
+	}
+}
+
+// Concurrent creates and publishes of many clients in one directory (no
+// lease: shared mode) cost far fewer store transactions than ops.
+// SFS_SHARED_GROUP_OPS=1 (every op its own transaction) fails it.
+func TestSharedGroupFewerTransactions(t *testing.T) {
+	if os.Getenv("SFS_PG") != "" {
+		t.Skip("Postgres groups every update itself")
+	}
+	SetTestSharedWindow(3 * time.Millisecond)
+	defer SetTestSharedWindow(0)
+	e := newEnv(t, nil)
+	const n = 48
+	var cs []*tc
+	for i := 0; i < n; i++ {
+		cs = append(cs, e.dial("v", fmt.Sprintf("W%d", i), false, ""))
+	}
+	d := cs[0].ok(mkdir(root, "one")).Inode.Ino
+	u0 := txStats.updates.Load()
+	var wg sync.WaitGroup
+	for i, c := range cs {
+		wg.Add(1)
+		go func(i int, c *tc) {
+			defer wg.Done()
+			in := c.ok(create(d, fmt.Sprintf("f%d", i))).Inode
+			c.ok(wire2.Req{Op: wire2.OPublish, Ino: in.Ino, BaseVer: in.Ver, Size: 1, Data: []byte("x")})
+		}(i, c)
+	}
+	wg.Wait()
+	txns := txStats.updates.Load() - u0
+	t.Logf("%d ops in %d store transactions", 2*n, txns)
+	if txns > n/2 {
+		t.Fatalf("%d ops took %d store transactions", 2*n, txns)
+	}
+	for i := 0; i < n; i++ {
+		if in := cs[0].ok(wire2.Req{Op: wire2.OLookup, Parent: d, Name: fmt.Sprintf("f%d", i)}).Inode; string(in.Inline) != "x" {
+			t.Fatalf("f%d: %+v", i, in)
+		}
 	}
 }
 
