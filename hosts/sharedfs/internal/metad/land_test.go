@@ -400,7 +400,10 @@ func TestLockedInodesPerClientBounded(t *testing.T) {
 func TestLockEntriesPerClientBounded(t *testing.T) {
 	defer func(n int) { maxClientLockEnts = n }(maxClientLockEnts)
 	maxClientLockEnts = 4096
-	e := newEnv(t, nil)
+	// the client never renews: its lease must outlast the 4096 locks (tens
+	// of seconds under -race), or a lock after it lapsed starts a new
+	// generation without the expired entries and the bound is not reached
+	e := newEnv(t, func(c *Config) { c.LeaseTTL = 5 * time.Minute })
 	a := e.dial("lv", "A", false, "")
 	P := wire2.LockPosix
 	perFile := maxClientLockEnts / maxLockEnts

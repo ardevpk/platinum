@@ -55,16 +55,21 @@ func renewReport(t *testing.T, full bool) {
 	if r := a.renew(); r.Errno != 0 || r.LockRep || r.LockGen != 0 || r.LockTTL != 0 {
 		t.Fatalf("renew without LockReport: %+v", r)
 	}
-	// every entry released: none held, the live lease still named
+	// one entry released: the lease still named; the last: the lease goes
 	a.doL(unlockReq(f, wire2.LockFlock, 0, 0, 1))
+	if r := report(); !r.LockRep || r.LockNone || r.LockGen != gen {
+		t.Fatalf("report after one unlock: %+v, want generation %d", r, gen)
+	}
 	a.doL(unlockReq(g, wire2.LockOFD, 0, 0, 3))
-	if r := report(); !r.LockRep || !r.LockNone || r.LockGen != gen {
-		t.Fatalf("report after the unlocks: %+v, want none held under generation %d", r, gen)
+	if r := report(); !r.LockRep || !r.LockNone || r.LockGen != 0 {
+		t.Fatalf("report after the last unlock: %+v, want none held, no lease", r)
 	}
 	// a lapsed lease: reported gone; the next lock rides on a new one
-	if r := a.doL(lockReq(f, wire2.LockFlock, "w", 0, 0, 1, false)); r.Errno != 0 || r.LockGen != gen {
-		t.Fatalf("lock: %+v", r)
+	gr = a.doL(lockReq(f, wire2.LockFlock, "w", 0, 0, 1, false))
+	if gr.Errno != 0 || gr.LockGen == 0 {
+		t.Fatalf("lock: %+v", gr)
 	}
+	gen = gr.LockGen
 	time.Sleep(1500 * time.Millisecond) // no renew: the lease lapses
 	if r := report(); !r.LockRep || r.LockGen != 0 {
 		t.Fatalf("report after the lease lapsed: %+v, want generation 0", r)
