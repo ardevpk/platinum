@@ -103,13 +103,14 @@ export const COMPONENTS: Record<string, JSON> = {
           + '`unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.',
       },
       sandbox_id: { type: ['string', 'null'] },
+      headful: { type: 'boolean', description: 'A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium.' },
       region: { type: ['string', 'null'] },
       idle_timeout_minutes: { type: 'integer', minimum: 0, description: '0 = never paused for idleness. A CDP session does not count as activity.' },
       last_error: { type: ['string', 'null'] },
       created_at: { type: 'string' },
       updated_at: { type: 'string' },
     },
-    required: ['id', 'name', 'status', 'sandbox_id', 'region', 'idle_timeout_minutes', 'last_error', 'created_at', 'updated_at'],
+    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'last_error', 'created_at', 'updated_at'],
   },
   BrowserCdpUrl: {
     type: 'object',
@@ -1340,6 +1341,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       idle_timeout_minutes: { type: 'integer', minimum: 0, maximum: 43200, default: 0, description: 'Pause after this many idle minutes; 0 = never. Open CDP traffic is not counted as activity.' },
       region: { type: 'string', description: 'Public region, as GET /v1/regions lists them.' },
       profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned.' },
+      headful: { type: 'boolean', default: false, description: 'Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font set and WebGL, instead of headless Chromium. The same sandbox size.' },
     },
   },
   'POST /v1/browsers/profiles': {

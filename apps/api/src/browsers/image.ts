@@ -9,11 +9,29 @@ import { createHash } from 'node:crypto';
 /** Tags are commit SHAs and can move, so the pin is the digest (the index of tag af957dc; amd64 only). */
 const BROWSER_IMAGE = 'docker.io/onkernel/chromium-headless@sha256:3d8e0ae1995b049656f62663b1517a48347781f8f1069c19aa399236faff2443';
 
+/** The headful variant's image: the same upstream commit (af957dc) as BROWSER_IMAGE, so the same
+ *  Chromium build, plus an X server (Xvfb), a window manager (openbox) and a desktop's font set
+ *  (about thirty font packages against the headless image's four). amd64 only. */
+const HEADFUL_IMAGE = 'docker.io/onkernel/chromium-headful@sha256:de0a4992b546f880ce13a1aa58235be11b9e1185133fde5ec790b8fad0de0559';
+
+/** A browser is headless (the default) or headful: a real Chromium window on a virtual display. */
+export type BrowserKind = 'headless' | 'headful';
+
 /** The CDP endpoint clients reach through the edge. The only port exposed, and only privately. */
 export const BROWSER_PORT = 3000;
 
 /** Inside the default org caps. */
 export const BROWSER_SANDBOX = { cpu: 2, ram_mb: 2048, disk_gb: 10 } as const;
+/** The headful browser's sandbox: the same, measured to fit. The display costs about 80 MiB:
+ *  Xvfb about 66 MiB PSS (its 1920x1080x24 framebuffer included) and openbox 10 MiB, with
+ *  Chromium's own processes about the same as headless (Linux, 8 vCPU, same flags, same
+ *  Chromium; idle 321 MiB against 235 MiB, three news pages 500 against 463, 2026-11-29). A
+ *  bigger size would also put headful past the default per-sandbox RAM cap (2048 MiB,
+ *  limits.org_max_ram_mb), so a free org could not create one. */
+export const HEADFUL_SANDBOX = { cpu: 2, ram_mb: 2048, disk_gb: 10 } as const;
+
+/** The headful browser's screen: what screen.width/height, colorDepth and devicePixelRatio read. */
+export const HEADFUL_SCREEN = { width: 1920, height: 1080, depth: 24, dpi: 96 } as const;
 
 /** Chromium's profile, on the sandbox root disk so a pause keeps it. The in-guest profile
  *  capture reads its localStorage database (profiles.ts). */
@@ -37,7 +55,7 @@ const APP_LOG = '/var/log/pt-app.log';
  * sandbox needs unprivileged user namespaces, which this change has not proven in our guest
  * (browsers.fence records whether the guest allows them).
  */
-const CHROMIUM_FLAGS = [
+export const CHROMIUM_FLAGS = [
   '--headless=new', `--remote-debugging-port=${CHROMIUM_CDP_PORT}`, `--user-data-dir=${PROFILE_DIR}`,
   '--window-size=1920,1080', '--autoplay-policy=no-user-gesture-required',
   '--disable-background-networking', '--disable-component-update',
@@ -60,6 +78,28 @@ const CHROMIUM_FLAGS = [
   '--no-first-run', '--no-sandbox', '--no-service-autorun', '--ozone-platform=headless', '--password-store=basic',
   '--silent-debugger-extension-api', '--unsafely-disable-devtools-self-xss-warnings', '--use-angle=swiftshader',
   '--use-gl=angle', '--use-mock-keychain',
+];
+
+/**
+ * The headful browser's flags: the headless list without what makes it headless and what a
+ * desktop Chromium never has. No --headless, an X11 window instead of the headless platform,
+ * and scrollbars kept (a desktop Chromium's take 15 px of the viewport; none at all is a tell).
+ * The window is maximized by the window manager, so outerWidth/outerHeight are the screen's;
+ * with --window-size beside it Chromium mapped a 1919x1079 window that was never maximized
+ * (rig, 2026-11-29), so it has none.
+ *
+ * WebGL: the headless list turns the software rasterizer off, and with no GPU that leaves a
+ * page no WebGL context at all, which no desktop browser lacks. Here SwiftShader (CPU) serves
+ * WebGL and WebGL2; Chromium only allows that for WebGL when told to, hence
+ * --enable-unsafe-swiftshader. The GPU process runs unsandboxed like every other Chromium
+ * process here (--no-sandbox); the boundary stays the VM.
+ */
+const HEADFUL_DROPPED = new Set([
+  '--headless=new', '--ozone-platform=headless', '--hide-scrollbars', '--window-size=1920,1080', '--disable-software-rasterizer',
+]);
+export const HEADFUL_FLAGS = [
+  ...CHROMIUM_FLAGS.filter((f) => !HEADFUL_DROPPED.has(f)),
+  '--ozone-platform=x11', '--start-maximized', '--enable-unsafe-swiftshader',
 ];
 
 /**
@@ -187,6 +227,36 @@ const DROP_IMAGE_CA = `if [ -f ${CA_FILE} ]; then
   find /etc/ssl/certs -xtype l -delete
 fi`;
 
+/** The X display the headful browser draws on, its socket directory, and what waits for it. */
+const X_DISPLAY = ':1';
+const X_SOCKETS = '/tmp/.X11-unix';
+/** Bounded (10 s): a Chromium started without a display exits, and the loop starts it again. */
+const WAIT_FOR_DISPLAY = `  n=0; until [ -S ${X_SOCKETS}/X1 ] && DISPLAY=${X_DISPLAY} xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' || [ $n -ge 100 ]; do sleep 0.1; n=$((n + 1)); done`;
+
+/**
+ * The headful browser's display: Xvfb (a framebuffer X server: no GPU, no input devices, no
+ * listening port, only its socket in the guest) and openbox, the window manager, so Chromium's
+ * window is maximized and focused as on a desktop (with none, a page reads document.hasFocus()
+ * false). Both as the browser user, each restarted on its own when it exits; a lost display
+ * takes Chromium with it, and Chromium's loop waits for the display before starting it again.
+ * The socket directory is made afresh by root (a symlink left there is removed, not followed).
+ */
+const HEADFUL_DISPLAY = `X=${X_SOCKETS}
+rm -rf $X /tmp/.X1-lock; mkdir -m 1777 $X || exit 1
+(while :; do
+  ${AS_BROWSER} Xvfb ${X_DISPLAY} -screen 0 ${HEADFUL_SCREEN.width}x${HEADFUL_SCREEN.height}x${HEADFUL_SCREEN.depth} -dpi ${HEADFUL_SCREEN.dpi} -ac -nolisten tcp
+  echo "[pt-browser] the display server exited ($?); starting it again"
+  rm -f $X/X1 /tmp/.X1-lock
+  sleep 0.5
+done) &
+(while :; do
+  until [ -S $X/X1 ]; do sleep 0.1; done
+  DISPLAY=${X_DISPLAY} ${AS_BROWSER} openbox --sm-disable
+  echo "[pt-browser] the window manager exited ($?); starting it again"
+  sleep 0.5
+done) &
+`;
+
 /**
  * What the template runs instead of the image's entrypoint (which starts a display server,
  * dbus, an audio server, a WebDriver server and an HTTP API that runs commands as root, none of
@@ -208,15 +278,18 @@ fi`;
  * 3.2 s), so only a browser that stopped answering is restarted. While memory "full" pressure is
  * at WATCH_HOLD_MEM_FULL or over the watch does not ask (WATCH_SH): the memory guard acts on that
  * (it kills the heaviest tab), and a restart would close every client's connection and every tab.
- * The loops are shells, which the guard never picks.
+ * The loops are shells, which the guard never picks; nor does it pick the headful browser's
+ * display server or window manager (pt-guard.sh spared), so the display outlives a tab's kill.
  *
  * Root writes only into paths the browser user cannot have redirected: the run directory is made
  * afresh and stays root's (the proxy only reads from it), a symlink put where the profile goes is
  * removed, and ownership is set with `chown -h`.
  *
  * Chromium's log goes to the app log, which is copied aside and truncated past LOG_CAP_BYTES.
+ * The headful browser's adds its display (HEADFUL_DISPLAY) and starts Chromium on it.
  */
-export const BROWSER_SUPERVISOR = `exec >>${APP_LOG} 2>&1
+function supervisor(flags: readonly string[], display: boolean): string {
+  return `exec >>${APP_LOG} 2>&1
 R=${RUN_DIR}
 ${DROP_IMAGE_CA}
 rm -rf $R; [ -L ${PROFILE_DIR} ] && rm -f ${PROFILE_DIR}
@@ -226,7 +299,7 @@ echo ${Buffer.from(WATCH_SH).toString('base64')} | base64 -d >$R/watch.sh
 mkfifo $R/tick
 chown -h kernel:kernel ${HOME_DIR} ${PROFILE_DIR} || exit 1
 bash $R/watch.sh logs &
-(while :; do
+${display ? HEADFUL_DISPLAY : ''}(while :; do
   ${AS_BROWSER} node $R/cdp-proxy.js
   echo "[pt-browser] the CDP proxy exited ($?); starting it again"
   sleep 0.5
@@ -236,7 +309,7 @@ while :; do
     case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "\${d#/proc/}" 2>/dev/null;; esac
   done
   rm -f ${PROFILE_DIR}/Singleton*
-  ${AS_BROWSER} /usr/bin/chromium ${CHROMIUM_FLAGS.join(' ')} &
+${display ? `${WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}${AS_BROWSER} /usr/bin/chromium ${flags.join(' ')} &
   c=$!
   bash $R/watch.sh $c &
   w=$!
@@ -245,6 +318,11 @@ while :; do
   kill $w 2>/dev/null
   sleep 1
 done`;
+}
+
+export const BROWSER_SUPERVISOR = supervisor(CHROMIUM_FLAGS, false);
+/** The headful browser's: the same, plus its display, and Chromium drawing on it. */
+export const HEADFUL_SUPERVISOR = supervisor(HEADFUL_FLAGS, true);
 
 /** The build writes an explicit entrypoint into the guest as `exec sh -c "<entrypoint>"`
  *  (infra/scripts/template-from-docker.sh), so the script goes in escaped for double quotes. */
@@ -286,6 +364,38 @@ export const BROWSER_TEMPLATE = `${BROWSER_TEMPLATE_PREFIXES[0]}${BROWSER_IMAGE.
 
 /** Body for POST /v1/templates/from-image (global, admin only). */
 export const BROWSER_TEMPLATE_BUILD = { global: true, name: BROWSER_TEMPLATE, ...BROWSER_RECIPE } as const;
+
+/** The headful template: its own image and supervisor, the same sandbox shape. Bigger than the
+ *  headless one by the image (2.67 GB unpacked against 2.21 GB). */
+const HEADFUL_RECIPE = {
+  image: HEADFUL_IMAGE,
+  entrypoint: forDoubleQuotes(HEADFUL_SUPERVISOR),
+  default_cpu: HEADFUL_SANDBOX.cpu,
+  default_ram_mb: HEADFUL_SANDBOX.ram_mb,
+  default_disk_gb: HEADFUL_SANDBOX.disk_gb,
+  size_mb: 5120,
+} as const;
+
+/** Every headful template's name starts with this. It matches none of BROWSER_TEMPLATE_PREFIXES
+ *  (a LIKE 'browser-%' never sees it), so a headful template never serves a headless create as
+ *  its "previous" template, nor the other way round. */
+export const HEADFUL_TEMPLATE_PREFIXES = ['headful-browser-'] as const;
+
+export const HEADFUL_TEMPLATE = `${HEADFUL_TEMPLATE_PREFIXES[0]}${HEADFUL_IMAGE.split('@sha256:')[1].slice(0, 8)}-${
+  createHash('sha256').update(JSON.stringify(HEADFUL_RECIPE)).digest('hex').slice(0, 8)}`;
+
+export const HEADFUL_TEMPLATE_BUILD = { global: true, name: HEADFUL_TEMPLATE, ...HEADFUL_RECIPE } as const;
+
+/** Everything a create of one kind needs: the template it runs on, the names an earlier recipe
+ *  of that kind had, the build body, and the sandbox size. */
+export const BROWSER_KINDS = {
+  headless: { template: BROWSER_TEMPLATE, prefixes: BROWSER_TEMPLATE_PREFIXES, build: BROWSER_TEMPLATE_BUILD, sandbox: BROWSER_SANDBOX },
+  headful: { template: HEADFUL_TEMPLATE, prefixes: HEADFUL_TEMPLATE_PREFIXES, build: HEADFUL_TEMPLATE_BUILD, sandbox: HEADFUL_SANDBOX },
+} as const satisfies Record<BrowserKind, unknown>;
+
+/** The kind a browser is, read off its sandbox's template name. */
+export const kindOfTemplate = (name: string | null | undefined): BrowserKind =>
+  name?.startsWith(HEADFUL_TEMPLATE_PREFIXES[0]) ? 'headful' : 'headless';
 
 /** One look, no waiting: does a CDP client get through right now? What a read of a
  *  running browser asks the guest (browsers/service.ts checkedView). */

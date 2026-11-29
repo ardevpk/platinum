@@ -22,7 +22,11 @@ const CreateBody = z.object({
   idle_timeout_minutes: z.number().int().min(0).max(43200).optional(),
   region: z.string().min(1).max(64).optional(),
   profile_id: z.string().min(1).max(64).optional(),
+  // A real Chromium window on a virtual display (browsers/image.ts); headless when left out.
+  headful: z.boolean().optional(),
 }).strict();
+
+const TemplateBody = z.object({ headful: z.boolean().default(false) }).strict();
 
 const CdpBody = z.object({
   ttl_seconds: z.number().int().min(60).max(86400).default(DEFAULT_CDP_TTL_S),
@@ -94,15 +98,18 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(await listBrowsers(c.get('auth'), limit, offset));
   })
 
-  // Operator path for the pinned global template: admins only, and the
-  // templates route it drives refuses a global build to anyone else as well.
+  // Operator path for the pinned global template (the headful one with
+  // {"headful": true}): admins only, and the templates route it drives refuses
+  // a global build to anyone else as well.
   .post('/template', async (c) => {
     const auth = c.get('auth');
     if (auth.role !== 'admin') {
       await audit(c, 'browser.template_build', on(null, false));
       return c.json({ error: 'admin only', code: 'forbidden' }, 403);
     }
-    const out = await buildTemplate(auth);
+    const parsed = TemplateBody.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return bad(c, parsed.error);
+    const out = await buildTemplate(auth, parsed.data.headful ? 'headful' : 'headless');
     await audit(c, 'browser.template_build', on(out.body?.id ?? null, out.status < 400));
     return c.json(out.body, out.status as any);
   })

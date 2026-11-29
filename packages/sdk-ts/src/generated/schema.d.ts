@@ -1636,6 +1636,8 @@ export interface components {
              */
             status: "starting" | "running" | "unresponsive" | "pausing" | "paused" | "resuming" | "failed" | "deleted";
             sandbox_id: string | null;
+            /** @description A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium. */
+            headful: boolean;
             region: string | null;
             /** @description 0 = never paused for idleness. A CDP session does not count as activity. */
             idle_timeout_minutes: number;
@@ -4389,6 +4391,11 @@ export interface operations {
                     region?: string;
                     /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned. */
                     profile_id?: string;
+                    /**
+                     * @description Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font set and WebGL, instead of headless Chromium. The same sandbox size.
+                     * @default false
+                     */
+                    headful?: boolean;
                 };
             };
         };

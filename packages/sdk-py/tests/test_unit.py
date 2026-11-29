@@ -2540,7 +2540,7 @@ def test_browser_profiles_routes_and_bodies():
     dn.browsers.profiles.upload("bpf_1", state)
     dn.browsers.profiles.download("bpf_1")
     dn.browsers.save_profile("brw_1", "bpf_1")
-    dn.browsers.create(profile_id="bpf_1")
+    dn.browsers.create(profile_id="bpf_1", headful=True)
     dn.browsers.profiles.delete("bpf_1")
     assert [(m, p) for m, p, *_ in seen] == [
         ("POST", "/v1/browsers/profiles"), ("GET", "/v1/browsers/profiles"), ("GET", "/v1/browsers/profiles/bpf_1"),
@@ -2551,7 +2551,7 @@ def test_browser_profiles_routes_and_bodies():
     assert seen[1][2] == "limit=3"
     assert json.loads(seen[3][3]) == state
     assert json.loads(seen[5][3]) == {"profile_id": "bpf_1"}
-    assert json.loads(seen[6][3]) == {"profile_id": "bpf_1"}
+    assert json.loads(seen[6][3]) == {"profile_id": "bpf_1", "headful": True}
     with pytest.raises(ValidationError) as error:
         dn.browsers.profiles.get("../x")
     assert error.value.code == "invalid_resource_id"

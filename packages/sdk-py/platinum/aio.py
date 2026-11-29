@@ -568,13 +568,15 @@ class _AsyncBrowsers:
 
     async def create(self, name: Optional[str] = None, idle_timeout_minutes: Optional[int] = None,
                region: Optional[str] = None, idempotency_key: Optional[str] = None,
-               profile_id: Optional[str] = None) -> dict[str, Any]:
+               profile_id: Optional[str] = None, headful: Optional[bool] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
-        ``profile_id`` starts it with that saved profile's cookies and localStorage."""
+        ``profile_id`` starts it with that saved profile's cookies and localStorage.
+        ``headful=True`` runs a real Chromium window on a virtual 1920x1080 display instead of
+        headless Chromium."""
         return cast("dict[str, Any]", await self._c.request(
             "POST", "/v1/browsers",
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region,
-                           "profile_id": profile_id}),
+                           "profile_id": profile_id, "headful": headful}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 

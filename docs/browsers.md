@@ -93,7 +93,22 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `idle_timeout_minutes` | Pause after this many idle minutes. `0` (the default) never pauses. At most 43200. |
 | `region` | Optional [region](regions.md) to run in. |
 | `profile_id` | A [saved profile](#saved-profiles) to start from, already signed in. |
+| `headful` | `true` runs Chromium [headful](#headful-browsers) instead of headless. Default `false`. CLI: `--headful`. |
 | `Idempotency-Key` header | 8 to 255 characters. A retry with the same key returns the same browser with a fresh CDP URL. The CLI has no flag for it. |
+
+### Headful browsers
+
+With `headful: true`, Chromium runs as a desktop browser does: a real window, maximized on a virtual 1920x1080 screen, with a desktop font set and WebGL (software rendered). A page sees a 1920x1080 screen, a user agent without `HeadlessChrome`, and scrollbars. You drive it over CDP exactly like a headless browser. It has the same size and price; the display uses about 80 MB of its memory. `get` and `list` show `headful: true`.
+
+```ts
+const browser = await client.browsers.create({ headful: true });
+```
+```python
+browser = client.browsers.create(headful=True)
+```
+```bash
+pt browser create --headful
+```
 
 ## Connect
 

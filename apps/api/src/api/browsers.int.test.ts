@@ -12,7 +12,7 @@ import { expect, beforeAll, afterAll, mock } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
-import { BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, envFor } from '../browsers/image';
+import { BROWSER_SANDBOX, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, HEADFUL_SANDBOX, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, envFor } from '../browsers/image';
 
 // Profiles are sealed under secrets.ts's key.
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
@@ -26,6 +26,8 @@ let bootState = 'running';
 let duringCreate: ((browserId: string) => Promise<void>) | null = null;
 let lastSandbox = '';
 let templateId = '';
+// Templates a test made besides templateId, removed once their sandboxes are.
+const moreTemplates: string[] = [];
 // What the in-guest CDP probe answers, and how often it was asked.
 let cdpUp = true;
 let probes = 0;
@@ -104,9 +106,9 @@ mock.module('../api/templates', () => {
 const { browsersRoute, browsersGate } = await import('./browsers');
 const { K, loadConfig, setConfig } = await import('../config');
 
-function appAs(orgId: string, scopes?: string[]) {
+function appAs(orgId: string, scopes?: string[], role = 'org') {
   const app = new Hono<any>();
-  app.use('*', async (c, next) => { c.set('auth', { orgId, apiKeyId: null, role: 'org', ...(scopes ? { scopes } : {}) }); await next(); });
+  app.use('*', async (c, next) => { c.set('auth', { orgId, apiKeyId: null, role, ...(scopes ? { scopes } : {}) }); await next(); });
   app.use('/v1/browsers', browsersGate);
   app.use('/v1/browsers/*', browsersGate);
   app.route('/v1/browsers', browsersRoute);
@@ -139,7 +141,7 @@ afterAll(async () => {
     await pg`DELETE FROM sandboxes WHERE org_id = ${org}`;
     await cleanupOrg(pg, org);
   }
-  await pg`DELETE FROM templates WHERE id = ${templateId}`;
+  for (const t of [templateId, ...moreTemplates]) await pg`DELETE FROM templates WHERE id = ${t}`;
   await pg.end();
 });
 
@@ -356,6 +358,68 @@ dbTest('after an upgrade changes the recipe, creates use the previous template a
   }
 }, 20_000);
 
+
+dbTest('a headful create runs on the headful template alone and reads back headful', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  // No headful template yet: refused, and the headless one does not stand in for it.
+  calls.length = 0;
+  const none = await call(orgA, 'POST', '/v1/browsers', { headful: true });
+  expect(none.status).toBe(503);
+  expect(none.body.code).toBe('browser_template_unavailable');
+  expect(none.body.error).toBe('Headful browsers are not available yet. Ask your administrator to finish setting them up.');
+  expect(calls).toEqual([]);
+
+  const headfulId = await makeTemplate(pg);
+  moreTemplates.push(headfulId);
+  await pg`UPDATE templates SET name = ${HEADFUL_TEMPLATE}, org_id = NULL WHERE id = ${headfulId}`;
+  const r = await call(orgA, 'POST', '/v1/browsers', { name: 'headful', headful: true });
+  expect(r.status).toBe(201);
+  expect(r.body.headful).toBe(true);
+  const plain = await call(orgA, 'POST', '/v1/browsers', { name: 'headless' });
+  expect(plain.status).toBe(201);
+  expect(plain.body.headful).toBe(false);
+  const creates = calls.filter((c) => c.method === 'POST' && c.path === '/');
+  expect(creates.map((c) => c.body.template)).toEqual([headfulId, templateId]);
+  expect(creates[0].body).toMatchObject({ cpu: HEADFUL_SANDBOX.cpu, ram_mb: HEADFUL_SANDBOX.ram_mb, disk_gb: HEADFUL_SANDBOX.disk_gb });
+  expect(creates[1].body).toMatchObject({ cpu: BROWSER_SANDBOX.cpu, ram_mb: BROWSER_SANDBOX.ram_mb, disk_gb: BROWSER_SANDBOX.disk_gb });
+
+  expect((await call(orgA, 'GET', `/v1/browsers/${r.body.id}`)).body.headful).toBe(true);
+  const list = (await call(orgA, 'GET', '/v1/browsers')).body.rows as any[];
+  expect(list.find((b) => b.id === r.body.id)?.headful).toBe(true);
+  expect(list.find((b) => b.id === plain.body.id)?.headful).toBe(false);
+  for (const b of [r.body, plain.body]) expect((await call(orgA, 'DELETE', `/v1/browsers/${b.id}`)).status).toBe(200);
+}, 20_000);
+
+dbTest('the operator builds the headful template with {"headful": true}, once', async () => {
+  await setFlag(true);
+  const asAdmin = async (body?: unknown) => {
+    const res = await appAs(orgA, undefined, 'admin').request('/v1/browsers/template', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    return { status: res.status, body: await res.json() as any };
+  };
+  builds.length = 0;
+  // Out of the way for this test: a ready headful template another test made.
+  const moved = `${HEADFUL_TEMPLATE}-moved`;
+  await pg`UPDATE templates SET name = ${moved} WHERE name = ${HEADFUL_TEMPLATE} AND org_id IS NULL`;
+  try {
+    expect((await call(orgA, 'POST', '/v1/browsers/template', { headful: true })).status).toBe(403);
+    expect((await asAdmin({ headful: 'yes' })).status).toBe(400);
+    const first = await asAdmin({ headful: true });
+    expect(first.status).toBe(202);
+    expect(builds.map((b) => b.body)).toEqual([HEADFUL_TEMPLATE_BUILD]);
+    const again = await asAdmin({ headful: true });
+    expect(again.body).toMatchObject({ name: HEADFUL_TEMPLATE, state: 'building' });
+    // No body is the headless template, as before: already there, nothing built.
+    expect((await asAdmin()).body).toMatchObject({ id: templateId, name: BROWSER_TEMPLATE, state: 'ready' });
+    expect(builds.length).toBe(1);
+  } finally {
+    for (const b of builds) await pg`DELETE FROM templates WHERE id = ${b.id}`;
+    builds.length = 0;
+    await pg`UPDATE templates SET name = ${HEADFUL_TEMPLATE} WHERE name = ${moved} AND org_id IS NULL`;
+  }
+});
 
 // ── saved profiles ──────────────────────────────────────────────────────────
 

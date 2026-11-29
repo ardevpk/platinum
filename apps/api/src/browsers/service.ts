@@ -1,4 +1,5 @@
-// Platinum Browsers: a browser is one sandbox running headless Chromium, plus a row naming it.
+// Platinum Browsers: a browser is one sandbox running Chromium (headless, or headful on a virtual
+// display when asked), plus a row naming it.
 //
 // Every sandbox operation goes through the real /v1/sandboxes route in-process
 // (internalRequest), so quota, credits, metering, audit, pause and delete are
@@ -20,14 +21,14 @@ import { scopeAllows } from '../scopes';
 import { publicRegionForDatacenter } from '../regions';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import {
-  BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, BROWSER_PORT, BROWSER_SANDBOX, envFor,
+  BROWSER_KINDS, BROWSER_PORT, envFor, kindOfTemplate, type BrowserKind,
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS,
 } from './image';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
-type Sbx = { state: string; deletedAt: Date | null; region: string | null } | null;
+type Sbx = { state: string; deletedAt: Date | null; region: string | null; template: string | null } | null;
 
 /** Longer than any create can take, so a row still unready after it was left by a crashed create. */
 const STARTING_STALE_MS = 5 * 60_000;
@@ -73,14 +74,14 @@ function deriveStatus(b: Row, sbx: Sbx, now = Date.now(), cdpAnswers = true): { 
 function view(b: Row, sbx: Sbx, cdpAnswers = true) {
   const { status, lastError } = deriveStatus(b, sbx, Date.now(), cdpAnswers);
   return {
-    id: b.id, name: b.name, status, sandbox_id: b.sandboxId,
+    id: b.id, name: b.name, status, sandbox_id: b.sandboxId, headful: kindOfTemplate(sbx?.template) === 'headful',
     region: publicRegionForDatacenter(sbx?.region) ?? b.region, idle_timeout_minutes: b.idleTimeoutMinutes,
     last_error: lastError, created_at: b.createdAt.toISOString(), updated_at: b.updatedAt.toISOString(),
   };
 }
 type BrowserView = ReturnType<typeof view>;
 
-const SBX_COLS = { state: sandboxes.state, deletedAt: sandboxes.deletedAt, region: sandboxes.region };
+const SBX_COLS = { state: sandboxes.state, deletedAt: sandboxes.deletedAt, region: sandboxes.region, template: templates.name };
 
 /** One ask: does Chromium answer inside the guest? A guest that does not answer the exec counts as no. */
 async function cdpAnswering(sandboxId: string): Promise<boolean> {
@@ -100,7 +101,7 @@ async function checkedView(b: Row, sbx: Sbx) {
 
 async function load(auth: AuthCtx, id: string): Promise<{ row: Row; sbx: Sbx }> {
   const [r] = await db.select({ row: browsers, sbx: SBX_COLS }).from(browsers)
-    .leftJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId))
+    .leftJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId)).leftJoin(templates, eq(templates.id, sandboxes.templateId))
     .where(and(eq(browsers.id, id), orgScope(auth, browsers))).limit(1);
   if (!r) throw notFound();
   return { row: r.row, sbx: r.sbx?.state ? r.sbx : null };
@@ -118,19 +119,21 @@ const sbxCall = (auth: AuthCtx, method: string, path: string, body?: unknown, qu
 
 // ── template ────────────────────────────────────────────────────────────────
 
-async function currentTemplate() {
+// Each kind (image.ts BROWSER_KINDS) has its own template and its own earlier recipes; the
+// prefixes do not overlap, so one kind's template never serves the other's create.
+async function currentTemplate(kind: BrowserKind) {
   const [t] = await db.select({ id: templates.id, state: templates.state }).from(templates)
-    .where(and(isNull(templates.orgId), eq(templates.name, BROWSER_TEMPLATE), inArray(templates.state, ['ready', 'building'])))
+    .where(and(isNull(templates.orgId), eq(templates.name, BROWSER_KINDS[kind].template), inArray(templates.state, ['ready', 'building'])))
     .orderBy(sql`CASE ${templates.state} WHEN 'ready' THEN 0 ELSE 1 END`, desc(templates.createdAt)).limit(1);
   return t ?? null;
 }
 
-// The newest ready template of an earlier recipe (the name carries the recipe,
+// The newest ready template of an earlier recipe of this kind (the name carries the recipe,
 // image.ts), the image before this one included. The current one is not ready
-// when this is asked, so any ready browser template is an older one.
-async function previousTemplate(): Promise<{ id: string; name: string } | null> {
+// when this is asked, so any ready browser template of the kind is an older one.
+async function previousTemplate(kind: BrowserKind): Promise<{ id: string; name: string } | null> {
   const [t] = await db.select({ id: templates.id, name: templates.name }).from(templates)
-    .where(and(isNull(templates.orgId), eq(templates.state, 'ready'), or(...BROWSER_TEMPLATE_PREFIXES.map((p) => like(templates.name, `${p}%`)))))
+    .where(and(isNull(templates.orgId), eq(templates.state, 'ready'), or(...BROWSER_KINDS[kind].prefixes.map((p) => like(templates.name, `${p}%`)))))
     .orderBy(desc(templates.createdAt)).limit(1);
   return t ?? null;
 }
@@ -139,21 +142,23 @@ async function previousTemplate(): Promise<{ id: string; name: string } | null> 
 const FAILED_BUILD_RETRY_MS = 10 * 60_000;
 
 // An upgrade that changed the recipe: a create served by the previous template
-// starts the build of the current one, as the operator. Never two at once (the
-// building row stops a second), and a failed build is retried by the next create
+// starts the build of the current one, as the operator. Never two at once per kind
+// (the building row stops a second), and a failed build is retried by the next create
 // once FAILED_BUILD_RETRY_MS has passed since it was made, each failure logged,
 // so a build that failed once does not leave creates on the previous image for good.
-let upgrading: Promise<void> | null = null;
-function startUpgradeBuild(): void {
-  upgrading ??= (async () => {
+const upgrading = new Map<BrowserKind, Promise<void>>();
+function startUpgradeBuild(kind: BrowserKind): void {
+  if (upgrading.has(kind)) return;
+  const name = BROWSER_KINDS[kind].template;
+  upgrading.set(kind, (async () => {
     const [last] = await db.select({ state: templates.state, createdAt: templates.createdAt }).from(templates)
-      .where(and(isNull(templates.orgId), eq(templates.name, BROWSER_TEMPLATE))).orderBy(desc(templates.createdAt)).limit(1);
+      .where(and(isNull(templates.orgId), eq(templates.name, name))).orderBy(desc(templates.createdAt)).limit(1);
     if (last && (last.state !== 'failed' || Date.now() - last.createdAt.getTime() < FAILED_BUILD_RETRY_MS)) return;
-    if (last) console.warn(`[browsers] template ${BROWSER_TEMPLATE}: the last build failed; building it again`);
-    const r = await buildTemplate({ orgId: await getAdminOrgId(), apiKeyId: null, role: 'admin' });
-    if (r.status >= 400) console.warn(`[browsers] template ${BROWSER_TEMPLATE} build -> ${r.status}: ${JSON.stringify(r.body).slice(0, 200)}`);
-  })().catch((e) => console.warn(`[browsers] template ${BROWSER_TEMPLATE} build: ${(e as Error).message}`))
-    .finally(() => { upgrading = null; });
+    if (last) console.warn(`[browsers] template ${name}: the last build failed; building it again`);
+    const r = await buildTemplate({ orgId: await getAdminOrgId(), apiKeyId: null, role: 'admin' }, kind);
+    if (r.status >= 400) console.warn(`[browsers] template ${name} build -> ${r.status}: ${JSON.stringify(r.body).slice(0, 200)}`);
+  })().catch((e) => console.warn(`[browsers] template ${name} build: ${(e as Error).message}`))
+    .finally(() => { upgrading.delete(kind); }));
 }
 
 // A building template is the normal first minutes after browsers are switched
@@ -161,30 +166,33 @@ function startUpgradeBuild(): void {
 // serves creates until the current one is ready; browsers made from it keep
 // running on it. A missing one needs an operator, so only an admin reads the
 // template and the route that builds it.
-async function readyTemplate(auth: AuthCtx): Promise<{ id: string; name: string }> {
-  const t = await currentTemplate();
-  if (t?.state === 'ready') return { id: t.id, name: BROWSER_TEMPLATE };
-  const previous = await previousTemplate();
+async function readyTemplate(auth: AuthCtx, kind: BrowserKind): Promise<{ id: string; name: string }> {
+  const name = BROWSER_KINDS[kind].template;
+  const t = await currentTemplate(kind);
+  if (t?.state === 'ready') return { id: t.id, name };
+  const previous = await previousTemplate(kind);
   if (previous) {
-    if (!t) startUpgradeBuild();
+    if (!t) startUpgradeBuild(kind);
     return previous;
   }
   if (t) throw new BrowserError(503, 'browser_template_unavailable', 'Browsers are being set up. Try again in a minute.', 60);
+  const route = kind === 'headful' ? 'POST /v1/browsers/template with {"headful":true}' : 'POST /v1/browsers/template';
   throw new BrowserError(503, 'browser_template_unavailable', auth.role === 'admin'
-    ? `the browser template ${BROWSER_TEMPLATE} is not built; build it with POST /v1/browsers/template`
-    : 'Browsers are not available yet. Ask your administrator to finish setting them up.');
+    ? `the browser template ${name} is not built; build it with ${route}`
+    : `${kind === 'headful' ? 'Headful browsers' : 'Browsers'} are not available yet. Ask your administrator to finish setting them up.`);
 }
 
-/** The operator path: build the pinned global template through the real templates route (admin only, checked there too). */
-export async function buildTemplate(auth: AuthCtx): Promise<{ status: number; body: any }> {
-  const t = await currentTemplate();
-  if (t) return { status: 200, body: { id: t.id, name: BROWSER_TEMPLATE, state: t.state } };
+/** The operator path: build the pinned global template of a kind through the real templates route (admin only, checked there too). */
+export async function buildTemplate(auth: AuthCtx, kind: BrowserKind = 'headless'): Promise<{ status: number; body: any }> {
+  const { template: name, build } = BROWSER_KINDS[kind];
+  const t = await currentTemplate(kind);
+  if (t) return { status: 200, body: { id: t.id, name, state: t.state } };
   const { templatesRoute } = await import('../api/templates');
   const app = new Hono<any>();
   app.use('*', async (c, next) => { c.set('auth', auth); await next(); });
   app.route('/', templatesRoute);
   const res = await app.request('/from-image', {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(BROWSER_TEMPLATE_BUILD),
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(build),
   });
   return { status: res.status, body: await res.json().catch(() => ({})) };
 }
@@ -291,6 +299,8 @@ async function failAndClean(auth: AuthCtx, id: string, why: string): Promise<voi
 
 type CreateInput = {
   name?: string; idle_timeout_minutes?: number; region?: string;
+  /** A real Chromium window on a virtual display instead of headless Chromium (image.ts). */
+  headful?: boolean;
   /** Runs once Chromium answers, before the browser is handed out (a saved profile's load).
    *  Its BrowserError fails the create with that code; the browser is cleaned up either way. */
   prepare?: (sandboxId: string) => Promise<void>;
@@ -304,7 +314,8 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
   const replayed = await prior();
   if (replayed) return { status: 200, body: await replay(auth, replayed) };
 
-  const template = await readyTemplate(auth);
+  const kind: BrowserKind = input.headful ? 'headful' : 'headless';
+  const template = await readyTemplate(auth, kind);
   const id = `brw_${ulid()}`;
   const inserted = await db.insert(browsers).values({
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
@@ -317,10 +328,10 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     if (winner) return { status: 200, body: await replay(auth, winner) };
     throw new BrowserError(409, 'in_progress', 'a create with this Idempotency-Key is in progress');
   }
-  return { status: 201, body: await initialize(auth, id, template, input) };
+  return { status: 201, body: await initialize(auth, id, template, kind, input) };
 }
 
-async function initialize(auth: AuthCtx, id: string, template: { id: string; name: string }, input: CreateInput) {
+async function initialize(auth: AuthCtx, id: string, template: { id: string; name: string }, kind: BrowserKind, input: CreateInput) {
   let sandboxId: string | null = null;
   const t0 = Date.now();
   try {
@@ -332,7 +343,7 @@ async function initialize(auth: AuthCtx, id: string, template: { id: string; nam
       auto_stop_minutes: input.idle_timeout_minutes ?? 0,
       auto_resume: true,
       wait: true,
-      ...BROWSER_SANDBOX,
+      ...BROWSER_KINDS[kind].sandbox,
       ...(input.region ? { region: input.region } : {}),
     }, undefined, { browser_id: id });
     sandboxId = res.body?.id ?? res.body?.sandbox_id ?? null;
@@ -406,7 +417,7 @@ export async function listBrowsers(auth: AuthCtx, limit: number, offset: number)
   const where = and(orgScope(auth, browsers), isNull(browsers.deletedAt));
   const [rows, [{ n }]] = await Promise.all([
     db.select({ row: browsers, sbx: SBX_COLS }).from(browsers)
-      .leftJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId))
+      .leftJoin(sandboxes, eq(sandboxes.id, browsers.sandboxId)).leftJoin(templates, eq(templates.id, sandboxes.templateId))
       .where(where).orderBy(desc(browsers.createdAt), desc(browsers.id)).limit(limit).offset(offset),
     db.select({ n: count() }).from(browsers).where(where),
   ]);

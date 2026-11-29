@@ -34,11 +34,23 @@ describe('browser lifecycle tools', () => {
     ]);
     const r = await call('browser_create', { name: 'b' });
     expect(r.isError).toBeFalsy();
-    expect(r.structuredContent).toEqual({ id: 'brw_1', name: 'b', status: 'running', region: 'fr-par', idle_timeout_minutes: 15, last_error: null, created_at: '2026-11-18T00:00:00Z' });
+    expect(r.structuredContent).toEqual({ id: 'brw_1', name: 'b', status: 'running', region: 'fr-par', headful: false, idle_timeout_minutes: 15, last_error: null, created_at: '2026-11-18T00:00:00Z' });
     expect(r.text).toMatch(/bills while running/);
     const post = m.calls[0];
     expect(post.headers['idempotency-key']).toMatch(/^mcp-[0-9a-f-]{36}$/);
     expect(post.body).toEqual({ name: 'b', idle_timeout_minutes: 15 });
+    await c.close();
+  });
+
+  it('browser_create headful: true asks for a headful browser and says it made one', async () => {
+    const { m, c, call } = await server([
+      { method: 'POST', path: '/v1/browsers', respond: () => ({ status: 201, json: { ...row(), headful: true, cdp_url: SECRET_URL, cdp_url_expires_at: '2099-01-01T00:00:00Z' } }) },
+    ]);
+    const r = await call('browser_create', { name: 'b', headful: true });
+    expect(r.isError).toBeFalsy();
+    expect(r.structuredContent.headful).toBe(true);
+    expect(r.text).toContain('created headful browser brw_1');
+    expect(m.calls[0].body).toEqual({ name: 'b', idle_timeout_minutes: 15, headful: true });
     await c.close();
   });
 

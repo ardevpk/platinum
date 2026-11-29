@@ -1275,7 +1275,7 @@ test('browser profiles: create, list, get, upload, download, delete, save and cr
   await dn.browsers.profiles.upload('bpf_1', state);
   await dn.browsers.profiles.download('bpf_1');
   await dn.browsers.saveProfile('brw_1', 'bpf_1');
-  await dn.browsers.create({ profile_id: 'bpf_1' });
+  await dn.browsers.create({ profile_id: 'bpf_1', headful: true });
   await dn.browsers.profiles.delete('bpf_1');
   expect(calls.map(c => `${c.method} ${c.url.pathname}`)).toEqual([
     'POST /v1/browsers/profiles', 'GET /v1/browsers/profiles', 'GET /v1/browsers/profiles/bpf_1',
@@ -1286,7 +1286,7 @@ test('browser profiles: create, list, get, upload, download, delete, save and cr
   expect(calls[1].url.search).toBe('?limit=3');
   expect(JSON.parse(calls[3].body as string)).toEqual(state);
   expect(JSON.parse(calls[5].body as string)).toEqual({ profile_id: 'bpf_1' });
-  expect(JSON.parse(calls[6].body as string)).toEqual({ profile_id: 'bpf_1' });
+  expect(JSON.parse(calls[6].body as string)).toEqual({ profile_id: 'bpf_1', headful: true });
   await expect(dn.browsers.profiles.get('../x')).rejects.toMatchObject({ code: 'invalid_resource_id' });
 });
 

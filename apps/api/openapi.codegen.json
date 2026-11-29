@@ -230,6 +230,10 @@
               "null"
             ]
           },
+          "headful": {
+            "type": "boolean",
+            "description": "A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium."
+          },
           "region": {
             "type": [
               "string",
@@ -259,6 +263,7 @@
           "name",
           "status",
           "sandbox_id",
+          "headful",
           "region",
           "idle_timeout_minutes",
           "last_error",
@@ -6692,6 +6697,11 @@
                   "profile_id": {
                     "type": "string",
                     "description": "A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned."
+                  },
+                  "headful": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font set and WebGL, instead of headless Chromium. The same sandbox size."
                   }
                 }
               }

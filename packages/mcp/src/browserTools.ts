@@ -497,17 +497,18 @@ export function registerBrowserTools(
   const timeoutMs = (def: number, max = 120_000) => z.number().int().min(100).max(max).default(def);
 
   const rowShape = {
-    id: z.string(), name: z.string().nullable(), status: z.string(), region: z.string().nullable(),
+    id: z.string(), name: z.string().nullable(), status: z.string(), region: z.string().nullable(), headful: z.boolean(),
     idle_timeout_minutes: z.number().int().nullable(), last_error: z.string().nullable(),
     created_at: z.string().nullable(),
   };
   const row = (b: Browser) => ({
-    id: b.id, name: b.name ?? null, status: String(b.status), region: b.region ?? null,
+    id: b.id, name: b.name ?? null, status: String(b.status), region: b.region ?? null, headful: b.headful === true,
     idle_timeout_minutes: typeof b.idle_timeout_minutes === 'number' ? b.idle_timeout_minutes : null,
     last_error: b.last_error ?? null, created_at: b.created_at ?? null,
   });
   const rowLine = (r: ReturnType<typeof row>) =>
     `${r.id}  ${r.status.padEnd(9)} ${(r.name ?? '-').padEnd(20)} ${r.region ?? ''}`
+    + `${r.headful ? '  headful' : ''}`
     + `${r.idle_timeout_minutes ? `  pauses after ${r.idle_timeout_minutes}m idle` : '  never auto-pauses'}`
     + `${r.last_error ? `  error: ${r.last_error}` : ''}`;
 
@@ -557,7 +558,7 @@ export function registerBrowserTools(
   if (can('manage')) server.registerTool('browser_create', {
     title: 'Create browser',
     description:
-      'Create a Platinum browser: a headless Chromium with its own persistent profile, in its own sandbox. '
+      'Create a Platinum browser: a headless Chromium (or headful, with headful: true) with its own persistent profile, in its own sandbox. '
       + 'It BILLS like a running sandbox (2 vCPU, 2 GB) from now until it is paused or deleted: pause it '
       + '(browser_pause) when you stop using it and delete it (browser_delete) when the task is done. '
       + 'Returns the browser id; drive it with browser_navigate, browser_read_page, browser_click and the other '
@@ -569,21 +570,24 @@ export function registerBrowserTools(
         .describe('Pause by itself after this many idle minutes (default 15 here; 0 = never, so it bills until you pause or delete it). '
           + 'Driving it again wakes it.'),
       region: z.string().min(1).max(64).optional().describe("Region, e.g. 'fr-par'. Omit for the default."),
+      headful: z.boolean().optional()
+        .describe('Run a real Chromium window on a virtual 1920x1080 display instead of headless Chromium: a page sees a '
+          + 'desktop browser (screen size, fonts, WebGL). Same size and billing. Omit for headless.'),
     },
     outputSchema: { ...rowShape },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ name, idle_timeout_minutes, region }, extra) => {
+  }, async ({ name, idle_timeout_minutes, region, headful }, extra) => {
     try {
       // One idempotency key per call: the SDK's own retries of this POST cannot
       // make a second browser.
       const b = await client.browsers.create({
-        name, idle_timeout_minutes, region, idempotencyKey: `mcp-${randomUUID()}`, signal: extra.signal,
+        name, idle_timeout_minutes, region, headful, idempotencyKey: `mcp-${randomUUID()}`, signal: extra.signal,
       });
       pool.remember(client, b.id, b.cdp_url, b.cdp_url_expires_at);
       const r = row(b);
       const idle = r.idle_timeout_minutes ? `pauses itself after ${r.idle_timeout_minutes}m idle` : 'never pauses by itself';
       const hint = r.status === 'unresponsive' ? ['Chromium is not answering yet; it restarts by itself and page tools wait for it'] : [];
-      return out(hint, [`created browser ${r.id} (${r.status})${r.region ? ` in ${r.region}` : ''}`,
+      return out(hint, [`created ${r.headful ? 'headful ' : ''}browser ${r.id} (${r.status})${r.region ? ` in ${r.region}` : ''}`,
         `[bills while running; ${idle}. browser_pause to stop billing, browser_delete when done]`], r);
     } catch (e) {
       return fail(e);
