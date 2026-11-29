@@ -4389,6 +4389,20 @@ export interface operations {
                     region?: string;
                     /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned. */
                     profile_id?: string;
+                    /** @description The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own. */
+                    fingerprint?: false | {
+                        /** @description ISO 3166-1 alpha-2: picks the languages and the timezone. Give your proxy's exit country. Default US. */
+                        country?: string;
+                        /** @description IANA timezone, over the country's. */
+                        timezone?: string;
+                        /** @description BCP 47 locale such as de-DE, over the country's first language. */
+                        locale?: string;
+                        /**
+                         * @description Default linux: the browser's real OS, so its fonts and network stack agree with it.
+                         * @enum {string}
+                         */
+                        platform?: "linux" | "windows" | "mac";
+                    };
                 };
             };
         };

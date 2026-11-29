@@ -12,16 +12,32 @@
 function ptStealth(fp, inWorker) {
   'use strict';
   const g = globalThis;
-  if (g[Symbol.for('pt')]) return; // a document re-run on the same global (none so far; cheap guard)
   // Function.prototype.toString answers for each function replaced here with the native
   // function's own text. It is a plain method, not a Proxy: a Proxy is what a prototype-cycle test
   // finds (setPrototypeOf through it does not see the cycle, so the lookup recurses until a
   // RangeError where a native function throws a TypeError at once). Being a method it has no
   // prototype and only length and name, as native functions do; a call on a wrong receiver is
   // the native one's, so it throws the native TypeError.
+  //
+  // Every frame is its own realm with its own copy of this script and its own registry, and a
+  // page can read a function of one realm with another realm's toString (a frame's toString on
+  // the page's getter). So a function whose text is not native, and which is not ours, is handed
+  // to its own realm's toString when that one is ours too, recognised by its text: reading a
+  // function's text, its prototype and a data property run no page code, and a Proxy (whose text
+  // reads as native) never gets that far.
   const native = new WeakMap();
   const fnToString = Function.prototype.toString;
-  const toString = { toString() { return native.has(this) ? native.get(this) : Reflect.apply(fnToString, this, []); } }.toString;
+  const toString = { toString() {
+    if (native.has(this)) return native.get(this);
+    const text = Reflect.apply(fnToString, this, []);
+    if (text.endsWith('[native code] }')) return text;
+    const p = Object.getPrototypeOf(this);
+    const d = p && Object.getOwnPropertyDescriptor(p, 'toString');
+    const theirs = d && d.value;
+    if (typeof theirs === 'function' && theirs !== toString && Reflect.apply(fnToString, theirs, []) === OWN_TEXT) return Reflect.apply(theirs, this, []);
+    return text;
+  } }.toString;
+  const OWN_TEXT = Reflect.apply(fnToString, toString, []);
   native.set(toString, Reflect.apply(fnToString, fnToString, []));
   Object.defineProperty(Function.prototype, 'toString', { value: toString, writable: true, configurable: true, enumerable: false });
 
@@ -114,10 +130,17 @@ function ptStealth(fp, inWorker) {
     const m = own(e, 'message');
     return m ? `${name}: ${m}` : name;
   };
+  //
+  // console.table goes out as console.log. With a client on, the inspector previews every row of
+  // a table and only the head of a logged object, so a table of a large object takes many times
+  // longer than its log, which is how a page times "devtools open" (more than 10x). With no client
+  // neither costs anything, so a page sees the same either way; a client sees a log, not a table.
   const con = g.console;
   if (con) {
+    const log = con.log;
     for (const k of ['log', 'debug', 'info', 'warn', 'error', 'trace', 'dir', 'dirxml', 'table', 'group', 'groupCollapsed', 'assert', 'timeLog', 'count', 'countReset', 'timeEnd']) {
-      method(con, k, (orig) => function (...a) {
+      method(con, k, (native) => function (...a) {
+        const orig = k === 'table' ? log : native;
         if (!customFormatter()) return orig.apply(this, a);
         let nested = false;
         for (let i = 0; i < a.length; i++) {
@@ -132,6 +155,5 @@ function ptStealth(fp, inWorker) {
       });
     }
   }
-  Object.defineProperty(g, Symbol.for('pt'), { value: true });
 }
 if (typeof module !== 'undefined') module.exports = { ptStealth };

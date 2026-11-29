@@ -569,15 +569,18 @@ export function registerBrowserTools(
         .describe('Pause by itself after this many idle minutes (default 15 here; 0 = never, so it bills until you pause or delete it). '
           + 'Driving it again wakes it.'),
       region: z.string().min(1).max(64).optional().describe("Region, e.g. 'fr-par'. Omit for the default."),
+      country: z.string().length(2).optional()
+        .describe("ISO country code (e.g. 'DE') the browser's languages and timezone match. Omit for US."),
     },
     outputSchema: { ...rowShape },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ name, idle_timeout_minutes, region }, extra) => {
+  }, async ({ name, idle_timeout_minutes, region, country }, extra) => {
     try {
       // One idempotency key per call: the SDK's own retries of this POST cannot
       // make a second browser.
       const b = await client.browsers.create({
-        name, idle_timeout_minutes, region, idempotencyKey: `mcp-${randomUUID()}`, signal: extra.signal,
+        name, idle_timeout_minutes, region, ...(country ? { fingerprint: { country } } : {}),
+        idempotencyKey: `mcp-${randomUUID()}`, signal: extra.signal,
       });
       pool.remember(client, b.id, b.cdp_url, b.cdp_url_expires_at);
       const r = row(b);

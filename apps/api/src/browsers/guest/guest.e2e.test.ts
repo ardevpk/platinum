@@ -42,13 +42,16 @@ const PROBE = `(async () => {
   Error.prepareStackTrace = () => { hit++; return ''; };
   console.log(new Error('a')); console.log({ e: new Error('b') }); const o = {}; Error.captureStackTrace(o); console.log(o);
   Error.prepareStackTrace = was;
+  const big = Array.from({ length: 50 }, () => Object.fromEntries(Array.from({ length: 500 }, (_, i) => [i, i])));
+  let t0 = performance.now(); console.table(big); const tableMs = performance.now() - t0;
+  t0 = performance.now(); console.log(big); const logMs = performance.now() - t0;
   const gl = document.createElement('canvas').getContext('webgl'); const ext = gl && gl.getExtension('WEBGL_debug_renderer_info');
   const worker = await new Promise((res) => { const w = new Worker(URL.createObjectURL(new Blob([
     'let h=0;Error.prepareStackTrace=()=>{h++};console.log(new Error("w"));Error.prepareStackTrace=undefined;'
     + 'const c=new OffscreenCanvas(1,1).getContext("webgl");const e=c&&c.getExtension("WEBGL_debug_renderer_info");'
     + 'postMessage({h,ua:navigator.userAgent,hc:navigator.hardwareConcurrency,dm:navigator.deviceMemory,gl:c&&c.getParameter(e.UNMASKED_RENDERER_WEBGL),rtt:navigator.connection.rtt})']))); w.onmessage = (e) => res(e.data); });
   return {
-    hit, worker, ua: navigator.userAgent, brands: navigator.userAgentData.brands.map((b) => b.brand),
+    hit, worker, tableMs, logMs, ua: navigator.userAgent, brands: navigator.userAgentData.brands.map((b) => b.brand),
     hc: navigator.hardwareConcurrency, dm: navigator.deviceMemory, gl: gl && gl.getParameter(ext.UNMASKED_RENDERER_WEBGL),
     screen: [screen.width, screen.height, screen.availHeight], outer: [outerWidth, outerHeight],
     langs: navigator.languages, locale: Intl.DateTimeFormat().resolvedOptions().locale, tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
@@ -56,6 +59,10 @@ const PROBE = `(async () => {
     rtt: navigator.connection.rtt,
     native: [Navigator.prototype.__lookupGetter__('deviceMemory'), WebGLRenderingContext.prototype.getParameter, console.log, Function.prototype.toString]
       .map((f) => Function.prototype.toString.call(f)),
+    // A frame's toString on this realm's functions (each realm has its own registry).
+    frame: (() => { const f = document.createElement('iframe'); document.body.append(f); const ts = f.contentWindow.Function.prototype.toString;
+      return [ts.call(Navigator.prototype.__lookupGetter__('deviceMemory')), ts.call(Function.prototype.toString)]; })(),
+    symbols: Object.getOwnPropertySymbols(window).length,
     cyclic: (() => { const f = Function.prototype.toString; try { Object.setPrototypeOf(f, Object.create(f)); return 'no error'; } catch (e) { return e.constructor.name; } finally { Object.setPrototypeOf(f, Function.prototype); } })(),
   };
 })()`;
@@ -104,4 +111,8 @@ test.skipIf(!chrome)('a client with Runtime on sees the fingerprint, in the page
   expect(r.native).toEqual(['function get deviceMemory() { [native code] }', 'function getParameter() { [native code] }',
     'function log() { [native code] }', 'function toString() { [native code] }']);
   expect(r.cyclic).toBe('TypeError');
+  expect(r.frame).toEqual(['function get deviceMemory() { [native code] }', 'function toString() { [native code] }']);
+  expect(r.symbols).toBe(0);
+  // console.table goes out as a log: a table of a large object costs no more than its log.
+  expect(r.tableMs).toBeLessThan(10 * Math.max(r.logMs, 0.1));
 }, 30_000);
