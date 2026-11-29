@@ -389,9 +389,13 @@ func runMetadKVCopy(args []string) error {
 	}
 	if !*verifyOnly {
 		st, err := metad.CopyFromPg(context.Background(), *from, dst, metad.CopyOptions{Apply: *apply, Quiet: *quiet})
-		fmt.Printf("source: mode %s, stamp %d, %d volumes %v; %d kv rows, %d kvd rows folded into %d keys (%d kvd only), %d heads, %d backend keys skipped\n",
-			st.Mode, st.SrcStamp, st.Volumes, st.Prefixes, st.KVRows, st.KVDRows, st.DeltaKeys, st.DeltaOnly, st.Heads, st.Skipped)
-		fmt.Printf("target: version %d (advance to %d: fdbcli --exec 'advanceversion %d')\n", st.DstVersion, st.AdvanceTo(), st.AdvanceTo())
+		// a refusal before the source was read (a metad connected) has no
+		// stamp: an advance printed from it would be below the source
+		if st.Mode != "" {
+			fmt.Printf("source: mode %s, stamp %d, %d volumes %v; %d kv rows, %d kvd rows folded into %d keys (%d kvd only), %d heads, %d backend keys skipped\n",
+				st.Mode, st.SrcStamp, st.Volumes, st.Prefixes, st.KVRows, st.KVDRows, st.DeltaKeys, st.DeltaOnly, st.Heads, st.Skipped)
+			fmt.Printf("target: version %d (advance to %d: fdbcli --exec 'advanceversion %d')\n", st.DstVersion, st.AdvanceTo(), st.AdvanceTo())
+		}
 		if err != nil {
 			return err
 		}
