@@ -23,10 +23,11 @@ package client2
 // no clock is compared with metad's). A lock is LOST when
 //   - an operation needs it after that bound passed with no renewal
 //     confirming it since (it may have expired at metad), or
-//   - a renew answered by metad does not list it (RespL.LockRep): metad no
-//     longer has it although it could have expired (an entry missing before
-//     its bound can only have been released by this mount's own range
-//     unlocks, and is forgotten instead).
+//   - a renew answered by metad reports that the lock lease it rode on is
+//     gone (RespL.LockRep, LockGen): every entry of a client epoch rides on
+//     one lock lease (metad locks.go), whose generation changes only after
+//     it lapsed, so a lock granted under another generation than the one
+//     a renew extended is gone at metad.
 // A metad that does not report its renewals (it predates LockReport) is
 // taken to have renewed every lock of an answered renew, as before; only
 // the first rule then finds a loss.
@@ -62,9 +63,10 @@ type lockTable struct {
 	// once one is lost)
 	byH map[*handle]map[lockKey]bool
 	// stray: lost locks forgotten at their close while their unlock
-	// failed; metad may still renew an entry of one (a renew in flight
-	// when it was judged lost), so one a renew reports is unlocked
-	stray map[lockKey]bool
+	// failed, with their lease generation; metad may still have an entry
+	// of one (judged lost by its bound while a renew was in flight), so
+	// one a renew reports live is unlocked
+	stray map[lockKey]int64
 	// strayMu orders the unlock of a lost or stray lock before a new lock
 	// of the same key is sent (it never holds mu while waiting on metad)
 	strayMu sync.Mutex
@@ -78,6 +80,7 @@ type lockKey struct {
 
 type heldLock struct {
 	seq   uint64    // lockTable.seq when last granted
+	gen   int64     // the lock lease generation it rides on (0: not named)
 	until time.Time // metad's expiry of it is no earlier than this
 	lost  bool
 	hs    map[*handle]bool // the handles it was taken through
@@ -112,9 +115,9 @@ func (c *Client) lockLease() time.Duration {
 	return leaseTTL
 }
 
-// noteGrant: k was granted through h (nil: not through a handle), held at
-// metad until no earlier than until.
-func (c *Client) noteGrant(k lockKey, until time.Time, h *handle) {
+// noteGrant: k was granted through h (nil: not through a handle), riding
+// on lock lease generation gen, held at metad until no earlier than until.
+func (c *Client) noteGrant(k lockKey, gen int64, until time.Time, h *handle) {
 	t := &c.locks
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -128,6 +131,10 @@ func (c *Client) noteGrant(k lockKey, until time.Time, h *handle) {
 		t.held[k] = e
 	}
 	e.seq = t.seq
+	if gen != e.gen {
+		e.until = time.Time{} // another lease: the old bound is not its
+	}
+	e.gen = gen
 	if until.After(e.until) {
 		e.until = until
 	}
@@ -245,51 +252,70 @@ func (c *Client) lockSeq() uint64 {
 }
 
 // locksRenewed applies an answered renew, sent at t0 when the table's seq
-// was seq0, to the locks granted before it: a listed lock is held until
-// t0 + the lease; an unlisted one is lost, or (before its bound: it cannot
-// have expired) was released by this mount's own range unlocks. Lost and
-// stray locks metad still renews are unlocked.
+// was seq0, to the locks granted before it. metad reports the generation
+// of the lock lease it extended (RespL.LockGen): every entry of this epoch
+// rides on that one lease, so a lock granted under it is held until t0 +
+// the lease, and one granted under another generation is lost (its lease
+// lapsed; a generation changes only then). With LockNone the epoch holds
+// no entry at all: locks of the live generation were released by this
+// mount's own range unlocks and are forgotten. Lost and stray locks metad
+// may still hold (judged lost by their bound while a renew was in flight)
+// are unlocked.
 func (c *Client) locksRenewed(seq0 uint64, t0 time.Time, r *wire2.RespL) {
 	if r.LockTTL > 0 {
 		c.lockTTL.Store(r.LockTTL)
 	}
 	until := t0.Add(c.lockLease())
 	recv := time.Now()
-	var listed map[lockKey]bool
-	if r.LockRep {
-		listed = make(map[lockKey]bool, len(r.Locks))
-		for _, l := range r.Locks {
-			listed[lockKey{l.Ino, l.Owner, lockSpace(l.Kind)}] = true
-		}
-	}
+	live := r.LockRep && !r.LockNone && r.LockGen != 0 // entries of LockGen still exist
 	t := &c.locks
 	var strays []lockKey
 	t.mu.Lock()
+	extend := func(e *heldLock) {
+		if until.After(e.until) {
+			e.until = until
+		}
+	}
 	for k, e := range t.held {
 		if e.seq > seq0 {
 			continue // granted after the renew was sent
 		}
 		switch {
 		case !r.LockRep: // a metad that does not report: taken as renewed
-			if !e.lost && until.After(e.until) {
-				e.until = until
-			}
-		case listed[k]:
-			if e.lost {
-				strays = append(strays, k)
-			} else if until.After(e.until) {
-				e.until = until
+			if !e.lost {
+				extend(e)
 			}
 		case e.lost:
+			if live && (e.gen == r.LockGen || e.gen == 0) {
+				strays = append(strays, k)
+			}
+		case e.gen != 0 && e.gen == r.LockGen:
+			if r.LockNone {
+				t.forgetLockLocked(k) // released by our own range unlocks
+			} else {
+				extend(e)
+			}
+		case e.gen != 0:
+			c.markLostLocked(k, e, "its lock lease lapsed at metad (this mount could not renew it in time)")
+		// granted by a metad that did not name a generation (an upgrade
+		// in progress): a live lease has adopted it; without one, it is
+		// gone, released by our own unlocks if it cannot have expired yet
+		case live:
+			extend(e)
 		case recv.Before(e.until):
-			t.forgetLockLocked(k) // released by our own range unlocks
+			t.forgetLockLocked(k)
 		default:
 			c.markLostLocked(k, e, "metad no longer has it (it expired while this mount could not renew it)")
 		}
 	}
-	for k := range listed {
-		if t.stray[k] {
-			strays = append(strays, k)
+	if r.LockRep {
+		for k, gen := range t.stray {
+			switch {
+			case live && gen == r.LockGen:
+				strays = append(strays, k)
+			case gen != 0 && gen != r.LockGen:
+				delete(t.stray, k) // its lease lapsed: nothing left to unlock
+			}
 		}
 	}
 	t.mu.Unlock()
@@ -315,7 +341,8 @@ func (c *Client) unlockStrays(ks []lockKey) {
 	for _, k := range ks {
 		t.mu.Lock()
 		e := t.held[k]
-		want := t.stray[k] || (e != nil && e.lost)
+		_, s := t.stray[k]
+		want := s || (e != nil && e.lost)
 		t.mu.Unlock()
 		if !want {
 			continue // a new lock of the key took over its entry
@@ -336,12 +363,16 @@ func (c *Client) dropLost(k lockKey) {
 	defer t.strayMu.Unlock()
 	errno := c.unlockRetry(wire2.ReqL{Req: wire2.Req{Op: wire2.OUnlock, Ino: k.ino}, LockKind: spaceKind(k.space), LockOwner: k.owner})
 	t.mu.Lock()
+	var gen int64
+	if e := t.held[k]; e != nil {
+		gen = e.gen
+	}
 	t.forgetLockLocked(k)
 	if errno != 0 && errno != syscall.ENOENT {
 		if t.stray == nil {
-			t.stray = map[lockKey]bool{}
+			t.stray = map[lockKey]int64{}
 		}
-		t.stray[k] = true
+		t.stray[k] = gen
 	}
 	t.mu.Unlock()
 }
@@ -351,7 +382,7 @@ func (c *Client) dropLost(k lockKey) {
 func (c *Client) claimStray(k lockKey) {
 	t := &c.locks
 	t.mu.Lock()
-	s := t.stray[k]
+	_, s := t.stray[k]
 	t.mu.Unlock()
 	if !s {
 		return
@@ -456,7 +487,7 @@ func (c *Client) setlkH(ctx context.Context, h *handle, ino, owner uint64, lk *f
 			default:
 				until = sent.Add(c.lockLease())
 			}
-			c.noteGrant(k, until, h)
+			c.noteGrant(k, r.LockGen, until, h)
 			c.lockBarrier(ino)
 			return 0
 		}

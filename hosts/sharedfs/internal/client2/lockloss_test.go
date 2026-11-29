@@ -1,6 +1,7 @@
 package client2
 
 import (
+	"math"
 	"syscall"
 	"testing"
 	"time"
@@ -222,10 +223,10 @@ func TestLockPartitionLongerThanLeaseLosesLocks(t *testing.T) {
 	closeH(h3)
 }
 
-// A renew report that does not list a lock judged before its bound (it
-// cannot have expired) means this mount's own range unlocks released it:
-// forgotten, not lost. A renew from a metad that does not report extends
-// every lock granted before it.
+// A lock this mount released by range unlocks stays noted (the table does
+// not track ranges): renews under its live lease keep it, never lost, and
+// once the epoch holds no entry at all (LockNone) it is forgotten. A renew
+// from a metad that does not report extends every lock granted before it.
 func TestLockRenewReportRangeUnlockAndOldMetad(t *testing.T) {
 	e := newLockHost(t)
 	a, _ := e.host("hostA", false)
@@ -234,16 +235,30 @@ func TestLockRenewReportRangeUnlockAndOldMetad(t *testing.T) {
 	if errno := a.setlk(bg, ino, 12, posixW(0, 9), 0, false); errno != 0 {
 		t.Fatal(errno)
 	}
+	if errno := a.setlk(bg, ino, 13, posixW(20, 29), 0, false); errno != 0 {
+		t.Fatal(errno)
+	}
 	for _, u := range []*fuse.FileLock{posixU(0, 4), posixU(5, 9)} {
 		if errno := a.setlk(bg, ino, 12, u, 0, false); errno != 0 {
 			t.Fatal(errno)
 		}
 	}
-	if held, _ := a.lockState(k); !held {
-		t.Fatal("a partial unlock dropped the noted lock")
+	// past a lease: renews kept it (owner 13's entry keeps the epoch's
+	// lease in use)
+	time.Sleep(e.ttl + 2*time.Second)
+	if held, lost := a.lockState(k); !held || lost {
+		t.Fatalf("range-unlocked lock after a lease: held %v lost %v, want held", held, lost)
 	}
-	// (a's renewer runs while it holds a lease or a lock: hold another)
-	if errno := a.setlk(bg, ino, 13, posixW(20, 29), 0, false); errno != 0 {
+	if errno := a.setlk(bg, ino, 12, posixW(0, 9), 0, false); errno != 0 {
+		t.Fatalf("re-lock of the range-unlocked owner: %v", errno)
+	}
+	if errno := a.setlk(bg, ino, 12, posixU(0, 4), 0, false); errno != 0 {
+		t.Fatal(errno)
+	}
+	if errno := a.setlk(bg, ino, 12, posixU(5, 9), 0, false); errno != 0 {
+		t.Fatal(errno)
+	}
+	if errno := a.setlk(bg, ino, 13, posixU(0, math.MaxUint64), 0, false); errno != 0 {
 		t.Fatal(errno)
 	}
 	deadline := time.Now().Add(e.ttl)
@@ -255,9 +270,12 @@ func TestLockRenewReportRangeUnlockAndOldMetad(t *testing.T) {
 			t.Fatal("range-unlocked lock marked lost")
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("range-unlocked lock never forgotten by a renew report")
+			t.Fatal("range-unlocked lock never forgotten once the epoch held none")
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+	if errno := a.setlk(bg, ino, 13, posixW(20, 29), 0, false); errno != 0 {
+		t.Fatal(errno)
 	}
 
 	// old metad: an answered renew with no report renews what was granted

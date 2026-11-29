@@ -7,68 +7,73 @@ import (
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
-// A renew asked for its lock report (ReqL.LockReport) lists every lock
-// entry it extended, one per (inode, lock space, owner); an entry that
-// expired before it is not listed. A renew that does not ask (a client that
-// predates the report) gets the answer it always got.
-func TestRenewReportsRenewedLocks(t *testing.T) {
+// A renew asked for its lock report (ReqL.LockReport) names the lock lease
+// it extended (LockGen, the one every grant of the epoch rode on), or 0
+// once that lease lapsed; LockNone when the epoch holds no entry. A renew
+// that does not ask (a client that predates the report) gets the answer it
+// always got.
+func TestRenewReportsLockLease(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		t.Run(map[bool]string{false: "no-done", true: "done-moves"}[full], func(t *testing.T) { renewReport(t, full) })
+	}
+}
+
+// full: the client's Done moves at every renew (its ids do), so the renew
+// always runs its lock transaction; otherwise one holding no entry skips it.
+func renewReport(t *testing.T, full bool) {
 	e := newEnv(t, func(c *Config) { c.LeaseTTL = time.Second })
 	a := e.dial("lv", "A", false, "")
 	f := a.ok(create(root, "f")).Inode.Ino
 	g := a.ok(create(root, "g")).Inode.Ino
+	var done uint64
 	report := func() *wire2.RespL {
 		t.Helper()
-		r := a.doL(wire2.ReqL{Req: wire2.Req{Op: wire2.ORenew}, LockReport: true})
+		if full {
+			done++
+		}
+		r := a.doL(wire2.ReqL{Req: wire2.Req{Op: wire2.ORenew, Done: done}, LockReport: true})
 		if r.Errno != 0 {
 			t.Fatalf("renew: errno %d %s", r.Errno, r.Detail)
 		}
 		return r
 	}
-	if r := report(); !r.LockRep || len(r.Locks) != 0 || r.LockTTL != int64(time.Second) {
+	if r := report(); !r.LockRep || !r.LockNone || r.LockGen != 0 || r.LockTTL != int64(time.Second) {
 		t.Fatalf("report with no locks: %+v", r)
 	}
 	gr := a.doL(lockReq(f, wire2.LockFlock, "w", 0, 0, 1, false))
-	if gr.Errno != 0 || gr.LockTTL != int64(time.Second) || gr.LockWait < 0 {
+	if gr.Errno != 0 || gr.LockGen == 0 || gr.LockTTL != int64(time.Second) || gr.LockWait < 0 {
 		t.Fatalf("grant: %+v", gr)
 	}
-	for _, q := range []wire2.ReqL{
-		lockReq(f, wire2.LockPosix, "w", 0, 10, 2, false),
-		lockReq(f, wire2.LockPosix, "r", 20, 10, 2, false), // a second entry of the same owner: listed once
-		lockReq(g, wire2.LockOFD, "w", 0, 0, 3, false),
-	} {
-		if r := a.doL(q); r.Errno != 0 {
-			t.Fatalf("lock: errno %d %s", r.Errno, r.Detail)
-		}
+	gen := gr.LockGen
+	if r := a.doL(lockReq(g, wire2.LockOFD, "w", 0, 0, 3, false)); r.Errno != 0 || r.LockGen != gen {
+		t.Fatalf("second grant: %+v, want generation %d", r, gen)
 	}
-	want := map[wire2.LockRef]bool{
-		{Ino: f, Kind: wire2.LockFlock, Owner: 1}: true,
-		{Ino: f, Kind: wire2.LockPosix, Owner: 2}: true,
-		{Ino: g, Kind: wire2.LockOFD, Owner: 3}:   true,
-	}
-	r := report()
-	if !r.LockRep || len(r.Locks) != len(want) {
-		t.Fatalf("report: %+v, want %v", r, want)
-	}
-	for _, l := range r.Locks {
-		if !want[l] {
-			t.Fatalf("report lists %+v, want %v", l, want)
-		}
+	if r := report(); !r.LockRep || r.LockNone || r.LockGen != gen {
+		t.Fatalf("report: %+v, want generation %d", r, gen)
 	}
 	// a renew that does not ask: no report
-	if r := a.renew(); r.Errno != 0 || r.LockRep || r.Locks != nil || r.LockTTL != 0 {
+	if r := a.renew(); r.Errno != 0 || r.LockRep || r.LockGen != 0 || r.LockTTL != 0 {
 		t.Fatalf("renew without LockReport: %+v", r)
 	}
-	// released and expired entries are not listed
+	// every entry released: none held, the live lease still named
+	a.doL(unlockReq(f, wire2.LockFlock, 0, 0, 1))
 	a.doL(unlockReq(g, wire2.LockOFD, 0, 0, 3))
-	if r := report(); len(r.Locks) != 2 {
-		t.Fatalf("report after an unlock: %+v", r.Locks)
+	if r := report(); !r.LockRep || !r.LockNone || r.LockGen != gen {
+		t.Fatalf("report after the unlocks: %+v, want none held under generation %d", r, gen)
 	}
-	time.Sleep(1500 * time.Millisecond) // no renew: every entry expires
-	if r := report(); !r.LockRep || len(r.Locks) != 0 {
-		t.Fatalf("report after the entries expired: %+v", r.Locks)
+	// a lapsed lease: reported gone; the next lock rides on a new one
+	if r := a.doL(lockReq(f, wire2.LockFlock, "w", 0, 0, 1, false)); r.Errno != 0 || r.LockGen != gen {
+		t.Fatalf("lock: %+v", r)
+	}
+	time.Sleep(1500 * time.Millisecond) // no renew: the lease lapses
+	if r := report(); !r.LockRep || r.LockGen != 0 {
+		t.Fatalf("report after the lease lapsed: %+v, want generation 0", r)
 	}
 	b := e.dial("lv", "B", false, "")
 	if r := b.doL(lockReq(f, wire2.LockFlock, "w", 0, 0, 9, false)); r.Errno != 0 {
 		t.Fatalf("another client's lock of the expired flock: errno %d", r.Errno)
+	}
+	if r := a.doL(lockReq(g, wire2.LockFlock, "w", 0, 0, 1, false)); r.Errno != 0 || r.LockGen == 0 || r.LockGen == gen {
+		t.Fatalf("lock after the lapse: %+v, want a new generation", r)
 	}
 }

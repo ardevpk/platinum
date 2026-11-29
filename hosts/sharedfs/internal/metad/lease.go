@@ -769,19 +769,27 @@ func (v *Volume) renew(cid, ep string, done uint64, report bool) (*wire2.RespL, 
 		// Postgres each is a commit under the volume's lock, twice per
 		// renew of every mount)
 		if report && out.Errno == 0 {
-			out.LockRep, out.LockTTL = true, int64(v.ttl()) // no entries: none renewed
+			// no entries: none to renew; the lease they rode on, if live,
+			// says which of the client's were released, not lost
+			if gen, gerr := v.lockLeaseGen(cid, ep); gerr == nil {
+				out.LockRep, out.LockNone, out.LockGen, out.LockTTL = true, true, gen, int64(v.ttl())
+			}
 		}
 		return out, n
 	}
-	var refs []wire2.LockRef
+	var gen int64
+	var none bool
 	_, _, _, lerr := v.srv.kv.UpdateHi(func(tx Tx) (any, error) {
 		now := time.Now().UnixNano()
-		refs = refs[:0] // (a retried transaction lists afresh)
-		var rep *[]wire2.LockRef
-		if report {
-			rep = &refs
+		var noneF RangeFuture
+		if report { // (a snapshot read: no conflict with the client's locks)
+			b, e := prefixRange(v.k.lkbyPrefix(cid, ep))
+			noneF = tx.SnapGetRange(b, e, 1)
 		}
-		v.renewLocksRep(tx, cid, ep, now, now+int64(v.ttl()), rep)
+		_, gen = v.renewLocksGen(tx, cid, ep, now, now+int64(v.ttl()))
+		if report {
+			none = len(mustRange(noneF)) == 0
+		}
 		if moved {
 			tx.Max(v.k.opDone(cid, ep), int64(done))
 		}
@@ -791,7 +799,7 @@ func (v *Volume) renew(cid, ep string, done uint64, report bool) (*wire2.RespL, 
 		v.opDone.Store(sk, done)
 	}
 	if report && lerr == nil && out.Errno == 0 {
-		out.LockRep, out.LockTTL, out.Locks = true, int64(v.ttl()), refs
+		out.LockRep, out.LockNone, out.LockGen, out.LockTTL = true, none, gen, int64(v.ttl())
 	}
 	return out, n
 }

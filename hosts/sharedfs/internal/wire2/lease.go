@@ -13,7 +13,7 @@ package wire2
 
 const (
 	OLease   = "lease"   // Ino (dir) → RespL{Gen, Expires}; EBUSY if held / cooling / covered
-	ORenew   = "renew"   // → RespL{Leases}: every lease of (ClientID, Epoch), renewed or lost; its lock entries extended too (with LockReport: listed, RespL.LockRep)
+	ORenew   = "renew"   // → RespL{Leases}: every lease of (ClientID, Epoch), renewed or lost; its lock lease extended too (with LockReport: reported, RespL.LockRep)
 	OUnlease = "unlease" // Ino, Gen → release (ok either way)
 	OBatch   = "batch"   // Lease (dir), Gen, Ops → one txn, all-or-nothing; RespL{Results, Expires}
 	OPing    = "ping"    // → empty RespL without a transaction (liveness probe)
@@ -68,9 +68,9 @@ type ReqL struct {
 	LockWait   bool   `json:"lkw,omitempty"`
 	LockWaitMs int64  `json:"lkms,omitempty"` // blocking wait cap (default 30 s)
 	LockTest   bool   `json:"lkx,omitempty"`  // F_GETLK: report a conflicting lock, take nothing
-	// LockReport (ORenew): list the lock entries the renew extended
-	// (RespL.LockRep, Locks, LockTTL). A metad that predates it ignores
-	// the field and answers without them.
+	// LockReport (ORenew): report the lock lease the renew extended
+	// (RespL.LockRep, LockGen, LockNone, LockTTL). A metad that predates
+	// it ignores the field and answers without them.
 	LockReport bool `json:"lkrep,omitempty"`
 }
 
@@ -119,21 +119,17 @@ type RespL struct {
 	// comparing clocks with metad.
 	LockTTL  int64 `json:"lkttl,omitempty"`
 	LockWait int64 `json:"lkwt,omitempty"`
-	// LockRep (ORenew with ReqL.LockReport): Locks lists every lock entry
-	// of the client epoch the renew extended, one per (Ino, lock space,
-	// Owner); an entry the client holds that is not listed was not renewed
-	// (it expired, or was released). Absent: no report (a metad that
-	// predates it, or its lock renewal failed).
-	LockRep bool      `json:"lkr,omitempty"`
-	Locks   []LockRef `json:"lks,omitempty"`
-}
-
-// LockRef names a lock entry's owner on one inode. Kind is the entry's
-// kind: LockFlock, or LockPosix / LockOFD (one lock space).
-type LockRef struct {
-	Ino   uint64 `json:"i"`
-	Kind  string `json:"k"`
-	Owner uint64 `json:"o"`
+	// LockGen: the generation of the client epoch's lock lease, which every
+	// lock entry it holds rides on (metad locks.go). On an OLock grant: the
+	// one the new entry rides on. On ORenew with LockRep: the one the renew
+	// extended, 0 if none is live; an entry granted under another
+	// generation is gone (its lease lapsed). LockNone (with LockRep): the
+	// epoch holds no lock entry at all (its entries of a live LockGen were
+	// all released by its own unlocks). LockRep absent: no report (a metad
+	// that predates it, or its lock renewal failed).
+	LockGen  int64 `json:"lkg,omitempty"`
+	LockRep  bool  `json:"lkr,omitempty"`
+	LockNone bool  `json:"lkn,omitempty"`
 }
 
 type Recall struct {
