@@ -563,7 +563,7 @@ func TestOverwriteEventAndStreamOrder(t *testing.T) {
 }
 
 func TestIdempotentRetryAfterUnknownCommit(t *testing.T) {
-	if os.Getenv("SFS_FDB") != "" {
+	if os.Getenv("SFS_FDB") != "" || os.Getenv("SFS_PG") != "" {
 		t.Skip("uses memKV fault injection")
 	}
 	e := newEnv(t, nil)

@@ -203,6 +203,9 @@ func TestSharedGroupFewerTransactions(t *testing.T) {
 // ESTALE still answers with the current inode, and an inode that two
 // writers meet on goes to its hot-file queue.
 func TestCasSoloPublishInGroup(t *testing.T) {
+	if os.Getenv("SFS_PG") != "" {
+		t.Skip("no shared groups on Postgres: it groups every update itself")
+	}
 	e := newEnv(t, nil)
 	a := e.dial("v", "A", false, "")
 	in := a.ok(create(root, "own")).Inode

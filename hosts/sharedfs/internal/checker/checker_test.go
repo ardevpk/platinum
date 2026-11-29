@@ -1,8 +1,11 @@
 package checker
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -14,7 +17,17 @@ import (
 func startMetad(t *testing.T) (string, string) {
 	cfg := metad.DefaultConfig()
 	cfg.Prefix, cfg.Chunks, cfg.Fsync = "chk", t.TempDir(), false
-	s, err := metad.New(cfg, metad.NewMemKV())
+	var kv metad.KV = metad.NewMemKV()
+	if dsn := os.Getenv("SFS_PG"); dsn != "" { // the same history on real PostgreSQL
+		pg, err := metad.OpenKV("pg", dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b [6]byte
+		rand.Read(b[:])
+		kv, cfg.Prefix = pg, "chk-"+hex.EncodeToString(b[:])
+	}
+	s, err := metad.New(cfg, kv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,6 +119,9 @@ func TestCleanRunHasNoAnomalies(t *testing.T) {
 // The same workload with every shared mutation held for company, so most
 // of them commit in group transactions of several ops (sgroup.go).
 func TestCleanRunSharedGroups(t *testing.T) {
+	if os.Getenv("SFS_PG") != "" {
+		t.Skip("no shared groups on Postgres: it groups every update itself")
+	}
 	metad.SetTestSharedWindow(3 * time.Millisecond)
 	defer metad.SetTestSharedWindow(0)
 	g0, o0 := metad.SharedGroupStats()

@@ -101,6 +101,10 @@
   ],
   "not_measured": [
     {
+      "what": "volume.shared.concurrent_files_tree_hash on a fleet that serves shared volumes",
+      "why": "the PR bench lane's hosts serve no shared volumes yet and no rig with shared-volume hosts is up; the lab run (1.45 M files read back by another box) and the history checker cover the grouped path until then"
+    },
+    {
       "what": "the PR bench lane and pre-prod gate on this path",
       "why": "the lane's hosts serve no shared volumes, so its giga checks do not reach shared-mode metad; the lab run above is the measurement"
     },
