@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
 import http from 'node:http';
-import { BROWSER_SUPERVISOR } from './image';
+import { BROWSER_SUPERVISOR, guestFiles } from './image';
 import { PROXY_FORWARDER_JS } from './proxyGuest';
 import { checkProxy, forwarderConfig, launchEnv, launchFlags, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
 import { launchGeo, parseLookup } from './geo';
@@ -94,9 +94,8 @@ test('the geo follows the exit: the lookup zone within the country, else the cou
 test('the supervisor starts the forwarder as nobody and Chromium with the launch settings', () => {
   expect(BROWSER_SUPERVISOR).toContain('setpriv --reuid=nobody --regid=nogroup --clear-groups -- node $R/fwd.js serve $L/upstream.json');
   expect(BROWSER_SUPERVISOR).toContain('env $e HOME=/var/lib/platinum-browser setpriv --reuid=kernel');
-  expect(BROWSER_SUPERVISOR).toMatch(/--use-mock-keychain .*\$\{PT_BROWSER_SCREEN:\+"--screen-info=\$PT_BROWSER_SCREEN"\} \$x &/);
-  const m = BROWSER_SUPERVISOR.match(/echo ([A-Za-z0-9+/=]+) \| base64 -d >\$R\/fwd\.js/);
-  expect(m && Buffer.from(m[1], 'base64').toString()).toBe(PROXY_FORWARDER_JS);
+  expect(BROWSER_SUPERVISOR).toMatch(/\$\(cat \$R\/chromium\.flags\) .*\$\{PT_BROWSER_SCREEN:\+"--screen-info=\$PT_BROWSER_SCREEN"\} \$x &/);
+  expect(guestFiles(BROWSER_SUPERVISOR)['fwd.js']).toBeTruthy();
 });
 
 // ── the forwarder, for real ─────────────────────────────────────────────────

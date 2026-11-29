@@ -13,7 +13,7 @@ import net from 'node:net';
 import {
   BROWSER_PORT, BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, BROWSER_TEMPLATE_PREFIXES, CHROMIUM_FLAGS,
   HEADFUL_FLAGS, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE, HEADFUL_TEMPLATE_BUILD, HEADFUL_TEMPLATE_PREFIXES,
-  cdpProbeCmd, cdpProbeOk, kindOfTemplate,
+  cdpProbeCmd, cdpProbeOk, guestFiles, kindOfTemplate,
 } from './image';
 
 const dir = mkdtempSync(join(tmpdir(), 'browser-ep-'));
@@ -41,17 +41,14 @@ test('the supervisor reaches the guest unchanged through the build heredoc and s
 
 test('the guest starts Chromium as the unprivileged user and nothing of the image entrypoint', () => {
   expect(BROWSER_TEMPLATE_BUILD.image).toContain('@sha256:');
-  expect(BROWSER_SUPERVISOR).toContain('setpriv --reuid=kernel --regid=kernel --init-groups -- /usr/bin/chromium --headless=new --remote-debugging-port=9222');
+  expect(BROWSER_SUPERVISOR).toContain('setpriv --reuid=kernel --regid=kernel --init-groups -- /usr/bin/chromium $(cat $R/chromium.flags) ');
+  expect(guestFiles(BROWSER_SUPERVISOR)['chromium.flags']).toStartWith('--headless=new --remote-debugging-port=9222 ');
   expect(BROWSER_SUPERVISOR).not.toContain('--remote-allow-origins');
   expect(BROWSER_SUPERVISOR).not.toMatch(/\/wrapper|supervisord|kernel-images-api|Xvfb|chromedriver|pulseaudio/);
 });
 
 /** The watch script as the supervisor writes it into the guest. */
-const watchSh = () => {
-  const m = BROWSER_SUPERVISOR.match(/echo ([A-Za-z0-9+/=]+) \| base64 -d >\$R\/watch\.sh/);
-  if (!m) throw new Error('no watch in the supervisor');
-  return Buffer.from(m[1], 'base64').toString();
-};
+const watchSh = () => guestFiles(BROWSER_SUPERVISOR)['watch.sh'];
 
 test('the supervisor runs the watch with bash beside each Chromium, and the log cap too', () => {
   expect(BROWSER_SUPERVISOR).toContain('bash $R/watch.sh $c &');
@@ -143,11 +140,7 @@ test('the readiness probe is a CDP WebSocket through the port clients use, and p
 // ── the CDP proxy, run for real against a stand-in Chromium ─────────────────
 
 /** The proxy program as the supervisor writes it into the guest. */
-const guestJs = (name: string) => {
-  const m = BROWSER_SUPERVISOR.match(new RegExp(`echo ([A-Za-z0-9+/=]+) \\| base64 -d >\\$R/${name.replace('.', '\\.')}\n`));
-  if (!m) throw new Error(`no ${name} in the supervisor`);
-  return Buffer.from(m[1], 'base64').toString();
-};
+const guestJs = (name: string) => guestFiles(BROWSER_SUPERVISOR)[name];
 const proxyJs = () => guestJs('cdp-proxy.js');
 
 // The stand-in listens where Chromium does (9222) and records each request head it gets.
@@ -177,8 +170,8 @@ const ws = { Upgrade: 'websocket', Connection: 'Upgrade', 'Sec-WebSocket-Key': '
 test('the proxy joins any path to Chromium\'s browser target and refuses a page in the guest', async () => {
   const js = proxyJs();
   // Its own ports are the image's, unless the env (a test, a local run) says otherwise.
-  expect(js).toContain(`const PORT = Number(process.env.PT_PROXY_PORT || ${BROWSER_PORT});`);
-  expect(js).toContain('const CHROMIUM_PORT = Number(process.env.PT_CHROMIUM_PORT || 9222);');
+  expect(js).toContain(`Number(process.env.PT_PROXY_PORT||${BROWSER_PORT})`);
+  expect(js).toContain('Number(process.env.PT_CHROMIUM_PORT||9222)');
   writeFileSync(join(dir, 'cdp-proxy.js'), js);
   writeFileSync(join(dir, 'stealth.cjs'), guestJs('stealth.cjs'));
   // What Chromium answers: its version (naming the browser target) over HTTP, and the upgrade.
@@ -233,7 +226,7 @@ test('the headful supervisor reaches the guest unchanged and starts its display 
   const asBrowser = 'HOME=/var/lib/platinum-browser setpriv --reuid=kernel --regid=kernel --init-groups --';
   const xvfb = HEADFUL_SUPERVISOR.indexOf(`${asBrowser} Xvfb :1 -screen 0 1920x1080x24 -dpi 96 -ac -nolisten tcp`);
   const wm = HEADFUL_SUPERVISOR.indexOf(`DISPLAY=:1 ${asBrowser} openbox --sm-disable`);
-  const chromium = HEADFUL_SUPERVISOR.indexOf(`DISPLAY=:1 TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${asBrowser} /usr/bin/chromium --remote-debugging-port=9222`);
+  const chromium = HEADFUL_SUPERVISOR.indexOf(`DISPLAY=:1 TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${asBrowser} /usr/bin/chromium $(cat $R/chromium.flags)`);
   expect(xvfb).toBeGreaterThan(0);
   expect(wm).toBeGreaterThan(xvfb);
   expect(chromium).toBeGreaterThan(wm);

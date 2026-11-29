@@ -7,6 +7,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { brotliCompressSync, brotliDecompressSync, constants as zlibConstants } from 'node:zlib';
 import { PROXY_FORWARDER_JS } from './proxyGuest';
 import { WBA_SIGNER_SCRIPT } from './webBotAuthGuest';
 
@@ -259,6 +260,38 @@ done) &
 done) &
 `;
 
+/** The guest files go into the template's entrypoint, which templates.ts caps at 16384
+ *  characters: as JavaScript without comments or whitespace (the same code), all in one JSON
+ *  object, brotli-compressed and base64, which the image's node unpacks into the run directory. */
+// `minify` is a Transpiler option bun-types does not list yet.
+type TranspilerOpts = ConstructorParameters<typeof Bun.Transpiler>[0];
+const minifier = new Bun.Transpiler({ loader: 'js', minify: { whitespace: true, syntax: true, identifiers: false } } as TranspilerOpts);
+/** The same with local names shortened too, for the programs node runs (never the page script,
+ *  whose function names a page can read). */
+const shrinker = new Bun.Transpiler({ loader: 'js', minify: { whitespace: true, syntax: true, identifiers: true } } as TranspilerOpts);
+/** Every guest file the supervisor writes into the run directory, in one packed JSON object
+ *  that the image's node unpacks: one stream compresses across the files. */
+const guestBundle = (flags: readonly string[]) => brotliCompressSync(JSON.stringify({
+  'chromium.flags': flags.join(' '),
+  'cdp-proxy.js': shrinker.transformSync(CDP_PROXY_JS),
+  'stealth.cjs': minifier.transformSync(STEALTH_JS),
+  'fwd.js': shrinker.transformSync(PROXY_FORWARDER_JS),
+  'watch.sh': WATCH_SH,
+  'wba-signer.js': shrinker.transformSync(WBA_SIGNER_SCRIPT),
+}), { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11, [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT } }).toString('base64');
+/** The files a supervisor writes into the run directory, by name, as the guest unpacks them. */
+export function guestFiles(supervisor: string): Record<string, string> {
+  const m = /^echo ([A-Za-z0-9+/=]+) \| base64 -d \| node -e /m.exec(supervisor);
+  if (!m) throw new Error('no guest files in the supervisor');
+  return JSON.parse(brotliDecompressSync(Buffer.from(m[1], 'base64')).toString('utf8'));
+}
+// The minifier gives a module that names __dirname or __filename an empty one of its own.
+for (const src of [CDP_PROXY_JS, STEALTH_JS, PROXY_FORWARDER_JS, WBA_SIGNER_SCRIPT]) {
+  if (/__dirname|__filename/.test(src)) throw new Error('a guest program names __dirname or __filename, which the minifier empties');
+}
+// Chromium's switches go in as a file read back unquoted: none holds a space or a glob character.
+for (const f of [...CHROMIUM_FLAGS, ...HEADFUL_FLAGS]) if (/[\s*?[\]'"$`\\]/.test(f)) throw new Error(`switch not safe unquoted: ${f}`);
+
 /**
  * What the template runs instead of the image's entrypoint (which starts a display server,
  * dbus, an audio server, a WebDriver server and an HTTP API that runs commands as root, none of
@@ -309,11 +342,7 @@ rm -rf $R; [ -L ${PROFILE_DIR} ] && rm -f ${PROFILE_DIR}
 mkdir -p ${PROFILE_DIR} $R $L ${WBA_DIR} || exit 1
 chmod 711 $L
 chmod 700 ${WBA_DIR}
-echo ${Buffer.from(CDP_PROXY_JS).toString('base64')} | base64 -d >$R/cdp-proxy.js
-echo ${Buffer.from(STEALTH_JS).toString('base64')} | base64 -d >$R/stealth.cjs
-echo ${Buffer.from(PROXY_FORWARDER_JS).toString('base64')} | base64 -d >$R/fwd.js
-echo ${Buffer.from(WATCH_SH).toString('base64')} | base64 -d >$R/watch.sh
-echo ${Buffer.from(WBA_SIGNER_SCRIPT).toString('base64')} | base64 -d >$R/wba-signer.js
+echo ${guestBundle(flags)} | base64 -d | node -e "const fs=require('fs'),f=JSON.parse(require('zlib').brotliDecompressSync(fs.readFileSync(0)));for(const k in f)fs.writeFileSync(process.argv[1]+'/'+k,f[k])" $R || exit 1
 mkfifo $R/tick
 chown -h kernel:kernel ${HOME_DIR} ${PROFILE_DIR} || exit 1
 bash $R/watch.sh logs &
@@ -341,7 +370,7 @@ while :; do
   fi
   x=; [ -f $L/flags ] && x=$(cat $L/flags)
   e=; [ -f $L/env ] && e=$(cat $L/env)
-${display ? `${WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium ${flags.join(' ')} ${fingerprintFlags} $x &
+${display ? `${WAIT_FOR_DISPLAY}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/chromium.flags) ${fingerprintFlags} $x &
   c=$!
   bash $R/watch.sh $c &
   w=$!

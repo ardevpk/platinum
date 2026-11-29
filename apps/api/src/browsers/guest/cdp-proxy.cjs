@@ -60,7 +60,9 @@ let fp = null;
 try { if (process.env.PT_BROWSER_FP) fp = JSON.parse(Buffer.from(process.env.PT_BROWSER_FP, 'base64').toString('utf8')); }
 catch (e) { log('PT_BROWSER_FP is not base64 JSON; running without a fingerprint:', e.message); }
 
-const { ptStealth } = require(path.join(__dirname, 'stealth.cjs'));
+// Beside this file, found from the path node was given (the guest ships this file minified, and
+// a minified module has no directory name of its own).
+const { ptStealth } = require(path.join(path.dirname(process.argv[1]), 'stealth.cjs'));
 
 /** The init script for one kind of global: the fingerprint's values only, as JSON. */
 const scriptFor = (f, inWorker) => `(${ptStealth.toString()})(${JSON.stringify({
