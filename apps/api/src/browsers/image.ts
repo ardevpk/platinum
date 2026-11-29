@@ -5,6 +5,8 @@
 // to this file only.
 
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 /** Tags are commit SHAs and can move, so the pin is the digest (the index of tag af957dc; amd64 only). */
 const BROWSER_IMAGE = 'docker.io/onkernel/chromium-headless@sha256:3d8e0ae1995b049656f62663b1517a48347781f8f1069c19aa399236faff2443';
@@ -28,20 +30,26 @@ const RUN_DIR = '/run/pt-browser';
 const APP_LOG = '/var/log/pt-app.log';
 
 /**
- * The image's headless defaults (its wrapper's flag list at the pinned commit), less nothing:
- * they carry its stealth settings (no AutomationControlled, hover and pointer types of a
- * desktop) and leave out the GPU. Ours on top: the profile, the DevTools port, a desktop
- * window, and media that may autoplay with sound (as before).
+ * The image's headless defaults (its wrapper's flag list at the pinned commit), less three that
+ * no desktop Chrome looks like: --disable-notifications (it removes window.Notification itself),
+ * and --disable-software-rasterizer without --enable-unsafe-swiftshader (together: no WebGL at
+ * all; with SwiftShader allowed, WebGL renders on the CPU, and only on pages that ask for it).
+ * They carry its stealth settings (no AutomationControlled, hover and pointer types of a
+ * desktop) and leave out the GPU. Ours on top: the profile, the DevTools port, media that may
+ * autoplay with sound (as before), and fake capture devices, so enumerateDevices lists the
+ * microphone, camera and speaker any desktop has (unlabelled until a page is granted them, which
+ * a headless browser never is). The window, screen, languages and UA come from the fingerprint
+ * (FINGERPRINT_FLAGS).
  *
  * --no-sandbox stays: the browser runs as the image's unprivileged user, and Chromium's own
  * sandbox needs unprivileged user namespaces, which this change has not proven in our guest
  * (browsers.fence records whether the guest allows them).
  */
-const CHROMIUM_FLAGS = [
+export const CHROMIUM_FLAGS = [
   '--headless=new', `--remote-debugging-port=${CHROMIUM_CDP_PORT}`, `--user-data-dir=${PROFILE_DIR}`,
-  '--window-size=1920,1080', '--autoplay-policy=no-user-gesture-required',
+  '--autoplay-policy=no-user-gesture-required', '--use-fake-device-for-media-stream', '--enable-unsafe-swiftshader',
   '--disable-background-networking', '--disable-component-update',
-  '--accept-lang=en-US,en', '--allow-pre-commit-input',
+  '--allow-pre-commit-input',
   '--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4',
   '--crash-dumps-dir=/tmp/chromium-dumps', '--disable-back-forward-cache', '--disable-background-timer-throttling',
   '--disable-backgrounding-occluded-windows', '--disable-blink-features=AutomationControlled', '--disable-breakpad',
@@ -52,9 +60,9 @@ const CHROMIUM_FLAGS = [
     + 'DialMediaRouteProvider,ExtensionManifestV2Disabled,GlobalMediaControls,HttpsUpgrades,ImprovedCookieControls,'
     + 'LazyFrameLoading,LensOverlay,MediaRouter,PaintHolding,ThirdPartyStoragePartitioning,Translate',
   '--disable-field-trial-config', '--disable-gcm-registration', '--disable-gpu', '--disable-gpu-compositing',
-  '--disable-hang-monitor', '--disable-ipc-flooding-protection', '--disable-notifications', '--disable-popup-blocking',
+  '--disable-hang-monitor', '--disable-ipc-flooding-protection', '--disable-popup-blocking',
   '--disable-prompt-on-repost', '--disable-renderer-backgrounding', '--disable-search-engine-choice-screen',
-  '--disable-software-rasterizer', '--enable-features=WebMCPTesting,DevToolsWebMCPSupport',
+  '--enable-features=WebMCPTesting,DevToolsWebMCPSupport',
   '--enable-use-zoom-for-dsf=false', '--export-tagged-pdf', '--force-color-profile=srgb',
   '--hide-crash-restore-bubble', '--hide-scrollbars', '--metrics-recording-only', '--no-default-browser-check',
   '--no-first-run', '--no-sandbox', '--no-service-autorun', '--ozone-platform=headless', '--password-store=basic',
@@ -63,55 +71,23 @@ const CHROMIUM_FLAGS = [
 ];
 
 /**
- * The CDP proxy on BROWSER_PORT, run by node from the image. Chromium's DevTools server stays
- * on 127.0.0.1 and accepts a WebSocket only at /devtools/browser/<id>, with a Host of an IP or
- * localhost; a client's URL is the edge's host with any path. Each upgrade is answered by
- * opening that path on Chromium (its id read from Chromium's own /json/version)
- * and joining the two sockets byte for byte: no frame is parsed, so a message of any size
- * passes. Only the WebSocket headers go on; Origin is dropped, so Chromium needs no
- * --remote-allow-origins and its own port refuses every page in the browser.
- *
- * An upgrade that carries an Origin from inside the guest is refused: that is a page in this
- * very browser (on 127.0.0.1 or the guest's own address) reaching for its controls. Clients
- * without a browser send none, and the edge's connection comes from the host, so the
- * dashboard's live view (which does send one) is let through. Anything that is not an
- * upgrade answers 404, and an upgrade that is not a WebSocket handshake (no `Upgrade: websocket`
- * or no Sec-WebSocket-Key) answers 400: this is the only listener reachable from outside the guest.
+ * The fingerprint's switches, from the sandbox env a create passes (fingerprint.ts
+ * fingerprintEnv), each expanded by the guest's sh inside double quotes, so a value is one
+ * argument and is never evaluated. Without them (a create of an older API), Chromium gets the
+ * defaults it had before fingerprints: a 1920x1080 window and en-US.
  */
-const CDP_PROXY_JS = String.raw`
-const http = require('http'), net = require('net');
-const keep = new Set(['upgrade', 'connection', 'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-extensions', 'sec-websocket-protocol']);
-const local = (s) => s.remoteAddress === s.localAddress || /^(::ffff:)?127\./.test(s.remoteAddress || '') || s.remoteAddress === '::1';
-// The browser target's path, as Chromium names it on /json/version; null while it does not answer.
-const browserPath = () => new Promise((resolve) => {
-  const g = http.get({ host: '127.0.0.1', port: ${CHROMIUM_CDP_PORT}, path: '/json/version', timeout: 5000 }, (r) => {
-    let b = ''; r.setEncoding('utf8'); r.on('data', (d) => { b += d; });
-    r.on('end', () => { try { const m = /^ws:\/\/[^/]+(\/devtools\/browser\/[\w-]+)$/.exec(JSON.parse(b).webSocketDebuggerUrl); resolve(m ? m[1] : null); } catch { resolve(null); } });
-  });
-  g.on('error', () => resolve(null)); g.on('timeout', () => { g.destroy(); resolve(null); });
-});
-const refuse = (s, status) => s.end('HTTP/1.1 ' + status + '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
-const srv = http.createServer((q, r) => { r.writeHead(404, { 'content-length': 0 }).end(); });
-srv.on('upgrade', async (q, c, head) => {
-  c.on('error', () => {});
-  if (!/^websocket$/i.test(q.headers.upgrade || '') || !q.headers['sec-websocket-key']) return refuse(c, '400 Bad Request');
-  if (q.headers.origin && local(c)) return refuse(c, '403 Forbidden');
-  const path = await browserPath();
-  if (!path) return refuse(c, '503 Service Unavailable');
-  let req = 'GET ' + path + ' HTTP/1.1\r\nHost: 127.0.0.1:${CHROMIUM_CDP_PORT}\r\n';
-  for (let i = 0; i < q.rawHeaders.length; i += 2) if (keep.has(q.rawHeaders[i].toLowerCase())) req += q.rawHeaders[i] + ': ' + q.rawHeaders[i + 1] + '\r\n';
-  const u = net.connect(${CHROMIUM_CDP_PORT}, '127.0.0.1');
-  const end = () => { u.destroy(); c.destroy(); };
-  u.on('error', end); u.on('close', end); c.on('close', end);
-  u.on('connect', () => {
-    u.setNoDelay(true); c.setNoDelay(true);
-    u.write(req + '\r\n');
-    if (head && head.length) u.write(head);
-    u.pipe(c); c.pipe(u);
-  });
-});
-srv.listen(${BROWSER_PORT}, '0.0.0.0');
-`;
+export const FINGERPRINT_FLAGS = [
+  '"--window-size=${PT_BROWSER_WINDOW:-1920,1080}"', '"--accept-lang=${PT_BROWSER_ACCEPT_LANG:-en-US,en}"',
+  '${PT_BROWSER_LANG:+"--lang=$PT_BROWSER_LANG"}', '${PT_BROWSER_UA:+"--user-agent=$PT_BROWSER_UA"}',
+  '${PT_BROWSER_SCREEN:+"--screen-info=$PT_BROWSER_SCREEN"}',
+].join(' ');
+
+/** The guest-side programs (guest/, each file says what it does): the CDP proxy on BROWSER_PORT,
+ *  the only listener reachable from outside the guest, and the init script it injects. The
+ *  supervisor writes both into the run directory; the proxy loads the script from beside itself. */
+const guestFile = (name: string) => readFileSync(join(import.meta.dir, 'guest', name), 'utf8');
+const CDP_PROXY_JS = guestFile('cdp-proxy.cjs');
+const STEALTH_JS = guestFile('stealth.cjs');
 
 /** How the watch asks: Browser.getVersion over a fresh WebSocket through BROWSER_PORT, what a
  *  client asks. websocat is in the image: a static binary, a few ms of CPU per ask. */
@@ -187,6 +163,15 @@ const DROP_IMAGE_CA = `if [ -f ${CA_FILE} ]; then
   find /etc/ssl/certs -xtype l -delete
 fi`;
 
+/** The image's managed Chromium policy blocks notifications and geolocation for every site
+ *  (DefaultNotificationsSetting and DefaultGeolocationSetting 2): Notification.permission reads
+ *  "denied" before a page ever asks, which is how a headless browser looks. Both lines go at
+ *  boot, so a site sees the "default" and "prompt" a desktop Chrome starts with (a headless
+ *  prompt is never answered, so nothing is granted). Each key is on a line of its own between
+ *  others, so the file stays valid JSON; the rest of the policy is left as it is. */
+const POLICY_FILE = '/etc/chromium/policies/managed/policy.json';
+const UNBLOCK_PERMISSIONS = `[ -f ${POLICY_FILE} ] && sed -i '/"DefaultNotificationsSetting"\\|"DefaultGeolocationSetting"/d' ${POLICY_FILE}`;
+
 /**
  * What the template runs instead of the image's entrypoint (which starts a display server,
  * dbus, an audio server, a WebDriver server and an HTTP API that runs commands as root, none of
@@ -219,9 +204,11 @@ fi`;
 export const BROWSER_SUPERVISOR = `exec >>${APP_LOG} 2>&1
 R=${RUN_DIR}
 ${DROP_IMAGE_CA}
+${UNBLOCK_PERMISSIONS}
 rm -rf $R; [ -L ${PROFILE_DIR} ] && rm -f ${PROFILE_DIR}
 mkdir -p ${PROFILE_DIR} $R || exit 1
 echo ${Buffer.from(CDP_PROXY_JS).toString('base64')} | base64 -d >$R/cdp-proxy.js
+echo ${Buffer.from(STEALTH_JS).toString('base64')} | base64 -d >$R/stealth.cjs
 echo ${Buffer.from(WATCH_SH).toString('base64')} | base64 -d >$R/watch.sh
 mkfifo $R/tick
 chown -h kernel:kernel ${HOME_DIR} ${PROFILE_DIR} || exit 1
@@ -236,7 +223,7 @@ while :; do
     case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "\${d#/proc/}" 2>/dev/null;; esac
   done
   rm -f ${PROFILE_DIR}/Singleton*
-  ${AS_BROWSER} /usr/bin/chromium ${CHROMIUM_FLAGS.join(' ')} &
+  TZ="\${PT_BROWSER_TZ:-UTC}" ${AS_BROWSER} /usr/bin/chromium ${CHROMIUM_FLAGS.join(' ')} ${FINGERPRINT_FLAGS} &
   c=$!
   bash $R/watch.sh $c &
   w=$!

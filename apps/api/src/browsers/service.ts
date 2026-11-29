@@ -24,6 +24,7 @@ import {
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS,
 } from './image';
+import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, type FingerprintInput } from './fingerprint';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
@@ -291,6 +292,10 @@ async function failAndClean(auth: AuthCtx, id: string, why: string): Promise<voi
 
 type CreateInput = {
   name?: string; idle_timeout_minutes?: number; region?: string;
+  /** Omitted: the default fingerprint (fingerprint.ts); false: none. */
+  fingerprint?: FingerprintInput | false;
+  /** The saved profile the browser starts from: its fingerprint's seed. */
+  profileId?: string;
   /** Runs once Chromium answers, before the browser is handed out (a saved profile's load).
    *  Its BrowserError fails the create with that code; the browser is cleaned up either way. */
   prepare?: (sandboxId: string) => Promise<void>;
@@ -304,6 +309,11 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
   const replayed = await prior();
   if (replayed) return { status: 200, body: await replay(auth, replayed) };
 
+  // Checked before anything exists, so a bad zone or locale is a 400, not a failed browser.
+  if (input.fingerprint) {
+    try { checkFingerprintInput(input.fingerprint); }
+    catch (e) { if (e instanceof FingerprintInputError) throw new BrowserError(400, 'bad_request', e.message); throw e; }
+  }
   const template = await readyTemplate(auth);
   const id = `brw_${ulid()}`;
   const inserted = await db.insert(browsers).values({
@@ -325,9 +335,14 @@ async function initialize(auth: AuthCtx, id: string, template: { id: string; nam
   const t0 = Date.now();
   try {
     // The tag rides on the service channel: a caller's browser_id is stripped by the create.
+    // The seed is the profile, so every browser started from it is the same machine; a browser
+    // without one is its own. Only the current recipe's guest reads the fingerprint's env.
+    const fp = input.fingerprint === false || template.name !== BROWSER_TEMPLATE ? null
+      : fingerprintFor(input.profileId ?? id, input.fingerprint ?? {});
+    const envVars = { ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : {}) };
     const res = await sbxCall(auth, 'POST', '/', {
       template: template.id,
-      envVars: envFor(template.name),
+      envVars: Object.keys(envVars).length ? envVars : undefined,
       expose: [{ port: BROWSER_PORT, public: false }],
       auto_stop_minutes: input.idle_timeout_minutes ?? 0,
       auto_resume: true,

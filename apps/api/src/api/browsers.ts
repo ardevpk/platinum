@@ -12,16 +12,29 @@ import type { AuthCtx } from '../auth';
 import { idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { suspendServerIdleTimeout } from '../responseStream';
 import { spreadRetryAfterSeconds } from '../sheddingBrake';
+import { PLATFORMS, SUPPORTED_COUNTRIES, type Platform } from '../browsers/fingerprint';
 import {
   BrowserError, DEFAULT_CDP_TTL_S, buildTemplate, cdpUrl, createBrowser, deleteBrowser,
   getBrowser, listBrowsers, pauseBrowser, resumeBrowser,
 } from '../browsers/service';
+
+// The browser's fingerprint (browsers/fingerprint.ts): who the browser says it is, drawn from
+// the saved profile (or the browser) so a profile always comes back as the same machine. The
+// country picks the languages and the timezone (give the proxy's exit country); timezone and
+// locale override it. `false`: Chromium as it is, for a client that brings its own.
+const FingerprintBody = z.union([z.literal(false), z.object({
+  country: z.string().length(2).refine((c) => SUPPORTED_COUNTRIES.includes(c.toUpperCase()), { message: `one of ${SUPPORTED_COUNTRIES.join(', ')}` }).optional(),
+  timezone: z.string().min(1).max(64).optional(),
+  locale: z.string().min(2).max(35).optional(),
+  platform: z.enum(PLATFORMS as unknown as [Platform, ...Platform[]]).optional(),
+}).strict()]);
 
 const CreateBody = z.object({
   name: z.string().min(1).max(64).optional(),
   idle_timeout_minutes: z.number().int().min(0).max(43200).optional(),
   region: z.string().min(1).max(64).optional(),
   profile_id: z.string().min(1).max(64).optional(),
+  fingerprint: FingerprintBody.optional(),
 }).strict();
 
 const CdpBody = z.object({
@@ -78,7 +91,7 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // A profile is checked before any sandbox exists; its state loads once Chromium answers.
       const { profile_id, ...input } = parsed.data;
       const prepare = profile_id ? await profileLoader(auth, profile_id) : undefined;
-      const out = await held(c, () => createBrowser(auth, { ...input, prepare }, idemKey));
+      const out = await held(c, () => createBrowser(auth, { ...input, profileId: profile_id, prepare }, idemKey));
       await audit(c, 'browser.create', on(out.body.id, true));
       return c.json(out.body, out.status);
     } catch (e) {

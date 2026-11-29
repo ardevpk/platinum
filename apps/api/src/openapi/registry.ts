@@ -1340,6 +1340,21 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       idle_timeout_minutes: { type: 'integer', minimum: 0, maximum: 43200, default: 0, description: 'Pause after this many idle minutes; 0 = never. Open CDP traffic is not counted as activity.' },
       region: { type: 'string', description: 'Public region, as GET /v1/regions lists them.' },
       profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned.' },
+      fingerprint: {
+        description: 'The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own.',
+        oneOf: [
+          { type: 'boolean', enum: [false] },
+          {
+            type: 'object', additionalProperties: false,
+            properties: {
+              country: { type: 'string', minLength: 2, maxLength: 2, description: 'ISO 3166-1 alpha-2: picks the languages and the timezone. Give your proxy\'s exit country. Default US.' },
+              timezone: { type: 'string', description: 'IANA timezone, over the country\'s.' },
+              locale: { type: 'string', description: 'BCP 47 locale such as de-DE, over the country\'s first language.' },
+              platform: { type: 'string', enum: ['linux', 'windows', 'mac'], description: 'Default linux: the browser\'s real OS, so its fonts and network stack agree with it.' },
+            },
+          },
+        ],
+      },
     },
   },
   'POST /v1/browsers/profiles': {

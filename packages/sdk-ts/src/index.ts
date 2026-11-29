@@ -986,6 +986,10 @@ export interface BrowserCreateOptions {
   /** A saved profile (`bpf_…`) to start from: its cookies and localStorage are
    *  loaded before the browser is returned. */
   profile_id?: string;
+  /** The desktop the browser presents, drawn from the profile (else the browser): the same
+   *  machine every time for one profile. `country` picks languages and timezone (give your
+   *  proxy's exit country). `false`: Chromium as it is, for a client that brings its own. */
+  fingerprint?: false | { country?: string; timezone?: string; locale?: string; platform?: 'linux' | 'windows' | 'mac' };
   /** Sent as the `Idempotency-Key` header (8-255 chars). A replay returns the same browser. */
   idempotencyKey?: string;
   signal?: AbortSignal;
@@ -1466,6 +1470,7 @@ export class Platinum {
       if (opts?.idle_timeout_minutes !== undefined) body.idle_timeout_minutes = opts.idle_timeout_minutes;
       if (opts?.region !== undefined) body.region = opts.region;
       if (opts?.profile_id !== undefined) body.profile_id = opts.profile_id;
+      if (opts?.fingerprint !== undefined) body.fingerprint = opts.fingerprint;
       return this.request<BrowserWithCdp>('POST', '/v1/browsers', body, {
         timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs),
         signal: opts?.signal,

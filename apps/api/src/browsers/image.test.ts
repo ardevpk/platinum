@@ -102,6 +102,14 @@ test('root never writes through a path the browser user could have redirected', 
   expect(BROWSER_SUPERVISOR).not.toMatch(/chown (?!-h)/);
 });
 
+test('the image\'s policy stops blocking notifications and geolocation, and stays valid JSON', () => {
+  const line = BROWSER_SUPERVISOR.split('\n').find((l) => l.includes('policies/managed/policy.json'))!;
+  const f = join(dir, 'policy.json');
+  writeFileSync(f, '{\n  "PasswordManagerEnabled": false,\n  "DefaultNotificationsSetting": 2,\n  "DefaultGeolocationSetting": 2,\n  "TranslateEnabled": false\n}\n');
+  expect(Bun.spawnSync(['sh', '-c', line.replaceAll('/etc/chromium/policies/managed/policy.json', f)]).exitCode).toBe(0);
+  expect(JSON.parse(readFileSync(f, 'utf8'))).toEqual({ PasswordManagerEnabled: false, TranslateEnabled: false });
+});
+
 test('the image\'s proxy CA leaves the system bundle and nothing else is dropped', () => {
   const m = BROWSER_SUPERVISOR.match(/awk -v k="\$k" '([^']+)'/);
   expect(m).not.toBeNull();
@@ -126,11 +134,12 @@ test('the readiness probe is a CDP WebSocket through the port clients use, and p
 // ── the CDP proxy, run for real against a stand-in Chromium ─────────────────
 
 /** The proxy program as the supervisor writes it into the guest. */
-const proxyJs = () => {
-  const m = BROWSER_SUPERVISOR.match(/echo ([A-Za-z0-9+/=]+) \| base64 -d >\$R\/cdp-proxy\.js/);
-  if (!m) throw new Error('no proxy in the supervisor');
+const guestJs = (name: string) => {
+  const m = BROWSER_SUPERVISOR.match(new RegExp(`echo ([A-Za-z0-9+/=]+) \\| base64 -d >\\$R/${name.replace('.', '\\.')}\n`));
+  if (!m) throw new Error(`no ${name} in the supervisor`);
   return Buffer.from(m[1], 'base64').toString();
 };
+const proxyJs = () => guestJs('cdp-proxy.js');
 
 // The stand-in listens where Chromium does (9222) and records each request head it gets.
 const seen: string[] = [];
@@ -158,8 +167,11 @@ const ws = { Upgrade: 'websocket', Connection: 'Upgrade', 'Sec-WebSocket-Key': '
 
 test('the proxy joins any path to Chromium\'s browser target and refuses a page in the guest', async () => {
   const js = proxyJs();
-  expect(js).toContain(`srv.listen(${BROWSER_PORT}, '0.0.0.0'`);
-  writeFileSync(join(dir, 'cdp-proxy.js'), js.replaceAll('9222', String(CHROME)).replace(`srv.listen(${BROWSER_PORT},`, `srv.listen(${PROXY},`));
+  // Its own ports are the image's, unless the env (a test, a local run) says otherwise.
+  expect(js).toContain(`const PORT = Number(process.env.PT_PROXY_PORT || ${BROWSER_PORT});`);
+  expect(js).toContain('const CHROMIUM_PORT = Number(process.env.PT_CHROMIUM_PORT || 9222);');
+  writeFileSync(join(dir, 'cdp-proxy.js'), js);
+  writeFileSync(join(dir, 'stealth.cjs'), guestJs('stealth.cjs'));
   // What Chromium answers: its version (naming the browser target) over HTTP, and the upgrade.
   const version = JSON.stringify({ Browser: 'Chrome/155.0.8059.84', webSocketDebuggerUrl: `ws://127.0.0.1:${CHROME}/devtools/browser/0b5c1c1e-1111-2222-3333-444455556666` });
   chromium = net.createServer((s) => {
@@ -172,7 +184,10 @@ test('the proxy joins any path to Chromium\'s browser target and refuses a page 
       s.end('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
     });
   }).listen(CHROME, '127.0.0.1');
-  proxy = Bun.spawn(['node', join(dir, 'cdp-proxy.js')], { stdout: 'ignore', stderr: 'inherit' });
+  // No fingerprint in the env: the proxy only joins sockets (the stand-in speaks no CDP).
+  proxy = Bun.spawn(['node', join(dir, 'cdp-proxy.js')], {
+    stdout: 'ignore', stderr: 'inherit', env: { ...process.env, PT_PROXY_PORT: String(PROXY), PT_CHROMIUM_PORT: String(CHROME), PT_BROWSER_FP: '' },
+  });
   for (let i = 0; i < 100; i++) {
     const up = await new Promise<boolean>((ok) => {
       const s = net.connect(PROXY, '127.0.0.1').on('connect', () => { s.destroy(); ok(true); }).on('error', () => ok(false));
