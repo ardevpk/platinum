@@ -133,7 +133,7 @@ beforeAll(async () => {
   servers.push(hp); httpUp = await listen(hp);
   const sx = net.createServer((c) => {
     let stage = 0, buf = Buffer.alloc(0);
-    c.on('data', function onData(d) {
+    c.on('data', function onData(d: Buffer) {
       buf = Buffer.concat([buf, d]);
       if (stage === 0 && buf.length >= 2 + buf[1]) { const m = [...buf.subarray(2, 2 + buf[1])]; buf = buf.subarray(2 + buf[1]); c.write(Buffer.from([5, m.includes(2) ? 2 : 0xff])); stage = m.includes(2) ? 1 : 9; }
       if (stage === 1 && buf.length >= 2 && buf.length >= 3 + buf[1] && buf.length >= 3 + buf[1] + buf[2 + buf[1]]) {

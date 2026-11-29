@@ -2558,6 +2558,31 @@ def test_browser_profiles_routes_and_bodies():
     assert len(seen) == 8
 
 
+def test_browser_create_sends_proxy():
+    seen = []
+
+    def handler(req):
+        seen.append(json.loads(req.content))
+        return httpx.Response(201, json={"id": "brw_1"})
+
+    dn = make_client(handler)
+    dn.browsers.create(proxy={"server": "socks5://p.example:1080", "username": "u", "password": "pw", "country": "DE"})
+    dn.browsers.create(proxy={"type": "managed", "country": "US"})
+    dn.browsers.create(name="n")
+
+    async def go():
+        async with make_async_client(handler) as adn:
+            await adn.browsers.create(proxy={"type": "managed", "country": "US"})
+
+    run(go())
+    assert seen == [
+        {"proxy": {"server": "socks5://p.example:1080", "username": "u", "password": "pw", "country": "DE"}},
+        {"proxy": {"type": "managed", "country": "US"}},
+        {"name": "n"},
+        {"proxy": {"type": "managed", "country": "US"}},
+    ]
+
+
 def test_async_browser_profiles_routes():
     seen = []
 

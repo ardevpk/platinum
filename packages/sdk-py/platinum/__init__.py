@@ -1297,13 +1297,22 @@ class _Browsers:
 
     def create(self, name: Optional[str] = None, idle_timeout_minutes: Optional[int] = None,
                region: Optional[str] = None, idempotency_key: Optional[str] = None,
-               profile_id: Optional[str] = None) -> dict[str, Any]:
+               profile_id: Optional[str] = None,
+               proxy: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
-        ``profile_id`` starts it with that saved profile's cookies and localStorage."""
+        ``profile_id`` starts it with that saved profile's cookies and localStorage.
+
+        ``proxy`` routes the browser through a proxy: bring your own with
+        ``{"server": "socks5://host:1080", "username": ..., "password": ..., "country": "DE"}``
+        (http, https or socks5; credentials may instead ride in the URL), or Platinum's
+        residential proxy with ``{"type": "managed", "country": "US"}``. The timezone and
+        languages follow the exit country and WebRTC never sends UDP around the proxy.
+        Reads show ``proxy`` without its credentials. A proxy that refuses them fails the
+        create with ``proxy_auth_failed``."""
         return cast("dict[str, Any]", self._c.request(
             "POST", "/v1/browsers",
             json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region,
-                           "profile_id": profile_id}),
+                           "profile_id": profile_id, "proxy": proxy}),
             headers={"idempotency-key": idempotency_key} if idempotency_key else None,
             timeout=_browser_wait(self._c)))
 
