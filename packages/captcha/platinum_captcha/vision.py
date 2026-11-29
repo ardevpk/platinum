@@ -80,7 +80,9 @@ class ClipScorer:
         return emb / np.linalg.norm(emb, axis=1, keepdims=True)
 
     def score(self, tiles, positives: Sequence[str], negatives: Sequence[str]) -> np.ndarray:
-        img = self.embed_images(tiles)
+        return self.score_embedded(self.embed_images(tiles), positives, negatives)
+
+    def score_embedded(self, img: np.ndarray, positives: Sequence[str], negatives: Sequence[str]) -> np.ndarray:
         txt = self.embed_text([*positives, *negatives])
         logits = 100.0 * img @ txt.T
         p = np.exp(logits - logits.max(axis=1, keepdims=True))
@@ -146,7 +148,15 @@ RECAPTCHA_TARGETS: dict[str, Target] = {
 RECAPTCHA_NEGATIVES = [f"a photo of {p}" for p in [
     "an empty road", "a building", "trees", "the sky", "a street", "a sidewalk", "a parking lot",
     "grass", "a house", "a wall", "a highway", "a pole", "a sign", "a fence",
+    "a truck", "a van", "power lines", "a person", "a shop front",
 ]]
+
+
+def recaptcha_negatives(target: Target) -> list[str]:
+    """Scene prompts plus every other target class: CLIP then has to tell a bus from a van, not
+    just a bus from an empty road."""
+    others = [p for t in RECAPTCHA_TARGETS.values() if t.name != target.name for p in t.prompts]
+    return [*RECAPTCHA_NEGATIVES, *dict.fromkeys(p for p in others if p not in target.prompts)]
 
 
 def recaptcha_target(text: str) -> Target | None:

@@ -1,8 +1,8 @@
 """Local speech-to-text for audio challenges: faster-whisper (CTranslate2, int8 on CPU)."""
 from __future__ import annotations
 
+import io
 import re
-import subprocess
 
 import numpy as np
 
@@ -11,12 +11,19 @@ _DIGITS = {"zero": "0", "one": "1", "two": "2", "three": "3", "four": "4", "five
 
 
 def decode(audio: bytes) -> np.ndarray:
-    """Any container ffmpeg reads (reCAPTCHA serves mp3) to 16 kHz mono float32."""
-    pcm = subprocess.run(
-        ["ffmpeg", "-loglevel", "error", "-i", "pipe:0", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"],
-        input=audio, capture_output=True, check=True,
-    ).stdout
-    return np.frombuffer(pcm, np.int16).astype(np.float32) / 32768.0
+    """Any container PyAV reads (reCAPTCHA serves mp3) to 16 kHz mono float32."""
+    import av
+
+    chunks = []
+    with av.open(io.BytesIO(audio)) as c:
+        rs = av.AudioResampler(format="s16", layout="mono", rate=16000)
+        for frame in c.decode(audio=0):
+            for f in rs.resample(frame):
+                chunks.append(f.to_ndarray().reshape(-1))
+        for f in rs.resample(None):
+            chunks.append(f.to_ndarray().reshape(-1))
+    pcm = np.concatenate(chunks) if chunks else np.zeros(0, np.int16)
+    return pcm.astype(np.float32) / 32768.0
 
 
 def normalize(text: str) -> str:
