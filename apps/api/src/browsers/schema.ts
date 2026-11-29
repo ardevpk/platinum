@@ -10,6 +10,7 @@
 import { pgTable, text, integer, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization } from '../auth/schema';
+import type { ProxyView } from './proxy';
 
 export const browsers = pgTable('browsers', {
   id: text('id').primaryKey(),                                   // brw_<ulid>
@@ -33,6 +34,12 @@ export const browsers = pgTable('browsers', {
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
+  // The browser's proxy (browsers/proxy.ts), null without one. `proxy` is what reads show
+  // (server, whether it signs in, the exit and geo seen at start), never a credential;
+  // `proxy_enc` is the upstream with its credentials, sealed as secrets.ts AES-256-GCM
+  // `{ v: 2, n, c }` with an AAD naming the org and the browser.
+  proxy: jsonb('proxy').$type<ProxyView>(),
+  proxyEnc: jsonb('proxy_enc').$type<{ v: 2; n: string; c: string }>(),
 }, (t) => ({
   sandboxUniq: uniqueIndex('browsers_sandbox_id_uniq').on(t.sandboxId).where(sql`${t.sandboxId} is not null`),
   idemUniq: uniqueIndex('browsers_org_actor_idem_uniq').on(t.orgId, t.actorKey, t.idempotencyKey)

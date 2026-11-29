@@ -500,11 +500,17 @@ export function registerBrowserTools(
     id: z.string(), name: z.string().nullable(), status: z.string(), region: z.string().nullable(),
     idle_timeout_minutes: z.number().int().nullable(), last_error: z.string().nullable(),
     created_at: z.string().nullable(),
+    // The proxy as the API reads it back: never its username or password.
+    proxy: z.object({
+      type: z.string(), server: z.string().nullable(), authenticated: z.boolean(), exit_ip: z.string().nullable(),
+      country: z.string().nullable(), timezone: z.string().nullable(), locale: z.string().nullable(),
+    }).nullable().optional(),
   };
   const row = (b: Browser) => ({
     id: b.id, name: b.name ?? null, status: String(b.status), region: b.region ?? null,
     idle_timeout_minutes: typeof b.idle_timeout_minutes === 'number' ? b.idle_timeout_minutes : null,
     last_error: b.last_error ?? null, created_at: b.created_at ?? null,
+    proxy: b.proxy ?? null,
   });
   const rowLine = (r: ReturnType<typeof row>) =>
     `${r.id}  ${r.status.padEnd(9)} ${(r.name ?? '-').padEnd(20)} ${r.region ?? ''}`
@@ -570,23 +576,42 @@ export function registerBrowserTools(
           + 'Driving it again wakes it.'),
       region: z.string().min(1).max(64).optional().describe("Region, e.g. 'fr-par'. Omit for the default."),
       country: z.string().length(2).optional()
-        .describe("ISO country code (e.g. 'DE') the browser's languages and timezone match. Omit for US."),
+        .describe("ISO country code (e.g. 'DE') the browser's languages and timezone match. Omit for the proxy's country, else US."),
+      proxy: z.union([
+        z.object({
+          type: z.literal('managed'),
+          country: z.string().regex(/^[A-Za-z]{2}$/).optional().describe("Exit country, ISO 3166-1 alpha-2, e.g. 'US'."),
+        }).strict(),
+        z.object({
+          type: z.literal('custom').optional(),
+          server: z.string().min(1).max(1024).describe("The user's own proxy: 'http://host:port', 'https://host:port' or 'socks5://host:port'."),
+          username: z.string().max(255).optional(),
+          password: z.string().max(255).optional(),
+          country: z.string().regex(/^[A-Za-z]{2}$/).optional().describe('Exit country; omitted, it is looked up through the proxy.'),
+        }).strict(),
+      ]).optional().describe(
+        "Route the browser through a proxy. {type:'managed', country:'US'} is Platinum's residential proxy (billed per GiB, "
+        + "needs an org that has bought credits); {server, username, password} is the user's own. Only pass credentials the "
+        + 'user gave you for this. The timezone and languages follow the exit country; WebRTC cannot leak around it. '
+        + 'Reads never show the credentials.'),
     },
     outputSchema: { ...rowShape },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ name, idle_timeout_minutes, region, country }, extra) => {
+  }, async ({ name, idle_timeout_minutes, region, country, proxy }, extra) => {
     try {
       // One idempotency key per call: the SDK's own retries of this POST cannot
       // make a second browser.
       const b = await client.browsers.create({
-        name, idle_timeout_minutes, region, ...(country ? { fingerprint: { country } } : {}),
+        name, idle_timeout_minutes, region, proxy, ...(country ? { fingerprint: { country } } : {}),
         idempotencyKey: `mcp-${randomUUID()}`, signal: extra.signal,
       });
       pool.remember(client, b.id, b.cdp_url, b.cdp_url_expires_at);
       const r = row(b);
       const idle = r.idle_timeout_minutes ? `pauses itself after ${r.idle_timeout_minutes}m idle` : 'never pauses by itself';
       const hint = r.status === 'unresponsive' ? ['Chromium is not answering yet; it restarts by itself and page tools wait for it'] : [];
-      return out(hint, [`created browser ${r.id} (${r.status})${r.region ? ` in ${r.region}` : ''}`,
+      const via = r.proxy ? `, via ${r.proxy.type === 'managed' ? 'the residential proxy' : r.proxy.server}`
+        + `${r.proxy.exit_ip ? ` (exit ${r.proxy.exit_ip}${r.proxy.country ? `, ${r.proxy.country}` : ''})` : ''}` : '';
+      return out(hint, [`created browser ${r.id} (${r.status})${r.region ? ` in ${r.region}` : ''}${via}`,
         `[bills while running; ${idle}. browser_pause to stop billing, browser_delete when done]`], r);
     } catch (e) {
       return fail(e);

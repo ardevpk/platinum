@@ -1290,6 +1290,16 @@ test('browser profiles: create, list, get, upload, download, delete, save and cr
   await expect(dn.browsers.profiles.get('../x')).rejects.toMatchObject({ code: 'invalid_resource_id' });
 });
 
+test('browsers.create sends a custom or managed proxy as given', async () => {
+  const { dn, calls } = client(() => json(201, { id: 'brw_1', cdp_url: 'wss://x', cdp_url_expires_at: 'z' }));
+  await dn.browsers.create({ proxy: { server: 'socks5://p.example:1080', username: 'u', password: 'pw', country: 'DE' } });
+  await dn.browsers.create({ proxy: { type: 'managed', country: 'US' } });
+  await dn.browsers.create({ name: 'n' });
+  expect(JSON.parse(calls[0].body as string)).toEqual({ proxy: { server: 'socks5://p.example:1080', username: 'u', password: 'pw', country: 'DE' } });
+  expect(JSON.parse(calls[1].body as string)).toEqual({ proxy: { type: 'managed', country: 'US' } });
+  expect(JSON.parse(calls[2].body as string)).toEqual({ name: 'n' });
+});
+
 test('exec, sh and runCode send ?resume=true only when asked, and allow the start time', async () => {
   const { dn, calls } = client(() => json(200, { result: { stdout: 'ok\n', exit_code: 0 }, stdout: 'ok\n', exit_code: 0 }));
   const sbx = new Sandbox(dn, 'sbx_1');

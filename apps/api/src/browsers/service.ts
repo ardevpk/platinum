@@ -24,7 +24,8 @@ import {
   cdpProbeCmd, cdpProbeOk, oneCdpProbe, CDP_PROBE_WAIT_MS, CDP_PROBE_EXEC_SLACK_MS, CDP_PROBE_INTERVAL_MS,
   CDP_READY_TIMEOUT_MS, SANDBOX_RUNNING_TIMEOUT_MS, SANDBOX_RUNNING_POLL_MS,
 } from './image';
-import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, type FingerprintInput } from './fingerprint';
+import { checkFingerprintInput, fingerprintEnv, fingerprintFor, FingerprintInputError, SUPPORTED_COUNTRIES, type FingerprintInput } from './fingerprint';
+import { applyProxy, proxyView, resolveProxy, sandboxNetwork, sealUpstream, type ProxyRequest, type ResolvedProxy } from './proxy';
 
 type BrowserStatus = 'starting' | 'running' | 'unresponsive' | 'pausing' | 'paused' | 'resuming' | 'failed' | 'deleted';
 type Row = typeof browsers.$inferSelect;
@@ -76,6 +77,8 @@ function view(b: Row, sbx: Sbx, cdpAnswers = true) {
   return {
     id: b.id, name: b.name, status, sandbox_id: b.sandboxId,
     region: publicRegionForDatacenter(sbx?.region) ?? b.region, idle_timeout_minutes: b.idleTimeoutMinutes,
+    // The proxy as reads show it: never its credentials (proxy.ts proxyView).
+    proxy: b.proxy ?? null,
     last_error: lastError, created_at: b.createdAt.toISOString(), updated_at: b.updatedAt.toISOString(),
   };
 }
@@ -162,12 +165,15 @@ function startUpgradeBuild(): void {
 // serves creates until the current one is ready; browsers made from it keep
 // running on it. A missing one needs an operator, so only an admin reads the
 // template and the route that builds it.
-async function readyTemplate(auth: AuthCtx): Promise<{ id: string; name: string }> {
+// A proxy needs the current recipe (its supervisor runs the forwarder): while an upgrade
+// builds it, a create with a proxy waits rather than start on the previous image.
+async function readyTemplate(auth: AuthCtx, needsCurrent = false): Promise<{ id: string; name: string }> {
   const t = await currentTemplate();
   if (t?.state === 'ready') return { id: t.id, name: BROWSER_TEMPLATE };
   const previous = await previousTemplate();
   if (previous) {
     if (!t) startUpgradeBuild();
+    if (needsCurrent) throw new BrowserError(503, 'browser_template_unavailable', 'Browsers with a proxy are being set up. Try again in a minute.', 60);
     return previous;
   }
   if (t) throw new BrowserError(503, 'browser_template_unavailable', 'Browsers are being set up. Try again in a minute.', 60);
@@ -296,6 +302,8 @@ type CreateInput = {
   fingerprint?: FingerprintInput | false;
   /** The saved profile the browser starts from: its fingerprint's seed. */
   profileId?: string;
+  /** Checked by the route (proxy.ts checkProxy); resolved here once the browser has its id. */
+  proxy?: ProxyRequest;
   /** Runs once Chromium answers, before the browser is handed out (a saved profile's load).
    *  Its BrowserError fails the create with that code; the browser is cleaned up either way. */
   prepare?: (sandboxId: string) => Promise<void>;
@@ -314,11 +322,14 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     try { checkFingerprintInput(input.fingerprint); }
     catch (e) { if (e instanceof FingerprintInputError) throw new BrowserError(400, 'bad_request', e.message); throw e; }
   }
-  const template = await readyTemplate(auth);
+  const template = await readyTemplate(auth, !!input.proxy);
   const id = `brw_${ulid()}`;
+  const proxy = input.proxy ? resolveProxy(input.proxy) : null;
   const inserted = await db.insert(browsers).values({
     id, orgId: auth.orgId, name: input.name ?? null, region: input.region ?? null,
     idleTimeoutMinutes: input.idle_timeout_minutes ?? 0,
+    ...(proxy ? { proxy: proxyView(proxy) } : {}),
+    ...(proxy?.type === 'custom' ? { proxyEnc: sealUpstream(proxy.upstream, auth.orgId, id) } : {}),
     idempotencyKey: idemKey, actorKey: idemKey ? actorKey : null, createdBy: auth.userId ?? null,
   }).onConflictDoNothing().returning({ id: browsers.id });
   if (!inserted.length) {
@@ -327,18 +338,34 @@ export async function createBrowser(auth: AuthCtx, input: CreateInput, idemKey: 
     if (winner) return { status: 200, body: await replay(auth, winner) };
     throw new BrowserError(409, 'in_progress', 'a create with this Idempotency-Key is in progress');
   }
-  return { status: 201, body: await initialize(auth, id, template, input) };
+  return { status: 201, body: await initialize(auth, id, template, input, proxy) };
 }
 
-async function initialize(auth: AuthCtx, id: string, template: { id: string; name: string }, input: CreateInput) {
+// The proxy goes in before Chromium is first asked: the check through it, then a restart
+// of Chromium on it. Its refusal (a bad password, an unreachable proxy) fails the create
+// with its own code; the browser is cleaned up either way.
+// With a fingerprint the timezone and languages are the fingerprint's (every layer of it agrees),
+// so the proxy step leaves them alone; without one they follow the exit (geo.ts).
+async function setUpProxy(auth: AuthCtx, id: string, sandboxId: string, proxy: ResolvedProxy, fingerprinted: boolean): Promise<void> {
+  let applied: Awaited<ReturnType<typeof applyProxy>>;
+  try { applied = await applyProxy(sandboxId, proxy, { geo: !fingerprinted }); }
+  catch (e) { await failAndClean(auth, id, (e as Error).message); throw e instanceof BrowserError ? e : initFailed((e as Error).message); }
+  await db.update(browsers).set({ proxy: proxyView(proxy, applied), updatedAt: new Date() }).where(eq(browsers.id, id));
+}
+
+async function initialize(auth: AuthCtx, id: string, template: { id: string; name: string }, input: CreateInput, proxy: ResolvedProxy | null = null) {
   let sandboxId: string | null = null;
   const t0 = Date.now();
   try {
     // The tag rides on the service channel: a caller's browser_id is stripped by the create.
     // The seed is the profile, so every browser started from it is the same machine; a browser
     // without one is its own. Only the current recipe's guest reads the fingerprint's env.
+    // A proxy's country is the fingerprint's when the fingerprint names no place of its own.
+    const fpIn: FingerprintInput = { ...(input.fingerprint || {}) };
+    const proxyCountry = proxy?.country?.toUpperCase();
+    if (proxyCountry && SUPPORTED_COUNTRIES.includes(proxyCountry) && !fpIn.country && !fpIn.timezone && !fpIn.locale) fpIn.country = proxyCountry;
     const fp = input.fingerprint === false || template.name !== BROWSER_TEMPLATE ? null
-      : fingerprintFor(input.profileId ?? id, input.fingerprint ?? {});
+      : fingerprintFor(input.profileId ?? id, fpIn);
     const envVars = { ...envFor(template.name), ...(fp ? fingerprintEnv(fp) : {}) };
     const res = await sbxCall(auth, 'POST', '/', {
       template: template.id,
@@ -349,6 +376,9 @@ async function initialize(auth: AuthCtx, id: string, template: { id: string; nam
       wait: true,
       ...BROWSER_SANDBOX,
       ...(input.region ? { region: input.region } : {}),
+      // A managed proxy is the sandbox's residential proxy: its refusal (no provider,
+      // not paid for) comes back before any sandbox exists.
+      ...sandboxNetwork(proxy),
     }, undefined, { browser_id: id });
     sandboxId = res.body?.id ?? res.body?.sandbox_id ?? null;
     if (res.status >= 400 && !sandboxId) {
@@ -367,9 +397,13 @@ async function initialize(auth: AuthCtx, id: string, template: { id: string; nam
     // says so in `exposed`. Only a create whose hold ran out needs the call here.
     const exposed = res.status === 201 && Array.isArray(res.body?.exposed)
       && res.body.exposed.some((x: any) => x?.port === BROWSER_PORT);
-    await waitReady(sandboxId, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, exposed ? undefined : async () => {
-      const ex = await sbxCall(auth, 'POST', `/${sandboxId}/expose`, { port: BROWSER_PORT, public: false });
-      if (ex.status >= 400) throw new Error(`exposing port ${BROWSER_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
+    const sid = sandboxId;
+    await waitReady(sid, res.status === 201 ? res.body?.state : undefined, t0 + SANDBOX_RUNNING_TIMEOUT_MS, async () => {
+      if (!exposed) {
+        const ex = await sbxCall(auth, 'POST', `/${sid}/expose`, { port: BROWSER_PORT, public: false });
+        if (ex.status >= 400) throw new Error(`exposing port ${BROWSER_PORT} answered ${ex.status}: ${ex.body?.error ?? ''}`);
+      }
+      if (proxy) await setUpProxy(auth, id, sid, proxy, fp !== null);
     });
     if (input.prepare) {
       try { await input.prepare(sandboxId); }

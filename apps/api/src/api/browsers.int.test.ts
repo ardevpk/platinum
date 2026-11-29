@@ -66,6 +66,8 @@ mock.module('../compat/core/dispatch', () => ({
 // `guestState`, the load script with `loadAnswer`; every other exec is the CDP probe.
 let guestState: unknown = { cookies: [], origins: [] };
 let loadAnswer = '{"ok":true,"cookies":0,"origins":0}';
+// What the in-guest proxy check answers: the exit-IP lookup through the proxy.
+let proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
 const guestCalls: { op: string; sandboxId: string; argv?: string[]; path?: string; body?: string }[] = [];
 const realInvm = await import('../invmAgent');
 mock.module('../invmAgent', () => ({
@@ -79,6 +81,13 @@ mock.module('../invmAgent', () => ({
       guestCalls.push({ op: 'load', sandboxId, argv: cmd });
       return { ok: true, exit_code: loadAnswer.includes('"ok":true') ? 0 : 1, stdout: loadAnswer + '\n' };
     }
+    // The proxy check through the in-guest forwarder (browsers/proxy.ts applyProxy).
+    if (cmd[0] === 'sh' && cmd[2]?.includes('fwd.js probe')) {
+      guestCalls.push({ op: 'proxy-probe', sandboxId, argv: cmd });
+      return { ok: true, exit_code: proxyAnswer.includes('"ok":true') ? 0 : 1, stdout: proxyAnswer + '\n' };
+    }
+    // The proxy's other guest steps: wait for the forwarder, hand its config to nobody, restart Chromium.
+    if (cmd[0] === 'sh' && /pt-browser-launch|chromium\*/.test(cmd[2] ?? '')) { guestCalls.push({ op: 'sh', sandboxId, argv: cmd }); return { ok: true, exit_code: 0, stdout: '' }; }
     probes++;
     return cdpUp
       ? { ok: true, exit_code: 0, stdout: '{"protocolVersion":"1.3","product":"Chrome/131"}\n' }
@@ -342,6 +351,84 @@ dbTest('a browser whose Chromium stops answering reads unresponsive and refuses 
   } finally {
     cdpUp = true;
   }
+}, 20_000);
+
+const PROXY_PASS = 'pr0xy-int-s3cret';
+
+dbTest('a custom proxy: the browser starts on it, and no read, list or row shows its password', async () => {
+  await setFlag(true);
+  bootState = 'running'; cdpUp = true; guestCalls.length = 0; calls.length = 0;
+  proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+  const r = await call(orgA, 'POST', '/v1/browsers', { proxy: { server: 'socks5://p.example:1080', username: 'alice', password: PROXY_PASS } });
+  expect(r.status).toBe(201);
+  expect(r.body.proxy).toEqual({ type: 'custom', server: 'socks5://p.example:1080', authenticated: true, exit_ip: '203.0.113.7', country: 'DE', timezone: 'Europe/Berlin', locale: 'de-DE' });
+  // A custom proxy does not touch the sandbox network.
+  expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.body.network).toBeUndefined();
+  const got = await call(orgA, 'GET', `/v1/browsers/${r.body.id}`);
+  const list = await call(orgA, 'GET', '/v1/browsers');
+  for (const body of [r.body, got.body, list.body]) expect(JSON.stringify(body)).not.toMatch(/pr0xy-int|alice/);
+  expect(got.body.proxy.server).toBe('socks5://p.example:1080');
+  const [row] = await pg`SELECT proxy, proxy_enc FROM browsers WHERE id = ${r.body.id}`;
+  expect(row.proxy_enc.v).toBe(2);
+  expect(JSON.stringify(row)).not.toMatch(/pr0xy-int|alice/);
+  // The guest got the forwarder config (credentials only there), the flags and the env.
+  const wrote = (suffix: string) => guestCalls.find((g) => g.op === 'write' && g.path?.endsWith(suffix));
+  expect(JSON.parse(wrote('/upstream.json.new')!.body!)).toMatchObject({ s: 'socks5', h: 'p.example', p: 1080, u: 'alice', w: PROXY_PASS });
+  expect(wrote('/flags')!.body).toContain('--proxy-server=http://127.0.0.1:18120 --webrtc-ip-handling-policy=disable_non_proxied_udp --disable-quic --lang=de-DE');
+  expect(wrote('/env')!.body!.trim()).toBe('TZ=Europe/Berlin LANG=de_DE.UTF-8');
+  // Nothing the guest was asked to run carries the password: it is in the file alone.
+  expect(JSON.stringify(guestCalls.filter((g) => g.op !== 'write'))).not.toContain(PROXY_PASS);
+  await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
+}, 20_000);
+
+dbTest('a proxy that refuses the password fails the create with proxy_auth_failed and cleans up', async () => {
+  await setFlag(true);
+  bootState = 'running'; guestCalls.length = 0; calls.length = 0;
+  proxyAnswer = '{"ok":false,"code":"proxy_auth_failed","error":"the proxy refused the username and password (407)"}';
+  const r = await call(orgA, 'POST', '/v1/browsers', { proxy: { server: `http://bob:${PROXY_PASS}@p.example:3128` } });
+  expect(r.status).toBe(400);
+  expect(r.body.code).toBe('proxy_auth_failed');
+  expect(JSON.stringify(r.body)).not.toContain(PROXY_PASS);
+  const [row] = await pg`SELECT id, sandbox_id, failed_at, last_error FROM browsers WHERE org_id = ${orgA} ORDER BY created_at DESC LIMIT 1`;
+  expect(row.failed_at).toBeTruthy();
+  expect(String(row.last_error)).not.toContain(PROXY_PASS);
+  expect(calls.some((c) => c.method === 'DELETE' && c.path === `/${row.sandbox_id}`)).toBe(true);
+  // The credentials are taken back out of the guest.
+  expect(guestCalls.some((g) => g.op === 'delete' && g.path?.endsWith('/upstream.json'))).toBe(true);
+  proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"203.0.113.7","country":"DE","timezone":"Europe/Berlin"}}';
+}, 20_000);
+
+dbTest('a malformed proxy is a 400 before any sandbox is made, and never echoes the password', async () => {
+  await setFlag(true);
+  calls.length = 0;
+  for (const proxy of [
+    { server: 'ftp://p:1', username: 'u', password: PROXY_PASS },
+    { server: `http://u:${PROXY_PASS}@p:1`, username: 'u', password: PROXY_PASS },
+    { type: 'managed', country: 'USA' },
+    { server: 'http://p:1', username: 'u', password: PROXY_PASS, extra: 1 },
+  ]) {
+    const r = await call(orgA, 'POST', '/v1/browsers', { proxy });
+    expect(r.status).toBe(400);
+    expect(JSON.stringify(r.body)).not.toContain(PROXY_PASS);
+  }
+  expect(calls.some((c) => c.method === 'POST' && c.path === '/')).toBe(false);
+});
+
+dbTest('a managed proxy is the sandbox residential proxy, with the geo of its country', async () => {
+  await setFlag(true);
+  bootState = 'running'; guestCalls.length = 0; calls.length = 0;
+  proxyAnswer = '{"ok":true,"status":200,"body":{"ip":"198.51.100.20","country":"US","timezone":"America/Chicago"}}';
+  const r = await call(orgA, 'POST', '/v1/browsers', { proxy: { type: 'managed', country: 'us' } });
+  expect(r.status).toBe(201);
+  expect(calls.find((c) => c.method === 'POST' && c.path === '/')!.body.network).toEqual({ residential_proxy: { country: 'us' } });
+  expect(r.body.proxy).toEqual({ type: 'managed', server: null, authenticated: false, exit_ip: '198.51.100.20', country: 'US', timezone: 'America/Chicago', locale: 'en-US' });
+  const flags = guestCalls.find((g) => g.op === 'write' && g.path?.endsWith('/flags'))!.body!;
+  expect(flags).not.toContain('--proxy-server');
+  expect(flags).toContain('--webrtc-ip-handling-policy=disable_non_proxied_udp');
+  expect(guestCalls.some((g) => g.path?.includes('upstream.json'))).toBe(false);
+  // The lookup ran straight out: the host carries it through the residential exit.
+  expect(guestCalls.find((g) => g.op === 'proxy-probe')!.argv!.join(' ')).toContain('probe direct');
+  await call(orgA, 'DELETE', `/v1/browsers/${r.body.id}`);
 }, 20_000);
 
 dbTest('after an upgrade changes the recipe, creates use the previous template and build the current one once', async () => {

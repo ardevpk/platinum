@@ -106,10 +106,54 @@ export const COMPONENTS: Record<string, JSON> = {
       region: { type: ['string', 'null'] },
       idle_timeout_minutes: { type: 'integer', minimum: 0, description: '0 = never paused for idleness. A CDP session does not count as activity.' },
       last_error: { type: ['string', 'null'] },
+      proxy: {
+        oneOf: [ref('BrowserProxyView'), { type: 'null' }],
+        description: 'The proxy the browser runs behind, or null. Never carries its username or password.',
+      },
       created_at: { type: 'string' },
       updated_at: { type: 'string' },
     },
     required: ['id', 'name', 'status', 'sandbox_id', 'region', 'idle_timeout_minutes', 'last_error', 'created_at', 'updated_at'],
+  },
+  BrowserProxyView: {
+    type: 'object',
+    properties: {
+      type: { type: 'string', enum: ['custom', 'managed'] },
+      server: { type: ['string', 'null'], description: 'scheme://host:port of a custom proxy, never with credentials; null for a managed one.' },
+      authenticated: { type: 'boolean', description: 'Whether a username was given.' },
+      exit_ip: { type: ['string', 'null'], description: 'The exit IP an HTTPS lookup through the proxy saw at start; null when the lookup did not answer.' },
+      country: { type: ['string', 'null'], description: 'ISO 3166-1 alpha-2 the browser presents as.' },
+      timezone: { type: ['string', 'null'], description: 'IANA zone the browser runs in.' },
+      locale: { type: ['string', 'null'], description: 'BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language).' },
+    },
+    required: ['type', 'server', 'authenticated', 'exit_ip', 'country', 'timezone', 'locale'],
+  },
+  BrowserProxy: {
+    oneOf: [
+      {
+        type: 'object', title: 'BrowserCustomProxy', additionalProperties: false,
+        properties: {
+          type: { type: 'string', enum: ['custom'], description: 'Optional: a body with `server` is a custom proxy.' },
+          server: { type: 'string', maxLength: 1024, description: 'http://, https:// or socks5:// host:port. Credentials may ride in it (user:pass@) instead of beside it, not both.' },
+          username: { type: 'string', maxLength: 255 },
+          password: { type: 'string', maxLength: 255, description: 'Sealed at rest; never returned, logged or echoed in an error.' },
+          country: { type: 'string', pattern: '^[A-Za-z]{2}$', description: 'Exit country. Omitted: the country an exit-IP lookup through the proxy reports.' },
+        },
+        required: ['server'],
+      },
+      {
+        type: 'object', title: 'BrowserManagedProxy', additionalProperties: false,
+        properties: {
+          type: { type: 'string', enum: ['managed'] },
+          country: { type: 'string', pattern: '^[A-Za-z]{2}$', description: 'Exit country, e.g. US. Omitted: any.' },
+        },
+        required: ['type'],
+      },
+    ],
+    description: 'A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy '
+      + '(network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, '
+      + '402 residential_proxy_requires_payment). The timezone and languages follow the exit country; WebRTC never sends UDP around the proxy. '
+      + 'A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable.',
   },
   BrowserCdpUrl: {
     type: 'object',
@@ -1347,7 +1391,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
           {
             type: 'object', additionalProperties: false,
             properties: {
-              country: { type: 'string', minLength: 2, maxLength: 2, description: 'ISO 3166-1 alpha-2: picks the languages and the timezone. Give your proxy\'s exit country. Default US.' },
+              country: { type: 'string', minLength: 2, maxLength: 2, description: 'ISO 3166-1 alpha-2: picks the languages and the timezone. Give your proxy\'s exit country. Default: the proxy\'s country when it names one, else US.' },
               timezone: { type: 'string', description: 'IANA timezone, over the country\'s.' },
               locale: { type: 'string', description: 'BCP 47 locale such as de-DE, over the country\'s first language.' },
               platform: { type: 'string', enum: ['linux', 'windows', 'mac'], description: 'Default linux: the browser\'s real OS, so its fonts and network stack agree with it.' },
@@ -1355,6 +1399,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
           },
         ],
       },
+      proxy: ref('BrowserProxy'),
     },
   },
   'POST /v1/browsers/profiles': {

@@ -7,6 +7,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { PROXY_FORWARDER_JS } from './proxyGuest';
 
 /** Tags are commit SHAs and can move, so the pin is the digest (the index of tag af957dc; amd64 only). */
 const BROWSER_IMAGE = 'docker.io/onkernel/chromium-headless@sha256:3d8e0ae1995b049656f62663b1517a48347781f8f1069c19aa399236faff2443';
@@ -27,6 +28,14 @@ const HOME_DIR = '/var/lib/platinum-browser';
 /** Chromium's own DevTools port. Bound to 127.0.0.1 by Chromium; profile capture and load use it. */
 const CHROMIUM_CDP_PORT = 9222;
 const RUN_DIR = '/run/pt-browser';
+/** Per-browser launch settings, written by the control plane (browsers/proxy.ts) and read by the
+ *  supervisor at each Chromium start. Root's, on the root disk so a pause or a cold boot keeps it:
+ *  `flags` (more Chromium flags, one line), `env` (TZ= and LANG= for Chromium, one line), `upstream.json` (the proxy
+ *  forwarder's config with the upstream's credentials, owned by `nobody` alone). */
+export const LAUNCH_DIR = '/var/lib/pt-browser-launch';
+/** The in-guest proxy forwarder (proxyGuest.ts) on 127.0.0.1, when the browser has a proxy. */
+export const PROXY_FORWARDER_PORT = 18120;
+export const PROXY_FORWARDER_JS_PATH = `${RUN_DIR}/fwd.js`;
 const APP_LOG = '/var/log/pt-app.log';
 
 /**
@@ -200,15 +209,23 @@ const UNBLOCK_PERMISSIONS = `[ -f ${POLICY_FILE} ] && sed -i '/"DefaultNotificat
  * removed, and ownership is set with `chown -h`.
  *
  * Chromium's log goes to the app log, which is copied aside and truncated past LOG_CAP_BYTES.
+ *
+ * Each Chromium start reads the browser's launch settings (LAUNCH_DIR): its extra flags and env,
+ * and, for a browser with a proxy, starts the proxy forwarder as `nobody` first (once; it is
+ * restarted on its own when it exits). A browser without them starts as before. They come after
+ * the fingerprint's switches and TZ, so they win; a browser with a fingerprint gets none for its
+ * languages or timezone (service.ts setUpProxy), only the proxy's own.
  */
 export const BROWSER_SUPERVISOR = `exec >>${APP_LOG} 2>&1
-R=${RUN_DIR}
+R=${RUN_DIR} L=${LAUNCH_DIR}
 ${DROP_IMAGE_CA}
 ${UNBLOCK_PERMISSIONS}
 rm -rf $R; [ -L ${PROFILE_DIR} ] && rm -f ${PROFILE_DIR}
-mkdir -p ${PROFILE_DIR} $R || exit 1
+mkdir -p ${PROFILE_DIR} $R $L || exit 1
+chmod 711 $L
 echo ${Buffer.from(CDP_PROXY_JS).toString('base64')} | base64 -d >$R/cdp-proxy.js
 echo ${Buffer.from(STEALTH_JS).toString('base64')} | base64 -d >$R/stealth.cjs
+echo ${Buffer.from(PROXY_FORWARDER_JS).toString('base64')} | base64 -d >$R/fwd.js
 echo ${Buffer.from(WATCH_SH).toString('base64')} | base64 -d >$R/watch.sh
 mkfifo $R/tick
 chown -h kernel:kernel ${HOME_DIR} ${PROFILE_DIR} || exit 1
@@ -223,7 +240,17 @@ while :; do
     case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "\${d#/proc/}" 2>/dev/null;; esac
   done
   rm -f ${PROFILE_DIR}/Singleton*
-  TZ="\${PT_BROWSER_TZ:-UTC}" ${AS_BROWSER} /usr/bin/chromium ${CHROMIUM_FLAGS.join(' ')} ${FINGERPRINT_FLAGS} &
+  if [ -f $L/upstream.json ] && ! kill -0 "$fw" 2>/dev/null; then
+    (while :; do
+      setpriv --reuid=nobody --regid=nogroup --clear-groups -- node $R/fwd.js serve $L/upstream.json
+      echo "[pt-browser] the proxy forwarder exited ($?); starting it again"
+      sleep 0.5
+    done) &
+    fw=$!
+  fi
+  x=; [ -f $L/flags ] && x=$(cat $L/flags)
+  e=; [ -f $L/env ] && e=$(cat $L/env)
+  TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium ${CHROMIUM_FLAGS.join(' ')} ${FINGERPRINT_FLAGS} $x &
   c=$!
   bash $R/watch.sh $c &
   w=$!
