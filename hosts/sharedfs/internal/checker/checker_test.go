@@ -23,6 +23,9 @@ func testStore(t *testing.T, prefix string) (metad.KV, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if c, ok := kv.(interface{ Close() }); ok {
+		t.Cleanup(c.Close)
+	}
 	return kv, fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
 }
 
