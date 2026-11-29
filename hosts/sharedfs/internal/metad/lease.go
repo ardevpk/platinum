@@ -787,7 +787,7 @@ func (v *Volume) renew(cid, ep string, done uint64, report bool) (*wire2.RespL, 
 			b, e := prefixRange(v.k.lkbyPrefix(cid, ep))
 			noneF = tx.SnapGetRange(b, e, 1)
 		}
-		_, gen = v.renewLocksGen(tx, cid, ep, now, now+int64(v.ttl()))
+		gen = v.renewLocks(tx, cid, ep, now, now+int64(v.ttl())).gen
 		if report {
 			none = len(mustRange(noneF)) == 0
 		}

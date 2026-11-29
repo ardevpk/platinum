@@ -254,13 +254,14 @@ func (c *Client) lockSeq() uint64 {
 // locksRenewed applies an answered renew, sent at t0 when the table's seq
 // was seq0, to the locks granted before it. metad reports the generation
 // of the lock lease it extended (RespL.LockGen): every entry of this epoch
-// rides on that one lease, so a lock granted under it is held until t0 +
-// the lease, and one granted under another generation is lost (its lease
-// lapsed; a generation changes only then). With LockNone the epoch holds
-// no entry at all: locks of the live generation were released by this
-// mount's own range unlocks and are forgotten. Lost and stray locks metad
-// may still hold (judged lost by their bound while a renew was in flight)
-// are unlocked.
+// rides on that one lease and expires no later than it, so a lock granted
+// under it is held until t0 + the lease. A lock of another generation
+// (or none: LockNone, no entry left) is gone at metad: either its lease
+// lapsed (lost) or this mount released it itself (its own unlocks, the
+// last of which deletes the lease), which only can be when the lock's
+// bound has not passed (it cannot have expired yet): then it is forgotten.
+// Lost and stray locks metad may still hold (judged lost by their bound
+// while a renew was in flight) are unlocked.
 func (c *Client) locksRenewed(seq0 uint64, t0 time.Time, r *wire2.RespL) {
 	if r.LockTTL > 0 {
 		c.lockTTL.Store(r.LockTTL)
@@ -289,23 +290,18 @@ func (c *Client) locksRenewed(seq0 uint64, t0 time.Time, r *wire2.RespL) {
 			if live && (e.gen == r.LockGen || e.gen == 0) {
 				strays = append(strays, k)
 			}
-		case e.gen != 0 && e.gen == r.LockGen:
-			if r.LockNone {
-				t.forgetLockLocked(k) // released by our own range unlocks
-			} else {
-				extend(e)
-			}
-		case e.gen != 0:
-			c.markLostLocked(k, e, "its lock lease lapsed at metad (this mount could not renew it in time)")
+		case e.gen != 0 && e.gen == r.LockGen && !r.LockNone:
+			extend(e)
+		case e.gen != 0 && e.gen == r.LockGen: // live lease, no entry left
+			t.forgetLockLocked(k) // released by our own range unlocks
 		// granted by a metad that did not name a generation (an upgrade
-		// in progress): a live lease has adopted it; without one, it is
-		// gone, released by our own unlocks if it cannot have expired yet
-		case live:
+		// in progress): a live lease has adopted it
+		case e.gen == 0 && live:
 			extend(e)
 		case recv.Before(e.until):
-			t.forgetLockLocked(k)
+			t.forgetLockLocked(k) // cannot have expired: released by us
 		default:
-			c.markLostLocked(k, e, "metad no longer has it (it expired while this mount could not renew it)")
+			c.markLostLocked(k, e, "its lock lease lapsed at metad (this mount could not renew it in time)")
 		}
 	}
 	if r.LockRep {
