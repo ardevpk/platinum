@@ -3,6 +3,7 @@ package checker
 import (
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -11,10 +12,22 @@ import (
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
+// startMetad: memKV, or real FoundationDB with -tags fdb and SFS_FDB=1
+// (keys under a fresh "chk-*" prefix, wiped afterwards).
 func startMetad(t *testing.T) (string, string) {
 	cfg := metad.DefaultConfig()
 	cfg.Prefix, cfg.Chunks, cfg.Fsync = "chk", t.TempDir(), false
-	s, err := metad.New(cfg, metad.NewMemKV())
+	var kv metad.KV = metad.NewMemKV()
+	if os.Getenv("SFS_FDB") != "" {
+		k, err := metad.OpenKV("fdb", os.Getenv("SFS_FDB_CLUSTER"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Prefix = fmt.Sprintf("chk-%d", time.Now().UnixNano())
+		kv = k
+		t.Cleanup(func() { metad.Wipe(kv, cfg.Prefix, "v") })
+	}
+	s, err := metad.New(cfg, kv)
 	if err != nil {
 		t.Fatal(err)
 	}
