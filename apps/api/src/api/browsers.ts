@@ -6,6 +6,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { browserProfilesRoute } from './browserProfiles';
 import { profileLoader } from '../browsers/profiles';
+import { ProxyInput, checkProxy } from '../browsers/proxy';
 import { audit } from '../audit';
 import { browsersEnabled } from '../config';
 import type { AuthCtx } from '../auth';
@@ -22,6 +23,8 @@ const CreateBody = z.object({
   idle_timeout_minutes: z.number().int().min(0).max(43200).optional(),
   region: z.string().min(1).max(64).optional(),
   profile_id: z.string().min(1).max(64).optional(),
+  // Its credentials are never echoed: not in a read, a log, an audit row or an error.
+  proxy: ProxyInput.optional(),
 }).strict();
 
 const CdpBody = z.object({
@@ -77,6 +80,8 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     try {
       // A profile is checked before any sandbox exists; its state loads once Chromium answers.
       const { profile_id, ...input } = parsed.data;
+      // A proxy this installation cannot serve is refused before anything is made.
+      if (input.proxy) checkProxy(input.proxy);
       const prepare = profile_id ? await profileLoader(auth, profile_id) : undefined;
       const out = await held(c, () => createBrowser(auth, { ...input, prepare }, idemKey));
       await audit(c, 'browser.create', on(out.body.id, true));
