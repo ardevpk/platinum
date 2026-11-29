@@ -54,24 +54,34 @@ export type Fingerprint = {
   navigatorPlatform: string;
   /** navigator.languages; the first is the locale. */
   languages: string[];
-  /** Accept-Language as Chromium writes it from --accept-lang. */
+  /** Chromium's --accept-lang: the languages, from which it writes Accept-Language (with q-values). */
   acceptLanguage: string;
   timezone: string;
   screen: { width: number; height: number };
+  /** The screen less the OS's own bars (a taskbar, a menu bar): screen.avail*. */
+  workArea: { top: number; bottom: number };
+  /** The browser window: the work area, capped so a large screen does not cost the software
+   *  renderer more pixels per frame (a window smaller than its screen is an ordinary sight). */
+  window: { width: number; height: number };
   hardwareConcurrency: number;
   deviceMemory: number;
   webgl: { vendor: string; renderer: string };
+  /** navigator.connection.rtt (ms, a multiple of 25 like Chrome's) and downlink (Mbit/s). */
+  network: { rtt: number; downlink: number };
+  /** speechSynthesis.getVoices(): what Chrome on this platform lists with no speech service of
+   *  the guest's own (its network voices, plus the OS's local ones). */
+  voices: { name: string; lang: string; local: boolean; default?: boolean }[];
 };
 
 // ── the draw ────────────────────────────────────────────────────────────────
 
-/** Deterministic: the same seed and label give the same pick. */
+/** Deterministic: the same seed and label give the same pick, whatever else is drawn, so a new
+ *  field does not move the old ones. */
 function picker(seed: string) {
-  let n = 0;
-  const next = () => createHash('sha256').update(`${FINGERPRINT_VERSION}:${seed}:${n++}`).digest().readUInt32BE(0) / 2 ** 32;
-  return <T>(items: readonly (readonly [T, number])[]): T => {
+  const unit = (label: string) => createHash('sha256').update(`${FINGERPRINT_VERSION}:${seed}:${label}`).digest().readUInt32BE(0) / 2 ** 32;
+  return <T>(label: string, items: readonly (readonly [T, number])[]): T => {
     const total = items.reduce((s, [, w]) => s + w, 0);
-    let r = next() * total;
+    let r = unit(label) * total;
     for (const [v, w] of items) { if ((r -= w) < 0) return v; }
     return items[items.length - 1][0];
   };
@@ -86,6 +96,47 @@ const SCREENS: Record<Platform, readonly (readonly [{ width: number; height: num
     [{ width: 1600, height: 900 }, 8], [{ width: 1680, height: 1050 }, 7]],
   mac: [[{ width: 1440, height: 900 }, 40], [{ width: 1680, height: 1050 }, 20], [{ width: 1920, height: 1080 }, 25], [{ width: 2560, height: 1440 }, 15]],
 };
+
+/** The OS bars, by platform: a Windows taskbar at the bottom, a macOS menu bar and a GNOME top bar. */
+const WORK_AREA: Record<Platform, { top: number; bottom: number }> = {
+  windows: { top: 0, bottom: 48 }, mac: { top: 25, bottom: 0 }, linux: { top: 32, bottom: 0 },
+};
+/** The largest window drawn: 1920x1080's pixels, the guest's default before fingerprints. */
+const MAX_WINDOW = { width: 1920, height: 1080 };
+
+const RTTS: readonly (readonly [number, number])[] = [[50, 40], [75, 20], [100, 25], [150, 15]];
+const DOWNLINKS: readonly (readonly [number, number])[] = [[10, 50], [5.65, 15], [8.75, 15], [3.4, 20]];
+
+// Chrome's network voices (listed by Chrome on every desktop OS), then the OS's own local voices.
+const NETWORK_VOICES: { name: string; lang: string }[] = [
+  ['Google Deutsch', 'de-DE'], ['Google US English', 'en-US'], ['Google UK English Female', 'en-GB'],
+  ['Google UK English Male', 'en-GB'], ['Google español', 'es-ES'], ['Google español de Estados Unidos', 'es-US'],
+  ['Google français', 'fr-FR'], ['Google हिन्दी', 'hi-IN'], ['Google Bahasa Indonesia', 'id-ID'],
+  ['Google italiano', 'it-IT'], ['Google 日本語', 'ja-JP'], ['Google 한국의', 'ko-KR'], ['Google Nederlands', 'nl-NL'],
+  ['Google polski', 'pl-PL'], ['Google português do Brasil', 'pt-BR'], ['Google русский', 'ru-RU'],
+  ['Google 普通话（中国大陆）', 'zh-CN'], ['Google 粤語（香港）', 'zh-HK'], ['Google 國語（臺灣）', 'zh-TW'],
+].map(([name, lang]) => ({ name, lang }));
+const LOCAL_VOICES: Record<Platform, { name: string; lang: string }[]> = {
+  linux: [],
+  windows: [['Microsoft David - English (United States)', 'en-US'], ['Microsoft Mark - English (United States)', 'en-US'],
+    ['Microsoft Zira - English (United States)', 'en-US']].map(([name, lang]) => ({ name, lang })),
+  mac: [['Samantha', 'en-US'], ['Alex', 'en-US'], ['Daniel', 'en-GB'], ['Karen', 'en-AU'], ['Moira', 'en-IE'],
+    ['Rishi', 'en-IN'], ['Tessa', 'en-ZA'], ['Anna', 'de-DE'], ['Thomas', 'fr-FR'], ['Monica', 'es-ES'],
+    ['Alice', 'it-IT'], ['Kyoko', 'ja-JP'], ['Yuna', 'ko-KR'], ['Xander', 'nl-NL'], ['Luciana', 'pt-BR']].map(([name, lang]) => ({ name, lang })),
+};
+
+/** The OS's local voices, then Chrome's network voices. The default is the OS's voice for the
+ *  locale (else its first); with no local voices, the network voice for the locale (else for its
+ *  language, else US English). Which voice a real Chrome marks default here is not verified. */
+function voicesFor(platform: Platform, locale: string): Fingerprint['voices'] {
+  const local = LOCAL_VOICES[platform];
+  const lang = locale.split('-')[0];
+  const lead = local.length ? (local.find((v) => v.lang === locale) ?? local[0])
+    : NETWORK_VOICES.find((v) => v.lang === locale) ?? NETWORK_VOICES.find((v) => v.lang.split('-')[0] === lang)
+      ?? NETWORK_VOICES.find((v) => v.lang === 'en-US');
+  return [...local.map((v) => ({ ...v, local: true })), ...NETWORK_VOICES.map((v) => ({ ...v, local: false }))]
+    .map((v) => v.name === lead?.name ? { ...v, default: true } : v);
+}
 
 const CORES: readonly (readonly [number, number])[] = [[4, 25], [8, 40], [12, 15], [16, 20]];
 const MEMORY: readonly (readonly [number, number])[] = [[8, 85], [4, 15]];
@@ -206,23 +257,32 @@ export function fingerprintFor(seed: string, input: FingerprintInput = {}, fullV
     : country.languages;
   const acceptLanguage = languages.join(',');
   const { brands, fullVersionList } = chromeBrands(major, fullVersion);
+  const screen = pick('screen', SCREENS[platform]);
+  const workArea = WORK_AREA[platform];
   return {
     v: FINGERPRINT_VERSION,
     platform,
     userAgent: `Mozilla/5.0 (${os.ua}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`,
     uaMetadata: {
       brands, fullVersionList, fullVersion,
-      platform: os.ch, platformVersion: pick(os.versions), architecture: os.arch, model: '',
+      platform: os.ch, platformVersion: pick('os', os.versions), architecture: os.arch, model: '',
       mobile: false, bitness: '64', wow64: false, formFactors: ['Desktop'],
     },
     navigatorPlatform: os.navigator,
     languages,
     acceptLanguage,
-    timezone: input.timezone ?? pick(country.zones),
-    screen: pick(SCREENS[platform]),
-    hardwareConcurrency: pick(CORES),
-    deviceMemory: pick(MEMORY),
-    webgl: pick(GPUS[platform]),
+    timezone: input.timezone ?? pick('zone', country.zones),
+    screen,
+    workArea,
+    window: {
+      width: Math.min(screen.width, MAX_WINDOW.width),
+      height: Math.min(screen.height - workArea.top - workArea.bottom, MAX_WINDOW.height),
+    },
+    hardwareConcurrency: pick('cores', CORES),
+    deviceMemory: pick('memory', MEMORY),
+    webgl: pick('gpu', GPUS[platform]),
+    network: { rtt: pick('rtt', RTTS), downlink: pick('downlink', DOWNLINKS) },
+    voices: voicesFor(platform, languages[0]),
   };
 }
 
@@ -237,7 +297,9 @@ export function fingerprintEnv(fp: Fingerprint): Record<string, string> {
     PT_BROWSER_LANG: fp.languages[0],
     PT_BROWSER_ACCEPT_LANG: fp.acceptLanguage,
     PT_BROWSER_TZ: fp.timezone,
-    PT_BROWSER_SCREEN: `${fp.screen.width}x${fp.screen.height}`,
+    // Chromium's headless --screen-info: the screen and its work area's insets.
+    PT_BROWSER_SCREEN: `{0,0 ${fp.screen.width}x${fp.screen.height} workAreaTop=${fp.workArea.top} workAreaBottom=${fp.workArea.bottom}}`,
+    PT_BROWSER_WINDOW: `${fp.window.width},${fp.window.height}`,
     PT_BROWSER_FP: Buffer.from(JSON.stringify(fp)).toString('base64'),
   };
 }
