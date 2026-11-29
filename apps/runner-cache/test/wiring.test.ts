@@ -125,10 +125,21 @@ describe('the rest of the results URL', () => {
     expect(got).toEqual([{ method: 'POST', path: `${path}?q=1`, auth: 'Bearer rt', body: '{"name":"a"}' }]);
   });
 
-  test('results service unreachable: 502, the cache itself unaffected', async () => {
+  test('results service unreachable: 502, and /healthz says so, so jobs bypass the cache', async () => {
     const url = stack('http://127.0.0.1:9');
     expect((await fetch(`${url}/twirp/github.actions.results.api.v1.ArtifactService/CreateArtifact`, { method: 'POST', body: '{}' })).status).toBe(502);
-    expect((await fetch(`${url}/healthz`)).status).toBe(200);
+    expect((await fetch(`${url}/healthz`)).status).toBe(503);
+  });
+
+  test('/healthz: ok only while the rest of the results URL reaches the results service', async () => {
+    const gh = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response('404 page not found\n', { status: 404 }) });
+    stops.push(() => gh.stop(true));
+    const ok = await fetch(`${stack(`http://127.0.0.1:${gh.port}`)}/healthz`);
+    expect([ok.status, await ok.text()]).toEqual([200, 'ok\n']);
+    // No upstream: an artifact call would be this cache's own 404, never GitHub's answer.
+    const off = stack('');
+    expect((await fetch(`${off}/healthz`)).status).toBe(503);
+    expect((await fetch(`${off}/twirp/github.actions.results.api.v1.ArtifactService/CreateArtifact`, { method: 'POST', body: '{}' })).status).toBe(404);
   });
 
   test('metrics are for operators on the host, not guests', async () => {
