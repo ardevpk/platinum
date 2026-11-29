@@ -690,9 +690,10 @@ func (v *Volume) unlease(cid, ep string, dir, gen uint64) (*wire2.RespL, int) {
 // re-grant must abort it) and moves each expiry with an atomic max, so it
 // conflicts with nothing a data batch or another renew writes. Lock
 // renewal, which reads hot lock rows, runs in its own transaction after.
-// With report (ReqL.LockReport) the answer lists the lock entries that
-// transaction extended (RespL.LockRep), so the client learns which of its
-// locks expired while it could not renew them.
+// With report (ReqL.LockReport) the answer names the lock lease that
+// transaction extended (RespL.LockRep, LockGen; 0 once it lapsed) and
+// whether the client holds any entry (LockNone), so the client learns
+// which of its locks expired while it could not renew them.
 func (v *Volume) renew(cid, ep string, done uint64, report bool) (*wire2.RespL, int) {
 	t0 := time.Now()
 	renewEnd := v.srv.live.renewBegin(t0) // the lease renewal only, not the lock renewal below
