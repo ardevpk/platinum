@@ -93,6 +93,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `idle_timeout_minutes` | Pause after this many idle minutes. `0` (the default) never pauses. At most 43200. |
 | `region` | Optional [region](regions.md) to run in. |
 | `profile_id` | A [saved profile](#saved-profiles) to start from, already signed in. |
+| `fingerprint` | The desktop the browser presents. See [Fingerprint](#fingerprint). `false` turns it off. |
 | `Idempotency-Key` header | 8 to 255 characters. A retry with the same key returns the same browser with a fresh CDP URL. The CLI has no flag for it. |
 
 ## Connect
@@ -350,6 +351,37 @@ List, get, and delete profiles with `profiles.list`, `profiles.get`, and `profil
 |---|---|
 | Cookies, including `httpOnly` and session cookies | Partitioned cookies |
 | `localStorage` for each site that has any | `sessionStorage`, IndexedDB, service workers, cache, history |
+
+## Fingerprint
+
+Every browser presents one consistent desktop Chrome. The user agent and client hints have no
+`HeadlessChrome` and agree with the platform. The browser also reports a real screen and window
+size, core and memory counts, a WebGL GPU, languages, locale, timezone, network figures and
+speech voices. The same values hold in every page, frame and worker, whatever client library
+you connect with.
+
+The fingerprint is drawn from the saved profile when you pass `profile_id`, and from the browser
+otherwise. So every browser you start from one profile is the same machine.
+
+| Field | Meaning |
+|---|---|
+| `country` | ISO 3166-1 alpha-2, such as `DE`. Picks the languages and the timezone. Give your proxy's exit country. Default `US`. |
+| `timezone` | IANA timezone, such as `Europe/Berlin`. Overrides the country's. |
+| `locale` | BCP 47 locale, such as `de-DE`. Overrides the country's first language. |
+| `platform` | `linux` (the default, the browser's real OS), `windows` or `mac`. |
+
+```bash
+curl -X POST https://api.platinum.dev/v1/browsers \
+  -H "Authorization: Bearer $PLATINUM_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"profile_id": "'$PROFILE_ID'", "fingerprint": {"country": "DE"}}'
+```
+
+Pass `"fingerprint": false` if your client applies a fingerprint of its own.
+
+While the fingerprint is on, `console.table` reaches your client as a `console.log` message. And
+while a page has its own `Error.prepareStackTrace`, an `Error` it logs arrives as its
+`Name: message` text. The page sees no difference.
 
 ## Security
 

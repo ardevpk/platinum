@@ -29,7 +29,7 @@
 //    (a browser without its fingerprint beats no browser), and it is opened again.
 
 'use strict';
-const http = require('http'), net = require('net'), fs = require('fs'), path = require('path');
+const http = require('http'), net = require('net'), path = require('path');
 
 const PORT = Number(process.env.PT_PROXY_PORT || 3000);
 const CHROMIUM_PORT = Number(process.env.PT_CHROMIUM_PORT || 9222);
@@ -101,7 +101,7 @@ function matchVersion(f, product) {
 
 // ── the injector session ────────────────────────────────────────────────────
 
-const injector = { ws: null, ready: null, version: null, attached: 0 };
+const injector = { ws: null, ready: null };
 let markReady = () => {};
 const resetReady = () => { injector.ready = new Promise((r) => { markReady = r; }); };
 resetReady();
@@ -144,7 +144,6 @@ function startInjector() {
   /** Everything for one target, sent in one go (a session runs its commands in order), the
    *  release last. A command a target type does not have answers an error, which is ignored. */
   function prepare(ws, f, { sessionId: s, targetInfo: t, waitingForDebugger }) {
-    injector.attached++;
     const q = (method, params) => send(ws, method, params, s);
     const ua = { userAgent: f.userAgent, platform: f.navigatorPlatform, userAgentMetadata: f.uaMetadata };
     const all = [];
