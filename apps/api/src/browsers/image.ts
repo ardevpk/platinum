@@ -163,6 +163,15 @@ const DROP_IMAGE_CA = `if [ -f ${CA_FILE} ]; then
   find /etc/ssl/certs -xtype l -delete
 fi`;
 
+/** The image's managed Chromium policy blocks notifications and geolocation for every site
+ *  (DefaultNotificationsSetting and DefaultGeolocationSetting 2): Notification.permission reads
+ *  "denied" before a page ever asks, which is how a headless browser looks. Both lines go at
+ *  boot, so a site sees the "default" and "prompt" a desktop Chrome starts with (a headless
+ *  prompt is never answered, so nothing is granted). Each key is on a line of its own between
+ *  others, so the file stays valid JSON; the rest of the policy is left as it is. */
+const POLICY_FILE = '/etc/chromium/policies/managed/policy.json';
+const UNBLOCK_PERMISSIONS = `[ -f ${POLICY_FILE} ] && sed -i '/"DefaultNotificationsSetting"\\|"DefaultGeolocationSetting"/d' ${POLICY_FILE}`;
+
 /**
  * What the template runs instead of the image's entrypoint (which starts a display server,
  * dbus, an audio server, a WebDriver server and an HTTP API that runs commands as root, none of
@@ -195,6 +204,7 @@ fi`;
 export const BROWSER_SUPERVISOR = `exec >>${APP_LOG} 2>&1
 R=${RUN_DIR}
 ${DROP_IMAGE_CA}
+${UNBLOCK_PERMISSIONS}
 rm -rf $R; [ -L ${PROFILE_DIR} ] && rm -f ${PROFILE_DIR}
 mkdir -p ${PROFILE_DIR} $R || exit 1
 echo ${Buffer.from(CDP_PROXY_JS).toString('base64')} | base64 -d >$R/cdp-proxy.js

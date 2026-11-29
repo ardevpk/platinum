@@ -102,6 +102,14 @@ test('root never writes through a path the browser user could have redirected', 
   expect(BROWSER_SUPERVISOR).not.toMatch(/chown (?!-h)/);
 });
 
+test('the image\'s policy stops blocking notifications and geolocation, and stays valid JSON', () => {
+  const line = BROWSER_SUPERVISOR.split('\n').find((l) => l.includes('policies/managed/policy.json'))!;
+  const f = join(dir, 'policy.json');
+  writeFileSync(f, '{\n  "PasswordManagerEnabled": false,\n  "DefaultNotificationsSetting": 2,\n  "DefaultGeolocationSetting": 2,\n  "TranslateEnabled": false\n}\n');
+  expect(Bun.spawnSync(['sh', '-c', line.replaceAll('/etc/chromium/policies/managed/policy.json', f)]).exitCode).toBe(0);
+  expect(JSON.parse(readFileSync(f, 'utf8'))).toEqual({ PasswordManagerEnabled: false, TranslateEnabled: false });
+});
+
 test('the image\'s proxy CA leaves the system bundle and nothing else is dropped', () => {
   const m = BROWSER_SUPERVISOR.match(/awk -v k="\$k" '([^']+)'/);
   expect(m).not.toBeNull();

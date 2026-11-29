@@ -13,6 +13,7 @@ import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
 import { BROWSER_TEMPLATE, BROWSER_TEMPLATE_BUILD, envFor } from '../browsers/image';
+import { fingerprintFor } from '../browsers/fingerprint';
 
 // Profiles are sealed under secrets.ts's key.
 process.env.PT_SECRETS_KEY ??= '5e'.repeat(32);
@@ -153,6 +154,27 @@ dbTest('off: every /v1/browsers route is a 404 before any handler runs', async (
   }
 });
 
+dbTest('a fingerprint follows the caller\'s country, false sends none, and a bad one is a 400 before any sandbox', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  calls.length = 0;
+  const de = await call(orgA, 'POST', '/v1/browsers', { name: 'fp-de', fingerprint: { country: 'DE' } });
+  expect(de.status).toBe(201);
+  expect(calls[0].body.envVars.PT_BROWSER_TZ).toBe('Europe/Berlin');
+  expect(calls[0].body.envVars.PT_BROWSER_LANG).toBe('de-DE');
+  calls.length = 0;
+  const none = await call(orgA, 'POST', '/v1/browsers', { name: 'fp-none', fingerprint: false });
+  expect(none.status).toBe(201);
+  expect(calls[0].body.envVars).toBeUndefined();
+  calls.length = 0;
+  for (const fingerprint of [{ country: 'XX' }, { timezone: 'Mars/Base' }, { platform: 'beos' }, { extra: 1 }, true]) {
+    const bad = await call(orgA, 'POST', '/v1/browsers', { fingerprint });
+    expect(bad.status).toBe(400);
+  }
+  expect(calls).toHaveLength(0);
+  for (const b of [de, none]) await call(orgA, 'DELETE', `/v1/browsers/${b.body.id}`);
+});
+
 dbTest('another org cannot read, pause, mint for or delete a browser', async () => {
   await setFlag(true);
   bootState = 'running';
@@ -163,8 +185,11 @@ dbTest('another org cannot read, pause, mint for or delete a browser', async () 
   expect(created.body.cdp_url).toMatch(/^wss?:\/\/3000-.*\?t=.+/);
   // The create exposed the port while running: no second round trip for it.
   expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(['POST /']);
-  // The current image takes no sandbox env: everything is in its recipe.
-  expect(calls[0].body.envVars).toBeUndefined();
+  // The current image takes only the fingerprint as sandbox env, drawn from the browser (no profile).
+  const env = calls[0].body.envVars;
+  expect(Object.keys(env).sort()).toEqual(['PT_BROWSER_ACCEPT_LANG', 'PT_BROWSER_FP', 'PT_BROWSER_LANG', 'PT_BROWSER_SCREEN', 'PT_BROWSER_TZ', 'PT_BROWSER_UA', 'PT_BROWSER_WINDOW']);
+  expect(env.PT_BROWSER_UA).not.toContain('Headless');
+  expect(JSON.parse(Buffer.from(env.PT_BROWSER_FP, 'base64').toString())).toEqual(fingerprintFor(created.body.id));
   const id = created.body.id;
 
   calls.length = 0;
