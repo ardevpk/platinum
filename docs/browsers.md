@@ -93,6 +93,7 @@ curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
 | `idle_timeout_minutes` | Pause after this many idle minutes. `0` (the default) never pauses. At most 43200. |
 | `region` | Optional [region](regions.md) to run in. |
 | `profile_id` | A [saved profile](#saved-profiles) to start from, already signed in. |
+| `proxy` | Route the browser through a [proxy](#use-a-proxy): your own, or the managed residential proxy. |
 | `Idempotency-Key` header | 8 to 255 characters. A retry with the same key returns the same browser with a fresh CDP URL. The CLI has no flag for it. |
 
 ## Connect
@@ -351,6 +352,48 @@ List, get, and delete profiles with `profiles.list`, `profiles.get`, and `profil
 | Cookies, including `httpOnly` and session cookies | Partitioned cookies |
 | `localStorage` for each site that has any | `sessionStorage`, IndexedDB, service workers, cache, history |
 
+## Use a proxy
+
+Pass `proxy` to `create` to send the browser's traffic through a proxy. The browser then presents the proxy's exit country: its timezone, `navigator.language`, `Intl` formats, and `Accept-Language` follow it. WebRTC sends no UDP around the proxy, so a page cannot read the browser's real address from ICE candidates. HTTP/3 is off, because it is UDP.
+
+Bring your own HTTP, HTTPS, or SOCKS5 proxy:
+
+```ts
+const browser = await client.browsers.create({
+  proxy: { server: 'socks5://proxy.example.com:1080', username: 'me', password: process.env.PROXY_PASSWORD, country: 'DE' },
+});
+console.log(browser.proxy); // { type: 'custom', server: 'socks5://proxy.example.com:1080', authenticated: true, exit_ip: '…', country: 'DE', timezone: 'Europe/Berlin', locale: 'de-DE' }
+```
+
+```python
+browser = client.browsers.create(proxy={"server": "http://proxy.example.com:8080", "username": "me", "password": os.environ["PROXY_PASSWORD"]})
+```
+
+Or use the managed residential proxy, the same one sandboxes use with [`network.residential_proxy`](networking.md):
+
+```bash
+curl -X POST https://api.platinum.dev/v1/browsers \
+  -H "Authorization: Bearer $PLATINUM_API_KEY" -H "Content-Type: application/json" \
+  -d '{"proxy": {"type": "managed", "country": "US"}}'
+```
+
+| Field | Meaning |
+|---|---|
+| `type` | `custom` (the default when `server` is given) or `managed`. |
+| `server` | `http://`, `https://`, or `socks5://` with host and port. Credentials can go in it (`http://user:pass@host:port`) instead of `username` and `password`, not both. |
+| `username`, `password` | At most 255 bytes each. |
+| `country` | ISO 3166-1 alpha-2, such as `US`. For your own proxy, it sets the timezone and languages; without it they follow the country an exit-IP lookup through the proxy reports. For `managed`, it picks the exit country. |
+
+Before `create` returns, the browser makes one HTTPS request through the proxy to learn the exit IP and its country. A proxy that refuses the credentials fails the create with `proxy_auth_failed`. A proxy that cannot be reached fails it with `proxy_unreachable`. Nothing is left behind either way.
+
+Notes:
+
+- Reads show `proxy` without the username or password. They are stored encrypted and never logged or returned.
+- Your own proxy is reached from inside the browser's VM, so it must be reachable from the internet. Chromium resolves no hostnames itself; the proxy does.
+- Chromium's own background requests also go through the proxy.
+- The managed proxy is billed per GiB like [the residential proxy for sandboxes](billing.md), and needs an organization that has bought credits. As for sandboxes, it carries ports 80 and 443. Hosts in the residential proxy's default bypass list, such as `github.com` and `*.platinum.dev`, are reached directly.
+- The proxy is set at create and cannot be changed. Create a new browser to use a different one.
+
 ## Security
 
 A CDP URL gives full control of the browser, including its cookies and signed-in sessions. Treat it like a password and keep it out of logs and source control.
@@ -382,6 +425,11 @@ Errors use the standard `{ error, code }` shape.
 | `in_progress` | 409 | A create with this `Idempotency-Key` is still running. Retry shortly. |
 | `name_taken` | 409 | A profile with that name already exists in your organization. |
 | `payload_too_large` | 413 | The profile state is over 4 MiB. |
+| `proxy_invalid` | 400 | The `proxy` is not a valid server, or gives the credentials twice. |
+| `proxy_auth_failed` | 400 | The proxy refused the username and password. Nothing is left behind. |
+| `residential_proxy_unavailable` | 400 | The managed proxy is not available on this deployment. |
+| `residential_proxy_requires_payment` | 402 | The managed proxy needs an organization that has bought credits. |
+| `proxy_unreachable` | 502 | The proxy could not be reached, or refused the connection. Nothing is left behind. |
 | `browser_init_failed` | 502 | The browser did not become ready. Nothing is left behind; create again. |
 | `browser_profile_load_failed` | 502 | The profile could not be loaded into the new browser. Nothing is left behind. |
 | `browser_profile_save_failed` | 502 | The browser's state could not be read. The profile is unchanged. |
