@@ -3,6 +3,7 @@ package checker
 import (
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -11,10 +12,24 @@ import (
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
+// testKV: the memory store, or PostgreSQL when SFS_PG names a DSN (a
+// random key prefix per test; SFS_PG_CREATE=1 for a scratch database).
+func testKV(t *testing.T, prefix string) (metad.KV, string) {
+	if dsn := os.Getenv("SFS_PG"); dsn != "" {
+		kv, err := metad.OpenKV("pg", dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return kv, fmt.Sprintf("%s%d", prefix, time.Now().UnixNano())
+	}
+	return metad.NewMemKV(), prefix
+}
+
 func startMetad(t *testing.T) (string, string) {
 	cfg := metad.DefaultConfig()
-	cfg.Prefix, cfg.Chunks, cfg.Fsync = "chk", t.TempDir(), false
-	s, err := metad.New(cfg, metad.NewMemKV())
+	kv, prefix := testKV(t, "chk")
+	cfg.Prefix, cfg.Chunks, cfg.Fsync = prefix, t.TempDir(), false
+	s, err := metad.New(cfg, kv)
 	if err != nil {
 		t.Fatal(err)
 	}

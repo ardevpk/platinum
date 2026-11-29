@@ -118,7 +118,15 @@ func runAckedOnce(t *testing.T, seed int64) *AckedReport {
 	cfg := metad.DefaultConfig()
 	cfg.Prefix, cfg.Chunks, cfg.Fsync = "acked", t.TempDir(), false
 	cfg.LeaseTTL, cfg.Cool = 2*time.Second, time.Second
-	s, err := metad.New(cfg, metad.NewMemKV())
+	var kv metad.KV = metad.NewMemKV()
+	if dsn := os.Getenv("SFS_PG"); dsn != "" { // PostgreSQL (SFS_PG_CREATE=1 for a scratch database)
+		var err error
+		if kv, err = metad.OpenKV("pg", dsn); err != nil {
+			t.Fatal(err)
+		}
+		cfg.Prefix = fmt.Sprintf("acked%d", time.Now().UnixNano())
+	}
+	s, err := metad.New(cfg, kv)
 	if err != nil {
 		t.Fatal(err)
 	}
