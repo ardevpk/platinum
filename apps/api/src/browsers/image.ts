@@ -28,7 +28,7 @@ const CHROMIUM_CDP_PORT = 9222;
 const RUN_DIR = '/run/pt-browser';
 /** Per-browser launch settings, written by the control plane (browsers/proxy.ts) and read by the
  *  supervisor at each Chromium start. Root's, on the root disk so a pause or a cold boot keeps it:
- *  `flags` (more Chromium flags, one line), `tz` (an IANA zone), `upstream.json` (the proxy
+ *  `flags` (more Chromium flags, one line), `env` (TZ= and LANG= for Chromium, one line), `upstream.json` (the proxy
  *  forwarder's config with the upstream's credentials, owned by `nobody` alone). */
 export const LAUNCH_DIR = '/var/lib/pt-browser-launch';
 /** The in-guest proxy forwarder (proxyGuest.ts) on 127.0.0.1, when the browser has a proxy. */
@@ -46,7 +46,7 @@ const APP_LOG = '/var/log/pt-app.log';
  * sandbox needs unprivileged user namespaces, which this change has not proven in our guest
  * (browsers.fence records whether the guest allows them).
  */
-const CHROMIUM_FLAGS = [
+export const CHROMIUM_FLAGS = [
   '--headless=new', `--remote-debugging-port=${CHROMIUM_CDP_PORT}`, `--user-data-dir=${PROFILE_DIR}`,
   '--window-size=1920,1080', '--autoplay-policy=no-user-gesture-required',
   '--disable-background-networking', '--disable-component-update',
@@ -225,7 +225,7 @@ fi`;
  *
  * Chromium's log goes to the app log, which is copied aside and truncated past LOG_CAP_BYTES.
  *
- * Each Chromium start reads the browser's launch settings (LAUNCH_DIR): its extra flags and TZ,
+ * Each Chromium start reads the browser's launch settings (LAUNCH_DIR): its extra flags and env,
  * and, for a browser with a proxy, starts the proxy forwarder as `nobody` first (once; it is
  * restarted on its own when it exits). A browser without them starts as before.
  */
@@ -260,10 +260,8 @@ while :; do
     fw=$!
   fi
   x=; [ -f $L/flags ] && x=$(cat $L/flags)
-  tz=; [ -f $L/tz ] && tz=$(cat $L/tz)
-  if [ -n "$tz" ]; then TZ=$tz ${AS_BROWSER} /usr/bin/chromium ${CHROMIUM_FLAGS.join(' ')} $x &
-  else ${AS_BROWSER} /usr/bin/chromium ${CHROMIUM_FLAGS.join(' ')} $x &
-  fi
+  e=; [ -f $L/env ] && e=$(cat $L/env)
+  env $e ${AS_BROWSER} /usr/bin/chromium ${CHROMIUM_FLAGS.join(' ')} $x &
   c=$!
   bash $R/watch.sh $c &
   w=$!

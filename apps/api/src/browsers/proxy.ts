@@ -186,7 +186,7 @@ export function launchFlags(geo: Geo, proxy: 'custom' | 'managed' | null): strin
     flags.unshift(
       ...(proxy === 'custom' ? [`--proxy-server=http://127.0.0.1:${PROXY_FORWARDER_PORT}`] : []),
       // WebRTC goes through the proxy or not at all: no STUN from the guest's own address.
-      '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+      '--webrtc-ip-handling-policy=disable_non_proxied_udp',
       // HTTP/3 is UDP, which no proxy here carries (a managed proxy's host drops it).
       '--disable-quic',
     );
@@ -216,15 +216,28 @@ const sh = async (sandboxId: string, script: string, timeoutMs = 15_000) => {
 /** Kill Chromium; the supervisor starts it again within a second, reading the launch settings. */
 const RESTART_CHROMIUM = 'for d in /proc/[0-9]*; do case "$(cat "$d/comm" 2>/dev/null)" in chromium*|chrome*) kill -9 "${d#/proc/}" 2>/dev/null;; esac; done; true';
 
+/** The environment Chromium starts with for this geo: its timezone, and a LANG whose language
+ *  Chromium takes as its UI locale (what Intl formats with; --lang alone leaves Intl at en-US). */
+export function launchEnv(geo: Geo): string[] {
+  const env: string[] = [];
+  if (geo.timezone) env.push(`TZ=${geo.timezone}`);
+  if (LANG_TOKEN.test(geo.locale)) env.push(`LANG=${geo.locale.replace('-', '_')}.UTF-8`);
+  return env;
+}
+
+const PLAIN_FLAG = /^--[a-z0-9-]+(=[^\s'"`$\\;&|<>()]*)?$/;
+const PLAIN_ENV = /^(TZ|LANG)=[A-Za-z0-9_+\/.-]+$/;
+
 /**
  * Write the launch settings a Chromium start reads (image.ts LAUNCH_DIR) and restart Chromium
- * on them. The hook for anything that shapes how the browser starts: flags must be single words.
+ * on them. The hook for anything that shapes how the browser starts: each flag and each env
+ * entry must be one plain word, since the supervisor splits the files on whitespace.
  */
-export async function applyLaunch(sandboxId: string, launch: { flags: string[]; timezone: string | null }): Promise<void> {
-  if (launch.flags.some((f) => !/^--[a-z0-9-]+(=[^\s'"`$\\;&|<>()]*)?$/.test(f))) throw new Error('a launch flag is not one plain word');
+export async function applyLaunch(sandboxId: string, launch: { flags: string[]; env: string[] }): Promise<void> {
+  if (launch.flags.some((f) => !PLAIN_FLAG.test(f))) throw new Error('a launch flag is not one plain word');
+  if (launch.env.some((e) => !PLAIN_ENV.test(e))) throw new Error('a launch env entry is not TZ= or LANG= with a plain value');
   await writeFile(sandboxId, `${LAUNCH_DIR}/flags`, Buffer.from(launch.flags.join(' ') + '\n'), 0o644, 15_000);
-  if (launch.timezone) await writeFile(sandboxId, `${LAUNCH_DIR}/tz`, Buffer.from(launch.timezone + '\n'), 0o644, 15_000);
-  else await deletePath(sandboxId, `${LAUNCH_DIR}/tz`).catch(() => {});
+  await writeFile(sandboxId, `${LAUNCH_DIR}/env`, Buffer.from(launch.env.join(' ') + '\n'), 0o644, 15_000);
   await sh(sandboxId, RESTART_CHROMIUM);
 }
 
@@ -260,6 +273,6 @@ export async function applyProxy(sandboxId: string, p: ResolvedProxy): Promise<{
   }
   const lookup = answer.ok && answer.status >= 200 && answer.status < 300 ? parseLookup(answer.body) : null;
   const geo = launchGeo(p.country, lookup);
-  await applyLaunch(sandboxId, { flags: launchFlags(geo, p.type), timezone: geo.timezone });
+  await applyLaunch(sandboxId, { flags: launchFlags(geo, p.type), env: launchEnv(geo) });
   return { exitIp: lookup?.ip ?? null, geo };
 }

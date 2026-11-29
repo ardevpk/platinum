@@ -10,7 +10,7 @@ import net from 'node:net';
 import http from 'node:http';
 import { BROWSER_SUPERVISOR } from './image';
 import { PROXY_FORWARDER_JS } from './proxyGuest';
-import { checkProxy, forwarderConfig, launchFlags, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, registerManagedProxyProvider } from './proxy';
+import { checkProxy, forwarderConfig, launchEnv, launchFlags, openUpstream, parseServer, ProxyInput, proxyView, resolveProxy, sealUpstream, sandboxNetwork } from './proxy';
 import { launchGeo, parseLookup } from './geo';
 import { BrowserError } from './service';
 
@@ -41,23 +41,20 @@ test('a custom proxy is scheme://host:port with credentials beside it or in the 
   expect(ProxyInput.safeParse({ type: 'managed', country: 'USA' }).success).toBe(false);
 });
 
-test('managed proxies are refused with a clear 422 until a provider is registered', async () => {
-  const e = refusal(() => checkProxy(ProxyInput.parse({ type: 'managed', country: 'us' })));
-  expect([e.status, e.code]).toEqual([422, 'managed_proxy_not_configured']);
-  registerManagedProxyProvider({
-    name: 'test', countries: ['US'],
-    upstream: async ({ browserId, country }) => ({ scheme: 'http', host: 'gw.test', port: 8000, username: `${browserId}-${country}`, password: SECRET }),
-  });
-  try {
-    expect(refusal(() => checkProxy(ProxyInput.parse({ type: 'managed', country: 'DE' }))).code).toBe('proxy_country_unavailable');
-    const p = await resolveProxy(ProxyInput.parse({ type: 'managed', country: 'us' }), { orgId: 'o', browserId: 'brw_1' });
-    expect(p.upstream.username).toBe('brw_1-US');
-    expect(proxyView(p)).toEqual({ type: 'managed', server: 'managed', authenticated: true, exit_ip: null, country: 'US', timezone: null, locale: null });
-  } finally { registerManagedProxyProvider(null); }
+test('a managed proxy is the sandbox residential proxy, with the exit country lower-cased for it', () => {
+  const p = resolveProxy(ProxyInput.parse({ type: 'managed', country: 'us' }));
+  expect(p).toEqual({ type: 'managed', country: 'US' });
+  expect(sandboxNetwork(p)).toEqual({ network: { residential_proxy: { country: 'us' } } });
+  expect(sandboxNetwork(resolveProxy(ProxyInput.parse({ type: 'managed' })))).toEqual({ network: { residential_proxy: true } });
+  // A custom proxy leaves the sandbox network alone: the guest forwarder carries it.
+  expect(sandboxNetwork(resolveProxy(ProxyInput.parse({ server: 'http://p:1' })))).toEqual({});
+  expect(sandboxNetwork(null)).toEqual({});
+  expect(proxyView(p)).toEqual({ type: 'managed', server: null, authenticated: false, exit_ip: null, country: 'US', timezone: null, locale: null });
 });
 
 test('reads show the server and nothing that signs in; the credentials are only ever sealed', async () => {
-  const p = await resolveProxy(ProxyInput.parse({ server: 'socks5://p.example:1080', username: 'alice', password: SECRET, country: 'de' }), { orgId: 'o', browserId: 'b' });
+  const p = resolveProxy(ProxyInput.parse({ server: 'socks5://p.example:1080', username: 'alice', password: SECRET, country: 'de' }));
+  if (p.type !== 'custom') throw new Error('custom');
   const v = proxyView(p, { exitIp: '203.0.113.9', geo: launchGeo('DE') });
   expect(v).toEqual({ type: 'custom', server: 'socks5://p.example:1080', authenticated: true, exit_ip: '203.0.113.9', country: 'DE', timezone: 'Europe/Berlin', locale: 'de-DE' });
   expect(JSON.stringify(v)).not.toMatch(/alice|hunter2/);
@@ -78,15 +75,21 @@ test('the geo follows the exit: the lookup zone within the country, else the cou
   expect(launchGeo('US', { country: 'US', timezone: 'Not/AZone' }).timezone).toBe('America/New_York');
   expect(launchGeo(null, null)).toEqual({ country: null, timezone: null, locale: 'en-US', languages: ['en-US', 'en'] });
   expect(parseLookup({ query: '1.2.3.4', countryCode: 'BR', timezone: 'America/Sao_Paulo' })).toEqual({ ip: '1.2.3.4', country: 'BR', timezone: 'America/Sao_Paulo' });
-  expect(launchFlags(launchGeo('DE'), true)).toEqual([
-    '--proxy-server=http://127.0.0.1:18120', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+  expect(launchFlags(launchGeo('DE'), 'custom')).toEqual([
+    '--proxy-server=http://127.0.0.1:18120', '--webrtc-ip-handling-policy=disable_non_proxied_udp', '--disable-quic',
     '--lang=de-DE', '--accept-lang=de-DE,de,en-US,en',
   ]);
+  expect(launchFlags(launchGeo('JP'), 'managed')).toEqual([
+    '--webrtc-ip-handling-policy=disable_non_proxied_udp', '--disable-quic', '--lang=ja-JP', '--accept-lang=ja-JP,ja,en-US,en',
+  ]);
+  expect(launchFlags(launchGeo(null), null)).toEqual(['--lang=en-US', '--accept-lang=en-US,en']);
+  expect(launchEnv(launchGeo('DE'))).toEqual(['TZ=Europe/Berlin', 'LANG=de_DE.UTF-8']);
+  expect(launchEnv(launchGeo(null))).toEqual(['LANG=en_US.UTF-8']);
 });
 
 test('the supervisor starts the forwarder as nobody and Chromium with the launch settings', () => {
   expect(BROWSER_SUPERVISOR).toContain('setpriv --reuid=nobody --regid=nogroup --clear-groups -- node $R/fwd.js serve $L/upstream.json');
-  expect(BROWSER_SUPERVISOR).toContain('TZ=$tz HOME=/var/lib/platinum-browser setpriv --reuid=kernel');
+  expect(BROWSER_SUPERVISOR).toContain('env $e HOME=/var/lib/platinum-browser setpriv --reuid=kernel');
   expect(BROWSER_SUPERVISOR).toMatch(/--use-mock-keychain \$x &/);
   const m = BROWSER_SUPERVISOR.match(/echo ([A-Za-z0-9+/=]+) \| base64 -d >\$R\/fwd\.js/);
   expect(m && Buffer.from(m[1], 'base64').toString()).toBe(PROXY_FORWARDER_JS);

@@ -97,7 +97,8 @@ async function connectTunnel(host, port) {
       s.write('CONNECT ' + target + ' HTTP/1.1\r\nHost: ' + target + '\r\n' + (basic ? 'Proxy-Authorization: ' + basic + '\r\n' : '') + '\r\n');
       const head = (await r.read((b) => { const i = b.indexOf('\r\n\r\n'); return i < 0 ? -1 : i + 4; })).toString('latin1');
       const status = Number((/^HTTP\/1\.[01] (\d{3})/.exec(head) || [])[1] || 0);
-      if (status === 407) throw new ProxyErr('proxy_auth_failed', 'the proxy refused the username and password (407)');
+      // 407 is the standard answer; some proxies send 401 for a bad Proxy-Authorization.
+      if (status === 407 || status === 401) throw new ProxyErr('proxy_auth_failed', 'the proxy refused the username and password (' + status + ')');
       if (status < 200 || status > 299) throw new ProxyErr('proxy_refused', 'the proxy refused the connection (' + (status || 'no status') + ')');
     }
     return r.release();
