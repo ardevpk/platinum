@@ -142,8 +142,8 @@ func (k *conn) dial() error {
 		nc.Close()
 		return k.refusedStore(addr, fmt.Sprintf("store %s, this client was served store %s", ok.Store, k.storeID))
 	}
-	if ok.Store != "" {
-		k.storeID = ok.Store
+	if ok.Store != "" && k.storeID == "" {
+		k.storeID = ok.Store // set once: a redial must not rewrite it while readers hold it
 	}
 	if k.refused.Swap(false) {
 		k.c.logf("metad=%s serves the store this client read again (store %s, head %s): resuming", addr, ok.Store, ok.Head)
