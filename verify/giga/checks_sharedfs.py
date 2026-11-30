@@ -474,3 +474,65 @@ def put_past_request_cap_reads_back(ctx):
             raise Fail(f"shared GET -> {code}, {len(body or b'')} bytes, not the {len(data)} written")
     finally:
         vols.cleanup()
+
+
+FSYNC4K = """import os,hashlib,random,time,json
+p='{m}/fs4k.bin';n=16384;f=os.open(p,os.O_RDWR|os.O_CREAT,0o644)
+os.ftruncate(f,n*4096);os.fsync(f)
+last={{}};lat=[]
+for i in range({k}):
+  b=random.randrange(n);d=os.urandom(4096)
+  t=time.time();os.pwrite(f,d,b*4096);os.fsync(f);lat.append(time.time()-t)
+  last[b]=hashlib.sha256(d).hexdigest()
+os.close(f);lat.sort()
+print(json.dumps({{'p50_ms':round(lat[len(lat)//2]*1000,2),'last':last}}))"""
+CHECK4K = """import hashlib,json,sys
+want=json.load(open('/tmp/fs4k.json'));f=open('{m}/fs4k.bin','rb');bad=0
+for b,h in want.items():
+  f.seek(int(b)*4096)
+  if hashlib.sha256(f.read(4096)).hexdigest()!=h: bad+=1
+print(bad)"""
+BIGSUM = """import hashlib,os
+h=hashlib.sha256();f=open('{m}/big.bin','wb')
+for i in range({n}):
+  b=os.urandom(1<<20);h.update(b);f.write(b)
+f.flush();os.fsync(f.fileno());f.close();print(h.hexdigest())"""
+SUMREAD = """import hashlib
+h=hashlib.sha256();f=open('{m}/big.bin','rb')
+while True:
+  b=f.read(1<<20)
+  if not b: break
+  h.update(b)
+print(h.hexdigest())"""
+
+
+@check("volume.shared.fsync_writes_read_back", "volume", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
+def fsync_writes_read_back(ctx):
+    """What a writer fsynced on one host is what a reader on another host reads: 300 fsynced 4 KiB
+    writes at random offsets of a 64 MiB file each read back with the bytes of the last write to
+    its block, and a 256 MiB file written with one fsync reads back with the same sha256 cold (page
+    cache dropped) on the other host and again from that host's client cache. Metric:
+    shared_fsync_4k_p50_ms (the data path's chunk PUT, peer copy and batch commit per fsync)."""
+    import json as _json
+    def body(vols):
+        hosts = _need_hosts(ctx, 2)[:2]
+        v = _volume(ctx, vols, "fsync")
+        got = _place(ctx, hosts, 1, shape=(2, 2048, 10))
+        w, r = got[hosts[0]][0], got[hosts[1]][0]
+        _pmap(lambda s: _attach(ctx, s, v), [w, r])
+        out, _, _ = ctx.exec(w, _py(FSYNC4K.format(m=MNT, k=300)), timeout_ms=600000)
+        try:
+            res = _json.loads(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            raise Fail(f"4 KiB writer: {out[:160]!r}")
+        ctx.metric("shared_fsync_4k_p50_ms", res["p50_ms"])
+        ctx.exec(r, "cat > /tmp/fs4k.json <<'JEOF'\n" + _json.dumps(res["last"]) + "\nJEOF", timeout_ms=60000)
+        if (bad := _num(ctx, r, CHECK4K.format(m=MNT))) != 0:
+            raise Fail(f"{int(bad)} of {len(res['last'])} fsynced 4 KiB blocks read back on the other host with other bytes")
+        out, _, _ = ctx.exec(w, _py(BIGSUM.format(m=MNT, n=SEQ_MIB)), timeout_ms=600000)
+        want = out.strip().split()[-1] if out.strip() else ""
+        for label in ("cold", "client cache"):
+            out, _, _ = ctx.exec(r, DROP + _py(SUMREAD.format(m=MNT)), timeout_ms=600000)
+            if not want or out.strip().split()[-1:] != [want]:
+                raise Fail(f"{SEQ_MIB} MiB file read on the other host ({label}): sha256 {out.strip()[-64:]!r}, written {want!r}")
+    _run(ctx, body)
