@@ -83,13 +83,16 @@ type ChunkStore struct {
 	// fresh: what queued uploads' PUTs kept of them (fresh.go)
 	fresh      map[string]*freshChunk
 	freshBytes int64
+	// later: chunks the peer uploads, claimed in S3 after uploadDefer
+	// before this node uploads them itself (uploadLater)
+	later map[string]bool
 
 	puts, peerPuts, peerFails, gets, peerGets                         atomic.Int64
 	s3Puts, s3PutBytes, s3Retries, s3Gets, s3GetBytes, evicts, s3Errs atomic.Int64
 	pending, stuck                                                    atomic.Int64
 	packPuts, recipePuts, recipeGets, packGets, looseGets             atomic.Int64
 	dedupeChunks, newPieceBytes, claims, refreshes, restored          atomic.Int64
-	rewrites, unconfirmed, legacyReads, adopted                       atomic.Int64
+	rewrites, unconfirmed, legacyReads, adopted, peerClaimed          atomic.Int64
 
 	// dirErr: chunk dirs whose fsync failed (mu). A failed fsync may drop
 	// the dir's unsynced entries and a later fsync returning 0 does not mean
@@ -340,7 +343,7 @@ func (s *ChunkStore) housekeeper(quit <-chan struct{}) {
 			var redo []string
 			s.mu.Lock()
 			for sha, e := range s.ents {
-				if !e.confirmed && !s.queued[sha] {
+				if !e.confirmed && !s.queued[sha] && !s.later[sha] {
 					redo = append(redo, sha)
 				}
 			}
@@ -432,7 +435,7 @@ func (s *ChunkStore) GetRaw(sha string) ([]byte, error) {
 // chunks (truncate tails, inline-to-chunk), allowed into the reserve.
 func (s *ChunkStore) putRaw(sha string, raw []byte) error {
 	stored := dedupe.Encode(raw)
-	return s.putReplicatedF(sha, stored, true, &freshChunk{raw: raw, bare: len(stored) == len(raw)})
+	return s.putReplicatedF(sha, stored, true, &freshChunk{raw: raw, bare: len(stored) == len(raw), later: s.peer != "" && s.durability == "peer"})
 }
 
 func shaHex(b []byte) string {
@@ -584,11 +587,17 @@ func (s *ChunkStore) putLocalF(sha string, data []byte, confirmed, inReserve boo
 	}
 	s.mu.Unlock()
 	s.puts.Add(1)
-	if fc != nil && !confirmed && s.s3 != nil {
-		s.addFresh(sha, fc)
-	}
-	if !confirmed && s.s3 != nil && s.durability != "s3" {
-		s.enqueue(sha)
+	switch {
+	case confirmed || s.s3 == nil:
+	case fc != nil && fc.later:
+		s.enqueueLater(sha)
+	default:
+		if fc != nil {
+			s.addFresh(sha, fc)
+		}
+		if s.durability != "s3" {
+			s.enqueue(sha)
+		}
 	}
 	return nil
 }
@@ -766,7 +775,7 @@ func (s *ChunkStore) Stats() map[string]int64 {
 		"f2_pack_puts": s.packPuts.Load(), "f2_recipe_puts": s.recipePuts.Load(), "f2_rewrites": s.rewrites.Load(),
 		"f2_recipe_reads": s.recipeGets.Load(), "f2_pack_gets": s.packGets.Load(), "f2_loose_gets": s.looseGets.Load(),
 		"f2_dedupe_chunks": s.dedupeChunks.Load(), "f2_new_piece_bytes": s.newPieceBytes.Load(), "f2_claims": s.claims.Load(), "f2_refreshes": s.refreshes.Load(), "f2_legacy_reads": s.legacyReads.Load(), "f2_adopted_chunks": s.adopted.Load(),
-		"f2_restored": s.restored.Load(), "f2_unconfirmed": s.unconfirmed.Load(),
+		"f2_restored": s.restored.Load(), "f2_peer_claimed": s.peerClaimed.Load(), "f2_unconfirmed": s.unconfirmed.Load(),
 		"f2_whole_pack_gets": s.ra.wholeGets.Load(), "f2_extra_frames": s.ra.extraFrames.Load(), "f2_file_ahead_chunks": s.fa.fetched.Load(),
 		"f2_range_gets": s.ra.rangeGets.Load(), "f2_read_packs": s.ra.readPacks.Load()}
 }

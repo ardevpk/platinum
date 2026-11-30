@@ -570,6 +570,15 @@ func (s *Server) httpHandler() http.Handler {
 			return
 		}
 		putStats.accept.add(time.Since(t0))
+		// one node of a peer pair uploads each chunk to S3, the other
+		// claims it there later (uploadLater): the one the ack waits on
+		// with -durability s3, else the replica, so the primary's link
+		// carries the peer copy and the replica's the S3 copy
+		if replica {
+			fc.later = cs.Durability() == "s3"
+		} else {
+			fc.later = cs.peer != "" && cs.Durability() == "peer"
+		}
 		switch {
 		case replica:
 			err = cs.timedLocal(sha, b, fc)

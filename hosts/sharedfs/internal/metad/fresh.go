@@ -35,6 +35,10 @@ type freshChunk struct {
 	raw   []byte
 	bare  bool   // stored as its raw bytes because they do not compress
 	state []byte // sha256 state after raw (nil: unknown)
+	// later: the other node of the peer pair uploads this chunk to S3
+	// (uploadLater): this one claims it there after uploadDefer instead of
+	// cutting and storing it a second time
+	later bool
 }
 
 // freshMax bounds the raw bytes held for queued uploads, across every org
@@ -117,4 +121,47 @@ func (s *ChunkStore) timedLocal(sha string, data []byte, fc *freshChunk) error {
 	t0 := time.Now()
 	defer func() { putStats.local.add(time.Since(t0)) }()
 	return s.putLocalF(sha, data, false, false, fc)
+}
+
+// uploadDefer: how long a chunk the peer uploads waits before this node
+// claims it in S3 (packer: uploadBatch). Ample for the peer's write-behind
+// (batches fill in under a second); a claim that finds nothing (the peer
+// down or behind) uploads the chunk here, so S3 gets it either way.
+var uploadDefer = 30 * time.Second
+
+// enqueueLater queues the upload of a chunk the peer uploads first: after
+// uploadDefer it goes to the uploaders, which claim the peer's copy in S3
+// and store it only if that fails. Until then the housekeeper's re-queue
+// leaves it alone; an enqueue meanwhile (a -durability s3 PUT of the same
+// chunk here) sends it at once, still claim-first.
+func (s *ChunkStore) enqueueLater(sha string) {
+	s.mu.Lock()
+	if s.later == nil {
+		s.later = map[string]bool{}
+	}
+	s.later[sha] = true
+	s.mu.Unlock()
+	time.AfterFunc(uploadDefer, func() {
+		s.mu.Lock()
+		e := s.ents[sha]
+		due := s.later[sha] && e != nil && !e.confirmed
+		if !due {
+			delete(s.later, sha) // gone or stored meanwhile
+		}
+		s.mu.Unlock()
+		if due {
+			s.enqueue(sha)
+		}
+	})
+}
+
+// takeLater: whether sha's upload should first claim the peer's copy (once).
+func (s *ChunkStore) takeLater(sha string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.later[sha] {
+		return false
+	}
+	delete(s.later, sha)
+	return true
 }
