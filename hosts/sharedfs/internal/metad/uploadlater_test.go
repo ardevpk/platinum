@@ -15,7 +15,7 @@ func TestUploadLaterClaimsPeerCopy(t *testing.T) {
 	old := uploadDefer
 	uploadDefer = 300 * time.Millisecond
 	t.Cleanup(func() { uploadDefer = old })
-	f, url := newFakeS3(t)
+	_, url := newFakeS3(t)
 	a, qa := s3Store(t, t.TempDir(), url, "node", 0) // the uploader
 	b, qb := s3Store(t, t.TempDir(), url, "node", 0) // the one that claims
 	defer close(qa)
@@ -37,10 +37,9 @@ func TestUploadLaterClaimsPeerCopy(t *testing.T) {
 	sha := put(a, raw, false)
 	put(b, raw, true)
 	waitFor(t, "uploader stores it", func() bool { return confirmed(a, sha) })
-	packs := f.countKind("packs")
 	waitFor(t, "claimed by the other", func() bool { return confirmed(b, sha) })
-	if b.peerClaimed.Load() != 1 || f.countKind("packs") != packs {
-		t.Fatalf("claimed %d, packs %d -> %d: stored twice", b.peerClaimed.Load(), packs, f.countKind("packs"))
+	if b.peerClaimed.Load() != 1 || b.packPuts.Load() != 0 || b.newPieceBytes.Load() != 0 {
+		t.Fatalf("claimed %d, packs PUT %d, pieces cut %d bytes: stored twice", b.peerClaimed.Load(), b.packPuts.Load(), b.newPieceBytes.Load())
 	}
 	if got, err := b.GetRaw(sha); err != nil || string(got) != string(raw) {
 		t.Fatalf("read back: %v", err)

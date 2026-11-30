@@ -3,8 +3,11 @@ package metad
 import (
 	"bytes"
 	"crypto/rand"
+	"net"
 	"net/http"
+	"os"
 	"testing"
+	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
 )
@@ -56,5 +59,43 @@ func TestChunkPutStreamsToPeer(t *testing.T) {
 	raw = []byte("peer is down")
 	if resp := put(e.http, shaHex(raw), dedupe.Encode(raw)); resp.StatusCode != 503 {
 		t.Fatalf("peer down: %d", resp.StatusCode)
+	}
+}
+
+// The two copies are stored at the same time: with each node's chunk store
+// taking 400 ms (a slow dir fsync), a PUT takes ~400 ms, where storing the
+// peer copy after the local one took 800.
+func TestChunkPutPeerCopyInParallel(t *testing.T) {
+	kv, prefix := testKV(t)
+	var ols, hls []net.Listener
+	for i := 0; i < 2; i++ {
+		ol, _ := net.Listen("tcp", "127.0.0.1:0")
+		hl, _ := net.Listen("tcp", "127.0.0.1:0")
+		ols, hls = append(ols, ol), append(hls, hl)
+	}
+	slow := func(*os.File) error { time.Sleep(400 * time.Millisecond); return nil }
+	for i := 0; i < 2; i++ {
+		cfg := DefaultConfig()
+		cfg.Prefix, cfg.Chunks, cfg.Fsync = prefix, t.TempDir(), true
+		cfg.Peer = "http://" + hls[1-i].Addr().String()
+		s, err := New(cfg, kv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.chunks.syncDir = slow // before it serves anything
+		s.Serve(ols[i], hls[i])
+		t.Cleanup(s.Close)
+	}
+	raw := randChunk(64 << 10)
+	req, _ := http.NewRequest(http.MethodPut, "http://"+hls[0].Addr().String()+"/chunk/"+shaHex(raw), bytes.NewReader(dedupe.Encode(raw)))
+	req.Header.Set("X-Sfs-Codec", "1")
+	t0 := time.Now()
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("put: %v %v", err, resp)
+	}
+	resp.Body.Close()
+	if d := time.Since(t0); d >= 700*time.Millisecond {
+		t.Fatalf("PUT took %v: the peer copy waited for the local one", d)
 	}
 }
