@@ -603,27 +603,92 @@ func (s *ChunkStore) putReplicatedF(sha string, data []byte, inReserve bool, fc 
 	if err := s.putLocalF(sha, data, false, inReserve, fc); err != nil {
 		return err
 	}
-	if s.peer != "" {
-		req, _ := http.NewRequest(http.MethodPut, s.peer+"/chunk/"+sha, bytes.NewReader(data))
-		req.Header.Set("X-Sfs-Replica", "1")
-		s.setAuth(req)
-		resp, err := s.client.Do(req)
-		if err != nil {
-			s.peerFails.Add(1)
-			return fmt.Errorf("peer put: %w", err)
-		}
-		io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-		if resp.StatusCode == http.StatusInsufficientStorage {
-			s.peerFails.Add(1)
-			return fmt.Errorf("peer put: %w", ErrDiskLow)
-		}
-		if resp.StatusCode/100 != 2 {
-			s.peerFails.Add(1)
-			return fmt.Errorf("peer put: %s", resp.Status)
-		}
-		s.peerPuts.Add(1)
+	if err := s.peerPut(sha, data); err != nil {
+		return err
 	}
+	return s.s3Ack(sha)
+}
+
+// peerPut stores the chunk (its stored form) on the peer, which checks it
+// against its name and makes it durable there before it answers (nil when
+// there is no peer).
+func (s *ChunkStore) peerPut(sha string, data []byte) error {
+	if s.peer == "" {
+		return nil
+	}
+	return s.peerPutBody(sha, bytes.NewReader(data), int64(len(data)))
+}
+
+func (s *ChunkStore) peerPutBody(sha string, body io.Reader, n int64) error {
+	t0 := time.Now()
+	defer func() { putStats.peer.add(time.Since(t0)) }()
+	req, _ := http.NewRequest(http.MethodPut, s.peer+"/chunk/"+sha, body)
+	req.ContentLength = n
+	req.Header.Set("X-Sfs-Replica", "1")
+	s.setAuth(req)
+	resp, err := s.client.Do(req)
+	if err != nil {
+		s.peerFails.Add(1)
+		return fmt.Errorf("peer put: %w", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusInsufficientStorage {
+		s.peerFails.Add(1)
+		return fmt.Errorf("peer put: %w", ErrDiskLow)
+	}
+	if resp.StatusCode/100 != 2 {
+		s.peerFails.Add(1)
+		return fmt.Errorf("peer put: %s", resp.Status)
+	}
+	s.peerPuts.Add(1)
+	return nil
+}
+
+// peerStream starts the replica PUT of a chunk of n stored bytes whose body
+// is what the caller writes into the returned tee (then tee.end); the
+// channel yields the PUT's result.
+func (s *ChunkStore) peerStream(sha string, n int64) (*peerTee, <-chan error) {
+	pr, pw := io.Pipe()
+	ch := make(chan error, 1)
+	go func() {
+		err := s.peerPutBody(sha, pr, n)
+		pr.CloseWithError(errPeerDone) // a tee still writing stops sending
+		ch <- err
+	}()
+	return &peerTee{pw: pw}, ch
+}
+
+var errPeerDone = errors.New("peer put finished")
+
+// peerTee forwards the bytes of a body being read to the replica PUT. A
+// replica PUT that failed or ended never fails the read (its own error is
+// the PUT's result).
+type peerTee struct {
+	pw   *io.PipeWriter
+	dead bool
+}
+
+func (t *peerTee) Write(p []byte) (int, error) {
+	if !t.dead {
+		if _, err := t.pw.Write(p); err != nil {
+			t.dead = true
+		}
+	}
+	return len(p), nil
+}
+
+// end: the body was read (err nil) or its read failed.
+func (t *peerTee) end(err error) {
+	if err != nil {
+		t.pw.CloseWithError(err)
+		return
+	}
+	t.pw.Close()
+}
+
+// s3Ack: with -durability s3, wait until the chunk is in S3.
+func (s *ChunkStore) s3Ack(sha string) error {
 	if s.s3 != nil && s.durability == "s3" {
 		if err := s.waitStored(sha, time.Now().Add(60*time.Second)); err != nil {
 			return fmt.Errorf("s3 put: %w", err)

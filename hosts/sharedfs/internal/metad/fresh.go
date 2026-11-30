@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"sync/atomic"
+	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
 )
@@ -99,4 +100,21 @@ func readChunkBody(r *http.Request) ([]byte, error) {
 		return b, nil
 	}
 	return io.ReadAll(lim)
+}
+
+// putStats: the stages of a chunk PUT (/stats "chunk_put"): accept = the
+// body checked against its name (decode + sha256), local = stored durably
+// here, peer = the replica PUT, total = the handler after the body arrived.
+var putStats struct{ accept, local, peer, total tring }
+
+func putStatsOut() map[string]any {
+	return map[string]any{"accept": putStats.accept.pcts(), "local": putStats.local.pcts(),
+		"peer": putStats.peer.pcts(), "total": putStats.total.pcts()}
+}
+
+// timedLocal: putLocalF, timed into putStats.local.
+func (s *ChunkStore) timedLocal(sha string, data []byte, fc *freshChunk) error {
+	t0 := time.Now()
+	defer func() { putStats.local.add(time.Since(t0)) }()
+	return s.putLocalF(sha, data, false, false, fc)
 }

@@ -39,6 +39,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/access"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -491,7 +492,7 @@ func (s *Server) Stats() map[string]any {
 		"groups": s.stats.groups.Load(), "group_batches": s.stats.groupBatches.Load(), "group_halvings": groupHalvings.Load(),
 		"shared_groups": sharedGroups.Load(), "shared_group_ops": sharedGroupOps.Load(),
 		"hot_groups": hotGroups.Load(), "hot_ops": hotOps.Load(), "hot_shed": hotShed.Load(), "hot_fallback": hotFallback.Load(), "hot_fastfail": hotFastFail.Load(), "hot_parked": hotParked.Load(),
-		"chunks": cs.Stats(), "txn": txStats.out(), "live": s.live.out(), "gc": s.gcStats.out(),
+		"chunks": cs.Stats(), "chunk_put": putStatsOut(), "txn": txStats.out(), "live": s.live.out(), "gc": s.gcStats.out(),
 		"access":    s.stats.access.out(),
 		"ops_total": s.stats.opsTotal.Load(), "eio": s.stats.eio.Load(),
 		"store_refused": s.stats.storeRefused.Load(),
@@ -536,21 +537,53 @@ func (s *Server) httpHandler() http.Handler {
 		if !ok {
 			return
 		}
+		replica := r.Header.Get("X-Sfs-Replica") != ""
+		// A body the client encoded is stored as sent, here and on the
+		// peer, so it streams to the peer as it arrives: the peer receives,
+		// checks it against its name (a sha256 of the raw chunk, ~1 MiB)
+		// and makes it durable while this node does the same, instead of
+		// after. Acked only once both are durable, as before; nothing the
+		// peer stores is referenced unless this PUT succeeds.
+		var peerDone <-chan error
+		var tee *peerTee
+		if !replica && cs.peer != "" && r.Header.Get("X-Sfs-Codec") != "" && r.ContentLength >= 0 && r.ContentLength <= dedupe.MaxStored {
+			tee, peerDone = cs.peerStream(sha, r.ContentLength)
+			r.Body = struct {
+				io.Reader
+				io.Closer
+			}{io.TeeReader(r.Body, tee), r.Body}
+		}
 		b, err := readChunkBody(r)
+		if tee != nil {
+			tee.end(err)
+		}
 		if err != nil {
 			http.Error(w, err.Error(), 400)
 			return
 		}
 		lift()
+		t0 := time.Now()
+		defer func() { putStats.total.add(time.Since(t0)) }()
 		var fc *freshChunk
 		if b, fc, err = acceptChunk(sha, b, r.Header); err != nil {
 			http.Error(w, err.Error(), 400)
 			return
 		}
-		if r.Header.Get("X-Sfs-Replica") != "" {
-			err = cs.putLocalF(sha, b, false, false, fc)
+		putStats.accept.add(time.Since(t0))
+		switch {
+		case replica:
+			err = cs.timedLocal(sha, b, fc)
 			w.Header().Set("X-Sfs-Durability", "node")
-		} else {
+		case peerDone != nil:
+			err = cs.timedLocal(sha, b, fc)
+			if perr := <-peerDone; err == nil {
+				err = perr
+			}
+			if err == nil {
+				err = cs.s3Ack(sha)
+			}
+			w.Header().Set("X-Sfs-Durability", cs.Durability())
+		default:
 			err = cs.putReplicatedF(sha, b, false, fc)
 			w.Header().Set("X-Sfs-Durability", cs.Durability())
 		}
