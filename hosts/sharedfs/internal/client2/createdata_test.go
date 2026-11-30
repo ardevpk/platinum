@@ -40,9 +40,8 @@ func (o *opCounter) take() map[string]int {
 // its bytes: no publish, no getattr, and every other mount reads the whole
 // content the moment the name exists. Bigger content keeps create + publish.
 func TestSharedCreateCarriesContent(t *testing.T) {
-	a, b := sharedPair(t)
 	var ops opCounter
-	a.cfg.OnOp = ops.hook
+	a, b := sharedPairOps(t, ops.hook)
 	d, e := a.LibMkdir(wire2.RootIno, "d")
 	if e != 0 {
 		t.Fatal(e)
@@ -154,7 +153,11 @@ func TestSharedCreateContentOldMetad(t *testing.T) {
 	t.Cleanup(f.Close)
 	var ops opCounter
 	mk := func(id string) *Client {
-		c, err := New(Config{Metad: f.Ops.Addr().String(), HTTP: f.HTTP.Addr().String(), Vol: "t", Cache: t.TempDir(), ID: id, Mountpoint: "/x", NoLeases: true})
+		cc := Config{Metad: f.Ops.Addr().String(), HTTP: f.HTTP.Addr().String(), Vol: "t", Cache: t.TempDir(), ID: id, Mountpoint: "/x", NoLeases: true}
+		if id == "a" {
+			cc.OnOp = ops.hook // before Start: its goroutines read it
+		}
+		c, err := New(cc)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -165,7 +168,6 @@ func TestSharedCreateContentOldMetad(t *testing.T) {
 		return c
 	}
 	a, b := mk("a"), mk("b")
-	a.cfg.OnOp = ops.hook
 	for i, want := range []map[string]int{
 		{wire2.OCreate: 1, wire2.OPublish: 1}, // tried with content, then published
 		{wire2.OCreate: 1, wire2.OPublish: 1}, // two requests from then on

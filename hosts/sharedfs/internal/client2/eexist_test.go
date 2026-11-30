@@ -10,7 +10,11 @@ import (
 )
 
 // sharedPair: two clients in shared mode (no delegations), as `sfs mount -no-leases`.
-func sharedPair(t *testing.T) (*Client, *Client) {
+func sharedPair(t *testing.T) (*Client, *Client) { return sharedPairOps(t, nil) }
+
+// sharedPairOps: sharedPair with onOp as the first client's Config.OnOp
+// (set before it starts: its goroutines read it).
+func sharedPairOps(t *testing.T, onOp func(*wire2.ReqL, []byte, *wire2.RespL, int64, int64)) (*Client, *Client) {
 	cfg := metad.DefaultConfig()
 	cfg.Prefix, cfg.Chunks, cfg.Fsync = "sfstest", t.TempDir(), false
 	s, err := metad.New(cfg, metad.NewMemKV())
@@ -22,7 +26,11 @@ func sharedPair(t *testing.T) (*Client, *Client) {
 	s.Serve(ol, hl)
 	t.Cleanup(s.Close)
 	mk := func(id string) *Client {
-		c, err := New(Config{Metad: ol.Addr().String(), HTTP: hl.Addr().String(), Vol: "lt", Cache: t.TempDir(), ID: id, Mountpoint: "/x", NoLeases: true})
+		cc := Config{Metad: ol.Addr().String(), HTTP: hl.Addr().String(), Vol: "lt", Cache: t.TempDir(), ID: id, Mountpoint: "/x", NoLeases: true}
+		if id == "a" {
+			cc.OnOp = onOp
+		}
+		c, err := New(cc)
 		if err != nil {
 			t.Fatal(err)
 		}
