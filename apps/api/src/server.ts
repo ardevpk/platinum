@@ -4137,6 +4137,7 @@ const server = Bun.serve(scopeServe({
     },
     message(ws, message) {
       if ((ws.data as any)?.kind === 'sandbox-proxy') {
+        // Also keeps the idle clock, unless the upgrade was plumbing (sandboxProxy.ts).
         forwardSandboxProxyMessage(ws as any, message);
         return;
       }
