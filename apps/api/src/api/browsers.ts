@@ -129,6 +129,9 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(await listBrowsers(c.get('auth'), limit, offset));
   })
 
+  // GET /events and GET /:id/events (api/browserEvents.ts): before GET /:id, so /events is no browser id.
+  .route('/', browserEventsRoute)
+
   // Operator path for the pinned global template (the headful one with
   // {"headful": true}): admins only, and the templates route it drives refuses
   // a global build to anyone else as well.
@@ -144,9 +147,6 @@ export const browsersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await audit(c, 'browser.template_build', on(out.body?.id ?? null, out.status < 400));
     return c.json(out.body, out.status as any);
   })
-
-  // GET /events and GET /:id/events (api/browserEvents.ts); before /:id, so /events is no browser id.
-  .route('/', browserEventsRoute)
 
   .get('/:id', (c) => answer(c, () => getBrowser(c.get('auth'), c.req.param('id'))))
 

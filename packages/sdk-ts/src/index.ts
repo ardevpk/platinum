@@ -1615,6 +1615,12 @@ export class Platinum {
       this.request('GET', '/v1/browsers', undefined, { query: { limit: opts?.limit, offset: opts?.offset } }),
     get: async (id: string): Promise<Browser> =>
       this.request('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}`),
+    /** GET /v1/browsers/:id/events — this browser's lifecycle events of the last 7 days, oldest first. */
+    events: async (id: string, opts?: BrowserEventListOptions): Promise<BrowserEventPage> =>
+      this.request('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/events`, undefined, { query: browserEventQuery(opts) }),
+    /** GET /v1/browsers/events — every browser's lifecycle events of the last 7 days, oldest first. */
+    allEvents: async (opts?: BrowserEventListOptions): Promise<BrowserEventPage> =>
+      this.request('GET', '/v1/browsers/events', undefined, { query: browserEventQuery(opts) }),
     /** POST /v1/browsers/:id/pause — closes every CDP WebSocket. */
     pause: async (id: string): Promise<Browser> =>
       this.request('POST', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/pause`, {}, { timeoutMs: Math.max(BROWSER_WAIT_MS, this.timeoutMs) }),
@@ -1624,12 +1630,6 @@ export class Platinum {
     /** DELETE /v1/browsers/:id — deletes the profile permanently. */
     delete: async (id: string): Promise<{ id: string; status: 'deleted' }> =>
       this.request('DELETE', `/v1/browsers/${resourceIdSegment(id, 'browser id')}`),
-    /** GET /v1/browsers/:id/events — this browser's lifecycle events of the last 7 days, oldest first. */
-    events: async (id: string, opts?: BrowserEventListOptions): Promise<BrowserEventPage> =>
-      this.request('GET', `/v1/browsers/${resourceIdSegment(id, 'browser id')}/events`, undefined, { query: browserEventQuery(opts) }),
-    /** GET /v1/browsers/events — every browser's lifecycle events of the last 7 days, oldest first. */
-    allEvents: async (opts?: BrowserEventListOptions): Promise<BrowserEventPage> =>
-      this.request('GET', '/v1/browsers/events', undefined, { query: browserEventQuery(opts) }),
     /** POST /v1/browsers/:id/cdp-url — mint a CDP URL. Works while paused
      *  (connecting then wakes the browser). */
     cdpUrl: async (id: string, opts?: BrowserCdpUrlOptions): Promise<BrowserCdpUrl> => {
