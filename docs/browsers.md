@@ -166,7 +166,7 @@ What a restricted browser refuses:
 - Chromium's own pages, such as `chrome://` settings. A restricted browser starts on `about:blank`.
 - Any other channel past the filter, such as `Target.exposeDevToolsProtocol`.
 
-Everything else is allowed by name, not blocked by name. A method Chromium adds later is refused until Platinum lists it. A refused call answers a CDP error that names the method. The connection stays open.
+The filter lists the methods it allows, not the ones it blocks. A method Chromium adds later is refused until Platinum lists it. A refused call answers a CDP error that names the method. The connection stays open.
 
 What it cannot stop:
 
