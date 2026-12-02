@@ -1,6 +1,6 @@
 // Which sandboxes on a host get the residential proxy URL right now
-// (POST /internal/hosts/:id/residential-proxy, residentialProxy.ts), and which
-// orgs may ask for it at all.
+// (POST /internal/hosts/:id/residential-proxy, residentialProxy.ts), from which
+// provider, and which orgs may ask for it at all.
 
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { db } from './db/client';
@@ -8,7 +8,11 @@ import { sandboxes } from './db/schema';
 import { storedPolicy } from './api/network';
 import { creditGateBlockReason } from './billingGate';
 import { cfgBool, cfgJson, K } from './config';
-import { residentialProxyConfigured, residentialProxyUrl } from './residentialProxy';
+import { residentialHealth } from './residentialHealth';
+import {
+  chooseResidentialProvider, configuredResidentialProviders, ResidentialProxyUnavailable,
+  residentialProxyConfigured, residentialProxyUrl,
+} from './residentialProxy';
 
 /** A credential is configured AND flags.residential_proxy_enabled is on. */
 export function residentialProxyEnabled(): boolean {
@@ -102,11 +106,71 @@ export function browserProfileOf(r: { orgId: string; metadata: unknown }): { org
   return typeof profileId === 'string' && profileId ? { orgId: r.orgId, profileId } : null;
 }
 
-/** The proxy URL one granted sandbox gets: a browser started from a saved
- *  profile shares that profile's session (residentialProxy.ts residentialSessionId),
- *  anything else has its own. */
+// WHICH PROVIDER. A deployment can list several (RESIDENTIAL_PROXY_PROVIDERS,
+// residentialProxy.ts); chooseResidentialProvider picks one per sandbox from
+// three inputs read here: the provider the sandbox already has, the operator's
+// per-org choice, and this node's health view (residentialHealth.ts).
+//
+// The provider a sandbox got is recorded in sandboxes.metadata.residentialProvider
+// (a platform key: callers cannot set it, a fork or clone does not carry it,
+// vendor APIs do not echo it). That record is what keeps a sandbox on its
+// provider across grant refreshes and across control-plane nodes, and what
+// usage will be attributed by per provider. It is written only when it changes,
+// with a jsonb merge, so a grant refresh costs no write. No migration: a row
+// without it has no provider yet and gets the first healthy one, which on a
+// one-provider deployment is the provider it was already using.
+export const RESIDENTIAL_PROVIDER_KEY = 'residentialProvider';
+
+/** The provider recorded on a sandbox row, or null. */
+export function residentialProviderOf(r: { metadata: unknown }): string | null {
+  const v = (r.metadata as Record<string, unknown> | null | undefined)?.[RESIDENTIAL_PROVIDER_KEY];
+  return typeof v === 'string' && v ? v : null;
+}
+
+/** limits.org_overrides[orgId].residentialProvider: the provider an operator put
+ *  this org on. A name that is not configured here is ignored (the normal order
+ *  applies); anything but a string reads as absent. */
+export function residentialProviderOverride(orgId: string): string | null {
+  try {
+    const v = (cfgJson<Record<string, { residentialProvider?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.residentialProvider;
+    return typeof v === 'string' && v ? v.toLowerCase() : null;
+  } catch { return null; }
+}
+
+/** The provider and proxy URL one granted sandbox gets. A browser started from a
+ *  saved profile shares that profile's session (residentialProxy.ts
+ *  residentialSessionKey), anything else has its own. */
+export function residentialGrantFor(
+  r: { id: string; orgId: string; metadata: unknown },
+  country: string | null,
+  healthy: (name: string) => boolean = residentialHealth.healthy,
+): { provider: string; url: string } {
+  const provider = chooseResidentialProvider({
+    order: configuredResidentialProviders(),
+    current: residentialProviderOf(r),
+    preferred: residentialProviderOverride(r.orgId),
+    healthy,
+  });
+  if (!provider) throw new ResidentialProxyUnavailable();
+  return { provider, url: residentialProxyUrl(r.id, { country, profile: browserProfileOf(r), provider }) };
+}
+
+/** The proxy URL one granted sandbox gets (residentialGrantFor). */
 export function residentialGrantUrl(r: { id: string; orgId: string; metadata: unknown }, country: string | null): string {
-  return residentialProxyUrl(r.id, { country, profile: browserProfileOf(r) });
+  return residentialGrantFor(r, country).url;
+}
+
+/** Records the provider a sandbox's grant now comes from. A failed write is
+ *  logged, not thrown: the grant is still right, and the next refresh retries. */
+async function recordResidentialProvider(sandboxId: string, provider: string): Promise<void> {
+  try {
+    await db.execute(sql`
+      UPDATE sandboxes
+         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(${RESIDENTIAL_PROVIDER_KEY}::text, ${provider}::text)
+       WHERE id = ${sandboxId}`);
+  } catch (e) {
+    console.warn(`[residential] could not record provider ${provider} on ${sandboxId}: ${(e as Error)?.message ?? e}`);
+  }
 }
 
 /**
@@ -114,9 +178,14 @@ export function residentialGrantUrl(r: { id: string; orgId: string; metadata: un
  * residential proxy in its policy, and belongs to an org the credit gate lets
  * spend and that has paid (residentialProxyPaidFor). Every other id is left
  * out, which the host reads as a refusal. This is what withdraws a grant made
- * before either answer changed, within the host's re-check interval.
+ * before either answer changed, within the host's re-check interval. A sandbox
+ * whose provider changed (its first grant, or a failover) has it recorded.
  */
-export async function residentialGrants(hostId: string, sandboxIds: string[]): Promise<Array<{ sandboxId: string; url: string }>> {
+export async function residentialGrants(
+  hostId: string,
+  sandboxIds: string[],
+  healthy: (name: string) => boolean = residentialHealth.healthy,
+): Promise<Array<{ sandboxId: string; url: string }>> {
   if (!residentialProxyEnabled() || sandboxIds.length === 0) return [];
   const rows = await db.select({ id: sandboxes.id, orgId: sandboxes.orgId, metadata: sandboxes.metadata })
     .from(sandboxes)
@@ -126,7 +195,9 @@ export async function residentialGrants(hostId: string, sandboxIds: string[]): P
     const res = storedPolicy(r)?.residential;
     if (!res || await creditGateBlockReason(r.orgId)) continue;
     if (!await residentialProxyPaidFor(r.orgId)) continue;
-    out.push({ sandboxId: r.id, url: residentialGrantUrl(r, res.country) });
+    const grant = residentialGrantFor(r, res.country, healthy);
+    if (grant.provider !== residentialProviderOf(r)) await recordResidentialProvider(r.id, grant.provider);
+    out.push({ sandboxId: r.id, url: grant.url });
   }
   return out;
 }

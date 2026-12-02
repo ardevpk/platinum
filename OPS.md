@@ -682,13 +682,67 @@ Watch for:
 
 ---
 
-## 6c. Residential proxy traffic (IPRoyal)
+## 6c. Residential proxy providers and traffic
 
 A residential sandbox (`network.residential_proxy`, `docs/networking.md`) exits
-through IPRoyal with this deployment's credential. That credential is an IPRoyal
-**sub-user**, one per environment (`IPROYAL_PROXY_USERNAME` /
-`IPROYAL_PROXY_PASSWORD`, dotenvx in `apps/api/.env.<env>`). A sub-user with no
-traffic left answers `407`, and every residential connection fails closed.
+through a residential proxy provider with this deployment's credential. The host
+only ever gets an `http://user:pass@host:port` CONNECT URL for one sandbox
+(`POST /internal/hosts/:id/residential-proxy`), so a provider is a control-plane
+setting; hosts do not change.
+
+| Provider | Env keys (dotenvx in `apps/api/.env.<env>`) | Endpoint | Session |
+|---|---|---|---|
+| `iproyal` | `IPROYAL_PROXY_USERNAME`, `IPROYAL_PROXY_PASSWORD` (a sub-user); `IPROYAL_API_TOKEN` for the refill below | `geo.iproyal.com:12321` | 8 characters, 7 days |
+| `brightdata` | `BRIGHTDATA_CUSTOMER_ID` (after `brd-customer-`), `BRIGHTDATA_ZONE`, `BRIGHTDATA_ZONE_PASSWORD` | `brd.superproxy.io:44445` | `-session-glob_<key>`; a new peer after 5 idle minutes |
+| `massive` | `MASSIVE_PROXY_USERNAME`, `MASSIVE_API_KEY` | `network.joinmassive.com:65534` | `-session-<key>`, flex mode, 24 hours at most |
+
+Bright Data residential is for KYC-verified companies only. Port 44445 goes
+with Bright Data's current certificate; 22225 and 33335 went with the
+certificates that expired on 2026-09-25. Sources and the username grammar of
+each provider: the comments in `apps/api/src/residentialProxy.ts`.
+
+**Which providers.** `RESIDENTIAL_PROXY_PROVIDERS=brightdata,iproyal` lists
+them in order of preference. `RESIDENTIAL_PROXY_PROVIDER=<one>` is the older
+spelling of a list of one; with neither set the list is `iproyal`. A listed
+provider without all of its keys is skipped, so a provider can be added by
+setting its keys and its name in the same deploy. Adding or reordering
+providers changes where new sandboxes go; a sandbox that already has a provider
+keeps it while it is healthy. Removing a provider from the list moves its
+sandboxes on their next grant.
+
+**Which provider serves a sandbox** (`residentialGrants.ts`, every grant, so
+within 5 minutes of a change):
+
+1. `limits.org_overrides[orgId].residentialProvider`, while it is configured
+   and healthy. Set it with
+   `PATCH /internal/admin/org-overrides/<orgId> {"set":{"residentialProvider":"brightdata"}}`.
+   A name this deployment does not configure is ignored.
+2. The provider the sandbox already has, while healthy. It is recorded in
+   `sandboxes.metadata.residentialProvider` on its first grant. A sandbox does
+   not move back when its old provider recovers: a new provider is a new exit IP.
+3. The first healthy provider in the list.
+4. None healthy: the same order, ignoring health. Health never refuses a grant.
+
+**Health.** While two or more providers are configured, every control-plane
+node sends one CONNECT through each provider every minute
+(`residentialHealth.ts`). Anything but `200`, twice in a row (a `407`, a
+`5xx`/`47x`, a refused dial), skips that provider for 10 minutes on that node,
+and each later failure restarts the 10 minutes. The probe needs the provider to
+accept the control plane's address; a provider zone limited to host IPs reads
+as unhealthy. Pages (`alertKey`): `residential.provider_unhealthy.<name>` when a
+healthy provider fails, once per incident.
+
+```bash
+journalctl -u platinum-control-plane | grep residential-health
+# Which provider serves which sandboxes (attribution):
+psql "$DATABASE_URL" -c "SELECT metadata->>'residentialProvider' AS provider, count(*) FROM sandboxes WHERE state = 'running' AND metadata->'network' ? 'residential' GROUP BY 1"
+```
+
+### IPRoyal traffic
+
+The IPRoyal credential is an IPRoyal **sub-user**, one per environment. A
+sub-user with no traffic left answers `407`, and every residential connection
+that uses it fails closed. The refill runs whenever `iproyal` is in the list.
 
 Traffic is bought on demand and moved where it is used:
 

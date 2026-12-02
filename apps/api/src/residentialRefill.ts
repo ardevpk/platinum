@@ -1,5 +1,8 @@
 // On-demand residential proxy traffic (residentialProxy.ts).
 //
+// IPRoyal only: this is its sub-user model. The other providers
+// (residentialProxy.ts PROVIDERS) have nothing here that buys or moves traffic.
+//
 // IPRoyal sells traffic into the ACCOUNT pool; its dashboard auto top-up buys a
 // chunk when the pool runs low. The credential a deployment hands its hosts is a
 // sub-user with an allocation of its own, which nothing refills, and an empty
@@ -19,6 +22,7 @@
 
 import { cfgNumber, K } from './config';
 import { captureMessage } from './observability';
+import { residentialProviderOrder } from './residentialProxy';
 
 const CHECK_INTERVAL_MS = 5 * 60_000;
 
@@ -65,8 +69,10 @@ type RefillResult =
 /** One pass. `keepGb` and `capGb` are the config values; exported for tests and operators. */
 export async function refillResidentialTraffic(keepGb: number, capGb: number, now = new Date()): Promise<RefillResult> {
   const username = process.env.IPROYAL_PROXY_USERNAME;
+  // Whenever IPRoyal is one of this deployment's providers, first or not: a
+  // fallback provider with an empty sub-user is no fallback.
   if (!process.env.IPROYAL_API_TOKEN || !username || keepGb <= 0
-    || (process.env.RESIDENTIAL_PROXY_PROVIDER || 'iproyal') !== 'iproyal') return { outcome: 'off' };
+    || !residentialProviderOrder().includes('iproyal')) return { outcome: 'off' };
 
   const subs = await iproyal<{ data: SubUser[] }>('GET', `/residential-subusers?search=${encodeURIComponent(username)}&per_page=50`);
   const sub = subs.data.find((u) => u.username === username);

@@ -742,9 +742,11 @@ const RESIZE_CPU_SCHEMA_MAX = 16;
 // service sets it through serviceMetadataOf below. browser_profile_id is the
 // saved profile that browser started from, and picks its residential session
 // (residentialGrants.ts browserProfileOf): a caller's would put a sandbox on
-// another profile's exit IP.
+// another profile's exit IP. residentialProvider is the residential provider a
+// sandbox's grants come from, which keeps it there while that provider is
+// healthy: a caller's would pick the provider the operator chooses.
 export function stripReservedMetadata(m: Record<string, unknown>): Record<string, unknown> {
-  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, ...rest } = m;
+  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, residentialProvider: _rp2, ...rest } = m;
   return rest;
 }
 
@@ -2213,7 +2215,9 @@ function parseRootForkBody(c: any, raw: unknown): RootForkOpts | Response {
  * is that browser's saved profile, which keys its residential session
  * (residentialGrants.ts browserProfileOf); a copy is no browser and gets its
  * own. `probationProbe` marks a host-probation probe, which probation.ts
- * evaluates and removes.
+ * evaluates and removes. `residentialProvider` is the provider the source's
+ * residential grants come from (residentialGrants.ts); a copy has its own
+ * session and gets its provider on its own first grant.
  *
  * Restart and heal records (boxRestart.ts): `restart` is the box's restart in
  * progress, which the reconciler drives (advanceRestarts) and GET /:id shows;
@@ -2233,6 +2237,7 @@ const UNCARRIED_METADATA = new Set([
   'restart', 'heals', 'healExhaustedAt',
   'snapshotBuilder', 'snapshotName', 'builderAliveAt',
   'browser_id', 'browser_profile_id', 'probationProbe',
+  'residentialProvider',
 ]);
 
 export function carriedMetadata(meta: unknown): Record<string, unknown> {

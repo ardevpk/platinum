@@ -436,7 +436,7 @@ The list lives in the memory of the host-agent that runs the sandbox. It is clea
 
 ## Exit through a residential IP
 
-A residential proxy sends the sandbox's web traffic (ports 80 and 443) out through a home-network IP address instead of the datacenter address. Use it when a site blocks or challenges datacenter traffic. Each sandbox gets its own exit IP and keeps it while that home connection stays online. When the connection drops, the sandbox moves to another residential IP (in the same country, when you set one). A request made during the switch can fail; it never leaves through the datacenter address.
+A residential proxy sends the sandbox's web traffic (ports 80 and 443) out through a home-network IP address instead of the datacenter address. Use it when a site blocks or challenges datacenter traffic. Each sandbox gets its own exit IP and keeps it while that home connection stays online. When the connection drops, the sandbox moves to another residential IP (in the same country, when you set one). A request made during the switch can fail; it never leaves through the datacenter address. If the residential provider itself fails, the sandbox moves to another provider when one is available, which also gives it a new exit IP.
 
 [Browsers](browsers.md#one-exit-ip-per-profile) started from one saved profile share one exit IP for each country. They keep it while the provider keeps it. The provider can replace it, on average after days. Two browsers from one profile running at once share the IP.
 

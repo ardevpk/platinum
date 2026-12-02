@@ -250,6 +250,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'cell',
   // The residential proxy for one org before it has paid, or never: residentialProxyPaidFor().
   'residentialProxy',
+  // The residential provider one org's sandboxes use while it is healthy: residentialGrantFor().
+  'residentialProvider',
   // Platinum Browsers off for one org: flags.browsers_enabled, browsersEnabled().
   'browsers',
   // Runners: one org's job time limit, and fork pull requests on its public repositories.
@@ -343,6 +345,9 @@ function validateVolTransferOrgInflight(v: unknown): string | null {
   return null;
 }
 
+// A residential proxy provider as RESIDENTIAL_PROXY_PROVIDERS names it ("iproyal", "brightdata").
+const RESIDENTIAL_PROVIDER_NAME = /^[a-z][a-z0-9]{0,31}$/;
+
 // A model id as /v1/inference names it ("qwen3.8-27b", "whisper-large-v3").
 const INFERENCE_MODEL_ID = /^[a-z0-9][a-z0-9.-]{0,63}$/;
 
@@ -367,6 +372,14 @@ export function validateOrgOverrides(v: unknown): string | null {
       }
       if (ORG_BOOL_FIELDS.has(field)) {
         if (typeof raw !== 'boolean') return `${at}.${field} must be a boolean, got ${j(raw)}`;
+        continue;
+      }
+      if (field === 'residentialProvider') {
+        // A provider name (residentialProxy.ts PROVIDERS). Its shape only: a name
+        // a newer control plane knows must not invalidate the whole map here.
+        if (typeof raw !== 'string' || !RESIDENTIAL_PROVIDER_NAME.test(raw)) {
+          return `${at}.residentialProvider must be a provider name such as "brightdata", got ${j(raw)}`;
+        }
         continue;
       }
       if (field === 'inferenceModels') {
@@ -1020,7 +1033,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.vol_async_index_enabled': { type: 'boolean', default: false, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else off. A single writer commits without its file index. Dormant; per-org volAsyncIndex stays.', internal: true },
   'flags.vol_one_sync_mode': { type: 'boolean', default: false, category: 'flags', description: 'One sync mode for block volumes (vol/service.ts oneSyncMode, docs/internal/volumes-3585-rollout.md). Off (the default): sync_mode is a per-volume choice as it always was: POST and PUT take it (absent is drive), PUT answers 409 sync_mode_mismatch when it differs from an existing volume\'s, PATCH changes it, a fork keeps its source\'s, and a mount pinned to a ref is refused on a drive volume. On: every new block volume and data-volume fork is drive whatever is asked, PUT never answers sync_mode_mismatch, PATCH sync_mode is accepted and changes nothing, pinned mounts work on drive volumes, and scripts/vol-convert-sync-mode.ts may move the org\'s git volumes to drive. Existing volumes keep their mode either way; only the converter changes it. Per-org: limits.org_overrides[orgId].volOneSyncMode = true/false.' },
   'flags.vol_rpo_enabled': { type: 'boolean', default: true, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else on. The bounded RPO is on for everyone; per-org volRpo = false stays as the incident switch.', internal: true },
-  'flags.residential_proxy_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Residential proxy (network.residential_proxy on create and POST /v1/sandboxes/:id/network, residentialProxy.ts): the sandbox\'s :80/:443 leaves through a residential IP from the configured provider (RESIDENTIAL_PROXY_PROVIDER, default iproyal, credential IPROYAL_PROXY_USERNAME/IPROYAL_PROXY_PASSWORD), UDP except DNS is dropped, and the bytes are billed at pricing.residential_proxy_gib_micros. Off: a new request answers 400 residential_proxy_unavailable and hosts are refused the proxy URL within 5 minutes, so every residential sandbox fails its web connections closed (never falls back to its datacenter address). Has no effect while no provider credential is configured. While on, only an org that has paid real money (purchases and auto top-ups net of refunds; trial, promotion and admin credit do not count), an internal or a postpaid org may use it; any other org gets 402 residential_proxy_requires_payment and its hosts are refused the URL the same way. Per-org: limits.org_overrides[orgId].residentialProxy = true allows one org before it has paid, false refuses one org. Neither overrides this flag being off.' },
+  'flags.residential_proxy_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Residential proxy (network.residential_proxy on create and POST /v1/sandboxes/:id/network, residentialProxy.ts): the sandbox\'s :80/:443 leaves through a residential IP from the configured providers (RESIDENTIAL_PROXY_PROVIDERS, an ordered list such as brightdata,iproyal; RESIDENTIAL_PROXY_PROVIDER is a list of one; default iproyal; each provider credential in its own env keys, OPS.md 6c), UDP except DNS is dropped, and the bytes are billed at pricing.residential_proxy_gib_micros. Off: a new request answers 400 residential_proxy_unavailable and hosts are refused the proxy URL within 5 minutes, so every residential sandbox fails its web connections closed (never falls back to its datacenter address). Has no effect while no provider credential is configured. While on, only an org that has paid real money (purchases and auto top-ups net of refunds; trial, promotion and admin credit do not count), an internal or a postpaid org may use it; any other org gets 402 residential_proxy_requires_payment and its hosts are refused the URL the same way. Per-org: limits.org_overrides[orgId].residentialProxy = true allows one org before it has paid, false refuses one org. Neither overrides this flag being off. limits.org_overrides[orgId].residentialProvider = "brightdata" puts the sandboxes of one org on that provider while it is configured and healthy.' },
   'flags.scratch_disk_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Scratch disk (PTXP v2 P1, docs/internal/ptxp-v2.md): a root-volume sandbox may be created with scratch_gb, a never-saved, never-replicated sparse disk on its host at /scratch for caches, package stores, node_modules, build output, Docker and dev databases. Kept on that host 7 days after stop (a start prefers that host), lost on host loss, deleted with the sandbox, billed by allocated bytes (pricing.scratch_gb_hour_micros). Requires root volumes for the org. Per-org: limits.org_overrides[orgId].scratchDisk = true/false.' },
   'flags.ptxp_enabled': { type: 'boolean', default: false, category: 'flags', description: 'PTXP, the Platinum Experience (the ptxp CLI, `pt box`, /ptxp on the web, docs/internal/ptxp.md). Off: PTXP is invisible — its API surface (POST /v1/sandboxes/:id/layout) answers 404, its web pages, installer and releases answer 404, and the CLIs refuse to start. GET /v1/auth/me features.ptxpEnabled reports it for the caller\'s org. Per-org: limits.org_overrides[orgId].ptxp = true enables one org while this is off, false disables one org while it is on. Generic sandboxes and volumes are never gated by it.' },
   'flags.vol_prewarm_enabled': { type: 'boolean', default: false, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else off. Volume prewarm (P4). Dormant; per-org volPrewarm stays.', internal: true },
