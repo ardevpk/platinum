@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "browser-lifecycle-events",
   "pr": 3925,
-  "commit": "2d1d7b56447b149a6325bc0f416d68554ae2006c",
+  "commit": "7953585f90dea408da2d7456c172c0204595a721",
   "claim": "Browser state changes reach platform customers without polling: 6 browser.* webhook events, signed by the existing org webhooks, and a 7-day events list per browser and per org.",
   "metrics": [
     {
@@ -133,17 +133,17 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "2d1d7b56447b149a6325bc0f416d68554ae2006c",
+      "commit": "7953585f90dea408da2d7456c172c0204595a721",
       "result": "pass",
       "detail": "apps/api: tsc clean, browsers.events.int 8/8, browsers.int 26/26, destructive guards 7+19+9, webhook suites, api-unit full suite; emit-openapi --check, TS and Python gen with no drift, db:gen no drift; cli 303, sdk-ts 243, sdk-py 154, sdk parity 134/134",
       "source": "the commands in tests[], run on this commit in a developer worktree against a local Postgres 18 migrated with both lanes"
     },
     {
       "kind": "ci",
-      "commit": "2d1d7b56447b149a6325bc0f416d68554ae2006c",
+      "commit": "7953585f90dea408da2d7456c172c0204595a721",
       "result": "pass",
-      "detail": "gh/main plus the 15 open browser and migration branches plus this commit, journal merged: browsers.events.int 8/8, browsers.int 28/28, signing keys 5/5, isp 5/5, tenancy 7/7, guards pass, apps/api/src tsc clean",
-      "source": "git merge-tree --write-tree of each branch onto this commit, exported, migrated to a fresh database (0217, 0218, 0219, 0220, 0222) and tested"
+      "detail": "gh/main plus the 17 open browser and migration branches plus this commit, journal merged: browsers.events.int 8/8, browsers.int 28/28, signing keys 5/5, isp 5/5, tenancy 7/7, live links 7/7, full profiles 8/8, guards pass, apps/api/src tsc clean",
+      "source": "git merge-tree --write-tree of each branch onto this commit, exported, migrated to a fresh database (0217 to 0222) and tested"
     }
   ],
   "not_measured": [
