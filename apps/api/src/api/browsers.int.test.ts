@@ -50,7 +50,7 @@ mock.module('../compat/core/dispatch', () => ({
   internalRequest: async (auth: any, method: string, path: string, body?: any, _query?: any, service?: any) => {
     calls.push({ orgId: auth.orgId, method, path, body, service });
     if (method === 'POST' && path === '/') {
-      const { browser_id: _callerTag, ...callerMeta } = body.metadata ?? {};
+      const { browser_id: _callerTag, browser_profile_id: _callerProfile, ...callerMeta } = body.metadata ?? {};
       const metadata = { ...callerMeta, ...(service ?? {}) };
       if (duringCreate) { const f = duringCreate; duringCreate = null; await f(metadata.browser_id); }
       const id = await makeSandbox(pg, { orgId: auth.orgId, templateId: body.template }, { state: bootState });
@@ -366,6 +366,27 @@ dbTest('the browser\'s tag rides on the service channel, not in the create body 
   const [row] = await pg`SELECT metadata->>'browser_id' AS b FROM sandboxes WHERE id = ${made.body.sandbox_id}`;
   expect(row.b).toBe(made.body.id);
   await call(orgA, 'DELETE', `/v1/browsers/${made.body.id}`);
+}, 20_000);
+
+dbTest('a browser started from a profile carries the profile on the service channel, which keys its residential exit', async () => {
+  await setFlag(true);
+  bootState = 'running';
+  const { body: { id: pid } } = await call(orgA, 'POST', '/v1/browsers/profiles', { name: 'exit-key' });
+  let made: { status: number; body: any } | null = null;
+  try {
+    calls.length = 0;
+    made = await call(orgA, 'POST', '/v1/browsers', { name: 'from-profile', profile_id: pid });
+    expect(made.status).toBe(201);
+    const create = calls.find((c) => c.method === 'POST' && c.path === '/')!;
+    expect(create.service).toEqual({ browser_id: made.body.id, browser_profile_id: pid });
+    expect(create.body.metadata?.browser_profile_id).toBeUndefined();
+    const [row] = await pg`SELECT metadata->>'browser_profile_id' AS p FROM sandboxes WHERE id = ${made.body.sandbox_id}`;
+    expect(row.p).toBe(pid);
+  } finally {
+    // The saved-profile tests below count this org's profiles.
+    if (made?.body?.id) await call(orgA, 'DELETE', `/v1/browsers/${made.body.id}`);
+    await call(orgA, 'DELETE', `/v1/browsers/profiles/${pid}`);
+  }
 }, 20_000);
 
 dbTest('a browser whose Chromium stops answering reads unresponsive and refuses a CDP URL until it answers again', async () => {
